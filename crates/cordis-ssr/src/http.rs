@@ -57,6 +57,28 @@ pub fn format_link_header(href: &str, rel: &str, as_type: Option<&str>, crossori
   }
   Some(out)
 }
+/// Validates that `hdr` is a canonical RFC 8288 same-origin `Link` header matching [`format_link_header`].
+pub(crate) fn is_valid_same_origin_link_header(hdr: &str) -> bool {
+  let Some(rest) = hdr.strip_prefix('<') else { return false };
+  let Some(gt) = rest.find('>') else { return false };
+  let href = &rest[..gt];
+  if href != href.trim() || !is_same_origin_path(href) || !is_valid_http_field_value(href) || href.bytes().any(|b| matches!(b, b'<' | b'>' | b',' | b';' | b'"')) {
+    return false;
+  }
+  let Some(params) = rest[gt + 1..].strip_prefix("; rel=") else { return false };
+  let tail = if let Some(after) = params.strip_prefix("preload; as=") {
+    let (as_val, tail) = after.split_once(';').map_or((after, ""), |(a, t)| (a, t));
+    if !matches!(as_val, "audio" | "fetch" | "font" | "image" | "script" | "style" | "track" | "video") {
+      return false;
+    }
+    if tail.is_empty() { "" } else { tail.strip_prefix(' ').unwrap_or("\0") }
+  } else if let Some(after) = params.strip_prefix("modulepreload") {
+    if after.is_empty() { "" } else { after.strip_prefix("; ").unwrap_or("\0") }
+  } else {
+    return false;
+  };
+  matches!(tail, "" | "crossorigin" | "crossorigin=anonymous" | "crossorigin=use-credentials")
+}
 /// Returns `true` if `user_agent` identifies an HTML-limited search crawler or social/link-preview bot
 /// that should receive in-order SSR HTML rather than JS-driven out-of-order streaming chunks.
 ///

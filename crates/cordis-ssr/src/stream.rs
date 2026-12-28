@@ -4,9 +4,10 @@ use crate::{
   fragment::decode_postcard,
   head::{AttrCollector, DEFAULT_MAX_HEAD_ELEMENTS, HeadCollector, HeadKey, HeadKeySet, LinkHeaderSet},
   html::{Attrs, ClientDirective, Html, Island, raw},
-  http::{is_same_origin_path, is_valid_http_field_value},
+  http::{is_same_origin_path, is_valid_http_field_value, is_valid_same_origin_link_header},
   response::{
-    AbortRegistration, AbortSignal, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_SUSPENSE_BOUNDARIES, ErrorMode, NoncePolicy, RenderOptions, ResponseMeta, StreamingMode, TimeoutFuture, require_script_nonce,
+    AbortRegistration, AbortSignal, DEFAULT_MAX_HEADER_VALUE_BYTES, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_SUSPENSE_BOUNDARIES, ErrorMode, NoncePolicy, RenderOptions, ResponseMeta, StreamingMode,
+    TimeoutFuture, require_script_nonce,
   },
   sanitize::{AttrKind, TagFlags, classify_attr, has_ascii_prefix, is_blocked_fragment_id, sanitize_style_attr, sanitize_url_slice, visit_sanitized_srcset_attr},
   scan::{TemplateScanState, decode_entities, find_doc_markers, for_each_html_attr},
@@ -17,6 +18,7 @@ use cordis_integrity::{InlineMap, ascii::push_u64};
 use futures_util::{
   future::BoxFuture,
   stream::{FuturesUnordered, Stream, StreamExt},
+  task::AtomicWaker,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -26,7 +28,7 @@ use std::{
   pin::Pin,
   prelude::v1::*,
   sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, Ordering},
   },
   task::{Context, Poll, Wake, Waker},
@@ -214,7 +216,7 @@ impl Future for PendingBoundary {
 }
 struct ProbeWake {
   woken: AtomicBool,
-  parent: Mutex<Option<Waker>>,
+  parent: AtomicWaker,
 }
 impl Wake for ProbeWake {
   fn wake(self: Arc<Self>) {
@@ -222,19 +224,17 @@ impl Wake for ProbeWake {
   }
   fn wake_by_ref(self: &Arc<Self>) {
     self.woken.store(true, Ordering::Release);
-    if let Some(w) = self.parent.lock().unwrap_or_else(|e| e.into_inner()).take() {
-      w.wake();
-    }
+    self.parent.wake();
   }
 }
 enum InFlight {
-  Small(Vec<PendingBoundary>, Option<Arc<ProbeWake>>),
-  Hybrid(PendingBoundary, Arc<ProbeWake>, FuturesUnordered<PendingBoundary>),
+  Small(VecDeque<PendingBoundary>, Option<(Arc<ProbeWake>, Waker)>),
+  Hybrid(PendingBoundary, Arc<ProbeWake>, Waker, FuturesUnordered<PendingBoundary>),
   Large(FuturesUnordered<PendingBoundary>),
 }
 impl Default for InFlight {
   fn default() -> Self {
-    Self::Small(Vec::new(), None)
+    Self::Small(VecDeque::new(), None)
   }
 }
 impl InFlight {
@@ -251,13 +251,15 @@ impl InFlight {
     })
     .await
   }
+  #[inline]
   fn push(&mut self, item: PendingBoundary) {
     match self {
-      Self::Small(items, _) if items.len() < IN_FLIGHT_SMALL_CAP => items.push(item),
+      Self::Small(items, _) if items.len() < IN_FLIGHT_SMALL_CAP => items.push_back(item),
       Self::Small(items, _) => *self = Self::Large(items.drain(..).chain(std::iter::once(item)).collect()),
-      Self::Hybrid(_, _, f) | Self::Large(f) => f.push(item),
+      Self::Hybrid(_, _, _, f) | Self::Large(f) => f.push(item),
     }
   }
+  #[inline]
   fn poll_next_item(&mut self, cx: &mut Context<'_>) -> Poll<Option<(u64, Result<Html, SsrError>)>> {
     loop {
       match self {
@@ -269,32 +271,33 @@ impl InFlight {
           if len == 1 {
             return match Pin::new(&mut items[0]).poll(cx) {
               Poll::Ready(res) => {
-                items.pop();
+                items.pop_front();
                 Poll::Ready(Some(res))
               }
               Poll::Pending => Poll::Pending,
             };
           }
-          let probe = probe_slot.get_or_insert_with(|| Arc::new(ProbeWake { woken: AtomicBool::new(false), parent: Mutex::new(None) }));
-          probe.woken.store(false, Ordering::Release);
-          *probe.parent.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
-          let waker = Waker::from(Arc::clone(probe));
-          let mut probe_cx = Context::from_waker(&waker);
+          let (probe, waker) = probe_slot.get_or_insert_with(|| {
+            let p = Arc::new(ProbeWake { woken: AtomicBool::new(false), parent: AtomicWaker::new() });
+            let w = Waker::from(Arc::clone(&p));
+            (p, w)
+          });
+          probe.woken.store(false, Ordering::Relaxed);
+          let mut probe_cx = Context::from_waker(waker);
           if let Poll::Ready(res) = Pin::new(&mut items[0]).poll(&mut probe_cx) {
-            items.remove(0);
+            items.pop_front();
             return Poll::Ready(Some(res));
           }
-          let probe = Arc::clone(probe);
+          probe.parent.register(cx.waker());
+          let Some((probe, waker)) = probe_slot.take() else { return Poll::Ready(None) };
           let mut drained = std::mem::take(items).into_iter();
           let Some(first) = drained.next() else { return Poll::Ready(None) };
           let rest: FuturesUnordered<PendingBoundary> = drained.collect();
-          *self = Self::Hybrid(first, probe, rest);
+          *self = Self::Hybrid(first, probe, waker, rest);
         }
-        Self::Hybrid(first, probe, rest) => {
+        Self::Hybrid(first, probe, waker, rest) => {
           if probe.woken.swap(false, Ordering::AcqRel) {
-            *probe.parent.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
-            let waker = Waker::from(Arc::clone(probe));
-            let mut probe_cx = Context::from_waker(&waker);
+            let mut probe_cx = Context::from_waker(waker);
             if let Poll::Ready(res) = Pin::new(first).poll(&mut probe_cx) {
               let rest = std::mem::take(rest);
               *self = Self::Large(rest);
@@ -304,11 +307,7 @@ impl InFlight {
           match Pin::new(&mut *rest).poll_next(cx) {
             Poll::Ready(Some(res)) => return Poll::Ready(Some(res)),
             Poll::Ready(None) | Poll::Pending => {
-              let mut guard = probe.parent.lock().unwrap_or_else(|e| e.into_inner());
-              if guard.as_ref().is_none_or(|w| !w.will_wake(cx.waker())) {
-                *guard = Some(cx.waker().clone());
-              }
-              drop(guard);
+              probe.parent.register(cx.waker());
               if probe.woken.load(Ordering::Acquire) {
                 continue;
               }
@@ -458,7 +457,7 @@ fn write_attr_unreserved(o: &mut String, name: &str, val: &str) {
   write_escaped_attr(val, o);
   o.push('"');
 }
-#[inline]
+#[inline(always)]
 fn write_one_elem_attr<const RESERVED: bool>(n: &str, v: &str, out: &mut String, prefix_len: usize, budget: &mut WalkBudget) -> bool {
   let val = match classify_attr(n) {
     AttrKind::Blocked => return true,
@@ -473,8 +472,9 @@ fn write_one_elem_attr<const RESERVED: bool>(n: &str, v: &str, out: &mut String,
       if !budget.check_bytes(prefix_len.saturating_add(out.len()).saturating_add(n.len()).saturating_add(4)) {
         return false;
       }
-      if !RESERVED {
-        out.reserve(n.len() + v.len() + 4);
+      let need = n.len() + v.len() + 4;
+      if !RESERVED && out.capacity() - out.len() < need {
+        out.reserve(need);
       }
       out.push(' ');
       out.push_str(n);
@@ -491,8 +491,8 @@ fn write_one_elem_attr<const RESERVED: bool>(n: &str, v: &str, out: &mut String,
       return ok && budget.check_bytes(prefix_len.saturating_add(out.len()));
     }
   };
-  let before = out.len();
-  if !budget.check_bytes(prefix_len.saturating_add(before).saturating_add(n.len()).saturating_add(val.len()).saturating_add(4)) {
+  let min_end = prefix_len.saturating_add(out.len()).saturating_add(n.len()).saturating_add(val.len()).saturating_add(4);
+  if min_end > budget.limit && !budget.check_bytes(min_end) {
     return false;
   }
   if RESERVED {
@@ -500,7 +500,7 @@ fn write_one_elem_attr<const RESERVED: bool>(n: &str, v: &str, out: &mut String,
   } else {
     write_attr(out, n, val);
   }
-  !(out.len() > before + n.len() + val.len() + 4 && !budget.check_bytes(prefix_len.saturating_add(out.len())))
+  prefix_len.saturating_add(out.len()) <= budget.limit || budget.check_bytes(prefix_len.saturating_add(out.len()))
 }
 trait TmplSink {
   const HAS_TMPL: bool;
@@ -660,6 +660,31 @@ impl WalkMode for OooWalk<'_, '_> {
     Some((fb_node, slot_id))
   }
 }
+#[derive(Default)]
+struct FallbackWalk {
+  nonce_offsets: Vec<usize>,
+}
+impl WalkMode for FallbackWalk {
+  const TRACK_NONCES: bool = true;
+  fn on_head(&mut self, v: Vec<Html>, _out: &mut String, _budget: &mut WalkBudget) -> Option<Vec<Html>> {
+    let mut hc = HeadCollector::default();
+    hc.extend(v);
+    Some(hc.finish(None).0)
+  }
+  fn on_root_attrs(&mut self, _is_body: bool, _attrs: Attrs, _out: &mut String, _budget: &mut WalkBudget) {}
+  fn on_head_tag(&mut self, _tag: &'static str, _ch: Vec<Html>, _out: &mut String, _budget: &mut WalkBudget) -> bool {
+    false
+  }
+  fn on_async<T: TmplSink>(
+    &mut self, fb_node: Option<Html>, _err_fb: Option<Box<Html>>, _content: SuspFut, _out: &mut String, _tmpl: &mut T, _budget: &mut WalkBudget,
+  ) -> Option<(Option<Html>, Option<u64>)> {
+    Some((fb_node, None))
+  }
+  #[inline(always)]
+  fn record_nonce_offset(&mut self, off: usize) {
+    self.nonce_offsets.push(off);
+  }
+}
 struct PrerenderWalk<'a> {
   head: Option<&'a mut HeadState>,
   slots: &'a mut Vec<PostponedSlot>,
@@ -714,23 +739,23 @@ impl WalkMode for PrerenderWalk<'_> {
     }
     let id = *self.nid;
     *self.nid += 1;
-    let error_fallback_html = if let Some(efb) = err_fb {
+    let (error_fallback_html, error_fallback_nonce_offsets, error_fallback_has_island) = if let Some(efb) = err_fb {
       let mut fb_html = String::new();
       let mut fb_island = false;
-      let mut fb_bw = BufferedWalk::default();
+      let mut fb_walk = FallbackWalk::default();
       let mut fb_budget = WalkBudget::new(budget.base_bytes.saturating_add(out.len()), budget.max_bytes, budget.max_suspense);
-      walk_with_sink::<_, _, _, false>([*efb], &mut fb_html, &mut fb_island, None, &mut fb_budget, &mut fb_bw, ());
+      walk_with_sink::<_, _, _, false>([*efb], &mut fb_html, &mut fb_island, None, &mut fb_budget, &mut fb_walk, ());
       if let Some(e) = fb_budget.err {
         budget.err = Some(e);
         return None;
       }
-      Some(fb_html)
+      (Some(fb_html), fb_walk.nonce_offsets, fb_island)
     } else {
-      None
+      (None, Vec::new(), false)
     };
     let suffix = if tmpl.state().is_some_and(TemplateScanState::in_foreign) { "\"/>" } else { "\"></template>" };
     tmpl.emit_ok(out, None, false, |o| write_tpl_open(o, "cordis-s-", id, Some("data-cordis-s"), suffix));
-    self.slots.push(PostponedSlot { id, key: key.into_owned(), is_head: self.is_head, error_fallback_html });
+    self.slots.push(PostponedSlot { id, key: key.into_owned(), is_head: self.is_head, error_fallback_html, error_fallback_nonce_offsets, error_fallback_has_island });
     Some((Some(fb), Some(id)))
   }
   #[inline(always)]
@@ -841,24 +866,42 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
           return;
         }
         let skip_close = T::HAS_TMPL && flags.has(TagFlags::PLAINTEXT) && self.tmpl.state().is_some_and(TemplateScanState::is_html_data);
-        let needs_nonce = (WITH_OPTS || M::TRACK_NONCES) && flags.has(TagFlags::SCRIPT_OR_STYLE) && !attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("nonce"));
+        let needs_nonce = (WITH_OPTS || M::TRACK_NONCES) && flags.has(TagFlags::SCRIPT_OR_STYLE) && (attrs.is_empty() || !attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("nonce")));
         let auto_nonce = if WITH_OPTS && needs_nonce { self.nonce } else { None };
         let record_nonce = M::TRACK_NONCES && needs_nonce;
-        let attr_cap: usize = attrs.iter().map(|(n, v)| n.len() + v.len() + 4).sum();
         let mut nonce_pos = None;
         let ok = self.tmpl.emit(self.out, Some((tag, flags, true)), false, |o, prefix_len| {
-          o.reserve(tag.len() + 2 + attr_cap + auto_nonce.map_or(0, |n| n.len() + 9));
-          o.push('<');
-          o.push_str(tag);
-          attrs.iter().all(|(n, v)| write_one_elem_attr::<true>(n, v, o, prefix_len, self.budget))
-            && auto_nonce.is_none_or(|n| write_one_elem_attr::<true>("nonce", n, o, prefix_len, self.budget))
-            && {
+          let base_need = tag.len() + 2 + auto_nonce.map_or(0, |n| n.len() + 9);
+          if attrs.is_empty() {
+            if o.capacity() - o.len() < base_need {
+              o.reserve(base_need);
+            }
+            o.push('<');
+            o.push_str(tag);
+            auto_nonce.is_none_or(|n| write_one_elem_attr::<true>("nonce", n, o, prefix_len, self.budget)) && {
               if record_nonce {
                 nonce_pos = Some(o.len());
               }
               o.push('>');
               true
             }
+          } else {
+            let need = base_need + attrs.iter().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>();
+            if o.capacity() - o.len() < need {
+              o.reserve(need);
+            }
+            o.push('<');
+            o.push_str(tag);
+            attrs.iter().all(|(n, v)| write_one_elem_attr::<true>(n, v, o, prefix_len, self.budget))
+              && auto_nonce.is_none_or(|n| write_one_elem_attr::<true>("nonce", n, o, prefix_len, self.budget))
+              && {
+                if record_nonce {
+                  nonce_pos = Some(o.len());
+                }
+                o.push('>');
+                true
+              }
+          }
         });
         if let Some(pos) = nonce_pos {
           self.mode.record_nonce_offset(pos);
@@ -1124,6 +1167,7 @@ struct StreamCore {
   nid: u64,
   inf: InFlight,
   err_fbs: Vec<Option<Html>>,
+  err_fb_islands: Vec<Option<()>>,
   head_keys: HeadKeySet,
   head_slots: Vec<Option<()>>,
   emitted_links: LinkHeaderSet,
@@ -1228,9 +1272,9 @@ impl OooMode {
       self.tmpl_state = None;
     }
   }
-  fn write_slot(&mut self, core: &mut StreamCore, id: u64, body: Html, out: &mut String, mut p: Option<&mut Pend>, budget: &mut WalkBudget) {
+  fn write_slot(&mut self, core: &mut StreamCore, (id, init_has_island): (u64, bool), body: Html, out: &mut String, mut p: Option<&mut Pend>, budget: &mut WalkBudget) {
     let (body, is_head_slot) = core.filter_head_slot(id, body);
-    let (pend_start, mut hs, mut has_island) = (p.as_deref().map_or(0, |(v, _)| v.len()), HeadState::default(), false);
+    let (pend_start, mut hs, mut has_island) = (p.as_deref().map_or(0, |(v, _)| v.len()), HeadState::default(), init_has_island);
     self.write_template(
       |o| write_tpl_open(o, "cordis-c-", id, Some("data-cordis-c"), "\">"),
       [body],
@@ -1281,13 +1325,15 @@ impl OooMode {
       let (id, res) = cur;
       let idx = (id - core.base_id) as usize;
       let slot_fb = slot_take(&mut core.err_fbs, idx);
+      let fb_island = slot_take(&mut core.err_fb_islands, idx).is_some() && res.is_err() && slot_fb.is_some();
       let node = match resolve_boundary_outcome(res, slot_fb, &core.opts) {
         BoundaryOutcome::Aborted => return Err(SsrError::Aborted),
         BoundaryOutcome::Strict(e) => {
           (core.opts.on_all_ready, core.inf, self.queued) = (None, InFlight::default(), Some(Err(e)));
           core.err_fbs.clear();
+          core.err_fb_islands.clear();
           for idx in std::mem::take(&mut self.act).into_iter().enumerate().filter_map(|(i, a)| a.map(|()| i)) {
-            self.write_slot(core, core.base_id + idx as u64, raw(FALLBACK), &mut chunk, None, &mut budget);
+            self.write_slot(core, (core.base_id + idx as u64, false), raw(FALLBACK), &mut chunk, None, &mut budget);
             budget.check_err()?;
           }
           chunk.push_str(self.tail.take().as_deref().unwrap_or(""));
@@ -1299,7 +1345,7 @@ impl OooMode {
           n
         }
       };
-      self.write_slot(core, id, node, &mut chunk, Some(&mut pend), &mut budget);
+      self.write_slot(core, (id, fb_island), node, &mut chunk, Some(&mut pend), &mut budget);
       budget.check_err()?;
       core.nid = pend.1;
       core.spawn(std::mem::take(&mut pend.0), Some(&mut self.act));
@@ -1484,18 +1530,21 @@ impl InOrderMode {
             return Ok(DrainStop::Blocked);
           };
           let efb = slot_take(&mut core.err_fbs, idx);
+          let fb_island = slot_take(&mut core.err_fb_islands, idx).is_some() && efb.is_some();
           match slot {
             ReadySlot::Err(e @ SsrError::Limit(_)) => return Err(e),
             ReadySlot::Err(e) => match resolve_boundary_outcome(Err(e), efb, &core.opts) {
               BoundaryOutcome::Aborted => return Err(SsrError::Aborted),
               BoundaryOutcome::Strict(e) => return Ok(DrainStop::StrictErr(id, e)),
               BoundaryOutcome::Node(Html::Raw(ref fb)) if self.head_tmpl.is_some() => {
+                self.has_island |= fb_island;
                 slot_take(&mut core.head_slots, idx);
                 if let Some(tmpl) = self.head_tmpl.as_mut() {
                   tmpl.push_raw(fb, out);
                 }
               }
               BoundaryOutcome::Node(node) => {
+                self.has_island |= fb_island;
                 let (node, is_head) = core.filter_head_slot(id, node);
                 self.enqueue_walk(core, q, vec![node], out.len(), is_head, None)?;
               }
@@ -1653,6 +1702,7 @@ impl InOrderMode {
           Poll::Ready(Some((id, Ok(node)))) if self.head_tmpl.is_none() && matches!(self.q.front(), Some(Seg::Slot(fid)) if *fid == id) => {
             self.q.pop_front();
             slot_take(&mut core.err_fbs, (id - core.base_id) as usize);
+            slot_take(&mut core.err_fb_islands, (id - core.base_id) as usize);
             let (node, is_head) = core.filter_head_slot(id, node);
             let mut out = std::mem::take(&mut self.out);
             let mut segs = self.walk_into(core, node, &mut out, 0, is_head)?;
@@ -1758,6 +1808,7 @@ impl StreamEngine {
     self.core.opts.notify_error(&e);
     (self.core.abort_reg, self.core.opts.on_all_ready, self.core.inf, self.mode) = (None, None, InFlight::default(), EngineMode::Done);
     self.core.err_fbs.clear();
+    self.core.err_fb_islands.clear();
     self.core.head_slots.clear();
     Poll::Ready(Some(Err(e)))
   }
@@ -1826,7 +1877,7 @@ async fn resolve_blocking_wave(pending: Vec<PendItem>, opts: &RenderOptions, to:
   let (wave_len, rem) = (pending.len(), remaining(to));
   let mut err_fbs = Vec::with_capacity(wave_len);
   let mut abort_reg = opts.abort_signal.clone().map(AbortRegistration::from);
-  let mut inf = if wave_len <= IN_FLIGHT_SMALL_CAP { InFlight::Small(Vec::with_capacity(wave_len), None) } else { InFlight::Large(FuturesUnordered::new()) };
+  let mut inf = if wave_len <= IN_FLIGHT_SMALL_CAP { InFlight::Small(VecDeque::with_capacity(wave_len), None) } else { InFlight::Large(FuturesUnordered::new()) };
   for (idx, (id, efb, fut)) in pending.into_iter().enumerate() {
     err_fbs.push(efb);
     inf.push(PendingBoundary(idx as u64, TimeoutFuture::new_checked(fut, to.0, rem, "blocking", id, to.2, None)));
@@ -2066,26 +2117,117 @@ pub async fn prepare_stream_with_options(mut html: Html, opts: RenderOptions) ->
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostponedSlot {
-  pub id: u64,
-  pub key: String,
-  pub is_head: bool,
-  pub error_fallback_html: Option<String>,
+  id: u64,
+  key: String,
+  is_head: bool,
+  error_fallback_html: Option<String>,
+  error_fallback_nonce_offsets: Vec<usize>,
+  error_fallback_has_island: bool,
+}
+
+impl PostponedSlot {
+  #[inline]
+  pub fn id(&self) -> u64 {
+    self.id
+  }
+  #[inline]
+  pub fn key(&self) -> &str {
+    &self.key
+  }
+  #[inline]
+  pub fn is_head(&self) -> bool {
+    self.is_head
+  }
+  #[inline]
+  pub fn error_fallback_html(&self) -> Option<&str> {
+    self.error_fallback_html.as_deref()
+  }
+  #[inline]
+  pub fn error_fallback_nonce_offsets(&self) -> &[usize] {
+    &self.error_fallback_nonce_offsets
+  }
+  #[inline]
+  pub fn error_fallback_has_island(&self) -> bool {
+    self.error_fallback_has_island
+  }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostponedState {
-  pub prelude: String,
-  pub tail: Option<String>,
-  pub slots: Vec<PostponedSlot>,
-  pub nonce_offsets: Vec<usize>,
-  pub(crate) head_keys: Vec<HeadKey>,
-  pub has_island: bool,
-  pub link_headers: Vec<String>,
-  pub emitted_bytes: usize,
-  pub next_id: u64,
+  prelude: String,
+  tail: Option<String>,
+  slots: Vec<PostponedSlot>,
+  nonce_offsets: Vec<usize>,
+  head_keys: Vec<HeadKey>,
+  has_island: bool,
+  link_headers: Vec<String>,
+  emitted_bytes: usize,
+  next_id: u64,
+}
+
+fn validate_nonce_offsets(html: &str, offsets: &[usize], msg: &str) -> Result<(), SsrError> {
+  let mut prev_off = 0usize;
+  for (idx, &off) in offsets.iter().enumerate() {
+    if off > html.len() || !html.is_char_boundary(off) || (idx > 0 && off < prev_off) {
+      return Err(SsrError::Codec(msg.into()));
+    }
+    prev_off = off;
+  }
+  Ok(())
 }
 
 impl PostponedState {
+  #[inline]
+  pub fn prelude(&self) -> &str {
+    &self.prelude
+  }
+  #[inline]
+  pub fn tail(&self) -> Option<&str> {
+    self.tail.as_deref()
+  }
+  #[inline]
+  pub fn slots(&self) -> &[PostponedSlot] {
+    &self.slots
+  }
+  #[inline]
+  pub fn nonce_offsets(&self) -> &[usize] {
+    &self.nonce_offsets
+  }
+  #[inline]
+  pub fn has_island(&self) -> bool {
+    self.has_island
+  }
+  #[inline]
+  pub fn link_headers(&self) -> &[String] {
+    &self.link_headers
+  }
+  #[inline]
+  pub fn emitted_bytes(&self) -> usize {
+    self.emitted_bytes
+  }
+  #[inline]
+  pub fn next_id(&self) -> u64 {
+    self.next_id
+  }
+  pub fn validate(&self) -> Result<(), SsrError> {
+    validate_nonce_offsets(&self.prelude, &self.nonce_offsets, "invalid nonce offset in postponed state")?;
+    for (idx, slot) in self.slots.iter().enumerate() {
+      if slot.id != idx as u64 || slot.id >= self.next_id {
+        return Err(SsrError::Codec("invalid slot index in postponed state".into()));
+      }
+      if let Some(ref fb) = slot.error_fallback_html {
+        validate_nonce_offsets(fb, &slot.error_fallback_nonce_offsets, "invalid error fallback nonce offset in postponed state")?;
+      } else if !slot.error_fallback_nonce_offsets.is_empty() || slot.error_fallback_has_island {
+        return Err(SsrError::Codec("invalid error fallback metadata in postponed state".into()));
+      }
+    }
+    for hdr in &self.link_headers {
+      if hdr.len() > DEFAULT_MAX_HEADER_VALUE_BYTES || !is_valid_http_field_value(hdr) || !is_valid_same_origin_link_header(hdr) {
+        return Err(SsrError::Codec("invalid link header in postponed state".into()));
+      }
+    }
+    Ok(())
+  }
   pub fn to_bytes(&self) -> Result<Vec<u8>, SsrError> {
     postcard::to_allocvec(self).map_err(|e| SsrError::Codec(e.to_string()))
   }
@@ -2094,18 +2236,7 @@ impl PostponedState {
   }
   pub fn from_bytes_with_limit(bytes: &[u8], max_bytes: usize) -> Result<Self, SsrError> {
     let state: Self = decode_postcard(bytes, max_bytes)?;
-    let mut prev_off = 0usize;
-    for (idx, &off) in state.nonce_offsets.iter().enumerate() {
-      if off > state.prelude.len() || !state.prelude.is_char_boundary(off) || (idx > 0 && off < prev_off) {
-        return Err(SsrError::Codec("invalid nonce offset in postponed state".into()));
-      }
-      prev_off = off;
-    }
-    for (idx, slot) in state.slots.iter().enumerate() {
-      if slot.id != idx as u64 || slot.id >= state.next_id {
-        return Err(SsrError::Codec("invalid slot index in postponed state".into()));
-      }
-    }
+    state.validate()?;
     Ok(state)
   }
   #[inline]
@@ -2308,9 +2439,67 @@ fn splice_prelude_nonces(prelude: &str, offsets: &[usize], nonce: Option<&str>, 
   out
 }
 
+fn split_prelude_into_segs(prelude: &str, tail: Option<&str>, num_slots: usize) -> Vec<Seg> {
+  const OPEN_PFX: &str = "<template id=\"cordis-s-";
+  let mut segs = Vec::with_capacity(num_slots * 2 + 2);
+  let mut cur = 0usize;
+  while let Some(rel) = prelude[cur..].find(OPEN_PFX) {
+    let start = cur + rel;
+    let id_start = start + OPEN_PFX.len();
+    let Some(quote_rel) = prelude[id_start..].find('"') else { break };
+    let Ok(id) = prelude[id_start..id_start + quote_rel].parse::<u64>() else {
+      cur = id_start;
+      continue;
+    };
+    if (id as usize) >= num_slots {
+      cur = id_start;
+      continue;
+    }
+    let close_marker = format!("<!--/cordis-s-{id}-->");
+    let Some(close_rel) = prelude[id_start + quote_rel..].find(&close_marker) else {
+      cur = id_start;
+      continue;
+    };
+    let end = id_start + quote_rel + close_rel + close_marker.len();
+    if start > cur {
+      segs.push(Seg::Html(prelude[cur..start].to_owned()));
+    }
+    segs.push(Seg::Slot(id));
+    cur = end;
+  }
+  if cur < prelude.len() {
+    segs.push(Seg::Html(prelude[cur..].to_owned()));
+  }
+  if let Some(t) = tail.filter(|t| !t.is_empty()) {
+    segs.push(Seg::Html(t.to_owned()));
+  }
+  segs
+}
+
+fn collect_postponed_pending(state: &PostponedState, slots: &mut PostponedSlots, core: &mut StreamCore) -> Vec<PendItem> {
+  let nonce = valid_nonce(core.opts.nonce.as_deref());
+  let mut pending = Vec::with_capacity(state.slots.len());
+  for slot in &state.slots {
+    if slot.is_head {
+      slot_set(&mut core.head_slots, slot.id as usize, ());
+    }
+    if slot.error_fallback_has_island {
+      slot_set(&mut core.err_fb_islands, slot.id as usize, ());
+    }
+    let fut = slots.take(&slot.key).unwrap_or_else(|| {
+      let key = slot.key.clone();
+      Box::pin(async move { Err(SsrError::Deferred(format!("missing postponed slot: {key}"))) })
+    });
+    let err_fb = slot.error_fallback_html.as_deref().map(|h| raw(splice_prelude_nonces(h, &slot.error_fallback_nonce_offsets, nonce, 0)));
+    pending.push((slot.id, err_fb, fut));
+  }
+  pending
+}
+
 impl StreamEngine {
   fn try_from_postponed(state: &PostponedState, mut slots: PostponedSlots, opts: RenderOptions, to: To) -> Result<Self, SsrError> {
     check_aborted(opts.abort_signal.as_ref())?;
+    state.validate()?;
     validate_bootstrap(&opts)?;
     require_script_nonce(opts.nonce.as_deref(), opts.nonce_policy)?;
     if let Some(max) = opts.max_suspense_boundaries
@@ -2318,6 +2507,7 @@ impl StreamEngine {
     {
       return Err(limit_err("suspense boundaries", max));
     }
+    let streaming_mode = opts.streaming_mode;
     let mut core = StreamCore::from_owned(opts, 0, to);
     core.nid = state.next_id;
     core.head_keys = HeadKeySet::from_vec(state.head_keys.clone());
@@ -2333,6 +2523,18 @@ impl StreamEngine {
     let has_slots = !state.slots.is_empty();
     let has_island = state.has_island;
     let boot = core.opts.has_bootstrap().then_some(&core.opts);
+    if has_slots && streaming_mode == StreamingMode::InOrder {
+      let prelude = splice_prelude_nonces(&state.prelude, &state.nonce_offsets, nonce, 0);
+      let segs = split_prelude_into_segs(&prelude, state.tail.as_deref(), state.slots.len());
+      let mut io = Box::<InOrderMode>::default();
+      io.has_island = has_island;
+      io.buffered_bytes = segs_bytes(&segs);
+      check_max_bytes(io.buffered_bytes, core.opts.max_output_bytes)?;
+      io.q = VecDeque::from(segs);
+      let pending = collect_postponed_pending(state, &mut slots, &mut core);
+      core.spawn(pending, None);
+      return Ok(Self { core, mode: EngineMode::InOrder(io) });
+    }
     let mut open = String::with_capacity(nonce.map_or(8, |n| n.len() + 18));
     write_script(&mut open, nonce, &[">"]);
     let tail_len = if has_slots { 0 } else { state.tail.as_deref().map_or(0, str::len) };
@@ -2362,18 +2564,7 @@ impl StreamEngine {
       return Ok(Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), ..OooMode::default() }) });
     }
     core.account_bytes(init.len())?;
-    let mut pending = Vec::with_capacity(state.slots.len());
-    for slot in &state.slots {
-      if slot.is_head {
-        slot_set(&mut core.head_slots, slot.id as usize, ());
-      }
-      let fut = slots.take(&slot.key).unwrap_or_else(|| {
-        let key = slot.key.clone();
-        Box::pin(async move { Err(SsrError::Deferred(format!("missing postponed slot: {key}"))) })
-      });
-      let err_fb = slot.error_fallback_html.as_ref().map(|h| raw(h.clone()));
-      pending.push((slot.id, err_fb, fut));
-    }
+    let pending = collect_postponed_pending(state, &mut slots, &mut core);
     let mut act = Vec::new();
     core.spawn(pending, Some(&mut act));
     Ok(Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), tail: state.tail.clone(), open, act, ..OooMode::default() }) })

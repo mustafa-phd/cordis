@@ -3126,3 +3126,85 @@ fn multithreaded_per_shard_render_and_hot_reload_consistency() {
     assert_eq!(svc.render(format!("mt/page_{i}.cordis"), &p).unwrap().html, format!("<p>p{i}:v20:99</p>"));
   }
 }
+
+#[test]
+fn overflowed_parents_pruned_on_full_resolution_and_kept_on_partial() {
+  // max_artifacts = 6 -> waiting_deps cap = 12.
+  let svc = TemplateService::with_config(TemplateConfig { max_artifacts: 6, render_options: no_nonce_opts(), ..Default::default() });
+  let cache = svc.cache();
+  let page_id = svc.register_template("/app/page.cordis", "---\nimport A from './parts/a.cordis';\nimport B from './parts/b.cordis';\n---\n<div><A /><B /></div>").unwrap().id;
+
+  // Overflow both unbound placeholders and waiting_deps FIFO cap (2 * 12 = 24) so /app/page.cordis moves into overflowed_parents.
+  let mut filler_src = String::from("---\n");
+  for i in 0..28 {
+    filler_src.push_str(&format!("import M{i} from './miss/m{i}.cordis';\n"));
+  }
+  filler_src.push_str("---\n<div>filler</div>");
+  let filler_id = svc.register_template("/app/filler.cordis", &filler_src).unwrap().id;
+
+  // Partial resolution: bind ./parts/a.cordis only; ./parts/b.cordis is still missing & untracked.
+  svc.register_template("/app/parts/a.cordis", "<span>A1</span>").unwrap();
+  let (_, affected_a) = cache.write().unwrap().reload_source("/app/parts/a.cordis", "<span>A2</span>").unwrap();
+  assert!(affected_a.contains(&page_id), "partial resolution must link /app/parts/a.cordis to overflowed parent");
+
+  // Because ./parts/b.cordis was still untracked, parent remained in overflowed_parents and must link when b arrives.
+  svc.register_template("/app/parts/b.cordis", "<span>B1</span>").unwrap();
+  let (_, affected_b) = cache.write().unwrap().reload_source("/app/parts/b.cordis", "<span>B2</span>").unwrap();
+  assert!(affected_b.contains(&page_id), "second missing import must link to overflowed parent after partial resolution");
+
+  // Evict filler so no overflowed parents remain at all, then verify resolved.all delta-patching works on leaf updates.
+  cache.write().unwrap().invalidate(filler_id);
+  svc.register_template("/app/leaf.cordis", "<p>v1</p>").unwrap();
+  let all_before = svc.render_context().unwrap().components;
+  svc.register_template("/app/leaf.cordis", "<p>v2</p>").unwrap();
+  let all_after = svc.render_context().unwrap().components;
+  assert!(Arc::ptr_eq(&all_before, &all_after), "once overflowed_parents is pruned, resolved.all must delta-patch without full rebuild");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn directory_hmr_invalidates_overflowed_parents() {
+  use cordis_fs::{WatchEvent, WatchEventKind, WatchOptions, Watcher};
+  use cordis_template::{TemplateWatchInvalidation, TemplateWatcher};
+  use std::sync::{Mutex, RwLock};
+
+  let mut tc = TemplateCache::new();
+  tc.set_max_artifacts(4);
+  let cache = Arc::new(RwLock::new(tc));
+  let root_url = url::Url::parse("file:///app/").unwrap();
+  let watcher = Arc::new(Watcher::new(root_url, WatchOptions::default()));
+  let events: Arc<Mutex<Vec<TemplateWatchInvalidation>>> = Arc::new(Mutex::new(Vec::new()));
+  let ev_sink = Arc::clone(&events);
+  let _tw = TemplateWatcher::attach(Arc::clone(&watcher), Arc::clone(&cache), Some(Arc::new(move |inv| ev_sink.lock().unwrap().push(inv))));
+
+  let mut filler_src = String::from("---\n");
+  for i in 0..20 {
+    filler_src.push_str(&format!("import M{i} from './other/m{i}.cordis';\n"));
+  }
+  filler_src.push_str("---\n<p>f</p>");
+
+  // 1. CreateDir on /app/sub invalidates overflowed parent importing ./sub/missing.cordis.
+  let page_id = cache.write().unwrap().compile_and_insert("/app/page.cordis", "---\nimport S from './sub/missing.cordis';\n---\n<S />").unwrap().id;
+  let filler_id = cache.write().unwrap().compile_and_insert("/app/filler.cordis", &filler_src).unwrap().id;
+
+  // Unrelated directory event must NOT fire invalidation for /app/page.cordis.
+  watcher.emit_event(WatchEvent { url: url::Url::parse("file:///app/unrelated").unwrap(), kind: WatchEventKind::CreateDir });
+  assert!(events.lock().unwrap().is_empty(), "unrelated directory event must not invalidate overflowed parent");
+
+  watcher.emit_event(WatchEvent { url: url::Url::parse("file:///app/sub").unwrap(), kind: WatchEventKind::CreateDir });
+  {
+    let log = events.lock().unwrap();
+    assert_eq!(log.len(), 1, "CreateDir on /app/sub must trigger invalidation for overflowed parent");
+    assert!(log[0].invalidated.contains(&page_id), "overflowed parent must be invalidated by CreateDir: {:?}", log[0].invalidated);
+    assert!(!log[0].invalidated.contains(&filler_id), "unrelated filler must not be invalidated");
+  }
+  events.lock().unwrap().clear();
+
+  // 2. RemoveDir on /app/sub also invalidates overflowed parent via single-lock RemoveDir path.
+  watcher.emit_event(WatchEvent { url: url::Url::parse("file:///app/sub").unwrap(), kind: WatchEventKind::RemoveDir });
+  {
+    let log = events.lock().unwrap();
+    assert_eq!(log.len(), 1, "RemoveDir on /app/sub must trigger invalidation for overflowed parent");
+    assert!(log[0].invalidated.contains(&page_id), "overflowed parent must be invalidated by RemoveDir: {:?}", log[0].invalidated);
+  }
+}

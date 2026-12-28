@@ -95,14 +95,13 @@ impl ResolvedPlan {
     Some(Arc::new(Self { nodes }))
   }
 }
-type HashDeltaMap = HashMap<Blake3Hash, Option<Option<Arc<Path>>>>;
 #[derive(Clone, Default)]
 pub(crate) struct ScopedComponents {
   root: Option<Arc<Path>>,
   root_hash: Option<Blake3Hash>,
   by_path: Arc<ScopedByPath>,
   hash_to_path: Arc<HashPathTable>,
-  hash_delta: HashDeltaMap,
+  hash_delta: Vec<(Blake3Hash, Option<Option<Arc<Path>>>)>,
   flat_paths: Arc<FlatPaths>,
 }
 fn arc_or_empty<K, V>(map: HashMap<K, V>, empty: &LazyLock<Arc<HashMap<K, V>>>) -> Arc<HashMap<K, V>> {
@@ -114,10 +113,10 @@ impl ScopedComponents {
   }
   fn from_parts(root: Option<Arc<Path>>, root_hash: Option<Blake3Hash>, by_path: ScopedByPath, hash_to_path: HashPathTable, flat_paths: FlatPaths) -> Self {
     let (by_path, hash_to_path, flat_paths) = (arc_or_empty(by_path, &EMPTY_BY_PATH), arc_or_empty(hash_to_path, &EMPTY_HASH_PATH), arc_or_empty(flat_paths, &EMPTY_FLAT_PATHS));
-    Self { root, root_hash, by_path, hash_to_path, hash_delta: HashMap::new(), flat_paths }
+    Self { root, root_hash, by_path, hash_to_path, hash_delta: Vec::new(), flat_paths }
   }
   fn hash_path(&self, hash: &Blake3Hash) -> Option<&Arc<Path>> {
-    if let Some(v) = self.hash_delta.get(hash) {
+    if let Some((_, v)) = self.hash_delta.iter().find(|(h, _)| h == hash) {
       return v.as_ref().and_then(Option::as_ref);
     }
     self.hash_to_path.get(hash).and_then(Option::as_ref)
@@ -344,7 +343,7 @@ struct ResolvedShard {
 }
 #[derive(Default)]
 struct ShardSlot {
-  last: ArcSwapOption<(Arc<Path>, Arc<ResolvedEntry>)>,
+  last: ArcSwapOption<ResolvedEntry>,
   data: RwLock<ResolvedShard>,
   resolve_lock: Mutex<()>,
   version: AtomicU64,
@@ -366,7 +365,7 @@ impl Default for ResolvedCache {
 impl ResolvedCache {
   #[inline(always)]
   fn with_shard_last_hit<R>(&self, norm_path: &Path, shard_idx: usize, f: impl FnOnce(&Arc<ResolvedEntry>) -> R) -> Option<R> {
-    self.shards[shard_idx].last.load().as_deref().filter(|l| l.0.as_os_str() == norm_path.as_os_str()).map(|l| f(&l.1))
+    self.shards[shard_idx].last.load().as_ref().filter(|e| e.root_path.as_os_str() == norm_path.as_os_str()).map(f)
   }
   #[inline]
   fn get_shard_at(&self, norm_path: &Path, shard_idx: usize, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
@@ -394,7 +393,7 @@ impl ResolvedCache {
     if let Some(ns) = namespace {
       shard.scoped.insert(norm_path, Arc::from(ns), entry, self.max_scoped.load(AtomicOrdering::Acquire).max(1), |_, _| {});
     } else {
-      slot.last.store(Some(Arc::new((Arc::clone(&norm_path), Arc::clone(&entry)))));
+      slot.last.store(Some(Arc::clone(&entry)));
       shard.unscoped.insert(norm_path, entry);
     }
   }
@@ -404,21 +403,38 @@ impl ResolvedCache {
       return false;
     };
     if let Some(second) = iter.next() {
-      let mut by_shard: HashMap<usize, Vec<&'a Path>> = HashMap::new();
-      by_shard.entry(path_shard_idx(first)).or_default().push(first);
-      by_shard.entry(path_shard_idx(second)).or_default().push(second);
+      let mut stack = [(path_shard_idx(first), first); 16];
+      stack[1] = (path_shard_idx(second), second);
+      let mut len = 2usize;
+      let mut heap = Vec::new();
       for p in iter {
-        by_shard.entry(path_shard_idx(p)).or_default().push(p);
+        let pair = (path_shard_idx(p), p);
+        if heap.is_empty() && len < stack.len() {
+          stack[len] = pair;
+          len += 1;
+        } else {
+          if heap.is_empty() {
+            heap.reserve(len + 8);
+            heap.extend_from_slice(&stack[..len]);
+          }
+          heap.push(pair);
+        }
       }
+      let items: &mut [(usize, &Path)] = if heap.is_empty() { &mut stack[..len] } else { &mut heap };
+      items.sort_unstable_by_key(|&(s, _)| s);
       self.all_version.fetch_add(1, AtomicOrdering::AcqRel);
-      for (shard_idx, shard_paths) in by_shard {
+      let mut i = 0;
+      while i < items.len() {
+        let shard_idx = items[i].0;
         let slot = &self.shards[shard_idx];
         let mut s = lock::write(&slot.data);
         slot.version.fetch_add(1, AtomicOrdering::AcqRel);
         slot.last.store(None);
-        for p in shard_paths {
+        while i < items.len() && items[i].0 == shard_idx {
+          let p = items[i].1;
           s.unscoped.remove(p);
           s.scoped.remove_k1(p);
+          i += 1;
         }
       }
     } else {
@@ -426,7 +442,7 @@ impl ResolvedCache {
       let slot = &self.shards[path_shard_idx(first)];
       let mut s = lock::write(&slot.data);
       slot.version.fetch_add(1, AtomicOrdering::AcqRel);
-      if slot.last.load().as_deref().is_some_and(|l| l.0.as_os_str() == first.as_os_str()) {
+      if slot.last.load().as_deref().is_some_and(|e| e.root_path.as_os_str() == first.as_os_str()) {
         slot.last.store(None);
       }
       s.unscoped.remove(first);
@@ -765,21 +781,38 @@ impl TemplateCache {
       (self.waiting_deps.take_for_path(path)).into_iter().for_each(|pid| _ = (pid != id && self.entries.get(&pid).is_some_and(|e| e.hash.is_some())).then(|| self.add_dep_edge(pid, id)));
     }
     if !self.waiting_deps.overflowed_parents.is_empty() {
-      let to_link: Vec<TemplateId> = self
-        .waiting_deps
-        .overflowed_parents
-        .iter()
-        .copied()
-        .filter(|&pid| {
-          pid != id
-            && self
-              .entries
-              .get(&pid)
-              .is_some_and(|e| e.hash.and_then(|h| self.artifacts.get(&h)).is_some_and(|a| a.tpl.imports.iter().any(|imp| resolve_rel_path(&e.path, &imp.path).is_some_and(|dp| dp.as_path() == path))))
-        })
-        .collect();
+      let (mut to_link, mut to_prune) = (Vec::new(), Vec::new());
+      for &pid in &self.waiting_deps.overflowed_parents {
+        let Some((e, a)) = self.entries.get(&pid).and_then(|e| e.hash.and_then(|h| self.artifacts.get(&h)).map(|a| (e, a))) else {
+          to_prune.push(pid);
+          continue;
+        };
+        let (mut matched, mut missing_untracked) = (false, false);
+        let tracked = self.waiting_deps.by_parent.map.get(&pid);
+        for imp in &a.tpl.imports {
+          let Some(dp) = resolve_rel_path(&e.path, &imp.path) else { continue };
+          let dpath = dp.as_path();
+          if dpath == e.path.as_ref() {
+            continue;
+          }
+          if dpath == path {
+            matched = true;
+          } else if !self.path_to_id.contains_key(dpath) && !tracked.is_some_and(|m| m.contains_key(dpath)) {
+            missing_untracked = true;
+          }
+        }
+        if matched && pid != id {
+          to_link.push(pid);
+        }
+        if !missing_untracked {
+          to_prune.push(pid);
+        }
+      }
       for pid in to_link {
         self.add_dep_edge(pid, id);
+      }
+      for pid in to_prune {
+        self.waiting_deps.overflowed_parents.remove(&pid);
       }
     }
     let old_hashes = [detached_prev_hash, prev];
@@ -809,14 +842,18 @@ impl TemplateCache {
             _ => None,
           };
           if prev.scoped.hash_to_path.get(&h) == v.as_ref() {
-            hash_delta.remove(&h);
+            if let Some(pos) = hash_delta.iter().position(|(eh, _)| *eh == h) {
+              hash_delta.swap_remove(pos);
+            }
+          } else if let Some(slot) = hash_delta.iter_mut().find(|(eh, _)| *eh == h) {
+            slot.1 = v;
           } else {
-            hash_delta.insert(h, v);
+            hash_delta.push((h, v));
           }
         }
-        let hash_to_path = if hash_delta.len() > prev.scoped.hash_to_path.len().max(64) {
+        let hash_to_path = if hash_delta.len() > 64 {
           let mut base = (*prev.scoped.hash_to_path).clone();
-          for (h, v) in hash_delta.drain() {
+          for (h, v) in hash_delta.drain(..) {
             if let Some(p) = v {
               base.insert(h, p);
             } else {
@@ -972,18 +1009,30 @@ impl TemplateCache {
     })
   }
   #[cfg(not(target_arch = "wasm32"))]
+  fn overflowed_parent_matches(&self, pid: TemplateId, mut pred: impl FnMut(&Path) -> bool) -> bool {
+    self
+      .entries
+      .get(&pid)
+      .and_then(|e| e.hash.and_then(|h| self.artifacts.get(&h)).map(|a| (e, a)))
+      .is_some_and(|(e, a)| a.tpl.imports.iter().any(|imp| resolve_rel_path(&e.path, &imp.path).is_some_and(|dp| dp.as_path() != e.path.as_ref() && pred(dp.as_path()))))
+  }
+  #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn has_dir_prefixes(&self, prefixes: &[Option<&Path>], strict: bool) -> bool {
     let entry_dirs = self.entry_dirs();
     for p in prefixes.iter().flatten() {
       let norm = normalize_path_cow(p);
       let n = norm.as_ref();
       if n.as_os_str().is_empty() {
-        if !strict && (!self.entries.is_empty() || !self.waiting_deps.by_path.is_empty()) {
+        if !strict && (!self.entries.is_empty() || !self.waiting_deps.by_path.is_empty() || self.waiting_deps.overflowed_parents.iter().any(|&pid| self.overflowed_parent_matches(pid, |_| true))) {
           return true;
         }
         continue;
       }
-      if (!strict && (self.path_to_id.contains_key(n) || self.waiting_deps.by_path.contains_key(n))) || entry_dirs.has_descendants(n) || self.waiting_deps.dirs.has_descendants(n) {
+      if (!strict && (self.path_to_id.contains_key(n) || self.waiting_deps.by_path.contains_key(n)))
+        || entry_dirs.has_descendants(n)
+        || self.waiting_deps.dirs.has_descendants(n)
+        || self.waiting_deps.overflowed_parents.iter().any(|&pid| self.overflowed_parent_matches(pid, |dp| if strict { dp != n && dp.starts_with(n) } else { dp == n || dp.starts_with(n) }))
+      {
         return true;
       }
     }
@@ -991,9 +1040,16 @@ impl TemplateCache {
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn evict_dir_prefixes(&mut self, prefixes: &[Option<&Path>], include_relative: bool) -> Vec<TemplateId> {
+    self.evict_dir_prefixes_if_any(prefixes, include_relative).unwrap_or_default()
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn evict_dir_prefixes_if_any(&mut self, prefixes: &[Option<&Path>], include_relative: bool) -> Option<Vec<TemplateId>> {
     let (mut targets, mut seen_targets) = (Vec::new(), None::<HashSet<TemplateId>>);
     let (mut matched_wait, mut seen_wait) = (Vec::new(), None::<HashSet<Arc<Path>>>);
+    let mut matched_overflow = Vec::new();
     let mut match_all = false;
+    let has_overflow = !self.waiting_deps.overflowed_parents.is_empty();
+    let mut norm_prefixes = if has_overflow { Vec::with_capacity(prefixes.len()) } else { Vec::new() };
     let entry_dirs = self.entry_dirs();
     for p in prefixes.iter().flatten() {
       let norm = normalize_path_cow(p);
@@ -1014,16 +1070,35 @@ impl TemplateCache {
       if let Some(paths) = self.waiting_deps.dirs.descendants(n) {
         paths.iter().for_each(|wp| push_inline_unique(Arc::clone(wp), &mut matched_wait, &mut seen_wait));
       }
+      if has_overflow {
+        norm_prefixes.push(norm);
+      }
     }
     if match_all {
       targets = self.entries.keys().copied().collect();
       matched_wait = self.waiting_deps.by_path.keys().cloned().collect();
-    } else if include_relative {
-      entry_dirs.relative.iter().for_each(|&id| push_inline_unique(id, &mut targets, &mut seen_targets));
-      self.waiting_deps.dirs.relative.iter().for_each(|wp| push_inline_unique(Arc::clone(wp), &mut matched_wait, &mut seen_wait));
+      if has_overflow {
+        matched_overflow = self.waiting_deps.overflowed_parents.iter().copied().collect();
+      }
+    } else {
+      if include_relative {
+        entry_dirs.relative.iter().for_each(|&id| push_inline_unique(id, &mut targets, &mut seen_targets));
+        self.waiting_deps.dirs.relative.iter().for_each(|wp| push_inline_unique(Arc::clone(wp), &mut matched_wait, &mut seen_wait));
+      }
+      if has_overflow {
+        for &pid in &self.waiting_deps.overflowed_parents {
+          if self.overflowed_parent_matches(pid, |dp| (include_relative && dp.is_relative()) || norm_prefixes.iter().any(|n| dp == n.as_ref() || dp.starts_with(n.as_ref()))) {
+            matched_overflow.push(pid);
+          }
+        }
+      }
     }
-    let waiting: Vec<_> = matched_wait.into_iter().flat_map(|p| self.waiting_deps.take_for_path(&p)).collect();
-    self.evict_targets(targets, waiting)
+    if targets.is_empty() && matched_wait.is_empty() && matched_overflow.is_empty() {
+      return None;
+    }
+    let mut waiting: Vec<_> = matched_wait.into_iter().flat_map(|p| self.waiting_deps.take_for_path(&p)).collect();
+    waiting.extend(matched_overflow);
+    Some(self.evict_targets(targets, waiting))
   }
   #[inline]
   pub(crate) fn with_resolved_entry<R>(
