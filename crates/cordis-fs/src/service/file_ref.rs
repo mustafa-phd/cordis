@@ -11,7 +11,7 @@ use futures_util::io::{AsyncRead, AsyncSeek, AsyncWrite};
 use std::{
   fmt,
   hash::Hasher,
-  io::{self, SeekFrom},
+  io::{self, IoSlice, IoSliceMut, SeekFrom},
   pin::Pin,
   sync::{Arc, Mutex, PoisonError, RwLock},
   task::{Context, Poll, ready},
@@ -42,6 +42,7 @@ impl OpenedFileInner {
 enum IoState {
   Idle,
   Read(BoxFuture<'static, FsResult<Vec<u8>>>),
+  ReadVectored(BoxFuture<'static, FsResult<Vec<Vec<u8>>>>),
   Write { len: usize, hash: u64, fut: BoxFuture<'static, FsResult<(usize, u64)>> },
   Flush(BoxFuture<'static, FsResult<()>>),
   Close(BoxFuture<'static, FsResult<()>>),
@@ -67,6 +68,22 @@ fn write_buf_hash(buf: &[u8]) -> u64 {
   h.write(buf);
   h.finish()
 }
+fn write_slices_hash(bufs: &[IoSlice<'_>]) -> u64 {
+  let mut h = FastHasher::default();
+  for b in bufs {
+    h.write(b);
+  }
+  h.finish()
+}
+fn scatter_into(bufs: &mut [IoSliceMut<'_>], chunks: Vec<Vec<u8>>) -> usize {
+  let mut total = 0usize;
+  for (dst, src) in bufs.iter_mut().zip(chunks) {
+    let n = src.len().min(dst.len());
+    dst[..n].copy_from_slice(&src[..n]);
+    total += n;
+  }
+  total
+}
 
 macro_rules! fwd_active {
   ($($name:ident -> $ret:ty;)*) => {
@@ -86,8 +103,24 @@ impl OpenedFile {
   pub async fn read_at(&self, offset: u64, len: usize) -> FsResult<Vec<u8>> {
     self.inner.active_for(self.inner.can_read, "reading")?.read_at(offset, len).await
   }
+  pub async fn read_vectored_at(&self, offset: u64, bufs: &mut [IoSliceMut<'_>]) -> FsResult<usize> {
+    let h = self.inner.active_for(self.inner.can_read, "reading")?;
+    if bufs.iter().all(|b| b.is_empty()) {
+      return Ok(0);
+    }
+    let lens = bufs.iter().map(|b| b.len()).collect();
+    Ok(scatter_into(bufs, h.read_vectored_at(offset, lens).await?))
+  }
   pub async fn write_at(&self, offset: u64, data: impl AsRef<[u8]>) -> FsResult<usize> {
     self.inner.active_for(self.inner.can_write, "writing")?.write_at(offset, data.as_ref().to_vec()).await
+  }
+  pub async fn write_vectored_at(&self, offset: u64, bufs: &[IoSlice<'_>]) -> FsResult<usize> {
+    let h = self.inner.active_for(self.inner.can_write, "writing")?;
+    let data: Vec<Vec<u8>> = bufs.iter().filter(|b| !b.is_empty()).map(|b| b.to_vec()).collect();
+    if data.is_empty() {
+      return Ok(0);
+    }
+    h.write_vectored_at(offset, data).await
   }
   pub async fn truncate(&self, len: u64) -> FsResult<()> {
     self.inner.active_for(self.inner.can_write, "writing")?.truncate(len).await
@@ -146,11 +179,20 @@ impl FileHandle for OpenedFile {
     fn sync_data(&self) -> (); fn sync_all(&self) -> ();
     fn lock(&self) -> (); fn lock_shared(&self) -> (); fn try_lock(&self) -> (); fn try_lock_shared(&self) -> (); fn unlock(&self) -> (); fn close(&self) -> ();
   }
+  fn read_vectored_at(&self, offset: u64, lens: Vec<usize>) -> BoxFuture<'_, FsResult<Vec<Vec<u8>>>> {
+    Box::pin(async move { self.inner.active_for(self.inner.can_read, "reading")?.read_vectored_at(offset, lens).await })
+  }
   fn write_at(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<usize>> {
     Box::pin(async move { self.inner.active_for(self.inner.can_write, "writing")?.write_at(offset, data).await })
   }
+  fn write_vectored_at(&self, offset: u64, bufs: Vec<Vec<u8>>) -> BoxFuture<'_, FsResult<usize>> {
+    Box::pin(async move { self.inner.active_for(self.inner.can_write, "writing")?.write_vectored_at(offset, bufs).await })
+  }
   fn append_write(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<(usize, u64)>> {
     Box::pin(async move { self.inner.active_for(self.inner.can_write, "writing")?.append_write(offset, data).await })
+  }
+  fn append_write_vectored(&self, offset: u64, bufs: Vec<Vec<u8>>) -> BoxFuture<'_, FsResult<(usize, u64)>> {
+    Box::pin(async move { self.inner.active_for(self.inner.can_write, "writing")?.append_write_vectored(offset, bufs).await })
   }
 }
 impl AsyncRead for OpenedFile {
@@ -173,6 +215,26 @@ impl AsyncRead for OpenedFile {
     let bytes = res?;
     let n = bytes.len().min(buf.len());
     buf[..n].copy_from_slice(&bytes[..n]);
+    this.cursor = this.cursor.saturating_add(n as u64);
+    Poll::Ready(Ok(n))
+  }
+  fn poll_read_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &mut [IoSliceMut<'_>]) -> Poll<io::Result<usize>> {
+    let this = self.get_mut();
+    ready!(this.poll_drain_write(cx))?;
+    let res = loop {
+      if let IoState::ReadVectored(fut) = this.state_mut() {
+        break ready!(fut.as_mut().poll(cx));
+      }
+      *this.state_mut() = IoState::Idle;
+      let handle = this.inner.active_for(this.inner.can_read, "reading")?;
+      if bufs.iter().all(|b| b.is_empty()) {
+        return Poll::Ready(Ok(0));
+      }
+      let (offset, lens) = (this.cursor, bufs.iter().map(|b| b.len()).collect());
+      *this.state_mut() = IoState::ReadVectored(Box::pin(async move { handle.read_vectored_at(offset, lens).await }));
+    };
+    *this.state_mut() = IoState::Idle;
+    let n = scatter_into(bufs, res?);
     this.cursor = this.cursor.saturating_add(n as u64);
     Poll::Ready(Ok(n))
   }
@@ -202,6 +264,33 @@ impl AsyncWrite for OpenedFile {
     *this.state_mut() = IoState::Idle;
     let (n, next_cursor) = res?;
     (this.cursor = next_cursor, Poll::Ready(Ok(n.min(buf.len())))).1
+  }
+  fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
+    let (this, mut buf_hash) = (self.get_mut(), None);
+    let total_len: usize = bufs.iter().map(|b| b.len()).fold(0, usize::saturating_add);
+    let res = loop {
+      if let IoState::Write { len, hash, fut } = this.state_mut() {
+        if total_len > 0 && *len == total_len && *hash == *buf_hash.get_or_insert_with(|| write_slices_hash(bufs)) {
+          break ready!(fut.as_mut().poll(cx));
+        }
+        ready!(this.poll_drain_write(cx))?;
+      } else {
+        *this.state_mut() = IoState::Idle;
+      }
+      let handle = this.inner.active_for(this.inner.can_write, "writing")?;
+      if total_len == 0 {
+        return Poll::Ready(Ok(0));
+      }
+      let hash = *buf_hash.get_or_insert_with(|| write_slices_hash(bufs));
+      let (append, offset) = (this.inner.append, this.cursor);
+      let data: Vec<Vec<u8>> = bufs.iter().filter(|b| !b.is_empty()).map(|b| b.to_vec()).collect();
+      let fut: BoxFuture<'static, FsResult<(usize, u64)>> =
+        Box::pin(async move { if append { handle.append_write_vectored(offset, data).await } else { handle.write_vectored_at(offset, data).await.map(|n| (n, offset.saturating_add(n as u64))) } });
+      *this.state_mut() = IoState::Write { len: total_len, hash, fut };
+    };
+    *this.state_mut() = IoState::Idle;
+    let (n, next_cursor) = res?;
+    (this.cursor = next_cursor, Poll::Ready(Ok(n.min(total_len)))).1
   }
   fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     self.get_mut().poll_unit(cx, false)

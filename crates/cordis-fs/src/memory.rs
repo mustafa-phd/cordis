@@ -711,6 +711,38 @@ impl MemoryFileHandle {
       (g.tracked_bytes = new_len, Ok((n, end_u64))).1
     })
   }
+  fn write_vectored_impl(&self, offset: u64, bufs: Vec<Vec<u8>>) -> FsResult<(usize, u64)> {
+    self.check_access(self.can_write, "writing")?;
+    let total_u64: u64 = bufs.iter().try_fold(0u64, |acc, b| acc.checked_add(b.len() as u64)).ok_or_else(|| size_limit_err(u64::MAX, self.fs.max_file_bytes, &self.url))?;
+    if total_u64 == 0 {
+      return Ok((0, offset));
+    }
+    let total = usize::try_from(total_u64).map_err(|_| size_limit_err(total_u64, self.fs.max_file_bytes, &self.url))?;
+    self.mutate_node(|g| {
+      let max = self.fs.max_file_bytes;
+      let start_u64 = if self.append { g.data.len() as u64 } else { offset };
+      let end_u64 = start_u64.checked_add(total_u64).ok_or_else(|| size_limit_err(u64::MAX, max, &self.url))?;
+      ensure(end_u64 <= max, || size_limit_err(end_u64, max, &self.url))?;
+      let end = usize::try_from(end_u64).map_err(|_| fserr(FsErrorCode::Unknown, &self.url, "write offset overflow"))?;
+      let new_len = end_u64.max(g.data.len() as u64);
+      g.quota.bytes.adjust(g.tracked_bytes, new_len, &self.url)?;
+      let vec = Arc::make_mut(&mut g.data);
+      if self.append {
+        vec.reserve(total);
+        for b in &bufs {
+          vec.extend_from_slice(b);
+        }
+      } else {
+        (end > vec.len()).then(|| vec.resize(end, 0));
+        let mut pos = start_u64 as usize;
+        for b in &bufs {
+          vec[pos..pos + b.len()].copy_from_slice(b);
+          pos += b.len();
+        }
+      }
+      (g.tracked_bytes = new_len, Ok((total, end_u64))).1
+    })
+  }
   fn lock_fut(&self, exclusive: bool) -> BoxFuture<'_, FsResult<()>> {
     Box::pin(WaiterFuture::new(
       move |slot, waker| match self.acquire_lock(exclusive, Some((slot, waker))) {
@@ -730,8 +762,27 @@ impl FileHandle for MemoryFileHandle {
       let start = offset as usize;
       Ok(g.data[start..start.saturating_add(len.min(MAX_READ_AT_LEN)).min(g.data.len())].to_vec())
     })());
+    read_vectored_at(&self, offset: u64, lens: Vec<usize>) -> Vec<Vec<u8>> => ready_fut((|| {
+      self.check_access(self.can_read, "reading")?;
+      let g = read(&self.node);
+      let mut out = Vec::with_capacity(lens.len());
+      if offset >= g.data.len() as u64 {
+        out.resize_with(lens.len(), Vec::new);
+        return Ok(out);
+      }
+      let (mut pos, mut rem) = (offset as usize, MAX_READ_AT_LEN);
+      for len in lens {
+        let take = len.min(rem).min(g.data.len().saturating_sub(pos));
+        out.push(if take == 0 { Vec::new() } else { g.data[pos..pos + take].to_vec() });
+        pos += take;
+        rem -= take;
+      }
+      Ok(out)
+    })());
     write_at(&self, offset: u64, data: Vec<u8>) -> usize => ready_fut(self.write_impl(offset, data).map(|(n, _)| n));
+    write_vectored_at(&self, offset: u64, bufs: Vec<Vec<u8>>) -> usize => ready_fut(self.write_vectored_impl(offset, bufs).map(|(n, _)| n));
     append_write(&self, offset: u64, data: Vec<u8>) -> (usize, u64) => ready_fut(self.write_impl(offset, data));
+    append_write_vectored(&self, offset: u64, bufs: Vec<Vec<u8>>) -> (usize, u64) => ready_fut(self.write_vectored_impl(offset, bufs));
     truncate(&self, len: u64) -> () => ready_fut(self.mutate_node(|g| truncate_node(g, len, self.fs.max_file_bytes, &self.url)));
     stat(&self) -> Stats => ready_fut(self.check_open().map(|()| {
       let g = read(&self.node);
