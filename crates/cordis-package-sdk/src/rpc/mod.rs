@@ -228,20 +228,19 @@ pub mod server {
       .saturating_add(varint_u64_len(resp.headers.len() as u64))
       .saturating_add(resp.headers.iter().fold(0usize, |a, (k, v)| a.saturating_add(lp_len(k.len())).saturating_add(lp_len(v.len()))))
       .saturating_add(lp_len(resp.body.len()));
-    with_slice_frame!(
-      exact,
-      |w| {
-        w.write_varint(u64::from(resp.status));
-        w.write_lp(resp.status_text.as_bytes());
-        w.write_varint(resp.headers.len() as u64);
-        for (k, v) in &resp.headers {
-          w.write_lp(k.as_bytes());
-          w.write_lp(v.as_bytes());
-        }
-        w.write_lp(&resp.body);
-      },
-      |b| Ok(b.to_vec())
-    )
+    if exact > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
+      return Err(payload_too_large(exact));
+    }
+    let mut out = Vec::with_capacity(exact);
+    out.write_varint(u64::from(resp.status));
+    out.write_lp(resp.status_text.as_bytes());
+    out.write_varint(resp.headers.len() as u64);
+    for (k, v) in &resp.headers {
+      out.write_lp(k.as_bytes());
+      out.write_lp(v.as_bytes());
+    }
+    out.write_lp(&resp.body);
+    Ok(out)
   }
   pub fn on_route<F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static>(event_name: &str, mut handler: F) {
     register_callback_raw(SERVICE_SERVER, event_name, move |payload| encode_http_response(&handler(decode_http_request(payload)?)?));

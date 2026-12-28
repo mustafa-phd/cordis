@@ -650,3 +650,56 @@ fn rpc_postcard_128b_inline_vs_129b_spill_boundary() {
   );
   assert_eq!(*seen_lens.lock().unwrap(), vec![128, 129]);
 }
+#[test]
+fn on_route_http_response_encoding_matches_postcard_and_enforces_limit() {
+  let _guard = ResetGuard::new();
+  let req_bytes = encode(&make_http_request("GET", "/resp-encode")).unwrap();
+  let mut custom_small = HttpResponseEnvelope::ok(b"small".to_vec()).header("x-one", "1");
+  custom_small.status = 201;
+  custom_small.status_text = String::from("Created");
+  let mut boundary_128 = HttpResponseEnvelope::ok(vec![0xAB; 123]);
+  boundary_128.status_text.clear();
+  boundary_128.headers.clear();
+  let mut boundary_129 = HttpResponseEnvelope::ok(vec![0xCD; 124]);
+  boundary_129.status_text.clear();
+  boundary_129.headers.clear();
+  let mut large = HttpResponseEnvelope::ok(vec![0x5A; 4096]).header("content-type", "application/octet-stream").header("x-trace", "trace-large-response");
+  large.status = 206;
+  large.status_text = String::from("Partial Content");
+  // Empty status_text/headers overhead for 200 status: 2-byte status varint + 1-byte empty status_text + 1-byte empty headers = 4 bytes.
+  // Body length varint for ~DEFAULT_MAX_WIRE_PAYLOAD_BYTES bytes: compute exact body len so total encoded len == DEFAULT_MAX_WIRE_PAYLOAD_BYTES.
+  let base_empty = HttpResponseEnvelope { status: 200, status_text: String::new(), headers: Vec::new(), body: Vec::new() };
+  let base_overhead = postcard::to_allocvec(&base_empty).unwrap().len() - 1; // exclude empty body's 1-byte len varint
+  let mut max_body_len = DEFAULT_MAX_WIRE_PAYLOAD_BYTES - base_overhead;
+  loop {
+    let probe = HttpResponseEnvelope { status: 200, status_text: String::new(), headers: Vec::new(), body: vec![0xEF; max_body_len] };
+    let encoded_len = postcard::to_allocvec(&probe).unwrap().len();
+    if encoded_len == DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
+      break;
+    }
+    max_body_len -= encoded_len - DEFAULT_MAX_WIRE_PAYLOAD_BYTES;
+  }
+  let exact_limit = HttpResponseEnvelope { status: 200, status_text: String::new(), headers: Vec::new(), body: vec![0xEF; max_body_len] };
+  assert!(postcard::to_allocvec(&custom_small).unwrap().len() <= 128);
+  assert_eq!(postcard::to_allocvec(&boundary_128).unwrap().len(), 128);
+  assert_eq!(postcard::to_allocvec(&boundary_129).unwrap().len(), 129);
+  assert!(postcard::to_allocvec(&large).unwrap().len() > 128);
+  assert_eq!(postcard::to_allocvec(&exact_limit).unwrap().len(), DEFAULT_MAX_WIRE_PAYLOAD_BYTES);
+  for (i, expected) in [HttpResponseEnvelope::no_content(), custom_small, boundary_128, boundary_129, large, exact_limit].into_iter().enumerate() {
+    let route = format!("route:resp_{i}");
+    let cloned = expected.clone();
+    rpc::server::on_route(&route, move |_| Ok(cloned.clone()));
+    let wire = dispatch_call(SERVICE_SERVER, &route, &req_bytes).unwrap();
+    let postcard_bytes = postcard::to_allocvec(&expected).unwrap();
+    assert_eq!(wire, postcard_bytes);
+    assert_eq!(wire, encode(&expected).unwrap());
+    assert_eq!(decode::<HttpResponseEnvelope>(&wire).unwrap(), expected);
+    assert!(rpc::server::off_route(&route));
+  }
+  let oversized = HttpResponseEnvelope { status: 200, status_text: String::new(), headers: Vec::new(), body: vec![0xEE; max_body_len + 1] };
+  assert_eq!(postcard::to_allocvec(&oversized).unwrap().len(), DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 1);
+  rpc::server::on_route("route:resp_oversized", move |_| Ok(oversized.clone()));
+  let err = dispatch_call(SERVICE_SERVER, "route:resp_oversized", &req_bytes).unwrap_err();
+  assert!(err.contains("exceeds limit") && err.contains(&DEFAULT_MAX_WIRE_PAYLOAD_BYTES.to_string()), "unexpected oversized response error: {err}");
+  assert!(rpc::server::off_route("route:resp_oversized"));
+}
