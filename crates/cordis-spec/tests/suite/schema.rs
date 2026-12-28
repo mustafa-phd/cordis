@@ -1721,14 +1721,14 @@ fn fixed_point_kind_masks_step_budget_and_unified_node_limits() {
   // 1. 3-node cyclic Defs/Ref schema (both Union and AllOf) compiles & evaluates in bounded time
   let cyclic_union =
     SchemaType::ref_def("A").with_defs([("A", SchemaType::union([SchemaType::ref_def("B"), SchemaType::ref_def("C")])), ("B", SchemaType::ref_def("A")), ("C", SchemaType::ref_def("A"))]);
-  assert!(cyclic_union.compile().validate(&cfg_val!(null)).is_err());
-  assert!(cyclic_union.validate(&cfg_val!(null)).is_err());
-  assert!(cyclic_union.resolve(&cfg_val!(null)).is_err());
+  assert_err_path_contains(cyclic_union.compile().validate(&cfg_val!(null)), "$", "no union variant matched a null");
+  assert_err_path_contains(cyclic_union.validate(&cfg_val!(null)), "$", "no union variant matched a null");
+  assert_err_path_contains(cyclic_union.resolve(&cfg_val!(null)), "$", "no union variant matched a null");
 
   let cyclic_allof =
     SchemaType::ref_def("A").with_defs([("A", SchemaType::all_of([SchemaType::ref_def("B"), SchemaType::ref_def("C")])), ("B", SchemaType::ref_def("A")), ("C", SchemaType::ref_def("A"))]);
-  assert!(cyclic_allof.compile().validate(&cfg_val!(null)).is_err());
-  assert!(cyclic_allof.validate(&cfg_val!(null)).is_err());
+  assert_err_path_contains(cyclic_allof.compile().validate(&cfg_val!(null)), "$", "schema validation nesting depth exceeded");
+  assert_err_path_contains(cyclic_allof.validate(&cfg_val!(null)), "$", "schema validation nesting depth exceeded");
 
   // 2. 32-node branching Ref DAG (exponential without fixed-point masks + step budget)
   let mut dag_defs = Vec::with_capacity(33);
@@ -1739,8 +1739,8 @@ fn fixed_point_kind_masks_step_budget_and_unified_node_limits() {
   dag_defs.push(("N32".into(), SchemaType::integer_range(Some(10), Some(20))));
   let dag_schema = SchemaType::ref_def("N0").with_defs(dag_defs);
   let dag_compiled = dag_schema.compile();
-  assert!(dag_compiled.validate(&cfg_val!(null)).is_err());
-  assert!(dag_schema.validate(&cfg_val!(null)).is_err());
+  assert_err_path_contains(dag_compiled.validate(&cfg_val!(null)), "$", "no union variant matched a null");
+  assert_err_path_contains(dag_schema.validate(&cfg_val!(null)), "$", "no union variant matched a null");
   assert_err_contains(dag_compiled.validate(&cfg_val!(0)), "step budget exceeded");
   assert_err_contains(dag_schema.validate(&cfg_val!(0)), "step budget exceeded");
   assert!(dag_compiled.validate(&cfg_val!(15)).is_ok());
