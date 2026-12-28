@@ -711,17 +711,6 @@ impl<K: Eq + Hash, V, M: MapStore<K, V>> SingleOrMap<K, V, M> {
       Self::Map(m) => m.map_ref().get(key),
     }
   }
-  #[inline(always)]
-  pub(super) fn get_key_value<Q: ?Sized + Eq + Hash>(&self, key: &Q) -> Option<(&K, &V)>
-  where
-    K: Borrow<Q>,
-  {
-    match self {
-      Self::Single(k, v) => (k.borrow() == key).then_some((k, v)),
-      Self::Empty => None,
-      Self::Map(m) => m.map_ref().get_key_value(key),
-    }
-  }
   fn promote_to_map(&mut self) -> &mut FastMap<K, V> {
     if let Self::Single(k0, v0) = std::mem::replace(self, Self::Empty) {
       let mut m = FastMap::with_capacity_and_hasher(4, FastBuildHasher::default());

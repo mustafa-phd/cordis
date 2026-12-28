@@ -173,7 +173,7 @@ pub(super) fn declared_provisions(ctx: &Context, provide: &[String]) -> Vec<(Str
 }
 
 #[inline]
-pub(super) fn resolve_admission_hashed(ctx: &Context, name: &str, _name_hash: u64, realm: RealmId, iso_ver: u64) -> AdmResolution {
+pub(super) fn resolve_admission(ctx: &Context, name: &str, realm: RealmId, iso_ver: u64) -> AdmResolution {
   if ctx.inner.is_root {
     return AdmResolution::None(false);
   }
@@ -199,7 +199,7 @@ pub(super) fn resolve_admission_hashed(ctx: &Context, name: &str, _name_hash: u6
   AdmResolution::Denied
 }
 #[inline]
-pub(super) fn check_admission_hashed(ctx: &Context, name: &str, name_hash: u64) -> Option<(Option<Fiber>, bool)> {
+pub(super) fn check_admission(ctx: &Context, name: &str) -> Option<(Option<Fiber>, bool)> {
   let (realm, iso_ver) = ctx.realm_and_version(name);
-  resolve_admission_hashed(ctx, name, name_hash, realm, iso_ver).as_ref(ctx.fiber()).map(|(af, opt)| (af.cloned(), opt))
+  resolve_admission(ctx, name, realm, iso_ver).as_ref(ctx.fiber()).map(|(af, opt)| (af.cloned(), opt))
 }

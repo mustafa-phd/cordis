@@ -3,7 +3,7 @@ use crate::{
   events::{EventBus, Scope},
   fiber::{Disposable, EffectOutput, Fiber, RuntimeTracker},
   reflect::{InterceptLink, NEXT_ISOLATE_VER, RealmId},
-  service::{Service, ServiceRegistryInner},
+  service::{ScopeStore, Service, ServiceRegistryInner},
   utils::{AnyArc, CachePadded, CoreError, SmallArcMap},
 };
 use futures_util::future::BoxFuture;
@@ -57,6 +57,7 @@ pub(super) struct ContextInner {
   pub(super) is_root: bool,
   pub(super) generation: u64,
   pub(super) scope: Scope,
+  pub(super) scoped_instances: Option<Arc<ScopeStore>>,
   pub(super) isolate_id: u64,
   isolate_named: SmallArcMap<Cow<'static, str>, (RealmId, u64)>,
   intercepts: SmallArcMap<Cow<'static, str>, Arc<InterceptLink>>,
@@ -116,8 +117,8 @@ impl Context {
   }
   pub(super) fn root_with_fiber(root: Arc<RootState>, fiber: Fiber) -> Self {
     let is_root = fiber.is_root();
-    let (generation, scope, isolate_id, isolate_named, intercepts, meta) = (1, Scope::default(), 0, SmallArcMap::Empty, SmallArcMap::Empty, SmallArcMap::Empty);
-    Self { inner: Arc::new(ContextInner { root, fiber, is_root, generation, scope, isolate_id, isolate_named, intercepts, meta }) }
+    let (generation, scope, scoped_instances, isolate_id, isolate_named, intercepts, meta) = (1, Scope::default(), None, 0, SmallArcMap::Empty, SmallArcMap::Empty, SmallArcMap::Empty);
+    Self { inner: Arc::new(ContextInner { root, fiber, is_root, generation, scope, scoped_instances, isolate_id, isolate_named, intercepts, meta }) }
   }
   #[inline]
   pub(super) fn map_inner(&self, f: impl FnOnce(&mut ContextInner)) -> Self {
@@ -158,7 +159,10 @@ impl Context {
     self.inner.generation
   }
   pub fn with_child_scope(&self) -> Context {
-    self.map_inner(|i| i.scope = i.scope.child())
+    self.map_inner(|i| {
+      i.scope = i.scope.child();
+      i.scoped_instances = Some(Arc::new(ScopeStore::new()));
+    })
   }
   pub fn ptr_eq(&self, other: &Context) -> bool {
     Arc::ptr_eq(&self.inner, &other.inner)
