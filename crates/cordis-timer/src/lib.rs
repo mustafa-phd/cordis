@@ -30,6 +30,7 @@ pub use cron::{CronError, CronSchedule, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGM
 pub use cron::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, DstRule, DstTransition, IanaZone, MAX_TIMEZONE_BYTES};
 #[cfg(not(target_arch = "wasm32"))]
 pub use service::{
-  DrainOutcome, FailurePolicy, JobContext, JobOptions, MisfirePolicy, OverlapPolicy, ScheduleError, ScheduledHandle, TimerCompletedEvent, TimerCompletedPayload, TimerFailedEvent, TimerFailedPayload,
-  TimerFailureReason, TimerHandle, TimerKind, TimerRemovalReason, TimerRemovedEvent, TimerRemovedPayload, TimerSchedule, TimerService, TimerStartedEvent, TimerStartedPayload,
+  DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DrainOutcome, FailurePolicy, JobContext, JobOptions, MisfirePolicy, OverlapPolicy, ScheduleError, ScheduledHandle, TimerCompletedEvent,
+  TimerCompletedPayload, TimerFailedEvent, TimerFailedPayload, TimerFailureReason, TimerHandle, TimerKind, TimerRemovalReason, TimerRemovedEvent, TimerRemovedPayload, TimerSchedule, TimerService,
+  TimerStartedEvent, TimerStartedPayload,
 };
