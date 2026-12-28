@@ -123,7 +123,7 @@ impl CompiledWasmPlugin {
   }
 }
 #[derive(Clone)]
-pub(super) struct ActivePluginStack(Vec<u64>);
+pub(crate) struct ActivePluginStack(Vec<u64>);
 impl ActivePluginStack {
   #[inline]
   pub(super) fn single(fiber_id: u64) -> Self {
@@ -137,7 +137,7 @@ impl ActivePluginStack {
     Self(next)
   }
   #[inline]
-  pub(super) fn count(&self, fiber_id: u64) -> usize {
+  pub(crate) fn count(&self, fiber_id: u64) -> usize {
     self.0.iter().filter(|&&id| id == fiber_id).count()
   }
 }
@@ -153,14 +153,14 @@ pub(super) fn try_push_active_plugin_fiber(fiber_id: u64) -> Result<ActivePlugin
     })
     .unwrap_or_else(|_| Ok(ActivePluginStack::single(fiber_id)))
 }
-pub(super) fn current_active_plugin_stack() -> Option<ActivePluginStack> {
+pub(crate) fn current_active_plugin_stack() -> Option<ActivePluginStack> {
   ACTIVE_PLUGIN_STACK.try_with(Clone::clone).ok()
 }
 pub(super) async fn with_active_plugin_fiber<F: Future<Output = T>, T>(fiber_id: u64, fut: F) -> T {
   let next = ACTIVE_PLUGIN_STACK.try_with(|s| s.push_cloned(fiber_id)).unwrap_or_else(|_| ActivePluginStack::single(fiber_id));
   ACTIVE_PLUGIN_STACK.scope(next, fut).await
 }
-pub(super) async fn with_inherited_plugin_stack<F: Future<Output = T>, T>(stack: Option<ActivePluginStack>, fut: F) -> T {
+pub(crate) async fn with_inherited_plugin_stack<F: Future<Output = T>, T>(stack: Option<ActivePluginStack>, fut: F) -> T {
   match stack {
     Some(stack) => ACTIVE_PLUGIN_STACK.scope(stack, fut).await,
     None => fut.await,
@@ -252,6 +252,11 @@ pub struct WasmPluginHandle {
 impl WasmPluginHandle {
   pub fn name(&self) -> &str {
     &self.plugin_name
+  }
+  #[cfg(feature = "bridge-template")]
+  #[inline]
+  pub(crate) fn fiber_id(&self) -> u64 {
+    self.host.resources.fiber_id()
   }
   #[inline]
   pub fn abi_version(&self) -> WasmPluginAbiVersion {

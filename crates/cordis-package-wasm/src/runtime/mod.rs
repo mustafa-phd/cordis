@@ -36,6 +36,8 @@ pub enum WasmComponentWorld {
 }
 pub use capability::{CapabilitySource, OutboundHostMatcher, WasmCapabilityCeilingPolicy, WasmCapabilitySet, format_capability_denial, format_capability_denial_with_source};
 pub use engine::{validate_fs_root, validate_wasm_component_header};
+#[cfg(feature = "bridge-template")]
+pub(crate) use handle::{ActivePluginStack, current_active_plugin_stack, with_inherited_plugin_stack};
 pub use handle::{CompiledWasmPlugin, WasiCommandOutput, WasmPluginHandle, WasmPluginHandleSlot, WasmPluginHealth, WasmPluginMetricsSnapshot, WasmPluginObserver};
 pub use loader::{CompileOptions, ComponentOptions, WasmPluginLoader, WasmSource};
 pub use rpc::{WasmRpcCallerContext, WasmRpcService};

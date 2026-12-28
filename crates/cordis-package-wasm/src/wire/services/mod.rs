@@ -33,6 +33,7 @@ pub mod ssr {
   pub enum SlotProviderSource {
     Text(String),
     Event(String),
+    FragmentEvent(String),
   }
   wire_dto! {
     RenderTemplateRequest { template_id: String, props: Vec<u8> };

@@ -321,3 +321,266 @@ fn custom_per_store_backend_persists_target_store_while_other_stays_in_memory() 
   kv.set("ephemeral".to_owned(), "k3".to_owned(), b"v3".to_vec(), None).expect("ephemeral unaffected");
   assert_eq!(kv.get("ephemeral", "k3").as_deref(), Some(&b"v3"[..]));
 }
+
+#[test]
+fn per_store_wal_compaction_isolates_sibling_store_data() {
+  let tmp = TempDir::new("kv-wal-tenant-iso");
+  let wal_a_path = tmp.path().join("store_a.wal");
+  let wal_b_path = tmp.path().join("store_b.wal");
+  let wal_a = Arc::new(PostcardWalBackend::open(&wal_a_path).expect("open wal_a"));
+  let wal_b = Arc::new(PostcardWalBackend::open(&wal_b_path).expect("open wal_b"));
+  let kv = KvStore::new().with_store_backend("store_a", wal_a).expect("attach a").with_store_backend("store_b", wal_b).expect("attach b");
+  kv.set("store_a".to_owned(), "alpha_key".to_owned(), b"ALPHA_SECRET_111".to_vec(), None).expect("set a");
+  kv.set("store_b".to_owned(), "beta_key".to_owned(), b"BETA_SECRET_222".to_vec(), None).expect("set b");
+  kv.set("store_c".to_owned(), "gamma_key".to_owned(), b"GAMMA_SECRET_333".to_vec(), None).expect("set c");
+  kv.compact().expect("compact all");
+
+  let raw_a = std::fs::read(&wal_a_path).expect("read wal_a");
+  let raw_b = std::fs::read(&wal_b_path).expect("read wal_b");
+  assert!(raw_a.windows(b"ALPHA_SECRET_111".len()).any(|w| w == b"ALPHA_SECRET_111"), "store_a WAL must contain its own value");
+  assert!(!raw_a.windows(b"BETA_SECRET_222".len()).any(|w| w == b"BETA_SECRET_222"), "store_a WAL must never leak store_b values");
+  assert!(!raw_a.windows(b"beta_key".len()).any(|w| w == b"beta_key"), "store_a WAL must never leak store_b keys");
+  assert!(!raw_a.windows(b"GAMMA_SECRET_333".len()).any(|w| w == b"GAMMA_SECRET_333"), "store_a WAL must never leak sibling store_c values");
+  assert!(!raw_b.windows(b"ALPHA_SECRET_111".len()).any(|w| w == b"ALPHA_SECRET_111"), "store_b WAL must never leak store_a values");
+
+  let reloaded_a = KvStore::new().with_store_backend("store_a", Arc::new(PostcardWalBackend::open(&wal_a_path).expect("reopen a"))).expect("reload a");
+  assert_eq!(reloaded_a.get("store_a", "alpha_key").as_deref(), Some(&b"ALPHA_SECRET_111"[..]));
+  assert_eq!(reloaded_a.get("store_b", "beta_key"), None);
+}
+
+#[test]
+fn concurrent_writes_and_repeated_compaction_preserve_all_acknowledged_mutations() {
+  let tmp = TempDir::new("kv-wal-concurrent-compact");
+  let wal_path = tmp.path().join("concurrent.wal");
+  let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("open WAL").with_compact_threshold_ops(10_000));
+  let kv = KvStore::new().with_backend(wal).expect("attach WAL");
+  let done = Arc::new(AtomicBool::new(false));
+  let start = Arc::new(std::sync::Barrier::new(5));
+
+  let mut handles = Vec::new();
+  for tid in 0..4usize {
+    let (kv_cl, bar) = (kv.clone(), Arc::clone(&start));
+    handles.push(std::thread::spawn(move || {
+      bar.wait();
+      for i in 0..40usize {
+        let k = format!("t{tid}:k{i}");
+        kv_cl.set("app".to_owned(), k.clone(), format!("v-{tid}-{i}").into_bytes(), None).expect("set");
+        if i % 5 == 0 {
+          kv_cl
+            .set_many(
+              "app".to_owned(),
+              vec![KvSetEntry { key: format!("t{tid}:b{i}:a"), value: b"ba".to_vec(), ttl_ms: None }, KvSetEntry { key: format!("t{tid}:b{i}:b"), value: b"bb".to_vec(), ttl_ms: None }],
+              None,
+            )
+            .expect("set_many");
+          let _ = kv_cl.delete_many("app", &[format!("t{tid}:b{i}:b")]).expect("delete_many");
+        }
+        if i % 7 == 0 {
+          let _ = kv_cl.try_delete("app", &k).expect("try_delete");
+        }
+      }
+    }));
+  }
+  let (kv_cmp, bar_cmp, done_cl) = (kv.clone(), Arc::clone(&start), Arc::clone(&done));
+  let compactor = std::thread::spawn(move || {
+    bar_cmp.wait();
+    while !done_cl.load(Ordering::Acquire) {
+      kv_cmp.compact().expect("concurrent compact");
+    }
+    kv_cmp.compact().expect("final compact");
+  });
+
+  for h in handles {
+    h.join().expect("writer thread");
+  }
+  done.store(true, Ordering::Release);
+  compactor.join().expect("compactor thread");
+
+  // Snapshot import also survives compaction + reload.
+  let snap_src = KvStore::new();
+  snap_src.set("app".to_owned(), "imported_k".to_owned(), b"imported_v".to_vec(), None).expect("snap set");
+  let snap = snap_src.export_snapshot().expect("export");
+  assert_eq!(kv.import_snapshot(&snap).expect("import_snapshot"), 1);
+
+  let expected_keys = kv.list_keys("app", None);
+  let expected: Vec<(String, Vec<u8>)> = expected_keys.iter().map(|k| (k.clone(), kv.get("app", k).expect("present"))).collect();
+  drop(kv);
+
+  let reloaded = KvStore::new().with_backend(Arc::new(PostcardWalBackend::open(&wal_path).expect("reopen"))).expect("reload");
+  assert_eq!(reloaded.list_keys("app", None), expected_keys, "key set after concurrent compaction reload must match exactly");
+  for (k, v) in expected {
+    assert_eq!(reloaded.get("app", &k).as_deref(), Some(v.as_slice()), "value mismatch for key {k}");
+  }
+}
+
+struct BlockingApplyBackend {
+  block_next: AtomicBool,
+  entered: Arc<std::sync::Barrier>,
+  release: Arc<std::sync::Barrier>,
+}
+
+impl KvBackend for BlockingApplyBackend {
+  fn apply(&self, _mutation: &KvMutation) -> Result<(), String> {
+    if self.block_next.swap(false, Ordering::AcqRel) {
+      self.entered.wait();
+      self.release.wait();
+    }
+    Ok(())
+  }
+}
+
+#[test]
+fn bucket_readers_are_not_blocked_while_wal_backend_apply_is_in_flight() {
+  let entered = Arc::new(std::sync::Barrier::new(2));
+  let release = Arc::new(std::sync::Barrier::new(2));
+  let backend = Arc::new(BlockingApplyBackend { block_next: AtomicBool::new(false), entered: Arc::clone(&entered), release: Arc::clone(&release) });
+  let kv = KvStore::new().with_backend(backend.clone()).expect("attach");
+  kv.set("s".to_owned(), "existing".to_owned(), b"val1".to_vec(), None).expect("seed");
+
+  backend.block_next.store(true, Ordering::Release);
+  let kv_writer = kv.clone();
+  let writer = std::thread::spawn(move || kv_writer.set("s".to_owned(), "inflight".to_owned(), b"val2".to_vec(), None));
+
+  // Wait until writer is actively inside backend.apply().
+  entered.wait();
+  // Readers must complete immediately without blocking on backend.apply().
+  assert_eq!(kv.get("s", "existing").as_deref(), Some(&b"val1"[..]));
+  assert!(kv.exists("s", "existing"));
+  assert_eq!(kv.list_keys("s", None), vec!["existing".to_owned()]);
+  assert_eq!(kv.get("s", "inflight"), None, "uncommitted write must not be visible before backend.apply returns");
+
+  release.wait();
+  writer.join().expect("writer join").expect("set inflight");
+  assert_eq!(kv.get("s", "inflight").as_deref(), Some(&b"val2"[..]));
+}
+
+#[test]
+fn large_store_over_32_mib_compacts_into_bounded_chunks_and_reloads_intact() {
+  let tmp = TempDir::new("kv-wal-large-chunked");
+  let wal_path = tmp.path().join("large.wal");
+  let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("open WAL").with_compact_threshold_bytes(u64::MAX).with_compact_threshold_ops(u64::MAX));
+  let kv = KvStore::new().with_max_bytes_per_store(64 * 1024 * 1024).with_max_total_bytes(64 * 1024 * 1024).with_backend(wal).expect("attach WAL");
+
+  let entry_count = 36usize;
+  let value_len = 1024 * 1024;
+  for i in 0..entry_count {
+    let mut val = vec![(i as u8).wrapping_mul(7).wrapping_add(1); value_len];
+    val[0] = i as u8;
+    val[value_len - 1] = (i as u8) ^ 0xA5;
+    kv.set("big".to_owned(), format!("k{i:02}"), val, None).expect("set 1MiB entry");
+  }
+  kv.compact().expect("compact >32MiB store");
+  drop(kv);
+
+  // Inspect raw WAL framing to confirm chunking and MAX_WAL_FRAME_BYTES compliance.
+  let raw = std::fs::read(&wal_path).expect("read compacted WAL");
+  assert_eq!(&raw[..8], b"CKVWAL01");
+  let mut offset = 8usize;
+  let mut frame_types = Vec::new();
+  while offset < raw.len() {
+    let ftype = raw[offset];
+    let payload_len = u32::from_le_bytes([raw[offset + 1], raw[offset + 2], raw[offset + 3], raw[offset + 4]]) as usize;
+    assert!(payload_len <= 64 * 1024 * 1024, "frame payload_len {payload_len} exceeds MAX_WAL_FRAME_BYTES");
+    frame_types.push(ftype);
+    offset += 37 + payload_len;
+  }
+  assert_eq!(offset, raw.len(), "compacted WAL must end cleanly on frame boundary");
+  assert!(frame_types.len() > 1, "expected >32MiB store to compact into multiple bounded frames, got {}", frame_types.len());
+  assert_eq!(frame_types[0], 2, "first compacted frame must be KV_WAL_FRAME_SNAPSHOT");
+  assert!(frame_types[1..].iter().all(|&t| t == 3), "subsequent compacted frames must be KV_WAL_FRAME_SNAPSHOT_CHUNK");
+
+  let reloaded = KvStore::new()
+    .with_max_bytes_per_store(64 * 1024 * 1024)
+    .with_max_total_bytes(64 * 1024 * 1024)
+    .with_backend(Arc::new(PostcardWalBackend::open(&wal_path).expect("reopen large WAL")))
+    .expect("reload large WAL");
+  assert_eq!(reloaded.list_keys("big", None).len(), entry_count);
+  for i in 0..entry_count {
+    let v = reloaded.get("big", &format!("k{i:02}")).expect("entry present");
+    assert_eq!(v.len(), value_len);
+    assert_eq!(v[0], i as u8);
+    assert_eq!(v[value_len - 1], (i as u8) ^ 0xA5);
+  }
+}
+
+#[test]
+fn wal_fault_hardening_corrupt_header_max_bytes_torn_rollback_delete_errors_and_temp_collision() {
+  let tmp = TempDir::new("kv-wal-faults");
+
+  // 1. Corrupt non-empty WAL magic header (<8 bytes and mismatched 8+ bytes) must return Err.
+  for (name, bytes) in [("short.wal", &b"BAD!"[..]), ("mismatch.wal", &b"NOTMAGIC123456"[..])] {
+    let p = tmp.path().join(name);
+    std::fs::write(&p, bytes).expect("write corrupt header");
+    let wal = Arc::new(PostcardWalBackend::open(&p).expect("open corrupt file"));
+    let err = KvStore::new().with_backend(wal).err().expect("corrupt header must fail load");
+    assert!(err.contains("corrupt KV WAL header"), "unexpected err for {name}: {err}");
+  }
+
+  // 2. Externally truncated 0-byte WAL re-initializes header cleanly on load.
+  let zero_path = tmp.path().join("zero.wal");
+  let zero_wal = Arc::new(PostcardWalBackend::open(&zero_path).expect("open zero"));
+  std::fs::OpenOptions::new().write(true).truncate(true).open(&zero_path).expect("truncate to 0");
+  let zero_kv = KvStore::new().with_backend(zero_wal).expect("load 0-byte WAL");
+  zero_kv.set("s".to_owned(), "k".to_owned(), b"v".to_vec(), None).expect("set after 0-byte init");
+  drop(zero_kv);
+  let zero_reloaded = KvStore::new().with_backend(Arc::new(PostcardWalBackend::open(&zero_path).expect("reopen"))).expect("reload");
+  assert_eq!(zero_reloaded.get("s", "k").as_deref(), Some(&b"v"[..]));
+
+  // 3. load() rejects WAL files exceeding max_wal_bytes.
+  let cap_path = tmp.path().join("capped.wal");
+  {
+    let kv = KvStore::new().with_backend(Arc::new(PostcardWalBackend::open(&cap_path).expect("open"))).expect("attach");
+    kv.set("s".to_owned(), "big".to_owned(), vec![b'z'; 512], None).expect("set big");
+  }
+  let capped_wal = PostcardWalBackend::open(&cap_path).expect("reopen").with_max_wal_bytes(128);
+  let cap_err = capped_wal.load().expect_err("WAL over max_wal_bytes must fail");
+  assert!(cap_err.contains("exceeds maximum allowed"), "unexpected cap err: {cap_err}");
+
+  // 4. Torn/failed apply rolls back partial frame bytes so subsequent writes survive reload.
+  let torn_path = tmp.path().join("torn.wal");
+  {
+    let wal = Arc::new(PostcardWalBackend::open(&torn_path).expect("open torn"));
+    let kv = KvStore::new().with_backend(wal.clone()).expect("attach torn");
+    kv.set("s".to_owned(), "k1".to_owned(), b"first".to_vec(), None).expect("set k1");
+    let len_before = std::fs::metadata(&torn_path).expect("len before").len();
+    wal.inject_partial_write_failure(17);
+    let err = kv.set("s".to_owned(), "k_torn".to_owned(), b"broken".to_vec(), None).expect_err("expected torn write error");
+    assert!(err.contains("injected partial write failure"), "unexpected torn err: {err}");
+    assert_eq!(std::fs::metadata(&torn_path).expect("len after rollback").len(), len_before, "failed apply must truncate torn bytes");
+    assert_eq!(kv.get("s", "k_torn"), None);
+    kv.set("s".to_owned(), "k2".to_owned(), b"second".to_vec(), None).expect("set k2 after rollback");
+  }
+  let torn_reloaded = KvStore::new().with_backend(Arc::new(PostcardWalBackend::open(&torn_path).expect("reopen torn"))).expect("reload torn");
+  assert_eq!(torn_reloaded.get("s", "k1").as_deref(), Some(&b"first"[..]));
+  assert_eq!(torn_reloaded.get("s", "k2").as_deref(), Some(&b"second"[..]));
+  assert_eq!(torn_reloaded.get("s", "k_torn"), None);
+
+  // 5. try_delete, delete_many, set(ttl=0), and import_snapshot propagate WAL errors without mutating memory.
+  let rec = Arc::new(RecordingBackend { initial: KvLoadedState::default(), mutations: Mutex::new(Vec::new()), fail_writes: AtomicBool::new(false) });
+  let rec_kv = KvStore::new().with_backend(rec.clone()).expect("attach rec");
+  rec_kv.set("s".to_owned(), "k1".to_owned(), b"v1".to_vec(), None).expect("seed k1");
+  rec_kv.set("s".to_owned(), "k2".to_owned(), b"v2".to_vec(), None).expect("seed k2");
+  let snap_src = KvStore::new();
+  snap_src.set("s".to_owned(), "k_imp".to_owned(), b"v_imp".to_vec(), None).expect("seed snap");
+  let snap_bytes = snap_src.export_snapshot().expect("export");
+
+  rec.fail_writes.store(true, Ordering::Release);
+  assert!(rec_kv.try_delete("s", "k1").expect_err("try_delete must propagate WAL error").contains("injected backend failure"));
+  assert_eq!(rec_kv.get("s", "k1").as_deref(), Some(&b"v1"[..]), "failed delete must not remove key from memory");
+  assert!(rec_kv.set("s".to_owned(), "k1".to_owned(), Vec::new(), Some(0)).expect_err("set ttl=0 must propagate WAL error").contains("injected backend failure"));
+  assert_eq!(rec_kv.get("s", "k1").as_deref(), Some(&b"v1"[..]));
+  assert!(rec_kv.delete_many("s", &["k1".to_owned(), "k2".to_owned()]).expect_err("delete_many must propagate WAL error").contains("injected backend failure"));
+  assert_eq!(rec_kv.get("s", "k2").as_deref(), Some(&b"v2"[..]));
+  assert!(rec_kv.import_snapshot(&snap_bytes).expect_err("import_snapshot must propagate WAL error").contains("injected backend failure"));
+  assert_eq!(rec_kv.get("s", "k_imp"), None, "failed snapshot import must not mutate memory");
+
+  // 6. Temp-file create_new(true) refuses to clobber pre-existing temp file.
+  let collide_path = tmp.path().join("collide.wal");
+  let collide_kv = KvStore::new().with_backend(Arc::new(PostcardWalBackend::open(&collide_path).expect("open collide"))).expect("attach collide");
+  collide_kv.set("s".to_owned(), "k".to_owned(), b"v".to_vec(), None).expect("set collide");
+  let pre_existing = tmp.path().join(format!(".collide.wal.tmp.{}.1", std::process::id()));
+  std::fs::write(&pre_existing, b"DO_NOT_CLOBBER").expect("pre-create temp file");
+  let collide_err = collide_kv.compact().expect_err("compact must refuse to clobber existing temp file");
+  assert!(collide_err.contains("failed to create KV WAL temp file"), "unexpected collide err: {collide_err}");
+  assert_eq!(std::fs::read(&pre_existing).expect("read sentinel"), b"DO_NOT_CLOBBER", "pre-existing temp file must remain untouched");
+}
