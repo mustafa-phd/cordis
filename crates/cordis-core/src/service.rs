@@ -257,7 +257,6 @@ enum SlotSource {
   Transient(Box<LazyFactoryFn>),
 }
 type HopChecks = ([Option<ValueCheckFn>; MAX_ALIAS_HOPS + 1], usize);
-type MirrorTarget = (AnyArc, Fiber, bool, [u64; MAX_ALIAS_HOPS], usize);
 type SlotValue = (SlotData, Option<TypeId>, Option<ValueCheckFn>);
 pub(super) type ServiceDependents = (bool, SingleOrMap<u64, Fiber>);
 
@@ -490,14 +489,8 @@ impl ServiceRegistryInner {
       self.alias_count.store(rev.len(), Ordering::Release);
     }
   }
-  fn alias_head(&self, si: usize, b: &ServiceBinding, req_ready: bool) -> Option<(Arc<str>, u64, RealmId)> {
-    self.by_name[si].load().get(&b.name, b.realm).filter(|e| e.binding.id == b.id && (!req_ready || e.provider_is_root || e.provider.is_ready())).and_then(|e| match &e.data {
-      SlotData::Alias { target, target_hash, target_realm } => Some((Arc::clone(target), *target_hash, *target_realm)),
-      _ => None,
-    })
-  }
   fn notify_service_change_with_deps(&self, ctx: &Context, name: &str, realm: RealmId, ef: Option<Fiber>, er: Vec<Fiber>) {
-    let deps = self.sync_dependent_aliases(name, realm, true);
+    let deps = self.collect_dependent_aliases(name, realm);
     self.notify_single_service_change(ctx, name, realm, ef, er);
     deps.iter().filter(|a| a.binding.ctx.fiber().is_ready()).for_each(|a| self.notify_single_service_change(&a.binding.ctx, &a.binding.name, a.binding.realm, None, Vec::new()));
   }
@@ -647,7 +640,7 @@ impl ServiceRegistryInner {
     let promoted = old.is_some();
     drop(old);
     if promoted {
-      let deps = self.sync_dependent_aliases(&binding.name, binding.realm, false);
+      let deps = self.collect_dependent_aliases(&binding.name, binding.realm);
       binding
         .ctx
         .fiber()
@@ -725,72 +718,6 @@ impl ServiceRegistryInner {
       Err((_, false)) => Err(None),
       Err((cur, true)) => Err(Some(vec![first_binding.name.as_ref().to_owned(), cur.as_ref().to_owned()])),
     }
-  }
-  fn resolve_eager_ready_for_mirror(&self, alias: &SlotEntry) -> Option<MirrorTarget> {
-    let tid = alias.typed_key.filter(|_| alias.provider_is_root || alias.provider.is_ready())?;
-    let b = &alias.binding;
-    let first = self.alias_head(self.shard_idx(b.name_hash, b.realm), b, false)?;
-    let (mut non_root, mut visited) = ((!alias.provider_is_root).then(|| alias.provider.clone()), [0u64; MAX_ALIAS_HOPS + 1]);
-    visited[0] = b.id;
-    self
-      .walk_alias_hops(first, |hop, _, e| {
-        if (!e.provider_is_root && !e.provider.is_ready())
-          || visited[..hop].contains(&e.binding.id)
-          || e.check.is_some()
-          || (!e.provider_is_root && non_root.get_or_insert_with(|| e.provider.clone()).id() != e.provider.id())
-        {
-          return Break(None);
-        }
-        visited[hop] = e.binding.id;
-        match &e.data {
-          SlotData::Eager(val) if val.as_ref().type_id() == tid => {
-            let (prov, is_root) = non_root.clone().map_or_else(|| (alias.provider.clone(), true), |f| (f, false));
-            let mut hop_ids = [0u64; MAX_ALIAS_HOPS];
-            hop_ids[..hop].copy_from_slice(&visited[1..=hop]);
-            Break(Some((Arc::clone(val), prov, is_root, hop_ids, hop)))
-          }
-          SlotData::Alias { .. } => Continue(()),
-          _ => Break(None),
-        }
-      })
-      .ok()
-      .flatten()
-  }
-  fn sync_alias_type_mirror(&self, alias: &SlotEntry) {
-    let Some(tid) = alias.typed_key else { return };
-    let (b, resolved) = (&alias.binding, self.resolve_eager_ready_for_mirror(alias));
-    let si = self.shard_idx(b.name_hash, b.realm);
-    let old = {
-      let _w = lock(&self.shard_locks[si]);
-      if let (Some(first), Some(m)) = (self.alias_head(si, b, true), resolved)
-        && self
-          .walk_alias_hops(first, |hop, _, e| {
-            if m.3[..m.4].get(hop - 1).is_none_or(|&exp| e.binding.id != exp) || (!e.provider_is_root && !e.provider.is_ready()) || e.check.is_some() {
-              Break(false)
-            } else if matches!(e.data, SlotData::Alias { .. }) {
-              Continue(())
-            } else {
-              Break(matches!(&e.data, SlotData::Eager(v) if Arc::ptr_eq(v, &m.0)))
-            }
-          })
-          .unwrap_or(false)
-      {
-        self.update_type_slot(si, |next| (next.insert((tid, b.realm), (m.2, m.0, alias.check, b.id, m.1)), true).1)
-      } else {
-        self.remove_type_slot(si, tid, b.realm, b.id)
-      }
-    };
-    drop(old);
-  }
-  fn sync_dependent_aliases(&self, name: &str, realm: RealmId, include_self: bool) -> Vec<Arc<SlotEntry>> {
-    if self.alias_count.load(Ordering::Acquire) == 0 {
-      return Vec::new();
-    }
-    if include_self && let Some(link) = self.by_name[self.shard_idx(hash_str_const(name), realm)].load().get(name, realm).filter(|e| matches!(e.data, SlotData::Alias { .. })).cloned() {
-      self.sync_alias_type_mirror(&link);
-    }
-    let deps = self.collect_dependent_aliases(name, realm);
-    (deps.iter().for_each(|a| self.sync_alias_type_mirror(a)), deps).1
   }
   #[inline]
   fn populate_tls_cache(&self, l: SlotLookup<'_>, tid: TypeId, shard_idx: usize, fast_weak: Option<(u64, Weak<dyn Any + Send + Sync>)>) {
@@ -961,7 +888,6 @@ impl ServiceRegistryInner {
     if notify {
       self.notify_service_change_with_deps(&binding.ctx, &binding.name, binding.realm, first_dep, rest_deps);
     } else {
-      _ = self.sync_dependent_aliases(&binding.name, binding.realm, false);
       first_dep.into_iter().chain(rest_deps).for_each(|f| f.trigger_reevaluate());
     }
     (true, had_deps)
