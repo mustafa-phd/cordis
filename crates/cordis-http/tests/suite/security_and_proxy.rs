@@ -98,7 +98,7 @@ fn proxy_config_validation_env_no_proxy_and_host_normalization() {
   #[cfg(feature = "json")]
   {
     let leg: ProxyConfig = serde_json::from_str(r#"{"http_proxy":"http://proxy.local:8080","https_proxy":null,"all_proxy":null}"#).unwrap();
-    assert_eq!((leg.no_proxy, leg.http_proxy.as_deref()), (None, Some("http://proxy.local:8080")));
+    assert_eq!((leg.no_proxy.as_deref(), leg.http_proxy.as_deref()), (None, Some("http://proxy.local:8080")));
   }
 
   let https_def = ResolvedProxy::from_url("https://proxy.example").unwrap();
@@ -1073,7 +1073,7 @@ http_test!(forward_proxy_auth_redirect_ipv6_ssrf_and_no_proxy, {
   ctx_np.fiber().dispose().await.unwrap();
 
   let redir_bad = spawn_redirect_server(302, format!("https://127.0.0.1:{}/s", orig.addr().port())).await;
-  let bad_p = ProxyConfig { http_proxy: Some(redir_bad.url()), https_proxy: Some("socks5://127.0.0.1:1080".into()), ..Default::default() };
+  let bad_p = ProxyConfig::http(redir_bad.url()).with_https_proxy("socks5://127.0.0.1:1080");
   let (ctx_bp, http_bp) = single_worker_http(HttpConfig::default());
   expect_err_code(http_bp.get(redir_bad.url_for("/s")).proxy(bad_p).redirect(RedirectMode::Follow).send().await, HttpErrorCode::ConfigError);
   assert_eq!(orig.total_reqs.load(Ordering::SeqCst), 2);

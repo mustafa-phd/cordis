@@ -123,7 +123,8 @@ impl<'a> HopCtx<'a> {
   #[inline]
   fn build_init(&self, method: Cow<'static, str>, headers: HttpHeaders, body: RequestBody, signal: Option<AbortSignal>, pinned_addrs: Option<Vec<SocketAddr>>) -> FetchInit {
     let (to, redirect, max_redirects) = (self.eff(|c| c.timeout), self.eff(|c| c.redirect).unwrap_or(RedirectMode::Follow), Some(self.eff(|c| c.max_redirects).unwrap_or(DEFAULT_MAX_REDIRECTS)));
-    let mut init = FetchInit { method, headers, body, signal, pinned_addrs, tls: self.base.tls.clone(), redirect, max_redirects, ..FetchInit::default() };
+    let mut init =
+      FetchInit { method, headers, body, signal, pinned_addrs, tls: self.base.tls.clone(), unix_socket: self.base.config.unix_socket.clone(), redirect, max_redirects, ..FetchInit::default() };
     (init.keep_alive, init.pool_idle_timeout, init.pool_max_idle_per_host) =
       (Some(self.eff(|c| c.keep_alive).unwrap_or(true)), self.eff(|c| c.pool_idle_timeout), self.eff(|c| c.pool_max_idle_per_host));
     (init.connect_timeout, init.headers_timeout, init.body_timeout, init.max_body_bytes) =
@@ -234,7 +235,7 @@ impl Http {
     let has_fetch_hooks = self.ctx.has_hooks_of::<HttpFetchEvent>();
     let fast_res = match (!has_fetch_hooks).then_some(self.compiled.as_ref().ok()).flatten() {
       Some(base) if c.is_empty() => Some((None, base.headers_auto_dec.clone(), base.auto_dec, true)),
-      Some(base) if c.base_url.is_none() && c.proxy.is_none() && c.tls.is_none() && c.retry.is_none() && c.resolve_overrides.is_empty() => {
+      Some(base) if c.base_url.is_none() && c.proxy.is_none() && c.tls.is_none() && c.retry.is_none() && c.unix_socket.is_none() && c.resolve_overrides.is_empty() => {
         let touches = c.headers.validate_for_overlay().map_err(|(name, msg)| HttpError::config_error(format!("headers.{name}: {msg}")))?;
         let eff_auto_dec = c.auto_decompress.unwrap_or_else(|| base.config.effective_auto_decompress());
         let ov_headers = std::mem::take(&mut c.headers);
@@ -411,7 +412,7 @@ async fn resolve_redirect_hop(
   ensure!(!(cur_url.scheme().eq_ignore_ascii_case("https") && next_url.scheme().eq_ignore_ascii_case("http")), (resp.cancel(), rerr("HTTPS to HTTP downgrade redirect blocked".into())).1);
   let same_host = cur_url.host_str().zip(next_url.host_str()).map_or(cur_url.host_str().is_none() && next_url.host_str().is_none(), |(a, b)| a.eq_ignore_ascii_case(b));
   let origin_changed = !same_host || cur_url.port_or_known_default() != next_url.port_or_known_default() || !cur_url.scheme().eq_ignore_ascii_case(next_url.scheme());
-  origin_changed.then(|| (init.pinned_addrs = None, ["authorization", "proxy-authorization", "cookie", "host"].into_iter().for_each(|h| init.headers.remove_discard(h))));
+  origin_changed.then(|| (init.pinned_addrs = None, init.unix_socket = None, ["authorization", "proxy-authorization", "cookie", "host"].into_iter().for_each(|h| init.headers.remove_discard(h))));
   if let Some(hook) = hop_ctx.on_redirect {
     previous.push(cur_url.clone());
     match hook(RedirectHop { status: resp.status, hop: hops + 1, from: cur_url.clone(), to: next_url.clone(), previous: previous.clone(), headers: resp.headers.clone() }).await {
@@ -456,7 +457,7 @@ impl RequestBuilder<'_> {
       pool_idle_timeout: u64, pool_idle_timeout_duration: Duration, pool_max_idle_per_host: usize,
       redirect: RedirectMode, max_redirects: usize, max_body_bytes: usize, auto_decompress: bool,
       max_decompression_ratio: usize, retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig,
-      block_private_ips: bool, allow_loopback: bool, https_only: bool, signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook, multipart: crate::multipart::Form
+      block_private_ips: bool, allow_loopback: bool, https_only: bool, unix_socket: impl Into<String>, signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook, multipart: crate::multipart::Form
     ];
     two: [header, append_header, param];
     body_res: [#[cfg(feature = "json")] json, postcard, form]

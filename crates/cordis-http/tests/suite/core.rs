@@ -1774,6 +1774,7 @@ async fn fluent_config_builders_timeout_drop_and_connect_codec() {
       max_decompression_ratio: Some(50),
       proxy: Some(proxy.clone()),
       tls: None,
+      unix_socket: None,
       resolve_overrides: Default::default(),
     }
   );
@@ -2121,7 +2122,7 @@ fn config_schema_roundtrip_default_populated_and_rejects_phantoms() {
     assert!(schema.validate(&crate::common::json_to_cv(&dj)).is_ok());
     let _: HttpConfig = serde_json::from_value(dj).unwrap();
     let full = HttpConfig {
-      proxy: Some(ProxyConfig { http_proxy: Some("http://127.0.0.1:8080".into()), no_proxy: Some("localhost,127.0.0.1".into()), ..Default::default() }),
+      proxy: Some(ProxyConfig::http("http://127.0.0.1:8080").with_no_proxy("localhost,127.0.0.1")),
       headers: HeaderPatch::new().set("x-app", "cordis").omit("x-drop"),
       pool_idle_timeout: Some(45_000),
       pool_max_idle_per_host: Some(6),

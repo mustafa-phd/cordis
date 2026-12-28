@@ -1,12 +1,14 @@
 //! RFC 7578 `multipart/form-data` builder with buffered fast-path and lazy streaming encoder.
 
-use crate::body::{BoxByteStream, RequestBody};
+use crate::body::RequestBody;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::body::{BoxNativeByteStream, bytes_to_native};
+use crate::body::bytes_to_native;
 use crate::error::HttpError;
 use crate::headers::{is_valid_http_field_value, is_valid_http_token};
 use crate::url::mime_type_for_path;
 use bytes::Bytes;
+#[cfg(not(target_arch = "wasm32"))]
+use futures_util::StreamExt;
 use futures_util::stream::Stream;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -20,31 +22,23 @@ const INLINE_BUFFERED_PART_MAX: usize = 4096;
 type StreamChunk = ntex::util::Bytes;
 #[cfg(target_arch = "wasm32")]
 type StreamChunk = Bytes;
+type BoxChunkStream = Pin<Box<dyn Stream<Item = Result<StreamChunk, HttpError>> + Send>>;
 
 fn generate_boundary() -> String {
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    let mut os_rand = [0u8; 16];
+    if getrandom::fill(&mut os_rand).is_ok() {
+      return cordis_integrity::encode_hex_lower(&os_rand);
+    }
+  }
   static SEQ: AtomicU64 = AtomicU64::new(1);
   let mut h = cordis_integrity::Blake3Hasher::new();
   h.update(b"cordis-http:multipart-boundary:v1");
   h.update(&SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
-  let mut r1 = RandomState::new().build_hasher();
-  r1.write_u64(0x9e37_79b9_7f4a_7c15);
-  let mut r2 = RandomState::new().build_hasher();
-  r2.write_u64(0xbf58_476d_1ce4_e5b9);
-  h.update(&r1.finish().to_le_bytes());
-  h.update(&r2.finish().to_le_bytes());
-  #[cfg(all(not(target_arch = "wasm32"), unix))]
-  if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-    let mut os_rand = [0u8; 16];
-    if std::io::Read::read_exact(&mut f, &mut os_rand).is_ok() {
-      h.update(&os_rand);
-    }
-  }
-  #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-  if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH) {
-    h.update(&d.as_nanos().to_le_bytes());
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  h.update(&std::process::id().to_le_bytes());
+  let mut r = RandomState::new().build_hasher();
+  r.write_u64(0x9e37_79b9_7f4a_7c15);
+  h.update(&r.finish().to_le_bytes());
   cordis_integrity::encode_hex_lower(&h.finalize().as_bytes()[..16])
 }
 
@@ -79,43 +73,26 @@ fn write_escaped_param(out: &mut Vec<u8>, s: &str) {
 }
 
 enum PartBody {
-  Bytes(Bytes),
-  #[cfg(not(target_arch = "wasm32"))]
-  NativeBytes(ntex::util::Bytes),
-  Stream(BoxByteStream, Option<u64>),
-  #[cfg(not(target_arch = "wasm32"))]
-  NativeStream(BoxNativeByteStream, Option<u64>),
+  Buffered(StreamChunk),
+  Stream(BoxChunkStream, Option<u64>),
 }
 
 impl PartBody {
   fn is_buffered(&self) -> bool {
-    match self {
-      Self::Bytes(_) => true,
-      #[cfg(not(target_arch = "wasm32"))]
-      Self::NativeBytes(_) => true,
-      Self::Stream(_, _) => false,
-      #[cfg(not(target_arch = "wasm32"))]
-      Self::NativeStream(_, _) => false,
-    }
+    matches!(self, Self::Buffered(_))
   }
 
   fn known_len(&self) -> Option<u64> {
     match self {
-      Self::Bytes(b) => Some(b.len() as u64),
-      #[cfg(not(target_arch = "wasm32"))]
-      Self::NativeBytes(b) => Some(b.len() as u64),
+      Self::Buffered(b) => Some(b.len() as u64),
       Self::Stream(_, len) => *len,
-      #[cfg(not(target_arch = "wasm32"))]
-      Self::NativeStream(_, len) => *len,
     }
   }
 
   fn as_slice(&self) -> Option<&[u8]> {
     match self {
-      Self::Bytes(b) => Some(b.as_ref()),
-      #[cfg(not(target_arch = "wasm32"))]
-      Self::NativeBytes(b) => Some(b.as_ref()),
-      _ => None,
+      Self::Buffered(b) => Some(b.as_ref()),
+      Self::Stream(_, _) => None,
     }
   }
 }
@@ -146,42 +123,46 @@ impl Part {
   }
 
   pub fn text(value: impl Into<String>) -> Self {
-    let raw = value.into().into_bytes();
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      Self::from_body(PartBody::NativeBytes(ntex::util::Bytes::from(raw)))
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-      Self::from_body(PartBody::Bytes(Bytes::from(raw)))
-    }
+    Self::from_body(PartBody::Buffered(StreamChunk::from(value.into().into_bytes())))
   }
 
   pub fn bytes(value: impl Into<Bytes>) -> Self {
-    Self::from_body(PartBody::Bytes(value.into()))
+    #[cfg(not(target_arch = "wasm32"))]
+    let chunk = bytes_to_native(value.into());
+    #[cfg(target_arch = "wasm32")]
+    let chunk = value.into();
+    Self::from_body(PartBody::Buffered(chunk))
   }
 
   #[cfg(not(target_arch = "wasm32"))]
   pub fn native_bytes(value: impl Into<ntex::util::Bytes>) -> Self {
-    Self::from_body(PartBody::NativeBytes(value.into()))
+    Self::from_body(PartBody::Buffered(value.into()))
+  }
+
+  fn from_bytes_stream<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(stream: S, length: Option<u64>) -> Self {
+    #[cfg(not(target_arch = "wasm32"))]
+    let boxed: BoxChunkStream = Box::pin(stream.map(|r| r.map(bytes_to_native)));
+    #[cfg(target_arch = "wasm32")]
+    let boxed: BoxChunkStream = Box::pin(stream);
+    Self::from_body(PartBody::Stream(boxed, length))
   }
 
   pub fn stream<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(stream: S) -> Self {
-    Self::from_body(PartBody::Stream(Box::pin(stream), None))
+    Self::from_bytes_stream(stream, None)
   }
 
   pub fn stream_with_length<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(stream: S, length: u64) -> Self {
-    Self::from_body(PartBody::Stream(Box::pin(stream), Some(length)))
+    Self::from_bytes_stream(stream, Some(length))
   }
 
   #[cfg(not(target_arch = "wasm32"))]
   pub fn native_stream<S: Stream<Item = Result<ntex::util::Bytes, HttpError>> + Send + 'static>(stream: S) -> Self {
-    Self::from_body(PartBody::NativeStream(Box::pin(stream), None))
+    Self::from_body(PartBody::Stream(Box::pin(stream), None))
   }
 
   #[cfg(not(target_arch = "wasm32"))]
   pub fn native_stream_with_length<S: Stream<Item = Result<ntex::util::Bytes, HttpError>> + Send + 'static>(stream: S, length: u64) -> Self {
-    Self::from_body(PartBody::NativeStream(Box::pin(stream), Some(length)))
+    Self::from_body(PartBody::Stream(Box::pin(stream), Some(length)))
   }
 
   pub fn file_name(mut self, name: impl Into<String>) -> Self {
@@ -302,7 +283,7 @@ impl Form {
   }
 
   pub fn into_body(self) -> RequestBody {
-    let content_type = format!("multipart/form-data; boundary={}", self.boundary);
+    let content_type = if is_valid_http_token(&self.boundary) { format!("multipart/form-data; boundary={}", self.boundary) } else { format!("multipart/form-data; boundary=\"{}\"", self.boundary) };
     if self.parts.iter().all(|(_, p)| p.body.is_buffered()) {
       let mut total = closing_boundary_len(&self.boundary, !self.parts.is_empty());
       for (idx, (name, part)) in self.parts.iter().enumerate() {
@@ -316,10 +297,7 @@ impl Form {
         }
       }
       write_closing_boundary(&mut buf, &self.boundary, !self.parts.is_empty());
-      #[cfg(not(target_arch = "wasm32"))]
-      return RequestBody::native_bytes_with_content_type(ntex::util::Bytes::from(buf), content_type);
-      #[cfg(target_arch = "wasm32")]
-      return RequestBody::bytes_with_content_type(buf, content_type);
+      return RequestBody::from_owned_with_content_type(buf, content_type);
     }
 
     let mut total_len: Option<u64> = Some(closing_boundary_len(&self.boundary, !self.parts.is_empty()) as u64);
@@ -341,16 +319,10 @@ impl From<Form> for RequestBody {
   }
 }
 
-enum ActiveStream {
-  Bytes(BoxByteStream),
-  #[cfg(not(target_arch = "wasm32"))]
-  Native(BoxNativeByteStream),
-}
-
 enum StreamState {
   NextPart,
   YieldChunk(StreamChunk),
-  Active(ActiveStream),
+  Active(BoxChunkStream),
   Done,
 }
 
@@ -374,34 +346,24 @@ impl Stream for MultipartStream {
         StreamState::YieldChunk(chunk) => {
           return Poll::Ready(Some(Ok(chunk)));
         }
-        StreamState::Active(mut active) => {
-          let polled = match &mut active {
-            #[cfg(not(target_arch = "wasm32"))]
-            ActiveStream::Bytes(s) => s.as_mut().poll_next(cx).map(|opt| opt.map(|res| res.map(bytes_to_native))),
-            #[cfg(target_arch = "wasm32")]
-            ActiveStream::Bytes(s) => s.as_mut().poll_next(cx),
-            #[cfg(not(target_arch = "wasm32"))]
-            ActiveStream::Native(s) => s.as_mut().poll_next(cx),
-          };
-          match polled {
-            Poll::Pending => {
-              self.state = StreamState::Active(active);
-              return Poll::Pending;
-            }
-            Poll::Ready(Some(Ok(chunk))) if chunk.is_empty() => {
-              self.state = StreamState::Active(active);
-            }
-            Poll::Ready(Some(Ok(chunk))) => {
-              self.state = StreamState::Active(active);
-              return Poll::Ready(Some(Ok(chunk)));
-            }
-            Poll::Ready(Some(Err(err))) => {
-              self.state = StreamState::Done;
-              return Poll::Ready(Some(Err(err)));
-            }
-            Poll::Ready(None) => {}
+        StreamState::Active(mut active) => match active.as_mut().poll_next(cx) {
+          Poll::Pending => {
+            self.state = StreamState::Active(active);
+            return Poll::Pending;
           }
-        }
+          Poll::Ready(Some(Ok(chunk))) if chunk.is_empty() => {
+            self.state = StreamState::Active(active);
+          }
+          Poll::Ready(Some(Ok(chunk))) => {
+            self.state = StreamState::Active(active);
+            return Poll::Ready(Some(Ok(chunk)));
+          }
+          Poll::Ready(Some(Err(err))) => {
+            self.state = StreamState::Done;
+            return Poll::Ready(Some(Err(err)));
+          }
+          Poll::Ready(None) => {}
+        },
         StreamState::NextPart => {
           let Some((name, part)) = self.parts.next() else {
             let has_parts = self.part_idx > 0;
@@ -417,35 +379,9 @@ impl Stream for MultipartStream {
           let mut hdr = Vec::with_capacity(hdr_len + inline_len);
           write_part_header(&mut hdr, &self.boundary, is_first, &name, &part);
           match part.body {
-            PartBody::Bytes(b) => {
-              if b.len() <= INLINE_BUFFERED_PART_MAX {
-                hdr.extend_from_slice(&b);
-              } else {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                  self.state = StreamState::YieldChunk(bytes_to_native(b));
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                  self.state = StreamState::YieldChunk(b);
-                }
-              }
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            PartBody::NativeBytes(b) => {
-              if b.len() <= INLINE_BUFFERED_PART_MAX {
-                hdr.extend_from_slice(&b);
-              } else {
-                self.state = StreamState::YieldChunk(b);
-              }
-            }
-            PartBody::Stream(s, _) => {
-              self.state = StreamState::Active(ActiveStream::Bytes(s));
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            PartBody::NativeStream(s, _) => {
-              self.state = StreamState::Active(ActiveStream::Native(s));
-            }
+            PartBody::Buffered(b) if b.len() <= INLINE_BUFFERED_PART_MAX => hdr.extend_from_slice(&b),
+            PartBody::Buffered(b) => self.state = StreamState::YieldChunk(b),
+            PartBody::Stream(s, _) => self.state = StreamState::Active(s),
           }
           return Poll::Ready(Some(Ok(StreamChunk::from(hdr))));
         }

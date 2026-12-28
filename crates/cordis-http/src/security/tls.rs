@@ -1,32 +1,26 @@
 use serde::{Deserialize, Serialize};
 use std::{fmt, ops::Deref, sync::Arc};
+use zeroize::Zeroizing;
 pub const DEFAULT_TLS_SESSION_CACHE_CAPACITY: usize = 256;
-#[inline(never)]
-pub(crate) fn scrub_bytes(bytes: &mut [u8]) {
-  bytes.fill(0);
-  std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-#[derive(PartialEq, Eq, Hash)]
-struct ZeroizingBytes(Vec<u8>);
-impl Drop for ZeroizingBytes {
-  fn drop(&mut self) {
-    scrub_bytes(&mut self.0);
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretBytes(Arc<Zeroizing<Vec<u8>>>);
+impl std::hash::Hash for SecretBytes {
+  fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+    self.as_slice().hash(state);
   }
 }
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct SecretBytes(Arc<ZeroizingBytes>);
 impl SecretBytes {
   pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
-    Self(Arc::new(ZeroizingBytes(bytes.into())))
+    Self(Arc::new(Zeroizing::new(bytes.into())))
   }
   pub fn as_slice(&self) -> &[u8] {
-    &self.0.0
+    self.0.as_slice()
   }
   pub fn len(&self) -> usize {
-    self.0.0.len()
+    self.0.len()
   }
   pub fn is_empty(&self) -> bool {
-    self.0.0.is_empty()
+    self.0.is_empty()
   }
   pub fn ptr_eq(&self, other: &Self) -> bool {
     Arc::ptr_eq(&self.0, &other.0)
@@ -55,7 +49,7 @@ impl fmt::Debug for SecretBytes {
 }
 impl Serialize for SecretBytes {
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-    self.0.0.serialize(serializer)
+    self.0.as_slice().serialize(serializer)
   }
 }
 impl<'de> Deserialize<'de> for SecretBytes {
@@ -290,7 +284,8 @@ mod native {
           ClientIdentity::Pem { cert_chain_pem: c, private_key_pem: k } => (parse_pem_certs(c)?, parse_pem_private_key(k.as_slice())?),
           ClientIdentity::PemBundle(p) => (parse_pem_certs(p.as_slice())?, parse_pem_private_key(p.as_slice())?),
           ClientIdentity::Der { cert_chain_der: cs, private_key_der: k } if !cs.is_empty() => {
-            (cs.iter().cloned().map(CertificateDer::from).collect(), PrivateKeyDer::try_from(k.as_slice().to_vec()).map_err(|e| HttpError::config_error(format!("invalid client key DER: {e}")))?)
+            let key = PrivateKeyDer::try_from(k.as_slice()).map_err(|e| HttpError::config_error(format!("invalid client key DER: {e}")))?.clone_key();
+            (cs.iter().cloned().map(CertificateDer::from).collect(), key)
           }
           ClientIdentity::Der { .. } => return Err(HttpError::config_error("client identity DER cert chain is empty")),
         };

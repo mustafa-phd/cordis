@@ -264,19 +264,26 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for HttpProxyConnector {
 #[derive(Clone)]
 pub(super) struct ProxyConnectConnector {
   pub(super) base: ProxyBase,
-  pub(super) auth: Option<String>,
+  pub(super) auth: Option<zeroize::Zeroizing<String>>,
   pub(super) sanitized: String,
 }
 impl Service<SharedCfg, Connect<ntex::url::Url>> for ProxyConnectConnector {
   type Res = Io<Sealed>;
   type Error = NtexError<ConnectError>;
   async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
+    use std::fmt::Write as _;
     let (h, p) = proxy_target(&req, self.base.bp, "missing pinned address for proxied CONNECT")?;
     let authority = format!("{}:{p}", fmt_host(&h));
     let io = self.base.wrap_io(ctx.call(&self.base.tcp, self.base.connect_req()).await?).await?;
-    let auth_hdr = self.auth.as_deref().map_or_else(String::new, |a| format!("Proxy-Authorization: {a}\r\n"));
-    let wire = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{auth_hdr}\r\n");
-    io.encode_slice(wire.as_bytes()).map_err(|e| NtexError::from(ConnectError::Io(e)))?;
+    let mut wire = zeroize::Zeroizing::new(String::with_capacity(64 + authority.len() * 2 + self.auth.as_ref().map_or(0, |a| a.len() + 24)));
+    let _ = write!(&mut *wire, "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    if let Some(a) = self.auth.as_deref() {
+      let _ = write!(&mut *wire, "Proxy-Authorization: {a}\r\n");
+    }
+    wire.push_str("\r\n");
+    let encode_res = io.encode_slice(wire.as_bytes());
+    drop(wire);
+    encode_res.map_err(|e| NtexError::from(ConnectError::Io(e)))?;
     io.flush(true).await.map_err(|e| NtexError::from(ConnectError::Io(e)))?;
     let (status, reason) = io
       .recv(&ConnectCodec)

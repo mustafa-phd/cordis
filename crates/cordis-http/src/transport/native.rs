@@ -309,6 +309,19 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for HappyEyeballsConnector {
       .map_err(|e| NtexError::from(ConnectError::Io(e)))
   }
 }
+#[cfg(unix)]
+#[derive(Clone)]
+struct UnixSocketConnector {
+  path: String,
+}
+#[cfg(unix)]
+impl Service<SharedCfg, Connect<ntex::url::Url>> for UnixSocketConnector {
+  type Res = Io<Base>;
+  type Error = NtexError<ConnectError>;
+  async fn call(&self, _req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
+    ntex::rt::unix_connect(&self.path, ctx.st().clone()).await.map_err(|e| NtexError::from(ConnectError::Io(e)))
+  }
+}
 fn build_ntex_client<F: Filter, C: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Error = NtexError<ConnectError>> + Clone + 'static>(
   conn: C, tls: &TlsArg, cfg: SharedCfg, connect_timeout_ms: Option<u64>, with_tls: bool,
 ) -> Client {
@@ -484,10 +497,11 @@ impl HttpTransport for NtexHttpTransport {
     let ((tx, rx), n) = (oneshot::channel(), workers.len());
     let slot = if n <= 1 {
       0
-    } else if init.proxy.is_none() && url.host_str().is_none() {
+    } else if init.proxy.is_none() && init.unix_socket.is_none() && url.host_str().is_none() {
       self.next_worker.fetch_add(1, Ordering::Relaxed) % n
     } else {
       let mut h = self.worker_hasher.build_hasher();
+      init.unix_socket.as_deref().into_iter().for_each(|p| p.hash(&mut h));
       init.proxy.as_ref().into_iter().for_each(|p| ((p.is_https, p.port).hash(&mut h), crate::hash_ascii_lower(&p.host, &mut h)).1);
       crate::hash_ascii_lower(url.scheme(), &mut h);
       url.host_str().into_iter().for_each(|host| crate::hash_ascii_lower(host, &mut h));
@@ -512,17 +526,17 @@ struct PoolKeyBase(Option<[u8; 32]>, bool, u16, usize, bool, bool, Option<u64>, 
 type PoolTarget<S> = Option<(bool, bool, S, u16, Option<SocketAddr>, Option<[u8; 32]>)>;
 type PoolIsolation = Option<Option<SocketAddr>>;
 #[derive(Debug, Clone)]
-struct ClientPoolKey(PoolKeyBase, PoolTarget<String>, PoolIsolation);
+struct ClientPoolKey(PoolKeyBase, PoolTarget<String>, PoolIsolation, Option<String>);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct ClientPoolKeyRef<'a>(PoolKeyBase, PoolTarget<AsciiStr<'a>>, PoolIsolation);
+struct ClientPoolKeyRef<'a>(PoolKeyBase, PoolTarget<AsciiStr<'a>>, PoolIsolation, Option<&'a str>);
 impl ClientPoolKeyRef<'_> {
   fn to_owned(self) -> ClientPoolKey {
-    ClientPoolKey(self.0, self.1.map(|(a, b, h, p, pa, au)| (a, b, h.0.to_ascii_lowercase(), p, pa, au)), self.2)
+    ClientPoolKey(self.0, self.1.map(|(a, b, h, p, pa, au)| (a, b, h.0.to_ascii_lowercase(), p, pa, au)), self.2, self.3.map(str::to_owned))
   }
 }
 impl ClientPoolKey {
   fn as_ref(&self) -> ClientPoolKeyRef<'_> {
-    ClientPoolKeyRef(self.0, self.1.as_ref().map(|(a, b, h, p, pa, au)| (*a, *b, AsciiStr(h.as_str()), *p, *pa, *au)), self.2)
+    ClientPoolKeyRef(self.0, self.1.as_ref().map(|(a, b, h, p, pa, au)| (*a, *b, AsciiStr(h.as_str()), *p, *pa, *au)), self.2, self.3.as_deref())
   }
 }
 impl_key_lookup!(ClientPoolLookup, as_pool_ref, ClientPoolKey, ClientPoolKeyRef<'_>);
@@ -649,7 +663,7 @@ impl AuthorityTargetCache {
   }
   pub fn resolve_at(&mut self, host: &str, port: u16, addr: Option<SocketAddr>, lifetime: Duration, now: Instant) -> Option<Option<SocketAddr>> {
     let base = PoolKeyBase(None, false, 60, 4, false, false, None, 0);
-    let key = AuthorityKeyRef(ClientPoolKeyRef(base, None, None), false, AsciiStr(host), port);
+    let key = AuthorityKeyRef(ClientPoolKeyRef(base, None, None, None), false, AsciiStr(host), port);
     self.0.resolve_at(key, addr, lifetime, now)
   }
 }
@@ -695,12 +709,14 @@ fn get_or_build_client(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef<
       SharedCfg::new(if no_ka { a } else { b }).add(c).add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build()
     };
     let pbase = |p: &crate::proxy::ResolvedProxy, ph, pa| ProxyBase::new(p.host.clone(), p.port, pa, bp, ph, tls);
-    let client = match (key.1, &init.proxy) {
-      (Some((true, ph, _, _, pa, _)), Some(p)) => {
-        let conn = ProxyConnectConnector { base: pbase(p, ph, pa), auth: p.authorization.clone(), sanitized: p.sanitized_url.clone() };
+    let client = match (key.3, key.1, &init.proxy) {
+      #[cfg(unix)]
+      (Some(uds_path), _, _) => build_ntex_client(UnixSocketConnector { path: uds_path.to_owned() }, tls, cfg("cordis-http-uds-noka", "cordis-http-uds"), connect_to, true),
+      (_, Some((true, ph, _, _, pa, _)), Some(p)) => {
+        let conn = ProxyConnectConnector { base: pbase(p, ph, pa), auth: p.authorization.clone().map(zeroize::Zeroizing::new), sanitized: p.sanitized_url.clone() };
         build_ntex_client(conn, tls, cfg("cordis-http-proxy-connect-noka", "cordis-http-proxy-connect"), connect_to, true)
       }
-      (Some((false, ph, _, _, pa, _)), Some(p)) => build_ntex_client(HttpProxyConnector(pbase(p, ph, pa)), tls, cfg("cordis-http-proxy-http-noka", "cordis-http-proxy-http"), connect_to, false),
+      (_, Some((false, ph, _, _, pa, _)), Some(p)) => build_ntex_client(HttpProxyConnector(pbase(p, ph, pa)), tls, cfg("cordis-http-proxy-http-noka", "cordis-http-proxy-http"), connect_to, false),
       _ => build_ntex_client(
         HappyEyeballsConnector { block_private_ips: bp, allow_loopback: lb, preconnected: Rc::clone(&env.preconnected) },
         tls,
@@ -723,8 +739,21 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
         HttpError::config_error(format!("unsupported URL scheme '{}'", url.scheme()))
       }
     );
+    if let Some(uds) = &init.unix_socket {
+      ensure!(!uds.is_empty(), HttpError::config_error("unix_socket path must not be empty"));
+      ensure!(memchr::memchr(0, uds.as_bytes()).is_none(), HttpError::config_error("unix_socket path must not contain NUL bytes"));
+      ensure!(init.proxy.is_none(), HttpError::config_error("unix_socket cannot be combined with proxy"));
+      #[cfg(not(unix))]
+      return Err(HttpError::config_error("unix_socket is only supported on Unix platforms"));
+      ensure!(
+        !(init.block_private_ips && !init.allow_loopback),
+        HttpError::policy_denied(format!("{SSRF_BLOCKED_PREFIX} unix_socket is blocked when block_private_ips is enabled without allow_loopback"))
+      );
+    }
     let ssrf_err = |m: &str| HttpError::policy_denied(format!("{SSRF_BLOCKED_PREFIX} {m}"));
-    let resolved_pinned = if !init.block_private_ips {
+    let resolved_pinned = if init.unix_socket.is_some() {
+      None
+    } else if !init.block_private_ips {
       init.pinned_addrs.take()
     } else if let Some(addrs) = init.pinned_addrs.take() {
       ensure!(!addrs.is_empty(), ssrf_err("empty pinned address list"));
@@ -770,7 +799,7 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
     let key_tls = if init.proxy.as_ref().is_some_and(|p| !is_https && !p.is_https) { None } else { tls_digest };
     let base = PoolKeyBase(key_tls, no_ka, idle_secs, max_idle_per_host, init.block_private_ips, init.allow_loopback, connect_timeout, if init.block_private_ips { env.dns.generation() } else { 0 });
     let key_target = init.proxy.as_ref().map(|p| (is_https, p.is_https, AsciiStr(p.host.as_str()), p.port, resolved_proxy_addr, p.auth_digest()));
-    let shared_pool_key = ClientPoolKeyRef(base, key_target, None);
+    let shared_pool_key = ClientPoolKeyRef(base, key_target, None, init.unix_socket.as_deref());
     let proxy_auth = init.proxy.as_ref().filter(|_| !is_https && !init.headers.as_ntex().contains_key(&PROXY_AUTHORIZATION)).and_then(|p| p.authorization.as_deref());
     let req_timeout = init.headers_timeout.filter(|&ms| ms > 0);
     let can_retry_stale = matches!(method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS | Method::TRACE) && init.body.is_replayable() && !wants_close && !is_https;
@@ -870,7 +899,7 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       let (attempt_to, addr, is_last) = (remaining_to()?, resolved_pinned.as_ref().map(|v| v[idx]), idx + 1 == addr_count);
       winning_addr = addr;
       let isolation = if no_ka { None } else { env.authority_targets.borrow_mut().resolve(AuthorityKeyRef(shared_pool_key, is_https, AsciiStr(target_host), target_port), addr, ka_lifetime) };
-      let client = get_or_build_client(&env, &init, ClientPoolKeyRef(shared_pool_key.0, shared_pool_key.1, isolation), &tls);
+      let client = get_or_build_client(&env, &init, ClientPoolKeyRef(shared_pool_key.0, shared_pool_key.1, isolation, shared_pool_key.3), &tls);
       let take_body = |b: &mut RequestBody, clone: bool| if clone { b.try_clone_replayable().unwrap_or_else(|| std::mem::take(b)) } else { std::mem::take(b) };
       let move_hdrs = is_last && !can_retry_stale;
       let owned_hdrs = move_hdrs.then(|| std::mem::take(&mut init.headers));
@@ -908,11 +937,15 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
     let http_version = [(V::HTTP_09, HttpVersion::Http09), (V::HTTP_10, HttpVersion::Http10), (V::HTTP_11, HttpVersion::Http11), (V::HTTP_2, HttpVersion::Http2), (V::HTTP_3, HttpVersion::Http3)]
       .into_iter()
       .find_map(|(v, h)| (v == resp.version()).then_some(h));
-    let remote_addr = winning_addr.or(resolved_proxy_addr).or_else(|| init.proxy.as_ref().and_then(|p| p.host.parse().ok().map(|ip| SocketAddr::new(ip, p.port)))).or_else(|| match url.host() {
-      Some(url::Host::Ipv4(ip)) => Some(SocketAddr::new(ip.into(), target_port)),
-      Some(url::Host::Ipv6(ip)) => Some(SocketAddr::new(ip.into(), target_port)),
-      _ => None,
-    });
+    let remote_addr = if init.unix_socket.is_some() {
+      None
+    } else {
+      winning_addr.or(resolved_proxy_addr).or_else(|| init.proxy.as_ref().and_then(|p| p.host.parse().ok().map(|ip| SocketAddr::new(ip, p.port)))).or_else(|| match url.host() {
+        Some(url::Host::Ipv4(ip)) => Some(SocketAddr::new(ip.into(), target_port)),
+        Some(url::Host::Ipv6(ip)) => Some(SocketAddr::new(ip.into(), target_port)),
+        _ => None,
+      })
+    };
     let (status, status_text) = (resp.status().as_u16(), resp.status().canonical_reason().unwrap_or(""));
     let resp_headers = HttpHeaders::from_ntex_owned(std::mem::take(resp.headers_mut()));
     let is_upgrade = status == 101 || resp_headers.as_ntex().get_all(&CONNECTION).any(|v| v.to_str().is_ok_and(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))));
