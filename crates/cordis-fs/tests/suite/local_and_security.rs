@@ -2587,3 +2587,69 @@ async fn local_fs_non_recursive_watch_and_parity() {
   assert!(ev.is_some(), "expected event for single-file watch with recursive: false");
   wh_file.dispose();
 }
+
+#[tokio::test]
+async fn local_fs_watcher_parity_self_events_same_name_and_recursive_mkdir() {
+  let dir = TestDir::new("watch-parity");
+  let fs = local_fs();
+  let nonrec = WatchOptions { debounce_ms: Some(10), filter: None, recursive: false };
+  let nonrec_filt = WatchOptions { debounce_ms: Some(10), filter: Some(WatchFilter::Patterns(vec!["*.rs".into()])), recursive: false };
+
+  // 1. Non-recursive root self-events (including with a WatchFilter configured).
+  dir.mkdir("self_target");
+  let mut wh_self = WatchHarness::start(&fs, &dir.url("self_target/"), nonrec.clone()).await;
+  let mut wh_self_filt = WatchHarness::start(&fs, &dir.url("self_target/"), nonrec_filt).await;
+
+  dir.write("self_target/note.txt", "skip");
+  dir.write("self_target/hit.rs", "match");
+  let mut filt_leaked_txt = false;
+  let hit = next_matching_event(&mut wh_self_filt.rx, Duration::from_secs(3), |e| filt_leaked_txt |= e.url.as_str().ends_with("/note.txt"), |e| e.url.as_str().ends_with("/hit.rs")).await;
+  assert!(hit.is_some() && !filt_leaked_txt, "filtered watcher should match hit.rs and skip note.txt");
+
+  std::fs::remove_file(dir.join("self_target/note.txt")).unwrap();
+  std::fs::remove_file(dir.join("self_target/hit.rs")).unwrap();
+  std::fs::remove_dir(dir.join("self_target")).unwrap();
+  wh_self.expect(WatchEventKind::RemoveDir, "/self_target/").await;
+  wh_self_filt.expect(WatchEventKind::RemoveDir, "/self_target/").await;
+  wh_self.dispose();
+  wh_self_filt.dispose();
+
+  // 2. Same-name parent/file watch (foo/foo) ignores parent directory events and only emits for foo/foo.
+  dir.mkdir("foo");
+  dir.write("foo/foo", "v1");
+  let mut wh_same = WatchHarness::start(&fs, &dir.url("foo/foo"), nonrec.clone()).await;
+
+  set_mtime(&fs, dir.url("foo/").as_str(), 1_700_000_000_000).await;
+  dir.write("foo/other.txt", "sibling");
+  std::fs::remove_file(dir.join("foo/other.txt")).unwrap();
+  dir.write("foo/foo", "v2");
+  let mut misrouted = Vec::new();
+  let ev_same = next_matching_event(
+    &mut wh_same.rx,
+    Duration::from_secs(3),
+    |e| {
+      if !e.url.as_str().ends_with("/foo/foo") {
+        misrouted.push(e.clone());
+      }
+    },
+    |e| e.url.as_str().ends_with("/foo/foo"),
+  )
+  .await;
+  assert!(ev_same.is_some() && misrouted.is_empty(), "expected /foo/foo event without parent/sibling leaks: {misrouted:?}");
+  wh_same.dispose();
+
+  // 3. Recursive mkdir notifies non-recursive ancestor watcher for newly created direct child only.
+  dir.mkdir("anc");
+  let mut wh_anc = WatchHarness::start(&fs, &dir.url("anc/"), nonrec).await;
+  fs.mkdir_all(dir.url("anc/fresh/mid/leaf")).await.unwrap();
+  let mut leaked_nested = false;
+  let ev_anc = next_matching_event(
+    &mut wh_anc.rx,
+    Duration::from_secs(3),
+    |e| leaked_nested |= e.url.as_str().contains("/mid") || e.url.as_str().contains("/leaf"),
+    |e| e.kind == WatchEventKind::CreateDir && e.url.as_str().ends_with("/anc/fresh/"),
+  )
+  .await;
+  assert!(ev_anc.is_some() && !leaked_nested, "non-recursive ancestor watcher missed /anc/fresh/ or leaked nested segment");
+  wh_anc.dispose();
+}

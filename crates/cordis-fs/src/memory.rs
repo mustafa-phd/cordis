@@ -1385,7 +1385,7 @@ impl FsProvider for MemoryFs {
           st.root_mut(&loc.root, now).insert_dir(&self.inner.quota, key.clone(), now, &loc.url)?;
           Ok(((), pending_one(hw, &loc.root, &key, true, WatchEventKind::CreateDir)))
         } else {
-          let (mut cur, mut any_new) = (String::with_capacity(loc.segs.iter().map(|s| s.len() + 1).sum()), false);
+          let (mut cur, mut events) = (String::with_capacity(loc.segs.iter().map(|s| s.len() + 1).sum()), Vec::new());
           for (idx, seg) in loc.segs.iter().enumerate() {
             let is_last = idx + 1 == loc.segs.len();
             push_seg(&mut cur, seg);
@@ -1402,10 +1402,15 @@ impl FsProvider for MemoryFs {
               Some(EntryType::Directory) if is_last => return Ok(((), None)),
               Some(EntryType::Directory) => {}
               Some(_) => return Err(err(if is_last { FsErrorCode::AlreadyExists } else { FsErrorCode::NotADirectory }, &loc.url)),
-              None => (st.root_mut(&loc.root, now).insert_dir(&self.inner.quota, cur.clone(), now, &loc.url)?, any_new = true).0,
+              None => {
+                st.root_mut(&loc.root, now).insert_dir(&self.inner.quota, cur.clone(), now, &loc.url)?;
+                if hw {
+                  events.push((cur.clone(), true, WatchEventKind::CreateDir));
+                }
+              }
             }
           }
-          Ok(((), any_new.then(|| pending_one(hw, &loc.root, &cur, true, WatchEventKind::CreateDir)).flatten()))
+          Ok(((), (!events.is_empty()).then_some((loc.root, events))))
         }
       })
     })())

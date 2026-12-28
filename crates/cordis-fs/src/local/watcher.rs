@@ -195,7 +195,7 @@ impl Worker {
       || self.filter.as_ref().is_none_or(|f| {
         cand.strip_prefix(&self.root).ok().and_then(Path::to_str).is_some_and(|s| {
           let rel = if cfg!(windows) && s.contains('\\') { Cow::Owned(s.replace('\\', "/")) } else { Cow::Borrowed(s) };
-          !rel.is_empty() && is_dir.map_or_else(|| f.may_match(&rel), |d| f.matches(&rel, d))
+          rel.is_empty() || is_dir.map_or_else(|| f.may_match(&rel), |d| f.matches(&rel, d))
         })
       })
   }
@@ -237,9 +237,12 @@ impl Worker {
         return false;
       }
       if if self.is_file {
-        self.target_file.as_deref() != p.file_name()
+        p.parent() != Some(self.root.as_path()) || self.target_file.as_deref() != p.file_name()
       } else {
-        p.file_name().and_then(OsStr::to_str).is_some_and(is_temporary_file) || !p.starts_with(&self.root) || (!self.recursive && p.parent() != Some(self.root.as_path())) || !self.filter_ok(&p, None)
+        p.file_name().and_then(OsStr::to_str).is_some_and(is_temporary_file)
+          || !p.starts_with(&self.root)
+          || (!self.recursive && p != self.root && p.parent() != Some(self.root.as_path()))
+          || !self.filter_ok(&p, None)
       } {
         continue;
       }
@@ -255,7 +258,7 @@ impl Worker {
       let is_both_src = idx == 0 && matches!(ev.kind, EventKind::Modify(MK::Name(RM::Both)));
       let both_dst_is_dir = is_both_src && both_dst.as_deref().is_some_and(|dst| stat_path(self.conf.as_ref(), dst, w.url()).1);
       let kind = if is_both_src { EventKind::Modify(MK::Name(RM::From)) } else { ev.kind };
-      let was_dir = self.known_dirs.entries.contains_key(&p) || both_dst_is_dir || self.deb.pending.get(&p).is_some_and(|&(k, _)| k == WatchEventKind::RemoveDir);
+      let was_dir = (!self.is_file && p == self.root) || self.known_dirs.entries.contains_key(&p) || both_dst_is_dir || self.deb.pending.get(&p).is_some_and(|&(k, _)| k == WatchEventKind::RemoveDir);
       let classified = classify_event_kind(&kind, meta.is_some(), is_dir, was_dir);
       let cp = match &self.conf {
         Some(cs) => cs.resolve_path_buf(&p, w.url(), true).ok(),
