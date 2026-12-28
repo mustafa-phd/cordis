@@ -320,10 +320,11 @@ impl WasmStoreState {
     }
     let mut g = lock(&body.channel);
     g.finished = true;
-    if g.overflowed {
+    if g.cap.is_overflowed() {
       drop(trailer_entries);
-      let err_code = body_size_error(g.kind, g.max_bytes);
-      let msg = body_size_err_msg(g.kind.label(), g.max_bytes);
+      let max = g.cap.max_bytes();
+      let err_code = body_size_error(g.kind, max);
+      let msg = body_size_err_msg(g.kind.label(), max);
       g.fail_and_close(false, err_code.clone(), msg);
       return Ok(Err(err_code));
     }
@@ -410,8 +411,8 @@ impl WasmStoreState {
     if let Some(body_channel) = req.body_channel {
       let attached = {
         let mut g = lock(&body_channel);
-        if g.overflowed {
-          return Ok(Err(ErrorCode::HttpRequestBodySize(g.max_bytes.map(|m| m as u64))));
+        if g.cap.is_overflowed() {
+          return Ok(Err(ErrorCode::HttpRequestBodySize(g.cap.max_bytes().map(|m| m as u64))));
         }
         if g.aborted {
           return Ok(Err(ErrorCode::HttpProtocolError));

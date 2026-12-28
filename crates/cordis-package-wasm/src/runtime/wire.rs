@@ -96,6 +96,7 @@ impl Wire {
   pub(super) fn register_shared_listener(self: &Arc<Self>, ctx: &Context, owner_fiber_id: u64) -> Result<ActiveListener, String> {
     let (weak, active) = (Arc::downgrade(self), Arc::new(AtomicBool::new(false)));
     let active_cb = Arc::clone(&active);
+    let opts = if ctx.fiber().is_root() { EventOptions::default().with_global(true) } else { EventOptions::default() };
     let disposable = ctx
       .on::<WasmEvent, _>(
         move |env| {
@@ -107,7 +108,7 @@ impl Wire {
           }
           Ok::<(), CoreError>(())
         },
-        EventOptions::default().with_global(true),
+        opts,
       )
       .map_err(|e| e.to_string())?;
     Ok(ActiveListener::new(disposable, active, owner_fiber_id))

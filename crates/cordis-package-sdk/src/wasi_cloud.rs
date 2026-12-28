@@ -27,7 +27,11 @@ macro_rules! impl_wasi_methods {
   (@nat $native:expr) => { $native };
 }
 macro_rules! impl_named_debug {
-  ($($ty:ty => $name:literal, $field:ident;)*) => { $(impl fmt::Debug for $ty { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct($name).field(stringify!($field), &self.$field).finish() } })* };
+  ($($ty:ty => $name:literal, $field:ident;)*) => {
+    $(impl fmt::Debug for $ty {
+      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct($name).field(stringify!($field), &self.$field).finish() }
+    })*
+  };
 }
 /// WASI key-value (`wasi:keyvalue/{store,atomics,batch}@0.2.0-draft2`) wrapper.
 pub mod kv {
@@ -81,8 +85,12 @@ pub mod kv {
     exists(&self, key: &str) -> Result<bool, KvError> { self.bucket.exists(key).map_err(map_err) }
     list_keys(&self, cursor: Option<&str>) -> Result<KeyResponse, KvError> { self.bucket.list_keys(cursor).map(|r| KeyResponse { keys: r.keys, cursor: r.cursor }).map_err(map_err) }
     increment(&self, key: &str, delta: i64) -> Result<i64, KvError> { wit_atomics::increment(&self.bucket, key, delta).map_err(map_err) }
-    get_many(&self, keys: &[impl AsRef<str>]) -> Result<Vec<KeyValueEntry>, KvError> { wit_batch::get_many(&self.bucket, &keys.iter().map(|k| String::from(k.as_ref())).collect::<Vec<_>>()).map_err(map_err) }
-    set_many(&self, entries: &[(impl AsRef<str>, impl AsRef<[u8]>)]) -> Result<(), KvError> { wit_batch::set_many(&self.bucket, &entries.iter().map(|(k, v)| (String::from(k.as_ref()), v.as_ref().to_vec())).collect::<Vec<_>>()).map_err(map_err) }
+    get_many(&self, keys: &[impl AsRef<str>]) -> Result<Vec<KeyValueEntry>, KvError> {
+      wit_batch::get_many(&self.bucket, &keys.iter().map(|k| String::from(k.as_ref())).collect::<Vec<_>>()).map_err(map_err)
+    }
+    set_many(&self, entries: &[(impl AsRef<str>, impl AsRef<[u8]>)]) -> Result<(), KvError> {
+      wit_batch::set_many(&self.bucket, &entries.iter().map(|(k, v)| (String::from(k.as_ref()), v.as_ref().to_vec())).collect::<Vec<_>>()).map_err(map_err)
+    }
     delete_many(&self, keys: &[impl AsRef<str>]) -> Result<(), KvError> { wit_batch::delete_many(&self.bucket, &keys.iter().map(|k| String::from(k.as_ref())).collect::<Vec<_>>()).map_err(map_err) }
   }
   macro_rules! kv_typed_ops {
@@ -123,7 +131,13 @@ pub mod kv {
     new(store: &Store, key: impl Into<String>) -> Result<Self, KvError> { { let key = key.into(); wit_atomics::Cas::new(&store.bucket, &key).map(|handle| Self { key, handle }).map_err(map_err) } }
     current(&self) -> Result<Option<Vec<u8>>, KvError> { self.handle.current().map_err(map_err) }
     swap(self, value: &[u8]) -> Result<(), CasError> {
-      { let Self { key, handle } = self; wit_atomics::swap(handle, value).map_err(|err| match err { wit_atomics::CasError::StoreError(e) => CasError::StoreError(map_err(e)), wit_atomics::CasError::CasFailed(next) => CasError::CasFailed(Self { key, handle: next }) }) }; native: Err(CasError::StoreError(unsup()))
+      {
+        let Self { key, handle } = self;
+        wit_atomics::swap(handle, value).map_err(|err| match err {
+          wit_atomics::CasError::StoreError(e) => CasError::StoreError(map_err(e)),
+          wit_atomics::CasError::CasFailed(next) => CasError::CasFailed(Self { key, handle: next }),
+        })
+      }; native: Err(CasError::StoreError(unsup()))
     }
   }
   impl Cas {
@@ -187,7 +201,10 @@ pub mod logging {
       impl Level { pub const fn as_str(self) -> &'static str { match self { $(Self::$variant => $label,)* } } }
       impl fmt::Display for Level { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) } }
       #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
-      pub fn log(level: Level, context: &str, message: &str) { use super::wit::wasi::logging::logging as wit_log; wit_log::log(match level { $(Level::$variant => wit_log::Level::$variant,)* }, context, message); }
+      pub fn log(level: Level, context: &str, message: &str) {
+        use super::wit::wasi::logging::logging as wit_log;
+        wit_log::log(match level { $(Level::$variant => wit_log::Level::$variant,)* }, context, message);
+      }
       #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
       pub fn log(_level: Level, _context: &str, _message: &str) {}
       $(pub fn $fn_name(context: &str, message: &str) { log(Level::$variant, context, message); })*

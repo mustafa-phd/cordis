@@ -3,19 +3,21 @@ use super::{
   lift::{map_http_error, stream_error_from_code},
   resources::TrailersOutcome,
 };
-use crate::runtime::store::{HostHeapBudget, HostHeapReservation};
+use crate::runtime::{
+  store::{HostHeapBudget, HostHeapReservation},
+  stream_core::{BoundedAsyncQueue, ByteCapTracker, QueuePushError, wake_all},
+};
 use cordis_core::lock::lock;
 use cordis_http::{BoxByteStream, Bytes, HttpError, HttpErrorCode, ResponseBody};
 use futures_util::{FutureExt, StreamExt};
 use std::{
-  collections::VecDeque,
   future::Future,
   pin::Pin,
   sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
   },
-  task::{Context as TaskContext, Poll, Waker},
+  task::{Context as TaskContext, Poll},
   time::Duration,
 };
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
@@ -45,35 +47,31 @@ pub(super) struct BudgetedChunk {
 }
 pub(super) enum BodyChannelTransport {
   Buffered(Vec<u8>),
-  Streaming { queue: VecDeque<Result<BudgetedChunk, HttpError>>, capacity: usize, receiver_dropped: bool, reader_waker: Option<Waker>, writer_waker: Option<Waker> },
+  Streaming(BoundedAsyncQueue<BudgetedChunk, HttpError>),
 }
 pub(super) struct BodyChannel {
   pub(super) kind: BodyChannelKind,
   pub(super) transport: BodyChannelTransport,
   reservation: HostHeapReservation,
-  bytes_written: usize,
-  pub(super) max_bytes: Option<usize>,
+  pub(super) cap: ByteCapTracker,
   pub(super) finished: bool,
   pub(super) aborted: bool,
-  pub(super) overflowed: bool,
   pub(super) disallow_trailers: bool,
   pub(super) trailers: Option<ReservedHeaderEntries>,
   pub(super) trailers_tx: Option<oneshot::Sender<TrailersOutcome>>,
 }
 impl BodyChannel {
   pub(super) fn streaming_transport(capacity: usize) -> BodyChannelTransport {
-    BodyChannelTransport::Streaming { queue: VecDeque::with_capacity(capacity), capacity, receiver_dropped: false, reader_waker: None, writer_waker: None }
+    BodyChannelTransport::Streaming(BoundedAsyncQueue::with_capacity(capacity))
   }
   fn new(kind: BodyChannelKind, max_bytes: Option<usize>, transport: BodyChannelTransport, budget: &HostHeapBudget) -> Arc<Mutex<Self>> {
     Arc::new(Mutex::new(Self {
       kind,
       transport,
       reservation: budget.empty_reservation(),
-      bytes_written: 0,
-      max_bytes,
+      cap: ByteCapTracker::new(max_bytes),
       finished: false,
       aborted: false,
-      overflowed: false,
       disallow_trailers: false,
       trailers: None,
       trailers_tx: None,
@@ -117,7 +115,7 @@ impl BodyChannel {
   pub(super) fn attach_trailers_receiver(&mut self) -> WasiHttpTrailersReceiver {
     let (tx, rx) = oneshot::channel();
     if self.finished {
-      let _ = tx.send(if self.overflowed { Err(body_size_error(self.kind, self.max_bytes)) } else { Ok(self.trailers.as_ref().map(|(t, _)| t.clone())) });
+      let _ = tx.send(if self.cap.is_overflowed() { Err(body_size_error(self.kind, self.cap.max_bytes())) } else { Ok(self.trailers.as_ref().map(|(t, _)| t.clone())) });
     } else if self.aborted {
       let _ = tx.send(Err(self.kind.aborted_err()));
     } else {
@@ -133,12 +131,7 @@ impl BodyChannel {
         self.reservation.release_all();
       }
       BodyChannelTransport::Buffered(_) => {}
-      BodyChannelTransport::Streaming { queue, reader_waker, writer_waker, .. } => {
-        if let Some(err) = err {
-          queue.push_back(Err(err));
-        }
-        [reader_waker.take(), writer_waker.take()].into_iter().flatten().for_each(Waker::wake);
-      }
+      BodyChannelTransport::Streaming(queue) => wake_all(queue.close_with_error(err)),
     }
   }
 }
@@ -184,23 +177,14 @@ pub(super) fn body_size_err_msg(label: &str, max_bytes: Option<usize>) -> String
     None => format!("HTTP {label} body size limit exceeded"),
   }
 }
-fn check_body_sink_open(finished: bool, aborted: bool, overflowed: bool, kind: BodyChannelKind, max_bytes: Option<usize>) -> StreamResult<()> {
+fn check_body_sink_open(finished: bool, aborted: bool, cap: ByteCapTracker, kind: BodyChannelKind) -> StreamResult<()> {
   if finished || aborted {
     return Err(StreamError::Closed);
   }
-  if overflowed {
-    return Err(stream_error_from_code(body_size_error(kind, max_bytes)));
+  if cap.is_overflowed() {
+    return Err(stream_error_from_code(body_size_error(kind, cap.max_bytes())));
   }
   Ok(())
-}
-fn check_body_sink_advance(current: usize, add: usize, max_bytes: usize, overflowed: &mut bool, kind: BodyChannelKind) -> StreamResult<usize> {
-  match current.checked_add(add) {
-    Some(next) if next <= max_bytes => Ok(next),
-    _ => {
-      *overflowed = true;
-      Err(stream_error_from_code(body_size_error(kind, Some(max_bytes))))
-    }
-  }
 }
 fn map_stream_http_error(err: &HttpError, kind: BodyChannelKind) -> ErrorCode {
   match err.code() {
@@ -308,24 +292,17 @@ pub(super) struct BoundedWasiOutputStream {
 impl BoundedWasiOutputStream {
   fn check_open(&self) -> StreamResult<()> {
     let g = lock(&self.channel);
-    check_body_sink_open(g.finished, g.aborted, g.overflowed, g.kind, g.max_bytes)
+    check_body_sink_open(g.finished, g.aborted, g.cap, g.kind)
   }
 }
 impl_pollable!(BoundedWasiOutputStream => |self| {
   let channel = Arc::clone(&self.channel);
   Box::pin(std::future::poll_fn(move |cx| {
     let mut g = lock(&channel);
-    if g.finished || g.aborted || g.overflowed { return Poll::Ready(()); }
+    if g.finished || g.aborted || g.cap.is_overflowed() { return Poll::Ready(()); }
     match &mut g.transport {
       BodyChannelTransport::Buffered(_) => Poll::Ready(()),
-      BodyChannelTransport::Streaming { queue, capacity, receiver_dropped, writer_waker, .. } => {
-        if *receiver_dropped || queue.len() < *capacity {
-          Poll::Ready(())
-        } else {
-          *writer_waker = Some(cx.waker().clone());
-          Poll::Pending
-        }
-      }
+      BodyChannelTransport::Streaming(queue) => queue.poll_ready_write(cx),
     }
   }))
 });
@@ -335,21 +312,17 @@ impl OutputStream for BoundedWasiOutputStream {
       return Err(StreamError::Trap(wasmtime::Error::msg(format!("write chunk ({} bytes) exceeds per-chunk limit ({WASI_HTTP_WRITE_CHUNK_LIMIT} bytes)", bytes.len()))));
     }
     let mut g = lock(&self.channel);
-    let (kind, max_bytes) = (g.kind, g.max_bytes);
-    check_body_sink_open(g.finished, g.aborted, g.overflowed, kind, max_bytes)?;
-    let next = if let Some(max) = max_bytes {
-      let cur = g.bytes_written;
-      match check_body_sink_advance(cur, bytes.len(), max, &mut g.overflowed, kind) {
-        Ok(next) => next,
-        Err(err) => {
-          let msg = body_size_err_msg(kind.label(), Some(max));
-          let http_err = if matches!(kind, BodyChannelKind::Request) { HttpError::request_body_too_large(msg) } else { HttpError::response_body_too_large(msg) };
-          g.close_transport(Some(http_err));
-          return Err(err);
-        }
+    let kind = g.kind;
+    check_body_sink_open(g.finished, g.aborted, g.cap, kind)?;
+    let next = match g.cap.check_advance(bytes.len()) {
+      Ok(next) => next,
+      Err(max) => {
+        g.cap.mark_overflowed();
+        let msg = body_size_err_msg(kind.label(), Some(max));
+        let http_err = if matches!(kind, BodyChannelKind::Request) { HttpError::request_body_too_large(msg) } else { HttpError::response_body_too_large(msg) };
+        g.close_transport(Some(http_err));
+        return Err(stream_error_from_code(body_size_error(kind, Some(max))));
       }
-    } else {
-      g.bytes_written.saturating_add(bytes.len())
     };
     let mut wake_reader = None;
     let abort_budget = |g: &mut BodyChannel| {
@@ -367,23 +340,20 @@ impl OutputStream for BoundedWasiOutputStream {
             buf.extend_from_slice(&bytes);
           }
         }
-        BodyChannelTransport::Streaming { .. } => {
+        BodyChannelTransport::Streaming(_) => {
           let Some(chunk_reservation) = g.reservation.budget().try_reserve(bytes.len()) else { return Err(abort_budget(&mut g)) };
           let chunk = BudgetedChunk { bytes, _reservation: chunk_reservation };
-          if let BodyChannelTransport::Streaming { queue, capacity, receiver_dropped, reader_waker, .. } = &mut g.transport {
-            if *receiver_dropped {
-              return Err(StreamError::Closed);
+          if let BodyChannelTransport::Streaming(queue) = &mut g.transport {
+            match queue.try_push(chunk) {
+              Ok(waker) => wake_reader = waker,
+              Err(QueuePushError::ReceiverDropped) => return Err(StreamError::Closed),
+              Err(QueuePushError::Full) => return Err(StreamError::Trap(wasmtime::Error::msg("write exceeds check-write budget"))),
             }
-            if queue.len() >= *capacity {
-              return Err(StreamError::Trap(wasmtime::Error::msg("write exceeds check-write budget")));
-            }
-            queue.push_back(Ok(chunk));
-            wake_reader = reader_waker.take();
           }
         }
       }
     }
-    g.bytes_written = next;
+    g.cap.commit(next);
     drop(g);
     if let Some(w) = wake_reader {
       w.wake();
@@ -395,11 +365,11 @@ impl OutputStream for BoundedWasiOutputStream {
   }
   fn check_write(&mut self) -> StreamResult<usize> {
     let g = lock(&self.channel);
-    check_body_sink_open(g.finished, g.aborted, g.overflowed, g.kind, g.max_bytes)?;
+    check_body_sink_open(g.finished, g.aborted, g.cap, g.kind)?;
     match &g.transport {
       BodyChannelTransport::Buffered(_) => Ok(WASI_HTTP_WRITE_CHUNK_LIMIT),
-      BodyChannelTransport::Streaming { receiver_dropped: true, .. } => Err(StreamError::Closed),
-      BodyChannelTransport::Streaming { queue, capacity, .. } => Ok(if queue.len() < *capacity { WASI_HTTP_WRITE_CHUNK_LIMIT } else { 0 }),
+      BodyChannelTransport::Streaming(queue) if queue.is_receiver_dropped() => Err(StreamError::Closed),
+      BodyChannelTransport::Streaming(queue) => Ok(if queue.has_space() { WASI_HTTP_WRITE_CHUNK_LIMIT } else { 0 }),
     }
   }
 }
@@ -436,10 +406,9 @@ impl futures_util::Stream for BodyChannelStream {
       return Poll::Ready(Some(Ok(chunk.bytes)));
     }
     let mut g = lock(&self.channel);
-    if let BodyChannelTransport::Streaming { queue, writer_waker, .. } = &mut g.transport
-      && let Some(item) = queue.pop_front()
+    if let BodyChannelTransport::Streaming(queue) = &mut g.transport
+      && let Some((item, wake_writer)) = queue.pop_front()
     {
-      let wake_writer = writer_waker.take();
       drop(g);
       if let Some(w) = wake_writer {
         w.wake();
@@ -453,7 +422,7 @@ impl futures_util::Stream for BodyChannelStream {
       }
       return Poll::Ready(Some(item.map(|c| c.bytes)));
     }
-    let (overflowed, aborted, finished, max) = (g.overflowed, g.aborted, g.finished, g.max_bytes);
+    let (overflowed, aborted, finished, max) = (g.cap.is_overflowed(), g.aborted, g.finished, g.cap.max_bytes());
     if overflowed || aborted || finished {
       drop(g);
       self.done = true;
@@ -470,21 +439,15 @@ impl futures_util::Stream for BodyChannelStream {
         Poll::Ready(None)
       };
     }
-    if let BodyChannelTransport::Streaming { reader_waker, .. } = &mut g.transport {
-      *reader_waker = Some(cx.waker().clone());
+    if let BodyChannelTransport::Streaming(queue) = &mut g.transport {
+      queue.register_reader(cx);
     }
     Poll::Pending
   }
 }
 impl Drop for BodyChannelStream {
   fn drop(&mut self) {
-    let wake_writer = if let BodyChannelTransport::Streaming { receiver_dropped, writer_waker, reader_waker, .. } = &mut lock(&self.channel).transport {
-      *receiver_dropped = true;
-      *reader_waker = None;
-      writer_waker.take()
-    } else {
-      None
-    };
+    let wake_writer = if let BodyChannelTransport::Streaming(queue) = &mut lock(&self.channel).transport { queue.mark_receiver_dropped() } else { None };
     if let Some(w) = wake_writer {
       w.wake();
     }

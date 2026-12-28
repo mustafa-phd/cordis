@@ -12,6 +12,9 @@ mod common;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "../../../tests/common_cfg_val.rs"]
 pub(crate) mod common_cfg_val;
+#[cfg(all(feature = "host", feature = "wasi-cloud", not(target_arch = "wasm32")))]
+#[path = "suite/kv_wal.rs"]
+mod kv_wal;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "suite/runtime_and_loader.rs"]
 mod runtime_and_loader;

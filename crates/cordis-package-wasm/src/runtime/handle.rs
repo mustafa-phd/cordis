@@ -265,23 +265,14 @@ impl WasmPluginHandle {
     let ctx = WasmErrorContext::new(&*self.plugin_name, WasmLifecycleStage::Decode);
     if let Some(e) = ev { ctx.with_event(e) } else { ctx }
   }
-  fn err_ctx_for(plugin_name: &str, stage: WasmLifecycleStage, label: &str) -> WasmErrorContext {
-    WasmErrorContext::new(plugin_name, stage).with_event(label)
-  }
-  fn state_err_for(plugin_name: &str, stage: WasmLifecycleStage, label: &str, state: &str) -> WasmHostError {
-    WasmHostError::GuestError(format!("plugin \"{plugin_name}\" has been {state}")).with_context(Self::err_ctx_for(plugin_name, stage, label))
-  }
-  fn timeout_err_for(plugin_name: &str, stage: WasmLifecycleStage, label: &str, timeout: Duration) -> WasmHostError {
-    WasmHostError::CallTimedOut { timeout }.with_context(Self::err_ctx_for(plugin_name, stage, label).with_trap(WasmTrapKind::CallTimedOut { timeout }))
-  }
   fn call_err_ctx(&self, stage: WasmLifecycleStage, label: &str) -> WasmErrorContext {
-    Self::err_ctx_for(&self.plugin_name, stage, label)
+    WasmErrorContext::new(&*self.plugin_name, stage).with_event(label)
   }
   fn state_err(&self, stage: WasmLifecycleStage, label: &str, state: &str) -> WasmHostError {
-    Self::state_err_for(&self.plugin_name, stage, label, state)
+    WasmHostError::GuestError(format!("plugin \"{}\" has been {state}", self.plugin_name)).with_context(self.call_err_ctx(stage, label))
   }
   fn timeout_err(&self, stage: WasmLifecycleStage, label: &str, timeout: Duration) -> WasmHostError {
-    Self::timeout_err_for(&self.plugin_name, stage, label, timeout)
+    WasmHostError::CallTimedOut { timeout }.with_context(self.call_err_ctx(stage, label).with_trap(WasmTrapKind::CallTimedOut { timeout }))
   }
   fn reentrant_err(&self, stage: WasmLifecycleStage, label: &str, fiber_id: u64, active_depth: usize) -> WasmHostError {
     WasmHostError::ReentrantCall { plugin_name: self.plugin_name.to_string(), fiber_id, active_depth }.with_context(self.call_err_ctx(stage, label))
@@ -736,12 +727,16 @@ impl WasmPluginHandle {
       }
       let _ = reconcile_wasi_fuel(&mut live.store.as_context_mut());
       let mapped = match outcome {
-        None => Self::state_err_for(&plugin_name, stage, label_str, "disposed"),
-        Some(Err(dur)) => Self::timeout_err_for(&plugin_name, stage, label_str, dur),
+        None => WasmHostError::GuestError(format!("plugin \"{plugin_name}\" has been disposed")).with_context(WasmErrorContext::new(&*plugin_name, stage).with_event(label_str)),
+        Some(Err(dur)) => {
+          let ctx = WasmErrorContext::new(&*plugin_name, stage).with_event(label_str).with_trap(WasmTrapKind::CallTimedOut { timeout: dur });
+          WasmHostError::CallTimedOut { timeout: dur }.with_context(ctx)
+        }
         Some(Ok(Err(err))) => {
           if bg_overflow.load(Ordering::Acquire) {
             let _ = live.store.data_mut().flush_stdio_and_take_stderr_excerpt();
-            WasmHostError::PayloadTooLarge { actual_bytes: effective_max_body.saturating_add(1), max_bytes: effective_max_body }.with_context(Self::err_ctx_for(&plugin_name, stage, label_str))
+            WasmHostError::PayloadTooLarge { actual_bytes: effective_max_body.saturating_add(1), max_bytes: effective_max_body }
+              .with_context(WasmErrorContext::new(&*plugin_name, stage).with_event(label_str))
           } else {
             Self::map_wasmtime_call_err(&host, &plugin_name, stage, label_str, &mut live, err)
           }
@@ -892,7 +887,15 @@ impl WasmPluginHandleSlot {
   }
 }
 macro_rules! observer_atomic_getters { ($($fn:ident => $field:ident),+ $(,)?) => { impl WasmPluginObserver { $(pub fn $fn(&self) -> u64 { self.inner.$field.load(Ordering::Acquire) })+ } }; }
-observer_atomic_getters!(dropped_event_count => dropped_events, error_count => error_count, invocation_count => invocation_count, total_fuel_consumed => total_fuel_consumed, last_fuel_consumed => last_fuel_consumed, total_latency_us => total_latency_us, max_latency_us => max_latency_us);
+observer_atomic_getters!(
+  dropped_event_count => dropped_events,
+  error_count => error_count,
+  invocation_count => invocation_count,
+  total_fuel_consumed => total_fuel_consumed,
+  last_fuel_consumed => last_fuel_consumed,
+  total_latency_us => total_latency_us,
+  max_latency_us => max_latency_us,
+);
 impl WasmPluginObserver {
   pub fn new() -> Self {
     Self::default()

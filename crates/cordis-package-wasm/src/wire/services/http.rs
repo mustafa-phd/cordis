@@ -19,7 +19,7 @@ pub const MAX_HTTP_TOTAL_HEADER_BYTES: usize = 64 * 1024;
 pub const MAX_HTTP_METHOD_BYTES: usize = 64;
 const INLINE_HEADER_THRESHOLD: usize = 8;
 #[inline]
-fn with_ascii_lower<R>(name: &str, f: impl FnOnce(&str) -> R) -> R {
+pub(crate) fn with_ascii_lower<R>(name: &str, f: impl FnOnce(&str) -> R) -> R {
   if !name.bytes().any(|b| b.is_ascii_uppercase()) {
     return f(name);
   }
@@ -339,27 +339,62 @@ pub(crate) fn validate_outbound_http_method(method: &str) -> Result<&str, String
   }
   Ok(method)
 }
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "bridge-http", feature = "bridge-server", feature = "wasi-http")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeaderValidationError {
+  InvalidSyntax,
+  Forbidden,
+  ValueTooLarge,
+}
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "bridge-http", feature = "bridge-server", feature = "wasi-http")))]
+#[inline]
+pub(crate) fn validate_http_header_name(name: &str) -> Result<(), HeaderValidationError> {
+  if name.is_empty() || name.len() > MAX_HTTP_HEADER_NAME_BYTES || !is_valid_http_token(name) {
+    return Err(HeaderValidationError::InvalidSyntax);
+  }
+  if is_forbidden_http_header(name) {
+    return Err(HeaderValidationError::Forbidden);
+  }
+  Ok(())
+}
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "bridge-http", feature = "bridge-server", feature = "wasi-http")))]
+#[inline]
+pub(crate) fn validate_http_header_value_bytes(value: &[u8]) -> Result<(), HeaderValidationError> {
+  if value.len() > MAX_HTTP_HEADER_VALUE_BYTES {
+    return Err(HeaderValidationError::ValueTooLarge);
+  }
+  if !is_valid_http_field_value_bytes(value) {
+    return Err(HeaderValidationError::InvalidSyntax);
+  }
+  Ok(())
+}
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "bridge-http", feature = "bridge-server", feature = "wasi-http")))]
+#[inline]
+pub(crate) fn check_http_header_section_limits(count: usize, total_bytes: usize) -> Result<(), String> {
+  if count > MAX_HTTP_HEADERS {
+    return Err(alloc::format!("HTTP header count exceeds limit ({MAX_HTTP_HEADERS})"));
+  }
+  if total_bytes > MAX_HTTP_TOTAL_HEADER_BYTES {
+    return Err(alloc::format!("HTTP header section exceeds limit ({MAX_HTTP_TOTAL_HEADER_BYTES} bytes)"));
+  }
+  Ok(())
+}
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "bridge-http", feature = "bridge-server")))]
 pub(crate) fn validate_http_headers_bounded<'a>(headers: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> Result<(), String> {
   let (mut count, mut total_bytes) = (0usize, 0usize);
   for (name, value) in headers {
     count += 1;
-    if count > MAX_HTTP_HEADERS {
-      return Err(alloc::format!("HTTP header count exceeds limit ({MAX_HTTP_HEADERS})"));
+    check_http_header_section_limits(count, total_bytes)?;
+    match validate_http_header_name(name) {
+      Ok(()) => {}
+      Err(HeaderValidationError::Forbidden) => return Err(alloc::format!("forbidden HTTP header {name:?}")),
+      Err(HeaderValidationError::InvalidSyntax | HeaderValidationError::ValueTooLarge) => return Err(alloc::format!("invalid HTTP header name {name:?}")),
     }
-    if name.len() > MAX_HTTP_HEADER_NAME_BYTES || !is_valid_http_token(name) {
-      return Err(alloc::format!("invalid HTTP header name {name:?}"));
-    }
-    if value.len() > MAX_HTTP_HEADER_VALUE_BYTES || !is_valid_http_field_value_bytes(value) {
+    if validate_http_header_value_bytes(value).is_err() {
       return Err(alloc::format!("invalid HTTP header value for {name:?}"));
     }
-    if is_forbidden_http_header(name) {
-      return Err(alloc::format!("forbidden HTTP header {name:?}"));
-    }
     total_bytes = total_bytes.saturating_add(name.len()).saturating_add(value.len());
-    if total_bytes > MAX_HTTP_TOTAL_HEADER_BYTES {
-      return Err(alloc::format!("HTTP headers total size exceeds limit ({MAX_HTTP_TOTAL_HEADER_BYTES} bytes)"));
-    }
+    check_http_header_section_limits(count, total_bytes)?;
   }
   Ok(())
 }

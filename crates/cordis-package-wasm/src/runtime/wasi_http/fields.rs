@@ -1,10 +1,11 @@
 use super::{
-  HOST_HEAP_BUDGET_ERR, HeaderError, MAX_HTTP_HEADER_NAME_BYTES, MAX_HTTP_HEADER_VALUE_BYTES, MAX_HTTP_HEADERS, MAX_HTTP_TOTAL_HEADER_BYTES, MAX_WASI_HTTP_AUTHORITY_BYTES, MAX_WASI_HTTP_METHOD_BYTES,
+  HOST_HEAP_BUDGET_ERR, HeaderError, MAX_HTTP_HEADER_NAME_BYTES, MAX_HTTP_HEADERS, MAX_HTTP_TOTAL_HEADER_BYTES, MAX_WASI_HTTP_AUTHORITY_BYTES, MAX_WASI_HTTP_METHOD_BYTES,
   MAX_WASI_HTTP_PATH_WITH_QUERY_BYTES, MAX_WASI_HTTP_SCHEME_BYTES, ReservedHeaderEntries,
 };
 use crate::runtime::store::{HostHeapBudget, HostHeapReservation};
-use crate::wire::services::http::{is_forbidden_http_header, is_forbidden_http_trailer, is_valid_http_field_value_bytes};
-use cordis_http::is_valid_http_token;
+use crate::wire::services::http::{
+  HeaderValidationError, check_http_header_section_limits, is_forbidden_http_trailer, is_valid_http_token, validate_http_header_name, validate_http_header_value_bytes, with_ascii_lower,
+};
 use cordis_integrity::fxhash::{FxBuildHasher, FxHashMap};
 use std::sync::Arc;
 
@@ -21,44 +22,24 @@ pub(super) struct FieldsInner {
   pub(super) reservation: HostHeapReservation,
 }
 
-#[inline]
-fn with_lower_header_name<R>(name: &str, f: impl FnOnce(&str) -> R) -> Option<R> {
-  if name.len() > MAX_HTTP_HEADER_NAME_BYTES {
-    return None;
-  }
-  if !name.bytes().any(|b| b.is_ascii_uppercase()) {
-    return Some(f(name));
-  }
-  let mut buf = [0u8; MAX_HTTP_HEADER_NAME_BYTES];
-  let slice = &mut buf[..name.len()];
-  slice.copy_from_slice(name.as_bytes());
-  slice.make_ascii_lowercase();
-  std::str::from_utf8(slice).ok().map(f)
-}
-
 pub(super) fn validate_header_name(name: &str) -> Result<(), HeaderError> {
-  if name.is_empty() || name.len() > MAX_HTTP_HEADER_NAME_BYTES || !is_valid_http_token(name) {
-    return Err(HeaderError::InvalidSyntax);
-  }
-  if is_forbidden_http_header(name) {
-    return Err(HeaderError::Forbidden);
-  }
-  Ok(())
+  validate_http_header_name(name).map_err(|err| match err {
+    HeaderValidationError::Forbidden => HeaderError::Forbidden,
+    HeaderValidationError::InvalidSyntax | HeaderValidationError::ValueTooLarge => HeaderError::InvalidSyntax,
+  })
 }
 
 pub(super) fn validate_header_value(value: &[u8]) -> wasmtime::Result<Result<(), HeaderError>> {
-  if value.len() > MAX_HTTP_HEADER_VALUE_BYTES {
-    return Err(wasmtime::Error::msg("header value size limit exceeded"));
+  match validate_http_header_value_bytes(value) {
+    Ok(()) => Ok(Ok(())),
+    Err(HeaderValidationError::ValueTooLarge) => Err(wasmtime::Error::msg("header value size limit exceeded")),
+    Err(HeaderValidationError::InvalidSyntax | HeaderValidationError::Forbidden) => Ok(Err(HeaderError::InvalidSyntax)),
   }
-  if !is_valid_http_field_value_bytes(value) {
-    return Ok(Err(HeaderError::InvalidSyntax));
-  }
-  Ok(Ok(()))
 }
 
 #[inline]
 pub(super) fn is_valid_header_value_within_limit(value: &[u8]) -> bool {
-  value.len() <= MAX_HTTP_HEADER_VALUE_BYTES && is_valid_http_field_value_bytes(value)
+  validate_http_header_value_bytes(value).is_ok()
 }
 
 #[inline]
@@ -89,13 +70,7 @@ impl FieldsInner {
     Self { buckets: FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher::new()), entry_count: 0, total_bytes: 0, reservation: budget.empty_reservation() }
   }
   pub(super) fn check_header_limits(count: usize, total: usize) -> wasmtime::Result<()> {
-    if count > MAX_HTTP_HEADERS {
-      return Err(wasmtime::Error::msg(format!("header count exceeds limit ({MAX_HTTP_HEADERS})")));
-    }
-    if total > MAX_HTTP_TOTAL_HEADER_BYTES {
-      return Err(wasmtime::Error::msg(format!("header section exceeds limit ({MAX_HTTP_TOTAL_HEADER_BYTES} bytes)")));
-    }
-    Ok(())
+    check_http_header_section_limits(count, total).map_err(wasmtime::Error::msg)
   }
   pub(super) fn append_borrowed(&mut self, name: &str, value: &[u8]) -> wasmtime::Result<Result<(), HeaderError>> {
     if let Err(err) = validate_header_name(name) {
@@ -114,10 +89,13 @@ impl FieldsInner {
     }
   }
   pub(super) fn get(&self, name: &str) -> Vec<Vec<u8>> {
-    with_lower_header_name(name, |l| self.buckets.get(l).map(|b| b.values.clone())).flatten().unwrap_or_default()
+    if name.len() > MAX_HTTP_HEADER_NAME_BYTES {
+      return Vec::new();
+    }
+    with_ascii_lower(name, |l| self.buckets.get(l).map(|b| b.values.clone())).unwrap_or_default()
   }
   pub(super) fn has(&self, name: &str) -> bool {
-    with_lower_header_name(name, |l| self.buckets.contains_key(l)).unwrap_or(false)
+    name.len() <= MAX_HTTP_HEADER_NAME_BYTES && with_ascii_lower(name, |l| self.buckets.contains_key(l))
   }
   fn clone_exact(&self, budget: &HostHeapBudget) -> wasmtime::Result<Self> {
     let reservation = budget.try_reserve(self.total_bytes).ok_or_else(|| wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR))?;

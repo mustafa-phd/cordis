@@ -249,7 +249,7 @@ pub(crate) fn reject_unbound_policy_overrides(manifest: Option<&WasmPluginManife
 }
 #[cfg(not(target_arch = "wasm32"))]
 fn has_ext_ci(name: &str, exts: &[&str]) -> bool {
-  exts.iter().any(|ext| name.len() >= ext.len() && name.as_bytes()[name.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes()))
+  exts.iter().any(|ext| crate::wasm_policy::ends_with_ascii_ci(name, ext))
 }
 #[cfg(not(target_arch = "wasm32"))]
 fn trust_path_io_err(path: &Path, msg: impl std::fmt::Display) -> IntegrityError {

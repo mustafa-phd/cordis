@@ -401,8 +401,7 @@ struct InboundRequestStreamState {
   stream: Option<BoxByteStream>,
   pending: Vec<u8>,
   pending_offset: usize,
-  bytes_read: usize,
-  max_bytes: usize,
+  cap: crate::runtime::stream_core::ByteCapTracker,
   closed: bool,
 }
 struct InboundRequestStreamHandle {
@@ -709,8 +708,7 @@ impl ServerRouteRegistry {
                 stream: Some(body_stream),
                 pending: Vec::new(),
                 pending_offset: 0,
-                bytes_read: 0,
-                max_bytes: max_inbound_bytes,
+                cap: crate::runtime::stream_core::ByteCapTracker::new(Some(max_inbound_bytes)),
                 closed: false,
               }),
             });
@@ -884,23 +882,29 @@ pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
           let limit = super::compute_stream_chunk_limit(max_bytes, req.max_bytes);
           let mut state = handle.state.lock().await;
           if state.closed { return Err(format!("HTTP request body stream {} is already closed", req.stream_id)); }
-          let InboundRequestStreamState { stream, pending, pending_offset, bytes_read, max_bytes: max_inbound, .. } = &mut *state;
+          let InboundRequestStreamState { stream, pending, pending_offset, cap, .. } = &mut *state;
           let Some(stream) = stream.as_mut() else {
             close_inbound_state(state, &registry.inner, req.stream_id);
             return encode_rpc_bounded(&super::BorrowedHttpStreamReadResponse { chunk: &[], eof: true }, max_bytes);
           };
           let outcome = super::read_bounded_stream_chunk(
             stream,
-            super::StreamReadBuffer { pending, offset: pending_offset, bytes_read },
-            super::StreamReadLimits { max_total_bytes: *max_inbound, chunk_limit: limit, max_rpc_bytes: max_bytes, deadline: handle.deadline },
+            super::StreamReadBuffer { pending, offset: pending_offset, cap },
+            super::StreamReadLimits { chunk_limit: limit, max_rpc_bytes: max_bytes, deadline: handle.deadline },
             |chunk, cap| encode_rpc_bounded(&super::BorrowedHttpStreamReadResponse { chunk, eof: false }, cap),
             |cap| format!("HTTP request body stream {} exceeds maximum cumulative inbound size ({cap} bytes)", req.stream_id),
           )
           .await;
           match outcome {
             super::StreamReadOutcome::Chunk(out) => Ok(out),
-            super::StreamReadOutcome::Eof => { close_inbound_state(state, &registry.inner, req.stream_id); encode_rpc_bounded(&super::BorrowedHttpStreamReadResponse { chunk: &[], eof: true }, max_bytes) }
-            super::StreamReadOutcome::Timeout => { close_inbound_state(state, &registry.inner, req.stream_id); Err(format!("HTTP request body stream {} timed out after {}ms", req.stream_id, handle.timeout_ms)) }
+            super::StreamReadOutcome::Eof => {
+              close_inbound_state(state, &registry.inner, req.stream_id);
+              encode_rpc_bounded(&super::BorrowedHttpStreamReadResponse { chunk: &[], eof: true }, max_bytes)
+            }
+            super::StreamReadOutcome::Timeout => {
+              close_inbound_state(state, &registry.inner, req.stream_id);
+              Err(format!("HTTP request body stream {} timed out after {}ms", req.stream_id, handle.timeout_ms))
+            }
             super::StreamReadOutcome::Overflow(msg) => { close_inbound_state(state, &registry.inner, req.stream_id); handle.overflowed.store(true, Ordering::Release); Err(msg) }
             super::StreamReadOutcome::StreamErr(err) => {
               close_inbound_state(state, &registry.inner, req.stream_id);

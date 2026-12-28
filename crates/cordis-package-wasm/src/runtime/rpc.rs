@@ -359,7 +359,12 @@ impl WasmRpcCallerContext {
 }
 macro_rules! caller_cap_setters {
   ($($fn:ident => $field:ident);+ $(;)?) => {
-    impl WasmRpcCallerContext { $(pub fn $fn(mut self, v: Arc<HashSet<String>>) -> Self { Arc::make_mut(self.capabilities.get_or_insert_with(|| Arc::new(WasmCapabilitySet::deny_all()))).$field = CapStringSet::from_arc(v); self })+ }
+    impl WasmRpcCallerContext {
+      $(pub fn $fn(mut self, v: Arc<HashSet<String>>) -> Self {
+        Arc::make_mut(self.capabilities.get_or_insert_with(|| Arc::new(WasmCapabilitySet::deny_all()))).$field = CapStringSet::from_arc(v);
+        self
+      })+
+    }
   };
 }
 caller_cap_setters! { with_allowed_inject => allowed_inject; with_allowed_env => allowed_env; with_allowed_kv_stores => allowed_kv_stores; with_allowed_variables => allowed_variables; }

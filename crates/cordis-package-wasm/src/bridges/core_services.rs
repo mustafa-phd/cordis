@@ -34,15 +34,14 @@ where
   let mut sorted: Vec<String> = allow.iter().cloned().collect();
   sorted.sort();
   let sorted_keys: Arc<[String]> = sorted.into();
-  let (use_linear, allow, reader) = (sorted_keys.len() <= 16, Arc::new(allow), Arc::new(reader));
+  let (allow, reader) = (Arc::new(allow), Arc::new(reader));
   WasmRpcService::new_sync_borrowed_with_context(SERVICE_ENV, move |caller, method, payload| {
     let max_bytes = caller.max_payload_bytes();
     match method {
       "get" => {
         let key = decode_postcard_single_str_bounded(payload, max_bytes)?;
         caller.check_env_key(key)?;
-        let allowed = if use_linear { sorted_keys.iter().any(|k| k.len() == key.len() && k == key) } else { allow.contains(key) };
-        if !allowed {
+        if !allow.contains(key) {
           return Err(format!("env key {key:?} is not in host allowlist"));
         }
         let value = reader(key);

@@ -1,3 +1,8 @@
+macro_rules! ready_ret {
+  ($val:expr) => {
+    return Box::new(std::future::ready($val))
+  };
+}
 mod capability;
 mod engine;
 mod handle;
@@ -6,6 +11,8 @@ pub(crate) mod http_policy;
 mod loader;
 mod rpc;
 mod store;
+#[cfg(any(feature = "wasi-http", feature = "bridge-http", feature = "bridge-server"))]
+pub(crate) mod stream_core;
 #[cfg(feature = "wasi-cloud")]
 mod wasi_cloud;
 #[cfg(feature = "wasi-http")]

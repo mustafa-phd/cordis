@@ -631,7 +631,11 @@ macro_rules! define_router {
           .collect();
         $name { root, middlewares, state: () }
       }
-      define_router!(@verbs ($($aty),+), [$($r_gen : $r_bound),*], $ret_ty; get/get_with_state => Get, post/post_with_state => Post, put/put_with_state => Put, patch/patch_with_state => Patch, delete/delete_with_state => Delete, head/head_with_state => Head, options/options_with_state => Options);
+      define_router!(@verbs ($($aty),+), [$($r_gen : $r_bound),*], $ret_ty;
+        get/get_with_state => Get, post/post_with_state => Post, put/put_with_state => Put,
+        patch/patch_with_state => Patch, delete/delete_with_state => Delete,
+        head/head_with_state => Head, options/options_with_state => Options
+      );
       #[inline]
       pub fn handle(&$self, $req: $req_ty $(, $w: $w_ty)?) -> $h_ret {
         $($init)?
@@ -685,7 +689,8 @@ define_router!(
   }
 );
 define_router!(
-  StreamingRouter, StatefulStreamingRouteHandler, StatefulStreamingRouteMiddleware, StreamingRouteNext, StatefulStreamingRouteNext, (req: StreamingRequest, params: RouteParams, writer: ResponseWriter), [], Result<(), HttpError>, Result<(), HttpError>;
+  StreamingRouter, StatefulStreamingRouteHandler, StatefulStreamingRouteMiddleware, StreamingRouteNext, StatefulStreamingRouteNext,
+    (req: StreamingRequest, params: RouteParams, writer: ResponseWriter), [], Result<(), HttpError>, Result<(), HttpError>;
   box_handler(handler) => Box::new(move |req, params, writer, _: &S| handler(req, params, writer));
   box_stateful(handler) => Box::new(handler);
   arc_mw(mw) => Arc::new(move |req, params, writer, state: &S, next: StatefulStreamingRouteNext<'_, S>| mw(req, params, writer, &|r, p, w| next(r, p, w, state)));

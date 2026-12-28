@@ -111,11 +111,6 @@ struct BorrowedOutgoingDatagram {
   #[component(name = "remote-address")]
   remote_address: Option<sockets::network::IpSocketAddress>,
 }
-macro_rules! ready_ret {
-  ($val:expr) => {
-    return Box::new(std::future::ready($val))
-  };
-}
 macro_rules! wasi_view {
   ($s:expr, table) => {
     &mut $s.wasi_table
@@ -140,24 +135,101 @@ macro_rules! meter_methods {
   ($($tr:ident)::+, $view:ident; $( $item:tt )*) => { impl $($tr)::+ for MeteredWasi<'_> { meter_methods!(@all [$($tr)::+] $view; $($item)*); } };
   (@all [$($tr:ident)::+] $view:ident;) => {};
   (@all [$($tr:ident)::+] $view:ident; $head:tt $($tail:tt)*) => { meter_methods!(@one $($tr)::+, $view, $head); meter_methods!(@all [$($tr)::+] $view; $($tail)*); };
-  (@one $($tr:ident)::+, $view:ident, (sync $charge:ident $label:literal fn $fn:ident($($a:ident : $t:ty),*) -> $ret:ty)) => { fn $fn(&mut self, $($a: $t),*) -> $ret { self.$charge($label)?; $($tr)::+::$fn(wasi_view!(self.0, $view), $($a),*) } };
-  (@one $($tr:ident)::+, $view:ident, (async $charge:ident $label:literal fn $fn:ident($($a:ident : $t:ty),*) -> $ret:ty)) => { async fn $fn(&mut self, $($a: $t),*) -> $ret { self.$charge($label)?; $($tr)::+::$fn(wasi_view!(self.0, $view), $($a),*).await } };
-  (@one $($tr:ident)::+, $view:ident, (raw_sync fn $fn:ident($($a:ident : $t:ty),*) -> $ret:ty)) => { fn $fn(&mut self, $($a: $t),*) -> $ret { $($tr)::+::$fn(wasi_view!(self.0, $view), $($a),*) } };
-  (@one $($tr:ident)::+, $view:ident, (sync_random $label:literal fn $fn:ident($a:ident : $t:ty) -> $ret:ty)) => { fn $fn(&mut self, $a: $t) -> $ret { self.charge($label)?; self.check_random_len($a, $label)?; $($tr)::+::$fn(wasi_view!(self.0, $view), $a) } };
-  (@one $($tr:ident)::+, $view:ident, (pollable $label:literal fn $fn:ident($($a:ident : $t:ty),*))) => { fn $fn(&mut self, $($a: $t),*) -> wasmtime::Result<Resource<io::poll::Pollable>> { self.track_pollable($label, |s| $($tr)::+::$fn(wasi_view!(s, $view), $($a),*)) } };
-  (@one $($tr:ident)::+, $view:ident, (tcp_sock $charge:ident $wit:literal fn $fn:ident($($a:ident : $t:ty),*) -> $ret:ty)) => { fn $fn(&mut self, this: Resource<sockets::tcp::TcpSocket>, $($a: $t),*) -> $ret { self.$charge(concat!("wasi:sockets/tcp.tcp-socket.", $wit))?; $($tr)::+::$fn(wasi_view!(self.0, $view), this, $($a),*) } };
-  (@one $($tr:ident)::+, $view:ident, (drop_track $kind:ident $t:ty)) => { fn drop(&mut self, this: Resource<$t>) -> wasmtime::Result<()> { self.0.wasi_transient_resources.untrack(TransientKind::$kind, this.rep()); $($tr)::+::drop(wasi_view!(self.0, $view), this) } };
+  (@one $($tr:ident)::+, $view:ident, (sync $charge:ident $label:literal fn $fn:ident($($a:ident : $t:ty),*) -> $ret:ty)) => {
+    fn $fn(&mut self, $($a: $t),*) -> $ret { self.$charge($label)?; $($tr)::+::$fn(wasi_view!(self.0, $view), $($a),*) }
+  };
+  (@one $($tr:ident)::+, $view:ident, (async $charge:ident $label:literal fn $fn:ident($($a:ident : $t:ty),*) -> $ret:ty)) => {
+    async fn $fn(&mut self, $($a: $t),*) -> $ret { self.$charge($label)?; $($tr)::+::$fn(wasi_view!(self.0, $view), $($a),*).await }
+  };
+  (@one $($tr:ident)::+, $view:ident, (raw_sync fn $fn:ident($($a:ident : $t:ty),*) -> $ret:ty)) => {
+    fn $fn(&mut self, $($a: $t),*) -> $ret { $($tr)::+::$fn(wasi_view!(self.0, $view), $($a),*) }
+  };
+  (@one $($tr:ident)::+, $view:ident, (sync_random $label:literal fn $fn:ident($a:ident : $t:ty) -> $ret:ty)) => {
+    fn $fn(&mut self, $a: $t) -> $ret { self.charge($label)?; self.check_random_len($a, $label)?; $($tr)::+::$fn(wasi_view!(self.0, $view), $a) }
+  };
+  (@one $($tr:ident)::+, $view:ident, (pollable $label:literal fn $fn:ident($($a:ident : $t:ty),*))) => {
+    fn $fn(&mut self, $($a: $t),*) -> wasmtime::Result<Resource<io::poll::Pollable>> { self.track_pollable($label, |s| $($tr)::+::$fn(wasi_view!(s, $view), $($a),*)) }
+  };
+  (@one $($tr:ident)::+, $view:ident, (tcp_sock $charge:ident $wit:literal fn $fn:ident($($a:ident : $t:ty),*) -> $ret:ty)) => {
+    fn $fn(&mut self, this: Resource<sockets::tcp::TcpSocket>, $($a: $t),*) -> $ret {
+      self.$charge(concat!("wasi:sockets/tcp.tcp-socket.", $wit))?;
+      $($tr)::+::$fn(wasi_view!(self.0, $view), this, $($a),*)
+    }
+  };
+  (@one $($tr:ident)::+, $view:ident, (drop_track $kind:ident $t:ty)) => {
+    fn drop(&mut self, this: Resource<$t>) -> wasmtime::Result<()> {
+      self.0.wasi_transient_resources.untrack(TransientKind::$kind, this.rep());
+      $($tr)::+::drop(wasi_view!(self.0, $view), this)
+    }
+  };
 }
 macro_rules! wrap_wasi {
-  (sync $inst:expr, $view:ident, $map:ident, $pfx:literal; $($op:literal, $tr:ident :: $meth:ident ($($a:ident : $t:ty),*);)+) => { $($inst.func_wrap(concat!("[method]", $op), |mut store, ($($a,)*): ($($t,)*)| { charge_wasi_store(&mut store, concat!($pfx, ".", $op))?; let res = $tr::$meth(wasi_view!(store.data_mut(), $view), $($a),*); $map(store.data_mut(), res) })?;)+ };
-  (sync_clamp $inst:expr, $view:ident, $map:ident, $pfx:literal, |$s:ident| $cap:expr; $($op:literal, $tr:ident :: $meth:ident ($($a:ident : $t:ty),*) clamp $clamped:ident;)+) => { $($inst.func_wrap(concat!("[method]", $op), |mut store, ($($a,)*): ($($t,)*)| { charge_wasi_store(&mut store, concat!($pfx, ".", $op))?; let $clamped = $clamped.min({ let $s = store.data(); $cap }); let res = $tr::$meth(wasi_view!(store.data_mut(), $view), $($a),*); $map(store.data_mut(), res) })?;)+ };
-  (async $inst:expr, $view:ident, $map:ident, $pfx:literal; $($op:literal, $tr:ident :: $meth:ident ($($a:ident : $t:ty),*);)+) => { $($inst.func_wrap_async(concat!("[method]", $op), |mut store, ($($a,)*): ($($t,)*)| { if let Err(err) = charge_wasi_store(&mut store, concat!($pfx, ".", $op)) { ready_ret!(Err(err)); } Box::new(async move { let res = $tr::$meth(wasi_view!(store.data_mut(), $view), $($a),*).await; $map(store.data_mut(), res) }) })?;)+ };
-  (async_clamp $inst:expr, $view:ident, $map:ident, $pfx:literal, |$s:ident| $cap:expr; $($op:literal, $tr:ident :: $meth:ident ($($a:ident : $t:ty),*) clamp $clamped:ident;)+) => { $($inst.func_wrap_async(concat!("[method]", $op), |mut store, ($($a,)*): ($($t,)*)| { if let Err(err) = charge_wasi_store(&mut store, concat!($pfx, ".", $op)) { ready_ret!(Err(err)); } let $clamped = $clamped.min({ let $s = store.data(); $cap }); Box::new(async move { let res = $tr::$meth(wasi_view!(store.data_mut(), $view), $($a),*).await; $map(store.data_mut(), res) }) })?;)+ };
-  (subscribe $inst:expr, $view:ident, $pfx:literal; $($op:literal, $res_ty:ty, $($tr:ident)::+;)+) => { $($inst.func_wrap(concat!("[method]", $op), |mut store, (this,): (Resource<$res_ty>,)| { charge_wasi_store(&mut store, concat!($pfx, ".", $op))?; let res = $($tr)::+::subscribe(wasi_view!(store.data_mut(), $view), this)?; store.data_mut().wasi_transient_resources.track(TransientKind::Pollable, res.rep()); Ok((res,)) })?;)+ };
-  (raw_sync $inst:expr, $view:ident, $pfx:literal; $($wit:literal, $op:literal, $($func:ident)::+ ($($a:ident : $t:ty),*);)+) => { $($inst.func_wrap($wit, |mut store, ($($a,)*): ($($t,)*)| { charge_wasi_store(&mut store, concat!($pfx, ".", $op))?; Ok(($($func)::+(wasi_view!(store.data_mut(), $view), $($a),*)?,)) })?;)+ };
-  (raw_async $inst:expr, $view:ident, $pfx:literal; $($wit:literal, $op:literal, $($func:ident)::+ ($($a:ident : $t:ty),*);)+) => { $($inst.func_wrap_async($wit, |mut store, ($($a,)*): ($($t,)*)| { if let Err(err) = charge_wasi_store(&mut store, concat!($pfx, ".", $op)) { ready_ret!(Err(err)); } Box::new(async move { Ok(($($func)::+(wasi_view!(store.data_mut(), $view), $($a),*).await?,)) }) })?;)+ };
-  (drop_sync $inst:expr, $view:ident, $wit:literal, $res_ty:ty, $kind:ident, $($tr:ident)::+) => { $inst.resource($wit, ResourceType::host::<$res_ty>(), |mut store, rep| { store.data_mut().wasi_transient_resources.untrack(TransientKind::$kind, rep); $($tr)::+::drop(wasi_view!(store.data_mut(), $view), Resource::new_own(rep)) })?; };
-  (drop_async $inst:expr, $view:ident, $wit:literal, $res_ty:ty, $kind:ident, $($tr:ident)::+) => { $inst.resource_async($wit, ResourceType::host::<$res_ty>(), |mut store, rep| Box::new(async move { store.data_mut().wasi_transient_resources.untrack(TransientKind::$kind, rep); $($tr)::+::drop(wasi_view!(store.data_mut(), $view), Resource::new_own(rep)).await }))?; };
+  (sync $inst:expr, $view:ident, $map:ident, $pfx:literal; $($op:literal, $tr:ident :: $meth:ident ($($a:ident : $t:ty),*);)+) => {
+    $($inst.func_wrap(concat!("[method]", $op), |mut store, ($($a,)*): ($($t,)*)| {
+      charge_wasi_store(&mut store, concat!($pfx, ".", $op))?;
+      let res = $tr::$meth(wasi_view!(store.data_mut(), $view), $($a),*);
+      $map(store.data_mut(), res)
+    })?;)+
+  };
+  (sync_clamp $inst:expr, $view:ident, $map:ident, $pfx:literal, |$s:ident| $cap:expr; $($op:literal, $tr:ident :: $meth:ident ($($a:ident : $t:ty),*) clamp $clamped:ident;)+) => {
+    $($inst.func_wrap(concat!("[method]", $op), |mut store, ($($a,)*): ($($t,)*)| {
+      charge_wasi_store(&mut store, concat!($pfx, ".", $op))?;
+      let $clamped = $clamped.min({ let $s = store.data(); $cap });
+      let res = $tr::$meth(wasi_view!(store.data_mut(), $view), $($a),*);
+      $map(store.data_mut(), res)
+    })?;)+
+  };
+  (async $inst:expr, $view:ident, $map:ident, $pfx:literal; $($op:literal, $tr:ident :: $meth:ident ($($a:ident : $t:ty),*);)+) => {
+    $($inst.func_wrap_async(concat!("[method]", $op), |mut store, ($($a,)*): ($($t,)*)| {
+      if let Err(err) = charge_wasi_store(&mut store, concat!($pfx, ".", $op)) { ready_ret!(Err(err)); }
+      Box::new(async move {
+        let res = $tr::$meth(wasi_view!(store.data_mut(), $view), $($a),*).await;
+        $map(store.data_mut(), res)
+      })
+    })?;)+
+  };
+  (async_clamp $inst:expr, $view:ident, $map:ident, $pfx:literal, |$s:ident| $cap:expr; $($op:literal, $tr:ident :: $meth:ident ($($a:ident : $t:ty),*) clamp $clamped:ident;)+) => {
+    $($inst.func_wrap_async(concat!("[method]", $op), |mut store, ($($a,)*): ($($t,)*)| {
+      if let Err(err) = charge_wasi_store(&mut store, concat!($pfx, ".", $op)) { ready_ret!(Err(err)); }
+      let $clamped = $clamped.min({ let $s = store.data(); $cap });
+      Box::new(async move {
+        let res = $tr::$meth(wasi_view!(store.data_mut(), $view), $($a),*).await;
+        $map(store.data_mut(), res)
+      })
+    })?;)+
+  };
+  (subscribe $inst:expr, $view:ident, $pfx:literal; $($op:literal, $res_ty:ty, $($tr:ident)::+;)+) => {
+    $($inst.func_wrap(concat!("[method]", $op), |mut store, (this,): (Resource<$res_ty>,)| {
+      charge_wasi_store(&mut store, concat!($pfx, ".", $op))?;
+      let res = $($tr)::+::subscribe(wasi_view!(store.data_mut(), $view), this)?;
+      store.data_mut().wasi_transient_resources.track(TransientKind::Pollable, res.rep());
+      Ok((res,))
+    })?;)+
+  };
+  (raw_sync $inst:expr, $view:ident, $pfx:literal; $($wit:literal, $op:literal, $($func:ident)::+ ($($a:ident : $t:ty),*);)+) => {
+    $($inst.func_wrap($wit, |mut store, ($($a,)*): ($($t,)*)| {
+      charge_wasi_store(&mut store, concat!($pfx, ".", $op))?;
+      Ok(($($func)::+(wasi_view!(store.data_mut(), $view), $($a),*)?,))
+    })?;)+
+  };
+  (raw_async $inst:expr, $view:ident, $pfx:literal; $($wit:literal, $op:literal, $($func:ident)::+ ($($a:ident : $t:ty),*);)+) => {
+    $($inst.func_wrap_async($wit, |mut store, ($($a,)*): ($($t,)*)| {
+      if let Err(err) = charge_wasi_store(&mut store, concat!($pfx, ".", $op)) { ready_ret!(Err(err)); }
+      Box::new(async move { Ok(($($func)::+(wasi_view!(store.data_mut(), $view), $($a),*).await?,)) })
+    })?;)+
+  };
+  (drop_sync $inst:expr, $view:ident, $wit:literal, $res_ty:ty, $kind:ident, $($tr:ident)::+) => {
+    $inst.resource($wit, ResourceType::host::<$res_ty>(), |mut store, rep| {
+      store.data_mut().wasi_transient_resources.untrack(TransientKind::$kind, rep);
+      $($tr)::+::drop(wasi_view!(store.data_mut(), $view), Resource::new_own(rep))
+    })?;
+  };
+  (drop_async $inst:expr, $view:ident, $wit:literal, $res_ty:ty, $kind:ident, $($tr:ident)::+) => {
+    $inst.resource_async($wit, ResourceType::host::<$res_ty>(), |mut store, rep| Box::new(async move {
+      store.data_mut().wasi_transient_resources.untrack(TransientKind::$kind, rep);
+      $($tr)::+::drop(wasi_view!(store.data_mut(), $view), Resource::new_own(rep)).await
+    }))?;
+  };
 }
 
 impl io::error::Host for MeteredWasi<'_> {}
@@ -202,9 +274,15 @@ impl cli::terminal_input::Host for MeteredWasi<'_> {}
 meter_methods!(cli::terminal_input::HostTerminalInput, cli; (raw_sync fn drop(r: Resource<cli::terminal_input::TerminalInput>) -> wasmtime::Result<()>));
 impl cli::terminal_output::Host for MeteredWasi<'_> {}
 meter_methods!(cli::terminal_output::HostTerminalOutput, cli; (raw_sync fn drop(r: Resource<cli::terminal_output::TerminalOutput>) -> wasmtime::Result<()>));
-meter_methods!(cli::terminal_stdin::Host, cli; (sync charge "wasi:cli/terminal-stdin.get-terminal-stdin" fn get_terminal_stdin() -> wasmtime::Result<Option<Resource<cli::terminal_input::TerminalInput>>>));
-meter_methods!(cli::terminal_stdout::Host, cli; (sync charge "wasi:cli/terminal-stdout.get-terminal-stdout" fn get_terminal_stdout() -> wasmtime::Result<Option<Resource<cli::terminal_output::TerminalOutput>>>));
-meter_methods!(cli::terminal_stderr::Host, cli; (sync charge "wasi:cli/terminal-stderr.get-terminal-stderr" fn get_terminal_stderr() -> wasmtime::Result<Option<Resource<cli::terminal_output::TerminalOutput>>>));
+meter_methods!(cli::terminal_stdin::Host, cli;
+  (sync charge "wasi:cli/terminal-stdin.get-terminal-stdin" fn get_terminal_stdin() -> wasmtime::Result<Option<Resource<cli::terminal_input::TerminalInput>>>)
+);
+meter_methods!(cli::terminal_stdout::Host, cli;
+  (sync charge "wasi:cli/terminal-stdout.get-terminal-stdout" fn get_terminal_stdout() -> wasmtime::Result<Option<Resource<cli::terminal_output::TerminalOutput>>>)
+);
+meter_methods!(cli::terminal_stderr::Host, cli;
+  (sync charge "wasi:cli/terminal-stderr.get-terminal-stderr" fn get_terminal_stderr() -> wasmtime::Result<Option<Resource<cli::terminal_output::TerminalOutput>>>)
+);
 meter_methods!(filesystem::preopens::Host, fs;
   (sync charge "wasi:filesystem/preopens.get-directories" fn get_directories() -> wasmtime::Result<Vec<(Resource<filesystem::types::Descriptor>, String)>>)
 );
@@ -399,7 +477,10 @@ fn add_borrowed_filesystem_types(linker: &mut Linker<WasmStoreState>) -> wasmtim
   wrap_wasi!(drop_sync inst, fs, "descriptor", Descriptor, Descriptor, HostDescriptor);
   wrap_wasi!(drop_sync inst, fs, "directory-entry-stream", DirectoryEntryStream, DirStream, HostDirectoryEntryStream);
   wrap_wasi!(raw_sync inst, fs, "wasi:filesystem/types"; "filesystem-error-code", "filesystem-error-code", filesystem::types::Host::filesystem_error_code(err: Resource<io::error::Error>););
-  wrap_wasi!(raw_async inst, fs, "wasi:filesystem/types"; "[method]descriptor.is-same-object", "descriptor.is-same-object", HostDescriptor::is_same_object(fd: Resource<Descriptor>, other: Resource<Descriptor>););
+  wrap_wasi!(
+    raw_async inst, fs, "wasi:filesystem/types";
+    "[method]descriptor.is-same-object", "descriptor.is-same-object", HostDescriptor::is_same_object(fd: Resource<Descriptor>, other: Resource<Descriptor>);
+  );
   wrap_wasi!(async inst, fs, map_fs_result, "wasi:filesystem/types";
     "descriptor.advise", HostDescriptor::advise(fd: Resource<Descriptor>, offset: Filesize, len: Filesize, advice: Advice);
     "descriptor.sync-data", HostDescriptor::sync_data(fd: Resource<Descriptor>);

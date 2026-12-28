@@ -129,8 +129,16 @@ macro_rules! impl_timeout_ms {
 impl_timeout_ms! { connect_timeout_ms => connect_timeout_ns; first_byte_timeout_ms => first_byte_timeout_ns; between_bytes_timeout_ms => between_bytes_timeout_ns; }
 macro_rules! impl_http_header_methods {
   () => {
-    impl_http_header_methods!(@mut header => append(name: impl Into<String>, value: impl Into<String>); set_header => set(name: impl Into<String>, value: impl Into<String>); remove_header => remove(name: &str););
-    impl_http_header_methods!(@ref headers_iter() -> HttpHeadersIter<'_> => iter(); header_value(name: &str) -> Option<&str> => get(name); validate_headers() -> Result<(), &'static str> => validate(););
+    impl_http_header_methods!(@mut
+      header => append(name: impl Into<String>, value: impl Into<String>);
+      set_header => set(name: impl Into<String>, value: impl Into<String>);
+      remove_header => remove(name: &str);
+    );
+    impl_http_header_methods!(@ref
+      headers_iter() -> HttpHeadersIter<'_> => iter();
+      header_value(name: &str) -> Option<&str> => get(name);
+      validate_headers() -> Result<(), &'static str> => validate();
+    );
     pub fn headers<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, headers: I) -> Self { for (k, v) in headers { self.headers.append(k, v); } self }
     pub fn header_values<'a>(&'a self, name: &'a str) -> HttpHeaderValues<'a> { self.headers.values(name) }
   };
@@ -583,7 +591,11 @@ macro_rules! delegate_body {
   ($($fn:ident($($a:ident : $t:ty),*) -> $ret:ty => $op:ident($($c:expr),*);)*) => { $(pub fn $fn(&mut self, $($a: $t),*) -> $ret { self.body.$op($($c),*) })* };
 }
 impl StreamingResponse {
-  delegate_body! { next_chunk(max_bytes: usize) -> Result<Option<Vec<u8>>, HttpError> => next_chunk(max_bytes); read_body_to_end(max_bytes: usize) -> Result<Vec<u8>, HttpError> => read_to_end(max_bytes); trailers() -> Result<Option<HttpHeaders>, HttpError> => trailers(); }
+  delegate_body! {
+    next_chunk(max_bytes: usize) -> Result<Option<Vec<u8>>, HttpError> => next_chunk(max_bytes);
+    read_body_to_end(max_bytes: usize) -> Result<Vec<u8>, HttpError> => read_to_end(max_bytes);
+    trailers() -> Result<Option<HttpHeaders>, HttpError> => trailers();
+  }
 }
 pub struct PendingOutgoingResponse {
   #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
@@ -922,7 +934,11 @@ mod imp {
     }
   }
   macro_rules! unsup_outgoing {
-    ($($vis:vis fn $name:ident ($($args:tt)*) -> $ret:ty;)*) => { $($vis fn $name($($args)*) -> Result<$ret, HttpError> { Err(HttpError::Unsupported("wasi:http/outgoing-handler@0.2.0 requires wasm32 with the `wasi-http` feature")) })* };
+    ($($vis:vis fn $name:ident ($($args:tt)*) -> $ret:ty;)*) => {
+      $($vis fn $name($($args)*) -> Result<$ret, HttpError> {
+        Err(HttpError::Unsupported("wasi:http/outgoing-handler@0.2.0 requires wasm32 with the `wasi-http` feature"))
+      })*
+    };
   }
   impl PendingOutgoingResponse {
     unsup_outgoing! { pub fn is_ready(&self) -> bool; pub fn try_take(&mut self) -> Option<StreamingResponse>; pub fn wait(self) -> StreamingResponse; }
@@ -968,7 +984,9 @@ macro_rules! __export_wasi_http_guest {
       use super::*;
       struct $guest_ty;
       impl $crate::wasi_http::wit::exports::wasi::http::incoming_handler::Guest for $guest_ty {
-        fn handle(req: $crate::wasi_http::wit::wasi::http::types::IncomingRequest, out: $crate::wasi_http::wit::wasi::http::types::ResponseOutparam) { $crate::wasi_http::$bridge_fn::<$handler>(req, out); }
+        fn handle(req: $crate::wasi_http::wit::wasi::http::types::IncomingRequest, out: $crate::wasi_http::wit::wasi::http::types::ResponseOutparam) {
+          $crate::wasi_http::$bridge_fn::<$handler>(req, out);
+        }
       }
       $crate::wasi_http::wit::export_wasi_http_proxy!($guest_ty with_types_in $crate::wasi_http::wit);
     }
