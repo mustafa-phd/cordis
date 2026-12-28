@@ -25,6 +25,20 @@ pub(crate) enum HeadKey {
 fn cow_lower(c: Cow<'static, str>) -> Cow<'static, str> {
   if c.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(c.to_ascii_lowercase()) } else { c }
 }
+type LinkAttr<'a> = Option<&'a Cow<'static, str>>;
+fn extract_link_attrs(attrs: &Attrs) -> (LinkAttr<'_>, LinkAttr<'_>, LinkAttr<'_>, LinkAttr<'_>) {
+  let (mut rel, mut href, mut as_val, mut co) = (None, None, None, None);
+  for (k, v) in attrs {
+    match k.len() {
+      2 if as_val.is_none() && k.eq_ignore_ascii_case("as") => as_val = Some(v),
+      3 if rel.is_none() && k.eq_ignore_ascii_case("rel") => rel = Some(v),
+      4 if href.is_none() && k.eq_ignore_ascii_case("href") => href = Some(v),
+      11 if co.is_none() && k.eq_ignore_ascii_case("crossorigin") => co = Some(v),
+      _ => {}
+    }
+  }
+  (rel, href, as_val, co)
+}
 fn head_key(node: &Html) -> Option<HeadKey> {
   let Html::Element(tag, attrs, _) = node else { return None };
   match tag.len() {
@@ -43,15 +57,7 @@ fn head_key(node: &Html) -> Option<HeadKey> {
       name.map(|n| HeadKey::MetaName(cow_lower(n.clone()))).or_else(|| prop.map(|p| HeadKey::MetaProp(cow_lower(p.clone())))).or_else(|| he.map(|h| HeadKey::MetaHttpEquiv(cow_lower(h.clone()))))
     }
     4 if tag.eq_ignore_ascii_case("link") => {
-      let (mut rel, mut href, mut as_val) = (None, None, None);
-      for (k, v) in attrs {
-        match k.len() {
-          2 if as_val.is_none() && k.eq_ignore_ascii_case("as") => as_val = Some(v),
-          3 if rel.is_none() && k.eq_ignore_ascii_case("rel") => rel = Some(v),
-          4 if href.is_none() && k.eq_ignore_ascii_case("href") => href = Some(v),
-          _ => {}
-        }
-      }
+      let (rel, href, as_val, _) = extract_link_attrs(attrs);
       let rel = rel?;
       match rel.len() {
         7 if rel.eq_ignore_ascii_case("preload") => Some(HeadKey::Preload(Box::new((as_val.map(|a| cow_lower(a.clone())), href?.clone())))),
@@ -104,18 +110,9 @@ impl LinkHeaderSet {
         match node {
           Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => stack.extend(v.iter().rev().map(|c| (depth + 1, c))),
           Html::Element(tag, attrs, _) if tag.eq_ignore_ascii_case("link") => {
-            let (mut href, mut rel, mut as_val, mut co) = (None, None, None, None);
-            for (k, v) in attrs {
-              match k.len() {
-                2 if as_val.is_none() && k.eq_ignore_ascii_case("as") => as_val = Some(v.as_ref()),
-                3 if rel.is_none() && k.eq_ignore_ascii_case("rel") => rel = Some(v.as_ref()),
-                4 if href.is_none() && k.eq_ignore_ascii_case("href") => href = Some(v.as_ref()),
-                11 if co.is_none() && k.eq_ignore_ascii_case("crossorigin") => co = Some(v.as_ref()),
-                _ => {}
-              }
-            }
+            let (rel, href, as_val, co) = extract_link_attrs(attrs);
             if let (Some(href), Some(rel)) = (href, rel)
-              && let Some(hdr) = format_link_header(href, rel, as_val, co)
+              && let Some(hdr) = format_link_header(href.as_ref(), rel.as_ref(), as_val.map(AsRef::as_ref), co.map(AsRef::as_ref))
             {
               push(hdr);
             }

@@ -474,14 +474,14 @@ pub(crate) fn collect_csp(ropts: &RenderOptions) -> Option<String> {
   collect_headers_via(|st, has, set, app| ropts.apply_response_headers(st, has, set, app)).1.into_iter().find(|(k, _)| k == "content-security-policy").map(|(_, v)| v)
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) fn assert_contains_all(haystack: &str, needles: &[&str]) {
   for &n in needles {
     assert!(haystack.contains(n), "missing {n:?} in:\n{haystack}");
   }
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) fn assert_not_contains_any(haystack: &str, needles: &[&str]) {
   for &n in needles {
     assert!(!haystack.contains(n), "unexpected {n:?} in:\n{haystack}");

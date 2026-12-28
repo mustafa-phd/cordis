@@ -131,6 +131,38 @@ fn int_weight(n: i64) -> usize {
 fn str_weight(s: &str) -> usize {
   s.len().saturating_add(s.bytes().filter(|&b| b < 0x20).count().saturating_mul(5)).max(1)
 }
+#[cfg(not(feature = "json"))]
+fn fmt_bounded_value(val: &TemplateValue, depth: usize, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+  match val {
+    TemplateValue::Null => f.write_str("Null"),
+    TemplateValue::Bool(b) => write!(f, "Bool({b})"),
+    TemplateValue::Int(n) => write!(f, "Int({n})"),
+    TemplateValue::Float(fl) => write!(f, "Float({fl:?})"),
+    TemplateValue::String(s) => write!(f, "String({s:?})"),
+    TemplateValue::List(_) | TemplateValue::Map(_) if depth >= DEFAULT_MAX_JSON_DEPTH => f.write_str("..."),
+    TemplateValue::List(xs) => {
+      f.write_str("List([")?;
+      for (i, x) in xs.iter().enumerate() {
+        if i > 0 {
+          f.write_str(", ")?;
+        }
+        fmt_bounded_value(x, depth + 1, f)?;
+      }
+      f.write_str("])")
+    }
+    TemplateValue::Map(m) => {
+      f.write_str("Map({")?;
+      for (i, (k, v)) in m.iter().enumerate() {
+        if i > 0 {
+          f.write_str(", ")?;
+        }
+        write!(f, "{k:?}: ")?;
+        fmt_bounded_value(v, depth + 1, f)?;
+      }
+      f.write_str("})")
+    }
+  }
+}
 impl fmt::Display for TemplateValue {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
@@ -142,7 +174,7 @@ impl fmt::Display for TemplateValue {
       #[cfg(feature = "json")]
       Self::List(_) | Self::Map(_) => f.write_str(&self.to_json_string()),
       #[cfg(not(feature = "json"))]
-      Self::List(_) | Self::Map(_) => fmt::Debug::fmt(self, f),
+      Self::List(_) | Self::Map(_) => fmt_bounded_value(self, 0, f),
     }
   }
 }

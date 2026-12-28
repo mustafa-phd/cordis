@@ -793,7 +793,8 @@ mod native {
     cache.compile_and_insert("/app/parent.cordis", &format!("---\n{imports}---\n<p>parent</p>")).unwrap();
     assert!(
       cache.get_by_path("/app/parent.cordis").is_some()
-        && cache.remove_path("/app/m0.cordis").is_empty()
+        && cache.remove_path("/app/unrelated.cordis").is_empty()
+        && !cache.remove_path("/app/m0.cordis").is_empty()
         && !cache.remove_path("/app/m11.cordis").is_empty()
         && cache.get_by_path("/app/parent.cordis").is_some()
     );
@@ -3026,7 +3027,8 @@ fn waiting_deps_fifo_overflow_restores_reverse_deps_and_invalidates_shards_and_a
   let all_ctx_removed = svc.render_context().unwrap();
   assert!(cordis_template::render_to_string(&parent_tpl, &empty, &all_ctx_removed).is_err(), "resolved.all must be invalidated when late-bound dep is removed");
 
-  // 6. Shrinking `max_artifacts` via `set_max_artifacts` triggers `WaitingDeps::evict_to` and records overflowed parents.
+  // 6. Shrinking `max_artifacts` via `set_max_artifacts` triggers `WaitingDeps::evict_to` and records overflowed parents
+  //    WITHOUT re-registering `s/p.cordis`; late bind + update + interning unrelated missing imports must preserve relinking.
   let svc2 = TemplateService::with_config(TemplateConfig { max_artifacts: 8, render_options: no_nonce_opts(), ..Default::default() });
   svc2.register_template("s/p.cordis", "---\nimport L from './l.cordis';\n---\n<b><L /></b>").unwrap();
   {
@@ -3035,8 +3037,8 @@ fn waiting_deps_fifo_overflow_restores_reverse_deps_and_invalidates_shards_and_a
     for i in 0..20 {
       c.intern_path(format!("s/n_{i}.cordis"));
     }
-    // Shrink max_artifacts so WaitingDeps::evict_to evicts s/p.cordis -> s/l.cordis if needed, or overflow with extra missing imports.
-    c.set_max_artifacts(2);
+    // Insert a second template with missing imports, churn unbound entries so `s/p.cordis -> s/l.cordis`
+    // is in `waiting_deps`, then shrink `max_artifacts` to 2 to trigger `WaitingDeps::evict_to` directly.
     c.compile_and_insert(
       "s/q.cordis", "---\nimport A from './a.cordis';\nimport B from './b.cordis';\nimport C from './c.cordis';\nimport D from './d.cordis';\nimport E from './e.cordis';\n---\n<i>q</i>",
     )
@@ -3044,11 +3046,16 @@ fn waiting_deps_fifo_overflow_restores_reverse_deps_and_invalidates_shards_and_a
     for i in 0..10 {
       c.intern_path(format!("s/m_{i}.cordis"));
     }
-    c.set_max_artifacts(1);
+    c.set_max_artifacts(2);
+    // `s/p.cordis` must remain cached (not evicted because max_artifacts=2 holds p and q) and overflowed.
+    assert!(c.get_by_path("s/p.cordis").is_some(), "s/p.cordis must remain cached after shrink to 2");
+    // Interning `s/l.cordis` via another template must NOT prematurely prune `s/p.cordis` from overflowed_parents.
+    c.set_max_artifacts(4);
+    c.compile_and_insert("s/other.cordis", "---\nimport L from './l.cordis';\n---\n<u><L /></u>").unwrap();
+    // `remove_path` on the missing dep must still find overflowed parent `s/p.cordis`.
+    assert!(!c.remove_path("s/l.cordis").is_empty(), "remove_path on overflowed missing dep must report affected parent");
   }
-  // Re-bind s/p.cordis after shrink and verify late bind + update works cleanly.
-  svc2.cache().write().unwrap().set_max_artifacts(4);
-  svc2.register_template("s/p.cordis", "---\nimport L from './l.cordis';\n---\n<b><L /></b>").unwrap();
+  // Do NOT re-register `s/p.cordis`: directly bind `s/l.cordis` and verify `s/p.cordis` relinks and updates!
   svc2.register_template("s/l.cordis", "<em>one</em>").unwrap();
   assert_eq!(svc2.render("s/p.cordis", &empty).unwrap().html, "<b><em>one</em></b>");
   svc2.register_template("s/l.cordis", "<em>two</em>").unwrap();
@@ -3282,4 +3289,134 @@ async fn slot_props_postcard_helpers_and_scoped_render_with_slots_and_head() {
   let err = TemplateService::render_scoped_with_permit_and_cancel(&scoped, Some(&ctx), req, permit2, Arc::new(AtomicBool::new(false))).await.unwrap_err();
   assert!(err.to_string().contains("shout"), "expected unknown helper error after unregister, got: {err}");
   ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn wave35a_postcard_host_faults_slot_props_typed_errors_past_64_and_single_pass_head() {
+  use cordis_core::Context;
+  use cordis_integrity::codec::{decode_postcard_bounded, encode_postcard};
+  use cordis_ssr::{ErrorMode, RenderHead, RenderOptions, h};
+  use cordis_template::{SERVICE_TEMPLATE_SLOT_RESOLVER, SlotFuture, TemplateRequest, TemplateSlotResolver, TemplateSlotResolverService};
+  use std::collections::BTreeMap;
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+  // 1. call_postcard_host fault/boundary cases: payload limit exceeded, invalid postcard response, host error.
+  let svc = TemplateService::new();
+  svc.register_template("pc.cordis", "<p>{pc_small(val)}</p>").unwrap();
+  svc
+    .try_register_postcard_host_fn("pc_small", 8, |req| {
+      let args: Vec<TemplateValue> = decode_postcard_bounded(req).map_err(|e| e.to_string())?;
+      encode_postcard(&args[0]).map_err(|e| e.to_string())
+    })
+    .unwrap();
+  let err_oversize = svc.render("pc.cordis", &props([("val", TemplateValue::String("0123456789abcdef".into()))])).unwrap_err();
+  assert!(matches!(err_oversize, TemplateError::Vm { kind: cordis_template::VmErrorKind::HostCallFailed(_), .. }));
+
+  svc.try_register_postcard_host_fn("pc_bad_resp", 64, |_| Ok(vec![0xff, 0xff, 0xff])).unwrap();
+  svc.register_template("pc_bad.cordis", "<p>{pc_bad_resp()}</p>").unwrap();
+  let err_bad = svc.render("pc_bad.cordis", &HashMap::new()).unwrap_err();
+  assert!(matches!(err_bad, TemplateError::Vm { kind: cordis_template::VmErrorKind::HostCallFailed(_), .. }));
+
+  svc.try_register_postcard_host_fn("pc_err", 64, |_| Err("host-boom".into())).unwrap();
+  svc.register_template("pc_err.cordis", "<p>{pc_err()}</p>").unwrap();
+  let err_fn = svc.render("pc_err.cordis", &HashMap::new()).unwrap_err();
+  assert!(err_fn.to_string().contains("host-boom"));
+
+  // 2. encode_slot_props: empty props -> empty slice; merged props + prop_schema defaults -> postcard map.
+  struct EmptyAndDefaultResolver;
+  impl TemplateSlotResolver for EmptyAndDefaultResolver {
+    fn has_providers(&self) -> bool {
+      true
+    }
+    fn has_provider_for(&self, slot_name: &str) -> bool {
+      slot_name == "empty_slot" || slot_name == "default_slot"
+    }
+    fn resolve_slot(&self, slot_name: &str, raw_props: &[u8]) -> SlotFuture {
+      let (slot, raw) = (slot_name.to_owned(), raw_props.to_vec());
+      Box::pin(async move {
+        if slot == "empty_slot" {
+          assert!(raw.is_empty(), "empty props must encode to empty slice");
+          Ok(Some("<span>EMPTY</span>".into()))
+        } else {
+          let decoded: BTreeMap<String, TemplateValue> = decode_postcard_bounded(&raw).unwrap();
+          let theme = match decoded.get("theme") {
+            Some(TemplateValue::String(s)) => s.clone(),
+            other => panic!("expected default theme prop, got {other:?}"),
+          };
+          Ok(Some(format!("<span>{theme}</span>")))
+        }
+      })
+    }
+  }
+  let ctx = Context::new();
+  let svc_p = Arc::new(TemplateService::new());
+  svc_p.register_template("empty.cordis", r#"<slot name="empty_slot">fb</slot>"#).unwrap();
+  let resolver = Arc::new(TemplateSlotResolverService::new(Arc::new(EmptyAndDefaultResolver)));
+  let _rp = ctx.provide_named(SERVICE_TEMPLATE_SLOT_RESOLVER, Arc::clone(&resolver)).unwrap();
+  let _tp = ctx.provide(Arc::clone(&svc_p)).unwrap();
+  let scoped = ctx.get_service::<TemplateService>().unwrap();
+  let p1 = scoped.acquire_render_permit().await.unwrap();
+  let r1 = TemplateService::render_scoped_with_permit_and_cancel(&scoped, Some(&ctx), TemplateRequest { path: "empty.cordis".into(), props: HashMap::new() }, p1, Arc::new(AtomicBool::new(false)))
+    .await
+    .unwrap();
+  assert_eq!(r1.html, "<span>EMPTY</span>");
+  let schema = BTreeMap::from([("theme".into(), Some(TemplateValue::String("dark".into())))]);
+  let default_tpl = cordis_template::TemplateCompiler::new().compile_with_props(r#"<slot name="default_slot">fb</slot>"#, schema).unwrap();
+  let r2 = cordis_template::render_to_string_async(&default_tpl, &HashMap::new(), &RenderContext::new().with_slot_resolver((*resolver).clone())).await.unwrap();
+  assert_eq!(r2, "<span>dark</span>");
+
+  // Pre-cancelled render_scoped_with_permit_and_cancel returns Cancelled and releases permit.
+  let p3 = scoped.acquire_render_permit().await.unwrap();
+  let err_c = TemplateService::render_scoped_with_permit_and_cancel(&scoped, Some(&ctx), TemplateRequest { path: "empty.cordis".into(), props: HashMap::new() }, p3, Arc::new(AtomicBool::new(true)))
+    .await
+    .unwrap_err();
+  assert!(matches!(err_c, TemplateError::Vm { kind: cordis_template::VmErrorKind::Cancelled, .. }));
+
+  // 3. Typed deferred slot errors past 64 entries: 70 slots failing with TemplateError::Cache must NOT downgrade to Render.
+  let svc_err = TemplateService::with_config(TemplateConfig { render_options: RenderOptions::new().with_error_mode(ErrorMode::Strict).with_nonce("nonceTYPEDERR6400001"), ..Default::default() });
+  let slots_html: String = (0..70).map(|i| format!(r#"<slot name="s{i}">fb</slot>"#)).collect();
+  svc_err.register_template("many_err.cordis", &format!("<div>{slots_html}</div>")).unwrap();
+  for i in 0..70 {
+    svc_err.register_async_slot(format!("s{i}"), move || async move { Err(TemplateError::Cache(format!("missing-slot-{i}"))) });
+  }
+  let tpl70 = svc_err.cache().read().unwrap().get_by_path("many_err.cordis").unwrap();
+  let ctx70 = svc_err.render_context_for("many_err.cordis").unwrap();
+  let err70 = cordis_template::render_to_string_async(&tpl70, &HashMap::new(), &ctx70).await.unwrap_err();
+  assert!(matches!(err70, TemplateError::Cache(_)), "expected typed TemplateError::Cache preserved past 64 slots, got: {err70:?}");
+
+  // 4. Single-pass RenderHead + bootstrap: template evaluates once, bootstrap script emitted once, head merged cleanly.
+  let ctx_h = Context::new();
+  let calls = Arc::new(AtomicUsize::new(0));
+  let calls_fn = Arc::clone(&calls);
+  let svc_h =
+    Arc::new(TemplateService::with_config(TemplateConfig { render_options: RenderOptions::new().with_nonce("nonceSINGLEPASS0001").with_bootstrap_scripts(["/app.js"]), ..Default::default() }));
+  svc_h.register_host_fn("count_eval", move |_| {
+    let n = calls_fn.fetch_add(1, Ordering::Relaxed) + 1;
+    Ok(TemplateValue::Int(n as i64))
+  });
+  svc_h.register_template("head_once.cordis", "<!doctype html><html><head><title>Once</title></head><body><p>{count_eval()}</p><slot name=\"a\">fb</slot></body></html>").unwrap();
+  svc_h.register_async_slot("a", || async { Ok("<span>A</span>".into()) });
+  let mut head = RenderHead::new();
+  head.register_fn(|page| vec![h("meta").attr("name", "x-once").attr("content", page.title.clone())]);
+  let _hp = ctx_h.provide_named("std:ssr", Arc::new(head)).unwrap();
+  let _tp = ctx_h.provide(Arc::clone(&svc_h)).unwrap();
+  let scoped_h = ctx_h.get_service::<TemplateService>().unwrap();
+  let ph = scoped_h.acquire_render_permit().await.unwrap();
+  let rh = TemplateService::render_scoped_with_permit_and_cancel(
+    &scoped_h,
+    Some(&ctx_h),
+    TemplateRequest { path: "head_once.cordis".into(), props: props([("title", TemplateValue::String("Once".into()))]) },
+    ph,
+    Arc::new(AtomicBool::new(false)),
+  )
+  .await
+  .unwrap();
+  assert_eq!(calls.load(Ordering::Relaxed), 1, "template must be evaluated once");
+  assert_eq!(rh.html.matches(r#"src="/app.js""#).count(), 1, "bootstrap script must appear exactly once: {}", rh.html);
+  assert!(rh.html.contains(r#"<meta name="x-once" content="Once">"#), "RenderHead node missing: {}", rh.html);
+  assert!(rh.html.contains("<span>A</span>"), "async slot missing: {}", rh.html);
+
+  ctx.fiber().dispose().await.unwrap();
+  ctx_h.fiber().dispose().await.unwrap();
 }

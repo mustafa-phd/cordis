@@ -186,7 +186,7 @@ mod runtime {
       let body = match self.body {
         FragmentBody::Text(s) => Html::Text(s.into()),
         FragmentBody::Nodes(nodes) => Html::Fragment(nodes.into_iter().map(|n| html_node_into_html_rec(n, 64)).collect()),
-        FragmentBody::Error(m) => return Err(SsrError::Deferred(m)),
+        FragmentBody::Error(m) => return Err(SsrError::from(m)),
       };
       Ok(if self.head.is_empty() { body } else { fragment([Html::Head(self.head.into_iter().map(IntoHtml::into_html).collect()), body]) })
     }

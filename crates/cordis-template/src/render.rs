@@ -4,16 +4,18 @@ use crate::{
   eval::{EvalCtx, PendingSource, Seg, SegBuf, check_max_output_with_opts, check_not_cancelled, check_ready, eval_root, eval_to_string, notify_ssr_err},
   ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, HostRegistry, VmLimits},
 };
-use cordis_core::lock;
 use cordis_ssr::{
-  AbortController, AbortSignal, ErrorMode, FALLBACK, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, TemplateValue, fragment, h, raw, render_stream_with_options,
-  render_to_string_with_options, try_suspense_with_fallback,
+  AbortSignal, ErrorMode, FALLBACK, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, TemplateValue, fragment, h, raw, render_stream_with_options, render_to_string_with_options,
+  try_suspense_with_fallback,
 };
 use futures_util::{future::BoxFuture, stream::Stream};
 use std::{
   collections::HashMap,
   pin::Pin,
-  sync::{Arc, Mutex, atomic::AtomicBool},
+  sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+  },
   task::{Context, Poll},
 };
 pub const SERVICE_TEMPLATE_SLOT_RESOLVER: &str = "std:template:slot-resolver";
@@ -108,34 +110,16 @@ impl RenderContext {
     EvalCtx { components, hosts, limits, max_component_depth, max_output_bytes, async_slots, slot_resolver, scoped_components, resolved_plan, components_overridden, cancel, abort }
   }
 }
-#[derive(Clone, Default)]
-pub(crate) struct SlotErrorStore {
-  errors: Arc<Mutex<Vec<TemplateError>>>,
-  cancelled: AbortController,
+fn check_slot_cancelled(slot_cancelled: Option<&Arc<AtomicBool>>) -> Result<(), TemplateError> {
+  if slot_cancelled.is_some_and(|c| c.load(Ordering::Acquire)) { Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default())) } else { Ok(()) }
 }
-impl SlotErrorStore {
-  fn record(&self, err: TemplateError) {
-    let is_cancel = matches!(err, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. });
-    is_cancel.then(|| self.cancelled.abort());
-    let mut g = lock::lock(&self.errors);
-    (is_cancel || g.len() < 64).then(|| g.push(err));
-  }
-  fn take_first(&self, pred: impl Fn(&TemplateError) -> bool) -> Option<TemplateError> {
-    let mut g = lock::lock(&self.errors);
-    g.iter().position(pred).map(|i| g.remove(i))
-  }
-  fn take_cancelled(&self) -> Option<TemplateError> {
-    self
-      .cancelled
-      .is_aborted()
-      .then(|| self.take_first(|e| matches!(e, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. })).unwrap_or_else(|| TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default())))
-  }
-}
-fn poll_cancellable<T>(cancel: Option<&Arc<AtomicBool>>, slot_errors: Option<&SlotErrorStore>, poll_inner: impl FnOnce() -> Poll<T>) -> Result<Poll<T>, TemplateError> {
-  let check = || slot_errors.and_then(SlotErrorStore::take_cancelled).or_else(|| check_not_cancelled(cancel).err()).map_or(Ok(()), Err);
-  check()?;
+fn poll_cancellable<T>(cancel: Option<&Arc<AtomicBool>>, slot_cancelled: Option<&Arc<AtomicBool>>, poll_inner: impl FnOnce() -> Poll<T>) -> Result<Poll<T>, TemplateError> {
+  check_slot_cancelled(slot_cancelled)?;
+  check_not_cancelled(cancel)?;
   let poll = poll_inner();
-  (check()?, Ok(poll)).1
+  check_slot_cancelled(slot_cancelled)?;
+  check_not_cancelled(cancel)?;
+  Ok(poll)
 }
 enum StreamInner {
   Ready(Option<String>),
@@ -148,15 +132,15 @@ type StreamPermit = ();
 pub struct TemplateStream {
   inner: Option<StreamInner>,
   cancel: Option<Arc<AtomicBool>>,
-  slot_errors: Option<SlotErrorStore>,
+  slot_cancelled: Option<Arc<AtomicBool>>,
   permit: StreamPermit,
 }
 impl TemplateStream {
-  fn from_inner(inner: Option<StreamInner>, cancel: Option<Arc<AtomicBool>>, slot_errors: Option<SlotErrorStore>) -> Self {
-    Self { inner, cancel, slot_errors, permit: StreamPermit::default() }
+  fn from_inner(inner: Option<StreamInner>, cancel: Option<Arc<AtomicBool>>, slot_cancelled: Option<Arc<AtomicBool>>) -> Self {
+    Self { inner, cancel, slot_cancelled, permit: StreamPermit::default() }
   }
-  pub(crate) fn new(inner: HtmlStream, cancel: Option<Arc<AtomicBool>>, slot_errors: SlotErrorStore) -> Self {
-    Self::from_inner(Some(StreamInner::Ssr(inner)), cancel, Some(slot_errors))
+  pub(crate) fn new(inner: HtmlStream, cancel: Option<Arc<AtomicBool>>, slot_cancelled: Option<Arc<AtomicBool>>) -> Self {
+    Self::from_inner(Some(StreamInner::Ssr(inner)), cancel, slot_cancelled)
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn with_permit(mut self, permit: tokio::sync::OwnedSemaphorePermit) -> Self {
@@ -176,19 +160,22 @@ impl Stream for TemplateStream {
         Err(err) => this.finish(Some(Err(err))),
         Ok(()) => slot.take().map_or_else(|| this.finish(None), |s| Poll::Ready(Some(Ok(s)))),
       },
-      StreamInner::Ssr(ssr) => match poll_cancellable(this.cancel.as_ref(), this.slot_errors.as_ref(), || Pin::new(ssr).poll_next(cx)) {
+      StreamInner::Ssr(ssr) => match poll_cancellable(this.cancel.as_ref(), this.slot_cancelled.as_ref(), || Pin::new(ssr).poll_next(cx)) {
         Err(err) => this.finish(Some(Err(err))),
         Ok(Poll::Ready(Some(Ok(chunk)))) => Poll::Ready(Some(Ok(chunk))),
-        Ok(Poll::Ready(Some(Err(e)))) => this.finish(Some(Err(map_ssr_err_with_slot(e, this.slot_errors.as_ref())))),
+        Ok(Poll::Ready(Some(Err(e)))) => this.finish(Some(Err(map_ssr_err(e)))),
         Ok(Poll::Ready(None)) => this.finish(None),
         Ok(Poll::Pending) => Poll::Pending,
       },
     }
   }
 }
-pub(crate) fn map_ssr_err_with_slot(e: SsrError, slot_errors: Option<&SlotErrorStore>) -> TemplateError {
+pub(crate) fn map_ssr_err(e: SsrError) -> TemplateError {
+  if let Some(err) = e.downcast_source::<TemplateError>() {
+    return err.clone();
+  }
   match e {
-    SsrError::Deferred(m) => slot_errors.and_then(|s| s.take_first(|err| err.to_string() == m)).unwrap_or(TemplateError::Render(m)),
+    SsrError::Deferred(d) => TemplateError::Render(d.into_message()),
     SsrError::Timeout(m) => TemplateError::Render(if m.contains("timed out") { m } else { format!("suspense boundary timed out ({m})") }),
     o => TemplateError::Render(o.to_string()),
   }
@@ -197,7 +184,7 @@ pub(crate) fn render_raw_via_ssr_sync(html: String, opts: &RenderOptions) -> Res
   let node = if html.is_empty() { Html::Empty } else { raw(html) };
   futures_util::FutureExt::now_or_never(render_to_string_with_options(node, opts))
     .ok_or_else(|| TemplateError::Render("synchronous SSR render unexpectedly yielded pending".into()))?
-    .map_err(|e| TemplateError::Render(e.to_string()))
+    .map_err(map_ssr_err)
 }
 pub fn render_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
   let html = eval_to_string(tpl, props, &ctx.eval_ctx(), &ctx.options)?;
@@ -206,22 +193,22 @@ pub fn render_to_string(tpl: &CompiledTemplate, props: &HashMap<String, Template
 pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<TemplateStream, TemplateError> {
   if ctx.options.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
     check_not_cancelled(ctx.cancel.as_ref())?;
-    return Ok(TemplateStream::new(render_stream_with_options(Html::Empty, ctx.options.clone()), ctx.cancel.clone(), SlotErrorStore::default()));
+    return Ok(TemplateStream::new(render_stream_with_options(Html::Empty, ctx.options.clone()), ctx.cancel.clone(), None));
   }
   let (seg_buf, o) = (eval_root(tpl, props, &ctx.eval_ctx(), true)?, &ctx.options);
   if seg_buf.segs.is_empty() && !o.has_bootstrap() && o.abort_signal.is_none() && o.on_shell_ready.is_none() && o.on_all_ready.is_none() && o.max_output_bytes.is_none_or(|m| seg_buf.buf.len() <= m) {
     check_not_cancelled(ctx.cancel.as_ref())?;
     return Ok(TemplateStream::from_inner((!seg_buf.buf.is_empty()).then_some(StreamInner::Ready(Some(seg_buf.buf))), ctx.cancel.clone(), None));
   }
-  let slot_errors = SlotErrorStore::default();
-  let html = seg_buf_to_ssr_html(seg_buf, ctx.cancel.as_ref(), true, Some(&slot_errors));
-  Ok(TemplateStream::new(render_stream_with_options(html, ctx.options.clone()), ctx.cancel.clone(), slot_errors))
+  let slot_cancelled = Arc::new(AtomicBool::new(false));
+  let html = seg_buf_to_ssr_html(seg_buf, ctx.cancel.as_ref(), true, Some(&slot_cancelled));
+  Ok(TemplateStream::new(render_stream_with_options(html, ctx.options.clone()), ctx.cancel.clone(), Some(slot_cancelled)))
 }
-async fn await_cancellable<T>(fut: impl std::future::Future<Output = Result<T, SsrError>>, cancel: Option<&Arc<AtomicBool>>, slot_errors: &SlotErrorStore) -> Result<T, TemplateError> {
+async fn await_cancellable<T>(fut: impl std::future::Future<Output = Result<T, SsrError>>, cancel: Option<&Arc<AtomicBool>>, slot_cancelled: Option<&Arc<AtomicBool>>) -> Result<T, TemplateError> {
   let mut fut = std::pin::pin!(fut);
-  std::future::poll_fn(|cx| match poll_cancellable(cancel, Some(slot_errors), || fut.as_mut().poll(cx)) {
+  std::future::poll_fn(|cx| match poll_cancellable(cancel, slot_cancelled, || fut.as_mut().poll(cx)) {
     Err(err) => Poll::Ready(Err(err)),
-    Ok(Poll::Ready(res)) => Poll::Ready(res.map_err(|e| map_ssr_err_with_slot(e, Some(slot_errors)))),
+    Ok(Poll::Ready(res)) => Poll::Ready(res.map_err(map_ssr_err)),
     Ok(Poll::Pending) => Poll::Pending,
   })
   .await
@@ -234,19 +221,58 @@ async fn resolve_pending_cancellable(src: PendingSource, fb_str: &str, cancel: &
   };
   std::future::poll_fn(|cx| poll_cancellable(Some(cancel), None, || fut.as_mut().poll(cx)).unwrap_or_else(|e| Poll::Ready(Err(e)))).await
 }
-pub(crate) async fn resolve_async_segments(mut seg_buf: SegBuf, ctx: &RenderContext) -> Result<String, TemplateError> {
-  let (opts, bootstrap) = (&ctx.options, ctx.options.has_bootstrap());
+async fn resolve_one_flat_pending(src: PendingSource, fb_str: &str, cancel: Option<&Arc<AtomicBool>>, opts: &RenderOptions) -> Result<String, TemplateError> {
+  let slot_fut = async {
+    let res = if let Some(c) = cancel {
+      resolve_pending_cancellable(src, fb_str, c).await
+    } else {
+      match src {
+        PendingSource::AsyncSlot(p) => p().await,
+        PendingSource::Resolver(r, n, p) => r.resolve_slot(&n, &p).await.map(|o| o.unwrap_or_else(|| fb_str.to_owned())),
+      }
+    };
+    res.map_err(SsrError::deferred_source)
+  };
+  match opts.await_boundary(slot_fut).await {
+    Ok(html) => Ok(html),
+    Err(SsrError::Aborted) => Err(notify_ssr_err(opts, SsrError::Aborted)),
+    Err(err) => {
+      if let Some(e @ TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }) = err.downcast_source::<TemplateError>() {
+        return Err(e.clone());
+      }
+      let ssr_err = match &err {
+        SsrError::Timeout(_) => SsrError::Timeout("suspense boundary timed out".into()),
+        SsrError::Deferred(_) => err.clone(),
+        other => SsrError::from(other.to_string()),
+      };
+      opts.notify_error(&ssr_err);
+      if opts.error_mode == ErrorMode::Strict {
+        return Err(map_ssr_err(err));
+      }
+      Ok(opts.error_fallback.as_ref().map_or_else(|| if fb_str.is_empty() { FALLBACK } else { fb_str }.to_owned(), |f| f(&ssr_err)))
+    }
+  }
+}
+pub(crate) async fn resolve_async_segments(seg_buf: SegBuf, ctx: &RenderContext) -> Result<String, TemplateError> {
+  resolve_async_segments_inner(seg_buf, ctx, true).await
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn resolve_async_segments_body(seg_buf: SegBuf, ctx: &RenderContext) -> Result<String, TemplateError> {
+  resolve_async_segments_inner(seg_buf, ctx, false).await
+}
+async fn resolve_async_segments_inner(mut seg_buf: SegBuf, ctx: &RenderContext, emit_bootstrap: bool) -> Result<String, TemplateError> {
+  let (opts, bootstrap) = (&ctx.options, emit_bootstrap && ctx.options.has_bootstrap());
   if !bootstrap && seg_buf.segs.is_empty() && opts.max_output_bytes.is_none_or(|max| seg_buf.buf.len() <= max) {
     check_ready(ctx.cancel.as_ref(), opts)?;
     return Ok(seg_buf.buf);
   }
-  let mut single_pending = None;
+  let mut pending_indices = Vec::new();
   let mut total_static = seg_buf.buf.len();
-  let mut can_fast = !bootstrap && opts.error_fallback.is_none() && opts.max_suspense_boundaries.is_none_or(|m| m >= 1);
+  let mut can_fast = !bootstrap;
   if can_fast {
     for (i, seg) in seg_buf.segs.iter().enumerate() {
       match seg {
-        Seg::Pending(fb, _) if single_pending.is_none() && fb.as_deref().is_none_or(|f| f.segs.is_empty()) => single_pending = Some(i),
+        Seg::Pending(fb, _) if fb.as_deref().is_none_or(|f| f.segs.is_empty()) => pending_indices.push(i),
         Seg::Pending(_, _) => {
           can_fast = false;
           break;
@@ -254,113 +280,136 @@ pub(crate) async fn resolve_async_segments(mut seg_buf: SegBuf, ctx: &RenderCont
         other => total_static = total_static.saturating_add(other.as_str().map_or(0, str::len)),
       }
     }
+    if can_fast && opts.max_suspense_boundaries.is_some_and(|m| pending_indices.len() > m) {
+      can_fast = false;
+    }
   }
-  if can_fast && let Some(pi) = single_pending {
+  if can_fast && !pending_indices.is_empty() {
     check_ready(ctx.cancel.as_ref(), opts)?;
     check_max_output_with_opts(total_static, opts)?;
-    let Seg::Pending(fb, src) = std::mem::replace(&mut seg_buf.segs[pi], Seg::Ready(String::new())) else { return Ok(String::new()) };
-    let fb_str = fb.as_deref().map_or("", |f| f.buf.as_str());
-    let mut deferred_err = None;
-    let slot_fut = async {
-      let res = if let Some(cancel) = ctx.cancel.as_ref() {
-        resolve_pending_cancellable(src, fb_str, cancel).await
-      } else {
-        match src {
-          PendingSource::AsyncSlot(p) => p().await,
-          PendingSource::Resolver(r, n, p) => r.resolve_slot(&n, &p).await.map(|o| o.unwrap_or_else(|| fb_str.to_owned())),
-        }
-      };
-      res.map_err(|err| {
-        let msg = err.to_string();
-        (deferred_err = Some(err), SsrError::Deferred(msg)).1
-      })
-    };
-    let slot_html = match opts.await_boundary(slot_fut).await {
-      Ok(html) => html,
-      Err(SsrError::Aborted) => return Err(notify_ssr_err(opts, SsrError::Aborted)),
-      Err(err) => {
-        if let Some(e) = deferred_err.take_if(|e| matches!(&err, SsrError::Deferred(_)) && matches!(e, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. })) {
-          return Err(e);
-        }
-        let (ssr_err, tpl_err) = match err {
-          SsrError::Timeout(_) => (SsrError::Timeout("suspense boundary timed out".into()), TemplateError::Render("suspense boundary timed out".into())),
-          SsrError::Deferred(m) => (SsrError::Deferred(m.clone()), deferred_err.take().unwrap_or(TemplateError::Render(m))),
-          other => (SsrError::Deferred(other.to_string()), TemplateError::Render(other.to_string())),
+    if pending_indices.len() == 1 {
+      let pi = pending_indices[0];
+      let Seg::Pending(fb, src) = std::mem::replace(&mut seg_buf.segs[pi], Seg::Ready(String::new())) else { return Ok(String::new()) };
+      let fb_str = fb.as_deref().map_or("", |f| f.buf.as_str());
+      let slot_html = resolve_one_flat_pending(src, fb_str, ctx.cancel.as_ref(), opts).await?;
+      let total = total_static.saturating_add(slot_html.len());
+      check_max_output_with_opts(total, opts)?;
+      if seg_buf.segs.len() == 2 && pi == 1 {
+        let mut out = if let Seg::Ready(first) = std::mem::replace(&mut seg_buf.segs[0], Seg::Ready(String::new())) {
+          first
+        } else {
+          let mut s = String::with_capacity(total);
+          if let Some(first) = seg_buf.segs[0].as_str() {
+            s.push_str(first);
+          }
+          s
         };
-        opts.notify_error(&ssr_err);
-        (opts.error_mode != ErrorMode::Strict).then(|| if fb_str.is_empty() { FALLBACK } else { fb_str }.to_owned()).ok_or(tpl_err)?
+        out.reserve(total.saturating_sub(out.len()));
+        out.push_str(&slot_html);
+        out.push_str(&seg_buf.buf);
+        return Ok(out);
       }
-    };
-    let total = total_static.saturating_add(slot_html.len());
-    check_max_output_with_opts(total, opts)?;
-    if seg_buf.segs.len() == 2 && pi == 1 {
-      let mut out = if let Seg::Ready(first) = std::mem::replace(&mut seg_buf.segs[0], Seg::Ready(String::new())) {
-        first
-      } else {
-        let mut s = String::with_capacity(total);
-        if let Some(first) = seg_buf.segs[0].as_str() {
-          s.push_str(first);
-        }
-        s
-      };
-      out.reserve(total.saturating_sub(out.len()));
-      out.push_str(&slot_html);
+      if seg_buf.segs.len() == 1 {
+        let mut out = slot_html;
+        out.push_str(&seg_buf.buf);
+        return Ok(out);
+      }
+      let mut out = String::with_capacity(total);
+      for (i, seg) in seg_buf.segs.into_iter().enumerate() {
+        out.push_str(if i == pi { &slot_html } else { seg.as_str().unwrap_or("") });
+      }
       out.push_str(&seg_buf.buf);
       return Ok(out);
     }
-    if seg_buf.segs.len() == 1 {
-      let mut out = slot_html;
-      out.push_str(&seg_buf.buf);
-      return Ok(out);
+    let futs: Vec<_> = pending_indices
+      .iter()
+      .map(|&pi| {
+        let Seg::Pending(fb, src) = std::mem::replace(&mut seg_buf.segs[pi], Seg::Ready(String::new())) else {
+          return Box::pin(async { Ok(String::new()) }) as BoxFuture<'_, Result<String, TemplateError>>;
+        };
+        let cancel = ctx.cancel.as_ref();
+        Box::pin(async move {
+          let fb_str = fb.as_deref().map_or("", |f| f.buf.as_str());
+          resolve_one_flat_pending(src, fb_str, cancel, opts).await
+        })
+      })
+      .collect();
+    let resolved = futures_util::future::try_join_all(futs).await?;
+    let total = resolved.iter().fold(total_static, |acc, s| acc.saturating_add(s.len()));
+    check_max_output_with_opts(total, opts)?;
+    for (pi, html) in pending_indices.into_iter().zip(resolved) {
+      seg_buf.segs[pi] = Seg::Ready(html);
     }
     let mut out = String::with_capacity(total);
-    for (i, seg) in seg_buf.segs.into_iter().enumerate() {
-      out.push_str(if i == pi { &slot_html } else { seg.as_str().unwrap_or("") });
+    for seg in seg_buf.segs {
+      out.push_str(seg.as_str().unwrap_or(""));
     }
     out.push_str(&seg_buf.buf);
     return Ok(out);
   }
-  let slot_errors = SlotErrorStore::default();
-  let html = seg_buf_to_ssr_html(seg_buf, ctx.cancel.as_ref(), false, Some(&slot_errors));
-  await_cancellable(render_to_string_with_options(html, opts), ctx.cancel.as_ref(), &slot_errors).await
+  let slot_cancelled = Arc::new(AtomicBool::new(false));
+  let html = seg_buf_to_ssr_html(seg_buf, ctx.cancel.as_ref(), false, Some(&slot_cancelled));
+  if emit_bootstrap || !opts.has_bootstrap() {
+    await_cancellable(render_to_string_with_options(html, opts), ctx.cancel.as_ref(), Some(&slot_cancelled)).await
+  } else {
+    let mut body_opts = opts.clone();
+    (body_opts.bootstrap_scripts, body_opts.bootstrap_modules, body_opts.bootstrap_script_content) = (Vec::new(), Vec::new(), None);
+    await_cancellable(render_to_string_with_options(html, &body_opts), ctx.cancel.as_ref(), Some(&slot_cancelled)).await
+  }
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn finish_html_with_head(html: String, nodes: Vec<Html>, opts: &RenderOptions) -> Result<String, TemplateError> {
+  if nodes.is_empty() && !opts.has_bootstrap() {
+    return Ok(html);
+  }
+  let node = if nodes.is_empty() { if html.is_empty() { Html::Empty } else { raw(html) } } else { fragment([Html::Head(nodes), raw(html)]) };
+  render_to_string_with_options(node, opts).await.map_err(map_ssr_err)
 }
 pub async fn render_to_string_async(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
   check_ready(ctx.cancel.as_ref(), &ctx.options)?;
   resolve_async_segments(eval_root(tpl, props, &ctx.eval_ctx(), true)?, ctx).await
 }
 pub(crate) fn render_to_ssr_html_inner(
-  tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext, include_loading: bool, slot_errors: Option<&SlotErrorStore>,
+  tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext, include_loading: bool, slot_cancelled: Option<&Arc<AtomicBool>>,
 ) -> Result<Html, TemplateError> {
-  Ok(seg_buf_to_ssr_html(eval_root(tpl, props, &ctx.eval_ctx(), true)?, ctx.cancel.as_ref(), include_loading, slot_errors))
+  Ok(seg_buf_to_ssr_html(eval_root(tpl, props, &ctx.eval_ctx(), true)?, ctx.cancel.as_ref(), include_loading, slot_cancelled))
 }
-fn pending_to_ssr_html(fb: Option<Arc<SegBuf>>, src: PendingSource, cancel: Option<&Arc<AtomicBool>>, include_loading: bool, slot_errors: Option<&SlotErrorStore>) -> Html {
+fn pending_to_ssr_html(fb: Option<Arc<SegBuf>>, src: PendingSource, cancel: Option<&Arc<AtomicBool>>, include_loading: bool, slot_cancelled: Option<&Arc<AtomicBool>>) -> Html {
   let (non_empty_fb, mut loading_s) = (fb.filter(|f| !f.is_empty()), String::new());
   include_loading.then(|| non_empty_fb.as_ref().map(|f| f.push_loading_text(&mut loading_s)));
   let loading = if loading_s.is_empty() { Html::Empty } else { raw(loading_s) };
-  let fb_html = || non_empty_fb.as_ref().map(|f| seg_buf_to_ssr_html((**f).clone(), cancel, include_loading, slot_errors));
-  let (err_fb, none_fb, cancel_cl, slot_errors_cl) = (fb_html(), matches!(src, PendingSource::Resolver(..)).then(fb_html).flatten(), cancel.cloned(), slot_errors.cloned());
+  let fb_html = || non_empty_fb.as_ref().map(|f| seg_buf_to_ssr_html((**f).clone(), cancel, include_loading, slot_cancelled));
+  let (err_fb, none_fb, cancel_cl, slot_cancelled_cl) = (fb_html(), matches!(src, PendingSource::Resolver(..)).then(fb_html).flatten(), cancel.cloned(), slot_cancelled.cloned());
   try_suspense_with_fallback(
     loading,
     err_fb,
     Box::pin(async move {
-      let record_err = |err: TemplateError| (slot_errors_cl.as_ref().inspect(|s| s.record(err.clone())), SsrError::Deferred(err.to_string())).1;
+      let record_err = |err: TemplateError| {
+        if matches!(err, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. })
+          && let Some(sc) = slot_cancelled_cl.as_ref()
+        {
+          sc.store(true, Ordering::Release);
+        }
+        SsrError::deferred_source(err)
+      };
       check_not_cancelled(cancel_cl.as_ref()).map_err(record_err)?;
       let resolved = match src {
         PendingSource::AsyncSlot(prod) => prod().await.map(raw),
         PendingSource::Resolver(resolver, slot_name, props) => resolver.resolve_slot(&slot_name, &props).await.map(|opt| opt.map_or_else(|| none_fb.unwrap_or(Html::Empty), raw)),
       };
-      Ok::<_, SsrError>((check_not_cancelled(cancel_cl.as_ref()).map_err(record_err)?, resolved.map_err(record_err)?).1)
+      check_not_cancelled(cancel_cl.as_ref()).map_err(record_err)?;
+      resolved.map_err(record_err)
     }),
   )
 }
-fn seg_buf_to_ssr_html(seg_buf: SegBuf, cancel: Option<&Arc<AtomicBool>>, include_loading: bool, slot_errors: Option<&SlotErrorStore>) -> Html {
+fn seg_buf_to_ssr_html(seg_buf: SegBuf, cancel: Option<&Arc<AtomicBool>>, include_loading: bool, slot_cancelled: Option<&Arc<AtomicBool>>) -> Html {
   if seg_buf.segs.is_empty() {
     return if seg_buf.buf.is_empty() { Html::Empty } else { raw(seg_buf.buf) };
   }
   let (mut nodes, mut pending_raw) = (Vec::with_capacity(seg_buf.segs.len() + 1), None::<String>);
   seg_buf.segs.into_iter().chain((!seg_buf.buf.is_empty()).then_some(Seg::Ready(seg_buf.buf))).for_each(|seg| match seg {
     Seg::Ready(s) if !s.is_empty() => pending_raw.get_or_insert_default().push_str(&s),
-    Seg::Pending(fb, src) => _ = (nodes.extend(pending_raw.take().map(raw)), nodes.push(pending_to_ssr_html(fb, src, cancel, include_loading, slot_errors))),
+    Seg::Pending(fb, src) => _ = (nodes.extend(pending_raw.take().map(raw)), nodes.push(pending_to_ssr_html(fb, src, cancel, include_loading, slot_cancelled))),
     Seg::Ready(_) => {}
   });
   nodes.extend(pending_raw.map(raw));
@@ -370,8 +419,8 @@ pub async fn render_via_ssr_document_stream_async(
   t: &CompiledTemplate, p: &HashMap<String, TemplateValue>, c: &RenderContext, lang: &'static str, page: &PageInfo, head: &RenderHead,
 ) -> Result<TemplateStream, TemplateError> {
   check_ready(c.cancel.as_ref(), &c.options)?;
-  let slot_errors = SlotErrorStore::default();
-  let body = render_to_ssr_html_inner(t, p, c, true, Some(&slot_errors))?;
-  let doc = await_cancellable(head.document_async_with_options(lang, page, h("body").child(body), &c.options), c.cancel.as_ref(), &slot_errors).await?;
-  Ok(TemplateStream::new(render_stream_with_options(doc, c.options.clone()), c.cancel.clone(), slot_errors))
+  let slot_cancelled = Arc::new(AtomicBool::new(false));
+  let body = render_to_ssr_html_inner(t, p, c, true, Some(&slot_cancelled))?;
+  let doc = await_cancellable(head.document_async_with_options(lang, page, h("body").child(body), &c.options), c.cancel.as_ref(), Some(&slot_cancelled)).await?;
+  Ok(TemplateStream::new(render_stream_with_options(doc, c.options.clone()), c.cancel.clone(), Some(slot_cancelled)))
 }

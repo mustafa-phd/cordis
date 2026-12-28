@@ -3,14 +3,14 @@ use std::time::Duration;
 
 use base64::Engine as _;
 
-use super::{assert_contains_all, assert_not_contains_any, collect_headers_via, doc, he_charset, he_http_equiv, he_link, he_meta, he_preload, he_prop, he_style, link, meta, render_sync, stylesheet};
+use super::{collect_headers_via, doc, he_charset, he_link, he_meta, he_preload, he_style, link, meta, render_sync, stylesheet};
 use cordis_ssr::*;
 
 #[cfg(not(target_arch = "wasm32"))]
 use {
   super::{
-    Gate, assert_js_free_in_order_html, assert_slot_body, assert_slot_chunks, body_doc, collect_bytes, collect_csp, collect_slot, collect_stream, collect_stream_str, drain_stream, drain_to_string,
-    in_order_opts, make_gate, next_err, next_ok, no_nonce_opts, opts, run_node_vm, run_node_vm_modules, slot_template_body,
+    Gate, assert_contains_all, assert_js_free_in_order_html, assert_not_contains_any, assert_slot_body, assert_slot_chunks, body_doc, collect_bytes, collect_csp, collect_slot, collect_stream,
+    collect_stream_str, drain_stream, drain_to_string, he_http_equiv, he_prop, in_order_opts, make_gate, next_err, next_ok, no_nonce_opts, opts, run_node_vm, run_node_vm_modules, slot_template_body,
   },
   futures_util::StreamExt,
   std::sync::{
@@ -816,7 +816,7 @@ async fn out_of_order_suspense_streaming_and_nested_slots() {
   assert!(c0.contains("<template id=\"cordis-s-1\" data-cordis-s=\"1\"></template><span>loading fast...</span><!--/cordis-s-1-->"));
   assert!(!c0.contains("<div id=\"cordis-s-") && !c0.ends_with("</body></html>") && c0.ends_with("</script>") && !c0.contains("document.querySelector"));
   for needle in [
-    "<script>window.$cordisRC =", "Document.prototype", "byId('cordis-c-' + i)", "byId('cordis-s-' + i)", "n.nodeType === 8 && n.nodeValue === end", "s.replaceWith(t.content)", "t.remove()",
+    "<script>window.$cordisRC =", "Document.prototype", "byId('cordis-c-' + x)", "byId('cordis-s-' + x)", "n.nodeType === 8 && n.nodeValue === end", "s.replaceWith(t.content)", "t.remove()",
     "aria-live', 'polite'", "role', 'status'", "preventScroll: true", "e.setAttribute('tabindex', '-1')", "Object.getOwnPropertyDescriptor(dp, p)",
     "a[href],button:not([disabled]),input:not([disabled]):not([type=\"hidden\"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex=\"-1\"])",
   ] {
@@ -4401,6 +4401,7 @@ async fn crawler_user_agent_auto_switches_to_in_order_streaming_while_browsers_k
   assert!(browser_html.contains("$cordisRC(0)"));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn root_attr_entity_preservation_and_forward_assembly_across_modes() {
   let raw_shell = format!(
@@ -4433,6 +4434,7 @@ async fn root_attr_entity_preservation_and_forward_assembly_across_modes() {
   }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn fused_blocking_walk_nested_errors_strict_and_50_nested_ooo_templates() {
   let nested_blocking = doc(
@@ -4461,6 +4463,7 @@ async fn fused_blocking_walk_nested_errors_strict_and_50_nested_ooo_templates() 
   assert_eq!(nested_html.matches("$cordisRC(").count(), 50);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn in_order_fifo_order_pending_prefix_wakeup_nested_strict_and_large_spillover() {
   // 1. Out-of-order completion of 4 InOrder slots: slot 3, 2, 1 resolve before slot 0.
@@ -6460,8 +6463,8 @@ async fn ppr_prerender_serialize_and_resume_end_to_end() {
   let idx = restored.build_slot_index();
   assert_eq!(idx.get("cart").copied(), Some(0));
   assert_eq!(idx.get("recs").copied(), Some(1));
-  assert!(PostponedState::from_bytes_with_limit(&bytes, 8).is_err(), "oversized state must fail limit check");
-  assert!(PostponedState::from_bytes(&[0xff, 0xfe, 0xfd]).is_err(), "corrupted bytes must fail");
+  assert!(matches!(PostponedState::from_bytes_with_limit(&bytes, 8), Err(SsrError::Codec(_))), "oversized state must fail limit check");
+  assert!(matches!(PostponedState::from_bytes(&[0xff, 0xfe, 0xfd]), Err(SsrError::Codec(_))), "corrupted bytes must fail");
 
   // Resume #1 with fresh per-request nonce A: nested Suspense, late Head dedup, and dynamic Island.
   let slots1 = PostponedSlots::new()
@@ -6597,6 +6600,7 @@ struct WirePostponedSlot {
   id: u64,
   key: String,
   is_head: bool,
+  prelude_span: (usize, usize),
   error_fallback_html: Option<String>,
   error_fallback_nonce_offsets: Vec<usize>,
   error_fallback_has_island: bool,
@@ -6613,6 +6617,7 @@ struct WirePostponedState {
   link_headers: Vec<String>,
   emitted_bytes: usize,
   next_id: u64,
+  identifier_prefix: String,
 }
 
 #[test]
@@ -6626,6 +6631,7 @@ fn ppr_from_bytes_rejects_injected_link_headers_and_corrupt_offsets() {
       id: 0,
       key: "s".into(),
       is_head: false,
+      prelude_span: (8, 21),
       error_fallback_html: Some("<script>fb()</script>€".into()),
       error_fallback_nonce_offsets: vec![7],
       error_fallback_has_island: false,
@@ -6636,6 +6642,7 @@ fn ppr_from_bytes_rejects_injected_link_headers_and_corrupt_offsets() {
     link_headers: vec!["</app.css>; rel=preload; as=style".into(), "</mod.js>; rel=modulepreload; crossorigin=anonymous".into()],
     emitted_bytes: 24,
     next_id: 1,
+    identifier_prefix: String::new(),
   };
 
   // Sanity check: canonical wire state decodes and validates.
@@ -6785,4 +6792,233 @@ async fn ppr_resume_honors_in_order_streaming_for_bots() {
     let p_bot = html.find("<footer>Bottom</footer>").expect("bottom");
     assert!(p_top < p_s1 && p_s1 < p_mid && p_mid < p_s2 && p_s2 < p_bot, "slots must appear in exact document order: {html}");
   }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn wave35a_ppr_validate_head_slots_script_free_prepare_resume_prefix_and_in_order_faults() {
+  use cordis_ssr::{ErrorMode, PostponedSlots, PostponedState, RenderOptions, SsrError, StreamingMode, postpone, prepare_resume, prerender, resume};
+  use std::sync::atomic::{AtomicBool, Ordering};
+
+  let nonce = "nonceWAVE35A12345678";
+
+  // 1. PostponedState::validate: tampered slot.id, duplicate nonce offsets, inflated next_id,
+  //    out-of-bounds / non-char-boundary / overlapping prelude_span, nonce offset inside prelude_span.
+  #[derive(serde::Serialize)]
+  struct BadSlot {
+    id: u64,
+    key: String,
+    is_head: bool,
+    prelude_span: (usize, usize),
+    error_fallback_html: Option<String>,
+    error_fallback_nonce_offsets: Vec<usize>,
+    error_fallback_has_island: bool,
+  }
+  #[derive(serde::Serialize)]
+  struct BadState {
+    prelude: String,
+    nonce_offsets: Vec<usize>,
+    slots: Vec<BadSlot>,
+    next_id: u64,
+    has_island: bool,
+    link_headers: Vec<String>,
+    identifier_prefix: String,
+  }
+  let valid_slot = |id: u64, span: (usize, usize)| BadSlot {
+    id,
+    key: format!("k{id}"),
+    is_head: false,
+    prelude_span: span,
+    error_fallback_html: None,
+    error_fallback_nonce_offsets: Vec::new(),
+    error_fallback_has_island: false,
+  };
+  let check_bad = |s: BadState, label: &str| {
+    let bytes = postcard::to_allocvec(&s).unwrap();
+    let res = PostponedState::from_bytes(&bytes);
+    assert!(matches!(res, Err(SsrError::Codec(_))), "{label}: expected Codec error, got {res:?}");
+  };
+  // Tampered slot.id
+  check_bad(
+    BadState { prelude: "<p>abcdefghij</p>".into(), nonce_offsets: vec![], slots: vec![valid_slot(1, (3, 13))], next_id: 1, has_island: false, link_headers: vec![], identifier_prefix: String::new() },
+    "tampered slot.id",
+  );
+  // Inflated next_id
+  check_bad(
+    BadState {
+      prelude: "<p>abcdefghij</p>".into(),
+      nonce_offsets: vec![],
+      slots: vec![valid_slot(0, (3, 13))],
+      next_id: 999,
+      has_island: false,
+      link_headers: vec![],
+      identifier_prefix: String::new(),
+    },
+    "inflated next_id",
+  );
+  // Duplicate prelude nonce offsets
+  check_bad(
+    BadState { prelude: "<script>1</script>".into(), nonce_offsets: vec![7, 7], slots: vec![], next_id: 0, has_island: false, link_headers: vec![], identifier_prefix: String::new() },
+    "duplicate prelude nonce offsets",
+  );
+  // Duplicate error fallback nonce offsets
+  check_bad(
+    BadState {
+      prelude: "<p>abcdefghij</p>".into(),
+      nonce_offsets: vec![],
+      slots: vec![BadSlot {
+        id: 0,
+        key: "k0".into(),
+        is_head: false,
+        prelude_span: (3, 13),
+        error_fallback_html: Some("<script>1</script>".into()),
+        error_fallback_nonce_offsets: vec![7, 7],
+        error_fallback_has_island: false,
+      }],
+      next_id: 1,
+      has_island: false,
+      link_headers: vec![],
+      identifier_prefix: String::new(),
+    },
+    "duplicate error fallback nonce offsets",
+  );
+  // Out-of-bounds prelude_span
+  check_bad(
+    BadState { prelude: "<p>abc</p>".into(), nonce_offsets: vec![], slots: vec![valid_slot(0, (3, 99))], next_id: 1, has_island: false, link_headers: vec![], identifier_prefix: String::new() },
+    "oob prelude_span",
+  );
+  // Non-UTF-8 char boundary prelude_span ("é" is 2 bytes at index 3..5)
+  check_bad(
+    BadState { prelude: "<p>éabc</p>".into(), nonce_offsets: vec![], slots: vec![valid_slot(0, (4, 7))], next_id: 1, has_island: false, link_headers: vec![], identifier_prefix: String::new() },
+    "non-char-boundary prelude_span",
+  );
+  // Overlapping prelude_span
+  check_bad(
+    BadState {
+      prelude: "<p>0123456789</p>".into(),
+      nonce_offsets: vec![],
+      slots: vec![valid_slot(0, (3, 10)), valid_slot(1, (8, 13))],
+      next_id: 2,
+      has_island: false,
+      link_headers: vec![],
+      identifier_prefix: String::new(),
+    },
+    "overlapping prelude_span",
+  );
+  // Nonce offset falling inside a prelude_span
+  check_bad(
+    BadState {
+      prelude: "<p><script>x</script></p>".into(),
+      nonce_offsets: vec![10],
+      slots: vec![valid_slot(0, (3, 21))],
+      next_id: 1,
+      has_island: false,
+      link_headers: vec![],
+      identifier_prefix: String::new(),
+    },
+    "nonce inside prelude_span",
+  );
+
+  // 2. <head> postponed slots (is_head == true) in PPR prerender + OutOfOrder & InOrder resume.
+  let head_shell = document("en", h("head").child(title("HeadPPR")).child(postpone("hslot", h("meta").attr("name", "loading").attr("content", "1"))), h("body").child(h("p").text("body")));
+  let head_state = prerender(head_shell).await.expect("head prerender");
+  assert_eq!(head_state.slots().len(), 1);
+  assert!(head_state.slots()[0].is_head());
+  let ooo_head =
+    drain_html_stream(resume(&head_state, PostponedSlots::new().insert("hslot", async { h("meta").attr("name", "desc").attr("content", "ready") }), RenderOptions::new().with_nonce(nonce)))
+      .await
+      .expect("ooo head resume");
+  assert!(ooo_head.contains(r#"<meta name="desc" content="ready">"#));
+  let io_head = drain_html_stream(resume(
+    &head_state,
+    PostponedSlots::new().insert("hslot", async { h("meta").attr("name", "desc").attr("content", "ready") }),
+    RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::InOrder),
+  ))
+  .await
+  .expect("io head resume");
+  assert!(io_head.contains(r#"<head><title>HeadPPR</title><meta name="desc" content="ready"></head>"#), "in-order head slot: {io_head}");
+
+  // 3. Zero-slot fast path & script-free PPR resume without CSP nonce.
+  let static_shell = document("en", h("head").child(title("Static")), h("body").child(h("p").text("no scripts here")));
+  let static_state = prerender(static_shell).await.expect("static prerender");
+  assert!(static_state.slots().is_empty());
+  let static_html = drain_html_stream(resume(&static_state, PostponedSlots::new(), RenderOptions::new())).await.expect("script-free resume without nonce");
+  assert_eq!(static_html, "<!doctype html><html lang=\"en\"><head><title>Static</title></head><body><p>no scripts here</p></body></html>");
+
+  // 4. prepare_resume: Link headers + notify_shell_ready on success, and eager error + notify_shell_error on failure.
+  let link_shell =
+    document("en", h("head").child(h("link").attr("rel", "preload").attr("href", "/app.css").attr("as", "style")).child(title("LinkPPR")), h("body").child(postpone("main", h("span").text("load"))));
+  let link_state = prerender(link_shell).await.expect("link prerender");
+  let ready_called = Arc::new(AtomicBool::new(false));
+  let ready_cb = Arc::clone(&ready_called);
+  let prepared = prepare_resume(
+    &link_state,
+    PostponedSlots::new().insert("main", async { h("div").text("done") }),
+    RenderOptions::new().with_nonce(nonce).with_on_shell_ready(move || ready_cb.store(true, Ordering::SeqCst)),
+  )
+  .expect("prepare_resume ok");
+  assert!(ready_called.load(Ordering::SeqCst), "notify_shell_ready must fire");
+  assert!(prepared.link_headers().iter().any(|l| l.contains("/app.css")), "prepare_resume must expose Link headers: {:?}", prepared.link_headers());
+  let prep_html = drain_html_stream(prepared.into_stream()).await.expect("prepared stream");
+  assert!(prep_html.contains("<div>done</div>"));
+
+  let shell_err_called = Arc::new(AtomicBool::new(false));
+  let shell_err_cb = Arc::clone(&shell_err_called);
+  let err_prep = prepare_resume(&link_state, PostponedSlots::new(), RenderOptions::new().with_on_shell_error(move |_| shell_err_cb.store(true, Ordering::SeqCst)));
+  assert!(err_prep.is_err(), "missing nonce for scripted PPR resume must fail eagerly");
+  assert!(shell_err_called.load(Ordering::SeqCst), "notify_shell_error must fire on eager failure");
+
+  // 5. Multi-root identifier_prefix isolation, validation, and PPR conflict rejection.
+  for bad_prefix in ["a--b", "has space", "bad/slash", &"a".repeat(65)] {
+    let bad_stream = render_stream_with_options(h("p").text("x"), RenderOptions::new().with_nonce(nonce).with_identifier_prefix(bad_prefix));
+    assert!(drain_html_stream(bad_stream).await.is_err(), "invalid identifier_prefix {bad_prefix:?} must be rejected");
+  }
+  let pref_shell = document("en", h("head").child(title("Pref")), h("body").child(postpone("s", h("span").text("load"))));
+  let pref_state = prerender_with_options(pref_shell, &RenderOptions::new().with_identifier_prefix("mfe1_")).await.expect("pref prerender");
+  assert_eq!(pref_state.identifier_prefix(), "mfe1_");
+  // Resume without prefix inherits "mfe1_"
+  let pref_html = drain_html_stream(resume(&pref_state, PostponedSlots::new().insert("s", async { h("b").text("ok") }), RenderOptions::new().with_nonce(nonce))).await.expect("inherit prefix");
+  assert!(pref_html.contains("cordis-s-mfe1_0") && pref_html.contains("cordis-c-mfe1_0") && pref_html.contains(r#"$cordisRC(0,"mfe1_")"#), "prefix missing: {pref_html}");
+  // Resume with conflicting prefix fails
+  let conflict = prepare_resume(&pref_state, PostponedSlots::new().insert("s", async { h("b").text("ok") }), RenderOptions::new().with_nonce(nonce).with_identifier_prefix("mfe2_"));
+  assert!(conflict.is_err(), "conflicting identifier_prefix must fail");
+
+  // 6. Foreign-content </template> inside <template><svg><template></template></svg></template>.
+  let foreign_html = render_to_string(fragment([raw("<template><svg><template></template></head></svg></template>"), h("div").text("after")])).await;
+  assert!(foreign_html.contains("<div>after</div>"), "foreign </template> must not corrupt outer HTML <template>: {foreign_html}");
+
+  // 7. InOrder marker-collision immunity + error/timeout paths.
+  let marker_shell = document(
+    "en",
+    h("head").child(title("Marker")),
+    h("body").child(raw("<script>var fake = '<!--$cordis-s-0-->';</script>")).child(raw("<textarea><!--$cordis-s-0--></textarea>")).child(postpone("real", h("span").text("loading"))),
+  );
+  let marker_state = prerender(marker_shell).await.expect("marker prerender");
+  let marker_html = drain_html_stream(resume(
+    &marker_state,
+    PostponedSlots::new().insert("real", async { h("section").text("REAL_SLOT") }),
+    RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::InOrder),
+  ))
+  .await
+  .expect("marker-collision in-order resume");
+  assert!(marker_html.contains("var fake = '<!--$cordis-s-0-->';"), "script literal marker must remain intact: {marker_html}");
+  assert!(marker_html.contains("<section>REAL_SLOT</section>"), "real slot must resolve: {marker_html}");
+
+  // InOrder Strict error & timeout (using tokio::time::pause, zero wall-clock sleep).
+  let err_io = drain_html_stream(resume(
+    &marker_state,
+    PostponedSlots::new().try_insert("real", async { Err::<Html, SsrError>(SsrError::Deferred("io-fail".into())) }),
+    RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::InOrder).with_error_mode(ErrorMode::Strict),
+  ))
+  .await;
+  assert!(err_io.is_err(), "InOrder Strict error must fail stream");
+
+  tokio::time::pause();
+  let timeout_io = drain_html_stream(resume(
+    &marker_state,
+    PostponedSlots::new().insert("real", std::future::pending::<Html>()),
+    RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::InOrder).with_error_mode(ErrorMode::Strict).with_boundary_timeout(Some(Duration::from_millis(5))),
+  ))
+  .await;
+  assert!(matches!(timeout_io, Err(SsrError::Timeout(_))), "InOrder Strict timeout must fail with Timeout, got: {timeout_io:?}");
 }

@@ -349,6 +349,11 @@ impl ResponseMeta {
   pub fn headers(&self) -> Vec<(String, String)> {
     lock(&self.0).sorted_entries().into_iter().map(|(_, _, k, v)| (k.clone(), v.clone())).collect()
   }
+  pub fn header_values(&self, name: &str) -> Vec<String> {
+    let mut low_buf = [0u8; DEFAULT_MAX_HEADER_NAME_BYTES];
+    let Some(low_key) = ascii_lower_stack(name, &mut low_buf) else { return Vec::new() };
+    lock(&self.0).headers.as_deref().and_then(|m| m.get(low_key)).map_or_else(Vec::new, |(_, es)| es.iter().map(|(_, _, _, v)| v.clone()).collect())
+  }
   fn try_mutate(&self, f: impl FnOnce(&mut ResponseMetaState) -> bool) -> bool {
     let mut g = lock(&self.0);
     !g.sealed && f(&mut g)
@@ -396,14 +401,12 @@ pub enum NoncePolicy {
 #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
   let mut bytes = [0u8; 16];
-  getrandom::fill(&mut bytes).map_err(|e| SsrError::Deferred(format!("OS CSPRNG failed: {e}")))?;
+  getrandom::fill(&mut bytes).map_err(|e| SsrError::from(format!("OS CSPRNG failed: {e}")))?;
   Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
-  Err(SsrError::Deferred(
-    "non-WASI wasm32 has no OS CSPRNG; supply a nonce generator via RenderOptions::with_nonce_generator or RenderOptions::try_for_request_with, or set NoncePolicy::Disabled".into(),
-  ))
+  Err(SsrError::from("non-WASI wasm32 has no OS CSPRNG; supply a nonce generator via RenderOptions::with_nonce_generator or RenderOptions::try_for_request_with, or set NoncePolicy::Disabled"))
 }
 fn is_safe_redirect_location(loc: &str) -> bool {
   let trimmed = loc.trim_start_matches(|c: char| (c as u32) <= 0x20);
@@ -421,12 +424,23 @@ fn is_valid_csp_nonce(nonce: &str) -> bool {
   let pad = b.iter().rev().take_while(|&&c| c == b'=').count();
   pad <= 2 && pad < b.len() && b[..b.len() - pad].iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'-' | b'_'))
 }
+pub(crate) fn is_valid_identifier_prefix(prefix: &str) -> bool {
+  let b = prefix.as_bytes();
+  b.len() <= 64 && b.iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')) && !b.windows(2).any(|w| w == b"--")
+}
+pub(crate) fn validate_identifier_prefix(prefix: Option<&str>) -> Result<&str, SsrError> {
+  match prefix {
+    None | Some("") => Ok(""),
+    Some(p) if is_valid_identifier_prefix(p) => Ok(p),
+    Some(_) => Err(SsrError::from("invalid identifier_prefix")),
+  }
+}
 pub(crate) fn require_script_nonce(nonce: Option<&str>, policy: NoncePolicy) -> Result<Option<&str>, SsrError> {
   match (nonce, policy) {
     (Some(n), _) if is_valid_csp_nonce(n) => Ok(Some(n)),
-    (Some(_), _) => Err(SsrError::Deferred("invalid CSP nonce".into())),
+    (Some(_), _) => Err(SsrError::from("invalid CSP nonce")),
     (None, NoncePolicy::Disabled) => Ok(None),
-    (None, NoncePolicy::PerRequest) => Err(SsrError::Deferred("missing CSP nonce for NoncePolicy::PerRequest".into())),
+    (None, NoncePolicy::PerRequest) => Err(SsrError::from("missing CSP nonce for NoncePolicy::PerRequest")),
   }
 }
 pub struct DebugFn<T: ?Sized>(pub Arc<T>);
@@ -473,6 +487,7 @@ pub struct RenderOptions {
   pub bootstrap_script_content: Option<String>,
   pub bootstrap_scripts: Vec<String>,
   pub bootstrap_modules: Vec<String>,
+  pub identifier_prefix: Option<String>,
 }
 impl Default for RenderOptions {
   fn default() -> Self {
@@ -498,6 +513,7 @@ impl Default for RenderOptions {
       bootstrap_script_content: None,
       bootstrap_scripts: Vec::new(),
       bootstrap_modules: Vec::new(),
+      identifier_prefix: None,
     }
   }
 }
@@ -542,6 +558,7 @@ impl RenderOptions {
     with_nonce: nonce: impl Into<String>,
     with_abort_signal: abort_signal: AbortSignal,
     with_bootstrap_script_content: bootstrap_script_content: impl Into<String>,
+    with_identifier_prefix: identifier_prefix: impl Into<String>,
   );
   opt_builders!(iter_str
     with_bootstrap_scripts: bootstrap_scripts,
@@ -601,7 +618,7 @@ impl RenderOptions {
       NoncePolicy::Disabled => None,
       NoncePolicy::PerRequest => match gen_nonce()? {
         n if is_valid_csp_nonce(&n) => Some(n),
-        n => return Err(SsrError::Deferred(if n.is_empty() { "CSP nonce generator returned empty nonce" } else { "CSP nonce generator returned invalid nonce" }.into())),
+        n => return Err(SsrError::from(if n.is_empty() { "CSP nonce generator returned empty nonce" } else { "CSP nonce generator returned invalid nonce" })),
       },
     };
     Ok(Self { response: ResponseMeta::new(), nonce, ..self.clone() })
