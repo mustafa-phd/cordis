@@ -120,6 +120,7 @@ mod client;
 pub mod codec;
 mod error;
 mod headers;
+pub mod multipart;
 mod proxy;
 mod retry;
 pub mod security;
@@ -138,6 +139,7 @@ pub use headers::{
   HeaderPatch, HeaderPatchOp, HttpHeaders, is_valid_http_field_value, is_valid_http_header_value, is_valid_http_host, is_valid_http_host_bytes, is_valid_http_token, sanitize_header_value,
   validate_authority_and_host, validate_http_headers,
 };
+pub use multipart::{Form, Part};
 pub use proxy::{HostPatternSet, IpRange, ProxyConfig, ResolvedProxy, parse_bracketed_ipv6, parse_port_bytes, split_host_port};
 pub use retry::{
   ResolvedRetryPolicy, RetryBudgetConfig, RetryClassifier, RetryConfig, RetryDecision, compute_backoff_delay, compute_backoff_delay_with_random, parse_retry_after, parse_retry_after_at,

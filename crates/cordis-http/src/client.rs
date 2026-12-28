@@ -467,6 +467,10 @@ impl RequestBuilder<'_> {
   pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut self, p: I) -> Self {
     (self.req = self.req.form_pairs(p), self).1
   }
+  pub fn multipart(mut self, form: crate::multipart::Form) -> Self {
+    self.req = self.req.multipart(form);
+    self
+  }
   pub fn try_clone(&self) -> Option<Self> {
     Some(Self { http: self.http, method: self.method.clone(), url: self.url.clone(), req: self.req.try_clone()?, build_err: self.build_err.clone() })
   }

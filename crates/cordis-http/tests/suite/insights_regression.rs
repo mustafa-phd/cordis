@@ -579,3 +579,283 @@ async fn owned_headers_transfer_and_redirect_replay_preserve_semantics() {
   assert_eq!((log[0].0.as_str(), log[0].2.as_deref(), log[0].3.as_slice()), ("POST", Some("text/plain; charset=utf-8"), b"payload-307".as_slice()));
   assert_eq!((log[1].0.as_str(), log[1].2.as_deref(), log[1].3.as_slice()), ("GET", None, b"".as_slice()));
 }
+
+#[test]
+fn tls_config_digest_varies_across_every_field_and_shares_secret_arc() {
+  use cordis_http::{ClientIdentity, HttpConfig, HttpTlsConfig, SecretBytes, TlsVersion, from_postcard_bytes, to_postcard_bytes};
+  use std::collections::HashSet;
+
+  let variants = vec![
+    HttpTlsConfig::new(),
+    HttpTlsConfig::new().with_require_pq_kex(true),
+    HttpTlsConfig::new().with_webpki_roots(false),
+    HttpTlsConfig::new().with_session_cache_capacity(128),
+    HttpTlsConfig::new().with_min_tls_version(TlsVersion::Tls12),
+    HttpTlsConfig::new().with_min_tls_version(TlsVersion::Tls13),
+    HttpTlsConfig::new().with_max_tls_version(TlsVersion::Tls12),
+    HttpTlsConfig::new().with_max_tls_version(TlsVersion::Tls13),
+    HttpTlsConfig::new().with_custom_ca_pem(b"ab".to_vec()).with_custom_ca_pem(b"c".to_vec()),
+    HttpTlsConfig::new().with_custom_ca_pem(b"a".to_vec()).with_custom_ca_pem(b"bc".to_vec()),
+    HttpTlsConfig::new().with_custom_ca_der(b"ab".to_vec()).with_custom_ca_der(b"c".to_vec()),
+    HttpTlsConfig::new().with_custom_ca_der(b"a".to_vec()).with_custom_ca_der(b"bc".to_vec()),
+    HttpTlsConfig::new().with_client_identity_pem(b"ab".to_vec(), b"c".to_vec()),
+    HttpTlsConfig::new().with_client_identity_pem(b"a".to_vec(), b"bc".to_vec()),
+    HttpTlsConfig::new().with_client_identity_pem_bundle(b"abc".to_vec()),
+    HttpTlsConfig::new().with_client_identity_der(vec![b"ab".to_vec()], b"c".to_vec()),
+    HttpTlsConfig::new().with_client_identity_der(vec![b"a".to_vec()], b"bc".to_vec()),
+  ];
+  let digests: HashSet<[u8; 32]> = variants.iter().map(HttpTlsConfig::digest).collect();
+  assert_eq!(digests.len(), variants.len(), "every HttpTlsConfig field variation must produce a distinct digest");
+
+  // Cloning ClientIdentity / HttpTlsConfig / HttpConfig::merge_all shares SecretBytes Arc without copying key bytes.
+  let id = ClientIdentity::from_pem(b"cert-pem".to_vec(), b"super-secret-key".to_vec());
+  assert!(format!("{id:?}").contains("[REDACTED]"));
+  assert!(!format!("{id:?}").contains("super-secret-key"));
+  let secret = SecretBytes::new(b"raw-key-bytes".to_vec());
+  assert_eq!(format!("{secret:?}"), "[REDACTED]");
+  assert!(secret.ptr_eq(&secret.clone()));
+
+  let cfg_a = HttpConfig::new().with_tls(HttpTlsConfig::new().with_client_identity(id.clone()));
+  let merged = HttpConfig::merge_all([&cfg_a, &HttpConfig::new().timeout(1_000)]);
+  let (Some(ClientIdentity::Pem { private_key_pem: orig_k, .. }), Some(ClientIdentity::Pem { private_key_pem: merged_k, .. })) =
+    (cfg_a.tls.as_ref().and_then(HttpTlsConfig::client_identity), merged.tls.as_ref().and_then(HttpTlsConfig::client_identity))
+  else {
+    panic!("expected Pem client identity");
+  };
+  assert!(orig_k.ptr_eq(merged_k), "merge_all must share Arc-backed private key without duplicating bytes");
+
+  // Postcard serde round-trip compatibility for ClientIdentity / HttpTlsConfig.
+  let wire = to_postcard_bytes(&variants[12]).unwrap();
+  let decoded: HttpTlsConfig = from_postcard_bytes(&wire).unwrap();
+  assert_eq!(decoded, variants[12]);
+  assert_eq!(decoded.digest(), variants[12].digest());
+
+  // ResolvedProxy zeroization and overflow (>256B) credential scrubbing path.
+  let long_user = "u".repeat(160);
+  let long_pass = "p".repeat(160);
+  let mut proxy = ResolvedProxy::from_url(&format!("http://{long_user}:{long_pass}@proxy.example:8080")).unwrap();
+  assert!(proxy.authorization.as_deref().is_some_and(|a| a.starts_with("Basic ")));
+  assert!(!format!("{proxy:?}").contains(&long_pass));
+  proxy.zeroize();
+  assert!(proxy.authorization.is_none());
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+#[test]
+fn tls_cache_isolates_distinct_configs() {
+  use cordis_http::{HttpTlsConfig, TlsVersion, cached_http_rustls_client_config_with_digest};
+  use std::sync::Arc;
+
+  let cfg_a = HttpTlsConfig::new().with_min_tls_version(TlsVersion::Tls13).with_session_cache_capacity(64);
+  let cfg_b = HttpTlsConfig::new().with_min_tls_version(TlsVersion::Tls12).with_session_cache_capacity(64);
+  let (rustls_a1, dig_a1) = cached_http_rustls_client_config_with_digest(&cfg_a).unwrap();
+  let (rustls_a2, dig_a2) = cached_http_rustls_client_config_with_digest(&cfg_a).unwrap();
+  let (rustls_b, dig_b) = cached_http_rustls_client_config_with_digest(&cfg_b).unwrap();
+  assert_eq!(dig_a1, dig_a2);
+  assert!(Arc::ptr_eq(&rustls_a1, &rustls_a2));
+  assert_ne!(dig_a1, dig_b);
+  assert!(!Arc::ptr_eq(&rustls_a1, &rustls_b));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn consumed_stream_body_returns_non_retryable_config_error() {
+  use bytes::Bytes;
+  use cordis_http::{HttpConfig, HttpError, HttpErrorCode, RequestBody};
+  use futures_util::stream;
+
+  let srv = crate::common::spawn_http_server(|req| async move { crate::common::ok_text(req.body) }).await;
+  let (_ctx, http) = crate::common::http_client(HttpConfig::new().base_url(srv.url()));
+
+  // RequestBody::Stream reused twice
+  let stream_body = RequestBody::stream(stream::iter(vec![Ok::<Bytes, HttpError>(Bytes::from_static(b"hello-stream"))]), Some("text/plain".into()));
+  let stream_clone = stream_body.clone();
+  let ok_resp = http.post("/echo").body(stream_body).send().await.unwrap();
+  assert_eq!((ok_resp.status, ok_resp.text().await.unwrap().as_str()), (200, "hello-stream"));
+
+  let err = http.post("/echo").body(stream_clone).send().await.unwrap_err();
+  assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+  assert!(!err.is_retryable());
+  assert!(!err.is_timeout());
+  assert!(err.message().contains("already consumed"));
+  assert_eq!(err.method(), Some("POST"));
+  assert!(err.url().is_some_and(|u| u.ends_with("/echo")));
+
+  // RequestBody::NativeStream reused twice
+  let native_body = RequestBody::native_stream(stream::iter(vec![Ok::<ntex::util::Bytes, HttpError>(ntex::util::Bytes::from_static(b"hello-native"))]), Some("text/plain".into()));
+  let native_clone = native_body.clone();
+  let ok_native = http.post("/echo").body(native_body).send().await.unwrap();
+  assert_eq!((ok_native.status, ok_native.text().await.unwrap().as_str()), (200, "hello-native"));
+
+  let native_err = http.post("/echo").body(native_clone).send().await.unwrap_err();
+  assert_eq!(native_err.code(), Some(HttpErrorCode::ConfigError));
+  assert!(!native_err.is_retryable());
+  assert!(!native_err.is_timeout());
+  assert!(native_err.message().contains("already consumed"));
+  assert_eq!(native_err.method(), Some("POST"));
+  assert!(native_err.url().is_some_and(|u| u.ends_with("/echo")));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn multipart_form_buffered_streaming_redirect_and_escaping() {
+  use bytes::Bytes;
+  use cordis_http::{Form, HttpConfig, HttpError, HttpErrorCode, Part, RequestBody, RequestConfig};
+  use futures_util::stream;
+  use std::sync::{Arc, Mutex};
+
+  // Unpredictable 128-bit hex boundaries
+  let f1 = Form::new();
+  let f2 = Form::new();
+  assert_eq!(f1.boundary().len(), 32);
+  assert!(f1.boundary().bytes().all(|b| b.is_ascii_hexdigit()));
+  assert_ne!(f1.boundary(), f2.boundary());
+
+  // Validation rejects invalid boundaries, MIME types, and custom headers
+  for bad in ["", &"a".repeat(71), "trailing ", "bad\r\nboundary", "bad\"quote"] {
+    assert_eq!(Form::with_boundary(bad).unwrap_err().code(), Some(HttpErrorCode::ConfigError));
+  }
+  assert_eq!(Part::text("x").mime_str("").unwrap_err().code(), Some(HttpErrorCode::ConfigError));
+  assert_eq!(Part::text("x").mime_str("text/plain\r\nX-Inject: 1").unwrap_err().code(), Some(HttpErrorCode::ConfigError));
+  assert_eq!(Part::text("x").header("Bad Name", "val").unwrap_err().code(), Some(HttpErrorCode::ConfigError));
+  assert_eq!(Part::text("x").header("X-Test", "val\r\nEvil: 1").unwrap_err().code(), Some(HttpErrorCode::ConfigError));
+
+  let captured = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>, Vec<u8>)>::new()));
+  let cap_s = Arc::clone(&captured);
+  let srv = crate::common::spawn_http_server(move |r| {
+    let cap = Arc::clone(&cap_s);
+    async move {
+      if r.path == "/redir" {
+        return (307, vec![("Location".into(), "/upload".into())], Vec::new());
+      }
+      let ct = r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).and_then(|(_, v)| v.first().cloned());
+      let cl = r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.first().cloned());
+      cap.lock().unwrap().push((ct, cl, r.body));
+      crate::common::ok_text(b"uploaded")
+    }
+  })
+  .await;
+  let (_ctx, http) = crate::common::http_client(HttpConfig::new().base_url(srv.url()));
+
+  // 1. Buffered fast-path with text, file (inferred MIME), custom MIME, custom header, and CRLF/quote escaping
+  let buffered_form = Form::with_boundary("cordis-test-boundary-1")
+    .unwrap()
+    .text("meta\"line\r\nname", "hello")
+    .part("avatar", Part::bytes(vec![0x89, b'P', b'N', b'G']).file_name("my\"pic\r\n.png").header("X-Part-Id", "42").unwrap())
+    .part("payload", Part::text(r#"{"ok":true}"#).mime_str("application/json").unwrap());
+  let buffered_body = RequestBody::multipart(buffered_form);
+  assert!(buffered_body.is_replayable());
+  let expected_len = buffered_body.content_length().expect("buffered multipart has exact content_length");
+  let resp1 = http.post("/upload").body(buffered_body).send().await.unwrap();
+  assert_eq!((resp1.status, resp1.text().await.unwrap().as_str()), (200, "uploaded"));
+
+  // 2. Buffered multipart via RequestConfig across 307 redirect (replayable)
+  let redir_form = Form::with_boundary("redir-b").unwrap().text("k", "v");
+  let resp2 = http.request("/redir", RequestConfig::new().method("POST").multipart(redir_form)).await.unwrap();
+  assert_eq!((resp2.status, resp2.text().await.unwrap().as_str()), (200, "uploaded"));
+
+  // 3. Streaming multipart with known lengths -> exact Content-Length
+  let s1 = stream::iter(vec![Ok::<Bytes, HttpError>(Bytes::from_static(b"chunk-1-")), Ok(Bytes::from_static(b"chunk-2"))]);
+  let s2 = stream::iter(vec![Ok::<ntex::util::Bytes, HttpError>(ntex::util::Bytes::from_static(b"native-bytes"))]);
+  let known_stream_form = Form::with_boundary("stream-known-b")
+    .unwrap()
+    .text("note", "attached")
+    .part("file1", Part::stream_with_length(s1, 15).file_name("report.txt"))
+    .part("file2", Part::native_stream_with_length(s2, 12).mime_str("application/octet-stream").unwrap());
+  let known_body = RequestBody::multipart(known_stream_form);
+  assert!(!known_body.is_replayable());
+  let known_len = known_body.content_length().expect("all streaming parts have known length");
+  let resp3 = http.post("/upload").body(known_body).send().await.unwrap();
+  assert_eq!((resp3.status, resp3.text().await.unwrap().as_str()), (200, "uploaded"));
+
+  // 4. Streaming multipart with unknown length -> chunked encoding
+  let unknown_stream = stream::iter(vec![Ok::<Bytes, HttpError>(Bytes::from_static(b"part-a-")), Ok(Bytes::from_static(b"part-b"))]);
+  let unknown_form = Form::with_boundary("stream-unknown-b").unwrap().part("blob", Part::stream(unknown_stream));
+  let resp4 = http.post("/upload").multipart(unknown_form).send().await.unwrap();
+  assert_eq!((resp4.status, resp4.text().await.unwrap().as_str()), (200, "uploaded"));
+
+  let log = captured.lock().unwrap();
+  assert_eq!(log.len(), 4);
+
+  // Verify buffered payload & escaping
+  assert_eq!(log[0].0.as_deref(), Some("multipart/form-data; boundary=cordis-test-boundary-1"));
+  assert_eq!(log[0].1.as_deref(), Some(expected_len.to_string().as_str()));
+  let expected_buf = concat!(
+    "--cordis-test-boundary-1\r\n", "Content-Disposition: form-data; name=\"meta%22line%0D%0Aname\"\r\n\r\n", "hello\r\n", "--cordis-test-boundary-1\r\n",
+    "Content-Disposition: form-data; name=\"avatar\"; filename=\"my%22pic%0D%0A.png\"\r\n", "Content-Type: image/png\r\n", "X-Part-Id: 42\r\n\r\n",
+  );
+  assert!(log[0].2.starts_with(expected_buf.as_bytes()));
+  assert!(
+    log[0].2.ends_with(b"\r\n--cordis-test-boundary-1\r\nContent-Disposition: form-data; name=\"payload\"\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}\r\n--cordis-test-boundary-1--\r\n")
+  );
+
+  // Verify 307 redirect replay
+  assert_eq!(log[1].0.as_deref(), Some("multipart/form-data; boundary=redir-b"));
+  assert_eq!(log[1].2.as_slice(), b"--redir-b\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nv\r\n--redir-b--\r\n");
+
+  // Verify known-length streaming payload
+  assert_eq!(log[2].0.as_deref(), Some("multipart/form-data; boundary=stream-known-b"));
+  assert_eq!(log[2].1.as_deref(), Some(known_len.to_string().as_str()));
+  assert_eq!(log[2].2.len() as u64, known_len);
+  let body2 = std::str::from_utf8(&log[2].2).unwrap();
+  assert!(body2.contains("Content-Disposition: form-data; name=\"file1\"; filename=\"report.txt\"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nchunk-1-chunk-2"));
+  assert!(body2.contains("Content-Disposition: form-data; name=\"file2\"\r\nContent-Type: application/octet-stream\r\n\r\nnative-bytes\r\n--stream-known-b--\r\n"));
+
+  // Verify unknown-length chunked streaming payload
+  assert_eq!(log[3].0.as_deref(), Some("multipart/form-data; boundary=stream-unknown-b"));
+  assert_eq!(log[3].2.as_slice(), b"--stream-unknown-b\r\nContent-Disposition: form-data; name=\"blob\"\r\n\r\npart-a-part-b\r\n--stream-unknown-b--\r\n");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn bytes_to_native_handles_unique_sliced_and_shared_bytes() {
+  use bytes::Bytes;
+  use cordis_http::{bytes_to_native, native_to_bytes};
+
+  let owned = Bytes::from(vec![7u8; 64 * 1024]);
+  let native = bytes_to_native(owned);
+  assert_eq!(native.len(), 64 * 1024);
+  assert!(native.iter().all(|&b| b == 7));
+
+  let native_ptr = native.as_ptr();
+  let back = native_to_bytes(native);
+  assert_eq!(back.as_ptr(), native_ptr);
+
+  let shared_a = Bytes::from(vec![9u8; 1024]);
+  let shared_b = shared_a.clone();
+  let copied = bytes_to_native(shared_a);
+  assert_eq!(copied.as_ref(), shared_b.as_ref());
+  assert_ne!(copied.as_ptr(), shared_b.as_ptr());
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+#[tokio::test]
+async fn concurrent_streaming_codecs_use_thread_local_pools() {
+  use bytes::Bytes;
+  use cordis_http::{CompressionEncoding, HttpError, codec};
+  use futures_util::{StreamExt, stream};
+
+  let encodings = [CompressionEncoding::Gzip, CompressionEncoding::Deflate, CompressionEncoding::Zstd];
+  let mut handles = Vec::new();
+  for idx in 0..12usize {
+    let enc = encodings[idx % encodings.len()];
+    handles.push(tokio::spawn(async move {
+      let payload: Vec<u8> = (0..24 * 1024).map(|i| ((i + idx) % 251) as u8).collect();
+      let chunks: Vec<Result<Bytes, HttpError>> = payload.chunks(1024).map(|c| Ok(Bytes::copy_from_slice(c))).collect();
+      let mut comp_stream = codec::compress_stream(enc, stream::iter(chunks), 4 * 1024, |e| HttpError::decode_error(e.to_string()));
+      let mut comp_chunks = Vec::new();
+      while let Some(item) = comp_stream.next().await {
+        comp_chunks.push(Ok::<Bytes, HttpError>(item.unwrap()));
+      }
+      let mut dec_stream = codec::decompress_stream(stream::iter(comp_chunks), &[enc], None, None, std::convert::identity).unwrap();
+      let mut out = Vec::new();
+      while let Some(item) = dec_stream.next().await {
+        out.extend_from_slice(&item.unwrap());
+      }
+      assert_eq!(out, payload, "round-trip mismatch for {enc:?} task {idx}");
+    }));
+  }
+  for h in handles {
+    h.await.unwrap();
+  }
+}

@@ -789,6 +789,30 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
     let ka_lifetime =
       Duration::from_secs(if init.block_private_ips && !no_ka && !env.pin_ttl.is_zero() { env.pin_ttl.as_secs().clamp(1, u16::MAX as u64).min(u64::from(idle_secs)) } else { u64::from(idle_secs) });
     let send_once = |client: &Client, body: RequestBody, addr: Option<SocketAddr>, headers: Option<HttpHeaders>, fallback_headers: &HttpHeaders| {
+      enum PreparedBody {
+        Empty,
+        Bytes(ntex::util::Bytes),
+        Stream(crate::body::BoxByteStream),
+        NativeStream(crate::body::BoxNativeByteStream),
+      }
+      let consumed_err = || {
+        ClientError::Error(Rc::new(HttpError::new(
+          "request stream body already consumed",
+          Some(HttpErrorCode::ConfigError),
+          None,
+          Some(method.as_str().to_owned()),
+          Some(sanitize_parsed_url(&url)),
+          None,
+          None,
+        )))
+      };
+      let prepared = match body {
+        RequestBody::Empty => Ok(PreparedBody::Empty),
+        RequestBody::Bytes { data, .. } => Ok(PreparedBody::Bytes(bytes_to_native(data))),
+        RequestBody::NativeBytes { data, .. } => Ok(PreparedBody::Bytes(data)),
+        RequestBody::Stream { .. } => body.take_stream().map(PreparedBody::Stream).ok_or_else(consumed_err),
+        RequestBody::NativeStream { .. } => body.take_native_stream().map(PreparedBody::NativeStream).ok_or_else(consumed_err),
+      };
       let req = client.request(method.clone(), url.as_str());
       let req = if force_close { req.force_close() } else { req };
       let mut req = if let Some(a) = addr { req.address(a) } else { req };
@@ -800,12 +824,11 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       proxy_auth.and_then(|a| HeaderValue::from_bytes(a.as_bytes()).ok()).into_iter().for_each(|hv| req.headers_mut().append(PROXY_AUTHORIZATION, hv));
       (init.keep_alive == Some(false) && !req.headers().contains_key(&CONNECTION)).then(|| req.headers_mut().append(CONNECTION, HeaderValue::from_static("close")));
       async move {
-        match body {
-          RequestBody::Empty => req.send().await,
-          RequestBody::Bytes { data, .. } => req.send_body(bytes_to_native(data)).await,
-          RequestBody::NativeBytes { data, .. } => req.send_body(data).await,
-          RequestBody::Stream { .. } => req.send_stream(body.take_stream().ok_or(ClientError::Timeout)?.map(|r| r.map(bytes_to_native).map_err(io::Error::other))).await,
-          RequestBody::NativeStream { .. } => req.send_stream(body.take_native_stream().ok_or(ClientError::Timeout)?.map(|r| r.map_err(io::Error::other))).await,
+        match prepared? {
+          PreparedBody::Empty => req.send().await,
+          PreparedBody::Bytes(data) => req.send_body(data).await,
+          PreparedBody::Stream(stream) => req.send_stream(stream.map(|r| r.map(bytes_to_native).map_err(io::Error::other))).await,
+          PreparedBody::NativeStream(stream) => req.send_stream(stream.map(|r| r.map_err(io::Error::other))).await,
         }
       }
     };
