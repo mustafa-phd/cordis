@@ -13,7 +13,7 @@ use crate::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use cordis_integrity::InlineMap;
+use cordis_integrity::{InlineMap, ascii::push_u64};
 use futures_util::{
   future::BoxFuture,
   stream::{FuturesUnordered, Stream, StreamExt},
@@ -82,13 +82,6 @@ fn shell_bytes(s: &HeadShell) -> usize {
 }
 fn segs_bytes(segs: &[Seg]) -> usize {
   segs.iter().map(|s| if let Seg::Html(h) = s { h.len() } else { 0 }).fold(0usize, usize::saturating_add)
-}
-#[inline]
-fn push_u64(o: &mut String, n: u64) {
-  let mut buf = [0u8; 20];
-  if let Ok(s) = std::str::from_utf8(cordis_integrity::ascii::fmt_u64(n, &mut buf)) {
-    o.push_str(s);
-  }
 }
 fn take_prefix_keeping_cap(out: &mut String) -> String {
   if out.capacity() >= 512 && out.len().saturating_mul(4) <= out.capacity() {

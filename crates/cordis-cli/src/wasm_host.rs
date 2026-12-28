@@ -211,10 +211,7 @@ impl F {
     }
   }
 }
-/// Static, target-independent [`SchemaType`] for declarative `.wasm` manifest fields.
-pub fn decl_wasm_manifest_schema() -> &'static SchemaType {
-  cordis_package_wasm::decl_wasm_manifest_schema()
-}
+pub use cordis_package_wasm::decl_wasm_manifest_schema;
 #[cfg(feature = "template")]
 fn template_service_config_schema() -> &'static SchemaType {
   static SCHEMA: LazyLock<SchemaType> = LazyLock::new(|| {

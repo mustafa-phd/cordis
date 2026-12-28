@@ -221,7 +221,6 @@ impl<'a> SlotVal<'a> {
     }
   }
 }
-#[allow(clippy::large_enum_variant)]
 enum InlineSlots<T, const N: usize> {
   Empty,
   Inline([T; N], usize),

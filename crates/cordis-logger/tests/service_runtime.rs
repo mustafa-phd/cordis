@@ -179,6 +179,8 @@ async fn error_event_filters_by_logger_realm_and_guards_reentrancy() {
 
   let main_cap = CaptureExporter::new(LoggerLevel::Trace);
   let iso_cap = CaptureExporter::new(LoggerLevel::Trace);
+  let _a1 = main_svc.attach(&ctx).unwrap();
+  let _a2 = iso_svc.attach(&isolated).unwrap();
   let _d1 = main_svc.exporter(&ctx, main_cap.clone()).unwrap();
   let _d2 = iso_svc.exporter(&isolated, iso_cap.clone()).unwrap();
 

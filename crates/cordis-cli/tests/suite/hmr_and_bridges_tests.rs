@@ -1336,11 +1336,13 @@ crate::common::mt_test!(fs_bridge_remove_and_rename_preserve_leaf_symlinks_and_f
   assert!(std::fs::symlink_metadata(&link1).is_err() && std::fs::read(&target).unwrap() == b"precious");
   let link2 = sub.join("link2.txt");
   symlink(&target, &link2).unwrap();
-  mv("link2.txt", "moved_link.txt").await.unwrap();
-  assert!(std::fs::symlink_metadata(&link2).is_err() && std::fs::symlink_metadata(sub.join("moved_link.txt")).unwrap().file_type().is_symlink() && std::fs::read(&target).unwrap() == b"precious");
+  assert_err_contains(mv("link2.txt", "moved_link.txt").await, "escap");
+  assert!(std::fs::symlink_metadata(&link2).unwrap().file_type().is_symlink() && std::fs::symlink_metadata(sub.join("moved_link.txt")).is_err() && std::fs::read(&target).unwrap() == b"precious");
   wr(sub.join("other.txt"), b"new-content");
-  mv("other.txt", "moved_link.txt").await.unwrap();
-  assert_eq!((std::fs::read(&target).unwrap(), std::fs::read(sub.join("moved_link.txt")).unwrap()), (b"precious".to_vec(), b"new-content".to_vec()));
+  assert_err_contains(mv("other.txt", "link2.txt").await, "escap");
+  assert_eq!((std::fs::read(&target).unwrap(), std::fs::read(sub.join("other.txt")).unwrap()), (b"precious".to_vec(), b"new-content".to_vec()));
+  mv("other.txt", "moved_regular.txt").await.unwrap();
+  assert_eq!(std::fs::read(sub.join("moved_regular.txt")).unwrap(), b"new-content");
   rm("no/such/dir/file.txt", true).await.unwrap();
   rm("target.txt/child", true).await.unwrap();
   let dangling = sub.join("dangling_link");

@@ -3599,13 +3599,13 @@ async fn ssr_csp_nonce_rejects_malformed_and_injection_values() {
   for &(name, _) in &bad_nonces {
     for path in [format!("/csp-buf/{name}"), format!("/csp-stream/{name}")] {
       let r = send_get(&server, &path).await;
-      assert_eq!((r.status, r.header("content-security-policy").as_deref(), r.header("x-injected")), (200, Some("script-src 'none'"), None), "path={path}");
+      assert_eq!((r.status, r.header("content-security-policy").as_deref(), r.header("x-injected")), (200, Some("script-src 'none'; object-src 'none'; base-uri 'none'"), None), "path={path}");
     }
   }
   let disabled = send_get(&server, "/csp-disabled").await;
   assert_eq!((disabled.status, disabled.header("content-security-policy"), disabled.header("x-injected")), (200, None, None));
   let valid = send_get(&server, "/csp-valid").await;
-  assert_eq!((valid.status, valid.header("content-security-policy").as_deref()), (200, Some("script-src 'nonce-validNonce_123-abc' 'strict-dynamic'")));
+  assert_eq!((valid.status, valid.header("content-security-policy").as_deref()), (200, Some("script-src 'nonce-validNonce_123-abc' 'strict-dynamic'; object-src 'none'; base-uri 'none'")));
   dispose(&ctx).await;
 }
 

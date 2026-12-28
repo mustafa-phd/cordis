@@ -1047,7 +1047,7 @@ async fn stream_compression_respects_threshold_for_sized_streams_and_static_file
 fn assert_csp_nonce(resp: &TestResponse) -> String {
   assert_eq!(resp.status(), 200);
   let csp = resp.header("content-security-policy").expect("CSP header");
-  let nonce = csp.strip_prefix("script-src 'nonce-").and_then(|s| s.strip_suffix("' 'strict-dynamic'")).expect("CSP nonce");
+  let nonce = csp.strip_prefix("script-src 'nonce-").and_then(|s| s.strip_suffix("' 'strict-dynamic'; object-src 'none'; base-uri 'none'")).expect("CSP nonce");
   assert_eq!(nonce.len(), 22);
   let html = resp.text();
   let tag = format!("<script nonce=\"{nonce}\">");
@@ -1105,7 +1105,7 @@ async fn set_html_stream_with_options_defaults_csp_rotation_and_custom_csp() {
   let nn = send_get(&server, "/stream-no-nonce").await;
   assert!(nn.status() == 200 && nn.header("content-security-policy").is_none() && nn.text().contains("no-nonce-chunk") && nn.text().contains("<script>") && !nn.text().contains("nonce="));
   let exp = send_get(&server, "/stream-explicit").await;
-  assert_eq!((exp.status(), exp.header("content-security-policy").as_deref()), (200, Some("script-src 'nonce-caller-explicit-nonce' 'strict-dynamic'")));
+  assert_eq!((exp.status(), exp.header("content-security-policy").as_deref()), (200, Some("script-src 'nonce-caller-explicit-nonce' 'strict-dynamic'; object-src 'none'; base-uri 'none'")));
   assert!(exp.text().contains("<script nonce=\"caller-explicit-nonce\">"));
   assert_ne!(assert_csp_nonce(&send_get(&server, "/suspense-csp").await), assert_csp_nonce(&send_get(&server, "/suspense-csp").await));
   assert_eq!(send_get(&server, "/meta-csp").await.header("content-security-policy").as_deref(), Some("default-src 'none'; script-src 'self'"));
@@ -1350,7 +1350,7 @@ async fn prepared_stream_blocking_metadata_link_headers_streaming_suspense_and_s
     .1
     .trim()
     .strip_prefix("script-src 'nonce-")
-    .and_then(|s| s.strip_suffix("' 'strict-dynamic'"))
+    .and_then(|s| s.strip_suffix("' 'strict-dynamic'; object-src 'none'; base-uri 'none'"))
     .unwrap();
   assert!(nonce.len() == 22 && body.contains(&format!("<script nonce=\"{nonce}\">")) && body.contains("critical-product-data") && body.contains("streamed-reviews") && !late_ok.load(Ordering::SeqCst));
 
@@ -1369,7 +1369,7 @@ async fn prepared_stream_blocking_metadata_link_headers_streaming_suspense_and_s
   let typed = send_get(&server, "/into-response-prepared").await;
   assert_eq!(
     (typed.status(), typed.header("x-typed-ssr").as_deref(), typed.header("link").as_deref(), typed.header("content-security-policy").as_deref()),
-    (201, Some("yes"), Some("</static/app.js>; rel=modulepreload"), Some("script-src 'nonce-typed-prepared-nonce' 'strict-dynamic'"))
+    (201, Some("yes"), Some("</static/app.js>; rel=modulepreload"), Some("script-src 'nonce-typed-prepared-nonce' 'strict-dynamic'; object-src 'none'; base-uri 'none'"))
   );
   assert!(typed.text().contains("typed-blocking-ok") && typed.text().contains("typed-suspense-ok") && typed.text().contains("<script nonce=\"typed-prepared-nonce\">"));
   dispose(&ctx).await;
@@ -1439,7 +1439,7 @@ async fn nonce_policy_disabled_boundary_behavior() {
     ("/disabled-valid-prepared", "prepared-valid", "disabled-explicit-nonce_3", true),
   ] {
     let r = send_get(&server, path).await;
-    assert_eq!((r.status(), r.header("content-security-policy").as_deref()), (200, Some(format!("script-src 'nonce-{nonce}' 'strict-dynamic'").as_str())));
+    assert_eq!((r.status(), r.header("content-security-policy").as_deref()), (200, Some(format!("script-src 'nonce-{nonce}' 'strict-dynamic'; object-src 'none'; base-uri 'none'").as_str())));
     let h = r.text();
     assert!(
       h.contains(needle)
@@ -1546,7 +1546,10 @@ async fn set_prepared_stream_boundary_behavior() {
   assert_eq!((e.status(), e.body()), (200, b"".as_slice()));
   e.assert_headers(&[("content-type", Some("text/html; charset=utf-8")), ("x-content-type-options", Some("nosniff")), ("cache-control", Some("no-store"))]);
   let m = send_get(&server, "/ps-multi").await;
-  assert_eq!((m.status(), m.header("x-ps-multi").as_deref(), m.header("content-security-policy").as_deref()), (201, Some("yes"), Some("script-src 'nonce-multi-nonce' 'strict-dynamic'")));
+  assert_eq!(
+    (m.status(), m.header("x-ps-multi").as_deref(), m.header("content-security-policy").as_deref()),
+    (201, Some("yes"), Some("script-src 'nonce-multi-nonce' 'strict-dynamic'; object-src 'none'; base-uri 'none'"))
+  );
   assert!(m.text().contains("shell-ready") && m.text().contains("chunk-one") && m.text().contains("chunk-two") && m.text().contains("<script nonce=\"multi-nonce\">"));
   let p = send_get(&server, "/ps-preserve").await;
   assert_eq!((p.status(), p.text().as_str()), (201, "<p>preserved</p>"));

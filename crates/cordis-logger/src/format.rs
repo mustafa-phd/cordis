@@ -1,5 +1,5 @@
 use cordis_integrity::HEX_LOWER;
-use cordis_integrity::ascii::{DEC_DIGITS_LUT, fmt_i64, fmt_u64, has_byte_swar_mask};
+use cordis_integrity::ascii::{DEC_DIGITS_LUT, fmt_i64, has_byte_swar_mask, push_u64_bytes};
 use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, encode_hex_lower, encode_postcard_into_bounded};
 use serde::{Deserialize, Serialize};
 
@@ -118,10 +118,6 @@ pub(crate) fn format_ymd(days: i64) -> Option<[u8; 10]> {
   Some([l[yh], l[yh + 1], l[yl], l[yl + 1], b'-', l[mi], l[mi + 1], b'-', l[di], l[di + 1]])
 }
 #[inline(always)]
-fn push_u64(buf: &mut Vec<u8>, n: u64) {
-  buf.extend_from_slice(fmt_u64(n, &mut [0u8; 20]));
-}
-#[inline(always)]
 fn push_u_escape_braced(out: &mut Vec<u8>, c: u16) {
   let h = [HEX_LOWER[((c >> 12) & 0xF) as usize], HEX_LOWER[((c >> 8) & 0xF) as usize], HEX_LOWER[((c >> 4) & 0xF) as usize], HEX_LOWER[(c & 0xF) as usize]];
   out.extend_from_slice(&[b'\\', b'u', b'{', h[0], h[1], h[2], h[3], b'}']);
@@ -217,7 +213,7 @@ fn write_val(out: &mut Vec<u8>, v: &LogValue, max_bytes: usize) -> Result<(), En
   match v {
     LogValue::String(s) => return push_str(out, s, max_bytes),
     LogValue::Int(n) => out.extend_from_slice(fmt_i64(*n, &mut [0u8; 21])),
-    LogValue::Uint(n) => push_u64(out, *n),
+    LogValue::Uint(n) => push_u64_bytes(out, *n),
     LogValue::Float(f) => {
       let abs = f.abs();
       if f.is_finite() && (abs == 0.0 || (1e-3..1e12).contains(&abs)) {
@@ -226,7 +222,7 @@ fn write_val(out: &mut Vec<u8>, v: &LogValue, max_bytes: usize) -> Result<(), En
           if f.is_sign_negative() {
             out.push(b'-');
           }
-          push_u64(out, q / 1000);
+          push_u64_bytes(out, q / 1000);
           let frac = (q % 1000) as usize;
           if frac != 0 {
             let d = [b'.', b'0' + (frac / 100) as u8, b'0' + ((frac / 10) % 10) as u8, b'0' + (frac % 10) as u8];
@@ -338,7 +334,7 @@ fn push_ts(scratch: &mut EncodeScratch, ts: u64, fmt: TimestampFormat, ansi: boo
   if matches!(fmt, TimestampFormat::TimeOnly) {
     out.extend_from_slice(&scratch.last_iso_ansi[15..27])
   } else {
-    push_u64(out, ts)
+    push_u64_bytes(out, ts)
   }
   out.extend_from_slice(if ansi { b"\x1b[0m " } else { b" " });
 }
