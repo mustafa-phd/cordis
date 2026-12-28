@@ -308,3 +308,180 @@ fn bench_static_files_get() {
     });
   }
 }
+
+#[test]
+#[ignore]
+fn bench_http_upload_streaming() {
+  use cordis_server::BodyLimit;
+  use futures_util::StreamExt;
+  use std::sync::Arc;
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpStream;
+
+  let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+  rt.block_on(async {
+    let ctx = Context::new();
+    let cfg = ServerConfig {
+      host: "127.0.0.1".into(),
+      port: 0,
+      max_port: None,
+      workers: Some(1),
+      compression: CompressionConfig::disabled(),
+      body_limit: BodyLimit::Unlimited,
+      request_timeout_ms: 0,
+      keep_alive_ms: 60_000,
+      ..ServerConfig::default()
+    };
+    let srv = Server::start(&ctx, cfg).await.unwrap();
+    let addr = srv.public_url().strip_prefix("http://").unwrap().to_owned();
+
+    srv
+      .on(&ctx, "POST", "/stream", |req, res| async move {
+        let mut s = req.raw_stream().await?;
+        let mut total = 0usize;
+        while let Some(chunk) = s.next().await {
+          total += chunk?.len();
+        }
+        black_box(total);
+        res.text("ok");
+        Ok(())
+      })
+      .unwrap();
+    srv
+      .on(&ctx, "POST", "/body", |req, res| async move {
+        let b = req.body_bytes().await?;
+        black_box(b.len());
+        res.text("ok");
+        Ok(())
+      })
+      .unwrap();
+
+    fn build_cl_req(path: &str, body_len: usize) -> Vec<u8> {
+      let hdr = format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {body_len}\r\nConnection: keep-alive\r\n\r\n");
+      let mut out = Vec::with_capacity(hdr.len() + body_len);
+      out.extend_from_slice(hdr.as_bytes());
+      out.resize(hdr.len() + body_len, b'x');
+      out
+    }
+
+    fn build_chunked_req(path: &str, total_len: usize, chunk_size: usize) -> Vec<u8> {
+      let hdr = format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n");
+      let mut out = Vec::with_capacity(hdr.len() + total_len + 256);
+      out.extend_from_slice(hdr.as_bytes());
+      let mut rem = total_len;
+      while rem > 0 {
+        let n = rem.min(chunk_size);
+        out.extend_from_slice(format!("{n:x}\r\n").as_bytes());
+        let cur = out.len();
+        out.resize(cur + n, b'x');
+        out.extend_from_slice(b"\r\n");
+        rem -= n;
+      }
+      out.extend_from_slice(b"0\r\n\r\n");
+      out
+    }
+
+    async fn read_http_200(stream: &mut TcpStream, buf: &mut Vec<u8>) {
+      buf.clear();
+      let mut tmp = [0u8; 512];
+      let hdr_end = loop {
+        let n = stream.read(&mut tmp).await.unwrap();
+        assert!(n > 0, "unexpected EOF");
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+          break pos + 4;
+        }
+      };
+      assert!(buf.starts_with(b"HTTP/1.1 200"), "bad status: {}", String::from_utf8_lossy(&buf[..hdr_end]));
+      let hdrs = std::str::from_utf8(&buf[..hdr_end]).unwrap();
+      let cl = hdrs.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse::<usize>().ok())).unwrap_or(0);
+      while buf.len() < hdr_end + cl {
+        let n = stream.read(&mut tmp).await.unwrap();
+        assert!(n > 0, "unexpected EOF in body");
+        buf.extend_from_slice(&tmp[..n]);
+      }
+    }
+
+    async fn run_case(addr: &str, label: &str, payload: Arc<Vec<u8>>, clients: usize, total_reqs: usize) {
+      let warmup_per_client = (32 / clients).max(2);
+      let reqs_per_client = (total_reqs / clients).max(4);
+      let actual_total = reqs_per_client * clients;
+
+      let mut conns = Vec::with_capacity(clients);
+      for _ in 0..clients {
+        let s = TcpStream::connect(addr).await.unwrap();
+        s.set_nodelay(true).unwrap();
+        conns.push(s);
+      }
+
+      // Warmup
+      let mut handles = Vec::with_capacity(clients);
+      for mut s in conns {
+        let p = Arc::clone(&payload);
+        handles.push(tokio::spawn(async move {
+          let mut buf = Vec::with_capacity(512);
+          for _ in 0..warmup_per_client {
+            s.write_all(&p).await.unwrap();
+            read_http_200(&mut s, &mut buf).await;
+          }
+          s
+        }));
+      }
+      let mut warmed = Vec::with_capacity(clients);
+      for h in handles {
+        warmed.push(h.await.unwrap());
+      }
+
+      // Timed run
+      let start = Instant::now();
+      let mut handles = Vec::with_capacity(clients);
+      for mut s in warmed {
+        let p = Arc::clone(&payload);
+        handles.push(tokio::spawn(async move {
+          let mut buf = Vec::with_capacity(512);
+          let mut lats = Vec::with_capacity(reqs_per_client);
+          for _ in 0..reqs_per_client {
+            let t0 = Instant::now();
+            s.write_all(&p).await.unwrap();
+            read_http_200(&mut s, &mut buf).await;
+            lats.push(t0.elapsed().as_nanos() as u64);
+          }
+          lats
+        }));
+      }
+      let mut all_lats = Vec::with_capacity(actual_total);
+      for h in handles {
+        all_lats.extend(h.await.unwrap());
+      }
+      let elapsed = start.elapsed();
+      all_lats.sort_unstable();
+      let p50_us = all_lats[all_lats.len() / 2] as f64 / 1000.0;
+      let p99_us = all_lats[((all_lats.len() * 99) / 100).min(all_lats.len() - 1)] as f64 / 1000.0;
+      let rps = actual_total as f64 / elapsed.as_secs_f64();
+      println!("{label:<28} c={clients:<2}  {rps:>9.1} req/s  p50={p50_us:>7.1}us  p99={p99_us:>8.1}us");
+    }
+
+    let cases: Vec<(&str, &str, Vec<u8>, usize)> = vec![
+      ("stream_4k_cl", "/stream", build_cl_req("/stream", 4 * 1024), 2048),
+      ("stream_60k_cl", "/stream", build_cl_req("/stream", 60 * 1024), 1024),
+      ("stream_64k_cl", "/stream", build_cl_req("/stream", 64 * 1024), 1024),
+      ("stream_128k_cl", "/stream", build_cl_req("/stream", 128 * 1024), 1024),
+      ("stream_128k_chunked16k", "/stream", build_chunked_req("/stream", 128 * 1024, 16 * 1024), 1024),
+      ("stream_512k_cl", "/stream", build_cl_req("/stream", 512 * 1024), 512),
+      ("stream_1m_cl", "/stream", build_cl_req("/stream", 1024 * 1024), 256),
+      ("body_4k_cl", "/body", build_cl_req("/body", 4 * 1024), 2048),
+      ("body_64k_cl", "/body", build_cl_req("/body", 64 * 1024), 1024),
+      ("body_128k_cl", "/body", build_cl_req("/body", 128 * 1024), 1024),
+      ("body_512k_cl", "/body", build_cl_req("/body", 512 * 1024), 512),
+    ];
+
+    for (name, _path, bytes, total_reqs) in cases {
+      let payload = Arc::new(bytes);
+      for clients in [1usize, 16, 64] {
+        run_case(&addr, name, Arc::clone(&payload), clients, total_reqs).await;
+      }
+    }
+
+    ctx.fiber().dispose().await.unwrap();
+  });
+}

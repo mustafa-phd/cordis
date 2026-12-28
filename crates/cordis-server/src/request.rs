@@ -1,16 +1,16 @@
+#[cfg(not(target_arch = "wasm32"))]
+use crate::NativeBytes;
 use crate::protocol::{RouteDescriptor, RoutePatternDescriptor};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::router::{NamedRouteIndex, UrlParam};
-use crate::{BodyLimit, BoxByteStream, Headers, Res, ServerError, downcast_arc, http};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::{BoxNativeByteStream, NativeBytes};
+use crate::server::NtexPayloadHandle;
+use crate::{BodyLimit, BoxByteStream, Headers, Res, ServerError, downcast_arc, http};
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 use crate::{CompressionEncoding, RequestDecompressionConfig};
 use bytes::Bytes;
 use cordis_core::lock::{lock, read, write};
 use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, decode_postcard_with_limits};
-#[cfg(not(target_arch = "wasm32"))]
-use futures_util::StreamExt;
 use futures_util::stream;
 #[cfg(feature = "json")]
 use serde::Serialize;
@@ -27,7 +27,7 @@ type InnerBytes = NativeBytes;
 #[cfg(target_arch = "wasm32")]
 type InnerBytes = Bytes;
 
-fn payload_too_large() -> ServerError {
+pub(crate) fn payload_too_large() -> ServerError {
   ServerError::payload_too_large("Payload Too Large").with_code("PAYLOAD_TOO_LARGE")
 }
 fn into_bytes(b: InnerBytes) -> Bytes {
@@ -43,13 +43,20 @@ pub(crate) fn descriptor_full_pattern(desc: &RouteDescriptor) -> &str {
 fn canonical_method(m: &str) -> Cow<'static, str> {
   ["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "CONNECT", "TRACE"].into_iter().find(|&k| k == m).map_or_else(|| Cow::Owned(m.to_ascii_uppercase()), Cow::Borrowed)
 }
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) enum NtexSlabBody {
+  Unique(NtexPayloadHandle),
+  Shared(Arc<Mutex<Option<NtexPayloadHandle>>>),
+}
 #[derive(Default)]
 pub(crate) enum IncomingBody {
   #[default]
   Empty,
   Buffered(InnerBytes),
   #[cfg(not(target_arch = "wasm32"))]
-  NativeStream(Arc<Mutex<Option<BoxNativeByteStream>>>),
+  NtexSlab(NtexSlabBody),
+  #[cfg(not(target_arch = "wasm32"))]
+  PayloadError(Box<(Option<InnerBytes>, ServerError)>),
   Consumed,
 }
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -225,11 +232,30 @@ impl Clone for RequestInner {
     fn clone_once<T>(src: &OnceLock<Arc<T>>, dst: &OnceLock<Arc<T>>) -> bool {
       src.get().is_some_and(|v| dst.set(Arc::clone(v)).is_ok())
     }
-    let body = match &*lock(&self.body) {
+    let body = match &mut *lock(&self.body) {
       IncomingBody::Empty => IncomingBody::Empty,
       IncomingBody::Buffered(b) => IncomingBody::Buffered(b.clone()),
       #[cfg(not(target_arch = "wasm32"))]
-      IncomingBody::NativeStream(s) => IncomingBody::NativeStream(Arc::clone(s)),
+      IncomingBody::NtexSlab(slot) => {
+        let shared = match slot {
+          NtexSlabBody::Shared(s) => Arc::clone(s),
+          NtexSlabBody::Unique(_) => {
+            let prev = std::mem::replace(slot, NtexSlabBody::Shared(Arc::new(Mutex::new(None))));
+            if let NtexSlabBody::Unique(h) = prev
+              && let NtexSlabBody::Shared(ref s) = *slot
+            {
+              *lock(s) = Some(h);
+            }
+            match slot {
+              NtexSlabBody::Shared(s) => Arc::clone(s),
+              NtexSlabBody::Unique(_) => unreachable!(),
+            }
+          }
+        };
+        IncomingBody::NtexSlab(NtexSlabBody::Shared(shared))
+      }
+      #[cfg(not(target_arch = "wasm32"))]
+      IncomingBody::PayloadError(e) => IncomingBody::PayloadError(Box::new((e.0.clone(), e.1.clone()))),
       IncomingBody::Consumed => IncomingBody::Consumed,
     };
     let cloned = Request::new_inner(self.method.clone(), self.url.clone(), self.path_len, self.headers.clone(), body, self.body_limit.load(Ordering::Acquire), self.remote_ip);
@@ -571,8 +597,11 @@ impl Request {
     Ok((!encs.is_empty()).then_some((encs, cfg.max_decompression_ratio)))
   }
   #[cfg(not(target_arch = "wasm32"))]
-  fn take_native_stream(s: Arc<Mutex<Option<BoxNativeByteStream>>>) -> Res<BoxNativeByteStream> {
-    lock(&s).take().ok_or_else(|| ServerError::internal("request body already consumed"))
+  fn take_slab_handle(s: NtexSlabBody) -> Res<NtexPayloadHandle> {
+    match s {
+      NtexSlabBody::Unique(h) => Ok(h),
+      NtexSlabBody::Shared(s) => lock(&s).take().ok_or_else(|| ServerError::internal("request body already consumed")),
+    }
   }
   pub async fn raw_stream(&self) -> Res<BoxByteStream> {
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
@@ -581,18 +610,14 @@ impl Request {
       IncomingBody::Empty | IncomingBody::Consumed => Ok(Box::pin(stream::empty())),
       IncomingBody::Buffered(b) => Ok(Box::pin(stream::once(std::future::ready(Ok(into_bytes(b)))))),
       #[cfg(not(target_arch = "wasm32"))]
-      IncomingBody::NativeStream(s) => {
-        let s = Self::take_native_stream(s)?;
-        Ok(match lim {
-          None => Box::pin(s.map(|item| item.map(Bytes::from_owner))),
-          Some(max) => Box::pin(stream::unfold((Some(s), 0usize), move |(s, seen)| async move {
-            let mut s = s?;
-            match s.next().await? {
-              Ok(c) if seen.saturating_add(c.len()) > max => Some((Err(payload_too_large()), (None, seen))),
-              Ok(c) => Some((Ok(Bytes::from_owner(c.clone())), (Some(s), seen + c.len()))),
-              Err(e) => Some((Err(e), (None, seen))),
-            }
-          })),
+      IncomingBody::NtexSlab(s) => Ok(Box::pin(Self::take_slab_handle(s)?.into_stream(lim))),
+      #[cfg(not(target_arch = "wasm32"))]
+      IncomingBody::PayloadError(e) => {
+        let (pre, err) = *e;
+        Ok(match pre {
+          Some(c) if lim.is_some_and(|m| c.len() > m) => Box::pin(stream::once(std::future::ready(Err(payload_too_large())))),
+          Some(c) => Box::pin(stream::iter([Ok(Bytes::from_owner(c)), Err(err)])),
+          None => Box::pin(stream::once(std::future::ready(Err(err)))),
         })
       }
     }
@@ -604,13 +629,12 @@ impl Request {
       IncomingBody::Empty | IncomingBody::Consumed => Ok(Bytes::new()),
       IncomingBody::Buffered(b) => Ok(into_bytes(b)),
       #[cfg(not(target_arch = "wasm32"))]
-      IncomingBody::NativeStream(s) => {
-        let (mut s, mut acc) = (Self::take_native_stream(s)?, cordis_http::ChunkBatch::<NativeBytes>::default());
-        while let Some(chunk) = s.next().await.transpose()? {
-          ensure!(!lim.is_some_and(|max| acc.len().saturating_add(chunk.len()) > max), payload_too_large());
-          acc.push(chunk);
-        }
-        Ok(acc.into_option().map_or_else(Bytes::new, Bytes::from_owner))
+      IncomingBody::NtexSlab(s) => Self::take_slab_handle(s)?.read_all(lim).await,
+      #[cfg(not(target_arch = "wasm32"))]
+      IncomingBody::PayloadError(e) => {
+        let (pre, err) = *e;
+        ensure!(!pre.is_some_and(|c| lim.is_some_and(|m| c.len() > m)), payload_too_large());
+        Err(err)
       }
     }
   }
