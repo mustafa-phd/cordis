@@ -9,7 +9,10 @@ use super::handle::{
 };
 #[cfg(feature = "wasi-http")]
 use super::wasi_http;
-use super::{rpc::PluginResourceRegistry, store::WasmStoreState};
+use super::{
+  rpc::PluginResourceRegistry,
+  store::{CompiledWasiPolicy, WasmStoreState},
+};
 use crate::signature::{
   TrustStore, VerifiedSigCacheKey, VerifiedWasmArtifact, WasmSignedEnvelope, WasmTrustPolicy, decode_wasm_envelope, manifest_canonical_digest, reject_unbound_policy_overrides,
   revalidate_cached_signer, verified_sig_cache_key, verify_wasm_envelope_cached_with_precomputed_digest, wasm_signature_sidecar_path,
@@ -108,8 +111,8 @@ pub struct WasmPluginLoader {
   engine: Engine,
   linker: Arc<Linker<WasmStoreState>>,
   compilation_cache: Option<Cache>,
-  limits: WasmResourceLimits,
-  wasi_policy: WasmWasiPolicy,
+  limits: Arc<WasmResourceLimits>,
+  wasi_policy: Arc<CompiledWasiPolicy>,
   #[cfg(feature = "wasi-http")]
   wasi_http: wasi_http::WasiHttpHostState,
   #[cfg(feature = "wasi-cloud")]
@@ -117,7 +120,7 @@ pub struct WasmPluginLoader {
   #[cfg(feature = "wasi-cloud")]
   variables_store: Option<crate::stores::VariablesStore>,
   wasi_policy_error: Option<String>,
-  fs_root: Option<String>,
+  fs_root: Option<Arc<str>>,
   log_sink: Option<WasmLogSink>,
   module_root: Option<PathBuf>,
   module_root_anchor: Arc<OnceLock<ModuleRootAnchor>>,
@@ -231,12 +234,12 @@ impl WasmPluginLoader {
   }
   fn build_with_log_sink(limits: WasmResourceLimits, log_sink: Option<WasmLogSink>) -> Result<Self, WasmHostError> {
     let (built, dw) = (build_engine_components(&limits)?, WasmWasiPolicy::bounded_logger());
-    let (wasi_policy, cap, init_gen) = (clamp_wasi_with_limits(&dw, &dw, &limits), limits.max_cached_components, next_trust_store_gen());
+    let (wasi_policy, cap, init_gen) = (Arc::new(CompiledWasiPolicy::new(clamp_wasi_with_limits(&dw, &dw, &limits), &limits)), limits.max_cached_components, next_trust_store_gen());
     Ok(Self {
       engine: built.engine,
       linker: built.linker,
       compilation_cache: built.compilation_cache,
-      limits,
+      limits: Arc::new(limits),
       wasi_policy,
       #[cfg(feature = "wasi-http")]
       wasi_http: wasi_http::WasiHttpHostState::new(),
@@ -268,12 +271,12 @@ impl WasmPluginLoader {
     Ok(self)
   }
   pub fn with_fs_root(mut self, root: impl Into<String>) -> Result<Self, WasmHostError> {
-    self.fs_root = Some(validate_fs_root(&root.into())?);
+    self.fs_root = Some(Arc::from(validate_fs_root(&root.into())?));
     Ok(self)
   }
   pub fn with_wasi_policy(mut self, policy: WasmWasiPolicy) -> Self {
     self.wasi_policy_error = policy.validate().err().map(|e| e.to_string());
-    self.wasi_policy = clamp_wasi_with_limits(&policy, &policy, &self.limits);
+    self.wasi_policy = Arc::new(CompiledWasiPolicy::new(clamp_wasi_with_limits(&policy, &policy, &self.limits), &self.limits));
     self
   }
   pub fn with_module_root(mut self, root: impl Into<PathBuf>) -> Self {
@@ -340,7 +343,7 @@ impl WasmPluginLoader {
     log_sink(&self) -> Option<&WasmLogSink> => self.log_sink.as_ref();
     #[cfg(feature = "wasi-cloud")] kv_store(&self) -> Option<&crate::stores::KvStore> => self.kv_store.as_ref();
     #[cfg(feature = "wasi-cloud")] variables_store(&self) -> Option<&crate::stores::VariablesStore> => self.variables_store.as_ref();
-    wasi_policy(&self) -> &WasmWasiPolicy => &self.wasi_policy;
+    wasi_policy(&self) -> &WasmWasiPolicy => &self.wasi_policy.policy;
     module_root(&self) -> Option<&Path> => self.module_root.as_deref();
     capabilities(&self) -> &WasmCapabilitySet => self.capability_ceiling.as_allowlist();
     capability_ceiling(&self) -> &WasmCapabilityCeilingPolicy => &self.capability_ceiling;
@@ -488,19 +491,20 @@ impl WasmPluginLoader {
   }
   fn resolve_manifest_wasi_policy_with_limits(&self, m: &WasmPluginManifest, l: &WasmResourceLimits) -> Result<WasmWasiPolicy, WasmHostError> {
     self.validate_loader_wasi_policy()?;
+    let ceiling = &self.wasi_policy.policy;
     match &m.wasi {
       Some(p) => {
         p.validate()?;
-        Ok(clamp_wasi_with_limits(p, &self.wasi_policy, l))
+        Ok(clamp_wasi_with_limits(p, ceiling, l))
       }
       None => {
-        let mut req = self.wasi_policy.clone();
+        let mut req = ceiling.clone();
         req.preopened_dirs.clear();
         (req.allow_tcp, req.allow_udp, req.allow_ip_name_lookup, req.block_private_ips, req.allow_loopback) = (false, false, false, true, false);
         req.allowed_socket_addrs.clear();
         req.allowed_bind_addrs.clear();
         req.allowed_dns_hosts.clear();
-        Ok(clamp_wasi_with_limits(&req, &self.wasi_policy, l))
+        Ok(clamp_wasi_with_limits(&req, ceiling, l))
       }
     }
   }
@@ -871,8 +875,8 @@ impl WasmPluginLoader {
       {
         return Err(self.reject_unsigned(plugin_name, digest));
       }
-      let limits = self.resolve_manifest_limits(m)?;
-      let (wasi, fs_root) = (self.resolve_manifest_wasi_policy_with_limits(m, &limits)?, self.resolve_manifest_fs_root(m)?);
+      let limits = Arc::new(self.resolve_manifest_limits(m)?);
+      let (wasi, fs_root) = (Arc::new(CompiledWasiPolicy::new(self.resolve_manifest_wasi_policy_with_limits(m, &limits)?, &limits)), self.resolve_manifest_fs_root(m)?.map(Arc::from));
       let canonical_name = Self::resolve_canonical_plugin_name(trimmed_m_name, trimmed_compiled_name, manifest_sig_verified);
       let trust_verified = compiled.signer_key_id().is_some() && (!m.has_policy_overrides() || manifest_sig_verified);
       let caps = WasmCapabilitySet::from_manifest(m)?.clamp_to_policy_for_plugin(&self.capability_ceiling, canonical_name, trust_verified);
@@ -890,8 +894,8 @@ impl WasmPluginLoader {
       self.validate_loader_wasi_policy()?;
       (
         options.inject,
-        self.limits.clone(),
-        clamp_wasi_with_limits(&self.wasi_policy, &self.wasi_policy, &self.limits),
+        Arc::clone(&self.limits),
+        Arc::clone(&self.wasi_policy),
         self.fs_root.clone(),
         self.capability_ceiling.ceiling_for_plugin(compiled.name().trim()).clone(),
         CapabilitySource::Loader,
@@ -906,7 +910,7 @@ impl WasmPluginLoader {
       plugin_pre: compiled.plugin_pre,
       plugin_name: Arc::from(component_name.as_str()),
       inject: inject.clone(),
-      limits: Arc::new(limits),
+      limits,
       wasi_policy,
       #[cfg(feature = "wasi-http")]
       wasi_http: self.wasi_http.for_plugin(max_open_http_streams),
@@ -914,7 +918,7 @@ impl WasmPluginLoader {
       kv_store: self.kv_store.clone(),
       #[cfg(feature = "wasi-cloud")]
       variables_store: self.variables_store.clone(),
-      fs_root: fs_root.map(Arc::from),
+      fs_root,
       log_sink: self.log_sink.clone(),
       capabilities: Arc::new(capabilities),
       capability_source,

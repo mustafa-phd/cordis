@@ -1,7 +1,24 @@
 use crate::WasmRpcCallerContext;
-use std::{collections::HashMap, sync::Arc};
+use cordis_integrity::fxhash::FxHashMap;
+use std::sync::{Arc, Mutex, RwLock};
+pub(super) trait BridgeLock: Send + Sync + 'static {
+  type State;
+  fn with_write<R>(&self, f: impl FnOnce(&mut Self::State) -> R) -> R;
+}
+impl<S: Send + 'static> BridgeLock for Mutex<S> {
+  type State = S;
+  fn with_write<R>(&self, f: impl FnOnce(&mut S) -> R) -> R {
+    f(&mut cordis_core::lock::lock(self))
+  }
+}
+impl<S: Send + Sync + 'static> BridgeLock for RwLock<S> {
+  type State = S;
+  fn with_write<R>(&self, f: impl FnOnce(&mut S) -> R) -> R {
+    f(&mut cordis_core::lock::write(self))
+  }
+}
 #[derive(Default)]
-pub(super) struct OwnerCounts(HashMap<Option<u64>, usize>);
+pub(super) struct OwnerCounts(FxHashMap<Option<u64>, usize>);
 impl OwnerCounts {
   pub(super) fn count(&self, owner: Option<u64>) -> usize {
     self.0.get(&owner).copied().unwrap_or(0)
@@ -30,7 +47,7 @@ pub(super) struct OwnedBridgeEntry<T> {
   pub(super) disposer: Option<cordis_core::Disposable>,
 }
 pub(super) struct OwnedBridgeTable<T> {
-  entries: HashMap<u64, OwnedBridgeEntry<T>>,
+  entries: FxHashMap<u64, OwnedBridgeEntry<T>>,
   counts: OwnerCounts,
 }
 impl<T> OwnedBridgeEntry<T> {
@@ -45,7 +62,7 @@ impl<T> OwnedBridgeEntry<T> {
 }
 impl<T> Default for OwnedBridgeTable<T> {
   fn default() -> Self {
-    Self { entries: HashMap::new(), counts: OwnerCounts::default() }
+    Self { entries: FxHashMap::default(), counts: OwnerCounts::default() }
   }
 }
 impl<T> OwnedBridgeTable<T> {
@@ -123,18 +140,18 @@ impl<T> OwnedBridgeTable<T> {
     Ok(entry.value.clone())
   }
 }
-pub(super) struct BridgeCleanupTarget<'a, S> {
+pub(super) struct BridgeCleanupTarget<'a, L: BridgeLock> {
   pub(super) ctx: Option<&'a cordis_core::Context>,
-  pub(super) state: &'a Arc<std::sync::Mutex<S>>,
+  pub(super) state: &'a Arc<L>,
   pub(super) id: u64,
   pub(super) label: &'static str,
   pub(super) kind: &'static str,
 }
-pub(super) fn register_bridge_cleanup<S, T, A, R, D>(target: BridgeCleanupTarget<'_, S>, mut access: A, remove_entry: R, on_remove: D) -> Result<(), String>
+pub(super) fn register_bridge_cleanup<L, T, A, R, D>(target: BridgeCleanupTarget<'_, L>, mut access: A, remove_entry: R, on_remove: D) -> Result<(), String>
 where
-  S: Send + 'static,
-  A: FnMut(&mut S) -> &mut OwnedBridgeTable<T>,
-  R: Fn(&mut S, u64) -> Option<OwnedBridgeEntry<T>> + Send + Sync + Clone + 'static,
+  L: BridgeLock,
+  A: FnMut(&mut L::State) -> &mut OwnedBridgeTable<T>,
+  R: Fn(&mut L::State, u64) -> Option<OwnedBridgeEntry<T>> + Send + Sync + Clone + 'static,
   D: Fn(T) + Send + Sync + Clone + 'static,
 {
   let BridgeCleanupTarget { ctx, state, id, label, kind } = target;
@@ -146,7 +163,7 @@ where
     move || {
       let (st, rm, cleanup_fn) = (Arc::clone(&st), rm.clone(), cleanup_fn.clone());
       Ok(cordis_core::EffectOutput::sync(move || {
-        let removed = rm(&mut cordis_core::lock::lock(&st), id);
+        let removed = st.with_write(|g| rm(g, id));
         if let Some(entry) = removed {
           cleanup_fn(entry.into_value_without_detach());
         }
@@ -156,14 +173,14 @@ where
     Some(label),
   ) {
     Ok(disposable) => {
-      let orphaned = access(&mut cordis_core::lock::lock(state)).attach_disposer(id, disposable);
+      let orphaned = state.with_write(|g| access(g).attach_disposer(id, disposable));
       if let Some(d) = orphaned {
         let _ = d.dispose_sync();
       }
       Ok(())
     }
     Err(err) => {
-      let removed = remove_entry(&mut cordis_core::lock::lock(state), id);
+      let removed = state.with_write(|g| remove_entry(g, id));
       if let Some(entry) = removed {
         on_remove(entry.into_value_without_detach());
       }
@@ -171,14 +188,11 @@ where
     }
   }
 }
-pub(super) fn remove_owned_entry<S, T>(
-  state: &std::sync::Mutex<S>, id: u64, caller: &WasmRpcCallerContext, table: impl FnOnce(&S) -> &OwnedBridgeTable<T>, remove: impl FnOnce(&mut S, u64) -> Option<OwnedBridgeEntry<T>>,
+pub(super) fn remove_owned_entry<L: BridgeLock, T>(
+  state: &Arc<L>, id: u64, caller: &WasmRpcCallerContext, table: impl FnOnce(&L::State) -> &OwnedBridgeTable<T>, remove: impl FnOnce(&mut L::State, u64) -> Option<OwnedBridgeEntry<T>>,
   cleanup: impl FnOnce(T),
 ) -> bool {
-  let removed = {
-    let mut g = cordis_core::lock::lock(state);
-    if table(&g).is_accessible_by(id, caller.is_host(), caller.owner_id()) { remove(&mut g, id) } else { None }
-  };
+  let removed = state.with_write(|g| if table(g).is_accessible_by(id, caller.is_host(), caller.owner_id()) { remove(g, id) } else { None });
   match removed {
     Some(entry) => {
       cleanup(entry.into_value_and_detach());
@@ -190,36 +204,38 @@ pub(super) fn remove_owned_entry<S, T>(
 #[cfg(feature = "bridge-timer")]
 pub(super) use crate::stores::MAX_DURATION_MS;
 pub(super) use cordis_integrity::postcard_varint_len;
-pub(super) struct BridgeQuotaReservation<S, T, A: Fn(&mut S) -> &mut OwnedBridgeTable<T>> {
-  registry: Arc<std::sync::Mutex<S>>,
+pub(super) struct BridgeQuotaReservation<S, T, A: Fn(&mut S) -> &mut OwnedBridgeTable<T>, L: BridgeLock<State = S> = RwLock<S>> {
+  registry: Arc<L>,
   owner: Option<u64>,
   access: A,
   committed: bool,
   _marker: std::marker::PhantomData<T>,
 }
-impl<S, T, A: Fn(&mut S) -> &mut OwnedBridgeTable<T>> BridgeQuotaReservation<S, T, A> {
-  pub(super) fn acquire(registry: &Arc<std::sync::Mutex<S>>, owner: Option<u64>, max_open: usize, access: A, err_msg: impl FnOnce() -> String) -> Result<Self, String> {
-    let mut g = cordis_core::lock::lock(registry);
-    let table = access(&mut g);
-    if table.count(owner) >= max_open {
-      return Err(err_msg());
-    }
-    table.reserve(owner);
+impl<S, T, A: Fn(&mut S) -> &mut OwnedBridgeTable<T>, L: BridgeLock<State = S>> BridgeQuotaReservation<S, T, A, L> {
+  pub(super) fn acquire(registry: &Arc<L>, owner: Option<u64>, max_open: usize, access: A, err_msg: impl FnOnce() -> String) -> Result<Self, String> {
+    registry.with_write(|g| {
+      let table = access(g);
+      if table.count(owner) >= max_open {
+        return Err(err_msg());
+      }
+      table.reserve(owner);
+      Ok(())
+    })?;
     Ok(Self { registry: Arc::clone(registry), owner, access, committed: false, _marker: std::marker::PhantomData })
   }
   #[cfg(feature = "bridge-http")]
-  pub(super) fn registry(&self) -> &Arc<std::sync::Mutex<S>> {
+  pub(super) fn registry(&self) -> &Arc<L> {
     &self.registry
   }
   pub(super) fn commit(mut self, id: u64, value: T) {
-    (self.access)(&mut cordis_core::lock::lock(&self.registry)).insert_reserved(id, self.owner, value);
+    self.registry.with_write(|g| (self.access)(g).insert_reserved(id, self.owner, value));
     self.committed = true;
   }
 }
-impl<S, T, A: Fn(&mut S) -> &mut OwnedBridgeTable<T>> Drop for BridgeQuotaReservation<S, T, A> {
+impl<S, T, A: Fn(&mut S) -> &mut OwnedBridgeTable<T>, L: BridgeLock<State = S>> Drop for BridgeQuotaReservation<S, T, A, L> {
   fn drop(&mut self) {
     if !self.committed {
-      (self.access)(&mut cordis_core::lock::lock(&self.registry)).release_reservation(self.owner);
+      self.registry.with_write(|g| (self.access)(g).release_reservation(self.owner));
     }
   }
 }

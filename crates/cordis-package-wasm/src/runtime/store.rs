@@ -23,7 +23,6 @@ use cordis_integrity::fxhash::{FxHashMap, FxHashSet};
 use std::sync::atomic::AtomicUsize;
 use std::{
   borrow::Cow,
-  collections::HashSet,
   io,
   net::{IpAddr, SocketAddr},
   pin::Pin,
@@ -338,9 +337,86 @@ pub(super) fn is_blocked_hostname_for_wasi_policy(host: &str, allow_loopback: bo
 }
 pub(super) struct WasiDnsPolicy {
   pub(super) allow_ip_name_lookup: bool,
-  pub(super) allowed_dns_hosts: HashSet<String>,
+  pub(super) allowed_dns_hosts: FxHashSet<String>,
   pub(super) allow_loopback: bool,
   pub(super) block_private_ips: bool,
+}
+pub(super) struct WasiSocketPolicy {
+  allowed_socket_addrs: FxHashSet<SocketAddr>,
+  allowed_bind_addrs: FxHashSet<SocketAddr>,
+  allow_tcp: bool,
+  allow_udp: bool,
+  allow_loopback: bool,
+  block_private_ips: bool,
+  has_bind_addrs: bool,
+  allow_outbound_tcp: bool,
+  allow_outbound_udp: bool,
+}
+impl WasiSocketPolicy {
+  #[inline]
+  fn check(&self, addr: SocketAddr, reason: SocketAddrUse) -> bool {
+    let (proto_ok, outbound_only, bind_only) = match reason {
+      SocketAddrUse::TcpConnect => (self.allow_tcp, true, false),
+      SocketAddrUse::TcpBind => (self.allow_tcp, false, false),
+      SocketAddrUse::TcpListen | SocketAddrUse::TcpAccept => (self.allow_tcp, false, true),
+      SocketAddrUse::UdpSend | SocketAddrUse::UdpReceive => (self.allow_udp, true, false),
+      SocketAddrUse::UdpBind => (self.allow_udp, false, false),
+    };
+    if !proto_ok {
+      return false;
+    }
+    let matches_bind = || !self.allowed_bind_addrs.is_empty() && (self.allowed_bind_addrs.contains(&addr) || self.allowed_bind_addrs.contains(&SocketAddr::new(addr.ip(), 0)));
+    if outbound_only {
+      !is_blocked_ip_for_wasi_policy(addr.ip(), self.allow_loopback, self.block_private_ips) && !self.allowed_socket_addrs.is_empty() && self.allowed_socket_addrs.contains(&addr)
+    } else if !bind_only && addr.ip().is_unspecified() && addr.port() == 0 {
+      !self.allowed_socket_addrs.is_empty() || matches_bind()
+    } else {
+      (addr.ip().is_unspecified() || !is_blocked_ip_for_wasi_policy(addr.ip(), self.allow_loopback, self.block_private_ips)) && matches_bind()
+    }
+  }
+}
+pub(super) struct CompiledWasiPolicy {
+  pub(super) policy: crate::manifest::WasmWasiPolicy,
+  max_stdio_line_bytes: usize,
+  max_stdio_buffer_bytes: usize,
+  allow_stdout: bool,
+  allow_stderr: bool,
+  stdio_enabled: bool,
+  socket_policy: Option<Arc<WasiSocketPolicy>>,
+  dns_policy: Arc<WasiDnsPolicy>,
+}
+impl CompiledWasiPolicy {
+  pub(super) fn new(policy: crate::manifest::WasmWasiPolicy, limits: &crate::limits::WasmResourceLimits) -> Self {
+    let max_stdio_buffer_bytes = policy.max_stdio_buffer_bytes.unwrap_or(limits.effective_max_stdio_buffer_bytes()).min(limits.effective_max_stdio_buffer_bytes());
+    let max_stdio_line_bytes = policy.max_stdio_line_bytes.unwrap_or(limits.effective_max_stdio_line_bytes()).min(limits.effective_max_stdio_line_bytes()).min(max_stdio_buffer_bytes);
+    let (allow_stdout, allow_stderr) =
+      (policy.effective_allow_stdout() && max_stdio_buffer_bytes > 0 && max_stdio_line_bytes > 0, policy.effective_allow_stderr() && max_stdio_buffer_bytes > 0 && max_stdio_line_bytes > 0);
+    let socket_policy = (policy.allow_tcp || policy.allow_udp).then(|| {
+      let allowed_socket_addrs: FxHashSet<SocketAddr> = policy.allowed_socket_addrs.iter().filter_map(|s| s.parse::<SocketAddr>().ok()).collect();
+      let allowed_bind_addrs: FxHashSet<SocketAddr> = policy.allowed_bind_addrs.iter().filter_map(|s| s.parse::<SocketAddr>().ok()).collect();
+      let has_bind_addrs = !allowed_bind_addrs.is_empty();
+      let allow_outbound_tcp = policy.allow_tcp && !allowed_socket_addrs.is_empty();
+      let allow_outbound_udp = policy.allow_udp && !allowed_socket_addrs.is_empty();
+      Arc::new(WasiSocketPolicy {
+        allowed_socket_addrs,
+        allowed_bind_addrs,
+        allow_tcp: policy.allow_tcp,
+        allow_udp: policy.allow_udp,
+        allow_loopback: policy.allow_loopback,
+        block_private_ips: policy.block_private_ips,
+        has_bind_addrs,
+        allow_outbound_tcp,
+        allow_outbound_udp,
+      })
+    });
+    let dns_policy = Arc::new(WasiDnsPolicy {
+      allow_ip_name_lookup: policy.allow_ip_name_lookup,
+      allowed_dns_hosts: policy.allowed_dns_hosts.iter().map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase()).collect(),
+      allow_loopback: policy.allow_loopback,
+      block_private_ips: policy.block_private_ips,
+    });
+    Self { policy, max_stdio_line_bytes, max_stdio_buffer_bytes, allow_stdout, allow_stderr, stdio_enabled: allow_stdout || allow_stderr, socket_policy, dns_policy }
+  }
 }
 #[derive(Default)]
 pub(super) struct WasiTransientResourceTracker {
@@ -429,7 +505,7 @@ pub struct WasmStoreState {
   pub(super) limits: TrackingStoreLimits,
   pub(super) wasi_ctx: wasmtime_wasi::WasiCtx,
   pub(super) wasi_table: wasmtime_wasi::ResourceTable,
-  pub(super) wasi_dns_policy: WasiDnsPolicy,
+  pub(super) wasi_dns_policy: Arc<WasiDnsPolicy>,
   pub(super) has_bind_addrs: bool,
   pub(super) allow_outbound_tcp: bool,
   pub(super) allow_outbound_udp: bool,
@@ -499,11 +575,9 @@ impl WasmStoreState {
     self.limits.current_memory_bytes
   }
   pub(super) fn new(spec: &super::engine::ComponentSpec, inst: StoreInstanceContext) -> Result<Self, WasmHostError> {
-    let (wp, limits, slot_id) = (&spec.wasi_policy, &spec.limits, inst.resources.alloc_slot_id());
-    let max_buf = wp.max_stdio_buffer_bytes.unwrap_or(limits.effective_max_stdio_buffer_bytes()).min(limits.effective_max_stdio_buffer_bytes());
-    let max_line = wp.max_stdio_line_bytes.unwrap_or(limits.effective_max_stdio_line_bytes()).min(limits.effective_max_stdio_line_bytes()).min(max_buf);
-    let (allow_out, allow_err) = (wp.effective_allow_stdout() && max_buf > 0 && max_line > 0, wp.effective_allow_stderr() && max_buf > 0 && max_line > 0);
-    let stdio_enabled = allow_out || allow_err;
+    let (compiled, limits, slot_id) = (&spec.wasi_policy, &spec.limits, inst.resources.alloc_slot_id());
+    let wp = &compiled.policy;
+    let (max_buf, max_line, stdio_enabled) = (compiled.max_stdio_buffer_bytes, compiled.max_stdio_line_bytes, compiled.stdio_enabled);
     let mut wb = wasmtime_wasi::WasiCtxBuilder::new();
     let mut make_stdio = |allow: bool, attach: fn(&mut wasmtime_wasi::WasiCtxBuilder, BoundedStdioStream) -> &mut wasmtime_wasi::WasiCtxBuilder| {
       if !allow {
@@ -513,7 +587,7 @@ impl WasmStoreState {
       attach(&mut wb, s.clone());
       s
     };
-    let (stdout_stream, stderr_stream) = (make_stdio(allow_out, |b, s| b.stdout(s)), make_stdio(allow_err, |b, s| b.stderr(s)));
+    let (stdout_stream, stderr_stream) = (make_stdio(compiled.allow_stdout, |b, s| b.stdout(s)), make_stdio(compiled.allow_stderr, |b, s| b.stderr(s)));
     if !wp.args.is_empty() {
       wb.args(&wp.args);
     }
@@ -540,49 +614,19 @@ impl WasmStoreState {
       wb.preopened_dir(&canon_host, &mount.guest_path, perms)
         .map_err(|e| WasmHostError::CapabilityDenied(format!("failed to configure WASI preopened directory {:?} -> {:?}: {e}", mount.host_path, mount.guest_path)))?;
     }
-    let (allow_tcp, allow_udp, allow_loopback, block_private_ips) = (wp.allow_tcp, wp.allow_udp, wp.allow_loopback, wp.block_private_ips);
-    let (has_bind_addrs, allow_outbound_tcp, allow_outbound_udp);
-    wb.allow_tcp(allow_tcp).allow_udp(allow_udp).allow_ip_name_lookup(wp.allow_ip_name_lookup);
-    if !allow_tcp && !allow_udp {
-      (has_bind_addrs, allow_outbound_tcp, allow_outbound_udp) = (false, false, false);
-      wb.socket_addr_check(|_, _| Box::pin(std::future::ready(false)));
-    } else {
-      let allowed_socket_addrs: Arc<HashSet<SocketAddr>> = Arc::new(wp.allowed_socket_addrs.iter().filter_map(|s| s.parse::<SocketAddr>().ok()).collect());
-      let allowed_bind_addrs: Arc<HashSet<SocketAddr>> = Arc::new(wp.allowed_bind_addrs.iter().filter_map(|s| s.parse::<SocketAddr>().ok()).collect());
-      has_bind_addrs = !allowed_bind_addrs.is_empty();
-      allow_outbound_tcp = allow_tcp && !allowed_socket_addrs.is_empty();
-      allow_outbound_udp = allow_udp && !allowed_socket_addrs.is_empty();
-      wb.socket_addr_check(move |addr, reason| {
-        let (outbound, bind) = (Arc::clone(&allowed_socket_addrs), Arc::clone(&allowed_bind_addrs));
-        Box::pin(async move {
-          let is_implicit_bind = addr.ip().is_unspecified() && addr.port() == 0;
-          let is_allowed_bind_ip = || addr.ip().is_unspecified() || !is_blocked_ip_for_wasi_policy(addr.ip(), allow_loopback, block_private_ips);
-          let matches_bind = || !bind.is_empty() && (bind.contains(&addr) || bind.contains(&SocketAddr::new(addr.ip(), 0)));
-          let matches_outbound = || !outbound.is_empty() && outbound.contains(&addr);
-          let (proto_ok, outbound_only, bind_only) = match reason {
-            SocketAddrUse::TcpConnect => (allow_tcp, true, false),
-            SocketAddrUse::TcpBind => (allow_tcp, false, false),
-            SocketAddrUse::TcpListen | SocketAddrUse::TcpAccept => (allow_tcp, false, true),
-            SocketAddrUse::UdpSend | SocketAddrUse::UdpReceive => (allow_udp, true, false),
-            SocketAddrUse::UdpBind => (allow_udp, false, false),
-          };
-          proto_ok
-            && if outbound_only {
-              !is_blocked_ip_for_wasi_policy(addr.ip(), allow_loopback, block_private_ips) && matches_outbound()
-            } else if !bind_only && is_implicit_bind {
-              !outbound.is_empty() || matches_bind()
-            } else {
-              is_allowed_bind_ip() && matches_bind()
-            }
-        })
-      });
-    }
-    let wasi_dns_policy = WasiDnsPolicy {
-      allow_ip_name_lookup: wp.allow_ip_name_lookup,
-      allowed_dns_hosts: wp.allowed_dns_hosts.iter().map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase()).collect(),
-      allow_loopback,
-      block_private_ips,
+    wb.allow_tcp(wp.allow_tcp).allow_udp(wp.allow_udp).allow_ip_name_lookup(wp.allow_ip_name_lookup);
+    let (has_bind_addrs, allow_outbound_tcp, allow_outbound_udp) = match &compiled.socket_policy {
+      Some(sp) => {
+        let sp_check = Arc::clone(sp);
+        wb.socket_addr_check(move |addr, reason| Box::pin(std::future::ready(sp_check.check(addr, reason))));
+        (sp.has_bind_addrs, sp.allow_outbound_tcp, sp.allow_outbound_udp)
+      }
+      None => {
+        wb.socket_addr_check(|_, _| Box::pin(std::future::ready(false)));
+        (false, false, false)
+      }
     };
+    let wasi_dns_policy = Arc::clone(&compiled.dns_policy);
     let mut wasi_table = wasmtime_wasi::ResourceTable::new();
     wasi_table.set_max_capacity(limits.max_wasi_resources.max(1));
     let caller_context = Arc::new(WasmRpcCallerContext {

@@ -57,7 +57,7 @@ fn is_blocked_host_for_policy(host: &str, allow_loopback: bool, block_private_ip
 pub(crate) fn check_target_url_policy(url: &Url, caller: &WasmRpcCallerContext, policy: &WasmHttpPolicy, kind: &'static str) -> Result<(), UrlPolicyError> {
   check_target_url_policy_with_local(url, caller, policy, kind, false)
 }
-pub(crate) fn check_target_url_policy_with_local(url: &Url, caller: &WasmRpcCallerContext, policy: &WasmHttpPolicy, kind: &'static str, allow_local_service: bool) -> Result<(), UrlPolicyError> {
+pub(super) fn check_target_url_policy_with_local(url: &Url, caller: &WasmRpcCallerContext, policy: &WasmHttpPolicy, kind: &'static str, allow_local_service: bool) -> Result<(), UrlPolicyError> {
   if url.scheme() != "http" && url.scheme() != "https" {
     return Err(UrlPolicyError::InvalidScheme { kind, scheme: url.scheme().to_owned() });
   }

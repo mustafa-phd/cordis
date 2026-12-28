@@ -101,7 +101,7 @@ impl Drop for FsWriteStreamHandle {
 fn escapes_err(vp: &str) -> String {
   format!("access denied: virtual path {vp:?} escapes sandbox root")
 }
-fn take_write_stream(registry: &Arc<Mutex<FsWriteStreamRegistry>>, id: u64, caller: &crate::WasmRpcCallerContext) -> Option<Arc<FsWriteStreamHandle>> {
+fn take_write_stream(registry: &Arc<RwLock<FsWriteStreamRegistry>>, id: u64, caller: &crate::WasmRpcCallerContext) -> Option<Arc<FsWriteStreamHandle>> {
   let mut handle = None;
   super::remove_owned_entry(registry, id, caller, |g| &g.streams, |g, i| g.streams.remove(i), |h| handle = Some(h));
   handle
@@ -156,11 +156,11 @@ fn resolve_write_path_confined(canon_root: &Path, target_path: &Path) -> Result<
   Ok(canon)
 }
 fn fail_write_stream<T>(
-  mut state: tokio::sync::MutexGuard<'_, FsWriteStreamState>, registry: &Arc<Mutex<FsWriteStreamRegistry>>, handle: &FsWriteStreamHandle, id: u64, msg: String,
+  mut state: tokio::sync::MutexGuard<'_, FsWriteStreamState>, registry: &Arc<RwLock<FsWriteStreamRegistry>>, handle: &FsWriteStreamHandle, id: u64, msg: String,
 ) -> Result<T, String> {
   drop(state.tx.take());
   drop(state);
-  match lock(registry).streams.remove(id) {
+  match write(registry).streams.remove(id) {
     Some(entry) => entry.into_value_and_detach().cancel(),
     None => handle.cancel(),
   }
@@ -482,7 +482,7 @@ pub fn fs_rpc_service(base_scope: WasmFsScope) -> WasmRpcService {
 pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entries: usize) -> WasmRpcService {
   let base_scope = Arc::new(base_scope);
   let scope_cache: Arc<RwLock<HashMap<String, Arc<WasmFsScope>>>> = Arc::new(RwLock::new(HashMap::new()));
-  let write_streams: Arc<Mutex<FsWriteStreamRegistry>> = Arc::new(Mutex::new(FsWriteStreamRegistry::default()));
+  let write_streams: Arc<RwLock<FsWriteStreamRegistry>> = Arc::new(RwLock::new(FsWriteStreamRegistry::default()));
   let next_stream_id = Arc::new(AtomicU64::new(1));
   WasmRpcService::new_with_context(SERVICE_FS, move |caller, method, payload| {
     let is_host = caller.is_host();
@@ -606,7 +606,7 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
         },
         "write_stream_chunk" (req: FsWriteStreamChunkRequest) => {
           if req.chunk.len() > max_bytes { return Err(format!("write stream chunk ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", req.chunk.len())); }
-          let handle = lock(&write_streams).streams.get_owned(req.stream_id, &caller, "fs write stream")?;
+          let handle = read(&write_streams).streams.get_owned(req.stream_id, &caller, "fs write stream")?;
           let len = req.chunk.len();
           let mut state = handle.state.lock().await;
           let limit = state.max_total_bytes;
