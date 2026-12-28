@@ -50,6 +50,11 @@ pub enum DevWatchEvent {
   ConfigReload,
   RebuildAll,
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DevServerUrls {
+  pub local: String,
+  pub network: Vec<String>,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DevShortcut {
   Help,
@@ -105,6 +110,24 @@ pub fn format_dev_shortcut_help() -> &'static str {
 pub fn format_dev_urls(server_url: Option<&str>, hmr_url: Option<&str>) -> String {
   format!("Server: {}\nHMR:    {}", server_url.unwrap_or("not running"), hmr_url.unwrap_or("disabled"))
 }
+pub fn format_dev_server_urls(urls: &DevServerUrls) -> String {
+  let mut lines = Vec::with_capacity(1 + urls.network.len().max(1));
+  lines.push(format!("  Local:   {}", urls.local));
+  if urls.network.is_empty() {
+    lines.push("  Network: use --host to expose".to_owned());
+  } else {
+    for net in &urls.network {
+      lines.push(format!("  Network: {net}"));
+    }
+  }
+  lines.join("\n")
+}
+fn format_dev_shortcut_urls(server_urls: Option<&DevServerUrls>, hmr_url: Option<&str>) -> String {
+  match server_urls {
+    Some(urls) => format!("{}\n  HMR:     {}", format_dev_server_urls(urls), hmr_url.unwrap_or("disabled")),
+    None => format_dev_urls(None, hmr_url),
+  }
+}
 #[doc(hidden)]
 pub async fn reload_dev_specs_on_watch_batch(batch_items: &[DevWatchEvent], overflowed: bool, input: DevSpecReloadInput<'_>) -> Option<crate::builder::BuildResult<Vec<ResolvedPluginBuild>>> {
   reload_dev_specs_with_env_on_watch_batch(batch_items, overflowed, input).await.map(|r| r.map(|(specs, _)| specs))
@@ -148,6 +171,9 @@ pub fn browser_open_command(url: &str) -> (&'static str, Vec<String>) {
 #[doc(hidden)]
 pub const fn dev_watch_max_pending(spec_count: usize) -> usize {
   spec_count.saturating_add(2)
+}
+fn dev_watch_debouncer(win: Duration, spec_count: usize) -> WatchDebouncer<DevWatchEvent> {
+  WatchDebouncer::with_limits(win, win.saturating_mul(4), dev_watch_max_pending(spec_count))
 }
 pub fn resolve_dev_open_url(base_url: &str, open_path: Option<&str>) -> Result<String, String> {
   let base = Url::parse(base_url).map_err(|e| format!("invalid dev server URL `{base_url}`: {e}"))?;
@@ -223,7 +249,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
     if !sum.all_succeeded() {
       let mut failed: HashSet<String> = sum.outcomes.iter().zip(specs.iter()).filter(|&(o, _)| matches!(o, PluginBuildOutcome::Failed { .. })).map(|(_, sp)| sp.id.clone()).collect();
       eprintln!("cordis dev: initial build failed; watching for source changes before booting runtime...");
-      let mut deb = WatchDebouncer::with_limits(win, max_wait, dev_watch_max_pending(specs.len()));
+      let mut deb = dev_watch_debouncer(win, specs.len());
       while !failed.is_empty() {
         let Some(batch) = (tokio::select! { () = &mut shutdown => None, b = next_debounced_batch(&mut rx, &overflow, &mut deb) => b }) else { return Ok(1) };
         let (overflowed, mut reloaded_cfg) = (batch.overflowed || overflow.swap(false, Ordering::AcqRel), false);
@@ -292,6 +318,9 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   if !output.quiet {
     let banner = format_dev_readiness_banner(active_mode, &opts.config.path, hmr_status, specs.len());
     println!("{}", if output.color.should_color_stdout() { banner.replacen("cordis dev ready", "\x1b[32mcordis dev ready\x1b[0m", 1) } else { banner });
+    if let Some(urls) = active_dev_server_urls(&rt) {
+      println!("{}", format_dev_server_urls(&urls));
+    }
     shortcut_rx.is_some().then(|| println!("press h + enter to show help"));
   }
   let open_url = |rt: &NativeRuntime| active_dev_server_url(rt).or_else(|| hmr_url.clone());
@@ -398,7 +427,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
         () = &mut shutdown => break,
         ev = sc_rx.recv() => match ev {
           Some(DevShortcut::Help) => println!("{}", format_dev_shortcut_help()),
-          Some(DevShortcut::ShowUrls) => println!("{}", format_dev_urls(active_dev_server_url(&rt).as_deref(), hmr_url.as_deref())),
+          Some(DevShortcut::ShowUrls) => println!("{}", format_dev_shortcut_urls(active_dev_server_urls(&rt).as_ref(), hmr_url.as_deref())),
           Some(DevShortcut::ClearScreen) => clear_terminal_screen(),
           Some(DevShortcut::OpenBrowser) => open_dev_browser(open_url(&rt).as_deref(), opts.open.as_deref()),
           Some(DevShortcut::Rebuild) => {
@@ -477,9 +506,61 @@ async fn sync_hmr_wasm_plugins_async(hmr: &WasmHmr, include: &Include, fs: &Fs, 
     }
   }
 }
+fn is_routable_lan_ip(ip: std::net::IpAddr) -> bool {
+  match ip {
+    std::net::IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_unspecified() && !v4.is_link_local(),
+    std::net::IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified() && !v6.is_unicast_link_local(),
+  }
+}
+fn format_host_port_url(scheme: &str, host: &str, port: u16) -> String {
+  let display = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_owned() };
+  format!("{scheme}://{display}:{port}")
+}
+pub fn resolve_dev_server_urls_with_lan_ips(host: &str, tls: bool, port: u16, lan_ips: &[std::net::IpAddr]) -> DevServerUrls {
+  let scheme = if tls { "https" } else { "http" };
+  let trimmed = host.trim();
+  let host = if trimmed.is_empty() { "127.0.0.1" } else { trimmed };
+  let (local, accept_v4, accept_v6) = match host {
+    "0.0.0.0" => (format!("{scheme}://127.0.0.1:{port}"), true, false),
+    "::" | "[::]" => (format!("{scheme}://[::1]:{port}"), true, true),
+    h => (format_host_port_url(scheme, h, port), false, false),
+  };
+  let mut network = Vec::new();
+  if accept_v4 || accept_v6 {
+    for &ip in lan_ips {
+      if is_routable_lan_ip(ip) && ((accept_v4 && ip.is_ipv4()) || (accept_v6 && ip.is_ipv6())) {
+        let url = format_host_port_url(scheme, &ip.to_string(), port);
+        if !network.contains(&url) {
+          network.push(url);
+        }
+      }
+    }
+  }
+  DevServerUrls { local, network }
+}
 #[cfg(feature = "server")]
-#[doc(hidden)]
-pub fn resolve_dev_server_url_from_tree(tree: &[ConfigValue], port: u16) -> String {
+fn detect_lan_ips(v4: bool, v6: bool) -> Vec<std::net::IpAddr> {
+  let mut ips = Vec::new();
+  let mut probe = |bind: &str, target: &str| {
+    if let Ok(sock) = std::net::UdpSocket::bind(bind)
+      && sock.connect(target).is_ok()
+      && let Ok(addr) = sock.local_addr()
+      && is_routable_lan_ip(addr.ip())
+      && !ips.contains(&addr.ip())
+    {
+      ips.push(addr.ip());
+    }
+  };
+  if v4 {
+    probe("0.0.0.0:0", "192.0.2.1:80");
+  }
+  if v6 {
+    probe("[::]:0", "[2001:db8::1]:80");
+  }
+  ips
+}
+#[cfg(feature = "server")]
+fn server_host_and_tls_from_tree(tree: &[ConfigValue]) -> (String, bool) {
   let mut cfg: Option<ConfigValue> = None;
   for item in tree {
     if crate::wasm_host::walk_config_objects(item, &["plugins"], &mut |decl, _, disabled| {
@@ -495,15 +576,37 @@ pub fn resolve_dev_server_url_from_tree(tree: &[ConfigValue], port: u16) -> Stri
       break;
     }
   }
-  let host = cfg.as_ref().and_then(|c| c.get("host")).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("127.0.0.1");
-  let scheme = if cfg.as_ref().and_then(|c| c.get("tls")).is_some_and(|v| !matches!(v, ConfigValue::Null)) { "https" } else { "http" };
-  let display_host = match host {
-    "0.0.0.0" => "127.0.0.1".to_owned(),
-    "::" | "[::]" => "[::1]".to_owned(),
-    h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
-    h => h.to_owned(),
+  let host = cfg.as_ref().and_then(|c| c.get("host")).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("127.0.0.1").to_owned();
+  let tls = cfg.as_ref().and_then(|c| c.get("tls")).is_some_and(|v| !matches!(v, ConfigValue::Null));
+  (host, tls)
+}
+#[cfg(feature = "server")]
+pub fn resolve_dev_server_urls_from_tree(tree: &[ConfigValue], port: u16) -> DevServerUrls {
+  let (host, tls) = server_host_and_tls_from_tree(tree);
+  let lan_ips = match host.as_str() {
+    "0.0.0.0" => detect_lan_ips(true, false),
+    "::" | "[::]" => detect_lan_ips(true, true),
+    _ => Vec::new(),
   };
-  format!("{scheme}://{display_host}:{port}")
+  resolve_dev_server_urls_with_lan_ips(&host, tls, port, &lan_ips)
+}
+#[cfg(feature = "server")]
+#[doc(hidden)]
+pub fn resolve_dev_server_url_from_tree(tree: &[ConfigValue], port: u16) -> String {
+  let (host, tls) = server_host_and_tls_from_tree(tree);
+  resolve_dev_server_urls_with_lan_ips(&host, tls, port, &[]).local
+}
+fn active_dev_server_urls(rt: &NativeRuntime) -> Option<DevServerUrls> {
+  #[cfg(feature = "server")]
+  {
+    let srv = rt.ctx().get_named::<cordis_server::Server>("std:server")?;
+    Some(resolve_dev_server_urls_from_tree(&rt.include().effective_tree(), srv.port()))
+  }
+  #[cfg(not(feature = "server"))]
+  {
+    let _ = rt;
+    None
+  }
 }
 fn active_dev_server_url(rt: &NativeRuntime) -> Option<String> {
   #[cfg(feature = "server")]
@@ -549,7 +652,7 @@ where
   Fut: std::future::Future<Output = crate::builder::BuildResult<()>>,
 {
   let (win, mut wctx) = (Duration::from_millis(debounce_ms.max(10)), start_watch_context(specs, &spec.config_path, debounce_ms).await?);
-  let mut deb = WatchDebouncer::with_limits(win, win.saturating_mul(4), dev_watch_max_pending(specs.len()));
+  let mut deb = dev_watch_debouncer(win, specs.len());
   tokio::pin!(shutdown);
   while let Some(batch) = tokio::select! { () = &mut shutdown => None, b = next_debounced_batch(&mut wctx.rx, &wctx.overflow, &mut deb) => b } {
     let (overflowed, mut dirty) = (batch.overflowed || wctx.overflow.swap(false, Ordering::AcqRel), Vec::new());

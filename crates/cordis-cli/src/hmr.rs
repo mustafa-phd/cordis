@@ -437,9 +437,11 @@ impl WasmHmr {
         } else {
           let decoded = crate::wasm_host::decode_optional_sidecar(bundle.manifest_path.as_deref(), bundle.manifest_bytes.as_deref())?;
           match (&prep_rc, decoded) {
-            (Some(rc), dec) => resolve_wasm_manifest_from_preread(&prep_fallback, &rc.decl, &prep_loader, rc.preloaded_manifest.as_ref(), dec, bundle.sig_path.as_deref(), &rc.cli_inject)
-              .map(Arc::new)
-              .map_err(|er| format!("{}: {}", er.0, er.1))?,
+            (Some(rc), dec) => {
+              resolve_wasm_manifest_from_preread((&prep_fallback, &rc.decl), &prep_loader, rc.preloaded_manifest.as_ref(), dec, bundle.sig_path.as_deref(), &rc.cli_inject, rc.ignore_decl_id)
+                .map(Arc::new)
+                .map_err(|er| format!("{}: {}", er.0, er.1))?
+            }
             (None, Some((_, loaded))) => {
               crate::wasm_host::validate_manifest_policy(&prep_loader, &loaded).map_err(|er| er.to_string())?;
               Arc::new(loaded)
@@ -534,7 +536,7 @@ impl WasmHmr {
             h.publish_event(h.reload_one(&p, false).await);
           }
           #[cfg(feature = "template")]
-          h.rescan_all_template_caches().await.into_iter().for_each(|error| _ = h.publish_event(ReloadEvent::Failed { path: error.path.clone(), error }));
+          let _ = h.rescan_all_template_caches().await;
           h.publish_event(ReloadEvent::FullReload { reason: "watch queue overflow".into() });
         } else {
           #[cfg(feature = "template")]
@@ -636,10 +638,35 @@ impl WasmHmr {
       matches!(tx.try_send(Change::Template(inv.path, inv.kind)), Err(mpsc::error::TrySendError::Full(_))).then(|| overflow.store(true, Ordering::Release));
     })
   }
+  fn template_compile_error(key: &Path, path: &Path, message: impl Into<String>) -> ReloadError {
+    ReloadError { phase: ReloadErrorPhase::Compile, plugin_name: key.to_string_lossy().into_owned(), path: path.to_string_lossy().into_owned(), message: message.into(), fiber_ids: Vec::new() }
+  }
+  fn seed_known_paths_in_dir(cache: &std::sync::RwLock<cordis_template::TemplateCache>, root: &Path) -> HashSet<PathBuf> {
+    let Ok(canon_root) = std::fs::canonicalize(root) else { return HashSet::new() };
+    let Ok(anchor) = cordis_fs::open_dir_nofollow(&canon_root) else { return HashSet::new() };
+    let guard = cordis_core::lock::read(cache);
+    let max_art = guard.max_artifacts();
+    let mut out = HashSet::new();
+    for (rel, full) in crate::runtime::collect_template_paths_in_dir(&canon_root, &anchor, max_art) {
+      if guard.get_by_path(&rel).is_some() {
+        out.insert(rel);
+      } else if guard.get_by_path(&full).is_some() {
+        out.insert(full);
+      }
+    }
+    out
+  }
   fn on_template_cache_added(
     &self, cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>, service: Option<Arc<cordis_template::TemplateService>>, root_dir: Option<PathBuf>, initial_paths: Vec<PathBuf>,
   ) {
     let (ckey, canon_root) = (Arc::as_ptr(&cache) as usize, root_dir.as_deref().and_then(cordis_fs::canonicalize_best_effort));
+    let seeded: HashSet<PathBuf> = if !initial_paths.is_empty() {
+      initial_paths.into_iter().collect()
+    } else if let Some(r) = canon_root.as_deref().or(root_dir.as_deref()) {
+      Self::seed_known_paths_in_dir(&cache, r)
+    } else {
+      HashSet::new()
+    };
     let (needs_attach, effective_root) = {
       let mut map = lock(&self.inner.template_caches);
       match map.get_mut(&ckey) {
@@ -647,14 +674,14 @@ impl WasmHmr {
           let root_updated = e.root_dir.is_none() && root_dir.is_some();
           root_updated.then(|| e.canon_root = canon_root);
           (e.root_dir, e.service) = (e.root_dir.take().or(root_dir), e.service.take().or(service));
-          e.known_paths.extend(initial_paths);
+          e.known_paths.extend(seeded);
           let z = e.registry_refs == 0 || root_updated;
           e.registry_refs = e.registry_refs.saturating_add(1);
           (z, e.root_dir.clone())
         }
         None => {
           let r = root_dir.clone();
-          map.insert(ckey, TrackedTemplateCache::new(Arc::clone(&cache), service, root_dir, canon_root, initial_paths.into_iter().collect(), 1));
+          map.insert(ckey, TrackedTemplateCache::new(Arc::clone(&cache), service, root_dir, canon_root, seeded, 1));
           (true, r)
         }
       }
@@ -708,10 +735,14 @@ impl WasmHmr {
   }
   fn attach_template_watcher_with_service(&self, watcher: Arc<Watcher>, cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>, mut service: Option<Arc<cordis_template::TemplateService>>) {
     let (ckey, wkey) = (Arc::as_ptr(&cache) as usize, Arc::as_ptr(&watcher) as usize);
+    let cached_root = lock(&self.inner.watches).iter().find(|(w, _, _)| Arc::as_ptr(w) as usize == wkey).and_then(|(_, r, _)| r.clone());
+    let (_, watcher_canon) = Self::watcher_roots(&watcher, cached_root.as_deref());
+    let seeded = Self::seed_known_paths_in_dir(&cache, &watcher_canon);
     let root_dir = {
       let mut map = lock(&self.inner.template_caches);
       let entry = map.entry(ckey).or_insert_with(|| TrackedTemplateCache::new(Arc::clone(&cache), service.take(), None, None, HashSet::new(), 0));
       entry.service.is_none().then(|| entry.service = service.take());
+      entry.known_paths.extend(seeded);
       let false = entry.watchers.contains_key(&wkey) else { return };
       entry.root_dir.clone()
     };
@@ -773,27 +804,36 @@ impl WasmHmr {
     errors: &mut Vec<ReloadError>,
   ) {
     let max_art = cordis_core::lock::read(cache).max_artifacts();
+    let (mut disk_paths, mut any_scanned) = (HashSet::new(), false);
     for root in scan_roots {
       let Ok(canon_root) = std::fs::canonicalize(root) else { continue };
       let Ok(anchor) = cordis_fs::open_dir_nofollow(&canon_root) else { continue };
+      any_scanned = true;
       for (rel, full_path) in crate::runtime::collect_template_paths_in_dir(&canon_root, &anchor, max_art) {
-        if cordis_core::lock::read(cache).get_by_path(&rel).is_some() {
-          continue;
-        }
-        let mk_err =
-          |message| ReloadError { phase: ReloadErrorPhase::Compile, plugin_name: rel.to_string_lossy().into_owned(), path: full_path.to_string_lossy().into_owned(), message, fiber_ids: Vec::new() };
+        disk_paths.insert(rel.clone());
+        disk_paths.insert(full_path.clone());
         match cordis_fs::read_bounded_string_in_dir(&anchor, &rel, &full_path, max_source_bytes) {
           Ok(src) => match Self::reload_template_entry(cache, service, &rel, &src) {
             Ok(()) => _ = known.insert(rel),
-            Err(err) => errors.push(mk_err(err.to_string())),
+            Err(err) => errors.push(Self::template_compile_error(&rel, &full_path, err.to_string())),
           },
-          Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-          Err(err) => errors.push(mk_err(format!("failed to read template: {err}"))),
+          Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            disk_paths.remove(&rel);
+            disk_paths.remove(&full_path);
+          }
+          Err(err) => errors.push(Self::template_compile_error(&rel, &full_path, format!("failed to read template: {err}"))),
         }
       }
     }
+    if any_scanned {
+      let stale: Vec<PathBuf> = known.iter().filter(|k| !disk_paths.contains(*k)).cloned().collect();
+      if !stale.is_empty() {
+        let mut guard = cordis_core::lock::write(cache);
+        stale.into_iter().for_each(|k| _ = (guard.remove_path(&k), known.remove(&k)));
+      }
+    }
   }
-  async fn reload_template_paths(&self, events: &[(PathBuf, cordis_fs::WatchEventKind)]) -> (bool, Vec<ReloadError>) {
+  pub async fn reload_template_paths(&self, events: &[(PathBuf, cordis_fs::WatchEventKind)]) -> (bool, Vec<ReloadError>) {
     let roots: Vec<(PathBuf, PathBuf)> = lock(&self.inner.watches).iter().map(|(w, cached, _)| Self::watcher_roots(w, cached.as_deref())).collect();
     let caches = self.snapshot_template_caches();
     let false = (caches.is_empty() || events.is_empty()) else { return (false, Vec::new()) };
@@ -823,7 +863,7 @@ impl WasmHmr {
         let max_source_bytes = Self::template_max_source_bytes(service.as_ref());
         for (ev_idx, (path, norm_path, canon_path, kind, is_tpl)) in prepared.iter().enumerate() {
           if Self::is_dir_recovery_kind(*kind) && root_ref.map_or_else(|| canon_path.is_some(), |cr| canon_path.as_deref().is_some_and(|cp| cp.starts_with(cr))) {
-            matches!(kind, cordis_fs::WatchEventKind::RemoveDir).then(|| Self::evict_removed_dir(&cache, canon_path.as_deref(), root_ref, &roots, &mut known));
+            Self::evict_removed_dir(&cache, canon_path.as_deref(), root_ref, &roots, &mut known);
             (needs_dir_recovery, touched) = (true, true);
             let true = *is_tpl else { continue };
           }
@@ -837,15 +877,13 @@ impl WasmHmr {
               Err(err) => Err(err.clone()),
             }
           });
-          let mk_tpl_err =
-            |message| ReloadError { phase: ReloadErrorPhase::Compile, plugin_name: key.to_string_lossy().into_owned(), path: path.to_string_lossy().into_owned(), message, fiber_ids: Vec::new() };
           match read_res {
             Ok(source) => match Self::reload_template_entry(&cache, service.as_ref(), &key, source) {
               Ok(()) => _ = known.insert(key),
-              Err(err) => errors.push(mk_tpl_err(err.to_string())),
+              Err(err) => errors.push(Self::template_compile_error(&key, path, err.to_string())),
             },
             Err((std::io::ErrorKind::NotFound, _)) => _ = (cordis_core::lock::write(&cache).remove_path(&key), known.remove(&key)),
-            Err((_, err)) => errors.push(mk_tpl_err(format!("failed to read template: {err}"))),
+            Err((_, err)) => errors.push(Self::template_compile_error(&key, path, format!("failed to read template: {err}"))),
           }
         }
         needs_dir_recovery
@@ -860,24 +898,10 @@ impl WasmHmr {
     outcome
   }
   #[doc(hidden)]
-  pub async fn reload_template_paths_for_test(&self, events: &[(PathBuf, cordis_fs::WatchEventKind)]) -> bool {
-    self.reload_template_paths(events).await.0
-  }
-  #[doc(hidden)]
-  pub async fn reload_template_paths_with_errors_for_test(&self, events: &[(PathBuf, cordis_fs::WatchEventKind)]) -> (bool, Vec<ReloadError>) {
-    self.reload_template_paths(events).await
-  }
-  #[doc(hidden)]
-  pub async fn rescan_all_template_caches_for_test(&self) -> Vec<ReloadError> {
-    let errors = self.rescan_all_template_caches().await;
-    errors.iter().cloned().for_each(|error| _ = self.publish_event(ReloadEvent::Failed { path: error.path.clone(), error }));
-    errors
-  }
-  #[doc(hidden)]
   pub fn tracked_template_known_paths(&self, cache: &Arc<std::sync::RwLock<cordis_template::TemplateCache>>) -> Option<HashSet<PathBuf>> {
     lock(&self.inner.template_caches).get(&(Arc::as_ptr(cache) as usize)).map(|e| e.known_paths.clone())
   }
-  async fn rescan_all_template_caches(&self) -> Vec<ReloadError> {
+  pub async fn rescan_all_template_caches(&self) -> Vec<ReloadError> {
     let roots: Vec<PathBuf> = lock(&self.inner.watches).iter().map(|(w, cached, _)| Self::watcher_roots(w, cached.as_deref()).1).collect();
     let caches = self.snapshot_template_caches();
     let false = caches.is_empty() else { return Vec::new() };
@@ -897,13 +921,7 @@ impl WasmHmr {
                 root_failed = true;
               }
               if err.kind() != std::io::ErrorKind::NotFound {
-                all_errors.push(ReloadError {
-                  phase: ReloadErrorPhase::Compile,
-                  plugin_name: rel.to_string_lossy().into_owned(),
-                  path: full_path.to_string_lossy().into_owned(),
-                  message: format!("failed to read template: {err}"),
-                  fiber_ids: Vec::new(),
-                });
+                all_errors.push(Self::template_compile_error(&rel, &full_path, format!("failed to read template: {err}")));
                 if !is_root {
                   if prev_known.contains(&rel) {
                     known_ok.insert(rel.clone());
@@ -927,13 +945,7 @@ impl WasmHmr {
                 if prev_known.contains(&rel) {
                   known_ok.insert(rel.clone());
                 }
-                all_errors.push(ReloadError {
-                  phase: ReloadErrorPhase::Compile,
-                  plugin_name: rel.to_string_lossy().into_owned(),
-                  path: full_path.to_string_lossy().into_owned(),
-                  message: err.to_string(),
-                  fiber_ids: Vec::new(),
-                });
+                all_errors.push(Self::template_compile_error(&rel, &full_path, err.to_string()));
               }
             }
           }
@@ -948,6 +960,7 @@ impl WasmHmr {
     .await
     .unwrap_or_default();
     self.apply_updated_template_known(updated);
+    errors.iter().cloned().for_each(|error| _ = self.publish_event(ReloadEvent::Failed { path: error.path.clone(), error }));
     errors
   }
 }

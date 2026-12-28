@@ -331,13 +331,13 @@ fn run_hmr_perf_benchmarks() {
     hmr.bind_template_registry(&registry);
 
     // Warmup
-    let touched = rt.block_on(hmr.reload_template_paths_for_test(&events));
+    let (touched, _) = rt.block_on(hmr.reload_template_paths(&events));
     assert!(touched);
 
     let iters = 5u32;
     let start = Instant::now();
     for _ in 0..iters {
-      let ok = rt.block_on(hmr.reload_template_paths_for_test(black_box(&events)));
+      let (ok, _) = rt.block_on(hmr.reload_template_paths(black_box(&events)));
       assert!(ok);
     }
     let elapsed = start.elapsed();

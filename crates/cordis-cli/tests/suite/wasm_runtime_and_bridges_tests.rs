@@ -167,9 +167,9 @@ fn make_template_probe(recorded: Arc<Mutex<Vec<Result<String, String>>>>) -> Was
   })
 }
 #[cfg(all(feature = "ssr", feature = "template"))]
-async fn assert_bad_decl_fails_closed(dir: &TestProject, cases: &[(&str, &str)]) {
+async fn assert_bad_decl_fails_closed(dir: &TestProject, cases: &[(&str, &str, &str)]) {
   let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-  for &(case, bad_yml) in cases {
+  for &(case, bad_yml, expected_substr) in cases {
     ran.store(false, Ordering::SeqCst);
     let ran_c = Arc::clone(&ran);
     let comps = ComponentMap::new();
@@ -192,7 +192,7 @@ async fn assert_bad_decl_fails_closed(dir: &TestProject, cases: &[(&str, &str)])
       }
       Err(err) => err.to_string(),
     };
-    assert!(!err_msg.trim().is_empty(), "{case}: expected non-empty diagnostic error");
+    assert!(err_msg.contains(expected_substr), "{case}: expected error containing {expected_substr:?}, got: {err_msg:?}");
     assert!(!ran.load(Ordering::SeqCst), "{case}: component must never execute when metadata is invalid");
     ctx.fiber().dispose().await.unwrap();
   }
@@ -1932,11 +1932,11 @@ async fn declarative_template_intercepts_and_injects_confine_wasm_plugins_and_re
   assert_bad_decl_fails_closed(
     &dir,
     &[
-      ("bad-template-intercept", "- id: c1\n  name: probe-comp\n  intercept:\n    std:template: ../escape\n"),
-      ("bad-template-inject-empty", "- id: c1\n  name: probe-comp\n  inject:\n    std:template:\n      namespace: \"\"\n"),
-      ("bad-template-inject-type", "- id: c1\n  name: probe-comp\n  inject:\n    std:template: 123\n"),
-      ("bad-fs-inject-perm", "- id: c1\n  name: probe-comp\n  inject:\n    std:fs:\n      permissions: bogus_perm\n"),
-      ("bad-fs-inject-type", "- id: c1\n  name: probe-comp\n  inject:\n    std:fs: 123\n"),
+      ("bad-template-intercept", "- id: c1\n  name: probe-comp\n  intercept:\n    std:template: ../escape\n", "namespace"),
+      ("bad-template-inject-empty", "- id: c1\n  name: probe-comp\n  inject:\n    std:template:\n      namespace: \"\"\n", "namespace must not be empty"),
+      ("bad-template-inject-type", "- id: c1\n  name: probe-comp\n  inject:\n    std:template: 123\n", "expected string or object"),
+      ("bad-fs-inject-perm", "- id: c1\n  name: probe-comp\n  inject:\n    std:fs:\n      permissions: bogus_perm\n", "unknown permission"),
+      ("bad-fs-inject-type", "- id: c1\n  name: probe-comp\n  inject:\n    std:fs: 123\n", "expected null, string, or object"),
     ],
   )
   .await;
@@ -2125,9 +2125,9 @@ async fn optional_template_inject_starts_when_absent_confines_wasm_when_present_
   assert_bad_decl_fails_closed(
     &dir,
     &[
-      ("bad-opt-tpl-escape", "- id: c1\n  name: probe-comp\n  inject:\n    std:template:\n      required: false\n      namespace: ../tenant_b\n"),
-      ("bad-opt-tpl-empty", "- id: c1\n  name: probe-comp\n  inject:\n    std:template:\n      required: false\n      namespace: \"\"\n"),
-      ("bad-opt-tpl-missing-ns", "- id: c1\n  name: probe-comp\n  inject:\n    std:template:\n      required: false\n      typo: tenant_a\n"),
+      ("bad-opt-tpl-escape", "- id: c1\n  name: probe-comp\n  inject:\n    std:template:\n      required: false\n      namespace: ../tenant_b\n", "namespace"),
+      ("bad-opt-tpl-empty", "- id: c1\n  name: probe-comp\n  inject:\n    std:template:\n      required: false\n      namespace: \"\"\n", "namespace must not be empty"),
+      ("bad-opt-tpl-missing-ns", "- id: c1\n  name: probe-comp\n  inject:\n    std:template:\n      required: false\n      typo: tenant_a\n", "unknown field"),
     ],
   )
   .await;
@@ -3517,3 +3517,85 @@ async fn wasm_template_bridge_slots_props_render_template_reentrancy_and_helpers
   }
   ctx.fiber().dispose().await.unwrap();
 }
+
+crate::common::mt_test!(cli_wasm_signed_without_sidecar_colliding_stems_and_stem_manifest_hmr, async {
+  use crate::common::{no_env_opts, ps};
+  let dir = TestProject::new("cli-wasm-manifest-registry");
+  let cfg_empty = dir.write_file("cordis.yml", "[]\n");
+  let (sk_path, pk_path) = (dir.join("cli-wasm-signer.sk"), dir.join("cli-wasm-signer.pk"));
+  crate::common::keygen(&sk_path, &pk_path, true).unwrap();
+  let sk = cordis_cli::load_secret_key(&sk_path).unwrap();
+
+  // 1. Real ML-DSA-65 signed `--wasm` boot without sidecar must succeed (synthetic cli-wasm-0 falls back to file stem).
+  let alpha_bytes = build_static_plugin_wasm(b"alpha", b"ev");
+  let alpha_path = dir.write_file("alpha.wasm", &alpha_bytes);
+  let alpha_env = cordis_package_wasm::sign_wasm_artifact(&sk, &alpha_bytes, Some("alpha".into()), None).unwrap();
+  std::fs::write(cordis_package_wasm::wasm_signature_sidecar_path(&alpha_path), cordis_package_wasm::encode_wasm_envelope(&alpha_env).unwrap()).unwrap();
+
+  let signed_cfg = WorkerConfig {
+    base_url: Some(ps(dir.path())),
+    path: ps(&cfg_empty),
+    wasm_plugins: vec![ps(&alpha_path)],
+    trust_keys: vec![ps(&pk_path)],
+    allow_unsigned_wasm: false,
+    env: no_env_opts(),
+    ..Default::default()
+  };
+  let rt = crate::common::boot_runtime(&signed_cfg).await;
+  assert!(rt.include().wasm_plugins().get(&alpha_path).is_some(), "signed --wasm without sidecar should boot cleanly");
+  rt.shutdown().await;
+
+  // User-authored cordis.yml with mismatched explicit id must still fail closed with PluginNameMismatch.
+  let bad_id_cfg_path = dir.write_file("bad_id.yml", "- id: wrong-id\n  name: ./alpha.wasm\n");
+  let bad_id_cfg = WorkerConfig { base_url: Some(ps(dir.path())), path: ps(&bad_id_cfg_path), trust_keys: vec![ps(&pk_path)], allow_unsigned_wasm: false, env: no_env_opts(), ..Default::default() };
+  crate::common::assert_err_contains(crate::common::try_boot_runtime(&bad_id_cfg).await, "wrong-id");
+
+  // 2. Colliding-stem `--wasm` plugins bound via positional `--wasm-manifest` must stay isolated by declaration ID.
+  let p_a = dir.write_file("dir_a/plugin.wasm", build_static_plugin_wasm(b"a", b"ev"));
+  let p_b = dir.write_file("dir_b/plugin.wasm", build_static_plugin_wasm(b"b", b"ev"));
+  let m_a = dir.write_file("m_a.yaml", "name: plug-alpha\nallowed_events:\n  - ev/alpha\n");
+  let m_b = dir.write_file("m_b.yaml", "name: plug-beta\nallowed_events:\n  - ev/beta\n");
+  let colliding_cfg = WorkerConfig {
+    base_url: Some(ps(dir.path())),
+    path: ps(&cfg_empty),
+    wasm_plugins: vec![ps(&p_a), ps(&p_b)],
+    wasm_manifests: vec![ps(&m_a), ps(&m_b)],
+    allow_unsigned_wasm: true,
+    env: no_env_opts(),
+    ..Default::default()
+  };
+  let rt_col = crate::common::boot_runtime(&colliding_cfg).await;
+  let act_a = rt_col.include().wasm_plugins().get(&p_a).expect("dir_a/plugin.wasm active");
+  let act_b = rt_col.include().wasm_plugins().get(&p_b).expect("dir_b/plugin.wasm active");
+  assert_eq!(act_a.manifest.name, "plug-alpha");
+  assert!(act_a.manifest.allowed_events.contains("ev/alpha") && !act_a.manifest.allowed_events.contains("ev/beta"));
+  assert_eq!(act_b.manifest.name, "plug-beta");
+  assert!(act_b.manifest.allowed_events.contains("ev/beta") && !act_b.manifest.allowed_events.contains("ev/alpha"));
+  rt_col.shutdown().await;
+
+  // 3. `cordis.yml` plugin with custom id + stem-matched `--wasm-manifest` preserves manifest across boot, spawn, and HMR.
+  let stem_wasm = dir.write_file("stem_plug.wasm", build_static_plugin_wasm(b"v1", b"ev"));
+  let stem_manifest = dir.write_file("stem_manifest.yaml", "name: stem_plug\nallowed_events:\n  - stem/ok\n");
+  let stem_cfg_path = dir.write_file("stem.yml", "- id: custom-decl-id\n  name: ./stem_plug.wasm\n");
+  let stem_cfg =
+    WorkerConfig { base_url: Some(ps(dir.path())), path: ps(&stem_cfg_path), wasm_manifests: vec![ps(&stem_manifest)], allow_unsigned_wasm: true, env: no_env_opts(), ..Default::default() };
+  let rt_stem = crate::common::boot_runtime(&stem_cfg).await;
+  let active_stem = rt_stem.include().wasm_plugins().get(&stem_wasm).expect("stem_plug.wasm active");
+  assert_eq!(active_stem.manifest.name, "stem_plug");
+  assert!(active_stem.manifest.allowed_events.contains("stem/ok"));
+  #[cfg(feature = "hmr")]
+  {
+    let hmr = WasmHmr::with_defaults(rt_stem.ctx().clone(), rt_stem.wasm_loader().clone());
+    hmr
+      .register_with_reload_context(&active_stem.path, active_stem.component.clone(), (*active_stem.manifest).clone(), Some(active_stem.observer.clone()), active_stem.reload_context.clone())
+      .unwrap();
+    std::fs::write(&stem_wasm, build_static_plugin_wasm(b"v2", b"ev")).unwrap();
+    let ev = hmr.reload_path(&stem_wasm).await;
+    assert!(matches!(ev, cordis_cli::ReloadEvent::Reloaded { .. }), "expected stem-matched manifest HMR reload, got: {ev:?}");
+    let reloaded_manifest = hmr.manifest(&stem_wasm).expect("reloaded manifest");
+    assert_eq!(reloaded_manifest.name, "stem_plug");
+    assert!(reloaded_manifest.allowed_events.contains("stem/ok"));
+    hmr.dispose();
+  }
+  rt_stem.shutdown().await;
+});

@@ -1,18 +1,20 @@
 #[cfg(any(feature = "builder", feature = "hmr"))]
 use crate::common;
+#[cfg(any(feature = "builder", feature = "template"))]
+use crate::common::base_worker_config;
 use crate::common::{TestProject, cfg_val, keygen, ps, rd, wr};
 #[cfg(feature = "builder")]
-use crate::common::{
-  assert_err_contains, base_worker_config, boot_runtime_with_env as boot_rt, build_static_plugin_wasm, dev_opts, no_env_opts, spawn_dev_ready, subscribe_service_notify, wait_notified,
-};
+use crate::common::{assert_err_contains, boot_runtime_with_env as boot_rt, build_static_plugin_wasm, dev_opts, no_env_opts, spawn_dev_ready, subscribe_service_notify, wait_notified};
+#[cfg(any(feature = "builder", feature = "template"))]
+use cordis_cli::NativeRuntime;
 #[cfg(all(feature = "json", feature = "server", feature = "http", feature = "template"))]
 use cordis_cli::export_config_json_schema;
 #[cfg(feature = "builder")]
 use cordis_cli::{
   BootOptions, CheckOptions, CheckStatus, CliAction, DevExec, DevOptions, DoctorOptions, LoadedEnv, MAX_CONFIG_FILE_BYTES, MAX_KEY_FILE_BYTES, MAX_LEDGER_FILE_BYTES, MAX_MANIFEST_FILE_BYTES,
-  MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, NativeRuntime, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions, VerifyWasmOptions, atomic_write_wasm, build_dependency_graph_from_value,
-  find_command, load_secret_key_async, load_wasm_manifest_file, lookup_config_key_with_paths, parse_args, read_bounded_string_async, run_check, run_command_bounded, run_dev, run_doctor,
-  run_sign_ledger, run_sign_wasm, run_verify_ledger, run_verify_wasm, validate_rust_plugin_source,
+  MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions, VerifyWasmOptions, atomic_write_wasm, build_dependency_graph_from_value, find_command,
+  load_secret_key_async, load_wasm_manifest_file, lookup_config_key_with_paths, parse_args, read_bounded_string_async, run_check, run_command_bounded, run_dev, run_doctor, run_sign_ledger,
+  run_sign_wasm, run_verify_ledger, run_verify_wasm, validate_rust_plugin_source,
 };
 use cordis_cli::{
   BuiltinTemplate, ColorChoice, ComponentMap, CreateArgs, DEFAULT_MAX_FRAME_SIZE, DaemonConfig, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, EnvLoadOptions, ExitDecision, FRAME_HEADER_LEN, HeartbeatPayload,

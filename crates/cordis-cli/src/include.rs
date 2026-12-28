@@ -1,7 +1,7 @@
 use crate::config::{InterpolationIssue, SourceLocation, builtin_service_feature};
 #[cfg(feature = "template")]
 use crate::wasm_host::parse_template_intercept;
-use crate::wasm_host::{WasmPluginTable, WasmSpawnerState, parse_fs_intercept, parse_logger_intercept};
+use crate::wasm_host::{WasmManifestRegistry, WasmPluginTable, WasmSpawnerState, parse_fs_intercept, parse_logger_intercept};
 use crate::yaml::{PatchOptions, YamlError, apply_patches, overlay_layers_to_patches, parse_overlay_yaml, resolve_overlay_paths};
 use crate::{DEFAULT_ENV_SEPARATOR, GROUP_NAME, MAX_CONFIG_FILE_BYTES, ensure};
 use cordis_core::{AggregateError, Component as CoreComponent, Context, CoreError, EffectOutput, Fiber, FiberOptions, FiberSnapshot, FiberState, Inject, RealmId, Service, lock::lock};
@@ -414,14 +414,14 @@ impl Default for IncludeConfig {
 type PrevalidatedWasmMap = HashMap<(Vec<String>, Option<String>, String), (std::path::PathBuf, cordis_package_wasm::WasmPluginManifest)>;
 impl Include {
   pub async fn start(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap) -> Result<Self, IncludeError> {
-    Self::start_internal(ctx, fs, config, components, (None, None), None, HashMap::new()).await
+    Self::start_internal(ctx, fs, config, components, (None, None), None, (None, HashMap::new())).await
   }
   pub async fn start_with_wasm_loader(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader) -> Result<Self, IncludeError> {
-    Self::start_internal(ctx, fs, config, components, (Some(wasm_loader), None), None, HashMap::new()).await
+    Self::start_internal(ctx, fs, config, components, (Some(wasm_loader), None), None, (None, HashMap::new())).await
   }
   #[doc(hidden)]
   pub async fn start_with_spawner(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, spawner: SpecSpawner) -> Result<Self, IncludeError> {
-    Self::start_internal(ctx, fs, config, components, (None, Some(spawner)), None, HashMap::new()).await
+    Self::start_internal(ctx, fs, config, components, (None, Some(spawner)), None, (None, HashMap::new())).await
   }
   fn parse_config_sources(url: &str, content: &str, ov_texts: Vec<(usize, String, String)>) -> Result<(Vec<ConfigValue>, Vec<Vec<ConfigValue>>), IncludeError> {
     let base = crate::yaml::parse_top_level_array(url, content).map_err(LoadReconcileError::Yaml)?;
@@ -430,9 +430,9 @@ impl Include {
   }
   pub(crate) async fn start_with_wasm_loader_and_preloaded(
     ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader, preloaded: PreloadedInclude,
-    verified_boot: HashMap<std::path::PathBuf, cordis_package_wasm::VerifiedWasmBundle>,
+    (manifest_registry, verified_boot): (WasmManifestRegistry, HashMap<std::path::PathBuf, cordis_package_wasm::VerifiedWasmBundle>),
   ) -> Result<Self, IncludeError> {
-    Self::start_internal(ctx, fs, config, components, (Some(wasm_loader), None), Some(preloaded), verified_boot).await
+    Self::start_internal(ctx, fs, config, components, (Some(wasm_loader), None), Some(preloaded), (Some(manifest_registry), verified_boot)).await
   }
   pub(crate) async fn preload_config(fs: &Fs, config: &IncludeConfig) -> Result<PreloadedInclude, IncludeError> {
     let (url, overlay_urls) = Self::resolve_config_urls(fs, config.path.as_str(), config.mode.as_deref())?;
@@ -489,7 +489,7 @@ impl Include {
   }
   async fn start_internal(
     ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, (wasm_loader, custom_spawner): (Option<cordis_package_wasm::WasmPluginLoader>, Option<SpecSpawner>),
-    preloaded: Option<PreloadedInclude>, verified_boot: HashMap<std::path::PathBuf, cordis_package_wasm::VerifiedWasmBundle>,
+    preloaded: Option<PreloadedInclude>, (manifest_registry, verified_boot): (Option<WasmManifestRegistry>, HashMap<std::path::PathBuf, cordis_package_wasm::VerifiedWasmBundle>),
   ) -> Result<Self, IncludeError> {
     let (url, overlay_urls) = Self::resolve_config_urls(&fs, config.path.as_str(), config.mode.as_deref())?;
     let global_realms: GlobalRealmMap = Arc::new(Mutex::new(HashMap::new()));
@@ -499,7 +499,8 @@ impl Include {
         (Some(l), Some(d)) if l.module_root().is_none() => Some(l.with_module_root(d.clone())),
         (l, _) => l,
       };
-      let wasm = WasmSpawnerState::new(loader, base_dir, Arc::new(config.wasm_manifests)).with_boot_state(config.wasm_inject, verified_boot);
+      let registry = Arc::new(manifest_registry.unwrap_or_else(|| WasmManifestRegistry::from_map(config.wasm_manifests)));
+      let wasm = WasmSpawnerState::with_registry(loader, base_dir, registry).with_boot_state(config.wasm_inject, verified_boot);
       let env = SpecRuntimeEnv { components: components.clone(), global_realms, wasm: wasm.clone(), group_path: Vec::new() };
       let spawner = custom_spawner.unwrap_or_else(|| Arc::new(move |parent_ctx: &Context, decl: ConfigValue| spawn_decl_fiber(parent_ctx, decl, &env)) as SpecSpawner);
       (wasm, spawner)
@@ -775,9 +776,9 @@ fn parse_decl_inject(decl: &ConfigValue) -> Result<Inject, CoreError> {
           ConfigValue::Bool(false) | ConfigValue::Null => {}
           ConfigValue::Bool(true) => inject = inject.with_name(canon),
           ConfigValue::Object(obj) if optional && obj.iter().all(|(k, _)| k == "required") => inject = inject.optional_name(canon),
-          other if svc == Fs::NAME => inject = add_inject_meta(inject, optional, svc.clone(), parse_fs_intercept(other)?),
-          other if svc == LoggerService::NAME || svc == "logger" => inject = add_inject_meta(inject, optional, LoggerService::NAME.to_owned(), parse_logger_intercept(other)?),
-          other if svc == TEMPLATE_SERVICE_NAME || svc == "template" => {
+          other if canon == Fs::NAME => inject = add_inject_meta(inject, optional, Fs::NAME.to_owned(), parse_fs_intercept(other)?),
+          other if canon == LoggerService::NAME => inject = add_inject_meta(inject, optional, LoggerService::NAME.to_owned(), parse_logger_intercept(other)?),
+          other if canon == TEMPLATE_SERVICE_NAME => {
             #[cfg(feature = "template")]
             {
               inject = add_inject_meta(inject, optional, TEMPLATE_SERVICE_NAME.to_owned(), parse_template_intercept(other)?);
@@ -843,18 +844,19 @@ pub(crate) fn parse_decl_intercepts(decl: &ConfigValue) -> Result<InterceptBatch
   };
   let mut batch: Vec<(String, Arc<dyn Any + Send + Sync>)> = Vec::with_capacity(entries.len() * 2);
   for (svc, meta) in entries.iter().filter(|(s, m)| !s.is_empty() && !matches!(m, ConfigValue::Null)) {
-    if svc == Fs::NAME {
-      batch.push((Fs::NAME.to_owned(), Arc::new(parse_fs_intercept(meta).map_err(|e| ("INVALID_CONFIG", e.to_string()))?)));
-    } else if svc == LoggerService::NAME || svc == "logger" {
-      batch.push((LoggerService::NAME.to_owned(), Arc::new(parse_logger_intercept(meta).map_err(|e| ("INVALID_CONFIG", e.to_string()))?)));
-    } else if svc == TEMPLATE_SERVICE_NAME || svc == "template" {
-      #[cfg(feature = "template")]
-      batch.push((TEMPLATE_SERVICE_NAME.to_owned(), Arc::new(parse_template_intercept(meta).map_err(|e| ("INVALID_CONFIG", e.to_string()))?)));
-      #[cfg(not(feature = "template"))]
-      return Err(("FEATURE_DISABLED", "built-in service `std:template` is not enabled in this build".into()));
-    } else {
-      batch.push((svc.clone(), Arc::new(meta.clone())));
-      batch.push((svc.clone(), Arc::new(Some(meta.clone()))));
+    match normalize_service_alias(svc) {
+      s if s == Fs::NAME => batch.push((Fs::NAME.to_owned(), Arc::new(parse_fs_intercept(meta).map_err(|e| ("INVALID_CONFIG", e.to_string()))?))),
+      s if s == LoggerService::NAME => batch.push((LoggerService::NAME.to_owned(), Arc::new(parse_logger_intercept(meta).map_err(|e| ("INVALID_CONFIG", e.to_string()))?))),
+      s if s == TEMPLATE_SERVICE_NAME => {
+        #[cfg(feature = "template")]
+        batch.push((TEMPLATE_SERVICE_NAME.to_owned(), Arc::new(parse_template_intercept(meta).map_err(|e| ("INVALID_CONFIG", e.to_string()))?)));
+        #[cfg(not(feature = "template"))]
+        return Err(("FEATURE_DISABLED", "built-in service `std:template` is not enabled in this build".into()));
+      }
+      _ => {
+        batch.push((svc.clone(), Arc::new(meta.clone())));
+        batch.push((svc.clone(), Arc::new(Some(meta.clone()))));
+      }
     }
   }
   Ok(batch)
@@ -1043,7 +1045,7 @@ async fn prevalidate_wasm_actions_async(actions: Vec<GroupAction>, wasm: WasmSpa
   }
   let true = actions.iter().any(|a| matches!(a, GroupAction::Create { config, .. } | GroupAction::Update { config, .. } if has_wasm(config, &components, false))) else { return Ok(HashMap::new()) };
   let loader = wasm.ensure_loader_async().await.map_err(|e| HostError::new("WASM_LOADER_INIT_FAILED", e.to_string()))?;
-  let (base_dir, preloaded_manifests, cli_inject, verified_manifests) = (wasm.base_dir.clone(), Arc::clone(&wasm.preloaded_manifests), Arc::clone(&wasm.cli_inject), wasm.verified_manifests());
+  let (base_dir, manifest_registry, cli_inject, verified_manifests) = (wasm.base_dir.clone(), Arc::clone(&wasm.manifest_registry), Arc::clone(&wasm.cli_inject), wasm.verified_manifests());
   crate::blocking(
     move || {
       let (canon_base, mut group_path, mut out) = (base_dir.as_deref().and_then(|b| std::fs::canonicalize(b).ok()), Vec::new(), HashMap::new());
@@ -1065,7 +1067,7 @@ async fn prevalidate_wasm_actions_async(actions: Vec<GroupAction>, wasm: WasmSpa
           stack.extend(group_items(decl).iter().rev().map(|item| (next_depth, item)));
         } else if !components.contains(name) && is_wasm_path(name) {
           let prepared =
-            crate::wasm_host::prepare_wasm_decl_with_verified(decl, name, (base_dir.as_deref(), canon_base.as_deref()), Some(&loader), &preloaded_manifests, &verified_manifests, &cli_inject)
+            crate::wasm_host::prepare_wasm_decl_with_verified(decl, name, (base_dir.as_deref(), canon_base.as_deref()), Some(&loader), &manifest_registry, &verified_manifests, &cli_inject)
               .map_err(|(c, m)| HostError::new(c, m))?;
           out.insert((group_path.clone(), decl.spec_id().map(str::to_owned), name.to_owned()), prepared);
         }

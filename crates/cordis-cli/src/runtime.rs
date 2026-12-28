@@ -653,11 +653,11 @@ impl NativeRuntime {
     let (icfg_env, icfg_pfx) =
       (Some(Arc::new(env_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())), config.env.env_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned));
     let (mode, watch, ov, wi) = (config.mode.clone(), config.watch, config.config_overrides.clone(), config.wasm_inject.clone());
-    let icfg = IncludeConfig { path: cfg_str.clone(), mode, patches, watch, env: icfg_env, env_prefix: icfg_pfx, cli_overrides: ov, wasm_manifests, wasm_inject: wi, ..Default::default() };
+    let icfg = IncludeConfig { path: cfg_str.clone(), mode, patches, watch, env: icfg_env, env_prefix: icfg_pfx, cli_overrides: ov, wasm_inject: wi, ..Default::default() };
     let preloaded = Include::preload_config(&fs, &icfg).await.map_err(StartupError::boot)?;
     let (trust_store, crate::wasm_host::BootWasmPolicy { effective_profile, capabilities, sidecar_manifests, verified_boot }) = {
       let (cfg_b, extra_keys_b, base_dir_b, cfg_dir_b, wasm_manifests_b, tree_b) =
-        (config.clone(), opts.extra_trust_keys.to_vec(), base_dir.clone(), cfg_dir.clone(), icfg.wasm_manifests.clone(), preloaded.effective_tree.clone());
+        (config.clone(), opts.extra_trust_keys.to_vec(), base_dir.clone(), cfg_dir.clone(), wasm_manifests.clone(), preloaded.effective_tree.clone());
       boot_blocking("trust verification", move || {
         let trust_store = build_runtime_trust_store(&cfg_b.trust_keys, &extra_keys_b, Some(&base_dir_b), Some(&cfg_dir_b)).map_err(StartupError::boot)?;
         let policy = crate::wasm_host::prepare_boot_wasm_policy(&cfg_b, &wasm_manifests_b, &cfg_dir_b, &tree_b, trust_store.as_ref(), MAX_WASM_FILE_BYTES).map_err(StartupError::boot)?;
@@ -711,7 +711,7 @@ impl NativeRuntime {
       Ok(loader)
     })
     .await?;
-    warn_clamped_wasi_preopened_dirs(logger, &loader, &preloaded.effective_tree, &icfg.wasm_manifests, &sidecar_manifests);
+    warn_clamped_wasi_preopened_dirs(logger, &loader, &preloaded.effective_tree, &wasm_manifests, &sidecar_manifests);
     let (env_reload, components) = (EnvReloadRegistry::new(), ComponentMap::new());
     #[cfg(feature = "template")]
     let template_services = TemplateServiceRegistry::new();
@@ -736,7 +736,8 @@ impl NativeRuntime {
     } else {
       (Vec::new(), EnvWatchGuard::new(), None)
     };
-    let include = Include::start_with_wasm_loader_and_preloaded(ctx.clone(), fs.clone(), icfg, components, loader.clone(), preloaded, verified_boot).await.map_err(StartupError::boot)?;
+    let include =
+      Include::start_with_wasm_loader_and_preloaded(ctx.clone(), fs.clone(), icfg, components, loader.clone(), preloaded, (wasm_manifests, verified_boot)).await.map_err(StartupError::boot)?;
     include.settle().await.map_err(StartupError::boot)?;
     include.clear_verified_boot_cache();
     let env_watch_task = env_watch_rx.map(|rx| spawn_env_watcher_task(rx, (cfg_str, config.env.clone(), penv, include.clone(), Arc::clone(&bridges.live_env), env_reload.clone(), logger.clone())));
@@ -1187,7 +1188,7 @@ fn resolve_host_wasi_preopened_dirs(dirs: &[cordis_package_wasm::WasmWasiPreopen
   Ok(out)
 }
 fn warn_clamped_wasi_preopened_dirs(
-  logger: &Logger, loader: &WasmPluginLoader, effective_tree: &[ConfigValue], wasm_manifests: &HashMap<String, cordis_package_wasm::WasmPluginManifest>,
+  logger: &Logger, loader: &WasmPluginLoader, effective_tree: &[ConfigValue], wasm_manifests: &crate::wasm_host::WasmManifestRegistry,
   sidecar_manifests: &[(Option<String>, cordis_package_wasm::WasmPluginManifest)],
 ) {
   let mut warned = HashSet::new();
@@ -1207,7 +1208,7 @@ fn warn_clamped_wasi_preopened_dirs(
       msg.into_iter().for_each(|msg| emit_log(logger, "cordis", 1, msg, Vec::new()));
     }
   };
-  sidecar_manifests.iter().map(|(_, m)| m).chain(wasm_manifests.values()).for_each(&mut check_manifest);
+  sidecar_manifests.iter().map(|(_, m)| m).chain(wasm_manifests.all_manifests().map(|(_, m)| m)).for_each(&mut check_manifest);
   _ = crate::wasm_host::walk_wasm_decls(effective_tree, |decl, _| -> Result<(), ()> {
     crate::wasm_host::parse_decl_wasm_manifest(decl).into_iter().for_each(|m| check_manifest(&m));
     Ok(())
