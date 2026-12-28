@@ -6,7 +6,7 @@ pub use crate::{DEFAULT_MAX_GLOBAL_ROUTES, DEFAULT_MAX_INBOUND_STREAM_BYTES};
 use crate::{WasmPluginHandle, WasmPluginHandleSlot, WasmRpcCallerContext, WasmRpcService};
 use crate::{bridges::encode_rpc_bounded, wire::services::SERVICE_SERVER};
 use cordis_core::{
-  lock::lock,
+  lock::{read, write},
   {Context, FiberState},
 };
 use cordis_server::{BodyLimit, BoxByteStream, HttpError, HttpMiddleware, HttpRoute, RouteOptions, Server, ServerError};
@@ -14,7 +14,7 @@ use futures_util::stream;
 use std::{
   collections::HashMap,
   sync::atomic::{AtomicBool, AtomicU64, Ordering},
-  sync::{Arc, Mutex},
+  sync::{Arc, RwLock},
   time::Duration,
 };
 const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 8;
@@ -412,7 +412,7 @@ struct InboundRequestStreamHandle {
   state: tokio::sync::Mutex<InboundRequestStreamState>,
 }
 struct InboundRequestGuard {
-  registry: Arc<Mutex<RegistryInner>>,
+  registry: Arc<RwLock<RegistryInner>>,
   stream_id: u64,
 }
 struct InboundStreamState {
@@ -450,7 +450,7 @@ struct RouteDispatchTarget<'a> {
 }
 #[derive(Clone)]
 pub struct ServerRouteRegistry {
-  inner: Arc<Mutex<RegistryInner>>,
+  inner: Arc<RwLock<RegistryInner>>,
   next_id: Arc<AtomicU64>,
   reserved_prefixes: Arc<[String]>,
   allowed_prefixes: Arc<[String]>,
@@ -481,13 +481,13 @@ fn route_opts(body_limit: usize) -> RouteOptions {
 fn is_stale_ctx(ctx: Option<&Context>) -> bool {
   ctx.is_some_and(|c| matches!(c.fiber().state(), FiberState::Disposed | FiberState::Unloading | FiberState::Failed))
 }
-fn close_inbound_stream(registry: &Arc<Mutex<RegistryInner>>, id: u64) {
-  let entry = lock(registry).inbound_streams.remove(id);
+fn close_inbound_stream(registry: &Arc<RwLock<RegistryInner>>, id: u64) {
+  let entry = write(registry).inbound_streams.remove(id);
   if let Some(entry) = entry {
     drop(entry.into_value_and_detach());
   }
 }
-fn close_inbound_state(state: tokio::sync::MutexGuard<'_, InboundRequestStreamState>, registry: &Arc<Mutex<RegistryInner>>, id: u64) {
+fn close_inbound_state(state: tokio::sync::MutexGuard<'_, InboundRequestStreamState>, registry: &Arc<RwLock<RegistryInner>>, id: u64) {
   let mut state = state;
   state.closed = true;
   state.stream = None;
@@ -637,11 +637,11 @@ impl ServerRouteRegistry {
     }
   }
   pub fn with_max_global_routes(self, max: usize) -> Self {
-    lock(&self.inner).max_global_routes = max;
+    write(&self.inner).max_global_routes = max;
     self
   }
   pub fn with_max_inbound_stream_bytes(self, max: usize) -> Self {
-    lock(&self.inner).max_inbound_stream_bytes = max;
+    write(&self.inner).max_inbound_stream_bytes = max;
     self
   }
   pub fn with_allowed_route_prefixes(mut self, prefixes: impl IntoIterator<Item = impl Into<String>>) -> Self {
@@ -653,10 +653,10 @@ impl ServerRouteRegistry {
     self
   }
   pub fn route_count(&self) -> usize {
-    lock(&self.inner).routes.len()
+    read(&self.inner).routes.len()
   }
   pub fn active_inbound_stream_count(&self) -> usize {
-    lock(&self.inner).inbound_streams.len()
+    read(&self.inner).inbound_streams.len()
   }
   pub fn detach_http_bridge(&self) {
     self.detach_bridge_inner(None);
@@ -664,13 +664,13 @@ impl ServerRouteRegistry {
   pub fn detach_http_bridge_if(&self, id: u64) -> bool {
     self.detach_bridge_inner(Some(id))
   }
-  fn mount_route(registry: &Arc<Mutex<RegistryInner>>, next_id: &Arc<AtomicU64>, bridge: &WasmHttpBridge, spec: &RouteMountSpec) -> Result<Option<Arc<HttpRoute>>, String> {
+  fn mount_route(registry: &Arc<RwLock<RegistryInner>>, next_id: &Arc<AtomicU64>, bridge: &WasmHttpBridge, spec: &RouteMountSpec) -> Result<Option<Arc<HttpRoute>>, String> {
     let (Some(ctx), Some(slot)) = (spec.ctx.as_ref(), spec.handle_slot.clone()) else {
       return Ok(None);
     };
     let event_name: Arc<str> = Arc::from(spec.event_name.as_str());
     let (mode, owner_id, max_payload_bytes) = (spec.mode, spec.owner_id, spec.max_payload_bytes);
-    let max_inbound_bytes = spec.max_inbound_stream_bytes.min(lock(registry).max_inbound_stream_bytes);
+    let max_inbound_bytes = spec.max_inbound_stream_bytes.min(read(registry).max_inbound_stream_bytes);
     let (max_open_http_streams, reg, nid) = (spec.max_open_http_streams, Arc::clone(registry), Arc::clone(next_id));
     let middleware: HttpMiddleware = Arc::new(move |req, res, _next| {
       let (slot, ev, reg, nid) = (slot.clone(), Arc::clone(&event_name), Arc::clone(&reg), Arc::clone(&nid));
@@ -696,7 +696,7 @@ impl ServerRouteRegistry {
         if mode.is_inbound_streaming() {
           let body_stream = req.stream().await?;
           let (stream_id, stream_handle) = {
-            let mut g = lock(&reg);
+            let mut g = write(&reg);
             if g.inbound_streams.count(owner_id) >= max_open_http_streams {
               return Err(HttpError::new(503, Some("Too Many Open Streams")).with_code("TOO_MANY_STREAMS").into());
             }
@@ -735,7 +735,7 @@ impl ServerRouteRegistry {
   }
   fn install_live_route(&self, bridge_id: u64, route_id: u64, live: Arc<HttpRoute>) {
     let displaced = {
-      let mut g = lock(&self.inner);
+      let mut g = write(&self.inner);
       if g.bridge.as_ref().is_some_and(|(cur, _)| *cur == bridge_id)
         && let Some(rec) = g.routes.get_mut(route_id)
       {
@@ -749,7 +749,7 @@ impl ServerRouteRegistry {
     }
   }
   fn prune_stale_route(&self, route_id: u64) {
-    let entry = lock(&self.inner).remove_route(route_id);
+    let entry = write(&self.inner).remove_route(route_id);
     if let Some(entry) = entry {
       dispose_live_route(entry.into_value_and_detach());
     }
@@ -757,7 +757,7 @@ impl ServerRouteRegistry {
   pub fn attach_http_bridge(&self, bridge: WasmHttpBridge) -> Result<u64, String> {
     let id = self.next_id.fetch_add(1, Ordering::Relaxed);
     let (old_live, snapshot) = {
-      let mut g = lock(&self.inner);
+      let mut g = write(&self.inner);
       g.bridge = Some((id, bridge.clone()));
       let (mut old_live, mut snapshot) = (Vec::new(), Vec::with_capacity(g.routes.len()));
       for (route_id, rec) in g.routes.iter_mut() {
@@ -792,7 +792,7 @@ impl ServerRouteRegistry {
   }
   fn detach_bridge_inner(&self, expected_id: Option<u64>) -> bool {
     let (hit, old_live) = {
-      let mut g = lock(&self.inner);
+      let mut g = write(&self.inner);
       let hit = expected_id.is_none_or(|id| g.bridge.as_ref().is_some_and(|(cur, _)| *cur == id));
       let old_live = if hit {
         g.bridge = None;
@@ -828,7 +828,7 @@ pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
             cordis_server::RoutePath::new(&req.path).as_str().to_owned()
           };
           let (id, encoded, active_bridge, mount_spec) = {
-            let mut g = lock(&registry.inner);
+            let mut g = write(&registry.inner);
             if caller.is_reapply() {
               let key = RouteDedupKey { owner_id: caller.owner_id(), method: req.method.clone(), path: canonical_path.clone(), event_name: req.event_name.clone(), mode };
               if let Some(&existing_id) = g.route_dedup.get(&key) { drop(g); return encode_rpc_bounded(&RegisterRouteResponse { route_id: existing_id }, max_bytes); }
@@ -861,7 +861,7 @@ pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
               Ok(Some(live)) => registry.install_live_route(bridge_id, id, live),
               Ok(None) => {}
               Err(err) => {
-                let entry = lock(&registry.inner).remove_route(id);
+                let entry = write(&registry.inner).remove_route(id);
                 if let Some(entry) = entry { dispose_live_route(entry.into_value_without_detach()); }
                 return Err(err);
               }
@@ -880,7 +880,7 @@ pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
           Ok::<_, String>(UnregisterRouteResponse { removed })
         },
         "request_body_read" (req: HttpRequestBodyReadRequest) => {
-          let handle = lock(&registry.inner).get_owned_inbound_stream(req.stream_id, &caller)?;
+          let handle = read(&registry.inner).get_owned_inbound_stream(req.stream_id, &caller)?;
           let limit = super::compute_stream_chunk_limit(max_bytes, req.max_bytes);
           let mut state = handle.state.lock().await;
           if state.closed { return Err(format!("HTTP request body stream {} is already closed", req.stream_id)); }

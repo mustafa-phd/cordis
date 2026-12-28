@@ -14,7 +14,7 @@ use std::{
 };
 const EXPIRY_HEAP_COMPACT_MIN: usize = 64;
 pub(crate) const MAX_DURATION_MS: u64 = 100 * 365 * 24 * 60 * 60 * 1_000;
-pub(crate) use cordis_integrity::postcard_varint_len;
+use cordis_integrity::postcard_varint_len;
 pub const DEFAULT_MAX_KEYS_PER_STORE: usize = 10_000;
 pub const DEFAULT_MAX_TOTAL_KEYS: usize = 100_000;
 pub const DEFAULT_MAX_BYTES_PER_STORE: usize = 16 * 1024 * 1024;
@@ -1028,7 +1028,7 @@ impl KvStore {
     }
     if self.inner.try_reserve_global(total_added_keys, total_old_bytes, total_new_bytes).is_err() {
       for (name, bucket) in dir.snapshot_named() {
-        if staged.iter().any(|(s, _)| *s == name) {
+        if staged.binary_search_by_key(&name.as_str(), |(s, _)| *s).is_ok() {
           continue;
         }
         self.inner.purge_bucket_lazy(&mut write(&bucket), &mut now);

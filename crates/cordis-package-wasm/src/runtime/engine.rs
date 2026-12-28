@@ -13,13 +13,13 @@ use super::{
 };
 use super::{
   rpc::PluginResourceRegistry,
-  store::{WasmStoreState, add_host_to_linker},
+  store::{CompiledWasiPolicy, WasmStoreState, add_host_to_linker},
 };
 use crate::{
   abi::{WasmLogSink, WasmPluginConfig, decode_postcard},
   error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind},
   limits::{DEFAULT_FUEL_ASYNC_YIELD_INTERVAL, WasmResourceLimits},
-  manifest::{WasmConfigSchema, WasmPluginManifest, WasmWasiPolicy},
+  manifest::{WasmConfigSchema, WasmPluginManifest},
   wasm_policy::FORBIDDEN_NATIVE_EXTENSIONS,
 };
 use cordis_core::{
@@ -508,7 +508,7 @@ pub(super) struct ComponentSpec {
   pub(super) plugin_name: Arc<str>,
   pub(super) inject: Inject,
   pub(super) limits: Arc<WasmResourceLimits>,
-  pub(super) wasi_policy: WasmWasiPolicy,
+  pub(super) wasi_policy: Arc<CompiledWasiPolicy>,
   #[cfg(feature = "wasi-http")]
   pub(super) wasi_http: wasi_http::WasiHttpHostState,
   #[cfg(feature = "wasi-cloud")]
@@ -653,7 +653,7 @@ impl InstanceFactory {
   pub(super) async fn instantiate_and_apply(&self, is_reapply: bool) -> Result<LivePluginInstance, WasmHostError> {
     let spec = &self.spec;
     let inst = self.store_instance_context();
-    let state = if !spec.wasi_policy.preopened_dirs.is_empty() {
+    let state = if !spec.wasi_policy.policy.preopened_dirs.is_empty() {
       let spec = Arc::clone(spec);
       tokio::task::spawn_blocking(move || WasmStoreState::new(&spec, inst))
         .await
