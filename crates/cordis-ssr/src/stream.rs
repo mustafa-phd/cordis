@@ -1289,11 +1289,27 @@ impl InOrderMode {
   }
   async fn drain_to_completion(&mut self, core: &mut StreamCore, q: &mut VecDeque<Seg>, out: &mut String, hoist_head: bool, mut root_attrs: Option<&mut [AttrCollector; 2]>) -> Result<(), SsrError> {
     loop {
+      if core.abort_reg.as_mut().is_some_and(|r| r.poll_aborted(None)) {
+        return Err(SsrError::Aborted);
+      }
       match self.drain_queue(core, q, out, hoist_head, root_attrs.as_deref_mut())? {
         DrainStop::Done => return Ok(()),
         DrainStop::StrictErr(_, e) => return Err(e),
         DrainStop::Blocked => {
-          let Some((id, res)) = std::future::poll_fn(|cx| core.inf.poll_next_item(cx)).await else { return Ok(()) };
+          let Some((id, res)) = std::future::poll_fn(|cx| {
+            if core.abort_reg.as_mut().is_some_and(|r| r.poll_aborted(None)) {
+              return Poll::Ready(Err(SsrError::Aborted));
+            }
+            match core.inf.poll_next_item(cx) {
+              Poll::Pending if core.abort_reg.as_mut().is_some_and(|r| r.poll_aborted(Some(cx))) => Poll::Ready(Err(SsrError::Aborted)),
+              Poll::Pending => Poll::Pending,
+              Poll::Ready(item) => Poll::Ready(Ok(item)),
+            }
+          })
+          .await?
+          else {
+            return Ok(());
+          };
           self.record_resolved(core, id, res)?;
         }
       }

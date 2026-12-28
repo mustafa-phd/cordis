@@ -6209,3 +6209,107 @@ async fn abort_registration_waker_migration_and_cached_waker_wakes_promptly() {
   assert_eq!(wake_s2.0.load(Ordering::SeqCst), 1, "migrated stream waker must be woken on abort");
   assert!(matches!(stream.as_mut().poll_next(&mut cx_s2), Poll::Ready(Some(Err(SsrError::Aborted)))));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn render_to_string_mid_render_abort_cancels_body_and_head_boundaries() {
+  struct DropCounter(Arc<AtomicUsize>);
+  impl Drop for DropCounter {
+    fn drop(&mut self) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  // 1. Async body boundaries: mid-render abort in Fallback and Strict drops in-flight futures and invokes on_error once.
+  for err_mode in [ErrorMode::Fallback, ErrorMode::Strict] {
+    let ctrl = AbortController::new();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::new(Mutex::new(Vec::<SsrError>::new()));
+    let obs_clone = Arc::clone(&observed);
+    let ropts = RenderOptions::new()
+      .with_nonce_policy(NoncePolicy::Disabled)
+      .with_error_mode(err_mode)
+      .with_abort_signal(ctrl.signal())
+      .with_on_error(move |e| obs_clone.lock().expect("obs lock").push(e.clone()));
+
+    let (g1, g2) = (DropCounter(Arc::clone(&drops)), DropCounter(Arc::clone(&drops)));
+    let page = body_doc([
+      h("h1").text("Shell"),
+      suspense("loading-1", async move {
+        let _guard = g1;
+        std::future::pending::<Html>().await
+      }),
+      suspense("loading-2", async move {
+        let _guard = g2;
+        std::future::pending::<Html>().await
+      }),
+    ]);
+
+    let abort_ctrl = ctrl.clone();
+    let (res, _) = futures_util::future::join(render_to_string_with_options(page, &ropts), async move {
+      tokio::task::yield_now().await;
+      abort_ctrl.abort();
+    })
+    .await;
+    assert_eq!(res, Err(SsrError::Aborted), "body mid-render abort must return Aborted ({err_mode:?})");
+    assert_eq!(drops.load(Ordering::SeqCst), 2, "all in-flight body futures must drop ({err_mode:?})");
+    assert_eq!(*observed.lock().expect("obs lock"), vec![SsrError::Aborted]);
+  }
+
+  // 2. Async head boundaries: mid-render abort in Fallback and Strict drops in-flight head futures and invokes on_error once.
+  for err_mode in [ErrorMode::Fallback, ErrorMode::Strict] {
+    let ctrl = AbortController::new();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::new(Mutex::new(Vec::<SsrError>::new()));
+    let obs_clone = Arc::clone(&observed);
+    let ropts = RenderOptions::new()
+      .with_nonce_policy(NoncePolicy::Disabled)
+      .with_error_mode(err_mode)
+      .with_abort_signal(ctrl.signal())
+      .with_on_error(move |e| obs_clone.lock().expect("obs lock").push(e.clone()));
+
+    let guard = DropCounter(Arc::clone(&drops));
+    let page = doc(
+      [h("title").text("Head")],
+      [
+        Html::Head(vec![suspense("head-loading", async move {
+          let _guard = guard;
+          std::future::pending::<Html>().await
+        })]),
+        h("p").text("sync-body"),
+      ],
+    );
+
+    let abort_ctrl = ctrl.clone();
+    let (res, _) = futures_util::future::join(render_to_string_with_options(page, &ropts), async move {
+      tokio::task::yield_now().await;
+      abort_ctrl.abort();
+    })
+    .await;
+    assert_eq!(res, Err(SsrError::Aborted), "head mid-render abort must return Aborted ({err_mode:?})");
+    assert_eq!(drops.load(Ordering::SeqCst), 1, "in-flight head future must drop ({err_mode:?})");
+    assert_eq!(*observed.lock().expect("obs lock"), vec![SsrError::Aborted]);
+  }
+
+  // 3. Concurrent abort firing when the final boundary resolves must still return Aborted via top-of-loop check.
+  {
+    let ctrl = AbortController::new();
+    let observed = Arc::new(Mutex::new(Vec::<SsrError>::new()));
+    let obs_clone = Arc::clone(&observed);
+    let ropts = RenderOptions::new()
+      .with_nonce_policy(NoncePolicy::Disabled)
+      .with_error_mode(ErrorMode::Fallback)
+      .with_abort_signal(ctrl.signal())
+      .with_on_error(move |e| obs_clone.lock().expect("obs lock").push(e.clone()));
+
+    let abort_ctrl = ctrl.clone();
+    let page = body_doc([suspense("loading", async move {
+      tokio::task::yield_now().await;
+      abort_ctrl.abort();
+      h("p").text("late")
+    })]);
+    let res = render_to_string_with_options(page, &ropts).await;
+    assert_eq!(res, Err(SsrError::Aborted));
+    assert_eq!(*observed.lock().expect("obs lock"), vec![SsrError::Aborted]);
+  }
+}
