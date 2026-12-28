@@ -21,6 +21,7 @@ use cordis_spec::SchemaType;
 use cordis_spec::value::ConfigValue;
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CheckDiagnostic {
@@ -268,10 +269,6 @@ fn loaded_env_files(loaded: &LoadedEnv) -> Vec<String> {
   let mut seen = FxHashSet::default();
   loaded.sources.values().filter_map(|s| if let EnvValueSource::File { file: p, .. } = s { seen.insert(p.as_str()).then(|| p.clone()) } else { None }).collect()
 }
-#[inline]
-fn push_all(out: &mut String, parts: &[&str]) {
-  parts.iter().for_each(|s| out.push_str(s));
-}
 type DiffLeaf<'a> = (String, Vec<cordis_spec::value::PathSegment>, &'a ConfigValue);
 fn collect_leaves_for_key<'a>(v: &'a ConfigValue, key: Option<&str>) -> Option<Vec<DiffLeaf<'a>>> {
   let mut leaves = Vec::new();
@@ -281,18 +278,13 @@ fn collect_leaves_for_key<'a>(v: &'a ConfigValue, key: Option<&str>) -> Option<V
 }
 #[inline]
 fn push_quoted_escaped(out: &mut String, s: &str, escape_backslash: bool) {
-  let (b, mut lit) = (s.as_bytes(), 0);
-  for (i, &c) in b.iter().enumerate() {
-    let esc = match c {
-      b'"' => "\\\"",
-      b'\\' if escape_backslash => "\\\\",
-      _ => continue,
-    };
-    (lit < i).then(|| out.push_str(&s[lit..i]));
-    out.push_str(esc);
-    lit = i + 1;
+  if !s.contains('"') && (!escape_backslash || !s.contains('\\')) {
+    out.push_str(s);
+  } else if escape_backslash {
+    out.push_str(&s.replace('\\', "\\\\").replace('"', "\\\""));
+  } else {
+    out.push_str(&s.replace('"', "\\\""));
   }
-  (lit < b.len()).then(|| out.push_str(&s[lit..]));
 }
 pub fn format_dependency_graph(s: &DependencyGraphSnapshot, fmt: GraphFormat) -> Result<ConfigOutput, String> {
   let false = matches!(fmt, GraphFormat::Postcard) else { return cordis_integrity::codec::encode_postcard(s).map(ConfigOutput::Binary).map_err(|e| e.to_string()) };
@@ -313,40 +305,32 @@ pub fn format_dependency_graph(s: &DependencyGraphSnapshot, fmt: GraphFormat) ->
 }
 pub fn format_check_report(r: &CheckReport) -> String {
   if r.diagnostics.is_empty() {
-    let mut o = String::with_capacity(14 + r.config_path.len() + r.mode.len());
-    return (push_all(&mut o, &["OK: ", &r.config_path, " (mode: ", &r.mode, ")"]), o).1;
+    return format!("OK: {} (mode: {})", r.config_path, r.mode);
   }
-  let mut o = String::with_capacity(64 + r.config_path.len() + r.mode.len() + r.diagnostics.len() * 64);
-  push_all(&mut o, &["Check report for ", &r.config_path, " (mode: ", &r.mode, ")\n"]);
+  let mut o = format!("Check report for {} (mode: {})\n", r.config_path, r.mode);
   for d in &r.diagnostics {
-    push_all(&mut o, &["  ", d.severity.tag()]);
-    if let Some(p) = d.path.as_deref() {
-      push_all(&mut o, &[" [", p, "]: "]);
-    } else {
-      o.push_str(": ");
-    }
-    push_all(&mut o, &[&d.message, "\n"]);
+    let _ = match d.path.as_deref() {
+      Some(p) => writeln!(o, "  {} [{p}]: {}", d.severity.tag(), d.message),
+      None => writeln!(o, "  {}: {}", d.severity.tag(), d.message),
+    };
   }
   o
 }
 pub fn format_doctor_report(r: &DoctorReport) -> String {
-  let mut o = String::with_capacity(96 + r.config_path.len() + r.checks.len() * 96 + r.fixes.len() * 80);
-  push_all(&mut o, &["Cordis Doctor (", &r.config_path, ")\n"]);
+  let mut o = format!("Cordis Doctor ({})\n", r.config_path);
   for c in &r.checks {
-    push_all(&mut o, &["  [", c.status.tag(), "] ", &c.name, ": ", &c.message, "\n"]);
-    (c.status != CheckStatus::Pass).then(|| {
-      c.fix_hint.as_deref().into_iter().for_each(|h| push_all(&mut o, &["    hint: ", h, "\n"]));
-      c.fix_command.as_deref().into_iter().for_each(|cmd| push_all(&mut o, &["    fix : ", cmd, if c.fixable { " (auto-fixable with --fix)\n" } else { "\n" }]));
-    });
+    let _ = writeln!(o, "  [{}] {}: {}", c.status.tag(), c.name, c.message);
+    if c.status != CheckStatus::Pass {
+      c.fix_hint.as_deref().into_iter().for_each(|h| _ = writeln!(o, "    hint: {h}"));
+      c.fix_command.as_deref().into_iter().for_each(|cmd| _ = writeln!(o, "    fix : {cmd}{}", if c.fixable { " (auto-fixable with --fix)" } else { "" }));
+    }
   }
-  (!r.fixes.is_empty()).then(|| {
+  if !r.fixes.is_empty() {
     o.push_str(if r.fixes.iter().all(|f| f.status == DoctorFixStatus::Planned) { "Planned fixes (dry-run):\n" } else { "Fixes:\n" });
-    r.fixes.iter().for_each(|f| push_all(&mut o, &["  [", f.status.tag(), "] ", &f.check, ": ", &f.message, " (`", &f.command, "`)\n"]));
-  });
+    r.fixes.iter().for_each(|f| _ = writeln!(o, "  [{}] {}: {} (`{}`)", f.status.tag(), f.check, f.message, f.command));
+  }
   let (p, w, f) = r.counts();
-  o.push_str("Summary: ");
-  let mut push_cnt = |n: usize, sfx: &str| _ = (crate::push_u64(&mut o, n as u64), o.push_str(sfx));
-  _ = (push_cnt(p, " passed, "), push_cnt(w, " warnings, "), push_cnt(f, " failed"));
+  let _ = write!(o, "Summary: {p} passed, {w} warnings, {f} failed");
   o
 }
 pub fn run_check(o: &CheckOptions, penv: Option<&BTreeMap<String, String>>) -> CheckReport {

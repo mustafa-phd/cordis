@@ -5,7 +5,7 @@ use crate::runtime::{WatchDebouncer, run_debounced_channel_loop};
 use crate::wasm_host::{WasmDeclReloadContext, resolve_wasm_manifest_from_preread};
 use crate::{
   DEFAULT_CHANNEL_CAPACITY, DEFAULT_MAX_PENDING, HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_RELOAD_ROUTE, HMR_SESSION_COOKIE_NAME, JS_CONTENT_TYPE, MAX_HMR_RELOAD_PATH_LEN, MAX_HMR_RELOAD_PATHS,
-  MAX_HMR_SSE_SUBSCRIBERS, MAX_MANIFEST_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, POSTCARD_CONTENT_TYPE, decode_postcard, ensure, now_epoch_ms, push_u64,
+  MAX_HMR_SSE_SUBSCRIBERS, MAX_MANIFEST_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, POSTCARD_CONTENT_TYPE, decode_postcard, ensure, now_epoch_ms,
 };
 use cordis_core::{Component as CoreComponent, Context, FiberSnapshot, lock::lock};
 use cordis_fs::{Fs, FsError, PathInput, WatchFilter, WatchOptions, Watcher, non_empty_parent};
@@ -1112,111 +1112,21 @@ impl HmrHttpControl {
     ok && (allow_path || (url.path() == "/" && url.query().is_none() && url.fragment().is_none() && !raw.ends_with(['/', ':', '?', '#'])))
   }
   fn encode_sse(env: &HmrEventEnvelope) -> Result<SseEvent, ServerError> {
-    let mut data = String::with_capacity(128);
-    data.push_str("{\"seq\":");
-    push_u64(&mut data, env.seq);
-    data.push_str(",\"timestamp_ms\":");
-    push_u64(&mut data, env.timestamp_ms);
-    data.push_str(",\"type\":");
-    push_json_str(&mut data, env.event.event_type());
-    data.push_str(",\"event\":{");
-    match &env.event {
-      ReloadEvent::Connected { latest_seq } => {
-        data.push_str("\"latest_seq\":");
-        push_u64(&mut data, *latest_seq);
-      }
-      ReloadEvent::FullReload { reason } => {
-        data.push_str("\"reason\":");
-        push_json_str(&mut data, reason);
-      }
-      ReloadEvent::Reloaded { path, plugin_name, replaced_fibers } => {
-        data.push_str("\"path\":");
-        push_json_str(&mut data, path);
-        data.push_str(",\"plugin_name\":");
-        push_json_str(&mut data, plugin_name);
-        data.push_str(",\"replaced_fibers\":");
-        push_u64(&mut data, *replaced_fibers as u64);
-      }
-      ReloadEvent::Failed { path, error } => {
-        data.push_str("\"path\":");
-        push_json_str(&mut data, path);
-        data.push_str(",\"error\":{\"phase\":");
-        push_json_str(
-          &mut data,
-          match error.phase {
-            ReloadErrorPhase::Compile => "compile",
-            ReloadErrorPhase::SettleRollback => "settle_rollback",
-          },
-        );
-        data.push_str(",\"plugin_name\":");
-        push_json_str(&mut data, &error.plugin_name);
-        data.push_str(",\"path\":");
-        push_json_str(&mut data, &error.path);
-        data.push_str(",\"message\":");
-        push_json_str(&mut data, &error.message);
-        data.push_str(",\"fiber_ids\":[");
-        for (i, fid) in error.fiber_ids.iter().enumerate() {
-          if i > 0 {
-            data.push(',');
-          }
-          push_u64(&mut data, *fid);
-        }
-        data.push_str("]}");
-      }
-      ReloadEvent::Skipped { path, reason } => {
-        data.push_str("\"path\":");
-        push_json_str(&mut data, path);
-        data.push_str(",\"reason\":");
-        push_json_str(&mut data, reason);
-      }
-      ReloadEvent::Custom { event, payload } => {
-        data.push_str("\"event\":");
-        push_json_str(&mut data, event);
-        data.push_str(",\"payload\":");
-        push_json_str(&mut data, payload);
-      }
-      ReloadEvent::CssUpdated { path, href, timestamp_ms } => {
-        data.push_str("\"path\":");
-        push_json_str(&mut data, path);
-        data.push_str(",\"href\":");
-        push_json_str(&mut data, href);
-        data.push_str(",\"timestamp_ms\":");
-        push_u64(&mut data, *timestamp_ms);
-      }
+    #[derive(Serialize)]
+    struct SsePayload<'a> {
+      seq: u64,
+      timestamp_ms: u64,
+      #[serde(rename = "type")]
+      kind: &'static str,
+      event: &'a serde_json::Value,
     }
-    data.push_str("}}");
-    let mut id_buf = String::with_capacity(20);
-    push_u64(&mut id_buf, env.seq);
-    Ok(SseEvent::new().id(id_buf)?.event(env.event.event_type())?.data(data))
-  }
-}
-fn push_json_str(out: &mut String, s: &str) {
-  use std::fmt::Write as _;
-  out.push('"');
-  let mut lit = 0;
-  for (i, &c) in s.as_bytes().iter().enumerate() {
-    let esc = match c {
-      b'"' => "\\\"",
-      b'\\' => "\\\\",
-      0x08 => "\\b",
-      0x0c => "\\f",
-      b'\n' => "\\n",
-      b'\r' => "\\r",
-      b'\t' => "\\t",
-      0..=0x1f => {
-        out.push_str(&s[lit..i]);
-        let _ = write!(out, "\\u{:04x}", c);
-        lit = i + 1;
-        continue;
-      }
-      _ => continue,
+    let event = match serde_json::to_value(&env.event).map_err(|e| ServerError::internal(e.to_string()))? {
+      serde_json::Value::Object(m) => m.into_iter().next().map(|(_, v)| v).unwrap_or(serde_json::Value::Null),
+      other => other,
     };
-    out.push_str(&s[lit..i]);
-    out.push_str(esc);
-    lit = i + 1;
+    let data = serde_json::to_string(&SsePayload { seq: env.seq, timestamp_ms: env.timestamp_ms, kind: env.event.event_type(), event: &event }).map_err(|e| ServerError::internal(e.to_string()))?;
+    Ok(SseEvent::new().id(env.seq.to_string())?.event(env.event.event_type())?.data(data))
   }
-  out.push_str(&s[lit..]);
-  out.push('"');
 }
 impl HmrServerHandle {
   pub fn addr(&self) -> SocketAddr {

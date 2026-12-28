@@ -1245,6 +1245,16 @@ mod rt {
     }
     Ok(())
   }
+  pub(crate) fn validate_wasi_dir_paths<'a>(host: &'a str, guest: &'a str, raw: Option<&str>) -> Result<(&'a str, &'a str), String> {
+    let (host, guest) = (host.trim(), guest.trim());
+    let fmt = |msg: String| raw.map_or_else(|| format!("`--dir` {msg}"), |r| format!("invalid `--dir` `{r}`: {msg}"));
+    for (lbl, val) in [("host", host), ("guest", guest)] {
+      ensure(!val.is_empty(), || fmt(format!("{lbl} path cannot be empty")))?;
+      ensure(!val.contains('\0'), || "`--dir` path cannot contain NUL bytes".to_owned())?;
+      ensure(!val.split(['/', '\\']).any(|s| s == ".."), || fmt(format!("{lbl} path `{val}` cannot contain `..` segments")))?;
+    }
+    Ok((host, guest))
+  }
   pub fn parse_wasi_dir_spec(raw: &str) -> Result<WasmWasiPreopenDir, String> {
     ensure(!raw.trim().is_empty(), || "`--dir` cannot be empty".to_owned())?;
     ensure(!raw.contains('\0'), || "`--dir` cannot contain NUL bytes".to_owned())?;
@@ -1260,11 +1270,7 @@ mod rt {
         }
       }
     };
-    let (host, guest) = (host_raw.trim(), guest_raw.trim());
-    for (lbl, val) in [("host", host), ("guest", guest)] {
-      ensure(!val.is_empty(), || format!("invalid `--dir` `{raw}`: {lbl} path cannot be empty"))?;
-      ensure(!val.split(['/', '\\']).any(|s| s == ".."), || format!("invalid `--dir` `{raw}`: {lbl} path cannot contain `..` segments"))?;
-    }
+    let (host, guest) = validate_wasi_dir_paths(host_raw, guest_raw, Some(raw))?;
     Ok(WasmWasiPreopenDir { host_path: host.to_owned(), guest_path: guest.to_owned(), mode })
   }
   fn apply_worker(cmd: &str, p: &Parsed<'_>, mut c: WorkerConfig) -> Result<WorkerConfig, CliError> {

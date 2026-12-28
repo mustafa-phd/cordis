@@ -377,53 +377,18 @@ fn parse_fs_perms(v: &ConfigValue) -> Result<FsPermissionSet, CoreError> {
     _ => Err(fserr(format!("expected permission string or array, got {}", v.kind()))),
   }
 }
-struct DepthCheck;
-impl<'de> serde::Deserialize<'de> for DepthCheck {
-  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-    struct V;
-    impl<'de> serde::de::Visitor<'de> for V {
-      type Value = DepthCheck;
-      fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("any value")
-      }
-      fn visit_bool<E>(self, _: bool) -> Result<DepthCheck, E> {
-        Ok(DepthCheck)
-      }
-      fn visit_i64<E>(self, _: i64) -> Result<DepthCheck, E> {
-        Ok(DepthCheck)
-      }
-      fn visit_u64<E>(self, _: u64) -> Result<DepthCheck, E> {
-        Ok(DepthCheck)
-      }
-      fn visit_f64<E>(self, _: f64) -> Result<DepthCheck, E> {
-        Ok(DepthCheck)
-      }
-      fn visit_str<E>(self, _: &str) -> Result<DepthCheck, E> {
-        Ok(DepthCheck)
-      }
-      fn visit_unit<E>(self) -> Result<DepthCheck, E> {
-        Ok(DepthCheck)
-      }
-      fn visit_none<E>(self) -> Result<DepthCheck, E> {
-        Ok(DepthCheck)
-      }
-      fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<DepthCheck, D::Error> {
-        <DepthCheck as serde::Deserialize>::deserialize(d)
-      }
-      fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<DepthCheck, A::Error> {
-        while seq.next_element::<DepthCheck>()?.is_some() {}
-        Ok(DepthCheck)
-      }
-      fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<DepthCheck, A::Error> {
-        while map.next_entry::<serde::de::IgnoredAny, DepthCheck>()?.is_some() {}
-        Ok(DepthCheck)
-      }
-    }
-    deserializer.deserialize_any(V)
+fn check_config_depth(v: &ConfigValue, depth: usize) -> Result<(), CoreError> {
+  if depth > crate::MAX_EVAL_DEPTH {
+    return Err(fserr(format!("config nesting depth exceeds maximum of {}", crate::MAX_EVAL_DEPTH)));
+  }
+  match v {
+    ConfigValue::Array(xs) => xs.iter().try_for_each(|x| check_config_depth(x, depth + 1)),
+    ConfigValue::Object(es) => es.iter().try_for_each(|(_, x)| check_config_depth(x, depth + 1)),
+    _ => Ok(()),
   }
 }
 pub fn parse_fs_intercept(spec: &ConfigValue) -> Result<FsIntercept, CoreError> {
-  crate::config::deserialize_config_value::<DepthCheck>(spec, false, false).map_err(|e| fserr(e.to_string()))?;
+  check_config_depth(spec, 0)?;
   let obj = match spec {
     ConfigValue::Null => return Ok(FsIntercept::unrestricted()),
     ConfigValue::String(root) => {

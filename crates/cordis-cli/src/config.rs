@@ -450,37 +450,41 @@ fn bind_prefixed_env_core<'a>(
   }
   applied
 }
-pub fn lookup_config_key_with_paths<'a>(v: &'a ConfigValue, key_path: &str) -> Option<(&'a ConfigValue, String, Vec<PathSegment>)> {
-  let (mut cur, mut sem, mut pos) = (v, String::new(), Vec::new());
-  let push = |p: &mut String, s: &str| _ = ((!p.is_empty()).then(|| p.push('.')), p.push_str(s));
-  for seg in key_path.split('.').filter(|s| !s.is_empty()) {
-    match cur {
-      ConfigValue::Object(es) => {
-        let (val, via_cfg) = lookup_obj_step(cur, es, seg)?;
-        via_cfg.then(|| _ = (push(&mut sem, "config"), pos.push(PathSegment::Key("config".into()))));
-        _ = (push(&mut sem, seg), pos.push(PathSegment::Key(seg.to_owned())), cur = val);
-      }
-      ConfigValue::Array(xs) => {
-        let (idx, item) = find_array_element(xs, seg)?;
-        (!sem.is_empty()).then(|| sem.push('.'));
-        let unique = item.spec_id().is_some_and(|id| xs.iter().enumerate().all(|(i, other)| i == idx || other.spec_id() != Some(id)));
-        _ = (push_array_seg(item, idx, xs.len(), unique, &mut sem), pos.push(PathSegment::Index(idx)), cur = item);
-      }
-      _ => return None,
-    }
-  }
-  Some((cur, sem, pos))
-}
-pub fn lookup_config_key<'a>(v: &'a ConfigValue, key_path: &str) -> Option<&'a ConfigValue> {
+#[inline]
+fn traverse_config_key<'a>(v: &'a ConfigValue, key_path: &str, mut paths: Option<(&mut String, &mut Vec<PathSegment>)>) -> Option<&'a ConfigValue> {
   let mut cur = v;
   for seg in key_path.split('.').filter(|s| !s.is_empty()) {
     cur = match cur {
-      ConfigValue::Object(es) => lookup_obj_step(cur, es, seg)?.0,
-      ConfigValue::Array(xs) => find_array_element(xs, seg)?.1,
+      ConfigValue::Object(es) => {
+        let (val, via_cfg) = lookup_obj_step(cur, es, seg)?;
+        if let Some((sem, pos)) = paths.as_mut() {
+          for s in via_cfg.then_some("config").into_iter().chain(std::iter::once(seg)) {
+            (!sem.is_empty()).then(|| sem.push('.'));
+            _ = (sem.push_str(s), pos.push(PathSegment::Key(s.to_owned())));
+          }
+        }
+        val
+      }
+      ConfigValue::Array(xs) => {
+        let (idx, item) = find_array_element(xs, seg)?;
+        if let Some((sem, pos)) = paths.as_mut() {
+          (!sem.is_empty()).then(|| sem.push('.'));
+          let unique = item.spec_id().is_some_and(|id| xs.iter().enumerate().all(|(i, other)| i == idx || other.spec_id() != Some(id)));
+          _ = (push_array_seg(item, idx, xs.len(), unique, sem), pos.push(PathSegment::Index(idx)));
+        }
+        item
+      }
       _ => return None,
     };
   }
   Some(cur)
+}
+pub fn lookup_config_key_with_paths<'a>(v: &'a ConfigValue, key_path: &str) -> Option<(&'a ConfigValue, String, Vec<PathSegment>)> {
+  let (mut sem, mut pos) = (String::new(), Vec::new());
+  traverse_config_key(v, key_path, Some((&mut sem, &mut pos))).map(|val| (val, sem, pos))
+}
+pub fn lookup_config_key<'a>(v: &'a ConfigValue, key_path: &str) -> Option<&'a ConfigValue> {
+  traverse_config_key(v, key_path, None)
 }
 pub fn resolve_config_sync(cfg_path: &Path, env_res: &CliEnvResult, env_prefix: Option<&str>, cli_overrides: &[(String, String)]) -> Result<ResolvedConfig, String> {
   resolve_config_sync_with_separator(cfg_path, env_res, env_prefix, DEFAULT_ENV_SEPARATOR, cli_overrides)
