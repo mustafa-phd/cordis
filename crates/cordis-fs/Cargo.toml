@@ -9,7 +9,7 @@ repository.workspace = true
 
 [features]
 default = ["local", "memory"]
-local = ["dep:cap-std", "dep:notify", "dep:rustix", "dep:tokio"]
+local = ["cordis-integrity/fs-confinement", "dep:cap-std", "dep:notify", "dep:rustix", "dep:tokio"]
 memory = []
 
 [dependencies]
