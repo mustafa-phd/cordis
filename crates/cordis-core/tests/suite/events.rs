@@ -295,7 +295,7 @@ fn sync_events_ordering_once_scopes_disposal_and_error_isolation() {
   let (root, log) = (RootHandle::new(), log_new::<String>());
   let child = root.with_child_scope();
   let d_child = on_push!(child, Ping, log, |v| format!("child:{v}"), EventOptions::default());
-  let _d_global = on_push!(child, Ping, log, |v| format!("global:{v}"), EventOptions::global());
+  let _d_global = on_push!(root, Ping, log, |v| format!("global:{v}"), EventOptions::global());
   let _d_pre = on_push!(root, Ping, log, |v| format!("pre:{v}"), EventOptions::prepend());
   let _d_once = once_push!(root, Ping, log, |v| format!("once:{v}"), EventOptions::default());
 
@@ -662,12 +662,12 @@ async fn listener_introspection_metadata_scopes_cleanup_and_serde_roundtrip() {
   fn _assert_prelude_exports<S: EventSubscriber>(_: &EventSubscriptions<'_>, _: S) {}
 
   let root = RootHandle::new();
-  let (child, sibling) = (root.with_child_scope(), root.with_child_scope());
+  let (child, _sibling) = (root.with_child_scope(), root.with_child_scope());
   assert!(root.event_names().is_empty() && root.listeners_of::<Ping>().is_empty());
 
   let d_sync_late = root.on::<Ping, _>(|_| Ok(()), opt_pl(20, "late")).unwrap();
   let _d_sync_child = child.on::<Ping, _>(|_| Ok(()), opt_pl(0, "child-only")).unwrap();
-  let _d_sync_global = sibling.once::<Ping, _>(|_| Ok(()), opt_pl(-10, "global-once").with_global(true)).unwrap();
+  let _d_sync_global = root.once::<Ping, _>(|_| Ok(()), opt_pl(-10, "global-once").with_global(true)).unwrap();
   let _d_async = root.on_async_default::<AsyncEv, _, _>(|_| async { Ok(()) }).unwrap();
   let _d_cascade = root.on_cascade_async_default::<CascadeEv, _>(|_, next| next()).unwrap();
   let _d_mut = root.on_mut_default::<MutSyncEv, _>(|_, _| Ok(())).unwrap();
@@ -1384,7 +1384,6 @@ async fn event_bus_32_shards_sorting_drain_and_emit_mut_with_boundaries() {
 #[test]
 fn fast_sync_slice_hot_path_mid_emit_disposal_panic_isolation_and_bail_compat() {
   let (root, log, target_disp) = (Context::new(), log_new::<String>(), Arc::new(Mutex::new(None::<Disposable>)));
-  let child = root.with_child_scope();
   let (l1, td) = (Arc::clone(&log), Arc::clone(&target_disp));
   let _d1 = root
     .on::<Ping, _>(
@@ -1398,7 +1397,7 @@ fn fast_sync_slice_hot_path_mid_emit_disposal_panic_isolation_and_bail_compat() 
       opt_p(-10),
     )
     .unwrap();
-  *target_disp.lock().unwrap() = Some(on_push!(child, Ping, log, |v| format!("disposed-mid-emit:{v}"), opt_p(0).with_global(true)));
+  *target_disp.lock().unwrap() = Some(on_push!(root, Ping, log, |v| format!("disposed-mid-emit:{v}"), opt_p(0).with_global(true)));
   let _d3 = root.on::<Ping, _>(|_| Err(CoreError::custom("fast-sync-err")), opt_p(2)).unwrap();
   let _d4 = root.on::<Ping, _>(|_| panic!("fast-sync-panic"), opt_p(5)).unwrap();
   let _d5 = on_push!(root, Ping, log, |v| format!("after-panic:{v}"), opt_p(10));
@@ -2531,7 +2530,7 @@ async fn lazy_emit_with_filters_by_caller_scope() {
   assert!(try_mut(&child).is_some() && take_builds() == 1);
   d_root_mut.dispose_sync().unwrap();
 
-  let d_global_mut = sibling.on_mut::<MutSyncEv, _>(|_, _| Ok(()), EventOptions::global()).unwrap();
+  let d_global_mut = root.on_mut::<MutSyncEv, _>(|_, _| Ok(()), EventOptions::global()).unwrap();
   assert!(try_mut(&child).is_some() && take_builds() == 1);
   d_global_mut.dispose_sync().unwrap();
 
@@ -2547,7 +2546,7 @@ async fn lazy_emit_with_filters_by_caller_scope() {
   assert_eq!(take_builds(), 3);
   d_wild_sib.dispose_sync().unwrap();
 
-  let d_wild_global = sibling.on_pattern("test/*", |_| Ok(()), EventOptions::global()).unwrap();
+  let d_wild_global = root.on_pattern("test/*", |_| Ok(()), EventOptions::global()).unwrap();
   assert!(try_mut(&child).is_some() && take_builds() == 1);
   d_wild_global.dispose_sync().unwrap();
 
@@ -5717,7 +5716,7 @@ async fn emitter_diagnostic_getters_remaining_calls_scoped_fast_paths_and_reentr
     on_push!(r2, ScSyncN, ln, "root", EventOptions::default()),
     on_push!(ca, ScSyncN, ln, "a", EventOptions::default()),
     on_push!(cb, ScSyncN, ln, "b", EventOptions::default()),
-    on_push!(cb, ScSyncN, ln, "global", EventOptions::global()),
+    on_push!(r2, ScSyncN, ln, "global", EventOptions::global()),
   );
   let (_sm1, _sm2) = (on_mut_push!(ca, ScMut2, "a", EventOptions::default()), on_mut_push!(cb, ScMut2, "b", EventOptions::default()));
   for _ in 0..4 {
@@ -5786,7 +5785,7 @@ async fn emitter_diagnostic_getters_remaining_calls_scoped_fast_paths_and_reentr
     on_async_push!(r2, ScAsyncN, aln, "root", EventOptions::default()),
     on_async_push!(ca, ScAsyncN, aln, "a", EventOptions::default()),
     on_async_push!(cb, ScAsyncN, aln, "b", EventOptions::default()),
-    on_async_push!(cb, ScAsyncN, aln, "global", EventOptions::global()),
+    on_async_push!(r2, ScAsyncN, aln, "global", EventOptions::global()),
   );
   gca.emit_async::<ScAsyncN>(Arc::new(1)).await.unwrap();
   assert_eq!(log_take(&aln), vec!["root", "a", "global"]);
@@ -6753,7 +6752,7 @@ async fn event_subscriptions_explicit_false_and_zero_override_defaults() {
   let o5 = Arc::clone(&order);
   let o6 = Arc::clone(&order);
 
-  let _sub = child
+  let _sub = root
     .subscribe(move |reg: &mut EventSubscriptions<'_>| {
       reg.with_defaults(EventOptions::prepend().with_global(true).with_priority(10));
       // Inherits defaults: priority=10, global=true, prepend=true
@@ -6817,17 +6816,17 @@ async fn event_subscriptions_explicit_false_and_zero_override_defaults() {
   assert_eq!(find("append-10").priority, 10);
   assert!(find("append-10").global);
 
-  // Emit on root: global listeners fire in priority/prepend order; scoped_only is skipped
+  // Emit on root: all root-registered listeners fire in priority/prepend order (scoped_only prepended before inherited_first)
   root.emit::<MergeSync>(&1).unwrap();
-  assert_eq!(log_take(&order), vec!["explicit_prio_0", "inherited_first", "append_at_10"]);
+  assert_eq!(log_take(&order), vec!["explicit_prio_0", "scoped_only", "inherited_first", "append_at_10"]);
 
-  // Emit on child: scoped_only also fires (prepended at priority=10 before inherited_first)
+  // Emit on child: root-scoped and global listeners both fire in priority/prepend order
   child.emit::<MergeSync>(&1).unwrap();
   assert_eq!(log_take(&order), vec!["explicit_prio_0", "scoped_only", "inherited_first", "append_at_10"]);
 
-  // Async emit on root: only async_default_10 fires
+  // Async emit on root: async_scoped_0 (priority 0) runs before async_default_10 (priority 10)
   root.emit_async::<MergeAsync>(Arc::new(1)).await.unwrap();
-  assert_eq!(log_take(&order), vec!["async_default_10"]);
+  assert_eq!(log_take(&order), vec!["async_scoped_0", "async_default_10"]);
 
   // Async emit on child: async_scoped_0 (priority 0) runs before async_default_10 (priority 10)
   child.emit_async::<MergeAsync>(Arc::new(1)).await.unwrap();
@@ -7922,4 +7921,93 @@ fn concurrent_wildcard_cache_clear_and_populate_does_not_pin_stale_hooks() {
   for (i, token) in tokens.iter().enumerate() {
     assert_eq!(Arc::strong_count(token), 1, "stale wildcard hook #{i} remained pinned in resolve_cache");
   }
+}
+
+#[tokio::test]
+async fn wave35a_pre_claim_error_filtering_preserves_budgets_traces_and_fallback() {
+  use cordis_core::{Component, EffectOutput, ErrorEvent, FiberErrorReport, FiberSnapshot};
+  let root = RootHandle::new();
+  let a_ctx_slot = Arc::new(Mutex::new(None::<Context>));
+  let b_ctx_slot = Arc::new(Mutex::new(None::<Context>));
+  let typed_once_hits = Arc::new(AtomicUsize::new(0));
+  let typed_cap2_hits = Arc::new(AtomicUsize::new(0));
+  let wild_once_hits = Arc::new(AtomicUsize::new(0));
+
+  let ac = Arc::clone(&a_ctx_slot);
+  let toh = Arc::clone(&typed_once_hits);
+  let tc2 = Arc::clone(&typed_cap2_hits);
+  let woh = Arc::clone(&wild_once_hits);
+  let fiber_a = root
+    .use_component(
+      Component::new(move |ctx| {
+        *ac.lock().unwrap() = Some(ctx.clone());
+        let toh2 = Arc::clone(&toh);
+        let _d1 = ctx.once_default::<ErrorEvent, _>(move |_| {
+          toh2.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        })?;
+        let tc2_2 = Arc::clone(&tc2);
+        let _d2 = ctx.on::<ErrorEvent, _>(
+          move |_| {
+            tc2_2.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          },
+          EventOptions::default().with_max_calls(2),
+        )?;
+        let woh2 = Arc::clone(&woh);
+        let _d3 = ctx.once_any_default(move |ev| {
+          if ev.name == ErrorEvent::NAME {
+            woh2.fetch_add(1, Ordering::SeqCst);
+          }
+          Ok(())
+        })?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("w35a-budget-a"),
+    )
+    .unwrap();
+  assert_eq!(fiber_a.settle().await, FiberSnapshot::Active);
+
+  let bc = Arc::clone(&b_ctx_slot);
+  let fiber_b = root
+    .use_component(
+      Component::new(move |ctx| {
+        *bc.lock().unwrap() = Some(ctx);
+        Ok(EffectOutput::None)
+      })
+      .with_name("w35a-budget-b"),
+    )
+    .unwrap();
+  assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
+
+  let a_ctx = a_ctx_slot.lock().unwrap().clone().unwrap();
+  let b_ctx = b_ctx_slot.lock().unwrap().clone().unwrap();
+
+  // 1. Non-ancestor errors from root and sibling B must NOT consume A's once/max_calls budgets,
+  //    and traced dispatch must record all 3 of A's listeners as SkipReason::OutOfScope with 0 called.
+  let rep_root = root.emit_traced::<ErrorEvent>(&FiberErrorReport::new(root.context(), CoreError::custom("root-err")));
+  assert!(rep_root.called.is_empty(), "root error must not invoke non-ancestor child A listeners");
+  assert_eq!(rep_root.skipped.len(), 3, "all 3 child A listeners must be recorded as skipped");
+  assert!(rep_root.skipped.iter().all(|s| s.reason == SkipReason::OutOfScope));
+
+  let rep_b = b_ctx.emit_traced::<ErrorEvent>(&FiberErrorReport::new(&b_ctx, CoreError::custom("sibling-b-err")));
+  assert!(rep_b.called.is_empty());
+  assert_eq!(rep_b.skipped.len(), 3);
+  assert!(rep_b.skipped.iter().all(|s| s.reason == SkipReason::OutOfScope));
+
+  // report_error on root and B must also leave budgets completely intact (0 handled -> stderr fallback path)
+  root.report_error(CoreError::custom("root-fallback"));
+  b_ctx.report_error(CoreError::custom("b-fallback"));
+  assert_eq!((typed_once_hits.load(Ordering::SeqCst), typed_cap2_hits.load(Ordering::SeqCst), wild_once_hits.load(Ordering::SeqCst)), (0, 0, 0));
+
+  // 2. Now A emits its own errors: once(1) fires once, wild_once(1) fires once, max_calls(2) fires twice!
+  a_ctx.report_error(CoreError::custom("a-err-1"));
+  assert_eq!((typed_once_hits.load(Ordering::SeqCst), typed_cap2_hits.load(Ordering::SeqCst), wild_once_hits.load(Ordering::SeqCst)), (1, 1, 1));
+  a_ctx.report_error(CoreError::custom("a-err-2"));
+  assert_eq!((typed_once_hits.load(Ordering::SeqCst), typed_cap2_hits.load(Ordering::SeqCst), wild_once_hits.load(Ordering::SeqCst)), (1, 2, 1));
+  a_ctx.report_error(CoreError::custom("a-err-3"));
+  assert_eq!((typed_once_hits.load(Ordering::SeqCst), typed_cap2_hits.load(Ordering::SeqCst), wild_once_hits.load(Ordering::SeqCst)), (1, 2, 1));
+
+  fiber_b.dispose().await.unwrap();
+  fiber_a.dispose().await.unwrap();
 }

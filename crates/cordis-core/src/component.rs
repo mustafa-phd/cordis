@@ -310,7 +310,7 @@ impl Context {
     self.use_component(Component::new(cb).with_inject(deps))
   }
   pub fn try_replace(&self, old: &Component, new_comp: Component) -> Result<Vec<Fiber>, CoreError> {
-    if !self.inner.is_root {
+    if !self.inner.is_root_admin {
       return Err(CoreError::custom("component replacement requires a root context"));
     }
     let comps = &self.inner.root.components;
