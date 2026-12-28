@@ -258,14 +258,13 @@ impl MerkleTileStore for MemoryTileStore {
 #[cfg(not(target_arch = "wasm32"))]
 mod posix {
   use super::*;
-  use crate::{fxhash::fx_mix, posix::PosixRoot};
+  use crate::{fxhash::fx_hash_str, posix::PosixRoot};
   use cap_std::fs::Dir as CapDir;
   use std::collections::HashSet;
   use std::ffi::OsStr;
   use std::io::ErrorKind;
   use std::path::{Path, PathBuf};
 
-  const DATA_TILE_STRIPE_DOMAIN: u64 = (MAX_TILE_LEVEL as u64) + 1;
   fn parse_partial_width(name: &OsStr) -> Option<usize> {
     name.to_str().filter(|s| !s.is_empty() && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))?.parse::<usize>().ok().filter(|&w| w < TILE_WIDTH)
   }
@@ -309,6 +308,9 @@ mod posix {
     }
     pub fn data_tile_path(&self, index: u64, width: usize) -> Result<PathBuf, IntegrityError> {
       Ok(self.root().join(self.data_tile_rel_path(index, width)?))
+    }
+    fn write_lock_rel_path(&self) -> PathBuf {
+      if self.prefix.is_empty() { PathBuf::from(".write.lock") } else { PathBuf::from(format!("{}/.write.lock", self.prefix)) }
     }
     fn read_tile_file(&self, rel: &Path, expected_hashes: usize, truncate_to: usize) -> Result<Option<Vec<Blake3Hash>>, IntegrityError> {
       let expected = expected_hashes * TILE_HASH_LEN;
@@ -428,13 +430,7 @@ mod posix {
       let prepared_data = if let Some((index, entries)) = data_tile {
         let bytes = encode_data_tile(entries)?;
         let (full_rel, target_rel) = (self.data_tile_rel_path(index, TILE_WIDTH)?, self.data_tile_rel_path(index, entries.len())?);
-        let pdir = partial_rel_dir_for(full_rel.clone());
-        let staged = self
-          .validate_write_with(&full_rel, &pdir, &target_rel, entries.len(), |d, rel, leaf, w, full| self.check_data_leaf_prefix(d, rel, leaf, w, entries, full))?
-          .0
-          .map(|t| self.root.stage_temp(&t, &bytes))
-          .transpose()?;
-        Some((index, entries, full_rel, pdir, target_rel, bytes, staged))
+        Some((entries, full_rel.clone(), partial_rel_dir_for(full_rel), target_rel, bytes))
       } else {
         None
       };
@@ -442,28 +438,22 @@ mod posix {
       for tile in coalesced {
         let bytes: Vec<u8> = tile.hashes.iter().flat_map(|h| *h.as_bytes()).collect();
         let (full_rel, target_rel) = (self.tile_rel_path(tile.level, tile.index, TILE_WIDTH)?, self.tile_rel_path(tile.level, tile.index, tile.hashes.len())?);
-        let pdir = partial_rel_dir_for(full_rel.clone());
-        let staged = self
-          .validate_write_with(&full_rel, &pdir, &target_rel, tile.hashes.len(), |d, rel, leaf, w, full| self.check_hash_leaf_prefix(d, rel, leaf, w, &bytes, full))?
-          .0
-          .map(|t| self.root.stage_temp(&t, &bytes))
-          .transpose()?;
-        prepared.push((tile.level, tile.index, tile.hashes.len(), full_rel, pdir, target_rel, bytes, staged));
+        prepared.push((tile.hashes.len(), full_rel.clone(), partial_rel_dir_for(full_rel), target_rel, bytes));
       }
-      let _guards = self.root.lock_stripes(prepared_data.iter().map(|&(idx, ..)| fx_mix(DATA_TILE_STRIPE_DOMAIN, idx)).chain(prepared.iter().map(|&(l, idx, ..)| fx_mix(u64::from(l), idx))));
+      let (_guard, _file_lock) = (self.root.lock_stripe(fx_hash_str(&self.prefix)), self.root.lock_exclusive(&self.write_lock_rel_path())?);
       let cap = prepared.len() + usize::from(prepared_data.is_some());
       let (mut to_publish, mut prunes) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
-      if let Some((_, entries, full_rel, pdir, target_rel, bytes, staged)) = prepared_data {
+      if let Some((entries, full_rel, pdir, target_rel, bytes)) = prepared_data {
         let (target, prune_w) = self.validate_write_with(&full_rel, &pdir, &target_rel, entries.len(), |d, rel, leaf, w, full| self.check_data_leaf_prefix(d, rel, leaf, w, entries, full))?;
         if let Some(t) = target {
-          to_publish.push((staged.map_or_else(|| self.root.stage_temp(&t, &bytes), Ok)?, t));
+          to_publish.push((self.root.stage_temp(&t, &bytes)?, t));
         }
         prunes.push((pdir, prune_w));
       }
-      for (_, _, width, full_rel, pdir, target_rel, bytes, staged) in prepared {
+      for (width, full_rel, pdir, target_rel, bytes) in prepared {
         let (target, prune_w) = self.validate_write_with(&full_rel, &pdir, &target_rel, width, |d, rel, leaf, w, full| self.check_hash_leaf_prefix(d, rel, leaf, w, &bytes, full))?;
         if let Some(t) = target {
-          to_publish.push((staged.map_or_else(|| self.root.stage_temp(&t, &bytes), Ok)?, t));
+          to_publish.push((self.root.stage_temp(&t, &bytes)?, t));
         }
         prunes.push((pdir, prune_w));
       }
