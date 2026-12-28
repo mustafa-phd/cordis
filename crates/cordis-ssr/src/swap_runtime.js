@@ -75,16 +75,17 @@ window.$cordisRC = (() => {
     t?.remove()
   }
   gC()?.remove()
-  return (i) => {
-    const h = byId('cordis-head-' + i)
+  return (i, p = '') => {
+    const x = p + i,
+      h = byId('cordis-head-' + x)
     h && mh(h)
-    ma('cordis-ha-' + i, gD())
-    ma('cordis-ba-' + i, gB())
-    const t = byId('cordis-c-' + i),
-      s = byId('cordis-s-' + i)
+    ma('cordis-ha-' + x, gD())
+    ma('cordis-ba-' + x, gB())
+    const t = byId('cordis-c-' + x),
+      s = byId('cordis-s-' + x)
     if (t && s) {
       const tc = t.content,
-        end = '/cordis-s-' + i,
+        end = '/cordis-s-' + x,
         a = gA()
       let f = 0,
         n = s.nextSibling,

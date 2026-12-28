@@ -651,7 +651,12 @@ fn match_foreign_attrs(pending: TagPending, attrs: &str) -> bool {
   }
 }
 fn scan_html_data<T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize, usize) -> Option<T>) -> Option<T> {
-  let (b, mut i, mut ns, mut tmpl_ns) = (src.as_bytes(), 0usize, NsStack::default(), Vec::<(u8, usize)>::new());
+  let (b, mut i, mut ns, mut tmpl_ns, mut foreign_tmpl) = (src.as_bytes(), 0usize, NsStack::default(), Vec::<(u8, usize)>::new(), Vec::<(u8, usize)>::new());
+  let prune_foreign_tmpl = |ft: &mut Vec<(u8, usize)>, ns: &NsStack| {
+    while ft.last().is_some_and(|&(l, o)| (l, o) > (ns.len, ns.overflow)) {
+      ft.pop();
+    }
+  };
   while let Some(rel) = memchr(b'<', &b[i..]) {
     let pos = i + rel;
     let is_open = match b.get(pos + 1).copied() {
@@ -681,11 +686,15 @@ fn scan_html_data<T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize,
       };
       let pending = ns.hit(false, tag.as_bytes());
       if tag.eq_ignore_ascii_case("template") {
-        if let Some((len, ov)) = tmpl_ns.pop() {
+        if ns.in_foreign() && foreign_tmpl.last().is_some_and(|&(l, o)| (l, o) <= (ns.len, ns.overflow)) {
+          foreign_tmpl.pop();
+        } else if let Some((len, ov)) = tmpl_ns.pop() {
           (ns.len, ns.overflow) = (ns.len.min(len), ns.overflow.min(ov));
+          prune_foreign_tmpl(&mut foreign_tmpl, &ns);
         }
       } else if pending != TagPending::None {
         ns.apply_ns_pending(pending, false, false);
+        prune_foreign_tmpl(&mut foreign_tmpl, &ns);
       } else if !ns.in_foreign()
         && tmpl_ns.is_empty()
         && let Some(hit) = on_tag(false, tag, pos, attr_start, after - 1)
@@ -701,7 +710,11 @@ fn scan_html_data<T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize,
       let pending = ns.hit(true, tag.as_bytes());
       let attr_hit = match_foreign_attrs(pending, attrs);
       ns.apply_ns_pending(pending, sc, attr_hit);
+      prune_foreign_tmpl(&mut foreign_tmpl, &ns);
       if pending != TagPending::BreakoutForeign && !(pending == TagPending::ForeignFont && attr_hit) {
+        if !sc && ns.in_foreign() && tag.eq_ignore_ascii_case("template") {
+          foreign_tmpl.push((ns.len, ns.overflow));
+        }
         i = after;
         continue;
       }
@@ -842,33 +855,14 @@ pub fn scan_html_attr_with<'a>(src: &'a str, start: usize, end: usize, mut on_br
 const SCAN_BUF_CAP: usize = 16;
 const SCAN_LOOKAHEAD: usize = SCAN_BUF_CAP + 1;
 #[derive(Default, Clone, Copy)]
-enum AttrEntityState {
-  #[default]
-  None,
-  Start,
-  Hash,
-  Dec {
-    val: u32,
-    overflow: bool,
-  },
-  Hex {
-    val: u32,
-    overflow: bool,
-    has_digit: bool,
-  },
-  Named {
-    buf: [u8; 7],
-    len: u8,
-  },
-}
-#[derive(Default, Clone, Copy)]
 struct TagAttrTrack {
   buf: [u8; 24],
   len: u8,
   capture_val: bool,
   encoding_seen: bool,
   matched: bool,
-  ent: AttrEntityState,
+  ent_buf: [u8; 16],
+  ent_len: u8,
 }
 impl TagAttrTrack {
   fn push_raw_byte(&mut self, c: u8, cap: usize) {
@@ -879,143 +873,60 @@ impl TagAttrTrack {
       self.len = u8::MAX;
     }
   }
+  fn push_raw_bytes(&mut self, bytes: &[u8]) {
+    for &b in bytes {
+      self.push_raw_byte(b, 24);
+    }
+  }
   fn push_name_byte(&mut self, c: u8) {
     self.push_raw_byte(c, 10);
   }
-  fn push_num_entity(&mut self, val: u32, overflow: bool) {
-    self.push_raw_byte(if !overflow && (1..=0x7F).contains(&val) { val as u8 } else { 0xFF }, 24);
-  }
   fn push_val_byte(&mut self, c: u8) {
-    loop {
-      match self.ent {
-        AttrEntityState::None => {
-          if c == b'&' {
-            self.ent = AttrEntityState::Start;
-          } else {
-            self.push_raw_byte(c, 24);
-          }
-          return;
-        }
-        AttrEntityState::Start => {
-          if c == b'#' {
-            self.ent = AttrEntityState::Hash;
-            return;
-          }
-          if c.is_ascii_alphabetic() {
-            let mut buf = [0u8; 7];
-            buf[0] = c;
-            self.ent = AttrEntityState::Named { buf, len: 1 };
-            return;
-          }
-          self.push_raw_byte(b'&', 24);
-          self.ent = AttrEntityState::None;
-        }
-        AttrEntityState::Hash => {
-          if matches!(c, b'x' | b'X') {
-            self.ent = AttrEntityState::Hex { val: 0, overflow: false, has_digit: false };
-            return;
-          }
-          if c.is_ascii_digit() {
-            self.ent = AttrEntityState::Dec { val: u32::from(c - b'0'), overflow: false };
-            return;
-          }
-          self.push_raw_byte(b'&', 24);
-          self.push_raw_byte(b'#', 24);
-          self.ent = AttrEntityState::None;
-        }
-        AttrEntityState::Dec { mut val, mut overflow } => {
-          if c.is_ascii_digit() {
-            if val > 0x0010_FFFF {
-              overflow = true;
-            } else {
-              val = val * 10 + u32::from(c - b'0');
-            }
-            self.ent = AttrEntityState::Dec { val, overflow };
-            return;
-          }
-          self.ent = AttrEntityState::None;
-          self.push_num_entity(val, overflow);
-          if c == b';' {
-            return;
-          }
-        }
-        AttrEntityState::Hex { mut val, mut overflow, has_digit } => {
-          let digit = if c.wrapping_sub(b'0') < 10 {
-            Some(c - b'0')
-          } else if (c | 0x20).wrapping_sub(b'a') < 6 {
-            Some((c | 0x20) - b'a' + 10)
-          } else {
-            None
-          };
-          if let Some(d) = digit {
-            if val > 0x0010_FFFF {
-              overflow = true;
-            } else {
-              val = (val << 4) | u32::from(d);
-            }
-            self.ent = AttrEntityState::Hex { val, overflow, has_digit: true };
-            return;
-          }
-          self.ent = AttrEntityState::None;
-          if has_digit {
-            self.push_num_entity(val, overflow);
-            if c == b';' {
-              return;
-            }
-          } else {
-            self.push_raw_byte(b'&', 24);
-            self.push_raw_byte(b'#', 24);
-            self.push_raw_byte(b'x', 24);
-          }
-        }
-        AttrEntityState::Named { mut buf, len } => {
-          if c == b';' {
-            self.ent = AttrEntityState::None;
-            if let Some(decoded) = decode_named_entity(&buf[..len as usize]) {
-              self.push_raw_byte(decoded, 24);
-            } else {
-              self.push_raw_byte(b'&', 24);
-              for &b in &buf[..len as usize] {
-                self.push_raw_byte(b, 24);
-              }
-              self.push_raw_byte(b';', 24);
-            }
-            return;
-          }
-          if c.is_ascii_alphanumeric() && (len as usize) < buf.len() {
-            buf[len as usize] = c;
-            self.ent = AttrEntityState::Named { buf, len: len + 1 };
-            return;
-          }
-          self.ent = AttrEntityState::None;
-          self.push_raw_byte(b'&', 24);
-          for &b in &buf[..len as usize] {
-            self.push_raw_byte(b, 24);
-          }
-        }
+    if self.ent_len == 0 {
+      if c == b'&' {
+        self.ent_buf[0] = b'&';
+        self.ent_len = 1;
+      } else {
+        self.push_raw_byte(c, 24);
       }
+      return;
+    }
+    if c == b'&' {
+      self.flush_entity();
+      self.ent_buf[0] = b'&';
+      self.ent_len = 1;
+      return;
+    }
+    let len = self.ent_len as usize;
+    if len >= 2 && self.ent_buf[1] == b'#' && c == b'0' {
+      let digits_start = 2 + usize::from(matches!(self.ent_buf.get(2), Some(b'x' | b'X')));
+      if len > digits_start && self.ent_buf[digits_start..len].iter().all(|&b| b == b'0') {
+        return;
+      }
+    }
+    if len < self.ent_buf.len() {
+      self.ent_buf[len] = c;
+      self.ent_len += 1;
+      if c == b';' || (!c.is_ascii_alphanumeric() && !(len == 1 && c == b'#')) {
+        self.flush_entity();
+      }
+    } else {
+      self.flush_entity();
+      self.push_raw_byte(c, 24);
     }
   }
   fn flush_entity(&mut self) {
-    match std::mem::take(&mut self.ent) {
-      AttrEntityState::None => {}
-      AttrEntityState::Start => self.push_raw_byte(b'&', 24),
-      AttrEntityState::Hash => {
-        self.push_raw_byte(b'&', 24);
-        self.push_raw_byte(b'#', 24);
+    let n = std::mem::take(&mut self.ent_len) as usize;
+    if n == 0 {
+      return;
+    }
+    let tmp = self.ent_buf;
+    if let Ok(s) = std::str::from_utf8(&tmp[..n]) {
+      for c in decode_entities(s).chars() {
+        self.push_raw_byte(if c.is_ascii() { c as u8 } else { 0xFF }, 24);
       }
-      AttrEntityState::Dec { val, overflow } | AttrEntityState::Hex { val, overflow, has_digit: true } => self.push_num_entity(val, overflow),
-      AttrEntityState::Hex { has_digit: false, .. } => {
-        self.push_raw_byte(b'&', 24);
-        self.push_raw_byte(b'#', 24);
-        self.push_raw_byte(b'x', 24);
-      }
-      AttrEntityState::Named { buf, len } => {
-        self.push_raw_byte(b'&', 24);
-        for &b in &buf[..len as usize] {
-          self.push_raw_byte(b, 24);
-        }
-      }
+    } else {
+      self.push_raw_bytes(&tmp[..n]);
     }
   }
   fn finish(&mut self, pending: TagPending) {

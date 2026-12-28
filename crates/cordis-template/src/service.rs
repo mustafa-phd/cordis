@@ -201,9 +201,34 @@ pub struct TemplateResponse {
   pub link_headers: Vec<String>,
 }
 #[cfg(not(target_arch = "wasm32"))]
-type PermitPool = Arc<tokio::sync::Semaphore>;
+struct PermitPool(Arc<tokio::sync::Semaphore>);
 #[cfg(target_arch = "wasm32")]
-type PermitPool = ();
+struct PermitPool;
+impl PermitPool {
+  fn new(max: usize) -> Self {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      Self(Arc::new(tokio::sync::Semaphore::new(max)))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      let _ = max;
+      Self
+    }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn try_acquire(&self) -> Result<tokio::sync::SemaphorePermit<'_>, TemplateError> {
+    self.0.try_acquire().map_err(|_| TemplateError::Overloaded)
+  }
+  #[cfg(target_arch = "wasm32")]
+  fn try_acquire(&self) -> Result<(), TemplateError> {
+    Ok(())
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn try_acquire_owned(&self) -> Result<tokio::sync::OwnedSemaphorePermit, TemplateError> {
+    Arc::clone(&self.0).try_acquire_owned().map_err(|_| TemplateError::Overloaded)
+  }
+}
 pub struct TemplateService {
   resolved: Arc<ResolvedCache>,
   render_permits: PermitPool,
@@ -231,10 +256,7 @@ impl TemplateService {
     let (cache, resolved) = TemplateCache::configured(cfg.max_artifacts, cfg.max_scoped_per_shard, compiler);
     let (hosts, async_slots, has_async_slots) = (ArcSwap::from_pointee(HostRegistry::new()), ArcSwap::from_pointee(HashMap::new()), AtomicBool::new(false));
     let (cache, render_head, slot_resolver) = (Arc::new(RwLock::new(cache)), ArcSwapOption::empty(), ArcSwapOption::empty());
-    #[cfg(not(target_arch = "wasm32"))]
-    let render_permits = Arc::new(tokio::sync::Semaphore::new(cfg.max_concurrent_renders));
-    #[cfg(target_arch = "wasm32")]
-    let render_permits = ();
+    let render_permits = PermitPool::new(cfg.max_concurrent_renders);
     Self { cache, resolved, hosts, async_slots, has_async_slots, render_head, slot_resolver, compiler, cfg, render_permits }
   }
   pub fn bind_context(&self, ctx: &CordisContext) {
@@ -248,12 +270,12 @@ impl TemplateService {
     self.has_async_slots.load(AtomicOrdering::Acquire)
   }
   #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn bound_render_head(&self) -> Option<Scoped<RenderHead>> {
-    self.render_head.load_full().map(|h| (*h).clone())
+  pub(crate) fn resolve_render_head(&self, ctx: Option<&CordisContext>) -> Option<Scoped<RenderHead>> {
+    ctx.and_then(|c| c.get_named::<RenderHead>("std:ssr")).or_else(|| self.render_head.load_full().map(|h| (*h).clone()))
   }
   #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn bound_slot_resolver(&self) -> Option<TemplateSlotResolverService> {
-    self.slot_resolver.load_full().map(|r| (*r).clone())
+  pub(crate) fn resolve_slot_resolver(&self, ctx: Option<&CordisContext>) -> Option<TemplateSlotResolverService> {
+    ctx.and_then(|c| c.get_named::<TemplateSlotResolverService>(SERVICE_TEMPLATE_SLOT_RESOLVER)).map(|s| (*s).clone()).or_else(|| self.slot_resolver.load_full().map(|r| (*r).clone()))
   }
   pub fn auto_detect_bots(&self) -> bool {
     self.cfg.auto_detect_bots
@@ -272,14 +294,14 @@ impl TemplateService {
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn try_acquire_render_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, TemplateError> {
-    Arc::clone(&self.render_permits).try_acquire_owned().map_err(|_| TemplateError::Overloaded)
+    self.render_permits.try_acquire_owned()
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub async fn acquire_render_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, TemplateError> {
     if self.cfg.render_permit_timeout.is_zero() {
       self.try_acquire_render_permit()
     } else {
-      tokio::time::timeout(self.cfg.render_permit_timeout, Arc::clone(&self.render_permits).acquire_owned()).await.ok().and_then(Result::ok).ok_or(TemplateError::Overloaded)
+      tokio::time::timeout(self.cfg.render_permit_timeout, Arc::clone(&self.render_permits.0).acquire_owned()).await.ok().and_then(Result::ok).ok_or(TemplateError::Overloaded)
     }
   }
   pub fn cache(&self) -> Arc<RwLock<TemplateCache>> {
@@ -291,10 +313,19 @@ impl TemplateService {
   pub fn register_template(&self, path: impl AsRef<Path>, source: &str) -> Result<CacheUpdateOutcome, TemplateError> {
     TemplateCache::update_locked(&self.cache, &self.compiler, path.as_ref(), source)
   }
-  fn rcu_insert<V: Clone>(map: &ArcSwap<HashMap<String, V>>, name: String, val: V) {
+  fn rcu_update<V: Clone>(map: &ArcSwap<HashMap<String, V>>, f: impl Fn(&mut HashMap<String, V>) -> bool) -> bool {
+    let changed = AtomicBool::new(false);
     map.rcu(|cur| {
       let mut next = (**cur).clone();
-      (next.insert(name.clone(), val.clone()), next).1
+      changed.store(f(&mut next), AtomicOrdering::Relaxed);
+      next
+    });
+    changed.load(AtomicOrdering::Relaxed)
+  }
+  fn rcu_insert<V: Clone>(map: &ArcSwap<HashMap<String, V>>, name: String, val: V) {
+    Self::rcu_update(map, |next| {
+      next.insert(name.clone(), val.clone());
+      true
     });
   }
   pub fn register_host_fn<F: Fn(&[TemplateValue]) -> Result<TemplateValue, String> + Send + Sync + 'static>(&self, name: impl Into<String>, f: F) {
@@ -308,32 +339,19 @@ impl TemplateService {
   }
   pub fn try_register_postcard_host_fn<F: Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static>(&self, name: impl Into<String>, max_payload_bytes: usize, f: F) -> Result<(), String> {
     let (name, entry) = (name.into(), HostEntry::Postcard { func: Arc::new(f), max_payload_bytes: max_payload_bytes.clamp(1, cordis_integrity::codec::DEFAULT_MAX_POSTCARD_BYTES) });
-    let inserted = AtomicBool::new(false);
-    self.hosts.rcu(|cur| {
-      if cur.contains_key(&name) {
-        inserted.store(false, AtomicOrdering::Relaxed);
-        (**cur).clone()
-      } else {
-        inserted.store(true, AtomicOrdering::Relaxed);
-        let mut next = (**cur).clone();
-        (next.insert(name.clone(), entry.clone()), next).1
+    if Self::rcu_update(&self.hosts, |next| {
+      !next.contains_key(&name) && {
+        next.insert(name.clone(), entry.clone());
+        true
       }
-    });
-    if inserted.load(AtomicOrdering::Relaxed) { Ok(()) } else { Err(format!("template helper `{name}` is already registered")) }
+    }) {
+      Ok(())
+    } else {
+      Err(format!("template helper `{name}` is already registered"))
+    }
   }
   pub fn unregister_host_fn(&self, name: &str) -> bool {
-    let removed = AtomicBool::new(false);
-    self.hosts.rcu(|cur| {
-      if cur.contains_key(name) {
-        removed.store(true, AtomicOrdering::Relaxed);
-        let mut next = (**cur).clone();
-        (next.remove(name), next).1
-      } else {
-        removed.store(false, AtomicOrdering::Relaxed);
-        (**cur).clone()
-      }
-    });
-    removed.load(AtomicOrdering::Relaxed)
+    Self::rcu_update(&self.hosts, |next| next.remove(name).is_some())
   }
   pub fn register_async_slot<F, Fut>(&self, name: impl Into<String>, producer: F)
   where
@@ -364,16 +382,13 @@ impl TemplateService {
     &self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>, cancel: Option<&Arc<AtomicBool>>, acquire_permit: bool,
   ) -> Result<TemplateResponse, TemplateError> {
     check_not_cancelled(cancel)?;
-    #[cfg(not(target_arch = "wasm32"))]
-    let _permit = acquire_permit.then(|| self.render_permits.try_acquire().map_err(|_| TemplateError::Overloaded)).transpose()?;
-    #[cfg(target_arch = "wasm32")]
-    let _ = (acquire_permit, self.render_permits);
+    let _permit = acquire_permit.then(|| self.render_permits.try_acquire()).transpose()?;
     TemplateCache::with_resolved_entry(&self.cache, &self.resolved, path, namespace, |entry| {
       let mut html = self.eval_entry_with_limits(entry, props, self.cfg.limits, cancel)?;
       let (nonce, link_headers) = if self.cfg.render_options.has_bootstrap() {
         let opts = self.request_opts()?;
         html = render_raw_via_ssr_sync(html, &opts)?;
-        (opts.nonce, opts.response.headers().into_iter().filter_map(|(k, v)| k.eq_ignore_ascii_case("link").then_some(v)).collect())
+        (opts.nonce, opts.response.header_values("link"))
       } else {
         (None, Vec::new())
       };
@@ -420,11 +435,12 @@ impl TemplateService {
   pub async fn render_scoped_with_permit_and_cancel(
     scope: &Scoped<Self>, ctx: Option<&CordisContext>, input: TemplateRequest, permit: tokio::sync::OwnedSemaphorePermit, cancel: Arc<AtomicBool>,
   ) -> Result<TemplateResponse, TemplateError> {
-    use crate::{eval::eval_root, render::resolve_async_segments};
-    use cordis_ssr::{Html, PageInfo, fragment, raw, render_to_string_with_options};
+    use crate::{
+      eval::eval_root,
+      render::{finish_html_with_head, resolve_async_segments_body},
+    };
     let (path, ns) = resolve_scoped_entry(scope, &input.path)?;
-    let head = ctx.and_then(|c| c.get_named::<RenderHead>("std:ssr")).or_else(|| scope.bound_render_head());
-    let resolver = ctx.and_then(|c| c.get_named::<TemplateSlotResolverService>(SERVICE_TEMPLATE_SLOT_RESOLVER)).map(|s| (*s).clone()).or_else(|| scope.bound_slot_resolver());
+    let (head, resolver) = (scope.resolve_render_head(ctx), scope.resolve_slot_resolver(ctx));
     let slots_active = scope.has_async_slots() || resolver.as_ref().is_some_and(TemplateSlotResolverService::has_providers);
     let head_active = head.as_deref().is_some_and(RenderHead::has_active_hooks);
     if !slots_active && !head_active {
@@ -432,32 +448,22 @@ impl TemplateService {
       return tokio::task::spawn_blocking(move || Self::call_with_permit_and_cancel(&svc, input, permit, cancel_cl)).await.map_err(|_| TemplateError::Render("template render task failed".into()))?;
     }
     let opts = scope.request_opts()?;
-    let page_title = head_active.then(|| input.props.get("title").and_then(|v| if let TemplateValue::String(s) = v { Some(s.clone()) } else { None }).unwrap_or_default());
+    let page_title = extract_page_title(&input.props, head_active);
     let (svc, props, render_opts, active_resolver, cancel_bg) = (scope.clone(), input.props, opts.clone(), slots_active.then_some(resolver).flatten(), Arc::clone(&cancel));
     let (digest, seg_buf, rc) = tokio::task::spawn_blocking(move || {
       let (tpl, mut rc) = svc.resolve_with_context(&path, ns.as_deref(), render_opts)?;
       rc.set_slot_resolver(active_resolver);
       rc.set_cancel_flag(Some(cancel_bg));
-      Ok::<_, TemplateError>((tpl.hash, eval_root(&tpl, &props, &rc.eval_ctx(), true)?, rc))
+      Ok::<_, TemplateError>((tpl.hash, eval_root(&tpl, &props, &rc.eval_ctx(), slots_active)?, rc))
     })
     .await
     .map_err(|_| TemplateError::Render("template render task failed".into()))??;
-    let head_fut = async {
-      let Some((h_svc, title)) = head.as_ref().zip(page_title) else { return Ok::<_, TemplateError>(Vec::new()) };
-      let page = PageInfo::new(input.path.clone(), title).with_response_meta(opts.response.clone());
-      h_svc.collect_async_with_options(&page, &opts).await.map_err(|e| TemplateError::Render(e.to_string()))
-    };
-    let (mut html, nodes) = futures_util::future::try_join(resolve_async_segments(seg_buf, &rc), head_fut).await?;
-    let mut final_opts = rc.options;
-    if !nodes.is_empty() {
-      let (scripts, modules, content) =
-        (std::mem::take(&mut final_opts.bootstrap_scripts), std::mem::take(&mut final_opts.bootstrap_modules), std::mem::take(&mut final_opts.bootstrap_script_content));
-      let rendered = render_to_string_with_options(fragment([Html::Head(nodes), raw(html)]), &final_opts).await.map_err(|e| TemplateError::Render(e.to_string()));
-      (final_opts.bootstrap_scripts, final_opts.bootstrap_modules, final_opts.bootstrap_script_content) = (scripts, modules, content);
-      html = rendered?;
-    }
+    let head_fut = collect_head_nodes(&input.path, head.as_ref(), page_title, &opts);
+    let (body_html, nodes) = futures_util::future::try_join(resolve_async_segments_body(seg_buf, &rc), head_fut).await?;
+    let final_opts = rc.options;
+    let html = finish_html_with_head(body_html, nodes, &final_opts).await?;
     drop(permit);
-    let link_headers = final_opts.response.headers().into_iter().filter_map(|(k, v)| k.eq_ignore_ascii_case("link").then_some(v)).collect();
+    let link_headers = final_opts.response.header_values("link");
     Ok(TemplateResponse { digest, html, nonce: final_opts.nonce, link_headers })
   }
   pub fn render_stream(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateStream, TemplateError> {
@@ -507,6 +513,16 @@ impl Service for TemplateService {
   fn merge_intercept(&self, values: &[Self::Metadata]) -> Self::Metadata {
     values.iter().fold(TemplateInterceptMeta::default(), |acc, layer| acc.intersect(layer))
   }
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn extract_page_title(props: &HashMap<String, TemplateValue>, head_active: bool) -> Option<String> {
+  head_active.then(|| props.get("title").and_then(|v| if let TemplateValue::String(s) = v { Some(s.clone()) } else { None }).unwrap_or_default())
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn collect_head_nodes(path: &str, head: Option<&Scoped<RenderHead>>, page_title: Option<String>, opts: &RenderOptions) -> Result<Vec<cordis_ssr::Html>, TemplateError> {
+  let Some((h_svc, title)) = head.zip(page_title) else { return Ok(Vec::new()) };
+  let page = cordis_ssr::PageInfo::new(path.to_owned(), title).with_response_meta(opts.response.clone());
+  h_svc.collect_async_with_options(&page, opts).await.map_err(crate::render::map_ssr_err)
 }
 pub(crate) fn resolve_scoped_entry(scope: &Scoped<TemplateService>, raw_path: &str) -> Result<(PathBuf, Option<PathBuf>), TemplateError> {
   let Some(ref ns) = scope.resolve_intercept().namespace else { return Ok((normalize_path(Path::new(raw_path)), None)) };

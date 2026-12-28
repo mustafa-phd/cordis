@@ -390,37 +390,34 @@ impl ExecProgram {
     (&self.expr_instrs[r.0 as usize..r.1 as usize], f, d, s)
   }
   pub fn fill_call_maps(&self, comp: &ComponentExec, callee: &Self, pbuf: &mut [u8], sbuf: &mut [u8]) -> (u8, u8) {
-    let plen = if !comp.has_dup_props && !comp.has_props_key && comp.props.len() > 1 && comp.props.len() < u8::MAX as usize && !callee.prop_names.is_empty() && callee.prop_names.len() <= pbuf.len() {
-      if comp.props.len() > 8 {
-        let map: HashMap<&str, u8> = comp.props.iter().enumerate().map(|(i, &(k, _))| (self.pool_str(k), i as u8)).collect();
-        for (d, &n) in pbuf.iter_mut().zip(&callee.prop_names) {
-          if let Some(&i) = map.get(callee.pool_str(n)) {
+    fn fill_map<'a, S, T>(src: &'a [S], dst: &'a [T], out: &mut [u8], src_key: impl Fn(&'a S) -> &'a str, dst_key: impl Fn(&'a T) -> &'a str) -> u8 {
+      if src.len() > 8 {
+        let map: HashMap<&str, u8> = src.iter().enumerate().map(|(i, s)| (src_key(s), i as u8)).collect();
+        for (d, t) in out.iter_mut().zip(dst) {
+          if let Some(&i) = map.get(dst_key(t)) {
             *d = i;
           }
         }
       } else {
-        pbuf.iter_mut().zip(&callee.prop_names).for_each(|(d, &n)| comp.props.iter().position(|&(k, _)| k.1 == n.1 && self.pool_str(k) == callee.pool_str(n)).into_iter().for_each(|i| *d = i as u8));
+        for (d, t) in out.iter_mut().zip(dst) {
+          let k = dst_key(t);
+          if let Some(i) = src.iter().position(|s| {
+            let sk = src_key(s);
+            sk.len() == k.len() && sk == k
+          }) {
+            *d = i as u8;
+          }
+        }
       }
-      callee.prop_names.len() as u8
+      dst.len() as u8
+    }
+    let plen = if !comp.has_dup_props && !comp.has_props_key && comp.props.len() > 1 && comp.props.len() < u8::MAX as usize && !callee.prop_names.is_empty() && callee.prop_names.len() <= pbuf.len() {
+      fill_map(&comp.props, &callee.prop_names, pbuf, |&(k, _)| self.pool_str(k), |&n| callee.pool_str(n))
     } else {
       0
     };
     let slen = if !comp.slots.is_empty() && comp.slots.len() < u8::MAX as usize && !callee.slots.is_empty() && callee.slots.len() <= sbuf.len() {
-      if comp.slots.len() > 8 {
-        let map: HashMap<&str, u8> = comp.slots.iter().enumerate().map(|(i, cs)| (self.pool_str(cs.0), i as u8)).collect();
-        for (d, &(name, _)) in sbuf.iter_mut().zip(&callee.slots) {
-          let key = name.map_or(DEFAULT_SLOT, |n| callee.pool_str(n));
-          if let Some(&i) = map.get(key) {
-            *d = i;
-          }
-        }
-      } else {
-        sbuf.iter_mut().zip(&callee.slots).for_each(|(d, &(name, _))| {
-          let key = name.map_or(DEFAULT_SLOT, |n| callee.pool_str(n));
-          comp.slots.iter().position(|cs| cs.0.1 as usize == key.len() && self.pool_str(cs.0) == key).into_iter().for_each(|i| *d = i as u8);
-        });
-      }
-      callee.slots.len() as u8
+      fill_map(&comp.slots, &callee.slots, sbuf, |cs| self.pool_str(cs.0), |&(n, _)| n.map_or(DEFAULT_SLOT, |s| callee.pool_str(s)))
     } else {
       0
     };
@@ -445,21 +442,19 @@ impl ExecProgram {
     Ok(prog)
   }
   fn intern_prop(&mut self, name: &str, prop_idx: &mut Option<HashMap<String, u32>>) -> Result<u32, TemplateError> {
-    if let Some(map) = prop_idx.as_mut() {
-      if let Some(&idx) = map.get(name) {
-        return Ok(idx);
-      }
-      let entry = self.push_pool(name)?;
-      let idx = push_table(&mut self.prop_names, entry, "prop name")?;
-      map.insert(name.to_owned(), idx);
+    if let Some(&idx) = prop_idx.as_ref().and_then(|m| m.get(name)) {
       return Ok(idx);
     }
-    if let Some(idx) = self.prop_names.iter().position(|&s| s.1 as usize == name.len() && self.pool_str(s) == name) {
+    if prop_idx.is_none()
+      && let Some(idx) = self.prop_names.iter().position(|&s| s.1 as usize == name.len() && self.pool_str(s) == name)
+    {
       return Ok(idx as u32);
     }
     let entry = self.push_pool(name)?;
     let idx = push_table(&mut self.prop_names, entry, "prop name")?;
-    if self.prop_names.len() > 8 {
+    if let Some(map) = prop_idx.as_mut() {
+      map.insert(name.to_owned(), idx);
+    } else if self.prop_names.len() > 8 {
       *prop_idx = Some(self.prop_names.iter().enumerate().map(|(i, &s)| (self.pool_str(s).to_owned(), i as u32)).collect());
     }
     Ok(idx)
@@ -766,13 +761,7 @@ impl ExecProgram {
             .enumerate()
             .map(|(i, (k, arg))| {
               has_props_key |= k == "props";
-              if let Some(set) = seen_props.as_mut() {
-                if !set.insert(k.as_str()) {
-                  has_dup_props = true;
-                }
-              } else {
-                has_dup_props |= props[..i].iter().any(|(prev, _)| prev == k);
-              }
+              has_dup_props |= seen_props.as_mut().map_or_else(|| props[..i].iter().any(|(prev, _)| prev == k), |set| !set.insert(k.as_str()));
               let farg = match arg {
                 PropArg::Static(v) => FastPropArg::Static(v.clone()),
                 PropArg::Expr { expr, span } => {

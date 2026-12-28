@@ -26,9 +26,14 @@ pub(crate) fn is_protocol_relative(s: &str) -> bool {
 pub(crate) fn is_same_origin_path(s: &str) -> bool {
   s.starts_with('/') && !s.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b'\\') && !is_protocol_relative(s)
 }
+const PRELOAD_AS_TYPES: &[&str] = &["audio", "fetch", "font", "image", "script", "style", "track", "video"];
+#[inline]
+fn is_valid_link_href(href: &str) -> bool {
+  is_same_origin_path(href) && is_valid_http_field_value(href) && !href.bytes().any(|b| matches!(b, b'<' | b'>' | b',' | b';' | b'"'))
+}
 pub(crate) fn allowlisted_preload_params(as_type: Option<&str>, crossorigin: Option<&str>) -> Option<(Option<&'static str>, Option<&'static str>)> {
   Some((
-    as_type.map(|a| lookup_sorted(a.trim(), &["audio", "fetch", "font", "image", "script", "style", "track", "video"]).ok_or(())).transpose().ok()?,
+    as_type.map(|a| lookup_sorted(a.trim(), PRELOAD_AS_TYPES).ok_or(())).transpose().ok()?,
     crossorigin.map(|c| lookup_sorted(c.trim(), &["", "anonymous", "use-credentials"]).ok_or(())).transpose().ok()?,
   ))
 }
@@ -37,7 +42,7 @@ pub(crate) fn allowlisted_preload_params(as_type: Option<&str>, crossorigin: Opt
 /// Rejects unsafe, cross-origin, protocol-relative, or header-injectable target URLs and non-allowlisted parameters.
 pub fn format_link_header(href: &str, rel: &str, as_type: Option<&str>, crossorigin: Option<&str>) -> Option<String> {
   let (href, rel) = (href.trim(), rel.trim());
-  if !is_same_origin_path(href) || !is_valid_http_field_value(href) || href.bytes().any(|b| matches!(b, b'<' | b'>' | b',' | b';' | b'"')) {
+  if !is_valid_link_href(href) {
     return None;
   }
   let (out_rel, need_as, fixed_as) = match () {
@@ -58,17 +63,18 @@ pub fn format_link_header(href: &str, rel: &str, as_type: Option<&str>, crossori
   Some(out)
 }
 /// Validates that `hdr` is a canonical RFC 8288 same-origin `Link` header matching [`format_link_header`].
+#[cfg(feature = "runtime")]
 pub(crate) fn is_valid_same_origin_link_header(hdr: &str) -> bool {
   let Some(rest) = hdr.strip_prefix('<') else { return false };
   let Some(gt) = rest.find('>') else { return false };
   let href = &rest[..gt];
-  if href != href.trim() || !is_same_origin_path(href) || !is_valid_http_field_value(href) || href.bytes().any(|b| matches!(b, b'<' | b'>' | b',' | b';' | b'"')) {
+  if href != href.trim() || !is_valid_link_href(href) {
     return false;
   }
   let Some(params) = rest[gt + 1..].strip_prefix("; rel=") else { return false };
   let tail = if let Some(after) = params.strip_prefix("preload; as=") {
     let (as_val, tail) = after.split_once(';').map_or((after, ""), |(a, t)| (a, t));
-    if !matches!(as_val, "audio" | "fetch" | "font" | "image" | "script" | "style" | "track" | "video") {
+    if PRELOAD_AS_TYPES.binary_search(&as_val).is_err() {
       return false;
     }
     if tail.is_empty() { "" } else { tail.strip_prefix(' ').unwrap_or("\0") }

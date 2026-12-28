@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-#![cfg(feature = "runtime")]
+#![cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 
 #[path = "../../../tests/common_bench.rs"]
 mod common_bench;
