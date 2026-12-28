@@ -7,6 +7,8 @@ use cap_std::ambient_authority;
 #[cfg(any(unix, windows))]
 use cap_std::fs::OpenOptionsExt as _;
 use cap_std::fs::{Dir as CapDir, OpenOptions as CapOpenOptions};
+#[cfg(unix)]
+use rustix::fs::OFlags;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{ErrorKind, Read as _, Write as _};
@@ -16,27 +18,6 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const WRITE_LOCK_STRIPES: usize = 64;
 static POSIX_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-// Kernel-ABI `(O_NOFOLLOW, O_DIRECTORY)` and `O_PATH` values verified against `linux-raw-sys` and `libc`.
-#[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "arm", target_arch = "aarch64", target_arch = "m68k", target_arch = "powerpc", target_arch = "powerpc64")))]
-const UNIX_FLAGS: (i32, i32) = (0o100_000, 0o040_000);
-#[cfg(all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "arm", target_arch = "aarch64", target_arch = "m68k", target_arch = "powerpc", target_arch = "powerpc64"))))]
-const UNIX_FLAGS: (i32, i32) = (0o400_000, 0o200_000);
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-const UNIX_FLAGS: (i32, i32) = (0x0100, 0x0010_0000);
-#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
-const UNIX_FLAGS: (i32, i32) = (0x0100, 0x0002_0000);
-#[cfg(target_os = "netbsd")]
-const UNIX_FLAGS: (i32, i32) = (0x0100, 0x0020_0000);
-#[cfg(target_os = "dragonfly")]
-const UNIX_FLAGS: (i32, i32) = (0x0100, 0x0800_0000);
-#[cfg(any(target_os = "solaris", target_os = "illumos"))]
-const UNIX_FLAGS: (i32, i32) = (0x20000, 0);
-#[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "sparc", target_arch = "sparc64")))]
-const O_PATH_FLAG: i32 = 0x0100_0000;
-#[cfg(all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "sparc", target_arch = "sparc64"))))]
-const O_PATH_FLAG: i32 = 0o10_000_000;
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-const O_PATH_FLAG: i32 = 0;
 fn io_err(path: &Path, err: std::io::Error) -> IntegrityError {
   IntegrityError::Io { path: path.display().to_string(), message: err.to_string() }
 }
@@ -64,20 +45,21 @@ fn nofollow_opts(read: bool, write: bool, create: bool, create_new: bool) -> Cap
   let mut opts = CapOpenOptions::new();
   opts.read(read).write(write).create(create).create_new(create_new);
   #[cfg(unix)]
-  opts.custom_flags(UNIX_FLAGS.0);
+  opts.custom_flags(OFlags::NOFOLLOW.bits() as i32);
   #[cfg(windows)]
   opts.custom_flags(0x0020_0000);
   opts
 }
 fn open_child_dir_nofollow(parent: &CapDir, seg: &OsStr) -> std::io::Result<CapDir> {
   #[cfg(unix)]
-  if UNIX_FLAGS.1 != 0 {
+  {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let flags = OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::PATH;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let flags = OFlags::NOFOLLOW | OFlags::DIRECTORY;
     let mut opts = CapOpenOptions::new();
-    opts.read(true).custom_flags(UNIX_FLAGS.0 | UNIX_FLAGS.1 | O_PATH_FLAG);
+    opts.read(true).custom_flags(flags.bits() as i32);
     Ok(CapDir::from_std_file(parent.open_with(Path::new(seg), &opts)?.into_std()))
-  } else {
-    let file = parent.open_with(Path::new(seg), &nofollow_opts(true, false, false, false))?;
-    file.metadata()?.is_dir().then(|| CapDir::from_std_file(file.into_std())).ok_or_else(|| std::io::Error::new(ErrorKind::NotADirectory, "path component is not a directory"))
   }
   #[cfg(not(unix))]
   {
