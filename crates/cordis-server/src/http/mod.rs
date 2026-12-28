@@ -68,14 +68,35 @@ macro_rules! get_hdr {
     }
   }};
 }
-pub fn is_fresh(h: &Headers, etag: Option<&str>, mtime_ms: Option<i64>) -> bool {
-  let strip = |s| {
+fn matches_if_none_match(header: &str, target: &str) -> bool {
+  fn strip(s: &str) -> &str {
     let t = trim_http_ows(s);
     t.strip_prefix("W/").unwrap_or(t)
+  }
+  let target = strip(target);
+  let check_tok = |raw: &str| {
+    let tok = strip(raw);
+    !tok.is_empty() && tok == target
   };
+  let (bytes, mut start, mut in_quotes) = (header.as_bytes(), 0usize, false);
+  for (i, &b) in bytes.iter().enumerate() {
+    match b {
+      b'"' => in_quotes = !in_quotes,
+      b',' if !in_quotes => {
+        if check_tok(&header[start..i]) {
+          return true;
+        }
+        start = i + 1;
+      }
+      _ => {}
+    }
+  }
+  !in_quotes && check_tok(&header[start..])
+}
+pub fn is_fresh(h: &Headers, etag: Option<&str>, mtime_ms: Option<i64>) -> bool {
   if let Some(inm) = get_hdr!(h, IF_NONE_MATCH, "if-none-match") {
     let t = trim_http_ows(&inm);
-    return t == "*" || etag.is_some_and(|e| t.split(',').any(|x| strip(x) == strip(e)));
+    return t == "*" || etag.is_some_and(|e| matches_if_none_match(t, e));
   }
   let (Some(ims), Some(res_time)) = (get_hdr!(h, IF_MODIFIED_SINCE, "if-modified-since"), mtime_to_system_time(mtime_ms)) else { return false };
   httpdate::parse_http_date(trim_http_ows(&ims)).is_ok_and(|ims_time| res_time <= ims_time)

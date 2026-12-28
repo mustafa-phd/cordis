@@ -1003,7 +1003,7 @@ async fn stream_compression_respects_threshold_for_sized_streams_and_static_file
               status: 200,
               status_text: None,
               headers: hdrs(&[("content-type", "text/plain; charset=utf-8")]),
-              body: FinalizedBody::Stream { stream: std::sync::Mutex::new(s), content_length: Some(len) },
+              body: FinalizedBody::Stream { stream: cordis_server::OwnedByteStream::new(s), content_length: Some(len) },
               force_close: false,
               trailers: None,
             }))
@@ -2250,7 +2250,7 @@ async fn static_files_concurrent_mutations_framing_and_version_reconciliation() 
     let FinalizedBody::Stream { mut stream, content_length } = inject_raw(&server, "GET", "/data.txt", &[]).await.body else { panic!("expected stream") };
     assert_eq!(content_length, Some(initial.len() as u64));
     let (mut total, mut saw_err) = (0usize, false);
-    while let Some(item) = stream.get_mut().unwrap().next().await {
+    while let Some(item) = stream.next().await {
       match item {
         Ok(c) => total += c.len(),
         Err(_) => {

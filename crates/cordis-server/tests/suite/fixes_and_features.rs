@@ -653,3 +653,352 @@ async fn route_check_bail_returns_405_and_auto_options() {
   assert_eq!(srv.inject(Request::get("/items")).await.status, 404);
   dispose(&ctx).await;
 }
+
+#[tokio::test]
+async fn zero_body_limit_rejects_non_empty_buffered_and_streamed_and_restores_override_guard() {
+  use cordis_server::{BodyLimit, RouteOptions, async_handler, async_middleware};
+  use futures_util::StreamExt;
+
+  let (ctx, srv) = in_mem({
+    let mut c = no_comp_cfg();
+    c.body_limit = BodyLimit::Bytes(0);
+    c
+  });
+  srv
+    .on(&ctx, "POST", "/buf", |req, res| async move {
+      let b = req.body_bytes().await?;
+      res.text(format!("len={}", b.len()));
+      Ok(())
+    })
+    .unwrap();
+  srv
+    .on(&ctx, "POST", "/stream", |req, res| async move {
+      let mut s = req.stream().await?;
+      let mut n = 0usize;
+      while let Some(c) = s.next().await {
+        n += c?.len();
+      }
+      res.text(format!("len={n}"));
+      Ok(())
+    })
+    .unwrap();
+  srv
+    .post(
+      &ctx,
+      "/unlimited",
+      async_handler(|req, res| async move {
+        let b = req.body_bytes().await?;
+        res.text(format!("len={}", b.len()));
+        Ok(())
+      }),
+      RouteOptions::new().with_body_limit(BodyLimit::Unlimited),
+    )
+    .unwrap();
+
+  // Empty bodies are allowed under BodyLimit::Bytes(0).
+  let r_empty_buf = srv.inject(Request::post("/buf")).await;
+  assert_eq!((r_empty_buf.status, r_empty_buf.into_text().await.unwrap().as_str()), (200, "len=0"));
+  let r_empty_stream = srv.inject(Request::post("/stream")).await;
+  assert_eq!((r_empty_stream.status, r_empty_stream.into_text().await.unwrap().as_str()), (200, "len=0"));
+
+  // Non-empty buffered and streamed bodies are rejected with 413 under BodyLimit::Bytes(0).
+  assert_eq!(srv.inject(Request::post("/buf").with_body(b"x".to_vec())).await.status, 413);
+  assert_eq!(srv.inject(Request::post("/stream").with_body(b"x".to_vec())).await.status, 413);
+  // Route override to Unlimited succeeds even when server default is Bytes(0).
+  let r_unlim = srv.inject(Request::post("/unlimited").with_body(b"hello".to_vec())).await;
+  assert_eq!((r_unlim.status, r_unlim.into_text().await.unwrap().as_str()), (200, "len=5"));
+
+  // Direct Request::with_body_limit(BodyLimit::Bytes(0)) enforces 0 bytes.
+  let direct_zero = Request::post("/direct").with_body_limit(BodyLimit::Bytes(0)).with_body(b"a".to_vec());
+  assert!(matches!(direct_zero.body_bytes().await, Err(cordis_server::ServerError::Http(ref h)) if h.status == 413));
+  let direct_empty = Request::post("/direct").with_body_limit(BodyLimit::Bytes(0));
+  assert!(direct_empty.body_bytes().await.unwrap().is_empty());
+  dispose(&ctx).await;
+
+  // TCP streamed body + RequestOverrideGuard restoration test.
+  let (ctx2, srv2) = start_with(|c| {
+    c.workers = Some(1);
+    c.compression = cordis_server::CompressionConfig::disabled();
+    c.body_limit = BodyLimit::Bytes(32);
+  })
+  .await;
+  srv2
+    .post(
+      &ctx2,
+      "/zero-route",
+      async_handler(|req, res| async move {
+        let mut s = req.stream().await?;
+        let mut n = 0usize;
+        while let Some(c) = s.next().await {
+          n += c?.len();
+        }
+        res.text(format!("len={n}"));
+        Ok(())
+      }),
+      RouteOptions::new().with_body_limit(BodyLimit::Bytes(0)),
+    )
+    .unwrap();
+  // First route sets Bytes(0), calls next(), then second route (default 32 bytes) reads body.
+  // After second route returns, first route's guard still holds Bytes(0), and after chain finishes,
+  // global on_send/caller sees restored limit. We also test guard drop by having first route
+  // pass through without reading, and a sibling fallback with Bytes(0) that does NOT finalize.
+  srv2.post(&ctx2, "/restore-chain", async_middleware(|_req, _res, next| async move { next().await }), RouteOptions::new().with_body_limit(BodyLimit::Bytes(0))).unwrap();
+  srv2
+    .post(
+      &ctx2,
+      "/restore-chain",
+      async_handler(|req, res| async move {
+        let b = req.body_bytes().await?;
+        res.text(format!("restored={}", b.len()));
+        Ok(())
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+  // Middleware verifies limit is restored after route with Bytes(0) completes without reading body.
+  srv2
+    .wrap(&ctx2, |req, res, next| async move {
+      let out = next().await?;
+      if req.path() == "/mw-after-zero" {
+        let b = req.body_bytes().await?;
+        res.text(format!("after={}", b.len()));
+      }
+      Ok(out)
+    })
+    .unwrap();
+  srv2
+    .post(
+      &ctx2,
+      "/mw-after-zero",
+      async_handler(|_req, res| async move {
+        res.text("inner");
+        Ok(())
+      }),
+      RouteOptions::new().with_body_limit(BodyLimit::Bytes(0)),
+    )
+    .unwrap();
+
+  let r_tcp_zero_nonempty = send(&srv2, TestRequest::post("/zero-route").body(vec![b'z'; 128 * 1024])).await;
+  assert_eq!(r_tcp_zero_nonempty.status, 413);
+  let r_tcp_zero_empty = send(&srv2, TestRequest::post("/zero-route")).await;
+  assert_eq!((r_tcp_zero_empty.status, r_tcp_zero_empty.text().as_str()), (200, "len=0"));
+  let r_chain = send(&srv2, TestRequest::post("/restore-chain").body(b"12345".to_vec())).await;
+  assert_eq!((r_chain.status, r_chain.text().as_str()), (200, "restored=5"));
+  let r_mw_after = send(&srv2, TestRequest::post("/mw-after-zero").body(b"123456".to_vec())).await;
+  assert_eq!((r_mw_after.status, r_mw_after.text().as_str()), (200, "after=6"));
+  dispose(&ctx2).await;
+}
+
+#[tokio::test]
+async fn if_none_match_quote_aware_etag_parsing_and_static_files_304() {
+  use cordis_server::{Headers, http::is_fresh};
+
+  let mk = |inm: &str| {
+    let mut h = Headers::new();
+    h.set("if-none-match", inm);
+    h
+  };
+
+  // Strong and weak quoted ETags containing commas.
+  assert!(is_fresh(&mk(r#""v1,2""#), Some(r#""v1,2""#), None));
+  assert!(is_fresh(&mk(r#"W/"a,b""#), Some(r#""a,b""#), None));
+  assert!(is_fresh(&mk(r#""a,b""#), Some(r#"W/"a,b""#), None));
+  assert!(!is_fresh(&mk(r#""v1,2""#), Some(r#""v1""#), None));
+  assert!(!is_fresh(&mk(r#""v1,2""#), Some(r#""2""#), None));
+
+  // Multi-ETag lists with mixed commas, weak prefixes, and HTTP OWS.
+  assert!(is_fresh(&mk(" \"x,1\" ,\t W/\"a,b,c\" , \"z\" "), Some(r#""a,b,c""#), None));
+  assert!(is_fresh(&mk(r#""first,tag", "second,tag""#), Some(r#""second,tag""#), None));
+  assert!(!is_fresh(&mk(r#""first,tag", "second,tag""#), Some(r#""tag""#), None));
+
+  // Trailing and repeated commas.
+  assert!(is_fresh(&mk(r#",, "a,b" , ,"#), Some(r#""a,b""#), None));
+  assert!(!is_fresh(&mk(",,,"), Some(""), None));
+
+  // Wildcard '*'.
+  assert!(is_fresh(&mk("*"), Some(r#""any,etag""#), None));
+  assert!(is_fresh(&mk(" * "), None, None));
+
+  // Malformed unclosed quotes must not panic or produce false matches.
+  assert!(!is_fresh(&mk(r#""unclosed,etag"#), Some(r#""unclosed,etag"#), None));
+  assert!(!is_fresh(&mk(r#""a", "unclosed, "b""#), Some(r#""b""#), None));
+  assert!(is_fresh(&mk(r#""a,1", "unclosed"#), Some(r#""a,1""#), None));
+
+  #[cfg(feature = "static-files")]
+  {
+    let app = StaticApp::with_opts("etag-304-test", &[("hello.txt", b"hello static 304")], std::sync::Arc::new(HookedLocalFs::new()), no_comp_cfg(), |_| {}).await;
+    let first = send_get(&app.server, "/hello.txt").await;
+    assert_eq!(first.status, 200);
+    let etag = first.header("etag").expect("static file etag");
+    let cond_list = format!(r#""other,1", {etag}, W/"another,2""#);
+    let second = send(&app.server, TestRequest::get("/hello.txt").header("if-none-match", cond_list)).await;
+    assert_eq!(second.status, 304);
+    app.dispose().await;
+  }
+}
+
+#[tokio::test]
+async fn route_group_layered_scoped_state_and_from_ref_derivation() {
+  use cordis_server::{FromRef, RouteOptions, ServerError, State, async_middleware};
+
+  #[derive(Clone, Debug, PartialEq, Eq)]
+  struct Tenant(&'static str);
+  #[derive(Clone, Debug, PartialEq, Eq)]
+  struct GlobalTag(&'static str);
+  #[derive(Clone, Debug, PartialEq, Eq)]
+  struct AppConfig {
+    auth_key: &'static str,
+    rate_policy: &'static str,
+  }
+  #[derive(Clone, Debug, PartialEq, Eq)]
+  struct AuthConfig(&'static str);
+  #[derive(Clone, Debug, PartialEq, Eq)]
+  struct RatePolicy(&'static str);
+
+  impl FromRef<AppConfig> for AuthConfig {
+    fn from_ref(input: &AppConfig) -> Self {
+      Self(input.auth_key)
+    }
+  }
+  impl FromRef<AppConfig> for RatePolicy {
+    fn from_ref(input: &AppConfig) -> Self {
+      Self(input.rate_policy)
+    }
+  }
+
+  let (ctx, srv) = in_mem(no_comp_cfg());
+  srv.with_state(GlobalTag("global-v0")).with_state(AppConfig { auth_key: "global-auth", rate_policy: "global-rate" }).derive_state::<AppConfig, AuthConfig>();
+
+  // Sibling groups with distinct values of the same type `Tenant`.
+  let v1 = srv
+    .group(&ctx, "/v1")
+    .with_state(Tenant("v1"))
+    .pre_handler(|req, res| async move {
+      if let Some(t) = req.state::<Tenant>() {
+        res.set_header("x-pre-tenant", t.0);
+      }
+      Ok(None)
+    })
+    .on_send(|req, res| async move {
+      if let Some(t) = req.state::<Tenant>() {
+        res.set_header("x-send-tenant", t.0);
+      }
+      Ok(())
+    });
+  let v2 = srv.group(&ctx, "/v2").with_state(Tenant("v2"));
+
+  v1.handle("GET", "/info", |State(t): State<Tenant>, State(g): State<GlobalTag>, State(a): State<AuthConfig>| async move { format!("{}:{}:{}", t.0, g.0, a.0) }).unwrap();
+  v1.fallback_async(|req, res| async move {
+    let t = req.state::<Tenant>().map(|v| v.0).unwrap_or("none");
+    res.status(404).text(format!("fb:{t}"));
+    Ok(())
+  })
+  .unwrap();
+  v1.on_error(|_err, req, res| async move {
+    let t = req.state::<Tenant>().map(|v| v.0).unwrap_or("none");
+    res.status(418).text(format!("err:{t}"));
+    Ok(())
+  })
+  .unwrap();
+  v1.get_async("/boom", |_req, _res| async move { Err(ServerError::bad_request("fail")) }).unwrap();
+
+  v2.handle("GET", "/info", |State(t): State<Tenant>, State(g): State<GlobalTag>| async move { format!("{}:{}", t.0, g.0) }).unwrap();
+
+  // Nested group: inherits parent state, derives sub-state via FromRef, shadows RatePolicy in child.
+  let api = srv.group(&ctx, "/api").with_state(AppConfig { auth_key: "api-auth", rate_policy: "api-rate" }).derive_state::<AppConfig, AuthConfig>().with_state(RatePolicy("parent-rate"));
+  let child = api.group("/child").with_state(RatePolicy("child-rate"));
+
+  api
+    .on("GET", "/parent", |req, res| async move {
+      let auth = req.state::<AuthConfig>().unwrap().0;
+      let rate = req.state::<RatePolicy>().unwrap().0;
+      let derived_rate = req.state_from::<AppConfig, RatePolicy>().unwrap().0;
+      let global = req.state::<GlobalTag>().unwrap().0;
+      assert!(req.has_state::<AuthConfig>() && req.has_state::<GlobalTag>() && !req.has_state::<Tenant>());
+      res.text(format!("{auth}|{rate}|{derived_rate}|{global}"));
+      Ok(())
+    })
+    .unwrap();
+  child
+    .on("GET", "/check", |req, res| async move {
+      let auth = req.state::<AuthConfig>().unwrap().0;
+      let rate = req.state::<RatePolicy>().unwrap().0;
+      let derived_auth = req.state_from::<AppConfig, AuthConfig>().unwrap().0;
+      let global = req.state::<GlobalTag>().unwrap().0;
+      res.text(format!("{auth}|{rate}|{derived_auth}|{global}"));
+      Ok(())
+    })
+    .unwrap();
+
+  // `next()` chain isolation: group A calls next(), must not leak Tenant("chain-a") to unscoped or group B route.
+  let chain_a = srv.group(&ctx, "/chain").with_state(Tenant("chain-a"));
+  let chain_b = srv.group(&ctx, "/chain").with_state(Tenant("chain-b"));
+  chain_a
+    .get(
+      "/step",
+      async_middleware(|req, res, next| async move {
+        res.set_header("x-first", req.state::<Tenant>().map(|t| t.0).unwrap_or("none"));
+        next().await
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+  chain_b
+    .get(
+      "/step",
+      async_middleware(|req, res, next| async move {
+        res.set_header("x-second", req.state::<Tenant>().map(|t| t.0).unwrap_or("none"));
+        next().await
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+  srv
+    .get(
+      &ctx,
+      "/chain/step",
+      async_middleware(|req, res, _next| async move {
+        let seen = req.state::<Tenant>().map(|t| t.0).unwrap_or("none");
+        res.text(format!("third={seen}"));
+        Ok(None)
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+
+  // Global route must not see any group-scoped Tenant.
+  srv
+    .get_async(&ctx, "/global", |req, res| async move {
+      res.batch(|b| {
+        b.set_header("x-batch", "ok").text(format!("has_tenant={}:auth={}", req.has_state::<Tenant>(), req.state::<AuthConfig>().unwrap().0));
+      });
+      assert!(res.is_finalized());
+      Ok(())
+    })
+    .unwrap();
+
+  let r_v1 = srv.inject(Request::get("/v1/info")).await;
+  assert_eq!((r_v1.status, r_v1.headers.get("x-pre-tenant"), r_v1.headers.get("x-send-tenant")), (200, Some("v1"), Some("v1")));
+  assert_eq!(r_v1.into_text().await.unwrap(), "v1:global-v0:global-auth");
+  let r_v2 = srv.inject(Request::get("/v2/info")).await;
+  assert_eq!((r_v2.status, r_v2.into_text().await.unwrap().as_str()), (200, "v2:global-v0"));
+  let r_fb = srv.inject(Request::get("/v1/missing")).await;
+  assert_eq!((r_fb.status, r_fb.into_text().await.unwrap().as_str()), (404, "fb:v1"));
+  let r_err = srv.inject(Request::get("/v1/boom")).await;
+  assert_eq!((r_err.status, r_err.into_text().await.unwrap().as_str()), (418, "err:v1"));
+
+  let r_parent = srv.inject(Request::get("/api/parent")).await;
+  assert_eq!((r_parent.status, r_parent.into_text().await.unwrap().as_str()), (200, "api-auth|parent-rate|api-rate|global-v0"));
+  let r_child = srv.inject(Request::get("/api/child/check")).await;
+  assert_eq!((r_child.status, r_child.into_text().await.unwrap().as_str()), (200, "api-auth|child-rate|api-auth|global-v0"));
+
+  let r_chain = srv.inject(Request::get("/chain/step")).await;
+  assert_eq!((r_chain.status, r_chain.headers.get("x-first"), r_chain.headers.get("x-second")), (200, Some("chain-a"), Some("chain-b")));
+  assert_eq!(r_chain.into_text().await.unwrap(), "third=none");
+
+  let r_global = srv.inject(Request::get("/global")).await;
+  assert_eq!((r_global.status, r_global.headers.get("x-batch")), (200, Some("ok")));
+  assert_eq!(r_global.into_text().await.unwrap(), "has_tenant=false:auth=global-auth");
+
+  dispose(&ctx).await;
+}

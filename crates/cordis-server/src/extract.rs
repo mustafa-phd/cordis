@@ -9,6 +9,15 @@ use futures_util::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use std::ops::{Deref, DerefMut};
 use std::{fmt, future::Future, sync::Arc};
+pub trait FromRef<T> {
+  fn from_ref(input: &T) -> Self;
+}
+impl<T: Clone> FromRef<T> for T {
+  #[inline]
+  fn from_ref(input: &T) -> Self {
+    input.clone()
+  }
+}
 pub trait FromRequestParts: Sized {
   fn from_request_parts(req: &Request) -> impl Future<Output = Res<Self>> + Send;
 }

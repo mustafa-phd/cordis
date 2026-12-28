@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use cordis_server::{BodyLimit, CompressionConfig, RequestDecompressionConfig, RouteOptions, ServerConfig, ServerError};
+use cordis_server::{BodyLimit, CompressionConfig, RouteOptions, ServerError};
 use futures_util::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -484,7 +484,7 @@ async fn payload_slab_survives_handler_return_for_deferred_and_off_thread_reads(
 #[cfg(feature = "compression")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn payload_slab_large_request_decompression() {
-  use cordis_server::CompressionEncoding;
+  use cordis_server::{CompressionEncoding, RequestDecompressionConfig, ServerConfig};
 
   let (ctx, server) = start_with(|c: &mut ServerConfig| {
     c.workers = Some(1);
@@ -513,6 +513,307 @@ async fn payload_slab_large_request_decompression() {
   let (st, body) = send_raw_http(&addr, &[hdr.as_bytes(), &compressed].concat()).await;
   assert_eq!(st, 200);
   assert_eq!(body, raw);
+
+  dispose(&ctx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn payload_slab_post_shutdown_promotion_fails_with_worker_unavailable() {
+  use tokio::sync::{Mutex, oneshot};
+
+  let (ctx, server) = start_with(|c| {
+    c.workers = Some(1);
+    c.compression = CompressionConfig::disabled();
+    c.body_limit = BodyLimit::Bytes(2 * 1024 * 1024);
+  })
+  .await;
+  let addr = server.public_url().strip_prefix("http://").unwrap().to_owned();
+  let off_rt = tokio::runtime::Handle::current();
+
+  let (body_gate_tx, body_gate_rx) = oneshot::channel::<()>();
+  let (body_res_tx, body_res_rx) = oneshot::channel::<Result<Vec<u8>, ServerError>>();
+  let body_gate = Arc::new(Mutex::new(Some(body_gate_rx)));
+  let body_res = Arc::new(Mutex::new(Some(body_res_tx)));
+  let rt_body = off_rt.clone();
+  server
+    .on(&ctx, "POST", "/post-shutdown-body", move |req, res| {
+      let rt = rt_body.clone();
+      let gate = Arc::clone(&body_gate);
+      let result = Arc::clone(&body_res);
+      async move {
+        let worker_tid = std::thread::current().id();
+        let gate_rx = gate.lock().await.take().expect("body gate rx");
+        let res_tx = result.lock().await.take().expect("body res tx");
+        rt.spawn(async move {
+          assert_ne!(std::thread::current().id(), worker_tid);
+          let _ = gate_rx.await;
+          let _ = res_tx.send(req.body_bytes().await.map(|b| b.to_vec()));
+        });
+        res.text("accepted");
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let (stream_gate_tx, stream_gate_rx) = oneshot::channel::<()>();
+  let (stream_res_tx, stream_res_rx) = oneshot::channel::<Result<Vec<u8>, ServerError>>();
+  let stream_gate = Arc::new(Mutex::new(Some(stream_gate_rx)));
+  let stream_res = Arc::new(Mutex::new(Some(stream_res_tx)));
+  let rt_stream = off_rt.clone();
+  server
+    .on(&ctx, "POST", "/post-shutdown-stream", move |req, res| {
+      let rt = rt_stream.clone();
+      let gate = Arc::clone(&stream_gate);
+      let result = Arc::clone(&stream_res);
+      async move {
+        let worker_tid = std::thread::current().id();
+        let gate_rx = gate.lock().await.take().expect("stream gate rx");
+        let res_tx = result.lock().await.take().expect("stream res tx");
+        rt.spawn(async move {
+          assert_ne!(std::thread::current().id(), worker_tid);
+          let _ = gate_rx.await;
+          let out = async {
+            let mut s = req.stream().await?;
+            let mut buf = Vec::new();
+            while let Some(c) = s.next().await {
+              buf.extend_from_slice(&c?);
+            }
+            Ok::<_, ServerError>(buf)
+          }
+          .await;
+          let _ = res_tx.send(out);
+        });
+        res.text("accepted");
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let partial = make_pattern(32 * 1024, 13);
+  let total_len = 256 * 1024;
+  let mut conns = Vec::new();
+  for path in ["/post-shutdown-body", "/post-shutdown-stream"] {
+    let mut conn = TcpStream::connect(&addr).await.unwrap();
+    conn.set_nodelay(true).unwrap();
+    let hdr = format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {total_len}\r\nConnection: keep-alive\r\n\r\n");
+    conn.write_all(hdr.as_bytes()).await.unwrap();
+    conn.write_all(&partial).await.unwrap();
+    let (st, resp_body) = read_keep_alive_response(&mut conn).await;
+    assert_eq!((st, resp_body), (200, b"accepted".to_vec()));
+    conns.push(conn);
+  }
+
+  drop(conns);
+  dispose(&ctx).await;
+  let _ = body_gate_tx.send(());
+  let _ = stream_gate_tx.send(());
+
+  let body_err = body_res_rx.await.unwrap().expect_err("expected post-shutdown body_bytes error");
+  assert!(matches!(body_err, ServerError::Internal(ref m) if m.contains("payload worker unavailable")), "unexpected body_bytes err: {body_err:?}");
+
+  let stream_err = stream_res_rx.await.unwrap().expect_err("expected post-shutdown stream error");
+  assert!(matches!(stream_err, ServerError::Internal(ref m) if m.contains("payload worker unavailable")), "unexpected stream err: {stream_err:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn payload_slab_off_thread_body_limits_reject_413_and_preserve_health() {
+  let (ctx, server) = start_with(|c| {
+    c.workers = Some(1);
+    c.compression = CompressionConfig::disabled();
+    c.body_limit = BodyLimit::Bytes(96 * 1024);
+  })
+  .await;
+  let addr = server.public_url().strip_prefix("http://").unwrap().to_owned();
+  let off_rt = tokio::runtime::Handle::current();
+
+  let rt1 = off_rt.clone();
+  server
+    .on(&ctx, "POST", "/off-thread-stream-limit", move |req, res| {
+      let rt = rt1.clone();
+      async move {
+        let worker_tid = std::thread::current().id();
+        let total = rt
+          .spawn(async move {
+            assert_ne!(std::thread::current().id(), worker_tid);
+            let mut s = req.stream().await?;
+            let mut n = 0usize;
+            while let Some(c) = s.next().await {
+              n += c?.len();
+            }
+            Ok::<_, ServerError>(n)
+          })
+          .await
+          .map_err(|e| ServerError::internal(e.to_string()))??;
+        res.text(total.to_string());
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let rt2 = off_rt.clone();
+  server
+    .on(&ctx, "POST", "/off-thread-body-limit", move |req, res| {
+      let rt = rt2.clone();
+      async move {
+        let worker_tid = std::thread::current().id();
+        let b = rt
+          .spawn(async move {
+            assert_ne!(std::thread::current().id(), worker_tid);
+            req.body_bytes().await
+          })
+          .await
+          .map_err(|e| ServerError::internal(e.to_string()))??;
+        res.text(b.len().to_string());
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let over = make_pattern(128 * 1024, 29);
+  for path in ["/off-thread-stream-limit", "/off-thread-body-limit"] {
+    let hdr = format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", over.len());
+    let (st, _) = send_raw_http(&addr, &[hdr.as_bytes(), &over].concat()).await;
+    assert_eq!(st, 413, "expected 413 for {path} Content-Length");
+
+    let (st, _) = send_raw_http(&addr, &build_chunked_request(path, &over, 16 * 1024)).await;
+    assert_eq!(st, 413, "expected 413 for {path} chunked");
+  }
+
+  let ok_payload = make_pattern(80 * 1024, 31);
+  let hdr = format!("POST /off-thread-body-limit HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", ok_payload.len());
+  let (st, body) = send_raw_http(&addr, &[hdr.as_bytes(), &ok_payload].concat()).await;
+  assert_eq!((st, body), (200, ok_payload.len().to_string().into_bytes()));
+
+  dispose(&ctx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn payload_slab_mid_body_tcp_disconnect_surfaces_payload_read_error_and_recovers() {
+  use tokio::sync::{Mutex, oneshot};
+
+  let (ctx, server) = start_with(|c| {
+    c.workers = Some(1);
+    c.compression = CompressionConfig::disabled();
+    c.body_limit = BodyLimit::Bytes(2 * 1024 * 1024);
+  })
+  .await;
+  let addr = server.public_url().strip_prefix("http://").unwrap().to_owned();
+  let off_rt = tokio::runtime::Handle::current();
+
+  let (local_started_tx, local_started_rx) = oneshot::channel::<()>();
+  let (local_res_tx, local_res_rx) = oneshot::channel::<Result<Vec<u8>, ServerError>>();
+  let local_started = Arc::new(Mutex::new(Some(local_started_tx)));
+  let local_res = Arc::new(Mutex::new(Some(local_res_tx)));
+  server
+    .on(&ctx, "POST", "/disconnect-local-body", move |req, res| {
+      let started = Arc::clone(&local_started);
+      let result = Arc::clone(&local_res);
+      async move {
+        if let Some(tx) = started.lock().await.take() {
+          let _ = tx.send(());
+        }
+        let r = req.body_bytes().await.map(|b| b.to_vec());
+        if let Some(tx) = result.lock().await.take() {
+          let _ = tx.send(r);
+        }
+        res.text("done");
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let (pstream_started_tx, pstream_started_rx) = oneshot::channel::<()>();
+  let (pstream_res_tx, pstream_res_rx) = oneshot::channel::<Result<Vec<u8>, ServerError>>();
+  let pstream_started = Arc::new(Mutex::new(Some(pstream_started_tx)));
+  let pstream_res = Arc::new(Mutex::new(Some(pstream_res_tx)));
+  let rt_s = off_rt.clone();
+  server
+    .on(&ctx, "POST", "/disconnect-promoted-stream", move |req, res| {
+      let rt = rt_s.clone();
+      let started = Arc::clone(&pstream_started);
+      let result = Arc::clone(&pstream_res);
+      async move {
+        let worker_tid = std::thread::current().id();
+        let started_tx = started.lock().await.take().expect("pstream started tx");
+        let res_tx = result.lock().await.take().expect("pstream res tx");
+        let _ = rt
+          .spawn(async move {
+            assert_ne!(std::thread::current().id(), worker_tid);
+            let out = async {
+              let mut s = req.stream().await?;
+              let first = s.next().await.transpose()?;
+              let _ = started_tx.send(());
+              let mut buf = first.map_or_else(Vec::new, |b| b.to_vec());
+              while let Some(c) = s.next().await {
+                buf.extend_from_slice(&c?);
+              }
+              Ok::<_, ServerError>(buf)
+            }
+            .await;
+            let _ = res_tx.send(out);
+          })
+          .await;
+        res.text("done");
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let (pbody_started_tx, pbody_started_rx) = oneshot::channel::<()>();
+  let (pbody_res_tx, pbody_res_rx) = oneshot::channel::<Result<Vec<u8>, ServerError>>();
+  let pbody_started = Arc::new(Mutex::new(Some(pbody_started_tx)));
+  let pbody_res = Arc::new(Mutex::new(Some(pbody_res_tx)));
+  let rt_b = off_rt.clone();
+  server
+    .on(&ctx, "POST", "/disconnect-promoted-body", move |req, res| {
+      let rt = rt_b.clone();
+      let started = Arc::clone(&pbody_started);
+      let result = Arc::clone(&pbody_res);
+      async move {
+        let worker_tid = std::thread::current().id();
+        let started_tx = started.lock().await.take().expect("pbody started tx");
+        let res_tx = result.lock().await.take().expect("pbody res tx");
+        let _ = rt
+          .spawn(async move {
+            assert_ne!(std::thread::current().id(), worker_tid);
+            let _ = started_tx.send(());
+            let _ = res_tx.send(req.body_bytes().await.map(|b| b.to_vec()));
+          })
+          .await;
+        res.text("done");
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  server
+    .on(&ctx, "POST", "/health-echo", |req, res| async move {
+      res.bytes(req.body_bytes().await?);
+      Ok(())
+    })
+    .unwrap();
+
+  let partial = make_pattern(32 * 1024, 55);
+  let declared_len = 256 * 1024;
+  for (path, started_rx, res_rx) in
+    [("/disconnect-local-body", local_started_rx, local_res_rx), ("/disconnect-promoted-stream", pstream_started_rx, pstream_res_rx), ("/disconnect-promoted-body", pbody_started_rx, pbody_res_rx)]
+  {
+    let mut conn = TcpStream::connect(&addr).await.unwrap();
+    conn.set_nodelay(true).unwrap();
+    let hdr = format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {declared_len}\r\nConnection: close\r\n\r\n");
+    conn.write_all(hdr.as_bytes()).await.unwrap();
+    conn.write_all(&partial).await.unwrap();
+    let _ = started_rx.await;
+    drop(conn);
+    let err = res_rx.await.unwrap().expect_err(&format!("expected disconnect error for {path}"));
+    assert!(matches!(err, ServerError::Internal(ref m) if m.starts_with("payload read:")), "{path}: unexpected err: {err:?}");
+  }
+
+  let ok_payload = make_pattern(128 * 1024, 99);
+  let hdr = format!("POST /health-echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", ok_payload.len());
+  let (st, body) = send_raw_http(&addr, &[hdr.as_bytes(), &ok_payload].concat()).await;
+  assert_eq!(st, 200);
+  assert_eq!(body, ok_payload);
 
   dispose(&ctx).await;
 }

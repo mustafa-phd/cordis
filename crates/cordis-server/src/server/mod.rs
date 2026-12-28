@@ -20,8 +20,8 @@ type Res<T = ()> = Result<T, ServerError>;
 type RouteRes = Res<Arc<HttpRoute>>;
 type RouteOut = BoxFuture<'static, Res<Option<HttpResponseData>>>;
 type OnSendOut = BoxFuture<'static, Res>;
-type RouteEntry = (Arc<RouteDescriptor>, HttpMiddleware);
-type FallbackEntry = (Arc<RouteDescriptor>, HttpMiddleware);
+type RouteEntry = (Arc<RouteDescriptor>, HttpMiddleware, Option<Arc<AppStateMap>>);
+type FallbackEntry = (Arc<RouteDescriptor>, HttpMiddleware, Option<Arc<AppStateMap>>);
 type NtexRuntime = (::ntex::server::Server, ::ntex::rt::System, Option<std::thread::JoinHandle<()>>);
 type PreHook = Arc<dyn Fn(Request, Response) -> RouteOut + Send + Sync + 'static>;
 type OnSendHook = Arc<dyn Fn(Request, Response) -> OnSendOut + Send + Sync + 'static>;
@@ -413,10 +413,20 @@ impl Server {
     self.prefix_fallback(ctx, "/", h, RouteOptions::new())
   }
   pub fn group(&self, ctx: &Context, prefix: impl Into<String>) -> RouteGroup {
-    RouteGroup { server: self.clone(), ctx: ctx.clone(), prefix: prefix_from_path(prefix.into()), options: RouteOptions::new(), hooks: RouteHooks::new() }
+    RouteGroup { server: self.clone(), ctx: ctx.clone(), prefix: prefix_from_path(prefix.into()), options: RouteOptions::new(), hooks: RouteHooks::new(), state: None }
   }
   pub fn with_state<T: Send + Sync + 'static>(&self, value: T) -> &Self {
     let _ = self.set_state(value);
+    self
+  }
+  pub fn derive_state<Outer, Inner>(&self) -> &Self
+  where
+    Outer: Send + Sync + 'static,
+    Inner: crate::extract::FromRef<Outer> + Send + Sync + 'static,
+  {
+    if let Some(outer) = self.state::<Outer>() {
+      let _ = self.set_state(Inner::from_ref(&outer));
+    }
     self
   }
   pub fn state<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
@@ -492,21 +502,27 @@ impl Server {
     (full.clone(), Arc::new(RouteDescriptor { id, kind: RouteKind::Http { method }, options, pattern: RoutePatternDescriptor::Pattern { prefix, pattern, full_pattern: full } }))
   }
   pub fn register_route(&self, ctx: &Context, m: &str, p: impl Into<RoutePath>, h: HttpMiddleware, options: RouteOptions) -> RouteRes {
+    self.register_route_with_state(ctx, m, p, h, options, None)
+  }
+  fn register_route_with_state(&self, ctx: &Context, m: &str, p: impl Into<RoutePath>, h: HttpMiddleware, options: RouteOptions, scoped_state: Option<Arc<AppStateMap>>) -> RouteRes {
     let (has_timeout, id, method) = (options.timeout_ms.is_some(), self.state.ids.route.fetch_add(1, Ordering::Relaxed) + 1, m.to_ascii_lowercase());
     let (full, desc) = self.make_descriptor(ctx, id, method.clone(), p, options);
     let handle = HttpRoute::register(ctx, "server.http_route", id, &self.state)?;
     self.write_dirty(has_timeout, |dm| {
-      dm.routes.insert(id, method, &full, Arc::clone(&desc), Arc::new((desc, h)));
+      dm.routes.insert(id, method, &full, Arc::clone(&desc), Arc::new((desc, h, scoped_state)));
       dm.routes_dirty = true;
     });
     Ok(handle)
   }
   pub fn prefix_fallback(&self, ctx: &Context, prefix: impl Into<RoutePath>, h: HttpMiddleware, options: RouteOptions) -> Res<Arc<FallbackHandle>> {
+    self.prefix_fallback_with_state(ctx, prefix, h, options, None)
+  }
+  fn prefix_fallback_with_state(&self, ctx: &Context, prefix: impl Into<RoutePath>, h: HttpMiddleware, options: RouteOptions, scoped_state: Option<Arc<AppStateMap>>) -> Res<Arc<FallbackHandle>> {
     let (has_timeout, id) = (options.timeout_ms.is_some(), self.state.ids.fallback.fetch_add(1, Ordering::Relaxed) + 1);
     let (full_prefix, desc) = self.make_descriptor(ctx, id, "all".into(), prefix, options);
     let handle = FallbackHandle::register(ctx, "server.fallback", id, &self.state)?;
     self.write_dirty(has_timeout, |dm| {
-      dm.fallbacks.insert(id, &full_prefix, Arc::new((desc, h)));
+      dm.fallbacks.insert(id, &full_prefix, Arc::new((desc, h, scoped_state)));
       dm.fallbacks_dirty = true;
       self.state.flags.has_fallbacks.store(true, Ordering::Release);
     });
@@ -639,6 +655,7 @@ pub struct RouteGroup {
   prefix: String,
   options: RouteOptions,
   hooks: RouteHooks,
+  state: Option<Arc<AppStateMap>>,
 }
 impl RouteGroup {
   pub fn prefix(&self) -> &str {
@@ -652,11 +669,29 @@ impl RouteGroup {
     self.options.name = None;
     self
   }
+  pub fn with_state<T: Send + Sync + 'static>(mut self, value: T) -> Self {
+    let mut map = self.state.as_deref().cloned().unwrap_or_default();
+    map.insert(TypeId::of::<T>(), Arc::new(value));
+    self.state = Some(Arc::new(map));
+    self
+  }
+  pub fn derive_state<Outer, Inner>(self) -> Self
+  where
+    Outer: Send + Sync + 'static,
+    Inner: crate::extract::FromRef<Outer> + Send + Sync + 'static,
+  {
+    let outer = self.state.as_deref().and_then(super::downcast_arc::<Outer>).or_else(|| self.server.state::<Outer>());
+    match outer {
+      Some(o) => self.with_state(Inner::from_ref(&o)),
+      None => self,
+    }
+  }
   pub fn fallback(&self, h: HttpMiddleware) -> Res<Arc<FallbackHandle>> {
-    self.server.prefix_fallback(&self.ctx, self.prefix.as_str(), wrap_with_hooks(h, self.hooks.clone()), self.options.clone())
+    self.server.prefix_fallback_with_state(&self.ctx, self.prefix.as_str(), wrap_with_hooks(h, self.hooks.clone()), self.options.clone(), self.state.clone())
   }
   pub fn on_error<F: Fn(ServerError, Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static>(&self, h: F) -> Res<Arc<ServerHookHandle>> {
-    self.server.prefix_on_error(&self.ctx, self.prefix.as_str(), h)
+    let state = self.state.clone();
+    self.server.prefix_on_error(&self.ctx, self.prefix.as_str(), move |err, req, res| h(err, req.with_scoped_state(state.clone()), res))
   }
   fn register_http(&self, m: &str, p: impl Into<RoutePath>, cb: HttpMiddleware, o: RouteOptions) -> RouteRes {
     self.register_http_with_hooks(m, p, cb, o, RouteHooks::new())
@@ -667,7 +702,7 @@ impl RouteGroup {
     opts.merge_overrides(&o);
     opts.name = o.name;
     hooks.extend_from(&rh);
-    self.server.register_route(&self.ctx, m, join_prefix(&self.prefix, p.into().as_str()), wrap_with_hooks(cb, hooks), opts)
+    self.server.register_route_with_state(&self.ctx, m, join_prefix(&self.prefix, p.into().as_str()), wrap_with_hooks(cb, hooks), opts, self.state.clone())
   }
   impl_route_methods!(group);
 }

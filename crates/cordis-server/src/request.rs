@@ -27,6 +27,15 @@ type InnerBytes = NativeBytes;
 #[cfg(target_arch = "wasm32")]
 type InnerBytes = Bytes;
 
+const UNLIMITED_BODY_LIMIT: usize = usize::MAX;
+#[inline]
+fn encode_body_limit(lim: BodyLimit) -> usize {
+  lim.as_option().map_or(UNLIMITED_BODY_LIMIT, |n| n.min(UNLIMITED_BODY_LIMIT - 1))
+}
+#[inline]
+fn decode_body_limit(raw: usize) -> Option<usize> {
+  (raw != UNLIMITED_BODY_LIMIT).then_some(raw)
+}
 pub(crate) fn payload_too_large() -> ServerError {
   ServerError::payload_too_large("Payload Too Large").with_code("PAYLOAD_TOO_LARGE")
 }
@@ -292,7 +301,7 @@ const TARGET_BYTE_LUT: [u8; 256] = {
 #[cfg(not(target_arch = "wasm32"))]
 enum RouteStep {
   Params(MatchedParams),
-  Step { params: Option<Arc<MatchedParams>>, route: Option<Arc<RouteDescriptor>> },
+  Step { params: Option<Arc<MatchedParams>>, route: Option<Arc<RouteDescriptor>>, state: Option<Arc<AppStateMap>> },
 }
 #[derive(Clone)]
 pub struct Request {
@@ -340,7 +349,7 @@ impl Request {
     Ok(self.with_header("content-type", "application/json").with_body(serde_json::to_vec(value).map_err(|e| ServerError::internal(e.to_string()))?))
   }
   pub fn with_body_limit(mut self, lim: BodyLimit) -> Self {
-    Arc::make_mut(&mut self.inner).body_limit.store(lim.as_option().unwrap_or(0), Ordering::Release);
+    Arc::make_mut(&mut self.inner).body_limit.store(encode_body_limit(lim), Ordering::Release);
     self
   }
   #[cfg(not(target_arch = "wasm32"))]
@@ -407,11 +416,26 @@ impl Request {
   pub fn has_ext<T: 'static>(&self) -> bool {
     self.inner.lazy.get().is_some_and(|l| read(&l.extensions).as_ref().is_some_and(|m| m.contains_key(&TypeId::of::<T>())))
   }
+  #[inline]
+  fn scoped_state(&self) -> Option<&AppStateMap> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(RouteStep::Step { state: Some(s), .. }) = self.step.as_deref() {
+      return Some(s);
+    }
+    None
+  }
   pub fn state<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
-    self.inner.lazy.get().and_then(|l| l.app_state.get()).and_then(|m| downcast_arc(m))
+    self.scoped_state().and_then(downcast_arc).or_else(|| self.inner.lazy.get().and_then(|l| l.app_state.get()).and_then(|m| downcast_arc(m)))
   }
   pub fn has_state<T: 'static>(&self) -> bool {
-    self.inner.lazy.get().and_then(|l| l.app_state.get()).is_some_and(|m| m.contains_key(&TypeId::of::<T>()))
+    self.scoped_state().is_some_and(|m| m.contains_key(&TypeId::of::<T>())) || self.inner.lazy.get().and_then(|l| l.app_state.get()).is_some_and(|m| m.contains_key(&TypeId::of::<T>()))
+  }
+  pub fn state_from<Outer, Inner>(&self) -> Option<Inner>
+  where
+    Outer: Send + Sync + 'static,
+    Inner: crate::extract::FromRef<Outer>,
+  {
+    self.state::<Outer>().map(|outer| Inner::from_ref(&outer))
   }
   pub fn signed_cookie_verified(&self, name: &str, ring: &http::cookie::CookieKeyRing) -> Option<http::cookie::VerifiedCookie<'_>> {
     http::cookie::verify_cookie_value(name, self.cookie(name)?, ring)
@@ -420,8 +444,7 @@ impl Request {
     self.signed_cookie_verified(name, ring).map(|v| v.value)
   }
   fn effective_body_limit(&self) -> Option<usize> {
-    let n = self.inner.body_limit.load(Ordering::Acquire);
-    (n > 0).then_some(n)
+    decode_body_limit(self.inner.body_limit.load(Ordering::Acquire))
   }
   pub fn query(&self) -> &[(String, String)] {
     if self.inner.path_len == self.inner.url.len() {
@@ -500,7 +523,7 @@ impl Request {
     const QMARK: u64 = u64::from_ne_bytes([b'?'; 8]);
     let path_len = http::find_byte_swar(url.as_bytes(), |w| cordis_integrity::ascii::has_zero_byte(w ^ QMARK), |b| b == b'?').unwrap_or(url.len());
     Self {
-      inner: Arc::new(Self::new_inner(method, url, path_len, headers, body, lim.as_option().unwrap_or(0), remote_ip)),
+      inner: Arc::new(Self::new_inner(method, url, path_len, headers, body, encode_body_limit(lim), remote_ip)),
       #[cfg(not(target_arch = "wasm32"))]
       step: None,
     }
@@ -714,8 +737,17 @@ impl Request {
     Self { inner: Arc::clone(&self.inner), step: Some(Arc::new(RouteStep::Params(params))) }
   }
   #[inline]
-  pub(crate) fn with_step(&self, params: Option<Arc<MatchedParams>>, route: Option<Arc<RouteDescriptor>>) -> Self {
-    Self { inner: Arc::clone(&self.inner), step: Some(Arc::new(RouteStep::Step { params, route })) }
+  pub(crate) fn with_step(&self, params: Option<Arc<MatchedParams>>, route: Option<Arc<RouteDescriptor>>, state: Option<Arc<AppStateMap>>) -> Self {
+    Self { inner: Arc::clone(&self.inner), step: Some(Arc::new(RouteStep::Step { params, route, state })) }
+  }
+  #[inline]
+  pub(crate) fn with_scoped_state(&self, state: Option<Arc<AppStateMap>>) -> Self {
+    let Some(state) = state else { return self.clone() };
+    let (params, route) = match self.step.as_deref() {
+      Some(RouteStep::Step { params, route, .. }) => (params.clone(), route.clone()),
+      _ => (None, None),
+    };
+    Self { inner: Arc::clone(&self.inner), step: Some(Arc::new(RouteStep::Step { params, route, state: Some(state) })) }
   }
 
   #[inline]
@@ -744,7 +776,7 @@ impl Request {
         prev
       })
     }
-    let prev_body_limit = swap_if(self.inner.body_limit.load(Ordering::Acquire), lim.as_option().unwrap_or(0), |v| self.inner.body_limit.store(v, Ordering::Release));
+    let prev_body_limit = swap_if(self.inner.body_limit.load(Ordering::Acquire), encode_body_limit(lim), |v| self.inner.body_limit.store(v, Ordering::Release));
     #[cfg(feature = "compression")]
     let prev_decompression =
       swap_if(self.inner.decompression_override.load(Ordering::Acquire), decomp.map_or(0, |b| 1 + u8::from(b)), |v| self.inner.decompression_override.store(v, Ordering::Release));
