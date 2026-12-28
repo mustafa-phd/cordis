@@ -675,7 +675,10 @@ mod imp {
           Ok(c) if c.is_empty() => continue,
           Ok(c) => return Ok(Some(c)),
           Err(StreamError::Closed) => {
-            (self.stream, self.future_trailers) = (None, self.body.take().map(types::IncomingBody::finish));
+            if let Some(stream) = self.stream.take() {
+              drop(stream);
+            }
+            self.future_trailers = self.body.take().map(types::IncomingBody::finish);
             return Ok(None);
           }
           Err(StreamError::LastOperationFailed(err)) => return Err(types::http_error_code(&err).map_or_else(|| transport_err("HTTP stream operation failed"), |c| map_error_code(&c))),
@@ -696,7 +699,11 @@ mod imp {
   }
   impl Drop for IncomingBodyStream {
     fn drop(&mut self) {
-      let _ = (self.stream.take(), self.future_trailers.take(), self.body.take().map(types::IncomingBody::finish));
+      if let Some(stream) = self.stream.take() {
+        drop(stream);
+      }
+      drop(self.future_trailers.take());
+      drop(self.body.take().map(types::IncomingBody::finish));
     }
   }
   impl OutgoingBodyWriter {

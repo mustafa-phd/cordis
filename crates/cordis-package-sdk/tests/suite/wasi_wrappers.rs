@@ -1271,3 +1271,65 @@ fn wasi_http_stateful_router_and_streaming_router() {
   let s_after = stateless_stream.handle_buffered(Request::get("/count/8")).expect("stream into_stateless");
   assert_eq!((s_after.status_code(), s_after.body_text().unwrap()), (200, "stream-gw:8:3"));
 }
+
+#[test]
+fn wasi_http_router_large_static_route_table_and_precedence() {
+  use cordis_package_sdk::wasi_http::Router;
+
+  const FLAT_ROUTES: usize = 1_024;
+  const SUB_ROUTES: usize = 256;
+
+  let mut router = Router::new();
+  for i in 0..FLAT_ROUTES {
+    let path = format!("/api/v1/resource_{i:04}");
+    router.get(&path, move |_, _| Response::text(format!("flat:{i}")));
+  }
+  // Overwrite an existing static route and register a second HTTP method on the same static path.
+  router
+    .get("/api/v1/resource_0512", |_, _| Response::text("flat:512:updated"))
+    .post("/api/v1/resource_0512", |_, _| Response::created("flat:512:post"))
+    // Register parameter and wildcard routes alongside the large static table to verify static precedence.
+    .get("/api/v1/:fallback_id", |_, p| Response::text(format!("param:{}", p.get("fallback_id").unwrap_or(""))))
+    .get("/api/*rest", |_, p| Response::text(format!("wild:{}", p.get("rest").unwrap_or(""))));
+
+  // Nest a sub-router with many static routes and scoped middleware (exercises StaticChildren::map_handlers and merge_from).
+  let mut sub = Router::new();
+  sub.middleware(|req, p, next| next(req, p).header("x-nested", "1"));
+  for i in 0..SUB_ROUTES {
+    let path = format!("/item_{i:03}/detail");
+    sub.get(&path, move |_, _| Response::text(format!("nested:{i}")));
+  }
+  // Also merge overlapping static siblings under /api/v1 via nest.
+  let mut extra_v1 = Router::new();
+  for i in 0..64usize {
+    let path = format!("/extra_{i:02}");
+    extra_v1.get(&path, move |_, _| Response::text(format!("extra:{i}")));
+  }
+  router.nest("/catalog", sub).nest("/api/v1", extra_v1);
+
+  // Verify every flat static route resolves accurately.
+  for i in 0..FLAT_ROUTES {
+    let resp = router.handle(Request::get(format!("/api/v1/resource_{i:04}")));
+    let expected = if i == 512 { String::from("flat:512:updated") } else { format!("flat:{i}") };
+    assert_eq!((resp.status_code(), resp.body_text().unwrap()), (200, expected.as_str()));
+  }
+
+  // Verify second method, 405 Allow header, param fallback, wildcard fallback, and 404 miss.
+  let post_512 = router.handle(Request::post("/api/v1/resource_0512"));
+  assert_eq!((post_512.status_code(), post_512.body_text().unwrap()), (201, "flat:512:post"));
+  let del_512 = router.handle(Request::delete("/api/v1/resource_0512"));
+  assert_eq!((del_512.status_code(), del_512.header_value("allow")), (405, Some("GET, HEAD, POST")));
+  assert_eq!(router.handle(Request::get("/api/v1/not_in_static_table")).body_text().unwrap(), "param:not_in_static_table");
+  assert_eq!(router.handle(Request::get("/api/v2/other/path")).body_text().unwrap(), "wild:v2/other/path");
+  assert_eq!(router.handle(Request::get("/completely/unknown")).status_code(), 404);
+
+  // Verify all nested and merged static routes resolve with their middleware intact.
+  for i in 0..SUB_ROUTES {
+    let resp = router.handle(Request::get(format!("/catalog/item_{i:03}/detail")));
+    assert_eq!((resp.status_code(), resp.body_text().unwrap(), resp.header_value("x-nested")), (200, format!("nested:{i}").as_str(), Some("1")));
+  }
+  for i in 0..64usize {
+    let resp = router.handle(Request::get(format!("/api/v1/extra_{i:02}")));
+    assert_eq!((resp.status_code(), resp.body_text().unwrap()), (200, format!("extra:{i}").as_str()));
+  }
+}

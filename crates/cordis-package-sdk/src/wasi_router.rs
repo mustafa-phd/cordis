@@ -174,8 +174,107 @@ impl<'a, 'p, H> MatchCtx<'a, 'p, '_, H> {
     self.fallback = Some(Box::new((fb, prefix)));
   }
 }
+#[inline(always)]
+fn hash_seg(bytes: &[u8]) -> u64 {
+  let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+  for &b in bytes {
+    h ^= u64::from(b);
+    h = h.wrapping_mul(0x0100_0000_01b3);
+  }
+  h ^= h >> 33;
+  h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+  h ^= h >> 33;
+  h
+}
+struct StaticSlot<H> {
+  hash: u64,
+  key: Box<str>,
+  node: TrieNode<H>,
+}
+struct StaticChildren<H> {
+  slots: Vec<Option<StaticSlot<H>>>,
+  len: usize,
+}
+impl<H> Default for StaticChildren<H> {
+  fn default() -> Self {
+    Self { slots: Vec::new(), len: 0 }
+  }
+}
+impl<H> StaticChildren<H> {
+  #[inline(always)]
+  fn is_empty(&self) -> bool {
+    self.len == 0
+  }
+  #[inline(always)]
+  fn find(&self, seg: &str) -> Option<&TrieNode<H>> {
+    let cap = self.slots.len();
+    if cap == 0 {
+      return None;
+    }
+    let hash = hash_seg(seg.as_bytes());
+    let mask = cap - 1;
+    let mut idx = (hash as usize) & mask;
+    loop {
+      match &self.slots[idx] {
+        Some(slot) if slot.hash == hash && slot.key.as_bytes() == seg.as_bytes() => return Some(&slot.node),
+        Some(_) => idx = (idx + 1) & mask,
+        None => return None,
+      }
+    }
+  }
+  fn grow(&mut self, new_cap: usize) {
+    let mut new_slots: Vec<Option<StaticSlot<H>>> = Vec::with_capacity(new_cap);
+    new_slots.resize_with(new_cap, || None);
+    let mask = new_cap - 1;
+    for slot in self.slots.drain(..).flatten() {
+      let mut idx = (slot.hash as usize) & mask;
+      while new_slots[idx].is_some() {
+        idx = (idx + 1) & mask;
+      }
+      new_slots[idx] = Some(slot);
+    }
+    self.slots = new_slots;
+  }
+  fn get_or_insert(&mut self, seg: &str) -> &mut TrieNode<H> {
+    if self.slots.is_empty() {
+      self.grow(4);
+    }
+    let hash = hash_seg(seg.as_bytes());
+    let mut mask = self.slots.len() - 1;
+    let mut idx = (hash as usize) & mask;
+    loop {
+      match &self.slots[idx] {
+        Some(slot) if slot.hash == hash && slot.key.as_bytes() == seg.as_bytes() => break,
+        Some(_) => idx = (idx + 1) & mask,
+        None => {
+          let cap = self.slots.len();
+          if self.len >= cap - (cap >> 2) {
+            self.grow(cap * 2);
+            mask = self.slots.len() - 1;
+            idx = (hash as usize) & mask;
+            while self.slots[idx].is_some() {
+              idx = (idx + 1) & mask;
+            }
+          }
+          self.len += 1;
+          return &mut self.slots[idx].insert(StaticSlot { hash, key: Box::from(seg), node: TrieNode::default() }).node;
+        }
+      }
+    }
+    match &mut self.slots[idx] {
+      Some(slot) => &mut slot.node,
+      None => unreachable!(),
+    }
+  }
+  fn map_handlers<H2>(self, wrap: &impl Fn(H) -> H2) -> StaticChildren<H2> {
+    StaticChildren { slots: self.slots.into_iter().map(|s| s.map(|slot| StaticSlot { hash: slot.hash, key: slot.key, node: slot.node.map_handlers(wrap) })).collect(), len: self.len }
+  }
+  fn into_iter(self) -> impl Iterator<Item = (Box<str>, TrieNode<H>)> {
+    self.slots.into_iter().flatten().map(|slot| (slot.key, slot.node))
+  }
+}
 struct TrieNode<H> {
-  static_children: Vec<(Box<str>, TrieNode<H>)>,
+  static_children: StaticChildren<H>,
   param_child: Option<Box<TrieNode<H>>>,
   wildcard_child: Option<Box<TrieNode<H>>>,
   exact_handlers: Vec<(Method, RouteEntry<H>)>,
@@ -184,7 +283,7 @@ struct TrieNode<H> {
 }
 impl<H> Default for TrieNode<H> {
   fn default() -> Self {
-    Self { static_children: Vec::new(), param_child: None, wildcard_child: None, exact_handlers: Vec::new(), any_handler: None, fallback: None }
+    Self { static_children: StaticChildren::default(), param_child: None, wildcard_child: None, exact_handlers: Vec::new(), any_handler: None, fallback: None }
   }
 }
 impl<H> TrieNode<H> {
@@ -192,15 +291,11 @@ impl<H> TrieNode<H> {
     if let Some((_, e)) = self.exact_handlers.iter_mut().find(|(m, _)| *m == method) { *e = entry } else { self.exact_handlers.push((method, entry)) }
   }
   fn get_or_insert_static(&mut self, seg: &str) -> &mut Self {
-    let i = self.static_children.iter().position(|(k, _)| &**k == seg).unwrap_or_else(|| {
-      self.static_children.push((Box::from(seg), Self::default()));
-      self.static_children.len() - 1
-    });
-    &mut self.static_children[i].1
+    self.static_children.get_or_insert(seg)
   }
   #[inline(always)]
   fn find_static(&self, seg: &str) -> Option<&Self> {
-    self.static_children.iter().find(|(k, _)| k.as_bytes() == seg.as_bytes()).map(|(_, c)| c)
+    self.static_children.find(seg)
   }
   fn insert(&mut self, path: &str, method: Option<Method>, handler: H) {
     let mut params = Vec::new();
@@ -228,7 +323,7 @@ impl<H> TrieNode<H> {
   fn map_handlers<H2>(self, wrap: &impl Fn(H) -> H2) -> TrieNode<H2> {
     let map_e = |e: RouteEntry<H>| RouteEntry { handler: wrap(e.handler), param_names: e.param_names };
     TrieNode {
-      static_children: self.static_children.into_iter().map(|(k, v)| (k, v.map_handlers(wrap))).collect(),
+      static_children: self.static_children.map_handlers(wrap),
       param_child: self.param_child.map(|c| Box::new(c.map_handlers(wrap))),
       wildcard_child: self.wildcard_child.map(|c| Box::new(c.map_handlers(wrap))),
       exact_handlers: self.exact_handlers.into_iter().map(|(m, e)| (m, map_e(e))).collect(),
