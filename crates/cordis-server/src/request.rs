@@ -249,16 +249,11 @@ impl Clone for RequestInner {
         let shared = match slot {
           NtexSlabBody::Shared(s) => Arc::clone(s),
           NtexSlabBody::Unique(_) => {
-            let prev = std::mem::replace(slot, NtexSlabBody::Shared(Arc::new(Mutex::new(None))));
-            if let NtexSlabBody::Unique(h) = prev
-              && let NtexSlabBody::Shared(ref s) = *slot
-            {
-              *lock(s) = Some(h);
+            let shared = Arc::new(Mutex::new(None));
+            if let NtexSlabBody::Unique(h) = std::mem::replace(slot, NtexSlabBody::Shared(Arc::clone(&shared))) {
+              *lock(&shared) = Some(h);
             }
-            match slot {
-              NtexSlabBody::Shared(s) => Arc::clone(s),
-              NtexSlabBody::Unique(_) => unreachable!(),
-            }
+            shared
           }
         };
         IncomingBody::NtexSlab(NtexSlabBody::Shared(shared))
@@ -312,7 +307,11 @@ pub struct Request {
 #[cfg(not(target_arch = "wasm32"))]
 const _: () = assert!(std::mem::size_of::<Request>() == 2 * std::mem::size_of::<usize>());
 macro_rules! verb_ctors {
-  ($($f:ident => $m:literal),* $(,)?) => { $(#[inline] pub fn $f(u: impl Into<String>) -> Self { Self::build(Cow::Borrowed($m), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None) })* };
+  ($($f:ident => $m:literal),* $(,)?) => {
+    $(#[inline] pub fn $f(u: impl Into<String>) -> Self {
+      Self::build(Cow::Borrowed($m), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None)
+    })*
+  };
 }
 impl Request {
   verb_ctors!(get => "GET", post => "POST", put => "PUT", patch => "PATCH", delete => "DELETE", head => "HEAD", options => "OPTIONS");
@@ -826,35 +825,68 @@ fn param_err(msg: impl Display) -> de::value::Error {
 #[derive(Clone, Copy)]
 struct ParamValueDeserializer<'de>(&'de str);
 macro_rules! impl_param_de {
-  (parse: $($fn_name:ident => $ty:ty, $visit:ident);* $(;)?) => { $(fn $fn_name<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> { v.$visit(self.0.parse::<$ty>().map_err(|e| param_err(format!("invalid route parameter '{}': {e}", self.0)))?) })* };
-  (unsupported: $($fn_name:ident($($arg:ident: $ty:ty),*) => $msg:literal);* $(;)?) => { $(fn $fn_name<V: Visitor<'de>>(self, $($arg: $ty,)* _: V) -> Result<V::Value, Self::Error> { Err(param_err($msg)) })* };
-  (forward: $($fn_name:ident);* $(;)?) => { $(fn $fn_name<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> { ParamValueDeserializer(self.single_value()?).$fn_name(v) })* };
-  (val_misc) => {
-    #[inline] fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> { v.visit_borrowed_str(self.0) }
-    fn deserialize_bytes<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> { v.visit_borrowed_bytes(self.0.as_bytes()) }
-    fn deserialize_byte_buf<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> { self.deserialize_bytes(v) }
-    fn deserialize_option<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> { v.visit_some(self) }
-    fn deserialize_unit<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> { if self.0.is_empty() { v.visit_unit() } else { Err(param_err(format!("expected empty unit parameter, got '{}'", self.0))) } }
-    fn deserialize_enum<V: Visitor<'de>>(self, _: &'static str, _: &'static [&'static str], v: V) -> Result<V::Value, Self::Error> { v.visit_enum(self.0.into_deserializer()) }
+  (parse: $($fn_name:ident => $ty:ty, $visit:ident);* $(;)?) => {
+    $(fn $fn_name<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+      v.$visit(self.0.parse::<$ty>().map_err(|e| param_err(format!("invalid route parameter '{}': {e}", self.0)))?)
+    })*
   };
-  (map_misc) => {
-    #[inline] fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> { v.visit_map(ParamsMapAccess { de: self, idx: 0, wildcard_done: false, pending_val: None }) }
-    fn deserialize_seq<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> { v.visit_seq(ParamsSeqAccess(self, 0, self.seq_len())) }
-    fn deserialize_tuple_struct<V: Visitor<'de>>(self, _: &'static str, len: usize, v: V) -> Result<V::Value, Self::Error> { self.deserialize_tuple(len, v) }
-    fn deserialize_enum<V: Visitor<'de>>(self, name: &'static str, variants: &'static [&'static str], v: V) -> Result<V::Value, Self::Error> { ParamValueDeserializer(self.single_value()?).deserialize_enum(name, variants, v) }
+  (unsupported: $($fn_name:ident($($arg:ident: $ty:ty),*) => $msg:literal);* $(;)?) => {
+    $(fn $fn_name<V: Visitor<'de>>(self, $($arg: $ty,)* _: V) -> Result<V::Value, Self::Error> {
+      Err(param_err($msg))
+    })*
   };
-  (common) => {
-    fn deserialize_unit_struct<V: Visitor<'de>>(self, _: &'static str, v: V) -> Result<V::Value, Self::Error> { self.deserialize_unit(v) }
-    fn deserialize_newtype_struct<V: Visitor<'de>>(self, _: &'static str, v: V) -> Result<V::Value, Self::Error> { v.visit_newtype_struct(self) }
-    fn deserialize_ignored_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> { v.visit_unit() }
+  (forward: $($fn_name:ident);* $(;)?) => {
+    $(fn $fn_name<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+      ParamValueDeserializer(self.single_value()?).$fn_name(v)
+    })*
   };
 }
 impl<'de> de::Deserializer<'de> for ParamValueDeserializer<'de> {
   type Error = de::value::Error;
   serde::forward_to_deserialize_any! { str string identifier }
-  impl_param_de!(common);
-  impl_param_de!(val_misc);
-  impl_param_de!(parse: deserialize_bool => bool, visit_bool; deserialize_i8 => i8, visit_i8; deserialize_i16 => i16, visit_i16; deserialize_i32 => i32, visit_i32; deserialize_i64 => i64, visit_i64; deserialize_i128 => i128, visit_i128; deserialize_u8 => u8, visit_u8; deserialize_u16 => u16, visit_u16; deserialize_u32 => u32, visit_u32; deserialize_u128 => u128, visit_u128; deserialize_f32 => f32, visit_f32; deserialize_f64 => f64, visit_f64);
+  #[inline]
+  fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+    v.visit_borrowed_str(self.0)
+  }
+  fn deserialize_bytes<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+    v.visit_borrowed_bytes(self.0.as_bytes())
+  }
+  fn deserialize_byte_buf<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+    self.deserialize_bytes(v)
+  }
+  fn deserialize_option<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+    v.visit_some(self)
+  }
+  fn deserialize_unit<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+    if self.0.is_empty() { v.visit_unit() } else { Err(param_err(format!("expected empty unit parameter, got '{}'", self.0))) }
+  }
+  fn deserialize_unit_struct<V: Visitor<'de>>(self, _: &'static str, v: V) -> Result<V::Value, Self::Error> {
+    self.deserialize_unit(v)
+  }
+  fn deserialize_newtype_struct<V: Visitor<'de>>(self, _: &'static str, v: V) -> Result<V::Value, Self::Error> {
+    v.visit_newtype_struct(self)
+  }
+  fn deserialize_ignored_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+    v.visit_unit()
+  }
+  fn deserialize_enum<V: Visitor<'de>>(self, _: &'static str, _: &'static [&'static str], v: V) -> Result<V::Value, Self::Error> {
+    v.visit_enum(self.0.into_deserializer())
+  }
+  impl_param_de!(
+    parse:
+      deserialize_bool => bool, visit_bool;
+      deserialize_i8 => i8, visit_i8;
+      deserialize_i16 => i16, visit_i16;
+      deserialize_i32 => i32, visit_i32;
+      deserialize_i64 => i64, visit_i64;
+      deserialize_i128 => i128, visit_i128;
+      deserialize_u8 => u8, visit_u8;
+      deserialize_u16 => u16, visit_u16;
+      deserialize_u32 => u32, visit_u32;
+      deserialize_u128 => u128, visit_u128;
+      deserialize_f32 => f32, visit_f32;
+      deserialize_f64 => f64, visit_f64
+  );
   #[inline]
   fn deserialize_u64<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
     let b = self.0.as_bytes();
@@ -866,7 +898,14 @@ impl<'de> de::Deserializer<'de> for ParamValueDeserializer<'de> {
     }
     v.visit_u64(self.0.parse::<u64>().map_err(|e| param_err(format!("invalid route parameter '{}': {e}", self.0)))?)
   }
-  impl_param_de!(unsupported: deserialize_seq() => "unsupported sequence inside single route parameter"; deserialize_tuple(_len: usize) => "unsupported tuple inside single route parameter"; deserialize_tuple_struct(_name: &'static str, _len: usize) => "unsupported tuple struct inside single route parameter"; deserialize_map() => "unsupported map inside single route parameter"; deserialize_struct(_name: &'static str, _fields: &'static [&'static str]) => "unsupported struct inside single route parameter");
+  impl_param_de!(
+    unsupported:
+      deserialize_seq() => "unsupported sequence inside single route parameter";
+      deserialize_tuple(_len: usize) => "unsupported tuple inside single route parameter";
+      deserialize_tuple_struct(_name: &'static str, _len: usize) => "unsupported tuple struct inside single route parameter";
+      deserialize_map() => "unsupported map inside single route parameter";
+      deserialize_struct(_name: &'static str, _fields: &'static [&'static str]) => "unsupported struct inside single route parameter"
+  );
   fn deserialize_char<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
     let mut c = self.0.chars();
     c.next().filter(|_| c.next().is_none()).map_or_else(|| Err(param_err(format!("invalid char route parameter '{}'", self.0))), |ch| v.visit_char(ch))
@@ -954,9 +993,35 @@ impl<'de> MapAccess<'de> for ParamsMapAccess<'de> {
 impl<'de> de::Deserializer<'de> for ParamsDeserializer<'de> {
   type Error = de::value::Error;
   serde::forward_to_deserialize_any! { map struct }
-  impl_param_de!(common);
-  impl_param_de!(map_misc);
-  impl_param_de!(forward: deserialize_bool; deserialize_i8; deserialize_i16; deserialize_i32; deserialize_i64; deserialize_i128; deserialize_u8; deserialize_u16; deserialize_u32; deserialize_u64; deserialize_u128; deserialize_f32; deserialize_f64; deserialize_char; deserialize_str; deserialize_string; deserialize_bytes; deserialize_byte_buf; deserialize_identifier);
+  #[inline]
+  fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+    v.visit_map(ParamsMapAccess { de: self, idx: 0, wildcard_done: false, pending_val: None })
+  }
+  fn deserialize_seq<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+    v.visit_seq(ParamsSeqAccess(self, 0, self.seq_len()))
+  }
+  fn deserialize_tuple_struct<V: Visitor<'de>>(self, _: &'static str, len: usize, v: V) -> Result<V::Value, Self::Error> {
+    self.deserialize_tuple(len, v)
+  }
+  fn deserialize_unit_struct<V: Visitor<'de>>(self, _: &'static str, v: V) -> Result<V::Value, Self::Error> {
+    self.deserialize_unit(v)
+  }
+  fn deserialize_newtype_struct<V: Visitor<'de>>(self, _: &'static str, v: V) -> Result<V::Value, Self::Error> {
+    v.visit_newtype_struct(self)
+  }
+  fn deserialize_ignored_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+    v.visit_unit()
+  }
+  fn deserialize_enum<V: Visitor<'de>>(self, name: &'static str, variants: &'static [&'static str], v: V) -> Result<V::Value, Self::Error> {
+    ParamValueDeserializer(self.single_value()?).deserialize_enum(name, variants, v)
+  }
+  impl_param_de!(
+    forward:
+      deserialize_bool; deserialize_i8; deserialize_i16; deserialize_i32; deserialize_i64; deserialize_i128;
+      deserialize_u8; deserialize_u16; deserialize_u32; deserialize_u64; deserialize_u128;
+      deserialize_f32; deserialize_f64; deserialize_char; deserialize_str; deserialize_string;
+      deserialize_bytes; deserialize_byte_buf; deserialize_identifier
+  );
   fn deserialize_option<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
     match self.seq_len() {
       0 => v.visit_none(),

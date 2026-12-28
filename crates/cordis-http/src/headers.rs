@@ -200,17 +200,19 @@ impl HttpHeaders {
     let drop_keys: Vec<_> = self.map.keys().filter(|k| !keep(k.as_str())).cloned().collect();
     (!drop_keys.is_empty()).then(|| drop_keys.into_iter().for_each(|k| Arc::make_mut(&mut self.map).remove(k)));
   }
+  fn append_all_to_ntex(&self, out: &mut ntex::http::HeaderMap) {
+    out.reserve(self.map.len());
+    self.map.iter().for_each(|(k, v)| out.append(k.clone(), v.clone()));
+  }
   pub fn write_to_ntex(&self, out: &mut ntex::http::HeaderMap) {
     bail_if!(self.map.is_empty());
     bail_if!(out.is_empty(), *out = (*self.map).clone());
-    out.reserve(self.map.len());
-    self.map.iter().for_each(|(k, v)| out.append(k.clone(), v.clone()));
+    self.append_all_to_ntex(out);
   }
   pub fn write_owned_to_ntex(self, out: &mut ntex::http::HeaderMap) {
     bail_if!(self.map.is_empty());
     bail_if!(out.is_empty(), *out = Arc::unwrap_or_clone(self.map));
-    out.reserve(self.map.len());
-    self.map.iter().for_each(|(k, v)| out.append(k.clone(), v.clone()));
+    self.append_all_to_ntex(out);
   }
   pub fn set_ntex_if_absent_batch(&mut self, extra: Option<(&HeaderName, &HeaderValue)>, pairs: &[(HeaderName, HeaderValue)]) {
     let missing = usize::from(extra.is_some_and(|(k, _)| !self.map.contains_key(k))) + pairs.iter().filter(|(k, _)| !self.map.contains_key(k)).count();

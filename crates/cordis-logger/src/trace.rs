@@ -440,6 +440,14 @@ impl PartialEq for Span {
     self.context == other.context && self.meta == other.meta
   }
 }
+macro_rules! span_getters {
+  (const: $($fn_name:ident -> $ty:ty : $($path:ident).+),* $(,)?) => {
+    $(pub const fn $fn_name(&self) -> $ty { self.$($path).+ })*
+  };
+  ($($fn_name:ident -> $ty:ty : |$s:ident| $body:expr),* $(,)?) => {
+    $(pub fn $fn_name(&self) -> $ty { let $s = self; $body })*
+  };
+}
 impl Span {
   fn with_meta(context: SpanContext, name: impl Into<Arc<str>>, fields: Option<SpanFieldsArc>) -> Self {
     let arc = name.into();
@@ -452,7 +460,9 @@ impl Span {
   pub const fn from_context(context: SpanContext) -> Self {
     Self { context, meta: None, lifecycle: None }
   }
-
+  pub const fn new(trace_id: [u8; 16], span_id: [u8; 8], trace_flags: u8) -> Self {
+    Self::from_context(SpanContext::new(trace_id, span_id, trace_flags))
+  }
   pub fn with_logger(mut self, logger: &Logger) -> Self {
     if !self.context.is_valid() {
       return self;
@@ -469,96 +479,58 @@ impl Span {
     self.lifecycle = Some(lc);
     self
   }
-
-  pub const fn new(trace_id: [u8; 16], span_id: [u8; 8], trace_flags: u8) -> Self {
-    Self::from_context(SpanContext::new(trace_id, span_id, trace_flags))
-  }
-
   pub fn from_traceparent(header: &str) -> Option<Self> {
     Some(Self::from_context(SpanContext::from_traceparent(header)?.child()))
   }
-
-  pub fn to_traceparent(&self) -> Option<String> {
-    self.context.to_traceparent()
-  }
-
   pub fn root() -> Self {
     Self::from_context(SpanContext::generate())
   }
-
   pub fn named(name: impl Into<Arc<str>>) -> Self {
     Self::with_meta(SpanContext::generate(), name, None)
   }
-
   pub fn current_or_root() -> Self {
     Self::current().map_or_else(Self::root, |s| s.child())
   }
-
   pub fn current_or_root_named(name: impl Into<Arc<str>>) -> Self {
     if let Some(s) = Self::current() { s.child_named(name) } else { Self::named(name) }
   }
-
   pub fn current() -> Option<Self> {
     CURRENT_SPAN.try_with(|s| (s.state.get(), s.ctx.get())).ok().and_then(|(st, context)| {
       (st != 0).then(|| Self { context, meta: (st == 2).then(|| CURRENT_SPAN_META.try_with(|m| m.take().inspect(|c| m.set(Some(Arc::clone(c))))).ok().flatten()).flatten(), lifecycle: None })
     })
   }
-
   pub fn named_with_fields<K: Into<String>>(name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Self {
     Self::with_meta(SpanContext::generate(), name, build_span_fields(None, fields))
   }
-
   pub fn from_context_named<K: Into<String>>(context: SpanContext, name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Self {
     Self::with_meta(context, name, build_span_fields(None, fields))
   }
-
   pub fn current_or_root_named_with_fields<K: Into<String>>(name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Self {
     if let Some(s) = Self::current() { s.child_named_with_fields(name, fields) } else { Self::named_with_fields(name, fields) }
   }
-
   pub fn child_named_with_fields<K: Into<String>>(&self, name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Self {
     Self::with_meta(self.context.child(), name, build_span_fields(self.context.is_valid().then(|| self.meta_fields()).flatten(), fields))
   }
-
-  pub const fn context(&self) -> SpanContext {
-    self.context
-  }
-
-  pub const fn trace_id(&self) -> [u8; 16] {
-    self.context.trace_id
-  }
-
-  pub const fn span_id(&self) -> [u8; 8] {
-    self.context.span_id
-  }
-
-  pub const fn trace_flags(&self) -> u8 {
-    self.context.trace_flags
-  }
-
-  pub fn child(&self) -> Self {
-    Self { context: self.context.child(), meta: self.context.is_valid().then(|| self.meta.clone()).flatten(), lifecycle: None }
-  }
-
   pub fn child_named(&self, name: impl Into<Arc<str>>) -> Self {
     Self::with_meta(self.context.child(), name, self.context.is_valid().then(|| self.meta_fields().cloned()).flatten())
   }
-
-  pub fn name(&self) -> Option<&str> {
-    self.meta.as_deref().map(|m| m.name.as_ref())
-  }
-
-  pub fn fields(&self) -> SpanFields<'_> {
-    SpanFields { node: self.meta_fields().map(Arc::as_ref) }
-  }
-
   pub fn field(&self, key: &str) -> Option<&LogValue> {
     self.meta_fields().and_then(|n| n.get(key))
   }
-
-  pub fn fields_strong_count(&self) -> usize {
-    self.meta_fields().map_or(0, Arc::strong_count)
-  }
+  span_getters!(
+    const:
+      context -> SpanContext: context,
+      trace_id -> [u8; 16]: context.trace_id,
+      span_id -> [u8; 8]: context.span_id,
+      trace_flags -> u8: context.trace_flags,
+  );
+  span_getters!(
+    to_traceparent -> Option<String>: |s| s.context.to_traceparent(),
+    child -> Self: |s| Self { context: s.context.child(), meta: s.context.is_valid().then(|| s.meta.clone()).flatten(), lifecycle: None },
+    name -> Option<&str>: |s| s.meta.as_deref().map(|m| m.name.as_ref()),
+    fields -> SpanFields<'_>: |s| SpanFields { node: s.meta_fields().map(Arc::as_ref) },
+    fields_strong_count -> usize: |s| s.meta_fields().map_or(0, Arc::strong_count),
+  );
 
   pub fn fields_chain_depth(&self) -> usize {
     self.meta_fields().map_or(0, |n| usize::from(n.depth))

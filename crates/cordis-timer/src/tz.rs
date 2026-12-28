@@ -565,7 +565,7 @@ fn parse_uint_prefix<'a>(s: &'a str, max_digits: usize, max_val: u32, label: &st
   let bytes = s.as_bytes();
   let len = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
   ensure!(len > 0 && len <= max_digits, tz_err("invalid numeric field", full));
-  let val = bytes[..len].iter().try_fold(0u32, |acc, &b| acc.checked_mul(10)?.checked_add(u32::from(b - b'0'))).ok_or_else(|| tz_err("numeric overflow", full))?;
+  let val = crate::cron::parse_ascii_u32(&bytes[..len]).ok_or_else(|| tz_err("numeric overflow", full))?;
   ensure!(val <= max_val, tz_err(label, full));
   Ok((val, &s[len..]))
 }

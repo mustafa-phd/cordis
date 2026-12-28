@@ -1,7 +1,6 @@
-#![allow(dead_code)]
-
 #[cfg(feature = "static-files")]
 use std::collections::VecDeque;
+#[cfg(feature = "static-files")]
 use std::path::Path;
 #[cfg(feature = "static-files")]
 use std::path::PathBuf;
@@ -452,6 +451,7 @@ impl TestResponse {
     assert_hdrs(&self.headers, expected)
   }
 
+  #[cfg(feature = "cors")]
   pub fn has_vary(&self, token: &str) -> bool {
     self.headers.get_all("vary").iter().any(|v| v.eq_ignore_ascii_case(token))
   }
@@ -466,7 +466,7 @@ impl serde::Serialize for FailingSerialize {
 
 #[cfg(feature = "static-files")]
 pub struct StaticApp {
-  pub dir: TempDir,
+  _dir: TempDir,
   pub ctx: Context,
   pub server: Server,
   _mount: cordis_fs::MountGuard,
@@ -485,7 +485,7 @@ impl StaticApp {
     let dir = TempDir::new(prefix);
     write_files(dir.path(), files);
     let (ctx, server, _mount) = mount_static(dir.path(), provider, srv_cfg, cfg_fn).await;
-    Self { dir, ctx, server, _mount }
+    Self { _dir: dir, ctx, server, _mount }
   }
 
   pub async fn dispose(self) {
@@ -632,6 +632,7 @@ pub async fn check_405(srv: &Server, req: TestRequest, allow: &str) {
   assert_eq!((r.status, r.header("allow").as_deref()), (405, Some(allow)));
 }
 
+#[cfg(feature = "compression")]
 pub fn echo_stream_route(srv: &Server, ctx: &Context, path: &str) {
   srv
     .on(ctx, "POST", path, |req, res| async move {
@@ -654,6 +655,7 @@ pub async fn collect_stream(mut stream: BoxByteStream) -> Vec<u8> {
   out
 }
 
+#[cfg(feature = "compression")]
 pub async fn assert_stream_err(mut stream: BoxByteStream, needle: &str) {
   let mut saw_err = false;
   while let Some(item) = stream.next().await {
@@ -666,6 +668,7 @@ pub async fn assert_stream_err(mut stream: BoxByteStream, needle: &str) {
   assert!(saw_err && stream.next().await.is_none(), "expected immediate termination after error {needle:?}");
 }
 
+#[cfg(feature = "static-files")]
 pub fn write_files(root: &Path, files: &[(&str, &[u8])]) {
   for &(rel, data) in files {
     let p = root.join(rel);
@@ -801,6 +804,7 @@ pub fn prefix_text_fallback(server: &Server, ctx: &Context, prefix: impl Into<St
   server.prefix_fallback(ctx, prefix.into(), Arc::new(move |_, _, _| Box::pin(async move { Ok(Some(HttpResponseData::text(status, body))) })), RouteOptions::new()).unwrap()
 }
 
+#[cfg(any(feature = "static-files", feature = "acl"))]
 pub fn root_text_fallback(server: &Server, ctx: &Context, status: u16, body: &'static str) -> Arc<FallbackHandle> {
   server.fallback(ctx, Arc::new(move |_, _, _| Box::pin(async move { Ok(Some(HttpResponseData::text(status, body))) }))).unwrap()
 }
@@ -958,6 +962,7 @@ pub async fn send_raw(server: &Server, wire: &[u8]) -> Vec<u8> {
   raw
 }
 
+#[cfg(feature = "compression")]
 pub async fn send_raw_chunked<C: AsRef<[u8]>>(server: &Server, head: &[u8], chunks: &[C]) -> Vec<u8> {
   let mut stream = open_raw(server, head).await;
   for piece in chunks {
@@ -1047,6 +1052,7 @@ fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
   }
 }
 
+#[cfg(not(feature = "json"))]
 #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct DecodedLegacyError {
   pub status: u16,
@@ -1054,6 +1060,7 @@ pub struct DecodedLegacyError {
   pub code: Option<String>,
 }
 
+#[cfg(not(feature = "json"))]
 #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct DecodedProblemDetailsError {
   pub kind: String,

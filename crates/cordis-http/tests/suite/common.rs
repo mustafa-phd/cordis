@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -76,6 +74,7 @@ pub fn http_chunked_response(chunks: &[&[u8]]) -> Vec<u8> {
   encode_chunked_wire("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", chunks)
 }
 
+#[cfg(feature = "compression")]
 pub fn http_chunked_encoded(encoding: &str, chunks: &[&[u8]]) -> Vec<u8> {
   encode_chunked_wire(&format!("HTTP/1.1 200 OK\r\nContent-Encoding: {encoding}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"), chunks)
 }
@@ -104,6 +103,7 @@ pub fn assert_timeout(err: &HttpError, expected_ms: u64) {
   assert_eq!(err.timeout_ms(), Some(expected_ms), "expected timeout_ms={expected_ms}, got: {err}");
 }
 
+#[cfg(feature = "tls")]
 pub fn assert_status_err(err: &HttpError, expected_status: u16) {
   assert_err_code(err, HttpErrorCode::StatusError);
   assert_eq!(err.status(), Some(expected_status), "expected status={expected_status}, got: {err}");
@@ -278,6 +278,7 @@ pub async fn spawn_forward_proxy(keep_alive: bool) -> ForwardProxy {
   ForwardProxy { server, hits, req_lines, auths }
 }
 
+#[cfg(feature = "tls")]
 pub async fn spawn_connect_proxy(expected_auth: Option<String>) -> (TestServer, Arc<std::sync::Mutex<Vec<String>>>) {
   let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
   let seen_s = Arc::clone(&seen);
@@ -343,6 +344,7 @@ impl TestRequest {
     self.headers.get(&name.to_ascii_lowercase()).and_then(|v| v.first()).map(String::as_str)
   }
 
+  #[cfg(feature = "json")]
   pub fn headers_all(&self, name: &str) -> &[String] {
     self.headers.get(&name.to_ascii_lowercase()).map_or(&[], Vec::as_slice)
   }
@@ -465,6 +467,7 @@ pub fn http_redirect_response(status: u16, location: &str, extra_headers: &[(&st
   http_raw_response(status, &headers, b"")
 }
 
+#[cfg(feature = "tls")]
 pub fn parse_header_map(raw_head: &str) -> (String, HashMap<String, String>) {
   let mut lines = raw_head.split("\r\n");
   let req_line = lines.next().unwrap_or("").to_owned();
@@ -474,6 +477,7 @@ pub fn parse_header_map(raw_head: &str) -> (String, HashMap<String, String>) {
 
 pub type HttpReply = (u16, Vec<(String, String)>, Vec<u8>);
 
+#[cfg(feature = "compression")]
 pub fn prng_bytes(mut state: u64, len: usize, mask: u8) -> Vec<u8> {
   (0..len)
     .map(|_| {
@@ -507,7 +511,6 @@ pub struct RawReq {
   pub headers: Vec<(String, String)>,
   pub body: Vec<u8>,
   pub hit: usize,
-  pub conn_hit: usize,
 }
 impl RawReq {
   pub fn header(&self, name: &str) -> Option<&str> {
@@ -624,12 +627,11 @@ impl RouteServer {
     spawn_raw_server_at(bind_addr, move |mut sock| {
       let (routes, fallback, hits) = (Arc::clone(&routes), Arc::clone(&fallback), Arc::clone(&hits));
       async move {
-        let (mut leftover, mut conn_hit) = (Vec::new(), 0usize);
+        let mut leftover = Vec::new();
         while let Some((req_line, headers, body)) = read_http_request(&mut sock, &mut leftover).await {
           let mut parts = req_line.split_whitespace();
           let (method, path) = (parts.next().unwrap_or("GET").to_owned(), parts.next().unwrap_or("/").to_owned());
-          let req = RawReq { method, path, req_line, headers, body, hit: hits.fetch_add(1, Ordering::SeqCst), conn_hit };
-          conn_hit += 1;
+          let req = RawReq { method, path, req_line, headers, body, hit: hits.fetch_add(1, Ordering::SeqCst) };
           let handler = routes.iter().find(|(m, p, _)| m.is_none_or(|m| m.eq_ignore_ascii_case(&req.method)) && req.path == *p).map_or(&fallback, |(_, _, h)| h);
           match handler(&req) {
             RouteAction::Send { bytes, keep_alive } => {
@@ -884,6 +886,7 @@ pub async fn spawn_keep_alive_server(tag: &'static str) -> KeepAliveServer {
   KeepAliveServer { server, total_reqs, close_headers_seen, eof_rx }
 }
 
+#[cfg(feature = "tls")]
 pub fn read_sync_http_head(stream: &mut impl io::Read, buf: &mut Vec<u8>) -> Option<(String, HashMap<String, String>)> {
   let mut tmp = [0u8; 4096];
   let head_end = loop {

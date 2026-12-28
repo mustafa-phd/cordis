@@ -274,35 +274,87 @@ macro_rules! impl_route_methods {
   (server) => { impl_route_methods!(@emit (ctx: &Context,) (ctx,) register_route register_route_with_hooks fallback); };
   (group) => { impl_route_methods!(@emit () () register_http register_http_with_hooks fallback); };
   (@emit ($($ca:ident: $ct:ty,)?) ($($cp:ident,)?) $reg:ident $regh:ident $fb:ident) => {
-    pub fn on<F, Fut>(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, h: F) -> RouteRes where F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static { self.on_with_options($($cp,)? m, p, RouteOptions::new(), h) }
-    pub fn on_with_options<F, Fut>(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, o: RouteOptions, h: F) -> RouteRes where F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static { self.$reg($($cp,)? m, p, async_handler(h), o) }
-    pub fn on_with_hooks<F, Fut>(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, o: RouteOptions, hooks: RouteHooks, h: F) -> RouteRes where F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static { self.$regh($($cp,)? m, p, async_handler(h), o, hooks) }
-    pub fn handle<H, T: 'static>(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, h: H) -> RouteRes where H: Handler<T> { self.handle_with_options($($cp,)? m, p, RouteOptions::new(), h) }
-    pub fn handle_with_options<H, T: 'static>(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, o: RouteOptions, h: H) -> RouteRes where H: Handler<T> { self.$reg($($cp,)? m, p, typed_handler(h), o) }
-    impl_route_methods!(@verbs ($($ca: $ct,)?) ($($cp,)?) $reg: get/get_async=>"GET", post/post_async=>"POST", put/put_async=>"PUT", patch/patch_async=>"PATCH", delete/delete_async=>"DELETE", head/head_async=>"HEAD", options/options_async=>"OPTIONS", all/all_async=>"ALL");
-    pub fn register_wasm_route(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, h: WasmPluginHandler, o: RouteOptions) -> RouteRes { self.register_typed_wasm_route($($cp,)? m, p, Arc::new(move |env| { let h = Arc::clone(&h); Box::pin(async move { Ok(HttpResponseEnvelope::from_postcard(&h(env.to_postcard()?).await?)?) }) }), o) }
-    pub fn register_typed_wasm_route(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, h: WasmHttpHandler, o: RouteOptions) -> RouteRes { self.$reg($($cp,)? m, p, typed_wasm_middleware(h), o) }
-    pub fn fallback_async<F, Fut>(&self, $($ca: $ct,)? h: F) -> Res<Arc<FallbackHandle>> where F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static { self.$fb($($cp,)? async_handler(h)) }
-    pub fn fallback_typed_wasm(&self, $($ca: $ct,)? h: WasmHttpHandler) -> Res<Arc<FallbackHandle>> { self.$fb($($cp,)? typed_wasm_middleware(h)) }
+    pub fn on<F, Fut>(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, h: F) -> RouteRes
+    where F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static {
+      self.on_with_options($($cp,)? m, p, RouteOptions::new(), h)
+    }
+    pub fn on_with_options<F, Fut>(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, o: RouteOptions, h: F) -> RouteRes
+    where F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static {
+      self.$reg($($cp,)? m, p, async_handler(h), o)
+    }
+    pub fn on_with_hooks<F, Fut>(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, o: RouteOptions, hooks: RouteHooks, h: F) -> RouteRes
+    where F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static {
+      self.$regh($($cp,)? m, p, async_handler(h), o, hooks)
+    }
+    pub fn handle<H, T: 'static>(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, h: H) -> RouteRes where H: Handler<T> {
+      self.handle_with_options($($cp,)? m, p, RouteOptions::new(), h)
+    }
+    pub fn handle_with_options<H, T: 'static>(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, o: RouteOptions, h: H) -> RouteRes where H: Handler<T> {
+      self.$reg($($cp,)? m, p, typed_handler(h), o)
+    }
+    impl_route_methods!(
+      @verbs ($($ca: $ct,)?) ($($cp,)?) $reg:
+      get/get_async=>"GET", post/post_async=>"POST", put/put_async=>"PUT", patch/patch_async=>"PATCH",
+      delete/delete_async=>"DELETE", head/head_async=>"HEAD", options/options_async=>"OPTIONS", all/all_async=>"ALL"
+    );
+    pub fn register_wasm_route(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, h: WasmPluginHandler, o: RouteOptions) -> RouteRes {
+      self.register_typed_wasm_route($($cp,)? m, p, Arc::new(move |env| {
+        let h = Arc::clone(&h);
+        Box::pin(async move { Ok(HttpResponseEnvelope::from_postcard(&h(env.to_postcard()?).await?)?) })
+      }), o)
+    }
+    pub fn register_typed_wasm_route(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, h: WasmHttpHandler, o: RouteOptions) -> RouteRes {
+      self.$reg($($cp,)? m, p, typed_wasm_middleware(h), o)
+    }
+    pub fn fallback_async<F, Fut>(&self, $($ca: $ct,)? h: F) -> Res<Arc<FallbackHandle>>
+    where F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static {
+      self.$fb($($cp,)? async_handler(h))
+    }
+    pub fn fallback_typed_wasm(&self, $($ca: $ct,)? h: WasmHttpHandler) -> Res<Arc<FallbackHandle>> {
+      self.$fb($($cp,)? typed_wasm_middleware(h))
+    }
   };
   (@verbs $ca:tt $cp:tt $reg:ident: $($f:ident/$fa:ident=>$m:literal),*) => { $(impl_route_methods!(@v $ca $cp $reg $f/$fa=>$m);)* };
   (@v ($($ca:ident: $ct:ty,)?) ($($cp:ident,)?) $reg:ident $f:ident/$fa:ident=>$m:literal) => {
     pub fn $f(&self, $($ca: $ct,)? p: impl Into<RoutePath>, h: HttpMiddleware, o: RouteOptions) -> RouteRes { self.$reg($($cp,)? $m, p, h, o) }
-    pub fn $fa<F, Fut>(&self, $($ca: $ct,)? p: impl Into<RoutePath>, h: F) -> RouteRes where F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static { self.on($($cp,)? $m, p, h) }
+    pub fn $fa<F, Fut>(&self, $($ca: $ct,)? p: impl Into<RoutePath>, h: F) -> RouteRes
+    where F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static {
+      self.on($($cp,)? $m, p, h)
+    }
   };
 }
 macro_rules! impl_hook_builders {
   (server) => {
-    pub fn pre_handler<F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static>(&self, ctx: &Context, h: F) -> Res<Arc<ServerHookHandle>> { self.register_global_hook(ctx, "server.pre_handler", |hooks, id| hooks.pre_handlers.push((id, Arc::new(move |req, res| Box::pin(h(req, res)))))) }
-    pub fn middleware(&self, ctx: &Context, mw: HttpMiddleware) -> Res<Arc<ServerHookHandle>> { self.register_global_hook(ctx, "server.middleware", |hooks, id| hooks.middlewares.push((id, mw))) }
-    pub fn wrap<F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static>(&self, ctx: &Context, f: F) -> Res<Arc<ServerHookHandle>> { self.middleware(ctx, async_middleware(f)) }
-    pub fn on_send<F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static>(&self, ctx: &Context, h: F) -> Res<Arc<ServerHookHandle>> { self.register_global_hook(ctx, "server.on_send", |hooks, id| hooks.on_send.push((id, Arc::new(move |req, res| Box::pin(h(req, res)))))) }
+    pub fn pre_handler<F, Fut>(&self, ctx: &Context, h: F) -> Res<Arc<ServerHookHandle>>
+    where F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static {
+      self.register_global_hook(ctx, "server.pre_handler", |hooks, id| hooks.pre_handlers.push((id, Arc::new(move |req, res| Box::pin(h(req, res))))))
+    }
+    pub fn middleware(&self, ctx: &Context, mw: HttpMiddleware) -> Res<Arc<ServerHookHandle>> {
+      self.register_global_hook(ctx, "server.middleware", |hooks, id| hooks.middlewares.push((id, mw)))
+    }
+    pub fn wrap<F, Fut>(&self, ctx: &Context, f: F) -> Res<Arc<ServerHookHandle>>
+    where F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static {
+      self.middleware(ctx, async_middleware(f))
+    }
+    pub fn on_send<F, Fut>(&self, ctx: &Context, h: F) -> Res<Arc<ServerHookHandle>>
+    where F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static {
+      self.register_global_hook(ctx, "server.on_send", |hooks, id| hooks.on_send.push((id, Arc::new(move |req, res| Box::pin(h(req, res))))))
+    }
   };
   ($($f:ident)?) => {
-    pub fn pre_handler<F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static>(mut self, h: F) -> Self { self$(.$f)?.pre_handlers.push(Arc::new(move |req, res| Box::pin(h(req, res)))); self }
+    pub fn pre_handler<F, Fut>(mut self, h: F) -> Self
+    where F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static {
+      self$(.$f)?.pre_handlers.push(Arc::new(move |req, res| Box::pin(h(req, res)))); self
+    }
     pub fn middleware(mut self, mw: HttpMiddleware) -> Self { self$(.$f)?.middlewares.push(mw); self }
-    pub fn wrap<F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static>(mut self, f: F) -> Self { self$(.$f)?.middlewares.push(async_middleware(f)); self }
-    pub fn on_send<F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<()>> + Send + 'static>(mut self, h: F) -> Self { self$(.$f)?.on_send.push(Arc::new(move |req, res| Box::pin(h(req, res)))); self }
+    pub fn wrap<F, Fut>(mut self, f: F) -> Self
+    where F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static {
+      self$(.$f)?.middlewares.push(async_middleware(f)); self
+    }
+    pub fn on_send<F, Fut>(mut self, h: F) -> Self
+    where F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<()>> + Send + 'static {
+      self$(.$f)?.on_send.push(Arc::new(move |req, res| Box::pin(h(req, res)))); self
+    }
   };
 }
 #[derive(Clone)]

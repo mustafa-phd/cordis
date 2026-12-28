@@ -71,40 +71,25 @@ pub(super) trait RepeatTask<Fut>: Send + 'static {
   where
     Fut: Future<Output = Out> + Send + 'static;
 }
-pub(super) struct ZeroArgTask<F>(pub(super) F);
-impl<F: FnMut() -> Fut + Send + 'static, Fut> RepeatTask<Fut> for ZeroArgTask<F> {
-  fn into_repeat_fn<Out: IntoRunOutcome + Send + 'static>(mut self) -> RepeatTaskFn
-  where
-    Fut: Future<Output = Out> + Send + 'static,
-  {
-    (
-      false,
-      Box::new(move |_| {
-        Box::pin({
-          let f = (self.0)();
-          async move { f.await.into_run_outcome() }
-        })
-      }),
-    )
-  }
+macro_rules! impl_repeat_task {
+  ($name:ident, $has_ctx:expr, ($($arg:ty)?), |$f:ident, $jctx:ident| $call:expr) => {
+    pub(super) struct $name<F>(pub(super) F);
+    impl<F: FnMut($($arg)?) -> Fut + Send + 'static, Fut> RepeatTask<Fut> for $name<F> {
+      fn into_repeat_fn<Out: IntoRunOutcome + Send + 'static>(mut self) -> RepeatTaskFn
+      where
+        Fut: Future<Output = Out> + Send + 'static,
+      {
+        ($has_ctx, Box::new(move |$jctx| {
+          let $f = &mut self.0;
+          let fut = $call;
+          Box::pin(async move { fut.await.into_run_outcome() })
+        }))
+      }
+    }
+  };
 }
-pub(super) struct CtxTask<F>(pub(super) F);
-impl<F: FnMut(JobContext) -> Fut + Send + 'static, Fut> RepeatTask<Fut> for CtxTask<F> {
-  fn into_repeat_fn<Out: IntoRunOutcome + Send + 'static>(mut self) -> RepeatTaskFn
-  where
-    Fut: Future<Output = Out> + Send + 'static,
-  {
-    (
-      true,
-      Box::new(move |jctx| {
-        Box::pin({
-          let f = (self.0)(jctx.expect("job_ctx"));
-          async move { f.await.into_run_outcome() }
-        })
-      }),
-    )
-  }
-}
+impl_repeat_task!(ZeroArgTask, false, (), |f, _jctx| f());
+impl_repeat_task!(CtxTask, true, (JobContext), |f, jctx| f(jctx.expect("job_ctx")));
 pub(super) trait IntoRunOutcome {
   fn into_run_outcome(self) -> RunOutcome;
 }

@@ -56,7 +56,10 @@ macro_rules! header_patch_builders {
     pub fn user_agent(self, v: impl Into<String>) -> Self { self.header("user-agent", v) }
     pub fn bearer_auth(self, tok: impl AsRef<str>) -> Self { self.header("authorization", format!("Bearer {}", tok.as_ref())) }
     pub fn basic_auth<U: AsRef<str>, P: AsRef<str>>(self, u: U, p: Option<P>) -> Self { self.header("authorization", encode_basic_auth(u.as_ref(), p.as_ref().map_or("", AsRef::as_ref))) }
-    duration_setters!(timeout_duration => timeout, connect_timeout_duration => connect_timeout, headers_timeout_duration => headers_timeout, body_timeout_duration => body_timeout, pool_idle_timeout_duration => pool_idle_timeout);
+    duration_setters!(
+      timeout_duration => timeout, connect_timeout_duration => connect_timeout, headers_timeout_duration => headers_timeout,
+      body_timeout_duration => body_timeout, pool_idle_timeout_duration => pool_idle_timeout
+    );
   };
 }
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -110,11 +113,15 @@ impl HttpConfig {
   option_setters!(
     timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, redirect: RedirectMode,
     max_redirects: usize, max_body_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize,
-    keep_alive: bool, pool_idle_timeout: u64, pool_max_idle_per_host: usize, retry: RetryConfig, tls: HttpTlsConfig, proxy: ProxyConfig, block_private_ips: bool, allow_loopback: bool, https_only: bool,
+    keep_alive: bool, pool_idle_timeout: u64, pool_max_idle_per_host: usize, retry: RetryConfig, tls: HttpTlsConfig,
+    proxy: ProxyConfig, block_private_ips: bool, allow_loopback: bool, https_only: bool,
   );
   header_patch_builders!(headers);
   effective_getters!(
-    def: [effective_keep_alive => keep_alive: bool = true, effective_pool_max_idle_per_host => pool_max_idle_per_host: usize = DEFAULT_POOL_MAX_IDLE_PER_HOST, effective_auto_decompress => auto_decompress: bool = true, effective_https_only => https_only: bool = false];
+    def: [
+      effective_keep_alive => keep_alive: bool = true, effective_pool_max_idle_per_host => pool_max_idle_per_host: usize = DEFAULT_POOL_MAX_IDLE_PER_HOST,
+      effective_auto_decompress => auto_decompress: bool = true, effective_https_only => https_only: bool = false
+    ];
     nz: [effective_max_body_bytes => max_body_bytes = DEFAULT_MAX_BODY_BYTES, effective_max_decompression_ratio => max_decompression_ratio = DEFAULT_MAX_DECOMPRESSION_RATIO];
     alias: [with_tls => tls: HttpTlsConfig, with_proxy => proxy: ProxyConfig]
   );
@@ -192,7 +199,11 @@ macro_rules! req_cfg_setters {
 impl RequestConfig {
   default_new!();
   req_cfg_setters!(
-    cfg: [timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, max_redirects: usize, max_body_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize, pool_idle_timeout: u64, pool_max_idle_per_host: usize, retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig];
+    cfg: [
+      timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, max_redirects: usize, max_body_bytes: usize,
+      auto_decompress: bool, max_decompression_ratio: usize, pool_idle_timeout: u64, pool_max_idle_per_host: usize,
+      retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig
+    ];
     own: [signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook];
     dual: [redirect: RedirectMode, block_private_ips: bool, allow_loopback: bool];
     body_res: [#[cfg(feature = "json")] json, form]

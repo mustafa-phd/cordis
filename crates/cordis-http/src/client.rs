@@ -456,7 +456,7 @@ impl RequestBuilder<'_> {
       pool_idle_timeout: u64, pool_idle_timeout_duration: Duration, pool_max_idle_per_host: usize,
       redirect: RedirectMode, max_redirects: usize, max_body_bytes: usize, auto_decompress: bool,
       max_decompression_ratio: usize, retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig,
-      block_private_ips: bool, allow_loopback: bool, https_only: bool, signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook
+      block_private_ips: bool, allow_loopback: bool, https_only: bool, signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook, multipart: crate::multipart::Form
     ];
     two: [header, append_header, param];
     body_res: [#[cfg(feature = "json")] json, postcard, form]
@@ -466,10 +466,6 @@ impl RequestBuilder<'_> {
   }
   pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut self, p: I) -> Self {
     (self.req = self.req.form_pairs(p), self).1
-  }
-  pub fn multipart(mut self, form: crate::multipart::Form) -> Self {
-    self.req = self.req.multipart(form);
-    self
   }
   pub fn try_clone(&self) -> Option<Self> {
     Some(Self { http: self.http, method: self.method.clone(), url: self.url.clone(), req: self.req.try_clone()?, build_err: self.build_err.clone() })

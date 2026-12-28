@@ -122,7 +122,9 @@ macro_rules! req_body_variants {
     $($(#[$m])* pub fn $f(data: impl Into<$ty>) -> Self { Self::$v { data: data.into(), content_type: None } }
       $(#[$m])* pub fn $fct(data: impl Into<$ty>, ct: impl Into<Cow<'static, str>>) -> Self { Self::$v { data: data.into(), content_type: Some(ct.into()) } })*
     $($(#[$sm])* pub fn $sf<S: Stream<Item = Result<$sty, HttpError>> + Send + 'static>(s: S, ct: Option<String>) -> Self { Self::$sfl(s, ct, None) }
-      $(#[$sm])* pub fn $sfl<S: Stream<Item = Result<$sty, HttpError>> + Send + 'static>(s: S, content_type: Option<String>, content_length: Option<u64>) -> Self { Self::$sv { stream: Arc::new(Mutex::new(Some(Box::pin(s)))), content_type: content_type.map(Cow::Owned), content_length } }
+      $(#[$sm])* pub fn $sfl<S: Stream<Item = Result<$sty, HttpError>> + Send + 'static>(s: S, content_type: Option<String>, content_length: Option<u64>) -> Self {
+        Self::$sv { stream: Arc::new(Mutex::new(Some(Box::pin(s)))), content_type: content_type.map(Cow::Owned), content_length }
+      }
       $(#[$sm])* pub fn $stake(&self) -> Option<$box> { match self { Self::$sv { stream, .. } => stream.lock().ok().and_then(|mut g| g.take()), _ => None } })*
   };
 }
@@ -377,8 +379,16 @@ pub struct HttpResponse {
   remote_addr: Option<SocketAddr>,
 }
 macro_rules! resp_accessors {
-  (opt: [$($wf:ident => $f:ident : $t:ty),*]; preds: [$($pf:ident => $lo:literal .. $hi:literal),*]; field: [$($gf:ident -> $gt:ty),*]; body_fwd: [$($bf:ident -> $bt:ty : $bm:ident),*]; dec: [$($(#[$dm:meta])* $df:ident => $dfn:ident),*]) => {
+  (
+    opt: [$($wf:ident => $f:ident : $t:ty),*];
+    val: [$($vf:ident => $vfield:ident : $vt:ty = $vexpr:expr),*];
+    preds: [$($pf:ident => $lo:literal .. $hi:literal),*];
+    field: [$($gf:ident -> $gt:ty),*];
+    body_fwd: [$($bf:ident -> $bt:ty : $bm:ident),*];
+    dec: [$($(#[$dm:meta])* $df:ident => $dfn:ident),*]
+  ) => {
     $(pub fn $wf(mut self, v: $t) -> Self { self.$f = Some(v); self })*
+    $(pub fn $vf(mut self, v: $vt) -> Self { self.$vfield = $vexpr(v); self })*
     $(pub fn $pf(&self) -> bool { ($lo..$hi).contains(&self.status) })*
     $(pub fn $gf(&self) -> $gt { self.$gf })*
     $(pub fn $bf(&self) -> $bt { self.body.$bm() })*
@@ -388,6 +398,7 @@ macro_rules! resp_accessors {
 impl HttpResponse {
   resp_accessors!(
     opt: [with_meta => meta: HttpRequestMeta, with_version => version: HttpVersion, with_remote_addr => remote_addr: SocketAddr];
+    val: [with_headers => headers: HttpHeaders = std::convert::identity, with_url => url: impl Into<String> = Into::into];
     preds: [is_informational => 100..200, is_success => 200..300, is_redirection => 300..400, is_client_error => 400..500, is_server_error => 500..600];
     field: [version -> Option<HttpVersion>, remote_addr -> Option<SocketAddr>];
     body_fwd: [content_length -> Option<u64>: content_length, stream -> BoxByteStream: into_stream, cancel -> (): cancel];
@@ -405,14 +416,8 @@ impl HttpResponse {
   pub fn with_max_body_bytes(mut self, m: Option<usize>) -> Self {
     (self.body.set_max_body_bytes(m), self).1
   }
-  pub fn with_headers(mut self, h: HttpHeaders) -> Self {
-    (self.headers = h, self).1
-  }
   pub fn with_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self {
     (self.headers.append(k, v), self).1
-  }
-  pub fn with_url(mut self, u: impl Into<String>) -> Self {
-    (self.url = u.into(), self).1
   }
   pub async fn chunk(&mut self) -> Result<Option<Bytes>, HttpError> {
     self.body.chunk().await

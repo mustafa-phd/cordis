@@ -38,6 +38,11 @@ struct JobContextInner(u64, Option<Arc<str>>, u64, i64, i64, bool, Option<Instan
 /// Execution context passed to context-aware scheduled timer jobs.
 #[derive(Debug, Clone)]
 pub struct JobContext(Arc<JobContextInner>);
+macro_rules! field_getters {
+  ($($vis:vis $fn_name:ident -> $ty:ty : |$s:ident| $body:expr),* $(,)?) => {
+    $(#[inline] $vis fn $fn_name(&self) -> $ty { let $s = self; $body })*
+  };
+}
 impl JobContext {
   pub(super) fn new(s: &JobState, run_number: u64, scheduled_ms: i64, fire_ms: i64, manual: bool, deadline: Option<Instant>) -> Self {
     Self(Arc::new(JobContextInner(s.0, s.name_arc(), run_number, scheduled_ms, fire_ms, manual, deadline, AtomicBool::new(false), Notify::new())))
@@ -45,30 +50,16 @@ impl JobContext {
   pub(super) fn cancel(&self) {
     (!self.0.7.swap(true, Ordering::AcqRel)).then(|| self.0.8.notify_waiters());
   }
-  pub fn job_id(&self) -> u64 {
-    self.0.0
-  }
-  pub fn run_number(&self) -> u64 {
-    self.0.2
-  }
-  pub fn scheduled_fire_time_ms(&self) -> i64 {
-    self.0.3
-  }
-  pub fn fire_time_ms(&self) -> i64 {
-    self.0.4
-  }
-  pub fn is_manual_trigger(&self) -> bool {
-    self.0.5
-  }
-  pub fn deadline(&self) -> Option<Instant> {
-    self.0.6
-  }
-  pub fn name(&self) -> Option<&str> {
-    self.0.1.as_deref()
-  }
-  pub fn is_cancelled(&self) -> bool {
-    self.0.7.load(Ordering::Acquire)
-  }
+  field_getters!(
+    pub job_id -> u64: |s| s.0.0,
+    pub run_number -> u64: |s| s.0.2,
+    pub scheduled_fire_time_ms -> i64: |s| s.0.3,
+    pub fire_time_ms -> i64: |s| s.0.4,
+    pub is_manual_trigger -> bool: |s| s.0.5,
+    pub deadline -> Option<Instant>: |s| s.0.6,
+    pub name -> Option<&str>: |s| s.0.1.as_deref(),
+    pub is_cancelled -> bool: |s| s.0.7.load(Ordering::Acquire),
+  );
   pub async fn cancelled(&self) {
     wait_until(&self.0.8, || self.is_cancelled()).await;
   }
@@ -156,42 +147,23 @@ impl JobState {
   pub(super) fn transition_flags(&self, set_mask: u8, clear_mask: u8) -> u8 {
     self.3[1].try_update(Ordering::AcqRel, Ordering::Acquire, |c| Some((c | set_mask) & !clear_mask).filter(|&n| n != c)).unwrap_or_else(|c| c)
   }
-  #[inline]
-  pub(super) fn name(&self) -> Option<&str> {
-    self.2.as_deref().and_then(|e| e.0.as_deref())
-  }
-  #[inline]
-  pub(super) fn group(&self) -> Option<&str> {
-    self.2.as_deref().and_then(|e| e.1.as_deref())
-  }
-  #[inline]
-  pub(super) fn name_arc(&self) -> Option<Arc<str>> {
-    self.2.as_deref().and_then(|e| e.0.clone())
-  }
-  #[inline]
-  pub(super) fn group_arc(&self) -> Option<Arc<str>> {
-    self.2.as_deref().and_then(|e| e.1.clone())
-  }
-  #[inline]
-  pub(super) fn opts(&self) -> Option<&JobOptions> {
-    self.2.as_deref().map(|e| &e.2)
-  }
-  #[inline]
-  pub(super) fn exclusion_calendar(&self) -> Option<&ExclusionCalendar> {
-    self.opts().and_then(|o| o.exclusion_calendar.as_deref())
-  }
-  #[inline]
-  pub(super) fn overlap_policy(&self) -> OverlapPolicy {
-    self.opts().and_then(|o| o.overlap).unwrap_or_default()
-  }
-  #[inline]
-  pub(super) fn kind(&self) -> TimerKind {
-    [TimerKind::After, TimerKind::Every, TimerKind::Cron][self.3[0].load(Ordering::Acquire).min(2) as usize]
-  }
-  #[inline]
-  pub(super) fn has_reached_max_runs(&self) -> bool {
-    self.opts().and_then(|o| o.max_runs).is_some_and(|max| self.runs() >= max)
-  }
+  field_getters!(
+    pub(super) name -> Option<&str>: |s| s.2.as_deref().and_then(|e| e.0.as_deref()),
+    pub(super) group -> Option<&str>: |s| s.2.as_deref().and_then(|e| e.1.as_deref()),
+    pub(super) name_arc -> Option<Arc<str>>: |s| s.2.as_deref().and_then(|e| e.0.clone()),
+    pub(super) group_arc -> Option<Arc<str>>: |s| s.2.as_deref().and_then(|e| e.1.clone()),
+    pub(super) opts -> Option<&JobOptions>: |s| s.2.as_deref().map(|e| &e.2),
+    pub(super) exclusion_calendar -> Option<&ExclusionCalendar>: |s| s.opts().and_then(|o| o.exclusion_calendar.as_deref()),
+    pub(super) overlap_policy -> OverlapPolicy: |s| s.opts().and_then(|o| o.overlap).unwrap_or_default(),
+    pub(super) kind -> TimerKind: |s| [TimerKind::After, TimerKind::Every, TimerKind::Cron][s.3[0].load(Ordering::Acquire).min(2) as usize],
+    pub(super) has_reached_max_runs -> bool: |s| s.opts().and_then(|o| o.max_runs).is_some_and(|max| s.runs() >= max),
+    pub(super) is_active -> bool: |s| !s.has_flag(FLAG_CANCELLED | FLAG_FINISHED) && !s.7.is_aborted(),
+    pub(super) is_paused -> bool: |s| s.has_flag(FLAG_PAUSED) && s.is_active(),
+    pub(super) runs -> u64: |s| s.5[0].load(Ordering::Acquire),
+    pub(super) cancel_grace_period -> Option<Duration>: |s| s.opts().and_then(|o| o.cancel_grace_period),
+    pub(super) max_concurrent_runs -> usize: |s| s.opts().and_then(|o| o.max_concurrent_runs).unwrap_or(DEFAULT_MAX_CONCURRENT_RUNS),
+    pub(super) max_pending_triggers -> u32: |s| s.opts().and_then(|o| o.max_pending_triggers).unwrap_or(DEFAULT_MAX_PENDING_TRIGGERS),
+  );
   #[inline]
   pub(super) fn is_within_end_at(&self, ts_ms: i64) -> bool {
     self.opts().and_then(|o| o.end_at_ms).is_none_or(|end| ts_ms <= end)
@@ -199,30 +171,6 @@ impl JobState {
   #[inline]
   pub(super) fn has_flag(&self, mask: u8) -> bool {
     self.3[1].load(Ordering::Acquire) & mask != 0
-  }
-  #[inline]
-  pub(super) fn is_active(&self) -> bool {
-    !self.has_flag(FLAG_CANCELLED | FLAG_FINISHED) && !self.7.is_aborted()
-  }
-  #[inline]
-  pub(super) fn is_paused(&self) -> bool {
-    self.has_flag(FLAG_PAUSED) && self.is_active()
-  }
-  #[inline]
-  pub(super) fn runs(&self) -> u64 {
-    self.5[0].load(Ordering::Acquire)
-  }
-  #[inline]
-  pub(super) fn cancel_grace_period(&self) -> Option<Duration> {
-    self.opts().and_then(|o| o.cancel_grace_period)
-  }
-  #[inline]
-  pub(super) fn max_concurrent_runs(&self) -> usize {
-    self.opts().and_then(|o| o.max_concurrent_runs).unwrap_or(DEFAULT_MAX_CONCURRENT_RUNS)
-  }
-  #[inline]
-  pub(super) fn max_pending_triggers(&self) -> u32 {
-    self.opts().and_then(|o| o.max_pending_triggers).unwrap_or(DEFAULT_MAX_PENDING_TRIGGERS)
   }
   #[inline]
   pub(super) fn defers_schedule_while_running(&self, flags: u8) -> bool {
@@ -306,48 +254,22 @@ impl TimerHandle {
     #[cfg(feature = "cron-tz")]
     dst_policy => dst_policy: DstPolicy,
   );
-  pub fn id(&self) -> u64 {
-    self.0.as_deref().map_or(0, |s| s.0)
-  }
-  pub fn exclusion_calendar(&self) -> Option<Arc<ExclusionCalendar>> {
-    self.0.as_deref().and_then(JobState::opts).and_then(|o| o.exclusion_calendar.clone())
-  }
-  pub fn name(&self) -> Option<&str> {
-    self.0.as_deref().and_then(JobState::name)
-  }
-  pub fn group(&self) -> Option<&str> {
-    self.0.as_deref().and_then(JobState::group)
-  }
-  pub fn kind(&self) -> Option<TimerKind> {
-    self.0.as_deref().map(JobState::kind)
-  }
-  pub fn is_cancelled(&self) -> bool {
-    self.0.as_deref().is_none_or(JobState::is_cancelled)
-  }
-  pub fn is_active(&self) -> bool {
-    self.0.as_deref().is_some_and(JobState::is_active)
-  }
-  pub fn is_paused(&self) -> bool {
-    self.0.as_deref().is_some_and(JobState::is_paused)
-  }
-  pub fn is_running(&self) -> bool {
-    self.0.as_deref().is_some_and(JobState::is_running)
-  }
-  pub fn next_run(&self) -> Option<i64> {
-    self.0.as_deref().and_then(JobState::next_run_ms)
-  }
-  pub fn previous_run(&self) -> Option<i64> {
-    self.0.as_deref().and_then(|s| load_ts(&s.4[1]))
-  }
-  pub fn runs(&self) -> u64 {
-    self.0.as_deref().map_or(0, JobState::runs)
-  }
-  pub fn error_count(&self) -> u64 {
-    self.0.as_deref().map_or(0, |s| s.5[1].load(Ordering::Acquire))
-  }
-  pub fn consecutive_failures(&self) -> u64 {
-    self.0.as_deref().map_or(0, |s| s.5[2].load(Ordering::Acquire))
-  }
+  field_getters!(
+    pub id -> u64: |h| h.0.as_deref().map_or(0, |s| s.0),
+    pub exclusion_calendar -> Option<Arc<ExclusionCalendar>>: |h| h.0.as_deref().and_then(JobState::opts).and_then(|o| o.exclusion_calendar.clone()),
+    pub name -> Option<&str>: |h| h.0.as_deref().and_then(JobState::name),
+    pub group -> Option<&str>: |h| h.0.as_deref().and_then(JobState::group),
+    pub kind -> Option<TimerKind>: |h| h.0.as_deref().map(JobState::kind),
+    pub is_cancelled -> bool: |h| h.0.as_deref().is_none_or(JobState::is_cancelled),
+    pub is_active -> bool: |h| h.0.as_deref().is_some_and(JobState::is_active),
+    pub is_paused -> bool: |h| h.0.as_deref().is_some_and(JobState::is_paused),
+    pub is_running -> bool: |h| h.0.as_deref().is_some_and(JobState::is_running),
+    pub next_run -> Option<i64>: |h| h.0.as_deref().and_then(JobState::next_run_ms),
+    pub previous_run -> Option<i64>: |h| h.0.as_deref().and_then(|s| load_ts(&s.4[1])),
+    pub runs -> u64: |h| h.0.as_deref().map_or(0, JobState::runs),
+    pub error_count -> u64: |h| h.0.as_deref().map_or(0, |s| s.5[1].load(Ordering::Acquire)),
+    pub consecutive_failures -> u64: |h| h.0.as_deref().map_or(0, |s| s.5[2].load(Ordering::Acquire)),
+  );
   pub fn last_error_at(&self) -> Option<i64> {
     self.0.as_deref().and_then(|s| load_ts(&s.4[2]))
   }
