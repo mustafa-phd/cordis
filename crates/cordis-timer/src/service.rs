@@ -130,68 +130,35 @@ pub struct JobOptions {
   /// Optional cooperative cancellation grace period before an in-flight context-aware run is dropped.
   pub cancel_grace_period: Option<Duration>,
 }
+macro_rules! job_option_setters {
+  ($( $(#[$meta:meta])* $fn_name:ident => $field:ident : into $ty:ty ),* $(,)?) => {
+    $( $(#[$meta])* pub fn $fn_name(mut self, value: impl Into<$ty>) -> Self { self.$field = Some(value.into()); self } )*
+  };
+  ($( $(#[$meta:meta])* $fn_name:ident => $field:ident : $ty:ty ),* $(,)?) => {
+    $( $(#[$meta])* pub fn $fn_name(mut self, value: $ty) -> Self { self.$field = Some(value); self } )*
+  };
+}
 impl JobOptions {
   pub fn new() -> Self {
     Self::default()
   }
-  pub fn with_name(mut self, value: impl Into<String>) -> Self {
-    self.name = Some(value.into());
-    self
-  }
-  pub fn with_group(mut self, value: impl Into<String>) -> Self {
-    self.group = Some(value.into());
-    self
-  }
-  pub fn with_max_runs(mut self, value: u64) -> Self {
-    self.max_runs = Some(value);
-    self
-  }
-  pub fn with_start_at_ms(mut self, value: i64) -> Self {
-    self.start_at_ms = Some(value);
-    self
-  }
-  pub fn with_end_at_ms(mut self, value: i64) -> Self {
-    self.end_at_ms = Some(value);
-    self
-  }
-  pub fn with_misfire(mut self, value: MisfirePolicy) -> Self {
-    self.misfire = Some(value);
-    self
-  }
-  pub fn with_run_timeout(mut self, value: Duration) -> Self {
-    self.run_timeout = Some(value);
-    self
-  }
-  pub fn with_jitter(mut self, value: Duration) -> Self {
-    self.jitter = Some(value);
-    self
-  }
-  pub fn with_failure_policy(mut self, value: FailurePolicy) -> Self {
-    self.failure_policy = Some(value);
-    self
-  }
-  pub fn with_max_consecutive_failures(mut self, value: u64) -> Self {
-    self.max_consecutive_failures = Some(value);
-    self
-  }
-  pub fn with_overlap(mut self, value: OverlapPolicy) -> Self {
-    self.overlap = Some(value);
-    self
-  }
-  pub fn with_cancel_grace_period(mut self, value: Duration) -> Self {
-    self.cancel_grace_period = Some(value);
-    self
-  }
-  #[cfg(feature = "cron-tz")]
-  pub fn with_timezone(mut self, value: CronTimeZone) -> Self {
-    self.timezone = Some(value);
-    self
-  }
-  #[cfg(feature = "cron-tz")]
-  pub fn with_dst_policy(mut self, value: DstPolicy) -> Self {
-    self.dst_policy = Some(value);
-    self
-  }
+  job_option_setters!(with_name => name: into String, with_group => group: into String);
+  job_option_setters!(
+    with_max_runs => max_runs: u64,
+    with_start_at_ms => start_at_ms: i64,
+    with_end_at_ms => end_at_ms: i64,
+    with_misfire => misfire: MisfirePolicy,
+    with_run_timeout => run_timeout: Duration,
+    with_jitter => jitter: Duration,
+    with_failure_policy => failure_policy: FailurePolicy,
+    with_max_consecutive_failures => max_consecutive_failures: u64,
+    with_overlap => overlap: OverlapPolicy,
+    with_cancel_grace_period => cancel_grace_period: Duration,
+    #[cfg(feature = "cron-tz")]
+    with_timezone => timezone: CronTimeZone,
+    #[cfg(feature = "cron-tz")]
+    with_dst_policy => dst_policy: DstPolicy,
+  );
 }
 /// Schedule specification for [`TimerService::schedule_in`], [`TimerHandle::reschedule`], and [`TimerService::reschedule_by_name`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,72 +227,37 @@ pub enum TimerRemovalReason {
   FailureStopped = 5,
   Drained = 6,
 }
-/// Payload emitted by [`TimerStartedEvent`] when a timer job begins executing a run.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TimerStartedPayload {
-  pub job_id: u64,
-  pub name: Option<Arc<str>>,
-  pub group: Option<Arc<str>>,
-  pub kind: TimerKind,
-  pub timestamp_ms: i64,
-  pub run_number: u64,
-  pub is_manual_trigger: bool,
+macro_rules! define_timer_event_payloads {
+  ($( $(#[$meta:meta])* $name:ident { $($field:ident : $ty:ty),* $(,)? } ),* $(,)?) => {
+    $(
+      $(#[$meta])*
+      #[derive(Debug, Clone, PartialEq, Eq)]
+      pub struct $name {
+        pub job_id: u64,
+        pub name: Option<Arc<str>>,
+        pub group: Option<Arc<str>>,
+        pub kind: TimerKind,
+        pub timestamp_ms: i64,
+        $( pub $field: $ty, )*
+      }
+      impl $name {
+        fn new(s: &JobState, timestamp_ms: i64, $($field: $ty),*) -> Self {
+          Self { job_id: s.0, name: s.name_arc(), group: s.group_arc(), kind: s.kind(), timestamp_ms, $($field),* }
+        }
+      }
+    )*
+  };
 }
-impl TimerStartedPayload {
-  fn new(s: &JobState, timestamp_ms: i64, run_number: u64, is_manual_trigger: bool) -> Self {
-    Self { job_id: s.0, name: s.name_arc(), group: s.group_arc(), kind: s.kind(), timestamp_ms, run_number, is_manual_trigger }
-  }
-}
-/// Payload emitted by [`TimerCompletedEvent`] when a timer job run completes successfully.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TimerCompletedPayload {
-  pub job_id: u64,
-  pub name: Option<Arc<str>>,
-  pub group: Option<Arc<str>>,
-  pub kind: TimerKind,
-  pub timestamp_ms: i64,
-  pub run_number: u64,
-  pub duration: Duration,
-}
-impl TimerCompletedPayload {
-  fn new(s: &JobState, timestamp_ms: i64, run_number: u64, duration: Duration) -> Self {
-    Self { job_id: s.0, name: s.name_arc(), group: s.group_arc(), kind: s.kind(), timestamp_ms, run_number, duration }
-  }
-}
-/// Payload emitted by [`TimerFailedEvent`] when a timer job run fails with an error, panic, or timeout.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TimerFailedPayload {
-  pub job_id: u64,
-  pub name: Option<Arc<str>>,
-  pub group: Option<Arc<str>>,
-  pub kind: TimerKind,
-  pub timestamp_ms: i64,
-  pub run_number: u64,
-  pub duration: Duration,
-  pub consecutive_failures: u64,
-  pub reason: TimerFailureReason,
-}
-impl TimerFailedPayload {
-  fn new(s: &JobState, timestamp_ms: i64, run_number: u64, duration: Duration, consecutive_failures: u64, reason: TimerFailureReason) -> Self {
-    Self { job_id: s.0, name: s.name_arc(), group: s.group_arc(), kind: s.kind(), timestamp_ms, run_number, duration, consecutive_failures, reason }
-  }
-}
-/// Payload emitted by [`TimerRemovedEvent`] when a timer job reaches a terminal state and leaves the scheduler.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TimerRemovedPayload {
-  pub job_id: u64,
-  pub name: Option<Arc<str>>,
-  pub group: Option<Arc<str>>,
-  pub kind: TimerKind,
-  pub timestamp_ms: i64,
-  pub runs: u64,
-  pub reason: TimerRemovalReason,
-}
-impl TimerRemovedPayload {
-  fn new(s: &JobState, timestamp_ms: i64, runs: u64, reason: TimerRemovalReason) -> Self {
-    Self { job_id: s.0, name: s.name_arc(), group: s.group_arc(), kind: s.kind(), timestamp_ms, runs, reason }
-  }
-}
+define_timer_event_payloads!(
+  /// Payload emitted by [`TimerStartedEvent`] when a timer job begins executing a run.
+  TimerStartedPayload { run_number: u64, is_manual_trigger: bool },
+  /// Payload emitted by [`TimerCompletedEvent`] when a timer job run completes successfully.
+  TimerCompletedPayload { run_number: u64, duration: Duration },
+  /// Payload emitted by [`TimerFailedEvent`] when a timer job run fails with an error, panic, or timeout.
+  TimerFailedPayload { run_number: u64, duration: Duration, consecutive_failures: u64, reason: TimerFailureReason },
+  /// Payload emitted by [`TimerRemovedEvent`] when a timer job reaches a terminal state and leaves the scheduler.
+  TimerRemovedPayload { runs: u64, reason: TimerRemovalReason },
+);
 cordis_core::event_key!(
   /// Event emitted when a scheduled timer job starts executing a run.
   pub TimerStartedEvent => "timer/started", TimerStartedPayload
@@ -581,45 +513,33 @@ impl JobState {
 /// Cancellable, controllable handle returned by timer scheduling methods.
 #[derive(Debug, Clone)]
 pub struct TimerHandle(Option<Arc<JobState>>);
+macro_rules! timer_handle_opt_getters {
+  ($( $(#[$meta:meta])* $fn_name:ident => $field:ident : $ty:ty ),* $(,)?) => {
+    $(
+      $(#[$meta])*
+      pub fn $fn_name(&self) -> Option<$ty> {
+        self.0.as_deref().and_then(JobState::opts).and_then(|o| o.$field)
+      }
+    )*
+  };
+}
 impl TimerHandle {
-  pub fn max_runs(&self) -> Option<u64> {
-    self.0.as_deref().and_then(JobState::opts).and_then(|o| o.max_runs)
-  }
-  pub fn start_at(&self) -> Option<i64> {
-    self.0.as_deref().and_then(JobState::opts).and_then(|o| o.start_at_ms)
-  }
-  pub fn end_at(&self) -> Option<i64> {
-    self.0.as_deref().and_then(JobState::opts).and_then(|o| o.end_at_ms)
-  }
-  pub fn misfire(&self) -> Option<MisfirePolicy> {
-    self.0.as_deref().and_then(JobState::opts).and_then(|o| o.misfire)
-  }
-  pub fn run_timeout(&self) -> Option<Duration> {
-    self.0.as_deref().and_then(JobState::opts).and_then(|o| o.run_timeout)
-  }
-  pub fn jitter(&self) -> Option<Duration> {
-    self.0.as_deref().and_then(JobState::opts).and_then(|o| o.jitter)
-  }
-  pub fn failure_policy(&self) -> Option<FailurePolicy> {
-    self.0.as_deref().and_then(JobState::opts).and_then(|o| o.failure_policy)
-  }
-  pub fn max_consecutive_failures(&self) -> Option<u64> {
-    self.0.as_deref().and_then(JobState::opts).and_then(|o| o.max_consecutive_failures)
-  }
-  pub fn overlap(&self) -> Option<OverlapPolicy> {
-    self.0.as_deref().and_then(JobState::opts).and_then(|o| o.overlap)
-  }
-  pub fn cancel_grace_period(&self) -> Option<Duration> {
-    self.0.as_deref().and_then(JobState::opts).and_then(|o| o.cancel_grace_period)
-  }
-  #[cfg(feature = "cron-tz")]
-  pub fn timezone(&self) -> Option<CronTimeZone> {
-    self.0.as_deref().and_then(JobState::opts).and_then(|o| o.timezone)
-  }
-  #[cfg(feature = "cron-tz")]
-  pub fn dst_policy(&self) -> Option<DstPolicy> {
-    self.0.as_deref().and_then(JobState::opts).and_then(|o| o.dst_policy)
-  }
+  timer_handle_opt_getters!(
+    max_runs => max_runs: u64,
+    start_at => start_at_ms: i64,
+    end_at => end_at_ms: i64,
+    misfire => misfire: MisfirePolicy,
+    run_timeout => run_timeout: Duration,
+    jitter => jitter: Duration,
+    failure_policy => failure_policy: FailurePolicy,
+    max_consecutive_failures => max_consecutive_failures: u64,
+    overlap => overlap: OverlapPolicy,
+    cancel_grace_period => cancel_grace_period: Duration,
+    #[cfg(feature = "cron-tz")]
+    timezone => timezone: CronTimeZone,
+    #[cfg(feature = "cron-tz")]
+    dst_policy => dst_policy: DstPolicy,
+  );
   pub fn id(&self) -> u64 {
     self.0.as_deref().map_or(0, |s| s.0)
   }
@@ -1130,6 +1050,13 @@ impl ShardInner {
       let c = &mut self.4.0[usize::from(is_repeat)];
       *c = if add { *c + 1 } else { *c - 1 };
     }
+  }
+  fn cancel_slot(&mut self, id: u64, shard: &Shard) -> (bool, Option<EvictedJob>, bool) {
+    self
+      .get_by_id(id)
+      .filter(|(_, j)| j.0.is_active())
+      .map(|(s, r)| (r.0.set_removal_reason(TimerRemovalReason::Cancelled), (s, r.0.mark_terminal(FLAG_CANCELLED, Some(shard)).0)).1)
+      .map_or((false, None, false), |(slot, notify)| self.evict_slot(slot, shard, true).map_or((notify, None, false), |(ev, top)| (notify, Some(ev), top)))
   }
   fn terminal_evict_slot(&mut self, slot: usize, shard: &Shard, mask: u8) -> Option<EvictedJob> {
     let _ = self.get_slot_mut(slot).map(|j| j.0.mark_terminal(mask, Some(shard)));
@@ -1825,32 +1752,13 @@ impl Scheduler {
     self.clear_running(state);
     (!evicted).then(|| shard.remove_job_fast(job_id, true));
   }
-  /// Strict lock order: `by_name` -> `shard.5` (single lock acquisition of `by_name`).
   fn cancel_by_name(self: &Arc<Self>, name: &str) -> bool {
-    let (changed, shard, pending_evicted, should_notify) = {
-      let mut by_name = lock(&self.4.4);
-      let Some(&id) = by_name.get(name) else { return false };
-      let shard = self.shard_for_id(id);
-      let (pending_ids, mut pending_evicted) = (shard.take_pending_evictions(), Vec::new());
-      let (changed, had_ev, should_notify) = {
-        let mut inner = lock(&shard.5);
-        inner.evict_ids(&pending_ids, shard, &mut pending_evicted);
-        let drained_empty = !pending_evicted.is_empty() && !inner.needs_driver();
-        let (changed, ev, was_top) = inner
-          .get_by_id(id)
-          .filter(|(_, j)| j.0.is_active())
-          .map(|(s, r)| (r.0.set_removal_reason(TimerRemovalReason::Cancelled), (s, r.0.mark_terminal(FLAG_CANCELLED, Some(shard)).0)).1)
-          .map_or((false, None, false), |(slot, notify)| inner.evict_slot(slot, shard, true).map_or((notify, None, false), |(ev, top)| (notify, Some(ev), top)));
-        let had_ev = ev.is_some();
-        pending_evicted.extend(ev);
-        (changed, had_ev, ((changed && (was_top || !inner.needs_driver())) || drained_empty) && inner.take_notify_token())
-      };
-      had_ev.then(|| by_name.remove(name));
-      pending_evicted.iter().for_each(|(rec, _)| remove_name_if_matches(&mut by_name, &rec.0));
-      (changed, shard, pending_evicted, should_notify)
-    };
-    pending_evicted.into_iter().for_each(|(JobRecord(state, ctx, body, ..), sub)| (drop((sub, body)), emit_removed(Some(self), None, &ctx, &state)).1);
-    should_notify.then(|| shard.4.0.notify_one());
+    let Some(id) = lock(&self.4.4).get(name).copied() else { return false };
+    let shard = self.shard_for_id(id);
+    let changed = shard.run_drained(Some(self), |shard, inner| {
+      let (changed, ev, was_top) = inner.cancel_slot(id, shard);
+      (changed, ev, None, changed && (was_top || !inner.needs_driver()) && inner.take_notify_token())
+    });
     (shard.4.2[1].load(Ordering::Acquire) == 0).then(|| self.prune_if_idle());
     changed
   }
@@ -2054,14 +1962,16 @@ fn compute_next_repeat_schedule(spec: &mut RepeatSpec, state: &JobState, now: In
     }
   }
 }
+fn pending_rearm_delay(state: &JobState, rem: Duration, now_ms: i64) -> Option<Duration> {
+  (!rem.is_zero()).then_some(rem).or_else(|| state.opts().and_then(|o| o.start_at_ms).filter(|&s| now_ms < s).map(|s| Duration::from_millis((s - now_ms) as u64)))
+}
 fn prepare_after_dispatch_slot(inner: &mut ShardInner, shard: &Shard, slot: usize, now: Instant, now_ms: i64, is_manual_trigger: bool) -> (Option<OneshotDispatch>, bool, Option<EvictedJob>) {
   let Some(job) = inner.get_slot_mut(slot) else { return (None, false, None) };
   ret_if!(is_manual_trigger && check_cancelled_or_disposed(&job.0, &job.1), (None, false, inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED)));
   ret_if!(job.0.has_flag(FLAG_RUNNING), (None, false, None));
   ret_if!(job.0.has_reached_max_runs(), (job.0.set_removal_reason(TimerRemovalReason::MaxRuns), (None, false, inner.terminal_evict_slot(slot, shard, FLAG_FINISHED))).1);
   if !is_manual_trigger {
-    let rearm = (!job.6 && !job.5.is_zero()).then_some(job.5).or_else(|| job.0.opts().and_then(|o| o.start_at_ms).filter(|&s| now_ms < s).map(|s| Duration::from_millis((s - now_ms) as u64)));
-    if let Some(d) = rearm {
+    if let Some(d) = pending_rearm_delay(&job.0, if job.6 { Duration::ZERO } else { job.5 }, now_ms) {
       return (inner.rearm_after_slot(slot, now, d), (None, false, None)).1;
     }
     ret_if!(!job.0.is_within_end_at(now_ms), (None, false, inner.terminal_evict_slot(slot, shard, FLAG_FINISHED)));
@@ -2547,8 +2457,7 @@ impl<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'static, Out: IntoRu
           if self.1.1.load(Ordering::Acquire) != self.5 {
             continue;
           }
-          if let Some(d) = (!self.4.1.is_zero()).then_some(self.4.1).or_else(|| self.2.1.opts().and_then(|o| o.start_at_ms).filter(|&s| now_ms < s).map(|s| Duration::from_millis((s - now_ms) as u64)))
-          {
+          if let Some(d) = pending_rearm_delay(&self.2.1, self.4.1, now_ms) {
             self.4.set_chunk(now, d, &self.2.0.2, &self.1, !has_active);
             continue;
           }

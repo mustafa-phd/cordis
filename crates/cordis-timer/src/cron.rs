@@ -114,22 +114,28 @@ mod tz {
       Self { fold, ..self }
     }
   }
+  macro_rules! impl_validated_serde {
+    ($($ty:ty),+ $(,)?) => {
+      $(
+        impl Serialize for $ty {
+          fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            Self::serialize(self, s)
+          }
+        }
+        impl<'de> Deserialize<'de> for $ty {
+          fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            Self::deserialize(d)?.validate().map_err(serde::de::Error::custom)
+          }
+        }
+      )+
+    };
+  }
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
   #[serde(remote = "Self")]
   pub enum DstTransition {
     MonthWeekDay { month: u8, week: u8, weekday: u8, time_secs: i32 },
     Julian1 { day: u16, time_secs: i32 },
     Julian0 { day: u16, time_secs: i32 },
-  }
-  impl Serialize for DstTransition {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-      Self::serialize(self, s)
-    }
-  }
-  impl<'de> Deserialize<'de> for DstTransition {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-      Self::deserialize(d)?.validate().map_err(serde::de::Error::custom)
-    }
   }
   fn check_range<T: PartialOrd + fmt::Display>(val: T, min: T, max: T, label: &str) -> Result<(), CronError> {
     (val >= min && val <= max).then_some(()).ok_or_else(|| CronError(format!("DST transition {label} {val} out of range ({min}..={max})")))
@@ -142,11 +148,6 @@ mod tz {
         Self::Julian0 { day, time_secs } => (check_range(day, 0, 365, "zero-based Julian day")?, time_secs).1,
       };
       (-604_799..=604_799).contains(&t).then_some(self).ok_or_else(|| CronError(format!("DST transition time {t}s out of range")))
-    }
-    const fn time_secs(self) -> i32 {
-      match self {
-        Self::MonthWeekDay { time_secs, .. } | Self::Julian1 { time_secs, .. } | Self::Julian0 { time_secs, .. } => time_secs,
-      }
     }
     #[inline]
     fn utc_secs_in_year_with_start(self, year_start: i64, leap: bool, before_offset_secs: i32) -> Option<i64> {
@@ -171,18 +172,9 @@ mod tz {
     start: DstTransition,
     end: DstTransition,
   }
-  impl Serialize for DstRule {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-      Self::serialize(self, s)
-    }
-  }
-  impl<'de> Deserialize<'de> for DstRule {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-      Self::deserialize(d)?.validate().map_err(serde::de::Error::custom)
-    }
-  }
+  impl_validated_serde!(DstTransition, DstRule);
   #[derive(Clone, Copy)]
-  pub(super) struct OffsetSegment(pub(super) i64, pub(super) i64, pub(super) i32, pub(super) i32, pub(super) i32, pub(super) bool);
+  pub(super) struct OffsetSegment(pub(super) i64, pub(super) i64, pub(super) i32, pub(super) i32, pub(super) i32);
   impl DstRule {
     pub fn new(std_offset_secs: i32, dst_offset_secs: i32, start: DstTransition, end: DstTransition) -> Result<Self, CronError> {
       let (std_offset_secs, dst_offset_secs) = (check_utc_offset(std_offset_secs)?, check_utc_offset(dst_offset_secs)?);
@@ -207,44 +199,25 @@ mod tz {
       if self.std_offset_secs > self.dst_offset_secs { self.std_offset_secs } else { self.dst_offset_secs }
     }
     pub fn offset_at_utc(&self, utc_secs: i64) -> i32 {
-      self.segment_at_utc(utc_secs, true).map_or(self.std_offset_secs, |seg| seg.2)
+      self.segment_at_utc(utc_secs).map_or(self.std_offset_secs, |seg| seg.2)
     }
     #[inline]
     fn pair_in_year(self, year_start: i64, leap: bool) -> Option<(i64, i64)> {
       Some((self.start.utc_secs_in_year_with_start(year_start, leap, self.std_offset_secs)?, self.end.utc_secs_in_year_with_start(year_start, leap, self.dst_offset_secs)?))
     }
     #[inline]
-    pub(super) fn segment_at_utc(self, utc_secs: i64, allow_approx: bool) -> Option<OffsetSegment> {
+    pub(super) fn segment_at_utc(self, utc_secs: i64) -> Option<OffsetSegment> {
       let days = div_euclid_pos(utc_secs, SECS_PER_DAY);
       let (year, mon, day) = civil_from_days(days);
       let leap = is_leap_year(year);
       let year_start = days - i64::from(CUM_DAYS[usize::from(leap)][usize::from(mon - 1)]) - i64::from(day - 1);
       let (s0, e0) = self.pair_in_year(year_start, leap)?;
-      if (0..SECS_PER_DAY as i32).contains(&self.start.time_secs())
-        && (0..SECS_PER_DAY as i32).contains(&self.end.time_secs())
-        && s0 != e0
-        && let (Some(ys_secs), Some(ye_secs)) = (year_start.checked_mul(SECS_PER_DAY), year_start.checked_add(365 + i64::from(leap)).and_then(|d| d.checked_mul(SECS_PER_DAY)))
-      {
-        let (t_early, off_before, off_mid, t_late, off_after) =
-          if s0 < e0 { (s0, self.std_offset_secs, self.dst_offset_secs, e0, self.std_offset_secs) } else { (e0, self.dst_offset_secs, self.std_offset_secs, s0, self.dst_offset_secs) };
-        if t_early >= ys_secs.saturating_add(2 * SECS_PER_DAY) && t_late <= ye_secs.saturating_sub(2 * SECS_PER_DAY) {
-          ret_if!(utc_secs >= t_early && utc_secs < t_late, Some(OffsetSegment(t_early, t_late, off_mid, off_before, off_after, false)));
-          if allow_approx && t_early >= ys_secs.saturating_add(9 * SECS_PER_DAY) && t_late <= ye_secs.saturating_sub(9 * SECS_PER_DAY) {
-            let (s, e, off, approx) = if utc_secs < t_early { (ys_secs.saturating_sub(2 * SECS_PER_DAY), t_early, off_before, false) } else { (t_late, ye_secs, off_after, true) };
-            return Some(OffsetSegment(s, e, off, off_mid, off_mid, approx));
-          }
-        }
-      }
-      self.segment_at_utc_slow(year, year_start, leap, s0, e0, utc_secs)
-    }
-    #[cold]
-    fn segment_at_utc_slow(self, year: i64, year_start: i64, leap: bool, s0: i64, e0: i64, utc_secs: i64) -> Option<OffsetSegment> {
       let (lp, ln) = (is_leap_year(year.checked_sub(1)?), is_leap_year(year.checked_add(1)?));
       let ((sp, ep), (sn, en), so, doff) =
         (self.pair_in_year(year_start.checked_sub(365 + i64::from(lp))?, lp)?, self.pair_in_year(year_start.checked_add(365 + i64::from(leap))?, ln)?, self.std_offset_secs, self.dst_offset_secs);
       let mut tr = [(sp, so, doff), (ep, doff, so), (s0, so, doff), (e0, doff, so), (sn, so, doff), (en, doff, so)];
       tr.sort_unstable_by_key(|&(t, _, _)| t);
-      tr.windows(2).find(|w| w[0].0 < w[1].0 && utc_secs >= w[0].0 && utc_secs < w[1].0).map(|w| OffsetSegment(w[0].0, w[1].0, w[0].2, w[0].1, w[1].2, false))
+      tr.windows(2).find(|w| w[0].0 < w[1].0 && utc_secs >= w[0].0 && utc_secs < w[1].0).map(|w| OffsetSegment(w[0].0, w[1].0, w[0].2, w[0].1, w[1].2))
     }
     fn validate(self) -> Result<Self, CronError> {
       Self::new(self.std_offset_secs, self.dst_offset_secs, self.start, self.end)
@@ -277,38 +250,24 @@ mod tz {
       }
     }
     fn offset_at_utc(&self, utc_secs: i64) -> i32 {
-      let n = self.transitions.len();
-      if n == 0 {
-        return self.footer.map_or(self.initial_offset, |f| f.offset_at_utc(utc_secs));
-      }
-      if utc_secs < self.transitions[0] {
-        return self.initial_offset;
-      }
-      if utc_secs >= self.transitions[n - 1] {
-        return match self.footer {
-          Some(f) => f.offset_at_utc(utc_secs),
-          None => self.offset_at_index(n - 1),
-        };
-      }
-      let idx = self.transitions.partition_point(|&t| t <= utc_secs) - 1;
-      self.offset_at_index(idx)
+      self.segment_at_utc(utc_secs).map_or(self.std_offset_secs, |seg| seg.2)
     }
-    pub(super) fn segment_at_utc(&self, utc_secs: i64, allow_approx: bool) -> Option<OffsetSegment> {
+    pub(super) fn segment_at_utc(&self, utc_secs: i64) -> Option<OffsetSegment> {
       const MIN_BOUND: i64 = i64::MIN / 2;
       const MAX_BOUND: i64 = i64::MAX / 2;
       let n = self.transitions.len();
       if n == 0 {
         return match self.footer {
-          Some(CronTimeZone::Dst(rule)) => rule.segment_at_utc(utc_secs, allow_approx),
+          Some(CronTimeZone::Dst(rule)) => rule.segment_at_utc(utc_secs),
           _ => {
             let off = self.footer_fixed_offset(self.initial_offset);
-            Some(OffsetSegment(MIN_BOUND, MAX_BOUND, off, off, off, false))
+            Some(OffsetSegment(MIN_BOUND, MAX_BOUND, off, off, off))
           }
         };
       }
       if utc_secs < self.transitions[0] {
         let off = self.initial_offset;
-        return Some(OffsetSegment(MIN_BOUND, self.transitions[0], off, off, self.offset_at_index(0), false));
+        return Some(OffsetSegment(MIN_BOUND, self.transitions[0], off, off, self.offset_at_index(0)));
       }
       let last_t = self.transitions[n - 1];
       if utc_secs >= last_t {
@@ -316,7 +275,7 @@ mod tz {
         let prev_off = if n >= 2 { self.offset_at_index(n - 2) } else { self.initial_offset };
         return match self.footer {
           Some(CronTimeZone::Dst(rule)) => {
-            let mut seg = rule.segment_at_utc(utc_secs, allow_approx)?;
+            let mut seg = rule.segment_at_utc(utc_secs)?;
             if seg.0 < last_t {
               seg.0 = last_t;
               seg.2 = last_off;
@@ -326,7 +285,7 @@ mod tz {
           }
           _ => {
             let off = self.footer_fixed_offset(last_off);
-            Some(OffsetSegment(last_t, MAX_BOUND, off, prev_off, off, false))
+            Some(OffsetSegment(last_t, MAX_BOUND, off, prev_off, off))
           }
         };
       }
@@ -334,7 +293,7 @@ mod tz {
       let off = self.offset_at_index(idx);
       let prev_off = if idx == 0 { self.initial_offset } else { self.offset_at_index(idx - 1) };
       let next_off = self.offset_at_index(idx + 1);
-      Some(OffsetSegment(self.transitions[idx], self.transitions[idx + 1], off, prev_off, next_off, false))
+      Some(OffsetSegment(self.transitions[idx], self.transitions[idx + 1], off, prev_off, next_off))
     }
   }
   #[derive(Clone, Copy)]
@@ -346,8 +305,8 @@ mod tz {
     pub(super) const fn max_offset_secs(&self) -> i32 {
       self.0.max_offset_secs
     }
-    pub(super) fn segment_at_utc(&self, utc_secs: i64, allow_approx: bool) -> Option<OffsetSegment> {
-      self.0.segment_at_utc(utc_secs, allow_approx)
+    pub(super) fn segment_at_utc(&self, utc_secs: i64) -> Option<OffsetSegment> {
+      self.0.segment_at_utc(utc_secs)
     }
   }
   impl fmt::Debug for IanaZone {
@@ -887,8 +846,8 @@ impl CronSchedule {
     match self.timezone {
       CronTimeZone::Utc => self.next_local_secs_at_or_after(next),
       CronTimeZone::FixedOffset(off) => self.next_local_secs_at_or_after(next.checked_add(i64::from(off))?)?.checked_sub(i64::from(off)),
-      CronTimeZone::Dst(rule) => self.next_utc_secs_segmented(next, i64::from(rule.max_offset_secs()), |u, approx| rule.segment_at_utc(u, approx)),
-      CronTimeZone::Iana(tz) => self.next_utc_secs_segmented(next, i64::from(tz.max_offset_secs()), |u, approx| tz.segment_at_utc(u, approx)),
+      CronTimeZone::Dst(rule) => self.next_utc_secs_segmented(next, i64::from(rule.max_offset_secs()), |u| rule.segment_at_utc(u)),
+      CronTimeZone::Iana(tz) => self.next_utc_secs_segmented(next, i64::from(tz.max_offset_secs()), |u| tz.segment_at_utc(u)),
     }
     #[cfg(not(feature = "cron-tz"))]
     if self.utc_offset_secs == 0 {
@@ -899,15 +858,15 @@ impl CronSchedule {
     }
   }
   #[cfg(feature = "cron-tz")]
-  fn next_utc_secs_segmented(&self, mut cur_utc: i64, max_off: i64, segment_at: impl Fn(i64, bool) -> Option<tz::OffsetSegment>) -> Option<i64> {
+  fn next_utc_secs_segmented(&self, mut cur_utc: i64, max_off: i64, segment_at: impl Fn(i64) -> Option<tz::OffsetSegment>) -> Option<i64> {
     for _ in 0..128 {
-      let mut seg = segment_at(cur_utc, true)?;
+      let seg = segment_at(cur_utc)?;
       let (off, prev_off, next_off) = (i64::from(seg.2), i64::from(seg.3), i64::from(seg.4));
       if cur_utc == seg.0 && off > prev_off && self.dst_policy.gap == DstGapPolicy::ShiftForward {
         ret_if!(self.next_local_secs_at_or_after(seg.0.checked_add(prev_off)?)?.lt(&seg.0.checked_add(off)?), Some(seg.0));
       }
       let fold_second = self.dst_policy.fold == DstFoldPolicy::Second;
-      let mut fold_start = (!seg.5 && next_off < off).then(|| seg.1.checked_sub(off - next_off)).flatten();
+      let fold_start = (next_off < off).then(|| seg.1.checked_sub(off - next_off)).flatten();
       if fold_second && fold_start.is_some_and(|s| cur_utc >= s) {
         cur_utc = seg.1;
         continue;
@@ -916,10 +875,6 @@ impl CronSchedule {
         if off < prev_off && cur_utc < seg.0.checked_add(prev_off - off)? && self.dst_policy.fold == DstFoldPolicy::First { seg.0.checked_add(prev_off)? } else { cur_utc.checked_add(off)? };
       let cand_local = self.next_local_secs_at_or_after(local_start)?;
       let cand_utc = cand_local.checked_sub(off)?;
-      if cand_utc >= seg.1 && seg.5 {
-        seg = segment_at(cur_utc, false)?;
-        fold_start = (next_off < off).then(|| seg.1.checked_sub(off - next_off)).flatten();
-      }
       ret_if!(cand_utc < seg.1, if fold_second && fold_start.is_some_and(|s| cand_utc >= s) { cand_local.checked_sub(next_off) } else { Some(cand_utc) });
       ret_if!(next_off > off && cand_local < seg.1.checked_add(next_off)? && self.dst_policy.gap == DstGapPolicy::ShiftForward, Some(seg.1));
       cur_utc = if next_off >= off && cand_local >= seg.1.checked_add(next_off)? { cand_local.checked_sub(max_off)?.max(seg.1) } else { seg.1 };
