@@ -95,7 +95,7 @@ pub struct WasiHttpOutboundHookRequest {
   pub authority: Option<String>,
   pub path_with_query: Option<String>,
   pub headers: Vec<(String, Vec<u8>)>,
-  pub body: BoxByteStream,
+  pub body: Option<BoxByteStream>,
   pub trailers: Option<WasiHttpTrailersReceiver>,
   pub max_response_bytes: usize,
   pub timeout: Duration,

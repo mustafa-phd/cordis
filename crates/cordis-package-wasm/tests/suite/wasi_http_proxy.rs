@@ -152,7 +152,6 @@ fn build_wasi_http_host_and_scheme_check_wasm() -> Vec<u8> {
     },
   )
 }
-#[cfg(feature = "bridge-server")]
 fn build_wasi_http_streaming_post_wasm(authority: &str, path: &str, post_body: &str) -> Vec<u8> {
   let data = format!(r#"(data (i32.const 1024) "{authority}") (data (i32.const 1280) "{path}") (data (i32.const 1536) "{post_body}")"#);
   let mut imports = OUTBOUND_FORWARD_IMPORTS.to_vec();
@@ -3694,4 +3693,229 @@ async fn wasi_http_dynamic_0_2_12_export_and_fields_clone_reserves_budget_first(
   let err = h_tight.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect_err("fields.clone above budget must fail closed").to_string();
   assert!(err.contains("host heap budget exceeded"), "expected host heap budget error, got: {err}");
   f_tight.dispose().await.expect("dispose tight");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_outbound_hook_passthrough_preserves_bodyless_framing_streams_and_local_chaining() {
+  use cordis_package_wasm::{WasiHttpOutboundHookOutcome, WasiHttpOutboundHookRequest};
+  let ctx = Context::new();
+
+  // 1. Bodyless GET and HEAD passthrough to a real TCP server must omit `Transfer-Encoding: chunked` and `0\r\n\r\n`.
+  let captured_wire = Arc::new(Mutex::new(Vec::new()));
+  let captured_ref = Arc::clone(&captured_wire);
+  let (wire_auth, wire_task) = spawn_tcp_server(2, move |_, mut sock| {
+    let captured = Arc::clone(&captured_ref);
+    async move {
+      let (raw, header_end) = read_http_headers(&mut sock).await;
+      let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+      let is_head = head.to_ascii_lowercase().starts_with("head ");
+      captured.lock().unwrap().push((head, raw[header_end..].to_vec()));
+      let resp: &[u8] = if is_head { b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" } else { b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok" };
+      sock.write_all(resp).await.expect("write wire response");
+    }
+  })
+  .await;
+
+  let head_data = format!(r#"(data (i32.const 1024) "{wire_auth}") (data (i32.const 1280) "/ping")"#);
+  let mut head_imports = OUTBOUND_FORWARD_IMPORTS.to_vec();
+  head_imports.push("out-req-set-method");
+  let head_body = format!(
+    r#"(local $oreq i32) (local $fut i32) (local $poll i32) (local $iresp i32) (local $status i32) (local $ibody i32) (local $istream i32) (local $chunk_ptr i32) (local $chunk_len i32) (local $resp i32) (local $obody i32) (local $ostream i32)
+      (local.set $oreq (call $out-req-new (call $fields-new)))
+      (drop (call $out-req-set-method (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0)))
+      (drop (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+      (drop (call $out-req-set-authority (local.get $oreq) (i32.const 1) (i32.const 1024) (i32.const {})))
+      (drop (call $out-req-set-path (local.get $oreq) (i32.const 1) (i32.const 1280) (i32.const 5)))
+      (call $oh-handle (local.get $oreq) (i32.const 0) (i32.const 0) (i32.const 2048))
+      (local.set $fut (i32.load (i32.const 2056)))
+      (local.set $poll (call $fut-sub (local.get $fut)))
+      (call $poll-block (local.get $poll))
+      (call $poll-drop (local.get $poll))
+      (call $fut-get (local.get $fut) (i32.const 2048))
+      {FORWARD_UPSTREAM_BODY_WAT}"#,
+    wire_auth.len()
+  );
+  let head_wasm = compile_wasi_http_component(
+    "outbound-head-client",
+    WasiHttpWatSpec { pages: 2, bump_start: 8192, outgoing_handler: true, data: &head_data, imports: &head_imports, body: &head_body, ..Default::default() },
+  );
+
+  let wire_loader = outbound_loader(WasmResourceLimits::default(), [format!("http://{wire_auth}")]);
+  let bodyless_seen = Arc::new(AtomicUsize::new(0));
+  let bodyless_ref = Arc::clone(&bodyless_seen);
+  wire_loader.set_outbound_http_hook(Some(Arc::new(move |mut req: WasiHttpOutboundHookRequest| {
+    let seen = Arc::clone(&bodyless_ref);
+    Box::pin(async move {
+      assert!(req.body.is_none(), "bodyless guest {} request must pass body: None to outbound hook", req.method);
+      seen.fetch_add(1, Ordering::SeqCst);
+      req.headers.push(("x-hook-pass".into(), b"1".to_vec()));
+      WasiHttpOutboundHookOutcome::Passthrough(req)
+    })
+  })));
+
+  let (f_get, h_get) = mount_loaded(&ctx, &wire_loader, "pass-get", build_wasi_http_outbound_client_wasm(&wire_auth, "/ping")).await.expect("mount pass-get");
+  let get_resp = h_get.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("bodyless GET passthrough ok");
+  assert_eq!((get_resp.status, get_resp.body.as_slice()), (200, b"ok".as_slice()));
+
+  let (f_head, h_head) = mount_loaded(&ctx, &wire_loader, "pass-head", head_wasm).await.expect("mount pass-head");
+  let head_resp = h_head.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("bodyless HEAD passthrough ok");
+  assert_eq!((head_resp.status, head_resp.body.as_slice()), (200, b"".as_slice()));
+  let _ = wire_task.await;
+  assert_eq!(bodyless_seen.load(Ordering::SeqCst), 2);
+  let wire_entries = captured_wire.lock().unwrap().clone();
+  assert_eq!(wire_entries.len(), 2);
+  for (expected_prefix, (head, tail)) in ["get /ping http/1.1", "head /ping http/1.1"].into_iter().zip(wire_entries.iter()) {
+    let lower = head.to_ascii_lowercase();
+    assert!(lower.starts_with(expected_prefix), "expected {expected_prefix:?}, got head: {head:?}");
+    assert!(lower.contains("x-hook-pass: 1"), "missing hook header in {head:?}");
+    assert!(!lower.contains("transfer-encoding"), "bodyless passthrough must omit Transfer-Encoding, got: {head:?}");
+    assert!(!tail.windows(5).any(|w| w == b"0\r\n\r\n"), "bodyless passthrough must not send 0\\r\\n\\r\\n, got: {tail:?}");
+    assert!(tail.is_empty(), "bodyless passthrough must send no body bytes, got: {tail:?}");
+  }
+  f_head.dispose().await.expect("dispose pass-head");
+  f_get.dispose().await.expect("dispose pass-get");
+
+  // 2. POST with guest body and hook-injected Some(stream) both stream payload intact on passthrough.
+  let (echo_auth, echo_task) = spawn_tcp_server(2, |_, mut sock| async move {
+    let (raw, header_end) = read_http_headers(&mut sock).await;
+    let head = String::from_utf8_lossy(&raw[..header_end]).to_ascii_lowercase();
+    let mut body = raw[header_end..].to_vec();
+    let mut buf = [0u8; 4096];
+    let decoded = if head.contains("transfer-encoding: chunked") {
+      while !body.windows(5).any(|w| w == b"0\r\n\r\n") {
+        let n = sock.read(&mut buf).await.expect("read chunked post");
+        if n == 0 {
+          break;
+        }
+        body.extend_from_slice(&buf[..n]);
+      }
+      let mut out = Vec::new();
+      let mut cur = body.as_slice();
+      while let Some(pos) = cur.windows(2).position(|w| w == b"\r\n") {
+        let sz = usize::from_str_radix(std::str::from_utf8(&cur[..pos]).expect("hex").trim(), 16).expect("hex size");
+        cur = &cur[pos + 2..];
+        if sz == 0 {
+          break;
+        }
+        out.extend_from_slice(&cur[..sz]);
+        cur = &cur[sz + 2..];
+      }
+      out
+    } else {
+      let cl = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+      while body.len() < cl {
+        let n = sock.read(&mut buf).await.expect("read cl post");
+        if n == 0 {
+          break;
+        }
+        body.extend_from_slice(&buf[..n]);
+      }
+      body.truncate(cl);
+      body
+    };
+    let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", decoded.len());
+    sock.write_all(resp.as_bytes()).await.expect("write echo headers");
+    sock.write_all(&decoded).await.expect("write echo body");
+  })
+  .await;
+
+  let post_loader = outbound_loader(WasmResourceLimits::default(), [format!("http://{echo_auth}")]);
+  post_loader.set_outbound_http_hook(Some(Arc::new(|mut req: WasiHttpOutboundHookRequest| {
+    Box::pin(async move {
+      if req.path_with_query.as_deref() == Some("/inject") {
+        assert!(req.body.is_none(), "bodyless guest request before hook injection must have body: None");
+        req.method = "POST".into();
+        req.body = Some(Box::pin(futures_util::stream::once(async { Ok(cordis_http::Bytes::from_static(b"hook-injected-payload")) })));
+      } else {
+        assert!(req.body.is_some(), "streaming guest POST must pass body: Some(...) to outbound hook");
+      }
+      WasiHttpOutboundHookOutcome::Passthrough(req)
+    })
+  })));
+
+  let (f_post, h_post) = mount_loaded(&ctx, &post_loader, "pass-post", build_wasi_http_streaming_post_wasm(&echo_auth, "/upload", "guest-stream-payload")).await.expect("mount pass-post");
+  let post_resp = h_post.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("guest POST passthrough ok");
+  assert_eq!((post_resp.status, post_resp.body.as_slice()), (200, b"guest-stream-payload".as_slice()));
+
+  let (f_inj, h_inj) = mount_loaded(&ctx, &post_loader, "pass-inject", build_wasi_http_outbound_client_wasm(&echo_auth, "/inject")).await.expect("mount pass-inject");
+  let inj_resp = h_inj.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("hook-injected stream passthrough ok");
+  assert_eq!((inj_resp.status, inj_resp.body.as_slice()), (200, b"hook-injected-payload".as_slice()));
+  let _ = echo_task.await;
+  f_inj.dispose().await.expect("dispose pass-inject");
+  f_post.dispose().await.expect("dispose pass-post");
+
+  // 3. Local plugin chaining (`t.local_target`) succeeds for bodyless, guest-streaming, and hook-injected passthrough requests.
+  let echo_local_wasm = compile_wasi_http_component(
+    "local-body-echo",
+    WasiHttpWatSpec {
+      pages: 2,
+      bump_start: 16384,
+      imports: &[
+        "req-consume", "in-body-stream", "in-stream-read", "in-stream-drop", "fields-new", "resp-new", "resp-set-status", "resp-body", "body-write", "stream-write", "stream-drop", "body-finish",
+        "outparam-set",
+      ],
+      body: r#"(local $ibody i32) (local $is i32) (local $resp i32) (local $obody i32) (local $os i32) (local $ptr i32) (local $len i32)
+        (call $req-consume (local.get $req) (i32.const 2048))
+        (local.set $ibody (i32.load (i32.const 2052)))
+        (call $in-body-stream (local.get $ibody) (i32.const 2048))
+        (local.set $is (i32.load (i32.const 2052)))
+        (local.set $resp (call $resp-new (call $fields-new)))
+        (drop (call $resp-set-status (local.get $resp) (i32.const 200)))
+        (call $resp-body (local.get $resp) (i32.const 2048))
+        (local.set $obody (i32.load (i32.const 2052)))
+        (call $body-write (local.get $obody) (i32.const 2048))
+        (local.set $os (i32.load (i32.const 2052)))
+        (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+        (block $eof (loop $rd
+          (call $in-stream-read (local.get $is) (i64.const 4096) (i32.const 2048))
+          (br_if $eof (i32.ne (i32.load8_u (i32.const 2048)) (i32.const 0)))
+          (local.set $ptr (i32.load (i32.const 2052)))
+          (local.set $len (i32.load (i32.const 2056)))
+          (if (i32.gt_u (local.get $len) (i32.const 0)) (then
+            (call $stream-write (local.get $os) (local.get $ptr) (local.get $len) (i32.const 2100))
+          ))
+          (br $rd)
+        ))
+        (call $in-stream-drop (local.get $is))
+        (call $stream-drop (local.get $os))
+        (call $body-finish (local.get $obody) (i32.const 0) (i32.const 0) (i32.const 2048))"#,
+      ..Default::default()
+    },
+  );
+  let local_loader = permissive_loader(WasmResourceLimits::default()).with_allowed_outbound_hosts(["http://echo.cordis.internal"]).unwrap();
+  let (f_local_svc, h_local_svc) = mount_loaded(&ctx, &local_loader, "local-echo-svc", echo_local_wasm).await.expect("mount local-echo-svc");
+  local_loader.register_local_http_service("echo", h_local_svc).expect("register local echo");
+  local_loader.set_outbound_http_hook(Some(Arc::new(|mut req: WasiHttpOutboundHookRequest| {
+    Box::pin(async move {
+      match req.path_with_query.as_deref() {
+        Some("/empty") => assert!(req.body.is_none(), "bodyless local passthrough must have body: None"),
+        Some("/inject-local") => {
+          assert!(req.body.is_none(), "hook-injected local passthrough starts with body: None");
+          req.method = "POST".into();
+          req.body = Some(Box::pin(futures_util::stream::once(async { Ok(cordis_http::Bytes::from_static(b"local-hook-stream")) })));
+        }
+        _ => assert!(req.body.is_some(), "streaming local passthrough must have body: Some(...)"),
+      }
+      WasiHttpOutboundHookOutcome::Passthrough(req)
+    })
+  })));
+
+  let (f_lget, h_lget) = mount_loaded(&ctx, &local_loader, "local-pass-get", build_wasi_http_outbound_client_wasm("echo.cordis.internal", "/empty")).await.expect("mount local-pass-get");
+  let lget_resp = h_lget.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("bodyless local chain passthrough ok");
+  assert_eq!((lget_resp.status, lget_resp.body.as_slice()), (200, b"".as_slice()));
+
+  let (f_lpost, h_lpost) =
+    mount_loaded(&ctx, &local_loader, "local-pass-post", build_wasi_http_streaming_post_wasm("echo.cordis.internal", "/echo", "local-guest-stream")).await.expect("mount local-pass-post");
+  let lpost_resp = h_lpost.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("streaming local chain passthrough ok");
+  assert_eq!((lpost_resp.status, lpost_resp.body.as_slice()), (200, b"local-guest-stream".as_slice()));
+
+  let (f_linj, h_linj) = mount_loaded(&ctx, &local_loader, "local-pass-inj", build_wasi_http_outbound_client_wasm("echo.cordis.internal", "/inject-local")).await.expect("mount local-pass-inj");
+  let linj_resp = h_linj.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("hook-injected local chain passthrough ok");
+  assert_eq!((linj_resp.status, linj_resp.body.as_slice()), (200, b"local-hook-stream".as_slice()));
+
+  local_loader.set_outbound_http_hook(None);
+  local_loader.unregister_local_http_service("echo");
+  for f in [f_linj, f_lpost, f_lget, f_local_svc] {
+    f.dispose().await.expect("dispose local chain");
+  }
 }

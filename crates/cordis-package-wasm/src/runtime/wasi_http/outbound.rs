@@ -133,7 +133,6 @@ impl OutboundTimeouts {
 struct OutboundDispatchTask {
   req: WasiHttpOutboundHookRequest,
   buffered_body: Option<Vec<u8>>,
-  has_stream_body: bool,
   streaming_body_channel: Option<Arc<Mutex<BodyChannel>>>,
   local_target: Option<(WasmPluginHandle, u8)>,
   outbound_hook: Option<WasiHttpOutboundHook>,
@@ -190,7 +189,7 @@ async fn execute_outbound_request(mut t: OutboundDispatchTask) -> Result<Incomin
         (ret.url, ret.scheme) = (parsed.to_string(), Some(parsed.scheme().to_owned()));
         ret.authority = parsed.host_str().map(|h| parsed.port().map_or_else(|| h.to_owned(), |p| format!("{h}:{p}")));
         ret.path_with_query = Some(parsed.query().map_or_else(|| parsed.path().to_owned(), |q| format!("{}?{q}", parsed.path())));
-        (t.req, t.has_stream_body) = (ret, true);
+        t.req = ret;
       }
     }
   }
@@ -201,7 +200,7 @@ async fn execute_outbound_request(mut t: OutboundDispatchTask) -> Result<Incomin
       authority: t.req.authority,
       path_with_query: t.req.path_with_query,
       headers: t.req.headers,
-      body: t.req.body,
+      body: t.req.body.unwrap_or_else(|| Box::pin(futures_util::stream::empty())),
       max_body_bytes: max_resp_bytes,
       between_bytes_timeout: Some(t.timeouts.between_bytes),
       trailers: t.req.trailers,
@@ -245,8 +244,8 @@ async fn execute_outbound_request(mut t: OutboundDispatchTask) -> Result<Incomin
   for (k, v) in t.req.headers {
     cfg.config.headers.push_append(k, String::from_utf8(v).map_err(|_| ErrorCode::HttpProtocolError)?);
   }
-  if t.has_stream_body {
-    cfg.body = RequestBody::stream(t.req.body, None);
+  if let Some(stream) = t.req.body {
+    cfg.body = RequestBody::stream(stream, None);
   } else if let Some(buf) = t.buffered_body {
     cfg.body = RequestBody::bytes(buf);
   }
@@ -446,7 +445,7 @@ impl WasmStoreState {
     let ((tx, rx), shared_permit) = (oneshot::channel(), Arc::new(Mutex::new(Some(permit))));
     let task_permit = Arc::clone(&shared_permit);
     let (slot_idx, slot_guard) = self.wasi_http_tasks.reserve_task_slot(Arc::clone(&shared_permit));
-    let (max_resp_bytes, has_stream_body) = (self.caller_context.max_payload_bytes(), stream_body.is_some());
+    let max_resp_bytes = self.caller_context.max_payload_bytes();
     let task = OutboundDispatchTask {
       req: WasiHttpOutboundHookRequest {
         method,
@@ -455,14 +454,13 @@ impl WasmStoreState {
         authority: Some(authority.to_owned()),
         path_with_query: Some(path_and_query.to_owned()),
         headers: raw_headers,
-        body: stream_body.unwrap_or_else(|| Box::pin(futures_util::stream::empty())),
+        body: stream_body,
         trailers: req_trailers_rx,
         max_response_bytes: max_resp_bytes,
         timeout: timeouts.overall(),
         between_bytes_timeout: timeouts.between_bytes,
       },
       buffered_body,
-      has_stream_body,
       streaming_body_channel,
       local_target,
       outbound_hook,
