@@ -167,11 +167,13 @@ fn kv_open(state: &mut WasmStoreState, identifier: String) -> Result<Resource<Wa
 }
 fn kv_bucket_get_str(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, key: &str) -> wasmtime::Result<Result<Option<Vec<u8>>, KvErr>> {
   kv_with_key_ref(state, self_, key, |kv, s, k| {
-    let value = kv.get(s, k);
-    if let Some(ref v) = value {
-      check_kv_len(state, "kv value", v.len())?;
-    }
-    Ok(value)
+    kv.with_value(s, k, |v| match v {
+      Some(bytes) => {
+        check_kv_len(state, "kv value", bytes.len())?;
+        Ok(Some(bytes.to_vec()))
+      }
+      None => Ok(None),
+    })
   })
 }
 fn kv_bucket_set(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, key: String, value: Vec<u8>) -> wasmtime::Result<Result<(), KvErr>> {
