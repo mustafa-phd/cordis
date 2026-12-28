@@ -21,13 +21,15 @@ use cordis_core::{
   lock::{read, write},
 };
 const MAX_LINKS: usize = 40;
+#[cfg(target_os = "linux")]
+use std::ffi::CStr;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
   borrow::Cow,
   cell::RefCell,
   collections::VecDeque,
-  ffi::{CStr, CString, OsStr, OsString},
+  ffi::{OsStr, OsString},
   fs::File,
   io::{self, ErrorKind},
   ops::Deref,
@@ -231,14 +233,15 @@ pub fn write_file_atomic_nofollow(path: &Path, bytes: &[u8], mode: u32, label: &
   drop(gf);
   if !force {
     match guard.commit(leaf, true) {
-      Ok(()) => return Ok(()),
+      Ok(()) => return super::atomic::sync_dir(guard.parent()).map_err(|e| format!("sync parent dir for {label}: {e}")),
       Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(format!("refusing to overwrite existing {label} {} without --force", path.display())),
       Err(e) if e.kind() != ErrorKind::Unsupported => return Err(format!("replace {label}: {e}")),
       Err(_) => {}
     }
   }
   check_target(guard.parent())?;
-  guard.commit(leaf, false).map_err(|e| format!("replace {label}: {e}"))
+  guard.commit(leaf, false).map_err(|e| format!("replace {label}: {e}"))?;
+  super::atomic::sync_dir(guard.parent()).map_err(|e| format!("sync parent dir for {label}: {e}"))
 }
 
 const ROOT_CACHE_MAX: usize = 256;
@@ -339,24 +342,40 @@ thread_local! {
   static READLINK_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-fn proc_fd_cstr_of(dir: &CapDir) -> Option<CString> {
-  #[cfg(target_os = "linux")]
-  {
-    use std::os::fd::{AsFd as _, AsRawFd as _};
-    let fd = dir.as_fd().as_raw_fd();
-    (fd >= 0).then(|| CString::new(format!("/proc/self/fd/{fd}")).ok()).flatten()
+#[cfg(target_os = "linux")]
+fn proc_fd_cstr<'a>(dir: &CapDir, buf: &'a mut [u8; 32]) -> Option<&'a CStr> {
+  use std::os::fd::{AsFd as _, AsRawFd as _};
+  const PREFIX: &[u8] = b"/proc/self/fd/";
+  let fd = dir.as_fd().as_raw_fd();
+  if fd < 0 {
+    return None;
   }
-  #[cfg(not(target_os = "linux"))]
-  {
-    let _ = dir;
-    None
+  let mut n = fd as u32;
+  let mut digits = [0u8; 10];
+  let mut d = 0usize;
+  loop {
+    digits[d] = b'0' + (n % 10) as u8;
+    d += 1;
+    n /= 10;
+    if n == 0 {
+      break;
+    }
   }
+  buf[..PREFIX.len()].copy_from_slice(PREFIX);
+  let mut pos = PREFIX.len();
+  while d > 0 {
+    d -= 1;
+    buf[pos] = digits[d];
+    pos += 1;
+  }
+  buf[pos] = 0;
+  CStr::from_bytes_with_nul(&buf[..=pos]).ok()
 }
 
 #[cfg(target_os = "linux")]
-fn proc_fd_path_matches(dir: &CapDir, cached_path: Option<&CStr>, expected: &Path) -> Option<bool> {
-  let owned = cached_path.is_none().then(|| proc_fd_cstr_of(dir)).flatten();
-  let path = cached_path.or(owned.as_deref())?;
+fn proc_fd_path_matches(dir: &CapDir, expected: &Path) -> Option<bool> {
+  let mut path_buf = [0u8; 32];
+  let path = proc_fd_cstr(dir, &mut path_buf)?;
   READLINK_BUF
     .try_with(|cell| {
       let mut buf = cell.borrow_mut();
@@ -367,16 +386,14 @@ fn proc_fd_path_matches(dir: &CapDir, cached_path: Option<&CStr>, expected: &Pat
     .flatten()
 }
 
-fn dir_is_live(dir: &CapDir, cached_proc_path: Option<&CStr>, entry_path: &Path, canon: &Path, has_distinct_canon: bool, dev_ino: (u64, u64)) -> bool {
+fn dir_is_live(dir: &CapDir, entry_path: &Path, canon: &Path, has_distinct_canon: bool, dev_ino: (u64, u64)) -> bool {
   #[cfg(unix)]
   {
     let same = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| is_live_dir(&m) && (m.dev(), m.ino()) == dev_ino);
     #[cfg(target_os = "linux")]
-    if let Some(matches_canon) = proc_fd_path_matches(dir, cached_proc_path, canon) {
+    if let Some(matches_canon) = proc_fd_path_matches(dir, canon) {
       return matches_canon && (!has_distinct_canon || (same(entry_path) && same(canon) && ancestors_are_real_dirs(entry_path)));
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = cached_proc_path;
     dir.dir_metadata().is_ok_and(|m| m.nlink() > 0 && (m.dev(), m.ino()) == dev_ino)
       && same(entry_path)
       && ancestors_are_real_dirs(entry_path)
@@ -384,7 +401,7 @@ fn dir_is_live(dir: &CapDir, cached_proc_path: Option<&CStr>, entry_path: &Path,
   }
   #[cfg(not(unix))]
   {
-    let _ = (dir, cached_proc_path, has_distinct_canon, dev_ino);
+    let _ = (dir, has_distinct_canon, dev_ino);
     std::fs::symlink_metadata(entry_path).is_ok_and(|m| is_live_dir(&m)) && ancestors_are_real_dirs(entry_path) && std::fs::canonicalize(entry_path).ok().as_deref() == Some(canon)
   }
 }
@@ -398,7 +415,6 @@ pub(super) struct ConfinedDir {
   has_distinct_canon: bool,
   pub(super) dir: CapDir,
   referenced: AtomicBool,
-  proc_fd_path: Option<CString>,
   dev_ino: (u64, u64),
 }
 impl ConfinedDir {
@@ -410,8 +426,8 @@ impl ConfinedDir {
     let dir = open_dir_nofollow(root).map_err(|e| err_for(true, e, url, op))?;
     let canon_root = std::fs::canonicalize(root).map_err(|e| err_for(true, e, url, op))?;
     let (dev_ino, entry_root) = (verify_dir_identity(&dir, root, &canon_root, url, op, "confinement root changed")?, to_entry(root).into_owned());
-    let (has_distinct_canon, canon_root_url, proc_fd_path) = (entry_root != canon_root, Url::from_directory_path(&canon_root).ok(), proc_fd_cstr_of(&dir));
-    Ok(Self { root: root.to_path_buf(), entry_root, canon_root, canon_root_url, has_distinct_canon, dir, referenced: AtomicBool::new(false), proc_fd_path, dev_ino })
+    let (has_distinct_canon, canon_root_url) = (entry_root != canon_root, Url::from_directory_path(&canon_root).ok());
+    Ok(Self { root: root.to_path_buf(), entry_root, canon_root, canon_root_url, has_distinct_canon, dir, referenced: AtomicBool::new(false), dev_ino })
   }
   pub(super) fn join_canon_url(&self, rel: &Path, dir: bool, orig: &Url) -> FsResult<Url> {
     join_rel_to_url(self.canon_root_url.as_ref(), &self.canon_root, rel, dir, orig)
@@ -421,7 +437,7 @@ impl ConfinedDir {
     clean_rel(&self.canon_root, &entry, url).or_else(|_| clean_rel(&self.root, &entry, url))
   }
   pub(super) fn is_still_valid(&self) -> bool {
-    dir_is_live(&self.dir, self.proc_fd_path.as_deref(), &self.entry_root, &self.canon_root, self.has_distinct_canon, self.dev_ino)
+    dir_is_live(&self.dir, &self.entry_root, &self.canon_root, self.has_distinct_canon, self.dev_ino)
   }
   pub(super) fn resolve_rel(&self, rel: &Path, trailing: bool, url: &Url, deep_missing: bool) -> FsResult<(PathBuf, bool, Option<CapMetadata>)> {
     let (p, t, m, _) = resolve_rel_in_dir(&self.dir, &self.root, &self.canon_root, rel, trailing, url, deep_missing)?;
@@ -477,7 +493,7 @@ impl FileRootIdentity {
   pub(super) fn is_still_valid(&self, dir: &CapDir, name: &OsStr) -> bool {
     self.root.parent().zip(self.canon_path.parent()).is_some_and(|(par, cp)| {
       let ep = to_entry(par);
-      dir_is_live(dir, None, &ep, cp, ep.as_ref() != cp, self.parent_dev_ino)
+      dir_is_live(dir, &ep, cp, ep.as_ref() != cp, self.parent_dev_ino)
     }) && !dir.symlink_metadata(name).is_ok_and(|m| m.file_type().is_symlink())
   }
 }

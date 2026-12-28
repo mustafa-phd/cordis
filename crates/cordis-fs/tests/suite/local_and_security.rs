@@ -2653,3 +2653,42 @@ async fn local_fs_watcher_parity_self_events_same_name_and_recursive_mkdir() {
   assert!(ev_anc.is_some() && !leaked_nested, "non-recursive ancestor watcher missed /anc/fresh/ or leaked nested segment");
   wh_anc.dispose();
 }
+
+#[tokio::test]
+async fn local_fs_atomic_sync_persists_confined_unconfined_and_exclusive() {
+  let dir = TestDir::new("atomic-sync");
+  let fs = local_fs();
+
+  // 1. Unconfined atomic + sync create and overwrite.
+  let unconfined_url = dir.url("unconfined.txt");
+  fs.write_file_with(&unconfined_url, "v1", WriteOptions { atomic: true, sync: true, ..Default::default() }).await.unwrap();
+  assert_eq!(fs.read_text(&unconfined_url).await.unwrap(), "v1");
+  fs.write_file_with(&unconfined_url, "v2", WriteOptions { atomic: true, sync: true, ..Default::default() }).await.unwrap();
+  assert_eq!(fs.read_text(&unconfined_url).await.unwrap(), "v2");
+
+  // 2. Confined directory-root atomic + sync create, overwrite, and exclusive create.
+  let confined = confined_local_fs(&dir.url(""), FsPermissionSet::ALL);
+  let nested_url = dir.url("sub/confined.txt");
+  confined.mkdir_all(dir.url("sub/")).await.unwrap();
+  confined.write_file_with(&nested_url, "c1", WriteOptions { atomic: true, sync: true, ..Default::default() }).await.unwrap();
+  assert_eq!(confined.read_text(&nested_url).await.unwrap(), "c1");
+  confined.write_file_with(&nested_url, "c2", WriteOptions { atomic: true, sync: true, ..Default::default() }).await.unwrap();
+  assert_eq!(confined.read_text(&nested_url).await.unwrap(), "c2");
+
+  let excl_url = dir.url("sub/exclusive.txt");
+  confined.write_file_with(&excl_url, "only-once", WriteOptions { atomic: true, sync: true, exclusive: true, ..Default::default() }).await.unwrap();
+  assert_eq!(confined.read_text(&excl_url).await.unwrap(), "only-once");
+  assert_err!(confined.write_file_with(&excl_url, "dup", WriteOptions { atomic: true, sync: true, exclusive: true, ..Default::default() }).await, AlreadyExists);
+
+  // 3. Confined single-file-root atomic + sync (exercises FileRootIdentity::is_still_valid + parent dir fsync).
+  let single_path = dir.write("sub/single.txt", "s0");
+  let single_url = dir.url("sub/single.txt");
+  let local = LocalFs::new();
+  let single_ctx = OpContext::confined(single_path.clone());
+  local.write_bytes(single_url.clone(), b"s1".to_vec(), WriteOptions { atomic: true, sync: true, ..Default::default() }, &single_ctx).await.unwrap();
+  assert_eq!(std::fs::read_to_string(&single_path).unwrap(), "s1");
+  local.write_bytes(single_url, b"s2".to_vec(), WriteOptions { atomic: true, sync: true, ..Default::default() }, &single_ctx).await.unwrap();
+  assert_eq!(std::fs::read_to_string(&single_path).unwrap(), "s2");
+
+  assert!(!confined.readdir(dir.url("sub/")).await.unwrap().iter().any(|e| is_temporary_file(&e.name())));
+}
