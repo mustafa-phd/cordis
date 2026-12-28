@@ -382,16 +382,4 @@ macro_rules! escape_pair {
 }
 escape_pair!(write_escaped_script_content, escape_script_content, find_script_close, "<\\", 1);
 escape_pair!(write_escaped_template, escape_template, find_template_close, "&lt;", 1);
-#[cold]
-#[inline(never)]
-fn escape_style_from(s: &str, first: usize) -> Cow<'_, str> {
-  escape_rep(s, if s.as_bytes().get(first + 1) == Some(&b'/') { Some(first) } else { find_style_close(s, first + 1) }, find_style_close, "<\\/", 2)
-}
-#[inline]
-pub fn write_escaped_style(s: &str, o: &mut String) {
-  if let Some(f) = find_style_close(s, 0) { write_rep(s, f, o, find_style_close, "<\\/", 2) } else { o.push_str(s) }
-}
-#[inline]
-pub fn escape_style(s: &str) -> Cow<'_, str> {
-  memchr(b'<', s.as_bytes()).map_or(Cow::Borrowed(s), |first| escape_style_from(s, first))
-}
+escape_pair!(write_escaped_style, escape_style, find_style_close, "<\\/", 2);

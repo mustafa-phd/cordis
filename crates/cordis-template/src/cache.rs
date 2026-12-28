@@ -324,6 +324,19 @@ impl<V: Eq + std::hash::Hash + Clone> DirIndex<V> {
     self.by_dir.get(dir)
   }
 }
+#[cfg(target_arch = "wasm32")]
+struct DirIndex<V>(std::marker::PhantomData<V>);
+#[cfg(target_arch = "wasm32")]
+impl<V> Default for DirIndex<V> {
+  fn default() -> Self {
+    Self(std::marker::PhantomData)
+  }
+}
+#[cfg(target_arch = "wasm32")]
+impl<V> DirIndex<V> {
+  fn insert(&mut self, _path: &Path, _val: &V) {}
+  fn remove(&mut self, _path: &Path, _val: &V) {}
+}
 #[derive(Default)]
 struct ResolvedShard {
   unscoped: HashMap<Arc<Path>, Arc<ResolvedEntry>>,
@@ -431,14 +444,12 @@ struct WaitingDeps {
   by_path: HashMap<Arc<Path>, HashSet<TemplateId>>,
   by_parent: FifoMap<TemplateId, Arc<Path>, ()>,
   overflowed_parents: HashSet<TemplateId>,
-  #[cfg(not(target_arch = "wasm32"))]
   dirs: DirIndex<Arc<Path>>,
 }
 impl WaitingDeps {
-  fn unlink_parent(by_path: &mut HashMap<Arc<Path>, HashSet<TemplateId>>, #[cfg(not(target_arch = "wasm32"))] dirs: &mut DirIndex<Arc<Path>>, parent: TemplateId, dep_path: &Arc<Path>) {
+  fn unlink_parent(by_path: &mut HashMap<Arc<Path>, HashSet<TemplateId>>, dirs: &mut DirIndex<Arc<Path>>, parent: TemplateId, dep_path: &Arc<Path>) {
     if by_path.get_mut(dep_path).is_some_and(|s| s.remove(&parent) && s.is_empty()) {
       by_path.remove(dep_path);
-      #[cfg(not(target_arch = "wasm32"))]
       dirs.remove(dep_path, dep_path);
     }
   }
@@ -448,47 +459,32 @@ impl WaitingDeps {
       return;
     }
     if self.by_parent.insert(parent, Arc::clone(&dep_path), (), cap, |&p, dp| {
-      #[cfg(not(target_arch = "wasm32"))]
       Self::unlink_parent(&mut self.by_path, &mut self.dirs, p, dp);
-      #[cfg(target_arch = "wasm32")]
-      Self::unlink_parent(&mut self.by_path, p, dp);
       self.overflowed_parents.insert(p);
     }) {
       let entry = self.by_path.entry(Arc::clone(&dep_path));
       let is_new = matches!(entry, std::collections::hash_map::Entry::Vacant(_));
       entry.or_default().insert(parent);
-      #[cfg(not(target_arch = "wasm32"))]
       if is_new {
         self.dirs.insert(&dep_path, &dep_path);
       }
-      #[cfg(target_arch = "wasm32")]
-      let _ = is_new;
     }
   }
   fn take_for_path(&mut self, path: &Path) -> Vec<TemplateId> {
     let Some((key, parents)) = self.by_path.remove_entry(path) else { return Vec::new() };
-    #[cfg(not(target_arch = "wasm32"))]
     self.dirs.remove(&key, &key);
-    #[cfg(target_arch = "wasm32")]
-    let _ = key;
     let out = parents.into_iter().inspect(|&p| map_remove_if_empty(&mut self.by_parent.map, &p, |m| m.remove(path).inspect(|_| self.by_parent.len -= 1).is_some() && m.is_empty())).collect();
     ((self.by_parent.len == 0).then(|| self.by_parent.order.clear()), out).1
   }
   fn remove_parent(&mut self, parent: TemplateId) {
     self.overflowed_parents.remove(&parent);
     self.by_parent.remove_k1(&parent).into_iter().flat_map(HashMap::into_keys).for_each(|p| {
-      #[cfg(not(target_arch = "wasm32"))]
       Self::unlink_parent(&mut self.by_path, &mut self.dirs, parent, &p);
-      #[cfg(target_arch = "wasm32")]
-      Self::unlink_parent(&mut self.by_path, parent, &p);
     });
   }
   fn evict_to(&mut self, cap: usize) {
     self.by_parent.evict_to(cap, |&p, dp| {
-      #[cfg(not(target_arch = "wasm32"))]
       Self::unlink_parent(&mut self.by_path, &mut self.dirs, p, dp);
-      #[cfg(target_arch = "wasm32")]
-      Self::unlink_parent(&mut self.by_path, p, dp);
       self.overflowed_parents.insert(p);
     });
   }

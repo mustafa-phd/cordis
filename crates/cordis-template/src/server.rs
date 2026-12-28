@@ -34,12 +34,17 @@ async fn run_until_deadline<T>(deadline: Instant, abort: &AbortController, fut: 
 async fn run_ssr_until<T>(deadline: Instant, error_mode: ErrorMode, abort: &AbortController, fut: impl std::future::Future<Output = Result<T, TemplateError>>) -> Result<T, ServerError> {
   if error_mode == ErrorMode::Fallback { fut.await.map_err(map_tpl_err) } else { run_until_deadline(deadline, abort, fut).await }
 }
+async fn run_ssr_with_slot<T>(
+  deadline: Instant, error_mode: ErrorMode, abort: &AbortController, slot_errors: &SlotErrorStore, fut: impl std::future::Future<Output = Result<T, cordis_ssr::SsrError>>,
+) -> Result<T, ServerError> {
+  run_ssr_until(deadline, error_mode, abort, async { fut.await.map_err(|e| map_ssr_err_with_slot(e, Some(slot_errors))) }).await
+}
 async fn maybe_collect_head(
   req: &Request, head: Option<&Scoped<RenderHead>>, page_title: Option<String>, opts: &RenderOptions, deadline: Instant, abort: &AbortController, slot_errors: &SlotErrorStore,
 ) -> Result<Vec<Html>, ServerError> {
   let Some((h_svc, title)) = head.zip(page_title) else { return Ok(Vec::new()) };
   let page = PageInfo::new(req.path().to_owned(), title).with_response_meta(opts.response.clone());
-  run_ssr_until(deadline, opts.error_mode, abort, async { h_svc.collect_async_with_options(&page, opts).await.map_err(|e| map_ssr_err_with_slot(e, Some(slot_errors))) }).await
+  run_ssr_with_slot(deadline, opts.error_mode, abort, slot_errors, h_svc.collect_async_with_options(&page, opts)).await
 }
 struct AbortOnDrop(AbortController, bool);
 impl Drop for AbortOnDrop {
@@ -132,7 +137,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
           let html = if nodes.is_empty() { html } else { fragment([Html::Head(nodes), html]) };
           opts.render_timeout = rem();
           let error_mode = opts.error_mode;
-          let prepared = run_ssr_until(deadline, error_mode, &abort, async { prepare_stream_with_options(html, opts).await.map_err(|err| map_ssr_err_with_slot(err, Some(&slot_errors))) }).await?;
+          let prepared = run_ssr_with_slot(deadline, error_mode, &abort, &slot_errors, prepare_stream_with_options(html, opts)).await?;
           prepared.apply_response_headers(|s| _ = res.status(s), |k| res.has_header(k), |k, v| _ = res.set_header(k, v), |k, v| _ = res.append_header(k, v));
           res.native_stream(Box::pin(GuardedTemplateStream(TemplateStream::new(prepared.into_stream(), None, slot_errors).with_permit(permit), guard)));
         } else {
@@ -152,10 +157,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
           if !nodes.is_empty() {
             opts.render_timeout = rem();
             let (scripts, modules, content) = (std::mem::take(&mut opts.bootstrap_scripts), std::mem::take(&mut opts.bootstrap_modules), std::mem::take(&mut opts.bootstrap_script_content));
-            let res = run_ssr_until(deadline, opts.error_mode, &abort, async {
-              render_to_string_with_options(fragment([Html::Head(nodes), raw(html)]), &opts).await.map_err(|e| map_ssr_err_with_slot(e, Some(&slot_errors)))
-            })
-            .await;
+            let res = run_ssr_with_slot(deadline, opts.error_mode, &abort, &slot_errors, render_to_string_with_options(fragment([Html::Head(nodes), raw(html)]), &opts)).await;
             (opts.bootstrap_scripts, opts.bootstrap_modules, opts.bootstrap_script_content) = (scripts, modules, content);
             html = res?;
           }

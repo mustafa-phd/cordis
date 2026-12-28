@@ -1,5 +1,14 @@
 use alloc::string::String;
 pub use cordis_integrity::{is_valid_http_field_value, is_valid_http_token};
+#[cfg(feature = "runtime")]
+#[inline]
+pub(crate) fn ascii_lower_stack<'a, const N: usize>(s: &str, buf: &'a mut [u8; N]) -> Option<&'a str> {
+  if s.len() > N {
+    return None;
+  }
+  buf.iter_mut().zip(s.as_bytes()).for_each(|(d, &b)| *d = b.to_ascii_lowercase());
+  core::str::from_utf8(&buf[..s.len()]).ok()
+}
 #[inline]
 pub(crate) fn lookup_sorted(s: &str, allowed: &[&'static str]) -> Option<&'static str> {
   allowed.binary_search_by(|cand| cand.as_bytes().iter().copied().cmp(s.as_bytes().iter().map(u8::to_ascii_lowercase))).ok().map(|i| allowed[i])
