@@ -4,7 +4,7 @@ use crate::{
   reflect::{Inject, RealmId, declared_provisions, downcast_cfg, empty_inject},
   service::Service,
   utils::{
-    AnyArc, CoreError, FastMap, FastSet, into_any_arc,
+    AnyArc, CoreError, FastMap, FastSet, SingleOrMap, into_any_arc,
     lock::{lock, read, write},
     unit_arc,
   },
@@ -200,25 +200,29 @@ pub(super) struct ComponentRuntime {
   pub(super) name: Option<Arc<str>>,
   pub(super) provide: Vec<String>,
   pub(super) executor: ComponentExecutor,
-  fibers: Mutex<Vec<(u64, Fiber)>>,
+  fibers: Mutex<SingleOrMap<u64, Fiber>>,
 }
 impl ComponentRuntime {
+  fn new(id: u64, name: Option<Arc<str>>, provide: Vec<String>, executor: ComponentExecutor) -> Arc<Self> {
+    Arc::new(Self { id, name, provide, executor, fibers: Mutex::new(SingleOrMap::Empty) })
+  }
   pub(super) fn is_empty(&self) -> bool {
     lock(&self.fibers).is_empty()
   }
   fn fibers(&self) -> Vec<Fiber> {
-    lock(&self.fibers).iter().map(|(_, f)| f.clone()).collect()
+    let mut fs: Vec<Fiber> = lock(&self.fibers).values().cloned().collect();
+    fs.sort_unstable_by_key(Fiber::id);
+    fs
   }
   pub(super) fn add_fiber(&self, fiber: Fiber) {
-    let mut fs = lock(&self.fibers);
-    (!fs.iter().any(|(id, _)| *id == fiber.id())).then(|| fs.push((fiber.id(), fiber)));
+    let _prev = lock(&self.fibers).insert(fiber.id(), fiber);
   }
   pub(super) fn remove_fiber(&self, fiber_id: u64) -> bool {
-    let mut fs = lock(&self.fibers);
-    if let Some(p) = fs.iter().position(|(id, _)| *id == fiber_id) {
-      fs.remove(p);
-    }
-    fs.is_empty()
+    let (_removed, empty) = {
+      let mut fs = lock(&self.fibers);
+      (fs.remove(&fiber_id), fs.is_empty())
+    };
+    empty
   }
 }
 
@@ -313,10 +317,8 @@ impl Context {
         replaced_ids.push(fid);
       }
     }
-    replaced_ids.sort_unstable();
     comps.check_cycles(&replaced_ids, &overrides, &overlay)?;
-    let (same_id, mk_rt) =
-      (old_id == new_comp.id, |c: &Component| Arc::new(ComponentRuntime { id: c.id, name: c.name.clone(), provide: c.provide.clone(), executor: c.executor.clone(), fibers: Mutex::new(Vec::new()) }));
+    let (same_id, mk_rt) = (old_id == new_comp.id, |c: &Component| ComponentRuntime::new(c.id, c.name.clone(), c.provide.clone(), c.executor.clone()));
     let (old_rt, new_rt, _dropped) = {
       let mut rts = write(&comps.runtimes);
       let (prev, fresh) = if same_id {
@@ -380,7 +382,7 @@ impl Context {
       comps.detect_cycle_for(0, &name, self, &component.inject, &declared_provisions(self, &component.provide))?;
     }
     let Component { id, name, inject: comp_inject, provide, executor } = component;
-    let runtime = Arc::clone(write(&comps.runtimes).entry(id).or_insert_with(|| Arc::new(ComponentRuntime { id, name, provide, executor, fibers: Mutex::new(Vec::new()) })));
+    let runtime = Arc::clone(write(&comps.runtimes).entry(id).or_insert_with(|| ComponentRuntime::new(id, name, provide, executor)));
     let (has_inject, inject) = (!comp_inject.is_empty(), if !comp_inject.is_empty() { Arc::new(comp_inject) } else { empty_inject() });
     let fiber = Fiber::new_child(Arc::clone(&self.inner.root), self.clone(), options, config, Arc::clone(&inject), Arc::clone(&runtime));
     let fiber_ctx = self.set_child_fiber(fiber.clone(), 1);
