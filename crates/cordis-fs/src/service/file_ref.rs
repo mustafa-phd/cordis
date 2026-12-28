@@ -1,6 +1,6 @@
 use super::{Fs, decode_utf8_strip_bom, decoded_leaf};
 use crate::{
-  BoxFuture, ByteStream, FileHandle, FsErrorCode, FsResult, OpenOptions, Stats, VersionedText, WriteOptions, WriteResult, collect_stream,
+  BoxFuture, ByteStream, FileHandle, FileTimes, FsErrorCode, FsResult, OpenOptions, Stats, VersionedText, WriteOptions, WriteResult, collect_stream,
   error::{ensure, fserr, inv_path},
 };
 use cordis_core::{
@@ -92,6 +92,12 @@ impl OpenedFile {
   pub async fn truncate(&self, len: u64) -> FsResult<()> {
     self.inner.active_for(self.inner.can_write, "writing")?.truncate(len).await
   }
+  pub async fn set_permissions(&self, mode: u32) -> FsResult<()> {
+    self.inner.active_for(self.inner.can_write, "writing")?.set_permissions(mode).await
+  }
+  pub async fn set_times(&self, times: FileTimes) -> FsResult<()> {
+    self.inner.active_for(self.inner.can_write, "writing")?.set_times(times).await
+  }
   fwd_active! { stat -> Stats; sync_data -> (); sync_all -> (); lock -> (); lock_shared -> (); try_lock -> (); try_lock_shared -> (); unlock -> (); }
   pub async fn close(&self) -> FsResult<()> {
     if let Some(h) = self.inner.take_handle() { h.close().await } else { Ok(()) }
@@ -135,7 +141,9 @@ macro_rules! fwd_handle {
 }
 impl FileHandle for OpenedFile {
   fwd_handle! {
-    fn read_at(&self, offset: u64, len: usize) -> Vec<u8>; fn truncate(&self, len: u64) -> (); fn stat(&self) -> Stats; fn sync_data(&self) -> (); fn sync_all(&self) -> ();
+    fn read_at(&self, offset: u64, len: usize) -> Vec<u8>; fn truncate(&self, len: u64) -> (); fn stat(&self) -> Stats;
+    fn set_permissions(&self, mode: u32) -> (); fn set_times(&self, times: FileTimes) -> ();
+    fn sync_data(&self) -> (); fn sync_all(&self) -> ();
     fn lock(&self) -> (); fn lock_shared(&self) -> (); fn try_lock(&self) -> (); fn try_lock_shared(&self) -> (); fn unlock(&self) -> (); fn close(&self) -> ();
   }
   fn write_at(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<usize>> {

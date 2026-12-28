@@ -209,9 +209,7 @@ pub fn open_dir_step(dir: &CapDir, name: &OsStr, for_hop: bool) -> io::Result<Ca
     opts.read(true).custom_flags(flags.bits() as i32);
     match dir.open_with(name, &opts) {
       Ok(f) => Ok(CapDir::from_std_file(f.into_std())),
-      Err(e) if !for_hop && e.kind() != io::ErrorKind::NotFound && dir.symlink_metadata(name).is_ok_and(|m| m.file_type().is_symlink()) => {
-        Err(io::Error::from_raw_os_error(Errno::LOOP.raw_os_error()))
-      }
+      Err(e) if e.kind() != io::ErrorKind::NotFound && dir.symlink_metadata(name).is_ok_and(|m| m.file_type().is_symlink()) => Err(io::Error::from_raw_os_error(Errno::LOOP.raw_os_error())),
       Err(e) => Err(e),
     }
   }

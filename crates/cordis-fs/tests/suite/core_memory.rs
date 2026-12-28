@@ -2238,9 +2238,89 @@ async fn walk_filter_entry_prunes_readdir_and_sort_by_orders_entries() {
   let cf_rels: Vec<String> = mfs.walk_with("memory:///mw/", cf_opts).try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| e.relative_path).collect();
   assert_eq!(cf_rels, vec!["b.txt", "a.txt", "keep/c.txt", "keep"]);
 
-  // follow_symlinks: filter_entry allows Symlink initially, then prunes when re-evaluated as Directory.
+  // follow_symlinks: filter_entry is called once post-resolution with resolved Directory type.
   let sym_opts = WalkOptions { follow_symlinks: true, ..Default::default() }.filter_entry(|e| !(e.name == "link_dir" && e.entry_type == EntryType::Directory));
   let sym_rels: Vec<String> = mfs.walk_with("memory:///mw/", sym_opts).try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| e.relative_path).collect();
-  assert!(!sym_rels.iter().any(|r| r.starts_with("link_dir")), "followed symlink dir should be pruned on Directory re-eval: {sym_rels:?}");
+  assert!(!sym_rels.iter().any(|r| r.starts_with("link_dir")), "followed symlink dir should be pruned on Directory eval: {sym_rels:?}");
   assert!(sym_rels.contains(&"target_dir/hidden.txt".to_string()));
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn walk_follow_symlinks_filter_entry_called_once_with_resolved_type() {
+  use std::sync::Mutex;
+
+  let fs = mounted_mem();
+  mkdirs(&fs, &["memory:///w/real_dir"]).await;
+  writes(&fs, &[("memory:///w/real_dir/child.txt", "c"), ("memory:///w/real_file.txt", "f")]).await;
+  fs.symlink("real_dir", "memory:///w/link_dir").await.unwrap();
+  fs.symlink("real_file.txt", "memory:///w/link_file").await.unwrap();
+  fs.symlink("does_not_exist", "memory:///w/dangling").await.unwrap();
+
+  let seen: Arc<Mutex<Vec<(String, EntryType)>>> = Arc::new(Mutex::new(Vec::new()));
+  let seen_c = Arc::clone(&seen);
+  let opts = WalkOptions { follow_symlinks: true, ..Default::default() }.filter_entry(move |e| {
+    seen_c.lock().unwrap().push((e.relative_path.to_string(), e.entry_type));
+    true
+  });
+  let rels: Vec<String> = fs.walk_with("memory:///w/", opts).try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| e.relative_path).collect();
+  assert!(rels.contains(&"link_dir/child.txt".to_string()));
+  assert!(rels.contains(&"link_file".to_string()));
+  assert!(rels.contains(&"dangling".to_string()));
+
+  let calls = seen.lock().unwrap().clone();
+  let for_path = |p: &str| calls.iter().filter(|(rp, _)| rp == p).map(|(_, t)| *t).collect::<Vec<_>>();
+  assert_eq!(for_path("link_dir"), vec![EntryType::Directory]);
+  assert_eq!(for_path("link_file"), vec![EntryType::File]);
+  assert_eq!(for_path("dangling"), vec![EntryType::Symlink]);
+
+  // Filtering out resolved File and Directory symlinks prunes both without seeing them as Symlink.
+  let prune_opts = WalkOptions { follow_symlinks: true, ..Default::default() }
+    .filter_entry(|e| !((e.relative_path == "link_file" && e.entry_type == EntryType::File) || (e.relative_path == "link_dir" && e.entry_type == EntryType::Directory)));
+  let pruned: Vec<String> = fs.walk_with("memory:///w/", prune_opts).try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| e.relative_path).collect();
+  assert!(!pruned.iter().any(|r| r == "link_file" || r.starts_with("link_dir")));
+  assert!(pruned.contains(&"dangling".to_string()));
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn memory_file_handle_set_permissions_set_times_and_unlinked_watch() {
+  let fs = mounted_mem();
+  fs.mkdir_all("memory:///hmeta/").await.unwrap();
+  let watcher = fs.watch("memory:///hmeta/").unwrap();
+  let (mut rx, _unsub) = watch_rx(&watcher);
+
+  let h = fs.open("memory:///hmeta/doc.bin", OpenOptions::new().read(true).write(true).create(true)).await.unwrap();
+  let ev_create = recv_timeout(&mut rx).await;
+  assert_eq!(ev_create.kind, WatchEventKind::Create);
+
+  h.set_permissions(0o640).await.unwrap();
+  let ev_perm = recv_timeout(&mut rx).await;
+  assert_eq!((ev_perm.kind, ev_perm.url.as_str()), (WatchEventKind::Modify, "memory:///hmeta/doc.bin"));
+
+  let target_mtime = 1_700_000_999_000;
+  h.set_times(FileTimes { accessed_ms: Some(1_700_000_111_000), modified_ms: Some(target_mtime) }).await.unwrap();
+  let ev_time = recv_timeout(&mut rx).await;
+  assert_eq!((ev_time.kind, ev_time.url.as_str()), (WatchEventKind::Modify, "memory:///hmeta/doc.bin"));
+
+  let st = h.stat().await.unwrap();
+  assert_eq!(st.mode, Some(0o640));
+  assert_eq!(st.mtime_ms, target_mtime);
+  assert_eq!(st.atime_ms, Some(1_700_000_111_000));
+
+  // Unlink while handle remains open: metadata mutations still succeed on the open handle
+  // without emitting watcher events for the unlinked path.
+  fs.remove("memory:///hmeta/doc.bin").await.unwrap();
+  let ev_rm = recv_timeout(&mut rx).await;
+  assert_eq!(ev_rm.kind, WatchEventKind::Remove);
+
+  h.set_permissions(0o600).await.unwrap();
+  h.set_times(FileTimes { accessed_ms: None, modified_ms: Some(1_700_001_234_000) }).await.unwrap();
+  let st_unlinked = h.stat().await.unwrap();
+  assert_eq!(st_unlinked.mode, Some(0o600));
+  assert_eq!(st_unlinked.mtime_ms, 1_700_001_234_000);
+  assert!(rx.try_recv().is_err(), "unlinked handle metadata mutations must not emit watcher events");
+
+  h.close().await.unwrap();
+  watcher.dispose();
 }

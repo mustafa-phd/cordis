@@ -1,9 +1,6 @@
-#[cfg(unix)]
-use super::safe_open_prim::CapMetadataExt;
 use super::{
   confinement::{CapHandle, ConfinedDir, ConfinedRoot, FileRootIdentity, RootCache, clean_rel_cow, resolve_realpath_sync},
   io_util::{Op, cap_to_stats, classify_io, denied, err_for, io_err, is_dir_err, mismatch, not_dir, to_path},
-  safe_open_prim::{CapDir, TempFileGuard, create_temp_file, open_ambient_dir, sync_dir, walk_dirs_nofollow_ref},
 };
 use crate::{
   FsError, FsErrorCode, FsResult, Stats, WriteOptions,
@@ -12,6 +9,9 @@ use crate::{
   path::next_temp_name,
   service::{ATOMIC_RENAME_RETRIES, ATOMIC_TEMP_ATTEMPTS, busy_retry_backoff_ms},
 };
+#[cfg(unix)]
+use cordis_integrity::fs_confinement::CapMetadataExt;
+use cordis_integrity::fs_confinement::{CapDir, TempFileGuard, create_temp_file, open_ambient_dir, sync_dir, walk_dirs_nofollow_ref};
 use std::{
   ffi::{OsStr, OsString},
   io::{self, ErrorKind, Write},

@@ -4,6 +4,7 @@
 
 use crate::codec::decode_hex_array;
 use crate::error::{IntegrityError, check_bounded_str, check_digest, check_limit, ser_err};
+use crate::fxhash::FxHashSet;
 use crate::hash::{Blake3Hash, StackBlake3Hasher, blake3_hash};
 use crate::pqc::{ML_DSA_65_SIGNATURE_LEN, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, current_unix_secs, sign_bytes};
 use crate::trust_store::{KeyRoles, TrustStore};
@@ -23,9 +24,13 @@ pub const MAX_DSSE_ENVELOPE_BYTES: usize = 512 * 1024;
 pub const MAX_DSSE_PAYLOAD_TYPE_BYTES: usize = 256;
 pub const MAX_DSSE_PAYLOAD_BYTES: usize = 256 * 1024;
 pub const MAX_DSSE_SIGNATURES: usize = 16;
+pub const MAX_DSSE_KEYID_BYTES: usize = 64;
 pub const MAX_IN_TOTO_SUBJECTS: usize = 64;
 pub const MAX_IN_TOTO_DIGESTS_PER_SUBJECT: usize = 8;
 
+const MAX_DSSE_SIG_B64_BYTES: usize = ML_DSA_65_SIGNATURE_LEN.div_ceil(3) * 4;
+const MAX_IN_TOTO_DIGEST_ALG_BYTES: usize = 32;
+const MAX_IN_TOTO_DIGEST_HEX_BYTES: usize = 128;
 const DSSE_ML_DSA_65_CONTEXT: &[u8] = b"cordis:integrity:dsse:v1";
 const DSSE_ENVELOPE_DIGEST_DOMAIN: &[u8] = b"cordis:integrity:dsse-envelope:v1\0";
 
@@ -94,6 +99,13 @@ impl DsseEnvelope {
     check_limit(self.signatures.len(), MAX_DSSE_SIGNATURES, "DSSE signatures")?;
     let max_b64_payload = MAX_DSSE_PAYLOAD_BYTES.div_ceil(3).saturating_mul(4);
     check_limit(self.payload.len(), max_b64_payload, "DSSE payload bytes")?;
+    for s in &self.signatures {
+      check_limit(s.keyid.len(), MAX_DSSE_KEYID_BYTES, "DSSE keyid bytes")?;
+      if !s.keyid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(IntegrityError::InvalidHex("DSSE signature keyid must be ASCII hex".into()));
+      }
+      check_limit(s.sig.len(), MAX_DSSE_SIG_B64_BYTES, "DSSE signature bytes")?;
+    }
     Ok(())
   }
 
@@ -130,56 +142,38 @@ impl DsseEnvelope {
     Ok(stmt)
   }
 
-  /// Computes a canonical domain-separated BLAKE3 digest of this DSSE envelope.
+  pub fn decode_typed_statement<P: InTotoPredicate + DeserializeOwned>(&self) -> Result<InTotoStatement<P>, IntegrityError> {
+    let stmt: InTotoStatement<P> = self.decode_statement()?;
+    if stmt.predicate_type != P::PREDICATE_TYPE {
+      return Err(ser_err(format!("unexpected in-toto predicateType {:?} (expected {:?})", stmt.predicate_type, P::PREDICATE_TYPE)));
+    }
+    stmt.predicate.validate()?;
+    Ok(stmt)
+  }
+
+  fn digest_parts(payload_type: &str, payload: &[u8]) -> Blake3Hash {
+    let mut h = StackBlake3Hasher::<512>::new();
+    h.update(DSSE_ENVELOPE_DIGEST_DOMAIN);
+    h.update_len_prefixed(payload_type.as_bytes());
+    h.update_len_prefixed(payload);
+    h.finalize()
+  }
+
+  /// Computes a canonical domain-separated BLAKE3 digest over `payloadType` and decoded `payload` bytes.
+  /// Unverified `signatures` are excluded so signature list mutations cannot cause digest malleability.
   pub fn digest(&self) -> Result<Blake3Hash, IntegrityError> {
     self.validate_bounds()?;
     let payload = self.decode_payload()?;
-    let mut h = StackBlake3Hasher::<512>::new();
-    h.update(DSSE_ENVELOPE_DIGEST_DOMAIN);
-    h.update_len_prefixed(self.payload_type.as_bytes());
-    h.update_len_prefixed(&payload);
-    h.update(&(self.signatures.len() as u64).to_le_bytes());
-    for s in &self.signatures {
-      h.update_len_prefixed(s.keyid.as_bytes());
-      h.update_len_prefixed(s.sig.as_bytes());
-    }
-    Ok(h.finalize())
+    Ok(Self::digest_parts(&self.payload_type, &payload))
   }
 
   fn decode_signature(sig_b64: &str) -> Result<MlDsa65Signature, IntegrityError> {
-    let max_sig_b64 = ML_DSA_65_SIGNATURE_LEN.div_ceil(3).saturating_mul(4);
-    check_limit(sig_b64.len(), max_sig_b64, "DSSE signature bytes")?;
+    check_limit(sig_b64.len(), MAX_DSSE_SIG_B64_BYTES, "DSSE signature bytes")?;
     let raw = BASE64_STANDARD.decode(sig_b64).map_err(|e| ser_err(format!("invalid DSSE signature base64: {e}")))?;
     MlDsa65Signature::try_from_slice(&raw)
   }
 
-  pub fn verify_with_key(&self, pk: &MlDsa65PublicKey) -> Result<Vec<u8>, IntegrityError> {
-    self.validate_bounds()?;
-    if self.signatures.is_empty() {
-      return Err(IntegrityError::VerificationFailed);
-    }
-    let payload = self.decode_payload()?;
-    let pae = dsse_pae(&self.payload_type, &payload);
-    let target_id = pk.key_id();
-    for s in &self.signatures {
-      let Ok(kid) = Blake3Hash::from_hex(&s.keyid) else { continue };
-      if kid != target_id {
-        continue;
-      }
-      if let Ok(sig) = Self::decode_signature(&s.sig)
-        && pk.verify_strict(&pae, &sig, DSSE_ML_DSA_65_CONTEXT).is_ok()
-      {
-        return Ok(payload);
-      }
-    }
-    Err(IntegrityError::VerificationFailed)
-  }
-
-  pub fn verify_with_trust_store_for_role(&self, store: &TrustStore, required_role: KeyRoles) -> Result<(Blake3Hash, Vec<u8>), IntegrityError> {
-    self.verify_with_trust_store_for_role_at(store, required_role, current_unix_secs("verify_with_trust_store_for_role_at")?)
-  }
-
-  pub fn verify_with_trust_store_for_role_at(&self, store: &TrustStore, required_role: KeyRoles, now_unix_secs: u64) -> Result<(Blake3Hash, Vec<u8>), IntegrityError> {
+  fn verify_signatures<'a>(&self, mut resolve: impl FnMut(&Blake3Hash) -> Result<&'a MlDsa65PublicKey, IntegrityError>, collapse_err: bool) -> Result<(Blake3Hash, Vec<u8>), IntegrityError> {
     self.validate_bounds()?;
     if self.signatures.is_empty() {
       return Err(IntegrityError::VerificationFailed);
@@ -195,7 +189,7 @@ impl DsseEnvelope {
           continue;
         }
       };
-      let pk = match store.resolve_key_for_role_at(&kid, required_role, now_unix_secs) {
+      let pk = match resolve(&kid) {
         Ok(pk) => pk,
         Err(e) => {
           let _ = first_err.get_or_insert(e);
@@ -214,7 +208,20 @@ impl DsseEnvelope {
       }
       let _ = first_err.get_or_insert(IntegrityError::VerificationFailed);
     }
-    Err(first_err.unwrap_or(IntegrityError::VerificationFailed))
+    Err(if collapse_err { IntegrityError::VerificationFailed } else { first_err.unwrap_or(IntegrityError::VerificationFailed) })
+  }
+
+  pub fn verify_with_key(&self, pk: &MlDsa65PublicKey) -> Result<Vec<u8>, IntegrityError> {
+    let target_id = pk.key_id();
+    self.verify_signatures(|kid| (*kid == target_id).then_some(pk).ok_or(IntegrityError::VerificationFailed), true).map(|(_, payload)| payload)
+  }
+
+  pub fn verify_with_trust_store_for_role(&self, store: &TrustStore, required_role: KeyRoles) -> Result<(Blake3Hash, Vec<u8>), IntegrityError> {
+    self.verify_with_trust_store_for_role_at(store, required_role, current_unix_secs("verify_with_trust_store_for_role_at")?)
+  }
+
+  pub fn verify_with_trust_store_for_role_at(&self, store: &TrustStore, required_role: KeyRoles, now_unix_secs: u64) -> Result<(Blake3Hash, Vec<u8>), IntegrityError> {
+    self.verify_signatures(|kid| store.resolve_key_for_role_at(kid, required_role, now_unix_secs), false)
   }
 }
 
@@ -239,12 +246,35 @@ impl ResourceDescriptor {
     Self { name: Some(name.into()), uri: None, digest: map, media_type: None }
   }
 
-  /// Validates digest count bounds and hex format for `blake3` and `sha256` entries.
+  /// Validates non-empty digest map, count bounds, algorithm keys, lowercase hex values,
+  /// and exact byte lengths for known algorithms (`blake3`, `sha256`, `sha384`, `sha512`).
   pub fn validate_digests(&self) -> Result<(), IntegrityError> {
+    if self.digest.is_empty() {
+      return Err(ser_err("in-toto resource descriptor must contain at least one digest"));
+    }
     check_limit(self.digest.len(), MAX_IN_TOTO_DIGESTS_PER_SUBJECT, "in-toto subject digests")?;
     for (alg, hex) in &self.digest {
-      if matches!(alg.as_str(), "blake3" | "sha256") {
-        decode_hex_array::<32>(hex).map_err(|e| IntegrityError::InvalidHex(format!("invalid {alg} subject digest hex: {e}")))?;
+      check_bounded_str(alg.len(), MAX_IN_TOTO_DIGEST_ALG_BYTES, "in-toto digest algorithm bytes", Some("in-toto digest algorithm cannot be empty"))?;
+      if !alg.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')) {
+        return Err(ser_err(format!("invalid in-toto digest algorithm {alg:?}")));
+      }
+      if hex.is_empty() {
+        return Err(IntegrityError::InvalidHex(format!("empty {alg} subject digest hex")));
+      }
+      check_limit(hex.len(), MAX_IN_TOTO_DIGEST_HEX_BYTES, "in-toto digest hex bytes")?;
+      if !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(IntegrityError::InvalidHex(format!("invalid {alg} subject digest hex: must be even-length lowercase hex")));
+      }
+      let expected_bytes = match alg.as_str() {
+        "blake3" | "sha256" => Some(32usize),
+        "sha384" => Some(48usize),
+        "sha512" => Some(64usize),
+        _ => None,
+      };
+      if let Some(expected) = expected_bytes
+        && hex.len() != expected * 2
+      {
+        return Err(IntegrityError::InvalidHex(format!("invalid {alg} subject digest hex: expected {} hex chars, got {}", expected * 2, hex.len())));
       }
     }
     Ok(())
@@ -258,6 +288,12 @@ impl ResourceDescriptor {
     let actual = blake3_hash(artifact_bytes);
     check_digest(self.name.as_deref().unwrap_or("in-toto subject"), expected, actual)
   }
+}
+
+/// Typed in-toto statement predicate contract.
+pub trait InTotoPredicate {
+  const PREDICATE_TYPE: &'static str;
+  fn validate(&self) -> Result<(), IntegrityError>;
 }
 
 /// in-toto Attestation Statement v1.
@@ -285,7 +321,19 @@ impl<P> InTotoStatement<P> {
     }
     check_limit(self.subject.len(), MAX_IN_TOTO_SUBJECTS, "in-toto statement subjects")?;
     check_bounded_str(self.predicate_type.len(), MAX_DSSE_PAYLOAD_TYPE_BYTES, "in-toto predicateType bytes", Some("in-toto predicateType cannot be empty"))?;
-    self.subject.iter().try_for_each(ResourceDescriptor::validate_digests)
+    let mut seen_names = FxHashSet::default();
+    for s in &self.subject {
+      if let Some(name) = s.name.as_deref() {
+        if name.is_empty() {
+          return Err(ser_err("in-toto subject name cannot be empty"));
+        }
+        if !seen_names.insert(name) {
+          return Err(ser_err(format!("duplicate in-toto subject name {name:?}")));
+        }
+      }
+      s.validate_digests()?;
+    }
+    Ok(())
   }
 
   /// Validates the statement and verifies that the matching subject's `blake3` digest equals `blake3_hash(artifact_bytes)`.
@@ -293,7 +341,12 @@ impl<P> InTotoStatement<P> {
     self.validate()?;
     let target = match subject_name {
       Some(name) => self.subject.iter().find(|s| s.name.as_deref() == Some(name)).ok_or_else(|| ser_err(format!("in-toto subject {name:?} not found")))?,
-      None => self.subject.first().ok_or_else(|| ser_err("in-toto statement has no subjects"))?,
+      None => {
+        if self.subject.len() != 1 {
+          return Err(ser_err(format!("in-toto statement has {} subjects; explicit subject_name is required", self.subject.len())));
+        }
+        &self.subject[0]
+      }
     };
     target.verify_blake3(artifact_bytes)
   }
@@ -352,10 +405,106 @@ pub struct SlsaProvenanceV1 {
   pub run_details: SlsaRunDetails,
 }
 
+impl InTotoPredicate for SlsaProvenanceV1 {
+  const PREDICATE_TYPE: &'static str = SLSA_PROVENANCE_V1_PREDICATE_TYPE;
+
+  fn validate(&self) -> Result<(), IntegrityError> {
+    check_bounded_str(self.build_definition.build_type.len(), MAX_DSSE_PAYLOAD_TYPE_BYTES, "SLSA buildType bytes", Some("SLSA buildType cannot be empty"))?;
+    check_bounded_str(self.run_details.builder.id.len(), MAX_DSSE_PAYLOAD_TYPE_BYTES, "SLSA builder.id bytes", Some("SLSA builder.id cannot be empty"))?;
+    check_limit(self.build_definition.resolved_dependencies.len(), MAX_IN_TOTO_SUBJECTS, "SLSA resolvedDependencies")?;
+    self.build_definition.resolved_dependencies.iter().try_for_each(ResourceDescriptor::validate_digests)?;
+    check_limit(self.run_details.byproducts.len(), MAX_IN_TOTO_SUBJECTS, "SLSA byproducts")?;
+    self.run_details.byproducts.iter().try_for_each(ResourceDescriptor::validate_digests)?;
+    Ok(())
+  }
+}
+
 impl InTotoStatement<SlsaProvenanceV1> {
   pub fn slsa_v1(subject: Vec<ResourceDescriptor>, provenance: SlsaProvenanceV1) -> Self {
     Self::new(subject, SLSA_PROVENANCE_V1_PREDICATE_TYPE, provenance)
   }
+}
+
+/// Exact-match policy for verifying SLSA Provenance v1.0 attestations.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SlsaProvenancePolicy {
+  pub allowed_builders: FxHashSet<String>,
+  pub allowed_build_types: FxHashSet<String>,
+  pub required_source_uris: FxHashSet<String>,
+  pub required_external_parameters: BTreeMap<String, serde_json::Value>,
+}
+
+impl SlsaProvenancePolicy {
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  pub fn allow_builder(mut self, id: impl Into<String>) -> Self {
+    self.allowed_builders.insert(id.into());
+    self
+  }
+
+  pub fn allow_build_type(mut self, build_type: impl Into<String>) -> Self {
+    self.allowed_build_types.insert(build_type.into());
+    self
+  }
+
+  pub fn require_source_uri(mut self, uri: impl Into<String>) -> Self {
+    self.required_source_uris.insert(uri.into());
+    self
+  }
+
+  pub fn require_external_parameter(mut self, key: impl Into<String>, value: serde_json::Value) -> Self {
+    self.required_external_parameters.insert(key.into(), value);
+    self
+  }
+
+  pub fn verify(&self, provenance: &SlsaProvenanceV1) -> Result<(), IntegrityError> {
+    provenance.validate()?;
+    if !self.allowed_builders.is_empty() && !self.allowed_builders.contains(&provenance.run_details.builder.id) {
+      return Err(IntegrityError::PolicyViolation(format!("SLSA builder.id {:?} is not allowed", provenance.run_details.builder.id)));
+    }
+    if !self.allowed_build_types.is_empty() && !self.allowed_build_types.contains(&provenance.build_definition.build_type) {
+      return Err(IntegrityError::PolicyViolation(format!("SLSA buildType {:?} is not allowed", provenance.build_definition.build_type)));
+    }
+    if !self.required_source_uris.is_empty() {
+      let dep_uris: FxHashSet<&str> = provenance.build_definition.resolved_dependencies.iter().filter_map(|d| d.uri.as_deref()).collect();
+      for uri in &self.required_source_uris {
+        if !dep_uris.contains(uri.as_str()) {
+          return Err(IntegrityError::PolicyViolation(format!("SLSA resolvedDependencies missing required source URI {uri:?}")));
+        }
+      }
+    }
+    if !self.required_external_parameters.is_empty() {
+      let Some(ext_map) = provenance.build_definition.external_parameters.as_object() else {
+        return Err(IntegrityError::PolicyViolation("SLSA externalParameters must be a JSON object".into()));
+      };
+      for (key, expected) in &self.required_external_parameters {
+        if ext_map.get(key) != Some(expected) {
+          return Err(IntegrityError::PolicyViolation(format!("SLSA externalParameters[{key:?}] does not match policy")));
+        }
+      }
+    }
+    Ok(())
+  }
+}
+
+/// Verifies a DSSE-wrapped SLSA Provenance v1.0 attestation against `store`, `artifact_bytes`, and `policy` at `now_unix_secs`.
+pub fn verify_slsa_provenance_v1_at(
+  envelope: &DsseEnvelope, store: &TrustStore, required_role: KeyRoles, now_unix_secs: u64, subject_name: Option<&str>, artifact_bytes: &[u8], policy: &SlsaProvenancePolicy,
+) -> Result<(Blake3Hash, InTotoStatement<SlsaProvenanceV1>), IntegrityError> {
+  let (signer_id, _) = envelope.verify_with_trust_store_for_role_at(store, required_role, now_unix_secs)?;
+  let stmt = envelope.decode_typed_statement::<SlsaProvenanceV1>()?;
+  stmt.verify_subject_blake3(subject_name, artifact_bytes)?;
+  policy.verify(&stmt.predicate)?;
+  Ok((signer_id, stmt))
+}
+
+/// Verifies a DSSE-wrapped SLSA Provenance v1.0 attestation at the current system wall clock.
+pub fn verify_slsa_provenance_v1(
+  envelope: &DsseEnvelope, store: &TrustStore, required_role: KeyRoles, subject_name: Option<&str>, artifact_bytes: &[u8], policy: &SlsaProvenancePolicy,
+) -> Result<(Blake3Hash, InTotoStatement<SlsaProvenanceV1>), IntegrityError> {
+  verify_slsa_provenance_v1_at(envelope, store, required_role, current_unix_secs("verify_slsa_provenance_v1_at")?, subject_name, artifact_bytes, policy)
 }
 
 /// Verifies a [`DsseEnvelope`] against `store` for `required_role` at `now_unix_secs`
@@ -364,8 +513,22 @@ impl InTotoStatement<SlsaProvenanceV1> {
 pub fn anchor_verified_dsse_envelope<'a>(
   ledger: &'a mut crate::ledger::IntegrityLedger, envelope: &DsseEnvelope, store: &TrustStore, required_role: KeyRoles, now_unix_secs: u64,
 ) -> Result<(Blake3Hash, &'a crate::ledger::LedgerEntry), IntegrityError> {
-  let (signer_id, _) = envelope.verify_with_trust_store_for_role_at(store, required_role, now_unix_secs)?;
-  let digest = envelope.digest()?;
+  let (signer_id, payload) = envelope.verify_with_trust_store_for_role_at(store, required_role, now_unix_secs)?;
+  let digest = DsseEnvelope::digest_parts(&envelope.payload_type, &payload);
   let entry = ledger.append(DSSE_ATTESTATION_LEDGER_KIND, digest)?;
   Ok((signer_id, entry))
+}
+
+/// Verifies a DSSE-wrapped SLSA Provenance v1.0 attestation against `store`, `artifact_bytes`, and `policy`,
+/// and anchors its canonical envelope digest into `ledger` under [`DSSE_ATTESTATION_LEDGER_KIND`].
+#[cfg(feature = "ledger")]
+#[allow(clippy::too_many_arguments)]
+pub fn anchor_verified_slsa_provenance<'a>(
+  ledger: &'a mut crate::ledger::IntegrityLedger, envelope: &DsseEnvelope, store: &TrustStore, required_role: KeyRoles, now_unix_secs: u64, subject_name: Option<&str>, artifact_bytes: &[u8],
+  policy: &SlsaProvenancePolicy,
+) -> Result<(Blake3Hash, InTotoStatement<SlsaProvenanceV1>, &'a crate::ledger::LedgerEntry), IntegrityError> {
+  let (signer_id, stmt) = verify_slsa_provenance_v1_at(envelope, store, required_role, now_unix_secs, subject_name, artifact_bytes, policy)?;
+  let digest = envelope.digest()?;
+  let entry = ledger.append(DSSE_ATTESTATION_LEDGER_KIND, digest)?;
+  Ok((signer_id, stmt, entry))
 }

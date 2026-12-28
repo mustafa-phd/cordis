@@ -2789,7 +2789,82 @@ async fn local_fs_walk_filter_entry_and_sort_by_hooks() {
       }
     });
     let sym_rels: Vec<String> = fs.walk_with(sym_dir.url(""), sym_opts).try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| e.relative_path).collect();
-    assert!(!sym_rels.iter().any(|r| r.starts_with("link_to_dir")), "symlinked dir should be pruned on Directory re-eval: {sym_rels:?}");
+    assert!(!sym_rels.iter().any(|r| r.starts_with("link_to_dir")), "symlinked dir should be pruned on Directory eval: {sym_rels:?}");
     assert!(sym_rels.contains(&"real_dir/inside.txt".to_string()));
+  }
+}
+
+#[tokio::test]
+async fn local_confined_depth_two_read_dir_and_watcher_rename_reseeding() {
+  use std::sync::Mutex;
+
+  let dir = TestDir::new("conf-depth2-seed");
+  dir.write("a/b/leaf.txt", "hello");
+  dir.write("a/b/sub/deep.txt", "world");
+
+  let cfs = confined_local_fs(&dir.url(""), FsPermissionSet::ALL);
+
+  // Depth-0, depth-1, depth-2, and depth-3 confined readdir must all succeed (no Linux O_PATH EBADF).
+  let d0: Vec<String> = cfs.readdir(dir.url("")).await.unwrap().into_iter().map(|e| e.name().to_string()).collect();
+  let d1: Vec<String> = cfs.readdir(dir.url("a/")).await.unwrap().into_iter().map(|e| e.name().to_string()).collect();
+  let d2: Vec<String> = cfs.readdir(dir.url("a/b/")).await.unwrap().into_iter().map(|e| e.name().to_string()).collect();
+  let d3: Vec<String> = cfs.readdir(dir.url("a/b/sub/")).await.unwrap().into_iter().map(|e| e.name().to_string()).collect();
+  assert_eq!(d0, vec!["a"]);
+  assert_eq!(d1, vec!["b"]);
+  assert!(d2.contains(&"leaf.txt".to_string()) && d2.contains(&"sub".to_string()));
+  assert_eq!(d3, vec!["deep.txt"]);
+
+  // Confined watcher seeding & rename re-seeding must traverse depth-2+ dirs without errors.
+  let mut harness = WatchHarness::start(&cfs, &dir.url(""), WatchOptions { recursive: true, ..Default::default() }).await;
+  let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+  let err_c = Arc::clone(&errors);
+  let _err_unsub = harness.watcher.on_error(move |e| err_c.lock().unwrap().push(e.to_string()));
+
+  cfs.rename(dir.url("a"), dir.url("renamed_a")).await.unwrap();
+  harness.expect_dir_rename("a/", "renamed_a/").await;
+
+  // Removing a depth-3 dir under the renamed subtree must be classified as RemoveDir (proving seed_from tracked it).
+  cfs.remove_all(dir.url("renamed_a/b/sub")).await.unwrap();
+  harness.expect(WatchEventKind::RemoveDir, "renamed_a/b/sub/").await;
+
+  assert!(errors.lock().unwrap().is_empty(), "unexpected watcher errors: {:?}", errors.lock().unwrap());
+  harness.dispose();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_walk_follow_symlinks_filter_entry_called_once_with_resolved_type() {
+  use std::sync::Mutex;
+
+  let dir = TestDir::new("local-walk-sym-once");
+  dir.write("real_dir/child.txt", "c");
+  dir.write("real_file.txt", "f");
+  dir.symlink("real_dir", "link_dir");
+  dir.symlink("real_file.txt", "link_file");
+  dir.symlink("does_not_exist", "dangling");
+
+  for fs in [local_fs(), confined_local_fs(&dir.url(""), FsPermissionSet::ALL)] {
+    let seen: Arc<Mutex<Vec<(String, EntryType)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_c = Arc::clone(&seen);
+    let opts = WalkOptions { follow_symlinks: true, ..Default::default() }.filter_entry(move |e| {
+      seen_c.lock().unwrap().push((e.relative_path.to_string(), e.entry_type));
+      true
+    });
+    let rels: Vec<String> = fs.walk_with(dir.url(""), opts).try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| e.relative_path).collect();
+    assert!(rels.contains(&"link_dir/child.txt".to_string()));
+    assert!(rels.contains(&"link_file".to_string()));
+    assert!(rels.contains(&"dangling".to_string()));
+
+    let calls = seen.lock().unwrap().clone();
+    let for_path = |p: &str| calls.iter().filter(|(rp, _)| rp == p).map(|(_, t)| *t).collect::<Vec<_>>();
+    assert_eq!(for_path("link_dir"), vec![EntryType::Directory]);
+    assert_eq!(for_path("link_file"), vec![EntryType::File]);
+    assert_eq!(for_path("dangling"), vec![EntryType::Symlink]);
+
+    let prune_opts = WalkOptions { follow_symlinks: true, ..Default::default() }
+      .filter_entry(|e| !((e.relative_path == "link_file" && e.entry_type == EntryType::File) || (e.relative_path == "link_dir" && e.entry_type == EntryType::Directory)));
+    let pruned: Vec<String> = fs.walk_with(dir.url(""), prune_opts).try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| e.relative_path).collect();
+    assert!(!pruned.iter().any(|r| r == "link_file" || r.starts_with("link_dir")));
+    assert!(pruned.contains(&"dangling".to_string()));
   }
 }

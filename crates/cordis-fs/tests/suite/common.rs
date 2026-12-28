@@ -243,6 +243,18 @@ pub async fn assert_file_handle_conformance(fs: &Fs, dir_url: &Url) {
   let (r1, r2) = tokio::join!(h1.read_at(0, 4), h2.read_at(4, 4));
   assert_eq!((r1.unwrap(), r2.unwrap()), (b"AAAA".to_vec(), b"BBBB".to_vec()));
 
+  h.set_permissions(0o600).await.unwrap();
+  let target_times = FileTimes { accessed_ms: Some(1_700_000_000_000), modified_ms: Some(1_700_000_123_000) };
+  h.set_times(target_times).await.unwrap();
+  let st_meta = h.stat().await.unwrap();
+  assert_eq!(st_meta.mtime_ms, 1_700_000_123_000);
+  #[cfg(unix)]
+  assert_eq!(st_meta.mode.map(|m| m & 0o777), Some(0o600));
+  let fh_meta: &dyn cordis_fs::FileHandle = &h;
+  fh_meta.set_permissions(0o644).await.unwrap();
+  fh_meta.set_times(FileTimes { accessed_ms: None, modified_ms: Some(1_700_000_456_000) }).await.unwrap();
+  assert_eq!(h.stat().await.unwrap().mtime_ms, 1_700_000_456_000);
+
   h.close().await.unwrap();
   assert!(h.is_closed() && h1.is_closed());
   h.close().await.unwrap();
@@ -252,6 +264,8 @@ pub async fn assert_file_handle_conformance(fs: &Fs, dir_url: &Url) {
   assert_err!(h.stat().await, InvalidPath);
   assert_err!(h.sync_data().await, InvalidPath);
   assert_err!(h.sync_all().await, InvalidPath);
+  assert_err!(h.set_permissions(0o600).await, InvalidPath);
+  assert_err!(h.set_times(FileTimes::default()).await, InvalidPath);
   assert_err!(h.lock().await, InvalidPath);
   assert_err!(h.lock_shared().await, InvalidPath);
   assert_err!(h.try_lock().await, InvalidPath);
@@ -264,6 +278,8 @@ pub async fn assert_file_handle_conformance(fs: &Fs, dir_url: &Url) {
   assert_eq!(ro.read_at(0, 8).await.unwrap(), b"AAAABBBB");
   assert_err!(ro.write_at(0, b"z").await, PermissionDenied);
   assert_err!(ro.truncate(0).await, PermissionDenied);
+  assert_err!(ro.set_permissions(0o600).await, PermissionDenied);
+  assert_err!(ro.set_times(FileTimes::default()).await, PermissionDenied);
   ro.close().await.unwrap();
 
   let wo = fs.open(&file_url, OpenOptions::new().write(true)).await.unwrap();
@@ -299,6 +315,8 @@ pub async fn assert_file_handle_conformance(fs: &Fs, dir_url: &Url) {
   assert_eq!(ro_pol_h.read_at(0, 4).await.unwrap(), b"CCCC");
   assert_err!(ro_pol_h.write_at(0, b"x").await, PermissionDenied);
   assert_err!(ro_pol_h.truncate(1).await, PermissionDenied);
+  assert_err!(ro_pol_h.set_permissions(0o600).await, PermissionDenied);
+  assert_err!(ro_pol_h.set_times(FileTimes::default()).await, PermissionDenied);
   ro_pol_h.close().await.unwrap();
   for denied in [
     OpenOptions::new().write(true),
@@ -454,16 +472,22 @@ pub async fn assert_direct_provider_handle_invariants(provider: &dyn FsProvider,
   assert_err!(ro.write_at(0, b"b".to_vec()).await, PermissionDenied);
   assert_err!(ro.write_at(0, Vec::new()).await, PermissionDenied);
   assert_err!(ro.truncate(0).await, PermissionDenied);
+  assert_err!(ro.set_permissions(0o600).await, PermissionDenied);
+  assert_err!(ro.set_times(FileTimes::default()).await, PermissionDenied);
   ro.close().await.unwrap();
   assert_err!(ro.read_at(0, 0).await, InvalidPath);
   assert_err!(ro.write_at(0, Vec::new()).await, InvalidPath);
   assert_err!(ro.truncate(0).await, InvalidPath);
+  assert_err!(ro.set_permissions(0o600).await, InvalidPath);
+  assert_err!(ro.set_times(FileTimes::default()).await, InvalidPath);
 
   let wo = provider.open(target.clone(), OpenOptions::new().write(true), ctx).await.unwrap();
   assert_err!(wo.read_at(0, 1).await, PermissionDenied);
   assert_err!(wo.read_at(0, 0).await, PermissionDenied);
   assert_eq!((wo.write_at(0, b"ab".to_vec()).await.unwrap(), wo.write_at(0, Vec::new()).await.unwrap()), (2, 0));
   wo.truncate(1).await.unwrap();
+  wo.set_permissions(0o600).await.unwrap();
+  wo.set_times(FileTimes { accessed_ms: None, modified_ms: Some(1_700_000_555_000) }).await.unwrap();
   wo.close().await.unwrap();
 
   let ap = provider.open(target.clone(), OpenOptions::new().append(true), ctx).await.unwrap();

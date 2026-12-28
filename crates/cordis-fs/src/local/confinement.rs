@@ -1,10 +1,3 @@
-#[cfg(unix)]
-pub use super::safe_open_prim::CapMetadataExt;
-use super::safe_open_prim::{
-  BoundedReadError, is_eloop, open_ambient_dir, open_ambient_nofollow, open_dir_step, open_leaf_nofollow_in_dir, read_bounded_file_into, split_anchor_comps, sync_dir, walk_dirs_nofollow,
-  walk_dirs_nofollow_ref,
-};
-pub use super::safe_open_prim::{CapDir, SafeOpenOptions};
 use super::{
   io_util::{Op, cap_meta, cap_to_stats, decode_os, denied, err_for, has_trailing_sep, inv, io_err, is_escape_err, join_rel_to_url, not_dir, path_to_url, to_entry, to_entry_owned, to_path},
   ops::{ensure_dir_stats, walk_missing_ancestors},
@@ -21,6 +14,13 @@ use cordis_core::{
   FastMap as FastHashMap,
   lock::{read, write},
 };
+#[cfg(unix)]
+pub use cordis_integrity::fs_confinement::CapMetadataExt;
+use cordis_integrity::fs_confinement::{
+  BoundedReadError, is_eloop, open_ambient_dir, open_ambient_nofollow, open_dir_step, open_leaf_nofollow_in_dir, read_bounded_file_into, split_anchor_comps, sync_dir, walk_dirs_nofollow,
+  walk_dirs_nofollow_ref,
+};
+pub use cordis_integrity::fs_confinement::{CapDir, SafeOpenOptions};
 const MAX_LINKS: usize = 40;
 #[cfg(target_os = "linux")]
 use std::ffi::CStr;
@@ -555,7 +555,7 @@ impl ConfinedRoot {
     let rd = match self {
       Self::Dir(vd) => {
         let rel = vd.rel_for(dir, url)?;
-        let entries = if rel.as_os_str().is_empty() { vd.dir.entries() } else { reopen_rel_dir(&vd.dir, &rel, true).and_then(|d| d.entries()) };
+        let entries = if rel.as_os_str().is_empty() { vd.dir.entries() } else { reopen_rel_dir(&vd.dir, &rel, false).and_then(|d| d.entries()) };
         Some(entries.map_err(|e| err_for(true, e, url, Op::Other))?)
       }
       Self::File { .. } => None,

@@ -213,3 +213,183 @@ fn anchor_verified_dsse_envelope_in_ledger_and_verify_merkle_inclusion() {
   assert_eq!(anchor_verified_dsse_envelope(&mut ledger, &env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000), Err(IntegrityError::RevokedKey(signer.public_key().key_id())));
   assert_eq!(ledger.total_count(), 1);
 }
+
+#[test]
+fn dsse_digest_invariance_per_signature_bounds_and_multikey_fallback() {
+  use cordis_integrity::MAX_DSSE_KEYID_BYTES;
+
+  let signer1 = kp(40);
+  let signer2 = kp(41);
+  let payload = b"{\"artifact\":\"cordis\"}";
+  let env = DsseEnvelope::sign_deterministic(signer1.secret_key(), IN_TOTO_PAYLOAD_TYPE, payload).unwrap();
+  let base_digest = env.digest().unwrap();
+
+  // Appending junk signature, reordering signatures, and mutating keyid hex casing yield identical digest.
+  let mut mutated = env.clone();
+  mutated.signatures[0].keyid = mutated.signatures[0].keyid.to_ascii_uppercase();
+  mutated.signatures.insert(0, DsseSignature { keyid: signer2.public_key().key_id().to_hex(), sig: "AAAA".to_owned() });
+  assert_eq!(mutated.digest().unwrap(), base_digest);
+
+  // Multi-signature fallback: first sig is untrusted/bad, second sig verifies.
+  let mut store = TrustStore::new();
+  store.insert_with_roles(signer1.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+  let (kid, verified_payload) = mutated.verify_with_trust_store_for_role_at(&store, KeyRoles::WASM_PLUGIN, 1_700_000_000).unwrap();
+  assert_eq!(kid, signer1.public_key().key_id());
+  assert_eq!(verified_payload, payload);
+
+  // Per-signature structural bounds.
+  let mut long_keyid = env.clone();
+  long_keyid.signatures[0].keyid = "a".repeat(MAX_DSSE_KEYID_BYTES + 1);
+  assert!(matches!(long_keyid.to_json(), Err(IntegrityError::LimitExceeded { kind: "DSSE keyid bytes", .. })));
+
+  let mut non_hex_keyid = env.clone();
+  non_hex_keyid.signatures[0].keyid = "zzzz-not-hex".to_owned();
+  assert!(matches!(non_hex_keyid.to_json(), Err(IntegrityError::InvalidHex(_))));
+
+  let mut long_sig = env.clone();
+  long_sig.signatures[0].sig = "A".repeat(8192);
+  assert!(matches!(long_sig.to_json(), Err(IntegrityError::LimitExceeded { kind: "DSSE signature bytes", .. })));
+
+  // Malformed base64 payload and oversized base64 payload rejected.
+  let mut bad_b64 = env.clone();
+  bad_b64.payload = "!!!not-base64!!!".to_owned();
+  assert!(matches!(bad_b64.decode_payload(), Err(IntegrityError::Serialization(_))));
+
+  let mut huge_b64 = env.clone();
+  huge_b64.payload = "A".repeat(MAX_DSSE_PAYLOAD_BYTES.div_ceil(3) * 4 + 4);
+  assert!(matches!(huge_b64.decode_payload(), Err(IntegrityError::LimitExceeded { kind: "DSSE payload bytes", .. })));
+
+  // Wrong payloadType rejected by decode_statement.
+  let wrong_type = DsseEnvelope::sign_deterministic(signer1.secret_key(), "application/json", b"{}").unwrap();
+  assert!(matches!(wrong_type.decode_statement::<serde_json::Value>(), Err(IntegrityError::Serialization(_))));
+}
+
+#[test]
+fn resource_descriptor_and_in_toto_statement_hardening() {
+  use cordis_integrity::MAX_IN_TOTO_DIGESTS_PER_SUBJECT;
+
+  let art_a = b"artifact-a";
+  let art_b = b"artifact-b";
+  let valid_sha384 = "a".repeat(96);
+  let valid_sha512 = "b".repeat(128);
+
+  // Valid sha384 & sha512 accepted.
+  let mut rd = ResourceDescriptor::with_blake3("a.wasm", blake3_hash(art_a));
+  rd.digest.insert("sha384".to_owned(), valid_sha384);
+  rd.digest.insert("sha512".to_owned(), valid_sha512);
+  rd.validate_digests().unwrap();
+
+  // Empty digest map rejected.
+  let empty_rd = ResourceDescriptor { name: Some("x".to_owned()), uri: None, digest: BTreeMap::new(), media_type: None };
+  assert!(matches!(empty_rd.validate_digests(), Err(IntegrityError::Serialization(_))));
+
+  // Invalid algorithm keys rejected (empty, uppercase, >32B).
+  for bad_alg in ["", "SHA256", "sha 256", &"a".repeat(33)] {
+    let mut bad = rd.clone();
+    bad.digest.insert(bad_alg.to_owned(), "00".to_owned());
+    assert!(bad.validate_digests().is_err(), "expected error for alg {bad_alg:?}");
+  }
+
+  // Invalid hex values rejected (empty, odd, uppercase, >128 chars).
+  for bad_hex in ["", "abc", "ABCDEF", &"a".repeat(130)] {
+    let mut bad = ResourceDescriptor { name: Some("x".to_owned()), uri: None, digest: BTreeMap::from([("custom-alg".to_owned(), bad_hex.to_owned())]), media_type: None };
+    assert!(bad.validate_digests().is_err(), "expected error for hex len {}", bad_hex.len());
+    bad.digest.clear();
+  }
+
+  // Wrong byte lengths for blake3, sha256, sha384, sha512 rejected.
+  for (alg, wrong_hex_len) in [("blake3", 62), ("sha256", 66), ("sha384", 64), ("sha512", 96)] {
+    let bad = ResourceDescriptor { name: Some("x".to_owned()), uri: None, digest: BTreeMap::from([(alg.to_owned(), "a".repeat(wrong_hex_len))]), media_type: None };
+    assert!(matches!(bad.validate_digests(), Err(IntegrityError::InvalidHex(_))), "expected InvalidHex for {alg} len {wrong_hex_len}");
+  }
+
+  // Exceeding MAX_IN_TOTO_DIGESTS_PER_SUBJECT rejected.
+  let mut too_many_digests = BTreeMap::new();
+  for i in 0..=MAX_IN_TOTO_DIGESTS_PER_SUBJECT {
+    too_many_digests.insert(format!("alg-{i}"), "deadbeef".to_owned());
+  }
+  let over_rd = ResourceDescriptor { name: Some("x".to_owned()), uri: None, digest: too_many_digests, media_type: None };
+  assert!(matches!(over_rd.validate_digests(), Err(IntegrityError::LimitExceeded { kind: "in-toto subject digests", .. })));
+
+  // Missing blake3 digest rejected by verify_blake3.
+  let sha256_only = ResourceDescriptor { name: Some("x".to_owned()), uri: None, digest: BTreeMap::from([("sha256".to_owned(), "a".repeat(64))]), media_type: None };
+  assert!(matches!(sha256_only.verify_blake3(art_a), Err(IntegrityError::Serialization(_))));
+
+  // Empty string subject name rejected.
+  let empty_name_stmt = InTotoStatement::new(vec![ResourceDescriptor::with_blake3("", blake3_hash(art_a))], "https://example.com/p/v1", serde_json::json!({}));
+  assert!(matches!(empty_name_stmt.validate(), Err(IntegrityError::Serialization(_))));
+
+  // Duplicate subject names rejected.
+  let dup_stmt = InTotoStatement::new(
+    vec![ResourceDescriptor::with_blake3("dup.wasm", blake3_hash(art_a)), ResourceDescriptor::with_blake3("dup.wasm", blake3_hash(art_b))],
+    "https://example.com/p/v1",
+    serde_json::json!({}),
+  );
+  assert!(matches!(dup_stmt.validate(), Err(IntegrityError::Serialization(_))));
+
+  // Multi-subject statement rejects None in verify_subject_blake3, accepts explicit name.
+  let multi_stmt = InTotoStatement::new(
+    vec![ResourceDescriptor::with_blake3("a.wasm", blake3_hash(art_a)), ResourceDescriptor::with_blake3("b.wasm", blake3_hash(art_b))],
+    "https://example.com/p/v1",
+    serde_json::json!({}),
+  );
+  assert!(matches!(multi_stmt.verify_subject_blake3(None, art_a), Err(IntegrityError::Serialization(_))));
+  multi_stmt.verify_subject_blake3(Some("b.wasm"), art_b).unwrap();
+}
+
+#[test]
+fn slsa_provenance_v1_policy_enforcement_and_typed_decoding() {
+  use cordis_integrity::{SlsaProvenancePolicy, verify_slsa_provenance_v1_at};
+
+  let signer = kp(50);
+  let artifact = b"slsa-policy-release-artifact";
+  let stmt = sample_slsa_statement(artifact);
+  let env = DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &stmt).unwrap();
+
+  let mut store = TrustStore::new();
+  store.insert_with_roles(signer.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+
+  let policy = SlsaProvenancePolicy::new()
+    .allow_builder("https://cordis.dev/builders/ci/v1")
+    .allow_build_type("https://cordis.dev/build/wasm-plugin/v1")
+    .require_source_uri("git+https://github.com/mustafa-phd/cordis@refs/heads/main")
+    .require_external_parameter("target", serde_json::json!("wasm32-wasip2"))
+    .require_external_parameter("profile", serde_json::json!("release"));
+
+  let (kid, verified_stmt) = verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, Some("cordis-plugin.wasm"), artifact, &policy).unwrap();
+  assert_eq!(kid, signer.public_key().key_id());
+  assert_eq!(verified_stmt, stmt);
+
+  // Wrong predicateType rejected by decode_typed_statement.
+  let mut wrong_pred_stmt = stmt.clone();
+  wrong_pred_stmt.predicate_type = "https://slsa.dev/provenance/v0.2".to_owned();
+  let wrong_pred_env = DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &wrong_pred_stmt).unwrap();
+  assert!(matches!(wrong_pred_env.decode_typed_statement::<SlsaProvenanceV1>(), Err(IntegrityError::Serialization(_))));
+
+  // Disallowed builder.id rejected with PolicyViolation.
+  let bad_builder_policy = SlsaProvenancePolicy::new().allow_builder("https://other.dev/builder");
+  assert!(matches!(verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, None, artifact, &bad_builder_policy), Err(IntegrityError::PolicyViolation(_))));
+
+  // Disallowed buildType rejected with PolicyViolation.
+  let bad_type_policy = SlsaProvenancePolicy::new().allow_build_type("https://other.dev/build/v2");
+  assert!(matches!(verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, None, artifact, &bad_type_policy), Err(IntegrityError::PolicyViolation(_))));
+
+  // Missing required source URI rejected with PolicyViolation.
+  let bad_uri_policy = SlsaProvenancePolicy::new().require_source_uri("git+https://github.com/other/repo@main");
+  assert!(matches!(verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, None, artifact, &bad_uri_policy), Err(IntegrityError::PolicyViolation(_))));
+
+  // Mismatched externalParameters rejected with PolicyViolation.
+  let bad_ext_policy = SlsaProvenancePolicy::new().require_external_parameter("profile", serde_json::json!("debug"));
+  assert!(matches!(verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, None, artifact, &bad_ext_policy), Err(IntegrityError::PolicyViolation(_))));
+
+  #[cfg(feature = "ledger")]
+  {
+    use cordis_integrity::{DSSE_ATTESTATION_LEDGER_KIND, IntegrityLedger, anchor_verified_slsa_provenance};
+    let mut ledger = IntegrityLedger::new();
+    let (anchored_kid, anchored_stmt, entry) = anchor_verified_slsa_provenance(&mut ledger, &env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, Some("cordis-plugin.wasm"), artifact, &policy).unwrap();
+    assert_eq!(anchored_kid, signer.public_key().key_id());
+    assert_eq!(anchored_stmt, stmt);
+    assert_eq!(entry.kind, DSSE_ATTESTATION_LEDGER_KIND);
+    assert_eq!(entry.payload_hash, env.digest().unwrap());
+  }
+}

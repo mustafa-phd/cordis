@@ -88,35 +88,54 @@ enum Msg {
   Ev(notify::Result<Event>),
   Stop,
 }
+struct GenQueue<T> {
+  queue: VecDeque<T>,
+  next_seq: u64,
+}
+impl<T> Default for GenQueue<T> {
+  fn default() -> Self {
+    Self { queue: VecDeque::new(), next_seq: 0 }
+  }
+}
+impl<T> GenQueue<T> {
+  fn next_seq(&mut self) -> u64 {
+    self.next_seq = self.next_seq.wrapping_add(1);
+    self.next_seq
+  }
+  fn maybe_compact(&mut self, live_len: usize, mut is_live: impl FnMut(&T) -> bool) {
+    if self.queue.len() > live_len * 2 + 256 {
+      self.queue.retain(|item| is_live(item));
+    }
+  }
+}
+
 #[derive(Default)]
 struct KnownDirs {
   cap: usize,
   entries: BTreeMap<PathBuf, u64>,
-  order: VecDeque<(u64, PathBuf)>,
-  next_seq: u64,
+  gq: GenQueue<(u64, PathBuf)>,
 }
 impl KnownDirs {
   fn maybe_compact(&mut self) {
-    (self.order.len() > self.entries.len() * 2 + 256).then(|| self.order.retain(|(seq, p)| self.entries.get(p) == Some(seq)));
+    self.gq.maybe_compact(self.entries.len(), |(seq, p)| self.entries.get(p) == Some(seq));
   }
   fn insert(&mut self, p: PathBuf) -> bool {
     if self.cap == 0 {
       return false;
     }
-    self.next_seq = self.next_seq.wrapping_add(1);
-    let seq = self.next_seq;
+    let seq = self.gq.next_seq();
     let is_new = if let Some(cur) = self.entries.get_mut(&p) {
       *cur = seq;
       false
     } else {
       while self.entries.len() >= self.cap {
-        let Some((old_seq, old_p)) = self.order.pop_front() else { break };
+        let Some((old_seq, old_p)) = self.gq.queue.pop_front() else { break };
         (self.entries.get(&old_p) == Some(&old_seq)).then(|| self.entries.remove(&old_p));
       }
       self.entries.insert(p.clone(), seq);
       true
     };
-    self.order.push_back((seq, p));
+    self.gq.queue.push_back((seq, p));
     self.maybe_compact();
     is_new
   }
@@ -131,32 +150,30 @@ impl KnownDirs {
 #[derive(Default)]
 struct DebounceQueue {
   pending: FastHashMap<PathBuf, (WatchEventKind, u64)>,
-  queue: VecDeque<(Instant, PathBuf, u64)>,
-  next_gen: u64,
+  gq: GenQueue<(Instant, PathBuf, u64)>,
 }
 impl DebounceQueue {
   fn push(&mut self, w: &Watcher, path: PathBuf, kind: WatchEventKind, now: Instant, debounce: Duration) {
     if debounce.is_zero() || (self.pending.len() >= MAX_DEBOUNCE_PENDING && !self.pending.contains_key(&path)) {
       return emit_one(w, &path, kind);
     }
-    self.next_gen = self.next_gen.wrapping_add(1);
-    let seq = self.next_gen;
+    let seq = self.gq.next_seq();
     self.pending.entry(path.clone()).and_modify(|(pk, pg)| (*pk, *pg) = (merge_event_kind(*pk, kind), seq)).or_insert((kind, seq));
-    self.queue.push_back((now + debounce, path, seq));
-    (self.queue.len() > self.pending.len() * 2 + 256).then(|| self.queue.retain(|(_, p, s)| self.pending.get(p).is_some_and(|&(_, cur)| cur == *s)));
+    self.gq.queue.push_back((now + debounce, path, seq));
+    self.gq.maybe_compact(self.pending.len(), |(_, p, s)| self.pending.get(p).is_some_and(|&(_, cur)| cur == *s));
   }
   fn next_due(&mut self) -> Option<Instant> {
-    while let Some(&(d, ref p, seq)) = self.queue.front() {
+    while let Some(&(d, ref p, seq)) = self.gq.queue.front() {
       if self.pending.get(p).is_some_and(|&(_, cur)| cur == seq) {
         return Some(d);
       }
-      self.queue.pop_front();
+      self.gq.queue.pop_front();
     }
     None
   }
   fn flush_due(&mut self, w: &Watcher, now: Instant) {
-    while self.queue.front().is_some_and(|(due, _, _)| *due <= now) {
-      let Some((_, p, seq)) = self.queue.pop_front() else { break };
+    while self.gq.queue.front().is_some_and(|(due, _, _)| *due <= now) {
+      let Some((_, p, seq)) = self.gq.queue.pop_front() else { break };
       if self.pending.get(&p).is_some_and(|&(_, cur)| cur == seq)
         && let Some((k, _)) = self.pending.remove(&p)
       {
@@ -207,8 +224,14 @@ impl Worker {
         break;
       }
       let subdirs: Vec<PathBuf> = if let Some(cs) = self.conf.as_ref() {
-        let Ok(it) = cs.read_dir(&dir, w.url()) else { continue };
-        it.collect()
+        match cs.read_dir(&dir, w.url()) {
+          Ok(it) => it.collect(),
+          Err(e) if matches!(e.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory | FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied) => continue,
+          Err(e) => {
+            w.emit_error(e);
+            continue;
+          }
+        }
       } else {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         rd.flatten().filter_map(|e| e.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()).then(|| e.path())).collect()

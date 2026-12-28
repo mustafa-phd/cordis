@@ -10,7 +10,7 @@ use crate::merkle::{MerkleConsistencyProof, MerkleInclusionProof};
 use crate::pqc::ML_DSA_65_SIGNATURE_LEN;
 use crate::pqc::{MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, MlDsa65SignatureSeed, SignedEnvelope, SignedEnvelopeSeed, current_unix_secs, sign_bytes};
 use crate::trust_store::{KeyRoles, MAX_C2SP_SIGNER_NAME_BYTES, TrustStore, validate_c2sp_signer_name};
-use serde::{Deserialize, Serialize, de, ser::SerializeStruct};
+use serde::{Deserialize, Serialize, de};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -96,13 +96,15 @@ pub struct WitnessCosignature {
 }
 impl Serialize for WitnessCosignature {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Wire<'a> {
+      signer_name: &'a str,
+      key_hash: &'a [u8; C2SP_KEY_HASH_LEN],
+      timestamp: u64,
+      signature: &'a MlDsa65Signature,
+    }
     validate_c2sp_signer_name(&self.signer_name).map_err(serde::ser::Error::custom)?;
-    let mut st = s.serialize_struct("WitnessCosignature", 4)?;
-    st.serialize_field("signer_name", &self.signer_name)?;
-    st.serialize_field("key_hash", &self.key_hash)?;
-    st.serialize_field("timestamp", &self.timestamp)?;
-    st.serialize_field("signature", &self.signature)?;
-    st.end()
+    Wire { signer_name: &self.signer_name, key_hash: &self.key_hash, timestamp: self.timestamp, signature: &self.signature }.serialize(s)
   }
 }
 impl WitnessCosignature {
@@ -296,15 +298,24 @@ impl PartialEq for LedgerCheckpoint {
 impl Eq for LedgerCheckpoint {}
 impl Serialize for LedgerCheckpoint {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Wire<'a> {
+      version: u16,
+      key_id: &'a Blake3Hash,
+      body: CheckpointBody<&'a str>,
+      signature: &'a MlDsa65Signature,
+      cosignatures: &'a [WitnessCosignature],
+    }
     self.ensure_normalized().map_err(serde::ser::Error::custom)?;
     check_limit(self.cosignatures.len(), MAX_C2SP_WITNESS_COSIGNATURES, "C2SP witness cosignatures").map_err(serde::ser::Error::custom)?;
-    let mut st = s.serialize_struct("LedgerCheckpointWire", 5)?;
-    st.serialize_field("version", &self.version)?;
-    st.serialize_field("key_id", &self.key_id)?;
-    st.serialize_field("body", &CheckpointBody { origin: self.origin.as_str(), entry_count: self.entry_count, head_hash: self.head_hash, merkle_root: self.merkle_root })?;
-    st.serialize_field("signature", &self.signature)?;
-    st.serialize_field("cosignatures", &self.cosignatures)?;
-    st.end()
+    Wire {
+      version: self.version,
+      key_id: &self.key_id,
+      body: CheckpointBody { origin: self.origin.as_str(), entry_count: self.entry_count, head_hash: self.head_hash, merkle_root: self.merkle_root },
+      signature: &self.signature,
+      cosignatures: &self.cosignatures,
+    }
+    .serialize(s)
   }
 }
 impl<'de> Deserialize<'de> for LedgerCheckpoint {
