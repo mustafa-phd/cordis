@@ -518,6 +518,7 @@ dependencies = [
  "fips203",
  "fips204",
  "postcard",
+ "rustix",
  "serde",
  "serde_json",
  "zeroize",
