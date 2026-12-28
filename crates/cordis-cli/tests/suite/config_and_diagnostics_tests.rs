@@ -2705,3 +2705,103 @@ fn cli_verbose_emits_stderr_diagnostics_and_preserves_stdout_for_config_check_do
     assert!(!qv_err.contains(&format!("[cordis {cmd}]")), "{cmd}: --quiet must suppress --verbose diagnostics, got: {qv_err:?}");
   }
 }
+
+#[tokio::test]
+async fn include_config_watcher_is_non_recursive_and_ignores_nested_config_and_overlay_files() {
+  struct InspectWatchFs {
+    inner: LocalFs,
+    recursive_flags: Arc<Mutex<Vec<bool>>>,
+  }
+  impl FsProvider for InspectWatchFs {
+    fn capabilities(&self) -> cordis_fs::Capabilities {
+      self.inner.capabilities()
+    }
+    fn supported_ops(&self) -> cordis_fs::SupportedOps {
+      self.inner.supported_ops()
+    }
+    fn read(&self, url: Url, opts: cordis_fs::ReadOptions, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::ReadResult>> {
+      self.inner.read(url, opts, ctx)
+    }
+    fn read_bytes(&self, url: Url, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<Vec<u8>>> {
+      self.inner.read_bytes(url, ctx)
+    }
+    fn stat(&self, url: Url, follow: bool, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::Stats>> {
+      self.inner.stat(url, follow, ctx)
+    }
+    fn realpath(&self, url: Url, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::RealpathResult>> {
+      self.inner.realpath(url, ctx)
+    }
+    fn watch(&self, watcher: Arc<cordis_fs::Watcher>) -> cordis_fs::FsResult<Box<dyn FnOnce() + Send + Sync + 'static>> {
+      self.recursive_flags.lock().unwrap().push(watcher.options().recursive);
+      self.inner.watch(watcher)
+    }
+  }
+
+  let ws = TestProject::new("watch-nonrecursive-include").with_config("- id: app\n  name: counter\n  config:\n    count: 1\n");
+  ws.create_dir("nested");
+  let comps = ComponentMap::new();
+  let (latest, updated) = crate::common::register_latest_int_recorder(&comps, "counter", "count");
+  let recursive_flags = Arc::new(Mutex::new(Vec::new()));
+  let fs = Fs::with_base_url(Url::from_directory_path(ws.path()).unwrap()).unwrap();
+  let _m = fs.mount("file:", Arc::new(InspectWatchFs { inner: LocalFs::new(), recursive_flags: Arc::clone(&recursive_flags) })).unwrap();
+  let inc = Include::start(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), mode: Some("dev".into()), watch: true, ..Default::default() }, comps).await.unwrap();
+  inc.settle().await.unwrap();
+
+  assert_eq!(*recursive_flags.lock().unwrap(), vec![false], "Include config watcher must register with recursive: false");
+  assert_eq!(*latest.lock().unwrap(), 1);
+  let rev_initial = inc.revision();
+
+  // Identically named files inside a subdirectory must be ignored by the non-recursive watcher.
+  ws.write_file("nested/cordis.yml", "- id: app\n  name: counter\n  config:\n    count: 777\n");
+  ws.write_file("nested/cordis.local.yml", "- id: app\n  config:\n    count: 778\n");
+  ws.write_file("nested/cordis.dev.yml", "- id: app\n  config:\n    count: 779\n");
+
+  // Top-level overlay write must still be detected and reconciled.
+  wait_latest_int(&latest, &updated, 42, || {
+    ws.write_file("cordis.local.yml", "- id: app\n  config:\n    count: 42\n");
+  })
+  .await;
+  assert_eq!(inc.revision(), rev_initial + 1);
+
+  // Top-level config write (after removing overlay) must still be detected and reconciled.
+  std::fs::remove_file(ws.join("cordis.local.yml")).unwrap();
+  wait_latest_int(&latest, &updated, 99, || {
+    ws.write_file("cordis.yml", "- id: app\n  name: counter\n  config:\n    count: 99\n");
+  })
+  .await;
+  assert_eq!(*latest.lock().unwrap(), 99);
+  inc.dispose().await.unwrap();
+}
+
+crate::common::mt_test!(runtime_env_watcher_is_non_recursive_and_ignores_nested_dotenv_files, async {
+  let names: HashSet<String> = [String::from(".env"), String::from(".env.local")].into_iter().collect();
+  assert!(cordis_cli::matches_env_watch_path(&names, ".env", false));
+  assert!(cordis_cli::matches_env_watch_path(&names, ".env.local", false));
+  assert!(!cordis_cli::matches_env_watch_path(&names, "nested/.env", false));
+  assert!(!cordis_cli::matches_env_watch_path(&names, ".env", true));
+
+  let dir = TestProject::new("watch-nonrecursive-env");
+  dir.create_dir("nested");
+  let env_path = dir.write_file(".env", "CORDIS__ENV_SVC__MODE=top-initial\n");
+  let nested_env = dir.write_file("nested/.env", "CORDIS__ENV_SVC__MODE=nested-initial\n");
+  let cfg_path = dir.write_file("cordis.yml", "- id: env_svc\n  name: \"@cordisjs/env\"\n  config:\n    mode: base-mode\n");
+  let cfg = WorkerConfig { path: ps(&cfg_path), watch: true, ..WorkerConfig::default() };
+  let penv = BTreeMap::new();
+  let rt = boot_rt(&cfg, &penv).await;
+  let get_mode = |r: &NativeRuntime| r.include().effective_tree().first().and_then(|d| d.get("config")).and_then(|c| c.get("mode")).and_then(ConfigValue::as_str).map(str::to_owned);
+
+  assert_eq!(get_mode(&rt).as_deref(), Some("top-initial"));
+  assert!(rt.env_watch_count() > 0);
+  let rev_initial = rt.include().revision();
+
+  // Mutating an identically named .env in a nested directory must not trigger a reload.
+  wr(&nested_env, "CORDIS__ENV_SVC__MODE=nested-reloaded\n");
+
+  // Mutating the top-level .env must trigger a reload deterministically.
+  let (svc_notify, _svc_sub) = crate::common::subscribe_service_notify(&rt);
+  wr(&env_path, "CORDIS__ENV_SVC__MODE=top-reloaded\n");
+  assert!(crate::common::wait_notified(&svc_notify, Duration::from_secs(5), || get_mode(&rt).as_deref() == Some("top-reloaded")).await);
+  // A single `refresh_with_env` bumps revision twice (bump_revision_with + finish_reconcile).
+  assert_eq!(rt.include().revision(), rev_initial + 2);
+  rt.shutdown().await;
+});
