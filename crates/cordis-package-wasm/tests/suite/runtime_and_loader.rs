@@ -2438,3 +2438,134 @@ async fn wasi_fuel_reconciliation_prevents_combined_overrun_and_reports_exact_me
   assert!(o_unb.last_fuel_consumed() > 30_000, "unbounded call must include WASI fuel, got {}", o_unb.last_fuel_consumed());
   f_unb.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn wire_rehomes_shared_listener_across_distinct_live_subscribers() {
+  use cordis_package_wasm::WasmEventEnvelope;
+
+  let build_two_topic_sub_wasm = |t1: &str, t2: &str, svc: &str| {
+    let mut off = 256usize;
+    let mut data = String::new();
+    let mut add = |s: &str| {
+      let ptr = off;
+      data.push_str(&format!("(data (i32.const {ptr}) \"{s}\") "));
+      off += s.len() + 4;
+      (ptr, s.len())
+    };
+    let (p1, l1) = add(t1);
+    let (p2, l2) = add(t2);
+    let (ps, ls) = add(svc);
+    let (pm, lm) = add("rec");
+    let wat = format!(
+      r#"(component
+        (import "cordis:plugin/host@1.0.0" (instance $host
+          (export "subscribe" (func (param "topic" string) (result (result (error string)))))
+          (export "call" (func (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+        ))
+        (core module $mem_mod
+          (memory (export "memory") 1)
+          (global $bump (mut i32) (i32.const 4096))
+          (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+            (local $p i32) (local.set $p (global.get $bump))
+            (global.set $bump (i32.add (local.get $p) (local.get 3)))
+            (local.get $p))
+          {data}
+        )
+        (core instance $mem_inst (instantiate $mem_mod))
+        (alias core export $mem_inst "memory" (core memory $mem))
+        (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+        (alias export $host "subscribe" (func $sub_fn))
+        (alias export $host "call" (func $call_fn))
+        (core func $c_sub (canon lower (func $sub_fn) (memory $mem) (realloc $realloc)))
+        (core func $c_call (canon lower (func $call_fn) (memory $mem) (realloc $realloc)))
+        (core module $m
+          (import "env" "memory" (memory 1))
+          (import "env" "sub" (func $sub (param i32 i32 i32)))
+          (import "env" "call" (func $call (param i32 i32 i32 i32 i32 i32 i32)))
+          (func (export "apply") (param i32 i32) (result i32)
+            (call $sub (i32.const {p1}) (i32.const {l1}) (i32.const 64))
+            (call $sub (i32.const {p2}) (i32.const {l2}) (i32.const 64))
+            (i32.store (i32.const 0) (i32.const 0)) (i32.const 0))
+          (func (export "dispose"))
+          (func (export "on-event") (param $tp i32) (param $tl i32) (param $pp i32) (param $pl i32) (result i32)
+            (call $call (i32.const {ps}) (i32.const {ls}) (i32.const {pm}) (i32.const {lm}) (local.get $pp) (local.get $pl) (i32.const 128))
+            (i32.store (i32.const 0) (i32.const 0)) (i32.const 0))
+          (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+            (i32.store (i32.const 0) (i32.const 0)) (i32.store (i32.const 4) (i32.const 0)) (i32.store (i32.const 8) (i32.const 0)) (i32.const 0))
+        )
+        (core instance $i (instantiate $m (with "env" (instance (export "memory" (memory $mem)) (export "sub" (func $c_sub)) (export "call" (func $c_call))))))
+        (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
+        (func $dispose (canon lift (core func $i "dispose")))
+        (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
+        (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
+        (instance $guest (export "apply" (func $apply)) (export "dispose" (func $dispose)) (export "on-event" (func $on_event)) (export "on-call" (func $on_call)))
+        (export "cordis:plugin/guest@1.0.0" (instance $guest))
+      )"#
+    );
+    wat::parse_str(&wat).expect("parse two-topic sub wat")
+  };
+
+  let ctx = Context::new();
+  let (rec_tx, mut rec_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+  let rec_svc = Arc::new(WasmRpcService::new("sink", move |_method, payload| {
+    let tx = rec_tx.clone();
+    Box::pin(async move {
+      let _ = tx.send(payload);
+      Ok(Vec::new())
+    })
+  }));
+  ctx.provide_named("sink", Arc::clone(&rec_svc)).unwrap();
+  let wire = Wire::for_context(&ctx).unwrap();
+  wire.try_serve(0, "sink", rec_svc).unwrap();
+
+  let loader = permissive_loader(WasmResourceLimits::default()).with_allowed_events(["t:shared", "t:a_only", "t:b_only"]);
+  let inj = Inject::from_names(["sink"]);
+  // Plugin A owns the shared WasmEvent listener and subscribes to two topics ("t:shared" and "t:a_only").
+  let (fa, _, _) = mount_active(&ctx, &loader, "owner-a", build_two_topic_sub_wasm("t:shared", "t:a_only", "sink"), inj.clone(), None, None).await;
+  // Plugin B subscribes to "t:shared" (same-topic) and "t:b_only" (cross-topic).
+  let (fb, _, _) = mount_active(&ctx, &loader, "sub-b", build_two_topic_sub_wasm("t:shared", "t:b_only", "sink"), inj, None, None).await;
+  assert_eq!(ctx.listener_count_of::<WasmEvent>(), 1);
+
+  // Dispose multi-topic listener owner A: shared listener must rehome onto live fiber B.
+  fa.dispose().await.unwrap();
+  assert_eq!(ctx.listener_count_of::<WasmEvent>(), 1, "shared listener must stay active on live subscriber B");
+
+  // External WasmEvent delivery on both same-topic ("t:shared") and cross-topic ("t:b_only") must reach B.
+  for (topic, payload) in [("t:shared", b"same-topic".to_vec()), ("t:b_only", b"cross-topic".to_vec())] {
+    ctx.emit::<WasmEvent>(&WasmEventEnvelope { event_name: topic.to_owned(), payload: Arc::from(payload.clone()), hops: 0 }).unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), rec_rx.recv()).await.expect("event delivery timeout").expect("channel open");
+    assert_eq!(got, payload, "external WasmEvent on {topic} must reach rehomed subscriber B");
+  }
+
+  fb.dispose().await.unwrap();
+  assert_eq!(ctx.listener_count_of::<WasmEvent>(), 0, "shared listener must drop to 0 after all subscribers dispose");
+}
+
+#[tokio::test]
+async fn wire_created_from_non_root_anchors_on_first_root_lookup() {
+  let root_ctx = Context::new();
+  let loader = permissive_loader(WasmResourceLimits::default());
+  let ok_wasm = crate::common::build_plugin(1);
+
+  // 1. Mount plugin 1 (non-root child fiber) BEFORE root has ever touched Wire::for_context.
+  let (f1, _, _) = mount_active(&root_ctx, &loader, "first-non-root", ok_wasm.clone(), Inject::default(), None, None).await;
+
+  // 2. Register a host RPC service on the root context via Wire::for_context(&root_ctx).
+  //    This must anchor the cached Wire onto root_ctx even though the non-root plugin created it first.
+  {
+    let root_wire = Wire::for_context(&root_ctx).unwrap();
+    let svc = WasmRpcService::new("host-svc", |_m, p| Box::pin(async move { Ok(p) }));
+    root_wire.try_serve(0, "host-svc", Arc::new(svc)).unwrap();
+  }
+
+  // 3. Dispose plugin 1 so no non-root handle holds the Wire anymore.
+  f1.dispose().await.unwrap();
+
+  // 4. Mount plugin 2 and verify the same Wire and its host RPC service survived.
+  let (f2, _, _) = mount_active(&root_ctx, &loader, "second-plugin", ok_wasm, Inject::default(), None, None).await;
+  let wire_after = Wire::for_context(&root_ctx).unwrap();
+  let svc = wire_after.get_service("host-svc").expect("host RPC service must survive after first non-root plugin drops");
+  let echo = svc.call("ping", b"alive".to_vec()).await.unwrap();
+  assert_eq!(echo, b"alive");
+  f2.dispose().await.unwrap();
+}

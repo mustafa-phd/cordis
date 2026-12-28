@@ -656,7 +656,7 @@ impl WasmStoreState {
       #[cfg(feature = "wasi-http")]
       wasi_http: spec.wasi_http.clone(),
       #[cfg(feature = "wasi-http")]
-      wasi_http_tasks: wasi_http::WasiHttpTaskTracker::new(host_heap_budget.clone()),
+      wasi_http_tasks: wasi_http::WasiHttpTaskTracker::new(host_heap_budget.clone(), limits.max_wasi_http_resources.clamp(1, limits.max_wasi_resources.max(1))),
       #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
       host_heap_budget,
       #[cfg(feature = "wasi-cloud")]

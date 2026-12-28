@@ -1471,3 +1471,105 @@ fn read_confined_wasm_sidecars_and_bundle_if_signed_handle_unsigned_and_escapes(
     assert!(matches!(read_confined_wasm_bundle_if_signed(&sym_target, Some(&base), 1 << 20, 64 * 1024, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES, false), Err(WasmHostError::CapabilityDenied(_))));
   }
 }
+
+#[test]
+fn manifest_profile_preserves_host_wasi_capabilities_and_non_profile_limits() {
+  use cordis_package_wasm::WasmResourceProfile;
+  use std::time::Duration;
+
+  // 1. from_profile remains fail-closed by default for all 9 WASI capability flags.
+  for profile in [WasmResourceProfile::Minimal, WasmResourceProfile::Standard, WasmResourceProfile::Polyglot] {
+    let p = WasmResourceLimits::from_profile(profile);
+    assert!(
+      !(p.wasi_allow_stdout
+        || p.wasi_allow_stderr
+        || p.wasi_allow_env
+        || p.wasi_allow_args
+        || p.wasi_allow_wall_clock
+        || p.wasi_allow_monotonic_clock
+        || p.wasi_allow_tcp
+        || p.wasi_allow_udp
+        || p.wasi_allow_ip_name_lookup),
+      "from_profile({profile}) must default all 9 wasi_allow_* flags to false"
+    );
+  }
+
+  // 2. Host enables all 9 WASI capabilities and custom non-profile limits on a Polyglot host.
+  let mut host_limits = WasmResourceLimits::from_profile(WasmResourceProfile::Polyglot);
+  host_limits.wasi_allow_stdout = true;
+  host_limits.wasi_allow_stderr = true;
+  host_limits.wasi_allow_env = true;
+  host_limits.wasi_allow_args = true;
+  host_limits.wasi_allow_wall_clock = true;
+  host_limits.wasi_allow_monotonic_clock = true;
+  host_limits.wasi_allow_tcp = true;
+  host_limits.wasi_allow_udp = true;
+  host_limits.wasi_allow_ip_name_lookup = true;
+  host_limits.max_wasi_env_entries = 12;
+  host_limits.max_wasi_args = 9;
+  host_limits.max_wasi_socket_addrs = 11;
+  host_limits.max_call_duration = None;
+  host_limits.dispose_fuel = None;
+  host_limits.host_call_fuel_cost = Some(2_500);
+
+  let host_wasi =
+    WasmWasiPolicy::bounded_logger().with_env("APP_ENV", "prod").with_args(["--serve"]).with_wall_clock(true).with_monotonic_clock(true).with_tcp(true).with_udp(true).with_ip_name_lookup(true);
+  let poly_loader = WasmPluginLoader::new(host_limits.clone()).unwrap().with_wasi_policy(host_wasi.clone());
+
+  // Every profile preserves host-granted WASI capabilities and non-profile host limits.
+  for profile in [WasmResourceProfile::Minimal, WasmResourceProfile::Standard, WasmResourceProfile::Polyglot] {
+    let manifest = WasmPluginManifest::new("profile-wasi").with_profile(profile).with_wasi(host_wasi.clone());
+    let resolved_limits = poly_loader.resolve_manifest_limits(&manifest).unwrap();
+    assert!(resolved_limits.wasi_allow_stdout && resolved_limits.wasi_allow_stderr);
+    assert!(resolved_limits.wasi_allow_env && resolved_limits.wasi_allow_args);
+    assert!(resolved_limits.wasi_allow_wall_clock && resolved_limits.wasi_allow_monotonic_clock);
+    assert!(resolved_limits.wasi_allow_tcp && resolved_limits.wasi_allow_udp && resolved_limits.wasi_allow_ip_name_lookup);
+    assert_eq!(resolved_limits.max_wasi_env_entries, 12);
+    assert_eq!(resolved_limits.max_wasi_args, 9);
+    assert_eq!(resolved_limits.max_wasi_socket_addrs, 11);
+    assert_eq!(resolved_limits.max_call_duration, None);
+    assert_eq!(resolved_limits.dispose_fuel, None);
+    assert_eq!(resolved_limits.host_call_fuel_cost, Some(2_500));
+
+    let expected_tier = WasmResourceLimits::from_profile(profile);
+    assert_eq!(resolved_limits.max_memory_bytes, expected_tier.max_memory_bytes);
+    assert_eq!(resolved_limits.max_wasm_stack_bytes, expected_tier.max_wasm_stack_bytes);
+    assert_eq!(resolved_limits.max_wasm_module_bytes, expected_tier.max_wasm_module_bytes);
+    assert_eq!(resolved_limits.max_table_elements, expected_tier.max_table_elements);
+    assert_eq!(resolved_limits.max_instances, expected_tier.max_instances);
+    assert_eq!(resolved_limits.max_tables, expected_tier.max_tables);
+    assert_eq!(resolved_limits.max_memories, expected_tier.max_memories);
+    assert_eq!(resolved_limits.init_fuel, expected_tier.init_fuel);
+    assert_eq!(resolved_limits.initial_fuel, expected_tier.initial_fuel);
+    assert_eq!(resolved_limits.max_host_calls, expected_tier.max_host_calls);
+    assert_eq!(resolved_limits.max_wasi_http_host_bytes, expected_tier.max_wasi_http_host_bytes);
+
+    let resolved_wasi = poly_loader.resolve_manifest_wasi_policy(&manifest).unwrap();
+    assert_eq!(resolved_wasi.stdio_mode, WasmWasiStdioMode::BoundedLogger);
+    assert_eq!(resolved_wasi.env.get("APP_ENV").map(String::as_str), Some("prod"));
+    assert_eq!(resolved_wasi.args, vec!["--serve"]);
+    assert!(resolved_wasi.allow_wall_clock && resolved_wasi.allow_monotonic_clock);
+    assert!(resolved_wasi.allow_tcp && resolved_wasi.allow_udp && resolved_wasi.allow_ip_name_lookup);
+  }
+
+  // 3. Escalation clamping: Polyglot manifest on Minimal host cannot exceed any Minimal ceiling.
+  let mut min_host = WasmResourceLimits::from_profile(WasmResourceProfile::Minimal);
+  min_host.wasi_allow_stdout = true;
+  min_host.max_call_duration = Some(Duration::from_secs(5));
+  let min_loader = WasmPluginLoader::new(min_host.clone()).unwrap().with_wasi_policy(WasmWasiPolicy::bounded_logger());
+  let poly_manifest = WasmPluginManifest::new("escalate").with_profile(WasmResourceProfile::Polyglot).with_wasi(WasmWasiPolicy::bounded_logger());
+  let clamped = min_loader.resolve_manifest_limits(&poly_manifest).unwrap();
+  assert_eq!(clamped.max_memory_bytes, min_host.max_memory_bytes);
+  assert_eq!(clamped.max_wasm_stack_bytes, min_host.max_wasm_stack_bytes);
+  assert_eq!(clamped.max_wasm_module_bytes, min_host.max_wasm_module_bytes);
+  assert_eq!(clamped.max_table_elements, min_host.max_table_elements);
+  assert_eq!(clamped.max_instances, min_host.max_instances);
+  assert_eq!(clamped.max_tables, min_host.max_tables);
+  assert_eq!(clamped.max_memories, min_host.max_memories);
+  assert_eq!(clamped.init_fuel, min_host.init_fuel);
+  assert_eq!(clamped.initial_fuel, min_host.initial_fuel);
+  assert_eq!(clamped.max_host_calls, min_host.max_host_calls);
+  assert_eq!(clamped.max_wasi_http_host_bytes, min_host.max_wasi_http_host_bytes);
+  assert!(clamped.wasi_allow_stdout);
+  assert_eq!(clamped.max_call_duration, Some(Duration::from_secs(5)));
+}
