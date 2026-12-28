@@ -66,16 +66,16 @@ fn register_worker_bridge(owner: ThreadId, tx: mpsc::UnboundedSender<BridgeCmd>)
   guard.retain(|(tid, sender)| *tid != owner && !sender.is_closed());
   guard.push((owner, tx));
 }
-fn send_worker_bridge(owner: ThreadId, cmd: BridgeCmd) {
+fn send_worker_bridge(owner: ThreadId, cmd: BridgeCmd) -> Result<(), BridgeCmd> {
   let guard = cordis_core::lock::read(&WORKER_BRIDGES);
-  if let Some((_, tx)) = guard.iter().find(|(tid, _)| *tid == owner) {
-    let _ = tx.send(cmd);
+  match guard.iter().find(|(tid, _)| *tid == owner) {
+    Some((_, tx)) => tx.send(cmd).map_err(|e| e.0),
+    None => Err(cmd),
   }
 }
 struct PayloadEntry {
   pre: [Option<NativeBytes>; 2],
   payload: ntex::http::Payload,
-  claimed: bool,
 }
 impl PayloadEntry {
   #[inline]
@@ -107,11 +107,14 @@ impl PayloadSlab {
       while let Some(cmd) = rx.recv().await {
         match cmd {
           BridgeCmd::Drop { idx, generation } => slab_remove(idx, generation),
-          BridgeCmd::Promote { idx, generation, tx } => {
-            if let Some(entry) = slab_take(idx, generation) {
+          BridgeCmd::Promote { idx, generation, tx } => match slab_take(idx, generation) {
+            Some(entry) => {
               ntex::rt::spawn(drain_promoted_payload(entry.pre, entry.payload, tx));
             }
-          }
+            None => {
+              let _ = tx.try_send(Err(ServerError::internal("payload slab slot missing")));
+            }
+          },
         }
       }
     });
@@ -122,7 +125,7 @@ impl PayloadSlab {
     self.ensure_bridge(owner);
     let generation = self.next_gen;
     self.next_gen = self.next_gen.wrapping_add(1).max(1);
-    let entry = Some(PayloadEntry { pre, payload, claimed: false });
+    let entry = Some(PayloadEntry { pre, payload });
     let idx = if let Some(idx) = self.free.pop() {
       self.slots[idx as usize] = SlabSlot { generation, entry };
       idx
@@ -158,20 +161,6 @@ fn slab_take(idx: u32, generation: u64) -> Option<PayloadEntry> {
 fn slab_remove(idx: u32, generation: u64) {
   drop(slab_take(idx, generation));
 }
-fn slab_remove_unconsumed(idx: u32, generation: u64) {
-  let dropped = PAYLOAD_SLAB.with(|cell| {
-    let mut slab = cell.borrow_mut();
-    let slot = slab.slots.get_mut(idx as usize)?;
-    if slot.generation != generation || slot.entry.as_ref().is_none_or(|e| e.claimed) {
-      return None;
-    }
-    slot.generation = 0;
-    let entry = slot.entry.take();
-    slab.free.push(idx);
-    entry
-  });
-  drop(dropped);
-}
 async fn drain_promoted_payload(pre: [Option<NativeBytes>; 2], mut payload: ntex::http::Payload, tx: mpsc::Sender<Res<NativeBytes>>) {
   for chunk in pre.into_iter().flatten() {
     if tx.send(Ok(chunk)).await.is_err() {
@@ -183,16 +172,6 @@ async fn drain_promoted_payload(pre: [Option<NativeBytes>; 2], mut payload: ntex
     futures_util::pin_mut!(next, closed);
     let Either::Left((Some(c), _)) = futures_util::future::select(next, closed).await else { break };
     permit.send(c.map_err(|e| ServerError::internal(format!("payload read: {e}"))));
-  }
-}
-struct UnconsumedSlabGuard {
-  idx: u32,
-  generation: u64,
-}
-impl Drop for UnconsumedSlabGuard {
-  #[inline]
-  fn drop(&mut self) {
-    slab_remove_unconsumed(self.idx, self.generation);
   }
 }
 pub(crate) struct NtexPayloadHandle {
@@ -209,42 +188,29 @@ impl Drop for NtexPayloadHandle {
     if current_thread_id() == self.owner {
       slab_remove(self.idx, generation);
     } else {
-      send_worker_bridge(self.owner, BridgeCmd::Drop { idx: self.idx, generation });
+      let _ = send_worker_bridge(self.owner, BridgeCmd::Drop { idx: self.idx, generation });
     }
   }
 }
 impl NtexPayloadHandle {
-  fn mark_claimed(&self) {
-    if current_thread_id() == self.owner {
-      PAYLOAD_SLAB.with(|cell| {
-        if let Some(slot) = cell.borrow_mut().slots.get_mut(self.idx as usize)
-          && slot.generation == self.generation
-          && let Some(entry) = slot.entry.as_mut()
-        {
-          entry.claimed = true;
-        }
-      });
-    }
-  }
   fn promote(&mut self) -> mpsc::Receiver<Res<NativeBytes>> {
     let generation = std::mem::replace(&mut self.generation, 0);
     let (tx, rx) = mpsc::channel::<Res<NativeBytes>>(4);
-    if generation != 0 {
-      send_worker_bridge(self.owner, BridgeCmd::Promote { idx: self.idx, generation, tx });
+    if generation != 0
+      && let Err(BridgeCmd::Promote { tx, .. }) = send_worker_bridge(self.owner, BridgeCmd::Promote { idx: self.idx, generation, tx })
+    {
+      let _ = tx.try_send(Err(ServerError::internal("payload worker unavailable")));
     }
     rx
   }
-  pub(crate) fn into_stream(mut self, limit: Option<usize>) -> SlabPayloadStream {
-    let state = if current_thread_id() == self.owner {
-      self.mark_claimed();
-      SlabStreamState::Local(self)
-    } else {
-      SlabStreamState::Promoted(self.promote())
-    };
-    SlabPayloadStream { state, limit, seen: 0 }
+  fn into_state(mut self) -> SlabStreamState {
+    if current_thread_id() == self.owner { SlabStreamState::Local(self) } else { SlabStreamState::Promoted(self.promote()) }
+  }
+  pub(crate) fn into_stream(self, limit: Option<usize>) -> SlabPayloadStream {
+    SlabPayloadStream { state: self.into_state(), limit, seen: 0 }
   }
   pub(crate) fn read_all(self, limit: Option<usize>) -> SlabReadAll {
-    SlabReadAll { state: SlabStreamState::Local(self), limit, acc: cordis_http::ChunkBatch::default() }
+    SlabReadAll { state: self.into_state(), limit, acc: cordis_http::ChunkBatch::default() }
   }
 }
 enum SlabStreamState {
@@ -284,10 +250,10 @@ impl Stream for SlabPayloadStream {
           let (poll_res, dropped) = PAYLOAD_SLAB.with(|cell| {
             let mut slab = cell.borrow_mut();
             let Some(slot) = slab.slots.get_mut(idx as usize).filter(|s| s.generation == generation) else {
-              return (Poll::Ready(None), None);
+              return (Poll::Ready(Some(Err(ServerError::internal("payload slab slot missing")))), None);
             };
             let Some(entry) = slot.entry.as_mut() else {
-              return (Poll::Ready(None), None);
+              return (Poll::Ready(Some(Err(ServerError::internal("payload slab slot missing")))), None);
             };
             if let Some(chunk) = entry.take_pre() {
               return (Poll::Ready(Some(Ok(chunk))), None);
@@ -376,10 +342,10 @@ impl Future for SlabReadAll {
           let (res, dropped) = PAYLOAD_SLAB.with(|cell| {
             let mut slab = cell.borrow_mut();
             let Some(slot) = slab.slots.get_mut(idx as usize).filter(|s| s.generation == generation) else {
-              return (Poll::Ready(Ok(())), None);
+              return (Poll::Ready(Err(ServerError::internal("payload slab slot missing"))), None);
             };
             let Some(entry) = slot.entry.as_mut() else {
-              return (Poll::Ready(Ok(())), None);
+              return (Poll::Ready(Err(ServerError::internal("payload slab slot missing"))), None);
             };
             while let Some(chunk) = entry.take_pre() {
               if limit.is_some_and(|max| acc.len().saturating_add(chunk.len()) > max) {
@@ -392,10 +358,7 @@ impl Future for SlabReadAll {
             }
             loop {
               match Pin::new(&mut entry.payload).poll_next(cx) {
-                Poll::Pending => {
-                  entry.claimed = true;
-                  return (Poll::Pending, None);
-                }
+                Poll::Pending => return (Poll::Pending, None),
                 Poll::Ready(None) => {
                   slot.generation = 0;
                   let old = slot.entry.take();
@@ -461,19 +424,18 @@ impl Future for SlabReadAll {
     }
   }
 }
-fn insert_slab_body(pre: [Option<NativeBytes>; 2], payload: ntex::http::Payload) -> (IncomingBody, Option<UnconsumedSlabGuard>) {
+fn insert_slab_body(pre: [Option<NativeBytes>; 2], payload: ntex::http::Payload) -> IncomingBody {
   let owner = current_thread_id();
   let (idx, generation) = PAYLOAD_SLAB.with(|cell| cell.borrow_mut().insert(owner, pre, payload));
-  let handle = NtexPayloadHandle { owner, idx, generation };
-  (IncomingBody::NtexSlab(NtexSlabBody::Unique(handle)), Some(UnconsumedSlabGuard { idx, generation }))
+  IncomingBody::NtexSlab(NtexSlabBody::Unique(NtexPayloadHandle { owner, idx, generation }))
 }
-fn poll_ntex_body_eager(mut payload: ntex::http::Payload) -> (IncomingBody, Option<UnconsumedSlabGuard>) {
-  bail_if!(matches!(payload, ntex::http::Payload::None), (IncomingBody::Empty, None));
+fn poll_ntex_body_eager(mut payload: ntex::http::Payload) -> IncomingBody {
+  bail_if!(matches!(payload, ntex::http::Payload::None), IncomingBody::Empty);
   let mut cx = Context::from_waker(std::task::Waker::noop());
   let first = loop {
     match Pin::new(&mut payload).poll_next(&mut cx) {
-      Poll::Ready(None) => return (IncomingBody::Empty, None),
-      Poll::Ready(Some(Err(e))) => return (IncomingBody::PayloadError(Box::new((None, ServerError::internal(format!("payload read: {e}"))))), None),
+      Poll::Ready(None) => return IncomingBody::Empty,
+      Poll::Ready(Some(Err(e))) => return IncomingBody::PayloadError(Box::new((None, ServerError::internal(format!("payload read: {e}"))))),
       Poll::Ready(Some(Ok(c))) if c.is_empty() => continue,
       Poll::Ready(Some(Ok(c))) => break c,
       Poll::Pending => return insert_slab_body([None, None], payload),
@@ -481,8 +443,8 @@ fn poll_ntex_body_eager(mut payload: ntex::http::Payload) -> (IncomingBody, Opti
   };
   loop {
     match Pin::new(&mut payload).poll_next(&mut cx) {
-      Poll::Ready(None) => return (IncomingBody::Buffered(first), None),
-      Poll::Ready(Some(Err(e))) => return (IncomingBody::PayloadError(Box::new((Some(first), ServerError::internal(format!("payload read: {e}"))))), None),
+      Poll::Ready(None) => return IncomingBody::Buffered(first),
+      Poll::Ready(Some(Err(e))) => return IncomingBody::PayloadError(Box::new((Some(first), ServerError::internal(format!("payload read: {e}"))))),
       Poll::Ready(Some(Ok(c))) if c.is_empty() => continue,
       Poll::Ready(Some(Ok(second))) => return insert_slab_body([Some(first), Some(second)], payload),
       Poll::Pending => return insert_slab_body([Some(first), None], payload),
@@ -508,7 +470,7 @@ async fn handle_ntex_request(state: Arc<ServerState>, snap: Arc<DispatchSnapshot
     Ok(_) => None,
     Err(_) => return bad_req(),
   };
-  let (inc, _slab_guard) = poll_ntex_body_eager(nreq.take_payload());
+  let inc = poll_ntex_body_eager(nreq.take_payload());
   let (peer_ip, uri) = (nreq.peer_addr().map(|a| a.ip()), nreq.uri().path_and_query().as_str().to_owned());
   let mut raw_headers = std::mem::take(nreq.headers_mut());
   if let Some(hv) = insert_host {
