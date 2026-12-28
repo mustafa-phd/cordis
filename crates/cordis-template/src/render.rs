@@ -249,7 +249,7 @@ async fn resolve_one_flat_pending(src: PendingSource, fb_str: &str, cancel: Opti
       if opts.error_mode == ErrorMode::Strict {
         return Err(map_ssr_err(err));
       }
-      Ok(opts.error_fallback.as_ref().map_or_else(|| if fb_str.is_empty() { FALLBACK } else { fb_str }.to_owned(), |f| f(&ssr_err)))
+      Ok(if !fb_str.is_empty() { fb_str.to_owned() } else { opts.error_fallback.as_ref().map_or_else(|| FALLBACK.to_owned(), |f| f(&ssr_err)) })
     }
   }
 }

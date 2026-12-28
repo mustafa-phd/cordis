@@ -3418,3 +3418,121 @@ async fn wave35a_postcard_host_faults_slot_props_typed_errors_past_64_and_single
   ctx.fiber().dispose().await.unwrap();
   ctx_h.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn flat_async_failing_slots_prefer_inline_fallback_over_error_fallback() {
+  use cordis_ssr::{ErrorMode, FALLBACK, StreamingMode};
+
+  let mk_opts = |fb_calls: Arc<AtomicUsize>, err_calls: Arc<AtomicUsize>, with_global_fb: bool| {
+    let mut opts = no_nonce_opts().with_error_mode(ErrorMode::Fallback).with_streaming_mode(StreamingMode::InOrder).with_on_error(move |_| {
+      err_calls.fetch_add(1, Ordering::SeqCst);
+    });
+    if with_global_fb {
+      opts = opts.with_error_fallback(move |_| {
+        fb_calls.fetch_add(1, Ordering::SeqCst);
+        "<span>global-fb</span>".into()
+      });
+    }
+    opts
+  };
+
+  // 1. Single failing slot with non-empty inline fallback: matches render_stream and skips error_fallback.
+  let inline_tpl = compile(r#"<section><slot name="a"><span>inline-a</span></slot></section>"#);
+  let (fb_calls, err_calls) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let ctx_inline = RenderContext::new().with_options(mk_opts(Arc::clone(&fb_calls), Arc::clone(&err_calls), true)).with_async_slot("a", || async { Err(TemplateError::Render("slot-a boom".into())) });
+  let buffered = render_to_string_async(&inline_tpl, &HashMap::new(), &ctx_inline).await.unwrap();
+  let streamed = collect_stream(render_stream(&inline_tpl, &HashMap::new(), &ctx_inline).unwrap()).await;
+  assert_eq!(buffered, "<section><span>inline-a</span></section>");
+  assert_eq!(buffered, streamed);
+  assert_eq!(fb_calls.load(Ordering::SeqCst), 0, "error_fallback must not be called when inline fallback is non-empty");
+  assert_eq!(err_calls.load(Ordering::SeqCst), 2, "on_error must still fire for both buffered and streamed renders");
+
+  // Strict mode still fails early.
+  let mut strict_ctx = ctx_inline.clone();
+  strict_ctx.options.error_mode = ErrorMode::Strict;
+  assert!(render_to_string_async(&inline_tpl, &HashMap::new(), &strict_ctx).await.is_err());
+
+  // 2. Single failing slot with empty inline fallback: invokes error_fallback when set, else FALLBACK.
+  let empty_tpl = compile(r#"<section><slot name="a"></slot></section>"#);
+  let (fb_calls_e, err_calls_e) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let ctx_empty =
+    RenderContext::new().with_options(mk_opts(Arc::clone(&fb_calls_e), Arc::clone(&err_calls_e), true)).with_async_slot("a", || async { Err(TemplateError::Render("slot-a boom".into())) });
+  let buffered_e = render_to_string_async(&empty_tpl, &HashMap::new(), &ctx_empty).await.unwrap();
+  assert_eq!(fb_calls_e.load(Ordering::SeqCst), 1);
+  let streamed_e = collect_stream(render_stream(&empty_tpl, &HashMap::new(), &ctx_empty).unwrap()).await;
+  assert_eq!(buffered_e, "<section><span>global-fb</span></section>");
+  assert_eq!(buffered_e, streamed_e);
+  assert_eq!(fb_calls_e.load(Ordering::SeqCst), 2);
+
+  let ctx_default_fb =
+    RenderContext::new().with_options(mk_opts(Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), false)).with_async_slot("a", || async { Err(TemplateError::Render("slot-a boom".into())) });
+  let buffered_def = render_to_string_async(&empty_tpl, &HashMap::new(), &ctx_default_fb).await.unwrap();
+  let streamed_def = collect_stream(render_stream(&empty_tpl, &HashMap::new(), &ctx_default_fb).unwrap()).await;
+  assert_eq!(buffered_def, format!("<section>{FALLBACK}</section>"));
+  assert_eq!(buffered_def, streamed_def);
+
+  // 3. Multi-slot flat path: non-empty inline fallback skips error_fallback while empty fallback uses it.
+  let multi_tpl = compile(r#"<section><slot name="a"><span>inline-a</span></slot><slot name="b"></slot></section>"#);
+  let (fb_calls_m, err_calls_m) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let ctx_multi = RenderContext::new()
+    .with_options(mk_opts(Arc::clone(&fb_calls_m), Arc::clone(&err_calls_m), true))
+    .with_async_slot("a", || async { Err(TemplateError::Render("slot-a boom".into())) })
+    .with_async_slot("b", || async { Err(TemplateError::Render("slot-b boom".into())) });
+  let buffered_m = render_to_string_async(&multi_tpl, &HashMap::new(), &ctx_multi).await.unwrap();
+  assert_eq!(fb_calls_m.load(Ordering::SeqCst), 1, "error_fallback must only be called for the empty-fallback slot");
+  let streamed_m = collect_stream(render_stream(&multi_tpl, &HashMap::new(), &ctx_multi).unwrap()).await;
+  assert_eq!(buffered_m, "<section><span>inline-a</span><span>global-fb</span></section>");
+  assert_eq!(buffered_m, streamed_m);
+  assert_eq!(fb_calls_m.load(Ordering::SeqCst), 2);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn flat_async_timed_out_slots_prefer_inline_fallback_over_error_fallback() {
+  use cordis_ssr::{ErrorMode, FALLBACK, StreamingMode};
+
+  let mk_opts = |fb_calls: Arc<AtomicUsize>, err_calls: Arc<AtomicUsize>, with_global_fb: bool| {
+    let mut opts =
+      no_nonce_opts().with_error_mode(ErrorMode::Fallback).with_streaming_mode(StreamingMode::InOrder).with_boundary_timeout(Some(Duration::from_millis(50))).with_render_timeout(None).with_on_error(
+        move |_| {
+          err_calls.fetch_add(1, Ordering::SeqCst);
+        },
+      );
+    if with_global_fb {
+      opts = opts.with_error_fallback(move |_| {
+        fb_calls.fetch_add(1, Ordering::SeqCst);
+        "<span>global-timeout</span>".into()
+      });
+    }
+    opts
+  };
+
+  // 1. Timed-out slot with non-empty inline fallback: matches render_stream and does not call error_fallback.
+  let inline_tpl = compile(r#"<section><slot name="slow"><span>inline-timeout</span></slot></section>"#);
+  let (fb_calls, err_calls) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let ctx_inline = RenderContext::new().with_options(mk_opts(Arc::clone(&fb_calls), Arc::clone(&err_calls), true)).with_async_slot("slow", std::future::pending::<Result<String, TemplateError>>);
+  let buffered = render_to_string_async(&inline_tpl, &HashMap::new(), &ctx_inline).await.unwrap();
+  let streamed = collect_stream(render_stream(&inline_tpl, &HashMap::new(), &ctx_inline).unwrap()).await;
+  assert_eq!(buffered, "<section><span>inline-timeout</span></section>");
+  assert_eq!(buffered, streamed);
+  assert_eq!(fb_calls.load(Ordering::SeqCst), 0, "error_fallback must not be called on timeout when inline fallback is non-empty");
+  assert_eq!(err_calls.load(Ordering::SeqCst), 2);
+
+  // 2. Timed-out slot with empty inline fallback: invokes error_fallback when set, else FALLBACK.
+  let empty_tpl = compile(r#"<section><slot name="slow" /></section>"#);
+  let (fb_calls_e, err_calls_e) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let ctx_empty = RenderContext::new().with_options(mk_opts(Arc::clone(&fb_calls_e), Arc::clone(&err_calls_e), true)).with_async_slot("slow", std::future::pending::<Result<String, TemplateError>>);
+  let buffered_e = render_to_string_async(&empty_tpl, &HashMap::new(), &ctx_empty).await.unwrap();
+  assert_eq!(fb_calls_e.load(Ordering::SeqCst), 1);
+  let streamed_e = collect_stream(render_stream(&empty_tpl, &HashMap::new(), &ctx_empty).unwrap()).await;
+  assert_eq!(buffered_e, "<section><span>global-timeout</span></section>");
+  assert_eq!(buffered_e, streamed_e);
+  assert_eq!(fb_calls_e.load(Ordering::SeqCst), 2);
+
+  let ctx_default_fb =
+    RenderContext::new().with_options(mk_opts(Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), false)).with_async_slot("slow", std::future::pending::<Result<String, TemplateError>>);
+  let buffered_def = render_to_string_async(&empty_tpl, &HashMap::new(), &ctx_default_fb).await.unwrap();
+  let streamed_def = collect_stream(render_stream(&empty_tpl, &HashMap::new(), &ctx_default_fb).unwrap()).await;
+  assert_eq!(buffered_def, format!("<section>{FALLBACK}</section>"));
+  assert_eq!(buffered_def, streamed_def);
+}
