@@ -1952,6 +1952,48 @@ fn wasi_http_query_decoded_repeated_keys_and_query_as() {
 }
 
 #[test]
+fn wasi_http_urlencoded_ignores_repeated_unknown_keys_and_preserves_strict_errors() {
+  use cordis_package_sdk::wasi_http::{HttpError, Request};
+
+  #[derive(Debug, PartialEq, Eq, Deserialize)]
+  struct PageQuery {
+    page: u32,
+  }
+
+  #[derive(Debug, PartialEq, Eq, Deserialize)]
+  #[serde(deny_unknown_fields)]
+  struct DenyUnknownQuery {
+    page: u32,
+  }
+
+  // Single and repeated unknown keys are ignored in query_as
+  let q_single: PageQuery = Request::get("/items?page=2&utm=a").query_as().expect("single unknown query key");
+  assert_eq!(q_single, PageQuery { page: 2 });
+  let q_repeated: PageQuery = Request::get("/items?page=2&utm=a&utm=b&extra=1&extra=2&flag&flag").query_as().expect("repeated unknown query keys");
+  assert_eq!(q_repeated, PageQuery { page: 2 });
+
+  // Single and repeated unknown keys are ignored in form
+  let f_single: PageQuery = Request::post("/items").body(b"page=3&utm=a".to_vec()).form().expect("single unknown form key");
+  assert_eq!(f_single, PageQuery { page: 3 });
+  let f_repeated: PageQuery = Request::post("/items").body(b"page=3&utm=a&utm=b&extra=1&extra=2".to_vec()).form().expect("repeated unknown form keys");
+  assert_eq!(f_repeated, PageQuery { page: 3 });
+
+  // Repeated known scalar fields still fail in both query_as and form
+  assert!(matches!(Request::get("/items?page=1&page=2&utm=a&utm=b").query_as::<PageQuery>(), Err(HttpError::UrlEncoded(_))));
+  assert!(matches!(Request::post("/items").body(b"page=1&page=2&utm=a&utm=b".to_vec()).form::<PageQuery>(), Err(HttpError::UrlEncoded(_))));
+
+  // #[serde(deny_unknown_fields)] still rejects single and repeated unknown keys in query_as and form
+  assert_eq!(Request::get("/items?page=4").query_as::<DenyUnknownQuery>().expect("valid deny_unknown query"), DenyUnknownQuery { page: 4 });
+  assert_eq!(Request::post("/items").body(b"page=4".to_vec()).form::<DenyUnknownQuery>().expect("valid deny_unknown form"), DenyUnknownQuery { page: 4 });
+  for bad_url in ["/items?page=4&utm=a", "/items?page=4&utm=a&utm=b"] {
+    assert!(matches!(Request::get(bad_url).query_as::<DenyUnknownQuery>(), Err(HttpError::UrlEncoded(_))), "expected deny_unknown_fields error for {bad_url}");
+  }
+  for bad_body in [b"page=4&utm=a".as_slice(), b"page=4&utm=a&utm=b".as_slice()] {
+    assert!(matches!(Request::post("/items").body(bad_body.to_vec()).form::<DenyUnknownQuery>(), Err(HttpError::UrlEncoded(_))));
+  }
+}
+
+#[test]
 fn wasi_http_form_codecs_content_type_and_urlencoded_error_response() {
   use cordis_package_sdk::wasi_http::{FORM_CONTENT_TYPE, HttpError, IntoErrorResponse, IntoResponse, Method, Request};
   use std::borrow::Cow;
