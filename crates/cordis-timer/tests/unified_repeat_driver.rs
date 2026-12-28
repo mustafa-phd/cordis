@@ -2,7 +2,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use cordis_core::{Context, EffectOutput, Inject};
-use cordis_timer::{CronSchedule, JobOptions, OverlapPolicy, TimerSchedule, TimerService};
+use cordis_timer::{CronSchedule, DrainOutcome, JobOptions, OverlapPolicy, TimerHandle, TimerSchedule, TimerService};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -368,4 +368,48 @@ async fn unified_driver_expired_cancel_grace_period_forces_abort() {
   }
 
   root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_other_self_cancel_during_initial_pending_poll_clears_running() {
+  for grace in [None, Some(Duration::from_millis(100))] {
+    let ctx = Context::new();
+    let timer = TimerService;
+    let slot = Arc::new(Mutex::new(None::<TimerHandle>));
+    let cleaned = Arc::new(AtomicBool::new(false));
+    let slot_c = Arc::clone(&slot);
+    let cleaned_c = Arc::clone(&cleaned);
+    let mut opts = JobOptions::new().with_overlap(OverlapPolicy::CancelOther);
+    if let Some(g) = grace {
+      opts = opts.with_cancel_grace_period(g);
+    }
+    let handle = timer
+      .schedule_in_with_context(&ctx, TimerSchedule::Every(Duration::from_millis(50)), opts, move |jctx| {
+        let (slot, cleaned) = (Arc::clone(&slot_c), Arc::clone(&cleaned_c));
+        async move {
+          if let Some(h) = slot.lock().unwrap().as_ref() {
+            h.cancel();
+          }
+          if grace.is_some() {
+            jctx.cancelled().await;
+            tokio::task::yield_now().await;
+            cleaned.store(true, Ordering::SeqCst);
+          } else {
+            std::future::pending::<()>().await;
+          }
+        }
+      })
+      .expect("schedule CancelOther self-cancelling job");
+    *slot.lock().unwrap() = Some(handle.clone());
+
+    tokio::time::advance(Duration::from_millis(50)).await;
+    assert_eq!(timer.drain(Some(Duration::from_secs(1))).await, DrainOutcome::Idle);
+    if grace.is_some() {
+      assert!(cleaned.load(Ordering::SeqCst), "grace period cooperative cleanup should complete");
+    }
+    assert!(!handle.is_running(), "FLAG_RUNNING must be cleared after initial-poll eviction cleanup (grace={grace:?})");
+    assert!(!handle.is_active());
+    assert!(timer.jobs_in(&ctx).is_empty());
+    ctx.fiber().dispose().await.unwrap();
+  }
 }

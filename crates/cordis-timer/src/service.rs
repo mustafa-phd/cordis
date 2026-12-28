@@ -1167,12 +1167,20 @@ impl ShardInner {
   fn schedule_repeat_or_evict(&mut self, shard: &Shard, slot: usize, now: Instant, now_ms: i64, next: NextSchedule, evict_if_none: bool) -> (Option<u64>, bool, Option<EvictedJob>) {
     let prev_top = self.9.0.first().copied();
     let Some((h_idx, dl)) = self.get_slot_mut(slot).and_then(|j| j.plan_repeat_body(now, now_ms, next).map(|p| (j.3, p.0))) else {
-      let ev = if evict_if_none {
-        self.terminal_evict_slot(slot, shard, FLAG_FINISHED)
-      } else {
-        self.get_slot_mut(slot).inspect(|j| j.0.set_next_run_ms(None)).map(|j| j.3 != NONE_SLOT).filter(|&b| b).map(|_| self.heap_remove_slot(slot));
-        None
-      };
+      let (defer_evict, on_heap) = self.get_slot_mut(slot).map_or((!evict_if_none, false), |j| {
+        j.0.set_next_run_ms(None);
+        let defer = !evict_if_none
+          || match (j.0.overlap_policy(), &j.2) {
+            (OverlapPolicy::AllowAll, JobBody::Repeat(rb)) => {
+              rb.6.as_ref().is_some_and(|c| c.load(Ordering::Acquire) > 0 && (j.0.3[1].fetch_or(FLAG_STOPPED, Ordering::SeqCst), c.load(Ordering::SeqCst) > 0).1)
+            }
+            (OverlapPolicy::CancelOther, JobBody::Repeat(_)) => j.0.has_flag(FLAG_RUNNING),
+            _ => false,
+          };
+        (defer, j.3 != NONE_SLOT)
+      });
+      on_heap.then(|| self.heap_remove_slot(slot));
+      let ev = (!defer_evict).then(|| self.terminal_evict_slot(slot, shard, FLAG_FINISHED)).flatten();
       return (None, self.idle_notify(), ev);
     };
     self.finish_schedule_slot(shard, slot, h_idx, dl, prev_top)
@@ -2259,7 +2267,7 @@ fn prepare_repeat_dispatch_slot(
   };
   (Some((state, ctx, label, run_number, scheduled_ms, now_ms, is_manual_trigger, mode)), newly_running, None)
 }
-type FinishRepeatMode = Result<(Option<Instant>, Option<i64>), (u64, bool)>;
+type FinishRepeatMode = Result<(Option<Instant>, Option<i64>), u64>;
 #[allow(clippy::too_many_arguments)]
 fn finish_repeat_locked(
   sched: &Scheduler, shard: &Shard, inner: &mut ShardInner, state: &JobState, (now, now_ms): (Instant, i64), resched_gen: u64, was_cron_backoff: bool, disposition: Option<RepeatDisposition>,
@@ -2271,7 +2279,7 @@ fn finish_repeat_locked(
     return (mode.is_err().then(|| state.3[1].fetch_and(!FLAG_RUNNING, Ordering::AcqRel)), (None, false, None, dropped_task)).1;
   };
   let was_rescheduled = match (&mut job.2, mode) {
-    (JobBody::Repeat(rb), Err((run_gen, _))) if rb.4[1] == run_gen => (rb.5 = None, state.3[1].fetch_and(!FLAG_RUNNING, Ordering::AcqRel), rb.4[0] != resched_gen).2,
+    (JobBody::Repeat(rb), Err(run_gen)) if rb.4[1] == run_gen => (rb.5 = None, state.3[1].fetch_and(!FLAG_RUNNING, Ordering::AcqRel), rb.4[0] != resched_gen).2,
     (_, Err(_)) => return (None, false, None, dropped_task),
     (JobBody::Repeat(rb), Ok(_)) => rb.4[0] != resched_gen,
     (JobBody::After(_), Ok(_)) => false,
@@ -2302,7 +2310,7 @@ fn finish_repeat_locked(
       (inner.heap_remove_slot(slot), (None, false, None)).1
     }
     (_, Ok((dd, ct))) => inner.replan_repeat_slot(shard, slot, (now, now_ms), was_rescheduled, (dd, if was_cron_backoff { None } else { ct }), true),
-    (_, Err((_, is_manual))) if (was_cron_backoff || (is_manual && !was_rescheduled)) && !is_paused => inner.replan_repeat_slot(shard, slot, (now, now_ms), false, (None, None), true),
+    (_, Err(_)) if was_cron_backoff && !was_rescheduled && !is_paused => inner.replan_repeat_slot(shard, slot, (now, now_ms), false, (None, None), true),
     (_, Err(_)) if !on_heap && !is_paused => (None, inner.idle_notify(), inner.terminal_evict_slot(slot, shard, FLAG_FINISHED)),
     (_, Err(_)) => (None, false, None),
   };
@@ -2453,7 +2461,7 @@ fn spawn_cancel_other_task(
         let (now, now_ms) = (Instant::now(), guard.0.2.now_ms_at(Instant::now()));
         let disposition = eval_repeat_disposition(&task_ctx, &guard.1, label, run_number, (started_at, now), || now_ms, outcome);
         Arc::clone(guard.0.shard_for_id(guard.1.0)).run_drained(Some(&guard.0), |shard, inner| {
-          let (dg, notify, ev, _) = finish_repeat_locked(&guard.0, shard, inner, &guard.1, (now, now_ms), resched_gen, was_cron_backoff, disposition, None, Err((handle.0, is_manual_trigger)));
+          let (dg, notify, ev, _) = finish_repeat_locked(&guard.0, shard, inner, &guard.1, (now, now_ms), resched_gen, was_cron_backoff, disposition, None, Err(handle.0));
           ((), ev, dg, notify)
         });
       }
@@ -2641,16 +2649,17 @@ async fn driver_loop(mut guard: DriverDropGuard) {
                   }
                   Err((run_gen, rg, wcb)) => {
                     let handle = ActiveCancelHandle::new(run_gen);
-                    let (stored, dt) = {
+                    let (stored, evicted, dt) = {
                       let mut inner = lock(&shard.5);
                       let dt = return_repeat_task_locked(&mut inner, state.0, task_fn);
-                      (
-                        inner.get_mut_by_id(state.0).is_some_and(|(_, j)| match &mut j.2 {
-                          JobBody::Repeat(rb) if rb.4[1] == run_gen => (rb.5 = Some(handle.clone()), true).1,
-                          _ => false,
-                        }),
-                        dt,
-                      )
+                      let (stored, evicted) = match inner.get_mut_by_id(state.0) {
+                        Some((_, j)) => match &mut j.2 {
+                          JobBody::Repeat(rb) if rb.4[1] == run_gen => (rb.5 = Some(handle.clone()), (true, false)).1,
+                          _ => (false, false),
+                        },
+                        None => (false, true),
+                      };
+                      (stored, evicted, dt)
                     };
                     drop(dt);
                     if stored {
@@ -2658,6 +2667,7 @@ async fn driver_loop(mut guard: DriverDropGuard) {
                     } else {
                       finish_cooperative_cancel(job_ctx.as_ref(), state.cancel_grace_period(), &mut |cx| fut.as_mut().poll(cx)).await;
                       drop(fut);
+                      evicted.then(|| state.3[1].fetch_and(!FLAG_RUNNING, Ordering::AcqRel));
                       (sched.4.2[0].fetch_sub(1, Ordering::AcqRel) == 1).then(|| sched.4.0.notify_waiters());
                     }
                   }
@@ -2682,7 +2692,7 @@ async fn driver_loop(mut guard: DriverDropGuard) {
             other => {
               let (rg, wcb, fmode, dec) = match other {
                 Ok((Ok((dd, ct, rg)), wcb)) => (rg, wcb, Ok((dd, ct)), false),
-                Err((run_gen, rg, wcb)) => (rg, wcb, Err((run_gen, is_manual_trigger)), true),
+                Err((run_gen, rg, wcb)) => (rg, wcb, Err(run_gen), true),
                 _ => unreachable!(),
               };
               let (_, _, ev, dt) = finish_repeat_locked(&sched, shard, &mut lock(&shard.5), &state, (end, end_ms), rg, wcb, disposition, Some(task_fn), fmode);
