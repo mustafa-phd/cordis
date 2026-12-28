@@ -435,9 +435,10 @@ impl MerkleTileStore for MemoryTileStore {
 #[cfg(not(target_arch = "wasm32"))]
 mod posix {
   use super::*;
+  use crate::fs_confinement::open_dir_step;
   use crate::fxhash::fx_hash_str;
   use crate::hash::blake3_hash;
-  use crate::posix::{PosixRoot, open_child_dir_nofollow};
+  use crate::posix::PosixRoot;
   use cap_std::fs::Dir as CapDir;
   use serde::Serialize;
   use std::borrow::Cow;
@@ -684,7 +685,7 @@ mod posix {
       let _ = self.root.with_dir(&base, false, |tile_dir| {
         for level in 0..=MAX_TILE_LEVEL {
           let seg = level.to_string();
-          if let Ok(lvl_dir) = open_child_dir_nofollow(tile_dir, OsStr::new(&seg)) {
+          if let Ok(lvl_dir) = open_dir_step(tile_dir, OsStr::new(&seg), false) {
             let rel = base.join(&seg);
             Self::scan_wal_tree(&lvl_dir, &rel, 0, &mut |idx, full_exists, pdir, wal_rel| {
               if full_exists {
@@ -695,7 +696,7 @@ mod posix {
             });
           }
         }
-        if let Ok(data_dir) = open_child_dir_nofollow(tile_dir, OsStr::new("data")) {
+        if let Ok(data_dir) = open_dir_step(tile_dir, OsStr::new("data"), false) {
           let rel = base.join("data");
           Self::scan_wal_tree(&data_dir, &rel, 0, &mut |idx, full_exists, pdir, wal_rel| {
             if full_exists {
@@ -766,13 +767,13 @@ mod posix {
         if let Some(rest) = s.strip_prefix('x')
           && let Some(chunk) = parse_3digit(rest)
           && let Some(next_acc) = acc.checked_mul(1000).and_then(|v| v.checked_add(chunk))
-          && let Ok(child) = open_child_dir_nofollow(dir, &name)
+          && let Ok(child) = open_dir_step(dir, &name, false)
         {
           Self::scan_wal_tree(&child, &rel_dir.join(&name), next_acc, on_wal);
         } else if let Some(stem) = s.strip_suffix(".p")
           && let Some(chunk) = parse_3digit(stem)
           && let Some(idx) = acc.checked_mul(1000).and_then(|v| v.checked_add(chunk))
-          && let Ok(pdir_cap) = open_child_dir_nofollow(dir, &name)
+          && let Ok(pdir_cap) = open_dir_step(dir, &name, false)
           && pdir_cap.symlink_metadata(Path::new(WAL_FILE_NAME)).is_ok_and(|m| m.is_file())
         {
           let full_exists = dir.symlink_metadata(Path::new(stem)).is_ok_and(|m| m.is_file());
@@ -1162,7 +1163,7 @@ mod posix {
         }
         for (staged, target) in staged_full {
           let (parent_rel, target_leaf) = self.root.split_parent_leaf(&target)?;
-          self.root.with_ensured_dir(parent_rel, |d| staged.publish_to(&self.root, d, &target, target_leaf))?;
+          self.root.with_ensured_dir(parent_rel, |d| self.root.publish_temp(staged, d, &target, target_leaf))?;
           synced_dirs.insert(parent_rel.to_path_buf());
           published_full.push(target);
         }

@@ -31,6 +31,8 @@ pub mod codec;
 pub mod config_de;
 #[cfg(feature = "hash")]
 mod error;
+#[cfg(all(feature = "fs-confinement", not(target_arch = "wasm32")))]
+pub mod fs_confinement;
 pub mod fxhash;
 #[cfg(feature = "hash")]
 mod hash;

@@ -1,7 +1,8 @@
 #[cfg(unix)]
 pub use super::safe_open_prim::CapMetadataExt;
 use super::safe_open_prim::{
-  BoundedReadError, is_eloop, open_ambient_dir, open_ambient_nofollow, open_dir_step, open_leaf_nofollow_in_dir, read_bounded_file_into, split_anchor_comps, walk_dirs_nofollow, walk_dirs_nofollow_ref,
+  BoundedReadError, is_eloop, open_ambient_dir, open_ambient_nofollow, open_dir_step, open_leaf_nofollow_in_dir, read_bounded_file_into, split_anchor_comps, sync_dir, walk_dirs_nofollow,
+  walk_dirs_nofollow_ref,
 };
 pub use super::safe_open_prim::{CapDir, SafeOpenOptions};
 use super::{
@@ -233,7 +234,7 @@ pub fn write_file_atomic_nofollow(path: &Path, bytes: &[u8], mode: u32, label: &
   drop(gf);
   if !force {
     match guard.commit(leaf, true) {
-      Ok(()) => return super::atomic::sync_dir(guard.parent()).map_err(|e| format!("sync parent dir for {label}: {e}")),
+      Ok(()) => return sync_dir(guard.parent()).map_err(|e| format!("sync parent dir for {label}: {e}")),
       Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(format!("refusing to overwrite existing {label} {} without --force", path.display())),
       Err(e) if e.kind() != ErrorKind::Unsupported => return Err(format!("replace {label}: {e}")),
       Err(_) => {}
@@ -241,7 +242,7 @@ pub fn write_file_atomic_nofollow(path: &Path, bytes: &[u8], mode: u32, label: &
   }
   check_target(guard.parent())?;
   guard.commit(leaf, false).map_err(|e| format!("replace {label}: {e}"))?;
-  super::atomic::sync_dir(guard.parent()).map_err(|e| format!("sync parent dir for {label}: {e}"))
+  sync_dir(guard.parent()).map_err(|e| format!("sync parent dir for {label}: {e}"))
 }
 
 const ROOT_CACHE_MAX: usize = 256;
@@ -588,6 +589,11 @@ impl Deref for CapHandle {
       Self::Cached(vd) => &vd.dir,
       Self::Owned(d) => d,
     }
+  }
+}
+impl std::borrow::Borrow<CapDir> for CapHandle {
+  fn borrow(&self) -> &CapDir {
+    self
   }
 }
 
