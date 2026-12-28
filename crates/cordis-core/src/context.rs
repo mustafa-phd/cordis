@@ -54,7 +54,8 @@ impl RootState {
 pub(super) struct ContextInner {
   pub(super) root: Arc<RootState>,
   pub(super) fiber: Fiber,
-  pub(super) is_root: bool,
+  pub(super) is_root_fiber: bool,
+  pub(super) is_root_admin: bool,
   pub(super) generation: u64,
   pub(super) scope: Scope,
   pub(super) scoped_instances: Option<Arc<ScopeStore>>,
@@ -65,6 +66,7 @@ pub(super) struct ContextInner {
 }
 impl ContextInner {
   fn push_isolate(&mut self, name: Cow<'static, str>, realm: Option<RealmId>) {
+    self.is_root_admin = false;
     self.isolate_id = NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed);
     self.isolate_named.insert(name, (realm.unwrap_or_default(), self.isolate_id));
   }
@@ -118,7 +120,7 @@ impl Context {
   pub(super) fn root_with_fiber(root: Arc<RootState>, fiber: Fiber) -> Self {
     let is_root = fiber.is_root();
     let (generation, scope, scoped_instances, isolate_id, isolate_named, intercepts, meta) = (1, Scope::default(), None, 0, SmallArcMap::Empty, SmallArcMap::Empty, SmallArcMap::Empty);
-    Self { inner: Arc::new(ContextInner { root, fiber, is_root, generation, scope, scoped_instances, isolate_id, isolate_named, intercepts, meta }) }
+    Self { inner: Arc::new(ContextInner { root, fiber, is_root_fiber: is_root, is_root_admin: is_root, generation, scope, scoped_instances, isolate_id, isolate_named, intercepts, meta }) }
   }
   #[inline]
   pub(super) fn map_inner(&self, f: impl FnOnce(&mut ContextInner)) -> Self {
@@ -135,7 +137,17 @@ impl Context {
     self.map_inner(|i| {
       i.fiber = fiber;
       i.generation = generation;
-      i.is_root = false;
+      i.is_root_fiber = false;
+      i.is_root_admin = false;
+    })
+  }
+  #[inline]
+  pub(super) fn scoped_exec_ctx(&self, caller: &Context) -> Context {
+    self.map_inner(|i| {
+      i.is_root_admin = false;
+      i.scope = caller.inner.scope.clone();
+      i.scoped_instances = caller.inner.scoped_instances.clone();
+      i.meta = caller.inner.meta.clone();
     })
   }
   #[inline(always)]
@@ -160,6 +172,7 @@ impl Context {
   }
   pub fn with_child_scope(&self) -> Context {
     self.map_inner(|i| {
+      i.is_root_admin = false;
       i.scope = i.scope.child();
       i.scoped_instances = Some(Arc::new(ScopeStore::new()));
     })
@@ -197,7 +210,14 @@ impl Context {
     self.inner.meta.get(key).and_then(|v| Arc::clone(v).downcast::<T>().ok())
   }
   pub fn isolate_named_batch<I: IntoIterator<Item = (N, Option<RealmId>)>, N: Into<String>>(&self, entries: I) -> Context {
-    self.batch_map(entries, |i, (n, r)| i.push_isolate(Cow::Owned(n.into()), r))
+    let mut it = entries.into_iter().peekable();
+    if it.peek().is_none() && !self.inner.is_root_admin {
+      return self.clone();
+    }
+    self.map_inner(|i| {
+      i.is_root_admin = false;
+      it.for_each(|(n, r)| i.push_isolate(Cow::Owned(n.into()), r));
+    })
   }
   pub fn intercept_named_batch<I: IntoIterator<Item = (N, AnyArc)>, N: Into<String>>(&self, entries: I) -> Context {
     self.batch_map(entries, |i, (n, v)| i.push_intercept(Cow::Owned(n.into()), v))

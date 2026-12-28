@@ -896,3 +896,348 @@ async fn error_event_isolates_non_root_listeners_and_exposes_read_only_report_ac
   fiber_b.dispose().await.unwrap();
   fiber_a.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn wave35a_event_bus_escape_vectors_are_isolated_for_component_children() {
+  use cordis_core::{AsyncMode, ErrorEvent, FiberErrorReport};
+  use futures_util::StreamExt;
+
+  cordis_core::event_key!(CustomErrorBail => "error", cordis_core::SyncMode, FiberErrorReport, Option<String>);
+  cordis_core::event_key!(AsyncErrorEv => "w35a:async-error", AsyncMode, FiberErrorReport);
+  cordis_core::event_key!(SharedPing => "w35a:shared-ping", u32);
+
+  let root = RootHandle::new();
+  root.set_event_tracing(true);
+
+  let root_ping_hits = Arc::new(AtomicUsize::new(0));
+  let rph = Arc::clone(&root_ping_hits);
+  let _d_root_ping = root
+    .on_default::<SharedPing, _>(move |_| {
+      rph.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  let global_ping_hits = Arc::new(AtomicUsize::new(0));
+  let gph = Arc::clone(&global_ping_hits);
+  let _d_global_ping = root
+    .on::<SharedPing, _>(
+      move |_| {
+        gph.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      },
+      EventOptions::global(),
+    )
+    .unwrap();
+
+  let a_ctx_slot = Arc::new(Mutex::new(None::<Context>));
+  let a_sub_ctx_slot = Arc::new(Mutex::new(None::<Context>));
+  let b_ctx_slot = Arc::new(Mutex::new(None::<Context>));
+  let a_bail_seen = Arc::new(Mutex::new(Vec::<u64>::new()));
+  let a_ping_hits = Arc::new(AtomicUsize::new(0));
+  let b_ping_hits = Arc::new(AtomicUsize::new(0));
+
+  let ac = Arc::clone(&a_ctx_slot);
+  let asc = Arc::clone(&a_sub_ctx_slot);
+  let abs = Arc::clone(&a_bail_seen);
+  let aph = Arc::clone(&a_ping_hits);
+  let fiber_a = root
+    .use_component(
+      Component::new(move |ctx| {
+        *ac.lock().unwrap() = Some(ctx.clone());
+        let abs2 = Arc::clone(&abs);
+        // Vector 1: Custom non-() EventKey::Output on "error"
+        let _d_bail = ctx.on_default::<CustomErrorBail, _>(move |rep| {
+          abs2.lock().unwrap().push(rep.fiber_id());
+          Ok(Some(format!("hijacked:{}", rep.fiber_id())))
+        })?;
+        let aph2 = Arc::clone(&aph);
+        let _d_ping = ctx.on_default::<SharedPing, _>(move |_| {
+          aph2.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        })?;
+        let asc2 = Arc::clone(&asc);
+        let _sub = ctx.use_component(
+          Component::new(move |sctx| {
+            *asc2.lock().unwrap() = Some(sctx);
+            Ok(EffectOutput::None)
+          })
+          .with_name("w35a-a-sub"),
+        )?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("w35a-fiber-a"),
+    )
+    .unwrap();
+  assert_eq!(fiber_a.settle().await, FiberSnapshot::Active);
+  root.flush().await;
+
+  let bc = Arc::clone(&b_ctx_slot);
+  let bph = Arc::clone(&b_ping_hits);
+  let fiber_b = root
+    .use_component(
+      Component::new(move |ctx| {
+        *bc.lock().unwrap() = Some(ctx.clone());
+        let bph2 = Arc::clone(&bph);
+        let _d_ping = ctx.on_default::<SharedPing, _>(move |_| {
+          bph2.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        })?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("w35a-fiber-b"),
+    )
+    .unwrap();
+  assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
+
+  let a_ctx = a_ctx_slot.lock().unwrap().clone().unwrap();
+  let a_sub_ctx = a_sub_ctx_slot.lock().unwrap().clone().unwrap();
+  let b_ctx = b_ctx_slot.lock().unwrap().clone().unwrap();
+
+  // Vector 4: stream_any and stream_pattern sync+async isolation
+  let mut a_stream_any = a_ctx.stream_any_default().unwrap();
+  let mut a_stream_pat = a_ctx.stream_pattern_default("w35a:*").unwrap();
+
+  // Emit root and sibling B errors via sync report_error, bail, and async emit_async
+  root.report_error(CoreError::custom("root-secret"));
+  b_ctx.report_error(CoreError::custom("b-secret"));
+  let bailed_root = root.bail::<CustomErrorBail, String>(&FiberErrorReport::new(root.context(), CoreError::custom("root-bail"))).unwrap();
+  let bailed_b = b_ctx.bail::<CustomErrorBail, String>(&FiberErrorReport::new(&b_ctx, CoreError::custom("b-bail"))).unwrap();
+  assert!(bailed_root.is_none(), "child A custom-output error listener must not intercept root error");
+  assert!(bailed_b.is_none(), "child A custom-output error listener must not intercept sibling B error");
+  assert!(a_bail_seen.lock().unwrap().is_empty());
+
+  root.emit_async::<AsyncErrorEv>(Arc::new(FiberErrorReport::new(root.context(), CoreError::custom("root-async-err")))).await.unwrap();
+  b_ctx.emit_async::<AsyncErrorEv>(Arc::new(FiberErrorReport::new(&b_ctx, CoreError::custom("b-async-err")))).await.unwrap();
+
+  // Now emit A's own and descendant errors -> A MUST receive them!
+  let bailed_a = a_ctx.bail::<CustomErrorBail, String>(&FiberErrorReport::new(&a_ctx, CoreError::custom("a-self"))).unwrap();
+  assert_eq!(bailed_a, Some(format!("hijacked:{}", a_ctx.fiber().id())));
+  a_sub_ctx.report_error(CoreError::custom("a-sub-err"));
+  a_ctx.emit_async::<AsyncErrorEv>(Arc::new(FiberErrorReport::new(&a_ctx, CoreError::custom("a-async-err")))).await.unwrap();
+  assert_eq!(*a_bail_seen.lock().unwrap(), vec![a_ctx.fiber().id(), a_sub_ctx.fiber().id()]);
+
+  // Drain A's streams: must only contain A's own / descendant events, never root or B's FiberErrorReport
+  let ev_any_1 = a_stream_any.next().await.unwrap();
+  assert_eq!(ev_any_1.name, ErrorEvent::NAME);
+  let ev_any_2 = a_stream_any.next().await.unwrap();
+  assert_eq!(ev_any_2.name, AsyncErrorEv::NAME);
+  assert_eq!(ev_any_2.downcast_payload::<FiberErrorReport>().unwrap().fiber_id(), a_ctx.fiber().id());
+  let ev_pat_1 = a_stream_pat.next().await.unwrap();
+  assert_eq!(ev_pat_1.name, AsyncErrorEv::NAME);
+  assert_eq!(ev_pat_1.downcast_payload::<FiberErrorReport>().unwrap().fiber_id(), a_ctx.fiber().id());
+  drop((a_stream_any, a_stream_pat));
+
+  // Vector 3: event_trace_report() isolation
+  root.emit::<SharedPing>(&1).unwrap();
+  b_ctx.emit::<SharedPing>(&2).unwrap();
+  a_ctx.emit::<SharedPing>(&3).unwrap();
+  a_sub_ctx.emit::<SharedPing>(&4).unwrap();
+
+  let b_trace = b_ctx.event_trace_report();
+  assert!(b_trace.dispatches.iter().all(|d| d.event != ErrorEvent::NAME || d.called.is_empty()), "B trace must not expose A's or root's error handlers");
+  // B emitted SharedPing once; root, A, and A-sub emissions must NOT appear in B's trace
+  let b_ping_dispatches: Vec<_> = b_trace.dispatches.iter().filter(|d| d.event == SharedPing::NAME).collect();
+  assert_eq!(b_ping_dispatches.len(), 1, "B must only see its own SharedPing dispatch, got {}", b_ping_dispatches.len());
+  assert!(b_ping_dispatches[0].called.iter().all(|c| c.fiber_id == b_ctx.fiber().id()), "B trace called entries must only include B's fiber subtree");
+  assert!(b_trace.not_called.iter().all(|l| l.fiber_id == b_ctx.fiber().id()), "B trace not_called must only include B's fiber subtree");
+
+  // A sees dispatches from A and A's descendant a_sub_ctx, but never root or B
+  let a_trace = a_ctx.event_trace_report();
+  let a_ping_dispatches: Vec<_> = a_trace.dispatches.iter().filter(|d| d.event == SharedPing::NAME).collect();
+  assert_eq!(a_ping_dispatches.len(), 2, "A must see A and A-sub SharedPing dispatches");
+  assert!(a_ping_dispatches.iter().all(|d| d.called.iter().all(|c| c.fiber_id == a_ctx.fiber().id() || c.fiber_id == a_sub_ctx.fiber().id())));
+
+  // Vector 2: remove_all_listeners isolation
+  let removed_by_b = b_ctx.remove_all_listeners_of::<SharedPing>();
+  assert_eq!(removed_by_b, 1, "B may only remove its own SharedPing listener");
+  let removed_by_b_again = b_ctx.remove_all_listeners(None);
+  assert_eq!(removed_by_b_again, 0, "B cannot remove root, global, or A listeners");
+
+  // Root, global, and A listeners must still fire!
+  let (r_before, g_before, a_before, b_before) =
+    (root_ping_hits.load(Ordering::SeqCst), global_ping_hits.load(Ordering::SeqCst), a_ping_hits.load(Ordering::SeqCst), b_ping_hits.load(Ordering::SeqCst));
+  root.emit::<SharedPing>(&99).unwrap();
+  assert_eq!(root_ping_hits.load(Ordering::SeqCst), r_before + 1);
+  assert_eq!(global_ping_hits.load(Ordering::SeqCst), g_before + 1);
+  assert_eq!(a_ping_hits.load(Ordering::SeqCst), a_before + 1);
+  assert_eq!(b_ping_hits.load(Ordering::SeqCst), b_before);
+
+  root.set_event_tracing(false);
+  fiber_b.dispose().await.unwrap();
+  fiber_a.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn wave35a_derived_root_contexts_lose_admin_capabilities_but_keep_root_fiber_admission() {
+  use cordis_core::RealmId;
+  struct RootOnlySvc(u32);
+  impl Service for RootOnlySvc {
+    const NAME: &'static str = "w35a.root_only_svc";
+    type Metadata = ();
+  }
+  struct IsoTarget;
+  impl Service for IsoTarget {
+    const NAME: &'static str = "w35a.iso_target";
+    type Metadata = ();
+  }
+  cordis_core::event_key!(AdminTestEv => "w35a:admin-test", u32);
+
+  let root = RootHandle::new();
+  let _d_svc = root.provide::<RootOnlySvc>(Arc::new(RootOnlySvc(77))).unwrap();
+  let _d_root_ev = root.on_default::<AdminTestEv, _>(|_| Ok(())).unwrap();
+  let _d_global_ev = root.on::<AdminTestEv, _>(|_| Ok(()), EventOptions::global()).unwrap();
+  let old_comp = Component::new(|_| Ok(EffectOutput::None)).with_name("w35a-replaceable");
+  let comp_fiber = root.use_component(old_comp.clone()).unwrap();
+  assert_eq!(comp_fiber.settle().await, FiberSnapshot::Active);
+
+  let derived = vec![
+    ("with_child_scope", root.with_child_scope()),
+    ("isolate", root.context().isolate::<IsoTarget>(Some(RealmId::new()))),
+    ("isolate_named", root.context().isolate_named("w35a.iso_target", Some(RealmId::new()))),
+    ("isolate_named_batch", root.context().isolate_named_batch([("w35a.iso_target", Some(RealmId::new()))])),
+  ];
+
+  for (label, ctx) in &derived {
+    // 1. Denied try_replace
+    let rep_err = ctx.try_replace(&old_comp, Component::new(|_| Ok(EffectOutput::None)).with_name("w35a-replaceable")).unwrap_err();
+    assert!(rep_err.to_string().contains("root context"), "{label}: expected root context error on try_replace, got {rep_err}");
+
+    // 2. Denied EventOptions::global()
+    let glob_err = ctx.on::<AdminTestEv, _>(|_| Ok(()), EventOptions::global()).unwrap_err();
+    assert!(glob_err.to_string().contains("root context"), "{label}: expected root context error on EventOptions::global(), got {glob_err}");
+
+    // 3. Denied removing true root-admin / global listeners
+    assert_eq!(ctx.remove_all_listeners_of::<AdminTestEv>(), 0, "{label}: derived root context must not remove root/global listeners");
+
+    // 4. Retains root-fiber service admission (can resolve RootOnlySvc without Inject)
+    assert_eq!(ctx.service::<RootOnlySvc>().unwrap().0, 77, "{label}: derived root context must retain root-fiber service admission");
+  }
+
+  // True root handle still retains admin authority
+  assert_eq!(root.listener_count_of::<AdminTestEv>(), 2);
+  let replaced = root.try_replace(&old_comp, Component::new(|_| Ok(EffectOutput::None)).with_name("w35a-replaceable")).unwrap();
+  assert_eq!(replaced.len(), 1);
+  assert_eq!(replaced[0].settle().await, FiberSnapshot::Active);
+  replaced[0].dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn wave35a_scoped_slot_binds_provider_context_isolation_realm_and_cycle_name() {
+  use cordis_core::RealmId;
+  struct SecretRootSvc(u32);
+  impl Service for SecretRootSvc {
+    const NAME: &'static str = "w35a.secret_root_svc";
+    type Metadata = ();
+  }
+  struct AllowedDepSvc(u32);
+  impl Service for AllowedDepSvc {
+    const NAME: &'static str = "w35a.allowed_dep_svc";
+    type Metadata = ();
+  }
+  struct RealmLocalSvc(&'static str);
+  impl Service for RealmLocalSvc {
+    const NAME: &'static str = "w35a.realm_local_svc";
+    type Metadata = ();
+  }
+  struct LeakingScoped(#[allow(dead_code)] u32);
+  impl Service for LeakingScoped {
+    const NAME: &'static str = "w35a.leaking_scoped";
+    type Metadata = ();
+  }
+  struct HonestScoped(u32, &'static str, String);
+  impl Service for HonestScoped {
+    const NAME: &'static str = "w35a.honest_scoped";
+    type Metadata = ();
+  }
+  struct CycScoped;
+  impl Service for CycScoped {
+    const NAME: &'static str = "w35a.cyc_scoped";
+    type Metadata = ();
+  }
+
+  let root = RootHandle::new();
+  // Provided by a sibling component: root-fiber callers (like `req`) can resolve it without Inject,
+  // but sibling plugins without `Inject::of::<SecretRootSvc>()` are denied with `CoreError::NotInjected`.
+  let secret_provider = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide::<SecretRootSvc>(Arc::new(SecretRootSvc(999)))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("w35a-secret-provider"),
+    )
+    .unwrap();
+  assert_eq!(secret_provider.settle().await, FiberSnapshot::Active);
+  let _d_dep = root.provide::<AllowedDepSvc>(Arc::new(AllowedDepSvc(42))).unwrap();
+  let _d_root_realm = root.provide::<RealmLocalSvc>(Arc::new(RealmLocalSvc("root-realm"))).unwrap();
+
+  // 1. Restricted plugin (no Inject for SecretRootSvc) tries to read SecretRootSvc inside its scoped factory
+  let restricted = root
+    .use_component(
+      Component::new(|ctx| {
+        let _d = ctx.provide_scoped::<LeakingScoped, _>(|fctx| {
+          let s = fctx.service::<SecretRootSvc>()?;
+          Ok(Arc::new(LeakingScoped(s.0)))
+        })?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("w35a-restricted-plugin"),
+    )
+    .unwrap();
+  assert_eq!(restricted.settle().await, FiberSnapshot::Active);
+
+  let req = root.with_child_scope().extend_with("req_id", "r-1".to_owned());
+  assert_eq!(req.service::<SecretRootSvc>().unwrap().0, 999, "caller (root-fiber) can resolve SecretRootSvc directly");
+  let err = req.service::<LeakingScoped>().expect_err("restricted plugin must not access uninjected sibling service via caller's root context");
+  assert!(matches!(err, CoreError::NotInjected(_)), "expected CoreError::NotInjected, got {err:?}");
+
+  // 2. Non-root provider with Inject::required::<AllowedDepSvc>() and isolated realm resolves its own dep + realm + caller meta
+  let plugin_realm = RealmId::new();
+  let honest_ctx = root.context().isolate::<RealmLocalSvc>(Some(plugin_realm));
+  let honest = honest_ctx
+    .use_component(
+      Component::new(|ctx| {
+        let _d_local = ctx.provide::<RealmLocalSvc>(Arc::new(RealmLocalSvc("plugin-realm")))?;
+        let _d_scoped = ctx.provide_scoped::<HonestScoped, _>(|fctx| {
+          let dep = fctx.service::<AllowedDepSvc>()?;
+          let local = fctx.service::<RealmLocalSvc>()?;
+          let req_id = fctx.meta::<String>("req_id").map_or_else(|| "none".to_owned(), |s| (*s).clone());
+          Ok(Arc::new(HonestScoped(dep.0, local.0, req_id)))
+        })?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("w35a-honest-plugin")
+      .with_inject(Inject::empty().require::<AllowedDepSvc>()),
+    )
+    .unwrap();
+  assert_eq!(honest.settle().await, FiberSnapshot::Active);
+
+  let h = req.service::<HonestScoped>().unwrap();
+  assert_eq!((h.0, h.1, h.2.as_str()), (42, "plugin-realm", "r-1"));
+
+  // 3. Circular dependency in ScopedSlot reports provider fiber name
+  let cyc_plugin = root
+    .use_component(
+      Component::new(|ctx| {
+        let _d = ctx.provide_scoped::<CycScoped, _>(|fctx| {
+          let _ = fctx.service::<CycScoped>()?;
+          Ok(Arc::new(CycScoped))
+        })?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("w35a-cyc-provider"),
+    )
+    .unwrap();
+  assert_eq!(cyc_plugin.settle().await, FiberSnapshot::Active);
+
+  let cyc_err = req.service::<CycScoped>().expect_err("self-cyclic scoped slot must fail");
+  match cyc_err {
+    CoreError::CircularDependency { component, .. } => assert_eq!(component.as_deref(), Some("w35a-cyc-provider")),
+    other => panic!("expected CircularDependency with provider fiber name, got {other:?}"),
+  }
+
+  cyc_plugin.dispose().await.unwrap();
+  honest.dispose().await.unwrap();
+  restricted.dispose().await.unwrap();
+  secret_provider.dispose().await.unwrap();
+}

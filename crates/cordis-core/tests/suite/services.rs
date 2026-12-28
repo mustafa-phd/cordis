@@ -2766,3 +2766,193 @@ fn scoped_service_concurrent_single_flight_and_cross_thread_cycle() -> Result<()
   );
   Ok(())
 }
+
+#[tokio::test]
+async fn wave35a_async_factory_providers_coalescing_cancellation_cycles_and_promotion() -> Result<(), CoreError> {
+  use tokio::sync::Notify;
+
+  struct AsyncLazySvc(usize);
+  impl Service for AsyncLazySvc {
+    const NAME: &'static str = "w35a.async_lazy";
+    type Metadata = ();
+  }
+  struct AsyncLazyAlias;
+  impl Service for AsyncLazyAlias {
+    const NAME: &'static str = "w35a.async_lazy_alias";
+    type Metadata = ();
+  }
+  struct AsyncTransientSvc(usize);
+  impl Service for AsyncTransientSvc {
+    const NAME: &'static str = "w35a.async_transient";
+    type Metadata = ();
+  }
+  struct AsyncScopedSvc(usize, String);
+  impl Service for AsyncScopedSvc {
+    const NAME: &'static str = "w35a.async_scoped";
+    type Metadata = ();
+  }
+  struct AsyncCycA;
+  impl Service for AsyncCycA {
+    const NAME: &'static str = "w35a.async_cyc_a";
+    type Metadata = ();
+  }
+  struct AsyncCycB;
+  impl Service for AsyncCycB {
+    const NAME: &'static str = "w35a.async_cyc_b";
+    type Metadata = ();
+  }
+  struct CancelSvc(usize);
+  impl Service for CancelSvc {
+    const NAME: &'static str = "w35a.cancel_svc";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+
+  // 1. AsyncLazy + Alias: sync lookup before materialization returns AsyncResolutionRequired,
+  //    concurrent tokio::join! coalesces single-flight, and after promotion sync lookup is O(1)!
+  let lazy_runs = Arc::new(AtomicUsize::new(0));
+  let lazy_gate = Arc::new(Notify::new());
+  let lazy_entered = Arc::new(Notify::new());
+  let lr = Arc::clone(&lazy_runs);
+  let lg = Arc::clone(&lazy_gate);
+  let le = Arc::clone(&lazy_entered);
+  let _d_lazy = root.provide_lazy_async::<AsyncLazySvc, _, _>(move |_| {
+    let lr = Arc::clone(&lr);
+    let lg = Arc::clone(&lg);
+    let le = Arc::clone(&le);
+    async move {
+      let n = lr.fetch_add(1, Ordering::SeqCst) + 1;
+      le.notify_one();
+      lg.notified().await;
+      Ok(Arc::new(AsyncLazySvc(n)))
+    }
+  })?;
+  let _d_alias = root.provide_named_alias("w35a.async_lazy_named_alias", AsyncLazySvc::NAME)?;
+  let _d_talias = root.provide_alias::<AsyncLazyAlias>(AsyncLazySvc::NAME)?;
+
+  // Sync lookups before materialization must return AsyncResolutionRequired (and Option getters return None)
+  assert!(matches!(root.service::<AsyncLazySvc>(), Err(CoreError::AsyncResolutionRequired(_))));
+  assert!(matches!(root.service_named::<AsyncLazySvc>("w35a.async_lazy_named_alias"), Err(CoreError::AsyncResolutionRequired(_))));
+  assert!(root.get_service::<AsyncLazySvc>().is_none());
+  assert_eq!(lazy_runs.load(Ordering::SeqCst), 0);
+
+  // Concurrent tokio::join! coalescing
+  let c1 = root.clone();
+  let c2 = root.clone();
+  let c3 = root.clone();
+  let lg_wake = Arc::clone(&lazy_gate);
+  let le_wait = Arc::clone(&lazy_entered);
+  let (r1, r2, r3, _) = tokio::join!(
+    async move { c1.service_async::<AsyncLazySvc>().await },
+    async move { c2.get_service_async::<AsyncLazySvc>().await },
+    async move { c3.service_named_async::<AsyncLazySvc>("w35a.async_lazy_named_alias").await },
+    async move {
+      le_wait.notified().await;
+      tokio::task::yield_now().await;
+      lg_wake.notify_waiters();
+    }
+  );
+  let (v1, v2, v3) = (r1?.into_inner(), r2.unwrap().into_inner(), r3?.into_inner());
+  assert_eq!(lazy_runs.load(Ordering::SeqCst), 1, "AsyncLazy factory must run exactly once under concurrent join!");
+  assert!(Arc::ptr_eq(&v1, &v2) && Arc::ptr_eq(&v1, &v3) && v1.0 == 1);
+
+  // After promotion, sync lookup succeeds O(1) directly and via alias!
+  assert!(Arc::ptr_eq(&root.service::<AsyncLazySvc>()?.into_inner(), &v1));
+  assert!(Arc::ptr_eq(&root.get_named::<AsyncLazySvc>("w35a.async_lazy_named_alias").unwrap().into_inner(), &v1));
+
+  // Named AsyncLazy
+  let _d_nlazy = root.provide_named_lazy_async("w35a.named_lazy", |_| async { Ok(Arc::new("hello-async".to_owned())) })?;
+  assert!(matches!(root.service_named::<String>("w35a.named_lazy"), Err(CoreError::AsyncResolutionRequired(_))));
+  assert_eq!(*root.get_named_async::<String>("w35a.named_lazy").await.unwrap(), "hello-async");
+  assert_eq!(*root.get_named::<String>("w35a.named_lazy").unwrap(), "hello-async");
+
+  // 2. AsyncTransient + Named AsyncTransient: distinct instances per call
+  let tr_runs = Arc::new(AtomicUsize::new(0));
+  let tr = Arc::clone(&tr_runs);
+  let _d_tr = root.provide_transient_async::<AsyncTransientSvc, _, _>(move |_| {
+    let tr = Arc::clone(&tr);
+    async move {
+      tokio::task::yield_now().await;
+      Ok(Arc::new(AsyncTransientSvc(tr.fetch_add(1, Ordering::SeqCst) + 1)))
+    }
+  })?;
+  let _d_ntr = root.provide_named_transient_async("w35a.named_tr", |_| async { Ok(Arc::new(7u32)) })?;
+  assert!(matches!(root.service::<AsyncTransientSvc>(), Err(CoreError::AsyncResolutionRequired(_))));
+  let t1 = root.service_async::<AsyncTransientSvc>().await?.into_inner();
+  let t2 = root.service_async::<AsyncTransientSvc>().await?.into_inner();
+  assert!(!Arc::ptr_eq(&t1, &t2) && (t1.0, t2.0) == (1, 2));
+  assert_eq!(*root.service_named_async::<u32>("w35a.named_tr").await?, 7);
+
+  // 3. AsyncScoped + Named AsyncScoped: single-flight within scope, isolated across sibling scopes, carries caller meta
+  let sc_runs = Arc::new(AtomicUsize::new(0));
+  let sr = Arc::clone(&sc_runs);
+  let _d_sc = root.provide_scoped_async::<AsyncScopedSvc, _, _>(move |ctx| {
+    let sr = Arc::clone(&sr);
+    async move {
+      tokio::task::yield_now().await;
+      let tag = ctx.meta::<String>("req").map_or_else(|| "none".to_owned(), |s| (*s).clone());
+      Ok(Arc::new(AsyncScopedSvc(sr.fetch_add(1, Ordering::SeqCst) + 1, tag)))
+    }
+  })?;
+  let _d_nsc = root.provide_named_scoped_async("w35a.named_sc", |ctx| async move {
+    let tag = ctx.meta::<String>("req").map_or_else(|| "none".to_owned(), |s| (*s).clone());
+    Ok(Arc::new(tag))
+  })?;
+
+  let req_a = root.with_child_scope().extend_with("req", "A".to_owned());
+  let req_b = root.with_child_scope().extend_with("req", "B".to_owned());
+  assert!(matches!(req_a.service::<AsyncScopedSvc>(), Err(CoreError::AsyncResolutionRequired(_))));
+
+  let (sa1, sa2, sb) = tokio::join!(req_a.service_async::<AsyncScopedSvc>(), req_a.service_async::<AsyncScopedSvc>(), req_b.service_async::<AsyncScopedSvc>());
+  let (sa1, sa2, sb) = (sa1?.into_inner(), sa2?.into_inner(), sb?.into_inner());
+  assert!(Arc::ptr_eq(&sa1, &sa2));
+  assert!(!Arc::ptr_eq(&sa1, &sb));
+  assert_ne!(sa1.0, sb.0);
+  assert_eq!((sa1.1.as_str(), sb.1.as_str()), ("A", "B"));
+  assert_eq!(sc_runs.load(Ordering::SeqCst), 2);
+  assert_eq!(*req_a.service_named_async::<String>("w35a.named_sc").await?, "A");
+
+  // 4. Cancellation safety on dropped future: first caller starts factory and is dropped mid-await;
+  //    second caller must not hang and must cleanly run the factory to completion!
+  let cancel_runs = Arc::new(AtomicUsize::new(0));
+  let cancel_entered = Arc::new(Notify::new());
+  let cr = Arc::clone(&cancel_runs);
+  let ce = Arc::clone(&cancel_entered);
+  let _d_cancel = root.provide_lazy_async::<CancelSvc, _, _>(move |_| {
+    let cr = Arc::clone(&cr);
+    let ce = Arc::clone(&ce);
+    async move {
+      let attempt = cr.fetch_add(1, Ordering::SeqCst) + 1;
+      if attempt == 1 {
+        ce.notify_one();
+        std::future::pending::<()>().await;
+      }
+      Ok(Arc::new(CancelSvc(attempt)))
+    }
+  })?;
+  let fut_cancel = root.service_async::<CancelSvc>();
+  tokio::select! {
+    _ = fut_cancel => panic!("attempt 1 should stay pending"),
+    _ = cancel_entered.notified() => {}
+  }
+  // fut_cancel was dropped here; DropGuard must release the in-flight slot cleanly!
+  let recovered = root.service_async::<CancelSvc>().await?.into_inner();
+  assert_eq!(recovered.0, 2);
+
+  // 5. Cross-await CircularDependency detection
+  let _d_ca = root.provide_lazy_async::<AsyncCycA, _, _>(|ctx| async move {
+    tokio::task::yield_now().await;
+    let _ = ctx.service_async::<AsyncCycB>().await?;
+    Ok(Arc::new(AsyncCycA))
+  })?;
+  let _d_cb = root.provide_lazy_async::<AsyncCycB, _, _>(|ctx| async move {
+    tokio::task::yield_now().await;
+    let _ = ctx.service_async::<AsyncCycA>().await?;
+    Ok(Arc::new(AsyncCycB))
+  })?;
+  let cyc_err = root.service_async::<AsyncCycA>().await.expect_err("cyclic async providers must return CircularDependency");
+  assert!(matches!(cyc_err, CoreError::CircularDependency { .. }), "expected CircularDependency, got {cyc_err:?}");
+
+  Ok(())
+}

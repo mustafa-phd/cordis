@@ -410,9 +410,30 @@ pub enum FiberState {
   Updating = 6,
 }
 impl FiberState {
-  #[inline]
+  const STATE_MASK: u8 = 0x0f;
+  const DISPOSED_BIT: u8 = 0x10;
+  const BUSY_BIT: u8 = 0x20;
+  const READY_MASK: u8 = 0x0b;
+  #[inline(always)]
   fn encode(self, disposed: bool, busy: bool) -> u8 {
     (self as u8) | (u8::from(disposed) << 4) | (u8::from(busy) << 5)
+  }
+  #[inline(always)]
+  fn decode(bits: u8) -> Self {
+    const STATES: [FiberState; 7] = [FiberState::Pending, FiberState::Loading, FiberState::Active, FiberState::Failed, FiberState::Disposed, FiberState::Unloading, FiberState::Updating];
+    STATES.get((bits & Self::STATE_MASK) as usize).copied().unwrap_or(FiberState::Pending)
+  }
+  #[inline(always)]
+  fn is_ready_bits(bits: u8) -> bool {
+    (bits & Self::READY_MASK) == Self::Active as u8
+  }
+  #[inline(always)]
+  fn is_disposed_bits(bits: u8) -> bool {
+    (bits & Self::DISPOSED_BIT) != 0
+  }
+  #[inline(always)]
+  fn is_running_bits(bits: u8) -> bool {
+    !Self::is_disposed_bits(bits) && matches!(bits & Self::STATE_MASK, 1 | 2 | 6)
   }
 }
 
@@ -555,10 +576,14 @@ impl Fiber {
     self.inner.is_root
   }
   pub fn is_ready(&self) -> bool {
-    (self.inner.state_bits.load(Ordering::Acquire) & 0x0b) == 2
+    FiberState::is_ready_bits(self.inner.state_bits.load(Ordering::Acquire))
   }
   pub fn is_disposed(&self) -> bool {
-    (self.inner.state_bits.load(Ordering::Acquire) & 0x10) != 0
+    FiberState::is_disposed_bits(self.inner.state_bits.load(Ordering::Acquire))
+  }
+  #[inline(always)]
+  pub(super) fn ancestor_ids(&self) -> &IdPath {
+    &self.inner.ancestor_ids
   }
   pub fn name(&self) -> String {
     self.name_arc().to_string()
@@ -582,7 +607,7 @@ impl Fiber {
     self.effect_in_context(&self.ctx(), setup, label)
   }
   pub(super) fn effect_in_context<F: FnOnce() -> Result<EffectOutput, CoreError>>(&self, ctx: &Context, setup: F, label: Option<&str>) -> Result<Disposable, CoreError> {
-    self.effect_with_entry(ctx, || Ok(EffectEntry::from_output(catch_sync(label.unwrap_or("effect"), setup)?, label.map(|l| EffectLabel::Owned(l.to_owned())), Some(Arc::downgrade(&self.inner)))))
+    self.effect_with_entry(ctx, || Ok(EffectEntry::from_output(catch_sync(label.unwrap_or("effect"), setup)?, label.map(|l| EffectLabel::Shared(Arc::from(l))), Some(Arc::downgrade(&self.inner)))))
   }
   #[inline]
   pub(super) fn attach_event_hook(&self, ctx: &Context, bus: Arc<EventBus>, entry: Arc<HookEntry>, label: EffectLabel) -> Result<Disposable, CoreError> {
@@ -629,21 +654,18 @@ impl Fiber {
     timeout_err_for(Some(self), phase, d)
   }
   pub fn state(&self) -> FiberState {
-    const STATES: [FiberState; 7] = [FiberState::Pending, FiberState::Loading, FiberState::Active, FiberState::Failed, FiberState::Disposed, FiberState::Unloading, FiberState::Updating];
-    STATES.get((self.inner.state_bits.load(Ordering::Acquire) & 0x0f) as usize).copied().unwrap_or(FiberState::Pending)
+    FiberState::decode(self.inner.state_bits.load(Ordering::Acquire))
   }
   pub fn ctx(&self) -> Context {
     let d = read(&self.inner.data);
     d.ctx.clone().unwrap_or_else(|| self.make_ctx(d.generation))
   }
   pub(super) fn is_ancestor_of(&self, other: &Fiber) -> bool {
-    let (a, b) = (self.inner.ancestor_ids.as_slice(), other.inner.ancestor_ids.as_slice());
-    Arc::ptr_eq(&self.inner.root, &other.inner.root) && a.len() <= b.len() && b[a.len() - 1] == self.inner.id
+    Arc::ptr_eq(&self.inner.root, &other.inner.root) && self.inner.ancestor_ids.is_ancestor_of(&other.inner.ancestor_ids)
   }
   pub(super) fn is_active_or_unloading(&self) -> bool {
     let b = self.inner.state_bits.load(Ordering::Acquire);
-    let st = b & 0x0f;
-    ((b & 0x10) == 0 && (st == 1 || st == 2 || st == 6)) || st == 5
+    FiberState::is_running_bits(b) || (b & FiberState::STATE_MASK) == FiberState::Unloading as u8
   }
   fn complete_disposed(&self, clear_driver: bool) {
     let c = self.extract_disposed_locked(&mut write(&self.inner.data), clear_driver);
@@ -760,9 +782,9 @@ impl Fiber {
   #[inline]
   pub(super) fn assert_running_generation(&self, g: u64) -> Result<(), CoreError> {
     let b = self.inner.state_bits.load(Ordering::Acquire);
-    if (b & 0x10) != 0 {
+    if FiberState::is_disposed_bits(b) {
       Err(CoreError::Disposed)
-    } else if !matches!(b & 0x0f, 1 | 2 | 6) {
+    } else if !FiberState::is_running_bits(b) {
       Err(CoreError::NotRunning)
     } else if !self.inner.is_root && self.inner.generation.load(Ordering::Acquire) != g {
       Err(CoreError::StaleContext { expected: self.inner.generation.load(Ordering::Acquire), actual: g })
@@ -1087,7 +1109,7 @@ impl Fiber {
   }
   fn take_inline_driver(&self) -> Option<BoxFuture<'_, ()>> {
     let bits = self.inner.state_bits.load(Ordering::Acquire);
-    if (bits & 0x20) == 0 && (self.inner.is_root || (bits & 0x10) == 0 || (bits & 0x0f) == FiberState::Disposed as u8) {
+    if (bits & FiberState::BUSY_BIT) == 0 && (self.inner.is_root || !FiberState::is_disposed_bits(bits) || (bits & FiberState::STATE_MASK) == FiberState::Disposed as u8) {
       return None;
     }
     let ok = {
@@ -1138,11 +1160,10 @@ impl Fiber {
     let run_gen = run_ctx.generation();
     let res = match &rt.executor {
       ComponentExecutor::Sync(f) => {
-        let (f, _g) = (Arc::clone(f), push_active_apply(self));
-        catch_sync("component apply", move || f(run_ctx, config))
+        let _g = push_active_apply(self);
+        catch_sync("component apply", || f(run_ctx, config))
       }
       ComponentExecutor::Async(exec) => {
-        let exec = Arc::clone(exec);
         scope_active_apply(self, run_before(self.deadline(true), catch_async_res("component apply", || exec(run_ctx.clone(), config)))).await.unwrap_or_else(|d| Err(self.timeout_err("apply", d)))
       }
     };
@@ -1471,7 +1492,7 @@ impl Fiber {
     };
     deps.into_values().for_each(|dep| dep.remove_dependent(self.id()));
     if !provisions.is_empty() {
-      let wake_now = (self.inner.state_bits.load(Ordering::Acquire) & 0x10) != 0 || {
+      let wake_now = FiberState::is_disposed_bits(self.inner.state_bits.load(Ordering::Acquire)) || {
         let mut d = write(&self.inner.data);
         d.disposed || (provisions.values().map(|b| (Arc::clone(&b.name), b.realm)).for_each(|k| _ = (!d.withheld_contender_keys.contains(&k)).then(|| d.withheld_contender_keys.push(k))), false).1
       };
@@ -1599,7 +1620,7 @@ impl Fiber {
     let opt_resolved: Vec<_> = inject.names_by(false).map(|dep| (dep.to_owned(), resolve(dep))).collect();
     let opt_ids: Vec<_> = opt_resolved.iter().map(|(n, o)| (n.clone(), o.as_ref().map(|(_, _, c)| c.ids()))).collect();
     if !is_live {
-      if (self.inner.state_bits.load(Ordering::Acquire) & 0x10) != 0 {
+      if FiberState::is_disposed_bits(self.inner.state_bits.load(Ordering::Acquire)) {
         return;
       }
       res.extend(opt_resolved.into_iter().filter_map(|(_, o)| o));

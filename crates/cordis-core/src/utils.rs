@@ -259,6 +259,7 @@ pub enum CoreError {
   Aborted,
   Panic(String),
   Custom(String),
+  AsyncResolutionRequired(String),
 }
 impl CoreError {
   pub fn aborted() -> Self {
@@ -313,6 +314,7 @@ impl fmt::Display for CoreError {
       Self::Aggregate(e) => e.fmt(f),
       Self::Aborted => f.write_str("operation aborted"),
       Self::Panic(m) | Self::Custom(m) => f.write_str(m),
+      Self::AsyncResolutionRequired(s) => write!(f, "service \"{s}\" requires async resolution: call service_async().await instead of service()"),
     }
   }
 }
@@ -408,6 +410,9 @@ pub(super) enum PollStep<T> {
   Pending(BoxFuture<'static, T>),
 }
 
+async fn catch_future_panic<T>(ctx: &str, fut: impl Future<Output = Result<T, CoreError>>) -> Result<T, CoreError> {
+  AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, ctx)))
+}
 #[inline]
 pub(super) fn poll_async_map<O: Send + 'static, R: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static>(
   name: &'static str, cx: &mut std::task::Context<'_>, f: impl FnOnce() -> Fut, map: impl FnOnce(O) -> R + Send + 'static,
@@ -416,7 +421,7 @@ pub(super) fn poll_async_map<O: Send + 'static, R: Send + 'static, Fut: Future<O
     let mut fut = Box::pin(f());
     match fut.as_mut().poll(cx) {
       std::task::Poll::Ready(res) => PollStep::Ready(res.map(map)),
-      std::task::Poll::Pending => PollStep::Pending(Box::pin(async move { AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, name))).map(map) })),
+      std::task::Poll::Pending => PollStep::Pending(Box::pin(async move { catch_future_panic(name, fut).await.map(map) })),
     }
   }))
   .unwrap_or_else(|p| PollStep::Ready(Err(CoreError::from_panic(p, name))))
@@ -448,12 +453,12 @@ pub(super) fn catch_async_call<O: Send + 'static, Fut: Future<Output = Result<O,
   name: &'static str, f: impl FnOnce() -> Fut,
 ) -> BoxFuture<'static, Result<O, CoreError>> {
   match catch_sync(name, || Ok(f())) {
-    Ok(fut) => Box::pin(async move { AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, name))) }),
+    Ok(fut) => Box::pin(catch_future_panic(name, fut)),
     Err(e) => Box::pin(ready(Err(e))),
   }
 }
 pub(super) async fn catch_async_res<T, Fut: Future<Output = Result<T, CoreError>>>(ctx: &str, f: impl FnOnce() -> Fut) -> Result<T, CoreError> {
-  AssertUnwindSafe(catch_sync(ctx, || Ok(f()))?).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, ctx)))
+  catch_future_panic(ctx, catch_sync(ctx, || Ok(f()))?).await
 }
 pub(super) fn start_deadline(d: Option<Duration>) -> Deadline {
   d.filter(|d| !d.is_zero()).and_then(|d| tokio::runtime::Handle::try_current().ok().map(|_| (d, tokio::time::Instant::now() + d)))
@@ -566,7 +571,6 @@ pub(super) const fn hash_str_const(s: &str) -> u64 {
 pub(super) enum EffectLabel {
   Borrowed(&'static str),
   Shared(Arc<str>),
-  Owned(String),
 }
 impl EffectLabel {
   #[inline(always)]
@@ -574,7 +578,6 @@ impl EffectLabel {
     match self {
       Self::Borrowed(s) => s,
       Self::Shared(s) => s,
-      Self::Owned(s) => s,
     }
   }
 }
@@ -628,6 +631,11 @@ impl IdPath {
   #[inline]
   pub(super) fn push(&self, id: u64) -> Self {
     Self(self.0.iter().copied().chain([id]).collect())
+  }
+  #[inline(always)]
+  pub(super) fn is_ancestor_of(&self, other: &Self) -> bool {
+    let (a, b) = (self.as_slice(), other.as_slice());
+    !a.is_empty() && a.len() <= b.len() && b[a.len() - 1] == a[a.len() - 1]
   }
 }
 

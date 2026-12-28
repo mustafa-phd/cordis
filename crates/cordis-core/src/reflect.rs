@@ -174,7 +174,7 @@ pub(super) fn declared_provisions(ctx: &Context, provide: &[String]) -> Vec<(Str
 
 #[inline]
 pub(super) fn resolve_admission(ctx: &Context, name: &str, realm: RealmId, iso_ver: u64) -> AdmResolution {
-  if ctx.inner.is_root {
+  if ctx.inner.is_root_fiber {
     return AdmResolution::None(false);
   }
   let (fiber, prefix, mut cur) = (ctx.fiber(), name.split_once('.').map(|(p, _)| p), Some(ctx));
