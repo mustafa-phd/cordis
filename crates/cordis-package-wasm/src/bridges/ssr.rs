@@ -79,6 +79,7 @@ fn render_validated_slot_nodes(nodes: Vec<SsrHtmlNode>, max_bytes: usize) -> Opt
 enum SlotRawBody {
   Text(String),
   Nodes(Vec<SsrHtmlNode>),
+  Error(String),
 }
 fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
   if s.len() <= max_bytes { s } else { &s[..s.floor_char_boundary(max_bytes)] }
@@ -102,12 +103,14 @@ fn escape_text_bounded(raw: &str, max_bytes: usize) -> String {
 enum StoredSlotSource {
   Text(Arc<str>),
   Event(Arc<str>),
+  FragmentEvent(Arc<str>),
 }
 impl From<SlotProviderSource> for StoredSlotSource {
   fn from(src: SlotProviderSource) -> Self {
     match src {
       SlotProviderSource::Text(s) => Self::Text(Arc::from(s)),
       SlotProviderSource::Event(s) => Self::Event(Arc::from(s)),
+      SlotProviderSource::FragmentEvent(s) => Self::FragmentEvent(Arc::from(s)),
     }
   }
 }
@@ -166,6 +169,10 @@ struct SsrState {
   head_hook_count: AtomicUsize,
   slot_provider_count: AtomicUsize,
   template_helper_count: AtomicUsize,
+  #[cfg(feature = "bridge-template")]
+  active_render_count: AtomicUsize,
+  #[cfg(feature = "bridge-template")]
+  active_render_stacks: Mutex<Vec<(u64, crate::runtime::ActivePluginStack)>>,
 }
 impl super::table::BridgeLock for SsrState {
   type State = SsrInner;
@@ -279,6 +286,7 @@ impl SsrInner {
     if self.template_helpers_by_name.get(&entry.value.helper_name) == Some(&id) {
       self.template_helpers_by_name.remove(&entry.value.helper_name);
     }
+    let _ = entry.value.template_service.unregister_host_fn(&entry.value.helper_name);
     state.template_helper_count.store(self.template_helpers.len(), Ordering::Release);
     Some(entry)
   }
@@ -302,6 +310,10 @@ impl SsrBridge {
         head_hook_count: AtomicUsize::new(0),
         slot_provider_count: AtomicUsize::new(0),
         template_helper_count: AtomicUsize::new(0),
+        #[cfg(feature = "bridge-template")]
+        active_render_count: AtomicUsize::new(0),
+        #[cfg(feature = "bridge-template")]
+        active_render_stacks: Mutex::new(Vec::new()),
       }),
     }
   }
@@ -402,6 +414,24 @@ impl SsrBridge {
       .await;
     out
   }
+  fn decode_fragment_body(bytes: &[u8], max_slot_bytes: usize) -> Option<(SlotRawBody, usize)> {
+    match crate::decode_postcard::<SsrFragmentBody>(bytes) {
+      Ok(SsrFragmentBody::Text(mut text)) => {
+        if text.len() > max_slot_bytes {
+          text.truncate(text.floor_char_boundary(max_slot_bytes));
+        }
+        Some((SlotRawBody::Text(text), max_slot_bytes))
+      }
+      Ok(SsrFragmentBody::Nodes(nodes)) => validate_slot_nodes(&nodes, MAX_SLOT_HTML_DEPTH, MAX_SLOT_HTML_NODES).ok().map(|()| (SlotRawBody::Nodes(nodes), max_slot_bytes)),
+      Ok(SsrFragmentBody::Error(mut err)) => {
+        if err.len() > max_slot_bytes {
+          err.truncate(err.floor_char_boundary(max_slot_bytes));
+        }
+        Some((SlotRawBody::Error(err), max_slot_bytes))
+      }
+      Err(_) => None,
+    }
+  }
   async fn render_slot_raw(&self, slot_name: &str, props: &[u8]) -> Option<(SlotRawBody, usize)> {
     if in_ssr_render() {
       return None;
@@ -419,27 +449,25 @@ impl SsrBridge {
           let Ok(bytes) = IN_SSR_RENDER.scope(true, handle.call_service_bytes(SERVICE_SSR, event_name, &req_payload)).await else {
             continue;
           };
-          match crate::decode_postcard::<SsrFragmentBody>(&bytes) {
-            Ok(SsrFragmentBody::Text(mut text)) => {
-              if text.len() > max_slot_bytes {
-                text.truncate(text.floor_char_boundary(max_slot_bytes));
-              }
-              return Some((SlotRawBody::Text(text), max_slot_bytes));
+          if let Ok(mut text) = crate::decode_postcard::<String>(&bytes) {
+            if text.len() > max_slot_bytes {
+              text.truncate(text.floor_char_boundary(max_slot_bytes));
             }
-            Ok(SsrFragmentBody::Nodes(nodes)) => {
-              if validate_slot_nodes(&nodes, MAX_SLOT_HTML_DEPTH, MAX_SLOT_HTML_NODES).is_ok() {
-                return Some((SlotRawBody::Nodes(nodes), max_slot_bytes));
-              }
-            }
-            Ok(SsrFragmentBody::Error(_)) => {}
-            Err(_) => {
-              if let Ok(mut text) = crate::decode_postcard::<String>(&bytes) {
-                if text.len() > max_slot_bytes {
-                  text.truncate(text.floor_char_boundary(max_slot_bytes));
-                }
-                return Some((SlotRawBody::Text(text), max_slot_bytes));
-              }
-            }
+            return Some((SlotRawBody::Text(text), max_slot_bytes));
+          }
+          if let Some(decoded) = Self::decode_fragment_body(&bytes, max_slot_bytes) {
+            return Some(decoded);
+          }
+        }
+        StoredSlotSource::FragmentEvent(event_name) => {
+          let Some(handle) = slot.as_ref().and_then(|s| s.get()) else {
+            continue;
+          };
+          let Ok(bytes) = IN_SSR_RENDER.scope(true, handle.call_service_bytes(SERVICE_SSR, event_name, &req_payload)).await else {
+            continue;
+          };
+          if let Some(decoded) = Self::decode_fragment_body(&bytes, max_slot_bytes) {
+            return Some(decoded);
           }
         }
       }
@@ -450,6 +478,7 @@ impl SsrBridge {
     match self.render_slot_raw(slot_name, props).await? {
       (SlotRawBody::Text(text), max_bytes) => Some(escape_text_bounded(&text, max_bytes)),
       (SlotRawBody::Nodes(nodes), max_bytes) => render_validated_slot_nodes(nodes, max_bytes),
+      (SlotRawBody::Error(_), _) => None,
     }
   }
 }
@@ -493,12 +522,40 @@ fn validate_helper_name(name: &str, kind: &str) -> Result<(), String> {
   if valid { Ok(()) } else { Err(format!("invalid template helper {kind} `{name}`")) }
 }
 #[cfg(feature = "bridge-template")]
+fn scope_helper_name(namespace: &str, helper_name: &str) -> Result<String, String> {
+  let ns_ident: String = namespace.bytes().map(|b| if b.is_ascii_alphanumeric() { b as char } else { '_' }).collect();
+  let ns_ident = ns_ident.trim_matches('_');
+  if ns_ident.is_empty() {
+    return Err("TEMPLATE_NOT_FOUND".to_owned());
+  }
+  let prefix = format!("{ns_ident}__");
+  let scoped = if helper_name.starts_with(&prefix) { helper_name.to_owned() } else { format!("{prefix}{helper_name}") };
+  if scoped.len() > MAX_HELPER_NAME_LEN {
+    return Err(format!("scoped template helper name `{scoped}` exceeds maximum length ({MAX_HELPER_NAME_LEN})"));
+  }
+  Ok(scoped)
+}
+#[cfg(feature = "bridge-template")]
+fn require_template_helper_access(caller: &crate::WasmRpcCallerContext) -> Result<(cordis_core::Scoped<cordis_template::TemplateService>, Option<String>), String> {
+  caller.check_inject_capability(cordis_template::TEMPLATE_SERVICE_NAME)?;
+  let svc = caller.ctx().and_then(|c| c.get_service::<cordis_template::TemplateService>()).ok_or_else(|| "template service is not registered".to_owned())?;
+  if caller.is_host() {
+    return Ok((svc, None));
+  }
+  let ns = svc.resolve_intercept().namespace.filter(|n| !n.is_empty()).ok_or_else(|| "TEMPLATE_NOT_FOUND".to_owned())?;
+  Ok((svc, Some(ns)))
+}
+#[cfg(feature = "bridge-template")]
 fn register_template_helper_entry(bridge: &SsrBridge, caller: &crate::WasmRpcCallerContext, max_bytes: usize, req: RegisterTemplateHelperRequest) -> Result<Vec<u8>, String> {
   validate_helper_name(&req.helper_name, "name")?;
   validate_helper_name(&req.event_name, "event")?;
-  let svc = caller.ctx().and_then(|c| c.get_service::<cordis_template::TemplateService>()).ok_or_else(|| "template service is not registered".to_owned())?;
+  let (svc, namespace) = require_template_helper_access(caller)?;
   let handle_slot = caller.plugin_handle().cloned().ok_or_else(|| "template helper requires a WASM plugin handle".to_owned())?;
-  let (helper_name, event_name) = (Arc::<str>::from(req.helper_name), Arc::<str>::from(req.event_name));
+  let registered_name = match namespace {
+    Some(ns) => scope_helper_name(&ns, &req.helper_name)?,
+    None => req.helper_name,
+  };
+  let (helper_name, event_name) = (Arc::<str>::from(registered_name), Arc::<str>::from(req.event_name));
   let (id, encoded) = {
     let mut g = lock(&bridge.state.inner);
     if caller.is_reapply()
@@ -514,15 +571,41 @@ fn register_template_helper_entry(bridge: &SsrBridge, caller: &crate::WasmRpcCal
     }
     let id = bridge.state.next_id.fetch_add(1, Ordering::Relaxed);
     let encoded = encode_rpc_bounded(&RegisterTemplateHelperResponse { helper_id: id }, max_bytes)?;
-    let (rt_handle, ev_call, payload_limit) = (tokio::runtime::Handle::current(), Arc::clone(&event_name), max_bytes.min(cordis_integrity::codec::DEFAULT_MAX_POSTCARD_BYTES));
+    let (rt_handle, ev_call, payload_limit, bridge_state) =
+      (tokio::runtime::Handle::current(), Arc::clone(&event_name), max_bytes.min(cordis_integrity::codec::DEFAULT_MAX_POSTCARD_BYTES), Arc::clone(&bridge.state));
     svc.try_register_postcard_host_fn(helper_name.as_ref(), payload_limit, move |req_bytes| {
+      if req_bytes.len() > payload_limit {
+        return Err(format!("template helper request payload ({} bytes) exceeds maximum allowed ({payload_limit} bytes)", req_bytes.len()));
+      }
       let _guard = HelperReentryGuard::enter()?;
       let handle = handle_slot.get().ok_or_else(|| "template helper plugin is no longer loaded".to_owned())?;
       let ev = Arc::clone(&ev_call);
-      rt_handle
-        .block_on(tokio::time::timeout(HELPER_CALL_TIMEOUT, IN_SSR_RENDER.scope(true, handle.call_service_bytes(SERVICE_SSR, &ev, req_bytes))))
-        .map_err(|_| "template helper call timed out".to_owned())?
-        .map_err(|e| e.to_string())
+      let inherited_stack = crate::runtime::current_active_plugin_stack().or_else(|| {
+        let stacks = lock(&bridge_state.active_render_stacks);
+        stacks.iter().rev().find(|(_, s)| s.count(handle.fiber_id()) > 0).or_else(|| stacks.last()).map(|(_, s)| s.clone())
+      });
+      let run_async = || {
+        rt_handle.block_on(tokio::time::timeout(
+          HELPER_CALL_TIMEOUT,
+          crate::runtime::with_inherited_plugin_stack(inherited_stack, IN_SSR_RENDER.scope(true, handle.call_service_bytes(SERVICE_SSR, &ev, req_bytes))),
+        ))
+      };
+      let outcome = match tokio::runtime::Handle::try_current() {
+        Ok(cur) if cur.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(run_async),
+        Ok(_) => {
+          if bridge_state.active_render_count.load(Ordering::Acquire) > 0 {
+            run_async()
+          } else {
+            return Err("template helper cannot block on a current-thread Tokio runtime".to_owned());
+          }
+        }
+        Err(_) => run_async(),
+      };
+      let resp = outcome.map_err(|_| "template helper call timed out".to_owned())?.map_err(|e| e.to_string())?;
+      if resp.len() > payload_limit {
+        return Err(format!("template helper response payload ({} bytes) exceeds maximum allowed ({payload_limit} bytes)", resp.len()));
+      }
+      Ok(resp)
     })?;
     let entry = TemplateHelperEntry { helper_name: Arc::clone(&helper_name), event_name, template_service: svc };
     g.insert_template_helper(&bridge.state, id, caller.owner_id(), entry);
@@ -533,9 +616,7 @@ fn register_template_helper_entry(bridge: &SsrBridge, caller: &crate::WasmRpcCal
     super::BridgeCleanupTarget { ctx: caller.ctx(), state: &bridge.state, id, label: "ssr:template-helper", kind: "template helper" },
     |g| &mut g.template_helpers,
     move |g, id| SsrInner::remove_template_helper(g, &cleanup_state, id),
-    |entry| {
-      let _ = entry.template_service.unregister_host_fn(&entry.helper_name);
-    },
+    |_| {},
   )?;
   Ok(encoded)
 }
@@ -616,6 +697,7 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
         "unregister_template_helper" (req: crate::wire::services::ssr::UnregisterTemplateHelperRequest) => {
           #[cfg(feature = "bridge-template")]
           {
+            let _ = require_template_helper_access(&caller)?;
             let state = Arc::clone(&bridge.state);
             let removed = super::remove_owned_entry(
               &bridge.state,
@@ -623,7 +705,7 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
               &caller,
               |g| &g.template_helpers,
               move |g, id| SsrInner::remove_template_helper(g, &state, id),
-              |entry| { let _ = entry.template_service.unregister_host_fn(&entry.helper_name); },
+              |_| {},
             );
             encode_rpc_bounded(&UnregisterTemplateHelperResponse { removed }, max_bytes)
           }
@@ -637,6 +719,7 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
             None => SsrFragmentBody::Text(req.path.clone()),
             Some((SlotRawBody::Text(text), _)) => SsrFragmentBody::Nodes(vec![SsrHtmlNode::Text(text)]),
             Some((SlotRawBody::Nodes(nodes), _)) => SsrFragmentBody::Nodes(nodes),
+            Some((SlotRawBody::Error(err), _)) => SsrFragmentBody::Error(err),
           };
           encode_rpc_bounded(&RenderFragmentResponse { head, body }, max_bytes)
         },
@@ -647,17 +730,38 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
             caller.check_inject_capability(cordis_template::TEMPLATE_SERVICE_NAME)?;
             let svc = caller.ctx().and_then(|c| c.get_service::<cordis_template::TemplateService>()).ok_or_else(|| "template service is not registered".to_owned())?;
             if !caller.is_host() && svc.resolve_intercept().namespace.is_none() { return Err("TEMPLATE_NOT_FOUND".to_owned()); }
+            let props_limit = max_bytes.min(cordis_integrity::codec::DEFAULT_MAX_POSTCARD_BYTES);
             let props = if req.props.is_empty() {
               HashMap::new()
             } else {
-              cordis_integrity::codec::decode_postcard_bounded::<HashMap<String, cordis_template::TemplateValue>>(&req.props).map_err(|e| redact_props_decode_err(e).to_owned())?
+              cordis_integrity::codec::decode_postcard_with_limits::<HashMap<String, cordis_template::TemplateValue>>(&req.props, props_limit, crate::wire::codec::DEFAULT_MAX_WIRE_DEPTH)
+                .map_err(|e| redact_props_decode_err(e).to_owned())?
             };
             struct CancelOnDrop(Arc<AtomicBool>);
             impl Drop for CancelOnDrop { fn drop(&mut self) { self.0.store(true, Ordering::Release) } }
+            struct ActiveRenderGuard { state: Arc<SsrState>, token: Option<u64> }
+            impl Drop for ActiveRenderGuard {
+              fn drop(&mut self) {
+                self.state.active_render_count.fetch_sub(1, Ordering::AcqRel);
+                if let Some(tok) = self.token {
+                  let mut stacks = lock(&self.state.active_render_stacks);
+                  if let Some(pos) = stacks.iter().rposition(|(id, _)| *id == tok) {
+                    stacks.swap_remove(pos);
+                  }
+                }
+              }
+            }
             let render_timeout = svc.render_timeout().unwrap_or(std::time::Duration::from_secs(5));
             let permit = svc.acquire_render_permit().await.map_err(|e| e.redacted_message().to_owned())?;
             let cancel = Arc::new(AtomicBool::new(false));
             let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
+            bridge.state.active_render_count.fetch_add(1, Ordering::AcqRel);
+            let token = crate::runtime::current_active_plugin_stack().map(|stack| {
+              let tok = bridge.state.next_id.fetch_add(1, Ordering::Relaxed);
+              lock(&bridge.state.active_render_stacks).push((tok, stack));
+              tok
+            });
+            let _render_guard = ActiveRenderGuard { state: Arc::clone(&bridge.state), token };
             let tpl_req = cordis_template::TemplateRequest { path: req.template_id, props };
             let html = tokio::time::timeout(render_timeout, cordis_template::TemplateService::render_scoped_with_permit_and_cancel(&svc, caller.ctx(), tpl_req, permit, Arc::clone(&cancel)))
               .await

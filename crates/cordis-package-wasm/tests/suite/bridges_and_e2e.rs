@@ -2852,15 +2852,16 @@ async fn ssr_independent_slot_quota_structured_html_validation_and_wasm_helper_l
   // 3. Real WASM slot provider returning validated structured HtmlNode (sanitizing <script>, onclick, javascript:) and rejecting over-deep trees.
   let ctx = Context::new();
   let tpl_svc = Arc::new(TemplateService::new());
-  tpl_svc.register_template("helper.cordis", "<p>{badge(name)}</p>").unwrap();
+  tpl_svc.register_template("acme/helper.cordis", "<p>{acme__badge(name)}</p>").unwrap();
   let _tp = ctx.provide(Arc::clone(&tpl_svc)).unwrap();
+  let ctx = ctx.intercept::<TemplateService>(cordis_template::TemplateInterceptMeta { namespace: Some("acme".into()) });
   let bridge2 = SsrBridge::new();
   let rpc2 = ssr_rpc_service(bridge2.clone());
   let _sp = ctx.provide_named(SERVICE_SSR, Arc::new(rpc2.clone())).unwrap();
   let loader = WasmPluginLoader::new(WasmResourceLimits { max_template_helpers_per_plugin: 1, ..WasmResourceLimits::from_profile(WasmResourceProfile::Standard) })
     .unwrap()
     .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
-    .with_allowed_inject([SERVICE_SSR]);
+    .with_allowed_inject([SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME]);
 
   let safe_and_unsafe = FragmentBody::Nodes(vec![
     HtmlNode::element("section")
@@ -2896,16 +2897,17 @@ async fn ssr_independent_slot_quota_structured_html_validation_and_wasm_helper_l
   assert_eq!(bridge2.render_slot("deep", &[]).await, None, "over-deep HtmlNode tree must be rejected");
   fiber_deep.dispose().await.unwrap();
 
-  // 4. Real WASM plugin registers a postcard-framed helper, template invokes it, and plugin unload removes it from HostRegistry.
+  // 4. Real WASM plugin with std:template + namespace registers a namespace-scoped postcard helper, template invokes it, and plugin unload removes it.
   let reg_helper = encode_postcard(&RegisterTemplateHelperRequest { helper_name: "badge".into(), event_name: "on_badge".into() }).unwrap();
   let helper_reply = encode_postcard(&TemplateValue::String("[WASM_BADGE]".into())).unwrap();
   let helper_wasm = common::build_service_calling_plugin_wasm_with_payload(SERVICE_SSR, "register_template_helper", &reg_helper, Some(&helper_reply));
   let compiled_helper = loader.compile(cordis_package_wasm::WasmSource::Bytes { name: "tpl-helper.wasm".into(), bytes: helper_wasm }, CompileOptions::default()).await.unwrap().unwrap();
-  let comp_helper = loader.into_component(compiled_helper, ComponentOptions { inject: Inject::from_names([SERVICE_SSR]), ..Default::default() }).unwrap();
+  let comp_helper = loader.into_component(compiled_helper, ComponentOptions { inject: Inject::from_names([SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME]), ..Default::default() }).unwrap();
   let fiber_helper = ctx.use_component_with(comp_helper, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(fiber_helper.settle().await, FiberSnapshot::Active);
   assert_eq!(bridge2.template_helper_count(), 1);
-  assert!(tpl_svc.has_host_fn("badge"));
+  assert!(!tpl_svc.has_host_fn("badge"), "non-host plugin must not squat global helper name");
+  assert!(tpl_svc.has_host_fn("acme__badge"), "non-host plugin helper must be namespace-scoped");
 
   let host_caller = WasmRpcCallerContext::host().with_context(ctx.clone());
   let props = encode_postcard(&std::collections::HashMap::from([("name".to_owned(), TemplateValue::String("ada".into()))])).unwrap();
@@ -2914,14 +2916,147 @@ async fn ssr_independent_slot_quota_structured_html_validation_and_wasm_helper_l
 
   let helper_limits = WasmResourceLimits { max_template_helpers_per_plugin: 1, ..Default::default() };
   let plugin_caller = WasmRpcCallerContext::for_plugin(99, Arc::new(HashSet::new()), &helper_limits).with_context(ctx.clone());
-  let dup_err =
+  let cap_err =
     rpc_call::<_, RegisterTemplateHelperResponse>(&rpc2, &plugin_caller, "register_template_helper", &RegisterTemplateHelperRequest { helper_name: "badge".into(), event_name: "ev2".into() })
       .await
       .unwrap_err();
-  assert!(dup_err.contains("requires a WASM plugin handle") || dup_err.contains("already registered"), "unexpected dup err: {dup_err}");
+  assert!(cap_err.contains("capability denied") && cap_err.contains(cordis_template::TEMPLATE_SERVICE_NAME), "unexpected cap err: {cap_err}");
 
   fiber_helper.dispose().await.unwrap();
   assert_eq!(bridge2.template_helper_count(), 0);
-  assert!(!tpl_svc.has_host_fn("badge"));
+  assert!(!tpl_svc.has_host_fn("acme__badge"));
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(all(feature = "bridge-ssr", feature = "bridge-template"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssr_template_helper_capability_scoping_async_handoff_reentrancy_and_slot_framing() {
+  use cordis_package_wasm::bridges::ssr::{SsrBridge, ssr_rpc_service};
+  use cordis_package_wasm::wire::services::SERVICE_SSR;
+  use cordis_package_wasm::wire::services::ssr::{
+    FragmentBody, HtmlNode, RegisterSlotProviderRequest, RegisterTemplateHelperRequest, RegisterTemplateHelperResponse, RenderFragmentRequest, RenderFragmentResponse, RenderTemplateRequest,
+    SlotProviderSource, TemplateValue, UnregisterTemplateHelperRequest, UnregisterTemplateHelperResponse,
+  };
+  use cordis_template::TemplateService;
+
+  let ctx = Context::new();
+  let tpl_svc = Arc::new(TemplateService::new());
+  tpl_svc.register_template("tenant_a/page.cordis", "<p>{tenant_a__greet(name)}</p>").unwrap();
+  tpl_svc.register_template("tenant_a/loop.cordis", "<p>{tenant_a__self_loop()}</p>").unwrap();
+  let _tp = ctx.provide(Arc::clone(&tpl_svc)).unwrap();
+  let ctx = ctx.intercept::<TemplateService>(cordis_template::TemplateInterceptMeta { namespace: Some("tenant_a".into()) });
+  let bridge = SsrBridge::new();
+  let rpc = ssr_rpc_service(bridge.clone());
+  let _sp = ctx.provide_named(SERVICE_SSR, Arc::new(rpc.clone())).unwrap();
+
+  // 1. Plugin with only std:ssr (no std:template) is denied register & unregister template helper.
+  let ssr_only_limits = WasmResourceLimits::default();
+  let ssr_only_caller = WasmRpcCallerContext::for_plugin(7, Arc::new(HashSet::from([SERVICE_SSR.to_owned()])), &ssr_only_limits).with_context(ctx.clone());
+  let reg_denied =
+    rpc_call::<_, RegisterTemplateHelperResponse>(&rpc, &ssr_only_caller, "register_template_helper", &RegisterTemplateHelperRequest { helper_name: "evil".into(), event_name: "ev".into() })
+      .await
+      .unwrap_err();
+  assert!(reg_denied.contains("std:template") && reg_denied.contains("capability denied"), "unexpected reg_denied: {reg_denied}");
+  let unreg_denied = rpc_call::<_, UnregisterTemplateHelperResponse>(&rpc, &ssr_only_caller, "unregister_template_helper", &UnregisterTemplateHelperRequest { helper_id: 1 }).await.unwrap_err();
+  assert!(unreg_denied.contains("std:template") && unreg_denied.contains("capability denied"), "unexpected unreg_denied: {unreg_denied}");
+  assert!(!tpl_svc.has_host_fn("evil") && !tpl_svc.has_host_fn("tenant_a__evil"));
+
+  // 2. Plugin with std:template succeeds, is namespace-scoped, and invoking helper from async Tokio worker succeeds without panicking.
+  let loader = WasmPluginLoader::new(WasmResourceLimits::from_profile(WasmResourceProfile::Standard))
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_allowed_inject([SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME]);
+  let reg_greet = encode_postcard(&RegisterTemplateHelperRequest { helper_name: "greet".into(), event_name: "on_greet".into() }).unwrap();
+  let greet_reply = encode_postcard(&TemplateValue::String("HELLO_ASYNC".into())).unwrap();
+  let greet_wasm = common::build_service_calling_plugin_wasm_with_payload(SERVICE_SSR, "register_template_helper", &reg_greet, Some(&greet_reply));
+  let compiled_greet = loader.compile(cordis_package_wasm::WasmSource::Bytes { name: "greet.wasm".into(), bytes: greet_wasm }, CompileOptions::default()).await.unwrap().unwrap();
+  let comp_greet = loader.into_component(compiled_greet, ComponentOptions { inject: Inject::from_names([SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME]), ..Default::default() }).unwrap();
+  let fiber_greet = ctx.use_component_with(comp_greet, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber_greet.settle().await, FiberSnapshot::Active);
+  assert!(tpl_svc.has_host_fn("tenant_a__greet"));
+  assert!(!tpl_svc.has_host_fn("greet"));
+
+  // Direct sync TemplateService::render on an async multi-threaded Tokio worker must NOT panic!
+  let props = std::collections::HashMap::from([("name".to_owned(), TemplateValue::String("world".into()))]);
+  let rendered = tpl_svc.render("tenant_a/page.cordis", &props).expect("async worker render with WASM helper must succeed");
+  assert_eq!(rendered.html, "<p>HELLO_ASYNC</p>");
+  fiber_greet.dispose().await.unwrap();
+  assert!(!tpl_svc.has_host_fn("tenant_a__greet"));
+
+  // 3. Self-reentrant render_template -> plugin's own helper fails immediately (well below 5s timeout).
+  let reg_loop = encode_postcard(&RegisterTemplateHelperRequest { helper_name: "self_loop".into(), event_name: "on_loop".into() }).unwrap();
+  let render_req = encode_postcard(&RenderTemplateRequest { template_id: "loop.cordis".into(), props: Vec::new() }).unwrap();
+  let loop_wasm = {
+    let defs = format!(
+      r#"(data (i32.const 1024) "{svc}") (data (i32.const 1040) "register_template_helper") (data (i32.const 1080) "render_template") (data (i32.const 2048) "{reg}") (data (i32.const 3072) "{ren}")"#,
+      svc = common::escape_wat_bytes(SERVICE_SSR.as_bytes()),
+      reg = common::escape_wat_bytes(&reg_loop),
+      ren = common::escape_wat_bytes(&render_req),
+    );
+    let apply = format!(
+      "(call $host_call (i32.const 1024) (i32.const {svc_len}) (i32.const 1040) (i32.const 24) (i32.const 2048) (i32.const {reg_len}) (i32.const 512)) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)",
+      svc_len = SERVICE_SSR.len(),
+      reg_len = reg_loop.len(),
+    );
+    let on_call = format!(
+      "(call $host_call (i32.const 1024) (i32.const {svc_len}) (i32.const 1080) (i32.const 15) (i32.const 3072) (i32.const {ren_len}) (i32.const 512)) (i32.const 512)",
+      svc_len = SERVICE_SSR.len(),
+      ren_len = render_req.len(),
+    );
+    common::compile_plugin("self_reentrant_loop", common::PluginSpec { pages: 2, bump_start: 8192, host_call: true, defs: &defs, apply: &apply, on_call: &on_call, ..Default::default() })
+  };
+  let obs = cordis_package_wasm::WasmPluginObserver::new();
+  let compiled_loop = loader.compile(cordis_package_wasm::WasmSource::Bytes { name: "loop.wasm".into(), bytes: loop_wasm }, CompileOptions::default()).await.unwrap().unwrap();
+  let comp_loop = loader
+    .into_component(compiled_loop, ComponentOptions { inject: Inject::from_names([SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME]), observer: Some(obs.clone()), ..Default::default() })
+    .unwrap();
+  let fiber_loop = ctx.use_component_with(comp_loop, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber_loop.settle().await, FiberSnapshot::Active);
+  let loop_handle = obs.latest_handle().expect("loop handle");
+  let t0 = std::time::Instant::now();
+  let reentrant_err = loop_handle.call_service_bytes("s", "trigger", &[]).await.expect_err("self-reentrant template helper call must fail");
+  let elapsed = t0.elapsed();
+  assert!(elapsed < std::time::Duration::from_secs(2), "self-reentrant call must fail immediately, not deadlock for 5s timeout (took {elapsed:?}, err: {reentrant_err})");
+  fiber_loop.dispose().await.unwrap();
+
+  // 4. render_slot_raw / render_slot / render_fragment: strings "\x01X" and "\0" render verbatim, and FragmentEvent handles Error explicitly.
+  for (slot_name, ev_name, raw_str) in [("ctrl_err", "ev_ctrl_err", "\x01X"), ("nul_str", "ev_nul_str", "\0")] {
+    let reg = encode_postcard(&RegisterSlotProviderRequest { slot_name: slot_name.into(), source: SlotProviderSource::Event(ev_name.into()), priority: 0 }).unwrap();
+    let wasm = common::build_service_calling_plugin_wasm_with_payload(SERVICE_SSR, "register_slot_provider", &reg, Some(&encode_postcard(&raw_str).unwrap()));
+    let compiled = loader.compile(cordis_package_wasm::WasmSource::Bytes { name: format!("{slot_name}.wasm"), bytes: wasm }, CompileOptions::default()).await.unwrap().unwrap();
+    let comp = loader.into_component(compiled, ComponentOptions { inject: Inject::from_names([SERVICE_SSR]), ..Default::default() }).unwrap();
+    let fiber = ctx.use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    assert_eq!(bridge.render_slot(slot_name, &[]).await.as_deref(), Some(raw_str), "string slot provider {slot_name:?} must render verbatim without FragmentBody collision");
+    fiber.dispose().await.unwrap();
+  }
+
+  let reg_frag_err = encode_postcard(&RegisterSlotProviderRequest { slot_name: "err_slot".into(), source: SlotProviderSource::FragmentEvent("ev_err".into()), priority: 0 }).unwrap();
+  let frag_err_wasm =
+    common::build_service_calling_plugin_wasm_with_payload(SERVICE_SSR, "register_slot_provider", &reg_frag_err, Some(&encode_postcard(&FragmentBody::Error("slot-boom".into())).unwrap()));
+  let compiled_fe = loader.compile(cordis_package_wasm::WasmSource::Bytes { name: "frag-err.wasm".into(), bytes: frag_err_wasm }, CompileOptions::default()).await.unwrap().unwrap();
+  let comp_fe = loader.into_component(compiled_fe, ComponentOptions { inject: Inject::from_names([SERVICE_SSR]), ..Default::default() }).unwrap();
+  let fiber_fe = ctx.use_component_with(comp_fe, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber_fe.settle().await, FiberSnapshot::Active);
+  assert_eq!(bridge.render_slot("err_slot", &[]).await, None, "FragmentBody::Error must not render as HTML");
+  let frag_resp: RenderFragmentResponse =
+    rpc_call(&rpc, &WasmRpcCallerContext::host(), "render_fragment", &RenderFragmentRequest { fragment: "err_slot".into(), path: "/p".into(), props: Vec::new() }).await.unwrap();
+  assert_eq!(frag_resp.body, FragmentBody::Error("slot-boom".into()), "FragmentBody::Error must be propagated explicitly by render_fragment");
+  fiber_fe.dispose().await.unwrap();
+
+  let reg_frag_nodes = encode_postcard(&RegisterSlotProviderRequest { slot_name: "nodes_slot".into(), source: SlotProviderSource::FragmentEvent("ev_nodes".into()), priority: 0 }).unwrap();
+  let frag_nodes_wasm = common::build_service_calling_plugin_wasm_with_payload(
+    SERVICE_SSR,
+    "register_slot_provider",
+    &reg_frag_nodes,
+    Some(&encode_postcard(&FragmentBody::Nodes(vec![HtmlNode::element("span").child("ok")])).unwrap()),
+  );
+  let compiled_fn = loader.compile(cordis_package_wasm::WasmSource::Bytes { name: "frag-nodes.wasm".into(), bytes: frag_nodes_wasm }, CompileOptions::default()).await.unwrap().unwrap();
+  let comp_fn = loader.into_component(compiled_fn, ComponentOptions { inject: Inject::from_names([SERVICE_SSR]), ..Default::default() }).unwrap();
+  let fiber_fn = ctx.use_component_with(comp_fn, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber_fn.settle().await, FiberSnapshot::Active);
+  assert_eq!(bridge.render_slot("nodes_slot", &[]).await.as_deref(), Some("<span>ok</span>"));
+  fiber_fn.dispose().await.unwrap();
+
   ctx.fiber().dispose().await.unwrap();
 }

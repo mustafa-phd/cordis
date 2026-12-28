@@ -37,7 +37,7 @@ pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
       "delete" => {
         let (store_name, key) = decode_postcard_str_pair_bounded(payload, max_bytes)?;
         caller.check_kv_store(store_name)?;
-        encode_rpc_bounded(&KvDeleteResponse { deleted: store.delete(store_name, key) }, max_bytes)
+        encode_rpc_bounded(&KvDeleteResponse { deleted: store.try_delete(store_name, key)? }, max_bytes)
       }
       "get_versioned" => {
         let (store_name, key) = decode_postcard_str_pair_bounded(payload, max_bytes)?;

@@ -25,7 +25,7 @@ trait HostKvService {
   fn get_versioned_shared(&self, store: &str, key: &str) -> Option<(Arc<[u8]>, u64)>;
   fn exists(&self, store: &str, key: &str) -> bool;
   fn set(&self, store: String, key: String, value: Vec<u8>) -> Result<(), String>;
-  fn delete(&self, store: &str, key: &str) -> bool;
+  fn delete(&self, store: &str, key: &str) -> Result<bool, String>;
   fn increment(&self, store: String, key: String, delta: i64) -> Result<i64, String>;
   fn compare_and_swap(&self, store: String, key: String, expected_version: Option<u64>, value: Vec<u8>) -> Result<KvCasResult, String>;
   fn list_keys_page(&self, store: &str, cursor: Option<&str>, max_bytes: usize) -> Result<KvListKeysPageResponse, String>;
@@ -46,8 +46,8 @@ impl HostKvService for KvStore {
   fn set(&self, store: String, key: String, value: Vec<u8>) -> Result<(), String> {
     KvStore::set(self, store, key, value, None)
   }
-  fn delete(&self, store: &str, key: &str) -> bool {
-    KvStore::delete(self, store, key)
+  fn delete(&self, store: &str, key: &str) -> Result<bool, String> {
+    KvStore::try_delete(self, store, key)
   }
   fn increment(&self, store: String, key: String, delta: i64) -> Result<i64, String> {
     KvStore::increment(self, store, key, delta, None)
@@ -410,7 +410,7 @@ macro_rules! link_keyvalue_pkg {
         charge_kv!(store, "store", "bucket.delete");
         let k = key.to_str(&store)?;
         Ok((kv_with_key_ref(store.data(), &b, &k, |kv, s, k| {
-          let _ = kv.delete(s, k);
+          kv.delete(s, k).map_err(KvErr::Other)?;
           Ok(())
         })?
         .map_err(Error::from),))
