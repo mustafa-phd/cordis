@@ -757,7 +757,7 @@ mod imp {
     if let Err(err) = writer.send(resp)
       && let Some(out) = slot.borrow_mut().take()
     {
-      let _ = ResponseWriter::from_out(out, suppress_body).1.send(Response::internal_error(err.to_string()));
+      let _ = ResponseWriter::from_out(out, suppress_body).1.send(err.to_response());
     }
   }
   fn dispatch_incoming(r: types::IncomingRequest, response_out: types::ResponseOutparam, run: impl FnOnce(StreamingRequest, types::ResponseOutparam, bool)) {
@@ -766,7 +766,7 @@ mod imp {
     let is_head = method == Method::Head;
     match wit_ok(r.consume(), "failed to consume incoming HTTP request body").and_then(|b| IncomingBodyStream::from_wit(true, b, "failed to open incoming HTTP body stream")) {
       Ok(body) => run(StreamingRequest { method, path_with_query, scheme, authority, headers, body, extensions: Extensions::new() }, response_out, is_head),
-      Err(err) => write_response_out(response_out, Response::internal_error(err.to_string()), is_head),
+      Err(err) => write_response_out(response_out, err.to_response(), is_head),
     }
   }
   pub fn handle_incoming<H: HttpHandler>(request: types::IncomingRequest, response_out: types::ResponseOutparam) {
