@@ -143,12 +143,12 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
           let nodes = maybe_collect_head(&req, head.as_ref(), page_title, &mut opts, deadline, &abort, &slot_errors).await?;
           if !nodes.is_empty() {
             opts.render_timeout = rem();
-            let (scripts, modules) = (std::mem::take(&mut opts.bootstrap_scripts), std::mem::take(&mut opts.bootstrap_modules));
+            let (scripts, modules, content) = (std::mem::take(&mut opts.bootstrap_scripts), std::mem::take(&mut opts.bootstrap_modules), std::mem::take(&mut opts.bootstrap_script_content));
             let res = run_ssr_until(deadline, opts.error_mode, &abort, async {
               render_to_string_with_options(fragment([Html::Head(nodes), raw(html)]), &opts).await.map_err(|e| map_ssr_err_with_slot(e, Some(&slot_errors)))
             })
             .await;
-            (opts.bootstrap_scripts, opts.bootstrap_modules) = (scripts, modules);
+            (opts.bootstrap_scripts, opts.bootstrap_modules, opts.bootstrap_script_content) = (scripts, modules, content);
             html = res?;
           }
           guard.1 = false;

@@ -2379,10 +2379,16 @@ async fn mounted_http_routes_validate_bootstrap_and_emit_scripts_and_link_header
   use cordis_ssr::h;
   use cordis_template::{mount_template_route, mount_template_stream_route};
 
-  // 1. Valid bootstrap scripts (with duplicate) + modules with emit_link_headers = true
+  // 1. Valid bootstrap scripts (with duplicate) + modules + inline content with emit_link_headers = true
   // across inline-eligible buffered, 1-slot buffered, head-hook buffered, and streaming routes.
-  let cfg =
-    TemplateConfig { render_options: RenderOptions::default().with_emit_link_headers(true).with_bootstrap_scripts(["/app.js", "/app.js"]).with_bootstrap_modules(["/mod.mjs"]), ..Default::default() };
+  let cfg = TemplateConfig {
+    render_options: RenderOptions::default()
+      .with_emit_link_headers(true)
+      .with_bootstrap_script_content("window.__BOOT__=1;")
+      .with_bootstrap_scripts(["/app.js", "/app.js"])
+      .with_bootstrap_modules(["/mod.mjs"]),
+    ..Default::default()
+  };
   let (ctx, server, svc) = start_server_with_templates(Some(cfg)).await;
   svc.register_template("static.cordis", "<!DOCTYPE html><html><head></head><body><p>static</p></body></html>").unwrap();
   svc.register_template("slot.cordis", "<!DOCTYPE html><html><head></head><body><slot name=\"s\">fb</slot></body></html>").unwrap();
@@ -2395,8 +2401,10 @@ async fn mounted_http_routes_validate_bootstrap_and_emit_scripts_and_link_header
   let assert_valid_response = |label: &str, status: u16, headers: &cordis_server::Headers, body: &str| {
     assert_eq!(status, 200, "{label} status");
     let nonce = extract_csp_nonce(headers.get("content-security-policy").expect("CSP header"));
+    let exp_inline = format!(r#"<script nonce="{nonce}">window.__BOOT__=1;</script>"#);
     let exp_script = format!(r#"<script nonce="{nonce}" src="/app.js" async></script>"#);
     let exp_mod = format!(r#"<script nonce="{nonce}" type="module" src="/mod.mjs" async></script>"#);
+    assert_eq!(body.matches(&exp_inline).count(), 1, "{label} expected inline bootstrap script once with CSP nonce: {body}");
     assert!(body.contains(&exp_script) && body.contains(&exp_mod), "{label} missing nonce-bearing bootstrap tags: {body}");
     assert!(body.ends_with("</body></html>"), "{label} closing tail: {body}");
     let links: Vec<&str> = headers.get_all("link").into_iter().collect();
@@ -2417,7 +2425,7 @@ async fn mounted_http_routes_validate_bootstrap_and_emit_scripts_and_link_header
   assert_valid_response("buf-slot", st_sl, &hdr_sl, &body_sl);
   assert!(body_sl.contains("<span>slot</span>"));
 
-  // Active RenderHead hook + bootstrap must NOT duplicate bootstrap scripts or Link headers.
+  // Active RenderHead hook + bootstrap must NOT duplicate inline bootstrap content, scripts, or Link headers.
   let mut head = RenderHead::new();
   head.register_fn(|_| vec![h("meta").attr("name", "x").attr("content", "1")]);
   let _hp = ctx.provide_named("std:ssr", Arc::new(head)).unwrap();
@@ -2425,7 +2433,23 @@ async fn mounted_http_routes_validate_bootstrap_and_emit_scripts_and_link_header
   assert_valid_response("buf-static-with-head", st_h, &hdr_h, &body_h);
   assert!(body_h.contains(r#"<meta name="x" content="1">"#));
   assert_eq!(body_h.matches(r#"type="module" src="/mod.mjs""#).count(), 1, "bootstrap module must not be duplicated with RenderHead: {body_h}");
+  let (st_slh, hdr_slh, body_slh) = inject_bytes(&server, "/buf-slot").await;
+  assert_valid_response("buf-slot-with-head", st_slh, &hdr_slh, &body_slh);
+  assert!(body_slh.contains(r#"<meta name="x" content="1">"#) && body_slh.contains("<span>slot</span>"));
   ctx.fiber().dispose().await.unwrap();
+
+  // 1b. Empty bootstrap_script_content (Some("")) emits no script tag even with an active RenderHead hook.
+  let empty_inline_cfg = TemplateConfig { render_options: RenderOptions::default().with_bootstrap_script_content(""), ..Default::default() };
+  let (ctx_e, server_e, svc_e) = start_server_with_templates(Some(empty_inline_cfg)).await;
+  svc_e.register_template("empty.cordis", "<!DOCTYPE html><html><head></head><body><p>empty</p></body></html>").unwrap();
+  let mut head_e = RenderHead::new();
+  head_e.register_fn(|_| vec![h("meta").attr("name", "e").attr("content", "1")]);
+  let _hp_e = ctx_e.provide_named("std:ssr", Arc::new(head_e)).unwrap();
+  mount_template_route(&ctx_e, "/empty-inline", "empty.cordis", |_| HashMap::new()).unwrap();
+  let (st_e, _, body_e) = inject_bytes(&server_e, "/empty-inline").await;
+  assert_eq!(st_e, 200);
+  assert!(body_e.contains(r#"<meta name="e" content="1">"#) && !body_e.contains("<script"), "empty bootstrap_script_content must emit no script tag: {body_e}");
+  ctx_e.fiber().dispose().await.unwrap();
 
   // 2. emit_link_headers = false still emits bootstrap scripts but omits Link headers.
   let no_link_cfg = TemplateConfig { render_options: RenderOptions::default().with_emit_link_headers(false).with_bootstrap_scripts(["/app.js"]), ..Default::default() };

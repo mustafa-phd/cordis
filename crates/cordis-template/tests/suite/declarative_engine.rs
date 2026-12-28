@@ -1543,3 +1543,52 @@ async fn repeated_buffered_slots_preserve_leading_pending_segments() {
   let empty_slot = compile("<FallbackDup></FallbackDup>");
   assert_eq!(render_to_string_async(&empty_slot, &HashMap::new(), &ctx).await.unwrap(), "fb|fb");
 }
+
+#[tokio::test]
+async fn multi_slot_render_to_string_async_aborts_immediately_on_mid_render_signal() {
+  use cordis_ssr::{AbortController, ErrorMode, RenderOptions};
+
+  struct DropCounter(Arc<AtomicUsize>);
+  impl Drop for DropCounter {
+    fn drop(&mut self) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  let tpl = compile("<div><slot name=\"a\">fb-a</slot><slot name=\"b\">fb-b</slot></div>");
+  let empty = HashMap::new();
+  for mode in [ErrorMode::Fallback, ErrorMode::Strict] {
+    let ac = AbortController::new();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (opts, seen) = ssr_error_observer(RenderOptions::new().with_error_mode(mode).with_abort_signal(ac.signal()), ToString::to_string);
+    let (d1, d2) = (Arc::clone(&drops), Arc::clone(&drops));
+    let ctx = RenderContext::new()
+      .with_options(opts)
+      .with_async_slot("a", move || {
+        let _g = DropCounter(Arc::clone(&d1));
+        async move {
+          let _guard = _g;
+          std::future::pending::<Result<String, TemplateError>>().await
+        }
+      })
+      .with_async_slot("b", move || {
+        let _g = DropCounter(Arc::clone(&d2));
+        async move {
+          let _guard = _g;
+          std::future::pending::<Result<String, TemplateError>>().await
+        }
+      });
+
+    let mut fut = Box::pin(render_to_string_async(&tpl, &empty, &ctx));
+    tokio::select! {
+      biased;
+      _ = &mut fut => panic!("expected pending multi-slot render ({mode:?})"),
+      _ = tokio::task::yield_now() => {}
+    }
+    ac.abort();
+    let err = fut.await.unwrap_err();
+    assert!(matches!(err, TemplateError::Render(ref m) if m.contains("abort")), "expected abort error ({mode:?}), got {err:?}");
+    assert_eq!(drops.load(Ordering::SeqCst), 2, "all in-flight slot futures must drop on abort ({mode:?})");
+    assert_eq!(seen.lock().unwrap().len(), 1, "on_error must be notified once ({mode:?})");
+  }
+}
