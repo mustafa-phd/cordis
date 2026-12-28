@@ -133,6 +133,7 @@ fn preopen_host_paths_match(a: &str, b: &str) -> bool {
 #[serde(default, deny_unknown_fields)]
 pub struct WasmWasiPolicy {
   pub stdio_mode: WasmWasiStdioMode,
+  pub allow_stdin: bool,
   pub allow_stdout: bool,
   pub allow_stderr: bool,
   pub env: BTreeMap<String, String>,
@@ -155,6 +156,7 @@ impl Default for WasmWasiPolicy {
   fn default() -> Self {
     Self {
       stdio_mode: WasmWasiStdioMode::default(),
+      allow_stdin: false,
       allow_stdout: false,
       allow_stderr: false,
       env: BTreeMap::new(),
@@ -253,6 +255,7 @@ impl WasmWasiPolicy {
   );
   opt_builders! {
     with_stdio_mode(m: WasmWasiStdioMode) => stdio_mode = m;
+    with_stdin(a: bool) => allow_stdin = a;
     with_stdout(a: bool) => allow_stdout = a;
     with_stderr(a: bool) => allow_stderr = a;
     with_wall_clock(a: bool) => allow_wall_clock = a;
@@ -388,6 +391,7 @@ impl WasmWasiPolicy {
     };
     Self {
       stdio_mode: if is_log { WasmWasiStdioMode::BoundedLogger } else { WasmWasiStdioMode::Drop },
+      allow_stdin: self.allow_stdin && ceiling.allow_stdin && limits.allow_stdin,
       allow_stdout: is_log && self.allow_stdout && ceiling.allow_stdout && limits.allow_stdout,
       allow_stderr: is_log && self.allow_stderr && ceiling.allow_stderr && limits.allow_stderr,
       env,
@@ -410,6 +414,7 @@ impl WasmWasiPolicy {
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WasmWasiClampLimits {
+  pub allow_stdin: bool,
   pub allow_stdout: bool,
   pub allow_stderr: bool,
   pub allow_env: bool,
@@ -609,7 +614,7 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
           "args allowed_socket_addrs allowed_bind_addrs allowed_dns_hosts",
           &sa,
         ),
-        "allow_stdout allow_stderr allow_wall_clock allow_monotonic_clock allow_tcp allow_udp allow_ip_name_lookup block_private_ips allow_loopback",
+        "allow_stdin allow_stdout allow_stderr allow_wall_clock allow_monotonic_clock allow_tcp allow_udp allow_ip_name_lookup block_private_ips allow_loopback",
         &SchemaType::boolean,
       ),
       "max_stdio_line_bytes max_stdio_buffer_bytes",

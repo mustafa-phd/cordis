@@ -2824,8 +2824,10 @@ async fn ssr_independent_slot_quota_structured_html_validation_and_wasm_helper_l
   use cordis_template::TemplateService;
 
   // 1. Manifest validation rejects zero for max_slot_providers_per_plugin and max_template_helpers_per_plugin.
-  assert!(WasmManifestLimits { max_slot_providers_per_plugin: Some(0), ..Default::default() }.validate().is_err());
-  assert!(WasmManifestLimits { max_template_helpers_per_plugin: Some(0), ..Default::default() }.validate().is_err());
+  let slot_zero = WasmManifestLimits { max_slot_providers_per_plugin: Some(0), ..Default::default() }.validate().unwrap_err().to_string();
+  assert!(slot_zero.contains("max_slot_providers_per_plugin"), "unexpected error: {slot_zero}");
+  let helper_zero = WasmManifestLimits { max_template_helpers_per_plugin: Some(0), ..Default::default() }.validate().unwrap_err().to_string();
+  assert!(helper_zero.contains("max_template_helpers_per_plugin"), "unexpected error: {helper_zero}");
 
   // 2. Independent max_slot_providers_per_plugin vs max_head_hooks_per_plugin enforcement.
   let bridge = SsrBridge::new();

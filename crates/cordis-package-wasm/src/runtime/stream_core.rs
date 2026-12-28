@@ -1,31 +1,42 @@
-#[cfg(any(feature = "bridge-http", feature = "bridge-server"))]
+#[cfg(feature = "bridge-http")]
 use cordis_core::lock::lock;
+#[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
 use std::{
   collections::VecDeque,
   task::{Context as TaskContext, Poll, Waker},
 };
-#[cfg(any(feature = "bridge-http", feature = "bridge-server"))]
+#[cfg(feature = "bridge-http")]
 use std::{
   pin::Pin,
   sync::{Arc, Mutex},
 };
 
+#[cfg(any(feature = "wasi-http", feature = "bridge-http", feature = "bridge-server"))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ByteCapTracker {
   bytes: usize,
   max_bytes: Option<usize>,
+  #[cfg(feature = "wasi-http")]
   overflowed: bool,
 }
 
+#[cfg(any(feature = "wasi-http", feature = "bridge-http", feature = "bridge-server"))]
 impl ByteCapTracker {
   #[inline]
   pub(crate) const fn new(max_bytes: Option<usize>) -> Self {
-    Self { bytes: 0, max_bytes, overflowed: false }
+    Self {
+      bytes: 0,
+      max_bytes,
+      #[cfg(feature = "wasi-http")]
+      overflowed: false,
+    }
   }
+  #[cfg(feature = "wasi-http")]
   #[inline]
   pub(crate) const fn max_bytes(&self) -> Option<usize> {
     self.max_bytes
   }
+  #[cfg(feature = "wasi-http")]
   #[inline]
   pub(crate) const fn is_overflowed(&self) -> bool {
     self.overflowed
@@ -40,10 +51,12 @@ impl ByteCapTracker {
       None => Ok(self.bytes.saturating_add(add)),
     }
   }
+  #[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
   #[inline]
   pub(crate) fn commit(&mut self, next: usize) {
     self.bytes = next;
   }
+  #[cfg(feature = "wasi-http")]
   #[inline]
   pub(crate) fn mark_overflowed(&mut self) {
     self.overflowed = true;
@@ -57,19 +70,24 @@ impl ByteCapTracker {
         Ok(next)
       }
       Err(max) => {
-        self.overflowed = true;
+        #[cfg(feature = "wasi-http")]
+        {
+          self.overflowed = true;
+        }
         Err(max)
       }
     }
   }
 }
 
+#[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QueuePushError {
   ReceiverDropped,
   Full,
 }
 
+#[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
 pub(crate) struct BoundedAsyncQueue<T, E> {
   queue: VecDeque<Result<T, E>>,
   capacity: usize,
@@ -79,6 +97,7 @@ pub(crate) struct BoundedAsyncQueue<T, E> {
   writer_waker: Option<Waker>,
 }
 
+#[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
 #[inline]
 pub(crate) fn wake_all(wakers: [Option<Waker>; 2]) {
   for w in wakers.into_iter().flatten() {
@@ -86,6 +105,7 @@ pub(crate) fn wake_all(wakers: [Option<Waker>; 2]) {
   }
 }
 
+#[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
 impl<T, E> BoundedAsyncQueue<T, E> {
   pub(crate) fn with_capacity(capacity: usize) -> Self {
     let cap = capacity.max(1);
@@ -101,7 +121,7 @@ impl<T, E> BoundedAsyncQueue<T, E> {
   }
   #[cfg(feature = "bridge-http")]
   #[inline]
-  pub(crate) fn is_closed(&self) -> bool {
+  fn is_closed(&self) -> bool {
     self.closed
   }
   pub(crate) fn poll_ready_write(&mut self, cx: &TaskContext<'_>) -> Poll<()> {
@@ -142,12 +162,29 @@ impl<T, E> BoundedAsyncQueue<T, E> {
   }
 }
 
-#[cfg(feature = "bridge-http")]
+#[cfg(feature = "bridges")]
 pub(crate) enum SharedSendOutcome {
   Written(u32),
   Overflow,
   Closed,
   Timeout,
+}
+
+#[cfg(feature = "bridges")]
+pub(crate) async fn send_bounded_mpsc_chunk<Item, Err>(
+  tx: &tokio::sync::mpsc::Sender<Result<Item, Err>>, bytes_written: &mut usize, max_total_bytes: usize, deadline: tokio::time::Instant, len: usize, make_item: impl FnOnce() -> Item, err_prefix: &str,
+) -> Result<SharedSendOutcome, String> {
+  let Some(next_total) = bytes_written.checked_add(len).filter(|&t| t <= max_total_bytes) else {
+    return Ok(SharedSendOutcome::Overflow);
+  };
+  if len > 0 {
+    match tokio::time::timeout_at(deadline, tx.send(Ok(make_item()))).await {
+      Ok(Ok(())) => *bytes_written = next_total,
+      Ok(Err(_)) => return Ok(SharedSendOutcome::Closed),
+      Err(_) => return Ok(SharedSendOutcome::Timeout),
+    }
+  }
+  u32::try_from(len).map(SharedSendOutcome::Written).map_err(|_| format!("{err_prefix} ({len} bytes) exceeds u32::MAX"))
 }
 
 #[cfg(feature = "bridge-http")]

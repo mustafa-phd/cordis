@@ -133,6 +133,7 @@ mod native {
     pub max_wasi_env_entries: usize,
     pub max_wasi_args: usize,
     pub max_wasi_socket_addrs: usize,
+    pub wasi_allow_stdin: bool,
     pub wasi_allow_stdout: bool,
     pub wasi_allow_stderr: bool,
     pub wasi_allow_env: bool,
@@ -217,6 +218,7 @@ mod native {
         max_wasi_env_entries: DEFAULT_MAX_WASI_ENV_ENTRIES,
         max_wasi_args: DEFAULT_MAX_WASI_ARGS,
         max_wasi_socket_addrs: DEFAULT_MAX_WASI_SOCKET_ADDRS,
+        wasi_allow_stdin: false,
         wasi_allow_stdout: false,
         wasi_allow_stderr: false,
         wasi_allow_env: false,
@@ -326,7 +328,7 @@ mod native {
       );
       cf!(
         and
-        wasi_allow_stdout, wasi_allow_stderr, wasi_allow_env, wasi_allow_args, wasi_allow_wall_clock, wasi_allow_monotonic_clock, wasi_allow_tcp, wasi_allow_udp, wasi_allow_ip_name_lookup,
+        wasi_allow_stdin, wasi_allow_stdout, wasi_allow_stderr, wasi_allow_env, wasi_allow_args, wasi_allow_wall_clock, wasi_allow_monotonic_clock, wasi_allow_tcp, wasi_allow_udp, wasi_allow_ip_name_lookup,
         enable_compilation_cache
       );
       o.min_timer_interval_ms = self.min_timer_interval_ms.max(c.min_timer_interval_ms);

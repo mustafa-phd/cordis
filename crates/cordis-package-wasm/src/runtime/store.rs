@@ -563,6 +563,7 @@ pub(super) struct StoreInstanceContext {
   pub(super) handle_slot: Option<WasmPluginHandleSlot>,
   pub(super) resources: Arc<PluginResourceRegistry>,
   pub(super) aborted: Option<Arc<AtomicBool>>,
+  pub(super) wasi_overrides: Option<super::handle::WasiCommandInput>,
 }
 impl WasmStoreState {
   pub(super) fn current_memory_bytes(&self) -> usize {
@@ -582,10 +583,25 @@ impl WasmStoreState {
       s
     };
     let (stdout_stream, stderr_stream) = (make_stdio(compiled.allow_stdout, |b, s| b.stdout(s)), make_stdio(compiled.allow_stderr, |b, s| b.stderr(s)));
-    if !wp.args.is_empty() {
-      wb.args(&wp.args);
+    let (ov_stdin, ov_args, ov_env) = match inst.wasi_overrides {
+      Some(o) => (o.stdin, o.args, o.env),
+      None => (None, None, None),
+    };
+    if let Some(stdin_bytes) = ov_stdin {
+      wb.stdin(wasmtime_wasi::p2::pipe::MemoryInputPipe::new(stdin_bytes));
     }
-    if !wp.env.is_empty() {
+    let effective_args = ov_args.as_deref().unwrap_or(&wp.args);
+    if !effective_args.is_empty() {
+      wb.args(effective_args);
+    }
+    if let Some(ov_env) = ov_env {
+      let mut merged = wp.env.clone();
+      merged.extend(ov_env);
+      if !merged.is_empty() {
+        let env: Vec<(&str, &str)> = merged.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        wb.envs(&env);
+      }
+    } else if !wp.env.is_empty() {
       let env: Vec<(&str, &str)> = wp.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
       wb.envs(&env);
     }

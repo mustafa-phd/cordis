@@ -58,6 +58,7 @@ fn clamp_wasi_with_limits(policy: &WasmWasiPolicy, ceiling: &WasmWasiPolicy, l: 
   policy.clamp_to(
     ceiling,
     crate::manifest::WasmWasiClampLimits {
+      allow_stdin: l.wasi_allow_stdin,
       allow_stdout: l.wasi_allow_stdout,
       allow_stderr: l.wasi_allow_stderr,
       allow_env: l.wasi_allow_env,

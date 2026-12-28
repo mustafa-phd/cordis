@@ -232,6 +232,7 @@ pub(super) struct LivePluginInstance {
   pub(super) invocations: u64,
   pub(super) last_used_at: Option<tokio::time::Instant>,
   pub(super) disposed: bool,
+  pub(super) ephemeral: bool,
 }
 pub(super) static SHARED_EPOCH_TICKER: LazyLock<Arc<SharedEpochTicker>> = LazyLock::new(|| {
   let state = Arc::new(SharedEpochTicker { registry: Mutex::new(EpochTickerRegistry { entries: HashMap::new(), heap: BinaryHeap::new(), next_id: 0, generation: 0 }), notify: Condvar::new() });
@@ -375,6 +376,9 @@ pub(super) fn build_engine_components(limits: &WasmResourceLimits) -> Result<Bui
 impl LivePluginInstance {
   pub(super) fn should_recycle_on_checkin(&self) -> bool {
     if matches!(self.bindings, LiveBindings::WasiCliCommand(_)) {
+      return true;
+    }
+    if self.ephemeral {
       return true;
     }
     let d = self.store.data();
@@ -639,7 +643,7 @@ impl LazyEventDelivery {
   }
 }
 impl InstanceFactory {
-  fn store_instance_context(&self) -> super::store::StoreInstanceContext {
+  fn store_instance_context(&self, wasi_overrides: Option<super::handle::WasiCommandInput>) -> super::store::StoreInstanceContext {
     super::store::StoreInstanceContext {
       ctx: self.ctx.clone(),
       root_ctx: self.root_ctx.clone(),
@@ -648,11 +652,16 @@ impl InstanceFactory {
       handle_slot: Some(self.handle_slot.clone()),
       resources: Arc::clone(&self.resources),
       aborted: Some(Arc::clone(&self.aborted)),
+      wasi_overrides,
     }
   }
   pub(super) async fn instantiate_and_apply(&self, is_reapply: bool) -> Result<LivePluginInstance, WasmHostError> {
+    self.instantiate_and_apply_with(is_reapply, None).await
+  }
+  pub(super) async fn instantiate_and_apply_with(&self, is_reapply: bool, wasi_overrides: Option<super::handle::WasiCommandInput>) -> Result<LivePluginInstance, WasmHostError> {
+    let ephemeral = wasi_overrides.is_some();
     let spec = &self.spec;
-    let inst = self.store_instance_context();
+    let inst = self.store_instance_context(wasi_overrides);
     let state = if !spec.wasi_policy.policy.preopened_dirs.is_empty() {
       let spec = Arc::clone(spec);
       tokio::task::spawn_blocking(move || WasmStoreState::new(&spec, inst))
@@ -736,6 +745,7 @@ impl InstanceFactory {
       invocations: 0,
       last_used_at: spec.limits.idle_ttl.map(|_| tokio::time::Instant::now()),
       disposed: false,
+      ephemeral,
     })
   }
 }

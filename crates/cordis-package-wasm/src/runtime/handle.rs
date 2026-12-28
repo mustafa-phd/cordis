@@ -15,7 +15,7 @@ use futures_util::future::{Either, select};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
   borrow::Cow,
-  collections::HashMap,
+  collections::{BTreeMap, HashMap},
   pin::pin,
   sync::atomic::{AtomicBool, AtomicU64, Ordering},
   sync::{Arc, Mutex, RwLock},
@@ -74,6 +74,33 @@ pub(super) enum LiveBindings {
   #[cfg(feature = "wasi-http")]
   WasiHttpProxy(wasi_http::WasiHttpProxy),
   WasiCliCommand(wasmtime_wasi::p2::bindings::Command),
+}
+/// Per-invocation input overrides for [`WasmPluginHandle::run_wasi_command_with`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WasiCommandInput {
+  pub stdin: Option<Vec<u8>>,
+  pub args: Option<Vec<String>>,
+  pub env: Option<BTreeMap<String, String>>,
+}
+impl WasiCommandInput {
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn with_stdin(mut self, bytes: impl Into<Vec<u8>>) -> Self {
+    self.stdin = Some(bytes.into());
+    self
+  }
+  pub fn with_args(mut self, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    self.args = Some(args.into_iter().map(Into::into).collect());
+    self
+  }
+  pub fn with_env(mut self, env: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>) -> Self {
+    self.env = Some(env.into_iter().map(|(k, v)| (k.into(), v.into())).collect());
+    self
+  }
+  pub(super) fn has_overrides(&self) -> bool {
+    self.stdin.is_some() || self.args.is_some() || self.env.is_some()
+  }
 }
 /// Captured result of executing a `wasi:cli/command` component via [`WasmPluginHandle::run_wasi_command`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,7 +348,7 @@ impl WasmPluginHandle {
     Ok(Some(CheckedOutInstance { live, permit, next_stack, deadline: None, dispose_rx: None }))
   }
   async fn checkout_instance_with_permit<'a, P, F, L>(
-    &self, stage: WasmLifecycleStage, label: &L, try_acq: impl FnOnce() -> Result<P, tokio::sync::TryAcquireError>, acq: impl FnOnce() -> F,
+    &self, stage: WasmLifecycleStage, label: &L, wasi_overrides: Option<WasiCommandInput>, try_acq: impl FnOnce() -> Result<P, tokio::sync::TryAcquireError>, acq: impl FnOnce() -> F,
   ) -> Result<CheckedOutInstance<P>, WasmHostError>
   where
     F: Future<Output = Result<P, tokio::sync::AcquireError>>,
@@ -342,21 +369,23 @@ impl WasmPluginHandle {
         self.map_race_err(stage, label, raced)?.map_err(|_| disposed())?
       }
     };
-    self.finish_checkout(stage, label, permit, next_stack, CallRaceState { timeout, deadline, dispose_rx }).await
+    self.finish_checkout(stage, label, permit, next_stack, CallRaceState { timeout, deadline, dispose_rx }, wasi_overrides).await
   }
   #[cold]
-  async fn checkout_instance_slow<'a, 'b, L>(&'b self, stage: WasmLifecycleStage, label: &L) -> Result<CheckedOutInstance<tokio::sync::SemaphorePermit<'b>>, WasmHostError>
+  async fn checkout_instance_slow<'a, 'b, L>(
+    &'b self, stage: WasmLifecycleStage, label: &L, wasi_overrides: Option<WasiCommandInput>,
+  ) -> Result<CheckedOutInstance<tokio::sync::SemaphorePermit<'b>>, WasmHostError>
   where
     L: Fn() -> Cow<'a, str>,
   {
-    self.checkout_instance_with_permit(stage, label, || self.host.permits.try_acquire(), || self.host.permits.acquire()).await
+    self.checkout_instance_with_permit(stage, label, wasi_overrides, || self.host.permits.try_acquire(), || self.host.permits.acquire()).await
   }
   #[cfg(feature = "wasi-http")]
   async fn checkout_instance_owned<'a, L>(&self, stage: WasmLifecycleStage, label: &L) -> Result<CheckedOutInstance<tokio::sync::OwnedSemaphorePermit>, WasmHostError>
   where
     L: Fn() -> Cow<'a, str>,
   {
-    self.checkout_instance_with_permit(stage, label, || Arc::clone(&self.host.permits).try_acquire_owned(), || Arc::clone(&self.host.permits).acquire_owned()).await
+    self.checkout_instance_with_permit(stage, label, None, || Arc::clone(&self.host.permits).try_acquire_owned(), || Arc::clone(&self.host.permits).acquire_owned()).await
   }
   fn drain_expired_idle(idle: &mut std::collections::VecDeque<LivePluginInstance>, now: tokio::time::Instant) -> Vec<LivePluginInstance> {
     let mut expired = Vec::new();
@@ -367,7 +396,9 @@ impl WasmPluginHandle {
     }
     expired
   }
-  async fn finish_checkout<'a, P, L>(&self, stage: WasmLifecycleStage, label: &L, permit: P, next_stack: ActivePluginStack, race: CallRaceState) -> Result<CheckedOutInstance<P>, WasmHostError>
+  async fn finish_checkout<'a, P, L>(
+    &self, stage: WasmLifecycleStage, label: &L, permit: P, next_stack: ActivePluginStack, race: CallRaceState, wasi_overrides: Option<WasiCommandInput>,
+  ) -> Result<CheckedOutInstance<P>, WasmHostError>
   where
     L: Fn() -> Cow<'a, str>,
   {
@@ -379,7 +410,9 @@ impl WasmPluginHandle {
     if self.host.factory.aborted.load(Ordering::Acquire) {
       return Err(self.state_err(stage, label().as_ref(), "aborted"));
     }
-    let (popped, expired) = if self.host.factory.spec.limits.idle_ttl.is_some() {
+    let (popped, expired) = if wasi_overrides.is_some() {
+      (None, Vec::new())
+    } else if self.host.factory.spec.limits.idle_ttl.is_some() {
       let mut idle = lock(&self.host.idle);
       let expired = Self::drain_expired_idle(&mut idle, tokio::time::Instant::now());
       (idle.pop_back(), expired)
@@ -406,7 +439,7 @@ impl WasmPluginHandle {
         if let Some(dur) = timeout {
           deadline.get_or_insert_with(|| tokio::time::Instant::now().checked_add(dur));
         }
-        let inst_fut = ACTIVE_PLUGIN_STACK.scope(next_stack.clone(), self.host.factory.instantiate_and_apply(true));
+        let inst_fut = ACTIVE_PLUGIN_STACK.scope(next_stack.clone(), self.host.factory.instantiate_and_apply_with(true, wasi_overrides));
         self.map_race_err(stage, label, race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), inst_fut).await)??
       }
     };
@@ -479,10 +512,24 @@ impl WasmPluginHandle {
     F: AsyncFnOnce(&mut LivePluginInstance) -> Result<T, wasmtime::Error>,
     Post: FnOnce(&mut LivePluginInstance, T) -> Result<R, WasmHostError>,
   {
+    self.run_invocation_with_overrides(stage, label, hops, None, f, post).await
+  }
+  async fn run_invocation_with_overrides<'a, T, R, L, F, Post>(
+    &self, stage: WasmLifecycleStage, label: L, hops: u8, wasi_overrides: Option<WasiCommandInput>, f: F, post: Post,
+  ) -> Result<R, WasmHostError>
+  where
+    L: Fn() -> Cow<'a, str>,
+    F: AsyncFnOnce(&mut LivePluginInstance) -> Result<T, wasmtime::Error>,
+    Post: FnOnce(&mut LivePluginInstance, T) -> Result<R, WasmHostError>,
+  {
     let timeout = self.host.factory.spec.limits.max_call_duration;
-    let CheckedOutInstance { mut live, permit, next_stack, mut deadline, mut dispose_rx } = match self.try_checkout_fast(stage, &label)? {
-      Some(checked_out) => checked_out,
-      None => self.checkout_instance_slow(stage, &label).await?,
+    let CheckedOutInstance { mut live, permit, next_stack, mut deadline, mut dispose_rx } = if wasi_overrides.is_none() {
+      match self.try_checkout_fast(stage, &label)? {
+        Some(checked_out) => checked_out,
+        None => self.checkout_instance_slow(stage, &label, None).await?,
+      }
+    } else {
+      self.checkout_instance_slow(stage, &label, wasi_overrides).await?
     };
     let initial_fuel =
       live.arm_invocation(live.limits.initial_fuel, hops).map_err(|err| contextualize_wasmtime_error(&self.plugin_name, stage, Some(label().as_ref()), &self.host.factory.spec.limits, err, None))?;
@@ -606,13 +653,72 @@ impl WasmPluginHandle {
     self.check_return_size(label, bytes.len(), max)?;
     Ok(bytes)
   }
+  fn validate_wasi_command_input(&self, input: &WasiCommandInput, stage: WasmLifecycleStage, label: &str) -> Result<(), WasmHostError> {
+    let spec = &self.host.factory.spec;
+    let (limits, wp) = (&spec.limits, &spec.wasi_policy.policy);
+    let err_ctx = || self.call_err_ctx(stage, label);
+    let denied = |msg: String| WasmHostError::CapabilityDenied(msg).with_context(err_ctx());
+    let invalid = |msg: String| WasmHostError::InvalidManifest(msg).with_context(err_ctx());
+    if let Some(ref stdin) = input.stdin {
+      if !wp.allow_stdin {
+        return Err(denied(format!("plugin \"{}\" is not permitted to receive WASI stdin (wasi.allow_stdin is false)", self.plugin_name)));
+      }
+      self.check_payload_size(stage, || Cow::Borrowed(label), stdin.len(), limits.max_payload_bytes)?;
+    }
+    if let Some(ref args) = input.args {
+      if !limits.wasi_allow_args {
+        return Err(denied(format!("plugin \"{}\" is not permitted to receive WASI args (wasi_allow_args is false)", self.plugin_name)));
+      }
+      if args.len() > limits.max_wasi_args {
+        return Err(denied(format!("plugin \"{}\" WASI args count ({}) exceeds max_wasi_args ({})", self.plugin_name, args.len(), limits.max_wasi_args)));
+      }
+      let mut total = 0usize;
+      for arg in args {
+        if arg.as_bytes().contains(&0) {
+          return Err(invalid("wasi.args entry cannot contain NUL".to_owned()));
+        }
+        total = total.saturating_add(arg.len());
+      }
+      self.check_payload_size(stage, || Cow::Borrowed(label), total, limits.max_payload_bytes)?;
+    }
+    if let Some(ref env) = input.env {
+      if !limits.wasi_allow_env {
+        return Err(denied(format!("plugin \"{}\" is not permitted to receive WASI env (wasi_allow_env is false)", self.plugin_name)));
+      }
+      let merged_count = wp.env.len().saturating_add(env.keys().filter(|k| !wp.env.contains_key(*k)).count());
+      if merged_count > limits.max_wasi_env_entries {
+        return Err(denied(format!("plugin \"{}\" WASI env entry count ({merged_count}) exceeds max_wasi_env_entries ({})", self.plugin_name, limits.max_wasi_env_entries)));
+      }
+      let mut total = 0usize;
+      for (k, v) in env {
+        if k.trim().is_empty() {
+          return Err(invalid("wasi.env key cannot be empty".to_owned()));
+        }
+        if k.as_bytes().iter().any(|&b| b == b'=' || b == 0) {
+          return Err(invalid(format!("wasi.env key {k:?} cannot contain '=' or NUL")));
+        }
+        if v.as_bytes().contains(&0) {
+          return Err(invalid(format!("wasi.env value for key {k:?} cannot contain NUL")));
+        }
+        total = total.saturating_add(k.len()).saturating_add(v.len());
+      }
+      self.check_payload_size(stage, || Cow::Borrowed(label), total, limits.max_payload_bytes)?;
+    }
+    Ok(())
+  }
   pub async fn run_wasi_command(&self) -> Result<WasiCommandOutput, WasmHostError> {
-    let (stage, label) = (WasmLifecycleStage::Call, || Cow::Borrowed("wasi:cli/run.run"));
+    self.run_wasi_command_with(WasiCommandInput::default()).await
+  }
+  pub async fn run_wasi_command_with(&self, input: WasiCommandInput) -> Result<WasiCommandOutput, WasmHostError> {
+    let (stage, label_str) = (WasmLifecycleStage::Call, "wasi:cli/run.run");
+    self.validate_wasi_command_input(&input, stage, label_str)?;
+    let overrides = input.has_overrides().then_some(input);
     self
-      .run_invocation(
+      .run_invocation_with_overrides(
         stage,
-        label,
+        || Cow::Borrowed(label_str),
         0,
+        overrides,
         async |live| {
           let LiveBindings::WasiCliCommand(cmd) = &live.bindings else {
             return Ok(None);
@@ -628,7 +734,7 @@ impl WasmPluginHandle {
         },
         |live, exit_code| {
           let Some(exit_code) = exit_code else {
-            return Err(WasmHostError::GuestError("component does not export wasi:cli/run@0.2.x".to_owned()).with_context(self.call_err_ctx(stage, "wasi:cli/run.run")));
+            return Err(WasmHostError::GuestError("component does not export wasi:cli/run@0.2.x".to_owned()).with_context(self.call_err_ctx(stage, label_str)));
           };
           let (stdout, stderr) = live.store.data_mut().take_stdio_and_emit();
           Ok(WasiCommandOutput { exit_code, stdout, stderr })
