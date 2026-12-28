@@ -6953,11 +6953,28 @@ async fn wave28_wildcard_matching_cursor_cache_invalidation_and_negative_cache()
   ctx.emit::<DotTopic>(&1).unwrap();
   assert_eq!(log_take(&seen), vec!["svc.*.done"]);
 
-  // Bounded cache eviction smoke: query many distinct names via `listeners()`
-  for i in 0..200 {
-    let name = format!("dyn.unmatched.{i}");
-    assert!(ctx.listeners(&name).is_empty());
+  // Bounded cache eviction: insert > 64 shards * 64 entries/shard (4,096) distinct names
+  // via `listeners()` so at least one `resolve_cache` shard deterministically hits
+  // `MAX_WILD_CACHE_PER_SHARD = 64` and executes its eviction branch.
+  for i in 0..2_200 {
+    let unmatched = format!("dyn.unmatched.{i}");
+    assert!(ctx.listeners(&unmatched).is_empty());
+    let matched = format!("svc.evict{i}.done");
+    assert_eq!(ctx.listeners(&matched).len(), 1);
   }
+  // Verify lookups for both wildcard-matched and unmatched names remain accurate after eviction
+  for i in 0..64 {
+    let unmatched = format!("dyn.unmatched.{i}");
+    assert!(ctx.listeners(&unmatched).is_empty(), "unmatched lookup after eviction must remain empty: {unmatched}");
+    let matched = format!("svc.evict{i}.done");
+    assert_eq!(ctx.listeners(&matched).len(), 1, "matched lookup after eviction must still resolve: {matched}");
+  }
+  assert_eq!(ctx.listeners("other.evict").len(), 1);
+  assert!(ctx.listeners("completely.fresh.unmatched").is_empty());
+  ctx.emit::<DotTopic>(&1).unwrap();
+  assert_eq!(log_take(&seen), vec!["svc.*.done"]);
+  ctx.emit::<UnmatchedDot>(&1).unwrap();
+  assert!(log_take(&seen).is_empty());
   assert_eq!(ctx.remove_all_listeners(Some("svc.*.done")), 1);
   ctx.emit::<DotTopic>(&1).unwrap();
   assert!(log_take(&seen).is_empty());
@@ -7342,4 +7359,418 @@ async fn wave29_once_cascade_async_mut_panic_shard_empty_and_wildcard_zero_reten
   for t in threads {
     t.join().unwrap();
   }
+}
+
+#[tokio::test]
+async fn wave30_wildcard_merge_cache_boundary_emit_async_and_emit_mut() {
+  cordis_core::event_key!(AsyncMergeEv => "w30/async/merge", AsyncMode, u32);
+  cordis_core::event_key!(MutMergeEv => "w30/mut/item", MutSyncMode, u32);
+  cordis_core::event_key!(MutAsyncMergeEv => "w30/mut-async/item", MutAsyncMode, Vec<String>);
+
+  // Part A: `emit_async` via `wild_merged[1]` (async + sync wildcards merged with exact listeners)
+  let root = Context::new();
+  let log = log_new();
+
+  // Keep an unrelated async wildcard active so negative transitions exercise `clean_ep[1]`
+  let l_other = Arc::clone(&log);
+  let d_other_async = root
+    .on_pattern_async_default("w30/other/*", move |_| {
+      let l = Arc::clone(&l_other);
+      async move {
+        l.lock().unwrap().push("other-async".to_owned());
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let l_e0 = Arc::clone(&log);
+  let d_e0 = root
+    .on_async::<AsyncMergeEv, _, _>(
+      move |v| {
+        let l = Arc::clone(&l_e0);
+        async move {
+          l.lock().unwrap().push(format!("exact0:{v}"));
+          Ok(())
+        }
+      },
+      opt_p(0),
+    )
+    .unwrap();
+  let l_e10 = Arc::clone(&log);
+  let d_e10 = root
+    .on_async::<AsyncMergeEv, _, _>(
+      move |v| {
+        let l = Arc::clone(&l_e10);
+        async move {
+          l.lock().unwrap().push(format!("exact10:{v}"));
+          Ok(())
+        }
+      },
+      opt_p(10),
+    )
+    .unwrap();
+  let l_e20 = Arc::clone(&log);
+  let d_e20 = root
+    .on_async::<AsyncMergeEv, _, _>(
+      move |v| {
+        let l = Arc::clone(&l_e20);
+        async move {
+          l.lock().unwrap().push(format!("exact20:{v}"));
+          Ok(())
+        }
+      },
+      opt_p(20),
+    )
+    .unwrap();
+
+  // 1. Negative cache prime & hit on `clean_ep[1]`
+  for round in 1..=3u32 {
+    root.emit_async::<AsyncMergeEv>(Arc::new(round)).await.unwrap();
+    assert_eq!(log_take(&log), vec![format!("exact0:{round}"), format!("exact10:{round}"), format!("exact20:{round}")]);
+  }
+
+  // 2. Positive transition into `wild_merged[1]`: mix async wildcard, equal-priority async wildcard, and sync wildcard
+  let sentinel_async = Arc::new(());
+  let weak_async = Arc::downgrade(&sentinel_async);
+  let l_wa5 = Arc::clone(&log);
+  let d_wa5 = root
+    .on_pattern_async(
+      "w30/async/*",
+      move |ev| {
+        let l = Arc::clone(&l_wa5);
+        let _keep = Arc::clone(&sentinel_async);
+        async move {
+          let v = *ev.payload.downcast_ref::<u32>().unwrap();
+          l.lock().unwrap().push(format!("wa5:{}:{v}", ev.name));
+          Ok(())
+        }
+      },
+      opt_p(5),
+    )
+    .unwrap();
+  let l_wa10 = Arc::clone(&log);
+  let d_wa10 = root
+    .on_pattern_async(
+      "w30/async/*",
+      move |ev| {
+        let l = Arc::clone(&l_wa10);
+        async move {
+          let v = *ev.payload.downcast_ref::<u32>().unwrap();
+          l.lock().unwrap().push(format!("wa10:{v}"));
+          Ok(())
+        }
+      },
+      opt_p(10),
+    )
+    .unwrap();
+  let l_ws15 = Arc::clone(&log);
+  let d_ws15 = root
+    .on_pattern(
+      "w30/async/*",
+      move |ev| {
+        let v = *ev.payload.downcast_ref::<u32>().unwrap();
+        l_ws15.lock().unwrap().push(format!("ws15:{v}"));
+        Ok(())
+      },
+      opt_p(15),
+    )
+    .unwrap();
+
+  // First emit populates `wild_merged[1]`; subsequent emits hit cached `wild_merged[1]`.
+  // At equal priority (10), exact precedes wildcard (`exact[i].priority <= wild[j].priority`).
+  for round in 10..=12u32 {
+    root.emit_async::<AsyncMergeEv>(Arc::new(round)).await.unwrap();
+    assert_eq!(
+      log_take(&log),
+      vec![format!("exact0:{round}"), format!("wa5:w30/async/merge:{round}"), format!("exact10:{round}"), format!("wa10:{round}"), format!("ws15:{round}"), format!("exact20:{round}"),]
+    );
+  }
+
+  // `emit_async_parallel` also reads `wild_merged[1]` and invokes all merged listeners
+  root.emit_async_parallel::<AsyncMergeEv>(Arc::new(99), 4).await.unwrap();
+  let mut par_got = log_take(&log);
+  par_got.sort();
+  assert_eq!(par_got, vec!["exact0:99", "exact10:99", "exact20:99", "wa10:99", "wa5:w30/async/merge:99", "ws15:99"]);
+
+  // 3. Invalidation via `once_pattern_async`
+  let l_once = Arc::clone(&log);
+  let _d_once_async = root
+    .once_pattern_async(
+      "w30/async/*",
+      move |ev| {
+        let l = Arc::clone(&l_once);
+        async move {
+          let v = *ev.payload.downcast_ref::<u32>().unwrap();
+          l.lock().unwrap().push(format!("once7:{v}"));
+          Ok(())
+        }
+      },
+      opt_p(7),
+    )
+    .unwrap();
+  root.emit_async::<AsyncMergeEv>(Arc::new(20)).await.unwrap();
+  assert_eq!(log_take(&log), vec!["exact0:20", "wa5:w30/async/merge:20", "once7:20", "exact10:20", "wa10:20", "ws15:20", "exact20:20"]);
+  // After once cleanup bumped `epochs[1]`, cache rebuilds without `once7`
+  root.emit_async::<AsyncMergeEv>(Arc::new(21)).await.unwrap();
+  assert_eq!(log_take(&log), vec!["exact0:21", "wa5:w30/async/merge:21", "exact10:21", "wa10:21", "ws15:21", "exact20:21"]);
+
+  // 4. Invalidation on exact listener dispose + re-add (rebuilds `HookSnap` and `wild_merged[1]`)
+  d_e10.dispose_sync().unwrap();
+  root.emit_async::<AsyncMergeEv>(Arc::new(22)).await.unwrap();
+  assert_eq!(log_take(&log), vec!["exact0:22", "wa5:w30/async/merge:22", "wa10:22", "ws15:22", "exact20:22"]);
+  let l_e12 = Arc::clone(&log);
+  let d_e12 = root
+    .on_async::<AsyncMergeEv, _, _>(
+      move |v| {
+        let l = Arc::clone(&l_e12);
+        async move {
+          l.lock().unwrap().push(format!("exact12:{v}"));
+          Ok(())
+        }
+      },
+      opt_p(12),
+    )
+    .unwrap();
+  root.emit_async::<AsyncMergeEv>(Arc::new(23)).await.unwrap();
+  assert_eq!(log_take(&log), vec!["exact0:23", "wa5:w30/async/merge:23", "wa10:23", "exact12:23", "ws15:23", "exact20:23"]);
+
+  // 5. Negative transition + zero-retention on `wild_merged[1]`
+  d_wa5.dispose_sync().unwrap();
+  d_wa10.dispose_sync().unwrap();
+  d_ws15.dispose_sync().unwrap();
+  // `d_other_async` keeps `wildcards.has_any_for(false)` true, forcing `load_wild_merged(..., false)`
+  // to observe `None`, clear `wild_merged[1]`, and drop the disposed async wildcard closure.
+  root.emit_async::<AsyncMergeEv>(Arc::new(24)).await.unwrap();
+  assert_eq!(log_take(&log), vec!["exact0:24", "exact12:24", "exact20:24"]);
+  assert!(weak_async.upgrade().is_none(), "negative transition must clear HookSnap::wild_merged[1] and drop disposed async wildcard");
+
+  // 6. `remove_all_listeners` invalidation for `wild_merged[1]`
+  let l_rm = Arc::clone(&log);
+  let _d_rm = root
+    .on_pattern_async(
+      "w30/async/*",
+      move |_| {
+        let l = Arc::clone(&l_rm);
+        async move {
+          l.lock().unwrap().push("wa-rm".to_owned());
+          Ok(())
+        }
+      },
+      opt_p(1),
+    )
+    .unwrap();
+  root.emit_async::<AsyncMergeEv>(Arc::new(25)).await.unwrap();
+  assert_eq!(log_take(&log), vec!["exact0:25", "wa-rm", "exact12:25", "exact20:25"]);
+  assert_eq!(root.remove_all_listeners(Some("w30/async/*")), 1);
+  root.emit_async::<AsyncMergeEv>(Arc::new(26)).await.unwrap();
+  assert_eq!(log_take(&log), vec!["exact0:26", "exact12:26", "exact20:26"]);
+
+  d_e0.dispose_sync().unwrap();
+  d_e12.dispose_sync().unwrap();
+  d_e20.dispose_sync().unwrap();
+  d_other_async.dispose_sync().unwrap();
+
+  // Part B: `emit_mut` (`wild_merged[0]`) + isolation from `wild_merged[1]` (`listeners` / async wildcards)
+  let mlog = log_new();
+  let d_other_sync = root.on_pattern_default("w30/unrelated/*", |_| Ok(())).unwrap();
+
+  let ml_e0 = Arc::clone(&mlog);
+  let d_me0 = root
+    .on_mut::<MutMergeEv, _>(
+      move |v, ctrl| {
+        *v += 1;
+        ml_e0.lock().unwrap().push(format!("m0:{v}"));
+        if *v == 101 {
+          ctrl.stop_propagation();
+        }
+        Ok(())
+      },
+      opt_p(0),
+    )
+    .unwrap();
+  let ml_e20 = Arc::clone(&mlog);
+  let d_me20 = root
+    .on_mut::<MutMergeEv, _>(
+      move |v, ctrl| {
+        *v *= 2;
+        ml_e20.lock().unwrap().push(format!("m20:{v}"));
+        if *v == 42 {
+          ctrl.stop_propagation();
+        }
+        Ok(())
+      },
+      opt_p(20),
+    )
+    .unwrap();
+
+  // 1. Negative cache prime & hit on `clean_ep[0]`
+  for _ in 0..3 {
+    let mut payload = 5u32;
+    assert!(!root.emit_mut::<MutMergeEv>(&mut payload).unwrap());
+    assert_eq!(payload, 12);
+    assert_eq!(log_take(&mlog), vec!["m0:6", "m20:12"]);
+  }
+
+  // 2. Async wildcard populates `wild_merged[1]` (via `listeners`) without leaking into `emit_mut` (`wild_merged[0]`)
+  let async_mut_hits = cnt_new();
+  let amh = Arc::clone(&async_mut_hits);
+  let d_mut_async_wild = root
+    .on_pattern_async(
+      "w30/mut/*",
+      move |_| {
+        amh.fetch_add(1, Ordering::SeqCst);
+        async { Ok(()) }
+      },
+      opt_p(10),
+    )
+    .unwrap();
+  // Querying `listeners()` populates `wild_merged[1]` on the same `HookSnap`
+  assert_eq!(root.listeners("w30/mut/item").len(), 3);
+  let mut payload_iso = 5u32;
+  assert!(!root.emit_mut::<MutMergeEv>(&mut payload_iso).unwrap());
+  assert_eq!(payload_iso, 12);
+  assert_eq!(log_take(&mlog), vec!["m0:6", "m20:12"]);
+  assert_eq!(async_mut_hits.load(Ordering::SeqCst), 0, "async wildcard in wild_merged[1] must not fire on emit_mut");
+
+  // 3. Matching sync wildcard populates `wild_merged[0]` alongside `wild_merged[1]`
+  let sentinel_mut = Arc::new(());
+  let weak_mut = Arc::downgrade(&sentinel_mut);
+  let ml_w10 = Arc::clone(&mlog);
+  let d_mw10 = root
+    .on_pattern(
+      "w30/mut/*",
+      move |ev| {
+        let _keep = &sentinel_mut;
+        let seen_v = *ev.payload.downcast_ref::<u32>().unwrap();
+        ml_w10.lock().unwrap().push(format!("mw10:{}:{seen_v}", ev.name));
+        Ok(())
+      },
+      opt_p(10),
+    )
+    .unwrap();
+  // Both `wild_merged[1]` (via `listeners`) and `wild_merged[0]` (via `emit_mut`) coexist cleanly
+  assert_eq!(root.listeners("w30/mut/item").len(), 4);
+  for _ in 0..3 {
+    let mut payload = 5u32;
+    assert!(!root.emit_mut::<MutMergeEv>(&mut payload).unwrap());
+    assert_eq!(payload, 12);
+    assert_eq!(log_take(&mlog), vec!["m0:6", "mw10:w30/mut/item:6", "m20:12"]);
+  }
+  assert_eq!(async_mut_hits.load(Ordering::SeqCst), 0);
+
+  // 4. `stop_propagation()` before vs after wildcard priority on `wild_merged[0]`
+  let mut stop_before = 100u32;
+  assert!(root.emit_mut::<MutMergeEv>(&mut stop_before).unwrap());
+  assert_eq!(stop_before, 101);
+  assert_eq!(log_take(&mlog), vec!["m0:101"]);
+
+  let mut stop_after = 20u32;
+  assert!(root.emit_mut::<MutMergeEv>(&mut stop_after).unwrap());
+  assert_eq!(stop_after, 42);
+  assert_eq!(log_take(&mlog), vec!["m0:21", "mw10:w30/mut/item:21", "m20:42"]);
+
+  // 5. `once_pattern` invalidation on `emit_mut`
+  let ml_once = Arc::clone(&mlog);
+  let _d_m_once = root
+    .once_pattern(
+      "w30/mut/*",
+      move |ev| {
+        let seen_v = *ev.payload.downcast_ref::<u32>().unwrap();
+        ml_once.lock().unwrap().push(format!("monce5:{seen_v}"));
+        Ok(())
+      },
+      opt_p(5),
+    )
+    .unwrap();
+  let mut p_once = 5u32;
+  assert!(!root.emit_mut::<MutMergeEv>(&mut p_once).unwrap());
+  assert_eq!(p_once, 12);
+  assert_eq!(log_take(&mlog), vec!["m0:6", "monce5:6", "mw10:w30/mut/item:6", "m20:12"]);
+  let mut p_after_once = 5u32;
+  assert!(!root.emit_mut::<MutMergeEv>(&mut p_after_once).unwrap());
+  assert_eq!(log_take(&mlog), vec!["m0:6", "mw10:w30/mut/item:6", "m20:12"]);
+
+  // 6. Negative transition + zero-retention on `wild_merged[0]` (and `wild_merged[1]` refresh)
+  d_mw10.dispose_sync().unwrap();
+  let mut p_neg = 5u32;
+  assert!(!root.emit_mut::<MutMergeEv>(&mut p_neg).unwrap());
+  assert_eq!(p_neg, 12);
+  assert_eq!(log_take(&mlog), vec!["m0:6", "m20:12"]);
+  // Refresh `wild_merged[1]` via `listeners()` as well so neither slot retains `d_mw10`
+  assert_eq!(root.listeners("w30/mut/item").len(), 3);
+  assert!(weak_mut.upgrade().is_none(), "negative transition must clear wild_merged slots and drop disposed sync wildcard");
+
+  // 7. Exact `on_mut` listener removal invalidates cached merge cleanly
+  d_me20.dispose_sync().unwrap();
+  let mut p_exact_chg = 5u32;
+  assert!(!root.emit_mut::<MutMergeEv>(&mut p_exact_chg).unwrap());
+  assert_eq!(p_exact_chg, 6);
+  assert_eq!(log_take(&mlog), vec!["m0:6"]);
+
+  d_me0.dispose_sync().unwrap();
+  d_mut_async_wild.dispose_sync().unwrap();
+  d_other_sync.dispose_sync().unwrap();
+
+  // Part C: `emit_mut_async` with sync + async wildcards (cache hit + invalidation)
+  let ma_wild_sync = cnt_new();
+  let ma_wild_async = cnt_new();
+  let mws = Arc::clone(&ma_wild_sync);
+  let mwa = Arc::clone(&ma_wild_async);
+  let d_ma_e0 = root
+    .on_mut_async::<MutAsyncMergeEv, _, _>(
+      |mut v, ctrl| async move {
+        v.push("ma0".to_owned());
+        Ok((v, ctrl))
+      },
+      opt_p(0),
+    )
+    .unwrap();
+  let d_ma_ws = root
+    .on_pattern(
+      "w30/mut-async/*",
+      move |_| {
+        mws.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      },
+      opt_p(5),
+    )
+    .unwrap();
+  let d_ma_wa = root
+    .on_pattern_async(
+      "w30/mut-async/*",
+      move |_| {
+        mwa.fetch_add(1, Ordering::SeqCst);
+        async { Ok(()) }
+      },
+      opt_p(5),
+    )
+    .unwrap();
+  let d_ma_e10 = root
+    .on_mut_async::<MutAsyncMergeEv, _, _>(
+      |mut v, ctrl| async move {
+        v.push("ma10".to_owned());
+        Ok((v, ctrl))
+      },
+      opt_p(10),
+    )
+    .unwrap();
+
+  assert_eq!(root.listeners("w30/mut-async/item").len(), 4);
+  for expected in 1..=2usize {
+    let (out, stopped) = root.emit_mut_async::<MutAsyncMergeEv>(Vec::new()).await.unwrap();
+    assert!(!stopped);
+    assert_eq!(out, vec!["ma0", "ma10"]);
+    assert_eq!(ma_wild_sync.load(Ordering::SeqCst), expected);
+    assert_eq!(ma_wild_async.load(Ordering::SeqCst), 0);
+  }
+  d_ma_ws.dispose_sync().unwrap();
+  let (out, stopped) = root.emit_mut_async::<MutAsyncMergeEv>(Vec::new()).await.unwrap();
+  assert!(!stopped);
+  assert_eq!(out, vec!["ma0", "ma10"]);
+  assert_eq!(ma_wild_sync.load(Ordering::SeqCst), 2);
+  assert_eq!(ma_wild_async.load(Ordering::SeqCst), 0);
+
+  d_ma_wa.dispose_sync().unwrap();
+  d_ma_e0.dispose_sync().unwrap();
+  d_ma_e10.dispose_sync().unwrap();
 }
