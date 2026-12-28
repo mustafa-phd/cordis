@@ -182,15 +182,16 @@ fn happy_eyeballs_interleaves_ipv6_and_ipv4_and_deduplicates() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn happy_eyeballs_race_staggers_concurrent_attempts_and_cancels_losers() {
   use cordis_http::{HAPPY_EYEBALLS_DELAY, happy_eyeballs_race};
   use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
   };
-  use std::time::{Duration, Instant};
+  use std::time::Duration;
   use tokio::sync::Notify;
+  use tokio::time::Instant;
 
   struct CancelFlag(Arc<AtomicBool>);
   impl Drop for CancelFlag {
@@ -362,16 +363,27 @@ async fn pooled_streaming_codecs_roundtrip_empty_single_multi_and_early_drop() {
 
     // 4. Early stream drop must reset pooled encoder with zero data leakage into next stream
     {
-      let leaked = Bytes::from_static(b"SECRET-PREFIX-MUST-NOT-LEAK-INTO-NEXT-STREAM");
-      let inp = stream::unfold(0u8, move |st| {
-        let leaked = leaked.clone();
-        async move {
-          tokio::task::yield_now().await;
-          if st == 0 { Some((Ok::<Bytes, std::io::Error>(leaked), 1)) } else { std::future::pending().await }
+      let prefix = b"SECRET-PREFIX-MUST-NOT-LEAK-INTO-NEXT-STREAM:";
+      let inp = stream::unfold(0usize, move |idx| async move {
+        tokio::task::yield_now().await;
+        if idx >= 64 {
+          return std::future::pending().await;
         }
+        let mut buf = Vec::with_capacity(32 * 1024);
+        buf.extend_from_slice(prefix);
+        let mut x = (idx as u64).wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        while buf.len() < 32 * 1024 {
+          x ^= x << 13;
+          x ^= x >> 7;
+          x ^= x << 17;
+          buf.extend_from_slice(&x.to_le_bytes());
+        }
+        buf.truncate(32 * 1024);
+        Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)), idx + 1))
       });
       let mut cs = codec::compress_stream_native(enc, Box::pin(inp), 16 * 1024, std::convert::identity);
-      let _ = futures_util::FutureExt::now_or_never(cs.next());
+      let first_chunk = cs.next().await.expect("stream encoder must emit a chunk before EOF").expect("ok compressed chunk");
+      assert!(!first_chunk.is_empty(), "{enc:?}: emitted chunk before early drop must be non-empty");
       drop(cs);
     }
     let parts_b: Vec<Bytes> = payload_b.chunks(512).map(Bytes::copy_from_slice).collect();
@@ -412,26 +424,130 @@ async fn pooled_streaming_codecs_roundtrip_empty_single_multi_and_early_drop() {
   assert_eq!(err.expect("ratio bomb must fail").code(), Some(HttpErrorCode::DecodeError));
 }
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+#[tokio::test]
+async fn streaming_codecs_offload_threshold_boundary_roundtrip() {
+  use bytes::Bytes;
+  use cordis_http::{CompressionEncoding, HttpError, codec};
+  use futures_util::{StreamExt, stream};
+
+  const OFFLOAD_THRESHOLD: usize = 16 * 1024;
+  let all_encs = [CompressionEncoding::Gzip, CompressionEncoding::Deflate, CompressionEncoding::Zstd, CompressionEncoding::Br];
+
+  // Deterministic high-entropy payload above the 16 KiB offload threshold so both
+  // compression (>= 16 KiB) and decompression (>= 8 KiB) cross their offload paths.
+  let mut payload = Vec::with_capacity(40 * 1024);
+  let mut state = 0x1234_5678_9abc_def0u64;
+  while payload.len() < 40 * 1024 {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    payload.extend_from_slice(&state.to_le_bytes());
+  }
+  payload.truncate(40 * 1024);
+
+  let roundtrip = |enc: CompressionEncoding, chunks: Vec<Bytes>, yield_between: bool| async move {
+    let inp = stream::unfold((0usize, chunks), move |(idx, chunks)| async move {
+      if idx >= chunks.len() {
+        return None;
+      }
+      if yield_between {
+        tokio::task::yield_now().await;
+      }
+      let c = chunks[idx].clone();
+      Some((Ok::<Bytes, HttpError>(c), (idx + 1, chunks)))
+    });
+    let mut cs = codec::compress_stream(enc, Box::pin(inp), OFFLOAD_THRESHOLD, |e| HttpError::decode_error(e.to_string()));
+    let mut comp_chunks = Vec::new();
+    let mut total_comp = 0usize;
+    while let Some(part) = cs.next().await {
+      let bytes = part.unwrap();
+      total_comp += bytes.len();
+      comp_chunks.push(Ok::<Bytes, HttpError>(bytes));
+    }
+    assert!(total_comp > 8 * 1024, "{enc:?}: expected compressed output > 8 KiB to exercise decompress offload, got {total_comp}");
+    let mut ds = codec::decompress_stream(stream::iter(comp_chunks), &[enc], Some(1024 * 1024), Some(100), std::convert::identity).unwrap();
+    let mut out = Vec::new();
+    while let Some(part) = ds.next().await {
+      out.extend_from_slice(&part.unwrap());
+    }
+    out
+  };
+
+  for enc in all_encs {
+    // 1. Single chunk above 16 KiB offload_threshold (single-batch offload path).
+    let single = roundtrip(enc, vec![Bytes::copy_from_slice(&payload)], false).await;
+    assert_eq!(single, payload, "{enc:?}: single-chunk offload roundtrip mismatch");
+
+    // 2. Multi-chunk stream with each chunk > 16 KiB across .await points (per-chunk + EOF offload).
+    let large_chunks: Vec<Bytes> = payload.chunks(20 * 1024).map(Bytes::copy_from_slice).collect();
+    assert!(large_chunks.iter().all(|c| c.len() > OFFLOAD_THRESHOLD));
+    let multi_large = roundtrip(enc, large_chunks, true).await;
+    assert_eq!(multi_large, payload, "{enc:?}: multi-chunk (>16 KiB) offload roundtrip mismatch");
+
+    // 3. Multi-chunk stream with small chunks summing > 16 KiB (inline chunks + EOF offload).
+    let small_chunks: Vec<Bytes> = payload[..24 * 1024].chunks(4 * 1024).map(Bytes::copy_from_slice).collect();
+    let multi_small = roundtrip(enc, small_chunks, true).await;
+    assert_eq!(multi_small.as_slice(), &payload[..24 * 1024], "{enc:?}: multi-chunk (total >16 KiB) offload roundtrip mismatch");
+  }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn owned_headers_transfer_and_redirect_replay_preserve_semantics() {
   use cordis_http::{HttpConfig, RedirectMode};
   use std::sync::{Arc, Mutex};
 
-  // 1. write_owned_to_ntex works for both unique and shared HttpHeaders into empty and non-empty maps
-  let mut hdrs = HttpHeaders::new();
-  for i in 0..8 {
-    hdrs.set(format!("x-custom-{i}"), format!("val-{i}"));
-  }
-  let mut dst = ntex::http::HeaderMap::new();
-  hdrs.clone().write_owned_to_ntex(&mut dst);
-  assert_eq!(dst.len(), 8);
-  assert_eq!(dst.get("x-custom-7").and_then(|v| v.to_str().ok()), Some("val-7"));
+  // 1. write_owned_to_ntex works for both shared (strong_count > 1) and unique (strong_count == 1)
+  //    HttpHeaders into both empty and pre-populated HeaderMaps.
+  let make_headers = || {
+    let mut h = HttpHeaders::new();
+    for i in 0..8 {
+      h.set(format!("x-custom-{i}"), format!("val-{i}"));
+    }
+    h
+  };
+  let make_populated = || {
+    let mut dst = ntex::http::HeaderMap::new();
+    dst.insert(ntex::http::header::HeaderName::from_static("x-existing"), ntex::http::header::HeaderValue::from_static("keep"));
+    dst.insert(ntex::http::header::HeaderName::from_static("x-custom-0"), ntex::http::header::HeaderValue::from_static("pre-0"));
+    dst
+  };
+  let assert_populated = |dst: &ntex::http::HeaderMap, label: &str| {
+    assert_eq!(dst.len(), 9, "{label}: expected 1 distinct pre-existing + 8 transferred header keys");
+    assert_eq!(dst.iter().count(), 10, "{label}: expected 2 pre-existing + 8 transferred header entries");
+    assert_eq!(dst.get("x-existing").and_then(|v| v.to_str().ok()), Some("keep"), "{label}: existing header must remain intact");
+    let custom0: Vec<&str> = dst.get_all("x-custom-0").map(|v| v.to_str().unwrap()).collect();
+    assert_eq!(custom0, vec!["pre-0", "val-0"], "{label}: overlapping header must preserve existing and append transferred value");
+    for i in 1..8 {
+      assert_eq!(dst.get(format!("x-custom-{i}")).and_then(|v| v.to_str().ok()), Some(format!("val-{i}")).as_deref(), "{label}: missing x-custom-{i}");
+    }
+  };
 
-  let mut dst_unique = ntex::http::HeaderMap::new();
-  hdrs.write_owned_to_ntex(&mut dst_unique);
-  assert_eq!(dst_unique.len(), 8);
-  assert_eq!(dst_unique.get("x-custom-0").and_then(|v| v.to_str().ok()), Some("val-0"));
+  let hdrs = make_headers();
+  // Shared -> empty
+  let mut dst_shared_empty = ntex::http::HeaderMap::new();
+  hdrs.clone().write_owned_to_ntex(&mut dst_shared_empty);
+  assert_eq!(dst_shared_empty.len(), 8);
+  assert_eq!(dst_shared_empty.get("x-custom-0").and_then(|v| v.to_str().ok()), Some("val-0"));
+  assert_eq!(dst_shared_empty.get("x-custom-7").and_then(|v| v.to_str().ok()), Some("val-7"));
+
+  // Shared -> pre-populated
+  let mut dst_shared_populated = make_populated();
+  hdrs.clone().write_owned_to_ntex(&mut dst_shared_populated);
+  assert_populated(&dst_shared_populated, "shared->populated");
+
+  // Unique -> empty
+  let mut dst_unique_empty = ntex::http::HeaderMap::new();
+  hdrs.write_owned_to_ntex(&mut dst_unique_empty);
+  assert_eq!(dst_unique_empty.len(), 8);
+  assert_eq!(dst_unique_empty.get("x-custom-0").and_then(|v| v.to_str().ok()), Some("val-0"));
+  assert_eq!(dst_unique_empty.get("x-custom-7").and_then(|v| v.to_str().ok()), Some("val-7"));
+
+  // Unique -> pre-populated
+  let mut dst_unique_populated = make_populated();
+  make_headers().write_owned_to_ntex(&mut dst_unique_populated);
+  assert_populated(&dst_unique_populated, "unique->populated");
 
   // 2. Shared base headers with static default content-type + 307 replay + 303 downgrade
   let seen = Arc::new(Mutex::new(Vec::<(String, String, Option<String>, Vec<u8>)>::new()));
