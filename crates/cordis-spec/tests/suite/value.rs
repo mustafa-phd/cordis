@@ -508,3 +508,22 @@ fn config_object_o1_remove_backward_shift_collisions_and_large_scale() {
   }
   assert_eq!((big.len(), big.get("post_0"), big.get("post_63")), (64, Some(&cfg_val!(0)), Some(&cfg_val!(63))));
 }
+
+#[test]
+fn serde_guard_fails_closed_on_depth_and_node_limits() {
+  // Over-depth ConfigValue fails closed on both serialize and deserialize
+  let over_depth = nested_array(129);
+  assert_eq!(postcard::to_allocvec(&over_depth), Err(postcard::Error::SerdeSerCustom));
+  let valid_depth = nested_array(128);
+  let valid_bytes = postcard::to_allocvec(&valid_depth).unwrap();
+  assert_eq!(decode_strict::<ConfigValue>(&valid_bytes).unwrap(), valid_depth);
+
+  // Over-node SchemaType fails closed on deserialize
+  let over_nodes = (0..4_100).fold(SchemaType::object(), |b, i| b.optional_field(&format!("f{i}"), SchemaType::boolean())).build();
+  let schema_bytes = postcard::to_allocvec(&over_nodes).unwrap();
+  assert!(postcard::from_bytes::<SchemaType>(&schema_bytes).is_err());
+
+  // Guard state remains clean after failed deserialization
+  let ok_schema = SchemaType::array(SchemaType::integer()).contains(SchemaType::integer_range(Some(1), None)).min_contains(1).max_contains(3).build();
+  assert_rt(&ok_schema);
+}

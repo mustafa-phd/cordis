@@ -15,25 +15,36 @@ pub(super) fn wymix(a: u64, b: u64) -> u64 {
   let r = u128::from(a).wrapping_mul(u128::from(b));
   (r as u64) ^ ((r >> 64) as u64)
 }
-#[cfg(feature = "std")]
 static HASH_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[cfg(feature = "std")]
 #[cold]
 #[inline(never)]
 fn init_hash_seed() -> u64 {
-  use std::{hash::BuildHasher, sync::atomic::Ordering::Relaxed};
-  let s = std::hash::RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15_u64) | 1;
+  use std::sync::atomic::Ordering::Relaxed;
+  #[cfg(feature = "std")]
+  let s = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0x9e37_79b9_7f4a_7c15_u64) | 1;
+  #[cfg(not(feature = "std"))]
+  let s = {
+    let stack = 0u64;
+    wymix(0xcbf2_9ce4_8422_2325 ^ (std::ptr::from_ref(&HASH_SEED) as usize as u64), (std::ptr::from_ref(&stack) as usize as u64) ^ 0x9e37_79b9_7f4a_7c15) | 1
+  };
   HASH_SEED.compare_exchange(0, s, Relaxed, Relaxed).unwrap_or_else(|e| e)
 }
 #[inline(always)]
 pub(super) fn hash_seed() -> u64 {
+  let s = HASH_SEED.load(std::sync::atomic::Ordering::Relaxed);
+  if s != 0 { s } else { init_hash_seed() }
+}
+pub(super) fn unique_hash_seed() -> u64 {
   #[cfg(feature = "std")]
   {
-    let s = HASH_SEED.load(std::sync::atomic::Ordering::Relaxed);
-    if s != 0 { s } else { init_hash_seed() }
+    std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), hash_seed()) | 1
   }
   #[cfg(not(feature = "std"))]
-  0xcbf2_9ce4_8422_2325
+  {
+    static SALT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = SALT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    wymix(hash_seed(), n.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xa076_1d64_78bd_642f) | 1
+  }
 }
 #[cold]
 #[inline(never)]
@@ -137,19 +148,30 @@ impl SlotTable {
       }
     }
   }
+  #[inline(always)]
+  pub(super) fn try_lookup_or_empty<E>(&self, hash: u64, steps: &mut usize, step_err: impl FnOnce() -> E, mut eq: impl FnMut(usize, &mut usize) -> Result<bool, E>) -> Result<Result<usize, usize>, E> {
+    let (slots, tag, Some(mask)) = (&*self.0, ((hash >> 57) as u32) << 24, self.0.len().checked_sub(1)) else { return Ok(Err(0)) };
+    let mut pos = (hash as usize) & mask;
+    loop {
+      if *steps == 0 {
+        return Err(step_err());
+      }
+      *steps -= 1;
+      match slots[pos] {
+        EMPTY_SLOT => return Ok(Err(pos)),
+        s if (s & SLOT_TAG_MASK) == tag && eq((s & SLOT_IDX_MASK) as usize, steps)? => return Ok(Ok((s & SLOT_IDX_MASK) as usize)),
+        _ => pos = (pos + 1) & mask,
+      }
+    }
+  }
 }
 thread_local! { static SERDE_STATE: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) }; }
-pub(super) struct SerdeGuard(u8);
+pub(super) struct SerdeGuard(bool);
 impl Drop for SerdeGuard {
   fn drop(&mut self) {
     _ = SERDE_STATE.try_with(|c| {
       let (d, a, n) = c.get();
-      let next = match self.0 {
-        1 => (d.saturating_sub(1), a, n),
-        2 => (d, a.saturating_sub(1), if a <= 1 { 0 } else { n }),
-        _ => (d, a, n),
-      };
-      c.set(next);
+      c.set(if self.0 { (d, a.saturating_sub(1), if a <= 1 { 0 } else { n }) } else { (d.saturating_sub(1), a, n) });
     });
   }
 }
@@ -160,8 +182,8 @@ impl SerdeGuard {
       let (d, a, n) = c.get();
       if node { (n < MAX_SCHEMA_NODES).then(|| c.set((d, a + 1, n + 1))).is_some() } else { (d < MAX_SCHEMA_DEPTH).then(|| c.set((d + 1, a, n))).is_some() }
     }) {
-      Ok(true) => Ok(Self(1 + u8::from(node))),
-      Err(_) => Ok(Self(0)),
+      Ok(true) => Ok(Self(node)),
+      Err(_) => Err(err("serde guard state unavailable".to_owned())),
       Ok(false) => Err(err(if node { format!("schema node limit exceeded (limit: {MAX_SCHEMA_NODES})") } else { format!("nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})") })),
     }
   }
@@ -195,22 +217,21 @@ impl ConfigObject {
     self.0.as_deref().map_or(&[], |d| &d.0)
   }
   #[inline(always)]
-  pub(super) fn pos(&self, key: &str, hash: Option<u64>) -> Option<usize> {
+  fn pos_slot(&self, key: &str, hash: Option<u64>) -> Option<(usize, usize)> {
     let d = self.0.as_deref()?;
     if d.1.0.is_empty() {
-      d.0.iter().position(|(k, _)| k.as_bytes() == key.as_bytes())
+      d.0.iter().position(|(k, _)| k.as_bytes() == key.as_bytes()).map(|i| (0, i))
     } else {
-      d.1.get_hashed(hash.unwrap_or_else(|| hash_str_with_seed(key, hash_seed())), |i| d.0[i].0.as_bytes() == key.as_bytes())
+      d.1.lookup_slot(hash.unwrap_or_else(|| hash_str_with_seed(key, hash_seed())), |i| d.0[i].0.as_bytes() == key.as_bytes())
     }
   }
   #[inline(always)]
+  pub(super) fn pos(&self, key: &str, hash: Option<u64>) -> Option<usize> {
+    self.pos_slot(key, hash).map(|(_, i)| i)
+  }
+  #[inline(always)]
   pub fn get(&self, key: &str) -> Option<&ConfigValue> {
-    let d = self.0.as_deref()?;
-    if d.1.0.is_empty() {
-      d.0.iter().find_map(|(k, v)| (k.as_bytes() == key.as_bytes()).then_some(v))
-    } else {
-      d.1.get_hashed(hash_str_with_seed(key, hash_seed()), |i| d.0[i].0.as_bytes() == key.as_bytes()).map(|i| &d.0[i].1)
-    }
+    Some(&self.as_slice()[self.pos(key, None)?].1)
   }
   #[inline(always)]
   pub fn contains_key(&self, key: &str) -> bool {
@@ -282,14 +303,7 @@ impl ConfigObject {
     }
   }
   pub fn remove(&mut self, key: &str) -> Option<ConfigValue> {
-    let d = self.0.as_deref()?;
-    let (seed, rem_pos, idx) = if d.1.0.is_empty() {
-      (0, 0, d.0.iter().position(|(k, _)| k.as_bytes() == key.as_bytes())?)
-    } else {
-      let seed = hash_seed();
-      let (sp, idx) = d.1.lookup_slot(hash_str_with_seed(key, seed), |i| d.0[i].0.as_bytes() == key.as_bytes())?;
-      (seed, sp, idx)
-    };
+    let (rem_pos, idx) = self.pos_slot(key, None)?;
     let inner = self.data_mut();
     let indexed = !inner.1.0.is_empty();
     let last_idx = inner.0.len() - 1;
@@ -301,6 +315,7 @@ impl ConfigObject {
       if len <= OBJECT_INDEX_THRESHOLD {
         inner.1 = SlotTable::default();
       } else {
+        let seed = hash_seed();
         if idx != last_idx {
           inner.1.replace_index(hash_str_with_seed(&inner.0[idx].0, seed), last_idx, idx);
         }
@@ -446,6 +461,71 @@ pub fn cmp_i64_f64(i: i64, f: f64) -> Option<Ordering> {
 pub fn deep_equal(a: &ConfigValue, b: &ConfigValue) -> bool {
   eq_flat(a, b).unwrap_or_else(|| eq_with_stack(|st| (st.push((a, b)), true).1))
 }
+pub(super) fn deep_equal_budgeted<'a>(a: &'a ConfigValue, b: &'a ConfigValue, steps: &mut usize) -> Result<bool, bool> {
+  if *steps == 0 {
+    return Err(true);
+  }
+  *steps -= 1;
+  if let Some(eq) = eq_flat(a, b) {
+    return Ok(eq);
+  }
+  let mut st: Vec<(&'a ConfigValue, &'a ConfigValue, usize)> = vec![(a, b, 0)];
+  while let Some((x, y, depth)) = st.pop() {
+    if depth >= MAX_SCHEMA_DEPTH {
+      return Err(false);
+    }
+    let next_d = depth + 1;
+    let mut push = |p: &'a ConfigValue, q: &'a ConfigValue, st: &mut Vec<(&'a ConfigValue, &'a ConfigValue, usize)>| -> Result<bool, bool> {
+      if *steps == 0 {
+        return Err(true);
+      }
+      *steps -= 1;
+      match eq_flat(p, q) {
+        Some(eq) => Ok(eq),
+        None => {
+          if next_d >= MAX_SCHEMA_DEPTH {
+            return Err(false);
+          }
+          st.push((p, q, next_d));
+          Ok(true)
+        }
+      }
+    };
+    match (x, y) {
+      (ConfigValue::Array(xa), ConfigValue::Array(ya)) => {
+        for (p, q) in xa.iter().zip(ya) {
+          if !push(p, q, &mut st)? {
+            return Ok(false);
+          }
+        }
+      }
+      (ConfigValue::Object(xo), ConfigValue::Object(yo)) => {
+        let (xs, ys, mut i) = (xo.as_slice(), yo.as_slice(), 0);
+        while i < xs.len() && ys[i].0.as_bytes() == xs[i].0.as_bytes() {
+          if !push(&xs[i].1, &ys[i].1, &mut st)? {
+            return Ok(false);
+          }
+          i += 1;
+        }
+        if i < xs.len() {
+          let seed = hash_seed();
+          for (k, v) in &xs[i..] {
+            let found = match yo.0.as_deref() {
+              Some(yd) if !yd.1.0.is_empty() => yd.1.get_hashed(hash_str_with_seed(k, seed), |j| yd.0[j].0.as_bytes() == k.as_bytes()).map(|j| &yd.0[j].1),
+              _ => ys.iter().find(|(yk, _)| yk.as_bytes() == k.as_bytes()).map(|(_, yv)| yv),
+            };
+            let Some(yv) = found else { return Ok(false) };
+            if !push(v, yv, &mut st)? {
+              return Ok(false);
+            }
+          }
+        }
+      }
+      _ => return Ok(false),
+    }
+  }
+  Ok(true)
+}
 #[inline(always)]
 fn eq_or_push<'a>(a: &'a ConfigValue, b: &'a ConfigValue, st: &mut Vec<(&'a ConfigValue, &'a ConfigValue)>) -> bool {
   eq_flat(a, b).unwrap_or_else(|| (st.push((a, b)), true).1)
@@ -494,21 +574,40 @@ fn eq_with_stack<'a>(first: impl FnOnce(&mut Vec<(&'a ConfigValue, &'a ConfigVal
   ok
 }
 pub(super) fn hash_config_value(v: &ConfigValue) -> u64 {
-  hash_val_depth(v, 0, hash_seed())
+  hash_val_budgeted(v, 0, hash_seed(), &mut { usize::MAX }).unwrap_or(0x7001)
 }
-fn hash_val_depth(v: &ConfigValue, depth: usize, seed: u64) -> u64 {
+pub(super) fn hash_config_value_budgeted(v: &ConfigValue, seed: u64, steps: &mut usize) -> Result<u64, bool> {
+  hash_val_budgeted(v, 0, seed, steps)
+}
+fn hash_val_budgeted(v: &ConfigValue, depth: usize, seed: u64, steps: &mut usize) -> Result<u64, bool> {
+  if depth >= MAX_SCHEMA_DEPTH {
+    return Err(false);
+  }
+  if *steps == 0 {
+    return Err(true);
+  }
+  *steps -= 1;
   let hi = |i: i64| wymix(0x3002 ^ seed, i as u64);
-  match v {
-    _ if depth >= MAX_SCHEMA_DEPTH => 0x7001,
-    ConfigValue::Null => 0x1001,
-    ConfigValue::Bool(b) => 0x2000 | u64::from(*b),
+  Ok(match v {
+    ConfigValue::Null => wymix(0x1001, seed),
+    ConfigValue::Bool(b) => wymix(0x2000 | u64::from(*b), seed),
     ConfigValue::Int(i) => hi(*i),
-    ConfigValue::Float(f) if f.is_nan() => 0x3001,
+    ConfigValue::Float(f) if f.is_nan() => wymix(0x3001, seed),
     ConfigValue::Float(f) => f64_as_exact_i64(*f).map_or_else(|| wymix(0x3003 ^ seed, f.to_bits()), hi),
     ConfigValue::String(s) => wymix(0x4001, hash_str_with_seed(s, seed)),
-    ConfigValue::Array(items) => items.iter().fold(wymix(0x5001, items.len() as u64), |h, it| wymix(h ^ 0x9e37_79b9_7f4a_7c15, hash_val_depth(it, depth + 1, seed))),
-    ConfigValue::Object(o) => {
-      wymix(0x6002 ^ (o.len() as u64), o.as_slice().iter().fold(0u64, |a, (k, v)| a.wrapping_add(wymix(hash_str_with_seed(k, seed) ^ 0x6001, hash_val_depth(v, depth + 1, seed)))))
+    ConfigValue::Array(items) => {
+      let mut h = wymix(0x5001 ^ seed, items.len() as u64);
+      for it in items {
+        h = wymix(h ^ 0x9e37_79b9_7f4a_7c15, hash_val_budgeted(it, depth + 1, seed, steps)?);
+      }
+      h
     }
-  }
+    ConfigValue::Object(o) => {
+      let mut acc = 0u64;
+      for (k, val) in o.as_slice() {
+        acc = acc.wrapping_add(wymix(hash_str_with_seed(k, seed) ^ 0x6001, hash_val_budgeted(val, depth + 1, seed, steps)?));
+      }
+      wymix(0x6002 ^ seed ^ (o.len() as u64), acc)
+    }
+  })
 }

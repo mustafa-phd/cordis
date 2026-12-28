@@ -61,6 +61,12 @@ pub enum SchemaKind {
     min_items: Option<usize>,
     #[serde(default)]
     unique_items: bool,
+    #[serde(default, with = "guarded")]
+    contains: Option<Box<SchemaType>>,
+    #[serde(default)]
+    min_contains: Option<usize>,
+    #[serde(default)]
+    max_contains: Option<usize>,
   },
   Object {
     #[serde(with = "guarded")]
@@ -117,6 +123,12 @@ pub enum SchemaKind {
     max_items: Option<usize>,
     #[serde(default)]
     unique_items: bool,
+    #[serde(default, with = "guarded")]
+    contains: Option<Box<SchemaType>>,
+    #[serde(default)]
+    min_contains: Option<usize>,
+    #[serde(default)]
+    max_contains: Option<usize>,
   },
   Const(ConfigValue),
   Enum(#[serde(with = "guarded")] Vec<ConfigValue>),
@@ -248,42 +260,88 @@ fn merge_dep_reqs(map: &mut BTreeMap<String, Vec<String>>, trigger: String, reqs
   let deps = map.entry(trigger).or_default();
   reqs.into_iter().for_each(|r| _ = (!deps.contains(&r)).then(|| deps.push(r)));
 }
+#[derive(Debug, Clone, Default)]
+struct SeqBounds {
+  min_items: Option<usize>,
+  max_items: Option<usize>,
+  unique_items: bool,
+  contains: Option<Box<SchemaType>>,
+  min_contains: Option<usize>,
+  max_contains: Option<usize>,
+}
+macro_rules! seq_builder_setters {
+  () => {
+    pub fn min_items(mut self, min: usize) -> Self {
+      self.bounds.min_items = Some(min);
+      self
+    }
+    pub fn max_items(mut self, max: usize) -> Self {
+      self.bounds.max_items = Some(max);
+      self
+    }
+    pub fn unique_items(mut self, unique: bool) -> Self {
+      self.bounds.unique_items = unique;
+      self
+    }
+    pub fn contains(mut self, schema: SchemaType) -> Self {
+      self.bounds.contains = Some(Box::new(schema));
+      self
+    }
+    pub fn min_contains(mut self, min: usize) -> Self {
+      self.bounds.min_contains = Some(min);
+      self
+    }
+    pub fn max_contains(mut self, max: usize) -> Self {
+      self.bounds.max_contains = Some(max);
+      self
+    }
+  };
+}
 #[derive(Debug, Clone)]
 pub struct ArrayBuilder {
   items: SchemaType,
-  max_items: Option<usize>,
-  min_items: Option<usize>,
-  unique_items: bool,
+  bounds: SeqBounds,
 }
 impl ArrayBuilder {
-  builder_setters! {
-    min_items(min: usize) => min_items = Some(min);
-    max_items(max: usize) => max_items = Some(max);
-    unique_items(unique: bool) => unique_items = unique;
-  }
+  seq_builder_setters!();
   pub fn build(self) -> SchemaType {
-    SchemaType::new(SchemaKind::Array { items: Box::new(self.items), max_items: self.max_items, min_items: self.min_items, unique_items: self.unique_items })
+    let b = self.bounds;
+    SchemaType::new(SchemaKind::Array {
+      items: Box::new(self.items),
+      max_items: b.max_items,
+      min_items: b.min_items,
+      unique_items: b.unique_items,
+      contains: b.contains,
+      min_contains: b.min_contains,
+      max_contains: b.max_contains,
+    })
   }
 }
 #[derive(Debug, Clone)]
 pub struct TupleBuilder {
   prefix_items: Vec<SchemaType>,
   rest: TupleRest,
-  min_items: Option<usize>,
-  max_items: Option<usize>,
-  unique_items: bool,
+  bounds: SeqBounds,
 }
 impl TupleBuilder {
   builder_setters! {
     closed() => rest = TupleRest::Closed;
     open() => rest = TupleRest::Open;
     rest(schema: SchemaType) => rest = TupleRest::Schema(Box::new(schema));
-    min_items(min: usize) => min_items = Some(min);
-    max_items(max: usize) => max_items = Some(max);
-    unique_items(unique: bool) => unique_items = unique;
   }
+  seq_builder_setters!();
   pub fn build(self) -> SchemaType {
-    SchemaType::new(SchemaKind::Tuple { prefix_items: self.prefix_items, rest: self.rest, min_items: self.min_items, max_items: self.max_items, unique_items: self.unique_items })
+    let b = self.bounds;
+    SchemaType::new(SchemaKind::Tuple {
+      prefix_items: self.prefix_items,
+      rest: self.rest,
+      min_items: b.min_items,
+      max_items: b.max_items,
+      unique_items: b.unique_items,
+      contains: b.contains,
+      min_contains: b.min_contains,
+      max_contains: b.max_contains,
+    })
   }
 }
 #[derive(Debug, Clone)]
@@ -354,26 +412,32 @@ impl SchemaType {
   pub const fn string_format(format: StringFormat) -> Self {
     Self::new(SchemaKind::String { min_len: None, max_len: None, one_of: None, format: Some(format) })
   }
+  const fn int_bounds(min: Option<i64>, max: Option<i64>, exclusive_min: Option<i64>, exclusive_max: Option<i64>) -> Self {
+    Self::new(SchemaKind::Integer { min, max, exclusive_min, exclusive_max, multiple_of: None })
+  }
+  const fn num_bounds(min: Option<f64>, max: Option<f64>, exclusive_min: Option<f64>, exclusive_max: Option<f64>) -> Self {
+    Self::new(SchemaKind::Number { min, max, integer: false, exclusive_min, exclusive_max, multiple_of: None })
+  }
   pub const fn number() -> Self {
-    Self::number_range(None, None)
+    Self::num_bounds(None, None, None, None)
   }
   pub const fn integer() -> Self {
-    Self::integer_range(None, None)
+    Self::int_bounds(None, None, None, None)
   }
   pub const fn integer_range(min: Option<i64>, max: Option<i64>) -> Self {
-    Self::new(SchemaKind::Integer { min, max, exclusive_min: None, exclusive_max: None, multiple_of: None })
+    Self::int_bounds(min, max, None, None)
   }
   pub const fn number_range(min: Option<f64>, max: Option<f64>) -> Self {
-    Self::new(SchemaKind::Number { min, max, integer: false, exclusive_min: None, exclusive_max: None, multiple_of: None })
+    Self::num_bounds(min, max, None, None)
   }
   pub const fn integer_exclusive_range(exclusive_min: Option<i64>, exclusive_max: Option<i64>) -> Self {
-    Self::new(SchemaKind::Integer { min: None, max: None, exclusive_min, exclusive_max, multiple_of: None })
+    Self::int_bounds(None, None, exclusive_min, exclusive_max)
   }
   pub const fn number_exclusive_range(exclusive_min: Option<f64>, exclusive_max: Option<f64>) -> Self {
-    Self::new(SchemaKind::Number { min: None, max: None, integer: false, exclusive_min, exclusive_max, multiple_of: None })
+    Self::num_bounds(None, None, exclusive_min, exclusive_max)
   }
   pub fn array(items: SchemaType) -> ArrayBuilder {
-    ArrayBuilder { items, max_items: None, min_items: None, unique_items: false }
+    ArrayBuilder { items, bounds: SeqBounds::default() }
   }
   pub fn map(values: SchemaType) -> Self {
     Self::new(SchemaKind::Map { values: Box::new(values), min_properties: None, max_properties: None })
@@ -382,7 +446,7 @@ impl SchemaType {
     ObjectBuilder { fields: BTreeMap::new(), additional: ObjectAdditional::Closed, min_properties: None, max_properties: None, dependent_required: BTreeMap::new(), property_names: None, last: None }
   }
   pub fn tuple(prefix_items: impl Into<Vec<SchemaType>>) -> TupleBuilder {
-    TupleBuilder { prefix_items: prefix_items.into(), rest: TupleRest::Closed, min_items: None, max_items: None, unique_items: false }
+    TupleBuilder { prefix_items: prefix_items.into(), rest: TupleRest::Closed, bounds: SeqBounds::default() }
   }
   pub fn one_of(values: impl IntoIterator<Item = impl Into<String>>) -> Self {
     Self::new(SchemaKind::String { min_len: None, max_len: None, one_of: Some(values.into_iter().map(Into::into).collect()), format: None })
@@ -576,12 +640,32 @@ impl SchemaType {
         let ev = one_of.as_ref().map(|vs| V::Array(vs.iter().cloned().map(V::String).collect()));
         push_opts(out, [("minLength", mn.map(il)), ("maxLength", mx.map(il)), ("format", format.map(|f| V::String(f.as_str().into()))), ("enum", ev)]);
       }
-      SchemaKind::Array { items: it, max_items: mx, min_items: mn, unique_items: uq } => {
-        push_opts(out, [("items", Some(em.node(it, depth + 1))), ("minItems", mn.map(il)), ("maxItems", mx.map(il)), ("uniqueItems", uq.then_some(V::Bool(true)))])
-      }
-      SchemaKind::Tuple { prefix_items, rest, min_items, max_items, unique_items } => {
-        push_opts(out, [("prefixItems", Some(em.build_seq(prefix_items, depth + 1))), ("items", extra(rest.as_opt(), em))]);
-        push_opts(out, [("minItems", min_items.map(il)), ("maxItems", max_items.map(il)), ("uniqueItems", unique_items.then_some(V::Bool(true)))]);
+      SchemaKind::Array { items: it, max_items: mx, min_items: mn, unique_items: uq, contains: ct, min_contains: mnc, max_contains: mxc } => push_opts(
+        out,
+        [
+          ("items", Some(em.node(it, depth + 1))),
+          ("minItems", mn.map(il)),
+          ("maxItems", mx.map(il)),
+          ("uniqueItems", uq.then_some(V::Bool(true))),
+          ("contains", ct.as_deref().map(|s| em.node(s, depth + 1))),
+          ("minContains", mnc.map(il)),
+          ("maxContains", mxc.map(il)),
+        ],
+      ),
+      SchemaKind::Tuple { prefix_items, rest, min_items, max_items, unique_items, contains, min_contains, max_contains } => {
+        push_opts(
+          out,
+          [
+            ("prefixItems", Some(em.build_seq(prefix_items, depth + 1))),
+            ("items", extra(rest.as_opt(), em)),
+            ("minItems", min_items.map(il)),
+            ("maxItems", max_items.map(il)),
+            ("uniqueItems", unique_items.then_some(V::Bool(true))),
+            ("contains", contains.as_deref().map(|s| em.node(s, depth + 1))),
+            ("minContains", min_contains.map(il)),
+            ("maxContains", max_contains.map(il)),
+          ],
+        );
       }
       SchemaKind::Object { fields, additional, min_properties, max_properties, dependent_required: dr } => {
         let cap = fields.len().min(em.0);
