@@ -480,18 +480,20 @@ async fn memory_fs_mkdir_through_symlink_emits_resolved_watch_url() {
 
   let watcher = fs.watch("memory:///real/target/").unwrap();
   let (mut rx, _unsub) = watch_rx(&watcher);
-  for (op_all, path, exp) in [
-    (false, "memory:///links/to_target/sub1", "memory:///real/target/sub1/"),
-    (true, "memory:///links/nested/chain/a/b/c", "memory:///real/target/a/b/c/"),
-    (false, "memory:///real/target/direct", "memory:///real/target/direct/"),
+  for (op_all, path, exps) in [
+    (false, "memory:///links/to_target/sub1", &["memory:///real/target/sub1/"][..]),
+    (true, "memory:///links/nested/chain/a/b/c", &["memory:///real/target/a/", "memory:///real/target/a/b/", "memory:///real/target/a/b/c/"][..]),
+    (false, "memory:///real/target/direct", &["memory:///real/target/direct/"][..]),
   ] {
     if op_all {
       fs.mkdir_all(path).await.unwrap();
     } else {
       fs.mkdir(path).await.unwrap();
     }
-    let ev = recv_timeout(&mut rx).await;
-    assert_eq!((ev.kind, ev.url.as_str()), (WatchEventKind::CreateDir, exp));
+    for &exp in exps {
+      let ev = recv_timeout(&mut rx).await;
+      assert_eq!((ev.kind, ev.url.as_str()), (WatchEventKind::CreateDir, exp));
+    }
   }
   watcher.dispose();
 }
@@ -1994,4 +1996,84 @@ async fn memory_fs_non_recursive_watch_and_prefix_hub() {
     w.dispose();
     w.dispose();
   }
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn memory_fs_watcher_parity_self_events_same_name_and_recursive_mkdir() {
+  let fs = mounted_mem();
+  let nonrec = WatchOptions { debounce_ms: None, filter: None, recursive: false };
+  let nonrec_filt = WatchOptions { debounce_ms: None, filter: Some(WatchFilter::Patterns(vec!["*.rs".into()])), recursive: false };
+
+  // 1. Non-recursive root self-events (including with a WatchFilter configured).
+  fs.mkdir_all("memory:///self_watch/target").await.unwrap();
+  let w_self = fs.watch_with("memory:///self_watch/target/", nonrec.clone()).unwrap();
+  let w_self_filt = fs.watch_with("memory:///self_watch/target/", nonrec_filt).unwrap();
+  let (mut rx_self, _u1) = watch_rx(&w_self);
+  let (mut rx_self_filt, _u2) = watch_rx(&w_self_filt);
+
+  fs.write_file("memory:///self_watch/target/note.txt", "filtered").await.unwrap();
+  let ev_child = recv_timeout(&mut rx_self).await;
+  assert_eq!((ev_child.kind, ev_child.url.as_str()), (WatchEventKind::Create, "memory:///self_watch/target/note.txt"));
+  assert!(rx_self_filt.try_recv().is_err());
+
+  fs.remove("memory:///self_watch/target/note.txt").await.unwrap();
+  let _ = recv_timeout(&mut rx_self).await;
+  assert!(rx_self_filt.try_recv().is_err());
+
+  fs.remove("memory:///self_watch/target").await.unwrap();
+  let ev_self = recv_timeout(&mut rx_self).await;
+  let ev_self_filt = recv_timeout(&mut rx_self_filt).await;
+  assert_eq!((ev_self.kind, ev_self.url.as_str()), (WatchEventKind::RemoveDir, "memory:///self_watch/target/"));
+  assert_eq!(ev_self_filt, ev_self);
+  w_self.dispose();
+  w_self_filt.dispose();
+
+  // 2. Same-name parent/file watch (foo/foo) ignores sibling/parent mutations and tracks only foo/foo.
+  fs.mkdir_all("memory:///same/foo").await.unwrap();
+  fs.write_file("memory:///same/foo/foo", "v1").await.unwrap();
+  let w_same = fs.watch_with("memory:///same/foo/foo", nonrec.clone()).unwrap();
+  let (mut rx_same, _u3) = watch_rx(&w_same);
+
+  fs.write_file("memory:///same/foo/other.txt", "x").await.unwrap();
+  fs.remove("memory:///same/foo/other.txt").await.unwrap();
+  assert!(rx_same.try_recv().is_err());
+
+  fs.write_file("memory:///same/foo/foo", "v2").await.unwrap();
+  let ev_mod = recv_timeout(&mut rx_same).await;
+  assert_eq!((ev_mod.kind, ev_mod.url.as_str()), (WatchEventKind::Modify, "memory:///same/foo/foo"));
+
+  fs.remove("memory:///same/foo/foo").await.unwrap();
+  let ev_rm = recv_timeout(&mut rx_same).await;
+  assert_eq!((ev_rm.kind, ev_rm.url.as_str()), (WatchEventKind::Remove, "memory:///same/foo/foo"));
+  w_same.dispose();
+
+  // 3. Recursive mkdir emits per-segment CreateDir in creation order (none for existing segments)
+  //    and notifies non-recursive ancestor watchers for newly created direct children.
+  fs.mkdir_all("memory:///anc/existing").await.unwrap();
+  let w_anc_nr = fs.watch_with("memory:///anc/", nonrec).unwrap();
+  let w_anc_rec = fs.watch("memory:///anc/").unwrap();
+  let (mut rx_anc_nr, _u4) = watch_rx(&w_anc_nr);
+  let (mut rx_anc_rec, _u5) = watch_rx(&w_anc_rec);
+
+  fs.mkdir_all("memory:///anc/existing/mid/leaf").await.unwrap();
+  assert!(rx_anc_nr.try_recv().is_err(), "existing segment must not notify non-recursive ancestor");
+  for exp in ["memory:///anc/existing/mid/", "memory:///anc/existing/mid/leaf/"] {
+    let ev = recv_timeout(&mut rx_anc_rec).await;
+    assert_eq!((ev.kind, ev.url.as_str()), (WatchEventKind::CreateDir, exp));
+  }
+  assert!(rx_anc_rec.try_recv().is_err());
+
+  fs.mkdir_all("memory:///anc/fresh/mid/leaf").await.unwrap();
+  let ev_nr = recv_timeout(&mut rx_anc_nr).await;
+  assert_eq!((ev_nr.kind, ev_nr.url.as_str()), (WatchEventKind::CreateDir, "memory:///anc/fresh/"));
+  assert!(rx_anc_nr.try_recv().is_err());
+  for exp in ["memory:///anc/fresh/", "memory:///anc/fresh/mid/", "memory:///anc/fresh/mid/leaf/"] {
+    let ev = recv_timeout(&mut rx_anc_rec).await;
+    assert_eq!((ev.kind, ev.url.as_str()), (WatchEventKind::CreateDir, exp));
+  }
+  assert!(rx_anc_rec.try_recv().is_err());
+
+  w_anc_nr.dispose();
+  w_anc_rec.dispose();
 }
