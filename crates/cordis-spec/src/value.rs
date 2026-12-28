@@ -461,7 +461,10 @@ pub fn cmp_i64_f64(i: i64, f: f64) -> Option<Ordering> {
 pub fn deep_equal(a: &ConfigValue, b: &ConfigValue) -> bool {
   eq_flat(a, b).unwrap_or_else(|| eq_with_stack(|st| (st.push((a, b)), true).1))
 }
-pub(super) fn deep_equal_budgeted<'a>(a: &'a ConfigValue, b: &'a ConfigValue, steps: &mut usize) -> Result<bool, bool> {
+pub(super) fn deep_equal_budgeted<'a>(a: &'a ConfigValue, b: &'a ConfigValue, depth: usize, steps: &mut usize) -> Result<bool, bool> {
+  if depth >= MAX_SCHEMA_DEPTH {
+    return Err(false);
+  }
   if *steps == 0 {
     return Err(true);
   }
@@ -469,12 +472,9 @@ pub(super) fn deep_equal_budgeted<'a>(a: &'a ConfigValue, b: &'a ConfigValue, st
   if let Some(eq) = eq_flat(a, b) {
     return Ok(eq);
   }
-  let mut st: Vec<(&'a ConfigValue, &'a ConfigValue, usize)> = vec![(a, b, 0)];
-  while let Some((x, y, depth)) = st.pop() {
-    if depth >= MAX_SCHEMA_DEPTH {
-      return Err(false);
-    }
-    let next_d = depth + 1;
+  let mut st: Vec<(&'a ConfigValue, &'a ConfigValue, usize)> = vec![(a, b, depth)];
+  while let Some((x, y, cur_d)) = st.pop() {
+    let next_d = cur_d + 1;
     let mut push = |p: &'a ConfigValue, q: &'a ConfigValue, st: &mut Vec<(&'a ConfigValue, &'a ConfigValue, usize)>| -> Result<bool, bool> {
       if *steps == 0 {
         return Err(true);
@@ -573,13 +573,7 @@ fn eq_with_stack<'a>(first: impl FnOnce(&mut Vec<(&'a ConfigValue, &'a ConfigVal
   }
   ok
 }
-pub(super) fn hash_config_value(v: &ConfigValue) -> u64 {
-  hash_val_budgeted(v, 0, hash_seed(), &mut { usize::MAX }).unwrap_or(0x7001)
-}
-pub(super) fn hash_config_value_budgeted(v: &ConfigValue, seed: u64, steps: &mut usize) -> Result<u64, bool> {
-  hash_val_budgeted(v, 0, seed, steps)
-}
-fn hash_val_budgeted(v: &ConfigValue, depth: usize, seed: u64, steps: &mut usize) -> Result<u64, bool> {
+pub(super) fn hash_config_value_budgeted(v: &ConfigValue, depth: usize, seed: u64, steps: &mut usize) -> Result<u64, bool> {
   if depth >= MAX_SCHEMA_DEPTH {
     return Err(false);
   }
@@ -598,14 +592,14 @@ fn hash_val_budgeted(v: &ConfigValue, depth: usize, seed: u64, steps: &mut usize
     ConfigValue::Array(items) => {
       let mut h = wymix(0x5001 ^ seed, items.len() as u64);
       for it in items {
-        h = wymix(h ^ 0x9e37_79b9_7f4a_7c15, hash_val_budgeted(it, depth + 1, seed, steps)?);
+        h = wymix(h ^ 0x9e37_79b9_7f4a_7c15, hash_config_value_budgeted(it, depth + 1, seed, steps)?);
       }
       h
     }
     ConfigValue::Object(o) => {
       let mut acc = 0u64;
       for (k, val) in o.as_slice() {
-        acc = acc.wrapping_add(wymix(hash_str_with_seed(k, seed) ^ 0x6001, hash_val_budgeted(val, depth + 1, seed, steps)?));
+        acc = acc.wrapping_add(wymix(hash_str_with_seed(k, seed) ^ 0x6001, hash_config_value_budgeted(val, depth + 1, seed, steps)?));
       }
       wymix(0x6002 ^ seed ^ (o.len() as u64), acc)
     }
