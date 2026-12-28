@@ -7,8 +7,8 @@ use crate::error::{BoundedSeqSeed, BoundedStrSeed, ErrorSlot, IntegrityError, ch
 use crate::hash::{Blake3Hash, StackBlake3Hasher, blake3_hash_postcard};
 use crate::merkle::{MAX_MERKLE_PROOF_LEN, MerkleConsistencyProof, MerkleFrontier, MerkleInclusionProof, largest_power_of_two_less_than, merkle_empty_root, merkle_leaf_hash, merkle_node_hash};
 use crate::tile::{
-  MAX_TILE_LEVEL, MemoryLevels, MerkleTileStore, ProofTileCache, TILE_WIDTH, TileWrite, build_consistency_subproof_with, build_inclusion_path_with, format_tile_path, merkle_complete_root,
-  tile_complete_subtree_hash, tile_coords, tile_merkle_root, tile_subtree_hash_with,
+  DataTileAppend, MAX_TILE_LEVEL, MemoryLevels, MerkleTileStore, ProofTileCache, TILE_WIDTH, TileAppend, build_consistency_subproof_with, build_inclusion_path_with, encode_data_tile_entry_into,
+  format_tile_path, merkle_complete_root, tile_complete_subtree_hash, tile_coords, tile_merkle_root, tile_subtree_hash_with, write_data_tile_header,
 };
 #[cfg(feature = "c2sp")]
 pub use crate::witness::*;
@@ -182,10 +182,51 @@ impl<'de> de::DeserializeSeed<'de> for LedgerSeed<'_> {
   }
 }
 #[derive(Clone)]
+struct ActiveDataTile {
+  index: u64,
+  entries: Vec<LedgerEntry>,
+  payload: Vec<u8>,
+  entry_ends: Vec<usize>,
+  hdr_off: usize,
+}
+impl ActiveDataTile {
+  fn new(index: u64) -> Self {
+    let mut payload = Vec::with_capacity(256);
+    payload.extend_from_slice(&[0, 0]);
+    Self { index, entries: Vec::with_capacity(TILE_WIDTH), payload, entry_ends: Vec::with_capacity(TILE_WIDTH), hdr_off: 1 }
+  }
+  fn from_existing(index: u64, entries: Vec<LedgerEntry>) -> Result<Self, IntegrityError> {
+    let mut active = Self::new(index);
+    for (i, entry) in entries.iter().enumerate() {
+      let end = encode_data_tile_entry_into(entry, &mut active.payload, i + 1)?;
+      active.entry_ends.push(end);
+    }
+    active.hdr_off = write_data_tile_header(&mut active.payload, entries.len());
+    active.entries = entries;
+    active.entries.reserve(TILE_WIDTH.saturating_sub(active.entries.len()));
+    Ok(active)
+  }
+  fn push_entry(&mut self, entry: &LedgerEntry) -> Result<usize, IntegrityError> {
+    let prev_end = self.entry_ends.last().copied().unwrap_or(0);
+    let next_width = self.entries.len() + 1;
+    let new_end = encode_data_tile_entry_into(entry, &mut self.payload, next_width)?;
+    self.entry_ends.push(new_end);
+    self.entries.push(entry.clone());
+    self.hdr_off = write_data_tile_header(&mut self.payload, next_width);
+    Ok(prev_end)
+  }
+  fn encoded_tile(&self) -> &[u8] {
+    &self.payload[self.hdr_off..]
+  }
+  fn encoded_entry(&self, prev_end: usize) -> &[u8] {
+    &self.payload[2 + prev_end..]
+  }
+}
+#[derive(Clone)]
 enum LedgerTileStore {
   None,
   Memory(Box<MemoryLevels>),
-  External { store: Arc<dyn MerkleTileStore>, active: Vec<Option<(u64, Vec<Blake3Hash>)>>, active_data: Option<(u64, Vec<LedgerEntry>)> },
+  External { store: Arc<dyn MerkleTileStore>, active: Vec<Option<(u64, Vec<Blake3Hash>)>>, active_data: Option<ActiveDataTile> },
 }
 impl LedgerTileStore {
   fn append_leaf(&mut self, entry: &LedgerEntry, mut cur: Blake3Hash) -> Result<(), IntegrityError> {
@@ -193,18 +234,17 @@ impl LedgerTileStore {
       Self::None => Ok(()),
       Self::Memory(levels) => (levels.push_leaf_entry(entry.clone(), cur), Ok(())).1,
       Self::External { store, active, active_data } => {
-        let (seq, mut prepared, mut prepared_data) = (entry.seq, Vec::new(), None::<(u64, Vec<LedgerEntry>)>);
+        let (seq, mut prepared, mut prepared_len, mut prepared_data) = (entry.seq, [const { None::<(u8, u64, usize, Blake3Hash, Vec<Blake3Hash>)> }; 8], 0usize, None::<(ActiveDataTile, usize)>);
         let res = (|| -> Result<(), IntegrityError> {
           let (data_idx, data_off) = (seq >> 8, (seq & 0xFF) as usize);
-          let maybe_entries = match active_data.take_if(|(idx, e)| *idx == data_idx && e.len() == data_off) {
-            Some((_, e)) => Some(e),
-            None if data_off == 0 => Some(Vec::with_capacity(TILE_WIDTH)),
-            None => store.read_data_tile(data_idx, data_off)?,
+          let maybe_data = match active_data.take_if(|d| d.index == data_idx && d.entries.len() == data_off) {
+            Some(d) => Some(d),
+            None if data_off == 0 => Some(ActiveDataTile::new(data_idx)),
+            None => store.read_data_tile(data_idx, data_off)?.map(|entries| ActiveDataTile::from_existing(data_idx, entries)).transpose()?,
           };
-          if let Some(mut entries) = maybe_entries {
-            entries.reserve(TILE_WIDTH.saturating_sub(entries.len()));
-            entries.push(entry.clone());
-            prepared_data = Some((data_idx, entries));
+          if let Some(mut data) = maybe_data {
+            let prev_end = data.push_entry(entry)?;
+            prepared_data = Some((data, prev_end));
           }
           for level in 0..=MAX_TILE_LEVEL {
             let (global_idx, lvl) = (seq >> (8 * u32::from(level)), usize::from(level));
@@ -217,21 +257,30 @@ impl LedgerTileStore {
                 .ok_or_else(|| IntegrityError::Io { path: format_tile_path("", level, tile_idx, off).unwrap_or_default(), message: "missing partial tile in attached tile store".into() })?,
             };
             hashes.reserve(TILE_WIDTH.saturating_sub(hashes.len()));
-            hashes.push(cur);
+            let appended_hash = cur;
+            hashes.push(appended_hash);
             let done = hashes.len() == TILE_WIDTH;
             done.then(|| cur = merkle_complete_root(&hashes));
-            prepared.push((level, tile_idx, hashes));
+            prepared[prepared_len] = Some((level, tile_idx, off, appended_hash, hashes));
+            prepared_len += 1;
             let true = done else { break };
           }
-          let writes: Vec<_> = prepared.iter().rev().map(|(l, idx, h)| TileWrite { level: *l, index: *idx, hashes: h }).collect();
-          store.write_tiles_with_data(&writes, prepared_data.as_ref().map(|(idx, e)| (*idx, e.as_slice())))
+          let mut appends = [TileAppend { level: 0, index: 0, prior_width: 0, hash: Blake3Hash::ZERO, hashes: &[] }; 8];
+          for (dst, slot) in appends[..prepared_len].iter_mut().zip(prepared[..prepared_len].iter().rev()) {
+            let (l, idx, prior_width, hash, h) = slot.as_ref().expect("populated prepared slot");
+            *dst = TileAppend { level: *l, index: *idx, prior_width: *prior_width, hash: *hash, hashes: h };
+          }
+          let data_append = prepared_data
+            .as_ref()
+            .map(|(d, prev_end)| DataTileAppend::new(d.index, d.entries.len() - 1, entry, &d.entries, Some(d.encoded_entry(*prev_end))).with_encoded_tile(d.encoded_tile(), &d.entry_ends));
+          store.append_tiles_with_data(&appends[..prepared_len], data_append)
         })();
         if res.is_ok() {
-          *active_data = prepared_data.filter(|(_, e)| e.len() != TILE_WIDTH);
+          *active_data = prepared_data.map(|(d, _)| d).filter(|d| d.entries.len() != TILE_WIDTH);
         } else {
           *active_data = None;
         }
-        for (lvl_u8, idx, h) in prepared {
+        for (lvl_u8, idx, _, _, h) in prepared.into_iter().take(prepared_len).flatten() {
           let lvl = usize::from(lvl_u8);
           if res.is_ok() {
             (active.len() <= lvl).then(|| active.resize_with(lvl + 1, || None));
@@ -254,7 +303,7 @@ impl LedgerTileStore {
         (entry, leaf)
       }
       Self::External { store, active, active_data } => {
-        let entry = if let Some(e) = active_data.as_ref().filter(|(idx, e)| *idx == tile_idx && e.len() > off).map(|(_, e)| e[off].clone()) {
+        let entry = if let Some(e) = active_data.as_ref().filter(|d| d.index == tile_idx && d.entries.len() > off).map(|d| d.entries[off].clone()) {
           e
         } else if let Some(e) = store.read_data_tile(tile_idx, width)?.and_then(|mut v| (off < v.len()).then(|| v.swap_remove(off))) {
           e
