@@ -1147,46 +1147,23 @@ impl TopicBuckets {
   }
 }
 type TopicBucket = (u64, TopicBuckets);
-type WildCache = (u64, Option<Arc<[Arc<HookEntry>]>>);
-static EMPTY_WILD_CACHE: LazyLock<Arc<WildCache>> = LazyLock::new(|| Arc::new((0, None)));
 
 struct HookSnap {
   fast: Option<AnyBox>,
   dispose_epoch: u64,
   all_unscoped: bool,
-  wild: [(AtomicU64, ArcSwap<WildCache>); 2],
   entries: Arc<[Arc<HookEntry>]>,
   scopes: Box<[ScopeTag]>,
 }
 impl HookSnap {
   #[inline]
   fn load_wild_merged(&self, name: &str, wildcards: &WildcardRegistry, sync_only: bool) -> Option<Arc<[Arc<HookEntry>]>> {
-    let cur_epoch = if wildcards.has_any_for(sync_only) { wildcards.epoch_for(sync_only) } else { 0 };
-    let (clean_ep, slot) = &self.wild[usize::from(!sync_only)];
-    if cur_epoch == 0 || clean_ep.load(Ordering::Acquire) == cur_epoch {
+    if !wildcards.has_any_for(sync_only) {
       return None;
     }
-    let cur = slot.load();
-    if cur.0 == cur_epoch {
-      return cur.1.clone();
-    }
-    let had_merged = cur.1.is_some();
-    drop(cur);
-    let merged = wildcards
-      .has_any_for(sync_only)
-      .then(|| {
-        let idx = wildcards.load_index();
-        let matched = idx.matching_entries(name);
-        (!matched.is_empty()).then(|| merge_by_priority_filtered(&self.entries, &matched, sync_only)).flatten()
-      })
-      .flatten();
-    if wildcards.epoch_for(sync_only) == cur_epoch {
-      match &merged {
-        None => (clean_ep.store(cur_epoch, Ordering::Release), had_merged.then(|| slot.store(Arc::clone(&EMPTY_WILD_CACHE)))).0,
-        Some(_) => slot.store(Arc::new((cur_epoch, merged.clone()))),
-      }
-    }
-    merged
+    let idx = wildcards.load_index();
+    let matched = idx.matching_entries(name);
+    (!matched.is_empty()).then(|| merge_by_priority_filtered(&self.entries, &matched, sync_only)).flatten()
   }
 }
 
@@ -1204,8 +1181,7 @@ fn build_hook_snap(by_prio: &TopicBuckets, bus_dispose_epoch: &AtomicU64) -> Hoo
       _ => None,
     })
     .flatten();
-  let wild = [(); 2].map(|()| (AtomicU64::new(0), ArcSwap::new(Arc::clone(&EMPTY_WILD_CACHE))));
-  HookSnap { fast, dispose_epoch, all_unscoped, wild, entries: v.into(), scopes }
+  HookSnap { fast, dispose_epoch, all_unscoped, entries: v.into(), scopes }
 }
 
 struct DirtyBuckets<K> {
@@ -1474,51 +1450,30 @@ static EMPTY_WILD_INDEX: LazyLock<Arc<WildcardIndex>> = LazyLock::new(|| Arc::ne
 #[repr(align(64))]
 struct WildcardRegistry {
   counts: [AtomicUsize; 2],
-  epochs: [AtomicU64; 2],
   locks: [Mutex<()>; 2],
   store: BucketStore<WildcardKey, WildcardIndex>,
 }
 impl Default for WildcardRegistry {
   fn default() -> Self {
-    Self { counts: Default::default(), epochs: Default::default(), locks: Default::default(), store: BucketStore::with_initial(Arc::clone(&EMPTY_WILD_INDEX)) }
+    Self { counts: Default::default(), locks: Default::default(), store: BucketStore::with_initial(Arc::clone(&EMPTY_WILD_INDEX)) }
   }
 }
 impl WildcardRegistry {
   fn has_any_for(&self, sync_only: bool) -> bool {
     self.counts[0].load(Ordering::Acquire) > 0 || (!sync_only && self.counts[1].load(Ordering::Acquire) > 0)
   }
-  fn epoch_for(&self, sync_only: bool) -> u64 {
-    self.epochs[usize::from(!sync_only)].load(Ordering::Acquire)
-  }
   #[inline]
   fn load_index(&self) -> arc_swap::Guard<Arc<WildcardIndex>> {
     self.store.load_snap_versioned(Self::apply_dirty).0
   }
-  fn bump_epochs(&self, has_sync: bool) {
-    if has_sync {
-      self.epochs[0].fetch_add(1, Ordering::Release);
-    }
-    self.epochs[1].fetch_add(1, Ordering::Release);
-  }
   fn insert(&self, wk: WildcardKey, priority: i32, entry: Arc<HookEntry>, prepend: bool, max_guard: Option<(usize, u64)>) -> Option<usize> {
-    let is_sync = (entry.handler.wild_bits() & 1) != 0;
-    let c = self.store.insert_with(wk, priority, entry, prepend, max_guard, |wk| HookSlot::Wildcard(wk.clone(), priority));
-    self.bump_epochs(is_sync);
-    c
+    self.store.insert_with(wk, priority, entry, prepend, max_guard, |wk| HookSlot::Wildcard(wk.clone(), priority))
   }
   fn remove_items(&self, items: &[(&WildcardKey, i32, &HookEntry)]) -> bool {
-    if !self.store.remove_items(items, None::<fn(&mut Arc<WildcardIndex>) -> bool>) {
-      return false;
-    }
-    self.bump_epochs(items.iter().any(|(_, _, e)| (e.handler.wild_bits() & 1) != 0));
-    true
+    self.store.remove_items(items, None::<fn(&mut Arc<WildcardIndex>) -> bool>)
   }
   fn remove_matching(&self, key: Option<&WildcardKey>, pred: impl FnMut(&HookEntry) -> bool) -> Vec<Arc<HookEntry>> {
-    let r = self.store.remove_matching(key, pred, None::<fn(&mut Arc<WildcardIndex>, &[WildcardKey]) -> bool>);
-    if !r.is_empty() {
-      self.bump_epochs(r.iter().any(|e| (e.handler.wild_bits() & 1) != 0));
-    }
-    r
+    self.store.remove_matching(key, pred, None::<fn(&mut Arc<WildcardIndex>, &[WildcardKey]) -> bool>)
   }
   fn apply_dirty(st: &mut DirtyBuckets<WildcardKey>, mut cur: Arc<WildcardIndex>) -> Arc<WildcardIndex> {
     let next = Arc::make_mut(&mut cur);
