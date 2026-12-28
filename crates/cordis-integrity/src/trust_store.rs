@@ -1,12 +1,12 @@
 use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_canonical_seed_with_limits, encode_postcard_into_bounded};
 use crate::error::{BoundedSeqSeed, BoundedStrSeed, ErrorSlot, IntegrityError, check_bounded_str, check_limit, check_version, map_encode_bounded_err, ser_err, slot_check};
-use crate::fxhash::FxHashMap;
 use crate::hash::{Blake3Hash, StackBlake3Hasher};
 use crate::pqc::{ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, MlDsa65PublicKeySeed, MlDsa65SecretKey, SignedEnvelope, SignedEnvelopeSeed, current_unix_secs};
 use serde::de;
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
-use std::collections::hash_map::Entry;
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::fmt;
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 
@@ -17,7 +17,7 @@ const TRUST_STORE_UPDATE_DOMAIN: &[u8] = b"cordis:integrity:trust-store-update:v
 const TRUST_STORE_UPDATE_LABEL: &str = "trust store update";
 const FLAG_HAS_NOT_BEFORE: u8 = 1 << 6;
 const FLAG_HAS_EXPIRES_AT: u8 = 1 << 7;
-type Blake3Map<V> = FxHashMap<Blake3Hash, V>;
+type Blake3Map<V> = BTreeMap<Blake3Hash, V>;
 type ValidityWindow = (Option<u64>, Option<u64>);
 pub(crate) fn validate_c2sp_signer_name(signer_name: &str) -> Result<(), IntegrityError> {
   check_bounded_str(signer_name.len(), MAX_C2SP_SIGNER_NAME_BYTES, "C2SP signer name bytes", Some("C2SP signer name cannot be empty"))?;
@@ -109,24 +109,11 @@ fn intersect_roles(id: &Blake3Hash, a: KeyRoles, b: KeyRoles) -> Result<KeyRoles
   let next = a & b;
   (!next.is_empty()).then_some(next).ok_or_else(|| IntegrityError::InvalidKey(format!("disjoint roles for ML-DSA-65 key {id}: {a} & {b} yields NONE")))
 }
-#[cfg(feature = "ledger")]
-fn key_prefix(id: &Blake3Hash) -> [u8; 4] {
-  let [b0, b1, b2, b3, ..] = *id.as_bytes();
-  [b0, b1, b2, b3]
-}
-#[cfg(feature = "ledger")]
-fn unindex_prefix_map(prefix_index: &mut FxHashMap<[u8; 4], Vec<Blake3Hash>>, id: &Blake3Hash) {
-  let Entry::Occupied(mut occ) = prefix_index.entry(key_prefix(id)) else { return };
-  occ.get_mut().retain(|x| x != id);
-  occ.get().is_empty().then(|| occ.remove());
-}
-/// O(1) ML-DSA-65 trust store with permanent revocation tracking, optional key validity windows,
-/// optional canonical witness signer-name bindings, and canonical sorted serde.
+/// Canonical sorted ML-DSA-65 trust store with permanent revocation tracking, optional key validity windows,
+/// optional canonical witness signer-name bindings, and zero-allocation canonical serde.
 #[derive(Debug, Clone, Default)]
 pub struct TrustStore {
   entries: Blake3Map<Option<TrustStoreEntry>>,
-  #[cfg(feature = "ledger")]
-  prefix_index: FxHashMap<[u8; 4], Vec<Blake3Hash>>,
   signer_names: Blake3Map<String>,
   active_len: usize,
   revoked_len: usize,
@@ -182,20 +169,12 @@ impl TrustStore {
     self
   }
   #[cfg(feature = "ledger")]
-  fn index_prefix(&mut self, id: Blake3Hash) {
-    let ids = self.prefix_index.entry(key_prefix(&id)).or_default();
-    (!ids.contains(&id)).then(|| ids.push(id));
-  }
-  #[cfg(not(feature = "ledger"))]
-  fn index_prefix(&mut self, _: Blake3Hash) {}
-  #[cfg(feature = "ledger")]
-  pub(crate) fn key_ids_by_prefix(&self, prefix: [u8; 4]) -> &[Blake3Hash] {
-    self.prefix_index.get(&prefix).map_or(&[], Vec::as_slice)
-  }
-  fn insert_active_unchecked(&mut self, id: Blake3Hash, entry: TrustStoreEntry) {
-    self.entries.insert(id, Some(entry));
-    self.active_len += 1;
-    self.index_prefix(id);
+  pub(crate) fn key_ids_by_prefix(&self, prefix: [u8; 4]) -> impl Iterator<Item = &Blake3Hash> {
+    let mut lo = [0u8; 32];
+    let mut hi = [0xFFu8; 32];
+    lo[..4].copy_from_slice(&prefix);
+    hi[..4].copy_from_slice(&prefix);
+    self.entries.range(Blake3Hash::from_bytes(lo)..=Blake3Hash::from_bytes(hi)).map(|(id, _)| id)
   }
   fn upsert_active(&mut self, id: Blake3Hash, incoming: TrustStoreEntry, max_keys: Option<usize>) -> Result<(), IntegrityError> {
     let roles = incoming.roles();
@@ -206,9 +185,12 @@ impl TrustStore {
         let (w, r) = (intersect_windows(&id, ex.window(), incoming.window())?, intersect_roles(&id, ex.roles(), roles)?);
         ex.set_window_and_roles(w, r);
       }
-      Entry::Vacant(_) => {
-        max_keys.map_or(Ok(()), |limit| check_limit(self.active_len.saturating_add(1), limit, "trust store keys"))?;
-        self.insert_active_unchecked(id, incoming);
+      Entry::Vacant(vac) => {
+        if let Some(limit) = max_keys {
+          check_limit(self.active_len.saturating_add(1), limit, "trust store keys")?;
+        }
+        vac.insert(Some(incoming));
+        self.active_len += 1;
       }
     }
     Ok(())
@@ -228,8 +210,6 @@ impl TrustStore {
     let e = occ.get().is_some().then(|| occ.remove()).flatten()?;
     self.active_len -= 1;
     self.signer_names.remove(id);
-    #[cfg(feature = "ledger")]
-    unindex_prefix_map(&mut self.prefix_index, id);
     Some(e.key)
   }
   pub fn revoke(&mut self, id: Blake3Hash) -> bool {
@@ -237,7 +217,6 @@ impl TrustStore {
     let prev = self.entries.insert(id, None);
     let false = matches!(prev, Some(None)) else { return false };
     self.active_len -= usize::from(prev.is_some());
-    self.index_prefix(id);
     self.revoked_len += 1;
     true
   }
@@ -332,22 +311,29 @@ impl TrustStore {
     })?;
     check_limit(self.revoked_len.saturating_add(new_rev), Self::DEFAULT_MAX_TRUST_STORE_REVOKED, "trust store revocations")?;
     check_limit(next_active, Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store keys")?;
-    #[cfg(feature = "ledger")]
-    let pi = &mut self.prefix_index;
-    self.entries.retain(|_id, slot| {
-      #[cfg(feature = "ledger")]
-      slot.is_some().then(|| unindex_prefix_map(pi, _id));
-      slot.is_none()
-    });
+    self.entries.retain(|_, slot| slot.is_none());
     (self.active_len, self.version) = (0, update.body.version);
     self.signer_names.clear();
-    self.entries.reserve(new_rev + next_active);
-    inc.entries.iter().for_each(|(&id, slot)| match slot {
-      None => _ = self.revoke(id),
-      Some(e) if !self.is_revoked(&id) => self.insert_active_unchecked(id, e.clone()),
-      Some(_) => {}
-    });
-    inc.signer_names.iter().filter(|(id, _)| matches!(self.entries.get(id), Some(Some(_)))).for_each(|(&id, n)| _ = self.signer_names.insert(id, n.clone()));
+    for (&id, slot) in &inc.entries {
+      match slot {
+        None => {
+          if self.entries.insert(id, None).is_none() {
+            self.revoked_len += 1;
+          }
+        }
+        Some(e) => {
+          if let Entry::Vacant(vac) = self.entries.entry(id) {
+            vac.insert(Some(e.clone()));
+            self.active_len += 1;
+          }
+        }
+      }
+    }
+    for (&id, name) in &inc.signer_names {
+      if self.contains(&id) {
+        self.signer_names.insert(id, name.clone());
+      }
+    }
     Ok(signer)
   }
   pub fn keys(&self) -> impl Iterator<Item = (&Blake3Hash, &MlDsa65PublicKey)> {
@@ -388,27 +374,52 @@ impl TrustStore {
     self.insert_with_window_roles_and_signer_name(pk, None, None, KeyRoles::WITNESS, signer_name)
   }
   pub fn try_extend_from(&mut self, other: Self) -> Result<(), IntegrityError> {
-    check_limit(self.revoked_len.saturating_add(other.revoked().filter(|id| !self.is_revoked(id)).count()), Self::DEFAULT_MAX_TRUST_STORE_REVOKED, "trust store revocations")?;
-    let (removed_keys, mut new_keys) = (other.revoked().filter(|id| self.contains(id)).count(), 0usize);
-    for (id, entry) in other.entries.iter().filter_map(|(id, s)| s.as_ref().map(|e| (id, e))) {
-      match self.entries.get(id) {
-        Some(None) => {}
-        Some(Some(ex)) => {
+    let (mut new_revoked, mut removed_keys, mut new_keys) = (0usize, 0usize, 0usize);
+    for (id, slot) in &other.entries {
+      match (slot, self.entries.get(id)) {
+        (None, Some(None)) => {}
+        (None, Some(Some(_))) => {
+          new_revoked += 1;
+          removed_keys += 1;
+          check_limit(self.revoked_len.saturating_add(new_revoked), Self::DEFAULT_MAX_TRUST_STORE_REVOKED, "trust store revocations")?;
+        }
+        (None, None) => {
+          new_revoked += 1;
+          check_limit(self.revoked_len.saturating_add(new_revoked), Self::DEFAULT_MAX_TRUST_STORE_REVOKED, "trust store revocations")?;
+        }
+        (Some(_), Some(None)) => {}
+        (Some(entry), Some(Some(ex))) => {
           intersect_windows(id, ex.window(), entry.window())?;
           intersect_roles(id, ex.roles(), entry.roles())?;
-          let (a, b) = (self.signer_names.get(id), other.signer_names.get(id));
-          a.zip(b).filter(|(a, b)| a != b).map_or(Ok(()), |(a, b)| Err(IntegrityError::InvalidKey(format!("conflicting signer names for ML-DSA-65 key {id}: {a:?} vs {b:?}"))))?;
+          if let (Some(a), Some(b)) = (self.signer_names.get(id), other.signer_names.get(id))
+            && a != b
+          {
+            return Err(IntegrityError::InvalidKey(format!("conflicting signer names for ML-DSA-65 key {id}: {a:?} vs {b:?}")));
+          }
         }
-        None => (validate_roles(id, entry.roles())?, new_keys += 1).0,
+        (Some(entry), None) => {
+          validate_roles(id, entry.roles())?;
+          new_keys += 1;
+        }
       }
     }
     check_limit((self.active_len - removed_keys).saturating_add(new_keys), Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store keys")?;
-    let mut other_names = other.signer_names;
-    other.entries.into_iter().try_for_each(|(id, slot)| match slot {
-      None => (self.revoke(id), Ok(())).1,
-      Some(e) if !self.is_revoked(&id) => self.upsert_active(id, e, None).map(|()| other_names.remove(&id).into_iter().for_each(|n| _ = self.signer_names.insert(id, n))),
-      Some(_) => Ok(()),
-    })?;
+    for (id, slot) in other.entries {
+      match slot {
+        None => {
+          self.revoke(id);
+        }
+        Some(e) if !self.is_revoked(&id) => {
+          self.upsert_active(id, e, None)?;
+        }
+        Some(_) => {}
+      }
+    }
+    for (id, name) in other.signer_names {
+      if self.contains(&id) {
+        self.signer_names.entry(id).or_insert(name);
+      }
+    }
     self.version = self.version.max(other.version);
     Ok(())
   }
@@ -423,8 +434,6 @@ impl TrustStore {
     (roles.len() == klen).then_some(()).ok_or_else(|| ser_err(format!("trust store key roles count ({}) does not match key count ({klen})", roles.len())))?;
     check_limit(wire_signer_names.len(), Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store signer names")?;
     let mut store = Self { version, ..Self::default() };
-    store.entries.reserve(klen + revoked.len());
-    store.signer_names.reserve(wire_signer_names.len());
     revoked.into_iter().for_each(|id| _ = store.revoke(id));
     for ((key, (nb, exp)), rb) in wire_keys.into_iter().zip(windows).zip(roles) {
       let kr = KeyRoles::from_bits(rb).filter(|r| !r.is_empty()).ok_or_else(|| ser_err(format!("{} trust store key roles bitmask 0x{rb:02x}", if rb == 0 { "empty" } else { "invalid" })))?;
@@ -449,18 +458,6 @@ impl TrustStore {
     check_limit(self.active_len, Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store keys")?;
     check_limit(self.revoked_len, Self::DEFAULT_MAX_TRUST_STORE_REVOKED, "trust store revocations")?;
     check_limit(self.signer_names.len(), Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store signer names")
-  }
-  fn sorted_parts(&self) -> (Vec<(&Blake3Hash, &TrustStoreEntry)>, Vec<&Blake3Hash>) {
-    let (mut active, mut revoked) = (Vec::with_capacity(self.active_len), Vec::with_capacity(self.revoked_len));
-    self.entries.iter().for_each(|(id, s)| if let Some(e) = s { active.push((id, e)) } else { revoked.push(id) });
-    active.sort_unstable_by(|a, b| a.0.cmp(b.0));
-    revoked.sort_unstable();
-    (active, revoked)
-  }
-  fn sorted_signer_names(&self) -> Vec<(&Blake3Hash, &str)> {
-    let mut names: Vec<(&Blake3Hash, &str)> = self.signer_names.iter().map(|(id, name)| (id, name.as_str())).collect();
-    names.sort_unstable_by(|a, b| a.0.cmp(b.0));
-    names
   }
   pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
     self.check_limits()?;
@@ -493,20 +490,33 @@ impl TrustStore {
     }
   }
   pub fn digest(&self, domain: &[u8]) -> Blake3Hash {
-    let ((active, revoked), signer_names) = (self.sorted_parts(), self.sorted_signer_names());
     let mut h = StackBlake3Hasher::<8192>::new();
     h.update_len_prefixed(domain);
-    [self.version, active.len() as u64].into_iter().for_each(|n| h.update(&n.to_le_bytes()));
-    for &(id, e) in &active {
+    h.update(&self.version.to_le_bytes());
+    h.update(&(self.active_len as u64).to_le_bytes());
+    for (id, slot) in &self.entries {
+      let Some(e) = slot else { continue };
       h.update(id.as_bytes());
       let (nb, exp) = e.window();
-      [nb, exp].into_iter().for_each(|b| (h.update(&[u8::from(b.is_some())]), b.into_iter().for_each(|ts| h.update(&ts.to_le_bytes()))).0);
+      for bound in [nb, exp] {
+        h.update(&[u8::from(bound.is_some())]);
+        if let Some(ts) = bound {
+          h.update(&ts.to_le_bytes());
+        }
+      }
       h.update(&[e.roles().bits()]);
     }
-    h.update(&(revoked.len() as u64).to_le_bytes());
-    revoked.iter().for_each(|id| h.update(id.as_bytes()));
-    h.update(&(signer_names.len() as u64).to_le_bytes());
-    signer_names.into_iter().for_each(|(id, name)| (h.update(id.as_bytes()), h.update_len_prefixed(name.as_bytes())).0);
+    h.update(&(self.revoked_len as u64).to_le_bytes());
+    for (id, slot) in &self.entries {
+      if slot.is_none() {
+        h.update(id.as_bytes());
+      }
+    }
+    h.update(&(self.signer_names.len() as u64).to_le_bytes());
+    for (id, name) in &self.signer_names {
+      h.update(id.as_bytes());
+      h.update_len_prefixed(name.as_bytes());
+    }
     h.finalize()
   }
 }
@@ -584,19 +594,50 @@ impl<'de> de::DeserializeSeed<'de> for TrustStoreUpdateSeed<'_> {
     d.deserialize_struct("TrustStoreUpdate", &["version", "expires_at", "store"], self)
   }
 }
-struct MappedSeq<'a, T>(&'a [(&'a Blake3Hash, &'a TrustStoreEntry)], fn(&'a TrustStoreEntry) -> T);
-impl<'a, T: Serialize> Serialize for MappedSeq<'a, T> {
+struct ActiveEntriesSeq<'a, T>(&'a Blake3Map<Option<TrustStoreEntry>>, usize, fn(&'a TrustStoreEntry) -> T);
+impl<'a, T: Serialize> Serialize for ActiveEntriesSeq<'a, T> {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    let mut seq = s.serialize_seq(Some(self.1))?;
+    for entry in self.0.values().flatten() {
+      seq.serialize_element(&(self.2)(entry))?;
+    }
+    seq.end()
+  }
+}
+struct RevokedSeq<'a>(&'a Blake3Map<Option<TrustStoreEntry>>, usize);
+impl Serialize for RevokedSeq<'_> {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    let mut seq = s.serialize_seq(Some(self.1))?;
+    for (id, slot) in self.0 {
+      if slot.is_none() {
+        seq.serialize_element(id)?;
+      }
+    }
+    seq.end()
+  }
+}
+struct SignerNamesSeq<'a>(&'a Blake3Map<String>);
+impl Serialize for SignerNamesSeq<'_> {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
     let mut seq = s.serialize_seq(Some(self.0.len()))?;
-    self.0.iter().try_for_each(|&(_, e)| seq.serialize_element(&(self.1)(e)))?;
+    for (id, name) in self.0 {
+      seq.serialize_element(&(id, name.as_str()))?;
+    }
     seq.end()
   }
 }
 impl Serialize for TrustStore {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
     self.check_limits().map_err(serde::ser::Error::custom)?;
-    let ((entries, revoked), signer_names) = (self.sorted_parts(), self.sorted_signer_names());
-    (MappedSeq(&entries, |e| &e.key), &revoked, MappedSeq(&entries, TrustStoreEntry::window), self.version, MappedSeq(&entries, |e| e.roles().bits()), &signer_names).serialize(s)
+    (
+      ActiveEntriesSeq(&self.entries, self.active_len, |e| &e.key),
+      RevokedSeq(&self.entries, self.revoked_len),
+      ActiveEntriesSeq(&self.entries, self.active_len, TrustStoreEntry::window),
+      self.version,
+      ActiveEntriesSeq(&self.entries, self.active_len, |e| e.roles().bits()),
+      SignerNamesSeq(&self.signer_names),
+    )
+      .serialize(s)
   }
 }
 impl<'de> Deserialize<'de> for TrustStore {

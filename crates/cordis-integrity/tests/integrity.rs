@@ -3007,3 +3007,66 @@ fn ledger_checkpoint_decode_postcard_requires_5_fields_while_from_postcard_suppo
   assert!(legacy_decoded.cosignatures().is_empty());
   assert!(decode_postcard::<LedgerCheckpoint>(legacy_v1).is_err());
 }
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_btreemap_canonical_order_determinism_and_merge_invariants() {
+  let kps: Vec<_> = (200u8..208).map(kp).collect();
+  let ids: Vec<_> = kps.iter().map(|k| k.public_key().key_id()).collect();
+
+  // Build store_a in forward insertion order.
+  let mut store_a = TrustStore::new();
+  for (i, kp_i) in kps.iter().enumerate().take(5) {
+    store_a
+      .insert_with_window_roles_and_signer_name(
+        kp_i.public_key().clone(),
+        Some(100 + i as u64 * 10),
+        Some(1_000 - i as u64 * 10),
+        KeyRoles::OPERATIONAL | KeyRoles::WITNESS,
+        format!("witness-{i}.example"),
+      )
+      .unwrap();
+  }
+  for &rev_id in &ids[5..] {
+    assert!(store_a.revoke(rev_id));
+  }
+
+  // Build store_b in reverse insertion order via two merged halves.
+  let mut left = TrustStore::new();
+  for i in (0..3).rev() {
+    left.insert_with_window_roles_and_signer_name(kps[i].public_key().clone(), Some(50), Some(1_000 - i as u64 * 10), KeyRoles::ALL, format!("witness-{i}.example")).unwrap();
+  }
+  left.insert_with_window_roles_and_signer_name(kps[5].public_key().clone(), None, None, KeyRoles::WITNESS, "revoked.example").unwrap();
+  let mut right = TrustStore::new();
+  for i in (0..5).rev() {
+    let exp = if i < 3 { Some(1_500) } else { Some(1_000 - i as u64 * 10) };
+    right.insert_with_window_and_roles(kps[i].public_key().clone(), Some(100 + i as u64 * 10), exp, KeyRoles::OPERATIONAL | KeyRoles::WITNESS).unwrap();
+    if i >= 3 {
+      right.set_signer_name(&ids[i], format!("witness-{i}.example")).unwrap();
+    }
+  }
+  for &rev_id in ids[5..].iter().rev() {
+    assert!(right.revoke(rev_id));
+  }
+  left.try_extend_from(right).unwrap();
+  let store_b = left;
+
+  // Iterators yield keys, entries, and revocations in strictly ascending Blake3Hash order.
+  let key_ids: Vec<_> = store_a.keys().map(|(&id, _)| id).collect();
+  let entry_ids: Vec<_> = store_a.entries().map(|(&id, _, _)| id).collect();
+  let revoked_ids: Vec<_> = store_a.revoked().copied().collect();
+  assert!(key_ids.windows(2).all(|w| w[0] < w[1]));
+  assert_eq!(entry_ids, key_ids);
+  assert!(revoked_ids.windows(2).all(|w| w[0] < w[1]));
+
+  // Revocation from right overrides active key and strips its signer name.
+  assert!(store_b.is_revoked(&ids[5]) && store_b.signer_name(&ids[5]).is_none());
+
+  // Byte-for-byte canonical postcard, JSON, and digest determinism regardless of build/merge order.
+  let (wire_a, wire_b) = (store_a.to_postcard().unwrap(), store_b.to_postcard().unwrap());
+  assert_eq!(store_a, store_b);
+  assert_eq!(wire_a, wire_b);
+  assert_eq!(store_a.digest(b"wave33-canonical"), store_b.digest(b"wave33-canonical"));
+  assert_eq!(serde_json::to_string(&store_a).unwrap(), serde_json::to_string(&store_b).unwrap());
+  assert_eq!(TrustStore::from_postcard(&wire_a).unwrap(), store_a);
+}

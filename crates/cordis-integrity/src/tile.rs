@@ -145,8 +145,8 @@ pub struct DataTileAppend<'a> {
   pub entry: &'a LedgerEntry,
   pub entries: &'a [LedgerEntry],
   pub encoded_entry: Option<&'a [u8]>,
-  pub(crate) encoded_tile: Option<&'a [u8]>,
-  pub(crate) entry_ends: Option<&'a [usize]>,
+  encoded_tile: Option<&'a [u8]>,
+  entry_ends: Option<&'a [usize]>,
 }
 impl<'a> DataTileAppend<'a> {
   pub const fn new(index: u64, prior_width: usize, entry: &'a LedgerEntry, entries: &'a [LedgerEntry], encoded_entry: Option<&'a [u8]>) -> Self {
