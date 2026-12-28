@@ -413,7 +413,7 @@ impl FiberState {
   const STATE_MASK: u8 = 0x0f;
   const DISPOSED_BIT: u8 = 0x10;
   const BUSY_BIT: u8 = 0x20;
-  const READY_MASK: u8 = 0x0b;
+  const READY_MASK: u8 = 0x0b | Self::DISPOSED_BIT;
   #[inline(always)]
   fn encode(self, disposed: bool, busy: bool) -> u8 {
     (self as u8) | (u8::from(disposed) << 4) | (u8::from(busy) << 5)
