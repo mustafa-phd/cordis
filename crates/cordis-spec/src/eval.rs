@@ -1,8 +1,8 @@
 use crate::format::check_format;
-use crate::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, ObjectAdditional, SchemaType, StringFormat};
+use crate::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, SchemaKind, SchemaType, StringFormat};
 use crate::value::{ConfigObject, ConfigValue, I64_MIN_F64, PathSegment, SlotTable, cmp_i64_f64, deep_equal, f64_as_exact_i64, hash_config_value, hash_seed, hash_str_with_seed};
 use serde::{Deserialize, Serialize};
-use std::{cell::RefCell, cmp::Ordering, collections::HashMap, fmt};
+use std::{cmp::Ordering, collections::HashMap, fmt};
 const MAX_EVAL_STEPS: usize = 16_384;
 const INDEX_THRESHOLD: usize = 8;
 const NO_IDX: u32 = u32::MAX;
@@ -215,23 +215,23 @@ fn all_ints_in_range(arr: &[ConfigValue], min: i64, max: i64) -> bool {
   }
 }
 fn tag_of(f: &Field) -> Option<&str> {
-  (f.required && f.default.is_none()).then(|| match &f.schema {
-    SchemaType::String { min_len, max_len, one_of: Some(vs), format }
+  (f.required && f.default.is_none()).then(|| match f.schema.kind() {
+    SchemaKind::String { min_len, max_len, one_of: Some(vs), format }
       if vs.len() == 1 && ((min_len.is_none() && max_len.is_none() && format.is_none()) || check_str::<true>(&vs[0], min_len.unwrap_or(0), max_len.unwrap_or(usize::MAX), *format).is_ok()) =>
     {
       Some(vs[0].as_str())
     }
-    SchemaType::Const(ConfigValue::String(s)) => Some(s.as_str()),
+    SchemaKind::Const(ConfigValue::String(s)) => Some(s.as_str()),
     _ => None,
   })?
 }
 fn detect_tag(variants: &[SchemaType]) -> Option<DetectedTag<'_>> {
-  let SchemaType::Object { fields: first, .. } = (variants.len() >= 2).then(|| variants.first()).flatten()? else { return None };
+  let SchemaKind::Object { fields: first, .. } = (variants.len() >= 2).then(|| variants.first()).flatten()?.kind() else { return None };
   let seed = hash_seed();
   'cand: for (k, _) in first.iter().filter(|(_, f)| tag_of(f).is_some()) {
     let (mut tags, mut table) = (Vec::with_capacity(variants.len()), (variants.len() >= INDEX_THRESHOLD).then(|| SlotTable::with_capacity(variants.len())));
     for var in variants {
-      let SchemaType::Object { fields, .. } = var else { return None };
+      let SchemaKind::Object { fields, .. } = var.kind() else { return None };
       let Some(tag) = fields.get(k).and_then(tag_of) else { continue 'cand };
       if let Some(t) = &mut table {
         let h = hash_str_with_seed(tag, seed);
@@ -409,9 +409,9 @@ impl CompiledSchema {
       self.nodes[idx] = CompiledNode::Limit(false);
       return Some(false);
     }
-    let (node, has_def) = match schema {
-      SchemaType::Boolean => (CompiledNode::Boolean, false),
-      SchemaType::Number { min, max, integer, exclusive_min, exclusive_max, multiple_of } => {
+    let (node, has_def) = match schema.kind() {
+      SchemaKind::Boolean => (CompiledNode::Boolean, false),
+      SchemaKind::Number { min, max, integer, exclusive_min, exclusive_max, multiple_of } => {
         let pick = |incl: Option<f64>, excl: Option<f64>, hb: u8, eb: u8, is_min: bool| match (incl, excl) {
           (Some(a), Some(b)) if !a.is_nan() && (b.is_nan() || if is_min { b >= a } else { b <= a }) => (b, hb | eb),
           (Some(a), _) => (a, hb),
@@ -421,32 +421,32 @@ impl CompiledSchema {
         let ((lo, fl), (hi, fh)) = (pick(*min, *exclusive_min, NUM_MIN, NUM_EMIN, true), pick(*max, *exclusive_max, NUM_MAX, NUM_EMAX, false));
         (CompiledNode::Number(push_idx(&mut self.numbers, (lo, hi, u8::from(*integer) | fl | fh, *multiple_of))), false)
       }
-      SchemaType::Integer { min, max, exclusive_min, exclusive_max, multiple_of } => {
+      SchemaKind::Integer { min, max, exclusive_min, exclusive_max, multiple_of } => {
         let (a, b) = (min.unwrap_or(i64::MIN), max.unwrap_or(i64::MAX));
         let (lo, hi) =
           if *exclusive_min == Some(i64::MAX) || *exclusive_max == Some(i64::MIN) { (1, 0) } else { (exclusive_min.map_or(a, |e| a.max(e + 1)), exclusive_max.map_or(b, |e| b.min(e - 1))) };
         let n = multiple_of.is_none().then(|| i32::try_from(lo).ok().zip(i32::try_from(hi).ok())).flatten();
         (n.map_or_else(|| CompiledNode::Integer(push_idx(&mut self.integers, (lo, hi, *multiple_of))), |(a, b)| CompiledNode::Integer32(a, b)), false)
       }
-      SchemaType::String { min_len: None, max_len: None, one_of: Some(vs), format: None } if vs.len() == 1 => (CompiledNode::StringConst(self.push_str(&vs[0])), false),
-      SchemaType::String { min_len, max_len, one_of: None, format: None } if min_len.is_none_or(|n| n <= u32::MAX as usize) && max_len.is_none_or(|n| n < u32::MAX as usize) => {
+      SchemaKind::String { min_len: None, max_len: None, one_of: Some(vs), format: None } if vs.len() == 1 => (CompiledNode::StringConst(self.push_str(&vs[0])), false),
+      SchemaKind::String { min_len, max_len, one_of: None, format: None } if min_len.is_none_or(|n| n <= u32::MAX as usize) && max_len.is_none_or(|n| n < u32::MAX as usize) => {
         (CompiledNode::String(min_len.unwrap_or(0) as u32, max_len.map_or(u32::MAX, |n| n as u32)), false)
       }
-      SchemaType::String { min_len, max_len, one_of, format } => {
+      SchemaKind::String { min_len, max_len, one_of, format } => {
         let s = hash_seed();
         let set = one_of.as_ref().map(|vs| self.push_str_set(vs.iter().map(String::as_str), (vs.len() >= INDEX_THRESHOLD).then(|| (s, SlotTable::build(vs.len(), |i| hash_str_with_seed(&vs[i], s))))));
         (CompiledNode::StringRule(push_idx(&mut self.str_rules, (min_len.unwrap_or(0), max_len.unwrap_or(usize::MAX), *format, set))), false)
       }
-      SchemaType::Array { items, max_items, min_items, unique_items } => {
+      SchemaKind::Array { items, max_items, min_items, unique_items } => {
         let (c, hd) = self.compile_node(items, depth + 1, defs, hr)?;
         (CompiledNode::Tuple(push_idx(&mut self.tuples, ((0, 0), c, min_items.unwrap_or(0), max_items.unwrap_or(usize::MAX), *unique_items))), hd)
       }
-      SchemaType::Optional { inner } => self.compile_node(inner, depth + 1, defs, hr).map(|(c, hd)| (CompiledNode::Optional(c), hd))?,
-      SchemaType::Map { values, min_properties, max_properties } => {
+      SchemaKind::Optional { inner } => self.compile_node(inner, depth + 1, defs, hr).map(|(c, hd)| (CompiledNode::Optional(c), hd))?,
+      SchemaKind::Map { values, min_properties, max_properties } => {
         let ((c, hd), ms) = (self.compile_node(values, depth + 1, defs, hr)?, (self.bitmasks.extend_from_slice(&[0, 0]), self.bitmasks.len() as u32 - 2).1);
         (CompiledNode::Object(push_idx(&mut self.objects, ((0, 0), c, (0, 0), min_properties.unwrap_or(0), max_properties.unwrap_or(usize::MAX), NO_IDX, ms, NO_IDX)), true), hd)
       }
-      SchemaType::Object { fields, additional, min_properties, max_properties, dependent_required } => {
+      SchemaKind::Object { fields, additional, min_properties, max_properties, dependent_required } => {
         let (fs, flen, ms, mut any_def) = (self.fields.len(), fields.len(), self.bitmasks.len(), false);
         (self.nodes.len().saturating_add(flen) <= MAX_SCHEMA_NODES).then_some(())?;
         let words = flen.div_ceil(64).max(1);
@@ -477,7 +477,7 @@ impl CompiledSchema {
         let obj = ((fs as u32, (fs + flen) as u32), addl, (dep_start, self.dep_reqs.len() as u32), min_properties.unwrap_or(0), max_properties.unwrap_or(usize::MAX), lookup, ms as u32, NO_IDX);
         (CompiledNode::Object(push_idx(&mut self.objects, obj), false), any_def)
       }
-      SchemaType::Union { variants } | SchemaType::OneOf { variants } => {
+      SchemaKind::Union { variants } | SchemaKind::OneOf { variants } => {
         let tag_idx = detect_tag(variants).map_or(NO_IDX, |(f, h, tags, l)| {
           self.objects.reserve(variants.len());
           let (sp, set) = (self.push_str(f), self.push_str_set(tags, l));
@@ -485,34 +485,34 @@ impl CompiledSchema {
         });
         let fm = if tag_idx != NO_IDX { 32 } else { 0 };
         let (vspan, any_def) = self.compile_variants(variants, depth + 1, fm, defs, hr)?;
-        (CompiledNode::Union(push_idx(&mut self.unions, (vspan, matches!(schema, SchemaType::OneOf { .. }), fm, [NO_IDX; 6], tag_idx))), any_def)
+        (CompiledNode::Union(push_idx(&mut self.unions, (vspan, matches!(schema.kind(), SchemaKind::OneOf { .. }), fm, [NO_IDX; 6], tag_idx))), any_def)
       }
-      SchemaType::AllOf { variants } => self.compile_variants(variants, depth + 1, 63, defs, hr).map(|(v, hd)| (CompiledNode::AllOf(v), hd))?,
-      SchemaType::Tuple { prefix_items, rest, min_items, max_items, unique_items } => {
+      SchemaKind::AllOf { variants } => self.compile_variants(variants, depth + 1, 63, defs, hr).map(|(v, hd)| (CompiledNode::AllOf(v), hd))?,
+      SchemaKind::Tuple { prefix_items, rest, min_items, max_items, unique_items } => {
         let ((prefix, mut any_def), max) = (self.compile_variants(prefix_items, depth + 1, 63, defs, hr)?, max_items.unwrap_or(usize::MAX));
         let (rest_node, fmax) = rest
           .as_opt()
           .map_or(Some((NO_IDX, max)), |o| o.map_or(Some((NO_IDX, max.min(prefix_items.len()))), |s| self.compile_node(s, depth + 1, defs, hr).map(|(rn, rhd)| (any_def |= rhd, (rn, max)).1)))?;
         (CompiledNode::Tuple(push_idx(&mut self.tuples, (prefix, rest_node, min_items.unwrap_or(0), fmax, *unique_items))), any_def)
       }
-      SchemaType::Const(v) => (CompiledNode::Const(push_idx(&mut self.vals, v.clone())), false),
-      SchemaType::Enum(vals) => {
+      SchemaKind::Const(v) => (CompiledNode::Const(push_idx(&mut self.vals, v.clone())), false),
+      SchemaKind::Enum(vals) => {
         let (start, tbl) = (self.vals.len() as u32, (vals.len() >= INDEX_THRESHOLD).then(|| SlotTable::build(vals.len(), |i| hash_config_value(&vals[i]))));
         (self.vals.extend_from_slice(vals), (CompiledNode::Enum(push_idx(&mut self.enums, ((start, self.vals.len() as u32), tbl))), false)).1
       }
-      SchemaType::Conditional { if_schema, then_schema, else_schema } => {
+      SchemaKind::Conditional { if_schema, then_schema, else_schema } => {
         let mut opt = |s: Option<&'a SchemaType>| s.map_or(Some((NO_IDX, false)), |s| self.compile_node(s, depth + 1, defs, hr));
         let ((if_n, _), (then_n, thd), (else_n, ehd)) = (opt(Some(if_schema))?, opt(then_schema.as_deref())?, opt(else_schema.as_deref())?);
         (CompiledNode::Conditional(push_idx(&mut self.conditionals, (if_n, then_n, else_n))), thd | ehd)
       }
-      SchemaType::Ref(name) => {
+      SchemaKind::Ref(name) => {
         if let Some(t) = defs.get(name.as_str()).copied() {
           (*hr = true, (CompiledNode::Ref(t), self.has_defaults[t as usize])).1
         } else {
           (CompiledNode::UnresolvedRef(self.push_str(name)), false)
         }
       }
-      SchemaType::Defs { defs: local, root } => {
+      SchemaKind::Defs { defs: local, root } => {
         (self.nodes.len().saturating_add(local.len()) <= MAX_SCHEMA_NODES).then_some(())?;
         let (mut undo, mut slots) = (Vec::with_capacity(local.len()), Vec::with_capacity(local.len()));
         for (name, def_s) in local {
@@ -525,9 +525,9 @@ impl CompiledSchema {
         undo.into_iter().rev().for_each(|(k, p)| _ = if let Some(p) = p { defs.insert(k, p) } else { defs.remove(k) });
         return Some(hd);
       }
-      SchemaType::PropertyNames { inner, names } => {
+      SchemaKind::PropertyNames { inner, names } => {
         let (names_n, _) = self.compile_node(names, depth + 1, defs, hr)?;
-        if matches!(&**inner, SchemaType::Object { .. } | SchemaType::Map { .. }) {
+        if matches!(inner.kind(), SchemaKind::Object { .. } | SchemaKind::Map { .. }) {
           let hd = self.compile_into_slot(idx, inner, depth, defs, hr)?;
           if let CompiledNode::Object(oid, _) = self.nodes[idx] {
             self.objects[oid as usize].7 = names_n;
@@ -915,160 +915,25 @@ impl CompiledSchema {
     }
   }
 }
-const CACHE_SLOTS: usize = 64;
-type CompiledCacheEntry = (SchemaType, CompiledSchema);
-thread_local! { static COMPILED_CACHE: RefCell<[Option<CompiledCacheEntry>; CACHE_SLOTS]> = const { RefCell::new([const { None }; CACHE_SLOTS]) }; }
-fn with_compiled<T>(schema: &SchemaType, run: impl Fn(&CompiledSchema) -> T) -> T {
-  let ptr = (schema as *const SchemaType) as usize;
-  let slot = ((ptr >> 3).wrapping_mul(0x9e37_79b9) >> 26) & (CACHE_SLOTS - 1);
-  if let Ok(Some(res)) = COMPILED_CACHE.try_with(|cell| {
-    let slots = &mut *cell.try_borrow_mut().ok()?;
-    let entry = &mut slots[slot];
-    if !entry.as_ref().is_some_and(|e| e.0 == *schema) {
-      if !schema_within(schema, 0, &mut { MAX_SCHEMA_NODES }) {
-        return None;
-      }
-      *entry = Some((schema.clone(), CompiledSchema::compile_from(schema)));
-    }
-    Some(run(&entry.as_ref()?.1))
-  }) {
-    return res;
-  }
-  run(&CompiledSchema::compile_from(schema))
-}
-#[inline(always)]
-fn is_leaf_schema(s: &SchemaType) -> bool {
-  matches!(s, SchemaType::Boolean | SchemaType::Number { .. } | SchemaType::Integer { .. } | SchemaType::String { .. } | SchemaType::Const(_) | SchemaType::Enum(_) | SchemaType::Ref(_))
-}
-fn schema_within(schema: &SchemaType, d: usize, budget: &mut usize) -> bool {
-  if d >= MAX_SCHEMA_DEPTH || *budget == 0 {
-    return false;
-  }
-  *budget -= 1;
-  let opt = |o: Option<Option<&SchemaType>>, b: &mut usize| o.flatten().is_none_or(|s| schema_within(s, d + 1, b));
-  match schema {
-    SchemaType::Boolean | SchemaType::Number { .. } | SchemaType::Integer { .. } | SchemaType::String { .. } | SchemaType::Const(_) | SchemaType::Enum(_) | SchemaType::Ref(_) => true,
-    SchemaType::Array { items: s, .. } | SchemaType::Optional { inner: s } | SchemaType::Map { values: s, .. } => schema_within(s, d + 1, budget),
-    SchemaType::Object { fields, additional, .. } => fields.len() <= *budget && fields.values().all(|f| schema_within(&f.schema, d + 1, budget)) && opt(additional.as_opt(), budget),
-    SchemaType::Union { variants } | SchemaType::OneOf { variants } | SchemaType::AllOf { variants } => variants.len() <= *budget && variants.iter().all(|v| schema_within(v, d + 1, budget)),
-    SchemaType::Tuple { prefix_items, rest, .. } => prefix_items.len() <= *budget && prefix_items.iter().all(|p| schema_within(p, d + 1, budget)) && opt(rest.as_opt(), budget),
-    SchemaType::Conditional { if_schema, then_schema, else_schema } => {
-      schema_within(if_schema, d + 1, budget) && then_schema.as_deref().is_none_or(|s| schema_within(s, d + 1, budget)) && else_schema.as_deref().is_none_or(|s| schema_within(s, d + 1, budget))
-    }
-    SchemaType::Defs { defs, root } => defs.len() <= *budget && defs.values().all(|s| schema_within(s, d + 1, budget)) && schema_within(root, d + 1, budget),
-    SchemaType::PropertyNames { inner, names } => schema_within(inner, d + 1, budget) && schema_within(names, d + 1, budget),
-  }
-}
-#[inline(always)]
-fn fast_leaf(schema: &SchemaType, val: &ConfigValue) -> Option<bool> {
-  use ConfigValue as V;
-  Some(match (schema, val) {
-    (SchemaType::Boolean, V::Bool(_)) => true,
-    (SchemaType::Integer { min, max, exclusive_min: None, exclusive_max: None, multiple_of: None }, V::Int(i)) => min.is_none_or(|m| *i >= m) && max.is_none_or(|m| *i <= m),
-    (SchemaType::Number { min, max, integer: false, exclusive_min: None, exclusive_max: None, multiple_of: None }, V::Float(f)) => {
-      f.is_finite() && min.is_none_or(|m| *f >= m) && max.is_none_or(|m| *f <= m)
-    }
-    (SchemaType::String { min_len, max_len, one_of, format: None }, V::String(s)) if min_len.unwrap_or(0) <= 1 => {
-      s.len() >= min_len.unwrap_or(0) && s.len() <= max_len.unwrap_or(usize::MAX) && one_of.as_ref().is_none_or(|vs| vs.len() <= INDEX_THRESHOLD && vs.iter().any(|x| x == s))
-    }
-    _ => return None,
-  })
-}
-fn fast_eval<const RESOLVE: bool>(schema: &SchemaType, val: &ConfigValue, d: usize, budget: &mut usize) -> Option<Option<ConfigValue>> {
-  use ConfigValue as V;
-  (d < MAX_SCHEMA_DEPTH && *budget > 0).then_some(())?;
-  *budget -= 1;
-  if let Some(ok) = fast_leaf(schema, val) {
-    return ok.then_some(None);
-  }
-  match (schema, val) {
-    (SchemaType::Optional { inner }, V::Null) => schema_within(inner, d + 1, budget).then_some(None),
-    (SchemaType::Optional { inner }, v) => fast_eval::<RESOLVE>(inner, v, d + 1, budget),
-    (SchemaType::Array { items: it, max_items: mx, min_items: mn, unique_items: false }, V::Array(arr)) if arr.len() >= mn.unwrap_or(0) && arr.len() <= mx.unwrap_or(usize::MAX) && arr.len() <= 16 => {
-      (if arr.is_empty() { schema_within(it, d + 1, budget) } else { arr.iter().all(|x| matches!(fast_eval::<RESOLVE>(it, x, d + 1, budget), Some(None))) }).then_some(None)
-    }
-    (SchemaType::Map { values, min_properties: None, max_properties: None }, V::Object(entries)) if entries.len() <= 16 => {
-      (if entries.is_empty() { schema_within(values, d + 1, budget) } else { entries.iter().all(|(_, v)| matches!(fast_eval::<RESOLVE>(values, v, d + 1, budget), Some(None))) }).then_some(None)
-    }
-    (SchemaType::Union { variants }, V::Object(entries)) if (2..=64).contains(&variants.len()) && variants.len() <= *budget && d + 2 < MAX_SCHEMA_DEPTH => {
-      let SchemaType::Object { fields: first, .. } = &variants[0] else { return None };
-      let k = first.iter().find_map(|(k, f)| tag_of(f).is_some().then_some(k.as_str()))?;
-      let tv = entries.get(k)?.as_str()?;
-      let mut matched = None;
-      for var in variants {
-        let SchemaType::Object { fields, additional: ObjectAdditional::Closed, .. } = var else { return None };
-        (fields.len() < *budget).then_some(())?;
-        let (mut tag, mut all_leaf) = (None, true);
-        for (fk, f) in fields {
-          if fk == k {
-            tag = tag_of(f);
-          }
-          all_leaf &= is_leaf_schema(&f.schema);
-        }
-        if matched.is_none() && tag? == tv {
-          matched = Some(fast_eval::<RESOLVE>(var, val, d + 1, budget)?);
-        } else if all_leaf {
-          *budget -= 1 + fields.len();
-        } else if !schema_within(var, d + 1, budget) {
-          return None;
-        }
-      }
-      matched
-    }
-    (SchemaType::Object { fields, additional: ObjectAdditional::Closed, min_properties: None, max_properties: None, dependent_required: dr }, V::Object(entries))
-      if dr.is_empty() && entries.len() <= fields.len() && fields.len() <= *budget && (fields.is_empty() || d + 1 < MAX_SCHEMA_DEPTH) =>
-    {
-      let (slice, mut cursor, mut matched, mut out) = ((*budget -= fields.len(), entries.as_slice()).1, 0usize, 0usize, None::<Vec<(String, ConfigValue)>>);
-      if !RESOLVE && slice.len() == fields.len() {
-        let mut ok = true;
-        for ((k, f), (ek, ev)) in fields.iter().zip(slice) {
-          if ek != k {
-            ok = false;
-            break;
-          }
-          if !fast_leaf(&f.schema, ev).unwrap_or_else(|| (*budget += 1, fast_eval::<false>(&f.schema, ev, d + 1, budget).is_some()).1) {
-            return None;
-          }
-        }
-        if ok {
-          return Some(None);
-        }
-      }
-      let eval_f = |s: &SchemaType, v: &ConfigValue, b: &mut usize| fast_leaf(s, v).map_or_else(|| (*b += 1, fast_eval::<RESOLVE>(s, v, d + 1, b)).1, |ok| ok.then_some(None));
-      for (k, f) in fields {
-        if let Some(pos) = if slice.get(cursor).is_some_and(|(ek, _)| ek == k) { (cursor += 1, Some(cursor - 1)).1 } else { entries.pos(k, None) } {
-          matched += 1;
-          _ = eval_f(&f.schema, &slice[pos].1, budget)?.map(|u| cow_vec(&mut out, slice, fields.len())[pos].1 = u);
-        } else if let Some(def) = f.default.as_ref().filter(|_| RESOLVE) {
-          cow_vec(&mut out, slice, fields.len()).push((k.clone(), eval_f(&f.schema, def, budget)?.unwrap_or_else(|| def.clone())));
-        } else if !f.required {
-          *budget += 1;
-          schema_within(&f.schema, d + 1, budget).then_some(())?;
-        } else {
-          return None;
-        }
-      }
-      (matched == slice.len()).then(|| out.map(|e| V::Object(ConfigObject::from_deduped(e, None))))
-    }
-    _ => None,
-  }
-}
 impl SchemaType {
-  fn fast_ok<const R: bool>(&self, v: &ConfigValue) -> Option<Option<ConfigValue>> {
-    match (self, v) {
-      (Self::Object { .. }, _) => fast_eval::<R>(self, v, 0, &mut 64),
-      (Self::Union { .. }, _) => fast_eval::<R>(self, v, 0, &mut 256),
-      (Self::String { min_len: None, max_len: None, one_of: Some(vs), format: None }, ConfigValue::String(s)) if vs.len() <= 64 && vs.iter().any(|x| x == s) => Some(None),
-      _ => None,
-    }
+  #[inline]
+  fn compiled(&self) -> &CompiledSchema {
+    if let Some(c) = self.compiled.get() { c } else { self.compiled_slow() }
+  }
+  #[cold]
+  #[inline(never)]
+  fn compiled_slow(&self) -> &CompiledSchema {
+    self.compiled.get_or_init(|| Box::new(CompiledSchema::compile_from(self)))
   }
   pub fn compile(&self) -> CompiledSchema {
     CompiledSchema::compile_from(self)
   }
+  #[inline]
   pub fn validate(&self, value: &ConfigValue) -> Result<(), SchemaError> {
-    if self.fast_ok::<false>(value).is_some() { Ok(()) } else { with_compiled(self, |c| c.validate(value)) }
+    self.compiled().validate(value)
   }
+  #[inline]
   pub fn resolve(&self, value: &ConfigValue) -> Result<ConfigValue, SchemaError> {
-    self.fast_ok::<true>(value).map_or_else(|| with_compiled(self, |c| c.resolve(value)), |o| Ok(o.unwrap_or_else(|| value.clone())))
+    self.compiled().resolve(value)
   }
 }

@@ -130,7 +130,7 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       ("render_timeout_ms", u0(), "Overall render timeout in milliseconds (0 disables)"),
       ("max_output_bytes", u1(), "Maximum rendered HTML output size in bytes"),
       ("max_suspense_boundaries", u1(), "Maximum suspense boundaries per render"),
-      ("emit_link_headers", SchemaType::Boolean, "Emit HTTP Link preload headers for rendered assets"),
+      ("emit_link_headers", SchemaType::boolean(), "Emit HTTP Link preload headers for rendered assets"),
       ("bootstrap_scripts", sa(), "Classic bootstrap script URLs injected before </body>"),
       ("bootstrap_modules", sa(), "ES module bootstrap script URLs injected before </body>"),
     ]
@@ -152,7 +152,7 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
     .chain([
       ("render_options", ro, "SSR rendering options"),
       ("render_permit_timeout_ms", u0(), "Maximum wait time in milliseconds for a render permit (0 fails fast)"),
-      ("auto_detect_bots", SchemaType::Boolean, "Automatically switch streaming routes to in-order HTML for crawler/bot User-Agents"),
+      ("auto_detect_bots", SchemaType::boolean(), "Automatically switch streaming routes to in-order HTML for crawler/bot User-Agents"),
     ])
     .fold(SchemaType::object(), |b, (k, ty, d)| b.field(k, ty, false).with_description(d))
     .build()

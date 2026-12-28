@@ -97,7 +97,7 @@ use cordis_package_wasm::{
   WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmManifestLimits, WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmResourceProfile, WasmRpcCallerContext,
   WasmRpcService, WasmTrustPolicy, WasmWasiPolicy, WasmWasiStdioMode, decode_postcard, encode_postcard, sign_wasm_artifact,
 };
-use cordis_spec::SchemaType;
+use cordis_spec::SchemaKind;
 #[cfg(feature = "template")]
 use cordis_template::{SourceSpan, TemplateConfig, TemplateError, TemplateInterceptMeta, TemplateService, TemplateValue, VmErrorKind};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -199,7 +199,7 @@ async fn assert_bad_decl_fails_closed(dir: &TestProject, cases: &[(&str, &str)])
 }
 #[test]
 fn decl_wasm_manifest_schema_is_object() {
-  assert!(matches!(decl_wasm_manifest_schema(), SchemaType::Object { .. }));
+  assert!(matches!(decl_wasm_manifest_schema().kind(), SchemaKind::Object { .. }));
 }
 #[test]
 fn parses_manifest_and_validates_config_schema() {
@@ -362,12 +362,12 @@ async fn signed_sidecar_postcard_round_trip_and_fill_vs_override_semantics() {
 #[cfg(feature = "json")]
 #[tokio::test]
 async fn declarative_manifest_preserves_allowed_provides_and_max_provided_services_and_rejects_signed_conflicts() {
-  let SchemaType::Object { fields, .. } = decl_wasm_manifest_schema() else { panic!("expected object schema") };
+  let SchemaKind::Object { fields, .. } = decl_wasm_manifest_schema().kind() else { panic!("expected object schema") };
   for k in ["allowed_provides", "allowedProvides", "max_provided_services", "maxProvidedServices"] {
     assert!(fields.contains_key(k));
   }
-  let SchemaType::Optional { inner } = &fields["limits"].schema else { panic!("expected optional limits schema") };
-  let SchemaType::Object { fields: lim_fields, .. } = inner.as_ref() else { panic!("expected limits object schema") };
+  let SchemaKind::Optional { inner } = fields["limits"].schema.kind() else { panic!("expected optional limits schema") };
+  let SchemaKind::Object { fields: lim_fields, .. } = inner.kind() else { panic!("expected limits object schema") };
   assert!(lim_fields.contains_key("max_provided_services") && lim_fields.contains_key("maxProvidedServices"));
   let m_snake =
     parse_decl_wasm_manifest(&cfg_val!({ "id": "prov-snake", "name": "./prov.wasm", "allowed_provides": ["custom:cache", "custom:metrics"], "limits": { "max_provided_services": 4 } })).unwrap();

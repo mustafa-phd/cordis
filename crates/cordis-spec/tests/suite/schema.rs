@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use cordis_spec::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, ObjectAdditional, SchemaError, SchemaType, StringFormat};
+use cordis_spec::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, ObjectAdditional, SchemaError, SchemaKind, SchemaType, StringFormat};
 use cordis_spec::value::ConfigValue;
 
 const DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
@@ -69,14 +69,14 @@ fn assert_compiled_parity(schema: &SchemaType, cases: &[ConfigValue]) {
 
 #[test]
 fn primitives_strings_arrays_objects_builders_and_composition() {
-  check_cases(&SchemaType::Boolean, &[cfg_val!(true)], &[(cfg_val!(1), "expected boolean, got number"), (cfg_val!(null), "expected boolean, got null")]);
+  check_cases(&SchemaType::boolean(), &[cfg_val!(true)], &[(cfg_val!(1), "expected boolean, got number"), (cfg_val!(null), "expected boolean, got null")]);
   check_cases(
     &SchemaType::number_range(Some(0.0), Some(10.0)),
     &[cfg_val!(5), cfg_val!(9.5)],
     &[(cfg_val!(-0.1), "below the minimum"), (cfg_val!(10.1), "above the maximum"), (cfg_val!(f64::NAN), "expected finite number"), (cfg_val!(f64::INFINITY), "expected finite number")],
   );
   check_cases(
-    &SchemaType::Number { min: Some(0.0), max: Some(10.0), integer: true, exclusive_min: None, exclusive_max: None, multiple_of: None },
+    &SchemaType::from(SchemaKind::Number { min: Some(0.0), max: Some(10.0), integer: true, exclusive_min: None, exclusive_max: None, multiple_of: None }),
     &[cfg_val!(4), cfg_val!(4.0)],
     &[(cfg_val!(4.5), "expected integer")],
   );
@@ -91,7 +91,7 @@ fn primitives_strings_arrays_objects_builders_and_composition() {
     ],
   );
   check_cases(
-    &SchemaType::String { min_len: Some(2), max_len: Some(4), one_of: None, format: None },
+    &SchemaType::from(SchemaKind::String { min_len: Some(2), max_len: Some(4), one_of: None, format: None }),
     &[cfg_val!("hé")],
     &[(cfg_val!("🚀"), "shorter than 2 chars"), (cfg_val!("abcde"), "longer than 4 chars")],
   );
@@ -103,7 +103,7 @@ fn primitives_strings_arrays_objects_builders_and_composition() {
     &[(ConfigValue::Array(vec![cfg_val!(1); 5]), "more than 4 items"), (cfg_val!([-1]), "below the minimum")],
   );
 
-  let obj_s = SchemaType::object().field("host", s_str(), true).field_with_default("port", s_ir(Some(1), Some(65535)), cfg_val!(8080)).field("debug", SchemaType::Boolean, false).build();
+  let obj_s = SchemaType::object().field("host", s_str(), true).field_with_default("port", s_ir(Some(1), Some(65535)), cfg_val!(8080)).field("debug", SchemaType::boolean(), false).build();
   let input = cfg_val!({ "host" => "localhost" });
   assert!(obj_s.validate(&input).is_ok());
   let resolved = obj_s.resolve(&input).unwrap();
@@ -168,9 +168,9 @@ fn primitives_strings_arrays_objects_builders_and_composition() {
     (2, 2)
   );
 
-  let base = SchemaType::object().required_field("host", s_str()).optional_field("port", s_int()).with_default(cfg_val!(8080)).optional_field("debug", SchemaType::Boolean).build();
+  let base = SchemaType::object().required_field("host", s_str()).optional_field("port", s_int()).with_default(cfg_val!(8080)).optional_field("debug", SchemaType::boolean()).build();
   check_cases(
-    &base.clone().extend([("tls", Field::new(SchemaType::Boolean, true)), ("port", Field::new(s_ir(Some(1), Some(65535)), true))]),
+    &base.clone().extend([("tls", Field::new(SchemaType::boolean(), true)), ("port", Field::new(s_ir(Some(1), Some(65535)), true))]),
     &[cfg_val!({ "host" => "a", "port" => 443, "tls" => true })],
     &[(cfg_val!({ "host" => "a", "port" => 443 }), "missing required field \"tls\""), (cfg_val!({ "host" => "a", "port" => 0, "tls" => true }), "below the minimum 1")],
   );
@@ -185,25 +185,25 @@ fn primitives_strings_arrays_objects_builders_and_composition() {
   assert!(partial.validate(&cfg_val!({})).is_ok() && partial.resolve(&cfg_val!({})).unwrap().get("port") == Some(&cfg_val!(8080)));
   check_cases(&base.required(), &[cfg_val!({ "host" => "a", "port" => 80, "debug" => false })], &[(cfg_val!({ "host" => "a" }), "missing required field")]);
   for u in [
-    SchemaType::Boolean.extend([("k", Field::new(s_str(), true))]),
-    SchemaType::Boolean.merge(SchemaType::object().build()),
-    SchemaType::Boolean.pick(["k"]),
-    SchemaType::Boolean.omit(["k"]),
-    SchemaType::Boolean.partial(),
-    SchemaType::Boolean.required(),
+    SchemaType::boolean().extend([("k", Field::new(s_str(), true))]),
+    SchemaType::boolean().merge(SchemaType::object().build()),
+    SchemaType::boolean().pick(["k"]),
+    SchemaType::boolean().omit(["k"]),
+    SchemaType::boolean().partial(),
+    SchemaType::boolean().required(),
   ] {
-    assert_eq!(u, SchemaType::Boolean);
+    assert_eq!(u, SchemaType::boolean());
   }
 }
 
 #[test]
 fn json_schema_emission_and_string_format_scanners() {
-  let doc = SchemaType::Boolean.to_json_schema(Some("Flag"), Some("Toggle"));
+  let doc = SchemaType::boolean().to_json_schema(Some("Flag"), Some("Toggle"));
   for (k, v) in [("$schema", DRAFT_2020_12), ("title", "Flag"), ("description", "Toggle"), ("type", "boolean")] {
     assert_eq!(doc.get(k), Some(&cfg_val!(v)));
   }
   let obj_s = SchemaType::object()
-    .field("host", SchemaType::String { min_len: Some(1), max_len: Some(255), one_of: None, format: None }, true)
+    .field("host", SchemaType::from(SchemaKind::String { min_len: Some(1), max_len: Some(255), one_of: None, format: None }), true)
     .field_with_default("mode", SchemaType::one_of(["a", "b"]), cfg_val!("a"))
     .with_description("Execution mode")
     .build();
@@ -213,17 +213,17 @@ fn json_schema_emission_and_string_format_scanners() {
   assert_eq!((mode.get("default"), mode.get("description"), mode.get("enum")), (Some(&cfg_val!("a")), Some(&cfg_val!("Execution mode")), Some(&cfg_val!(["a", "b"]))));
   assert_eq!(SchemaType::map(s_ir(Some(0), Some(10))).to_json_schema(None, None).get("additionalProperties").unwrap().get("type"), Some(&cfg_val!("integer")));
   assert_eq!(SchemaType::array(s_str()).max_items(5).build().to_json_schema(None, None).get("maxItems"), Some(&cfg_val!(5)));
-  assert_eq!(SchemaType::Union { variants: vec![s_str(), SchemaType::Boolean] }.to_json_schema(None, None).get("anyOf").unwrap().as_array().unwrap().len(), 2);
-  let deep = (0..(MAX_SCHEMA_DEPTH + 5)).fold(SchemaType::Boolean, |acc, _| acc.optional());
+  assert_eq!(SchemaType::from(SchemaKind::Union { variants: vec![s_str(), SchemaType::boolean()] }).to_json_schema(None, None).get("anyOf").unwrap().as_array().unwrap().len(), 2);
+  let deep = (0..(MAX_SCHEMA_DEPTH + 5)).fold(SchemaType::boolean(), |acc, _| acc.optional());
   assert_eq!(deep.to_json_schema(None, None).get("$schema"), Some(&cfg_val!(DRAFT_2020_12)));
   assert_eq!(
-    SchemaType::Object {
-      fields: BTreeMap::from([("k".into(), Field::new(SchemaType::Boolean, false))]),
+    SchemaType::from(SchemaKind::Object {
+      fields: BTreeMap::from([("k".into(), Field::new(SchemaType::boolean(), false))]),
       additional: ObjectAdditional::Open,
       min_properties: None,
       max_properties: None,
       dependent_required: BTreeMap::new(),
-    }
+    })
     .name(),
     "object"
   );
@@ -294,7 +294,7 @@ fn json_schema_emission_and_string_format_scanners() {
     assert_compiled_parity(&schema, &samples);
   }
   assert_compiled_parity(
-    &SchemaType::String { min_len: Some(3), max_len: Some(32), one_of: Some(vec!["a@b.co".into(), "c@d.io".into()]), format: Some(StringFormat::Email) },
+    &SchemaType::from(SchemaKind::String { min_len: Some(3), max_len: Some(32), one_of: Some(vec!["a@b.co".into(), "c@d.io".into()]), format: Some(StringFormat::Email) }),
     &[cfg_val!("a@b.co"), cfg_val!("x@y.zz"), cfg_val!("not-an-email"), cfg_val!("ab")],
   );
 }
@@ -305,7 +305,7 @@ fn numeric_bounds_multiple_of_properties_unique_items_and_all_of() {
   check_cases(&num, &[cfg_val!(0.001), cfg_val!(5), cfg_val!(9.999)], &[(cfg_val!(0.0), "must be greater than 0"), (cfg_val!(0), "must be greater than 0"), (cfg_val!(10.0), "must be less than 10")]);
   assert_compiled_parity(&num, &[cfg_val!(-1.0), cfg_val!(0.0), cfg_val!(0.5), cfg_val!(10.0), cfg_val!(11.0)]);
 
-  let tightened = SchemaType::Number { min: Some(0.0), max: Some(10.0), integer: false, exclusive_min: Some(0.0), exclusive_max: Some(10.0), multiple_of: None };
+  let tightened = SchemaType::from(SchemaKind::Number { min: Some(0.0), max: Some(10.0), integer: false, exclusive_min: Some(0.0), exclusive_max: Some(10.0), multiple_of: None });
   assert_compiled_parity(&tightened, &[cfg_val!(0.0), cfg_val!(0.1), cfg_val!(9.9), cfg_val!(10.0)]);
   assert_err_contains(tightened.validate(&cfg_val!(0.0)), "must be greater than 0");
   assert_err_contains(tightened.validate(&cfg_val!(10.0)), "must be less than 10");
@@ -415,7 +415,7 @@ fn unions_one_of_defaults_probing_paths_and_ambiguity() {
   let map_s = SchemaType::map(s_ir(Some(0), None));
   assert!(map_s.validate(&cfg_val!({ "a" => 1, "b" => 2 })).is_ok());
   assert_err_path_contains(map_s.validate(&cfg_val!({ "a" => -1 })), "$.a", "below the minimum");
-  let union_s = SchemaType::Union { variants: tagged_variants(64, "kind", |i| format!("v{i}"), |b, i| b.field_with_default("val", s_int(), cfg_val!(i as i64))) };
+  let union_s = SchemaType::from(SchemaKind::Union { variants: tagged_variants(64, "kind", |i| format!("v{i}"), |b, i| b.field_with_default("val", s_int(), cfg_val!(i as i64))) });
   assert_eq!(union_s.resolve(&cfg_val!({ "kind" => "v63" })).unwrap().get("val"), Some(&cfg_val!(63)));
   assert_err_contains(union_s.validate(&cfg_val!("wrong-kind")), "no union variant matched a string");
   assert_err_contains(union_s.validate(&cfg_val!({ "kind" => "v999" })), "no union variant matched a object");
@@ -476,9 +476,9 @@ fn unions_one_of_defaults_probing_paths_and_ambiguity() {
     (u_tag_def.resolve(&cfg_val!({ "x" => 7 })).unwrap().get("kind"), u_tag_def.resolve(&cfg_val!({ "kind" => "b", "y" => 9 })).unwrap().get("y")),
     (Some(&cfg_val!("a")), Some(&cfg_val!(9)))
   );
-  assert_eq!(SchemaType::union([SchemaType::Boolean, u]).resolve(&host_in).unwrap().get("port"), Some(&cfg_val!(8080)));
+  assert_eq!(SchemaType::union([SchemaType::boolean(), u]).resolve(&host_in).unwrap().get("port"), Some(&cfg_val!(8080)));
   assert_err_contains(
-    SchemaType::union([SchemaType::object().required_field("n", s_ir(Some(10), None)).with_default(cfg_val!(1)).build(), SchemaType::Boolean]).resolve(&cfg_val!({})),
+    SchemaType::union([SchemaType::object().required_field("n", s_ir(Some(10), None)).with_default(cfg_val!(1)).build(), SchemaType::boolean()]).resolve(&cfg_val!({})),
     "below the minimum 10",
   );
 
@@ -532,14 +532,14 @@ fn unions_one_of_defaults_probing_paths_and_ambiguity() {
 
   let mut variants: Vec<SchemaType> = (0..18).map(|i| SchemaType::one_of([format!("v{i}")])).collect();
   variants.extend([s_ir(Some(0), Some(10)), s_ir(Some(5), Some(15))]);
-  let untagged = SchemaType::OneOf { variants };
+  let untagged = SchemaType::from(SchemaKind::OneOf { variants });
   check_cases(
     &untagged,
     &[cfg_val!("v0"), cfg_val!("v17"), cfg_val!(2), cfg_val!(12)],
     &[(cfg_val!(7), "more than one"), (cfg_val!("v18"), "value must be one of"), (cfg_val!(true), "no union variant matched")],
   );
   assert_compiled_parity(&untagged, &[cfg_val!("v0"), cfg_val!("v17"), cfg_val!("v18"), cfg_val!(2), cfg_val!(7), cfg_val!(12), cfg_val!(-1), cfg_val!(true)]);
-  let tagged = SchemaType::OneOf { variants: tagged_variants(20, "kind", |i| format!("t{i}"), |b, i| b.required_field("n", s_ir(Some(i as i64), Some(i as i64 + 10)))) };
+  let tagged = SchemaType::from(SchemaKind::OneOf { variants: tagged_variants(20, "kind", |i| format!("t{i}"), |b, i| b.required_field("n", s_ir(Some(i as i64), Some(i as i64 + 10)))) });
   check_cases(
     &tagged,
     &[cfg_val!({ "kind" => "t0", "n" => 5 }), cfg_val!({ "kind" => "t19", "n" => 25 })],
@@ -562,16 +562,16 @@ fn unions_one_of_defaults_probing_paths_and_ambiguity() {
     SchemaType::object().required_field("x", s_ir(Some(5), None)).lenient().build(),
   ]);
   let in_a = cfg_val!({ "a" => "hello" });
-  let oo_ambig = SchemaType::OneOf { variants: vec![b_direct.clone(), b_allof.clone()] };
+  let oo_ambig = SchemaType::from(SchemaKind::OneOf { variants: vec![b_direct.clone(), b_allof.clone()] });
   assert!(oo_ambig.validate(&in_a).is_ok());
   assert_err_contains(oo_ambig.resolve(&in_a), "more than one");
   assert_compiled_parity(&oo_ambig, &[in_a.clone(), cfg_val!({ "a" => "hello", "x" => 1 })]);
-  let oo_rev = SchemaType::OneOf { variants: vec![b_allof, b_direct] };
+  let oo_rev = SchemaType::from(SchemaKind::OneOf { variants: vec![b_allof, b_direct] });
   assert_err_contains(oo_rev.resolve(&in_a), "more than one");
   assert_compiled_parity(&oo_rev, &[in_a]);
 
   let item_obj = SchemaType::object().required_field("a", s_int()).field_with_default("b", s_int(), cfg_val!(2)).build();
-  let oo_uniq = SchemaType::OneOf { variants: vec![SchemaType::array(item_obj.clone()).build(), SchemaType::array(item_obj.clone()).unique_items(true).build()] };
+  let oo_uniq = SchemaType::from(SchemaKind::OneOf { variants: vec![SchemaType::array(item_obj.clone()).build(), SchemaType::array(item_obj.clone()).unique_items(true).build()] });
   let dup_def = cfg_val!([{ "a" => 1 }, { "a" => 1, "b" => 2 }]);
   assert_eq!(oo_uniq.resolve(&dup_def).unwrap(), cfg_val!([{ "a" => 1, "b" => 2 }, { "a" => 1, "b" => 2 }]));
   let distinct = cfg_val!([{ "a" => 1 }, { "a" => 2 }]);
@@ -581,15 +581,15 @@ fn unions_one_of_defaults_probing_paths_and_ambiguity() {
   let f1 = SchemaType::all_of([SchemaType::object().field_with_default("x", s_int(), cfg_val!(3)).lenient().build(), SchemaType::object().required_field("x", s_ir(Some(10), None)).lenient().build()]);
   let f2 = SchemaType::all_of([
     SchemaType::object().field_with_default("y", s_str(), cfg_val!("short")).lenient().build(),
-    SchemaType::object().required_field("y", SchemaType::String { min_len: Some(10), max_len: None, one_of: None, format: None }).lenient().build(),
+    SchemaType::object().required_field("y", SchemaType::from(SchemaKind::String { min_len: Some(10), max_len: None, one_of: None, format: None })).lenient().build(),
   ]);
-  for s in [SchemaType::Union { variants: vec![f1.clone(), f2.clone()] }, SchemaType::OneOf { variants: vec![f1, f2] }] {
+  for s in [SchemaType::from(SchemaKind::Union { variants: vec![f1.clone(), f2.clone()] }), SchemaType::from(SchemaKind::OneOf { variants: vec![f1, f2] })] {
     let e = s.resolve(&cfg_val!({})).unwrap_err();
     assert!(e.path == "$" && e.message.contains("$.x: 3 is below the minimum 10") && e.message.contains("$.y: string shorter than 10 chars"));
     assert_compiled_parity(&s, &[cfg_val!({})]);
   }
   let (dup_b, str_b) = (SchemaType::array(item_obj).unique_items(true).build(), SchemaType::array(s_str()).build());
-  for s in [SchemaType::Union { variants: vec![dup_b.clone(), str_b.clone()] }, SchemaType::OneOf { variants: vec![dup_b, str_b] }] {
+  for s in [SchemaType::from(SchemaKind::Union { variants: vec![dup_b.clone(), str_b.clone()] }), SchemaType::from(SchemaKind::OneOf { variants: vec![dup_b, str_b] })] {
     assert_err_contains(s.resolve(&dup_def), "$[1]: duplicate array item");
     assert_compiled_parity(&s, std::slice::from_ref(&dup_def));
   }
@@ -638,7 +638,7 @@ fn depth_limits_and_compound_default_boundaries() {
   check_boundary(opt3.clone(), cfg_val!(42), MAX_SCHEMA_DEPTH - 5);
   check_boundary(opt3, cfg_val!(null), MAX_SCHEMA_DEPTH - 2);
   check_boundary(SchemaType::union([s_str(), s_int().optional().optional()]), cfg_val!(7), MAX_SCHEMA_DEPTH - 5);
-  check_boundary(SchemaType::OneOf { variants: vec![s_str(), s_int().optional().optional()] }, cfg_val!(9), MAX_SCHEMA_DEPTH - 5);
+  check_boundary(SchemaType::from(SchemaKind::OneOf { variants: vec![s_str(), s_int().optional().optional()] }), cfg_val!(9), MAX_SCHEMA_DEPTH - 5);
   check_boundary(SchemaType::all_of([s_ir(Some(0), None), s_ir(None, Some(100)).optional().optional()]), cfg_val!(10), MAX_SCHEMA_DEPTH - 5);
   check_boundary(SchemaType::object().field_with_default("x", s_int().optional(), cfg_val!(1)).build(), cfg_val!({}), MAX_SCHEMA_DEPTH - 4);
   let deep_extra = (0..(MAX_SCHEMA_DEPTH + 16)).fold(cfg_val!(1), |v, _| cfg_val!([v]));
@@ -646,7 +646,7 @@ fn depth_limits_and_compound_default_boundaries() {
   check_boundary(lenient.clone(), cfg_val!({ "known" => 5, "extra_deep" => deep_extra.clone() }), MAX_SCHEMA_DEPTH - 4);
   check_boundary(lenient, cfg_val!({ "extra_deep" => deep_extra }), MAX_SCHEMA_DEPTH - 2);
 
-  let deep = (0..2048).fold(SchemaType::Boolean, |s, _| s.optional());
+  let deep = (0..2048).fold(SchemaType::boolean(), |s, _| s.optional());
   let compiled = deep.compile();
   assert!(compiled.validate(&cfg_val!(null)).is_ok());
   let err_c = compiled.validate(&cfg_val!(true)).unwrap_err();
@@ -706,9 +706,9 @@ fn tuples_catchall_const_enum_and_default_injection_bounds() {
   assert!(rest_defs.validate(&tup_dup).is_ok());
   assert_err_path_contains(rest_defs.resolve(&tup_dup), "$[1]", "duplicate array item");
   assert_compiled_parity(&rest_defs, &[tup_ok, tup_dup]);
-  assert_compiled_parity(&SchemaType::Union { variants: vec![s_str(), closed.clone()] }, &[cfg_val!("hi"), cfg_val!(["ok", 1]), cfg_val!(["ok", -1]), cfg_val!(42)]);
+  assert_compiled_parity(&SchemaType::from(SchemaKind::Union { variants: vec![s_str(), closed.clone()] }), &[cfg_val!("hi"), cfg_val!(["ok", 1]), cfg_val!(["ok", -1]), cfg_val!(42)]);
   assert_compiled_parity(
-    &SchemaType::OneOf { variants: vec![SchemaType::tuple([s_str(), s_int()]).closed().build(), SchemaType::tuple([SchemaType::boolean(), s_int()]).closed().build()] },
+    &SchemaType::from(SchemaKind::OneOf { variants: vec![SchemaType::tuple([s_str(), s_int()]).closed().build(), SchemaType::tuple([SchemaType::boolean(), s_int()]).closed().build()] }),
     &[cfg_val!(["a", 1]), cfg_val!([true, 2]), cfg_val!([1, 2]), cfg_val!("bad")],
   );
   for s in [&closed, &open, &rest_typed, &rest_defs] {
@@ -720,10 +720,10 @@ fn tuples_catchall_const_enum_and_default_injection_bounds() {
 
   let scalar_catchall =
     SchemaType::object().required_field("id", s_str()).field_with_default("enabled", SchemaType::boolean(), cfg_val!(true)).lenient().strict().catchall(s_ir(Some(0), Some(100))).build();
-  assert!(matches!(&scalar_catchall, SchemaType::Object { additional, .. } if *additional == ObjectAdditional::Schema(Box::new(s_ir(Some(0), Some(100))))));
+  assert!(matches!(scalar_catchall.kind(), SchemaKind::Object { additional, .. } if *additional == ObjectAdditional::Schema(Box::new(s_ir(Some(0), Some(100))))));
   let merged = SchemaType::object().required_field("a", s_str()).build().merge(SchemaType::object().optional_field("b", SchemaType::boolean()).catchall(s_str()).build());
-  assert!(matches!(&merged, SchemaType::Object { fields, additional, .. } if fields.contains_key("a") && fields.contains_key("b") && *additional == ObjectAdditional::Schema(Box::new(s_str()))));
-  assert!(matches!(merged.merge(SchemaType::object().strict().build()), SchemaType::Object { additional: ObjectAdditional::Closed, .. }));
+  assert!(matches!(merged.kind(), SchemaKind::Object { fields, additional, .. } if fields.contains_key("a") && fields.contains_key("b") && *additional == ObjectAdditional::Schema(Box::new(s_str()))));
+  assert!(matches!(merged.merge(SchemaType::object().strict().build()).kind(), SchemaKind::Object { additional: ObjectAdditional::Closed, .. }));
   let (ok_s, bad_s, bad_t, miss_bad) = (
     cfg_val!({ "id" => "svc", "extra_a" => 10, "extra_b" => 100 }),
     cfg_val!({ "id" => "svc", "extra_a" => 10, "extra_bad" => 101 }),
@@ -757,12 +757,8 @@ fn tuples_catchall_const_enum_and_default_injection_bounds() {
   let (td_c, td_v) = (SchemaType::object().catchall(deep_c).build(), cfg_val!({ "k" => deep_v }));
   assert_compiled_parity(&td_c, std::slice::from_ref(&td_v));
   assert_err_contains(td_c.compile().validate(&td_v), "depth exceeded");
-  let serde_deep = (0..=MAX_SCHEMA_DEPTH).fold(SchemaType::Boolean, |s, _| SchemaType::Object {
-    fields: BTreeMap::new(),
-    additional: ObjectAdditional::Schema(Box::new(s)),
-    min_properties: None,
-    max_properties: None,
-    dependent_required: BTreeMap::new(),
+  let serde_deep = (0..=MAX_SCHEMA_DEPTH).fold(SchemaType::boolean(), |s, _| {
+    SchemaType::from(SchemaKind::Object { fields: BTreeMap::new(), additional: ObjectAdditional::Schema(Box::new(s)), min_properties: None, max_properties: None, dependent_required: BTreeMap::new() })
   });
   assert_eq!(postcard::to_allocvec(&serde_deep), Err(postcard::Error::SerdeSerCustom));
 
@@ -842,12 +838,12 @@ fn tuples_catchall_const_enum_and_default_injection_bounds() {
   );
   assert!(e_mixed.validate(&cfg_val!(-0.0)).is_ok() && e_mixed.validate(&cfg_val!([1.0, 2])).is_ok() && e_mixed.validate(&cfg_val!(null)).is_ok());
   assert_err_contains(e_mixed.validate(&cfg_val!(false)), "value must be one of");
-  let e_empty = SchemaType::Enum(Vec::new());
+  let e_empty = SchemaType::from(SchemaKind::Enum(Vec::new()));
   assert_compiled_parity(&e_empty, &[cfg_val!(null), cfg_val!(0), cfg_val!("a"), cfg_val!([])]);
   assert_err_contains(e_empty.validate(&cfg_val!(null)), "value must be one of []");
   let mut large_enum = SchemaType::enum_values((0..48_i64).map(ConfigValue::Int).chain([cfg_val!(true), cfg_val!(null), cfg_val!({ "x" => 1 })]));
   assert_compiled_parity(&large_enum, &[cfg_val!(0), cfg_val!(47), cfg_val!(47.0), cfg_val!(48), cfg_val!(true), cfg_val!(false), cfg_val!(null), cfg_val!({ "x" => 1.0 })]);
-  if let SchemaType::Enum(ref mut vals) = large_enum {
+  if let SchemaKind::Enum(vals) = large_enum.kind_mut() {
     vals[10] = cfg_val!(999);
   }
   assert!(large_enum.validate(&cfg_val!(10)).is_err() && large_enum.validate(&cfg_val!(999)).is_ok());
@@ -878,18 +874,18 @@ fn compiled_parity_wide_objects_thresholds_and_ast_mutation_soundness() {
 
   let one_of_64 = SchemaType::one_of((0..64).map(|i| format!("opt_{i:02}")));
   for (s, cases) in [
-    (SchemaType::Boolean, vec![cfg_val!(true), cfg_val!(false), cfg_val!(1), cfg_val!(null)]),
+    (SchemaType::boolean(), vec![cfg_val!(true), cfg_val!(false), cfg_val!(1), cfg_val!(null)]),
     (
-      SchemaType::Number { min: Some(-2.5), max: Some(10.0), integer: true, exclusive_min: None, exclusive_max: None, multiple_of: None },
+      SchemaType::from(SchemaKind::Number { min: Some(-2.5), max: Some(10.0), integer: true, exclusive_min: None, exclusive_max: None, multiple_of: None }),
       vec![cfg_val!(0), cfg_val!(4.0), cfg_val!(-3), cfg_val!(10.5), cfg_val!(4.25), cfg_val!(f64::NAN), cfg_val!("x")],
     ),
     (s_ir(Some(-10), Some(10)), vec![cfg_val!(-10), cfg_val!(10.0), cfg_val!(-11), cfg_val!(11), cfg_val!(2.5), cfg_val!(9_223_372_036_854_775_808.0)]),
     (one_of_64.clone(), vec![cfg_val!("opt_00"), cfg_val!("opt_63"), cfg_val!("missing"), cfg_val!(42)]),
-    (SchemaType::String { min_len: Some(2), max_len: Some(4), one_of: None, format: None }, vec![cfg_val!("hé"), cfg_val!("🚀"), cfg_val!("abcde")]),
+    (SchemaType::from(SchemaKind::String { min_len: Some(2), max_len: Some(4), one_of: None, format: None }), vec![cfg_val!("hé"), cfg_val!("🚀"), cfg_val!("abcde")]),
     (SchemaType::union([s_str().optional(), s_ir(Some(10), None)]), vec![cfg_val!(null), cfg_val!("ok"), cfg_val!(12), cfg_val!(5), cfg_val!(false)]),
-    (SchemaType::Union { variants: vec![] }, vec![cfg_val!(1), cfg_val!("x")]),
-    (SchemaType::OneOf { variants: vec![] }, vec![cfg_val!(1), cfg_val!(null)]),
-    (SchemaType::Union { variants: (0..12).map(|i| SchemaType::one_of([format!("v{i}")])).collect() }, vec![cfg_val!("v11"), cfg_val!("nope"), cfg_val!(123)]),
+    (SchemaType::from(SchemaKind::Union { variants: vec![] }), vec![cfg_val!(1), cfg_val!("x")]),
+    (SchemaType::from(SchemaKind::OneOf { variants: vec![] }), vec![cfg_val!(1), cfg_val!(null)]),
+    (SchemaType::from(SchemaKind::Union { variants: (0..12).map(|i| SchemaType::one_of([format!("v{i}")])).collect() }), vec![cfg_val!("v11"), cfg_val!("nope"), cfg_val!(123)]),
   ] {
     assert_compiled_parity(&s, &cases);
   }
@@ -913,7 +909,10 @@ fn compiled_parity_wide_objects_thresholds_and_ast_mutation_soundness() {
     cfg_val!(42),
   ];
   for addl in [ObjectAdditional::Closed, ObjectAdditional::Open] {
-    assert_compiled_parity(&SchemaType::Object { fields: req_def.clone(), additional: addl, min_properties: None, max_properties: None, dependent_required: BTreeMap::new() }, &obj_cases);
+    assert_compiled_parity(
+      &SchemaType::from(SchemaKind::Object { fields: req_def.clone(), additional: addl, min_properties: None, max_properties: None, dependent_required: BTreeMap::new() }),
+      &obj_cases,
+    );
   }
 
   for n in [4usize, 8, 9, 16] {
@@ -960,8 +959,8 @@ fn compiled_parity_wide_objects_thresholds_and_ast_mutation_soundness() {
       f260.insert(name, Field::new(s_int(), false).with_default(cfg_val!(i * 10)));
     }
   }
-  let strict_s = SchemaType::Object { fields: f260.clone(), additional: ObjectAdditional::Closed, min_properties: None, max_properties: None, dependent_required: BTreeMap::new() };
-  let lenient_s = SchemaType::Object { fields: f260, additional: ObjectAdditional::Open, min_properties: None, max_properties: None, dependent_required: BTreeMap::new() };
+  let strict_s = SchemaType::from(SchemaKind::Object { fields: f260.clone(), additional: ObjectAdditional::Closed, min_properties: None, max_properties: None, dependent_required: BTreeMap::new() });
+  let lenient_s = SchemaType::from(SchemaKind::Object { fields: f260, additional: ObjectAdditional::Open, min_properties: None, max_properties: None, dependent_required: BTreeMap::new() });
   let (strict_c, lenient_c) = (strict_s.compile(), lenient_s.compile());
   let valid = ConfigValue::object(r260.clone());
   assert_eq!(strict_c.validate(&valid), Ok(()));
@@ -1016,7 +1015,7 @@ fn compiled_parity_wide_objects_thresholds_and_ast_mutation_soundness() {
     ],
   );
 
-  let req_with_def = SchemaType::Object {
+  let req_with_def = SchemaType::from(SchemaKind::Object {
     fields: BTreeMap::from([
       ("req_def".into(), Field::new(s_ir(Some(1), Some(10)), true).with_default(cfg_val!(7))),
       ("nested".into(), Field::new(SchemaType::object().required_field("x", s_int()).field_with_default("y", s_str(), cfg_val!("def_y")).build(), true)),
@@ -1025,7 +1024,7 @@ fn compiled_parity_wide_objects_thresholds_and_ast_mutation_soundness() {
     min_properties: None,
     max_properties: None,
     dependent_required: BTreeMap::new(),
-  };
+  });
   let rwd_in = cfg_val!({ "nested" => { "x" => 42 } });
   assert_compiled_parity(&req_with_def, &[rwd_in.clone(), cfg_val!({ "nested" => { "x" => 42 }, "req_def" => 3 })]);
   assert_err_contains(req_with_def.validate(&rwd_in), "missing required field \"req_def\"");
@@ -1044,7 +1043,7 @@ fn compiled_parity_wide_objects_thresholds_and_ast_mutation_soundness() {
     .required_field("tup_rest", SchemaType::tuple([s_str()]).rest(s_int()).unique_items(true).build())
     .required_field("map", SchemaType::map(SchemaType::object().field_with_default("d", SchemaType::boolean(), cfg_val!(true)).build()))
     .required_field("uni", SchemaType::union([s_str(), s_int()]))
-    .required_field("one", SchemaType::OneOf { variants: vec![s_ir(Some(0), Some(10)), s_ir(Some(5), Some(20))] })
+    .required_field("one", SchemaType::from(SchemaKind::OneOf { variants: vec![s_ir(Some(0), Some(10)), s_ir(Some(5), Some(20))] }))
     .required_field(
       "all",
       SchemaType::all_of([
@@ -1067,8 +1066,8 @@ fn compiled_parity_wide_objects_thresholds_and_ast_mutation_soundness() {
   let item_obj = SchemaType::object().required_field("id", s_ir(Some(0), Some(100))).build();
   let nested_s = SchemaType::object()
     .required_field("objs", SchemaType::array(item_obj.clone()).build())
-    .required_field("unions", SchemaType::array(SchemaType::Union { variants: tv.clone() }).build())
-    .required_field("oneofs", SchemaType::array(SchemaType::OneOf { variants: tv }).build())
+    .required_field("unions", SchemaType::array(SchemaType::from(SchemaKind::Union { variants: tv.clone() })).build())
+    .required_field("oneofs", SchemaType::array(SchemaType::from(SchemaKind::OneOf { variants: tv })).build())
     .required_field(
       "allofs",
       SchemaType::array(SchemaType::all_of([SchemaType::object().required_field("a", s_int()).lenient().build(), SchemaType::object().required_field("b", SchemaType::boolean()).lenient().build()]))
@@ -1109,18 +1108,18 @@ fn compiled_parity_wide_objects_thresholds_and_ast_mutation_soundness() {
     SchemaType::object().required_field("kind", SchemaType::one_of(["dup"])).field_with_default("src", s_str(), cfg_val!("second")).build(),
   ];
   let dup_val = cfg_val!({ "kind" => "dup" });
-  let (dup_u, dup_o) = (SchemaType::Union { variants: dup_vars.clone() }, SchemaType::OneOf { variants: dup_vars });
+  let (dup_u, dup_o) = (SchemaType::from(SchemaKind::Union { variants: dup_vars.clone() }), SchemaType::from(SchemaKind::OneOf { variants: dup_vars }));
   assert_compiled_parity(&dup_u, std::slice::from_ref(&dup_val));
   assert_compiled_parity(&dup_o, std::slice::from_ref(&dup_val));
   assert_eq!(dup_u.resolve(&dup_val).unwrap().get("src"), Some(&cfg_val!("first")));
   assert_err_contains(dup_o.validate(&dup_val), "matched more than one oneOf variant");
 
-  let enum256 = SchemaType::String { min_len: Some(10), max_len: Some(10), one_of: Some((0..256).map(|i| format!("option_{i:03}")).collect()), format: None };
+  let enum256 = SchemaType::from(SchemaKind::String { min_len: Some(10), max_len: Some(10), one_of: Some((0..256).map(|i| format!("option_{i:03}")).collect()), format: None });
   assert_compiled_parity(&enum256, &[cfg_val!("option_000"), cfg_val!("option_128"), cfg_val!("option_255"), cfg_val!("option_999"), cfg_val!("short"), cfg_val!(42)]);
 
   let mut mut_obj = SchemaType::object().required_field("port", s_ir(Some(1), Some(100))).field_with_default("mode", SchemaType::one_of(["fast", "safe"]), cfg_val!("safe")).build();
   assert!(mut_obj.validate(&cfg_val!({ "port" => 80 })).is_ok() && mut_obj.resolve(&cfg_val!({ "port" => 80 })).unwrap().get("mode") == Some(&cfg_val!("safe")));
-  if let SchemaType::Object { fields, additional, .. } = &mut mut_obj {
+  if let SchemaKind::Object { fields, additional, .. } = mut_obj.kind_mut() {
     fields.get_mut("port").unwrap().schema = s_ir(Some(1000), Some(2000));
     fields.get_mut("mode").unwrap().default = Some(cfg_val!("fast"));
     *additional = ObjectAdditional::Open;
@@ -1131,28 +1130,28 @@ fn compiled_parity_wide_objects_thresholds_and_ast_mutation_soundness() {
 
   let mut mut_enum = SchemaType::one_of((0..64).map(|i| format!("m_{i:02}")));
   assert!(mut_enum.validate(&cfg_val!("m_42")).is_ok() && mut_enum.validate(&cfg_val!("mutated_42")).is_err());
-  if let SchemaType::String { one_of: Some(ref mut vals), .. } = mut_enum {
+  if let SchemaKind::String { one_of: Some(vals), .. } = mut_enum.kind_mut() {
     vals[42] = "mutated_42".into();
   }
   assert!(mut_enum.validate(&cfg_val!("m_42")).is_err() && mut_enum.validate(&cfg_val!("mutated_42")).is_ok());
 
-  let mut mut_u = SchemaType::Union { variants: tagged_variants(12, "tag", |i| format!("t{i:02}"), |b, _| b.required_field("x", s_int())) };
+  let mut mut_u = SchemaType::from(SchemaKind::Union { variants: tagged_variants(12, "tag", |i| format!("t{i:02}"), |b, _| b.required_field("x", s_int())) });
   assert!(mut_u.validate(&cfg_val!({ "tag" => "t07", "x" => 1 })).is_ok());
-  if let SchemaType::Union { variants } = &mut mut_u {
+  if let SchemaKind::Union { variants } = mut_u.kind_mut() {
     variants[7] = SchemaType::object().required_field("tag", SchemaType::one_of(["t_new"])).required_field("x", s_int()).build();
   }
   assert!(mut_u.validate(&cfg_val!({ "tag" => "t07", "x" => 1 })).is_err() && mut_u.validate(&cfg_val!({ "tag" => "t_new", "x" => 1 })).is_ok());
 
-  let mut mut_o = SchemaType::OneOf { variants: tagged_variants(12, "tag", |i| format!("t{i:02}"), |b, _| b.required_field("x", s_int())) };
+  let mut mut_o = SchemaType::from(SchemaKind::OneOf { variants: tagged_variants(12, "tag", |i| format!("t{i:02}"), |b, _| b.required_field("x", s_int())) });
   assert!(mut_o.validate(&cfg_val!({ "tag" => "t05", "x" => 1 })).is_ok());
-  if let SchemaType::OneOf { variants } = &mut mut_o {
+  if let SchemaKind::OneOf { variants } = mut_o.kind_mut() {
     variants[6] = SchemaType::object().required_field("tag", SchemaType::one_of(["t05"])).required_field("x", s_int()).build();
   }
   assert_err_contains(mut_o.validate(&cfg_val!({ "tag" => "t05", "x" => 1 })), "more than one oneOf variant");
 
   for round in 0..24 {
     let key = if round % 2 == 0 { "kind" } else { "type" };
-    let u = SchemaType::Union { variants: tagged_variants(16, key, |i| format!("r{round}_v{i}"), |b, _| b.required_field("n", s_int())) };
+    let u = SchemaType::from(SchemaKind::Union { variants: tagged_variants(16, key, |i| format!("r{round}_v{i}"), |b, _| b.required_field("n", s_int())) });
     assert!(u.validate(&cfg_val!({ key => format!("r{round}_v15"), "n" => round as i64 })).is_ok());
     assert!(u.validate(&cfg_val!({ key => format!("r{}_v15", round + 1), "n" => 0 })).is_err());
   }
@@ -1174,13 +1173,13 @@ fn compiled_parity_wide_objects_thresholds_and_ast_mutation_soundness() {
 #[test]
 fn cache_soundness_union_mutation_box_reuse_and_complex_default_parity() {
   // 1. In-place mutation of Union schemas: adding/changing defaults & reordering/modifying variants.
-  let mut u = SchemaType::Union { variants: tagged_variants(12, "kind", |i| format!("k{i:02}"), |b, _| b.required_field("val", s_int())) };
+  let mut u = SchemaType::from(SchemaKind::Union { variants: tagged_variants(12, "kind", |i| format!("k{i:02}"), |b, _| b.required_field("val", s_int())) });
   let v7 = cfg_val!({ "kind" => "k07", "val" => 42 });
   // Warm cache with has_defaults[0] == false
   assert_eq!(u.resolve(&v7).unwrap(), v7);
 
   // Add a default to variants[7] in place — must NOT be dropped due to stale c.has_defaults[0]
-  if let SchemaType::Union { variants } = &mut u {
+  if let SchemaKind::Union { variants } = u.kind_mut() {
     variants[7] = SchemaType::object().required_field("kind", SchemaType::one_of(["k07"])).required_field("val", s_int()).field_with_default("retries", s_ir(Some(0), Some(10)), cfg_val!(3)).build();
   }
   let res_added = u.resolve(&v7).unwrap();
@@ -1188,22 +1187,22 @@ fn cache_soundness_union_mutation_box_reuse_and_complex_default_parity() {
   assert_compiled_parity(&u, std::slice::from_ref(&v7));
 
   // Change the default in place
-  if let SchemaType::Union { variants } = &mut u
-    && let SchemaType::Object { fields, .. } = &mut variants[7]
+  if let SchemaKind::Union { variants } = u.kind_mut()
+    && let SchemaKind::Object { fields, .. } = variants[7].kind_mut()
   {
     fields.get_mut("retries").unwrap().default = Some(cfg_val!(9));
   }
   assert_eq!(u.resolve(&v7).unwrap().get("retries"), Some(&cfg_val!(9)));
 
   // Mutate an earlier variant (variants[0]) to ALSO match k07 with a different default — must pick variants[0]!
-  if let SchemaType::Union { variants } = &mut u {
+  if let SchemaKind::Union { variants } = u.kind_mut() {
     variants[0] = SchemaType::object().required_field("kind", SchemaType::one_of(["k07"])).required_field("val", s_int()).field_with_default("retries", s_ir(Some(0), Some(10)), cfg_val!(1)).build();
   }
   assert_eq!(u.resolve(&v7).unwrap().get("retries"), Some(&cfg_val!(1)));
   assert_compiled_parity(&u, std::slice::from_ref(&v7));
 
   // Reorder variants via swap and verify dispatch & defaults
-  if let SchemaType::Union { variants } = &mut u {
+  if let SchemaKind::Union { variants } = u.kind_mut() {
     variants.swap(0, 11);
   }
   // Now variants[7] (retries=9) comes before variants[11] (retries=1)
@@ -1211,7 +1210,7 @@ fn cache_soundness_union_mutation_box_reuse_and_complex_default_parity() {
   assert_compiled_parity(&u, std::slice::from_ref(&v7));
 
   // Mutate matched variant to open object — must fall back to fingerprint-verified get_or_compile
-  if let SchemaType::Union { variants } = &mut u {
+  if let SchemaKind::Union { variants } = u.kind_mut() {
     variants[7] =
       SchemaType::object().required_field("kind", SchemaType::one_of(["k07"])).required_field("val", s_int()).field_with_default("retries", s_ir(Some(0), Some(10)), cfg_val!(5)).lenient().build();
   }
@@ -1224,15 +1223,15 @@ fn cache_soundness_union_mutation_box_reuse_and_complex_default_parity() {
   // Test Union defaults, one_of membership, and Union dispatch across address reuse.
   let mut saw_union_reuse = false;
   for _ in 0..32 {
-    let b1 = Box::new(SchemaType::Union { variants: tagged_variants(10, "kind", |i| format!("t{i:02}"), |b, _| b.required_field("n", s_int())) });
+    let b1 = Box::new(SchemaType::from(SchemaKind::Union { variants: tagged_variants(10, "kind", |i| format!("t{i:02}"), |b, _| b.required_field("n", s_int())) }));
     let p1 = (&*b1 as *const SchemaType) as usize;
     let probe = cfg_val!({ "kind" => "t05", "n" => 1 });
     assert_eq!(b1.resolve(&probe).unwrap(), probe);
     drop(b1);
 
-    let b2 = Box::new(SchemaType::Union {
+    let b2 = Box::new(SchemaType::from(SchemaKind::Union {
       variants: tagged_variants(10, "kind", |i| format!("t{i:02}"), |b, i| b.required_field("n", s_int()).field_with_default("tag", s_str(), cfg_val!(format!("def_{i}")))),
-    });
+    }));
     let p2 = (&*b2 as *const SchemaType) as usize;
     if p1 == p2 {
       saw_union_reuse = true;
@@ -1285,12 +1284,12 @@ fn cache_soundness_union_mutation_box_reuse_and_complex_default_parity() {
   assert_eq!(resolved_complex.get("server").unwrap().get("port"), Some(&cfg_val!(8080)));
   assert_eq!(resolved_complex.get("tags"), Some(&cfg_val!(["alpha", "beta"])));
 
-  let complex_union = SchemaType::Union {
+  let complex_union = SchemaType::from(SchemaKind::Union {
     variants: vec![
       SchemaType::object().required_field("kind", SchemaType::one_of(["http"])).field_with_default("server", inner_with_def, cfg_val!({ "host" => "localhost" })).build(),
       SchemaType::object().required_field("kind", SchemaType::one_of(["noop"])).build(),
     ],
-  };
+  });
   let cu_in = cfg_val!({ "kind" => "http" });
   assert_compiled_parity(&complex_union, &[cu_in.clone(), cfg_val!({ "kind" => "noop" })]);
   assert_eq!(complex_union.resolve(&cu_in).unwrap().get("server").unwrap().get("port"), Some(&cfg_val!(8080)));
@@ -1425,21 +1424,21 @@ fn dependent_required_and_conditional_draft_2020_12() {
   for s in [&dep_obj, &open_dep, &cond_full, &then_only, &else_only, &neither] {
     assert_postcard_rt(s);
   }
-  let deep_cond = (0..=MAX_SCHEMA_DEPTH).fold(SchemaType::Boolean, |acc, _| SchemaType::conditional(SchemaType::Boolean, Some(acc), None));
+  let deep_cond = (0..=MAX_SCHEMA_DEPTH).fold(SchemaType::boolean(), |acc, _| SchemaType::conditional(SchemaType::boolean(), Some(acc), None));
   assert_eq!(postcard::to_allocvec(&deep_cond), Err(postcard::Error::SerdeSerCustom));
   assert_err_contains(deep_cond.validate(&cfg_val!(true)), "depth exceeded");
 
   // 9. Cache invalidation on in-place mutation of dependent_required and Conditional
   let mut mut_dep = SchemaType::object().optional_field("a", s_int()).optional_field("b", s_int()).build();
   assert!(mut_dep.validate(&cfg_val!({ "a" => 1 })).is_ok());
-  if let SchemaType::Object { dependent_required, .. } = &mut mut_dep {
+  if let SchemaKind::Object { dependent_required, .. } = mut_dep.kind_mut() {
     dependent_required.insert("a".into(), vec!["b".into()]);
   }
   assert_err_contains(mut_dep.validate(&cfg_val!({ "a" => 1 })), "missing required field \"b\" (required by \"a\")");
 
   let mut mut_cond = SchemaType::conditional(SchemaType::integer(), Some(s_ir(Some(0), Some(10))), Some(s_str()));
   assert!(mut_cond.validate(&cfg_val!(5)).is_ok() && mut_cond.validate(&cfg_val!("hi")).is_ok());
-  if let SchemaType::Conditional { then_schema, else_schema, .. } = &mut mut_cond {
+  if let SchemaKind::Conditional { then_schema, else_schema, .. } = mut_cond.kind_mut() {
     *then_schema = Some(Box::new(s_ir(Some(100), Some(200))));
     *else_schema = Some(Box::new(SchemaType::boolean()));
   }
@@ -1534,14 +1533,14 @@ fn defs_and_ref_recursive_shared_json_schema_limits_and_postcard() {
   assert_eq!(esc_js.get("$ref"), Some(&cfg_val!("#/$defs/ns~1type~0v1")));
   assert_eq!(esc_js.get("$defs").unwrap().get("ns/type~v1").unwrap().get("type"), Some(&cfg_val!("integer")));
 
-  let empty_defs = SchemaType::Defs { defs: BTreeMap::new(), root: Box::new(s_str()) };
+  let empty_defs = SchemaType::from(SchemaKind::Defs { defs: BTreeMap::new(), root: Box::new(s_str()) });
   assert_eq!(empty_defs.to_json_schema(None, None).get("$defs"), None);
   assert!(empty_defs.validate(&cfg_val!("ok")).is_ok());
 
-  let nested_defs = SchemaType::Defs {
+  let nested_defs = SchemaType::from(SchemaKind::Defs {
     defs: BTreeMap::from([("T".into(), s_str()), ("Outer".into(), SchemaType::boolean())]),
-    root: Box::new(SchemaType::Defs { defs: BTreeMap::from([("T".into(), s_int())]), root: Box::new(SchemaType::ref_def("T")) }),
-  };
+    root: Box::new(SchemaType::from(SchemaKind::Defs { defs: BTreeMap::from([("T".into(), s_int())]), root: Box::new(SchemaType::ref_def("T")) })),
+  });
   assert_compiled_parity(&nested_defs, &[cfg_val!(42), cfg_val!("no")]);
   assert!(nested_defs.validate(&cfg_val!(42)).is_ok() && nested_defs.validate(&cfg_val!("no")).is_err());
   let nested_js = nested_defs.to_json_schema(None, None);
@@ -1603,14 +1602,15 @@ fn defs_and_ref_recursive_shared_json_schema_limits_and_postcard() {
   for s in [&tree_schema, &list_schema, &mutual, &shared, &escaped, &scoped, &ref_union] {
     assert_postcard_rt(s);
   }
-  let deep_defs = (0..=MAX_SCHEMA_DEPTH).fold(SchemaType::Boolean, |acc, i| SchemaType::Defs { defs: BTreeMap::from([(format!("d{i}"), SchemaType::Boolean)]), root: Box::new(acc) });
+  let deep_defs =
+    (0..=MAX_SCHEMA_DEPTH).fold(SchemaType::boolean(), |acc, i| SchemaType::from(SchemaKind::Defs { defs: BTreeMap::from([(format!("d{i}"), SchemaType::boolean())]), root: Box::new(acc) }));
   assert_eq!(postcard::to_allocvec(&deep_defs), Err(postcard::Error::SerdeSerCustom));
   assert_err_contains(deep_defs.validate(&cfg_val!(true)), "nesting depth exceeded");
 
   // 6. Cache invalidation on in-place mutation of Defs and Ref
   let mut mut_defs = SchemaType::ref_def("Val").with_def("Val", s_ir(Some(0), Some(10)));
   assert!(mut_defs.validate(&cfg_val!(5)).is_ok());
-  if let SchemaType::Defs { defs, .. } = &mut mut_defs {
+  if let SchemaKind::Defs { defs, .. } = mut_defs.kind_mut() {
     defs.insert("Val".into(), s_ir(Some(100), Some(200)));
   }
   assert!(mut_defs.validate(&cfg_val!(5)).is_err() && mut_defs.validate(&cfg_val!(150)).is_ok());
@@ -1625,7 +1625,7 @@ fn cache_fingerprint_soundness_in_place_mutation_and_pointer_reuse() {
   assert!(s_oneof.validate(&old_val).is_ok());
   assert_eq!(s_oneof.resolve(&old_val).unwrap(), old_val);
   assert!(s_oneof.validate(&new_val).is_err());
-  if let SchemaType::String { one_of: Some(vals), .. } = &mut s_oneof {
+  if let SchemaKind::String { one_of: Some(vals), .. } = s_oneof.kind_mut() {
     for (i, v) in vals.iter_mut().enumerate() {
       *v = format!("new_{i:02}");
     }
@@ -1637,12 +1637,12 @@ fn cache_fingerprint_soundness_in_place_mutation_and_pointer_reuse() {
   assert_compiled_parity(&s_oneof, &[old_val, new_val]);
 
   // 2. In-place mutation of tagged Union (same variant count, mutated tags/fields)
-  let mut u = SchemaType::Union { variants: tagged_variants(10, "kind", |i| format!("v{i:02}"), |b, _| b.required_field("n", s_ir(Some(0), Some(10)))) };
+  let mut u = SchemaType::from(SchemaKind::Union { variants: tagged_variants(10, "kind", |i| format!("v{i:02}"), |b, _| b.required_field("n", s_ir(Some(0), Some(10)))) });
   let u_old = cfg_val!({ "kind" => "v05", "n" => 5 });
   let u_new = cfg_val!({ "kind" => "w05", "n" => 50 });
   assert!(u.validate(&u_old).is_ok());
   assert_eq!(u.resolve(&u_old).unwrap(), u_old);
-  if let SchemaType::Union { variants } = &mut u {
+  if let SchemaKind::Union { variants } = u.kind_mut() {
     *variants = tagged_variants(10, "kind", |i| format!("w{i:02}"), |b, _| b.required_field("n", s_ir(Some(40), Some(60))));
   }
   assert!(u.validate(&u_old).is_err());
@@ -1659,8 +1659,8 @@ fn cache_fingerprint_soundness_in_place_mutation_and_pointer_reuse() {
   let n_new = cfg_val!({ "inner" => { "tag" => "beta_09", "count" => 50 } });
   assert!(nested.validate(&n_old).is_ok());
   assert_eq!(nested.resolve(&n_old).unwrap(), n_old);
-  if let SchemaType::Object { fields, .. } = &mut nested
-    && let SchemaType::Object { fields: inner_fields, .. } = &mut fields.get_mut("inner").unwrap().schema
+  if let SchemaKind::Object { fields, .. } = nested.kind_mut()
+    && let SchemaKind::Object { fields: inner_fields, .. } = fields.get_mut("inner").unwrap().schema.kind_mut()
   {
     inner_fields.get_mut("tag").unwrap().schema = SchemaType::one_of((0..12).map(|i| format!("beta_{i:02}")));
     inner_fields.get_mut("count").unwrap().schema = s_ir(Some(40), Some(60));
@@ -1695,14 +1695,14 @@ fn cache_fingerprint_soundness_in_place_mutation_and_pointer_reuse() {
   // 5. Heap pointer address reuse across distinct tagged Union schemas
   let mut saw_heap_reuse = false;
   for i in 0..32usize {
-    let b1 = Box::new(SchemaType::Union { variants: tagged_variants(10, "t", |j| format!("a_{i}_{j:02}"), |b, _| b.required_field("x", s_int())) });
+    let b1 = Box::new(SchemaType::from(SchemaKind::Union { variants: tagged_variants(10, "t", |j| format!("a_{i}_{j:02}"), |b, _| b.required_field("x", s_int())) }));
     let p1 = (&*b1 as *const SchemaType) as usize;
     let v1 = cfg_val!({ "t" => format!("a_{i}_04"), "x" => 1 });
     assert!(b1.validate(&v1).is_ok());
     assert_eq!(b1.resolve(&v1).unwrap(), v1);
     drop(b1);
 
-    let b2 = Box::new(SchemaType::Union { variants: tagged_variants(10, "t", |j| format!("b_{i}_{j:02}"), |b, _| b.required_field("x", s_int())) });
+    let b2 = Box::new(SchemaType::from(SchemaKind::Union { variants: tagged_variants(10, "t", |j| format!("b_{i}_{j:02}"), |b, _| b.required_field("x", s_int())) }));
     let p2 = (&*b2 as *const SchemaType) as usize;
     if p1 == p2 {
       saw_heap_reuse = true;
@@ -1994,7 +1994,10 @@ fn json_schema_hoists_nested_and_shadowed_defs_with_lexical_refs() {
 fn tagged_union_enforces_discriminator_length_and_format_constraints() {
   // 1. Two-field tagged union with min_len violated by discriminator literal
   let bad_min = SchemaType::union([
-    SchemaType::object().required_field("kind", SchemaType::String { min_len: Some(4), max_len: None, one_of: Some(vec!["a".into()]), format: None }).required_field("val", s_int()).build(),
+    SchemaType::object()
+      .required_field("kind", SchemaType::from(SchemaKind::String { min_len: Some(4), max_len: None, one_of: Some(vec!["a".into()]), format: None }))
+      .required_field("val", s_int())
+      .build(),
     SchemaType::object().required_field("kind", SchemaType::one_of(["ok"])).required_field("val", s_str()).optional_field("flag", SchemaType::boolean()).with_default(cfg_val!(true)).build(),
   ]);
   assert_compiled_parity(&bad_min, &[cfg_val!({ "kind" => "a", "val" => 1 }), cfg_val!({ "kind" => "ok", "val" => "hi" })]);
@@ -2004,7 +2007,10 @@ fn tagged_union_enforces_discriminator_length_and_format_constraints() {
 
   // 2. Two-field tagged union with max_len violated by discriminator literal (no defaults anywhere)
   let bad_max = SchemaType::union([
-    SchemaType::object().required_field("kind", SchemaType::String { min_len: None, max_len: Some(2), one_of: Some(vec!["long_tag".into()]), format: None }).required_field("val", s_int()).build(),
+    SchemaType::object()
+      .required_field("kind", SchemaType::from(SchemaKind::String { min_len: None, max_len: Some(2), one_of: Some(vec!["long_tag".into()]), format: None }))
+      .required_field("val", s_int())
+      .build(),
     SchemaType::object().required_field("kind", SchemaType::one_of(["b"])).required_field("val", s_str()).build(),
   ]);
   assert_compiled_parity(&bad_max, &[cfg_val!({ "kind" => "long_tag", "val" => 7 }), cfg_val!({ "kind" => "b", "val" => "x" })]);
@@ -2015,12 +2021,12 @@ fn tagged_union_enforces_discriminator_length_and_format_constraints() {
   // 3. Two-field tagged union & oneOf with format constraint violated by discriminator literal
   let bad_fmt_variants = vec![
     SchemaType::object()
-      .required_field("kind", SchemaType::String { min_len: None, max_len: None, one_of: Some(vec!["not-an-email".into()]), format: Some(StringFormat::Email) })
+      .required_field("kind", SchemaType::from(SchemaKind::String { min_len: None, max_len: None, one_of: Some(vec!["not-an-email".into()]), format: Some(StringFormat::Email) }))
       .required_field("val", s_int())
       .build(),
     SchemaType::object().required_field("kind", SchemaType::one_of(["other"])).required_field("val", s_str()).build(),
   ];
-  for s in [SchemaType::union(bad_fmt_variants.clone()), SchemaType::OneOf { variants: bad_fmt_variants }] {
+  for s in [SchemaType::union(bad_fmt_variants.clone()), SchemaType::from(SchemaKind::OneOf { variants: bad_fmt_variants })] {
     let invalid = cfg_val!({ "kind" => "not-an-email", "val" => 42 });
     let valid = cfg_val!({ "kind" => "other", "val" => "ok" });
     assert_compiled_parity(&s, &[invalid.clone(), valid.clone()]);
@@ -2032,7 +2038,7 @@ fn tagged_union_enforces_discriminator_length_and_format_constraints() {
   // 4. Valid constrained discriminator (satisfies min_len, max_len, and format) + plain tagged union fast path
   let good_constrained = SchemaType::union([
     SchemaType::object()
-      .required_field("kind", SchemaType::String { min_len: Some(5), max_len: Some(32), one_of: Some(vec!["a@b.com".into()]), format: Some(StringFormat::Email) })
+      .required_field("kind", SchemaType::from(SchemaKind::String { min_len: Some(5), max_len: Some(32), one_of: Some(vec!["a@b.com".into()]), format: Some(StringFormat::Email) }))
       .required_field("val", s_int())
       .build(),
     SchemaType::object().required_field("kind", SchemaType::one_of(["plain"])).required_field("val", s_str()).build(),
@@ -2052,7 +2058,7 @@ fn tagged_union_enforces_discriminator_length_and_format_constraints() {
 #[test]
 fn property_names_validation_resolution_composition_and_json_schema() {
   // 1. Map with length-constrained keys (including UTF-8 char length)
-  let len_map = SchemaType::map(s_int()).property_names(SchemaType::String { min_len: Some(2), max_len: Some(5), one_of: None, format: None });
+  let len_map = SchemaType::map(s_int()).property_names(SchemaType::from(SchemaKind::String { min_len: Some(2), max_len: Some(5), one_of: None, format: None }));
   let map_cases = [cfg_val!({}), cfg_val!({ "ab" => 1, "héllo" => 2 }), cfg_val!({ "x" => 1 }), cfg_val!({ "toolong" => 1 }), cfg_val!({ "ab" => "not_int" })];
   assert_compiled_parity(&len_map, &map_cases);
   assert!(len_map.validate(&cfg_val!({ "ab" => 1, "héllo" => 2 })).is_ok());
@@ -2080,7 +2086,8 @@ fn property_names_validation_resolution_composition_and_json_schema() {
   assert_postcard_rt(&obj_pn);
 
   // Default-injected key violating propertyNames must fail during resolve()
-  let bad_def_key = SchemaType::object().field_with_default("x", s_int(), cfg_val!(1)).property_names(SchemaType::String { min_len: Some(3), max_len: None, one_of: None, format: None }).build();
+  let bad_def_key =
+    SchemaType::object().field_with_default("x", s_int(), cfg_val!(1)).property_names(SchemaType::from(SchemaKind::String { min_len: Some(3), max_len: None, one_of: None, format: None })).build();
   assert!(bad_def_key.validate(&cfg_val!({})).is_ok());
   assert_err_contains(bad_def_key.resolve(&cfg_val!({})), "invalid property name \"x\"");
 
@@ -2152,15 +2159,15 @@ fn bulk_step_budget_enforced_across_collections_uniqueness_and_property_names() 
   assert_err_contains(uniq_open_tuple.resolve(&big_ints), "step budget exceeded");
 
   // 5. PropertyNames step exhaustion (both fused Map/Object and non-fused AllOf wrapper)
-  let pn_map = SchemaType::map(s_int()).property_names(SchemaType::String { min_len: Some(1), max_len: Some(32), one_of: None, format: None });
+  let pn_map = SchemaType::map(s_int()).property_names(SchemaType::from(SchemaKind::String { min_len: Some(1), max_len: Some(32), one_of: None, format: None }));
   let medium_map = ConfigValue::object((0..9_000).map(|i| (format!("k{i}"), ConfigValue::Int(i as i64))).collect::<Vec<_>>());
   assert_err_contains(pn_map.validate(&medium_map), "step budget exceeded");
   assert_err_contains(pn_map.compile().validate(&medium_map), "step budget exceeded");
 
-  let pn_non_fused = SchemaType::PropertyNames {
+  let pn_non_fused = SchemaType::from(SchemaKind::PropertyNames {
     inner: Box::new(SchemaType::all_of([SchemaType::object().lenient().build()])),
-    names: Box::new(SchemaType::String { min_len: Some(1), max_len: Some(32), one_of: None, format: None }),
-  };
+    names: Box::new(SchemaType::from(SchemaKind::String { min_len: Some(1), max_len: Some(32), one_of: None, format: None })),
+  });
   assert_err_contains(pn_non_fused.validate(&big_map_val), "step budget exceeded");
   assert_err_contains(pn_non_fused.compile().validate(&big_map_val), "step budget exceeded");
 
@@ -2238,9 +2245,57 @@ fn compiled_cache_exact_structural_equality_and_slot_churn() {
 
   let mut subtle = SchemaType::array(SchemaType::integer_range(Some(10), Some(20))).build();
   assert!(subtle.validate(&cfg_val!([10])).is_ok());
-  if let SchemaType::Array { items, .. } = &mut subtle {
+  if let SchemaKind::Array { items, .. } = subtle.kind_mut() {
     **items = SchemaType::integer_exclusive_range(Some(10), Some(20));
   }
   assert!(subtle.validate(&cfg_val!([10])).is_err());
   assert!(subtle.validate(&cfg_val!([11])).is_ok());
+}
+
+#[test]
+fn inline_oncelock_cache_invalidation_mutators_and_concurrency() {
+  fn assert_send_sync<T: Send + Sync>() {}
+  assert_send_sync::<SchemaType>();
+  assert!(std::mem::size_of::<std::sync::OnceLock<Box<cordis_spec::CompiledSchema>>>() <= 16);
+
+  // Builder mutators directly on a warmed SchemaType (without cloning) must invalidate the inline cache
+  let warmed = SchemaType::object().required_field("a", s_ir(Some(0), Some(10))).required_field("b", s_str()).build();
+  assert!(warmed.validate(&cfg_val!({ "a" => 5, "b" => "ok" })).is_ok());
+  assert!(warmed.validate(&cfg_val!({ "a" => 5 })).is_err());
+  let partial = warmed.partial();
+  assert!(partial.validate(&cfg_val!({ "a" => 5 })).is_ok());
+
+  let warmed2 = SchemaType::object().required_field("a", s_ir(Some(0), Some(10))).required_field("b", s_str()).build();
+  assert!(warmed2.validate(&cfg_val!({ "a" => 5, "b" => "ok" })).is_ok());
+  let picked = warmed2.pick(["a"]);
+  assert!(picked.validate(&cfg_val!({ "a" => 5 })).is_ok());
+  assert!(picked.validate(&cfg_val!({ "a" => 5, "b" => "ok" })).is_err());
+
+  let warmed3 = SchemaType::object().required_field("a", s_ir(Some(0), Some(10))).required_field("b", s_str()).build();
+  assert!(warmed3.validate(&cfg_val!({ "a" => 5, "b" => "ok" })).is_ok());
+  let extended = warmed3.extend([("c", Field::new(SchemaType::boolean(), true))]);
+  assert!(extended.validate(&cfg_val!({ "a" => 5, "b" => "ok" })).is_err());
+  assert!(extended.validate(&cfg_val!({ "a" => 5, "b" => "ok", "c" => true })).is_ok());
+
+  let email = SchemaType::string();
+  assert!(email.validate(&cfg_val!("not-an-email")).is_ok());
+  let email = email.with_format(StringFormat::Email);
+  assert!(email.validate(&cfg_val!("not-an-email")).is_err());
+  assert!(email.validate(&cfg_val!("a@b.co")).is_ok());
+
+  // Concurrent validation & resolution on a shared uninitialized &SchemaType
+  let shared = SchemaType::object().required_field("id", s_ir(Some(1), Some(100))).field_with_default("mode", SchemaType::one_of(["a", "b"]), cfg_val!("a")).build();
+  std::thread::scope(|scope| {
+    for i in 1..=8_i64 {
+      let s = &shared;
+      scope.spawn(move || {
+        let ok = cfg_val!({ "id" => i });
+        let bad = cfg_val!({ "id" => 999 });
+        assert!(s.validate(&ok).is_ok());
+        assert!(s.validate(&bad).is_err());
+        let resolved = s.resolve(&ok).unwrap();
+        assert_eq!(resolved.get("mode"), Some(&cfg_val!("a")));
+      });
+    }
+  });
 }

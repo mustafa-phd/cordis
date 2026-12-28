@@ -201,12 +201,12 @@ impl F {
     match self {
       Self::Str => s(),
       #[cfg(feature = "template")]
-      Self::Str1 => SchemaType::String { min_len: Some(1), max_len: None, one_of: None, format: None },
-      Self::Bool => SchemaType::Boolean,
+      Self::Str1 => SchemaType::from(cordis_spec::SchemaKind::String { min_len: Some(1), max_len: None, one_of: None, format: None }),
+      Self::Bool => SchemaType::boolean(),
       Self::AnyObj => SchemaType::object().lenient().build(),
       Self::StrArr => sa(),
-      Self::StrOrArr => SchemaType::Union { variants: vec![s(), sa()] },
-      Self::Inject => SchemaType::Union { variants: vec![s(), sa(), SchemaType::object().lenient().build()] },
+      Self::StrOrArr => SchemaType::union([s(), sa()]),
+      Self::Inject => SchemaType::union([s(), sa(), SchemaType::object().lenient().build()]),
       Self::Enum(vs) => SchemaType::one_of(vs.iter().copied()),
     }
   }
@@ -221,7 +221,7 @@ fn template_service_config_schema() -> &'static SchemaType {
     let base = [("template", F::Str1, true, Some("Relative template path to render")), ("stream", F::Bool, false, Some("Enable streaming HTML responses"))];
     let det = build_object_schema(false, &base);
     let item = build_object_schema(false, &[("path", F::Str1, true, Some("HTTP route path starting with `/`")), base[0], base[1]]);
-    let routes = SchemaType::Union { variants: vec![SchemaType::map(SchemaType::Union { variants: vec![F::Str1.ty(), det] }), SchemaType::array(item).build()] };
+    let routes = SchemaType::union([SchemaType::map(SchemaType::union([F::Str1.ty(), det])), SchemaType::array(item).build()]);
     let cli = SchemaType::object()
       .field("dir", F::Str1.ty(), false)
       .with_description("Relative directory under project root to preload and watch templates")

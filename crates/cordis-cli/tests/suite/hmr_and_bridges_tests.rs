@@ -1842,7 +1842,7 @@ fn template_schema_validates_dir_root_routes_and_render_options() {
 #[cfg(feature = "template")]
 #[test]
 fn template_schema_composes_cordis_template_config_schema_with_full_parity() {
-  use cordis_spec::{ObjectAdditional, SchemaType};
+  use cordis_spec::{ObjectAdditional, SchemaKind};
   let (cli_schema, title, _) = cordis_cli::builtin_config_schema(Some("@cordisjs/template")).unwrap();
   let (alias_schema, alias_title, _) = cordis_cli::builtin_config_schema(Some("template")).unwrap();
   assert_eq!((title, alias_title), ("@cordisjs/template", "@cordisjs/template"));
@@ -1850,8 +1850,8 @@ fn template_schema_composes_cordis_template_config_schema_with_full_parity() {
   let crate_schema = cordis_template::config_schema();
   let cli_only = ["dir", "root", "routes"];
   assert_eq!(cli_schema.clone().omit(cli_only), *crate_schema);
-  let SchemaType::Object { fields: cli_fields, additional: cli_add, .. } = cli_schema else { panic!() };
-  let SchemaType::Object { fields: crate_fields, additional: crate_add, .. } = crate_schema else { panic!() };
+  let SchemaKind::Object { fields: cli_fields, additional: cli_add, .. } = cli_schema.kind() else { panic!() };
+  let SchemaKind::Object { fields: crate_fields, additional: crate_add, .. } = crate_schema.kind() else { panic!() };
   assert_eq!((cli_add, crate_add), (&ObjectAdditional::Closed, &ObjectAdditional::Closed));
   for k in cli_only {
     assert!(cli_fields.contains_key(k) && !crate_fields.contains_key(k));
@@ -1864,7 +1864,7 @@ fn template_schema_composes_cordis_template_config_schema_with_full_parity() {
   assert!(cli_schema.validate(&cfg_val!({ "render_permit_timeout_ms": 0 })).is_ok() && cli_schema.validate(&cfg_val!({ "render_permit_timeout_ms": -1 })).is_err());
   let ro_field = cli_fields.get("render_options").unwrap();
   assert_eq!(Some(ro_field), crate_fields.get("render_options"));
-  let SchemaType::Object { fields: ro_fields, additional: ro_add, .. } = &ro_field.schema else { panic!() };
+  let SchemaKind::Object { fields: ro_fields, additional: ro_add, .. } = ro_field.schema.kind() else { panic!() };
   assert_eq!((ro_add, ro_fields.len()), (&ObjectAdditional::Closed, 10));
   for k in [
     "nonce_policy", "error_mode", "streaming_mode", "boundary_timeout_ms", "render_timeout_ms", "max_output_bytes", "max_suspense_boundaries", "emit_link_headers", "bootstrap_scripts",
