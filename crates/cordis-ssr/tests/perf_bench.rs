@@ -7,8 +7,8 @@ mod common_bench;
 use std::hint::black_box;
 
 use cordis_ssr::{
-  ClientDirective, FragmentBody, FragmentResponse, HeadElement, Html, HtmlNode, IntoHtml, NoncePolicy, PageInfo, RenderHead, RenderOptions, StreamingMode, blocking, body_attrs, charset,
-  decode_entities, document, escape_script_json, escape_style, find_closing_brace, fragment, h, head, html_attrs, island, meta, prepare_stream_with_options, raw, render_head_elements,
+  AbortController, ClientDirective, FragmentBody, FragmentResponse, HeadElement, Html, HtmlNode, IntoHtml, NoncePolicy, PageInfo, RenderHead, RenderOptions, StreamingMode, blocking, body_attrs,
+  charset, decode_entities, document, escape_script_json, escape_style, find_closing_brace, fragment, h, head, html_attrs, island, meta, prepare_stream_with_options, raw, render_head_elements,
   render_stream_with_options, render_to_string, render_to_string_with_options, scan_tag_open_with, suspense, title, visit_sanitized_srcset_attr, write_escaped_attr, write_escaped_text,
 };
 use futures_util::StreamExt;
@@ -530,6 +530,119 @@ fn perf_bench_cordis_ssr_extended() {
         });
         black_box(total);
       });
+    }
+  }
+}
+
+#[test]
+#[ignore]
+fn perf_bench_cordis_ssr_concurrent_boundaries() {
+  use std::future::Future;
+  use std::pin::Pin;
+  use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+  };
+  use std::task::{Context, Poll, Waker};
+  use std::time::Instant;
+
+  struct CountingGate {
+    ready: AtomicBool,
+    waker: Mutex<Option<Waker>>,
+    polls: Arc<AtomicUsize>,
+  }
+  impl CountingGate {
+    fn new(polls: Arc<AtomicUsize>) -> Arc<Self> {
+      Arc::new(Self { ready: AtomicBool::new(false), waker: Mutex::new(None), polls })
+    }
+    fn open(&self) {
+      self.ready.store(true, Ordering::Release);
+      if let Some(w) = self.waker.lock().expect("waker lock").take() {
+        w.wake();
+      }
+    }
+  }
+  struct GateFuture(Arc<CountingGate>, usize);
+  impl Future for GateFuture {
+    type Output = Html;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+      self.0.polls.fetch_add(1, Ordering::Relaxed);
+      if self.0.ready.load(Ordering::Acquire) {
+        return Poll::Ready(h("div").text(format!("slot-{}", self.1)));
+      }
+      *self.0.waker.lock().expect("waker lock") = Some(cx.waker().clone());
+      if self.0.ready.load(Ordering::Acquire) { Poll::Ready(h("div").text(format!("slot-{}", self.1))) } else { Poll::Pending }
+    }
+  }
+
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio rt");
+  let counts = [1usize, 8, 16, 32, 64, 65, 128];
+
+  println!("mode,M,median_us,min_us,polls");
+  for mode in ["ooo", "in_order", "blocking"] {
+    for m in counts {
+      let iters: usize = if m >= 64 { 150 } else { 400 };
+      let warmup: usize = 20;
+      let mut samples = Vec::with_capacity(iters);
+      let mut last_polls = 0usize;
+
+      for iter in 0..(warmup + iters) {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let gates: Vec<Arc<CountingGate>> = (0..m).map(|_| CountingGate::new(Arc::clone(&polls))).collect();
+        let ctrl = AbortController::new();
+        let mut opts = RenderOptions::new().with_nonce("dGVzdG5vbmNlMTIzNDU2Nzg").with_abort_signal(ctrl.signal());
+        if mode == "in_order" {
+          opts = opts.with_streaming_mode(StreamingMode::InOrder);
+        } else {
+          opts = opts.with_streaming_mode(StreamingMode::OutOfOrder);
+        }
+
+        let nodes: Vec<Html> = gates
+          .iter()
+          .enumerate()
+          .map(|(i, g)| {
+            let fut = GateFuture(Arc::clone(g), i);
+            if mode == "blocking" { blocking(fut) } else { suspense(h("span").text("..."), fut) }
+          })
+          .collect();
+        let page = document("en", h("head").child(charset("utf-8")).child(title("Bench")), h("body").child(h("main").children(nodes)));
+
+        let start = Instant::now();
+        let total = rt.block_on(async move {
+          let driver = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            for g in gates.into_iter().rev() {
+              g.open();
+              tokio::task::yield_now().await;
+            }
+          });
+          let mut bytes = 0usize;
+          if mode == "blocking" {
+            let prep = prepare_stream_with_options(page, opts).await.expect("prepare");
+            let mut s = prep.into_stream();
+            while let Some(c) = s.next().await {
+              bytes += c.expect("chunk").len();
+            }
+          } else {
+            let mut s = render_stream_with_options(page, opts);
+            while let Some(c) = s.next().await {
+              bytes += c.expect("chunk").len();
+            }
+          }
+          driver.await.expect("driver");
+          bytes
+        });
+        let elapsed = start.elapsed();
+        black_box(total);
+        if iter >= warmup {
+          samples.push(elapsed.as_nanos());
+          last_polls = polls.load(Ordering::Relaxed);
+        }
+      }
+      samples.sort_unstable();
+      let median_us = samples[samples.len() / 2] as f64 / 1000.0;
+      let min_us = samples[0] as f64 / 1000.0;
+      println!("{mode},{m},{median_us:.2},{min_us:.2},{last_polls}");
     }
   }
 }

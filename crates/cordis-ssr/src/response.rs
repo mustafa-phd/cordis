@@ -117,22 +117,33 @@ impl AbortSignal {
 pub(crate) struct AbortRegistration {
   signal: AbortSignal,
   slot: Option<usize>,
+  last_waker: Option<(usize, usize)>,
 }
 impl From<AbortSignal> for AbortRegistration {
   fn from(signal: AbortSignal) -> Self {
-    Self { signal, slot: None }
+    Self { signal, slot: None, last_waker: None }
   }
 }
 impl AbortRegistration {
   pub(crate) fn poll_aborted(&mut self, cx: Option<&mut Context<'_>>) -> bool {
-    self.signal.is_aborted()
-      || cx.is_some_and(|cx| {
-        let mut wakers = lock(&self.signal.0.wakers);
-        self.signal.is_aborted() || {
-          wakers.register(&mut self.slot, cx.waker());
-          false
-        }
-      })
+    if self.signal.is_aborted() {
+      return true;
+    }
+    let Some(cx) = cx else {
+      return false;
+    };
+    let waker = cx.waker();
+    let key = (waker.data().addr(), std::ptr::from_ref(waker.vtable()).addr());
+    if self.slot.is_some() && self.last_waker == Some(key) {
+      return self.signal.is_aborted();
+    }
+    let mut wakers = lock(&self.signal.0.wakers);
+    if self.signal.is_aborted() {
+      return true;
+    }
+    wakers.register(&mut self.slot, waker);
+    self.last_waker = Some(key);
+    false
   }
 }
 impl Drop for AbortRegistration {
