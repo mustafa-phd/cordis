@@ -274,7 +274,7 @@ impl Group {
     let st = lock(&self.state);
     st.config.iter().filter_map(ConfigValue::spec_id).filter_map(|id| st.children.get(id).map(|f| (id.to_owned(), f.clone()))).collect()
   }
-  pub(crate) fn config_snapshot(&self) -> Vec<ConfigValue> {
+  fn config_snapshot(&self) -> Vec<ConfigValue> {
     lock(&self.state).config.clone()
   }
   fn dispose_fibers_bg(&self, fibers: Vec<Fiber>) {

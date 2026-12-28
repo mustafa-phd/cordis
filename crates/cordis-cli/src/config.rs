@@ -743,7 +743,7 @@ fn collect_diff_leaf_refs_buf<'a>(v: &'a ConfigValue, prefix: &mut String, pos: 
     _ => {}
   }
 }
-pub(crate) type EnvOverrideSpec<'a> = (Option<&'a BTreeMap<String, EnvValueSource>>, Option<&'a str>, &'a str, &'a [(String, String)]);
+type EnvOverrideSpec<'a> = (Option<&'a BTreeMap<String, EnvValueSource>>, Option<&'a str>, &'a str, &'a [(String, String)]);
 pub(crate) fn apply_env_and_overrides_generic<'a, E: EnvLookup>(
   merged: &ConfigValue, env_lookup: &E, env_iter: impl Iterator<Item = (&'a str, &'a str)>, (env_sources, env_prefix, env_separator, cli_overrides): EnvOverrideSpec<'_>,
   file_origins: Option<&mut OriginMap>,
