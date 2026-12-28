@@ -145,7 +145,7 @@ impl ErrorSlot {
   pub(crate) const fn new() -> Self {
     Self { err: core::cell::RefCell::new(None), str_limit: core::cell::Cell::new(None) }
   }
-  pub(crate) fn set_str_limit(&self, max: usize, kind: &'static str, empty_err: Option<&'static str>) {
+  fn set_str_limit(&self, max: usize, kind: &'static str, empty_err: Option<&'static str>) {
     self.str_limit.set(Some((max, kind, empty_err)));
   }
   pub(crate) fn take_str_limit(&self) -> Option<StrLimit> {
@@ -161,7 +161,7 @@ impl ErrorSlot {
   pub(crate) fn check<T, E: serde::de::Error>(&self, res: Result<T, IntegrityError>) -> Result<T, E> {
     res.map_err(|err| self.fail(err))
   }
-  pub(crate) fn take(&self) -> Option<IntegrityError> {
+  fn take(&self) -> Option<IntegrityError> {
     self.err.borrow_mut().take()
   }
   pub(crate) fn resolve<T>(&self, res: Result<T, crate::codec::PostcardDecodeError>, bytes_kind: &'static str, label: &str) -> Result<T, IntegrityError> {
