@@ -28,23 +28,28 @@ const W10: WatchOptions = WatchOptions { debounce_ms: Some(10), filter: None, re
 
 #[cfg(unix)]
 async fn assert_single_file_unreadable_and_fifo(dir: &TestDir, fs: &Fs, name: &str, fifo_name: &str, check_head: bool) {
-  use std::os::unix::fs::PermissionsExt as _;
+  use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
   let secret = dir.write(name, "secret-body");
   std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
   let file_url = dir.url(name);
   let confined = fs.with_intercept(FsIntercept::allow(file_url.as_str(), FsPermissionSet::READ)).unwrap();
-  if std::fs::File::open(&secret).is_err() {
+  let is_root = std::fs::metadata(&secret).unwrap().uid() == 0;
+  if !is_root {
     for follow in [true, false] {
       let res = confined.resolve_and_open_batch(std::slice::from_ref(&file_url), StatOptions { follow }, 1024).await.unwrap();
-      assert_eq!(res[0].as_ref().err().expect("0o000 must fail").code, FsErrorCode::PermissionDenied, "follow={follow}");
+      assert_eq!(res[0].as_ref().err().expect("0o000 must fail for non-root").code, FsErrorCode::PermissionDenied, "follow={follow}");
     }
   }
+  // Atomic writes against a 0o000 target enforce write-bit checks in LocalFs even under root UID.
+  let confined_write = fs.with_intercept(FsIntercept::allow(dir.url("").as_str(), FsPermissionSet::WRITE)).unwrap();
+  assert_err!(confined_write.write_file_with(&file_url, "blocked", WriteOptions { atomic: true, ..Default::default() }).await, PermissionDenied);
   if check_head {
     let head = confined.resolve_and_open_batch(std::slice::from_ref(&file_url), StatOptions::default(), 0).await.unwrap();
     let ok = head[0].as_ref().unwrap();
     assert!(matches!(ok.body, OpenedBody::None) && ok.stats.entry_type == EntryType::File);
   }
   std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644)).unwrap();
+  assert_eq!(confined.read_text(&file_url).await.unwrap(), "secret-body");
 
   let fifo = dir.join(fifo_name);
   create_fifo(&fifo);

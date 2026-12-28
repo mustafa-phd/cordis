@@ -782,8 +782,8 @@ fn stateless_tile_root_and_proof_functions_match_ledger_and_preserve_io_errors()
 
 #[test]
 fn retained_boundary_equivalence_across_untiled_memory_and_external_stores() {
-  let max_size: u64 = if cfg!(debug_assertions) { 1_024 } else { DEFAULT_LEDGER_MAX_ENTRIES as u64 };
-  let boundaries: &[u64] = if cfg!(debug_assertions) { &[0, 1, 2, 255, 256, 257, 1_024] } else { &[0, 1, 2, 255, 256, 257, 65_536] };
+  let max_size: u64 = DEFAULT_LEDGER_MAX_ENTRIES as u64;
+  let boundaries: &[u64] = &[0, 1, 2, 255, 256, 257, 65_536];
   let limits = LedgerLimits::default();
   let ext_store = Arc::new(MemoryTileStore::new());
   let (mut untiled, mut mem_tiled, mut ext_tiled) =
@@ -1778,26 +1778,107 @@ fn incremental_tile_append_correctness_error_recovery_and_corrupt_prefix_rejecti
     assert_eq!(mem_ledger.get_verified(seq).unwrap().as_ref(), Some(&entries[seq as usize]));
   }
 
-  // 2. Direct append_tiles_with_data validation, fallback on concurrent advancement, and custom store default.
-  let direct_mem = MemoryTileStore::new();
-  let leaf0 = merkle_leaf_hash(&entries[0].entry_hash);
-  let leaf1 = merkle_leaf_hash(&entries[1].entry_hash);
-  // Mismatched prior_width rejected with InvalidLength.
-  assert!(matches!(
-    direct_mem.append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 1, hash: leaf0, hashes: &[leaf0] }], None),
-    Err(IntegrityError::InvalidLength { kind: "merkle tile width", expected: 2, actual: 1 })
-  ));
-  // Mismatched trailing hash rejected with Serialization.
-  assert!(matches!(direct_mem.append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 0, hash: leaf1, hashes: &[leaf0] }], None), Err(IntegrityError::Serialization(_))));
-  // Valid incremental appends advance cleanly; idempotent repeat succeeds; diverging repeat fails with Io.
-  direct_mem.append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 0, hash: leaf0, hashes: &[leaf0] }], Some(DataTileAppend::new(0, 0, &entries[0], &entries[..1], None))).unwrap();
-  direct_mem
-    .append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 1, hash: leaf1, hashes: &[leaf0, leaf1] }], Some(DataTileAppend::new(0, 1, &entries[1], &entries[..2], None)))
-    .unwrap();
-  direct_mem.append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 0, hash: leaf0, hashes: &[leaf0] }], Some(DataTileAppend::new(0, 0, &entries[0], &entries[..1], None))).unwrap();
+  // 2. Direct append_tiles_with_data validation, concurrent advancement fallback on MemoryTileStore and PosixTileStore, and custom store default.
+  let leaves: Vec<Blake3Hash> = entries[..4].iter().map(|e| merkle_leaf_hash(&e.entry_hash)).collect();
   let mut diverging = entries[0].clone();
   diverging.kind = "diverging-entry".into();
-  assert!(matches!(direct_mem.append_tiles_with_data(&[], Some(DataTileAppend::new(0, 0, &diverging, &[diverging.clone()], None))), Err(IntegrityError::Io { .. })));
+  let diverging_leaf = blake3_hash(b"diverging-leaf");
+
+  let assert_append_and_concurrent_fallback = |store: &dyn MerkleTileStore| {
+    // Mismatched prior_width rejected with InvalidLength.
+    assert!(matches!(
+      store.append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 1, hash: leaves[0], hashes: &leaves[..1] }], None),
+      Err(IntegrityError::InvalidLength { kind: "merkle tile width", expected: 2, actual: 1 })
+    ));
+    assert!(matches!(
+      store.append_tiles_with_data(&[], Some(DataTileAppend::new(0, 1, &entries[0], &entries[..1], None))),
+      Err(IntegrityError::InvalidLength { kind: "data tile entries", expected: 2, actual: 1 })
+    ));
+    // Mismatched trailing hash or entry rejected with Serialization.
+    assert!(matches!(store.append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 0, hash: leaves[1], hashes: &leaves[..1] }], None), Err(IntegrityError::Serialization(_))));
+    assert!(matches!(store.append_tiles_with_data(&[], Some(DataTileAppend::new(0, 0, &entries[1], &entries[..1], None))), Err(IntegrityError::Serialization(_))));
+
+    // Normal incremental appends advance cleanly to width 2.
+    store
+      .append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 0, hash: leaves[0], hashes: &leaves[..1] }], Some(DataTileAppend::new(0, 0, &entries[0], &entries[..1], None)))
+      .unwrap();
+    store
+      .append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 1, hash: leaves[1], hashes: &leaves[..2] }], Some(DataTileAppend::new(0, 1, &entries[1], &entries[..2], None)))
+      .unwrap();
+
+    // Skewed concurrent advancement: hash tile already advanced to width 3 while data tile is at width 2.
+    // Fallback path reconciles existing_len != prior_width, preserving width-3 hash tile and advancing data tile to width 3.
+    store.write_tile(0, 0, &leaves[..3]).unwrap();
+    store
+      .append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 2, hash: leaves[2], hashes: &leaves[..3] }], Some(DataTileAppend::new(0, 2, &entries[2], &entries[..3], None)))
+      .unwrap();
+    assert_eq!(store.read_tile(0, 0, 3).unwrap().as_deref(), Some(&leaves[..3]));
+    assert_eq!(store.read_data_tile(0, 3).unwrap().as_deref(), Some(&entries[..3]));
+
+    // Stale concurrent writers with compatible prefixes succeed without regressing the width-3 tiles.
+    store
+      .append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 0, hash: leaves[0], hashes: &leaves[..1] }], Some(DataTileAppend::new(0, 0, &entries[0], &entries[..1], None)))
+      .unwrap();
+    store
+      .append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 1, hash: leaves[1], hashes: &leaves[..2] }], Some(DataTileAppend::new(0, 1, &entries[1], &entries[..2], None)))
+      .unwrap();
+    assert_eq!(store.read_tile(0, 0, 3).unwrap().as_deref(), Some(&leaves[..3]));
+    assert_eq!(store.read_data_tile(0, 3).unwrap().as_deref(), Some(&entries[..3]));
+
+    // Diverging stale hash or data writes fail with Io and leave width-3 tiles intact.
+    assert!(matches!(store.append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 0, hash: diverging_leaf, hashes: &[diverging_leaf] }], None), Err(IntegrityError::Io { .. })));
+    assert!(matches!(store.append_tiles_with_data(&[], Some(DataTileAppend::new(0, 0, &diverging, std::slice::from_ref(&diverging), None))), Err(IntegrityError::Io { .. })));
+    assert_eq!(store.read_tile(0, 0, 3).unwrap().as_deref(), Some(&leaves[..3]));
+    assert_eq!(store.read_data_tile(0, 3).unwrap().as_deref(), Some(&entries[..3]));
+  };
+
+  assert_append_and_concurrent_fallback(&MemoryTileStore::new());
+  let tmp_concurrent = TempDir::new("inc-append-concurrent-posix");
+  let concurrent_posix = PosixTileStore::with_prefix(tmp_concurrent.path(), "conc/v1").unwrap();
+  assert_append_and_concurrent_fallback(&concurrent_posix);
+
+  // Custom MerkleTileStore relying on the trait's default append_tiles_with_data method.
+  struct DefaultAppendStore {
+    inner: MemoryTileStore,
+    write_batch_calls: AtomicUsize,
+  }
+  impl MerkleTileStore for DefaultAppendStore {
+    fn read_tile(&self, level: u8, index: u64, width: usize) -> Result<Option<Vec<Blake3Hash>>, IntegrityError> {
+      self.inner.read_tile(level, index, width)
+    }
+    fn write_tile(&self, level: u8, index: u64, hashes: &[Blake3Hash]) -> Result<(), IntegrityError> {
+      self.inner.write_tile(level, index, hashes)
+    }
+    fn read_data_tile(&self, index: u64, width: usize) -> Result<Option<Vec<LedgerEntry>>, IntegrityError> {
+      self.inner.read_data_tile(index, width)
+    }
+    fn write_data_tile(&self, index: u64, entries: &[LedgerEntry]) -> Result<(), IntegrityError> {
+      self.inner.write_data_tile(index, entries)
+    }
+    fn write_tiles_with_data(&self, batch: &[TileWrite<'_>], data_tile: Option<(u64, &[LedgerEntry])>) -> Result<(), IntegrityError> {
+      self.write_batch_calls.fetch_add(1, Ordering::Relaxed);
+      self.inner.write_tiles_with_data(batch, data_tile)
+    }
+  }
+  let default_store = Arc::new(DefaultAppendStore { inner: MemoryTileStore::new(), write_batch_calls: AtomicUsize::new(0) });
+  default_store
+    .append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 0, hash: leaves[0], hashes: &leaves[..1] }], Some(DataTileAppend::new(0, 0, &entries[0], &entries[..1], None)))
+    .unwrap();
+  assert_eq!(default_store.write_batch_calls.load(Ordering::Relaxed), 1);
+  assert_eq!(default_store.read_tile(0, 0, 1).unwrap().as_deref(), Some(&leaves[..1]));
+  assert_eq!(default_store.read_data_tile(0, 1).unwrap().as_deref(), Some(&entries[..1]));
+
+  let custom_store = Arc::new(DefaultAppendStore { inner: MemoryTileStore::new(), write_batch_calls: AtomicUsize::new(0) });
+  let mut custom_ledger = IntegrityLedger::with_tile_store(limits, Arc::clone(&custom_store) as Arc<dyn MerkleTileStore>);
+  for i in 0..20u64 {
+    let ep = custom_ledger.append(format!("inc-entry-{i:03}"), blake3_hash(&i.to_le_bytes())).unwrap().clone();
+    assert_eq!(ep, entries[i as usize]);
+  }
+  assert_eq!(custom_store.write_batch_calls.load(Ordering::Relaxed), 20);
+  for seq in [0u64, 1, 15, 16, 19] {
+    assert_eq!(custom_ledger.get_verified(seq).unwrap().as_ref(), Some(&entries[seq as usize]));
+  }
+  assert_eq!(custom_ledger.merkle_root(), tile_merkle_root(custom_store.as_ref(), 20).unwrap());
 
   // 3. Corrupt-prefix rejection on PosixTileStore preserves exact IntegrityError variants and resets active buffer for clean retry.
   let tmp_corrupt = TempDir::new("inc-append-corrupt-prefix");
