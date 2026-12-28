@@ -403,7 +403,7 @@ crate::common::mt_test!(native_runtime_env_watcher_reloads_under_continuous_writ
   let (writer_done, env_path_c) = (Arc::new(AtomicBool::new(false)), env_path.clone());
   let wd = Arc::clone(&writer_done);
   let writer = tokio::spawn(async move {
-    for i in 1..=150u32 {
+    for i in 1..=250u32 {
       if *stop_rx.borrow() {
         break;
       }
@@ -823,7 +823,12 @@ crate::common::mt_test!(run_dev_guards_ephemeral_keygen_and_rejects_unsigned_uns
   let mut scfg = base_worker_config(cfg_path);
   (scfg.base_url, scfg.allow_unsigned_wasm, scfg.trust_keys) = (Some(ps(dir.path())), false, vec![ps(&pk_path)]);
   let skip_opts = DevOptions { config: scfg, skip_build: true, env: no_env_opts(), debounce_ms: 40, no_hmr: true, ..Default::default() };
-  assert!(run_dev(skip_opts, DevExec { process_env: Some(&penv), ..Default::default() }, std::future::pending::<()>()).await.is_err() && !sig_a.exists());
+  let skip_err =
+    run_dev(skip_opts, DevExec { process_env: Some(&penv), ..Default::default() }, std::future::pending::<()>()).await.expect_err("unsigned plugin must fail when skip_build is true").to_string();
+  assert!(
+    !sig_a.exists() && (skip_err.contains("alpha") || skip_err.contains("a.wasm") || skip_err.contains("signature") || skip_err.contains("--allow-unsigned-wasm")),
+    "unexpected skip_build error: {skip_err}"
+  );
 });
 #[cfg(all(feature = "builder", unix))]
 crate::common::mt_test!(run_dev_rejects_oversized_unselected_wasm_signature_sidecar, async {
@@ -1997,4 +2002,33 @@ async fn group_duplicate_provider_against_active_or_restarting_owner_fails_immed
   let settle_err = tokio::time::timeout(Duration::from_secs(5), group.settle()).await.expect("settle after release").unwrap_err().to_string();
   assert!(settle_err.contains("has been registered at"), "expected AlreadyRegistered error, got: {settle_err}");
   group.dispose().await;
+}
+
+#[cfg(feature = "template")]
+#[tokio::test]
+async fn template_dir_confinement_errors_use_plain_language() {
+  let dir = TestProject::new("tpl-dir-confine-plain");
+  let mut cases: Vec<(&str, String, &str)> = vec![("missing", "no-such-views".into(), "template dir `no-such-views`")];
+  #[cfg(unix)]
+  let _outside = {
+    let outside = TestProject::new("tpl-dir-confine-outside");
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("ext_link")).unwrap();
+    cases.push(("escape", "ext_link".into(), "escapes base directory"));
+    outside
+  };
+  for (label, sub_val, expected_substr) in cases {
+    let cfg_path = dir.write_file(&format!("{label}.yml"), format!("- id: tpl\n  name: \"@cordisjs/template\"\n  config:\n    dir: \"{sub_val}\"\n"));
+    let mut cfg = base_worker_config(cfg_path);
+    cfg.base_url = Some(ps(dir.path()));
+    let log_svc = build_logger(&cfg).unwrap();
+    let err = NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() })
+      .await
+      .err()
+      .expect("invalid template dir must fail boot")
+      .to_string();
+    assert!(err.contains(expected_substr), "{label}: expected `{expected_substr}` in error, got: {err}");
+    for raw_debug in ["BaseIo", "TargetIo", "Escapes", "Os {"] {
+      assert!(!err.contains(raw_debug), "{label}: error must not leak raw debug token `{raw_debug}`: {err}");
+    }
+  }
 }

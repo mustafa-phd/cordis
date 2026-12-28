@@ -184,15 +184,15 @@ async fn assert_bad_decl_fails_closed(dir: &TestProject, cases: &[(&str, &str)])
     dir.write_file(&yml_name, bad_yml);
     let (fs, _mount) = dir.local_fs();
     let ctx = Context::new();
-    let failed = match Include::start(ctx.clone(), fs, IncludeConfig { path: yml_name, ..Default::default() }, comps).await {
+    let err_msg = match Include::start(ctx.clone(), fs, IncludeConfig { path: yml_name, ..Default::default() }, comps).await {
       Ok(inc) => {
         let res = inc.settle().await;
         let _ = inc.dispose().await;
-        res.is_err()
+        res.expect_err(&format!("{case}: invalid declarative metadata must fail closed")).to_string()
       }
-      Err(_) => true,
+      Err(err) => err.to_string(),
     };
-    assert!(failed, "{case}: invalid declarative metadata must fail closed");
+    assert!(!err_msg.trim().is_empty(), "{case}: expected non-empty diagnostic error");
     assert!(!ran.load(Ordering::SeqCst), "{case}: component must never execute when metadata is invalid");
     ctx.fiber().dispose().await.unwrap();
   }
@@ -3249,4 +3249,119 @@ async fn multi_instance_signed_wasm_boot_shares_verified_boot_cache() {
   assert_eq!(active.len(), 1);
   assert_eq!(active[0].signer_key_id, Some(kp.public_key().key_id()));
   rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn signed_cli_wasm_boot_with_non_stem_manifest_preserves_profile_and_ceiling() {
+  let dir = TestProject::new("signed-cli-wasm-non-stem-manifest");
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let wasm_bytes = build_static_plugin_wasm(&[], &[]);
+  dir.write_file("my_plugin.wasm", &wasm_bytes);
+  let mut manifest = WasmPluginManifest::new("my-plugin").with_profile(WasmResourceProfile::Standard);
+  manifest.allowed_env.insert("APP_KEY".into());
+  let env = sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some("my-plugin".into()), Some(&manifest)).unwrap();
+  manifest = manifest.with_signature(env);
+  let manifest_path = dir.write_file("custom.manifest.postcard", encode_postcard(&manifest).unwrap());
+  let cfg_path = dir.write_file("cordis.yml", "[]\n");
+  let cfg = WorkerConfig {
+    path: cfg_path.to_string_lossy().into(),
+    base_url: Some(dir.path().to_string_lossy().into()),
+    wasm_plugins: vec!["./my_plugin.wasm".into()],
+    wasm_manifests: vec![manifest_path.to_string_lossy().into()],
+    env: crate::common::no_env_opts(),
+    ..Default::default()
+  };
+  let log_svc = build_logger(&cfg).unwrap();
+  let rt =
+    NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), extra_trust_keys: &[kp.public_key().clone()], ..Default::default() })
+      .await
+      .unwrap();
+  let active = rt.include().wasm_plugins().all();
+  assert_eq!(active.len(), 1);
+  assert_eq!(active[0].manifest.name, "my-plugin");
+  assert_eq!(active[0].signer_key_id, Some(kp.public_key().key_id()));
+  assert_eq!(rt.wasm_loader().limits(), &WasmResourceLimits::from_profile(WasmResourceProfile::Standard));
+  rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn multi_instance_signed_wasm_without_sidecar_fails_closed_with_plugin_name_mismatch() {
+  let dir = TestProject::new("multi-instance-signed-wasm-no-sidecar");
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let wasm_bytes = build_static_plugin_wasm(&[], &[]);
+  let wasm_path = dir.write_file("shared.wasm", &wasm_bytes);
+  let env = sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some("inst-a".into()), None).unwrap();
+  dir.write_file(cordis_package_wasm::wasm_signature_sidecar_path(&wasm_path).file_name().unwrap().to_str().unwrap(), cordis_package_wasm::encode_wasm_envelope(&env).unwrap());
+  let cfg_path = dir.write_file("cordis.yml", "- id: inst-a\n  name: ./shared.wasm\n- id: inst-b\n  name: ./shared.wasm\n");
+  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), base_url: Some(dir.path().to_string_lossy().into()), env: crate::common::no_env_opts(), ..Default::default() };
+  let log_svc = build_logger(&cfg).unwrap();
+  let err =
+    NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), extra_trust_keys: &[kp.public_key().clone()], ..Default::default() })
+      .await
+      .err()
+      .expect("second instance with differing id without sidecar must fail closed")
+      .to_string();
+  assert!(err.contains("plugin name mismatch") || err.contains("PluginNameMismatch") || (err.contains("inst-b") && err.contains("inst-a")), "expected PluginNameMismatch, got: {err}");
+}
+
+#[tokio::test]
+async fn duplicate_path_signed_wasm_rejects_conflicting_preloaded_manifest() {
+  let dir = TestProject::new("dup-path-signed-manifest-conflict");
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let wasm_bytes = build_static_plugin_wasm(&[], &[]);
+  dir.write_file("shared.wasm", &wasm_bytes);
+  let mut sidecar = WasmPluginManifest::new("shared").with_profile(WasmResourceProfile::Minimal);
+  let env = sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some("shared".into()), Some(&sidecar)).unwrap();
+  sidecar = sidecar.with_signature(env);
+  dir.write_file("shared.wasm.postcard", encode_postcard(&sidecar).unwrap());
+
+  // 1. Conflicting CLI preloaded manifest against signed on-disk sidecar must fail boot.
+  let mut conflict = WasmPluginManifest::new("shared").with_profile(WasmResourceProfile::Standard);
+  let conflict_env = sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some("shared".into()), Some(&conflict)).unwrap();
+  conflict = conflict.with_signature(conflict_env);
+  let conflict_path = dir.write_file("conflict.manifest.postcard", encode_postcard(&conflict).unwrap());
+  let cfg_path = dir.write_file("cordis.yml", "- id: inst-a\n  name: ./shared.wasm\n- id: shared\n  name: ./shared.wasm\n");
+  let cfg = WorkerConfig {
+    path: cfg_path.to_string_lossy().into(),
+    base_url: Some(dir.path().to_string_lossy().into()),
+    wasm_manifests: vec![conflict_path.to_string_lossy().into()],
+    env: crate::common::no_env_opts(),
+    ..Default::default()
+  };
+  let log_svc = build_logger(&cfg).unwrap();
+  let err =
+    NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), extra_trust_keys: &[kp.public_key().clone()], ..Default::default() })
+      .await
+      .err()
+      .expect("conflicting preloaded manifest must fail boot")
+      .to_string();
+  assert!(err.contains("conflicts with signed sidecar"), "expected sidecar conflict error, got: {err}");
+
+  // 2. Without on-disk sidecar, second declaration with conflicting preloaded manifest digest must fail boot.
+  std::fs::remove_file(dir.join("shared.wasm.postcard")).unwrap();
+  let wasm_path = dir.join("shared.wasm");
+  let sig_env = sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some("shared".into()), Some(&WasmPluginManifest::new("shared").with_profile(WasmResourceProfile::Minimal))).unwrap();
+  dir.write_file(cordis_package_wasm::wasm_signature_sidecar_path(&wasm_path).file_name().unwrap().to_str().unwrap(), cordis_package_wasm::encode_wasm_envelope(&sig_env).unwrap());
+  let m1 = WasmPluginManifest::new("shared").with_profile(WasmResourceProfile::Minimal);
+  let m1_path = dir.write_file("m1.manifest.postcard", encode_postcard(&m1).unwrap());
+  let m2 = WasmPluginManifest::new("shared").with_profile(WasmResourceProfile::Standard);
+  let m2_path = dir.write_file("m2.manifest.postcard", encode_postcard(&m2).unwrap());
+  let cfg2_path = dir.write_file("cordis2.yml", "- id: shared\n  name: ./shared.wasm\n");
+  let cfg2 = WorkerConfig {
+    path: cfg2_path.to_string_lossy().into(),
+    base_url: Some(dir.path().to_string_lossy().into()),
+    wasm_plugins: vec!["./shared.wasm".into()],
+    wasm_manifests: vec![m2_path.to_string_lossy().into()],
+    env: crate::common::no_env_opts(),
+    ..Default::default()
+  };
+  let _ = m1_path;
+  let log_svc2 = build_logger(&cfg2).unwrap();
+  let err2 =
+    NativeRuntime::boot(&cfg2, &log_svc2.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), extra_trust_keys: &[kp.public_key().clone()], ..Default::default() })
+      .await
+      .err()
+      .expect("mismatched preloaded manifest digest must fail boot")
+      .to_string();
+  assert!(err2.contains("manifest digest") || err2.contains("ManifestDigestMismatch") || err2.contains("digest"), "expected manifest digest mismatch, got: {err2}");
 }

@@ -35,6 +35,11 @@ mod app {
   fn run_async<F: std::future::Future>(fut: F, use_color: bool) -> F::Output {
     tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap_or_else(|e| die("", format!("Tokio init failed: {e}"), use_color)).block_on(fut)
   }
+  fn vdiag(out: CliOutputOptions, cmd: &str, msg: impl std::fmt::Display) {
+    if out.verbose && !out.quiet {
+      eprintln!("[cordis {cmd}] {msg}");
+    }
+  }
   fn emit_text(t: &str) {
     if t.ends_with('\n') { print!("{t}") } else { println!("{t}") }
   }
@@ -123,11 +128,17 @@ mod app {
     match parse_args(&args, base_config).unwrap_or_else(|e| fail_cli(e, c_err)) {
       CliAction::Output(t) => emit_text(&t),
       CliAction::None => {}
-      CliAction::Init(o) | CliAction::New(o) => {
+      CliAction::Init(o) => {
+        vdiag(out_opts, "init", format!("cwd={} template={}", cwd.display(), o.template.as_deref().unwrap_or("default")));
+        exit_if(run_scaffold_with_args(ScaffoldOptions { name: "cordis".into(), version: CORDIS_VERSION.into(), output: out_opts, ..Default::default() }, o, &cwd))
+      }
+      CliAction::New(o) => {
+        vdiag(out_opts, "new", format!("cwd={} project={} template={}", cwd.display(), o.project.as_deref().unwrap_or("<prompt>"), o.template.as_deref().unwrap_or("default")));
         exit_if(run_scaffold_with_args(ScaffoldOptions { name: "cordis".into(), version: CORDIS_VERSION.into(), output: out_opts, ..Default::default() }, o, &cwd))
       }
       CliAction::Info(o) => {
         reject_json("info", o.json, c_err);
+        vdiag(out_opts, "info", format!("cwd={} config={} mode={}", cwd.display(), o.config_path, o.env.mode.as_deref().unwrap_or("auto")));
         match o.graph {
           Some(gf) => emit_graph("info", &o.config_path, &o.env, &o.config_overrides, gf, c_err),
           None => emit_report("info", o.json, &try_collect_info(&o).unwrap_or_else(|e| die("info", e, c_err)), format_info, false, c_out, c_err),
@@ -135,7 +146,9 @@ mod app {
       }
       CliAction::Check(o) => {
         reject_json("check", o.json, c_err);
+        vdiag(out_opts, "check", format!("cwd={} config={} mode={}", cwd.display(), o.path, o.env.mode.as_deref().unwrap_or("auto")));
         let r = run_check(&o, None);
+        vdiag(out_opts, "check", format!("mode={} diagnostics={}", r.mode, r.diagnostics.len()));
         let true = r.is_ok() else {
           emit_report("check", o.json, &r, format_check_report, true, c_out, c_err);
           std::process::exit(1)
@@ -146,28 +159,67 @@ mod app {
           None => {}
         }
       }
-      CliAction::Config(o) => emit_out("config", run_config(&o, None).unwrap_or_else(|e| die("config", e, c_err)), c_err),
+      CliAction::Config(o) => {
+        vdiag(out_opts, "config", format!("cwd={} config={} mode={} format={:?}", cwd.display(), o.path, o.env.mode.as_deref().unwrap_or("auto"), o.format));
+        emit_out("config", run_config(&o, None).unwrap_or_else(|e| die("config", e, c_err)), c_err)
+      }
       CliAction::Doctor(o) => {
         reject_json("doctor", o.json, c_err);
+        vdiag(out_opts, "doctor", format!("cwd={} config={} fix={} dry_run={}", cwd.display(), o.path, o.fix, o.dry_run));
         let r = run_doctor(&o, None, None);
+        let (p, w, f) = r.counts();
+        vdiag(out_opts, "doctor", format!("checks: {p} passed, {w} warnings, {f} failed"));
         (!quiet || o.json || r.has_failures()).then(|| emit_report("doctor", o.json, &r, format_doctor_report, false, c_out, c_err));
         exit_if(i32::from(r.has_failures()));
       }
-      CliAction::Keygen(o) => emit_res("keygen", run_keygen(&o), quiet, c_err),
-      CliAction::SignWasm(o) => emit_res("sign-wasm", run_sign_wasm(&o), quiet, c_err),
-      CliAction::SignLedger(o) => emit_res("sign-ledger", run_sign_ledger(&o), quiet, c_err),
-      CliAction::VerifyLedger(o) => emit_res("verify-ledger", run_verify_ledger(&o), quiet, c_err),
-      CliAction::VerifyWasm(o) => emit_res("verify-wasm", run_verify_wasm(&o), quiet, c_err),
-      CliAction::Wit { version, world, out_path } => emit_cmd_output("wit", run_wit_for_world_output(&version, &world, out_path.as_deref()), quiet, c_out, c_err),
+      CliAction::Keygen(o) => {
+        vdiag(out_opts, "keygen", format!("role={:?} public={} secret={}", o.role, o.out_public, o.out_secret));
+        emit_res("keygen", run_keygen(&o), quiet, c_err)
+      }
+      CliAction::SignWasm(o) => {
+        vdiag(out_opts, "sign-wasm", format!("wasm={} key={}", o.wasm_path, o.secret_key_path));
+        emit_res("sign-wasm", run_sign_wasm(&o), quiet, c_err)
+      }
+      CliAction::SignLedger(o) => {
+        vdiag(out_opts, "sign-ledger", format!("ledger={} key={}", o.ledger_path, o.secret_key_path));
+        emit_res("sign-ledger", run_sign_ledger(&o), quiet, c_err)
+      }
+      CliAction::VerifyLedger(o) => {
+        vdiag(out_opts, "verify-ledger", format!("ledger={} trust_keys={}", o.ledger_path, o.trust_keys.len()));
+        emit_res("verify-ledger", run_verify_ledger(&o), quiet, c_err)
+      }
+      CliAction::VerifyWasm(o) => {
+        vdiag(out_opts, "verify-wasm", format!("wasm={} trust_keys={}", o.wasm_path, o.trust_keys.len()));
+        emit_res("verify-wasm", run_verify_wasm(&o), quiet, c_err)
+      }
+      CliAction::Wit { version, world, out_path } => {
+        vdiag(out_opts, "wit", format!("world={world} version={version} out={}", out_path.as_deref().unwrap_or("stdout")));
+        emit_cmd_output("wit", run_wit_for_world_output(&version, &world, out_path.as_deref()), quiet, c_out, c_err)
+      }
       CliAction::Schema { service, schema_path, out_path } => {
+        vdiag(out_opts, "schema", format!("service={} file={} out={}", service.as_deref().unwrap_or("all"), schema_path.as_deref().unwrap_or("none"), out_path.as_deref().unwrap_or("stdout")));
         let out = schema_path.as_deref().map_or_else(|| run_schema_output(service.as_deref(), out_path.as_deref()), |p| run_schema_file_output(p, out_path.as_deref()));
         emit_cmd_output("schema", out, quiet, c_out, c_err);
       }
-      CliAction::Manifest(a) => emit_cmd_output("manifest", run_manifest_output(&a), quiet, c_out, c_err),
-      CliAction::Completions(sh) => print!("{}", generate_completions(sh)),
+      CliAction::Manifest(a) => {
+        let detail = match &a {
+          ManifestAction::Compile { input_path, out_path } => format!("compile input={input_path} out={}", out_path.as_deref().unwrap_or("default")),
+          ManifestAction::Inspect { path, .. } => format!("inspect path={path}"),
+          ManifestAction::Validate { path, .. } => format!("validate path={path}"),
+        };
+        vdiag(out_opts, "manifest", detail);
+        emit_cmd_output("manifest", run_manifest_output(&a), quiet, c_out, c_err)
+      }
+      CliAction::Completions(sh) => {
+        vdiag(out_opts, "completions", format!("shell={sh:?}"));
+        print!("{}", generate_completions(sh))
+      }
       CliAction::Build(o) => {
         reject_json("build", o.json, c_err);
         let env = load_env(&o.path, &o.env, quiet, c_err);
+        if !o.run {
+          vdiag(out_opts, "build", format!("cwd={} config={} mode={} target={} release={} watch={}", cwd.display(), o.path, env.mode, o.build.target, o.build.release, o.watch));
+        }
         let mk_cfg = |o: &BuildOptions, watch: bool| {
           let (path, mode, e, ov, tk, u, col) = (o.path.clone(), Some(env.mode.clone()), o.env.clone(), o.config_overrides.clone(), o.trust_keys.clone(), o.allow_unsigned_wasm, globals.color);
           let mut c = WorkerConfig { path, mode, watch, env: e, config_overrides: ov, trust_keys: tk, allow_unsigned_wasm: u, color: col, ..WorkerConfig::default() };

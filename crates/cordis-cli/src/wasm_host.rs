@@ -590,7 +590,7 @@ fn builtin_schemas() -> &'static [SchemaType; 2] {
         ("id", F::Str, false, None),
         ("toolchain", F::Enum(&["auto", "rust"]), false, None),
         ("world", F::Enum(&["plugin", "wasi-http", "wasi-cloud"]), false, None),
-        ("watch", F::StrOrArr, false, None),
+        ("watch", F::StrOrArr, false, Some("Glob patterns relative to `source` to watch for rebuilds")),
         ("watch_ignore", F::StrOrArr, false, None),
         ("ignore_dirs", F::StrOrArr, false, None),
         ("watch_extensions", F::StrOrArr, false, None),
@@ -971,13 +971,23 @@ impl BootSidecarLoader<'_> {
     let expected_canon = canon_dir.as_deref().and_then(|cb| cordis_fs::normalize_confined_rel_path(target).map(|r| cb.join(r)));
     let has_preloaded_sig = preloaded.is_some_and(|m| m.signature.is_some());
     if let Some(ref key_path) = expected_canon {
-      if let Some(existing) = self.verified_boot.get(key_path)
-        && (existing.manifest.is_some() || preloaded.is_none())
-      {
-        let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&wp, None, existing.manifest.as_ref(), explicit_id);
+      if let Some(existing) = self.verified_boot.get(key_path) {
+        let baseline = if let Some(ref sp) = existing.manifest_path {
+          if preloaded.is_some_and(|pm| existing.manifest.as_ref() != Some(pm)) {
+            return Err(format!("wasm signature verification failed for {}: preloaded manifest conflicts with signed sidecar {}", wp.display(), sp.display()));
+          }
+          existing.manifest.as_ref()
+        } else {
+          preloaded
+        };
+        let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&wp, None, baseline, explicit_id);
         if let Some(exp) = expected_name.as_deref().filter(|&n| existing.envelope.body.plugin_name.as_deref() != Some(n)) {
           let err = WasmHostError::PluginNameMismatch { expected: exp.to_owned(), actual: existing.envelope.body.plugin_name.clone() };
           return Err(format!("wasm signature verification failed for {}: {err}", wp.display()));
+        }
+        if existing.manifest_path.is_none() && baseline != existing.manifest.as_ref() {
+          verify_wasm_bundle_envelope(self.trust_store, &wp, &existing.wasm_bytes, &existing.envelope, baseline, expected_name.as_deref(), ManifestCheckMode::WithFallback)
+            .map_err(|e| format!("wasm signature verification failed for {}: {e}", wp.display()))?;
         }
         return Ok(Some(key_path.clone()));
       }
@@ -1033,12 +1043,6 @@ pub(crate) fn prepare_boot_wasm_policy(
       }
       Ok(())
     };
-    for (idx, raw) in cfg.wasm_plugins.iter().enumerate() {
-      let (stem, cli_id) = (wasm_stem(raw).map(str::to_owned), format!("cli-wasm-{idx}"));
-      let preloaded = stem.as_deref().and_then(|s| wasm_manifests.get(s)).or_else(|| wasm_manifests.get(&cli_id));
-      let explicit_id = preloaded.map(|m| m.name.as_str()).filter(|s| !s.trim().is_empty());
-      record(raw, explicit_id, preloaded, stem.or(Some(cli_id)))?;
-    }
     walk_wasm_decls(effective_tree, |decl, es| -> Result<(), String> {
       if let Some(name) = es.get("name").and_then(ConfigValue::as_str).filter(|n| cordis_package_wasm::is_wasm_path(n)) {
         let (spec_id, stem) = (decl.spec_id().map(str::trim).filter(|s| !s.is_empty()), wasm_stem(name).map(str::to_owned));
