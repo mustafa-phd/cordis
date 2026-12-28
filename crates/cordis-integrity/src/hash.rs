@@ -11,7 +11,6 @@ pub fn blake3_hash(d: &[u8]) -> Blake3Hash {
 pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
   blake3::Hash::from(*a) == blake3::Hash::from(*b)
 }
-#[allow(clippy::derived_hash_with_manual_eq)]
 #[derive(Clone, Copy, Eq, Default, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[repr(transparent)]
 pub struct Blake3Hash([u8; BLAKE3_HASH_LEN]);
