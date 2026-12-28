@@ -245,6 +245,19 @@ impl Default for InFlight {
   }
 }
 impl InFlight {
+  async fn next_abortable(&mut self, abort_reg: &mut Option<AbortRegistration>) -> Result<Option<(u64, Result<Html, SsrError>)>, SsrError> {
+    std::future::poll_fn(|cx| {
+      if abort_reg.as_mut().is_some_and(|r| r.poll_aborted(None)) {
+        return Poll::Ready(Err(SsrError::Aborted));
+      }
+      match self.poll_next_item(cx) {
+        Poll::Pending if abort_reg.as_mut().is_some_and(|r| r.poll_aborted(Some(cx))) => Poll::Ready(Err(SsrError::Aborted)),
+        Poll::Pending => Poll::Pending,
+        Poll::Ready(item) => Poll::Ready(Ok(item)),
+      }
+    })
+    .await
+  }
   fn push(&mut self, item: PendingBoundary) {
     match self {
       Self::Small(items, _) if items.len() < IN_FLIGHT_SMALL_CAP => items.push(item),
@@ -977,8 +990,8 @@ fn render_spliced_root_attrs(raw_span: &str, hoisted: &AttrCollector, base_bytes
   }
   Ok(out)
 }
-fn apply_splices_sorted(src: &str, splices: &[(usize, usize, &str)], cap: usize) -> String {
-  let (mut out, mut pos) = (String::with_capacity(cap), 0);
+fn write_splices_sorted(src: &str, splices: &[(usize, usize, &str)], out: &mut String) {
+  let mut pos = 0;
   for &(s, e, rep) in splices {
     if s >= pos {
       out.extend([&src[pos..s], rep]);
@@ -986,7 +999,19 @@ fn apply_splices_sorted(src: &str, splices: &[(usize, usize, &str)], cap: usize)
     }
   }
   out.push_str(&src[pos..]);
-  out
+}
+fn finish_prefix_splice(mut dst: String, cut: usize, mut prefix: String, prefix_add: usize, extra: usize, fill_prefix: impl FnOnce(&str, &mut String)) -> String {
+  let new_len = prefix.len().saturating_add(prefix_add).saturating_add(dst.len().saturating_sub(cut));
+  let in_place = dst.len() >= 4096 && cut <= 1024 && dst.capacity() >= new_len.saturating_add(extra);
+  prefix.reserve_exact(prefix_add.saturating_add(if in_place { 0 } else { dst.len().saturating_sub(cut).saturating_add(extra) }));
+  fill_prefix(&dst[..cut], &mut prefix);
+  if in_place {
+    dst.replace_range(..cut, &prefix);
+    dst
+  } else {
+    prefix.push_str(&dst[cut..]);
+    prefix
+  }
 }
 fn apply_doc_splices(mut post: String, mut head_html: String, attrs: &[AttrCollector; 2], extra: usize, max_output_bytes: Option<usize>) -> Result<(String, [bool; 2]), SsrError> {
   let (head_pos, html_span, body_span) = find_doc_markers(&post, !head_html.is_empty(), !attrs[0].entries.is_empty(), !attrs[1].entries.is_empty());
@@ -1007,13 +1032,8 @@ fn apply_doc_splices(mut post: String, mut head_html: String, attrs: &[AttrColle
     let sl = &mut splices[..n];
     sl.sort_unstable_by_key(|&(s, e, _)| (s, e));
     let (new_len, max_end) = sl.iter().fold((post.len(), 0usize), |(nl, me), &(s, e, rep)| (nl.saturating_sub(e - s).saturating_add(rep.len()), me.max(e)));
-    if post.len() >= 4096 && max_end <= 1024 && post.capacity() >= new_len.saturating_add(extra) {
-      let prefix = apply_splices_sorted(&post[..max_end], sl, new_len.saturating_sub(post.len() - max_end));
-      post.replace_range(..max_end, &prefix);
-      post
-    } else {
-      apply_splices_sorted(&post, sl, new_len.saturating_add(extra))
-    }
+    let prefix_add = new_len.saturating_sub(post.len() - max_end);
+    finish_prefix_splice(post, max_end, String::new(), prefix_add, extra, |pre, out| write_splices_sorted(pre, sl, out))
   };
   Ok((res, [html_rep.is_some(), body_rep.is_some()]))
 }
@@ -1032,7 +1052,7 @@ fn write_root_attr_tpls(id: u64, attrs: &[AttrCollector; 2], out: &mut String, s
   }
 }
 fn assemble_with_root_attrs(
-  (pre, close_tag): HeadShell, head_html: String, mut body: String, attrs: &[AttrCollector; 2], extra: usize, max_output_bytes: Option<usize>,
+  (pre, close_tag): HeadShell, head_html: String, body: String, attrs: &[AttrCollector; 2], extra: usize, max_output_bytes: Option<usize>,
 ) -> Result<(String, [bool; 2]), SsrError> {
   let Some(mut p) = pre else { return apply_doc_splices(body, head_html, attrs, extra, max_output_bytes) };
   let close_len = close_tag.map_or(0, |t| t.len() + 3);
@@ -1040,22 +1060,15 @@ fn assemble_with_root_attrs(
   let mut hs = splice_html_in_place(&mut p, &attrs[0], &mut base, max_output_bytes)?;
   let body_splice = splice_one(&body, (!attrs[1].entries.is_empty()).then(|| find_doc_markers(&body, false, false, true).2).flatten(), &attrs[1], &mut base, max_output_bytes)?;
   let (bs, (body_cut, body_rep_len)) = (body_splice.is_some(), body_splice.as_ref().map_or((0, 0), |(s, e, r)| (*e, s + r.len())));
-  let in_place = body.len() >= 4096 && body_cut <= 1024 && body.capacity() >= p.len() + head_html.len() + close_len + body_rep_len + (body.len() - body_cut) + extra;
-  p.reserve_exact(head_html.len() + close_len + body_rep_len + if in_place { 0 } else { (body.len() - body_cut) + extra });
-  p.push_str(&head_html);
-  if let Some(tag) = close_tag {
-    p.extend(["</", tag, ">"]);
-  }
-  if let Some((s, _, ref rep)) = body_splice {
-    p.extend([&body[..s], rep.as_str()]);
-  }
-  let mut res = if in_place {
-    body.replace_range(..body_cut, &p);
-    body
-  } else {
-    p.push_str(&body[body_cut..]);
-    p
-  };
+  let mut res = finish_prefix_splice(body, body_cut, p, head_html.len() + close_len + body_rep_len, extra, |pre_body, out| {
+    out.push_str(&head_html);
+    if let Some(tag) = close_tag {
+      out.extend(["</", tag, ">"]);
+    }
+    if let Some((s, _, ref rep)) = body_splice {
+      out.extend([&pre_body[..s], rep.as_str()]);
+    }
+  });
   if !hs {
     let mut res_len = res.len();
     hs = splice_html_in_place(&mut res, &attrs[0], &mut res_len, max_output_bytes)?;
@@ -1095,6 +1108,22 @@ fn assemble_sync_final(shell: HeadShell, head_html: String, body: String, attrs:
   maybe_append_tail_scripts(&mut html, has_island, boot, nonce, policy)?;
   check_max_bytes(html.len(), max_bytes)?;
   Ok(html)
+}
+enum BoundaryOutcome {
+  Node(Html),
+  Strict(SsrError),
+  Aborted,
+}
+fn resolve_boundary_outcome(res: Result<Html, SsrError>, slot_fb: Option<Html>, opts: &RenderOptions) -> BoundaryOutcome {
+  match res {
+    Ok(n) => BoundaryOutcome::Node(n),
+    Err(SsrError::Aborted) => BoundaryOutcome::Aborted,
+    Err(e) if opts.error_mode == ErrorMode::Strict => BoundaryOutcome::Strict(e),
+    Err(e) => {
+      opts.notify_error(&e);
+      BoundaryOutcome::Node(slot_fb.unwrap_or_else(|| raw(err_fallback_str(opts, &e))))
+    }
+  }
 }
 #[derive(Default)]
 struct StreamCore {
@@ -1259,9 +1288,9 @@ impl OooMode {
       let (id, res) = cur;
       let idx = (id - core.base_id) as usize;
       let slot_fb = slot_take(&mut core.err_fbs, idx);
-      let node = match res {
-        Err(e @ SsrError::Aborted) => return Err(e),
-        Err(e) if core.opts.error_mode == ErrorMode::Strict => {
+      let node = match resolve_boundary_outcome(res, slot_fb, &core.opts) {
+        BoundaryOutcome::Aborted => return Err(SsrError::Aborted),
+        BoundaryOutcome::Strict(e) => {
           (core.opts.on_all_ready, core.inf, self.queued) = (None, InFlight::default(), Some(Err(e)));
           core.err_fbs.clear();
           for idx in std::mem::take(&mut self.act).into_iter().enumerate().filter_map(|(i, a)| a.map(|()| i)) {
@@ -1272,14 +1301,9 @@ impl OooMode {
           core.account_bytes(chunk.len())?;
           return Ok(Poll::Ready(Some(chunk)));
         }
-        Ok(n) => {
+        BoundaryOutcome::Node(n) => {
           slot_take(&mut self.act, idx);
           n
-        }
-        Err(e) => {
-          slot_take(&mut self.act, idx);
-          core.opts.notify_error(&e);
-          slot_fb.unwrap_or_else(|| raw(err_fallback_str(&core.opts, &e)))
         }
       };
       self.write_slot(core, id, node, &mut chunk, Some(&mut pend), &mut budget);
@@ -1468,19 +1492,21 @@ impl InOrderMode {
           };
           let efb = slot_take(&mut core.err_fbs, idx);
           match slot {
-            ReadySlot::Err(e @ (SsrError::Limit(_) | SsrError::Aborted)) => return Err(e),
-            ReadySlot::Err(e) if core.opts.error_mode == ErrorMode::Strict => return Ok(DrainStop::StrictErr(id, e)),
-            ReadySlot::Err(e) => {
-              core.opts.notify_error(&e);
-              if let Some(node) = efb {
+            ReadySlot::Err(e @ SsrError::Limit(_)) => return Err(e),
+            ReadySlot::Err(e) => match resolve_boundary_outcome(Err(e), efb, &core.opts) {
+              BoundaryOutcome::Aborted => return Err(SsrError::Aborted),
+              BoundaryOutcome::Strict(e) => return Ok(DrainStop::StrictErr(id, e)),
+              BoundaryOutcome::Node(Html::Raw(ref fb)) if self.head_tmpl.is_some() => {
+                slot_take(&mut core.head_slots, idx);
+                if let Some(tmpl) = self.head_tmpl.as_mut() {
+                  tmpl.push_raw(fb, out);
+                }
+              }
+              BoundaryOutcome::Node(node) => {
                 let (node, is_head) = core.filter_head_slot(id, node);
                 self.enqueue_walk(core, q, vec![node], out.len(), is_head, None)?;
-              } else {
-                slot_take(&mut core.head_slots, idx);
-                let fb = err_fallback_str(&core.opts, &e);
-                if let Some(tmpl) = self.head_tmpl.as_mut() { tmpl.push_raw(&fb, out) } else { out.push_str(&fb) }
               }
-            }
+            },
             ReadySlot::Html(h) => self.append_buffered_html(h, out),
             ReadySlot::Segs(segs) => segs.into_iter().rev().for_each(|s| q.push_front(s)),
           }
@@ -1518,20 +1544,7 @@ impl InOrderMode {
         DrainStop::Done => return Ok(()),
         DrainStop::StrictErr(_, e) => return Err(e),
         DrainStop::Blocked => {
-          let Some((id, res)) = std::future::poll_fn(|cx| {
-            if core.abort_reg.as_mut().is_some_and(|r| r.poll_aborted(None)) {
-              return Poll::Ready(Err(SsrError::Aborted));
-            }
-            match core.inf.poll_next_item(cx) {
-              Poll::Pending if core.abort_reg.as_mut().is_some_and(|r| r.poll_aborted(Some(cx))) => Poll::Ready(Err(SsrError::Aborted)),
-              Poll::Pending => Poll::Pending,
-              Poll::Ready(item) => Poll::Ready(Ok(item)),
-            }
-          })
-          .await?
-          else {
-            return Ok(());
-          };
+          let Some((id, res)) = core.inf.next_abortable(&mut core.abort_reg).await? else { return Ok(()) };
           self.record_resolved(core, id, res)?;
         }
       }
@@ -1747,13 +1760,8 @@ impl StreamEngine {
     let extra = open.len() + SWAP_RUNTIME_BODY.len() + 9 + tail_scripts_extra(has_island, boot, nonce);
     let (mut init, _) = assemble_with_root_attrs(hs.shell, head_html, body, &root_attrs, extra, core.opts.max_output_bytes)?;
     init.extend([open.as_str(), SWAP_RUNTIME_BODY, "</script>"]);
-    if has_island {
-      init.extend([open.as_str(), ISLAND_RUNTIME_BODY, "</script>"]);
-    }
     core.bootstrap_emitted = boot.is_some();
-    if let Some(o) = boot {
-      write_bootstrap_scripts(&mut init, nonce, o);
-    }
+    maybe_append_tail_scripts(&mut init, has_island, boot, nonce, core.opts.nonce_policy)?;
     core.account_bytes(init.len())?;
     let mut act = Vec::new();
     core.spawn(pending, Some(&mut act));
@@ -1837,27 +1845,13 @@ async fn resolve_blocking_wave(pending: Vec<PendItem>, opts: &RenderOptions, to:
     inf.push(PendingBoundary(idx as u64, TimeoutFuture::new_checked(fut, to.0, rem, "blocking", id, to.2, None)));
   }
   let mut resolved: Vec<Html> = (0..wave_len).map(|_| Html::Empty).collect();
-  while let Some((slot, res)) = std::future::poll_fn(|cx| {
-    if abort_reg.as_mut().is_some_and(|r| r.poll_aborted(None)) {
-      return Poll::Ready(Err(SsrError::Aborted));
-    }
-    match inf.poll_next_item(cx) {
-      Poll::Pending if abort_reg.as_mut().is_some_and(|r| r.poll_aborted(Some(cx))) => Poll::Ready(Err(SsrError::Aborted)),
-      Poll::Pending => Poll::Pending,
-      Poll::Ready(item) => Poll::Ready(Ok(item)),
-    }
-  })
-  .await?
-  {
+  while let Some((slot, res)) = inf.next_abortable(&mut abort_reg).await? {
     let idx = slot as usize;
     let fb = err_fbs.get_mut(idx).and_then(Option::take);
-    resolved[idx] = match res {
-      Ok(n) => n,
-      Err(e) if matches!(e, SsrError::Aborted) || opts.error_mode == ErrorMode::Strict => return Err(e),
-      Err(e) => {
-        opts.notify_error(&e);
-        fb.unwrap_or_else(|| raw(err_fallback_str(opts, &e)))
-      }
+    resolved[idx] = match resolve_boundary_outcome(res, fb, opts) {
+      BoundaryOutcome::Node(n) => n,
+      BoundaryOutcome::Aborted => return Err(SsrError::Aborted),
+      BoundaryOutcome::Strict(e) => return Err(e),
     };
   }
   Ok(resolved)
@@ -2260,7 +2254,8 @@ fn assemble_prerender_prelude(
   splices.sort_unstable_by_key(|&(s, e, _, _)| (s, e));
   let new_len = splices.iter().fold(body.len(), |nl, &(s, e, rep, _)| nl.saturating_sub(e - s).saturating_add(rep.len()));
   let plain_splices: Vec<(usize, usize, &str)> = splices.iter().map(|&(s, e, r, _)| (s, e, r)).collect();
-  let res = apply_splices_sorted(&body, &plain_splices, new_len);
+  let mut res = String::with_capacity(new_len);
+  write_splices_sorted(&body, &plain_splices, &mut res);
   let mut out_offsets = Vec::with_capacity(body_offsets.len() + head_offsets.len());
   let (mut bi, mut delta) = (0usize, 0isize);
   for &(s, e, rep, is_head) in &splices {

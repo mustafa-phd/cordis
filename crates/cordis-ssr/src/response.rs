@@ -1,6 +1,6 @@
 use crate::{
   error::SsrError,
-  http::{is_html_limited_bot, is_protocol_relative, is_valid_http_field_value, is_valid_http_token},
+  http::{ascii_lower_stack, is_html_limited_bot, is_protocol_relative, is_valid_http_field_value, is_valid_http_token},
 };
 #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -267,12 +267,8 @@ impl ResponseMetaState {
     flat
   }
   fn try_set_header(&mut self, name: String, value: String, replace: bool) -> bool {
-    if name.len() > DEFAULT_MAX_HEADER_NAME_BYTES {
-      return false;
-    }
     let mut low_buf = [0u8; DEFAULT_MAX_HEADER_NAME_BYTES];
-    low_buf.iter_mut().zip(name.as_bytes()).for_each(|(d, &b)| *d = b.to_ascii_lowercase());
-    let Ok(low_key) = std::str::from_utf8(&low_buf[..name.len()]) else { return false };
+    let Some(low_key) = ascii_lower_stack(&name, &mut low_buf) else { return false };
     let entry_bytes = name.len().saturating_add(value.len());
     let (dc, db) = if replace { self.headers.as_deref().and_then(|m| m.get(low_key)).map_or((0, 0), |(b, es)| (es.len(), *b)) } else { (0, 0) };
     let (nc, nb) = (self.count.saturating_sub(dc).saturating_add(1), self.bytes.saturating_sub(db).saturating_add(entry_bytes));
@@ -433,11 +429,28 @@ pub(crate) fn require_script_nonce(nonce: Option<&str>, policy: NoncePolicy) -> 
     (None, NoncePolicy::PerRequest) => Err(SsrError::Deferred("missing CSP nonce for NoncePolicy::PerRequest".into())),
   }
 }
-type ErrorFallback = Arc<dyn Fn(&SsrError) -> String + Send + Sync>;
-type ErrorObserver = Arc<dyn Fn(&SsrError) + Send + Sync>;
-type LifecycleObserver = Arc<dyn Fn() + Send + Sync>;
-type NonceGenerator = Arc<dyn Fn() -> Result<String, SsrError> + Send + Sync>;
-#[derive(Clone)]
+pub struct DebugFn<T: ?Sized>(pub Arc<T>);
+impl<T: ?Sized> Clone for DebugFn<T> {
+  fn clone(&self) -> Self {
+    Self(Arc::clone(&self.0))
+  }
+}
+impl<T: ?Sized> fmt::Debug for DebugFn<T> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fmt::Debug::fmt("<fn>", f)
+  }
+}
+impl<T: ?Sized> std::ops::Deref for DebugFn<T> {
+  type Target = Arc<T>;
+  fn deref(&self) -> &Self::Target {
+    &self.0
+  }
+}
+type ErrorFallback = DebugFn<dyn Fn(&SsrError) -> String + Send + Sync>;
+type ErrorObserver = DebugFn<dyn Fn(&SsrError) + Send + Sync>;
+type LifecycleObserver = DebugFn<dyn Fn() + Send + Sync>;
+type NonceGenerator = DebugFn<dyn Fn() -> Result<String, SsrError> + Send + Sync>;
+#[derive(Clone, Debug)]
 pub struct RenderOptions {
   pub nonce: Option<String>,
   pub nonce_policy: NoncePolicy,
@@ -460,34 +473,6 @@ pub struct RenderOptions {
   pub bootstrap_script_content: Option<String>,
   pub bootstrap_scripts: Vec<String>,
   pub bootstrap_modules: Vec<String>,
-}
-impl fmt::Debug for RenderOptions {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let fn_opt = |b: bool| b.then_some("<fn>");
-    f.debug_struct("RenderOptions")
-      .field("nonce", &self.nonce)
-      .field("nonce_policy", &self.nonce_policy)
-      .field("error_mode", &self.error_mode)
-      .field("streaming_mode", &self.streaming_mode)
-      .field("boundary_timeout", &self.boundary_timeout)
-      .field("shell_timeout", &self.shell_timeout)
-      .field("render_timeout", &self.render_timeout)
-      .field("max_output_bytes", &self.max_output_bytes)
-      .field("max_suspense_boundaries", &self.max_suspense_boundaries)
-      .field("abort_signal", &self.abort_signal)
-      .field("response", &self.response)
-      .field("emit_link_headers", &self.emit_link_headers)
-      .field("bootstrap_script_content", &self.bootstrap_script_content)
-      .field("bootstrap_scripts", &self.bootstrap_scripts)
-      .field("bootstrap_modules", &self.bootstrap_modules)
-      .field("nonce_generator", &fn_opt(self.nonce_generator.is_some()))
-      .field("error_fallback", &fn_opt(self.error_fallback.is_some()))
-      .field("on_error", &fn_opt(self.on_error.is_some()))
-      .field("on_shell_ready", &fn_opt(self.on_shell_ready.is_some()))
-      .field("on_shell_error", &fn_opt(self.on_shell_error.is_some()))
-      .field("on_all_ready", &fn_opt(self.on_all_ready.is_some()))
-      .finish()
-  }
 }
 impl Default for RenderOptions {
   fn default() -> Self {
@@ -527,7 +512,7 @@ macro_rules! opt_builders {
     $( pub fn $m(mut self, v: impl IntoIterator<Item = impl Into<String>>) -> Self { self.$f = v.into_iter().map(Into::into).collect(); self } )*
   };
   (cb $( $m:ident : $f:ident : $t:ty ),* $(,)?) => {
-    $( pub fn $m(mut self, v: $t) -> Self { self.$f = Some(Arc::new(v)); self } )*
+    $( pub fn $m(mut self, v: $t) -> Self { self.$f = Some(DebugFn(Arc::new(v))); self } )*
   };
   (notify $( $m:ident : $f:ident ( $( $a:ident : $at:ty ),* ) ),* $(,)?) => {
     $( #[inline] pub fn $m(&self $(, $a: $at )*) { if let Some(cb) = &self.$f { cb($( $a ),*); } } )*

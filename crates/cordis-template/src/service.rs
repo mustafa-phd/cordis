@@ -14,10 +14,11 @@ use crate::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 use cordis_core::{CallableService, Component, Context as CordisContext, CoreError, EffectOutput, Scoped, Service, lock};
 use cordis_integrity::Blake3Hash;
-use cordis_ssr::{ErrorMode, NoncePolicy, RenderHead, RenderOptions, StreamingMode, TemplateValue};
+use cordis_ssr::{RenderHead, RenderOptions, TemplateValue};
 use serde::{Deserialize, Serialize};
 use std::{
   collections::HashMap,
+  num::{NonZeroU64, NonZeroUsize},
   path::{Component as PathComp, Path, PathBuf},
   sync::{
     Arc, RwLock,
@@ -80,15 +81,18 @@ struct TemplateConfigRaw {
 impl TryFrom<TemplateConfigRaw> for TemplateConfig {
   type Error = String;
   fn try_from(d: TemplateConfigRaw) -> Result<Self, Self::Error> {
-    let pos_u = |v: Option<usize>, def: usize, name: &str| v.map_or(Ok(def), |x| if x == 0 { Err(format!("`{name}` must be >= 1")) } else { Ok(x) });
-    fn parse_enum<T: serde::de::DeserializeOwned>(raw: Option<String>, field: &str, def: T) -> Result<T, String> {
-      let Some(s) = raw else { return Ok(def) };
-      let t = s.trim().to_ascii_lowercase();
-      T::deserialize(serde::de::IntoDeserializer::<serde::de::value::Error>::into_deserializer(t.as_str())).map_err(|e| format!("invalid `render_options.{field}` `{t}`: {e}"))
+    fn de_enum<T: serde::de::DeserializeOwned>(raw: Option<String>, field: &str, def: T) -> Result<T, String> {
+      raw.map_or(Ok(def), |s| {
+        let t = s.trim().to_ascii_lowercase();
+        T::deserialize(serde::de::IntoDeserializer::<serde::de::value::Error>::into_deserializer(t.as_str())).map_err(|e| format!("invalid `render_options.{field}` `{t}`: {e}"))
+      })
     }
+    let nz = |raw: Option<usize>, name: &str| raw.map(|x| NonZeroUsize::new(x).map(NonZeroUsize::get).ok_or_else(|| format!("`{name}` must be >= 1"))).transpose();
     let mut cfg = Self::default();
     let (l, o) = (&mut cfg.limits, &mut cfg.render_options);
-    l.max_fuel = d.max_fuel.map_or(Ok(l.max_fuel), |x| if x == 0 { Err("`max_fuel` must be >= 1".to_owned()) } else { Ok(x) })?;
+    if let Some(x) = d.max_fuel {
+      l.max_fuel = NonZeroU64::new(x).ok_or_else(|| "`max_fuel` must be >= 1".to_owned())?.get();
+    }
     for (dst, raw, name) in [
       (&mut l.max_depth, d.max_depth, "max_depth"),
       (&mut l.max_loop_iterations, d.max_loop_iterations, "max_loop_iterations"),
@@ -98,18 +102,19 @@ impl TryFrom<TemplateConfigRaw> for TemplateConfig {
       (&mut cfg.max_scoped_per_shard, d.max_scoped_per_shard, "max_scoped_per_shard"),
       (&mut cfg.max_concurrent_renders, d.max_concurrent_renders, "max_concurrent_renders"),
     ] {
-      *dst = pos_u(raw, *dst, name)?;
+      if let Some(v) = nz(raw, name)? {
+        *dst = v;
+      }
     }
     (cfg.render_permit_timeout, cfg.auto_detect_bots) = (d.render_permit_timeout_ms.map_or(cfg.render_permit_timeout, Duration::from_millis), d.auto_detect_bots.unwrap_or(cfg.auto_detect_bots));
     if let Some(ro) = d.render_options {
       let opt_ms = |raw: Option<u64>, def| raw.map_or(def, |ms| (ms > 0).then(|| Duration::from_millis(ms)));
-      let opt_pos = |raw: Option<usize>, def, name| raw.map(|v| pos_u(Some(v), v, name)).transpose().map(|v| v.or(def));
-      o.nonce_policy = parse_enum::<NoncePolicy>(ro.nonce_policy, "nonce_policy", o.nonce_policy)?;
-      o.error_mode = parse_enum::<ErrorMode>(ro.error_mode, "error_mode", o.error_mode)?;
-      o.streaming_mode = parse_enum::<StreamingMode>(ro.streaming_mode, "streaming_mode", o.streaming_mode)?;
+      o.nonce_policy = de_enum(ro.nonce_policy, "nonce_policy", o.nonce_policy)?;
+      o.error_mode = de_enum(ro.error_mode, "error_mode", o.error_mode)?;
+      o.streaming_mode = de_enum(ro.streaming_mode, "streaming_mode", o.streaming_mode)?;
       (o.boundary_timeout, o.render_timeout) = (opt_ms(ro.boundary_timeout_ms, o.boundary_timeout), opt_ms(ro.render_timeout_ms, o.render_timeout));
-      o.max_output_bytes = opt_pos(ro.max_output_bytes, o.max_output_bytes, "render_options.max_output_bytes")?;
-      o.max_suspense_boundaries = opt_pos(ro.max_suspense_boundaries, o.max_suspense_boundaries, "render_options.max_suspense_boundaries")?;
+      o.max_output_bytes = nz(ro.max_output_bytes, "render_options.max_output_bytes")?.or(o.max_output_bytes);
+      o.max_suspense_boundaries = nz(ro.max_suspense_boundaries, "render_options.max_suspense_boundaries")?.or(o.max_suspense_boundaries);
       (o.emit_link_headers, o.bootstrap_scripts, o.bootstrap_modules) =
         (ro.emit_link_headers.unwrap_or(o.emit_link_headers), ro.bootstrap_scripts.unwrap_or_default(), ro.bootstrap_modules.unwrap_or_default());
     }

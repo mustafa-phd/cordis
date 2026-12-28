@@ -1,7 +1,7 @@
 use crate::{
   error::SsrError,
   html::{Attrs, Html, document, fragment, h, raw},
-  http::format_link_header,
+  http::{ascii_lower_stack, format_link_header},
   response::{AbortSignal, ErrorMode, RenderOptions, ResponseMeta, await_timeout},
 };
 use cordis_integrity::InlineMap;
@@ -141,12 +141,9 @@ impl AttrCollector {
     if !name.bytes().any(|b| b.is_ascii_uppercase()) {
       return map.get(name).copied();
     }
-    if name.len() <= 64 {
-      let mut buf = [0u8; 64];
-      buf.iter_mut().zip(name.as_bytes()).for_each(|(d, &b)| *d = b.to_ascii_lowercase());
-      if let Ok(low) = std::str::from_utf8(&buf[..name.len()]) {
-        return map.get(low).copied();
-      }
+    let mut buf = [0u8; 64];
+    if let Some(low) = ascii_lower_stack(name, &mut buf) {
+      return map.get(low).copied();
     }
     map.get(name.to_ascii_lowercase().as_str()).copied()
   }

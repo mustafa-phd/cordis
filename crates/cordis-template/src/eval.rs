@@ -7,6 +7,7 @@ use crate::{
   },
   render::TemplateSlotResolverService,
 };
+use cordis_spec::cmp_i64_f64;
 use cordis_ssr::{AbortSignal, RenderOptions, SsrError, TemplateValue, is_blocked_fragment_id, write_escaped_attr, write_escaped_text};
 use std::{
   borrow::Cow,
@@ -252,17 +253,6 @@ impl<T, const N: usize> InlineSlots<T, N> {
     }
   }
 }
-fn cmp_i64_f64(i: i64, f: f64) -> Option<Ordering> {
-  match f {
-    _ if f.is_nan() => None,
-    _ if f < i64::MIN as f64 => Some(Ordering::Greater),
-    _ if f >= -(i64::MIN as f64) => Some(Ordering::Less),
-    _ => match i.cmp(&(f as i64)) {
-      Ordering::Equal => 0.0_f64.partial_cmp(&(f - (f as i64) as f64)),
-      ord => Some(ord),
-    },
-  }
-}
 struct MappedProps<'a>(&'a ExecProgram, &'a [((u32, u32), FastPropArg)], &'a [Cow<'a, TemplateValue>], Option<&'a [u8]>, Option<&'a [u32]>);
 #[derive(Clone, Copy)]
 enum Props<'a> {
@@ -365,26 +355,20 @@ fn vm_err(kind: VmErrorKind, sp: SourceSpan) -> TemplateError {
 fn field_err(field: &str, ty: &str, sp: SourceSpan) -> TemplateError {
   vm_err(VmErrorKind::TypeMismatch(format!("cannot access `.{field}` on {ty}")), sp)
 }
-#[derive(Clone, Copy)]
-enum SimpleVal<'a> {
-  Val(&'a TemplateValue),
-  Int(i64),
-  Null,
-}
 #[inline(always)]
-fn tv_field<'a>(v: &'a TemplateValue, field: &str, prog: &ExecProgram, span: u32) -> Result<SimpleVal<'a>, TemplateError> {
+fn tv_field<'a>(v: &'a TemplateValue, field: &str, prog: &ExecProgram, span: u32) -> Result<SlotVal<'a>, TemplateError> {
   match v {
-    TemplateValue::Map(m) => Ok(m.get(field).map_or(SimpleVal::Null, SimpleVal::Val)),
-    TemplateValue::Null => Ok(SimpleVal::Null),
-    TemplateValue::List(xs) if field == "length" => Ok(SimpleVal::Int(xs.len() as i64)),
-    TemplateValue::String(s) if field == "length" => Ok(SimpleVal::Int(s.len() as i64)),
+    TemplateValue::Map(m) => Ok(m.get(field).map_or(SlotVal::Empty, SlotVal::Ref)),
+    TemplateValue::Null => Ok(SlotVal::Empty),
+    TemplateValue::List(xs) if field == "length" => Ok(SlotVal::Int(xs.len() as i64)),
+    TemplateValue::String(s) if field == "length" => Ok(SlotVal::Int(s.len() as i64)),
     other => Err(field_err(field, other.type_name(), prog.span(span))),
   }
 }
 #[inline(always)]
 fn eval_simple_ref<'p, 'e, const EXTRA_FUEL: u64, const CHARGE: bool>(
   budget: &mut VmBudget, target: SimpleRef, prog: &'p ExecProgram, env: &'e EvalEnv<'p, 'e>, slot_slice: &'e [SlotVal<'e>], span: u32,
-) -> Result<SimpleVal<'e>, TemplateError>
+) -> Result<SlotVal<'e>, TemplateError>
 where
   'p: 'e,
 {
@@ -397,14 +381,10 @@ where
     }
   }
   match target {
-    SimpleRef::Local(slot) => Ok(match slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
-      SlotVal::Empty => SimpleVal::Null,
-      SlotVal::Int(n) => SimpleVal::Int(n),
-      SlotVal::Ref(v) => SimpleVal::Val(v),
-    }),
+    SimpleRef::Local(slot) => Ok(slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty)),
     SimpleRef::LocalField(slot, field_span) => match slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
       SlotVal::Ref(v) => tv_field(v, prog.pool_str(field_span), prog, span),
-      SlotVal::Empty => Ok(SimpleVal::Null),
+      SlotVal::Empty => Ok(SlotVal::Empty),
       SlotVal::Int(_) => Err(field_err(prog.pool_str(field_span), "int", prog.span(span))),
     },
     SimpleRef::PropField(prop_id, check_props_key) => match env.get_prop_field(prop_id, prog, check_props_key) {
@@ -416,8 +396,8 @@ where
         }
         tv_field(pv, prog.prop_name(prop_id), prog, span)
       }
-      (Some(v), false) => Ok(SimpleVal::Val(v)),
-      (None, _) => Ok(SimpleVal::Null),
+      (Some(v), false) => Ok(SlotVal::Ref(v)),
+      (None, _) => Ok(SlotVal::Empty),
     },
   }
 }
@@ -998,29 +978,41 @@ fn write_escaped_slow(
   if need > precharged { budget.charge_alloc(need - precharged, sp).inspect_err(|_| buf.truncate(before)) } else { Ok(()) }
 }
 #[inline(always)]
+fn write_optimistic_charged(
+  max_out: usize, precharged: usize, budget: &mut VmBudget, buf: &mut String, fast: impl FnOnce(&mut String), slow: impl FnOnce(&mut VmBudget, &mut String) -> Result<(), TemplateError>,
+) -> Result<(), TemplateError> {
+  if max_out <= budget.alloc_remaining.saturating_add(precharged) {
+    let before = buf.len();
+    fast(buf);
+    budget.alloc_remaining = budget.alloc_remaining.saturating_sub((buf.len() - before).saturating_sub(precharged));
+    Ok(())
+  } else {
+    slow(budget, buf)
+  }
+}
+#[inline(always)]
 fn write_escaped_fast<const ATTR: bool, const QUOTE: bool>(s: &str, precharged: usize, budget: &mut VmBudget, prog: &ExecProgram, span: u32, buf: &mut String) -> Result<(), TemplateError> {
   if !QUOTE && s.is_empty() {
     return Ok(());
   }
-  let max_out = s.len().saturating_mul(6).saturating_add(usize::from(QUOTE) * 2);
-  if max_out <= budget.alloc_remaining.saturating_add(precharged) {
-    let before = buf.len();
-    if QUOTE {
-      buf.push('"');
-    }
-    if ATTR {
-      write_escaped_attr(s, buf);
-    } else {
-      write_escaped_text(s, buf);
-    }
-    if QUOTE {
-      buf.push('"');
-    }
-    budget.alloc_remaining = budget.alloc_remaining.saturating_sub((buf.len() - before).saturating_sub(precharged));
-    return Ok(());
-  }
   let q = if QUOTE { "\"" } else { "" };
-  write_escaped_slow((q, q), s, precharged, budget, (prog, span), buf, if ATTR { write_escaped_attr } else { write_escaped_text })
+  let esc = if ATTR { write_escaped_attr } else { write_escaped_text };
+  write_optimistic_charged(
+    s.len().saturating_mul(6).saturating_add(usize::from(QUOTE) * 2),
+    precharged,
+    budget,
+    buf,
+    |buf| {
+      if QUOTE {
+        buf.push('"');
+      }
+      esc(s, buf);
+      if QUOTE {
+        buf.push('"');
+      }
+    },
+    |budget, buf| write_escaped_slow((q, q), s, precharged, budget, (prog, span), buf, esc),
+  )
 }
 #[cold]
 #[inline(never)]
@@ -1044,13 +1036,7 @@ fn write_sanitized_charged(s: &str, kind: SanitizedAttrKind, precharged: usize, 
   if kind == SanitizedAttrKind::Url && (s.starts_with("https://") || s.starts_with("http://")) && !s.as_bytes().last().is_some_and(u8::is_ascii_whitespace) {
     return write_escaped_fast::<true, false>(s, precharged, budget, prog, span, buf);
   }
-  if s.len().saturating_mul(6) <= budget.alloc_remaining.saturating_add(precharged) {
-    let before = buf.len();
-    kind.write_escaped(s, buf);
-    budget.alloc_remaining = budget.alloc_remaining.saturating_sub((buf.len() - before).saturating_sub(precharged));
-    return Ok(());
-  }
-  write_sanitized_slow(s, kind, precharged, budget, prog, span, buf)
+  write_optimistic_charged(s.len().saturating_mul(6), precharged, budget, buf, |buf| kind.write_escaped(s, buf), |budget, buf| write_sanitized_slow(s, kind, precharged, budget, prog, span, buf))
 }
 #[inline]
 fn write_str_ctx(s: &str, budget: &mut VmBudget, prog: &ExecProgram, span: u32, buf: &mut String, ctx: Option<EscapeContext>, precharged: usize) -> Result<(), TemplateError> {
@@ -1113,16 +1099,18 @@ fn write_guarded_str(pq: &str, quote: char, s: &str, precharged: usize, budget: 
   }
   let mut qb = [0u8; 4];
   let q = if quote == '"' { "\"" } else { quote.encode_utf8(&mut qb) };
-  let max_out = pq.len().saturating_add(q.len()).saturating_add(s.len().saturating_mul(6));
-  if max_out <= budget.alloc_remaining.saturating_add(precharged) {
-    let before = buf.len();
-    buf.push_str(pq);
-    write_escaped_attr(s, buf);
-    buf.push_str(q);
-    budget.alloc_remaining = budget.alloc_remaining.saturating_sub((buf.len() - before).saturating_sub(precharged));
-    return Ok(());
-  }
-  write_escaped_slow((pq, q), s, precharged, budget, (prog, span), buf, write_escaped_attr)
+  write_optimistic_charged(
+    pq.len().saturating_add(q.len()).saturating_add(s.len().saturating_mul(6)),
+    precharged,
+    budget,
+    buf,
+    |buf| {
+      buf.push_str(pq);
+      write_escaped_attr(s, buf);
+      buf.push_str(q);
+    },
+    |budget, buf| write_escaped_slow((pq, q), s, precharged, budget, (prog, span), buf, write_escaped_attr),
+  )
 }
 #[cold]
 #[inline(never)]
@@ -1152,14 +1140,9 @@ fn write_fast_val(w: Option<EscapeContext>, v: &FastVal<'_, '_>, budget: &mut Vm
   }
 }
 #[inline]
-fn write_guarded_simple(pq: &str, quote: char, v: SimpleVal<'_>, budget: &mut VmBudget, prog: &ExecProgram, span: u32, buf: &mut String) -> Result<(), TemplateError> {
-  let fv = match v {
-    SimpleVal::Val(tv) => FastVal::from_local(tv),
-    SimpleVal::Int(n) => FastVal::Int(n),
-    SimpleVal::Null => FastVal::Null,
-  };
+fn write_guarded_simple(pq: &str, quote: char, v: SlotVal<'_>, budget: &mut VmBudget, prog: &ExecProgram, span: u32, buf: &mut String) -> Result<(), TemplateError> {
   let (sp, mut num) = (prog.span(span), [0u8; 21]);
-  let scalar = match fv.fmt_kind() {
+  let scalar = match v.to_fast().fmt_kind() {
     FmtVal::Null => return Ok(()),
     FmtVal::Str(s) => return write_guarded_str(pq, quote, s, 0, budget, prog, span, buf),
     FmtVal::Scalar(s) => s,
@@ -1616,9 +1599,9 @@ impl<'a> Eval<'_, 'a> {
     match arg {
       FastPropArg::Static(s) => Ok(Cow::Borrowed(s)),
       FastPropArg::Ref { target, span } => Ok(match eval_simple_ref::<0, true>(self.budget, *target, prog, env, slot_slice, *span)? {
-        SimpleVal::Val(v) => Cow::Borrowed(v),
-        SimpleVal::Int(n) => Cow::Owned(TemplateValue::Int(n)),
-        SimpleVal::Null => Cow::Borrowed(&NULL_VALUE),
+        SlotVal::Ref(v) => Cow::Borrowed(v),
+        SlotVal::Int(n) => Cow::Owned(TemplateValue::Int(n)),
+        SlotVal::Empty => Cow::Borrowed(&NULL_VALUE),
       }),
       FastPropArg::Expr { prog_idx, span } => {
         let sp = prog.span(*span);
@@ -1732,9 +1715,9 @@ fn exec_leaf_op<const FAST: bool>(
     ExecOp::WriteRef { target, ctx, span } => {
       let wctx = eff(ctx);
       match if FAST { eval_simple_ref::<1, false>(budget, target, prog, env, slot_slice, span)? } else { eval_simple_ref::<1, true>(budget, target, prog, env, slot_slice, span)? } {
-        SimpleVal::Val(v) => write_val(wctx, v, budget, prog, span, buf)?,
-        SimpleVal::Int(n) => write_i64(n, budget, prog, span, buf, wctx)?,
-        SimpleVal::Null => write_null(budget, prog, span, buf, wctx)?,
+        SlotVal::Ref(v) => write_val(wctx, v, budget, prog, span, buf)?,
+        SlotVal::Int(n) => write_i64(n, budget, prog, span, buf, wctx)?,
+        SlotVal::Empty => write_null(budget, prog, span, buf, wctx)?,
       }
     }
     ExecOp::WriteLocalAddInt { slot, imm, fallback_prog, ctx, span } => {

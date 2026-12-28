@@ -72,26 +72,23 @@ impl Drop for Html {
     }
   }
 }
-impl From<&'static str> for Html {
-  fn from(s: &'static str) -> Self {
-    Html::Text(Cow::Borrowed(s))
-  }
+macro_rules! impl_from_html {
+  ($( $ty:ty => |$v:ident| $body:expr ),* $(,)?) => {
+    $(
+      impl From<$ty> for Html {
+        fn from($v: $ty) -> Self {
+          $body
+        }
+      }
+    )*
+  };
 }
-impl From<String> for Html {
-  fn from(s: String) -> Self {
-    Html::Text(Cow::Owned(s))
-  }
-}
-impl From<Cow<'static, str>> for Html {
-  fn from(s: Cow<'static, str>) -> Self {
-    Html::Text(s)
-  }
-}
-impl From<Option<Html>> for Html {
-  fn from(o: Option<Html>) -> Self {
-    o.unwrap_or(Html::Empty)
-  }
-}
+impl_from_html!(
+  &'static str => |s| Html::Text(Cow::Borrowed(s)),
+  String => |s| Html::Text(Cow::Owned(s)),
+  Cow<'static, str> => |s| Html::Text(s),
+  Option<Html> => |o| o.unwrap_or(Html::Empty),
+);
 impl<T: Into<Html>> From<Vec<T>> for Html {
   fn from(v: Vec<T>) -> Self {
     fragment(v)
@@ -140,24 +137,22 @@ pub fn style(css: impl Into<Cow<'static, str>>) -> Html {
   let css = css.into();
   h("style").child(Html::Raw(if let Cow::Owned(s) = escape_style(&css) { Cow::Owned(s) } else { css }))
 }
-pub fn suspense(fb: impl Into<Html>, c: impl Future<Output = Html> + Send + 'static) -> Html {
-  try_suspense(fb, async move { Ok::<Html, SsrError>(c.await) })
+macro_rules! boundary_helpers {
+  ($plain:ident, $try_fn:ident, $with_fb:ident, $( $pre:ident : $pre_ty:ty, )? |$efb:ident, $fut:ident| $build:expr) => {
+    pub fn $plain($($pre: $pre_ty,)? c: impl Future<Output = Html> + Send + 'static) -> Html {
+      $try_fn($($pre,)? async move { Ok::<Html, SsrError>(c.await) })
+    }
+    pub fn $try_fn<E: Into<SsrError>>($($pre: $pre_ty,)? c: impl Future<Output = Result<Html, E>> + Send + 'static) -> Html {
+      $with_fb($($pre,)? None, c)
+    }
+    pub fn $with_fb<E: Into<SsrError>>($($pre: $pre_ty,)? $efb: Option<Html>, c: impl Future<Output = Result<Html, E>> + Send + 'static) -> Html {
+      let $fut = Box::pin(async move { c.await.map_err(Into::into) });
+      $build
+    }
+  };
 }
-pub fn try_suspense<E: Into<SsrError>>(fb: impl Into<Html>, c: impl Future<Output = Result<Html, E>> + Send + 'static) -> Html {
-  try_suspense_with_fallback(fb, None, c)
-}
-pub fn try_suspense_with_fallback<E: Into<SsrError>>(loading: impl Into<Html>, error_fallback: Option<Html>, c: impl Future<Output = Result<Html, E>> + Send + 'static) -> Html {
-  Html::Suspense(Box::new(loading.into()), error_fallback.map(Box::new), Box::pin(async move { c.await.map_err(Into::into) }))
-}
-pub fn blocking(c: impl Future<Output = Html> + Send + 'static) -> Html {
-  try_blocking(async move { Ok::<Html, SsrError>(c.await) })
-}
-pub fn try_blocking<E: Into<SsrError>>(c: impl Future<Output = Result<Html, E>> + Send + 'static) -> Html {
-  try_blocking_with_fallback(None, c)
-}
-pub fn try_blocking_with_fallback<E: Into<SsrError>>(error_fallback: Option<Html>, c: impl Future<Output = Result<Html, E>> + Send + 'static) -> Html {
-  Html::Blocking(error_fallback.map(Box::new), Box::pin(async move { c.await.map_err(Into::into) }))
-}
+boundary_helpers!(suspense, try_suspense, try_suspense_with_fallback, loading: impl Into<Html>, |efb, fut| Html::Suspense(Box::new(loading.into()), efb.map(Box::new), fut));
+boundary_helpers!(blocking, try_blocking, try_blocking_with_fallback, |efb, fut| Html::Blocking(efb.map(Box::new), fut));
 pub fn postpone(key: impl Into<Cow<'static, str>>, loading: impl Into<Html>) -> Html {
   postpone_with_fallback(key, loading, None)
 }

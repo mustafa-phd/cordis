@@ -140,46 +140,29 @@ impl fmt::Display for TemplateValue {
     }
   }
 }
-impl From<bool> for TemplateValue {
-  fn from(v: bool) -> Self {
-    Self::Bool(v)
-  }
+macro_rules! impl_from_tv {
+  ($( $ty:ty => $var:ident $( ($conv:expr) )? ),* $(,)?) => {
+    $(
+      impl From<$ty> for TemplateValue {
+        fn from(v: $ty) -> Self {
+          impl_from_tv!(@wrap $var, v $(, $conv)?)
+        }
+      }
+    )*
+  };
+  (@wrap $var:ident, $v:ident) => { Self::$var($v) };
+  (@wrap $var:ident, $v:ident, $conv:expr) => { Self::$var(($conv)($v)) };
 }
-impl From<i64> for TemplateValue {
-  fn from(v: i64) -> Self {
-    Self::Int(v)
-  }
-}
-impl From<i32> for TemplateValue {
-  fn from(v: i32) -> Self {
-    Self::Int(i64::from(v))
-  }
-}
-impl From<f64> for TemplateValue {
-  fn from(v: f64) -> Self {
-    Self::Float(v)
-  }
-}
-impl From<String> for TemplateValue {
-  fn from(v: String) -> Self {
-    Self::String(v)
-  }
-}
-impl From<&str> for TemplateValue {
-  fn from(v: &str) -> Self {
-    Self::String(v.to_owned())
-  }
-}
-impl From<Vec<TemplateValue>> for TemplateValue {
-  fn from(v: Vec<TemplateValue>) -> Self {
-    Self::List(v)
-  }
-}
-impl From<BTreeMap<String, TemplateValue>> for TemplateValue {
-  fn from(v: BTreeMap<String, TemplateValue>) -> Self {
-    Self::Map(v)
-  }
-}
+impl_from_tv!(
+  bool => Bool,
+  i64 => Int,
+  i32 => Int(i64::from),
+  f64 => Float,
+  String => String,
+  &str => String(str::to_owned),
+  Vec<TemplateValue> => List,
+  BTreeMap<String, TemplateValue> => Map,
+);
 struct JsonVal<'a>(&'a TemplateValue, usize);
 impl Serialize for JsonVal<'_> {
   fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {

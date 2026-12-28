@@ -184,7 +184,7 @@ mod server_helpers {
     observed
   }
   pub fn extract_csp_nonce(csp: &str) -> String {
-    let n = csp.strip_prefix("script-src 'nonce-").and_then(|s| s.strip_suffix("' 'strict-dynamic'")).expect("valid CSP nonce header");
+    let n = csp.strip_prefix("script-src 'nonce-").and_then(|s| s.strip_suffix("' 'strict-dynamic'; object-src 'none'; base-uri 'none'")).expect("valid CSP nonce header");
     assert_eq!(n.len(), 22, "expected 128-bit base64url nonce: {n}");
     n.to_owned()
   }
