@@ -1946,7 +1946,8 @@ async fn group_move_provider_across_groups_waits_for_async_consumer_teardown() {
 #[tokio::test]
 async fn group_duplicate_provider_against_active_or_restarting_owner_fails_immediately() {
   use cordis_cli::{Group, build_spec_spawner};
-  let (ctx, map) = (Context::new(), ComponentMap::new());
+  let (root, map) = (cordis_core::RootHandle::new(), ComponentMap::new());
+  let ctx = root.context().clone();
   let (restart_entered, restart_release, runs) = (Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0)));
   map.register(
     "dup-provider",
@@ -1983,7 +1984,7 @@ async fn group_duplicate_provider_against_active_or_restarting_owner_fails_immed
   let restart_decl = |id: &str| cfg_val!({ "id": ConfigValue::String(id.into()), "name": "restarting-provider" });
   group.reconcile(vec![restart_decl("r1")]).unwrap();
   group.settle().await.unwrap();
-  let owner = ctx.service_provider("demo:restarting").expect("restarting provider registered");
+  let owner = root.service_provider("demo:restarting").expect("restarting provider registered");
   let _ = owner.restart();
   tokio::time::timeout(Duration::from_secs(5), restart_entered.notified()).await.expect("restarting apply entered");
   assert!(!owner.is_disposed());

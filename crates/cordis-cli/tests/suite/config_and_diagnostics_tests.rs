@@ -629,7 +629,7 @@ async fn supports_isolate_realms_and_fs_intercept_parsing() {
   let inc = Include::start(ctx.clone(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, comps).await.unwrap();
   inc.settle().await.unwrap();
   let rec = realms.lock().unwrap().clone();
-  assert!(rec.len() == 3 && rec[0] != ctx.root().realm_id("svc") && rec[1] == rec[2] && rec[0] != rec[1]);
+  assert!(rec.len() == 3 && rec[0] != ctx.realm_id("svc") && rec[1] == rec[2] && rec[0] != rec[1]);
   assert!(parse_fs_intercept(&cfg_val!("file:///tmp/sub")).unwrap().base_url().is_some());
   inc.dispose().await.unwrap();
 }

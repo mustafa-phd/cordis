@@ -1,5 +1,5 @@
 use crate::{
-  context::Context,
+  context::{Context, RootHandle},
   fiber::{Disposable, EffectEntry, EffectOutput, Fiber},
   utils::{
     AbortSignal, AbortSubscription, AggregateError, AnyArc, CachePadded, CoreError, DirtyKeys, EffectLabel, FastBuildHasher, FastMap, FastSet, IdPath, PollStep, SingleOrMap, await_poll_step,
@@ -2571,7 +2571,7 @@ impl EventBus {
     if self.live_hooks.load(Ordering::Acquire) == 0 {
       return 0;
     }
-    let (pred, mut removed, mut had_wild) = (|h: &HookEntry| !only_matching || h.matches(scope), Vec::new(), false);
+    let (pred, mut removed, mut had_wild) = (|h: &HookEntry| !only_matching || h.scope == *scope, Vec::new(), false);
     let rm_shard = |sh: &EventShard, key: Option<&str>, out: &mut Vec<Arc<HookEntry>>| {
       out.extend(sh.remove_matching(key, pred));
     };
@@ -2968,19 +2968,81 @@ impl EventBus {
 macro_rules! impl_ctx_inspect {
   (scoped_opt: $(($all:ident, $scoped:ident, ($($arg:ident: $ty:ty),*) -> $ret:ty, |$s:ident, $sc:ident| $body:expr)),+ $(,)?) => {
     $(
-      pub fn $all(&self, $($arg: $ty),*) -> $ret { let ($s, $sc) = (self, None); $body }
-      pub fn $scoped(&self, $($arg: $ty),*) -> $ret { let ($s, $sc) = (self, Some(&self.inner.scope)); $body }
+      pub fn $all(&self, $($arg: $ty),*) -> $ret { let ($s, $sc) = (self, Some(&self.inner.scope)); $body }
+      pub fn $scoped(&self, $($arg: $ty),*) -> $ret { self.$all($($arg),*) }
     )+
   };
   (scoped_flag: $(($all:ident, $scoped:ident, ($($arg:ident: $ty:ty),*) -> $ret:ty, |$s:ident, $in_sc:ident| $body:expr)),+ $(,)?) => {
     $(
-      pub fn $all(&self, $($arg: $ty),*) -> $ret { let ($s, $in_sc) = (self, false); $body }
-      pub fn $scoped(&self, $($arg: $ty),*) -> $ret { let ($s, $in_sc) = (self, true); $body }
+      pub fn $all(&self, $($arg: $ty),*) -> $ret { let ($s, $in_sc) = (self, true); $body }
+      pub fn $scoped(&self, $($arg: $ty),*) -> $ret { self.$all($($arg),*) }
     )+
   };
   (of_name: $(($m:ident => $target:ident -> $ret:ty)),+ $(,)?) => {
     $(pub fn $m<E: EventKey>(&self) -> $ret { self.$target(E::NAME) })+
   };
+}
+impl RootHandle {
+  pub fn has_hooks(&self, name: &str) -> bool {
+    self.ctx.inner.root.events.has_any_for_hashed(hash_str_const(name), name, None, false)
+  }
+  pub fn listener_count(&self, name: &str) -> usize {
+    self.ctx.inner.root.events.count_hashed(hash_str_const(name), name, None)
+  }
+  pub fn event_names(&self) -> Vec<String> {
+    self.ctx.inner.root.events.event_names(None)
+  }
+  pub fn listeners(&self, name: &str) -> Vec<ListenerInfo> {
+    self.ctx.inner.root.events.listeners(name, &self.ctx.inner.scope, false)
+  }
+  pub fn all_listeners(&self) -> Vec<ListenerInfo> {
+    self.ctx.inner.root.events.all_live_listeners(None, &self.ctx.inner.scope, false, true)
+  }
+  pub fn remove_all_listeners(&self, name: Option<&str>) -> usize {
+    self.ctx.inner.root.events.remove_all_listeners(name, &self.ctx.inner.scope, false)
+  }
+  impl_ctx_inspect!(of_name:
+    (has_hooks_of => has_hooks -> bool),
+    (listener_count_of => listener_count -> usize),
+    (listeners_of => listeners -> Vec<ListenerInfo>),
+  );
+  pub fn remove_all_listeners_of<E: EventKey>(&self) -> usize {
+    self.remove_all_listeners(Some(E::NAME))
+  }
+  pub fn set_max_listeners_hook<F: Fn(&MaxListenersWarning) + Send + Sync + 'static>(&self, hook: F) {
+    self.ctx.inner.root.events.max_listeners_hook.store(Some(Arc::new(Box::new(hook))));
+  }
+  pub fn clear_max_listeners_hook(&self) {
+    self.ctx.inner.root.events.max_listeners_hook.store(None);
+  }
+  pub fn set_event_trace_limit(&self, limit: usize) {
+    let mut st = lock(&self.ctx.inner.root.events.trace_state);
+    st.max_dispatches = limit;
+    st.trim_to(limit);
+  }
+  pub fn clear_event_trace(&self) {
+    let mut st = lock(&self.ctx.inner.root.events.trace_state);
+    if st.sessions == 0 {
+      st.reset_buf();
+    } else {
+      st.manual_start_seq = st.next_seq();
+    }
+  }
+  pub fn set_max_listeners(&self, max: usize) {
+    let b = &self.ctx.inner.root.events;
+    if b.max_listeners.swap(max, Ordering::Relaxed) != max {
+      b.max_listeners_gen.fetch_add(1, Ordering::Relaxed);
+    }
+  }
+  pub fn set_event_tracing(&self, enabled: bool) {
+    self.ctx.inner.root.events.set_tracing(enabled);
+  }
+  pub fn set_event_listener_observer<O: EventListenerObserver>(&self, observer: O) {
+    self.ctx.inner.root.events.set_listener_observer(Some(Arc::new(Box::new(observer))));
+  }
+  pub fn clear_event_listener_observer(&self) {
+    self.ctx.inner.root.events.set_listener_observer(None);
+  }
 }
 impl Context {
   impl_ctx_inspect!(scoped_opt:
@@ -3066,33 +3128,11 @@ impl Context {
   pub async fn emit_async_traced<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>) -> DispatchReport {
     self.emit_async_parallel_traced::<E>(payload, 1).await
   }
-  pub fn set_max_listeners_hook<F: Fn(&MaxListenersWarning) + Send + Sync + 'static>(&self, hook: F) {
-    self.inner.root.events.max_listeners_hook.store(Some(Arc::new(Box::new(hook))));
-  }
   pub fn emitter(&self) -> EventEmitter {
     EventEmitter { ctx: self.clone() }
   }
   pub fn event_trace_limit(&self) -> usize {
     lock(&self.inner.root.events.trace_state).max_dispatches
-  }
-  pub fn set_event_trace_limit(&self, limit: usize) {
-    let mut st = lock(&self.inner.root.events.trace_state);
-    st.max_dispatches = limit;
-    st.trim_to(limit);
-  }
-  pub fn clear_event_trace(&self) {
-    let mut st = lock(&self.inner.root.events.trace_state);
-    if st.sessions == 0 {
-      st.reset_buf();
-    } else {
-      st.manual_start_seq = st.next_seq();
-    }
-  }
-  pub fn set_max_listeners(&self, max: usize) {
-    let b = &self.inner.root.events;
-    if b.max_listeners.swap(max, Ordering::Relaxed) != max {
-      b.max_listeners_gen.fetch_add(1, Ordering::Relaxed);
-    }
   }
   pub fn emit_with<E: EventKey<Mode = SyncMode>>(&self, make_payload: impl FnOnce() -> E::Payload) -> Result<(), AggregateError> {
     if self.has_lazy::<E>(true) { self.emit::<E>(&make_payload()) } else { Ok(()) }
@@ -3204,15 +3244,6 @@ impl Context {
   pub fn listener_priority(&self, name: &str, handle: &Disposable) -> Option<i32> {
     self.inner.root.events.listener_priority(name, handle)
   }
-  pub fn set_event_tracing(&self, enabled: bool) {
-    self.inner.root.events.set_tracing(enabled);
-  }
-  pub fn set_event_listener_observer<O: EventListenerObserver>(&self, observer: O) {
-    self.inner.root.events.set_listener_observer(Some(Arc::new(Box::new(observer))));
-  }
-  pub fn clear_event_listener_observer(&self) {
-    self.inner.root.events.set_listener_observer(None);
-  }
   pub fn trace_events(&self) -> EventTraceSession {
     self.inner.root.events.start_trace_session(self.inner.scope.clone())
   }
@@ -3230,9 +3261,6 @@ impl Context {
   }
   pub fn has_event_listener_observer(&self) -> bool {
     self.inner.root.events.observer_active.load(Ordering::Acquire)
-  }
-  pub fn clear_max_listeners_hook(&self) {
-    self.inner.root.events.max_listeners_hook.store(None);
   }
   fn has_lazy<E: EventKey>(&self, sync_only: bool) -> bool {
     let (bus, nh) = (&self.inner.root.events, const { hash_str_const(E::NAME) });

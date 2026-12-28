@@ -349,7 +349,7 @@ fn schedule_anon_timer(
     return encode_rpc_bounded(&ScheduleTimerResponse { timer_id: existing_id }, max_bytes);
   }
   check_timer_quota(&g, caller)?;
-  let (id, root, owner_ctx) = (next_id.fetch_add(1, Ordering::Relaxed), root_ctx.root(), caller.ctx().unwrap_or(root_ctx));
+  let (id, root, owner_ctx) = (next_id.fetch_add(1, Ordering::Relaxed), root_ctx.clone(), caller.ctx().unwrap_or(root_ctx));
   let (encoded, trigger_hops) = (encode_rpc_bounded(&ScheduleTimerResponse { timer_id: id }, max_bytes)?, Arc::new(AtomicU8::new(0)));
   let (handle, timeout_phase) = build(id, root, owner_ctx, Arc::clone(&trigger_hops));
   commit_timer_handle(
@@ -473,7 +473,7 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
         {
           p.store(PHASE_SUPPRESSED, Ordering::Release);
         }
-        let (root, owner_ctx, ev, data, name) = (root_ctx.root(), caller.ctx().unwrap_or(&root_ctx), req.event_name, Arc::<[u8]>::from(req.payload), req.name);
+        let (root, owner_ctx, ev, data, name) = (root_ctx.clone(), caller.ctx().unwrap_or(&root_ctx), req.event_name, Arc::<[u8]>::from(req.payload), req.name);
         let (trigger_hops, event_name) = (Arc::new(AtomicU8::new(0)), ev.clone());
         let (wire_kind, handle, timeout_phase, oneshot_gate) = match validated_kind {
           ValidatedKind::Timeout(delay) => {

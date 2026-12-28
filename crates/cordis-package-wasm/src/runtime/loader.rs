@@ -943,7 +943,7 @@ impl WasmPluginLoader {
         });
         let (handle_slot, resources) = (WasmPluginHandleSlot::new(), PluginResourceRegistry::new(&ctx, spec.limits.max_subscriptions, spec.limits.max_provided_services));
         let delivery_stack = current_active_plugin_stack();
-        let (event_delivery, root_ctx) = (LazyEventDelivery::new(spec.limits.event_queue_capacity.max(1), ctx.clone(), spec.observer.clone(), handle_slot.clone(), delivery_stack), ctx.root());
+        let (event_delivery, root_ctx) = (LazyEventDelivery::new(spec.limits.event_queue_capacity.max(1), ctx.clone(), spec.observer.clone(), handle_slot.clone(), delivery_stack), ctx.clone());
         let factory = InstanceFactory {
           spec: Arc::clone(&spec),
           ctx: ctx.clone(),

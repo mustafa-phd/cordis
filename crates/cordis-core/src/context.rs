@@ -1,7 +1,7 @@
 use crate::{
   component::ComponentRegistryInner,
   events::{EventBus, Scope},
-  fiber::{Disposable, EffectOutput, Fiber, FiberInner, RuntimeTracker},
+  fiber::{Disposable, EffectOutput, Fiber, RuntimeTracker},
   reflect::{InterceptLink, NEXT_ISOLATE_VER, RealmId},
   service::{Service, ServiceRegistryInner},
   utils::{AnyArc, CachePadded, CoreError, SmallArcMap},
@@ -11,25 +11,28 @@ use std::{
   any::Any,
   borrow::Cow,
   fmt,
+  ops::Deref,
   sync::{
-    Arc, OnceLock, Weak,
+    Arc,
     atomic::{AtomicU64, Ordering},
   },
 };
 
+static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
+
 pub(super) struct RootState {
+  pub(super) runtime_id: u64,
   pub(super) runtime: Arc<RuntimeTracker>,
   pub(super) services: Arc<ServiceRegistryInner>,
   pub(super) components: Arc<ComponentRegistryInner>,
   pub(super) events: Arc<EventBus>,
   adm_svc_epoch: CachePadded<AtomicU64>,
   adm_struct_epoch: CachePadded<AtomicU64>,
-  root_fiber: OnceLock<Weak<FiberInner>>,
 }
 impl Default for RootState {
   fn default() -> Self {
-    let (runtime, services, components, events) = (Arc::default(), Arc::default(), Arc::default(), Arc::default());
-    Self { runtime, services, components, events, adm_svc_epoch: CachePadded(AtomicU64::new(0)), adm_struct_epoch: CachePadded(AtomicU64::new(0)), root_fiber: OnceLock::new() }
+    let (runtime_id, runtime, services, components, events) = (NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed), Arc::default(), Arc::default(), Arc::default(), Arc::default());
+    Self { runtime_id, runtime, services, components, events, adm_svc_epoch: CachePadded(AtomicU64::new(0)), adm_struct_epoch: CachePadded(AtomicU64::new(0)) }
   }
 }
 impl RootState {
@@ -48,7 +51,6 @@ impl RootState {
 #[derive(Clone)]
 pub(super) struct ContextInner {
   pub(super) root: Arc<RootState>,
-  root_fiber: Option<Fiber>,
   pub(super) fiber: Fiber,
   pub(super) is_root: bool,
   pub(super) generation: u64,
@@ -71,6 +73,35 @@ impl ContextInner {
 }
 
 #[derive(Clone)]
+pub struct RootHandle {
+  pub(super) ctx: Context,
+}
+impl_default_new!(RootHandle);
+impl_debug! { RootHandle: |s, f| f.debug_struct("RootHandle").field("fiber_id", &s.ctx.inner.fiber.id()).finish(); }
+impl Deref for RootHandle {
+  type Target = Context;
+  #[inline(always)]
+  fn deref(&self) -> &Self::Target {
+    &self.ctx
+  }
+}
+impl RootHandle {
+  pub fn new() -> Self {
+    let root = Arc::new(RootState::default());
+    let rf = Fiber::new_root(Arc::clone(&root));
+    Self { ctx: Context::root_with_fiber(root, rf) }
+  }
+  #[inline(always)]
+  pub fn context(&self) -> &Context {
+    &self.ctx
+  }
+  #[inline(always)]
+  pub fn into_context(self) -> Context {
+    self.ctx
+  }
+}
+
+#[derive(Clone)]
 pub struct Context {
   pub(super) inner: Arc<ContextInner>,
 }
@@ -79,16 +110,12 @@ impl_debug! { Context: |s, f| f.debug_struct("Context").field("fiber_id", &s.inn
 
 impl Context {
   pub fn new() -> Self {
-    let root = Arc::new(RootState::default());
-    let rf = Fiber::new_root(Arc::clone(&root));
-    _ = root.root_fiber.set(Arc::downgrade(&rf.inner));
-    Self::root_with_fiber(root, rf)
+    RootHandle::new().into_context()
   }
   pub(super) fn root_with_fiber(root: Arc<RootState>, fiber: Fiber) -> Self {
     let is_root = fiber.is_root();
-    let root_fiber = (!is_root).then(|| root.root_fiber.get().and_then(Weak::upgrade).map_or_else(|| fiber.clone(), |inner| Fiber { inner }));
     let (generation, scope, isolate_id, isolate_named, intercepts, meta) = (1, Scope::default(), 0, SmallArcMap::Empty, SmallArcMap::Empty, SmallArcMap::Empty);
-    Self { inner: Arc::new(ContextInner { root, root_fiber, fiber, is_root, generation, scope, isolate_id, isolate_named, intercepts, meta }) }
+    Self { inner: Arc::new(ContextInner { root, fiber, is_root, generation, scope, isolate_id, isolate_named, intercepts, meta }) }
   }
   #[inline]
   pub(super) fn map_inner(&self, f: impl FnOnce(&mut ContextInner)) -> Self {
@@ -103,7 +130,6 @@ impl Context {
   #[inline]
   pub(super) fn set_child_fiber(&self, fiber: Fiber, generation: u64) -> Self {
     self.map_inner(|i| {
-      i.root_fiber.get_or_insert_with(|| i.fiber.clone());
       i.fiber = fiber;
       i.generation = generation;
       i.is_root = false;
@@ -113,13 +139,13 @@ impl Context {
   pub(super) fn realm_and_version(&self, name: &str) -> (RealmId, u64) {
     self.inner.isolate_named.get(name).copied().unwrap_or((RealmId::SHARED, 0))
   }
-  pub fn root(&self) -> Context {
-    let fiber = self.inner.root.root_fiber.get().and_then(Weak::upgrade).map(|inner| Fiber { inner }).or_else(|| self.inner.root_fiber.clone()).unwrap_or_else(|| self.inner.fiber.clone());
-    Self::root_with_fiber(Arc::clone(&self.inner.root), fiber)
-  }
   #[inline(always)]
   pub fn realm_id(&self, name: &str) -> RealmId {
     self.realm_and_version(name).0
+  }
+  #[inline(always)]
+  pub fn runtime_id(&self) -> u64 {
+    self.inner.root.runtime_id
   }
   #[inline(always)]
   pub fn fiber(&self) -> &Fiber {
