@@ -57,12 +57,14 @@ fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
       m.name = resolve_name();
     }
     crate::message::assign_arc(&mut m.span_name, span_meta.map(|sm| &sm.name));
+    crate::message::assign_arc(&mut m.bindings.span_names, span_meta.map(|sm| &sm.names));
     fill(&mut m.bindings, span_fields);
     return pooled;
   }
   let _ = pooled;
   let mut bindings = Bindings::default();
   fill(&mut bindings, span_fields);
+  bindings.span_names = span_meta.map(|sm| Arc::clone(&sm.names));
   Arc::new(Message { sn, ts, name: resolve_name(), kind, level, args, bindings, trace_id, span_id, trace_flags, span_name: span_meta.map(|sm| Arc::clone(&sm.name)) })
 }
 fn recycle_message(#[allow(unused_mut)] mut msg: Arc<Message>) {
@@ -118,6 +120,13 @@ fn classify_levels(cfg: &ExporterConfig, env_filter: Option<&LogLevelFilter>) ->
 }
 type Entry = (u64, Arc<dyn Exporter>, ExporterConfig, LevelRule, Arc<ExporterStatus>);
 type RegistryMeta = (u64, Option<u64>);
+const SPAN_LEVELS: [(LoggerLevel, LoggerType); 5] = [
+  (LoggerLevel::Error, LoggerType::Error),
+  (LoggerLevel::Warn, LoggerType::Warn),
+  (LoggerLevel::Info, LoggerType::Info),
+  (LoggerLevel::Debug, LoggerType::Debug),
+  (LoggerLevel::Trace, LoggerType::Trace),
+];
 const CACHE_EPOCH_MASK: u64 = (1u64 << 47) - 1;
 const GATE_HAS_TARGETS: u64 = 1 << 8;
 const GATE_SINGLE_STATIC: u64 = 1 << 9;
@@ -131,9 +140,6 @@ const fn max_non_off(a: u8, b: u8) -> u8 {
   } else {
     b
   }
-}
-fn pack_level_cache(epoch: u64, ov: Option<u8>, max_p1: u8) -> u64 {
-  ((epoch & CACHE_EPOCH_MASK) << 17) | (ov.map_or(0, |v| 0x100 | u64::from(v)) << 8) | u64::from(max_p1)
 }
 thread_local! {
   static IN_ERROR_LOG: Cell<bool> = const { Cell::new(false) };
@@ -379,14 +385,7 @@ impl LoggerService {
   }
   #[inline]
   pub fn span_event_level(&self) -> LoggerLevel {
-    match self.inner.span_event_level.load(Ordering::Acquire) {
-      0 => LoggerLevel::Error,
-      1 => LoggerLevel::Warn,
-      2 => LoggerLevel::Info,
-      3 => LoggerLevel::Debug,
-      4 => LoggerLevel::Trace,
-      _ => LoggerLevel::Off,
-    }
+    SPAN_LEVELS.get(usize::from(self.inner.span_event_level.load(Ordering::Acquire))).map_or(LoggerLevel::Off, |&(l, _)| l)
   }
   pub fn register_exporter(&self, exp: Arc<dyn Exporter>) -> u64 {
     let cfg = exp.config();
@@ -504,8 +503,8 @@ impl LoggerService {
     });
   }
   fn make_logger(&self, name: String, level: Option<u8>) -> Logger {
-    let target = Arc::new(TargetCache(Arc::from(name.as_str()), AtomicU64::new(0)));
-    Logger { name, level, bindings: Arc::clone(&self.inner.empty_bindings), flat_bindings: None, target, service: self.clone() }
+    let shared_name = Arc::from(name.as_str());
+    Logger { name, level, bindings: Arc::clone(&self.inner.empty_bindings), flat_bindings: None, shared_name, service: self.clone() }
   }
   fn dispatch_checked<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
     &self, meta: (LoggerType, u8, bool, u64), name: &str, shared_name: &Arc<str>, ov: Option<u8>, args: Vec<LogValue>, fill_bindings: F,
@@ -595,14 +594,13 @@ pub fn logger_component_with_buffer_capacity(capacity: usize) -> Component {
   .with_name(LoggerService::NAME)
   .with_provide([LoggerService::NAME])
 }
-struct TargetCache(Arc<str>, AtomicU64);
 #[derive(Clone)]
 pub struct Logger {
   pub name: String,
   pub level: Option<u8>,
   bindings: Arc<BTreeMap<String, LogValue>>,
   flat_bindings: Option<Arc<FlatBindings>>,
-  target: Arc<TargetCache>,
+  shared_name: Arc<str>,
   service: LoggerService,
 }
 macro_rules! impl_level_methods {
@@ -656,14 +654,8 @@ impl Logger {
   }
 
   pub(crate) fn emit_span_event(&self, ctx: SpanContext, meta: Option<&SpanMeta>, event: &'static str, timing: Option<(u64, u64)>) {
-    let Some((kind, level)) = (match self.service.span_event_level() {
-      LoggerLevel::Error => Some((LoggerType::Error, 0)),
-      LoggerLevel::Warn => Some((LoggerType::Warn, 1)),
-      LoggerLevel::Info => Some((LoggerType::Info, 2)),
-      LoggerLevel::Debug => Some((LoggerType::Debug, 3)),
-      LoggerLevel::Trace => Some((LoggerType::Trace, 4)),
-      LoggerLevel::Off => None,
-    }) else {
+    let level = self.service.inner.span_event_level.load(Ordering::Acquire);
+    let Some(&(_, kind)) = SPAN_LEVELS.get(usize::from(level)) else {
       return;
     };
     if !self.service.maybe_enabled(level, self.level) {
@@ -672,11 +664,11 @@ impl Logger {
     if let Some(known_epoch) = self.check_enabled_with_gate(self.service.inner.gate.0.1.load(Ordering::Relaxed), level) {
       let args = vec![LogValue::String(event.to_owned())];
       if let Some((busy_ns, idle_ns)) = timing {
-        self.service.dispatch_with_span((kind, level, false, known_epoch), (&self.name, &self.target.0, self.level), args, Some((ctx, meta)), |b, span| {
+        self.service.dispatch_with_span((kind, level, false, known_epoch), (&self.name, &self.shared_name, self.level), args, Some((ctx, meta)), |b, span| {
           b.fill_flat_overlay(span, self.flat_bindings.as_ref(), [("time.busy", LogValue::Uint(busy_ns)), ("time.idle", LogValue::Uint(idle_ns))])
         });
       } else {
-        self.service.dispatch_with_span((kind, level, false, known_epoch), (&self.name, &self.target.0, self.level), args, Some((ctx, meta)), |b, span| {
+        self.service.dispatch_with_span((kind, level, false, known_epoch), (&self.name, &self.shared_name, self.level), args, Some((ctx, meta)), |b, span| {
           b.set_or_clear_flat_parents(span, self.flat_bindings.as_ref())
         });
       }
@@ -698,25 +690,15 @@ impl Logger {
       let flat_bindings = (!entries.is_empty()).then(|| Arc::new(FlatBindings::new(entries)));
       (bindings, flat_bindings)
     };
-    Self { name: self.name.clone(), level: self.level, bindings, flat_bindings, target: Arc::clone(&self.target), service: self.service.clone() }
+    Self { name: self.name.clone(), level: self.level, bindings, flat_bindings, shared_name: Arc::clone(&self.shared_name), service: self.service.clone() }
   }
   fn check_enabled_with_gate(&self, gate: u64, level: u8) -> Option<u64> {
     let epoch = gate >> 16;
     if (gate & GATE_HAS_TARGETS) == 0 {
       return Some(if (gate & GATE_SINGLE_STATIC) != 0 && level < (gate as u8) { epoch } else { 0 });
     }
-    if self.name.as_bytes() == self.target.0.as_bytes() {
-      let cached = self.target.1.load(Ordering::Relaxed);
-      if (cached & !0xFF) == pack_level_cache(epoch, self.level, 0) {
-        return (level < (cached as u8)).then_some(epoch);
-      }
-    }
     let snap = self.service.inner.snapshot.0.load();
-    let max_p1 = snap.effective_max_p1(&self.name, self.level);
-    if self.name.as_bytes() == self.target.0.as_bytes() {
-      self.target.1.store(pack_level_cache(snap.epoch, self.level, max_p1), Ordering::Relaxed);
-    }
-    (level < max_p1).then_some(snap.epoch)
+    (level < snap.effective_max_p1(&self.name, self.level)).then_some(snap.epoch)
   }
   #[inline(always)]
   pub fn log(&self, kind: LoggerType, level: u8, args: Vec<LogValue>) {
@@ -733,7 +715,7 @@ impl Logger {
   #[inline(never)]
   fn dispatch_enabled<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(&self, kind: LoggerType, level: u8, args: Vec<LogValue>, fill: F) {
     if let Some(known_epoch) = self.check_enabled_with_gate(self.service.inner.gate.0.1.load(Ordering::Relaxed), level) {
-      self.service.dispatch_checked((kind, level, false, known_epoch), &self.name, &self.target.0, self.level, args, fill);
+      self.service.dispatch_checked((kind, level, false, known_epoch), &self.name, &self.shared_name, self.level, args, fill);
     }
   }
   impl_level_methods!((error, error_fields, Error, 0), (warn, warn_fields, Warn, 1), (info, info_fields, Info, 2), (debug, debug_fields, Debug, 3), (trace, trace_fields, Trace, 4));

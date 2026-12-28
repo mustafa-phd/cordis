@@ -6,7 +6,7 @@ use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError};
 use serde::{Deserialize, Serialize};
 
 use crate::level::LoggerType;
-use crate::trace::{MAX_SPAN_CHAIN_DEPTH, SpanContext, SpanFieldsArc};
+use crate::trace::{MAX_SPAN_CHAIN_DEPTH, MAX_SPAN_NAME_BYTES, SpanContext, SpanFieldsArc};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LogValue {
@@ -265,10 +265,11 @@ pub struct Bindings {
   span: Option<SpanFieldsArc>,
   parent: Option<Arc<FlatBindings>>,
   overlay: Vec<(String, LogValue)>,
+  pub(crate) span_names: Option<Arc<[Arc<str>]>>,
 }
 impl Bindings {
   fn from_flat(flat: Vec<(String, LogValue)>) -> Self {
-    if flat.is_empty() { Self::default() } else { Self { span: None, parent: Some(Arc::new(FlatBindings::new(flat))), overlay: Vec::new() } }
+    if flat.is_empty() { Self::default() } else { Self { span: None, parent: Some(Arc::new(FlatBindings::new(flat))), overlay: Vec::new(), span_names: None } }
   }
   pub fn from_parent(parent: Arc<BTreeMap<String, LogValue>>) -> Self {
     Self::from_flat(parent.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
@@ -281,7 +282,12 @@ impl Bindings {
   pub(crate) fn clear_keep_capacity(&mut self) {
     self.span.take_if(|f| f.exceeds_pool_limits());
     self.parent.take_if(|f| f.entries.len() > MAX_TLS_POOL_BINDING_ENTRIES || f.approx_bytes > MAX_TLS_POOL_BINDING_BYTES);
-    if self.overlay.capacity() > MAX_TLS_POOL_BINDING_ENTRIES { self.overlay = Vec::new() } else { self.overlay.clear() }
+    if self.overlay.capacity() > MAX_TLS_POOL_BINDING_ENTRIES {
+      self.overlay = Vec::new()
+    } else {
+      self.overlay.clear()
+    }
+    self.span_names = None;
   }
   pub(crate) fn fill_flat_overlay<K: Into<String>>(&mut self, span: Option<&SpanFieldsArc>, parent: Option<&Arc<FlatBindings>>, extra: impl IntoIterator<Item = (K, LogValue)>) {
     self.overlay.clear();
@@ -406,18 +412,6 @@ impl<'de> Deserialize<'de> for Bindings {
   }
 }
 
-fn ser_arc_str<S: serde::Serializer>(s: &Arc<str>, ser: S) -> Result<S::Ok, S::Error> {
-  ser.serialize_str(s)
-}
-fn de_arc_str<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Arc<str>, D::Error> {
-  String::deserialize(de).map(Arc::from)
-}
-fn ser_opt_arc_str<S: serde::Serializer>(s: &Option<Arc<str>>, ser: S) -> Result<S::Ok, S::Error> {
-  s.as_deref().serialize(ser)
-}
-fn de_opt_arc_str<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Arc<str>>, D::Error> {
-  Option::<String>::deserialize(de).map(|opt| opt.map(Arc::from))
-}
 impl Serialize for Bindings {
   #[inline]
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -427,28 +421,126 @@ impl Serialize for Bindings {
     map.end()
   }
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct Message {
   pub sn: u64,
   pub ts: u64,
-  #[serde(serialize_with = "ser_arc_str", deserialize_with = "de_arc_str")]
   pub name: Arc<str>,
-  #[serde(rename = "type")]
   pub kind: LoggerType,
   pub level: u8,
   pub args: Vec<LogValue>,
-  #[serde(default)]
   pub bindings: Bindings,
-  #[serde(default)]
   pub trace_id: Option<[u8; 16]>,
-  #[serde(default)]
   pub span_id: Option<[u8; 8]>,
-  #[serde(default)]
   pub trace_flags: u8,
-  #[serde(default, serialize_with = "ser_opt_arc_str", deserialize_with = "de_opt_arc_str")]
   pub span_name: Option<Arc<str>>,
 }
+impl PartialEq for Message {
+  fn eq(&self, other: &Self) -> bool {
+    self.sn == other.sn
+      && self.ts == other.ts
+      && self.name == other.name
+      && self.kind == other.kind
+      && self.level == other.level
+      && self.args == other.args
+      && self.bindings == other.bindings
+      && self.trace_id == other.trace_id
+      && self.span_id == other.span_id
+      && self.trace_flags == other.trace_flags
+      && self.span_name == other.span_name
+      && self.bindings.span_names == other.bindings.span_names
+  }
+}
+#[derive(Serialize)]
+struct MessageSer<'a> {
+  sn: u64,
+  ts: u64,
+  name: &'a Arc<str>,
+  #[serde(rename = "type")]
+  kind: LoggerType,
+  level: u8,
+  args: &'a [LogValue],
+  bindings: &'a Bindings,
+  trace_id: Option<[u8; 16]>,
+  span_id: Option<[u8; 8]>,
+  trace_flags: u8,
+  span_name: &'a Option<Arc<str>>,
+  span_names: &'a Option<Arc<[Arc<str>]>>,
+}
+#[derive(Deserialize)]
+struct MessageDe {
+  sn: u64,
+  ts: u64,
+  name: Arc<str>,
+  #[serde(rename = "type")]
+  kind: LoggerType,
+  level: u8,
+  args: Vec<LogValue>,
+  #[serde(default)]
+  bindings: Bindings,
+  #[serde(default)]
+  trace_id: Option<[u8; 16]>,
+  #[serde(default)]
+  span_id: Option<[u8; 8]>,
+  #[serde(default)]
+  trace_flags: u8,
+  #[serde(default)]
+  span_name: Option<Arc<str>>,
+  #[serde(default)]
+  span_names: Option<Arc<[Arc<str>]>>,
+}
+impl Serialize for Message {
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    MessageSer {
+      sn: self.sn,
+      ts: self.ts,
+      name: &self.name,
+      kind: self.kind,
+      level: self.level,
+      args: &self.args,
+      bindings: &self.bindings,
+      trace_id: self.trace_id,
+      span_id: self.span_id,
+      trace_flags: self.trace_flags,
+      span_name: &self.span_name,
+      span_names: &self.bindings.span_names,
+    }
+    .serialize(serializer)
+  }
+}
+impl<'de> Deserialize<'de> for Message {
+  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    use serde::de::Error as _;
+    let mut w = MessageDe::deserialize(deserializer)?;
+    if let Some(names) = w.span_names.as_deref() {
+      if names.len() > MAX_SPAN_CHAIN_DEPTH {
+        return Err(D::Error::custom("span_names exceeds maximum chain depth"));
+      }
+      if names.iter().any(|n| n.len() > MAX_SPAN_NAME_BYTES) {
+        return Err(D::Error::custom("span name exceeds maximum byte length"));
+      }
+    }
+    w.bindings.span_names = w.span_names;
+    Ok(Self {
+      sn: w.sn,
+      ts: w.ts,
+      name: w.name,
+      kind: w.kind,
+      level: w.level,
+      args: w.args,
+      bindings: w.bindings,
+      trace_id: w.trace_id,
+      span_id: w.span_id,
+      trace_flags: w.trace_flags,
+      span_name: w.span_name,
+    })
+  }
+}
 impl Message {
+  #[inline]
+  pub fn span_names(&self) -> &[Arc<str>] {
+    self.bindings.span_names.as_deref().filter(|ns| !ns.is_empty()).unwrap_or(self.span_name.as_slice())
+  }
   #[inline]
   pub(crate) fn valid_span_context(&self) -> Option<SpanContext> {
     let ctx = SpanContext::new(self.trace_id?, self.span_id?, self.trace_flags);
@@ -456,7 +548,13 @@ impl Message {
   }
   pub(crate) fn approx_bytes(&self) -> usize {
     let args_bytes = self.args.iter().fold(self.args.capacity().saturating_sub(self.args.len()).saturating_mul(LOG_VALUE_BASE_BYTES), |a, v| a.saturating_add(approx_log_value_bytes(v, 0)));
-    std::mem::size_of::<Self>().saturating_add(self.name.len()).saturating_add(self.span_name.as_deref().map_or(0, str::len)).saturating_add(args_bytes).saturating_add(self.bindings.approx_bytes())
+    let span_names_bytes = self.bindings.span_names.as_deref().map_or(0, |ns| ns.len().saturating_mul(std::mem::size_of::<Arc<str>>()).saturating_add(ns.iter().map(|s| s.len()).sum::<usize>()));
+    std::mem::size_of::<Self>()
+      .saturating_add(self.name.len())
+      .saturating_add(self.span_name.as_deref().map_or(0, str::len))
+      .saturating_add(span_names_bytes)
+      .saturating_add(args_bytes)
+      .saturating_add(self.bindings.approx_bytes())
   }
   pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
     crate::format::check_msg_depth(self).map_err(|_| postcard::Error::SerdeSerCustom)?;

@@ -16,7 +16,7 @@ arc-swap = { workspace = true }
 cordis-core = { path = "../cordis-core" }
 cordis-integrity = { path = "../cordis-integrity", default-features = false }
 postcard = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["std"], optional = true }
 
 [dev-dependencies]

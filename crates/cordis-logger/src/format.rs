@@ -1,5 +1,5 @@
 use cordis_integrity::HEX_LOWER;
-use cordis_integrity::ascii::{DEC_DIGITS_LUT, fmt_i64, has_byte_swar_mask, push_u64_bytes};
+use cordis_integrity::ascii::{DEC_DIGITS_LUT, fmt_i64, push_u64_bytes};
 use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, encode_hex_lower, encode_postcard_into_bounded};
 use serde::{Deserialize, Serialize};
 
@@ -94,17 +94,6 @@ const CHAR_CLASS: [u8; 256] = {
 };
 #[inline(always)]
 fn skip_clean(bytes: &[u8], i: &mut usize) {
-  const LO: u64 = 0x0101_0101_0101_0101;
-  const HI: u64 = 0x8080_8080_8080_8080;
-  for chunk in bytes[*i..].as_chunks::<8>().0 {
-    let w = u64::from_le_bytes(*chunk);
-    let m = (w | w.wrapping_sub(0x20 * LO) | w.wrapping_add(LO) | has_byte_swar_mask(w, b'"') | has_byte_swar_mask(w, b'\\')) & HI;
-    if m != 0 {
-      *i += (m.trailing_zeros() >> 3) as usize;
-      break;
-    }
-    *i += 8;
-  }
   while *i < bytes.len() && (CHAR_CLASS[bytes[*i] as usize] & 10) == 0 {
     *i += 1;
   }
@@ -285,7 +274,7 @@ fn write_val_nested(out: &mut Vec<u8>, v: &LogValue, depth: usize, max_bytes: us
   Ok(())
 }
 #[inline(always)]
-fn write_text_body(out: &mut Vec<u8>, msg: &Message, max_bytes: usize) -> Result<(), EncErr> {
+fn write_text_body(out: &mut Vec<u8>, msg: &Message, span_list: bool, max_bytes: usize) -> Result<(), EncErr> {
   (|| {
     for (i, arg) in msg.args.iter().enumerate() {
       if i > 0 {
@@ -310,6 +299,22 @@ fn write_text_body(out: &mut Vec<u8>, msg: &Message, max_bytes: usize) -> Result
       }
       let (tid, sid) = (encode_hex_lower(&ctx.trace_id()), encode_hex_lower(&ctx.span_id()));
       [b" trace_id=".as_slice(), tid.as_bytes(), b" span_id=", sid.as_bytes()].into_iter().for_each(|s| out.extend_from_slice(s));
+      if span_list {
+        let spans = msg.span_names();
+        if !spans.is_empty() {
+          check_cap(out.len(), 8, max_bytes)?;
+          out.extend_from_slice(b" spans=[");
+          for (i, s) in spans.iter().enumerate() {
+            if i > 0 {
+              check_cap(out.len(), 2, max_bytes)?;
+              out.extend_from_slice(b", ");
+            }
+            push_str(out, s, max_bytes)?;
+          }
+          check_cap(out.len(), 1, max_bytes)?;
+          out.push(b']');
+        }
+      }
     }
     out.push(b'\n');
     check_cap(out.len(), 0, max_bytes)
@@ -342,10 +347,12 @@ fn push_ts(scratch: &mut EncodeScratch, ts: u64, fmt: TimestampFormat, ansi: boo
 #[cfg(feature = "json")]
 mod json_ser {
   use std::io::{self, Write as _};
+  use std::sync::Arc;
 
   use cordis_integrity::HEX_LOWER;
+  use cordis_integrity::codec::encode_hex_lower;
   use serde::Serialize;
-  use serde::ser::{Error as _, SerializeMap as _, SerializeSeq as _};
+  use serde::ser::{Error as _, SerializeMap as _};
 
   use super::{EncErr, EncodeScratch, FormatOptions, TimestampFormat, check_msg_depth, enc_err_msg, match_utf8_control};
   use crate::level::LoggerType;
@@ -416,51 +423,24 @@ mod json_ser {
         LogValue::String(s) => ser.serialize_str(s),
         LogValue::Int(n) => ser.serialize_i64(*n),
         LogValue::Uint(n) => ser.serialize_u64(*n),
-        LogValue::Float(f) => {
-          if f.is_finite() {
-            ser.serialize_f64(*f)
-          } else {
-            Err(S::Error::custom("cannot serialize non-finite float to JSON"))
-          }
-        }
+        LogValue::Float(f) if f.is_finite() => ser.serialize_f64(*f),
+        LogValue::Float(_) => Err(S::Error::custom("cannot serialize non-finite float to JSON")),
         LogValue::Bool(b) => ser.serialize_bool(*b),
         LogValue::Null => ser.serialize_unit(),
-        LogValue::Array(items) => {
-          let mut seq = ser.serialize_seq(Some(items.len()))?;
-          for item in items {
-            seq.serialize_element(&JsonLogValue(item))?;
-          }
-          seq.end()
-        }
-        LogValue::Object(map) => {
-          let mut m = ser.serialize_map(Some(map.len()))?;
-          for (k, v) in map {
-            m.serialize_entry(k, &JsonLogValue(v))?;
-          }
-          m.end()
-        }
+        LogValue::Array(items) => ser.collect_seq(items.iter().map(JsonLogValue)),
+        LogValue::Object(map) => ser.collect_map(map.iter().map(|(k, v)| (k, JsonLogValue(v)))),
       }
     }
   }
 
-  struct JsonArgs<'a>(&'a [LogValue]);
-  impl Serialize for JsonArgs<'_> {
-    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
-      let mut seq = ser.serialize_seq(Some(self.0.len()))?;
-      for item in self.0 {
-        seq.serialize_element(&JsonLogValue(item))?;
-      }
-      seq.end()
-    }
+  fn ser_json_args<S: serde::Serializer>(args: &&[LogValue], ser: S) -> Result<S::Ok, S::Error> {
+    ser.collect_seq(args.iter().map(JsonLogValue))
   }
 
-  struct JsonBindings<'a>(&'a Bindings);
-  impl Serialize for JsonBindings<'_> {
-    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
-      let mut map = ser.serialize_map(None)?;
-      self.0.try_for_each_entry(|k, v| map.serialize_entry(k, &JsonLogValue(v)))?;
-      map.end()
-    }
+  fn ser_json_bindings<S: serde::Serializer>(bindings: &&Bindings, ser: S) -> Result<S::Ok, S::Error> {
+    let mut map = ser.serialize_map(None)?;
+    bindings.try_for_each_entry(|k, v| map.serialize_entry(k, &JsonLogValue(v)))?;
+    map.end()
   }
 
   enum JsonTs {
@@ -476,18 +456,6 @@ mod json_ser {
     }
   }
 
-  struct HexBytes<const N: usize>([u8; N]);
-  impl<const N: usize> Serialize for HexBytes<N> {
-    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
-      let mut buf = [0u8; 32];
-      for (i, &b) in self.0.iter().enumerate() {
-        buf[i * 2] = HEX_LOWER[(b >> 4) as usize];
-        buf[i * 2 + 1] = HEX_LOWER[(b & 0x0F) as usize];
-      }
-      ser.serialize_str(std::str::from_utf8(&buf[..N * 2]).unwrap_or(""))
-    }
-  }
-
   #[derive(Serialize)]
   struct JsonEnvelope<'a> {
     sn: u64,
@@ -497,14 +465,18 @@ mod json_ser {
     #[serde(rename = "type")]
     kind: LoggerType,
     level: u8,
-    args: JsonArgs<'a>,
-    bindings: JsonBindings<'a>,
+    #[serde(serialize_with = "ser_json_args")]
+    args: &'a [LogValue],
+    #[serde(serialize_with = "ser_json_bindings")]
+    bindings: &'a Bindings,
     #[serde(skip_serializing_if = "Option::is_none")]
     span_name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    trace_id: Option<HexBytes<16>>,
+    spans: Option<&'a [Arc<str>]>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    span_id: Option<HexBytes<8>>,
+    trace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    span_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     trace_flags: Option<u8>,
   }
@@ -530,12 +502,14 @@ mod json_ser {
     } else {
       None
     };
-    let (span_name, trace_id, span_id, trace_flags) = match msg.valid_span_context() {
-      Some(ctx) => (msg.span_name.as_deref(), Some(HexBytes(ctx.trace_id())), Some(HexBytes(ctx.span_id())), (ctx.trace_flags() != 0).then_some(ctx.trace_flags())),
-      None => (None, None, None, None),
+    let (span_name, spans, trace_id, span_id, trace_flags) = match msg.valid_span_context() {
+      Some(ctx) => {
+        let spans = opts.span_list.then(|| msg.span_names()).filter(|s| !s.is_empty());
+        (msg.span_name.as_deref(), spans, Some(encode_hex_lower(&ctx.trace_id())), Some(encode_hex_lower(&ctx.span_id())), (ctx.trace_flags() != 0).then_some(ctx.trace_flags()))
+      }
+      None => (None, None, None, None, None),
     };
-    let env =
-      JsonEnvelope { sn: msg.sn, ts, name: &msg.name, kind: msg.kind, level: msg.level, args: JsonArgs(&msg.args), bindings: JsonBindings(&msg.bindings), span_name, trace_id, span_id, trace_flags };
+    let env = JsonEnvelope { sn: msg.sn, ts, name: &msg.name, kind: msg.kind, level: msg.level, args: &msg.args, bindings: &msg.bindings, span_name, spans, trace_id, span_id, trace_flags };
     scratch.buf.reserve(256.min(max_bytes));
     let mut writer = BoundedVecWriter { buf: &mut scratch.buf, max_bytes, overflow: false };
     let mut ser = serde_json::Serializer::with_formatter(&mut writer, SafeJsonFormatter);
@@ -548,16 +522,22 @@ mod json_ser {
     Ok(())
   }
 }
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FormatOptions {
   pub format: OutputFormat,
   pub timestamps: bool,
   pub timestamp_format: TimestampFormat,
   pub ansi: bool,
+  pub span_list: bool,
+}
+impl Default for FormatOptions {
+  fn default() -> Self {
+    Self { format: OutputFormat::Pretty, timestamps: false, timestamp_format: TimestampFormat::Iso8601, ansi: false, span_list: true }
+  }
 }
 impl FormatOptions {
   pub const fn from_config(cfg: &ExporterConfig) -> Self {
-    Self { format: cfg.format, timestamps: cfg.timestamps, timestamp_format: cfg.timestamp_format, ansi: cfg.ansi }
+    Self { format: cfg.format, timestamps: cfg.timestamps, timestamp_format: cfg.timestamp_format, ansi: cfg.ansi, span_list: cfg.span_list }
   }
 }
 pub struct EncodeScratch {
@@ -667,7 +647,7 @@ pub fn encode_record_into(opts: FormatOptions, msg: &Message, scratch: &mut Enco
         .inspect_err(|_| out.clear())
         .and_then(|()| {
           out.push(b' ');
-          write_text_body(out, msg, max_bytes)
+          write_text_body(out, msg, opts.span_list, max_bytes)
         })
         .map_err(|e| enc_err_msg(e, max_bytes))
     }

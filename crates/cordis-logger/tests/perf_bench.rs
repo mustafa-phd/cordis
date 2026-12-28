@@ -67,9 +67,9 @@ fn run_perf_benchmarks() {
   let msg_esc = escaped_msg();
   let mut scratch = EncodeScratch::new(512);
 
-  let opts_pretty = FormatOptions { format: OutputFormat::Pretty, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: false };
-  let opts_pretty_ansi = FormatOptions { format: OutputFormat::Pretty, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: true };
-  let opts_pc = FormatOptions { format: OutputFormat::Postcard, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: false };
+  let opts_pretty = FormatOptions { format: OutputFormat::Pretty, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: false, span_list: true };
+  let opts_pretty_ansi = FormatOptions { format: OutputFormat::Pretty, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: true, span_list: true };
+  let opts_pc = FormatOptions { format: OutputFormat::Postcard, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: false, span_list: true };
 
   bench("encode_pretty_ascii_iso", 50_000, || {
     encode_record_into(opts_pretty, &msg_ascii, &mut scratch).unwrap();
@@ -83,8 +83,8 @@ fn run_perf_benchmarks() {
 
   #[cfg(feature = "json")]
   {
-    let opts_json = FormatOptions { format: OutputFormat::Json, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: false };
-    let opts_json_epoch = FormatOptions { format: OutputFormat::Json, timestamps: true, timestamp_format: TimestampFormat::EpochMs, ansi: false };
+    let opts_json = FormatOptions { format: OutputFormat::Json, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: false, span_list: true };
+    let opts_json_epoch = FormatOptions { format: OutputFormat::Json, timestamps: true, timestamp_format: TimestampFormat::EpochMs, ansi: false, span_list: true };
 
     bench("encode_json_ascii_iso", 50_000, || {
       encode_record_into(opts_json, &msg_ascii, &mut scratch).unwrap();
