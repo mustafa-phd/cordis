@@ -1142,12 +1142,7 @@ fn resolve_host_wasi_preopened_dirs(dirs: &[cordis_package_wasm::WasmWasiPreopen
   let mut seen_guests = HashSet::with_capacity(dirs.len());
   let mut out = Vec::with_capacity(dirs.len());
   for dir in dirs {
-    let (host, guest) = (dir.host_path.trim(), dir.guest_path.trim());
-    ensure(!host.is_empty() && !guest.is_empty(), || format!("`--dir` {} path cannot be empty", if host.is_empty() { "host" } else { "guest" }))?;
-    ensure(!host.contains('\0') && !guest.contains('\0'), || "`--dir` path cannot contain NUL bytes".to_owned())?;
-    for (lbl, s) in [("host", host), ("guest", guest)] {
-      ensure(!s.split(['/', '\\']).any(|seg| seg == ".."), || format!("`--dir` {lbl} path `{s}` cannot contain `..` segments"))?;
-    }
+    let (host, guest) = crate::cli::validate_wasi_dir_paths(&dir.host_path, &dir.guest_path, None)?;
     ensure(seen_guests.insert(crate::cli::normalize_wasi_guest_path(guest)), || format!("duplicate `--dir` guest path `{guest}`"))?;
     let canon = std::fs::canonicalize(resolve_relative_path(base_dir, host)).map_err(|e| format!("WASI `--dir` host path `{host}`: {e}"))?;
     ensure(canon.is_dir(), || format!("WASI `--dir` host path `{host}` is not a directory"))?;
