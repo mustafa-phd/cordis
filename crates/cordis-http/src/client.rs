@@ -1,6 +1,6 @@
 use crate::body::{HttpRequestMeta, HttpResponse, RequestBody, maybe_decompress_response};
 use crate::retry::{ResolvedRetryPolicy, RetryBudgetMap, RetryConfig, compute_backoff_delay, parse_retry_after, resolve_retry_policy};
-use crate::settings::{DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DECOMPRESSION_RATIO, HttpConfig, RedirectHook, RedirectHop, RedirectMode, RequestConfig, validate_http_config_full};
+use crate::settings::{DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DECOMPRESSION_RATIO, HttpConfig, HttpVersionPolicy, RedirectHook, RedirectHop, RedirectMode, RequestConfig, validate_http_config_full};
 use crate::url::{resolve_url_with_base, sanitize_parsed_url, sanitize_parsed_url_owned, sanitize_url};
 use crate::{error::ConfigValidationError, error::HttpError, error::HttpErrorCode, headers::HeaderPatch, headers::HttpHeaders, headers::is_valid_http_field_value};
 use crate::{
@@ -128,7 +128,8 @@ impl<'a> HopCtx<'a> {
       (Some(self.eff(|c| c.keep_alive).unwrap_or(true)), self.eff(|c| c.pool_idle_timeout), self.eff(|c| c.pool_max_idle_per_host));
     (init.connect_timeout, init.headers_timeout, init.body_timeout, init.max_body_bytes) =
       (self.eff(|c| c.connect_timeout).or(to), self.eff(|c| c.headers_timeout).or(to), self.eff(|c| c.body_timeout).or(to), self.max_body());
-    (init.block_private_ips, init.allow_loopback) = (self.eff(|c| c.block_private_ips).unwrap_or(false), self.eff(|c| c.allow_loopback).unwrap_or(false));
+    (init.block_private_ips, init.allow_loopback, init.http_version) =
+      (self.eff(|c| c.block_private_ips).unwrap_or(false), self.eff(|c| c.allow_loopback).unwrap_or(false), self.eff(|c| c.http_version).unwrap_or_default());
     init
   }
   #[inline]
@@ -456,11 +457,20 @@ impl RequestBuilder<'_> {
       pool_idle_timeout: u64, pool_idle_timeout_duration: Duration, pool_max_idle_per_host: usize,
       redirect: RedirectMode, max_redirects: usize, max_body_bytes: usize, auto_decompress: bool,
       max_decompression_ratio: usize, retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig,
-      block_private_ips: bool, allow_loopback: bool, https_only: bool, unix_socket: impl Into<String>, signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook, multipart: crate::multipart::Form
+      block_private_ips: bool, allow_loopback: bool, https_only: bool, http_version: HttpVersionPolicy, unix_socket: impl Into<String>, signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook, multipart: crate::multipart::Form
     ];
     two: [header, append_header, param];
     body_res: [#[cfg(feature = "json")] json, postcard, form]
   );
+  pub fn http1_only(self) -> Self {
+    self.http_version(HttpVersionPolicy::Http1Only)
+  }
+  pub fn http2_only(self) -> Self {
+    self.http_version(HttpVersionPolicy::Http2Only)
+  }
+  pub fn http2_prior_knowledge(self) -> Self {
+    self.http_version(HttpVersionPolicy::Http2PriorKnowledge)
+  }
   pub fn params<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, pairs: I) -> Self {
     (self.req = self.req.params(pairs), self).1
   }

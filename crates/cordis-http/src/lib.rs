@@ -150,8 +150,8 @@ pub use retry::{
 pub use security as ssrf;
 pub use security::*;
 pub use settings::{
-  DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DECOMPRESSION_RATIO, DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, HttpConfig, RedirectAction, RedirectHook, RedirectHop, RedirectMode,
-  RequestConfig, validate_http_config,
+  DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DECOMPRESSION_RATIO, DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, HttpConfig, HttpVersionPolicy, RedirectAction, RedirectHook, RedirectHop,
+  RedirectMode, RequestConfig, validate_http_config,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use transport::{AuthorityTargetCache, HAPPY_EYEBALLS_DELAY, NtexHttpTransport, NtexTransportConfig, happy_eyeballs_race, interleave_addrs};
@@ -177,6 +177,7 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       ("block_private_ips", SchemaType::boolean().optional(), Some("SSRF protection blocking private IP ranges")),
       ("allow_loopback", SchemaType::boolean().optional(), Some("Permit requests to loopback addresses")),
       ("https_only", SchemaType::boolean().optional(), Some("Require HTTPS scheme for all outbound requests")),
+      ("http_version", SchemaType::one_of(["auto", "http1_only", "http2_only", "http2_prior_knowledge"]).optional(), Some("HTTP protocol version selection policy")),
       ("unix_socket", s().optional(), Some("Unix domain socket path for outbound requests")),
       ("resolve_overrides", SchemaType::map(SchemaType::array(s()).build()).optional(), Some("Static hostname-to-SocketAddr DNS overrides")),
       ("redirect", SchemaType::one_of(["follow", "error", "manual"]).optional(), None),

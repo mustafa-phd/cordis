@@ -412,7 +412,7 @@ pub(crate) struct SseBodyStream(cordis_server::BoxByteStream);
 impl SseBodyStream {
   pub(crate) fn from_response(resp: &mut cordis_server::HttpResponseData) -> Self {
     match std::mem::replace(&mut resp.body, cordis_server::FinalizedBody::Empty) {
-      cordis_server::FinalizedBody::Stream { stream, .. } => Self(stream.into_inner().expect("stream lock")),
+      cordis_server::FinalizedBody::Stream { stream, .. } => Self(stream),
       _ => panic!("expected streaming SSE body"),
     }
   }

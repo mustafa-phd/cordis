@@ -3081,8 +3081,7 @@ async fn ssr_template_routes_wire_real_wasm_head_hooks_slot_providers_and_restor
     let body = match resp.body {
       FinalizedBody::Empty | FinalizedBody::Head { .. } => String::new(),
       FinalizedBody::Bytes(b) => String::from_utf8(b.to_vec()).unwrap(),
-      FinalizedBody::Stream { stream: s, .. } => {
-        let mut s = s.into_inner().unwrap();
+      FinalizedBody::Stream { stream: mut s, .. } => {
         let mut out = Vec::new();
         while let Some(chunk) = s.next().await {
           out.extend_from_slice(&chunk.unwrap());
@@ -3446,15 +3445,16 @@ async fn wasm_template_bridge_slots_props_render_template_reentrancy_and_helpers
   tpl_svc.bind_context(&ctx);
   tpl_svc
     .register_template(
-      "full.cordis",
-      r#"<!doctype html><html><head><title>{title}</title></head><body><h1>{greet(user)}</h1><slot name="card">fb</slot><slot name="async_slot">afb</slot><slot name="reenter">rfb</slot></body></html>"#,
+      "cli/full.cordis",
+      r#"<!doctype html><html><head><title>{title}</title></head><body><h1>{cli__greet(user)}</h1><slot name="card">fb</slot><slot name="async_slot">afb</slot><slot name="reenter">rfb</slot></body></html>"#,
     )
     .unwrap();
-  tpl_svc.register_template("leaf.cordis", "<p>LEAF</p>").unwrap();
+  tpl_svc.register_template("cli/leaf.cordis", "<p>LEAF</p>").unwrap();
   tpl_svc.register_async_slot("async_slot", || async { Ok("<em>ASYNC_SLOT</em>".to_owned()) });
   let _tp = ctx.provide(Arc::clone(&tpl_svc)).unwrap();
+  let ctx = ctx.intercept::<TemplateService>(cordis_template::TemplateInterceptMeta { namespace: Some("cli".into()) });
 
-  let loader = crate::common::allow_unsigned_loader_with_limits(WasmResourceLimits::default());
+  let loader = crate::common::allow_unsigned_loader_with_limits(WasmResourceLimits::default()).with_allowed_inject([SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME]);
 
   // 1. Mount WASM slot provider verifying non-empty props & returning validated HtmlNode with unsafe tags/attrs stripped.
   let reg_card = encode_postcard(&RegisterSlotProviderRequest { slot_name: "card".into(), priority: 0, source: SlotProviderSource::Event("render_card".into()) }).unwrap();
@@ -3491,10 +3491,10 @@ async fn wasm_template_bridge_slots_props_render_template_reentrancy_and_helpers
     &loader,
     "tpl-helper",
     crate::common::build_apply_calls_wasm(&[(SERVICE_SSR, "register_template_helper", &reg_helper)], &helper_reply, false),
-    &[SERVICE_SSR],
+    &[SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME],
   )
   .await;
-  assert!(tpl_svc.has_host_fn("greet"));
+  assert!(tpl_svc.has_host_fn("cli__greet"));
 
   // 4. Top-level render_template resolves helper, async_slot, WASM slot provider (with props + HtmlNode), RenderHead hook, and blocks nested render_template.
   let host_caller = WasmRpcCallerContext::host().with_context(ctx.clone());
@@ -3509,7 +3509,7 @@ async fn wasm_template_bridge_slots_props_render_template_reentrancy_and_helpers
 
   // 5. Unloading the helper plugin removes the helper from HostRegistry.
   f_helper.dispose().await.unwrap();
-  assert!(!tpl_svc.has_host_fn("greet"));
+  assert!(!tpl_svc.has_host_fn("cli__greet"));
   assert_eq!(bridge.template_helper_count(), 0);
 
   for f in [f_reenter, f_card] {

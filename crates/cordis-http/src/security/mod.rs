@@ -15,6 +15,6 @@ pub use ssrf::{
 pub use tls::{ClientIdentity, DEFAULT_TLS_SESSION_CACHE_CAPACITY, HttpTlsConfig, SecretBytes, TlsVersion};
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 pub use tls::{
-  DEFAULT_VALIDATED_TLS_CACHE_CAPACITY, build_rustls_client_config, cached_http_rustls_client_config, cached_http_rustls_client_config_with_digest, parse_pem_certs, parse_pem_private_key,
-  pq_crypto_provider, validated_tls_cache_builds, validated_tls_cache_hits, validated_tls_cache_len,
+  DEFAULT_VALIDATED_TLS_CACHE_CAPACITY, build_rustls_client_config, cached_http_rustls_client_config, cached_http_rustls_client_config_for_version, cached_http_rustls_client_config_with_digest,
+  parse_pem_certs, parse_pem_private_key, pq_crypto_provider, validated_tls_cache_builds, validated_tls_cache_hits, validated_tls_cache_len,
 };

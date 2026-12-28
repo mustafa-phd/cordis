@@ -3,8 +3,8 @@ use super::{FetchFuture, FetchInit, HttpTransport};
 use crate::body::{HttpResponse, HttpVersion, RequestBody, ResponseBody, bytes_to_native, native_to_bytes};
 use crate::security::{DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, SsrfError, is_blocked_ip};
 #[cfg(feature = "tls")]
-use crate::security::{cached_http_rustls_client_config, cached_http_rustls_client_config_with_digest, validated_tls_cache_builds, validated_tls_cache_hits, validated_tls_cache_len};
-use crate::settings::{DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, duration_to_ms};
+use crate::security::{cached_http_rustls_client_config, cached_http_rustls_client_config_for_version, validated_tls_cache_builds, validated_tls_cache_hits, validated_tls_cache_len};
+use crate::settings::{DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, HttpVersionPolicy, duration_to_ms};
 use crate::{AsciiStr, error::HttpError, error::HttpErrorCode, headers::HttpHeaders, url::sanitize_parsed_url, url::sanitize_parsed_url_owned};
 use cordis_core::{AbortSignal, LruCache};
 use futures_util::{FutureExt, StreamExt, future, stream, stream::FuturesUnordered};
@@ -13,7 +13,7 @@ use ntex::connect::{Connect, ConnectError};
 use ntex::error::ErrorDiagnostic;
 use ntex::http::error::{DecodeError, PayloadError};
 use ntex::http::{Method, header::CONNECTION, header::CONTENT_LENGTH, header::HOST, header::HeaderValue, header::PROXY_AUTHORIZATION, header::TRANSFER_ENCODING};
-use ntex::io::{Base, Filter, Io, IoConfig};
+use ntex::io::{Base, Filter, FilterBuf, FilterLayer, Io, IoConfig, Layer, types::HttpProtocol};
 #[cfg(feature = "tls")]
 use ntex::tls::rustls::TlsConnector;
 use ntex::{Error as NtexError, SharedCfg, service::Ctx, service::Service, time::Millis, time::Seconds, time::timeout, util::Bytes as NtexBytes};
@@ -322,14 +322,72 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for UnixSocketConnector {
     ntex::rt::unix_connect(&self.path, ctx.st().clone()).await.map_err(|e| NtexError::from(ConnectError::Io(e)))
   }
 }
+#[derive(Debug)]
+struct H2PriorKnowledgeFilter;
+impl FilterLayer for H2PriorKnowledgeFilter {
+  fn query(&self, id: std::any::TypeId) -> Option<Box<dyn std::any::Any>> {
+    (id == std::any::TypeId::of::<HttpProtocol>()).then(|| Box::new(HttpProtocol::Http2) as Box<dyn std::any::Any>)
+  }
+  fn process_read_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
+    buf.with_read_buffers(|src, dst| src.take().filter(|b| !b.is_empty()).into_iter().for_each(|b| if dst.is_empty() { *dst = b } else { dst.extend_from_slice(&b) }));
+    Ok(())
+  }
+  fn process_write_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
+    buf.with_write_buffers(|src, dst| {
+      if !src.is_empty() {
+        src.move_to(dst);
+      }
+    });
+    Ok(())
+  }
+}
+#[derive(Clone)]
+struct H2PriorKnowledgeConnector<S>(S);
+impl<F: Filter, S: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Error = NtexError<ConnectError>>> Service<SharedCfg, Connect<ntex::url::Url>> for H2PriorKnowledgeConnector<S> {
+  type Res = Io<Layer<H2PriorKnowledgeFilter, F>>;
+  type Error = NtexError<ConnectError>;
+  async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
+    Ok(ctx.call(&self.0, req).await?.add_filter(H2PriorKnowledgeFilter))
+  }
+}
+#[cfg(feature = "tls")]
+#[derive(Clone)]
+struct RequireHttp2Connector<S>(S);
+#[cfg(feature = "tls")]
+impl<F: Filter, S: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Error = NtexError<ConnectError>>> Service<SharedCfg, Connect<ntex::url::Url>> for RequireHttp2Connector<S> {
+  type Res = Io<F>;
+  type Error = NtexError<ConnectError>;
+  async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
+    let io = ctx.call(&self.0, req).await?;
+    ensure!(
+      io.query::<HttpProtocol>().get() == Some(HttpProtocol::Http2),
+      typed_conn_err(io::ErrorKind::InvalidData, HttpErrorCode::ProtocolError, "TLS server did not negotiate HTTP/2 (h2) via ALPN")
+    );
+    Ok(io)
+  }
+}
 fn build_ntex_client<F: Filter, C: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Error = NtexError<ConnectError>> + Clone + 'static>(
-  conn: C, tls: &TlsArg, cfg: SharedCfg, connect_timeout_ms: Option<u64>, with_tls: bool,
+  conn: C, tls: &TlsArg, cfg: SharedCfg, connect_timeout_ms: Option<u64>, with_tls: bool, http_version: HttpVersionPolicy,
 ) -> Client {
   #[cfg(not(feature = "tls"))]
   let _ = (tls, with_tls);
-  let b = Client::builder().connector(TimeoutConnector(conn.clone(), connect_timeout_ms));
+  let b = Client::builder();
+  let b = if http_version == HttpVersionPolicy::Http2PriorKnowledge {
+    b.connector(TimeoutConnector(H2PriorKnowledgeConnector(conn.clone()), connect_timeout_ms))
+  } else {
+    b.connector(TimeoutConnector(conn.clone(), connect_timeout_ms))
+  };
   #[cfg(feature = "tls")]
-  let b = if with_tls { b.tls_connector(TimeoutConnector(TlsConnector::from(Arc::clone(tls)).connector(conn), connect_timeout_ms)) } else { b };
+  let b = if with_tls {
+    let tls_conn = TlsConnector::from(Arc::clone(tls)).connector(conn);
+    if http_version == HttpVersionPolicy::Http2Only {
+      b.tls_connector(TimeoutConnector(RequireHttp2Connector(tls_conn), connect_timeout_ms))
+    } else {
+      b.tls_connector(TimeoutConnector(tls_conn, connect_timeout_ms))
+    }
+  } else {
+    b
+  };
   b.build(cfg)
 }
 #[allow(clippy::large_enum_variant)]
@@ -476,9 +534,14 @@ impl HttpTransport for NtexHttpTransport {
       ensure!(!self.is_closed() && self.worker_count > 0, net_err(&init.method, url.as_str(), "transport closed"));
       crate::client::check_abort(init.signal.as_ref())?;
       #[cfg(feature = "tls")]
-      let (tls, tls_digest) = match init.tls.as_deref() {
-        None => (Arc::clone(self.default_tls.as_ref().ok_or_else(|| net_err(&init.method, url.as_str(), "transport closed"))?), None),
-        Some(cfg) => cached_http_rustls_client_config_with_digest(cfg).map(|(b, d)| (b, Some(d)))?,
+      let (tls, tls_digest) = match (init.tls.as_deref(), init.http_version) {
+        (None, HttpVersionPolicy::Auto) => (Arc::clone(self.default_tls.as_ref().ok_or_else(|| net_err(&init.method, url.as_str(), "transport closed"))?), None),
+        (None, ver) => {
+          static DEFAULT_TLS_CFG: OnceLock<HttpTlsConfig> = OnceLock::new();
+          let cfg = self.cfg.tls.as_ref().unwrap_or_else(|| DEFAULT_TLS_CFG.get_or_init(HttpTlsConfig::default));
+          cached_http_rustls_client_config_for_version(cfg, ver).map(|(b, _)| (b, None))?
+        }
+        (Some(cfg), ver) => cached_http_rustls_client_config_for_version(cfg, ver).map(|(b, d)| (b, Some(d)))?,
       };
       #[cfg(not(feature = "tls"))]
       let (tls, tls_digest) = {
@@ -522,7 +585,7 @@ impl HttpTransport for NtexHttpTransport {
   }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct PoolKeyBase(Option<[u8; 32]>, bool, u16, usize, bool, bool, Option<u64>, u64);
+struct PoolKeyBase(Option<[u8; 32]>, HttpVersionPolicy, bool, u16, usize, bool, bool, Option<u64>, u64);
 type PoolTarget<S> = Option<(bool, bool, S, u16, Option<SocketAddr>, Option<[u8; 32]>)>;
 type PoolIsolation = Option<Option<SocketAddr>>;
 #[derive(Debug, Clone)]
@@ -662,7 +725,7 @@ impl AuthorityTargetCache {
     self.0.entries.is_empty()
   }
   pub fn resolve_at(&mut self, host: &str, port: u16, addr: Option<SocketAddr>, lifetime: Duration, now: Instant) -> Option<Option<SocketAddr>> {
-    let base = PoolKeyBase(None, false, 60, 4, false, false, None, 0);
+    let base = PoolKeyBase(None, HttpVersionPolicy::Auto, false, 60, 4, false, false, None, 0);
     let key = AuthorityKeyRef(ClientPoolKeyRef(base, None, None, None), false, AsciiStr(host), port);
     self.0.resolve_at(key, addr, lifetime, now)
   }
@@ -698,7 +761,7 @@ async fn run_with_timeout_and_abort<F: Future<Output = T>, T>(fut: F, to_spec: O
 fn get_or_build_client(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef<'_>, tls: &TlsArg) -> Client {
   let mut pool = env.pool.borrow_mut();
   pool.get(&key as &dyn ClientPoolLookup).cloned().unwrap_or_else(|| {
-    let PoolKeyBase(_, no_ka, idle_secs, max_idle_per_host, bp, lb, connect_to, _) = key.0;
+    let PoolKeyBase(_, http_version, no_ka, idle_secs, max_idle_per_host, bp, lb, connect_to, _) = key.0;
     let lt = (bp && !no_ka && !env.pin_ttl.is_zero()).then(|| env.pin_ttl.as_secs().clamp(1, u16::MAX as u64) as u16);
     let cfg = |a, b| {
       let ka = if no_ka { 0 } else { lt.map_or(idle_secs, |l| idle_secs.min(l)) };
@@ -711,18 +774,21 @@ fn get_or_build_client(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef<
     let pbase = |p: &crate::proxy::ResolvedProxy, ph, pa| ProxyBase::new(p.host.clone(), p.port, pa, bp, ph, tls);
     let client = match (key.3, key.1, &init.proxy) {
       #[cfg(unix)]
-      (Some(uds_path), _, _) => build_ntex_client(UnixSocketConnector { path: uds_path.to_owned() }, tls, cfg("cordis-http-uds-noka", "cordis-http-uds"), connect_to, true),
+      (Some(uds_path), _, _) => build_ntex_client(UnixSocketConnector { path: uds_path.to_owned() }, tls, cfg("cordis-http-uds-noka", "cordis-http-uds"), connect_to, true, http_version),
       (_, Some((true, ph, _, _, pa, _)), Some(p)) => {
         let conn = ProxyConnectConnector { base: pbase(p, ph, pa), auth: p.authorization.clone().map(zeroize::Zeroizing::new), sanitized: p.sanitized_url.clone() };
-        build_ntex_client(conn, tls, cfg("cordis-http-proxy-connect-noka", "cordis-http-proxy-connect"), connect_to, true)
+        build_ntex_client(conn, tls, cfg("cordis-http-proxy-connect-noka", "cordis-http-proxy-connect"), connect_to, true, http_version)
       }
-      (_, Some((false, ph, _, _, pa, _)), Some(p)) => build_ntex_client(HttpProxyConnector(pbase(p, ph, pa)), tls, cfg("cordis-http-proxy-http-noka", "cordis-http-proxy-http"), connect_to, false),
+      (_, Some((false, ph, _, _, pa, _)), Some(p)) => {
+        build_ntex_client(HttpProxyConnector(pbase(p, ph, pa)), tls, cfg("cordis-http-proxy-http-noka", "cordis-http-proxy-http"), connect_to, false, http_version)
+      }
       _ => build_ntex_client(
         HappyEyeballsConnector { block_private_ips: bp, allow_loopback: lb, preconnected: Rc::clone(&env.preconnected) },
         tls,
         if bp { cfg("cordis-http-direct-ssrf-noka", "cordis-http-direct-ssrf") } else { cfg("cordis-http-direct-noka", "cordis-http-direct") },
         connect_to,
         true,
+        http_version,
       ),
     };
     (pool.insert(key.to_owned(), client.clone()), client).1
@@ -738,6 +804,12 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       } else {
         HttpError::config_error(format!("unsupported URL scheme '{}'", url.scheme()))
       }
+    );
+    let is_https = url.scheme().eq_ignore_ascii_case("https");
+    ensure!(!(init.http_version == HttpVersionPolicy::Http2Only && !is_https), HttpError::config_error("http2_only requires an https:// URL; use http2_prior_knowledge for cleartext h2c"));
+    ensure!(
+      !(init.http_version == HttpVersionPolicy::Http2PriorKnowledge && init.proxy.is_some() && !is_https),
+      HttpError::config_error("http2_prior_knowledge is not supported through non-CONNECT HTTP proxies")
     );
     if let Some(uds) = &init.unix_socket {
       ensure!(!uds.is_empty(), HttpError::config_error("unix_socket path must not be empty"));
@@ -790,14 +862,23 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
     }
     let method = Method::from_bytes(init.method.as_bytes()).map_err(|_| HttpError::config_error(format!("invalid HTTP method: {}", init.method)))?;
     let wants_close = init.keep_alive == Some(false) || init.headers.get_all_iter("connection").any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")));
-    let is_https = url.scheme().eq_ignore_ascii_case("https");
     let (eff_idle_ms, eff_max_idle) = (init.pool_idle_timeout.unwrap_or_else(|| duration_to_ms(env.pool_idle_timeout)), init.pool_max_idle_per_host.unwrap_or(env.pool_max_idle_per_host));
     let force_close = (init.block_private_ips && env.pin_ttl.is_zero()) || eff_idle_ms == 0 || eff_max_idle == 0;
     let no_ka = wants_close || force_close || (init.proxy.is_some() && !is_https && !init.body.is_replayable());
     let (idle_secs, max_idle_per_host) = if no_ka { (0, 0) } else { (eff_idle_ms.div_ceil(1000).clamp(1, u16::MAX as u64) as u16, eff_max_idle) };
     let connect_timeout = init.connect_timeout.filter(|&ms| ms > 0).or_else(|| init.headers_timeout.filter(|&ms| ms > 0));
     let key_tls = if init.proxy.as_ref().is_some_and(|p| !is_https && !p.is_https) { None } else { tls_digest };
-    let base = PoolKeyBase(key_tls, no_ka, idle_secs, max_idle_per_host, init.block_private_ips, init.allow_loopback, connect_timeout, if init.block_private_ips { env.dns.generation() } else { 0 });
+    let base = PoolKeyBase(
+      key_tls,
+      init.http_version,
+      no_ka,
+      idle_secs,
+      max_idle_per_host,
+      init.block_private_ips,
+      init.allow_loopback,
+      connect_timeout,
+      if init.block_private_ips { env.dns.generation() } else { 0 },
+    );
     let key_target = init.proxy.as_ref().map(|p| (is_https, p.is_https, AsciiStr(p.host.as_str()), p.port, resolved_proxy_addr, p.auth_digest()));
     let shared_pool_key = ClientPoolKeyRef(base, key_target, None, init.unix_socket.as_deref());
     let proxy_auth = init.proxy.as_ref().filter(|_| !is_https && !init.headers.as_ntex().contains_key(&PROXY_AUTHORIZATION)).and_then(|p| p.authorization.as_deref());
