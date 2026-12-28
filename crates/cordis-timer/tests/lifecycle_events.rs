@@ -11,30 +11,27 @@ use cordis_timer::{
   CronSchedule, DrainOutcome, FailurePolicy, JobContext, JobOptions, OverlapPolicy, ScheduleError, TimerCompletedEvent, TimerCompletedPayload, TimerFailedEvent, TimerFailedPayload,
   TimerFailureReason, TimerHandle, TimerKind, TimerRemovalReason, TimerRemovedEvent, TimerRemovedPayload, TimerSchedule, TimerService, TimerStartedEvent, TimerStartedPayload,
 };
+use tokio::sync::{Notify, mpsc};
 
 fn ms(v: u64) -> Duration {
   Duration::from_millis(v)
 }
 
-async fn yield_n(n: usize) {
-  for _ in 0..n {
-    tokio::task::yield_now().await;
-  }
+async fn wait_notified(notify: &Notify, what: &str) {
+  tokio::time::timeout(Duration::from_secs(5), notify.notified()).await.unwrap_or_else(|_| panic!("timed out waiting for: {what}"));
 }
 
-async fn adv_y(millis: u64) {
-  tokio::time::advance(ms(millis)).await;
-  yield_n(8).await;
-}
-
-async fn yield_until(mut pred: impl FnMut() -> bool, what: &str) {
-  for _ in 0..2_000 {
-    if pred() {
-      return;
+async fn recv_id(rx: &mut mpsc::UnboundedReceiver<u64>, target: u64, what: &str) {
+  tokio::time::timeout(Duration::from_secs(5), async {
+    while let Some(id) = rx.recv().await {
+      if id == target {
+        return;
+      }
     }
-    tokio::task::yield_now().await;
-  }
-  panic!("timed out waiting for: {what}");
+    panic!("channel closed while waiting for: {what}");
+  })
+  .await
+  .unwrap_or_else(|_| panic!("timed out waiting for: {what}"));
 }
 
 async fn spawn_child_ctx(root: &Context) -> (cordis_core::Fiber, Context) {
@@ -59,20 +56,26 @@ async fn oneshot_interval_cron_and_schedule_in_emit_full_lifecycle() {
   let started: Arc<Mutex<Vec<TimerStartedPayload>>> = Arc::new(Mutex::new(Vec::new()));
   let completed: Arc<Mutex<Vec<TimerCompletedPayload>>> = Arc::new(Mutex::new(Vec::new()));
   let removed: Arc<Mutex<Vec<TimerRemovedPayload>>> = Arc::new(Mutex::new(Vec::new()));
+  let (start_tx, mut start_rx) = mpsc::unbounded_channel::<u64>();
+  let (comp_tx, mut comp_rx) = mpsc::unbounded_channel::<u64>();
+  let (rem_tx, mut rem_rx) = mpsc::unbounded_channel::<u64>();
 
   let s = Arc::clone(&started);
   let _d1 = root.on_default::<TimerStartedEvent, _>(move |p| {
     s.lock().unwrap().push(p.clone());
+    let _ = start_tx.send(p.job_id);
     Ok(())
   });
   let c = Arc::clone(&completed);
   let _d2 = root.on_default::<TimerCompletedEvent, _>(move |p| {
     c.lock().unwrap().push(p.clone());
+    let _ = comp_tx.send(p.job_id);
     Ok(())
   });
   let r = Arc::clone(&removed);
   let _d3 = root.on_default::<TimerRemovedEvent, _>(move |p| {
     r.lock().unwrap().push(p.clone());
+    let _ = rem_tx.send(p.job_id);
     Ok(())
   });
 
@@ -80,25 +83,27 @@ async fn oneshot_interval_cron_and_schedule_in_emit_full_lifecycle() {
   let h_after = timer.after_in(&root, ms(50), async {
     tokio::time::sleep(ms(10)).await;
   });
-  adv_y(50).await;
-  adv_y(10).await;
-  yield_until(|| removed.lock().unwrap().iter().any(|e| e.job_id == h_after.id()), "after_in removed").await;
+  tokio::time::advance(ms(50)).await;
+  recv_id(&mut start_rx, h_after.id(), "after_in started").await;
+  tokio::time::advance(ms(10)).await;
+  recv_id(&mut rem_rx, h_after.id(), "after_in removed").await;
 
   // 2. every_in (unnamed interval, manual cancel after 2 runs)
   let h_every = timer.every_in(&root, ms(30), || async {});
-  adv_y(30).await;
-  adv_y(30).await;
-  yield_until(|| completed.lock().unwrap().iter().filter(|e| e.job_id == h_every.id()).count() == 2, "every_in 2 runs").await;
+  tokio::time::advance(ms(30)).await;
+  recv_id(&mut comp_rx, h_every.id(), "every_in run 1").await;
+  tokio::time::advance(ms(30)).await;
+  recv_id(&mut comp_rx, h_every.id(), "every_in run 2").await;
   h_every.cancel();
-  yield_until(|| removed.lock().unwrap().iter().any(|e| e.job_id == h_every.id()), "every_in removed").await;
+  recv_id(&mut rem_rx, h_every.id(), "every_in removed").await;
 
   // 3. cron_in (every second)
   let cron = CronSchedule::parse("* * * * * *").unwrap();
   let h_cron = timer.cron_in(&root, cron, || async {});
-  adv_y(1_100).await;
-  yield_until(|| completed.lock().unwrap().iter().any(|e| e.job_id == h_cron.id()), "cron_in 1 run").await;
+  tokio::time::advance(ms(1_100)).await;
+  recv_id(&mut comp_rx, h_cron.id(), "cron_in 1 run").await;
   h_cron.cancel();
-  yield_until(|| removed.lock().unwrap().iter().any(|e| e.job_id == h_cron.id()), "cron_in removed").await;
+  recv_id(&mut rem_rx, h_cron.id(), "cron_in removed").await;
 
   // 4. schedule_in (named + grouped + max_runs + manual trigger)
   let h_sched = timer
@@ -107,16 +112,18 @@ async fn oneshot_interval_cron_and_schedule_in_emit_full_lifecycle() {
     })
     .unwrap();
   assert!(h_sched.trigger());
-  yield_n(8).await;
-  adv_y(5).await;
-  adv_y(100).await;
-  adv_y(5).await;
-  yield_until(|| removed.lock().unwrap().iter().any(|e| e.job_id == h_sched.id()), "schedule_in removed").await;
+  recv_id(&mut start_rx, h_sched.id(), "schedule_in manual run started").await;
+  tokio::time::advance(ms(5)).await;
+  recv_id(&mut comp_rx, h_sched.id(), "schedule_in manual run completed").await;
+  tokio::time::advance(ms(100)).await;
+  recv_id(&mut start_rx, h_sched.id(), "schedule_in scheduled run started").await;
+  tokio::time::advance(ms(5)).await;
+  recv_id(&mut rem_rx, h_sched.id(), "schedule_in removed").await;
 
   // 5. try_schedule_in (one-shot Ok)
   let h_try = timer.try_schedule_in(&root, TimerSchedule::After(ms(20)), JobOptions::new().with_name("try-ok").with_group("io"), || async { Ok::<(), CoreError>(()) }).unwrap();
-  adv_y(20).await;
-  yield_until(|| removed.lock().unwrap().iter().any(|e| e.job_id == h_try.id()), "try_schedule_in removed").await;
+  tokio::time::advance(ms(20)).await;
+  recv_id(&mut rem_rx, h_try.id(), "try_schedule_in removed").await;
 
   {
     let starts = started.lock().unwrap();
@@ -186,7 +193,14 @@ async fn failure_events_cover_error_panic_and_timeout() {
   let failed: Arc<Mutex<Vec<TimerFailedPayload>>> = Arc::new(Mutex::new(Vec::new()));
   let removed: Arc<Mutex<Vec<TimerRemovedPayload>>> = Arc::new(Mutex::new(Vec::new()));
   let observed_error_count = Arc::new(AtomicUsize::new(0));
+  let (start_tx, mut start_rx) = mpsc::unbounded_channel::<u64>();
+  let (fail_tx, mut fail_rx) = mpsc::unbounded_channel::<u64>();
+  let (rem_tx, mut rem_rx) = mpsc::unbounded_channel::<u64>();
 
+  let _d0 = root.on_default::<TimerStartedEvent, _>(move |p| {
+    let _ = start_tx.send(p.job_id);
+    Ok(())
+  });
   let f = Arc::clone(&failed);
   let ec = Arc::clone(&observed_error_count);
   let _d1 = root.on_default::<TimerFailedEvent, _>(move |p| {
@@ -194,11 +208,13 @@ async fn failure_events_cover_error_panic_and_timeout() {
       ec.store(h.error_count() as usize, Ordering::SeqCst);
     }
     f.lock().unwrap().push(p.clone());
+    let _ = fail_tx.send(p.job_id);
     Ok(())
   });
   let r = Arc::clone(&removed);
   let _d2 = root.on_default::<TimerRemovedEvent, _>(move |p| {
     r.lock().unwrap().push(p.clone());
+    let _ = rem_tx.send(p.job_id);
     Ok(())
   });
 
@@ -206,9 +222,10 @@ async fn failure_events_cover_error_panic_and_timeout() {
   let h_err = timer
     .try_schedule_in(&root, TimerSchedule::Every(ms(20)), JobOptions::new().with_name("err-job").with_max_consecutive_failures(2), || async { Err::<(), CoreError>(CoreError::custom("boom-err")) })
     .unwrap();
-  adv_y(20).await;
-  adv_y(20).await;
-  yield_until(|| removed.lock().unwrap().iter().any(|e| e.job_id == h_err.id()), "err-job removed").await;
+  tokio::time::advance(ms(20)).await;
+  recv_id(&mut fail_rx, h_err.id(), "err-job failure 1").await;
+  tokio::time::advance(ms(20)).await;
+  recv_id(&mut rem_rx, h_err.id(), "err-job removed").await;
 
   // 2. Panic (one-shot)
   let h_panic = timer
@@ -216,8 +233,8 @@ async fn failure_events_cover_error_panic_and_timeout() {
       panic!("kaboom-panic");
     })
     .unwrap();
-  adv_y(15).await;
-  yield_until(|| removed.lock().unwrap().iter().any(|e| e.job_id == h_panic.id()), "panic-job removed").await;
+  tokio::time::advance(ms(15)).await;
+  recv_id(&mut rem_rx, h_panic.id(), "panic-job removed").await;
 
   // 3. Timeout (one-shot with run_timeout)
   let h_timeout = timer
@@ -225,9 +242,10 @@ async fn failure_events_cover_error_panic_and_timeout() {
       std::future::pending::<()>().await;
     })
     .unwrap();
-  adv_y(10).await;
-  adv_y(25).await;
-  yield_until(|| removed.lock().unwrap().iter().any(|e| e.job_id == h_timeout.id()), "timeout-job removed").await;
+  tokio::time::advance(ms(10)).await;
+  recv_id(&mut start_rx, h_timeout.id(), "timeout-job started").await;
+  tokio::time::advance(ms(25)).await;
+  recv_id(&mut rem_rx, h_timeout.id(), "timeout-job removed").await;
 
   {
     let fails = failed.lock().unwrap();
@@ -323,14 +341,16 @@ async fn wildcard_stream_wait_for_when_and_priority_ordering() {
 
   let mut removed_stream = root.stream_default::<TimerRemovedEvent>().unwrap();
   let mut wild_stream = root.stream_pattern_default("timer/*").unwrap();
+  let wait_other = root.wait_for_when::<TimerRemovedEvent, _>(|p| p.name.as_deref() == Some("other-job"), EventOptions::default(), None);
   let wait_comp = root.wait_for_when::<TimerCompletedEvent, _>(|p| p.name.as_deref() == Some("target-job"), EventOptions::default(), None);
   let wait_fut = root.wait_for_when::<TimerRemovedEvent, _>(|p| p.name.as_deref() == Some("target-job"), EventOptions::default(), None);
 
   let _other = timer.schedule_in(&root, TimerSchedule::After(ms(10)), JobOptions::new().with_name("other-job"), || async {}).unwrap();
   let target = timer.schedule_in(&root, TimerSchedule::After(ms(25)), JobOptions::new().with_name("target-job"), || async {}).unwrap();
 
-  adv_y(10).await;
-  adv_y(15).await;
+  tokio::time::advance(ms(10)).await;
+  let _ = wait_other.await.unwrap();
+  tokio::time::advance(ms(15)).await;
 
   let waited_comp = wait_comp.await.unwrap();
   assert_eq!(waited_comp.job_id, target.id());
@@ -362,6 +382,9 @@ async fn reentrant_listeners_do_not_deadlock() {
   let ran = Arc::new(AtomicUsize::new(0));
   let resched_ran = Arc::new(AtomicUsize::new(0));
   let observed_jobs = Arc::new(AtomicUsize::new(0));
+  let trigger_done = Arc::new(Notify::new());
+  let reuse1_removed = Arc::new(Notify::new());
+  let resched_done = Arc::new(Notify::new());
 
   let h_pause_target: Arc<Mutex<Option<TimerHandle>>> = Arc::new(Mutex::new(None));
   let h_pause_c = Arc::clone(&h_pause_target);
@@ -381,20 +404,25 @@ async fn reentrant_listeners_do_not_deadlock() {
   // Re-schedule a job with the exact same name inside TimerRemovedEvent
   let root_c = root.clone();
   let rr = Arc::clone(&resched_ran);
+  let r1_rem = Arc::clone(&reuse1_removed);
+  let rd = Arc::clone(&resched_done);
   let resched_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
   let _d_rem = root.on_default::<TimerRemovedEvent, _>(move |p| {
     let _ = TimerService.jobs();
     if p.name.as_deref() == Some("reuse-name") && !resched_once.swap(true, Ordering::SeqCst) {
       assert!(!TimerService.has_job("reuse-name"));
       let rr2 = Arc::clone(&rr);
+      let rd2 = Arc::clone(&rd);
       TimerService
         .schedule_in(&root_c, TimerSchedule::After(ms(15)), JobOptions::new().with_name("reuse-name"), move || {
-          let rr3 = Arc::clone(&rr2);
+          let (rr3, rd3) = (Arc::clone(&rr2), Arc::clone(&rd2));
           async move {
             rr3.fetch_add(1, Ordering::SeqCst);
+            rd3.notify_one();
           }
         })
         .expect("re-scheduling same name in TimerRemovedEvent must succeed without DuplicateName");
+      r1_rem.notify_one();
     }
     Ok(())
   });
@@ -404,28 +432,34 @@ async fn reentrant_listeners_do_not_deadlock() {
   *h_pause_target.lock().unwrap() = Some(pausee.clone());
 
   let ran_c = Arc::clone(&ran);
+  let td_c = Arc::clone(&trigger_done);
   let _trigger = timer
     .schedule_in(&root, TimerSchedule::After(ms(10)), JobOptions::new().with_name("cancel-victim-trigger"), move || {
-      let r = Arc::clone(&ran_c);
+      let (r, td) = (Arc::clone(&ran_c), Arc::clone(&td_c));
       async move {
         r.fetch_add(1, Ordering::SeqCst);
+        td.notify_one();
       }
     })
     .unwrap();
 
   let _reuse = timer.schedule_in(&root, TimerSchedule::After(ms(20)), JobOptions::new().with_name("reuse-name"), || async {}).unwrap();
 
-  adv_y(10).await;
+  tokio::time::advance(ms(10)).await;
+  wait_notified(&trigger_done, "cancel-victim-trigger ran").await;
   assert!(victim.is_cancelled());
   assert!(pausee.is_paused());
   assert_eq!(ran.load(Ordering::SeqCst), 1);
   assert!(observed_jobs.load(Ordering::SeqCst) >= 1);
 
-  adv_y(10).await; // reuse-name #1 fires and re-schedules #2 for +15ms
-  adv_y(15).await; // reuse-name #2 fires
-  yield_until(|| resched_ran.load(Ordering::SeqCst) == 1, "re-scheduled job ran").await;
+  tokio::time::advance(ms(10)).await; // reuse-name #1 fires and re-schedules #2 for +15ms
+  wait_notified(&reuse1_removed, "reuse-name #1 removed").await;
+  tokio::time::advance(ms(15)).await; // reuse-name #2 fires
+  wait_notified(&resched_done, "re-scheduled job ran").await;
+  assert_eq!(resched_ran.load(Ordering::SeqCst), 1);
 
   pausee.cancel();
+  assert!(timer.wait_idle(Some(Duration::from_secs(1))).await);
   assert_eq!(timer.active_count(), 0);
   root.fiber().dispose().await.unwrap();
 }
@@ -447,6 +481,9 @@ async fn listener_error_and_panic_isolation() {
   let healthy_comps = Arc::new(AtomicUsize::new(0));
   let healthy_fails = Arc::new(AtomicUsize::new(0));
   let healthy_rems = Arc::new(AtomicUsize::new(0));
+  let (comp_tx, mut comp_rx) = mpsc::unbounded_channel::<u64>();
+  let (fail_tx, mut fail_rx) = mpsc::unbounded_channel::<u64>();
+  let rem_notify = Arc::new(Notify::new());
 
   let hs = Arc::clone(&healthy_starts);
   let _h1 = root.on_default::<TimerStartedEvent, _>(move |_| {
@@ -454,18 +491,22 @@ async fn listener_error_and_panic_isolation() {
     Ok(())
   });
   let hc = Arc::clone(&healthy_comps);
-  let _h2 = root.on_default::<TimerCompletedEvent, _>(move |_| {
+  let _h2 = root.on_default::<TimerCompletedEvent, _>(move |p| {
     hc.fetch_add(1, Ordering::SeqCst);
+    let _ = comp_tx.send(p.job_id);
     Ok(())
   });
   let hf = Arc::clone(&healthy_fails);
-  let _h3 = root.on_default::<TimerFailedEvent, _>(move |_| {
+  let _h3 = root.on_default::<TimerFailedEvent, _>(move |p| {
     hf.fetch_add(1, Ordering::SeqCst);
+    let _ = fail_tx.send(p.job_id);
     Ok(())
   });
   let hr = Arc::clone(&healthy_rems);
+  let rn = Arc::clone(&rem_notify);
   let _h4 = root.on_default::<TimerRemovedEvent, _>(move |_| {
     hr.fetch_add(1, Ordering::SeqCst);
+    rn.notify_one();
     Ok(())
   });
 
@@ -478,10 +519,12 @@ async fn listener_error_and_panic_isolation() {
     })
     .unwrap();
 
-  adv_y(20).await;
-  adv_y(20).await;
-  adv_y(20).await;
-  yield_until(|| healthy_rems.load(Ordering::SeqCst) == 1, "isolated job removed").await;
+  tokio::time::advance(ms(20)).await;
+  recv_id(&mut comp_rx, handle.id(), "isolated job run 1").await;
+  tokio::time::advance(ms(20)).await;
+  recv_id(&mut fail_rx, handle.id(), "isolated job run 2 failed").await;
+  tokio::time::advance(ms(20)).await;
+  wait_notified(&rem_notify, "isolated job removed").await;
 
   assert_eq!(handle.runs(), 3);
   assert_eq!(handle.error_count(), 1);
@@ -502,47 +545,69 @@ async fn removal_emitted_at_most_once_across_all_terminal_paths() {
   let _suppress_err = root.on_error(|_| Ok(()));
 
   let removals: Arc<Mutex<HashMap<u64, Vec<TimerRemovalReason>>>> = Arc::new(Mutex::new(HashMap::new()));
+  let (rem_tx, mut rem_rx) = mpsc::unbounded_channel::<u64>();
   let rc = Arc::clone(&removals);
   let _dr = root.on_default::<TimerRemovedEvent, _>(move |p| {
     rc.lock().unwrap().entry(p.job_id).or_default().push(p.reason);
+    let _ = rem_tx.send(p.job_id);
     Ok(())
   });
 
   // 1. Normal completion (named & unnamed one-shot)
   let h_norm_unnamed = timer.after_in(&root, ms(10), async {});
   let h_norm_named = timer.schedule_in(&root, TimerSchedule::After(ms(10)), JobOptions::new().with_name("norm-named"), || async {}).unwrap();
-  adv_y(10).await;
+  tokio::time::advance(ms(10)).await;
+  let mut norm_rem = [false, false];
+  while !(norm_rem[0] && norm_rem[1]) {
+    let id = tokio::time::timeout(Duration::from_secs(5), rem_rx.recv()).await.expect("timed out waiting for normal removals").expect("rem channel closed");
+    if id == h_norm_unnamed.id() {
+      norm_rem[0] = true;
+    } else if id == h_norm_named.id() {
+      norm_rem[1] = true;
+    }
+  }
 
   // 2. Manual cancel (waiting + repeated cancel calls)
   let h_cancel_wait = timer.after_in(&root, ms(500), async {});
   h_cancel_wait.cancel();
   h_cancel_wait.cancel();
+  recv_id(&mut rem_rx, h_cancel_wait.id(), "h_cancel_wait removed").await;
 
   // 3. Manual cancel while running
-  let running_flag = Arc::new(AtomicUsize::new(0));
-  let rf = Arc::clone(&running_flag);
+  let cancel_run_started = Arc::new(Notify::new());
+  let crs = Arc::clone(&cancel_run_started);
   let h_cancel_run = timer.after_in(&root, ms(10), async move {
-    rf.store(1, Ordering::SeqCst);
+    crs.notify_one();
     std::future::pending::<()>().await;
   });
-  adv_y(10).await;
-  yield_until(|| running_flag.load(Ordering::SeqCst) == 1, "h_cancel_run started").await;
+  tokio::time::advance(ms(10)).await;
+  wait_notified(&cancel_run_started, "h_cancel_run started").await;
   h_cancel_run.cancel();
   h_cancel_run.cancel();
-  yield_n(8).await;
+  recv_id(&mut rem_rx, h_cancel_run.id(), "h_cancel_run removed").await;
 
   // 4. cancel_by_name and cancel_group
   let h_cancel_name = timer.schedule_in(&root, TimerSchedule::Every(ms(100)), JobOptions::new().with_name("by-name"), || async {}).unwrap();
   assert!(timer.cancel_by_name("by-name"));
+  recv_id(&mut rem_rx, h_cancel_name.id(), "h_cancel_name removed").await;
   let h_cancel_grp = timer.schedule_in(&root, TimerSchedule::Every(ms(100)), JobOptions::new().with_group("grp-x"), || async {}).unwrap();
   assert_eq!(timer.cancel_group("grp-x"), 1);
+  recv_id(&mut rem_rx, h_cancel_grp.id(), "h_cancel_grp removed").await;
 
   // 5. Fiber disposal (waiting + running)
   let (child_fiber, child_ctx) = spawn_child_ctx(&root).await;
   let h_fiber_after = timer.after_in(&child_ctx, ms(500), async {});
   let h_fiber_every = timer.every_in(&child_ctx, ms(500), || async {});
   child_fiber.dispose().await.unwrap();
-  yield_n(8).await;
+  let mut fiber_rem = [false, false];
+  while !(fiber_rem[0] && fiber_rem[1]) {
+    let id = tokio::time::timeout(Duration::from_secs(5), rem_rx.recv()).await.expect("timed out waiting for fiber disposal removals").expect("rem channel closed");
+    if id == h_fiber_after.id() {
+      fiber_rem[0] = true;
+    } else if id == h_fiber_every.id() {
+      fiber_rem[1] = true;
+    }
+  }
 
   // Failed registration on disposed context must NOT emit any removal event
   let before_failed_reg: usize = removals.lock().unwrap().values().map(Vec::len).sum();
@@ -551,30 +616,40 @@ async fn removal_emitted_at_most_once_across_all_terminal_paths() {
 
   // 6. Max runs (including AllowAll overlap)
   let h_max = timer.schedule_in(&root, TimerSchedule::Every(ms(10)), JobOptions::new().with_max_runs(2).with_overlap(OverlapPolicy::AllowAll), || async {}).unwrap();
-  adv_y(10).await;
-  adv_y(10).await;
+  tokio::time::advance(ms(10)).await;
+  tokio::time::advance(ms(10)).await;
+  recv_id(&mut rem_rx, h_max.id(), "h_max removed").await;
 
   // 7. FailurePolicy::StopOnError
   let h_fail_stop = timer
     .try_schedule_in(&root, TimerSchedule::Every(ms(10)), JobOptions::new().with_failure_policy(FailurePolicy::StopOnError), || async { Err::<(), CoreError>(CoreError::custom("stop")) })
     .unwrap();
-  adv_y(10).await;
+  tokio::time::advance(ms(10)).await;
+  recv_id(&mut rem_rx, h_fail_stop.id(), "h_fail_stop removed").await;
 
   // 8. Drain (waiting job + in-flight cooperative job)
   let h_drain_wait = timer.after_in(&root, ms(500), async {});
-  let inflight_started = Arc::new(AtomicUsize::new(0));
+  let inflight_started = Arc::new(Notify::new());
   let isc = Arc::clone(&inflight_started);
   let h_drain_run = timer.every_in_with_context(&root, ms(10), move |jctx: JobContext| {
-    let f = Arc::clone(&isc);
+    let n = Arc::clone(&isc);
     async move {
-      f.store(1, Ordering::SeqCst);
+      n.notify_one();
       jctx.cancelled().await;
     }
   });
-  adv_y(10).await;
-  yield_until(|| inflight_started.load(Ordering::SeqCst) == 1, "h_drain_run started").await;
+  tokio::time::advance(ms(10)).await;
+  wait_notified(&inflight_started, "h_drain_run started").await;
   assert_eq!(timer.drain(Some(Duration::from_secs(5))).await, DrainOutcome::Idle);
-  yield_n(8).await;
+  let mut drain_rem = [false, false];
+  while !(drain_rem[0] && drain_rem[1]) {
+    let id = tokio::time::timeout(Duration::from_secs(5), rem_rx.recv()).await.expect("timed out waiting for drain removals").expect("rem channel closed");
+    if id == h_drain_wait.id() {
+      drain_rem[0] = true;
+    } else if id == h_drain_run.id() {
+      drain_rem[1] = true;
+    }
+  }
 
   let expected = [
     (h_norm_unnamed.id(), TimerRemovalReason::Completed),
