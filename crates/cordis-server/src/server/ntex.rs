@@ -135,6 +135,14 @@ impl PayloadSlab {
     };
     (idx, generation)
   }
+  #[inline]
+  fn release(&mut self, idx: u32) -> Option<PayloadEntry> {
+    let slot = &mut self.slots[idx as usize];
+    slot.generation = 0;
+    let old = slot.entry.take();
+    self.free.push(idx);
+    old
+  }
 }
 thread_local! {
   static THIS_THREAD_ID: ThreadId = std::thread::current().id();
@@ -260,18 +268,8 @@ impl Stream for SlabPayloadStream {
             match Pin::new(&mut entry.payload).poll_next(cx) {
               Poll::Pending => (Poll::Pending, None),
               Poll::Ready(Some(Ok(chunk))) => (Poll::Ready(Some(Ok(chunk))), None),
-              Poll::Ready(Some(Err(e))) => {
-                slot.generation = 0;
-                let old = slot.entry.take();
-                slab.free.push(idx);
-                (Poll::Ready(Some(Err(ServerError::internal(format!("payload read: {e}"))))), old)
-              }
-              Poll::Ready(None) => {
-                slot.generation = 0;
-                let old = slot.entry.take();
-                slab.free.push(idx);
-                (Poll::Ready(None), old)
-              }
+              Poll::Ready(Some(Err(e))) => (Poll::Ready(Some(Err(ServerError::internal(format!("payload read: {e}"))))), slab.release(idx)),
+              Poll::Ready(None) => (Poll::Ready(None), slab.release(idx)),
             }
           });
           drop(dropped);
@@ -348,34 +346,18 @@ impl Future for SlabReadAll {
             };
             while let Some(chunk) = entry.take_pre() {
               if limit.is_some_and(|max| acc.len().saturating_add(chunk.len()) > max) {
-                slot.generation = 0;
-                let old = slot.entry.take();
-                slab.free.push(idx);
-                return (Poll::Ready(Err(payload_too_large())), old);
+                return (Poll::Ready(Err(payload_too_large())), slab.release(idx));
               }
               acc.push(chunk);
             }
             loop {
               match Pin::new(&mut entry.payload).poll_next(cx) {
                 Poll::Pending => return (Poll::Pending, None),
-                Poll::Ready(None) => {
-                  slot.generation = 0;
-                  let old = slot.entry.take();
-                  slab.free.push(idx);
-                  return (Poll::Ready(Ok(())), old);
-                }
-                Poll::Ready(Some(Err(e))) => {
-                  slot.generation = 0;
-                  let old = slot.entry.take();
-                  slab.free.push(idx);
-                  return (Poll::Ready(Err(ServerError::internal(format!("payload read: {e}")))), old);
-                }
+                Poll::Ready(None) => return (Poll::Ready(Ok(())), slab.release(idx)),
+                Poll::Ready(Some(Err(e))) => return (Poll::Ready(Err(ServerError::internal(format!("payload read: {e}")))), slab.release(idx)),
                 Poll::Ready(Some(Ok(chunk))) => {
                   if limit.is_some_and(|max| acc.len().saturating_add(chunk.len()) > max) {
-                    slot.generation = 0;
-                    let old = slot.entry.take();
-                    slab.free.push(idx);
-                    return (Poll::Ready(Err(payload_too_large())), old);
+                    return (Poll::Ready(Err(payload_too_large())), slab.release(idx));
                   }
                   acc.push(chunk);
                 }

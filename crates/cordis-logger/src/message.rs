@@ -167,7 +167,7 @@ fn clamp_log_value_nested(val: LogValue, depth: usize, budget: &mut usize) -> Lo
 }
 
 #[inline]
-pub(crate) fn clamp_log_value(val: LogValue, depth: usize, budget: &mut usize) -> LogValue {
+fn clamp_log_value(val: LogValue, depth: usize, budget: &mut usize) -> LogValue {
   match val {
     LogValue::String(mut s) => {
       let max_len = MAX_LOG_STRING_BYTES.min(budget.saturating_sub(LOG_VALUE_BASE_BYTES));
@@ -409,15 +409,12 @@ impl<'de> Deserialize<'de> for Bindings {
 fn ser_arc_str<S: serde::Serializer>(s: &Arc<str>, ser: S) -> Result<S::Ok, S::Error> {
   ser.serialize_str(s)
 }
-
 fn de_arc_str<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Arc<str>, D::Error> {
   String::deserialize(de).map(Arc::from)
 }
-
 fn ser_opt_arc_str<S: serde::Serializer>(s: &Option<Arc<str>>, ser: S) -> Result<S::Ok, S::Error> {
   s.as_deref().serialize(ser)
 }
-
 fn de_opt_arc_str<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Arc<str>>, D::Error> {
   Option::<String>::deserialize(de).map(|opt| opt.map(Arc::from))
 }

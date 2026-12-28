@@ -376,18 +376,10 @@ impl Stream for MultipartStream {
         }
         StreamState::Active(mut active) => {
           let polled = match &mut active {
-            ActiveStream::Bytes(s) => s.as_mut().poll_next(cx).map(|opt| {
-              opt.map(|res| {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                  res.map(bytes_to_native)
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                  res
-                }
-              })
-            }),
+            #[cfg(not(target_arch = "wasm32"))]
+            ActiveStream::Bytes(s) => s.as_mut().poll_next(cx).map(|opt| opt.map(|res| res.map(bytes_to_native))),
+            #[cfg(target_arch = "wasm32")]
+            ActiveStream::Bytes(s) => s.as_mut().poll_next(cx),
             #[cfg(not(target_arch = "wasm32"))]
             ActiveStream::Native(s) => s.as_mut().poll_next(cx),
           };

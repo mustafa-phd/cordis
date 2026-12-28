@@ -444,43 +444,33 @@ impl LoggerService {
       Ok(())
     })
   }
-  pub fn set_buffer_capacity(&self, capacity: usize) {
+  fn update_buffer_limits(&self, capacity: Option<usize>, max_bytes: Option<usize>) {
     self.update_snapshot(|_, next| {
       let mut ring = lock(&self.inner.ring);
-      ring.max_records = capacity;
-      if capacity == 0 {
+      if let Some(c) = capacity {
+        ring.max_records = c;
+      }
+      if let Some(m) = max_bytes {
+        ring.max_bytes = m;
+      }
+      if ring.max_records == 0 || ring.max_bytes == 0 {
         ring.entries = VecDeque::new();
         ring.used_bytes = 0;
       } else {
-        while ring.entries.len() > capacity {
-          if let Some((_, old_bytes)) = ring.entries.pop_front() {
-            ring.used_bytes = ring.used_bytes.saturating_sub(old_bytes);
-          }
+        while ring.entries.len() > ring.max_records || ring.used_bytes > ring.max_bytes {
+          let Some((_, old_bytes)) = ring.entries.pop_front() else { break };
+          ring.used_bytes = ring.used_bytes.saturating_sub(old_bytes);
         }
       }
       next.buffer_enabled = ring.max_records > 0 && ring.max_bytes > 0;
       Some(())
     });
   }
+  pub fn set_buffer_capacity(&self, capacity: usize) {
+    self.update_buffer_limits(Some(capacity), None);
+  }
   pub fn set_buffer_max_bytes(&self, max_bytes: usize) {
-    self.update_snapshot(|_, next| {
-      let mut ring = lock(&self.inner.ring);
-      ring.max_bytes = max_bytes;
-      if max_bytes == 0 {
-        ring.entries = VecDeque::new();
-        ring.used_bytes = 0;
-      } else {
-        while ring.used_bytes > max_bytes {
-          if let Some((_, old_bytes)) = ring.entries.pop_front() {
-            ring.used_bytes = ring.used_bytes.saturating_sub(old_bytes);
-          } else {
-            break;
-          }
-        }
-      }
-      next.buffer_enabled = ring.max_records > 0 && ring.max_bytes > 0;
-      Some(())
-    });
+    self.update_buffer_limits(None, Some(max_bytes));
   }
   fn push_ring_buffer(&self, msg: Arc<Message>) {
     let cost = msg.approx_bytes();

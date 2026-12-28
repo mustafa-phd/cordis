@@ -18,23 +18,17 @@ impl fmt::Display for WireTypedError {
   }
 }
 impl std::error::Error for WireTypedError {}
-fn typed_io_err(kind: io::ErrorKind, code: HttpErrorCode, msg: impl Into<Cow<'static, str>>) -> io::Error {
+fn wire_io_err(kind: io::ErrorKind, code: HttpErrorCode, msg: impl Into<Cow<'static, str>>) -> io::Error {
   io::Error::new(kind, WireTypedError { code, msg: msg.into() })
 }
 pub(super) fn typed_conn_err(kind: io::ErrorKind, code: HttpErrorCode, msg: impl Into<Cow<'static, str>>) -> NtexError<ConnectError> {
-  io_err(typed_io_err(kind, code, msg))
-}
-fn io_err(e: io::Error) -> NtexError<ConnectError> {
-  NtexError::from(ConnectError::Io(e))
+  ConnectError::Io(wire_io_err(kind, code, msg)).into()
 }
 pub(super) fn conn_err(kind: io::ErrorKind, msg: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> NtexError<ConnectError> {
-  io_err(io::Error::new(kind, msg))
+  ConnectError::Io(io::Error::new(kind, msg)).into()
 }
 fn inv(m: &'static str) -> io::Error {
-  typed_io_err(io::ErrorKind::InvalidData, HttpErrorCode::ProtocolError, m)
-}
-fn hdr_too_large(m: &'static str) -> io::Error {
-  typed_io_err(io::ErrorKind::InvalidData, HttpErrorCode::HeaderSectionTooLarge, m)
+  wire_io_err(io::ErrorKind::InvalidData, HttpErrorCode::ProtocolError, m)
 }
 fn fmt_host(host: &str) -> String {
   if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_owned() }
@@ -159,7 +153,7 @@ impl FilterLayer for ProxyOriginPrefix {
             }
             ProxyWritePhase::ChunkTrailers => {
               let Some(lf) = memchr::memchr(b'\n', buf) else {
-                ensure!(buf.len() <= MAX_HEAD_BYTES, hdr_too_large("proxy trailer line too large"));
+                ensure!(buf.len() <= MAX_HEAD_BYTES, wire_io_err(io::ErrorKind::InvalidData, HttpErrorCode::HeaderSectionTooLarge, "proxy trailer line too large"));
                 break;
               };
               ensure!(lf > 0 && buf[lf - 1] == b'\r', inv("invalid trailer line ending"));
@@ -185,7 +179,9 @@ impl Decoder for ConnectCodec {
     let head_end = memchr::memchr_iter(b'\n', scan).find_map(|i| (i >= 3 && &scan[i - 3..=i] == b"\r\n\r\n").then_some(i - 3));
     let prefix = head_end.map_or(scan, |end| &scan[..end]);
     ensure!(!memchr::memchr_iter(b'\n', prefix).any(|i| i == 0 || prefix[i - 1] != b'\r'), inv("bare LF in proxy CONNECT response"));
-    let Some(end) = head_end else { return if src.len() > MAX_HEAD_BYTES { Err(hdr_too_large("proxy CONNECT response header too large")) } else { Ok(None) } };
+    let Some(end) = head_end else {
+      return if src.len() > MAX_HEAD_BYTES { Err(wire_io_err(io::ErrorKind::InvalidData, HttpErrorCode::HeaderSectionTooLarge, "proxy CONNECT response header too large")) } else { Ok(None) };
+    };
     let head_bytes = &scan[..end + 4];
     let (head_len, code, reason) = match parse_headers_grow(|hdrs| {
       let mut resp = httparse::Response::new(hdrs);
@@ -249,7 +245,7 @@ impl ProxyBase {
     #[cfg(feature = "tls")]
     if let Some(tls_cfg) = &self.proxy_tls {
       let domain = rustls::pki_types::ServerName::try_from(self.host.clone()).map_err(|_| conn_err(io::ErrorKind::InvalidInput, "invalid HTTPS proxy host"))?;
-      return Ok(ntex::tls::rustls::TlsClientFilter::create(io, std::sync::Arc::clone(tls_cfg), domain).await.map_err(io_err)?.seal());
+      return Ok(ntex::tls::rustls::TlsClientFilter::create(io, std::sync::Arc::clone(tls_cfg), domain).await.map_err(|e| NtexError::from(ConnectError::Io(e)))?.seal());
     }
     Ok(io.seal())
   }
@@ -280,10 +276,14 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for ProxyConnectConnector {
     let io = self.base.wrap_io(ctx.call(&self.base.tcp, self.base.connect_req()).await?).await?;
     let auth_hdr = self.auth.as_deref().map_or_else(String::new, |a| format!("Proxy-Authorization: {a}\r\n"));
     let wire = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{auth_hdr}\r\n");
-    io.encode_slice(wire.as_bytes()).map_err(io_err)?;
-    io.flush(true).await.map_err(io_err)?;
-    let (status, reason) = io.recv(&ConnectCodec).await.map_err(|e| io_err(e.into_inner()))?.ok_or_else(|| conn_err(io::ErrorKind::UnexpectedEof, "unexpected EOF reading proxy CONNECT response"))?;
-    ensure!(status == 200, io_err(io::Error::other(format!("proxy CONNECT to {authority} via {} failed with HTTP {status} {reason}", self.sanitized))));
+    io.encode_slice(wire.as_bytes()).map_err(|e| NtexError::from(ConnectError::Io(e)))?;
+    io.flush(true).await.map_err(|e| NtexError::from(ConnectError::Io(e)))?;
+    let (status, reason) = io
+      .recv(&ConnectCodec)
+      .await
+      .map_err(|e| NtexError::from(ConnectError::Io(e.into_inner())))?
+      .ok_or_else(|| conn_err(io::ErrorKind::UnexpectedEof, "unexpected EOF reading proxy CONNECT response"))?;
+    ensure!(status == 200, conn_err(io::ErrorKind::Other, format!("proxy CONNECT to {authority} via {} failed with HTTP {status} {reason}", self.sanitized)));
     Ok(io)
   }
 }

@@ -154,6 +154,17 @@ fn box_unit(f: impl Future<Output = ()> + Send + 'static) -> BoxFuture<'static, 
     RunOutcome::Completed
   })
 }
+macro_rules! repeat_in_pair {
+  ($plain:ident, $ctx_fn:ident, $ctx_doc:literal, $arg:ident: $arg_ty:ty, $spec:expr) => {
+    pub fn $plain<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, $arg: $arg_ty, task: F) -> TimerHandle {
+      schedule_repeat_job(ctx, $spec, None, ZeroArgTask(task)).unwrap_or(TimerHandle(None))
+    }
+    #[doc = $ctx_doc]
+    pub fn $ctx_fn<F: FnMut(JobContext) -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, $arg: $arg_ty, task: F) -> TimerHandle {
+      schedule_repeat_job(ctx, $spec, None, CtxTask(task)).unwrap_or(TimerHandle(None))
+    }
+  };
+}
 /// Stateless `"std:timer"` service delegating to a fiber-sharded per-runtime Tokio timer scheduler.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TimerService;
@@ -173,20 +184,14 @@ impl TimerService {
   pub fn after_in_with_context<F: FnOnce(JobContext) -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, delay: Duration, task: F) -> TimerHandle {
     schedule_after_job(ctx, AfterTask::WithContext(Box::new(move |jctx| box_unit(task(jctx)))), delay, None).unwrap_or(TimerHandle(None))
   }
-  pub fn every_in<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, period: Duration, task: F) -> TimerHandle {
-    schedule_repeat_job(ctx, RepeatSpec::Every(period.max(MIN_INTERVAL)), None, ZeroArgTask(task)).unwrap_or(TimerHandle(None))
-  }
-  /// Schedules a repeating interval timer job that receives a [`JobContext`] on each execution.
-  pub fn every_in_with_context<F: FnMut(JobContext) -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, period: Duration, task: F) -> TimerHandle {
-    schedule_repeat_job(ctx, RepeatSpec::Every(period.max(MIN_INTERVAL)), None, CtxTask(task)).unwrap_or(TimerHandle(None))
-  }
-  pub fn cron_in<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, schedule: CronSchedule, task: F) -> TimerHandle {
-    schedule_repeat_job(ctx, RepeatSpec::Cron(Box::new((schedule, NONE_TS))), None, ZeroArgTask(task)).unwrap_or(TimerHandle(None))
-  }
-  /// Schedules a repeating cron timer job that receives a [`JobContext`] on each execution.
-  pub fn cron_in_with_context<F: FnMut(JobContext) -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, schedule: CronSchedule, task: F) -> TimerHandle {
-    schedule_repeat_job(ctx, RepeatSpec::Cron(Box::new((schedule, NONE_TS))), None, CtxTask(task)).unwrap_or(TimerHandle(None))
-  }
+  repeat_in_pair!(
+    every_in, every_in_with_context, "Schedules a repeating interval timer job that receives a [`JobContext`] on each execution.",
+    period: Duration, RepeatSpec::Every(period.max(MIN_INTERVAL))
+  );
+  repeat_in_pair!(
+    cron_in, cron_in_with_context, "Schedules a repeating cron timer job that receives a [`JobContext`] on each execution.",
+    schedule: CronSchedule, RepeatSpec::Cron(Box::new((schedule, NONE_TS)))
+  );
   fn schedule_inner<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'static, Out: IntoRunOutcome + Send + 'static>(
     ctx: &Context, schedule: TimerSchedule, options: JobOptions, task: T, wrap_after: impl FnOnce(T) -> AfterTask,
   ) -> Result<TimerHandle, ScheduleError> {
@@ -197,32 +202,37 @@ impl TimerService {
       TimerSchedule::Cron(cron) => schedule_repeat_job(ctx, RepeatSpec::Cron(Box::new((apply_cron_options(cron, extra.as_deref())?, NONE_TS))), extra, task),
     }
   }
+  fn schedule_zero<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = Out> + Send + 'static, Out: IntoRunOutcome + Send + 'static>(
+    ctx: &Context, schedule: TimerSchedule, options: JobOptions, task: F,
+  ) -> Result<TimerHandle, ScheduleError> {
+    Self::schedule_inner(ctx, schedule, options, ZeroArgTask(task), |mut t| AfterTask::Outcome(Box::pin(async move { (t.0)().await.into_run_outcome() })))
+  }
+  fn schedule_ctx<F: FnMut(JobContext) -> Fut + Send + 'static, Fut: Future<Output = Out> + Send + 'static, Out: IntoRunOutcome + Send + 'static>(
+    ctx: &Context, schedule: TimerSchedule, options: JobOptions, task: F,
+  ) -> Result<TimerHandle, ScheduleError> {
+    Self::schedule_inner(ctx, schedule, options, CtxTask(task), |mut t| AfterTask::WithContext(Box::new(move |jctx| Box::pin(async move { (t.0)(jctx).await.into_run_outcome() }))))
+  }
   pub fn schedule_in<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(
     &self, ctx: &Context, schedule: TimerSchedule, options: JobOptions, task: F,
   ) -> Result<TimerHandle, ScheduleError> {
-    Self::schedule_inner(ctx, schedule, options, ZeroArgTask(task), |mut t| {
-      AfterTask::Outcome(Box::pin(async move {
-        (t.0)().await;
-        RunOutcome::Completed
-      }))
-    })
+    Self::schedule_zero(ctx, schedule, options, task)
   }
   /// Schedules an infallible timer job with options that receives a [`JobContext`] on each execution.
   pub fn schedule_in_with_context<F: FnMut(JobContext) -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(
     &self, ctx: &Context, schedule: TimerSchedule, options: JobOptions, task: F,
   ) -> Result<TimerHandle, ScheduleError> {
-    Self::schedule_inner(ctx, schedule, options, CtxTask(task), |mut t| AfterTask::WithContext(Box::new(move |jctx| box_unit((t.0)(jctx)))))
+    Self::schedule_ctx(ctx, schedule, options, task)
   }
   pub fn try_schedule_in<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = Result<(), E>> + Send + 'static, E: Into<CoreError> + Send + 'static>(
     &self, ctx: &Context, schedule: TimerSchedule, options: JobOptions, task: F,
   ) -> Result<TimerHandle, ScheduleError> {
-    Self::schedule_inner(ctx, schedule, options, ZeroArgTask(task), |mut t| AfterTask::Outcome(Box::pin(async move { (t.0)().await.into_run_outcome() })))
+    Self::schedule_zero(ctx, schedule, options, task)
   }
   /// Schedules a fallible timer job with options that receives a [`JobContext`] on each execution.
   pub fn try_schedule_in_with_context<F: FnMut(JobContext) -> Fut + Send + 'static, Fut: Future<Output = Result<(), E>> + Send + 'static, E: Into<CoreError> + Send + 'static>(
     &self, ctx: &Context, schedule: TimerSchedule, options: JobOptions, task: F,
   ) -> Result<TimerHandle, ScheduleError> {
-    Self::schedule_inner(ctx, schedule, options, CtxTask(task), |mut t| AfterTask::WithContext(Box::new(move |jctx| Box::pin(async move { (t.0)(jctx).await.into_run_outcome() }))))
+    Self::schedule_ctx(ctx, schedule, options, task)
   }
   pub fn job(&self, id: u64) -> Option<TimerHandle> {
     current_scheduler().and_then(|s| (id != 0).then(|| s.job_by_id(id)).flatten())

@@ -338,50 +338,39 @@ async fn run_fallbacks(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &
   Ok(false)
 }
 #[inline]
+async fn invoke_route_cascade(state: &Arc<ServerState>, entry: &Arc<RouteEntry>, req: Request, res: &Response, next: RouteNext) -> Res<Option<HttpResponseData>> {
+  let (h, rc, rsc) = (Arc::clone(&entry.1), req.clone(), res.clone());
+  let p = Arc::new(ServerRouteRequestPayload { req, res: res.clone(), route: Arc::clone(&entry.0) });
+  state
+    .ctx
+    .cascade_async::<ServerRouteRequestEvent, _>(p, move || {
+      Box::pin(async move {
+        Ok(h(rc, rsc.clone(), next).await.map(|opt| {
+          if let Some(d) = opt {
+            rsc.apply_data(d);
+          }
+        }))
+      }) as BoxFuture<'static, _>
+    })
+    .await
+    .map_err(ServerError::from)??;
+  Ok(None)
+}
+#[inline]
 async fn invoke_route_entry_mut(state: &Arc<ServerState>, entry: &Arc<RouteEntry>, req: Request, res: &Response, next: RouteNext, dl: &mut RequestDeadline) -> Res<Option<HttpResponseData>> {
-  bail_if!(!state.ctx.has_hooks_of::<ServerRouteRequestEvent>(), with_route_timeout_mut(entry.0.options.timeout_ms, dl, (entry.1)(req, res.clone(), next)).await);
-  with_route_timeout_mut(entry.0.options.timeout_ms, dl, async {
-    let (h, rc, rsc) = (Arc::clone(&entry.1), req.clone(), res.clone());
-    let p = Arc::new(ServerRouteRequestPayload { req, res: res.clone(), route: Arc::clone(&entry.0) });
-    state
-      .ctx
-      .cascade_async::<ServerRouteRequestEvent, _>(p, move || {
-        Box::pin(async move {
-          Ok(h(rc, rsc.clone(), next).await.map(|opt| {
-            if let Some(d) = opt {
-              rsc.apply_data(d);
-            }
-          }))
-        }) as BoxFuture<'static, _>
-      })
-      .await
-      .map_err(ServerError::from)??;
-    Ok(None)
-  })
-  .await
+  if !state.ctx.has_hooks_of::<ServerRouteRequestEvent>() {
+    with_route_timeout_mut(entry.0.options.timeout_ms, dl, (entry.1)(req, res.clone(), next)).await
+  } else {
+    with_route_timeout_mut(entry.0.options.timeout_ms, dl, invoke_route_cascade(state, entry, req, res, next)).await
+  }
 }
 #[inline]
 async fn invoke_route_entry(state: &Arc<ServerState>, entry: &Arc<RouteEntry>, req: Request, res: &Response, next: RouteNext, dl: &RequestDeadline) -> Res<Option<HttpResponseData>> {
-  bail_if!(!state.ctx.has_hooks_of::<ServerRouteRequestEvent>(), with_route_timeout(entry.0.options.timeout_ms, dl, (entry.1)(req, res.clone(), next)).await);
-  with_route_timeout(entry.0.options.timeout_ms, dl, async {
-    let (h, rc, rsc) = (Arc::clone(&entry.1), req.clone(), res.clone());
-    let p = Arc::new(ServerRouteRequestPayload { req, res: res.clone(), route: Arc::clone(&entry.0) });
-    state
-      .ctx
-      .cascade_async::<ServerRouteRequestEvent, _>(p, move || {
-        Box::pin(async move {
-          Ok(h(rc, rsc.clone(), next).await.map(|opt| {
-            if let Some(d) = opt {
-              rsc.apply_data(d);
-            }
-          }))
-        }) as BoxFuture<'static, _>
-      })
-      .await
-      .map_err(ServerError::from)??;
-    Ok(None)
-  })
-  .await
+  if !state.ctx.has_hooks_of::<ServerRouteRequestEvent>() {
+    with_route_timeout(entry.0.options.timeout_ms, dl, (entry.1)(req, res.clone(), next)).await
+  } else {
+    with_route_timeout(entry.0.options.timeout_ms, dl, invoke_route_cascade(state, entry, req, res, next)).await
+  }
 }
 fn resolve_other_methods(state: &ServerState, req: &Request, res: &Response, is_options: bool, has_route_check: bool, other_methods: Vec<RouteCandidate<'_>>) -> Res<bool> {
   let mut allowed = BTreeSet::new();

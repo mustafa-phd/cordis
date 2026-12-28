@@ -44,6 +44,8 @@ pub enum RotationPolicy {
 }
 impl RotationPolicy {
   const UNITS: [(&str, u64); 3] = [("gb", 1024 * 1024 * 1024), ("mb", 1024 * 1024), ("kb", 1024)];
+  const PLAIN: [Self; 4] = [Self::None, Self::Daily, Self::Hourly, Self::Minutely];
+  const SIZED: [fn(u64) -> Self; 4] = [Self::Size, Self::DailyOrSize, Self::HourlyOrSize, Self::MinutelyOrSize];
   const fn parts(self) -> (&'static str, u64, Option<u64>) {
     match self {
       Self::None => ("none", 0, None),
@@ -58,7 +60,7 @@ impl RotationPolicy {
   }
   pub fn parse(raw: &str) -> Result<Self, String> {
     let (err, t) = (|| format!("invalid log rotation policy \"{raw}\""), raw.trim());
-    if let Some(p) = [("none", Self::None), ("daily", Self::Daily), ("hourly", Self::Hourly), ("minutely", Self::Minutely)].into_iter().find_map(|(k, v)| t.eq_ignore_ascii_case(k).then_some(v)) {
+    if let Some(p) = Self::PLAIN.into_iter().find(|p| t.eq_ignore_ascii_case(p.parts().0)) {
       return Ok(p);
     }
     let (pfx, s) = t.split_once(':').map(|(a, b)| (a, b.trim())).ok_or_else(err)?;
@@ -66,10 +68,7 @@ impl RotationPolicy {
     let (n, u) = (s[..split].parse::<u64>().map_err(|_| err())?, s[split..].trim());
     let mult = if u.is_empty() || u.eq_ignore_ascii_case("b") { 1 } else { Self::UNITS.iter().find_map(|&(k, m)| u.eq_ignore_ascii_case(k).then_some(m)).ok_or_else(err)? };
     let b = n.checked_mul(mult).filter(|&b| b > 0).ok_or_else(err)?;
-    [("size", Self::Size(b)), ("daily-or-size", Self::DailyOrSize(b)), ("hourly-or-size", Self::HourlyOrSize(b)), ("minutely-or-size", Self::MinutelyOrSize(b))]
-      .into_iter()
-      .find_map(|(k, v)| pfx.eq_ignore_ascii_case(k).then_some(v))
-      .ok_or_else(err)
+    Self::SIZED.into_iter().map(|ctor| ctor(b)).find(|p| pfx.eq_ignore_ascii_case(p.parts().0)).ok_or_else(err)
   }
 }
 impl std::str::FromStr for RotationPolicy {

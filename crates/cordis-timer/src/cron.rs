@@ -615,16 +615,21 @@ fn parse_range(s: &str, field: u8, full: &str, min: u32, max: u32, label: &str) 
   let v = parse_u32(s, field, full)?;
   (v >= min && v <= max).then_some(v).ok_or_else(|| CronError(format!("value {v} out of range for {label} ({min}..={max})")))
 }
-fn parse_u32(s: &str, field: u8, full: &str) -> Result<u32, CronError> {
-  let bytes = s.as_bytes();
+pub(crate) fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
   if let Some(v) = try_parse_small_uint(bytes) {
-    return Ok(v);
+    return Some(v);
   }
-  ensure!(!bytes.is_empty(), invalid_tok(full, field));
-  bytes.iter().try_fold(0u32, |val, &b| {
-    let d = b.wrapping_sub(b'0');
-    (d <= 9).then(|| val.checked_mul(10)?.checked_add(u32::from(d))).flatten().ok_or_else(|| invalid_tok(full, field))
-  })
+  (!bytes.is_empty())
+    .then(|| {
+      bytes.iter().try_fold(0u32, |val, &b| {
+        let d = b.wrapping_sub(b'0');
+        (d <= 9).then(|| val.checked_mul(10)?.checked_add(u32::from(d))).flatten()
+      })
+    })
+    .flatten()
+}
+fn parse_u32(s: &str, field: u8, full: &str) -> Result<u32, CronError> {
+  parse_ascii_u32(s.as_bytes()).ok_or_else(|| invalid_tok(full, field))
 }
 #[inline]
 pub(crate) fn div_euclid_pos(v: i64, d: i64) -> i64 {

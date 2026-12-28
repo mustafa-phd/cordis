@@ -35,7 +35,14 @@ impl CookieOptions {
   pub fn new() -> Self {
     Self::default()
   }
-  cookie_opt_setters!(some: with_path(p: impl Into<String>) => path = p.into(); with_domain(d: impl Into<String>) => domain = d.into(); with_max_age(secs: i64) => max_age = secs; with_expires(unix_secs: u64) => expires = unix_secs; with_same_site(ss: SameSite) => same_site = ss);
+  cookie_opt_setters!(
+    some:
+      with_path(p: impl Into<String>) => path = p.into();
+      with_domain(d: impl Into<String>) => domain = d.into();
+      with_max_age(secs: i64) => max_age = secs;
+      with_expires(unix_secs: u64) => expires = unix_secs;
+      with_same_site(ss: SameSite) => same_site = ss
+  );
   cookie_opt_setters!(val: with_http_only(http_only: bool) => http_only; with_secure(secure: bool) => secure; with_partitioned(partitioned: bool) => partitioned);
 }
 #[inline]

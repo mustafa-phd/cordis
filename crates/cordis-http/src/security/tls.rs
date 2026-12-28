@@ -146,7 +146,11 @@ impl HttpTlsConfig {
     copy: [require_pq_kex: bool => with_require_pq_kex, use_webpki_roots: bool => with_webpki_roots, session_cache_capacity: usize => with_session_cache_capacity];
     opt: [min_tls_version: TlsVersion => with_min_tls_version, max_tls_version: TlsVersion => with_max_tls_version];
     slice: [custom_ca_certs_pem => with_custom_ca_pem, custom_ca_certs_der => with_custom_ca_der];
-    id: [with_client_identity_pem(c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) => from_pem, with_client_identity_pem_bundle(p: impl Into<Vec<u8>>) => from_pem_bundle, with_client_identity_der(c: Vec<Vec<u8>>, k: impl Into<Vec<u8>>) => from_der]
+    id: [
+      with_client_identity_pem(c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) => from_pem,
+      with_client_identity_pem_bundle(p: impl Into<Vec<u8>>) => from_pem_bundle,
+      with_client_identity_der(c: Vec<Vec<u8>>, k: impl Into<Vec<u8>>) => from_der
+    ]
   );
   pub fn client_identity(&self) -> Option<&ClientIdentity> {
     self.client_identity.as_ref()

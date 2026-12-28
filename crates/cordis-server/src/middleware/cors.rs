@@ -38,26 +38,6 @@ impl Default for CorsConfig {
 mod native {
   use super::{CorsConfig, OriginPolicy};
   use ntex::http::header::*;
-  #[inline]
-  fn is_valid_simple_dns_origin(origin: &str) -> bool {
-    let Some(auth) = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://")) else { return false };
-    let (host, port) = auth.split_once(':').map_or((auth, None), |(h, p)| (h, Some(p)));
-    let b = host.as_bytes();
-    bail_if!(port.is_some_and(|p| cordis_http::parse_port_bytes(p.as_bytes()).is_none()) || b.is_empty() || b.len() > 253, false);
-    let (mut label_start, mut i) = (0usize, 0usize);
-    while i <= b.len() {
-      if i == b.len() || b[i] == b'.' {
-        let l = i - label_start;
-        bail_if!(l == 0 || l > 63 || b[label_start] == b'-' || b[i - 1] == b'-', false);
-        bail_if!(i == b.len(), b[label_start].is_ascii_lowercase());
-        label_start = i + 1;
-      } else {
-        bail_if!(!(b[i].is_ascii_lowercase() || b[i].is_ascii_digit() || b[i] == b'-'), false);
-      }
-      i += 1;
-    }
-    false
-  }
   enum CompiledOrigin {
     Any,
     Reflect,
@@ -109,13 +89,12 @@ mod native {
         CompiledOrigin::SmallList(l) => l.iter().find_map(|(k, hv)| (k.as_ref() == origin).then(|| hv.clone())),
         CompiledOrigin::MapList(m) => m.get(origin).cloned(),
         CompiledOrigin::Reflect => {
-          let ok = is_valid_simple_dns_origin(origin)
-            || (!origin.is_empty()
-              && !origin.bytes().any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b',' | b'\\' | b'@' | b'?' | b'#'))
-              && origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://")).is_some_and(|a| !a.is_empty() && !a.contains('/'))
-              && url::Url::parse(origin).is_ok_and(|u| {
-                matches!(u.scheme(), "http" | "https") && u.has_host() && u.username().is_empty() && u.password().is_none() && u.path() == "/" && u.query().is_none() && u.fragment().is_none()
-              }));
+          let ok = !origin.is_empty()
+            && !origin.bytes().any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b',' | b'\\' | b'@' | b'?' | b'#'))
+            && origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://")).is_some_and(|a| !a.is_empty() && !a.contains('/'))
+            && url::Url::parse(origin).is_ok_and(|u| {
+              matches!(u.scheme(), "http" | "https") && u.has_host() && u.username().is_empty() && u.password().is_none() && u.path() == "/" && u.query().is_none() && u.fragment().is_none()
+            });
           ok.then(|| HeaderValue::from_bytes(origin.as_bytes()).ok()).flatten()
         }
       }
