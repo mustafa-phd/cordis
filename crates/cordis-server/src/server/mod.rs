@@ -10,6 +10,7 @@ use ::ntex::http::header::{HeaderName, HeaderValue};
 use cordis_core::lock::{lock, read, write};
 use cordis_core::{Context, EffectOutput, FastBuildHasher, Service};
 use futures_util::future::BoxFuture;
+pub(crate) use ntex::NtexPayloadHandle;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::{any::TypeId, collections::HashMap, future::Future, time::Duration};
