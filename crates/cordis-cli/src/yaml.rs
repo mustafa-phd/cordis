@@ -106,8 +106,9 @@ pub fn parse_yaml_with_limits(content: &str, max_nodes: usize, max_bytes: usize)
   WARM_OBJECT_HASH_SEED.call_once(|| {
     let _ = ConfigObject::from_entries((0..9).map(|i| (i.to_string(), ConfigValue::Null)).collect());
   });
-  let (mut errors, mut stack, mut anchors, mut root, mut root_pos) = (Vec::new(), Vec::with_capacity(8), FxHashMap::<usize, (ConfigValue, usize, usize)>::default(), None, None);
+  let (mut errors, mut stack, mut anchors, mut root, mut root_pos) = (Vec::new(), Vec::with_capacity(8), FxHashMap::<usize, (ConfigValue, usize, usize, usize)>::default(), None, None);
   let (mut node_budget, mut byte_budget) = (max_nodes, max_bytes);
+  let depth_lim_err = |span| YamlError::at(format!("YAML nesting depth limit exceeded (max {MAX_EVAL_DEPTH})"), span);
   let node_lim_err = |span| YamlError::at(format!("YAML node limit exceeded (max {max_nodes})"), span);
   let byte_lim_err = |span| YamlError::at(format!("YAML expanded byte limit exceeded (max {max_bytes})"), span);
   for item in Parser::new_from_str(content) {
@@ -125,11 +126,15 @@ pub fn parse_yaml_with_limits(content: &str, max_nodes: usize, max_bytes: usize)
     match event {
       Event::Nothing | Event::StreamStart | Event::StreamEnd | Event::DocumentStart(_) | Event::DocumentEnd => {}
       Event::Alias(aid) => {
-        let Some((anchored, node_count, byte_size)) = anchors.get(&aid) else {
+        let Some((anchored, node_count, byte_size, anchored_depth)) = anchors.get(&aid) else {
           errors.push(YamlError::at(format!("Unresolved alias #{aid}"), span));
           push_val(ConfigValue::Null, &mut stack, &mut root);
           continue;
         };
+        if stack.len().saturating_add(*anchored_depth) > MAX_EVAL_DEPTH {
+          errors.push(depth_lim_err(span));
+          break;
+        }
         if *node_count > node_budget {
           errors.push(node_lim_err(span));
           break;
@@ -178,12 +183,12 @@ pub fn parse_yaml_with_limits(content: &str, max_nodes: usize, max_bytes: usize)
           *pk = Some(("<<".to_owned(), false));
           continue;
         }
-        (aid != 0).then(|| anchors.insert(aid, (val.clone(), 1, scalar_byte_cost(&val))));
+        (aid != 0).then(|| anchors.insert(aid, (val.clone(), 1, scalar_byte_cost(&val), 0)));
         push_val(val, &mut stack, &mut root);
       }
       Event::SequenceStart(aid, ref tag) | Event::MappingStart(aid, ref tag) => {
         if stack.len() >= MAX_EVAL_DEPTH {
-          errors.push(YamlError::at(format!("YAML nesting depth limit exceeded (max {MAX_EVAL_DEPTH})"), span));
+          errors.push(depth_lim_err(span));
           break;
         }
         if node_budget == 0 {
@@ -210,12 +215,14 @@ pub fn parse_yaml_with_limits(content: &str, max_nodes: usize, max_bytes: usize)
           Frame::Map(entries, merges, _, aid) => {
             let mut obj = ConfigObject::from_entries(entries);
             let mut merge_err = None;
+            let mut budgets = (node_budget, byte_budget);
             for m in &merges {
-              if let Err(err) = apply_merge(&mut obj, m, &mut node_budget, &mut byte_budget, max_nodes, max_bytes, span) {
+              if let Err(err) = apply_merge(&mut obj, m, stack.len(), &mut budgets, (max_nodes, max_bytes), span) {
                 merge_err = Some(err);
                 break;
               }
             }
+            (node_budget, byte_budget) = budgets;
             if let Some(err) = merge_err {
               errors.push(err);
               break;
@@ -224,8 +231,8 @@ pub fn parse_yaml_with_limits(content: &str, max_nodes: usize, max_bytes: usize)
           }
         };
         if aid != 0 {
-          let (nodes, bytes) = subtree_cost(&val, max_nodes.saturating_add(1), max_bytes.saturating_add(1));
-          anchors.insert(aid, (val.clone(), nodes, bytes));
+          let (nodes, bytes, depth) = subtree_cost(&val, max_nodes.saturating_add(1), max_bytes.saturating_add(1));
+          anchors.insert(aid, (val.clone(), nodes, bytes, depth));
         }
         push_val(val, &mut stack, &mut root);
       }
@@ -435,23 +442,28 @@ fn scalar_key(val: ConfigValue) -> (String, bool) {
     _ => (String::new(), false),
   }
 }
-fn apply_merge(target: &mut ConfigObject, val: &ConfigValue, node_budget: &mut usize, byte_budget: &mut usize, max_nodes: usize, max_bytes: usize, span: Span) -> Result<(), YamlError> {
+fn apply_merge(target: &mut ConfigObject, val: &ConfigValue, depth: usize, budgets: &mut (usize, usize), limits: (usize, usize), span: Span) -> Result<(), YamlError> {
   let items = match val {
     ConfigValue::Object(_) => std::slice::from_ref(val),
     ConfigValue::Array(items) => items.as_slice(),
     _ => return Ok(()),
   };
+  let (node_budget, byte_budget) = budgets;
+  let (max_nodes, max_bytes) = limits;
   for (k, v) in items.iter().filter_map(ConfigValue::as_object_ref).flatten() {
     if target.contains_key(k.as_str()) {
       continue;
     }
-    let (entry_nodes, val_bytes) = subtree_cost(v, node_budget.saturating_add(1), byte_budget.saturating_add(1));
+    let (entry_nodes, val_bytes, val_depth) = subtree_cost(v, node_budget.saturating_add(1), byte_budget.saturating_add(1));
     if entry_nodes > *node_budget {
       return Err(YamlError::at(format!("YAML node limit exceeded (max {max_nodes})"), span));
     }
     let entry_bytes = val_bytes.saturating_add(k.len());
     if entry_bytes > *byte_budget {
       return Err(YamlError::at(format!("YAML expanded byte limit exceeded (max {max_bytes})"), span));
+    }
+    if depth.saturating_add(1).saturating_add(val_depth) > MAX_EVAL_DEPTH {
+      return Err(YamlError::at(format!("YAML nesting depth limit exceeded (max {MAX_EVAL_DEPTH})"), span));
     }
     *node_budget -= entry_nodes;
     *byte_budget -= entry_bytes;
@@ -477,20 +489,22 @@ fn scalar_byte_cost(val: &ConfigValue) -> usize {
     _ => 0,
   })
 }
-fn subtree_cost(val: &ConfigValue, node_cap: usize, byte_cap: usize) -> (usize, usize) {
-  let false = (node_cap == 0 || byte_cap == 0) else { return (0, 0) };
-  let (mut nodes, mut bytes) = (1usize, scalar_byte_cost(val).min(byte_cap));
+fn subtree_cost(val: &ConfigValue, node_cap: usize, byte_cap: usize) -> (usize, usize, usize) {
+  let false = (node_cap == 0 || byte_cap == 0) else { return (0, 0, 0) };
+  let is_container = matches!(val, ConfigValue::Array(_) | ConfigValue::Object(_));
+  let (mut nodes, mut bytes, mut max_child_depth) = (1usize, scalar_byte_cost(val).min(byte_cap), 0usize);
   if nodes >= node_cap || bytes >= byte_cap {
-    return (nodes, bytes);
+    return (nodes, bytes, usize::from(is_container));
   }
   let mut add_entry = |key_len: usize, v: &ConfigValue| {
     bytes = bytes.saturating_add(key_len).min(byte_cap);
     if nodes >= node_cap || bytes >= byte_cap {
       return true;
     }
-    let (cn, cb) = subtree_cost(v, node_cap - nodes, byte_cap - bytes);
+    let (cn, cb, cd) = subtree_cost(v, node_cap - nodes, byte_cap - bytes);
     nodes = nodes.saturating_add(cn).min(node_cap);
     bytes = bytes.saturating_add(cb).min(byte_cap);
+    max_child_depth = max_child_depth.max(cd);
     nodes >= node_cap || bytes >= byte_cap
   };
   match val {
@@ -502,7 +516,7 @@ fn subtree_cost(val: &ConfigValue, node_cap: usize, byte_cap: usize) -> (usize, 
     }
     _ => {}
   }
-  (nodes, bytes)
+  (nodes, bytes, if is_container { max_child_depth.saturating_add(1) } else { 0 })
 }
 pub(crate) fn parse_top_level_array(filename: &str, content: &str) -> Result<Vec<ConfigValue>, Vec<YamlError>> {
   let mut doc = parse_yaml(content);

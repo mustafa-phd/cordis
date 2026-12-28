@@ -2434,3 +2434,51 @@ allowed_provides: *shared_inject
   assert!(manifest.inject.len() == 1 && manifest.inject.contains("my-custom-svc"));
   assert!(manifest.allowed_provides.len() == 1 && manifest.allowed_provides.contains("my-custom-svc"));
 }
+
+#[test]
+fn parse_yaml_rejects_alias_and_merge_key_depth_bypass_and_allows_exact_boundary() {
+  // Chained anchored arrays exceeding MAX_EVAL_DEPTH while staying well within node and byte budgets.
+  let mut chained = format!("a0: &a0 {}1{}\n", "[".repeat(50), "]".repeat(50));
+  for i in 1..=3 {
+    chained.push_str(&format!("a{i}: &a{i} {}*a{}{}\n", "[".repeat(50), i - 1, "]".repeat(50)));
+  }
+  let chained_doc = parse_yaml(&chained);
+  assert!(
+    chained_doc.errors.iter().any(|e| e.message.contains("YAML nesting depth limit exceeded") && e.message.contains(&MAX_EVAL_DEPTH.to_string())),
+    "expected depth limit error for chained anchors, got: {:?}",
+    chained_doc.errors
+  );
+
+  // Merge-key alias exceeding MAX_EVAL_DEPTH within node and byte budgets.
+  let merge_depth_yaml = format!("base: &base\n  deep: {}1{}\nwrapper: {}{{<<: *base}}{}\n", "[".repeat(40), "]".repeat(40), "[".repeat(24), "]".repeat(24));
+  let merge_doc = parse_yaml(&merge_depth_yaml);
+  assert!(
+    merge_doc.errors.iter().any(|e| e.message.contains("YAML nesting depth limit exceeded") && e.message.contains(&MAX_EVAL_DEPTH.to_string())),
+    "expected depth limit error for merge-key alias, got: {:?}",
+    merge_doc.errors
+  );
+
+  // Exact MAX_EVAL_DEPTH (64) boundary: root map (1) + 33 outer arrays + anchored 30-level array = 64.
+  let exact_container = format!("base: &base {}1{}\nexact: {}*base{}\n", "[".repeat(30), "]".repeat(30), "[".repeat(MAX_EVAL_DEPTH - 31), "]".repeat(MAX_EVAL_DEPTH - 31));
+  let exact_doc = parse_yaml(&exact_container);
+  assert!(exact_doc.errors.is_empty(), "exact 64-level container alias should pass: {:?}", exact_doc.errors);
+
+  // One level deeper (65) must fail with a depth-limit error.
+  let over_container = format!("base: &base {}1{}\nover: {}*base{}\n", "[".repeat(30), "]".repeat(30), "[".repeat(MAX_EVAL_DEPTH - 30), "]".repeat(MAX_EVAL_DEPTH - 30));
+  let over_doc = parse_yaml(&over_container);
+  assert!(
+    over_doc.errors.iter().any(|e| e.message.contains("YAML nesting depth limit exceeded") && e.message.contains(&MAX_EVAL_DEPTH.to_string())),
+    "65-level container alias must fail: {:?}",
+    over_doc.errors
+  );
+
+  // Scalar alias (depth 0) at exact depth 64 (root map (1) + 63 arrays = 64) must succeed.
+  let scalar_at_64 = format!("s: &s 42\nleaf: {}*s{}\n", "[".repeat(MAX_EVAL_DEPTH - 1), "]".repeat(MAX_EVAL_DEPTH - 1));
+  let scalar_doc = parse_yaml(&scalar_at_64);
+  assert!(scalar_doc.errors.is_empty(), "scalar alias at depth 64 should pass: {:?}", scalar_doc.errors);
+  let mut cur = scalar_doc.value.get("leaf").unwrap();
+  for _ in 0..(MAX_EVAL_DEPTH - 1) {
+    cur = &cur.as_array().unwrap()[0];
+  }
+  assert_eq!(cur, &cfg_val!(42));
+}
