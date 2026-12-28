@@ -305,3 +305,161 @@ async fn non_replayable_request_stream_fails_over_across_connect_attempts() {
   assert_eq!(resp.text().await.unwrap(), "hello-stream-failover");
   transport.close();
 }
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+#[tokio::test]
+async fn pooled_streaming_codecs_roundtrip_empty_single_multi_and_early_drop() {
+  use bytes::Bytes;
+  use cordis_http::{CompressionEncoding, HttpError, HttpErrorCode, codec};
+  use futures_util::{StreamExt, stream};
+
+  let all_encs = [CompressionEncoding::Gzip, CompressionEncoding::Deflate, CompressionEncoding::Zstd, CompressionEncoding::Br];
+  let payload_a: Vec<u8> = (0..320).flat_map(|i| format!("alpha-record-{i:04}:payload-data;").into_bytes()).collect();
+  let payload_b: Vec<u8> = (0..180).flat_map(|i| format!("beta-stream-{i:04}:distinct-content!").into_bytes()).collect();
+
+  let collect_stream = |enc: CompressionEncoding, chunks: Vec<Bytes>, yield_between: bool| async move {
+    let inp = stream::unfold((0usize, chunks), move |(idx, chunks)| async move {
+      if idx >= chunks.len() {
+        return None;
+      }
+      if yield_between {
+        tokio::task::yield_now().await;
+      }
+      let c = chunks[idx].clone();
+      Some((Ok::<Bytes, std::io::Error>(c), (idx + 1, chunks)))
+    });
+    let mut cs = codec::compress_stream_native(enc, Box::pin(inp), 16 * 1024, std::convert::identity);
+    let mut out = Vec::new();
+    while let Some(part) = cs.next().await {
+      out.extend_from_slice(&part.unwrap());
+    }
+    out
+  };
+
+  for enc in all_encs {
+    // 1. Empty stream (single-batch fast path with 0 bytes)
+    let empty_comp = collect_stream(enc, Vec::new(), false).await;
+    assert!(!empty_comp.is_empty(), "{enc:?}: empty stream should emit valid framing");
+    if enc == CompressionEncoding::Gzip {
+      assert_eq!(&empty_comp[..10], &[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255]);
+      assert_eq!(&empty_comp[empty_comp.len() - 8..], &[0u8; 8]);
+    }
+    assert!(codec::decompress_bytes(enc, &empty_comp, Some(1024), Some(100)).unwrap().is_empty());
+
+    // 2. Single-chunk stream (single-batch fast path)
+    let single_comp = collect_stream(enc, vec![Bytes::copy_from_slice(&payload_a)], false).await;
+    assert_eq!(codec::decompress_bytes(enc, &single_comp, Some(1024 * 1024), Some(100)).unwrap(), payload_a);
+
+    // 3. Multi-chunk stream across .await points (pooled streaming encoder)
+    let parts_a: Vec<Bytes> = payload_a.chunks(1024).map(Bytes::copy_from_slice).collect();
+    let multi_comp = collect_stream(enc, parts_a, true).await;
+    if enc == CompressionEncoding::Gzip {
+      assert_eq!(&multi_comp[..10], &[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255]);
+      let isize_val = u32::from_le_bytes(multi_comp[multi_comp.len() - 4..].try_into().unwrap());
+      assert_eq!(isize_val, payload_a.len() as u32);
+    }
+    assert_eq!(codec::decompress_bytes(enc, &multi_comp, Some(1024 * 1024), Some(100)).unwrap(), payload_a);
+
+    // 4. Early stream drop must reset pooled encoder with zero data leakage into next stream
+    {
+      let leaked = Bytes::from_static(b"SECRET-PREFIX-MUST-NOT-LEAK-INTO-NEXT-STREAM");
+      let inp = stream::unfold(0u8, move |st| {
+        let leaked = leaked.clone();
+        async move {
+          tokio::task::yield_now().await;
+          if st == 0 { Some((Ok::<Bytes, std::io::Error>(leaked), 1)) } else { std::future::pending().await }
+        }
+      });
+      let mut cs = codec::compress_stream_native(enc, Box::pin(inp), 16 * 1024, std::convert::identity);
+      let _ = futures_util::FutureExt::now_or_never(cs.next());
+      drop(cs);
+    }
+    let parts_b: Vec<Bytes> = payload_b.chunks(512).map(Bytes::copy_from_slice).collect();
+    let after_drop = collect_stream(enc, parts_b, true).await;
+    assert_eq!(codec::decompress_bytes(enc, &after_drop, Some(1024 * 1024), Some(100)).unwrap(), payload_b);
+  }
+
+  // 5. Pooled Deflate decoder handles alternating zlib, raw deflate, gzip, and ratio rejection
+  let zlib_comp = codec::compress_bytes(CompressionEncoding::Deflate, &payload_a).unwrap();
+  let raw_comp = zlib_comp[2..zlib_comp.len() - 4].to_vec();
+  let gz_comp = codec::compress_bytes(CompressionEncoding::Gzip, &payload_b).unwrap();
+  for (enc, data, exp) in [
+    (CompressionEncoding::Deflate, zlib_comp.as_slice(), payload_a.as_slice()),
+    (CompressionEncoding::Deflate, raw_comp.as_slice(), payload_a.as_slice()),
+    (CompressionEncoding::Gzip, gz_comp.as_slice(), payload_b.as_slice()),
+  ] {
+    let mid = data.len() / 2;
+    let chunks: Vec<Result<Bytes, HttpError>> = vec![Ok(Bytes::copy_from_slice(&data[..mid])), Ok(Bytes::copy_from_slice(&data[mid..]))];
+    let mut ds = codec::decompress_stream(stream::iter(chunks), &[enc], Some(1024 * 1024), Some(100), std::convert::identity).unwrap();
+    let mut out = Vec::new();
+    while let Some(c) = ds.next().await {
+      out.extend_from_slice(&c.unwrap());
+    }
+    assert_eq!(out.as_slice(), exp);
+  }
+
+  // Ratio rejection on streaming deflate
+  let zeros = vec![0u8; 256 * 1024];
+  let bomb = codec::compress_bytes(CompressionEncoding::Deflate, &zeros).unwrap();
+  let mut ds = codec::decompress_stream(stream::iter(vec![Ok::<Bytes, HttpError>(Bytes::from(bomb))]), &[CompressionEncoding::Deflate], None, Some(10), std::convert::identity).unwrap();
+  let mut err = None;
+  while let Some(item) = ds.next().await {
+    if let Err(e) = item {
+      err = Some(e);
+      break;
+    }
+  }
+  assert_eq!(err.expect("ratio bomb must fail").code(), Some(HttpErrorCode::DecodeError));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn owned_headers_transfer_and_redirect_replay_preserve_semantics() {
+  use cordis_http::{HttpConfig, RedirectMode};
+  use std::sync::{Arc, Mutex};
+
+  // 1. write_owned_to_ntex works for both unique and shared HttpHeaders into empty and non-empty maps
+  let mut hdrs = HttpHeaders::new();
+  for i in 0..8 {
+    hdrs.set(format!("x-custom-{i}"), format!("val-{i}"));
+  }
+  let mut dst = ntex::http::HeaderMap::new();
+  hdrs.clone().write_owned_to_ntex(&mut dst);
+  assert_eq!(dst.len(), 8);
+  assert_eq!(dst.get("x-custom-7").and_then(|v| v.to_str().ok()), Some("val-7"));
+
+  let mut dst_unique = ntex::http::HeaderMap::new();
+  hdrs.write_owned_to_ntex(&mut dst_unique);
+  assert_eq!(dst_unique.len(), 8);
+  assert_eq!(dst_unique.get("x-custom-0").and_then(|v| v.to_str().ok()), Some("val-0"));
+
+  // 2. Shared base headers with static default content-type + 307 replay + 303 downgrade
+  let seen = Arc::new(Mutex::new(Vec::<(String, String, Option<String>, Vec<u8>)>::new()));
+  let seen_c = Arc::clone(&seen);
+  let srv = crate::common::RouteServer::new()
+    .route("/redir-307", |_| crate::common::RouteAction::redirect(307, "/target"))
+    .route("/redir-303", |_| crate::common::RouteAction::redirect(303, "/target"))
+    .route("/target", move |r| {
+      seen_c.lock().unwrap().push((r.method.clone(), r.path.clone(), r.header("content-type").map(str::to_owned), r.body.clone()));
+      crate::common::RouteAction::ok(b"done")
+    })
+    .spawn()
+    .await;
+
+  let mut cfg = HttpConfig::new().base_url(srv.url());
+  for i in 0..8 {
+    cfg = cfg.header(format!("x-base-{i}"), format!("b-{i}"));
+  }
+  let (_ctx, http) = crate::common::http_client(cfg);
+  let r307 = http.post("/redir-307").body("payload-307").send().await.unwrap();
+  assert_eq!((r307.status, r307.status_text.as_ref(), r307.text().await.unwrap().as_str()), (200, "OK", "done"));
+  let r303 = http.post("/redir-303").body("payload-303").send().await.unwrap();
+  assert_eq!((r303.status, r303.status_text.as_ref(), r303.text().await.unwrap().as_str()), (200, "OK", "done"));
+  let rman = http.post("/redir-307").redirect(RedirectMode::Manual).body("no-follow").send().await.unwrap();
+  assert_eq!(rman.status, 307);
+
+  let log = seen.lock().unwrap();
+  assert_eq!(log.len(), 2);
+  assert_eq!((log[0].0.as_str(), log[0].2.as_deref(), log[0].3.as_slice()), ("POST", Some("text/plain; charset=utf-8"), b"payload-307".as_slice()));
+  assert_eq!((log[1].0.as_str(), log[1].2.as_deref(), log[1].3.as_slice()), ("GET", None, b"".as_slice()));
+}

@@ -5,7 +5,7 @@ use crate::security::{DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, HttpTlsConfig, S
 #[cfg(feature = "tls")]
 use crate::security::{cached_http_rustls_client_config, cached_http_rustls_client_config_with_digest, validated_tls_cache_builds, validated_tls_cache_hits, validated_tls_cache_len};
 use crate::settings::{DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, duration_to_ms};
-use crate::{AsciiStr, error::HttpError, error::HttpErrorCode, headers::HttpHeaders, url::sanitize_parsed_url};
+use crate::{AsciiStr, error::HttpError, error::HttpErrorCode, headers::HttpHeaders, url::sanitize_parsed_url, url::sanitize_parsed_url_owned};
 use cordis_core::{AbortSignal, LruCache};
 use futures_util::{FutureExt, StreamExt, future, stream, stream::FuturesUnordered};
 use ntex::client::{Client, ClientConfig, error::ClientError, error::ConnectError as ClientConnectError};
@@ -328,8 +328,9 @@ fn build_ntex_client<F: Filter, C: Service<SharedCfg, Connect<ntex::url::Url>, R
   let b = if with_tls { b.tls_connector(TimeoutConnector(TlsConnector::from(Arc::clone(tls)).connector(conn), connect_timeout_ms)) } else { b };
   b.build(cfg)
 }
+#[allow(clippy::large_enum_variant)]
 enum WorkerCmd {
-  Fetch { url: Url, init: Box<FetchInit>, tls: TlsArg, tls_digest: Option<[u8; 32]>, reply: oneshot::Sender<Result<HttpResponse, HttpError>> },
+  Fetch { url: Url, init: FetchInit, tls: TlsArg, tls_digest: Option<[u8; 32]>, reply: oneshot::Sender<Result<HttpResponse, HttpError>> },
   Shutdown,
 }
 #[derive(Clone)]
@@ -436,7 +437,7 @@ impl NtexHttpTransport {
             let env = WorkerEnv { pool, authority_targets, preconnected, next_ticket, race_io_cfg, dns, pin_ttl, pool_idle_timeout, pool_max_idle_per_host };
             while let Some(cmd) = rx.recv().await {
               match cmd {
-                WorkerCmd::Fetch { url, init, tls, tls_digest, reply } => drop(ntex::rt::spawn(execute_fetch(env.clone(), url, *init, tls, tls_digest, reply))),
+                WorkerCmd::Fetch { url, init, tls, tls_digest, reply } => drop(ntex::rt::spawn(execute_fetch(env.clone(), url, init, tls, tls_digest, reply))),
                 WorkerCmd::Shutdown => return (env.pool.borrow_mut().drain_all(), *env.authority_targets.borrow_mut() = AuthorityTargets::default(), env.preconnected.borrow_mut().clear()).1,
               }
             }
@@ -502,7 +503,7 @@ impl HttpTransport for NtexHttpTransport {
       url.port_or_known_default().unwrap_or(0).hash(&mut h);
       (h.finish() as usize) % n
     };
-    if let Err(mpsc::error::SendError(WorkerCmd::Fetch { url, init, .. })) = workers[slot].send(WorkerCmd::Fetch { url, init: Box::new(init), tls, tls_digest, reply: tx }) {
+    if let Err(mpsc::error::SendError(WorkerCmd::Fetch { url, init, .. })) = workers[slot].send(WorkerCmd::Fetch { url, init, tls, tls_digest, reply: tx }) {
       return Box::pin(async move { Err(net_err(&init.method, url.as_str(), "worker unavailable")) });
     }
     Box::pin(async move { rx.await.unwrap_or_else(|_| Err(net_err("GET", "", "worker dropped reply"))) })
@@ -727,7 +728,6 @@ fn get_or_build_client(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef<
   })
 }
 async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsArg, tls_digest: Option<[u8; 32]>, mut reply: oneshot::Sender<Result<HttpResponse, HttpError>>) {
-  let url_str = sanitize_parsed_url(&url);
   let head_fut = async {
     crate::client::check_abort(init.signal.as_ref())?;
     ensure!(
@@ -746,11 +746,19 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       (ensure!(!addrs.iter().any(|sa| is_blocked_ip(sa.ip(), init.allow_loopback)), ssrf_err("target resolves to a blocked IP address")), Some(addrs)).1
     } else {
       let host = url.host_str().ok_or_else(|| ssrf_err("missing target host"))?;
-      Some(env.dns.resolve_host_port_with_loopback(host, url.port_or_known_default().unwrap_or(80), init.allow_loopback).await.map_err(|e| classify_ssrf_error(&e, &init.method, &url_str, false))?)
+      Some(
+        env
+          .dns
+          .resolve_host_port_with_loopback(host, url.port_or_known_default().unwrap_or(80), init.allow_loopback)
+          .await
+          .map_err(|e| classify_ssrf_error(&e, &init.method, &sanitize_parsed_url(&url), false))?,
+      )
     };
-    ensure!(!resolved_pinned.as_ref().is_some_and(Vec::is_empty), HttpError::with_code(HttpErrorCode::DnsError, &init.method, &url_str, "no addresses", None));
+    ensure!(!resolved_pinned.as_ref().is_some_and(Vec::is_empty), HttpError::with_code(HttpErrorCode::DnsError, init.method.as_ref(), &sanitize_parsed_url(&url), "no addresses", None));
     let resolved_proxy_addr = match (&init.proxy, init.block_private_ips) {
-      (Some(p), true) => env.dns.resolve_host_port_with_loopback(&p.host, p.port, init.allow_loopback).await.map_err(|e| classify_ssrf_error(&e, &init.method, &url_str, true))?.into_iter().next(),
+      (Some(p), true) => {
+        env.dns.resolve_host_port_with_loopback(&p.host, p.port, init.allow_loopback).await.map_err(|e| classify_ssrf_error(&e, &init.method, &sanitize_parsed_url(&url), true))?.into_iter().next()
+      }
       _ => None,
     };
     if !init.headers.is_empty() {
@@ -784,13 +792,17 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
     let (target_host, target_port) = (url.host_str().unwrap_or(""), url.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 }));
     let ka_lifetime =
       Duration::from_secs(if init.block_private_ips && !no_ka && !env.pin_ttl.is_zero() { env.pin_ttl.as_secs().clamp(1, u16::MAX as u64).min(u64::from(idle_secs)) } else { u64::from(idle_secs) });
-    let send_once = |client: &Client, body: RequestBody, addr: Option<SocketAddr>| {
+    let send_once = |client: &Client, body: RequestBody, addr: Option<SocketAddr>, headers: Option<HttpHeaders>, fallback_headers: &HttpHeaders| {
       let req = client.request(method.clone(), url.as_str());
       let req = if force_close { req.force_close() } else { req };
       let mut req = if let Some(a) = addr { req.address(a) } else { req };
-      init.headers.write_to_ntex(req.headers_mut());
+      if let Some(h) = headers {
+        h.write_owned_to_ntex(req.headers_mut());
+      } else {
+        fallback_headers.write_to_ntex(req.headers_mut());
+      }
       proxy_auth.and_then(|a| HeaderValue::from_bytes(a.as_bytes()).ok()).into_iter().for_each(|hv| req.headers_mut().append(PROXY_AUTHORIZATION, hv));
-      (init.keep_alive == Some(false) && !init.headers.as_ntex().contains_key(&CONNECTION)).then(|| req.headers_mut().append(CONNECTION, HeaderValue::from_static("close")));
+      (init.keep_alive == Some(false) && !req.headers().contains_key(&CONNECTION)).then(|| req.headers_mut().append(CONNECTION, HeaderValue::from_static("close")));
       async move {
         match body {
           RequestBody::Empty => req.send().await,
@@ -805,7 +817,7 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
     let headers_dl = req_timeout.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
     let remaining_to = || {
       let Some((dl, ms)) = headers_dl.zip(req_timeout) else { return Ok(None) };
-      dl.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).map(|rem| Some((rem, ms))).ok_or_else(|| HttpError::timeout(&init.method, &url_str, ms))
+      dl.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).map(|rem| Some((rem, ms))).ok_or_else(|| HttpError::timeout(init.method.as_ref(), &sanitize_parsed_url(&url), ms))
     };
     let mut _preconnect_guard = None;
     let auth_key = AuthorityKeyRef(shared_pool_key, is_https, AsciiStr(target_host), target_port);
@@ -833,10 +845,10 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
           race_to,
           init.signal.as_ref(),
           &init.method,
-          &url_str,
+          &sanitize_parsed_url(&url),
         )
         .await?
-        .map_err(|e| classify_io_error(&e, &init.method, &url_str, connect_timeout))?;
+        .map_err(|e| classify_io_error(&e, &init.method, &sanitize_parsed_url(&url), connect_timeout))?;
         let ticket = env.next_ticket.get().wrapping_add(1);
         env.next_ticket.set(ticket);
         env.preconnected.borrow_mut().entry(win_addr).or_default().push((ticket, io));
@@ -852,13 +864,18 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       let isolation = if no_ka { None } else { env.authority_targets.borrow_mut().resolve(AuthorityKeyRef(shared_pool_key, is_https, AsciiStr(target_host), target_port), addr, ka_lifetime) };
       let client = get_or_build_client(&env, &init, ClientPoolKeyRef(shared_pool_key.0, shared_pool_key.1, isolation), &tls);
       let take_body = |b: &mut RequestBody, clone: bool| if clone { b.try_clone_replayable().unwrap_or_else(|| std::mem::take(b)) } else { std::mem::take(b) };
-      let res = match run_with_timeout_and_abort(send_once(&client, take_body(&mut init.body, !is_last || can_retry_stale), addr), attempt_to, init.signal.as_ref(), &init.method, &url_str).await {
+      let move_hdrs = is_last && !can_retry_stale;
+      let owned_hdrs = move_hdrs.then(|| std::mem::take(&mut init.headers));
+      let send_fut = send_once(&client, take_body(&mut init.body, !is_last || can_retry_stale), addr, owned_hdrs, &init.headers);
+      let res = match run_with_timeout_and_abort(send_fut, attempt_to, init.signal.as_ref(), &init.method, url.as_str()).await {
         Ok(Err(e))
           if can_retry_stale
             && (matches!(&*e, ClientError::Connect(ntex::client::error::ConnectError::Disconnected(None)))
               || matches!(&*e, ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io_e))) | ClientError::Send(io_e) if matches!(io_e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionAborted))) =>
         {
-          run_with_timeout_and_abort(send_once(&client, take_body(&mut init.body, true), addr), remaining_to()?, init.signal.as_ref(), &init.method, &url_str).await
+          let retry_hdrs = is_last.then(|| std::mem::take(&mut init.headers));
+          let retry_fut = send_once(&client, take_body(&mut init.body, !is_last), addr, retry_hdrs, &init.headers);
+          run_with_timeout_and_abort(retry_fut, remaining_to()?, init.signal.as_ref(), &init.method, url.as_str()).await
         }
         other => other,
       };
@@ -868,11 +885,12 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
         break;
       }
     }
-    let mut resp =
-      last_res.ok_or_else(|| net_err(&init.method, &url_str, "no target addresses attempted"))??.map_err(|e| classify_client_error(&e, &init.method, &url_str, req_timeout, connect_timeout))?;
+    let mut resp = last_res
+      .ok_or_else(|| net_err(&init.method, &sanitize_parsed_url(&url), "no target addresses attempted"))??
+      .map_err(|e| classify_client_error(&e, &init.method, &sanitize_parsed_url(&url), req_timeout, connect_timeout))?;
     ensure!(
       !resp.headers().get_all(&TRANSFER_ENCODING).any(|v| !v.to_str().is_ok_and(|s| s.trim().eq_ignore_ascii_case("chunked"))),
-      HttpError::with_code(HttpErrorCode::ProtocolError, &init.method, &url_str, "unsupported Transfer-Encoding header", None)
+      HttpError::with_code(HttpErrorCode::ProtocolError, init.method.as_ref(), &sanitize_parsed_url(&url), "unsupported Transfer-Encoding header", None)
     );
     use ntex::http::Version as V;
     let http_version = [(V::HTTP_09, HttpVersion::Http09), (V::HTTP_10, HttpVersion::Http10), (V::HTTP_11, HttpVersion::Http11), (V::HTTP_2, HttpVersion::Http2), (V::HTTP_3, HttpVersion::Http3)]
@@ -883,14 +901,15 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       Some(url::Host::Ipv6(ip)) => Some(SocketAddr::new(ip.into(), target_port)),
       _ => None,
     });
-    let (status, status_text) = (resp.status().as_u16(), resp.status().canonical_reason().unwrap_or("").to_owned());
+    let (status, status_text) = (resp.status().as_u16(), resp.status().canonical_reason().unwrap_or(""));
     let resp_headers = HttpHeaders::from_ntex_owned(std::mem::take(resp.headers_mut()));
     let is_upgrade = status == 101 || resp_headers.as_ntex().get_all(&CONNECTION).any(|v| v.to_str().is_ok_and(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))));
     let decl_len = resp_headers.get_ntex_first(&CONTENT_LENGTH).and_then(|v| v.trim().parse::<u64>().ok());
     let is_empty = method == Method::HEAD || matches!(status, 204 | 304) || (decl_len == Some(0) && !resp_headers.contains_ntex(&TRANSFER_ENCODING));
-    let mut out = remote_addr
-      .into_iter()
-      .fold(http_version.into_iter().fold(HttpResponse::empty(status, status_text).with_url(url_str.clone()).with_headers(resp_headers), HttpResponse::with_version), HttpResponse::with_remote_addr);
+    let mut out = remote_addr.into_iter().fold(
+      http_version.into_iter().fold(HttpResponse::empty(status, status_text).with_url(sanitize_parsed_url_owned(url)).with_headers(resp_headers), HttpResponse::with_version),
+      HttpResponse::with_remote_addr,
+    );
     out.body.set_declared_content_length(decl_len);
     Ok((resp, out, is_empty, is_upgrade, decl_len))
   };
@@ -916,7 +935,7 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
         }
       }
       Some(Some(Ok(_))) => {}
-      Some(Some(Err(e))) => break immediate_err = Some(classify_payload_error(&e, &init.method, &url_str, init.body_timeout)),
+      Some(Some(Err(e))) => break immediate_err = Some(classify_payload_error(&e, &init.method, &out.url, init.body_timeout)),
     }
   }
   let set_body = |out: &mut HttpResponse, mut b: ResponseBody| (b.set_declared_content_length(decl_len), out.body = b).1;
@@ -941,6 +960,7 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
     }
   });
   set_body(&mut out, if chunks.is_empty() { ResponseBody::from_stream(rx_stream) } else { ResponseBody::from_stream(buf_stream(chunks).chain(rx_stream)) });
+  let url_str = out.url.clone();
   bail_if!(reply.send(Ok(out)).is_err());
   let bt = init.body_timeout.filter(|&ms| ms > 0);
   let mut body_sleep = bt.map(|ms| Box::pin(tokio::time::sleep(Duration::from_millis(ms))));
