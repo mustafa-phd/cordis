@@ -2868,3 +2868,128 @@ async fn local_walk_follow_symlinks_filter_entry_called_once_with_resolved_type(
     assert!(pruned.contains(&"dangling".to_string()));
   }
 }
+
+#[tokio::test]
+async fn local_watcher_idle_disposal_debounce_flush_and_overflow() {
+  struct DropNotify(Option<oneshot::Sender<()>>);
+  impl Drop for DropNotify {
+    fn drop(&mut self) {
+      if let Some(tx) = self.0.take() {
+        let _ = tx.send(());
+      }
+    }
+  }
+
+  let fs = local_fs();
+
+  // 1. Idle watcher with debounce_ms = 5000ms must wake and exit worker thread promptly on dispose.
+  {
+    let dir = TestDir::new("watch-idle-dispose");
+    let (exit_tx, exit_rx) = oneshot::channel();
+    let guard = Arc::new(DropNotify(Some(exit_tx)));
+    let wh = WatchHarness::start(
+      &fs,
+      &dir.url(""),
+      WatchOptions {
+        debounce_ms: Some(5_000),
+        filter: Some(WatchFilter::Predicate(Arc::new(move |_, _| {
+          let _keep = &guard;
+          true
+        }))),
+        recursive: true,
+      },
+    )
+    .await;
+    let started = std::time::Instant::now();
+    wh.dispose();
+    tokio::time::timeout(Duration::from_secs(2), exit_rx).await.expect("idle watcher worker did not exit promptly").unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2), "idle watcher took {:?} to exit", started.elapsed());
+  }
+
+  // 2. Watcher blocked on a 5000ms debounce timer must also wake and exit promptly on dispose.
+  {
+    let dir = TestDir::new("watch-pending-dispose");
+    let (exit_tx, exit_rx) = oneshot::channel();
+    let (seen_tx, seen_rx) = oneshot::channel();
+    let seen_tx = std::sync::Mutex::new(Some(seen_tx));
+    let guard = Arc::new(DropNotify(Some(exit_tx)));
+    let wh = WatchHarness::start(
+      &fs,
+      &dir.url(""),
+      WatchOptions {
+        debounce_ms: Some(5_000),
+        filter: Some(WatchFilter::Predicate(Arc::new(move |rel, _| {
+          let _keep = &guard;
+          if rel.ends_with("pending.txt")
+            && let Some(tx) = seen_tx.lock().unwrap().take()
+          {
+            let _ = tx.send(());
+          }
+          true
+        }))),
+        recursive: true,
+      },
+    )
+    .await;
+    dir.write("pending.txt", "queued");
+    tokio::time::timeout(Duration::from_secs(3), seen_rx).await.expect("worker did not receive pending event").unwrap();
+    let started = std::time::Instant::now();
+    wh.dispose();
+    tokio::time::timeout(Duration::from_secs(2), exit_rx).await.expect("debouncing watcher worker did not exit promptly").unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2), "debouncing watcher took {:?} to exit", started.elapsed());
+  }
+
+  // 3. Events flush accurately at a debounce deadline > 50ms.
+  {
+    let dir = TestDir::new("watch-debounce-flush");
+    let mut wh = WatchHarness::start(&fs, &dir.url(""), WatchOptions { debounce_ms: Some(120), filter: None, recursive: true }).await;
+    let wrote_at = std::time::Instant::now();
+    dir.write("debounced.txt", "v1");
+    dir.write("debounced.txt", "v2");
+    let ev = next_matching_event(&mut wh.rx, Duration::from_secs(3), |_| {}, |e| e.url.as_str().ends_with("/debounced.txt")).await.expect("debounced event did not flush");
+    assert!(ev.is_file());
+    assert!(wrote_at.elapsed() >= Duration::from_millis(80), "debounced event flushed too early: {:?}", wrote_at.elapsed());
+    wh.dispose();
+  }
+
+  // 4. Overflow signals are never missed when the 4096-slot channel fills while the worker is busy.
+  #[cfg(target_os = "linux")]
+  {
+    let dir = TestDir::new("watch-overflow");
+    let (paused_tx, paused_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let paused_tx = std::sync::Mutex::new(Some(paused_tx));
+    let resume_rx = std::sync::Mutex::new(Some(resume_rx));
+    let mut wh = WatchHarness::start(
+      &fs,
+      &dir.url(""),
+      WatchOptions {
+        debounce_ms: Some(10),
+        filter: Some(WatchFilter::Predicate(Arc::new(move |rel, _| {
+          if rel.ends_with("gate.txt")
+            && let Some(tx) = paused_tx.lock().unwrap().take()
+          {
+            let _ = tx.send(());
+            if let Some(rx) = resume_rx.lock().unwrap().take() {
+              let _ = rx.recv();
+            }
+          }
+          true
+        }))),
+        recursive: true,
+      },
+    )
+    .await;
+    dir.write("gate.txt", "pause");
+    tokio::time::timeout(Duration::from_secs(3), paused_rx).await.expect("worker did not pause on gate.txt").unwrap();
+    let (fa, fb) = (dir.join("flood_a.txt"), dir.join("flood_b.txt"));
+    for i in 0..5_000u32 {
+      std::fs::write(if i % 2 == 0 { &fa } else { &fb }, i.to_le_bytes()).unwrap();
+    }
+    let _ = resume_tx.send(());
+    let root_url = dir.url("");
+    let ev = next_matching_event(&mut wh.rx, Duration::from_secs(5), |_| {}, |e| e.kind == WatchEventKind::Any && e.url == root_url).await;
+    assert!(ev.is_some(), "expected WatchEventKind::Any overflow signal for {root_url}");
+    wh.dispose();
+  }
+}

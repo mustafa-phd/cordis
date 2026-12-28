@@ -13,6 +13,7 @@ use std::{
   borrow::Cow,
   collections::{BTreeMap, VecDeque},
   ffi::{OsStr, OsString},
+  ops::Bound,
   path::{Path, PathBuf},
   sync::{
     Arc, Mutex, Weak,
@@ -140,7 +141,7 @@ impl KnownDirs {
     is_new
   }
   fn remove_subtree(&mut self, prefix: &Path) -> Vec<PathBuf> {
-    let keys: Vec<PathBuf> = self.entries.range(prefix.to_path_buf()..).take_while(|(k, _)| k.starts_with(prefix)).map(|(k, _)| k.clone()).collect();
+    let keys: Vec<PathBuf> = self.entries.range::<Path, _>((Bound::Included(prefix), Bound::Unbounded)).take_while(|(k, _)| k.starts_with(prefix)).map(|(k, _)| k.clone()).collect();
     keys.iter().for_each(|k| _ = self.entries.remove(k));
     (!keys.is_empty()).then(|| self.maybe_compact());
     keys
@@ -158,7 +159,11 @@ impl DebounceQueue {
       return emit_one(w, &path, kind);
     }
     let seq = self.gq.next_seq();
-    self.pending.entry(path.clone()).and_modify(|(pk, pg)| (*pk, *pg) = (merge_event_kind(*pk, kind), seq)).or_insert((kind, seq));
+    if let Some((pk, pg)) = self.pending.get_mut(&path) {
+      (*pk, *pg) = (merge_event_kind(*pk, kind), seq);
+    } else {
+      self.pending.insert(path.clone(), (kind, seq));
+    }
     self.gq.queue.push_back((now + debounce, path, seq));
     self.gq.maybe_compact(self.pending.len(), |(_, p, s)| self.pending.get(p).is_some_and(|&(_, cur)| cur == *s));
   }
@@ -329,16 +334,20 @@ impl Worker {
       self.seed_from(&w, self.root.clone(), 0);
     }
     'outer: while !self.stopped() {
-      if overflow.swap(false, Ordering::AcqRel)
-        && let Some(w) = self.alive()
-      {
+      if overflow.swap(false, Ordering::AcqRel) {
+        let Some(w) = self.alive() else { break };
         w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any });
       }
-      let timeout = self.deb.next_due().map_or(Duration::from_millis(50), |t| t.saturating_duration_since(Instant::now()).min(Duration::from_millis(50)));
-      let mut first = match rx.recv_timeout(timeout) {
-        Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-        Ok(Msg::Ev(res)) => Some(res),
-        Err(RecvTimeoutError::Timeout) => None,
+      let mut first = match self.deb.next_due() {
+        None => match rx.recv() {
+          Ok(Msg::Stop) | Err(_) => break,
+          Ok(Msg::Ev(res)) => Some(res),
+        },
+        Some(due) => match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
+          Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+          Ok(Msg::Ev(res)) => Some(res),
+          Err(RecvTimeoutError::Timeout) => None,
+        },
       };
       let (mut refresh_state, batch_now) = (None, Instant::now());
       for _ in 0..256 {
@@ -416,6 +425,7 @@ pub(super) fn watch_path_with_root(watcher: Arc<Watcher>, filename: PathBuf, con
   Ok(Box::new(move || {
     stop.store(true, Ordering::Release);
     let _ = tx.try_send(Msg::Stop);
+    drop(tx);
     *lock(&nw_slot) = None;
   }))
 }
