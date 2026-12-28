@@ -7,7 +7,7 @@ use crate::{
   settings::RedirectMode,
 };
 use cordis_core::AbortSignal;
-use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc};
+use std::{borrow::Cow, future::Future, net::SocketAddr, pin::Pin, sync::Arc};
 use url::Url;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -18,7 +18,7 @@ mod proxy_wire;
 pub use native::{AuthorityTargetCache, HAPPY_EYEBALLS_DELAY, NtexHttpTransport, NtexTransportConfig, happy_eyeballs_race, interleave_addrs};
 #[derive(Clone, Default)]
 pub struct FetchInit {
-  pub method: String,
+  pub method: Cow<'static, str>,
   pub headers: HttpHeaders,
   pub body: RequestBody,
   pub keep_alive: Option<bool>,

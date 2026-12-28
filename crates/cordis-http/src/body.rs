@@ -2,7 +2,7 @@ use crate::{error::HttpError, headers::HttpHeaders, url::from_postcard_bytes, ur
 use bytes::Bytes;
 use futures_util::stream::{self, Stream, StreamExt};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{fmt, net::SocketAddr, pin::Pin, sync::Arc, sync::Mutex, sync::atomic::AtomicBool, sync::atomic::Ordering};
+use std::{borrow::Cow, fmt, net::SocketAddr, pin::Pin, sync::Arc, sync::Mutex, sync::atomic::AtomicBool, sync::atomic::Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 pub fn bytes_to_native(data: Bytes) -> ntex::util::Bytes {
   if data.is_empty() { ntex::util::Bytes::new() } else { ntex::util::Bytes::copy_from_slice(&data) }
@@ -65,22 +65,22 @@ pub enum RequestBody {
   Empty,
   Bytes {
     data: Bytes,
-    content_type: Option<String>,
+    content_type: Option<Cow<'static, str>>,
   },
   #[cfg(not(target_arch = "wasm32"))]
   NativeBytes {
     data: ntex::util::Bytes,
-    content_type: Option<String>,
+    content_type: Option<Cow<'static, str>>,
   },
   Stream {
     stream: Arc<Mutex<Option<BoxByteStream>>>,
-    content_type: Option<String>,
+    content_type: Option<Cow<'static, str>>,
     content_length: Option<u64>,
   },
   #[cfg(not(target_arch = "wasm32"))]
   NativeStream {
     stream: Arc<Mutex<Option<BoxNativeByteStream>>>,
-    content_type: Option<String>,
+    content_type: Option<Cow<'static, str>>,
     content_length: Option<u64>,
   },
 }
@@ -112,9 +112,9 @@ req_body_from!(
 macro_rules! req_body_variants {
   (bytes: [$($(#[$m:meta])* $v:ident ($ty:ty): $f:ident, $fct:ident),*]; streams: [$($(#[$sm:meta])* $sv:ident ($sty:ty, $box:ty): $sf:ident, $sfl:ident, $stake:ident),*]) => {
     $($(#[$m])* pub fn $f(data: impl Into<$ty>) -> Self { Self::$v { data: data.into(), content_type: None } }
-      $(#[$m])* pub fn $fct(data: impl Into<$ty>, ct: impl Into<String>) -> Self { Self::$v { data: data.into(), content_type: Some(ct.into()) } })*
+      $(#[$m])* pub fn $fct(data: impl Into<$ty>, ct: impl Into<Cow<'static, str>>) -> Self { Self::$v { data: data.into(), content_type: Some(ct.into()) } })*
     $($(#[$sm])* pub fn $sf<S: Stream<Item = Result<$sty, HttpError>> + Send + 'static>(s: S, ct: Option<String>) -> Self { Self::$sfl(s, ct, None) }
-      $(#[$sm])* pub fn $sfl<S: Stream<Item = Result<$sty, HttpError>> + Send + 'static>(s: S, content_type: Option<String>, content_length: Option<u64>) -> Self { Self::$sv { stream: Arc::new(Mutex::new(Some(Box::pin(s)))), content_type, content_length } }
+      $(#[$sm])* pub fn $sfl<S: Stream<Item = Result<$sty, HttpError>> + Send + 'static>(s: S, content_type: Option<String>, content_length: Option<u64>) -> Self { Self::$sv { stream: Arc::new(Mutex::new(Some(Box::pin(s)))), content_type: content_type.map(Cow::Owned), content_length } }
       $(#[$sm])* pub fn $stake(&self) -> Option<$box> { match self { Self::$sv { stream, .. } => stream.lock().ok().and_then(|mut g| g.take()), _ => None } })*
   };
 }
@@ -198,7 +198,7 @@ impl RequestBody {
 }
 #[derive(Debug, Clone, Default)]
 pub struct HttpRequestMeta {
-  pub method: String,
+  pub method: Cow<'static, str>,
   pub url: String,
 }
 enum BodyInner {
@@ -357,7 +357,7 @@ impl ResponseBody {
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
   pub status: u16,
-  pub status_text: String,
+  pub status_text: Cow<'static, str>,
   pub headers: HttpHeaders,
   pub url: String,
   pub body: ResponseBody,
@@ -382,13 +382,13 @@ impl HttpResponse {
     body_fwd: [content_length -> Option<u64>: content_length, stream -> BoxByteStream: into_stream, cancel -> (): cancel];
     dec: [#[cfg(feature = "json")] json => decode_json_bytes, postcard => from_postcard_bytes]
   );
-  pub fn new(s: u16, t: impl Into<String>, b: impl Into<Bytes>) -> Self {
+  pub fn new(s: u16, t: impl Into<Cow<'static, str>>, b: impl Into<Bytes>) -> Self {
     Self::with_body(s, t, ResponseBody::from_bytes(b))
   }
-  pub fn empty(s: u16, t: impl Into<String>) -> Self {
+  pub fn empty(s: u16, t: impl Into<Cow<'static, str>>) -> Self {
     Self::with_body(s, t, ResponseBody::empty())
   }
-  pub fn streaming<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: u16, t: impl Into<String>, st: S) -> Self {
+  pub fn streaming<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: u16, t: impl Into<Cow<'static, str>>, st: S) -> Self {
     Self::with_body(s, t, ResponseBody::from_stream(st))
   }
   pub fn with_max_body_bytes(mut self, m: Option<usize>) -> Self {
@@ -409,11 +409,11 @@ impl HttpResponse {
   pub async fn bytes(&self) -> Result<Bytes, HttpError> {
     self.body.bytes().await
   }
-  fn with_body(status: u16, status_text: impl Into<String>, body: ResponseBody) -> Self {
+  fn with_body(status: u16, status_text: impl Into<Cow<'static, str>>, body: ResponseBody) -> Self {
     Self { status, status_text: status_text.into(), headers: HttpHeaders::new(), url: String::new(), body, meta: None, version: None, remote_addr: None }
   }
   fn status_err(&self, with_resp: Option<Self>) -> HttpError {
-    let (m, u) = self.meta.as_ref().map_or(("GET", self.url.as_str()), |x| (x.method.as_str(), x.url.as_str()));
+    let (m, u) = self.meta.as_ref().map_or(("GET", self.url.as_str()), |x| (x.method.as_ref(), if x.url.is_empty() { self.url.as_str() } else { x.url.as_str() }));
     HttpError::status_error(m, u, self.status, &self.status_text, with_resp)
   }
   pub fn error_for_status(self) -> Result<Self, HttpError> {
