@@ -2,39 +2,25 @@ use crate::error::{SourceSpan, TemplateError, VmErrorKind};
 use crate::ir::{BinOp, ExprId, ExprNode, Frontmatter, MAX_EXEC_BUILD_DEPTH, MAX_EXPR_ARITY, MAX_EXPR_NODES, MAX_EXPR_STACK, TemplateImport, VmLimits};
 use cordis_ssr::{TemplateValue, find_byte, find_byte2, scan_unquoted_bytes};
 use std::collections::HashMap;
-const SCOPE_MAP_THRESHOLD: usize = 16;
-pub(crate) struct ScopeTable<'a> {
-  small: Vec<(&'a str, u32)>,
-  map: Option<HashMap<&'a str, u32>>,
-}
+pub(crate) struct ScopeTable<'a>(HashMap<&'a str, u32>);
 impl<'a> ScopeTable<'a> {
-  pub const fn new() -> Self {
-    Self { small: Vec::new(), map: None }
+  pub fn new() -> Self {
+    Self(HashMap::new())
   }
   pub fn get(&self, name: &str) -> Option<u32> {
-    self.map.as_ref().map_or_else(|| self.small.iter().rev().find_map(|&(k, s)| (k == name).then_some(s)), |m| m.get(name).copied())
+    self.0.get(name).copied()
   }
   fn get_or_insert_frontmatter(&mut self, name: &'a str, next_slot: &mut u32) -> u32 {
-    if let Some(existing) = self.get(name) {
-      return existing;
-    }
-    let s = (*next_slot, *next_slot += 1).0;
-    if let Some(m) = &mut self.map {
-      m.insert(name, s);
-    } else {
-      self.small.push((name, s));
-      (self.small.len() >= SCOPE_MAP_THRESHOLD).then(|| self.map = Some(self.small.drain(..).collect()));
-    }
-    s
+    *self.0.entry(name).or_insert_with(|| (*next_slot, *next_slot += 1).0)
   }
   pub fn push_scoped(&mut self, name: &'a str, slot: u32) -> (&'a str, Option<u32>) {
-    (name, self.map.as_mut().map_or_else(|| (self.small.push((name, slot)), None).1, |m| m.insert(name, slot)))
+    (name, self.0.insert(name, slot))
   }
   pub fn pop_scoped(&mut self, (name, prev): (&'a str, Option<u32>)) {
-    match (&mut self.map, prev) {
-      (Some(m), Some(old)) => _ = m.insert(name, old),
-      (Some(m), None) => _ = m.remove(name),
-      (None, _) => _ = self.small.pop(),
+    if let Some(old) = prev {
+      self.0.insert(name, old);
+    } else {
+      self.0.remove(name);
     }
   }
 }
