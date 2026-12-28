@@ -9,42 +9,8 @@ use cordis_integrity::fxhash::{FxBuildHasher, FxHashMap};
 use std::sync::Arc;
 
 #[derive(Clone)]
-pub(super) enum FieldValues {
-  Single(Vec<u8>),
-  Multi(Vec<Vec<u8>>),
-}
-
-impl FieldValues {
-  #[inline]
-  pub(super) fn len(&self) -> usize {
-    match self {
-      Self::Single(_) => 1,
-      Self::Multi(v) => v.len(),
-    }
-  }
-  #[inline]
-  fn as_slice(&self) -> &[Vec<u8>] {
-    match self {
-      Self::Single(v) => std::slice::from_ref(v),
-      Self::Multi(v) => v.as_slice(),
-    }
-  }
-  fn from_vec(v: Vec<Vec<u8>>) -> Self {
-    let mut v = v;
-    if v.len() == 1 { Self::Single(v.swap_remove(0)) } else { Self::Multi(v) }
-  }
-  #[inline]
-  fn push(&mut self, val: Vec<u8>) {
-    match self {
-      Self::Single(first) => *self = Self::Multi(vec![std::mem::take(first), val]),
-      Self::Multi(v) => v.push(val),
-    }
-  }
-}
-
-#[derive(Clone)]
 pub(super) struct FieldBucket {
-  pub(super) values: FieldValues,
+  pub(super) values: Vec<Vec<u8>>,
   pub(super) bytes: usize,
 }
 
@@ -148,7 +114,7 @@ impl FieldsInner {
     }
   }
   pub(super) fn get(&self, name: &str) -> Vec<Vec<u8>> {
-    with_lower_header_name(name, |l| self.buckets.get(l).map(|b| b.values.as_slice().to_vec())).flatten().unwrap_or_default()
+    with_lower_header_name(name, |l| self.buckets.get(l).map(|b| b.values.clone())).flatten().unwrap_or_default()
   }
   pub(super) fn has(&self, name: &str) -> bool {
     with_lower_header_name(name, |l| self.buckets.contains_key(l)).unwrap_or(false)
@@ -169,7 +135,7 @@ impl FieldsInner {
         b.bytes = b.bytes.saturating_add(add);
       }
       std::collections::hash_map::Entry::Vacant(vac) => {
-        vac.insert(FieldBucket { values: FieldValues::Single(val), bytes: add });
+        vac.insert(FieldBucket { values: vec![val], bytes: add });
       }
     }
     self.entry_count += 1;
@@ -213,7 +179,7 @@ impl FieldsInner {
     if values.is_empty() {
       self.buckets.remove(&lower);
     } else {
-      self.buckets.insert(lower, FieldBucket { values: FieldValues::from_vec(values), bytes: added_bytes });
+      self.buckets.insert(lower, FieldBucket { values, bytes: added_bytes });
     }
     (self.entry_count, self.total_bytes) = (nc, nt);
     Ok(Ok(()))
@@ -271,7 +237,7 @@ impl FieldsInner {
       if sanitize && validate_header_name(k).is_err() {
         continue;
       }
-      for v in bucket.values.as_slice() {
+      for v in &bucket.values {
         if sanitize && !is_valid_header_value_within_limit(v) {
           continue;
         }
@@ -284,15 +250,10 @@ impl FieldsInner {
   }
   pub(super) fn drain_entries<E>(self, mut visit: impl FnMut(String, Vec<u8>) -> Result<(), E>) -> Result<(), E> {
     for (k, bucket) in self.buckets {
-      match bucket.values {
-        FieldValues::Single(v) => visit(k, v)?,
-        FieldValues::Multi(vals) => {
-          let (mut key, mut it) = (Some(k), vals.into_iter().peekable());
-          while let Some(v) = it.next() {
-            if let Some(k_owned) = if it.peek().is_some() { key.clone() } else { key.take() } {
-              visit(k_owned, v)?;
-            }
-          }
+      let (mut key, mut it) = (Some(k), bucket.values.into_iter().peekable());
+      while let Some(v) = it.next() {
+        if let Some(k_owned) = if it.peek().is_some() { key.clone() } else { key.take() } {
+          visit(k_owned, v)?;
         }
       }
     }
