@@ -96,49 +96,47 @@ pub struct PluginBuildConfig {
   #[serde(default)]
   pub artifact: Option<String>,
 }
-fn fmt_kv(f: &mut std::fmt::Formatter<'_>, title: &str, width: usize, rows: &[(&str, &dyn std::fmt::Display)]) -> std::fmt::Result {
-  f.write_str(title)?;
-  rows.iter().try_for_each(|(k, v)| write!(f, "\n{k:<width$}: {v}"))
-}
-impl std::fmt::Display for KeygenOutput {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    let (sk, pk, kid, ts_d) = (self.secret_key_path.display(), self.public_key_path.display(), self.key_id.to_hex(), self.trust_store_path.as_ref().map(|p| p.display()));
-    let mut rows: Vec<(&str, &dyn std::fmt::Display)> = vec![("Secret key", &sk), ("Public key", &pk)];
-    ts_d.as_ref().into_iter().for_each(|ts| rows.push(("Trust store", ts)));
-    rows.extend([("Role", &self.role as &dyn std::fmt::Display), ("Key ID", &kid)]);
-    fmt_kv(f, "Generated ML-DSA-65 keypair", 11, &rows)
-  }
-}
-impl std::fmt::Display for SignWasmOutput {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    let (w, s, d, k) = (self.wasm_path.display(), self.signature_path.display(), self.digest.to_hex(), self.signer_key_id.to_hex());
-    fmt_kv(f, "Signed WASM component", 10, &[("WASM", &w), ("Signature", &s), ("Plugin", &self.plugin_name), ("Digest", &d), ("Signer ID", &k)])
-  }
-}
-impl std::fmt::Display for SignLedgerOutput {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    let (l, s, h, k) = (self.ledger_path.display(), self.signature_path.display(), self.head_hash.to_hex(), self.signer_key_id.to_hex());
-    fmt_kv(f, "Signed integrity ledger", 10, &[("Ledger", &l), ("Signature", &s), ("Entries", &self.entry_count), ("Head Hash", &h), ("Signer ID", &k)])
-  }
-}
-impl std::fmt::Display for VerifyLedgerOutput {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    let (l, h) = (self.ledger_path.display(), self.head_hash.to_hex());
-    match (&self.signature_path, &self.signer_key_id) {
-      (Some(sig), Some(kid)) => {
-        let (sd, kh) = (sig.display(), kid.to_hex());
-        fmt_kv(f, "Verified integrity ledger and checkpoint", 10, &[("Ledger", &l), ("Signature", &sd), ("Entries", &self.entry_count), ("Head Hash", &h), ("Signer ID", &kh)])
-      }
-      _ => fmt_kv(f, "Verified integrity ledger", 10, &[("Ledger", &l), ("Entries", &self.entry_count), ("Head Hash", &h)]),
+macro_rules! impl_kv_display {
+  (@row $f:expr, $w:expr, ? $k:expr => $v:expr) => {
+    if let Some(v) = $v {
+      write!($f, "\n{:<width$}: {v}", $k, width = $w)?;
     }
-  }
+  };
+  (@row $f:expr, $w:expr, $k:expr => $v:expr) => {
+    write!($f, "\n{:<width$}: {}", $k, $v, width = $w)?;
+  };
+  ($($ty:ty, $w:expr, |$s:ident| $title:expr => [$(($($row:tt)+)),+ $(,)?];)+) => {
+    $(impl std::fmt::Display for $ty {
+      fn fmt(&$s, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str($title)?;
+        $(impl_kv_display!(@row f, $w, $($row)+);)+
+        Ok(())
+      }
+    })+
+  };
 }
-impl std::fmt::Display for VerifyWasmOutput {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    let (w, s, p, d, k) = (self.wasm_path.display(), self.signature_path.display(), self.plugin_name.as_deref().unwrap_or("<unspecified>"), self.digest.to_hex(), self.signer_key_id.to_hex());
-    fmt_kv(f, "Verified WASM signature", 10, &[("WASM", &w), ("Signature", &s), ("Plugin", &p), ("Digest", &d), ("Signer ID", &k)])
-  }
-}
+impl_kv_display!(
+  KeygenOutput, 11, |self| "Generated ML-DSA-65 keypair" => [
+    ("Secret key" => self.secret_key_path.display()), ("Public key" => self.public_key_path.display()),
+    (? "Trust store" => self.trust_store_path.as_ref().map(|p| p.display())), ("Role" => self.role), ("Key ID" => self.key_id.to_hex()),
+  ];
+  SignWasmOutput, 10, |self| "Signed WASM component" => [
+    ("WASM" => self.wasm_path.display()), ("Signature" => self.signature_path.display()),
+    ("Plugin" => self.plugin_name), ("Digest" => self.digest.to_hex()), ("Signer ID" => self.signer_key_id.to_hex()),
+  ];
+  SignLedgerOutput, 10, |self| "Signed integrity ledger" => [
+    ("Ledger" => self.ledger_path.display()), ("Signature" => self.signature_path.display()),
+    ("Entries" => self.entry_count), ("Head Hash" => self.head_hash.to_hex()), ("Signer ID" => self.signer_key_id.to_hex()),
+  ];
+  VerifyLedgerOutput, 10, |self| if self.signature_path.is_some() && self.signer_key_id.is_some() { "Verified integrity ledger and checkpoint" } else { "Verified integrity ledger" } => [
+    ("Ledger" => self.ledger_path.display()), (? "Signature" => self.signature_path.as_ref().filter(|_| self.signer_key_id.is_some()).map(|p| p.display())),
+    ("Entries" => self.entry_count), ("Head Hash" => self.head_hash.to_hex()), (? "Signer ID" => self.signer_key_id.as_ref().filter(|_| self.signature_path.is_some()).map(|k| k.to_hex())),
+  ];
+  VerifyWasmOutput, 10, |self| "Verified WASM signature" => [
+    ("WASM" => self.wasm_path.display()), ("Signature" => self.signature_path.display()),
+    ("Plugin" => self.plugin_name.as_deref().unwrap_or("<unspecified>")), ("Digest" => self.digest.to_hex()), ("Signer ID" => self.signer_key_id.to_hex()),
+  ];
+);
 pub const DEFAULT_IGNORED_WATCH_DIRS: &[&str] =
   &["target", ".git", ".hg", ".svn", "dist", "build", "out", "gen", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".ruff_cache"];
 impl std::fmt::Display for PluginPolicyError {

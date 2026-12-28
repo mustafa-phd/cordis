@@ -262,7 +262,7 @@ fn parse_args_core_commands_aliases_flags_rotation_and_clustering() {
     (&["new", "demo", "--template", "wasm-plugn"], "rust-app, wasm-plugin", "Did you mean 'wasm-plugin'?"),
     (&["build", "--world", "plugn"], "plugin", "Did you mean 'plugin'?"),
     (&["--color", "nevr"], "auto, always, never", "Did you mean 'never'?"),
-    (&["chek"], "check", "Did you mean 'check'?"),
+    (&["../evil"], "check", "unknown command"),
     (&["help", "chek"], "check", "Did you mean 'check'?"),
     (&["wit", "exprt"], "export", "Did you mean 'export'?"),
     (&["manifest", "valdate", "m.json"], "compile, inspect, validate", "Did you mean 'validate'?"),
@@ -1623,5 +1623,127 @@ fn cli_verbose_diagnostics_across_non_runtime_commands_and_quiet_precedence() {
     assert!(b_norm.status.success() && b_verb.status.success());
     assert_eq!(b_norm.stdout, b_verb.stdout, "build stdout changed with --verbose");
     assert!(String::from_utf8_lossy(&b_verb.stderr).contains("[cordis build]"));
+  }
+}
+
+#[test]
+fn external_subcommand_validation_parsing_and_global_passthrough() {
+  let max_valid = "a".repeat(64);
+  let too_long = "a".repeat(65);
+  for good in ["deploy", "my-tool_1", "a", "_tool", "2fa", max_valid.as_str()] {
+    assert!(cordis_cli::is_valid_external_subcommand_name(good), "expected valid: {good:?}");
+  }
+  for bad in ["", too_long.as_str(), "-", "-flag", "a/b", "a\\b", "../evil", "foo..bar", "foo\0bar", "foo bar", "café", "bad.name"] {
+    assert!(!cordis_cli::is_valid_external_subcommand_name(bad), "expected invalid: {bad:?}");
+  }
+
+  let (g, rem) = extract_global_options(&sv(&["-C", "/tmp/work", "deploy", "--env", "prod", "-q", "--quiet", "--verbose", "--color", "always", "-C", "/other", "--cwd=/x"])).unwrap();
+  assert_eq!(g.cwd.as_deref(), Some(Path::new("/tmp/work")));
+  assert!(!g.quiet && !g.verbose && g.color == ColorChoice::Auto);
+  assert_eq!(rem, sv(&["deploy", "--env", "prod", "-q", "--quiet", "--verbose", "--color", "always", "-C", "/other", "--cwd=/x"]));
+
+  assert_eq!(parse(&["--list"]).unwrap(), CliAction::ListCommands);
+  assert_eq!(parse(&["chek"]).unwrap(), CliAction::External { name: "chek".into(), args: vec![] });
+  assert_eq!(
+    parse(&["deploy", "--env", "prod", "-q", "--verbose", "--color=never", "-C", "/other"]).unwrap(),
+    CliAction::External { name: "deploy".into(), args: sv(&["--env", "prod", "-q", "--verbose", "--color=never", "-C", "/other"]) }
+  );
+  for bad in [&["../evil"][..], &["a/b"], &["-"]] {
+    assert!(matches!(parse(bad), Err(CliError::Syntax(_))), "expected syntax err for {bad:?}");
+  }
+  let unknown = cordis_cli::unknown_cmd_err("", "chek").to_string();
+  assert!(unknown.contains("check") && unknown.contains("Did you mean 'check'?"), "unexpected unknown_cmd_err: {unknown}");
+
+  assert!(show_command_list().contains("--list"));
+  assert!(!show_command_help("run").unwrap().contains("List installed commands"));
+}
+
+#[cfg(all(feature = "builder", unix))]
+#[test]
+fn external_subcommand_path_discovery_execution_and_list_e2e() {
+  use std::os::unix::fs::PermissionsExt;
+
+  let dir = TestProject::new("cli-external-subcommands");
+  let bin_a = dir.join("bin_a");
+  let bin_b = dir.join("bin_b");
+  let work_dir = dir.join("work_sub");
+  md(&bin_a);
+  md(&bin_b);
+  md(&work_dir);
+
+  let write_exec = |path: &Path, body: &str| {
+    wr(path, body);
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+  };
+
+  write_exec(
+    &bin_a.join("cordis-deploy"),
+    "#!/bin/sh\nprintf 'CWD=%s\\n' \"$(pwd)\"\nprintf 'CORDIS=%s\\n' \"$CORDIS\"\nfor a in \"$@\"; do printf 'ARG=%s\\n' \"$a\"; done\nexit \"${TEST_EXIT_CODE:-0}\"\n",
+  );
+  write_exec(&bin_a.join("cordis-zeta"), "#!/bin/sh\necho from-a\n");
+  write_exec(&bin_b.join("cordis-zeta"), "#!/bin/sh\necho from-b\n");
+  write_exec(&bin_b.join("cordis-alpha"), "#!/bin/sh\necho alpha\n");
+  wr(bin_a.join("cordis-notexec"), "#!/bin/sh\necho nope\n");
+  std::fs::set_permissions(bin_a.join("cordis-notexec"), std::fs::Permissions::from_mode(0o644)).unwrap();
+  md(bin_a.join("cordis-adir"));
+  write_exec(&bin_a.join("cordis-bad.name"), "#!/bin/sh\necho bad\n");
+  for builtin in ["cordis-info", "cordis-start", "cordis-h"] {
+    write_exec(&bin_a.join(builtin), "#!/bin/sh\necho SHADOWED_BUILTIN\nexit 99\n");
+  }
+
+  let mut path_entries = vec![PathBuf::new(), bin_a.clone(), bin_b.clone()];
+  if let Some(sys_path) = std::env::var_os("PATH") {
+    path_entries.extend(std::env::split_paths(&sys_path));
+  }
+  let test_path = std::env::join_paths(&path_entries).unwrap();
+  let cordis_bin = env!("CARGO_BIN_EXE_cordis");
+
+  // 1. Verbatim arg passthrough including global flags after external subcommand name.
+  let out = Command::new(cordis_bin).env("PATH", &test_path).args(["deploy", "--env", "prod", "-q", "--quiet", "--verbose", "--color", "always", "-C", "/ignored"]).output().unwrap();
+  assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+  let stdout = String::from_utf8_lossy(&out.stdout);
+  has_all(&stdout, &["ARG=deploy\n", "ARG=--env\n", "ARG=prod\n", "ARG=-q\n", "ARG=--quiet\n", "ARG=--verbose\n", "ARG=--color\n", "ARG=always\n", "ARG=-C\n", "ARG=/ignored\n"]);
+
+  // 2. -C <dir> before <name> changes working directory and sets CORDIS env var to current exe.
+  let out_cwd = Command::new(cordis_bin).env("PATH", &test_path).args(["-C", work_dir.to_str().unwrap(), "deploy", "--flag"]).output().unwrap();
+  assert!(out_cwd.status.success(), "stderr: {}", String::from_utf8_lossy(&out_cwd.stderr));
+  let stdout_cwd = String::from_utf8_lossy(&out_cwd.stdout);
+  let canon_work = std::fs::canonicalize(&work_dir).unwrap();
+  let canon_bin = std::fs::canonicalize(cordis_bin).unwrap();
+  assert!(stdout_cwd.contains(&format!("CWD={}\n", canon_work.display())), "unexpected cwd output:\n{stdout_cwd}");
+  assert!(stdout_cwd.contains(&format!("CORDIS={}\n", canon_bin.display())), "unexpected CORDIS env output:\n{stdout_cwd}");
+
+  // 3. Exact non-zero exit code propagation.
+  let out_code = Command::new(cordis_bin).env("PATH", &test_path).env("TEST_EXIT_CODE", "42").args(["deploy"]).output().unwrap();
+  assert_eq!(out_code.status.code(), Some(42));
+
+  // 4. Built-in command precedence: cordis-info on PATH must never shadow built-in `info`.
+  let out_builtin = Command::new(cordis_bin).env("PATH", &test_path).args(["info", "--help"]).output().unwrap();
+  assert!(out_builtin.status.success());
+  let builtin_stdout = String::from_utf8_lossy(&out_builtin.stdout);
+  assert!(builtin_stdout.contains("cordis info") && !builtin_stdout.contains("SHADOWED_BUILTIN"));
+
+  // 5. `cordis --list` outputs all 19 built-ins + sorted, deduplicated valid external commands, excluding built-ins/aliases/non-exec/dirs/invalid.
+  let out_list = Command::new(cordis_bin).env("PATH", &test_path).args(["--list"]).output().unwrap();
+  assert!(out_list.status.success(), "stderr: {}", String::from_utf8_lossy(&out_list.stderr));
+  let list_stdout = String::from_utf8_lossy(&out_list.stdout);
+  for spec in &CMD_SPECS[1..] {
+    assert!(list_stdout.contains(&format!("  {}", spec.name)), "missing built-in `{}` in --list:\n{list_stdout}", spec.name);
+  }
+  let ext_lines: Vec<&str> = list_stdout.lines().skip(1 + CMD_SPECS[1..].len()).collect();
+  assert_eq!(ext_lines, vec!["  alpha", "  deploy", "  zeta"], "unexpected external lines in --list:\n{list_stdout}");
+  has_none(&list_stdout, &["notexec", "adir", "bad.name", "  start", "  h\n"]);
+
+  // 6. Absent command falls back to unknown_cmd_err with suggestion and exit code 2.
+  let out_typo = Command::new(cordis_bin).env("PATH", &test_path).args(["chek"]).output().unwrap();
+  assert_eq!(out_typo.status.code(), Some(2));
+  let typo_err = String::from_utf8_lossy(&out_typo.stderr);
+  assert!(typo_err.contains("unknown command `chek`") && typo_err.contains("Did you mean 'check'?"), "unexpected typo stderr:\n{typo_err}");
+
+  // 7. Invalid subcommand names are rejected with exit code 2.
+  for bad in ["../evil", "a/b"] {
+    let out_bad = Command::new(cordis_bin).env("PATH", &test_path).args([bad]).output().unwrap();
+    assert_eq!(out_bad.status.code(), Some(2), "expected exit 2 for {bad}");
+    assert!(String::from_utf8_lossy(&out_bad.stderr).contains("unknown command"), "expected unknown command error for {bad}");
   }
 }

@@ -294,6 +294,7 @@ pub(crate) const ROOT_O: &[OptSpec] = &[
   OptSpec::fl("quiet", Some('q'), "Suppress routine informational output"),
   OptSpec::fl("verbose", None, "Enable verbose diagnostic output"),
   OptSpec::vl("color", None, "when", "Control ANSI color output").vals(&["auto", "always", "never"]),
+  OptSpec::fl("list", None, "List installed commands"),
   H,
 ];
 const SCAF_O: &[OptSpec] = &[
@@ -344,6 +345,10 @@ pub const CMD_SPECS: &[CmdSpec] = &[
   cmd("manifest", &[], &["compile", "inspect", "validate"], "cordis manifest <compile|inspect|validate> <path>", "Manage manifests", &[OUT, JS, H]),
   cmd("completions", &["completion"], &["bash", "zsh", "fish", "powershell"], "cordis completions <shell>", "Generate shell completions", &[H]),
 ];
+pub fn is_valid_external_subcommand_name(name: &str) -> bool {
+  let bytes = name.as_bytes();
+  (1..=64).contains(&bytes.len()) && bytes[0] != b'-' && bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
 pub fn validate_wasm_build_target(raw: &str) -> Result<&str, String> {
   ensure(!raw.is_empty(), || "WASM build target cannot be empty".to_owned())?;
   ensure(raw.len() <= 128, || format!("WASM build target `{raw}` exceeds maximum length (128)"))?;
@@ -405,10 +410,13 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
       break;
     };
     if !tok.starts_with('-') || tok == "-" {
-      (!seen_cmd).then(|| {
-        let ci = cmd_index(tok);
-        (seen_cmd, active_cmd_idx, active_opt_idx) = (true, ci, ci.map(opt_index_for_idx));
-      });
+      if !seen_cmd {
+        let Some(ci) = cmd_index(tok) else {
+          out.extend_from_slice(&args[i..]);
+          break;
+        };
+        (seen_cmd, active_cmd_idx, active_opt_idx) = (true, Some(ci), Some(opt_index_for_idx(ci)));
+      }
       _ = (out.push(tok.clone()), i += 1);
       continue;
     }
@@ -470,50 +478,37 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
   }
   Ok((globals, out))
 }
-#[inline]
-fn levenshtein_bounded<T: PartialEq>(mut a: &[T], mut b: &[T], cap: usize) -> usize {
-  let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-  (a, b) = (&a[prefix..], &b[prefix..]);
-  let suffix = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
-  (a, b) = (&a[..a.len() - suffix], &b[..b.len() - suffix]);
+fn levenshtein_bounded(a: &[char], b: &[char], cap: usize) -> usize {
   let (n, m) = (a.len(), b.len());
-  let true = n.abs_diff(m) <= cap else { return cap + 1 };
-  let false = (n == 0 || m == 0) else { return n + m };
-  let mut stack_buf = [0usize; 64];
-  let mut heap_buf = Vec::new();
-  let row: &mut [usize] = if m < stack_buf.len() { &mut stack_buf[..=m] } else { (heap_buf.resize(m + 1, 0), &mut heap_buf).1 };
-  for (j, slot) in row.iter_mut().enumerate() {
-    *slot = j;
+  if n.abs_diff(m) > cap {
+    return cap + 1;
   }
-  for (i, ca) in a.iter().enumerate() {
-    let mut prev_diag = row[0];
-    row[0] = i + 1;
-    let mut row_min = row[0];
-    for (j, cb) in b.iter().enumerate() {
-      let old = row[j + 1];
-      let v = (old + 1).min(row[j] + 1).min(prev_diag + usize::from(ca != cb));
-      prev_diag = old;
-      row[j + 1] = v;
-      row_min = row_min.min(v);
+  let (mut prev, mut curr) = ((0..=m).collect::<Vec<_>>(), vec![0; m + 1]);
+  for (i, &ca) in a.iter().enumerate() {
+    curr[0] = i + 1;
+    let mut row_min = curr[0];
+    for (j, &cb) in b.iter().enumerate() {
+      curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + usize::from(ca != cb));
+      row_min = row_min.min(curr[j + 1]);
     }
     if row_min > cap {
       return cap + 1;
     }
+    std::mem::swap(&mut prev, &mut curr);
   }
-  row[m]
+  prev[m]
 }
 pub fn find_closest_match<'a>(input: &str, cands: &[&'a str]) -> Option<&'a str> {
-  let (mut cap, mut best, input_ascii, mut a_chars, mut b_chars) = ((input.len() / 2).clamp(1, 3), None::<(usize, &'a str)>, input.is_ascii(), Vec::new(), Vec::new());
+  let (a, mut b, mut cap, mut best) = (input.chars().collect::<Vec<_>>(), Vec::new(), (input.len() / 2).clamp(1, 3), None::<(usize, &'a str)>);
   for &c in cands {
-    let d = if input_ascii && c.is_ascii() {
-      levenshtein_bounded(input.as_bytes(), c.as_bytes(), cap)
-    } else {
-      _ = ((a_chars.is_empty() && !input.is_empty()).then(|| a_chars.extend(input.chars())), b_chars.clear(), b_chars.extend(c.chars()));
-      levenshtein_bounded(&a_chars, &b_chars, cap)
-    };
+    b.clear();
+    b.extend(c.chars());
+    let d = levenshtein_bounded(&a, &b, cap);
     if d <= cap && best.is_none_or(|(bd, _)| d < bd) {
       best = Some((d, c));
-      let false = d == 0 else { break };
+      if d == 0 {
+        break;
+      }
       cap = d - 1;
     }
   }
@@ -885,19 +880,27 @@ mod rt {
     Schema { service: Option<String>, schema_path: Option<String>, out_path: Option<String> },
     Manifest(ManifestAction),
     Completions(Shell),
+    ListCommands,
+    External { name: String, args: Vec<String> },
   }
   pub fn parse_args(args: &[String], base: WorkerConfig) -> Result<CliAction, CliError> {
     parse_args_impl(args, base)
   }
   fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliAction, CliError> {
     let Some(first) = args.first().map(AsRef::as_ref) else { return Ok(CliAction::Output(show_command_list())) };
-    if first.starts_with('-') {
+    if first.starts_with('-') && first != "-" {
       let p = parse_for_spec(0, args)?;
       let false = p.fl("help") else { return Ok(CliAction::Output(show_command_list())) };
       let false = p.fl("version") else { return Ok(CliAction::Output(format!("cordis {CORDIS_VERSION}"))) };
+      let false = p.fl("list") else { return Ok(CliAction::ListCommands) };
       return if p.pos.is_empty() { Ok(CliAction::None) } else { parse_args_impl(&p.pos, base) };
     }
-    let ci = cmd_index(first).ok_or_else(|| unknown_cmd_err("", first))?;
+    let Some(ci) = cmd_index(first) else {
+      if is_valid_external_subcommand_name(first) {
+        return Ok(CliAction::External { name: first.to_owned(), args: args[1..].iter().map(|s| s.as_ref().to_owned()).collect() });
+      }
+      return Err(unknown_cmd_err("", first));
+    };
     let (spec, p) = (&CMD_SPECS[ci], parse_for_spec(ci, &args[1..])?);
     let false = p.fl("help") else {
       return Ok(CliAction::Output(p.pos.first().and_then(|sub| show_command_help(&format!("{} {sub}", spec.name))).or_else(|| show_command_help(spec.name)).unwrap_or_else(show_command_list)));
@@ -1041,8 +1044,99 @@ mod rt {
       _ => Ok(CliAction::None),
     }
   }
-  fn unknown_cmd_err(ctx: &str, cmd: &str) -> CliError {
+  pub fn unknown_cmd_err(ctx: &str, cmd: &str) -> CliError {
     syn(ctx, format_invalid_choice("unknown command", cmd, &CMD_SPECS[1..].iter().map(|s| s.name).collect::<Vec<_>>(), ""))
+  }
+  fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    if !meta.is_file() {
+      return false;
+    }
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+      true
+    }
+  }
+  #[cfg(windows)]
+  fn pathext_entries() -> Vec<String> {
+    let raw = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+    raw.split(';').map(str::trim).filter(|e| !e.is_empty()).map(str::to_ascii_lowercase).collect()
+  }
+  pub fn find_external_subcommand_in_path(name: &str, path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    if !is_valid_external_subcommand_name(name) {
+      return None;
+    }
+    let path_env = path_env?;
+    let bin = format!("cordis-{name}");
+    #[cfg(windows)]
+    let exts = pathext_entries();
+    for dir in std::env::split_paths(path_env).filter(|d| !d.as_os_str().is_empty()) {
+      #[cfg(windows)]
+      {
+        for ext in &exts {
+          let cand = dir.join(format!("{bin}{ext}"));
+          if is_executable_file(&cand) {
+            return Some(cand);
+          }
+        }
+      }
+      #[cfg(not(windows))]
+      {
+        let cand = dir.join(&bin);
+        if is_executable_file(&cand) {
+          return Some(cand);
+        }
+      }
+    }
+    None
+  }
+  pub fn find_external_subcommand(name: &str) -> Option<PathBuf> {
+    find_external_subcommand_in_path(name, std::env::var_os("PATH").as_deref())
+  }
+  pub fn list_external_subcommands_in_path(path_env: Option<&std::ffi::OsStr>) -> Vec<String> {
+    let Some(path_env) = path_env else { return Vec::new() };
+    let mut found = std::collections::BTreeSet::new();
+    #[cfg(windows)]
+    let exts = pathext_entries();
+    for dir in std::env::split_paths(path_env).filter(|d| !d.as_os_str().is_empty()) {
+      let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+      for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(fname) = fname.to_str() else { continue };
+        #[cfg(windows)]
+        let stem = {
+          let lower = fname.to_ascii_lowercase();
+          let Some(ext) = exts.iter().find(|e| lower.ends_with(e.as_str())) else { continue };
+          &fname[..fname.len() - ext.len()]
+        };
+        #[cfg(not(windows))]
+        let stem = fname;
+        let Some(sub) = stem.strip_prefix("cordis-") else { continue };
+        if is_valid_external_subcommand_name(sub) && cmd_index(sub).is_none() && is_executable_file(&entry.path()) {
+          found.insert(sub.to_owned());
+        }
+      }
+    }
+    found.into_iter().collect()
+  }
+  pub fn list_external_subcommands() -> Vec<String> {
+    list_external_subcommands_in_path(std::env::var_os("PATH").as_deref())
+  }
+  pub fn format_installed_commands(external: &[String]) -> String {
+    let mut out = String::with_capacity(1024 + external.len() * 24);
+    out.push_str("Installed Commands:\n");
+    for s in &CMD_SPECS[1..] {
+      let _ = writeln!(out, "  {:<14} {}", s.name, s.desc);
+    }
+    for name in external {
+      let _ = writeln!(out, "  {name}");
+    }
+    out
   }
   fn format_invalid_choice(subject: &str, input: &str, valid: &[&str], prefix: &str) -> String {
     format!("{subject} `{input}` (expected one of: {}).{}", valid.join(", "), format_did_you_mean(input, valid, prefix))

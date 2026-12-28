@@ -214,6 +214,20 @@ mod app {
         vdiag(out_opts, "completions", format!("shell={sh:?}"));
         print!("{}", generate_completions(sh))
       }
+      CliAction::ListCommands => emit_text(&format_installed_commands(&list_external_subcommands())),
+      CliAction::External { name, args } => {
+        let Some(bin) = find_external_subcommand(&name) else {
+          fail_cli(unknown_cmd_err("", &name), c_err);
+        };
+        vdiag(out_opts, &name, format!("exec={} args={args:?}", bin.display()));
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.arg(&name).args(&args);
+        if let Ok(exe) = std::env::current_exe() {
+          cmd.env("CORDIS", exe);
+        }
+        let status = cmd.status().unwrap_or_else(|e| die(&name, format!("failed to execute `{}`: {e}", bin.display()), c_err));
+        exit_if(status.code().unwrap_or(1));
+      }
       CliAction::Build(o) => {
         reject_json("build", o.json, c_err);
         let env = load_env(&o.path, &o.env, quiet, c_err);
