@@ -5625,4 +5625,49 @@ mod native {
     assert_eq!(timer.active_count(), 0);
     root.fiber().dispose().await.unwrap();
   }
+
+  #[tokio::test(start_paused = true)]
+  async fn cancel_other_cancel_during_predecessor_wind_down_clears_running_flag() {
+    let (root, timer) = (Context::new(), TimerService);
+    for chain_depth in [2usize, 3] {
+      let (started_tx, mut started_rx) = mpsc::unbounded_channel::<u64>();
+      let (cancelling_tx, mut cancelling_rx) = mpsc::unbounded_channel::<Arc<tokio::sync::Notify>>();
+      let h = timer
+        .schedule_in_with_context(&root, TimerSchedule::Every(ms(100)), opts().with_overlap(OverlapPolicy::CancelOther).with_cancel_grace_period(secs(5)), move |jctx: JobContext| {
+          let started_tx = started_tx.clone();
+          let cancelling_tx = cancelling_tx.clone();
+          async move {
+            let _ = started_tx.send(jctx.run_number());
+            jctx.cancelled().await;
+            let wind_down = Arc::new(tokio::sync::Notify::new());
+            let _ = cancelling_tx.send(Arc::clone(&wind_down));
+            wind_down.notified().await;
+          }
+        })
+        .unwrap();
+
+      // Start run 1 and wait until it is actively running.
+      adv(100).await;
+      assert_eq!(recv_tick(&mut started_rx, "cancel_other run 1 started").await, 1);
+      assert!(h.is_running());
+
+      // Trigger successor(s) so run 1 enters cooperative wind-down while chained run(s) wait behind it.
+      adv(100).await;
+      let wind_down = recv_tick(&mut cancelling_rx, "cancel_other run 1 entered wind-down").await;
+      if chain_depth == 3 {
+        // Queue a 3rd run that supersedes the waiting 2nd run before run 1 finishes wind-down.
+        adv(100).await;
+        tokio::task::yield_now().await;
+      }
+
+      // Cancel the job while predecessor wind-down is in progress and chained run(s) are waiting.
+      h.cancel();
+      wind_down.notify_one();
+
+      assert!(timer.wait_idle(Some(secs(1))).await, "scheduler must become idle after cancelling {chain_depth}-deep chain");
+      assert!(!h.is_running(), "is_running must be false after cancelling {chain_depth}-deep CancelOther chain during wind-down");
+      assert_eq!(timer.active_count(), 0);
+    }
+    root.fiber().dispose().await.unwrap();
+  }
 }
