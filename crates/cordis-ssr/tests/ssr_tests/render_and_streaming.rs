@@ -5944,15 +5944,21 @@ async fn concurrent_boundaries_poll_linearly_across_ooo_in_order_and_blocking() 
   use std::pin::Pin;
   use std::sync::atomic::AtomicBool;
   use std::task::{Context, Poll, Waker};
+  use tokio::sync::Notify;
 
   struct CountingGate {
     ready: AtomicBool,
+    polled_pending: AtomicBool,
     waker: Mutex<Option<Waker>>,
     polls: Arc<AtomicUsize>,
+    pending: Arc<AtomicUsize>,
+    target: usize,
+    all_pending: Arc<Notify>,
+    resolved: Notify,
   }
   impl CountingGate {
-    fn new(polls: Arc<AtomicUsize>) -> Arc<Self> {
-      Arc::new(Self { ready: AtomicBool::new(false), waker: Mutex::new(None), polls })
+    fn new(polls: Arc<AtomicUsize>, pending: Arc<AtomicUsize>, target: usize, all_pending: Arc<Notify>) -> Arc<Self> {
+      Arc::new(Self { ready: AtomicBool::new(false), polled_pending: AtomicBool::new(false), waker: Mutex::new(None), polls, pending, target, all_pending, resolved: Notify::new() })
     }
     fn open(&self) {
       self.ready.store(true, Ordering::Release);
@@ -5967,17 +5973,27 @@ async fn concurrent_boundaries_poll_linearly_across_ooo_in_order_and_blocking() 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
       self.0.polls.fetch_add(1, Ordering::Relaxed);
       if self.0.ready.load(Ordering::Acquire) {
+        self.0.resolved.notify_one();
         return Poll::Ready(h("div").text(format!("boundary-{}", self.1)));
       }
       *self.0.waker.lock().expect("waker lock") = Some(cx.waker().clone());
-      if self.0.ready.load(Ordering::Acquire) { Poll::Ready(h("div").text(format!("boundary-{}", self.1))) } else { Poll::Pending }
+      if self.0.ready.load(Ordering::Acquire) {
+        self.0.resolved.notify_one();
+        return Poll::Ready(h("div").text(format!("boundary-{}", self.1)));
+      }
+      if !self.0.polled_pending.swap(true, Ordering::AcqRel) && self.0.pending.fetch_add(1, Ordering::AcqRel) + 1 == self.0.target {
+        self.0.all_pending.notify_one();
+      }
+      Poll::Pending
     }
   }
 
   for mode in ["ooo", "in_order", "blocking"] {
     for m in [1usize, 16, 64, 65] {
       let polls = Arc::new(AtomicUsize::new(0));
-      let gates: Vec<Arc<CountingGate>> = (0..m).map(|_| CountingGate::new(Arc::clone(&polls))).collect();
+      let pending = Arc::new(AtomicUsize::new(0));
+      let all_pending = Arc::new(Notify::new());
+      let gates: Vec<Arc<CountingGate>> = (0..m).map(|_| CountingGate::new(Arc::clone(&polls), Arc::clone(&pending), m, Arc::clone(&all_pending))).collect();
       let ctrl = AbortController::new();
       let mut ropts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_abort_signal(ctrl.signal());
       if mode == "in_order" {
@@ -5997,10 +6013,10 @@ async fn concurrent_boundaries_poll_linearly_across_ooo_in_order_and_blocking() 
       let page = body_doc(nodes);
 
       let driver = tokio::spawn(async move {
-        tokio::task::yield_now().await;
+        all_pending.notified().await;
         for g in gates.into_iter().rev() {
           g.open();
-          tokio::task::yield_now().await;
+          g.resolved.notified().await;
         }
       });
 
@@ -6018,6 +6034,30 @@ async fn concurrent_boundaries_poll_linearly_across_ooo_in_order_and_blocking() 
         assert!(html.contains(&format!("boundary-{i}")), "missing boundary-{i} in mode={mode}, M={m}");
       }
     }
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn bootstrap_script_content_escapes_html5_comment_double_escaped_breakout() {
+  // HTML5 13.2.5.17-29: `<!--` enters script data escaped state and `<script` then enters
+  // double-escaped state so a real `</script>` fails to close the inline script tag.
+  let payload = r#"window.__BOOT__ = "<!--<script>alert(1)</script><SCRIPT>x</SCRIPT><!---->";"#;
+  let expected = r#"window.__BOOT__ = "<\!--<script>alert(1)<\/script><SCRIPT>x<\/SCRIPT><\!---->";"#;
+  let expected_tag = format!(r#"<script nonce="bootNonce42">{expected}</script>"#);
+
+  let opts = RenderOptions::new().with_nonce("bootNonce42").with_bootstrap_script_content(payload).with_bootstrap_scripts(["/app.js"]);
+
+  let sync_out = render_to_string_with_options(body_doc([h("p").text("ok")]), &opts).await.expect("sync bootstrap");
+  assert!(sync_out.contains(&expected_tag), "sync_out: {sync_out}");
+  assert!(!sync_out.contains("<!--"), "unescaped <!-- in sync_out: {sync_out}");
+  assert_eq!(sync_out.matches("</script>").count(), 2, "sync_out: {sync_out}");
+
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let out = collect_stream_str(body_doc([h("p").text("ok")]), Some(opts.clone().with_streaming_mode(mode))).await;
+    assert!(out.contains(&expected_tag), "{mode:?} out: {out}");
+    assert!(!out.contains("<!--"), "unescaped <!-- in {mode:?} out: {out}");
+    assert_eq!(out.matches("</script>").count(), 2, "{mode:?} out: {out}");
   }
 }
 

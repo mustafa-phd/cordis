@@ -1966,3 +1966,31 @@ fn html5_consecutive_slash_self_closing_and_attr_whitespace_scan() {
   let ann_ws = "<head><math><annotation-xml encoding  =\"text/html\"></head></annotation-xml></math></head>";
   assert_eq!(find_head_close(ann_ws), Some(ann_ws.find("</head>").unwrap()));
 }
+
+#[test]
+fn escape_script_content_prevents_html5_comment_escaped_state_and_script_close_breakout() {
+  // Clean inputs (including harmless `<`, `<!`, `<!-`, `</div`, `</scrip`, and UTF-8 after `<`) stay Cow::Borrowed.
+  for clean in ["", "window.__BOOT__ = 1 < 2 && 3 > 1;", "const a = '<!'; const b = '<!-';", "const s = '</div></scrip><é';", "<"] {
+    assert_borrowed_eq(escape_script_content(clean), clean, "escape_script_content clean");
+    let mut buf = String::new();
+    write_escaped_script_content(clean, &mut buf);
+    assert_eq!(buf, clean);
+  }
+
+  // HTML5 script data escaped (`<!--`) and close-tag (`</script`, case-insensitive) breakout payloads.
+  for (input, expected) in [
+    ("</script>", r"<\/script>"),
+    ("</SCRIPT></ScRiPt>", r"<\/SCRIPT><\/ScRiPt>"),
+    ("<!--", r"<\!--"),
+    ("<!---->", r"<\!---->"),
+    (r#"const x = "<!--<script>";"#, r#"const x = "<\!--<script>";"#),
+    (r#"const x = "<!--<script>alert(1)</script>";"#, r#"const x = "<\!--<script>alert(1)<\/script>";"#),
+    (r#"const x = "<!--</SCRIPT><<!--<</script>";"#, r#"const x = "<\!--<\/SCRIPT><<\!--<<\/script>";"#),
+  ] {
+    let esc = escape_script_content(input);
+    assert!(matches!(esc, Cow::Owned(_)), "expected owned allocation for {input:?}");
+    assert_esc(escape_script_content, write_escaped_script_content, input, expected);
+    assert!(!esc.contains("<!--"), "unescaped <!-- remained in {esc:?}");
+    assert!(!esc.to_ascii_lowercase().contains("</script"), "unescaped </script remained in {esc:?}");
+  }
+}

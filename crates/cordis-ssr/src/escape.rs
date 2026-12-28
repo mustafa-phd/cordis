@@ -341,7 +341,14 @@ fn find_style_close(s: &str, i: usize) -> Option<usize> {
   find_lt_matching(s, i, |s, pos| s.as_bytes().get(pos + 1) == Some(&b'/'))
 }
 fn find_script_close(s: &str, i: usize) -> Option<usize> {
-  find_lt_matching(s, i, |s, pos| s[pos..].strip_prefix("</").is_some_and(|a| has_ascii_prefix(a, b"script")))
+  find_lt_matching(s, i, |s, pos| {
+    let rest = &s.as_bytes()[pos + 1..];
+    match rest.first() {
+      Some(&b'/') => has_ascii_prefix(&s[pos + 2..], b"script"),
+      Some(&b'!') => rest.starts_with(b"!--"),
+      _ => false,
+    }
+  })
 }
 fn find_template_close(s: &str, i: usize) -> Option<usize> {
   find_lt_matching(s, i, |s, pos| {
@@ -364,7 +371,7 @@ macro_rules! escape_pair {
     }
   };
 }
-escape_pair!(write_escaped_script_content, escape_script_content, find_script_close, "<\\/", 2);
+escape_pair!(write_escaped_script_content, escape_script_content, find_script_close, "<\\", 1);
 escape_pair!(write_escaped_template, escape_template, find_template_close, "&lt;", 1);
 #[cold]
 #[inline(never)]
