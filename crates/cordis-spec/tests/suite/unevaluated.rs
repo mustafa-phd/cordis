@@ -321,3 +321,89 @@ fn unevaluated_cyclic_ref_bounds_json_schema_and_postcard() {
     assert_eq!(decoded, s);
   }
 }
+
+#[test]
+fn unevaluated_json_schema_collision_wrapping() {
+  fn assert_unique_keys(v: &ConfigValue) {
+    match v {
+      ConfigValue::Object(o) => {
+        let mut seen = std::collections::HashSet::new();
+        for (k, val) in o.as_slice() {
+          assert!(seen.insert(k.as_str()), "duplicate JSON Schema key {k:?} in {o:?}");
+          assert_unique_keys(val);
+        }
+      }
+      ConfigValue::Array(arr) => arr.iter().for_each(assert_unique_keys),
+      _ => {}
+    }
+  }
+
+  let base_obj = SchemaType::object().required_field("a", s_int()).lenient().build();
+  let base_tup = SchemaType::tuple([s_str()]).open().build();
+
+  // 1. Indirect UnevaluatedProperties nesting through Defs preserves root metadata and $defs
+  let via_defs = SchemaType::defs([("extra", SchemaType::string())], base_obj.clone().unevaluated_properties(ObjectAdditional::Open)).unevaluated_properties(ObjectAdditional::Closed);
+  let js_defs = via_defs.to_json_schema(Some("ViaDefs"), Some("Indirect collision"));
+  assert_unique_keys(&js_defs);
+  assert_eq!(js_defs.get("$schema"), Some(&cfg_val!("https://json-schema.org/draft/2020-12/schema")));
+  assert_eq!(js_defs.get("title"), Some(&cfg_val!("ViaDefs")));
+  assert_eq!(js_defs.get("description"), Some(&cfg_val!("Indirect collision")));
+  assert!(js_defs.get("$defs").is_some());
+  assert_eq!(js_defs.get("unevaluatedProperties"), Some(&cfg_val!(false)));
+  let defs_inner = &js_defs.get("allOf").and_then(ConfigValue::as_array).expect("wrapped in allOf")[0];
+  assert_eq!(defs_inner.get("$schema"), None);
+  assert_eq!(defs_inner.get("unevaluatedProperties"), Some(&cfg_val!(true)));
+
+  // 2. Indirect nesting through sibling unevaluated wrapper (both directions) and PropertyNames
+  let props_via_items = base_obj.clone().unevaluated_properties(ObjectAdditional::Open).unevaluated_items(TupleRest::Closed).unevaluated_properties(ObjectAdditional::Closed);
+  let js_pvi = props_via_items.to_json_schema(None, None);
+  assert_unique_keys(&js_pvi);
+  assert_eq!(js_pvi.get("unevaluatedProperties"), Some(&cfg_val!(false)));
+  let pvi_inner = &js_pvi.get("allOf").and_then(ConfigValue::as_array).expect("wrapped in allOf")[0];
+  assert_eq!(pvi_inner.get("unevaluatedProperties"), Some(&cfg_val!(true)));
+  assert_eq!(pvi_inner.get("unevaluatedItems"), Some(&cfg_val!(false)));
+
+  let items_via_props = base_tup.clone().unevaluated_items(TupleRest::Open).unevaluated_properties(ObjectAdditional::Closed).unevaluated_items(TupleRest::Closed);
+  let js_ivp = items_via_props.to_json_schema(None, None);
+  assert_unique_keys(&js_ivp);
+  assert_eq!(js_ivp.get("unevaluatedItems"), Some(&cfg_val!(false)));
+  let ivp_inner = &js_ivp.get("allOf").and_then(ConfigValue::as_array).expect("wrapped in allOf")[0];
+  assert_eq!(ivp_inner.get("unevaluatedItems"), Some(&cfg_val!(true)));
+  assert_eq!(ivp_inner.get("unevaluatedProperties"), Some(&cfg_val!(false)));
+
+  let props_via_pn = SchemaType::from(cordis_spec::schema::SchemaKind::PropertyNames { inner: Box::new(base_obj.clone().unevaluated_properties(ObjectAdditional::Open)), names: Box::new(s_str()) })
+    .unevaluated_properties(ObjectAdditional::Closed);
+  let js_pvp = props_via_pn.to_json_schema(None, None);
+  assert_unique_keys(&js_pvp);
+  assert_eq!(js_pvp.get("unevaluatedProperties"), Some(&cfg_val!(false)));
+  let pvp_inner = &js_pvp.get("allOf").and_then(ConfigValue::as_array).expect("wrapped in allOf")[0];
+  assert_eq!(pvp_inner.get("unevaluatedProperties"), Some(&cfg_val!(true)));
+  assert!(pvp_inner.get("propertyNames").is_some());
+
+  // 3. Triple nesting for both UnevaluatedProperties and UnevaluatedItems
+  let triple_props =
+    base_obj.clone().unevaluated_properties(ObjectAdditional::Open).unevaluated_properties(ObjectAdditional::Schema(Box::new(s_str()))).unevaluated_properties(ObjectAdditional::Closed);
+  let js_tp = triple_props.to_json_schema(None, None);
+  assert_unique_keys(&js_tp);
+  assert_eq!(js_tp.get("unevaluatedProperties"), Some(&cfg_val!(false)));
+  let tp_mid = &js_tp.get("allOf").and_then(ConfigValue::as_array).expect("outer allOf")[0];
+  assert_eq!(tp_mid.get("unevaluatedProperties").and_then(|v| v.get("type")), Some(&cfg_val!("string")));
+  let tp_leaf = &tp_mid.get("allOf").and_then(ConfigValue::as_array).expect("mid allOf")[0];
+  assert_eq!(tp_leaf.get("unevaluatedProperties"), Some(&cfg_val!(true)));
+
+  let triple_items = base_tup.unevaluated_items(TupleRest::Open).unevaluated_items(TupleRest::Schema(Box::new(s_int()))).unevaluated_items(TupleRest::Closed);
+  let js_ti = triple_items.to_json_schema(None, None);
+  assert_unique_keys(&js_ti);
+  assert_eq!(js_ti.get("unevaluatedItems"), Some(&cfg_val!(false)));
+  let ti_mid = &js_ti.get("allOf").and_then(ConfigValue::as_array).expect("outer allOf")[0];
+  assert_eq!(ti_mid.get("unevaluatedItems").and_then(|v| v.get("type")), Some(&cfg_val!("integer")));
+  let ti_leaf = &ti_mid.get("allOf").and_then(ConfigValue::as_array).expect("mid allOf")[0];
+  assert_eq!(ti_leaf.get("unevaluatedItems"), Some(&cfg_val!(true)));
+
+  // 4. Non-colliding sibling wrappers remain flat (no spurious allOf)
+  let flat_js = base_obj.unevaluated_items(TupleRest::Closed).unevaluated_properties(ObjectAdditional::Closed).to_json_schema(None, None);
+  assert_unique_keys(&flat_js);
+  assert_eq!(flat_js.get("allOf"), None);
+  assert_eq!(flat_js.get("unevaluatedItems"), Some(&cfg_val!(false)));
+  assert_eq!(flat_js.get("unevaluatedProperties"), Some(&cfg_val!(false)));
+}

@@ -737,20 +737,12 @@ impl SchemaType {
       }
       SchemaKind::PropertyNames { inner, names } => {
         let inner_d = if matches!(inner.kind(), SchemaKind::Object { .. } | SchemaKind::Map { .. }) { depth } else { depth + 1 };
-        if inner_d < MAX_SCHEMA_DEPTH {
-          inner.write_json_schema(inner_d, em, out);
-        }
+        wrap_inner_if_colliding(inner, inner_d, "propertyNames", em, out);
         out.push(("propertyNames".into(), em.node(names, depth + 1)));
       }
       SchemaKind::Not { inner } => out.push(("not".into(), em.node(inner, depth + 1))),
       SchemaKind::UnevaluatedProperties { inner, unevaluated } => {
-        if depth + 1 < MAX_SCHEMA_DEPTH {
-          if matches!(inner.kind(), SchemaKind::UnevaluatedProperties { .. }) {
-            out.push(("allOf".into(), V::Array(vec![em.node(inner, depth + 1)])));
-          } else {
-            inner.write_json_schema(depth + 1, em, out);
-          }
-        }
+        wrap_inner_if_colliding(inner, depth + 1, "unevaluatedProperties", em, out);
         let val = match unevaluated {
           ObjectAdditional::Closed => V::Bool(false),
           ObjectAdditional::Open => V::Bool(true),
@@ -759,13 +751,7 @@ impl SchemaType {
         out.push(("unevaluatedProperties".into(), val));
       }
       SchemaKind::UnevaluatedItems { inner, unevaluated } => {
-        if depth + 1 < MAX_SCHEMA_DEPTH {
-          if matches!(inner.kind(), SchemaKind::UnevaluatedItems { .. }) {
-            out.push(("allOf".into(), V::Array(vec![em.node(inner, depth + 1)])));
-          } else {
-            inner.write_json_schema(depth + 1, em, out);
-          }
-        }
+        wrap_inner_if_colliding(inner, depth + 1, "unevaluatedItems", em, out);
         let val = match unevaluated {
           TupleRest::Closed => V::Bool(false),
           TupleRest::Open => V::Bool(true),
@@ -775,6 +761,17 @@ impl SchemaType {
       }
       SchemaKind::Boolean | SchemaKind::String { .. } | SchemaKind::Defs { .. } => {}
     }
+  }
+}
+fn wrap_inner_if_colliding<'a>(inner: &'a SchemaType, inner_d: usize, key: &str, em: &mut JsonSchemaEmitter<'a>, out: &mut Vec<(String, ConfigValue)>) {
+  if inner_d >= MAX_SCHEMA_DEPTH {
+    return;
+  }
+  let start = out.len();
+  inner.write_json_schema(inner_d, em, out);
+  if out[start..].iter().any(|(k, _)| k == key) {
+    let wrapped = ConfigValue::Object(ConfigObject::from_deduped(out.drain(start..).collect(), None));
+    out.push(("allOf".into(), ConfigValue::Array(vec![wrapped])));
   }
 }
 type DefsState<'a> = (Vec<(String, ConfigValue)>, HashSet<String>, HashMap<&'a str, String>);

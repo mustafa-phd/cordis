@@ -2749,3 +2749,142 @@ fn draft_2020_12_contains_min_max_bounds_defaults_export_serde_and_fatal() {
   assert_err_contains(contains_steps.validate(&big_inner), "step budget exceeded");
   assert_err_contains(contains_steps.resolve(&big_inner), "step budget exceeded");
 }
+
+#[test]
+fn const_and_enum_budget_and_kind_mask_hardening() {
+  fn deep_arr(depth: usize) -> ConfigValue {
+    (0..depth).fold(ConfigValue::Int(1), |acc, _| ConfigValue::Array(vec![acc]))
+  }
+  fn deep_obj(depth: usize) -> ConfigValue {
+    (0..depth).fold(ConfigValue::Int(1), |acc, _| cfg_val!({ "k" => acc }))
+  }
+  fn big_arr(n: usize, tail: i64) -> ConfigValue {
+    let mut v: Vec<ConfigValue> = (0..n as i64).map(ConfigValue::Int).collect();
+    v.push(ConfigValue::Int(tail));
+    ConfigValue::Array(v)
+  }
+
+  // 1. Primitive-only indexed enum (>= 8 variants) rejects oversized/over-deep composite values in O(1) without fatal budget/depth errors
+  let prim_enum = SchemaType::enum_values((0..16_i64).map(|i| cfg_val!(format!("opt_{i}"))));
+  let prim_c = prim_enum.compile();
+  assert!(prim_enum.validate(&cfg_val!("opt_7")).is_ok());
+  assert!(prim_c.validate(&cfg_val!("opt_7")).is_ok());
+  for bad in [cfg_val!("opt_99"), big_arr(25_000, 1), deep_arr(MAX_SCHEMA_DEPTH + 10), deep_obj(MAX_SCHEMA_DEPTH + 10)] {
+    assert_err_contains(prim_enum.validate(&bad), "value must be one of");
+    assert_err_contains(prim_enum.resolve(&bad), "value must be one of");
+    assert_err_contains(prim_c.validate(&bad), "value must be one of");
+    assert_err_contains(prim_c.resolve(&bad), "value must be one of");
+  }
+
+  // 2. Composite const enforces MAX_EVAL_STEPS and MAX_SCHEMA_DEPTH (including starting depth d)
+  let big_const = SchemaType::literal(big_arr(20_000, 1));
+  assert_err_contains(big_const.validate(&big_arr(20_000, 2)), "step budget exceeded");
+  assert_err_contains(big_const.resolve(&big_arr(20_000, 2)), "step budget exceeded");
+
+  let deep_const = SchemaType::literal(deep_arr(MAX_SCHEMA_DEPTH + 2));
+  assert_err_contains(deep_const.validate(&deep_arr(MAX_SCHEMA_DEPTH + 2)), "nesting depth exceeded");
+  assert_err_contains(deep_const.resolve(&deep_arr(MAX_SCHEMA_DEPTH + 2)), "nesting depth exceeded");
+
+  let half = MAX_SCHEMA_DEPTH / 2 + 10;
+  let (nested_const_s, nested_const_v) = wrap_obj(SchemaType::literal(deep_arr(half)), deep_arr(half), half);
+  assert_err_contains(nested_const_s.validate(&nested_const_v), "nesting depth exceeded");
+  assert_err_contains(nested_const_s.resolve(&nested_const_v), "nesting depth exceeded");
+
+  let prim_const = SchemaType::literal(cfg_val!(42));
+  assert_err_contains(prim_const.validate(&big_arr(25_000, 1)), "value must equal");
+
+  // 3. Small composite enum (< 8 variants) enforces MAX_EVAL_STEPS and MAX_SCHEMA_DEPTH
+  let small_big_enum = SchemaType::enum_values([cfg_val!(1), big_arr(20_000, 1)]);
+  assert_err_contains(small_big_enum.validate(&big_arr(20_000, 2)), "step budget exceeded");
+  let small_deep_enum = SchemaType::enum_values([cfg_val!(1), deep_arr(MAX_SCHEMA_DEPTH + 2)]);
+  assert_err_contains(small_deep_enum.validate(&deep_arr(MAX_SCHEMA_DEPTH + 2)), "nesting depth exceeded");
+  let (nested_small_s, nested_small_v) = wrap_obj(SchemaType::enum_values([cfg_val!(1), deep_arr(half)]), deep_arr(half), half);
+  assert_err_contains(nested_small_s.validate(&nested_small_v), "nesting depth exceeded");
+
+  // 4. Indexed composite enum (>= 8 variants) enforces MAX_EVAL_STEPS and MAX_SCHEMA_DEPTH (including starting depth d)
+  let mut mixed_vals: Vec<ConfigValue> = (0..7_i64).map(ConfigValue::Int).collect();
+  mixed_vals.push(cfg_val!([1, 2]));
+  mixed_vals.push(cfg_val!({ "a" => 1 }));
+  let indexed_comp = SchemaType::enum_values(mixed_vals);
+  let indexed_c = indexed_comp.compile();
+  assert_compiled_parity(&indexed_comp, &[cfg_val!(3), cfg_val!([1, 2]), cfg_val!({ "a" => 1 }), cfg_val!([1, 3]), cfg_val!("nope")]);
+  assert!(indexed_c.validate(&cfg_val!([1, 2])).is_ok());
+  assert!(indexed_c.validate(&cfg_val!({ "a" => 1 })).is_ok());
+  assert_err_contains(indexed_c.validate(&cfg_val!([1, 3])), "value must be one of");
+  assert_err_contains(indexed_c.validate(&cfg_val!("nope")), "value must be one of");
+
+  assert_err_contains(indexed_comp.validate(&big_arr(20_000, 1)), "step budget exceeded");
+  assert_err_contains(indexed_comp.resolve(&big_arr(20_000, 1)), "step budget exceeded");
+  assert_err_contains(indexed_c.validate(&big_arr(20_000, 1)), "step budget exceeded");
+
+  assert_err_contains(indexed_comp.validate(&deep_arr(MAX_SCHEMA_DEPTH + 2)), "nesting depth exceeded");
+  assert_err_contains(indexed_comp.validate(&deep_obj(MAX_SCHEMA_DEPTH + 2)), "nesting depth exceeded");
+  assert_err_contains(indexed_c.validate(&deep_obj(MAX_SCHEMA_DEPTH + 2)), "nesting depth exceeded");
+
+  let (nested_idx_s, nested_idx_v) = wrap_obj(indexed_comp, deep_arr(half), half);
+  assert_err_contains(nested_idx_s.validate(&nested_idx_v), "nesting depth exceeded");
+  assert_err_contains(nested_idx_s.resolve(&nested_idx_v), "nesting depth exceeded");
+}
+
+#[test]
+fn property_names_json_schema_collision_wrapping() {
+  fn assert_unique_keys(v: &ConfigValue) {
+    match v {
+      ConfigValue::Object(o) => {
+        let mut seen = std::collections::HashSet::new();
+        for (k, val) in o.as_slice() {
+          assert!(seen.insert(k.as_str()), "duplicate JSON Schema key {k:?} in {o:?}");
+          assert_unique_keys(val);
+        }
+      }
+      ConfigValue::Array(arr) => arr.iter().for_each(assert_unique_keys),
+      _ => {}
+    }
+  }
+  let wrap_pn = |inner: SchemaType, names: SchemaType| SchemaType::from(SchemaKind::PropertyNames { inner: Box::new(inner), names: Box::new(names) });
+  let min2 = SchemaType::from(SchemaKind::String { min_len: Some(2), max_len: None, one_of: None, format: None });
+  let max8 = SchemaType::from(SchemaKind::String { min_len: None, max_len: Some(8), one_of: None, format: None });
+  let email = SchemaType::string_format(StringFormat::Email);
+
+  // 1. Chained PropertyNames wraps inner in allOf and preserves root metadata outside allOf
+  let chained = wrap_pn(SchemaType::map(s_int()).property_names(min2.clone()), max8.clone());
+  let js = chained.to_json_schema(Some("ChainedPN"), Some("Two key constraints"));
+  assert_unique_keys(&js);
+  assert_eq!(js.get("$schema"), Some(&cfg_val!(DRAFT_2020_12)));
+  assert_eq!(js.get("title"), Some(&cfg_val!("ChainedPN")));
+  assert_eq!(js.get("description"), Some(&cfg_val!("Two key constraints")));
+  assert_eq!(js.get("propertyNames").and_then(|v| v.get("maxLength")), Some(&cfg_val!(8)));
+  let inner_arr = js.get("allOf").and_then(ConfigValue::as_array).expect("chained propertyNames must wrap in allOf");
+  assert_eq!(inner_arr.len(), 1);
+  assert_eq!(inner_arr[0].get("$schema"), None);
+  assert_eq!(inner_arr[0].get("title"), None);
+  assert_eq!(inner_arr[0].get("type"), Some(&cfg_val!("object")));
+  assert_eq!(inner_arr[0].get("propertyNames").and_then(|v| v.get("minLength")), Some(&cfg_val!(2)));
+
+  // 2. Indirect nesting through Defs and sibling UnevaluatedProperties
+  let via_defs =
+    wrap_pn(SchemaType::defs([("keyRule", min2.clone())], SchemaType::object().optional_field("ab", s_int()).lenient().property_names(SchemaType::ref_def("keyRule")).build()), max8.clone());
+  let js_defs = via_defs.to_json_schema(Some("ViaDefs"), None);
+  assert_unique_keys(&js_defs);
+  assert!(js_defs.get("$defs").is_some());
+  assert_eq!(js_defs.get("propertyNames").and_then(|v| v.get("maxLength")), Some(&cfg_val!(8)));
+  assert_eq!(js_defs.get("allOf").and_then(ConfigValue::as_array).map(<[_]>::len), Some(1));
+
+  let via_uneval = wrap_pn(SchemaType::object().optional_field("ab", s_int()).lenient().property_names(min2.clone()).build().unevaluated_properties(ObjectAdditional::Closed), max8.clone());
+  let js_uneval = via_uneval.to_json_schema(None, None);
+  assert_unique_keys(&js_uneval);
+  assert_eq!(js_uneval.get("propertyNames").and_then(|v| v.get("maxLength")), Some(&cfg_val!(8)));
+  let u_inner = &js_uneval.get("allOf").and_then(ConfigValue::as_array).expect("wrapped in allOf")[0];
+  assert_eq!(u_inner.get("unevaluatedProperties"), Some(&cfg_val!(false)));
+  assert_eq!(u_inner.get("propertyNames").and_then(|v| v.get("minLength")), Some(&cfg_val!(2)));
+
+  // 3. Triple-nested PropertyNames preserves all three constraints with unique keys
+  let triple = wrap_pn(wrap_pn(SchemaType::map(s_int()).property_names(min2), max8), email);
+  let js_triple = triple.to_json_schema(None, None);
+  assert_unique_keys(&js_triple);
+  assert_eq!(js_triple.get("propertyNames").and_then(|v| v.get("format")), Some(&cfg_val!("email")));
+  let mid = &js_triple.get("allOf").and_then(ConfigValue::as_array).expect("outer allOf")[0];
+  assert_eq!(mid.get("propertyNames").and_then(|v| v.get("maxLength")), Some(&cfg_val!(8)));
+  let leaf = &mid.get("allOf").and_then(ConfigValue::as_array).expect("mid allOf")[0];
+  assert_eq!(leaf.get("propertyNames").and_then(|v| v.get("minLength")), Some(&cfg_val!(2)));
+}

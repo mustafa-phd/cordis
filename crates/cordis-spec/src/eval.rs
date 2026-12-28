@@ -1,8 +1,7 @@
 use crate::format::check_format;
 use crate::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, SchemaKind, SchemaType, StringFormat};
 use crate::value::{
-  ConfigObject, ConfigValue, I64_MIN_F64, PathSegment, SlotTable, cmp_i64_f64, deep_equal, deep_equal_budgeted, f64_as_exact_i64, hash_config_value, hash_config_value_budgeted, hash_seed,
-  hash_str_with_seed, unique_hash_seed,
+  ConfigObject, ConfigValue, I64_MIN_F64, PathSegment, SlotTable, cmp_i64_f64, deep_equal_budgeted, f64_as_exact_i64, hash_config_value_budgeted, hash_seed, hash_str_with_seed, unique_hash_seed,
 };
 use serde::{Deserialize, Serialize};
 use std::{cmp::Ordering, collections::HashMap, fmt};
@@ -311,15 +310,19 @@ fn check_str<const SILENT: bool>(s: &str, min_len: usize, max_len: usize, format
 fn check_len<const SILENT: bool>(len: usize, min: usize, max: usize, noun: &str) -> Result<(), EvalErr> {
   if len < min || len > max { Err(err_plain::<SILENT>(|| if len < min { format!("fewer than {min} {noun}") } else { format!("more than {max} {noun}") })) } else { Ok(()) }
 }
+#[inline(always)]
+fn budget_err(step: bool) -> EvalErr {
+  EvalErr::Fatal(if step { FatalKind::StepBudget } else { FatalKind::MaxDepth })
+}
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn check_unique<const SILENT: bool>(arr: &[ConfigValue], steps: &mut usize) -> Result<(), EvalErr> {
+fn check_unique<const SILENT: bool>(arr: &[ConfigValue], d: usize, steps: &mut usize) -> Result<(), EvalErr> {
   consume_steps(steps, arr.len())?;
-  let to_err = |step: bool| EvalErr::Fatal(if step { FatalKind::StepBudget } else { FatalKind::MaxDepth });
+  let item_d = d + 1;
   let dup = if arr.len() <= INDEX_THRESHOLD {
     let mut found = None;
     'outer: for i in 1..arr.len() {
       for p in &arr[..i] {
-        if deep_equal_budgeted(p, &arr[i], steps).map_err(to_err)? {
+        if deep_equal_budgeted(p, &arr[i], item_d, steps).map_err(budget_err)? {
           found = Some(i);
           break 'outer;
         }
@@ -329,8 +332,8 @@ fn check_unique<const SILENT: bool>(arr: &[ConfigValue], steps: &mut usize) -> R
   } else {
     let (seed, mut t, mut found) = (unique_hash_seed(), SlotTable::with_capacity(arr.len()), None);
     for (i, it) in arr.iter().enumerate() {
-      let h = hash_config_value_budgeted(it, seed, steps).map_err(to_err)?;
-      match t.try_lookup_or_empty(h, steps, || EvalErr::Fatal(FatalKind::StepBudget), |p, s| deep_equal_budgeted(&arr[p], it, s).map_err(to_err))? {
+      let h = hash_config_value_budgeted(it, item_d, seed, steps).map_err(budget_err)?;
+      match t.try_lookup_or_empty(h, steps, || EvalErr::Fatal(FatalKind::StepBudget), |p, s| deep_equal_budgeted(&arr[p], it, item_d, s).map_err(budget_err))? {
         Ok(_) => {
           found = Some(i);
           break;
@@ -352,6 +355,7 @@ fn cow_vec<'a, T: Clone>(out: &'a mut Option<Vec<T>>, prefix: &[T], cap: usize) 
 type Span = (u32, u32);
 type CompiledField = (Span, u32, u32);
 type CompiledStrSet = (Span, Option<(u64, SlotTable)>);
+type CompiledEnum = (Span, u8, Option<(u64, SlotTable)>);
 type CompiledObject = (Span, u32, Span, usize, usize, u32, u32, u32);
 type DetectedTag<'a> = (&'a str, u64, Vec<&'a str>, Option<(u64, SlotTable)>);
 #[inline(never)]
@@ -445,7 +449,7 @@ pub struct CompiledSchema {
   variants: Vec<(u32, u8)>,
   str_rules: Vec<(usize, usize, Option<StringFormat>, Option<CompiledStrSet>)>,
   vals: Vec<ConfigValue>,
-  enums: Vec<(Span, Option<SlotTable>)>,
+  enums: Vec<CompiledEnum>,
   tuples: Vec<(Span, u32, usize, usize, bool, u32)>,
   strings: String,
   str_spans: Vec<Span>,
@@ -548,7 +552,7 @@ impl CompiledSchema {
         CompiledNode::Union(uid) => self.variant_slice(self.unions[uid as usize].0).iter().fold(0u8, |a, &(v, _)| a | masks[v as usize]),
         CompiledNode::AllOf(vspan) => self.variant_slice(vspan).iter().fold(63u8, |a, &(v, _)| a & masks[v as usize]),
         CompiledNode::Const(ci) => 1u8 << self.vals[ci as usize].kind_idx(),
-        CompiledNode::Enum(ei) => self.vals[self.enums[ei as usize].0.0 as usize..self.enums[ei as usize].0.1 as usize].iter().fold(0u8, |a, v| a | (1u8 << v.kind_idx())),
+        CompiledNode::Enum(ei) => self.enums[ei as usize].1,
         CompiledNode::Conditional(ci) => {
           let (ic, tc, ec) = self.conditionals[ci as usize];
           (if tc != NO_IDX { masks[ic as usize] & masks[tc as usize] } else { masks[ic as usize] }) | if ec != NO_IDX { masks[ec as usize] } else { 63 }
@@ -690,8 +694,14 @@ impl CompiledSchema {
       }
       SchemaKind::Const(v) => (CompiledNode::Const(push_idx(&mut self.vals, v.clone())), false),
       SchemaKind::Enum(vals) => {
-        let (start, tbl) = (self.vals.len() as u32, (vals.len() >= INDEX_THRESHOLD).then(|| SlotTable::build(vals.len(), |i| hash_config_value(&vals[i]))));
-        (self.vals.extend_from_slice(vals), (CompiledNode::Enum(push_idx(&mut self.enums, ((start, self.vals.len() as u32), tbl))), false)).1
+        let (start, mask) = (self.vals.len() as u32, vals.iter().fold(0u8, |a, v| a | (1u8 << v.kind_idx())));
+        let tbl = (vals.len() >= INDEX_THRESHOLD)
+          .then(|| {
+            let (seed, mut budget) = (hash_seed(), vals.len().saturating_add(MAX_EVAL_STEPS));
+            vals.iter().map(|v| hash_config_value_budgeted(v, depth, seed, &mut budget)).collect::<Result<Vec<_>, _>>().ok().map(|hs| (seed, SlotTable::build(hs.len(), |i| hs[i])))
+          })
+          .flatten();
+        (self.vals.extend_from_slice(vals), (CompiledNode::Enum(push_idx(&mut self.enums, ((start, self.vals.len() as u32), mask, tbl))), false)).1
       }
       SchemaKind::Conditional { if_schema, then_schema, else_schema } => {
         let mut opt = |s: Option<&'a SchemaType>| s.map_or(Some((NO_IDX, false)), |s| self.compile_node(s, depth + 1, defs, hr));
@@ -1077,11 +1087,29 @@ impl CompiledSchema {
         (CompiledNode::Integer(ix), V::Int(_) | V::Float(_)) => check_i64::<SILENT>(val, self.integers[ix as usize]).map(|()| M::default()),
         (CompiledNode::Number(nx), V::Int(_) | V::Float(_)) => check_f64::<SILENT>(val, self.numbers[nx as usize]).map(|()| M::default()),
         (n @ (CompiledNode::String(..) | CompiledNode::StringConst(_) | CompiledNode::StringRule(_)), V::String(s)) => self.check_str_node::<SILENT>(n, s).unwrap_or(Ok(())).map(|()| M::default()),
-        (CompiledNode::Const(ci), v) => deep_equal(&self.vals[ci as usize], v).then(M::default).ok_or_else(|| err_plain::<SILENT>(|| format!("value must equal {:?}", self.vals[ci as usize]))),
+        (CompiledNode::Const(ci), v) => deep_equal_budgeted(&self.vals[ci as usize], v, d, steps)
+          .map_err(budget_err)?
+          .then(M::default)
+          .ok_or_else(|| err_plain::<SILENT>(|| format!("value must equal {:?}", self.vals[ci as usize]))),
         (CompiledNode::Enum(ei), v) => {
-          let (sp, t) = &self.enums[ei as usize];
+          consume_step(steps)?;
+          let (sp, mask, t) = &self.enums[ei as usize];
           let sl = &self.vals[sp.0 as usize..sp.1 as usize];
-          let ok = t.as_ref().map_or_else(|| sl.iter().any(|x| deep_equal(x, v)), |t| t.get_hashed(hash_config_value(v), |i| deep_equal(&sl[i], v)).is_some());
+          let ok = if (mask & (1u8 << v.kind_idx())) == 0 {
+            false
+          } else if let Some((seed, t)) = t {
+            let h = hash_config_value_budgeted(v, d, *seed, steps).map_err(budget_err)?;
+            t.try_lookup_or_empty(h, steps, || EvalErr::Fatal(FatalKind::StepBudget), |i, s| deep_equal_budgeted(&sl[i], v, d, s).map_err(budget_err))?.is_ok()
+          } else {
+            let mut hit = false;
+            for x in sl {
+              if deep_equal_budgeted(x, v, d, steps).map_err(budget_err)? {
+                hit = true;
+                break;
+              }
+            }
+            hit
+          };
           ok.then(M::default).ok_or_else(|| err_plain::<SILENT>(|| format!("value must be one of {sl:?}")))
         }
         (CompiledNode::Tuple(tid), V::Array(arr)) => {
@@ -1103,7 +1131,7 @@ impl CompiledSchema {
             self.validate_array_items::<SILENT>(rest, &arr[ps.len()..], d, ps.len(), steps)?;
           }
           let cur = out.as_deref().unwrap_or(arr);
-          unique.then(|| check_unique::<SILENT>(cur, steps)).transpose()?;
+          unique.then(|| check_unique::<SILENT>(cur, d, steps)).transpose()?;
           if cidx != NO_IDX {
             self.check_contains::<SILENT, ()>(cidx, cur, d, steps, ())?;
           }
@@ -1392,7 +1420,7 @@ impl CompiledSchema {
             self.validate_array_items::<SILENT>(rest, &arr[ps.len()..], d, ps.len(), steps)?;
           }
           let cur = out.as_deref().unwrap_or(arr);
-          unique.then(|| check_unique::<SILENT>(cur, steps)).transpose()?;
+          unique.then(|| check_unique::<SILENT>(cur, d, steps)).transpose()?;
           let mut local = EvalBitSet::new();
           if rest != NO_IDX {
             local.set_prefix(cur.len());
