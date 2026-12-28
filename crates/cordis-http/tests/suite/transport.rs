@@ -12,9 +12,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use cordis_core::{Context, EventOptions};
 use cordis_http::{
-  AbortController, DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, FetchInit, HeaderPatch, Http, HttpConfig, HttpError, HttpErrorCode, HttpErrorMeta, HttpFetchEvent, HttpResponse,
-  HttpTransport, HttpVersion, IpClass, NtexHttpTransport, NtexTransportConfig, RedirectAction, RedirectMode, RequestBody, RequestConfig, ResolvedProxy, RetryBudgetConfig, RetryConfig, RetryDecision,
-  classify_ip, decode_percent_strict, from_postcard_bytes, to_postcard_bytes, validate_http_config,
+  AbortController, DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, DnsCacheConfig, FetchInit, HeaderPatch, Http, HttpConfig, HttpError, HttpErrorCode, HttpErrorMeta, HttpFetchEvent,
+  HttpResponse, HttpTransport, HttpVersion, IpClass, NtexHttpTransport, NtexTransportConfig, RedirectAction, RedirectMode, RequestBody, RequestConfig, ResolvedProxy, RetryBudgetConfig, RetryConfig,
+  RetryDecision, SsrfDnsCache, classify_ip, decode_percent_strict, from_postcard_bytes, to_postcard_bytes, validate_http_config,
 };
 #[cfg(feature = "tls")]
 use cordis_http::{
@@ -3237,9 +3237,13 @@ http_test!(typed_error_codes_cover_all_variants_and_wire_paths, {
   assert!(err_ssrf.is_policy_denied() && !err_ssrf.is_retryable());
   ctx_ssrf.fiber().dispose().await.unwrap();
 
-  // DnsError (unresolvable .invalid domain)
-  let err_dns = http.get("http://nonexistent-cordis-typed-err.invalid/").timeout(3_000).send().await.unwrap_err();
+  // DnsError (offline resolver returning an immediate local error without touching external DNS)
+  let fail_dns = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig::default(), |host, _| Err(format!("offline test DNS failure for {host}")));
+  let (ctx_dns, http_dns) = http_with_ntex(HttpConfig::default(), NtexTransportConfig::new().workers(1).dns_cache(fail_dns));
+  let err_dns = http_dns.get("http://nonexistent-cordis-typed-err.cordis.test/").timeout(3_000).send().await.unwrap_err();
+  assert_eq!(err_dns.code(), Some(HttpErrorCode::DnsError), "expected DnsError, got: {err_dns:?}");
   assert!(err_dns.is_dns() && err_dns.is_retryable(), "expected DnsError, got: {err_dns:?}");
+  ctx_dns.fiber().dispose().await.unwrap();
 
   // ConnectionRefused (closed ephemeral localhost port)
   let err_refused = http.get(format!("http://127.0.0.1:{}/", closed_ephemeral_port().await)).timeout(3_000).send().await.unwrap_err();
