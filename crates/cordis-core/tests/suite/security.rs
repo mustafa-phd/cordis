@@ -365,6 +365,230 @@ async fn child_context_event_inspection_and_removal_are_strictly_scoped() {
 }
 
 #[tokio::test]
+async fn child_context_wildcard_event_inspection_and_removal_are_strictly_scoped() {
+  cordis_core::event_key!(SecParentEvent => "parent:ev", u32);
+  cordis_core::event_key!(SecOnlyBWildEvent => "only-b:ev", u32);
+
+  let root = RootHandle::new();
+  let parent = root.with_child_scope();
+  let scope_a = parent.with_child_scope();
+  let scope_b = root.with_child_scope();
+
+  let root_pat_hits = Arc::new(AtomicUsize::new(0));
+  let global_pat_hits = Arc::new(AtomicUsize::new(0));
+  let parent_pat_hits = Arc::new(AtomicUsize::new(0));
+  let a_pat_hits = Arc::new(AtomicUsize::new(0));
+  let b_pat_hits = Arc::new(AtomicUsize::new(0));
+  let b_only_pat_hits = Arc::new(AtomicUsize::new(0));
+
+  let root_any_hits = Arc::new(AtomicUsize::new(0));
+  let global_any_hits = Arc::new(AtomicUsize::new(0));
+  let a_any_hits = Arc::new(AtomicUsize::new(0));
+  let b_any_hits = Arc::new(AtomicUsize::new(0));
+
+  let rph = Arc::clone(&root_pat_hits);
+  let _d_root_pat = root
+    .on_pattern(
+      "sec:*",
+      move |_| {
+        rph.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let gph = Arc::clone(&global_pat_hits);
+  let _d_global_pat = root
+    .on_pattern(
+      "sec:*",
+      move |_| {
+        gph.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::global(),
+    )
+    .unwrap();
+  let pph = Arc::clone(&parent_pat_hits);
+  let _d_parent_pat = parent
+    .on_pattern(
+      "parent:*",
+      move |_| {
+        pph.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let aph = Arc::clone(&a_pat_hits);
+  let _d_a_pat = scope_a
+    .on_pattern(
+      "sec:*",
+      move |_| {
+        aph.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let _d_a_only_pat = scope_a.on_pattern_default("only-a:*", |_| Ok(())).unwrap();
+
+  let bph = Arc::clone(&b_pat_hits);
+  let _d_b_pat = scope_b
+    .on_pattern(
+      "sec:*",
+      move |_| {
+        bph.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let boph = Arc::clone(&b_only_pat_hits);
+  let _d_b_only_pat = scope_b
+    .on_pattern(
+      "only-b:*",
+      move |_| {
+        boph.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  // Before catch-all (on_any) listeners exist, concrete event lookup via pattern matching is also strictly scoped.
+  assert!(!scope_a.has_hooks(SecOnlyBWildEvent::NAME));
+  assert!(scope_b.has_hooks(SecOnlyBWildEvent::NAME));
+  assert!(root.has_hooks(SecOnlyBWildEvent::NAME));
+
+  let rah = Arc::clone(&root_any_hits);
+  let _d_root_any = root
+    .on_any(
+      move |_| {
+        rah.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let gah = Arc::clone(&global_any_hits);
+  let _d_global_any = root
+    .on_any(
+      move |_| {
+        gah.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::global(),
+    )
+    .unwrap();
+  let aah = Arc::clone(&a_any_hits);
+  let _d_a_any = scope_a
+    .on_any(
+      move |_| {
+        aah.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let bah = Arc::clone(&b_any_hits);
+  let _d_b_any = scope_b
+    .on_any(
+      move |_| {
+        bah.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  // Scoped inspection sees own + ancestor (parent/root) + global wildcard buckets, never sibling or descendant buckets.
+  assert_eq!(scope_a.event_names(), vec!["**", "only-a:*", "parent:*", "sec:*"]);
+  assert_eq!(scope_b.event_names(), vec!["**", "only-b:*", "sec:*"]);
+  assert_eq!(parent.event_names(), vec!["**", "parent:*", "sec:*"]);
+  assert_eq!(root.context().event_names(), vec!["**", "sec:*"]);
+  assert_eq!(root.event_names(), vec!["**", "only-a:*", "only-b:*", "parent:*", "sec:*"]);
+
+  assert_eq!(scope_a.listeners("sec:*").len(), 3);
+  assert_eq!(scope_a.listeners("**").len(), 3);
+  assert_eq!(scope_a.listeners("only-a:*").len(), 1);
+  assert!(scope_a.listeners("only-b:*").is_empty());
+  assert_eq!(scope_a.listeners(SecEvent::NAME).len(), 6);
+  assert_eq!(scope_a.all_listeners().len(), 8);
+  assert_eq!(scope_a.listener_count("sec:*"), 3);
+  assert_eq!(scope_a.listener_count("**"), 3);
+  assert_eq!(scope_a.listener_count("only-b:*"), 0);
+  assert_eq!(scope_a.listener_count(SecEvent::NAME), 6);
+  assert!(scope_a.has_hooks("only-a:*"));
+  assert!(scope_a.has_hooks("parent:*"));
+  assert!(!scope_a.has_hooks("only-b:*"));
+
+  // RootHandle (unscoped) sees all wildcard buckets across every scope.
+  assert_eq!(root.listeners("sec:*").len(), 4);
+  assert_eq!(root.listeners("**").len(), 4);
+  assert_eq!(root.listeners("only-b:*").len(), 1);
+  assert_eq!(root.listeners(SecEvent::NAME).len(), 8);
+  assert_eq!(root.all_listeners().len(), 11);
+  assert_eq!(root.listener_count("sec:*"), 4);
+  assert_eq!(root.listener_count("**"), 4);
+  assert_eq!(root.listener_count(SecEvent::NAME), 8);
+  assert!(root.has_hooks("only-b:*"));
+
+  // Targeted removal on scope_a cannot remove sibling or ancestor wildcard buckets,
+  // and only removes scope_a's own entries from shared wildcard buckets.
+  assert_eq!(scope_a.remove_all_listeners(Some("only-b:*")), 0);
+  assert_eq!(scope_a.remove_all_listeners(Some("parent:*")), 0);
+  assert_eq!(scope_a.remove_all_listeners(Some("sec:*")), 1);
+  assert_eq!(scope_a.listener_count("sec:*"), 2);
+  assert_eq!(root.listener_count("sec:*"), 3);
+
+  assert_eq!(scope_a.remove_all_listeners(Some("**")), 1);
+  assert_eq!(scope_a.listener_count("**"), 2);
+  assert_eq!(root.listener_count("**"), 3);
+
+  // Broad removal (None) on scope_a wipes all remaining scope_a pattern and on_any listeners,
+  // leaving parent, root, global, and sibling scope_b intact.
+  let aah2 = Arc::clone(&a_any_hits);
+  let _d_a_any_2 = scope_a
+    .on_any_default(move |_| {
+      aah2.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    })
+    .unwrap();
+  assert_eq!(scope_a.remove_all_listeners(None), 2);
+  assert!(!scope_a.has_hooks("only-a:*"));
+  assert_eq!(scope_a.all_listeners().len(), 5);
+  assert_eq!(root.all_listeners().len(), 8);
+
+  // Dispatch verifies removed scope_a wildcard listeners do not fire while parent, root, global, and scope_b still fire.
+  scope_b.emit::<SecEvent>(&1).unwrap();
+  scope_b.emit::<SecOnlyBWildEvent>(&1).unwrap();
+  scope_a.emit::<SecParentEvent>(&1).unwrap();
+  assert_eq!(a_pat_hits.load(Ordering::Relaxed), 0);
+  assert_eq!(a_any_hits.load(Ordering::Relaxed), 0);
+  assert_eq!(root_pat_hits.load(Ordering::Relaxed), 1);
+  assert_eq!(global_pat_hits.load(Ordering::Relaxed), 1);
+  assert_eq!(b_pat_hits.load(Ordering::Relaxed), 1);
+  assert_eq!(b_only_pat_hits.load(Ordering::Relaxed), 1);
+  assert_eq!(parent_pat_hits.load(Ordering::Relaxed), 1);
+  assert_eq!(root_any_hits.load(Ordering::Relaxed), 3);
+  assert_eq!(global_any_hits.load(Ordering::Relaxed), 3);
+  assert_eq!(b_any_hits.load(Ordering::Relaxed), 2);
+
+  // RootHandle::remove_all_listeners wipes wildcard buckets across all scopes.
+  assert_eq!(root.remove_all_listeners(Some("sec:*")), 3);
+  assert_eq!(root.listener_count("sec:*"), 0);
+  assert_eq!(scope_b.listener_count("sec:*"), 0);
+
+  assert_eq!(root.remove_all_listeners(Some("**")), 3);
+  assert_eq!(root.listener_count("**"), 0);
+  assert_eq!(scope_b.listener_count("**"), 0);
+
+  assert_eq!(root.remove_all_listeners(None), 2);
+  assert!(root.all_listeners().is_empty());
+}
+
+#[tokio::test]
 async fn root_handle_global_event_bus_mutators_work_across_scopes() {
   let root = RootHandle::new();
   let observed_ops = Arc::new(AtomicUsize::new(0));
