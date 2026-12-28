@@ -4,7 +4,7 @@
 
 use crate::codec::decode_hex_array;
 use crate::error::{IntegrityError, check_bounded_str, check_digest, check_limit, ser_err};
-use crate::fxhash::FxHashSet;
+use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::hash::{Blake3Hash, StackBlake3Hasher, blake3_hash};
 use crate::pqc::{ML_DSA_65_SIGNATURE_LEN, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, current_unix_secs, sign_bytes};
 use crate::trust_store::{KeyRoles, TrustStore};
@@ -33,6 +33,21 @@ const MAX_IN_TOTO_DIGEST_ALG_BYTES: usize = 32;
 const MAX_IN_TOTO_DIGEST_HEX_BYTES: usize = 128;
 const DSSE_ML_DSA_65_CONTEXT: &[u8] = b"cordis:integrity:dsse:v1";
 const DSSE_ENVELOPE_DIGEST_DOMAIN: &[u8] = b"cordis:integrity:dsse-envelope:v1\0";
+
+fn is_valid_lowercase_hex(hex: &str) -> bool {
+  !hex.is_empty() && hex.len().is_multiple_of(2) && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  let mut diff = 0u8;
+  for (&x, &y) in a.iter().zip(b.iter()) {
+    diff |= x ^ y;
+  }
+  core::hint::black_box(diff) == 0
+}
 
 /// Computes canonical DSSE Pre-Authentication Encoding:
 /// `DSSEv1 <typeLen> <type> <payloadLen> <payload>` using exact ASCII byte lengths.
@@ -246,8 +261,10 @@ impl ResourceDescriptor {
     Self { name: Some(name.into()), uri: None, digest: map, media_type: None }
   }
 
-  /// Validates non-empty digest map, count bounds, algorithm keys, lowercase hex values,
-  /// and exact byte lengths for known algorithms (`blake3`, `sha256`, `sha384`, `sha512`).
+  /// Validates non-empty digest map, count bounds, algorithm keys (lowercase ASCII start with
+  /// ASCII alphanumeric, `-`, or `_` for in-toto v1 camelCase names), lowercase hex values, and
+  /// exact lengths for known algorithms (`blake3`, `sha256`, `sha384`, `sha512`, `gitCommit`,
+  /// `gitTree`, `gitBlob`, `gitTag`).
   pub fn validate_digests(&self) -> Result<(), IntegrityError> {
     if self.digest.is_empty() {
       return Err(ser_err("in-toto resource descriptor must contain at least one digest"));
@@ -255,26 +272,33 @@ impl ResourceDescriptor {
     check_limit(self.digest.len(), MAX_IN_TOTO_DIGESTS_PER_SUBJECT, "in-toto subject digests")?;
     for (alg, hex) in &self.digest {
       check_bounded_str(alg.len(), MAX_IN_TOTO_DIGEST_ALG_BYTES, "in-toto digest algorithm bytes", Some("in-toto digest algorithm cannot be empty"))?;
-      if !alg.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')) {
+      let Some((&first, rest)) = alg.as_bytes().split_first() else {
+        return Err(ser_err("in-toto digest algorithm cannot be empty"));
+      };
+      if !first.is_ascii_lowercase() || !rest.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
         return Err(ser_err(format!("invalid in-toto digest algorithm {alg:?}")));
       }
       if hex.is_empty() {
         return Err(IntegrityError::InvalidHex(format!("empty {alg} subject digest hex")));
       }
       check_limit(hex.len(), MAX_IN_TOTO_DIGEST_HEX_BYTES, "in-toto digest hex bytes")?;
-      if !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+      if !is_valid_lowercase_hex(hex) {
         return Err(IntegrityError::InvalidHex(format!("invalid {alg} subject digest hex: must be even-length lowercase hex")));
       }
-      let expected_bytes = match alg.as_str() {
-        "blake3" | "sha256" => Some(32usize),
-        "sha384" => Some(48usize),
-        "sha512" => Some(64usize),
-        _ => None,
-      };
-      if let Some(expected) = expected_bytes
-        && hex.len() != expected * 2
-      {
-        return Err(IntegrityError::InvalidHex(format!("invalid {alg} subject digest hex: expected {} hex chars, got {}", expected * 2, hex.len())));
+      match alg.as_str() {
+        "blake3" | "sha256" if hex.len() != 64 => {
+          return Err(IntegrityError::InvalidHex(format!("invalid {alg} subject digest hex: expected 64 hex chars, got {}", hex.len())));
+        }
+        "sha384" if hex.len() != 96 => {
+          return Err(IntegrityError::InvalidHex(format!("invalid {alg} subject digest hex: expected 96 hex chars, got {}", hex.len())));
+        }
+        "sha512" if hex.len() != 128 => {
+          return Err(IntegrityError::InvalidHex(format!("invalid {alg} subject digest hex: expected 128 hex chars, got {}", hex.len())));
+        }
+        "gitCommit" | "gitTree" | "gitBlob" | "gitTag" if !matches!(hex.len(), 40 | 64) => {
+          return Err(IntegrityError::InvalidHex(format!("invalid {alg} subject digest hex: expected 40 or 64 hex chars, got {}", hex.len())));
+        }
+        _ => {}
       }
     }
     Ok(())
@@ -432,6 +456,8 @@ pub struct SlsaProvenancePolicy {
   pub allowed_build_types: FxHashSet<String>,
   pub required_source_uris: FxHashSet<String>,
   pub required_external_parameters: BTreeMap<String, serde_json::Value>,
+  pub required_dependency_digests: BTreeMap<String, BTreeMap<String, String>>,
+  pub required_builder_versions: BTreeMap<String, String>,
 }
 
 impl SlsaProvenancePolicy {
@@ -459,6 +485,16 @@ impl SlsaProvenancePolicy {
     self
   }
 
+  pub fn require_dependency_digest(mut self, uri: impl Into<String>, algorithm: impl Into<String>, hex_digest: impl Into<String>) -> Self {
+    self.required_dependency_digests.entry(uri.into()).or_default().insert(algorithm.into(), hex_digest.into());
+    self
+  }
+
+  pub fn require_builder_version(mut self, component: impl Into<String>, version: impl Into<String>) -> Self {
+    self.required_builder_versions.insert(component.into(), version.into());
+    self
+  }
+
   pub fn verify(&self, provenance: &SlsaProvenanceV1) -> Result<(), IntegrityError> {
     provenance.validate()?;
     if !self.allowed_builders.is_empty() && !self.allowed_builders.contains(&provenance.run_details.builder.id) {
@@ -467,11 +503,46 @@ impl SlsaProvenancePolicy {
     if !self.allowed_build_types.is_empty() && !self.allowed_build_types.contains(&provenance.build_definition.build_type) {
       return Err(IntegrityError::PolicyViolation(format!("SLSA buildType {:?} is not allowed", provenance.build_definition.build_type)));
     }
-    if !self.required_source_uris.is_empty() {
-      let dep_uris: FxHashSet<&str> = provenance.build_definition.resolved_dependencies.iter().filter_map(|d| d.uri.as_deref()).collect();
+    for (component, expected_version) in &self.required_builder_versions {
+      match provenance.run_details.builder.version.get(component) {
+        Some(actual) if actual == expected_version => {}
+        Some(actual) => {
+          return Err(IntegrityError::PolicyViolation(format!("SLSA builder.version[{component:?}] mismatch: expected {expected_version:?}, got {actual:?}")));
+        }
+        None => {
+          return Err(IntegrityError::PolicyViolation(format!("SLSA builder.version missing required component {component:?}")));
+        }
+      }
+    }
+    if !self.required_source_uris.is_empty() || !self.required_dependency_digests.is_empty() {
+      let mut deps_by_uri: FxHashMap<&str, Vec<&ResourceDescriptor>> = FxHashMap::default();
+      for dep in &provenance.build_definition.resolved_dependencies {
+        if let Some(uri) = dep.uri.as_deref() {
+          deps_by_uri.entry(uri).or_default().push(dep);
+        }
+      }
       for uri in &self.required_source_uris {
-        if !dep_uris.contains(uri.as_str()) {
+        if !deps_by_uri.contains_key(uri.as_str()) {
           return Err(IntegrityError::PolicyViolation(format!("SLSA resolvedDependencies missing required source URI {uri:?}")));
+        }
+      }
+      for (uri, expected_digests) in &self.required_dependency_digests {
+        if expected_digests.is_empty() {
+          return Err(IntegrityError::PolicyViolation(format!("SLSA policy dependency {uri:?} requires at least one pinned digest")));
+        }
+        for (alg, expected_hex) in expected_digests {
+          if !is_valid_lowercase_hex(expected_hex) {
+            return Err(IntegrityError::PolicyViolation(format!("SLSA policy digest for {uri:?} ({alg}) must be non-empty even-length lowercase hex")));
+          }
+        }
+        let Some(descriptors) = deps_by_uri.get(uri.as_str()) else {
+          return Err(IntegrityError::PolicyViolation(format!("SLSA resolvedDependencies missing required dependency URI {uri:?}")));
+        };
+        let matched = descriptors
+          .iter()
+          .any(|desc| expected_digests.iter().all(|(alg, expected_hex)| desc.digest.get(alg).is_some_and(|actual_hex| constant_time_eq_bytes(actual_hex.as_bytes(), expected_hex.as_bytes()))));
+        if !matched {
+          return Err(IntegrityError::PolicyViolation(format!("SLSA resolvedDependencies digest mismatch for URI {uri:?}")));
         }
       }
     }
