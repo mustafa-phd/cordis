@@ -411,16 +411,21 @@ mod native {
   }
 
   async fn wait_notified_wall(notify: &tokio::sync::Notify, what: &str) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let mut fut = std::pin::pin!(notify.notified());
-    std::future::poll_fn(|cx| {
-      if std::future::Future::poll(fut.as_mut(), cx).is_ready() {
-        return std::task::Poll::Ready(());
+    let (timeout_tx, timeout_rx) = oneshot::channel::<()>();
+    let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
+    let watchdog = std::thread::spawn(move || {
+      if matches!(cancel_rx.recv_timeout(Duration::from_secs(5)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+        let _ = timeout_tx.send(());
       }
-      assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
-      std::task::Poll::Pending
-    })
-    .await;
+    });
+    let notified = tokio::select! {
+      biased;
+      () = notify.notified() => true,
+      _ = timeout_rx => false,
+    };
+    drop(cancel_tx);
+    let _ = watchdog.join();
+    assert!(notified, "timed out waiting for {what}");
   }
 
   async fn recv_oneshot<T>(rx: oneshot::Receiver<T>, what: &str) -> Result<T, oneshot::error::RecvError> {

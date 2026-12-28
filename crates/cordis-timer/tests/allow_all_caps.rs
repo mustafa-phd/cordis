@@ -2,7 +2,10 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use cordis_core::Context;
-use cordis_timer::{DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DrainOutcome, FailurePolicy, JobContext, JobOptions, OverlapPolicy, ScheduleError, TimerSchedule, TimerService};
+use cordis_timer::{
+  DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DrainOutcome, FailurePolicy, JobContext, JobOptions, OverlapPolicy, ScheduleError, TimerFailedEvent, TimerRemovedEvent, TimerSchedule,
+  TimerService,
+};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -12,20 +15,12 @@ fn ms(v: u64) -> Duration {
   Duration::from_millis(v)
 }
 
-async fn yield_turns(n: usize) {
-  for _ in 0..n {
-    tokio::task::yield_now().await;
-  }
+async fn recv_msg<T>(rx: &mut mpsc::UnboundedReceiver<T>, msg: &str) -> T {
+  tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap_or_else(|_| panic!("timed out: {msg}")).unwrap_or_else(|| panic!("channel closed: {msg}"))
 }
 
-async fn recv_bounded<T>(rx: &mut mpsc::UnboundedReceiver<T>, msg: &str) -> T {
-  for _ in 0..256 {
-    if let Ok(v) = rx.try_recv() {
-      return v;
-    }
-    tokio::task::yield_now().await;
-  }
-  panic!("{msg}");
+async fn wait_notified(notify: &Notify, msg: &str) {
+  tokio::time::timeout(Duration::from_secs(5), notify.notified()).await.unwrap_or_else(|_| panic!("timed out: {msg}"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -57,10 +52,14 @@ async fn rejects_zero_concurrency_and_pending_trigger_limits() {
   root.fiber().dispose().await.unwrap();
 }
 
-struct ActiveGuard(Arc<AtomicUsize>);
+struct ActiveGuard {
+  active: Arc<AtomicUsize>,
+  dropped_tx: mpsc::UnboundedSender<()>,
+}
 impl Drop for ActiveGuard {
   fn drop(&mut self) {
-    self.0.fetch_sub(1, Ordering::SeqCst);
+    self.active.fetch_sub(1, Ordering::SeqCst);
+    let _ = self.dropped_tx.send(());
   }
 }
 
@@ -74,6 +73,7 @@ async fn stalled_1ms_allow_all_respects_custom_and_default_concurrency_caps() {
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
     let (started_tx, mut started_rx) = mpsc::unbounded_channel::<Arc<Notify>>();
+    let (dropped_tx, mut dropped_rx) = mpsc::unbounded_channel::<()>();
 
     let active_cb = Arc::clone(&active);
     let peak_cb = Arc::clone(&peak);
@@ -82,9 +82,10 @@ async fn stalled_1ms_allow_all_respects_custom_and_default_concurrency_caps() {
         let active = Arc::clone(&active_cb);
         let peak = Arc::clone(&peak_cb);
         let tx = started_tx.clone();
+        let dtx = dropped_tx.clone();
         async move {
           let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
-          let _guard = ActiveGuard(Arc::clone(&active));
+          let _guard = ActiveGuard { active: Arc::clone(&active), dropped_tx: dtx };
           peak.fetch_max(cur, Ordering::SeqCst);
           let gate = Arc::new(Notify::new());
           let _ = tx.send(Arc::clone(&gate));
@@ -93,15 +94,14 @@ async fn stalled_1ms_allow_all_respects_custom_and_default_concurrency_caps() {
       })
       .unwrap();
 
-    // Advance 20 ticks of 1ms: only 3 concurrent runs may spawn, skipped ticks must not increment runs().
-    for _ in 0..20 {
-      tokio::time::advance(ms(1)).await;
-      yield_turns(8).await;
-    }
-
+    // Advance 3 ticks to saturate cap = 3, then 17 more ticks that must be skipped.
     let mut gates = Vec::new();
     for _ in 0..3 {
-      gates.push(recv_bounded(&mut started_rx, "expected 3 concurrent runs to start").await);
+      tokio::time::advance(ms(1)).await;
+      gates.push(recv_msg(&mut started_rx, "expected 3 concurrent runs to start").await);
+    }
+    for _ in 0..17 {
+      tokio::time::advance(ms(1)).await;
     }
     assert!(started_rx.try_recv().is_err(), "no 4th concurrent run may start while saturated");
     assert_eq!(active.load(Ordering::SeqCst), 3);
@@ -110,12 +110,11 @@ async fn stalled_1ms_allow_all_respects_custom_and_default_concurrency_caps() {
 
     // Release one in-flight run: the next 1ms tick must resume spawning immediately.
     gates.remove(0).notify_one();
-    yield_turns(8).await;
+    recv_msg(&mut dropped_rx, "expected released run to drop").await;
     assert_eq!(active.load(Ordering::SeqCst), 2);
 
     tokio::time::advance(ms(1)).await;
-    yield_turns(8).await;
-    let gate4 = recv_bounded(&mut started_rx, "expected 4th run after slot freed").await;
+    let gate4 = recv_msg(&mut started_rx, "expected 4th run after slot freed").await;
     gates.push(gate4);
     assert_eq!(active.load(Ordering::SeqCst), 3);
     assert_eq!(peak.load(Ordering::SeqCst), 3);
@@ -123,7 +122,10 @@ async fn stalled_1ms_allow_all_respects_custom_and_default_concurrency_caps() {
 
     // Cancel while saturated: all 3 in-flight runs must drop and release capacity cleanly.
     handle.cancel();
-    yield_turns(16).await;
+    for _ in 0..3 {
+      recv_msg(&mut dropped_rx, "expected cancelled run to drop").await;
+    }
+    assert!(timer.wait_idle(Some(Duration::from_secs(1))).await);
     assert_eq!(active.load(Ordering::SeqCst), 0);
     assert!(!handle.is_running());
     drop(gates);
@@ -134,6 +136,8 @@ async fn stalled_1ms_allow_all_respects_custom_and_default_concurrency_caps() {
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(Notify::new());
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel::<()>();
+    let (dropped_tx, mut dropped_rx) = mpsc::unbounded_channel::<()>();
 
     let active_cb = Arc::clone(&active);
     let peak_cb = Arc::clone(&peak);
@@ -143,26 +147,36 @@ async fn stalled_1ms_allow_all_respects_custom_and_default_concurrency_caps() {
         let active = Arc::clone(&active_cb);
         let peak = Arc::clone(&peak_cb);
         let release = Arc::clone(&release_cb);
+        let stx = started_tx.clone();
+        let dtx = dropped_tx.clone();
         async move {
           let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
-          let _guard = ActiveGuard(Arc::clone(&active));
+          let _guard = ActiveGuard { active: Arc::clone(&active), dropped_tx: dtx };
           peak.fetch_max(cur, Ordering::SeqCst);
+          let _ = stx.send(());
           release.notified().await;
         }
       })
       .unwrap();
 
-    for _ in 0..(DEFAULT_MAX_CONCURRENT_RUNS + 20) {
+    for _ in 0..DEFAULT_MAX_CONCURRENT_RUNS {
       tokio::time::advance(ms(1)).await;
-      yield_turns(4).await;
+      recv_msg(&mut started_rx, "expected default-cap run to start").await;
     }
+    for _ in 0..20 {
+      tokio::time::advance(ms(1)).await;
+    }
+    assert!(started_rx.try_recv().is_err(), "no run past DEFAULT_MAX_CONCURRENT_RUNS may start");
 
     assert_eq!(active.load(Ordering::SeqCst), DEFAULT_MAX_CONCURRENT_RUNS);
     assert_eq!(peak.load(Ordering::SeqCst), DEFAULT_MAX_CONCURRENT_RUNS);
     assert_eq!(handle.runs(), DEFAULT_MAX_CONCURRENT_RUNS as u64);
 
     handle.cancel();
-    yield_turns(32).await;
+    for _ in 0..DEFAULT_MAX_CONCURRENT_RUNS {
+      recv_msg(&mut dropped_rx, "expected cancelled default-cap run to drop").await;
+    }
+    assert!(timer.wait_idle(Some(Duration::from_secs(1))).await);
     assert_eq!(active.load(Ordering::SeqCst), 0);
     assert!(!handle.is_running());
     drop(release);
@@ -181,6 +195,7 @@ async fn trigger_job_enforces_pending_trigger_cap_and_drains_on_slot_release() {
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
     let (started_tx, mut started_rx) = mpsc::unbounded_channel::<Arc<Notify>>();
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
 
     let active_cb = Arc::clone(&active);
     let peak_cb = Arc::clone(&peak);
@@ -193,6 +208,7 @@ async fn trigger_job_enforces_pending_trigger_cap_and_drains_on_slot_release() {
           let active = Arc::clone(&active_cb);
           let peak = Arc::clone(&peak_cb);
           let tx = started_tx.clone();
+          let dtx = done_tx.clone();
           async move {
             let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
             peak.fetch_max(cur, Ordering::SeqCst);
@@ -200,6 +216,7 @@ async fn trigger_job_enforces_pending_trigger_cap_and_drains_on_slot_release() {
             let _ = tx.send(Arc::clone(&gate));
             gate.notified().await;
             active.fetch_sub(1, Ordering::SeqCst);
+            let _ = dtx.send(());
           }
         },
       )
@@ -208,8 +225,8 @@ async fn trigger_job_enforces_pending_trigger_cap_and_drains_on_slot_release() {
     // Saturate the 2 concurrency slots with manual triggers.
     assert!(handle.trigger());
     assert!(handle.trigger());
-    let g1 = recv_bounded(&mut started_rx, "expected trigger 1 to start").await;
-    let g2 = recv_bounded(&mut started_rx, "expected trigger 2 to start").await;
+    let g1 = recv_msg(&mut started_rx, "expected trigger 1 to start").await;
+    let g2 = recv_msg(&mut started_rx, "expected trigger 2 to start").await;
     assert_eq!(active.load(Ordering::SeqCst), 2);
     assert_eq!(handle.runs(), 2);
 
@@ -220,13 +237,13 @@ async fn trigger_job_enforces_pending_trigger_cap_and_drains_on_slot_release() {
     for i in 0..10 {
       assert!(!handle.trigger(), "excess trigger {i} past pending cap must return false");
     }
-    yield_turns(16).await;
+    tokio::task::yield_now().await;
     assert!(started_rx.try_recv().is_err(), "queued triggers must wait while saturated");
     assert_eq!(handle.runs(), 2);
 
     // Release g1 WITHOUT advancing time: AllowAllRunGuard::drop must wake RepeatControl.0 immediately.
     g1.notify_one();
-    let g3 = recv_bounded(&mut started_rx, "expected queued trigger 3 to resume immediately").await;
+    let g3 = recv_msg(&mut started_rx, "expected queued trigger 3 to resume immediately").await;
     assert_eq!(active.load(Ordering::SeqCst), 2);
     assert_eq!(peak.load(Ordering::SeqCst), 2);
     assert_eq!(handle.runs(), 3);
@@ -237,14 +254,16 @@ async fn trigger_job_enforces_pending_trigger_cap_and_drains_on_slot_release() {
 
     // Release remaining runs one by one and confirm all 3 queued triggers drain cleanly without advancing time.
     g2.notify_one();
-    let g4 = recv_bounded(&mut started_rx, "expected queued trigger 4 to resume").await;
+    let g4 = recv_msg(&mut started_rx, "expected queued trigger 4 to resume").await;
     g3.notify_one();
-    let g5 = recv_bounded(&mut started_rx, "expected queued trigger 5 to resume").await;
+    let g5 = recv_msg(&mut started_rx, "expected queued trigger 5 to resume").await;
     g4.notify_one();
-    let g6 = recv_bounded(&mut started_rx, "expected queued trigger 6 to resume").await;
+    let g6 = recv_msg(&mut started_rx, "expected queued trigger 6 to resume").await;
     g5.notify_one();
     g6.notify_one();
-    yield_turns(16).await;
+    for _ in 0..6 {
+      recv_msg(&mut done_rx, "expected all 6 triggered runs to complete").await;
+    }
 
     assert_eq!(active.load(Ordering::SeqCst), 0);
     assert_eq!(peak.load(Ordering::SeqCst), 2);
@@ -254,14 +273,21 @@ async fn trigger_job_enforces_pending_trigger_cap_and_drains_on_slot_release() {
 
   // 2. Default pending trigger cap when unset.
   {
+    let active = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(Notify::new());
     let (started_tx, mut started_rx) = mpsc::unbounded_channel::<()>();
+    let (dropped_tx, mut dropped_rx) = mpsc::unbounded_channel::<()>();
+    let active_cb = Arc::clone(&active);
     let release_cb = Arc::clone(&release);
     let handle = timer
       .schedule_in(&root, TimerSchedule::Every(Duration::from_secs(3600)), JobOptions::new().with_overlap(OverlapPolicy::AllowAll).with_max_concurrent_runs(1), move || {
+        let active = Arc::clone(&active_cb);
         let release = Arc::clone(&release_cb);
         let tx = started_tx.clone();
+        let dtx = dropped_tx.clone();
         async move {
+          active.fetch_add(1, Ordering::SeqCst);
+          let _guard = ActiveGuard { active, dropped_tx: dtx };
           let _ = tx.send(());
           release.notified().await;
         }
@@ -269,7 +295,7 @@ async fn trigger_job_enforces_pending_trigger_cap_and_drains_on_slot_release() {
       .unwrap();
 
     assert!(handle.trigger());
-    recv_bounded(&mut started_rx, "expected initial run to start").await;
+    recv_msg(&mut started_rx, "expected initial run to start").await;
 
     let mut accepted = 0u32;
     for _ in 0..(DEFAULT_MAX_PENDING_TRIGGERS + 20) {
@@ -281,7 +307,8 @@ async fn trigger_job_enforces_pending_trigger_cap_and_drains_on_slot_release() {
 
     handle.cancel();
     release.notify_waiters();
-    yield_turns(16).await;
+    recv_msg(&mut dropped_rx, "expected default-pending run to drop").await;
+    assert!(timer.wait_idle(Some(Duration::from_secs(1))).await);
   }
 
   root.fiber().dispose().await.unwrap();
@@ -291,15 +318,23 @@ async fn trigger_job_enforces_pending_trigger_cap_and_drains_on_slot_release() {
 async fn releases_slot_on_panic_error_timeout_cancel_and_drain() {
   let root = Context::new();
   let timer = TimerService;
+  let _suppress_err = root.on_error(|_| Ok(()));
 
   // 1. Synchronous factory panic, async panic, async error, and run_timeout all release capacity cleanly (cap = 1).
   {
     let step = Arc::new(AtomicUsize::new(0));
     let completed = Arc::new(AtomicUsize::new(0));
+    let stalled_started = Arc::new(Notify::new());
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<usize>();
+    let (fail_tx, mut fail_rx) = mpsc::unbounded_channel::<u64>();
+    let _fail_sub = root.on_default::<TimerFailedEvent, _>(move |ev| {
+      let _ = fail_tx.send(ev.job_id);
+      Ok(())
+    });
 
     let step_cb = Arc::clone(&step);
     let completed_cb = Arc::clone(&completed);
+    let stalled_cb = Arc::clone(&stalled_started);
     let handle = timer
       .try_schedule_in_with_context(
         &root,
@@ -311,6 +346,7 @@ async fn releases_slot_on_panic_error_timeout_cancel_and_drain() {
             panic!("sync factory panic must release reserved slot");
           }
           let completed = Arc::clone(&completed_cb);
+          let stalled = Arc::clone(&stalled_cb);
           let tx = done_tx.clone();
           async move {
             match s {
@@ -318,6 +354,7 @@ async fn releases_slot_on_panic_error_timeout_cancel_and_drain() {
               2 => Err::<(), &str>("async error must release slot"),
               3 => {
                 // Stall forever until run_timeout (15ms) fires and drops AllowAllRunGuard.
+                stalled.notify_one();
                 std::future::pending::<()>().await;
                 Ok(())
               }
@@ -334,19 +371,21 @@ async fn releases_slot_on_panic_error_timeout_cancel_and_drain() {
 
     // Tick 1 (s=0): sync factory panic -> slot released immediately.
     tokio::time::advance(ms(20)).await;
-    yield_turns(12).await;
+    assert_eq!(recv_msg(&mut fail_rx, "sync factory panic failure event").await, handle.id());
     // Tick 2 (s=1): async panic -> guard drops -> slot released.
     tokio::time::advance(ms(20)).await;
-    yield_turns(12).await;
+    assert_eq!(recv_msg(&mut fail_rx, "async panic failure event").await, handle.id());
     // Tick 3 (s=2): async error -> guard drops -> slot released.
     tokio::time::advance(ms(20)).await;
-    yield_turns(12).await;
+    assert_eq!(recv_msg(&mut fail_rx, "async error failure event").await, handle.id());
     // Tick 4 (s=3): times out after 15ms -> guard drops -> slot released before tick 5 at +20ms.
     tokio::time::advance(ms(20)).await;
-    yield_turns(12).await;
-    // Advance 15ms for timeout, then 5ms for tick 5 (s=4): must execute and succeed!
-    tokio::time::advance(ms(20)).await;
-    let final_step = recv_bounded(&mut done_rx, "expected run after sync panic, async panic, async error, and timeout").await;
+    wait_notified(&stalled_started, "stalled run start").await;
+    tokio::time::advance(ms(15)).await;
+    assert_eq!(recv_msg(&mut fail_rx, "timeout failure event").await, handle.id());
+    // Advance remaining 5ms for tick 5 (s=4): must execute and succeed!
+    tokio::time::advance(ms(5)).await;
+    let final_step = recv_msg(&mut done_rx, "expected run after sync panic, async panic, async error, and timeout").await;
     assert_eq!(final_step, 4);
     assert_eq!(completed.load(Ordering::SeqCst), 1);
     handle.cancel();
@@ -355,6 +394,11 @@ async fn releases_slot_on_panic_error_timeout_cancel_and_drain() {
   // 2. Preserves max_runs and StopOnError under concurrency cap.
   {
     let runs = Arc::new(AtomicUsize::new(0));
+    let (rem_tx, mut rem_rx) = mpsc::unbounded_channel::<u64>();
+    let _rem_sub = root.on_default::<TimerRemovedEvent, _>(move |ev| {
+      let _ = rem_tx.send(ev.job_id);
+      Ok(())
+    });
     let runs_cb = Arc::clone(&runs);
     let h = timer
       .try_schedule_in(
@@ -372,9 +416,8 @@ async fn releases_slot_on_panic_error_timeout_cancel_and_drain() {
       .unwrap();
 
     tokio::time::advance(ms(10)).await;
-    yield_turns(16).await;
+    assert_eq!(recv_msg(&mut rem_rx, "StopOnError removal event").await, h.id());
     tokio::time::advance(ms(50)).await;
-    yield_turns(16).await;
     assert_eq!(runs.load(Ordering::SeqCst), 1, "StopOnError must still halt bounded AllowAll job");
     assert!(!h.is_active());
   }
@@ -401,19 +444,23 @@ async fn releases_slot_on_panic_error_timeout_cancel_and_drain() {
     // Saturate 2 slots + queue 2 pending triggers.
     assert!(handle.trigger());
     assert!(handle.trigger());
-    let g1 = recv_bounded(&mut started_rx, "expected in-flight 1").await;
-    let g2 = recv_bounded(&mut started_rx, "expected in-flight 2").await;
+    let g1 = recv_msg(&mut started_rx, "expected in-flight 1").await;
+    let g2 = recv_msg(&mut started_rx, "expected in-flight 2").await;
     assert!(handle.trigger());
     assert!(handle.trigger());
     assert!(!handle.trigger());
 
-    let drain_task = tokio::spawn(async move { timer.drain(Some(Duration::from_secs(5))).await });
-    yield_turns(12).await;
+    let mut drain_fut = std::pin::pin!(timer.drain(Some(Duration::from_secs(5))));
+    tokio::select! {
+      biased;
+      _ = &mut drain_fut => panic!("drain must wait for in-flight runs"),
+      () = std::future::ready(()) => {}
+    }
 
     // Release both in-flight runs; queued triggers must NOT start during drain.
     g1.notify_one();
     g2.notify_one();
-    let outcome = drain_task.await.unwrap();
+    let outcome = drain_fut.await;
     assert_eq!(outcome, DrainOutcome::Idle);
     assert_eq!(completed.load(Ordering::SeqCst), 2, "only the 2 in-flight runs should complete during drain");
     assert!(started_rx.try_recv().is_err(), "queued triggers must not start once draining");

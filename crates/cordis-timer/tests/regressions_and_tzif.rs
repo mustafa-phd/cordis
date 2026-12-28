@@ -132,11 +132,21 @@ mod tzif_tests {
 
   #[test]
   fn path_traversal_and_malformed_tzif_rejection() {
-    for bad_name in [
-      "../etc/passwd", "/etc/passwd", "/usr/share/zoneinfo/UTC", "America/../Etc/UTC", "America/./New_York", "America/New_York/", "/America/New_York", "America//New_York", "America/New_York\0",
-      "Europe/Z\u{00fc}rich", "America\\New_York", "a/b/c/d/e",
+    for (bad_name, expected_err) in [
+      ("../etc/passwd", "unknown or malformed timezone '../etc/passwd'"),
+      ("/etc/passwd", "unknown or malformed timezone '/etc/passwd'"),
+      ("/usr/share/zoneinfo/UTC", "unknown or malformed timezone '/usr/share/zoneinfo/UTC'"),
+      ("America/../Etc/UTC", "invalid numeric field in timezone 'America/../Etc/UTC'"),
+      ("America/./New_York", "invalid numeric field in timezone 'America/./New_York'"),
+      ("America/New_York/", "invalid numeric field in timezone 'America/New_York/'"),
+      ("/America/New_York", "unknown or malformed timezone '/America/New_York'"),
+      ("America//New_York", "invalid numeric field in timezone 'America//New_York'"),
+      ("America/New_York\0", "invalid whitespace or control character in timezone 'America/New_York\0'"),
+      ("Europe/Z\u{00fc}rich", "invalid numeric field in timezone 'Europe/Z\u{00fc}rich'"),
+      ("America\\New_York", "invalid numeric field in timezone 'America\\New_York'"),
+      ("a/b/c/d/e", "unknown or malformed timezone 'a/b/c/d/e'"),
     ] {
-      assert!(CronTimeZone::parse(bad_name).is_err(), "expected rejection for {bad_name:?}");
+      assert_eq!(CronTimeZone::parse(bad_name).unwrap_err().to_string(), expected_err, "unexpected rejection for {bad_name:?}");
     }
 
     // Valid minimal v2 TZif succeeds.
@@ -144,33 +154,33 @@ mod tzif_tests {
     assert!(CronTimeZone::__validate_tzif_bytes(&valid).is_ok());
 
     // Bad magic.
-    assert!(CronTimeZone::__validate_tzif_bytes(b"NOPE2").is_err());
+    assert_eq!(CronTimeZone::__validate_tzif_bytes(b"NOPE2").unwrap_err().to_string(), "malformed TZif header");
     // v1-only rejected.
     let v1_only = build_minimal_tzif(0, &[], &[], &[(0, 0, 0)], b"\nUTC0\n");
-    assert!(CronTimeZone::__validate_tzif_bytes(&v1_only).is_err());
+    assert_eq!(CronTimeZone::__validate_tzif_bytes(&v1_only).unwrap_err().to_string(), "unsupported TZif version (expected v2 or v3)");
     // Truncated.
-    assert!(CronTimeZone::__validate_tzif_bytes(&valid[..valid.len() - 3]).is_err());
+    assert_eq!(CronTimeZone::__validate_tzif_bytes(&valid[..valid.len() - 3]).unwrap_err().to_string(), "malformed TZif POSIX footer");
     // Non-monotonic transitions.
     let non_mono = build_minimal_tzif(b'2', &[2_000, 1_000], &[0, 1], &[(0, 0, 0), (3600, 1, 0)], b"\nUTC0\n");
-    assert!(CronTimeZone::__validate_tzif_bytes(&non_mono).is_err());
+    assert_eq!(CronTimeZone::__validate_tzif_bytes(&non_mono).unwrap_err().to_string(), "non-monotonic TZif transition timestamps");
     // Type index out of bounds.
     let bad_idx = build_minimal_tzif(b'2', &[1_000], &[2], &[(0, 0, 0)], b"\nUTC0\n");
-    assert!(CronTimeZone::__validate_tzif_bytes(&bad_idx).is_err());
+    assert_eq!(CronTimeZone::__validate_tzif_bytes(&bad_idx).unwrap_err().to_string(), "TZif transition type index out of bounds");
     // Invalid isdst flag.
     let bad_dst = build_minimal_tzif(b'2', &[1_000], &[0], &[(0, 2, 0)], b"\nUTC0\n");
-    assert!(CronTimeZone::__validate_tzif_bytes(&bad_dst).is_err());
+    assert_eq!(CronTimeZone::__validate_tzif_bytes(&bad_dst).unwrap_err().to_string(), "invalid TZif isdst flag");
     // Out-of-range UTC offset (> 24h).
     let bad_off = build_minimal_tzif(b'2', &[1_000], &[0], &[(100_000, 0, 0)], b"\nUTC0\n");
-    assert!(CronTimeZone::__validate_tzif_bytes(&bad_off).is_err());
+    assert_eq!(CronTimeZone::__validate_tzif_bytes(&bad_off).unwrap_err().to_string(), "TZif UTC offset 100000s out of range");
     // Missing newline delimiters in footer.
     let bad_footer = build_minimal_tzif(b'2', &[], &[], &[(0, 0, 0)], b"UTC0");
-    assert!(CronTimeZone::__validate_tzif_bytes(&bad_footer).is_err());
+    assert_eq!(CronTimeZone::__validate_tzif_bytes(&bad_footer).unwrap_err().to_string(), "malformed TZif POSIX footer");
     // Malformed POSIX footer.
     let bad_posix = build_minimal_tzif(b'2', &[], &[], &[(0, 0, 0)], b"\nNOT_A_POSIX_TZ\n");
-    assert!(CronTimeZone::__validate_tzif_bytes(&bad_posix).is_err());
+    assert_eq!(CronTimeZone::__validate_tzif_bytes(&bad_posix).unwrap_err().to_string(), "invalid numeric field in timezone 'NOT_A_POSIX_TZ'");
     // Oversized (> 64 KiB).
     let oversized = vec![0u8; 65_537];
-    assert!(CronTimeZone::__validate_tzif_bytes(&oversized).is_err());
+    assert_eq!(CronTimeZone::__validate_tzif_bytes(&oversized).unwrap_err().to_string(), "TZif payload exceeds maximum of 65536 bytes");
   }
 
   #[test]

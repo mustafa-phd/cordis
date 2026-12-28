@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg(not(target_arch = "wasm32"))]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
