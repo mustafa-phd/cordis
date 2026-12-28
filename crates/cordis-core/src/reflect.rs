@@ -1,15 +1,15 @@
 use crate::{
   context::Context,
-  fiber::{Fiber, FiberInner},
+  fiber::Fiber,
   service::Service,
-  utils::{AnyArc, CoreError, SingleOrMap, lock::read},
+  utils::{AnyArc, CoreError, lock::read},
 };
 use serde::{Deserialize, Serialize};
 use std::{
   any::{Any, type_name},
   borrow::Cow,
   sync::{
-    Arc, LazyLock, Weak,
+    Arc, LazyLock,
     atomic::{AtomicU64, Ordering},
   },
 };
@@ -139,28 +139,14 @@ impl_from! {
   &[&str] => Inject: |n| Self::from_names(n.iter().copied());
 }
 
-const ADM_CACHE_CAP: usize = 512;
-
 #[derive(Clone)]
-pub(super) enum AdmResult<F> {
+pub(super) enum AdmResolution {
   Denied,
   None(bool),
   SelfFiber(bool),
-  Ancestor(F, bool),
+  Ancestor(Fiber, bool),
 }
-type AdmCached = AdmResult<Weak<FiberInner>>;
-pub(super) type AdmResolution = AdmResult<Fiber>;
 
-impl<F> AdmResult<F> {
-  fn try_map_fiber<G>(&self, f: impl FnOnce(&F) -> Option<G>) -> Option<AdmResult<G>> {
-    Some(match self {
-      Self::Denied => AdmResult::Denied,
-      Self::None(o) => AdmResult::None(*o),
-      Self::SelfFiber(o) => AdmResult::SelfFiber(*o),
-      Self::Ancestor(x, o) => AdmResult::Ancestor(f(x)?, *o),
-    })
-  }
-}
 impl AdmResolution {
   pub(super) fn as_ref<'a>(&'a self, self_fiber: &'a Fiber) -> Option<(Option<&'a Fiber>, bool)> {
     match self {
@@ -179,15 +165,6 @@ impl AdmResolution {
   }
 }
 
-type AdmRealmEntries = SingleOrMap<(RealmId, u64), (u64, AdmCached)>;
-
-#[derive(Clone)]
-pub(super) struct FiberAdmCache {
-  struct_epoch: u64,
-  entries: SingleOrMap<Arc<str>, AdmRealmEntries>,
-  len: usize,
-}
-
 pub(super) fn downcast_cfg<C: Any + Send + Sync + 'static>(name: &str, cfg: AnyArc) -> Result<Arc<C>, CoreError> {
   cfg.downcast::<C>().map_err(|_| CoreError::custom(format!("component `{name}` config type mismatch, expected `{}`", type_name::<C>())))
 }
@@ -196,28 +173,11 @@ pub(super) fn declared_provisions(ctx: &Context, provide: &[String]) -> Vec<(Str
 }
 
 #[inline]
-pub(super) fn resolve_admission_hashed(ctx: &Context, name: &str, name_hash: u64, realm: RealmId, iso_ver: u64) -> AdmResolution {
+pub(super) fn resolve_admission_hashed(ctx: &Context, name: &str, _name_hash: u64, realm: RealmId, iso_ver: u64) -> AdmResolution {
   if ctx.inner.is_root {
     return AdmResolution::None(false);
   }
-  let (fiber, (struct_ep, svc_ep)) = (ctx.fiber(), ctx.inner.root.adm_epochs(name_hash));
-  if let Some(hit) = fiber
-    .inner
-    .adm_cache
-    .load()
-    .as_ref()
-    .filter(|c| c.struct_epoch == struct_ep)
-    .and_then(|c| c.entries.get(name)?.get(&(realm, iso_ver)))
-    .filter(|(ep, _)| *ep == svc_ep)
-    .and_then(|(_, v)| v.try_map_fiber(|w| w.upgrade().map(|inner| Fiber { inner })))
-  {
-    return hit;
-  }
-  resolve_admission_slow(ctx, fiber, name, realm, iso_ver, struct_ep, svc_ep)
-}
-#[cold]
-fn resolve_admission_slow(ctx: &Context, fiber: &Fiber, name: &str, realm: RealmId, iso_ver: u64, struct_ep: u64, svc_ep: u64) -> AdmResolution {
-  let (prefix, mut cur, mut res) = (name.split_once('.').map(|(p, _)| p), Some(ctx), AdmResolution::Denied);
+  let (fiber, prefix, mut cur) = (ctx.fiber(), name.split_once('.').map(|(p, _)| p), Some(ctx));
   while let Some(cur_ctx) = cur.filter(|c| c.realm_and_version(name).1 == iso_ver) {
     let f = cur_ctx.fiber();
     let check_inject = !f.is_root() && f.inner.parent.as_ref().map_or(0, |p| p.realm_and_version(name).1) == iso_ver;
@@ -232,21 +192,11 @@ fn resolve_admission_slow(ctx: &Context, fiber: &Fiber, name: &str, realm: Realm
       }
     };
     if let Some(opt) = adm {
-      res = if f.id() == fiber.id() { AdmResolution::SelfFiber(opt) } else { AdmResolution::Ancestor(f.clone(), opt) };
-      break;
+      return if f.id() == fiber.id() { AdmResolution::SelfFiber(opt) } else { AdmResolution::Ancestor(f.clone(), opt) };
     }
     cur = (!f.is_root() && check_inject).then(|| f.inner.parent.as_ref()).flatten();
   }
-  let stored = res.try_map_fiber(|af| Some(Arc::downgrade(&af.inner))).unwrap_or(AdmCached::Denied);
-  fiber.inner.adm_cache.rcu(|cur| {
-    let mut next = match cur.as_deref() {
-      Some(c) if c.struct_epoch == struct_ep && c.len < ADM_CACHE_CAP => c.clone(),
-      _ => FiberAdmCache { struct_epoch: struct_ep, entries: SingleOrMap::Empty, len: 0 },
-    };
-    let inner = if let Some(inner) = next.entries.get_mut(name) { inner } else { next.entries.entry_or_default(Arc::from(name)) };
-    (next.len += usize::from(inner.insert((realm, iso_ver), (svc_ep, stored.clone())).is_none()), Some(Arc::new(next))).1
-  });
-  res
+  AdmResolution::Denied
 }
 #[inline]
 pub(super) fn check_admission_hashed(ctx: &Context, name: &str, name_hash: u64) -> Option<(Option<Fiber>, bool)> {
