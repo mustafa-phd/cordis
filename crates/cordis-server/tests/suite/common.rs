@@ -106,6 +106,7 @@ impl HookedLocalFs {
     self
   }
 
+  #[cfg(feature = "compression")]
   pub fn deny_suffix(mut self, suffix: impl Into<String>) -> Self {
     self.denied_suffix = Some(suffix.into());
     self
@@ -363,7 +364,7 @@ pub async fn inject_compressed_stream(enc: CompressionEncoding, input: BoxByteSt
     Ok(())
   });
   match srv.inject(Request::new("GET", "/s", hdrs(&[("accept-encoding", enc.as_str())]), None, BodyLimit::default())).await.body {
-    FinalizedBody::Stream { stream, .. } => stream.into_inner().unwrap(),
+    FinalizedBody::Stream { stream, .. } => stream,
     _ => panic!("expected compressed FinalizedBody::Stream"),
   }
 }
@@ -596,7 +597,7 @@ async fn body_bytes(body: FinalizedBody) -> Vec<u8> {
   match body {
     FinalizedBody::Empty | FinalizedBody::Head { .. } => Vec::new(),
     FinalizedBody::Bytes(b) => b.to_vec(),
-    FinalizedBody::Stream { stream, .. } => collect_stream(stream.into_inner().unwrap()).await,
+    FinalizedBody::Stream { stream, .. } => collect_stream(stream).await,
   }
 }
 
@@ -655,7 +656,7 @@ pub async fn collect_stream(mut stream: BoxByteStream) -> Vec<u8> {
   out
 }
 
-#[cfg(feature = "compression")]
+#[cfg(any(feature = "compression", feature = "ssr"))]
 pub async fn assert_stream_err(mut stream: BoxByteStream, needle: &str) {
   let mut saw_err = false;
   while let Some(item) = stream.next().await {

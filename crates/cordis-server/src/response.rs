@@ -10,11 +10,8 @@ use serde::Serialize;
 #[cfg(feature = "json")]
 use serde::de::DeserializeOwned;
 use std::borrow::Cow;
-use std::ops::{Deref, DerefMut};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 #[cfg(not(target_arch = "wasm32"))]
 type StaticCt = ntex::http::header::HeaderValue;
 #[cfg(target_arch = "wasm32")]
@@ -43,53 +40,11 @@ pub(crate) fn sanitize_status_text(raw: String) -> Option<String> {
   };
   (!val.is_empty()).then_some(val)
 }
-#[repr(transparent)]
-pub struct OwnedByteStream(BoxByteStream);
-impl OwnedByteStream {
-  #[inline]
-  pub fn new(stream: BoxByteStream) -> Self {
-    Self(stream)
-  }
-  #[inline]
-  pub fn into_stream(self) -> BoxByteStream {
-    self.0
-  }
-  #[inline]
-  pub fn into_inner(self) -> Result<BoxByteStream, std::convert::Infallible> {
-    Ok(self.0)
-  }
-}
-impl From<BoxByteStream> for OwnedByteStream {
-  #[inline]
-  fn from(stream: BoxByteStream) -> Self {
-    Self(stream)
-  }
-}
-impl Deref for OwnedByteStream {
-  type Target = BoxByteStream;
-  #[inline]
-  fn deref(&self) -> &Self::Target {
-    &self.0
-  }
-}
-impl DerefMut for OwnedByteStream {
-  #[inline]
-  fn deref_mut(&mut self) -> &mut Self::Target {
-    &mut self.0
-  }
-}
-impl futures_util::Stream for OwnedByteStream {
-  type Item = Res<Bytes>;
-  #[inline]
-  fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-    self.0.as_mut().poll_next(cx)
-  }
-}
 pub enum FinalizedBody {
   Empty,
   Head { content_length: Option<u64> },
   Bytes(Bytes),
-  Stream { stream: OwnedByteStream, content_length: Option<u64> },
+  Stream { stream: BoxByteStream, content_length: Option<u64> },
 }
 impl FinalizedBody {
   fn from_bytes(b: Bytes) -> Self {
@@ -129,7 +84,7 @@ impl FinalizedBody {
       Self::Bytes(b) => max.filter(|&m| b.len() > m).map_or(Ok(b), |m| Err(too_large(m))),
       Self::Stream { stream, content_length } => {
         ensure!(max.is_none_or(|m| content_length.is_none_or(|cl| cl <= m as u64)), too_large(max.unwrap()));
-        let (mut s, mut out) = (stream.into_stream(), bytes::BytesMut::new());
+        let (mut s, mut out) = (stream, bytes::BytesMut::new());
         while let Some(chunk) = s.next().await.transpose()? {
           let total = out.len().checked_add(chunk.len()).ok_or_else(|| ServerError::payload_too_large("response body size overflow").with_code("PAYLOAD_TOO_LARGE"))?;
           ensure!(max.is_none_or(|m| total <= m), too_large(max.unwrap()));
@@ -244,7 +199,7 @@ impl NativeBody {
   pub(crate) fn into_finalized(self, content_length: Option<u64>) -> FinalizedBody {
     match self {
       Self::Bytes(b) => FinalizedBody::from_bytes(cordis_http::native_to_bytes(b)),
-      Self::Stream(s) => FinalizedBody::Stream { stream: OwnedByteStream::new(Box::pin(s.map(|r| r.map(cordis_http::native_to_bytes)))), content_length },
+      Self::Stream(s) => FinalizedBody::Stream { stream: Box::pin(s.map(|r| r.map(cordis_http::native_to_bytes))), content_length },
     }
   }
 }
@@ -380,7 +335,9 @@ impl Response {
     f(&mut batch)
   }
   pub fn status(&self, s: u16) -> &Self {
-    lock(&self.slot.inner).data.set_status(s);
+    self.batch(|b| {
+      b.status(s);
+    });
     self
   }
   pub fn status_code(&self) -> u16 {
@@ -391,7 +348,9 @@ impl Response {
     g.data.status_text.as_deref().unwrap_or_else(|| crate::protocol::default_status_message(g.data.status)).to_owned()
   }
   pub fn set_status_text(&self, text: impl Into<String>) -> &Self {
-    lock(&self.slot.inner).data.status_text = sanitize_status_text(text.into());
+    self.batch(|b| {
+      b.set_status_text(text);
+    });
     self
   }
   pub fn header(&self, name: impl AsRef<str>) -> Option<String> {
@@ -401,15 +360,21 @@ impl Response {
     lock(&self.slot.inner).data.headers.has(name.as_ref())
   }
   pub fn remove_header(&self, name: impl AsRef<str>) -> &Self {
-    lock(&self.slot.inner).data.headers.delete(name.as_ref());
+    self.batch(|b| {
+      b.remove_header(name);
+    });
     self
   }
   pub fn set_header(&self, n: impl AsRef<str>, v: impl Into<String>) -> &Self {
-    lock(&self.slot.inner).data.headers.set_sanitized(n.as_ref(), &v.into());
+    self.batch(|b| {
+      b.set_header(n, v);
+    });
     self
   }
   pub fn append_header(&self, n: impl AsRef<str>, v: impl Into<String>) -> &Self {
-    lock(&self.slot.inner).data.headers.append_sanitized(n.as_ref(), &v.into());
+    self.batch(|b| {
+      b.append_header(n, v);
+    });
     self
   }
   pub fn with_headers(&self, f: impl FnOnce(&mut Headers)) -> &Self {
@@ -436,14 +401,23 @@ impl Response {
     })
   }
   pub fn bytes(&self, d: impl Into<Bytes>) -> &Self {
-    self.with_data(|data, fin| (data.body, data.trailers, *fin) = (FinalizedBody::from_bytes(d.into()), None, true))
+    self.batch(|b| {
+      b.bytes(d);
+    });
+    self
   }
   #[inline]
   pub fn text(&self, text: impl Into<String>) -> &Self {
-    self.finish_with_ct(CT_TEXT_PLAIN, false, text.into().into_bytes())
+    self.batch(|b| {
+      b.text(text);
+    });
+    self
   }
   pub fn html(&self, html: impl Into<String>) -> &Self {
-    self.finish_with_ct(CT_TEXT_HTML, false, html.into().into_bytes())
+    self.batch(|b| {
+      b.html(html);
+    });
+    self
   }
   pub fn postcard<T: Serialize>(&self, value: &T) -> Res<&Self> {
     Ok(self.finish_with_ct(CT_POSTCARD, true, cordis_integrity::codec::encode_postcard(value).map_err(|e| ServerError::internal(format!("postcard error: {e}")))?))
@@ -458,14 +432,17 @@ impl Response {
     self.set_cookie(name, "", &http::cookie::CookieOptions { max_age: Some(0), expires: Some(0), ..options.clone() })
   }
   pub fn no_content(&self) -> &Self {
-    self.finish_empty(204, |h| ["content-type", "content-length"].into_iter().for_each(|k| h.delete(k)))
+    self.batch(|b| {
+      b.no_content();
+    });
+    self
   }
   redirect_ctors!(res: redirect => 303, redirect_temporary => 307, redirect_permanent => 308);
   pub fn stream(&self, s: BoxByteStream) -> &Self {
-    self.with_data(|d, fin| (d.body, d.trailers, *fin) = (FinalizedBody::Stream { stream: OwnedByteStream::new(s), content_length: None }, None, true))
+    self.with_data(|d, fin| (d.body, d.trailers, *fin) = (FinalizedBody::Stream { stream: s, content_length: None }, None, true))
   }
   pub fn stream_with_trailers(&self, s: BoxByteStream, trailers: ResponseTrailers) -> &Self {
-    self.with_data(|d, fin| (d.body, d.trailers, *fin) = (FinalizedBody::Stream { stream: OwnedByteStream::new(s), content_length: None }, Some(trailers), true))
+    self.with_data(|d, fin| (d.body, d.trailers, *fin) = (FinalizedBody::Stream { stream: s, content_length: None }, Some(trailers), true))
   }
   pub fn send(&self, value: impl IntoResponse) -> Res<&Self> {
     value.into_response(self)?;
@@ -597,7 +574,7 @@ impl Response {
   fn finish_ssr_stream(&self, opts: &cordis_ssr::RenderOptions, s: BoxByteStream) -> &Self {
     self.with_data(|d, fin| {
       Self::apply_ssr_options_inner(d, opts);
-      (d.body, d.trailers, *fin) = (FinalizedBody::Stream { stream: OwnedByteStream::new(s), content_length: None }, None, true);
+      (d.body, d.trailers, *fin) = (FinalizedBody::Stream { stream: s, content_length: None }, None, true);
     })
   }
   pub fn set_prepared_stream(&self, prepared: cordis_ssr::PreparedStream) -> &Self {

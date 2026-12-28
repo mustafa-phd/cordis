@@ -225,41 +225,21 @@ enum SlabStreamState {
   Promoted(mpsc::Receiver<Res<NativeBytes>>),
   Done,
 }
-pub(crate) struct SlabPayloadStream {
-  state: SlabStreamState,
-  limit: Option<usize>,
-  seen: usize,
-}
-impl SlabPayloadStream {
-  #[inline]
-  fn check_chunk(&mut self, chunk: NativeBytes) -> Res<Bytes> {
-    if self.limit.is_some_and(|max| self.seen.saturating_add(chunk.len()) > max) {
-      return Err(payload_too_large());
-    }
-    self.seen += chunk.len();
-    Ok(Bytes::from_owner(chunk))
-  }
-}
-impl Stream for SlabPayloadStream {
-  type Item = Res<Bytes>;
-  fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-    let this = self.get_mut();
+impl SlabStreamState {
+  fn poll_next_native(&mut self, cx: &mut Context<'_>) -> Poll<Option<Res<NativeBytes>>> {
     loop {
-      match &mut this.state {
-        SlabStreamState::Done => return Poll::Ready(None),
-        SlabStreamState::Local(handle) => {
+      match self {
+        Self::Done => return Poll::Ready(None),
+        Self::Local(handle) => {
           if current_thread_id() != handle.owner {
             let rx = handle.promote();
-            this.state = SlabStreamState::Promoted(rx);
+            *self = Self::Promoted(rx);
             continue;
           }
           let (idx, generation) = (handle.idx, handle.generation);
           let (poll_res, dropped) = PAYLOAD_SLAB.with(|cell| {
             let mut slab = cell.borrow_mut();
-            let Some(slot) = slab.slots.get_mut(idx as usize).filter(|s| s.generation == generation) else {
-              return (Poll::Ready(Some(Err(ServerError::internal("payload slab slot missing")))), None);
-            };
-            let Some(entry) = slot.entry.as_mut() else {
+            let Some(entry) = slab.slots.get_mut(idx as usize).filter(|s| s.generation == generation).and_then(|s| s.entry.as_mut()) else {
               return (Poll::Ready(Some(Err(ServerError::internal("payload slab slot missing")))), None);
             };
             if let Some(chunk) = entry.take_pre() {
@@ -273,45 +253,43 @@ impl Stream for SlabPayloadStream {
             }
           });
           drop(dropped);
-          return match poll_res {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => {
-              handle.generation = 0;
-              this.state = SlabStreamState::Done;
-              Poll::Ready(None)
-            }
-            Poll::Ready(Some(Err(e))) => {
-              handle.generation = 0;
-              this.state = SlabStreamState::Done;
-              Poll::Ready(Some(Err(e)))
-            }
-            Poll::Ready(Some(Ok(chunk))) => match this.check_chunk(chunk) {
-              Ok(b) => Poll::Ready(Some(Ok(b))),
-              Err(e) => {
-                this.state = SlabStreamState::Done;
-                Poll::Ready(Some(Err(e)))
-              }
-            },
-          };
+          if matches!(poll_res, Poll::Ready(None | Some(Err(_)))) {
+            handle.generation = 0;
+            *self = Self::Done;
+          }
+          return poll_res;
         }
-        SlabStreamState::Promoted(rx) => match rx.poll_recv(cx) {
-          Poll::Pending => return Poll::Pending,
-          Poll::Ready(None) => {
-            this.state = SlabStreamState::Done;
-            return Poll::Ready(None);
+        Self::Promoted(rx) => {
+          let res = rx.poll_recv(cx);
+          if matches!(res, Poll::Ready(None | Some(Err(_)))) {
+            *self = Self::Done;
           }
-          Poll::Ready(Some(Err(e))) => {
-            this.state = SlabStreamState::Done;
-            return Poll::Ready(Some(Err(e)));
-          }
-          Poll::Ready(Some(Ok(chunk))) => match this.check_chunk(chunk) {
-            Ok(b) => return Poll::Ready(Some(Ok(b))),
-            Err(e) => {
-              this.state = SlabStreamState::Done;
-              return Poll::Ready(Some(Err(e)));
-            }
-          },
-        },
+          return res;
+        }
+      }
+    }
+  }
+}
+pub(crate) struct SlabPayloadStream {
+  state: SlabStreamState,
+  limit: Option<usize>,
+  seen: usize,
+}
+impl Stream for SlabPayloadStream {
+  type Item = Res<Bytes>;
+  fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    let this = self.get_mut();
+    match this.state.poll_next_native(cx) {
+      Poll::Pending => Poll::Pending,
+      Poll::Ready(None) => Poll::Ready(None),
+      Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
+      Poll::Ready(Some(Ok(chunk))) => {
+        if this.limit.is_some_and(|max| this.seen.saturating_add(chunk.len()) > max) {
+          this.state = SlabStreamState::Done;
+          return Poll::Ready(Some(Err(payload_too_large())));
+        }
+        this.seen += chunk.len();
+        Poll::Ready(Some(Ok(Bytes::from_owner(chunk))))
       }
     }
   }
@@ -326,81 +304,17 @@ impl Future for SlabReadAll {
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
     loop {
-      match &mut this.state {
-        SlabStreamState::Done => return Poll::Ready(Ok(Bytes::new())),
-        SlabStreamState::Local(handle) => {
-          if current_thread_id() != handle.owner {
-            let rx = handle.promote();
-            this.state = SlabStreamState::Promoted(rx);
-            continue;
+      match this.state.poll_next_native(cx) {
+        Poll::Pending => return Poll::Pending,
+        Poll::Ready(None) => return Poll::Ready(Ok(std::mem::take(&mut this.acc).into_option().map_or_else(Bytes::new, Bytes::from_owner))),
+        Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(e)),
+        Poll::Ready(Some(Ok(chunk))) => {
+          if this.limit.is_some_and(|max| this.acc.len().saturating_add(chunk.len()) > max) {
+            this.state = SlabStreamState::Done;
+            return Poll::Ready(Err(payload_too_large()));
           }
-          let (idx, generation, limit) = (handle.idx, handle.generation, this.limit);
-          let acc = &mut this.acc;
-          let (res, dropped) = PAYLOAD_SLAB.with(|cell| {
-            let mut slab = cell.borrow_mut();
-            let Some(slot) = slab.slots.get_mut(idx as usize).filter(|s| s.generation == generation) else {
-              return (Poll::Ready(Err(ServerError::internal("payload slab slot missing"))), None);
-            };
-            let Some(entry) = slot.entry.as_mut() else {
-              return (Poll::Ready(Err(ServerError::internal("payload slab slot missing"))), None);
-            };
-            while let Some(chunk) = entry.take_pre() {
-              if limit.is_some_and(|max| acc.len().saturating_add(chunk.len()) > max) {
-                return (Poll::Ready(Err(payload_too_large())), slab.release(idx));
-              }
-              acc.push(chunk);
-            }
-            loop {
-              match Pin::new(&mut entry.payload).poll_next(cx) {
-                Poll::Pending => return (Poll::Pending, None),
-                Poll::Ready(None) => return (Poll::Ready(Ok(())), slab.release(idx)),
-                Poll::Ready(Some(Err(e))) => return (Poll::Ready(Err(ServerError::internal(format!("payload read: {e}")))), slab.release(idx)),
-                Poll::Ready(Some(Ok(chunk))) => {
-                  if limit.is_some_and(|max| acc.len().saturating_add(chunk.len()) > max) {
-                    return (Poll::Ready(Err(payload_too_large())), slab.release(idx));
-                  }
-                  acc.push(chunk);
-                }
-              }
-            }
-          });
-          drop(dropped);
-          return match res {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(())) => {
-              handle.generation = 0;
-              this.state = SlabStreamState::Done;
-              let acc = std::mem::take(&mut this.acc);
-              Poll::Ready(Ok(acc.into_option().map_or_else(Bytes::new, Bytes::from_owner)))
-            }
-            Poll::Ready(Err(e)) => {
-              handle.generation = 0;
-              this.state = SlabStreamState::Done;
-              Poll::Ready(Err(e))
-            }
-          };
+          this.acc.push(chunk);
         }
-        SlabStreamState::Promoted(rx) => loop {
-          match rx.poll_recv(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(None) => {
-              this.state = SlabStreamState::Done;
-              let acc = std::mem::take(&mut this.acc);
-              return Poll::Ready(Ok(acc.into_option().map_or_else(Bytes::new, Bytes::from_owner)));
-            }
-            Poll::Ready(Some(Err(e))) => {
-              this.state = SlabStreamState::Done;
-              return Poll::Ready(Err(e));
-            }
-            Poll::Ready(Some(Ok(chunk))) => {
-              if this.limit.is_some_and(|max| this.acc.len().saturating_add(chunk.len()) > max) {
-                this.state = SlabStreamState::Done;
-                return Poll::Ready(Err(payload_too_large()));
-              }
-              this.acc.push(chunk);
-            }
-          }
-        },
       }
     }
   }
@@ -572,7 +486,7 @@ fn encode_ntex_response(mut resp: HttpResponseData, native: Option<NativeBody>, 
     let mut r = match (native, resp.body) {
       (Some(NativeBody::Stream(ns)), _) => trail_stream!(ns),
       (Some(NativeBody::Bytes(nb)), _) => trail_stream!(futures_util::stream::iter([Ok(nb)])),
-      (None, FinalizedBody::Stream { stream, .. }) => trail_stream!(stream.into_stream().map(|x| x.map(bytes_to_native))),
+      (None, FinalizedBody::Stream { stream, .. }) => trail_stream!(stream.map(|x| x.map(bytes_to_native))),
       (None, FinalizedBody::Bytes(d)) => trail_stream!(futures_util::stream::iter([Ok(bytes_to_native(d))])),
       (None, FinalizedBody::Empty | FinalizedBody::Head { .. }) => trail_stream!(futures_util::stream::empty::<Res<NativeBytes>>()),
     };
@@ -589,7 +503,7 @@ fn encode_ntex_response(mut resp: HttpResponseData, native: Option<NativeBody>, 
       (false, None, FinalizedBody::Empty) => b.build(),
       (false, None, FinalizedBody::Head { content_length: Some(len) }) => b.body(Body::from_message(SizedStream::new(len, futures_util::stream::empty::<Result<NativeBytes, NtexBoxErr>>()))),
       (false, None, FinalizedBody::Bytes(d)) => b.body(bytes_to_native(d)),
-      (false, None, FinalizedBody::Stream { stream, content_length }) => encode_ntex_stream(b, stream.into_stream().map(|x| x.map(bytes_to_native)), content_length),
+      (false, None, FinalizedBody::Stream { stream, content_length }) => encode_ntex_stream(b, stream.map(|x| x.map(bytes_to_native)), content_length),
     }
   };
   if r.headers().is_empty() {

@@ -471,15 +471,14 @@ impl Server {
     let _ = self.set_state(value);
     self
   }
-  pub fn derive_state<Outer, Inner>(&self) -> &Self
+  pub fn derive_state<Outer, Inner>(&self) -> Res<&Self>
   where
     Outer: Send + Sync + 'static,
     Inner: crate::extract::FromRef<Outer> + Send + Sync + 'static,
   {
-    if let Some(outer) = self.state::<Outer>() {
-      let _ = self.set_state(Inner::from_ref(&outer));
-    }
-    self
+    let outer = self.state::<Outer>().ok_or_else(|| ServerError::internal(format!("cannot derive state: missing outer state `{}`", std::any::type_name::<Outer>())))?;
+    let _ = self.set_state(Inner::from_ref(&outer));
+    Ok(self)
   }
   pub fn state<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
     self.state.flags.has_app_state.load(Ordering::Acquire).then(|| super::downcast_arc(&read(&self.state.dispatch_pub).app_state)).flatten()
@@ -727,16 +726,18 @@ impl RouteGroup {
     self.state = Some(Arc::new(map));
     self
   }
-  pub fn derive_state<Outer, Inner>(self) -> Self
+  pub fn derive_state<Outer, Inner>(self) -> Res<Self>
   where
     Outer: Send + Sync + 'static,
     Inner: crate::extract::FromRef<Outer> + Send + Sync + 'static,
   {
-    let outer = self.state.as_deref().and_then(super::downcast_arc::<Outer>).or_else(|| self.server.state::<Outer>());
-    match outer {
-      Some(o) => self.with_state(Inner::from_ref(&o)),
-      None => self,
-    }
+    let outer = self
+      .state
+      .as_deref()
+      .and_then(super::downcast_arc::<Outer>)
+      .or_else(|| self.server.state::<Outer>())
+      .ok_or_else(|| ServerError::internal(format!("cannot derive state: missing outer state `{}`", std::any::type_name::<Outer>())))?;
+    Ok(self.with_state(Inner::from_ref(&outer)))
   }
   pub fn fallback(&self, h: HttpMiddleware) -> Res<Arc<FallbackHandle>> {
     self.server.prefix_fallback_with_state(&self.ctx, self.prefix.as_str(), wrap_with_hooks(h, self.hooks.clone()), self.options.clone(), self.state.clone())
