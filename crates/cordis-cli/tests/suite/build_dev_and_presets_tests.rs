@@ -417,15 +417,39 @@ fn dev_shortcuts_parsing_formatting_and_tty_gating() {
     assert_eq!(resolve_dev_open_url("http://127.0.0.1:8080", path).unwrap(), expected);
   }
   assert_eq!(resolve_dev_open_url("https://127.0.0.1:8443/app/", Some("dashboard?tab=1")).unwrap(), "https://127.0.0.1:8443/app/dashboard?tab=1");
-  for bad_path in [
-    "/docs foo", "a b", "\\evil.com", "/\\evil.com", "/docs\\sub", "/docs\0", "/docs\n", "/docs\r", "\t", "http://evil.com/path", "https://evil.com/path", "//evil.com/path",
-    "//127.0.0.1:8080@evil.com/path", "http://127.0.0.1:8080@evil.com/path", "javascript:alert(1)", "file:///etc/passwd", "file:/etc/passwd", "http:evil.com",
+  for (bad_path, expected_reason) in [
+    ("/docs foo", "whitespace is not allowed"),
+    ("a b", "whitespace is not allowed"),
+    ("\\evil.com", "backslashes are not allowed"),
+    ("/\\evil.com", "backslashes are not allowed"),
+    ("/docs\\sub", "backslashes are not allowed"),
+    ("/docs\0", "control characters and NUL bytes are not allowed"),
+    ("/docs\n", "control characters and NUL bytes are not allowed"),
+    ("/docs\r", "control characters and NUL bytes are not allowed"),
+    ("\t", "control characters and NUL bytes are not allowed"),
+    ("http://evil.com/path", "expected a relative path"),
+    ("https://evil.com/path", "expected a relative path"),
+    ("//evil.com/path", "expected a relative path"),
+    ("//127.0.0.1:8080@evil.com/path", "expected a relative path"),
+    ("http://127.0.0.1:8080@evil.com/path", "expected a relative path"),
+    ("javascript:alert(1)", "expected a relative path"),
+    ("file:///etc/passwd", "expected a relative path"),
+    ("file:/etc/passwd", "expected a relative path"),
+    ("http:evil.com", "expected a relative path"),
   ] {
-    assert!(resolve_dev_open_url("http://127.0.0.1:8080", Some(bad_path)).is_err(), "expected error for `{bad_path:?}`");
+    let err = resolve_dev_open_url("http://127.0.0.1:8080", Some(bad_path)).unwrap_err();
+    assert!(err.contains(expected_reason), "expected `{expected_reason}` for `{bad_path:?}`, got: {err}");
   }
-  for bad_base in ["file:///tmp", "javascript:alert(1)", "ftp://127.0.0.1:21", "not-a-url"] {
-    assert!(resolve_dev_open_url(bad_base, None).is_err(), "expected error for base `{bad_base}`");
-    assert!(resolve_dev_open_url(bad_base, Some("/docs")).is_err(), "expected error for base `{bad_base}`");
+  for (bad_base, expected_reason) in [
+    ("file:///tmp", "only http and https URLs are supported"),
+    ("javascript:alert(1)", "only http and https URLs are supported"),
+    ("ftp://127.0.0.1:21", "only http and https URLs are supported"),
+    ("not-a-url", "invalid dev server URL `not-a-url`:"),
+  ] {
+    let err_none = resolve_dev_open_url(bad_base, None).unwrap_err();
+    assert!(err_none.contains(expected_reason), "expected `{expected_reason}` for base `{bad_base}` (None), got: {err_none}");
+    let err_docs = resolve_dev_open_url(bad_base, Some("/docs")).unwrap_err();
+    assert!(err_docs.contains(expected_reason), "expected `{expected_reason}` for base `{bad_base}` (/docs), got: {err_docs}");
   }
 }
 #[cfg(unix)]

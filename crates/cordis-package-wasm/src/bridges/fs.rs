@@ -344,24 +344,36 @@ impl WasmFsScope {
         return Err(escapes_err(vp));
       }
       self.check_non_symlink(lexical.clone(), vp, "symlink leaf").await?;
-      let canon_root = self.canonical_root_url().await.map_err(|_| escapes_err(vp))?;
+      let (bound_root, stop_url, require_under_self_root) = match self.canonical_root_url().await {
+        Ok(canon_root) => (canon_root.clone(), self.root_url.clone(), false),
+        Err(_) => {
+          let Some(ref boundary) = self.parent_boundary else {
+            return Err(escapes_err(vp));
+          };
+          let canon_boundary = self.fs.realpath(boundary.as_ref().clone()).await.map_err(|_| escapes_err(vp))?;
+          if !url_within(boundary, &canon_boundary) {
+            return Err(escapes_err(vp));
+          }
+          (canon_boundary, boundary.as_ref().clone(), true)
+        }
+      };
       let (mut cur, mut tail) = (lexical.clone(), Vec::new());
       loop {
         match self.fs.realpath(cur.clone()).await {
           Ok(canon_ancestor) => {
             self.check_non_symlink(cur.clone(), vp, "symlink in write path").await?;
-            if !self.is_within_bounds(canon_root, &canon_ancestor) {
+            if !self.is_within_bounds(&bound_root, &canon_ancestor) {
               return Err(escapes_err(vp));
             }
             tail.reverse();
             let target = append_url_segments(&canon_ancestor, &tail, trailing_slash)?;
-            if !self.is_within_bounds(canon_root, &target) {
+            if !self.is_within_bounds(&bound_root, &target) || (require_under_self_root && !url_within(&self.root_url, &target)) {
               return Err(escapes_err(vp));
             }
             return Ok(target);
           }
           Err(e) if e.code == FsErrorCode::NotFound => {
-            if cur.as_str().trim_end_matches('/') == self.root_url.as_str().trim_end_matches('/') {
+            if cur.as_str().trim_end_matches('/') == stop_url.as_str().trim_end_matches('/') {
               return Err(escapes_err(vp));
             }
             let Some((parent, leaf)) = split_url_parent_leaf(&cur) else {
@@ -425,10 +437,24 @@ impl WasmFsScope {
     }
   }
   pub async fn sub_scope_async(&self, sub_root: &str) -> Result<Self, WasmHostError> {
-    let (valid, resolved) = self.validate_sub_root(sub_root)?;
+    let (valid, _resolved) = self.validate_sub_root(sub_root)?;
     let deny = WasmHostError::CapabilityDenied;
     if self.root_url.scheme() != "file" {
-      return Self::new_confined(self.fs.clone(), resolved, None, self.parent_boundary.clone());
+      let canon_parent_url = ensure_dir_url(self.canonical_root_url().await.map_err(deny)?.clone())?;
+      let resolved_under_canon = ensure_dir_url(resolve_path(valid.as_str(), Some(&canon_parent_url)).map_err(|e| deny(format!("invalid fs_root {sub_root:?}: {e}")))?)?;
+      let parent_boundary = Some(self.parent_boundary.clone().unwrap_or_else(|| Arc::new(canon_parent_url)));
+      self.check_non_symlink(resolved_under_canon.clone(), sub_root, "symlink in fs_root").await.map_err(deny)?;
+      return match self.fs.realpath(resolved_under_canon.clone()).await {
+        Ok(canon_child) => {
+          let canon_child_url = ensure_dir_url(canon_child)?;
+          if parent_boundary.as_ref().is_some_and(|b| !url_within(b, &canon_child_url)) {
+            return Err(deny(format!("access denied: fs_root {sub_root:?} escapes workspace root")));
+          }
+          Self::new_confined(self.fs.clone(), canon_child_url.clone(), Some(canon_child_url), parent_boundary)
+        }
+        Err(e) if e.code == FsErrorCode::NotFound => Self::new_confined(self.fs.clone(), resolved_under_canon, None, parent_boundary),
+        Err(e) => Err(deny(format!("access denied: failed to resolve fs_root {sub_root:?}: {}", e.code))),
+      };
     }
     let canon_parent_url = ensure_dir_url(self.canonical_root_url().await.map_err(deny)?.clone())?;
     let canon_parent = canon_parent_url.to_file_path().map_err(|()| deny(format!("invalid workspace file path for fs_root {sub_root:?}")))?;

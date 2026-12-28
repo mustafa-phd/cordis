@@ -61,7 +61,7 @@ use cordis_package_sdk::services::env::{EnvGetRequest, EnvGetResponse, EnvListRe
 #[cfg(feature = "http")]
 use cordis_package_sdk::services::http::{
   HttpRequest as HttpRpcRequest, HttpResponse as HttpRpcResponse, HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamOpenResponse,
-  HttpStreamReadRequest, HttpStreamReadResponse, HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse,
+  HttpStreamReadOutcome, HttpStreamReadRequest, HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse,
 };
 use cordis_package_sdk::services::kv::{
   KvGetRequest, KvGetResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest, KvListKeysRequest, KvListKeysResponse, KvSetRequest, KvSetWithTtlRequest,
@@ -612,7 +612,9 @@ crate::common::mt_test!(http_bridge_streams_over_1mib_download_in_bounded_chunks
   loop {
     let raw = rpc.call_with_context(&caller, "stream_read", encode_postcard(&HttpStreamReadRequest { stream_id: open_resp.stream_id, max_bytes: Some(MAX_PAYLOAD as u32) }).unwrap()).await.unwrap();
     assert!(raw.len() <= MAX_PAYLOAD);
-    let resp: HttpStreamReadResponse = decode_postcard(&raw).unwrap();
+    let HttpStreamReadOutcome::Chunk(resp) = decode_postcard(&raw).unwrap() else {
+      panic!("expected HttpStreamReadOutcome::Chunk");
+    };
     if resp.eof {
       assert!(resp.chunk.is_empty());
       break;
@@ -695,7 +697,9 @@ crate::common::mt_test!(http_bridge_streams_over_1mib_upload_and_reads_response,
   assert_eq!(fin_resp.status, 200);
   let mut resp_body = Vec::new();
   loop {
-    let r: HttpStreamReadResponse = rpc_ok(&rpc, &caller, "stream_read", &HttpStreamReadRequest { stream_id: fin_resp.stream_id, max_bytes: None }).await;
+    let HttpStreamReadOutcome::Chunk(r) = rpc_ok(&rpc, &caller, "stream_read", &HttpStreamReadRequest { stream_id: fin_resp.stream_id, max_bytes: None }).await else {
+      panic!("expected HttpStreamReadOutcome::Chunk");
+    };
     if r.eof {
       break;
     }
@@ -741,7 +745,8 @@ crate::common::mt_test!(http_bridge_enforces_stream_quota_owner_isolation_and_fi
   assert!(rpc_err(&rpc, &scoped_caller, "stream_open", &open_req).await.contains("open HTTP stream limit exceeded"));
   fiber.dispose().await.unwrap();
   let c300 = plugin_caller(300, addr, &limits);
-  assert!(rpc_err(&rpc, &c300, "stream_read", &HttpStreamReadRequest { stream_id: f1.stream_id, max_bytes: None }).await.contains("not found or already closed"));
+  let closed: HttpStreamReadOutcome = rpc_ok(&rpc, &c300, "stream_read", &HttpStreamReadRequest { stream_id: f1.stream_id, max_bytes: None }).await;
+  assert!(matches!(closed, HttpStreamReadOutcome::Closed { ref message } if message.contains("not found or already closed")), "unexpected outcome: {closed:?}");
   let f3: HttpStreamOpenResponse = rpc_ok(&rpc, &c300, "stream_open", &open_req).await;
   rpc_unit(&rpc, &c300, "stream_close", &HttpStreamCloseRequest { stream_id: f3.stream_id }).await;
   server_task.abort();
@@ -828,14 +833,22 @@ crate::common::mt_test!(http_bridge_repeated_stream_open_close_cycles_and_fiber_
   for i in 0..40usize {
     let opened: HttpStreamOpenResponse = rpc_ok(&rpc, &caller, "stream_open", &open_req).await;
     if i % 2 == 0 {
-      while !rpc_ok::<_, HttpStreamReadResponse>(&rpc, &caller, "stream_read", &HttpStreamReadRequest { stream_id: opened.stream_id, max_bytes: Some(1024) }).await.eof {}
+      loop {
+        let HttpStreamReadOutcome::Chunk(r) = rpc_ok(&rpc, &caller, "stream_read", &HttpStreamReadRequest { stream_id: opened.stream_id, max_bytes: Some(1024) }).await else {
+          panic!("expected HttpStreamReadOutcome::Chunk");
+        };
+        if r.eof {
+          break;
+        }
+      }
     } else {
       assert!(rpc_ok::<_, HttpStreamCloseResponse>(&rpc, &caller, "stream_close", &HttpStreamCloseRequest { stream_id: opened.stream_id }).await.closed);
     }
   }
   let active: HttpStreamOpenResponse = rpc_ok(&rpc, &caller, "stream_open", &open_req).await;
   fiber_ctx.fiber().dispose().await.unwrap();
-  assert!(rpc_err(&rpc, &plugin_caller(401, addr, &limits), "stream_read", &HttpStreamReadRequest { stream_id: active.stream_id, max_bytes: None }).await.contains("not found or already closed"));
+  let closed: HttpStreamReadOutcome = rpc_ok(&rpc, &plugin_caller(401, addr, &limits), "stream_read", &HttpStreamReadRequest { stream_id: active.stream_id, max_bytes: None }).await;
+  assert!(matches!(closed, HttpStreamReadOutcome::Closed { ref message } if message.contains("not found or already closed")), "unexpected outcome: {closed:?}");
   server_task.abort();
 });
 #[cfg(all(feature = "http", feature = "server"))]
@@ -1222,7 +1235,11 @@ async fn fs_bridge_confines_symlinks_caches_sub_scopes_and_supports_lazy_root_an
   rpc_unit(&rpc, &lazy_plugin, "mkdir", &FsMkdirRequest { path: "sub".into(), recursive: true }).await;
   rpc_unit(&rpc, &lazy_plugin, "write_file", &FsWriteFileRequest { path: "sub/data.txt".into(), data: b"lazy-ok".to_vec() }).await;
   assert_eq!(rpc_ok::<_, FsReadFileResponse>(&rpc, &lazy_plugin, "read_file", &FsReadFileRequest { path: "sub/data.txt".into() }).await.data, b"lazy-ok");
-  let (mem_rpc, _mem_mount) = mem_fs_rpc("mem:///workspace/");
+  let mem_url = Url::parse("mem:///workspace/").unwrap();
+  let mem_fs = Fs::with_base_url(mem_url.clone()).unwrap();
+  let _mem_mount = mem_fs.mount("mem:", Arc::new(MemoryFs::new()) as Arc<dyn FsProvider>).unwrap();
+  mem_fs.mkdir(mem_url.clone()).await.unwrap();
+  let mem_rpc = fs_rpc_service(WasmFsScope::new(mem_fs, mem_url).unwrap());
   let mem_caller = pcaller(3, &limits).with_fs_root(Some("mem_sub".into()));
   rpc_unit(&mem_rpc, &mem_caller, "mkdir", &FsMkdirRequest { path: "dir".into(), recursive: true }).await;
   rpc_unit(&mem_rpc, &mem_caller, "write_file", &FsWriteFileRequest { path: "dir/f.txt".into(), data: b"mem-ok".to_vec() }).await;

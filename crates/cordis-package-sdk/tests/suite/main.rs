@@ -57,7 +57,7 @@ macro_rules! cfg_val {
     cfg_val!(@obj [$($acc,)* (String::from($k), cfg_val!($v)),] $($($rest)*)?)
   };
 }
-#[cfg(all(feature = "runtime", feature = "std"))]
+#[cfg(all(feature = "runtime", feature = "std", not(target_arch = "wasm32")))]
 pub(crate) mod common {
   use cordis_package_sdk::prelude::*;
   use cordis_package_sdk::runtime::{self, dispatch_call};
@@ -105,7 +105,8 @@ pub(crate) mod common {
     assert_eq!(res.unwrap_err().to_string(), UNSUPPORTED_HOST_MSG);
   }
 }
-#[cfg(all(feature = "runtime", feature = "std"))]
+#[cfg(all(feature = "runtime", feature = "std", not(target_arch = "wasm32")))]
 mod runtime_and_rpc;
+#[cfg(not(target_arch = "wasm32"))]
 mod wasi_wrappers;
 mod wire_and_config;

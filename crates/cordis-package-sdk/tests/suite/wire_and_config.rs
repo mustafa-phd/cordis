@@ -666,14 +666,18 @@ fn wire_config_parity_map_null_unit_enum_u128_narrowing_and_non_finite_floats() 
     assert_eq!((decode_wire_config::<BigCountCfg>(&ok).unwrap().count, apply_and_capture::<BigCountCfg>(&encode(&ok).unwrap()).unwrap().count), (n as u128, n as u128));
   }
   let neg = cfg_val!({ "count" => -1 });
-  assert!(matches!(decode_wire_config::<BigCountCfg>(&neg), Err(GuestError::ConfigDecode(_))) && apply_and_capture::<BigCountCfg>(&encode(&neg).unwrap()).is_err());
+  assert!(matches!(decode_wire_config::<BigCountCfg>(&neg), Err(GuestError::ConfigDecode(_))));
+  let neg_err = apply_and_capture::<BigCountCfg>(&encode(&neg).unwrap()).unwrap_err();
+  assert!(neg_err.contains("config decode failed"), "unexpected negative u128 error: {neg_err}");
   #[derive(Debug, Deserialize)]
   struct FloatCfg {
     _ratio: f64,
   }
   for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
     let v = WireConfigValue::Object(vec![("_ratio".into(), WireConfigValue::Float(bad))]);
-    assert!(matches!(decode_wire_config::<FloatCfg>(&v), Err(GuestError::ConfigDecode(_))) && apply_and_capture::<FloatCfg>(&encode(&v).unwrap()).is_err());
+    assert!(matches!(decode_wire_config::<FloatCfg>(&v), Err(GuestError::ConfigDecode(_))));
+    let float_err = apply_and_capture::<FloatCfg>(&encode(&v).unwrap()).unwrap_err();
+    assert!(float_err.contains("config decode failed"), "unexpected non-finite float error for {bad}: {float_err}");
   }
   let ok_f = WireConfigValue::Object(vec![("_ratio".into(), WireConfigValue::Float(1.5))]);
   assert!(decode_wire_config::<FloatCfg>(&ok_f).is_ok() && apply_and_capture::<FloatCfg>(&encode(&ok_f).unwrap()).is_ok());
@@ -688,7 +692,9 @@ fn wire_cursor_and_config_reject_oversized_varint_lengths() {
   let mut str_varint_overflow = vec![3u8];
   str_varint_overflow.extend_from_slice(&overflow_u64);
   for bad in [&[3u8, 0x80, 0x80, 0x80, 0x80, 0x10][..], &str_varint_overflow[..]] {
-    assert!(apply_and_capture::<String>(bad).is_err());
+    let err = apply_and_capture::<String>(bad).unwrap_err();
+    assert!(err.contains("config decode failed"), "unexpected oversized string varint error: {err}");
   }
-  assert!(apply_and_capture::<Vec<i64>>(&[4u8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]).is_err());
+  let arr_err = apply_and_capture::<Vec<i64>>(&[4u8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]).unwrap_err();
+  assert!(arr_err.contains("config decode failed"), "unexpected oversized array varint error: {arr_err}");
 }
