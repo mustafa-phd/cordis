@@ -123,40 +123,22 @@ impl CompiledWasmPlugin {
   }
 }
 #[derive(Clone)]
-pub(super) enum ActivePluginStack {
-  Inline { ids: [u64; 2], len: u8 },
-  Heap(Vec<u64>),
-}
+pub(super) struct ActivePluginStack(Vec<u64>);
 impl ActivePluginStack {
   #[inline]
   pub(super) fn single(fiber_id: u64) -> Self {
-    Self::Inline { ids: [fiber_id, 0], len: 1 }
+    Self(vec![fiber_id])
   }
   #[inline]
   pub(super) fn push_cloned(&self, fiber_id: u64) -> Self {
-    let slice = match self {
-      Self::Inline { ids, len } if (*len as usize) < ids.len() => {
-        let mut next = *ids;
-        next[*len as usize] = fiber_id;
-        return Self::Inline { ids: next, len: *len + 1 };
-      }
-      Self::Inline { ids, .. } => ids.as_slice(),
-      Self::Heap(v) => v.as_slice(),
-    };
-    let mut next = Vec::with_capacity(slice.len() + 1);
-    next.extend_from_slice(slice);
+    let mut next = Vec::with_capacity(self.0.len() + 1);
+    next.extend_from_slice(&self.0);
     next.push(fiber_id);
-    Self::Heap(next)
+    Self(next)
   }
   #[inline]
   pub(super) fn count(&self, fiber_id: u64) -> usize {
-    match self {
-      Self::Inline { ids, len } => &ids[..*len as usize],
-      Self::Heap(v) => v.as_slice(),
-    }
-    .iter()
-    .filter(|&&id| id == fiber_id)
-    .count()
+    self.0.iter().filter(|&&id| id == fiber_id).count()
   }
 }
 tokio::task_local! { static ACTIVE_PLUGIN_STACK: ActivePluginStack; }
