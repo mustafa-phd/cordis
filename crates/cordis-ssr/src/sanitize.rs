@@ -82,78 +82,36 @@ fn sanitize_head_link_url<'a>(canonical_rel: &str, url: &'a str) -> Option<&'a s
     url_scheme(t).and_then(|s| (!is_safe_url_scheme(s)).then_some("about:blank"))
   }
 }
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Eq)]
 struct CssTokenMatcher {
   at: bool,
-  kw: u8,
-  pos: u8,
+  buf: [u8; 18],
+  len: u8,
   wait: u8,
 }
+impl PartialEq for CssTokenMatcher {
+  fn eq(&self, o: &Self) -> bool {
+    (self.at, self.wait, self.len) == (o.at, o.wait, o.len) && (self.len == u8::MAX || self.buf[..self.len as usize] == o.buf[..o.len as usize])
+  }
+}
 impl CssTokenMatcher {
-  const KWS: [&'static [u8]; 14] =
-    [b"url", b"image-set", b"expression", b"-webkit-image-set", b"src", b"cross-fade", b"-webkit-cross-fade", b"data", b"vbscript", b"behavior", b"javascript", b"-moz-binding", b"import", b"charset"];
   fn feed(&mut self, c: u8) -> bool {
     if c == b'@' {
-      (self.at, self.kw, self.pos, self.wait) = (true, 0, 0, 0);
+      (self.at, self.len, self.wait) = (true, 0, 0);
       return false;
     }
     if c.is_ascii_alphanumeric() || c == b'-' {
       self.wait = 0;
-      match (self.kw, self.pos) {
-        (0, _) => {
-          self.kw = match c {
-            b'u' => 1,
-            b'i' if self.at => 16,
-            b'i' => 2,
-            b'e' => 3,
-            b's' => 5,
-            b'c' if self.at => 17,
-            b'c' => 6,
-            b'd' => 8,
-            b'v' => 9,
-            b'b' => 10,
-            b'j' => 11,
-            b'-' => 15,
-            _ => u8::MAX,
-          };
-          self.pos = u8::from(self.kw != u8::MAX);
-        }
-        (15, _) => match c {
-          b'm' => (self.kw, self.pos) = (12, 2),
-          b'w' => (self.kw, self.pos) = (4, 2),
-          _ => (self.kw, self.pos) = (u8::MAX, 0),
-        },
-        (16, 1) => {
-          if c == b'm' {
-            self.pos = 2;
-          } else {
-            (self.kw, self.pos) = (u8::MAX, 0);
-          }
-        }
-        (16, 2) => match c {
-          b'a' => (self.kw, self.pos) = (2, 3),
-          b'p' => (self.kw, self.pos) = (13, 3),
-          _ => (self.kw, self.pos) = (u8::MAX, 0),
-        },
-        (17, 1) => match c {
-          b'h' => (self.kw, self.pos) = (14, 2),
-          b'r' => (self.kw, self.pos) = (6, 2),
-          _ => (self.kw, self.pos) = (u8::MAX, 0),
-        },
-        (4, 8) if c == b'c' => (self.kw, self.pos) = (7, 9),
-        (k @ 1..=14, p) => {
-          let w = Self::KWS[(k - 1) as usize];
-          if w.get(p as usize) == Some(&c) {
-            self.pos = p + 1;
-            return k >= 12 && (self.pos as usize) == w.len();
-          }
-          (self.kw, self.pos) = (u8::MAX, 0);
-        }
-        _ => {}
+      if (self.len as usize) < self.buf.len() {
+        self.buf[self.len as usize] = c;
+        self.len += 1;
+        let tok = &self.buf[..self.len as usize];
+        return tok == b"-moz-binding" || (self.at && matches!(tok, b"import" | b"charset"));
       }
+      self.len = u8::MAX;
       return false;
     }
-    let (kw, pos) = (std::mem::take(&mut self.kw), std::mem::take(&mut self.pos));
+    let len = std::mem::take(&mut self.len);
     self.at = false;
     if self.wait != 0 {
       let hit = c == self.wait;
@@ -162,8 +120,15 @@ impl CssTokenMatcher {
       }
       return hit;
     }
-    let matched = (1..=11).contains(&kw) && ((pos as usize) == Self::KWS[(kw - 1) as usize].len() || (kw == 2 && pos == 5));
-    let exp = if matched { if kw <= 7 { b'(' } else { b':' } } else { 0 };
+    let exp = if (len as usize) <= self.buf.len() {
+      match &self.buf[..len as usize] {
+        b"url" | b"image" | b"image-set" | b"expression" | b"-webkit-image-set" | b"src" | b"cross-fade" | b"-webkit-cross-fade" => b'(',
+        b"data" | b"vbscript" | b"behavior" | b"javascript" => b':',
+        _ => 0,
+      }
+    } else {
+      0
+    };
     if exp != 0 && c.is_ascii_whitespace() {
       self.wait = exp;
     }
@@ -188,7 +153,7 @@ pub fn is_safe_css(css: &str) -> bool {
       if spaced.feed(b' ') {
         return false;
       }
-      if prev != spaced && prev.kw != u8::MAX && !stripped[..stripped_len].contains(&prev) {
+      if prev != spaced && prev.len != u8::MAX && !stripped[..stripped_len].contains(&prev) {
         if stripped_len == stripped.len() {
           return false;
         }
@@ -228,7 +193,7 @@ pub fn is_safe_css(css: &str) -> bool {
       if m.feed(ch) {
         return false;
       }
-      if (m.at || m.kw != 0 || m.wait != 0) && m.kw != u8::MAX && m != spaced && !stripped[..w].contains(&m) {
+      if (m.at || m.len != 0 || m.wait != 0) && m.len != u8::MAX && m != spaced && !stripped[..w].contains(&m) {
         (stripped[w], w) = (m, w + 1);
       }
     }
