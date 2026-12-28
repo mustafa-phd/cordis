@@ -393,3 +393,101 @@ fn slsa_provenance_v1_policy_enforcement_and_typed_decoding() {
     assert_eq!(entry.payload_hash, env.digest().unwrap());
   }
 }
+
+#[test]
+fn resource_descriptor_camelcase_in_toto_v1_digest_algorithms() {
+  let sha1_hex = "a".repeat(40);
+  let sha256_hex = "b".repeat(64);
+  let dir_hash_hex = "c".repeat(64);
+
+  // Valid camelCase in-toto v1 algorithms: 40-char (SHA-1) and 64-char (SHA-256) git object digests + dirHash.
+  for alg in ["gitCommit", "gitTree", "gitBlob", "gitTag"] {
+    for valid_hex in [&sha1_hex, &sha256_hex] {
+      let rd = ResourceDescriptor { name: Some("src".to_owned()), uri: None, digest: BTreeMap::from([(alg.to_owned(), valid_hex.clone())]), media_type: None };
+      rd.validate_digests().unwrap_or_else(|e| panic!("expected {alg} len {} to succeed, got {e}", valid_hex.len()));
+    }
+  }
+  let dir_rd = ResourceDescriptor { name: Some("tree".to_owned()), uri: None, digest: BTreeMap::from([("dirHash".to_owned(), dir_hash_hex)]), media_type: None };
+  dir_rd.validate_digests().unwrap();
+
+  // Invalid lengths and uppercase hex for git object algorithms rejected.
+  for alg in ["gitCommit", "gitTree", "gitBlob", "gitTag"] {
+    for bad_hex in ["a".repeat(38), "a".repeat(42), "a".repeat(62), "a".repeat(66), "A".repeat(40), "B".repeat(64)] {
+      let rd = ResourceDescriptor { name: Some("src".to_owned()), uri: None, digest: BTreeMap::from([(alg.to_owned(), bad_hex.clone())]), media_type: None };
+      assert!(matches!(rd.validate_digests(), Err(IntegrityError::InvalidHex(_))), "expected InvalidHex for {alg} value {bad_hex:?}");
+    }
+  }
+
+  // Uppercase-initial, digit-initial, and punctuation-initial algorithm names remain rejected.
+  for bad_alg in ["SHA256", "GitCommit", "DirHash", "1sha256", "-gitCommit", "_gitCommit", "git Commit"] {
+    let rd = ResourceDescriptor { name: Some("src".to_owned()), uri: None, digest: BTreeMap::from([(bad_alg.to_owned(), sha1_hex.clone())]), media_type: None };
+    assert!(matches!(rd.validate_digests(), Err(IntegrityError::Serialization(_))), "expected Serialization error for bad algorithm {bad_alg:?}");
+  }
+}
+
+#[test]
+fn slsa_provenance_policy_pins_dependency_digests_and_builder_version() {
+  use cordis_integrity::{SlsaProvenancePolicy, verify_slsa_provenance_v1_at};
+
+  let signer = kp(60);
+  let artifact = b"slsa-pinned-release-artifact";
+  let source_uri = "git+https://github.com/mustafa-phd/cordis@refs/heads/main";
+  let git_commit = "0123456789abcdef0123456789abcdef01234567";
+  let cargo_lock_blake3 = blake3_hash(b"cargo-lock-bytes").to_hex();
+
+  let mut stmt = sample_slsa_statement(artifact);
+  stmt.predicate.build_definition.resolved_dependencies[0].digest.insert("gitCommit".to_owned(), git_commit.to_owned());
+  let env = DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &stmt).unwrap();
+
+  let mut store = TrustStore::new();
+  store.insert_with_roles(signer.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+
+  // Pinned dependency digests (multiple algorithms on same URI) and builder.version pass.
+  let policy = SlsaProvenancePolicy::new()
+    .allow_builder("https://cordis.dev/builders/ci/v1")
+    .allow_build_type("https://cordis.dev/build/wasm-plugin/v1")
+    .require_source_uri(source_uri)
+    .require_dependency_digest(source_uri, "gitCommit", git_commit)
+    .require_dependency_digest(source_uri, "blake3", &cargo_lock_blake3)
+    .require_builder_version("cordis-builder", "1.0.0");
+  verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, Some("cordis-plugin.wasm"), artifact, &policy).unwrap();
+
+  // Dependency digest mismatch rejected.
+  let wrong_digest_policy = SlsaProvenancePolicy::new().require_dependency_digest(source_uri, "gitCommit", "f".repeat(40));
+  assert!(matches!(wrong_digest_policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
+
+  // Missing dependency URI rejected.
+  let missing_uri_policy = SlsaProvenancePolicy::new().require_dependency_digest("git+https://github.com/other/repo@main", "gitCommit", git_commit);
+  assert!(matches!(missing_uri_policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
+
+  // Invalid policy digest hex values (empty, uppercase, non-hex, odd-length) rejected with PolicyViolation.
+  for bad_policy_hex in ["", &"A".repeat(40), "zzzz", "abc"] {
+    let bad_hex_policy = SlsaProvenancePolicy::new().require_dependency_digest(source_uri, "gitCommit", bad_policy_hex);
+    assert!(matches!(bad_hex_policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))), "expected PolicyViolation for policy hex {bad_policy_hex:?}");
+  }
+
+  // Split-entry bypass prevention: two descriptors sharing the same URI each carrying only one of two pinned digests MUST fail.
+  let mut split_stmt = sample_slsa_statement(artifact);
+  split_stmt.predicate.build_definition.resolved_dependencies = vec![
+    ResourceDescriptor { name: Some("dep-a".to_owned()), uri: Some(source_uri.to_owned()), digest: BTreeMap::from([("gitCommit".to_owned(), git_commit.to_owned())]), media_type: None },
+    ResourceDescriptor { name: Some("dep-b".to_owned()), uri: Some(source_uri.to_owned()), digest: BTreeMap::from([("blake3".to_owned(), cargo_lock_blake3.clone())]), media_type: None },
+  ];
+  let multi_alg_policy = SlsaProvenancePolicy::new().require_dependency_digest(source_uri, "gitCommit", git_commit).require_dependency_digest(source_uri, "blake3", &cargo_lock_blake3);
+  assert!(matches!(multi_alg_policy.verify(&split_stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
+
+  // Multiple descriptors sharing the same URI pass when a single descriptor satisfies all pinned digests.
+  split_stmt.predicate.build_definition.resolved_dependencies.push(ResourceDescriptor {
+    name: Some("dep-full".to_owned()),
+    uri: Some(source_uri.to_owned()),
+    digest: BTreeMap::from([("gitCommit".to_owned(), git_commit.to_owned()), ("blake3".to_owned(), cargo_lock_blake3)]),
+    media_type: None,
+  });
+  multi_alg_policy.verify(&split_stmt.predicate).unwrap();
+
+  // builder.version missing component and mismatched version rejected.
+  let missing_ver_policy = SlsaProvenancePolicy::new().require_builder_version("rustc", "1.100.1");
+  assert!(matches!(missing_ver_policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
+
+  let mismatched_ver_policy = SlsaProvenancePolicy::new().require_builder_version("cordis-builder", "2.0.0");
+  assert!(matches!(mismatched_ver_policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
+}
