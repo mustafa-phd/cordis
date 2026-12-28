@@ -684,13 +684,6 @@ impl<K: Eq + Hash, V, M: MapStore<K, V>> SingleOrMap<K, V, M> {
       Self::Map(m) => m.map_ref().get_key_value(key),
     }
   }
-  pub(super) fn for_each(&self, mut f: impl FnMut(&K, &V)) {
-    match self {
-      Self::Empty => {}
-      Self::Single(k, v) => f(k, v),
-      Self::Map(m) => m.map_ref().iter().for_each(|(k, v)| f(k, v)),
-    }
-  }
   fn promote_to_map(&mut self) -> &mut FastMap<K, V> {
     if let Self::Single(k0, v0) = std::mem::replace(self, Self::Empty) {
       let mut m = FastMap::with_capacity_and_hasher(4, FastBuildHasher::default());
