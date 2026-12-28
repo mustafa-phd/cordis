@@ -716,7 +716,8 @@ mod native {
           Ok(())
         })
         .unwrap();
-      assert!(timer_scope.has_hooks_of::<ErrorEvent>());
+      assert!(!timer_scope.has_hooks_of::<ErrorEvent>());
+      assert!(sibling_scope.has_hooks_of::<ErrorEvent>());
       let (done_tx, done_rx) = oneshot::channel::<()>();
       let hp = timer.after_in(&timer_scope, ms(10), async move {
         let _drop_on_unwind = done_tx;
