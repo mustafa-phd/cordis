@@ -321,3 +321,201 @@ import C2 from "../components/c2.cordis"
 
   println!("====================================================================\n");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore]
+fn perf_bench_watcher_and_resolved_cache() {
+  use cordis_fs::WatchEventKind;
+  use cordis_template::{TemplateCache, TemplateConfig};
+  use std::sync::{
+    Arc, Barrier, RwLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+  };
+  use std::time::{Duration, Instant};
+
+  fn fnv_shard(path: &str) -> usize {
+    let h = path.as_bytes().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
+    ((h ^ (h >> 32)) as usize) & 63
+  }
+  fn p50_us(samples: &mut [u128]) -> f64 {
+    samples.sort_unstable();
+    samples[samples.len() / 2] as f64 / 1000.0
+  }
+
+  println!("\n========== WATCHER & RESOLVED CACHE RELEASE BENCHMARKS ==========");
+
+  // 1. Watcher hot-reload latency at T=100 and T=5,000
+  for &total in &[100usize, 5_000usize] {
+    let cache = Arc::new(RwLock::new(TemplateCache::new()));
+    {
+      let mut c = cache.write().unwrap();
+      c.set_max_artifacts(total + 100);
+      for i in 0..total {
+        let dir = i / 10;
+        c.compile_and_insert(format!("/root/dir_{dir}/t_{i}.cordis"), &format!("<p>{i}</p>")).unwrap();
+      }
+    }
+    let harness = crate::MemWatcherHarness::new("mem:///root", Arc::clone(&cache));
+
+    let mut non_tpl = Vec::with_capacity(200);
+    for _ in 0..20 {
+      harness.emit("mem:///root/assets/app.css", WatchEventKind::Any);
+    }
+    for _ in 0..200 {
+      let t0 = Instant::now();
+      harness.emit("mem:///root/assets/app.css", WatchEventKind::Any);
+      non_tpl.push(t0.elapsed().as_nanos());
+    }
+
+    let mut any_tpl = Vec::with_capacity(200);
+    for _ in 0..200 {
+      cache.write().unwrap().compile_and_insert("/root/dir_0/t_0.cordis", "<p>0</p>").unwrap();
+      let t0 = Instant::now();
+      harness.emit("mem:///root/dir_0/t_0.cordis", WatchEventKind::Any);
+      any_tpl.push(t0.elapsed().as_nanos());
+    }
+
+    let mut rm_dir = Vec::with_capacity(100);
+    for _ in 0..100 {
+      {
+        let mut c = cache.write().unwrap();
+        for i in 10..20 {
+          c.compile_and_insert(format!("/root/dir_1/t_{i}.cordis"), &format!("<p>{i}</p>")).unwrap();
+        }
+      }
+      let t0 = Instant::now();
+      harness.emit("mem:///root/dir_1", WatchEventKind::RemoveDir);
+      rm_dir.push(t0.elapsed().as_nanos());
+    }
+    let _ = harness.take_events();
+    println!("T={total:5} | Any(non-tpl) p50: {:8.2} us | Any(.cordis) p50: {:8.2} us | RemoveDir(K=10) p50: {:8.2} us", p50_us(&mut non_tpl), p50_us(&mut any_tpl), p50_us(&mut rm_dir));
+  }
+
+  // 2. Concurrent reader throughput & max stall at T=5,000 under Any(.cordis) bursts
+  {
+    let total = 5_000usize;
+    let cache = Arc::new(RwLock::new(TemplateCache::new()));
+    {
+      let mut c = cache.write().unwrap();
+      c.set_max_artifacts(total + 100);
+      for i in 0..total {
+        let dir = i / 10;
+        c.compile_and_insert(format!("/root/dir_{dir}/t_{i}.cordis"), &format!("<p>{i}</p>")).unwrap();
+      }
+    }
+    let harness = crate::MemWatcherHarness::new("mem:///root", Arc::clone(&cache));
+    let stop = Arc::new(AtomicBool::new(false));
+    let start = Arc::new(Barrier::new(5));
+    let total_reads = Arc::new(AtomicU64::new(0));
+    let max_stall_ns = Arc::new(AtomicU64::new(0));
+    let readers: Vec<_> = (0..4)
+      .map(|tid| {
+        let (c, st, b, reads, stall) = (Arc::clone(&cache), Arc::clone(&stop), Arc::clone(&start), Arc::clone(&total_reads), Arc::clone(&max_stall_ns));
+        std::thread::spawn(move || {
+          let target = format!("/root/dir_{}/t_{}.cordis", 10 + tid, (10 + tid) * 10);
+          b.wait();
+          let mut local_reads = 0u64;
+          let mut local_max = 0u64;
+          while !st.load(Ordering::Relaxed) {
+            let t0 = Instant::now();
+            let hit = c.read().unwrap().get_by_path(&target).is_some();
+            let dt = t0.elapsed().as_nanos() as u64;
+            if dt > local_max {
+              local_max = dt;
+            }
+            if hit {
+              local_reads += 1;
+            }
+          }
+          reads.fetch_add(local_reads, Ordering::Relaxed);
+          stall.fetch_max(local_max, Ordering::Relaxed);
+        })
+      })
+      .collect();
+    start.wait();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut events = 0u64;
+    while Instant::now() < deadline {
+      harness.emit("mem:///root/dir_0/t_0.cordis", WatchEventKind::Any);
+      events += 1;
+      if events.is_multiple_of(32) {
+        let _ = harness.take_events();
+      }
+    }
+    stop.store(true, Ordering::Release);
+    for r in readers {
+      r.join().unwrap();
+    }
+    let reads = total_reads.load(Ordering::Relaxed);
+    let stall_ms = max_stall_ns.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+    println!("Concurrent T=5000 (500ms, {events} Any(.cordis) events) | reads: {reads} | max reader stall: {stall_ms:.3} ms");
+  }
+
+  // 3. Unrelated ResolvedCache insert drop rate under concurrent single-template invalidations
+  {
+    let svc = Arc::new(TemplateService::with_config(TemplateConfig { max_artifacts: 4096, ..Default::default() }));
+    let churn_path = "churn/target.cordis";
+    let churn_shard = fnv_shard(churn_path);
+    svc.register_template(churn_path, "<p>c0</p>").unwrap();
+    for k in 0..8 {
+      svc.register_template(format!("pages/leaf_{k}.cordis"), &format!("<span>leaf{k}</span>")).unwrap();
+    }
+    let page_src: String = (0..8).map(|k| format!("import L{k} from './leaf_{k}.cordis';\n")).collect::<String>();
+    let page_tpl = format!("---\n{page_src}---\n<div><L0 /><L1 /><L2 /><L3 /><L4 /><L5 /><L6 /><L7 /></div>");
+    let mut cross_paths = Vec::with_capacity(1_600);
+    let mut idx = 0usize;
+    while cross_paths.len() < 1_600 {
+      let p = format!("pages/p_{idx}.cordis");
+      idx += 1;
+      if fnv_shard(&p) != churn_shard {
+        svc.register_template(&p, &page_tpl).unwrap();
+        cross_paths.push(p);
+      }
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let start = Arc::new(Barrier::new(5));
+    let (s_bg, st_bg, b_bg) = (Arc::clone(&svc), Arc::clone(&stop), Arc::clone(&start));
+    let invalidator = std::thread::spawn(move || {
+      let cache = s_bg.cache();
+      b_bg.wait();
+      let mut n = 1u64;
+      while !st_bg.load(Ordering::Relaxed) {
+        let mut g = cache.write().unwrap();
+        let _ = g.compile_and_insert(churn_path, &format!("<p>c{n}</p>"));
+        drop(g);
+        n += 1;
+      }
+      n
+    });
+    let dropped = Arc::new(AtomicU64::new(0));
+    let workers: Vec<_> = (0..4)
+      .map(|wid| {
+        let (s, b, d) = (Arc::clone(&svc), Arc::clone(&start), Arc::clone(&dropped));
+        let chunk: Vec<String> = cross_paths[wid * 400..(wid + 1) * 400].to_vec();
+        std::thread::spawn(move || {
+          b.wait();
+          let mut local_drops = 0u64;
+          for p in &chunk {
+            let c1 = s.render_context_for(p).unwrap();
+            let c2 = s.render_context_for(p).unwrap();
+            if !Arc::ptr_eq(&c1.components, &c2.components) {
+              local_drops += 1;
+            }
+          }
+          d.fetch_add(local_drops, Ordering::Relaxed);
+        })
+      })
+      .collect();
+    for w in workers {
+      w.join().unwrap();
+    }
+    stop.store(true, Ordering::Release);
+    let inv_count = invalidator.join().unwrap();
+    let drop_count = dropped.load(Ordering::Relaxed);
+    let pct = (drop_count as f64 / cross_paths.len() as f64) * 100.0;
+    println!("Cross-shard ResolvedCache drops ({inv_count} concurrent invalidations): {drop_count}/{} ({pct:.2}%)", cross_paths.len());
+  }
+
+  println!("=================================================================\n");
+}

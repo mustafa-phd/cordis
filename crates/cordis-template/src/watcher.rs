@@ -121,7 +121,7 @@ impl TemplateWatcher {
           Some(if ev.kind == WatchEventKind::RemoveDir || evict_on_modify { lock::write(&cache).evict_dir_prefixes(&root_keys, true) } else { Vec::new() })
         }
         WatchEventKind::RemoveDir => evict_if_dir(false),
-        WatchEventKind::Any if is_tpl => Some(if evict_on_modify {
+        WatchEventKind::Any if is_tpl => Some(if evict_on_modify && lock::read(&cache).has_dir_prefixes(&keys, false) {
           let mut c = lock::write(&cache);
           let mut evicted = c.evict_paths(&keys);
           c.has_dir_prefixes(&keys, true).then(|| evicted.extend(c.evict_dir_prefixes(&keys, false)));
@@ -130,7 +130,7 @@ impl TemplateWatcher {
           Vec::new()
         }),
         WatchEventKind::Remove | WatchEventKind::Create | WatchEventKind::Modify if is_tpl => {
-          Some(if ev.kind == WatchEventKind::Remove || evict_on_modify { lock::write(&cache).evict_paths(&keys) } else { Vec::new() })
+          Some(if (ev.kind == WatchEventKind::Remove || evict_on_modify) && lock::read(&cache).has_paths(&keys) { lock::write(&cache).evict_paths(&keys) } else { Vec::new() })
         }
         WatchEventKind::CreateDir | WatchEventKind::Any => {
           if evict_on_modify {
