@@ -2521,3 +2521,145 @@ async fn buffered_template_response_preserves_nonce_link_headers_and_serde_compa
   assert_eq!(r_plain.nonce, None);
   assert!(r_plain.link_headers.is_empty());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn watcher_ancestor_dir_index_boundaries_strict_cordis_dirs_relative_root_and_cleanup() {
+  use cordis_fs::WatchEventKind;
+  use std::sync::RwLock;
+
+  let cache = Arc::new(RwLock::new(TemplateCache::new()));
+  {
+    let mut c = cache.write().unwrap();
+    insert_templates(
+      &mut c,
+      &[
+        "/app/comp/a.cordis", "<p>comp-a</p>", "/app/components/b.cordis", "<p>components-b</p>", "/app/foo.cordis/bar.cordis", "<p>nested-in-cordis-dir</p>", "/app/baz.cordis", "<p>baz-file</p>",
+        "/app/baz.cordis_extra.cordis", "<p>baz-extra</p>", "rel/page.cordis", "<p>rel</p>",
+      ],
+    );
+  }
+  let harness = crate::MemWatcherHarness::new("mem:///app", Arc::clone(&cache));
+
+  // 1. Component-boundary matching: /app/comp must not match /app/components/b.cordis.
+  harness.emit("mem:///app/comp", WatchEventKind::RemoveDir);
+  let evs = harness.take_events();
+  assert_eq!(evs.len(), 1);
+  assert_eq!(evs[0].invalidated.len(), 1);
+  assert!(cache.read().unwrap().get_by_path("/app/comp/a.cordis").is_none());
+  assert!(cache.read().unwrap().get_by_path("/app/components/b.cordis").is_some());
+
+  // 2. Stale index cleanup: after /app/comp is empty, Any on /app/comp emits no event.
+  harness.emit("mem:///app/comp", WatchEventKind::Any);
+  assert!(harness.take_events().is_empty());
+
+  // 3. Strict .cordis directory edge case: Any on /app/foo.cordis evicts /app/foo.cordis/bar.cordis.
+  harness.emit("mem:///app/foo.cordis", WatchEventKind::Any);
+  let evs = harness.take_events();
+  assert_eq!(evs.len(), 1);
+  assert_eq!(evs[0].invalidated.len(), 1);
+  assert!(cache.read().unwrap().get_by_path("/app/foo.cordis/bar.cordis").is_none());
+
+  // 4. Exact .cordis file event does not touch sibling prefix-sharing file.
+  harness.emit("mem:///app/baz.cordis", WatchEventKind::Any);
+  let evs = harness.take_events();
+  assert_eq!(evs.len(), 1);
+  assert_eq!(evs[0].invalidated.len(), 1);
+  assert!(cache.read().unwrap().get_by_path("/app/baz.cordis").is_none());
+  assert!(cache.read().unwrap().get_by_path("/app/baz.cordis_extra.cordis").is_some());
+
+  // 5. Waiting dependency directory index + cleanup on removal/eviction.
+  {
+    let mut c = cache.write().unwrap();
+    c.set_max_artifacts(4);
+    c.compile_and_insert("/app/parent.cordis", "---\nimport Missing from './wait_sub/missing.cordis';\n---\n<Missing />").unwrap();
+    // Force unbound entry for wait_sub/missing.cordis into waiting_deps by filling unbound slots.
+    for i in 0..16 {
+      c.intern_path(format!("/app/noise_{i}.cordis"));
+    }
+  }
+  harness.emit("mem:///app/wait_sub", WatchEventKind::RemoveDir);
+  let evs = harness.take_events();
+  assert_eq!(evs.len(), 1);
+  assert!(!evs[0].invalidated.is_empty(), "removing dir of waiting dep must invalidate parent");
+  // After waiting dep is removed, another Any on /app/wait_sub must not trigger.
+  harness.emit("mem:///app/wait_sub", WatchEventKind::Any);
+  assert!(harness.take_events().is_empty());
+
+  // 6. Relative path root eviction (include_relative = true on root event).
+  assert!(cache.read().unwrap().get_by_path("rel/page.cordis").is_some());
+  harness.emit("mem:///app", WatchEventKind::RemoveDir);
+  let evs = harness.take_events();
+  assert_eq!(evs.len(), 1);
+  assert!(cache.read().unwrap().get_by_path("rel/page.cordis").is_none());
+  assert!(cache.read().unwrap().get_by_path("/app/components/b.cordis").is_none());
+  assert!(cache.read().unwrap().get_by_path("/app/baz.cordis_extra.cordis").is_none());
+}
+
+#[test]
+fn resolved_cache_sharded_versions_preserve_cross_shard_inserts_under_concurrent_invalidations() {
+  fn fnv_shard(path: &str) -> usize {
+    let h = path.as_bytes().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
+    ((h ^ (h >> 32)) as usize) & 63
+  }
+
+  let svc = Arc::new(TemplateService::with_config(TemplateConfig { max_artifacts: 1024, render_options: no_nonce_opts(), ..Default::default() }));
+  let churn_path = "churn/target.cordis";
+  let churn_shard = fnv_shard(churn_path);
+  svc.register_template(churn_path, "<p>c0</p>").unwrap();
+  svc.register_template("shared/leaf.cordis", "<span>leaf</span>").unwrap();
+
+  let mut cross_paths = Vec::with_capacity(256);
+  let mut idx = 0usize;
+  while cross_paths.len() < 256 {
+    let p = format!("shared/page_{idx}.cordis");
+    idx += 1;
+    if fnv_shard(&p) != churn_shard {
+      svc.register_template(&p, "---\nimport Leaf from './leaf.cordis';\n---\n<div><Leaf /></div>").unwrap();
+      cross_paths.push(p);
+    }
+  }
+
+  let stop = Arc::new(AtomicBool::new(false));
+  let start = Arc::new(std::sync::Barrier::new(5));
+  let (s_bg, st_bg, b_bg) = (Arc::clone(&svc), Arc::clone(&stop), Arc::clone(&start));
+  let invalidator = std::thread::spawn(move || {
+    let cache = s_bg.cache();
+    b_bg.wait();
+    let mut n = 1u64;
+    while !st_bg.load(Ordering::Relaxed) {
+      let mut g = cache.write().unwrap();
+      let _ = g.compile_and_insert(churn_path, &format!("<p>c{n}</p>"));
+      drop(g);
+      n += 1;
+    }
+  });
+
+  let workers: Vec<_> = (0..4)
+    .map(|wid| {
+      let (s, b) = (Arc::clone(&svc), Arc::clone(&start));
+      let chunk: Vec<String> = cross_paths[wid * 64..(wid + 1) * 64].to_vec();
+      std::thread::spawn(move || {
+        b.wait();
+        for p in &chunk {
+          let c1 = s.render_context_for(p).unwrap();
+          let c2 = s.render_context_for(p).unwrap();
+          assert!(Arc::ptr_eq(&c1.components, &c2.components), "cross-shard ResolvedCache insert for `{p}` was dropped by unrelated invalidation");
+        }
+      })
+    })
+    .collect();
+
+  for w in workers {
+    w.join().unwrap();
+  }
+  stop.store(true, Ordering::Release);
+  invalidator.join().unwrap();
+
+  // Verify real dependency invalidation still invalidates dependents across shards.
+  let before = svc.render_context_for(&cross_paths[0]).unwrap();
+  svc.register_template("shared/leaf.cordis", "<span>leaf-v2</span>").unwrap();
+  let after = svc.render_context_for(&cross_paths[0]).unwrap();
+  assert!(!Arc::ptr_eq(&before.components, &after.components));
+  assert_eq!(svc.render(&cross_paths[0], &HashMap::new()).unwrap().html, "<div><span>leaf-v2</span></div>");
+}

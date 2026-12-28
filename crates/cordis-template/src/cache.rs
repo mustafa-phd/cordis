@@ -273,54 +273,106 @@ impl<K1: Eq + std::hash::Hash + Clone, K2: Eq + std::hash::Hash + Clone, V> Fifo
     ((self.len == 0).then(|| self.order.clear()), Some(removed)).1
   }
 }
+#[cfg(not(target_arch = "wasm32"))]
+struct DirIndex<V> {
+  by_dir: HashMap<Arc<Path>, HashSet<V>>,
+  relative: HashSet<V>,
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl<V> Default for DirIndex<V> {
+  fn default() -> Self {
+    Self { by_dir: HashMap::new(), relative: HashSet::new() }
+  }
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl<V: Eq + std::hash::Hash + Clone> DirIndex<V> {
+  fn insert(&mut self, path: &Path, val: &V) {
+    if path.is_relative() {
+      self.relative.insert(val.clone());
+    }
+    for anc in path.ancestors().skip(1).filter(|a| !a.as_os_str().is_empty()) {
+      if let Some(set) = self.by_dir.get_mut(anc) {
+        set.insert(val.clone());
+      } else {
+        let mut set = HashSet::new();
+        set.insert(val.clone());
+        self.by_dir.insert(Arc::from(anc), set);
+      }
+    }
+  }
+  fn remove(&mut self, path: &Path, val: &V) {
+    if path.is_relative() {
+      self.relative.remove(val);
+    }
+    for anc in path.ancestors().skip(1).filter(|a| !a.as_os_str().is_empty()) {
+      map_remove_if_empty(&mut self.by_dir, anc, |s| s.remove(val) && s.is_empty());
+    }
+  }
+  fn has_descendants(&self, dir: &Path) -> bool {
+    self.by_dir.contains_key(dir)
+  }
+  fn descendants(&self, dir: &Path) -> Option<&HashSet<V>> {
+    self.by_dir.get(dir)
+  }
+}
 #[derive(Default)]
 struct ResolvedShard {
   unscoped: HashMap<Arc<Path>, Arc<ResolvedEntry>>,
   scoped: FifoMap<Arc<Path>, Arc<Path>, Arc<ResolvedEntry>>,
 }
-type ShardSlot = (RwLock<ResolvedShard>, Mutex<()>);
+#[derive(Default)]
+struct ShardSlot {
+  data: RwLock<ResolvedShard>,
+  resolve_lock: Mutex<()>,
+  version: AtomicU64,
+}
 pub(crate) struct ResolvedCache {
-  last: ArcSwapOption<(u64, Arc<Path>, Arc<ResolvedEntry>)>,
+  last: ArcSwapOption<(usize, u64, Arc<Path>, Arc<ResolvedEntry>)>,
   shards: Box<[ShardSlot; RESOLVED_SHARDS]>,
   all: ArcSwapOption<ResolvedGraph>,
   all_resolve_lock: Mutex<()>,
   all_write_lock: Mutex<()>,
-  version: AtomicU64,
+  all_version: AtomicU64,
   max_scoped: AtomicUsize,
 }
 impl Default for ResolvedCache {
   fn default() -> Self {
     let (last, all, shards) = (ArcSwapOption::empty(), ArcSwapOption::empty(), Box::new(std::array::from_fn(|_| ShardSlot::default())));
-    Self { last, shards, all, all_resolve_lock: Mutex::new(()), all_write_lock: Mutex::new(()), version: AtomicU64::new(0), max_scoped: AtomicUsize::new(DEFAULT_MAX_SCOPED_PER_SHARD) }
+    Self { last, shards, all, all_resolve_lock: Mutex::new(()), all_write_lock: Mutex::new(()), all_version: AtomicU64::new(0), max_scoped: AtomicUsize::new(DEFAULT_MAX_SCOPED_PER_SHARD) }
   }
 }
 impl ResolvedCache {
   #[inline(always)]
   fn with_last_hit<R>(&self, raw_path: &Path, f: impl FnOnce(&Arc<ResolvedEntry>) -> R) -> Option<R> {
-    let ver = self.version.load(AtomicOrdering::Acquire);
-    self.last.load().as_deref().filter(|l| l.0 == ver && l.1.as_os_str() == raw_path.as_os_str()).map(|l| f(&l.2))
+    self.last.load().as_deref().filter(|l| l.2.as_os_str() == raw_path.as_os_str() && l.1 == self.shards[l.0].version.load(AtomicOrdering::Acquire)).map(|l| f(&l.3))
   }
   #[inline]
-  fn get_shard(&self, norm_path: &Path, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
-    let shard = lock::read(&self.shards[path_shard_idx(norm_path)].0);
+  fn get_shard_at(&self, norm_path: &Path, shard_idx: usize, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
+    let shard = lock::read(&self.shards[shard_idx].data);
     match namespace {
       None => shard.unscoped.get(norm_path).cloned(),
       Some(ns) => shard.scoped.map.get(norm_path)?.get(ns).map(|(_, e)| Arc::clone(e)),
     }
   }
   #[inline]
-  pub fn get(&self, norm_path: &Path, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
-    namespace.is_none().then(|| self.with_last_hit(norm_path, Arc::clone)).flatten().or_else(|| self.get_shard(norm_path, namespace))
+  fn get_in_shard(&self, norm_path: &Path, shard_idx: usize, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
+    namespace.is_none().then(|| self.with_last_hit(norm_path, Arc::clone)).flatten().or_else(|| self.get_shard_at(norm_path, shard_idx, namespace))
   }
-  fn insert_if_version(&self, norm_path: Arc<Path>, namespace: Option<&Path>, entry: Arc<ResolvedEntry>, expected_ver: u64) {
-    let mut shard = lock::write(&self.shards[path_shard_idx(&norm_path)].0);
-    if self.version.load(AtomicOrdering::Acquire) != expected_ver {
+  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+  #[inline]
+  pub fn get(&self, norm_path: &Path, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
+    self.get_in_shard(norm_path, path_shard_idx(norm_path), namespace)
+  }
+  fn insert_if_version(&self, shard_idx: usize, norm_path: Arc<Path>, namespace: Option<&Path>, entry: Arc<ResolvedEntry>, expected_ver: u64) {
+    let slot = &self.shards[shard_idx];
+    let mut shard = lock::write(&slot.data);
+    if slot.version.load(AtomicOrdering::Acquire) != expected_ver {
       return;
     }
     if let Some(ns) = namespace {
       shard.scoped.insert(norm_path, Arc::from(ns), entry, self.max_scoped.load(AtomicOrdering::Acquire).max(1), |_, _| {});
     } else {
-      self.last.store(Some(Arc::new((expected_ver, Arc::clone(&norm_path), Arc::clone(&entry)))));
+      self.last.store(Some(Arc::new((shard_idx, expected_ver, Arc::clone(&norm_path), Arc::clone(&entry)))));
       shard.unscoped.insert(norm_path, entry);
     }
   }
@@ -329,12 +381,13 @@ impl ResolvedCache {
     if iter.peek().is_none() {
       return false;
     }
-    self.version.fetch_add(1, AtomicOrdering::AcqRel);
+    self.all_version.fetch_add(1, AtomicOrdering::AcqRel);
     iter.for_each(|p| {
-      _ = {
-        let mut s = lock::write(&self.shards[path_shard_idx(p)].0);
-        (s.unscoped.remove(p), s.scoped.remove_k1(p))
-      }
+      let slot = &self.shards[path_shard_idx(p)];
+      let mut s = lock::write(&slot.data);
+      slot.version.fetch_add(1, AtomicOrdering::AcqRel);
+      s.unscoped.remove(p);
+      s.scoped.remove_k1(p);
     });
     clear_all.then(|| {
       let _g = lock::lock(&self.all_write_lock);
@@ -347,20 +400,61 @@ impl ResolvedCache {
 struct WaitingDeps {
   by_path: HashMap<Arc<Path>, HashSet<TemplateId>>,
   by_parent: FifoMap<TemplateId, Arc<Path>, ()>,
+  #[cfg(not(target_arch = "wasm32"))]
+  dirs: DirIndex<Arc<Path>>,
 }
 impl WaitingDeps {
+  fn unlink_parent(by_path: &mut HashMap<Arc<Path>, HashSet<TemplateId>>, #[cfg(not(target_arch = "wasm32"))] dirs: &mut DirIndex<Arc<Path>>, parent: TemplateId, dep_path: &Arc<Path>) {
+    if by_path.get_mut(dep_path).is_some_and(|s| s.remove(&parent) && s.is_empty()) {
+      by_path.remove(dep_path);
+      #[cfg(not(target_arch = "wasm32"))]
+      dirs.remove(dep_path, dep_path);
+    }
+  }
   fn add(&mut self, parent: TemplateId, dep_path: Arc<Path>, cap: usize) {
-    if cap > 0 && self.by_parent.insert(parent, Arc::clone(&dep_path), (), cap, |&p, dp| map_remove_if_empty(&mut self.by_path, dp, |s| s.remove(&p) && s.is_empty())) {
-      self.by_path.entry(dep_path).or_default().insert(parent);
+    if cap > 0
+      && self.by_parent.insert(parent, Arc::clone(&dep_path), (), cap, |&p, dp| {
+        #[cfg(not(target_arch = "wasm32"))]
+        Self::unlink_parent(&mut self.by_path, &mut self.dirs, p, dp);
+        #[cfg(target_arch = "wasm32")]
+        Self::unlink_parent(&mut self.by_path, p, dp);
+      })
+    {
+      let entry = self.by_path.entry(Arc::clone(&dep_path));
+      let is_new = matches!(entry, std::collections::hash_map::Entry::Vacant(_));
+      entry.or_default().insert(parent);
+      #[cfg(not(target_arch = "wasm32"))]
+      if is_new {
+        self.dirs.insert(&dep_path, &dep_path);
+      }
+      #[cfg(target_arch = "wasm32")]
+      let _ = is_new;
     }
   }
   fn take_for_path(&mut self, path: &Path) -> Vec<TemplateId> {
-    let Some(parents) = self.by_path.remove(path) else { return Vec::new() };
+    let Some((key, parents)) = self.by_path.remove_entry(path) else { return Vec::new() };
+    #[cfg(not(target_arch = "wasm32"))]
+    self.dirs.remove(&key, &key);
+    #[cfg(target_arch = "wasm32")]
+    let _ = key;
     let out = parents.into_iter().inspect(|&p| map_remove_if_empty(&mut self.by_parent.map, &p, |m| m.remove(path).inspect(|_| self.by_parent.len -= 1).is_some() && m.is_empty())).collect();
     ((self.by_parent.len == 0).then(|| self.by_parent.order.clear()), out).1
   }
   fn remove_parent(&mut self, parent: TemplateId) {
-    self.by_parent.remove_k1(&parent).into_iter().flat_map(HashMap::into_keys).for_each(|p| map_remove_if_empty(&mut self.by_path, &p, |s| s.remove(&parent) && s.is_empty()));
+    self.by_parent.remove_k1(&parent).into_iter().flat_map(HashMap::into_keys).for_each(|p| {
+      #[cfg(not(target_arch = "wasm32"))]
+      Self::unlink_parent(&mut self.by_path, &mut self.dirs, parent, &p);
+      #[cfg(target_arch = "wasm32")]
+      Self::unlink_parent(&mut self.by_path, parent, &p);
+    });
+  }
+  fn evict_to(&mut self, cap: usize) {
+    self.by_parent.evict_to(cap, |&p, dp| {
+      #[cfg(not(target_arch = "wasm32"))]
+      Self::unlink_parent(&mut self.by_path, &mut self.dirs, p, dp);
+      #[cfg(target_arch = "wasm32")]
+      Self::unlink_parent(&mut self.by_path, p, dp);
+    });
   }
 }
 struct Artifact {
@@ -379,6 +473,8 @@ pub struct TemplateCache {
   artifacts: HashMap<Blake3Hash, Artifact>,
   entries: HashMap<TemplateId, Entry>,
   path_to_id: HashMap<Arc<Path>, TemplateId>,
+  #[cfg(not(target_arch = "wasm32"))]
+  entry_dirs: DirIndex<TemplateId>,
   evict_order: VecDeque<TemplateId>,
   unbound_order: VecDeque<TemplateId>,
   waiting_deps: WaitingDeps,
@@ -400,7 +496,24 @@ impl TemplateCache {
   pub fn new() -> Self {
     let (artifacts, entries, path_to_id, evict_order, unbound_order, waiting_deps, bound_paths, compile_count, skip_count) = Default::default();
     let (max_artifacts, resolved, ledger, compiler, next_seq) = (DEFAULT_MAX_ARTIFACTS, Arc::new(ResolvedCache::default()), IntegrityLedger::new(), TemplateCompiler::new(), 1);
-    Self { artifacts, entries, path_to_id, evict_order, unbound_order, waiting_deps, bound_paths, max_artifacts, resolved, ledger, compiler, next_seq, compile_count, skip_count }
+    Self {
+      artifacts,
+      entries,
+      path_to_id,
+      #[cfg(not(target_arch = "wasm32"))]
+      entry_dirs: DirIndex::default(),
+      evict_order,
+      unbound_order,
+      waiting_deps,
+      bound_paths,
+      max_artifacts,
+      resolved,
+      ledger,
+      compiler,
+      next_seq,
+      compile_count,
+      skip_count,
+    }
   }
   pub(crate) fn configured(max_artifacts: usize, max_scoped: usize, compiler: TemplateCompiler) -> (Self, Arc<ResolvedCache>) {
     let mut cache = Self { compiler, ..Self::new() };
@@ -414,18 +527,18 @@ impl TemplateCache {
     self.evict_paths_to(self.max_artifacts);
     let lim = self.max_artifacts.saturating_mul(2);
     self.prune_unbound_to(lim);
-    self.waiting_deps.by_parent.evict_to(lim, |&p, dp| map_remove_if_empty(&mut self.waiting_deps.by_path, dp, |s| s.remove(&p) && s.is_empty()));
+    self.waiting_deps.evict_to(lim);
   }
   pub fn set_max_scoped(&mut self, cap: usize) {
     let cap = cap.max(1);
     self.resolved.max_scoped.store(cap, AtomicOrdering::Release);
-    self.resolved.shards.iter().for_each(|slot| lock::write(&slot.0).scoped.evict_to(cap, |_, _| {}));
+    self.resolved.shards.iter().for_each(|slot| lock::write(&slot.data).scoped.evict_to(cap, |_, _| {}));
   }
   pub fn max_artifacts(&self) -> usize {
     self.max_artifacts
   }
   pub fn scoped_resolved_max_shard_len(&self) -> usize {
-    self.resolved.shards.iter().map(|s| lock::read(&s.0).scoped.len).max().unwrap_or(0)
+    self.resolved.shards.iter().map(|s| lock::read(&s.data).scoped.len).max().unwrap_or(0)
   }
   pub fn entry_count(&self) -> usize {
     self.entries.len()
@@ -472,6 +585,8 @@ impl TemplateCache {
   fn remove_entry(&mut self, id: TemplateId) -> Option<Entry> {
     let e = self.entries.remove(&id)?;
     self.waiting_deps.remove_parent(id);
+    #[cfg(not(target_arch = "wasm32"))]
+    self.entry_dirs.remove(&e.path, &id);
     (self.path_to_id.remove(&e.path), Some(e)).1
   }
   fn remove_if_orphan(&mut self, id: TemplateId) -> bool {
@@ -532,6 +647,8 @@ impl TemplateCache {
     let (id, path): (TemplateId, Arc<Path>) = (TemplateId(self.next_seq), Arc::from(pb));
     self.next_seq += 1;
     self.path_to_id.insert(Arc::clone(&path), id);
+    #[cfg(not(target_arch = "wasm32"))]
+    self.entry_dirs.insert(&path, &id);
     self.entries.insert(id, Entry { path, hash: None, referenced: AtomicBool::new(false), deps: HashSet::new(), rdeps: HashSet::new() });
     (bounded.then(|| self.unbound_order.push_back(id)), id).1
   }
@@ -781,16 +898,63 @@ impl TemplateCache {
     self.evict_targets(targets, waiting)
   }
   #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn has_paths(&self, paths: &[Option<&Path>]) -> bool {
+    paths.iter().flatten().any(|p| {
+      let norm = normalize_path_cow(p);
+      let n = norm.as_ref();
+      self.path_to_id.contains_key(n) || self.waiting_deps.by_path.contains_key(n)
+    })
+  }
+  #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn has_dir_prefixes(&self, prefixes: &[Option<&Path>], strict: bool) -> bool {
-    let norms: Vec<_> = prefixes.iter().flatten().map(|p| normalize_path_cow(p)).collect();
-    self.entries.values().any(|e| matches_dir_prefixes(&e.path, &norms, strict, false)) || self.waiting_deps.by_path.keys().any(|k| matches_dir_prefixes(k, &norms, strict, false))
+    for p in prefixes.iter().flatten() {
+      let norm = normalize_path_cow(p);
+      let n = norm.as_ref();
+      if n.as_os_str().is_empty() {
+        if !strict && (!self.entries.is_empty() || !self.waiting_deps.by_path.is_empty()) {
+          return true;
+        }
+        continue;
+      }
+      if (!strict && (self.path_to_id.contains_key(n) || self.waiting_deps.by_path.contains_key(n))) || self.entry_dirs.has_descendants(n) || self.waiting_deps.dirs.has_descendants(n) {
+        return true;
+      }
+    }
+    false
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn evict_dir_prefixes(&mut self, prefixes: &[Option<&Path>], include_relative: bool) -> Vec<TemplateId> {
-    let norms: Vec<_> = prefixes.iter().flatten().map(|p| normalize_path_cow(p)).collect();
-    let targets: Vec<_> = self.entries.iter().filter(|(_, e)| matches_dir_prefixes(&e.path, &norms, false, include_relative)).map(|(&id, _)| id).collect();
-    let matched: Vec<_> = self.waiting_deps.by_path.keys().filter(|p| matches_dir_prefixes(p, &norms, false, include_relative)).cloned().collect();
-    let waiting: Vec<_> = matched.into_iter().flat_map(|p| self.waiting_deps.take_for_path(&p)).collect();
+    let (mut targets, mut seen_targets) = (Vec::new(), None::<HashSet<TemplateId>>);
+    let (mut matched_wait, mut seen_wait) = (Vec::new(), None::<HashSet<Arc<Path>>>);
+    let mut match_all = false;
+    for p in prefixes.iter().flatten() {
+      let norm = normalize_path_cow(p);
+      let n = norm.as_ref();
+      if n.as_os_str().is_empty() {
+        match_all = true;
+        break;
+      }
+      if let Some(&id) = self.path_to_id.get(n) {
+        push_inline_unique(id, &mut targets, &mut seen_targets);
+      }
+      if let Some(ids) = self.entry_dirs.descendants(n) {
+        ids.iter().for_each(|&id| push_inline_unique(id, &mut targets, &mut seen_targets));
+      }
+      if let Some((k, _)) = self.waiting_deps.by_path.get_key_value(n) {
+        push_inline_unique(Arc::clone(k), &mut matched_wait, &mut seen_wait);
+      }
+      if let Some(paths) = self.waiting_deps.dirs.descendants(n) {
+        paths.iter().for_each(|wp| push_inline_unique(Arc::clone(wp), &mut matched_wait, &mut seen_wait));
+      }
+    }
+    if match_all {
+      targets = self.entries.keys().copied().collect();
+      matched_wait = self.waiting_deps.by_path.keys().cloned().collect();
+    } else if include_relative {
+      self.entry_dirs.relative.iter().for_each(|&id| push_inline_unique(id, &mut targets, &mut seen_targets));
+      self.waiting_deps.dirs.relative.iter().for_each(|wp| push_inline_unique(Arc::clone(wp), &mut matched_wait, &mut seen_wait));
+    }
+    let waiting: Vec<_> = matched_wait.into_iter().flat_map(|p| self.waiting_deps.take_for_path(&p)).collect();
     self.evict_targets(targets, waiting)
   }
   #[inline]
@@ -806,15 +970,17 @@ impl TemplateCache {
   }
   pub(crate) fn resolve_for_render_cached(cache: &RwLock<Self>, resolved: &ResolvedCache, path: &Path, namespace: Option<&Path>) -> Result<Arc<ResolvedEntry>, TemplateError> {
     let norm = normalize_path_cow(path);
-    if let Some(hit) = resolved.get(&norm, namespace) {
+    let shard_idx = path_shard_idx(&norm);
+    if let Some(hit) = resolved.get_in_shard(&norm, shard_idx, namespace) {
       return Ok(hit);
     }
-    let _rl = lock::lock(&resolved.shards[path_shard_idx(&norm)].1);
-    if let Some(hit) = resolved.get_shard(&norm, namespace) {
+    let _rl = lock::lock(&resolved.shards[shard_idx].resolve_lock);
+    if let Some(hit) = resolved.get_shard_at(&norm, shard_idx, namespace) {
       return Ok(hit);
     }
     let (ver, entry_path, entry) = {
-      let (guard, ver) = (lock::read(cache), resolved.version.load(AtomicOrdering::Acquire));
+      let guard = lock::read(cache);
+      let ver = resolved.shards[shard_idx].version.load(AtomicOrdering::Acquire);
       let (id, entry_path, tpl) = guard.lookup_node(&norm).ok_or_else(|| TemplateError::Cache(format!("template `{}` not found in cache", norm.display())))?;
       let (graph, has_host_call) = guard.resolve_graph_locked(Some((id, Arc::clone(&entry_path), Arc::clone(&tpl))), namespace)?;
       #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
@@ -823,7 +989,7 @@ impl TemplateCache {
       let entry = Arc::new(ResolvedEntry { tpl, root_path: Arc::clone(&entry_path), graph, plan: OnceLock::new(), warm: AtomicBool::new(false), has_host_call });
       (ver, entry_path, entry)
     };
-    (resolved.insert_if_version(entry_path, namespace, Arc::clone(&entry), ver), Ok(entry)).1
+    (resolved.insert_if_version(shard_idx, entry_path, namespace, Arc::clone(&entry), ver), Ok(entry)).1
   }
   pub(crate) fn resolve_all_components_cached(cache: &RwLock<Self>, resolved: &ResolvedCache) -> Arc<ResolvedGraph> {
     if let Some(hit) = resolved.all.load_full() {
@@ -833,14 +999,15 @@ impl TemplateCache {
     if let Some(hit) = resolved.all.load_full() {
       return hit;
     }
-    let (ver, graph) = (resolved.version.load(AtomicOrdering::Acquire), Arc::new(lock::read(cache).resolve_graph_locked(None, None).map(|(g, _)| g).unwrap_or_default()));
+    let (ver, graph) = {
+      let guard = lock::read(cache);
+      let ver = resolved.all_version.load(AtomicOrdering::Acquire);
+      let graph = Arc::new(guard.resolve_graph_locked(None, None).map(|(g, _)| g).unwrap_or_default());
+      (ver, graph)
+    };
     let _wl = lock::lock(&resolved.all_write_lock);
-    ((resolved.version.load(AtomicOrdering::Acquire) == ver).then(|| resolved.all.store(Some(Arc::clone(&graph)))), graph).1
+    ((resolved.all_version.load(AtomicOrdering::Acquire) == ver).then(|| resolved.all.store(Some(Arc::clone(&graph)))), graph).1
   }
-}
-#[cfg(not(target_arch = "wasm32"))]
-fn matches_dir_prefixes(cand: &Path, norms: &[Cow<'_, Path>], strict: bool, include_relative: bool) -> bool {
-  (include_relative && cand.is_relative()) || norms.iter().any(|n| if n.as_os_str().is_empty() { !strict } else { cand.starts_with(n.as_ref()) && (!strict || cand != n.as_ref()) })
 }
 fn record_hash_path(map: &mut HashMap<Blake3Hash, Option<Arc<Path>>>, hash: Blake3Hash, path: &Arc<Path>) {
   map.entry(hash).and_modify(|s| *s = s.take().filter(|p| p.as_ref() == path.as_ref())).or_insert_with(|| Some(Arc::clone(path)));
