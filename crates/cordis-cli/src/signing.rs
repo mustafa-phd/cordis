@@ -266,6 +266,7 @@ impl PluginBuildConfig {
     self.artifact.as_deref().map_or(Ok(()), validate_wasm_plugin_path)?;
     self.world.as_deref().map_or(Ok(()), |w| validate_wit_world(w).map(|_| ()).map_err(|r| perr(&r)))?;
     ensure(!self.sign_key.as_deref().is_some_and(|s| s.trim().is_empty()), || perr("plugin build `sign_key` path cannot be empty"))?;
+    ensure(!self.watch.iter().any(|p| p.trim().is_empty()), || perr("plugin build `watch` pattern cannot be empty"))?;
     ensure(!self.build.first().is_some_and(|p| p.trim().is_empty()), || perr("plugin build command program (argv[0]) cannot be empty"))
   }
 }
@@ -360,7 +361,7 @@ pub fn run_verify_wasm(o: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String
   ensure(!o.trust_keys.is_empty(), || "missing required `--trust-key <path>` to verify WASM signature".to_owned())?;
   let (wp, store) = (PathBuf::from(&o.wasm_path), load_trust_store_from_paths(&o.trust_keys, None)?);
   let (bytes, manifest, sp, sig_bytes, missing_err) = if o.sig_path.is_none() && o.manifest_path.is_none() {
-    let bundle = cordis_package_wasm::read_confined_wasm_bundle(&wp, None, MAX_WASM_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_MANIFEST_FILE_BYTES).map_err(|e| format!("read sig: {e}"))?;
+    let bundle = cordis_package_wasm::read_confined_wasm_bundle(&wp, None, MAX_WASM_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_MANIFEST_FILE_BYTES).map_err(|e| format!("read wasm bundle: {e}"))?;
     validate_wasm_component_header(Some(&wp), &bundle.wasm_bytes).map_err(|e| format!("invalid WASM component: {e}"))?;
     let manifest = crate::wasm_host::decode_optional_sidecar(bundle.manifest_path.as_deref(), bundle.manifest_bytes.as_deref()).map_err(|e| format!("verify failed: {e}"))?.map(|(_, m)| m);
     let sp = bundle.sig_path.unwrap_or_else(|| wasm_signature_sidecar_path(&wp));

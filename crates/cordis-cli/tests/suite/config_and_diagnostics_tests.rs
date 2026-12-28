@@ -822,15 +822,19 @@ async fn optional_fs_inject_starts_when_absent_confines_when_present_and_fails_c
     let yn = format!("{case}.yml");
     ws.write_file(&yn, yml);
     let (cfs, _m) = ws.local_fs();
-    let failed = match Include::start(ctx.clone(), cfs, IncludeConfig { path: yn, ..Default::default() }, comps).await {
+    let err_msg = match Include::start(ctx.clone(), cfs, IncludeConfig { path: yn, ..Default::default() }, comps).await {
       Ok(inc) => {
         let r = inc.settle().await;
         let _ = inc.dispose().await;
-        r.is_err()
+        r.expect_err(&format!("{case}: expected invalid inject error")).to_string()
       }
-      Err(_) => true,
+      Err(err) => err.to_string(),
     };
-    assert!(failed && ran.load(Ordering::SeqCst) == 0, "{case}");
+    assert!(
+      (err_msg.contains("std:fs") || err_msg.contains("permission") || err_msg.contains("root") || err_msg.contains("inject") || err_msg.contains("intercept.fs") || err_msg.contains("empty path"))
+        && ran.load(Ordering::SeqCst) == 0,
+      "{case}: unexpected error: {err_msg}"
+    );
     ctx.fiber().dispose().await.unwrap();
   }
 }
@@ -2605,4 +2609,98 @@ fn parse_yaml_rejects_alias_and_merge_key_depth_bypass_and_allows_exact_boundary
     cur = &cur.as_array().unwrap()[0];
   }
   assert_eq!(cur, &cfg_val!(42));
+}
+
+#[test]
+fn yaml_dump_quotes_literal_merge_key_and_parser_restricts_merge_keys() {
+  // 1. dump_yaml must quote literal "<<" keys (both scalar and object values) and round-trip losslessly.
+  let obj_val = cfg_val!({ "<<": "literal-scalar", "nested": { "<<": { "a": 1, "b": 2 } }, "tag": "<tag>" });
+  let dumped = dump_yaml(&obj_val);
+  assert!(dumped.contains("\"<<\":"), "dump_yaml must quote literal << key:\n{dumped}");
+  assert!(dumped.contains("tag: <tag>"), "<tag> should stay unquoted:\n{dumped}");
+  let reparsed = parse_yaml(&dumped);
+  assert!(reparsed.errors.is_empty(), "round-trip parse errors: {:?}", reparsed.errors);
+  assert_eq!(reparsed.value, obj_val);
+
+  // 2. Explicit !!str << tag must be treated as a literal "<<" key, not a merge key.
+  let tagged = parse_yaml("base: &base\n  a: 1\nchild:\n  !!str <<: *base\n  b: 2\n");
+  assert!(tagged.errors.is_empty(), "tagged parse errors: {:?}", tagged.errors);
+  let child = tagged.value.get("child").unwrap();
+  assert!(child.get("a").is_none(), "!!str << must not merge into parent");
+  assert_eq!(child.get("<<").unwrap().get("a"), Some(&cfg_val!(1)));
+  assert_eq!(child.get("b"), Some(&cfg_val!(2)));
+
+  // 3. Anchored untagged plain &m <<: *base still merges, while *m in key position is a literal "<<" key.
+  let anchored = parse_yaml("base: &base\n  a: 1\nmerged:\n  &m <<: *base\n  b: 2\nliteral:\n  ? *m\n  : hello\n");
+  assert!(anchored.errors.is_empty(), "anchored parse errors: {:?}", anchored.errors);
+  let merged = anchored.value.get("merged").unwrap();
+  assert_eq!(merged.get("a"), Some(&cfg_val!(1)));
+  assert_eq!(merged.get("b"), Some(&cfg_val!(2)));
+  assert!(merged.get("<<").is_none());
+  let literal = anchored.value.get("literal").unwrap();
+  assert_eq!(literal.get("<<"), Some(&cfg_val!("hello")));
+}
+
+#[test]
+fn run_config_diff_key_reports_not_found_when_missing_in_both_modes() {
+  let dir = TestProject::new("config-diff-missing-key");
+  let base_path = dir.write_file("cordis.yml", "- id: app\n  name: app\n  config:\n    shared: 1\n    empty_box: {}\n");
+  dir.write_file("cordis.development.yml", "- id: app\n  name: app\n  config:\n    only_dev: true\n");
+  dir.write_file("cordis.production.yml", "- id: app\n  name: app\n  config:\n    only_prod: true\n");
+  let mk_opts = |key: &str| ConfigOptions {
+    path: ps(&base_path),
+    diff: Some("production".into()),
+    key: Some(key.into()),
+    format: ConfigFormat::Json,
+    env: EnvLoadOptions { mode: Some("development".into()), no_env: true, ..Default::default() },
+    config_overrides: Vec::new(),
+    origins: false,
+    reveal: false,
+  };
+
+  // Missing in both modes -> Err("config key `...` not found").
+  assert_err_contains(run_config(&mk_opts("app.config.nonexistent"), Some(&BTreeMap::new())), "config key `app.config.nonexistent` not found");
+
+  // Present only in active mode (development) -> appears under removed.
+  let ConfigOutput::Text(removed_json) = run_config(&mk_opts("app.config.only_dev"), Some(&BTreeMap::new())).unwrap() else { panic!("expected text") };
+  assert!(removed_json.contains("\"removed\"") && removed_json.contains("only_dev"), "expected removed diff: {removed_json}");
+
+  // Present only in target mode (production) -> appears under added.
+  let ConfigOutput::Text(added_json) = run_config(&mk_opts("app.config.only_prod"), Some(&BTreeMap::new())).unwrap() else { panic!("expected text") };
+  assert!(added_json.contains("\"added\"") && added_json.contains("only_prod"), "expected added diff: {added_json}");
+
+  // Present in both modes as an empty object -> succeeds with empty diff.
+  let ConfigOutput::Text(empty_json) = run_config(&mk_opts("app.config.empty_box"), Some(&BTreeMap::new())).unwrap() else { panic!("expected text") };
+  assert!(empty_json.contains("\"added\": {}") && empty_json.contains("\"removed\": {}") && empty_json.contains("\"changed\": {}"), "expected empty diff: {empty_json}");
+}
+
+#[cfg(feature = "json")]
+#[test]
+fn cli_verbose_emits_stderr_diagnostics_and_preserves_stdout_for_config_check_doctor_info() {
+  let dir = TestProject::new("cli-verbose-config-diag");
+  let cfg_path = dir.write_file("cordis.yml", "- id: env\n  name: \"@cordisjs/env\"\n  config:\n    mode: development\n");
+  let bin = env!("CARGO_BIN_EXE_cordis");
+  let run_bin = |args: &[&str]| std::process::Command::new(bin).args(args).output().expect("spawn cordis");
+
+  for (cmd, base_args) in [
+    ("check", vec!["--color", "never", "check", "--no-env", cfg_path.to_str().unwrap()]),
+    ("config", vec!["--color", "never", "config", "--no-env", "--format", "json", cfg_path.to_str().unwrap()]),
+    ("info", vec!["--color", "never", "info", "--no-env", "--json", cfg_path.to_str().unwrap()]),
+    ("doctor", vec!["--color", "never", "doctor", "--no-env", "--json", cfg_path.to_str().unwrap()]),
+  ] {
+    let normal = run_bin(&base_args);
+    let mut v_args = vec!["--verbose"];
+    v_args.extend_from_slice(&base_args);
+    let verbose = run_bin(&v_args);
+    assert_eq!(normal.status.code(), verbose.status.code(), "{cmd}: exit code changed with --verbose");
+    assert_eq!(normal.stdout, verbose.stdout, "{cmd}: stdout must stay byte-for-byte identical with --verbose");
+    let v_err = String::from_utf8_lossy(&verbose.stderr);
+    assert!(v_err.contains(&format!("[cordis {cmd}]")), "{cmd}: expected verbose stderr diagnostic, got: {v_err:?}");
+
+    let mut qv_args = vec!["--quiet", "--verbose"];
+    qv_args.extend_from_slice(&base_args);
+    let qv = run_bin(&qv_args);
+    let qv_err = String::from_utf8_lossy(&qv.stderr);
+    assert!(!qv_err.contains(&format!("[cordis {cmd}]")), "{cmd}: --quiet must suppress --verbose diagnostics, got: {qv_err:?}");
+  }
 }

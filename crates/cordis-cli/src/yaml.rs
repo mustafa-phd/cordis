@@ -177,11 +177,12 @@ pub fn parse_yaml_with_limits(content: &str, max_nodes: usize, max_bytes: usize)
           (Some(t), _) => (errors.push(YamlError::at(format!("Unresolved tag: {}{}", t.handle, t.suffix), span)), ConfigValue::String(text.into_owned())).1,
         };
         (aid != 0).then(|| anchors.insert(aid, (val.clone(), 1, scalar_byte_cost(&val), 0)));
-        if style != ScalarStyle::Plain
+        if tag.is_none()
+          && style == ScalarStyle::Plain
           && val.as_str() == Some("<<")
           && let Some(Frame::Map(_, _, pk @ None, ..)) = stack.last_mut()
         {
-          *pk = Some(("<<".to_owned(), false));
+          *pk = Some(("<<".to_owned(), true));
           continue;
         }
         push_val(val, &mut stack, &mut root);
@@ -427,19 +428,16 @@ fn parse_scalar_non_string(s: &str, yaml_extras: bool) -> Option<ConfigValue> {
   let false = (dots == 0 && !has_exp) else { return if fast_uint { Some(ConfigValue::Int(int_acc)) } else { s.parse::<i64>().ok().map(ConfigValue::Int) } };
   s.parse::<f64>().ok().filter(|v| v.is_finite()).map(ConfigValue::Float)
 }
-fn scalar_key(val: ConfigValue) -> (String, bool) {
+fn scalar_key(val: ConfigValue) -> String {
   match val {
-    ConfigValue::String(s) => {
-      let is_merge = s == "<<";
-      (s, is_merge)
-    }
+    ConfigValue::String(s) => s,
     ConfigValue::Int(i) => {
       let mut s = String::with_capacity(20);
-      (push_i64(&mut s, i), (s, false)).1
+      (push_i64(&mut s, i), s).1
     }
-    ConfigValue::Float(f) => (f.to_string(), false),
-    ConfigValue::Bool(b) => ((if b { "true" } else { "false" }).to_owned(), false),
-    _ => (String::new(), false),
+    ConfigValue::Float(f) => f.to_string(),
+    ConfigValue::Bool(b) => (if b { "true" } else { "false" }).to_owned(),
+    _ => String::new(),
   }
 }
 fn apply_merge(target: &mut ConfigObject, val: &ConfigValue, depth: usize, budgets: &mut (usize, usize), limits: (usize, usize), span: Span) -> Result<(), YamlError> {
@@ -477,7 +475,7 @@ fn push_val(val: ConfigValue, stack: &mut [Frame], root: &mut Option<ConfigValue
     Some(Frame::Map(entries, merges, pk, ..)) => match pk.take() {
       Some((_, true)) => merges.push(val),
       Some((k, false)) => entries.push((k, val)),
-      None => *pk = Some(scalar_key(val)),
+      None => *pk = Some((scalar_key(val), false)),
     },
     None => *root = Some(val),
   }
@@ -563,7 +561,8 @@ fn resolve_patch_target<'a>(
 fn is_plain_yaml_str(s: &str) -> bool {
   let b = s.as_bytes();
   let (Some(&first), Some(&last)) = (b.first(), b.last()) else { return false };
-  let false = (first <= 0x20
+  let false = (s == "<<"
+    || first <= 0x20
     || first == 0x7f
     || matches!(first, b'-' | b'?' | b':' | b',' | b'[' | b']' | b'{' | b'}' | b'#' | b'&' | b'*' | b'!' | b'|' | b'>' | b'\'' | b'"' | b'%' | b'@' | b'`')
     || last == b':'

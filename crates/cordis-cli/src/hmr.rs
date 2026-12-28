@@ -534,7 +534,7 @@ impl WasmHmr {
             h.publish_event(h.reload_one(&p, false).await);
           }
           #[cfg(feature = "template")]
-          h.rescan_all_template_caches().await;
+          h.rescan_all_template_caches().await.into_iter().for_each(|error| _ = h.publish_event(ReloadEvent::Failed { path: error.path.clone(), error }));
           h.publish_event(ReloadEvent::FullReload { reason: "watch queue overflow".into() });
         } else {
           #[cfg(feature = "template")]
@@ -770,17 +770,25 @@ impl WasmHmr {
   }
   fn restore_evicted_templates(
     cache: &std::sync::RwLock<cordis_template::TemplateCache>, service: Option<&Arc<cordis_template::TemplateService>>, scan_roots: &[PathBuf], max_source_bytes: usize, known: &mut HashSet<PathBuf>,
+    errors: &mut Vec<ReloadError>,
   ) {
     let max_art = cordis_core::lock::read(cache).max_artifacts();
     for root in scan_roots {
       let Ok(canon_root) = std::fs::canonicalize(root) else { continue };
       let Ok(anchor) = cordis_fs::open_dir_nofollow(&canon_root) else { continue };
       for (rel, full_path) in crate::runtime::collect_template_paths_in_dir(&canon_root, &anchor, max_art) {
-        if cordis_core::lock::read(cache).get_by_path(&rel).is_none()
-          && let Ok(src) = cordis_fs::read_bounded_string_in_dir(&anchor, &rel, &full_path, max_source_bytes)
-          && Self::reload_template_entry(cache, service, &rel, &src).is_ok()
-        {
-          known.insert(rel);
+        if cordis_core::lock::read(cache).get_by_path(&rel).is_some() {
+          continue;
+        }
+        let mk_err =
+          |message| ReloadError { phase: ReloadErrorPhase::Compile, plugin_name: rel.to_string_lossy().into_owned(), path: full_path.to_string_lossy().into_owned(), message, fiber_ids: Vec::new() };
+        match cordis_fs::read_bounded_string_in_dir(&anchor, &rel, &full_path, max_source_bytes) {
+          Ok(src) => match Self::reload_template_entry(cache, service, &rel, &src) {
+            Ok(()) => _ = known.insert(rel),
+            Err(err) => errors.push(mk_err(err.to_string())),
+          },
+          Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+          Err(err) => errors.push(mk_err(format!("failed to read template: {err}"))),
         }
       }
     }
@@ -806,7 +814,7 @@ impl WasmHmr {
       }
       type IoErrInfo = (std::io::ErrorKind, String);
       let mut anchor_cache: cordis_integrity::FxHashMap<PathBuf, Result<cordis_fs::CapDir, IoErrInfo>> = Default::default();
-      let mut source_cache: cordis_integrity::FxHashMap<(usize, usize), Result<String, IoErrInfo>> = Default::default();
+      let mut source_cache: cordis_integrity::FxHashMap<(usize, PathBuf, PathBuf, usize), Result<String, IoErrInfo>> = Default::default();
       for (ckey, cache, service, root_dir, canon_root, mut known) in caches {
         let (mut touched, mut needs_dir_recovery, raw_root, canon_root) =
           (false, false, root_dir.as_deref().map(Self::normalize_watch_path), canon_root.or_else(|| root_dir.as_deref().and_then(cordis_fs::canonicalize_best_effort)));
@@ -822,7 +830,7 @@ impl WasmHmr {
           let Some(key) = Self::resolve_cache_key(&cache, canon_path.as_deref(), root_ref, &roots) else { continue };
           let Some((anchor_root, rel_path)) = Self::resolve_anchored_read_target(norm_path, canon_path.as_deref(), raw_root.as_deref(), root_ref, &roots) else { continue };
           touched = true;
-          let read_res = source_cache.entry((ev_idx, max_source_bytes)).or_insert_with(|| {
+          let read_res = source_cache.entry((ev_idx, anchor_root.clone(), rel_path.clone(), max_source_bytes)).or_insert_with(|| {
             let anchor = anchor_cache.entry(anchor_root.clone()).or_insert_with(|| cordis_fs::open_dir_nofollow(&anchor_root).map_err(|e| (e.kind(), e.to_string())));
             match anchor {
               Ok(dir) => cordis_fs::read_bounded_string_in_dir(dir, &rel_path, path, max_source_bytes).map_err(|e| (e.kind(), e.to_string())),
@@ -840,7 +848,8 @@ impl WasmHmr {
             Err((_, err)) => errors.push(mk_tpl_err(format!("failed to read template: {err}"))),
           }
         }
-        needs_dir_recovery.then(|| Self::restore_evicted_templates(&cache, service.as_ref(), &Self::template_scan_roots(root_dir.as_ref(), &watcher_scan_roots), max_source_bytes, &mut known));
+        needs_dir_recovery
+          .then(|| Self::restore_evicted_templates(&cache, service.as_ref(), &Self::template_scan_roots(root_dir.as_ref(), &watcher_scan_roots), max_source_bytes, &mut known, &mut errors));
         touched.then(|| _ = (any_touched = true, out.push((ckey, known))));
       }
       (out, (any_touched, errors))
@@ -855,37 +864,73 @@ impl WasmHmr {
     self.reload_template_paths(events).await.0
   }
   #[doc(hidden)]
+  pub async fn reload_template_paths_with_errors_for_test(&self, events: &[(PathBuf, cordis_fs::WatchEventKind)]) -> (bool, Vec<ReloadError>) {
+    self.reload_template_paths(events).await
+  }
+  #[doc(hidden)]
+  pub async fn rescan_all_template_caches_for_test(&self) -> Vec<ReloadError> {
+    let errors = self.rescan_all_template_caches().await;
+    errors.iter().cloned().for_each(|error| _ = self.publish_event(ReloadEvent::Failed { path: error.path.clone(), error }));
+    errors
+  }
+  #[doc(hidden)]
   pub fn tracked_template_known_paths(&self, cache: &Arc<std::sync::RwLock<cordis_template::TemplateCache>>) -> Option<HashSet<PathBuf>> {
     lock(&self.inner.template_caches).get(&(Arc::as_ptr(cache) as usize)).map(|e| e.known_paths.clone())
   }
-  async fn rescan_all_template_caches(&self) {
+  async fn rescan_all_template_caches(&self) -> Vec<ReloadError> {
     let roots: Vec<PathBuf> = lock(&self.inner.watches).iter().map(|(w, cached, _)| Self::watcher_roots(w, cached.as_deref()).1).collect();
     let caches = self.snapshot_template_caches();
-    let false = caches.is_empty() else { return };
-    let updated = tokio::task::spawn_blocking(move || {
-      caches
+    let false = caches.is_empty() else { return Vec::new() };
+    let (updated, errors) = tokio::task::spawn_blocking(move || {
+      let mut all_errors = Vec::new();
+      let updated = caches
         .into_iter()
         .map(|(ckey, cache, service, root_dir, _, prev_known)| {
           let scan_roots = Self::template_scan_roots(root_dir.as_ref(), &roots);
-          let (max_art, max_source_bytes, mut disk_files, mut disk_set) =
-            (cordis_core::lock::read(&cache).max_artifacts(), Self::template_max_source_bytes(service.as_ref()), Vec::new(), HashSet::new());
+          let (max_art, max_source_bytes, mut disk_files, mut disk_set, mut known_ok) =
+            (cordis_core::lock::read(&cache).max_artifacts(), Self::template_max_source_bytes(service.as_ref()), Vec::new(), HashSet::new(), HashSet::new());
           for root in &scan_roots {
-            for (rel, src) in crate::runtime::read_templates_under_dir(root, max_art, max_source_bytes) {
-              disk_set.insert(rel.clone()).then(|| disk_files.push((rel, src)));
+            let (loaded, read_errs) = crate::runtime::read_templates_under_dir(root, max_art, max_source_bytes);
+            for (rel, full_path, err) in read_errs {
+              if err.kind() != std::io::ErrorKind::NotFound {
+                all_errors.push(ReloadError {
+                  phase: ReloadErrorPhase::Compile,
+                  plugin_name: rel.to_string_lossy().into_owned(),
+                  path: full_path.to_string_lossy().into_owned(),
+                  message: format!("failed to read template: {err}"),
+                  fiber_ids: Vec::new(),
+                });
+              }
+            }
+            for (rel, full_path, src) in loaded {
+              disk_set.insert(rel.clone()).then(|| disk_files.push((rel, full_path, src)));
             }
           }
           {
             let mut w = cordis_core::lock::write(&cache);
             prev_known.iter().filter(|old| !disk_set.contains(*old)).for_each(|old| _ = w.remove_path(old));
           }
-          disk_files.iter().for_each(|(rel, src)| _ = Self::reload_template_entry(&cache, service.as_ref(), rel, src));
-          (ckey, disk_set)
+          for (rel, full_path, src) in disk_files {
+            match Self::reload_template_entry(&cache, service.as_ref(), &rel, &src) {
+              Ok(()) => _ = known_ok.insert(rel),
+              Err(err) => all_errors.push(ReloadError {
+                phase: ReloadErrorPhase::Compile,
+                plugin_name: rel.to_string_lossy().into_owned(),
+                path: full_path.to_string_lossy().into_owned(),
+                message: err.to_string(),
+                fiber_ids: Vec::new(),
+              }),
+            }
+          }
+          (ckey, known_ok)
         })
-        .collect()
+        .collect();
+      (updated, all_errors)
     })
     .await
     .unwrap_or_default();
     self.apply_updated_template_known(updated);
+    errors
   }
 }
 #[derive(Clone)]

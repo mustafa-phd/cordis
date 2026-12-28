@@ -117,10 +117,11 @@ fn run_cargo_metadata(manifest_path: &Path) -> std::result::Result<CargoMetadata
   ensure(status.success(), || format!("cargo metadata failed: {}", String::from_utf8_lossy(&err_bytes).trim()))?;
   parse_cargo_metadata_json(&out_bytes)
 }
-pub(crate) fn try_source_watch_filter(tc: PluginToolchain, extra_ext: Vec<String>, extra_ignore: HashSet<String>, watch_ignore: &[String]) -> BuildResult<WatchFilter> {
-  let m = (!watch_ignore.is_empty()).then(|| GlobMatcher::try_new(watch_ignore).map_err(|e| bctx("invalid watch_ignore glob", e))).transpose()?;
+pub(crate) fn try_source_watch_filter(tc: PluginToolchain, watch: &[String], extra_ext: Vec<String>, extra_ignore: HashSet<String>, watch_ignore: &[String]) -> BuildResult<WatchFilter> {
+  let wm = (!watch.is_empty()).then(|| GlobMatcher::try_new(watch).map_err(|e| bctx("invalid watch glob", e))).transpose()?;
+  let im = (!watch_ignore.is_empty()).then(|| GlobMatcher::try_new(watch_ignore).map_err(|e| bctx("invalid watch_ignore glob", e))).transpose()?;
   Ok(WatchFilter::Predicate(Arc::new(move |rel: &str, is_dir: bool| {
-    if is_dir { allowed_watch_rel(rel, &extra_ignore, m.as_ref()).is_some() } else { matches_source_watch_path_with_filters(rel, tc, &extra_ext, &extra_ignore, m.as_ref()) }
+    if is_dir { allowed_watch_rel(rel, &extra_ignore, im.as_ref()).is_some() } else { matches_source_watch_path_with_globs(rel, tc, wm.as_ref(), &extra_ext, &extra_ignore, im.as_ref()) }
   })))
 }
 pub(crate) fn prepare_builds(
@@ -212,6 +213,7 @@ pub struct ResolvedPluginBuild {
   pub toolchain: PluginToolchain,
   pub world: String,
   pub sign_key_path: Option<PathBuf>,
+  pub watch: Vec<String>,
   pub watch_ignore: Vec<String>,
   pub ignore_dirs: Vec<String>,
   pub watch_extensions: Vec<String>,
@@ -292,13 +294,20 @@ pub(crate) fn print_build_summary_with_output(sum: &BuildSummary, output: CliOut
   out.into_iter().for_each(|l| println!("{l}"));
   err.into_iter().for_each(|l| eprintln!("{l}"));
 }
-pub fn matches_source_watch_path_with_filters(rel_path: &str, _tc: PluginToolchain, extra_ext: &[String], extra_ignore: &HashSet<String>, ignore_matcher: Option<&GlobMatcher>) -> bool {
+pub fn matches_source_watch_path_with_globs(
+  rel_path: &str, _tc: PluginToolchain, watch_matcher: Option<&GlobMatcher>, extra_ext: &[String], extra_ignore: &HashSet<String>, ignore_matcher: Option<&GlobMatcher>,
+) -> bool {
   let Some(t) = allowed_watch_rel(rel_path, extra_ignore, ignore_matcher) else { return false };
   let p = Path::new(&t);
+  let has_extra_ext = || p.extension().and_then(|e| e.to_str()).is_some_and(|ext| extra_ext.iter().any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(ext)));
+  if let Some(wm) = watch_matcher {
+    return wm.is_match(&t) || has_extra_ext();
+  }
   let false = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| matches!(n, "Cargo.toml" | "Cargo.lock")) else { return true };
-  p.extension()
-    .and_then(|e| e.to_str())
-    .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "rs" | "toml" | "wit") || extra_ext.iter().any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(ext)))
+  p.extension().and_then(|e| e.to_str()).is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "rs" | "toml" | "wit")) || has_extra_ext()
+}
+pub fn matches_source_watch_path_with_filters(rel_path: &str, tc: PluginToolchain, extra_ext: &[String], extra_ignore: &HashSet<String>, ignore_matcher: Option<&GlobMatcher>) -> bool {
+  matches_source_watch_path_with_globs(rel_path, tc, None, extra_ext, extra_ignore, ignore_matcher)
 }
 fn map_confine(e: ConfineError, lbl: &str, scope: &str, pol: &impl Fn(String) -> BuildError) -> BuildError {
   match e {
@@ -351,7 +360,8 @@ pub fn resolve_plugin_builds(base: &Path, cfgs: &[PluginBuildConfig], opts: &Bui
         c.sign_key.as_deref().map(join).or_else(|| opts.sign_key.as_deref().map(resolve_cli_sign_key_path)),
         c.artifact.as_deref().map(join),
       );
-      let (id, watch_ignore, ignore_dirs, watch_extensions) = (explicit_id.clone().unwrap_or_else(|| format!("plugin-{i}")), c.watch_ignore.clone(), c.ignore_dirs.clone(), c.watch_extensions.clone());
+      let (id, watch, watch_ignore, ignore_dirs, watch_extensions) =
+        (explicit_id.clone().unwrap_or_else(|| format!("plugin-{i}")), c.watch.clone(), c.watch_ignore.clone(), c.ignore_dirs.clone(), c.watch_extensions.clone());
       Ok(ResolvedPluginBuild {
         id,
         explicit_id,
@@ -359,6 +369,7 @@ pub fn resolve_plugin_builds(base: &Path, cfgs: &[PluginBuildConfig], opts: &Bui
         toolchain: tc,
         world,
         sign_key_path,
+        watch,
         watch_ignore,
         ignore_dirs,
         watch_extensions,

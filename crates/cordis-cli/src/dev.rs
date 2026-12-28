@@ -576,6 +576,7 @@ fn collect_dirty_specs(specs: &[ResolvedPluginBuild], items: &[DevWatchEvent], o
 }
 fn plugin_build_eq(a: &ResolvedPluginBuild, b: &ResolvedPluginBuild) -> bool {
   a.world == b.world
+    && a.watch == b.watch
     && (&a.id, &a.source_dir, a.toolchain, &a.sign_key_path, &a.watch_ignore, &a.ignore_dirs, &a.watch_extensions, &a.output_path, &a.artifact_path, &a.command_steps, &a.target, a.release)
       == (&b.id, &b.source_dir, b.toolchain, &b.sign_key_path, &b.watch_ignore, &b.ignore_dirs, &b.watch_extensions, &b.output_path, &b.artifact_path, &b.command_steps, &b.target, b.release)
 }
@@ -666,7 +667,7 @@ async fn spawn_plugin_watchers(
   let mut ws = EnvWatchGuard::new();
   for (sp, canon) in specs.iter().zip(canonicals) {
     let Some(canon) = canon else { continue };
-    let filter = crate::builder::try_source_watch_filter(sp.toolchain, sp.watch_extensions.clone(), sp.ignore_dirs.iter().cloned().collect(), &sp.watch_ignore)?;
+    let filter = crate::builder::try_source_watch_filter(sp.toolchain, &sp.watch, sp.watch_extensions.clone(), sp.ignore_dirs.iter().cloned().collect(), &sp.watch_ignore)?;
     push_dir_watcher(&mut ws, fs, &canon, fs_debounce_ms, filter, (tx, overflow), DevWatchEvent::Plugin(sp.id.clone())).await;
   }
   Ok(ws)

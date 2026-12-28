@@ -659,3 +659,39 @@ fn verify_wasm_enforces_expected_blake3_and_explicit_manifest_binding() {
   sign_w(&wasm_good, &sk, None, None, Some(&good_hash_manifest)).unwrap();
   assert_eq!(verify_w(&wasm_good, None, &ts, None, Some(&good_hash_manifest)).unwrap().plugin_name.as_deref(), Some("good-plug"));
 }
+
+#[test]
+fn verify_wasm_preserves_bundle_error_context() {
+  let dir = TestProject::new("verify-wasm-bundle-err-ctx");
+  let kg = gen_key(&dir, "bundle-ctx-signer", KeygenRole::WasmPlugin, None, true).unwrap();
+  let (sk, ts) = (kg.secret_key_path, kg.trust_store_path.unwrap());
+
+  // 1. Missing .wasm file must report "read wasm bundle:" instead of "read sig:".
+  let missing_wasm = dir.join("missing.wasm");
+  let missing_err = verify_w(&missing_wasm, None, &ts, None, None).unwrap_err();
+  assert!(missing_err.starts_with("read wasm bundle:"), "expected read wasm bundle prefix, got: {missing_err}");
+  assert!(!missing_err.starts_with("read sig:"), "missing wasm must not report read sig: {missing_err}");
+
+  // 2. Rejected symlinked .wasm module must report "read wasm bundle:" without mentioning signatures.
+  #[cfg(unix)]
+  {
+    let target = dir.write_file("real.wasm", VALID_COMPONENT_WASM);
+    let link = dir.join("link.wasm");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let sym_err = verify_w(&link, None, &ts, None, None).unwrap_err();
+    assert!(sym_err.starts_with("read wasm bundle:"), "expected read wasm bundle prefix for symlink, got: {sym_err}");
+    assert!(!sym_err.starts_with("read sig:"), "symlink wasm must not report read sig: {sym_err}");
+  }
+
+  // 3. Unreadable/oversized sidecar manifest must report "read wasm bundle:" (or verify failed) rather than "read sig:".
+  let bad_manifest_wasm = dir.write_file("bad_sc.wasm", VALID_COMPONENT_WASM);
+  sign_w(&bad_manifest_wasm, &sk, None, Some("bad_sc"), None).unwrap();
+  dir.write_file("bad_sc.wasm.postcard", vec![0u8; cordis_cli::MAX_MANIFEST_FILE_BYTES + 16]);
+  let sc_err = verify_w(&bad_manifest_wasm, None, &ts, None, None).unwrap_err();
+  assert!(sc_err.starts_with("read wasm bundle:"), "expected read wasm bundle prefix for oversized sidecar, got: {sc_err}");
+
+  // 4. Valid .wasm without detached .wasm.sig must still report "read sig:".
+  let unsigned_wasm = dir.write_file("unsigned.wasm", VALID_COMPONENT_WASM);
+  let sig_err = verify_w(&unsigned_wasm, None, &ts, None, None).unwrap_err();
+  assert!(sig_err.starts_with("read sig:"), "expected read sig prefix for missing signature, got: {sig_err}");
+}

@@ -1574,3 +1574,54 @@ fn dev_open_and_clear_screen_flags_parse_validate_and_document_cleanly() {
     }
   }
 }
+
+#[test]
+fn cli_verbose_diagnostics_across_non_runtime_commands_and_quiet_precedence() {
+  let dir = TestProject::new("cli-verbose-non-runtime");
+  let bin = env!("CARGO_BIN_EXE_cordis");
+  let run_bin = |args: &[&str]| std::process::Command::new(bin).args(args).output().expect("spawn cordis");
+
+  // 1. completions, wit, schema: stdout must be byte-for-byte identical and stderr must carry [cordis <cmd>].
+  for (cmd, args) in [("completions", vec!["completions", "bash"]), ("wit", vec!["wit", "--world", "plugin"]), ("schema", vec!["schema"])] {
+    let normal = run_bin(&args);
+    assert!(normal.status.success(), "{cmd} failed: {}", String::from_utf8_lossy(&normal.stderr));
+    let mut v_args = vec!["--verbose"];
+    v_args.extend_from_slice(&args);
+    let verbose = run_bin(&v_args);
+    assert!(verbose.status.success());
+    assert_eq!(normal.stdout, verbose.stdout, "{cmd}: stdout changed with --verbose");
+    let v_err = String::from_utf8_lossy(&verbose.stderr);
+    assert!(v_err.contains(&format!("[cordis {cmd}]")), "{cmd}: missing verbose diagnostic on stderr: {v_err:?}");
+
+    let mut qv_args = vec!["--quiet", "--verbose"];
+    qv_args.extend_from_slice(&args);
+    let qv = run_bin(&qv_args);
+    assert!(!String::from_utf8_lossy(&qv.stderr).contains(&format!("[cordis {cmd}]")), "{cmd}: --quiet must suppress --verbose");
+  }
+
+  // 2. keygen + verify-wasm: verbose diagnostics appear on stderr without leaking secret key material.
+  let sk = dir.join("test.sk");
+  let pk = dir.join("test.pk");
+  let ts = dir.join("test.trust.postcard");
+  let kg_out = run_bin(&["--verbose", "keygen", "--role", "wasm-plugin", "--out-secret", sk.to_str().unwrap(), "--out-public", pk.to_str().unwrap(), "--out-trust-store", ts.to_str().unwrap()]);
+  assert!(kg_out.status.success(), "keygen failed: {}", String::from_utf8_lossy(&kg_out.stderr));
+  let kg_err = String::from_utf8_lossy(&kg_out.stderr);
+  assert!(kg_err.contains("[cordis keygen]"), "missing keygen verbose stderr: {kg_err:?}");
+
+  let missing_wasm = dir.join("nope.wasm");
+  let vw_out = run_bin(&["--verbose", "verify-wasm", missing_wasm.to_str().unwrap(), "--trust-key", ts.to_str().unwrap()]);
+  assert!(!vw_out.status.success());
+  let vw_err = String::from_utf8_lossy(&vw_out.stderr);
+  assert!(vw_err.contains("[cordis verify-wasm]"), "missing verify-wasm verbose stderr: {vw_err:?}");
+
+  // 3. build (without --run) with empty config emits verbose diagnostics on stderr and preserves stdout.
+  #[cfg(feature = "builder")]
+  {
+    let cfg = dir.write_file("cordis.yml", "[]\n");
+    let b_norm = run_bin(&["--color", "never", "build", "--no-env", cfg.to_str().unwrap()]);
+    let b_verb = run_bin(&["--color", "never", "--verbose", "build", "--no-env", cfg.to_str().unwrap()]);
+    assert!(b_norm.status.success() && b_verb.status.success());
+    assert_eq!(b_norm.stdout, b_verb.stdout, "build stdout changed with --verbose");
+    assert!(String::from_utf8_lossy(&b_verb.stderr).contains("[cordis build]"));
+  }
+}

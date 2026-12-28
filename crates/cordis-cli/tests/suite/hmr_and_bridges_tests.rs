@@ -585,7 +585,7 @@ crate::common::mt_test!(wasm_hmr_continuous_writes_reload_within_max_wait, async
   let writer_done = Arc::new(AtomicBool::new(false));
   let (writer_done_c, wasm_path_c, wasm_a, wasm_b) = (Arc::clone(&writer_done), wasm_path.clone(), v_bytes("va", 1, b"ea"), v_bytes("vb", 2, b"eb"));
   let writer = tokio::spawn(async move {
-    for build in 1..=60u32 {
+    for build in 1..=100u32 {
       if *stop_rx.borrow() {
         break;
       }
@@ -1806,7 +1806,7 @@ async fn template_startup_rejects_symlinked_dir_and_intermediate_dir_escapes() {
   for escape_dir in ["ext_link", "ext_link/sub"] {
     dir.write_file("cordis.yml", format!("- id: tpl\n  name: \"@cordisjs/template\"\n  config:\n    dir: \"{escape_dir}\"\n"));
     let err = crate::common::try_boot_runtime_with_env(&dir.worker_config_no_env(), None).await.err().unwrap().to_string();
-    assert!(err.contains("Escapes"), "expected symlink escape error for `{escape_dir}`, got: {err}");
+    assert!(err.contains("escapes base directory") && !err.contains("Escapes"), "expected symlink escape error for `{escape_dir}`, got: {err}");
   }
   dir.write_file("cordis.yml", "- id: tpl\n  name: \"@cordisjs/template\"\n  config:\n    dir: \"pages\"\n");
   let rt = crate::common::try_boot_runtime_with_env(&dir.worker_config_no_env(), None).await.unwrap();
@@ -2366,4 +2366,112 @@ async fn attach_child_template_watchers_evicts_disposed_fibers_and_preserves_sha
 
   watcher.dispose();
   hmr.dispose();
+}
+
+#[cfg(all(feature = "hmr", feature = "template"))]
+#[tokio::test]
+async fn template_preload_logs_syntax_and_size_limit_errors_while_loading_valid_siblings() {
+  struct VecExporter(Arc<std::sync::Mutex<Vec<String>>>);
+  impl cordis_logger::Exporter for VecExporter {
+    fn export(&self, msg: &cordis_logger::Message) -> Result<(), String> {
+      self.0.lock().unwrap().push(msg.args.iter().map(ToString::to_string).collect::<Vec<_>>().join(" "));
+      Ok(())
+    }
+  }
+  let dir = TestProject::new("tpl-preload-errors");
+  dir.write_file("views/good.cordis", "<p>hello</p>");
+  dir.write_file("views/broken.cordis", "{% if unclosed %}");
+  dir.write_file("views/huge.cordis", format!("<p>{}</p>", "x".repeat(512)));
+  let cfg_path = dir.write_file("cordis.yml", "- id: tpl\n  name: \"@cordisjs/template\"\n  config:\n    dir: views\n    max_source_bytes: 128\n");
+  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), base_url: Some(dir.path().to_string_lossy().into()), env: crate::common::no_env_opts(), ..Default::default() };
+  let log_svc = cordis_cli::build_logger(&cfg).unwrap();
+  let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+  log_svc.register_exporter(Arc::new(VecExporter(Arc::clone(&captured))));
+  let rt = cordis_cli::NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() }).await.unwrap();
+  let svc = rt.ctx().get_service::<cordis_template::TemplateService>().expect("template service");
+  assert_eq!(tpl_html(&svc, "good.cordis"), "<p>hello</p>");
+  assert!(svc.get_by_path("broken.cordis").is_none());
+  assert!(svc.get_by_path("huge.cordis").is_none());
+  let logs = captured.lock().unwrap().join("\n");
+  assert!(logs.contains("broken.cordis"), "expected syntax error log for broken.cordis, got:\n{logs}");
+  assert!(logs.contains("huge.cordis"), "expected size-limit error log for huge.cordis, got:\n{logs}");
+  rt.shutdown().await;
+}
+
+#[cfg(all(feature = "hmr", feature = "template"))]
+#[tokio::test]
+async fn template_hmr_dir_recovery_and_overflow_rescan_emit_failed_events() {
+  let dir = TestProject::new("tpl-hmr-recovery-rescan-errors");
+  let tpl_root = dir.create_dir("views");
+  dir.write_file("views/good.cordis", "<p>good</p>");
+  dir.write_file("views/bad.cordis", "{% if unclosed %}");
+  dir.write_file("views/huge.cordis", format!("<p>{}</p>", "z".repeat(512)));
+  let svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig { max_source_bytes: 128, ..Default::default() }));
+  let reg = cordis_cli::TemplateServiceRegistry::new();
+  let _id = reg.register_with_root(Arc::clone(&svc), Some(tpl_root.clone()));
+  let ctx = Context::new();
+  let hmr = WasmHmr::new(ctx, test_loader(), HmrConfig { debounce: Duration::from_millis(20), ..Default::default() });
+  hmr.bind_template_registry(&reg);
+  let mut rx = hmr.subscribe();
+
+  // 1. Directory recovery (CreateDir) must recover good.cordis and return Compile errors for bad.cordis & huge.cordis.
+  let (touched, errs) = hmr.reload_template_paths_with_errors_for_test(&[(tpl_root.clone(), cordis_fs::WatchEventKind::CreateDir)]).await;
+  assert!(touched);
+  assert_eq!(tpl_html(&svc, "good.cordis"), "<p>good</p>");
+  assert!(errs.iter().any(|e| e.phase == ReloadErrorPhase::Compile && e.path.contains("bad.cordis")), "missing bad.cordis error: {errs:?}");
+  assert!(errs.iter().any(|e| e.phase == ReloadErrorPhase::Compile && e.path.contains("huge.cordis")), "missing huge.cordis error: {errs:?}");
+  let known = hmr.tracked_template_known_paths(&svc.cache()).unwrap();
+  assert!(known.contains(&std::path::PathBuf::from("good.cordis")) && !known.contains(&std::path::PathBuf::from("bad.cordis")) && !known.contains(&std::path::PathBuf::from("huge.cordis")));
+
+  // 2. Overflow rescan must emit ReloadEvent::Failed for both invalid and oversized templates while keeping good.cordis active.
+  let rescan_errs = hmr.rescan_all_template_caches_for_test().await;
+  assert!(rescan_errs.len() >= 2, "expected >=2 rescan errors, got: {rescan_errs:?}");
+  let mut failed_paths = Vec::new();
+  while let Ok(env) = rx.try_recv() {
+    if let ReloadEvent::Failed { path, error } = env.event {
+      assert_eq!(error.phase, ReloadErrorPhase::Compile);
+      failed_paths.push(path);
+    }
+  }
+  assert!(failed_paths.iter().any(|p| p.contains("bad.cordis")), "missing Failed event for bad.cordis: {failed_paths:?}");
+  assert!(failed_paths.iter().any(|p| p.contains("huge.cordis")), "missing Failed event for huge.cordis: {failed_paths:?}");
+  assert_eq!(tpl_html(&svc, "good.cordis"), "<p>good</p>");
+  hmr.dispose();
+}
+
+#[cfg(all(feature = "hmr", feature = "template", unix))]
+#[tokio::test]
+async fn template_hmr_overlapping_roots_isolate_source_cache_across_order() {
+  use std::os::unix::fs::symlink;
+  let dir = TestProject::new("tpl-hmr-overlapping-roots");
+  let parent_root = dir.create_dir("parent");
+  let real_child = dir.create_dir("parent/real_child");
+  let page_real = dir.write_file("parent/real_child/page.cordis", "<p>v1</p>");
+  let sym_child = parent_root.join("linked");
+  symlink(&real_child, &sym_child).unwrap();
+  let event_path = sym_child.join("page.cordis");
+
+  // Run multiple iterations to exercise both HashMap iteration orders between parent_svc and child_svc.
+  for iter in 0..8 {
+    let parent_svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig { max_source_bytes: 1024, ..Default::default() }));
+    let child_svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig { max_source_bytes: 1024, ..Default::default() }));
+    let reg = cordis_cli::TemplateServiceRegistry::new();
+    if iter % 2 == 0 {
+      let _ = reg.register_with_root(Arc::clone(&parent_svc), Some(parent_root.clone()));
+      let _ = reg.register_with_root(Arc::clone(&child_svc), Some(real_child.clone()));
+    } else {
+      let _ = reg.register_with_root(Arc::clone(&child_svc), Some(real_child.clone()));
+      let _ = reg.register_with_root(Arc::clone(&parent_svc), Some(parent_root.clone()));
+    }
+    let hmr = WasmHmr::new(Context::new(), test_loader(), HmrConfig::default());
+    hmr.bind_template_registry(&reg);
+    wr(&page_real, format!("<p>iter-{iter}</p>"));
+    let (touched, errs) = hmr.reload_template_paths_with_errors_for_test(&[(event_path.clone(), cordis_fs::WatchEventKind::Modify)]).await;
+    assert!(touched);
+    assert_eq!(tpl_html(&child_svc, "page.cordis"), format!("<p>iter-{iter}</p>"), "child cache must reload cleanly on iter {iter}");
+    assert!(parent_svc.get_by_path("linked/page.cordis").is_none(), "parent cache must reject symlinked template on iter {iter}");
+    assert!(parent_svc.get_by_path("real_child/page.cordis").is_none(), "parent cache must not populate real_child via symlink on iter {iter}");
+    assert_eq!(errs.len(), 1, "only parent cache should error on symlink confinement (iter {iter}): {errs:?}");
+    hmr.dispose();
+  }
 }

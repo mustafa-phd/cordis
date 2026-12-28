@@ -198,7 +198,7 @@ impl DoctorReport {
   pub fn has_failures(&self) -> bool {
     self.checks.iter().any(|c| c.status == CheckStatus::Fail)
   }
-  fn counts(&self) -> (usize, usize, usize) {
+  pub fn counts(&self) -> (usize, usize, usize) {
     self.checks.iter().fold((0, 0, 0), |(p, w, f), c| (p + usize::from(c.status == CheckStatus::Pass), w + usize::from(c.status == CheckStatus::Warn), f + usize::from(c.status == CheckStatus::Fail)))
   }
 }
@@ -374,7 +374,7 @@ pub fn run_config(o: &ConfigOptions, penv: Option<&BTreeMap<String, String>>) ->
     target_env_opts.mode = Some(target_mode.clone());
     let target_env = load_cli_env_for_config(&o.path, &target_env_opts, Some(env)).map_err(|e| format!("failed to load .env files for mode `{target_mode}`: {e}"))?;
     let target = resolve_config_sync(Path::new(&o.path), &target_env, target_env_opts.env_prefix.as_deref(), &o.config_overrides)?;
-    let diff_val = diff_resolved_configs(&active, &target, o.key.as_deref(), o.reveal, o.origins);
+    let diff_val = diff_resolved_configs(&active, &target, o.key.as_deref(), o.reveal, o.origins)?;
     return encode_config_output(&diff_val, o.format);
   }
   let red = redact_config_value(&active.value, o.reveal);
@@ -739,9 +739,12 @@ fn build_env_doctor_check(result: Result<&CliEnvResult, &EnvError>) -> DoctorChe
   };
   dcheck("env", st, msg)
 }
-fn diff_resolved_configs(active: &ResolvedConfig, target: &ResolvedConfig, key: Option<&str>, reveal: bool, show_origins: bool) -> ConfigValue {
+fn diff_resolved_configs(active: &ResolvedConfig, target: &ResolvedConfig, key: Option<&str>, reveal: bool, show_origins: bool) -> Result<ConfigValue, String> {
   let (red_a, red_b) = (redact_config_value(&active.value, reveal), redact_config_value(&target.value, reveal));
-  let (leaves_a, leaves_b) = (collect_leaves_for_key(&red_a, key).unwrap_or_default(), collect_leaves_for_key(&red_b, key).unwrap_or_default());
+  let (leaves_a, leaves_b) = match (key, collect_leaves_for_key(&red_a, key), collect_leaves_for_key(&red_b, key)) {
+    (Some(k), None, None) => return Err(format!("config key `{k}` not found")),
+    (_, a, b) => (a.unwrap_or_default(), b.unwrap_or_default()),
+  };
   let (map_a, map_b): (FxHashMap<&str, &DiffLeaf<'_>>, FxHashMap<&str, &DiffLeaf<'_>>) = (leaves_a.iter().map(|l| (l.0.as_str(), l)).collect(), leaves_b.iter().map(|l| (l.0.as_str(), l)).collect());
   let file_orig = |res: &ResolvedConfig, l: &DiffLeaf<'_>| ConfigValue::String(res.file_origins.get(&l.1).map_or("base", String::as_str).into());
   let add_env = |f: &mut cordis_spec::value::ConfigObject, k: &str, res: &ResolvedConfig, l: &DiffLeaf<'_>| {
@@ -770,13 +773,13 @@ fn diff_resolved_configs(active: &ResolvedConfig, target: &ResolvedConfig, key: 
     }
   }
   leaves_a.iter().filter(|la| !map_b.contains_key(la.0.as_str())).for_each(|la| removed.insert(la.0.clone(), format_side(active, la)));
-  ConfigValue::object(vec![
+  Ok(ConfigValue::object(vec![
     ("from_mode".into(), active.mode.clone().into()),
     ("to_mode".into(), target.mode.clone().into()),
     ("added".into(), added.into()),
     ("removed".into(), removed.into()),
     ("changed".into(), changed.into()),
-  ])
+  ]))
 }
 fn encode_config_output(val: &ConfigValue, fmt: ConfigFormat) -> Result<ConfigOutput, String> {
   match fmt {

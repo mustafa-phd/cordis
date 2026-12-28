@@ -1451,3 +1451,109 @@ fn cargo_metadata_json_parsing_edge_cases_and_security_policies() {
   p_cargo_legacy.write_file(".cargo/config", "[build]\n");
   assert_err_contains(validate_rust_plugin_source(p_cargo_legacy.path(), "sec-meta-cargo-legacy"), "forbidden Cargo config `.cargo/config`");
 }
+
+#[test]
+fn plugin_build_watch_patterns_resolve_validate_and_match_globs() {
+  let dir = TestProject::new("plugin-watch-globs");
+  dir.create_dir("go-plug/cmd");
+  let cfg_ok = PluginBuildConfig {
+    id: Some("go-plug".into()),
+    source: "go-plug".into(),
+    toolchain: None,
+    world: None,
+    sign_key: None,
+    watch: vec!["**/*.go".into(), "go.mod".into()],
+    watch_ignore: vec!["vendor/**".into()],
+    ignore_dirs: vec!["generated".into()],
+    watch_extensions: vec!["sql".into()],
+    build: vec!["sh".into(), "-c".into(), "true".into()],
+    output: "go-plug.wasm".into(),
+    artifact: None,
+  };
+  let resolved = resolve_plugin_builds(dir.path(), std::slice::from_ref(&cfg_ok), &BuildRunOptions::default()).expect("resolve with watch");
+  assert_eq!(resolved[0].watch, vec!["**/*.go", "go.mod"]);
+
+  // Blank / whitespace-only watch patterns must be rejected with PluginPolicyError.
+  let mut bad_cfg = cfg_ok.clone();
+  bad_cfg.watch = vec!["**/*.go".into(), "   ".into()];
+  let err = bad_cfg.validate().expect_err("blank watch pattern must fail");
+  assert!(err.reason.contains("watch"), "unexpected validation error: {err}");
+
+  // diff_plugin_specs must detect watch changes.
+  let mut changed_cfg = cfg_ok;
+  changed_cfg.watch = vec!["**/*.go".into(), "go.mod".into(), "wit/**/*.wit".into()];
+  let resolved2 = resolve_plugin_builds(dir.path(), &[changed_cfg], &BuildRunOptions::default()).unwrap();
+  let (changed_any, changed_specs) = cordis_cli::diff_plugin_specs(&resolved, &resolved2);
+  assert!(changed_any && changed_specs.len() == 1 && changed_specs[0].id == "go-plug");
+
+  // Glob matching with watch patterns, brace expansion, watch_extensions, and ignore precedence.
+  let wm = cordis_fs::GlobMatcher::try_new(["**/*.go", "go.mod", "**/*.{ts,tsx}"]).unwrap();
+  let im = cordis_fs::GlobMatcher::try_new(["vendor/**", "**/*.gen.go"]).unwrap();
+  let ignore_dirs: std::collections::HashSet<String> = ["generated".to_owned()].into_iter().collect();
+  let extra_ext = vec!["sql".to_owned()];
+  assert!(cordis_cli::matches_source_watch_path_with_globs("cmd/main.go", PluginToolchain::Auto, Some(&wm), &extra_ext, &ignore_dirs, Some(&im)));
+  assert!(cordis_cli::matches_source_watch_path_with_globs("go.mod", PluginToolchain::Auto, Some(&wm), &extra_ext, &ignore_dirs, Some(&im)));
+  assert!(cordis_cli::matches_source_watch_path_with_globs("web/App.tsx", PluginToolchain::Auto, Some(&wm), &extra_ext, &ignore_dirs, Some(&im)));
+  assert!(cordis_cli::matches_source_watch_path_with_globs("db/schema.sql", PluginToolchain::Auto, Some(&wm), &extra_ext, &ignore_dirs, Some(&im)));
+  assert!(!cordis_cli::matches_source_watch_path_with_globs("README.md", PluginToolchain::Auto, Some(&wm), &extra_ext, &ignore_dirs, Some(&im)));
+  assert!(!cordis_cli::matches_source_watch_path_with_globs("vendor/pkg.go", PluginToolchain::Auto, Some(&wm), &extra_ext, &ignore_dirs, Some(&im)));
+  assert!(!cordis_cli::matches_source_watch_path_with_globs("generated/out.go", PluginToolchain::Auto, Some(&wm), &extra_ext, &ignore_dirs, Some(&im)));
+  assert!(!cordis_cli::matches_source_watch_path_with_globs("api/types.gen.go", PluginToolchain::Auto, Some(&wm), &extra_ext, &ignore_dirs, Some(&im)));
+}
+
+#[cfg(unix)]
+crate::common::mt_test!(run_build_watch_loop_rebuilds_non_rust_plugin_on_watched_glob_change, async {
+  let dir = TestProject::new("build-watch-non-rust-glob");
+  let src_dir = dir.create_dir("go-plug/cmd");
+  let stub_wasm = dir.write_file("stub.wasm", VALID_COMPONENT_WASM);
+  let out_wasm = dir.join("go-plug.wasm");
+  let count_file = dir.join("build.count");
+  let go_file = dir.write_file("go-plug/cmd/main.go", "package main\n");
+  let ignored_file = dir.write_file("go-plug/README.md", "docs\n");
+  let cfg_path = dir.write_file(
+    "cordis.yml",
+    format!(
+      "builds:\n  - id: go-plug\n    source: ./go-plug\n    output: ./go-plug.wasm\n    watch: [\"**/*.go\", \"go.mod\"]\n    build: [sh, -c, \"cp '{}' '{}' && printf x >> '{}'\"]\n",
+      stub_wasm.display(),
+      out_wasm.display(),
+      count_file.display()
+    ),
+  );
+  let _ = src_dir;
+
+  // Invalid watch glob must fail fast with an error.
+  let bad_cfg_path = dir.write_file(
+    "bad.yml",
+    format!("builds:\n  - id: bad-glob\n    source: ./go-plug\n    output: ./go-plug.wasm\n    watch: [\"[\"]\n    build: [sh, -c, \"cp '{}' '{}'\"]\n", stub_wasm.display(), out_wasm.display()),
+  );
+  let bad_opts = BuildOptions { path: bad_cfg_path.to_string_lossy().into(), watch: true, env: no_env_opts(), ..Default::default() };
+  let bad_err = run_build(&bad_opts, BuildExec { process_env: Some(&BTreeMap::new()), ..Default::default() }, std::future::pending::<()>()).await.unwrap_err().to_string();
+  assert!(bad_err.contains("invalid watch glob"), "expected invalid watch glob error, got: {bad_err}");
+
+  // Live watch loop rebuilds on watched .go change and skips unwatched README.md change.
+  let opts = BuildOptions { path: cfg_path.to_string_lossy().into(), watch: true, env: no_env_opts(), ..Default::default() };
+  let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
+  let handle = tokio::spawn(async move {
+    run_build(&opts, BuildExec { process_env: Some(&BTreeMap::new()), ..Default::default() }, async move {
+      let _ = shut_rx.await;
+    })
+    .await
+  });
+  let count = || std::fs::read(&count_file).map(|b| b.len()).unwrap_or(0);
+  assert!(poll_until(Duration::from_secs(6), 25, || count() >= 1, |_| {}).await, "initial build should run once");
+  wr(&ignored_file, "docs v2\n");
+  assert!(
+    poll_until(
+      Duration::from_secs(6),
+      120,
+      || count() >= 2,
+      |s| {
+        wr(&go_file, format!("package main // v{s}\n"));
+      }
+    )
+    .await,
+    "editing watched .go file must trigger rebuild"
+  );
+  let _ = shut_tx.send(());
+  assert_eq!(tokio::time::timeout(Duration::from_secs(5), handle).await.unwrap().unwrap().unwrap(), 0);
+});

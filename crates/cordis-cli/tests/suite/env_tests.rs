@@ -831,6 +831,7 @@ fn rust_spec(id: &str, src: std::path::PathBuf, out: std::path::PathBuf, steps: 
     toolchain: PluginToolchain::Rust,
     world: cordis_cli::DEFAULT_WIT_WORLD.into(),
     sign_key_path: None,
+    watch: vec![],
     watch_ignore: vec![],
     ignore_dirs: vec![],
     watch_extensions: vec![],

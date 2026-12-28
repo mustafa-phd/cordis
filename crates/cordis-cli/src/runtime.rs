@@ -341,17 +341,46 @@ pub(crate) fn collect_template_paths_in_dir(canon_root: &Path, anchor: &cordis_f
   out
 }
 #[cfg(feature = "template")]
-pub(crate) fn read_templates_under_dir(root: &Path, max_artifacts: usize, max_source_bytes: usize) -> Vec<(PathBuf, String)> {
-  let Ok(canon_root) = std::fs::canonicalize(root) else { return Vec::new() };
-  let Ok(anchor) = cordis_fs::open_dir_nofollow(&canon_root) else { return Vec::new() };
-  collect_template_paths_in_dir(&canon_root, &anchor, max_artifacts)
-    .into_iter()
-    .filter_map(|(rel, path)| cordis_fs::read_bounded_string_in_dir(&anchor, &rel, &path, max_source_bytes).ok().map(|src| (rel, src)))
-    .collect()
+pub(crate) type TemplateReadError = (PathBuf, PathBuf, std::io::Error);
+#[cfg(feature = "template")]
+pub(crate) fn read_templates_under_dir(root: &Path, max_artifacts: usize, max_source_bytes: usize) -> (Vec<(PathBuf, PathBuf, String)>, Vec<TemplateReadError>) {
+  let canon_root = match std::fs::canonicalize(root) {
+    Ok(c) => c,
+    Err(e) => return (Vec::new(), vec![(PathBuf::new(), root.to_path_buf(), e)]),
+  };
+  let anchor = match cordis_fs::open_dir_nofollow(&canon_root) {
+    Ok(a) => a,
+    Err(e) => return (Vec::new(), vec![(PathBuf::new(), canon_root, e)]),
+  };
+  let (mut loaded, mut errors) = (Vec::new(), Vec::new());
+  for (rel, path) in collect_template_paths_in_dir(&canon_root, &anchor, max_artifacts) {
+    match cordis_fs::read_bounded_string_in_dir(&anchor, &rel, &path, max_source_bytes) {
+      Ok(src) => loaded.push((rel, path, src)),
+      Err(e) => errors.push((rel, path, e)),
+    }
+  }
+  (loaded, errors)
 }
 #[cfg(feature = "template")]
-fn preload_templates_from_dir(svc: &cordis_template::TemplateService, root: &Path, max_source_bytes: usize, max_artifacts: usize) -> Vec<PathBuf> {
-  read_templates_under_dir(root, max_artifacts, max_source_bytes).into_iter().filter_map(|(rel, source)| svc.register_template(&rel, &source).ok().map(|_| rel)).collect()
+fn preload_templates_from_dir(svc: &cordis_template::TemplateService, root: &Path, max_source_bytes: usize, max_artifacts: usize) -> (Vec<PathBuf>, Vec<(PathBuf, String)>) {
+  let (loaded, read_errs) = read_templates_under_dir(root, max_artifacts, max_source_bytes);
+  let mut errors: Vec<(PathBuf, String)> = read_errs.into_iter().map(|(_, path, err)| (path, format!("failed to read template: {err}"))).collect();
+  let mut ok_paths = Vec::with_capacity(loaded.len());
+  for (rel, path, source) in loaded {
+    match svc.register_template(&rel, &source) {
+      Ok(_) => ok_paths.push(rel),
+      Err(err) => errors.push((path, err.to_string())),
+    }
+  }
+  (ok_paths, errors)
+}
+#[cfg(feature = "template")]
+fn format_confine_error(label: &str, base: &Path, err: ConfineError) -> String {
+  match err {
+    ConfineError::BaseIo(io) => format!("{label}: failed to resolve base directory `{}`: {io}", base.display()),
+    ConfineError::TargetIo(io) => format!("{label}: {io}"),
+    ConfineError::Escapes => format!("{label} escapes base directory `{}`", base.display()),
+  }
 }
 pub fn register_builtin_components_with_wasm_loader(map: &ComponentMap, deps: BuiltinComponentDeps) {
   register_builtin_components_internal(map, deps, None);
@@ -420,57 +449,64 @@ fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinCompone
   #[cfg(all(feature = "template", feature = "hmr"))]
   let hmr_tpl_reg = template_registry.clone();
   #[cfg(feature = "template")]
-  reg_async(map, "@cordisjs/template", move |ctx, decl| {
-    let (template_registry, tpl_base_dir) = (template_registry.clone(), base_dir.clone());
-    async move {
-      let (cfg, parsed_dir, parsed_routes) = parse_template_plugin_config(&decl).map_err(|e| ce("@cordisjs/template config", e))?;
-      let (max_src, max_art, svc) = (cfg.max_source_bytes, cfg.max_artifacts, Arc::new(cordis_template::TemplateService::with_config(cfg)));
-      let (preload_dir, preloaded_paths) = if tpl_base_dir.is_some() || parsed_dir.is_some() {
-        let svc_b = Arc::clone(&svc);
-        crate::blocking(
-          move || {
-            let dir = match (tpl_base_dir, parsed_dir) {
-              (Some(base), Some(sub)) => {
-                let cb = std::fs::canonicalize(&base).map_err(|e| ce("@cordisjs/template dir", format!("template base dir `{}`: {e}", base.display())))?;
-                canonicalize_under_canon_root(&cb, &base.join(&sub), true).map_err(|e| ce("@cordisjs/template dir", format!("template dir `{sub}`: {e:?}")))?
-              }
-              (Some(base), None) => std::fs::canonicalize(&base).unwrap_or(base),
-              (None, Some(sub)) => std::fs::canonicalize(&sub).unwrap_or_else(|_| PathBuf::from(sub)),
-              (None, None) => PathBuf::new(),
-            };
-            Ok((Some(dir.clone()), preload_templates_from_dir(&svc_b, &dir, max_src, max_art)))
-          },
-          |e| ce("@cordisjs/template dir task", e),
-        )
-        .await?
-      } else {
-        (None, Vec::new())
-      };
-      #[cfg(feature = "ssr")]
-      provide_ssr_bridge(&ctx)?;
-      svc.bind_context(&ctx);
-      ctx.provide(Arc::clone(&svc))?;
-      #[cfg(feature = "server")]
-      if !parsed_routes.is_empty() {
-        ctx.inject(["std:server"], move |sub_ctx| {
-          let props = |req: &cordis_server::Request| req.params().named.iter().map(|(k, v)| (k.clone(), cordis_template::TemplateValue::String(v.clone()))).collect();
-          parsed_routes
-            .iter()
-            .try_for_each(|(p, tpl, stream)| {
-              let mount = if *stream { cordis_template::mount_template_stream_route } else { cordis_template::mount_template_route };
-              mount(&sub_ctx, p.clone(), tpl.clone(), props).map(|_| ()).map_err(|e| ce("@cordisjs/template route", e))
-            })
-            .map(|()| EffectOutput::None)
-        })?;
+  {
+    let tpl_logger = logger.clone();
+    reg_async(map, "@cordisjs/template", move |ctx, decl| {
+      let (template_registry, tpl_base_dir, tpl_logger) = (template_registry.clone(), base_dir.clone(), tpl_logger.clone());
+      async move {
+        let (cfg, parsed_dir, parsed_routes) = parse_template_plugin_config(&decl).map_err(|e| ce("@cordisjs/template config", e))?;
+        let (max_src, max_art, svc) = (cfg.max_source_bytes, cfg.max_artifacts, Arc::new(cordis_template::TemplateService::with_config(cfg)));
+        let (preload_dir, preloaded_paths, preload_errors) = if tpl_base_dir.is_some() || parsed_dir.is_some() {
+          let svc_b = Arc::clone(&svc);
+          crate::blocking(
+            move || {
+              let dir = match (tpl_base_dir, parsed_dir) {
+                (Some(base), Some(sub)) => {
+                  let cb = std::fs::canonicalize(&base).map_err(|e| ce("@cordisjs/template dir", format!("template base dir `{}`: {e}", base.display())))?;
+                  canonicalize_under_canon_root(&cb, &base.join(&sub), true).map_err(|e| ce("@cordisjs/template dir", format_confine_error(&format!("template dir `{sub}`"), &base, e)))?
+                }
+                (Some(base), None) => std::fs::canonicalize(&base).unwrap_or(base),
+                (None, Some(sub)) => std::fs::canonicalize(&sub).unwrap_or_else(|_| PathBuf::from(sub)),
+                (None, None) => PathBuf::new(),
+              };
+              let (paths, errs) = preload_templates_from_dir(&svc_b, &dir, max_src, max_art);
+              Ok((Some(dir), paths, errs))
+            },
+            |e| ce("@cordisjs/template dir task", e),
+          )
+          .await?
+        } else {
+          (None, Vec::new(), Vec::new())
+        };
+        for (path, err) in preload_errors {
+          tpl_logger.error(vec![format!("failed to preload template `{}`: {err}", path.display()).into()]);
+        }
+        #[cfg(feature = "ssr")]
+        provide_ssr_bridge(&ctx)?;
+        svc.bind_context(&ctx);
+        ctx.provide(Arc::clone(&svc))?;
+        #[cfg(feature = "server")]
+        if !parsed_routes.is_empty() {
+          ctx.inject(["std:server"], move |sub_ctx| {
+            let props = |req: &cordis_server::Request| req.params().named.iter().map(|(k, v)| (k.clone(), cordis_template::TemplateValue::String(v.clone()))).collect();
+            parsed_routes
+              .iter()
+              .try_for_each(|(p, tpl, stream)| {
+                let mount = if *stream { cordis_template::mount_template_stream_route } else { cordis_template::mount_template_route };
+                mount(&sub_ctx, p.clone(), tpl.clone(), props).map(|_| ()).map_err(|e| ce("@cordisjs/template route", e))
+              })
+              .map(|()| EffectOutput::None)
+          })?;
+        }
+        #[cfg(not(feature = "server"))]
+        ensure(parsed_routes.is_empty(), || ce("@cordisjs/template route", "template routes require the `server` feature"))?;
+        template_registry.as_ref().map_or(Ok(EffectOutput::None), |reg| {
+          let (id, reg_c) = (reg.register_with_root_and_paths(svc, preload_dir, preloaded_paths), reg.clone());
+          sync_disposer(move || reg_c.unregister(id))
+        })
       }
-      #[cfg(not(feature = "server"))]
-      ensure(parsed_routes.is_empty(), || ce("@cordisjs/template route", "template routes require the `server` feature"))?;
-      template_registry.as_ref().map_or(Ok(EffectOutput::None), |reg| {
-        let (id, reg_c) = (reg.register_with_root_and_paths(svc, preload_dir, preloaded_paths), reg.clone());
-        sync_disposer(move || reg_c.unregister(id))
-      })
-    }
-  });
+    });
+  }
   #[cfg(feature = "hmr")]
   reg_sync(map, "@cordisjs/hmr", move |ctx, _| {
     let loader = wasm_loader.clone().ok_or_else(|| ce("@cordisjs/hmr", "WasmPluginLoader is required for @cordisjs/hmr"))?;
