@@ -5,6 +5,7 @@ use crate::{
 #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use cordis_integrity::InlineMap;
+use serde::Deserialize;
 use std::{
   fmt,
   future::Future,
@@ -203,16 +204,22 @@ pub(crate) async fn await_timeout<T, F: Future<Output = Result<T, SsrError>>>(
   let has_rt = false;
   TimeoutFuture::new_checked(std::pin::pin!(fut), boundary, rem, label, id, has_rt, abort).await
 }
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ErrorMode {
   #[default]
+  #[serde(alias = "Fallback")]
   Fallback,
+  #[serde(alias = "Strict")]
   Strict,
 }
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StreamingMode {
   #[default]
+  #[serde(alias = "out-of-order", alias = "outoforder", alias = "OutOfOrder")]
   OutOfOrder,
+  #[serde(alias = "in-order", alias = "inorder", alias = "InOrder")]
   InOrder,
 }
 impl StreamingMode {
@@ -248,11 +255,41 @@ impl ResponseMetaState {
     flat.sort_unstable_by_key(|e| e.0);
     flat
   }
+  fn try_set_header(&mut self, name: String, value: String, replace: bool) -> bool {
+    if name.len() > DEFAULT_MAX_HEADER_NAME_BYTES {
+      return false;
+    }
+    let mut low_buf = [0u8; DEFAULT_MAX_HEADER_NAME_BYTES];
+    low_buf.iter_mut().zip(name.as_bytes()).for_each(|(d, &b)| *d = b.to_ascii_lowercase());
+    let Ok(low_key) = std::str::from_utf8(&low_buf[..name.len()]) else { return false };
+    let entry_bytes = name.len().saturating_add(value.len());
+    let (dc, db) = if replace { self.headers.as_deref().and_then(|m| m.get(low_key)).map_or((0, 0), |(b, es)| (es.len(), *b)) } else { (0, 0) };
+    let (nc, nb) = (self.count.saturating_sub(dc).saturating_add(1), self.bytes.saturating_sub(db).saturating_add(entry_bytes));
+    if nc > self.max_headers || nb > self.max_header_bytes {
+      return false;
+    }
+    let entry = (self.next_seq, replace, name, value);
+    self.next_seq = self.next_seq.wrapping_add(1);
+    let map = self.headers.get_or_insert_with(Default::default);
+    if let Some((bts, es)) = map.get_mut(low_key) {
+      if replace {
+        es.clear();
+        *bts = entry_bytes;
+      } else {
+        *bts = bts.saturating_add(entry_bytes);
+      }
+      es.push(entry);
+    } else {
+      map.insert(low_key.to_owned(), (entry_bytes, vec![entry]));
+    }
+    (self.count, self.bytes) = (nc, nb);
+    true
+  }
 }
 impl PartialEq for ResponseMetaState {
   fn eq(&self, o: &Self) -> bool {
     (self.status, self.sealed, self.max_headers, self.max_header_bytes, self.count, self.bytes) == (o.status, o.sealed, o.max_headers, o.max_header_bytes, o.count, o.bytes)
-      && self.sorted_entries().into_iter().map(|&(_, r, ref k, ref v)| (r, k.as_str(), v.as_str())).eq(o.sorted_entries().into_iter().map(|&(_, r, ref k, ref v)| (r, k.as_str(), v.as_str())))
+      && self.sorted_entries().into_iter().zip(o.sorted_entries()).all(|(&(_, r1, ref k1, ref v1), &(_, r2, ref k2, ref v2))| (r1, k1, v1) == (r2, k2, v2))
   }
 }
 impl Eq for ResponseMetaState {}
@@ -309,43 +346,15 @@ impl ResponseMeta {
     let mut g = lock(&self.0);
     !g.sealed && f(&mut g)
   }
-  fn try_set_header_locked(g: &mut ResponseMetaState, name: String, value: String, replace: bool) -> bool {
-    if name.len() > DEFAULT_MAX_HEADER_NAME_BYTES {
-      return false;
-    }
-    let mut low_buf = [0u8; DEFAULT_MAX_HEADER_NAME_BYTES];
-    low_buf.iter_mut().zip(name.as_bytes()).for_each(|(d, &b)| *d = b.to_ascii_lowercase());
-    let Ok(low_key) = std::str::from_utf8(&low_buf[..name.len()]) else { return false };
-    let entry_bytes = name.len().saturating_add(value.len());
-    let (dc, db) = if replace { g.headers.as_deref().and_then(|m| m.get(low_key)).map_or((0, 0), |(b, es)| (es.len(), *b)) } else { (0, 0) };
-    let (nc, nb) = (g.count.saturating_sub(dc).saturating_add(1), g.bytes.saturating_sub(db).saturating_add(entry_bytes));
-    if nc > g.max_headers || nb > g.max_header_bytes {
-      return false;
-    }
-    let entry = (g.next_seq, replace, name, value);
-    g.next_seq = g.next_seq.wrapping_add(1);
-    let map = g.headers.get_or_insert_with(Default::default);
-    if let Some((bts, es)) = map.get_mut(low_key) {
-      if replace {
-        es.clear();
-      }
-      *bts = if replace { entry_bytes } else { bts.saturating_add(entry_bytes) };
-      es.push(entry);
-    } else {
-      map.insert(low_key.to_owned(), (entry_bytes, vec![entry]));
-    }
-    (g.count, g.bytes) = (nc, nb);
-    true
-  }
   fn push_header(&self, name: String, value: String, replace: bool) -> bool {
     name.len() <= DEFAULT_MAX_HEADER_NAME_BYTES
       && value.len() <= DEFAULT_MAX_HEADER_VALUE_BYTES
       && is_valid_http_token(&name)
       && is_valid_http_field_value(&value)
-      && self.try_mutate(|g| Self::try_set_header_locked(g, name, value, replace))
+      && self.try_mutate(|g| g.try_set_header(name, value, replace))
   }
   pub(crate) fn append_validated_link_header(&self, value: String) -> bool {
-    value.len() <= DEFAULT_MAX_HEADER_VALUE_BYTES && self.try_mutate(|g| Self::try_set_header_locked(g, "link".into(), value, false))
+    value.len() <= DEFAULT_MAX_HEADER_VALUE_BYTES && self.try_mutate(|g| g.try_set_header("link".into(), value, false))
   }
   pub fn redirect(&self, status: u16, location: impl Into<String>) -> bool {
     let loc = location.into();
@@ -353,7 +362,7 @@ impl ResponseMeta {
       && loc.len() <= DEFAULT_MAX_HEADER_VALUE_BYTES
       && is_valid_http_field_value(&loc)
       && self.try_mutate(|g| {
-        Self::try_set_header_locked(g, "location".into(), loc, true) && {
+        g.try_set_header("location".into(), loc, true) && {
           g.status = Some(status);
           true
         }
@@ -365,10 +374,13 @@ impl ResponseMeta {
   }
 }
 /// Controls how [`RenderOptions::for_request`] populates per-request CSP nonces.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NoncePolicy {
   #[default]
+  #[serde(alias = "per-request", alias = "perrequest", alias = "PerRequest")]
   PerRequest,
+  #[serde(alias = "none", alias = "Disabled")]
   Disabled,
 }
 #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
@@ -479,118 +491,66 @@ impl Default for RenderOptions {
     }
   }
 }
+macro_rules! opt_builders {
+  (set $( $m:ident : $f:ident : $t:ty ),* $(,)?) => {
+    $( pub fn $m(mut self, v: $t) -> Self { self.$f = v; self } )*
+  };
+  (some $( $m:ident : $f:ident : $t:ty ),* $(,)?) => {
+    $( pub fn $m(mut self, v: $t) -> Self { self.$f = Some(v.into()); self } )*
+  };
+  (iter_str $( $m:ident : $f:ident ),* $(,)?) => {
+    $( pub fn $m(mut self, v: impl IntoIterator<Item = impl Into<String>>) -> Self { self.$f = v.into_iter().map(Into::into).collect(); self } )*
+  };
+  (cb $( $m:ident : $f:ident : $t:ty ),* $(,)?) => {
+    $( pub fn $m(mut self, v: $t) -> Self { self.$f = Some(Arc::new(v)); self } )*
+  };
+  (notify $( $m:ident : $f:ident ( $( $a:ident : $at:ty ),* ) ),* $(,)?) => {
+    $( #[inline] pub fn $m(&self $(, $a: $at )*) { if let Some(cb) = &self.$f { cb($( $a ),*); } } )*
+  };
+}
 impl RenderOptions {
   pub fn new() -> Self {
     Self::default()
   }
-  pub fn with_nonce(mut self, nonce: impl Into<String>) -> Self {
-    self.nonce = Some(nonce.into());
-    self
-  }
-  pub fn with_nonce_policy(mut self, nonce_policy: NoncePolicy) -> Self {
-    self.nonce_policy = nonce_policy;
-    self
-  }
-  pub fn with_nonce_generator(mut self, nonce_generator: impl Fn() -> Result<String, SsrError> + Send + Sync + 'static) -> Self {
-    self.nonce_generator = Some(Arc::new(nonce_generator));
-    self
-  }
-  pub fn with_error_mode(mut self, error_mode: ErrorMode) -> Self {
-    self.error_mode = error_mode;
-    self
-  }
-  pub fn with_streaming_mode(mut self, streaming_mode: StreamingMode) -> Self {
-    self.streaming_mode = streaming_mode;
-    self
-  }
-  pub fn with_boundary_timeout(mut self, boundary_timeout: Option<Duration>) -> Self {
-    self.boundary_timeout = boundary_timeout;
-    self
-  }
-  pub fn with_shell_timeout(mut self, shell_timeout: Option<Duration>) -> Self {
-    self.shell_timeout = shell_timeout;
-    self
-  }
-  pub fn with_render_timeout(mut self, render_timeout: Option<Duration>) -> Self {
-    self.render_timeout = render_timeout;
-    self
-  }
-  pub fn with_max_output_bytes(mut self, max_output_bytes: Option<usize>) -> Self {
-    self.max_output_bytes = max_output_bytes;
-    self
-  }
-  pub fn with_max_suspense_boundaries(mut self, max_suspense_boundaries: Option<usize>) -> Self {
-    self.max_suspense_boundaries = max_suspense_boundaries;
-    self
-  }
-  pub fn with_abort_signal(mut self, abort_signal: AbortSignal) -> Self {
-    self.abort_signal = Some(abort_signal);
-    self
-  }
-  pub fn with_response_meta(mut self, response: ResponseMeta) -> Self {
-    self.response = response;
-    self
-  }
-  pub fn with_emit_link_headers(mut self, emit_link_headers: bool) -> Self {
-    self.emit_link_headers = emit_link_headers;
-    self
-  }
-  pub fn with_bootstrap_script_content(mut self, content: impl Into<String>) -> Self {
-    self.bootstrap_script_content = Some(content.into());
-    self
-  }
-  pub fn with_bootstrap_scripts(mut self, bootstrap_scripts: impl IntoIterator<Item = impl Into<String>>) -> Self {
-    self.bootstrap_scripts = bootstrap_scripts.into_iter().map(Into::into).collect();
-    self
-  }
-  pub fn with_bootstrap_modules(mut self, bootstrap_modules: impl IntoIterator<Item = impl Into<String>>) -> Self {
-    self.bootstrap_modules = bootstrap_modules.into_iter().map(Into::into).collect();
-    self
-  }
-  pub fn with_error_fallback(mut self, error_fallback: impl Fn(&SsrError) -> String + Send + Sync + 'static) -> Self {
-    self.error_fallback = Some(Arc::new(error_fallback));
-    self
-  }
-  pub fn with_on_error(mut self, on_error: impl Fn(&SsrError) + Send + Sync + 'static) -> Self {
-    self.on_error = Some(Arc::new(on_error));
-    self
-  }
-  pub fn with_on_shell_ready(mut self, on_shell_ready: impl Fn() + Send + Sync + 'static) -> Self {
-    self.on_shell_ready = Some(Arc::new(on_shell_ready));
-    self
-  }
-  pub fn with_on_shell_error(mut self, on_shell_error: impl Fn(&SsrError) + Send + Sync + 'static) -> Self {
-    self.on_shell_error = Some(Arc::new(on_shell_error));
-    self
-  }
-  pub fn with_on_all_ready(mut self, on_all_ready: impl Fn() + Send + Sync + 'static) -> Self {
-    self.on_all_ready = Some(Arc::new(on_all_ready));
-    self
-  }
   #[inline]
-  pub fn notify_error(&self, err: &SsrError) {
-    if let Some(cb) = &self.on_error {
-      cb(err);
-    }
+  pub fn has_bootstrap(&self) -> bool {
+    self.bootstrap_script_content.as_deref().is_some_and(|s| !s.is_empty()) || !self.bootstrap_scripts.is_empty() || !self.bootstrap_modules.is_empty()
   }
-  #[inline]
-  pub fn notify_shell_ready(&self) {
-    if let Some(cb) = &self.on_shell_ready {
-      cb();
-    }
-  }
-  #[inline]
-  pub fn notify_shell_error(&self, err: &SsrError) {
-    if let Some(cb) = &self.on_shell_error {
-      cb(err);
-    }
-  }
-  #[inline]
-  pub fn notify_all_ready(&self) {
-    if let Some(cb) = &self.on_all_ready {
-      cb();
-    }
-  }
+  opt_builders!(set
+    with_nonce_policy: nonce_policy: NoncePolicy,
+    with_error_mode: error_mode: ErrorMode,
+    with_streaming_mode: streaming_mode: StreamingMode,
+    with_boundary_timeout: boundary_timeout: Option<Duration>,
+    with_shell_timeout: shell_timeout: Option<Duration>,
+    with_render_timeout: render_timeout: Option<Duration>,
+    with_max_output_bytes: max_output_bytes: Option<usize>,
+    with_max_suspense_boundaries: max_suspense_boundaries: Option<usize>,
+    with_response_meta: response: ResponseMeta,
+    with_emit_link_headers: emit_link_headers: bool,
+  );
+  opt_builders!(some
+    with_nonce: nonce: impl Into<String>,
+    with_abort_signal: abort_signal: AbortSignal,
+    with_bootstrap_script_content: bootstrap_script_content: impl Into<String>,
+  );
+  opt_builders!(iter_str
+    with_bootstrap_scripts: bootstrap_scripts,
+    with_bootstrap_modules: bootstrap_modules,
+  );
+  opt_builders!(cb
+    with_nonce_generator: nonce_generator: impl Fn() -> Result<String, SsrError> + Send + Sync + 'static,
+    with_error_fallback: error_fallback: impl Fn(&SsrError) -> String + Send + Sync + 'static,
+    with_on_error: on_error: impl Fn(&SsrError) + Send + Sync + 'static,
+    with_on_shell_ready: on_shell_ready: impl Fn() + Send + Sync + 'static,
+    with_on_shell_error: on_shell_error: impl Fn(&SsrError) + Send + Sync + 'static,
+    with_on_all_ready: on_all_ready: impl Fn() + Send + Sync + 'static,
+  );
+  opt_builders!(notify
+    notify_error: on_error(err: &SsrError),
+    notify_shell_ready: on_shell_ready(),
+    notify_shell_error: on_shell_error(err: &SsrError),
+    notify_all_ready: on_all_ready(),
+  );
   pub async fn await_boundary<T, F: Future<Output = Result<T, SsrError>>>(&self, fut: F) -> Result<T, SsrError> {
     await_timeout(fut, self.boundary_timeout, self.render_timeout, "boundary", 0, self.abort_signal.clone()).await
   }
