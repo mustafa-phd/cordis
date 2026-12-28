@@ -6828,3 +6828,322 @@ async fn event_subscriptions_explicit_false_and_zero_override_defaults() {
   child.emit_async::<MergeAsync>(Arc::new(1)).await.unwrap();
   assert_eq!(log_take(&order), vec!["async_scoped_0", "async_default_10"]);
 }
+
+#[tokio::test]
+async fn wave28_wildcard_matching_cursor_cache_invalidation_and_negative_cache() {
+  cordis_core::event_key!(DotLead => ".a", u32);
+  cordis_core::event_key!(DotTrail => "a.", u32);
+  cordis_core::event_key!(DotMidEmpty => "a..b", u32);
+  cordis_core::event_key!(DotOnly => ".", u32);
+  cordis_core::event_key!(SlashTopic => "svc/auth/done", u32);
+  cordis_core::event_key!(DotTopic => "svc.auth.done", u32);
+  cordis_core::event_key!(UnmatchedDot => "svc.unmatched.topic", u32);
+  cordis_core::event_key!(HotExact => "exact.hot.topic", u32);
+
+  let ctx = Context::new();
+  let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+
+  // Multi-segment `**` edge cases (empty segments & delimiter isolation)
+  let s1 = Arc::clone(&seen);
+  let d_lead_multi = ctx
+    .on_pattern_default("**.a", move |ev| {
+      s1.lock().unwrap().push(format!("lead:{}", ev.name));
+      Ok(())
+    })
+    .unwrap();
+  let s2 = Arc::clone(&seen);
+  let d_trail_multi = ctx
+    .on_pattern_default("a.**", move |ev| {
+      s2.lock().unwrap().push(format!("trail:{}", ev.name));
+      Ok(())
+    })
+    .unwrap();
+  let s3 = Arc::clone(&seen);
+  let d_mid_multi = ctx
+    .on_pattern_default("a.**.b", move |ev| {
+      s3.lock().unwrap().push(format!("mid:{}", ev.name));
+      Ok(())
+    })
+    .unwrap();
+  let s4 = Arc::clone(&seen);
+  let d_single = ctx
+    .on_pattern_default("a.*", move |ev| {
+      s4.lock().unwrap().push(format!("single:{}", ev.name));
+      Ok(())
+    })
+    .unwrap();
+
+  ctx.emit::<DotLead>(&1).unwrap();
+  ctx.emit::<DotTrail>(&1).unwrap();
+  ctx.emit::<DotMidEmpty>(&1).unwrap();
+  ctx.emit::<DotOnly>(&1).unwrap();
+  ctx.emit::<SlashTopic>(&1).unwrap();
+  let got = log_take(&seen);
+  assert!(got.contains(&"lead:.a".to_owned()));
+  assert!(got.contains(&"trail:a.".to_owned()));
+  assert!(got.contains(&"mid:a..b".to_owned()));
+  assert!(!got.iter().any(|x| x.starts_with("single:")));
+  assert!(!got.iter().any(|x| x.ends_with("svc/auth/done")));
+  d_lead_multi.dispose_sync().unwrap();
+  d_trail_multi.dispose_sync().unwrap();
+  d_mid_multi.dispose_sync().unwrap();
+  d_single.dispose_sync().unwrap();
+
+  // Negative cache hit -> invalidate on wildcard insert -> positive cache hit -> invalidate on once/dispose/remove_all
+  let s_un = Arc::clone(&seen);
+  let d_other = ctx
+    .on_pattern_default("other.*", move |ev| {
+      s_un.lock().unwrap().push(format!("other:{}", ev.name));
+      Ok(())
+    })
+    .unwrap();
+  // Exact topic with unrelated wildcard: prime clean_ep and hit fast path repeatedly
+  let exact_hits = Arc::new(AtomicUsize::new(0));
+  let eh = Arc::clone(&exact_hits);
+  let _d_exact = ctx
+    .on_default::<HotExact, _>(move |_| {
+      eh.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    })
+    .unwrap();
+  for _ in 0..4 {
+    ctx.emit::<UnmatchedDot>(&1).unwrap();
+    ctx.emit::<HotExact>(&1).unwrap();
+  }
+  assert!(log_take(&seen).is_empty());
+  assert_eq!(exact_hits.load(Ordering::Relaxed), 4);
+
+  // Register matching wildcards with equal priority to verify (depth, pattern) tie-breaking + epoch invalidation
+  let s_b = Arc::clone(&seen);
+  let d_p2 = ctx
+    .on_pattern_default("svc.*.done", move |_| {
+      s_b.lock().unwrap().push("svc.*.done".to_owned());
+      Ok(())
+    })
+    .unwrap();
+  let s_a = Arc::clone(&seen);
+  let d_p1 = ctx
+    .on_pattern_default("**", move |_| {
+      s_a.lock().unwrap().push("**".to_owned());
+      Ok(())
+    })
+    .unwrap();
+  let s_once = Arc::clone(&seen);
+  let _d_once = ctx
+    .once_pattern_default("svc.**.done", move |_| {
+      s_once.lock().unwrap().push("once".to_owned());
+      Ok(())
+    })
+    .unwrap();
+
+  // First emit fires all three in (depth, pattern) order: "**" (0), "svc.**.done" (3, '*' < '.' ASCII), "svc.*.done" (3)
+  ctx.emit::<DotTopic>(&1).unwrap();
+  assert_eq!(log_take(&seen), vec!["**", "once", "svc.*.done"]);
+  // Second emit hits updated cache after `once` cleanup invalidated epoch
+  ctx.emit::<DotTopic>(&1).unwrap();
+  assert_eq!(log_take(&seen), vec!["**", "svc.*.done"]);
+  // HotExact also observes "**" after epoch bump
+  ctx.emit::<HotExact>(&1).unwrap();
+  assert_eq!(log_take(&seen), vec!["**"]);
+  assert_eq!(exact_hits.load(Ordering::Relaxed), 5);
+
+  d_p1.dispose_sync().unwrap();
+  ctx.emit::<DotTopic>(&1).unwrap();
+  assert_eq!(log_take(&seen), vec!["svc.*.done"]);
+
+  // Bounded cache eviction smoke: query many distinct names via `listeners()`
+  for i in 0..200 {
+    let name = format!("dyn.unmatched.{i}");
+    assert!(ctx.listeners(&name).is_empty());
+  }
+  assert_eq!(ctx.remove_all_listeners(Some("svc.*.done")), 1);
+  ctx.emit::<DotTopic>(&1).unwrap();
+  assert!(log_take(&seen).is_empty());
+  d_p2.dispose_sync().unwrap();
+  d_other.dispose_sync().unwrap();
+}
+
+#[test]
+fn wave28_per_topic_slot_isolation_immediate_drop_and_concurrent_churn() {
+  cordis_core::event_key!(HotTopic => "churn/hot-0", u64);
+  cordis_core::event_key!(SameShardTopic => "churn/same-17", u64);
+
+  let ctx = Context::new();
+  let hot_hits = Arc::new(AtomicUsize::new(0));
+  let hh = Arc::clone(&hot_hits);
+  let _d_hot = ctx
+    .on_default::<HotTopic, _>(move |_| {
+      hh.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    })
+    .unwrap();
+
+  // Prime HotTopic snapshot
+  ctx.emit::<HotTopic>(&1).unwrap();
+  assert_eq!(hot_hits.load(Ordering::Relaxed), 1);
+
+  // Immediate closure drop on SameShardTopic without another emit
+  let token = Arc::new(());
+  let t_cap = Arc::clone(&token);
+  let d_same = ctx
+    .on_default::<SameShardTopic, _>(move |_| {
+      let _ = &t_cap;
+      Ok(())
+    })
+    .unwrap();
+  // Emit SameShardTopic once so it is published into ShardSnap + TopicSlot
+  ctx.emit::<SameShardTopic>(&1).unwrap();
+  assert_eq!(Arc::strong_count(&token), 2);
+  d_same.dispose_sync().unwrap();
+  assert_eq!(Arc::strong_count(&token), 1, "closure must drop immediately on dispose without another emit");
+
+  // Concurrent hot emits + same-shard churn
+  let stop = Arc::new(AtomicBool::new(false));
+  let sc = Arc::clone(&stop);
+  let c_churn = ctx.clone();
+  let churner = std::thread::spawn(move || {
+    for i in 0..500u64 {
+      if sc.load(Ordering::Relaxed) {
+        break;
+      }
+      let d = c_churn.on_default::<SameShardTopic, _>(|_| Ok(())).unwrap();
+      if i % 4 == 0 {
+        c_churn.emit::<SameShardTopic>(&i).unwrap();
+      }
+      d.dispose_sync().unwrap();
+    }
+  });
+  let mut emitters = Vec::new();
+  for _ in 0..3 {
+    let c = ctx.clone();
+    emitters.push(std::thread::spawn(move || {
+      for i in 0..2_000u64 {
+        c.emit::<HotTopic>(&i).unwrap();
+      }
+    }));
+  }
+  for e in emitters {
+    e.join().unwrap();
+  }
+  stop.store(true, Ordering::Relaxed);
+  churner.join().unwrap();
+  assert_eq!(hot_hits.load(Ordering::Relaxed), 1 + 3 * 2_000);
+}
+
+#[tokio::test]
+async fn wave28_cascade_fast_path_single_multi_depth65_disposal_panic_scope_and_traced_parity() {
+  cordis_core::event_key!(SingleCascade => "wave28/cascade-single", AsyncCascadeMode, u64, u64);
+  cordis_core::event_key!(MultiCascade => "wave28/cascade-multi", AsyncCascadeMode, u64, u64);
+  cordis_core::event_key!(DeepCascade => "wave28/cascade-deep", AsyncCascadeMode, u64, u64);
+  cordis_core::event_key!(CappedCascade => "wave28/cascade-capped", AsyncCascadeMode, u64, u64);
+
+  let root = Context::new();
+  let child = root.with_child_scope();
+
+  // 1. Single-layer fast path (FastSlice::One): normal, short-circuit, duplicate next(), panics, scope
+  let d1 = root
+    .on_cascade_async_default::<SingleCascade, _>(|p, next| {
+      Box::pin(async move {
+        if *p == 99 {
+          return Ok(999); // short-circuit
+        }
+        if *p == 77 {
+          let _ = next().await?;
+          return next().await; // duplicate next()
+        }
+        if *p == 88 {
+          panic!("single async panic");
+        }
+        Ok(next().await? + *p)
+      })
+    })
+    .unwrap();
+  assert_eq!(root.cascade_async::<SingleCascade, _>(Arc::new(5), || Box::pin(std::future::ready(Ok(10)))).await.unwrap(), 15);
+  assert_eq!(root.cascade_async::<SingleCascade, _>(Arc::new(99), || Box::pin(std::future::ready(Ok(10)))).await.unwrap(), 999);
+  let dup_err = root.cascade_async::<SingleCascade, _>(Arc::new(77), || Box::pin(std::future::ready(Ok(10)))).await.unwrap_err();
+  assert!(dup_err.to_string().contains("next() called multiple times"), "unexpected err: {dup_err}");
+  let panic_err = root.cascade_async::<SingleCascade, _>(Arc::new(88), || Box::pin(std::future::ready(Ok(10)))).await.unwrap_err();
+  assert!(matches!(panic_err, CoreError::Panic(_)));
+  let inner_panic = root.cascade_async::<SingleCascade, _>(Arc::new(1), || -> cordis_core::BoxFuture<'static, Result<u64, CoreError>> { panic!("inner sync panic") }).await.unwrap_err();
+  assert!(matches!(inner_panic, CoreError::Panic(_)));
+  d1.dispose_sync().unwrap();
+
+  // Scoped single-layer fast path: child listener skipped when emitted on root
+  let _d_child_only = child.on_cascade_async_default::<SingleCascade, _>(|p, next| Box::pin(async move { Ok(next().await? + *p * 10) })).unwrap();
+  assert_eq!(root.cascade_async::<SingleCascade, _>(Arc::new(3), || Box::pin(std::future::ready(Ok(1)))).await.unwrap(), 1);
+  assert_eq!(child.cascade_async::<SingleCascade, _>(Arc::new(3), || Box::pin(std::future::ready(Ok(1)))).await.unwrap(), 31);
+
+  // 2. Multi-layer fast path (FastSlice::Many): mid-flight disposal, duplicate next() after short-circuit, traced parity
+  let disp_slot: Arc<Mutex<Option<Disposable>>> = Arc::new(Mutex::new(None));
+  let disp_cap = Arc::clone(&disp_slot);
+  let _dm0 = root
+    .on_cascade_async_default::<MultiCascade, _>(move |p, next| {
+      let disp_cap = Arc::clone(&disp_cap);
+      Box::pin(async move {
+        if *p == 1 {
+          if let Some(d) = disp_cap.lock().unwrap().take() {
+            d.dispose_sync().unwrap();
+          }
+          return Ok(next().await? + 100);
+        }
+        if *p == 2 {
+          let _ = next().await?;
+          return next().await; // duplicate next() after downstream short-circuit
+        }
+        Ok(next().await? + 10)
+      })
+    })
+    .unwrap();
+  let dm1 = root
+    .on_cascade_async_default::<MultiCascade, _>(|p, next| {
+      Box::pin(async move {
+        if *p == 2 {
+          return Ok(42); // short-circuit
+        }
+        Ok(next().await? + 1)
+      })
+    })
+    .unwrap();
+  *disp_slot.lock().unwrap() = Some(dm1);
+
+  // Duplicate next() after downstream short-circuit must fail
+  let dup_sc = root.cascade_async::<MultiCascade, _>(Arc::new(2), || Box::pin(std::future::ready(Ok(0)))).await.unwrap_err();
+  assert!(dup_sc.to_string().contains("next() called multiple times"), "unexpected err: {dup_sc}");
+
+  // Traced parity on normal multi-layer call
+  let untraced = root.cascade_async::<MultiCascade, _>(Arc::new(0), || Box::pin(std::future::ready(Ok(5)))).await.unwrap();
+  let (traced_res, rep) = root.cascade_async_traced::<MultiCascade, _>(Arc::new(0), || Box::pin(std::future::ready(Ok(5)))).await;
+  assert_eq!(untraced, 16);
+  assert_eq!(traced_res.unwrap(), 16);
+  assert_eq!(rep.called.len(), 2);
+
+  // Mid-flight disposal: layer 0 disposes layer 1 before calling next()
+  let mid_res = root.cascade_async::<MultiCascade, _>(Arc::new(1), || Box::pin(std::future::ready(Ok(5)))).await.unwrap();
+  assert_eq!(mid_res, 105);
+
+  // 3. Depth > 64 (70 layers) + duplicate next() at layer 68
+  let mut _deep_ds = Vec::with_capacity(70);
+  for i in 0..70usize {
+    _deep_ds.push(
+      root
+        .on_cascade_async_default::<DeepCascade, _>(move |p, next| {
+          Box::pin(async move {
+            if *p == 1 && i == 68 {
+              let _ = next().await?;
+              return next().await;
+            }
+            Ok(next().await? + 1)
+          })
+        })
+        .unwrap(),
+    );
+  }
+  assert_eq!(root.cascade_async::<DeepCascade, _>(Arc::new(0), || Box::pin(std::future::ready(Ok(0)))).await.unwrap(), 70);
+  let deep_dup = root.cascade_async::<DeepCascade, _>(Arc::new(1), || Box::pin(std::future::ready(Ok(0)))).await.unwrap_err();
+  assert!(deep_dup.to_string().contains("next() called multiple times"), "unexpected err: {deep_dup}");
+
+  // 4. Capped cascade layer (slow path with guarded `fired`)
+  let _d_cap = root.on_cascade_async::<CappedCascade, _>(|_, next| Box::pin(async move { Ok(next().await? + 100) }), EventOptions::max_calls(1)).unwrap();
+  assert_eq!(root.cascade_async::<CappedCascade, _>(Arc::new(0), || Box::pin(std::future::ready(Ok(1)))).await.unwrap(), 101);
+  assert_eq!(root.cascade_async::<CappedCascade, _>(Arc::new(0), || Box::pin(std::future::ready(Ok(1)))).await.unwrap(), 1);
+}
