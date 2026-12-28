@@ -1394,3 +1394,60 @@ async fn hmr_and_server_port_fallback_and_strict_port_behavior() {
   }
   drop(blocker);
 }
+
+#[test]
+fn cargo_metadata_json_parsing_edge_cases_and_security_policies() {
+  let valid = br#"{
+    "workspace_root": "/tmp/ws",
+    "target_directory": "/tmp/ws/target",
+    "packages": [{
+      "name": "demo-plug",
+      "manifest_path": "/tmp/ws/Cargo.toml",
+      "targets": [{"name": "demo_plug", "kind": ["cdylib"]}],
+      "dependencies": [{"name": "helper", "path": "/tmp/ws/helper"}],
+      "ignored_extra_field": {"nested": [1, 2, 3]}
+    }]
+  }"#;
+  let parsed = cordis_cli::parse_cargo_metadata_json(valid).unwrap();
+  assert_eq!(parsed.workspace_root, "/tmp/ws");
+  assert_eq!(parsed.target_directory.as_deref(), Some("/tmp/ws/target"));
+  assert_eq!(parsed.packages.len(), 1);
+  assert_eq!(parsed.packages[0].name.as_deref(), Some("demo-plug"));
+  assert_eq!(parsed.packages[0].targets[0].kind, vec!["cdylib"]);
+  assert_eq!(parsed.packages[0].dependencies[0].path.as_deref(), Some("/tmp/ws/helper"));
+
+  assert_err_contains(cordis_cli::parse_cargo_metadata_json(b"{not valid json"), "parse cargo metadata JSON");
+  assert_err_contains(cordis_cli::parse_cargo_metadata_json(&[0xff, 0xfe]), "parse cargo metadata JSON");
+  assert_err_contains(cordis_cli::parse_cargo_metadata_json(br#"{"packages":[]}"#), "missing workspace_root");
+  assert_err_contains(cordis_cli::parse_cargo_metadata_json(br#"{"workspace_root":""}"#), "missing workspace_root");
+  assert_err_contains(cordis_cli::parse_cargo_metadata_json(br#"{"workspace_root":"/tmp","packages":"bad"}"#), "parse cargo metadata JSON");
+
+  let oversized = vec![b' '; cordis_cli::MAX_CMD_OUTPUT_BYTES * 4 + 1];
+  assert_err_contains(cordis_cli::parse_cargo_metadata_json(&oversized), "exceeds maximum allowed size");
+
+  let mk_plug = |label: &str, toml_extra: &str| {
+    let p = TestProject::new(label);
+    p.write_file("src/lib.rs", "");
+    p.write_file("Cargo.toml", format!("[package]\nname = \"{label}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{toml_extra}"));
+    p
+  };
+
+  let p_build_rs = mk_plug("sec-meta-build-rs", "");
+  p_build_rs.write_file("build.rs", "fn main() {}");
+  assert_err_contains(validate_rust_plugin_source(p_build_rs.path(), "sec-meta-build-rs"), "build.rs is forbidden");
+
+  let p_custom_build = mk_plug("sec-meta-custom-build", "build = \"custom.rs\"\n");
+  p_custom_build.write_file("custom.rs", "fn main() {}");
+  assert_err_contains(validate_rust_plugin_source(p_custom_build.path(), "sec-meta-custom-build"), "custom package.build is forbidden");
+
+  let p_proc_macro = mk_plug("sec-meta-proc-macro", "\n[lib]\nproc-macro = true\n");
+  assert_err_contains(validate_rust_plugin_source(p_proc_macro.path(), "sec-meta-proc-macro"), "proc-macro crates are forbidden");
+
+  let p_cargo_toml = mk_plug("sec-meta-cargo-toml", "");
+  p_cargo_toml.write_file(".cargo/config.toml", "[build]\n");
+  assert_err_contains(validate_rust_plugin_source(p_cargo_toml.path(), "sec-meta-cargo-toml"), "forbidden Cargo config `.cargo/config.toml`");
+
+  let p_cargo_legacy = mk_plug("sec-meta-cargo-legacy", "");
+  p_cargo_legacy.write_file(".cargo/config", "[build]\n");
+  assert_err_contains(validate_rust_plugin_source(p_cargo_legacy.path(), "sec-meta-cargo-legacy"), "forbidden Cargo config `.cargo/config`");
+}
