@@ -17,6 +17,7 @@ use cordis_integrity::codec::{decode_hex_array, encode_hex_lower};
 use crate::message::{LogValue, MAX_LOG_BINDINGS, MAX_LOG_KEY_BYTES, MAX_LOG_TOTAL_BYTES, MAX_LOG_VALUE_DEPTH, MergedLayersIter, approx_entries_bytes, clamp_entries_into};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::message::{MAX_TLS_POOL_BINDING_BYTES, MAX_TLS_POOL_BINDING_ENTRIES};
+use crate::service::Logger;
 
 pub const TRACE_FLAG_SAMPLED: u8 = 0x01;
 pub const MAX_SPAN_NAME_BYTES: usize = 256;
@@ -24,6 +25,157 @@ pub const MAX_SPAN_FIELDS: usize = MAX_LOG_BINDINGS;
 pub const MAX_SPAN_KEY_BYTES: usize = MAX_LOG_KEY_BYTES;
 pub const MAX_SPAN_CHAIN_DEPTH: usize = 16;
 pub const MAX_SPAN_VALUE_DEPTH: usize = MAX_LOG_VALUE_DEPTH;
+
+/// Bitflag mask controlling automatic span lifecycle log events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct SpanEvents(u8);
+impl SpanEvents {
+  pub const NONE: Self = Self(0);
+  pub const NEW: Self = Self(1 << 0);
+  pub const ENTER: Self = Self(1 << 1);
+  pub const EXIT: Self = Self(1 << 2);
+  pub const CLOSE: Self = Self(1 << 3);
+  pub const ACTIVE: Self = Self(Self::ENTER.0 | Self::EXIT.0);
+  pub const FULL: Self = Self(Self::NEW.0 | Self::ENTER.0 | Self::EXIT.0 | Self::CLOSE.0);
+
+  #[inline]
+  pub const fn from_bits(bits: u8) -> Self {
+    Self(bits & Self::FULL.0)
+  }
+  #[inline]
+  pub const fn bits(self) -> u8 {
+    self.0
+  }
+  #[inline]
+  pub const fn is_empty(self) -> bool {
+    self.0 == 0
+  }
+  #[inline]
+  pub const fn contains(self, other: Self) -> bool {
+    (self.0 & other.0) == other.0
+  }
+}
+impl std::ops::BitOr for SpanEvents {
+  type Output = Self;
+  #[inline]
+  fn bitor(self, rhs: Self) -> Self {
+    Self(self.0 | rhs.0)
+  }
+}
+impl std::ops::BitOrAssign for SpanEvents {
+  #[inline]
+  fn bitor_assign(&mut self, rhs: Self) {
+    self.0 |= rhs.0;
+  }
+}
+impl std::ops::BitAnd for SpanEvents {
+  type Output = Self;
+  #[inline]
+  fn bitand(self, rhs: Self) -> Self {
+    Self(self.0 & rhs.0)
+  }
+}
+impl std::ops::BitAndAssign for SpanEvents {
+  #[inline]
+  fn bitand_assign(&mut self, rhs: Self) {
+    self.0 &= rhs.0;
+  }
+}
+
+#[derive(Clone, Copy)]
+struct MonotonicTime {
+  #[cfg(not(target_arch = "wasm32"))]
+  instant: std::time::Instant,
+  #[cfg(target_arch = "wasm32")]
+  epoch_ms: u64,
+}
+impl MonotonicTime {
+  #[inline]
+  fn now() -> Self {
+    Self {
+      #[cfg(not(target_arch = "wasm32"))]
+      instant: std::time::Instant::now(),
+      #[cfg(target_arch = "wasm32")]
+      epoch_ms: cordis_core::now_epoch_ms(),
+    }
+  }
+  #[inline]
+  fn elapsed_ns(self) -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      u64::try_from(self.instant.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      cordis_core::now_epoch_ms().saturating_sub(self.epoch_ms).saturating_mul(1_000_000)
+    }
+  }
+}
+
+thread_local! {
+  static IN_SPAN_EVENT: Cell<bool> = const { Cell::new(false) };
+}
+
+struct SpanLifecycle {
+  logger: Logger,
+  context: SpanContext,
+  meta: Option<Arc<SpanMeta>>,
+  events: SpanEvents,
+  created_at: MonotonicTime,
+  busy_ns: AtomicU64,
+}
+impl fmt::Debug for SpanLifecycle {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("SpanLifecycle").field("events", &self.events).field("busy_ns", &self.busy_ns.load(Ordering::Relaxed)).finish()
+  }
+}
+impl SpanLifecycle {
+  fn emit(&self, event: &'static str, timing: Option<(u64, u64)>) {
+    struct Reset;
+    impl Drop for Reset {
+      fn drop(&mut self) {
+        let _ = IN_SPAN_EVENT.try_with(|f| f.set(false));
+      }
+    }
+    if !IN_SPAN_EVENT.try_with(|f| !f.replace(true)).unwrap_or(false) {
+      return;
+    }
+    let _reset = Reset;
+    self.logger.emit_span_event(self.context, self.meta.as_deref(), event, timing);
+  }
+}
+impl Drop for SpanLifecycle {
+  fn drop(&mut self) {
+    if self.events.contains(SpanEvents::CLOSE) {
+      let total_ns = self.created_at.elapsed_ns();
+      let busy_ns = self.busy_ns.load(Ordering::Relaxed);
+      let idle_ns = total_ns.saturating_sub(busy_ns);
+      self.emit("close", Some((busy_ns, idle_ns)));
+    }
+  }
+}
+
+#[cold]
+#[inline(never)]
+fn enter_span_lifecycle(lc: &Arc<SpanLifecycle>) -> (Option<Arc<SpanLifecycle>>, Option<MonotonicTime>) {
+  if lc.events.contains(SpanEvents::ENTER) {
+    lc.emit("enter", None);
+  }
+  let need_drop = lc.events.contains(SpanEvents::EXIT) || lc.events.contains(SpanEvents::CLOSE);
+  let entered_at = lc.events.contains(SpanEvents::CLOSE).then(MonotonicTime::now);
+  (need_drop.then(|| Arc::clone(lc)), entered_at)
+}
+
+#[cold]
+#[inline(never)]
+fn drop_span_lifecycle(lc: Arc<SpanLifecycle>, elapsed_ns: Option<u64>) {
+  if let Some(ns) = elapsed_ns {
+    lc.busy_ns.fetch_add(ns, Ordering::Relaxed);
+  }
+  if lc.events.contains(SpanEvents::EXIT) {
+    lc.emit("exit", None);
+  }
+}
 
 fn next_nonzero_u64() -> u64 {
   static SEED: LazyLock<u64> = LazyLock::new(|| {
@@ -252,6 +404,8 @@ pub struct SpanGuard {
   prev_meta: Option<Arc<SpanMeta>>,
   prev_state: u8,
   cur_state: u8,
+  lifecycle: Option<Arc<SpanLifecycle>>,
+  entered_at: Option<MonotonicTime>,
   _not_send_sync: PhantomData<Rc<()>>,
 }
 impl Drop for SpanGuard {
@@ -260,6 +414,7 @@ impl Drop for SpanGuard {
     if self.cur_state == 0 {
       return;
     }
+    let elapsed_ns = self.entered_at.map(MonotonicTime::elapsed_ns);
     let _ = CURRENT_SPAN.try_with(|s| {
       if self.prev_state != 0 {
         s.ctx.set(self.prev);
@@ -269,24 +424,50 @@ impl Drop for SpanGuard {
     if ((self.cur_state | self.prev_state) & 2) != 0 {
       let _ = CURRENT_SPAN_META.try_with(|m| m.set(self.prev_meta.take()));
     }
+    if let Some(lc) = self.lifecycle.take() {
+      drop_span_lifecycle(lc, elapsed_ns);
+    }
   }
 }
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Span {
   context: SpanContext,
   meta: Option<Arc<SpanMeta>>,
+  lifecycle: Option<Arc<SpanLifecycle>>,
+}
+impl PartialEq for Span {
+  fn eq(&self, other: &Self) -> bool {
+    self.context == other.context && self.meta == other.meta
+  }
 }
 impl Span {
   fn with_meta(context: SpanContext, name: impl Into<Arc<str>>, fields: Option<SpanFieldsArc>) -> Self {
     let arc = name.into();
     let name = if arc.len() <= MAX_SPAN_NAME_BYTES { arc } else { Arc::from(&arc[..arc.floor_char_boundary(MAX_SPAN_NAME_BYTES)]) };
-    Self { context, meta: Some(Arc::new(SpanMeta { name, fields })) }
+    Self { context, meta: Some(Arc::new(SpanMeta { name, fields })), lifecycle: None }
   }
   fn meta_fields(&self) -> Option<&SpanFieldsArc> {
     self.meta.as_deref().and_then(|m| m.fields.as_ref())
   }
   pub const fn from_context(context: SpanContext) -> Self {
-    Self { context, meta: None }
+    Self { context, meta: None, lifecycle: None }
+  }
+
+  pub fn with_logger(mut self, logger: &Logger) -> Self {
+    if !self.context.is_valid() {
+      return self;
+    }
+    let events = logger.service().span_events();
+    if events.is_empty() {
+      self.lifecycle = None;
+      return self;
+    }
+    let lc = Arc::new(SpanLifecycle { logger: logger.clone(), context: self.context, meta: self.meta.clone(), events, created_at: MonotonicTime::now(), busy_ns: AtomicU64::new(0) });
+    if events.contains(SpanEvents::NEW) {
+      lc.emit("new", None);
+    }
+    self.lifecycle = Some(lc);
+    self
   }
 
   pub const fn new(trace_id: [u8; 16], span_id: [u8; 8], trace_flags: u8) -> Self {
@@ -318,10 +499,9 @@ impl Span {
   }
 
   pub fn current() -> Option<Self> {
-    CURRENT_SPAN
-      .try_with(|s| (s.state.get(), s.ctx.get()))
-      .ok()
-      .and_then(|(st, context)| (st != 0).then(|| Self { context, meta: (st == 2).then(|| CURRENT_SPAN_META.try_with(|m| m.take().inspect(|c| m.set(Some(Arc::clone(c))))).ok().flatten()).flatten() }))
+    CURRENT_SPAN.try_with(|s| (s.state.get(), s.ctx.get())).ok().and_then(|(st, context)| {
+      (st != 0).then(|| Self { context, meta: (st == 2).then(|| CURRENT_SPAN_META.try_with(|m| m.take().inspect(|c| m.set(Some(Arc::clone(c))))).ok().flatten()).flatten(), lifecycle: None })
+    })
   }
 
   pub fn named_with_fields<K: Into<String>>(name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Self {
@@ -357,7 +537,7 @@ impl Span {
   }
 
   pub fn child(&self) -> Self {
-    Self { context: self.context.child(), meta: self.context.is_valid().then(|| self.meta.clone()).flatten() }
+    Self { context: self.context.child(), meta: self.context.is_valid().then(|| self.meta.clone()).flatten(), lifecycle: None }
   }
 
   pub fn child_named(&self, name: impl Into<Arc<str>>) -> Self {
@@ -386,12 +566,16 @@ impl Span {
   #[inline(always)]
   pub fn enter(&self) -> SpanGuard {
     if !self.context.is_valid() {
-      return SpanGuard { prev: SpanContext::EMPTY, prev_meta: None, prev_state: 0, cur_state: 0, _not_send_sync: PhantomData };
+      return SpanGuard { prev: SpanContext::EMPTY, prev_meta: None, prev_state: 0, cur_state: 0, lifecycle: None, entered_at: None, _not_send_sync: PhantomData };
     }
     let cur_state = 1 + u8::from(self.meta.is_some());
     let (prev, prev_state) = CURRENT_SPAN.try_with(|s| (s.ctx.replace(self.context), s.state.replace(cur_state))).unwrap_or((SpanContext::EMPTY, 0));
     let prev_meta = if ((cur_state | prev_state) & 2) != 0 { CURRENT_SPAN_META.try_with(|m| m.replace(self.meta.clone())).ok().flatten() } else { None };
-    SpanGuard { prev, prev_meta, prev_state, cur_state, _not_send_sync: PhantomData }
+    let (lifecycle, entered_at) = match &self.lifecycle {
+      Some(lc) => enter_span_lifecycle(lc),
+      None => (None, None),
+    };
+    SpanGuard { prev, prev_meta, prev_state, cur_state, lifecycle, entered_at, _not_send_sync: PhantomData }
   }
   #[inline]
   pub fn in_scope<F: FnOnce() -> R, R>(&self, f: F) -> R {
