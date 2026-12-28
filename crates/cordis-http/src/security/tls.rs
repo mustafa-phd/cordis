@@ -1,6 +1,68 @@
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use std::{fmt, ops::Deref, sync::Arc};
 pub const DEFAULT_TLS_SESSION_CACHE_CAPACITY: usize = 256;
+#[inline(never)]
+pub(crate) fn scrub_bytes(bytes: &mut [u8]) {
+  bytes.fill(0);
+  std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+#[derive(PartialEq, Eq, Hash)]
+struct ZeroizingBytes(Vec<u8>);
+impl Drop for ZeroizingBytes {
+  fn drop(&mut self) {
+    scrub_bytes(&mut self.0);
+  }
+}
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct SecretBytes(Arc<ZeroizingBytes>);
+impl SecretBytes {
+  pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
+    Self(Arc::new(ZeroizingBytes(bytes.into())))
+  }
+  pub fn as_slice(&self) -> &[u8] {
+    &self.0.0
+  }
+  pub fn len(&self) -> usize {
+    self.0.0.len()
+  }
+  pub fn is_empty(&self) -> bool {
+    self.0.0.is_empty()
+  }
+  pub fn ptr_eq(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.0, &other.0)
+  }
+}
+impl From<Vec<u8>> for SecretBytes {
+  fn from(bytes: Vec<u8>) -> Self {
+    Self::new(bytes)
+  }
+}
+impl AsRef<[u8]> for SecretBytes {
+  fn as_ref(&self) -> &[u8] {
+    self.as_slice()
+  }
+}
+impl Deref for SecretBytes {
+  type Target = [u8];
+  fn deref(&self) -> &Self::Target {
+    self.as_slice()
+  }
+}
+impl fmt::Debug for SecretBytes {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("[REDACTED]")
+  }
+}
+impl Serialize for SecretBytes {
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    self.0.0.serialize(serializer)
+  }
+}
+impl<'de> Deserialize<'de> for SecretBytes {
+  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    Vec::<u8>::deserialize(deserializer).map(Self::new)
+  }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum TlsVersion {
   Tls12,
@@ -8,9 +70,9 @@ pub enum TlsVersion {
 }
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ClientIdentity {
-  Pem { cert_chain_pem: Vec<u8>, private_key_pem: Vec<u8> },
-  PemBundle(Vec<u8>),
-  Der { cert_chain_der: Vec<Vec<u8>>, private_key_der: Vec<u8> },
+  Pem { cert_chain_pem: Vec<u8>, private_key_pem: SecretBytes },
+  PemBundle(SecretBytes),
+  Der { cert_chain_der: Vec<Vec<u8>>, private_key_der: SecretBytes },
 }
 impl fmt::Debug for ClientIdentity {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -23,13 +85,13 @@ impl fmt::Debug for ClientIdentity {
 }
 impl ClientIdentity {
   pub fn from_pem(c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
-    Self::Pem { cert_chain_pem: c.into(), private_key_pem: k.into() }
+    Self::Pem { cert_chain_pem: c.into(), private_key_pem: SecretBytes::new(k) }
   }
   pub fn from_pem_bundle(p: impl Into<Vec<u8>>) -> Self {
-    Self::PemBundle(p.into())
+    Self::PemBundle(SecretBytes::new(p))
   }
   pub fn from_der(c: Vec<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
-    Self::Der { cert_chain_der: c, private_key_der: k.into() }
+    Self::Der { cert_chain_der: c, private_key_der: SecretBytes::new(k) }
   }
 }
 #[derive(Debug, Default)]
@@ -99,7 +161,49 @@ impl HttpTlsConfig {
     Ok(())
   }
   pub fn digest(&self) -> [u8; 32] {
-    *self.cached_digest.0.get_or_init(|| *cordis_integrity::blake3_hash(cordis_integrity::codec::encode_postcard(self).as_deref().unwrap_or(&[])).as_bytes())
+    *self.cached_digest.0.get_or_init(|| {
+      let mut h = cordis_integrity::Blake3Hasher::new();
+      h.update(b"cordis-http:tls-config:v1");
+      h.update(&[u8::from(self.require_pq_kex), u8::from(self.use_webpki_roots)]);
+      h.update(&(self.session_cache_capacity as u64).to_le_bytes());
+      let enc_ver = |v: Option<TlsVersion>| match v {
+        None => 0u8,
+        Some(TlsVersion::Tls12) => 1u8,
+        Some(TlsVersion::Tls13) => 2u8,
+      };
+      h.update(&[enc_ver(self.min_tls_version), enc_ver(self.max_tls_version)]);
+      h.update(&(self.custom_ca_certs_pem.len() as u64).to_le_bytes());
+      for cert in &self.custom_ca_certs_pem {
+        h.update_len_prefixed(cert);
+      }
+      h.update(&(self.custom_ca_certs_der.len() as u64).to_le_bytes());
+      for cert in &self.custom_ca_certs_der {
+        h.update_len_prefixed(cert);
+      }
+      match &self.client_identity {
+        None => {
+          h.update(&[0u8]);
+        }
+        Some(ClientIdentity::Pem { cert_chain_pem, private_key_pem }) => {
+          h.update(&[1u8]);
+          h.update_len_prefixed(cert_chain_pem);
+          h.update_len_prefixed(private_key_pem.as_slice());
+        }
+        Some(ClientIdentity::PemBundle(bundle)) => {
+          h.update(&[2u8]);
+          h.update_len_prefixed(bundle.as_slice());
+        }
+        Some(ClientIdentity::Der { cert_chain_der, private_key_der }) => {
+          h.update(&[3u8]);
+          h.update(&(cert_chain_der.len() as u64).to_le_bytes());
+          for cert in cert_chain_der {
+            h.update_len_prefixed(cert);
+          }
+          h.update_len_prefixed(private_key_der.as_slice());
+        }
+      }
+      *h.finalize().as_bytes()
+    })
   }
 }
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
@@ -179,10 +283,10 @@ mod native {
     let mut cfg = match &tls.client_identity {
       Some(id) => {
         let (c, k) = match id {
-          ClientIdentity::Pem { cert_chain_pem: c, private_key_pem: k } => (parse_pem_certs(c)?, parse_pem_private_key(k)?),
-          ClientIdentity::PemBundle(p) => (parse_pem_certs(p)?, parse_pem_private_key(p)?),
+          ClientIdentity::Pem { cert_chain_pem: c, private_key_pem: k } => (parse_pem_certs(c)?, parse_pem_private_key(k.as_slice())?),
+          ClientIdentity::PemBundle(p) => (parse_pem_certs(p.as_slice())?, parse_pem_private_key(p.as_slice())?),
           ClientIdentity::Der { cert_chain_der: cs, private_key_der: k } if !cs.is_empty() => {
-            (cs.iter().cloned().map(CertificateDer::from).collect(), PrivateKeyDer::try_from(k.clone()).map_err(|e| HttpError::config_error(format!("invalid client key DER: {e}")))?)
+            (cs.iter().cloned().map(CertificateDer::from).collect(), PrivateKeyDer::try_from(k.as_slice().to_vec()).map_err(|e| HttpError::config_error(format!("invalid client key DER: {e}")))?)
           }
           ClientIdentity::Der { .. } => return Err(HttpError::config_error("client identity DER cert chain is empty")),
         };

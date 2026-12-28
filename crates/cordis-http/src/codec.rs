@@ -3,7 +3,7 @@ use crate::error::{HttpError, HttpErrorCode};
 use bytes::Bytes;
 use futures_util::stream::{self, Stream, StreamExt};
 use std::io::{self, Write};
-use std::{cell::RefCell, pin::Pin, sync::Mutex};
+use std::{cell::RefCell, pin::Pin, thread::LocalKey};
 const DECOMPRESS_OFFLOAD_THRESHOLD: usize = 8 * 1024;
 const INLINE_DECOMPRESS_BUDGET_LIMIT: usize = 64 * 1024;
 const INLINE_OFFLOAD_SENTINEL: &str = "__cordis_inline_offload__";
@@ -12,9 +12,6 @@ const ZSTD_WINDOW_LOG_MAX: u32 = 23;
 const MAX_DECOMPRESS_FRAMES: usize = 64;
 const MAX_EMPTY_DECOMPRESS_FRAMES: usize = 8;
 const STREAM_POOL_CAP: usize = 8;
-fn push_capped<T>(m: &Mutex<Vec<T>>, cap: usize, v: T) {
-  let _ = m.lock().ok().filter(|p| p.len() < cap).map(|mut p| p.push(v));
-}
 type StdBrState = brotli::BrotliState<brotli::enc::StandardAlloc, brotli::enc::StandardAlloc, brotli::enc::StandardAlloc>;
 type StdBrEnc = brotli::CompressorWriter<NativeBytesWriter>;
 fn new_brotli_state() -> StdBrState {
@@ -91,20 +88,32 @@ macro_rules! with_tls_slot {
     })
   }};
 }
-static INFLATE_STREAM_POOL: Mutex<Vec<flate2::Decompress>> = Mutex::new(Vec::new());
-static ZSTD_STREAM_POOL: Mutex<Vec<zstd::stream::raw::Decoder<'static>>> = Mutex::new(Vec::new());
-static GZIP_ENC_STREAM_POOL: Mutex<Vec<flate2::Compress>> = Mutex::new(Vec::new());
-static DEFLATE_ENC_STREAM_POOL: Mutex<Vec<flate2::Compress>> = Mutex::new(Vec::new());
-static ZSTD_ENC_STREAM_POOL: Mutex<Vec<zstd::stream::raw::Encoder<'static>>> = Mutex::new(Vec::new());
-struct PooledCodec<T: 'static>(Option<T>, &'static Mutex<Vec<T>>, fn(&mut T) -> bool);
+thread_local! {
+  static INFLATE_STREAM_POOL: RefCell<Vec<flate2::Decompress>> = const { RefCell::new(Vec::new()) };
+  static ZSTD_STREAM_POOL: RefCell<Vec<zstd::stream::raw::Decoder<'static>>> = const { RefCell::new(Vec::new()) };
+  static GZIP_ENC_STREAM_POOL: RefCell<Vec<flate2::Compress>> = const { RefCell::new(Vec::new()) };
+  static DEFLATE_ENC_STREAM_POOL: RefCell<Vec<flate2::Compress>> = const { RefCell::new(Vec::new()) };
+  static ZSTD_ENC_STREAM_POOL: RefCell<Vec<zstd::stream::raw::Encoder<'static>>> = const { RefCell::new(Vec::new()) };
+}
+struct PooledCodec<T: 'static>(Option<T>, &'static LocalKey<RefCell<Vec<T>>>, fn(&mut T) -> bool);
 impl<T: 'static> Drop for PooledCodec<T> {
   fn drop(&mut self) {
-    _ = self.0.take().map(|mut v| (self.2)(&mut v).then(|| push_capped(self.1, STREAM_POOL_CAP, v)));
+    if let Some(mut v) = self.0.take()
+      && (self.2)(&mut v)
+    {
+      let _ = self.1.try_with(|cell| {
+        if let Ok(mut pool) = cell.try_borrow_mut()
+          && pool.len() < STREAM_POOL_CAP
+        {
+          pool.push(v);
+        }
+      });
+    }
   }
 }
 impl<T: 'static> PooledCodec<T> {
-  fn acquire<E>(pool: &'static Mutex<Vec<T>>, reset: fn(&mut T) -> bool, make: impl FnOnce() -> Result<T, E>) -> Result<Self, E> {
-    let reused = pool.lock().ok().and_then(|mut p| p.pop());
+  fn acquire<E>(pool: &'static LocalKey<RefCell<Vec<T>>>, reset: fn(&mut T) -> bool, make: impl FnOnce() -> Result<T, E>) -> Result<Self, E> {
+    let reused = pool.try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut p| p.pop())).ok().flatten();
     Ok(Self(Some(reused.map_or_else(make, Ok)?), pool, reset))
   }
   fn get_mut(&mut self) -> Option<&mut T> {

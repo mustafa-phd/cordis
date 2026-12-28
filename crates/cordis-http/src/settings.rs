@@ -219,6 +219,10 @@ impl RequestConfig {
   pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut self, p: I) -> Self {
     (self.body = RequestBody::form_pairs(p), self).1
   }
+  pub fn multipart(mut self, form: crate::multipart::Form) -> Self {
+    self.body = RequestBody::multipart(form);
+    self
+  }
   pub fn try_clone(&self) -> Option<Self> {
     let (body, method, config, params, signal, pinned_addrs, on_redirect) =
       (self.body.try_clone_replayable()?, self.method.clone(), self.config.clone(), self.params.clone(), self.signal.clone(), self.pinned_addrs.clone(), self.on_redirect.clone());

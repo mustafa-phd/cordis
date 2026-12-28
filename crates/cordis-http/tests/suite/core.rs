@@ -1818,8 +1818,9 @@ async fn fluent_config_builders_timeout_drop_and_connect_codec() {
   #[cfg(feature = "tls")]
   for &raw_resp in &[b"HTTP/2.0 200 OK\r\n\r\n".as_slice(), b"HTTP/1.1 200 OK\nX-Bare: 1\r\n\r\n", b"HTTP/1.1 200 OK\r\nBad Header: 1\r\n\r\n", b"HTTP/1.1 99 OK\r\n\r\n"] {
     let proxy = spawn_raw_once_server(raw_resp.to_vec()).await;
-    let (ctx, http) = single_worker_http(HttpConfig::new().proxy(ProxyConfig::http(proxy.url())));
-    assert_err_code(&http.get("https://example.invalid:443/test").send().await.unwrap_err(), HttpErrorCode::DnsError);
+    let (ctx, http) = single_worker_http(HttpConfig::new().proxy(ProxyConfig::https(proxy.url())));
+    assert_err_code(&http.get("https://example.invalid:443/test").send().await.unwrap_err(), HttpErrorCode::ProtocolError);
+    assert_eq!(proxy.accepted_conns(), 1);
     ctx.fiber().dispose().await.unwrap();
   }
 }

@@ -6,7 +6,13 @@ use std::{borrow::Cow, fmt, net::SocketAddr, pin::Pin, sync::Arc, sync::Mutex, s
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
 pub fn bytes_to_native(data: Bytes) -> ntex::util::Bytes {
-  if data.is_empty() { ntex::util::Bytes::new() } else { ntex::util::Bytes::copy_from_slice(&data) }
+  if data.is_empty() {
+    return ntex::util::Bytes::new();
+  }
+  match data.try_into_mut() {
+    Ok(bm) => ntex::util::Bytes::from(Vec::from(bm)),
+    Err(shared) => ntex::util::Bytes::copy_from_slice(&shared),
+  }
 }
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
@@ -154,6 +160,9 @@ impl RequestBody {
   }
   pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(pairs: I) -> Self {
     Self::encoded_bytes(url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish().into_bytes(), "application/x-www-form-urlencoded")
+  }
+  pub fn multipart(form: crate::multipart::Form) -> Self {
+    form.into_body()
   }
   pub fn content_length(&self) -> Option<u64> {
     self.as_bytes().map(|b| b.len() as u64).or(match self {
