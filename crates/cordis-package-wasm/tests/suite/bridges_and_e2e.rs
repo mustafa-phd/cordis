@@ -1885,8 +1885,8 @@ async fn server_bridge_route_validation_and_pooled_streaming_affinity() {
   let mut collected = Vec::new();
   for _ in 0..2 {
     let res = server.inject(Request::new("GET", "/stream", Headers::new(), None, BodyLimit::default())).await;
-    let FinalizedBody::Stream { stream: st, .. } = res.body else { panic!() };
-    let (mut stream, mut buf) = (st.into_inner().unwrap(), Vec::new());
+    let FinalizedBody::Stream { mut stream, .. } = res.body else { panic!() };
+    let mut buf = Vec::new();
     while let Some(c) = stream.next().await {
       buf.extend_from_slice(&c.unwrap());
     }
@@ -1894,8 +1894,7 @@ async fn server_bridge_route_validation_and_pooled_streaming_affinity() {
   }
   assert_eq!(collected, ["init1-mid1-end1", "init2-mid2-end2"]);
   let res3 = server.inject(Request::new("GET", "/stream", Headers::new(), None, BodyLimit::default())).await;
-  let FinalizedBody::Stream { stream: st3, .. } = res3.body else { panic!() };
-  let mut stream3 = st3.into_inner().unwrap();
+  let FinalizedBody::Stream { stream: mut stream3, .. } = res3.body else { panic!() };
   assert_eq!(&stream3.next().await.unwrap().unwrap()[..], b"init1-");
   drop(stream3);
   crate::common::wait_until(&close_notify, Duration::from_secs(2), "stream_close on drop", || !closed_ids.lock().unwrap().is_empty()).await;
@@ -1984,8 +1983,8 @@ async fn inbound_streaming_large_body_reject_ownership_duplex_and_limit_e2e() {
   let duplex_expected: Vec<u8> = duplex_in.iter().map(u8::to_ascii_uppercase).collect();
   let duplex_resp = server.inject(Request::new("POST", "/duplex-echo", Headers::new(), Some(duplex_in), BodyLimit::from_bytes(usize::MAX))).await;
   assert_eq!(duplex_resp.status, 200);
-  let FinalizedBody::Stream { stream, .. } = duplex_resp.body else { panic!() };
-  let (mut stream, mut collected) = (stream.into_inner().unwrap(), Vec::new());
+  let FinalizedBody::Stream { mut stream, .. } = duplex_resp.body else { panic!() };
+  let mut collected = Vec::new();
   while let Some(chunk) = stream.next().await {
     collected.extend_from_slice(&chunk.unwrap());
   }

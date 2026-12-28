@@ -1770,6 +1770,7 @@ async fn fluent_config_builders_timeout_drop_and_connect_codec() {
       block_private_ips: Some(true),
       allow_loopback: Some(true),
       https_only: Some(true),
+      http_version: None,
       auto_decompress: Some(false),
       max_decompression_ratio: Some(50),
       proxy: Some(proxy.clone()),
@@ -2654,3 +2655,102 @@ http_test!(decompress_bytes_layers_enforces_ratio_budget_and_error_reasons, {
     "decompressed body exceeded safety ratio",
   );
 });
+
+#[test]
+fn http_version_policy_config_serde_schema_merge_and_builders() {
+  use cordis_http::HttpVersionPolicy;
+  use cordis_spec::ConfigValue;
+
+  assert_eq!(HttpVersionPolicy::default(), HttpVersionPolicy::Auto);
+  let def = HttpConfig::new();
+  assert!(def.is_empty());
+  assert_eq!(def.effective_http_version(), HttpVersionPolicy::Auto);
+
+  let c1 = HttpConfig::new().http1_only();
+  let c2 = HttpConfig::new().http2_only();
+  let c3 = HttpConfig::new().http2_prior_knowledge();
+  let ca = HttpConfig::new().http_version(HttpVersionPolicy::Auto);
+  assert!(!c1.is_empty() && !c2.is_empty() && !c3.is_empty() && !ca.is_empty());
+  assert_eq!(
+    (c1.effective_http_version(), c2.effective_http_version(), c3.effective_http_version(), ca.effective_http_version()),
+    (HttpVersionPolicy::Http1Only, HttpVersionPolicy::Http2Only, HttpVersionPolicy::Http2PriorKnowledge, HttpVersionPolicy::Auto)
+  );
+
+  // Merge and merge_all precedence
+  assert_eq!(c1.merge(&HttpConfig::new()).http_version, Some(HttpVersionPolicy::Http1Only));
+  assert_eq!(c1.merge(&c2).http_version, Some(HttpVersionPolicy::Http2Only));
+  assert_eq!(HttpConfig::merge_all([&c1, &c2, &c3]).http_version, Some(HttpVersionPolicy::Http2PriorKnowledge));
+  assert_eq!(HttpConfig::merge_all([&c3, &ca]).http_version, Some(HttpVersionPolicy::Auto));
+
+  // Postcard roundtrip
+  for policy in [HttpVersionPolicy::Auto, HttpVersionPolicy::Http1Only, HttpVersionPolicy::Http2Only, HttpVersionPolicy::Http2PriorKnowledge] {
+    let cfg = HttpConfig::new().http_version(policy);
+    validate_http_config(&cfg).unwrap();
+    let rt: HttpConfig = from_postcard_bytes(&to_postcard_bytes(&cfg).unwrap()).unwrap();
+    assert_eq!(rt, cfg);
+  }
+
+  // RequestConfig builders & try_clone
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    let r1 = RequestConfig::new().http1_only();
+    let r2 = RequestConfig::new().http2_only();
+    let r3 = RequestConfig::new().http2_prior_knowledge();
+    assert_eq!(
+      (r1.config.http_version, r2.config.http_version, r3.config.http_version),
+      (Some(HttpVersionPolicy::Http1Only), Some(HttpVersionPolicy::Http2Only), Some(HttpVersionPolicy::Http2PriorKnowledge))
+    );
+    assert_eq!(r2.try_clone().unwrap().config.http_version, Some(HttpVersionPolicy::Http2Only));
+  }
+
+  // Schema validation
+  let schema = cordis_http::config_schema();
+  for valid in ["auto", "http1_only", "http2_only", "http2_prior_knowledge"] {
+    let mut obj = cordis_spec::ConfigObject::new();
+    obj.insert("http_version", ConfigValue::String(valid.into()));
+    assert!(schema.validate(&ConfigValue::Object(obj)).is_ok(), "schema should accept {valid}");
+  }
+  let mut bad = cordis_spec::ConfigObject::new();
+  bad.insert("http_version", ConfigValue::String("http3_only".into()));
+  assert!(schema.validate(&ConfigValue::Object(bad)).is_err());
+
+  #[cfg(feature = "json")]
+  {
+    for (policy, expected) in [
+      (HttpVersionPolicy::Auto, "\"auto\""),
+      (HttpVersionPolicy::Http1Only, "\"http1_only\""),
+      (HttpVersionPolicy::Http2Only, "\"http2_only\""),
+      (HttpVersionPolicy::Http2PriorKnowledge, "\"http2_prior_knowledge\""),
+    ] {
+      assert_eq!(serde_json::to_string(&policy).unwrap(), expected);
+      assert_eq!(serde_json::from_str::<HttpVersionPolicy>(expected).unwrap(), policy);
+    }
+  }
+
+  #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+  {
+    use cordis_http::{cached_http_rustls_client_config_for_version, cached_http_rustls_client_config_with_digest};
+    let tls = HttpTlsConfig::new().with_session_cache_capacity(73);
+    let (c_auto, d_auto) = cached_http_rustls_client_config_for_version(&tls, HttpVersionPolicy::Auto).unwrap();
+    let (c_h1, d_h1) = cached_http_rustls_client_config_for_version(&tls, HttpVersionPolicy::Http1Only).unwrap();
+    let (c_h2, d_h2) = cached_http_rustls_client_config_for_version(&tls, HttpVersionPolicy::Http2Only).unwrap();
+    let (c_pk, d_pk) = cached_http_rustls_client_config_for_version(&tls, HttpVersionPolicy::Http2PriorKnowledge).unwrap();
+    assert_eq!(d_auto, d_h1);
+    assert_eq!(d_h1, d_h2);
+    assert_eq!(d_h2, d_pk);
+    assert_eq!(c_auto.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+    assert_eq!(c_h1.alpn_protocols, vec![b"http/1.1".to_vec()]);
+    assert_eq!(c_h2.alpn_protocols, vec![b"h2".to_vec()]);
+    assert_eq!(c_pk.alpn_protocols, vec![b"h2".to_vec()]);
+    assert!(!Arc::ptr_eq(&c_auto, &c_h1) && !Arc::ptr_eq(&c_auto, &c_h2) && !Arc::ptr_eq(&c_h1, &c_h2));
+    // Existing helpers delegate to Auto
+    let (c_def_d, _) = cached_http_rustls_client_config_with_digest(&tls).unwrap();
+    let c_def = cached_http_rustls_client_config(&tls).unwrap();
+    assert!(Arc::ptr_eq(&c_auto, &c_def_d) && Arc::ptr_eq(&c_auto, &c_def));
+    // Second lookup hits LRU cache per policy
+    let hits_before = validated_tls_cache_hits();
+    let (c_h1_again, _) = cached_http_rustls_client_config_for_version(&tls, HttpVersionPolicy::Http1Only).unwrap();
+    assert!(Arc::ptr_eq(&c_h1, &c_h1_again));
+    assert!(validated_tls_cache_hits() > hits_before);
+  }
+}

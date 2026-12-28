@@ -209,7 +209,7 @@ pub use native::*;
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 mod native {
   use super::{ClientIdentity, HttpTlsConfig, TlsVersion};
-  use crate::error::HttpError;
+  use crate::{error::HttpError, settings::HttpVersionPolicy};
   use cordis_core::LruCache;
   use rustls::{
     ClientConfig, NamedGroup, RootCertStore, client::ClientConfig as RustlsClientConfig, client::ClientSessionMemoryCache, crypto::CryptoProvider, pki_types::CertificateDer, pki_types::PrivateKeyDer,
@@ -219,7 +219,9 @@ mod native {
   pub const DEFAULT_VALIDATED_TLS_CACHE_CAPACITY: usize = 64;
   static BUILDS: AtomicU64 = AtomicU64::new(0);
   static HITS: AtomicU64 = AtomicU64::new(0);
-  static CACHE: LazyLock<Mutex<LruCache<[u8; 32], Arc<RustlsClientConfig>>>> = LazyLock::new(|| Mutex::new(LruCache::with_capacity(DEFAULT_VALIDATED_TLS_CACHE_CAPACITY)));
+  type TlsCacheKey = ([u8; 32], HttpVersionPolicy);
+  type TlsConfigCache = LruCache<TlsCacheKey, Arc<RustlsClientConfig>>;
+  static CACHE: LazyLock<Mutex<TlsConfigCache>> = LazyLock::new(|| Mutex::new(LruCache::with_capacity(DEFAULT_VALIDATED_TLS_CACHE_CAPACITY)));
   pub fn validated_tls_cache_builds() -> u64 {
     BUILDS.load(Ordering::Relaxed)
   }
@@ -250,14 +252,23 @@ mod native {
     });
     Arc::clone(if require_pq_kex { &PQ } else { &DEF })
   }
-  pub fn cached_http_rustls_client_config_with_digest(tls: &HttpTlsConfig) -> Result<(Arc<RustlsClientConfig>, [u8; 32]), HttpError> {
+  pub fn cached_http_rustls_client_config_for_version(tls: &HttpTlsConfig, version: HttpVersionPolicy) -> Result<(Arc<RustlsClientConfig>, [u8; 32]), HttpError> {
     let dig = tls.digest();
-    if let Some(hit) = CACHE.lock().ok().and_then(|mut g| g.get(&dig).cloned()) {
+    let key = (dig, version);
+    if let Some(hit) = CACHE.lock().ok().and_then(|mut g| g.get(&key).cloned()) {
       return (HITS.fetch_add(1, Ordering::Relaxed), Ok((hit, dig))).1;
     }
-    let built = build_rustls_client_config(tls, vec![b"h2".to_vec(), b"http/1.1".to_vec()])?;
+    let alpn = match version {
+      HttpVersionPolicy::Auto => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+      HttpVersionPolicy::Http1Only => vec![b"http/1.1".to_vec()],
+      HttpVersionPolicy::Http2Only | HttpVersionPolicy::Http2PriorKnowledge => vec![b"h2".to_vec()],
+    };
+    let built = build_rustls_client_config(tls, alpn)?;
     BUILDS.fetch_add(1, Ordering::Relaxed);
-    Ok((CACHE.lock().ok().map_or(built.clone(), |mut g| g.get(&dig).cloned().unwrap_or_else(|| (g.insert(dig, Arc::clone(&built)), built).1)), dig))
+    Ok((CACHE.lock().ok().map_or(built.clone(), |mut g| g.get(&key).cloned().unwrap_or_else(|| (g.insert(key, Arc::clone(&built)), built).1)), dig))
+  }
+  pub fn cached_http_rustls_client_config_with_digest(tls: &HttpTlsConfig) -> Result<(Arc<RustlsClientConfig>, [u8; 32]), HttpError> {
+    cached_http_rustls_client_config_for_version(tls, HttpVersionPolicy::Auto)
   }
   pub fn build_rustls_client_config(tls: &HttpTlsConfig, alpn: Vec<Vec<u8>>) -> Result<Arc<RustlsClientConfig>, HttpError> {
     static ALL: [&rustls::SupportedProtocolVersion; 2] = [&rustls::version::TLS13, &rustls::version::TLS12];

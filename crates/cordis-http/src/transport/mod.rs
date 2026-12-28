@@ -4,7 +4,7 @@ use crate::{
   headers::HttpHeaders,
   proxy::ResolvedProxy,
   security::HttpTlsConfig,
-  settings::RedirectMode,
+  settings::{HttpVersionPolicy, RedirectMode},
 };
 use cordis_core::AbortSignal;
 use std::{borrow::Cow, future::Future, net::SocketAddr, pin::Pin, sync::Arc};
@@ -36,6 +36,7 @@ pub struct FetchInit {
   pub allow_loopback: bool,
   pub tls: Option<Arc<HttpTlsConfig>>,
   pub proxy: Option<ResolvedProxy>,
+  pub http_version: HttpVersionPolicy,
   pub unix_socket: Option<String>,
 }
 pub type FetchFuture = Pin<Box<dyn Future<Output = Result<HttpResponse, HttpError>> + Send>>;

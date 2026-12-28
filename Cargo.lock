@@ -492,6 +492,7 @@ dependencies = [
  "cordis-spec",
  "flate2",
  "futures-util",
+ "getrandom 0.4.4",
  "httparse",
  "httpdate",
  "ipnet",
@@ -505,6 +506,7 @@ dependencies = [
  "tokio",
  "url",
  "webpki-roots",
+ "zeroize",
  "zstd",
 ]
 

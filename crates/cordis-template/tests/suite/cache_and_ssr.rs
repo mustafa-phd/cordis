@@ -1740,10 +1740,9 @@ async fn ssr_head_and_slot_resolver_enforce_timeouts_error_modes_output_limit_an
     let body = match resp.body {
       cordis_server::FinalizedBody::Empty | cordis_server::FinalizedBody::Head { .. } => String::new(),
       cordis_server::FinalizedBody::Bytes(b) => String::from_utf8(b.to_vec()).unwrap(),
-      cordis_server::FinalizedBody::Stream { stream, .. } => {
-        let mut s = stream.into_inner().unwrap();
+      cordis_server::FinalizedBody::Stream { mut stream, .. } => {
         let mut out = Vec::new();
-        while let Some(chunk) = s.next().await {
+        while let Some(chunk) = stream.next().await {
           match chunk {
             Ok(b) => out.extend_from_slice(&b),
             Err(err) => stream_errors.push(err.to_string()),
@@ -2224,9 +2223,8 @@ async fn mounted_routes_share_single_unified_render_timeout_deadline_across_phas
     use futures_util::StreamExt as _;
     let resp = server_s.inject(crate::get_req("/two-phase-stream")).await;
     let mut stream_err = false;
-    if let cordis_server::FinalizedBody::Stream { stream, .. } = resp.body {
-      let mut s = stream.into_inner().unwrap();
-      while let Some(chunk) = s.next().await {
+    if let cordis_server::FinalizedBody::Stream { mut stream, .. } = resp.body {
+      while let Some(chunk) = stream.next().await {
         if chunk.is_err() {
           stream_err = true;
         }

@@ -3441,3 +3441,210 @@ http_test!(unix_domain_socket_get_post_keepalive_isolation_validation_ssrf_and_r
     let _ = h.await;
   }
 });
+
+http_test!(http_version_policy_h1_only_strict_h2_h2c_tcp_uds_overrides_and_pool_isolation, {
+  use cordis_http::{HttpVersionPolicy, ProxyConfig};
+  use ntex::http::{HttpService, Request as NtexReq, Response as NtexResp, Version as NtexVer};
+
+  struct H2cTestServer {
+    server: ntex::server::Server,
+    system: ntex::rt::System,
+    thread: Option<std::thread::JoinHandle<()>>,
+  }
+  impl H2cTestServer {
+    fn spawn_tcp() -> (Self, u16) {
+      let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+      let port = listener.local_addr().unwrap().port();
+      let (tx, rx) = std::sync::mpsc::channel();
+      let thread = std::thread::Builder::new()
+        .name("cordis-h2c-tcp-test".into())
+        .spawn(move || {
+          ntex::rt::System::new("cordis-h2c-tcp-test", ntex::rt::DefaultRuntime).block_on(async move {
+            let srv = ntex::server::build()
+              .workers(1)
+              .disable_signals()
+              .listen("h2c-tcp", listener, ntex::SharedCfg::default(), async |_| {
+                HttpService::h2(async |mut req: NtexReq| -> Result<NtexResp, std::io::Error> {
+                  let mut body = Vec::new();
+                  while let Some(chunk) = req.payload().next().await {
+                    let c = chunk.map_err(|e| std::io::Error::other(e.to_string()))?;
+                    body.extend_from_slice(&c);
+                  }
+                  let proto = if req.version() == NtexVer::HTTP_2 { "HTTP/2.0" } else { "OTHER" };
+                  let payload = format!("h2c-tcp:{proto}:{}:{}:{}", req.method(), req.path(), String::from_utf8_lossy(&body));
+                  Ok(NtexResp::Ok().header("x-proto", proto).body(payload))
+                })
+              })
+              .unwrap()
+              .run();
+            let _ = tx.send((srv.clone(), ntex::rt::System::current()));
+            let _ = srv.await;
+          });
+        })
+        .unwrap();
+      let (server, system) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+      (Self { server, system, thread: Some(thread) }, port)
+    }
+
+    #[cfg(unix)]
+    fn spawn_uds(path: std::path::PathBuf) -> Self {
+      let _ = std::fs::remove_file(&path);
+      let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+      let (tx, rx) = std::sync::mpsc::channel();
+      let thread = std::thread::Builder::new()
+        .name("cordis-h2c-uds-test".into())
+        .spawn(move || {
+          ntex::rt::System::new("cordis-h2c-uds-test", ntex::rt::DefaultRuntime).block_on(async move {
+            let srv = ntex::server::build()
+              .workers(1)
+              .disable_signals()
+              .listen_uds("h2c-uds", listener, ntex::SharedCfg::default(), async |_| {
+                HttpService::h2(async |mut req: NtexReq| -> Result<NtexResp, std::io::Error> {
+                  let mut body = Vec::new();
+                  while let Some(chunk) = req.payload().next().await {
+                    let c = chunk.map_err(|e| std::io::Error::other(e.to_string()))?;
+                    body.extend_from_slice(&c);
+                  }
+                  let proto = if req.version() == NtexVer::HTTP_2 { "HTTP/2.0" } else { "OTHER" };
+                  let payload = format!("h2c-uds:{proto}:{}:{}:{}", req.method(), req.path(), String::from_utf8_lossy(&body));
+                  Ok(NtexResp::Ok().header("x-proto", proto).body(payload))
+                })
+              })
+              .unwrap()
+              .run();
+            let _ = tx.send((srv.clone(), ntex::rt::System::current()));
+            let _ = srv.await;
+          });
+        })
+        .unwrap();
+      let (server, system) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+      Self { server, system, thread: Some(thread) }
+    }
+
+    async fn shutdown(mut self) {
+      let _ = self.server.stop(false).await;
+      self.system.stop();
+      if let Some(t) = self.thread.take() {
+        let _ = tokio::task::spawn_blocking(move || {
+          let _ = t.join();
+        })
+        .await;
+      }
+    }
+  }
+  impl Drop for H2cTestServer {
+    fn drop(&mut self) {
+      drop(self.server.stop(false));
+      self.system.stop();
+      if let Some(t) = self.thread.take() {
+        let _ = t.join();
+      }
+    }
+  }
+
+  // 1. Cleartext h2c (Http2PriorKnowledge) over TCP
+  let (h2c_tcp, tcp_port) = H2cTestServer::spawn_tcp();
+  let (ctx_h2c, http_h2c) = single_worker_http(HttpConfig::new().http2_prior_knowledge());
+  let g_tcp = http_h2c.get(format!("http://127.0.0.1:{tcp_port}/hello")).send().await.unwrap();
+  assert_eq!((g_tcp.status, g_tcp.version(), g_tcp.headers.get("x-proto")), (200, Some(HttpVersion::Http2), Some("HTTP/2.0")));
+  assert_eq!(g_tcp.text().await.unwrap(), "h2c-tcp:HTTP/2.0:GET:/hello:");
+  let p_tcp = http_h2c.post(format!("http://127.0.0.1:{tcp_port}/echo")).body("cleartext-h2c").send().await.unwrap();
+  assert_eq!((p_tcp.status, p_tcp.version(), p_tcp.text().await.unwrap().as_str()), (200, Some(HttpVersion::Http2), "h2c-tcp:HTTP/2.0:POST:/echo:cleartext-h2c"));
+
+  // Per-request Http2PriorKnowledge override on an Auto client
+  let (ctx_auto, http_auto) = single_worker_http(HttpConfig::new());
+  let ov_tcp = http_auto.get(format!("http://127.0.0.1:{tcp_port}/override")).http2_prior_knowledge().send().await.unwrap();
+  assert_eq!((ov_tcp.status, ov_tcp.version(), ov_tcp.text().await.unwrap().as_str()), (200, Some(HttpVersion::Http2), "h2c-tcp:HTTP/2.0:GET:/override:"));
+
+  // 2. Reject Http2Only on plaintext http:// URLs with ConfigError
+  let err_plain_h2 = http_auto.get(format!("http://127.0.0.1:{tcp_port}/nope")).http2_only().send().await.unwrap_err();
+  assert_err_code(&err_plain_h2, HttpErrorCode::ConfigError);
+
+  // 3. Reject Http2PriorKnowledge through non-CONNECT plaintext HTTP proxy with ConfigError
+  let err_proxy_h2c = http_auto.get(format!("http://127.0.0.1:{tcp_port}/via-proxy")).proxy(ProxyConfig::http("http://127.0.0.1:8080")).http2_prior_knowledge().send().await.unwrap_err();
+  assert_err_code(&err_proxy_h2c, HttpErrorCode::ConfigError);
+
+  // 4. Cleartext h2c (Http2PriorKnowledge) over Unix socket
+  #[cfg(unix)]
+  {
+    let dir = crate::common::TempDir::new("cordis-h2c-uds");
+    let sock = dir.path().join("h2c.sock");
+    let sock_str = sock.to_str().unwrap().to_owned();
+    let h2c_uds = H2cTestServer::spawn_uds(sock);
+    let g_uds = http_auto.get("http://localhost/uds-ping").unix_socket(&sock_str).http2_prior_knowledge().send().await.unwrap();
+    assert_eq!((g_uds.status, g_uds.version(), g_uds.remote_addr()), (200, Some(HttpVersion::Http2), None));
+    assert_eq!(g_uds.text().await.unwrap(), "h2c-uds:HTTP/2.0:GET:/uds-ping:");
+    let p_uds = http_auto.post("http://localhost/uds-echo").unix_socket(&sock_str).http_version(HttpVersionPolicy::Http2PriorKnowledge).body("uds-h2c-body").send().await.unwrap();
+    assert_eq!((p_uds.status, p_uds.version(), p_uds.text().await.unwrap().as_str()), (200, Some(HttpVersion::Http2), "h2c-uds:HTTP/2.0:POST:/uds-echo:uds-h2c-body"));
+    // Reject Http2Only on plaintext UDS http://
+    let err_uds_h2 = http_auto.get("http://localhost/uds-nope").unix_socket(&sock_str).http2_only().send().await.unwrap_err();
+    assert_err_code(&err_uds_h2, HttpErrorCode::ConfigError);
+    h2c_uds.shutdown().await;
+  }
+
+  ctx_h2c.fiber().dispose().await.unwrap();
+  ctx_auto.fiber().dispose().await.unwrap();
+  h2c_tcp.shutdown().await;
+
+  // 5. TLS ALPN: Http1Only, strict Http2Only (success + rejection on H1-only & no-ALPN servers), per-request overrides, and pool isolation
+  #[cfg(feature = "tls")]
+  {
+    let srv_both = TestH2Server::spawn(vec![b"h2".to_vec(), b"http/1.1".to_vec()], 1);
+    let srv_h1_only = TestH2Server::spawn(vec![b"http/1.1".to_vec()], 1);
+    let mut no_alpn_cfg = (*build_default_tls_server_config()).clone();
+    no_alpn_cfg.alpn_protocols.clear();
+    let srv_no_alpn = spawn_tls_raw_server(Arc::new(no_alpn_cfg), |stream| {
+      use std::io::Read;
+      let mut buf = [0u8; 512];
+      let _ = stream.read(&mut buf);
+      let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nHTTP/1.1");
+    })
+    .await;
+    let url_both = format!("https://127.0.0.1:{}/version", srv_both.port);
+
+    // Single-worker transport with keep_alive enabled to verify pool isolation across policies on the same authority
+    let (ctx_tls, http_tls) = http_with_ntex(HttpConfig::new().keep_alive(true), NtexTransportConfig::new().workers(1).pool_limit(16).tls(test_tls_config()));
+
+    // Auto negotiates HTTP/2
+    let r_auto = http_tls.get(&url_both).send().await.unwrap();
+    assert_eq!((r_auto.status, r_auto.version(), r_auto.headers.get("x-proto")), (200, Some(HttpVersion::Http2), Some("HTTP/2.0")));
+
+    // Per-request Http1Only on same URL must NOT reuse pooled H2 connection; negotiates HTTP/1.1
+    let r_h1 = http_tls.get(&url_both).http1_only().send().await.unwrap();
+    assert_eq!((r_h1.status, r_h1.version(), r_h1.headers.get("x-proto")), (200, Some(HttpVersion::Http11), Some("HTTP/1.1")));
+
+    // Per-request Http2Only on same URL must NOT reuse pooled H1 connection; negotiates HTTP/2
+    let r_h2 = http_tls.get(&url_both).http2_only().send().await.unwrap();
+    assert_eq!((r_h2.status, r_h2.version(), r_h2.headers.get("x-proto")), (200, Some(HttpVersion::Http2), Some("HTTP/2.0")));
+
+    // Back to Http1Only again -> still HTTP/1.1
+    let r_h1_again = http_tls.get(&url_both).http_version(HttpVersionPolicy::Http1Only).send().await.unwrap();
+    assert_eq!((r_h1_again.status, r_h1_again.version(), r_h1_again.headers.get("x-proto")), (200, Some(HttpVersion::Http11), Some("HTTP/1.1")));
+
+    // Client-level Http1Only overridden per-request to Http2Only
+    let http_h1_client = http_tls.extend(HttpConfig::new().http1_only());
+    let r_client_h1 = http_h1_client.get(&url_both).send().await.unwrap();
+    assert_eq!((r_client_h1.status, r_client_h1.version()), (200, Some(HttpVersion::Http11)));
+    let r_client_ov_h2 = http_h1_client.get(&url_both).http2_only().send().await.unwrap();
+    assert_eq!((r_client_ov_h2.status, r_client_ov_h2.version()), (200, Some(HttpVersion::Http2)));
+
+    // Strict Http2Only fails against an HTTP/1.1-only TLS server (ALPN mismatch)
+    let err_h1_srv = http_tls.get(format!("https://127.0.0.1:{}/version", srv_h1_only.port)).http2_only().send().await.unwrap_err();
+    assert!(matches!(err_h1_srv.code(), Some(HttpErrorCode::TlsProtocolError | HttpErrorCode::ProtocolError)), "expected TLS/protocol error for Http2Only against H1-only server, got {err_h1_srv:?}");
+
+    // Strict Http2Only fails against a TLS server that omits ALPN (verifies post-handshake HttpProtocol::Http2 check)
+    let err_no_alpn = http_tls.get(format!("https://127.0.0.1:{}/version", srv_no_alpn.port())).http2_only().send().await.unwrap_err();
+    assert_err_code(&err_no_alpn, HttpErrorCode::ProtocolError);
+
+    // Meanwhile Http1Only succeeds against both H1-only and no-ALPN servers
+    let ok_h1_srv = http_tls.get(format!("https://127.0.0.1:{}/version", srv_h1_only.port)).http1_only().send().await.unwrap();
+    assert_eq!((ok_h1_srv.status, ok_h1_srv.version()), (200, Some(HttpVersion::Http11)));
+    let ok_no_alpn = http_tls.get(format!("https://127.0.0.1:{}/version", srv_no_alpn.port())).http1_only().send().await.unwrap();
+    assert_eq!((ok_no_alpn.status, ok_no_alpn.version()), (200, Some(HttpVersion::Http11)));
+
+    ctx_tls.fiber().dispose().await.unwrap();
+    srv_both.shutdown().await;
+    srv_h1_only.shutdown().await;
+    drop(srv_no_alpn);
+  }
+});
