@@ -1910,7 +1910,8 @@ fn css_multi_comment_bypass_and_safe_comments() {
   for blocked in [
     "a/*1*/u/*2*/rl(https://evil.com)", "u/*1*/u/*2*/rl(x)", "b/*1*/e/*2*/xpression(1)", "v/*1*/b/*2*/e/*3*/xpression(1)", "image/*1*/-/*2*/moz-binding", "@/*1*/im/*2*/port", "@/*1*/ch/*2*/arset",
     "b/*1*/e/*2*/havior:url(x)", "v/*1*/b/*2*/script:alert(1)", "j/*1*/a/*2*/vascript:1", "d/*1*/a/*2*/ta:text/html,1", "-/*1*/webkit/*2*/-image-set(x)", "a/*1*/\\75 /*2*/rl(https://evil.com)",
-    "@/*1*/\\69 m/*2*/port", "background: a/*1*/u/*2*/rl(https://evil.com)",
+    "@/*1*/\\69 m/*2*/port", "background: a/*1*/u/*2*/rl(https://evil.com)", "@image-set(a 1x)", "@/*1*/im/*2*/age-set(a 1x)", "@url(https://evil.com)", "url  \t(https://evil.com)",
+    "url/*1*/(https://evil.com)", "behavior \t : x", "-/*1*/moz-binding", "@@import 'a.css'", "data \n :text/html,1",
   ] {
     assert!(!is_safe_css(blocked), "is_safe_css must reject multi-comment bypass: {blocked:?}");
     assert!(sanitize_style_attr(blocked).is_none(), "sanitize_style_attr must reject: {blocked:?}");
@@ -1919,7 +1920,8 @@ fn css_multi_comment_bypass_and_safe_comments() {
 
   for safe in [
     "color:/*1*/red;/*2*/margin:/*3*/0", "background:/*1*/linear-gradient(/*2*/red, blue)", "a { /*1*/ color: /*2*/ #fff; /*3*/ border: /*4*/ 1px solid black; }", "content: 'a/*1*/u/*2*/rl(x)'",
-    "font-family: /*1*/ 'Open Sans' /*2*/, sans-serif",
+    "font-family: /*1*/ 'Open Sans' /*2*/, sans-serif", "user-select: none; display: block; visibility: visible; border: 0; justify-content: center; empty-cells: hide; inline-size: 100%",
+    "-webkit-transform: translateX(0); -moz-appearance: none; import: 1; charset: utf-8; urlx(1); data-attr: 1", "url foo(1); behavior foo: 1",
   ] {
     assert!(is_safe_css(safe), "is_safe_css must allow safe multi-comment CSS: {safe:?}");
     assert_eq!(sanitize_style_attr(safe), Some(safe));
@@ -1929,12 +1931,31 @@ fn css_multi_comment_bypass_and_safe_comments() {
 
 #[test]
 fn scan_strict_entity_decoding_and_find_head_close() {
-  assert_eq!(decode_named_entity(b"amp"), Some(b'&'));
-  assert_eq!(decode_named_entity(b"dash"), Some(b'-'));
-  assert_eq!(decode_named_entity(b"lowbar"), Some(b'_'));
-  assert_eq!(decode_named_entity(b"dollar"), Some(b'$'));
-  assert_eq!(decode_named_entity(b"hyphen"), Some(b'-'));
-  assert_eq!(decode_named_entity(b"unknown"), None);
+  for (name, expected) in [
+    (&b"lt"[..], b'<'),
+    (b"gt", b'>'),
+    (b"amp", b'&'),
+    (b"tab", b'\t'),
+    (b"sol", b'/'),
+    (b"quot", b'"'),
+    (b"apos", b'\''),
+    (b"bsol", b'\\'),
+    (b"dash", b'-'),
+    (b"hyphen", b'-'),
+    (b"colon", b':'),
+    (b"dollar", b'$'),
+    (b"lowbar", b'_'),
+    (b"newline", b'\n'),
+  ] {
+    let upper: Vec<u8> = name.iter().map(u8::to_ascii_uppercase).collect();
+    let mixed: Vec<u8> = name.iter().enumerate().map(|(i, &b)| if i % 2 == 0 { b.to_ascii_uppercase() } else { b }).collect();
+    assert_eq!(decode_named_entity(name), Some(expected), "lower {:?}", core::str::from_utf8(name));
+    assert_eq!(decode_named_entity(&upper), Some(expected), "upper {:?}", core::str::from_utf8(&upper));
+    assert_eq!(decode_named_entity(&mixed), Some(expected), "mixed {:?}", core::str::from_utf8(&mixed));
+  }
+  for unknown in [&b""[..], b"a", b"lx", b"gx", b"amx", b"tax", b"sox", b"quox", b"apox", b"bsox", b"dasx", b"colox", b"hyphex", b"dollax", b"lowbax", b"newlinx", b"unknown", b"newlines"] {
+    assert_eq!(decode_named_entity(unknown), None, "expected None for {:?}", core::str::from_utf8(unknown));
+  }
 
   assert_eq!(decode_entities_strict("plain").as_deref(), Some("plain"));
   assert_eq!(decode_entities_strict("a&amp;b&dash;c&#65;&#x42;").as_deref(), Some("a&b-cAB"));
