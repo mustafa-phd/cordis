@@ -229,7 +229,7 @@ static E2E_WASM_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
   let guest_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("e2e_guest");
   let target_dir = guest_dir.join("target");
   let status = Command::new("cargo")
-    .args(["build", "--release", "--manifest-path"])
+    .args(["build", "--locked", "--release", "--manifest-path"])
     .arg(guest_dir.join("Cargo.toml"))
     .args(["--target", "wasm32-wasip2", "--target-dir"])
     .arg(&target_dir)
