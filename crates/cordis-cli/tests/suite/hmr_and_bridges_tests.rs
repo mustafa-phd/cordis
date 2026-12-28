@@ -2477,3 +2477,146 @@ async fn template_hmr_overlapping_roots_isolate_source_cache_across_order() {
     hmr.dispose();
   }
 }
+
+#[cfg(all(feature = "hmr", feature = "template"))]
+#[tokio::test]
+async fn template_hmr_rescan_preserves_compile_failed_tracked_templates_until_deleted() {
+  let dir = TestProject::new("tpl-hmr-rescan-compile-fail");
+  let tpl_root = dir.create_dir("views");
+  let page = dir.write_file("views/page.cordis", "<p>v1</p>");
+  let svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig::default()));
+  let reg = cordis_cli::TemplateServiceRegistry::new();
+  let _id = reg.register_with_root(Arc::clone(&svc), Some(tpl_root));
+  let hmr = WasmHmr::new(Context::new(), test_loader(), HmrConfig::default());
+  hmr.bind_template_registry(&reg);
+
+  assert!(hmr.rescan_all_template_caches_for_test().await.is_empty());
+  assert_eq!(tpl_html(&svc, "page.cordis"), "<p>v1</p>");
+  let known = hmr.tracked_template_known_paths(&svc.cache()).unwrap();
+  assert!(known.contains(&std::path::PathBuf::from("page.cordis")));
+
+  // Break existing tracked template and add a brand-new broken template.
+  wr(&page, "{% if unclosed %}");
+  let _brand_new_bad = dir.write_file("views/new_bad.cordis", "{% if broken %}");
+  let errs = hmr.rescan_all_template_caches_for_test().await;
+  assert!(errs.iter().any(|e| e.phase == ReloadErrorPhase::Compile && e.path.contains("page.cordis")), "missing page.cordis compile error: {errs:?}");
+  assert!(errs.iter().any(|e| e.phase == ReloadErrorPhase::Compile && e.path.contains("new_bad.cordis")), "missing new_bad.cordis compile error: {errs:?}");
+  // Last-good template stays cached and tracked; brand-new compile-failed template is NOT added to known_paths.
+  assert_eq!(tpl_html(&svc, "page.cordis"), "<p>v1</p>");
+  assert!(svc.get_by_path("new_bad.cordis").is_none());
+  let known = hmr.tracked_template_known_paths(&svc.cache()).unwrap();
+  assert!(known.contains(&std::path::PathBuf::from("page.cordis")), "compile-failed tracked template must remain in known_paths: {known:?}");
+  assert!(!known.contains(&std::path::PathBuf::from("new_bad.cordis")), "brand-new compile-failed template must not be added to known_paths: {known:?}");
+
+  // Deleting the compile-failed tracked template must now evict it on the next rescan.
+  std::fs::remove_file(&page).unwrap();
+  let _ = hmr.rescan_all_template_caches_for_test().await;
+  assert!(svc.get_by_path("page.cordis").is_none(), "deleted template must be evicted after prior compile failure");
+  let known = hmr.tracked_template_known_paths(&svc.cache()).unwrap();
+  assert!(!known.contains(&std::path::PathBuf::from("page.cordis")), "deleted template must be removed from known_paths: {known:?}");
+  assert!(!known.contains(&std::path::PathBuf::from("new_bad.cordis")));
+  hmr.dispose();
+}
+
+#[cfg(all(feature = "hmr", feature = "template"))]
+#[tokio::test]
+async fn template_hmr_rescan_preserves_tracked_templates_on_non_not_found_read_errors() {
+  let dir = TestProject::new("tpl-hmr-rescan-read-err");
+  let tpl_root = dir.create_dir("views");
+  let page = dir.write_file("views/page.cordis", "<p>v1</p>");
+  let svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig { max_source_bytes: 128, ..Default::default() }));
+  let reg = cordis_cli::TemplateServiceRegistry::new();
+  let _id = reg.register_with_root(Arc::clone(&svc), Some(tpl_root));
+  let hmr = WasmHmr::new(Context::new(), test_loader(), HmrConfig::default());
+  hmr.bind_template_registry(&reg);
+
+  assert!(hmr.rescan_all_template_caches_for_test().await.is_empty());
+  assert_eq!(tpl_html(&svc, "page.cordis"), "<p>v1</p>");
+
+  // Overwrite tracked template with oversized content (non-NotFound read error) and add a brand-new oversized file.
+  wr(&page, format!("<p>{}</p>", "x".repeat(512)));
+  let _brand_new_huge = dir.write_file("views/new_huge.cordis", format!("<p>{}</p>", "y".repeat(512)));
+  let errs = hmr.rescan_all_template_caches_for_test().await;
+  assert!(errs.iter().any(|e| e.phase == ReloadErrorPhase::Compile && e.path.contains("page.cordis")), "missing page.cordis read error: {errs:?}");
+  assert!(errs.iter().any(|e| e.phase == ReloadErrorPhase::Compile && e.path.contains("new_huge.cordis")), "missing new_huge.cordis read error: {errs:?}");
+  // Tracked template must stay cached and tracked; brand-new unreadable template must not enter known_paths.
+  assert_eq!(tpl_html(&svc, "page.cordis"), "<p>v1</p>");
+  assert!(svc.get_by_path("new_huge.cordis").is_none());
+  let known = hmr.tracked_template_known_paths(&svc.cache()).unwrap();
+  assert!(known.contains(&std::path::PathBuf::from("page.cordis")), "read-errored tracked template must remain in known_paths: {known:?}");
+  assert!(!known.contains(&std::path::PathBuf::from("new_huge.cordis")), "brand-new read-errored template must not enter known_paths: {known:?}");
+
+  // Deleting page.cordis afterwards must evict it cleanly.
+  std::fs::remove_file(&page).unwrap();
+  let _ = hmr.rescan_all_template_caches_for_test().await;
+  assert!(svc.get_by_path("page.cordis").is_none(), "deleted template must be evicted after prior read error");
+  let known = hmr.tracked_template_known_paths(&svc.cache()).unwrap();
+  assert!(!known.contains(&std::path::PathBuf::from("page.cordis")));
+  hmr.dispose();
+}
+
+#[cfg(all(feature = "hmr", feature = "template"))]
+#[tokio::test]
+async fn template_hmr_rescan_preserves_cache_on_root_failure_and_reloads_healthy_roots() {
+  // 1. Single-root missing & non-directory root failure must preserve cached templates and known_paths.
+  let dir = TestProject::new("tpl-hmr-rescan-root-fail");
+  let tpl_root = dir.create_dir("views");
+  dir.write_file("views/home.cordis", "<p>home</p>");
+  let svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig::default()));
+  let reg = cordis_cli::TemplateServiceRegistry::new();
+  let _id = reg.register_with_root(Arc::clone(&svc), Some(tpl_root.clone()));
+  let hmr = WasmHmr::new(Context::new(), test_loader(), HmrConfig::default());
+  hmr.bind_template_registry(&reg);
+
+  assert!(hmr.rescan_all_template_caches_for_test().await.is_empty());
+  assert_eq!(tpl_html(&svc, "home.cordis"), "<p>home</p>");
+
+  // Missing root (canonicalize -> NotFound): cache and known_paths must remain intact.
+  std::fs::remove_dir_all(&tpl_root).unwrap();
+  let _ = hmr.rescan_all_template_caches_for_test().await;
+  assert_eq!(tpl_html(&svc, "home.cordis"), "<p>home</p>");
+  assert!(hmr.tracked_template_known_paths(&svc.cache()).unwrap().contains(&std::path::PathBuf::from("home.cordis")));
+
+  // Non-directory root (open_dir_nofollow -> non-NotFound error): error reported, cache and known_paths preserved.
+  wr(&tpl_root, "not-a-directory");
+  let errs = hmr.rescan_all_template_caches_for_test().await;
+  assert!(!errs.is_empty(), "expected root open failure error");
+  assert_eq!(tpl_html(&svc, "home.cordis"), "<p>home</p>");
+  assert!(hmr.tracked_template_known_paths(&svc.cache()).unwrap().contains(&std::path::PathBuf::from("home.cordis")));
+  hmr.dispose();
+
+  // 2. Multi-root: when one watched root fails, prev_known entries stay cached while healthy root reloads.
+  let multi_dir = TestProject::new("tpl-hmr-rescan-multi-root-fail");
+  let root_a = multi_dir.create_dir("root_a");
+  let root_b = multi_dir.create_dir("root_b");
+  multi_dir.write_file("root_a/a.cordis", "<p>a-v1</p>");
+  let b_file = multi_dir.write_file("root_b/b.cordis", "<p>b-v1</p>");
+  let fs = setup_local_fs();
+  let multi_svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig::default()));
+  let multi_reg = cordis_cli::TemplateServiceRegistry::new();
+  let _multi_id = multi_reg.register(Arc::clone(&multi_svc));
+  let multi_hmr = WasmHmr::new(Context::new(), test_loader(), HmrConfig { debounce: Duration::from_secs(60), ..Default::default() });
+  let watch_a = multi_hmr.watch_dir(&fs, Url::from_directory_path(&root_a).unwrap()).unwrap();
+  let watch_b = multi_hmr.watch_dir(&fs, Url::from_directory_path(&root_b).unwrap()).unwrap();
+  multi_hmr.bind_template_registry(&multi_reg);
+
+  assert!(multi_hmr.rescan_all_template_caches_for_test().await.is_empty());
+  assert_eq!(tpl_html(&multi_svc, "a.cordis"), "<p>a-v1</p>");
+  assert_eq!(tpl_html(&multi_svc, "b.cordis"), "<p>b-v1</p>");
+
+  // Remove root_a while updating b.cordis and adding c.cordis in healthy root_b.
+  std::fs::remove_dir_all(&root_a).unwrap();
+  wr(&b_file, "<p>b-v2</p>");
+  multi_dir.write_file("root_b/c.cordis", "<p>c-v1</p>");
+  let _ = multi_hmr.rescan_all_template_caches_for_test().await;
+  assert_eq!(tpl_html(&multi_svc, "a.cordis"), "<p>a-v1</p>", "template from failed root must remain cached");
+  assert_eq!(tpl_html(&multi_svc, "b.cordis"), "<p>b-v2</p>", "template from healthy root must reload");
+  assert_eq!(tpl_html(&multi_svc, "c.cordis"), "<p>c-v1</p>", "new template from healthy root must load");
+  let known = multi_hmr.tracked_template_known_paths(&multi_svc.cache()).unwrap();
+  assert!(known.contains(&std::path::PathBuf::from("a.cordis")));
+  assert!(known.contains(&std::path::PathBuf::from("b.cordis")));
+  assert!(known.contains(&std::path::PathBuf::from("c.cordis")));
+  watch_a.dispose();
+  watch_b.dispose();
+  multi_hmr.dispose();
+}
