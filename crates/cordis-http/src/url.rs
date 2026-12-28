@@ -15,7 +15,6 @@ macro_rules! byte_table {
 }
 const SAFE_URL_BYTE: [bool; 256] = byte_table!(|b| b >= 0x21 && b < 0x7F && !matches!(b, b'\\' | b'<' | b'>' | b'"' | b'`' | b'{' | b'}'));
 pub(crate) const LOWER_HOST_BYTE: [bool; 256] = byte_table!(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'));
-const SIMPLE_PATH_BYTE: [bool; 256] = byte_table!(|b| b >= 0x21 && b < 0x7F && !matches!(b, b'?' | b'#' | b'\\' | b'%' | b'<' | b'>' | b'"' | b'`' | b'{' | b'}'));
 #[inline]
 pub fn mime_type_for_path(path: &str) -> &'static str {
   let (b, len) = (path.as_bytes(), path.len());
@@ -109,20 +108,6 @@ pub(crate) fn sanitize_parsed_url_owned(mut url: Url) -> String {
   (!url.username().is_empty() || url.password().is_some()).then(|| (url.set_username(""), url.set_password(None)));
   url.into()
 }
-#[inline]
-fn join_fast(base: &Url, raw: &str) -> Result<Url, HttpError> {
-  let b = raw.as_bytes();
-  if b.first() == Some(&b'/')
-    && b.get(1) != Some(&b'/')
-    && matches!(base.scheme(), "http" | "https")
-    && b.iter().all(|&c| SIMPLE_PATH_BYTE[c as usize])
-    && !memchr::memchr_iter(b'.', b).any(|i| i > 0 && matches!(b[i - 1], b'/' | b'.'))
-  {
-    let mut u = base.clone();
-    return (u.set_query(None), u.set_fragment(None), u.set_path(raw), Ok(u)).3;
-  }
-  base.join(raw).map_err(|e| HttpError::invalid_url(format!("invalid relative URL: {e}")))
-}
 pub fn sanitize_parsed_url(url: &Url) -> String {
   bail_if!(url.username().is_empty() && url.password().is_none(), url.as_str().to_owned());
   let (s, after_scheme) = (url.as_str(), url.scheme().len() + 3);
@@ -134,9 +119,10 @@ pub fn sanitize_parsed_url(url: &Url) -> String {
   sanitize_parsed_url_owned(url.clone())
 }
 pub(crate) fn resolve_url_with_base(raw: &str, base: Option<&Url>, params: &[(String, String)]) -> Result<Url, HttpError> {
+  let join = |b: &Url| b.join(raw).map_err(|e| HttpError::invalid_url(format!("invalid relative URL: {e}")));
   let mut url = match (matches!(raw.as_bytes().first(), Some(b'/' | b'?' | b'#')), base) {
-    (true, Some(b)) => join_fast(b, raw)?,
-    (false, Some(b)) => Url::parse(raw).or_else(|_| join_fast(b, raw))?,
+    (true, Some(b)) => join(b)?,
+    (false, Some(b)) => Url::parse(raw).or_else(|_| join(b))?,
     (_, None) => Url::parse(raw).map_err(|e| HttpError::invalid_url(format!("invalid URL '{raw}': {e}")))?,
   };
   if !params.is_empty() {

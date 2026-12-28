@@ -3,7 +3,7 @@ use crate::error::HttpError;
 use bytes::Bytes;
 use futures_util::stream::{self, Stream, StreamExt};
 use std::io::{self, Write};
-use std::{any::Any, any::TypeId, cell::RefCell, pin::Pin, sync::Mutex};
+use std::{cell::RefCell, pin::Pin, sync::Mutex};
 const DECOMPRESS_OFFLOAD_THRESHOLD: usize = 8 * 1024;
 const INLINE_DECOMPRESS_BUDGET_LIMIT: usize = 64 * 1024;
 const INLINE_OFFLOAD_SENTINEL: &str = "__cordis_inline_offload__";
@@ -12,78 +12,16 @@ const ZSTD_WINDOW_LOG_MAX: u32 = 23;
 const MAX_DECOMPRESS_FRAMES: usize = 64;
 const MAX_EMPTY_DECOMPRESS_FRAMES: usize = 8;
 const STREAM_DEC_POOL_CAP: usize = 8;
-const BROTLI_POOL_BUCKET_CAP: usize = 16;
-const BROTLI_POOL_MAX_BUF_BYTES: usize = 1024 * 1024;
-#[derive(Default)]
-struct PooledBuf<T>(Vec<T>);
-impl<T> brotli::SliceWrapper<T> for PooledBuf<T> {
-  fn slice(&self) -> &[T] {
-    &self.0
-  }
-}
-impl<T> brotli::SliceWrapperMut<T> for PooledBuf<T> {
-  fn slice_mut(&mut self) -> &mut [T] {
-    &mut self.0
-  }
-}
-type BrPoolBucket = Vec<(TypeId, Box<dyn Any + Send>)>;
-static BR_ALLOC_POOL: Mutex<Vec<BrPoolBucket>> = Mutex::new(Vec::new());
-thread_local! { static TLS_BR_POOLS: RefCell<[BrPoolBucket; 4]> = const { RefCell::new([Vec::new(), Vec::new(), Vec::new(), Vec::new()]) }; }
-struct BrotliPool(BrPoolBucket, u8);
-impl BrotliPool {
-  fn bucket<T: 'static>(&mut self) -> Option<&mut Vec<Vec<T>>> {
-    self.0.iter_mut().find(|(id, _)| *id == TypeId::of::<T>()).and_then(|(_, b)| b.downcast_mut())
-  }
-}
 fn push_capped<T>(m: &Mutex<Vec<T>>, cap: usize, v: T) {
   let _ = m.lock().ok().filter(|p| p.len() < cap).map(|mut p| p.push(v));
 }
-impl Drop for BrotliPool {
-  fn drop(&mut self) {
-    let pool = std::mem::take(&mut self.0);
-    bail_if!(pool.is_empty());
-    if self.1 > 0 {
-      let _ = TLS_BR_POOLS.try_with(|c| c.try_borrow_mut().ok().map(|mut a| a[(self.1 - 1) as usize] = pool));
-    } else {
-      push_capped(&BR_ALLOC_POOL, STREAM_DEC_POOL_CAP * 4, pool);
-    }
-  }
+type StdBrState = brotli::BrotliState<brotli::enc::StandardAlloc, brotli::enc::StandardAlloc, brotli::enc::StandardAlloc>;
+type StdBrEnc = brotli::CompressorWriter<NativeBytesWriter>;
+fn new_brotli_state() -> StdBrState {
+  brotli::BrotliState::new(brotli::enc::StandardAlloc::default(), brotli::enc::StandardAlloc::default(), brotli::enc::StandardAlloc::default())
 }
-impl<T: Clone + Default + Send + 'static> brotli::Allocator<T> for BrotliPool {
-  type AllocatedMemory = PooledBuf<T>;
-  fn alloc_cell(&mut self, len: usize) -> PooledBuf<T> {
-    bail_if!(len == 0, PooledBuf(Vec::new()));
-    let reused = self.bucket::<T>().and_then(|l| l.iter().enumerate().filter(|(_, v)| v.capacity() >= len).min_by_key(|(_, v)| v.capacity()).map(|(i, _)| i).map(|i| l.swap_remove(i)));
-    PooledBuf(reused.map_or_else(|| vec![T::default(); len], |mut v| (v.clear(), v.resize(len, T::default()), v).2))
-  }
-  fn free_cell(&mut self, data: PooledBuf<T>) {
-    let cap = data.0.capacity();
-    bail_if!(cap == 0 || cap.saturating_mul(std::mem::size_of::<T>()) > BROTLI_POOL_MAX_BUF_BYTES);
-    if let Some(list) = self.bucket::<T>() {
-      (list.len() < BROTLI_POOL_BUCKET_CAP).then(|| list.push(data.0));
-    } else {
-      self.0.push((TypeId::of::<T>(), Box::new(vec![data.0])));
-    }
-  }
-}
-impl brotli::enc::combined_alloc::BrotliAlloc for BrotliPool {}
-type PooledBrState = brotli::BrotliState<BrotliPool, BrotliPool, BrotliPool>;
-type PooledBrEnc = brotli::enc::writer::CompressorWriterCustomAlloc<NativeBytesWriter, PooledBuf<u8>, BrotliPool>;
-fn take_br_pool(local: bool, slot: u8) -> BrotliPool {
-  let b = if local {
-    TLS_BR_POOLS.with(|c| c.try_borrow_mut().map_or_else(|_| Vec::new(), |mut a| std::mem::take(&mut a[(slot - 1) as usize])))
-  } else {
-    BR_ALLOC_POOL.lock().ok().and_then(|mut p| p.pop()).unwrap_or_default()
-  };
-  BrotliPool(b, if local { slot } else { 0 })
-}
-fn new_brotli_state(local: bool) -> PooledBrState {
-  brotli::BrotliState::new(take_br_pool(local, 1), take_br_pool(local, 2), take_br_pool(local, 3))
-}
-fn new_brotli_enc(lgwin: u32, local: bool) -> PooledBrEnc {
-  let mut alloc = take_br_pool(local, 4);
-  let buf = brotli::Allocator::alloc_cell(&mut alloc, 4096);
-  brotli::enc::writer::CompressorWriterCustomAlloc::new(NativeBytesWriter::default(), buf, alloc, 4, lgwin)
+fn new_brotli_enc(lgwin: u32) -> StdBrEnc {
+  brotli::CompressorWriter::new(NativeBytesWriter::default(), 4096, 4, lgwin)
 }
 fn dec_msg(m: &str) -> HttpError {
   HttpError::decode_error(m)
@@ -379,7 +317,7 @@ enum StreamDecoder {
   Gz(Box<(PooledDec<flate2::Decompress>, GzParser)>),
   DeflateInit(Option<u8>),
   Inflate { dec: flate2::Decompress, ended: bool },
-  Br { state: Box<PooledBrState>, ended: bool },
+  Br { state: Box<StdBrState>, ended: bool },
   Zstd(PooledDec<zstd::stream::raw::Decoder<'static>>, bool, FrameStats),
 }
 impl StreamDecoder {
@@ -387,7 +325,7 @@ impl StreamDecoder {
     Ok(match enc {
       CompressionEncoding::Gzip => Self::Gz(Box::new((PooledDec::acquire(&GZ_STREAM_POOL, |d| (d.reset(false), true).1, || Ok(flate2::Decompress::new(false)))?, GzParser::new()))),
       CompressionEncoding::Deflate => Self::DeflateInit(None),
-      CompressionEncoding::Br => Self::Br { state: Box::new(new_brotli_state(false)), ended: false },
+      CompressionEncoding::Br => Self::Br { state: Box::new(new_brotli_state()), ended: false },
       CompressionEncoding::Zstd => Self::Zstd(PooledDec::acquire(&ZSTD_STREAM_POOL, |d| zstd::stream::raw::Operation::reinit(d).is_ok(), new_raw_zstd_decoder)?, false, FrameStats::default()),
     })
   }
@@ -482,7 +420,7 @@ fn decompress_bytes_with_budget(enc: CompressionEncoding, data: &[u8], mut b: Bu
       .map(|_| out)
     }
     CompressionEncoding::Br => {
-      let (mut out, mut state) = (Vec::with_capacity(cap), new_brotli_state(true));
+      let (mut out, mut state) = (Vec::with_capacity(cap), new_brotli_state());
       brotli_run_chunk(&mut state, data, &mut b, &mut out, true, None).map(|_| out)
     }
     CompressionEncoding::Zstd => decompress_zstd_tls_single(data, b).unwrap_or_else(|| decompress_zstd_tls_stream(data, b, cap)),
@@ -658,7 +596,7 @@ fn step_w<W: Write>(
 enum StreamEncoder {
   Gzip(flate2::write::GzEncoder<NativeBytesWriter>),
   Deflate(flate2::write::ZlibEncoder<NativeBytesWriter>),
-  Br(Box<PooledBrEnc>),
+  Br(Box<StdBrEnc>),
   Zstd(Box<zstd::stream::write::Encoder<'static, NativeBytesWriter>>),
 }
 pub fn compress_bytes_native(enc: CompressionEncoding, input: &[u8]) -> io::Result<ntex::util::Bytes> {
@@ -696,7 +634,7 @@ pub fn compress_bytes_native(enc: CompressionEncoding, input: &[u8]) -> io::Resu
       |comp, _s| { let mut out = Vec::with_capacity(zstd::zstd_safe::compress_bound(input.len())); comp.compress_to_buffer(input, &mut out)?; Ok(ntex::util::Bytes::from(out)) }
     ),
     CompressionEncoding::Br => {
-      let mut w = new_brotli_enc(input.len().saturating_add(16).next_power_of_two().trailing_zeros().clamp(10, 18), true);
+      let mut w = new_brotli_enc(input.len().saturating_add(16).next_power_of_two().trailing_zeros().clamp(10, 18));
       (w.write_all(input)?, Ok(w.into_inner().0.freeze())).1
     }
   }
@@ -751,7 +689,7 @@ pub fn compress_stream_native<B: AsRef<[u8]> + Send + 'static, E: Send + 'static
           None => match enc {
             CompressionEncoding::Gzip => StreamEncoder::Gzip(flate2::write::GzEncoder::new(NativeBytesWriter::default(), Default::default())),
             CompressionEncoding::Deflate => StreamEncoder::Deflate(flate2::write::ZlibEncoder::new(NativeBytesWriter::default(), Default::default())),
-            CompressionEncoding::Br => StreamEncoder::Br(Box::new(new_brotli_enc(18, false))),
+            CompressionEncoding::Br => StreamEncoder::Br(Box::new(new_brotli_enc(18))),
             CompressionEncoding::Zstd => StreamEncoder::Zstd(Box::new(zstd::stream::write::Encoder::new(NativeBytesWriter::default(), zstd::DEFAULT_COMPRESSION_LEVEL)?)),
           },
         };
@@ -759,7 +697,7 @@ pub fn compress_stream_native<B: AsRef<[u8]> + Send + 'static, E: Send + 'static
         match state {
           StreamEncoder::Gzip(x) => step_w(x, d, eof, flate2::write::GzEncoder::get_mut, flate2::write::GzEncoder::finish, StreamEncoder::Gzip),
           StreamEncoder::Deflate(x) => step_w(x, d, eof, flate2::write::ZlibEncoder::get_mut, flate2::write::ZlibEncoder::finish, StreamEncoder::Deflate),
-          StreamEncoder::Br(x) => step_w(*x, d, eof, PooledBrEnc::get_mut, |w| Ok(w.into_inner()), |w| StreamEncoder::Br(Box::new(w))),
+          StreamEncoder::Br(x) => step_w(*x, d, eof, StdBrEnc::get_mut, |w| Ok(w.into_inner()), |w| StreamEncoder::Br(Box::new(w))),
           StreamEncoder::Zstd(x) => step_w(*x, d, eof, zstd::stream::write::Encoder::get_mut, zstd::stream::write::Encoder::finish, |w| StreamEncoder::Zstd(Box::new(w))),
         }
       })

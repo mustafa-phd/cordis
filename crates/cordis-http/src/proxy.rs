@@ -153,15 +153,7 @@ impl IpRange {
 }
 #[inline(always)]
 pub fn parse_port_bytes(b: &[u8]) -> Option<u16> {
-  bail_if!(b.is_empty(), None);
-  let mut val = 0u32;
-  for &c in b {
-    let d = c.wrapping_sub(b'0');
-    bail_if!(d > 9, None);
-    val = val * 10 + u32::from(d);
-    bail_if!(val > u32::from(u16::MAX), None);
-  }
-  Some(val as u16)
+  cordis_integrity::parse_ascii_u64(b).and_then(|v| u16::try_from(v).ok())
 }
 pub fn parse_bracketed_ipv6(s: &str) -> Option<(Ipv6Addr, Option<u16>)> {
   let rest = s.strip_prefix('[')?;
