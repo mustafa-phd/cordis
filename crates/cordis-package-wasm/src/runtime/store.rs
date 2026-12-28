@@ -193,6 +193,7 @@ pub(super) struct HostHeapBudget {
   used: Arc<AtomicUsize>,
   limit: usize,
 }
+#[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
 pub(super) struct HostHeapReservation {
   budget: HostHeapBudget,
   bytes: usize,

@@ -2,7 +2,7 @@ use cordis_package_wasm::encode_postcard;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::LazyLock;
 #[path = "../../../../tests/common_temp_dir.rs"]
 mod common_temp_dir;
 pub use common_temp_dir::TempDir;
@@ -15,8 +15,7 @@ pub fn build_plugin(rev: u32) -> Vec<u8> {
 }
 #[path = "../../../../tests/common_wat.rs"]
 mod common_wat;
-#[allow(unused_imports)]
-pub use common_wat::{GUEST_LIFTS_AND_EXPORT_WAT, OK_EMPTY_BYTES_WAT, OK_UNIT_WAT, PluginSpec, REALLOC_WAT, build_static_plugin_wasm, compile_plugin, escape_wat_bytes, mem_mod_wat};
+pub use common_wat::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, PluginSpec, build_static_plugin_wasm, compile_plugin, escape_wat_bytes, mem_mod_wat};
 pub fn build_service_calling_plugin_wasm(service_name: &str, method_name: &str, static_call_response: Option<&[u8]>) -> Vec<u8> {
   build_service_calling_plugin_wasm_with_payload(service_name, method_name, &[], static_call_response)
 }
@@ -210,37 +209,23 @@ pub fn build_heavy_compile_plugin_wasm(fn_count: usize) -> Vec<u8> {
 pub fn build_trapping_event_plugin_wasm() -> Vec<u8> {
   compile_plugin("build_trapping_event_plugin_wasm", PluginSpec { on_event: "(unreachable)", on_call: "(unreachable)", ..Default::default() })
 }
-static E2E_BUILD_LOCK: Mutex<()> = Mutex::new(());
-static HAS_WASM32_WASIP2: OnceLock<bool> = OnceLock::new();
-static E2E_WASM_PATH: OnceLock<PathBuf> = OnceLock::new();
-static E2E_WASM_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-pub fn has_wasm32_wasip2_target() -> bool {
-  *HAS_WASM32_WASIP2.get_or_init(|| {
-    if let Ok(output) = Command::new("rustc").args(["--print", "sysroot"]).output()
-      && output.status.success()
-    {
-      let sysroot = String::from_utf8_lossy(&output.stdout);
-      if Path::new(sysroot.trim()).join("lib").join("rustlib").join("wasm32-wasip2").is_dir() {
-        return true;
-      }
+static HAS_WASM32_WASIP2: LazyLock<bool> = LazyLock::new(|| {
+  if let Ok(output) = Command::new("rustc").args(["--print", "sysroot"]).output()
+    && output.status.success()
+  {
+    let sysroot = String::from_utf8_lossy(&output.stdout);
+    if Path::new(sysroot.trim()).join("lib").join("rustlib").join("wasm32-wasip2").is_dir() {
+      return true;
     }
-    if let Ok(output) = Command::new("rustup").args(["target", "list", "--installed"]).output()
-      && output.status.success()
-    {
-      return String::from_utf8_lossy(&output.stdout).lines().any(|line| line.trim() == "wasm32-wasip2");
-    }
-    false
-  })
-}
-pub fn compiled_e2e_guest_wasm() -> PathBuf {
-  assert!(has_wasm32_wasip2_target(), "Rust target `wasm32-wasip2` is required to run cordis-package-wasm E2E guest tests. Install it with: `rustup target add wasm32-wasip2`");
-  if let Some(path) = E2E_WASM_PATH.get() {
-    return path.clone();
   }
-  let _guard = E2E_BUILD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-  if let Some(path) = E2E_WASM_PATH.get() {
-    return path.clone();
+  if let Ok(output) = Command::new("rustup").args(["target", "list", "--installed"]).output()
+    && output.status.success()
+  {
+    return String::from_utf8_lossy(&output.stdout).lines().any(|line| line.trim() == "wasm32-wasip2");
   }
+  false
+});
+static E2E_WASM_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
   let guest_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("e2e_guest");
   let target_dir = guest_dir.join("target");
   let status = Command::new("cargo")
@@ -254,14 +239,20 @@ pub fn compiled_e2e_guest_wasm() -> PathBuf {
   assert!(status.success(), "failed to build e2e_guest for wasm32-wasip2: {status}");
   let wasm_path = target_dir.join("wasm32-wasip2").join("release").join("cordis_wasm_e2e_guest.wasm");
   assert!(wasm_path.exists(), "expected compiled e2e_guest wasm at {}", wasm_path.display());
-  let _ = E2E_WASM_PATH.set(wasm_path.clone());
   wasm_path
+});
+static E2E_WASM_BYTES: LazyLock<Vec<u8>> = LazyLock::new(|| std::fs::read(compiled_e2e_guest_wasm()).expect("read compiled e2e_guest wasm"));
+pub fn has_wasm32_wasip2_target() -> bool {
+  *HAS_WASM32_WASIP2
 }
-#[allow(dead_code)]
+pub fn compiled_e2e_guest_wasm() -> PathBuf {
+  assert!(has_wasm32_wasip2_target(), "Rust target `wasm32-wasip2` is required to run cordis-package-wasm E2E guest tests. Install it with: `rustup target add wasm32-wasip2`");
+  E2E_WASM_PATH.clone()
+}
 pub fn e2e_guest_wasm_bytes() -> &'static [u8] {
-  E2E_WASM_BYTES.get_or_init(|| std::fs::read(compiled_e2e_guest_wasm()).expect("read compiled e2e_guest wasm"))
+  &E2E_WASM_BYTES
 }
-#[allow(dead_code)]
+#[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
 pub async fn spawn_tcp_server<F, Fut>(max_conns: usize, mut handler: F) -> (String, tokio::task::JoinHandle<()>)
 where
   F: FnMut(usize, tokio::net::TcpStream) -> Fut + Send + 'static,
@@ -277,7 +268,7 @@ where
   });
   (authority, task)
 }
-#[allow(dead_code)]
+#[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
 pub async fn spawn_tcp_server_concurrent<F, Fut>(max_conns: usize, mut handler: F) -> (String, tokio::task::JoinHandle<()>)
 where
   F: FnMut(usize, tokio::net::TcpStream) -> Fut + Send + 'static,
@@ -297,7 +288,7 @@ where
   });
   (authority, task)
 }
-#[allow(dead_code)]
+#[cfg(feature = "wasi-http")]
 pub async fn spawn_holding_tcp_server<F, Fut>(max_conns: Option<usize>, mut handler: F) -> (String, tokio::sync::watch::Sender<bool>, tokio::task::JoinHandle<()>)
 where
   F: FnMut(usize, tokio::net::TcpStream) -> Fut + Send + 'static,
@@ -326,7 +317,7 @@ where
   });
   (authority, rel_tx, task)
 }
-#[allow(dead_code)]
+#[cfg(feature = "wasi-http")]
 pub async fn spawn_static_http_server(max_conns: usize, response: &'static [u8]) -> (String, tokio::task::JoinHandle<()>) {
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
   spawn_tcp_server(max_conns, move |_, mut sock| async move {
@@ -337,7 +328,7 @@ pub async fn spawn_static_http_server(max_conns: usize, response: &'static [u8])
   })
   .await
 }
-#[allow(dead_code)]
+#[cfg(feature = "wasi-http")]
 pub async fn read_http_headers(sock: &mut tokio::net::TcpStream) -> (Vec<u8>, usize) {
   use tokio::io::AsyncReadExt;
   let mut raw = Vec::new();
@@ -431,23 +422,18 @@ pub async fn mount_with_manifest(
   let snap = fiber.settle().await;
   (fiber, snap)
 }
-#[allow(dead_code)]
 pub fn trusted_loader(kp: &cordis_integrity::MlDsa65Keypair) -> cordis_package_wasm::WasmPluginLoader {
   cordis_package_wasm::WasmPluginLoader::with_defaults().unwrap().with_trusted_key(kp.public_key().clone())
 }
-#[allow(dead_code)]
 pub fn standard_loader() -> cordis_package_wasm::WasmPluginLoader {
   cordis_package_wasm::WasmPluginLoader::with_profile(cordis_package_wasm::WasmResourceProfile::Standard).unwrap().with_trust_policy(cordis_package_wasm::WasmTrustPolicy::AllowUnsigned)
 }
-#[allow(dead_code)]
 pub fn sign_bytes(kp: &cordis_integrity::MlDsa65Keypair, wasm: &[u8], name: Option<&str>) -> cordis_package_wasm::WasmSignedEnvelope {
   cordis_package_wasm::sign_wasm_artifact(kp.secret_key(), wasm, name.map(str::to_owned), None).unwrap()
 }
-#[allow(dead_code)]
 pub fn write_sidecar_sig(wasm_path: &Path, env: &cordis_package_wasm::WasmSignedEnvelope) {
   std::fs::write(cordis_package_wasm::wasm_signature_sidecar_path(wasm_path), cordis_package_wasm::encode_wasm_envelope(env).unwrap()).unwrap();
 }
-#[allow(dead_code)]
 pub async fn mount_active(
   ctx: &cordis_core::Context, loader: &cordis_package_wasm::WasmPluginLoader, name: &str, wasm: Vec<u8>, inject: cordis_core::Inject, manifest: Option<cordis_package_wasm::WasmPluginManifest>,
   observer: Option<cordis_package_wasm::WasmPluginObserver>,
@@ -456,7 +442,6 @@ pub async fn mount_active(
   let compiled = compile_bytes(loader, name, wasm, c_opts).await.unwrap();
   mount_compiled(ctx, loader, compiled, inject, manifest, cordis_package_wasm::WasmPluginConfig::empty(), observer).await
 }
-#[allow(dead_code)]
 pub async fn mount_settle(
   ctx: &cordis_core::Context, loader: &cordis_package_wasm::WasmPluginLoader, name: &str, wasm: Vec<u8>, inject: cordis_core::Inject, manifest: Option<cordis_package_wasm::WasmPluginManifest>,
   cfg: cordis_package_wasm::WasmPluginConfig,
@@ -468,7 +453,6 @@ pub async fn mount_settle(
   let snap = fiber.settle().await;
   (fiber, snap)
 }
-#[allow(dead_code)]
 pub async fn mount_loaded(
   ctx: &cordis_core::Context, loader: &cordis_package_wasm::WasmPluginLoader, name: &str, wasm: Vec<u8>,
 ) -> Result<(cordis_core::Fiber, cordis_package_wasm::WasmPluginHandle), cordis_package_wasm::WasmHostError> {
@@ -479,22 +463,18 @@ pub async fn mount_loaded(
   let handle = obs.latest_handle().expect("WasmPluginHandle registered");
   Ok((fiber, handle))
 }
-#[allow(dead_code)]
 pub fn rpc_dec<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, String> {
   cordis_package_wasm::decode_postcard(bytes).map_err(|e| e.to_string())
 }
-#[allow(dead_code)]
 pub fn rpc_ok<T: Serialize>(val: &T) -> Result<Vec<u8>, String> {
   encode_postcard(val).map_err(|e| e.to_string())
 }
 pub(crate) use crate::common_cfg_val::cfg_val;
 #[cfg(feature = "wasi-http")]
-#[allow(dead_code)]
 pub fn outbound_loader(limits: cordis_package_wasm::WasmResourceLimits, allowed_hosts: impl IntoIterator<Item = impl AsRef<str>>) -> cordis_package_wasm::WasmPluginLoader {
   permissive_loader(limits).with_allowed_outbound_hosts(allowed_hosts).expect("allow host").with_allow_loopback_http(true)
 }
 #[cfg(feature = "wasi-http")]
-#[allow(dead_code)]
 pub fn wasi_get_request(authority: &str, path: &str) -> cordis_package_wasm::WasiHttpIncomingRequestData {
   cordis_package_wasm::WasiHttpIncomingRequestData {
     method: "GET".to_owned(),
@@ -506,7 +486,6 @@ pub fn wasi_get_request(authority: &str, path: &str) -> cordis_package_wasm::Was
   }
 }
 #[cfg(feature = "wasi-http")]
-#[allow(dead_code)]
 pub fn wasi_streaming_request(
   method: &str, path: &str, body: cordis_http::BoxByteStream, max_body_bytes: usize, between_bytes_timeout: Option<std::time::Duration>,
 ) -> cordis_package_wasm::WasiHttpStreamingIncomingRequest {
@@ -523,12 +502,10 @@ pub fn wasi_streaming_request(
   }
 }
 #[cfg(feature = "wasi-http")]
-#[allow(dead_code)]
 pub fn wasi_empty_streaming_get(path: &str, max_body_bytes: usize) -> cordis_package_wasm::WasiHttpStreamingIncomingRequest {
   wasi_streaming_request("GET", path, Box::pin(futures_util::stream::empty()), max_body_bytes, None)
 }
 #[cfg(feature = "wasi-http")]
-#[allow(dead_code)]
 pub async fn collect_stream_body(mut body: cordis_http::BoxByteStream) -> Vec<u8> {
   use futures_util::StreamExt;
   let mut out = Vec::new();
@@ -538,19 +515,15 @@ pub async fn collect_stream_body(mut body: cordis_http::BoxByteStream) -> Vec<u8
   out
 }
 #[cfg(feature = "wasi-http")]
-#[allow(unused_imports)]
 pub use common_wat::{WASI_HTTP_TYPES_IMPORT_DECL, WasiHttpWatSpec, build_wasi_http_responder_wasm, compile_wasi_http_component};
 #[cfg(feature = "wasi-cloud")]
-#[allow(unused_imports)]
-pub use common_wat::{WASI_LOGGING_IMPORT_DECL, WasiKvWatSpec, compile_wasi_kv_component};
+pub use common_wat::{WasiKvWatSpec, compile_wasi_kv_component};
 /// Minimal `wasi:filesystem/types@0.2.0` + `wasi:filesystem/preopens@0.2.0` component WAT
 /// used to test selective linker rejection of raw WASI filesystem imports.
-#[allow(dead_code)]
 pub const WASI_FS_MINIMAL_COMPONENT_WAT: &str = r#"(component (import "wasi:filesystem/types@0.2.0" (instance $t (export "descriptor" (type $d (sub resource))))) (alias export $t "descriptor" (type $dt)) (import "wasi:filesystem/preopens@0.2.0" (instance $p (export "descriptor" (type $da (eq $dt))) (export "get-directories" (func (result (list (tuple (own $da) string))))))))"#;
 /// Shared `wasi:filesystem/types@0.2.0` + `wasi:filesystem/preopens@0.2.0` component import
 /// boilerplate exporting `$ft` (`open-at` + `read` or `read-via-stream`), `$d` (`descriptor`),
 /// and `$fp` (`get-directories`).
-#[allow(dead_code)]
 pub fn wasi_fs_imports_wat(with_read_stream: bool) -> String {
   let (stream_alias, read_method) = if with_read_stream {
     (

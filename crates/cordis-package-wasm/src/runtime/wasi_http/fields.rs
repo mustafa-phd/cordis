@@ -1,0 +1,410 @@
+use super::{
+  HOST_HEAP_BUDGET_ERR, HeaderError, MAX_WASI_HTTP_AUTHORITY_BYTES, MAX_WASI_HTTP_HEADER_NAME_BYTES, MAX_WASI_HTTP_HEADER_VALUE_BYTES, MAX_WASI_HTTP_HEADERS, MAX_WASI_HTTP_METHOD_BYTES,
+  MAX_WASI_HTTP_PATH_WITH_QUERY_BYTES, MAX_WASI_HTTP_SCHEME_BYTES, MAX_WASI_HTTP_TOTAL_HEADER_BYTES, ReservedHeaderEntries,
+};
+use crate::runtime::store::{HostHeapBudget, HostHeapReservation};
+use crate::wire::services::http::{is_forbidden_http_header, is_forbidden_http_trailer, is_valid_http_field_value_bytes};
+use cordis_http::is_valid_http_token;
+use cordis_integrity::fxhash::{FxBuildHasher, FxHashMap};
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub(super) enum FieldValues {
+  Single(Vec<u8>),
+  Multi(Vec<Vec<u8>>),
+}
+
+impl FieldValues {
+  #[inline]
+  pub(super) fn len(&self) -> usize {
+    match self {
+      Self::Single(_) => 1,
+      Self::Multi(v) => v.len(),
+    }
+  }
+  #[inline]
+  fn as_slice(&self) -> &[Vec<u8>] {
+    match self {
+      Self::Single(v) => std::slice::from_ref(v),
+      Self::Multi(v) => v.as_slice(),
+    }
+  }
+  fn from_vec(v: Vec<Vec<u8>>) -> Self {
+    let mut v = v;
+    if v.len() == 1 { Self::Single(v.swap_remove(0)) } else { Self::Multi(v) }
+  }
+  #[inline]
+  fn push(&mut self, val: Vec<u8>) {
+    match self {
+      Self::Single(first) => *self = Self::Multi(vec![std::mem::take(first), val]),
+      Self::Multi(v) => v.push(val),
+    }
+  }
+}
+
+#[derive(Clone)]
+pub(super) struct FieldBucket {
+  pub(super) values: FieldValues,
+  pub(super) bytes: usize,
+}
+
+pub(super) struct FieldsInner {
+  pub(super) buckets: FxHashMap<String, FieldBucket>,
+  pub(super) entry_count: usize,
+  pub(super) total_bytes: usize,
+  pub(super) reservation: HostHeapReservation,
+}
+
+#[inline]
+fn with_lower_header_name<R>(name: &str, f: impl FnOnce(&str) -> R) -> Option<R> {
+  if name.len() > MAX_WASI_HTTP_HEADER_NAME_BYTES {
+    return None;
+  }
+  if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+    return Some(f(name));
+  }
+  let mut buf = [0u8; MAX_WASI_HTTP_HEADER_NAME_BYTES];
+  let slice = &mut buf[..name.len()];
+  slice.copy_from_slice(name.as_bytes());
+  slice.make_ascii_lowercase();
+  std::str::from_utf8(slice).ok().map(f)
+}
+
+pub(super) fn validate_header_name(name: &str) -> Result<(), HeaderError> {
+  if name.is_empty() || name.len() > MAX_WASI_HTTP_HEADER_NAME_BYTES || !is_valid_http_token(name) {
+    return Err(HeaderError::InvalidSyntax);
+  }
+  if is_forbidden_http_header(name) {
+    return Err(HeaderError::Forbidden);
+  }
+  Ok(())
+}
+
+pub(super) fn validate_header_value(value: &[u8]) -> wasmtime::Result<Result<(), HeaderError>> {
+  if value.len() > MAX_WASI_HTTP_HEADER_VALUE_BYTES {
+    return Err(wasmtime::Error::msg("header value size limit exceeded"));
+  }
+  if !is_valid_http_field_value_bytes(value) {
+    return Ok(Err(HeaderError::InvalidSyntax));
+  }
+  Ok(Ok(()))
+}
+
+#[inline]
+pub(super) fn is_valid_header_value_within_limit(value: &[u8]) -> bool {
+  value.len() <= MAX_WASI_HTTP_HEADER_VALUE_BYTES && is_valid_http_field_value_bytes(value)
+}
+
+#[inline]
+pub(super) fn is_valid_method_other(s: &str) -> bool {
+  s.len() <= MAX_WASI_HTTP_METHOD_BYTES && is_valid_http_token(s)
+}
+
+#[inline]
+pub(super) fn is_valid_scheme_str(s: &str) -> bool {
+  !s.is_empty() && s.len() <= MAX_WASI_HTTP_SCHEME_BYTES && s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+#[inline]
+pub(super) fn is_valid_path_with_query(p: &str) -> bool {
+  p.len() <= MAX_WASI_HTTP_PATH_WITH_QUERY_BYTES && !p.bytes().any(|b| b <= 0x20 || b == 0x7F) && (p.starts_with('/') || p == "*")
+}
+
+#[inline]
+pub(super) fn is_valid_authority(a: &str) -> bool {
+  !a.is_empty() && a.len() <= MAX_WASI_HTTP_AUTHORITY_BYTES && !a.contains('@') && !a.bytes().any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'/' | b'?' | b'#' | b'\\'))
+}
+
+impl FieldsInner {
+  fn new(budget: &HostHeapBudget) -> Self {
+    Self { buckets: FxHashMap::default(), entry_count: 0, total_bytes: 0, reservation: budget.empty_reservation() }
+  }
+  pub(super) fn with_capacity(cap: usize, budget: &HostHeapBudget) -> Self {
+    Self { buckets: FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher::new()), entry_count: 0, total_bytes: 0, reservation: budget.empty_reservation() }
+  }
+  pub(super) fn check_header_limits(count: usize, total: usize) -> wasmtime::Result<()> {
+    if count > MAX_WASI_HTTP_HEADERS {
+      return Err(wasmtime::Error::msg(format!("header count exceeds limit ({MAX_WASI_HTTP_HEADERS})")));
+    }
+    if total > MAX_WASI_HTTP_TOTAL_HEADER_BYTES {
+      return Err(wasmtime::Error::msg(format!("header section exceeds limit ({MAX_WASI_HTTP_TOTAL_HEADER_BYTES} bytes)")));
+    }
+    Ok(())
+  }
+  pub(super) fn append_borrowed(&mut self, name: &str, value: &[u8]) -> wasmtime::Result<Result<(), HeaderError>> {
+    if let Err(err) = validate_header_name(name) {
+      return Ok(Err(err));
+    }
+    if let Err(err) = validate_header_value(value)? {
+      return Ok(Err(err));
+    }
+    self.append_validated_lower(name.to_ascii_lowercase(), value.to_vec())
+  }
+  pub(super) fn delete_validated_lower(&mut self, lower: &str) {
+    if let Some(bucket) = self.buckets.remove(lower) {
+      self.entry_count = self.entry_count.saturating_sub(bucket.values.len());
+      self.total_bytes = self.total_bytes.saturating_sub(bucket.bytes);
+      self.reservation.shrink(bucket.bytes);
+    }
+  }
+  pub(super) fn get(&self, name: &str) -> Vec<Vec<u8>> {
+    with_lower_header_name(name, |l| self.buckets.get(l).map(|b| b.values.as_slice().to_vec())).flatten().unwrap_or_default()
+  }
+  pub(super) fn has(&self, name: &str) -> bool {
+    with_lower_header_name(name, |l| self.buckets.contains_key(l)).unwrap_or(false)
+  }
+  fn clone_exact(&self, budget: &HostHeapBudget) -> wasmtime::Result<Self> {
+    Ok(Self {
+      buckets: self.buckets.clone(),
+      entry_count: self.entry_count,
+      total_bytes: self.total_bytes,
+      reservation: budget.try_reserve(self.total_bytes).ok_or_else(|| wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR))?,
+    })
+  }
+  fn push_bucket(&mut self, key: String, val: Vec<u8>, add: usize) {
+    match self.buckets.entry(key) {
+      std::collections::hash_map::Entry::Occupied(mut occ) => {
+        let b = occ.get_mut();
+        b.values.push(val);
+        b.bytes = b.bytes.saturating_add(add);
+      }
+      std::collections::hash_map::Entry::Vacant(vac) => {
+        vac.insert(FieldBucket { values: FieldValues::Single(val), bytes: add });
+      }
+    }
+    self.entry_count += 1;
+    self.total_bytes = self.total_bytes.saturating_add(add);
+  }
+  fn from_entries_unchecked_immutable(entries: Vec<(String, Vec<u8>)>, budget: &HostHeapBudget) -> Self {
+    let (mut inner, mut planned_count, mut planned_bytes) = (Self::with_capacity(entries.len().min(MAX_WASI_HTTP_HEADERS), budget), 0usize, 0usize);
+    for (k, v) in &entries {
+      let next = planned_bytes.saturating_add(k.len().saturating_add(v.len()));
+      if planned_count >= MAX_WASI_HTTP_HEADERS || next > MAX_WASI_HTTP_TOTAL_HEADER_BYTES {
+        break;
+      }
+      (planned_count, planned_bytes) = (planned_count + 1, next);
+    }
+    let batch_reserved = inner.reservation.try_grow(planned_bytes);
+    inner.push_lower_entries(entries.into_iter().take(planned_count), !batch_reserved);
+    inner
+  }
+  fn from_reserved_entries_immutable(entries: Vec<(String, Vec<u8>)>, reservation: HostHeapReservation) -> Self {
+    let mut inner = Self { buckets: FxHashMap::with_capacity_and_hasher(entries.len().min(MAX_WASI_HTTP_HEADERS), FxBuildHasher::new()), entry_count: 0, total_bytes: 0, reservation };
+    inner.push_lower_entries(entries, false);
+    inner
+  }
+  pub(super) fn append_validated_lower(&mut self, lower: String, value: Vec<u8>) -> wasmtime::Result<Result<(), HeaderError>> {
+    let add = lower.len().saturating_add(value.len());
+    let next = self.total_bytes.checked_add(add).ok_or_else(|| wasmtime::Error::msg("header section size overflow"))?;
+    Self::check_header_limits(self.entry_count + 1, next)?;
+    if !self.reservation.try_grow(add) {
+      return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
+    }
+    self.push_bucket(lower, value, add);
+    Ok(Ok(()))
+  }
+  pub(super) fn set_validated_lower(&mut self, lower: String, values: Vec<Vec<u8>>, added_bytes: usize) -> wasmtime::Result<Result<(), HeaderError>> {
+    let (rc, rb) = self.buckets.get(&lower).map_or((0, 0), |b| (b.values.len(), b.bytes));
+    let (nc, nt) = (self.entry_count.saturating_sub(rc).saturating_add(values.len()), self.total_bytes.saturating_sub(rb).saturating_add(added_bytes));
+    Self::check_header_limits(nc, nt)?;
+    if !self.reservation.try_resize(nt) {
+      return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
+    }
+    if values.is_empty() {
+      self.buckets.remove(&lower);
+    } else {
+      self.buckets.insert(lower, FieldBucket { values: FieldValues::from_vec(values), bytes: added_bytes });
+    }
+    (self.entry_count, self.total_bytes) = (nc, nt);
+    Ok(Ok(()))
+  }
+  fn clone_sanitized(&self, budget: &HostHeapBudget) -> wasmtime::Result<Self> {
+    let mut out = Self::with_capacity(self.buckets.len().min(MAX_WASI_HTTP_HEADERS), budget);
+    self.for_each_valid_entry(true, |k, v| {
+      if out.entry_count >= MAX_WASI_HTTP_HEADERS {
+        return Ok(false);
+      }
+      let add = k.len().saturating_add(v.len());
+      if out.total_bytes.checked_add(add).is_none_or(|n| n > MAX_WASI_HTTP_TOTAL_HEADER_BYTES) {
+        return Ok(true);
+      }
+      if !out.reservation.try_grow(add) {
+        return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
+      }
+      out.push_bucket(k.to_owned(), v.to_vec(), add);
+      Ok(true)
+    })?;
+    Ok(out)
+  }
+  fn into_entries(self, already_sanitized: bool) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::with_capacity(self.entry_count);
+    let _ = self.drain_entries::<()>(|k, v| {
+      if already_sanitized || (validate_header_name(&k).is_ok() && is_valid_header_value_within_limit(&v)) {
+        out.push((k, v));
+      }
+      Ok(())
+    });
+    out
+  }
+  fn snapshot_entries(&self, sanitize: bool) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::with_capacity(self.entry_count);
+    let _ = self.for_each_valid_entry::<()>(sanitize, |k, v| {
+      out.push((k.to_owned(), v.to_vec()));
+      Ok(true)
+    });
+    out
+  }
+  fn push_lower_entries(&mut self, entries: impl IntoIterator<Item = (String, Vec<u8>)>, reserve_each: bool) {
+    for (mut k, v) in entries {
+      let add = k.len().saturating_add(v.len());
+      if reserve_each && !self.reservation.try_grow(add) {
+        break;
+      }
+      if k.bytes().any(|b| b.is_ascii_uppercase()) {
+        k.make_ascii_lowercase();
+      }
+      self.push_bucket(k, v, add);
+    }
+  }
+  pub(super) fn for_each_valid_entry<'a, E>(&'a self, sanitize: bool, mut visit: impl FnMut(&'a str, &'a [u8]) -> Result<bool, E>) -> Result<(), E> {
+    for (k, bucket) in &self.buckets {
+      if sanitize && validate_header_name(k).is_err() {
+        continue;
+      }
+      for v in bucket.values.as_slice() {
+        if sanitize && !is_valid_header_value_within_limit(v) {
+          continue;
+        }
+        if !visit(k, v)? {
+          return Ok(());
+        }
+      }
+    }
+    Ok(())
+  }
+  pub(super) fn drain_entries<E>(self, mut visit: impl FnMut(String, Vec<u8>) -> Result<(), E>) -> Result<(), E> {
+    for (k, bucket) in self.buckets {
+      match bucket.values {
+        FieldValues::Single(v) => visit(k, v)?,
+        FieldValues::Multi(vals) => {
+          let (mut key, mut it) = (Some(k), vals.into_iter().peekable());
+          while let Some(v) = it.next() {
+            if let Some(k_owned) = if it.peek().is_some() { key.clone() } else { key.take() } {
+              visit(k_owned, v)?;
+            }
+          }
+        }
+      }
+    }
+    Ok(())
+  }
+}
+
+pub(super) enum FieldsStorage {
+  Owned(FieldsInner),
+  Shared(Arc<FieldsInner>),
+}
+
+impl FieldsStorage {
+  pub(super) fn into_owned_or_arc(self) -> Result<FieldsInner, Arc<FieldsInner>> {
+    match self {
+      Self::Owned(inner) => Ok(inner),
+      Self::Shared(arc) => Arc::try_unwrap(arc),
+    }
+  }
+}
+
+pub struct WasiHttpFields {
+  pub(super) storage: FieldsStorage,
+  pub(super) mutable: bool,
+  pub(super) sanitized: bool,
+}
+
+impl WasiHttpFields {
+  pub(super) fn new_mutable(budget: &HostHeapBudget) -> Self {
+    Self::from_sanitized_owned(FieldsInner::new(budget))
+  }
+  pub(super) fn from_sanitized_owned(inner: FieldsInner) -> Self {
+    Self { storage: FieldsStorage::Owned(inner), mutable: true, sanitized: true }
+  }
+  pub(super) fn from_immutable_entries(entries: Vec<(String, Vec<u8>)>, budget: &HostHeapBudget) -> Self {
+    Self { storage: FieldsStorage::Owned(FieldsInner::from_entries_unchecked_immutable(entries, budget)), mutable: false, sanitized: false }
+  }
+  pub(super) fn from_reserved_immutable_entries(entries: Vec<(String, Vec<u8>)>, reservation: HostHeapReservation) -> Self {
+    Self { storage: FieldsStorage::Owned(FieldsInner::from_reserved_entries_immutable(entries, reservation)), mutable: false, sanitized: false }
+  }
+  pub(super) fn inner(&self) -> &FieldsInner {
+    match &self.storage {
+      FieldsStorage::Owned(i) => i,
+      FieldsStorage::Shared(a) => a,
+    }
+  }
+  pub(super) fn clone_mutable(&self, budget: &HostHeapBudget) -> wasmtime::Result<Self> {
+    Ok(Self::from_sanitized_owned(if self.sanitized { self.inner().clone_exact(budget)? } else { self.inner().clone_sanitized(budget)? }))
+  }
+  pub(super) fn into_owned_mutable(self, budget: &HostHeapBudget) -> wasmtime::Result<Self> {
+    match self.storage {
+      FieldsStorage::Owned(i) if self.sanitized => Ok(Self::from_sanitized_owned(i)),
+      _ => self.clone_mutable(budget),
+    }
+  }
+  pub(super) fn snapshot(&self) -> Vec<(String, Vec<u8>)> {
+    self.inner().snapshot_entries(false)
+  }
+  pub(super) fn share_immutable(&mut self, budget: &HostHeapBudget) -> Self {
+    let arc = match &mut self.storage {
+      FieldsStorage::Shared(arc) => Arc::clone(arc),
+      FieldsStorage::Owned(inner) => {
+        let arc = Arc::new(std::mem::replace(inner, FieldsInner::new(budget)));
+        self.storage = FieldsStorage::Shared(Arc::clone(&arc));
+        self.mutable = false;
+        arc
+      }
+    };
+    Self { storage: FieldsStorage::Shared(arc), mutable: false, sanitized: self.sanitized }
+  }
+  pub(super) fn into_sanitized_entries(self, budget: &HostHeapBudget) -> wasmtime::Result<ReservedHeaderEntries> {
+    match self.storage.into_owned_or_arc() {
+      Ok(mut inner) => {
+        let mut reservation = inner.reservation.take();
+        let entries = inner.into_entries(self.sanitized);
+        if !self.sanitized {
+          let kept: usize = entries.iter().map(|(k, v)| k.len().saturating_add(v.len())).sum();
+          reservation.shrink(reservation.bytes().saturating_sub(kept));
+        }
+        Ok((entries, reservation))
+      }
+      Err(arc) => {
+        let entries = arc.snapshot_entries(!self.sanitized);
+        let kept: usize = entries.iter().map(|(k, v)| k.len().saturating_add(v.len())).sum();
+        let reservation = budget.try_reserve(kept).ok_or_else(|| wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR))?;
+        Ok((entries, reservation))
+      }
+    }
+  }
+}
+
+pub(super) fn sanitize_inbound_trailers(raw: Vec<(String, Vec<u8>)>, budget: &HostHeapBudget) -> wasmtime::Result<Option<WasiHttpFields>> {
+  let mut reservation = budget.empty_reservation();
+  let mut kept = Vec::with_capacity(raw.len().min(MAX_WASI_HTTP_HEADERS));
+  let mut total_bytes = 0usize;
+  for (k, v) in raw {
+    if validate_header_name(&k).is_err() || is_forbidden_http_trailer(&k) || !is_valid_header_value_within_limit(&v) {
+      continue;
+    }
+    let add = k.len().saturating_add(v.len());
+    let next_total = total_bytes.saturating_add(add);
+    if kept.len() >= MAX_WASI_HTTP_HEADERS || next_total > MAX_WASI_HTTP_TOTAL_HEADER_BYTES {
+      break;
+    }
+    if !reservation.try_grow(add) {
+      return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
+    }
+    total_bytes = next_total;
+    kept.push((k, v));
+  }
+  if kept.is_empty() {
+    return Ok(None);
+  }
+  Ok(Some(WasiHttpFields::from_reserved_immutable_entries(kept, reservation)))
+}
