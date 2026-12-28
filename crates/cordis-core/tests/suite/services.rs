@@ -2258,6 +2258,7 @@ async fn fiber_and_component_reconciliation_helpers() -> Result<(), CoreError> {
   // begin_dispose is a no-op on root
   root.fiber().begin_dispose();
   assert!(!root.fiber().is_disposed());
+  assert!(root.fiber().is_ready());
 
   let comp = Component::new(|ctx| {
     ctx.provide(Arc::new(Db { url: "helper-db".into() }))?;
@@ -2287,12 +2288,85 @@ async fn fiber_and_component_reconciliation_helpers() -> Result<(), CoreError> {
   d_iso.dispose().await?;
   assert!(iso.service_provider("db").is_none());
 
+  assert!(fiber.is_ready());
+  assert!(root.get_service::<Db>().is_some());
   fiber.begin_dispose();
   assert!(fiber.is_disposed());
+  assert!(!fiber.is_ready());
+  assert!(root.get_service::<Db>().is_none());
   assert!(matches!(fiber.restart(), Err(CoreError::Disposed)));
   fiber.dispose().await?;
   assert_eq!(fiber.state(), FiberState::Disposed);
   assert!(root.service_provider("db").is_none());
+  Ok(())
+}
+
+#[tokio::test]
+async fn fiber_begin_dispose_blocks_readiness_lookups_dependents_and_preserves_updating_readiness() -> Result<(), CoreError> {
+  use tokio::sync::Notify;
+
+  let root = Context::new();
+  assert!(root.fiber().is_ready());
+  root.fiber().begin_dispose();
+  assert!(root.fiber().is_ready());
+  assert!(!root.fiber().is_disposed());
+
+  let update_entered = Arc::new(Notify::new());
+  let update_gate = Arc::new(Notify::new());
+  let ue = Arc::clone(&update_entered);
+  let ug = Arc::clone(&update_gate);
+  let provider_comp = Component::new(move |ctx| {
+    ctx.provide(Arc::new(Db { url: "teardown-db".into() }))?;
+    let ue = Arc::clone(&ue);
+    let ug = Arc::clone(&ug);
+    ctx.fiber().on_update(move |_, next| {
+      let ue = Arc::clone(&ue);
+      let ug = Arc::clone(&ug);
+      Box::pin(async move {
+        ue.notify_one();
+        ug.notified().await;
+        next().await
+      })
+    })?;
+    Ok(EffectOutput::None)
+  })
+  .provide_service::<Db>();
+
+  let provider_fiber = root.use_component_with(provider_comp, Arc::new(1u32), cordis_core::FiberOptions::default())?;
+  provider_fiber.await_active().await?;
+  assert!(provider_fiber.is_ready());
+  assert!(root.get_service::<Db>().is_some());
+
+  // Enter Updating state: non-disposed Updating fiber must remain ready.
+  let upd_fiber = provider_fiber.clone();
+  let upd_task = tokio::spawn(async move { upd_fiber.update(Arc::new(2u32)).await });
+  update_entered.notified().await;
+  assert_eq!(provider_fiber.state(), FiberState::Updating);
+  assert!(provider_fiber.is_ready());
+  assert!(root.get_service::<Db>().is_some());
+
+  // Calling begin_dispose while Updating must immediately clear readiness and hide services.
+  provider_fiber.begin_dispose();
+  assert!(provider_fiber.is_disposed());
+  assert!(!provider_fiber.is_ready());
+  assert!(root.get_service::<Db>().is_none());
+
+  // A new dependent component started during teardown must stay Pending rather than attaching.
+  let dep_ran = Arc::new(AtomicBool::new(false));
+  let dr = Arc::clone(&dep_ran);
+  let dep_comp = Component::new(move |_| {
+    dr.store(true, Ordering::SeqCst);
+    Ok(EffectOutput::None)
+  })
+  .with_inject(Inject::of::<Db>());
+  let dep_fiber = root.use_component(dep_comp)?;
+  assert_eq!(dep_fiber.settle().await, FiberSnapshot::Pending { missing: vec!["db".to_owned()] });
+  assert!(!dep_ran.load(Ordering::SeqCst));
+
+  update_gate.notify_waiters();
+  let _ = upd_task.await.unwrap();
+  provider_fiber.dispose().await?;
+  dep_fiber.dispose().await?;
   Ok(())
 }
 
@@ -2953,6 +3027,330 @@ async fn wave35a_async_factory_providers_coalescing_cancellation_cycles_and_prom
   })?;
   let cyc_err = root.service_async::<AsyncCycA>().await.expect_err("cyclic async providers must return CircularDependency");
   assert!(matches!(cyc_err, CoreError::CircularDependency { .. }), "expected CircularDependency, got {cyc_err:?}");
+
+  Ok(())
+}
+
+#[tokio::test]
+async fn async_coordinator_cross_task_cycles_fanout_and_mixed_stores() -> Result<(), CoreError> {
+  use tokio::sync::{Barrier, Notify};
+
+  struct LazyA;
+  struct LazyB;
+  struct LazyC;
+  struct ScopedA;
+  struct ScopedB;
+  struct MixLazy;
+  struct MixScoped;
+  struct JoinA;
+  struct JoinB;
+  struct FanParent;
+  struct FanLeaf(usize);
+  struct FanOther(usize);
+  cordis_core::impl_service!(LazyA => "async_coord.lazy_a");
+  cordis_core::impl_service!(LazyB => "async_coord.lazy_b");
+  cordis_core::impl_service!(LazyC => "async_coord.lazy_c");
+  cordis_core::impl_service!(ScopedA => "async_coord.scoped_a");
+  cordis_core::impl_service!(ScopedB => "async_coord.scoped_b");
+  cordis_core::impl_service!(MixLazy => "async_coord.mix_lazy");
+  cordis_core::impl_service!(MixScoped => "async_coord.mix_scoped");
+  cordis_core::impl_service!(JoinA => "async_coord.join_a");
+  cordis_core::impl_service!(JoinB => "async_coord.join_b");
+  cordis_core::impl_service!(FanParent => "async_coord.fan_parent");
+  cordis_core::impl_service!(FanLeaf => "async_coord.fan_leaf");
+  cordis_core::impl_service!(FanOther => "async_coord.fan_other");
+
+  let root = Context::new();
+
+  // 1. Two tokio::spawn tasks resolving circular AsyncLazySlot providers A <-> B
+  let bar2 = Arc::new(Barrier::new(2));
+  let (ba, bb) = (Arc::clone(&bar2), Arc::clone(&bar2));
+  let (fa, fb) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)));
+  let _da = root.provide_lazy_async::<LazyA, _, _>(move |ctx| {
+    let ba = Arc::clone(&ba);
+    let fa = Arc::clone(&fa);
+    async move {
+      if fa.swap(false, Ordering::SeqCst) {
+        ba.wait().await;
+      }
+      let _ = ctx.service_async::<LazyB>().await?;
+      Ok(Arc::new(LazyA))
+    }
+  })?;
+  let _db = root.provide_lazy_async::<LazyB, _, _>(move |ctx| {
+    let bb = Arc::clone(&bb);
+    let fb = Arc::clone(&fb);
+    async move {
+      if fb.swap(false, Ordering::SeqCst) {
+        bb.wait().await;
+      }
+      let _ = ctx.service_async::<LazyA>().await?;
+      Ok(Arc::new(LazyB))
+    }
+  })?;
+  let (ra, rb) = (root.clone(), root.clone());
+  let ha = tokio::spawn(async move { ra.service_async::<LazyA>().await.map(|_| ()) });
+  let hb = tokio::spawn(async move { rb.service_async::<LazyB>().await.map(|_| ()) });
+  let (ea, eb) = (ha.await.unwrap(), hb.await.unwrap());
+  assert!(matches!(ea, Err(CoreError::CircularDependency { .. })), "expected CircularDependency for A, got {ea:?}");
+  assert!(matches!(eb, Err(CoreError::CircularDependency { .. })), "expected CircularDependency for B, got {eb:?}");
+  let has_both =
+    [&ea, &eb].iter().any(|r| matches!(r, Err(CoreError::CircularDependency { cycle, .. }) if cycle.iter().any(|n| n == "async_coord.lazy_a") && cycle.iter().any(|n| n == "async_coord.lazy_b")));
+  assert!(has_both, "expected both service names in cycle: a={ea:?}, b={eb:?}");
+
+  // 2. Three-node cross-task AsyncLazySlot cycle A -> B -> C -> A
+  let root3 = Context::new();
+  let bar3 = Arc::new(Barrier::new(3));
+  let (b3a, b3b, b3c) = (Arc::clone(&bar3), Arc::clone(&bar3), Arc::clone(&bar3));
+  let (f3a, f3b, f3c) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)));
+  let _d3a = root3.provide_lazy_async::<LazyA, _, _>(move |ctx| {
+    let (b, f) = (Arc::clone(&b3a), Arc::clone(&f3a));
+    async move {
+      if f.swap(false, Ordering::SeqCst) {
+        b.wait().await;
+      }
+      let _ = ctx.service_async::<LazyB>().await?;
+      Ok(Arc::new(LazyA))
+    }
+  })?;
+  let _d3b = root3.provide_lazy_async::<LazyB, _, _>(move |ctx| {
+    let (b, f) = (Arc::clone(&b3b), Arc::clone(&f3b));
+    async move {
+      if f.swap(false, Ordering::SeqCst) {
+        b.wait().await;
+      }
+      let _ = ctx.service_async::<LazyC>().await?;
+      Ok(Arc::new(LazyB))
+    }
+  })?;
+  let _d3c = root3.provide_lazy_async::<LazyC, _, _>(move |ctx| {
+    let (b, f) = (Arc::clone(&b3c), Arc::clone(&f3c));
+    async move {
+      if f.swap(false, Ordering::SeqCst) {
+        b.wait().await;
+      }
+      let _ = ctx.service_async::<LazyA>().await?;
+      Ok(Arc::new(LazyC))
+    }
+  })?;
+  let (r3a, r3b, r3c) = (root3.clone(), root3.clone(), root3.clone());
+  let (h3a, h3b, h3c) = (
+    tokio::spawn(async move { r3a.service_async::<LazyA>().await.map(|_| ()) }),
+    tokio::spawn(async move { r3b.service_async::<LazyB>().await.map(|_| ()) }),
+    tokio::spawn(async move { r3c.service_async::<LazyC>().await.map(|_| ()) }),
+  );
+  let (e3a, e3b, e3c) = (h3a.await.unwrap(), h3b.await.unwrap(), h3c.await.unwrap());
+  for r in [&e3a, &e3b, &e3c] {
+    assert!(matches!(r, Err(CoreError::CircularDependency { .. })), "expected CircularDependency, got {r:?}");
+  }
+  let has_all3 = [&e3a, &e3b, &e3c].iter().any(|r| {
+    matches!(
+      r,
+      Err(CoreError::CircularDependency { cycle, .. })
+        if cycle.iter().any(|n| n == "async_coord.lazy_a")
+          && cycle.iter().any(|n| n == "async_coord.lazy_b")
+          && cycle.iter().any(|n| n == "async_coord.lazy_c")
+    )
+  });
+  assert!(has_all3, "expected 3-node cycle names: a={e3a:?}, b={e3b:?}, c={e3c:?}");
+
+  // 3. Two tokio::spawn tasks resolving circular AsyncScopedSlot providers in the same child scope
+  let sc_bar = Arc::new(Barrier::new(2));
+  let (sba, sbb) = (Arc::clone(&sc_bar), Arc::clone(&sc_bar));
+  let (sfa, sfb) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)));
+  let _dsa = root.provide_scoped_async::<ScopedA, _, _>(move |ctx| {
+    let (b, f) = (Arc::clone(&sba), Arc::clone(&sfa));
+    async move {
+      if f.swap(false, Ordering::SeqCst) {
+        b.wait().await;
+      }
+      let _ = ctx.service_async::<ScopedB>().await?;
+      Ok(Arc::new(ScopedA))
+    }
+  })?;
+  let _dsb = root.provide_scoped_async::<ScopedB, _, _>(move |ctx| {
+    let (b, f) = (Arc::clone(&sbb), Arc::clone(&sfb));
+    async move {
+      if f.swap(false, Ordering::SeqCst) {
+        b.wait().await;
+      }
+      let _ = ctx.service_async::<ScopedA>().await?;
+      Ok(Arc::new(ScopedB))
+    }
+  })?;
+  let req = root.with_child_scope();
+  let (c1, c2) = (req.extend(), req.extend());
+  let (hs1, hs2) = (tokio::spawn(async move { c1.service_async::<ScopedA>().await.map(|_| ()) }), tokio::spawn(async move { c2.service_async::<ScopedB>().await.map(|_| ()) }));
+  let (es1, es2) = (hs1.await.unwrap(), hs2.await.unwrap());
+  assert!(matches!(es1, Err(CoreError::CircularDependency { .. })), "expected CircularDependency for ScopedA, got {es1:?}");
+  assert!(matches!(es2, Err(CoreError::CircularDependency { .. })), "expected CircularDependency for ScopedB, got {es2:?}");
+
+  // 4. Cross-store mixed cycle between AsyncLazySlot and AsyncScopedSlot across concurrent tasks
+  let mix_req = root.with_child_scope();
+  let mix_bar = Arc::new(Barrier::new(2));
+  let (mba, mbb) = (Arc::clone(&mix_bar), Arc::clone(&mix_bar));
+  let (mfa, mfb) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)));
+  let mix_req_for_lazy = mix_req.extend();
+  let _dml = root.provide_lazy_async::<MixLazy, _, _>(move |_| {
+    let (b, f, sc) = (Arc::clone(&mba), Arc::clone(&mfa), mix_req_for_lazy.clone());
+    async move {
+      if f.swap(false, Ordering::SeqCst) {
+        b.wait().await;
+      }
+      let _ = sc.service_async::<MixScoped>().await?;
+      Ok(Arc::new(MixLazy))
+    }
+  })?;
+  let _dms = root.provide_scoped_async::<MixScoped, _, _>(move |ctx| {
+    let (b, f) = (Arc::clone(&mbb), Arc::clone(&mfb));
+    async move {
+      if f.swap(false, Ordering::SeqCst) {
+        b.wait().await;
+      }
+      let _ = ctx.service_async::<MixLazy>().await?;
+      Ok(Arc::new(MixScoped))
+    }
+  })?;
+  let (ml_ctx, ms_ctx) = (root.clone(), mix_req.extend());
+  let (hml, hms) = (tokio::spawn(async move { ml_ctx.service_async::<MixLazy>().await.map(|_| ()) }), tokio::spawn(async move { ms_ctx.service_async::<MixScoped>().await.map(|_| ()) }));
+  let (eml, ems) = (hml.await.unwrap(), hms.await.unwrap());
+  assert!(matches!(eml, Err(CoreError::CircularDependency { .. })), "expected CircularDependency for MixLazy, got {eml:?}");
+  assert!(matches!(ems, Err(CoreError::CircularDependency { .. })), "expected CircularDependency for MixScoped, got {ems:?}");
+
+  // 5. Concurrent tokio::join! resolving circular async providers returns CircularDependency
+  let jbar = Arc::new(Barrier::new(2));
+  let (jba, jbb) = (Arc::clone(&jbar), Arc::clone(&jbar));
+  let (jfa, jfb) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)));
+  let _dja = root.provide_lazy_async::<JoinA, _, _>(move |ctx| {
+    let (b, f) = (Arc::clone(&jba), Arc::clone(&jfa));
+    async move {
+      if f.swap(false, Ordering::SeqCst) {
+        b.wait().await;
+      }
+      let _ = ctx.service_async::<JoinB>().await?;
+      Ok(Arc::new(JoinA))
+    }
+  })?;
+  let _djb = root.provide_lazy_async::<JoinB, _, _>(move |ctx| {
+    let (b, f) = (Arc::clone(&jbb), Arc::clone(&jfb));
+    async move {
+      if f.swap(false, Ordering::SeqCst) {
+        b.wait().await;
+      }
+      let _ = ctx.service_async::<JoinA>().await?;
+      Ok(Arc::new(JoinB))
+    }
+  })?;
+  let (ej1, ej2) = tokio::join!(root.service_async::<JoinA>(), root.service_async::<JoinB>());
+  assert!(matches!(ej1, Err(CoreError::CircularDependency { .. })), "expected CircularDependency for JoinA, got {ej1:?}");
+  assert!(matches!(ej2, Err(CoreError::CircularDependency { .. })), "expected CircularDependency for JoinB, got {ej2:?}");
+
+  // 6. Non-cyclic tokio::join! fan-out inside a parent async factory to the same service and another service
+  let leaf_calls = Arc::new(AtomicUsize::new(0));
+  let leaf_entered = Arc::new(Notify::new());
+  let leaf_gate = Arc::new(Notify::new());
+  let (lc, le, lg) = (Arc::clone(&leaf_calls), Arc::clone(&leaf_entered), Arc::clone(&leaf_gate));
+  let _dleaf = root.provide_lazy_async::<FanLeaf, _, _>(move |_| {
+    let (lc, le, lg) = (Arc::clone(&lc), Arc::clone(&le), Arc::clone(&lg));
+    async move {
+      let n = lc.fetch_add(1, Ordering::SeqCst) + 1;
+      le.notify_one();
+      lg.notified().await;
+      Ok(Arc::new(FanLeaf(n)))
+    }
+  })?;
+  let _dother = root.provide_lazy_async::<FanOther, _, _>(|_| async {
+    tokio::task::yield_now().await;
+    Ok(Arc::new(FanOther(42)))
+  })?;
+  let _dparent = root.provide_lazy_async::<FanParent, _, _>(move |ctx| {
+    let le = Arc::clone(&leaf_entered);
+    let lg = Arc::clone(&leaf_gate);
+    async move {
+      let (l1, l2, other, _) = tokio::join!(ctx.service_async::<FanLeaf>(), ctx.service_async::<FanLeaf>(), ctx.service_async::<FanOther>(), async move {
+        le.notified().await;
+        tokio::task::yield_now().await;
+        lg.notify_waiters();
+      });
+      let (l1, l2, other) = (l1?.into_inner(), l2?.into_inner(), other?.into_inner());
+      assert!(Arc::ptr_eq(&l1, &l2));
+      assert_eq!((l1.0, other.0), (1, 42));
+      Ok(Arc::new(FanParent))
+    }
+  })?;
+  let _ = root.service_async::<FanParent>().await?;
+  assert_eq!(leaf_calls.load(Ordering::SeqCst), 1);
+
+  Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn async_coordinator_cancellation_cleans_up_waiter_and_in_flight_state() -> Result<(), CoreError> {
+  use tokio::sync::Notify;
+
+  struct SlowTarget(usize);
+  struct CancelParent;
+  struct ScopedSlow(usize);
+  cordis_core::impl_service!(SlowTarget => "async_cancel.target");
+  cordis_core::impl_service!(CancelParent => "async_cancel.parent");
+  cordis_core::impl_service!(ScopedSlow => "async_cancel.scoped_slow");
+
+  let root = Context::new();
+  let target_entered = Arc::new(Notify::new());
+  let target_gate = Arc::new(Notify::new());
+  let target_runs = Arc::new(AtomicUsize::new(0));
+  let (te, tg, tr) = (Arc::clone(&target_entered), Arc::clone(&target_gate), Arc::clone(&target_runs));
+  let _dt = root.provide_lazy_async::<SlowTarget, _, _>(move |_| {
+    let (te, tg, tr) = (Arc::clone(&te), Arc::clone(&tg), Arc::clone(&tr));
+    async move {
+      let n = tr.fetch_add(1, Ordering::SeqCst) + 1;
+      te.notify_one();
+      tg.notified().await;
+      Ok(Arc::new(SlowTarget(n)))
+    }
+  })?;
+
+  // Parent registers a waiter edge on SlowTarget and then cancels that wait via timeout.
+  let _dp = root.provide_lazy_async::<CancelParent, _, _>(move |ctx| async move {
+    let timed_out = tokio::time::timeout(std::time::Duration::from_millis(10), ctx.service_async::<SlowTarget>()).await;
+    assert!(timed_out.is_err(), "waiting branch should time out while SlowTarget is blocked");
+    Ok(Arc::new(CancelParent))
+  })?;
+
+  let r_target = root.clone();
+  let holder = tokio::spawn(async move { r_target.service_async::<SlowTarget>().await });
+  target_entered.notified().await;
+
+  // CancelParent starts, waits on SlowTarget (adding a wait-for edge), times out (dropping wait_guard), and completes cleanly.
+  let _ = root.service_async::<CancelParent>().await?;
+
+  // Now release SlowTarget and verify both the holder and subsequent callers receive the single instance.
+  target_gate.notify_waiters();
+  let v1 = holder.await.unwrap()?.into_inner();
+  let v2 = root.service_async::<SlowTarget>().await?.into_inner();
+  assert!(Arc::ptr_eq(&v1, &v2));
+  assert_eq!((v1.0, target_runs.load(Ordering::SeqCst)), (1, 1));
+
+  // Cancel an initializing AsyncScopedSlot future via timeout and verify subsequent resolution in the same scope succeeds cleanly.
+  let sc_runs = Arc::new(AtomicUsize::new(0));
+  let sc_entered = Arc::new(Notify::new());
+  let (sr, se) = (Arc::clone(&sc_runs), Arc::clone(&sc_entered));
+  let _dsc = root.provide_scoped_async::<ScopedSlow, _, _>(move |_| {
+    let (sr, se) = (Arc::clone(&sr), Arc::clone(&se));
+    async move {
+      let attempt = sr.fetch_add(1, Ordering::SeqCst) + 1;
+      if attempt == 1 {
+        se.notify_one();
+        std::future::pending::<()>().await;
+      }
+      Ok(Arc::new(ScopedSlow(attempt)))
+    }
+  })?;
+  let req = root.with_child_scope();
+  let res = tokio::time::timeout(std::time::Duration::from_millis(10), req.service_async::<ScopedSlow>()).await;
+  assert!(res.is_err(), "first scoped attempt should time out and release in-flight slot");
+  let recovered = req.service_async::<ScopedSlow>().await?.into_inner();
+  assert_eq!(recovered.0, 2);
 
   Ok(())
 }
