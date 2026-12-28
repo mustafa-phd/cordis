@@ -1089,3 +1089,80 @@ async fn disposable_async_dispose_enforces_owner_timeout_and_unblocks_waiters() 
   fiber.dispose().await.unwrap();
   assert_eq!(fiber.state(), FiberState::Disposed);
 }
+
+#[tokio::test]
+async fn high_fanout_component_fiber_registration_replace_and_disposal() {
+  const TOTAL: usize = 1_500;
+  let root = Context::new();
+  let v1_runs = Arc::new(AtomicUsize::new(0));
+  let v1_disposed = Arc::new(AtomicUsize::new(0));
+  let (r1, d1) = (Arc::clone(&v1_runs), Arc::clone(&v1_disposed));
+  let comp_v1 = Component::new(move |_| {
+    r1.fetch_add(1, Ordering::Relaxed);
+    let d1 = Arc::clone(&d1);
+    Ok(EffectOutput::sync(move || {
+      d1.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    }))
+  })
+  .with_name("fanout-v1");
+
+  let mut fibers = Vec::with_capacity(TOTAL);
+  for _ in 0..TOTAL {
+    fibers.push(root.use_component(comp_v1.clone()).unwrap());
+  }
+  for f in &fibers {
+    f.await_active().await.unwrap();
+  }
+  assert_eq!(v1_runs.load(Ordering::SeqCst), TOTAL);
+
+  // Dispose the first 500 fibers in FIFO order (worst case for Vec::remove(0) shift).
+  let remaining = fibers.split_off(500);
+  for f in fibers {
+    f.dispose().await.unwrap();
+    assert_eq!(f.state(), FiberState::Disposed);
+  }
+  assert_eq!(v1_disposed.load(Ordering::SeqCst), 500);
+
+  // Replace the shared component across all 1,000 remaining fibers; verify deterministic ID order.
+  let v2_runs = Arc::new(AtomicUsize::new(0));
+  let v2_disposed = Arc::new(AtomicUsize::new(0));
+  let (r2, d2) = (Arc::clone(&v2_runs), Arc::clone(&v2_disposed));
+  let comp_v2 = Component::new(move |_| {
+    r2.fetch_add(1, Ordering::Relaxed);
+    let d2 = Arc::clone(&d2);
+    Ok(EffectOutput::sync(move || {
+      d2.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    }))
+  })
+  .with_name("fanout-v2");
+
+  let replaced = root.try_replace(&comp_v1, comp_v2.clone()).unwrap();
+  assert_eq!(replaced.len(), TOTAL - 500);
+  let expected_ids: Vec<u64> = remaining.iter().map(Fiber::id).collect();
+  let replaced_ids: Vec<u64> = replaced.iter().map(Fiber::id).collect();
+  assert_eq!(replaced_ids, expected_ids);
+  for f in &replaced {
+    f.await_active().await.unwrap();
+    assert_eq!(f.name(), "fanout-v2");
+  }
+  assert_eq!(v1_disposed.load(Ordering::SeqCst), TOTAL);
+  assert_eq!(v2_runs.load(Ordering::SeqCst), TOTAL - 500);
+
+  // Dispose remaining fibers in interleaved (front/back) order and verify runtime prunes cleanly.
+  let mut front = 0usize;
+  let mut back = remaining.len();
+  while front < back {
+    remaining[front].dispose().await.unwrap();
+    front += 1;
+    if front < back {
+      back -= 1;
+      remaining[back].dispose().await.unwrap();
+    }
+  }
+  root.flush().await;
+  assert_eq!(v2_disposed.load(Ordering::SeqCst), TOTAL - 500);
+  assert!(root.try_replace(&comp_v2, noop_comp()).unwrap().is_empty());
+  assert!(root.try_replace(&comp_v1, noop_comp()).unwrap().is_empty());
+}
