@@ -354,8 +354,9 @@ async fn per_route_timeout_ms_overrides_server_default_and_middleware() {
   gated_route(&server, &ctx, "/unlimited", RouteOptions::new().with_timeout_ms(0), Arc::clone(&u_in), Arc::clone(&u_rel), "unlimited-ok");
 
   let r_def = send_get(&server, "/default-slow").await;
-  assert_eq!((r_def.status, r_def.header("content-type").as_deref(), saw_error_event.load(Ordering::SeqCst)), (408, Some(crate::common::expected_error_ct(ErrorFormat::ProblemDetails)), true));
+  assert_eq!((r_def.status, r_def.header("content-type").as_deref(), saw_error_event.load(Ordering::SeqCst)), (408, Some(crate::common::expected_error_ct(ErrorFormat::ProblemDetails)), false));
   assert_eq!(send_get(&server, "/tight").await.status, 408);
+  assert!(saw_error_event.load(Ordering::SeqCst), "route timeout override with remaining request budget must still invoke ServerErrorEvent");
 
   for (path, entered, release, expected) in [("/relaxed", &r_in, &r_rel, "relaxed-ok"), ("/unlimited", &u_in, &u_rel, "unlimited-ok")] {
     let srv = server.clone();
@@ -2823,10 +2824,7 @@ async fn tls_config_validation_and_live_mtls_matrix() {
   assert!(build_ntex_tls_server_config(&cfg).is_ok());
   let other = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
   assert_internal_err(build_ntex_tls_server_config(&ServerTlsConfig::from_pem(cert.cert.pem().into_bytes(), other.signing_key.serialize_pem().into_bytes())), "");
-  assert_internal_err(
-    build_ntex_tls_server_config(&ServerTlsConfig { cert_chain_der: vec![cert.cert.der().to_vec()], private_key_der: Some(other.signing_key.serialize_der()), ..ServerTlsConfig::default() }),
-    "",
-  );
+  assert_internal_err(build_ntex_tls_server_config(&ServerTlsConfig::from_der(vec![cert.cert.der().to_vec()], other.signing_key.serialize_der())), "");
   let mut bad_mtls = cfg.clone();
   bad_mtls.require_client_cert = true;
   assert_internal_err(build_ntex_tls_server_config(&bad_mtls), "client CA");
@@ -2917,6 +2915,93 @@ async fn tls_config_validation_and_live_mtls_matrix() {
     );
     dispose(&ctx).await;
   }
+}
+
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn tls_key_redaction_zeroize_and_version_bounds() {
+  use cordis_server::TlsVersion;
+  use zeroize::Zeroize;
+
+  // 1. Manual Debug redaction on ServerTlsConfig and ServerConfig
+  let pem_secret = b"SECRET_PEM_KEY_MATERIAL_987654321".to_vec();
+  let der_secret = b"SECRET_DER_KEY_MATERIAL_123456789".to_vec();
+  let mut tls_cfg = ServerTlsConfig::from_pem(b"cert-pem-bytes".to_vec(), pem_secret.clone());
+  tls_cfg.private_key_der = Some(der_secret.clone());
+  let tls_dbg = format!("{tls_cfg:?}");
+  assert!(tls_dbg.contains("[REDACTED]"), "ServerTlsConfig Debug must contain [REDACTED]: {tls_dbg}");
+  assert!(!tls_dbg.contains("SECRET_PEM_KEY_MATERIAL") && !tls_dbg.contains("SECRET_DER_KEY_MATERIAL"), "ServerTlsConfig Debug leaked secret: {tls_dbg}");
+  assert!(!tls_dbg.contains(&format!("{:?}", &pem_secret[..8])), "ServerTlsConfig Debug leaked raw PEM key bytes: {tls_dbg}");
+  assert!(!tls_dbg.contains(&format!("{:?}", &der_secret[..8])), "ServerTlsConfig Debug leaked raw DER key bytes: {tls_dbg}");
+
+  let srv_cfg = ServerConfig::new(8443).with_tls(tls_cfg.clone());
+  let srv_dbg = format!("{srv_cfg:?}");
+  assert!(srv_dbg.contains("[REDACTED]"), "ServerConfig Debug must contain [REDACTED]: {srv_dbg}");
+  assert!(!srv_dbg.contains("SECRET_PEM_KEY_MATERIAL") && !srv_dbg.contains("SECRET_DER_KEY_MATERIAL"), "ServerConfig Debug leaked secret: {srv_dbg}");
+
+  // 2. Zeroize wipes private key buffers
+  tls_cfg.zeroize();
+  assert!(tls_cfg.private_key_pem.as_deref().is_some_and(|k| k.iter().all(|&b| b == 0)));
+  assert!(tls_cfg.private_key_der.as_deref().is_some_and(|k| k.iter().all(|&b| b == 0)));
+
+  // 3. Invalid version bounds rejected by validate_version_bounds & build_ntex_tls_server_config
+  let (ca, trusted_issuer) = generate_ca("Cordis Version Bounds Test CA");
+  let srv_cert = generate_leaf(vec!["localhost".into(), "127.0.0.1".into()], "localhost", ExtendedKeyUsagePurpose::ServerAuth, &trusted_issuer);
+  let base_srv = || ServerTlsConfig::from_pem(srv_cert.cert_pem.clone(), srv_cert.key_pem.clone());
+
+  let mut inverted = base_srv();
+  (inverted.min_tls_version, inverted.max_tls_version) = (Some(TlsVersion::Tls13), Some(TlsVersion::Tls12));
+  assert_internal_err(build_ntex_tls_server_config(&inverted), "min_tls_version");
+
+  let mut pq_min12 = base_srv();
+  (pq_min12.require_pq_kex, pq_min12.min_tls_version) = (true, Some(TlsVersion::Tls12));
+  assert_internal_err(build_ntex_tls_server_config(&pq_min12), "require_pq_kex");
+
+  let mut pq_max12 = base_srv();
+  (pq_max12.require_pq_kex, pq_max12.max_tls_version) = (true, Some(TlsVersion::Tls12));
+  assert_internal_err(build_ntex_tls_server_config(&pq_max12), "require_pq_kex");
+
+  // 4. Live TLS 1.2-only and TLS 1.3-only handshakes
+  let send_ver = |port: u16, tls_cfg: HttpTlsConfig| async move {
+    run_tls_client(tls_cfg, vec![b"http/1.1".to_vec()], "tls-version-client", move |client| async move {
+      let resp = client.request(Method::GET, format!("https://localhost:{port}/ver")).send().await.map_err(|e| e.to_string())?;
+      let body = resp.body().await.map_err(|e| e.to_string())?;
+      Ok::<_, String>((resp.status().as_u16(), String::from_utf8_lossy(&body).into_owned()))
+    })
+    .await
+    .expect("tls client task setup")
+  };
+  let base_cli = || HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(ca.cert_pem.clone());
+
+  // Server pinned to TLS 1.3 only
+  let ctx13 = Context::new();
+  let mut tls13 = base_srv();
+  tls13.min_tls_version = Some(TlsVersion::Tls13);
+  let srv13 = start_server(&ctx13, ServerConfig::new(0).with_tls(tls13)).await;
+  get_sync(&srv13, &ctx13, "/ver", |_, res| {
+    res.text("tls13-ok");
+    Ok(())
+  });
+  let ok13 = send_ver(srv13.port(), base_cli().with_min_tls_version(TlsVersion::Tls13)).await;
+  assert_eq!(ok13.expect("TLS 1.3 client should succeed against TLS 1.3 server"), (200, "tls13-ok".into()));
+  let rej12 = send_ver(srv13.port(), base_cli().with_max_tls_version(TlsVersion::Tls12)).await;
+  assert!(rej12.is_err(), "TLS 1.2-only client must fail against TLS 1.3-only server: {rej12:?}");
+  dispose(&ctx13).await;
+
+  // Server pinned to TLS 1.2 only
+  let ctx12 = Context::new();
+  let mut tls12 = base_srv();
+  (tls12.min_tls_version, tls12.max_tls_version) = (Some(TlsVersion::Tls12), Some(TlsVersion::Tls12));
+  let srv12 = start_server(&ctx12, ServerConfig::new(0).with_tls(tls12)).await;
+  get_sync(&srv12, &ctx12, "/ver", |_, res| {
+    res.text("tls12-ok");
+    Ok(())
+  });
+  let ok12 = send_ver(srv12.port(), base_cli().with_max_tls_version(TlsVersion::Tls12)).await;
+  assert_eq!(ok12.expect("TLS 1.2 client should succeed against TLS 1.2 server"), (200, "tls12-ok".into()));
+  let rej13 = send_ver(srv12.port(), base_cli().with_min_tls_version(TlsVersion::Tls13)).await;
+  assert!(rej13.is_err(), "TLS 1.3-only client must fail against TLS 1.2-only server: {rej13:?}");
+  dispose(&ctx12).await;
 }
 
 // ---------------------------------------------------------------------------

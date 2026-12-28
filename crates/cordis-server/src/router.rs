@@ -152,7 +152,7 @@ impl InlineMatcher {
     Self { min_len: prefix.len() + suffix.len() + seps.iter().map(|s| s.len()).sum::<usize>() + seps.len() + 1, prefix, seps, suffix }
   }
   #[inline]
-  fn match_seg<'a>(&self, seg: &'a str, cap: &mut ParamCap<'a>) -> bool {
+  fn match_seg<'a>(&self, seg: &'a str, cap: &mut Vec<&'a str>) -> bool {
     let Some(mut rest) = (seg.len() >= self.min_len).then(|| seg.strip_prefix(self.prefix.as_ref()).and_then(|r| r.strip_suffix(self.suffix.as_ref()))).flatten() else { return false };
     let saved = cap.len();
     for sep in &self.seps {
@@ -309,7 +309,7 @@ impl<E: Clone> DynamicRadixNode<E> {
     };
     removed.inspect(|&bit| self.meta.update(bit, false))
   }
-  fn visit_exact_path<'a>(&self, path: &'a str, cap: &mut ParamCap<'a>) -> bool {
+  fn visit_exact_path<'a>(&self, path: &'a str, cap: &mut Vec<&'a str>) -> bool {
     let Some((h, rest)) = next_seg(path) else { return !self.ids.is_empty() || !self.wc.is_empty() };
     !self.wc.is_empty()
       || self.stat.get(h).is_some_and(|c| c.visit_exact_path(rest, cap))
@@ -352,7 +352,7 @@ impl<E: Clone> CompiledNode<E> {
 }
 impl<E> CompiledNode<E> {
   #[inline]
-  fn visit<'a, 's>(&'s self, mut path: &'a str, mask: u16, cap: &mut ParamCap<'a>, on_route: &mut impl FnMut(&'s CompiledRoute<E>, &[&'a str], Option<&'a str>)) {
+  fn visit<'a, 's>(&'s self, mut path: &'a str, mask: u16, cap: &mut Vec<&'a str>, on_route: &mut impl FnMut(&'s CompiledRoute<E>, &[&'a str], Option<&'a str>)) {
     let saved_len = cap.len();
     let mut node = self;
     loop {
@@ -407,41 +407,6 @@ impl<E> CompiledNode<E> {
       break;
     }
     cap.truncate(saved_len);
-  }
-}
-struct ParamCap<'a> {
-  buf: [&'a str; 8],
-  len: usize,
-  heap: Vec<&'a str>,
-}
-impl<'a> ParamCap<'a> {
-  #[inline]
-  fn new() -> Self {
-    Self { buf: [""; 8], len: 0, heap: Vec::new() }
-  }
-  #[inline]
-  fn len(&self) -> usize {
-    if self.heap.is_empty() { self.len } else { self.heap.len() }
-  }
-  #[inline]
-  fn truncate(&mut self, n: usize) {
-    if self.heap.is_empty() { self.len = self.len.min(n) } else { self.heap.truncate(n) }
-  }
-  #[inline]
-  fn as_slice(&self) -> &[&'a str] {
-    if self.heap.is_empty() { &self.buf[..self.len] } else { &self.heap }
-  }
-  #[inline]
-  fn push(&mut self, seg: &'a str) {
-    if self.heap.is_empty() && self.len < 8 {
-      (self.buf[self.len], self.len) = (seg, self.len + 1);
-    } else {
-      if self.heap.is_empty() {
-        self.heap.extend_from_slice(&self.buf[..self.len]);
-        self.len = 0;
-      }
-      self.heap.push(seg);
-    }
   }
 }
 pub trait UrlParam {
@@ -675,11 +640,11 @@ impl<E: Clone> RouteTable<E> {
     self.descriptors.values().map(|d| (**d).clone()).collect()
   }
   pub(crate) fn compile_snapshot(&self) -> CompiledRouteTable<E> {
-    let (mut exact, mut exact_len_mask, mut cap) = (RouteMap::with_capacity_and_hasher(self.exact.len(), FastBuildHasher::default()), 0u64, ParamCap::new());
+    let (mut exact, mut exact_len_mask, mut cap) = (RouteMap::with_capacity_and_hasher(self.exact.len(), FastBuildHasher::default()), 0u64, Vec::new());
     for (k, slot) in &self.exact {
       let full_key: Box<str> = if k.is_empty() { Box::from("/") } else { format!("/{k}").into_boxed_str() };
       exact_len_mask |= 1u64 << full_key.len().min(63);
-      cap.truncate(0);
+      cap.clear();
       let has_dynamic_overlap = self.dyn_count > 0 && self.dyn_root.visit_exact_path(k, &mut cap);
       exact.insert(full_key, CompiledExactEntry { mask: slot.bits.mask, has_dynamic_overlap, routes: slot.routes.clone().into_boxed_slice() });
     }
@@ -694,33 +659,17 @@ struct CompiledExactEntry<E> {
   has_dynamic_overlap: bool,
   routes: Box<[CompiledRoute<E>]>,
 }
-struct HitAcc<'s, E> {
-  first: Option<(u64, &'s E, Option<MatchedParams>)>,
-  multi: Vec<MatchedEntry<'s, E>>,
-}
-impl<'s, E> HitAcc<'s, E> {
-  #[inline]
-  fn push(&mut self, id: u64, e: &'s E, p: Option<MatchedParams>) {
-    if !self.multi.is_empty() {
-      self.multi.push((id, e, p.map(Arc::new)));
-    } else if let Some((pid, pe, pp)) = self.first.take() {
-      if pid == id {
-        self.first = Some((pid, pe, pp));
-      } else {
-        self.multi.extend([(pid, pe, pp.map(Arc::new)), (id, e, p.map(Arc::new))]);
-      }
-    } else {
-      self.first = Some((id, e, p));
-    }
+fn hits_into_lookup<'s, E>(mut hits: Vec<(u64, &'s E, Option<MatchedParams>)>, sort_dedup: bool) -> Option<RouteLookup<'s, E>> {
+  bail_if!(hits.is_empty(), None);
+  if sort_dedup && hits.len() > 1 {
+    hits.sort_by_key(|x| x.0);
+    hits.dedup_by_key(|x| x.0);
   }
-  #[inline]
-  fn into_lookup(mut self, sort_dedup: bool) -> Option<RouteLookup<'s, E>> {
-    bail_if!(self.multi.is_empty(), self.first.map(|(_, e, p)| RouteLookup::Single(e, p)));
-    sort_dedup.then(|| {
-      self.multi.sort_by_key(|x| x.0);
-      self.multi.dedup_by_key(|x| x.0);
-    });
-    Some(RouteLookup::Matched(self.multi))
+  if hits.len() == 1 {
+    let (_, e, p) = hits.pop()?;
+    Some(RouteLookup::Single(e, p))
+  } else {
+    Some(RouteLookup::Matched(hits.into_iter().map(|(id, e, p)| (id, e, p.map(Arc::new))).collect()))
   }
 }
 #[derive(Clone)]
@@ -765,7 +714,7 @@ impl<E> CompiledRouteTable<E> {
     let (req_mask, exact_hit) = (request_match_mask(method), self.lookup_exact(path));
     match exact_hit {
       Some(ex) if !ex.has_dynamic_overlap => Self::exact_other_methods(ex, req_mask, method),
-      _ => self.collect_other_methods(exact_hit, path, trim_path_slashes(path), req_mask, method, &mut ParamCap::new()),
+      _ => self.collect_other_methods(exact_hit, path, trim_path_slashes(path), req_mask, method, &mut Vec::new()),
     }
   }
   #[inline]
@@ -783,21 +732,21 @@ impl<E> CompiledRouteTable<E> {
   }
   #[inline]
   fn visit_matching<'a, 's>(
-    &'s self, exact_hit: Option<&'s CompiledExactEntry<E>>, paths: (&'a str, &'a str), mask: u16, cap: &mut ParamCap<'a>, pred: impl Fn(&CompiledRoute<E>) -> bool,
+    &'s self, exact_hit: Option<&'s CompiledExactEntry<E>>, paths: (&'a str, &'a str), mask: u16, cap: &mut Vec<&'a str>, pred: impl Fn(&CompiledRoute<E>) -> bool,
     mut on_hit: impl FnMut(u64, &'s E, Option<MatchedParams>),
   ) {
     if let Some(ex) = exact_hit.filter(|ex| (ex.mask & mask) != 0) {
       ex.routes.iter().filter(|r| pred(r)).for_each(|r| on_hit(r.id, &r.entry, None));
     }
     if self.dyn_count > 0 && (self.dyn_root.meta.mask & mask) != 0 {
-      cap.truncate(0);
+      cap.clear();
       self.dyn_root.visit(paths.1, mask, cap, &mut |r, cap, wc| {
         pred(r).then(|| on_hit(r.id, &r.entry, r.schema.as_ref().map(|s| MatchedParams::build(paths.0, s, cap, wc.map(decode_wildcard)))));
       });
     }
   }
   fn collect_other_methods<'a, 's>(
-    &'s self, exact_hit: Option<&'s CompiledExactEntry<E>>, path: &'a str, trimmed: &'a str, req_mask: u16, method: &str, cap: &mut ParamCap<'a>,
+    &'s self, exact_hit: Option<&'s CompiledExactEntry<E>>, path: &'a str, trimmed: &'a str, req_mask: u16, method: &str, cap: &mut Vec<&'a str>,
   ) -> Vec<MatchedEntry<'s, E>> {
     let mut list = Vec::new();
     self.visit_matching(
@@ -822,23 +771,23 @@ impl<E> CompiledRouteTable<E> {
         if let [r] = ex.routes.as_ref() {
           bail_if!(method_matches(r.method_mask, &r.method, req_mask, method), RouteLookup::Single(&r.entry, None));
         } else {
-          let mut acc = HitAcc { first: None, multi: Vec::new() };
-          ex.routes.iter().filter(|r| method_matches(r.method_mask, &r.method, req_mask, method)).for_each(|r| acc.push(r.id, &r.entry, None));
-          if let Some(hit) = acc.into_lookup(false) {
+          let mut acc = Vec::new();
+          ex.routes.iter().filter(|r| method_matches(r.method_mask, &r.method, req_mask, method)).for_each(|r| acc.push((r.id, &r.entry, None)));
+          if let Some(hit) = hits_into_lookup(acc, false) {
             return hit;
           }
         }
       }
       return Self::lookup_other_methods(ex.mask & !M_ALL, has_route_check, || Self::exact_other_methods(ex, req_mask, method));
     }
-    let (trimmed, mut cap, mut acc) = (trim_path_slashes(path), ParamCap::new(), HitAcc { first: None, multi: Vec::new() });
-    self.visit_matching(exact_hit, (path, trimmed), req_mask, &mut cap, |r| method_matches(r.method_mask, &r.method, req_mask, method), |id, e, p| acc.push(id, e, p));
-    if let Some(hit) = acc.into_lookup(true) {
+    let (trimmed, mut cap, mut acc) = (trim_path_slashes(path), Vec::new(), Vec::new());
+    self.visit_matching(exact_hit, (path, trimmed), req_mask, &mut cap, |r| method_matches(r.method_mask, &r.method, req_mask, method), |id, e, p| acc.push((id, e, p)));
+    if let Some(hit) = hits_into_lookup(acc, true) {
       return hit;
     }
     let mut other_mask = exact_hit.map_or(0, |ex| ex.mask & !M_ALL);
     if self.dyn_count > 0 && (self.dyn_root.meta.mask & !M_ALL) != 0 {
-      cap.truncate(0);
+      cap.clear();
       self.dyn_root.visit(trimmed, !M_ALL, &mut cap, &mut |r, _, _| other_mask |= r.method_mask & !M_ALL);
     }
     Self::lookup_other_methods(other_mask, has_route_check, || self.collect_other_methods(exact_hit, path, trimmed, req_mask, method, &mut cap))

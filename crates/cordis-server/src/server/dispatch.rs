@@ -92,6 +92,13 @@ fn respond_allow(state: &ServerState, res: &Response, is_options: bool, allow_hd
     Err(HttpError::new(405, Some("Method Not Allowed")).with_header("allow", allow_hdr.into_owned()).into())
   }
 }
+fn panic_message(p: &(dyn std::any::Any + Send)) -> &str {
+  p.downcast_ref::<&str>().copied().or_else(|| p.downcast_ref::<String>().map(String::as_str)).unwrap_or("unknown panic")
+}
+#[inline]
+fn deadline_expired(deadline: Option<Instant>) -> bool {
+  deadline.is_some_and(|d| Instant::now() >= d)
+}
 #[inline]
 async fn with_deadline<T>(deadline: Option<Instant>, fut: impl Future<Output = Res<T>>) -> Res<T> {
   if let Some(dl) = deadline { with_lazy_sleep(fut, || tokio::time::sleep_until(dl)).await } else { fut.await }
@@ -140,15 +147,21 @@ pub(super) async fn execute_http_pipeline_native(state: &Arc<ServerState>, snap:
   #[cfg(feature = "compression")]
   let ae = (state.config.compression.enabled && has_headers).then(|| req.headers().get_ntex_joined(&header::ACCEPT_ENCODING)).flatten();
   let (is_head, res, mut on_send_ran) = (req.method().as_bytes() == b"HEAD", Response::new(), false);
-  let err = match AssertUnwindSafe(dispatch_http_request(state, snap, &req, &res, &mut on_send_ran)).catch_unwind().await {
+  let has_global = state.flags.has_global_hooks.load(Ordering::Acquire);
+  let mut dl = if has_global && state.flags.has_route_timeout_override.load(Ordering::Acquire) {
+    RequestDeadline::from_ms(state.config.request_timeout_ms, true)
+  } else {
+    RequestDeadline { timeout_ms: state.config.request_timeout_ms, base: None, state: None }
+  };
+  let err = match AssertUnwindSafe(dispatch_http_request(state, snap, &req, &res, &mut on_send_ran, has_global, &mut dl)).catch_unwind().await {
     Ok(Ok(())) => None,
     Ok(Err(e)) => Some(e),
-    Err(p) => Some(ServerError::internal(format!("handler panicked: {}", p.downcast_ref::<&str>().copied().or_else(|| p.downcast_ref::<String>().map(String::as_str)).unwrap_or("unknown panic")))),
+    Err(p) => Some(ServerError::internal(format!("handler panicked: {}", panic_message(&*p)))),
   };
   if let Some(e) = err {
-    let err_dl = RequestDeadline::from_ms(state.config.request_timeout_ms, false).effective();
+    let err_dl = dl.effective();
     handle_error(state, snap, &req, &res, e, err_dl).await;
-    if !on_send_ran && state.flags.has_global_hooks.load(Ordering::Acquire) {
+    if !on_send_ran && has_global && !deadline_expired(err_dl) {
       let _ = with_deadline(err_dl, async {
         for h in snap.global_hooks.on_send.iter() {
           let _ = AssertUnwindSafe(h(req.clone(), res.clone())).catch_unwind().await;
@@ -304,7 +317,10 @@ async fn with_pausable_deadline<T>(dl: &RequestDeadline, fut: impl Future<Output
     Either::Right(_) => Err(HttpError::new(408, Some("Request Timeout")).into()),
   }
 }
-async fn run_fallbacks(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &Request, res: &Response, dl: &RequestDeadline) -> Res<bool> {
+async fn with_route_timeout_mut<T>(override_ms: Option<u64>, dl: &mut RequestDeadline, fut: impl Future<Output = Res<T>>) -> Res<T> {
+  if override_ms.is_none() && dl.state.is_none() { with_dl(dl, fut).await } else { with_route_timeout(override_ms, dl, fut).await }
+}
+async fn run_fallbacks(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &Request, res: &Response, dl: &mut RequestDeadline) -> Res<bool> {
   bail_if!(!state.flags.has_fallbacks.load(Ordering::Acquire), Ok(false));
   let has_route_check = state.ctx.has_hooks_of::<ServerRouteCheckEvent>();
   for entry in snap.fallbacks.index.match_longest_first(req.path()).into_iter().filter_map(|id| snap.fallbacks.items.get(&id)) {
@@ -313,12 +329,22 @@ async fn run_fallbacks(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &
     }
     let _g = apply_route_request_overrides(req, state, &entry.0.options);
     res.status(404);
-    if let Some(data) = with_route_timeout(entry.0.options.timeout_ms, dl, (entry.1)(req.clone(), res.clone(), noop_next())).await? {
+    if let Some(data) = with_route_timeout_mut(entry.0.options.timeout_ms, dl, (entry.1)(req.clone(), res.clone(), noop_next())).await? {
       res.apply_data(data);
     }
     bail_if!(res.is_finalized(), Ok(true));
   }
   Ok(false)
+}
+#[inline]
+async fn invoke_route_entry_mut(state: &Arc<ServerState>, entry: &Arc<RouteEntry>, req: Request, res: &Response, next: RouteNext, dl: &mut RequestDeadline) -> Res<Option<HttpResponseData>> {
+  bail_if!(!state.ctx.has_hooks_of::<ServerRouteRequestEvent>(), with_route_timeout_mut(entry.0.options.timeout_ms, dl, (entry.1)(req, res.clone(), next)).await);
+  with_route_timeout_mut(entry.0.options.timeout_ms, dl, async {
+    let (h, rc, rsc) = (Arc::clone(&entry.1), req.clone(), res.clone());
+    let p = Arc::new(ServerRouteRequestPayload { req, res: res.clone(), route: Arc::clone(&entry.0) });
+    state.ctx.cascade_async::<ServerRouteRequestEvent, _>(p, move || Box::pin(async move { Ok(h(rc, rsc, next).await) }) as BoxFuture<'static, _>).await.map_err(ServerError::from)?
+  })
+  .await
 }
 #[inline]
 async fn invoke_route_entry(state: &Arc<ServerState>, entry: &Arc<RouteEntry>, req: Request, res: &Response, next: RouteNext, dl: &RequestDeadline) -> Res<Option<HttpResponseData>> {
@@ -345,7 +371,7 @@ fn resolve_other_methods(state: &ServerState, req: &Request, res: &Response, is_
   allowed.insert("OPTIONS".to_owned());
   respond_allow(state, res, is_options, Cow::Owned(allowed.into_iter().collect::<Vec<_>>().join(", ")))
 }
-async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &Request, res: &Response, dl: &RequestDeadline) -> Res<Option<HttpResponseData>> {
+async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &Request, res: &Response, dl: &mut RequestDeadline) -> Res<Option<HttpResponseData>> {
   let is_options = req.method().as_bytes() == b"OPTIONS";
   bail_if!(is_options && req.path() == "*", {
     res.finish_empty(200, |h| h.set_str("allow", &snap.routes.server_allow_header()));
@@ -361,11 +387,13 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchS
       } else {
         let _g = apply_route_request_overrides(req, state, &entry.0.options);
         req.set_matched_route(&entry.0);
-        invoke_route_entry(state, entry, req_for_route, res, noop_next(), dl).await?
+        invoke_route_entry_mut(state, entry, req_for_route, res, noop_next(), dl).await?
       }
     }
     RouteLookup::Matched(matched) => {
-      let ctx = Arc::new((Arc::clone(state), req.clone(), res.clone(), matched.into_iter().map(|(id, e, p)| (id, Arc::clone(e), p)).collect(), dl.to_pausable(), AtomicBool::new(false)));
+      let pausable = dl.to_pausable();
+      *dl = pausable.clone();
+      let ctx = Arc::new((Arc::clone(state), req.clone(), res.clone(), matched.into_iter().map(|(id, e, p)| (id, Arc::clone(e), p)).collect(), pausable, AtomicBool::new(false)));
       let out = run_chain(Arc::clone(&ctx), 0).await?;
       all_bailed = has_route_check && !ctx.5.load(Ordering::Acquire);
       out
@@ -385,20 +413,14 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchS
   ensure!(res.is_finalized() || run_fallbacks(state, snap, req, res, dl).await?, HttpError::new(404, Some("Not Found")).into());
   Ok(None)
 }
-async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnapshot>, req: &Request, res: &Response, on_send_ran: &mut bool) -> Res {
-  let has_global = state.flags.has_global_hooks.load(Ordering::Acquire);
-  let mut dl = if has_global && state.flags.has_route_timeout_override.load(Ordering::Acquire) {
-    RequestDeadline::from_ms(state.config.request_timeout_ms, true)
-  } else {
-    RequestDeadline { timeout_ms: state.config.request_timeout_ms, base: None, state: None }
-  };
+async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnapshot>, req: &Request, res: &Response, on_send_ran: &mut bool, has_global: bool, dl: &mut RequestDeadline) -> Res {
   if state.ctx.has_hooks_of::<ServerRequestEvent>() {
     let payload = Arc::new(ServerRequestPayload { req: req.clone(), res: res.clone() });
-    with_dl(&mut dl, async { state.ctx.cascade_async::<ServerRequestEvent, _>(payload, || Box::pin(async { Ok(Ok(())) })).await.map_err(ServerError::from)? }).await?;
+    with_dl(dl, async { state.ctx.cascade_async::<ServerRequestEvent, _>(payload, || Box::pin(async { Ok(Ok(())) })).await.map_err(ServerError::from)? }).await?;
   }
   if !has_global {
     if !res.is_finalized()
-      && let Some(data) = dispatch_route_and_fallbacks(state, snap, req, res, &dl).await?
+      && let Some(data) = dispatch_route_and_fallbacks(state, snap, req, res, dl).await?
     {
       res.apply_data(data);
     }
@@ -406,20 +428,25 @@ async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnap
   }
   let hooks = &snap.global_hooks;
   if !res.is_finalized() && !hooks.pre_handlers.is_empty() {
-    with_dl(&mut dl, run_pre_handlers(&hooks.pre_handlers, req, res)).await?;
+    with_dl(dl, run_pre_handlers(&hooks.pre_handlers, req, res)).await?;
   }
   if !res.is_finalized() {
     let out = if hooks.middlewares.is_empty() {
-      dispatch_route_and_fallbacks(state, snap, req, res, &dl).await?
+      dispatch_route_and_fallbacks(state, snap, req, res, dl).await?
     } else {
       let chain = super::run_mw_chain(
         req.clone(),
         res.clone(),
         (Arc::clone(state), Arc::clone(snap), dl.clone()),
         |e| &e.1.global_hooks.middlewares,
-        |c| Box::pin(async move { dispatch_route_and_fallbacks(&c.extra.0, &c.extra.1, &c.req, &c.res, &c.extra.2).await }),
+        |c| {
+          Box::pin(async move {
+            let mut sub_dl = c.extra.2.clone();
+            dispatch_route_and_fallbacks(&c.extra.0, &c.extra.1, &c.req, &c.res, &mut sub_dl).await
+          })
+        },
       );
-      if dl.state.is_none() { with_dl(&mut dl, chain).await? } else { with_pausable_deadline(&dl, chain).await? }
+      if dl.state.is_none() { with_dl(dl, chain).await? } else { with_pausable_deadline(dl, chain).await? }
     };
     if let Some(data) = out {
       res.apply_data(data);
@@ -427,7 +454,7 @@ async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnap
   }
   if !hooks.on_send.is_empty() {
     *on_send_ran = true;
-    with_dl(&mut dl, run_on_send_hooks(&hooks.on_send, req, res)).await?;
+    with_dl(dl, run_on_send_hooks(&hooks.on_send, req, res)).await?;
   }
   Ok(())
 }
@@ -493,21 +520,40 @@ fn write_error_body(format: ErrorFormat, status: u16, message: &str, code: Optio
 }
 async fn handle_error(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &Request, res: &Response, mut err: ServerError, deadline: Option<Instant>) {
   res.reset_for_error();
-  if state.flags.has_error_hooks.load(Ordering::Acquire) {
+  let mut timed_out = deadline_expired(deadline);
+  if !timed_out && state.flags.has_error_hooks.load(Ordering::Acquire) {
     let scoped = if !snap.error_hooks.items.is_empty() { snap.error_hooks.index.match_longest_first(req.path()) } else { Vec::new() };
     for h in scoped.iter().filter_map(|id| snap.error_hooks.items.get(id)).chain(snap.global_hooks.on_error.iter()) {
-      match with_deadline(deadline, async { Ok(AssertUnwindSafe(h(err.clone(), req.clone(), res.clone())).catch_unwind().await) }).await {
-        Ok(Ok(Err(next_err))) if !res.is_finalized() => err = next_err,
-        Ok(_) => {}
-        Err(_) => break,
+      if deadline_expired(deadline) {
+        timed_out = true;
+        break;
       }
-      bail_if!(res.is_finalized());
+      match with_deadline(deadline, async { Ok(AssertUnwindSafe(h(err.clone(), req.clone(), res.clone())).catch_unwind().await) }).await {
+        Ok(Ok(Ok(()))) if res.is_finalized() => return,
+        Ok(Ok(Ok(()))) => res.reset_for_error(),
+        Ok(Ok(Err(next_err))) => {
+          res.reset_for_error();
+          err = next_err;
+        }
+        Ok(Err(payload)) => {
+          res.reset_for_error();
+          err = ServerError::internal(format!("error hook panicked: {}", panic_message(&*payload)));
+        }
+        Err(_) => {
+          res.reset_for_error();
+          timed_out = true;
+          break;
+        }
+      }
     }
   }
-  if state.ctx.has_hooks_of::<ServerErrorEvent>() {
+  if !timed_out && !deadline_expired(deadline) && state.ctx.has_hooks_of::<ServerErrorEvent>() {
     let p = Arc::new(ServerErrorPayload { error: err.clone(), req: req.clone(), res: res.clone() });
-    let _ = with_deadline(deadline, async { Ok(AssertUnwindSafe(state.ctx.cascade_async::<ServerErrorEvent, _>(p, || Box::pin(async { Ok(Ok(())) }))).catch_unwind().await) }).await;
-    bail_if!(res.is_finalized());
+    let ev = with_deadline(deadline, async { Ok(AssertUnwindSafe(state.ctx.cascade_async::<ServerErrorEvent, _>(p, || Box::pin(async { Ok(Ok(())) }))).catch_unwind().await) }).await;
+    match ev {
+      Ok(Ok(Ok(_))) if res.is_finalized() => return,
+      _ => res.reset_for_error(),
+    }
   }
   let (status, msg, code, extra) = match err {
     ServerError::Http(e) => (e.status, e.message, e.code, e.headers),

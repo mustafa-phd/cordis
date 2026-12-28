@@ -197,11 +197,11 @@ async fn scoped_error_hooks_cascade_longest_prefix_first_bubble_transform_and_ov
   assert_eq!((st, hdrs.get("x-recovered"), String::from_utf8(body).unwrap().as_str()), (200, Some("v2"), "recovered-by-v2"));
   assert_eq!(trace.snapshot(), vec!["v2:500:-"]);
 
-  // 3. Panic inside a scoped error hook is caught and bubbles to parent/global hooks
+  // 3. Panic inside a scoped error hook is caught, converted to 500 ServerError::internal, and bubbles to parent/global hooks
   trace.clear();
   let (st, _, _) = inject_get(&server, "/api/v2/panic-hook").await;
-  assert_eq!(st, 404);
-  assert_eq!(trace.snapshot(), vec!["v2:404:-", "api:404:-", "root-scoped:404:-", "global:404:-", "event:404:-"]);
+  assert_eq!(st, 500);
+  assert_eq!(trace.snapshot(), vec!["v2:404:-", "api:500:-", "root-scoped:500:-", "global:500:-", "event:500:-"]);
 
   dispose(&ctx).await;
 }
@@ -291,6 +291,193 @@ async fn scoped_error_hooks_compose_server_intercept_and_clean_up_on_disposal() 
   assert_eq!((st, String::from_utf8(body).unwrap().as_str()), (500, "close-check"));
   server.close().await;
   assert!(weak_close.upgrade().is_none(), "server.close must clear and drop scoped error hooks");
+
+  dispose(&ctx).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn shared_request_deadline_bounds_error_pipeline_and_skips_expired_hooks() {
+  let (ctx, server) = in_mem(ServerConfig { request_timeout_ms: 50, ..ServerConfig::default() });
+  let trace = TraceLog::new();
+
+  let t = trace.clone();
+  server
+    .on_error(&ctx, move |err, _, res| {
+      let t = t.clone();
+      async move {
+        t.push(format!("on_error:{}", err_status(&err)));
+        res.status(err_status(&err)).set_header("x-err-hook", "ran").text("custom-error");
+        Ok(())
+      }
+    })
+    .unwrap();
+  let t = trace.clone();
+  on_cascade::<ServerErrorEvent, _, _>(&ctx, move |p, next| {
+    let t = t.clone();
+    async move {
+      t.push(format!("event:{}", err_status(&p.error)));
+      next().await
+    }
+  });
+  let t = trace.clone();
+  server
+    .on_send(&ctx, move |_, res| {
+      let t = t.clone();
+      async move {
+        t.push("on_send".to_owned());
+        res.set_header("x-on-send", "ran");
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  // Route that hits the full request_timeout_ms budget: must complete in one window and skip on_error, ServerErrorEvent, and on_send
+  server
+    .get_async(&ctx, "/hang-full", |_, _| async move {
+      futures_util::future::pending::<()>().await;
+      Ok(())
+    })
+    .unwrap();
+  // Route with a shorter route-level timeout override: request budget remains, so on_error and on_send still run
+  server
+    .on_with_options(&ctx, "GET", "/hang-route-override", RouteOptions::new().with_timeout_ms(15), |_, _| async move {
+      futures_util::future::pending::<()>().await;
+      Ok(())
+    })
+    .unwrap();
+
+  let start = tokio::time::Instant::now();
+  let (st, hdrs, _) = inject_get(&server, "/hang-full").await;
+  let elapsed = start.elapsed();
+  assert_eq!(st, 408);
+  assert!(elapsed < std::time::Duration::from_millis(80), "must complete within one request_timeout_ms window, got {elapsed:?}");
+  assert_eq!((hdrs.get("x-err-hook"), hdrs.get("x-on-send")), (None, None));
+  assert!(trace.snapshot().is_empty(), "expired deadline must skip on_error, ServerErrorEvent, and on_send: {:?}", trace.snapshot());
+
+  trace.clear();
+  let (st, hdrs, body) = inject_get(&server, "/hang-route-override").await;
+  assert_eq!(st, 408);
+  assert_eq!((hdrs.get("x-err-hook"), hdrs.get("x-on-send")), (Some("ran"), Some("ran")));
+  assert_eq!(String::from_utf8(body).unwrap(), "custom-error");
+  assert_eq!(trace.snapshot(), vec!["on_error:408", "on_send"]);
+
+  dispose(&ctx).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn error_hooks_reset_response_on_err_panic_unfinalized_timeout_and_event_failure() {
+  let (ctx, server) = in_mem(ServerConfig { request_timeout_ms: 40, expose_internal_errors: true, ..ServerConfig::default() });
+  let trace = TraceLog::new();
+
+  // Preserve CORS/Vary headers across resets via a global pre_handler
+  server
+    .pre_handler(&ctx, |_, res| async move {
+      res.set_header("access-control-allow-origin", "https://allowed.test").set_header("vary", "Origin");
+      Ok(None)
+    })
+    .unwrap();
+
+  let cases = server.group(&ctx, "/cases");
+  cases.get_async("/err-leak", |_, _| async move { Err(ServerError::bad_request("orig")) }).unwrap();
+  cases.get_async("/panic-leak", |_, _| async move { Err(ServerError::not_found("orig-404")) }).unwrap();
+  cases.get_async("/unfin-leak", |_, _| async move { Err(ServerError::forbidden("orig-403")) }).unwrap();
+  cases.get_async("/timeout-leak", |_, _| async move { Err(ServerError::bad_request("orig-timeout")) }).unwrap();
+  cases.get_async("/event-unfin", |_, _| async move { Err(ServerError::bad_request("orig-event")) }).unwrap();
+  cases.get_async("/event-panic", |_, _| async move { Err(ServerError::bad_request("orig-event-panic")) }).unwrap();
+
+  let t = trace.clone();
+  cases
+    .on_error(move |_, req, res| {
+      let t = t.clone();
+      async move {
+        t.push(format!("scoped:{}", req.path()));
+        match req.path() {
+          "/cases/err-leak" => {
+            res.status(418).set_header("x-leaked", "from-err");
+            Err(HttpError::new(422, Some("mapped-422")).into())
+          }
+          "/cases/panic-leak" => {
+            res.status(418).set_header("x-leaked", "from-panic");
+            panic!("scoped-hook-boom");
+          }
+          "/cases/unfin-leak" => {
+            res.status(418).set_header("x-leaked", "from-unfin");
+            Ok(())
+          }
+          "/cases/timeout-leak" => {
+            res.status(418).set_header("x-leaked", "from-timeout");
+            futures_util::future::pending::<()>().await;
+            Ok(())
+          }
+          _ => Ok(()),
+        }
+      }
+    })
+    .unwrap();
+
+  let t = trace.clone();
+  on_cascade::<ServerErrorEvent, _, _>(&ctx, move |p, next| {
+    let t = t.clone();
+    async move {
+      t.push(format!("event:{}:{}", p.req.path(), err_status(&p.error)));
+      match p.req.path() {
+        "/cases/event-unfin" => {
+          p.res.status(418).set_header("x-leaked", "from-event-unfin");
+        }
+        "/cases/event-panic" => {
+          p.res.status(418).set_header("x-leaked", "from-event-panic");
+          panic!("event-hook-boom");
+        }
+        _ => {}
+      }
+      next().await
+    }
+  });
+
+  // 1. Err(next_err) resets leaked header/status and passes mapped error
+  trace.clear();
+  let (st, hdrs, body) = inject_get(&server, "/cases/err-leak").await;
+  let (err_st, err_msg, _) = decode_error_fields(ErrorFormat::Legacy, &body);
+  assert_eq!((st, err_st, err_msg.as_str()), (422, 422, "mapped-422"));
+  assert_eq!((hdrs.get("x-leaked"), hdrs.get("access-control-allow-origin"), hdrs.get("vary")), (None, Some("https://allowed.test"), Some("Origin")));
+
+  // 2. Panicking hook resets leaked header/status and escalates to 500 ServerError::internal
+  trace.clear();
+  let (st, hdrs, body) = inject_get(&server, "/cases/panic-leak").await;
+  let (err_st, err_msg, _) = decode_error_fields(ErrorFormat::Legacy, &body);
+  assert_eq!((st, err_st), (500, 500));
+  assert!(err_msg.contains("scoped-hook-boom"), "expected panic message, got: {err_msg}");
+  assert_eq!((hdrs.get("x-leaked"), hdrs.get("access-control-allow-origin")), (None, Some("https://allowed.test")));
+  assert_eq!(trace.snapshot(), vec!["scoped:/cases/panic-leak", "event:/cases/panic-leak:500"]);
+
+  // 3. Unfinalized Ok(()) hook resets leaked header/status
+  trace.clear();
+  let (st, hdrs, body) = inject_get(&server, "/cases/unfin-leak").await;
+  let (err_st, err_msg, _) = decode_error_fields(ErrorFormat::Legacy, &body);
+  assert_eq!((st, err_st, err_msg.as_str()), (403, 403, "orig-403"));
+  assert_eq!((hdrs.get("x-leaked"), hdrs.get("access-control-allow-origin")), (None, Some("https://allowed.test")));
+
+  // 4. Timed-out error hook resets leaked header/status and skips ServerErrorEvent completely
+  trace.clear();
+  let (st, hdrs, body) = inject_get(&server, "/cases/timeout-leak").await;
+  let (err_st, err_msg, _) = decode_error_fields(ErrorFormat::Legacy, &body);
+  assert_eq!((st, err_st, err_msg.as_str()), (400, 400, "orig-timeout"));
+  assert_eq!((hdrs.get("x-leaked"), hdrs.get("access-control-allow-origin")), (None, Some("https://allowed.test")));
+  assert_eq!(trace.snapshot(), vec!["scoped:/cases/timeout-leak"]);
+
+  // 5. ServerErrorEvent that mutates without finalizing resets response
+  trace.clear();
+  let (st, hdrs, body) = inject_get(&server, "/cases/event-unfin").await;
+  let (err_st, err_msg, _) = decode_error_fields(ErrorFormat::Legacy, &body);
+  assert_eq!((st, err_st, err_msg.as_str()), (400, 400, "orig-event"));
+  assert_eq!(hdrs.get("x-leaked"), None);
+
+  // 6. ServerErrorEvent that panics resets response before fallback formatting
+  trace.clear();
+  let (st, hdrs, body) = inject_get(&server, "/cases/event-panic").await;
+  let (err_st, err_msg, _) = decode_error_fields(ErrorFormat::Legacy, &body);
+  assert_eq!((st, err_st, err_msg.as_str()), (400, 400, "orig-event-panic"));
+  assert_eq!(hdrs.get("x-leaked"), None);
 
   dispose(&ctx).await;
 }
