@@ -18,13 +18,13 @@ impl fmt::Display for WireTypedError {
   }
 }
 impl std::error::Error for WireTypedError {}
-pub(super) fn typed_io_err(kind: io::ErrorKind, code: HttpErrorCode, msg: impl Into<Cow<'static, str>>) -> io::Error {
+fn typed_io_err(kind: io::ErrorKind, code: HttpErrorCode, msg: impl Into<Cow<'static, str>>) -> io::Error {
   io::Error::new(kind, WireTypedError { code, msg: msg.into() })
 }
 pub(super) fn typed_conn_err(kind: io::ErrorKind, code: HttpErrorCode, msg: impl Into<Cow<'static, str>>) -> NtexError<ConnectError> {
   io_err(typed_io_err(kind, code, msg))
 }
-pub(super) fn io_err(e: io::Error) -> NtexError<ConnectError> {
+fn io_err(e: io::Error) -> NtexError<ConnectError> {
   NtexError::from(ConnectError::Io(e))
 }
 pub(super) fn conn_err(kind: io::ErrorKind, msg: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> NtexError<ConnectError> {
