@@ -1,8 +1,8 @@
-use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, WireReader, encode_postcard_into_bounded};
-use crate::error::{IntegrityError, check_bounded_str, check_limit, check_version, de_bounded_seq, map_encode_bounded_err, ser_err};
+use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_canonical_seed_with_limits, encode_postcard_into_bounded};
+use crate::error::{BoundedSeqSeed, BoundedStrSeed, ErrorSlot, IntegrityError, check_bounded_str, check_limit, check_version, map_encode_bounded_err, ser_err, slot_check};
 use crate::fxhash::FxHashMap;
 use crate::hash::{Blake3Hash, StackBlake3Hasher};
-use crate::pqc::{ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, MlDsa65SecretKey, SignedEnvelope, current_unix_secs, decode_signed_envelope_wire_prefix};
+use crate::pqc::{ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, MlDsa65PublicKeySeed, MlDsa65SecretKey, SignedEnvelope, SignedEnvelopeSeed, current_unix_secs};
 use serde::de;
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
@@ -164,14 +164,9 @@ impl TrustStoreUpdate {
     Self::from_postcard_with_max_bytes(bytes, DEFAULT_MAX_POSTCARD_BYTES)
   }
   pub fn from_postcard_with_max_bytes(bytes: &[u8], max_bytes: usize) -> Result<SignedTrustStoreUpdate, IntegrityError> {
-    let (env, r) = decode_signed_envelope_wire_prefix(bytes, max_bytes, TRUST_STORE_UPDATE_VERSION, TRUST_STORE_UPDATE_LABEL, |r| {
-      let (version, expires_at) = (r.read_varint_u64()?, r.read_varint_u64()?);
-      let (store, rem) = TrustStore::decode_canonical_wire_prefix(r.cursor.remaining())?;
-      r.cursor.set_remaining(rem);
-      Ok(Self { version, expires_at, store })
-    })?;
-    r.finish()?;
-    Ok(env)
+    let err = ErrorSlot::new();
+    let seed = SignedEnvelopeSeed { expected_version: TRUST_STORE_UPDATE_VERSION, label: TRUST_STORE_UPDATE_LABEL, err: &err, body_seed: TrustStoreUpdateSeed(&err) };
+    decode_postcard_canonical_seed_with_limits(seed, bytes, max_bytes, DEFAULT_MAX_POSTCARD_DEPTH, "postcard bytes", TRUST_STORE_UPDATE_LABEL, &err)
   }
 }
 impl TrustStore {
@@ -473,35 +468,27 @@ impl TrustStore {
     encode_postcard_into_bounded(self, &mut buf, DEFAULT_MAX_POSTCARD_BYTES).map_err(|err| map_encode_bounded_err(self, err, "trust store bytes"))?;
     Ok(buf)
   }
-  fn decode_canonical_wire_prefix(bytes: &[u8]) -> Result<(Self, &[u8]), IntegrityError> {
-    let mut r = WireReader::new(bytes, "trust store");
-    let opt_u64 = |r: &mut WireReader<'_, '_>| match r.cursor.read_u8().map_err(|e| r.err(e))? {
-      0 => Ok(None),
-      1 => r.read_varint_u64().map(Some),
-      _ => Err(ser_err("failed to decode trust store validity window")),
-    };
-    let keys = r.read_vec(Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store keys", ML_DSA_65_PUBLIC_KEY_LEN, |r| MlDsa65PublicKey::try_from_slice(r.read_fixed_prefixed(ML_DSA_65_PUBLIC_KEY_LEN)?))?;
-    let revoked = r.read_vec(Self::DEFAULT_MAX_TRUST_STORE_REVOKED, "trust store revocations", 32, WireReader::read_hash)?;
-    let windows = r.read_vec(Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store keys", 2, |r| Ok((opt_u64(r)?, opt_u64(r)?)))?;
-    let (version, roles_len) = (r.read_varint_u64()?, r.read_bounded_len(Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store key roles")?);
-    let roles = r.read_bytes(roles_len)?.to_vec();
-    let signer_names = r.read_vec(Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store signer names", 33, |r| {
-      let (id, name) = (r.read_hash()?, r.read_bounded_str(MAX_C2SP_SIGNER_NAME_BYTES, "C2SP signer name bytes", Some("C2SP signer name cannot be empty"))?);
-      validate_c2sp_signer_name(name).map(|()| (id, name.to_owned()))
-    })?;
-    Ok((Self::from_wire(keys, revoked, windows, version, roles, signer_names)?, r.cursor.remaining()))
-  }
   pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> {
     check_limit(bytes.len(), DEFAULT_MAX_POSTCARD_BYTES, "trust store bytes")?;
     if let Some(pk) = (bytes.len() == ML_DSA_65_PUBLIC_KEY_LEN).then(|| MlDsa65PublicKey::try_from_slice(bytes).ok()).flatten() {
       return Ok(Self::new().with_key(pk));
     }
-    match Self::decode_canonical_wire_prefix(bytes) {
-      Ok((store, [])) => Ok(store),
-      Ok((_, rem)) => Err(ser_err(format!("failed to decode trust store (unexpected {} trailing byte(s))", rem.len()))),
-      Err(err) => {
-        let mut r = WireReader::new(bytes, "ML-DSA-65 public key");
-        r.read_fixed_prefixed(ML_DSA_65_PUBLIC_KEY_LEN).and_then(|b| r.finish().and_then(|()| MlDsa65PublicKey::try_from_slice(b))).map(|pk| Self::new().with_key(pk)).map_err(|_| err)
+    let err = ErrorSlot::new();
+    match decode_postcard_canonical_seed_with_limits(TrustStoreSeed(Some(&err)), bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, "trust store bytes", "trust store", &err) {
+      Ok(store) => Ok(store),
+      Err(primary_err) => {
+        let pk_err = ErrorSlot::new();
+        decode_postcard_canonical_seed_with_limits(
+          MlDsa65PublicKeySeed(Some(&pk_err)),
+          bytes,
+          DEFAULT_MAX_POSTCARD_BYTES,
+          DEFAULT_MAX_POSTCARD_DEPTH,
+          "trust store bytes",
+          "ML-DSA-65 public key",
+          &pk_err,
+        )
+        .map(|pk| Self::new().with_key(pk))
+        .map_err(|_| primary_err)
       }
     }
   }
@@ -523,10 +510,78 @@ impl TrustStore {
     h.finalize()
   }
 }
-struct BoundedSeq<T, const MAX: usize>(Vec<T>);
-impl<'de, T: Deserialize<'de>, const MAX: usize> Deserialize<'de> for BoundedSeq<T, MAX> {
-  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    de_bounded_seq(d, MAX, if MAX == TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED { "trust store revocations" } else { "trust store keys" }).map(Self)
+#[derive(Clone, Copy)]
+struct SignerNameEntrySeed<'a>(Option<&'a ErrorSlot>);
+impl<'de> de::Visitor<'de> for SignerNameEntrySeed<'_> {
+  type Value = (Blake3Hash, String);
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("trust store signer name entry")
+  }
+  fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+    let id: Blake3Hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))?;
+    let name = seq
+      .next_element_seed(BoundedStrSeed { max: MAX_C2SP_SIGNER_NAME_BYTES, kind: "C2SP signer name bytes", empty_err: Some("C2SP signer name cannot be empty"), err: self.0 })?
+      .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+    slot_check(self.0, validate_c2sp_signer_name(&name))?;
+    Ok((id, name))
+  }
+}
+impl<'de> de::DeserializeSeed<'de> for SignerNameEntrySeed<'_> {
+  type Value = (Blake3Hash, String);
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    d.deserialize_tuple(2, self)
+  }
+}
+#[derive(Clone, Copy)]
+struct TrustStoreSeed<'a>(Option<&'a ErrorSlot>);
+impl<'de> de::Visitor<'de> for TrustStoreSeed<'_> {
+  type Value = TrustStore;
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("trust store")
+  }
+  fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<TrustStore, A::Error> {
+    let keys = seq
+      .next_element_seed(BoundedSeqSeed { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store keys", err: self.0, elem: MlDsa65PublicKeySeed(self.0) })?
+      .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+    let revoked = seq
+      .next_element_seed(BoundedSeqSeed { max: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, kind: "trust store revocations", err: self.0, elem: core::marker::PhantomData::<Blake3Hash> })?
+      .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+    let windows = seq
+      .next_element_seed(BoundedSeqSeed { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store keys", err: self.0, elem: core::marker::PhantomData::<ValidityWindow> })?
+      .ok_or_else(|| de::Error::invalid_length(2, &self))?;
+    let version: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(3, &self))?;
+    let roles = seq
+      .next_element_seed(BoundedSeqSeed { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store key roles", err: self.0, elem: core::marker::PhantomData::<u8> })?
+      .ok_or_else(|| de::Error::invalid_length(4, &self))?;
+    let signer_names = seq
+      .next_element_seed(BoundedSeqSeed { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store signer names", err: self.0, elem: SignerNameEntrySeed(self.0) })?
+      .ok_or_else(|| de::Error::invalid_length(5, &self))?;
+    slot_check(self.0, TrustStore::from_wire(keys, revoked, windows, version, roles, signer_names))
+  }
+}
+impl<'de> de::DeserializeSeed<'de> for TrustStoreSeed<'_> {
+  type Value = TrustStore;
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<TrustStore, D::Error> {
+    d.deserialize_tuple(6, self)
+  }
+}
+struct TrustStoreUpdateSeed<'a>(&'a ErrorSlot);
+impl<'de> de::Visitor<'de> for TrustStoreUpdateSeed<'_> {
+  type Value = TrustStoreUpdate;
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("trust store update")
+  }
+  fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<TrustStoreUpdate, A::Error> {
+    let version: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))?;
+    let expires_at: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &self))?;
+    let store = seq.next_element_seed(TrustStoreSeed(Some(self.0)))?.ok_or_else(|| de::Error::invalid_length(2, &self))?;
+    Ok(TrustStoreUpdate { version, expires_at, store })
+  }
+}
+impl<'de> de::DeserializeSeed<'de> for TrustStoreUpdateSeed<'_> {
+  type Value = TrustStoreUpdate;
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<TrustStoreUpdate, D::Error> {
+    d.deserialize_struct("TrustStoreUpdate", &["version", "expires_at", "store"], self)
   }
 }
 struct MappedSeq<'a, T>(&'a [(&'a Blake3Hash, &'a TrustStoreEntry)], fn(&'a TrustStoreEntry) -> T);
@@ -546,8 +601,6 @@ impl Serialize for TrustStore {
 }
 impl<'de> Deserialize<'de> for TrustStore {
   fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    type W<const K: usize, const R: usize> = (BoundedSeq<MlDsa65PublicKey, K>, BoundedSeq<Blake3Hash, R>, BoundedSeq<ValidityWindow, K>, u64, BoundedSeq<u8, K>, BoundedSeq<(Blake3Hash, String), K>);
-    let (BoundedSeq(k), BoundedSeq(r), BoundedSeq(w), v, BoundedSeq(ro), BoundedSeq(n)) = W::<{ Self::DEFAULT_MAX_TRUST_STORE_KEYS }, { Self::DEFAULT_MAX_TRUST_STORE_REVOKED }>::deserialize(d)?;
-    Self::from_wire(k, r, w, v, ro, n).map_err(de::Error::custom)
+    de::DeserializeSeed::deserialize(TrustStoreSeed(None), d)
   }
 }

@@ -128,15 +128,8 @@ impl PosixRoot {
   pub(crate) fn rel_err(&self, rel: &Path, err: std::io::Error) -> IntegrityError {
     io_err(&self.root.join(rel), err)
   }
-  #[cfg(feature = "c2sp")]
   pub(crate) fn lock_stripe(&self, hash: u64) -> MutexGuard<'_, ()> {
     self.stripes[(hash as usize) & (WRITE_LOCK_STRIPES - 1)].lock().unwrap_or_else(PoisonError::into_inner)
-  }
-  pub(crate) fn lock_stripes(&self, hashes: impl Iterator<Item = u64>) -> Vec<MutexGuard<'_, ()>> {
-    let mut ids: Vec<usize> = hashes.map(|h| (h as usize) & (WRITE_LOCK_STRIPES - 1)).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    ids.into_iter().map(|s| self.stripes[s].lock().unwrap_or_else(PoisonError::into_inner)).collect()
   }
   pub(crate) fn split_parent_leaf<'a>(&self, rel: &'a Path) -> Result<(&'a Path, &'a OsStr), IntegrityError> {
     let leaf = rel
@@ -220,7 +213,6 @@ impl PosixRoot {
     self.with_ensured_dir(parent, |d| staged.publish_to(self, d, rel, leaf))?;
     self.sync_dir(parent)
   }
-  #[cfg(feature = "c2sp")]
   pub(crate) fn lock_exclusive(&self, rel: &Path) -> Result<fs::File, IntegrityError> {
     let (parent, leaf) = self.split_parent_leaf(rel)?;
     let file = self.with_ensured_dir(parent, |d| d.open_with(Path::new(leaf), &nofollow_opts(true, true, true, false)).map_err(|e| self.rel_err(rel, e)))?.into_std();

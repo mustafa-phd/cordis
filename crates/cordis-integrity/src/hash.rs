@@ -11,9 +11,31 @@ pub fn blake3_hash(d: &[u8]) -> Blake3Hash {
 pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
   blake3::Hash::from(*a) == blake3::Hash::from(*b)
 }
-#[derive(Clone, Copy, Eq, Default, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Eq, Default, PartialOrd, Ord, serde::Serialize)]
 #[repr(transparent)]
 pub struct Blake3Hash([u8; BLAKE3_HASH_LEN]);
+struct Blake3HashVisitor;
+impl<'de> serde::de::Visitor<'de> for Blake3HashVisitor {
+  type Value = Blake3Hash;
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("32-byte BLAKE3 hash")
+  }
+  #[inline(always)]
+  fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+    let arr: [u8; BLAKE3_HASH_LEN] = v.try_into().map_err(|_| E::invalid_length(v.len(), &self))?;
+    Ok(Blake3Hash(arr))
+  }
+  #[inline(always)]
+  fn visit_newtype_struct<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    <[u8; BLAKE3_HASH_LEN] as serde::Deserialize>::deserialize(d).map(Blake3Hash)
+  }
+}
+impl<'de> serde::Deserialize<'de> for Blake3Hash {
+  #[inline(always)]
+  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    d.deserialize_newtype_struct("Blake3Hash", Blake3HashVisitor)
+  }
+}
 impl core::hash::Hash for Blake3Hash {
   #[inline(always)]
   fn hash<H: core::hash::Hasher>(&self, state: &mut H) {

@@ -2,8 +2,8 @@
 
 #[cfg(feature = "pqc")]
 pub use crate::checkpoint::*;
-use crate::codec::{WireReader, encode_postcard_bounded};
-use crate::error::{IntegrityError, check_bounded_str, check_digest, check_limit, de_bounded_seq, de_bounded_str, map_encode_bounded_err, ser_err};
+use crate::codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_canonical_seed_with_limits, encode_postcard_bounded};
+use crate::error::{BoundedSeqSeed, BoundedStrSeed, ErrorSlot, IntegrityError, check_bounded_str, check_digest, check_limit, de_bounded_str, map_encode_bounded_err, ser_err, slot_check};
 use crate::hash::{Blake3Hash, StackBlake3Hasher, blake3_hash_postcard};
 use crate::merkle::{MAX_MERKLE_PROOF_LEN, MerkleConsistencyProof, MerkleFrontier, MerkleInclusionProof, largest_power_of_two_less_than, merkle_empty_root, merkle_leaf_hash, merkle_node_hash};
 use crate::tile::{
@@ -22,7 +22,6 @@ pub const DEFAULT_LEDGER_MAX_ENTRIES: usize = 65_536;
 pub const DEFAULT_LEDGER_MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_LEDGER_MAX_KIND_BYTES: usize = 1024;
 const LEDGER_DOMAIN: &[u8] = b"cordis:integrity:ledger:v1\0";
-const MIN_ENTRY_WIRE_BYTES: usize = 98;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LedgerLimits {
   pub max_entries: usize,
@@ -36,12 +35,6 @@ impl Default for LedgerLimits {
 }
 fn de_bounded_kind<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
   de_bounded_str(d, DEFAULT_LEDGER_MAX_KIND_BYTES, "ledger entry kind bytes", None)
-}
-fn de_bounded_peaks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Blake3Hash>, D::Error> {
-  de_bounded_seq(d, MAX_MERKLE_PROOF_LEN, "ledger evicted frontier peaks")
-}
-fn de_bounded_entries<'de, D: serde::Deserializer<'de>>(d: D) -> Result<VecDeque<LedgerEntry>, D::Error> {
-  de_bounded_seq(d, DEFAULT_LEDGER_MAX_ENTRIES, "ledger entries").map(VecDeque::from)
 }
 fn check_anchor(evicted_count: u64, anchor: Blake3Hash, count: usize) -> Result<(), IntegrityError> {
   (evicted_count != 0 || anchor == Blake3Hash::ZERO).then_some(()).ok_or(IntegrityError::BrokenLink { index: 0, expected: Blake3Hash::ZERO, actual: anchor })?;
@@ -71,8 +64,123 @@ impl LedgerEntry {
     h.finalize()
   }
 }
-#[derive(Deserialize)]
-struct LedgerWire(u64, Blake3Hash, #[serde(deserialize_with = "de_bounded_peaks")] Vec<Blake3Hash>, #[serde(deserialize_with = "de_bounded_entries")] VecDeque<LedgerEntry>);
+#[derive(Clone, Copy)]
+struct LedgerEntrySeed<'a> {
+  max_kind_bytes: usize,
+  err: &'a ErrorSlot,
+}
+impl<'de> de::Visitor<'de> for LedgerEntrySeed<'_> {
+  type Value = LedgerEntry;
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("ledger entry")
+  }
+  fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<LedgerEntry, A::Error> {
+    let entry_seq: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))?;
+    let prev_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &self))?;
+    let payload_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(2, &self))?;
+    let kind =
+      seq.next_element_seed(BoundedStrSeed { max: self.max_kind_bytes, kind: "ledger entry kind bytes", empty_err: None, err: Some(self.err) })?.ok_or_else(|| de::Error::invalid_length(3, &self))?;
+    let entry_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(4, &self))?;
+    Ok(LedgerEntry { seq: entry_seq, prev_hash, payload_hash, kind, entry_hash })
+  }
+}
+impl<'de> de::DeserializeSeed<'de> for LedgerEntrySeed<'_> {
+  type Value = LedgerEntry;
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<LedgerEntry, D::Error> {
+    d.deserialize_struct("LedgerEntry", &["seq", "prev_hash", "payload_hash", "kind", "entry_hash"], self)
+  }
+}
+struct LedgerEntriesSeed<'a> {
+  limits: LedgerLimits,
+  evicted_count: u64,
+  anchor_prev_hash: Blake3Hash,
+  frontier: MerkleFrontier,
+  verify: bool,
+  err: Option<&'a ErrorSlot>,
+}
+impl<'de> de::Visitor<'de> for LedgerEntriesSeed<'_> {
+  type Value = (VecDeque<LedgerEntry>, MerkleFrontier);
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "a sequence of at most {} ledger entries", self.limits.max_entries)
+  }
+  fn visit_seq<A: de::SeqAccess<'de>>(mut self, mut seq: A) -> Result<Self::Value, A::Error> {
+    if let Some(h) = seq.size_hint() {
+      slot_check(self.err, check_limit(h, self.limits.max_entries, "ledger entries"))?;
+      if self.verify {
+        slot_check(self.err, check_anchor(self.evicted_count, self.anchor_prev_hash, h))?;
+      }
+    }
+    let mut entries = VecDeque::with_capacity(seq.size_hint().map_or(0, |h| h.min(self.limits.max_entries).min(1024)));
+    let mut prev = self.anchor_prev_hash;
+    loop {
+      let next = match self.err {
+        Some(err) => seq.next_element_seed(LedgerEntrySeed { max_kind_bytes: self.limits.max_kind_bytes, err })?,
+        None => seq.next_element::<LedgerEntry>()?,
+      };
+      let Some(entry) = next else { break };
+      let index = entries.len();
+      if index >= self.limits.max_entries {
+        let actual = index.saturating_add(1).saturating_add(seq.size_hint().unwrap_or(0));
+        return slot_check(self.err, Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: self.limits.max_entries, actual }));
+      }
+      if self.verify {
+        let expected_seq =
+          self.evicted_count.checked_add(index as u64).ok_or_else(|| IntegrityError::SequenceMismatch { index, expected: u64::MAX, actual: self.evicted_count.saturating_add(index as u64) });
+        let expected_seq = slot_check(self.err, expected_seq)?;
+        slot_check(self.err, check_entry((index, expected_seq, prev), entry.seq, entry.prev_hash, entry.payload_hash, &entry.kind, entry.entry_hash))?;
+        prev = entry.entry_hash;
+      }
+      if self.evicted_count.checked_add((index + 1) as u64).is_some() {
+        self.frontier.push_leaf_hash(merkle_leaf_hash(&entry.entry_hash));
+      }
+      entries.push_back(entry);
+    }
+    if self.verify {
+      slot_check(self.err, check_anchor(self.evicted_count, self.anchor_prev_hash, entries.len()))?;
+    }
+    Ok((entries, self.frontier))
+  }
+}
+impl<'de> de::DeserializeSeed<'de> for LedgerEntriesSeed<'_> {
+  type Value = (VecDeque<LedgerEntry>, MerkleFrontier);
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    d.deserialize_seq(self)
+  }
+}
+struct LedgerSeed<'a> {
+  limits: LedgerLimits,
+  verify: bool,
+  err: Option<&'a ErrorSlot>,
+}
+impl<'de> de::Visitor<'de> for LedgerSeed<'_> {
+  type Value = IntegrityLedger;
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("integrity ledger")
+  }
+  fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<IntegrityLedger, A::Error> {
+    let evicted_count: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))?;
+    let anchor_prev_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &self))?;
+    if self.verify {
+      slot_check(
+        self.err,
+        (evicted_count != 0 || anchor_prev_hash == Blake3Hash::ZERO).then_some(()).ok_or(IntegrityError::BrokenLink { index: 0, expected: Blake3Hash::ZERO, actual: anchor_prev_hash }),
+      )?;
+    }
+    let peaks_seed = BoundedSeqSeed { max: MAX_MERKLE_PROOF_LEN, kind: "ledger evicted frontier peaks", err: self.err, elem: core::marker::PhantomData::<Blake3Hash> };
+    let evicted_peaks = seq.next_element_seed(peaks_seed)?.ok_or_else(|| de::Error::invalid_length(2, &self))?;
+    let evicted_frontier = slot_check(self.err, MerkleFrontier::from_parts(evicted_count, evicted_peaks))?;
+    let limits = LedgerLimits { max_entries: self.limits.max_entries.max(1), ..self.limits };
+    let entries_seed = LedgerEntriesSeed { limits, evicted_count, anchor_prev_hash, frontier: evicted_frontier.clone(), verify: self.verify, err: self.err };
+    let (entries, frontier) = seq.next_element_seed(entries_seed)?.ok_or_else(|| de::Error::invalid_length(3, &self))?;
+    Ok(IntegrityLedger { entries, limits, evicted_count, anchor_prev_hash, frontier, evicted_frontier, tiles: LedgerTileStore::None, verified: AtomicBool::new(self.verify) })
+  }
+}
+impl<'de> de::DeserializeSeed<'de> for LedgerSeed<'_> {
+  type Value = IntegrityLedger;
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<IntegrityLedger, D::Error> {
+    d.deserialize_tuple(4, self)
+  }
+}
 #[derive(Clone)]
 enum LedgerTileStore {
   None,
@@ -237,8 +345,7 @@ impl Serialize for IntegrityLedger {
 }
 impl<'de> Deserialize<'de> for IntegrityLedger {
   fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    let LedgerWire(evicted, anchor, evicted_peaks, entries) = LedgerWire::deserialize(d)?;
-    Self::from_wire(evicted, anchor, evicted_peaks, entries, LedgerLimits::default()).map_err(de::Error::custom)
+    de::DeserializeSeed::deserialize(LedgerSeed { limits: LedgerLimits::default(), verify: false, err: None }, d)
   }
 }
 impl IntegrityLedger {
@@ -273,13 +380,6 @@ impl IntegrityLedger {
   }
   pub fn from_postcard_verified_with_tile_store(bytes: &[u8], limits: LedgerLimits, store: Arc<dyn MerkleTileStore>) -> Result<Self, IntegrityError> {
     Self::from_postcard_verified_with_limits(bytes, limits)?.with_attached_tile_store(store)
-  }
-  fn from_wire(evicted_count: u64, anchor_prev_hash: Blake3Hash, evicted_peaks: Vec<Blake3Hash>, entries: VecDeque<LedgerEntry>, limits: LedgerLimits) -> Result<Self, IntegrityError> {
-    let evicted_frontier = MerkleFrontier::from_parts(evicted_count, evicted_peaks)?;
-    let mut frontier = evicted_frontier.clone();
-    evicted_count.checked_add(entries.len() as u64).into_iter().for_each(|_| entries.iter().for_each(|e| frontier.push_leaf_hash(merkle_leaf_hash(&e.entry_hash))));
-    let limits = LedgerLimits { max_entries: limits.max_entries.max(1), ..limits };
-    Ok(Self { entries, limits, evicted_count, anchor_prev_hash, frontier, evicted_frontier, tiles: LedgerTileStore::None, verified: AtomicBool::new(false) })
   }
   pub fn limits(&self) -> LedgerLimits {
     self.limits
@@ -364,27 +464,9 @@ impl IntegrityLedger {
   }
   pub fn from_postcard_verified_with_limits(bytes: &[u8], limits: LedgerLimits) -> Result<Self, IntegrityError> {
     let limits = LedgerLimits { max_entries: limits.max_entries.max(1), ..limits };
-    check_limit(bytes.len(), limits.max_bytes, "ledger bytes")?;
-    let mut r = WireReader::new(bytes, "ledger");
-    let (evicted_count, anchor_prev_hash) = (r.read_varint_u64()?, r.read_hash()?);
-    (evicted_count != 0 || anchor_prev_hash == Blake3Hash::ZERO).then_some(()).ok_or(IntegrityError::BrokenLink { index: 0, expected: Blake3Hash::ZERO, actual: anchor_prev_hash })?;
-    let (peaks_len, expected_peaks) = (r.read_bounded_len(MAX_MERKLE_PROOF_LEN, "ledger evicted frontier peaks")?, evicted_count.count_ones() as usize);
-    (peaks_len == expected_peaks).then_some(()).ok_or_else(|| ser_err(format!("merkle frontier peak count mismatch: expected {expected_peaks} for size {evicted_count}, got {peaks_len}")))?;
-    let evicted_frontier = MerkleFrontier::from_parts(evicted_count, (0..peaks_len).map(|_| r.read_hash()).collect::<Result<Vec<_>, _>>()?)?;
-    let count = r.read_bounded_len(limits.max_entries, "ledger entries")?;
-    check_anchor(evicted_count, anchor_prev_hash, count)?;
-    let (max_possible, mut entries, mut frontier, mut prev) = (r.cursor.remaining().len() / MIN_ENTRY_WIRE_BYTES, VecDeque::new(), evicted_frontier.clone(), anchor_prev_hash);
-    for index in 0..count {
-      let (seq, prev_hash, payload_hash, kind_str, entry_hash) =
-        (r.read_varint_u64()?, r.read_hash()?, r.read_hash()?, r.read_bounded_str(limits.max_kind_bytes, "ledger entry kind bytes", None)?, r.read_hash()?);
-      check_entry((index, evicted_count + index as u64, prev), seq, prev_hash, payload_hash, kind_str, entry_hash)?;
-      prev = entry_hash;
-      frontier.push_leaf_hash(merkle_leaf_hash(&entry_hash));
-      (index == 0 && count > 1).then(|| entries.reserve(count.min(max_possible)));
-      entries.push_back(LedgerEntry { seq, prev_hash, payload_hash, kind: kind_str.to_owned(), entry_hash });
-    }
-    r.finish()?;
-    Ok(Self { entries, limits, evicted_count, anchor_prev_hash, frontier, evicted_frontier, tiles: LedgerTileStore::None, verified: AtomicBool::new(true) })
+    let err = ErrorSlot::new();
+    let seed = LedgerSeed { limits, verify: true, err: Some(&err) };
+    decode_postcard_canonical_seed_with_limits(seed, bytes, limits.max_bytes, DEFAULT_MAX_POSTCARD_DEPTH, "ledger bytes", "ledger", &err)
   }
   pub fn try_append(&mut self, kind: impl Into<String>, payload_hash: Blake3Hash) -> Result<&LedgerEntry, IntegrityError> {
     let kind = kind.into();

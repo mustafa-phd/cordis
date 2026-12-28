@@ -1,12 +1,16 @@
-use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, encode_hex_lower_32, encode_postcard_into_bounded};
-use crate::error::{IntegrityError, check_bounded_str, check_digest, check_limit, check_version, de_bounded_seq, de_bounded_str, map_decode_err, ser_err};
+use crate::codec::{
+  DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_canonical_seed_prefix, decode_postcard_canonical_seed_with_limits, encode_hex_lower_32, encode_postcard_into_bounded,
+};
+use crate::error::{BoundedSeqSeed, BoundedStrSeed, ErrorSlot, IntegrityError, check_bounded_str, check_digest, check_limit, check_version, de_bounded_seq, de_bounded_str, map_decode_err, ser_err};
 use crate::fxhash::FxHashSet;
 use crate::hash::{Blake3Hash, StackBlake3Hasher};
 use crate::ledger::IntegrityLedger;
 use crate::merkle::{MerkleConsistencyProof, MerkleInclusionProof};
-use crate::pqc::{ML_DSA_65_SIGNATURE_LEN, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, SignedEnvelope, current_unix_secs, decode_signed_envelope_wire_prefix, sign_bytes};
+#[cfg(feature = "c2sp")]
+use crate::pqc::ML_DSA_65_SIGNATURE_LEN;
+use crate::pqc::{MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, MlDsa65SignatureSeed, SignedEnvelope, SignedEnvelopeSeed, current_unix_secs, sign_bytes};
 use crate::trust_store::{KeyRoles, MAX_C2SP_SIGNER_NAME_BYTES, TrustStore, validate_c2sp_signer_name};
-use serde::{Deserialize, Serialize, ser::SerializeStruct};
+use serde::{Deserialize, Serialize, de, ser::SerializeStruct};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -24,6 +28,7 @@ const C2SP_KEY_HASH_LEN: usize = 4;
 mod c2sp_wire {
   use super::*;
   use crate::hash::BLAKE3_HASH_LEN;
+  use crate::pqc::ML_DSA_65_SIGNATURE_LEN;
   use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
   pub(super) const C2SP_SIG_PREFIX: &str = "\u{2014} ";
   pub(super) const WITNESS_TIMESTAMP_LEN: usize = 8;
@@ -233,8 +238,54 @@ struct LedgerCheckpointWire {
   key_id: Blake3Hash,
   body: CheckpointBody,
   signature: MlDsa65Signature,
-  #[serde(default, deserialize_with = "de_bounded_cosignatures")]
+  #[serde(deserialize_with = "de_bounded_cosignatures")]
   cosignatures: Vec<WitnessCosignature>,
+}
+struct CheckpointBodySeed<'a>(&'a ErrorSlot);
+impl<'de> de::Visitor<'de> for CheckpointBodySeed<'_> {
+  type Value = CheckpointBody;
+  fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.write_str("checkpoint body")
+  }
+  fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<CheckpointBody, A::Error> {
+    let origin = seq
+      .next_element_seed(BoundedStrSeed { max: MAX_LEDGER_ORIGIN_BYTES, kind: "ledger checkpoint origin bytes", empty_err: Some("ledger checkpoint origin cannot be empty"), err: Some(self.0) })?
+      .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+    let entry_count: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &self))?;
+    let head_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(2, &self))?;
+    let merkle_root: Blake3Hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(3, &self))?;
+    Ok(CheckpointBody { origin, entry_count, head_hash, merkle_root })
+  }
+}
+impl<'de> de::DeserializeSeed<'de> for CheckpointBodySeed<'_> {
+  type Value = CheckpointBody;
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<CheckpointBody, D::Error> {
+    d.deserialize_struct("CheckpointBody", &["origin", "entry_count", "head_hash", "merkle_root"], self)
+  }
+}
+#[derive(Clone, Copy)]
+struct WitnessCosignatureSeed<'a>(&'a ErrorSlot);
+impl<'de> de::Visitor<'de> for WitnessCosignatureSeed<'_> {
+  type Value = WitnessCosignature;
+  fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.write_str("witness cosignature")
+  }
+  fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<WitnessCosignature, A::Error> {
+    let signer_name = seq
+      .next_element_seed(BoundedStrSeed { max: MAX_C2SP_SIGNER_NAME_BYTES, kind: "C2SP signer name bytes", empty_err: Some("C2SP signer name cannot be empty"), err: Some(self.0) })?
+      .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+    self.0.check(validate_c2sp_signer_name(&signer_name))?;
+    let key_hash: [u8; C2SP_KEY_HASH_LEN] = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &self))?;
+    let timestamp: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(2, &self))?;
+    let signature = seq.next_element_seed(MlDsa65SignatureSeed(Some(self.0)))?.ok_or_else(|| de::Error::invalid_length(3, &self))?;
+    Ok(WitnessCosignature { signer_name, key_hash, timestamp, signature })
+  }
+}
+impl<'de> de::DeserializeSeed<'de> for WitnessCosignatureSeed<'_> {
+  type Value = WitnessCosignature;
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<WitnessCosignature, D::Error> {
+    d.deserialize_struct("WitnessCosignature", &["signer_name", "key_hash", "timestamp", "signature"], self)
+  }
 }
 #[derive(Debug, Clone)]
 pub struct LedgerCheckpoint {
@@ -330,22 +381,17 @@ impl LedgerCheckpoint {
     crate::sidecar_path_for(p, "sig")
   }
   pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> {
-    let (env, mut r) = decode_signed_envelope_wire_prefix(bytes, DEFAULT_MAX_POSTCARD_BYTES, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL, |r| {
-      let origin = r.read_bounded_str(MAX_LEDGER_ORIGIN_BYTES, "ledger checkpoint origin bytes", Some("ledger checkpoint origin cannot be empty"))?.to_owned();
-      Ok(CheckpointBody { origin, entry_count: r.read_varint_u64()?, head_hash: r.read_hash()?, merkle_root: r.read_hash()? })
-    })?;
-    let cosigs = (!r.cursor.is_empty())
-      .then(|| {
-        r.read_vec(MAX_C2SP_WITNESS_COSIGNATURES, "C2SP witness cosignatures", ML_DSA_65_SIGNATURE_LEN, |r| {
-          let signer_name = r.read_bounded_str(MAX_C2SP_SIGNER_NAME_BYTES, "C2SP signer name bytes", Some("C2SP signer name cannot be empty"))?.to_owned();
-          validate_c2sp_signer_name(&signer_name)?;
-          let (kh, timestamp, signature) = (r.read_bytes(C2SP_KEY_HASH_LEN)?, r.read_varint_u64()?, MlDsa65Signature::try_from_slice(r.read_fixed_prefixed(ML_DSA_65_SIGNATURE_LEN)?)?);
-          Ok(WitnessCosignature { signer_name, key_hash: [kh[0], kh[1], kh[2], kh[3]], timestamp, signature })
-        })
-      })
-      .transpose()?
-      .unwrap_or_default();
-    r.finish().map(|()| Self::from_env(env, cosigs))
+    check_limit(bytes.len(), DEFAULT_MAX_POSTCARD_BYTES, "postcard bytes")?;
+    let err = ErrorSlot::new();
+    let env_seed = SignedEnvelopeSeed { expected_version: LEDGER_CHECKPOINT_VERSION, label: LEDGER_CHECKPOINT_LABEL, err: &err, body_seed: CheckpointBodySeed(&err) };
+    let (env, rem) = decode_postcard_canonical_seed_prefix(env_seed, bytes, DEFAULT_MAX_POSTCARD_DEPTH, "postcard bytes", LEDGER_CHECKPOINT_LABEL, &err)?;
+    let cosigs = if rem.is_empty() {
+      Vec::new()
+    } else {
+      let cosigs_seed = BoundedSeqSeed { max: MAX_C2SP_WITNESS_COSIGNATURES, kind: "C2SP witness cosignatures", err: Some(&err), elem: WitnessCosignatureSeed(&err) };
+      decode_postcard_canonical_seed_with_limits(cosigs_seed, rem, rem.len(), DEFAULT_MAX_POSTCARD_DEPTH, "postcard bytes", LEDGER_CHECKPOINT_LABEL, &err)?
+    };
+    Ok(Self::from_env(env, cosigs))
   }
   fn write_c2sp_body(&self, out: &mut String) -> Result<(), IntegrityError> {
     validate_c2sp_origin(&self.origin)?;

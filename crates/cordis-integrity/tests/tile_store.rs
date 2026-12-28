@@ -1587,3 +1587,157 @@ fn integrity_ledger_eviction_and_hash_verified_recovery_with_memory_and_posix_st
   assert_eq!(hash_only_ledger.get_verified(0).unwrap(), None);
   assert_eq!(hash_only_ledger.get_verified(259).unwrap().unwrap().seq, 259);
 }
+
+#[test]
+#[ignore = "worker invoked by posix_tile_store_multiprocess_tests"]
+fn posix_tile_store_multiprocess_worker() {
+  use std::io::{self, Read as _, Write as _};
+
+  let Ok(dir) = std::env::var("CORDIS_TILE_MP_DIR") else { return };
+  let prefix = std::env::var("CORDIS_TILE_MP_PREFIX").unwrap_or_default();
+  let mode = std::env::var("CORDIS_TILE_MP_MODE").unwrap_or_else(|_| "conflict".into());
+  let fork = std::env::var("CORDIS_TILE_MP_FORK").unwrap_or_else(|_| "a".into());
+  let width: usize = std::env::var("CORDIS_TILE_MP_WIDTH").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
+
+  let mut ledger = IntegrityLedger::new();
+  let mut entries = Vec::with_capacity(width);
+  let mut hashes = Vec::with_capacity(width);
+  for i in 0..width as u64 {
+    let e = ledger.append(format!("mp-{fork}-{i}"), blake3_hash(format!("{fork}-{i}").as_bytes())).unwrap().clone();
+    hashes.push(merkle_leaf_hash(&e.entry_hash));
+    entries.push(e);
+  }
+
+  let store = PosixTileStore::with_prefix(&dir, &prefix).unwrap();
+  let mut stdout = io::stdout().lock();
+  writeln!(stdout, "READY").unwrap();
+  stdout.flush().unwrap();
+  let mut go = Vec::new();
+  let _ = io::stdin().read_to_end(&mut go);
+
+  let res = match mode.as_str() {
+    "conflict" | "promote" => store.write_tiles_with_data(&[TileWrite { level: 0, index: 0, hashes: &hashes }], Some((0, &entries))),
+    other => panic!("unknown worker mode: {other}"),
+  };
+  let status = match res {
+    Ok(()) => "OK",
+    Err(IntegrityError::Io { .. }) => "IO_ERR",
+    Err(other) => panic!("unexpected error from PosixTileStore worker: {other:?}"),
+  };
+  writeln!(stdout, "STATUS:{status}").unwrap();
+  stdout.flush().unwrap();
+}
+
+fn run_tile_mp_workers(dir: &std::path::Path, prefix: &str, mode: &str, specs: &[(&str, usize)]) -> Vec<String> {
+  use std::io::{BufRead as _, BufReader};
+  use std::process::{Command, Stdio};
+
+  let exe = std::env::current_exe().unwrap();
+  let (mut children, mut stdins, mut stdouts) = (Vec::new(), Vec::new(), Vec::new());
+  for &(fork, width) in specs {
+    let mut child = Command::new(&exe)
+      .args(["--exact", "posix_tile_store_multiprocess_worker", "--ignored", "--nocapture"])
+      .env("CORDIS_TILE_MP_DIR", dir)
+      .env("CORDIS_TILE_MP_PREFIX", prefix)
+      .env("CORDIS_TILE_MP_MODE", mode)
+      .env("CORDIS_TILE_MP_FORK", fork)
+      .env("CORDIS_TILE_MP_WIDTH", width.to_string())
+      .stdin(Stdio::piped())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::inherit())
+      .spawn()
+      .unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    loop {
+      line.clear();
+      let n = reader.read_line(&mut line).unwrap();
+      assert!(n > 0, "tile worker exited before READY");
+      if line.trim() == "READY" {
+        break;
+      }
+    }
+    stdins.push(stdin);
+    stdouts.push(reader);
+    children.push(child);
+  }
+  drop(stdins);
+
+  let mut outcomes = Vec::with_capacity(children.len());
+  for (mut child, mut reader) in children.into_iter().zip(stdouts) {
+    let mut status = None;
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap() > 0 {
+      if let Some(rest) = line.trim().strip_prefix("STATUS:") {
+        status = Some(rest.to_owned());
+      }
+      line.clear();
+    }
+    let exit = child.wait().unwrap();
+    assert!(exit.success(), "tile worker failed with {exit}");
+    outcomes.push(status.expect("tile worker must emit STATUS:<val>"));
+  }
+  outcomes
+}
+
+#[test]
+fn posix_tile_store_multiprocess_conflict_and_promotion_convergence() {
+  // 1. Conflicting same-width writes across 4 OS processes: one fork wins, conflicting fork gets IntegrityError::Io.
+  let tmp_conflict = TempDir::new("tile-mp-conflict");
+  let outcomes = run_tile_mp_workers(tmp_conflict.path(), "mp/v1", "conflict", &[("a", 16), ("b", 16), ("a", 16), ("b", 16)]);
+  assert_eq!(outcomes.iter().filter(|s| s.as_str() == "OK").count(), 2, "expected winning fork processes to succeed: {outcomes:?}");
+  assert_eq!(outcomes.iter().filter(|s| s.as_str() == "IO_ERR").count(), 2, "expected conflicting fork processes to return Io error: {outcomes:?}");
+  assert_eq!(outcomes[0], outcomes[2], "same-fork writers must agree on outcome: {outcomes:?}");
+  assert_eq!(outcomes[1], outcomes[3], "same-fork writers must agree on outcome: {outcomes:?}");
+  assert_ne!(outcomes[0], outcomes[1], "opposite forks must not both succeed: {outcomes:?}");
+
+  let store = PosixTileStore::with_prefix(tmp_conflict.path(), "mp/v1").unwrap();
+  let winning_fork = if outcomes[0] == "OK" { "a" } else { "b" };
+  let mut expected_ledger = IntegrityLedger::new();
+  let mut expected_entries = Vec::with_capacity(16);
+  let mut expected_hashes = Vec::with_capacity(16);
+  for i in 0..16u64 {
+    let e = expected_ledger.append(format!("mp-{winning_fork}-{i}"), blake3_hash(format!("{winning_fork}-{i}").as_bytes())).unwrap().clone();
+    expected_hashes.push(merkle_leaf_hash(&e.entry_hash));
+    expected_entries.push(e);
+  }
+  assert_eq!(store.read_tile(0, 0, 16).unwrap().as_deref(), Some(expected_hashes.as_slice()));
+  assert_eq!(store.read_data_tile(0, 16).unwrap().as_deref(), Some(expected_entries.as_slice()));
+
+  // 2. Compatible partial and full promotions across 4 OS processes converge to the full tile without data loss.
+  let tmp_promote = TempDir::new("tile-mp-promote");
+  let promote_outcomes = run_tile_mp_workers(tmp_promote.path(), "mp/v1", "promote", &[("c", 16), ("c", 64), ("c", 128), ("c", TILE_WIDTH)]);
+  assert!(promote_outcomes.iter().all(|s| s == "OK"), "all compatible promotions must succeed: {promote_outcomes:?}");
+
+  let pstore = PosixTileStore::with_prefix(tmp_promote.path(), "mp/v1").unwrap();
+  let mut full_ledger = IntegrityLedger::new();
+  let mut full_entries = Vec::with_capacity(TILE_WIDTH);
+  let mut full_hashes = Vec::with_capacity(TILE_WIDTH);
+  for i in 0..TILE_WIDTH as u64 {
+    let e = full_ledger.append(format!("mp-c-{i}"), blake3_hash(format!("c-{i}").as_bytes())).unwrap().clone();
+    full_hashes.push(merkle_leaf_hash(&e.entry_hash));
+    full_entries.push(e);
+  }
+  assert!(pstore.tile_path(0, 0, TILE_WIDTH).unwrap().exists());
+  assert!(pstore.data_tile_path(0, TILE_WIDTH).unwrap().exists());
+  assert!(!pstore.tile_path(0, 0, 16).unwrap().parent().unwrap().exists());
+  assert!(!pstore.data_tile_path(0, 16).unwrap().parent().unwrap().exists());
+  assert_eq!(pstore.read_tile(0, 0, TILE_WIDTH).unwrap().as_deref(), Some(full_hashes.as_slice()));
+  assert_eq!(pstore.read_data_tile(0, TILE_WIDTH).unwrap().as_deref(), Some(full_entries.as_slice()));
+
+  // 3. Planted symlink at the prefix write lock file is rejected without touching external target.
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::symlink;
+    let tmp_sym = TempDir::new("tile-lock-symlink");
+    let outside = TempDir::new("tile-lock-outside");
+    let target = outside.path().join("lock-target.txt");
+    fs::write(&target, b"do-not-touch").unwrap();
+    let store_sym = PosixTileStore::with_prefix(tmp_sym.path(), "sym/v1").unwrap();
+    fs::create_dir_all(tmp_sym.path().join("sym/v1")).unwrap();
+    symlink(&target, tmp_sym.path().join("sym/v1/.write.lock")).unwrap();
+    assert!(matches!(store_sym.write_tile(0, 0, &full_hashes[..1]), Err(IntegrityError::Io { .. })));
+    assert_eq!(fs::read(&target).unwrap(), b"do-not-touch");
+  }
+}

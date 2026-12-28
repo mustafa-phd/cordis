@@ -2984,3 +2984,26 @@ fn trust_store_signer_names_malformed_wire_and_serde_rejected_fail_closed() {
   ovf_sn_len.extend_from_slice(&ABOVE_U64_MAX_VARINT);
   assert!(matches!(TrustStore::from_postcard(&ovf_sn_len), Err(IntegrityError::Serialization(ref m)) if m.contains("varint overflow")));
 }
+
+#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[test]
+fn ledger_checkpoint_decode_postcard_requires_5_fields_while_from_postcard_supports_legacy_v1() {
+  let k = kp(183);
+  let mut ledger = IntegrityLedger::new();
+  ledger.append("diff-0", blake3_hash(b"parser-diff")).unwrap();
+  let cp = ledger.sign_checkpoint_for_origin_deterministic(k.secret_key(), "cordis.example/diff/v1").unwrap();
+
+  // Canonical 5-field checkpoint is accepted identically by both decode_postcard and from_postcard.
+  let wire = cp.to_postcard().unwrap();
+  assert_eq!(wire.last().copied(), Some(0x00));
+  assert_eq!(LedgerCheckpoint::from_postcard(&wire).unwrap(), cp);
+  assert_eq!(decode_postcard::<LedgerCheckpoint>(&wire).unwrap(), cp);
+
+  // Legacy 4-field v1 checkpoint (omitting trailing cosignatures field) is explicitly handled
+  // by from_postcard, while generic decode_postcard rejects the truncated 4-field payload.
+  let legacy_v1 = &wire[..wire.len() - 1];
+  let legacy_decoded = LedgerCheckpoint::from_postcard(legacy_v1).unwrap();
+  assert_eq!(legacy_decoded, cp);
+  assert!(legacy_decoded.cosignatures().is_empty());
+  assert!(decode_postcard::<LedgerCheckpoint>(legacy_v1).is_err());
+}
