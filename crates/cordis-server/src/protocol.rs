@@ -1,10 +1,11 @@
 //! Portable `wasm32`-compatible protocol, configuration, error, and route descriptor types.
 
 pub use crate::error::{HttpError, ServerError, default_status_message};
-pub use cordis_http::CompressionEncoding;
+pub use cordis_http::{CompressionEncoding, TlsVersion};
 pub use cordis_integrity::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 macro_rules! cfg_disabled { ($($t:ty),*) => { $(impl $t { pub fn disabled() -> Self { Self { enabled: false, ..Self::default() } } })* }; }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,22 +78,83 @@ impl Default for SecurityHeadersConfig {
   }
 }
 cfg_disabled!(CompressionConfig, RequestDecompressionConfig, SecurityHeadersConfig);
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerTlsConfig {
+  #[serde(default)]
   pub cert_chain_pem: Option<Vec<u8>>,
+  #[serde(default)]
   pub private_key_pem: Option<Vec<u8>>,
+  #[serde(default)]
   pub cert_chain_der: Vec<Vec<u8>>,
+  #[serde(default)]
   pub private_key_der: Option<Vec<u8>>,
+  #[serde(default)]
   pub client_ca_pem: Vec<Vec<u8>>,
+  #[serde(default)]
   pub client_ca_der: Vec<Vec<u8>>,
+  #[serde(default)]
   pub require_client_cert: bool,
+  #[serde(default)]
   pub alpn_protocols: Vec<Vec<u8>>,
+  #[serde(default)]
   pub require_pq_kex: bool,
+  #[serde(default)]
+  pub min_tls_version: Option<TlsVersion>,
+  #[serde(default)]
+  pub max_tls_version: Option<TlsVersion>,
+}
+impl std::fmt::Debug for ServerTlsConfig {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("ServerTlsConfig")
+      .field("cert_chain_pem", &self.cert_chain_pem.as_ref().map(Vec::len))
+      .field("private_key_pem", &self.private_key_pem.as_ref().map(|_| "[REDACTED]"))
+      .field("cert_chain_der", &self.cert_chain_der.len())
+      .field("private_key_der", &self.private_key_der.as_ref().map(|_| "[REDACTED]"))
+      .field("client_ca_pem", &self.client_ca_pem.len())
+      .field("client_ca_der", &self.client_ca_der.len())
+      .field("require_client_cert", &self.require_client_cert)
+      .field("alpn_protocols", &self.alpn_protocols)
+      .field("require_pq_kex", &self.require_pq_kex)
+      .field("min_tls_version", &self.min_tls_version)
+      .field("max_tls_version", &self.max_tls_version)
+      .finish()
+  }
+}
+impl Zeroize for ServerTlsConfig {
+  fn zeroize(&mut self) {
+    if let Some(ref mut k) = self.private_key_pem {
+      k.zeroize();
+    }
+    if let Some(ref mut k) = self.private_key_der {
+      k.zeroize();
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+  }
+}
+impl ZeroizeOnDrop for ServerTlsConfig {}
+impl Drop for ServerTlsConfig {
+  fn drop(&mut self) {
+    self.zeroize();
+  }
 }
 impl ServerTlsConfig {
   pub fn from_pem(c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
-    Self { cert_chain_pem: Some(c.into()), private_key_pem: Some(k.into()), ..Self::default() }
+    let mut cfg = Self::default();
+    (cfg.cert_chain_pem, cfg.private_key_pem) = (Some(c.into()), Some(k.into()));
+    cfg
+  }
+  pub fn from_der(c: Vec<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
+    let mut cfg = Self::default();
+    (cfg.cert_chain_der, cfg.private_key_der) = (c, Some(k.into()));
+    cfg
+  }
+  pub fn validate_version_bounds(&self) -> Result<(), ServerError> {
+    ensure!(!matches!((self.min_tls_version, self.max_tls_version), (Some(min), Some(max)) if min > max), ServerError::internal("min_tls_version must not exceed max_tls_version"));
+    ensure!(
+      !(self.require_pq_kex && (self.min_tls_version == Some(TlsVersion::Tls12) || self.max_tls_version == Some(TlsVersion::Tls12))),
+      ServerError::internal("require_pq_kex requires TLS 1.3 and cannot be combined with TLS 1.2 version bounds")
+    );
+    Ok(())
   }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

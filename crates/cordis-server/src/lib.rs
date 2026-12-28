@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 //! `std:server` HTTP service for Cordis.
 
+#[macro_use]
+extern crate cordis_http;
 use bytes::Bytes;
 use cordis_http::HttpHeaders;
 use futures_util::Stream;
@@ -8,27 +10,6 @@ use std::any::{Any, TypeId};
 use std::{collections::HashMap, pin::Pin, sync::Arc};
 macro_rules! impl_from {
   ($($src:ty => $dst:ty : |$v:ident| $body:expr);* $(;)?) => { $(impl From<$src> for $dst { fn from($v: $src) -> Self { $body } })* };
-}
-#[allow(unused_macros)]
-macro_rules! ensure {
-  ($cond:expr, $err:expr) => {
-    if !($cond) {
-      return Err($err);
-    }
-  };
-}
-#[allow(unused_macros)]
-macro_rules! bail_if {
-  ($cond:expr) => {
-    if $cond {
-      return;
-    }
-  };
-  ($cond:expr, $ret:expr) => {
-    if $cond {
-      return $ret;
-    }
-  };
 }
 mod error;
 pub mod events;
