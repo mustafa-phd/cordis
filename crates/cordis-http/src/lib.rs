@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 //! Pure-Rust HTTP and SSE client service (`std:http`) built on `ntex`.
+#[doc(hidden)]
+#[macro_export]
 macro_rules! ensure {
   ($cond:expr, $err:expr) => {
     if !($cond) {
@@ -7,6 +9,8 @@ macro_rules! ensure {
     }
   };
 }
+#[doc(hidden)]
+#[macro_export]
 macro_rules! bail_if {
   ($cond:expr) => {
     if $cond {

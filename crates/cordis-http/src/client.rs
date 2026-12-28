@@ -252,7 +252,8 @@ impl Http {
     #[cfg(target_arch = "wasm32")]
     let fast_single = max_retries == 0 && !has_fetch_hooks;
     if fast_single {
-      return self.run_fast_hop(Cow::Owned(target), method, (base_headers, body), active_sig, pinned_addrs, hop_ctx).await;
+      let init = hop_ctx.build_init(method.into_owned(), base_headers, body, active_sig.cloned(), pinned_addrs);
+      return self.run_fetch_hops(Cow::Owned(target), init, hop_ctx).await;
     }
     #[cfg(not(target_arch = "wasm32"))]
     let deadline_meta = deadline.map(|(dl, ms)| (dl, ms, method.as_ref().to_owned(), sanitize_parsed_url(&target)));
@@ -271,12 +272,13 @@ impl Http {
           let run = move || {
             Box::pin(async move {
               let hc = HopCtx { base: &compiled_arc, ov: None, on_redirect: on_redirect.as_ref(), auto_dec };
-              Ok(http.run_fetch_hops(Cow::Owned(p_in.url.clone()), p_in.take_init(), hc, 0, Vec::new()).await)
+              Ok(http.run_fetch_hops(Cow::Owned(p_in.url.clone()), p_in.take_init(), hc).await)
             }) as _
           };
           self.ctx.cascade_async::<HttpFetchEvent, _>(payload, run).await.map_err(|e| HttpError::new(e.to_string(), Some(HttpErrorCode::NetworkError), None, None, None, None, None))?
         } else {
-          self.run_fast_hop(Cow::Borrowed(&target), method.clone(), (h, attempt_body), active_sig, p, hop_ctx).await
+          let init = hop_ctx.build_init(method.as_ref().to_owned(), h, attempt_body, active_sig.cloned(), p);
+          self.run_fetch_hops(Cow::Borrowed(&target), init, hop_ctx).await
         };
         let Some(p) = base_compiled.retry_policy.as_ref().filter(|_| !is_last) else { return res };
         bail_if!(!p.should_retry(&res), res);
@@ -304,31 +306,8 @@ impl Http {
     }
     run_attempts.await
   }
-  async fn run_fast_hop(
-    &self, cur_url: Cow<'_, Url>, method: Cow<'static, str>, (headers, body): (HttpHeaders, RequestBody), sig: Option<&AbortSignal>, pinned_addrs: Option<Vec<SocketAddr>>, hop_ctx: HopCtx<'_>,
-  ) -> Result<HttpResponse, HttpError> {
-    check_abort(sig)?;
-    let mut hop_init = hop_ctx.build_init(method.as_ref().to_owned(), headers, body, sig.cloned(), pinned_addrs);
-    let (rm, mr, max_body) = (hop_init.redirect, hop_init.max_redirects.unwrap_or(DEFAULT_MAX_REDIRECTS), hop_init.max_body_bytes);
-    hop_ctx.check_scheme(cur_url.as_ref(), hop_init.block_private_ips)?;
-    let can_follow = rm == RedirectMode::Follow && mr > 0;
-    let (body_backup, headers_backup, pinned_backup) =
-      (can_follow.then(|| hop_init.body.try_clone_replayable()).flatten(), can_follow.then(|| hop_init.headers.clone()), can_follow.then(|| hop_init.pinned_addrs.clone()).flatten());
-    hop_ctx.apply_hop_routing(cur_url.as_ref(), &mut hop_init, None);
-    let resp = self.shared.transport.fetch(cur_url.as_ref().clone(), hop_init).await?;
-    if matches!(resp.status, 301 | 302 | 303 | 307 | 308) && resp.headers.contains("location") {
-      let mut init = hop_ctx.build_init(method.into_owned(), headers_backup.unwrap_or_default(), RequestBody::Empty, sig.cloned(), pinned_backup);
-      let mut previous = Vec::new();
-      return match Box::pin(resolve_redirect_hop(cur_url.as_ref(), &mut init, (rm, mr, 0), body_backup, resp, hop_ctx, &mut previous)).await? {
-        RedirectStep::Follow(next_url, _) => Box::pin(self.run_fetch_hops(Cow::Owned(next_url), init, hop_ctx, 1, previous)).await,
-        RedirectStep::Return(resp) => hop_ctx.finalize(resp, init.method, cur_url, max_body),
-      };
-    }
-    hop_ctx.finalize(resp, method.into_owned(), cur_url, max_body)
-  }
-  #[cold]
-  async fn run_fetch_hops(&self, mut cur_url: Cow<'_, Url>, mut init: FetchInit, hop_ctx: HopCtx<'_>, mut hops: usize, mut previous: Vec<Url>) -> Result<HttpResponse, HttpError> {
-    let (hop_sig, mut custom_proxy) = (init.signal.take(), init.proxy.take());
+  async fn run_fetch_hops(&self, mut cur_url: Cow<'_, Url>, mut init: FetchInit, hop_ctx: HopCtx<'_>) -> Result<HttpResponse, HttpError> {
+    let (hop_sig, mut custom_proxy, mut hops, mut previous) = (init.signal.take(), init.proxy.take(), 0usize, Vec::new());
     let (redirect_mode, max_redirects, max_body) = (init.redirect, init.max_redirects.unwrap_or_else(|| hop_ctx.eff(|c| c.max_redirects).unwrap_or(DEFAULT_MAX_REDIRECTS)), init.max_body_bytes);
     loop {
       check_abort(hop_sig.as_ref())?;
