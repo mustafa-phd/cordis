@@ -138,15 +138,11 @@ fn typed_callback<Req: DeserializeOwned + 'static, Res: Serialize + 'static, F: 
 }
 #[cold]
 fn quoted_err(prefix: &str, name: &str) -> String {
-  let mut s = String::with_capacity(prefix.len() + name.len() + 1);
-  [prefix, name, "\""].into_iter().for_each(|p| s.push_str(p));
-  s
+  alloc::format!("{prefix}{name}\"")
 }
 #[cold]
 fn svc_err(prefix: &str, service: &str, method: &str) -> String {
-  let mut s = String::with_capacity(prefix.len() + service.len() + method.len() + 11);
-  [prefix, service, "\" method \"", method, "\""].into_iter().for_each(|p| s.push_str(p));
-  s
+  alloc::format!("{prefix}{service}\" method \"{method}\"")
 }
 fn dispatch_event_inner(topic: &str, payload: &[u8]) -> Result<(), String> {
   let batch = RUNTIME.with(|c| match c.borrow().event_handlers.get(topic).map(Vec::as_slice) {
