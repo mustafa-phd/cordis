@@ -524,6 +524,20 @@ pub struct Logger {
   target: Arc<TargetCache>,
   service: LoggerService,
 }
+macro_rules! impl_level_methods {
+  ($(($name:ident, $fields:ident, $kind:ident, $lvl:literal)),+ $(,)?) => {
+    $(
+      #[inline(always)]
+      pub fn $name(&self, args: Vec<LogValue>) {
+        self.log(LoggerType::$kind, $lvl, args);
+      }
+      #[inline(always)]
+      pub fn $fields<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
+        self.log_with_fields(LoggerType::$kind, $lvl, args, fields);
+      }
+    )+
+  };
+}
 impl Logger {
   pub fn service(&self) -> &LoggerService {
     &self.service
@@ -595,53 +609,5 @@ impl Logger {
       self.service.dispatch_checked((kind, level, false, known_epoch), &self.name, &self.target.0, self.level, args, fill);
     }
   }
-  #[inline(always)]
-  pub fn error(&self, args: Vec<LogValue>) {
-    self.log(LoggerType::Error, 0, args);
-  }
-
-  #[inline(always)]
-  pub fn error_fields<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
-    self.log_with_fields(LoggerType::Error, 0, args, fields);
-  }
-
-  #[inline(always)]
-  pub fn warn(&self, args: Vec<LogValue>) {
-    self.log(LoggerType::Warn, 1, args);
-  }
-
-  #[inline(always)]
-  pub fn warn_fields<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
-    self.log_with_fields(LoggerType::Warn, 1, args, fields);
-  }
-
-  #[inline(always)]
-  pub fn info(&self, args: Vec<LogValue>) {
-    self.log(LoggerType::Info, 2, args);
-  }
-
-  #[inline(always)]
-  pub fn info_fields<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
-    self.log_with_fields(LoggerType::Info, 2, args, fields);
-  }
-
-  #[inline(always)]
-  pub fn debug(&self, args: Vec<LogValue>) {
-    self.log(LoggerType::Debug, 3, args);
-  }
-
-  #[inline(always)]
-  pub fn debug_fields<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
-    self.log_with_fields(LoggerType::Debug, 3, args, fields);
-  }
-
-  #[inline(always)]
-  pub fn trace(&self, args: Vec<LogValue>) {
-    self.log(LoggerType::Trace, 4, args);
-  }
-
-  #[inline(always)]
-  pub fn trace_fields<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
-    self.log_with_fields(LoggerType::Trace, 4, args, fields);
-  }
+  impl_level_methods!((error, error_fields, Error, 0), (warn, warn_fields, Warn, 1), (info, info_fields, Info, 2), (debug, debug_fields, Debug, 3), (trace, trace_fields, Trace, 4));
 }

@@ -12,7 +12,7 @@ use std::sync::{
 };
 use std::task::{Context, Poll};
 
-use cordis_integrity::HEX_LOWER;
+use cordis_integrity::codec::{decode_hex_array, encode_hex_lower};
 
 use crate::message::{LogValue, MergedLayersIter, approx_entries_bytes};
 #[cfg(not(target_arch = "wasm32"))]
@@ -39,28 +39,6 @@ fn next_nonzero_u64() -> u64 {
   x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
   (x ^ (x >> 31)).max(1)
 }
-const fn decode_hex_nibble(b: u8) -> Option<u8> {
-  match b {
-    b'0'..=b'9' => Some(b - b'0'),
-    b'a'..=b'f' => Some(b - b'a' + 10),
-    _ => None,
-  }
-}
-
-const fn decode_hex_byte(hi: u8, lo: u8) -> Option<u8> {
-  match (decode_hex_nibble(hi), decode_hex_nibble(lo)) {
-    (Some(h), Some(l)) => Some((h << 4) | l),
-    _ => None,
-  }
-}
-
-fn decode_hex_bytes<const N: usize>(src: &[u8]) -> Option<[u8; N]> {
-  let mut out = [0u8; N];
-  for (i, slot) in out.iter_mut().enumerate() {
-    *slot = decode_hex_byte(src[i * 2], src[i * 2 + 1])?;
-  }
-  Some(out)
-}
 
 /// Compact W3C / OpenTelemetry trace context carried on log records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -85,11 +63,12 @@ impl SpanContext {
   }
 
   pub fn from_traceparent(header: &str) -> Option<Self> {
-    let bytes = header.trim_matches([' ', '\t']).as_bytes();
-    if bytes.len() < 55 || bytes[2] != b'-' || bytes[35] != b'-' || bytes[52] != b'-' {
+    let trimmed = header.trim_matches([' ', '\t']);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 55 || bytes[2] != b'-' || bytes[35] != b'-' || bytes[52] != b'-' || bytes[..55].iter().any(|b| !b.is_ascii() || b.is_ascii_uppercase()) {
       return None;
     }
-    let version = decode_hex_byte(bytes[0], bytes[1])?;
+    let [version] = decode_hex_array::<1>(&trimmed[..2]).ok()?;
     if version == 0xff {
       return None;
     }
@@ -100,32 +79,15 @@ impl SpanContext {
     } else if bytes.len() != 55 && (bytes.len() <= 56 || bytes[55] != b'-') {
       return None;
     }
-    let trace_id = decode_hex_bytes::<16>(&bytes[3..35])?;
-    let span_id = decode_hex_bytes::<8>(&bytes[36..52])?;
-    let trace_flags = decode_hex_byte(bytes[53], bytes[54])?;
+    let trace_id = decode_hex_array::<16>(&trimmed[3..35]).ok()?;
+    let span_id = decode_hex_array::<8>(&trimmed[36..52]).ok()?;
+    let [trace_flags] = decode_hex_array::<1>(&trimmed[53..55]).ok()?;
     let ctx = Self { trace_id, span_id, trace_flags };
     ctx.is_valid().then_some(ctx)
   }
 
   pub fn to_traceparent(&self) -> Option<String> {
-    if !self.is_valid() {
-      return None;
-    }
-    let mut out = String::with_capacity(55);
-    out.push_str("00-");
-    for &b in &self.trace_id {
-      out.push(HEX_LOWER[(b >> 4) as usize] as char);
-      out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
-    }
-    out.push('-');
-    for &b in &self.span_id {
-      out.push(HEX_LOWER[(b >> 4) as usize] as char);
-      out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
-    }
-    out.push('-');
-    out.push(HEX_LOWER[(self.trace_flags >> 4) as usize] as char);
-    out.push(HEX_LOWER[(self.trace_flags & 0x0f) as usize] as char);
-    Some(out)
+    self.is_valid().then(|| format!("00-{}-{}-{}", encode_hex_lower(&self.trace_id), encode_hex_lower(&self.span_id), encode_hex_lower(&[self.trace_flags])))
   }
 
   pub fn child(&self) -> Self {
