@@ -4068,11 +4068,8 @@ impl<E: EventKey<Mode = MutSyncMode>> SyncDispatch<E> for MutSyncModeDispatch {
   #[cold]
   #[inline(never)]
   fn run_entries(bus: &EventBus, entries: &[Arc<HookEntry>], scope: &Scope, arg: &mut &mut E::Payload) -> Result<usize, Box<AggregateError>> {
-    let payload_ptr: *mut E::Payload = *arg;
-    // Note: pass immutable view for allows_payload, mutable ref for dispatch.
     let mut acc = TraceAcc::new::<false>(E::NAME, bus);
     let (mut control, mut errors, mut guard) = (EventControl::default(), Vec::new(), OnceGuard(bus, Vec::new()));
-    let _ = payload_ptr;
     for h in entries.iter().filter(|h| h.handler.wild_bits() != 2) {
       if control.is_propagation_stopped() {
         break;
