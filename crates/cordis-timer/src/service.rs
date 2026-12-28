@@ -42,6 +42,7 @@ const SHARD_COUNT: usize = 32;
 const SHARD_MASK_U64: u64 = 31;
 const SEQ_SHIFT: u32 = 29;
 const PENDING_EVICT_WAKE_THRESHOLD: usize = 256;
+const SHARD_SLOTS_SHRINK_THRESHOLD: usize = 64;
 static NEXT_SHARD_IDX: AtomicUsize = AtomicUsize::new(0);
 #[repr(align(64))]
 struct AlignedSeq(AtomicU64);
@@ -49,7 +50,7 @@ static NEXT_JOB_SEQ: AlignedSeq = AlignedSeq(AtomicU64::new(1));
 static SCHEDULERS: LazyLock<Mutex<FastMap<RuntimeId, Arc<Scheduler>>>> = LazyLock::new(|| Mutex::new(FastMap::default()));
 thread_local! {
   static THREAD_SHARD_IDX: Cell<usize> = Cell::new(NEXT_SHARD_IDX.fetch_add(1, Ordering::Relaxed) & 31);
-  static CACHED_SCHED: RefCell<Option<(RuntimeId, Arc<Scheduler>)>> = const { RefCell::new(None) };
+  static CACHED_SCHED: RefCell<Option<(RuntimeId, Weak<Scheduler>)>> = const { RefCell::new(None) };
 }
 fn fiber_key_of(fiber: &cordis_core::Fiber, ctx: &Context) -> FiberKey {
   (fiber.id(), if fiber.is_root() { 0 } else { ctx.generation() })
@@ -1357,6 +1358,27 @@ impl ShardInner {
       shard.4.2[2].fetch_sub(1, Ordering::AcqRel);
     }
   }
+  fn reclaim_empty_slots(&mut self) {
+    ret_if!(self.2 != 0);
+    if self.0.capacity() > SHARD_SLOTS_SHRINK_THRESHOLD {
+      self.0.clear();
+      self.0.shrink_to_fit();
+      self.1[0] = NONE_SLOT;
+    }
+    self.9.0.clear();
+    self.9.1.clear();
+    if self.9.0.capacity() > SHARD_SLOTS_SHRINK_THRESHOLD {
+      self.9.0.shrink_to_fit();
+      self.9.1.shrink_to_fit();
+    }
+    self.10.clear();
+    if self.10.capacity() > SHARD_SLOTS_SHRINK_THRESHOLD {
+      self.10.shrink_to_fit();
+    }
+    if self.5.capacity() > SHARD_SLOTS_SHRINK_THRESHOLD {
+      self.5.shrink_to_fit();
+    }
+  }
   fn evict_slot(&mut self, slot: usize, shard: &Shard, store_live: bool) -> Option<(EvictedJob, bool)> {
     let record = self.0.get_mut(slot)?.take_occupied(self.1[0])?;
     let was_top = record.3 != NONE_SLOT && self.heap_remove_at(record.3 as usize);
@@ -1364,6 +1386,7 @@ impl ShardInner {
     let prev = if record.0.3[1].load(Ordering::Acquire) & FLAG_COUNTED == 0 { record.0.3[1].fetch_or(FLAG_EVICTED, Ordering::AcqRel) } else { record.0.transition_flags(FLAG_EVICTED, FLAG_COUNTED) };
     (prev & FLAG_COUNTED != 0).then(|| shard.4.2[0].fetch_sub(1, Ordering::AcqRel));
     let sub = self.unlink_fiber_slot(slot, &record, shard);
+    self.reclaim_empty_slots();
     Some(((record, sub), was_top))
   }
   fn realign_wall_clock_jobs(&mut self, now: Instant, now_ms: i64) {
@@ -1415,8 +1438,7 @@ impl ShardInner {
     }
     shard.4.2[1].store(self.2, Ordering::Release);
     if self.2 == 0 {
-      self.9.0.clear();
-      self.9.1.clear();
+      self.reclaim_empty_slots();
     } else if marked == 1 {
       let _ = self.heap_remove_at(first_heap as usize);
     } else if marked > 1 {
@@ -1457,9 +1479,9 @@ fn split_sleep_chunk(now: Instant, delay: Duration) -> (Option<Instant>, Duratio
 }
 fn current_scheduler() -> Option<Arc<Scheduler>> {
   let id = RuntimeHandle::try_current().ok()?.id();
-  with_cached_sched(id, Arc::clone).or_else(|| {
+  cached_scheduler(id).or_else(|| {
     lock(&SCHEDULERS).get(&id).cloned().inspect(|s| {
-      let _ = CACHED_SCHED.try_with(|c| *c.borrow_mut() = Some((id, Arc::clone(s))));
+      let _ = CACHED_SCHED.try_with(|c| *c.borrow_mut() = Some((id, Arc::downgrade(s))));
     })
   })
 }
@@ -1505,8 +1527,24 @@ type NextSchedule = Option<Result<(Duration, Option<Instant>), i64>>;
 #[derive(Default)]
 struct SchedSync(Notify, Notify, [AtomicUsize; 2], [AtomicBool; 2], Mutex<FastMap<Arc<str>, u64>>, Mutex<FastMap<FiberKey, Arc<FiberMeta>>>);
 struct Scheduler(RuntimeHandle, RuntimeId, Arc<VirtualClock>, Arc<AtomicU32>, SchedSync, [Arc<Shard>; SHARD_COUNT]);
-fn with_cached_sched<T>(id: RuntimeId, f: impl FnOnce(&Arc<Scheduler>) -> T) -> Option<T> {
-  CACHED_SCHED.try_with(|cell| cell.borrow().as_ref().filter(|(cid, s)| *cid == id && !s.4.3[1].load(Ordering::Acquire)).map(|(_, s)| f(s))).ok().flatten()
+fn cached_scheduler(id: RuntimeId) -> Option<Arc<Scheduler>> {
+  CACHED_SCHED
+    .try_with(|cell| {
+      let evict = match cell.borrow().as_ref() {
+        Some((cid, weak)) if *cid == id => match weak.upgrade() {
+          Some(s) if !s.4.3[1].load(Ordering::Acquire) => return Some(s),
+          _ => true,
+        },
+        Some((_, weak)) if weak.strong_count() == 0 => true,
+        _ => false,
+      };
+      if evict {
+        *cell.borrow_mut() = None;
+      }
+      None
+    })
+    .ok()
+    .flatten()
 }
 fn splitmix64(mut x: u64) -> u64 {
   x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -1527,7 +1565,7 @@ fn should_stop_repeat(state: &JobState, shard: &Shard, now_ms: Option<i64>, chec
 }
 fn get_or_create_scheduler_for(handle: &RuntimeHandle) -> Arc<Scheduler> {
   let id = handle.id();
-  with_cached_sched(id, Arc::clone).unwrap_or_else(|| {
+  cached_scheduler(id).unwrap_or_else(|| {
     let sched = lock(&SCHEDULERS)
       .entry(id)
       .or_insert_with(|| {
@@ -1541,7 +1579,7 @@ fn get_or_create_scheduler_for(handle: &RuntimeHandle) -> Arc<Scheduler> {
         s
       })
       .clone();
-    let _ = CACHED_SCHED.try_with(|cell| *cell.borrow_mut() = Some((id, Arc::clone(&sched))));
+    let _ = CACHED_SCHED.try_with(|cell| *cell.borrow_mut() = Some((id, Arc::downgrade(&sched))));
     sched
   })
 }
@@ -1650,7 +1688,7 @@ fn register_job(ctx: &Context, kind: Result<(AfterTask, Duration), (RepeatSpec, 
       let s = get_or_create_scheduler_for(&handle);
       (Some(Arc::clone(&s)), Arc::clone(&s.5[shard_idx]))
     } else {
-      (None, with_cached_sched(handle.id(), |s| Arc::clone(&s.5[shard_idx])).unwrap_or_else(|| Arc::clone(&get_or_create_scheduler_for(&handle).5[shard_idx])))
+      (None, cached_scheduler(handle.id()).map(|s| Arc::clone(&s.5[shard_idx])).unwrap_or_else(|| Arc::clone(&get_or_create_scheduler_for(&handle).5[shard_idx])))
     };
     let (now, pending_ids, mut pending_evicted) = (Instant::now(), shard.take_pending_evictions(), Vec::new());
     let now_ms = shard.2.now_ms_at(now);
@@ -3047,6 +3085,20 @@ impl TimerService {
       let mut names = FastSet::default();
       s.for_each_group_shard(|_, shard| names.extend(lock(&shard.5).8.keys().cloned()));
       names.len()
+    })
+  }
+  #[doc(hidden)]
+  pub fn __test_cached_scheduler_alive(&self) -> bool {
+    CACHED_SCHED.try_with(|c| c.borrow().as_ref().is_some_and(|(_, w)| w.strong_count() > 0)).unwrap_or(false)
+  }
+  #[doc(hidden)]
+  pub fn __test_max_shard_slots_capacity(&self) -> usize {
+    current_scheduler().map_or(0, |s| {
+      let mut max_cap = 0usize;
+      s.for_each_shard_in_mask(s.3.load(Ordering::Acquire), |_, shard| {
+        max_cap = max_cap.max(lock(&shard.5).0.capacity());
+      });
+      max_cap
     })
   }
   fn collect_jobs(sched: &Scheduler, mask: u32, cap: usize, mut f: impl FnMut(&Arc<Shard>, &mut Vec<TimerHandle>)) -> Vec<TimerHandle> {
