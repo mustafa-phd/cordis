@@ -319,10 +319,13 @@ impl MemoryLevels {
     let (mut seen_levels, mut fast_path) = (0u8, true);
     for t in batch {
       let bit = 1u8 << t.level;
-      let existing_len = self.levels[usize::from(t.level)].get(&t.index).map_or(0, |ex| ex.hashes.len());
-      if (seen_levels & bit) != 0 || existing_len != t.prior_width {
+      let existing = self.levels[usize::from(t.level)].get(&t.index);
+      if (seen_levels & bit) != 0 || existing.map_or(0, |ex| ex.hashes.len()) != t.prior_width {
         fast_path = false;
         break;
+      }
+      if let Some(ex) = existing {
+        check_tile_prefix_compatible(t.level, t.index, &ex.hashes, t.hashes)?;
       }
       seen_levels |= bit;
     }
@@ -340,6 +343,9 @@ impl MemoryLevels {
         };
         let body_bytes = existing.map_or(0, |ex| ex.body_bytes).saturating_add(entry_len);
         check_limit(postcard_varint_len(d.entries.len()).saturating_add(body_bytes), MAX_DATA_TILE_BYTES, "data tile bytes")?;
+        if let Some(ex) = existing {
+          check_data_prefix_compatible(d.index, &ex.entries, d.entries)?;
+        }
         Some((d.index, d.entry, body_bytes))
       }
     } else {

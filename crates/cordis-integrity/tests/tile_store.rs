@@ -1954,6 +1954,144 @@ fn incremental_tile_append_correctness_error_recovery_and_corrupt_prefix_rejecti
 }
 
 #[test]
+fn get_verified_rejects_forged_evicted_entries_via_merkle_inclusion() {
+  let limits = LedgerLimits { max_entries: 16, ..LedgerLimits::default() };
+  let tmp = TempDir::new("forged-evicted-reads");
+  let posix = Arc::new(PosixTileStore::new(tmp.path()).unwrap());
+  let mem = Arc::new(MemoryTileStore::new());
+  let mut posix_ledger = IntegrityLedger::with_tile_store(limits, Arc::clone(&posix) as Arc<dyn MerkleTileStore>);
+  let mut mem_ledger = IntegrityLedger::with_tile_store(limits, Arc::clone(&mem) as Arc<dyn MerkleTileStore>);
+  let total = 600u64;
+  let mut entries = Vec::with_capacity(total as usize);
+
+  for i in 0..total {
+    let payload = blake3_hash(&i.to_le_bytes());
+    let ep = posix_ledger.append(format!("e-{i}"), payload).unwrap().clone();
+    let em = mem_ledger.append(format!("e-{i}"), payload).unwrap().clone();
+    assert_eq!(ep, em);
+    entries.push(ep);
+  }
+  let wire = posix_ledger.to_postcard().unwrap();
+
+  // Valid evicted reads and Ok(None) boundaries on both stores.
+  for seq in [0u64, 127, 255, 256, 511, 599] {
+    assert_eq!(posix_ledger.get_verified(seq).unwrap().as_ref(), Some(&entries[seq as usize]));
+    assert_eq!(mem_ledger.get_verified(seq).unwrap().as_ref(), Some(&entries[seq as usize]));
+  }
+  assert_eq!(posix_ledger.get_verified(total).unwrap(), None);
+  let untiled = IntegrityLedger::from_postcard_verified_with_limits(&wire, limits).unwrap();
+  assert_eq!(untiled.get_verified(0).unwrap(), None);
+
+  // Construct a self-consistent forged entry at seq 0 with a matching forged level-0 leaf hash.
+  let mut forge_ledger = IntegrityLedger::new();
+  let forged_entry = forge_ledger.append("forged-0", blake3_hash(b"forged-payload")).unwrap().clone();
+  assert_eq!(forged_entry.seq, 0);
+  let forged_leaf = merkle_leaf_hash(&forged_entry.entry_hash);
+
+  let data_path = posix.data_tile_path(0, TILE_WIDTH).unwrap();
+  let leaf_path = posix.tile_path(0, 0, TILE_WIDTH).unwrap();
+  let lvl1_path = posix.tile_path(1, 0, 2).unwrap();
+  let orig_data = fs::read(&data_path).unwrap();
+  let orig_leaf = fs::read(&leaf_path).unwrap();
+  let orig_lvl1 = fs::read(&lvl1_path).unwrap();
+
+  let mut forged_data = entries[..TILE_WIDTH].to_vec();
+  forged_data[0] = forged_entry;
+  let forged_data_bytes = encode_data_tile(&forged_data).unwrap();
+  let mut forged_leaf_bytes = orig_leaf.clone();
+  forged_leaf_bytes[..TILE_HASH_LEN].copy_from_slice(forged_leaf.as_bytes());
+
+  // 1. Pre-attach tampering: attach_tile_store checks O(log N) peak (level 1), get_verified rejects forged leaf.
+  fs::write(&data_path, &forged_data_bytes).unwrap();
+  fs::write(&leaf_path, &forged_leaf_bytes).unwrap();
+  let pre_tampered = IntegrityLedger::from_postcard_verified_with_tile_store(&wire, limits, Arc::clone(&posix) as Arc<dyn MerkleTileStore>).unwrap();
+  assert!(matches!(pre_tampered.get_verified(0), Err(IntegrityError::DigestMismatch { .. })));
+  assert!(matches!(pre_tampered.get_verified(1), Err(IntegrityError::DigestMismatch { .. })));
+  assert_eq!(pre_tampered.get_verified(256).unwrap().as_ref(), Some(&entries[256]));
+
+  // 2. Post-attach tampering of tile/data/000 + tile/0/000 and higher-level tile/1/000.p/2.
+  fs::write(&data_path, &orig_data).unwrap();
+  fs::write(&leaf_path, &orig_leaf).unwrap();
+  let attached = IntegrityLedger::from_postcard_verified_with_tile_store(&wire, limits, Arc::clone(&posix) as Arc<dyn MerkleTileStore>).unwrap();
+  assert_eq!(attached.get_verified(0).unwrap().as_ref(), Some(&entries[0]));
+
+  fs::write(&data_path, &forged_data_bytes).unwrap();
+  fs::write(&leaf_path, &forged_leaf_bytes).unwrap();
+  assert!(matches!(attached.get_verified(0), Err(IntegrityError::DigestMismatch { .. })));
+
+  fs::write(&data_path, &orig_data).unwrap();
+  fs::write(&leaf_path, &orig_leaf).unwrap();
+  let mut tampered_lvl1 = orig_lvl1.clone();
+  tampered_lvl1[..TILE_HASH_LEN].copy_from_slice(blake3_hash(b"tampered-lvl1").as_bytes());
+  fs::write(&lvl1_path, &tampered_lvl1).unwrap();
+  assert!(matches!(attached.get_verified(256), Err(IntegrityError::DigestMismatch { .. })));
+
+  fs::write(&lvl1_path, &orig_lvl1).unwrap();
+  assert_eq!(attached.get_verified(256).unwrap().as_ref(), Some(&entries[256]));
+}
+
+#[test]
+fn memory_tile_store_append_fast_path_rejects_conflicting_prefixes() {
+  let mut ledger = IntegrityLedger::new();
+  let entries: Vec<_> = (0..3u64).map(|i| ledger.append(format!("m-{i}"), blake3_hash(&i.to_le_bytes())).unwrap().clone()).collect();
+  let leaves: Vec<_> = entries.iter().map(|e| merkle_leaf_hash(&e.entry_hash)).collect();
+  let lvl1 = [blake3_hash(b"lvl1-0"), blake3_hash(b"lvl1-1")];
+
+  let store = MemoryTileStore::new();
+  store.append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 0, hash: leaves[0], hashes: &leaves[..1] }], Some(DataTileAppend::new(0, 0, &entries[0], &entries[..1], None))).unwrap();
+  store.append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 1, hash: leaves[1], hashes: &leaves[..2] }], Some(DataTileAppend::new(0, 1, &entries[1], &entries[..2], None))).unwrap();
+  store.append_tiles_with_data(&[TileAppend { level: 1, index: 0, prior_width: 0, hash: lvl1[0], hashes: &lvl1[..1] }], None).unwrap();
+
+  // Conflicting hash prefix on fast path (prior_width == existing_len == 2) leaves hash and data tiles unchanged.
+  let mut bad_leaves = leaves.clone();
+  bad_leaves[0] = blake3_hash(b"conflicting-leaf-prefix");
+  assert!(matches!(
+    store.append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 2, hash: leaves[2], hashes: &bad_leaves }], Some(DataTileAppend::new(0, 2, &entries[2], &entries, None))),
+    Err(IntegrityError::Io { .. })
+  ));
+  assert_eq!(store.read_tile(0, 0, 2).unwrap().as_deref(), Some(&leaves[..2]));
+  assert_eq!(store.read_tile(0, 0, 3).unwrap(), None);
+  assert_eq!(store.read_data_tile(0, 2).unwrap().as_deref(), Some(&entries[..2]));
+  assert_eq!(store.read_data_tile(0, 3).unwrap(), None);
+
+  // Conflicting data prefix on fast path (prior_width == existing_len == 2) leaves hash and data tiles unchanged.
+  let mut bad_entries = entries.clone();
+  bad_entries[0].kind = "conflicting-entry-prefix".into();
+  assert!(matches!(
+    store.append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 2, hash: leaves[2], hashes: &leaves }], Some(DataTileAppend::new(0, 2, &entries[2], &bad_entries, None))),
+    Err(IntegrityError::Io { .. })
+  ));
+  assert_eq!(store.read_tile(0, 0, 2).unwrap().as_deref(), Some(&leaves[..2]));
+  assert_eq!(store.read_tile(0, 0, 3).unwrap(), None);
+  assert_eq!(store.read_data_tile(0, 2).unwrap().as_deref(), Some(&entries[..2]));
+  assert_eq!(store.read_data_tile(0, 3).unwrap(), None);
+
+  // Multi-level fast-path conflict on second batch item leaves all tiles unchanged.
+  let bad_lvl1 = [blake3_hash(b"conflicting-lvl1-prefix"), lvl1[1]];
+  assert!(matches!(
+    store.append_tiles_with_data(
+      &[TileAppend { level: 0, index: 0, prior_width: 2, hash: leaves[2], hashes: &leaves }, TileAppend { level: 1, index: 0, prior_width: 1, hash: lvl1[1], hashes: &bad_lvl1 }],
+      Some(DataTileAppend::new(0, 2, &entries[2], &entries, None))
+    ),
+    Err(IntegrityError::Io { .. })
+  ));
+  assert_eq!(store.read_tile(0, 0, 3).unwrap(), None);
+  assert_eq!(store.read_tile(1, 0, 2).unwrap(), None);
+  assert_eq!(store.read_data_tile(0, 3).unwrap(), None);
+
+  // Valid fast-path append succeeds cleanly afterwards.
+  store
+    .append_tiles_with_data(
+      &[TileAppend { level: 0, index: 0, prior_width: 2, hash: leaves[2], hashes: &leaves }, TileAppend { level: 1, index: 0, prior_width: 1, hash: lvl1[1], hashes: &lvl1 }],
+      Some(DataTileAppend::new(0, 2, &entries[2], &entries, None)),
+    )
+    .unwrap();
+  assert_eq!(store.read_tile(0, 0, 3).unwrap().as_deref(), Some(leaves.as_slice()));
+  assert_eq!(store.read_tile(1, 0, 2).unwrap().as_deref(), Some(lvl1.as_slice()));
+  assert_eq!(store.read_data_tile(0, 3).unwrap().as_deref(), Some(entries.as_slice()));
+}
+
+#[test]
 #[ignore = "performance benchmark; run with cargo test --release -p cordis-integrity --all-features --test tile_store incremental_tile_append_benchmark -- --ignored --nocapture"]
 fn incremental_tile_append_benchmark() {
   let limits = LedgerLimits { max_entries: 64, ..LedgerLimits::default() };
