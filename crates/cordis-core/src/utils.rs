@@ -564,43 +564,32 @@ pub(super) const fn hash_str_const(s: &str) -> u64 {
 
 pub(super) type EffectLabel = std::borrow::Cow<'static, str>;
 
+static EMPTY_IDS: LazyLock<Arc<[u64]>> = LazyLock::new(|| Arc::from([]));
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) enum IdPath<const N: usize = 4> {
-  Inline { len: u8, ids: [u64; N] },
-  Deep(Arc<[u64]>),
-}
-impl<const N: usize> Default for IdPath<N> {
+pub(super) struct IdPath(Arc<[u64]>);
+impl Default for IdPath {
   #[inline]
   fn default() -> Self {
-    Self::Inline { len: 0, ids: [0; N] }
+    Self(Arc::clone(&EMPTY_IDS))
   }
 }
-impl<const N: usize> IdPath<N> {
+impl IdPath {
   #[inline]
   pub(super) fn single(id: u64) -> Self {
-    let mut ids = [0u64; N];
-    (ids[0] = id, Self::Inline { len: 1, ids }).1
+    Self(Arc::from([id]))
   }
   #[inline(always)]
   pub(super) fn is_empty(&self) -> bool {
-    matches!(self, Self::Inline { len: 0, .. })
+    self.0.is_empty()
   }
   #[inline(always)]
   pub(super) fn as_slice(&self) -> &[u64] {
-    match self {
-      Self::Inline { len, ids } => &ids[..usize::from(*len)],
-      Self::Deep(a) => a,
-    }
+    &self.0
   }
   #[inline]
   pub(super) fn push(&self, id: u64) -> Self {
-    match self {
-      Self::Inline { len, ids } if usize::from(*len) < N => {
-        let mut next = *ids;
-        (next[usize::from(*len)] = id, Self::Inline { len: *len + 1, ids: next }).1
-      }
-      _ => Self::Deep(self.as_slice().iter().copied().chain([id]).collect()),
-    }
+    Self(self.0.iter().copied().chain([id]).collect())
   }
 }
 

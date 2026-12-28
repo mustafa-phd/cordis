@@ -275,23 +275,22 @@ impl PartialEq for EventOptions {
   }
 }
 impl Eq for EventOptions {}
+macro_rules! impl_event_options {
+  (bool_flag: $(($ctor:ident, $with:ident, $field:ident, $flag:ident)),+ $(,)?) => {
+    $(
+      pub fn $ctor() -> Self { Self::default().$with(true) }
+      pub fn $with(mut self, v: bool) -> Self { self.$field = v; self.explicit |= $flag; self }
+    )+
+  };
+  (opt: $(($ctor:ident, $with:ident, $field:ident, $ty:ty, $val:expr)),+ $(,)?) => {
+    $(
+      pub fn $ctor(v: $ty) -> Self { Self::default().$with(v) }
+      pub fn $with(mut self, v: $ty) -> Self { self.$field = Some(($val)(v)); self }
+    )+
+  };
+}
 impl EventOptions {
-  pub fn prepend() -> Self {
-    Self::default().with_prepend(true)
-  }
-  pub fn with_prepend(mut self, prepend: bool) -> Self {
-    self.prepend = prepend;
-    self.explicit |= OPT_PREPEND_SET;
-    self
-  }
-  pub fn global() -> Self {
-    Self::default().with_global(true)
-  }
-  pub fn with_global(mut self, global: bool) -> Self {
-    self.global = global;
-    self.explicit |= OPT_GLOBAL_SET;
-    self
-  }
+  impl_event_options!(bool_flag: (prepend, with_prepend, prepend, OPT_PREPEND_SET), (global, with_global, global, OPT_GLOBAL_SET));
   pub fn priority(priority: i32) -> Self {
     Self::default().with_priority(priority)
   }
@@ -300,34 +299,12 @@ impl EventOptions {
     self.explicit |= OPT_PRIORITY_SET;
     self
   }
-  pub fn max_calls(max_calls: usize) -> Self {
-    Self::default().with_max_calls(max_calls)
-  }
-  pub fn with_max_calls(mut self, max_calls: usize) -> Self {
-    self.max_calls = Some(max_calls);
-    self
-  }
-  pub fn times(max_calls: usize) -> Self {
-    Self::default().with_times(max_calls)
-  }
-  pub fn with_times(mut self, max_calls: usize) -> Self {
-    self.max_calls = Some(max_calls);
-    self
-  }
-  pub fn signal(signal: AbortSignal) -> Self {
-    Self::default().with_signal(signal)
-  }
-  pub fn with_signal(mut self, signal: AbortSignal) -> Self {
-    self.signal = Some(signal);
-    self
-  }
-  pub fn label(label: impl Into<Arc<str>>) -> Self {
-    Self::default().with_label(label)
-  }
-  pub fn with_label(mut self, label: impl Into<Arc<str>>) -> Self {
-    self.label = Some(label.into());
-    self
-  }
+  impl_event_options!(opt:
+    (max_calls, with_max_calls, max_calls, usize, |v| v),
+    (times, with_times, max_calls, usize, |v| v),
+    (signal, with_signal, signal, AbortSignal, |v| v),
+    (label, with_label, label, impl Into<Arc<str>>, Into::into),
+  );
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -349,43 +326,17 @@ impl Default for EventStreamOptions {
     Self { capacity: DEFAULT_EVENT_STREAM_CAPACITY, overflow: OverflowPolicy::default(), event: EventOptions::default() }
   }
 }
+macro_rules! impl_stream_options {
+  (field: $(($m:ident, $f:ident: $ty:ty)),+ $(,)?) => {
+    $(pub fn $m(mut self, $f: $ty) -> Self { self.$f = $f; self })+
+  };
+  (event: $(($m:ident: $ty:ty)),+ $(,)?) => {
+    $(pub fn $m(mut self, v: $ty) -> Self { self.event = self.event.$m(v); self })+
+  };
+}
 impl EventStreamOptions {
-  pub fn with_capacity(mut self, capacity: usize) -> Self {
-    self.capacity = capacity;
-    self
-  }
-  pub fn with_overflow(mut self, overflow: OverflowPolicy) -> Self {
-    self.overflow = overflow;
-    self
-  }
-  pub fn with_event_options(mut self, event: EventOptions) -> Self {
-    self.event = event;
-    self
-  }
-  pub fn with_priority(mut self, priority: i32) -> Self {
-    self.event = self.event.with_priority(priority);
-    self
-  }
-  pub fn with_global(mut self, global: bool) -> Self {
-    self.event = self.event.with_global(global);
-    self
-  }
-  pub fn with_prepend(mut self, prepend: bool) -> Self {
-    self.event = self.event.with_prepend(prepend);
-    self
-  }
-  pub fn with_max_calls(mut self, max_calls: usize) -> Self {
-    self.event = self.event.with_max_calls(max_calls);
-    self
-  }
-  pub fn with_signal(mut self, signal: AbortSignal) -> Self {
-    self.event = self.event.with_signal(signal);
-    self
-  }
-  pub fn with_label(mut self, label: impl Into<Arc<str>>) -> Self {
-    self.event = self.event.with_label(label);
-    self
-  }
+  impl_stream_options!(field: (with_capacity, capacity: usize), (with_overflow, overflow: OverflowPolicy), (with_event_options, event: EventOptions));
+  impl_stream_options!(event: (with_priority: i32), (with_global: bool), (with_prepend: bool), (with_max_calls: usize), (with_signal: AbortSignal), (with_label: impl Into<Arc<str>>));
 }
 
 type RingQueue<T> = (usize, OverflowPolicy, Mutex<(VecDeque<T>, bool, Option<Waker>)>, tokio::sync::Notify, AtomicU64);
@@ -714,233 +665,55 @@ impl<'a> EventSubscriptions<'a> {
   pub fn on_error<F: Fn(&FiberErrorReport) -> Result<(), CoreError> + Send + Sync + 'static>(&mut self, l: F) -> Result<&mut Self, CoreError> {
     self.on_default::<ErrorEvent, _>(l)
   }
-  pub fn on<E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static>(&mut self, l: F, o: EventOptions) -> Result<&mut Self, CoreError> {
-    let o = self.merge_options(o);
-    self.handles.push(self.ctx.reg_sync::<E, F>(l, false, o)?);
-    Ok(self)
-  }
-  pub fn on_default<E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static>(&mut self, l: F) -> Result<&mut Self, CoreError> {
-    let o = self.defaults.clone().unwrap_or_default();
-    self.handles.push(self.ctx.reg_sync::<E, F>(l, false, o)?);
-    Ok(self)
-  }
-  pub fn once<E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static>(&mut self, l: F, o: EventOptions) -> Result<&mut Self, CoreError> {
-    let o = self.merge_options(o);
-    self.handles.push(self.ctx.reg_sync::<E, F>(l, true, o)?);
-    Ok(self)
-  }
-  pub fn once_default<E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static>(&mut self, l: F) -> Result<&mut Self, CoreError> {
-    let o = self.defaults.clone().unwrap_or_default();
-    self.handles.push(self.ctx.reg_sync::<E, F>(l, true, o)?);
-    Ok(self)
-  }
-  pub fn on_async<E: EventKey<Mode = AsyncMode>, F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static>(
-    &mut self, l: F, o: EventOptions,
-  ) -> Result<&mut Self, CoreError> {
-    let o = self.merge_options(o);
-    self.handles.push(self.ctx.reg_async::<E, F, Fut>(l, false, o)?);
-    Ok(self)
-  }
-  pub fn on_async_default<E: EventKey<Mode = AsyncMode>, F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static>(
-    &mut self, l: F,
-  ) -> Result<&mut Self, CoreError> {
-    let o = self.defaults.clone().unwrap_or_default();
-    self.handles.push(self.ctx.reg_async::<E, F, Fut>(l, false, o)?);
-    Ok(self)
-  }
-  pub fn once_async<E: EventKey<Mode = AsyncMode>, F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static>(
-    &mut self, l: F, o: EventOptions,
-  ) -> Result<&mut Self, CoreError> {
-    let o = self.merge_options(o);
-    self.handles.push(self.ctx.reg_async::<E, F, Fut>(l, true, o)?);
-    Ok(self)
-  }
-  pub fn once_async_default<E: EventKey<Mode = AsyncMode>, F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static>(
-    &mut self, l: F,
-  ) -> Result<&mut Self, CoreError> {
-    let o = self.defaults.clone().unwrap_or_default();
-    self.handles.push(self.ctx.reg_async::<E, F, Fut>(l, true, o)?);
-    Ok(self)
-  }
-  pub fn on_cascade_async<E: EventKey<Mode = AsyncCascadeMode>, F: Fn(Arc<E::Payload>, AsyncNext<E::Output>) -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + Sync + 'static>(
-    &mut self, l: F, o: EventOptions,
-  ) -> Result<&mut Self, CoreError> {
-    let o = self.merge_options(o);
-    self.handles.push(self.ctx.reg_cascade::<E, F>(l, o)?);
-    Ok(self)
-  }
-  pub fn on_cascade_async_default<E: EventKey<Mode = AsyncCascadeMode>, F: Fn(Arc<E::Payload>, AsyncNext<E::Output>) -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + Sync + 'static>(
-    &mut self, l: F,
-  ) -> Result<&mut Self, CoreError> {
-    let o = self.defaults.clone().unwrap_or_default();
-    self.handles.push(self.ctx.reg_cascade::<E, F>(l, o)?);
-    Ok(self)
-  }
-  pub fn on_mut<E: EventKey<Mode = MutSyncMode>, F: Fn(&mut E::Payload, &mut EventControl) -> Result<(), CoreError> + Send + Sync + 'static>(
-    &mut self, l: F, o: EventOptions,
-  ) -> Result<&mut Self, CoreError> {
-    let o = self.merge_options(o);
-    self.handles.push(self.ctx.reg_sync_mut::<E, F>(l, false, o)?);
-    Ok(self)
-  }
-  pub fn on_mut_default<E: EventKey<Mode = MutSyncMode>, F: Fn(&mut E::Payload, &mut EventControl) -> Result<(), CoreError> + Send + Sync + 'static>(&mut self, l: F) -> Result<&mut Self, CoreError> {
-    let o = self.defaults.clone().unwrap_or_default();
-    self.handles.push(self.ctx.reg_sync_mut::<E, F>(l, false, o)?);
-    Ok(self)
-  }
-  pub fn once_mut<E: EventKey<Mode = MutSyncMode>, F: Fn(&mut E::Payload, &mut EventControl) -> Result<(), CoreError> + Send + Sync + 'static>(
-    &mut self, l: F, o: EventOptions,
-  ) -> Result<&mut Self, CoreError> {
-    let o = self.merge_options(o);
-    self.handles.push(self.ctx.reg_sync_mut::<E, F>(l, true, o)?);
-    Ok(self)
-  }
-  pub fn once_mut_default<E: EventKey<Mode = MutSyncMode>, F: Fn(&mut E::Payload, &mut EventControl) -> Result<(), CoreError> + Send + Sync + 'static>(
-    &mut self, l: F,
-  ) -> Result<&mut Self, CoreError> {
-    let o = self.defaults.clone().unwrap_or_default();
-    self.handles.push(self.ctx.reg_sync_mut::<E, F>(l, true, o)?);
-    Ok(self)
-  }
-  pub fn on_mut_async<
-    E: EventKey<Mode = MutAsyncMode>,
-    F: Fn(E::Payload, EventControl) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<(E::Payload, EventControl), CoreError>> + Send + 'static,
-  >(
-    &mut self, l: F, o: EventOptions,
-  ) -> Result<&mut Self, CoreError> {
-    let o = self.merge_options(o);
-    self.handles.push(self.ctx.reg_async_mut::<E, F, Fut>(l, false, o)?);
-    Ok(self)
-  }
-  pub fn on_mut_async_default<
-    E: EventKey<Mode = MutAsyncMode>,
-    F: Fn(E::Payload, EventControl) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<(E::Payload, EventControl), CoreError>> + Send + 'static,
-  >(
-    &mut self, l: F,
-  ) -> Result<&mut Self, CoreError> {
-    let o = self.defaults.clone().unwrap_or_default();
-    self.handles.push(self.ctx.reg_async_mut::<E, F, Fut>(l, false, o)?);
-    Ok(self)
-  }
-  pub fn once_mut_async<
-    E: EventKey<Mode = MutAsyncMode>,
-    F: Fn(E::Payload, EventControl) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<(E::Payload, EventControl), CoreError>> + Send + 'static,
-  >(
-    &mut self, l: F, o: EventOptions,
-  ) -> Result<&mut Self, CoreError> {
-    let o = self.merge_options(o);
-    self.handles.push(self.ctx.reg_async_mut::<E, F, Fut>(l, true, o)?);
-    Ok(self)
-  }
-  pub fn once_mut_async_default<
-    E: EventKey<Mode = MutAsyncMode>,
-    F: Fn(E::Payload, EventControl) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<(E::Payload, EventControl), CoreError>> + Send + 'static,
-  >(
-    &mut self, l: F,
-  ) -> Result<&mut Self, CoreError> {
-    let o = self.defaults.clone().unwrap_or_default();
-    self.handles.push(self.ctx.reg_async_mut::<E, F, Fut>(l, true, o)?);
-    Ok(self)
-  }
-  pub fn on_any<F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static>(&mut self, l: F, o: EventOptions) -> Result<&mut Self, CoreError> {
-    let o = self.merge_options(o);
-    self.handles.push(self.ctx.reg_wildcard(WildcardKey::CatchAll, l, false, o)?);
-    Ok(self)
-  }
-  pub fn on_any_default<F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static>(&mut self, l: F) -> Result<&mut Self, CoreError> {
-    let o = self.defaults.clone().unwrap_or_default();
-    self.handles.push(self.ctx.reg_wildcard(WildcardKey::CatchAll, l, false, o)?);
-    Ok(self)
-  }
-  pub fn once_any<F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static>(&mut self, l: F, o: EventOptions) -> Result<&mut Self, CoreError> {
-    let o = self.merge_options(o);
-    self.handles.push(self.ctx.reg_wildcard(WildcardKey::CatchAll, l, true, o)?);
-    Ok(self)
-  }
-  pub fn once_any_default<F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static>(&mut self, l: F) -> Result<&mut Self, CoreError> {
-    let o = self.defaults.clone().unwrap_or_default();
-    self.handles.push(self.ctx.reg_wildcard(WildcardKey::CatchAll, l, true, o)?);
-    Ok(self)
-  }
-  pub fn on_pattern<F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static>(&mut self, pattern: impl AsRef<str>, l: F, o: EventOptions) -> Result<&mut Self, CoreError> {
-    let o = self.merge_options(o);
-    self.handles.push(self.ctx.reg_wildcard(parse_wildcard_pattern(pattern.as_ref())?, l, false, o)?);
-    Ok(self)
-  }
-  pub fn on_pattern_default<F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static>(&mut self, pattern: impl AsRef<str>, l: F) -> Result<&mut Self, CoreError> {
-    let o = self.defaults.clone().unwrap_or_default();
-    self.handles.push(self.ctx.reg_wildcard(parse_wildcard_pattern(pattern.as_ref())?, l, false, o)?);
-    Ok(self)
-  }
-  pub fn once_pattern<F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static>(&mut self, pattern: impl AsRef<str>, l: F, o: EventOptions) -> Result<&mut Self, CoreError> {
-    let o = self.merge_options(o);
-    self.handles.push(self.ctx.reg_wildcard(parse_wildcard_pattern(pattern.as_ref())?, l, true, o)?);
-    Ok(self)
-  }
-  pub fn once_pattern_default<F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static>(&mut self, pattern: impl AsRef<str>, l: F) -> Result<&mut Self, CoreError> {
-    let o = self.defaults.clone().unwrap_or_default();
-    self.handles.push(self.ctx.reg_wildcard(parse_wildcard_pattern(pattern.as_ref())?, l, true, o)?);
-    Ok(self)
-  }
-  pub fn on_any_async<F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static>(
-    &mut self, l: F, o: EventOptions,
-  ) -> Result<&mut Self, CoreError> {
-    let o = self.merge_options(o);
-    self.handles.push(self.ctx.reg_wildcard_async(WildcardKey::CatchAll, l, false, o)?);
-    Ok(self)
-  }
-  pub fn on_any_async_default<F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static>(&mut self, l: F) -> Result<&mut Self, CoreError> {
-    let o = self.defaults.clone().unwrap_or_default();
-    self.handles.push(self.ctx.reg_wildcard_async(WildcardKey::CatchAll, l, false, o)?);
-    Ok(self)
-  }
-  pub fn once_any_async<F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static>(
-    &mut self, l: F, o: EventOptions,
-  ) -> Result<&mut Self, CoreError> {
-    let o = self.merge_options(o);
-    self.handles.push(self.ctx.reg_wildcard_async(WildcardKey::CatchAll, l, true, o)?);
-    Ok(self)
-  }
-  pub fn once_any_async_default<F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static>(
-    &mut self, l: F,
-  ) -> Result<&mut Self, CoreError> {
-    let o = self.defaults.clone().unwrap_or_default();
-    self.handles.push(self.ctx.reg_wildcard_async(WildcardKey::CatchAll, l, true, o)?);
-    Ok(self)
-  }
-  pub fn on_pattern_async<F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static>(
-    &mut self, pattern: impl AsRef<str>, l: F, o: EventOptions,
-  ) -> Result<&mut Self, CoreError> {
-    let o = self.merge_options(o);
-    self.handles.push(self.ctx.reg_wildcard_async(parse_wildcard_pattern(pattern.as_ref())?, l, false, o)?);
-    Ok(self)
-  }
-  pub fn on_pattern_async_default<F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static>(
-    &mut self, pattern: impl AsRef<str>, l: F,
-  ) -> Result<&mut Self, CoreError> {
-    let o = self.defaults.clone().unwrap_or_default();
-    self.handles.push(self.ctx.reg_wildcard_async(parse_wildcard_pattern(pattern.as_ref())?, l, false, o)?);
-    Ok(self)
-  }
-  pub fn once_pattern_async<F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static>(
-    &mut self, pattern: impl AsRef<str>, l: F, o: EventOptions,
-  ) -> Result<&mut Self, CoreError> {
-    let o = self.merge_options(o);
-    self.handles.push(self.ctx.reg_wildcard_async(parse_wildcard_pattern(pattern.as_ref())?, l, true, o)?);
-    Ok(self)
-  }
-  pub fn once_pattern_async_default<F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static>(
-    &mut self, pattern: impl AsRef<str>, l: F,
-  ) -> Result<&mut Self, CoreError> {
-    let o = self.defaults.clone().unwrap_or_default();
-    self.handles.push(self.ctx.reg_wildcard_async(parse_wildcard_pattern(pattern.as_ref())?, l, true, o)?);
-    Ok(self)
-  }
+  impl_event_registrations!(sub);
 }
+
+macro_rules! impl_reg_pair {
+  (ctx, $name:ident, $def:ident, [$($gen:tt)*], ($($arg:ident: $ty:ty),*), |$ctx:ident, $o:ident| $call:expr) => {
+    pub fn $name<$($gen)*>(&self, $($arg: $ty,)* o: EventOptions) -> Result<Disposable, CoreError> {
+      let ($ctx, $o) = (self, o);
+      $call
+    }
+    pub fn $def<$($gen)*>(&self, $($arg: $ty),*) -> Result<Disposable, CoreError> {
+      let ($ctx, $o) = (self, EventOptions::default());
+      $call
+    }
+  };
+  (sub, $name:ident, $def:ident, [$($gen:tt)*], ($($arg:ident: $ty:ty),*), |$ctx:ident, $o:ident| $call:expr) => {
+    pub fn $name<$($gen)*>(&mut self, $($arg: $ty,)* o: EventOptions) -> Result<&mut Self, CoreError> {
+      let ($ctx, $o) = (self.ctx, self.merge_options(o));
+      self.handles.push($call?);
+      Ok(self)
+    }
+    pub fn $def<$($gen)*>(&mut self, $($arg: $ty),*) -> Result<&mut Self, CoreError> {
+      let ($ctx, $o) = (self.ctx, self.defaults.clone().unwrap_or_default());
+      self.handles.push($call?);
+      Ok(self)
+    }
+  };
+}
+macro_rules! impl_event_registrations {
+  ($mode:ident) => {
+    impl_reg_pair!($mode, on, on_default, [E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static], (l: F), |c, o| c.reg_sync::<E, F>(l, false, o));
+    impl_reg_pair!($mode, once, once_default, [E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static], (l: F), |c, o| c.reg_sync::<E, F>(l, true, o));
+    impl_reg_pair!($mode, on_async, on_async_default, [E: EventKey<Mode = AsyncMode>, F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static], (l: F), |c, o| c.reg_async::<E, F, Fut>(l, false, o));
+    impl_reg_pair!($mode, once_async, once_async_default, [E: EventKey<Mode = AsyncMode>, F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static], (l: F), |c, o| c.reg_async::<E, F, Fut>(l, true, o));
+    impl_reg_pair!($mode, on_cascade_async, on_cascade_async_default, [E: EventKey<Mode = AsyncCascadeMode>, F: Fn(Arc<E::Payload>, AsyncNext<E::Output>) -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + Sync + 'static], (l: F), |c, o| c.reg_cascade::<E, F>(l, o));
+    impl_reg_pair!($mode, on_mut, on_mut_default, [E: EventKey<Mode = MutSyncMode>, F: Fn(&mut E::Payload, &mut EventControl) -> Result<(), CoreError> + Send + Sync + 'static], (l: F), |c, o| c.reg_sync_mut::<E, F>(l, false, o));
+    impl_reg_pair!($mode, once_mut, once_mut_default, [E: EventKey<Mode = MutSyncMode>, F: Fn(&mut E::Payload, &mut EventControl) -> Result<(), CoreError> + Send + Sync + 'static], (l: F), |c, o| c.reg_sync_mut::<E, F>(l, true, o));
+    impl_reg_pair!($mode, on_mut_async, on_mut_async_default, [E: EventKey<Mode = MutAsyncMode>, F: Fn(E::Payload, EventControl) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(E::Payload, EventControl), CoreError>> + Send + 'static], (l: F), |c, o| c.reg_async_mut::<E, F, Fut>(l, false, o));
+    impl_reg_pair!($mode, once_mut_async, once_mut_async_default, [E: EventKey<Mode = MutAsyncMode>, F: Fn(E::Payload, EventControl) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(E::Payload, EventControl), CoreError>> + Send + 'static], (l: F), |c, o| c.reg_async_mut::<E, F, Fut>(l, true, o));
+    impl_reg_pair!($mode, on_any, on_any_default, [F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static], (l: F), |c, o| c.reg_wildcard(WildcardKey::CatchAll, l, false, o));
+    impl_reg_pair!($mode, once_any, once_any_default, [F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static], (l: F), |c, o| c.reg_wildcard(WildcardKey::CatchAll, l, true, o));
+    impl_reg_pair!($mode, on_pattern, on_pattern_default, [F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static], (pattern: impl AsRef<str>, l: F), |c, o| c.reg_wildcard(parse_wildcard_pattern(pattern.as_ref())?, l, false, o));
+    impl_reg_pair!($mode, once_pattern, once_pattern_default, [F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static], (pattern: impl AsRef<str>, l: F), |c, o| c.reg_wildcard(parse_wildcard_pattern(pattern.as_ref())?, l, true, o));
+    impl_reg_pair!($mode, on_any_async, on_any_async_default, [F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static], (l: F), |c, o| c.reg_wildcard_async(WildcardKey::CatchAll, l, false, o));
+    impl_reg_pair!($mode, once_any_async, once_any_async_default, [F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static], (l: F), |c, o| c.reg_wildcard_async(WildcardKey::CatchAll, l, true, o));
+    impl_reg_pair!($mode, on_pattern_async, on_pattern_async_default, [F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static], (pattern: impl AsRef<str>, l: F), |c, o| c.reg_wildcard_async(parse_wildcard_pattern(pattern.as_ref())?, l, false, o));
+    impl_reg_pair!($mode, once_pattern_async, once_pattern_async_default, [F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static], (pattern: impl AsRef<str>, l: F), |c, o| c.reg_wildcard_async(parse_wildcard_pattern(pattern.as_ref())?, l, true, o));
+  };
+}
+use {impl_event_registrations, impl_reg_pair};
 impl Drop for EventSubscriptions<'_> {
   fn drop(&mut self) {
     self.handles.drain(..).rev().for_each(|h| _ = h.dispose_sync());
@@ -1374,46 +1147,23 @@ impl TopicBuckets {
   }
 }
 type TopicBucket = (u64, TopicBuckets);
-type WildCache = (u64, Option<Arc<[Arc<HookEntry>]>>);
-static EMPTY_WILD_CACHE: LazyLock<Arc<WildCache>> = LazyLock::new(|| Arc::new((0, None)));
 
 struct HookSnap {
   fast: Option<AnyBox>,
   dispose_epoch: u64,
   all_unscoped: bool,
-  wild: [(AtomicU64, ArcSwap<WildCache>); 2],
   entries: Arc<[Arc<HookEntry>]>,
   scopes: Box<[ScopeTag]>,
 }
 impl HookSnap {
   #[inline]
   fn load_wild_merged(&self, name: &str, wildcards: &WildcardRegistry, sync_only: bool) -> Option<Arc<[Arc<HookEntry>]>> {
-    let cur_epoch = if wildcards.has_any_for(sync_only) { wildcards.epoch_for(sync_only) } else { 0 };
-    let (clean_ep, slot) = &self.wild[usize::from(!sync_only)];
-    if cur_epoch == 0 || clean_ep.load(Ordering::Acquire) == cur_epoch {
+    if !wildcards.has_any_for(sync_only) {
       return None;
     }
-    let cur = slot.load();
-    if cur.0 == cur_epoch {
-      return cur.1.clone();
-    }
-    let had_merged = cur.1.is_some();
-    drop(cur);
-    let merged = wildcards
-      .has_any_for(sync_only)
-      .then(|| {
-        let idx = wildcards.load_index();
-        let matched = idx.matching_entries(name);
-        (!matched.is_empty()).then(|| merge_by_priority_filtered(&self.entries, &matched, sync_only)).flatten()
-      })
-      .flatten();
-    if wildcards.epoch_for(sync_only) == cur_epoch {
-      match &merged {
-        None => (clean_ep.store(cur_epoch, Ordering::Release), had_merged.then(|| slot.store(Arc::clone(&EMPTY_WILD_CACHE)))).0,
-        Some(_) => slot.store(Arc::new((cur_epoch, merged.clone()))),
-      }
-    }
-    merged
+    let idx = wildcards.load_index();
+    let matched = idx.matching_entries(name);
+    (!matched.is_empty()).then(|| merge_by_priority_filtered(&self.entries, &matched, sync_only)).flatten()
   }
 }
 
@@ -1431,8 +1181,7 @@ fn build_hook_snap(by_prio: &TopicBuckets, bus_dispose_epoch: &AtomicU64) -> Hoo
       _ => None,
     })
     .flatten();
-  let wild = [(); 2].map(|()| (AtomicU64::new(0), ArcSwap::new(Arc::clone(&EMPTY_WILD_CACHE))));
-  HookSnap { fast, dispose_epoch, all_unscoped, wild, entries: v.into(), scopes }
+  HookSnap { fast, dispose_epoch, all_unscoped, entries: v.into(), scopes }
 }
 
 struct DirtyBuckets<K> {
@@ -1701,51 +1450,30 @@ static EMPTY_WILD_INDEX: LazyLock<Arc<WildcardIndex>> = LazyLock::new(|| Arc::ne
 #[repr(align(64))]
 struct WildcardRegistry {
   counts: [AtomicUsize; 2],
-  epochs: [AtomicU64; 2],
   locks: [Mutex<()>; 2],
   store: BucketStore<WildcardKey, WildcardIndex>,
 }
 impl Default for WildcardRegistry {
   fn default() -> Self {
-    Self { counts: Default::default(), epochs: Default::default(), locks: Default::default(), store: BucketStore::with_initial(Arc::clone(&EMPTY_WILD_INDEX)) }
+    Self { counts: Default::default(), locks: Default::default(), store: BucketStore::with_initial(Arc::clone(&EMPTY_WILD_INDEX)) }
   }
 }
 impl WildcardRegistry {
   fn has_any_for(&self, sync_only: bool) -> bool {
     self.counts[0].load(Ordering::Acquire) > 0 || (!sync_only && self.counts[1].load(Ordering::Acquire) > 0)
   }
-  fn epoch_for(&self, sync_only: bool) -> u64 {
-    self.epochs[usize::from(!sync_only)].load(Ordering::Acquire)
-  }
   #[inline]
   fn load_index(&self) -> arc_swap::Guard<Arc<WildcardIndex>> {
     self.store.load_snap_versioned(Self::apply_dirty).0
   }
-  fn bump_epochs(&self, has_sync: bool) {
-    if has_sync {
-      self.epochs[0].fetch_add(1, Ordering::Release);
-    }
-    self.epochs[1].fetch_add(1, Ordering::Release);
-  }
   fn insert(&self, wk: WildcardKey, priority: i32, entry: Arc<HookEntry>, prepend: bool, max_guard: Option<(usize, u64)>) -> Option<usize> {
-    let is_sync = (entry.handler.wild_bits() & 1) != 0;
-    let c = self.store.insert_with(wk, priority, entry, prepend, max_guard, |wk| HookSlot::Wildcard(wk.clone(), priority));
-    self.bump_epochs(is_sync);
-    c
+    self.store.insert_with(wk, priority, entry, prepend, max_guard, |wk| HookSlot::Wildcard(wk.clone(), priority))
   }
   fn remove_items(&self, items: &[(&WildcardKey, i32, &HookEntry)]) -> bool {
-    if !self.store.remove_items(items, None::<fn(&mut Arc<WildcardIndex>) -> bool>) {
-      return false;
-    }
-    self.bump_epochs(items.iter().any(|(_, _, e)| (e.handler.wild_bits() & 1) != 0));
-    true
+    self.store.remove_items(items, None::<fn(&mut Arc<WildcardIndex>) -> bool>)
   }
   fn remove_matching(&self, key: Option<&WildcardKey>, pred: impl FnMut(&HookEntry) -> bool) -> Vec<Arc<HookEntry>> {
-    let r = self.store.remove_matching(key, pred, None::<fn(&mut Arc<WildcardIndex>, &[WildcardKey]) -> bool>);
-    if !r.is_empty() {
-      self.bump_epochs(r.iter().any(|e| (e.handler.wild_bits() & 1) != 0));
-    }
-    r
+    self.store.remove_matching(key, pred, None::<fn(&mut Arc<WildcardIndex>, &[WildcardKey]) -> bool>)
   }
   fn apply_dirty(st: &mut DirtyBuckets<WildcardKey>, mut cur: Arc<WildcardIndex>) -> Arc<WildcardIndex> {
     let next = Arc::make_mut(&mut cur);
@@ -2097,41 +1825,14 @@ impl EventBus {
   }
   #[cold]
   #[inline(never)]
-  fn push_err(errors: &mut Option<Box<ErrList>>, msg: String) {
-    errors.get_or_insert_with(|| Box::new(Vec::new())).push(msg);
-  }
-  #[cold]
-  #[inline(never)]
-  #[allow(clippy::boxed_local)]
-  fn push_boxed_err(errors: &mut Option<Box<ErrList>>, msg: Box<ErrMsg>) {
-    Self::push_err(errors, *msg);
-  }
-  #[cold]
-  #[inline(never)]
-  fn push_panic_err(errors: &mut Option<Box<ErrList>>, p: Box<dyn Any + Send>, name: &str) {
-    Self::push_err(errors, CoreError::from_panic(p, name).to_string());
+  fn push_err(errors: &mut Option<Box<ErrList>>, msg: impl fmt::Display) {
+    errors.get_or_insert_with(|| Box::new(Vec::new())).push(msg.to_string());
   }
   #[cold]
   #[inline(never)]
   #[allow(clippy::boxed_local)]
   fn make_agg_err(name: &str, errs: Box<ErrList>) -> Box<AggregateError> {
     Box::new(AggregateError::new(name, *errs))
-  }
-  #[cold]
-  #[inline(never)]
-  #[allow(clippy::boxed_local)]
-  fn single_err(name: &str, err: Box<ErrMsg>) -> Result<usize, Box<AggregateError>> {
-    Err(Self::make_agg_err(name, Box::new(vec![*err])))
-  }
-  #[cold]
-  #[inline(never)]
-  fn single_panic(name: &str, e: Box<dyn Any + Send>) -> Result<usize, Box<AggregateError>> {
-    Err(Self::make_agg_err(name, Box::new(vec![CoreError::from_panic(e, name).to_string()])))
-  }
-  #[cold]
-  #[inline(never)]
-  fn push_core_err(errs: &mut Option<Box<ErrList>>, e: CoreError) {
-    Self::push_err(errs, e.to_string());
   }
   #[cold]
   #[inline(never)]
@@ -2281,7 +1982,7 @@ impl EventBus {
             continue;
           }
           if let Some(err) = call(f, state) {
-            Self::push_boxed_err(&mut errs, err);
+            Self::push_err(&mut errs, err);
           }
           if STOPPABLE && stopped(state) {
             return;
@@ -2289,7 +1990,7 @@ impl EventBus {
         }
       }));
       if let Err(p) = res {
-        Self::push_panic_err(&mut errs, p, name);
+        Self::push_err(&mut errs, CoreError::from_panic(p, name));
       }
     }
     errs.map_or(Ok(len - skipped), |e| Err(Self::make_agg_err(name, e)))
@@ -2354,8 +2055,8 @@ impl EventBus {
           {
             return Some(match std::panic::catch_unwind(AssertUnwindSafe(|| f(payload))) {
               Ok(None) => Ok(1),
-              Ok(Some(err)) => Self::single_err(E::NAME, err),
-              Err(e) => Self::single_panic(E::NAME, e),
+              Ok(Some(err)) => Err(Self::make_agg_err(E::NAME, Box::new(vec![*err]))),
+              Err(e) => Err(Self::make_agg_err(E::NAME, Box::new(vec![CoreError::from_panic(e, E::NAME).to_string()]))),
             });
           }
           return Some(Self::run_fast_many::<false, false, _, _>(E::NAME, snap, &shard.dispose_epoch, scope, fast.as_slice(), &mut (), |f, _| f(payload), |_| false));
@@ -2380,8 +2081,8 @@ impl EventBus {
   fn catch_mut_call(name: &str, errs: &mut Option<Box<ErrList>>, f: impl FnOnce() -> Option<Box<ErrMsg>>) {
     match std::panic::catch_unwind(AssertUnwindSafe(f)) {
       Ok(None) => {}
-      Ok(Some(e)) => Self::push_boxed_err(errs, e),
-      Err(e) => Self::push_panic_err(errs, e, name),
+      Ok(Some(e)) => Self::push_err(errs, e),
+      Err(e) => Self::push_err(errs, CoreError::from_panic(e, name)),
     }
   }
   #[inline(always)]
@@ -2627,7 +2328,7 @@ impl EventBus {
         {
           match f(Arc::clone(&payload), cx) {
             PollStep::Ready(Ok(())) => {}
-            PollStep::Ready(Err(e)) => Self::push_core_err(&mut errors, e),
+            PollStep::Ready(Err(e)) => Self::push_err(&mut errors, e),
             PollStep::Pending(fut) => return Err(Box::new((shard, Arc::clone(snap), i + 1, Some(payload), fut, errors))),
           }
         }
@@ -2637,7 +2338,7 @@ impl EventBus {
       {
         match fast[last](payload, cx) {
           PollStep::Ready(Ok(())) => {}
-          PollStep::Ready(Err(e)) => Self::push_core_err(&mut errors, e),
+          PollStep::Ready(Err(e)) => Self::push_err(&mut errors, e),
           PollStep::Pending(fut) => return Err(Box::new((shard, Arc::clone(snap), len, None, fut, errors))),
         }
       }
@@ -2723,63 +2424,50 @@ impl EventBus {
   }
 }
 
+macro_rules! impl_ctx_inspect {
+  (scoped_opt: $(($all:ident, $scoped:ident, ($($arg:ident: $ty:ty),*) -> $ret:ty, |$s:ident, $sc:ident| $body:expr)),+ $(,)?) => {
+    $(
+      pub fn $all(&self, $($arg: $ty),*) -> $ret { let ($s, $sc) = (self, None); $body }
+      pub fn $scoped(&self, $($arg: $ty),*) -> $ret { let ($s, $sc) = (self, Some(&self.inner.scope)); $body }
+    )+
+  };
+  (scoped_flag: $(($all:ident, $scoped:ident, ($($arg:ident: $ty:ty),*) -> $ret:ty, |$s:ident, $in_sc:ident| $body:expr)),+ $(,)?) => {
+    $(
+      pub fn $all(&self, $($arg: $ty),*) -> $ret { let ($s, $in_sc) = (self, false); $body }
+      pub fn $scoped(&self, $($arg: $ty),*) -> $ret { let ($s, $in_sc) = (self, true); $body }
+    )+
+  };
+  (of_name: $(($m:ident => $target:ident -> $ret:ty)),+ $(,)?) => {
+    $(pub fn $m<E: EventKey>(&self) -> $ret { self.$target(E::NAME) })+
+  };
+}
 impl Context {
-  pub fn has_hooks(&self, name: &str) -> bool {
-    self.inner.root.events.has_any_for_hashed(hash_str_const(name), name, None, false)
-  }
-  pub fn has_hooks_in_scope(&self, name: &str) -> bool {
-    self.inner.root.events.has_any_for_hashed(hash_str_const(name), name, Some(&self.inner.scope), false)
-  }
-  pub fn listener_count(&self, name: &str) -> usize {
-    self.inner.root.events.count_hashed(hash_str_const(name), name, None)
-  }
-  pub fn listener_count_in_scope(&self, name: &str) -> usize {
-    self.inner.root.events.count_hashed(hash_str_const(name), name, Some(&self.inner.scope))
-  }
-  pub fn event_names(&self) -> Vec<String> {
-    self.inner.root.events.event_names(None)
-  }
-  pub fn event_names_in_scope(&self) -> Vec<String> {
-    self.inner.root.events.event_names(Some(&self.inner.scope))
-  }
-  pub fn listeners(&self, name: &str) -> Vec<ListenerInfo> {
-    self.inner.root.events.listeners(name, &self.inner.scope, false)
-  }
-  pub fn listeners_in_scope(&self, name: &str) -> Vec<ListenerInfo> {
-    self.inner.root.events.listeners(name, &self.inner.scope, true)
-  }
-  pub fn all_listeners(&self) -> Vec<ListenerInfo> {
-    self.inner.root.events.all_live_listeners(None, &self.inner.scope, false, true)
-  }
-  pub fn all_listeners_in_scope(&self) -> Vec<ListenerInfo> {
-    self.inner.root.events.all_live_listeners(None, &self.inner.scope, true, true)
-  }
-  pub fn remove_all_listeners(&self, name: Option<&str>) -> usize {
-    self.inner.root.events.remove_all_listeners(name, &self.inner.scope, false)
-  }
-  pub fn remove_all_listeners_in_scope(&self, name: Option<&str>) -> usize {
-    self.inner.root.events.remove_all_listeners(name, &self.inner.scope, true)
-  }
-  pub fn has_hooks_of<E: EventKey>(&self) -> bool {
-    self.has_hooks(E::NAME)
-  }
-  pub fn has_hooks_in_scope_of<E: EventKey>(&self) -> bool {
-    self.has_hooks_in_scope(E::NAME)
-  }
-  pub fn listener_count_of<E: EventKey>(&self) -> usize {
-    self.listener_count(E::NAME)
-  }
-  pub fn listener_count_in_scope_of<E: EventKey>(&self) -> usize {
-    self.listener_count_in_scope(E::NAME)
-  }
+  impl_ctx_inspect!(scoped_opt:
+    (has_hooks, has_hooks_in_scope, (name: &str) -> bool, |s, sc| s.inner.root.events.has_any_for_hashed(hash_str_const(name), name, sc, false)),
+    (listener_count, listener_count_in_scope, (name: &str) -> usize, |s, sc| s.inner.root.events.count_hashed(hash_str_const(name), name, sc)),
+    (event_names, event_names_in_scope, () -> Vec<String>, |s, sc| s.inner.root.events.event_names(sc)),
+  );
+  impl_ctx_inspect!(scoped_flag:
+    (listeners, listeners_in_scope, (name: &str) -> Vec<ListenerInfo>, |s, in_sc| s.inner.root.events.listeners(name, &s.inner.scope, in_sc)),
+    (all_listeners, all_listeners_in_scope, () -> Vec<ListenerInfo>, |s, in_sc| s.inner.root.events.all_live_listeners(None, &s.inner.scope, in_sc, true)),
+    (remove_all_listeners, remove_all_listeners_in_scope, (name: Option<&str>) -> usize, |s, in_sc| s.inner.root.events.remove_all_listeners(name, &s.inner.scope, in_sc)),
+  );
+  impl_ctx_inspect!(of_name:
+    (has_hooks_of => has_hooks -> bool),
+    (has_hooks_in_scope_of => has_hooks_in_scope -> bool),
+    (listener_count_of => listener_count -> usize),
+    (listener_count_in_scope_of => listener_count_in_scope -> usize),
+    (listeners_of => listeners -> Vec<ListenerInfo>),
+    (listeners_in_scope_of => listeners_in_scope -> Vec<ListenerInfo>),
+  );
   pub fn listener_priority_of<E: EventKey>(&self, handle: &Disposable) -> Option<i32> {
     self.listener_priority(E::NAME, handle)
   }
-  pub fn listeners_of<E: EventKey>(&self) -> Vec<ListenerInfo> {
-    self.listeners(E::NAME)
+  pub fn remove_all_listeners_of<E: EventKey>(&self) -> usize {
+    self.remove_all_listeners(Some(E::NAME))
   }
-  pub fn listeners_in_scope_of<E: EventKey>(&self) -> Vec<ListenerInfo> {
-    self.listeners_in_scope(E::NAME)
+  pub fn remove_all_listeners_in_scope_of<E: EventKey>(&self) -> usize {
+    self.remove_all_listeners_in_scope(Some(E::NAME))
   }
   pub fn emit_traced<E: EventKey<Mode = SyncMode>>(&self, payload: &E::Payload) -> DispatchReport {
     self.emit_traced_kind::<E>(EventListenerKind::Sync, |h, _| EventBus::dispatch_sync::<E>(h, payload))
@@ -2824,12 +2512,6 @@ impl Context {
     E::Output: Default,
   {
     self.wait_for_async::<E>(EventOptions::default(), None)
-  }
-  pub fn remove_all_listeners_of<E: EventKey>(&self) -> usize {
-    self.remove_all_listeners(Some(E::NAME))
-  }
-  pub fn remove_all_listeners_in_scope_of<E: EventKey>(&self) -> usize {
-    self.remove_all_listeners_in_scope(Some(E::NAME))
   }
   pub fn on_error<F: Fn(&FiberErrorReport) -> Result<(), CoreError> + Send + Sync + 'static>(&self, l: F) -> Result<Disposable, CoreError> {
     self.on_default::<ErrorEvent, F>(l)
@@ -3321,162 +3003,17 @@ impl Context {
     }
     Ok(disp)
   }
-  pub fn on<E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static>(&self, l: F, o: EventOptions) -> Result<Disposable, CoreError> {
-    self.reg_sync::<E, F>(l, false, o)
-  }
-  pub fn on_default<E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static>(&self, l: F) -> Result<Disposable, CoreError> {
-    self.reg_sync::<E, F>(l, false, EventOptions::default())
-  }
-  pub fn once<E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static>(&self, l: F, o: EventOptions) -> Result<Disposable, CoreError> {
-    self.reg_sync::<E, F>(l, true, o)
-  }
-  pub fn once_default<E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static>(&self, l: F) -> Result<Disposable, CoreError> {
-    self.reg_sync::<E, F>(l, true, EventOptions::default())
-  }
-  pub fn on_async<E: EventKey<Mode = AsyncMode>, F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static>(
-    &self, l: F, o: EventOptions,
-  ) -> Result<Disposable, CoreError> {
-    self.reg_async::<E, F, Fut>(l, false, o)
-  }
-  pub fn on_async_default<E: EventKey<Mode = AsyncMode>, F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static>(
-    &self, l: F,
-  ) -> Result<Disposable, CoreError> {
-    self.reg_async::<E, F, Fut>(l, false, EventOptions::default())
-  }
-  pub fn once_async<E: EventKey<Mode = AsyncMode>, F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static>(
-    &self, l: F, o: EventOptions,
-  ) -> Result<Disposable, CoreError> {
-    self.reg_async::<E, F, Fut>(l, true, o)
-  }
-  pub fn once_async_default<E: EventKey<Mode = AsyncMode>, F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static>(
-    &self, l: F,
-  ) -> Result<Disposable, CoreError> {
-    self.reg_async::<E, F, Fut>(l, true, EventOptions::default())
-  }
-  pub fn on_cascade_async<E: EventKey<Mode = AsyncCascadeMode>, F: Fn(Arc<E::Payload>, AsyncNext<E::Output>) -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + Sync + 'static>(
-    &self, l: F, o: EventOptions,
-  ) -> Result<Disposable, CoreError> {
-    self.reg_cascade::<E, F>(l, o)
-  }
-  pub fn on_cascade_async_default<E: EventKey<Mode = AsyncCascadeMode>, F: Fn(Arc<E::Payload>, AsyncNext<E::Output>) -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + Sync + 'static>(
-    &self, l: F,
-  ) -> Result<Disposable, CoreError> {
-    self.reg_cascade::<E, F>(l, EventOptions::default())
-  }
-  pub fn on_mut<E: EventKey<Mode = MutSyncMode>, F: Fn(&mut E::Payload, &mut EventControl) -> Result<(), CoreError> + Send + Sync + 'static>(
-    &self, l: F, o: EventOptions,
-  ) -> Result<Disposable, CoreError> {
-    self.reg_sync_mut::<E, F>(l, false, o)
-  }
-  pub fn on_mut_default<E: EventKey<Mode = MutSyncMode>, F: Fn(&mut E::Payload, &mut EventControl) -> Result<(), CoreError> + Send + Sync + 'static>(&self, l: F) -> Result<Disposable, CoreError> {
-    self.reg_sync_mut::<E, F>(l, false, EventOptions::default())
-  }
-  pub fn once_mut<E: EventKey<Mode = MutSyncMode>, F: Fn(&mut E::Payload, &mut EventControl) -> Result<(), CoreError> + Send + Sync + 'static>(
-    &self, l: F, o: EventOptions,
-  ) -> Result<Disposable, CoreError> {
-    self.reg_sync_mut::<E, F>(l, true, o)
-  }
-  pub fn once_mut_default<E: EventKey<Mode = MutSyncMode>, F: Fn(&mut E::Payload, &mut EventControl) -> Result<(), CoreError> + Send + Sync + 'static>(&self, l: F) -> Result<Disposable, CoreError> {
-    self.reg_sync_mut::<E, F>(l, true, EventOptions::default())
-  }
-  pub fn on_mut_async<
-    E: EventKey<Mode = MutAsyncMode>,
-    F: Fn(E::Payload, EventControl) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<(E::Payload, EventControl), CoreError>> + Send + 'static,
-  >(
-    &self, l: F, o: EventOptions,
-  ) -> Result<Disposable, CoreError> {
-    self.reg_async_mut::<E, F, Fut>(l, false, o)
-  }
-  pub fn on_mut_async_default<
-    E: EventKey<Mode = MutAsyncMode>,
-    F: Fn(E::Payload, EventControl) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<(E::Payload, EventControl), CoreError>> + Send + 'static,
-  >(
-    &self, l: F,
-  ) -> Result<Disposable, CoreError> {
-    self.reg_async_mut::<E, F, Fut>(l, false, EventOptions::default())
-  }
-  pub fn once_mut_async<
-    E: EventKey<Mode = MutAsyncMode>,
-    F: Fn(E::Payload, EventControl) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<(E::Payload, EventControl), CoreError>> + Send + 'static,
-  >(
-    &self, l: F, o: EventOptions,
-  ) -> Result<Disposable, CoreError> {
-    self.reg_async_mut::<E, F, Fut>(l, true, o)
-  }
-  pub fn once_mut_async_default<
-    E: EventKey<Mode = MutAsyncMode>,
-    F: Fn(E::Payload, EventControl) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<(E::Payload, EventControl), CoreError>> + Send + 'static,
-  >(
-    &self, l: F,
-  ) -> Result<Disposable, CoreError> {
-    self.reg_async_mut::<E, F, Fut>(l, true, EventOptions::default())
-  }
-  pub fn on_any<F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static>(&self, l: F, o: EventOptions) -> Result<Disposable, CoreError> {
-    self.reg_wildcard(WildcardKey::CatchAll, l, false, o)
-  }
-  pub fn on_any_default<F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static>(&self, l: F) -> Result<Disposable, CoreError> {
-    self.reg_wildcard(WildcardKey::CatchAll, l, false, EventOptions::default())
-  }
-  pub fn once_any<F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static>(&self, l: F, o: EventOptions) -> Result<Disposable, CoreError> {
-    self.reg_wildcard(WildcardKey::CatchAll, l, true, o)
-  }
-  pub fn once_any_default<F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static>(&self, l: F) -> Result<Disposable, CoreError> {
-    self.reg_wildcard(WildcardKey::CatchAll, l, true, EventOptions::default())
-  }
-  pub fn on_pattern<F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static>(&self, pattern: impl AsRef<str>, l: F, o: EventOptions) -> Result<Disposable, CoreError> {
-    self.reg_wildcard(parse_wildcard_pattern(pattern.as_ref())?, l, false, o)
-  }
-  pub fn on_pattern_default<F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static>(&self, pattern: impl AsRef<str>, l: F) -> Result<Disposable, CoreError> {
-    self.reg_wildcard(parse_wildcard_pattern(pattern.as_ref())?, l, false, EventOptions::default())
-  }
-  pub fn once_pattern<F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static>(&self, pattern: impl AsRef<str>, l: F, o: EventOptions) -> Result<Disposable, CoreError> {
-    self.reg_wildcard(parse_wildcard_pattern(pattern.as_ref())?, l, true, o)
-  }
-  pub fn once_pattern_default<F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static>(&self, pattern: impl AsRef<str>, l: F) -> Result<Disposable, CoreError> {
-    self.reg_wildcard(parse_wildcard_pattern(pattern.as_ref())?, l, true, EventOptions::default())
-  }
-  pub fn on_any_async<F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static>(
-    &self, l: F, o: EventOptions,
-  ) -> Result<Disposable, CoreError> {
-    self.reg_wildcard_async(WildcardKey::CatchAll, l, false, o)
-  }
-  pub fn on_any_async_default<F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static>(&self, l: F) -> Result<Disposable, CoreError> {
-    self.reg_wildcard_async(WildcardKey::CatchAll, l, false, EventOptions::default())
-  }
-  pub fn once_any_async<F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static>(
-    &self, l: F, o: EventOptions,
-  ) -> Result<Disposable, CoreError> {
-    self.reg_wildcard_async(WildcardKey::CatchAll, l, true, o)
-  }
-  pub fn once_any_async_default<F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static>(&self, l: F) -> Result<Disposable, CoreError> {
-    self.reg_wildcard_async(WildcardKey::CatchAll, l, true, EventOptions::default())
-  }
-  pub fn on_pattern_async<F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static>(
-    &self, pattern: impl AsRef<str>, l: F, o: EventOptions,
-  ) -> Result<Disposable, CoreError> {
-    self.reg_wildcard_async(parse_wildcard_pattern(pattern.as_ref())?, l, false, o)
-  }
-  pub fn on_pattern_async_default<F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static>(
-    &self, pattern: impl AsRef<str>, l: F,
-  ) -> Result<Disposable, CoreError> {
-    self.reg_wildcard_async(parse_wildcard_pattern(pattern.as_ref())?, l, false, EventOptions::default())
-  }
-  pub fn once_pattern_async<F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static>(
-    &self, pattern: impl AsRef<str>, l: F, o: EventOptions,
-  ) -> Result<Disposable, CoreError> {
-    self.reg_wildcard_async(parse_wildcard_pattern(pattern.as_ref())?, l, true, o)
-  }
-  pub fn once_pattern_async_default<F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static>(
-    &self, pattern: impl AsRef<str>, l: F,
-  ) -> Result<Disposable, CoreError> {
-    self.reg_wildcard_async(parse_wildcard_pattern(pattern.as_ref())?, l, true, EventOptions::default())
-  }
+  impl_event_registrations!(ctx);
 }
 
+macro_rules! fwd_emitter {
+  (sync: $($m:ident $(<$g:ident: $b:path>)? ($($arg:ident: $ty:ty),*) -> $ret:ty;)+) => {
+    $(#[inline] pub fn $m $(<$g: $b>)? (&self, $($arg: $ty),*) -> $ret { self.ctx.$m $(::<$g>)? ($($arg),*) })+
+  };
+  (async: $($m:ident $(<$g:ident: $b:path>)? ($($arg:ident: $ty:ty),*) -> $ret:ty;)+) => {
+    $(pub async fn $m $(<$g: $b>)? (&self, $($arg: $ty),*) -> $ret { self.ctx.$m $(::<$g>)? ($($arg),*).await })+
+  };
+}
 #[derive(Clone)]
 pub struct EventEmitter {
   ctx: Context,
@@ -3494,131 +3031,40 @@ impl EventEmitter {
   pub fn emit_mut_async<E: EventKey<Mode = MutAsyncMode>>(&self, payload: E::Payload) -> impl Future<Output = Result<(E::Payload, bool), CoreError>> + Send + '_ {
     self.ctx.emit_mut_async::<E>(payload)
   }
-  pub fn listener_priority_of<E: EventKey>(&self, handle: &Disposable) -> Option<i32> {
-    self.listener_priority(E::NAME, handle)
-  }
-  pub fn listeners_of<E: EventKey>(&self) -> Vec<ListenerInfo> {
-    self.listeners(E::NAME)
-  }
-  pub fn listeners_in_scope_of<E: EventKey>(&self) -> Vec<ListenerInfo> {
-    self.listeners_in_scope(E::NAME)
-  }
-  #[inline]
-  pub fn has_any_hooks(&self) -> bool {
-    self.ctx.has_any_hooks()
-  }
-  #[inline]
-  pub fn event_names(&self) -> Vec<String> {
-    self.ctx.event_names()
-  }
-  #[inline]
-  pub fn event_names_in_scope(&self) -> Vec<String> {
-    self.ctx.event_names_in_scope()
-  }
-  #[inline]
-  pub fn all_listeners(&self) -> Vec<ListenerInfo> {
-    self.ctx.all_listeners()
-  }
-  #[inline]
-  pub fn all_listeners_in_scope(&self) -> Vec<ListenerInfo> {
-    self.ctx.all_listeners_in_scope()
-  }
-  #[inline]
-  pub fn is_event_tracing_enabled(&self) -> bool {
-    self.ctx.is_event_tracing_enabled()
-  }
-  #[inline]
-  pub fn trace_events(&self) -> EventTraceSession {
-    self.ctx.trace_events()
-  }
-  #[inline]
-  pub fn event_trace_limit(&self) -> usize {
-    self.ctx.event_trace_limit()
-  }
-  #[inline]
-  pub fn event_trace_report(&self) -> EventTraceReport {
-    self.ctx.event_trace_report()
-  }
-  #[inline]
-  pub fn has_event_listener_observer(&self) -> bool {
-    self.ctx.has_event_listener_observer()
-  }
-  #[inline]
-  pub fn max_listeners(&self) -> usize {
-    self.ctx.max_listeners()
-  }
-  #[inline]
-  pub fn has_hooks(&self, name: &str) -> bool {
-    self.ctx.has_hooks(name)
-  }
-  #[inline]
-  pub fn has_hooks_in_scope(&self, name: &str) -> bool {
-    self.ctx.has_hooks_in_scope(name)
-  }
-  #[inline]
-  pub fn listener_count(&self, name: &str) -> usize {
-    self.ctx.listener_count(name)
-  }
-  #[inline]
-  pub fn listener_count_in_scope(&self, name: &str) -> usize {
-    self.ctx.listener_count_in_scope(name)
-  }
-  #[inline]
-  pub fn listeners(&self, name: &str) -> Vec<ListenerInfo> {
-    self.ctx.listeners(name)
-  }
-  #[inline]
-  pub fn listeners_in_scope(&self, name: &str) -> Vec<ListenerInfo> {
-    self.ctx.listeners_in_scope(name)
-  }
-  #[inline]
-  pub fn has_hooks_of<E: EventKey>(&self) -> bool {
-    self.ctx.has_hooks_of::<E>()
-  }
-  #[inline]
-  pub fn has_hooks_in_scope_of<E: EventKey>(&self) -> bool {
-    self.ctx.has_hooks_in_scope_of::<E>()
-  }
-  #[inline]
-  pub fn listener_count_of<E: EventKey>(&self) -> usize {
-    self.ctx.listener_count_of::<E>()
-  }
-  #[inline]
-  pub fn listener_count_in_scope_of<E: EventKey>(&self) -> usize {
-    self.ctx.listener_count_in_scope_of::<E>()
-  }
-  #[inline]
-  pub fn listener_priority(&self, name: &str, handle: &Disposable) -> Option<i32> {
-    self.ctx.listener_priority(name, handle)
-  }
-  #[inline]
-  pub fn report_error(&self, err: CoreError) {
-    self.ctx.report_error(err);
-  }
-  #[inline]
-  pub fn emit<E: EventKey<Mode = SyncMode>>(&self, payload: &E::Payload) -> Result<(), AggregateError> {
-    self.ctx.emit::<E>(payload)
-  }
-  #[inline]
-  pub fn emit_with<E: EventKey<Mode = SyncMode>>(&self, make_payload: impl FnOnce() -> E::Payload) -> Result<(), AggregateError> {
-    self.ctx.emit_with::<E>(make_payload)
-  }
-  #[inline]
-  pub fn emit_mut<E: EventKey<Mode = MutSyncMode>>(&self, payload: &mut E::Payload) -> Result<bool, AggregateError> {
-    self.ctx.emit_mut::<E>(payload)
-  }
-  #[inline]
-  pub fn emit_mut_with<E: EventKey<Mode = MutSyncMode>>(&self, make_payload: impl FnOnce() -> E::Payload) -> Result<Option<(E::Payload, bool)>, AggregateError> {
-    self.ctx.emit_mut_with::<E>(make_payload)
-  }
-  #[inline]
-  pub fn emit_traced<E: EventKey<Mode = SyncMode>>(&self, payload: &E::Payload) -> DispatchReport {
-    self.ctx.emit_traced::<E>(payload)
-  }
-  #[inline]
-  pub fn emit_mut_traced<E: EventKey<Mode = MutSyncMode>>(&self, payload: &mut E::Payload) -> DispatchReport {
-    self.ctx.emit_mut_traced::<E>(payload)
-  }
+  fwd_emitter!(sync:
+    has_any_hooks() -> bool;
+    event_names() -> Vec<String>;
+    event_names_in_scope() -> Vec<String>;
+    all_listeners() -> Vec<ListenerInfo>;
+    all_listeners_in_scope() -> Vec<ListenerInfo>;
+    is_event_tracing_enabled() -> bool;
+    trace_events() -> EventTraceSession;
+    event_trace_limit() -> usize;
+    event_trace_report() -> EventTraceReport;
+    has_event_listener_observer() -> bool;
+    max_listeners() -> usize;
+    has_hooks(name: &str) -> bool;
+    has_hooks_in_scope(name: &str) -> bool;
+    listener_count(name: &str) -> usize;
+    listener_count_in_scope(name: &str) -> usize;
+    listeners(name: &str) -> Vec<ListenerInfo>;
+    listeners_in_scope(name: &str) -> Vec<ListenerInfo>;
+    has_hooks_of<E: EventKey>() -> bool;
+    has_hooks_in_scope_of<E: EventKey>() -> bool;
+    listener_count_of<E: EventKey>() -> usize;
+    listener_count_in_scope_of<E: EventKey>() -> usize;
+    listeners_of<E: EventKey>() -> Vec<ListenerInfo>;
+    listeners_in_scope_of<E: EventKey>() -> Vec<ListenerInfo>;
+    listener_priority(name: &str, handle: &Disposable) -> Option<i32>;
+    listener_priority_of<E: EventKey>(handle: &Disposable) -> Option<i32>;
+    report_error(err: CoreError) -> ();
+    emit<E: EventKey<Mode = SyncMode>>(payload: &E::Payload) -> Result<(), AggregateError>;
+    emit_with<E: EventKey<Mode = SyncMode>>(make_payload: impl FnOnce() -> E::Payload) -> Result<(), AggregateError>;
+    emit_mut<E: EventKey<Mode = MutSyncMode>>(payload: &mut E::Payload) -> Result<bool, AggregateError>;
+    emit_mut_with<E: EventKey<Mode = MutSyncMode>>(make_payload: impl FnOnce() -> E::Payload) -> Result<Option<(E::Payload, bool)>, AggregateError>;
+    emit_traced<E: EventKey<Mode = SyncMode>>(payload: &E::Payload) -> DispatchReport;
+    emit_mut_traced<E: EventKey<Mode = MutSyncMode>>(payload: &mut E::Payload) -> DispatchReport;
+  );
   #[inline]
   pub fn bail<E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static>(&self, payload: &E::Payload) -> Result<Option<R>, CoreError> {
     self.ctx.bail::<E, R>(payload)
@@ -3627,27 +3073,15 @@ impl EventEmitter {
   pub fn bail_traced<E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static>(&self, payload: &E::Payload) -> (Result<Option<R>, CoreError>, DispatchReport) {
     self.ctx.bail_traced::<E, R>(payload)
   }
-  pub async fn emit_mut_async_with<E: EventKey<Mode = MutAsyncMode>>(&self, make_payload: impl FnOnce() -> E::Payload) -> Result<Option<(E::Payload, bool)>, CoreError> {
-    self.ctx.emit_mut_async_with::<E>(make_payload).await
-  }
-  pub async fn emit_async_with<E: EventKey<Mode = AsyncMode>>(&self, make_payload: impl FnOnce() -> E::Payload) -> Result<(), AggregateError> {
-    self.ctx.emit_async_with::<E>(make_payload).await
-  }
-  pub async fn emit_async_parallel<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>, concurrency: usize) -> Result<(), AggregateError> {
-    self.ctx.emit_async_parallel::<E>(payload, concurrency).await
-  }
-  pub async fn emit_async_parallel_with<E: EventKey<Mode = AsyncMode>>(&self, make_payload: impl FnOnce() -> E::Payload, concurrency: usize) -> Result<(), AggregateError> {
-    self.ctx.emit_async_parallel_with::<E>(make_payload, concurrency).await
-  }
-  pub async fn emit_async_traced<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>) -> DispatchReport {
-    self.ctx.emit_async_traced::<E>(payload).await
-  }
-  pub async fn emit_async_parallel_traced<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>, concurrency: usize) -> DispatchReport {
-    self.ctx.emit_async_parallel_traced::<E>(payload, concurrency).await
-  }
-  pub async fn emit_mut_async_traced<E: EventKey<Mode = MutAsyncMode>>(&self, payload: E::Payload) -> (Option<E::Payload>, DispatchReport) {
-    self.ctx.emit_mut_async_traced::<E>(payload).await
-  }
+  fwd_emitter!(async:
+    emit_mut_async_with<E: EventKey<Mode = MutAsyncMode>>(make_payload: impl FnOnce() -> E::Payload) -> Result<Option<(E::Payload, bool)>, CoreError>;
+    emit_async_with<E: EventKey<Mode = AsyncMode>>(make_payload: impl FnOnce() -> E::Payload) -> Result<(), AggregateError>;
+    emit_async_parallel<E: EventKey<Mode = AsyncMode>>(payload: Arc<E::Payload>, concurrency: usize) -> Result<(), AggregateError>;
+    emit_async_parallel_with<E: EventKey<Mode = AsyncMode>>(make_payload: impl FnOnce() -> E::Payload, concurrency: usize) -> Result<(), AggregateError>;
+    emit_async_traced<E: EventKey<Mode = AsyncMode>>(payload: Arc<E::Payload>) -> DispatchReport;
+    emit_async_parallel_traced<E: EventKey<Mode = AsyncMode>>(payload: Arc<E::Payload>, concurrency: usize) -> DispatchReport;
+    emit_mut_async_traced<E: EventKey<Mode = MutAsyncMode>>(payload: E::Payload) -> (Option<E::Payload>, DispatchReport);
+  );
   pub async fn bail_async<E: EventKey<Mode = AsyncMode, Output = Option<R>>, R: Send + Sync + 'static>(&self, payload: Arc<E::Payload>) -> Result<Option<R>, CoreError> {
     self.ctx.bail_async::<E, R>(payload).await
   }

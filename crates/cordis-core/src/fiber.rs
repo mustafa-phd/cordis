@@ -2,7 +2,7 @@ use crate::{
   component::{ComponentExecutor, ComponentRuntime},
   context::{Context, RootState},
   events::{AsyncNext, EventBus, HookEntry, run_cascade},
-  reflect::{FiberAdmCache, Inject, RealmId, empty_inject},
+  reflect::{Inject, RealmId, empty_inject},
   service::{BindingChain, BindingChainIds, ServiceBinding, ServiceRegistryInner},
   utils::{
     AbortInner, AbortSignal, AnyArc, CoreError, Deadline, DropGuard, EffectLabel, FastSet, IdPath, RealmMap, catch_async_call, catch_async_res, catch_sync,
@@ -11,7 +11,6 @@ use crate::{
     run_before, start_deadline, unit_arc,
   },
 };
-use arc_swap::ArcSwapOption;
 use futures_util::{
   FutureExt,
   future::{BoxFuture, ready},
@@ -517,7 +516,6 @@ pub(super) struct FiberInner {
   tasks_notify: Notify,
   settle_notify: Notify,
   pub(super) data: RwLock<FiberData>,
-  pub(super) adm_cache: ArcSwapOption<FiberAdmCache>,
 }
 
 #[derive(Clone)]
@@ -534,8 +532,8 @@ impl Fiber {
     let ancestor_ids = parent.as_ref().map_or_else(|| IdPath::single(id), |p| p.fiber().inner.ancestor_ids.push(id));
     let (state_bits, generation, active_tasks, settle_waiters) =
       (AtomicU8::new(data.state.encode(data.disposed, data.is_busy())), AtomicU64::new(data.generation), AtomicUsize::new(0), AtomicUsize::new(0));
-    let (tasks_notify, settle_notify, data, adm_cache) = (Notify::new(), Notify::new(), RwLock::new(data), ArcSwapOption::empty());
-    Self { inner: Arc::new(FiberInner { id, is_root, root, parent, ancestor_ids, options, state_bits, generation, active_tasks, settle_waiters, tasks_notify, settle_notify, data, adm_cache }) }
+    let (tasks_notify, settle_notify, data) = (Notify::new(), Notify::new(), RwLock::new(data));
+    Self { inner: Arc::new(FiberInner { id, is_root, root, parent, ancestor_ids, options, state_bits, generation, active_tasks, settle_waiters, tasks_notify, settle_notify, data }) }
   }
   pub(super) fn new_root(root: Arc<RootState>) -> Self {
     Self::build(0, true, root, None, FiberOptions::default(), FiberData { state: FiberState::Active, generation: 1, config: Some(unit_arc()), ..Default::default() })
