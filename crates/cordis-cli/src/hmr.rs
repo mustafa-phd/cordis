@@ -887,11 +887,15 @@ impl WasmHmr {
         .into_iter()
         .map(|(ckey, cache, service, root_dir, _, prev_known)| {
           let scan_roots = Self::template_scan_roots(root_dir.as_ref(), &roots);
-          let (max_art, max_source_bytes, mut disk_files, mut disk_set, mut known_ok) =
-            (cordis_core::lock::read(&cache).max_artifacts(), Self::template_max_source_bytes(service.as_ref()), Vec::new(), HashSet::new(), HashSet::new());
+          let (max_art, max_source_bytes, mut root_failed, mut disk_files, mut disk_set, mut known_ok) =
+            (cordis_core::lock::read(&cache).max_artifacts(), Self::template_max_source_bytes(service.as_ref()), false, Vec::new(), HashSet::new(), HashSet::new());
           for root in &scan_roots {
             let (loaded, read_errs) = crate::runtime::read_templates_under_dir(root, max_art, max_source_bytes);
             for (rel, full_path, err) in read_errs {
+              let is_root = rel.as_os_str().is_empty();
+              if is_root {
+                root_failed = true;
+              }
               if err.kind() != std::io::ErrorKind::NotFound {
                 all_errors.push(ReloadError {
                   phase: ReloadErrorPhase::Compile,
@@ -900,27 +904,41 @@ impl WasmHmr {
                   message: format!("failed to read template: {err}"),
                   fiber_ids: Vec::new(),
                 });
+                if !is_root {
+                  if prev_known.contains(&rel) {
+                    known_ok.insert(rel.clone());
+                  }
+                  disk_set.insert(rel);
+                }
               }
             }
             for (rel, full_path, src) in loaded {
               disk_set.insert(rel.clone()).then(|| disk_files.push((rel, full_path, src)));
             }
           }
-          {
+          if !root_failed {
             let mut w = cordis_core::lock::write(&cache);
             prev_known.iter().filter(|old| !disk_set.contains(*old)).for_each(|old| _ = w.remove_path(old));
           }
           for (rel, full_path, src) in disk_files {
             match Self::reload_template_entry(&cache, service.as_ref(), &rel, &src) {
               Ok(()) => _ = known_ok.insert(rel),
-              Err(err) => all_errors.push(ReloadError {
-                phase: ReloadErrorPhase::Compile,
-                plugin_name: rel.to_string_lossy().into_owned(),
-                path: full_path.to_string_lossy().into_owned(),
-                message: err.to_string(),
-                fiber_ids: Vec::new(),
-              }),
+              Err(err) => {
+                if prev_known.contains(&rel) {
+                  known_ok.insert(rel.clone());
+                }
+                all_errors.push(ReloadError {
+                  phase: ReloadErrorPhase::Compile,
+                  plugin_name: rel.to_string_lossy().into_owned(),
+                  path: full_path.to_string_lossy().into_owned(),
+                  message: err.to_string(),
+                  fiber_ids: Vec::new(),
+                });
+              }
             }
+          }
+          if root_failed {
+            known_ok.extend(prev_known);
           }
           (ckey, known_ok)
         })
