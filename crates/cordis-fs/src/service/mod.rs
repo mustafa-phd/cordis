@@ -717,7 +717,7 @@ impl Fs {
     }
     let (url, redact) = (&url, |e| self.redact_err(e, &url, FsPermissionSet::WRITE, "write"));
     let conf = |target: &Url| conf_root(self.policy.as_deref(), target, url, FsPermissionSet::WRITE, "write");
-    if !staged && caps.local_confinement && self.policy.is_some() {
+    if !staged && caps.local_confinement && self.policy.is_some() && (if_match.is_none() || native) {
       let root = if opts.atomic {
         ensure(!(is_hierarchical(url) && url.path().ends_with('/')), || fserr(FsErrorCode::IsADirectory, url, "expected file"))?;
         let probe = if url.path().ends_with("/.cordis-000000000000.tmp") { ".cordis-000000000001.tmp" } else { ".cordis-000000000000.tmp" };

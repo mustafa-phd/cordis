@@ -439,6 +439,11 @@ impl ConfinedDir {
   pub(super) fn is_still_valid(&self) -> bool {
     dir_is_live(&self.dir, &self.entry_root, &self.canon_root, self.has_distinct_canon, self.dev_ino)
   }
+  pub(super) fn is_subdir_still_valid(&self, dir: &CapDir, rel_parent: &Path, dev_ino: (u64, u64)) -> bool {
+    let canon = self.canon_root.join(rel_parent);
+    let entry = self.has_distinct_canon.then(|| self.entry_root.join(rel_parent));
+    dir_is_live(dir, entry.as_deref().unwrap_or(&canon), &canon, self.has_distinct_canon, dev_ino)
+  }
   pub(super) fn resolve_rel(&self, rel: &Path, trailing: bool, url: &Url, deep_missing: bool) -> FsResult<(PathBuf, bool, Option<CapMetadata>)> {
     let (p, t, m, _) = resolve_rel_in_dir(&self.dir, &self.root, &self.canon_root, rel, trailing, url, deep_missing)?;
     Ok((p, t, m))

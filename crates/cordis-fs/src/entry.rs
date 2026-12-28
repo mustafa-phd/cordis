@@ -1,5 +1,6 @@
 pub use cordis_integrity::{DirEntry, EntryType, Stats};
 use serde::{Deserialize, Serialize};
+use std::{cmp::Ordering, fmt, sync::Arc};
 use url::Url;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileTimes {
@@ -134,7 +135,24 @@ impl ReaddirEntry {
     self.entry_type
   }
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalkFilterEntry<'a> {
+  pub name: &'a str,
+  pub relative_path: &'a str,
+  pub entry_type: EntryType,
+  pub depth: usize,
+}
+pub type WalkFilter = Arc<dyn Fn(&WalkFilterEntry<'_>) -> bool + Send + Sync>;
+pub type WalkComparator = Arc<dyn Fn(&DirEntry, &DirEntry) -> Ordering + Send + Sync>;
+
+struct FnDebug;
+impl fmt::Debug for FnDebug {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("<fn>")
+  }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WalkOptions {
   pub min_depth: usize,
@@ -147,12 +165,90 @@ pub struct WalkOptions {
   pub sort: bool,
   pub same_file_system: bool,
   pub stat: bool,
+  #[serde(skip)]
+  pub filter_entry: Option<WalkFilter>,
+  #[serde(skip)]
+  pub sort_by: Option<WalkComparator>,
 }
 impl Default for WalkOptions {
   fn default() -> Self {
-    Self { min_depth: 0, max_depth: None, follow_symlinks: false, include_dirs: true, contents_first: false, max_entries: None, exclude: Vec::new(), sort: true, same_file_system: false, stat: false }
+    Self {
+      min_depth: 0,
+      max_depth: None,
+      follow_symlinks: false,
+      include_dirs: true,
+      contents_first: false,
+      max_entries: None,
+      exclude: Vec::new(),
+      sort: true,
+      same_file_system: false,
+      stat: false,
+      filter_entry: None,
+      sort_by: None,
+    }
   }
 }
+impl WalkOptions {
+  pub fn filter_entry<F>(mut self, f: F) -> Self
+  where
+    F: Fn(&WalkFilterEntry<'_>) -> bool + Send + Sync + 'static,
+  {
+    self.filter_entry = Some(Arc::new(f));
+    self
+  }
+  pub fn sort_by<F>(mut self, f: F) -> Self
+  where
+    F: Fn(&DirEntry, &DirEntry) -> Ordering + Send + Sync + 'static,
+  {
+    self.sort_by = Some(Arc::new(f));
+    self
+  }
+}
+impl fmt::Debug for WalkOptions {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("WalkOptions")
+      .field("min_depth", &self.min_depth)
+      .field("max_depth", &self.max_depth)
+      .field("follow_symlinks", &self.follow_symlinks)
+      .field("include_dirs", &self.include_dirs)
+      .field("contents_first", &self.contents_first)
+      .field("max_entries", &self.max_entries)
+      .field("exclude", &self.exclude)
+      .field("sort", &self.sort)
+      .field("same_file_system", &self.same_file_system)
+      .field("stat", &self.stat)
+      .field("filter_entry", &self.filter_entry.as_ref().map(|_| FnDebug))
+      .field("sort_by", &self.sort_by.as_ref().map(|_| FnDebug))
+      .finish()
+  }
+}
+impl PartialEq for WalkOptions {
+  fn eq(&self, other: &Self) -> bool {
+    let opt_ptr_eq = |a: Option<&WalkFilter>, b: Option<&WalkFilter>| match (a, b) {
+      (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+      (None, None) => true,
+      _ => false,
+    };
+    let opt_cmp_eq = |a: Option<&WalkComparator>, b: Option<&WalkComparator>| match (a, b) {
+      (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+      (None, None) => true,
+      _ => false,
+    };
+    self.min_depth == other.min_depth
+      && self.max_depth == other.max_depth
+      && self.follow_symlinks == other.follow_symlinks
+      && self.include_dirs == other.include_dirs
+      && self.contents_first == other.contents_first
+      && self.max_entries == other.max_entries
+      && self.exclude == other.exclude
+      && self.sort == other.sort
+      && self.same_file_system == other.same_file_system
+      && self.stat == other.stat
+      && opt_ptr_eq(self.filter_entry.as_ref(), other.filter_entry.as_ref())
+      && opt_cmp_eq(self.sort_by.as_ref(), other.sort_by.as_ref())
+  }
+}
+impl Eq for WalkOptions {}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalkEntry {
   pub url: Url,
