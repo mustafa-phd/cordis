@@ -6,7 +6,8 @@ use cordis_core::lock::{read, write};
 use cordis_integrity::fxhash::FxHashMap;
 use std::{
   cmp::Reverse,
-  collections::BinaryHeap,
+  collections::{BTreeSet, BinaryHeap},
+  ops::Bound,
   sync::atomic::{AtomicU64, AtomicUsize, Ordering},
   sync::{Arc, RwLock},
   time::{Duration, Instant},
@@ -27,8 +28,7 @@ struct KvEntry {
 #[derive(Default)]
 struct StoreBucket {
   entries: FxHashMap<Arc<str>, KvEntry>,
-  sorted_keys: Vec<Arc<str>>,
-  sorted_keys_built: bool,
+  sorted_keys: BTreeSet<Arc<str>>,
   bytes: usize,
   live_ttl_entries: usize,
   expiry_heap: BinaryHeap<Reverse<(Instant, u64, Arc<str>)>>,
@@ -45,18 +45,9 @@ impl StoreBucket {
       self.expiry_heap.retain(|Reverse((_, ver, key))| entries.get(key).is_some_and(|e| e.version == *ver));
     }
   }
-  fn ensure_sorted_keys(&mut self) {
-    if !self.sorted_keys_built {
-      self.sorted_keys.clear();
-      self.sorted_keys.reserve(self.entries.len());
-      self.sorted_keys.extend(self.entries.keys().cloned());
-      self.sorted_keys.sort_unstable();
-      self.sorted_keys_built = true;
-    }
-  }
   fn remove_entry(&mut self, key: &str, compact_heap: bool) -> Option<(usize, KvEntry)> {
     let removed = self.entries.remove(key)?;
-    self.sorted_keys_built = false;
+    self.sorted_keys.remove(key);
     let entry_bytes = key.len().saturating_add(removed.value.len());
     self.bytes = self.bytes.saturating_sub(entry_bytes);
     if removed.expires_at.is_some() {
@@ -85,8 +76,9 @@ impl StoreBucket {
     let (shared_key, old_had_ttl) = match self.entries.get_key_value(key) {
       Some((k, e)) => (Arc::clone(k), e.expires_at.is_some()),
       None => {
-        self.sorted_keys_built = false;
-        (Arc::from(key), false)
+        let shared_key: Arc<str> = Arc::from(key);
+        self.sorted_keys.insert(Arc::clone(&shared_key));
+        (shared_key, false)
       }
     };
     if let Some(exp) = expires_at {
@@ -579,15 +571,17 @@ impl KvStore {
         let cur = *now.get_or_insert_with(|| self.inner.now());
         g.expiry_heap.peek().is_some_and(|Reverse((exp, _, _))| *exp <= cur)
       };
-      if !needs_purge && g.sorted_keys_built {
+      if !needs_purge {
         return self.scan_sorted_keys(&g, &mut now, query);
       }
       Arc::clone(bucket)
     };
-    let mut wg = write(&bucket);
-    self.inner.purge_bucket_lazy(&mut wg, &mut now);
-    wg.ensure_sorted_keys();
-    self.scan_sorted_keys(&wg, &mut now, query)
+    {
+      let mut wg = write(&bucket);
+      self.inner.purge_bucket_lazy(&mut wg, &mut now);
+    }
+    let g = read(&bucket);
+    self.scan_sorted_keys(&g, &mut now, query)
   }
   fn scan_sorted_keys(&self, g: &StoreBucket, now: &mut Option<Instant>, query: KeyScanQuery<'_>) -> Result<KvListKeysPageResponse, String> {
     let KeyScanQuery { prefix, cursor, limit, max_bytes, paginated } = query;
@@ -597,16 +591,16 @@ impl KvStore {
       g.expiry_heap.peek().is_none_or(|Reverse((exp, _, _))| *exp > cur)
     };
     let pfx = prefix.filter(|p| !p.is_empty());
-    let start_idx = match (cursor, pfx) {
-      (Some(c), Some(p)) if c >= p => g.sorted_keys.partition_point(|k| k.as_ref() <= c),
-      (_, Some(p)) => g.sorted_keys.partition_point(|k| k.as_ref() < p),
-      (Some(c), None) => g.sorted_keys.partition_point(|k| k.as_ref() <= c),
-      (None, None) => 0,
+    let start_bound = match (cursor, pfx) {
+      (Some(c), Some(p)) if c >= p => Bound::Excluded(c),
+      (_, Some(p)) => Bound::Included(p),
+      (Some(c), None) => Bound::Excluded(c),
+      (None, None) => Bound::Unbounded,
     };
-    let (slice, max_items) = (&g.sorted_keys[start_idx..], limit.map(|l| l as usize));
-    let initial_cap = max_items.map_or_else(|| if pfx.is_none() { slice.len().min(1024) } else { 0 }, |l| l.min(slice.len()).min(1024));
+    let max_items = limit.map(|l| l as usize);
+    let initial_cap = max_items.map_or_else(|| if pfx.is_none() { g.sorted_keys.len().min(1024) } else { 0 }, |l| l.min(g.sorted_keys.len()).min(1024));
     let (mut keys, mut keys_encoded_bytes, mut last_key_frame, mut has_more) = (Vec::with_capacity(initial_cap), 0usize, 0usize, false);
-    for k in slice {
+    for k in g.sorted_keys.range::<str, _>((start_bound, Bound::Unbounded)) {
       if pfx.is_some_and(|p| !k.starts_with(p)) {
         break;
       }
@@ -883,31 +877,16 @@ impl KvStore {
     out.extend_from_slice(&[KV_SNAPSHOT_VERSION, 0]);
     let mut non_empty_stores = 0usize;
     for (name, bucket) in named_buckets {
-      let mut g = read(&bucket);
+      let g = read(&bucket);
       if g.entries.is_empty() {
         continue;
       }
-      if !g.sorted_keys_built {
-        drop(g);
-        write(&bucket).ensure_sorted_keys();
-        g = read(&bucket);
-        if g.entries.is_empty() {
-          continue;
-        }
-      }
       let mut scratch = Vec::with_capacity(g.entries.len());
       let cur = (g.live_ttl_entries > 0).then(|| *now.get_or_insert_with(|| self.inner.now()));
-      if g.sorted_keys_built {
-        for key in &g.sorted_keys {
-          if let Some(entry) = g.entries.get(key) {
-            push_entry(&mut scratch, cur, key.as_ref(), entry);
-          }
-        }
-      } else {
-        for (key, entry) in &g.entries {
+      for key in &g.sorted_keys {
+        if let Some(entry) = g.entries.get(key) {
           push_entry(&mut scratch, cur, key.as_ref(), entry);
         }
-        scratch.sort_unstable_by_key(|(a, _, _)| *a);
       }
       if scratch.is_empty() {
         continue;

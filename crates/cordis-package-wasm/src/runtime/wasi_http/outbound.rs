@@ -333,7 +333,9 @@ impl WasmStoreState {
       g.fail_and_close(true, ErrorCode::HttpProtocolError, "request trailers are not supported on external HTTP requests".to_owned());
       return Ok(Err(ErrorCode::HttpProtocolError));
     }
-    g.notify_trailers(Ok(trailer_entries.as_ref().map(|(t, _)| t.clone())));
+    if g.trailers_tx.is_some() {
+      g.notify_trailers(Ok(trailer_entries.as_ref().map(|(t, _)| t.clone())));
+    }
     g.trailers = trailer_entries;
     g.close_transport(None);
     Ok(Ok(()))

@@ -573,8 +573,8 @@ fn round3_logger_log_with_fields_size_hint_guards() {
 #[test]
 fn round3_http_response_stream_read_all_max_bytes_and_host_closed() {
   use cordis_package_sdk::runtime::{NativeHostOverride, with_native_host};
-  use cordis_package_sdk::services::http::{HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamReadRequest, HttpStreamReadResponse};
-  fn run_mock(id: u64, max_bytes: usize, on_read: impl Fn(usize, &[u8]) -> Result<HttpStreamReadResponse, String> + Send + 'static) -> (Result<Vec<u8>, String>, usize, usize) {
+  use cordis_package_sdk::services::http::{HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamReadOutcome, HttpStreamReadRequest, HttpStreamReadResponse};
+  fn run_mock(id: u64, max_bytes: usize, on_read: impl Fn(usize, &[u8]) -> Result<HttpStreamReadOutcome, String> + Send + 'static) -> (Result<Vec<u8>, String>, usize, usize) {
     let (reads, closes) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let (rc, cc) = (reads.clone(), closes.clone());
     let mut out = None;
@@ -609,13 +609,15 @@ fn round3_http_response_stream_read_all_max_bytes_and_host_closed() {
   }
   let (ok, r, c) = run_mock(7, 5, |n, payload| {
     assert_eq!(decode::<HttpStreamReadRequest>(payload).unwrap().stream_id, 7);
-    Ok(if n == 0 { HttpStreamReadResponse { chunk: b"hel".to_vec(), eof: false } } else { HttpStreamReadResponse { chunk: b"lo".to_vec(), eof: true } })
+    Ok(HttpStreamReadOutcome::Chunk(if n == 0 { HttpStreamReadResponse { chunk: b"hel".to_vec(), eof: false } } else { HttpStreamReadResponse { chunk: b"lo".to_vec(), eof: true } }))
   });
   assert_eq!((ok.unwrap(), r, c), (b"hello".to_vec(), 2, 0));
-  let (over, _, c) = run_mock(9, 4, |_, _| Ok(HttpStreamReadResponse { chunk: b"123456".to_vec(), eof: false }));
+  let (over, _, c) = run_mock(9, 4, |_, _| Ok(HttpStreamReadOutcome::Chunk(HttpStreamReadResponse { chunk: b"123456".to_vec(), eof: false })));
   assert!(over.as_ref().unwrap_err().contains("exceeded max_bytes limit") && over.unwrap_err().contains("6 > 4") && c == 1);
-  let (closed, _, c) = run_mock(11, 16, |_, _| Err("stream 11 not found".into()));
-  assert!(closed.unwrap_err().contains("not found") && c == 0);
+  // Typed Closed variant marks the stream closed without issuing a redundant stream_close RPC, regardless of message text.
+  let (closed, _, c) = run_mock(11, 16, |_, _| Ok(HttpStreamReadOutcome::Closed { message: "opaque host termination".into() }));
+  assert!(closed.unwrap_err().contains("opaque host termination") && c == 0);
+  // Transport/RPC Err does not treat the stream as closed, so read_all issues stream_close.
   let (temp, _, c) = run_mock(12, 16, |_, _| Err("temporary read failure".into()));
   assert!(temp.unwrap_err().contains("temporary read failure") && c == 1);
 }

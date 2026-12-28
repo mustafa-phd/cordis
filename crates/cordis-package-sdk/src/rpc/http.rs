@@ -5,11 +5,17 @@ use alloc::format;
 rpc_fns! { SERVICE_HTTP;
   request(req: &HttpRequest) => "request", req => HttpResponse;
   stream_open(req: &HttpStreamOpenRequest) => "stream_open", req => HttpStreamOpenResponse;
-  stream_read(stream_id: u64, max_bytes: Option<u32>) => "stream_read", &HttpStreamReadRequest { stream_id, max_bytes } => HttpStreamReadResponse;
+  stream_read_outcome(stream_id: u64, max_bytes: Option<u32>) => "stream_read", &HttpStreamReadRequest { stream_id, max_bytes } => HttpStreamReadOutcome;
   stream_close(stream_id: u64) => "stream_close", &HttpStreamCloseRequest { stream_id } => HttpStreamCloseResponse : closed -> bool;
   stream_request_open(req: &HttpStreamRequestOpenRequest) => "stream_request_open", req => HttpStreamRequestOpenResponse : stream_id -> u64;
   stream_write(stream_id: u64, chunk: impl AsRef<[u8]>) => "stream_write", &(stream_id, BorrowedBytes(chunk.as_ref())) => HttpStreamWriteResponse : written -> u32;
   stream_finish(stream_id: u64) => "stream_finish", &HttpStreamFinishRequest { stream_id } => HttpStreamOpenResponse;
+}
+pub fn stream_read(stream_id: u64, max_bytes: Option<u32>) -> Result<HttpStreamReadResponse, String> {
+  match stream_read_outcome(stream_id, max_bytes)? {
+    HttpStreamReadOutcome::Chunk(resp) => Ok(resp),
+    HttpStreamReadOutcome::Closed { message } => Err(message),
+  }
 }
 fn send_request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<HttpResponse, String> {
   rpc(SERVICE_HTTP, "request", &(method, url, headers, BorrowedBytes(body), None::<u64>))
@@ -31,11 +37,6 @@ pub fn post_bytes(url: impl AsRef<str>, body: impl AsRef<[u8]>) -> Result<HttpRe
 }
 pub fn post_postcard<T: Serialize + ?Sized>(url: impl AsRef<str>, value: &T) -> Result<HttpResponse, String> {
   with_encoded_str(value, |body| send_request("POST", url.as_ref(), &[("content-type", POSTCARD_CONTENT_TYPE)], body))
-}
-fn is_host_closed_stream_error(err: &str) -> bool {
-  const NEEDLES: &[&[u8]] = &[b"closed", b"timed out", b"not found", b"not in readable download state"];
-  let bytes = err.as_bytes();
-  (0..bytes.len()).any(|i| NEEDLES.iter().any(|n| bytes[i..].get(..n.len()).is_some_and(|w| w.eq_ignore_ascii_case(n))))
 }
 #[derive(Debug)]
 struct StreamHandle {
@@ -102,7 +103,16 @@ impl HttpResponseStream {
     http_header_values(&self.headers, name)
   }
   pub fn read(&mut self, max_bytes: Option<u32>) -> Result<HttpStreamReadResponse, String> {
-    stream_read(self.handle.ensure_open("response")?, max_bytes).inspect(|r| self.handle.closed |= r.eof).inspect_err(|e| self.handle.closed |= is_host_closed_stream_error(e))
+    match stream_read_outcome(self.handle.ensure_open("response")?, max_bytes)? {
+      HttpStreamReadOutcome::Chunk(resp) => {
+        self.handle.closed |= resp.eof;
+        Ok(resp)
+      }
+      HttpStreamReadOutcome::Closed { message } => {
+        self.handle.closed = true;
+        Err(message)
+      }
+    }
   }
   pub fn read_all(&mut self, max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();

@@ -29,7 +29,9 @@ struct StreamReadLimits {
   max_rpc_bytes: usize,
   deadline: tokio::time::Instant,
 }
-async fn read_bounded_stream_chunk<S, B, E>(stream: &mut S, buf: StreamReadBuffer<'_>, limits: StreamReadLimits, overflow_msg: impl FnOnce(usize) -> String) -> StreamReadOutcome<E>
+async fn read_bounded_stream_chunk<S, B, E>(
+  stream: &mut S, buf: StreamReadBuffer<'_>, limits: StreamReadLimits, encode_chunk: impl FnOnce(&[u8], usize) -> Result<Vec<u8>, String>, overflow_msg: impl FnOnce(usize) -> String,
+) -> StreamReadOutcome<E>
 where
   S: futures_util::Stream<Item = Result<B, E>> + Unpin,
   B: AsRef<[u8]>,
@@ -45,7 +47,7 @@ where
     *bytes_read = next_total;
     let start = *offset;
     let end = start + take;
-    let encoded = crate::bridges::encode_rpc_bounded(&BorrowedHttpStreamReadResponse { chunk: &pending[start..end], eof: false }, max_bytes);
+    let encoded = encode_chunk(&pending[start..end], max_bytes);
     *offset = end;
     if *offset >= pending.len() {
       pending.clear();

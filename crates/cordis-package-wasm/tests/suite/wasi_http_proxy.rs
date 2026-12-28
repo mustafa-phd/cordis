@@ -3594,3 +3594,84 @@ async fn wasi_http_incoming_body_stream_parent_child_lifetime_enforced() {
   assert_eq!(resp.status, 200);
   f3.dispose().await.expect("dispose proper-order");
 }
+
+#[tokio::test]
+async fn wasi_http_dynamic_0_2_12_export_and_fields_clone_reserves_budget_first() {
+  // Component importing wasi:http/types@0.2.12 and exporting wasi:http/incoming-handler@0.2.12
+  // (beyond the old hardcoded 0.2.0..=0.2.6 list) that constructs a header field near the
+  // host heap budget and calls fields.clone, verifying fail-closed budget enforcement.
+  let types_decl = common::WASI_HTTP_TYPES_IMPORT_DECL.replace("wasi:http/types@0.2.0", "wasi:http/types@0.2.12");
+  let wat = format!(
+    r#"(component
+      {types_decl}
+      {mem}
+      (alias export $http-types "incoming-request" (type $inc-req))
+      (alias export $http-types "response-outparam" (type $resp-out))
+      (alias export $http-types "[constructor]fields" (func $new-fields))
+      (alias export $http-types "[method]fields.append" (func $fields-append))
+      (alias export $http-types "[method]fields.clone" (func $fields-clone))
+      (alias export $http-types "[constructor]outgoing-response" (func $new-resp))
+      (alias export $http-types "[static]response-outparam.set" (func $set-resp))
+      (core func $c-new-fields (canon lower (func $new-fields)))
+      (core func $c-append (canon lower (func $fields-append) (memory $memory)))
+      (core func $c-clone (canon lower (func $fields-clone)))
+      (core func $c-new-resp (canon lower (func $new-resp)))
+      (core func $c-set-resp (canon lower (func $set-resp) (memory $memory)))
+      (core module $impl_mod
+        (import "env" "memory" (memory 1))
+        (import "env" "new-fields" (func $new-fields (result i32)))
+        (import "env" "append" (func $append (param i32 i32 i32 i32 i32 i32)))
+        (import "env" "clone" (func $clone (param i32) (result i32)))
+        (import "env" "new-resp" (func $new-resp (param i32) (result i32)))
+        (import "env" "set-resp" (func $set-resp (param i32 i32 i32 i32 i64 i32 i32 i32 i32)))
+        (data (i32.const 1024) "x-big")
+        (func (export "handle") (param $req i32) (param $out i32)
+          (local $f i32) (local $c i32) (local $resp i32) (local $i i32)
+          ;; Fill 2048 bytes of 'a' at offset 2048 for header value
+          (loop $fill
+            (i32.store8 (i32.add (i32.const 2048) (local.get $i)) (i32.const 97))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br_if $fill (i32.lt_u (local.get $i) (i32.const 2048)))
+          )
+          (local.set $f (call $new-fields))
+          (call $append (local.get $f) (i32.const 1024) (i32.const 5) (i32.const 2048) (i32.const 2048) (i32.const 512))
+          (local.set $c (call $clone (local.get $f)))
+          (local.set $resp (call $new-resp (local.get $c)))
+          (call $set-resp (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+        )
+      )
+      (core instance $impl_inst (instantiate $impl_mod (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "new-fields" (func $c-new-fields))
+        (export "append" (func $c-append))
+        (export "clone" (func $c-clone))
+        (export "new-resp" (func $c-new-resp))
+        (export "set-resp" (func $c-set-resp))
+      ))))
+      (func $lifted-handle (param "request" (own $inc-req)) (param "response-out" (own $resp-out)) (canon lift (core func $impl_inst "handle")))
+      (instance $ih
+        (export "incoming-request" (type $inc-req))
+        (export "response-outparam" (type $resp-out))
+        (export "handle" (func $lifted-handle))
+      )
+      (export "wasi:http/incoming-handler@0.2.12" (instance $ih))
+    )"#,
+    mem = common::mem_mod_wat(1, 8192, ""),
+  );
+  let wasm = wat::parse_str(&wat).expect("parse 0.2.12 dynamic export WAT");
+  let ctx = Context::new();
+
+  // 1. With sufficient host heap budget, @0.2.12 export links and succeeds.
+  let ok_loader = permissive_loader(WasmResourceLimits { max_wasi_http_host_bytes: 64 * 1024, ..Default::default() });
+  let (f_ok, h_ok) = mount_loaded(&ctx, &ok_loader, "wasi-http-0212-ok", wasm.clone()).await.expect("mount 0.2.12");
+  let resp = h_ok.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("0.2.12 handler must succeed");
+  assert_eq!(resp.status, 200);
+  f_ok.dispose().await.expect("dispose ok");
+
+  // 2. With tight host heap budget (enough for one 2053-byte fields object, not two), fields.clone fails closed.
+  let tight_loader = permissive_loader(WasmResourceLimits { max_wasi_http_host_bytes: 3000, ..Default::default() });
+  let (f_tight, h_tight) = mount_loaded(&ctx, &tight_loader, "wasi-http-0212-tight", wasm).await.expect("mount tight 0.2.12");
+  let err = h_tight.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect_err("fields.clone above budget must fail closed").to_string();
+  assert!(err.contains("host heap budget exceeded"), "expected host heap budget error, got: {err}");
+  f_tight.dispose().await.expect("dispose tight");
+}

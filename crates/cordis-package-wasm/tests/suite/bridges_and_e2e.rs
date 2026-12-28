@@ -706,8 +706,8 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
   };
   use cordis_package_sdk::services::env::{EnvGetRequest, EnvGetResponse, EnvListResponse};
   use cordis_package_sdk::services::http::{
-    HttpRequest, HttpResponse, HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamOpenResponse, HttpStreamReadRequest, HttpStreamReadResponse,
-    HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse,
+    HttpRequest, HttpResponse, HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamOpenResponse, HttpStreamReadOutcome, HttpStreamReadRequest,
+    HttpStreamReadResponse, HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse,
   };
   use cordis_package_sdk::services::logger::LogEntry;
   use cordis_package_sdk::services::server::{RegisterRouteRequest, RegisterRouteResponse, UnregisterRouteRequest, UnregisterRouteResponse};
@@ -801,7 +801,7 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
           }
           "stream_read" => {
             assert_eq!(rpc_dec::<HttpStreamReadRequest>(&p)?.stream_id, 101);
-            rpc_ok(&HttpStreamReadResponse { chunk: b"chunk-1".to_vec(), eof: true })
+            rpc_ok(&HttpStreamReadOutcome::Chunk(HttpStreamReadResponse { chunk: b"chunk-1".to_vec(), eof: true }))
           }
           "stream_close" => rpc_ok(&HttpStreamCloseResponse { closed: rpc_dec::<HttpStreamCloseRequest>(&p)?.stream_id == 101 }),
           "stream_request_open" => {
@@ -1717,7 +1717,7 @@ async fn outbound_http_stream_download_cap_and_close_race() {
   use cordis_http::{Http, HttpConfig};
   use cordis_package_wasm::bridges::{WasmHttpPolicy, http_client_rpc_service_with_limits, http_client_rpc_service_with_policy};
   use cordis_package_wasm::wire::services::http::{
-    HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamOpenResponse, HttpStreamReadRequest, HttpStreamReadResponse,
+    HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamOpenResponse, HttpStreamReadOutcome, HttpStreamReadRequest,
     HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest,
   };
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1739,7 +1739,9 @@ async fn outbound_http_stream_download_cap_and_close_race() {
       .unwrap();
   let mut received = Vec::new();
   loop {
-    let chunk: HttpStreamReadResponse = rpc_call(&svc, &host, "stream_read", &HttpStreamReadRequest { stream_id: opened.stream_id, max_bytes: Some(256) }).await.unwrap();
+    let HttpStreamReadOutcome::Chunk(chunk) = rpc_call(&svc, &host, "stream_read", &HttpStreamReadRequest { stream_id: opened.stream_id, max_bytes: Some(256) }).await.unwrap() else {
+      panic!("unexpected closed outcome");
+    };
     received.extend_from_slice(&chunk.chunk);
     if chunk.eof {
       break;
@@ -1752,22 +1754,18 @@ async fn outbound_http_stream_download_cap_and_close_race() {
       .unwrap();
   let mut cap_err = None;
   for _ in 0..16 {
-    match rpc_call::<_, HttpStreamReadResponse>(&svc, &host, "stream_read", &HttpStreamReadRequest { stream_id: large.stream_id, max_bytes: Some(512) }).await {
-      Ok(c) if c.eof => break,
-      Ok(_) => {}
-      Err(e) => {
-        cap_err = Some(e);
+    match rpc_call::<_, HttpStreamReadOutcome>(&svc, &host, "stream_read", &HttpStreamReadRequest { stream_id: large.stream_id, max_bytes: Some(512) }).await.unwrap() {
+      HttpStreamReadOutcome::Chunk(c) if c.eof => break,
+      HttpStreamReadOutcome::Chunk(_) => {}
+      HttpStreamReadOutcome::Closed { message } => {
+        cap_err = Some(message);
         break;
       }
     }
   }
   assert!(cap_err.expect("must hit cap").contains("exceeds maximum cumulative download size"));
-  assert!(
-    rpc_call::<_, HttpStreamReadResponse>(&svc, &host, "stream_read", &HttpStreamReadRequest { stream_id: large.stream_id, max_bytes: Some(64) })
-      .await
-      .unwrap_err()
-      .contains("not found or already closed")
-  );
+  let after_cap = rpc_call::<_, HttpStreamReadOutcome>(&svc, &host, "stream_read", &HttpStreamReadRequest { stream_id: large.stream_id, max_bytes: Some(64) }).await.unwrap();
+  assert!(matches!(after_cap, HttpStreamReadOutcome::Closed { message } if message.contains("not found or already closed")));
   server_task.abort();
   let (req_rx, rel_tx) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
   let (rn, rln) = (Arc::clone(&req_rx), Arc::clone(&rel_tx));
@@ -1796,8 +1794,11 @@ async fn outbound_http_stream_download_cap_and_close_race() {
   rel_tx.notify_one();
   let finish_err = finish_task.await.unwrap().unwrap_err();
   assert!(finish_err.contains("closed") || finish_err.contains("not found") || finish_err.contains("cancelled"), "unexpected stream_finish error after close: {finish_err}");
-  let read_err = rpc_call::<_, HttpStreamReadResponse>(&svc2, &host, "stream_read", &HttpStreamReadRequest { stream_id: sid, max_bytes: Some(64) }).await.unwrap_err();
-  assert!(read_err.contains("not found") || read_err.contains("closed"), "unexpected stream_read error after close: {read_err}");
+  let read_after_close = rpc_call::<_, HttpStreamReadOutcome>(&svc2, &host, "stream_read", &HttpStreamReadRequest { stream_id: sid, max_bytes: Some(64) }).await.unwrap();
+  assert!(
+    matches!(read_after_close, HttpStreamReadOutcome::Closed { ref message } if message.contains("not found") || message.contains("closed")),
+    "unexpected stream_read outcome after close: {read_after_close:?}"
+  );
   let _ = t2.await;
 }
 #[cfg(feature = "bridge-server")]
@@ -2175,7 +2176,7 @@ async fn wasm_reapply_deduplicates_stateful_bridges_across_pool_lifecycle() {
 async fn http_stream_open_oversized_headers_fails_without_leaking_stream_or_quota() {
   use cordis_http::{Http, HttpConfig};
   use cordis_package_wasm::bridges::{WasmHttpPolicy, http_client_rpc_service_with_policy};
-  use cordis_package_wasm::wire::services::http::{HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamOpenRequest, HttpStreamOpenResponse, HttpStreamReadRequest, HttpStreamReadResponse};
+  use cordis_package_wasm::wire::services::http::{HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamOpenRequest, HttpStreamOpenResponse, HttpStreamReadOutcome, HttpStreamReadRequest};
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
   let (addr, server_task) = common::spawn_tcp_server_concurrent(2, |_, mut s| async move {
     let mut buf = [0u8; 1024];
@@ -2213,9 +2214,13 @@ async fn http_stream_open_oversized_headers_fails_without_leaking_stream_or_quot
       .await
       .unwrap();
   assert_eq!(ok_open.status, 200);
-  let chunk: HttpStreamReadResponse = rpc_call(&svc, &caller, "stream_read", &HttpStreamReadRequest { stream_id: ok_open.stream_id, max_bytes: Some(64) }).await.unwrap();
+  let HttpStreamReadOutcome::Chunk(chunk) = rpc_call(&svc, &caller, "stream_read", &HttpStreamReadRequest { stream_id: ok_open.stream_id, max_bytes: Some(64) }).await.unwrap() else {
+    panic!("expected chunk");
+  };
   assert_eq!(chunk.chunk, b"ok");
-  let eof: HttpStreamReadResponse = rpc_call(&svc, &caller, "stream_read", &HttpStreamReadRequest { stream_id: ok_open.stream_id, max_bytes: Some(64) }).await.unwrap();
+  let HttpStreamReadOutcome::Chunk(eof) = rpc_call(&svc, &caller, "stream_read", &HttpStreamReadRequest { stream_id: ok_open.stream_id, max_bytes: Some(64) }).await.unwrap() else {
+    panic!("expected eof chunk");
+  };
   assert!(eof.eof);
   server_task.abort();
 }
@@ -2760,4 +2765,48 @@ async fn server_bridge_adversarial_route_patterns_bounded_and_high_count_registr
     assert!(resp.route_id > 0);
   }
   assert_eq!(registry.route_count(), 150);
+}
+
+#[cfg(feature = "bridges")]
+#[test]
+fn kv_store_btreeset_index_ordering_prefix_cursor_ttl_batch_and_snapshot() {
+  use cordis_package_wasm::wire::services::kv::KvSetEntry;
+
+  let kv = KvStore::new();
+  for (k, v) in [("user:03", "c"), ("app:01", "a"), ("user:01", "u1"), ("user:02", "u2"), ("app:02", "a2")] {
+    kv.set("s".into(), k.into(), v.as_bytes().to_vec(), None).unwrap();
+  }
+  kv.set("s".into(), "user:02".into(), b"u2-updated".to_vec(), None).unwrap();
+  assert!(kv.delete("s", "app:01"));
+  assert_eq!(kv.list_keys("s", None), vec!["app:02", "user:01", "user:02", "user:03"]);
+  assert_eq!(kv.list_keys("s", Some("user:")), vec!["user:01", "user:02", "user:03"]);
+
+  let p1 = kv.list_keys_page("s", Some("user:"), None, Some(2), 4096).unwrap();
+  assert_eq!(p1.keys, vec!["user:01", "user:02"]);
+  assert_eq!(p1.next_cursor.as_deref(), Some("user:02"));
+  let p2 = kv.list_keys_page("s", Some("user:"), p1.next_cursor.as_deref(), Some(2), 4096).unwrap();
+  assert_eq!(p2.keys, vec!["user:03"]);
+  assert_eq!(p2.next_cursor, None);
+
+  kv.set_many(
+    "s".into(),
+    vec![
+      KvSetEntry { key: "user:04".into(), value: b"u4".to_vec(), ttl_ms: Some(50) },
+      KvSetEntry { key: "user:01".into(), value: b"gone".to_vec(), ttl_ms: Some(0) },
+      KvSetEntry { key: "user:00".into(), value: b"u0".to_vec(), ttl_ms: None },
+    ],
+    None,
+  )
+  .unwrap();
+  assert_eq!(kv.list_keys("s", Some("user:")), vec!["user:00", "user:02", "user:03", "user:04"]);
+  kv.advance_clock(Duration::from_millis(100));
+  assert_eq!(kv.list_keys("s", Some("user:")), vec!["user:00", "user:02", "user:03"]);
+  assert_eq!(kv.delete_many("s", &["user:02".into(), "missing".into()]).unwrap(), 1);
+  assert_eq!(kv.list_keys("s", None), vec!["app:02", "user:00", "user:03"]);
+
+  let snap = kv.export_snapshot().unwrap();
+  let restored = KvStore::new();
+  assert_eq!(restored.import_snapshot(&snap).unwrap(), 3);
+  assert_eq!(restored.list_keys("s", None), vec!["app:02", "user:00", "user:03"]);
+  assert_eq!(restored.get("s", "user:00").as_deref(), Some(b"u0".as_slice()));
 }

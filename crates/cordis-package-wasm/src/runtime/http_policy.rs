@@ -77,6 +77,7 @@ pub(crate) fn resolve_timeout_ms(policy: &WasmHttpPolicy, caller: &WasmRpcCaller
   requested.unwrap_or(policy.default_timeout_ms.clamp(1, host_cap)).clamp(1, host_cap)
 }
 pub(crate) fn build_outbound_request_config(method: String, policy: &WasmHttpPolicy, caller: &Arc<WasmRpcCallerContext>, timeout_ms: u64) -> RequestConfig {
+  let redirect_method = method.clone();
   let mut cfg = RequestConfig::new()
     .method(method)
     .redirect(if policy.max_redirects > 0 { RedirectMode::Follow } else { RedirectMode::Manual })
@@ -85,12 +86,12 @@ pub(crate) fn build_outbound_request_config(method: String, policy: &WasmHttpPol
     .timeout(timeout_ms);
   let (redirect_caller, redirect_policy) = (Arc::clone(caller), policy.clone());
   cfg.on_redirect = Some(Arc::new(move |hop| {
-    let (rc, rp) = (Arc::clone(&redirect_caller), redirect_policy.clone());
+    let (rc, rp, rm) = (Arc::clone(&redirect_caller), redirect_policy.clone(), redirect_method.clone());
     Box::pin(async move {
       if hop.hop > rp.max_redirects {
-        return Err(HttpError::config_error(format!("redirect limit exceeded ({})", rp.max_redirects)));
+        return Err(HttpError::redirect_error(rm, hop.to.as_str(), format!("redirect limit exceeded ({})", rp.max_redirects)));
       }
-      check_target_url_policy(&hop.to, &rc, &rp, "redirect").map_err(|err| HttpError::config_error(err.into_message()))?;
+      check_target_url_policy(&hop.to, &rc, &rp, "redirect").map_err(|err| HttpError::policy_denied(err.into_message()))?;
       Ok(RedirectAction::default())
     })
   }));
