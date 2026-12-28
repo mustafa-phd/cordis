@@ -725,7 +725,14 @@ impl WasmCapabilitySet {
     };
     self.combine(other, hosts, CapStringSet::union)
   }
-  cap_set_accessors! { with_allowed_inject, allowed_inject => allowed_inject; with_allowed_events, allowed_events => allowed_events; with_allowed_env, allowed_env => allowed_env; with_allowed_kv_stores, allowed_kv_stores => allowed_kv_stores; with_allowed_variables, allowed_variables => allowed_variables; with_allowed_provides, allowed_provides => allowed_provides; }
+  cap_set_accessors! {
+    with_allowed_inject, allowed_inject => allowed_inject;
+    with_allowed_events, allowed_events => allowed_events;
+    with_allowed_env, allowed_env => allowed_env;
+    with_allowed_kv_stores, allowed_kv_stores => allowed_kv_stores;
+    with_allowed_variables, allowed_variables => allowed_variables;
+    with_allowed_provides, allowed_provides => allowed_provides;
+  }
   pub fn with_allowed_outbound_hosts<I: IntoIterator<Item = S>, S: AsRef<str>>(mut self, hosts: I) -> Result<Self, WasmHostError> {
     let pats: Vec<S> = hosts.into_iter().collect();
     let compiled = OutboundHostMatcher::compile(pats.iter().map(AsRef::as_ref))?;

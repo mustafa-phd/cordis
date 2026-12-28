@@ -9,6 +9,12 @@ macro_rules! set_builders {
   ($($fn:ident => $f:ident),+ $(,)?) => {
     $(pub fn $fn(mut self, items: impl IntoIterator<Item = impl Into<String>>) -> Self { self.$f.extend(items.into_iter().map(Into::into)); self })+
   };
+  (insert $($fn:ident($arg:ident) => $f:ident),+ $(,)?) => {
+    $(pub fn $fn(mut self, $arg: impl Into<String>) -> Self { self.$f.insert($arg.into()); self })+
+  };
+  (push $($fn:ident($arg:ident: $ty:ty) => $f:ident($val:expr)),+ $(,)?) => {
+    $(pub fn $fn(mut self, $arg: $ty) -> Self { self.$f.push($val); self })+
+  };
 }
 fn inv(msg: impl Into<String>) -> WasmHostError {
   WasmHostError::InvalidManifest(msg.into())
@@ -221,28 +227,10 @@ impl WasmWasiPolicy {
   pub fn bounded_logger() -> Self {
     Self { stdio_mode: WasmWasiStdioMode::BoundedLogger, allow_stdout: true, allow_stderr: true, ..Self::default() }
   }
-  pub fn with_allowed_socket_addr(mut self, addr: impl Into<String>) -> Self {
-    self.allowed_socket_addrs.insert(addr.into());
-    self
-  }
-  pub fn with_allowed_bind_addr(mut self, addr: impl Into<String>) -> Self {
-    self.allowed_bind_addrs.insert(addr.into());
-    self
-  }
-  pub fn with_allowed_dns_host(mut self, host: impl Into<String>) -> Self {
-    self.allowed_dns_hosts.insert(host.into());
-    self
-  }
+  set_builders!(insert with_allowed_socket_addr(addr) => allowed_socket_addrs, with_allowed_bind_addr(addr) => allowed_bind_addrs, with_allowed_dns_host(host) => allowed_dns_hosts);
+  set_builders!(push with_arg(a: impl Into<String>) => args(a.into()), with_preopened_dir(dir: WasmWasiPreopenDir) => preopened_dirs(dir));
   pub fn with_env(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
     self.env.insert(k.into(), v.into());
-    self
-  }
-  pub fn with_arg(mut self, a: impl Into<String>) -> Self {
-    self.args.push(a.into());
-    self
-  }
-  pub fn with_preopened_dir(mut self, dir: WasmWasiPreopenDir) -> Self {
-    self.preopened_dirs.push(dir);
     self
   }
   pub fn with_read_only_dir(self, host_path: impl Into<String>, guest_path: impl Into<String>) -> Self {
@@ -644,7 +632,10 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
     let b = SchemaType::object().field("inject", opt(inject), false).field("limits", opt(limits), false).field("wasi", opt(wasi), false).field("signature", opt(sig), false);
     let b = add_opt(
       b,
-      "events allowed_events allowedEvents allowed_outbound_hosts allowedOutboundHosts allowed_env allowedEnv allowed_kv_stores allowedKvStores allowed_variables allowedVariables allowed_provides allowedProvides",
+      concat!(
+        "events allowed_events allowedEvents allowed_outbound_hosts allowedOutboundHosts ", "allowed_env allowedEnv allowed_kv_stores allowedKvStores ",
+        "allowed_variables allowedVariables allowed_provides allowedProvides"
+      ),
       &str_or_arr,
     );
     let b = add_opt(b, "max_provided_services maxProvidedServices", &u);

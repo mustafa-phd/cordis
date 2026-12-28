@@ -1089,9 +1089,15 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
           let Some(tx) = s.tx.as_ref() else { return Err(format!("fs write stream {} is already closed", req.stream_id)); };
           match super::send_bounded_stream_chunk(tx, &mut s.bytes_written, limit, handle.deadline, len, || req.chunk, "write stream chunk").await? {
             super::StreamWriteOutcome::Written(written) => encode_rpc_bounded(&FsWriteStreamChunkResponse { written }, max_bytes),
-            super::StreamWriteOutcome::Overflow => fail_write_stream(state, &write_streams, &handle, req.stream_id, format!("fs write stream {} exceeds maximum cumulative write size ({limit} bytes)", req.stream_id)),
+            super::StreamWriteOutcome::Overflow => {
+              let msg = format!("fs write stream {} exceeds maximum cumulative write size ({limit} bytes)", req.stream_id);
+              fail_write_stream(state, &write_streams, &handle, req.stream_id, msg)
+            }
             super::StreamWriteOutcome::Closed => fail_write_stream(state, &write_streams, &handle, req.stream_id, format!("fs write stream {} writer closed unexpectedly", req.stream_id)),
-            super::StreamWriteOutcome::Timeout => fail_write_stream(state, &write_streams, &handle, req.stream_id, format!("fs write stream {} timed out after {}ms", req.stream_id, handle.timeout_ms)),
+            super::StreamWriteOutcome::Timeout => {
+              let msg = format!("fs write stream {} timed out after {}ms", req.stream_id, handle.timeout_ms);
+              fail_write_stream(state, &write_streams, &handle, req.stream_id, msg)
+            }
           }
         },
         "write_stream_finish" (req: FsWriteStreamFinishRequest) -> {

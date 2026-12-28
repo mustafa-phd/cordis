@@ -283,13 +283,12 @@ impl Drop for HostHeapReservation {
     self.release_all()
   }
 }
-#[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
-#[inline]
 pub(super) fn is_blocked_ip_for_wasi_policy(ip: IpAddr, allow_loopback: bool, block_private_ips: bool) -> bool {
-  cordis_http::is_blocked_ip_for_policy(ip, allow_loopback, block_private_ips)
-}
-#[cfg(not(any(feature = "wasi-http", feature = "bridge-http")))]
-pub(super) fn is_blocked_ip_for_wasi_policy(ip: IpAddr, allow_loopback: bool, block_private_ips: bool) -> bool {
+  #[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
+  {
+    cordis_http::is_blocked_ip_for_policy(ip, allow_loopback, block_private_ips)
+  }
+  #[cfg(not(any(feature = "wasi-http", feature = "bridge-http")))]
   match ip {
     IpAddr::V4(v4) => {
       if v4.is_loopback() {
@@ -305,35 +304,31 @@ pub(super) fn is_blocked_ip_for_wasi_policy(ip: IpAddr, allow_loopback: bool, bl
       if v6.is_loopback() {
         return !allow_loopback;
       }
-      v6.is_unspecified() || v6.is_multicast() || ((v6.segments()[0] & 0xffc0) == 0xfe80) || (block_private_ips && ((v6.segments()[0] & 0xfe00) == 0xfc00))
+      let seg0 = v6.segments()[0];
+      v6.is_unspecified() || v6.is_multicast() || (seg0 & 0xffc0) == 0xfe80 || (block_private_ips && (seg0 & 0xfe00) == 0xfc00)
     }
   }
 }
-#[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
-#[inline]
 pub(super) fn is_blocked_hostname_for_wasi_policy(host: &str, allow_loopback: bool, block_private_ips: bool) -> bool {
-  cordis_http::is_blocked_hostname_for_policy(host, allow_loopback, block_private_ips)
-}
-#[cfg(not(any(feature = "wasi-http", feature = "bridge-http")))]
-#[inline]
-fn ends_with_ascii_case_insensitive(haystack: &str, suffix: &[u8]) -> bool {
-  let bytes = haystack.as_bytes();
-  bytes.len() >= suffix.len() && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
-}
-#[cfg(not(any(feature = "wasi-http", feature = "bridge-http")))]
-pub(super) fn is_blocked_hostname_for_wasi_policy(host: &str, allow_loopback: bool, block_private_ips: bool) -> bool {
-  let trimmed = host.trim().trim_end_matches('.');
-  if trimmed.is_empty() {
-    return true;
+  #[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
+  {
+    cordis_http::is_blocked_hostname_for_policy(host, allow_loopback, block_private_ips)
   }
-  if trimmed.eq_ignore_ascii_case("localhost") || ends_with_ascii_case_insensitive(trimmed, b".localhost") {
-    return !allow_loopback;
+  #[cfg(not(any(feature = "wasi-http", feature = "bridge-http")))]
+  {
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+      return true;
+    }
+    if trimmed.eq_ignore_ascii_case("localhost") || crate::wasm_policy::ends_with_ascii_ci(trimmed, ".localhost") {
+      return !allow_loopback;
+    }
+    block_private_ips
+      && (crate::wasm_policy::ends_with_ascii_ci(trimmed, ".local")
+        || crate::wasm_policy::ends_with_ascii_ci(trimmed, ".internal")
+        || trimmed.eq_ignore_ascii_case("metadata.google.internal")
+        || trimmed.eq_ignore_ascii_case("metadata"))
   }
-  block_private_ips
-    && (ends_with_ascii_case_insensitive(trimmed, b".local")
-      || ends_with_ascii_case_insensitive(trimmed, b".internal")
-      || trimmed.eq_ignore_ascii_case("metadata.google.internal")
-      || trimmed.eq_ignore_ascii_case("metadata"))
 }
 pub(super) struct WasiDnsPolicy {
   pub(super) allow_ip_name_lookup: bool,
@@ -540,7 +535,6 @@ pub struct WasmStoreState {
   pub(super) observer: Option<WasmPluginObserver>,
   pub(super) slot_id: u64,
   pub(super) resources: Arc<PluginResourceRegistry>,
-  pub(super) last_service: Option<(Arc<str>, Arc<WasmRpcService>)>,
   pub(super) service_cache: FxHashMap<String, Arc<WasmRpcService>>,
   pub(super) service_cache_epoch: (u64, u64),
   pub(super) host_calls_used: Arc<AtomicU32>,
@@ -683,7 +677,6 @@ impl WasmStoreState {
       observer: spec.observer.clone(),
       slot_id,
       service_cache_epoch,
-      last_service: None,
       service_cache: FxHashMap::default(),
       resources: inst.resources,
       host_calls_used: Arc::new(AtomicU32::new(0)),
@@ -777,10 +770,7 @@ impl WasmStoreState {
   }
   #[inline]
   fn lookup_cached_service(&self, service: &str) -> Option<&Arc<WasmRpcService>> {
-    match &self.last_service {
-      Some((k, svc)) if k.as_ref() == service => Some(svc),
-      _ => self.service_cache.get(service),
-    }
+    self.service_cache.get(service)
   }
   pub(super) fn host_subscribe_validated(&mut self, topic: String) -> Result<(), String> {
     let tx = self.event_delivery.ensure_started()?;
@@ -877,8 +867,7 @@ impl WasmStoreState {
   pub(super) fn sync_service_cache_epoch(&mut self) -> bool {
     let ctx_epoch = self.resources.service_epoch();
     if ctx_epoch == UNCACHED_SERVICE_EPOCH {
-      if self.last_service.is_some() || !self.service_cache.is_empty() {
-        self.last_service = None;
+      if !self.service_cache.is_empty() {
         self.service_cache.clear();
       }
       self.service_cache_epoch = (ctx_epoch, 0);
@@ -886,7 +875,6 @@ impl WasmStoreState {
     }
     let cur = (ctx_epoch, self.cached_wire_ref().map_or(0, |w| w.service_epoch()));
     if self.service_cache_epoch != cur {
-      self.last_service = None;
       self.service_cache.clear();
       self.service_cache_epoch = cur;
     }
@@ -896,9 +884,6 @@ impl WasmStoreState {
     self.resources.ensure_service_listener(&self.ctx);
     let cacheable = self.sync_service_cache_epoch();
     if cacheable && let Some(svc) = self.lookup_cached_service(service).cloned() {
-      if self.last_service.as_ref().is_none_or(|(k, _)| k.as_ref() != service) {
-        self.last_service = Some((Arc::from(service), Arc::clone(&svc)));
-      }
       return Ok(svc);
     }
     let resolved = self.ctx.get_named::<WasmRpcService>(service).map(|svc| svc.into_inner()).or_else(|| self.cached_wire_ref().and_then(|wire| wire.get_service(service)));
@@ -906,7 +891,6 @@ impl WasmStoreState {
       return Err(format!("service \"{service}\" is not registered"));
     };
     if cacheable {
-      self.last_service = Some((Arc::from(service), Arc::clone(&svc)));
       self.service_cache.insert(service.to_owned(), Arc::clone(&svc));
     }
     Ok(svc)
@@ -1057,11 +1041,6 @@ pub(super) fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtim
     Ok((state.host_emit_slice(state.wire.as_deref(), &topic_str, payload_slice, next_hops),))
   })?;
   inst.func_wrap_async("call", |mut store, (service, method, payload): (WasmStr, WasmStr, WasmList<u8>)| {
-    macro_rules! ready_ret {
-      ($val:expr) => {
-        return Box::new(std::future::ready($val))
-      };
-    }
     match charge_host_call(&mut store, "call") {
       Ok(Ok(())) => {}
       Ok(Err(err)) => ready_ret!(Ok((Err(err),))),

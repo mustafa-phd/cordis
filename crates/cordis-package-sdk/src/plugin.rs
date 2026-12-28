@@ -74,7 +74,9 @@ macro_rules! export_plugin {
       impl $crate::wit::exports::cordis::plugin::guest::Guest for __CordisGuest {
         fn apply(config: $crate::Vec<u8>) -> Result<(), $crate::String> { $crate::__apply_trait_plugin::<$plugin>(&config) }
         fn on_event(topic: $crate::String, payload: $crate::Vec<u8>) -> Result<(), $crate::String> { <$plugin as $crate::CordisPlugin>::on_event(&topic, &payload) }
-        fn on_call(service: $crate::String, method: $crate::String, payload: $crate::Vec<u8>) -> Result<$crate::Vec<u8>, $crate::String> { <$plugin as $crate::CordisPlugin>::on_call(&service, &method, &payload) }
+        fn on_call(service: $crate::String, method: $crate::String, payload: $crate::Vec<u8>) -> Result<$crate::Vec<u8>, $crate::String> {
+          <$plugin as $crate::CordisPlugin>::on_call(&service, &method, &payload)
+        }
         fn dispose() { <$plugin as $crate::CordisPlugin>::dispose(); }
       }
       $crate::wit::export_wit_plugin!(__CordisGuest with_types_in $crate::wit);

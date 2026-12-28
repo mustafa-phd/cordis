@@ -174,7 +174,10 @@ pub(in super::super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wa
       trap "[method]fields.entries" => |s, self_: Resource<WasiHttpFields>| s.wasi_table.get(&self_)?.snapshot(s.wasi_http_tasks.budget());
       trap "[method]fields.clone" => |s, self_: Resource<WasiHttpFields>| { let c = s.wasi_table.get(&self_)?.clone_mutable(s.wasi_http_tasks.budget())?; s.push_http(c) };
     );
-    wasi_http_fn!(err_code_pair inst, "wasi:http/types", "[static]outgoing-body.finish" => |s, this: Resource<WasiHttpOutgoingBody>, trailers: Option<Resource<WasiHttpFields>>| s.http_outgoing_body_finish(this, trailers));
+    wasi_http_fn!(
+      err_code_pair inst, "wasi:http/types", "[static]outgoing-body.finish" =>
+      |s, this: Resource<WasiHttpOutgoingBody>, trailers: Option<Resource<WasiHttpFields>>| s.http_outgoing_body_finish(this, trailers)
+    );
     inst.func_wrap("[static]response-outparam.set", |mut store, (param, response): (Resource<WasiHttpResponseOutparam>, Result<Resource<WasiHttpOutgoingResponse>, BorrowedErrorCode>)| {
       charge_http(&mut store, "wasi:http/types.[static]response-outparam.set")?;
       let Some(target) = store.data_mut().delete_http(param)?.target.take() else {
@@ -369,7 +372,10 @@ pub(in super::super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wa
   }
   {
     let mut inst = linker.instance("wasi:http/outgoing-handler@0.2.12")?;
-    wasi_http_fn!(err_code_pair inst, "wasi:http/outgoing-handler", "handle" => |s, request: Resource<WasiHttpOutgoingRequest>, options: Option<Resource<WasiHttpRequestOptions>>| s.http_outgoing_handle(request, options));
+    wasi_http_fn!(
+      err_code_pair inst, "wasi:http/outgoing-handler", "handle" =>
+      |s, request: Resource<WasiHttpOutgoingRequest>, options: Option<Resource<WasiHttpRequestOptions>>| s.http_outgoing_handle(request, options)
+    );
   }
   Ok(())
 }

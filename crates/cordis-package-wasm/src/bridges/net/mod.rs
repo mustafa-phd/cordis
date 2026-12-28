@@ -21,10 +21,9 @@ enum StreamReadOutcome<E> {
 struct StreamReadBuffer<'a> {
   pending: &'a mut Vec<u8>,
   offset: &'a mut usize,
-  bytes_read: &'a mut usize,
+  cap: &'a mut crate::runtime::stream_core::ByteCapTracker,
 }
 struct StreamReadLimits {
-  max_total_bytes: usize,
   chunk_limit: usize,
   max_rpc_bytes: usize,
   deadline: tokio::time::Instant,
@@ -36,15 +35,14 @@ where
   S: futures_util::Stream<Item = Result<B, E>> + Unpin,
   B: AsRef<[u8]>,
 {
-  let StreamReadBuffer { pending, offset: pending_offset, bytes_read } = buf;
-  let StreamReadLimits { max_total_bytes, chunk_limit: limit, max_rpc_bytes: max_bytes, deadline } = limits;
-  let take_pending = |pending: &mut Vec<u8>, offset: &mut usize, bytes_read: &mut usize| -> StreamReadOutcome<E> {
+  let StreamReadBuffer { pending, offset: pending_offset, cap } = buf;
+  let StreamReadLimits { chunk_limit: limit, max_rpc_bytes: max_bytes, deadline } = limits;
+  let take_pending = |pending: &mut Vec<u8>, offset: &mut usize, cap: &mut crate::runtime::stream_core::ByteCapTracker| -> StreamReadOutcome<E> {
     let avail = pending.len().saturating_sub(*offset);
     let take = avail.min(limit);
-    let Some(next_total) = bytes_read.checked_add(take).filter(|&t| t <= max_total_bytes) else {
-      return StreamReadOutcome::Overflow(overflow_msg(max_total_bytes));
-    };
-    *bytes_read = next_total;
+    if let Err(max) = cap.try_advance(take) {
+      return StreamReadOutcome::Overflow(overflow_msg(max));
+    }
     let start = *offset;
     let end = start + take;
     let encoded = encode_chunk(&pending[start..end], max_bytes);
@@ -59,7 +57,7 @@ where
     }
   };
   if *pending_offset < pending.len() {
-    return take_pending(pending, pending_offset, bytes_read);
+    return take_pending(pending, pending_offset, cap);
   }
   loop {
     match tokio::time::timeout_at(deadline, futures_util::StreamExt::next(stream)).await {
@@ -70,7 +68,7 @@ where
         pending.clear();
         pending.extend_from_slice(bytes.as_ref());
         *pending_offset = 0;
-        return take_pending(pending, pending_offset, bytes_read);
+        return take_pending(pending, pending_offset, cap);
       }
       Ok(Some(Ok(_))) => {}
     }

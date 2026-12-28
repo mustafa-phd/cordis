@@ -5,7 +5,7 @@ pub fn strip_query_and_fragment(path: &str) -> &str {
   s.split('?').next().unwrap_or(s)
 }
 #[inline]
-fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {
+pub(crate) fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {
   let (sb, xb) = (s.as_bytes(), suffix.as_bytes());
   sb.len() >= xb.len() && sb[sb.len() - xb.len()..].eq_ignore_ascii_case(xb)
 }

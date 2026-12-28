@@ -92,24 +92,46 @@ fn rpc<Req: Serialize + ?Sized, Res: DeserializeOwned>(service: &str, method: &s
   decode_str(&rpc_raw(service, method, req)?)
 }
 macro_rules! rpc_fns {
-  ($service:expr; $($name:ident ($($arg:ident : $ty:ty),* $(,)?) => $method:literal, $req:expr => $res:tt $(: $field:ident -> $out:ty)?;)*) => { $(rpc_fns!(@one $service; $name ($($arg: $ty),*) => $method, $req => $res $(: $field -> $out)?);)* };
-  (@one $service:expr; $name:ident ($($arg:ident : $ty:ty),*) => $method:literal, $req:expr => ()) => { pub fn $name($($arg: $ty),*) -> Result<(), String> { rpc_raw($service, $method, $req).map(|_| ()) } };
-  (@one $service:expr; $name:ident ($($arg:ident : $ty:ty),*) => $method:literal, $req:expr => $res:ty : $field:ident -> $out:ty) => { pub fn $name($($arg: $ty),*) -> Result<$out, String> { rpc::<_, $res>($service, $method, $req).map(|r| r.$field) } };
+  ($service:expr; $($name:ident ($($arg:ident : $ty:ty),* $(,)?) => $method:literal, $req:expr => $res:tt $(: $field:ident -> $out:ty)?;)*) => {
+    $(rpc_fns!(@one $service; $name ($($arg: $ty),*) => $method, $req => $res $(: $field -> $out)?);)*
+  };
+  (@one $service:expr; $name:ident ($($arg:ident : $ty:ty),*) => $method:literal, $req:expr => ()) => {
+    pub fn $name($($arg: $ty),*) -> Result<(), String> { rpc_raw($service, $method, $req).map(|_| ()) }
+  };
+  (@one $service:expr; $name:ident ($($arg:ident : $ty:ty),*) => $method:literal, $req:expr => $res:ty : $field:ident -> $out:ty) => {
+    pub fn $name($($arg: $ty),*) -> Result<$out, String> { rpc::<_, $res>($service, $method, $req).map(|r| r.$field) }
+  };
   (@one $service:expr; $name:ident ($($arg:ident : $ty:ty),*) => $method:literal, $req:expr => $res:ty) => { pub fn $name($($arg: $ty),*) -> Result<$res, String> { rpc($service, $method, $req) } };
 }
 macro_rules! callback_wrappers {
-  ($svc:expr; $(on $on:ident ($($req:ty),+) -> $res:ty;)* $(off $off:ident;)* $(fixed $fon:ident / $foff:ident : $meth:expr, ($freq:ty) -> $fres:ty;)* $(bind $bn:ident ($($ba:ident : $bt:ty),* ; $ev:ident : impl AsRef<str> $(, $ta:ident : $tt:ty)*) : ($($breq:ty),+) -> $bres:ty => $reg:expr, $bon:ident;)* $(unbind $un:ident ($id:ident) => $unreg:ident;)*) => {
+  (
+    $svc:expr;
+    $(on $on:ident ($($req:ty),+) -> $res:ty;)*
+    $(off $off:ident;)*
+    $(fixed $fon:ident / $foff:ident : $meth:expr, ($freq:ty) -> $fres:ty;)*
+    $(bind $bn:ident ($($ba:ident : $bt:ty),* ; $ev:ident : impl AsRef<str> $(, $ta:ident : $tt:ty)*) : ($($breq:ty),+) -> $bres:ty => $reg:expr, $bon:ident;)*
+    $(unbind $un:ident ($id:ident) => $unreg:ident;)*
+  ) => {
     $(callback_wrappers!(@on $svc; $on ($($req),+) -> $res);)*
     $(pub fn $off(event_name: &str) -> bool { unregister_callback($svc, event_name) })*
     $(
       pub fn $fon<F: FnMut($freq) -> Result<$fres, String> + Send + 'static>(handler: F) { register_callback($svc, $meth, handler); }
       pub fn $foff() -> bool { unregister_callback($svc, $meth) }
     )*
-    $(pub fn $bn<F: FnMut($($breq),+) -> Result<$bres, String> + Send + 'static>($($ba: $bt,)* $ev: impl AsRef<str>, $($ta: $tt,)* handler: F) -> Result<u64, String> { let $ev = $ev.as_ref(); $reg.inspect(|_| $bon($ev, handler)) })*
+    $(pub fn $bn<F: FnMut($($breq),+) -> Result<$bres, String> + Send + 'static>($($ba: $bt,)* $ev: impl AsRef<str>, $($ta: $tt,)* handler: F) -> Result<u64, String> {
+      let $ev = $ev.as_ref();
+      $reg.inspect(|_| $bon($ev, handler))
+    })*
     $(pub fn $un($id: u64, event_name: &str) -> Result<bool, String> { $unreg($id).inspect(|&r| if r { unregister_callback($svc, event_name); }) })*
   };
-  (@on $svc:expr; $on:ident ($req:ty) -> $res:ty) => { pub fn $on<F: FnMut($req) -> Result<$res, String> + Send + 'static>(event_name: &str, handler: F) { register_callback($svc, event_name, handler); } };
-  (@on $svc:expr; $on:ident ($a:ty, $b:ty) -> $res:ty) => { pub fn $on<F: FnMut($a, $b) -> Result<$res, String> + Send + 'static>(event_name: &str, mut handler: F) { register_callback($svc, event_name, move |(a, b): ($a, $b)| handler(a, b)); } };
+  (@on $svc:expr; $on:ident ($req:ty) -> $res:ty) => {
+    pub fn $on<F: FnMut($req) -> Result<$res, String> + Send + 'static>(event_name: &str, handler: F) { register_callback($svc, event_name, handler); }
+  };
+  (@on $svc:expr; $on:ident ($a:ty, $b:ty) -> $res:ty) => {
+    pub fn $on<F: FnMut($a, $b) -> Result<$res, String> + Send + 'static>(event_name: &str, mut handler: F) {
+      register_callback($svc, event_name, move |(a, b): ($a, $b)| handler(a, b));
+    }
+  };
 }
 pub mod http;
 pub mod kv;
@@ -161,7 +183,9 @@ pub mod timer {
   macro_rules! timer_sched {
     ($($raw:ident / $typed:ident => $repeat:expr;)*) => { $(
       pub fn $raw(delay_ms: u64, event_name: impl AsRef<str>, payload: impl AsRef<[u8]>) -> Result<u64, String> { schedule_borrowed(delay_ms, event_name.as_ref(), payload.as_ref(), $repeat) }
-      pub fn $typed<T: Serialize + ?Sized>(delay_ms: u64, event_name: impl AsRef<str>, payload: &T) -> Result<u64, String> { with_encoded_str(payload, |b| schedule_borrowed(delay_ms, event_name.as_ref(), b, $repeat)) }
+      pub fn $typed<T: Serialize + ?Sized>(delay_ms: u64, event_name: impl AsRef<str>, payload: &T) -> Result<u64, String> {
+        with_encoded_str(payload, |b| schedule_borrowed(delay_ms, event_name.as_ref(), b, $repeat))
+      }
     )* };
   }
   timer_sched! { after / after_typed => false; every / every_typed => true; }
@@ -246,10 +270,14 @@ pub mod server {
     register_callback_raw(SERVICE_SERVER, event_name, move |payload| encode_http_response(&handler(decode_http_request(payload)?)?));
   }
   rpc_fns! { SERVICE_SERVER;
-    register_route(method: impl AsRef<str>, path: impl AsRef<str>, event_name: impl AsRef<str>) => "register_route", &(method.as_ref(), path.as_ref(), event_name.as_ref()) => RegisterRouteResponse : route_id -> u64;
-    register_streaming_route(method: impl AsRef<str>, path: impl AsRef<str>, event_name: impl AsRef<str>) => "register_streaming_route", &(method.as_ref(), path.as_ref(), event_name.as_ref()) => RegisterRouteResponse : route_id -> u64;
-    register_inbound_streaming_route(method: impl AsRef<str>, path: impl AsRef<str>, event_name: impl AsRef<str>) => "register_inbound_streaming_route", &(method.as_ref(), path.as_ref(), event_name.as_ref()) => RegisterRouteResponse : route_id -> u64;
-    register_duplex_streaming_route(method: impl AsRef<str>, path: impl AsRef<str>, event_name: impl AsRef<str>) => "register_duplex_streaming_route", &(method.as_ref(), path.as_ref(), event_name.as_ref()) => RegisterRouteResponse : route_id -> u64;
+    register_route(method: impl AsRef<str>, path: impl AsRef<str>, event_name: impl AsRef<str>)
+      => "register_route", &(method.as_ref(), path.as_ref(), event_name.as_ref()) => RegisterRouteResponse : route_id -> u64;
+    register_streaming_route(method: impl AsRef<str>, path: impl AsRef<str>, event_name: impl AsRef<str>)
+      => "register_streaming_route", &(method.as_ref(), path.as_ref(), event_name.as_ref()) => RegisterRouteResponse : route_id -> u64;
+    register_inbound_streaming_route(method: impl AsRef<str>, path: impl AsRef<str>, event_name: impl AsRef<str>)
+      => "register_inbound_streaming_route", &(method.as_ref(), path.as_ref(), event_name.as_ref()) => RegisterRouteResponse : route_id -> u64;
+    register_duplex_streaming_route(method: impl AsRef<str>, path: impl AsRef<str>, event_name: impl AsRef<str>)
+      => "register_duplex_streaming_route", &(method.as_ref(), path.as_ref(), event_name.as_ref()) => RegisterRouteResponse : route_id -> u64;
     request_body_read(stream_id: u64, max_bytes: Option<u32>) => "request_body_read", &HttpRequestBodyReadRequest { stream_id, max_bytes } => HttpRequestBodyReadResponse;
     request_body_close(stream_id: u64) => "request_body_close", &HttpRequestBodyCloseRequest { stream_id } => HttpRequestBodyCloseResponse : closed -> bool;
     unregister_route(route_id: u64) => "unregister_route", &UnregisterRouteRequest { route_id } => UnregisterRouteResponse : removed -> bool;
@@ -261,10 +289,14 @@ pub mod server {
     off off_route;
     fixed on_stream_chunk / off_stream_chunk: METHOD_STREAM_CHUNK, (HttpStreamChunkRequest) -> HttpStreamChunkResponse;
     fixed on_stream_close / off_stream_close: METHOD_STREAM_CLOSE, (HttpStreamRouteCloseRequest) -> HttpStreamRouteCloseResponse;
-    bind register_route_handler(method: impl AsRef<str>, path: impl AsRef<str>; event_name: impl AsRef<str>): (HttpRequestEnvelope) -> HttpResponseEnvelope => register_route(method, path, event_name), on_route;
-    bind register_streaming_route_handler(method: impl AsRef<str>, path: impl AsRef<str>; event_name: impl AsRef<str>): (HttpRequestEnvelope) -> HttpStreamRouteResponse => register_streaming_route(method, path, event_name), on_streaming_route;
-    bind register_inbound_streaming_route_handler(method: impl AsRef<str>, path: impl AsRef<str>; event_name: impl AsRef<str>): (HttpStreamingRequestEnvelope) -> HttpResponseEnvelope => register_inbound_streaming_route(method, path, event_name), on_inbound_streaming_route;
-    bind register_duplex_streaming_route_handler(method: impl AsRef<str>, path: impl AsRef<str>; event_name: impl AsRef<str>): (HttpStreamingRequestEnvelope) -> HttpStreamRouteResponse => register_duplex_streaming_route(method, path, event_name), on_duplex_streaming_route;
+    bind register_route_handler(method: impl AsRef<str>, path: impl AsRef<str>; event_name: impl AsRef<str>):
+      (HttpRequestEnvelope) -> HttpResponseEnvelope => register_route(method, path, event_name), on_route;
+    bind register_streaming_route_handler(method: impl AsRef<str>, path: impl AsRef<str>; event_name: impl AsRef<str>):
+      (HttpRequestEnvelope) -> HttpStreamRouteResponse => register_streaming_route(method, path, event_name), on_streaming_route;
+    bind register_inbound_streaming_route_handler(method: impl AsRef<str>, path: impl AsRef<str>; event_name: impl AsRef<str>):
+      (HttpStreamingRequestEnvelope) -> HttpResponseEnvelope => register_inbound_streaming_route(method, path, event_name), on_inbound_streaming_route;
+    bind register_duplex_streaming_route_handler(method: impl AsRef<str>, path: impl AsRef<str>; event_name: impl AsRef<str>):
+      (HttpStreamingRequestEnvelope) -> HttpStreamRouteResponse => register_duplex_streaming_route(method, path, event_name), on_duplex_streaming_route;
     unbind unregister_route_handler(route_id) => unregister_route;
   }
 }
@@ -275,7 +307,8 @@ pub mod ssr {
   rpc_fns! { SERVICE_SSR;
     register_head_hook(event_name: impl AsRef<str>, priority: i32) => "register_head_hook", &(event_name.as_ref(), priority) => RegisterHeadHookResponse : hook_id -> u64;
     unregister_head_hook(hook_id: u64) => "unregister_head_hook", &UnregisterHeadHookRequest { hook_id } => UnregisterHeadHookResponse : removed -> bool;
-    register_slot_provider(slot_name: impl AsRef<str>, source: SlotProviderSource, priority: i32) => "register_slot_provider", &(slot_name.as_ref(), &source, priority) => RegisterSlotProviderResponse : slot_id -> u64;
+    register_slot_provider(slot_name: impl AsRef<str>, source: SlotProviderSource, priority: i32)
+      => "register_slot_provider", &(slot_name.as_ref(), &source, priority) => RegisterSlotProviderResponse : slot_id -> u64;
     unregister_slot_provider(slot_id: u64) => "unregister_slot_provider", &UnregisterSlotProviderRequest { slot_id } => UnregisterSlotProviderResponse : removed -> bool;
     render_fragment(req: &RenderFragmentRequest) => "render_fragment", req => RenderFragmentResponse;
     render_template(req: &RenderTemplateRequest) => "render_template", req => RenderTemplateResponse;
@@ -286,7 +319,8 @@ pub mod ssr {
     off off_head_hook;
     off off_slot_provider;
     bind register_head_hook_handler(; event_name: impl AsRef<str>, priority: i32): (String, String) -> Vec<HeadElement> => register_head_hook(event_name, priority), on_head_hook;
-    bind register_slot_provider_handler(slot_name: impl AsRef<str>; event_name: impl AsRef<str>, priority: i32): (String, Vec<u8>) -> String => register_slot_provider(slot_name, SlotProviderSource::Event(event_name.to_string()), priority), on_slot_provider;
+    bind register_slot_provider_handler(slot_name: impl AsRef<str>; event_name: impl AsRef<str>, priority: i32):
+      (String, Vec<u8>) -> String => register_slot_provider(slot_name, SlotProviderSource::Event(event_name.to_string()), priority), on_slot_provider;
     unbind unregister_head_hook_handler(hook_id) => unregister_head_hook;
     unbind unregister_slot_provider_handler(slot_id) => unregister_slot_provider;
   }

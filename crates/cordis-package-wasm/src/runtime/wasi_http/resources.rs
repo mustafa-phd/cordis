@@ -435,8 +435,8 @@ pub(in super::super) fn finalize_captured_response(captured: CapturedOutgoingRes
     return Err("internal error: expected buffered wasi:http response".to_owned());
   }
   let mut g = lock(&channel);
-  if g.overflowed {
-    return Err(format!("wasi:http response body exceeded maximum allowed ({} bytes)", g.max_bytes.unwrap_or(0)));
+  if g.cap.is_overflowed() {
+    return Err(format!("wasi:http response body exceeded maximum allowed ({} bytes)", g.cap.max_bytes().unwrap_or(0)));
   }
   if g.aborted || (body_taken && !g.finished) {
     return Err("wasi:http response body dropped before finish (http-response-incomplete)".to_owned());

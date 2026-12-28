@@ -80,13 +80,19 @@ fn log_with_extra<I: Iterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(
   call_raw(SERVICE_LOGGER, "log", &out.0[..out.1]).map(|_| ())
 }
 macro_rules! logger_level_fns {
-  ($($name:ident => $level:ident;)*) => { $(pub fn $name(target: impl AsRef<str>, message: impl AsRef<str>) -> Result<(), String> { log_with_extra(LogLevel::$level, target.as_ref(), message.as_ref(), &[], 0, core::iter::empty::<(&str, &str)>()) })* };
+  ($($name:ident => $level:ident;)*) => {
+    $(pub fn $name(target: impl AsRef<str>, message: impl AsRef<str>) -> Result<(), String> {
+      log_with_extra(LogLevel::$level, target.as_ref(), message.as_ref(), &[], 0, core::iter::empty::<(&str, &str)>())
+    })*
+  };
 }
 logger_level_fns! { error => Error; warn => Warn; info => Info; debug => Debug; trace => Trace; }
 macro_rules! logger_methods {
   ($($name:ident / $with_name:ident => $level:ident;)*) => { $(
     pub fn $name(&self, message: impl AsRef<str>) -> Result<(), String> { self.log(LogLevel::$level, message) }
-    pub fn $with_name<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(&self, message: impl AsRef<str>, fields: I) -> Result<(), String> { self.log_with_fields(LogLevel::$level, message, fields) }
+    pub fn $with_name<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(&self, message: impl AsRef<str>, fields: I) -> Result<(), String> {
+      self.log_with_fields(LogLevel::$level, message, fields)
+    }
   )* };
 }
 #[derive(Debug, Clone, PartialEq, Eq)]

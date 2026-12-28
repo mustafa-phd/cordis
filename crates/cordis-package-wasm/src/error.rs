@@ -87,13 +87,19 @@ define_wasm_host_error! {
     None => f.write_str("unsupported core WebAssembly 1.0 module: Cordis requires a WebAssembly Component Model binary"),
   };
   Io { path: PathBuf, source: std::io::Error } => Self::Io { path, source } => write!(f, "failed to read wasm artifact {}: {source}", path.display());
-  FileTooLarge { path: PathBuf, actual_bytes: u64, max_bytes: usize } => Self::FileTooLarge { path, actual_bytes, max_bytes } => write!(f, "wasm artifact {} ({actual_bytes} bytes) exceeds maximum allowed size ({max_bytes} bytes)", path.display());
-  PayloadTooLarge { actual_bytes: usize, max_bytes: usize } => Self::PayloadTooLarge { actual_bytes, max_bytes } => write!(f, "wasm payload ({actual_bytes} bytes) exceeds maximum allowed size ({max_bytes} bytes)");
+  FileTooLarge { path: PathBuf, actual_bytes: u64, max_bytes: usize } => Self::FileTooLarge { path, actual_bytes, max_bytes } => {
+    write!(f, "wasm artifact {} ({actual_bytes} bytes) exceeds maximum allowed size ({max_bytes} bytes)", path.display())
+  };
+  PayloadTooLarge { actual_bytes: usize, max_bytes: usize } => Self::PayloadTooLarge { actual_bytes, max_bytes } => {
+    write!(f, "wasm payload ({actual_bytes} bytes) exceeds maximum allowed size ({max_bytes} bytes)")
+  };
   Postcard(postcard::Error) => Self::Postcard(e) => write!(f, "postcard codec error: {e}");
   #[cfg(not(target_arch = "wasm32"))]
   Wasmtime(wasmtime::Error) => Self::Wasmtime(e) => write!(f, "wasmtime runtime error: {e}");
   GuestError(String) => Self::GuestError(m) => write!(f, "wasm guest error: {m}");
-  ReentrantCall { plugin_name: String, fiber_id: u64, active_depth: usize } => Self::ReentrantCall { plugin_name, fiber_id, active_depth } => write!(f, "re-entrant call cycle detected for plugin \"{plugin_name}\" (fiber #{fiber_id}, active depth {active_depth} >= 1)");
+  ReentrantCall { plugin_name: String, fiber_id: u64, active_depth: usize } => Self::ReentrantCall { plugin_name, fiber_id, active_depth } => {
+    write!(f, "re-entrant call cycle detected for plugin \"{plugin_name}\" (fiber #{fiber_id}, active depth {active_depth} >= 1)")
+  };
   CallTimedOut { timeout: Duration } => Self::CallTimedOut { timeout } => write!(f, "wasm call timed out after {}ms", timeout.as_millis());
   CapabilityDenied(String) => Self::CapabilityDenied(m) => write!(f, "capability denied: {m}");
   InvalidManifest(String) => Self::InvalidManifest(m) => write!(f, "invalid wasm plugin manifest: {m}");
@@ -102,9 +108,15 @@ define_wasm_host_error! {
   InvalidSignatureEnvelope { reason: String } => Self::InvalidSignatureEnvelope { reason } => write!(f, "invalid ML-DSA-65 signature envelope: {reason}");
   RevokedKey { key_id: Blake3Hash } => Self::RevokedKey { key_id } => write!(f, "revoked ML-DSA-65 signing key: {key_id}");
   UntrustedKey { key_id: Blake3Hash } => Self::UntrustedKey { key_id } => write!(f, "untrusted ML-DSA-65 signing key: {key_id}");
-  UnauthorizedKeyRole { key_id: Blake3Hash, required: KeyRoles, actual: KeyRoles } => Self::UnauthorizedKeyRole { key_id, required, actual } => write!(f, "ML-DSA-65 signing key {key_id} lacks required role {required} (has {actual})");
-  SignatureNotYetValid { key_id: Blake3Hash, not_before: u64, now: u64 } => Self::SignatureNotYetValid { key_id, not_before, now } => write!(f, "ML-DSA-65 signature for key {key_id} is not yet valid: not_before {not_before}, now {now}");
-  SignatureExpired { key_id: Blake3Hash, expires_at: u64, now: u64 } => Self::SignatureExpired { key_id, expires_at, now } => write!(f, "ML-DSA-65 signature for key {key_id} is expired: expires_at {expires_at}, now {now}");
+  UnauthorizedKeyRole { key_id: Blake3Hash, required: KeyRoles, actual: KeyRoles } => Self::UnauthorizedKeyRole { key_id, required, actual } => {
+    write!(f, "ML-DSA-65 signing key {key_id} lacks required role {required} (has {actual})")
+  };
+  SignatureNotYetValid { key_id: Blake3Hash, not_before: u64, now: u64 } => Self::SignatureNotYetValid { key_id, not_before, now } => {
+    write!(f, "ML-DSA-65 signature for key {key_id} is not yet valid: not_before {not_before}, now {now}")
+  };
+  SignatureExpired { key_id: Blake3Hash, expires_at: u64, now: u64 } => Self::SignatureExpired { key_id, expires_at, now } => {
+    write!(f, "ML-DSA-65 signature for key {key_id} is expired: expires_at {expires_at}, now {now}")
+  };
   DigestMismatch { expected: Blake3Hash, actual: Blake3Hash } => Self::DigestMismatch { expected, actual } => write!(f, "BLAKE3 artifact digest mismatch: expected {expected}, got {actual}");
   InvalidSignature { key_id: Blake3Hash } => Self::InvalidSignature { key_id } => write!(f, "invalid ML-DSA-65 signature for key {key_id}");
   PluginNameMismatch { expected: String, actual: Option<String> } => Self::PluginNameMismatch { expected, actual } => match actual {
