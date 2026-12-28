@@ -1,15 +1,17 @@
-use super::proxy_wire::{HttpProxyConnector, ProxyBase, ProxyConnectConnector, TlsArg, conn_err};
+use super::proxy_wire::{HttpProxyConnector, ProxyBase, ProxyConnectConnector, TlsArg, WireTypedError, conn_err, typed_conn_err};
 use super::{FetchFuture, FetchInit, HttpTransport};
 use crate::body::{HttpResponse, HttpVersion, RequestBody, ResponseBody, bytes_to_native, native_to_bytes};
-use crate::security::{DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_blocked_ip};
+use crate::security::{DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, SsrfError, is_blocked_ip};
 #[cfg(feature = "tls")]
 use crate::security::{cached_http_rustls_client_config, cached_http_rustls_client_config_with_digest, validated_tls_cache_builds, validated_tls_cache_hits, validated_tls_cache_len};
 use crate::settings::{DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, duration_to_ms};
-use crate::{AsciiStr, error::HttpError, headers::HttpHeaders, url::sanitize_parsed_url};
+use crate::{AsciiStr, error::HttpError, error::HttpErrorCode, headers::HttpHeaders, url::sanitize_parsed_url};
 use cordis_core::{AbortSignal, LruCache};
 use futures_util::{FutureExt, StreamExt, future, stream, stream::FuturesUnordered};
-use ntex::client::{Client, ClientConfig, error::ClientError};
+use ntex::client::{Client, ClientConfig, error::ClientError, error::ConnectError as ClientConnectError};
 use ntex::connect::{Connect, ConnectError};
+use ntex::error::ErrorDiagnostic;
+use ntex::http::error::{DecodeError, PayloadError};
 use ntex::http::{Method, header::CONNECTION, header::CONTENT_LENGTH, header::HOST, header::HeaderValue, header::PROXY_AUTHORIZATION, header::TRANSFER_ENCODING};
 use ntex::io::{Base, Filter, Io, IoConfig};
 #[cfg(feature = "tls")]
@@ -133,6 +135,112 @@ impl Drop for PreconnectGuard {
 fn net_err(m: &str, u: &str, r: impl Into<String>) -> HttpError {
   HttpError::network(m, u, r, None)
 }
+#[cfg(feature = "tls")]
+fn classify_rustls_error(err: &rustls::Error) -> HttpErrorCode {
+  use rustls::AlertDescription as A;
+  match err {
+    rustls::Error::InvalidCertificate(_)
+    | rustls::Error::NoCertificatesPresented
+    | rustls::Error::InvalidCertRevocationList(_)
+    | rustls::Error::AlertReceived(
+      A::BadCertificate
+      | A::UnsupportedCertificate
+      | A::CertificateRevoked
+      | A::CertificateExpired
+      | A::CertificateUnknown
+      | A::UnknownCA
+      | A::BadCertificateStatusResponse
+      | A::BadCertificateHashValue
+      | A::CertificateRequired,
+    ) => HttpErrorCode::TlsCertificateError,
+    _ => HttpErrorCode::TlsProtocolError,
+  }
+}
+fn classify_decode_error(err: &DecodeError) -> HttpErrorCode {
+  match err {
+    DecodeError::MaxHeaders | DecodeError::TooLarge(_) | DecodeError::StartLineTooLong(_) => HttpErrorCode::HeaderSectionTooLarge,
+    _ => HttpErrorCode::ProtocolError,
+  }
+}
+fn classify_io_error(io_e: &io::Error, method: &str, url: &str, timeout_ms: Option<u64>) -> HttpError {
+  if io_e.kind() == io::ErrorKind::TimedOut {
+    return HttpError::timeout(method, url, timeout_ms.unwrap_or(0));
+  }
+  if io_e.kind() == io::ErrorKind::ConnectionRefused {
+    return HttpError::with_code(HttpErrorCode::ConnectionRefused, method, url, io_e.to_string(), None);
+  }
+  if let Some(inner) = io_e.get_ref() {
+    if let Some(http_err) = inner.downcast_ref::<HttpError>() {
+      return http_err.clone();
+    }
+    if let Some(wire) = inner.downcast_ref::<WireTypedError>() {
+      return match wire.code {
+        HttpErrorCode::PolicyDenied => HttpError::policy_denied(wire.msg.as_ref()),
+        code => HttpError::with_code(code, method, url, wire.msg.as_ref(), None),
+      };
+    }
+    #[cfg(feature = "tls")]
+    if let Some(tls_err) = inner.downcast_ref::<rustls::Error>() {
+      return HttpError::with_code(classify_rustls_error(tls_err), method, url, io_e.to_string(), None);
+    }
+  }
+  net_err(method, url, io_e.to_string())
+}
+fn classify_ssrf_error(err: &SsrfError, method: &str, url: &str, proxy: bool) -> HttpError {
+  let reason = err.sanitized_reason();
+  match err {
+    SsrfError::DnsResolutionFailed { .. } => {
+      let msg = if proxy { format!("proxy {reason}") } else { reason };
+      HttpError::with_code(HttpErrorCode::DnsError, method, url, msg, None)
+    }
+    SsrfError::InvalidUrl | SsrfError::BlockedHostname { .. } | SsrfError::BlockedIp { .. } => {
+      if proxy {
+        HttpError::policy_denied(format!("{SSRF_BLOCKED_PREFIX} proxy {reason}"))
+      } else {
+        HttpError::policy_denied(format!("{SSRF_BLOCKED_PREFIX} {reason}"))
+      }
+    }
+  }
+}
+fn classify_client_error(err: &ClientError, method: &str, url: &str, req_timeout: Option<u64>, connect_timeout: Option<u64>) -> HttpError {
+  match err {
+    ClientError::Timeout => HttpError::timeout(method, url, req_timeout.unwrap_or(0)),
+    ClientError::Url(_) => HttpError::invalid_url(err.to_string()),
+    ClientError::Connect(ClientConnectError::Resolver(io_e)) => match io_e.kind() {
+      io::ErrorKind::TimedOut => HttpError::timeout(method, url, connect_timeout.unwrap_or(0)),
+      _ => HttpError::with_code(HttpErrorCode::DnsError, method, url, io_e.to_string(), None),
+    },
+    ClientError::Connect(ClientConnectError::NoRecords | ClientConnectError::Unresolved) => HttpError::with_code(HttpErrorCode::DnsError, method, url, err.to_string(), None),
+    ClientError::Connect(ClientConnectError::SslIsNotSupported | ClientConnectError::InvalidInput) => HttpError::config_error(err.to_string()),
+    ClientError::Connect(ClientConnectError::Disconnected(Some(io_e))) => classify_io_error(io_e, method, url, connect_timeout),
+    ClientError::Connect(ClientConnectError::Disconnected(None)) => net_err(method, url, err.to_string()),
+    ClientError::Send(io_e) => classify_io_error(io_e, method, url, req_timeout),
+    ClientError::Request(_) | ClientError::Http(_) => HttpError::with_code(HttpErrorCode::ProtocolError, method, url, err.to_string(), None),
+    ClientError::Response(dec_e) => HttpError::with_code(classify_decode_error(dec_e), method, url, err.to_string(), None),
+    ClientError::H2(h2_e) => {
+      let code = if h2_e.signature() == "h2-oper-HeaderListTooLarge" { HttpErrorCode::HeaderSectionTooLarge } else { HttpErrorCode::ProtocolError };
+      HttpError::with_code(code, method, url, err.to_string(), None)
+    }
+    ClientError::Error(inner) => {
+      if let Some(http_err) = inner.downcast_ref::<HttpError>() {
+        http_err.clone()
+      } else if let Some(io_e) = inner.downcast_ref::<io::Error>() {
+        classify_io_error(io_e, method, url, req_timeout)
+      } else {
+        net_err(method, url, err.to_string())
+      }
+    }
+  }
+}
+fn classify_payload_error(err: &PayloadError, method: &str, url: &str, body_timeout: Option<u64>) -> HttpError {
+  match err {
+    PayloadError::Overflow => HttpError::response_body_too_large("response body exceeded max_body_bytes"),
+    PayloadError::Decode(dec_e) => HttpError::with_code(classify_decode_error(dec_e), method, url, err.to_string(), None),
+    PayloadError::Http2Payload(_) | PayloadError::EncodingCorrupted | PayloadError::UnknownLength => HttpError::with_code(HttpErrorCode::ProtocolError, method, url, err.to_string(), None),
+    PayloadError::Io(io_e) | PayloadError::Incomplete(Some(io_e)) => classify_io_error(io_e, method, url, body_timeout),
+    PayloadError::Incomplete(None) | PayloadError::AlreadyTaken => net_err(method, url, err.to_string()),
+  }
+}
 fn join_handles(hs: Vec<JoinHandle<()>>) {
   hs.into_iter().for_each(|h| drop(h.join()))
 }
@@ -165,9 +273,12 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for HappyEyeballsConnector {
   async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
     let mut addrs: Vec<SocketAddr> = req.addrs().collect();
     if self.block_private_ips {
-      ensure!(!addrs.is_empty(), conn_err(io::ErrorKind::PermissionDenied, format!("{SSRF_BLOCKED_PREFIX} missing pinned address for SSRF direct request")));
+      ensure!(!addrs.is_empty(), typed_conn_err(io::ErrorKind::PermissionDenied, HttpErrorCode::PolicyDenied, format!("{SSRF_BLOCKED_PREFIX} missing pinned address for SSRF direct request")));
       for addr in &addrs {
-        ensure!(!is_blocked_ip(addr.ip(), self.allow_loopback), conn_err(io::ErrorKind::PermissionDenied, format!("{SSRF_BLOCKED_PREFIX} target resolves to a blocked IP address")));
+        ensure!(
+          !is_blocked_ip(addr.ip(), self.allow_loopback),
+          typed_conn_err(io::ErrorKind::PermissionDenied, HttpErrorCode::PolicyDenied, format!("{SSRF_BLOCKED_PREFIX} target resolves to a blocked IP address"))
+        );
       }
     } else if addrs.is_empty() {
       let (raw_host, port) = (req.host(), req.port());
@@ -621,9 +732,13 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
     crate::client::check_abort(init.signal.as_ref())?;
     ensure!(
       matches!(url.scheme(), "http" | "https"),
-      HttpError::config_error(if init.block_private_ips { format!("{SSRF_BLOCKED_PREFIX} disallowed target scheme") } else { format!("unsupported URL scheme '{}'", url.scheme()) })
+      if init.block_private_ips {
+        HttpError::policy_denied(format!("{SSRF_BLOCKED_PREFIX} disallowed target scheme"))
+      } else {
+        HttpError::config_error(format!("unsupported URL scheme '{}'", url.scheme()))
+      }
     );
-    let ssrf_err = |m: &str| HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} {m}"));
+    let ssrf_err = |m: &str| HttpError::policy_denied(format!("{SSRF_BLOCKED_PREFIX} {m}"));
     let resolved_pinned = if !init.block_private_ips {
       init.pinned_addrs.take()
     } else if let Some(addrs) = init.pinned_addrs.take() {
@@ -631,11 +746,11 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       (ensure!(!addrs.iter().any(|sa| is_blocked_ip(sa.ip(), init.allow_loopback)), ssrf_err("target resolves to a blocked IP address")), Some(addrs)).1
     } else {
       let host = url.host_str().ok_or_else(|| ssrf_err("missing target host"))?;
-      Some(env.dns.resolve_host_port_with_loopback(host, url.port_or_known_default().unwrap_or(80), init.allow_loopback).await.map_err(|e| ssrf_err(&e.sanitized_reason()))?)
+      Some(env.dns.resolve_host_port_with_loopback(host, url.port_or_known_default().unwrap_or(80), init.allow_loopback).await.map_err(|e| classify_ssrf_error(&e, &init.method, &url_str, false))?)
     };
-    ensure!(!resolved_pinned.as_ref().is_some_and(Vec::is_empty), net_err(&init.method, &url_str, "no addresses"));
+    ensure!(!resolved_pinned.as_ref().is_some_and(Vec::is_empty), HttpError::with_code(HttpErrorCode::DnsError, &init.method, &url_str, "no addresses", None));
     let resolved_proxy_addr = match (&init.proxy, init.block_private_ips) {
-      (Some(p), true) => env.dns.resolve_host_port_with_loopback(&p.host, p.port, init.allow_loopback).await.map_err(|e| ssrf_err(&format!("proxy {}", e.sanitized_reason())))?.into_iter().next(),
+      (Some(p), true) => env.dns.resolve_host_port_with_loopback(&p.host, p.port, init.allow_loopback).await.map_err(|e| classify_ssrf_error(&e, &init.method, &url_str, true))?.into_iter().next(),
       _ => None,
     };
     if !init.headers.is_empty() {
@@ -681,8 +796,8 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
           RequestBody::Empty => req.send().await,
           RequestBody::Bytes { data, .. } => req.send_body(bytes_to_native(data)).await,
           RequestBody::NativeBytes { data, .. } => req.send_body(data).await,
-          RequestBody::Stream { .. } => req.send_stream(body.take_stream().ok_or(ClientError::Timeout)?.map(|r| r.map(bytes_to_native).map_err(|e| io::Error::other(e.to_string())))).await,
-          RequestBody::NativeStream { .. } => req.send_stream(body.take_native_stream().ok_or(ClientError::Timeout)?.map(|r| r.map_err(|e| io::Error::other(e.to_string())))).await,
+          RequestBody::Stream { .. } => req.send_stream(body.take_stream().ok_or(ClientError::Timeout)?.map(|r| r.map(bytes_to_native).map_err(io::Error::other))).await,
+          RequestBody::NativeStream { .. } => req.send_stream(body.take_native_stream().ok_or(ClientError::Timeout)?.map(|r| r.map_err(io::Error::other))).await,
         }
       }
     };
@@ -721,13 +836,7 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
           &url_str,
         )
         .await?
-        .map_err(|e| match e.kind() {
-          io::ErrorKind::TimedOut => HttpError::timeout(&init.method, &url_str, connect_timeout.unwrap_or(0)),
-          _ => {
-            let s = e.to_string();
-            if s.starts_with(SSRF_BLOCKED_PREFIX) { HttpError::config_error(s) } else { net_err(&init.method, &url_str, s) }
-          }
-        })?;
+        .map_err(|e| classify_io_error(&e, &init.method, &url_str, connect_timeout))?;
         let ticket = env.next_ticket.get().wrapping_add(1);
         env.next_ticket.set(ticket);
         env.preconnected.borrow_mut().entry(win_addr).or_default().push((ticket, io));
@@ -759,21 +868,11 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
         break;
       }
     }
-    let mut resp = last_res.ok_or_else(|| net_err(&init.method, &url_str, "no target addresses attempted"))??.map_err(|e| match &*e {
-      ClientError::Timeout => HttpError::timeout(&init.method, &url_str, req_timeout.unwrap_or(0)),
-      ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io_e)) | ntex::client::error::ConnectError::Resolver(io_e)) => match io_e.kind() {
-        io::ErrorKind::TimedOut => HttpError::timeout(&init.method, &url_str, connect_timeout.unwrap_or(0)),
-        _ => {
-          let s = io_e.to_string();
-          if s.starts_with(SSRF_BLOCKED_PREFIX) { HttpError::config_error(s) } else { net_err(&init.method, &url_str, s) }
-        }
-      },
-      other if format!("{other:?}").contains("TimedOut") => HttpError::timeout(&init.method, &url_str, connect_timeout.unwrap_or(0)),
-      other => net_err(&init.method, &url_str, other.to_string()),
-    })?;
+    let mut resp =
+      last_res.ok_or_else(|| net_err(&init.method, &url_str, "no target addresses attempted"))??.map_err(|e| classify_client_error(&e, &init.method, &url_str, req_timeout, connect_timeout))?;
     ensure!(
       !resp.headers().get_all(&TRANSFER_ENCODING).any(|v| !v.to_str().is_ok_and(|s| s.trim().eq_ignore_ascii_case("chunked"))),
-      net_err(&init.method, &url_str, "unsupported Transfer-Encoding header")
+      HttpError::with_code(HttpErrorCode::ProtocolError, &init.method, &url_str, "unsupported Transfer-Encoding header", None)
     );
     use ntex::http::Version as V;
     let http_version = [(V::HTTP_09, HttpVersion::Http09), (V::HTTP_10, HttpVersion::Http10), (V::HTTP_11, HttpVersion::Http11), (V::HTTP_2, HttpVersion::Http2), (V::HTTP_3, HttpVersion::Http3)]
@@ -817,7 +916,7 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
         }
       }
       Some(Some(Ok(_))) => {}
-      Some(Some(Err(e))) => break immediate_err = Some(net_err(&init.method, &url_str, e.to_string())),
+      Some(Some(Err(e))) => break immediate_err = Some(classify_payload_error(&e, &init.method, &url_str, init.body_timeout)),
     }
   }
   let set_body = |out: &mut HttpResponse, mut b: ResponseBody| (b.set_declared_content_length(decl_len), out.body = b).1;
@@ -868,7 +967,7 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
         }
       }
       Ok(Some(Some(Ok(_)))) => {}
-      Ok(Some(Some(Err(e)))) => return permit.send(Err(net_err(&init.method, &url_str, e.to_string()))),
+      Ok(Some(Some(Err(e)))) => return permit.send(Err(classify_payload_error(&e, &init.method, &url_str, bt))),
       Err(e) => return permit.send(Err(e)),
     }
   }

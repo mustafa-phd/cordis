@@ -1,5 +1,5 @@
 use crate::body::{ChunkBatch, CompressionEncoding, HttpResponse, NativeBytesWriter, ResponseBody, native_to_bytes};
-use crate::error::HttpError;
+use crate::error::{HttpError, HttpErrorCode};
 use bytes::Bytes;
 use futures_util::stream::{self, Stream, StreamExt};
 use std::io::{self, Write};
@@ -42,7 +42,7 @@ fn brotli_run_chunk<A8: brotli::Allocator<u8>, A32: brotli::Allocator<u32>, AHC:
     let dst = if allow == 0 { &mut probe[..] } else { &mut tmp[..allow] };
     let (mut avail_in, mut avail_out, mut out_off, mut total_out) = (input.len() - in_pos, dst.len(), 0usize, 0usize);
     let res = brotli::BrotliDecompressStream(&mut avail_in, &mut in_pos, input, &mut avail_out, &mut out_off, dst, &mut total_out, state);
-    ensure!(!(allow == 0 && out_off > 0), dec_msg(b.reason));
+    ensure!(!(allow == 0 && out_off > 0), b.err());
     if out_off > 0 {
       b.consume(out_off)?;
       b.rem.filter(|_| out.capacity() < out.len() + out_off).into_iter().for_each(|rem| out.reserve_exact(out.capacity().max(256).min(out_off.saturating_add(rem)).max(out_off)));
@@ -50,7 +50,7 @@ fn brotli_run_chunk<A8: brotli::Allocator<u8>, A32: brotli::Allocator<u32>, AHC:
     }
     match res {
       brotli::BrotliResult::ResultSuccess => return Ok((in_pos, true, false)),
-      brotli::BrotliResult::NeedsMoreOutput => ensure!(allow > 0, dec_msg(b.reason)),
+      brotli::BrotliResult::NeedsMoreOutput => ensure!(allow > 0, b.err()),
       brotli::BrotliResult::NeedsMoreInput => return if finish { Err(dec_msg("decompress: brotli truncated")) } else { Ok((in_pos, false, false)) },
       brotli::BrotliResult::ResultFailure => return Err(dec_msg("decompress: invalid brotli stream")),
     }
@@ -116,27 +116,33 @@ struct Budget {
   dec_out: usize,
   rem: Option<usize>,
   reason: &'static str,
+  code: HttpErrorCode,
 }
 impl Budget {
   fn new(max_body: Option<usize>, max_ratio: Option<usize>, comp_in: usize) -> Result<Self, HttpError> {
-    let mut b = Self { max_body, max_ratio, comp_in: 0, dec_out: 0, rem: None, reason: "" };
+    let mut b = Self { max_body, max_ratio, comp_in: 0, dec_out: 0, rem: None, reason: "", code: HttpErrorCode::DecodeError };
     b.add_input(comp_in).map(|()| b)
+  }
+  #[inline]
+  fn err(&self) -> HttpError {
+    HttpError::new(self.reason, Some(self.code), None, None, None, None, None)
   }
   fn add_input(&mut self, n: usize) -> Result<(), HttpError> {
     self.comp_in = self.comp_in.saturating_add(n);
-    ensure!(!self.max_body.is_some_and(|m| self.comp_in > m), dec_msg("compressed body exceeded max_body_bytes"));
-    let (cap, reason) = match (self.max_body, self.max_ratio.map(|r| self.comp_in.max(1).saturating_mul(r).max(64 * 1024))) {
-      (Some(m), r) if r.is_none_or(|r| m <= r) => (Some(m), "decompressed body exceeded max_body_bytes"),
-      (_, Some(r)) => (Some(r), "decompressed body exceeded safety ratio"),
-      _ => (None, ""),
+    ensure!(!self.max_body.is_some_and(|m| self.comp_in > m), HttpError::response_body_too_large("compressed body exceeded max_body_bytes"));
+    let (cap, reason, code) = match (self.max_body, self.max_ratio.map(|r| self.comp_in.max(1).saturating_mul(r).max(64 * 1024))) {
+      (Some(m), r) if r.is_none_or(|r| m <= r) => (Some(m), "decompressed body exceeded max_body_bytes", HttpErrorCode::ResponseBodyTooLarge),
+      (_, Some(r)) => (Some(r), "decompressed body exceeded safety ratio", HttpErrorCode::DecodeError),
+      _ => (None, "", HttpErrorCode::DecodeError),
     };
-    (self.reason, self.rem) = (reason, cap.map(|c| c.checked_sub(self.dec_out).ok_or_else(|| dec_msg(reason))).transpose()?);
+    (self.reason, self.code) = (reason, code);
+    self.rem = cap.map(|c| c.checked_sub(self.dec_out).ok_or_else(|| self.err())).transpose()?;
     Ok(())
   }
   #[inline(always)]
   fn consume(&mut self, n: usize) -> Result<(), HttpError> {
     if let Some(rem) = self.rem {
-      ensure!(n <= rem, dec_msg(self.reason));
+      ensure!(n <= rem, self.err());
       self.rem = Some(rem - n);
     }
     (self.dec_out = self.dec_out.saturating_add(n), Ok(())).1
@@ -177,7 +183,7 @@ fn zstd_run_chunk(
     let (mut ib, mut ob) = (InBuffer::around(if draining { &[] } else { &input[in_pos..] }), OutBuffer::around(if allow == 0 { &mut probe[..] } else { &mut tmp[..allow] }));
     let hint = dec.run(&mut ib, &mut ob).map_err(dec_err)?;
     let (consumed, written) = (ib.pos(), ob.pos());
-    ensure!(!(allow == 0 && written > 0), dec_msg(b.reason));
+    ensure!(!(allow == 0 && written > 0), b.err());
     if written > 0 {
       b.consume(written)?;
       out.extend_from_slice(&tmp[..written]);
@@ -193,7 +199,7 @@ fn zstd_run_chunk(
       break;
     } else if !draining {
       *in_frame = true;
-      ensure!(allow > 0 || consumed > 0, dec_msg(b.reason));
+      ensure!(allow > 0 || consumed > 0, b.err());
       ensure!(consumed > 0 || written > 0, dec_msg("decompress: stalled zstd stream"));
     }
   }
@@ -225,14 +231,14 @@ fn inflate_into(dec: &mut flate2::Decompress, input: &[u8], b: &mut Budget, out:
     let (consumed, written) = ((dec.total_in() - bi) as usize, (dec.total_out() - bo) as usize);
     in_pos += consumed;
     if at_cap {
-      ensure!(written == 0, dec_msg(b.reason));
+      ensure!(written == 0, b.err());
     } else {
       b.consume(written)?;
     }
     bail_if!(status == flate2::Status::StreamEnd, Ok((in_pos, true, false)));
     bail_if!(at_cap && !finish_on_eof && in_pos >= input.len(), Ok((in_pos, false, false)));
     if at_cap {
-      ensure!(consumed > 0, dec_msg(if finish_on_eof { "decompress: truncated stream" } else { b.reason }));
+      ensure!(consumed > 0, if finish_on_eof { dec_msg("decompress: truncated stream") } else { b.err() });
       continue;
     }
     bail_if!(inline_cap.is_some_and(|ic| out.len() >= ic), Ok((in_pos, false, true)));
@@ -429,7 +435,7 @@ fn decompress_bytes_with_budget(enc: CompressionEncoding, data: &[u8], mut b: Bu
 fn decompress_zstd_tls_single(data: &[u8], b: Budget) -> Option<Result<Vec<u8>, HttpError>> {
   bail_if!(zstd::zstd_safe::find_frame_compressed_size(data).ok()? != data.len(), None);
   let csz = zstd::zstd_safe::get_frame_content_size(data).ok()??;
-  bail_if!(b.rem.is_some_and(|rem| csz > rem as u64), Some(Err(dec_msg(b.reason))));
+  bail_if!(b.rem.is_some_and(|rem| csz > rem as u64), Some(Err(b.err())));
   let target_len = usize::try_from(csz).ok().filter(|&n| n <= MAX_DECOMPRESS_PREALLOC)?;
   Some(with_tls_slot!(
     TLS_ZSTD_DEC: zstd::bulk::Decompressor<'static>,
@@ -460,7 +466,15 @@ fn try_decompress_inline(enc: CompressionEncoding, data: &[u8], max_body: Option
   let budget = Budget::new(max_body, max_ratio, data.len())?;
   let probe = !budget.rem.is_some_and(|r| r <= INLINE_DECOMPRESS_BUDGET_LIMIT);
   let ib = if probe {
-    Budget { max_body: Some(INLINE_DECOMPRESS_BUDGET_LIMIT), max_ratio: None, comp_in: data.len(), dec_out: 0, rem: Some(INLINE_DECOMPRESS_BUDGET_LIMIT), reason: INLINE_OFFLOAD_SENTINEL }
+    Budget {
+      max_body: Some(INLINE_DECOMPRESS_BUDGET_LIMIT),
+      max_ratio: None,
+      comp_in: data.len(),
+      dec_out: 0,
+      rem: Some(INLINE_DECOMPRESS_BUDGET_LIMIT),
+      reason: INLINE_OFFLOAD_SENTINEL,
+      code: HttpErrorCode::DecodeError,
+    }
   } else {
     budget
   };

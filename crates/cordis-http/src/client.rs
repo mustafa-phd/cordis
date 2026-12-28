@@ -125,8 +125,11 @@ impl<'a> HopCtx<'a> {
   #[inline]
   fn check_scheme(&self, cur_url: &Url, block_private_ips: bool) -> Result<(), HttpError> {
     let s = cur_url.scheme();
-    ensure!(matches!(s, "http" | "https"), HttpError::config_error(if block_private_ips { format!("{SSRF_BLOCKED_PREFIX} disallowed scheme '{s}'") } else { format!("unsupported URL scheme '{s}'") }));
-    (ensure!(!self.eff(|c| c.https_only).unwrap_or(false) || s.eq_ignore_ascii_case("https"), HttpError::config_error(format!("HTTPS required by https_only policy (got scheme '{s}')"))), Ok(())).1
+    ensure!(
+      matches!(s, "http" | "https"),
+      if block_private_ips { HttpError::policy_denied(format!("{SSRF_BLOCKED_PREFIX} disallowed scheme '{s}'")) } else { HttpError::config_error(format!("unsupported URL scheme '{s}'")) }
+    );
+    (ensure!(!self.eff(|c| c.https_only).unwrap_or(false) || s.eq_ignore_ascii_case("https"), HttpError::policy_denied(format!("HTTPS required by https_only policy (got scheme '{s}')"))), Ok(())).1
   }
   #[inline]
   fn finalize(self, resp: HttpResponse, method: String, url: Cow<'_, Url>, max_body: Option<usize>) -> Result<HttpResponse, HttpError> {

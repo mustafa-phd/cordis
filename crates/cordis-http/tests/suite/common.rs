@@ -116,7 +116,7 @@ pub fn expect_err_code<T: std::fmt::Debug>(res: Result<T, HttpError>, expected: 
 }
 
 pub fn assert_ssrf_blocked(err: &HttpError) {
-  assert_err_code_msg(err, HttpErrorCode::ConfigError, SSRF_BLOCKED_PREFIX);
+  assert_err_code_msg(err, HttpErrorCode::PolicyDenied, SSRF_BLOCKED_PREFIX);
 }
 
 pub async fn closed_ephemeral_port() -> u16 {

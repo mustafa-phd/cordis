@@ -22,13 +22,25 @@ pub enum HttpErrorCode {
   DecodeError,
   RedirectError,
   Aborted,
+  PolicyDenied,
+  DnsError,
+  ConnectionRefused,
+  TlsCertificateError,
+  TlsProtocolError,
+  RequestBodyTooLarge,
+  ResponseBodyTooLarge,
+  HeaderSectionTooLarge,
+  ProtocolError,
 }
 impl HttpErrorCode {
   pub fn as_str(self) -> &'static str {
-    ["TIMEOUT", "STATUS_ERROR", "NETWORK_ERROR", "CONFIG_ERROR", "DECODE_ERROR", "REDIRECT_ERROR", "ABORTED"][self as usize]
+    [
+      "TIMEOUT", "STATUS_ERROR", "NETWORK_ERROR", "CONFIG_ERROR", "DECODE_ERROR", "REDIRECT_ERROR", "ABORTED", "POLICY_DENIED", "DNS_ERROR", "CONNECTION_REFUSED", "TLS_CERTIFICATE_ERROR",
+      "TLS_PROTOCOL_ERROR", "REQUEST_BODY_TOO_LARGE", "RESPONSE_BODY_TOO_LARGE", "HEADER_SECTION_TOO_LARGE", "PROTOCOL_ERROR",
+    ][self as usize]
   }
   pub fn is_retryable(self) -> bool {
-    matches!(self, Self::Timeout | Self::NetworkError)
+    matches!(self, Self::Timeout | Self::NetworkError | Self::DnsError | Self::ConnectionRefused)
   }
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,8 +83,35 @@ macro_rules! err_fns {
 }
 impl HttpError {
   err_fns!(
-    simple: [config_error => ConfigError, decode_error => DecodeError, invalid_url => ConfigError, aborted => Aborted];
-    pred: [is_timeout => Timeout, is_status => StatusError, is_redirect => RedirectError, is_decode => DecodeError, is_network => NetworkError, is_config => ConfigError, is_aborted => Aborted];
+    simple: [
+      config_error => ConfigError,
+      decode_error => DecodeError,
+      invalid_url => ConfigError,
+      aborted => Aborted,
+      policy_denied => PolicyDenied,
+      request_body_too_large => RequestBodyTooLarge,
+      response_body_too_large => ResponseBodyTooLarge,
+      header_section_too_large => HeaderSectionTooLarge,
+      protocol_error => ProtocolError
+    ];
+    pred: [
+      is_timeout => Timeout,
+      is_status => StatusError,
+      is_redirect => RedirectError,
+      is_decode => DecodeError,
+      is_network => NetworkError,
+      is_config => ConfigError,
+      is_aborted => Aborted,
+      is_policy_denied => PolicyDenied,
+      is_dns => DnsError,
+      is_connection_refused => ConnectionRefused,
+      is_tls_certificate => TlsCertificateError,
+      is_tls_protocol => TlsProtocolError,
+      is_request_body_too_large => RequestBodyTooLarge,
+      is_response_body_too_large => ResponseBodyTooLarge,
+      is_header_section_too_large => HeaderSectionTooLarge,
+      is_protocol => ProtocolError
+    ];
     meta_copy: [code: Option<HttpErrorCode>, status: Option<u16>, timeout_ms: Option<u64>];
     meta_str: [method, url]
   );
@@ -105,9 +144,12 @@ impl HttpError {
     let (m, c) = (method.into(), sanitize_url(url));
     Self::new(format!("HTTP request timed out after {ms}ms: {m} {c}"), Some(HttpErrorCode::Timeout), None, Some(m), Some(c), None, Some(ms))
   }
-  pub fn network(method: impl Into<String>, url: &str, reason: impl Into<String>, cause: Option<Arc<dyn std::error::Error + Send + Sync + 'static>>) -> Self {
+  pub fn with_code(code: HttpErrorCode, method: impl Into<String>, url: &str, reason: impl Into<String>, cause: Option<Arc<dyn std::error::Error + Send + Sync + 'static>>) -> Self {
     let (m, c, r) = (method.into(), sanitize_url(url), reason.into());
-    Self { cause, ..Self::new(format!("HTTP network error for {m} {c}: {r}"), Some(HttpErrorCode::NetworkError), None, Some(m), Some(c), None, None) }
+    Self { cause, ..Self::new(format!("HTTP network error for {m} {c}: {r}"), Some(code), None, Some(m), Some(c), None, None) }
+  }
+  pub fn network(method: impl Into<String>, url: &str, reason: impl Into<String>, cause: Option<Arc<dyn std::error::Error + Send + Sync + 'static>>) -> Self {
+    Self::with_code(HttpErrorCode::NetworkError, method, url, reason, cause)
   }
   pub fn redirect_error(method: impl Into<String>, url: &str, reason: impl Into<String>) -> Self {
     let (m, c, r) = (method.into(), sanitize_url(url), reason.into());

@@ -395,7 +395,7 @@ fn headers_override_delta_overlay_retain_and_shared_codec() {
     for enc in [CompressionEncoding::Gzip, CompressionEncoding::Deflate, CompressionEncoding::Br, CompressionEncoding::Zstd] {
       let c = codec::compress_bytes(enc, &payload).unwrap();
       assert_eq!(codec::decompress_bytes(enc, &c, None, None).unwrap(), payload);
-      assert_eq!(codec::decompress_bytes(enc, &c, Some(1024), None).unwrap_err().code(), Some(HttpErrorCode::DecodeError));
+      assert_eq!(codec::decompress_bytes(enc, &c, Some(1024), None).unwrap_err().code(), Some(HttpErrorCode::ResponseBodyTooLarge));
       assert_eq!(codec::decompress_bytes(enc, &c, None, Some(2)).unwrap_err().code(), Some(HttpErrorCode::DecodeError));
     }
   }
@@ -458,10 +458,10 @@ async fn response_error_for_status_ref_chunk_and_into_stream() {
   for exp in [Some(Bytes::from_static(b"one")), Some(Bytes::from_static(b"two")), Some(Bytes::from_static(b"three")), None] {
     assert_eq!(multi.chunk().await.unwrap(), exp);
   }
-  assert_eq!(HttpResponse::new(200, "OK", b"0123456789".as_slice()).with_max_body_bytes(Some(5)).chunk().await.unwrap_err().code(), Some(HttpErrorCode::DecodeError));
+  assert_eq!(HttpResponse::new(200, "OK", b"0123456789".as_slice()).with_max_body_bytes(Some(5)).chunk().await.unwrap_err().code(), Some(HttpErrorCode::ResponseBodyTooLarge));
   let mut over = HttpResponse::streaming(200, "OK", stream::iter([Ok(Bytes::from_static(b"1234")), Ok(Bytes::from_static(b"5678"))])).with_max_body_bytes(Some(6));
   assert_eq!(over.chunk().await.unwrap(), Some(Bytes::from_static(b"1234")));
-  assert_eq!(over.chunk().await.unwrap_err().code(), Some(HttpErrorCode::DecodeError));
+  assert_eq!(over.chunk().await.unwrap_err().code(), Some(HttpErrorCode::ResponseBodyTooLarge));
   assert_eq!(over.chunk().await.unwrap(), None);
   let mut cancelled = HttpResponse::streaming(200, "OK", stream::iter([Ok(Bytes::from_static(b"first")), Ok(Bytes::from_static(b"second"))]));
   assert_eq!(cancelled.chunk().await.unwrap(), Some(Bytes::from_static(b"first")));
@@ -500,14 +500,14 @@ async fn response_error_for_status_ref_chunk_and_into_stream() {
   body.set_declared_content_length(Some(10));
   let mut s = body.into_stream();
   assert!(dropped.load(Ordering::SeqCst) && polls.load(Ordering::SeqCst) == 0);
-  assert_eq!(s.next().await.unwrap().unwrap_err().code(), Some(HttpErrorCode::DecodeError));
+  assert_eq!(s.next().await.unwrap().unwrap_err().code(), Some(HttpErrorCode::ResponseBodyTooLarge));
   assert!(s.next().await.is_none());
 
   let (ds2, polls2, dropped2) = mk(vec![Ok(Bytes::from_static(b"1234")), Ok(Bytes::from_static(b"5678")), Ok(Bytes::from_static(b"extra"))]);
   let mut s2 = HttpResponse::streaming(200, "OK", ds2).with_max_body_bytes(Some(6)).stream();
   assert_eq!(s2.next().await.unwrap().unwrap().as_ref(), b"1234");
   assert!(!dropped2.load(Ordering::SeqCst));
-  assert_eq!(s2.next().await.unwrap().unwrap_err().code(), Some(HttpErrorCode::DecodeError));
+  assert_eq!(s2.next().await.unwrap().unwrap_err().code(), Some(HttpErrorCode::ResponseBodyTooLarge));
   assert!(dropped2.load(Ordering::SeqCst) && s2.next().await.is_none() && polls2.load(Ordering::SeqCst) == 2);
 
   let (ds3, _, dropped3) = mk(vec![Err(HttpError::network("GET", "http://example.com/", "boom", None)), Ok(Bytes::from_static(b"after"))]);
@@ -1130,7 +1130,7 @@ http_test!(builder_options_and_live_error_predicates, {
   assert_eq!(http.get("/redir").redirect(RedirectMode::Manual).send().await.unwrap().status, 302);
   let rerr = expect_err_code(http.get("/redir").redirect(RedirectMode::Follow).max_redirects(0).send().await, HttpErrorCode::RedirectError);
   assert!(rerr.is_redirect() && !rerr.is_retryable());
-  expect_err_code(http.get("/big").max_body_bytes(32).send().await.unwrap().bytes().await, HttpErrorCode::DecodeError);
+  expect_err_code(http.get("/big").max_body_bytes(32).send().await.unwrap().bytes().await, HttpErrorCode::ResponseBodyTooLarge);
   assert_eq!(http.get("/flaky").retry(RetryConfig::new().max_retries(2).delay(5).backoff_factor(1.0).max_delay(20).jitter(false)).send().await.unwrap().text().await.unwrap(), "ok:2");
   let serr = http.get("/status").send().await.unwrap().error_for_status().unwrap_err();
   assert!(serr.is_status() && !serr.is_retryable() && serr.status() == Some(404));
@@ -1148,7 +1148,7 @@ http_test!(builder_options_and_live_error_predicates, {
   let terr = http.get("/slow").timeout(50).send().await.unwrap_err();
   assert!(terr.is_timeout() && terr.is_retryable());
   let nerr = http.get(format!("http://127.0.0.1:{}/unreachable", closed_ephemeral_port().await)).send().await.unwrap_err();
-  assert!(nerr.is_network() && nerr.is_retryable());
+  assert!(nerr.is_connection_refused() && nerr.is_retryable());
 });
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
@@ -1411,14 +1411,14 @@ http_test!(consumer_body_limit_rejects_oversized_without_retrying, {
     .spawn()
     .await;
   let (_ctx, http) = http_client(HttpConfig::new().base_url(server.url()).max_body_bytes(64).retry(RetryConfig::new().max_retries(3).delay(1)));
-  expect_err_code(http.request("/cl", req()).await.unwrap().bytes().await, HttpErrorCode::DecodeError);
-  expect_err_code(http.request("/cl", req()).await.unwrap().text().await, HttpErrorCode::DecodeError);
+  expect_err_code(http.request("/cl", req()).await.unwrap().bytes().await, HttpErrorCode::ResponseBodyTooLarge);
+  expect_err_code(http.request("/cl", req()).await.unwrap().text().await, HttpErrorCode::ResponseBodyTooLarge);
   #[cfg(feature = "json")]
   {
-    expect_err_code(http.request("/cl", req()).await.unwrap().json::<serde_json::Value>().await, HttpErrorCode::DecodeError);
-    expect_err_code(http.request("/cl", req()).await.unwrap().json_bytes().await, HttpErrorCode::DecodeError);
+    expect_err_code(http.request("/cl", req()).await.unwrap().json::<serde_json::Value>().await, HttpErrorCode::ResponseBodyTooLarge);
+    expect_err_code(http.request("/cl", req()).await.unwrap().json_bytes().await, HttpErrorCode::ResponseBodyTooLarge);
   }
-  expect_err_code(http.request("/chunked", req()).await.unwrap().text().await, HttpErrorCode::DecodeError);
+  expect_err_code(http.request("/chunked", req()).await.unwrap().text().await, HttpErrorCode::ResponseBodyTooLarge);
   assert_eq!(attempts.load(Ordering::SeqCst), if cfg!(feature = "json") { 5 } else { 3 });
   assert_eq!(req_bytes(&http, "/cl", req().max_body_bytes(0)).await.len(), 256);
   assert_eq!(req_bytes(&http.extend(HttpConfig::new().max_body_bytes(512)), "/cl", req()).await.len(), 256);
@@ -1758,7 +1758,7 @@ async fn fluent_config_builders_timeout_drop_and_connect_codec() {
   for &raw_resp in &[b"HTTP/2.0 200 OK\r\n\r\n".as_slice(), b"HTTP/1.1 200 OK\nX-Bare: 1\r\n\r\n", b"HTTP/1.1 200 OK\r\nBad Header: 1\r\n\r\n", b"HTTP/1.1 99 OK\r\n\r\n"] {
     let proxy = spawn_raw_once_server(raw_resp.to_vec()).await;
     let (ctx, http) = single_worker_http(HttpConfig::new().proxy(ProxyConfig::http(proxy.url())));
-    assert_err_code(&http.get("https://example.invalid:443/test").send().await.unwrap_err(), HttpErrorCode::NetworkError);
+    assert_err_code(&http.get("https://example.invalid:443/test").send().await.unwrap_err(), HttpErrorCode::DnsError);
     ctx.fiber().dispose().await.unwrap();
   }
 }
@@ -2005,7 +2005,7 @@ async fn unified_redirect_state_machine_first_hop_and_multi_hop() {
       "hook-rejected",
     );
     for p in ["/limit-first", "/limit-multi"] {
-      assert_err_code(&http.get(origin_a.url_for(p)).max_body_bytes(10).send().await.unwrap().bytes().await.unwrap_err(), HttpErrorCode::DecodeError);
+      assert_err_code(&http.get(origin_a.url_for(p)).max_body_bytes(10).send().await.unwrap().bytes().await.unwrap_err(), HttpErrorCode::ResponseBodyTooLarge);
     }
     assert_eq!(http.get(origin_a.url_for("/limit-ok-multi")).max_body_bytes(10).send().await.unwrap().bytes().await.unwrap().as_ref(), b"01234");
     ctx.fiber().dispose().await.unwrap();
@@ -2142,7 +2142,7 @@ http_test!(codec_multiframe_stacked_budget_and_bombs, {
   for p in ["/empty-flood", "/frame-flood"] {
     assert_eq!(http.get(p).send().await.unwrap().bytes().await.unwrap_err().code(), Some(HttpErrorCode::DecodeError));
   }
-  assert_eq!(http.get("/stacked-bomb").max_body_bytes(8 * 1024).send().await.unwrap().bytes().await.unwrap_err().code(), Some(HttpErrorCode::DecodeError));
+  assert_eq!(http.get("/stacked-bomb").max_body_bytes(8 * 1024).send().await.unwrap().bytes().await.unwrap_err().code(), Some(HttpErrorCode::ResponseBodyTooLarge));
   let ticked = Arc::new(AtomicUsize::new(0));
   let tb = Arc::clone(&ticked);
   let bg = tokio::spawn(async move {
@@ -2155,7 +2155,7 @@ http_test!(codec_multiframe_stacked_budget_and_bombs, {
   assert_eq!(http.get("/stacked-2").max_body_bytes(tight_2).max_decompression_ratio(1).send().await.unwrap().bytes().await.unwrap().as_ref(), payload.as_slice());
   assert_eq!(http.get("/stacked-4").max_body_bytes(tight_4).max_decompression_ratio(2).send().await.unwrap().bytes().await.unwrap().as_ref(), payload.as_slice());
   for p in ["/outer-bomb", "/inner-bomb"] {
-    assert_eq!(http.get(p).max_body_bytes(16 * 1024).max_decompression_ratio(0).send().await.unwrap().bytes().await.unwrap_err().code(), Some(HttpErrorCode::DecodeError));
+    assert_eq!(http.get(p).max_body_bytes(16 * 1024).max_decompression_ratio(0).send().await.unwrap().bytes().await.unwrap_err().code(), Some(HttpErrorCode::ResponseBodyTooLarge));
     assert_eq!(http.get(p).max_body_bytes(512 * 1024).max_decompression_ratio(10).send().await.unwrap().bytes().await.unwrap_err().code(), Some(HttpErrorCode::DecodeError));
   }
   ctx.fiber().dispose().await.unwrap();
@@ -2172,7 +2172,8 @@ fn codec_forged_zstd_deflate_limits_and_buffer_cap() {
       f.extend_from_slice(&claimed.to_le_bytes());
       f.extend_from_slice(if trunc { &[0x01][..] } else { &[0x01, 0x00, 0x00][..] });
       for (mb, mr) in [(None, None), (Some(1024), None), (None, Some(10))] {
-        assert_eq!(codec::decompress_bytes(CompressionEncoding::Zstd, &f, mb, mr).unwrap_err().code(), Some(HttpErrorCode::DecodeError));
+        let exp = if mb.is_some() && !trunc && claimed < u64::MAX { HttpErrorCode::ResponseBodyTooLarge } else { HttpErrorCode::DecodeError };
+        assert_eq!(codec::decompress_bytes(CompressionEncoding::Zstd, &f, mb, mr).unwrap_err().code(), Some(exp));
       }
     }
   }
@@ -2181,7 +2182,7 @@ fn codec_forged_zstd_deflate_limits_and_buffer_cap() {
     let c = codec::compress_bytes(CompressionEncoding::Zstd, &p).unwrap();
     assert_eq!(codec::decompress_bytes(CompressionEncoding::Zstd, &c, None, None).unwrap(), p);
     assert_eq!(codec::decompress_bytes(CompressionEncoding::Zstd, &c, Some(size), None).unwrap(), p);
-    assert_eq!(codec::decompress_bytes(CompressionEncoding::Zstd, &c, Some(size - 1), None).unwrap_err().code(), Some(HttpErrorCode::DecodeError));
+    assert_eq!(codec::decompress_bytes(CompressionEncoding::Zstd, &c, Some(size - 1), None).unwrap_err().code(), Some(HttpErrorCode::ResponseBodyTooLarge));
   }
   // Deflate trailing empty blocks exact limit
   let deflate_trailing = |payload: &[u8], zlib: bool, finish: bool| {
@@ -2215,7 +2216,11 @@ fn codec_forged_zstd_deflate_limits_and_buffer_cap() {
   p4k1.push(b'X');
   for zlib in [false, true] {
     assert_eq!(codec::decompress_bytes(CompressionEncoding::Deflate, &deflate_trailing(&p4k, zlib, true), Some(LIM), None).unwrap(), p4k);
-    assert_err_code_msg(&codec::decompress_bytes(CompressionEncoding::Deflate, &deflate_trailing(&p4k1, zlib, true), Some(LIM), None).unwrap_err(), HttpErrorCode::DecodeError, "max_body_bytes");
+    assert_err_code_msg(
+      &codec::decompress_bytes(CompressionEncoding::Deflate, &deflate_trailing(&p4k1, zlib, true), Some(LIM), None).unwrap_err(),
+      HttpErrorCode::ResponseBodyTooLarge,
+      "max_body_bytes",
+    );
     assert_eq!(codec::decompress_bytes(CompressionEncoding::Deflate, &deflate_trailing(&p4k, zlib, false), Some(LIM), None).unwrap_err().code(), Some(HttpErrorCode::DecodeError));
   }
   let mut crc = flate2::Crc::new();
@@ -2236,7 +2241,7 @@ fn codec_forged_zstd_deflate_limits_and_buffer_cap() {
     for ov in [&over1, &bomb] {
       assert_err_code_msg(
         &codec::decompress_bytes(enc, &codec::compress_bytes(enc, ov).unwrap(), Some(cap_lim), Some(0)).unwrap_err(),
-        HttpErrorCode::DecodeError,
+        HttpErrorCode::ResponseBodyTooLarge,
         "decompressed body exceeded max_body_bytes",
       );
     }
@@ -2332,7 +2337,7 @@ http_test!(zstd_streaming_eof_drains_buffered_output_and_enforces_limits, {
   }
   // Budget enforcement at EOF drain (max_body_bytes exact vs -1, and ratio bomb)
   assert_eq!(http.get("http://zstd.test/96k-one").max_body_bytes(p96.len()).send().await.unwrap().bytes().await.unwrap().as_ref(), p96.as_slice());
-  assert_err_code(&http.get("http://zstd.test/96k-one").max_body_bytes(p96.len() - 1).send().await.unwrap().bytes().await.unwrap_err(), HttpErrorCode::DecodeError);
+  assert_err_code(&http.get("http://zstd.test/96k-one").max_body_bytes(p96.len() - 1).send().await.unwrap().bytes().await.unwrap_err(), HttpErrorCode::ResponseBodyTooLarge);
   assert_err_code(&http.get("http://zstd.test/300k-one").max_decompression_ratio(100).send().await.unwrap().bytes().await.unwrap_err(), HttpErrorCode::DecodeError);
   // Genuinely truncated frames must still fail
   for path in ["/trunc-small", "/trunc-tail"] {
@@ -2527,12 +2532,12 @@ http_test!(decompress_bytes_layers_enforces_ratio_budget_and_error_reasons, {
   let gz_sample = Bytes::from(codec::compress_bytes(CompressionEncoding::Gzip, &sample).unwrap());
   assert_err_code_msg(
     &codec::decompress_bytes_layers(gz_sample.clone(), vec![CompressionEncoding::Gzip], Some(gz_sample.len() - 1), None).await.unwrap_err(),
-    HttpErrorCode::DecodeError,
+    HttpErrorCode::ResponseBodyTooLarge,
     "compressed body exceeded max_body_bytes",
   );
   assert_err_code_msg(
     &codec::decompress_bytes_layers(gz_sample.clone(), vec![CompressionEncoding::Deflate, CompressionEncoding::Gzip], Some(gz_sample.len() - 1), Some(10)).await.unwrap_err(),
-    HttpErrorCode::DecodeError,
+    HttpErrorCode::ResponseBodyTooLarge,
     "compressed body exceeded max_body_bytes",
   );
 
@@ -2550,7 +2555,11 @@ http_test!(decompress_bytes_layers_enforces_ratio_budget_and_error_reasons, {
       "decompressed body exceeded safety ratio",
     );
     assert_err_code_msg(&codec::decompress_bytes_layers(over_raw, vec![enc], None, Some(0)).await.unwrap_err(), HttpErrorCode::DecodeError, "decompressed body exceeded safety ratio");
-    assert_err_code_msg(&codec::decompress_bytes_layers(ok_raw, vec![enc], Some(32 * 1024), Some(0)).await.unwrap_err(), HttpErrorCode::DecodeError, "decompressed body exceeded max_body_bytes");
+    assert_err_code_msg(
+      &codec::decompress_bytes_layers(ok_raw, vec![enc], Some(32 * 1024), Some(0)).await.unwrap_err(),
+      HttpErrorCode::ResponseBodyTooLarge,
+      "decompressed body exceeded max_body_bytes",
+    );
   }
 
   let multi_ok = Bytes::from(codec::compress_bytes(CompressionEncoding::Zstd, &codec::compress_bytes(CompressionEncoding::Gzip, &floor_ok).unwrap()).unwrap());

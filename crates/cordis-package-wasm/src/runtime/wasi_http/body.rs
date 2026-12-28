@@ -207,7 +207,7 @@ fn map_stream_http_error(err: &HttpError, kind: BodyChannelKind) -> ErrorCode {
       ErrorCode::InternalError(None) => kind.aborted_err(),
       other => other,
     },
-    Some(HttpErrorCode::ConfigError | HttpErrorCode::StatusError) | None => map_http_error(err),
+    _ => map_http_error(err),
   }
 }
 pub(super) struct StreamingBodyInner {
