@@ -38,6 +38,7 @@ dependencies = [
  "cordis-integrity",
  "cordis-package-wasm",
  "serde",
+ "serde_json",
  "wit-bindgen",
 ]
 
@@ -58,7 +59,6 @@ dependencies = [
  "cordis-integrity",
  "postcard",
  "serde",
- "serde_json",
 ]
 
 [[package]]

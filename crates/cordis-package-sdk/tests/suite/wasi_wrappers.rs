@@ -1577,3 +1577,81 @@ fn wasi_http_dispatch_handler_strips_body_and_trailers_on_head() {
   assert_eq!((head_413.status_code(), head_413.body_text().unwrap(), head_413.header_value("content-type")), (413, "", Some(TEXT_CONTENT_TYPE)));
   assert!(head_413.trailers().is_none());
 }
+
+#[cfg(feature = "json")]
+#[test]
+fn wasi_http_and_kv_json_helpers_round_trips_and_error_paths() {
+  use cordis_package_sdk::wasi_http::{Json, Router};
+  use std::collections::BTreeMap;
+
+  let dto = ItemDto { id: 99, label: "json-widget".into() };
+
+  // 1. Request::body_json_value & Request::json round-trip + custom Content-Type preservation
+  let req = Request::post("/items").body_json_value(&dto).expect("encode json request");
+  assert_eq!(req.header_value("content-type"), Some(JSON_CONTENT_TYPE));
+  assert_eq!(req.json::<ItemDto>().expect("decode json request"), dto);
+
+  let custom_req = Request::put("/items/99").header("Content-Type", "application/vnd.cordis+json").body_json_value(&dto).expect("encode custom ct json");
+  assert_eq!(custom_req.header_value("content-type"), Some("application/vnd.cordis+json"));
+  assert_eq!(custom_req.json::<ItemDto>().expect("decode custom ct json"), dto);
+
+  // 2. Response::ok_json, Response::json_value, and Response::body_json round-trips
+  let ok_resp = Response::ok_json(&dto).expect("ok_json");
+  assert_eq!((ok_resp.status_code(), ok_resp.header_value("content-type")), (200, Some(JSON_CONTENT_TYPE)));
+  assert_eq!(ok_resp.body_json::<ItemDto>().expect("decode ok_json"), dto);
+
+  let created_resp = Response::json_value(201, &dto).expect("json_value");
+  assert_eq!((created_resp.status_code(), created_resp.header_value("content-type")), (201, Some(JSON_CONTENT_TYPE)));
+  assert_eq!(created_resp.body_json::<ItemDto>().expect("decode json_value"), dto);
+
+  // 3. Json<T> and (u16, Json<T>) IntoResponse directly and through Router
+  let wrapped = Json(dto.clone()).into_response();
+  assert_eq!((wrapped.status_code(), wrapped.header_value("content-type")), (200, Some(JSON_CONTENT_TYPE)));
+  assert_eq!(wrapped.body_json::<ItemDto>().expect("decode Json<T>"), dto);
+
+  let tuple_wrapped = (202, Json(dto.clone())).into_response();
+  assert_eq!((tuple_wrapped.status_code(), tuple_wrapped.header_value("content-type")), (202, Some(JSON_CONTENT_TYPE)));
+  assert_eq!(tuple_wrapped.body_json::<ItemDto>().expect("decode (u16, Json<T>)"), dto);
+
+  let mut router = Router::new();
+  router.post("/echo", |req, _| -> Result<(u16, Json<ItemDto>), HttpError> { Ok((201, Json(req.json::<ItemDto>()?))) });
+  let routed_ok = router.handle(Request::post("/echo").body_json_value(&dto).expect("req"));
+  assert_eq!((routed_ok.status_code(), routed_ok.header_value("content-type")), (201, Some(JSON_CONTENT_TYPE)));
+  assert_eq!(routed_ok.body_json::<ItemDto>().expect("routed decode"), dto);
+
+  // 4. Parse error paths & sanitized error responses
+  let bad_req = Request::post("/echo").body_json("{invalid");
+  let req_err = bad_req.json::<ItemDto>().expect_err("invalid json request");
+  assert!(matches!(req_err, HttpError::Json(_)));
+  assert!(req_err.to_string().starts_with("HTTP JSON error:"));
+
+  let bad_resp_err = Response::json("{invalid").body_json::<ItemDto>().expect_err("invalid json response");
+  assert!(matches!(bad_resp_err, HttpError::Json(_)));
+
+  let routed_err = router.handle(bad_req);
+  assert_eq!((routed_err.status_code(), routed_err.body_text().unwrap()), (500, "internal HTTP request error"));
+
+  // 5. Serialization failure paths (non-string map keys fail in serde_json)
+  let bad_map: BTreeMap<(u8, u8), u8> = BTreeMap::from([((1, 2), 3)]);
+  assert!(matches!(Request::post("/bad").body_json_value(&bad_map), Err(HttpError::Json(_))));
+  assert!(matches!(Response::ok_json(&bad_map), Err(HttpError::Json(_))));
+  assert!(matches!(Response::json_value(201, &bad_map), Err(HttpError::Json(_))));
+
+  let sanitized = Json(bad_map).into_response();
+  assert_eq!((sanitized.status_code(), sanitized.body_text().unwrap()), (500, "internal HTTP request error"));
+
+  // 6. KV JSON error paths and method signatures
+  let ser_err = serde_json::from_slice::<ItemDto>(b"{bad").expect_err("json parse err");
+  let kv_err = kv::KvError::from(ser_err);
+  assert!(matches!(kv_err, kv::KvError::Json(_)));
+  assert!(kv_err.to_string().starts_with("key-value JSON error:"));
+  let cas_err = kv::CasError::from(kv_err.clone());
+  assert!(matches!(cas_err, kv::CasError::StoreError(kv::KvError::Json(_))));
+  assert_eq!(cas_err.to_string(), kv_err.to_string());
+
+  // Verify Store and Cas JSON helper signatures compile
+  let _: fn(&kv::Store, &str) -> Result<Option<ItemDto>, kv::KvError> = kv::Store::get_json::<ItemDto>;
+  let _: fn(&kv::Store, &str, &ItemDto) -> Result<(), kv::KvError> = kv::Store::set_json::<ItemDto>;
+  let _: fn(&kv::Cas) -> Result<Option<ItemDto>, kv::KvError> = kv::Cas::current_json::<ItemDto>;
+  let _: fn(kv::Cas, &ItemDto) -> Result<(), kv::CasError> = kv::Cas::swap_json::<ItemDto>;
+}

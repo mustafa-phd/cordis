@@ -546,6 +546,7 @@ dependencies = [
  "cordis-package-wasm",
  "postcard",
  "serde",
+ "serde_json",
  "wit-bindgen",
 ]
 

@@ -65,10 +65,18 @@ impl From<&str> for Method {
 pub enum HttpError {
   InvalidHeader(String),
   InvalidStatus(u16),
-  BodyTooLarge { size: usize, limit: usize },
-  RequestBodyTooLarge { size: usize, limit: usize },
+  BodyTooLarge {
+    size: usize,
+    limit: usize,
+  },
+  RequestBodyTooLarge {
+    size: usize,
+    limit: usize,
+  },
   PayloadTooLarge,
   Codec(GuestError),
+  #[cfg(feature = "json")]
+  Json(String),
   Utf8(String),
   Transport(String),
   Unsupported(&'static str),
@@ -94,6 +102,8 @@ impl fmt::Display for HttpError {
       Self::RequestBodyTooLarge { size, limit } => write!(f, "HTTP request body size {size} bytes exceeds limit of {limit} bytes"),
       Self::PayloadTooLarge => f.write_str("HTTP request body exceeds maximum allowed size"),
       Self::Codec(e) => write!(f, "HTTP codec error: {e}"),
+      #[cfg(feature = "json")]
+      Self::Json(m) => write!(f, "HTTP JSON error: {m}"),
       Self::Utf8(m) => write!(f, "invalid UTF-8 in HTTP body: {m}"),
       Self::Transport(m) => write!(f, "HTTP transport error: {m}"),
       Self::Unsupported(m) => f.write_str(m),
@@ -109,6 +119,18 @@ macro_rules! impl_http_errors {
   };
 }
 impl_http_errors! { GuestError => |e| Self::Codec(e); Utf8Error => |e| Self::Utf8(e.to_string()); String => |e| Self::Other(e); &str => |e| Self::Other(String::from(e)); }
+#[cfg(feature = "json")]
+impl From<serde_json::Error> for HttpError {
+  fn from(e: serde_json::Error) -> Self {
+    Self::Json(e.to_string())
+  }
+}
+#[cfg(feature = "json")]
+impl IntoErrorResponse for serde_json::Error {
+  fn into_error_response(self) -> Response {
+    HttpError::from(self).to_response()
+  }
+}
 fn transport_err(msg: &str) -> HttpError {
   HttpError::Transport(String::from(msg))
 }
@@ -146,7 +168,7 @@ macro_rules! impl_http_header_methods {
   (@ref $($fn:ident($($a:ident : $t:ty),*) -> $ret:ty => $op:ident($($c:expr),*);)*) => { $(pub fn $fn(&self, $($a: $t),*) -> $ret { self.headers.$op($($c),*) })* };
 }
 macro_rules! impl_http_body_methods {
-  ($text_fn:ident, $postcard_fn:ident) => {
+  ($text_fn:ident, $postcard_fn:ident, $json_fn:ident) => {
     pub fn body(mut self, body: impl Into<Vec<u8>>) -> Self {
       self.body = body.into();
       self
@@ -162,6 +184,10 @@ macro_rules! impl_http_body_methods {
     }
     pub fn $postcard_fn<T: DeserializeOwned>(&self) -> Result<T, HttpError> {
       decode(&self.body).map_err(HttpError::Codec)
+    }
+    #[cfg(feature = "json")]
+    pub fn $json_fn<T: DeserializeOwned>(&self) -> Result<T, HttpError> {
+      serde_json::from_slice(&self.body).map_err(HttpError::from)
     }
   };
 }
@@ -386,11 +412,15 @@ impl Request {
   pub fn body_json(self, json: impl Into<String>) -> Self {
     self.body_with_ct(JSON_CONTENT_TYPE, json.into().into_bytes())
   }
+  #[cfg(feature = "json")]
+  pub fn body_json_value<T: Serialize + ?Sized>(self, value: &T) -> Result<Self, HttpError> {
+    Ok(self.body_with_ct(JSON_CONTENT_TYPE, serde_json::to_vec(value)?))
+  }
   pub fn body_postcard<T: Serialize + ?Sized>(self, value: &T) -> Result<Self, HttpError> {
     Ok(self.body_with_ct(POSTCARD_CONTENT_TYPE, encode(value)?))
   }
   impl_method_constructors!(get => Get, head => Head, post => Post, put => Put, patch => Patch, delete => Delete, options => Options);
-  impl_http_body_methods!(text, postcard);
+  impl_http_body_methods!(text, postcard, json);
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response<B = Vec<u8>> {
@@ -441,7 +471,15 @@ impl Response {
   pub fn ok_postcard<T: Serialize + ?Sized>(value: &T) -> Result<Self, HttpError> {
     Self::postcard(200, value)
   }
-  impl_http_body_methods!(body_text, body_postcard);
+  #[cfg(feature = "json")]
+  pub fn json_value<T: Serialize + ?Sized>(status: u16, value: &T) -> Result<Self, HttpError> {
+    Ok(Self::new(status, serde_json::to_vec(value)?).header("content-type", JSON_CONTENT_TYPE))
+  }
+  #[cfg(feature = "json")]
+  pub fn ok_json<T: Serialize + ?Sized>(value: &T) -> Result<Self, HttpError> {
+    Self::json_value(200, value)
+  }
+  impl_http_body_methods!(body_text, body_postcard, body_json);
 }
 impl_response_builders!(
   raw ok => 200, created => 201;
@@ -474,6 +512,15 @@ impl<R: IntoResponse> IntoResponse for (u16, R) {
 impl<T: IntoResponse, E: IntoErrorResponse> IntoResponse for Result<T, E> {
   fn into_response(self) -> Response {
     self.map_or_else(IntoErrorResponse::into_error_response, IntoResponse::into_response)
+  }
+}
+#[cfg(feature = "json")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Json<T>(pub T);
+#[cfg(feature = "json")]
+impl<T: Serialize> IntoResponse for Json<T> {
+  fn into_response(self) -> Response {
+    Response::ok_json(&self.0).unwrap_or_else(|e| e.to_response())
   }
 }
 pub trait HttpHandler {

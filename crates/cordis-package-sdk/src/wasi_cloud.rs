@@ -43,6 +43,8 @@ pub mod kv {
     NoSuchStore,
     AccessDenied,
     Codec(GuestError),
+    #[cfg(feature = "json")]
+    Json(String),
     Utf8(String),
     Other(String),
   }
@@ -50,9 +52,17 @@ pub mod kv {
     Self::NoSuchStore => f.write_str("no such key-value store"),
     Self::AccessDenied => f.write_str("key-value store access denied"),
     Self::Codec(err) => write!(f, "key-value codec error: {err}"),
+    #[cfg(feature = "json")]
+    Self::Json(msg) => write!(f, "key-value JSON error: {msg}"),
     Self::Utf8(msg) => write!(f, "key-value UTF-8 error: {msg}"),
     Self::Other(msg) => f.write_str(msg),
   }; from GuestError => Self::Codec);
+  #[cfg(feature = "json")]
+  impl From<serde_json::Error> for KvError {
+    fn from(err: serde_json::Error) -> Self {
+      Self::Json(err.to_string())
+    }
+  }
   #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
   fn map_err(err: wit_kv::Error) -> KvError {
     match err {
@@ -94,11 +104,31 @@ pub mod kv {
     delete_many(&self, keys: &[impl AsRef<str>]) -> Result<(), KvError> { wit_batch::delete_many(&self.bucket, &keys.iter().map(|k| String::from(k.as_ref())).collect::<Vec<_>>()).map_err(map_err) }
   }
   macro_rules! kv_typed_ops {
-    ($get_str:ident, $get_pc:ident, $get_raw:ident; $set_str:ident, $set_pc:ident, $set_raw:ident, [$($amp:tt)?] $me:ident, $set_err:ty; ($($karg:ident : $kty:ty),*)) => {
-      pub fn $get_str(&self $(, $karg: $kty)*) -> Result<Option<String>, KvError> { self.$get_raw($($karg),*)?.map(|b| String::from_utf8(b).map_err(|e| KvError::Utf8(e.to_string()))).transpose() }
-      pub fn $get_pc<T: DeserializeOwned>(&self $(, $karg: $kty)*) -> Result<Option<T>, KvError> { self.$get_raw($($karg),*)?.map(|b| decode(&b).map_err(KvError::Codec)).transpose() }
-      pub fn $set_str($($amp)? $me $(, $karg: $kty)*, value: &str) -> Result<(), $set_err> { $me.$set_raw($($karg,)* value.as_bytes()) }
-      pub fn $set_pc<T: Serialize + ?Sized>($($amp)? $me $(, $karg: $kty)*, value: &T) -> Result<(), $set_err> { $me.$set_raw($($karg,)* &encode(value).map_err(KvError::Codec)?) }
+    (
+      $get_str:ident, $get_pc:ident, $get_json:ident, $get_raw:ident;
+      $set_str:ident, $set_pc:ident, $set_json:ident, $set_raw:ident,
+      [$($amp:tt)?] $me:ident, $set_err:ty; ($($karg:ident : $kty:ty),*)
+    ) => {
+      pub fn $get_str(&self $(, $karg: $kty)*) -> Result<Option<String>, KvError> {
+        self.$get_raw($($karg),*)?.map(|b| String::from_utf8(b).map_err(|e| KvError::Utf8(e.to_string()))).transpose()
+      }
+      pub fn $get_pc<T: DeserializeOwned>(&self $(, $karg: $kty)*) -> Result<Option<T>, KvError> {
+        self.$get_raw($($karg),*)?.map(|b| decode(&b).map_err(KvError::Codec)).transpose()
+      }
+      #[cfg(feature = "json")]
+      pub fn $get_json<T: DeserializeOwned>(&self $(, $karg: $kty)*) -> Result<Option<T>, KvError> {
+        self.$get_raw($($karg),*)?.map(|b| serde_json::from_slice(&b).map_err(KvError::from)).transpose()
+      }
+      pub fn $set_str($($amp)? $me $(, $karg: $kty)*, value: &str) -> Result<(), $set_err> {
+        $me.$set_raw($($karg,)* value.as_bytes())
+      }
+      pub fn $set_pc<T: Serialize + ?Sized>($($amp)? $me $(, $karg: $kty)*, value: &T) -> Result<(), $set_err> {
+        $me.$set_raw($($karg,)* &encode(value).map_err(KvError::Codec)?)
+      }
+      #[cfg(feature = "json")]
+      pub fn $set_json<T: Serialize + ?Sized>($($amp)? $me $(, $karg: $kty)*, value: &T) -> Result<(), $set_err> {
+        $me.$set_raw($($karg,)* &serde_json::to_vec(value).map_err(KvError::from)?)
+      }
     };
   }
   impl Store {
@@ -111,7 +141,7 @@ pub mod kv {
     pub fn cas(&self, key: impl Into<String>) -> Result<Cas, KvError> {
       Cas::new(self, key)
     }
-    kv_typed_ops!(get_str, get_postcard, get; set_str, set_postcard, set, [&] self, KvError; (key: &str));
+    kv_typed_ops!(get_str, get_postcard, get_json, get; set_str, set_postcard, set_json, set, [&] self, KvError; (key: &str));
   }
   #[derive(Debug)]
   pub enum CasError {
@@ -144,7 +174,7 @@ pub mod kv {
     pub fn key(&self) -> &str {
       &self.key
     }
-    kv_typed_ops!(current_str, current_postcard, current; swap_str, swap_postcard, swap, [] self, CasError; ());
+    kv_typed_ops!(current_str, current_postcard, current_json, current; swap_str, swap_postcard, swap_json, swap, [] self, CasError; ());
   }
 }
 /// WASI runtime configuration (`wasi:config/store@0.2.0-rc.1`) wrapper.

@@ -25,7 +25,7 @@ ipnet = { workspace = true }
 memchr = { workspace = true }
 percent-encoding = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true, optional = true }
+serde_json = { workspace = true, features = ["std"], optional = true }
 serde_urlencoded = { workspace = true }
 url = { workspace = true, features = ["serde"] }
 
