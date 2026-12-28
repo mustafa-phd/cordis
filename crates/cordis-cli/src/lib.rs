@@ -124,9 +124,3 @@ pub(crate) fn ensure<E>(ok: bool, err: impl FnOnce() -> E) -> Result<(), E> {
 pub(crate) async fn blocking<T: Send + 'static, E: Send + 'static>(f: impl FnOnce() -> Result<T, E> + Send + 'static, on_join: impl FnOnce(tokio::task::JoinError) -> E) -> Result<T, E> {
   tokio::task::spawn_blocking(f).await.map_err(on_join)?
 }
-#[inline]
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub(crate) fn push_u64(out: &mut String, n: u64) {
-  let mut buf = [0u8; 20];
-  std::str::from_utf8(cordis_integrity::ascii::fmt_u64(n, &mut buf)).into_iter().for_each(|s| out.push_str(s));
-}

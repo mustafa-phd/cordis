@@ -160,7 +160,6 @@ macro_rules! impl_map_traits {
   };
 }
 impl_map_traits!(HeapTable<K, V>);
-#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 enum Storage<K, V, const N: usize> {
   Inline { entries: [Option<(K, V)>; N], len: usize, seed: Option<u64> },
@@ -337,7 +336,6 @@ define_inline_map_iter!(
   |s| s.as_mut().map(|s| (&s.1, &mut s.2));
 );
 define_inline_map_iter!(
-  #[allow(clippy::large_enum_variant)]
   enum IntoIterInner<K, V, const N: usize> {
     Inline(core::array::IntoIter<Option<(K, V)>, N>),
     Heap(alloc::vec::IntoIter<Option<Slot<K, V>>>),
