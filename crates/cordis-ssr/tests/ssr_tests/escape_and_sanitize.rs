@@ -2015,3 +2015,60 @@ fn escape_script_content_prevents_html5_comment_escaped_state_and_script_close_b
     assert!(!esc.to_ascii_lowercase().contains("</script"), "unescaped </script remained in {esc:?}");
   }
 }
+
+#[test]
+fn foreign_annotation_xml_entities_and_unquoted_lt_head_scan() {
+  // `&plus;` named entity must decode to `+`.
+  assert_eq!(decode_entities_strict("application&sol;xhtml&plus;xml").as_deref(), Some("application/xhtml+xml"));
+
+  // Entity-encoded `encoding` attribute values on MathML `<annotation-xml>` must enter HTML integration point,
+  // so `</head>` inside it closes `<head>` in HTML namespace.
+  for enc in [
+    "&#116;ext/html", "&#x74;ext/html", "&#X54;ext/html", "&#000000000000000000000000000116;ext/html", "text&sol;html", "application&sol;xhtml&plus;xml", "&#97;pplication&#47;xhtml&#43;xml",
+    "&#116;ext&#47;html",
+  ] {
+    let doc = format!("<head><math><annotation-xml encoding=\"{enc}\"></head></annotation-xml></math></head>");
+    assert_eq!(find_head_close(&doc), Some(doc.find("</head>").expect("inner </head>")), "entity-encoded annotation-xml encoding={enc:?} must enter HTML integration point");
+  }
+
+  // Unquoted `<` inside attribute value on `<annotation-xml>` or foreign `<font>` is part of the value,
+  // not a tag boundary, and must still recognize foreign integration / breakout attributes.
+  let unquoted_lt = "<head><math><annotation-xml encoding=<text/html></head></annotation-xml></math></head>";
+  assert_eq!(find_head_close(unquoted_lt), Some(unquoted_lt.rfind("</head>").expect("outer </head>")), "unquoted `<text/html` is not `text/html` and must stay in foreign MathML");
+  let unquoted_lt_prior = "<head><math><annotation-xml data-x=<y encoding=text/html></head></annotation-xml></math></head>";
+  assert_eq!(
+    find_head_close(unquoted_lt_prior),
+    Some(unquoted_lt_prior.find("</head>").expect("inner </head>")),
+    "unquoted `<` in preceding attribute must not prevent encoding=text/html from entering HTML integration point"
+  );
+  let foreign_font_lt = "<head><svg><font data-x=<y color=red></head></font></svg></head>";
+  assert_eq!(find_head_close(foreign_font_lt), Some(foreign_font_lt.find("</head>").expect("inner </head>")), "unquoted `<` in preceding attribute on foreign <font> must not hide color=red breakout");
+}
+
+#[test]
+fn css_sanitizer_blocks_images_level_4_external_fetch_functions() {
+  for dangerous in [
+    "background: src(\"https://evil.example/leak.png\")", "background: SRC( 'https://evil.example/leak.png' )", "background: \\73 rc(\"https://evil.example/leak.png\")",
+    "background: s/**/rc(\"https://evil.example/leak.png\")", "background: image(\"https://evil.example/a.png\", red)", "background: IMAGE (\"https://evil.example/a.png\")",
+    "background: im\\61 ge(\"https://evil.example/a.png\")", "background: im/**/age(\"https://evil.example/a.png\")", "background: cross-fade(url(a.png), red)",
+    "background: cross-fade(\"https://evil.example/a.png\", red)", "background: CROSS-FADE (\"https://evil.example/a.png\", white)",
+    "background: -webkit-cross-fade(\"https://evil.example/a.png\", white)", "background: cr\\6f ss-fade(\"https://evil.example/a.png\", white)",
+    "background: cross-/**/fade(\"https://evil.example/a.png\", white)", "div { content: \"/*\"; background: src(\"https://evil.example/a.png\"); content: \"*/\"; }",
+    "div { content: \"/*\"; background: image(\"https://evil.example/a.png\"); content: \"*/\"; }",
+    "div { content: \"/*\"; background: cross-fade(\"https://evil.example/a.png\", red); content: \"*/\"; }",
+  ] {
+    assert!(!cordis_ssr::is_safe_css(dangerous), "is_safe_css must reject: {dangerous:?}");
+    assert_eq!(cordis_ssr::sanitize_style_attr(dangerous), None, "sanitize_style_attr must reject: {dangerous:?}");
+    assert!(!is_safe_head_element(&HeadElement::Style(dangerous.to_owned())), "HeadElement::Style must reject: {dangerous:?}");
+  }
+
+  // Benign CSS containing `image` or `src` identifiers without function call syntax must still be allowed.
+  for benign in [
+    "image-rendering: pixelated; background-image: none; color: red;", "background-image: linear-gradient(to right, #111, #333); width: calc(100% - 2px);",
+    "img { image-orientation: from-image; object-fit: cover; }", "@font-face { font-family: 'Inter'; src: local('Inter'); }", "div { --my-image: none; --src-color: #fff; color: var(--src-color); }",
+  ] {
+    assert!(cordis_ssr::is_safe_css(benign), "is_safe_css must allow benign CSS: {benign:?}");
+    assert_eq!(cordis_ssr::sanitize_style_attr(benign), Some(benign), "sanitize_style_attr must preserve benign CSS: {benign:?}");
+    assert!(is_safe_head_element(&HeadElement::Style(benign.to_owned())), "HeadElement::Style must allow benign CSS: {benign:?}");
+  }
+}

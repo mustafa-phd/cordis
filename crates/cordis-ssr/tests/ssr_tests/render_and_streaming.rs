@@ -542,7 +542,10 @@ fn render_options_for_request_and_csp_nonce_isolation() {
     let failed_req = base.for_request();
     assert!(failed_req.nonce.is_none() && !failed_req.response.is_sealed() && failed_req.response.status().is_none() && failed_req.response.headers().is_empty());
     let (_, headers) = collect_headers_via(|st, has, set, app| failed_req.apply_response_headers(st, has, set, app));
-    assert!(headers.contains(&("content-security-policy".into(), "script-src 'none'".into())), "for_request fail-closed must emit script-src 'none', got: {headers:?}");
+    assert!(
+      headers.contains(&("content-security-policy".into(), "script-src 'none'; object-src 'none'; base-uri 'none'".into())),
+      "for_request fail-closed must emit script-src 'none'; object-src 'none'; base-uri 'none', got: {headers:?}"
+    );
     let d = disabled_base.try_for_request().expect("wasm32 Disabled must succeed");
     assert!(d.nonce.is_none() && !d.response.is_sealed() && d.response.status().is_none() && d.response.headers().is_empty());
     assert_eq!(disabled_base.for_request().nonce, None);
@@ -2590,7 +2593,7 @@ fn ergonomic_island_head_attr_and_render_options_builders_and_response_headers()
     ("x-custom", "yes"),
     ("set-cookie", "a=1"),
     ("set-cookie", "b=2"),
-    ("content-security-policy", "script-src 'nonce-nonceABC_123' 'strict-dynamic'"),
+    ("content-security-policy", "script-src 'nonce-nonceABC_123' 'strict-dynamic'; object-src 'none'; base-uri 'none'"),
     ("content-type", "text/html; charset=utf-8"),
     ("x-content-type-options", "nosniff"),
     ("cache-control", "no-store"),
@@ -2825,11 +2828,11 @@ async fn strict_csp_nonce_rejects_empty_nonces_and_apply_headers_fails_closed() 
     assert!(matches!(prepare_stream_with_options(h("div").child(suspense("loading", async { h("p").text("ok") })), bad_opts).await, Err(SsrError::Deferred(ref m)) if m.contains("CSP nonce")));
   }
   for (ropts, expected) in [
-    (RenderOptions::new(), Some("script-src 'none'")),
-    (RenderOptions::new().with_nonce(""), Some("script-src 'none'")),
-    (RenderOptions::new().with_nonce("bad'nonce"), Some("script-src 'none'")),
-    (RenderOptions::new().with_nonce("bad;nonce"), Some("script-src 'none'")),
-    (RenderOptions::new().with_nonce("goodNonce_123"), Some("script-src 'nonce-goodNonce_123' 'strict-dynamic'")),
+    (RenderOptions::new(), Some("script-src 'none'; object-src 'none'; base-uri 'none'")),
+    (RenderOptions::new().with_nonce(""), Some("script-src 'none'; object-src 'none'; base-uri 'none'")),
+    (RenderOptions::new().with_nonce("bad'nonce"), Some("script-src 'none'; object-src 'none'; base-uri 'none'")),
+    (RenderOptions::new().with_nonce("bad;nonce"), Some("script-src 'none'; object-src 'none'; base-uri 'none'")),
+    (RenderOptions::new().with_nonce("goodNonce_123"), Some("script-src 'nonce-goodNonce_123' 'strict-dynamic'; object-src 'none'; base-uri 'none'")),
     (no_nonce_opts(), None),
   ] {
     assert_eq!(collect_csp(&ropts).as_deref(), expected);
@@ -2900,7 +2903,7 @@ async fn prepare_stream_synthesizes_link_preload_headers_and_partially_blocked_s
   assert_eq!(committed_status, 201);
   assert!(prepared.response().is_sealed());
   assert!(committed_headers.contains(&("x-critical".into(), "resolved".into())));
-  assert!(committed_headers.contains(&("content-security-policy".into(), format!("script-src 'nonce-{expected_nonce}' 'strict-dynamic'"))));
+  assert!(committed_headers.contains(&("content-security-policy".into(), format!("script-src 'nonce-{expected_nonce}' 'strict-dynamic'; object-src 'none'; base-uri 'none'"))));
   for expected_link in &expected_links {
     assert!(committed_headers.contains(&("link".into(), expected_link.clone())), "missing Link header {expected_link}");
   }
@@ -3151,7 +3154,7 @@ async fn malformed_csp_nonces_rejected_under_both_policies_across_render_paths()
   for policy in [NoncePolicy::PerRequest, NoncePolicy::Disabled] {
     let opts = RenderOptions::new().with_nonce_policy(policy).with_nonce(valid);
     let (_, hdrs) = collect_headers_via(|st, has, set, app| opts.apply_response_headers(st, has, set, app));
-    assert!(hdrs.contains(&("content-security-policy".into(), "script-src 'nonce-valid_Nonce-123' 'strict-dynamic'".into())));
+    assert!(hdrs.contains(&("content-security-policy".into(), "script-src 'nonce-valid_Nonce-123' 'strict-dynamic'; object-src 'none'; base-uri 'none'".into())));
     let html = render_to_string_with_options(doc([h("title").text("Ok")], [make_island("App", Some(ClientDirective::Load))]), &opts).await.unwrap();
     assert!(html.contains("<script nonce=\"valid_Nonce-123\">"));
   }
@@ -3554,7 +3557,7 @@ async fn default_csp_includes_strict_dynamic_for_lazy_island_hydration() {
   let page = doc([h("title").text("Lazy Island")], [island("Chart", vec![7], Some(ClientDirective::Visible(None)), h("div").text("loading")).module_url("/static/chart.js")]);
   let html = render_to_string_with_options(page, &opts).await.expect("render lazy island");
   assert_contains_all(&html, &["data-cordis-url=\"/static/chart.js\"", &format!("<script nonce=\"{nonce}\">")]);
-  assert_eq!(collect_csp(&opts).as_deref(), Some(format!("script-src 'nonce-{nonce}' 'strict-dynamic'").as_str()));
+  assert_eq!(collect_csp(&opts).as_deref(), Some(format!("script-src 'nonce-{nonce}' 'strict-dynamic'; object-src 'none'; base-uri 'none'").as_str()));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3562,7 +3565,7 @@ async fn default_csp_includes_strict_dynamic_for_lazy_island_hydration() {
 async fn strict_csp3_base64_value_nonce_validation() {
   for valid in ["a", "abc123", "ABCxyz0129+/_-", "YWJjZA=", "YWJj==", "url_safe-09="] {
     let opts = RenderOptions::new().with_nonce(valid);
-    assert_eq!(collect_csp(&opts).as_deref(), Some(format!("script-src 'nonce-{valid}' 'strict-dynamic'").as_str()), "valid nonce rejected: {valid:?}");
+    assert_eq!(collect_csp(&opts).as_deref(), Some(format!("script-src 'nonce-{valid}' 'strict-dynamic'; object-src 'none'; base-uri 'none'").as_str()), "valid nonce rejected: {valid:?}");
     assert_eq!(RenderOptions::new().try_for_request_with(|| Ok(valid.to_owned())).expect("valid custom nonce").nonce.as_deref(), Some(valid));
     assert!(render_to_string_with_options(doc([h("title").text("Ok")], [make_island("App", Some(ClientDirective::Load))]), &opts).await.is_ok(), "render rejected valid nonce {valid:?}");
   }
@@ -3571,7 +3574,7 @@ async fn strict_csp3_base64_value_nonce_validation() {
     "abcédef", "🚀", "abc.def", "abc:def", "abc!def", "abc*def", "abc<script>",
   ] {
     let opts = RenderOptions::new().with_nonce(bad);
-    assert_eq!(collect_csp(&opts).as_deref(), Some("script-src 'none'"), "invalid nonce must fail closed: {bad:?}");
+    assert_eq!(collect_csp(&opts).as_deref(), Some("script-src 'none'; object-src 'none'; base-uri 'none'"), "invalid nonce must fail closed: {bad:?}");
     assert!(matches!(RenderOptions::new().try_for_request_with(|| Ok(bad.to_owned())), Err(SsrError::Deferred(_))));
     assert!(matches!(render_to_string_with_options(doc([h("title").text("Bad")], [make_island("App", Some(ClientDirective::Load))]), &opts).await, Err(SsrError::Deferred(_))));
   }
@@ -5773,7 +5776,10 @@ fn nonce_generator_option_and_cross_target_try_for_request() {
     let fallback = RenderOptions::new().for_request();
     assert_eq!(fallback.nonce, None);
     let (_, headers) = collect_headers_via(|st, has, set, app| fallback.apply_response_headers(st, has, set, app));
-    assert!(headers.contains(&("content-security-policy".into(), "script-src 'none'".into())), "for_request fail-closed must emit script-src 'none', got: {headers:?}");
+    assert!(
+      headers.contains(&("content-security-policy".into(), "script-src 'none'; object-src 'none'; base-uri 'none'".into())),
+      "for_request fail-closed must emit script-src 'none'; object-src 'none'; base-uri 'none', got: {headers:?}"
+    );
   }
 
   let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -6311,5 +6317,277 @@ async fn render_to_string_mid_render_abort_cancels_body_and_head_boundaries() {
     let res = render_to_string_with_options(page, &ropts).await;
     assert_eq!(res, Err(SsrError::Aborted));
     assert_eq!(*observed.lock().expect("obs lock"), vec![SsrError::Aborted]);
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn ooo_template_scan_foreign_entities_chunk_splits_and_unquoted_lt() {
+  // Entity-encoded `annotation-xml` encoding attributes (numeric, hex, zero-padded >24 bytes,
+  // missing semicolon, named `&sol;` and `&plus;`) must enter HTML integration point so inner
+  // `<template>` tracks depth properly and trailing `</template>` breakout is neutralized.
+  for payload in [
+    r#"<math><annotation-xml encoding="&#116;ext/html"><template><div></template></template>"#, r#"<math><annotation-xml encoding="&#x74;ext/html"><template><div></template></template>"#,
+    r#"<math><annotation-xml encoding="&#000000000000000000000000000116;ext/html"><template><div></template></template>"#,
+    r#"<math><annotation-xml encoding="&#116ext/html"><template><div></template></template>"#, r#"<math><annotation-xml encoding="text&sol;html"><template><div></template></template>"#,
+    r#"<math><annotation-xml encoding="application&sol;xhtml&plus;xml"><template><div></template></template>"#,
+    r#"<math><annotation-xml data-a=<b encoding="text/html"><template><div></template></template>"#, r#"<svg><font data-a=<b color=red><template><div></template></template>"#,
+  ] {
+    let expected = format!("{}&lt;/template>", &payload[..payload.len() - "</template>".len()]);
+    assert_slot_body(raw(payload), &expected).await;
+  }
+
+  // Unquoted `<` as part of `encoding=<text/html` does NOT equal `text/html`, so `<template>` stays
+  // in foreign MathML and the single `</template>` closes the outer OOO template and must be escaped.
+  assert_slot_body(raw("<math><annotation-xml encoding=<text/html><template><div></template>"), "<math><annotation-xml encoding=<text/html><template><div>&lt;/template>").await;
+
+  // Chunk-split streaming entity across multiple `raw()` pieces (each triggers a separate `push_raw`).
+  let split_entity = fragment([raw(r#"<math><annotation-xml encoding="&#00000000000000"#), raw(r#"0000000000000116;ext&so"#), raw(r#"l;html"><template><div></template></template>"#)]);
+  assert_slot_body(split_entity, r#"<math><annotation-xml encoding="&#000000000000000000000000000116;ext&sol;html"><template><div></template>&lt;/template>"#).await;
+
+  // Incomplete entity at closing quote must flush literally without corrupting tag state.
+  let incomplete = fragment([raw(r#"<math><annotation-xml data-x="&amp"#), raw(r#"" encoding="text/html"><template><div></template></template>"#)]);
+  assert_slot_body(incomplete, r#"<math><annotation-xml data-x="&amp" encoding="text/html"><template><div></template>&lt;/template>"#).await;
+}
+
+#[test]
+fn response_meta_redirect_hardening_and_csp_object_base_uri_directives() {
+  // Default CSP headers must include object-src 'none' and base-uri 'none'.
+  let with_nonce = RenderOptions::new().with_nonce("dGVzdG5vbmNlMTIzNDU2Nzg");
+  let (_, hdrs_nonce) = collect_headers_via(|st, has, set, app| with_nonce.apply_response_headers(st, has, set, app));
+  let csp_nonce = hdrs_nonce.iter().find(|(k, _)| k == "content-security-policy").map(|(_, v)| v.as_str()).expect("csp header");
+  assert_eq!(csp_nonce, "script-src 'nonce-dGVzdG5vbmNlMTIzNDU2Nzg' 'strict-dynamic'; object-src 'none'; base-uri 'none'");
+
+  let no_nonce = RenderOptions::new();
+  let (_, hdrs_none) = collect_headers_via(|st, has, set, app| no_nonce.apply_response_headers(st, has, set, app));
+  let csp_none = hdrs_none.iter().find(|(k, _)| k == "content-security-policy").map(|(_, v)| v.as_str()).expect("csp header");
+  assert_eq!(csp_none, "script-src 'none'; object-src 'none'; base-uri 'none'");
+
+  // Custom CSP header is preserved untouched.
+  let meta_custom = ResponseMeta::new();
+  meta_custom.insert_header("Content-Security-Policy", "default-src 'self'");
+  let custom_opts = RenderOptions::new().with_nonce("dGVzdG5vbmNlMTIzNDU2Nzg").with_response_meta(meta_custom);
+  let (_, hdrs_custom) = collect_headers_via(|st, has, set, app| custom_opts.apply_response_headers(st, has, set, app));
+  assert_eq!(hdrs_custom.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-security-policy")).map(|(_, v)| v.as_str()), Some("default-src 'self'"));
+
+  // ResponseMeta::redirect must reject unsafe URLs and leave status & headers untouched.
+  for bad in [
+    "", "   ", "\t\r\n ", "//evil.example/phish", " //evil.example/phish", "\\\\evil.example/phish", "/\\evil.example/phish", "\\evil.example/phish", "javascript:alert(1)", "\t\njavascript:alert(1)",
+    "data:text/html,<script>alert(1)</script>", "vbscript:msgbox(1)", "http:evil.example", "https:evil.example", "ftp://evil.example/file", "/ok\r\nX-Evil: 1",
+  ] {
+    let m = ResponseMeta::new();
+    m.set_status(200);
+    m.insert_header("x-keep", "1");
+    m.redirect(302, bad);
+    assert_eq!(m.status(), Some(200), "rejected redirect {bad:?} must not overwrite status");
+    assert_eq!(m.headers(), vec![("x-keep".into(), "1".into())], "rejected redirect {bad:?} must not set location header");
+  }
+
+  // Safe relative paths and http(s):// URLs are allowed (leading ASCII control/space trimmed).
+  for (input, expected) in [
+    ("/dashboard", "/dashboard"),
+    ("  /dashboard?tab=1", "/dashboard?tab=1"),
+    ("login", "login"),
+    ("./profile", "./profile"),
+    ("../home", "../home"),
+    ("https://example.com/callback?ok=1", "https://example.com/callback?ok=1"),
+    ("http://localhost:3000/auth", "http://localhost:3000/auth"),
+  ] {
+    let m = ResponseMeta::new();
+    m.redirect(303, input);
+    assert_eq!(m.status(), Some(303), "allowed redirect {input:?} must set status");
+    assert_eq!(m.headers(), vec![("location".into(), expected.into())], "allowed redirect {input:?} must set trimmed location");
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn drain_html_stream(mut s: cordis_ssr::HtmlStream) -> Result<String, SsrError> {
+  use futures_util::StreamExt;
+  let mut out = String::new();
+  while let Some(chunk) = s.next().await {
+    out.push_str(&chunk?);
+  }
+  Ok(out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn ppr_prerender_serialize_and_resume_end_to_end() {
+  use cordis_ssr::{PostponedSlots, PostponedState, island, postpone, postpone_with_fallback, prerender, prerender_with_options, resume};
+
+  let shell = document(
+    "en",
+    h("head")
+      .child(charset("utf-8"))
+      .child(title("PPR Shop"))
+      .child(h("style").text("body{margin:0}"))
+      .child(h("script").text("window.__BOOT__=1;"))
+      .child(h("link").attr("rel", "stylesheet").attr("href", "/static.css")),
+    h("body")
+      .child(html_attrs().attr("data-ppr", "1"))
+      .child(body_attrs().attr("class", "shell"))
+      .child(head([meta("description", "Static shell desc"), h("link").attr("rel", "preload").attr("href", "/hero.webp").attr("as", "image")]))
+      .child(blocking(async { h("header").text("Static Catalog Header") }))
+      .child(suspense(h("div").text("loading-static"), async { h("section").text("Prerendered Static Section") }))
+      .child(island("StaticIsland", br#"{"s":1}"#.to_vec(), None, h("div").text("static-island")))
+      .child(postpone("cart", h("div").attr("class", "skel").text("Loading cart...")))
+      .child(postpone_with_fallback("recs", h("div").text("Loading recs..."), Some(h("div").attr("class", "err").text("Recs unavailable")))),
+  );
+
+  // Prerender shell.
+  let state = prerender(shell).await.expect("prerender must succeed");
+  assert_eq!(state.slots.len(), 2);
+  assert_eq!(state.slots[0].key, "cart");
+  assert_eq!(state.slots[1].key, "recs");
+  assert!(state.prelude.contains("Static Catalog Header"));
+  assert!(state.prelude.contains("Prerendered Static Section"));
+  assert!(state.prelude.contains(r#"<template id="cordis-s-0" data-cordis-s="0"></template><div class="skel">Loading cart...</div><!--/cordis-s-0-->"#));
+  assert!(state.prelude.contains(r#"<template id="cordis-s-1" data-cordis-s="1"></template><div>Loading recs...</div><!--/cordis-s-1-->"#));
+  // Prelude must NOT contain swap runtime, island runtime, or stale nonces.
+  assert!(!state.prelude.contains("window.$cordisRC"));
+  assert!(!state.prelude.contains("nonce=\""));
+  assert!(state.has_island);
+  assert!(state.link_headers.iter().any(|h| h.contains("/static.css")));
+  assert!(state.link_headers.iter().any(|h| h.contains("/hero.webp")));
+
+  // Binary postcard round-trip + O(1) lookup + corrupted/limit rejection.
+  let bytes = state.to_bytes().expect("to_bytes");
+  let restored = PostponedState::from_bytes(&bytes).expect("from_bytes");
+  assert_eq!(restored.slots.len(), 2);
+  assert_eq!(restored.slot(0).map(|s| s.key.as_str()), Some("cart"));
+  assert_eq!(restored.slot(1).map(|s| s.key.as_str()), Some("recs"));
+  assert!(restored.slot(2).is_none());
+  let idx = restored.build_slot_index();
+  assert_eq!(idx.get("cart").copied(), Some(0));
+  assert_eq!(idx.get("recs").copied(), Some(1));
+  assert!(PostponedState::from_bytes_with_limit(&bytes, 8).is_err(), "oversized state must fail limit check");
+  assert!(PostponedState::from_bytes(&[0xff, 0xfe, 0xfd]).is_err(), "corrupted bytes must fail");
+
+  // Resume #1 with fresh per-request nonce A: nested Suspense, late Head dedup, and dynamic Island.
+  let slots1 = PostponedSlots::new()
+    .insert("cart", async {
+      fragment([
+        // Duplicate of static meta description (must be deduplicated) + new meta tag (must be emitted).
+        head([meta("description", "Duplicate ignored"), meta("robots", "noindex")]),
+        h("div").attr("class", "cart-items").text("3 items"),
+        suspense(h("span").text("nested-fb"), async { h("span").text("nested-ok") }),
+      ])
+    })
+    .insert("recs", async { island("DynRecs", br#"{"n":2}"#.to_vec(), None, h("div").text("dynamic-recs")) });
+
+  let nonce_a = "nonceAAAAAAAAAAAAAAAAA";
+  let opts_a = RenderOptions::new().with_nonce(nonce_a);
+  let html_a = drain_html_stream(resume(&restored, slots1, opts_a)).await.expect("resume A");
+  assert!(html_a.contains(&format!(r#"<style nonce="{nonce_a}">body{{margin:0}}</style>"#)));
+  assert!(html_a.contains(&format!(r#"<script nonce="{nonce_a}">window.__BOOT__=1;</script>"#)));
+  assert!(html_a.contains("window.$cordisRC"), "swap runtime must be emitted at resume");
+  assert!(html_a.contains("3 items"));
+  assert!(html_a.contains("nested-ok"), "nested suspense inside resumed slot must resolve");
+  assert!(html_a.contains("dynamic-recs"), "island inside resumed slot must render");
+  assert!(html_a.contains("StaticIsland") && html_a.contains("DynRecs"), "both static and dynamic islands must be present");
+  // Late Head dedup: static description preserved, duplicate skipped, new robots tag emitted.
+  assert_eq!(html_a.matches(r#"name="description""#).count(), 1, "duplicate late head meta must be deduplicated");
+  assert!(html_a.contains(r#"<meta name="robots" content="noindex">"#));
+
+  // Resume #2 on the SAME restored state with fresh per-request nonce B: zero stale nonce A!
+  let slots2 = PostponedSlots::new().insert("cart", async { h("div").text("0 items") }).insert("recs", async { h("div").text("none") });
+  let nonce_b = "nonceBBBBBBBBBBBBBBBBB";
+  let opts_b = RenderOptions::new().with_nonce(nonce_b);
+  let html_b = drain_html_stream(resume(&restored, slots2, opts_b)).await.expect("resume B");
+  assert!(!html_b.contains(nonce_a), "nonce A must not leak into resume B");
+  assert!(html_b.contains(&format!(r#"<style nonce="{nonce_b}">body{{margin:0}}</style>"#)));
+  assert!(html_b.contains(&format!(r#"<script nonce="{nonce_b}">window.__BOOT__=1;</script>"#)));
+
+  // NoncePolicy::PerRequest without a nonce must fail closed at resume time.
+  let slots_no_nonce = PostponedSlots::new().insert("cart", async { h("div").text("x") }).insert("recs", async { h("div").text("y") });
+  let err = drain_html_stream(resume(&restored, slots_no_nonce, RenderOptions::new())).await;
+  assert!(matches!(err, Err(SsrError::Deferred(_))), "resume with PerRequest policy and no nonce must fail closed, got: {err:?}");
+
+  // Missing slot in Strict mode fails with Deferred; in Fallback mode uses per-slot error_fallback.
+  let missing_strict = PostponedSlots::new().insert("cart", async { h("div").text("ok") });
+  let err_missing = drain_html_stream(resume(&restored, missing_strict, RenderOptions::new().with_nonce(nonce_a).with_error_mode(ErrorMode::Strict))).await;
+  assert!(matches!(err_missing, Err(SsrError::Deferred(ref m)) if m.contains("recs")), "expected missing slot error for recs, got: {err_missing:?}");
+
+  let missing_fb = PostponedSlots::new().insert("cart", async { h("div").text("ok") });
+  let html_fb =
+    drain_html_stream(resume(&restored, missing_fb, RenderOptions::new().with_nonce(nonce_a).with_error_mode(ErrorMode::Fallback))).await.expect("fallback mode should recover missing slot");
+  assert!(html_fb.contains("Recs unavailable"), "missing slot in Fallback mode must render per-slot error_fallback");
+
+  // AbortSignal during resume returns Aborted.
+  let ctrl = AbortController::new();
+  ctrl.abort();
+  let slots_abort = PostponedSlots::new().insert("cart", async { h("div").text("ok") }).insert("recs", async { h("div").text("ok") });
+  let err_abort = drain_html_stream(resume(&restored, slots_abort, RenderOptions::new().with_nonce(nonce_a).with_abort_signal(ctrl.signal()))).await;
+  assert_eq!(err_abort, Err(SsrError::Aborted));
+
+  // max_output_bytes enforced at resume time.
+  let slots_big = PostponedSlots::new().insert("cart", async { h("div").text("x".repeat(4096)) }).insert("recs", async { h("div").text("y") });
+  let err_limit = drain_html_stream(resume(&restored, slots_big, RenderOptions::new().with_nonce(nonce_a).with_max_output_bytes(Some(512)))).await;
+  assert!(matches!(err_limit, Err(SsrError::Limit(_))), "expected Limit error, got: {err_limit:?}");
+
+  // max_suspense_boundaries enforced during prerender_with_options.
+  let too_many = body_doc([postpone("a", "fb"), postpone("b", "fb")]);
+  let err_b = prerender_with_options(too_many, &RenderOptions::new().with_max_suspense_boundaries(Some(1))).await;
+  assert!(matches!(err_b, Err(SsrError::Limit(_))), "expected Limit error, got: {err_b:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn ppr_resume_respects_boundary_timeout() {
+  use cordis_ssr::{PostponedSlots, postpone_with_fallback, prerender, resume};
+  use std::time::Duration;
+
+  let shell = body_doc([postpone_with_fallback("slow", h("span").text("loading"), Some(h("span").text("timed-out-fallback")))]);
+  let state = prerender(shell).await.expect("prerender");
+
+  // Strict mode -> Timeout error.
+  let slots_strict = PostponedSlots::new().insert("slow", async { std::future::pending::<Html>().await });
+  let opts_strict = RenderOptions::new().with_nonce("nonceTIMEOUT1234567890").with_error_mode(ErrorMode::Strict).with_boundary_timeout(Some(Duration::from_millis(50)));
+  let res_strict = drain_html_stream(resume(&state, slots_strict, opts_strict)).await;
+  assert!(matches!(res_strict, Err(SsrError::Timeout(_))), "expected Timeout, got: {res_strict:?}");
+
+  // Fallback mode -> emits per-slot error_fallback.
+  let slots_fb = PostponedSlots::new().insert("slow", async { std::future::pending::<Html>().await });
+  let opts_fb = RenderOptions::new().with_nonce("nonceTIMEOUT1234567890").with_error_mode(ErrorMode::Fallback).with_boundary_timeout(Some(Duration::from_millis(50)));
+  let html_fb = drain_html_stream(resume(&state, slots_fb, opts_fb)).await.expect("fallback timeout");
+  assert!(html_fb.contains("timed-out-fallback"), "timeout in Fallback mode must emit per-slot error_fallback");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn inflight_small_to_spilled_over_64_boundaries_and_link_header_dedup() {
+  // 70 concurrent suspense boundaries exercises the spill past InFlight::Small (cap 64) into FuturesUnordered.
+  let boundaries: Vec<Html> = (0..70)
+    .map(|i| {
+      suspense(h("span").text(format!("fb-{i}")), async move {
+        if i % 3 == 0 {
+          tokio::task::yield_now().await;
+        }
+        h("div").attr("data-i", format!("{i}")).text(format!("resolved-{i}"))
+      })
+    })
+    .collect();
+  let page = document(
+    "en",
+    h("head")
+      .child(charset("utf-8"))
+      .child(title("Spill Test"))
+      // Duplicate stylesheet links must produce only one Link header entry.
+      .child(h("link").attr("rel", "stylesheet").attr("href", "/dup.css"))
+      .child(h("link").attr("rel", "stylesheet").attr("href", "/dup.css"))
+      .child(h("link").attr("rel", "modulepreload").attr("href", "/app.js"))
+      .child(h("link").attr("rel", "modulepreload").attr("href", "/app.js")),
+    h("body").children(boundaries),
+  );
+
+  let opts = RenderOptions::new().with_nonce("nonceSPILLTEST12345678").with_streaming_mode(StreamingMode::OutOfOrder);
+  let prep = prepare_stream_with_options(page, opts).await.expect("prepare");
+  let links = prep.link_headers();
+  assert_eq!(links.iter().filter(|h| h.contains("/dup.css")).count(), 1, "duplicate stylesheet Link header must be deduped: {links:?}");
+  assert_eq!(links.iter().filter(|h| h.contains("/app.js")).count(), 1, "duplicate modulepreload Link header must be deduped: {links:?}");
+
+  let html = drain_html_stream(prep.into_stream()).await.expect("stream");
+  for i in 0..70 {
+    assert!(html.contains(&format!("resolved-{i}")), "missing resolved boundary {i}");
   }
 }
