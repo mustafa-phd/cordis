@@ -6195,13 +6195,15 @@ async fn observer_raii_exit_guard_async_cancellation_all_dispatchers_lifo_and_pa
   _dc1.dispose_sync().unwrap();
   _dc2.dispose_sync().unwrap();
 
-  // 6. Panicking cascade_async listener invokes on_exit exactly once per entered layer (no double-exit)
+  // 6. Panicking cascade_async listener invokes on_exit exactly once per entered layer with real panic message (not cancelled)
   let _dp1 = root.on_cascade_async::<CancelCascadeEv, _>(|_, next| Box::pin(async move { next().await }), opt_pl(1, "p_outer")).unwrap();
   let _dp2 = root.on_cascade_async::<CancelCascadeEv, _>(|_, _| Box::pin(async move { panic!("cascade-layer-boom") }), opt_pl(2, "p_inner")).unwrap();
   assert!(root.cascade_async::<CancelCascadeEv, _>(Arc::new(1), || Box::pin(std::future::ready(Ok(0)))).await.is_err());
   let panic_log = take_log(&log);
   assert_eq!(panic_log.iter().filter(|s| s.starts_with("enter:cancel/cascade:")).count(), 2);
-  assert_eq!(panic_log.iter().filter(|s| s.starts_with("exit:cancel/cascade:")).count(), 2, "must not double-exit on panic: {panic_log:?}");
+  let exits: Vec<&String> = panic_log.iter().filter(|s| s.starts_with("exit:cancel/cascade:")).collect();
+  assert_eq!(exits.len(), 2, "must not double-exit on panic: {panic_log:?}");
+  assert!(exits.iter().all(|s| s.contains("cascade-layer-boom") && !s.contains("err=cancelled")), "expected real panic message in on_exit, got: {exits:?}");
   _dp1.dispose_sync().unwrap();
   _dp2.dispose_sync().unwrap();
 
@@ -7146,4 +7148,198 @@ async fn wave28_cascade_fast_path_single_multi_depth65_disposal_panic_scope_and_
   let _d_cap = root.on_cascade_async::<CappedCascade, _>(|_, next| Box::pin(async move { Ok(next().await? + 100) }), EventOptions::max_calls(1)).unwrap();
   assert_eq!(root.cascade_async::<CappedCascade, _>(Arc::new(0), || Box::pin(std::future::ready(Ok(1)))).await.unwrap(), 101);
   assert_eq!(root.cascade_async::<CappedCascade, _>(Arc::new(0), || Box::pin(std::future::ready(Ok(1)))).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn wave29_once_cascade_async_mut_panic_shard_empty_and_wildcard_zero_retention() {
+  cordis_core::event_key!(OnceCascEv => "w29/once-cascade", AsyncCascadeMode, u32, u32);
+  cordis_core::event_key!(Mut2PanicEv => "w29/mut2-panic", MutSyncMode, u32);
+  cordis_core::event_key!(ShardRecEvA => "w29/shard-a", SyncMode, u32);
+  cordis_core::event_key!(ShardRecEvB => "w29/shard-b", SyncMode, u32);
+  cordis_core::event_key!(WildExactEv => "w29/wild/exact", SyncMode, u32);
+  cordis_core::event_key!(WildOnlyEv => "w29/wild/only", SyncMode, u32);
+
+  let root = Context::new();
+
+  // 1. once_cascade_async & once_cascade_async_default on Context and EventSubscriptions
+  let _dc = root.once_cascade_async_default::<OnceCascEv, _>(|p, next| Box::pin(async move { Ok(next().await? + *p) })).unwrap();
+  assert_eq!(root.listener_count_of::<OnceCascEv>(), 1);
+  assert_eq!(root.cascade_async::<OnceCascEv, _>(Arc::new(10), || Box::pin(std::future::ready(Ok(5)))).await.unwrap(), 15);
+  assert_eq!(root.listener_count_of::<OnceCascEv>(), 0);
+  assert_eq!(root.cascade_async::<OnceCascEv, _>(Arc::new(10), || Box::pin(std::future::ready(Ok(5)))).await.unwrap(), 5);
+
+  let _d_subs = root
+    .subscribe(|subs: &mut EventSubscriptions<'_>| {
+      subs.once_cascade_async::<OnceCascEv, _>(|p, next| Box::pin(async move { Ok(next().await? + *p * 2) }), EventOptions::priority(1))?;
+      subs.once_cascade_async_default::<OnceCascEv, _>(|p, next| Box::pin(async move { Ok(next().await? + *p * 3) }))?;
+      Ok(())
+    })
+    .unwrap();
+  assert_eq!(root.listener_count_of::<OnceCascEv>(), 2);
+  assert_eq!(root.cascade_async::<OnceCascEv, _>(Arc::new(2), || Box::pin(std::future::ready(Ok(1)))).await.unwrap(), 11);
+  assert_eq!(root.listener_count_of::<OnceCascEv>(), 0);
+
+  // once_cascade_async cleanup on panic
+  let _dp = root.once_cascade_async_default::<OnceCascEv, _>(|_, _| Box::pin(async move { panic!("once-cascade-panic") })).unwrap();
+  let perr = root.cascade_async::<OnceCascEv, _>(Arc::new(1), || Box::pin(std::future::ready(Ok(0)))).await.unwrap_err();
+  assert!(perr.to_string().contains("once-cascade-panic"), "unexpected err: {perr}");
+  assert_eq!(root.listener_count_of::<OnceCascEv>(), 0);
+
+  // once_cascade_async cleanup on cancellation
+  let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+  let tx = Arc::new(Mutex::new(Some(tx)));
+  let _dcancel = root
+    .once_cascade_async_default::<OnceCascEv, _>(move |_, _| {
+      let tx = tx.lock().unwrap().take();
+      Box::pin(async move {
+        if let Some(tx) = tx {
+          let _ = tx.send(());
+        }
+        std::future::pending::<Result<u32, CoreError>>().await
+      })
+    })
+    .unwrap();
+  {
+    let mut fut = Box::pin(root.cascade_async::<OnceCascEv, _>(Arc::new(1), || Box::pin(std::future::ready(Ok(0)))));
+    tokio::select! { _ = &mut fut => panic!("should stay pending"), _ = rx => {} }
+    drop(fut);
+  }
+  assert_eq!(root.listener_count_of::<OnceCascEv>(), 0, "cancelled once_cascade_async must be cleaned up");
+
+  // 2. 2-listener emit_mut: listener 0 panics -> listener 1 still runs and both error & mutation are observed
+  let _dm0 = root
+    .on_mut_default::<Mut2PanicEv, _>(|v, _| {
+      *v += 10;
+      panic!("mut-listener-0-boom");
+    })
+    .unwrap();
+  let _dm1 = root
+    .on_mut_default::<Mut2PanicEv, _>(|v, _| {
+      *v += 5;
+      Ok(())
+    })
+    .unwrap();
+  let mut val = 1u32;
+  let err = root.emit_mut::<Mut2PanicEv>(&mut val).unwrap_err();
+  assert_eq!(val, 16, "listener 1 must still execute after listener 0 panics");
+  assert!(err.to_string().contains("mut-listener-0-boom"), "unexpected err: {err}");
+  _dm0.dispose_sync().unwrap();
+  _dm1.dispose_sync().unwrap();
+
+  // 2-listener emit_mut: listener 0 stops propagation then panics -> listener 1 must NOT run
+  let l1_ran = Arc::new(AtomicBool::new(false));
+  let l1_flag = Arc::clone(&l1_ran);
+  let _dm0s = root
+    .on_mut_default::<Mut2PanicEv, _>(|_, ctrl| {
+      ctrl.stop_propagation();
+      panic!("mut-stop-then-panic");
+    })
+    .unwrap();
+  let _dm1s = root
+    .on_mut_default::<Mut2PanicEv, _>(move |v, _| {
+      l1_flag.store(true, Ordering::SeqCst);
+      *v += 100;
+      Ok(())
+    })
+    .unwrap();
+  let mut val2 = 1u32;
+  let err2 = root.emit_mut::<Mut2PanicEv>(&mut val2).unwrap_err();
+  assert!(!l1_ran.load(Ordering::SeqCst), "listener 1 must not run if listener 0 stopped propagation before panicking");
+  assert!(err2.to_string().contains("mut-stop-then-panic"), "unexpected err: {err2}");
+  _dm0s.dispose_sync().unwrap();
+  _dm1s.dispose_sync().unwrap();
+
+  // 3. Emptied shard recovery (Single -> Empty -> Single and Map -> Single -> Empty -> Single)
+  let hits = cnt_new();
+  let h1 = Arc::clone(&hits);
+  let da = root
+    .on_default::<ShardRecEvA, _>(move |v| {
+      h1.fetch_add(*v as usize, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  root.emit::<ShardRecEvA>(&3).unwrap();
+  assert_eq!(hits.load(Ordering::SeqCst), 3);
+  da.dispose_sync().unwrap();
+  root.emit::<ShardRecEvA>(&99).unwrap();
+  assert_eq!(hits.load(Ordering::SeqCst), 3);
+  let h2 = Arc::clone(&hits);
+  let da2 = root
+    .on_default::<ShardRecEvA, _>(move |v| {
+      h2.fetch_add(*v as usize, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  let db = root.on_default::<ShardRecEvB, _>(|_| Ok(())).unwrap();
+  root.emit::<ShardRecEvA>(&4).unwrap();
+  root.emit::<ShardRecEvB>(&1).unwrap();
+  assert_eq!(hits.load(Ordering::SeqCst), 7);
+  db.dispose_sync().unwrap();
+  da2.dispose_sync().unwrap();
+  root.emit::<ShardRecEvA>(&50).unwrap();
+  assert_eq!(hits.load(Ordering::SeqCst), 7);
+
+  // 4. Zero-retention: negative wildcard transition clears wild_merged
+  let sentinel_a = Arc::new(());
+  let weak_a = Arc::downgrade(&sentinel_a);
+  let _exact = root.on_default::<WildExactEv, _>(|_| Ok(())).unwrap();
+  let dw_keep = root.on_pattern_default("other/*", |_| Ok(())).unwrap();
+  let dw_a = root
+    .on_pattern_default("w29/wild/*", move |_| {
+      let _keep = &sentinel_a;
+      Ok(())
+    })
+    .unwrap();
+  root.emit::<WildExactEv>(&1).unwrap();
+  dw_a.dispose_sync().unwrap();
+  // Negative transition on WildExactEv (other/* keeps wildcard registry active)
+  root.emit::<WildExactEv>(&2).unwrap();
+  assert!(weak_a.upgrade().is_none(), "negative wildcard transition must clear HookSnap::wild_merged and drop disposed wildcard");
+
+  // 5. Zero-retention: wildcard removal clears WildcardRegistry::resolve_cache immediately
+  let sentinel_b = Arc::new(());
+  let weak_b = Arc::downgrade(&sentinel_b);
+  let dw_b = root
+    .on_pattern_default("w29/wild/*", move |_| {
+      let _keep = &sentinel_b;
+      Ok(())
+    })
+    .unwrap();
+  root.emit::<WildOnlyEv>(&1).unwrap();
+  dw_b.dispose_sync().unwrap();
+  assert!(weak_b.upgrade().is_none(), "removing wildcard must clear resolve_cache immediately without retaining disposed closure");
+  dw_keep.dispose_sync().unwrap();
+
+  // 6. Concurrent wildcard flush + readers (zero sleep)
+  let conc_root = Context::new();
+  let _ce = conc_root.on_default::<WildExactEv, _>(|_| Ok(())).unwrap();
+  let bar = Arc::new(std::sync::Barrier::new(4));
+  let done = Arc::new(AtomicBool::new(false));
+  let mut threads = Vec::new();
+  for _ in 0..3 {
+    let c = conc_root.clone();
+    let b = Arc::clone(&bar);
+    let d = Arc::clone(&done);
+    threads.push(std::thread::spawn(move || {
+      b.wait();
+      while !d.load(Ordering::Acquire) {
+        c.emit::<WildExactEv>(&1).unwrap();
+      }
+    }));
+  }
+  let c_writer = conc_root.clone();
+  let b_writer = Arc::clone(&bar);
+  let d_writer = Arc::clone(&done);
+  threads.push(std::thread::spawn(move || {
+    b_writer.wait();
+    for i in 0..200u32 {
+      let w = c_writer.on_pattern_default(if i % 2 == 0 { "w29/wild/*" } else { "w29/miss/*" }, |_| Ok(())).unwrap();
+      c_writer.emit::<WildExactEv>(&i).unwrap();
+      w.dispose_sync().unwrap();
+    }
+    d_writer.store(true, Ordering::Release);
+  }));
+  for t in threads {
+    t.join().unwrap();
+  }
 }
