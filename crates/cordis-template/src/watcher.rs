@@ -52,7 +52,7 @@ impl TemplateWatcher {
     Self::watch_with_options(fs, watch_root, cache, TemplateWatchOptions { root_dir, eviction: TemplateWatchEviction::Immediate, debounce_ms }, on_inv)
   }
   pub fn watch_with_options(fs: &Fs, watch_root: impl Into<PathInput>, cache: Arc<RwLock<TemplateCache>>, options: TemplateWatchOptions, on_inv: Option<InvalidationListener>) -> FsResult<Self> {
-    let watcher = fs.watch_with(watch_root, WatchOptions { filter: None, debounce_ms: options.debounce_ms.or(Some(DEFAULT_TEMPLATE_DEBOUNCE_MS)) })?;
+    let watcher = fs.watch_with(watch_root, WatchOptions { filter: None, debounce_ms: options.debounce_ms.or(Some(DEFAULT_TEMPLATE_DEBOUNCE_MS)), recursive: true })?;
     Ok(Self::attach_inner(watcher, options, cache, on_inv, true))
   }
   pub fn attach(watcher: Arc<Watcher>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>) -> Self {

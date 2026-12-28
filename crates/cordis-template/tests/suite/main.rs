@@ -124,8 +124,10 @@ mod native_helpers {
       Self::with_options(root_url, cache, cordis_template::TemplateWatchOptions::default())
     }
     pub fn with_options(root_url: &str, cache: Arc<std::sync::RwLock<TemplateCache>>, opts: cordis_template::TemplateWatchOptions) -> Self {
-      let (fs_watcher, events) =
-        (Arc::new(cordis_fs::Watcher::new(url::Url::parse(root_url).unwrap(), cordis_fs::WatchOptions { filter: None, debounce_ms: None })), Arc::new(std::sync::Mutex::new(Vec::new())));
+      let (fs_watcher, events) = (
+        Arc::new(cordis_fs::Watcher::new(url::Url::parse(root_url).unwrap(), cordis_fs::WatchOptions { filter: None, debounce_ms: None, recursive: true })),
+        Arc::new(std::sync::Mutex::new(Vec::new())),
+      );
       let ev_ref = Arc::clone(&events);
       let _tpl_watcher = cordis_template::TemplateWatcher::attach_with_options(Arc::clone(&fs_watcher), cache, opts, Some(Arc::new(move |inv| ev_ref.lock().unwrap().push(inv))));
       Self { fs_watcher, _tpl_watcher, events }
@@ -140,7 +142,7 @@ mod native_helpers {
   pub async fn attach_ready_watcher(
     fs: &cordis_fs::Fs, watch_url: url::Url, cache: Arc<std::sync::RwLock<TemplateCache>>, on_inv: cordis_template::InvalidationListener, label: &str,
   ) -> cordis_template::TemplateWatcher {
-    let fs_watcher = fs.watch_with(watch_url, cordis_fs::WatchOptions { filter: None, debounce_ms: Some(10) }).unwrap();
+    let fs_watcher = fs.watch_with(watch_url, cordis_fs::WatchOptions { filter: None, debounce_ms: Some(10), recursive: true }).unwrap();
     let (signal, ready_rx) = common_async::ready_signal();
     let _ready_unsub = fs_watcher.on_ready(signal);
     let watcher = cordis_template::TemplateWatcher::attach(fs_watcher, cache, Some(on_inv));
