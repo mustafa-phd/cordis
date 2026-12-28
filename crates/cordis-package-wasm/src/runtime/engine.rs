@@ -323,7 +323,7 @@ pub(super) fn instantiate_plugin_pre(linker: &Linker<WasmStoreState>, component:
     return Ok(PluginPre::CordisPlugin(bindings::PluginPre::new(instance_pre)?));
   }
   #[cfg(feature = "wasi-http")]
-  if let Some((iface, handle_idx)) = wasi_http::find_incoming_handler_export(component) {
+  if let Some((iface, handle_idx)) = wasi_http::find_incoming_handler_export(linker.engine(), component) {
     let instance_pre = linker.instantiate_pre(component).map_err(|err| wasmtime::Error::msg(format!("ABI mismatch: {iface} component failed to link against host imports: {err}")))?;
     return Ok(PluginPre::WasiHttpProxy(wasi_http::WasiHttpProxyPre::new(instance_pre, handle_idx)));
   }

@@ -120,12 +120,8 @@ impl FieldsInner {
     with_lower_header_name(name, |l| self.buckets.contains_key(l)).unwrap_or(false)
   }
   fn clone_exact(&self, budget: &HostHeapBudget) -> wasmtime::Result<Self> {
-    Ok(Self {
-      buckets: self.buckets.clone(),
-      entry_count: self.entry_count,
-      total_bytes: self.total_bytes,
-      reservation: budget.try_reserve(self.total_bytes).ok_or_else(|| wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR))?,
-    })
+    let reservation = budget.try_reserve(self.total_bytes).ok_or_else(|| wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR))?;
+    Ok(Self { buckets: self.buckets.clone(), entry_count: self.entry_count, total_bytes: self.total_bytes, reservation })
   }
   fn push_bucket(&mut self, key: String, val: Vec<u8>, add: usize) {
     match self.buckets.entry(key) {

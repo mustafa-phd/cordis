@@ -160,6 +160,21 @@ fn fail_stream<T>(state: tokio::sync::MutexGuard<'_, StreamState>, registry: &Ar
   close_stream_state(state, registry, id);
   Err(msg)
 }
+#[derive(serde::Serialize)]
+enum BorrowedHttpStreamReadOutcome<'a> {
+  Chunk(super::BorrowedHttpStreamReadResponse<'a>),
+  Closed { message: &'a str },
+}
+fn encode_read_chunk(chunk: &[u8], eof: bool, max_bytes: usize) -> Result<Vec<u8>, String> {
+  encode_rpc_bounded(&BorrowedHttpStreamReadOutcome::Chunk(super::BorrowedHttpStreamReadResponse { chunk, eof }), max_bytes)
+}
+fn encode_read_closed(message: String, max_bytes: usize) -> Result<Vec<u8>, String> {
+  encode_rpc_bounded(&BorrowedHttpStreamReadOutcome::Closed { message: &message }, max_bytes).or(Err(message))
+}
+fn fail_read_stream(state: tokio::sync::MutexGuard<'_, StreamState>, registry: &Arc<Mutex<HttpStreamRegistry>>, id: u64, msg: String, max_bytes: usize) -> Result<Vec<u8>, String> {
+  close_stream_state(state, registry, id);
+  encode_read_closed(msg, max_bytes)
+}
 pub fn http_client_rpc_service_with_limits(http: Arc<Http>, policy: WasmHttpPolicy, max_upload_bytes_cap: usize, max_download_bytes_cap: usize) -> WasmRpcService {
   let registry: Arc<Mutex<HttpStreamRegistry>> = Arc::new(Mutex::new(HttpStreamRegistry::default()));
   let next_id = Arc::new(AtomicU64::new(1));
@@ -191,16 +206,35 @@ pub fn http_client_rpc_service_with_limits(http: Arc<Http>, policy: WasmHttpPoli
           Ok(encoded)
         },
         "stream_read" (req: HttpStreamReadRequest) => {
-          let handle = lock(&registry).get_owned(req.stream_id, &caller)?;
+          let handle = {
+            let reg = lock(&registry);
+            let Some(entry) = reg.streams.get_entry(req.stream_id) else {
+              return encode_read_closed(format!("HTTP stream {} not found or already closed", req.stream_id), caller_max_bytes);
+            };
+            if !caller.is_host() && entry.owner != caller.owner_id() {
+              return Err(format!("HTTP stream {} does not belong to caller", req.stream_id));
+            }
+            Arc::clone(&entry.value)
+          };
           let limit = super::compute_stream_chunk_limit(caller_max_bytes, req.max_bytes);
           let mut state = handle.state.lock().await;
-          let StreamState::Download { stream, pending, pending_offset, bytes_read, max_download_bytes } = &mut *state else { return Err(format!("HTTP stream {} is not in readable download state", req.stream_id)); };
-          match super::read_bounded_stream_chunk(stream, super::StreamReadBuffer { pending, offset: pending_offset, bytes_read }, super::StreamReadLimits { max_total_bytes: *max_download_bytes, chunk_limit: limit, max_rpc_bytes: caller_max_bytes, deadline: handle.deadline }, |cap| format!("HTTP download stream {} exceeds maximum cumulative download size ({cap} bytes)", req.stream_id)).await {
+          let StreamState::Download { stream, pending, pending_offset, bytes_read, max_download_bytes } = &mut *state else {
+            return encode_read_closed(format!("HTTP stream {} is not in readable download state", req.stream_id), caller_max_bytes);
+          };
+          match super::read_bounded_stream_chunk(
+            stream,
+            super::StreamReadBuffer { pending, offset: pending_offset, bytes_read },
+            super::StreamReadLimits { max_total_bytes: *max_download_bytes, chunk_limit: limit, max_rpc_bytes: caller_max_bytes, deadline: handle.deadline },
+            |chunk, cap| encode_read_chunk(chunk, false, cap),
+            |cap| format!("HTTP download stream {} exceeds maximum cumulative download size ({cap} bytes)", req.stream_id),
+          )
+          .await
+          {
             super::StreamReadOutcome::Chunk(out) => Ok(out),
-            super::StreamReadOutcome::Eof => { close_stream_state(state, &registry, req.stream_id); encode_rpc_bounded(&super::BorrowedHttpStreamReadResponse { chunk: &[], eof: true }, caller_max_bytes) }
-            super::StreamReadOutcome::Timeout => fail_stream(state, &registry, req.stream_id, format!("HTTP stream {} timed out after {}ms", req.stream_id, handle.timeout_ms)),
-            super::StreamReadOutcome::Overflow(msg) | super::StreamReadOutcome::EncodeErr(msg) => fail_stream(state, &registry, req.stream_id, msg),
-            super::StreamReadOutcome::StreamErr(err) => fail_stream(state, &registry, req.stream_id, err.to_string()),
+            super::StreamReadOutcome::Eof => { close_stream_state(state, &registry, req.stream_id); encode_read_chunk(&[], true, caller_max_bytes) }
+            super::StreamReadOutcome::Timeout => fail_read_stream(state, &registry, req.stream_id, format!("HTTP stream {} timed out after {}ms", req.stream_id, handle.timeout_ms), caller_max_bytes),
+            super::StreamReadOutcome::Overflow(msg) | super::StreamReadOutcome::EncodeErr(msg) => fail_read_stream(state, &registry, req.stream_id, msg, caller_max_bytes),
+            super::StreamReadOutcome::StreamErr(err) => fail_read_stream(state, &registry, req.stream_id, err.to_string(), caller_max_bytes),
           }
         },
         "stream_close" (req: HttpStreamCloseRequest) -> Ok::<_, String>(HttpStreamCloseResponse { closed: super::super::remove_owned_entry(&registry, req.stream_id, &caller, |g| &g.streams, |g, id| g.streams.remove(id), |h| h.cancel()) }),

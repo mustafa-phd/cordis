@@ -58,7 +58,7 @@ pub(super) struct BodyChannel {
   pub(super) overflowed: bool,
   pub(super) disallow_trailers: bool,
   pub(super) trailers: Option<ReservedHeaderEntries>,
-  trailers_tx: Option<oneshot::Sender<TrailersOutcome>>,
+  pub(super) trailers_tx: Option<oneshot::Sender<TrailersOutcome>>,
 }
 impl BodyChannel {
   pub(super) fn streaming_transport(capacity: usize) -> BodyChannelTransport {
@@ -97,8 +97,13 @@ impl BodyChannel {
     if abort {
       self.aborted = true;
     }
+    let http_err = match &err_code {
+      ErrorCode::HttpRequestBodySize(_) => HttpError::request_body_too_large(msg),
+      ErrorCode::HttpResponseBodySize(_) => HttpError::response_body_too_large(msg),
+      _ => HttpError::protocol_error(msg),
+    };
     self.notify_trailers(Err(err_code));
-    self.close_transport(Some(HttpError::config_error(msg)));
+    self.close_transport(Some(http_err));
   }
   pub(super) fn take_buffered_bytes(&mut self) -> (Vec<u8>, HostHeapReservation) {
     (
@@ -337,7 +342,9 @@ impl OutputStream for BoundedWasiOutputStream {
       match check_body_sink_advance(cur, bytes.len(), max, &mut g.overflowed, kind) {
         Ok(next) => next,
         Err(err) => {
-          g.close_transport(Some(HttpError::config_error(body_size_err_msg(kind.label(), Some(max)))));
+          let msg = body_size_err_msg(kind.label(), Some(max));
+          let http_err = if matches!(kind, BodyChannelKind::Request) { HttpError::request_body_too_large(msg) } else { HttpError::response_body_too_large(msg) };
+          g.close_transport(Some(http_err));
           return Err(err);
         }
       }
@@ -454,9 +461,11 @@ impl futures_util::Stream for BodyChannelStream {
         guard.disarm();
       }
       return if overflowed {
-        Poll::Ready(Some(Err(HttpError::config_error(body_size_err_msg(self.kind, max)))))
+        let msg = body_size_err_msg(self.kind, max);
+        let http_err = if self.kind == "request" { HttpError::request_body_too_large(msg) } else { HttpError::response_body_too_large(msg) };
+        Poll::Ready(Some(Err(http_err)))
       } else if aborted || !finished {
-        Poll::Ready(Some(Err(HttpError::config_error(format!("outgoing {} body dropped before finish", self.kind)))))
+        Poll::Ready(Some(Err(HttpError::protocol_error(format!("outgoing {} body dropped before finish", self.kind)))))
       } else {
         Poll::Ready(None)
       };

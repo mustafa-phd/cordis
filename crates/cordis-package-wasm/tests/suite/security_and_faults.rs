@@ -1540,3 +1540,263 @@ async fn wasi_p2_poll_random_cli_and_filesystem_loops_enforce_max_host_calls() {
   handle.call_service("probe", "run", vec![4u8]).await.expect("single WASI call within budget must succeed");
   fiber.dispose().await.expect("dispose");
 }
+
+#[cfg(feature = "bridges")]
+#[tokio::test]
+async fn non_file_canonical_write_confinement_fails_closed_and_allows_memory_fs_new_files() {
+  use cordis_fs::{BoxFuture, EntryType, Fs, FsError, FsErrorCode, FsProvider, FsResult, MemoryFs, OpContext, RealpathResult, Stats, SupportedOps};
+  use cordis_package_wasm::bridges::{WasmFsScope, fs_rpc_service};
+  use cordis_package_wasm::wire::fs::{
+    MkdirRequest, ReadFileRequest, ReadFileResponse, WriteFileRequest, WriteStreamChunkRequest, WriteStreamFinishRequest, WriteStreamOpenRequest, WriteStreamOpenResponse,
+  };
+  use std::sync::atomic::{AtomicU8, Ordering};
+
+  // Fault modes for non-file custom FsProvider:
+  // 0 = realpath(root) fails with PermissionDenied (canonical_root_url error)
+  // 1 = realpath(target) returns NotFound all the way to root_url (missing sandbox root)
+  // 2 = lstat(target) fails with PermissionDenied (non-NotFound lstat error)
+  // 3 = lstat(target) returns EntryType::Symlink (symlink leaf)
+  struct FaultNonFileFs {
+    mode: Arc<AtomicU8>,
+  }
+  impl FsProvider for FaultNonFileFs {
+    fn supported_ops(&self) -> SupportedOps {
+      SupportedOps { stat: true, realpath: true, write: true, mkdir: true, ..Default::default() }
+    }
+    fn stat(&self, url: url::Url, _follow: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
+      let mode = self.mode.load(Ordering::SeqCst);
+      Box::pin(async move {
+        match mode {
+          2 => Err(FsError::new(FsErrorCode::PermissionDenied, Some(url), "lstat denied")),
+          3 => Ok(Stats { entry_type: EntryType::Symlink, size: 0, mtime_ms: 0, atime_ms: None, birthtime_ms: None, mode: None, ino: None, dev: None, version: None }),
+          _ => Err(FsError::new(FsErrorCode::NotFound, Some(url), "not found")),
+        }
+      })
+    }
+    fn realpath(&self, url: url::Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
+      let mode = self.mode.load(Ordering::SeqCst);
+      Box::pin(async move {
+        match mode {
+          0 => Err(FsError::new(FsErrorCode::PermissionDenied, Some(url), "root realpath denied")),
+          1 => {
+            if url.as_str().trim_end_matches('/') == "custom:///sandbox" {
+              Err(FsError::new(FsErrorCode::NotFound, Some(url), "missing root"))
+            } else {
+              Err(FsError::new(FsErrorCode::NotFound, Some(url), "not found"))
+            }
+          }
+          _ => Ok(RealpathResult { url }),
+        }
+      })
+    }
+  }
+
+  let caller = WasmRpcCallerContext::host();
+  for (mode, label) in [(0u8, "canonical_root_url error"), (1, "missing root NotFound"), (2, "non-NotFound lstat error"), (3, "symlink leaf")] {
+    let fs = Fs::new();
+    let _m = fs.mount("custom:///", Arc::new(FaultNonFileFs { mode: Arc::new(AtomicU8::new(mode)) })).unwrap();
+    let scope = WasmFsScope::new(fs, url::Url::parse("custom:///sandbox/").unwrap()).unwrap();
+    let svc = fs_rpc_service(scope);
+
+    let wf = svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "new.txt".into(), data: b"x".to_vec() }).unwrap()).await;
+    assert!(wf.as_ref().is_err_and(|e| e.contains("access denied")), "{label}: write_file must fail closed, got: {wf:?}");
+    let ws = svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "stream.txt".into() }).unwrap()).await;
+    assert!(ws.as_ref().is_err_and(|e| e.contains("access denied")), "{label}: write_stream_open must fail closed, got: {ws:?}");
+    let mk = svc.call_with_context(&caller, "mkdir", encode_postcard(&MkdirRequest { path: "sub".into(), recursive: true }).unwrap()).await;
+    assert!(mk.as_ref().is_err_and(|e| e.contains("access denied")), "{label}: mkdir must fail closed, got: {mk:?}");
+  }
+
+  // Also test canonical_root_url succeeding once, then realpath returning NotFound all the way to root_url.
+  struct DisappearingRootFs {
+    calls: Arc<AtomicU8>,
+  }
+  impl FsProvider for DisappearingRootFs {
+    fn supported_ops(&self) -> SupportedOps {
+      SupportedOps { stat: true, realpath: true, write: true, mkdir: true, ..Default::default() }
+    }
+    fn stat(&self, url: url::Url, _follow: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
+      Box::pin(async move { Err(FsError::new(FsErrorCode::NotFound, Some(url), "not found")) })
+    }
+    fn realpath(&self, url: url::Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
+      let n = self.calls.fetch_add(1, Ordering::SeqCst);
+      Box::pin(
+        async move { if n == 0 && url.as_str().trim_end_matches('/') == "custom:///sandbox" { Ok(RealpathResult { url }) } else { Err(FsError::new(FsErrorCode::NotFound, Some(url), "gone")) } },
+      )
+    }
+  }
+  let fs_gone = Fs::new();
+  let _mg = fs_gone.mount("custom:///", Arc::new(DisappearingRootFs { calls: Arc::new(AtomicU8::new(0)) })).unwrap();
+  let scope_gone = WasmFsScope::new(fs_gone, url::Url::parse("custom:///sandbox/").unwrap()).unwrap();
+  let svc_gone = fs_rpc_service(scope_gone);
+  let err_gone = svc_gone.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "a/b.txt".into(), data: b"x".to_vec() }).unwrap()).await.unwrap_err();
+  assert!(err_gone.contains("access denied"), "disappearing root must fail closed, got: {err_gone}");
+
+  // Valid new-file writes, streaming writes, and mkdir on MemoryFs must succeed.
+  let mem_fs = Fs::new();
+  let _mm = mem_fs.mount("mem:///", Arc::new(MemoryFs::new())).unwrap();
+  let root = url::Url::parse("mem:///sandbox/").unwrap();
+  mem_fs.mkdir(root.clone()).await.unwrap();
+  let mem_scope = WasmFsScope::new(mem_fs, root).unwrap();
+  let mem_svc = fs_rpc_service(mem_scope);
+  mem_svc.call_with_context(&caller, "mkdir", encode_postcard(&MkdirRequest { path: "nested/dir".into(), recursive: true }).unwrap()).await.unwrap();
+  mem_svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "nested/dir/hello.txt".into(), data: b"mem-ok".to_vec() }).unwrap()).await.unwrap();
+  let read_raw = mem_svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "nested/dir/hello.txt".into() }).unwrap()).await.unwrap();
+  let read_resp: ReadFileResponse = cordis_package_wasm::decode_postcard(&read_raw).unwrap();
+  assert_eq!(read_resp.data, b"mem-ok");
+  let open_raw = mem_svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "nested/dir/streamed.txt".into() }).unwrap()).await.unwrap();
+  let open_resp: WriteStreamOpenResponse = cordis_package_wasm::decode_postcard(&open_raw).unwrap();
+  mem_svc.call_with_context(&caller, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: open_resp.stream_id, chunk: b"stream-mem".to_vec() }).unwrap()).await.unwrap();
+  mem_svc.call_with_context(&caller, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: open_resp.stream_id }).unwrap()).await.unwrap();
+}
+
+#[tokio::test]
+async fn wasi_stream_and_file_read_clamping_and_blocking_write_zeroes_trap() {
+  use cordis_package_wasm::WasmWasiPreopenDir;
+  let tmp = TempDir::new("wasi-read-clamp");
+  let data = vec![b'A'; 4096];
+  std::fs::write(tmp.path().join("big.bin"), &data).unwrap();
+  let mem_mod = mem_mod_wat(4, 65536, "");
+  let wat = format!(
+    r#"(component
+      (import "wasi:io/error@0.2.0" (instance $io_err (export "error" (type $err (sub resource)))))
+      (alias export $io_err "error" (type $err_t))
+      (import "wasi:io/streams@0.2.0" (instance $streams
+        (export "error" (type $se_err (eq $err_t)))
+        (type $se_def (variant (case "last-operation-failed" (own $se_err)) (case "closed")))
+        (export "stream-error" (type $stream_err (eq $se_def)))
+        (export "input-stream" (type $in_s (sub resource)))
+        (export "output-stream" (type $out_s (sub resource)))
+        (export "[method]input-stream.blocking-read" (func (param "self" (borrow $in_s)) (param "len" u64) (result (result (list u8) (error $stream_err)))))
+        (export "[method]input-stream.blocking-skip" (func (param "self" (borrow $in_s)) (param "len" u64) (result (result u64 (error $stream_err)))))
+        (export "[method]output-stream.blocking-write-zeroes-and-flush" (func (param "self" (borrow $out_s)) (param "len" u64) (result (result (error $stream_err)))))
+      ))
+      (alias export $streams "input-stream" (type $in_s_t))
+      (alias export $streams "output-stream" (type $out_s_t))
+      (import "wasi:cli/stdout@0.2.0" (instance $stdout
+        (export "output-stream" (type $so (eq $out_s_t)))
+        (export "get-stdout" (func (result (own $so))))
+      ))
+      (import "wasi:filesystem/types@0.2.0" (instance $fs_types
+        (export "input-stream" (type $fi (eq $in_s_t)))
+        (export "descriptor" (type $desc (sub resource)))
+        (type $ec_def (enum "access" "would-block" "already" "bad-descriptor" "busy" "deadlock" "quota" "exist" "file-too-large" "illegal-byte-sequence" "in-progress" "interrupted" "invalid" "io" "is-directory" "loop" "too-many-links" "message-size" "name-too-long" "no-device" "no-entry" "no-lock" "insufficient-memory" "insufficient-space" "not-directory" "not-empty" "not-recoverable" "unsupported" "no-tty" "no-such-device" "overflow" "not-permitted" "pipe" "read-only" "invalid-seek" "text-file-busy" "cross-device"))
+        (export "error-code" (type $ec (eq $ec_def)))
+        (type $pf_def (flags "symlink-follow"))
+        (export "path-flags" (type $pf (eq $pf_def)))
+        (type $of_def (flags "create" "directory" "exclusive" "truncate"))
+        (export "open-flags" (type $of (eq $of_def)))
+        (type $df_def (flags "read" "write" "file-integrity-sync" "data-integrity-sync" "requested-write-sync" "mutate-directory"))
+        (export "descriptor-flags" (type $df (eq $df_def)))
+        (export "[method]descriptor.open-at" (func (param "self" (borrow $desc)) (param "path-flags" $pf) (param "path" string) (param "open-flags" $of) (param "flags" $df) (result (result (own $desc) (error $ec)))))
+        (export "[method]descriptor.read" (func (param "self" (borrow $desc)) (param "length" u64) (param "offset" u64) (result (result (tuple (list u8) bool) (error $ec)))))
+        (export "[method]descriptor.read-via-stream" (func (param "self" (borrow $desc)) (param "offset" u64) (result (result (own $fi) (error $ec)))))
+      ))
+      (alias export $fs_types "descriptor" (type $desc_t))
+      (import "wasi:filesystem/preopens@0.2.0" (instance $fs_pre
+        (export "descriptor" (type $pd (eq $desc_t)))
+        (export "get-directories" (func (result (list (tuple (own $pd) string)))))
+      ))
+      {mem_mod}
+      (alias export $fs_pre "get-directories" (func $get_dirs))
+      (alias export $fs_types "[method]descriptor.open-at" (func $open_at))
+      (alias export $fs_types "[method]descriptor.read" (func $desc_read))
+      (alias export $fs_types "[method]descriptor.read-via-stream" (func $read_via_stream))
+      (alias export $streams "[method]input-stream.blocking-read" (func $in_bread))
+      (alias export $streams "[method]input-stream.blocking-skip" (func $in_bskip))
+      (alias export $stdout "get-stdout" (func $get_stdout))
+      (alias export $streams "[method]output-stream.blocking-write-zeroes-and-flush" (func $out_bwz))
+      (core func $c_dirs (canon lower (func $get_dirs) (memory $memory) (realloc $realloc)))
+      (core func $c_open (canon lower (func $open_at) (memory $memory) (realloc $realloc)))
+      (core func $c_dread (canon lower (func $desc_read) (memory $memory) (realloc $realloc)))
+      (core func $c_rvs (canon lower (func $read_via_stream) (memory $memory) (realloc $realloc)))
+      (core func $c_bread (canon lower (func $in_bread) (memory $memory) (realloc $realloc)))
+      (core func $c_bskip (canon lower (func $in_bskip) (memory $memory) (realloc $realloc)))
+      (core func $c_stdout (canon lower (func $get_stdout)))
+      (core func $c_bwz (canon lower (func $out_bwz) (memory $memory)))
+      (core module $impl_mod
+        (import "env" "memory" (memory 4))
+        (import "env" "get_dirs" (func $get_dirs (param i32)))
+        (import "env" "open_at" (func $open_at (param i32 i32 i32 i32 i32 i32 i32)))
+        (import "env" "desc_read" (func $desc_read (param i32 i64 i64 i32)))
+        (import "env" "read_via_stream" (func $read_via_stream (param i32 i64 i32)))
+        (import "env" "in_bread" (func $in_bread (param i32 i64 i32)))
+        (import "env" "in_bskip" (func $in_bskip (param i32 i64 i32)))
+        (import "env" "get_stdout" (func $get_stdout (result i32)))
+        (import "env" "out_bwz" (func $out_bwz (param i32 i64 i32)))
+        (data (i32.const 512) "big.bin")
+        (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+        (func (export "on-call") (param i32 i32 i32 i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
+          (local $mode i32) (local $dir i32) (local $fd i32) (local $st i32) (local $out i32) (local $n i32)
+          (local.set $mode (i32.load8_u (local.get $payload_ptr)))
+          (if (i32.eq (local.get $mode) (i32.const 3)) (then
+            ;; mode 3: blocking-write-zeroes-and-flush above cap must trap
+            (local.set $out (call $get_stdout))
+            (call $out_bwz (local.get $out) (i64.const 1024) (i32.const 1024))
+            (i32.store (i32.const 256) (i32.const 0))
+            (i32.store (i32.const 260) (i32.const 0))
+            (i32.store (i32.const 264) (i32.const 0))
+            (return (i32.const 256))
+          ))
+          (call $get_dirs (i32.const 1024))
+          (local.set $dir (i32.load (i32.load (i32.const 1024))))
+          (call $open_at (local.get $dir) (i32.const 0) (i32.const 512) (i32.const 7) (i32.const 0) (i32.const 1) (i32.const 1040))
+          (local.set $fd (i32.load (i32.const 1044)))
+          (if (i32.eq (local.get $mode) (i32.const 0)) (then
+            ;; mode 0: descriptor.read with u64::MAX must clamp to <= max_payload_bytes (512)
+            (call $desc_read (local.get $fd) (i64.const -1) (i64.const 0) (i32.const 1104))
+            (local.set $n (i32.load (i32.const 1112)))
+          ))
+          (if (i32.eq (local.get $mode) (i32.const 1)) (then
+            ;; mode 1: input-stream.blocking-read with u64::MAX must clamp to <= max_payload_bytes (512)
+            (call $read_via_stream (local.get $fd) (i64.const 0) (i32.const 1060))
+            (local.set $st (i32.load (i32.const 1064)))
+            (call $in_bread (local.get $st) (i64.const -1) (i32.const 1104))
+            (local.set $n (i32.load (i32.const 1112)))
+          ))
+          (if (i32.eq (local.get $mode) (i32.const 2)) (then
+            ;; mode 2: input-stream.blocking-skip with u64::MAX must clamp to <= max_payload_bytes (512)
+            (call $read_via_stream (local.get $fd) (i64.const 0) (i32.const 1060))
+            (local.set $st (i32.load (i32.const 1064)))
+            (call $in_bskip (local.get $st) (i64.const -1) (i32.const 1104))
+            (local.set $n (i32.wrap_i64 (i64.load (i32.const 1112))))
+          ))
+          ;; return 4-byte LE length as Ok(payload)
+          (i32.store (i32.const 2048) (local.get $n))
+          (i32.store (i32.const 256) (i32.const 0))
+          (i32.store (i32.const 260) (i32.const 2048))
+          (i32.store (i32.const 264) (i32.const 4))
+          (i32.const 256)
+        )
+        (func (export "dispose"))
+      )
+      (core instance $impl_inst (instantiate $impl_mod (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "get_dirs" (func $c_dirs))
+        (export "open_at" (func $c_open))
+        (export "desc_read" (func $c_dread))
+        (export "read_via_stream" (func $c_rvs))
+        (export "in_bread" (func $c_bread))
+        (export "in_bskip" (func $c_bskip))
+        (export "get_stdout" (func $c_stdout))
+        (export "out_bwz" (func $c_bwz))
+      ))))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  let wasm = wat::parse_str(&wat).expect("parse WASI read clamp WAT");
+  let ctx = Context::new();
+  let limits = WasmResourceLimits { max_payload_bytes: 512, ..Default::default() };
+  let policy = WasmWasiPolicy::bounded_logger().with_preopened_dir(WasmWasiPreopenDir::read_only(tmp.path().to_string_lossy(), "/mnt"));
+  let loader = permissive_loader(limits).with_wasi_policy(policy);
+  let (fiber, handle) = crate::common::mount_loaded(&ctx, &loader, "wasi-read-clamp", wasm).await.expect("mount");
+
+  for (mode, label) in [(0u8, "descriptor.read"), (1, "input-stream.blocking-read"), (2, "input-stream.blocking-skip")] {
+    let raw = handle.call_service("probe", "run", vec![mode]).await.unwrap_or_else(|e| panic!("{label} failed: {e}"));
+    let n = u32::from_le_bytes(raw.try_into().expect("4-byte len"));
+    assert!(n > 0 && n <= 512, "{label} must clamp to <= 512 bytes, got {n}");
+  }
+  let bwz_err = handle.call_service("probe", "run", vec![3u8]).await.expect_err("oversized blocking-write-zeroes-and-flush must trap").to_string();
+  assert!(bwz_err.contains("blocking-write-zeroes-and-flush"), "expected blocking-write-zeroes-and-flush trap, got: {bwz_err}");
+  fiber.dispose().await.expect("dispose");
+}

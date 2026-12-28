@@ -4,7 +4,7 @@ use super::{
   wasi,
 };
 use crate::runtime::{handle::MAX_GUEST_ERROR_BYTES, http_policy::UrlPolicyError, store::WasmStoreState};
-use cordis_http::HttpError;
+use cordis_http::{HttpError, HttpErrorCode};
 use std::fmt::{self, Write as _};
 use wasmtime::component::WasmStr;
 use wasmtime_wasi::p2::StreamError;
@@ -48,32 +48,21 @@ pub(super) fn map_policy_error(err: UrlPolicyError) -> ErrorCode {
   }
 }
 pub(super) fn map_http_error(err: &HttpError) -> ErrorCode {
-  let l = err.to_string().to_ascii_lowercase();
-  let any = |xs: &[&str]| xs.iter().any(|k| l.contains(k));
-  if any(&["loopback", "private", "blocked", "denied", "not allowed"]) {
-    ErrorCode::HttpRequestDenied
-  } else if any(&["timed out", "timeout"]) {
-    ErrorCode::ConnectionTimeout
-  } else if any(&["dns", "failed to lookup", "resolve"]) {
-    ErrorCode::DnsError(wasi::http::types::DnsErrorPayload { rcode: None, info_code: None })
-  } else if l.contains("connection refused") {
-    ErrorCode::ConnectionRefused
-  } else if l.contains("certificate") {
-    ErrorCode::TlsCertificateError
-  } else if l.contains("tls") {
-    ErrorCode::TlsProtocolError
-  } else if l.contains("redirect") {
-    ErrorCode::LoopDetected
-  } else if l.contains("request body") && l.contains("exceed") {
-    ErrorCode::HttpRequestBodySize(None)
-  } else if l.contains("max_body_bytes") || (l.contains("body") && l.contains("exceed")) {
-    ErrorCode::HttpResponseBodySize(None)
-  } else if any(&["header", "head"]) && any(&["too large", "exceed", "limit", "max"]) {
-    ErrorCode::HttpResponseHeaderSectionSize(None)
-  } else if l.contains("dropped before finish") {
-    ErrorCode::HttpProtocolError
-  } else {
-    ErrorCode::InternalError(None)
+  match err.code() {
+    Some(HttpErrorCode::PolicyDenied) => ErrorCode::HttpRequestDenied,
+    Some(HttpErrorCode::Timeout) => ErrorCode::ConnectionTimeout,
+    Some(HttpErrorCode::DnsError) => ErrorCode::DnsError(wasi::http::types::DnsErrorPayload { rcode: None, info_code: None }),
+    Some(HttpErrorCode::ConnectionRefused) => ErrorCode::ConnectionRefused,
+    Some(HttpErrorCode::TlsCertificateError) => ErrorCode::TlsCertificateError,
+    Some(HttpErrorCode::TlsProtocolError) => ErrorCode::TlsProtocolError,
+    Some(HttpErrorCode::RedirectError) => ErrorCode::LoopDetected,
+    Some(HttpErrorCode::RequestBodyTooLarge) => ErrorCode::HttpRequestBodySize(None),
+    Some(HttpErrorCode::ResponseBodyTooLarge) => ErrorCode::HttpResponseBodySize(None),
+    Some(HttpErrorCode::HeaderSectionTooLarge) => ErrorCode::HttpResponseHeaderSectionSize(None),
+    Some(HttpErrorCode::ProtocolError | HttpErrorCode::DecodeError) => ErrorCode::HttpProtocolError,
+    Some(HttpErrorCode::Aborted) => ErrorCode::ConnectionTerminated,
+    Some(HttpErrorCode::ConfigError) => ErrorCode::ConfigurationError,
+    Some(HttpErrorCode::StatusError | HttpErrorCode::NetworkError) | None => ErrorCode::InternalError(None),
   }
 }
 

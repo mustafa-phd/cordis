@@ -328,6 +328,14 @@ impl WasmFsScope {
     }
     Ok(target)
   }
+  async fn check_non_symlink(&self, url: Url, vp: &str, symlink_msg: &str) -> Result<(), String> {
+    match self.fs.lstat(url).await {
+      Ok(st) if st.entry_type == cordis_fs::EntryType::Symlink => Err(format!("access denied: {symlink_msg} for {vp:?}")),
+      Ok(_) => Ok(()),
+      Err(e) if e.code == FsErrorCode::NotFound => Ok(()),
+      Err(e) => Err(format!("access denied: failed to inspect virtual path {vp:?}: {}", e.code)),
+    }
+  }
   pub async fn resolve_canonical_for_write(&self, vp: &str) -> Result<Url, String> {
     let lexical = self.resolve_sandboxed(vp)?;
     let trailing_slash = lexical.as_str().ends_with('/');
@@ -335,19 +343,13 @@ impl WasmFsScope {
       if self.parent_boundary.as_ref().is_some_and(|b| !url_within(b, &lexical)) {
         return Err(escapes_err(vp));
       }
-      if self.fs.lstat(lexical.clone()).await.is_ok_and(|st| st.entry_type == cordis_fs::EntryType::Symlink) {
-        return Err(format!("access denied: symlink leaf for {vp:?}"));
-      }
-      let Ok(canon_root) = self.canonical_root_url().await else {
-        return Ok(lexical);
-      };
+      self.check_non_symlink(lexical.clone(), vp, "symlink leaf").await?;
+      let canon_root = self.canonical_root_url().await.map_err(|_| escapes_err(vp))?;
       let (mut cur, mut tail) = (lexical.clone(), Vec::new());
       loop {
         match self.fs.realpath(cur.clone()).await {
           Ok(canon_ancestor) => {
-            if self.fs.lstat(cur.clone()).await.is_ok_and(|st| st.entry_type == cordis_fs::EntryType::Symlink) {
-              return Err(format!("access denied: symlink in write path for {vp:?}"));
-            }
+            self.check_non_symlink(cur.clone(), vp, "symlink in write path").await?;
             if !self.is_within_bounds(canon_root, &canon_ancestor) {
               return Err(escapes_err(vp));
             }
@@ -360,7 +362,7 @@ impl WasmFsScope {
           }
           Err(e) if e.code == FsErrorCode::NotFound => {
             if cur.as_str().trim_end_matches('/') == self.root_url.as_str().trim_end_matches('/') {
-              return Ok(lexical);
+              return Err(escapes_err(vp));
             }
             let Some((parent, leaf)) = split_url_parent_leaf(&cur) else {
               return Err(escapes_err(vp));

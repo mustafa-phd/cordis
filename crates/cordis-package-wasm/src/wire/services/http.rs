@@ -394,6 +394,11 @@ wire_dto! {
   copy HttpStreamCloseResponse { closed: bool };
   copy HttpStreamWriteResponse { written: u32 };
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HttpStreamReadOutcome {
+  Chunk(HttpStreamReadResponse),
+  Closed { message: String },
+}
 pub type HttpStreamOpenRequest = HttpRequest;
 pub type HttpStreamRequestOpenResponse = HttpStreamCloseRequest;
 pub type HttpStreamFinishRequest = HttpStreamCloseRequest;

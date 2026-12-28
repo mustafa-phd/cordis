@@ -893,7 +893,8 @@ pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
             stream,
             super::StreamReadBuffer { pending, offset: pending_offset, bytes_read },
             super::StreamReadLimits { max_total_bytes: *max_inbound, chunk_limit: limit, max_rpc_bytes: max_bytes, deadline: handle.deadline },
-            |cap| format!("HTTP request body stream {} exceeds maximum cumulative inbound size ({cap} bytes)", req.stream_id)
+            |chunk, cap| encode_rpc_bounded(&super::BorrowedHttpStreamReadResponse { chunk, eof: false }, cap),
+            |cap| format!("HTTP request body stream {} exceeds maximum cumulative inbound size ({cap} bytes)", req.stream_id),
           )
           .await;
           match outcome {

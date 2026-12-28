@@ -21,6 +21,7 @@ const MAX_WASI_BLOCKING_WRITE_BYTES: usize = 4096;
 const MAX_WASI_FS_PATH_BYTES: usize = 4096;
 const MAX_UDP_DATAGRAMS: usize = 16;
 const MAX_UDP_DATAGRAM_BYTES: usize = 65_507;
+const MAX_DNS_SKIPPED_IPS_PER_CALL: usize = 64;
 struct MeteredWasi<'a>(&'a mut WasmStoreState);
 struct MeteredWasiData;
 impl HasData for MeteredWasiData {
@@ -149,7 +150,9 @@ macro_rules! meter_methods {
 }
 macro_rules! wrap_wasi {
   (sync $inst:expr, $view:ident, $map:ident, $pfx:literal; $($op:literal, $tr:ident :: $meth:ident ($($a:ident : $t:ty),*);)+) => { $($inst.func_wrap(concat!("[method]", $op), |mut store, ($($a,)*): ($($t,)*)| { charge_wasi_store(&mut store, concat!($pfx, ".", $op))?; let res = $tr::$meth(wasi_view!(store.data_mut(), $view), $($a),*); $map(store.data_mut(), res) })?;)+ };
+  (sync_clamp $inst:expr, $view:ident, $map:ident, $pfx:literal, |$s:ident| $cap:expr; $($op:literal, $tr:ident :: $meth:ident ($($a:ident : $t:ty),*) clamp $clamped:ident;)+) => { $($inst.func_wrap(concat!("[method]", $op), |mut store, ($($a,)*): ($($t,)*)| { charge_wasi_store(&mut store, concat!($pfx, ".", $op))?; let $clamped = $clamped.min({ let $s = store.data(); $cap }); let res = $tr::$meth(wasi_view!(store.data_mut(), $view), $($a),*); $map(store.data_mut(), res) })?;)+ };
   (async $inst:expr, $view:ident, $map:ident, $pfx:literal; $($op:literal, $tr:ident :: $meth:ident ($($a:ident : $t:ty),*);)+) => { $($inst.func_wrap_async(concat!("[method]", $op), |mut store, ($($a,)*): ($($t,)*)| { if let Err(err) = charge_wasi_store(&mut store, concat!($pfx, ".", $op)) { ready_ret!(Err(err)); } Box::new(async move { let res = $tr::$meth(wasi_view!(store.data_mut(), $view), $($a),*).await; $map(store.data_mut(), res) }) })?;)+ };
+  (async_clamp $inst:expr, $view:ident, $map:ident, $pfx:literal, |$s:ident| $cap:expr; $($op:literal, $tr:ident :: $meth:ident ($($a:ident : $t:ty),*) clamp $clamped:ident;)+) => { $($inst.func_wrap_async(concat!("[method]", $op), |mut store, ($($a,)*): ($($t,)*)| { if let Err(err) = charge_wasi_store(&mut store, concat!($pfx, ".", $op)) { ready_ret!(Err(err)); } let $clamped = $clamped.min({ let $s = store.data(); $cap }); Box::new(async move { let res = $tr::$meth(wasi_view!(store.data_mut(), $view), $($a),*).await; $map(store.data_mut(), res) }) })?;)+ };
   (subscribe $inst:expr, $view:ident, $pfx:literal; $($op:literal, $res_ty:ty, $($tr:ident)::+;)+) => { $($inst.func_wrap(concat!("[method]", $op), |mut store, (this,): (Resource<$res_ty>,)| { charge_wasi_store(&mut store, concat!($pfx, ".", $op))?; let res = $($tr)::+::subscribe(wasi_view!(store.data_mut(), $view), this)?; store.data_mut().wasi_transient_resources.track(TransientKind::Pollable, res.rep()); Ok((res,)) })?;)+ };
   (raw_sync $inst:expr, $view:ident, $pfx:literal; $($wit:literal, $op:literal, $($func:ident)::+ ($($a:ident : $t:ty),*);)+) => { $($inst.func_wrap($wit, |mut store, ($($a,)*): ($($t,)*)| { charge_wasi_store(&mut store, concat!($pfx, ".", $op))?; Ok(($($func)::+(wasi_view!(store.data_mut(), $view), $($a),*)?,)) })?;)+ };
   (raw_async $inst:expr, $view:ident, $pfx:literal; $($wit:literal, $op:literal, $($func:ident)::+ ($($a:ident : $t:ty),*);)+) => { $($inst.func_wrap_async($wit, |mut store, ($($a,)*): ($($t,)*)| { if let Err(err) = charge_wasi_store(&mut store, concat!($pfx, ".", $op)) { ready_ret!(Err(err)); } Box::new(async move { Ok(($($func)::+(wasi_view!(store.data_mut(), $view), $($a),*).await?,)) }) })?;)+ };
@@ -323,20 +326,36 @@ fn add_borrowed_io_streams(linker: &mut Linker<WasmStoreState>) -> wasmtime::Res
   wrap_wasi!(drop_async inst, table, "input-stream", InputStream, InputStream, HostInputStream);
   wrap_wasi!(drop_async inst, table, "output-stream", OutputStream, OutputStream, HostOutputStream);
   wrap_wasi!(sync inst, table, map_stream_result, "wasi:io/streams";
-    "input-stream.read", HostInputStream::read(stream: Resource<InputStream>, len: u64);
-    "input-stream.skip", HostInputStream::skip(stream: Resource<InputStream>, len: u64);
     "output-stream.check-write", HostOutputStream::check_write(stream: Resource<OutputStream>);
-    "output-stream.write-zeroes", HostOutputStream::write_zeroes(stream: Resource<OutputStream>, len: u64);
     "output-stream.flush", HostOutputStream::flush(stream: Resource<OutputStream>);
-    "output-stream.splice", HostOutputStream::splice(dst: Resource<OutputStream>, src: Resource<InputStream>, len: u64);
+  );
+  wrap_wasi!(sync_clamp inst, table, map_stream_result, "wasi:io/streams", |s| s.max_payload_bytes as u64;
+    "input-stream.read", HostInputStream::read(stream: Resource<InputStream>, len: u64) clamp len;
+    "input-stream.skip", HostInputStream::skip(stream: Resource<InputStream>, len: u64) clamp len;
+    "output-stream.write-zeroes", HostOutputStream::write_zeroes(stream: Resource<OutputStream>, len: u64) clamp len;
+    "output-stream.splice", HostOutputStream::splice(dst: Resource<OutputStream>, src: Resource<InputStream>, len: u64) clamp len;
   );
   wrap_wasi!(async inst, table, map_stream_result, "wasi:io/streams";
-    "input-stream.blocking-read", HostInputStream::blocking_read(stream: Resource<InputStream>, len: u64);
-    "input-stream.blocking-skip", HostInputStream::blocking_skip(stream: Resource<InputStream>, len: u64);
-    "output-stream.blocking-write-zeroes-and-flush", HostOutputStream::blocking_write_zeroes_and_flush(stream: Resource<OutputStream>, len: u64);
     "output-stream.blocking-flush", HostOutputStream::blocking_flush(stream: Resource<OutputStream>);
-    "output-stream.blocking-splice", HostOutputStream::blocking_splice(dst: Resource<OutputStream>, src: Resource<InputStream>, len: u64);
   );
+  wrap_wasi!(async_clamp inst, table, map_stream_result, "wasi:io/streams", |s| s.max_payload_bytes as u64;
+    "input-stream.blocking-read", HostInputStream::blocking_read(stream: Resource<InputStream>, len: u64) clamp len;
+    "input-stream.blocking-skip", HostInputStream::blocking_skip(stream: Resource<InputStream>, len: u64) clamp len;
+    "output-stream.blocking-splice", HostOutputStream::blocking_splice(dst: Resource<OutputStream>, src: Resource<InputStream>, len: u64) clamp len;
+  );
+  inst.func_wrap_async("[method]output-stream.blocking-write-zeroes-and-flush", |mut store, (stream, len): (Resource<OutputStream>, u64)| {
+    if let Err(err) = charge_wasi_store(&mut store, "wasi:io/streams.output-stream.blocking-write-zeroes-and-flush") {
+      ready_ret!(Err(err));
+    }
+    let max = MAX_WASI_BLOCKING_WRITE_BYTES.min(store.data().max_payload_bytes) as u64;
+    if len > max {
+      ready_ret!(Err(wasmtime::Error::msg(format!("Buffer too large for blocking-write-zeroes-and-flush (expected at most {max})"))));
+    }
+    Box::new(async move {
+      let res = HostOutputStream::blocking_write_zeroes_and_flush(&mut store.data_mut().wasi_table, stream, len).await;
+      map_stream_result(store.data_mut(), res)
+    })
+  })?;
   wrap_wasi!(subscribe inst, table, "wasi:io/streams";
     "input-stream.subscribe", InputStream, HostInputStream;
     "output-stream.subscribe", OutputStream, HostOutputStream;
@@ -388,11 +407,13 @@ fn add_borrowed_filesystem_types(linker: &mut Linker<WasmStoreState>) -> wasmtim
     "descriptor.get-type", HostDescriptor::get_type(fd: Resource<Descriptor>);
     "descriptor.set-size", HostDescriptor::set_size(fd: Resource<Descriptor>, size: Filesize);
     "descriptor.set-times", HostDescriptor::set_times(fd: Resource<Descriptor>, atim: NewTimestamp, mtim: NewTimestamp);
-    "descriptor.read", HostDescriptor::read(fd: Resource<Descriptor>, len: Filesize, offset: Filesize);
     "descriptor.sync", HostDescriptor::sync(fd: Resource<Descriptor>);
     "descriptor.stat", HostDescriptor::stat(fd: Resource<Descriptor>);
     "descriptor.metadata-hash", HostDescriptor::metadata_hash(fd: Resource<Descriptor>);
     "directory-entry-stream.read-directory-entry", HostDirectoryEntryStream::read_directory_entry(stream: Resource<DirectoryEntryStream>);
+  );
+  wrap_wasi!(async_clamp inst, fs, map_fs_result, "wasi:filesystem/types", |s| s.max_payload_bytes as u64;
+    "descriptor.read", HostDescriptor::read(fd: Resource<Descriptor>, len: Filesize, offset: Filesize) clamp len;
   );
   inst.func_wrap_async("[method]descriptor.write", |mut store, (fd, buf, offset): (Resource<Descriptor>, WasmList<u8>, Filesize)| {
     if let Err(err) = charge_wasi_store(&mut store, "wasi:filesystem/types.descriptor.write") {
@@ -510,12 +531,18 @@ fn add_borrowed_ip_name_lookup(linker: &mut Linker<WasmStoreState>) -> wasmtime:
     map_socket_result(store.data_mut(), res)
   })?;
   inst.func_wrap("[method]resolve-address-stream.resolve-next-address", |mut store, (this,): (Resource<ResolveAddressStream>,)| {
-    charge_wasi_store(&mut store, "wasi:sockets/ip-name-lookup.resolve-address-stream.resolve-next-address")?;
     let rep = this.rep();
+    let mut skipped = 0usize;
     loop {
+      charge_wasi_store(&mut store, "wasi:sockets/ip-name-lookup.resolve-address-stream.resolve-next-address")?;
       match HostResolveAddressStream::resolve_next_address(&mut store.data_mut().sockets(), Resource::new_borrow(rep)) {
         Ok(Some(ip)) if store.data().wasi_dns_policy.is_resolved_ip_allowed(wasi_ip_to_std(ip)) => return Ok((Ok(Some(ip)),)),
-        Ok(Some(_)) => continue,
+        Ok(Some(_)) => {
+          skipped += 1;
+          if skipped >= MAX_DNS_SKIPPED_IPS_PER_CALL {
+            return Ok((Err(network::ErrorCode::AccessDenied),));
+          }
+        }
         Ok(None) => return Ok((Ok(None),)),
         Err(err) => return map_socket_result(store.data_mut(), Err(err)),
       }
@@ -572,8 +599,10 @@ fn add_borrowed_udp(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<()>
     "udp-socket.set-receive-buffer-size", HostUdpSocket::set_receive_buffer_size(this: Resource<UdpSocket>, value: u64);
     "udp-socket.send-buffer-size", HostUdpSocket::send_buffer_size(this: Resource<UdpSocket>);
     "udp-socket.set-send-buffer-size", HostUdpSocket::set_send_buffer_size(this: Resource<UdpSocket>, value: u64);
-    "incoming-datagram-stream.receive", HostIncomingDatagramStream::receive(this: Resource<IncomingDatagramStream>, max_results: u64);
     "outgoing-datagram-stream.check-send", HostOutgoingDatagramStream::check_send(this: Resource<OutgoingDatagramStream>);
+  );
+  wrap_wasi!(sync_clamp inst, sockets, map_socket_result, "wasi:sockets/udp", |_s| MAX_UDP_DATAGRAMS as u64;
+    "incoming-datagram-stream.receive", HostIncomingDatagramStream::receive(this: Resource<IncomingDatagramStream>, max_results: u64) clamp max_results;
   );
   wrap_wasi!(subscribe inst, sockets, "wasi:sockets/udp";
     "udp-socket.subscribe", UdpSocket, HostUdpSocket;

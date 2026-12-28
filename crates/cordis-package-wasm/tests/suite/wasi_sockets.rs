@@ -2334,3 +2334,274 @@ async fn wasi_transient_descriptor_reclamation_preserves_preopens_and_high_count
   handle.call_event("churn", vec![]).await.expect("high-count open-at + drop churn must succeed");
   fiber.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn wasi_udp_receive_clamps_max_results_and_dns_skip_charges_host_calls() {
+  // 1. UDP incoming-datagram-stream.receive with max_results = u64::MAX must clamp to MAX_UDP_DATAGRAMS (16).
+  let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+  let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+  let recv_addr = receiver.local_addr().unwrap();
+  drop(receiver);
+  let udp_recv_wat = format!(
+    r#"(component
+      (import "wasi:sockets/network@0.2.0" (instance $net
+        (export "network" (type (sub resource)))
+        (type $net_err_def (enum "unknown" "access-denied" "not-supported" "invalid-argument" "out-of-memory" "timeout" "concurrency-conflict" "not-in-progress" "would-block" "invalid-state" "new-socket-limit" "address-not-bindable" "address-in-use" "remote-unreachable" "connection-refused" "connection-reset" "connection-aborted" "datagram-too-large" "name-unresolvable" "temporary-resolver-failure" "permanent-resolver-failure"))
+        (export "error-code" (type (eq $net_err_def)))
+        (type $af_def (enum "ipv4" "ipv6"))
+        (export "ip-address-family" (type (eq $af_def)))
+        (type $v4sa_def (record (field "port" u16) (field "address" (tuple u8 u8 u8 u8))))
+        (export "ipv4-socket-address" (type $v4sa (eq $v4sa_def)))
+        (type $v6sa_def (record (field "port" u16) (field "flow-info" u32) (field "address" (tuple u16 u16 u16 u16 u16 u16 u16 u16)) (field "scope-id" u32)))
+        (export "ipv6-socket-address" (type $v6sa (eq $v6sa_def)))
+        (type $ipsa_def (variant (case "ipv4" $v4sa) (case "ipv6" $v6sa)))
+        (export "ip-socket-address" (type (eq $ipsa_def)))
+      ))
+      (alias export $net "network" (type $network))
+      (alias export $net "error-code" (type $net_err))
+      (alias export $net "ip-address-family" (type $af))
+      (alias export $net "ip-socket-address" (type $ipsa))
+      (import "wasi:sockets/instance-network@0.2.0" (instance $inet
+        (alias outer 1 $network (type $nw))
+        (export "instance-network" (func (result (own $nw))))
+      ))
+      (import "wasi:sockets/udp@0.2.0" (instance $udp
+        (alias outer 1 $network (type $unw))
+        (alias outer 1 $net_err (type $uerr))
+        (alias outer 1 $ipsa (type $uipsa))
+        (type $in_dg_rec_def (record (field "data" (list u8)) (field "remote-address" $uipsa)))
+        (export "incoming-datagram" (type $in_dg_rec (eq $in_dg_rec_def)))
+        (export "udp-socket" (type $udp_sock (sub resource)))
+        (export "incoming-datagram-stream" (type $in_dg (sub resource)))
+        (export "outgoing-datagram-stream" (type $out_dg (sub resource)))
+        (export "[method]udp-socket.start-bind" (func (param "self" (borrow $udp_sock)) (param "network" (borrow $unw)) (param "local-address" $uipsa) (result (result (error $uerr)))))
+        (export "[method]udp-socket.finish-bind" (func (param "self" (borrow $udp_sock)) (result (result (error $uerr)))))
+        (export "[method]udp-socket.stream" (func (param "self" (borrow $udp_sock)) (param "remote-address" (option $uipsa)) (result (result (tuple (own $in_dg) (own $out_dg)) (error $uerr)))))
+        (export "[method]incoming-datagram-stream.receive" (func (param "self" (borrow $in_dg)) (param "max-results" u64) (result (result (list $in_dg_rec) (error $uerr)))))
+      ))
+      (alias export $udp "udp-socket" (type $udp_sock))
+      (import "wasi:sockets/udp-create-socket@0.2.0" (instance $uc
+        (alias outer 1 $af (type $uaf))
+        (alias outer 1 $udp_sock (type $us))
+        (alias outer 1 $net_err (type $ucerr))
+        (export "create-udp-socket" (func (param "address-family" $uaf) (result (result (own $us) (error $ucerr)))))
+      ))
+      (core module $mem_mod
+        (memory (export "memory") 4)
+        (global $bump (mut i32) (i32.const 65536))
+        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+          (local $p i32) (local $mask i32)
+          (local.set $mask (i32.sub (local.get 2) (i32.const 1)))
+          (local.set $p (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+          (global.set $bump (i32.add (local.get $p) (local.get 3)))
+          (local.get $p))
+      )
+      (core instance $mem_inst (instantiate $mem_mod))
+      (alias core export $mem_inst "memory" (core memory $mem))
+      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      (alias export $inet "instance-network" (func $inet_fn))
+      (alias export $uc "create-udp-socket" (func $uc_fn))
+      (alias export $udp "[method]udp-socket.start-bind" (func $sb_fn))
+      (alias export $udp "[method]udp-socket.finish-bind" (func $fb_fn))
+      (alias export $udp "[method]udp-socket.stream" (func $st_fn))
+      (alias export $udp "[method]incoming-datagram-stream.receive" (func $recv_fn))
+      (core func $f_inet (canon lower (func $inet_fn)))
+      (core func $f_uc (canon lower (func $uc_fn) (memory $mem)))
+      (core func $f_sb (canon lower (func $sb_fn) (memory $mem)))
+      (core func $f_fb (canon lower (func $fb_fn) (memory $mem)))
+      (core func $f_st (canon lower (func $st_fn) (memory $mem)))
+      (core func $f_recv (canon lower (func $recv_fn) (memory $mem) (realloc $realloc)))
+      (core module $m
+        (import "env" "memory" (memory 4))
+        (import "s" "inet" (func $inet (result i32)))
+        (import "s" "uc" (func $uc (param i32 i32)))
+        (import "s" "sb" (func $sb (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+        (import "s" "fb" (func $fb (param i32 i32)))
+        (import "s" "st" (func $st (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+        (import "s" "recv" (func $recv (param i32 i64 i32)))
+        (func (export "apply") (param i32 i32) (result i32) (i32.const 0))
+        (func (export "dispose"))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.const 0))
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+          (local $net i32) (local $u i32) (local $in i32) (local $cnt i32)
+          (local.set $net (call $inet))
+          (call $uc (i32.const 0) (i32.const 1024))
+          (local.set $u (i32.load (i32.const 1028)))
+          (call $sb (local.get $u) (local.get $net) (i32.const 0) (i32.const {port}) (i32.const 127) (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1024))
+          (call $fb (local.get $u) (i32.const 1024))
+          (call $st (local.get $u) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1024))
+          (local.set $in (i32.load (i32.const 1028)))
+          ;; Request u64::MAX datagrams: host must clamp max_results to 16 without OOM/trap.
+          (call $recv (local.get $in) (i64.const -1) (i32.const 1100))
+          (if (i32.ne (i32.load8_u (i32.const 1100)) (i32.const 0)) (then (unreachable)))
+          (local.set $cnt (i32.load (i32.const 1108)))
+          (i32.store (i32.const 2048) (local.get $cnt))
+          (i32.store (i32.const 256) (i32.const 0))
+          (i32.store (i32.const 260) (i32.const 2048))
+          (i32.store (i32.const 264) (i32.const 4))
+          (i32.const 256))
+      )
+      (core instance $i (instantiate $m
+        (with "env" (instance (export "memory" (memory $mem))))
+        (with "s" (instance
+          (export "inet" (func $f_inet))
+          (export "uc" (func $f_uc))
+          (export "sb" (func $f_sb))
+          (export "fb" (func $f_fb))
+          (export "st" (func $f_st))
+          (export "recv" (func $f_recv))
+        ))
+      ))
+      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
+      (func $dispose (canon lift (core func $i "dispose")))
+      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
+      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
+      (instance $guest
+        (export "apply" (func $apply))
+        (export "dispose" (func $dispose))
+        (export "on-event" (func $on_event))
+        (export "on-call" (func $on_call))
+      )
+      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+    )"#,
+    port = recv_addr.port(),
+  );
+  let wasm = wat::parse_str(&udp_recv_wat).expect("parse udp_recv_wat");
+  let policy = WasmWasiPolicy::new().with_udp(true).with_allow_loopback(true).with_allowed_bind_addr(recv_addr.to_string());
+  let limits = WasmResourceLimits { wasi_allow_udp: true, ..Default::default() };
+  let loader = permissive_loader(limits).with_wasi_policy(policy.clone());
+  let manifest = WasmPluginManifest::new("udp-recv-clamp").with_wasi(policy);
+  let ctx = Context::new();
+  let compiled = compile_bytes(&loader, "udp-recv-clamp", wasm, CompileOptions::default()).await.unwrap();
+  let (fiber, handle, _) = common::mount_compiled(&ctx, &loader, compiled, Inject::default(), Some(manifest), WasmPluginConfig::default(), None).await;
+  let _ = sender.send_to(b"hi", recv_addr).await;
+  let raw = handle.call_service("probe", "recv", vec![]).await.expect("clamped receive must succeed");
+  let cnt = u32::from_le_bytes(raw.try_into().expect("4-byte count"));
+  assert!(cnt <= 16, "incoming-datagram-stream.receive must clamp to <= 16, got {cnt}");
+  fiber.dispose().await.unwrap();
+
+  // 2. DNS resolve-next-address charges host calls per skipped disallowed IP.
+  // Pick a local hostname from /etc/hosts (e.g. "ip6-localhost") that is not blocked by name
+  // when allow_loopback=false but resolves to a disallowed loopback/private IP.
+  let dns_probe_host = if tokio::net::lookup_host("ip6-localhost:0").await.is_ok_and(|mut it| it.next().is_some()) {
+    Some("ip6-localhost")
+  } else if tokio::net::lookup_host("ip6-loopback:0").await.is_ok_and(|mut it| it.next().is_some()) {
+    Some("ip6-loopback")
+  } else {
+    None
+  };
+  if let Some(probe_host) = dns_probe_host {
+    let dns_skip_wat = format!(
+      r#"(component
+    (import "wasi:io/poll@0.2.0" (instance $poll
+      (export "pollable" (type (sub resource)))
+      (export "[method]pollable.block" (func (param "self" (borrow 0))))
+    ))
+    (alias export $poll "pollable" (type $pollable))
+    (import "wasi:sockets/network@0.2.0" (instance $net
+      (export "network" (type (sub resource)))
+      (type $net_err_def (enum "unknown" "access-denied" "not-supported" "invalid-argument" "out-of-memory" "timeout" "concurrency-conflict" "not-in-progress" "would-block" "invalid-state" "new-socket-limit" "address-not-bindable" "address-in-use" "remote-unreachable" "connection-refused" "connection-reset" "connection-aborted" "datagram-too-large" "name-unresolvable" "temporary-resolver-failure" "permanent-resolver-failure"))
+      (export "error-code" (type (eq $net_err_def)))
+      (type $ip_def (variant (case "ipv4" (tuple u8 u8 u8 u8)) (case "ipv6" (tuple u16 u16 u16 u16 u16 u16 u16 u16))))
+      (export "ip-address" (type (eq $ip_def)))
+    ))
+    (alias export $net "network" (type $network))
+    (alias export $net "error-code" (type $net_err))
+    (alias export $net "ip-address" (type $ip))
+    (import "wasi:sockets/instance-network@0.2.0" (instance $inet
+      (alias outer 1 $network (type $nw))
+      (export "instance-network" (func (result (own $nw))))
+    ))
+    (import "wasi:sockets/ip-name-lookup@0.2.0" (instance $dns
+      (alias outer 1 $network (type $dnw))
+      (alias outer 1 $net_err (type $derr))
+      (alias outer 1 $ip (type $dip))
+      (alias outer 1 $pollable (type $dpoll))
+      (export "resolve-address-stream" (type $ras (sub resource)))
+      (export "resolve-addresses" (func (param "network" (borrow $dnw)) (param "name" string) (result (result (own $ras) (error $derr)))))
+      (export "[method]resolve-address-stream.resolve-next-address" (func (param "self" (borrow $ras)) (result (result (option $dip) (error $derr)))))
+      (export "[method]resolve-address-stream.subscribe" (func (param "self" (borrow $ras)) (result (own $dpoll))))
+    ))
+    (core module $mem_mod
+      (memory (export "memory") 2)
+      (global $bump (mut i32) (i32.const 65536))
+      (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+        (local $p i32) (local.set $p (global.get $bump))
+        (global.set $bump (i32.add (local.get $p) (local.get 3)))
+        (local.get $p))
+    )
+    (core instance $mem_inst (instantiate $mem_mod))
+    (alias core export $mem_inst "memory" (core memory $mem))
+    (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+    (alias export $inet "instance-network" (func $inet_fn))
+    (alias export $dns "resolve-addresses" (func $res_fn))
+    (alias export $dns "[method]resolve-address-stream.resolve-next-address" (func $next_fn))
+    (alias export $dns "[method]resolve-address-stream.subscribe" (func $sub_fn))
+    (alias export $poll "[method]pollable.block" (func $blk_fn))
+    (core func $f_inet (canon lower (func $inet_fn)))
+    (core func $f_res (canon lower (func $res_fn) (memory $mem)))
+    (core func $f_next (canon lower (func $next_fn) (memory $mem)))
+    (core func $f_sub (canon lower (func $sub_fn)))
+    (core func $f_blk (canon lower (func $blk_fn)))
+    (core module $m
+      (import "env" "memory" (memory 2))
+      (import "d" "inet" (func $inet (result i32)))
+      (import "d" "res" (func $res (param i32 i32 i32 i32)))
+      (import "d" "next" (func $next (param i32 i32)))
+      (import "d" "sub" (func $sub (param i32) (result i32)))
+      (import "d" "blk" (func $blk (param i32)))
+      (data (i32.const 512) "{host}")
+      (func (export "apply") (param i32 i32) (result i32) (i32.const 0))
+      (func (export "dispose"))
+      (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+        (local $net i32) (local $ras i32) (local $p i32)
+        (local.set $net (call $inet))
+        (call $res (local.get $net) (i32.const 512) (i32.const {host_len}) (i32.const 1024))
+        (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+        (local.set $ras (i32.load (i32.const 1028)))
+        (local.set $p (call $sub (local.get $ras)))
+        (call $blk (local.get $p))
+        ;; resolve-next-address skips disallowed loopback IP, charging host calls per skip.
+        (call $next (local.get $ras) (i32.const 1100))
+        (i32.const 0))
+      (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
+    )
+    (core instance $i (instantiate $m
+      (with "env" (instance (export "memory" (memory $mem))))
+      (with "d" (instance
+        (export "inet" (func $f_inet))
+        (export "res" (func $f_res))
+        (export "next" (func $f_next))
+        (export "sub" (func $f_sub))
+        (export "blk" (func $f_blk))
+      ))
+    ))
+    (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
+    (func $dispose (canon lift (core func $i "dispose")))
+    (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
+    (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
+    (instance $guest
+      (export "apply" (func $apply))
+      (export "dispose" (func $dispose))
+      (export "on-event" (func $on_event))
+      (export "on-call" (func $on_call))
+    )
+    (export "cordis:plugin/guest@1.0.0" (instance $guest))
+  )"#,
+      host = probe_host,
+      host_len = probe_host.len(),
+    );
+    let dns_wasm = wat::parse_str(&dns_skip_wat).expect("parse dns_skip_wat");
+    let dns_policy = WasmWasiPolicy::new().with_ip_name_lookup(true).with_allow_loopback(false).with_allowed_dns_host(probe_host);
+    // 4 setup host calls (inet, resolve-addresses, subscribe, block) + 1st resolve-next-address (skips ::1) = 5.
+    // With max_host_calls = 5, the 2nd loop iteration in resolve-next-address must trap with host call limit exceeded!
+    let dns_limits = WasmResourceLimits { wasi_allow_ip_name_lookup: true, max_host_calls: Some(5), ..Default::default() };
+    let dns_loader = permissive_loader(dns_limits).with_wasi_policy(dns_policy.clone());
+    let dns_manifest = WasmPluginManifest::new("dns-skip-meter").with_wasi(dns_policy);
+    let dns_compiled = compile_bytes(&dns_loader, "dns-skip-meter", dns_wasm, CompileOptions::default()).await.unwrap();
+    let (df, dh, _) = common::mount_compiled(&ctx, &dns_loader, dns_compiled, Inject::default(), Some(dns_manifest), WasmPluginConfig::default(), None).await;
+    let dns_err = dh.call_event("go", vec![]).await.expect_err("DNS skip loop must charge host calls per skipped IP").to_string();
+    assert!(dns_err.contains("host call limit"), "expected host call limit trap during DNS skip, got: {dns_err}");
+    df.dispose().await.unwrap();
+  }
+}
