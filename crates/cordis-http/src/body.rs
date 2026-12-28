@@ -174,11 +174,14 @@ impl RequestBody {
       _ => None,
     })
   }
-  fn encoded_bytes(b: Vec<u8>, ct: &'static str) -> Self {
+  pub(crate) fn from_owned_with_content_type(b: Vec<u8>, ct: impl Into<Cow<'static, str>>) -> Self {
     #[cfg(not(target_arch = "wasm32"))]
     return Self::native_bytes_with_content_type(ntex::util::Bytes::from(b), ct);
     #[cfg(target_arch = "wasm32")]
     Self::bytes_with_content_type(b, ct)
+  }
+  fn encoded_bytes(b: Vec<u8>, ct: &'static str) -> Self {
+    Self::from_owned_with_content_type(b, ct)
   }
   pub fn as_bytes(&self) -> Option<&[u8]> {
     match self {

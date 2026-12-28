@@ -175,12 +175,12 @@ pub fn sanitize_url(raw: &str) -> String {
   })
 }
 pub(crate) struct TlsSlotCache<V, const N: usize> {
-  slots: RefCell<[(String, Option<V>); N]>,
+  slots: RefCell<[(zeroize::Zeroizing<String>, Option<V>); N]>,
   idx: Cell<usize>,
 }
 impl<V, const N: usize> TlsSlotCache<V, N> {
   pub(crate) fn new() -> Self {
-    Self { slots: RefCell::new(std::array::from_fn(|_| (String::new(), None))), idx: Cell::new(0) }
+    Self { slots: RefCell::new(std::array::from_fn(|_| (zeroize::Zeroizing::new(String::new()), None))), idx: Cell::new(0) }
   }
   #[inline(always)]
   pub(crate) fn with_or_try_insert<R, E>(&self, key: &str, build: impl FnOnce() -> Result<V, E>, f: impl FnOnce(&V) -> Result<R, E>) -> Result<R, E> {
@@ -194,7 +194,7 @@ impl<V, const N: usize> TlsSlotCache<V, N> {
     let res = f(&val);
     let cur = self.idx.get();
     self.idx.set((cur + 1) % N);
-    self.slots.borrow_mut()[cur] = (key.to_owned(), Some(val));
+    self.slots.borrow_mut()[cur] = (zeroize::Zeroizing::new(key.to_owned()), Some(val));
     res
   }
 }

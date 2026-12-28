@@ -6,27 +6,7 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Borrow, borrow::Cow, collections::HashMap, fmt, hash::Hash, net::IpAddr, net::Ipv4Addr, net::Ipv6Addr, sync::Arc, sync::LazyLock, sync::Mutex};
 use url::Url;
-struct ScrubBuf<const N: usize>([u8; N]);
-impl<const N: usize> Drop for ScrubBuf<N> {
-  fn drop(&mut self) {
-    crate::security::scrub_bytes(&mut self.0);
-  }
-}
-struct ScrubVec(Vec<u8>);
-impl Drop for ScrubVec {
-  fn drop(&mut self) {
-    crate::security::scrub_bytes(&mut self.0);
-  }
-}
-struct ScrubCow<'a>(Cow<'a, str>);
-impl Drop for ScrubCow<'_> {
-  fn drop(&mut self) {
-    if let Cow::Owned(s) = std::mem::replace(&mut self.0, Cow::Borrowed("")) {
-      let mut bytes = s.into_bytes();
-      crate::security::scrub_bytes(&mut bytes);
-    }
-  }
-}
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 #[inline]
 fn encode_basic_auth_bytes(raw: &[u8]) -> String {
   let mut out = String::with_capacity(6 + raw.len().div_ceil(3) * 4);
@@ -35,31 +15,31 @@ fn encode_basic_auth_bytes(raw: &[u8]) -> String {
 pub(crate) fn encode_basic_auth(user: &str, pass: &str) -> String {
   let raw_len = user.len() + 1 + pass.len();
   if raw_len > 256 {
-    let mut raw = ScrubVec(Vec::with_capacity(raw_len));
-    raw.0.extend_from_slice(user.as_bytes());
-    raw.0.push(b':');
-    raw.0.extend_from_slice(pass.as_bytes());
-    return encode_basic_auth_bytes(&raw.0);
+    let mut raw = Zeroizing::new(Vec::with_capacity(raw_len));
+    raw.extend_from_slice(user.as_bytes());
+    raw.push(b':');
+    raw.extend_from_slice(pass.as_bytes());
+    return encode_basic_auth_bytes(&raw);
   }
-  let mut stack = ScrubBuf([0u8; 256]);
-  stack.0[..user.len()].copy_from_slice(user.as_bytes());
-  stack.0[user.len()] = b':';
-  stack.0[user.len() + 1..raw_len].copy_from_slice(pass.as_bytes());
-  encode_basic_auth_bytes(&stack.0[..raw_len])
+  let mut stack = Zeroizing::new([0u8; 256]);
+  stack[..user.len()].copy_from_slice(user.as_bytes());
+  stack[user.len()] = b':';
+  stack[user.len() + 1..raw_len].copy_from_slice(pass.as_bytes());
+  encode_basic_auth_bytes(&stack[..raw_len])
 }
 #[inline]
 fn decode_proxy_auth(raw_u: &str, raw_p: Option<&str>) -> Result<String, HttpError> {
   let err = |w, e| HttpError::config_error(format!("invalid proxy {w} encoding: {e}"));
   if raw_u.len() + 1 + raw_p.map_or(0, str::len) <= 256 {
-    let mut stack = ScrubBuf([0u8; 256]);
-    let u_len = decode_percent_strict_into(raw_u, &mut stack.0).map_err(|e| err("username", e))?;
-    stack.0[u_len] = b':';
-    let p_len = raw_p.filter(|p| !p.is_empty()).map_or(Ok(0), |p| decode_percent_strict_into(p, &mut stack.0[u_len + 1..]).map_err(|e| err("password", e)))?;
-    return Ok(encode_basic_auth_bytes(&stack.0[..u_len + 1 + p_len]));
+    let mut stack = Zeroizing::new([0u8; 256]);
+    let u_len = decode_percent_strict_into(raw_u, &mut *stack).map_err(|e| err("username", e))?;
+    stack[u_len] = b':';
+    let p_len = raw_p.filter(|p| !p.is_empty()).map_or(Ok(0), |p| decode_percent_strict_into(p, &mut stack[u_len + 1..]).map_err(|e| err("password", e)))?;
+    return Ok(encode_basic_auth_bytes(&stack[..u_len + 1 + p_len]));
   }
-  let user = ScrubCow(decode_percent_strict_cow(raw_u).map_err(|e| err("username", e))?);
-  let pass = ScrubCow(raw_p.map_or(Ok(Cow::Borrowed("")), |p| decode_percent_strict_cow(p).map_err(|e| err("password", e)))?);
-  Ok(encode_basic_auth(&user.0, &pass.0))
+  let user = Zeroizing::new(decode_percent_strict_cow(raw_u).map_err(|e| err("username", e))?.into_owned());
+  let pass = Zeroizing::new(raw_p.map_or(Ok(Cow::Borrowed("")), |p| decode_percent_strict_cow(p).map_err(|e| err("password", e)))?.into_owned());
+  Ok(encode_basic_auth(&user, &pass))
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedProxy {
@@ -69,17 +49,22 @@ pub struct ResolvedProxy {
   pub authorization: Option<String>,
   pub sanitized_url: String,
 }
+impl Zeroize for ResolvedProxy {
+  fn zeroize(&mut self) {
+    if let Some(mut auth) = self.authorization.take() {
+      auth.zeroize();
+    }
+  }
+}
+impl ZeroizeOnDrop for ResolvedProxy {}
 impl ResolvedProxy {
   pub fn zeroize(&mut self) {
-    if let Some(auth) = self.authorization.take() {
-      let mut bytes = auth.into_bytes();
-      crate::security::scrub_bytes(&mut bytes);
-    }
+    <Self as Zeroize>::zeroize(self);
   }
 }
 impl Drop for ResolvedProxy {
   fn drop(&mut self) {
-    self.zeroize();
+    <Self as Zeroize>::zeroize(self);
   }
 }
 impl fmt::Debug for ResolvedProxy {
@@ -518,6 +503,21 @@ pub struct ProxyConfig {
   #[serde(default)]
   pub no_proxy: Option<String>,
 }
+impl Zeroize for ProxyConfig {
+  fn zeroize(&mut self) {
+    for slot in [&mut self.http_proxy, &mut self.https_proxy, &mut self.all_proxy] {
+      if let Some(mut s) = slot.take() {
+        s.zeroize();
+      }
+    }
+  }
+}
+impl ZeroizeOnDrop for ProxyConfig {}
+impl Drop for ProxyConfig {
+  fn drop(&mut self) {
+    self.zeroize();
+  }
+}
 impl fmt::Debug for ProxyConfig {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("ProxyConfig")
@@ -530,7 +530,7 @@ impl fmt::Debug for ProxyConfig {
 }
 macro_rules! proxy_builders {
   (ctor: [$($c:ident => $cf:ident),*]; with: [$($w:ident => $wf:ident),*]) => {
-    $(pub fn $c(v: impl Into<String>) -> Self { Self { $cf: Some(v.into()), ..Self::default() } })*
+    $(pub fn $c(v: impl Into<String>) -> Self { let mut cfg = Self::default(); cfg.$cf = Some(v.into()); cfg })*
     $(pub fn $w(mut self, v: impl Into<String>) -> Self { self.$wf = Some(v.into()); self })*
   };
 }
@@ -555,7 +555,11 @@ impl ProxyConfig {
       "https" => self.https_proxy.as_deref().or(self.all_proxy.as_deref()),
       _ => None,
     }
-    .map(|raw| TLS_PROXY.with(|c| c.with_or_try_insert(raw, || ResolvedProxy::from_url(raw), |v| Ok(v.clone()))))
+    .map(
+      |raw| {
+        if memchr::memchr(b'@', raw.as_bytes()).is_some() { ResolvedProxy::from_url(raw) } else { TLS_PROXY.with(|c| c.with_or_try_insert(raw, || ResolvedProxy::from_url(raw), |v| Ok(v.clone()))) }
+      },
+    )
     .transpose()
   }
 }

@@ -1898,7 +1898,7 @@ http_test!(mtls_identities_strict_pq_and_rejection, {
   let (srv_rej, authed_rej) = spawn_mtls(false).await;
   for (p, tls) in [("/no-id", test_tls_config()), ("/untrusted", test_tls_config().with_client_identity_pem(TEST_UNTRUSTED_CLIENT_CERT_PEM.as_bytes(), TEST_UNTRUSTED_CLIENT_KEY_PEM.as_bytes()))] {
     let (ctx, http) = http_with_ntex(HttpConfig::default(), NtexTransportConfig::new().tls(tls));
-    assert_ne!(http.request(&format!("https://localhost:{}{p}", srv_rej.port()), req().timeout(3_000)).await.unwrap_err().code(), Some(HttpErrorCode::ConfigError));
+    assert_err_code(&http.request(&format!("https://localhost:{}{p}", srv_rej.port()), req().timeout(3_000)).await.unwrap_err(), HttpErrorCode::TlsCertificateError);
     ctx.fiber().dispose().await.unwrap();
   }
   assert_eq!(authed_rej.load(Ordering::SeqCst), 0);
@@ -1925,7 +1925,7 @@ http_test!(tls_propagation_overrides_pool_isolation_redirects_and_invalid_fail_c
   let (srv, conns) = spawn_tls_server(true, ServerKexMode::Hybrid).await;
   let (ctx, transport, root) = register_with_workers(2);
   assert_eq!(transport.thread_count(), 0);
-  assert_ne!(root.request(&format!("https://localhost:{}/root", srv.port()), req().timeout(3_000)).await.unwrap_err().code(), Some(HttpErrorCode::ConfigError));
+  assert_err_code(&root.request(&format!("https://localhost:{}/root", srv.port()), req().timeout(3_000)).await.unwrap_err(), HttpErrorCode::TlsCertificateError);
   assert_eq!(transport.thread_count(), 2);
   let ext = root.extend(HttpConfig::default().with_tls(mtls_config_a()));
   assert!(ext.request(&format!("https://localhost:{}/extended", srv.port()), req()).await.unwrap().text().await.unwrap().contains("client=client-a:path=/extended"));
@@ -1957,7 +1957,7 @@ http_test!(tls_propagation_overrides_pool_isolation_redirects_and_invalid_fail_c
   let child_ctx = ctx2.extend().intercept::<Http>(HttpConfig::default().with_tls(strict_tls.clone()));
   let ih = root2.for_context(&child_ctx);
   assert_eq!(ih.request(&format!("https://localhost:{}/ipq", pq_srv.port()), req()).await.unwrap().status, 200);
-  assert_ne!(ih.request(&format!("https://localhost:{}/icl", cl_srv.port()), req().timeout(3_000)).await.unwrap_err().code(), Some(HttpErrorCode::ConfigError));
+  assert_err_code(&ih.request(&format!("https://localhost:{}/icl", cl_srv.port()), req().timeout(3_000)).await.unwrap_err(), HttpErrorCode::TlsProtocolError);
   assert_eq!(root2.request(&format!("https://localhost:{}/ppq", pq_srv.port()), req_with_config(HttpConfig::default().with_tls(strict_tls.clone()))).await.unwrap().status, 200);
   assert_err_code(
     &root2.request(&format!("https://localhost:{}/pcl", cl_srv.port()), req_with_config(HttpConfig::default().with_tls(strict_tls)).timeout(3_000)).await.unwrap_err(),
@@ -3300,5 +3300,144 @@ http_test!(typed_error_codes_cover_all_variants_and_wire_paths, {
     let err_tls_proto = http_proto.get(format!("https://localhost:{}/", srv_12.port())).timeout(3_000).send().await.unwrap_err();
     assert!(err_tls_proto.is_tls_protocol() && !err_tls_proto.is_retryable(), "expected TlsProtocolError, got: {err_tls_proto:?}");
     ctx_proto.fiber().dispose().await.unwrap();
+  }
+});
+
+#[cfg(unix)]
+http_test!(unix_domain_socket_get_post_keepalive_isolation_validation_ssrf_and_redirects, {
+  use cordis_http::ProxyConfig;
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::UnixListener;
+
+  async fn spawn_uds_server(path: std::path::PathBuf, tag: &'static str, redirect_to: Option<String>, stall: bool) -> (Arc<AtomicUsize>, Arc<Notify>, tokio::task::JoinHandle<()>) {
+    let listener = UnixListener::bind(&path).unwrap();
+    let conns = Arc::new(AtomicUsize::new(0));
+    let shutdown = Arc::new(Notify::new());
+    let (conns_bg, shutdown_bg) = (Arc::clone(&conns), Arc::clone(&shutdown));
+    let handle = tokio::spawn(async move {
+      loop {
+        let accepted = tokio::select! {
+          _ = shutdown_bg.notified() => break,
+          res = listener.accept() => res,
+        };
+        let Ok((mut stream, _)) = accepted else { break };
+        let conn_id = conns_bg.fetch_add(1, Ordering::SeqCst) + 1;
+        let redir = redirect_to.clone();
+        let shut = Arc::clone(&shutdown_bg);
+        tokio::spawn(async move {
+          if stall {
+            shut.notified().await;
+            return;
+          }
+          let mut buf = Vec::new();
+          let mut tmp = [0u8; 4096];
+          loop {
+            let head_end = loop {
+              if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+              }
+              match stream.read(&mut tmp).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+              }
+            };
+            let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+            let first_line = head.lines().next().unwrap_or("");
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("GET").to_owned();
+            let req_path = parts.next().unwrap_or("/").to_owned();
+            let cl = head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse::<usize>().ok())).unwrap_or(0);
+            while buf.len() < head_end + cl {
+              match stream.read(&mut tmp).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+              }
+            }
+            let body = String::from_utf8_lossy(&buf[head_end..head_end + cl]).into_owned();
+            buf.drain(..head_end + cl);
+            let resp = if let Some(loc) = &redir {
+              format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
+            } else {
+              let payload = format!("{tag}:conn={conn_id}:{method}:{req_path}:{body}");
+              format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}", payload.len()).into_bytes()
+            };
+            if stream.write_all(&resp).await.is_err() {
+              return;
+            }
+            if redir.is_some() {
+              return;
+            }
+          }
+        });
+      }
+    });
+    (conns, shutdown, handle)
+  }
+
+  let dir = crate::common::TempDir::new("cordis-uds");
+  let sock_a = dir.path().join("a.sock");
+  let sock_b = dir.path().join("b.sock");
+  let sock_stall = dir.path().join("stall.sock");
+  let sock_redir = dir.path().join("redir.sock");
+  let sock_a_str = sock_a.to_str().unwrap().to_owned();
+  let sock_b_str = sock_b.to_str().unwrap().to_owned();
+  let sock_stall_str = sock_stall.to_str().unwrap().to_owned();
+  let sock_redir_str = sock_redir.to_str().unwrap().to_owned();
+
+  let tcp_target = RouteServer::new().fallback(|r| RouteAction::ok_close(format!("tcp:{}", r.path).as_bytes())).spawn().await;
+  let (conns_a, shut_a, h_a) = spawn_uds_server(sock_a, "sock-a", None, false).await;
+  let (conns_b, shut_b, h_b) = spawn_uds_server(sock_b, "sock-b", None, false).await;
+  let (_conns_s, shut_s, h_s) = spawn_uds_server(sock_stall, "stall", None, true).await;
+  let (_conns_r, shut_r, h_r) = spawn_uds_server(sock_redir, "redir", Some(tcp_target.url_for("/landed")), false).await;
+
+  // 1. Validation errors (empty, NUL byte, proxy conflict)
+  assert_eq!(validate_http_config(&HttpConfig::new().unix_socket("")).unwrap_err().path, "unix_socket");
+  assert_eq!(validate_http_config(&HttpConfig::new().unix_socket("/tmp/bad\0.sock")).unwrap_err().path, "unix_socket");
+  assert_eq!(validate_http_config(&HttpConfig::new().unix_socket(&sock_a_str).proxy(ProxyConfig::http("http://127.0.0.1:8080"))).unwrap_err().path, "unix_socket");
+
+  // 2. GET, POST, keep-alive reuse, and pool isolation across two sockets
+  let (ctx, http) = single_worker_http(HttpConfig::new().keep_alive(true));
+  let r1 = http.get("http://localhost/ping").unix_socket(&sock_a_str).send().await.unwrap();
+  assert!(r1.remote_addr().is_none());
+  assert_eq!(r1.text().await.unwrap(), "sock-a:conn=1:GET:/ping:");
+  let r2 = http.post("http://localhost/echo").unix_socket(&sock_a_str).body("hello-uds").send().await.unwrap();
+  assert_eq!(r2.text().await.unwrap(), "sock-a:conn=1:POST:/echo:hello-uds");
+  assert_eq!(conns_a.load(Ordering::SeqCst), 1, "keep-alive should reuse single UDS connection");
+
+  // Same URL routed to socket B must not share socket A's pool
+  let rb = http.get("http://localhost/ping").unix_socket(&sock_b_str).send().await.unwrap();
+  assert_eq!(rb.text().await.unwrap(), "sock-b:conn=1:GET:/ping:");
+  assert_eq!(conns_b.load(Ordering::SeqCst), 1);
+  let ra2 = http.get("http://localhost/ping").unix_socket(&sock_a_str).send().await.unwrap();
+  assert_eq!(ra2.text().await.unwrap(), "sock-a:conn=1:GET:/ping:");
+  assert_eq!(conns_a.load(Ordering::SeqCst), 1);
+
+  // Per-request validation errors through Http::request
+  expect_err_code(http.get("http://localhost/x").unix_socket("").send().await, HttpErrorCode::ConfigError);
+  expect_err_code(http.get("http://localhost/x").unix_socket("/tmp/a\0b").send().await, HttpErrorCode::ConfigError);
+  expect_err_code(http.get("http://localhost/x").unix_socket(&sock_a_str).proxy(ProxyConfig::http("http://127.0.0.1:8080")).send().await, HttpErrorCode::ConfigError);
+
+  // 3. SSRF enforcement: blocked when block_private_ips && !allow_loopback, allowed with allow_loopback
+  let err_ssrf = http.get("http://localhost/ssrf").unix_socket(&sock_a_str).block_private_ips(true).send().await.unwrap_err();
+  assert_ssrf_blocked(&err_ssrf);
+  let ok_lb = http.get("http://localhost/ssrf").unix_socket(&sock_a_str).block_private_ips(true).allow_loopback(true).send().await.unwrap();
+  assert_eq!(ok_lb.text().await.unwrap(), "sock-a:conn=2:GET:/ssrf:");
+
+  // 4. Timeout & AbortSignal cancellation on stalled UDS server
+  let err_to = http.get("http://localhost/slow").unix_socket(&sock_stall_str).headers_timeout(80).send().await.unwrap_err();
+  assert_err_code(&err_to, HttpErrorCode::Timeout);
+  let ac = AbortController::new();
+  ac.abort();
+  let err_ab = http.get("http://localhost/slow").unix_socket(&sock_stall_str).signal(ac.signal()).send().await.unwrap_err();
+  assert_err_code(&err_ab, HttpErrorCode::Aborted);
+
+  // 5. Cross-origin redirect clears unix_socket and follows over TCP
+  let r_redir = http.get("http://uds.local/go").unix_socket(&sock_redir_str).redirect(RedirectMode::Follow).send().await.unwrap();
+  assert_eq!(r_redir.text().await.unwrap(), "tcp:/landed");
+
+  ctx.fiber().dispose().await.unwrap();
+  for (s, h) in [(shut_a, h_a), (shut_b, h_b), (shut_s, h_s), (shut_r, h_r)] {
+    s.notify_waiters();
+    let _ = h.await;
   }
 });

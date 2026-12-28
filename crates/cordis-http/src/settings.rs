@@ -86,11 +86,13 @@ pub struct HttpConfig {
   pub allow_loopback: Option<bool>,
   pub https_only: Option<bool>,
   #[serde(default)]
+  pub unix_socket: Option<String>,
+  #[serde(default)]
   pub resolve_overrides: HashMap<String, Vec<SocketAddr>>,
 }
 impl fmt::Debug for HttpConfig {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("HttpConfig").field("base_url", &self.base_url).field("timeout", &self.timeout).field("tls", &self.tls).field("proxy", &self.proxy).finish()
+    f.debug_struct("HttpConfig").field("base_url", &self.base_url).field("timeout", &self.timeout).field("tls", &self.tls).field("proxy", &self.proxy).field("unix_socket", &self.unix_socket).finish()
   }
 }
 macro_rules! for_copy_cfg_fields {
@@ -128,6 +130,9 @@ impl HttpConfig {
   pub fn base_url(mut self, v: impl Into<String>) -> Self {
     (self.base_url = Some(v.into()), self).1
   }
+  pub fn unix_socket(mut self, v: impl Into<String>) -> Self {
+    (self.unix_socket = Some(v.into()), self).1
+  }
   pub fn resolve(self, host: impl Into<String>, addr: SocketAddr) -> Self {
     self.resolve_to_addrs(host, [addr])
   }
@@ -143,7 +148,14 @@ impl HttpConfig {
   #[inline]
   pub fn is_empty(&self) -> bool {
     macro_rules! all_none { ($($f:ident),*) => { $(self.$f.is_none())&&* }; }
-    self.headers.is_empty() && self.base_url.is_none() && self.retry.is_none() && self.tls.is_none() && self.proxy.is_none() && self.resolve_overrides.is_empty() && for_copy_cfg_fields!(all_none)
+    self.headers.is_empty()
+      && self.base_url.is_none()
+      && self.retry.is_none()
+      && self.tls.is_none()
+      && self.proxy.is_none()
+      && self.unix_socket.is_none()
+      && self.resolve_overrides.is_empty()
+      && for_copy_cfg_fields!(all_none)
   }
   pub fn merge_all<'a>(configs: impl IntoIterator<Item = &'a Self>) -> Self {
     let mut it = configs.into_iter().filter(|c| !c.is_empty());
@@ -152,16 +164,16 @@ impl HttpConfig {
     let (mut rest, mut n, mut spill) = ([second; 4], 1usize, Vec::new());
     it.for_each(|c| if n < rest.len() { (rest[n], n) = (c, n + 1) } else { spill.push(c) });
     let all = || std::iter::once(first).chain(rest[..n].iter().copied()).chain(spill.iter().copied());
-    let (mut acc, mut last_base, mut last_tls, mut last_proxy, mut hdr_ops, mut hdr_srcs, mut retry) = (Self::default(), None, None, None, 0usize, 0usize, None::<RetryConfig>);
+    let (mut acc, mut last_base, mut last_tls, mut last_proxy, mut last_uds, mut hdr_ops, mut hdr_srcs, mut retry) = (Self::default(), None, None, None, None, 0usize, 0usize, None::<RetryConfig>);
     for ov in all() {
       macro_rules! ov_copy { ($($f:ident),*) => { $(if let Some(v) = ov.$f { acc.$f = Some(v); })* }; }
       for_copy_cfg_fields!(ov_copy);
-      (last_base, last_tls, last_proxy) = (ov.base_url.as_ref().or(last_base), ov.tls.as_ref().or(last_tls), ov.proxy.as_ref().or(last_proxy));
+      (last_base, last_tls, last_proxy, last_uds) = (ov.base_url.as_ref().or(last_base), ov.tls.as_ref().or(last_tls), ov.proxy.as_ref().or(last_proxy), ov.unix_socket.as_ref().or(last_uds));
       (!ov.headers.is_empty()).then(|| (hdr_ops, hdr_srcs) = (hdr_ops + ov.headers.entries().len(), hdr_srcs + 1));
       ov.retry.as_ref().into_iter().for_each(|o| retry = Some(retry.as_ref().map_or_else(|| o.clone(), |b| b.merge(o))));
       ov.resolve_overrides.iter().for_each(|(h, a)| drop(acc.resolve_overrides.insert(h.to_ascii_lowercase(), a.clone())));
     }
-    (acc.base_url, acc.tls, acc.proxy, acc.retry) = (last_base.cloned(), last_tls.cloned(), last_proxy.cloned(), retry);
+    (acc.base_url, acc.tls, acc.proxy, acc.unix_socket, acc.retry) = (last_base.cloned(), last_tls.cloned(), last_proxy.cloned(), last_uds.cloned(), retry);
     acc.headers = match hdr_srcs {
       0 => HeaderPatch::new(),
       1 => all().find(|c| !c.headers.is_empty()).map_or_else(HeaderPatch::new, |c| c.headers.clone()),
@@ -212,6 +224,9 @@ impl RequestConfig {
   pub fn base_url(mut self, v: impl Into<String>) -> Self {
     (self.config.base_url = Some(v.into()), self).1
   }
+  pub fn unix_socket(mut self, v: impl Into<String>) -> Self {
+    (self.config.unix_socket = Some(v.into()), self).1
+  }
   pub fn method(mut self, v: impl Into<String>) -> Self {
     (self.method = Some(v.into()), self).1
   }
@@ -256,6 +271,13 @@ pub(crate) fn validate_http_config_full(config: &HttpConfig) -> Result<(Option<U
     (ensure!(!addrs.is_empty(), ve(format!("resolve_overrides.{host}"), "resolve override address list must not be empty")), Ok(())).1
   })?;
   let compiled_proxy = config.proxy.as_ref().map(CompiledProxy::compile).transpose()?;
+  if let Some(uds) = &config.unix_socket {
+    ensure!(!uds.is_empty(), ve("unix_socket".into(), "unix_socket path must not be empty"));
+    ensure!(memchr::memchr(0, uds.as_bytes()).is_none(), ve("unix_socket".into(), "unix_socket path must not contain NUL bytes"));
+    ensure!(config.proxy.is_none(), ve("unix_socket".into(), "unix_socket cannot be combined with proxy"));
+    #[cfg(not(unix))]
+    return Err(ve("unix_socket".into(), "unix_socket is only supported on Unix platforms"));
+  }
   if let Some(tls) = &config.tls {
     tls.validate_version_bounds().map_err(|m| ve("tls".into(), m))?;
     let empty = tls.client_identity().is_some_and(|id| match id {

@@ -12,6 +12,24 @@ const ZSTD_WINDOW_LOG_MAX: u32 = 23;
 const MAX_DECOMPRESS_FRAMES: usize = 64;
 const MAX_EMPTY_DECOMPRESS_FRAMES: usize = 8;
 const STREAM_POOL_CAP: usize = 8;
+const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+fn write_gzip_trailer(out: &mut Vec<u8>, crc: &flate2::Crc) {
+  out.extend_from_slice(&crc.sum().to_le_bytes());
+  out.extend_from_slice(&crc.amount().to_le_bytes());
+}
+fn compress_flate_into(comp: &mut flate2::Compress, input: &[u8], out: &mut Vec<u8>, eof: bool) -> Result<(), flate2::CompressError> {
+  let mut in_pos = 0usize;
+  loop {
+    (out.len() == out.capacity()).then(|| out.reserve(out.capacity().max(256)));
+    let (bi, bo) = (comp.total_in(), comp.total_out());
+    let flush = if eof && in_pos >= input.len() { flate2::FlushCompress::Finish } else { flate2::FlushCompress::None };
+    let status = comp.compress_vec(&input[in_pos..], out, flush)?;
+    in_pos += (comp.total_in() - bi) as usize;
+    if status == flate2::Status::StreamEnd || (!eof && in_pos >= input.len() && comp.total_out() == bo) {
+      return Ok(());
+    }
+  }
+}
 type StdBrState = brotli::BrotliState<brotli::enc::StandardAlloc, brotli::enc::StandardAlloc, brotli::enc::StandardAlloc>;
 type StdBrEnc = brotli::CompressorWriter<NativeBytesWriter>;
 fn new_brotli_state() -> StdBrState {
@@ -634,7 +652,7 @@ impl FlateStreamEnc {
     let est = if eof { (comp.total_in() as usize / 2).max(input.len() / 2).clamp(256, 64 * 1024) } else { (input.len() / 2).max(64) };
     let mut out = Vec::with_capacity(est + usize::from(!self.header_sent) * 10 + usize::from(eof && self.crc.is_some()) * 8);
     if !self.header_sent {
-      out.extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255]);
+      out.extend_from_slice(&GZIP_HEADER);
       self.header_sent = true;
     }
     if !input.is_empty()
@@ -642,27 +660,13 @@ impl FlateStreamEnc {
     {
       crc.update(input);
     }
-    let mut in_pos = 0usize;
-    loop {
-      (out.len() == out.capacity()).then(|| out.reserve(out.capacity().max(256)));
-      let (bi, bo) = (comp.total_in(), comp.total_out());
-      let flush = if eof && in_pos >= input.len() { flate2::FlushCompress::Finish } else { flate2::FlushCompress::None };
-      let status = match comp.compress_vec(&input[in_pos..], &mut out, flush) {
-        Ok(s) => s,
-        Err(e) => {
-          self.comp.discard();
-          return Err(io::Error::other(e));
-        }
-      };
-      in_pos += (comp.total_in() - bi) as usize;
-      if status == flate2::Status::StreamEnd || (!eof && in_pos >= input.len() && comp.total_out() == bo) {
-        break;
-      }
+    if let Err(e) = compress_flate_into(comp, input, &mut out, eof) {
+      self.comp.discard();
+      return Err(io::Error::other(e));
     }
     if eof {
       if let Some(crc) = &self.crc {
-        out.extend_from_slice(&crc.sum().to_le_bytes());
-        out.extend_from_slice(&crc.amount().to_le_bytes());
+        write_gzip_trailer(&mut out, crc);
       }
       Ok((None, ntex::util::Bytes::from(out)))
     } else {
@@ -721,26 +725,18 @@ pub fn compress_bytes_native(enc: CompressionEncoding, input: &[u8]) -> io::Resu
     CompressionEncoding::Gzip | CompressionEncoding::Deflate => {
       let is_gz = enc == CompressionEncoding::Gzip;
       let mut out = Vec::with_capacity((input.len() / 2).max(64) + if is_gz { 18 } else { 0 });
-      is_gz.then(|| out.extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255]));
+      is_gz.then(|| out.extend_from_slice(&GZIP_HEADER));
       thread_local! { static TLS_COMP: RefCell<[Option<flate2::Compress>; 2]> = const { RefCell::new([None, None]) }; }
       TLS_COMP.with(|cell| -> io::Result<()> {
         let mut slots = cell.borrow_mut();
         let comp = slots[usize::from(!is_gz)].get_or_insert_with(|| flate2::Compress::new(flate2::Compression::default(), !is_gz));
         comp.reset();
-        let mut in_pos = 0usize;
-        loop {
-          (out.len() == out.capacity()).then(|| out.reserve(out.capacity().max(256)));
-          let before_in = comp.total_in();
-          let status = comp.compress_vec(&input[in_pos..], &mut out, if in_pos >= input.len() { flate2::FlushCompress::Finish } else { flate2::FlushCompress::None }).map_err(io::Error::other)?;
-          in_pos += (comp.total_in() - before_in) as usize;
-          bail_if!(status == flate2::Status::StreamEnd, Ok(()));
-        }
+        compress_flate_into(comp, input, &mut out, true).map_err(io::Error::other)
       })?;
       if is_gz {
         let mut crc = flate2::Crc::new();
         crc.update(input);
-        out.extend_from_slice(&crc.sum().to_le_bytes());
-        out.extend_from_slice(&crc.amount().to_le_bytes());
+        write_gzip_trailer(&mut out, &crc);
       }
       Ok(ntex::util::Bytes::from(out))
     }

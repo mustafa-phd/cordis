@@ -646,6 +646,7 @@ fn tls_cache_isolates_distinct_configs() {
   use cordis_http::{HttpTlsConfig, TlsVersion, cached_http_rustls_client_config_with_digest};
   use std::sync::Arc;
 
+  let _tls_guard = crate::common::tls_cache_read_guard_blocking();
   let cfg_a = HttpTlsConfig::new().with_min_tls_version(TlsVersion::Tls13).with_session_cache_capacity(64);
   let cfg_b = HttpTlsConfig::new().with_min_tls_version(TlsVersion::Tls12).with_session_cache_capacity(64);
   let (rustls_a1, dig_a1) = cached_http_rustls_client_config_with_digest(&cfg_a).unwrap();
@@ -857,5 +858,134 @@ async fn concurrent_streaming_codecs_use_thread_local_pools() {
   }
   for h in handles {
     h.await.unwrap();
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn multipart_streaming_fault_empty_yield_chunk_and_quoted_boundaries() {
+  use bytes::Bytes;
+  use cordis_http::{Form, HttpError, HttpErrorCode, Part, RequestBody};
+  use futures_util::{StreamExt, stream};
+
+  // 1. Empty form (buffered)
+  let empty = Form::with_boundary("empty-b").unwrap().into_body();
+  assert_eq!(empty.default_content_type(), Some("multipart/form-data; boundary=empty-b"));
+  assert_eq!(empty.as_bytes(), Some(b"--empty-b--\r\n".as_slice()));
+  assert_eq!(empty.content_length(), Some(13));
+
+  // 2. Quoted vs. unquoted boundary (buffered)
+  let non_token = "part 1/2:a=b(c),d?e";
+  let buf_quoted = Form::with_boundary(non_token).unwrap().text("k", "v").into_body();
+  assert_eq!(buf_quoted.default_content_type(), Some("multipart/form-data; boundary=\"part 1/2:a=b(c),d?e\""));
+  let buf_bytes = buf_quoted.as_bytes().unwrap();
+  assert!(buf_bytes.starts_with(b"--part 1/2:a=b(c),d?e\r\n"));
+  assert!(buf_bytes.ends_with(b"\r\n--part 1/2:a=b(c),d?e--\r\n"));
+
+  // 3. Streaming form with quoted boundary + buffered part > INLINE_BUFFERED_PART_MAX (YieldChunk) + streaming part
+  let large_part = vec![b'X'; 5_000];
+  let tail_stream = stream::iter(vec![Ok::<Bytes, HttpError>(Bytes::new()), Ok(Bytes::from_static(b"tail-data"))]);
+  let stream_form = Form::with_boundary(non_token).unwrap().part("big", Part::bytes(large_part.clone())).part("tail", Part::stream_with_length(tail_stream, 9));
+  let stream_body = RequestBody::multipart(stream_form);
+  assert_eq!(stream_body.default_content_type(), Some("multipart/form-data; boundary=\"part 1/2:a=b(c),d?e\""));
+  let expected_len = stream_body.content_length().expect("streaming form with known lengths has content_length");
+  let mut st = stream_body.take_native_stream().expect("native multipart stream");
+  let mut chunks = Vec::new();
+  while let Some(item) = st.next().await {
+    chunks.push(item.unwrap());
+  }
+  // YieldChunk produces the 5000-byte part as its own chunk (not inlined into the header chunk)
+  assert!(chunks.iter().any(|c| c.len() == 5_000 && c.as_ref() == large_part.as_slice()));
+  let joined: Vec<u8> = chunks.into_iter().flat_map(|c| c.to_vec()).collect();
+  assert_eq!(joined.len() as u64, expected_len);
+  assert!(joined.starts_with(b"--part 1/2:a=b(c),d?e\r\n"));
+  assert!(joined.ends_with(b"tail-data\r\n--part 1/2:a=b(c),d?e--\r\n"));
+
+  // 4. Stream error termination: error propagates and subsequent polls return None
+  let failing =
+    stream::iter(vec![Ok::<Bytes, HttpError>(Bytes::from_static(b"ok-prefix")), Err(HttpError::network("POST", "http://example.test", "stream boom", None)), Ok(Bytes::from_static(b"never-emitted"))]);
+  let err_body = RequestBody::multipart(Form::with_boundary("err-b").unwrap().part("f", Part::stream(failing)));
+  let mut err_st = err_body.take_native_stream().unwrap();
+  let first = err_st.next().await.unwrap().unwrap();
+  assert!(first.starts_with(b"--err-b\r\n"));
+  let second = err_st.next().await.unwrap().unwrap();
+  assert_eq!(second.as_ref(), b"ok-prefix");
+  let third = err_st.next().await.unwrap().unwrap_err();
+  assert_eq!(third.code(), Some(HttpErrorCode::NetworkError));
+  assert!(err_st.next().await.is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn tls_der_parse_error_proxy_zeroize_bounds_and_connect_auth_handshake() {
+  use cordis_http::{HttpConfig, HttpErrorCode, ProxyConfig, ResolvedProxy};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpListener;
+  use url::Url;
+  use zeroize::{Zeroize, ZeroizeOnDrop};
+
+  const fn assert_zeroize_on_drop<T: Zeroize + ZeroizeOnDrop>() {}
+  assert_zeroize_on_drop::<ProxyConfig>();
+  assert_zeroize_on_drop::<ResolvedProxy>();
+
+  let mut pcfg = ProxyConfig::http("http://u:s1@proxy.local:8080").with_https_proxy("http://u:s2@proxy.local:8443").with_no_proxy("localhost");
+  pcfg.all_proxy = Some("http://u:s3@proxy.local:9000".into());
+  pcfg.zeroize();
+  assert!(pcfg.http_proxy.is_none() && pcfg.https_proxy.is_none() && pcfg.all_proxy.is_none());
+  assert_eq!(pcfg.no_proxy.as_deref(), Some("localhost"));
+
+  // Credentialed proxy resolution bypasses TLS_PROXY while returning accurate Basic auth
+  let target_http = Url::parse("http://example.com/resource").unwrap();
+  let p1 = ProxyConfig::http("http://alice:secret1@proxy.local:8080").resolve_for(&target_http).unwrap().unwrap();
+  let p2 = ProxyConfig::http("http://bob:secret2@proxy.local:8080").resolve_for(&target_http).unwrap().unwrap();
+  assert_ne!(p1.authorization, p2.authorization);
+  assert!(p1.authorization.as_deref().is_some_and(|a| a.starts_with("Basic ")));
+  assert!(p2.authorization.as_deref().is_some_and(|a| a.starts_with("Basic ")));
+  let p_plain = ProxyConfig::http("http://proxy.local:8080").resolve_for(&target_http).unwrap().unwrap();
+  assert!(p_plain.authorization.is_none());
+
+  // TLS DER parse-error handling
+  #[cfg(feature = "tls")]
+  {
+    use cordis_http::{ClientIdentity, HttpTlsConfig, build_rustls_client_config};
+    let bad_der_tls = HttpTlsConfig::new().with_client_identity(ClientIdentity::from_der(vec![vec![0x30, 0x82, 0x01, 0x01]], vec![0xDE, 0xAD, 0xBE, 0xEF]));
+    let err = build_rustls_client_config(&bad_der_tls, vec![b"http/1.1".to_vec()]).unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+    assert!(err.message().contains("invalid client key DER"));
+  }
+
+  // Authenticated CONNECT proxy handshake (verifying Zeroizing wire request buffer sends Proxy-Authorization)
+  #[cfg(feature = "tls")]
+  {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let seen_req = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let seen_bg = std::sync::Arc::clone(&seen_req);
+    let srv_task = tokio::spawn(async move {
+      let (mut sock, _) = listener.accept().await.unwrap();
+      let mut buf = vec![0u8; 4096];
+      let mut total = 0usize;
+      while total < buf.len() {
+        let n = sock.read(&mut buf[total..]).await.unwrap();
+        if n == 0 {
+          break;
+        }
+        total += n;
+        if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+          break;
+        }
+      }
+      *seen_bg.lock().unwrap() = String::from_utf8_lossy(&buf[..total]).into_owned();
+      let _ = sock.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n").await;
+    });
+    let (ctx, http) = crate::common::single_worker_http(HttpConfig::new().proxy(ProxyConfig::https(format!("http://alice:topsecret@127.0.0.1:{}", proxy_addr.port()))));
+    let err = http.get("https://target.example:443/hello").timeout(3_000).send().await.unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::NetworkError));
+    assert!(err.message().contains("407"));
+    srv_task.await.unwrap();
+    let wire = seen_req.lock().unwrap().clone();
+    assert!(wire.starts_with("CONNECT target.example:443 HTTP/1.1\r\n"));
+    assert!(wire.contains("Proxy-Authorization: Basic YWxpY2U6dG9wc2VjcmV0\r\n"));
+    ctx.fiber().dispose().await.unwrap();
   }
 }

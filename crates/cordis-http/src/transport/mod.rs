@@ -36,6 +36,7 @@ pub struct FetchInit {
   pub allow_loopback: bool,
   pub tls: Option<Arc<HttpTlsConfig>>,
   pub proxy: Option<ResolvedProxy>,
+  pub unix_socket: Option<String>,
 }
 pub type FetchFuture = Pin<Box<dyn Future<Output = Result<HttpResponse, HttpError>> + Send>>;
 pub trait HttpTransport: Send + Sync + 'static {
@@ -49,6 +50,9 @@ pub trait HttpTransport: Send + Sync + 'static {
 pub struct WasmStubTransport;
 impl HttpTransport for WasmStubTransport {
   fn fetch(&self, url: Url, init: FetchInit) -> FetchFuture {
+    if init.unix_socket.is_some() {
+      return Box::pin(async { Err(HttpError::config_error("unix_socket is not supported on wasm32")) });
+    }
     Box::pin(async move { Err(HttpError::network(init.method, url.as_str(), "unavailable on wasm32", None)) })
   }
 }

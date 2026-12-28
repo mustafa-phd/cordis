@@ -175,6 +175,7 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       ("block_private_ips", SchemaType::boolean().optional(), Some("SSRF protection blocking private IP ranges")),
       ("allow_loopback", SchemaType::boolean().optional(), Some("Permit requests to loopback addresses")),
       ("https_only", SchemaType::boolean().optional(), Some("Require HTTPS scheme for all outbound requests")),
+      ("unix_socket", s().optional(), Some("Unix domain socket path for outbound requests")),
       ("resolve_overrides", SchemaType::map(SchemaType::array(s()).build()).optional(), Some("Static hostname-to-SocketAddr DNS overrides")),
       ("redirect", SchemaType::one_of(["follow", "error", "manual"]).optional(), None),
     ]
