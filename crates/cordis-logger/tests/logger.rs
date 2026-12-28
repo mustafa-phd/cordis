@@ -92,7 +92,7 @@ fn make_msg(sn: u64, ts: u64, name: &str, kind: LoggerType, text: &str) -> Messa
   msg_full(sn, ts, name, kind, vec![LogValue::from(text)], Bindings::default())
 }
 fn fo(format: OutputFormat, timestamps: bool, timestamp_format: TimestampFormat, ansi: bool) -> FormatOptions {
-  FormatOptions { format, timestamps, timestamp_format, ansi }
+  FormatOptions { format, timestamps, timestamp_format, ansi, span_list: true }
 }
 fn enc_str(opts: FormatOptions, msg: &Message) -> String {
   String::from_utf8(encode_record(opts, msg).unwrap()).unwrap()
@@ -1483,9 +1483,9 @@ fn concurrent_sharded_out_of_order_failure_suppression_and_recovery() {
 #[test]
 fn public_format_api_custom_exporter_and_float_guards() {
   let default_opts = FormatOptions::default();
-  assert_eq!(default_opts, FormatOptions { format: OutputFormat::Pretty, timestamps: false, timestamp_format: TimestampFormat::Iso8601, ansi: false });
+  assert_eq!(default_opts, FormatOptions { format: OutputFormat::Pretty, timestamps: false, timestamp_format: TimestampFormat::Iso8601, ansi: false, span_list: true });
   let cfg = ExporterConfig::new().with_format(OutputFormat::Pretty).with_timestamps(true).with_ansi(true);
-  assert_eq!(FormatOptions::from_config(&cfg), FormatOptions { format: OutputFormat::Pretty, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: true });
+  assert_eq!(FormatOptions::from_config(&cfg), FormatOptions { format: OutputFormat::Pretty, timestamps: true, timestamp_format: TimestampFormat::Iso8601, ansi: true, span_list: true });
   assert_ne!(FormatOptions::from_config(&cfg), default_opts);
 
   struct CustomExp(ExporterConfig, Mutex<EncodeScratch>, Mutex<Vec<Vec<u8>>>, usize);
@@ -5435,4 +5435,159 @@ fn span_events_instrumented_multi_poll_and_cancelled_future() {
   assert_eq!(snap2[0].span_name.as_deref(), Some("cancelled"));
   assert!(matches!(snap2[0].bindings.get("time.busy"), Some(LogValue::Uint(_))));
   assert!(matches!(snap2[0].bindings.get("time.idle"), Some(LogValue::Uint(_))));
+}
+
+#[test]
+fn ancestor_span_stack_nesting_anonymous_depth_cap_escaping_and_postcard() {
+  let (svc, r) = (service_clean(), rec(LoggerLevel::Trace));
+  svc.register_exporter(r.clone());
+  let log = svc.logger("stack:svc");
+
+  // 1. Nested spans via named, child_named, child_named_with_fields, current_or_root_named, current_or_root_named_with_fields.
+  let s_root = Span::named("http:req");
+  assert_eq!(s_root.name(), Some("http:req"));
+  assert_eq!(s_root.span_names().iter().map(|s| s.as_ref()).collect::<Vec<_>>(), vec!["http:req"]);
+
+  let s_auth = s_root.child_named("auth:check");
+  assert_eq!(s_auth.name(), Some("auth:check"));
+  assert_eq!(s_auth.span_names().iter().map(|s| s.as_ref()).collect::<Vec<_>>(), vec!["http:req", "auth:check"]);
+
+  let s_db = s_auth.child_named_with_fields("db:query", [("table", LogValue::from("users"))]);
+  assert_eq!(s_db.name(), Some("db:query"));
+  assert_eq!(s_db.span_names().iter().map(|s| s.as_ref()).collect::<Vec<_>>(), vec!["http:req", "auth:check", "db:query"]);
+
+  let anon = Span::root();
+  assert_eq!(anon.name(), None);
+  assert!(anon.span_names().is_empty());
+
+  s_db.in_scope(|| {
+    let s_cur = Span::current_or_root_named("cache:get");
+    assert_eq!(s_cur.span_names().iter().map(|s| s.as_ref()).collect::<Vec<_>>(), vec!["http:req", "auth:check", "db:query", "cache:get"]);
+    s_cur.in_scope(|| {
+      let s_cur_f = Span::current_or_root_named_with_fields("codec:decode", [("fmt", LogValue::from("pc"))]);
+      assert_eq!(s_cur_f.span_names().iter().map(|s| s.as_ref()).collect::<Vec<_>>(), vec!["http:req", "auth:check", "db:query", "cache:get", "codec:decode"]);
+      s_cur_f.in_scope(|| {
+        log.info(vec!["in-deep".into()]);
+        // Anonymous inner span clears both span_name and span_names until dropped.
+        anon.in_scope(|| {
+          log.info(vec!["in-anon".into()]);
+        });
+        log.info(vec!["after-anon".into()]);
+      });
+    });
+  });
+
+  // 2. Special/control/bidi characters in ancestor span names.
+  let special_parent = Span::named("root k=v\r\n\u{202E}rtl");
+  let special_child = special_parent.child_named("leaf \"quoted\"\\x\x1b");
+  special_child.in_scope(|| {
+    log.info(vec!["special".into()]);
+  });
+
+  let snap = r.snapshot();
+  assert_eq!(snap.len(), 4);
+  let deep = &snap[0];
+  let in_anon = &snap[1];
+  let after_anon = &snap[2];
+  let special = &snap[3];
+
+  let expected_deep = vec!["http:req", "auth:check", "db:query", "cache:get", "codec:decode"];
+  assert_eq!(deep.span_name.as_deref(), Some("codec:decode"));
+  assert_eq!(deep.span_names().iter().map(|s| s.as_ref()).collect::<Vec<_>>(), expected_deep);
+  assert_eq!(in_anon.span_name, None);
+  assert!(in_anon.span_names().is_empty());
+  assert_eq!(after_anon.span_name.as_deref(), Some("codec:decode"));
+  assert_eq!(after_anon.span_names().iter().map(|s| s.as_ref()).collect::<Vec<_>>(), expected_deep);
+
+  // 3. Pretty & JSON formatting with span_list=true vs with_span_list(false).
+  let cfg_on = ExporterConfig::new().with_timestamps(false);
+  assert!(cfg_on.span_list);
+  let cfg_off = ExporterConfig::new().with_timestamps(false).with_span_list(false);
+  assert!(!cfg_off.span_list);
+
+  let pretty_on = enc_str(FormatOptions::from_config(&cfg_on), deep);
+  assert!(pretty_on.contains("span_name=codec:decode trace_id="), "unexpected pretty_on: {pretty_on}");
+  assert!(pretty_on.ends_with(" spans=[http:req, auth:check, db:query, cache:get, codec:decode]\n"), "unexpected pretty_on: {pretty_on}");
+
+  let pretty_off = enc_str(FormatOptions::from_config(&cfg_off), deep);
+  assert!(pretty_off.contains("span_name=codec:decode trace_id="), "unexpected pretty_off: {pretty_off}");
+  assert!(!pretty_off.contains("spans=["), "spans must be omitted when span_list=false: {pretty_off}");
+
+  let pretty_anon = enc_str(FormatOptions::from_config(&cfg_on), in_anon);
+  assert!(!pretty_anon.contains("span_name=") && !pretty_anon.contains("spans=["), "anon must omit span_name and spans: {pretty_anon}");
+
+  let pretty_special = enc_str(FormatOptions::from_config(&cfg_on), special);
+  assert!(pretty_special.ends_with(" spans=[\"root k=v\\r\\n\\u{202e}rtl\", \"leaf \\\"quoted\\\"\\\\x\\x1b\"]\n"), "unexpected escaped spans in pretty: {pretty_special}");
+
+  #[cfg(feature = "json")]
+  {
+    let json_on = enc_json(FormatOptions::from_config(&cfg_on.clone().with_format(OutputFormat::Json)), deep);
+    assert_eq!(json_on["span_name"], "codec:decode");
+    assert_eq!(json_on["spans"], serde_json::json!(expected_deep));
+
+    let json_off = enc_json(FormatOptions::from_config(&cfg_off.clone().with_format(OutputFormat::Json)), deep);
+    assert_eq!(json_off["span_name"], "codec:decode");
+    assert!(json_off.get("spans").is_none());
+
+    let json_anon = enc_json(FormatOptions::from_config(&cfg_on.clone().with_format(OutputFormat::Json)), in_anon);
+    assert!(json_anon.get("span_name").is_none());
+    assert!(json_anon.get("spans").is_none());
+
+    let raw_special = enc_str(FormatOptions::from_config(&cfg_on.clone().with_format(OutputFormat::Json)), special);
+    assert!(!raw_special.contains('\u{202E}') && raw_special.contains("\\u202e"), "bidi control must be escaped in JSON: {raw_special}");
+    let json_special: serde_json::Value = serde_json::from_str(&raw_special).unwrap();
+    assert_eq!(json_special["spans"], serde_json::json!(["root k=v\r\n\u{202E}rtl", "leaf \"quoted\"\\x\x1b"]));
+  }
+
+  // 4. Depth cap at MAX_SPAN_CHAIN_DEPTH (16): root-to-leaf capped at 16 while name() stays leaf.
+  let mut chain = Span::named("s0");
+  for i in 1..(MAX_SPAN_CHAIN_DEPTH + 4) {
+    chain = chain.child_named(format!("s{i}"));
+  }
+  assert_eq!(chain.name(), Some("s19"));
+  assert_eq!(chain.span_names().len(), MAX_SPAN_CHAIN_DEPTH);
+  assert_eq!(chain.span_names()[0].as_ref(), "s0");
+  assert_eq!(chain.span_names()[MAX_SPAN_CHAIN_DEPTH - 1].as_ref(), "s15");
+
+  // 5. Postcard round-trip preserves full span_names and enforces depth & name length bounds on decode.
+  let pc = deep.to_postcard().unwrap();
+  assert_eq!(pc, postcard::to_allocvec(deep.as_ref()).unwrap());
+  let decoded = Message::from_postcard(&pc).unwrap();
+  assert_eq!(decoded, **deep);
+  assert_eq!(decoded.span_names().iter().map(|s| s.as_ref()).collect::<Vec<_>>(), expected_deep);
+
+  #[derive(serde::Serialize)]
+  struct MaliciousWire {
+    sn: u64,
+    ts: u64,
+    name: String,
+    #[serde(rename = "type")]
+    kind: LoggerType,
+    level: u8,
+    args: Vec<LogValue>,
+    bindings: BTreeMap<String, LogValue>,
+    trace_id: Option<[u8; 16]>,
+    span_id: Option<[u8; 8]>,
+    trace_flags: u8,
+    span_name: Option<String>,
+    span_names: Option<Vec<String>>,
+  }
+  let base_wire = |span_names: Vec<String>| MaliciousWire {
+    sn: 1,
+    ts: 0,
+    name: "t".into(),
+    kind: LoggerType::Info,
+    level: 2,
+    args: Vec::new(),
+    bindings: BTreeMap::new(),
+    trace_id: None,
+    span_id: None,
+    trace_flags: 0,
+    span_name: None,
+    span_names: Some(span_names),
+  };
+  let too_deep = postcard::to_allocvec(&base_wire((0..=MAX_SPAN_CHAIN_DEPTH).map(|i| format!("s{i}")).collect())).unwrap();
+  assert!(Message::from_postcard(&too_deep).is_err(), "postcard decode must reject span_names > MAX_SPAN_CHAIN_DEPTH");
+  let too_long = postcard::to_allocvec(&base_wire(vec!["x".repeat(MAX_SPAN_NAME_BYTES + 1)])).unwrap();
+  assert!(Message::from_postcard(&too_long).is_err(), "postcard decode must reject span name > MAX_SPAN_NAME_BYTES");
 }

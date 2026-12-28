@@ -55,32 +55,22 @@ impl SpanEvents {
     (self.0 & other.0) == other.0
   }
 }
-impl std::ops::BitOr for SpanEvents {
-  type Output = Self;
-  #[inline]
-  fn bitor(self, rhs: Self) -> Self {
-    Self(self.0 | rhs.0)
-  }
+macro_rules! impl_span_event_bitops {
+  ($(($trait:ident, $fn:ident, $op:tt, $assign_trait:ident, $assign_fn:ident, $assign_op:tt)),+ $(,)?) => {
+    $(
+      impl std::ops::$trait for SpanEvents {
+        type Output = Self;
+        #[inline]
+        fn $fn(self, rhs: Self) -> Self { Self(self.0 $op rhs.0) }
+      }
+      impl std::ops::$assign_trait for SpanEvents {
+        #[inline]
+        fn $assign_fn(&mut self, rhs: Self) { self.0 $assign_op rhs.0; }
+      }
+    )+
+  };
 }
-impl std::ops::BitOrAssign for SpanEvents {
-  #[inline]
-  fn bitor_assign(&mut self, rhs: Self) {
-    self.0 |= rhs.0;
-  }
-}
-impl std::ops::BitAnd for SpanEvents {
-  type Output = Self;
-  #[inline]
-  fn bitand(self, rhs: Self) -> Self {
-    Self(self.0 & rhs.0)
-  }
-}
-impl std::ops::BitAndAssign for SpanEvents {
-  #[inline]
-  fn bitand_assign(&mut self, rhs: Self) {
-    self.0 &= rhs.0;
-  }
-}
+impl_span_event_bitops!((BitOr, bitor, |, BitOrAssign, bitor_assign, |=), (BitAnd, bitand, &, BitAndAssign, bitand_assign, &=));
 
 #[derive(Clone, Copy)]
 struct MonotonicTime {
@@ -358,6 +348,7 @@ pub type SpanFieldsIter<'a> = MergedLayersIter<'a, MAX_SPAN_CHAIN_DEPTH>;
 #[derive(Debug, PartialEq)]
 pub(crate) struct SpanMeta {
   pub(crate) name: Arc<str>,
+  pub(crate) names: Arc<[Arc<str>]>,
   pub(crate) fields: Option<SpanFieldsArc>,
 }
 fn build_span_fields<K: Into<String>>(parent: Option<&SpanFieldsArc>, extra: impl IntoIterator<Item = (K, LogValue)>) -> Option<SpanFieldsArc> {
@@ -449,10 +440,15 @@ macro_rules! span_getters {
   };
 }
 impl Span {
-  fn with_meta(context: SpanContext, name: impl Into<Arc<str>>, fields: Option<SpanFieldsArc>) -> Self {
+  fn with_meta(context: SpanContext, parent_names: Option<&Arc<[Arc<str>]>>, name: impl Into<Arc<str>>, fields: Option<SpanFieldsArc>) -> Self {
     let arc = name.into();
     let name = if arc.len() <= MAX_SPAN_NAME_BYTES { arc } else { Arc::from(&arc[..arc.floor_char_boundary(MAX_SPAN_NAME_BYTES)]) };
-    Self { context, meta: Some(Arc::new(SpanMeta { name, fields })), lifecycle: None }
+    let names = match parent_names {
+      Some(p) if p.len() >= MAX_SPAN_CHAIN_DEPTH => Arc::clone(p),
+      Some(p) => p.iter().cloned().chain(std::iter::once(Arc::clone(&name))).collect(),
+      None => Arc::from([Arc::clone(&name)]),
+    };
+    Self { context, meta: Some(Arc::new(SpanMeta { name, names, fields })), lifecycle: None }
   }
   fn meta_fields(&self) -> Option<&SpanFieldsArc> {
     self.meta.as_deref().and_then(|m| m.fields.as_ref())
@@ -486,13 +482,13 @@ impl Span {
     Self::from_context(SpanContext::generate())
   }
   pub fn named(name: impl Into<Arc<str>>) -> Self {
-    Self::with_meta(SpanContext::generate(), name, None)
+    Self::named_with_fields(name, std::iter::empty::<(&str, LogValue)>())
   }
   pub fn current_or_root() -> Self {
     Self::current().map_or_else(Self::root, |s| s.child())
   }
   pub fn current_or_root_named(name: impl Into<Arc<str>>) -> Self {
-    if let Some(s) = Self::current() { s.child_named(name) } else { Self::named(name) }
+    Self::current_or_root_named_with_fields(name, std::iter::empty::<(&str, LogValue)>())
   }
   pub fn current() -> Option<Self> {
     CURRENT_SPAN.try_with(|s| (s.state.get(), s.ctx.get())).ok().and_then(|(st, context)| {
@@ -500,19 +496,20 @@ impl Span {
     })
   }
   pub fn named_with_fields<K: Into<String>>(name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Self {
-    Self::with_meta(SpanContext::generate(), name, build_span_fields(None, fields))
+    Self::with_meta(SpanContext::generate(), None, name, build_span_fields(None, fields))
   }
   pub fn from_context_named<K: Into<String>>(context: SpanContext, name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Self {
-    Self::with_meta(context, name, build_span_fields(None, fields))
+    Self::with_meta(context, None, name, build_span_fields(None, fields))
   }
   pub fn current_or_root_named_with_fields<K: Into<String>>(name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Self {
     if let Some(s) = Self::current() { s.child_named_with_fields(name, fields) } else { Self::named_with_fields(name, fields) }
   }
   pub fn child_named_with_fields<K: Into<String>>(&self, name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Self {
-    Self::with_meta(self.context.child(), name, build_span_fields(self.context.is_valid().then(|| self.meta_fields()).flatten(), fields))
+    let parent_meta = self.context.is_valid().then_some(self.meta.as_deref()).flatten();
+    Self::with_meta(self.context.child(), parent_meta.map(|m| &m.names), name, build_span_fields(parent_meta.and_then(|m| m.fields.as_ref()), fields))
   }
   pub fn child_named(&self, name: impl Into<Arc<str>>) -> Self {
-    Self::with_meta(self.context.child(), name, self.context.is_valid().then(|| self.meta_fields().cloned()).flatten())
+    self.child_named_with_fields(name, std::iter::empty::<(&str, LogValue)>())
   }
   pub fn field(&self, key: &str) -> Option<&LogValue> {
     self.meta_fields().and_then(|n| n.get(key))
@@ -528,6 +525,7 @@ impl Span {
     to_traceparent -> Option<String>: |s| s.context.to_traceparent(),
     child -> Self: |s| Self { context: s.context.child(), meta: s.context.is_valid().then(|| s.meta.clone()).flatten(), lifecycle: None },
     name -> Option<&str>: |s| s.meta.as_deref().map(|m| m.name.as_ref()),
+    span_names -> &[Arc<str>]: |s| s.meta.as_deref().map_or(&[], |m| &m.names),
     fields -> SpanFields<'_>: |s| SpanFields { node: s.meta_fields().map(Arc::as_ref) },
     fields_strong_count -> usize: |s| s.meta_fields().map_or(0, Arc::strong_count),
   );
