@@ -149,12 +149,13 @@ fn clamp_log_value_nested(val: LogValue, depth: usize, budget: &mut usize) -> Lo
     }
     LogValue::Object(map) => {
       let mut out = BTreeMap::new();
-      for (mut k, v) in map.into_iter().take(MAX_LOG_OBJECT_ENTRIES) {
+      for (k, v) in map.into_iter().take(MAX_LOG_OBJECT_ENTRIES) {
         if *budget < LOG_ENTRY_BASE_BYTES {
           break;
         }
-        let max_key = MAX_LOG_KEY_BYTES.min(budget.saturating_sub(LOG_ENTRY_BASE_BYTES));
-        clamp_string_in_place(&mut k, max_key);
+        if k.len() > MAX_LOG_KEY_BYTES || *budget < LOG_ENTRY_BASE_BYTES.saturating_add(k.len()) {
+          continue;
+        }
         *budget = budget.saturating_sub(std::mem::size_of::<String>().saturating_add(k.len()));
         let clamped_v = clamp_log_value(v, depth + 1, budget);
         out.insert(k, clamped_v);
@@ -184,21 +185,16 @@ pub(crate) fn clamp_log_value(val: LogValue, depth: usize, budget: &mut usize) -
 
 pub(crate) fn clamp_entries_into<K: Into<String>>(dst: &mut Vec<(String, LogValue)>, extra: impl IntoIterator<Item = (K, LogValue)>, max_entries: usize, budget: &mut usize) {
   for (k, v) in extra {
-    if *budget < LOG_ENTRY_BASE_BYTES {
-      break;
+    let key = k.into();
+    if key.len() > MAX_LOG_KEY_BYTES {
+      continue;
     }
-    let mut key = k.into();
-    let max_key = MAX_LOG_KEY_BYTES.min(budget.saturating_sub(LOG_ENTRY_BASE_BYTES));
-    clamp_string_in_place(&mut key, max_key);
-    let key_cost = std::mem::size_of::<String>().saturating_add(key.len());
     if let Some(ex) = dst.iter_mut().find(|(ek, _)| *ek == key) {
-      *budget = budget.saturating_sub(key_cost);
+      *budget = budget.saturating_add(approx_log_value_bytes(&ex.1, 0)).min(MAX_LOG_TOTAL_BYTES);
       ex.1 = clamp_log_value(v, 0, budget);
-    } else if dst.len() < max_entries {
-      *budget = budget.saturating_sub(key_cost);
+    } else if dst.len() < max_entries && *budget >= LOG_ENTRY_BASE_BYTES.saturating_add(key.len()) {
+      *budget = budget.saturating_sub(std::mem::size_of::<String>().saturating_add(key.len()));
       dst.push((key, clamp_log_value(v, 0, budget)));
-    } else {
-      break;
     }
   }
 }
@@ -466,8 +462,13 @@ impl Message {
     std::mem::size_of::<Self>().saturating_add(self.name.len()).saturating_add(self.span_name.as_deref().map_or(0, str::len)).saturating_add(args_bytes).saturating_add(self.bindings.approx_bytes())
   }
   pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
+    crate::format::check_msg_depth(self).map_err(|_| postcard::Error::SerdeSerCustom)?;
     let mut out = Vec::with_capacity(128);
-    crate::format::encode_message_postcard_into(&mut out, self, cordis_integrity::codec::DEFAULT_MAX_POSTCARD_BYTES).map(|()| out).map_err(|_| postcard::Error::SerdeSerCustom)
+    cordis_integrity::codec::encode_postcard_into_bounded(self, &mut out, cordis_integrity::codec::DEFAULT_MAX_POSTCARD_BYTES).map(|()| out).map_err(|e| match e {
+      PostcardDecodeError::PayloadTooLarge { .. } => postcard::Error::SerializeBufferFull,
+      PostcardDecodeError::Postcard(err) => err,
+      _ => postcard::Error::SerdeSerCustom,
+    })
   }
   pub fn from_postcard(bytes: &[u8]) -> Result<Self, PostcardDecodeError> {
     cordis_integrity::codec::decode_postcard_bounded(bytes)

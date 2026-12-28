@@ -20,6 +20,6 @@ pub use sink::{BackpressureMode, ConsoleExporter, ConsoleStream, DEFAULT_QUEUE_C
 #[cfg(not(target_arch = "wasm32"))]
 pub use sink::{FileExporter, FileExporterConfig};
 pub use trace::{
-  Instrument, Instrumented, MAX_SPAN_CHAIN_DEPTH, MAX_SPAN_FIELDS, MAX_SPAN_KEY_BYTES, MAX_SPAN_NAME_BYTES, MAX_SPAN_VALUE_DEPTH, Span, SpanContext, SpanFields, SpanFieldsIter, SpanGuard,
+  Instrument, Instrumented, MAX_SPAN_CHAIN_DEPTH, MAX_SPAN_FIELDS, MAX_SPAN_KEY_BYTES, MAX_SPAN_NAME_BYTES, MAX_SPAN_VALUE_DEPTH, Span, SpanContext, SpanEvents, SpanFields, SpanFieldsIter, SpanGuard,
   TRACE_FLAG_SAMPLED,
 };

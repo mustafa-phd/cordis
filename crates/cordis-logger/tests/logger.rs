@@ -27,7 +27,7 @@ use cordis_logger::{
   Bindings, DEFAULT_BUFFER_MAX_BYTES, DEFAULT_MAX_ENCODED_BYTES, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, EncodeScratch, Exporter, ExporterConfig, FormatOptions, Instrument,
   LogLevelFilter, LogValue, LoggerLevel, LoggerService, LoggerType, MAX_LOG_ARGS, MAX_LOG_ARRAY_LEN, MAX_LOG_BINDINGS, MAX_LOG_KEY_BYTES, MAX_LOG_OBJECT_ENTRIES, MAX_LOG_STRING_BYTES,
   MAX_LOG_TOTAL_BYTES, MAX_LOG_VALUE_DEPTH, MAX_SPAN_CHAIN_DEPTH, MAX_SPAN_FIELDS, MAX_SPAN_KEY_BYTES, MAX_SPAN_NAME_BYTES, MAX_SPAN_VALUE_DEPTH, MAX_TLS_POOL_BINDING_BYTES,
-  MAX_TLS_POOL_BINDING_ENTRIES, Message, OutputFormat, PostcardDecodeError, RotationPolicy, Span, SpanContext, TRACE_FLAG_SAMPLED, TimestampFormat, encode_record, encode_record_into,
+  MAX_TLS_POOL_BINDING_ENTRIES, Message, OutputFormat, PostcardDecodeError, RotationPolicy, Span, SpanContext, SpanEvents, TRACE_FLAG_SAMPLED, TimestampFormat, encode_record, encode_record_into,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -625,12 +625,12 @@ fn sink_formats_sanitization_and_buffer_shrinking() {
     jexp.export(&make_msg(3, 2, "j", LoggerType::Info, "ok\u{2066}after")).unwrap();
     jexp.flush();
     let raw = std::fs::read_to_string(&json_path).unwrap();
-    assert!(!raw.contains('\u{202E}') && !raw.contains('\u{2066}'));
+    assert!(!raw.contains('\u{202E}') && !raw.contains('\u{2066}') && !raw.contains("\\u{"));
     let parsed: Vec<serde_json::Value> = raw.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(parsed.len(), 3);
-    assert_eq!((&parsed[0]["args"], &parsed[0]["bindings"]), (&serde_json::json!(["hi\\u{2066}x", -3, 7, null]), &serde_json::json!({"bad": 42, "k": true})));
-    assert!(parsed[1]["args"][0].as_str().unwrap().ends_with("Z\\u{202e}end"));
-    assert_eq!(parsed[2]["args"], serde_json::json!(["ok\\u{2066}after"]));
+    assert_eq!((&parsed[0]["args"], &parsed[0]["bindings"]), (&serde_json::json!(["hi\u{2066}x", -3, 7, null]), &serde_json::json!({"bad": 42, "k": true})));
+    assert!(parsed[1]["args"][0].as_str().unwrap().ends_with("Z\u{202E}end"));
+    assert_eq!(parsed[2]["args"], serde_json::json!(["ok\u{2066}after"]));
   }
   #[cfg(not(feature = "json"))]
   {
@@ -1561,9 +1561,9 @@ fn public_format_api_custom_exporter_and_float_guards() {
     jexp.export(&sample).unwrap();
     let jf = jexp.take().pop().unwrap();
     let raw = std::str::from_utf8(&jf).unwrap();
-    assert!(raw.ends_with('\n') && !raw.contains('\u{202E}'));
+    assert!(raw.ends_with('\n') && !raw.contains('\u{202E}') && raw.contains("\\u202e") && !raw.contains("\\u{"));
     let parsed: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
-    assert_eq!((&parsed["args"], &parsed["bindings"]), (&serde_json::json!(["line1\r\nforged\x1b[31m\\u{202e}rtl", 1.25]), &serde_json::json!({"k": "v"})));
+    assert_eq!((&parsed["args"], &parsed["bindings"]), (&serde_json::json!(["line1\r\nforged\x1b[31m\u{202E}rtl", 1.25]), &serde_json::json!({"k": "v"})));
     assert_eq!(encode_record(json_opts, &sample).unwrap(), jf);
 
     encode_record_into(FormatOptions::default(), &sample, &mut scratch).unwrap();
@@ -3664,15 +3664,16 @@ fn otel_invalid_span_context_rejected_in_activation_child_and_formatting() {
   assert_eq!(snap[8].trace_id, Some(root.trace_id()));
   assert_ne!(snap[8].span_id, Some(root.span_id()));
 
-  // 4. Direct Message with invalid all-zero / half-zero / mismatched trace fields must not leak into Pretty, JSON, or Postcard.
+  // 4. Direct Message with invalid all-zero / half-zero / mismatched trace fields must not leak into Pretty or JSON,
+  //    while Postcard preserves all fields for exact serde round-trip parity.
   let base_msg = make_msg(1, 1_700_000_000_000, "otel", LoggerType::Info, "payload");
   let pretty_opts = fo(OutputFormat::Pretty, false, TimestampFormat::Iso8601, false);
   let postcard_opts = FormatOptions { format: OutputFormat::Postcard, ..pretty_opts };
   for (tid, sid) in [(Some([0; 16]), Some([0; 8])), (Some([0; 16]), Some([1; 8])), (Some([1; 16]), Some([0; 8])), (Some([1; 16]), None), (None, Some([1; 8])), (None, None)] {
     let bad = Message { trace_id: tid, span_id: sid, trace_flags: TRACE_FLAG_SAMPLED, ..base_msg.clone() };
     assert_eq!(enc_str(pretty_opts, &bad), "[I] otel payload\n");
-    assert_eq!(span_of(&Message::from_postcard(&encode_record(postcard_opts, &bad).unwrap()[4..]).unwrap()), (None, None, 0));
-    assert_eq!(span_of(&Message::from_postcard(&bad.to_postcard().unwrap()).unwrap()), (None, None, 0));
+    assert_eq!(span_of(&Message::from_postcard(&encode_record(postcard_opts, &bad).unwrap()[4..]).unwrap()), (tid, sid, TRACE_FLAG_SAMPLED));
+    assert_eq!(span_of(&Message::from_postcard(&bad.to_postcard().unwrap()).unwrap()), (tid, sid, TRACE_FLAG_SAMPLED));
     #[cfg(feature = "json")]
     {
       let j = enc_json(FormatOptions { format: OutputFormat::Json, ..pretty_opts }, &bad);
@@ -3945,9 +3946,9 @@ fn nested_log_value_array_object_parity_and_bounds() {
   {
     let json_opts = fo(OutputFormat::Json, false, TimestampFormat::Iso8601, false);
     let parsed = enc_json(json_opts, &msg);
-    assert_eq!(parsed["args"][1]["items"], serde_json::json!(["plain", "bad\r\n\x1b[31m\\u{202e}rtl", 99, 1.25]));
+    assert_eq!(parsed["args"][1]["items"], serde_json::json!(["plain", "bad\r\n\x1b[31m\u{202E}rtl", 99, 1.25]));
     assert_eq!(parsed["args"][1]["k=space"], serde_json::json!([]));
-    assert_eq!(parsed["bindings"]["ctx"], serde_json::json!([{"empty": {}, "nested": "ok\\u{2066}v"}]));
+    assert_eq!(parsed["bindings"]["ctx"], serde_json::json!([{"empty": {}, "nested": "ok\u{2066}v"}]));
 
     for bad_float in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
       let mut scratch = EncodeScratch::new(256);
@@ -4315,7 +4316,7 @@ fn named_spans_format_pretty_json_postcard_and_sanitization() {
   assert_eq!(Message::from_postcard(&named.to_postcard().unwrap()).unwrap(), named);
   assert_eq!(named.to_postcard().unwrap(), postcard::to_allocvec(&named).unwrap());
   assert_eq!(Message::from_postcard(&anon.to_postcard().unwrap()).unwrap(), anon);
-  assert_eq!(Message::from_postcard(&invalid_named.to_postcard().unwrap()).unwrap().span_name, None);
+  assert_eq!(Message::from_postcard(&invalid_named.to_postcard().unwrap()).unwrap(), invalid_named);
 
   #[cfg(feature = "json")]
   {
@@ -4323,7 +4324,7 @@ fn named_spans_format_pretty_json_postcard_and_sanitization() {
     let j_anon = enc_json(json_opts, &anon);
     assert!(j_anon.get("span_name").is_none());
     let j_named = enc_json(json_opts, &named);
-    assert_eq!(j_named["span_name"], "op k=v\r\n\\u{202e}rtl");
+    assert_eq!(j_named["span_name"], "op k=v\r\n\u{202E}rtl");
     let j_inv = enc_json(json_opts, &invalid_named);
     assert!(j_inv.get("span_name").is_none());
   }
@@ -4356,23 +4357,25 @@ fn named_spans_enforce_bounds_and_share_parent_chain_without_cloning() {
     assert!(n.is_char_boundary(n.len()));
   }
 
-  // 2. Key length cap (UTF-8-safe) and LogValue nesting depth cap.
+  // 2. Oversized keys (> MAX_SPAN_KEY_BYTES) are dropped (never truncated) and LogValue nesting depth is capped.
   let long_key = format!("{}é", "k".repeat(MAX_SPAN_KEY_BYTES - 1));
+  let valid_key = "k".repeat(MAX_SPAN_KEY_BYTES - 1);
   let mut deep_arr = LogValue::Int(7);
   for _ in 0..(MAX_SPAN_VALUE_DEPTH + 6) {
     deep_arr = LogValue::Array(vec![deep_arr]);
   }
   let mut deep_obj = LogValue::Int(9);
   for _ in 0..(MAX_SPAN_VALUE_DEPTH + 6) {
-    deep_obj = LogValue::Object(BTreeMap::from([(long_key.clone(), deep_obj)]));
+    deep_obj = LogValue::Object(BTreeMap::from([(valid_key.clone(), deep_obj), (long_key.clone(), LogValue::Int(99))]));
   }
-  let bounded = Span::named_with_fields("bounded", [(long_key.clone(), deep_arr), ("obj".to_owned(), deep_obj)]);
-  let expected_key = "k".repeat(MAX_SPAN_KEY_BYTES - 1);
-  let stored_arr = bounded.field(&expected_key).expect("truncated UTF-8 key must be present");
+  let bounded = Span::named_with_fields("bounded", [(long_key.clone(), LogValue::Int(1)), (valid_key.clone(), deep_arr), ("obj".to_owned(), deep_obj)]);
+  assert!(bounded.field(&long_key).is_none(), "oversized key must be dropped");
+  let stored_arr = bounded.field(&valid_key).expect("valid key must be present and not overwritten");
   assert!(value_depth(stored_arr) <= MAX_SPAN_VALUE_DEPTH, "array depth must be <= {MAX_SPAN_VALUE_DEPTH}, got {}", value_depth(stored_arr));
   let stored_obj = bounded.field("obj").expect("obj key must be present");
   assert!(value_depth(stored_obj) <= MAX_SPAN_VALUE_DEPTH, "object depth must be <= {MAX_SPAN_VALUE_DEPTH}, got {}", value_depth(stored_obj));
-  assert!(stored_obj.as_object().unwrap().contains_key(&expected_key), "nested object keys must also be truncated");
+  assert!(stored_obj.as_object().unwrap().contains_key(&valid_key));
+  assert!(!stored_obj.as_object().unwrap().contains_key(&long_key), "nested oversized object key must be dropped");
 
   // 3. Field count cap on a single span.
   let many = Span::named_with_fields("many", (0..(MAX_SPAN_FIELDS + 50)).map(|i| (format!("f{i:03}"), LogValue::Uint(i as u64))));
@@ -4838,10 +4841,10 @@ fn ingress_clamping_bounds_spans_child_bindings_overlays_and_args() {
   svc.register_exporter(r.clone());
   let base = svc.logger("clamp:test");
 
-  // UTF-8 multi-byte string straddling MAX_LOG_STRING_BYTES (3-byte '日' at boundary) and key straddling MAX_LOG_KEY_BYTES.
+  // UTF-8 multi-byte string straddling MAX_LOG_STRING_BYTES (3-byte '日' at boundary) and key exceeding MAX_LOG_KEY_BYTES.
   let utf8_str = format!("{}日", "s".repeat(MAX_LOG_STRING_BYTES - 1));
   let utf8_key = format!("{}é", "k".repeat(MAX_LOG_KEY_BYTES - 1));
-  let expected_key = "k".repeat(MAX_LOG_KEY_BYTES - 1);
+  let valid_key = "k".repeat(MAX_LOG_KEY_BYTES - 1);
 
   let mut deep_arr = LogValue::Int(1);
   for _ in 0..(MAX_LOG_VALUE_DEPTH + 8) {
@@ -4849,23 +4852,25 @@ fn ingress_clamping_bounds_spans_child_bindings_overlays_and_args() {
   }
   let mut deep_obj = LogValue::Int(2);
   for _ in 0..(MAX_LOG_VALUE_DEPTH + 8) {
-    deep_obj = LogValue::Object(BTreeMap::from([(utf8_key.clone(), deep_obj)]));
+    deep_obj = LogValue::Object(BTreeMap::from([(valid_key.clone(), deep_obj), (utf8_key.clone(), LogValue::Int(3))]));
   }
   let huge_arr = LogValue::Array((0..(MAX_LOG_ARRAY_LEN + 100)).map(|i| LogValue::Uint(i as u64)).collect());
   let huge_obj = LogValue::Object((0..(MAX_LOG_OBJECT_ENTRIES + 100)).map(|i| (format!("o{i:03}"), LogValue::Uint(i as u64))).collect());
 
-  // 1. Span fields clamping: strings, arrays, objects, and total byte budget.
+  // 1. Span fields clamping: strings, arrays, objects, oversized key drop, and total byte budget.
   let sp = Span::named_with_fields(
     "clamp-span",
     [
-      (utf8_key.clone(), LogValue::from(utf8_str.as_str())),
+      (utf8_key.clone(), LogValue::from("dropped")),
+      (valid_key.clone(), LogValue::from(utf8_str.as_str())),
       ("arr".to_owned(), huge_arr.clone()),
       ("obj".to_owned(), huge_obj.clone()),
       ("deep_a".to_owned(), deep_arr.clone()),
       ("deep_o".to_owned(), deep_obj.clone()),
     ],
   );
-  let sp_str = sp.field(&expected_key).and_then(LogValue::as_str).expect("truncated UTF-8 key must exist");
+  assert!(sp.field(&utf8_key).is_none());
+  let sp_str = sp.field(&valid_key).and_then(LogValue::as_str).expect("valid key must exist");
   assert_eq!(sp_str.len(), MAX_LOG_STRING_BYTES - 1);
   assert!(sp_str.is_char_boundary(sp_str.len()));
   assert_eq!(sp.field("arr").and_then(LogValue::as_array).unwrap().len(), MAX_LOG_ARRAY_LEN);
@@ -4877,15 +4882,17 @@ fn ingress_clamping_bounds_spans_child_bindings_overlays_and_args() {
   let big_span_bytes: usize = big_span.fields().iter().map(|(k, v)| k.len() + sum_str_bytes(v)).sum();
   assert!(big_span_bytes <= MAX_LOG_TOTAL_BYTES, "span byte budget exceeded: {big_span_bytes} > {MAX_LOG_TOTAL_BYTES}");
 
-  // 2. Logger::child clamping: key bytes, string bytes, depth, array/object length, entry count, total byte budget.
+  // 2. Logger::child clamping: key drop, string bytes, depth, array/object length, entry count, total byte budget.
   let child = base.child([
-    (utf8_key.clone(), LogValue::from(utf8_str.as_str())),
+    (utf8_key.clone(), LogValue::from("dropped")),
+    (valid_key.clone(), LogValue::from(utf8_str.as_str())),
     ("arr".to_owned(), huge_arr.clone()),
     ("obj".to_owned(), huge_obj.clone()),
     ("deep_a".to_owned(), deep_arr.clone()),
     ("deep_o".to_owned(), deep_obj.clone()),
   ]);
-  let child_str = child.bindings().get(&expected_key).and_then(LogValue::as_str).expect("child truncated key must exist");
+  assert!(!child.bindings().contains_key(&utf8_key));
+  let child_str = child.bindings().get(&valid_key).and_then(LogValue::as_str).expect("child valid key must exist");
   assert_eq!(child_str.len(), MAX_LOG_STRING_BYTES - 1);
   assert_eq!(child.bindings().get("arr").and_then(LogValue::as_array).unwrap().len(), MAX_LOG_ARRAY_LEN);
   assert_eq!(child.bindings().get("obj").and_then(LogValue::as_object).unwrap().len(), MAX_LOG_OBJECT_ENTRIES);
@@ -4902,7 +4909,13 @@ fn ingress_clamping_bounds_spans_child_bindings_overlays_and_args() {
   // 3. Bindings::fill_flat_overlay (log_with_fields) clamping.
   base.info_fields(
     vec!["overlay".into()],
-    [(utf8_key.clone(), LogValue::from(utf8_str.as_str())), ("arr".to_owned(), huge_arr.clone()), ("obj".to_owned(), huge_obj.clone()), ("deep_a".to_owned(), deep_arr.clone())],
+    [
+      (utf8_key.clone(), LogValue::from("dropped")),
+      (valid_key.clone(), LogValue::from(utf8_str.as_str())),
+      ("arr".to_owned(), huge_arr.clone()),
+      ("obj".to_owned(), huge_obj.clone()),
+      ("deep_a".to_owned(), deep_arr.clone()),
+    ],
   );
   base.info_fields(vec!["overlay-many".into()], (0..(MAX_LOG_BINDINGS + 50)).map(|i| (format!("m{i:03}"), LogValue::Uint(i as u64))));
   base.info_fields(vec!["overlay-budget".into()], (0..10).map(|i| (format!("b{i}"), LogValue::from("Z".repeat(MAX_LOG_STRING_BYTES)))));
@@ -4916,7 +4929,8 @@ fn ingress_clamping_bounds_spans_child_bindings_overlays_and_args() {
   assert_eq!(msgs.len(), 6);
 
   // Check overlay clamping (msgs[0..3]).
-  assert_eq!(msgs[0].bindings.get(&expected_key).and_then(LogValue::as_str).unwrap().len(), MAX_LOG_STRING_BYTES - 1);
+  assert!(msgs[0].bindings.get(&utf8_key).is_none());
+  assert_eq!(msgs[0].bindings.get(&valid_key).and_then(LogValue::as_str).unwrap().len(), MAX_LOG_STRING_BYTES - 1);
   assert_eq!(msgs[0].bindings.get("arr").and_then(LogValue::as_array).unwrap().len(), MAX_LOG_ARRAY_LEN);
   assert_eq!(msgs[0].bindings.get("obj").and_then(LogValue::as_object).unwrap().len(), MAX_LOG_OBJECT_ENTRIES);
   assert!(value_depth(msgs[0].bindings.get("deep_a").unwrap()) <= MAX_LOG_VALUE_DEPTH);
@@ -5117,4 +5131,308 @@ fn size_rotation_stamps_current_utc_day_prunes_chronologically_and_handles_resta
   assert!(std::fs::read_to_string(restart_dir.path().join("r.log.1970-01-06.000002")).unwrap().contains("pre-existing-active-file-content"));
   assert!(std::fs::read_to_string(restart_dir.path().join("r.log.1970-01-07.000001")).unwrap().contains("after-restart-day5"));
   assert!(std::fs::read_to_string(&restart_path).unwrap().contains("after-restart-day6"));
+}
+
+#[test]
+fn codecs_postcard_partial_span_parity_and_json_rfc8259_bidi_escaping() {
+  // 1. Postcard round-trip preserves partial span fields and span_name, and enforces max_bytes and depth.
+  let partial = Message {
+    sn: 7,
+    ts: 1_700_000_000_007,
+    name: Arc::from("codec:partial"),
+    kind: LoggerType::Warn,
+    level: LoggerLevel::Warn.as_u8(),
+    args: vec![LogValue::from("hello")],
+    bindings: Bindings::from(BTreeMap::from([("k".into(), LogValue::Int(-1))])),
+    trace_id: Some([0xAB; 16]),
+    span_id: None,
+    trace_flags: TRACE_FLAG_SAMPLED,
+    span_name: Some(Arc::from("orphan-span")),
+  };
+  let raw = partial.to_postcard().unwrap();
+  assert_eq!(raw, postcard::to_allocvec(&partial).unwrap());
+  assert_eq!(Message::from_postcard(&raw).unwrap(), partial);
+
+  let mut tiny = EncodeScratch::with_max_bytes(16, 16);
+  let pc_err = encode_record_into(fo(OutputFormat::Postcard, false, TimestampFormat::Iso8601, false), &partial, &mut tiny).unwrap_err();
+  assert!(pc_err.contains("exceeds maximum of 16 bytes"), "unexpected postcard max_bytes err: {pc_err}");
+  assert!(tiny.as_bytes().is_empty());
+
+  // 2. JSON escaping of ASCII controls and non-ASCII control/bidi characters via RFC 8259 \uXXXX.
+  #[cfg(feature = "json")]
+  {
+    let text = "a\x00\x08\x0c\x1b\x7f\u{0085}\u{061C}\u{200E}\u{202E}\u{2066}z";
+    let msg = msg_full(9, 1_700_000_000_009, text, LoggerType::Info, vec![LogValue::from(text)], Bindings::from(BTreeMap::from([(text.to_owned(), LogValue::from(text))])));
+    let encoded = encode_record(fo(OutputFormat::Json, true, TimestampFormat::Iso8601, false), &msg).unwrap();
+    let raw_str = std::str::from_utf8(&encoded).unwrap();
+    assert!(!raw_str.contains("\\u{"), "must never emit braced escapes in JSON: {raw_str}");
+    assert!(
+      !raw_str.contains('\x7f') && !raw_str.contains('\u{0085}') && !raw_str.contains('\u{061C}') && !raw_str.contains('\u{200E}') && !raw_str.contains('\u{202E}') && !raw_str.contains('\u{2066}')
+    );
+    assert!(raw_str.contains("\\u007f") && raw_str.contains("\\u0085") && raw_str.contains("\\u061c") && raw_str.contains("\\u200e") && raw_str.contains("\\u202e") && raw_str.contains("\\u2066"));
+
+    let parsed: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(parsed["name"], text);
+    assert_eq!(parsed["args"][0], text);
+    assert_eq!(parsed["bindings"][text], text);
+
+    let mut small = EncodeScratch::with_max_bytes(32, 32);
+    let jerr = encode_record_into(fo(OutputFormat::Json, false, TimestampFormat::Iso8601, false), &msg, &mut small).unwrap_err();
+    assert!(jerr.contains("exceeds maximum of 32 bytes"), "unexpected json max_bytes err: {jerr}");
+    assert!(small.as_bytes().is_empty());
+  }
+}
+
+#[test]
+fn budget_key_drop_prevents_collisions_and_empty_keys() {
+  let (svc, r) = (service_clean(), rec(LoggerLevel::Trace));
+  svc.register_exporter(r.clone());
+  let base = svc.logger("budget:keys");
+
+  // 1. Nested LogValue::Object near MAX_LOG_TOTAL_BYTES drops keys that do not fit without truncating or colliding.
+  let mut obj = BTreeMap::new();
+  obj.insert("a".to_owned(), LogValue::from("keep-a"));
+  obj.insert("b0".to_owned(), LogValue::from("X".repeat(MAX_LOG_STRING_BYTES)));
+  obj.insert("b1".to_owned(), LogValue::from("X".repeat(MAX_LOG_STRING_BYTES)));
+  obj.insert("b2".to_owned(), LogValue::from("X".repeat(MAX_LOG_STRING_BYTES)));
+  obj.insert("b3".to_owned(), LogValue::from("X".repeat(MAX_LOG_STRING_BYTES - 256)));
+  obj.insert("a_should_drop_not_collide_with_a".to_owned(), LogValue::from("overwrite-attempt"));
+  obj.insert(format!("a{}", "x".repeat(MAX_LOG_KEY_BYTES)), LogValue::from("over-cap"));
+
+  base.info(vec![LogValue::Object(obj)]);
+  let snap = r.snapshot();
+  let map = snap[0].args[0].as_object().unwrap();
+  assert_eq!(map.get("a"), Some(&LogValue::from("keep-a")), "existing key must never be overwritten by truncated key");
+  assert!(!map.contains_key(""), "non-empty key must never become empty string");
+  assert!(!map.contains_key(&format!("a{}", "x".repeat(MAX_LOG_KEY_BYTES))));
+
+  // 2. Bindings near MAX_LOG_TOTAL_BYTES drop unfit keys without corrupting existing bindings or inserting empty keys.
+  let parent = base.child([
+    ("a", LogValue::from("parent-a")),
+    ("p0", LogValue::from("Y".repeat(MAX_LOG_STRING_BYTES))),
+    ("p1", LogValue::from("Y".repeat(MAX_LOG_STRING_BYTES))),
+    ("p2", LogValue::from("Y".repeat(MAX_LOG_STRING_BYTES))),
+    ("p3", LogValue::from("Y".repeat(MAX_LOG_STRING_BYTES - 512))),
+  ]);
+  let child = parent.child([("a_unfit_long_key_that_must_not_truncate_to_a_or_empty".to_owned(), LogValue::from("bad")), ("k".repeat(MAX_LOG_KEY_BYTES + 10), LogValue::from("over-cap"))]);
+  assert_eq!(child.bindings().get("a"), Some(&LogValue::from("parent-a")));
+  assert!(!child.bindings().contains_key(""));
+  assert!(!child.bindings().contains_key(&"k".repeat(MAX_LOG_KEY_BYTES + 10)));
+}
+
+#[test]
+fn child_logger_overrides_past_cap_and_credits_replaced_bytes() {
+  let svc = service_clean();
+  let base = svc.logger("child:override");
+
+  // 1. At the 64-binding cap, new keys are skipped while subsequent overrides of existing keys still apply.
+  let full_parent = base.child((0..MAX_LOG_BINDINGS).map(|i| (format!("k{i:02}"), LogValue::Uint(i as u64))));
+  assert_eq!(full_parent.bindings().len(), MAX_LOG_BINDINGS);
+
+  let updated = full_parent.child([
+    ("new_key_1", LogValue::from("ignored")),
+    ("new_key_2", LogValue::from("ignored")),
+    ("k00", LogValue::from("overridden-00")),
+    ("new_key_3", LogValue::from("ignored")),
+    ("k63", LogValue::from("overridden-63")),
+  ]);
+  assert_eq!(updated.bindings().len(), MAX_LOG_BINDINGS);
+  assert!(!updated.bindings().contains_key("new_key_1"));
+  assert!(!updated.bindings().contains_key("new_key_2"));
+  assert!(!updated.bindings().contains_key("new_key_3"));
+  assert_eq!(updated.bindings().get("k00"), Some(&LogValue::from("overridden-00")));
+  assert_eq!(updated.bindings().get("k63"), Some(&LogValue::from("overridden-63")));
+
+  // 2. Near MAX_LOG_TOTAL_BYTES, overriding a large existing binding credits replaced bytes so replacement is not truncated.
+  let large_parent = base.child([
+    ("big0", LogValue::from("A".repeat(MAX_LOG_STRING_BYTES))),
+    ("big1", LogValue::from("B".repeat(MAX_LOG_STRING_BYTES))),
+    ("big2", LogValue::from("C".repeat(MAX_LOG_STRING_BYTES))),
+    ("big3", LogValue::from("D".repeat(MAX_LOG_STRING_BYTES - 1024))),
+  ]);
+  let replacement = "Z".repeat(MAX_LOG_STRING_BYTES - 128);
+  let replaced = large_parent.child([("big0", LogValue::from(replacement.as_str()))]);
+  assert_eq!(replaced.bindings().get("big0").and_then(LogValue::as_str), Some(replacement.as_str()));
+}
+
+#[test]
+fn span_events_lifecycle_bitflags_isolation_cloning_and_reentrancy() {
+  // 1. Bitflag operations and service defaults.
+  assert!(SpanEvents::NONE.is_empty());
+  assert!(!SpanEvents::NEW.is_empty());
+  assert_eq!(SpanEvents::ACTIVE, SpanEvents::ENTER | SpanEvents::EXIT);
+  assert_eq!(SpanEvents::FULL, SpanEvents::NEW | SpanEvents::ENTER | SpanEvents::EXIT | SpanEvents::CLOSE);
+  assert!(SpanEvents::FULL.contains(SpanEvents::ACTIVE));
+  assert!(!SpanEvents::ACTIVE.contains(SpanEvents::CLOSE));
+  assert_eq!(SpanEvents::FULL & SpanEvents::ACTIVE, SpanEvents::ACTIVE);
+  assert_eq!(SpanEvents::from_bits(0xFF), SpanEvents::FULL);
+
+  let (svc, r) = (service_clean(), rec(LoggerLevel::Trace));
+  svc.register_exporter(r.clone());
+  assert_eq!(svc.span_events(), SpanEvents::NONE);
+  assert_eq!(svc.span_event_level(), LoggerLevel::Debug);
+
+  // 2. SpanEvents::NONE emits zero lifecycle events and keeps Span PartialEq focused on context+meta.
+  let log = svc.logger("span:lc");
+  {
+    let s1 = log.span_with_fields("noop", [("req", LogValue::from("r1"))]);
+    let s2 = Span::from_context_named(s1.context(), "noop", [("req", LogValue::from("r1"))]);
+    assert_eq!(s1, s2);
+    s1.in_scope(|| {});
+  }
+  assert_eq!(r.len(), 0);
+
+  // 3. SpanEvents::FULL emits new, enter, exit, close with span context, span_name, and span fields intact.
+  svc.set_span_events(SpanEvents::FULL);
+  let expected_ctx;
+  {
+    let s = log.span_with_fields("http:req", [("route", LogValue::from("/health"))]);
+    expected_ctx = s.context();
+    let cloned = s.clone();
+    // Span PartialEq ignores lifecycle attachment.
+    assert_eq!(s, Span::from_context_named(expected_ctx, "http:req", [("route", LogValue::from("/health"))]));
+    s.in_scope(|| {
+      assert_eq!(SpanContext::current(), Some(expected_ctx));
+    });
+    drop(s);
+    // Still one clone alive, so close has NOT fired yet.
+    assert_eq!(r.snapshot().iter().map(|m| m.args[0].as_str().unwrap().to_owned()).collect::<Vec<_>>(), vec!["new", "enter", "exit"]);
+    drop(cloned);
+  }
+  let snap = r.snapshot();
+  let events: Vec<&str> = snap.iter().map(|m| m.args[0].as_str().unwrap()).collect();
+  assert_eq!(events, vec!["new", "enter", "exit", "close"]);
+  for m in &snap {
+    assert_eq!(m.kind, LoggerType::Debug);
+    assert_eq!(m.level, LoggerLevel::Debug.as_u8());
+    assert_eq!(m.span_name.as_deref(), Some("http:req"));
+    assert_eq!(span_of(m), (Some(expected_ctx.trace_id()), Some(expected_ctx.span_id()), expected_ctx.trace_flags()));
+    assert_eq!(m.bindings.get("route"), Some(&LogValue::from("/health")));
+  }
+  assert!(matches!(snap[3].bindings.get("time.busy"), Some(LogValue::Uint(_))));
+  assert!(matches!(snap[3].bindings.get("time.idle"), Some(LogValue::Uint(_))));
+
+  // 4. Individual masks (NEW, ACTIVE, CLOSE) and custom span_event_level + Off.
+  let (svc2, r2) = (service_clean(), rec(LoggerLevel::Trace));
+  svc2.register_exporter(r2.clone());
+  svc2.set_span_events(SpanEvents::ACTIVE);
+  svc2.set_span_event_level(LoggerLevel::Info);
+  {
+    let s = svc2.logger("act").span("op");
+    s.in_scope(|| {});
+  }
+  let s2 = r2.snapshot();
+  assert_eq!(s2.iter().map(|m| m.args[0].as_str().unwrap()).collect::<Vec<_>>(), vec!["enter", "exit"]);
+  assert!(s2.iter().all(|m| m.kind == LoggerType::Info));
+
+  // Service isolation: svc2's settings do not affect an independent service with NONE.
+  let (svc3, r3) = (service_clean(), rec(LoggerLevel::Trace));
+  svc3.register_exporter(r3.clone());
+  {
+    let s = svc3.logger("iso").span("op");
+    s.in_scope(|| {});
+  }
+  assert_eq!(r3.len(), 0);
+
+  // LoggerLevel::Off suppresses lifecycle emission.
+  svc2.set_span_event_level(LoggerLevel::Off);
+  {
+    let s = svc2.logger("off").span("op");
+    s.in_scope(|| {});
+  }
+  assert_eq!(r2.len(), 2);
+
+  // 5. Re-entrancy guard + CURRENT_SPAN restored before EXIT logging.
+  struct ReentrantExporter {
+    svc: LoggerService,
+    saw_exit_without_self_span: AtomicBool,
+    exit_count: std::sync::atomic::AtomicUsize,
+  }
+  impl Exporter for ReentrantExporter {
+    fn config(&self) -> ExporterConfig {
+      ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8())
+    }
+    fn export(&self, msg: &Message) -> Result<(), String> {
+      if msg.args.first().and_then(LogValue::as_str) == Some("exit") {
+        self.exit_count.fetch_add(1, Ordering::Relaxed);
+        // CURRENT_SPAN must already be restored (None) before EXIT is logged.
+        if SpanContext::current().is_none() {
+          self.saw_exit_without_self_span.store(true, Ordering::Release);
+        }
+        // Creating and entering a nested span inside export must not recurse infinitely.
+        let nested = self.svc.logger("reentrant").span("inner");
+        nested.in_scope(|| {});
+      }
+      Ok(())
+    }
+  }
+  let re_svc = service_clean();
+  re_svc.set_span_events(SpanEvents::FULL);
+  let re_exp = Arc::new(ReentrantExporter { svc: re_svc.clone(), saw_exit_without_self_span: AtomicBool::new(false), exit_count: std::sync::atomic::AtomicUsize::new(0) });
+  re_svc.register_exporter(re_exp.clone());
+  {
+    let s = re_svc.logger("outer").span("outer-op");
+    s.in_scope(|| {});
+  }
+  assert!(re_exp.saw_exit_without_self_span.load(Ordering::Acquire));
+  assert_eq!(re_exp.exit_count.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn span_events_instrumented_multi_poll_and_cancelled_future() {
+  use std::future::Future;
+  use std::pin::Pin;
+  use std::task::{Context, Poll, Waker};
+
+  struct YieldN {
+    remaining: usize,
+  }
+  impl Future for YieldN {
+    type Output = u32;
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+      if self.remaining == 0 {
+        Poll::Ready(42)
+      } else {
+        self.remaining -= 1;
+        Poll::Pending
+      }
+    }
+  }
+
+  let (svc, r) = (service_clean(), rec(LoggerLevel::Trace));
+  svc.register_exporter(r.clone());
+  svc.set_span_events(SpanEvents::FULL);
+  let log = svc.logger("async:svc");
+
+  let waker = Waker::noop();
+  let mut cx = Context::from_waker(waker);
+
+  // 1. Multi-poll future completing normally.
+  {
+    let mut fut = YieldN { remaining: 2 }.instrument(log.span("async:work"));
+    assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending);
+    assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending);
+    assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Ready(42));
+  }
+  let snap = r.snapshot();
+  let evs: Vec<&str> = snap.iter().map(|m| m.args[0].as_str().unwrap()).collect();
+  assert_eq!(evs, vec!["new", "enter", "exit", "enter", "exit", "enter", "exit", "close"]);
+  assert!(matches!(snap.last().unwrap().bindings.get("time.busy"), Some(LogValue::Uint(_))));
+  assert!(matches!(snap.last().unwrap().bindings.get("time.idle"), Some(LogValue::Uint(_))));
+
+  // 2. Cancelled future dropped after one Pending poll still emits close with time.busy and time.idle.
+  let (svc2, r2) = (service_clean(), rec(LoggerLevel::Trace));
+  svc2.register_exporter(r2.clone());
+  svc2.set_span_events(SpanEvents::CLOSE);
+  {
+    let mut fut = YieldN { remaining: 5 }.instrument(svc2.logger("async:cancel").span("cancelled"));
+    assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending);
+    drop(fut);
+  }
+  let snap2 = r2.snapshot();
+  assert_eq!(snap2.len(), 1);
+  assert_eq!(snap2[0].args[0].as_str(), Some("close"));
+  assert_eq!(snap2[0].span_name.as_deref(), Some("cancelled"));
+  assert!(matches!(snap2[0].bindings.get("time.busy"), Some(LogValue::Uint(_))));
+  assert!(matches!(snap2[0].bindings.get("time.idle"), Some(LogValue::Uint(_))));
 }

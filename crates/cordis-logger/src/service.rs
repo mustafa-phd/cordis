@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::level::{LogLevelFilter, LoggerLevel, LoggerType, PrefixMap};
 use crate::message::{Bindings, FlatBindings, LogValue, MAX_LOG_BINDINGS, MAX_LOG_TOTAL_BYTES, Message, clamp_args, clamp_entries_into};
 use crate::sink::{CachePadded, ConsoleExporter, Exporter, ExporterConfig};
-use crate::trace::{SpanContext, SpanFieldsArc, SpanMeta, with_current_span};
+use crate::trace::{Span, SpanContext, SpanEvents, SpanFieldsArc, SpanMeta, with_current_span};
 #[cfg(not(target_arch = "wasm32"))]
 const OK_SHARDS: usize = 32;
 #[cfg(target_arch = "wasm32")]
@@ -228,6 +228,8 @@ struct ServiceInner {
   reg: Mutex<RegistryMeta>,
   ring: Mutex<RingBuffer>,
   empty_bindings: Arc<BTreeMap<String, LogValue>>,
+  span_events: AtomicU8,
+  span_event_level: AtomicU8,
 }
 #[derive(Clone)]
 pub struct LoggerService {
@@ -264,6 +266,8 @@ impl LoggerService {
         reg: Mutex::new((1, Some(1))),
         ring: Mutex::new(RingBuffer { max_records: capacity, max_bytes: DEFAULT_BUFFER_MAX_BYTES, used_bytes: 0, entries: VecDeque::with_capacity(capacity.min(DEFAULT_BUFFER_CAPACITY)) }),
         empty_bindings: Arc::default(),
+        span_events: AtomicU8::new(SpanEvents::NONE.bits()),
+        span_event_level: AtomicU8::new(LoggerLevel::Debug.as_u8()),
       }),
     }
   }
@@ -362,6 +366,27 @@ impl LoggerService {
 
   pub fn is_enabled(&self, level: u8, name: &str, ov: Option<u8>) -> bool {
     self.maybe_enabled(level, ov) && level < self.inner.snapshot.0.load().effective_max_p1(name, ov)
+  }
+  pub fn set_span_events(&self, events: SpanEvents) {
+    self.inner.span_events.store(events.bits(), Ordering::Release);
+  }
+  #[inline]
+  pub fn span_events(&self) -> SpanEvents {
+    SpanEvents::from_bits(self.inner.span_events.load(Ordering::Acquire))
+  }
+  pub fn set_span_event_level(&self, level: LoggerLevel) {
+    self.inner.span_event_level.store(level.as_u8(), Ordering::Release);
+  }
+  #[inline]
+  pub fn span_event_level(&self) -> LoggerLevel {
+    match self.inner.span_event_level.load(Ordering::Acquire) {
+      0 => LoggerLevel::Error,
+      1 => LoggerLevel::Warn,
+      2 => LoggerLevel::Info,
+      3 => LoggerLevel::Debug,
+      4 => LoggerLevel::Trace,
+      _ => LoggerLevel::Off,
+    }
   }
   pub fn register_exporter(&self, exp: Arc<dyn Exporter>) -> u64 {
     let cfg = exp.config();
@@ -493,7 +518,13 @@ impl LoggerService {
     Logger { name, level, bindings: Arc::clone(&self.inner.empty_bindings), flat_bindings: None, target, service: self.clone() }
   }
   fn dispatch_checked<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
-    &self, (kind, level, is_report, known_epoch): (LoggerType, u8, bool, u64), name: &str, shared_name: &Arc<str>, ov: Option<u8>, args: Vec<LogValue>, fill_bindings: F,
+    &self, meta: (LoggerType, u8, bool, u64), name: &str, shared_name: &Arc<str>, ov: Option<u8>, args: Vec<LogValue>, fill_bindings: F,
+  ) {
+    self.dispatch_with_span(meta, (name, shared_name, ov), args, None, fill_bindings);
+  }
+  fn dispatch_with_span<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
+    &self, (kind, level, is_report, known_epoch): (LoggerType, u8, bool, u64), (name, shared_name, ov): (&str, &Arc<str>, Option<u8>), args: Vec<LogValue>,
+    explicit_span: Option<(SpanContext, Option<&SpanMeta>)>, fill_bindings: F,
   ) {
     let snap = self.inner.snapshot.0.load();
     let (exporters, buf_on, mut fb) = (snap.exporters.as_slice(), snap.buffer_enabled, None);
@@ -508,7 +539,13 @@ impl LoggerService {
     };
     let (sn, pooled, shard_idx) = self.acquire_local(is_report);
     let make = |span: Option<(SpanContext, Option<&SpanMeta>)>| alloc_message((sn, cordis_core::now_epoch_ms(), kind, level), name, shared_name, args, span, pooled, fill_bindings);
-    let msg = if is_report { make(None) } else { with_current_span(make) };
+    let msg = if is_report {
+      make(None)
+    } else if explicit_span.is_some() {
+      make(explicit_span)
+    } else {
+      with_current_span(make)
+    };
     let mut failures = Vec::new();
     for (idx, entry) in exporters[first_idx..].iter().enumerate() {
       if idx == 0 || level_allows(snap.entry_limit(entry, name, ov, &mut fb), level) {
@@ -620,6 +657,42 @@ impl Logger {
       ((g & GATE_SINGLE_STATIC) != 0 && level < (g as u8)) || self.service.is_enabled(level, &self.name, self.level)
     }
   }
+  pub fn span(&self, name: impl Into<Arc<str>>) -> Span {
+    Span::current_or_root_named(name).with_logger(self)
+  }
+
+  pub fn span_with_fields<K: Into<String>>(&self, name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Span {
+    Span::current_or_root_named_with_fields(name, fields).with_logger(self)
+  }
+
+  pub(crate) fn emit_span_event(&self, ctx: SpanContext, meta: Option<&SpanMeta>, event: &'static str, timing: Option<(u64, u64)>) {
+    let Some((kind, level)) = (match self.service.span_event_level() {
+      LoggerLevel::Error => Some((LoggerType::Error, 0)),
+      LoggerLevel::Warn => Some((LoggerType::Warn, 1)),
+      LoggerLevel::Info => Some((LoggerType::Info, 2)),
+      LoggerLevel::Debug => Some((LoggerType::Debug, 3)),
+      LoggerLevel::Trace => Some((LoggerType::Trace, 4)),
+      LoggerLevel::Off => None,
+    }) else {
+      return;
+    };
+    if !self.service.maybe_enabled(level, self.level) {
+      return;
+    }
+    if let Some(known_epoch) = self.check_enabled_with_gate(self.service.inner.gate.0.1.load(Ordering::Relaxed), level) {
+      let args = vec![LogValue::String(event.to_owned())];
+      if let Some((busy_ns, idle_ns)) = timing {
+        self.service.dispatch_with_span((kind, level, false, known_epoch), (&self.name, &self.target.0, self.level), args, Some((ctx, meta)), |b, span| {
+          b.fill_flat_overlay(span, self.flat_bindings.as_ref(), [("time.busy", LogValue::Uint(busy_ns)), ("time.idle", LogValue::Uint(idle_ns))])
+        });
+      } else {
+        self.service.dispatch_with_span((kind, level, false, known_epoch), (&self.name, &self.target.0, self.level), args, Some((ctx, meta)), |b, span| {
+          b.set_or_clear_flat_parents(span, self.flat_bindings.as_ref())
+        });
+      }
+    }
+  }
+
   pub fn child<K: Into<String>>(&self, extra: impl IntoIterator<Item = (K, LogValue)>) -> Self {
     let mut iter = extra.into_iter().peekable();
     let (bindings, flat_bindings) = if iter.peek().is_none() {
