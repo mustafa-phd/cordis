@@ -158,22 +158,10 @@ pub(super) fn entry_type_of(f: bool, d: bool, s: bool) -> EntryType {
   }
 }
 fn version_str_nanos(len: u64, mt: u128, di: Option<(u64, u64)>) -> String {
-  let (mut buf, mut pos) = ([0u8; 96], 0usize);
-  let mut push_hex = |mut x: u128, sep: bool| {
-    let start = pos;
-    loop {
-      (buf[pos], pos, x) = (cordis_integrity::HEX_LOWER[(x & 0xf) as usize], pos + 1, x >> 4);
-      if x == 0 {
-        break;
-      }
-    }
-    buf[start..pos].reverse();
-    sep.then(|| (buf[pos] = b':', pos += 1));
-  };
-  di.map(|(d, i)| (push_hex(d as u128, true), push_hex(i as u128, true)));
-  push_hex(len as u128, true);
-  push_hex(mt, false);
-  std::str::from_utf8(&buf[..pos]).map_or_else(|_| format!("{len:x}:{mt:x}"), str::to_owned)
+  match di {
+    Some((d, i)) => format!("{d:x}:{i:x}:{len:x}:{mt:x}"),
+    None => format!("{len:x}:{mt:x}"),
+  }
 }
 #[cfg(not(unix))]
 pub(super) fn version_str(len: u64, modified: Option<SystemTime>, di: Option<(u64, u64)>) -> String {

@@ -33,8 +33,8 @@ use std::{
   ops::Deref,
   path::{Component, Path, PathBuf},
   sync::{
-    Arc, RwLock, Weak,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, RwLock,
+    atomic::{AtomicBool, Ordering},
   },
 };
 use url::Url;
@@ -242,77 +242,26 @@ pub fn write_file_atomic_nofollow(path: &Path, bytes: &[u8], mode: u32, label: &
 }
 
 const ROOT_CACHE_MAX: usize = 256;
-const L1_SLOTS: usize = 16;
-
-static NEXT_ROOT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
-
-#[inline]
-fn hash_path(p: &Path) -> u64 {
-  let mut h = 0xcbf29ce484222325u64;
-  for &b in p.as_os_str().as_encoded_bytes() {
-    h ^= u64::from(b);
-    h = h.wrapping_mul(0x100000001b3);
-  }
-  h
-}
-
-struct L1RootCache {
-  slots: [(u64, u64, Weak<ConfinedDir>); L1_SLOTS],
-  next: usize,
-}
-impl L1RootCache {
-  const fn new() -> Self {
-    Self { slots: [const { (0, 0, Weak::new()) }; L1_SLOTS], next: 0 }
-  }
-  fn get(&self, cache_id: u64, root: &Path) -> Option<Arc<ConfinedDir>> {
-    let h = hash_path(root);
-    self.slots.iter().find_map(|(id, sh, weak)| (*id == cache_id && *sh == h).then(|| weak.upgrade().filter(|d| d.root.as_path() == root)).flatten())
-  }
-  fn put(&mut self, cache_id: u64, dir: &Arc<ConfinedDir>) {
-    let h = hash_path(&dir.root);
-    if let Some((_, _, weak)) = self.slots.iter_mut().find(|(id, sh, weak)| *id == cache_id && *sh == h && weak.upgrade().is_some_and(|d| d.root == dir.root)) {
-      *weak = Arc::downgrade(dir);
-      return;
-    }
-    let idx = self.next % L1_SLOTS;
-    self.slots[idx] = (cache_id, h, Arc::downgrade(dir));
-    self.next = (idx + 1) % L1_SLOTS;
-  }
-}
-
-thread_local! {
-  static L1_ROOTS: RefCell<L1RootCache> = const { RefCell::new(L1RootCache::new()) };
-}
 
 type RootCacheInner = (FastHashMap<Arc<Path>, Arc<ConfinedDir>>, VecDeque<Arc<Path>>);
 
 pub(super) struct RootCache {
-  id: u64,
   inner: RwLock<RootCacheInner>,
 }
 impl RootCache {
   pub(super) fn new() -> Self {
-    Self {
-      id: NEXT_ROOT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
-      inner: RwLock::new((FastHashMap::with_capacity_and_hasher(ROOT_CACHE_MAX, Default::default()), VecDeque::with_capacity(ROOT_CACHE_MAX))),
-    }
+    Self { inner: RwLock::new((FastHashMap::with_capacity_and_hasher(ROOT_CACHE_MAX, Default::default()), VecDeque::with_capacity(ROOT_CACHE_MAX))) }
   }
   pub(super) fn len(&self) -> usize {
     read(&self.inner).0.len()
   }
   pub(super) fn get(&self, root: &Path) -> Option<Arc<ConfinedDir>> {
-    if let Ok(Some(dir)) = L1_ROOTS.try_with(|c| c.borrow().get(self.id, root)) {
-      dir.touch();
-      return Some(dir);
-    }
     let dir = Arc::clone(read(&self.inner).0.get(root)?);
     dir.touch();
-    let _ = L1_ROOTS.try_with(|c| c.borrow_mut().put(self.id, &dir));
     Some(dir)
   }
   pub(super) fn insert(&self, root: PathBuf, dir: Arc<ConfinedDir>) {
     dir.referenced.store(false, Ordering::Relaxed);
-    let _ = L1_ROOTS.try_with(|c| c.borrow_mut().put(self.id, &dir));
     let (ref mut map, ref mut order) = *write(&self.inner);
     if let Some(slot) = map.get_mut(root.as_path()) {
       return *slot = dir;
