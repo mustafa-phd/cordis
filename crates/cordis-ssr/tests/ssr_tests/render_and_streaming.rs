@@ -5936,3 +5936,236 @@ fn render_options_enum_deserialize_aliases_and_has_bootstrap() {
   assert!(RenderOptions::new().with_bootstrap_scripts(["/app.js"]).has_bootstrap());
   assert!(RenderOptions::new().with_bootstrap_modules(["/app.mjs"]).has_bootstrap());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn concurrent_boundaries_poll_linearly_across_ooo_in_order_and_blocking() {
+  use std::future::Future;
+  use std::pin::Pin;
+  use std::sync::atomic::AtomicBool;
+  use std::task::{Context, Poll, Waker};
+
+  struct CountingGate {
+    ready: AtomicBool,
+    waker: Mutex<Option<Waker>>,
+    polls: Arc<AtomicUsize>,
+  }
+  impl CountingGate {
+    fn new(polls: Arc<AtomicUsize>) -> Arc<Self> {
+      Arc::new(Self { ready: AtomicBool::new(false), waker: Mutex::new(None), polls })
+    }
+    fn open(&self) {
+      self.ready.store(true, Ordering::Release);
+      if let Some(w) = self.waker.lock().expect("waker lock").take() {
+        w.wake();
+      }
+    }
+  }
+  struct GateFuture(Arc<CountingGate>, usize);
+  impl Future for GateFuture {
+    type Output = Html;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+      self.0.polls.fetch_add(1, Ordering::Relaxed);
+      if self.0.ready.load(Ordering::Acquire) {
+        return Poll::Ready(h("div").text(format!("boundary-{}", self.1)));
+      }
+      *self.0.waker.lock().expect("waker lock") = Some(cx.waker().clone());
+      if self.0.ready.load(Ordering::Acquire) { Poll::Ready(h("div").text(format!("boundary-{}", self.1))) } else { Poll::Pending }
+    }
+  }
+
+  for mode in ["ooo", "in_order", "blocking"] {
+    for m in [1usize, 16, 64, 65] {
+      let polls = Arc::new(AtomicUsize::new(0));
+      let gates: Vec<Arc<CountingGate>> = (0..m).map(|_| CountingGate::new(Arc::clone(&polls))).collect();
+      let ctrl = AbortController::new();
+      let mut ropts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_abort_signal(ctrl.signal());
+      if mode == "in_order" {
+        ropts = ropts.with_streaming_mode(StreamingMode::InOrder);
+      } else {
+        ropts = ropts.with_streaming_mode(StreamingMode::OutOfOrder);
+      }
+
+      let nodes: Vec<Html> = gates
+        .iter()
+        .enumerate()
+        .map(|(i, g)| {
+          let fut = GateFuture(Arc::clone(g), i);
+          if mode == "blocking" { blocking(fut) } else { suspense(h("span").text("loading"), fut) }
+        })
+        .collect();
+      let page = body_doc(nodes);
+
+      let driver = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        for g in gates.into_iter().rev() {
+          g.open();
+          tokio::task::yield_now().await;
+        }
+      });
+
+      let html = if mode == "blocking" {
+        let prep = prepare_stream_with_options(page, ropts).await.expect("prepare blocking stream");
+        drain_to_string(prep.into_stream()).await
+      } else {
+        drain_to_string(render_stream_with_options(page, ropts)).await
+      };
+      driver.await.expect("driver task");
+
+      let total_polls = polls.load(Ordering::Relaxed);
+      assert_eq!(total_polls, 2 * m, "expected O(M) = 2*{m} polls for mode={mode}, M={m}, got {total_polls}");
+      for i in 0..m {
+        assert!(html.contains(&format!("boundary-{i}")), "missing boundary-{i} in mode={mode}, M={m}");
+      }
+    }
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn immediate_abort_cancels_and_drops_in_flight_boundaries_in_all_modes() {
+  struct DropGuard(Arc<AtomicUsize>);
+  impl Drop for DropGuard {
+    fn drop(&mut self) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  for mode in ["ooo", "in_order", "blocking"] {
+    for m in [1usize, 16] {
+      let dropped = Arc::new(AtomicUsize::new(0));
+      let ctrl = AbortController::new();
+      let mut ropts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_abort_signal(ctrl.signal());
+      if mode == "in_order" {
+        ropts = ropts.with_streaming_mode(StreamingMode::InOrder);
+      } else {
+        ropts = ropts.with_streaming_mode(StreamingMode::OutOfOrder);
+      }
+
+      let nodes: Vec<Html> = (0..m)
+        .map(|_| {
+          let guard = DropGuard(Arc::clone(&dropped));
+          let fut = async move {
+            let _keep = guard;
+            std::future::pending::<Html>().await
+          };
+          if mode == "blocking" { blocking(fut) } else { suspense(h("span").text("pending"), fut) }
+        })
+        .collect();
+      let page = body_doc(nodes);
+
+      let abort_ctrl = ctrl.clone();
+      let aborter = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        abort_ctrl.abort();
+      });
+
+      if mode == "blocking" {
+        let err = prepare_stream_with_options(page, ropts).await.err().expect("blocking abort error");
+        assert!(matches!(err, SsrError::Aborted), "expected Aborted for blocking M={m}, got {err:?}");
+      } else {
+        let mut stream = render_stream_with_options(page, ropts);
+        let shell = next_ok(&mut stream).await;
+        if mode == "ooo" {
+          assert!(shell.contains("pending"));
+        } else {
+          assert!(shell.contains("<body>"));
+        }
+        let err = next_err(&mut stream).await;
+        assert!(matches!(err, SsrError::Aborted), "expected Aborted for {mode} M={m}, got {err:?}");
+        assert!(stream.next().await.is_none(), "stream must terminate after abort");
+      }
+      aborter.await.expect("aborter task");
+      assert_eq!(dropped.load(Ordering::SeqCst), m, "all {m} in-flight futures must be dropped on abort in {mode}");
+    }
+  }
+
+  // Standalone RenderOptions::await_boundary and RenderHead::collect_async_with_options still honor AbortSignal
+  let ctrl = AbortController::new();
+  let ropts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_abort_signal(ctrl.signal());
+  let abort_ctrl = ctrl.clone();
+  let aborter = tokio::spawn(async move {
+    tokio::task::yield_now().await;
+    abort_ctrl.abort();
+  });
+  let err = ropts.await_boundary(std::future::pending::<Result<Html, SsrError>>()).await.err().expect("await_boundary abort");
+  assert!(matches!(err, SsrError::Aborted));
+  aborter.await.expect("aborter");
+
+  let ctrl2 = AbortController::new();
+  let ropts2 = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_abort_signal(ctrl2.signal());
+  let mut head = RenderHead::new();
+  head.register_async_fn(|_| async { std::future::pending::<Vec<Html>>().await });
+  let abort_ctrl2 = ctrl2.clone();
+  let aborter2 = tokio::spawn(async move {
+    tokio::task::yield_now().await;
+    abort_ctrl2.abort();
+  });
+  let err2 = head.collect_async_with_options(&PageInfo::new("/", "t"), &ropts2).await.err().expect("head abort");
+  assert!(matches!(err2, SsrError::Aborted));
+  aborter2.await.expect("aborter2");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn abort_registration_waker_migration_and_cached_waker_wakes_promptly() {
+  use std::future::Future;
+  use std::pin::pin;
+  use std::task::{Context, Poll, Wake, Waker};
+
+  struct CountWake(AtomicUsize);
+  impl Wake for CountWake {
+    fn wake(self: Arc<Self>) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  // 1. AbortSignal::cancelled() migrated from Waker A to Waker B, then re-polled with Waker B (cached fast path)
+  let ctrl = AbortController::new();
+  let sig = ctrl.signal();
+  let mut fut = pin!(sig.cancelled());
+
+  let wake_a = Arc::new(CountWake(AtomicUsize::new(0)));
+  let waker_a = Waker::from(Arc::clone(&wake_a));
+  let mut cx_a = Context::from_waker(&waker_a);
+  assert!(matches!(fut.as_mut().poll(&mut cx_a), Poll::Pending));
+  // Re-poll with same Waker A (cached fast path)
+  assert!(matches!(fut.as_mut().poll(&mut cx_a), Poll::Pending));
+
+  let wake_b = Arc::new(CountWake(AtomicUsize::new(0)));
+  let waker_b = Waker::from(Arc::clone(&wake_b));
+  let mut cx_b = Context::from_waker(&waker_b);
+  // Migrate to Waker B, then re-poll with Waker B (cached fast path)
+  assert!(matches!(fut.as_mut().poll(&mut cx_b), Poll::Pending));
+  assert!(matches!(fut.as_mut().poll(&mut cx_b), Poll::Pending));
+
+  ctrl.abort();
+  assert_eq!(wake_a.0.load(Ordering::SeqCst), 0, "old waker A must not be woken after migration");
+  assert_eq!(wake_b.0.load(Ordering::SeqCst), 1, "new waker B must be woken on abort");
+  assert!(matches!(fut.as_mut().poll(&mut cx_b), Poll::Ready(())));
+
+  // 2. Streaming HtmlStream migrated across Wakers before abort
+  let ctrl2 = AbortController::new();
+  let ropts2 = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_abort_signal(ctrl2.signal());
+  let mut stream = render_stream_with_options(body_doc([suspense(h("span").text("wait"), std::future::pending::<Html>())]), ropts2);
+  let _shell = next_ok(&mut stream).await;
+
+  let wake_s1 = Arc::new(CountWake(AtomicUsize::new(0)));
+  let waker_s1 = Waker::from(Arc::clone(&wake_s1));
+  let mut cx_s1 = Context::from_waker(&waker_s1);
+  assert!(matches!(stream.as_mut().poll_next(&mut cx_s1), Poll::Pending));
+
+  let wake_s2 = Arc::new(CountWake(AtomicUsize::new(0)));
+  let waker_s2 = Waker::from(Arc::clone(&wake_s2));
+  let mut cx_s2 = Context::from_waker(&waker_s2);
+  assert!(matches!(stream.as_mut().poll_next(&mut cx_s2), Poll::Pending));
+  assert!(matches!(stream.as_mut().poll_next(&mut cx_s2), Poll::Pending));
+
+  ctrl2.abort();
+  assert_eq!(wake_s1.0.load(Ordering::SeqCst), 0, "old stream waker must not be woken");
+  assert_eq!(wake_s2.0.load(Ordering::SeqCst), 1, "migrated stream waker must be woken on abort");
+  assert!(matches!(stream.as_mut().poll_next(&mut cx_s2), Poll::Ready(Some(Err(SsrError::Aborted)))));
+}

@@ -30,7 +30,6 @@ const SWAP_RUNTIME_BODY: &str = include_str!("swap_runtime.js");
 const ISLAND_RUNTIME_BODY: &str = include_str!("island_runtime.js");
 const REC_WALK_DEPTH: usize = 64;
 const MAX_BLOCKING_DEPTH: usize = 128;
-const IN_FLIGHT_SMALL_CAP: usize = 64;
 #[cfg(not(target_arch = "wasm32"))]
 type Deadline = Option<tokio::time::Instant>;
 #[cfg(target_arch = "wasm32")]
@@ -212,42 +211,39 @@ impl Future for PendingBoundary {
     Pin::new(&mut self.1).poll(cx).map(|res| (self.0, res))
   }
 }
+#[derive(Default)]
 enum InFlight {
-  Small(Vec<PendingBoundary>, usize),
-  Large(FuturesUnordered<PendingBoundary>),
-}
-impl Default for InFlight {
-  fn default() -> Self {
-    Self::Small(Vec::new(), 0)
-  }
+  #[default]
+  Empty,
+  Single(PendingBoundary),
+  Many(FuturesUnordered<PendingBoundary>),
 }
 impl InFlight {
   fn push(&mut self, item: PendingBoundary) {
     match self {
-      Self::Small(items, _) if items.len() < IN_FLIGHT_SMALL_CAP => items.push(item),
-      Self::Small(items, _) => *self = Self::Large(items.drain(..).chain(std::iter::once(item)).collect()),
-      Self::Large(f) => f.push(item),
+      Self::Empty => *self = Self::Single(item),
+      Self::Many(f) => f.push(item),
+      Self::Single(_) => {
+        if let Self::Single(first) = std::mem::replace(self, Self::Empty) {
+          let f = FuturesUnordered::new();
+          f.push(first);
+          f.push(item);
+          *self = Self::Many(f);
+        }
+      }
     }
   }
   fn poll_next_item(&mut self, cx: &mut Context<'_>) -> Poll<Option<(u64, Result<Html, SsrError>)>> {
     match self {
-      Self::Small(items, cursor) => {
-        let len = items.len();
-        if len == 0 {
-          return Poll::Ready(None);
+      Self::Empty => Poll::Ready(None),
+      Self::Single(item) => match Pin::new(item).poll(cx) {
+        Poll::Ready(res) => {
+          *self = Self::Empty;
+          Poll::Ready(Some(res))
         }
-        let start = *cursor % len;
-        for step in 0..len {
-          let idx = (start + step) % len;
-          if let Poll::Ready(res) = Pin::new(&mut items[idx]).poll(cx) {
-            items.remove(idx);
-            *cursor = if len == 1 { 0 } else { idx % (len - 1) };
-            return Poll::Ready(Some(res));
-          }
-        }
-        Poll::Pending
-      }
-      Self::Large(f) => Pin::new(f).poll_next(cx),
+        Poll::Pending => Poll::Pending,
+      },
+      Self::Many(f) => Pin::new(f).poll_next(cx),
     }
   }
 }
@@ -939,7 +935,7 @@ impl StreamCore {
       if let Some(efb) = err_fb {
         slot_set(&mut self.err_fbs, idx, efb);
       }
-      self.inf.push(PendingBoundary(id, TimeoutFuture::new_checked(content, to.0, rem, "boundary", id, to.2, self.opts.abort_signal.clone())));
+      self.inf.push(PendingBoundary(id, TimeoutFuture::new_checked(content, to.0, rem, "boundary", id, to.2, None)));
     }
   }
   fn filter_head_slot(&mut self, id: u64, mut body: Html) -> (Html, bool) {
@@ -1588,13 +1584,25 @@ async fn resolve_blocking_wave(pending: Vec<PendItem>, opts: &RenderOptions, to:
   check_aborted(opts.abort_signal.as_ref())?;
   let (wave_len, rem) = (pending.len(), remaining(to));
   let mut err_fbs = Vec::with_capacity(wave_len);
-  let mut inf = if wave_len <= IN_FLIGHT_SMALL_CAP { InFlight::Small(Vec::with_capacity(wave_len), 0) } else { InFlight::Large(FuturesUnordered::new()) };
+  let mut abort_reg = opts.abort_signal.clone().map(AbortRegistration::from);
+  let mut inf = InFlight::Empty;
   for (idx, (id, efb, fut)) in pending.into_iter().enumerate() {
     err_fbs.push(efb);
-    inf.push(PendingBoundary(idx as u64, TimeoutFuture::new_checked(fut, to.0, rem, "blocking", id, to.2, opts.abort_signal.clone())));
+    inf.push(PendingBoundary(idx as u64, TimeoutFuture::new_checked(fut, to.0, rem, "blocking", id, to.2, None)));
   }
   let mut resolved: Vec<Html> = (0..wave_len).map(|_| Html::Empty).collect();
-  while let Some((slot, res)) = std::future::poll_fn(|cx| inf.poll_next_item(cx)).await {
+  while let Some((slot, res)) = std::future::poll_fn(|cx| {
+    if abort_reg.as_mut().is_some_and(|r| r.poll_aborted(None)) {
+      return Poll::Ready(Err(SsrError::Aborted));
+    }
+    match inf.poll_next_item(cx) {
+      Poll::Pending if abort_reg.as_mut().is_some_and(|r| r.poll_aborted(Some(cx))) => Poll::Ready(Err(SsrError::Aborted)),
+      Poll::Pending => Poll::Pending,
+      Poll::Ready(item) => Poll::Ready(Ok(item)),
+    }
+  })
+  .await?
+  {
     let idx = slot as usize;
     let fb = err_fbs.get_mut(idx).and_then(Option::take);
     resolved[idx] = match res {
