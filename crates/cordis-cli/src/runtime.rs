@@ -1012,7 +1012,7 @@ async fn arm_env_watchers(fs: &Fs, by_dir: HashMap<PathBuf, HashSet<String>>) ->
   for (dir, names) in by_dir {
     let Ok(url) = Url::from_directory_path(&dir) else { continue };
     let filter = WatchFilter::Predicate(Arc::new(move |rel, is_dir| matches_env_watch_path(&names, rel, is_dir)));
-    if let Ok(w) = fs.watch_async_with(url, WatchOptions { debounce_ms: Some(15), filter: Some(filter) }).await {
+    if let Ok(w) = fs.watch_async_with(url, WatchOptions { debounce_ms: Some(15), filter: Some(filter), recursive: true }).await {
       let tx_c = tx.clone();
       handles.push((w.clone(), w.on_change(move |_| _ = tx_c.try_send(()))));
     }

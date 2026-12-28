@@ -69,6 +69,7 @@ pub struct WasmSpawnerState {
 #[derive(Clone, Copy)]
 enum F {
   Str,
+  #[cfg(feature = "template")]
   Str1,
   Bool,
   AnyObj,
@@ -199,6 +200,7 @@ impl F {
     let sa = || SchemaType::array(s()).build();
     match self {
       Self::Str => s(),
+      #[cfg(feature = "template")]
       Self::Str1 => SchemaType::String { min_len: Some(1), max_len: None, one_of: None, format: None },
       Self::Bool => SchemaType::Boolean,
       Self::AnyObj => SchemaType::object().lenient().build(),

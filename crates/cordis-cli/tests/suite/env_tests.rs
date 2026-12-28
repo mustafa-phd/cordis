@@ -1,39 +1,49 @@
-#![allow(unused_imports)]
+use crate::common::bmap;
 #[cfg(feature = "runtime")]
-use crate::common::{TestProject, assert_err_contains, cfg_val};
-use crate::common::{bmap, hmap, md, ps, rd, wr};
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+use crate::common::{TestProject, cfg_val, hmap, ps, wr};
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+use crate::common::{assert_err_contains, md, rd};
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 use cordis_cli::wasm_bridges::ServerRouteRegistry;
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 use cordis_cli::{
-  BuildError, DEFAULT_IGNORED_WATCH_DIRS, PluginToolchain, ResolvedPluginBuild, build_single_plugin_with_signing_and_env, is_allowed_preset_compiler, matches_source_watch_path_with_filters,
-  preset_build_steps, resolve_watched_env_paths, validate_polyglot_plugin_source, validate_rust_plugin_source,
+  BuildError, DEFAULT_IGNORED_WATCH_DIRS, KeygenOptions, NativeRuntime, PluginToolchain, ResolvedPluginBuild, SignWasmOptions, Supervisor, VerifyWasmOptions, WorkerConfig, WorkerLaunchSpec,
+  build_single_plugin_with_signing_and_env, check_yaml_content, is_allowed_preset_compiler, load_secret_key, load_secret_key_async, matches_source_watch_path_with_filters, normalize_config_keys,
+  parse_args, parse_env_config_value, parse_yaml, preset_build_steps, register_builtin_components_with_wasm_loader, resolve_watched_env_paths, run_check, run_doctor, run_keygen, run_sign_wasm,
+  run_verify_wasm, validate_polyglot_plugin_source, validate_rust_plugin_source,
 };
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 use cordis_cli::{
-  ComponentMap, ConfigValue, DEFAULT_ENV_SEPARATOR, FsFileReader, Include, IncludeConfig, KeygenOptions, NativeRuntime, PatchOptions, SignWasmOptions, Supervisor, VerifyWasmOptions, WorkerConfig,
-  WorkerLaunchSpec, apply_patches, bind_cli_overrides, bind_prefixed_env, check_yaml_content, coerce_env_scalar, extra_env_pairs, format_env_parse_warning, is_dangerous_env_key,
-  load_cli_env_for_config, load_cli_env_with_reader, load_secret_key, load_secret_key_async, normalize_config_keys, parse_args, parse_env_config_value, parse_yaml,
-  register_builtin_components_with_wasm_loader, resolve_cli_env_files, resolve_config_sync, run_check, run_doctor, run_keygen, run_sign_wasm, run_verify_wasm,
+  ComponentMap, ConfigValue, DEFAULT_ENV_SEPARATOR, FsFileReader, Include, IncludeConfig, PatchOptions, apply_patches, bind_cli_overrides, bind_prefixed_env, coerce_env_scalar, extra_env_pairs,
+  format_env_parse_warning, is_dangerous_env_key, load_cli_env_for_config, load_cli_env_with_reader, resolve_cli_env_files, resolve_config_sync,
 };
 use cordis_cli::{
   DEFAULT_ENV_PREFIX, DEFAULT_MAX_ENV_FILE_BYTES, EnvConfig, EnvError, EnvLoadOptions, EnvMap, EnvParseDiagnostic, EnvParseDiagnosticKind, EnvValueSource, ExpandHooks, FileReader, LoadedEnv,
   MAX_EXPANDED_VALUE_BYTES, MAX_EXPANSION_DEPTH, ParsedEnvEntry, expand_env, expand_template, is_sensitive_key, load_env_from_files, load_env_with_config, parse_dotenv, parse_dotenv_with_diagnostics,
   push_str_capped, try_resolve_env_files,
 };
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+use cordis_core::FiberOptions;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-use cordis_core::{Component, Context, EffectOutput, FiberOptions};
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+use cordis_core::{Component, Context, EffectOutput};
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 use cordis_fs::Fs;
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 use cordis_logger::LoggerService;
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 use cordis_package_wasm::{WasmResourceLimits, WasmResourceProfile};
-use std::collections::{BTreeMap, HashMap, HashSet};
-#[cfg(unix)]
+use std::collections::BTreeMap;
+#[cfg(feature = "runtime")]
+use std::collections::HashMap;
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+use std::collections::HashSet;
+#[cfg(all(unix, feature = "builder", not(target_arch = "wasm32")))]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+#[cfg(feature = "runtime")]
+use std::sync::Arc;
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 use std::time::{Duration, Instant};
 #[derive(Default)]
 struct MemReader(BTreeMap<String, String>);
@@ -1273,7 +1283,10 @@ fn e2e_cordis_dev_enforces_host_allowlist_on_initial_build_and_debounced_rebuild
   let (log_tx, log_rx) = std::sync::mpsc::channel::<()>();
   let log_name = env_log.file_name().unwrap().to_string_lossy().into_owned();
   let log_watcher = watch_fs
-    .watch_with(log_url, cordis_fs::WatchOptions { debounce_ms: Some(10), filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(&log_name)))) })
+    .watch_with(
+      log_url,
+      cordis_fs::WatchOptions { debounce_ms: Some(10), filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(&log_name)))), recursive: true },
+    )
     .unwrap();
   let log_unsub = log_watcher.on_change(move |_| {
     let _ = log_tx.send(());

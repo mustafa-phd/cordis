@@ -1,49 +1,68 @@
-#![allow(dead_code)]
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) use crate::common_temp_dir::TempDir;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+#[cfg(feature = "runtime")]
+use std::collections::{HashMap, HashSet};
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 use std::ops::Deref;
-use std::path::{Path, PathBuf};
+#[cfg(feature = "runtime")]
+use std::path::Path;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+use std::path::PathBuf;
+#[cfg(feature = "runtime")]
 use std::sync::Arc;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) const VALID_COMPONENT_WASM: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 pub(crate) const VALID_COMPONENT_WASM_A: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00];
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 pub(crate) const VALID_COMPONENT_WASM_B: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00, 0x00, 0x02, 0x00];
+#[cfg(feature = "runtime")]
 pub(crate) fn ps(p: impl AsRef<Path>) -> String {
   p.as_ref().to_string_lossy().into_owned()
 }
+#[cfg(feature = "runtime")]
 pub(crate) fn wr(p: impl AsRef<Path>, s: impl AsRef<[u8]>) {
   std::fs::write(p, s).unwrap();
 }
+#[cfg(feature = "runtime")]
 pub(crate) fn rd(p: impl AsRef<Path>) -> String {
   std::fs::read_to_string(p).unwrap()
 }
+#[cfg(feature = "runtime")]
 pub(crate) fn md(p: impl AsRef<Path>) {
   std::fs::create_dir_all(p).unwrap();
 }
 pub(crate) fn bmap(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
   pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
 }
+#[cfg(feature = "runtime")]
 pub(crate) fn hmap(pairs: &[(&str, &str)]) -> HashMap<String, String> {
   pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
 }
+#[cfg(feature = "runtime")]
 pub(crate) fn sset(xs: &[&str]) -> Arc<HashSet<String>> {
   Arc::new(xs.iter().map(|s| (*s).to_owned()).collect())
 }
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) fn host_path_env() -> BTreeMap<String, String> {
   BTreeMap::from([("PATH".into(), std::env::var("PATH").unwrap_or_default())])
 }
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[track_caller]
 pub(crate) fn has_all(hay: &str, needles: &[&str]) {
   for &n in needles {
     assert!(hay.contains(n), "missing `{n}` in:\n{hay}");
   }
 }
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[track_caller]
 pub(crate) fn has_none(hay: &str, needles: &[&str]) {
   for &n in needles {
     assert!(!hay.contains(n), "unexpected `{n}` in:\n{hay}");
   }
 }
+#[cfg(feature = "runtime")]
 #[track_caller]
 pub(crate) fn assert_err_contains<T, E: std::fmt::Display>(res: Result<T, E>, needle: &str) {
   let err = match res {
@@ -67,14 +86,6 @@ pub(crate) fn no_env_opts() -> cordis_cli::EnvLoadOptions {
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) fn keygen(sk: &Path, pk: &Path, force: bool) -> Result<cordis_cli::KeygenOutput, String> {
   cordis_cli::run_keygen(&cordis_cli::KeygenOptions { out_secret: ps(sk), out_public: ps(pk), role: Default::default(), out_trust_store: None, force })
-}
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub(crate) fn doctor_opts(cfg_path: impl AsRef<Path>) -> cordis_cli::DoctorOptions {
-  cordis_cli::DoctorOptions { path: ps(cfg_path), env: no_env_opts(), ..Default::default() }
-}
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub(crate) fn build_opts(cfg_path: impl AsRef<Path>) -> cordis_cli::BuildOptions {
-  cordis_cli::BuildOptions { path: ps(cfg_path), env: no_env_opts(), ..Default::default() }
 }
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 pub(crate) fn dev_opts(config: cordis_cli::WorkerConfig, plugins: Vec<String>) -> cordis_cli::DevOptions {
@@ -105,16 +116,12 @@ pub(crate) fn allow_unsigned_wasm_loader() -> cordis_package_wasm::WasmPluginLoa
 pub(crate) fn pcaller(id: u64, limits: &cordis_package_wasm::WasmResourceLimits) -> cordis_package_wasm::WasmRpcCallerContext {
   cordis_package_wasm::WasmRpcCallerContext::for_plugin(id, Arc::new(HashSet::new()), limits)
 }
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub(crate) fn caller_caps(id: u64, caps: &[&str], limits: &cordis_package_wasm::WasmResourceLimits) -> cordis_package_wasm::WasmRpcCallerContext {
-  cordis_package_wasm::WasmRpcCallerContext::for_plugin(id, sset(caps), limits)
-}
 #[cfg(all(feature = "ssr", not(target_arch = "wasm32")))]
 pub(crate) fn ssr_rpc_pair() -> (cordis_cli::wasm_bridges::SsrBridge, cordis_package_wasm::WasmRpcService) {
   let bridge = cordis_cli::wasm_bridges::SsrBridge::new();
   (bridge.clone(), cordis_cli::wasm_bridges::ssr_rpc_service(bridge))
 }
-#[cfg(all(feature = "ssr", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "template", not(target_arch = "wasm32")))]
 pub(crate) fn provide_ssr_bridge(ctx: &cordis_core::Context) -> (cordis_cli::wasm_bridges::SsrBridge, cordis_core::Disposable) {
   let (bridge, rpc) = ssr_rpc_pair();
   let disp = ctx.provide_named(cordis_package_sdk::SERVICE_SSR, Arc::new(rpc)).expect("provide SERVICE_SSR");
@@ -131,20 +138,16 @@ pub(crate) fn free_loopback_port() -> u16 {
 }
 #[cfg(feature = "runtime")]
 pub(crate) use crate::common_cfg_val::cfg_val;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(any(feature = "builder", feature = "hmr"), not(target_arch = "wasm32")))]
 pub(crate) async fn tmo<F: std::future::Future>(secs: u64, msg: &str, f: F) -> F::Output {
   tokio::time::timeout(std::time::Duration::from_secs(secs), f).await.expect(msg)
 }
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn tmo_ms<F: std::future::Future>(ms: u64, msg: &str, f: F) -> F::Output {
-  tokio::time::timeout(std::time::Duration::from_millis(ms), f).await.expect(msg)
-}
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) struct TestProject {
   dir: TempDir,
   cfg_path: PathBuf,
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 impl TestProject {
   pub(crate) fn new(prefix: &str) -> Self {
     let dir = TempDir::new(prefix);
@@ -172,15 +175,6 @@ impl TestProject {
   }
   pub(crate) fn with_wasm(self, rel: &str, bytes: &[u8]) -> Self {
     self.dir.write_file(rel, bytes);
-    self
-  }
-  #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-  pub(crate) fn with_signed_wasm(self, rel: &str, kp: &cordis_integrity::MlDsa65Keypair, bytes: &[u8], plugin_name: Option<&str>) -> Self {
-    let wasm_path = self.dir.path().join(rel);
-    if let Some(parent) = wasm_path.parent() {
-      md(parent);
-    }
-    wasm_helpers::write_signed_wasm(kp, &wasm_path, bytes, plugin_name);
     self
   }
   pub(crate) fn write_file(&self, rel: &str, content: impl AsRef<[u8]>) -> PathBuf {
@@ -220,17 +214,9 @@ impl TestProject {
   pub(crate) fn worker_config_no_env(&self) -> cordis_cli::WorkerConfig {
     cordis_cli::WorkerConfig { watch: false, env: no_env_opts(), ..self.worker_config() }
   }
-  #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+  #[cfg(all(feature = "runtime", feature = "json", not(target_arch = "wasm32")))]
   pub(crate) fn config_opts(&self) -> cordis_cli::ConfigOptions {
     base_config_opts(&self.cfg_path)
-  }
-  #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-  pub(crate) fn doctor_opts(&self) -> cordis_cli::DoctorOptions {
-    doctor_opts(&self.cfg_path)
-  }
-  #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-  pub(crate) fn build_opts(&self) -> cordis_cli::BuildOptions {
-    build_opts(&self.cfg_path)
   }
   #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
   pub(crate) fn dev_opts(&self, cfg: cordis_cli::WorkerConfig, plugins: Vec<String>) -> cordis_cli::DevOptions {
@@ -249,20 +235,20 @@ impl TestProject {
     self.start_inc_cfg(cordis_cli::IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, comps).await
   }
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 impl Deref for TestProject {
   type Target = Path;
   fn deref(&self) -> &Self::Target {
     self.dir.path()
   }
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 impl AsRef<Path> for TestProject {
   fn as_ref(&self) -> &Path {
     self.dir.path()
   }
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 impl AsRef<std::ffi::OsStr> for TestProject {
   fn as_ref(&self) -> &std::ffi::OsStr {
     self.dir.path().as_os_str()
@@ -319,7 +305,7 @@ macro_rules! mt_test {
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) use mt_test;
-#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "server", any(feature = "http", feature = "hmr"), not(target_arch = "wasm32")))]
 pub(crate) async fn start_loopback_server(ctx: &cordis_core::Context) -> cordis_server::Server {
   cordis_server::Server::start(ctx, cordis_server::ServerConfig { host: "127.0.0.1".into(), port: 0, ..Default::default() }).await.expect("start loopback server")
 }
@@ -332,7 +318,7 @@ pub(crate) async fn send_raw_http_request(port: u16, raw_req: &str) -> String {
   stream.read_to_end(&mut resp).await.expect("read raw HTTP response");
   String::from_utf8_lossy(&resp).into_owned()
 }
-#[cfg(all(any(feature = "server", feature = "hmr"), not(target_arch = "wasm32")))]
+#[cfg(all(any(feature = "server", all(feature = "hmr", feature = "template")), not(target_arch = "wasm32")))]
 pub(crate) async fn send_raw_http_get(port: u16, path: &str) -> String {
   send_raw_http_request(port, &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")).await
 }
@@ -581,6 +567,7 @@ pub(crate) mod wasm_helpers {
       _ => panic!("expected in-memory Bytes body"),
     }
   }
+  #[cfg(feature = "hmr")]
   pub(crate) fn write_signed_wasm(kp: &cordis_integrity::MlDsa65Keypair, wasm_path: &std::path::Path, wasm_bytes: &[u8], plugin_name: Option<&str>) -> std::path::PathBuf {
     let sig_path = cordis_package_wasm::wasm_signature_sidecar_path(wasm_path);
     let env = cordis_package_wasm::sign_wasm_artifact(kp.secret_key(), wasm_bytes, plugin_name.map(str::to_owned), None).expect("sign wasm artifact");
@@ -591,9 +578,11 @@ pub(crate) mod wasm_helpers {
   pub(crate) fn sign_manifest_in_place(kp: &cordis_integrity::MlDsa65Keypair, manifest: &mut cordis_package_wasm::WasmPluginManifest, wasm_bytes: &[u8]) {
     manifest.signature = Some(cordis_package_wasm::sign_wasm_artifact(kp.secret_key(), wasm_bytes, Some(manifest.name.clone()), Some(&*manifest)).expect("sign manifest"));
   }
+  #[cfg(feature = "ssr")]
   pub(crate) fn allow_unsigned_loader_with_limits(limits: cordis_package_wasm::WasmResourceLimits) -> cordis_package_wasm::WasmPluginLoader {
     cordis_package_wasm::WasmPluginLoader::new(limits).expect("create WasmPluginLoader").with_trust_policy(cordis_package_wasm::WasmTrustPolicy::AllowUnsigned)
   }
+  #[cfg(feature = "hmr")]
   pub(crate) fn strict_wasm_loader(keys: &[&cordis_integrity::MlDsa65PublicKey]) -> cordis_package_wasm::WasmPluginLoader {
     let store = keys.iter().fold(cordis_integrity::TrustStore::new(), |s, &k| s.with_key(k.clone()));
     cordis_package_wasm::WasmPluginLoader::with_defaults().expect("loader").with_trust_store(store).with_trust_policy(cordis_package_wasm::WasmTrustPolicy::Strict)
@@ -617,14 +606,12 @@ pub(crate) mod wasm_helpers {
     pub(crate) version: String,
     pub(crate) build: u32,
   }
+  #[cfg(feature = "ssr")]
   pub(crate) async fn compile_bytes_component_with(loader: &cordis_package_wasm::WasmPluginLoader, name: &str, bytes: Vec<u8>, opts: cordis_package_wasm::ComponentOptions) -> cordis_core::Component {
     let compiled = loader.compile(cordis_package_wasm::WasmSource::Bytes { name: name.into(), bytes }, Default::default()).await.expect("compile wasm").expect("compiled wasm");
     loader.into_component(compiled, opts).expect("into_component")
   }
-  pub(crate) async fn compile_bytes_component(loader: &cordis_package_wasm::WasmPluginLoader, name: &str, bytes: Vec<u8>, inject: &[&str]) -> cordis_core::Component {
-    let inject = if inject.is_empty() { cordis_core::Inject::default() } else { cordis_core::Inject::from_names(inject.iter().copied()) };
-    compile_bytes_component_with(loader, name, bytes, cordis_package_wasm::ComponentOptions { inject, ..Default::default() }).await
-  }
+  #[cfg(feature = "ssr")]
   pub(crate) async fn mount_wasm_bytes_with(
     ctx: &cordis_core::Context, loader: &cordis_package_wasm::WasmPluginLoader, name: &str, bytes: Vec<u8>, opts: cordis_package_wasm::ComponentOptions,
   ) -> cordis_core::Fiber {
@@ -633,6 +620,7 @@ pub(crate) mod wasm_helpers {
     assert_eq!(fiber.settle().await, cordis_core::FiberSnapshot::Active);
     fiber
   }
+  #[cfg(feature = "ssr")]
   pub(crate) async fn mount_wasm_bytes(ctx: &cordis_core::Context, loader: &cordis_package_wasm::WasmPluginLoader, name: &str, bytes: Vec<u8>, inject: &[&str]) -> cordis_core::Fiber {
     let inject = if inject.is_empty() { cordis_core::Inject::default() } else { cordis_core::Inject::from_names(inject.iter().copied()) };
     mount_wasm_bytes_with(ctx, loader, name, bytes, cordis_package_wasm::ComponentOptions { inject, ..Default::default() }).await
@@ -651,5 +639,4 @@ pub(crate) mod wasm_helpers {
   }
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-#[allow(unused_imports)]
 pub(crate) use wasm_helpers::*;

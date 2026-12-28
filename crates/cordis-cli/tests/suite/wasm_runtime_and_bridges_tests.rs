@@ -1,22 +1,29 @@
-#![allow(unused_imports)]
 #[cfg(feature = "template")]
 use crate::common::wasm_helpers::build_render_template_wasm;
 #[cfg(feature = "server")]
 use crate::common::wasm_helpers::build_wasi_http_responder_wasm;
 use crate::common::wasm_helpers::{HostImports, build_guest_component_wasm, build_minimal_plugin_wasm as minimal_component_wasm, build_static_plugin_wasm, escape_wat_bytes as wat_bytes};
 use crate::common::{
-  TestProject, assert_err_contains, boot_runtime, boot_runtime_with_env, cfg_val, no_env_opts, pcaller, rpc_empty_ok, rpc_err, rpc_ok, rpc_unit, sign_manifest_in_place, sset, try_boot_runtime,
-  try_boot_runtime_with_env, try_boot_runtime_with_trust_keys,
+  TestProject, assert_err_contains, boot_runtime, boot_runtime_with_env, cfg_val, no_env_opts, pcaller, rpc_empty_ok, rpc_err, rpc_ok, rpc_unit, sign_manifest_in_place, sset,
+  try_boot_runtime_with_trust_keys,
 };
 #[cfg(feature = "http")]
 use crate::common::{spawn_static_http, spawn_test_http_server};
+#[cfg(all(feature = "hmr", feature = "template"))]
+use cordis_cli::HmrConfig;
+#[cfg(all(feature = "hmr", any(feature = "server", feature = "template")))]
+use cordis_cli::ReloadEvent;
+#[cfg(feature = "ssr")]
+use cordis_cli::wasm_bridges::SsrBridge;
+#[cfg(any(all(feature = "http", feature = "server"), all(feature = "ssr", feature = "server", feature = "timer")))]
+use cordis_cli::wasm_bridges::WasmHttpBridge;
+#[cfg(any(all(feature = "ssr", feature = "server", feature = "timer"), all(feature = "ssr", feature = "template")))]
+use cordis_cli::wasm_bridges::ssr_rpc_service;
 #[cfg(feature = "timer")]
 use cordis_cli::wasm_bridges::timer_rpc_service;
 use cordis_cli::wasm_bridges::{KvStore, VariablesStore, WasmFsScope, env_rpc_service_with_keys, fs_rpc_service, fs_rpc_service_with_max_dir_entries, kv_rpc_service};
 #[cfg(feature = "server")]
-use cordis_cli::wasm_bridges::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
-#[cfg(feature = "ssr")]
-use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
+use cordis_cli::wasm_bridges::{ServerRouteRegistry, server_rpc_service};
 #[cfg(feature = "http")]
 use cordis_cli::wasm_bridges::{WasmHttpPolicy, http_client_rpc_service_with_policy, http_client_rpc_service_with_upload_limit};
 use cordis_cli::{
@@ -24,19 +31,34 @@ use cordis_cli::{
   load_confined_sidecar_manifest, normalize_config_keys, parse_decl_wasi_http_routes, parse_decl_wasm_manifest, parse_fs_intercept, validate_decl_wasm_config,
 };
 #[cfg(feature = "hmr")]
-use cordis_cli::{HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME, HmrConfig, HmrHttpControl, ReloadEvent, WasmHmr};
+use cordis_cli::{HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, WasmHmr};
 #[cfg(feature = "template")]
 use cordis_cli::{parse_template_config_value, parse_template_intercept};
-use cordis_core::{Component, Context, EffectOutput, EventOptions, FiberOptions, FiberSnapshot, Inject};
+#[cfg(feature = "timer")]
+use cordis_core::EventOptions;
+#[cfg(feature = "http")]
+use cordis_core::FiberOptions;
+#[cfg(any(feature = "ssr", feature = "template"))]
+use cordis_core::Inject;
+#[cfg(any(feature = "http", feature = "template"))]
+use cordis_core::{Component, EffectOutput};
+use cordis_core::{Context, FiberSnapshot};
 use cordis_fs::{Fs, FsProvider, LocalFs, MemoryFs};
 #[cfg(feature = "http")]
 use cordis_http::{Http, HttpConfig, RequestConfig};
 use cordis_integrity::MlDsa65Keypair;
+#[cfg(any(all(feature = "http", feature = "server"), all(feature = "server", feature = "hmr"), all(feature = "ssr", feature = "server", feature = "timer")))]
+use cordis_package_sdk::SERVICE_SERVER;
+#[cfg(feature = "ssr")]
+use cordis_package_sdk::SERVICE_SSR;
+#[cfg(all(feature = "ssr", feature = "server", feature = "timer"))]
+use cordis_package_sdk::SERVICE_TIMER;
 use cordis_package_sdk::fs::{
   MkdirRequest as FsMkdirRequest, ReadDirRequest as FsReadDirRequest, ReadDirResponse as FsReadDirResponse, ReadFileRequest as FsReadFileRequest, ReadFileResponse as FsReadFileResponse,
   RenameRequest as FsRenameRequest, StatRequest as FsStatRequest, WriteFileRequest as FsWriteFileRequest,
 };
 use cordis_package_sdk::services::env::{EnvGetRequest, EnvGetResponse, EnvListResponse};
+#[cfg(feature = "http")]
 use cordis_package_sdk::services::http::{
   HttpRequest as HttpRpcRequest, HttpResponse as HttpRpcResponse, HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamOpenResponse,
   HttpStreamReadRequest, HttpStreamReadResponse, HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse,
@@ -44,40 +66,54 @@ use cordis_package_sdk::services::http::{
 use cordis_package_sdk::services::kv::{
   KvGetRequest, KvGetResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest, KvListKeysRequest, KvListKeysResponse, KvSetRequest, KvSetWithTtlRequest,
 };
-use cordis_package_sdk::services::server::{
-  HttpResponseEnvelope, HttpStreamChunkResponse, HttpStreamRouteCloseResponse, HttpStreamRouteResponse, RegisterRouteRequest, RegisterRouteResponse, UnregisterRouteRequest, UnregisterRouteResponse,
-};
+#[cfg(any(all(feature = "http", feature = "server"), all(feature = "server", feature = "hmr"), all(feature = "ssr", feature = "server", feature = "timer")))]
+use cordis_package_sdk::services::server::{HttpResponseEnvelope, HttpStreamChunkResponse, HttpStreamRouteCloseResponse, HttpStreamRouteResponse, UnregisterRouteResponse};
+#[cfg(feature = "server")]
+use cordis_package_sdk::services::server::{RegisterRouteRequest, RegisterRouteResponse, UnregisterRouteRequest};
 #[cfg(feature = "ssr")]
 use cordis_package_sdk::services::ssr::{
   FragmentBody as SsrFragmentBody, HeadElement as SsrHeadElement, HtmlNode as SsrHtmlNode, RegisterHeadHookRequest, RegisterHeadHookResponse, RegisterSlotProviderRequest,
-  RegisterSlotProviderResponse, RenderFragmentRequest, RenderFragmentResponse, RenderTemplateRequest, RenderTemplateResponse, SlotProviderSource, UnregisterHeadHookRequest,
-  UnregisterHeadHookResponse, UnregisterSlotProviderRequest, UnregisterSlotProviderResponse,
+  RegisterSlotProviderResponse, RenderFragmentRequest, RenderFragmentResponse, SlotProviderSource, UnregisterHeadHookRequest, UnregisterHeadHookResponse, UnregisterSlotProviderRequest,
+  UnregisterSlotProviderResponse,
 };
+#[cfg(all(feature = "ssr", feature = "template"))]
+use cordis_package_sdk::services::ssr::{RenderTemplateRequest, RenderTemplateResponse};
+#[cfg(feature = "timer")]
 use cordis_package_sdk::services::timer::{
   CancelTimerRequest, CancelTimerResponse, ConflictPolicy, GetNamedTimerResponse, ListNamedTimersResponse, NamedTimerKind, NamedTimerRequest, PauseNamedTimerResponse, ResumeNamedTimerResponse,
   ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse,
 };
 use cordis_package_sdk::services::variables::{VariableGetRequest, VariableGetResponse, VariableListKeysResponse};
-use cordis_package_sdk::{SERVICE_ENV, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES};
+use cordis_package_sdk::{SERVICE_ENV, SERVICE_VARIABLES};
+#[cfg(feature = "http")]
+use cordis_package_wasm::OutboundHostMatcher;
+#[cfg(feature = "timer")]
+use cordis_package_wasm::WasmEvent;
+#[cfg(any(feature = "ssr", feature = "template"))]
+use cordis_package_wasm::WasmPluginHandleSlot;
 #[cfg(feature = "http")]
 use cordis_package_wasm::wire::services::SERVICE_HTTP;
 use cordis_package_wasm::{
-  OutboundHostMatcher, WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmEvent, WasmManifestLimits, WasmPluginConfig, WasmPluginHandleSlot, WasmPluginLoader, WasmPluginManifest,
-  WasmResourceLimits, WasmResourceProfile, WasmRpcCallerContext, WasmRpcService, WasmTrustPolicy, WasmWasiPolicy, WasmWasiStdioMode, decode_postcard, encode_postcard, sign_wasm_artifact,
+  WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmManifestLimits, WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmResourceProfile, WasmRpcCallerContext,
+  WasmRpcService, WasmTrustPolicy, WasmWasiPolicy, WasmWasiStdioMode, decode_postcard, encode_postcard, sign_wasm_artifact,
 };
-#[cfg(feature = "server")]
-use cordis_server::{Server, ServerConfig};
 use cordis_spec::SchemaType;
 #[cfg(feature = "template")]
 use cordis_template::{SourceSpan, TemplateConfig, TemplateError, TemplateInterceptMeta, TemplateService, TemplateValue, VmErrorKind};
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
+#[cfg(any(feature = "http", feature = "timer", feature = "template"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(feature = "http")]
+use std::time::Instant;
+#[cfg(feature = "http")]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(feature = "http")]
 use tokio::net::TcpListener;
+#[cfg(any(all(feature = "http", feature = "server"), feature = "timer"))]
 use tokio::sync::Notify;
 use url::Url;
 #[cfg(feature = "http")]

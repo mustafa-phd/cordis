@@ -1,29 +1,42 @@
-#![allow(unused_imports)]
-use crate::common::{TestProject, assert_err_contains, cfg_val, has_all, has_none, md, no_env_opts, ps, rd, sv, wr};
-#[cfg(feature = "json")]
-use cordis_cli::export_config_json_schema;
+#[cfg(any(feature = "builder", not(feature = "json")))]
+use crate::common::no_env_opts;
+use crate::common::{TestProject, assert_err_contains, cfg_val, has_all, has_none, md, ps, rd, sv, wr};
+#[cfg(any(feature = "builder", not(feature = "json")))]
+use cordis_cli::ManifestAction;
 use cordis_cli::{
-  BUILTIN_TEMPLATES, BuildRunOptions, BuiltinTemplate, CANONICAL_CORDIS_PLUGIN_WIT, CANONICAL_WASI_HTTP_PROXY_WIT, CMD_SPECS, CliAction, CliError, ColorChoice, ConfigFormat, ConfigOutput, CreateArgs,
-  DeclarativeWasiHttpRoute, DependencyGraphSnapshot, GraphFormat, InfoOptions, ManifestAction, SUPPORTED_TEMPLATE_NAMES, ScaffoldOptions, Shell, TargetState, WatchDebouncer, WorkerConfig,
-  bind_cli_overrides, discover_config_path, ensure_safe_overwrite_target, extract_global_options, extract_plugin_builds, find_closest_match, find_command, format_dependency_graph,
-  format_error_with_color, format_unknown_template_error, generate_completions, load_cli_env_for_config, next_debounced_batch, parse_args, parse_decl_wasi_http_routes, parse_yaml, prepare_dir,
-  run_check, run_manifest, run_scaffold_with_args, run_scaffold_with_args_reader, run_wit_for_world, show_command_help, show_command_list, to_valid_cargo_name, try_collect_info,
-  validate_template_rel_path, write_template_files,
+  BUILTIN_TEMPLATES, BuiltinTemplate, CANONICAL_CORDIS_PLUGIN_WIT, CANONICAL_WASI_HTTP_PROXY_WIT, CMD_SPECS, CliAction, CliError, ColorChoice, ConfigFormat, CreateArgs, DeclarativeWasiHttpRoute,
+  GraphFormat, SUPPORTED_TEMPLATE_NAMES, ScaffoldOptions, Shell, TargetState, WorkerConfig, bind_cli_overrides, discover_config_path, ensure_safe_overwrite_target, extract_global_options,
+  extract_plugin_builds, find_closest_match, find_command, format_error_with_color, format_unknown_template_error, generate_completions, parse_args, parse_decl_wasi_http_routes, parse_yaml,
+  prepare_dir, run_scaffold_with_args, run_scaffold_with_args_reader, run_wit_for_world, show_command_help, show_command_list, to_valid_cargo_name, validate_template_rel_path, write_template_files,
 };
 #[cfg(feature = "builder")]
-use cordis_cli::{BuildError, BuildSummary, DevWatchEvent, PluginBuildOutcome, PluginBuildSuccess, diff_plugin_specs, format_build_summary_lines, reload_dev_specs_on_watch_batch, run_dev};
+use cordis_cli::{
+  BuildError, BuildRunOptions, BuildSummary, ConfigOutput, DependencyGraphSnapshot, DevWatchEvent, InfoOptions, PluginBuildOutcome, PluginBuildSuccess, WatchDebouncer, diff_plugin_specs,
+  format_build_summary_lines, format_dependency_graph, load_cli_env_for_config, next_debounced_batch, reload_dev_specs_on_watch_batch, run_check, run_dev, try_collect_info,
+};
+#[cfg(all(feature = "builder", feature = "json"))]
+use cordis_cli::{export_config_json_schema, run_manifest};
 use cordis_logger::OutputFormat;
 use cordis_package_wasm::WasmResourceProfile;
 use cordis_spec::ConfigValue;
+#[cfg(any(feature = "builder", not(feature = "json")))]
 use std::collections::BTreeMap;
-use std::io::{Cursor, Write};
-#[cfg(unix)]
+use std::io::Cursor;
+#[cfg(feature = "builder")]
+use std::io::Write;
+#[cfg(all(unix, feature = "builder"))]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(feature = "builder")]
+use std::process::Stdio;
+#[cfg(any(feature = "builder", not(feature = "json")))]
 use std::sync::Arc;
+#[cfg(feature = "builder")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "builder")]
 use std::time::Duration;
+#[cfg(feature = "builder")]
 use tokio::sync::mpsc;
 fn parse(args: &[&str]) -> Result<CliAction, CliError> {
   parse_args(&sv(args), WorkerConfig::default())
