@@ -2259,28 +2259,37 @@ async fn bootstrap_validation_and_injection_across_sync_async_stream_and_service
   let slot_tpl = compile("<!DOCTYPE html><html><body><slot name=\"feed\">fb</slot></body></html>");
   let empty_props = HashMap::new();
 
+  let assert_render_err = |err: TemplateError, expected_needles: &[&str], label: &str| match err {
+    TemplateError::Render(msg) => {
+      for needle in expected_needles {
+        assert!(msg.contains(needle), "{label}: expected TemplateError::Render containing {needle:?}, got {msg:?}");
+      }
+    }
+    other => panic!("{label}: expected TemplateError::Render containing {expected_needles:?}, got {other:?}"),
+  };
+
   // 1. Fail-closed rejection on cross-origin, protocol-relative, CRLF, and missing per-request nonce
   // across render_to_string, render_to_string_async (0-slot & 1-slot), and render_stream.
-  let bad_cases = [
-    RenderOptions::default().with_nonce("nonce-valid-123").with_bootstrap_scripts(["//evil.com/x.js"]),
-    RenderOptions::default().with_nonce("nonce-valid-123").with_bootstrap_modules(["https://evil.com/m.js"]),
-    RenderOptions::default().with_nonce("nonce-valid-123").with_bootstrap_scripts(["/app.js\r\nX-Injected: 1"]),
-    RenderOptions::default().with_nonce("nonce-valid-123").with_bootstrap_modules(["/mod.js\r\nX-Injected: 1"]),
-    RenderOptions::default().with_nonce_policy(NoncePolicy::PerRequest).with_bootstrap_scripts(["/app.js"]),
-    RenderOptions::default().with_nonce_policy(NoncePolicy::PerRequest).with_bootstrap_modules(["/mod.mjs"]),
+  let bad_cases: [(RenderOptions, &[&str]); 6] = [
+    (RenderOptions::default().with_nonce("nonce-valid-123").with_bootstrap_scripts(["//evil.com/x.js"]), &["invalid bootstrap script URL", "//evil.com/x.js"]),
+    (RenderOptions::default().with_nonce("nonce-valid-123").with_bootstrap_modules(["https://evil.com/m.js"]), &["invalid bootstrap script URL", "https://evil.com/m.js"]),
+    (RenderOptions::default().with_nonce("nonce-valid-123").with_bootstrap_scripts(["/app.js\r\nX-Injected: 1"]), &["invalid bootstrap script URL", r"\r\n"]),
+    (RenderOptions::default().with_nonce("nonce-valid-123").with_bootstrap_modules(["/mod.js\r\nX-Injected: 1"]), &["invalid bootstrap script URL", r"\r\n"]),
+    (RenderOptions::default().with_nonce_policy(NoncePolicy::PerRequest).with_bootstrap_scripts(["/app.js"]), &["missing CSP nonce for NoncePolicy::PerRequest"]),
+    (RenderOptions::default().with_nonce_policy(NoncePolicy::PerRequest).with_bootstrap_modules(["/mod.mjs"]), &["missing CSP nonce for NoncePolicy::PerRequest"]),
   ];
-  for opts in bad_cases {
+  for (opts, expected) in bad_cases {
     let ctx0 = RenderContext::new().with_options(opts.clone());
-    assert!(render_to_string(&static_tpl, &empty_props, &ctx0).is_err(), "render_to_string must reject {opts:?}");
-    assert!(render_to_string_async(&static_tpl, &empty_props, &ctx0).await.is_err(), "render_to_string_async (0-slot) must reject {opts:?}");
+    assert_render_err(render_to_string(&static_tpl, &empty_props, &ctx0).expect_err("render_to_string must reject"), expected, "render_to_string");
+    assert_render_err(render_to_string_async(&static_tpl, &empty_props, &ctx0).await.expect_err("render_to_string_async (0-slot) must reject"), expected, "render_to_string_async (0-slot)");
     let stream_err = match render_stream(&static_tpl, &empty_props, &ctx0) {
-      Ok(mut s) => s.next().await.is_some_and(|r| r.is_err()),
-      Err(_) => true,
+      Ok(mut s) => s.next().await.expect("render_stream (0-slot) must yield an error").expect_err("render_stream (0-slot) chunk must be Err"),
+      Err(err) => err,
     };
-    assert!(stream_err, "render_stream (0-slot) must reject {opts:?}");
+    assert_render_err(stream_err, expected, "render_stream (0-slot)");
 
     let ctx1 = RenderContext::new().with_options(opts.clone()).with_async_slot("feed", || async { Ok("<span>live</span>".into()) });
-    assert!(render_to_string_async(&slot_tpl, &empty_props, &ctx1).await.is_err(), "render_to_string_async (1-slot) must reject {opts:?}");
+    assert_render_err(render_to_string_async(&slot_tpl, &empty_props, &ctx1).await.expect_err("render_to_string_async (1-slot) must reject"), expected, "render_to_string_async (1-slot)");
   }
 
   // 2. Valid bootstrap scripts and modules emit nonce-bearing tags before </body></html> on all paths.
@@ -2307,28 +2316,45 @@ async fn bootstrap_validation_and_injection_across_sync_async_stream_and_service
   // 3. max_output_bytes enforcement accounts for bootstrap script tags.
   let tight_opts = valid_opts.with_max_output_bytes(Some(sync_html.len() - 1));
   let tight_ctx0 = RenderContext::new().with_options(tight_opts.clone());
-  assert!(render_to_string(&static_tpl, &empty_props, &tight_ctx0).is_err());
-  assert!(render_to_string_async(&static_tpl, &empty_props, &tight_ctx0).await.is_err());
+  assert_render_err(
+    render_to_string(&static_tpl, &empty_props, &tight_ctx0).expect_err("render_to_string must enforce max_output_bytes"),
+    &["max output bytes"],
+    "render_to_string (max_output_bytes)",
+  );
+  assert_render_err(
+    render_to_string_async(&static_tpl, &empty_props, &tight_ctx0).await.expect_err("render_to_string_async (0-slot) must enforce max_output_bytes"),
+    &["max output bytes"],
+    "render_to_string_async (0-slot, max_output_bytes)",
+  );
   let tight_stream_err = match render_stream(&static_tpl, &empty_props, &tight_ctx0) {
-    Ok(mut s) => s.next().await.is_some_and(|r| r.is_err()),
-    Err(_) => true,
+    Ok(mut s) => s.next().await.expect("render_stream (max_output_bytes) must yield an error").expect_err("render_stream (max_output_bytes) chunk must be Err"),
+    Err(err) => err,
   };
-  assert!(tight_stream_err);
+  assert_render_err(tight_stream_err, &["max output bytes"], "render_stream (0-slot, max_output_bytes)");
   let tight_ctx1 = RenderContext::new().with_options(tight_opts).with_async_slot("feed", || async { Ok("<span>live</span>".into()) });
-  assert!(render_to_string_async(&slot_tpl, &empty_props, &tight_ctx1).await.is_err());
+  assert_render_err(
+    render_to_string_async(&slot_tpl, &empty_props, &tight_ctx1).await.expect_err("render_to_string_async (1-slot) must enforce max_output_bytes"),
+    &["max output bytes"],
+    "render_to_string_async (1-slot, max_output_bytes)",
+  );
 
   // 4. TemplateService::render, render_with_cancel, and render_stream validate and emit bootstrap tags.
-  for bad_url in ["//evil.com/x.js", "/app.js\r\nX-Injected: 1"] {
+  for (bad_url, expected_frag) in [("//evil.com/x.js", "//evil.com/x.js"), ("/app.js\r\nX-Injected: 1", r"\r\n")] {
+    let expected = ["invalid bootstrap script URL", expected_frag];
     let bad_cfg = TemplateConfig { render_options: RenderOptions::default().with_bootstrap_scripts([bad_url]), ..Default::default() };
     let (app, svc) = start_template_service_with_config(bad_cfg).await;
     svc.register_template("page.cordis", "<!DOCTYPE html><html><body><p>ok</p></body></html>").unwrap();
-    assert!(svc.render("page.cordis", &empty_props).is_err(), "TemplateService::render must reject {bad_url}");
-    assert!(svc.render_with_cancel("page.cordis", &empty_props, Arc::new(AtomicBool::new(false))).is_err(), "TemplateService::render_with_cancel must reject {bad_url}");
+    assert_render_err(svc.render("page.cordis", &empty_props).expect_err("TemplateService::render must reject"), &expected, "TemplateService::render");
+    assert_render_err(
+      svc.render_with_cancel("page.cordis", &empty_props, Arc::new(AtomicBool::new(false))).expect_err("TemplateService::render_with_cancel must reject"),
+      &expected,
+      "TemplateService::render_with_cancel",
+    );
     let svc_stream_err = match svc.render_stream("page.cordis", &empty_props) {
-      Ok(mut s) => s.next().await.is_some_and(|r| r.is_err()),
-      Err(_) => true,
+      Ok(mut s) => s.next().await.expect("TemplateService::render_stream must yield an error").expect_err("TemplateService::render_stream chunk must be Err"),
+      Err(err) => err,
     };
-    assert!(svc_stream_err, "TemplateService::render_stream must reject {bad_url}");
+    assert_render_err(svc_stream_err, &expected, "TemplateService::render_stream");
     app.fiber().dispose().await.unwrap();
   }
 

@@ -2962,11 +2962,43 @@ async fn tls_key_redaction_zeroize_and_version_bounds() {
   assert_internal_err(build_ntex_tls_server_config(&pq_max12), "require_pq_kex");
 
   // 4. Live TLS 1.2-only and TLS 1.3-only handshakes
+  #[derive(Debug)]
+  enum TlsVersionProbeErr {
+    ConnectIo { kind: std::io::ErrorKind, msg: String },
+    SendIo { kind: std::io::ErrorKind, msg: String },
+    Unexpected(String),
+  }
+  let assert_tls_version_rejected = |err: TlsVersionProbeErr, label: &str| match err {
+    TlsVersionProbeErr::ConnectIo { kind, msg } | TlsVersionProbeErr::SendIo { kind, msg } => {
+      assert!(!matches!(kind, std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::TimedOut), "{label}: unrelated transport error ({kind:?}): {msg}");
+      let lower = msg.to_ascii_lowercase();
+      let is_tls_version_or_handshake = lower.contains("protocolversion")
+        || lower.contains("protocol_version")
+        || lower.contains("protocol version")
+        || lower.contains("received fatal alert")
+        || lower.contains("peer is incompatible")
+        || lower.contains("handshake");
+      assert!(
+        matches!(kind, std::io::ErrorKind::InvalidData | std::io::ErrorKind::Other) && is_tls_version_or_handshake,
+        "{label}: expected TLS handshake/protocol-version failure with InvalidData/Other, got kind={kind:?}, msg={msg}"
+      );
+    }
+    TlsVersionProbeErr::Unexpected(msg) => panic!("{label}: expected TLS handshake/protocol-version failure, got unrelated error: {msg}"),
+  };
   let send_ver = |port: u16, tls_cfg: HttpTlsConfig| async move {
     run_tls_client(tls_cfg, vec![b"http/1.1".to_vec()], "tls-version-client", move |client| async move {
-      let resp = client.request(Method::GET, format!("https://localhost:{port}/ver")).send().await.map_err(|e| e.to_string())?;
-      let body = resp.body().await.map_err(|e| e.to_string())?;
-      Ok::<_, String>((resp.status().as_u16(), String::from_utf8_lossy(&body).into_owned()))
+      let resp = match client.request(Method::GET, format!("https://localhost:{port}/ver")).send().await {
+        Ok(r) => r,
+        Err(err) => {
+          return Err(match &*err {
+            ntex::client::error::ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io))) => TlsVersionProbeErr::ConnectIo { kind: io.kind(), msg: io.to_string() },
+            ntex::client::error::ClientError::Send(io) => TlsVersionProbeErr::SendIo { kind: io.kind(), msg: io.to_string() },
+            other => TlsVersionProbeErr::Unexpected(format!("{other:?}: {other}")),
+          });
+        }
+      };
+      let body = resp.body().await.map_err(|e| TlsVersionProbeErr::Unexpected(format!("body error: {e}")))?;
+      Ok::<_, TlsVersionProbeErr>((resp.status().as_u16(), String::from_utf8_lossy(&body).into_owned()))
     })
     .await
     .expect("tls client task setup")
@@ -2985,7 +3017,7 @@ async fn tls_key_redaction_zeroize_and_version_bounds() {
   let ok13 = send_ver(srv13.port(), base_cli().with_min_tls_version(TlsVersion::Tls13)).await;
   assert_eq!(ok13.expect("TLS 1.3 client should succeed against TLS 1.3 server"), (200, "tls13-ok".into()));
   let rej12 = send_ver(srv13.port(), base_cli().with_max_tls_version(TlsVersion::Tls12)).await;
-  assert!(rej12.is_err(), "TLS 1.2-only client must fail against TLS 1.3-only server: {rej12:?}");
+  assert_tls_version_rejected(rej12.expect_err("TLS 1.2-only client must fail against TLS 1.3-only server"), "TLS 1.2 client vs TLS 1.3 server");
   dispose(&ctx13).await;
 
   // Server pinned to TLS 1.2 only
@@ -3000,7 +3032,7 @@ async fn tls_key_redaction_zeroize_and_version_bounds() {
   let ok12 = send_ver(srv12.port(), base_cli().with_max_tls_version(TlsVersion::Tls12)).await;
   assert_eq!(ok12.expect("TLS 1.2 client should succeed against TLS 1.2 server"), (200, "tls12-ok".into()));
   let rej13 = send_ver(srv12.port(), base_cli().with_min_tls_version(TlsVersion::Tls13)).await;
-  assert!(rej13.is_err(), "TLS 1.3-only client must fail against TLS 1.2-only server: {rej13:?}");
+  assert_tls_version_rejected(rej13.expect_err("TLS 1.3-only client must fail against TLS 1.2-only server"), "TLS 1.3 client vs TLS 1.2 server");
   dispose(&ctx12).await;
 }
 
