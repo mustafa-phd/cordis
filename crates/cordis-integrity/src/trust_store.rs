@@ -1,7 +1,7 @@
 use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_canonical_seed_with_limits, encode_postcard_into_bounded};
-use crate::error::{BoundedSeqSeed, BoundedStrSeed, ErrorSlot, IntegrityError, check_bounded_str, check_limit, check_version, map_encode_bounded_err, ser_err, slot_check};
+use crate::error::{ErrorSlot, IntegrityError, bounded_seq_seed, bounded_str_seed, check_bounded_str, check_limit, check_version, map_encode_bounded_err, ser_err, slot_check};
 use crate::hash::{Blake3Hash, StackBlake3Hasher};
-use crate::pqc::{ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, MlDsa65PublicKeySeed, MlDsa65SecretKey, SignedEnvelope, SignedEnvelopeSeed, current_unix_secs};
+use crate::pqc::{ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, MlDsa65SecretKey, SignedEnvelope, current_unix_secs};
 use serde::de;
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
@@ -151,8 +151,8 @@ impl TrustStoreUpdate {
     Self::from_postcard_with_max_bytes(bytes, DEFAULT_MAX_POSTCARD_BYTES)
   }
   pub fn from_postcard_with_max_bytes(bytes: &[u8], max_bytes: usize) -> Result<SignedTrustStoreUpdate, IntegrityError> {
-    let err = ErrorSlot::new();
-    let seed = SignedEnvelopeSeed { expected_version: TRUST_STORE_UPDATE_VERSION, label: TRUST_STORE_UPDATE_LABEL, err: &err, body_seed: TrustStoreUpdateSeed(&err) };
+    let err = ErrorSlot::default();
+    let seed = SignedEnvelope::de_seed(TRUST_STORE_UPDATE_VERSION, TRUST_STORE_UPDATE_LABEL, &err, TrustStoreUpdateSeed(&err));
     decode_postcard_canonical_seed_with_limits(seed, bytes, max_bytes, DEFAULT_MAX_POSTCARD_DEPTH, "postcard bytes", TRUST_STORE_UPDATE_LABEL, &err)
   }
 }
@@ -470,13 +470,13 @@ impl TrustStore {
     if let Some(pk) = (bytes.len() == ML_DSA_65_PUBLIC_KEY_LEN).then(|| MlDsa65PublicKey::try_from_slice(bytes).ok()).flatten() {
       return Ok(Self::new().with_key(pk));
     }
-    let err = ErrorSlot::new();
+    let err = ErrorSlot::default();
     match decode_postcard_canonical_seed_with_limits(TrustStoreSeed(Some(&err)), bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, "trust store bytes", "trust store", &err) {
       Ok(store) => Ok(store),
       Err(primary_err) => {
-        let pk_err = ErrorSlot::new();
+        let pk_err = ErrorSlot::default();
         decode_postcard_canonical_seed_with_limits(
-          MlDsa65PublicKeySeed(Some(&pk_err)),
+          MlDsa65PublicKey::de_seed(Some(&pk_err)),
           bytes,
           DEFAULT_MAX_POSTCARD_BYTES,
           DEFAULT_MAX_POSTCARD_DEPTH,
@@ -529,7 +529,7 @@ impl_seq_seed!(
   visit_seq: |s, seq| {
     let id: Blake3Hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &s))?;
     let name = seq
-      .next_element_seed(BoundedStrSeed { max: MAX_C2SP_SIGNER_NAME_BYTES, kind: "C2SP signer name bytes", empty_err: Some("C2SP signer name cannot be empty"), err: s.0 })?
+      .next_element_seed(bounded_str_seed(MAX_C2SP_SIGNER_NAME_BYTES, "C2SP signer name bytes", Some("C2SP signer name cannot be empty"), s.0))?
       .ok_or_else(|| de::Error::invalid_length(1, &s))?;
     slot_check(s.0, validate_c2sp_signer_name(&name))?;
     Ok((id, name))
@@ -543,20 +543,20 @@ impl_seq_seed!(
   de: |s, d| d.deserialize_tuple(6, s),
   visit_seq: |s, seq| {
     let keys = seq
-      .next_element_seed(BoundedSeqSeed { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store keys", err: s.0, elem: MlDsa65PublicKeySeed(s.0) })?
+      .next_element_seed(bounded_seq_seed(TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store keys", s.0, MlDsa65PublicKey::de_seed(s.0)))?
       .ok_or_else(|| de::Error::invalid_length(0, &s))?;
     let revoked = seq
-      .next_element_seed(BoundedSeqSeed { max: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, kind: "trust store revocations", err: s.0, elem: core::marker::PhantomData::<Blake3Hash> })?
+      .next_element_seed(bounded_seq_seed(TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, "trust store revocations", s.0, core::marker::PhantomData::<Blake3Hash>))?
       .ok_or_else(|| de::Error::invalid_length(1, &s))?;
     let windows = seq
-      .next_element_seed(BoundedSeqSeed { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store keys", err: s.0, elem: core::marker::PhantomData::<ValidityWindow> })?
+      .next_element_seed(bounded_seq_seed(TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store keys", s.0, core::marker::PhantomData::<ValidityWindow>))?
       .ok_or_else(|| de::Error::invalid_length(2, &s))?;
     let version: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(3, &s))?;
     let roles = seq
-      .next_element_seed(BoundedSeqSeed { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store key roles", err: s.0, elem: core::marker::PhantomData::<u8> })?
+      .next_element_seed(bounded_seq_seed(TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store key roles", s.0, core::marker::PhantomData::<u8>))?
       .ok_or_else(|| de::Error::invalid_length(4, &s))?;
     let signer_names = seq
-      .next_element_seed(BoundedSeqSeed { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store signer names", err: s.0, elem: SignerNameEntrySeed(s.0) })?
+      .next_element_seed(bounded_seq_seed(TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store signer names", s.0, SignerNameEntrySeed(s.0)))?
       .ok_or_else(|| de::Error::invalid_length(5, &s))?;
     slot_check(s.0, TrustStore::from_wire(keys, revoked, windows, version, roles, signer_names))
   }

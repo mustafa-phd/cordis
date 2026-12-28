@@ -473,9 +473,9 @@ impl<'de> WireCursor<'de> {
 #[cfg(any(feature = "ledger", feature = "pqc"))]
 mod canonical_seed {
   use super::*;
-  use crate::error::{ErrorSlot, IntegrityError, check_limit, map_decode_err};
+  use crate::error::ErrorSlot;
 
-  struct TrackSlice<'de>(&'de Cell<&'de [u8]>);
+  pub(super) struct TrackSlice<'de>(pub(super) &'de Cell<&'de [u8]>);
   impl<'de> postcard::de_flavors::Flavor<'de> for TrackSlice<'de> {
     type Remainder = &'de [u8];
     type Source = &'de [u8];
@@ -496,11 +496,11 @@ mod canonical_seed {
       Ok(self.0.get())
     }
   }
-  struct CanonicalState<'de, 'a> {
-    depth: DepthState,
-    rem: &'de Cell<&'de [u8]>,
-    varint_err: Cell<Option<VarintError>>,
-    err: &'a ErrorSlot,
+  pub(super) struct CanonicalState<'de, 'a> {
+    pub(super) depth: DepthState,
+    pub(super) rem: &'de Cell<&'de [u8]>,
+    pub(super) varint_err: Cell<Option<VarintError>>,
+    pub(super) err: &'a ErrorSlot,
   }
   impl<'de> WrapState<'de> for CanonicalState<'de, '_> {
     #[inline(always)]
@@ -543,7 +543,7 @@ mod canonical_seed {
           self.varint_err.set(Some(VarintError::Overflow));
           de::Error::custom(VarintError::Overflow)
         })?;
-        self.err.check(crate::error::check_bounded_str(len, max, kind, empty_err))?;
+        crate::error::slot_check(Some(self.err), crate::error::check_bounded_str(len, max, kind, empty_err))?;
       }
       Ok(())
     }
@@ -554,40 +554,38 @@ mod canonical_seed {
       Ok(Some(head))
     }
   }
-  pub(crate) fn decode_postcard_canonical_seed_prefix<'a, T, S>(
-    seed: S, bytes: &'a [u8], max_depth: usize, bytes_kind: &'static str, label: &str, err: &ErrorSlot,
-  ) -> Result<(T, &'a [u8]), IntegrityError>
-  where
-    S: for<'de> DeserializeSeed<'de, Value = T>,
-  {
-    let rem = Cell::new(bytes);
-    let st = CanonicalState { depth: DepthState::new(max_depth), rem: &rem, varint_err: Cell::new(None), err };
-    let mut inner = postcard::Deserializer::from_flavor(TrackSlice(&rem));
-    let res = seed.deserialize(DepthWrap::new(&mut inner, &st)).map_err(|e| {
-      if let Some(ve) = st.varint_err.get() {
-        let _: postcard::Error = err.fail(IntegrityError::Serialization(alloc::format!("failed to decode {label}: {ve}")));
-      }
-      if st.depth.exceeded() { PostcardDecodeError::DepthExceeded { max: max_depth } } else { e.into() }
-    });
-    let val = err.resolve(res, bytes_kind, label)?;
-    let tail_len = err.resolve(inner.finalize().map_err(PostcardDecodeError::from), bytes_kind, label)?.len();
-    Ok((val, &bytes[bytes.len() - tail_len..]))
-  }
-  pub(crate) fn decode_postcard_canonical_seed_with_limits<T, S>(
-    seed: S, bytes: &[u8], max_bytes: usize, max_depth: usize, bytes_kind: &'static str, label: &str, err: &ErrorSlot,
-  ) -> Result<T, IntegrityError>
-  where
-    S: for<'de> DeserializeSeed<'de, Value = T>,
-  {
-    check_limit(bytes.len(), max_bytes, bytes_kind)?;
-    let (val, rem) = decode_postcard_canonical_seed_prefix(seed, bytes, max_depth, bytes_kind, label, err)?;
-    rem.is_empty().then_some(val).ok_or_else(|| map_decode_err(PostcardDecodeError::TrailingBytes { count: rem.len() }, bytes_kind, label))
-  }
 }
-#[cfg(all(feature = "ledger", feature = "pqc"))]
-pub(crate) use canonical_seed::decode_postcard_canonical_seed_prefix;
 #[cfg(any(feature = "ledger", feature = "pqc"))]
-pub(crate) use canonical_seed::decode_postcard_canonical_seed_with_limits;
+pub(crate) fn decode_postcard_canonical_seed_prefix<'a, T, S>(
+  seed: S, bytes: &'a [u8], max_depth: usize, bytes_kind: &'static str, label: &str, err: &crate::error::ErrorSlot,
+) -> Result<(T, &'a [u8]), crate::error::IntegrityError>
+where
+  S: for<'de> DeserializeSeed<'de, Value = T>,
+{
+  let rem = Cell::new(bytes);
+  let st = canonical_seed::CanonicalState { depth: DepthState::new(max_depth), rem: &rem, varint_err: Cell::new(None), err };
+  let mut inner = postcard::Deserializer::from_flavor(canonical_seed::TrackSlice(&rem));
+  let res = seed.deserialize(DepthWrap::new(&mut inner, &st)).map_err(|e| {
+    if let Some(ve) = st.varint_err.get() {
+      let _: postcard::Error = err.fail(crate::error::IntegrityError::Serialization(alloc::format!("failed to decode {label}: {ve}")));
+    }
+    if st.depth.exceeded() { PostcardDecodeError::DepthExceeded { max: max_depth } } else { e.into() }
+  });
+  let val = err.resolve(res, bytes_kind, label)?;
+  let tail_len = err.resolve(inner.finalize().map_err(PostcardDecodeError::from), bytes_kind, label)?.len();
+  Ok((val, &bytes[bytes.len() - tail_len..]))
+}
+#[cfg(any(feature = "ledger", feature = "pqc"))]
+pub(crate) fn decode_postcard_canonical_seed_with_limits<T, S>(
+  seed: S, bytes: &[u8], max_bytes: usize, max_depth: usize, bytes_kind: &'static str, label: &str, err: &crate::error::ErrorSlot,
+) -> Result<T, crate::error::IntegrityError>
+where
+  S: for<'de> DeserializeSeed<'de, Value = T>,
+{
+  crate::error::check_limit(bytes.len(), max_bytes, bytes_kind)?;
+  let (val, rem) = decode_postcard_canonical_seed_prefix(seed, bytes, max_depth, bytes_kind, label, err)?;
+  rem.is_empty().then_some(val).ok_or_else(|| crate::error::map_decode_err(PostcardDecodeError::TrailingBytes { count: rem.len() }, bytes_kind, label))
+}
 fn decode_hex_into(bytes: &[u8], out: &mut [u8]) -> Result<(), String> {
   out.iter_mut().zip(bytes.as_chunks::<2>().0).enumerate().try_for_each(|(i, (dst, &[hi_b, lo_b]))| {
     let nib = |b, off| hex_nibble(b).ok_or_else(|| alloc::format!("invalid hex byte at offset {off}"));

@@ -144,9 +144,6 @@ pub(crate) struct ErrorSlot {
 }
 #[cfg(any(feature = "ledger", feature = "pqc"))]
 impl ErrorSlot {
-  pub(crate) const fn new() -> Self {
-    Self { err: core::cell::RefCell::new(None), str_limit: core::cell::Cell::new(None) }
-  }
   fn set_str_limit(&self, max: usize, kind: &'static str, empty_err: Option<&'static str>) {
     self.str_limit.set(Some((max, kind, empty_err)));
   }
@@ -160,7 +157,7 @@ impl ErrorSlot {
     }
     E::custom("integrity error")
   }
-  pub(crate) fn check<T, E: serde::de::Error>(&self, res: Result<T, IntegrityError>) -> Result<T, E> {
+  fn check<T, E: serde::de::Error>(&self, res: Result<T, IntegrityError>) -> Result<T, E> {
     res.map_err(|err| self.fail(err))
   }
   fn take(&self) -> Option<IntegrityError> {
@@ -181,11 +178,11 @@ pub(crate) fn slot_check<T, E: serde::de::Error>(slot: Option<&ErrorSlot>, res: 
 }
 #[cfg(any(feature = "ledger", feature = "pqc"))]
 #[derive(Clone, Copy)]
-pub(crate) struct BoundedStrSeed<'a> {
-  pub(crate) max: usize,
-  pub(crate) kind: &'static str,
-  pub(crate) empty_err: Option<&'static str>,
-  pub(crate) err: Option<&'a ErrorSlot>,
+struct BoundedStrSeed<'a> {
+  max: usize,
+  kind: &'static str,
+  empty_err: Option<&'static str>,
+  err: Option<&'a ErrorSlot>,
 }
 #[cfg(any(feature = "ledger", feature = "pqc"))]
 impl serde::de::Visitor<'_> for BoundedStrSeed<'_> {
@@ -214,16 +211,22 @@ impl<'de> serde::de::DeserializeSeed<'de> for BoundedStrSeed<'_> {
     res
   }
 }
+#[cfg(any(feature = "ledger", feature = "pqc"))]
+pub(crate) fn bounded_str_seed<'a>(
+  max: usize, kind: &'static str, empty_err: Option<&'static str>, err: Option<&'a ErrorSlot>,
+) -> impl for<'de> serde::de::DeserializeSeed<'de, Value = String> + Copy + use<'a> {
+  BoundedStrSeed { max, kind, empty_err, err }
+}
 #[cfg(feature = "ledger")]
 pub(crate) fn de_bounded_str<'de, D: serde::Deserializer<'de>>(d: D, max: usize, kind: &'static str, empty_err: Option<&'static str>) -> Result<String, D::Error> {
   serde::de::DeserializeSeed::deserialize(BoundedStrSeed { max, kind, empty_err, err: None }, d)
 }
 #[derive(Clone, Copy)]
-pub(crate) struct BoundedSeqSeed<'a, S> {
-  pub(crate) max: usize,
-  pub(crate) kind: &'static str,
-  pub(crate) err: Option<&'a ErrorSlot>,
-  pub(crate) elem: S,
+struct BoundedSeqSeed<'a, S> {
+  max: usize,
+  kind: &'static str,
+  err: Option<&'a ErrorSlot>,
+  elem: S,
 }
 impl<'de, S: Copy + serde::de::DeserializeSeed<'de>> serde::de::Visitor<'de> for BoundedSeqSeed<'_, S> {
   type Value = alloc::vec::Vec<S::Value>;
@@ -250,6 +253,15 @@ impl<'de, S: Copy + serde::de::DeserializeSeed<'de>> serde::de::DeserializeSeed<
   fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
     d.deserialize_seq(self)
   }
+}
+#[cfg(any(feature = "ledger", feature = "pqc"))]
+pub(crate) fn bounded_seq_seed<'a, T, S>(
+  max: usize, kind: &'static str, err: Option<&'a ErrorSlot>, elem: S,
+) -> impl for<'de> serde::de::DeserializeSeed<'de, Value = alloc::vec::Vec<T>> + Copy + use<'a, T, S>
+where
+  S: Copy + for<'de> serde::de::DeserializeSeed<'de, Value = T>,
+{
+  BoundedSeqSeed { max, kind, err, elem }
 }
 pub(crate) fn de_bounded_seq<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(d: D, max: usize, kind: &'static str) -> Result<alloc::vec::Vec<T>, D::Error> {
   serde::de::DeserializeSeed::deserialize(BoundedSeqSeed { max, kind, err: None, elem: core::marker::PhantomData::<T> }, d)

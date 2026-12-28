@@ -1,15 +1,15 @@
 //! C2SP `tlog-tiles` height-8 Merkle tile storage (`MemoryTileStore` and `PosixTileStore`).
 
 use crate::codec::{DEFAULT_MAX_POSTCARD_DEPTH, StackOrVecBuf, StackOrVecFlavor, decode_postcard_with_limits, encode_postcard_bounded, postcard_varint_len};
-use crate::error::{IntegrityError, check_bounded_str, check_limit, de_bounded_seq, map_decode_err, map_encode_bounded_err, ser_err};
+use crate::error::{IntegrityError, check_bounded_str, check_digest, check_limit, de_bounded_seq, map_decode_err, map_encode_bounded_err, ser_err};
 use crate::fxhash::FxHashMap;
 use crate::hash::{BLAKE3_HASH_LEN, Blake3Hash};
 use crate::inline_map::InlineMap;
 use crate::ledger::{DEFAULT_LEDGER_MAX_KIND_BYTES, LedgerEntry};
-use crate::merkle::{MerkleConsistencyProof, MerkleInclusionProof, largest_power_of_two_less_than, merkle_empty_root, merkle_node_hash};
+use crate::merkle::{MerkleConsistencyProof, MerkleInclusionProof, largest_power_of_two_less_than, merkle_empty_root, merkle_leaf_hash, merkle_node_hash};
 use serde::Deserialize;
 use std::fmt::Write as _;
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 pub const TILE_HEIGHT: u8 = 8;
 pub const TILE_WIDTH: usize = 1 << TILE_HEIGHT;
@@ -70,7 +70,7 @@ fn check_data_tile_limits(entries: &[LedgerEntry]) -> Result<usize, IntegrityErr
   check_limit(encoded_len, MAX_DATA_TILE_BYTES, "data tile bytes")?;
   Ok(encoded_len)
 }
-pub(crate) fn write_data_tile_header(buf: &mut [u8], width: usize) -> usize {
+fn write_data_tile_header(buf: &mut [u8], width: usize) -> usize {
   if width < 128 {
     buf[1] = width as u8;
     1
@@ -80,7 +80,7 @@ pub(crate) fn write_data_tile_header(buf: &mut [u8], width: usize) -> usize {
     0
   }
 }
-pub(crate) fn encode_data_tile_entry_into(entry: &LedgerEntry, buf: &mut Vec<u8>, next_width: usize) -> Result<usize, IntegrityError> {
+fn encode_data_tile_entry_into(entry: &LedgerEntry, buf: &mut Vec<u8>, next_width: usize) -> Result<usize, IntegrityError> {
   check_bounded_str(entry.kind.len(), DEFAULT_LEDGER_MAX_KIND_BYTES, "ledger entry kind bytes", None)?;
   let hdr_pad = usize::from(next_width < 128);
   let (prev_len, max_buf_len) = (buf.len(), MAX_DATA_TILE_BYTES + hdr_pad);
@@ -114,7 +114,7 @@ pub fn decode_data_tile(bytes: &[u8], expected_width: usize) -> Result<Vec<Ledge
   (actual == expected_width).then_some(entries).ok_or(IntegrityError::InvalidLength { kind: "data tile entries", expected: expected_width, actual })
 }
 /// Computes the RFC 9162 Merkle root of a non-empty power-of-two slice (`1..=256` hashes).
-pub(crate) fn merkle_complete_root(hashes: &[Blake3Hash]) -> Blake3Hash {
+fn merkle_complete_root(hashes: &[Blake3Hash]) -> Blake3Hash {
   let true = hashes.len() > 2 else { return if hashes.len() == 1 { hashes[0] } else { merkle_node_hash(&hashes[0], &hashes[1]) } };
   let (mut buf, mut n) = ([Blake3Hash::ZERO; TILE_WIDTH / 2], hashes.len() / 2);
   buf[..n].iter_mut().zip(hashes.as_chunks::<2>().0).for_each(|(dst, pair)| *dst = merkle_node_hash(&pair[0], &pair[1]));
@@ -152,7 +152,7 @@ impl<'a> DataTileAppend<'a> {
   pub const fn new(index: u64, prior_width: usize, entry: &'a LedgerEntry, entries: &'a [LedgerEntry], encoded_entry: Option<&'a [u8]>) -> Self {
     Self { index, prior_width, entry, entries, encoded_entry, encoded_tile: None, entry_ends: None }
   }
-  pub(crate) const fn with_encoded_tile(mut self, encoded_tile: &'a [u8], entry_ends: &'a [usize]) -> Self {
+  const fn with_encoded_tile(mut self, encoded_tile: &'a [u8], entry_ends: &'a [usize]) -> Self {
     self.encoded_tile = Some(encoded_tile);
     self.entry_ends = Some(entry_ends);
     self
@@ -261,13 +261,13 @@ struct MemoryDataTile {
   body_bytes: usize,
 }
 #[derive(Debug, Clone, Default)]
-pub(crate) struct MemoryLevels {
+struct MemoryLevels {
   levels: [FxHashMap<u64, MemoryTile>; TILE_LEVEL_COUNT],
   seq_counts: [u64; TILE_LEVEL_COUNT],
   data_tiles: FxHashMap<u64, MemoryDataTile>,
 }
 impl MemoryLevels {
-  pub(crate) fn push_leaf_entry(&mut self, entry: LedgerEntry, cur: Blake3Hash) {
+  fn push_leaf_entry(&mut self, entry: LedgerEntry, cur: Blake3Hash) {
     let tile = self.data_tiles.entry(entry.seq >> 8).or_insert_with(|| MemoryDataTile { entries: Vec::with_capacity(TILE_WIDTH), body_bytes: 0 });
     tile.entries.push(entry);
     self.push_leaf_hash(cur);
@@ -282,13 +282,13 @@ impl MemoryLevels {
       cur = tile.populate_internal_tree();
     }
   }
-  pub(crate) fn read_slice(&self, level: u8, index: u64, width: usize) -> Option<&[Blake3Hash]> {
+  fn read_slice(&self, level: u8, index: u64, width: usize) -> Option<&[Blake3Hash]> {
     self.levels.get(usize::from(level))?.get(&index)?.hashes.get(..width)
   }
-  pub(crate) fn read_data_slice(&self, index: u64, width: usize) -> Option<&[LedgerEntry]> {
+  fn read_data_slice(&self, index: u64, width: usize) -> Option<&[LedgerEntry]> {
     self.data_tiles.get(&index)?.entries.get(..width)
   }
-  pub(crate) fn complete_subtree_hash(&self, level: u8, tile_idx: u64, off: usize, rem_h: u32, width: usize) -> Option<Blake3Hash> {
+  fn complete_subtree_hash(&self, level: u8, tile_idx: u64, off: usize, rem_h: u32, width: usize) -> Option<Blake3Hash> {
     let tile = self.levels.get(usize::from(level))?.get(&tile_idx).filter(|t| t.hashes.len() >= width)?;
     match (rem_h, tile.internal.is_empty()) {
       (0, _) => tile.hashes.get(off).copied(),
@@ -439,14 +439,14 @@ mod posix;
 pub use posix::PosixTileStore;
 
 pub(crate) type ProofTileCache = [Option<(u64, Vec<Blake3Hash>)>; TILE_LEVEL_COUNT];
-pub(crate) fn tile_coords(tree_size: u64, lo: u64, height: u32) -> Option<(u8, u64, usize, usize, usize)> {
+fn tile_coords(tree_size: u64, lo: u64, height: u32) -> Option<(u8, u64, usize, usize, usize)> {
   let (level, count, shift) = ((height / 8) as u8, 1usize << (height % 8), 8 * (height / 8));
   let (global_idx, level_total) = (lo >> shift, tree_size >> shift);
   let (tile_idx, off, tile_start) = (global_idx >> 8, (global_idx & 0xFF) as usize, global_idx & !0xFF);
   let width = (level <= MAX_TILE_LEVEL && tile_start < level_total).then(|| (level_total - tile_start).min(TILE_WIDTH as u64) as usize)?;
   (off + count <= width).then_some((level, tile_idx, off, count, width))
 }
-pub(crate) fn tile_complete_subtree_hash<S: MerkleTileStore + ?Sized>(store: &S, tree_size: u64, lo: u64, height: u32, cache: &mut ProofTileCache) -> Result<Option<Blake3Hash>, IntegrityError> {
+fn tile_complete_subtree_hash<S: MerkleTileStore + ?Sized>(store: &S, tree_size: u64, lo: u64, height: u32, cache: &mut ProofTileCache) -> Result<Option<Blake3Hash>, IntegrityError> {
   let Some((level, tile_idx, off, count, width)) = tile_coords(tree_size, lo, height) else { return Ok(None) };
   let slot = &mut cache[usize::from(level)];
   if let Some(root) = slot.as_ref().filter(|(cidx, ch)| *cidx == tile_idx && ch.len() >= off + count).map(|(_, ch)| merkle_complete_root(&ch[off..off + count])) {
@@ -457,7 +457,7 @@ pub(crate) fn tile_complete_subtree_hash<S: MerkleTileStore + ?Sized>(store: &S,
   root.is_some().then(|| *slot = Some((tile_idx, hashes)));
   Ok(root)
 }
-pub(crate) fn tile_subtree_hash_with<F: FnMut(u64, u32) -> Result<Option<Blake3Hash>, IntegrityError>>(mut pos: u64, hi: u64, mut complete: F) -> Result<Option<Blake3Hash>, IntegrityError> {
+fn tile_subtree_hash_with<F: FnMut(u64, u32) -> Result<Option<Blake3Hash>, IntegrityError>>(mut pos: u64, hi: u64, mut complete: F) -> Result<Option<Blake3Hash>, IntegrityError> {
   let (mut peaks, mut count) = ([Blake3Hash::ZERO; 64], 0usize);
   while pos < hi {
     let h = 63 - (hi - pos).leading_zeros();
@@ -466,6 +466,193 @@ pub(crate) fn tile_subtree_hash_with<F: FnMut(u64, u32) -> Result<Option<Blake3H
     (peaks[count], count, pos) = (peak, count + 1, pos + span);
   }
   Ok((count > 0).then(|| peaks[..count - 1].iter().rev().fold(peaks[count - 1], |acc, p| merkle_node_hash(p, &acc))))
+}
+#[derive(Clone)]
+struct ActiveDataTile {
+  index: u64,
+  entries: Vec<LedgerEntry>,
+  payload: Vec<u8>,
+  entry_ends: Vec<usize>,
+  hdr_off: usize,
+}
+impl ActiveDataTile {
+  fn new(index: u64) -> Self {
+    let mut payload = Vec::with_capacity(256);
+    payload.extend_from_slice(&[0, 0]);
+    Self { index, entries: Vec::with_capacity(TILE_WIDTH), payload, entry_ends: Vec::with_capacity(TILE_WIDTH), hdr_off: 1 }
+  }
+  fn from_existing(index: u64, entries: Vec<LedgerEntry>) -> Result<Self, IntegrityError> {
+    let mut active = Self::new(index);
+    for (i, entry) in entries.iter().enumerate() {
+      let end = encode_data_tile_entry_into(entry, &mut active.payload, i + 1)?;
+      active.entry_ends.push(end);
+    }
+    active.hdr_off = write_data_tile_header(&mut active.payload, entries.len());
+    active.entries = entries;
+    active.entries.reserve(TILE_WIDTH.saturating_sub(active.entries.len()));
+    Ok(active)
+  }
+  fn push_entry(&mut self, entry: &LedgerEntry) -> Result<usize, IntegrityError> {
+    let prev_end = self.entry_ends.last().copied().unwrap_or(0);
+    let next_width = self.entries.len() + 1;
+    let new_end = encode_data_tile_entry_into(entry, &mut self.payload, next_width)?;
+    self.entry_ends.push(new_end);
+    self.entries.push(entry.clone());
+    self.hdr_off = write_data_tile_header(&mut self.payload, next_width);
+    Ok(prev_end)
+  }
+  fn encoded_tile(&self) -> &[u8] {
+    &self.payload[self.hdr_off..]
+  }
+  fn encoded_entry(&self, prev_end: usize) -> &[u8] {
+    &self.payload[2 + prev_end..]
+  }
+}
+#[derive(Clone, Default)]
+enum LedgerTileStoreInner {
+  #[default]
+  None,
+  Memory(Box<MemoryLevels>),
+  External {
+    store: Arc<dyn MerkleTileStore>,
+    active: Vec<Option<(u64, Vec<Blake3Hash>)>>,
+    active_data: Option<ActiveDataTile>,
+  },
+}
+#[derive(Clone, Default)]
+pub(crate) struct LedgerTileStore(LedgerTileStoreInner);
+impl LedgerTileStore {
+  pub(crate) fn memory() -> Self {
+    Self(LedgerTileStoreInner::Memory(Box::default()))
+  }
+  pub(crate) fn external(store: Arc<dyn MerkleTileStore>) -> Self {
+    Self(LedgerTileStoreInner::External { store, active: Vec::new(), active_data: None })
+  }
+  pub(crate) fn append_leaf(&mut self, entry: &LedgerEntry, mut cur: Blake3Hash) -> Result<(), IntegrityError> {
+    match &mut self.0 {
+      LedgerTileStoreInner::None => Ok(()),
+      LedgerTileStoreInner::Memory(levels) => (levels.push_leaf_entry(entry.clone(), cur), Ok(())).1,
+      LedgerTileStoreInner::External { store, active, active_data } => {
+        let (seq, mut prepared, mut prepared_len, mut prepared_data) = (entry.seq, [const { None::<(u8, u64, usize, Blake3Hash, Vec<Blake3Hash>)> }; 8], 0usize, None::<(ActiveDataTile, usize)>);
+        let res = (|| -> Result<(), IntegrityError> {
+          let (data_idx, data_off) = (seq >> 8, (seq & 0xFF) as usize);
+          let maybe_data = match active_data.take_if(|d| d.index == data_idx && d.entries.len() == data_off) {
+            Some(d) => Some(d),
+            None if data_off == 0 => Some(ActiveDataTile::new(data_idx)),
+            None => store.read_data_tile(data_idx, data_off)?.map(|entries| ActiveDataTile::from_existing(data_idx, entries)).transpose()?,
+          };
+          if let Some(mut data) = maybe_data {
+            let prev_end = data.push_entry(entry)?;
+            prepared_data = Some((data, prev_end));
+          }
+          for level in 0..=MAX_TILE_LEVEL {
+            let (global_idx, lvl) = (seq >> (8 * u32::from(level)), usize::from(level));
+            let (tile_idx, off) = (global_idx >> 8, (global_idx & 0xFF) as usize);
+            let mut hashes = match active.get_mut(lvl).and_then(|s| s.take_if(|(idx, h)| *idx == tile_idx && h.len() == off)) {
+              Some((_, h)) => h,
+              None if off == 0 => Vec::with_capacity(TILE_WIDTH),
+              None => store
+                .read_tile(level, tile_idx, off)?
+                .ok_or_else(|| IntegrityError::Io { path: format_tile_path("", level, tile_idx, off).unwrap_or_default(), message: "missing partial tile in attached tile store".into() })?,
+            };
+            hashes.reserve(TILE_WIDTH.saturating_sub(hashes.len()));
+            let appended_hash = cur;
+            hashes.push(appended_hash);
+            let done = hashes.len() == TILE_WIDTH;
+            done.then(|| cur = merkle_complete_root(&hashes));
+            prepared[prepared_len] = Some((level, tile_idx, off, appended_hash, hashes));
+            prepared_len += 1;
+            let true = done else { break };
+          }
+          let mut appends = [TileAppend { level: 0, index: 0, prior_width: 0, hash: Blake3Hash::ZERO, hashes: &[] }; 8];
+          for (dst, slot) in appends[..prepared_len].iter_mut().zip(prepared[..prepared_len].iter().rev()) {
+            if let Some((l, idx, prior_width, hash, h)) = slot.as_ref() {
+              *dst = TileAppend { level: *l, index: *idx, prior_width: *prior_width, hash: *hash, hashes: h };
+            }
+          }
+          let data_append = prepared_data
+            .as_ref()
+            .map(|(d, prev_end)| DataTileAppend::new(d.index, d.entries.len() - 1, entry, &d.entries, Some(d.encoded_entry(*prev_end))).with_encoded_tile(d.encoded_tile(), &d.entry_ends));
+          store.append_tiles_with_data(&appends[..prepared_len], data_append)
+        })();
+        if res.is_ok() {
+          *active_data = prepared_data.map(|(d, _)| d).filter(|d| d.entries.len() != TILE_WIDTH);
+        } else {
+          *active_data = None;
+        }
+        for (lvl_u8, idx, _, _, h) in prepared.into_iter().take(prepared_len).flatten() {
+          let lvl = usize::from(lvl_u8);
+          if res.is_ok() {
+            (active.len() <= lvl).then(|| active.resize_with(lvl + 1, || None));
+            active[lvl] = (h.len() != TILE_WIDTH).then_some((idx, h));
+          } else if let Some(s) = active.get_mut(lvl) {
+            *s = None;
+          }
+        }
+        res
+      }
+    }
+  }
+  pub(crate) fn read_verified_entry(&self, tree_size: u64, seq: u64) -> Result<Option<LedgerEntry>, IntegrityError> {
+    let Some((_, tile_idx, off, _, width)) = tile_coords(tree_size, seq, 0) else { return Ok(None) };
+    let (entry, expected_leaf) = match &self.0 {
+      LedgerTileStoreInner::None => return Ok(None),
+      LedgerTileStoreInner::Memory(levels) => {
+        let Some(entry) = levels.read_data_slice(tile_idx, width).and_then(|s| s.get(off)).cloned() else { return Ok(None) };
+        let Some(leaf) = levels.read_slice(0, tile_idx, width).and_then(|s| s.get(off)).copied() else { return Ok(None) };
+        (entry, leaf)
+      }
+      LedgerTileStoreInner::External { store, active, active_data } => {
+        let entry = if let Some(e) = active_data.as_ref().filter(|d| d.index == tile_idx && d.entries.len() > off).map(|d| d.entries[off].clone()) {
+          e
+        } else if let Some(e) = store.read_data_tile(tile_idx, width)?.and_then(|mut v| (off < v.len()).then(|| v.swap_remove(off))) {
+          e
+        } else {
+          return Ok(None);
+        };
+        let leaf = if let Some(h) = active.first().and_then(Option::as_ref).filter(|(idx, h)| *idx == tile_idx && h.len() > off).map(|(_, h)| h[off]) {
+          h
+        } else if let Some(h) = store.read_tile(0, tile_idx, width)?.and_then(|v| v.get(off).copied()) {
+          h
+        } else {
+          return Ok(None);
+        };
+        (entry, leaf)
+      }
+    };
+    (entry.seq == seq).then_some(()).ok_or(IntegrityError::SequenceMismatch { index: off, expected: seq, actual: entry.seq })?;
+    let computed = LedgerEntry::compute_entry_hash(entry.seq, &entry.prev_hash, &entry.payload_hash, &entry.kind);
+    (entry.entry_hash == computed).then_some(()).ok_or(IntegrityError::EntryHashMismatch { index: off, expected: computed, actual: entry.entry_hash })?;
+    check_digest("data tile leaf hash", expected_leaf, merkle_leaf_hash(&entry.entry_hash))?;
+    Ok(Some(entry))
+  }
+  pub(crate) fn has_leaf(&self, tree_size: u64, seq: u64) -> Result<bool, IntegrityError> {
+    let Some((_, tile_idx, off, _, width)) = tile_coords(tree_size, seq, 0) else { return Ok(false) };
+    match &self.0 {
+      LedgerTileStoreInner::None => Ok(false),
+      LedgerTileStoreInner::Memory(levels) => Ok(levels.read_slice(0, tile_idx, width).is_some()),
+      LedgerTileStoreInner::External { store, active, .. } => {
+        Ok(active.first().and_then(Option::as_ref).is_some_and(|(idx, h)| *idx == tile_idx && h.len() > off) || store.read_tile(0, tile_idx, width)?.is_some())
+      }
+    }
+  }
+  fn complete_subtree_hash(&self, tree_size: u64, lo: u64, height: u32, cache: &mut ProofTileCache) -> Result<Option<Blake3Hash>, IntegrityError> {
+    let Some((level, tile_idx, off, count, width)) = tile_coords(tree_size, lo, height) else { return Ok(None) };
+    match &self.0 {
+      LedgerTileStoreInner::None => Ok(None),
+      LedgerTileStoreInner::Memory(levels) => Ok(levels.complete_subtree_hash(level, tile_idx, off, height % 8, width)),
+      LedgerTileStoreInner::External { store, active, .. } => match active.get(usize::from(level)).and_then(Option::as_ref).filter(|(idx, h)| *idx == tile_idx && h.len() >= off + count) {
+        Some((_, h)) => Ok(Some(merkle_complete_root(&h[off..off + count]))),
+        None => tile_complete_subtree_hash(store.as_ref(), tree_size, lo, height, cache),
+      },
+    }
+  }
+  pub(crate) fn subtree_hash(&self, tree_size: u64, pos: u64, hi: u64, cache: &mut ProofTileCache, only_if_fast: bool) -> Result<Option<Blake3Hash>, IntegrityError> {
+    if only_if_fast && !matches!(self.0, LedgerTileStoreInner::Memory(_)) && hi - pos < TILE_WIDTH as u64 {
+      return Ok(None);
+    }
+    tile_subtree_hash_with(pos, hi, |lo, h| self.complete_subtree_hash(tree_size, lo, h, cache))
+  }
 }
 pub(crate) fn build_inclusion_path_with<F: FnMut(u64, u64) -> Result<Option<Blake3Hash>, IntegrityError>>(
   target: u64, lo: u64, hi: u64, out: &mut Vec<Blake3Hash>, subtree: &mut F,
