@@ -2381,3 +2381,134 @@ fn inline_oncelock_cache_invalidation_mutators_and_concurrency() {
     }
   });
 }
+
+#[test]
+fn depth_parity_union_oneof_allof_at_max_schema_depth() {
+  fn wrap_depth(target: SchemaType, total_wrappers: usize) -> SchemaType {
+    let mut root = SchemaType::ref_def("target");
+    for _ in 0..total_wrappers {
+      root = root.optional();
+    }
+    SchemaType::defs([("target", target)], root)
+  }
+
+  let def_obj = SchemaType::object().field_with_default("d", s_int(), cfg_val!(1)).required_field("req", s_str()).build();
+  let cases: Vec<(&str, SchemaType, usize)> = vec![
+    ("union_no_def", SchemaType::union([s_int(), s_str()]), MAX_SCHEMA_DEPTH - 3),
+    ("union_with_def", SchemaType::union([s_int(), def_obj.clone()]), MAX_SCHEMA_DEPTH - 3),
+    ("oneof_no_def", SchemaType::from(SchemaKind::OneOf { variants: vec![s_int(), s_str()] }), MAX_SCHEMA_DEPTH - 3),
+    ("oneof_with_def", SchemaType::from(SchemaKind::OneOf { variants: vec![s_int(), def_obj.clone()] }), MAX_SCHEMA_DEPTH - 3),
+    ("allof_no_def", SchemaType::all_of([s_int()]), MAX_SCHEMA_DEPTH - 3),
+    ("allof_with_def", SchemaType::all_of([s_int(), SchemaType::union([s_int(), def_obj])]), MAX_SCHEMA_DEPTH - 4),
+  ];
+
+  let val = cfg_val!(42);
+  for (label, combinator, ok_wrappers) in cases {
+    // One level below MAX_SCHEMA_DEPTH: leaf evaluated at d = 127 (< 128) must succeed.
+    let ok_schema = wrap_depth(combinator.clone(), ok_wrappers);
+    assert!(ok_schema.validate(&val).is_ok(), "{label}: depth 127 leaf should validate");
+    assert_eq!(ok_schema.resolve(&val).unwrap(), val, "{label}: depth 127 leaf should resolve");
+
+    // At MAX_SCHEMA_DEPTH - 2 Optional wrappers + 1 Ref => combinator at d = 127, leaf at d = 128 (== MAX_SCHEMA_DEPTH):
+    // both validate() and resolve() (compiled and cached) must reject with nesting depth limit error.
+    let limit_schema = wrap_depth(combinator, MAX_SCHEMA_DEPTH - 2);
+    assert_err_contains(limit_schema.validate(&val), "nesting depth exceeded");
+    assert_err_contains(limit_schema.resolve(&val), "nesting depth exceeded");
+    let compiled = limit_schema.compile();
+    assert_err_contains(compiled.validate(&val), "nesting depth exceeded");
+    assert_err_contains(compiled.resolve(&val), "nesting depth exceeded");
+    assert_compiled_parity(&limit_schema, std::slice::from_ref(&val));
+  }
+}
+
+#[test]
+fn not_schema_applicator_validation_export_serde_and_limits() {
+  // 1. Scalar negation & SchemaType::name()
+  let not_int = SchemaType::not(s_int());
+  assert_eq!(not_int.name(), "not");
+  assert!(not_int.validate(&cfg_val!(42)).is_err());
+  for ok in [cfg_val!("hello"), cfg_val!(true), cfg_val!(null), cfg_val!([]), cfg_val!({})] {
+    assert!(not_int.validate(&ok).is_ok());
+    assert_eq!(not_int.resolve(&ok).unwrap(), ok);
+  }
+  assert_compiled_parity(&not_int, &[cfg_val!(42), cfg_val!("hello"), cfg_val!(true), cfg_val!(null)]);
+
+  // 2. Object negation
+  let not_forbidden = SchemaType::not(SchemaType::object().required_field("forbidden", s_str()).build());
+  assert!(not_forbidden.validate(&cfg_val!({ "forbidden" => "secret" })).is_err());
+  assert!(not_forbidden.validate(&cfg_val!({ "forbidden" => 123 })).is_ok());
+  assert!(not_forbidden.validate(&cfg_val!({ "allowed" => "ok" })).is_ok());
+  assert!(not_forbidden.validate(&cfg_val!(7)).is_ok());
+  assert_compiled_parity(&not_forbidden, &[cfg_val!({ "forbidden" => "secret" }), cfg_val!({ "allowed" => "ok" }), cfg_val!(7)]);
+
+  // 3. Double negation
+  let double_not = SchemaType::not(SchemaType::not(s_int()));
+  assert!(double_not.validate(&cfg_val!(99)).is_ok());
+  assert!(double_not.validate(&cfg_val!("nope")).is_err());
+  assert_compiled_parity(&double_not, &[cfg_val!(99), cfg_val!("nope")]);
+
+  // 4. Not inside Union, OneOf, AllOf, and Defs/Ref
+  let union_not = SchemaType::union([SchemaType::not(s_str()), SchemaType::literal("ok")]);
+  assert!(union_not.validate(&cfg_val!(123)).is_ok());
+  assert!(union_not.validate(&cfg_val!(true)).is_ok());
+  assert!(union_not.validate(&cfg_val!("ok")).is_ok());
+  assert!(union_not.validate(&cfg_val!("bad")).is_err());
+  assert_compiled_parity(&union_not, &[cfg_val!(123), cfg_val!("ok"), cfg_val!("bad")]);
+
+  let oneof_not = SchemaType::from(SchemaKind::OneOf { variants: vec![SchemaType::not(s_int()), s_str()] });
+  assert!(oneof_not.validate(&cfg_val!(true)).is_ok());
+  assert!(oneof_not.validate(&cfg_val!("hi")).is_err());
+  assert!(oneof_not.validate(&cfg_val!(42)).is_err());
+  assert_compiled_parity(&oneof_not, &[cfg_val!(true), cfg_val!("hi"), cfg_val!(42)]);
+
+  let allof_not = SchemaType::all_of([s_str(), SchemaType::not(SchemaType::literal("admin"))]);
+  assert!(allof_not.validate(&cfg_val!("user")).is_ok());
+  assert!(allof_not.validate(&cfg_val!("admin")).is_err());
+  assert!(allof_not.validate(&cfg_val!(1)).is_err());
+  assert_compiled_parity(&allof_not, &[cfg_val!("user"), cfg_val!("admin"), cfg_val!(1)]);
+
+  let ref_not = SchemaType::defs([("blocked", SchemaType::literal("blocked"))], SchemaType::not(SchemaType::ref_def("blocked")));
+  assert!(ref_not.validate(&cfg_val!("allowed")).is_ok());
+  assert!(ref_not.validate(&cfg_val!("blocked")).is_err());
+  assert_compiled_parity(&ref_not, &[cfg_val!("allowed"), cfg_val!("blocked")]);
+
+  // 5. JSON Schema Draft 2020-12 "not" export
+  let js = SchemaType::not(s_str()).to_json_schema(None, None);
+  assert_eq!(js.get("$schema"), Some(&cfg_val!("https://json-schema.org/draft/2020-12/schema")));
+  assert_eq!(js.get("type"), None);
+  assert_eq!(js.get("not").and_then(|v| v.get("type")), Some(&cfg_val!("string")));
+
+  // 6. Serde round-trip
+  let bytes = postcard::to_allocvec(&allof_not).unwrap();
+  let decoded: SchemaType = postcard::from_bytes(&bytes).unwrap();
+  assert_eq!(decoded, allof_not);
+  assert!(decoded.validate(&cfg_val!("user")).is_ok());
+  assert!(decoded.validate(&cfg_val!("admin")).is_err());
+
+  // 7. resolve() default suppression inside Not (standalone and nested inside an object with defaults)
+  let inner_with_def = SchemaType::object().field_with_default("x", s_int(), cfg_val!(7)).required_field("req", s_str()).build();
+  let not_with_def = SchemaType::not(inner_with_def);
+  let empty_obj = cfg_val!({});
+  assert_eq!(not_with_def.resolve(&empty_obj).unwrap(), empty_obj);
+  let outer = SchemaType::object().required_field("payload", not_with_def).field_with_default("flag", SchemaType::boolean(), cfg_val!(true)).build();
+  let resolved = outer.resolve(&cfg_val!({ "payload" => {} })).unwrap();
+  assert_eq!(resolved.get("flag"), Some(&cfg_val!(true)));
+  assert_eq!(resolved.get("payload"), Some(&empty_obj));
+
+  // 8. MAX_SCHEMA_DEPTH enforcement on Not
+  let mut deep_root = SchemaType::ref_def("n");
+  for _ in 0..(MAX_SCHEMA_DEPTH - 2) {
+    deep_root = deep_root.optional();
+  }
+  let deep_not = SchemaType::defs([("n", SchemaType::not(s_int()))], deep_root);
+  assert_err_contains(deep_not.validate(&cfg_val!("ok")), "nesting depth exceeded");
+  assert_err_contains(deep_not.resolve(&cfg_val!("ok")), "nesting depth exceeded");
+  assert_err_contains(deep_not.validate(&cfg_val!(42)), "nesting depth exceeded");
+
+  // 9. MAX_EVAL_STEPS enforcement on Not (must propagate step budget error instead of flipping to valid)
+  let big_arr = ConfigValue::Array((0..20_000_i64).map(ConfigValue::Int).collect());
+  let not_arr = SchemaType::not(SchemaType::array(s_int()).build());
+  assert_err_contains(not_arr.validate(&big_arr), "step budget exceeded");
+  assert_err_contains(not_arr.resolve(&big_arr), "step budget exceeded");
+  assert_err_contains(not_arr.compile().validate(&big_arr), "step budget exceeded");
+}

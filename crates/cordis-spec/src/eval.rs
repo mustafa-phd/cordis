@@ -270,6 +270,7 @@ enum CompiledNode {
   Ref(u32),
   UnresolvedRef(Span),
   PropertyNames(u32, u32),
+  Not(u32),
   Limit(bool),
 }
 const _: () = assert!(std::mem::size_of::<CompiledNode>() <= 16);
@@ -386,7 +387,7 @@ impl CompiledSchema {
           let (ic, tc, ec) = self.conditionals[ci as usize];
           (if tc != NO_IDX { masks[ic as usize] & masks[tc as usize] } else { masks[ic as usize] }) | if ec != NO_IDX { masks[ec as usize] } else { 63 }
         }
-        CompiledNode::UnresolvedRef(_) | CompiledNode::Limit(_) => 63,
+        CompiledNode::Not(_) | CompiledNode::UnresolvedRef(_) | CompiledNode::Limit(_) => 63,
       };
       if m != masks[i] { (masks[i] = m, true).1 } else { ch }
     }) {}
@@ -551,6 +552,7 @@ impl CompiledSchema {
         let (in_n, hd) = self.compile_node(inner, depth + 1, defs, hr)?;
         (CompiledNode::PropertyNames(in_n, names_n), hd)
       }
+      SchemaKind::Not { inner } => self.compile_node(inner, depth + 1, defs, hr).map(|(c, _)| (CompiledNode::Not(c), false))?,
     };
     (self.nodes[idx], self.has_defaults[idx]) = (node, has_def);
     Some(has_def)
@@ -569,7 +571,30 @@ impl CompiledSchema {
   }
   #[cfg_attr(not(debug_assertions), inline(always))]
   fn eval_val<const SILENT: bool>(&self, node: u32, val: &ConfigValue, d: usize, steps: &mut usize) -> Result<(), EvalErr> {
+    if d >= MAX_SCHEMA_DEPTH {
+      return Err(err_plain::<SILENT>(|| limit_err(false)));
+    }
     if self.validate_leaf(node, val) { Ok(()) } else { self.eval_node::<SILENT, ()>(node, val, d, steps) }
+  }
+  #[cfg_attr(not(debug_assertions), inline(always))]
+  fn check_str_node<const SILENT: bool>(&self, node: CompiledNode, s: &str) -> Option<Result<(), EvalErr>> {
+    Some(match node {
+      CompiledNode::String(min_l, max_l) => check_str::<SILENT>(s, min_l as usize, if max_l == u32::MAX { usize::MAX } else { max_l as usize }, None),
+      CompiledNode::StringConst(sp) => eq_span(self.strings.as_bytes(), sp, s.as_bytes()).then_some(()).ok_or_else(|| err_plain::<SILENT>(|| format!("value must be one of [{:?}]", self.str_at(sp)))),
+      CompiledNode::StringRule(ri) => {
+        if self.check_str_rule_fast(ri, s) {
+          Ok(())
+        } else {
+          let (mn, mx, fmt, set) = &self.str_rules[ri as usize];
+          check_str::<SILENT>(s, *mn, *mx, *fmt).and_then(|()| {
+            set.as_ref().filter(|(sp, l)| find_span(l.as_ref(), self.strings.as_bytes(), &self.str_spans[sp.0 as usize..sp.1 as usize], |&x| x, s).is_none()).map_or(Ok(()), |(sp, _)| {
+              Err(err_plain::<SILENT>(|| format!("value must be one of {:?}", self.str_spans[sp.0 as usize..sp.1 as usize].iter().map(|&x| self.str_at(x)).collect::<Vec<_>>())))
+            })
+          })
+        }
+      }
+      _ => return None,
+    })
   }
   #[inline(never)]
   fn check_prop_name<const SILENT: bool>(&self, names_node: u32, key: &str, d: usize, steps: &mut usize) -> Result<(), EvalErr> {
@@ -577,25 +602,7 @@ impl CompiledSchema {
     if d >= MAX_SCHEMA_DEPTH {
       return Err(err_plain::<SILENT>(|| limit_err(false)));
     }
-    let res = match self.nodes[names_node as usize] {
-      CompiledNode::String(min_l, max_l) => check_str::<SILENT>(key, min_l as usize, if max_l == u32::MAX { usize::MAX } else { max_l as usize }, None),
-      CompiledNode::StringConst(sp) => {
-        eq_span(self.strings.as_bytes(), sp, key.as_bytes()).then_some(()).ok_or_else(|| err_plain::<SILENT>(|| format!("value must be one of [{:?}]", self.str_at(sp))))
-      }
-      CompiledNode::StringRule(ri) => {
-        if self.check_str_rule_fast(ri, key) {
-          Ok(())
-        } else {
-          let (mn, mx, fmt, set) = &self.str_rules[ri as usize];
-          check_str::<SILENT>(key, *mn, *mx, *fmt).and_then(|()| {
-            set.as_ref().filter(|(sp, l)| find_span(l.as_ref(), self.strings.as_bytes(), &self.str_spans[sp.0 as usize..sp.1 as usize], |&x| x, key).is_none()).map_or(Ok(()), |(sp, _)| {
-              Err(err_plain::<SILENT>(|| format!("value must be one of {:?}", self.str_spans[sp.0 as usize..sp.1 as usize].iter().map(|&x| self.str_at(x)).collect::<Vec<_>>())))
-            })
-          })
-        }
-      }
-      _ => self.eval_val::<SILENT>(names_node, &ConfigValue::String(key.to_owned()), d, steps),
-    };
+    let res = self.check_str_node::<SILENT>(self.nodes[names_node as usize], key).unwrap_or_else(|| self.eval_val::<SILENT>(names_node, &ConfigValue::String(key.to_owned()), d, steps));
     res.map_err(|e| if *steps == 0 { e } else { err_plain::<SILENT>(|| format!("invalid property name \"{key}\": {}", into_schema_error(e).message)) })
   }
   #[cold]
@@ -649,7 +656,7 @@ impl CompiledSchema {
         obj.1
       };
       if !M::RESOLVE || !self.has_defaults[node_id as usize] {
-        (if child_depth < MAX_SCHEMA_DEPTH { self.eval_val::<SILENT>(node_id, v, child_depth, steps) } else { Err(err_plain::<SILENT>(|| limit_err(false))) }).map_err(|e| err_key::<SILENT>(e, k))?;
+        self.eval_val::<SILENT>(node_id, v, child_depth, steps).map_err(|e| err_key::<SILENT>(e, k))?;
       } else if let Some(u) = self.eval_node::<SILENT, Option<ConfigValue>>(node_id, v, child_depth, steps).map_err(|e| err_key::<SILENT>(e, k))? {
         cow_vec(&mut out, slice, target_cap)[i].1 = u;
       }
@@ -728,6 +735,7 @@ impl CompiledSchema {
       N::Conditional(_) => "conditional",
       N::Ref(_) | N::UnresolvedRef(_) => "ref",
       N::PropertyNames(t, _) => self.node_name(t),
+      N::Not(_) => "not",
       N::Limit(_) => "schema",
     }
   }
@@ -840,17 +848,7 @@ impl CompiledSchema {
         (CompiledNode::Integer32(lo, hi), V::Int(_) | V::Float(_)) => check_i64::<SILENT>(val, (i64::from(lo), i64::from(hi), None)).map(|()| M::default()),
         (CompiledNode::Integer(ix), V::Int(_) | V::Float(_)) => check_i64::<SILENT>(val, self.integers[ix as usize]).map(|()| M::default()),
         (CompiledNode::Number(nx), V::Int(_) | V::Float(_)) => check_f64::<SILENT>(val, self.numbers[nx as usize]).map(|()| M::default()),
-        (CompiledNode::String(min_l, max_l), V::String(s)) => check_str::<SILENT>(s, min_l as usize, if max_l == u32::MAX { usize::MAX } else { max_l as usize }, None).map(|()| M::default()),
-        (CompiledNode::StringConst(sp), V::String(s)) => {
-          eq_span(self.strings.as_bytes(), sp, s.as_bytes()).then(M::default).ok_or_else(|| err_plain::<SILENT>(|| format!("value must be one of [{:?}]", self.str_at(sp))))
-        }
-        (CompiledNode::StringRule(ri), V::String(s)) => {
-          let (mn, mx, fmt, set) = &self.str_rules[ri as usize];
-          check_str::<SILENT>(s, *mn, *mx, *fmt)?;
-          set.as_ref().filter(|(sp, l)| find_span(l.as_ref(), self.strings.as_bytes(), &self.str_spans[sp.0 as usize..sp.1 as usize], |&x| x, s).is_none()).map_or(Ok(M::default()), |(sp, _)| {
-            Err(err_plain::<SILENT>(|| format!("value must be one of {:?}", self.str_spans[sp.0 as usize..sp.1 as usize].iter().map(|&x| self.str_at(x)).collect::<Vec<_>>())))
-          })
-        }
+        (n @ (CompiledNode::String(..) | CompiledNode::StringConst(_) | CompiledNode::StringRule(_)), V::String(s)) => self.check_str_node::<SILENT>(n, s).unwrap_or(Ok(())).map(|()| M::default()),
         (CompiledNode::Const(ci), v) => deep_equal(&self.vals[ci as usize], v).then(M::default).ok_or_else(|| err_plain::<SILENT>(|| format!("value must equal {:?}", self.vals[ci as usize]))),
         (CompiledNode::Enum(ei), v) => {
           let (sp, t) = &self.enums[ei as usize];
@@ -938,6 +936,17 @@ impl CompiledSchema {
             }
           }
           Ok(M::from_opt(out))
+        }
+        (CompiledNode::Not(inner), v) => {
+          consume_step::<SILENT>(steps)?;
+          (d + 1 < MAX_SCHEMA_DEPTH).then_some(()).ok_or_else(|| err_plain::<SILENT>(|| limit_err(false)))?;
+          if self.eval_val::<true>(inner, v, d + 1, steps).is_ok() {
+            Err(err_plain::<SILENT>(|| "value matched negated schema".to_owned()))
+          } else if *steps == 0 {
+            Err(err_plain::<SILENT>(|| limit_err(true)))
+          } else {
+            Ok(M::default())
+          }
         }
         (CompiledNode::UnresolvedRef(sp), _) => Err(err_plain::<SILENT>(|| format!("unresolved schema reference \"{}\"", self.str_at(sp)))),
         (CompiledNode::Limit(node), _) => Err(err_plain::<SILENT>(|| if node { format!("schema node limit exceeded (limit: {MAX_SCHEMA_NODES})") } else { limit_err(false) })),
