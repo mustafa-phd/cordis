@@ -11,7 +11,7 @@ pub(crate) mod http_policy;
 mod loader;
 mod rpc;
 mod store;
-#[cfg(any(feature = "wasi-http", feature = "bridge-http", feature = "bridge-server"))]
+#[cfg(any(feature = "wasi-http", feature = "bridges"))]
 pub(crate) mod stream_core;
 #[cfg(feature = "wasi-cloud")]
 mod wasi_cloud;
@@ -38,7 +38,7 @@ pub use capability::{CapabilitySource, OutboundHostMatcher, WasmCapabilityCeilin
 pub use engine::{validate_fs_root, validate_wasm_component_header};
 #[cfg(feature = "bridge-template")]
 pub(crate) use handle::{ActivePluginStack, current_active_plugin_stack, with_inherited_plugin_stack};
-pub use handle::{CompiledWasmPlugin, WasiCommandOutput, WasmPluginHandle, WasmPluginHandleSlot, WasmPluginHealth, WasmPluginMetricsSnapshot, WasmPluginObserver};
+pub use handle::{CompiledWasmPlugin, WasiCommandInput, WasiCommandOutput, WasmPluginHandle, WasmPluginHandleSlot, WasmPluginHealth, WasmPluginMetricsSnapshot, WasmPluginObserver};
 pub use loader::{CompileOptions, ComponentOptions, WasmPluginLoader, WasmSource};
 pub use rpc::{WasmRpcCallerContext, WasmRpcService};
 pub use store::WasmStoreState;

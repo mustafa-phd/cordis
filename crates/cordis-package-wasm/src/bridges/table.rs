@@ -268,24 +268,3 @@ impl<F: FnOnce()> Drop for TaskAbortGuard<F> {
     }
   }
 }
-pub(super) enum StreamWriteOutcome {
-  Written(u32),
-  Overflow,
-  Closed,
-  Timeout,
-}
-pub(super) async fn send_bounded_stream_chunk<Item, Err>(
-  tx: &tokio::sync::mpsc::Sender<Result<Item, Err>>, bytes_written: &mut usize, max_total_bytes: usize, deadline: tokio::time::Instant, len: usize, make_item: impl FnOnce() -> Item, err_prefix: &str,
-) -> Result<StreamWriteOutcome, String> {
-  let Some(next_total) = bytes_written.checked_add(len).filter(|&t| t <= max_total_bytes) else {
-    return Ok(StreamWriteOutcome::Overflow);
-  };
-  if len > 0 {
-    match tokio::time::timeout_at(deadline, tx.send(Ok(make_item()))).await {
-      Ok(Ok(())) => *bytes_written = next_total,
-      Ok(Err(_)) => return Ok(StreamWriteOutcome::Closed),
-      Err(_) => return Ok(StreamWriteOutcome::Timeout),
-    }
-  }
-  u32::try_from(len).map(StreamWriteOutcome::Written).map_err(|_| format!("{err_prefix} ({len} bytes) exceeds u32::MAX"))
-}

@@ -1,73 +1,12 @@
 use super::store::{HostHeapReservation, WasmStoreState, charge_host_call};
 use crate::{
-  WasmRpcCallerContext,
   abi::WasmLogLevel,
-  stores::{KvStore, VariablesStore},
-  wire::services::kv::{KvCasResult, KvListKeysPageResponse, KvSetEntry},
+  stores::KvStore,
+  wire::services::kv::{KvCasResult, KvSetEntry},
 };
 use std::sync::Arc;
 use wasmtime::component::{Linker, Resource, ResourceType, WasmList, WasmStr};
 use wasmtime_wasi::ResourceTable;
-trait HostConfigService {
-  fn get_var(&self, caller: &WasmRpcCallerContext, key: &str) -> Option<String>;
-  fn list_var_keys(&self, caller: &WasmRpcCallerContext) -> Vec<String>;
-}
-impl HostConfigService for VariablesStore {
-  fn get_var(&self, caller: &WasmRpcCallerContext, key: &str) -> Option<String> {
-    self.get(caller, key)
-  }
-  fn list_var_keys(&self, caller: &WasmRpcCallerContext) -> Vec<String> {
-    self.list_keys(caller)
-  }
-}
-trait HostKvService {
-  fn get(&self, store: &str, key: &str) -> Option<Vec<u8>>;
-  fn get_versioned_shared(&self, store: &str, key: &str) -> Option<(Arc<[u8]>, u64)>;
-  fn exists(&self, store: &str, key: &str) -> bool;
-  fn set(&self, store: String, key: String, value: Vec<u8>) -> Result<(), String>;
-  fn delete(&self, store: &str, key: &str) -> Result<bool, String>;
-  fn increment(&self, store: String, key: String, delta: i64) -> Result<i64, String>;
-  fn compare_and_swap(&self, store: String, key: String, expected_version: Option<u64>, value: Vec<u8>) -> Result<KvCasResult, String>;
-  fn list_keys_page(&self, store: &str, cursor: Option<&str>, max_bytes: usize) -> Result<KvListKeysPageResponse, String>;
-  fn get_many_bounded(&self, store: &str, keys: &[String], max_bytes: usize) -> Result<Vec<Option<Arc<[u8]>>>, String>;
-  fn set_many(&self, store: String, entries: Vec<KvSetEntry>, max_value_bytes: usize) -> Result<(), String>;
-  fn delete_many(&self, store: &str, keys: &[String]) -> Result<u32, String>;
-}
-impl HostKvService for KvStore {
-  fn get(&self, store: &str, key: &str) -> Option<Vec<u8>> {
-    KvStore::get(self, store, key)
-  }
-  fn get_versioned_shared(&self, store: &str, key: &str) -> Option<(Arc<[u8]>, u64)> {
-    KvStore::get_versioned_shared(self, store, key)
-  }
-  fn exists(&self, store: &str, key: &str) -> bool {
-    KvStore::exists(self, store, key)
-  }
-  fn set(&self, store: String, key: String, value: Vec<u8>) -> Result<(), String> {
-    KvStore::set(self, store, key, value, None)
-  }
-  fn delete(&self, store: &str, key: &str) -> Result<bool, String> {
-    KvStore::try_delete(self, store, key)
-  }
-  fn increment(&self, store: String, key: String, delta: i64) -> Result<i64, String> {
-    KvStore::increment(self, store, key, delta, None)
-  }
-  fn compare_and_swap(&self, store: String, key: String, expected_version: Option<u64>, value: Vec<u8>) -> Result<KvCasResult, String> {
-    KvStore::compare_and_swap(self, store, key, expected_version, value, None)
-  }
-  fn list_keys_page(&self, store: &str, cursor: Option<&str>, max_bytes: usize) -> Result<KvListKeysPageResponse, String> {
-    KvStore::list_keys_page(self, store, None, cursor, None, max_bytes)
-  }
-  fn get_many_bounded(&self, store: &str, keys: &[String], max_bytes: usize) -> Result<Vec<Option<Arc<[u8]>>>, String> {
-    KvStore::get_many_bounded(self, store, keys, max_bytes)
-  }
-  fn set_many(&self, store: String, entries: Vec<KvSetEntry>, max_value_bytes: usize) -> Result<(), String> {
-    KvStore::set_many(self, store, entries, Some(max_value_bytes))
-  }
-  fn delete_many(&self, store: &str, keys: &[String]) -> Result<u32, String> {
-    KvStore::delete_many(self, store, keys)
-  }
-}
 wasmtime::component::bindgen!({
   path: "wit/wasi-cloud",
   world: "wasi-cloud",
@@ -151,7 +90,7 @@ fn add_bounded_payload(total: &mut usize, add: usize, max: usize, kind: &str) ->
 fn add_bounded_pair_payload(total: &mut usize, a: usize, b: usize, max: usize, kind: &str) -> Result<(), String> {
   add_bounded_payload(total, a.checked_add(b).ok_or_else(|| format!("{kind} exceeds maximum allowed ({max} bytes)"))?, max, kind)
 }
-fn push_cas_resource(state: &mut WasmStoreState, store_name: String, key: String, kv: &dyn HostKvService) -> Result<Resource<WasiKvCas>, KvErr> {
+fn push_cas_resource(state: &mut WasmStoreState, store_name: String, key: String, kv: &KvStore) -> Result<Resource<WasiKvCas>, KvErr> {
   let entry = kv.get_versioned_shared(&store_name, &key);
   if let Some((ref value, _)) = entry {
     check_kv_len(state, "kv value", value.len())?;
@@ -191,20 +130,20 @@ fn lift_bounded_kv_bytes(store: &wasmtime::StoreContextMut<'_, WasmStoreState>, 
 fn config_get_str(state: &WasmStoreState, key: &str) -> Result<Option<String>, String> {
   check_payload_len(state, "config key", key.len())?;
   state.caller_context.check_variable(key)?;
-  let svc: &dyn HostConfigService = state.variables_store.as_ref().ok_or_else(|| "variables store is not attached".to_owned())?;
-  let value = svc.get_var(&state.caller_context, key);
+  let svc = state.variables_store.as_ref().ok_or_else(|| "variables store is not attached".to_owned())?;
+  let value = svc.get(&state.caller_context, key);
   if let Some(ref v) = value {
     check_payload_len(state, "config value", v.len())?;
   }
   Ok(value)
 }
 fn config_get_all(state: &WasmStoreState) -> Result<Vec<(String, String)>, String> {
-  let svc: &dyn HostConfigService = state.variables_store.as_ref().ok_or_else(|| "variables store is not attached".to_owned())?;
+  let svc = state.variables_store.as_ref().ok_or_else(|| "variables store is not attached".to_owned())?;
   let max = state.caller_context.max_payload_bytes();
-  let keys = svc.list_var_keys(&state.caller_context);
+  let keys = svc.list_keys(&state.caller_context);
   let (mut out, mut total) = (Vec::with_capacity(keys.len()), 0usize);
   for key in keys {
-    if let Some(val) = svc.get_var(&state.caller_context, &key) {
+    if let Some(val) = svc.get(&state.caller_context, &key) {
       add_bounded_pair_payload(&mut total, key.len(), val.len(), max, "config get-all payload")?;
       out.push((key, val));
     }
@@ -237,11 +176,11 @@ fn kv_bucket_get_str(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, key
 }
 fn kv_bucket_set(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, key: String, value: Vec<u8>) -> wasmtime::Result<Result<(), KvErr>> {
   let (store_name, kv) = try_kv!(resolve_kv_bucket(state, self_)?);
-  Ok(HostKvService::set(&kv, store_name, key, value).map_err(KvErr::Other))
+  Ok(kv.set(store_name, key, value, None).map_err(KvErr::Other))
 }
 fn kv_bucket_list_keys(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, cursor: Option<String>) -> wasmtime::Result<Result<KvKeyPage, KvErr>> {
   let (store_name, kv) = try_kv!(resolve_kv_bucket_ref(state, self_)?);
-  Ok(kv.list_keys_page(store_name, cursor.as_deref(), state.caller_context.max_payload_bytes()).map(|p| (p.keys, p.next_cursor)).map_err(KvErr::Other))
+  Ok(kv.list_keys_page(store_name, None, cursor.as_deref(), None, state.caller_context.max_payload_bytes()).map(|p| (p.keys, p.next_cursor)).map_err(KvErr::Other))
 }
 fn kv_cas_swap(state: &mut WasmStoreState, cas_res: Resource<WasiKvCas>, value: Vec<u8>) -> wasmtime::Result<CasOutcome> {
   let WasiKvCas { store_name, key, expected_version, current_value: _, _reservation } = state.wasi_table.delete(cas_res)?;
@@ -253,7 +192,7 @@ fn kv_cas_swap(state: &mut WasmStoreState, cas_res: Resource<WasiKvCas>, value: 
   let Some(kv) = state.kv_store.clone() else {
     return Ok(CasOutcome::StoreError(KvErr::NoSuchStore));
   };
-  match HostKvService::compare_and_swap(&kv, store_name.clone(), key.clone(), expected_version, value) {
+  match kv.compare_and_swap(store_name.clone(), key.clone(), expected_version, value, None) {
     Ok(KvCasResult::Swapped { .. }) => Ok(CasOutcome::Swapped),
     Ok(KvCasResult::Conflict { .. }) => Ok(match push_cas_resource(state, store_name, key, &kv) {
       Ok(res) => CasOutcome::Failed(res),
@@ -321,14 +260,14 @@ fn lift_bounded_kv_set_many(store: &mut wasmtime::StoreContextMut<'_, WasmStoreS
   }
   Ok(Ok(out))
 }
-fn resolve_kv_bucket_ref<'a>(state: &'a WasmStoreState, bucket: &Resource<WasiKvBucket>) -> wasmtime::Result<Result<(&'a str, &'a dyn HostKvService), KvErr>> {
+fn resolve_kv_bucket_ref<'a>(state: &'a WasmStoreState, bucket: &Resource<WasiKvBucket>) -> wasmtime::Result<Result<(&'a str, &'a KvStore), KvErr>> {
   let store_name = state.wasi_table.get(bucket)?.store_name.as_str();
   if state.caller_context.check_kv_store(store_name).is_err() {
     return Ok(Err(KvErr::AccessDenied));
   }
-  Ok(state.kv_store.as_ref().map(|kv| (store_name, kv as &dyn HostKvService)).ok_or(KvErr::NoSuchStore))
+  Ok(state.kv_store.as_ref().map(|kv| (store_name, kv)).ok_or(KvErr::NoSuchStore))
 }
-fn kv_with_key_ref<R>(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, key: &str, f: impl FnOnce(&dyn HostKvService, &str, &str) -> Result<R, KvErr>) -> wasmtime::Result<Result<R, KvErr>> {
+fn kv_with_key_ref<R>(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, key: &str, f: impl FnOnce(&KvStore, &str, &str) -> Result<R, KvErr>) -> wasmtime::Result<Result<R, KvErr>> {
   try_kv!(check_kv_len(state, "kv key", key.len()));
   let (store_name, kv) = try_kv!(resolve_kv_bucket_ref(state, self_)?);
   Ok(f(kv, store_name, key))
@@ -410,7 +349,7 @@ macro_rules! link_keyvalue_pkg {
         charge_kv!(store, "store", "bucket.delete");
         let k = key.to_str(&store)?;
         Ok((kv_with_key_ref(store.data(), &b, &k, |kv, s, k| {
-          kv.delete(s, k).map_err(KvErr::Other)?;
+          kv.try_delete(s, k).map_err(KvErr::Other)?;
           Ok(())
         })?
         .map_err(Error::from),))
@@ -437,7 +376,7 @@ macro_rules! link_keyvalue_pkg {
         charge_kv!(store, "atomics", "increment");
         let k = try_lift!(lift_bounded_kv_str(&store, key, "kv key")?);
         let (s, kv) = try_lift!(resolve_kv_bucket(store.data(), &b)?);
-        Ok((HostKvService::increment(&kv, s, k, delta).map_err(Error::Other),))
+        Ok((kv.increment(s, k, delta, None).map_err(Error::Other),))
       })?;
       inst.func_wrap("[static]cas.new", |mut store, (b, key): (Resource<WasiKvBucket>, WasmStr)| {
         charge_kv!(store, "atomics", "cas.new");
@@ -477,20 +416,20 @@ macro_rules! link_keyvalue_pkg {
         charge_kv!(store, "batch", "get-many");
         let keys = try_lift!(lift_bounded_kv_keys(&mut store, keys, "get_many")?);
         let (s, kv) = try_lift!(resolve_kv_bucket(store.data(), &b)?);
-        let vals = try_lift!(HostKvService::get_many_bounded(&kv, &s, &keys, store.data().caller_context.max_payload_bytes()).map_err(KvErr::Other));
+        let vals = try_lift!(kv.get_many_bounded(&s, &keys, store.data().caller_context.max_payload_bytes()).map_err(KvErr::Other));
         Ok((Ok::<_, Error>(keys.into_iter().zip(vals).map(|($k, $v)| $map_get_many).collect::<Vec<_>>()),))
       })?;
       inst.func_wrap("set-many", |mut store, (b, kvs): (Resource<WasiKvBucket>, WasmList<(WasmStr, WasmList<u8>)>)| {
         charge_kv!(store, "batch", "set-many");
         let entries = try_lift!(lift_bounded_kv_set_many(&mut store, kvs)?);
         let (s, kv) = try_lift!(resolve_kv_bucket(store.data(), &b)?);
-        Ok((HostKvService::set_many(&kv, s, entries, store.data().caller_context.max_payload_bytes()).map_err(Error::Other),))
+        Ok((kv.set_many(s, entries, Some(store.data().caller_context.max_payload_bytes())).map_err(Error::Other),))
       })?;
       inst.func_wrap("delete-many", |mut store, (b, keys): (Resource<WasiKvBucket>, WasmList<WasmStr>)| {
         charge_kv!(store, "batch", "delete-many");
         let keys = try_lift!(lift_bounded_kv_keys(&mut store, keys, "delete_many")?);
         let (s, kv) = try_lift!(resolve_kv_bucket(store.data(), &b)?);
-        Ok((HostKvService::delete_many(&kv, &s, &keys).map(|_| ()).map_err(Error::Other),))
+        Ok((kv.delete_many(&s, &keys).map(|_| ()).map_err(Error::Other),))
       })?;
     }
   }};

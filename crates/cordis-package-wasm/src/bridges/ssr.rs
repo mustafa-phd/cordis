@@ -491,29 +491,44 @@ fn check_ssr_quota<T>(table: &super::OwnedBridgeTable<T>, owner: Option<u64>, gl
   }
   Ok(())
 }
-#[allow(clippy::too_many_arguments)]
+struct SsrEntryOps<T, Resp> {
+  plugin_max: usize,
+  label: &'static str,
+  kind: &'static str,
+  table_ref: fn(&mut SsrInner) -> &mut super::OwnedBridgeTable<T>,
+  global_max: fn(&SsrInner) -> usize,
+  insert: fn(&mut SsrInner, &SsrState, u64, Option<u64>, T),
+  remove: fn(&mut SsrInner, &SsrState, u64) -> Option<super::OwnedBridgeEntry<T>>,
+  build_resp: fn(u64) -> Resp,
+}
 fn register_ssr_entry<T: 'static, Resp: serde::Serialize>(
-  bridge: &SsrBridge, caller: &crate::WasmRpcCallerContext, max_bytes: usize, plugin_max: usize, label: &'static str, kind: &'static str, entry: T,
-  find_dedup: impl FnOnce(&SsrInner, &T) -> Option<u64>, table_ref: impl Fn(&mut SsrInner) -> &mut super::OwnedBridgeTable<T>, global_max: impl FnOnce(&SsrInner) -> usize,
-  insert: fn(&mut SsrInner, &SsrState, u64, Option<u64>, T), remove: fn(&mut SsrInner, &SsrState, u64) -> Option<super::OwnedBridgeEntry<T>>, build_resp: impl Fn(u64) -> Resp,
+  bridge: &SsrBridge, caller: &crate::WasmRpcCallerContext, max_bytes: usize, ops: SsrEntryOps<T, Resp>, find_dedup: impl FnOnce(&SsrInner) -> Option<u64>,
+  build_entry: impl FnOnce(&SsrInner) -> Result<T, String>,
 ) -> Result<Vec<u8>, String> {
   let (id, encoded) = {
     let mut g = lock(&bridge.state.inner);
     if caller.is_reapply()
-      && let Some(existing_id) = find_dedup(&g, &entry)
+      && let Some(existing_id) = find_dedup(&g)
     {
       drop(g);
-      return encode_rpc_bounded(&build_resp(existing_id), max_bytes);
+      return encode_rpc_bounded(&(ops.build_resp)(existing_id), max_bytes);
     }
-    let gmax = global_max(&g);
-    check_ssr_quota(table_ref(&mut g), caller.owner_id(), gmax, plugin_max, kind)?;
+    let gmax = (ops.global_max)(&g);
+    check_ssr_quota((ops.table_ref)(&mut g), caller.owner_id(), gmax, ops.plugin_max, ops.kind)?;
     let id = bridge.state.next_id.fetch_add(1, Ordering::Relaxed);
-    let encoded = encode_rpc_bounded(&build_resp(id), max_bytes)?;
-    insert(&mut g, &bridge.state, id, caller.owner_id(), entry);
+    let encoded = encode_rpc_bounded(&(ops.build_resp)(id), max_bytes)?;
+    let entry = build_entry(&g)?;
+    (ops.insert)(&mut g, &bridge.state, id, caller.owner_id(), entry);
     (id, encoded)
   };
   let cleanup_state = Arc::clone(&bridge.state);
-  super::register_bridge_cleanup(super::BridgeCleanupTarget { ctx: caller.ctx(), state: &bridge.state, id, label, kind }, table_ref, move |g, id| remove(g, &cleanup_state, id), |_| {})?;
+  let remove = ops.remove;
+  super::register_bridge_cleanup(
+    super::BridgeCleanupTarget { ctx: caller.ctx(), state: &bridge.state, id, label: ops.label, kind: ops.kind },
+    ops.table_ref,
+    move |g, id| remove(g, &cleanup_state, id),
+    |_| {},
+  )?;
   Ok(encoded)
 }
 #[cfg(feature = "bridge-template")]
@@ -556,69 +571,64 @@ fn register_template_helper_entry(bridge: &SsrBridge, caller: &crate::WasmRpcCal
     None => req.helper_name,
   };
   let (helper_name, event_name) = (Arc::<str>::from(registered_name), Arc::<str>::from(req.event_name));
-  let (id, encoded) = {
-    let mut g = lock(&bridge.state.inner);
-    if caller.is_reapply()
-      && let Some(existing_id) = g.template_helper_dedup.get(&(caller.owner_id(), Arc::clone(&helper_name), Arc::clone(&event_name))).copied()
-    {
-      drop(g);
-      return encode_rpc_bounded(&RegisterTemplateHelperResponse { helper_id: existing_id }, max_bytes);
-    }
-    let gmax = g.max_global_template_helpers;
-    check_ssr_quota(&g.template_helpers, caller.owner_id(), gmax, caller.max_template_helpers_per_plugin(), "template helper")?;
-    if g.template_helpers_by_name.contains_key(helper_name.as_ref()) {
-      return Err(format!("template helper `{helper_name}` is already registered"));
-    }
-    let id = bridge.state.next_id.fetch_add(1, Ordering::Relaxed);
-    let encoded = encode_rpc_bounded(&RegisterTemplateHelperResponse { helper_id: id }, max_bytes)?;
-    let (rt_handle, ev_call, payload_limit, bridge_state) =
-      (tokio::runtime::Handle::current(), Arc::clone(&event_name), max_bytes.min(cordis_integrity::codec::DEFAULT_MAX_POSTCARD_BYTES), Arc::clone(&bridge.state));
-    svc.try_register_postcard_host_fn(helper_name.as_ref(), payload_limit, move |req_bytes| {
-      if req_bytes.len() > payload_limit {
-        return Err(format!("template helper request payload ({} bytes) exceeds maximum allowed ({payload_limit} bytes)", req_bytes.len()));
+  register_ssr_entry(
+    bridge,
+    caller,
+    max_bytes,
+    SsrEntryOps {
+      plugin_max: caller.max_template_helpers_per_plugin(),
+      label: "ssr:template-helper",
+      kind: "template helper",
+      table_ref: |g| &mut g.template_helpers,
+      global_max: |g| g.max_global_template_helpers,
+      insert: SsrInner::insert_template_helper,
+      remove: SsrInner::remove_template_helper,
+      build_resp: |helper_id| RegisterTemplateHelperResponse { helper_id },
+    },
+    |g| g.template_helper_dedup.get(&(caller.owner_id(), Arc::clone(&helper_name), Arc::clone(&event_name))).copied(),
+    |g| {
+      if g.template_helpers_by_name.contains_key(helper_name.as_ref()) {
+        return Err(format!("template helper `{helper_name}` is already registered"));
       }
-      let _guard = HelperReentryGuard::enter()?;
-      let handle = handle_slot.get().ok_or_else(|| "template helper plugin is no longer loaded".to_owned())?;
-      let ev = Arc::clone(&ev_call);
-      let inherited_stack = crate::runtime::current_active_plugin_stack().or_else(|| {
-        let stacks = lock(&bridge_state.active_render_stacks);
-        stacks.iter().rev().find(|(_, s)| s.count(handle.fiber_id()) > 0).or_else(|| stacks.last()).map(|(_, s)| s.clone())
-      });
-      let run_async = || {
-        rt_handle.block_on(tokio::time::timeout(
-          HELPER_CALL_TIMEOUT,
-          crate::runtime::with_inherited_plugin_stack(inherited_stack, IN_SSR_RENDER.scope(true, handle.call_service_bytes(SERVICE_SSR, &ev, req_bytes))),
-        ))
-      };
-      let outcome = match tokio::runtime::Handle::try_current() {
-        Ok(cur) if cur.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(run_async),
-        Ok(_) => {
-          if bridge_state.active_render_count.load(Ordering::Acquire) > 0 {
-            run_async()
-          } else {
-            return Err("template helper cannot block on a current-thread Tokio runtime".to_owned());
-          }
+      let (rt_handle, ev_call, payload_limit, bridge_state) =
+        (tokio::runtime::Handle::current(), Arc::clone(&event_name), max_bytes.min(cordis_integrity::codec::DEFAULT_MAX_POSTCARD_BYTES), Arc::clone(&bridge.state));
+      svc.try_register_postcard_host_fn(helper_name.as_ref(), payload_limit, move |req_bytes| {
+        if req_bytes.len() > payload_limit {
+          return Err(format!("template helper request payload ({} bytes) exceeds maximum allowed ({payload_limit} bytes)", req_bytes.len()));
         }
-        Err(_) => run_async(),
-      };
-      let resp = outcome.map_err(|_| "template helper call timed out".to_owned())?.map_err(|e| e.to_string())?;
-      if resp.len() > payload_limit {
-        return Err(format!("template helper response payload ({} bytes) exceeds maximum allowed ({payload_limit} bytes)", resp.len()));
-      }
-      Ok(resp)
-    })?;
-    let entry = TemplateHelperEntry { helper_name: Arc::clone(&helper_name), event_name, template_service: svc };
-    g.insert_template_helper(&bridge.state, id, caller.owner_id(), entry);
-    (id, encoded)
-  };
-  let cleanup_state = Arc::clone(&bridge.state);
-  super::register_bridge_cleanup(
-    super::BridgeCleanupTarget { ctx: caller.ctx(), state: &bridge.state, id, label: "ssr:template-helper", kind: "template helper" },
-    |g| &mut g.template_helpers,
-    move |g, id| SsrInner::remove_template_helper(g, &cleanup_state, id),
-    |_| {},
-  )?;
-  Ok(encoded)
+        let _guard = HelperReentryGuard::enter()?;
+        let handle = handle_slot.get().ok_or_else(|| "template helper plugin is no longer loaded".to_owned())?;
+        let ev = Arc::clone(&ev_call);
+        let inherited_stack = crate::runtime::current_active_plugin_stack().or_else(|| {
+          let stacks = lock(&bridge_state.active_render_stacks);
+          stacks.iter().rev().find(|(_, s)| s.count(handle.fiber_id()) > 0).or_else(|| stacks.last()).map(|(_, s)| s.clone())
+        });
+        let run_async = || {
+          rt_handle.block_on(tokio::time::timeout(
+            HELPER_CALL_TIMEOUT,
+            crate::runtime::with_inherited_plugin_stack(inherited_stack, IN_SSR_RENDER.scope(true, handle.call_service_bytes(SERVICE_SSR, &ev, req_bytes))),
+          ))
+        };
+        let outcome = match tokio::runtime::Handle::try_current() {
+          Ok(cur) if cur.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(run_async),
+          Ok(_) => {
+            if bridge_state.active_render_count.load(Ordering::Acquire) > 0 {
+              run_async()
+            } else {
+              return Err("template helper cannot block on a current-thread Tokio runtime".to_owned());
+            }
+          }
+          Err(_) => run_async(),
+        };
+        let resp = outcome.map_err(|_| "template helper call timed out".to_owned())?.map_err(|e| e.to_string())?;
+        if resp.len() > payload_limit {
+          return Err(format!("template helper response payload ({} bytes) exceeds maximum allowed ({payload_limit} bytes)", resp.len()));
+        }
+        Ok(resp)
+      })?;
+      Ok(TemplateHelperEntry { helper_name: Arc::clone(&helper_name), event_name: Arc::clone(&event_name), template_service: svc })
+    },
+  )
 }
 #[cfg(feature = "bridge-template")]
 fn redact_props_decode_err(err: cordis_integrity::codec::PostcardDecodeError) -> &'static str {
@@ -637,21 +647,23 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
       rpc_dispatch! {
         "ssr", method.as_str(), payload, max_bytes;
         "register_head_hook" (req: RegisterHeadHookRequest) => {
-          let entry = HeadHookEntry { priority: req.priority, event_name: Arc::from(req.event_name), handle_slot: caller.plugin_handle().cloned(), trusted: caller.is_trusted() };
+          let event_name: Arc<str> = Arc::from(req.event_name);
           register_ssr_entry(
             &bridge,
             &caller,
             max_bytes,
-            caller.max_head_hooks_per_plugin(),
-            "ssr:head-hook",
-            "head hook",
-            entry,
-            |g, e| g.head_hook_dedup.get(&(caller.owner_id(), e.priority, Arc::clone(&e.event_name))).copied(),
-            |g| &mut g.head_hooks,
-            |g| g.max_global_head_hooks,
-            SsrInner::insert_head_hook,
-            SsrInner::remove_head_hook,
-            |hook_id| RegisterHeadHookResponse { hook_id },
+            SsrEntryOps {
+              plugin_max: caller.max_head_hooks_per_plugin(),
+              label: "ssr:head-hook",
+              kind: "head hook",
+              table_ref: |g| &mut g.head_hooks,
+              global_max: |g| g.max_global_head_hooks,
+              insert: SsrInner::insert_head_hook,
+              remove: SsrInner::remove_head_hook,
+              build_resp: |hook_id| RegisterHeadHookResponse { hook_id },
+            },
+            |g| g.head_hook_dedup.get(&(caller.owner_id(), req.priority, Arc::clone(&event_name))).copied(),
+            |_| Ok(HeadHookEntry { priority: req.priority, event_name: Arc::clone(&event_name), handle_slot: caller.plugin_handle().cloned(), trusted: caller.is_trusted() }),
           )
         },
         "unregister_head_hook" (req: UnregisterHeadHookRequest) -> {
@@ -665,21 +677,23 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
           if let SlotProviderSource::Text(ref text) = req.source && text.len() > max_slot_bytes {
             return Err(format!("slot provider text payload ({} bytes) exceeds maximum allowed ({max_slot_bytes} bytes)", text.len()));
           }
-          let entry = SlotProviderEntry { priority: req.priority, slot_name: Arc::from(req.slot_name), source: StoredSlotSource::from(req.source), handle_slot: caller.plugin_handle().cloned() };
+          let (slot_name, source) = (Arc::<str>::from(req.slot_name), StoredSlotSource::from(req.source));
           register_ssr_entry(
             &bridge,
             &caller,
             max_bytes,
-            caller.max_slot_providers_per_plugin(),
-            "ssr:slot-provider",
-            "slot provider",
-            entry,
-            |g, e| g.slot_provider_dedup.get(&(caller.owner_id(), e.priority, Arc::clone(&e.slot_name), e.source.clone())).copied(),
-            |g| &mut g.slot_providers,
-            |g| g.max_global_slot_providers,
-            SsrInner::insert_slot_provider,
-            SsrInner::remove_slot_provider,
-            |slot_id| RegisterSlotProviderResponse { slot_id },
+            SsrEntryOps {
+              plugin_max: caller.max_slot_providers_per_plugin(),
+              label: "ssr:slot-provider",
+              kind: "slot provider",
+              table_ref: |g| &mut g.slot_providers,
+              global_max: |g| g.max_global_slot_providers,
+              insert: SsrInner::insert_slot_provider,
+              remove: SsrInner::remove_slot_provider,
+              build_resp: |slot_id| RegisterSlotProviderResponse { slot_id },
+            },
+            |g| g.slot_provider_dedup.get(&(caller.owner_id(), req.priority, Arc::clone(&slot_name), source.clone())).copied(),
+            |_| Ok(SlotProviderEntry { priority: req.priority, slot_name: Arc::clone(&slot_name), source: source.clone(), handle_slot: caller.plugin_handle().cloned() }),
           )
         },
         "unregister_slot_provider" (req: UnregisterSlotProviderRequest) -> {

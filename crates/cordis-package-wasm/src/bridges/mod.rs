@@ -61,9 +61,7 @@ pub use ssr::{SsrBridge, ssr_rpc_service};
 use table::MAX_DURATION_MS;
 #[cfg(any(feature = "bridge-server", feature = "bridge-ssr", feature = "bridge-timer"))]
 use table::OwnedBridgeEntry;
-use table::{
-  BridgeCleanupTarget, BridgeQuotaReservation, OwnedBridgeTable, StreamWriteOutcome, TaskAbortGuard, postcard_varint_len, register_bridge_cleanup, remove_owned_entry, send_bounded_stream_chunk,
-};
+use table::{BridgeCleanupTarget, BridgeQuotaReservation, OwnedBridgeTable, TaskAbortGuard, postcard_varint_len, register_bridge_cleanup, remove_owned_entry};
 #[cfg(feature = "bridge-timer")]
 pub use timer::timer_rpc_service;
 #[inline]

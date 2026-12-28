@@ -3187,8 +3187,8 @@ async fn wasi_http_trailers_end_to_end_forbidden_rejection_server_bridge_and_ext
     }
   }
   assert!(saw_trailer_err.as_deref().is_some_and(|m| m.contains("forbidden HTTP trailer")), "expected streaming body error citing forbidden HTTP trailer, got: {saw_trailer_err:?}");
-  let trailers_res = forbid_trailers_rx.await.expect("oneshot");
-  assert!(trailers_res.is_err(), "expected trailers receiver error on forbidden set-cookie trailer, got: {trailers_res:?}");
+  let trailers_err = forbid_trailers_rx.await.expect("oneshot").expect_err("expected trailers receiver error on forbidden set-cookie trailer");
+  assert!(matches!(trailers_err, cordis_package_wasm::WasiHttpErrorCode::HttpResponseIncomplete), "expected HttpResponseIncomplete on forbidden set-cookie trailer, got: {trailers_err:?}");
 
   // Server bridge forwards sanitized trailers into cordis_server::HttpResponseData::trailers().
   #[cfg(feature = "bridge-server")]

@@ -1823,7 +1823,9 @@ async fn local_fs_scope_concurrent_symlink_swap_never_escapes_confinement() {
   let caller = WasmRpcCallerContext::host();
 
   let stop = Arc::new(AtomicBool::new(false));
+  let swaps = Arc::new(std::sync::atomic::AtomicU64::new(0));
   let stop_bg = Arc::clone(&stop);
+  let swaps_bg = Arc::clone(&swaps);
   let sub_bg = sub.clone();
   let outside_bg = outside.clone();
   let swapper = std::thread::spawn(move || {
@@ -1832,7 +1834,9 @@ async fn local_fs_scope_concurrent_symlink_swap_never_escapes_confinement() {
       let _ = std::fs::remove_dir_all(&sub_bg);
       let _ = std::fs::remove_file(&sub_bg);
       if toggle {
-        let _ = std::os::unix::fs::symlink(&outside_bg, &sub_bg);
+        if std::os::unix::fs::symlink(&outside_bg, &sub_bg).is_ok() {
+          swaps_bg.fetch_add(1, Ordering::Release);
+        }
       } else {
         let _ = std::fs::create_dir(&sub_bg);
       }
@@ -1840,24 +1844,159 @@ async fn local_fs_scope_concurrent_symlink_swap_never_escapes_confinement() {
     }
   });
 
-  for i in 0..200u32 {
-    if let Ok(raw) = svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "sub/secret.txt".into() }).unwrap()).await {
-      let resp: ReadFileResponse = cordis_package_wasm::decode_postcard(&raw).unwrap();
+  while swaps.load(Ordering::Acquire) == 0 {
+    tokio::task::yield_now().await;
+  }
+
+  let mut access_denied_count = 0u64;
+  let is_denied = |res: &Result<Vec<u8>, String>| res.as_ref().is_err_and(|e| e.contains("access denied"));
+
+  for i in 0..2_000u32 {
+    let rd = svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "sub/secret.txt".into() }).unwrap()).await;
+    if let Ok(ref raw) = rd {
+      let resp: ReadFileResponse = cordis_package_wasm::decode_postcard(raw).unwrap();
       assert_ne!(resp.data, b"SECRET_OUTSIDE", "symlink race escaped on read_file at iter {i}");
     }
-    let _ = svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "sub/pwn.txt".into(), data: b"pwned".to_vec() }).unwrap()).await;
-    let _ = svc.call_with_context(&caller, "mkdir", encode_postcard(&MkdirRequest { path: "sub/escaped_dir".into(), recursive: false }).unwrap()).await;
-    let _ = svc.call_with_context(&caller, "remove", encode_postcard(&RemoveRequest { path: "sub/secret.txt".into(), recursive: false, force: false }).unwrap()).await;
-    let _ = svc.call_with_context(&caller, "rename", encode_postcard(&RenameRequest { from: "sub/secret.txt".into(), to: "escaped.txt".into() }).unwrap()).await;
+    access_denied_count += u64::from(is_denied(&rd));
+    access_denied_count +=
+      u64::from(is_denied(&svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "sub/pwn.txt".into(), data: b"pwned".to_vec() }).unwrap()).await));
+    access_denied_count += u64::from(is_denied(&svc.call_with_context(&caller, "mkdir", encode_postcard(&MkdirRequest { path: "sub/escaped_dir".into(), recursive: false }).unwrap()).await));
+    access_denied_count +=
+      u64::from(is_denied(&svc.call_with_context(&caller, "remove", encode_postcard(&RemoveRequest { path: "sub/secret.txt".into(), recursive: false, force: false }).unwrap()).await));
+    access_denied_count += u64::from(is_denied(&svc.call_with_context(&caller, "rename", encode_postcard(&RenameRequest { from: "sub/secret.txt".into(), to: "escaped.txt".into() }).unwrap()).await));
+    if i >= 199 && access_denied_count > 0 {
+      break;
+    }
   }
 
   stop.store(true, Ordering::Release);
   swapper.join().unwrap();
 
+  assert!(swaps.load(Ordering::Acquire) > 0, "swapper thread must have created symlinks");
+  assert!(access_denied_count > 0, "concurrent symlink swap test must observe at least one access denied error");
   assert_eq!(std::fs::read(outside.join("secret.txt")).unwrap(), b"SECRET_OUTSIDE", "outside secret file must remain intact");
   assert!(!outside.join("pwn.txt").exists(), "symlink race must never write outside sandbox");
   assert!(!outside.join("escaped_dir").exists(), "symlink race must never mkdir outside sandbox");
   assert!(!sandbox.join("escaped.txt").exists(), "symlink race must never rename outside file into sandbox");
+}
+
+#[cfg(all(unix, feature = "bridges"))]
+#[tokio::test]
+async fn local_fs_scope_non_write_symlinks_enforce_confinement() {
+  use cordis_fs::{Fs, LocalFs};
+  use cordis_package_wasm::bridges::{WasmFsScope, fs_rpc_service};
+  use cordis_package_wasm::wire::fs::{ReadDirRequest, ReadFileRequest, RemoveRequest, RenameRequest, StatRequest};
+
+  let tmp = TempDir::new("fs-non-write-symlink-confinement");
+  let (sandbox, outside) = (tmp.path().join("sandbox"), tmp.path().join("outside"));
+  std::fs::create_dir_all(&sandbox).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+  let outside_file = outside.join("secret.txt");
+  std::fs::write(&outside_file, b"OUTSIDE_SECRET").unwrap();
+  std::os::unix::fs::symlink(&outside_file, sandbox.join("leaf-link.txt")).unwrap();
+  std::os::unix::fs::symlink(&outside, sandbox.join("dir-link")).unwrap();
+
+  let fs = Fs::new();
+  let _m = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let scope = WasmFsScope::new(fs, url::Url::from_directory_path(&sandbox).unwrap()).unwrap();
+  let svc = fs_rpc_service(scope);
+  let caller = WasmRpcCallerContext::host();
+
+  // read_file and stat reject both leaf and intermediate symlinks.
+  for path in ["leaf-link.txt", "dir-link/secret.txt"] {
+    let rd = svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: path.into() }).unwrap()).await.unwrap_err();
+    assert!(rd.contains("access denied"), "read_file({path}) must be denied, got: {rd}");
+    let st = svc.call_with_context(&caller, "stat", encode_postcard(&StatRequest { path: path.into() }).unwrap()).await.unwrap_err();
+    assert!(st.contains("access denied"), "stat({path}) must be denied, got: {st}");
+  }
+
+  // read_dir rejects symlinked directory.
+  let rdd = svc.call_with_context(&caller, "read_dir", encode_postcard(&ReadDirRequest { path: "dir-link".into() }).unwrap()).await.unwrap_err();
+  assert!(rdd.contains("access denied"), "read_dir(dir-link) must be denied, got: {rdd}");
+
+  // rename rejects leaf symlink source and intermediate symlink source/dest.
+  for (from, to) in [("leaf-link.txt", "renamed.txt"), ("dir-link/secret.txt", "escaped.txt"), ("ok.txt", "dir-link/escaped.txt")] {
+    let rn = svc.call_with_context(&caller, "rename", encode_postcard(&RenameRequest { from: from.into(), to: to.into() }).unwrap()).await.unwrap_err();
+    assert!(rn.contains("access denied"), "rename({from} -> {to}) must be denied, got: {rn}");
+  }
+
+  // remove denies intermediate symlink traversal.
+  let rm_inter = svc.call_with_context(&caller, "remove", encode_postcard(&RemoveRequest { path: "dir-link/secret.txt".into(), recursive: false, force: false }).unwrap()).await.unwrap_err();
+  assert!(rm_inter.contains("access denied"), "remove(dir-link/secret.txt) must be denied, got: {rm_inter}");
+
+  // remove on a leaf symlink unlinks only the symlink itself without deleting the outside target.
+  svc.call_with_context(&caller, "remove", encode_postcard(&RemoveRequest { path: "leaf-link.txt".into(), recursive: false, force: false }).unwrap()).await.unwrap();
+  assert!(sandbox.join("leaf-link.txt").symlink_metadata().is_err(), "leaf symlink must be unlinked");
+  assert_eq!(std::fs::read(&outside_file).unwrap(), b"OUTSIDE_SECRET", "outside target file must remain intact");
+}
+
+#[cfg(feature = "bridges")]
+#[tokio::test(start_paused = true)]
+async fn fs_write_stream_idle_timeout_reaper_evicts_and_releases_quota() {
+  use cordis_fs::{Fs, LocalFs, MemoryFs};
+  use cordis_package_wasm::bridges::{WasmFsScope, fs_rpc_service};
+  use cordis_package_wasm::wire::fs::{ReadFileRequest, ReadFileResponse, WriteStreamChunkRequest, WriteStreamFinishRequest, WriteStreamOpenRequest, WriteStreamOpenResponse};
+
+  async fn verify_reaper(label: &str, scope: WasmFsScope) {
+    let svc = fs_rpc_service(scope);
+    let caller = WasmRpcCallerContext::host();
+
+    // Open all 16 allowed concurrent write streams and send NO further guest RPCs on them.
+    let mut ids = Vec::new();
+    for i in 0..16usize {
+      let raw = svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: format!("idle-{i}.bin") }).unwrap()).await.unwrap();
+      let resp: WriteStreamOpenResponse = cordis_package_wasm::decode_postcard(&raw).unwrap();
+      ids.push(resp.stream_id);
+    }
+
+    // 17th concurrent open must fail with quota exceeded.
+    let quota_err = svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "overflow.bin".into() }).unwrap()).await.unwrap_err();
+    assert!(quota_err.contains("write stream limit exceeded"), "{label}: expected quota error, got: {quota_err}");
+
+    // Advance mock time past the 30s idle timeout without sending any guest RPCs.
+    tokio::time::advance(Duration::from_secs(31)).await;
+    for _ in 0..32 {
+      tokio::task::yield_now().await;
+    }
+
+    // All 16 idle streams must have been actively reaped and evicted from the registry.
+    for id in &ids {
+      let chunk_err = svc.call_with_context(&caller, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: *id, chunk: b"late".to_vec() }).unwrap()).await.unwrap_err();
+      assert!(chunk_err.contains("not found or already closed"), "{label}: stream {id} must be evicted on chunk, got: {chunk_err}");
+      let fin_err = svc.call_with_context(&caller, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: *id }).unwrap()).await.unwrap_err();
+      assert!(fin_err.contains("not found"), "{label}: stream {id} must be evicted on finish, got: {fin_err}");
+    }
+
+    // Quota is now released: opening, writing, and finishing a new stream succeeds.
+    let raw = svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "fresh.bin".into() }).unwrap()).await.unwrap();
+    let fresh: WriteStreamOpenResponse = cordis_package_wasm::decode_postcard(&raw).unwrap();
+    svc.call_with_context(&caller, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: fresh.stream_id, chunk: b"reaped-ok".to_vec() }).unwrap()).await.unwrap();
+    svc.call_with_context(&caller, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: fresh.stream_id }).unwrap()).await.unwrap();
+
+    // Fresh file is readable and timed-out idle file was never committed.
+    let read_raw = svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "fresh.bin".into() }).unwrap()).await.unwrap();
+    let read_resp: ReadFileResponse = cordis_package_wasm::decode_postcard(&read_raw).unwrap();
+    assert_eq!(read_resp.data, b"reaped-ok", "{label}: fresh.bin content mismatch");
+    let idle_err = svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "idle-0.bin".into() }).unwrap()).await.unwrap_err();
+    assert!(idle_err.contains("NotFound") || idle_err.contains("not found") || idle_err.contains("No such file"), "{label}: idle-0.bin must not exist, got: {idle_err}");
+  }
+
+  // 1. LocalFs backend
+  let tmp = TempDir::new("fs-write-stream-reaper-local");
+  let local_fs = Fs::new();
+  let _ml = local_fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let local_scope = WasmFsScope::new(local_fs, url::Url::from_directory_path(tmp.path()).unwrap()).unwrap();
+  verify_reaper("LocalFs", local_scope).await;
+  assert_eq!(std::fs::read(tmp.path().join("fresh.bin")).unwrap(), b"reaped-ok");
+  assert!(!tmp.path().join("idle-0.bin").exists(), "timed-out LocalFs write stream must not commit partial file");
+
+  // 2. MemoryFs backend
+  let mem_fs = Fs::new();
+  let _mm = mem_fs.mount("mem:///", Arc::new(MemoryFs::new())).unwrap();
+  let mem_root = url::Url::parse("mem:///reaper/").unwrap();
+  mem_fs.mkdir(mem_root.clone()).await.unwrap();
+  let mem_scope = WasmFsScope::new(mem_fs, mem_root).unwrap();
+  verify_reaper("MemoryFs", mem_scope).await;
 }
 
 #[cfg(feature = "bridges")]
