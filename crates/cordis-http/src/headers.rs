@@ -118,8 +118,15 @@ impl HttpHeaders {
       if append { self.append_str(k, clean.as_ref()) } else { self.set_str(k, clean.as_ref()) }
     });
   }
-  pub(crate) fn has_ae_or_range(&self) -> bool {
-    self.contains("accept-encoding") || self.contains("range")
+  pub(crate) fn apply_auto_accept_encoding(&mut self, enabled: bool) -> bool {
+    let apply = enabled && !self.contains("accept-encoding") && !self.contains("range");
+    if apply {
+      #[cfg(not(target_arch = "wasm32"))]
+      self.set_ntex_header(ACCEPT_ENCODING, HeaderValue::from_static(AUTO_ACCEPT_ENCODING));
+      #[cfg(target_arch = "wasm32")]
+      self.set_str("accept-encoding", AUTO_ACCEPT_ENCODING);
+    }
+    apply
   }
   pub(crate) fn set_if_absent(&mut self, k: &str, v: &str) {
     (!self.contains(k)).then(|| self.set_str(k, v));
@@ -160,9 +167,6 @@ impl HttpHeaders {
   }
   pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
     self.map.iter().filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s)))
-  }
-  pub(crate) fn set_auto_accept_encoding(&mut self) {
-    self.set_ntex_header(ACCEPT_ENCODING, HeaderValue::from_static(AUTO_ACCEPT_ENCODING));
   }
   pub(crate) fn as_ntex(&self) -> &ntex::http::HeaderMap {
     &self.map
@@ -236,9 +240,6 @@ impl HttpHeaders {
   }
   pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
     self.map.iter().flat_map(|(k, vs)| vs.iter().map(move |v| (k.as_str(), v.as_str())))
-  }
-  pub(crate) fn set_auto_accept_encoding(&mut self) {
-    self.set_str("accept-encoding", AUTO_ACCEPT_ENCODING);
   }
   fn set_str_mode(&mut self, k: &str, v: &str, append: bool) {
     self.set_owned(k, v.to_owned(), append)

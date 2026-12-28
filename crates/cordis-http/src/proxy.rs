@@ -1,3 +1,4 @@
+use crate::addr::{parse_bracketed_ipv6, parse_port_bytes, split_host_port};
 use crate::url::{LOWER_HOST_BYTE, TlsSlotCache, sanitize_parsed_url, sanitize_url};
 use crate::{error::ConfigValidationError, error::HttpError, security::normalize_hostname, security::normalize_hostname_cow, security::normalize_ip};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -175,24 +176,6 @@ impl IpRange {
       IpNet::V6(v6) if v6.prefix_len() >= 96 => v6.network().to_ipv4_mapped().map_or(IpNet::V6(v6), |v4| Self::new(IpAddr::V4(v4), v6.prefix_len() - 96).0),
       other => other,
     }))
-  }
-}
-#[inline(always)]
-pub fn parse_port_bytes(b: &[u8]) -> Option<u16> {
-  cordis_integrity::parse_ascii_u64(b).and_then(|v| u16::try_from(v).ok())
-}
-pub fn parse_bracketed_ipv6(s: &str) -> Option<(Ipv6Addr, Option<u16>)> {
-  let rest = s.strip_prefix('[')?;
-  let end = memchr::memchr(b']', rest.as_bytes())?;
-  let (inner, after) = (&rest[..end], &rest[end + 1..]);
-  let port = if after.is_empty() { None } else { Some(parse_port_bytes(after.strip_prefix(':')?.as_bytes())?) };
-  Some((inner.parse().ok()?, port))
-}
-pub fn split_host_port(s: &str) -> Option<(&str, Option<u16>)> {
-  match s.rsplit_once(':') {
-    Some((h, p)) if !h.contains(':') => Some((h, Some(parse_port_bytes(p.as_bytes())?))),
-    Some(_) => None,
-    None => Some((s, None)),
   }
 }
 fn merge_cidr_ranges<T: Copy + Ord>(mut ranges: Vec<(T, T)>, sat_add_one: fn(T) -> T) -> Vec<(T, T)> {

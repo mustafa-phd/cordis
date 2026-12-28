@@ -1,8 +1,8 @@
 mod dispatch;
 mod ntex;
+pub(crate) mod router;
 use crate::request::{AppStateMap, Request, RoutePath};
 use crate::response::{HttpResponseData, Response};
-use crate::router::{CompiledRouteTable, PrefixIndex, RouteTable, UrlParam, prefix_from_path};
 #[cfg(feature = "tls")]
 use crate::tls::build_ntex_tls_server_config;
 use crate::{extract::Handler, protocol::*, wasm::*};
@@ -11,6 +11,7 @@ use cordis_core::lock::{lock, read, write};
 use cordis_core::{Context, EffectOutput, FastBuildHasher, Service};
 use futures_util::future::BoxFuture;
 pub(crate) use ntex::NtexPayloadHandle;
+use router::{CompiledRouteTable, PrefixIndex, RouteTable, UrlParam, prefix_from_path};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::{any::TypeId, collections::HashMap, future::Future, time::Duration};

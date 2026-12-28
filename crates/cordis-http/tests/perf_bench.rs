@@ -368,7 +368,6 @@ fn perf_bench_bytes_bridge() {
       let body = RequestBody::from(black_box(src_str.as_str()));
       let nb = match body {
         RequestBody::Bytes { data, .. } => bytes_to_native(data),
-        RequestBody::NativeBytes { data, .. } => data,
         _ => unreachable!(),
       };
       black_box(nb);
@@ -377,7 +376,6 @@ fn perf_bench_bytes_bridge() {
       let body = black_box(&replay_text).clone();
       let nb = match body {
         RequestBody::Bytes { data, .. } => bytes_to_native(data),
-        RequestBody::NativeBytes { data, .. } => data,
         _ => unreachable!(),
       };
       black_box(nb);
@@ -386,7 +384,6 @@ fn perf_bench_bytes_bridge() {
       let body = black_box(&replay_vec).clone();
       let nb = match body {
         RequestBody::Bytes { data, .. } => bytes_to_native(data),
-        RequestBody::NativeBytes { data, .. } => data,
         _ => unreachable!(),
       };
       black_box(nb);

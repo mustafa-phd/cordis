@@ -114,6 +114,7 @@ pub(crate) fn hash_ascii_lower(s: &str, h: &mut impl std::hash::Hasher) {
     h.write(&buf[..chunk.len()]);
   }
 }
+mod addr;
 mod body;
 mod client;
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
@@ -128,6 +129,7 @@ mod settings;
 mod transport;
 mod url;
 pub use self as config;
+pub use addr::{parse_bracketed_ipv6, parse_ip, parse_port_bytes, split_host_port};
 pub use body::{BoxByteStream, ChunkBatch, CompressionEncoding, HttpRequestMeta, HttpResponse, HttpVersion, RequestBody, ResponseBody, iter_content_encoding_tokens};
 #[cfg(not(target_arch = "wasm32"))]
 pub use body::{BoxNativeByteStream, NativeBytesWriter, bytes_to_native, native_to_bytes};
@@ -140,7 +142,7 @@ pub use headers::{
   validate_authority_and_host, validate_http_headers,
 };
 pub use multipart::{Form, Part};
-pub use proxy::{HostPatternSet, IpRange, ProxyConfig, ResolvedProxy, parse_bracketed_ipv6, parse_port_bytes, split_host_port};
+pub use proxy::{HostPatternSet, IpRange, ProxyConfig, ResolvedProxy};
 pub use retry::{
   ResolvedRetryPolicy, RetryBudgetConfig, RetryClassifier, RetryConfig, RetryDecision, compute_backoff_delay, compute_backoff_delay_with_random, parse_retry_after, parse_retry_after_at,
   resolve_retry_policy,

@@ -518,7 +518,7 @@ enum RouteLocation {
   Exact(String),
   Dynamic(Vec<CompiledSeg>),
 }
-pub(crate) enum RouteLookup<'a, E> {
+pub(super) enum RouteLookup<'a, E> {
   Single(&'a E, Option<MatchedParams>),
   Matched(Vec<MatchedEntry<'a, E>>),
   MethodNotAllowed(Cow<'static, str>),
@@ -526,7 +526,7 @@ pub(crate) enum RouteLookup<'a, E> {
   NotFound,
 }
 #[derive(Clone)]
-pub(crate) struct RouteTable<E> {
+pub(super) struct RouteTable<E> {
   exact: RouteMap<String, ExactPathEntry<E>>,
   dyn_root: DynamicRadixNode<E>,
   dyn_count: usize,
@@ -569,7 +569,7 @@ impl<E: Clone> RouteTable<E> {
       RouteLocation::Exact(key)
     }
   }
-  pub(crate) fn insert(&mut self, id: u64, method: String, pattern: &str, desc: Arc<protocol::RouteDescriptor>, entry: E) {
+  pub(super) fn insert(&mut self, id: u64, method: String, pattern: &str, desc: Arc<protocol::RouteDescriptor>, entry: E) {
     let rp = RoutePath::new(pattern);
     let (raw_segs, method_mask) = (path_segs(rp.as_str()), method_bit(&method));
     let (mut parsed, mut opt_indices) = (Vec::with_capacity(raw_segs.len()), Vec::new());
@@ -609,7 +609,7 @@ impl<E: Clone> RouteTable<E> {
     self.index.insert(id, locs);
     self.descriptors.insert(id, desc);
   }
-  pub(crate) fn remove(&mut self, id: u64) -> bool {
+  pub(super) fn remove(&mut self, id: u64) -> bool {
     let Some(locs) = self.index.remove(&id) else { return false };
     if let Some(desc) = self.descriptors.remove(&id) {
       let protocol::RouteKind::Http { ref method } = desc.kind;
@@ -636,10 +636,10 @@ impl<E: Clone> RouteTable<E> {
     }
     true
   }
-  pub(crate) fn descriptors(&self) -> Vec<protocol::RouteDescriptor> {
+  pub(super) fn descriptors(&self) -> Vec<protocol::RouteDescriptor> {
     self.descriptors.values().map(|d| (**d).clone()).collect()
   }
-  pub(crate) fn compile_snapshot(&self) -> CompiledRouteTable<E> {
+  pub(super) fn compile_snapshot(&self) -> CompiledRouteTable<E> {
     let (mut exact, mut exact_len_mask, mut cap) = (RouteMap::with_capacity_and_hasher(self.exact.len(), FastBuildHasher::default()), 0u64, Vec::new());
     for (k, slot) in &self.exact {
       let full_key: Box<str> = if k.is_empty() { Box::from("/") } else { format!("/{k}").into_boxed_str() };
@@ -673,7 +673,7 @@ fn hits_into_lookup<'s, E>(mut hits: Vec<(u64, &'s E, Option<MatchedParams>)>, s
   }
 }
 #[derive(Clone)]
-pub(crate) struct CompiledRouteTable<E> {
+pub(super) struct CompiledRouteTable<E> {
   exact: RouteMap<Box<str>, CompiledExactEntry<E>>,
   exact_len_mask: u64,
   dyn_root: CompiledNode<E>,
@@ -688,16 +688,16 @@ impl<E> Default for CompiledRouteTable<E> {
   }
 }
 impl<E> CompiledRouteTable<E> {
-  pub(crate) fn named_index(&self) -> Option<&Arc<NamedRouteIndex>> {
+  pub(super) fn named_index(&self) -> Option<&Arc<NamedRouteIndex>> {
     self.named.as_ref()
   }
-  pub(crate) fn url_for<I: IntoIterator<Item = P>, P: UrlParam>(&self, name: &str, params: I) -> Res<String> {
+  pub(super) fn url_for<I: IntoIterator<Item = P>, P: UrlParam>(&self, name: &str, params: I) -> Res<String> {
     self.named.as_ref().map_or_else(|| Err(NamedRouteIndex::unknown_route_err(name)), |idx| idx.url_for(name, params))
   }
-  pub(crate) fn descriptors(&self) -> Vec<protocol::RouteDescriptor> {
+  pub(super) fn descriptors(&self) -> Vec<protocol::RouteDescriptor> {
     self.descriptors.iter().map(|d| (**d).clone()).collect()
   }
-  pub(crate) fn server_allow_header(&self) -> Cow<'static, str> {
+  pub(super) fn server_allow_header(&self) -> Cow<'static, str> {
     format_allow_header_from_mask(self.all_methods_mask | M_OPTIONS | if (self.all_methods_mask & M_ALL) != 0 { M_GET | M_HEAD | M_POST | M_PUT | M_PATCH | M_DELETE } else { 0 })
   }
   fn lookup_other_methods<'s>(other_mask: u16, has_route_check: bool, collect: impl FnOnce() -> Vec<MatchedEntry<'s, E>>) -> RouteLookup<'s, E> {
@@ -710,7 +710,7 @@ impl<E> CompiledRouteTable<E> {
     bail_if!((ex.mask & !M_ALL) == 0, Vec::new());
     ex.routes.iter().filter(|r| r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, method)).map(|r| (r.id, &r.entry, None)).collect()
   }
-  pub(crate) fn other_methods_for_path<'s>(&'s self, method: &str, path: &str) -> Vec<MatchedEntry<'s, E>> {
+  pub(super) fn other_methods_for_path<'s>(&'s self, method: &str, path: &str) -> Vec<MatchedEntry<'s, E>> {
     let (req_mask, exact_hit) = (request_match_mask(method), self.lookup_exact(path));
     match exact_hit {
       Some(ex) if !ex.has_dynamic_overlap => Self::exact_other_methods(ex, req_mask, method),
@@ -764,7 +764,7 @@ impl<E> CompiledRouteTable<E> {
     list
   }
   #[inline]
-  pub(crate) fn lookup<'s>(&'s self, method: &str, path: &str, has_route_check: bool) -> RouteLookup<'s, E> {
+  pub(super) fn lookup<'s>(&'s self, method: &str, path: &str, has_route_check: bool) -> RouteLookup<'s, E> {
     let (req_mask, exact_hit) = (request_match_mask(method), self.lookup_exact(path));
     if let Some(ex) = exact_hit.filter(|ex| !ex.has_dynamic_overlap) {
       if (ex.mask & req_mask) != 0 {
@@ -794,17 +794,17 @@ impl<E> CompiledRouteTable<E> {
   }
 }
 #[derive(Clone, Default)]
-pub(crate) struct PrefixIndex {
+pub(super) struct PrefixIndex {
   by_prefix: RouteMap<String, BTreeSet<u64>>,
   entries: RouteMap<u64, String>,
 }
 impl PrefixIndex {
-  pub(crate) fn insert(&mut self, id: u64, prefix: &str) {
+  pub(super) fn insert(&mut self, id: u64, prefix: &str) {
     let key = path_segs(RoutePath::new(prefix).as_str()).join("/");
     self.by_prefix.entry(key.clone()).or_default().insert(id);
     self.entries.insert(id, key);
   }
-  pub(crate) fn remove(&mut self, id: u64) {
+  pub(super) fn remove(&mut self, id: u64) {
     if let Some(key) = self.entries.remove(&id)
       && let Some(ids) = self.by_prefix.get_mut(&key)
     {
@@ -812,7 +812,7 @@ impl PrefixIndex {
       ids.is_empty().then(|| self.by_prefix.remove(&key));
     }
   }
-  pub(crate) fn match_longest_first(&self, path: &str) -> Vec<u64> {
+  pub(super) fn match_longest_first(&self, path: &str) -> Vec<u64> {
     let (norm, mut out) = (normalize_trimmed(trim_path_slashes(path)), Vec::new());
     let mut cur = Some(norm.as_ref());
     while let Some(k) = cur {

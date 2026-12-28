@@ -56,6 +56,29 @@ fn parse_headers_grow<'a, T>(mut run: impl for<'b> FnMut(&'b mut [httparse::Head
     }
   }
 }
+fn scan_framing_headers(headers: &[httparse::Header<'_>], forbid_body: bool, check_te: bool) -> io::Result<(Option<u64>, bool)> {
+  let (mut cl, mut chunked) = (None::<u64>, false);
+  for h in headers {
+    if h.name.eq_ignore_ascii_case("content-length") {
+      ensure!(!forbid_body, inv("forbidden Content-Length in 2xx proxy CONNECT response"));
+      let n = parse_content_length(h.value).ok_or_else(|| inv("invalid Content-Length"))?;
+      ensure!(cl.replace(n).is_none() && !chunked, inv("conflicting Content-Length"));
+    } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
+      ensure!(!forbid_body, inv("forbidden Transfer-Encoding in 2xx proxy CONNECT response"));
+      if check_te {
+        let v = std::str::from_utf8(h.value).map_err(|_| inv("invalid Transfer-Encoding"))?.trim();
+        ensure!(!chunked && v.eq_ignore_ascii_case("chunked"), inv("unsupported Transfer-Encoding"));
+        ensure!(cl.is_none(), inv("conflicting Transfer-Encoding"));
+        chunked = true;
+      }
+    }
+  }
+  Ok((cl, chunked))
+}
+fn check_no_bare_lf(bytes: &[u8], msg: &'static str) -> io::Result<()> {
+  ensure!(!memchr::memchr_iter(b'\n', bytes).any(|i| i == 0 || bytes[i - 1] != b'\r'), inv(msg));
+  Ok(())
+}
 #[derive(Debug)]
 enum ProxyWritePhase {
   Head,
@@ -78,8 +101,7 @@ impl FilterLayer for ProxyOriginPrefix {
     let mut res = Ok(());
     buf.with_write_buffers(|src, dst| {
       res = (|| -> io::Result<()> {
-        let mut guard = self.state.borrow_mut();
-        let (phase, buf) = &mut *guard;
+        let (phase, buf) = &mut *self.state.borrow_mut();
         while !src.is_empty() || !buf.is_empty() {
           if let ProxyWritePhase::Body { rem, chunked } = phase {
             let cap = usize::try_from(*rem).unwrap_or(usize::MAX);
@@ -102,19 +124,7 @@ impl FilterLayer for ProxyOriginPrefix {
                 let mut req = httparse::Request::new(hdrs);
                 Ok(match req.parse(buf)? {
                   httparse::Status::Partial => httparse::Status::Partial,
-                  httparse::Status::Complete(head_len) => httparse::Status::Complete((
-                    head_len,
-                    req.headers.iter().try_fold((None::<u64>, false), |(mut cl, mut chunked), h| {
-                      if h.name.eq_ignore_ascii_case("content-length") {
-                        let n = parse_content_length(h.value).ok_or_else(|| inv("invalid Content-Length"))?;
-                        ensure!(cl.replace(n).is_none() && !chunked, inv("conflicting Content-Length"));
-                      } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
-                        let v = std::str::from_utf8(h.value).map_err(|_| inv("invalid Transfer-Encoding"))?.trim();
-                        (ensure!(!chunked && v.eq_ignore_ascii_case("chunked"), inv("unsupported Transfer-Encoding")), ensure!(cl.is_none(), inv("conflicting Transfer-Encoding")), chunked = true);
-                      }
-                      Ok((cl, chunked))
-                    }),
-                  )),
+                  httparse::Status::Complete(head_len) => httparse::Status::Complete((head_len, scan_framing_headers(req.headers, false, true))),
                 })
               }) {
                 Ok(httparse::Status::Complete((head_len, r))) if head_len <= MAX_HEAD_BYTES => r.map(|(cl, ch)| Some((head_len, cl, ch)))?,
@@ -143,9 +153,7 @@ impl FilterLayer for ProxyOriginPrefix {
               _ => return Err(inv("invalid HTTP chunk size")),
             },
             ProxyWritePhase::ChunkCrLf => {
-              if buf.len() < 2 {
-                break;
-              }
+              bail_if!(buf.len() < 2, Ok(()));
               ensure!(&buf[..2] == b"\r\n", inv("invalid HTTP chunk terminator"));
               dst.extend_from_slice(b"\r\n");
               buf.drain(..2);
@@ -159,7 +167,9 @@ impl FilterLayer for ProxyOriginPrefix {
               ensure!(lf > 0 && buf[lf - 1] == b'\r', inv("invalid trailer line ending"));
               dst.extend_from_slice(&buf[..=lf]);
               buf.drain(..=lf);
-              (lf == 1).then(|| *phase = ProxyWritePhase::Head);
+              if lf == 1 {
+                *phase = ProxyWritePhase::Head;
+              }
             }
             ProxyWritePhase::Body { .. } => {}
           }
@@ -177,8 +187,7 @@ impl Decoder for ConnectCodec {
   fn decode(&self, src: &mut NtexBytesMut) -> Result<Option<Self::Item>, Self::Error> {
     let scan = &src[..src.len().min(MAX_HEAD_BYTES)];
     let head_end = memchr::memchr_iter(b'\n', scan).find_map(|i| (i >= 3 && &scan[i - 3..=i] == b"\r\n\r\n").then_some(i - 3));
-    let prefix = head_end.map_or(scan, |end| &scan[..end]);
-    ensure!(!memchr::memchr_iter(b'\n', prefix).any(|i| i == 0 || prefix[i - 1] != b'\r'), inv("bare LF in proxy CONNECT response"));
+    check_no_bare_lf(head_end.map_or(scan, |end| &scan[..end]), "bare LF in proxy CONNECT response")?;
     let Some(end) = head_end else {
       return if src.len() > MAX_HEAD_BYTES { Err(wire_io_err(io::ErrorKind::InvalidData, HttpErrorCode::HeaderSectionTooLarge, "proxy CONNECT response header too large")) } else { Ok(None) };
     };
@@ -187,18 +196,10 @@ impl Decoder for ConnectCodec {
       let mut resp = httparse::Response::new(hdrs);
       Ok(match resp.parse(head_bytes)? {
         httparse::Status::Partial => httparse::Status::Partial,
-        httparse::Status::Complete(n) => httparse::Status::Complete((|| {
+        httparse::Status::Complete(n) => httparse::Status::Complete((|| -> io::Result<_> {
           let code = resp.code.and_then(|c| StatusCode::from_u16(c).ok()).ok_or_else(|| inv("invalid HTTP status code in proxy CONNECT response"))?;
           let reason = resp.reason.filter(|s| is_valid_http_field_value(s)).ok_or_else(|| inv("malformed proxy CONNECT response"))?.trim().to_owned();
-          let (is_success, mut saw_cl) = (code.is_success(), false);
-          for h in resp.headers.iter() {
-            if h.name.eq_ignore_ascii_case("content-length") {
-              ensure!(!is_success, inv("forbidden Content-Length in 2xx proxy CONNECT response"));
-              (ensure!(!saw_cl && parse_content_length(h.value).is_some(), inv("invalid or duplicate Content-Length in proxy CONNECT response")), saw_cl = true);
-            } else if is_success && h.name.eq_ignore_ascii_case("transfer-encoding") {
-              return Err(inv("forbidden Transfer-Encoding in 2xx proxy CONNECT response"));
-            }
-          }
+          scan_framing_headers(resp.headers, code.is_success(), false)?;
           Ok((n, code.as_u16(), reason))
         })()),
       })

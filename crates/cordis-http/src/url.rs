@@ -1,4 +1,4 @@
-use crate::{error::HttpError, proxy::parse_port_bytes};
+use crate::{addr::parse_port_bytes, error::HttpError};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{borrow::Cow, cell::Cell, cell::RefCell};
 use url::Url;

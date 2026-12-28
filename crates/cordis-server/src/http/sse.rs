@@ -1,25 +1,15 @@
-#[cfg(not(target_arch = "wasm32"))]
-use crate::NativeBytes;
 use crate::Res;
 use crate::protocol::ServerError;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use std::time::Duration;
 
-#[cfg(not(target_arch = "wasm32"))]
-type SseBytes = NativeBytes;
-#[cfg(not(target_arch = "wasm32"))]
-type SseBytesMut = ntex::util::BytesMut;
-#[cfg(target_arch = "wasm32")]
-type SseBytes = Bytes;
-#[cfg(target_arch = "wasm32")]
-type SseBytesMut = bytes::BytesMut;
 use cordis_integrity::ascii::{fmt_u128, has_zero_byte};
 const CR_MASK: u64 = u64::from_ne_bytes([b'\r'; 8]);
 const LF_MASK: u64 = u64::from_ne_bytes([b'\n'; 8]);
 pub const SSE_CONTENT_TYPE: &str = "text/event-stream";
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SseEvent {
-  buf: SseBytesMut,
+  buf: BytesMut,
 }
 impl SseEvent {
   #[inline]
@@ -41,13 +31,13 @@ impl SseEvent {
     Ok(self)
   }
   #[inline]
-  fn into_frame(mut self) -> SseBytes {
+  fn into_frame(mut self) -> Bytes {
     self.buf.extend_from_slice(b"\n");
     self.buf.freeze()
   }
   #[inline]
   pub fn new() -> Self {
-    Self { buf: SseBytesMut::with_capacity(256) }
+    Self { buf: BytesMut::with_capacity(256) }
   }
   #[inline]
   pub fn event(self, name: impl AsRef<str>) -> Res<Self> {
@@ -68,9 +58,6 @@ impl SseEvent {
   }
   #[inline]
   pub fn into_bytes(self) -> Bytes {
-    #[cfg(not(target_arch = "wasm32"))]
-    return cordis_http::native_to_bytes(self.into_frame());
-    #[cfg(target_arch = "wasm32")]
     self.into_frame()
   }
   #[inline]
@@ -91,28 +78,22 @@ impl SseEvent {
   }
   #[cfg(feature = "json")]
   pub fn json_data<T: serde::Serialize>(mut self, data: T) -> Res<Self> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      self.buf.reserve(72);
-      self.buf.extend_from_slice(b"data: ");
-      let mut w = cordis_http::NativeBytesWriter(self.buf);
-      serde_json::to_writer(&mut w, &data).map_err(|e| ServerError::internal(format!("SSE JSON error: {e}")))?;
-      self.buf = w.0;
-      self.buf.extend_from_slice(b"\n");
-      Ok(self)
-    }
-    #[cfg(target_arch = "wasm32")]
-    Ok(self.data(serde_json::to_string(&data).map_err(|e| ServerError::internal(format!("SSE JSON error: {e}")))?))
+    use bytes::BufMut;
+    self.buf.reserve(72);
+    self.buf.extend_from_slice(b"data: ");
+    serde_json::to_writer((&mut self.buf).writer(), &data).map_err(|e| ServerError::internal(format!("SSE JSON error: {e}")))?;
+    self.buf.extend_from_slice(b"\n");
+    Ok(self)
   }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseKeepAlive {
   interval: Duration,
-  frame: SseBytes,
+  frame: Bytes,
 }
 impl Default for SseKeepAlive {
   fn default() -> Self {
-    Self { interval: Duration::from_secs(15), frame: SseBytes::from_static(b":\n\n") }
+    Self { interval: Duration::from_secs(15), frame: Bytes::from_static(b":\n\n") }
   }
 }
 impl SseKeepAlive {
@@ -135,13 +116,14 @@ impl SseKeepAlive {
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
   use super::{SSE_CONTENT_TYPE, SseEvent, SseKeepAlive};
-  use crate::{BoxNativeByteStream, NativeBytes, Res, ServerError, response::NativeBody};
+  use crate::{BoxByteStream, Res, ServerError, response::FinalizedBody};
+  use bytes::Bytes;
   impl crate::Response {
-    fn sse_stream(&self, s: BoxNativeByteStream) -> &Self {
+    fn sse_stream(&self, s: BoxByteStream) -> &Self {
       use ntex::http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
-      self.finish_native_with(
+      self.finish_with(
         |d| [(CONTENT_TYPE, SSE_CONTENT_TYPE), (CACHE_CONTROL, "no-cache")].into_iter().for_each(|(k, v)| d.headers.set_ntex_header(k, HeaderValue::from_static(v))),
-        Some(NativeBody::Stream(s)),
+        FinalizedBody::Stream { stream: s, content_length: None },
       )
     }
     pub fn sse<S: futures_util::Stream<Item = Result<SseEvent, E>> + Send + 'static, E: Into<ServerError> + 'static>(&self, events: S) -> &Self {
@@ -161,7 +143,7 @@ mod native {
           Poll::Ready(Some(item.map(SseEvent::into_frame).map_err(Into::into)))
         }
         Poll::Ready(None) => Poll::Ready(None),
-        Poll::Pending => ticker.poll_tick(cx).map(|_| Some(Ok(NativeBytes::clone(&frame)))),
+        Poll::Pending => ticker.poll_tick(cx).map(|_| Some(Ok(Bytes::clone(&frame)))),
       })))
     }
   }

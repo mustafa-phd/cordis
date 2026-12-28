@@ -220,29 +220,11 @@ pub const fn is_blocked_ip_for_policy(ip: IpAddr, allow_loopback: bool, block_pr
   }
 }
 #[inline]
-fn parse_ipv4_fast(b: &[u8]) -> Option<Ipv4Addr> {
-  bail_if!(b.len() < 7 || b.len() > 15, None);
-  let (mut octs, mut pos) = ([0u8; 4], 0usize);
-  for (idx, slot) in octs.iter_mut().enumerate() {
-    let first = b.get(pos)?.wrapping_sub(b'0');
-    bail_if!(first > 9, None);
-    let (mut val, mut p) = (u16::from(first), pos + 1);
-    while p < b.len() && b[p] != b'.' {
-      let d = b[p].wrapping_sub(b'0');
-      bail_if!(first == 0 || d > 9 || val > 25, None);
-      (val, p) = (val * 10 + u16::from(d), p + 1);
-    }
-    bail_if!(val > 255 || (idx < 3 && b.get(p) != Some(&b'.')), None);
-    (*slot, pos) = (val as u8, p + usize::from(idx < 3));
-  }
-  (pos == b.len()).then_some(Ipv4Addr::from(octs))
-}
-#[inline]
 fn is_blocked_hostname_ascii_trimmed(h: &str, allow_loopback: bool, block_private_ips: bool) -> bool {
   let (bytes, len) = (h.as_bytes(), h.len());
   let b0 = bytes[0];
   if b0.is_ascii_digit()
-    && let Some(ip) = parse_ipv4_fast(bytes)
+    && let Some(ip) = crate::addr::parse_ipv4(bytes)
   {
     return is_blocked_ip_for_policy(IpAddr::V4(ip), allow_loopback, block_private_ips);
   }
@@ -250,7 +232,7 @@ fn is_blocked_hostname_ascii_trimmed(h: &str, allow_loopback: bool, block_privat
     && (b0 == b':' || b0.is_ascii_hexdigit())
     && (b0.is_ascii_digit() || bytes.get(1).is_some_and(|&b1| b1 == b':' || b1.is_ascii_hexdigit()))
     && memchr::memchr(b':', bytes).is_some()
-    && let Ok(ip) = h.parse::<Ipv6Addr>()
+    && let Some(ip) = crate::addr::parse_ipv6(h)
   {
     return is_blocked_ip_for_policy(IpAddr::V6(ip), allow_loopback, block_private_ips);
   }

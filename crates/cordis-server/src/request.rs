@@ -2,9 +2,9 @@
 use crate::NativeBytes;
 use crate::protocol::{RouteDescriptor, RoutePatternDescriptor};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::router::{NamedRouteIndex, UrlParam};
-#[cfg(not(target_arch = "wasm32"))]
 use crate::server::NtexPayloadHandle;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::server::router::{NamedRouteIndex, UrlParam};
 use crate::{BodyLimit, BoxByteStream, Headers, Res, ServerError, downcast_arc, http};
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 use crate::{CompressionEncoding, RequestDecompressionConfig};
@@ -45,17 +45,8 @@ fn into_bytes(b: InnerBytes) -> Bytes {
   #[cfg(target_arch = "wasm32")]
   b
 }
-pub(crate) fn descriptor_full_pattern(desc: &RouteDescriptor) -> &str {
-  let RoutePatternDescriptor::Pattern { full_pattern, .. } = &desc.pattern;
-  full_pattern.as_str()
-}
 fn canonical_method(m: &str) -> Cow<'static, str> {
   ["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "CONNECT", "TRACE"].into_iter().find(|&k| k == m).map_or_else(|| Cow::Owned(m.to_ascii_uppercase()), Cow::Borrowed)
-}
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) enum NtexSlabBody {
-  Unique(NtexPayloadHandle),
-  Shared(Arc<Mutex<Option<NtexPayloadHandle>>>),
 }
 #[derive(Default)]
 pub(crate) enum IncomingBody {
@@ -63,7 +54,9 @@ pub(crate) enum IncomingBody {
   Empty,
   Buffered(InnerBytes),
   #[cfg(not(target_arch = "wasm32"))]
-  NtexSlab(NtexSlabBody),
+  NtexSlabUnique(NtexPayloadHandle),
+  #[cfg(not(target_arch = "wasm32"))]
+  NtexSlabShared(Arc<Mutex<Option<NtexPayloadHandle>>>),
   #[cfg(not(target_arch = "wasm32"))]
   PayloadError(Box<(Option<InnerBytes>, ServerError)>),
   Consumed,
@@ -215,26 +208,25 @@ impl Clone for RequestInner {
     fn clone_once<T>(src: &OnceLock<Arc<T>>, dst: &OnceLock<Arc<T>>) -> bool {
       src.get().is_some_and(|v| dst.set(Arc::clone(v)).is_ok())
     }
-    let body = match &mut *lock(&self.body) {
-      IncomingBody::Empty => IncomingBody::Empty,
-      IncomingBody::Buffered(b) => IncomingBody::Buffered(b.clone()),
-      #[cfg(not(target_arch = "wasm32"))]
-      IncomingBody::NtexSlab(slot) => {
-        let shared = match slot {
-          NtexSlabBody::Shared(s) => Arc::clone(s),
-          NtexSlabBody::Unique(_) => {
-            let shared = Arc::new(Mutex::new(None));
-            if let NtexSlabBody::Unique(h) = std::mem::replace(slot, NtexSlabBody::Shared(Arc::clone(&shared))) {
-              *lock(&shared) = Some(h);
-            }
-            shared
+    let body = {
+      let mut slot = lock(&self.body);
+      match &mut *slot {
+        IncomingBody::Empty => IncomingBody::Empty,
+        IncomingBody::Buffered(b) => IncomingBody::Buffered(b.clone()),
+        #[cfg(not(target_arch = "wasm32"))]
+        IncomingBody::NtexSlabShared(s) => IncomingBody::NtexSlabShared(Arc::clone(s)),
+        #[cfg(not(target_arch = "wasm32"))]
+        IncomingBody::NtexSlabUnique(_) => {
+          let shared = Arc::new(Mutex::new(None));
+          if let IncomingBody::NtexSlabUnique(h) = std::mem::replace(&mut *slot, IncomingBody::NtexSlabShared(Arc::clone(&shared))) {
+            *lock(&shared) = Some(h);
           }
-        };
-        IncomingBody::NtexSlab(NtexSlabBody::Shared(shared))
+          IncomingBody::NtexSlabShared(shared)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        IncomingBody::PayloadError(e) => IncomingBody::PayloadError(Box::new((e.0.clone(), e.1.clone()))),
+        IncomingBody::Consumed => IncomingBody::Consumed,
       }
-      #[cfg(not(target_arch = "wasm32"))]
-      IncomingBody::PayloadError(e) => IncomingBody::PayloadError(Box::new((e.0.clone(), e.1.clone()))),
-      IncomingBody::Consumed => IncomingBody::Consumed,
     };
     let cloned = Request::new_inner(self.method.clone(), self.url.clone(), self.path_len, self.headers.clone(), body, self.body_limit.load(Ordering::Acquire), self.remote_ip);
     if let Some(l) = self.lazy.get() {
@@ -519,7 +511,10 @@ impl Request {
     self.inner.matched_route.get()
   }
   pub fn matched_route(&self) -> Option<&str> {
-    self.active_route().map(|r| descriptor_full_pattern(r))
+    self.active_route().map(|r| {
+      let RoutePatternDescriptor::Pattern { full_pattern, .. } = &r.pattern;
+      full_pattern.as_str()
+    })
   }
   pub(crate) fn matched_route_descriptor(&self) -> Option<Arc<RouteDescriptor>> {
     self.active_route().map(Arc::clone)
@@ -596,11 +591,8 @@ impl Request {
     Ok((!encs.is_empty()).then_some((encs, cfg.max_decompression_ratio)))
   }
   #[cfg(not(target_arch = "wasm32"))]
-  fn take_slab_handle(s: NtexSlabBody) -> Res<NtexPayloadHandle> {
-    match s {
-      NtexSlabBody::Unique(h) => Ok(h),
-      NtexSlabBody::Shared(s) => lock(&s).take().ok_or_else(|| ServerError::internal("request body already consumed")),
-    }
+  fn take_shared_slab(s: Arc<Mutex<Option<NtexPayloadHandle>>>) -> Res<NtexPayloadHandle> {
+    lock(&s).take().ok_or_else(|| ServerError::internal("request body already consumed"))
   }
   pub async fn raw_stream(&self) -> Res<BoxByteStream> {
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
@@ -609,7 +601,9 @@ impl Request {
       IncomingBody::Empty | IncomingBody::Consumed => Ok(Box::pin(stream::empty())),
       IncomingBody::Buffered(b) => Ok(Box::pin(stream::once(std::future::ready(Ok(into_bytes(b)))))),
       #[cfg(not(target_arch = "wasm32"))]
-      IncomingBody::NtexSlab(s) => Ok(Box::pin(Self::take_slab_handle(s)?.into_stream(lim))),
+      IncomingBody::NtexSlabUnique(h) => Ok(Box::pin(h.into_stream(lim))),
+      #[cfg(not(target_arch = "wasm32"))]
+      IncomingBody::NtexSlabShared(s) => Ok(Box::pin(Self::take_shared_slab(s)?.into_stream(lim))),
       #[cfg(not(target_arch = "wasm32"))]
       IncomingBody::PayloadError(e) => {
         let (pre, err) = *e;
@@ -628,7 +622,9 @@ impl Request {
       IncomingBody::Empty | IncomingBody::Consumed => Ok(Bytes::new()),
       IncomingBody::Buffered(b) => Ok(into_bytes(b)),
       #[cfg(not(target_arch = "wasm32"))]
-      IncomingBody::NtexSlab(s) => Self::take_slab_handle(s)?.read_all(lim).await,
+      IncomingBody::NtexSlabUnique(h) => h.read_all(lim).await,
+      #[cfg(not(target_arch = "wasm32"))]
+      IncomingBody::NtexSlabShared(s) => Self::take_shared_slab(s)?.read_all(lim).await,
       #[cfg(not(target_arch = "wasm32"))]
       IncomingBody::PayloadError(e) => {
         let (pre, err) = *e;

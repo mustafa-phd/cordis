@@ -60,8 +60,7 @@ impl CompiledConfig {
     let mut headers_raw = HttpHeaders::new();
     config.headers.apply_to(&mut headers_raw);
     let mut headers_auto_dec = headers_raw.clone();
-    let auto_dec = config.effective_auto_decompress() && !headers_auto_dec.has_ae_or_range();
-    auto_dec.then(|| headers_auto_dec.set_auto_accept_encoding());
+    let auto_dec = headers_auto_dec.apply_auto_accept_encoding(config.effective_auto_decompress());
     let retry_policy = config.retry.as_ref().filter(|r| r.max_retries.unwrap_or(0) > 0).map(|r| Arc::new(resolve_retry_policy(r)));
     let tls = config.tls.clone().map(Arc::new);
     let resolve_overrides = (!config.resolve_overrides.is_empty()).then(|| Arc::new(config.resolve_overrides.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.clone())).collect()));
@@ -246,8 +245,8 @@ impl Http {
         } else {
           let mut hdrs = base.headers_raw.clone();
           ov_headers.apply_one_shot_owned(&mut hdrs);
-          let ad = eff_auto_dec && !hdrs.has_ae_or_range();
-          (ad.then(|| hdrs.set_auto_accept_encoding()), (hdrs, ad, false)).1
+          let ad = hdrs.apply_auto_accept_encoding(eff_auto_dec);
+          (hdrs, ad, false)
         };
         Some(((!c.is_empty()).then(|| std::mem::take(c)), h, ad, shared_base))
       }
