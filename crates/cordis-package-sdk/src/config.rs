@@ -149,6 +149,9 @@ mod flat_wire {
     if bytes.len() > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
       return Err(GuestError::PayloadTooLarge { size: bytes.len(), limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES });
     }
+    if bytes.first().is_some_and(|&b| b > 6) {
+      return Err(GuestError::Postcard(cordis_package_wasm::wire::codec::PostcardError::DeserializeBadEnum));
+    }
     let (mut cursor, mut arena) = (WireCursor::new(bytes), InlineArena { arr: [Node::Null; 4], obj: [("", Node::Null); 8], arr_len: 0, obj_len: 0 });
     let Some(root) = parse_node(&mut cursor, &mut arena, 0) else { return decode_wire_heap(bytes) };
     if !cursor.is_empty() { Err(GuestError::TrailingBytes { remaining: cursor.remaining_len() }) } else { deserialize_config_node(ArenaNode(&arena, root), FLAT_OPTS).map_err(map_cfg_err) }

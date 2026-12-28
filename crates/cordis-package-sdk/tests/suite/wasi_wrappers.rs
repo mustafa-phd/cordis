@@ -1482,3 +1482,98 @@ fn wasi_http_error_to_response_sanitizes_internal_details() {
   assert_eq!((resp_limit.status_code(), resp_limit.body_text().unwrap()), (502, "upstream HTTP response body exceeds limit of 128 bytes"));
   assert!(!resp_limit.body_text().unwrap().contains("8888"));
 }
+
+#[test]
+fn wasi_http_router_nested_wildcards_repeated_slashes_and_mid_path_routes() {
+  use cordis_package_sdk::wasi_http::{Router, StreamingRouter};
+
+  // 1. 5-level nested wildcard sub-routers over 100+ non-matching segments finish quickly (no exponential blowup)
+  let mut deep_router = Router::new();
+  deep_router.get("/never", |_, _| Response::text("matched"));
+  for level in 0..5 {
+    let mut parent = Router::new();
+    parent.nest(&format!("/*w{level}"), deep_router);
+    deep_router = parent;
+  }
+  let long_non_matching = format!("/{}", (0..110).map(|i| format!("s{i}")).collect::<Vec<_>>().join("/"));
+  assert_eq!(deep_router.handle(Request::get(&long_non_matching)).status_code(), 404);
+  assert_eq!(deep_router.handle(Request::get("/a/b/c/never")).body_text().unwrap(), "matched");
+
+  let mut deep_streaming = StreamingRouter::new();
+  deep_streaming.get("/never", |_, _, w| w.send(Response::text("smatched")));
+  for level in 0..5 {
+    let mut parent = StreamingRouter::new();
+    parent.nest(&format!("/*w{level}"), deep_streaming);
+    deep_streaming = parent;
+  }
+  assert_eq!(deep_streaming.handle_buffered(Request::get(&long_non_matching)).unwrap().status_code(), 404);
+  assert_eq!(deep_streaming.handle_buffered(Request::get("/a/b/c/never")).unwrap().body_text().unwrap(), "smatched");
+
+  // 2. Long repeated-slash paths against nested wildcard routers
+  let many_slashes = format!("/a{}nope", "/".repeat(4096));
+  let repeated_pairs = format!("/{}", "x//".repeat(512));
+  assert_eq!(deep_router.handle(Request::get(&many_slashes)).status_code(), 404);
+  assert_eq!(deep_router.handle(Request::get(&repeated_pairs)).status_code(), 404);
+  assert_eq!(deep_streaming.handle_buffered(Request::get(&many_slashes)).unwrap().status_code(), 404);
+
+  // 3. Mid-path wildcard routes (direct and nested) preserve trailing segments on Router and StreamingRouter
+  let mut mid_sub = Router::new();
+  mid_sub.get("/info", |_, p| Response::text(format!("nested:{}", p.get("dir").unwrap_or("<none>"))));
+  let mut mid_router = Router::new();
+  mid_router.get("/files/*dir/meta", |_, p| Response::text(format!("meta:{}", p.get("dir").unwrap_or("<none>")))).nest("/nest/*dir/sub", mid_sub);
+
+  let ok_meta = mid_router.handle(Request::get("/files/a/b/meta"));
+  assert_eq!((ok_meta.status_code(), ok_meta.body_text().unwrap()), (200, "meta:a/b"));
+  let ok_norm = mid_router.handle(Request::get("/files/a///b//c/meta"));
+  assert_eq!((ok_norm.status_code(), ok_norm.body_text().unwrap()), (200, "meta:a/b/c"));
+  assert_eq!(mid_router.handle(Request::get("/files/a/b")).status_code(), 404);
+  let ok_nested = mid_router.handle(Request::get("/nest/x/y/sub/info"));
+  assert_eq!((ok_nested.status_code(), ok_nested.body_text().unwrap()), (200, "nested:x/y"));
+  assert_eq!(mid_router.handle(Request::get("/nest/x/y")).status_code(), 404);
+
+  let mut smid_sub = StreamingRouter::new();
+  smid_sub.get("/info", |_, p, w| w.send(Response::text(format!("snested:{}", p.get("dir").unwrap_or("<none>")))));
+  let mut smid_router = StreamingRouter::new();
+  smid_router.get("/files/*dir/meta", |_, p, w| w.send(Response::text(format!("smeta:{}", p.get("dir").unwrap_or("<none>"))))).nest("/nest/*dir/sub", smid_sub);
+
+  let sok_meta = smid_router.handle_buffered(Request::get("/files/a/b/meta")).unwrap();
+  assert_eq!((sok_meta.status_code(), sok_meta.body_text().unwrap()), (200, "smeta:a/b"));
+  assert_eq!(smid_router.handle_buffered(Request::get("/files/a/b")).unwrap().status_code(), 404);
+  let sok_nested = smid_router.handle_buffered(Request::get("/nest/x/y/sub/info")).unwrap();
+  assert_eq!((sok_nested.status_code(), sok_nested.body_text().unwrap()), (200, "snested:x/y"));
+  assert_eq!(smid_router.handle_buffered(Request::get("/nest/x/y")).unwrap().status_code(), 404);
+}
+
+#[test]
+fn wasi_http_dispatch_handler_strips_body_and_trailers_on_head() {
+  use cordis_package_sdk::wasi_http::{HttpHandler, HttpHeaders, dispatch_handler};
+
+  struct SmallLimitHandler;
+  impl HttpHandler for SmallLimitHandler {
+    type Response = Response;
+    fn handle(_request: Request) -> Response {
+      let mut trailers = HttpHeaders::new();
+      trailers.append("x-digest", "sha256:abc");
+      Response::text("hello-body").header("etag", "\"v1\"").header("content-length", "10").with_trailers(trailers)
+    }
+    fn max_request_body_bytes() -> usize {
+      8
+    }
+  }
+
+  let get_ok = dispatch_handler::<SmallLimitHandler>(Request::get("/item"));
+  assert_eq!((get_ok.status_code(), get_ok.body_text().unwrap(), get_ok.header_value("etag")), (200, "hello-body", Some("\"v1\"")));
+  assert_eq!(get_ok.trailers().and_then(|t| t.get("x-digest")), Some("sha256:abc"));
+
+  let head_ok = dispatch_handler::<SmallLimitHandler>(Request::head("/item"));
+  assert_eq!((head_ok.status_code(), head_ok.body_text().unwrap(), head_ok.header_value("etag"), head_ok.header_value("content-length")), (200, "", Some("\"v1\""), Some("10")));
+  assert!(head_ok.trailers().is_none());
+
+  let get_413 = dispatch_handler::<SmallLimitHandler>(Request::get("/item").body_text("oversized-payload"));
+  assert_eq!(get_413.status_code(), 413);
+  assert!(!get_413.body.is_empty());
+
+  let head_413 = dispatch_handler::<SmallLimitHandler>(Request::head("/item").body_text("oversized-payload"));
+  assert_eq!((head_413.status_code(), head_413.body_text().unwrap(), head_413.header_value("content-type")), (413, "", Some(TEXT_CONTENT_TYPE)));
+  assert!(head_413.trailers().is_none());
+}

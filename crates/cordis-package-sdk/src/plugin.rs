@@ -39,21 +39,30 @@ fn apply_empty_config<P: CordisPlugin>() -> Result<(), String> {
   config::decode_empty_object::<P::Config>().map_or_else(|_| apply_empty_fallback::<P>(), P::apply)
 }
 #[inline(never)]
-fn apply_wire_fallback<P: CordisPlugin>(config_bytes: &[u8], raw_err: PostcardDecodeError) -> Result<(), String> {
-  if matches!(raw_err, PostcardDecodeError::PayloadTooLarge { .. } | PostcardDecodeError::DepthExceeded { .. }) {
-    return Err(fmt_cfg_err(GuestError::from(raw_err)));
+fn apply_raw_fallback<P: CordisPlugin>(config_bytes: &[u8], wire_err: GuestError) -> Result<(), String> {
+  if matches!(wire_err, GuestError::PayloadTooLarge { .. } | GuestError::DepthExceeded { .. }) || (config_bytes.first() == Some(&0x06) && matches!(wire_err, GuestError::ConfigDecode(_))) {
+    return Err(fmt_cfg_err(wire_err));
   }
-  match config::decode_wire_config_bytes::<P::Config>(config_bytes) {
+  match runtime::decode_raw::<P::Config>(config_bytes) {
     Ok(cfg) => P::apply(cfg),
-    Err(err @ (GuestError::PayloadTooLarge { .. } | GuestError::DepthExceeded { .. })) => Err(fmt_cfg_err(err)),
-    Err(err @ GuestError::TrailingBytes { remaining }) if !matches!(raw_err, PostcardDecodeError::TrailingBytes { count } if count <= remaining) => Err(fmt_cfg_err(err)),
-    Err(_) => Err(fmt_cfg_err(GuestError::from(raw_err))),
+    Err(raw_err @ (PostcardDecodeError::PayloadTooLarge { .. } | PostcardDecodeError::DepthExceeded { .. })) => Err(fmt_cfg_err(GuestError::from(raw_err))),
+    Err(raw_err) => {
+      let err = match wire_err {
+        err @ GuestError::TrailingBytes { remaining } if !matches!(raw_err, PostcardDecodeError::TrailingBytes { count } if count <= remaining) => err,
+        _ => GuestError::from(raw_err),
+      };
+      Err(fmt_cfg_err(err))
+    }
   }
 }
 #[doc(hidden)]
 #[inline]
 pub fn __apply_trait_plugin<P: CordisPlugin>(config_bytes: &[u8]) -> Result<(), String> {
-  if config_bytes.is_empty() { apply_empty_config::<P>() } else { runtime::decode_raw::<P::Config>(config_bytes).map_or_else(|raw_err| apply_wire_fallback::<P>(config_bytes, raw_err), P::apply) }
+  if config_bytes.is_empty() {
+    apply_empty_config::<P>()
+  } else {
+    config::decode_wire_config_bytes::<P::Config>(config_bytes).map_or_else(|wire_err| apply_raw_fallback::<P>(config_bytes, wire_err), P::apply)
+  }
 }
 #[macro_export]
 macro_rules! export_plugin {
