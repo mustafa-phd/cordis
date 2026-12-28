@@ -490,8 +490,11 @@ async fn allow_all_overlapping_completions_never_leave_is_running_stuck() {
           let stx = started_tx.clone();
           let dtx = done_tx.clone();
           async move {
+            let notified = release.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let _ = stx.send(());
-            release.notified().await;
+            notified.await;
             let _ = dtx.send(());
           }
         },
@@ -570,8 +573,11 @@ async fn allow_all_concurrent_completions_race_drain_cleanly() {
           let release = Arc::clone(&release_cb);
           let stx = started_tx.clone();
           async move {
+            let notified = release.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let _ = stx.send(());
-            release.notified().await;
+            notified.await;
           }
         },
       )
