@@ -19,7 +19,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::{
   ffi::{OsStr, OsString},
   io::{self, ErrorKind, Write},
-  path::{Component, Path},
+  path::{Component, Path, PathBuf},
   sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -103,7 +103,7 @@ pub(super) fn alloc_temp_file(parent: CapHandle, leaf: &OsStr, mode: Option<u32>
   Ok((gf, guard))
 }
 enum AtomicRoot {
-  Dir(Arc<ConfinedDir>),
+  Dir(Arc<ConfinedDir>, Option<(PathBuf, (u64, u64))>),
   File(FileRootIdentity),
 }
 pub(super) struct AtomicTempTarget {
@@ -136,8 +136,20 @@ pub(super) fn open_atomic_temp(path: &Path, root: Option<&Path>, cache: Option<&
       ConfinedRoot::Dir(vd) => {
         let comps: Vec<&OsStr> = rel.components().filter_map(|c| if let Component::Normal(s) = c { Some(s) } else { None }).collect();
         let (&leaf_os, parents) = comps.split_last().ok_or_else(|| is_dir_err(url))?;
-        let h = walk_dirs_nofollow_ref(&vd.dir, parents, None).map_err(|e| map_miss(err_for(true, e, url, Op::Mut)))?.map_or_else(|| CapHandle::Cached(Arc::clone(&vd)), CapHandle::Owned);
-        (h, leaf_os.to_os_string(), Some(AtomicRoot::Dir(vd)))
+        let (h, subdir) = match walk_dirs_nofollow_ref(&vd.dir, parents, None).map_err(|e| map_miss(err_for(true, e, url, Op::Mut)))? {
+          Some(dir) => {
+            #[cfg(unix)]
+            let dev_ino = {
+              let m = dir.dir_metadata().map_err(|e| err_for(true, e, url, Op::Mut))?;
+              (m.dev(), m.ino())
+            };
+            #[cfg(not(unix))]
+            let dev_ino = (0, 0);
+            (CapHandle::Owned(dir), Some((parents.iter().collect(), dev_ino)))
+          }
+          None => (CapHandle::Cached(Arc::clone(&vd)), None),
+        };
+        (h, leaf_os.to_os_string(), Some(AtomicRoot::Dir(vd, subdir)))
       }
     }
   } else {
@@ -150,7 +162,7 @@ pub(super) fn open_atomic_temp(path: &Path, root: Option<&Path>, cache: Option<&
     (CapHandle::Owned(CapDir::open_ambient_dir(par, ambient_authority()).map_err(|e| map_miss(io_err(e, url, Op::Mut)))?), leaf, None)
   };
   let is_conf = conf_root.is_some();
-  let existing = stat_leaf_opt(&parent_handle, &leaf, is_conf, matches!(conf_root, Some(AtomicRoot::Dir(_))), url).map_err(&map_miss)?;
+  let existing = stat_leaf_opt(&parent_handle, &leaf, is_conf, matches!(conf_root, Some(AtomicRoot::Dir(_, _))), url).map_err(&map_miss)?;
   opts.if_match.as_deref().map(|exp| match_version(url, existing.as_ref(), exp, "local")).transpose()?;
   validate_atomic_target(existing.as_ref(), url, url, opts.exclusive)?;
   let (gf, guard) = alloc_temp_file(parent_handle, &leaf, opts.mode.or_else(|| existing.as_ref().and_then(|s| s.mode)), false).map_err(|e| err_for(is_conf, e, url, Op::Mut))?;
@@ -163,7 +175,7 @@ pub(super) fn commit_atomic_temp(mut gf: GuardedFile, tail: &[u8], target: Atomi
   let pdir = target.guard.parent();
   if let Some(ref root) = target.conf_root {
     let valid = match root {
-      AtomicRoot::Dir(vd) => vd.is_still_valid(),
+      AtomicRoot::Dir(vd, subdir) => vd.is_still_valid() && subdir.as_ref().is_none_or(|(rel, di)| vd.is_subdir_still_valid(pdir, rel, *di)),
       AtomicRoot::File(id) => id.is_still_valid(pdir, &target.leaf),
     };
     ensure(valid, || denied(url, "confinement root changed"))?;

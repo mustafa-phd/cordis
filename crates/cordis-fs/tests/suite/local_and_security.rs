@@ -2692,3 +2692,104 @@ async fn local_fs_atomic_sync_persists_confined_unconfined_and_exclusive() {
 
   assert!(!confined.readdir(dir.url("sub/")).await.unwrap().iter().any(|e| is_temporary_file(&e.name())));
 }
+
+#[tokio::test]
+async fn local_confined_atomic_write_rejects_subdir_rename_outside_root() {
+  use cordis_fs::WriteSource;
+
+  let root = TestDir::new("atomic-subdir-root");
+  let outside = TestDir::new("atomic-subdir-out");
+  let confined = confined_local_fs(&root.url(""), FsPermissionSet::ALL);
+
+  // Normal nested atomic write (bytes and stream) succeeds.
+  root.mkdir("ok/deep");
+  confined.write_file_with(root.url("ok/deep/a.txt"), "bytes-ok", WriteOptions { atomic: true, ..Default::default() }).await.unwrap();
+  assert_eq!(confined.read_text(root.url("ok/deep/a.txt")).await.unwrap(), "bytes-ok");
+  let ok_stream = WriteSource::Stream(Box::pin(stream::iter([Ok(b"stream-".to_vec()), Ok(b"ok".to_vec())])));
+  confined.write_file_with(root.url("ok/deep/b.txt"), ok_stream, WriteOptions { atomic: true, ..Default::default() }).await.unwrap();
+  assert_eq!(confined.read_text(root.url("ok/deep/b.txt")).await.unwrap(), "stream-ok");
+
+  // Paused stream: rename target subdirectory outside the confinement root before final chunk commits.
+  for replace_with_fresh in [false, true] {
+    let sub_name = if replace_with_fresh { "sub_replace" } else { "sub_move" };
+    let escaped_name = if replace_with_fresh { "escaped_replace" } else { "escaped_move" };
+    root.mkdir(sub_name);
+    let target_url = root.url(&format!("{sub_name}/secret.txt"));
+    let (opened_tx, opened_rx) = oneshot::channel::<()>();
+    let (resume_tx, resume_rx) = oneshot::channel::<()>();
+    let paused = WriteSource::Stream(Box::pin(stream::unfold(Some((opened_tx, resume_rx)), |state| async move {
+      let (tx, rx) = state?;
+      let _ = tx.send(());
+      let _ = rx.await;
+      Some((Ok(b"escaped-payload".to_vec()), None))
+    })));
+    let write_fs = confined.clone();
+    let handle = tokio::spawn(async move { write_fs.write_file_with(target_url, paused, WriteOptions { atomic: true, ..Default::default() }).await });
+
+    opened_rx.await.expect("stream started after open_atomic_temp");
+    let escaped_dir = outside.join(escaped_name);
+    std::fs::rename(root.join(sub_name), &escaped_dir).unwrap();
+    if replace_with_fresh {
+      root.mkdir(sub_name);
+    }
+    resume_tx.send(()).unwrap();
+
+    let err = handle.await.unwrap().expect_err("commit after subdir escape must fail");
+    assert_eq!(err.code, FsErrorCode::InterceptDenied, "replace_with_fresh={replace_with_fresh}: {err:?}");
+    assert!(!escaped_dir.join("secret.txt").exists(), "must not commit target outside confinement root");
+    let leftover: Vec<_> = std::fs::read_dir(&escaped_dir).unwrap().filter_map(|e| e.ok()).collect();
+    assert!(leftover.is_empty(), "TempFileGuard must remove staged temp file on denied commit, found: {leftover:?}");
+    if replace_with_fresh {
+      assert!(!root.join(&format!("{sub_name}/secret.txt")).exists());
+    }
+  }
+}
+
+#[tokio::test]
+async fn local_fs_walk_filter_entry_and_sort_by_hooks() {
+  use std::cmp::Ordering as CmpOrdering;
+
+  let dir = TestDir::new("local-walk-hooks");
+  dir.write("b_file.txt", "b");
+  dir.write("a_file.txt", "a");
+  dir.write("keep_dir/z.txt", "z");
+  dir.write("keep_dir/a.txt", "a");
+  dir.write("skip_dir/secret.txt", "nope");
+  dir.write("skip_dir/nested/deep.txt", "nope");
+  let fs = local_fs();
+
+  // Custom sort_by (dirs first, then descending name) overrides sort: false, and filter_entry prunes skip_dir.
+  let opts = WalkOptions { sort: false, ..Default::default() }.filter_entry(|e| e.name != "skip_dir").sort_by(|a, b| {
+    let a_dir = a.entry_type == EntryType::Directory;
+    let b_dir = b.entry_type == EntryType::Directory;
+    b_dir.cmp(&a_dir).then_with(|| b.name.cmp(&a.name))
+  });
+  let rels: Vec<String> = fs.walk_with(dir.url(""), opts).try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| e.relative_path).collect();
+  assert_eq!(rels, vec!["keep_dir", "b_file.txt", "a_file.txt", "keep_dir/z.txt", "keep_dir/a.txt"]);
+
+  // contents_first combined with filter_entry and sort_by.
+  let cf_opts = WalkOptions { contents_first: true, sort: false, ..Default::default() }.filter_entry(|e| e.name != "skip_dir").sort_by(|a, b| a.name.cmp(&b.name));
+  let cf_rels: Vec<String> = fs.walk_with(dir.url(""), cf_opts).try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| e.relative_path).collect();
+  assert_eq!(cf_rels, vec!["a_file.txt", "b_file.txt", "keep_dir/a.txt", "keep_dir/z.txt", "keep_dir"]);
+
+  // Symlinked directory with follow_symlinks: allow Symlink initially, prune when re-evaluated as Directory.
+  #[cfg(unix)]
+  {
+    let sym_dir = TestDir::new("local-walk-sym");
+    sym_dir.write("real_dir/inside.txt", "ok");
+    sym_dir.write("target_dir/hidden.txt", "secret");
+    sym_dir.symlink("target_dir", "link_to_dir");
+
+    let sym_opts = WalkOptions { follow_symlinks: true, ..Default::default() }.filter_entry(|e| !(e.name == "link_to_dir" && e.entry_type == EntryType::Directory)).sort_by(|a, b| {
+      match (a.entry_type, b.entry_type) {
+        (EntryType::Directory, EntryType::Directory) => a.name.cmp(&b.name),
+        (EntryType::Directory, _) => CmpOrdering::Less,
+        (_, EntryType::Directory) => CmpOrdering::Greater,
+        _ => a.name.cmp(&b.name),
+      }
+    });
+    let sym_rels: Vec<String> = fs.walk_with(sym_dir.url(""), sym_opts).try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| e.relative_path).collect();
+    assert!(!sym_rels.iter().any(|r| r.starts_with("link_to_dir")), "symlinked dir should be pruned on Directory re-eval: {sym_rels:?}");
+    assert!(sym_rels.contains(&"real_dir/inside.txt".to_string()));
+  }
+}

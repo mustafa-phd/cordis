@@ -1,5 +1,7 @@
 use super::{Fs, conf_root, join_child_url, op_ctx};
-use crate::{DirEntry, EntryType, FsErrorCode, FsPermissionSet, FsPolicy, FsResult, GlobMatcher, PathInput, Stats, WalkEntry, WalkOptions, error::denied, path::ensure_trailing_slash};
+use crate::{
+  DirEntry, EntryType, FsErrorCode, FsPermissionSet, FsPolicy, FsResult, GlobMatcher, PathInput, Stats, WalkEntry, WalkFilterEntry, WalkOptions, error::denied, path::ensure_trailing_slash,
+};
 use cordis_core::FastSet as FastHashSet;
 use futures_util::stream::{self, BoxStream};
 use std::{future::Future, sync::Arc};
@@ -75,6 +77,10 @@ impl<P> WalkDriver<P> {
     self.exclude.as_ref().is_some_and(|ex| if is_dir { ex.is_match_dir(rel) } else { ex.is_match(rel) })
   }
   #[inline]
+  fn allows_entry(&self, name: &str, relative_path: &str, entry_type: EntryType, depth: usize) -> bool {
+    self.opts.filter_entry.as_ref().is_none_or(|f| f(&WalkFilterEntry { name, relative_path, entry_type, depth }))
+  }
+  #[inline]
   fn permits_read(&self, url: &Url) -> bool {
     self.policy.as_ref().is_none_or(|p| p.permits(url, FsPermissionSet::READ))
   }
@@ -130,7 +136,11 @@ impl<P> WalkDriver<P> {
           Some(WalkTask::Leave(entry)) => return Ok((self.s.yielded += 1, Some(entry)).1),
           Some(WalkTask::Enter(frame)) => {
             if let Some(mut entries) = backend.read_dir(&frame.dir.0, &frame.dir.1, frame.depth).await? {
-              self.opts.sort.then(|| entries.sort_unstable_by(|a, b| b.name.cmp(&a.name)));
+              if let Some(cmp) = self.opts.sort_by.as_ref() {
+                entries.sort_unstable_by(|a, b| cmp(b, a));
+              } else if self.opts.sort {
+                entries.sort_unstable_by(|a, b| b.name.cmp(&a.name));
+              }
               (self.s.pending, self.cur) = (entries, Some(frame));
             }
           }
@@ -147,7 +157,7 @@ impl<P> WalkDriver<P> {
         self.s.rel_buf.push_str(&name);
       }
       let rel_str = if rel_is_name { name.as_str() } else { &self.s.rel_buf };
-      if self.is_excluded(rel_str, is_dir) {
+      if self.is_excluded(rel_str, is_dir) || !self.allows_entry(&name, rel_str, raw_type, depth) {
         continue;
       }
       let descend = (is_dir || is_sym) && self.opts.max_depth.is_none_or(|m| depth < m) && (!is_dir || self.matcher.as_ref().is_none_or(|m| m.may_match_descendant(rel_str)));
@@ -189,12 +199,16 @@ impl<P> WalkDriver<P> {
         };
         let dev = st_opt.as_ref().and_then(|s| s.dev);
         let stat = if self.opts.stat { if let Some(s) = st_opt { Some(s) } else { backend.stat_child(parent_dir, &name, &sym_url).await? } } else { None };
-        let rel = take_rel(name, &self.s.rel_buf);
         if et == EntryType::Directory {
-          let Some(c) = (!self.is_excluded(&rel, true)).then(|| self.visit_canon(canon)).flatten() else { continue };
+          let allowed = {
+            let rel_s = if rel_is_name { name.as_str() } else { self.s.rel_buf.as_str() };
+            !self.is_excluded(rel_s, true) && self.allows_entry(&name, rel_s, EntryType::Directory, depth)
+          };
+          let Some(c) = allowed.then(|| self.visit_canon(canon)).flatten() else { continue };
+          let rel = take_rel(name, &self.s.rel_buf);
           self.finish_dir_opt((descend && !self.crosses_fs(dev)).then_some((target_dir, sym_url.clone())), can_yield_dir.then_some(sym_url), Some(c), rel, depth, stat)
         } else {
-          can_yield.then_some(WalkEntry { url: sym_url, relative_path: rel, entry_type: et, depth, stat })
+          can_yield.then_some(WalkEntry { url: sym_url, relative_path: take_rel(name, &self.s.rel_buf), entry_type: et, depth, stat })
         }
       } else if can_yield {
         let url = entry_url.unwrap_or_else(|| self.root_url.clone());

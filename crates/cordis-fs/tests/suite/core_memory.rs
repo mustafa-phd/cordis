@@ -2077,3 +2077,170 @@ async fn memory_fs_watcher_parity_self_events_same_name_and_recursive_mkdir() {
   w_anc_nr.dispose();
   w_anc_rec.dispose();
 }
+
+#[test]
+fn walk_options_hooks_serde_debug_and_eq() {
+  use cordis_fs::{WalkComparator, WalkFilter};
+  use std::cmp::Ordering as CmpOrdering;
+
+  let base = WalkOptions::default();
+  assert_eq!(base, WalkOptions::default());
+
+  let filter: WalkFilter = Arc::new(|e| e.name != "skip");
+  let cmp: WalkComparator = Arc::new(|a, b| a.name.cmp(&b.name));
+  let with_hooks = WalkOptions { filter_entry: Some(Arc::clone(&filter)), sort_by: Some(Arc::clone(&cmp)), ..Default::default() };
+  let cloned = with_hooks.clone();
+  assert_eq!(with_hooks, cloned);
+
+  let other = WalkOptions::default().filter_entry(|e| e.name != "skip").sort_by(|a, b| b.name.cmp(&a.name));
+  assert_ne!(with_hooks, other);
+  assert_ne!(with_hooks, base);
+
+  let dbg = format!("{with_hooks:?}");
+  assert!(dbg.contains("filter_entry: Some(<fn>)"), "debug output: {dbg}");
+  assert!(dbg.contains("sort_by: Some(<fn>)"), "debug output: {dbg}");
+
+  let json = serde_json::to_string(&with_hooks).unwrap();
+  assert!(!json.contains("filter_entry") && !json.contains("sort_by"));
+  let roundtrip: WalkOptions = serde_json::from_str(&json).unwrap();
+  assert_eq!(roundtrip, WalkOptions::default());
+  assert!(roundtrip.filter_entry.is_none() && roundtrip.sort_by.is_none());
+
+  let builder = WalkOptions::default().filter_entry(|e| e.depth <= 2).sort_by(|_, _| CmpOrdering::Equal);
+  assert!(builder.filter_entry.is_some() && builder.sort_by.is_some());
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn confined_write_fast_path_enforces_non_native_conditional_if_match() {
+  use cordis_fs::{BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, FsResult, ReadOptions, ReadResult, RealpathResult, Stats, SupportedOps, WriteResult};
+
+  struct ConfinedNoNativeCondWrite(MemoryFs);
+  impl FsProvider for ConfinedNoNativeCondWrite {
+    fn capabilities(&self) -> Capabilities {
+      Capabilities { local_confinement: true, atomic: true, exclusive: true, conditional: ConditionalCapabilities { stat: true, read: false, write: false }, ..self.0.capabilities() }
+    }
+    fn supported_ops(&self) -> SupportedOps {
+      self.0.supported_ops()
+    }
+    fn read(&self, url: Url, o: ReadOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
+      self.0.read(url, o, ctx)
+    }
+    fn write(&self, url: Url, b: ByteStream, o: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
+      self.0.write(url, b, o, ctx)
+    }
+    fn write_bytes(&self, url: Url, data: Vec<u8>, o: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
+      self.0.write_bytes(url, data, o, ctx)
+    }
+    fn stat(&self, url: Url, f: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
+      self.0.stat(url, f, ctx)
+    }
+    fn mkdir(&self, url: Url, r: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+      self.0.mkdir(url, r, ctx)
+    }
+    fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
+      self.0.realpath(url, ctx)
+    }
+  }
+
+  let fs = Fs::new();
+  std::mem::forget(fs.mount("memory:", Arc::new(ConfinedNoNativeCondWrite(MemoryFs::new()))).unwrap());
+  let confined = fs.with_intercept(FsIntercept::allow("memory:///confined/", FsPermissionSet::ALL)).unwrap();
+
+  // Unconditional confined write succeeds.
+  confined.mkdir_all("memory:///confined/").await.unwrap();
+  confined.write_file("memory:///confined/doc.txt", "v1").await.unwrap();
+  assert_eq!(confined.read_text("memory:///confined/doc.txt").await.unwrap(), "v1");
+
+  // Stale if_match must fail with VersionMismatch (both non-atomic and atomic) and preserve contents.
+  let ver1 = confined.stat("memory:///confined/doc.txt").await.unwrap().version.unwrap();
+  for atomic in [false, true] {
+    assert_err!(confined.write_file_with("memory:///confined/doc.txt", "stale", WriteOptions { atomic, if_match: Some("wrong-etag".into()), ..Default::default() }).await, VersionMismatch);
+    assert_eq!(confined.read_text("memory:///confined/doc.txt").await.unwrap(), "v1");
+  }
+
+  // Missing target with if_match fails with VersionMismatch rather than creating.
+  assert_err!(confined.write_file_with("memory:///confined/missing.txt", "nope", WriteOptions { if_match: Some("any".into()), ..Default::default() }).await, VersionMismatch);
+  assert!(!confined.exists("memory:///confined/missing.txt").await.unwrap());
+
+  // Matching if_match succeeds for both non-atomic and atomic writes.
+  confined.write_file_with("memory:///confined/doc.txt", "v2", WriteOptions { if_match: Some(ver1), ..Default::default() }).await.unwrap();
+  assert_eq!(confined.read_text("memory:///confined/doc.txt").await.unwrap(), "v2");
+
+  let ver2 = confined.stat("memory:///confined/doc.txt").await.unwrap().version.unwrap();
+  confined.write_file_with("memory:///confined/doc.txt", "v3", WriteOptions { atomic: true, if_match: Some(ver2), ..Default::default() }).await.unwrap();
+  assert_eq!(confined.read_text("memory:///confined/doc.txt").await.unwrap(), "v3");
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn walk_filter_entry_prunes_readdir_and_sort_by_orders_entries() {
+  use cordis_fs::{BoxFuture, Capabilities, DirEntryStream, FsResult, RealpathResult, Stats, SupportedOps};
+  use std::sync::Mutex;
+
+  // 1. Counting wrapper (does not override FsProvider::walk -> routes through FsWalkBackend::read_dir).
+  struct CountingWalkProvider {
+    inner: MemoryFs,
+    read_dirs: Arc<Mutex<Vec<String>>>,
+  }
+  impl FsProvider for CountingWalkProvider {
+    fn capabilities(&self) -> Capabilities {
+      self.inner.capabilities()
+    }
+    fn supported_ops(&self) -> SupportedOps {
+      self.inner.supported_ops()
+    }
+    fn stat(&self, url: Url, f: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
+      self.inner.stat(url, f, ctx)
+    }
+    fn readdir(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<DirEntryStream>> {
+      self.read_dirs.lock().unwrap().push(url.as_str().to_string());
+      self.inner.readdir(url, ctx)
+    }
+    fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
+      self.inner.realpath(url, ctx)
+    }
+  }
+
+  let mem = MemoryFs::new();
+  mem
+    .populate(
+      "memory:///tree/",
+      &BTreeMap::from([
+        ("a.txt".to_string(), MemoryTree::text("a")),
+        ("z.txt".to_string(), MemoryTree::text("z")),
+        ("keep".to_string(), MemoryTree::dir([("b.txt", MemoryTree::text("b")), ("a.txt", MemoryTree::text("a"))])),
+        ("pruned".to_string(), MemoryTree::dir([("deep", MemoryTree::dir([("secret.txt", MemoryTree::text("x"))]))])),
+      ]),
+    )
+    .unwrap();
+  let read_dirs = Arc::new(Mutex::new(Vec::new()));
+  let fs = Fs::new();
+  std::mem::forget(fs.mount("memory:", Arc::new(CountingWalkProvider { inner: mem, read_dirs: Arc::clone(&read_dirs) })).unwrap());
+
+  let opts = WalkOptions { sort: false, ..Default::default() }.filter_entry(|e| !(e.entry_type == EntryType::Directory && e.name == "pruned")).sort_by(|a, b| {
+    let a_dir = a.entry_type == EntryType::Directory;
+    let b_dir = b.entry_type == EntryType::Directory;
+    b_dir.cmp(&a_dir).then_with(|| b.name.cmp(&a.name))
+  });
+  let rels: Vec<String> = fs.walk_with("memory:///tree/", opts).try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| e.relative_path).collect();
+  assert_eq!(rels, vec!["keep", "z.txt", "a.txt", "keep/b.txt", "keep/a.txt"]);
+  let dirs_read = read_dirs.lock().unwrap().clone();
+  assert!(!dirs_read.iter().any(|u| u.contains("/pruned")), "pruned subtree must never trigger readdir: {dirs_read:?}");
+
+  // 2. MemoryFs fast-path walk: contents_first + filter_entry + sort_by + symlinked directory pruning.
+  let mfs = mounted_mem();
+  mkdirs(&mfs, &["memory:///mw/keep", "memory:///mw/target_dir"]).await;
+  writes(&mfs, &[("memory:///mw/b.txt", "b"), ("memory:///mw/a.txt", "a"), ("memory:///mw/keep/c.txt", "c"), ("memory:///mw/target_dir/hidden.txt", "h")]).await;
+  mfs.symlink("target_dir", "memory:///mw/link_dir").await.unwrap();
+
+  let cf_opts = WalkOptions { contents_first: true, sort: false, ..Default::default() }.filter_entry(|e| e.name != "target_dir" && e.name != "link_dir").sort_by(|a, b| b.name.cmp(&a.name));
+  let cf_rels: Vec<String> = mfs.walk_with("memory:///mw/", cf_opts).try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| e.relative_path).collect();
+  assert_eq!(cf_rels, vec!["b.txt", "a.txt", "keep/c.txt", "keep"]);
+
+  // follow_symlinks: filter_entry allows Symlink initially, then prunes when re-evaluated as Directory.
+  let sym_opts = WalkOptions { follow_symlinks: true, ..Default::default() }.filter_entry(|e| !(e.name == "link_dir" && e.entry_type == EntryType::Directory));
+  let sym_rels: Vec<String> = mfs.walk_with("memory:///mw/", sym_opts).try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| e.relative_path).collect();
+  assert!(!sym_rels.iter().any(|r| r.starts_with("link_dir")), "followed symlink dir should be pruned on Directory re-eval: {sym_rels:?}");
+  assert!(sym_rels.contains(&"target_dir/hidden.txt".to_string()));
+}
