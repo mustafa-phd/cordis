@@ -14,8 +14,6 @@ use crate::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 use cordis_core::{CallableService, Component, Context as CordisContext, CoreError, EffectOutput, Scoped, Service, lock};
 use cordis_integrity::Blake3Hash;
-#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-use cordis_ssr::AbortSignal;
 use cordis_ssr::{ErrorMode, NoncePolicy, RenderHead, RenderOptions, StreamingMode, TemplateValue};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -312,7 +310,7 @@ impl TemplateService {
   pub fn is_cached_inline_safe(&self, path: impl AsRef<Path>) -> Option<bool> {
     self.resolved.get(&normalize_path_cow(path.as_ref()), None).map(|entry| entry.is_inline_safe())
   }
-  fn request_opts(&self) -> Result<RenderOptions, TemplateError> {
+  pub(crate) fn request_opts(&self) -> Result<RenderOptions, TemplateError> {
     self.cfg.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))
   }
   #[inline]
@@ -402,20 +400,24 @@ impl TemplateService {
     }
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-  pub(crate) fn resolve_with_context(&self, path: &Path, namespace: Option<&Path>, abort: AbortSignal) -> Result<(Arc<CompiledTemplate>, RenderContext), TemplateError> {
+  pub(crate) fn resolve_with_context(&self, path: &Path, namespace: Option<&Path>, opts: RenderOptions) -> Result<(Arc<CompiledTemplate>, RenderContext), TemplateError> {
     let entry = TemplateCache::resolve_for_render_cached(&self.cache, &self.resolved, path, namespace)?;
-    let mut rc = self.entry_render_context(&entry)?;
-    rc.options.abort_signal = Some(abort);
-    Ok((Arc::clone(&entry.tpl), rc))
+    Ok((Arc::clone(&entry.tpl), self.entry_render_context_with_opts(&entry, opts)))
   }
   fn entry_render_context(&self, entry: &ResolvedEntry) -> Result<RenderContext, TemplateError> {
+    Ok(self.entry_render_context_with_opts(entry, self.request_opts()?))
+  }
+  fn entry_render_context_with_opts(&self, entry: &ResolvedEntry, opts: RenderOptions) -> RenderContext {
     let hosts = if entry.has_host_call { self.hosts.load_full() } else { Arc::clone(&EMPTY_HOSTS) };
-    self.finish_render_context(&entry.graph, hosts, entry.plan_arc().cloned())
+    self.finish_render_context_with_opts(&entry.graph, hosts, entry.plan_arc().cloned(), opts)
   }
   fn finish_render_context(&self, graph: &ResolvedGraph, hosts: Arc<HostRegistry>, plan: Option<Arc<crate::cache::ResolvedPlan>>) -> Result<RenderContext, TemplateError> {
-    let mut rc = RenderContext::from_resolved(graph.components_for_context(), hosts, self.cfg.limits, self.request_opts()?, Some(Arc::clone(&graph.scoped)), plan);
+    Ok(self.finish_render_context_with_opts(graph, hosts, plan, self.request_opts()?))
+  }
+  fn finish_render_context_with_opts(&self, graph: &ResolvedGraph, hosts: Arc<HostRegistry>, plan: Option<Arc<crate::cache::ResolvedPlan>>, opts: RenderOptions) -> RenderContext {
+    let mut rc = RenderContext::from_resolved(graph.components_for_context(), hosts, self.cfg.limits, opts, Some(Arc::clone(&graph.scoped)), plan);
     self.has_async_slots.load(AtomicOrdering::Acquire).then(|| rc.async_slots = (**self.async_slots.load()).clone());
-    (self.slot_resolver.load_full().filter(|r| r.has_providers()).into_iter().for_each(|r| rc.set_slot_resolver(Some((*r).clone()))), Ok(rc)).1
+    (self.slot_resolver.load_full().filter(|r| r.has_providers()).into_iter().for_each(|r| rc.set_slot_resolver(Some((*r).clone()))), rc).1
   }
 }
 impl Service for TemplateService {

@@ -11,7 +11,7 @@ use crate::{
 use cordis_core::{Context as CordisContext, Scoped};
 use cordis_server::{HttpError, HttpMiddleware, HttpRoute, NativeBytes, Request, Response, RouteOptions, RoutePath, Server, ServerError, ServerErrorEvent, ServerErrorPayload};
 use cordis_ssr::{AbortController, ErrorMode, Html, PageInfo, RenderHead, RenderOptions, TemplateValue, fragment, prepare_stream_with_options, raw, render_to_string_with_options};
-use futures_util::stream::Stream;
+use futures_util::{future::try_join, stream::Stream};
 use std::{
   collections::HashMap,
   path::PathBuf,
@@ -35,11 +35,10 @@ async fn run_ssr_until<T>(deadline: Instant, error_mode: ErrorMode, abort: &Abor
   if error_mode == ErrorMode::Fallback { fut.await.map_err(map_tpl_err) } else { run_until_deadline(deadline, abort, fut).await }
 }
 async fn maybe_collect_head(
-  req: &Request, head: Option<&Scoped<RenderHead>>, page_title: Option<String>, opts: &mut RenderOptions, deadline: Instant, abort: &AbortController, slot_errors: &SlotErrorStore,
+  req: &Request, head: Option<&Scoped<RenderHead>>, page_title: Option<String>, opts: &RenderOptions, deadline: Instant, abort: &AbortController, slot_errors: &SlotErrorStore,
 ) -> Result<Vec<Html>, ServerError> {
   let Some((h_svc, title)) = head.zip(page_title) else { return Ok(Vec::new()) };
   let page = PageInfo::new(req.path().to_owned(), title).with_response_meta(opts.response.clone());
-  opts.render_timeout = Some(deadline.saturating_duration_since(Instant::now()));
   run_ssr_until(deadline, opts.error_mode, abort, async { h_svc.collect_async_with_options(&page, opts).await.map_err(|e| map_ssr_err_with_slot(e, Some(slot_errors))) }).await
 }
 struct AbortOnDrop(AbortController, bool);
@@ -61,13 +60,12 @@ impl Stream for GuardedTemplateStream {
   }
 }
 async fn render_mounted<T: Send + 'static>(
-  t: Scoped<TemplateService>, resolved: Arc<(PathBuf, Option<PathBuf>)>, permit: OwnedSemaphorePermit, deadline: Instant, abort: &AbortController, slot_resolver: Option<TemplateSlotResolverService>,
-  render: impl FnOnce(&CompiledTemplate, &RenderContext) -> Result<T, TemplateError> + Send + 'static,
+  t: Scoped<TemplateService>, resolved: Arc<(PathBuf, Option<PathBuf>)>, permit: OwnedSemaphorePermit, (deadline, abort): (Instant, &AbortController),
+  slot_resolver: Option<TemplateSlotResolverService>, opts: RenderOptions, render: impl FnOnce(&CompiledTemplate, &RenderContext) -> Result<T, TemplateError> + Send + 'static,
 ) -> Result<(T, RenderContext, OwnedSemaphorePermit), ServerError> {
-  let sig = abort.signal();
   run_until_deadline(deadline, abort, async {
     tokio::task::spawn_blocking(move || {
-      let (tpl, mut rc) = t.resolve_with_context(&resolved.0, resolved.1.as_deref(), sig)?;
+      let (tpl, mut rc) = t.resolve_with_context(&resolved.0, resolved.1.as_deref(), opts)?;
       rc.set_slot_resolver(slot_resolver);
       Ok((render(&tpl, &rc)?, rc, permit))
     })
@@ -119,12 +117,18 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
         let rem = || Some(deadline.saturating_duration_since(Instant::now()));
         let (mut guard, active_resolver, slot_errors) = (AbortOnDrop(abort.clone(), true), slots_active.then_some(resolver).flatten(), SlotErrorStore::default());
         let page_title = head_active.then(|| props.get("title").and_then(|v| if let TemplateValue::String(s) = v { Some(s.clone()) } else { None }).unwrap_or_default());
+        let mut opts = t.request_opts().map_err(map_tpl_err)?;
+        (opts.abort_signal, opts.render_timeout) = (Some(abort.signal()), rem());
         if stream {
-          let (auto_detect_bots, slot_errors_bg) = (t.auto_detect_bots(), slot_errors.clone());
-          let (html, rc, permit) =
-            render_mounted(t, resolved, permit, deadline, &abort, active_resolver, move |tpl, rc| render_to_ssr_html_inner(tpl, &props, rc, true, Some(&slot_errors_bg))).await?;
-          let mut opts = if auto_detect_bots { rc.options.with_user_agent(req.header_first("user-agent")) } else { rc.options };
-          let nodes = maybe_collect_head(&req, head.as_ref(), page_title, &mut opts, deadline, &abort, &slot_errors).await?;
+          if t.auto_detect_bots() {
+            opts = opts.with_user_agent(req.header_first("user-agent"));
+          }
+          let slot_errors_bg = slot_errors.clone();
+          let ((html, _rc, permit), nodes) = try_join(
+            render_mounted(t, resolved, permit, (deadline, &abort), active_resolver, opts.clone(), move |tpl, rc| render_to_ssr_html_inner(tpl, &props, rc, true, Some(&slot_errors_bg))),
+            maybe_collect_head(&req, head.as_ref(), page_title, &opts, deadline, &abort, &slot_errors),
+          )
+          .await?;
           let html = if nodes.is_empty() { html } else { fragment([Html::Head(nodes), html]) };
           opts.render_timeout = rem();
           let error_mode = opts.error_mode;
@@ -132,15 +136,19 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
           prepared.apply_response_headers(|s| _ = res.status(s), |k| res.has_header(k), |k, v| _ = res.set_header(k, v), |k, v| _ = res.append_header(k, v));
           res.native_stream(Box::pin(GuardedTemplateStream(TemplateStream::new(prepared.into_stream(), None, slot_errors).with_permit(permit), guard)));
         } else {
-          let (mut html, mut opts, _permit) = if slots_active {
-            let (seg_buf, mut rc, permit) = render_mounted(t, resolved, permit, deadline, &abort, active_resolver, move |tpl, rc| eval_root(tpl, &props, &rc.eval_ctx(), true)).await?;
-            rc.options.render_timeout = rem();
-            (run_ssr_until(deadline, rc.options.error_mode, &abort, resolve_async_segments(seg_buf, &rc)).await?, rc.options, permit)
-          } else {
-            let (rendered, rc, permit) = render_mounted(t, resolved, permit, deadline, &abort, None, move |tpl, rc| render_to_string(tpl, &props, rc)).await?;
-            (rendered, rc.options, permit)
+          let render_opts = opts.clone();
+          let render_fut = async {
+            if slots_active {
+              let (seg_buf, mut rc, permit) =
+                render_mounted(t, resolved, permit, (deadline, &abort), active_resolver, render_opts, move |tpl, rc| eval_root(tpl, &props, &rc.eval_ctx(), true)).await?;
+              rc.options.render_timeout = rem();
+              Ok::<_, ServerError>((run_ssr_until(deadline, rc.options.error_mode, &abort, resolve_async_segments(seg_buf, &rc)).await?, permit))
+            } else {
+              let (rendered, _rc, permit) = render_mounted(t, resolved, permit, (deadline, &abort), None, render_opts, move |tpl, rc| render_to_string(tpl, &props, rc)).await?;
+              Ok((rendered, permit))
+            }
           };
-          let nodes = maybe_collect_head(&req, head.as_ref(), page_title, &mut opts, deadline, &abort, &slot_errors).await?;
+          let ((mut html, _permit), nodes) = try_join(render_fut, maybe_collect_head(&req, head.as_ref(), page_title, &opts, deadline, &abort, &slot_errors)).await?;
           if !nodes.is_empty() {
             opts.render_timeout = rem();
             let (scripts, modules, content) = (std::mem::take(&mut opts.bootstrap_scripts), std::mem::take(&mut opts.bootstrap_modules), std::mem::take(&mut opts.bootstrap_script_content));
