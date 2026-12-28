@@ -2982,3 +2982,147 @@ async fn mounted_http_routes_run_head_hooks_concurrently_with_async_slots_and_ha
   assert_eq!((slot_drops.load(Ordering::SeqCst), head_drops_t.load(Ordering::SeqCst)), (1, 1), "both pending slot and head futures must drop on deadline abort");
   ctx_t.fiber().dispose().await.unwrap();
 }
+
+#[test]
+fn waiting_deps_fifo_overflow_restores_reverse_deps_and_invalidates_shards_and_all() {
+  let svc = TemplateService::with_config(TemplateConfig { max_artifacts: 3, render_options: no_nonce_opts(), ..Default::default() });
+  let empty = HashMap::new();
+
+  // 1. Register parent importing a missing component `./late.cordis`.
+  svc.register_template("app/parent.cordis", "---\nimport Late from './late.cordis';\n---\n<div><Late /></div>").unwrap();
+
+  // 2. Push `app/late.cordis` out of unbound placeholders into WaitingDeps, then overflow WaitingDeps (cap = 2 * max_artifacts = 6)
+  //    so `parent -> late.cordis` is FIFO-evicted from WaitingDeps.
+  let mut other_imports = String::from("---\n");
+  for i in 0..8 {
+    other_imports.push_str(&format!("import M{i} from './missing_{i}.cordis';\n"));
+  }
+  other_imports.push_str("---\n<p>other</p>");
+  svc.register_template("app/other.cordis", &other_imports).unwrap();
+  {
+    let cache = svc.cache();
+    let mut c = cache.write().unwrap();
+    for i in 0..16 {
+      c.intern_path(format!("app/noise_{i}.cordis"));
+    }
+  }
+
+  // 3. Late-bind `app/late.cordis` (v1), render parent (populates per-root shard) and build `resolved.all` via `render_context`.
+  svc.register_template("app/late.cordis", "<span>v1</span>").unwrap();
+  assert_eq!(svc.render("app/parent.cordis", &empty).unwrap().html, "<div><span>v1</span></div>");
+  let parent_tpl = svc.cache().read().unwrap().get_by_path("app/parent.cordis").unwrap();
+  let all_ctx_v1 = svc.render_context().unwrap();
+  assert_eq!(cordis_template::render_to_string(&parent_tpl, &empty, &all_ctx_v1).unwrap(), "<div><span>v1</span></div>");
+
+  // 4. Update `app/late.cordis` (v2): both per-root shard and `resolved.all` must reflect v2.
+  svc.register_template("app/late.cordis", "<span>v2</span>").unwrap();
+  assert_eq!(svc.render("app/parent.cordis", &empty).unwrap().html, "<div><span>v2</span></div>");
+  let all_ctx_v2 = svc.render_context().unwrap();
+  assert_eq!(cordis_template::render_to_string(&parent_tpl, &empty, &all_ctx_v2).unwrap(), "<div><span>v2</span></div>");
+
+  // 5. Remove `app/late.cordis`: both per-root shard and `resolved.all` must be invalidated.
+  svc.cache().write().unwrap().remove_path("app/late.cordis");
+  assert!(svc.render("app/parent.cordis", &empty).is_err(), "per-root shard must be invalidated when late-bound dep is removed");
+  let all_ctx_removed = svc.render_context().unwrap();
+  assert!(cordis_template::render_to_string(&parent_tpl, &empty, &all_ctx_removed).is_err(), "resolved.all must be invalidated when late-bound dep is removed");
+
+  // 6. Shrinking `max_artifacts` via `set_max_artifacts` triggers `WaitingDeps::evict_to` and records overflowed parents.
+  let svc2 = TemplateService::with_config(TemplateConfig { max_artifacts: 8, render_options: no_nonce_opts(), ..Default::default() });
+  svc2.register_template("s/p.cordis", "---\nimport L from './l.cordis';\n---\n<b><L /></b>").unwrap();
+  {
+    let cache2 = svc2.cache();
+    let mut c = cache2.write().unwrap();
+    for i in 0..20 {
+      c.intern_path(format!("s/n_{i}.cordis"));
+    }
+    // Shrink max_artifacts so WaitingDeps::evict_to evicts s/p.cordis -> s/l.cordis if needed, or overflow with extra missing imports.
+    c.set_max_artifacts(2);
+    c.compile_and_insert(
+      "s/q.cordis", "---\nimport A from './a.cordis';\nimport B from './b.cordis';\nimport C from './c.cordis';\nimport D from './d.cordis';\nimport E from './e.cordis';\n---\n<i>q</i>",
+    )
+    .unwrap();
+    for i in 0..10 {
+      c.intern_path(format!("s/m_{i}.cordis"));
+    }
+    c.set_max_artifacts(1);
+  }
+  // Re-bind s/p.cordis after shrink and verify late bind + update works cleanly.
+  svc2.cache().write().unwrap().set_max_artifacts(4);
+  svc2.register_template("s/p.cordis", "---\nimport L from './l.cordis';\n---\n<b><L /></b>").unwrap();
+  svc2.register_template("s/l.cordis", "<em>one</em>").unwrap();
+  assert_eq!(svc2.render("s/p.cordis", &empty).unwrap().html, "<b><em>one</em></b>");
+  svc2.register_template("s/l.cordis", "<em>two</em>").unwrap();
+  assert_eq!(svc2.render("s/p.cordis", &empty).unwrap().html, "<b><em>two</em></b>");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn lazy_dir_index_builds_on_first_dir_invalidation_and_stays_accurate() {
+  use cordis_fs::WatchEventKind;
+  let cache = Arc::new(std::sync::RwLock::new(TemplateCache::new()));
+  {
+    let mut c = cache.write().unwrap();
+    for i in 0..32 {
+      c.compile_and_insert(format!("/site/dir_a/p{i}.cordis"), &format!("<p>a{i}</p>")).unwrap();
+      c.compile_and_insert(format!("/site/dir_b/p{i}.cordis"), &format!("<p>b{i}</p>")).unwrap();
+    }
+  }
+  let harness = crate::MemWatcherHarness::new("mem:///site", Arc::clone(&cache));
+  // First directory removal lazily initializes DirIndex and evicts only dir_a.
+  harness.emit("mem:///site/dir_a", WatchEventKind::RemoveDir);
+  let evs = harness.take_events();
+  assert_eq!(evs.len(), 1);
+  assert_eq!(evs[0].invalidated.len(), 32);
+  assert!(cache.read().unwrap().get_by_path("/site/dir_a/p0.cordis").is_none());
+  assert!(cache.read().unwrap().get_by_path("/site/dir_b/p0.cordis").is_some());
+
+  // Subsequent inserts after lazy initialization must be tracked by the initialized DirIndex.
+  cache.write().unwrap().compile_and_insert("/site/dir_c/new.cordis", "<p>new</p>").unwrap();
+  harness.emit("mem:///site/dir_c", WatchEventKind::RemoveDir);
+  let evs = harness.take_events();
+  assert_eq!(evs.len(), 1);
+  assert_eq!(evs[0].invalidated.len(), 1);
+  assert!(cache.read().unwrap().get_by_path("/site/dir_c/new.cordis").is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn multithreaded_per_shard_render_and_hot_reload_consistency() {
+  let svc = Arc::new(TemplateService::with_config(TemplateConfig { render_options: no_nonce_opts(), ..Default::default() }));
+  for i in 0..16 {
+    svc.register_template(format!("mt/page_{i}.cordis"), &format!("<p>p{i}:v0:{{val}}</p>")).unwrap();
+  }
+  let stop = Arc::new(AtomicBool::new(false));
+  let start = Arc::new(std::sync::Barrier::new(5));
+  let readers: Vec<_> = (0..4)
+    .map(|tid| {
+      let (s, st, b) = (Arc::clone(&svc), Arc::clone(&stop), Arc::clone(&start));
+      std::thread::spawn(move || {
+        let p = props([("val", TemplateValue::Int(tid as i64))]);
+        b.wait();
+        let mut count = 0usize;
+        while !st.load(Ordering::Acquire) || count < 64 {
+          let idx = (tid * 4 + count) % 16;
+          let html = s.render(format!("mt/page_{idx}.cordis"), &p).unwrap().html;
+          assert!(html.starts_with(&format!("<p>p{idx}:v")) && html.ends_with(&format!(":{tid}</p>")), "unexpected render output: {html}");
+          count += 1;
+        }
+      })
+    })
+    .collect();
+
+  start.wait();
+  for rev in 1..=20 {
+    for i in 0..16 {
+      svc.register_template(format!("mt/page_{i}.cordis"), &format!("<p>p{i}:v{rev}:{{val}}</p>")).unwrap();
+    }
+  }
+  stop.store(true, Ordering::Release);
+  for r in readers {
+    r.join().unwrap();
+  }
+  let p = props([("val", TemplateValue::Int(99))]);
+  for i in 0..16 {
+    assert_eq!(svc.render(format!("mt/page_{i}.cordis"), &p).unwrap().html, format!("<p>p{i}:v20:99</p>"));
+  }
+}
