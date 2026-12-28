@@ -495,10 +495,11 @@ impl WasmPluginHandle {
       Self::dispose_checked_in(host, plugin_name, expired, discarded, timeout, deadline, dispose_rx).await;
     }
   }
-  pub(super) async fn run_call<'a, T, L, F>(&self, stage: WasmLifecycleStage, label: L, hops: u8, f: F) -> Result<T, WasmHostError>
+  async fn run_invocation<'a, T, R, L, F, Post>(&self, stage: WasmLifecycleStage, label: L, hops: u8, f: F, post: Post) -> Result<R, WasmHostError>
   where
     L: Fn() -> Cow<'a, str>,
-    F: AsyncFnOnce(&mut LivePluginInstance) -> Result<Result<T, String>, wasmtime::Error>,
+    F: AsyncFnOnce(&mut LivePluginInstance) -> Result<T, wasmtime::Error>,
+    Post: FnOnce(&mut LivePluginInstance, T) -> Result<R, WasmHostError>,
   {
     let timeout = self.host.factory.spec.limits.max_call_duration;
     let CheckedOutInstance { mut live, permit, next_stack, mut deadline, mut dispose_rx } = match self.try_checkout_fast(stage, &label)? {
@@ -520,16 +521,26 @@ impl WasmPluginHandle {
       }
     };
     let fuel_res = reconcile_wasi_fuel(&mut live.store.as_context_mut());
-    match result.and_then(|guest_res| fuel_res.map(|()| guest_res)) {
-      Ok(guest_res) => {
+    match result.and_then(|val| fuel_res.map(|()| val)) {
+      Ok(val) => {
+        let out = post(&mut live, val);
         Self::checkin_and_dispose(&self.host, &self.plugin_name, live, permit, (hops, started, initial_fuel, timeout), &mut deadline, &mut dispose_rx).await;
-        guest_res.map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(self.call_err_ctx(stage, label().as_ref())))
+        out
       }
       Err(err) => {
         Self::record_obs(&self.host, &live, started, initial_fuel, false);
         Err(Self::map_wasmtime_call_err(&self.host, &self.plugin_name, stage, label().as_ref(), &mut live, err))
       }
     }
+  }
+  pub(super) async fn run_call<'a, T, L, F>(&self, stage: WasmLifecycleStage, label: L, hops: u8, f: F) -> Result<T, WasmHostError>
+  where
+    L: Fn() -> Cow<'a, str>,
+    F: AsyncFnOnce(&mut LivePluginInstance) -> Result<Result<T, String>, wasmtime::Error>,
+  {
+    self
+      .run_invocation(stage, &label, hops, f, |_, guest_res| guest_res.map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(self.call_err_ctx(stage, label().as_ref()))))
+      .await
   }
   async fn dispose_checked_in(
     host: &PluginInstanceHost, plugin_name: &str, expired_on_checkin: Vec<LivePluginInstance>, discarded: Option<LivePluginInstance>, timeout: Option<Duration>,
@@ -619,63 +630,33 @@ impl WasmPluginHandle {
   }
   pub async fn run_wasi_command(&self) -> Result<WasiCommandOutput, WasmHostError> {
     let (stage, label) = (WasmLifecycleStage::Call, || Cow::Borrowed("wasi:cli/run.run"));
-    let timeout = self.host.factory.spec.limits.max_call_duration;
-    let CheckedOutInstance { mut live, permit, next_stack, mut deadline, mut dispose_rx } = match self.try_checkout_fast(stage, &label)? {
-      Some(checked_out) => checked_out,
-      None => self.checkout_instance_slow(stage, &label).await?,
-    };
-    if !matches!(live.bindings, LiveBindings::WasiCliCommand(_)) {
-      let mut idle = lock(&self.host.idle);
-      if idle.len() < self.host.max_concurrent {
-        idle.push_back(live);
-      }
-      return Err(WasmHostError::GuestError("component does not export wasi:cli/run@0.2.x".to_owned()).with_context(self.call_err_ctx(stage, "wasi:cli/run.run")));
-    }
-    let initial_fuel =
-      live.arm_invocation(live.limits.initial_fuel, 0).map_err(|err| contextualize_wasmtime_error(&self.plugin_name, stage, Some("wasi:cli/run.run"), &self.host.factory.spec.limits, err, None))?;
-    let started = self.host.factory.spec.observer.as_ref().map(|_| Instant::now());
-    let call_outcome = race_disposed_inner(
-      &self.host.disposing,
-      &self.host.dispose_tx,
-      &mut dispose_rx,
-      timeout.map(|dur| (dur, &mut deadline)),
-      ACTIVE_PLUGIN_STACK.scope(next_stack, async {
-        let LiveBindings::WasiCliCommand(cmd) = &live.bindings else {
-          return Ok(Err(()));
-        };
-        cmd.wasi_cli_run().call_run(&mut live.store).await
-      }),
-    )
-    .await;
-    let raw_result = match call_outcome {
-      None => return Err(self.state_err(stage, "wasi:cli/run.run", "disposed")),
-      Some(Ok(res)) => res,
-      Some(Err(dur)) => {
-        let _ = reconcile_wasi_fuel(&mut live.store.as_context_mut());
-        Self::record_obs(&self.host, &live, started, initial_fuel, true);
-        return Err(self.timeout_err(stage, "wasi:cli/run.run", dur));
-      }
-    };
-    let exit_result: Result<i32, wasmtime::Error> = match raw_result {
-      Ok(Ok(())) => Ok(0),
-      Ok(Err(())) => Ok(1),
-      Err(err) => match err.downcast_ref::<wasmtime_wasi::I32Exit>() {
-        Some(exit) => Ok(exit.0),
-        None => Err(err),
-      },
-    };
-    let fuel_res = reconcile_wasi_fuel(&mut live.store.as_context_mut());
-    match exit_result.and_then(|code| fuel_res.map(|()| code)) {
-      Ok(exit_code) => {
-        let (stdout, stderr) = live.store.data_mut().take_stdio_and_emit();
-        Self::checkin_and_dispose(&self.host, &self.plugin_name, live, permit, (0, started, initial_fuel, timeout), &mut deadline, &mut dispose_rx).await;
-        Ok(WasiCommandOutput { exit_code, stdout, stderr })
-      }
-      Err(err) => {
-        Self::record_obs(&self.host, &live, started, initial_fuel, false);
-        Err(Self::map_wasmtime_call_err(&self.host, &self.plugin_name, stage, "wasi:cli/run.run", &mut live, err))
-      }
-    }
+    self
+      .run_invocation(
+        stage,
+        label,
+        0,
+        async |live| {
+          let LiveBindings::WasiCliCommand(cmd) = &live.bindings else {
+            return Ok(None);
+          };
+          match cmd.wasi_cli_run().call_run(&mut live.store).await {
+            Ok(Ok(())) => Ok(Some(0)),
+            Ok(Err(())) => Ok(Some(1)),
+            Err(err) => match err.downcast_ref::<wasmtime_wasi::I32Exit>() {
+              Some(exit) => Ok(Some(exit.0)),
+              None => Err(err),
+            },
+          }
+        },
+        |live, exit_code| {
+          let Some(exit_code) = exit_code else {
+            return Err(WasmHostError::GuestError("component does not export wasi:cli/run@0.2.x".to_owned()).with_context(self.call_err_ctx(stage, "wasi:cli/run.run")));
+          };
+          let (stdout, stderr) = live.store.data_mut().take_stdio_and_emit();
+          Ok(WasiCommandOutput { exit_code, stdout, stderr })
+        },
+      )
+      .await
   }
   #[cfg(feature = "wasi-http")]
   pub async fn handle_wasi_http_request(&self, req: WasiHttpIncomingRequestData) -> Result<WasiHttpOutgoingResponseData, WasmHostError> {

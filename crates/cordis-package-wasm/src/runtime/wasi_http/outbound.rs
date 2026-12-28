@@ -1,5 +1,5 @@
 use super::{
-  ACTIVE_HTTP_CHAIN_DEPTH, DEFAULT_WASI_HTTP_TIMEOUT_MS, ErrorCode, HOST_HEAP_BUDGET_ERR, MAX_WASI_HTTP_HEADERS, MAX_WASI_HTTP_TOTAL_HEADER_BYTES, Method, Scheme, WASI_HTTP_REQ_BODY_CHANNEL_CAPACITY,
+  ACTIVE_HTTP_CHAIN_DEPTH, DEFAULT_WASI_HTTP_TIMEOUT_MS, ErrorCode, HOST_HEAP_BUDGET_ERR, MAX_HTTP_HEADERS, MAX_HTTP_TOTAL_HEADER_BYTES, Method, Scheme, WASI_HTTP_REQ_BODY_CHANNEL_CAPACITY,
   WasiHttpHostState, WasiHttpOutboundHook, WasiHttpOutboundHookOutcome, WasiHttpOutboundHookRequest, WasiHttpStreamingIncomingRequest,
   body::{BodyChannel, BodyChannelKind, BudgetedChunk, StreamingBodyInner, body_channel_stream, body_size_err_msg, body_size_error},
   fields::{WasiHttpFields, is_valid_header_value_within_limit, sanitize_inbound_trailers, validate_header_name},
@@ -52,14 +52,14 @@ fn validate_outgoing_header(k: &str, v: &[u8], check_syntax: bool) -> Result<(),
   Ok(())
 }
 fn validate_passthrough_headers(headers: &[(String, Vec<u8>)]) -> Result<(), ErrorCode> {
-  if headers.len() > MAX_WASI_HTTP_HEADERS {
+  if headers.len() > MAX_HTTP_HEADERS {
     return Err(ErrorCode::HttpProtocolError);
   }
   let mut total = 0usize;
   for (k, v) in headers {
     validate_outgoing_header(k, v, true)?;
     total = total.checked_add(k.len().saturating_add(v.len())).ok_or(ErrorCode::HttpProtocolError)?;
-    if total > MAX_WASI_HTTP_TOTAL_HEADER_BYTES {
+    if total > MAX_HTTP_TOTAL_HEADER_BYTES {
       return Err(ErrorCode::HttpProtocolError);
     }
   }

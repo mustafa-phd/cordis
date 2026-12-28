@@ -56,43 +56,6 @@ impl From<GuestError> for String {
     format!("{err}")
   }
 }
-struct BoundedMutVec<'a> {
-  buf: &'a mut Vec<u8>,
-  limit: usize,
-  overflow_size: &'a mut Option<usize>,
-}
-impl BoundedMutVec<'_> {
-  #[cold]
-  fn overflow(&mut self, actual: usize) -> Result<(), postcard::Error> {
-    *self.overflow_size = Some(actual);
-    Err(postcard::Error::SerializeBufferFull)
-  }
-}
-impl postcard::ser_flavors::Flavor for BoundedMutVec<'_> {
-  type Output = ();
-  #[inline(always)]
-  fn try_push(&mut self, data: u8) -> Result<(), postcard::Error> {
-    let len = self.buf.len();
-    if len >= self.limit {
-      return self.overflow(len.saturating_add(1));
-    }
-    self.buf.push(data);
-    Ok(())
-  }
-  #[inline]
-  fn try_extend(&mut self, data: &[u8]) -> Result<(), postcard::Error> {
-    let next = self.buf.len().saturating_add(data.len());
-    if next > self.limit {
-      return self.overflow(next);
-    }
-    self.buf.extend_from_slice(data);
-    Ok(())
-  }
-  #[inline]
-  fn finalize(self) -> Result<(), postcard::Error> {
-    Ok(())
-  }
-}
 #[doc(hidden)]
 #[inline]
 pub fn encode_into_bounded<T: Serialize + ?Sized>(value: &T, buf: &mut Vec<u8>, max_bytes: usize) -> Result<(), GuestError> {
@@ -103,20 +66,7 @@ pub fn encode_into_bounded<T: Serialize + ?Sized>(value: &T, buf: &mut Vec<u8>, 
       buf.reserve_exact(initial);
     }
   }
-  let mut overflow_size = None;
-  let mut ser = postcard::Serializer { output: BoundedMutVec { buf, limit: max_bytes, overflow_size: &mut overflow_size } };
-  match value.serialize(&mut ser) {
-    Ok(()) => Ok(()),
-    Err(err) => {
-      buf.clear();
-      if matches!(err, postcard::Error::SerializeBufferFull)
-        && let Some(size) = overflow_size
-      {
-        return Err(GuestError::PayloadTooLarge { size, limit: max_bytes });
-      }
-      Err(GuestError::Postcard(err))
-    }
-  }
+  cordis_integrity::codec::encode_postcard_into_bounded(value, buf, max_bytes).map_err(GuestError::from)
 }
 /// Encodes `value` into a `postcard` binary frame bounded by `max_bytes`.
 ///

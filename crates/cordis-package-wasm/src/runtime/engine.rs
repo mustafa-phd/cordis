@@ -716,16 +716,16 @@ impl InstanceFactory {
           Err(timeout) => return Err(call_timeout_err(&spec.plugin_name, WasmLifecycleStage::Init, timeout)),
         }
       }
-      #[cfg(feature = "wasi-http")]
-      LiveBindings::WasiHttpProxy(_) => {
-        store.data_mut().flush_stdio();
-        store.data_mut().reset_transient_wasi_state();
-        check_hw(WasmLifecycleStage::Instantiate, "WASI HTTP proxy instantiation", store.data().live_wasi_handles(), spec.limits.max_wasi_resources, "live WASI handles (max_wasi_resources)")?;
-      }
-      LiveBindings::WasiCliCommand(_) => {
-        store.data_mut().flush_stdio();
-        store.data_mut().reset_transient_wasi_state();
-        check_hw(WasmLifecycleStage::Instantiate, "WASI CLI command instantiation", store.data().live_wasi_handles(), spec.limits.max_wasi_resources, "live WASI handles (max_wasi_resources)")?;
+      ref other => {
+        let label = match other {
+          #[cfg(feature = "wasi-http")]
+          LiveBindings::WasiHttpProxy(_) => "WASI HTTP proxy instantiation",
+          _ => "WASI CLI command instantiation",
+        };
+        let d = store.data_mut();
+        d.flush_stdio();
+        d.reset_transient_wasi_state();
+        check_hw(WasmLifecycleStage::Instantiate, label, store.data().live_wasi_handles(), spec.limits.max_wasi_resources, "live WASI handles (max_wasi_resources)")?;
       }
     }
     Ok(LivePluginInstance {

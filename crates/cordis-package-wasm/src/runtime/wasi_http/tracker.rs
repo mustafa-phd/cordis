@@ -70,7 +70,6 @@ pub(super) struct TaskSlotGuard {
 pub(in super::super) struct WasiHttpTaskTracker {
   task_slab: Option<(Arc<Mutex<TaskSlab>>, Arc<AtomicUsize>)>,
   child_pollables: FxHashMap<u32, TrackedChildPollable>,
-  parent_children: FxHashMap<u32, Vec<u32>>,
   streams: FxHashMap<u32, TrackedStream>,
   resources: FxHashMap<u32, TrackedTypedResource>,
   heap_budget: HostHeapBudget,
@@ -148,7 +147,6 @@ impl WasiHttpTaskTracker {
     Self {
       task_slab: None,
       child_pollables: FxHashMap::default(),
-      parent_children: FxHashMap::default(),
       streams: FxHashMap::default(),
       resources: FxHashMap::default(),
       heap_budget,
@@ -201,9 +199,6 @@ impl WasiHttpTaskTracker {
   #[inline]
   pub(super) fn untrack_resource(&mut self, rep: u32) {
     self.remove_rep_from_maps(rep);
-    if !self.parent_children.is_empty() {
-      self.parent_children.remove(&rep);
-    }
   }
   pub(in super::super) fn abort_all(&mut self) {
     if let Some((slab, active)) = &self.task_slab
@@ -240,7 +235,6 @@ impl WasiHttpTaskTracker {
     if has_tasks {
       self.abort_all();
     }
-    self.parent_children.clear();
     self.child_pollables.drain().for_each(|(_, e)| e.delete_from(table));
     let deferred: Vec<_> = self.streams.drain().filter_map(|(_, e)| e.delete_from(table).then_some(e)).collect();
     if !deferred.is_empty() {
@@ -270,7 +264,6 @@ impl WasiHttpTaskTracker {
   pub(super) fn track_child_pollable<P: Send + 'static>(&mut self, pollable_rep: u32, parent_rep: u32) {
     self.remove_rep_from_maps(pollable_rep);
     self.child_pollables.insert(pollable_rep, TrackedChildPollable { pollable_rep, parent_rep, has_exact_child: parent_has_exact_child::<P> });
-    self.parent_children.entry(parent_rep).or_default().push(pollable_rep);
     self.record_peak();
   }
 }

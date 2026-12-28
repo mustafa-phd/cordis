@@ -1,6 +1,6 @@
 use super::{
-  HOST_HEAP_BUDGET_ERR, HeaderError, MAX_WASI_HTTP_AUTHORITY_BYTES, MAX_WASI_HTTP_HEADER_NAME_BYTES, MAX_WASI_HTTP_HEADER_VALUE_BYTES, MAX_WASI_HTTP_HEADERS, MAX_WASI_HTTP_METHOD_BYTES,
-  MAX_WASI_HTTP_PATH_WITH_QUERY_BYTES, MAX_WASI_HTTP_SCHEME_BYTES, MAX_WASI_HTTP_TOTAL_HEADER_BYTES, ReservedHeaderEntries,
+  HOST_HEAP_BUDGET_ERR, HeaderError, MAX_HTTP_HEADER_NAME_BYTES, MAX_HTTP_HEADER_VALUE_BYTES, MAX_HTTP_HEADERS, MAX_HTTP_TOTAL_HEADER_BYTES, MAX_WASI_HTTP_AUTHORITY_BYTES, MAX_WASI_HTTP_METHOD_BYTES,
+  MAX_WASI_HTTP_PATH_WITH_QUERY_BYTES, MAX_WASI_HTTP_SCHEME_BYTES, ReservedHeaderEntries,
 };
 use crate::runtime::store::{HostHeapBudget, HostHeapReservation};
 use crate::wire::services::http::{is_forbidden_http_header, is_forbidden_http_trailer, is_valid_http_field_value_bytes};
@@ -57,13 +57,13 @@ pub(super) struct FieldsInner {
 
 #[inline]
 fn with_lower_header_name<R>(name: &str, f: impl FnOnce(&str) -> R) -> Option<R> {
-  if name.len() > MAX_WASI_HTTP_HEADER_NAME_BYTES {
+  if name.len() > MAX_HTTP_HEADER_NAME_BYTES {
     return None;
   }
   if !name.bytes().any(|b| b.is_ascii_uppercase()) {
     return Some(f(name));
   }
-  let mut buf = [0u8; MAX_WASI_HTTP_HEADER_NAME_BYTES];
+  let mut buf = [0u8; MAX_HTTP_HEADER_NAME_BYTES];
   let slice = &mut buf[..name.len()];
   slice.copy_from_slice(name.as_bytes());
   slice.make_ascii_lowercase();
@@ -71,7 +71,7 @@ fn with_lower_header_name<R>(name: &str, f: impl FnOnce(&str) -> R) -> Option<R>
 }
 
 pub(super) fn validate_header_name(name: &str) -> Result<(), HeaderError> {
-  if name.is_empty() || name.len() > MAX_WASI_HTTP_HEADER_NAME_BYTES || !is_valid_http_token(name) {
+  if name.is_empty() || name.len() > MAX_HTTP_HEADER_NAME_BYTES || !is_valid_http_token(name) {
     return Err(HeaderError::InvalidSyntax);
   }
   if is_forbidden_http_header(name) {
@@ -81,7 +81,7 @@ pub(super) fn validate_header_name(name: &str) -> Result<(), HeaderError> {
 }
 
 pub(super) fn validate_header_value(value: &[u8]) -> wasmtime::Result<Result<(), HeaderError>> {
-  if value.len() > MAX_WASI_HTTP_HEADER_VALUE_BYTES {
+  if value.len() > MAX_HTTP_HEADER_VALUE_BYTES {
     return Err(wasmtime::Error::msg("header value size limit exceeded"));
   }
   if !is_valid_http_field_value_bytes(value) {
@@ -92,7 +92,7 @@ pub(super) fn validate_header_value(value: &[u8]) -> wasmtime::Result<Result<(),
 
 #[inline]
 pub(super) fn is_valid_header_value_within_limit(value: &[u8]) -> bool {
-  value.len() <= MAX_WASI_HTTP_HEADER_VALUE_BYTES && is_valid_http_field_value_bytes(value)
+  value.len() <= MAX_HTTP_HEADER_VALUE_BYTES && is_valid_http_field_value_bytes(value)
 }
 
 #[inline]
@@ -123,11 +123,11 @@ impl FieldsInner {
     Self { buckets: FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher::new()), entry_count: 0, total_bytes: 0, reservation: budget.empty_reservation() }
   }
   pub(super) fn check_header_limits(count: usize, total: usize) -> wasmtime::Result<()> {
-    if count > MAX_WASI_HTTP_HEADERS {
-      return Err(wasmtime::Error::msg(format!("header count exceeds limit ({MAX_WASI_HTTP_HEADERS})")));
+    if count > MAX_HTTP_HEADERS {
+      return Err(wasmtime::Error::msg(format!("header count exceeds limit ({MAX_HTTP_HEADERS})")));
     }
-    if total > MAX_WASI_HTTP_TOTAL_HEADER_BYTES {
-      return Err(wasmtime::Error::msg(format!("header section exceeds limit ({MAX_WASI_HTTP_TOTAL_HEADER_BYTES} bytes)")));
+    if total > MAX_HTTP_TOTAL_HEADER_BYTES {
+      return Err(wasmtime::Error::msg(format!("header section exceeds limit ({MAX_HTTP_TOTAL_HEADER_BYTES} bytes)")));
     }
     Ok(())
   }
@@ -176,10 +176,10 @@ impl FieldsInner {
     self.total_bytes = self.total_bytes.saturating_add(add);
   }
   fn from_entries_unchecked_immutable(entries: Vec<(String, Vec<u8>)>, budget: &HostHeapBudget) -> Self {
-    let (mut inner, mut planned_count, mut planned_bytes) = (Self::with_capacity(entries.len().min(MAX_WASI_HTTP_HEADERS), budget), 0usize, 0usize);
+    let (mut inner, mut planned_count, mut planned_bytes) = (Self::with_capacity(entries.len().min(MAX_HTTP_HEADERS), budget), 0usize, 0usize);
     for (k, v) in &entries {
       let next = planned_bytes.saturating_add(k.len().saturating_add(v.len()));
-      if planned_count >= MAX_WASI_HTTP_HEADERS || next > MAX_WASI_HTTP_TOTAL_HEADER_BYTES {
+      if planned_count >= MAX_HTTP_HEADERS || next > MAX_HTTP_TOTAL_HEADER_BYTES {
         break;
       }
       (planned_count, planned_bytes) = (planned_count + 1, next);
@@ -189,7 +189,7 @@ impl FieldsInner {
     inner
   }
   fn from_reserved_entries_immutable(entries: Vec<(String, Vec<u8>)>, reservation: HostHeapReservation) -> Self {
-    let mut inner = Self { buckets: FxHashMap::with_capacity_and_hasher(entries.len().min(MAX_WASI_HTTP_HEADERS), FxBuildHasher::new()), entry_count: 0, total_bytes: 0, reservation };
+    let mut inner = Self { buckets: FxHashMap::with_capacity_and_hasher(entries.len().min(MAX_HTTP_HEADERS), FxBuildHasher::new()), entry_count: 0, total_bytes: 0, reservation };
     inner.push_lower_entries(entries, false);
     inner
   }
@@ -219,13 +219,13 @@ impl FieldsInner {
     Ok(Ok(()))
   }
   fn clone_sanitized(&self, budget: &HostHeapBudget) -> wasmtime::Result<Self> {
-    let mut out = Self::with_capacity(self.buckets.len().min(MAX_WASI_HTTP_HEADERS), budget);
+    let mut out = Self::with_capacity(self.buckets.len().min(MAX_HTTP_HEADERS), budget);
     self.for_each_valid_entry(true, |k, v| {
-      if out.entry_count >= MAX_WASI_HTTP_HEADERS {
+      if out.entry_count >= MAX_HTTP_HEADERS {
         return Ok(false);
       }
       let add = k.len().saturating_add(v.len());
-      if out.total_bytes.checked_add(add).is_none_or(|n| n > MAX_WASI_HTTP_TOTAL_HEADER_BYTES) {
+      if out.total_bytes.checked_add(add).is_none_or(|n| n > MAX_HTTP_TOTAL_HEADER_BYTES) {
         return Ok(true);
       }
       if !out.reservation.try_grow(add) {
@@ -386,7 +386,7 @@ impl WasiHttpFields {
 
 pub(super) fn sanitize_inbound_trailers(raw: Vec<(String, Vec<u8>)>, budget: &HostHeapBudget) -> wasmtime::Result<Option<WasiHttpFields>> {
   let mut reservation = budget.empty_reservation();
-  let mut kept = Vec::with_capacity(raw.len().min(MAX_WASI_HTTP_HEADERS));
+  let mut kept = Vec::with_capacity(raw.len().min(MAX_HTTP_HEADERS));
   let mut total_bytes = 0usize;
   for (k, v) in raw {
     if validate_header_name(&k).is_err() || is_forbidden_http_trailer(&k) || !is_valid_header_value_within_limit(&v) {
@@ -394,7 +394,7 @@ pub(super) fn sanitize_inbound_trailers(raw: Vec<(String, Vec<u8>)>, budget: &Ho
     }
     let add = k.len().saturating_add(v.len());
     let next_total = total_bytes.saturating_add(add);
-    if kept.len() >= MAX_WASI_HTTP_HEADERS || next_total > MAX_WASI_HTTP_TOTAL_HEADER_BYTES {
+    if kept.len() >= MAX_HTTP_HEADERS || next_total > MAX_HTTP_TOTAL_HEADER_BYTES {
       break;
     }
     if !reservation.try_grow(add) {

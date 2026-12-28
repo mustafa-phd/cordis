@@ -722,11 +722,6 @@ impl WasmStoreState {
     self.check_ident_len("event topic", topic)?;
     self.caller_context.check_event_capability(topic)
   }
-  pub(super) fn ensure_wire_init(&mut self) {
-    if self.wire.is_none() {
-      self.wire = Wire::for_context(&self.root_ctx).ok();
-    }
-  }
   pub(super) fn check_service_capability(&self, service: &str) -> Result<(), String> {
     if !self.inject.contains(service) {
       return Err(self.caller_context.deny("service", service, "inject"));
@@ -1009,7 +1004,7 @@ pub(super) fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtim
       store.data().warn_sink(&err);
       return Ok((Err(err),));
     }
-    store.data_mut().ensure_wire_init();
+    let _ = store.data_mut().cached_wire_ref();
     let (topic_str, payload_slice, state) = (topic.to_str(&store)?, payload.as_le_slice(&store), store.data());
     let next_hops = match state.validate_host_emit(&topic_str, payload_slice.len()) {
       Ok(h) => h,
