@@ -352,10 +352,13 @@ impl<'de> de::Deserializer<'de> for ValuesDeserializer<'de> {
     Err(UrlEncodedError(format!("unsupported nested struct for field `{}`", self.key)))
   }
 
+  fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+    visitor.visit_unit()
+  }
+
   delegate_scalar_de!(
     deserialize_bool, deserialize_i8, deserialize_i16, deserialize_i32, deserialize_i64, deserialize_i128, deserialize_u8, deserialize_u16, deserialize_u32, deserialize_u64, deserialize_u128,
     deserialize_f32, deserialize_f64, deserialize_char, deserialize_str, deserialize_string, deserialize_bytes, deserialize_byte_buf, deserialize_unit, deserialize_identifier,
-    deserialize_ignored_any,
   );
 }
 
