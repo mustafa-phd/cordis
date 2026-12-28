@@ -728,3 +728,256 @@ async fn opened_file_poll_write_cancellation_drains_mismatched_writes() {
     assert_eq!(f.stream_position().await.unwrap(), 2);
   }
 }
+
+#[cfg(any(feature = "memory", feature = "local"))]
+async fn assert_opened_file_vectored_io(fs: &Fs, base: &str) {
+  use cordis_fs::FileHandle;
+  use std::io::{IoSlice, IoSliceMut};
+
+  let url = format!("{base}vectored.bin");
+  let mut f = fs.open(url.as_str(), OpenOptions::new().read(true).write(true).create(true).truncate(true)).await.unwrap();
+
+  // Positional write_vectored_at with interspersed empty slices and all-empty slices.
+  assert_eq!(f.write_vectored_at(0, &[]).await.unwrap(), 0);
+  assert_eq!(f.write_vectored_at(0, &[IoSlice::new(b""), IoSlice::new(b"")]).await.unwrap(), 0);
+  let written = f.write_vectored_at(0, &[IoSlice::new(b""), IoSlice::new(b"hello"), IoSlice::new(b""), IoSlice::new(b" "), IoSlice::new(b"world!")]).await.unwrap();
+  assert_eq!(written, 12);
+
+  // Positional read_vectored_at with all-empty slices, exact scatter, and partial EOF.
+  assert_eq!(f.read_vectored_at(0, &mut []).await.unwrap(), 0);
+  assert_eq!(f.read_vectored_at(0, &mut [IoSliceMut::new(&mut []), IoSliceMut::new(&mut [])]).await.unwrap(), 0);
+  let (mut a, mut b, mut c) = ([0u8; 5], [0u8; 1], [0u8; 6]);
+  let n = f.read_vectored_at(0, &mut [IoSliceMut::new(&mut []), IoSliceMut::new(&mut a), IoSliceMut::new(&mut b), IoSliceMut::new(&mut c)]).await.unwrap();
+  assert_eq!(n, 12);
+  assert_eq!(&a, b"hello");
+  assert_eq!(&b, b" ");
+  assert_eq!(&c, b"world!");
+
+  // Partial EOF read across multiple slices.
+  let (mut p1, mut p2, mut p3) = ([0u8; 3], [0u8; 5], [0xAAu8; 4]);
+  let n = f.read_vectored_at(6, &mut [IoSliceMut::new(&mut p1), IoSliceMut::new(&mut p2), IoSliceMut::new(&mut p3)]).await.unwrap();
+  assert_eq!(n, 6);
+  assert_eq!(&p1, b"wor");
+  assert_eq!(&p2[..3], b"ld!");
+  assert_eq!(&p2[3..], &[0, 0]);
+  assert_eq!(&p3, &[0xAA; 4]);
+
+  // Past-EOF positional read returns 0.
+  let mut past = [0u8; 4];
+  assert_eq!(f.read_vectored_at(100, &mut [IoSliceMut::new(&mut past)]).await.unwrap(), 0);
+
+  // Overwrite at non-zero offset via write_vectored_at.
+  assert_eq!(f.write_vectored_at(6, &[IoSlice::new(b"ru"), IoSlice::new(b"st")]).await.unwrap(), 4);
+  assert_eq!(f.read_at(0, 12).await.unwrap(), b"hello rustd!");
+
+  // AsyncWriteExt::write_vectored and AsyncReadExt::read_vectored update cursor cleanly.
+  assert_eq!(f.seek(SeekFrom::Start(0)).await.unwrap(), 0);
+  let w = f.write_vectored(&[IoSlice::new(b"AB"), IoSlice::new(b""), IoSlice::new(b"CDEF")]).await.unwrap();
+  assert_eq!(w, 6);
+  assert_eq!(f.stream_position().await.unwrap(), 6);
+  assert_eq!(f.write_vectored(&[IoSlice::new(b"")]).await.unwrap(), 0);
+  assert_eq!(f.stream_position().await.unwrap(), 6);
+
+  assert_eq!(f.seek(SeekFrom::Start(0)).await.unwrap(), 0);
+  let (mut r1, mut r2) = ([0u8; 2], [0u8; 4]);
+  let r = f.read_vectored(&mut [IoSliceMut::new(&mut r1), IoSliceMut::new(&mut []), IoSliceMut::new(&mut r2)]).await.unwrap();
+  assert_eq!(r, 6);
+  assert_eq!(&r1, b"AB");
+  assert_eq!(&r2, b"CDEF");
+  assert_eq!(f.stream_position().await.unwrap(), 6);
+  assert_eq!(f.read_vectored(&mut [IoSliceMut::new(&mut [])]).await.unwrap(), 0);
+  assert_eq!(f.stream_position().await.unwrap(), 6);
+
+  // FileHandle trait forwarding on OpenedFile.
+  let chunks = FileHandle::read_vectored_at(&f, 0, vec![2, 0, 4]).await.unwrap();
+  assert_eq!(chunks, vec![b"AB".to_vec(), Vec::new(), b"CDEF".to_vec()]);
+  assert_eq!(FileHandle::write_vectored_at(&f, 0, vec![b"xy".to_vec(), b"zw".to_vec()]).await.unwrap(), 4);
+  assert_eq!(f.read_at(0, 6).await.unwrap(), b"xyzwEF");
+
+  // >1024 slices (exceeding Unix IOV_MAX = 1024) for both write_vectored_at and read_vectored_at.
+  let many_url = format!("{base}many_iov.bin");
+  let many = fs.open(many_url.as_str(), OpenOptions::new().read(true).write(true).create(true).truncate(true)).await.unwrap();
+  let slice_count = 1200usize;
+  let owned_src: Vec<[u8; 3]> = (0..slice_count).map(|i| [(i % 251) as u8, ((i / 3) % 251) as u8, ((i * 7) % 251) as u8]).collect();
+  let write_slices: Vec<IoSlice<'_>> = owned_src.iter().map(|b| IoSlice::new(b)).collect();
+  assert_eq!(many.write_vectored_at(0, &write_slices).await.unwrap(), slice_count * 3);
+
+  let mut owned_dst: Vec<[u8; 3]> = vec![[0u8; 3]; slice_count];
+  let mut read_slices: Vec<IoSliceMut<'_>> = owned_dst.iter_mut().map(|b| IoSliceMut::new(b)).collect();
+  assert_eq!(many.read_vectored_at(0, &mut read_slices).await.unwrap(), slice_count * 3);
+  assert_eq!(owned_dst, owned_src);
+  many.close().await.unwrap();
+
+  // Append mode with AsyncWriteExt::write_vectored keeps cursor coherent.
+  let app_url = format!("{base}vectored_append.txt");
+  fs.write_file(app_url.as_str(), "init").await.unwrap();
+  {
+    let mut af = fs.open(app_url.as_str(), OpenOptions::new().read(true).append(true)).await.unwrap();
+    let n = af.write_vectored(&[IoSlice::new(b"-one"), IoSlice::new(b"-two")]).await.unwrap();
+    assert_eq!(n, 8);
+    assert_eq!(af.stream_position().await.unwrap(), 12);
+    assert_eq!(af.seek(SeekFrom::Start(0)).await.unwrap(), 0);
+    let mut head = [0u8; 4];
+    assert_eq!(af.read_vectored(&mut [IoSliceMut::new(&mut head)]).await.unwrap(), 4);
+    assert_eq!(&head, b"init");
+    assert_eq!(af.stream_position().await.unwrap(), 4);
+    let n2 = af.write_vectored(&[IoSlice::new(b"!"), IoSlice::new(b"?")]).await.unwrap();
+    assert_eq!(n2, 2);
+    assert_eq!(af.stream_position().await.unwrap(), 14);
+    af.close().await.unwrap();
+  }
+  assert_eq!(fs.read_text(app_url.as_str()).await.unwrap(), "init-one-two!?");
+
+  // Permission checks (including empty slice arrays).
+  let mut ro = fs.open(url.as_str(), OpenOptions::new().read(true)).await.unwrap();
+  assert_eq!(ro.write_vectored_at(0, &[IoSlice::new(b"x")]).await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  assert_eq!(ro.write_vectored_at(0, &[]).await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  assert_io_err(ro.write_vectored(&[IoSlice::new(b"x")]).await.unwrap_err(), ErrorKind::PermissionDenied, FsErrorCode::PermissionDenied);
+  assert_io_err(ro.write_vectored(&[]).await.unwrap_err(), ErrorKind::PermissionDenied, FsErrorCode::PermissionDenied);
+  ro.close().await.unwrap();
+
+  let mut wo = fs.open(url.as_str(), OpenOptions::new().write(true)).await.unwrap();
+  assert_eq!(wo.read_vectored_at(0, &mut [IoSliceMut::new(&mut [0u8; 2])]).await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  assert_eq!(wo.read_vectored_at(0, &mut []).await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  assert_io_err(wo.read_vectored(&mut [IoSliceMut::new(&mut [0u8; 2])]).await.unwrap_err(), ErrorKind::PermissionDenied, FsErrorCode::PermissionDenied);
+  assert_io_err(wo.read_vectored(&mut []).await.unwrap_err(), ErrorKind::PermissionDenied, FsErrorCode::PermissionDenied);
+  wo.close().await.unwrap();
+
+  // Closed handle checks (including empty slice arrays).
+  f.close().await.unwrap();
+  assert_eq!(f.read_vectored_at(0, &mut [IoSliceMut::new(&mut [0u8; 2])]).await.unwrap_err().code, FsErrorCode::InvalidPath);
+  assert_eq!(f.read_vectored_at(0, &mut []).await.unwrap_err().code, FsErrorCode::InvalidPath);
+  assert_eq!(f.write_vectored_at(0, &[IoSlice::new(b"x")]).await.unwrap_err().code, FsErrorCode::InvalidPath);
+  assert_eq!(f.write_vectored_at(0, &[]).await.unwrap_err().code, FsErrorCode::InvalidPath);
+  assert_io_err(f.read_vectored(&mut [IoSliceMut::new(&mut [0u8; 2])]).await.unwrap_err(), ErrorKind::InvalidInput, FsErrorCode::InvalidPath);
+  assert_io_err(f.read_vectored(&mut []).await.unwrap_err(), ErrorKind::InvalidInput, FsErrorCode::InvalidPath);
+  assert_io_err(f.write_vectored(&[IoSlice::new(b"x")]).await.unwrap_err(), ErrorKind::InvalidInput, FsErrorCode::InvalidPath);
+  assert_io_err(f.write_vectored(&[]).await.unwrap_err(), ErrorKind::InvalidInput, FsErrorCode::InvalidPath);
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn opened_file_vectored_io_memory() {
+  let fs = Fs::new();
+  let _guard = fs.mount("memory:", Arc::new(cordis_fs::MemoryFs::new())).unwrap();
+  fs.mkdir_all("memory:///vectored/").await.unwrap();
+  assert_opened_file_vectored_io(&fs, "memory:///vectored/").await;
+}
+
+#[cfg(feature = "local")]
+#[tokio::test]
+async fn opened_file_vectored_io_local() {
+  let dir = crate::common::TestDir::new("vectored-io");
+  let fs = crate::common::local_fs();
+  let base = dir.url("vectored/");
+  fs.mkdir_all(&base).await.unwrap();
+  assert_opened_file_vectored_io(&fs, base.as_str()).await;
+
+  // Unix offset > i64::MAX guard on LocalFileHandle.
+  #[cfg(unix)]
+  {
+    use std::io::{IoSlice, IoSliceMut};
+    let url = format!("{base}off_guard.bin");
+    let f = fs.open(url.as_str(), OpenOptions::new().read(true).write(true).create(true).truncate(true)).await.unwrap();
+    let mut b = [0u8; 4];
+    assert_eq!(f.read_vectored_at(u64::MAX, &mut [IoSliceMut::new(&mut b)]).await.unwrap(), 0);
+    assert_eq!(f.write_vectored_at(u64::MAX, &[IoSlice::new(b"hi")]).await.unwrap_err().code, FsErrorCode::InvalidPath);
+    f.close().await.unwrap();
+  }
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn memory_vectored_write_enforces_quota_atomically() {
+  use std::io::IoSlice;
+
+  let fs = Fs::new();
+  let _guard = fs.mount("memq:", Arc::new(cordis_fs::MemoryFs::with_limits(10, 12, 16))).unwrap();
+  let f = fs.open("memq:///q.bin", OpenOptions::new().read(true).write(true).create(true).truncate(true)).await.unwrap();
+  assert_eq!(f.write_vectored_at(0, &[IoSlice::new(b"1234"), IoSlice::new(b"56")]).await.unwrap(), 6);
+
+  // Exceeds max_file_bytes (6 + 5 = 11 > 10): must fail atomically without partial write.
+  assert!(f.write_vectored_at(6, &[IoSlice::new(b"ab"), IoSlice::new(b"cde")]).await.is_err());
+  assert_eq!(f.read_at(0, 16).await.unwrap(), b"123456");
+
+  // Second file consumes remaining total quota (12 - 6 = 6 bytes).
+  let f2 = fs.open("memq:///q2.bin", OpenOptions::new().read(true).write(true).create(true).truncate(true)).await.unwrap();
+  assert!(f2.write_vectored_at(0, &[IoSlice::new(b"xxxx"), IoSlice::new(b"yyy")]).await.is_err());
+  assert_eq!(f2.read_at(0, 16).await.unwrap(), b"");
+  assert_eq!(f2.write_vectored_at(0, &[IoSlice::new(b"xxx"), IoSlice::new(b"yyy")]).await.unwrap(), 6);
+  assert_eq!(f2.read_at(0, 16).await.unwrap(), b"xxxyyy");
+}
+
+#[tokio::test]
+async fn file_handle_default_vectored_fallback() {
+  use cordis_fs::{BoxFuture, Capabilities, EntryType, FileHandle, FsProvider, FsResult, OpContext, OpenOptions, Stats, SupportedOps};
+  use futures_util::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+  use std::{
+    io::{IoSlice, IoSliceMut, SeekFrom},
+    sync::{Arc, Mutex},
+  };
+  use url::Url;
+
+  struct SimpleHandle(Arc<Mutex<Vec<u8>>>);
+  impl FileHandle for SimpleHandle {
+    fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'_, FsResult<Vec<u8>>> {
+      let data = self.0.lock().unwrap();
+      let start = (offset as usize).min(data.len());
+      let end = start.saturating_add(len).min(data.len());
+      Box::pin(std::future::ready(Ok(data[start..end].to_vec())))
+    }
+    fn write_at(&self, offset: u64, buf: Vec<u8>) -> BoxFuture<'_, FsResult<usize>> {
+      let mut data = self.0.lock().unwrap();
+      let start = offset as usize;
+      let end = start + buf.len();
+      if end > data.len() {
+        data.resize(end, 0);
+      }
+      data[start..end].copy_from_slice(&buf);
+      Box::pin(std::future::ready(Ok(buf.len())))
+    }
+    fn truncate(&self, len: u64) -> BoxFuture<'_, FsResult<()>> {
+      self.0.lock().unwrap().resize(len as usize, 0);
+      Box::pin(std::future::ready(Ok(())))
+    }
+    fn stat(&self) -> BoxFuture<'_, FsResult<Stats>> {
+      let sz = self.0.lock().unwrap().len() as u64;
+      Box::pin(std::future::ready(Ok(Stats { entry_type: EntryType::File, size: sz, mtime_ms: 0, atime_ms: None, birthtime_ms: None, mode: None, version: None, dev: None, ino: None })))
+    }
+    fn sync_data(&self) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+    fn sync_all(&self) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+    fn close(&self) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+  }
+  struct SimpleProv(Arc<Mutex<Vec<u8>>>);
+  impl FsProvider for SimpleProv {
+    fn capabilities(&self) -> Capabilities {
+      Capabilities { append: true, ..Capabilities::default() }
+    }
+    fn supported_ops(&self) -> SupportedOps {
+      SupportedOps { open: true, ..SupportedOps::default() }
+    }
+    fn open(&self, _u: Url, _o: OpenOptions, _c: &OpContext) -> BoxFuture<'_, FsResult<Box<dyn FileHandle>>> {
+      Box::pin(std::future::ready(Ok(Box::new(SimpleHandle(Arc::clone(&self.0))) as Box<dyn FileHandle>)))
+    }
+  }
+
+  let buf = Arc::new(Mutex::new(Vec::new()));
+  let fs = cordis_fs::Fs::new();
+  let _g = fs.mount("simple:", Arc::new(SimpleProv(Arc::clone(&buf)))).unwrap();
+  let mut f = fs.open("simple:///f", OpenOptions::new().read(true).write(true)).await.unwrap();
+
+  assert_eq!(f.write_vectored(&[IoSlice::new(b"foo"), IoSlice::new(b""), IoSlice::new(b"bar")]).await.unwrap(), 6);
+  assert_eq!(f.stream_position().await.unwrap(), 6);
+  assert_eq!(f.seek(SeekFrom::Start(0)).await.unwrap(), 0);
+  let (mut a, mut b, mut c) = ([0u8; 2], [0u8; 4], [0u8; 3]);
+  assert_eq!(f.read_vectored(&mut [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b), IoSliceMut::new(&mut c)]).await.unwrap(), 6);
+  assert_eq!(&a, b"fo");
+  assert_eq!(&b, b"obar");
+  assert_eq!(&c, &[0, 0, 0]);
+}
