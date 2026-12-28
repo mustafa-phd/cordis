@@ -176,6 +176,7 @@ pub fn parse_yaml_with_limits(content: &str, max_nodes: usize, max_bytes: usize)
           (_, Some("bool" | "int" | "float")) => parse_scalar_cow(text, true),
           (Some(t), _) => (errors.push(YamlError::at(format!("Unresolved tag: {}{}", t.handle, t.suffix), span)), ConfigValue::String(text.into_owned())).1,
         };
+        (aid != 0).then(|| anchors.insert(aid, (val.clone(), 1, scalar_byte_cost(&val), 0)));
         if style != ScalarStyle::Plain
           && val.as_str() == Some("<<")
           && let Some(Frame::Map(_, _, pk @ None, ..)) = stack.last_mut()
@@ -183,7 +184,6 @@ pub fn parse_yaml_with_limits(content: &str, max_nodes: usize, max_bytes: usize)
           *pk = Some(("<<".to_owned(), false));
           continue;
         }
-        (aid != 0).then(|| anchors.insert(aid, (val.clone(), 1, scalar_byte_cost(&val), 0)));
         push_val(val, &mut stack, &mut root);
       }
       Event::SequenceStart(aid, ref tag) | Event::MappingStart(aid, ref tag) => {
