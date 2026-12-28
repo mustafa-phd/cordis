@@ -288,12 +288,6 @@ async fn check_ver(prov: &dyn FsProvider, pref: &str, dest: &Url, exp: Option<&s
   }
 }
 
-macro_rules! fwd_fs_ops {
-  ($(pub async fn $name:ident(&$this:ident, $p:ident: impl Into<PathInput> $(, $arg:ident: $ty:ty)*) -> FsResult<$ret:ty> => $body:expr;)*) => {
-    $(pub async fn $name(&$this, $p: impl Into<PathInput> $(, $arg: $ty)*) -> FsResult<$ret> { $body })*
-  };
-}
-
 impl Fs {
   fn from_base(base_url: Option<Url>) -> Self {
     let st = FsState { next_mount_id: 1, next_watcher_id: 1, mounts: UrlPrefixTrie::default(), watchers: HashMap::new() };
@@ -360,26 +354,62 @@ impl Fs {
   pub async fn scope<F: FnOnce(Fs) -> Fut, Fut: Future<Output = T>, T>(&self, f: F) -> T {
     f(self.clone()).await
   }
-  fwd_fs_ops! {
-    pub async fn read_bytes(&self, p: impl Into<PathInput>) -> FsResult<Vec<u8>> => self.run_op(p, FsPermissionSet::READ, |o| o.read, "read", true, |p, c, ctx| p.read_bytes(c, ctx)).await;
-    pub async fn read_text(&self, p: impl Into<PathInput>) -> FsResult<String> => Ok(decode_utf8_strip_bom(self.read_bytes(p).await?));
-    pub async fn write_file(&self, p: impl Into<PathInput>, d: impl Into<WriteSource>) -> FsResult<WriteResult> => self.write_file_with(p, d, WriteOptions::default()).await;
-    pub async fn write_file_with(&self, p: impl Into<PathInput>, d: impl Into<WriteSource>, o: WriteOptions) -> FsResult<WriteResult> => self.write_source(self.resolve(p)?, d.into(), o).await;
-    pub async fn set_permissions(&self, p: impl Into<PathInput>, mode: u32) -> FsResult<()> => self.run_op(p, FsPermissionSet::WRITE, |o| o.set_permissions, "set_permissions", true, |p, c, ctx| p.set_permissions(c, mode, ctx)).await;
-    pub async fn truncate(&self, p: impl Into<PathInput>, len: u64) -> FsResult<()> => self.run_op(p, FsPermissionSet::WRITE, |o| o.truncate, "truncate", true, |p, c, ctx| p.truncate(c, len, ctx)).await;
-    pub async fn set_times(&self, p: impl Into<PathInput>, times: FileTimes) -> FsResult<()> => self.run_op(p, FsPermissionSet::WRITE, |o| o.set_times, "set_times", true, |p, c, ctx| p.set_times(c, times, ctx)).await;
-    pub async fn mkdir(&self, p: impl Into<PathInput>) -> FsResult<()> => self.mkdir_with(p, MkdirOptions::default()).await;
-    pub async fn mkdir_all(&self, p: impl Into<PathInput>) -> FsResult<()> => self.mkdir_with(p, MkdirOptions { recursive: true }).await;
-    pub async fn mkdir_with(&self, p: impl Into<PathInput>, opts: MkdirOptions) -> FsResult<()> => self.run_op(p, FsPermissionSet::WRITE, |o| o.mkdir, "mkdir", true, |p, c, ctx| p.mkdir(c, opts.recursive, ctx)).await;
-    pub async fn remove(&self, p: impl Into<PathInput>) -> FsResult<()> => self.remove_with(p, RemoveOptions::default()).await;
-    pub async fn remove_all(&self, p: impl Into<PathInput>) -> FsResult<()> => self.remove_with(p, RemoveOptions { recursive: true, force: false }).await;
-    pub async fn read_link(&self, p: impl Into<PathInput>) -> FsResult<String> => self.run_op(p, FsPermissionSet::READ, |o| o.read_link, "read_link", false, |p, c, ctx| p.read_link(c, ctx)).await;
-    pub async fn stat(&self, p: impl Into<PathInput>) -> FsResult<Stats> => self.stat_with(p, StatOptions::default()).await;
-    pub async fn lstat(&self, p: impl Into<PathInput>) -> FsResult<Stats> => self.stat_with(p, StatOptions { follow: false }).await;
-    pub async fn statfs(&self, p: impl Into<PathInput>) -> FsResult<StatFs> => self.run_op(p, FsPermissionSet::READ, |o| o.statfs, "statfs", true, |p, c, ctx| p.statfs(c, ctx)).await;
-    pub async fn resolve_and_stat(&self, p: impl Into<PathInput>) -> FsResult<ResolveAndStatResult> => self.resolve_and_stat_with(p, StatOptions::default()).await;
-    pub async fn readdir_stream(&self, p: impl Into<PathInput>) -> FsResult<DirEntryStream> => self.run_op_resolved(self.resolve_dir(p)?, FsPermissionSet::READ, |o| o.readdir, "readdir", true, |p, c, ctx| p.readdir(c, ctx)).await;
-    pub async fn readdir(&self, p: impl Into<PathInput>) -> FsResult<Vec<ReaddirEntry>> => Ok(self.readdir_all_resolved(self.resolve_dir(p)?).await?.into_iter().map(|e| ReaddirEntry { name: e.name, entry_type: e.entry_type }).collect());
+  pub async fn read_bytes(&self, p: impl Into<PathInput>) -> FsResult<Vec<u8>> {
+    self.run_op(p, FsPermissionSet::READ, |o| o.read, "read", true, |p, c, ctx| p.read_bytes(c, ctx)).await
+  }
+  pub async fn read_text(&self, p: impl Into<PathInput>) -> FsResult<String> {
+    Ok(decode_utf8_strip_bom(self.read_bytes(p).await?))
+  }
+  pub async fn write_file(&self, p: impl Into<PathInput>, d: impl Into<WriteSource>) -> FsResult<WriteResult> {
+    self.write_file_with(p, d, WriteOptions::default()).await
+  }
+  pub async fn write_file_with(&self, p: impl Into<PathInput>, d: impl Into<WriteSource>, o: WriteOptions) -> FsResult<WriteResult> {
+    self.write_source(self.resolve(p)?, d.into(), o).await
+  }
+  pub async fn set_permissions(&self, p: impl Into<PathInput>, mode: u32) -> FsResult<()> {
+    self.run_op(p, FsPermissionSet::WRITE, |o| o.set_permissions, "set_permissions", true, |p, c, ctx| p.set_permissions(c, mode, ctx)).await
+  }
+  pub async fn truncate(&self, p: impl Into<PathInput>, len: u64) -> FsResult<()> {
+    self.run_op(p, FsPermissionSet::WRITE, |o| o.truncate, "truncate", true, |p, c, ctx| p.truncate(c, len, ctx)).await
+  }
+  pub async fn set_times(&self, p: impl Into<PathInput>, times: FileTimes) -> FsResult<()> {
+    self.run_op(p, FsPermissionSet::WRITE, |o| o.set_times, "set_times", true, |p, c, ctx| p.set_times(c, times, ctx)).await
+  }
+  pub async fn mkdir(&self, p: impl Into<PathInput>) -> FsResult<()> {
+    self.mkdir_with(p, MkdirOptions::default()).await
+  }
+  pub async fn mkdir_all(&self, p: impl Into<PathInput>) -> FsResult<()> {
+    self.mkdir_with(p, MkdirOptions { recursive: true }).await
+  }
+  pub async fn mkdir_with(&self, p: impl Into<PathInput>, opts: MkdirOptions) -> FsResult<()> {
+    self.run_op(p, FsPermissionSet::WRITE, |o| o.mkdir, "mkdir", true, |p, c, ctx| p.mkdir(c, opts.recursive, ctx)).await
+  }
+  pub async fn remove(&self, p: impl Into<PathInput>) -> FsResult<()> {
+    self.remove_with(p, RemoveOptions::default()).await
+  }
+  pub async fn remove_all(&self, p: impl Into<PathInput>) -> FsResult<()> {
+    self.remove_with(p, RemoveOptions { recursive: true, force: false }).await
+  }
+  pub async fn read_link(&self, p: impl Into<PathInput>) -> FsResult<String> {
+    self.run_op(p, FsPermissionSet::READ, |o| o.read_link, "read_link", false, |p, c, ctx| p.read_link(c, ctx)).await
+  }
+  pub async fn stat(&self, p: impl Into<PathInput>) -> FsResult<Stats> {
+    self.stat_with(p, StatOptions::default()).await
+  }
+  pub async fn lstat(&self, p: impl Into<PathInput>) -> FsResult<Stats> {
+    self.stat_with(p, StatOptions { follow: false }).await
+  }
+  pub async fn statfs(&self, p: impl Into<PathInput>) -> FsResult<StatFs> {
+    self.run_op(p, FsPermissionSet::READ, |o| o.statfs, "statfs", true, |p, c, ctx| p.statfs(c, ctx)).await
+  }
+  pub async fn resolve_and_stat(&self, p: impl Into<PathInput>) -> FsResult<ResolveAndStatResult> {
+    self.resolve_and_stat_with(p, StatOptions::default()).await
+  }
+  pub async fn readdir_stream(&self, p: impl Into<PathInput>) -> FsResult<DirEntryStream> {
+    self.run_op_resolved(self.resolve_dir(p)?, FsPermissionSet::READ, |o| o.readdir, "readdir", true, |p, c, ctx| p.readdir(c, ctx)).await
+  }
+  pub async fn readdir(&self, p: impl Into<PathInput>) -> FsResult<Vec<ReaddirEntry>> {
+    Ok(self.readdir_all_resolved(self.resolve_dir(p)?).await?.into_iter().map(|e| ReaddirEntry { name: e.name, entry_type: e.entry_type }).collect())
   }
   fn resolve_dir(&self, p: impl Into<PathInput>) -> FsResult<Url> {
     let mut dir_url = self.resolve(p)?;
