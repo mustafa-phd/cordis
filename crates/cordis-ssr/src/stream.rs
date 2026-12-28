@@ -144,20 +144,25 @@ fn check_max_bytes(total: usize, max_bytes: Option<usize>) -> Result<(), SsrErro
 fn non_empty_str(s: Option<&str>) -> Option<&str> {
   s.filter(|s| !s.is_empty())
 }
-fn tail_scripts_extra(has_island: bool, content: Option<&str>, scripts: &[String], modules: &[String], nonce: Option<&str>) -> usize {
-  let nl = nonce.map_or(0, |n| n.len() + 9);
-  usize::from(has_island) * (ISLAND_RUNTIME_BODY.len() + 17 + nl)
-    + non_empty_str(content).map_or(0, |c| c.len() + 17 + nl)
-    + scripts.iter().map(|s| s.len() + nl + 30).sum::<usize>()
-    + modules.iter().map(|s| s.len() + nl + 44).sum::<usize>()
+fn check_aborted(sig: Option<&AbortSignal>) -> Result<(), SsrError> {
+  if sig.is_some_and(AbortSignal::is_aborted) { Err(SsrError::Aborted) } else { Ok(()) }
 }
-fn write_bootstrap_scripts(out: &mut String, nonce: Option<&str>, content: Option<&str>, scripts: &[String], modules: &[String]) {
-  if let Some(code) = non_empty_str(content) {
+fn tail_scripts_extra(has_island: bool, bootstrap: Option<&RenderOptions>, nonce: Option<&str>) -> usize {
+  let nl = nonce.map_or(0, |n| n.len() + 9);
+  let boot = bootstrap.map_or(0, |o| {
+    non_empty_str(o.bootstrap_script_content.as_deref()).map_or(0, |c| c.len() + 17 + nl)
+      + o.bootstrap_scripts.iter().map(|s| s.len() + nl + 30).sum::<usize>()
+      + o.bootstrap_modules.iter().map(|s| s.len() + nl + 44).sum::<usize>()
+  });
+  usize::from(has_island) * (ISLAND_RUNTIME_BODY.len() + 17 + nl) + boot
+}
+fn write_bootstrap_scripts(out: &mut String, nonce: Option<&str>, opts: &RenderOptions) {
+  if let Some(code) = non_empty_str(opts.bootstrap_script_content.as_deref()) {
     write_script(out, nonce, &[">"]);
     write_escaped_script_content(code, out);
     out.push_str("</script>");
   }
-  for (list, attr) in [(scripts, " src=\""), (modules, " type=\"module\" src=\"")] {
+  for (list, attr) in [(&opts.bootstrap_scripts, " src=\""), (&opts.bootstrap_modules, " type=\"module\" src=\"")] {
     for src in list {
       write_script(out, nonce, &[attr, escape_attr(src).as_ref(), "\" async></script>"]);
     }
@@ -539,7 +544,7 @@ impl<T: TmplSink> WalkCtx<'_, '_, '_, T> {
   fn emit_frame(&mut self, frame: Frame) {
     match frame {
       Frame::Close(t, flags) => {
-        if matches!(self.mode, WalkPolicy::Ooo { pend: Some(_), .. }) && flags.is_rawtext_or_rcdata() {
+        if matches!(self.mode, WalkPolicy::Ooo { pend: Some(_), .. }) && flags.has(TagFlags::RAWTEXT_OR_RCDATA) {
           self.budget.rawtext_depth = self.budget.rawtext_depth.saturating_sub(1);
         }
         self.tmpl.emit_ok(self.out, Some((t, flags, false)), false, |o| o.extend(["</", t, ">"]));
@@ -618,12 +623,12 @@ impl<T: TmplSink> WalkCtx<'_, '_, '_, T> {
       }
       Html::Element(tag, attrs, ch) => {
         let (tag, flags) = (*tag, TagFlags::classify(tag));
-        if !flags.is_valid() {
+        if !flags.has(TagFlags::VALID) {
           self.walk_list(std::mem::take(ch), depth);
           return;
         }
-        let skip_close = T::HAS_TMPL && flags.is_plaintext() && self.tmpl.state().is_some_and(TemplateScanState::is_html_data);
-        let auto_nonce = flags.is_script_or_style().then(|| self.nonce.filter(|_| !attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("nonce")))).flatten();
+        let skip_close = T::HAS_TMPL && flags.has(TagFlags::PLAINTEXT) && self.tmpl.state().is_some_and(TemplateScanState::is_html_data);
+        let auto_nonce = flags.has(TagFlags::SCRIPT_OR_STYLE).then(|| self.nonce.filter(|_| !attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("nonce")))).flatten();
         let ok = self.tmpl.emit(self.out, Some((tag, flags, true)), false, |o, prefix_len| {
           o.reserve(tag.len() + 2);
           o.push('<');
@@ -633,10 +638,10 @@ impl<T: TmplSink> WalkCtx<'_, '_, '_, T> {
             true
           }
         });
-        if !ok || self.budget.err.is_some() || flags.is_void() {
+        if !ok || self.budget.err.is_some() || flags.has(TagFlags::VOID) {
           return;
         }
-        if !T::HAS_TMPL && flags.is_head() {
+        if !T::HAS_TMPL && flags.has(TagFlags::HEAD) {
           let defer_close = matches!(self.mode, WalkPolicy::Buffered(_));
           if let Some(hs) = self.mode.direct_head_mut() {
             hs.capture_head_tag(tag, std::mem::take(ch), self.out, Some(self.budget), defer_close);
@@ -648,7 +653,7 @@ impl<T: TmplSink> WalkCtx<'_, '_, '_, T> {
             return;
           }
         }
-        let entered_raw = !skip_close && matches!(self.mode, WalkPolicy::Ooo { pend: Some(_), .. }) && flags.is_rawtext_or_rcdata();
+        let entered_raw = !skip_close && matches!(self.mode, WalkPolicy::Ooo { pend: Some(_), .. }) && flags.has(TagFlags::RAWTEXT_OR_RCDATA);
         self.budget.rawtext_depth += usize::from(entered_raw);
         if depth == 0 && !skip_close {
           self.stack.push(Frame::Close(tag, flags));
@@ -840,7 +845,7 @@ fn assemble_with_root_attrs(
   Ok((res, [hs, bs]))
 }
 fn validate_bootstrap(opts: &RenderOptions) -> Result<(), SsrError> {
-  if non_empty_str(opts.bootstrap_script_content.as_deref()).is_none() && opts.bootstrap_scripts.is_empty() && opts.bootstrap_modules.is_empty() {
+  if !opts.has_bootstrap() {
     return Ok(());
   }
   if let Some(bad) = opts.bootstrap_scripts.iter().chain(&opts.bootstrap_modules).find(|src| !is_same_origin_path(src) || !is_valid_http_field_value(src)) {
@@ -848,9 +853,8 @@ fn validate_bootstrap(opts: &RenderOptions) -> Result<(), SsrError> {
   }
   require_script_nonce(opts.nonce.as_deref(), opts.nonce_policy).map(|_| ())
 }
-fn maybe_append_tail_scripts(html: &mut String, has_island: bool, content: Option<&str>, scripts: &[String], modules: &[String], nonce: Option<&str>, policy: NoncePolicy) -> Result<(), SsrError> {
-  let content = non_empty_str(content);
-  if !has_island && content.is_none() && scripts.is_empty() && modules.is_empty() {
+fn maybe_append_tail_scripts(html: &mut String, has_island: bool, bootstrap: Option<&RenderOptions>, nonce: Option<&str>, policy: NoncePolicy) -> Result<(), SsrError> {
+  if !has_island && bootstrap.is_none() {
     return Ok(());
   }
   let nonce = require_script_nonce(nonce, policy)?;
@@ -858,18 +862,19 @@ fn maybe_append_tail_scripts(html: &mut String, has_island: bool, content: Optio
   if has_island {
     write_script(html, nonce, &[">", ISLAND_RUNTIME_BODY, "</script>"]);
   }
-  write_bootstrap_scripts(html, nonce, content, scripts, modules);
+  if let Some(o) = bootstrap {
+    write_bootstrap_scripts(html, nonce, o);
+  }
   if let Some(tail) = tail {
     html.push_str(&tail);
   }
   Ok(())
 }
 fn assemble_sync_final(shell: HeadShell, head_html: String, body: String, attrs: &[AttrCollector; 2], has_island: bool, opts: Option<&RenderOptions>) -> Result<String, SsrError> {
-  let (nonce, policy, max_bytes, content, scripts, modules) = opts.map_or((None, NoncePolicy::Disabled, Some(DEFAULT_MAX_OUTPUT_BYTES), None, &[][..], &[][..]), |o| {
-    (o.nonce.as_deref(), o.nonce_policy, o.max_output_bytes, o.bootstrap_script_content.as_deref(), o.bootstrap_scripts.as_slice(), o.bootstrap_modules.as_slice())
-  });
-  let (mut html, _) = assemble_with_root_attrs(shell, head_html, body, attrs, tail_scripts_extra(has_island, content, scripts, modules, nonce), max_bytes)?;
-  maybe_append_tail_scripts(&mut html, has_island, content, scripts, modules, nonce, policy)?;
+  let (nonce, policy, max_bytes) = opts.map_or((None, NoncePolicy::Disabled, Some(DEFAULT_MAX_OUTPUT_BYTES)), |o| (o.nonce.as_deref(), o.nonce_policy, o.max_output_bytes));
+  let boot = opts.filter(|o| o.has_bootstrap());
+  let (mut html, _) = assemble_with_root_attrs(shell, head_html, body, attrs, tail_scripts_extra(has_island, boot, nonce), max_bytes)?;
+  maybe_append_tail_scripts(&mut html, has_island, boot, nonce, policy)?;
   check_max_bytes(html.len(), max_bytes)?;
   Ok(html)
 }
@@ -901,9 +906,6 @@ impl StreamCore {
   fn account_bytes(&mut self, n: usize) -> Result<(), SsrError> {
     self.emitted_bytes = self.emitted_bytes.saturating_add(n);
     check_max_bytes(self.emitted_bytes, self.opts.max_output_bytes)
-  }
-  fn has_bootstrap(&self) -> bool {
-    non_empty_str(self.opts.bootstrap_script_content.as_deref()).is_some() || !self.opts.bootstrap_scripts.is_empty() || !self.opts.bootstrap_modules.is_empty()
   }
   fn mark_head_slots(&mut self, items: &[PendItem]) {
     items.iter().for_each(|&(id, _, _)| slot_set(&mut self.head_slots, (id - self.base_id) as usize, ()));
@@ -1306,19 +1308,18 @@ impl InOrderMode {
   ) -> Result<Option<String>, SsrError> {
     let (out, mut attrs) = (std::mem::take(&mut self.out), std::mem::take(&mut self.unspliced_attrs));
     merge_attrs(&mut attrs, incoming);
-    let (need_island, need_bootstrap) = (is_final && self.has_island && !core.island_emitted, is_final && core.has_bootstrap() && !core.bootstrap_emitted);
-    let (bc, bs, bm) =
-      if need_bootstrap { (core.opts.bootstrap_script_content.as_deref(), core.opts.bootstrap_scripts.as_slice(), core.opts.bootstrap_modules.as_slice()) } else { (None, &[][..], &[][..]) };
+    let (need_island, need_bootstrap) = (is_final && self.has_island && !core.island_emitted, is_final && core.opts.has_bootstrap() && !core.bootstrap_emitted);
+    let boot = need_bootstrap.then_some(&core.opts);
     let max_bytes = core.opts.max_output_bytes.map(|m| m.saturating_sub(core.emitted_bytes));
     let (mut chunk, ok) = if shell.0.is_some() || shell.1.is_some() || !out.is_empty() || !head_html.is_empty() {
-      let (c, ok) = assemble_with_root_attrs(shell, head_html, out, &attrs, tail_scripts_extra(need_island, bc, bs, bm, core.opts.nonce.as_deref()), max_bytes)?;
+      let (c, ok) = assemble_with_root_attrs(shell, head_html, out, &attrs, tail_scripts_extra(need_island, boot, core.opts.nonce.as_deref()), max_bytes)?;
       (Some(c), ok)
     } else {
       (None, [false, false])
     };
     if need_island || need_bootstrap {
       (core.island_emitted, core.bootstrap_emitted) = (core.island_emitted || need_island, core.bootstrap_emitted || need_bootstrap);
-      maybe_append_tail_scripts(chunk.get_or_insert_with(String::new), need_island, bc, bs, bm, core.opts.nonce.as_deref(), core.opts.nonce_policy)?;
+      maybe_append_tail_scripts(chunk.get_or_insert_with(String::new), need_island, boot, core.opts.nonce.as_deref(), core.opts.nonce_policy)?;
     }
     if let Some(ref c) = chunk {
       core.account_bytes(c.len())?;
@@ -1431,7 +1432,7 @@ impl InOrderMode {
         },
         DrainStop::Done => {}
       }
-      let pending_tail = (self.has_island && !core.island_emitted) || (core.has_bootstrap() && !core.bootstrap_emitted);
+      let pending_tail = (self.has_island && !core.island_emitted) || (core.opts.has_bootstrap() && !core.bootstrap_emitted);
       if self.flushed && !pending_tail {
         return Ok(if self.out.is_empty() { Poll::Ready(None) } else { Poll::Ready(Some(self.flush_out_chunk(core)?)) });
       }
@@ -1453,9 +1454,7 @@ struct StreamEngine {
 }
 impl StreamEngine {
   fn try_new_owned(html: Html, opts: RenderOptions, streaming_mode: StreamingMode, start_id: u64, to: To) -> Result<Self, SsrError> {
-    if opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
-      return Err(SsrError::Aborted);
-    }
+    check_aborted(opts.abort_signal.as_ref())?;
     let mut core = StreamCore::from_owned(opts, start_id, to);
     match streaming_mode {
       StreamingMode::OutOfOrder => Self::init_ooo_core(html, core),
@@ -1471,7 +1470,7 @@ impl StreamEngine {
     }
   }
   fn init_ooo_core(mut html: Html, mut core: StreamCore) -> Result<Self, SsrError> {
-    if !core.has_bootstrap()
+    if !core.opts.has_bootstrap()
       && let Html::Raw(ref mut s) = html
     {
       core.account_bytes(s.len())?;
@@ -1494,7 +1493,7 @@ impl StreamEngine {
     let ((pending, nid), has_island) = (pend, core.island_emitted);
     core.nid = nid;
     if pending.is_empty() {
-      core.bootstrap_emitted = core.has_bootstrap();
+      core.bootstrap_emitted = core.opts.has_bootstrap();
       let init = assemble_sync_final(hs.shell, head_html, body, &root_attrs, has_island, Some(&core.opts))?;
       return Ok(Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), ..OooMode::default() }) });
     }
@@ -1502,15 +1501,17 @@ impl StreamEngine {
     let mut open = String::with_capacity(nonce.map_or(8, |n| n.len() + 18));
     write_script(&mut open, nonce, &[">"]);
     let tail = find_closing_tail_start(&body).map(|idx| body.split_off(idx));
-    let bc = core.opts.bootstrap_script_content.as_deref();
-    let extra = open.len() + SWAP_RUNTIME_BODY.len() + 9 + tail_scripts_extra(has_island, bc, &core.opts.bootstrap_scripts, &core.opts.bootstrap_modules, nonce);
+    let boot = core.opts.has_bootstrap().then_some(&core.opts);
+    let extra = open.len() + SWAP_RUNTIME_BODY.len() + 9 + tail_scripts_extra(has_island, boot, nonce);
     let (mut init, _) = assemble_with_root_attrs(hs.shell, head_html, body, &root_attrs, extra, core.opts.max_output_bytes)?;
     init.extend([open.as_str(), SWAP_RUNTIME_BODY, "</script>"]);
     if has_island {
       init.extend([open.as_str(), ISLAND_RUNTIME_BODY, "</script>"]);
     }
-    core.bootstrap_emitted = core.has_bootstrap();
-    write_bootstrap_scripts(&mut init, nonce, bc, &core.opts.bootstrap_scripts, &core.opts.bootstrap_modules);
+    core.bootstrap_emitted = boot.is_some();
+    if let Some(o) = boot {
+      write_bootstrap_scripts(&mut init, nonce, o);
+    }
     core.account_bytes(init.len())?;
     let mut act = Vec::new();
     core.spawn(pending, Some(&mut act));
@@ -1584,9 +1585,7 @@ impl PreparedStream {
   }
 }
 async fn resolve_blocking_wave(pending: Vec<PendItem>, opts: &RenderOptions, to: To) -> Result<Vec<Html>, SsrError> {
-  if opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
-    return Err(SsrError::Aborted);
-  }
+  check_aborted(opts.abort_signal.as_ref())?;
   let (wave_len, rem) = (pending.len(), remaining(to));
   let mut err_fbs = Vec::with_capacity(wave_len);
   let mut inf = if wave_len <= IN_FLIGHT_SMALL_CAP { InFlight::Small(Vec::with_capacity(wave_len), 0) } else { InFlight::Large(FuturesUnordered::new()) };
@@ -1609,6 +1608,14 @@ async fn resolve_blocking_wave(pending: Vec<PendItem>, opts: &RenderOptions, to:
   }
   Ok(resolved)
 }
+fn visit_html_children_mut<'a>(node: &'a mut Html, mut f: impl FnMut(&'a mut Html, bool) -> bool) -> bool {
+  match node {
+    Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => ch.iter_mut().all(|c| f(c, false)),
+    Html::Island(i) => if matches!(i.directive, Some(ClientDirective::Only(_))) { i.fallback.as_mut() } else { Some(&mut i.child) }.is_none_or(|c| f(c, false)),
+    Html::Suspense(fb, err_fb, _) => f(fb, true) && err_fb.as_mut().is_none_or(|e| f(e, true)),
+    _ => true,
+  }
+}
 #[derive(Default)]
 struct BlockScan<'a> {
   bytes: usize,
@@ -1630,7 +1637,6 @@ impl<'a> BlockScan<'a> {
     if depth > MAX_BLOCKING_DEPTH {
       return self.fail("blocking traversal depth", MAX_BLOCKING_DEPTH);
     }
-    let nd = depth + 1;
     match node {
       Html::Blocking(err_fb, fut) => {
         if self.total >= self.max_susp {
@@ -1640,21 +1646,14 @@ impl<'a> BlockScan<'a> {
         self.total += 1;
         self.pending.push((id, err_fb.as_mut().map(|b| std::mem::replace(b.as_mut(), Html::Empty)), std::mem::replace(fut, Box::pin(std::future::pending()))));
         self.targets.push((node, in_fb));
+        true
       }
       Html::Text(s) | Html::Raw(s) if !in_fb => {
         self.bytes = self.bytes.saturating_add(s.len());
-        if self.bytes > self.max_bytes {
-          return self.fail("output bytes", self.max_bytes);
-        }
+        self.bytes <= self.max_bytes || self.fail("output bytes", self.max_bytes)
       }
-      Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => return ch.iter_mut().all(|c| self.visit(c, nd, in_fb)),
-      Html::Island(island) => {
-        return if matches!(island.directive, Some(ClientDirective::Only(_))) { island.fallback.as_mut() } else { Some(&mut island.child) }.is_none_or(|c| self.visit(c, nd, in_fb));
-      }
-      Html::Suspense(fb, err_fb, _) => return self.visit(fb, nd, true) && err_fb.as_mut().is_none_or(|e| self.visit(e, nd, true)),
-      _ => {}
+      _ => visit_html_children_mut(node, |c, sub_fb| self.visit(c, depth + 1, in_fb || sub_fb)),
     }
-    true
   }
 }
 async fn resolve_blocking_slice(root: &mut Html, opts: &RenderOptions, to: To) -> Result<u64, SsrError> {
@@ -1688,22 +1687,10 @@ enum AsyncRender {
   Body(Box<(HeadState, Vec<Seg>, Pend, bool)>),
 }
 fn render_to_string_sync_pass(mut html: Html, opts: Option<&RenderOptions>) -> Result<Result<String, AsyncRender>, SsrError> {
-  if opts.and_then(|o| o.abort_signal.as_ref()).is_some_and(AbortSignal::is_aborted) {
-    return Err(SsrError::Aborted);
-  }
-  let (nonce, max_output_bytes, max_suspense_boundaries, link_target, bootstrap_content, bootstrap_scripts, bootstrap_modules) =
-    opts.map_or((None, Some(DEFAULT_MAX_OUTPUT_BYTES), Some(DEFAULT_MAX_SUSPENSE_BOUNDARIES), None, None, &[][..], &[][..]), |o| {
-      (
-        o.nonce.as_deref(),
-        o.max_output_bytes,
-        o.max_suspense_boundaries,
-        o.emit_link_headers.then_some(&o.response),
-        non_empty_str(o.bootstrap_script_content.as_deref()),
-        o.bootstrap_scripts.as_slice(),
-        o.bootstrap_modules.as_slice(),
-      )
-    });
-  let has_bootstrap = bootstrap_content.is_some() || !bootstrap_scripts.is_empty() || !bootstrap_modules.is_empty();
+  check_aborted(opts.and_then(|o| o.abort_signal.as_ref()))?;
+  let (nonce, max_output_bytes, max_suspense_boundaries) =
+    opts.map_or((None, Some(DEFAULT_MAX_OUTPUT_BYTES), Some(DEFAULT_MAX_SUSPENSE_BOUNDARIES)), |o| (o.nonce.as_deref(), o.max_output_bytes, o.max_suspense_boundaries));
+  let has_bootstrap = opts.is_some_and(RenderOptions::has_bootstrap);
   opts.map_or(Ok(()), validate_bootstrap)?;
   if !has_bootstrap {
     match &mut html {
@@ -1728,9 +1715,9 @@ fn render_to_string_sync_pass(mut html: Html, opts: Option<&RenderOptions>) -> R
   budget.check_err()?;
   if !bw.in_order {
     let (pre_len, (hoisted_nodes, root_attrs)) = (shell_bytes(&bw.hs.shell), bw.hs.hoisted.finish(None));
-    if let Some(response) = link_target.filter(|_| !hoisted_nodes.is_empty() || has_bootstrap) {
-      LinkHeaderSet::default().collect(Some(&hoisted_nodes), bootstrap_scripts, bootstrap_modules, |hdr| {
-        response.append_validated_link_header(hdr);
+    if let Some(o) = opts.filter(|o| o.emit_link_headers && (!hoisted_nodes.is_empty() || has_bootstrap)) {
+      LinkHeaderSet::default().collect(Some(&hoisted_nodes), &o.bootstrap_scripts, &o.bootstrap_modules, |hdr| {
+        o.response.append_validated_link_header(hdr);
       });
     }
     let mut head_html = String::with_capacity(if hoisted_nodes.is_empty() { 0 } else { 256 });
@@ -1824,9 +1811,7 @@ pub async fn prepare_stream_with_options(mut html: Html, opts: RenderOptions) ->
     opts.notify_shell_error(&e);
     e
   };
-  if opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
-    return Err(fail(SsrError::Aborted));
-  }
+  check_aborted(opts.abort_signal.as_ref()).map_err(fail)?;
   let to = make_to(&opts);
   #[cfg(not(target_arch = "wasm32"))]
   let shell_to = (to.0, to.1.into_iter().chain(to.2.then(|| opts.shell_timeout.and_then(|d| tokio::time::Instant::now().checked_add(d))).flatten()).min(), to.2);

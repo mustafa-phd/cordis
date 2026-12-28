@@ -332,60 +332,24 @@ pub fn classify_attr(n: &str) -> AttrKind {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct TagFlags(u16);
 impl TagFlags {
-  const VALID: u16 = 1 << 0;
-  const VOID: u16 = 1 << 1;
-  const RAWTEXT_OR_RCDATA: u16 = 1 << 2;
-  const SPECIAL_TMPL: u16 = 1 << 3;
-  const HEAD: u16 = 1 << 4;
-  const PLAINTEXT: u16 = 1 << 5;
-  const HTML: u16 = 1 << 6;
-  const BODY: u16 = 1 << 7;
-  const SCRIPT_OR_STYLE: u16 = 1 << 8;
-  const TEMPLATE: u16 = 1 << 9;
+  pub(crate) const VALID: u16 = 1 << 0;
+  pub(crate) const VOID: u16 = 1 << 1;
+  pub(crate) const RAWTEXT_OR_RCDATA: u16 = 1 << 2;
+  pub(crate) const SPECIAL_TMPL: u16 = 1 << 3;
+  pub(crate) const HEAD: u16 = 1 << 4;
+  pub(crate) const PLAINTEXT: u16 = 1 << 5;
+  pub(crate) const HTML: u16 = 1 << 6;
+  pub(crate) const BODY: u16 = 1 << 7;
+  pub(crate) const SCRIPT_OR_STYLE: u16 = 1 << 8;
+  pub(crate) const TEMPLATE: u16 = 1 << 9;
   const VALID_ONLY: Self = Self(Self::VALID);
   #[inline]
   pub(crate) fn classify(tag: &str) -> Self {
     classify_tag(tag)
   }
   #[inline]
-  pub(crate) fn is_valid(self) -> bool {
-    (self.0 & Self::VALID) != 0
-  }
-  #[inline]
-  pub(crate) fn is_void(self) -> bool {
-    (self.0 & Self::VOID) != 0
-  }
-  #[inline]
-  pub(crate) fn is_rawtext_or_rcdata(self) -> bool {
-    (self.0 & Self::RAWTEXT_OR_RCDATA) != 0
-  }
-  #[inline]
-  pub(crate) fn is_special_tmpl(self) -> bool {
-    (self.0 & Self::SPECIAL_TMPL) != 0
-  }
-  #[inline]
-  pub(crate) fn is_head(self) -> bool {
-    (self.0 & Self::HEAD) != 0
-  }
-  #[inline]
-  pub(crate) fn is_plaintext(self) -> bool {
-    (self.0 & Self::PLAINTEXT) != 0
-  }
-  #[inline]
-  pub(crate) fn is_html(self) -> bool {
-    (self.0 & Self::HTML) != 0
-  }
-  #[inline]
-  pub(crate) fn is_body(self) -> bool {
-    (self.0 & Self::BODY) != 0
-  }
-  #[inline]
-  pub(crate) fn is_script_or_style(self) -> bool {
-    (self.0 & Self::SCRIPT_OR_STYLE) != 0
-  }
-  #[inline]
-  pub(crate) fn is_template(self) -> bool {
-    (self.0 & Self::TEMPLATE) != 0
+  pub(crate) const fn has(self, mask: u16) -> bool {
+    (self.0 & mask) != 0
   }
 }
 #[inline]
@@ -430,11 +394,11 @@ fn is_safe_url_scheme(s: &str) -> bool {
 }
 #[inline]
 pub fn is_void_tag(t: &str) -> bool {
-  classify_tag(t).is_void()
+  classify_tag(t).has(TagFlags::VOID)
 }
 #[inline]
 pub fn is_raw_text_tag(t: &str) -> bool {
-  classify_tag(t).is_rawtext_or_rcdata() && !t.eq_ignore_ascii_case("iframe") && !t.eq_ignore_ascii_case("noscript")
+  classify_tag(t).has(TagFlags::RAWTEXT_OR_RCDATA) && !t.eq_ignore_ascii_case("iframe") && !t.eq_ignore_ascii_case("noscript")
 }
 #[inline]
 pub fn is_url_attr(n: &str) -> bool {

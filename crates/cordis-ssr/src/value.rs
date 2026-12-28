@@ -1,7 +1,10 @@
 use alloc::{borrow::ToOwned, collections::BTreeMap, string::String, vec, vec::Vec};
 use cordis_integrity::codec::{PostcardDecodeError, decode_postcard_bounded, encode_postcard};
 use core::fmt;
-use serde::{Deserialize, Serialize};
+use serde::{
+  Deserialize, Serialize, Serializer,
+  ser::{SerializeMap, SerializeSeq},
+};
 pub const DEFAULT_MAX_JSON_DEPTH: usize = 128;
 /// Dynamic template value with bounded binary `postcard` and JSON serialization.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -46,9 +49,7 @@ impl TemplateValue {
     decode_postcard_bounded(bytes)
   }
   pub fn to_json_string(&self) -> String {
-    let mut out = String::new();
-    write_json_value(self, 0, &mut out);
-    out
+    serde_json::to_string(&JsonVal(self, 0)).unwrap_or_default()
   }
   pub fn is_truthy(&self) -> bool {
     match self {
@@ -179,81 +180,31 @@ impl From<BTreeMap<String, TemplateValue>> for TemplateValue {
     Self::Map(v)
   }
 }
-fn write_json_str(s: &str, out: &mut String) {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  out.push('"');
-  let mut last = 0;
-  for (i, &b) in s.as_bytes().iter().enumerate() {
-    let esc = match b {
-      b'"' => "\\\"",
-      b'\\' => "\\\\",
-      0x08 => "\\b",
-      0x0C => "\\f",
-      b'\n' => "\\n",
-      b'\r' => "\\r",
-      b'\t' => "\\t",
-      0x00..=0x1F => {
-        if last < i {
-          out.push_str(&s[last..i]);
+struct JsonVal<'a>(&'a TemplateValue, usize);
+impl Serialize for JsonVal<'_> {
+  fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    match self.0 {
+      TemplateValue::Null => s.serialize_unit(),
+      TemplateValue::Bool(b) => s.serialize_bool(*b),
+      TemplateValue::Int(n) => s.serialize_i64(*n),
+      TemplateValue::Float(f) if f.is_finite() => s.serialize_f64(*f),
+      TemplateValue::Float(_) => s.serialize_unit(),
+      TemplateValue::String(v) => s.serialize_str(v),
+      TemplateValue::List(_) | TemplateValue::Map(_) if self.1 >= DEFAULT_MAX_JSON_DEPTH => s.serialize_unit(),
+      TemplateValue::List(xs) => {
+        let mut seq = s.serialize_seq(Some(xs.len()))?;
+        for x in xs {
+          seq.serialize_element(&JsonVal(x, self.1 + 1))?;
         }
-        let buf = [b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0x0F) as usize]];
-        if let Ok(hex) = core::str::from_utf8(&buf) {
-          out.push_str(hex);
+        seq.end()
+      }
+      TemplateValue::Map(m) => {
+        let mut map = s.serialize_map(Some(m.len()))?;
+        for (k, v) in m {
+          map.serialize_entry(k, &JsonVal(v, self.1 + 1))?;
         }
-        last = i + 1;
-        continue;
+        map.end()
       }
-      _ => continue,
-    };
-    if last < i {
-      out.push_str(&s[last..i]);
-    }
-    out.push_str(esc);
-    last = i + 1;
-  }
-  if last < s.len() {
-    out.push_str(&s[last..]);
-  }
-  out.push('"');
-}
-fn write_json_value(v: &TemplateValue, depth: usize, out: &mut String) {
-  match v {
-    TemplateValue::Null => out.push_str("null"),
-    TemplateValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-    TemplateValue::Int(n) => {
-      let _ = fmt::Write::write_fmt(out, format_args!("{n}"));
-    }
-    TemplateValue::Float(f) if f.is_finite() => {
-      let start = out.len();
-      let _ = fmt::Write::write_fmt(out, format_args!("{f}"));
-      if !out.as_bytes()[start..].contains(&b'.') {
-        out.push_str(".0");
-      }
-    }
-    TemplateValue::Float(_) => out.push_str("null"),
-    TemplateValue::String(s) => write_json_str(s, out),
-    TemplateValue::List(_) | TemplateValue::Map(_) if depth >= DEFAULT_MAX_JSON_DEPTH => out.push_str("null"),
-    TemplateValue::List(xs) => {
-      out.push('[');
-      for (i, x) in xs.iter().enumerate() {
-        if i > 0 {
-          out.push(',');
-        }
-        write_json_value(x, depth + 1, out);
-      }
-      out.push(']');
-    }
-    TemplateValue::Map(m) => {
-      out.push('{');
-      for (i, (k, val)) in m.iter().enumerate() {
-        if i > 0 {
-          out.push(',');
-        }
-        write_json_str(k, out);
-        out.push(':');
-        write_json_value(val, depth + 1, out);
-      }
-      out.push('}');
     }
   }
 }

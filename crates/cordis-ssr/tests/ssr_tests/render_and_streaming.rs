@@ -5895,3 +5895,44 @@ async fn render_timeout_duration_max_does_not_panic() {
     assert!(rendered.contains("str-ok"), "render_to_string({mode:?}) failed: {rendered}");
   }
 }
+
+#[test]
+fn render_options_enum_deserialize_aliases_and_has_bootstrap() {
+  for (raw, expected) in [
+    ("\"per_request\"", NoncePolicy::PerRequest),
+    ("\"per-request\"", NoncePolicy::PerRequest),
+    ("\"perrequest\"", NoncePolicy::PerRequest),
+    ("\"PerRequest\"", NoncePolicy::PerRequest),
+    ("\"disabled\"", NoncePolicy::Disabled),
+    ("\"none\"", NoncePolicy::Disabled),
+    ("\"Disabled\"", NoncePolicy::Disabled),
+  ] {
+    assert_eq!(serde_json::from_str::<NoncePolicy>(raw).expect(raw), expected);
+  }
+  assert!(serde_json::from_str::<NoncePolicy>("\"invalid\"").is_err());
+
+  for (raw, expected) in [("\"fallback\"", ErrorMode::Fallback), ("\"Fallback\"", ErrorMode::Fallback), ("\"strict\"", ErrorMode::Strict), ("\"Strict\"", ErrorMode::Strict)] {
+    assert_eq!(serde_json::from_str::<ErrorMode>(raw).expect(raw), expected);
+  }
+  assert!(serde_json::from_str::<ErrorMode>("\"invalid\"").is_err());
+
+  for (raw, expected) in [
+    ("\"out_of_order\"", StreamingMode::OutOfOrder),
+    ("\"out-of-order\"", StreamingMode::OutOfOrder),
+    ("\"outoforder\"", StreamingMode::OutOfOrder),
+    ("\"OutOfOrder\"", StreamingMode::OutOfOrder),
+    ("\"in_order\"", StreamingMode::InOrder),
+    ("\"in-order\"", StreamingMode::InOrder),
+    ("\"inorder\"", StreamingMode::InOrder),
+    ("\"InOrder\"", StreamingMode::InOrder),
+  ] {
+    assert_eq!(serde_json::from_str::<StreamingMode>(raw).expect(raw), expected);
+  }
+  assert!(serde_json::from_str::<StreamingMode>("\"invalid\"").is_err());
+
+  assert!(!RenderOptions::new().has_bootstrap());
+  assert!(!RenderOptions::new().with_bootstrap_script_content("").has_bootstrap());
+  assert!(RenderOptions::new().with_bootstrap_script_content("console.log(1)").has_bootstrap());
+  assert!(RenderOptions::new().with_bootstrap_scripts(["/app.js"]).has_bootstrap());
+  assert!(RenderOptions::new().with_bootstrap_modules(["/app.mjs"]).has_bootstrap());
+}

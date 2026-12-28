@@ -19,6 +19,7 @@ futures-util = { workspace = true, optional = true }
 memchr = { workspace = true, optional = true }
 postcard = { workspace = true }
 serde = { workspace = true }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
 
 [target.'cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))'.dependencies]
 getrandom = { workspace = true, optional = true }

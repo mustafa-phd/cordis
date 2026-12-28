@@ -192,6 +192,9 @@ impl NsStack {
       .or_else(|| top.filter(|&t| (5..=9).contains(&t)).map_or(TagMatch::None, |_| first_match(&[(b"mglyph" as &[u8], 2u8), (b"malignmark", 3)], |(t, f)| chk(t, TagPending::OpenNs(f)))))
       .or_else(|| first_match(RAW_TAGS, |rt| chk(rt.as_bytes(), TagPending::OpenRaw(rt))))
   }
+  fn hit(&self, is_open: bool, tag: &[u8]) -> TagPending {
+    if let TagMatch::Hit(p) = self.classify_tag(is_open, tag, true) { p } else { TagPending::None }
+  }
   fn apply_ns_pending(&mut self, pending: TagPending, self_closing: bool, attr_matched: bool) {
     match pending {
       TagPending::OpenNs(frame) if !self_closing => self.push(frame),
@@ -593,9 +596,21 @@ pub fn find_raw_tag_close(src: &str, tag: &str) -> Option<(usize, usize)> {
   }
   None
 }
+fn match_foreign_attrs(pending: TagPending, attrs: &str) -> bool {
+  let mut seen = false;
+  match pending {
+    TagPending::ForeignFont => for_each_html_attr(attrs, |n, _| is_foreign_font_breakout_attr(n.as_bytes())),
+    TagPending::MathAnnotationXml => for_each_html_attr(attrs, |n, v| {
+      !seen && n.eq_ignore_ascii_case("encoding") && {
+        seen = true;
+        v.is_some_and(|v| is_html_annotation_encoding(v.as_bytes()))
+      }
+    }),
+    _ => false,
+  }
+}
 fn scan_html_data<T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize, usize) -> Option<T>) -> Option<T> {
   let (b, mut i, mut ns, mut tmpl_ns) = (src.as_bytes(), 0usize, NsStack::default(), Vec::<(u8, usize)>::new());
-  let hit_of = |ns: &NsStack, open: bool, tag: &str| if let TagMatch::Hit(p) = ns.classify_tag(open, tag.as_bytes(), true) { p } else { TagPending::None };
   while let Some(rel) = memchr(b'<', &b[i..]) {
     let pos = i + rel;
     let is_open = match b.get(pos + 1).copied() {
@@ -623,7 +638,7 @@ fn scan_html_data<T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize,
         Err(TagOpenError::UnclosedQuote(_)) => attr_start + memchr(b'>', &b[attr_start..])? + 1,
         Err(_) => return None,
       };
-      let pending = hit_of(&ns, false, tag);
+      let pending = ns.hit(false, tag.as_bytes());
       if tag.eq_ignore_ascii_case("template") {
         if let Some((len, ov)) = tmpl_ns.pop() {
           (ns.len, ns.overflow) = (ns.len.min(len), ns.overflow.min(ov));
@@ -642,24 +657,15 @@ fn scan_html_data<T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize,
     let (attrs, rest, sc) = scan_tag_open_with(&src[attr_start..], None).ok()?;
     let after = src.len() - rest.len();
     if ns.in_foreign() {
-      let pending = hit_of(&ns, true, tag);
-      if pending == TagPending::BreakoutForeign || (pending == TagPending::ForeignFont && for_each_html_attr(attrs, |n, _| is_foreign_font_breakout_attr(n.as_bytes()))) {
-        ns.pop_foreign();
-      } else {
-        let mut seen = false;
-        let html_ann = pending == TagPending::MathAnnotationXml
-          && for_each_html_attr(attrs, |n, v| {
-            !seen && n.eq_ignore_ascii_case("encoding") && {
-              seen = true;
-              v.is_some_and(|v| is_html_annotation_encoding(v.as_bytes()))
-            }
-          });
-        ns.apply_ns_pending(pending, sc, html_ann);
+      let pending = ns.hit(true, tag.as_bytes());
+      let attr_hit = match_foreign_attrs(pending, attrs);
+      ns.apply_ns_pending(pending, sc, attr_hit);
+      if pending != TagPending::BreakoutForeign && !(pending == TagPending::ForeignFont && attr_hit) {
         i = after;
         continue;
       }
     }
-    let pending = hit_of(&ns, true, tag);
+    let pending = ns.hit(true, tag.as_bytes());
     if matches!(pending, TagPending::OpenNs(2 | 3)) && !sc {
       ns.apply_ns_pending(pending, false, false);
       i = after;
@@ -702,12 +708,12 @@ fn find_doc_markers_inner(s: &str, want_head: bool, want_html: bool, want_body: 
   if want_head || want_html || want_body {
     let _ = scan_html_data(s, |is_open, tag, pos, attr_start, attr_end| {
       let flags = TagFlags::classify(tag);
-      if is_open && flags.is_body() {
+      if is_open && flags.has(TagFlags::BODY) {
         body_span = body_span.or_else(|| want_body.then_some((attr_start, attr_end)));
         return Some(());
-      } else if is_open && want_html && flags.is_html() {
+      } else if is_open && want_html && flags.has(TagFlags::HTML) {
         html_span.get_or_insert((attr_start, attr_end));
-      } else if !is_open && want_head && flags.is_head() {
+      } else if !is_open && want_head && flags.has(TagFlags::HEAD) {
         head_close.get_or_insert(pos);
       }
       ((!want_head || head_close.is_some()) && (!want_html || html_span.is_some()) && (!want_body || body_span.is_some())).then_some(())
@@ -921,10 +927,10 @@ impl TemplateScanState {
       return false;
     }
     if self.ns.is_root() {
-      if !flags.is_special_tmpl() {
+      if !flags.has(TagFlags::SPECIAL_TMPL) {
         return true;
       }
-      if flags.is_template() {
+      if flags.has(TagFlags::TEMPLATE) {
         return if is_open {
           self.depth += 1;
           true
@@ -941,7 +947,7 @@ impl TemplateScanState {
       self.ns.pop(0);
       return true;
     }
-    !flags.is_special_tmpl() && self.ns.classify_tag(is_open, tag.as_bytes(), true) == TagMatch::None
+    !flags.has(TagFlags::SPECIAL_TMPL) && self.ns.classify_tag(is_open, tag.as_bytes(), true) == TagMatch::None
   }
   #[cold]
   #[inline(never)]
