@@ -52,29 +52,17 @@ fn err_plain<const SILENT: bool>(msg: impl FnOnce() -> String) -> EvalErr {
 }
 #[cold]
 #[inline(never)]
-fn push_key(mut err: EvalErr, k: &str) -> EvalErr {
-  _ = err.as_mut().map(|e| e.0.push(PathSegment::Key(k.to_owned())));
+fn push_seg(mut err: EvalErr, seg: PathSegment) -> EvalErr {
+  _ = err.as_mut().map(|e| e.0.push(seg));
   err
-}
-#[cold]
-#[inline(never)]
-fn push_idx_seg(mut err: EvalErr, i: usize) -> EvalErr {
-  _ = err.as_mut().map(|e| e.0.push(PathSegment::Index(i)));
-  err
-}
-#[cold]
-#[inline(never)]
-fn err_prop_name(err: EvalErr, key: &str) -> EvalErr {
-  let se = into_schema_error(err);
-  Some(Box::new((Vec::new(), Ok(format!("invalid property name \"{key}\": {}", se.message)))))
 }
 #[inline(always)]
 fn err_key<const SILENT: bool>(err: EvalErr, k: &str) -> EvalErr {
-  if SILENT { None } else { push_key(err, k) }
+  if SILENT { None } else { push_seg(err, PathSegment::Key(k.to_owned())) }
 }
 #[inline(always)]
 fn err_idx<const SILENT: bool>(err: EvalErr, i: usize) -> EvalErr {
-  if SILENT { None } else { push_idx_seg(err, i) }
+  if SILENT { None } else { push_seg(err, PathSegment::Index(i)) }
 }
 #[cold]
 fn limit_err(step: bool) -> String {
@@ -577,7 +565,7 @@ impl CompiledSchema {
       }
       _ => self.eval_val::<SILENT>(names_node, &ConfigValue::String(key.to_owned()), d, steps),
     };
-    res.map_err(|e| if SILENT { None } else { err_prop_name(e, key) })
+    res.map_err(|e| err_plain::<SILENT>(|| format!("invalid property name \"{key}\": {}", into_schema_error(e).message)))
   }
   #[cold]
   fn check_dep_req<const SILENT: bool>(&self, obj: &CompiledObject, fields: &[CompiledField], seen: &[u64], entries: &ConfigObject) -> Result<(), EvalErr> {

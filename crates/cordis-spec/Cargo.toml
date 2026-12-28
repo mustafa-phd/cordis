@@ -17,5 +17,10 @@ serde = { workspace = true }
 [dev-dependencies]
 postcard = { workspace = true }
 
+[[bench]]
+name = "spec_bench"
+harness = false
+test = false
+
 [lints]
 workspace = true
