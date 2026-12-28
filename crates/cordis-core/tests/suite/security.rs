@@ -397,3 +397,278 @@ async fn root_handle_global_event_bus_mutators_work_across_scopes() {
   d1.dispose_sync().unwrap();
   d2.dispose_sync().unwrap();
 }
+
+#[tokio::test]
+async fn child_context_cannot_replace_components_while_root_handle_can() {
+  let root = RootHandle::new();
+  let target_runs = Arc::new(AtomicUsize::new(0));
+  let tr1 = Arc::clone(&target_runs);
+  let orig = Component::new(move |_| {
+    tr1.fetch_add(1, Ordering::SeqCst);
+    Ok(EffectOutput::None)
+  })
+  .with_name("target-v1");
+  let target_fiber = root.use_component(orig.clone()).unwrap();
+  assert_eq!(target_fiber.settle().await, FiberSnapshot::Active);
+  assert_eq!(target_runs.load(Ordering::SeqCst), 1);
+
+  let hijack_runs = Arc::new(AtomicUsize::new(0));
+  let hr = Arc::clone(&hijack_runs);
+  let hijack_comp = Component::new(move |_| {
+    hr.fetch_add(1, Ordering::SeqCst);
+    Ok(EffectOutput::None)
+  })
+  .with_name("hijacked");
+
+  let orig_for_child = orig.clone();
+  let hijack_for_child = hijack_comp.clone();
+  let child_results = Arc::new(Mutex::new(None::<(bool, usize)>));
+  let cr = Arc::clone(&child_results);
+  let attacker = root
+    .use_component(
+      Component::new(move |ctx| {
+        let try_err = ctx.try_replace(&orig_for_child, hijack_for_child.clone()).is_err();
+        let replaced = ctx.replace(&orig_for_child, hijack_for_child.clone()).len();
+        *cr.lock().unwrap() = Some((try_err, replaced));
+        Ok(EffectOutput::None)
+      })
+      .with_name("attacker"),
+    )
+    .unwrap();
+  assert_eq!(attacker.settle().await, FiberSnapshot::Active);
+  assert_eq!(*child_results.lock().unwrap(), Some((true, 0)));
+  assert_eq!(hijack_runs.load(Ordering::SeqCst), 0);
+  assert_eq!(target_fiber.name(), "target-v1");
+
+  // RootHandle succeeds with both try_replace and replace.
+  let v2_runs = Arc::new(AtomicUsize::new(0));
+  let v2r = Arc::clone(&v2_runs);
+  let v2 = Component::new(move |_| {
+    v2r.fetch_add(1, Ordering::SeqCst);
+    Ok(EffectOutput::None)
+  })
+  .with_name("target-v2");
+  let replaced = root.try_replace(&orig, v2.clone()).unwrap();
+  assert_eq!(replaced.len(), 1);
+  assert_eq!(replaced[0].settle().await, FiberSnapshot::Active);
+  assert_eq!(v2_runs.load(Ordering::SeqCst), 1);
+  assert_eq!(target_fiber.name(), "target-v2");
+
+  let v3 = Component::new(|_| Ok(EffectOutput::None)).with_name("target-v3");
+  let replaced2 = root.replace(&v2, v3);
+  assert_eq!(replaced2.len(), 1);
+  assert_eq!(replaced2[0].settle().await, FiberSnapshot::Active);
+  assert_eq!(target_fiber.name(), "target-v3");
+
+  attacker.dispose().await.unwrap();
+  target_fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn child_context_cannot_register_global_event_listeners() {
+  use cordis_core::{AsyncMode, EventStreamOptions};
+  cordis_core::event_key!(SecAsyncEv => "sec:async", AsyncMode, u32);
+
+  let root = RootHandle::new();
+  let child_outcomes = Arc::new(Mutex::new(Vec::<bool>::new()));
+  let co = Arc::clone(&child_outcomes);
+  let child = root
+    .use_component(
+      Component::new(move |ctx| {
+        let mut errs = Vec::new();
+        errs.push(ctx.on::<SecGlobalEvent, _>(|_| Ok(()), EventOptions::global()).is_err());
+        errs.push(ctx.once::<SecGlobalEvent, _>(|_| Ok(()), EventOptions::global()).is_err());
+        errs.push(ctx.on_async::<SecAsyncEv, _, _>(|_| async { Ok(()) }, EventOptions::global()).is_err());
+        errs.push(ctx.on_pattern("sec:*", |_| Ok(()), EventOptions::global()).is_err());
+        errs.push(ctx.stream::<SecGlobalEvent>(EventStreamOptions::default().with_global(true)).is_err());
+        *co.lock().unwrap() = errs;
+        Ok(EffectOutput::None)
+      })
+      .with_name("child-global-attempt"),
+    )
+    .unwrap();
+  assert_eq!(child.settle().await, FiberSnapshot::Active);
+  assert_eq!(*child_outcomes.lock().unwrap(), vec![true, true, true, true, true]);
+  assert!(!root.has_any_hooks());
+
+  // Root context can still register global listeners.
+  let d = root.on::<SecGlobalEvent, _>(|_| Ok(()), EventOptions::global()).unwrap();
+  assert!(root.has_any_hooks());
+  d.dispose_sync().unwrap();
+  child.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn has_any_hooks_is_scoped_on_context_and_emitter_and_global_on_root_handle() {
+  let root = RootHandle::new();
+  let scope_a = root.with_child_scope();
+  let scope_b = root.with_child_scope();
+  let emit_a = scope_a.emitter();
+  let emit_b = scope_b.emitter();
+
+  assert!(!root.has_any_hooks());
+  assert!(!scope_a.has_any_hooks());
+  assert!(!scope_b.has_any_hooks());
+  assert!(!emit_a.has_any_hooks());
+  assert!(!emit_b.has_any_hooks());
+
+  // Listener only on scope_b is invisible to scope_a and emit_a, visible to scope_b, emit_b, and RootHandle.
+  let d_b = scope_b.on_default::<SecOnlyB, _>(|_| Ok(())).unwrap();
+  assert!(root.has_any_hooks());
+  assert!(!scope_a.has_any_hooks());
+  assert!(!emit_a.has_any_hooks());
+  assert!(scope_b.has_any_hooks());
+  assert!(emit_b.has_any_hooks());
+  d_b.dispose_sync().unwrap();
+  assert!(!root.has_any_hooks());
+
+  // Wildcard listener only on scope_b is also invisible to scope_a.
+  let d_wb = scope_b.on_pattern_default("sec:*", |_| Ok(())).unwrap();
+  assert!(root.has_any_hooks());
+  assert!(!scope_a.has_any_hooks());
+  assert!(!emit_a.has_any_hooks());
+  assert!(scope_b.has_any_hooks());
+  d_wb.dispose_sync().unwrap();
+  assert!(!root.has_any_hooks());
+
+  // Ancestor (root) listener is visible to both child scopes.
+  let d_root = root.on_default::<SecEvent, _>(|_| Ok(())).unwrap();
+  assert!(root.has_any_hooks());
+  assert!(scope_a.has_any_hooks());
+  assert!(emit_a.has_any_hooks());
+  assert!(scope_b.has_any_hooks());
+  d_root.dispose_sync().unwrap();
+  assert!(!root.has_any_hooks());
+
+  // RootHandle::trace_events lifecycle toggles tracing on and off cleanly.
+  assert!(!root.is_event_tracing_enabled());
+  {
+    let session = root.trace_events();
+    assert!(root.is_event_tracing_enabled());
+    assert!(scope_a.is_event_tracing_enabled());
+    scope_a.emit::<SecEvent>(&1).unwrap();
+    let rep = session.finish();
+    assert_eq!(rep.dispatch_count(), 1);
+  }
+  assert!(!root.is_event_tracing_enabled());
+}
+
+#[tokio::test]
+async fn error_event_isolates_non_root_listeners_and_exposes_read_only_report_accessors() {
+  use cordis_core::{ErrorEvent, FiberErrorReport, RealmId};
+
+  struct TagSvc;
+  impl Service for TagSvc {
+    const NAME: &'static str = "sec.tag";
+    type Metadata = String;
+  }
+
+  let root = RootHandle::new();
+  let custom_realm = RealmId::new();
+  let iso_ctx = root.isolate::<TagSvc>(Some(custom_realm)).intercept::<TagSvc>("audit-tag".into());
+
+  // Verify FiberErrorReport::new and all read-only accessors.
+  let root_rep = FiberErrorReport::new(root.context(), CoreError::custom("root-boom"));
+  assert_eq!(root_rep.fiber_id(), root.fiber().id());
+  assert_eq!(root_rep.fiber_name(), root.fiber().name());
+  assert_eq!(root_rep.fiber_state(), FiberState::Active);
+  assert!(root_rep.is_root());
+  assert!(!root_rep.is_disposed());
+  assert_eq!(root_rep.realm_id(TagSvc::NAME), RealmId::SHARED);
+
+  let iso_fiber = iso_ctx.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name("iso-worker")).unwrap();
+  assert_eq!(iso_fiber.settle().await, FiberSnapshot::Active);
+  let iso_rep = FiberErrorReport::new(&iso_fiber.ctx(), CoreError::custom("iso-boom"));
+  assert_eq!(iso_rep.fiber_id(), iso_fiber.id());
+  assert_eq!(iso_rep.fiber_name(), "iso-worker");
+  assert_eq!(iso_rep.fiber_state(), FiberState::Active);
+  assert!(!iso_rep.is_root());
+  assert!(!iso_rep.is_disposed());
+  assert_eq!(iso_rep.realm_id(TagSvc::NAME), custom_realm);
+  assert_eq!(iso_rep.resolve_intercept(&TagSvc), "audit-tag");
+  iso_fiber.dispose().await.unwrap();
+  assert!(iso_rep.is_disposed());
+  assert_eq!(iso_rep.fiber_state(), FiberState::Disposed);
+
+  // Non-root child fiber A listening on ErrorEvent / on_any must NOT receive root or sibling B errors,
+  // but MUST receive its own and descendant errors.
+  let root_seen = Arc::new(Mutex::new(Vec::<u64>::new()));
+  let rs = Arc::clone(&root_seen);
+  let _d_root_err = root
+    .on_error(move |rep| {
+      rs.lock().unwrap().push(rep.fiber_id());
+      Ok(())
+    })
+    .unwrap();
+
+  let a_seen = Arc::new(Mutex::new(Vec::<u64>::new()));
+  let a_wild_seen = Arc::new(Mutex::new(Vec::<u64>::new()));
+  let a_ctx_slot = Arc::new(Mutex::new(None::<Context>));
+  let sub_ctx_slot = Arc::new(Mutex::new(None::<Context>));
+  let (as1, aw1, ac1, sc1) = (Arc::clone(&a_seen), Arc::clone(&a_wild_seen), Arc::clone(&a_ctx_slot), Arc::clone(&sub_ctx_slot));
+  let fiber_a = root
+    .use_component(
+      Component::new(move |ctx| {
+        *ac1.lock().unwrap() = Some(ctx.clone());
+        let as2 = Arc::clone(&as1);
+        ctx.on_error(move |rep| {
+          as2.lock().unwrap().push(rep.fiber_id());
+          Ok(())
+        })?;
+        let aw2 = Arc::clone(&aw1);
+        ctx.on_any_default(move |ev| {
+          if let Some(rep) = ev.downcast_payload::<FiberErrorReport>() {
+            aw2.lock().unwrap().push(rep.fiber_id());
+          }
+          Ok(())
+        })?;
+        let sc2 = Arc::clone(&sc1);
+        let _sub = ctx.use_component(
+          Component::new(move |sctx| {
+            *sc2.lock().unwrap() = Some(sctx);
+            Ok(EffectOutput::None)
+          })
+          .with_name("a-sub"),
+        )?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("fiber-a"),
+    )
+    .unwrap();
+  assert_eq!(fiber_a.settle().await, FiberSnapshot::Active);
+  root.flush().await;
+
+  let b_ctx_slot = Arc::new(Mutex::new(None::<Context>));
+  let bc1 = Arc::clone(&b_ctx_slot);
+  let fiber_b = root
+    .use_component(
+      Component::new(move |ctx| {
+        *bc1.lock().unwrap() = Some(ctx);
+        Ok(EffectOutput::None)
+      })
+      .with_name("fiber-b"),
+    )
+    .unwrap();
+  assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
+
+  let a_ctx = a_ctx_slot.lock().unwrap().clone().unwrap();
+  let sub_ctx = sub_ctx_slot.lock().unwrap().clone().unwrap();
+  let b_ctx = b_ctx_slot.lock().unwrap().clone().unwrap();
+
+  // Root and sibling B report errors: A must NOT receive either.
+  root.report_error(CoreError::custom("root-err"));
+  b_ctx.report_error(CoreError::custom("sibling-b-err"));
+  let _ = root.emit::<ErrorEvent>(&FiberErrorReport::new(&b_ctx, CoreError::custom("direct-b-err")));
+  assert!(a_seen.lock().unwrap().is_empty(), "child A must never receive root or sibling ErrorEvent");
+  assert!(a_wild_seen.lock().unwrap().is_empty(), "child A wildcard must never receive root or sibling ErrorEvent");
+
+  // A and A's child report errors: A MUST receive both.
+  a_ctx.report_error(CoreError::custom("self-a-err"));
+  sub_ctx.report_error(CoreError::custom("descendant-err"));
+  assert_eq!(*a_seen.lock().unwrap(), vec![a_ctx.fiber().id(), sub_ctx.fiber().id()]);
+  assert_eq!(*a_wild_seen.lock().unwrap(), vec![a_ctx.fiber().id(), sub_ctx.fiber().id()]);
+  assert_eq!(root_seen.lock().unwrap().len(), 5);
+
+  fiber_b.dispose().await.unwrap();
+  fiber_a.dispose().await.unwrap();
+}

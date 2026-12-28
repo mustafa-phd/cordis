@@ -2401,3 +2401,74 @@ async fn transient_service_providers_distinct_instances_cycles_panics_check_real
   assert_eq!(root.service::<TrSvc>().unwrap_err(), CoreError::NotProvided("tr_svc".into()));
   Ok(())
 }
+
+#[tokio::test]
+async fn striped_admission_epochs_and_concurrent_service_cell_churn() -> Result<(), CoreError> {
+  use std::sync::atomic::AtomicBool;
+
+  struct StableSvc(u64);
+  cordis_core::impl_service!(StableSvc => "w34.stable.svc");
+
+  struct ChurnSvc(u64);
+  cordis_core::impl_service!(ChurnSvc => "w34.churn.svc");
+
+  let root = cordis_core::RootHandle::new();
+  let _d_stable = root.provide(Arc::new(StableSvc(42)))?;
+
+  let child_ctx_slot = Arc::new(Mutex::new(None::<Context>));
+  let ccs = Arc::clone(&child_ctx_slot);
+  let consumer = root.use_component(
+    Component::new(move |ctx| {
+      *ccs.lock().unwrap() = Some(ctx);
+      Ok(EffectOutput::None)
+    })
+    .with_name("w34-consumer")
+    .with_inject(Inject::from_names([StableSvc::NAME])),
+  )?;
+  assert_eq!(consumer.settle().await, FiberSnapshot::Active);
+  let child_ctx = child_ctx_slot.lock().unwrap().clone().unwrap();
+  assert_eq!(child_ctx.service::<StableSvc>()?.0, 42);
+
+  // Churn an unrelated service concurrently while worker threads resolve StableSvc and ChurnSvc.
+  let done = Arc::new(AtomicBool::new(false));
+  let mut workers = Vec::new();
+  for _ in 0..4 {
+    let c = child_ctx.clone();
+    let r = root.context().clone();
+    let d = Arc::clone(&done);
+    workers.push(std::thread::spawn(move || {
+      let mut reads = 0usize;
+      while !d.load(Ordering::Relaxed) {
+        assert_eq!(c.with_service::<StableSvc, _>(|s| s.0).unwrap(), 42);
+        if let Ok(v) = r.with_service::<ChurnSvc, _>(|s| s.0) {
+          assert!(v >= 1);
+        }
+        reads += 1;
+      }
+      reads
+    }));
+  }
+
+  for i in 1..=200u64 {
+    let d_churn = root.provide(Arc::new(ChurnSvc(i)))?;
+    root.set_service(Arc::new(ChurnSvc(i + 1000)))?;
+    d_churn.dispose().await?;
+  }
+
+  // Also exercise unique-key churn to trigger dormant cell pruning on COW inserts.
+  for i in 0..128usize {
+    let name = format!("w34.ephemeral.{i}");
+    let d = root.provide_named(name.clone(), Arc::new(i))?;
+    assert_eq!(*root.service_named::<usize>(&name)?, i);
+    d.dispose().await?;
+    assert!(root.get_named::<usize>(&name).is_none());
+  }
+
+  done.store(true, Ordering::Relaxed);
+  for w in workers {
+    assert!(w.join().unwrap() > 0);
+  }
+
+  consumer.dispose().await?;
+  Ok(())
+}

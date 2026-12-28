@@ -20,28 +20,30 @@ use std::{
 
 static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
 
+const ADM_SVC_STRIPES: usize = 64;
+
 pub(super) struct RootState {
   pub(super) runtime_id: u64,
   pub(super) runtime: Arc<RuntimeTracker>,
   pub(super) services: Arc<ServiceRegistryInner>,
   pub(super) components: Arc<ComponentRegistryInner>,
   pub(super) events: Arc<EventBus>,
-  adm_svc_epoch: CachePadded<AtomicU64>,
+  adm_svc_epochs: [CachePadded<AtomicU64>; ADM_SVC_STRIPES],
   adm_struct_epoch: CachePadded<AtomicU64>,
 }
 impl Default for RootState {
   fn default() -> Self {
     let (runtime_id, runtime, services, components, events) = (NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed), Arc::default(), Arc::default(), Arc::default(), Arc::default());
-    Self { runtime_id, runtime, services, components, events, adm_svc_epoch: CachePadded(AtomicU64::new(0)), adm_struct_epoch: CachePadded(AtomicU64::new(0)) }
+    Self { runtime_id, runtime, services, components, events, adm_svc_epochs: std::array::from_fn(|_| CachePadded(AtomicU64::new(0))), adm_struct_epoch: CachePadded(AtomicU64::new(0)) }
   }
 }
 impl RootState {
   #[inline(always)]
-  pub(super) fn adm_epochs(&self, _h: u64) -> (u64, u64) {
-    (self.adm_struct_epoch.load(Ordering::Acquire), self.adm_svc_epoch.load(Ordering::Acquire))
+  pub(super) fn adm_epochs(&self, h: u64) -> (u64, u64) {
+    (self.adm_struct_epoch.load(Ordering::Acquire), self.adm_svc_epochs[(h as usize) & (ADM_SVC_STRIPES - 1)].load(Ordering::Acquire))
   }
-  pub(super) fn bump_adm_service_hashed(&self, _h: u64) {
-    self.adm_svc_epoch.fetch_add(1, Ordering::Release);
+  pub(super) fn bump_adm_service_hashed(&self, h: u64) {
+    self.adm_svc_epochs[(h as usize) & (ADM_SVC_STRIPES - 1)].fetch_add(1, Ordering::Release);
   }
   pub(super) fn bump_adm_structural(&self) {
     self.adm_struct_epoch.fetch_add(1, Ordering::Release);

@@ -4517,7 +4517,7 @@ fn wave7_ambient_tracing_ring_buffer_session_isolation_and_leak_race() {
 #[tokio::test]
 async fn wave7_bail_and_bail_async_prior_error_vs_propagation_stopped() {
   cordis_core::event_key!(BailMismatch => "test/bail", SyncMode, i32, Option<u64>);
-  let root = Context::new();
+  let root = RootHandle::new();
   let session = root.trace_events();
 
   let d1 = root.on::<BailEv, _>(|_| Ok(Some("hit".into())), opt_p(1)).unwrap();
@@ -4570,7 +4570,7 @@ async fn wave7_bail_and_bail_async_prior_error_vs_propagation_stopped() {
 async fn wave7_cascade_async_traced_order_skips_short_circuit_mismatch_and_panic_parity() {
   cordis_core::event_key!(CascadeMismatch => "test/cascade", AsyncCascadeMode, String, u64);
 
-  let root = Context::new();
+  let root = RootHandle::new();
   let (child, session) = (root.with_child_scope(), root.trace_events());
   let _d_oos = child.on_cascade_async::<CascadeEv, _>(|_, next| Box::pin(async move { next().await }), opt_pl(1, "oos")).unwrap();
   let _d1 = root.on_cascade_async::<CascadeEv, _>(|_, next| Box::pin(async move { Ok(format!("l1({})", next().await?)) }), opt_pl(2, "l1")).unwrap();
@@ -4582,7 +4582,7 @@ async fn wave7_cascade_async_traced_order_skips_short_circuit_mismatch_and_panic
   assert!(d.called[0].event == "test/cascade" && d.skipped[0].event == "test/cascade");
   assert_eq!(skipped_pairs(d), vec![(Some("oos"), SkipReason::OutOfScope)]);
 
-  let root2 = Context::new();
+  let root2 = RootHandle::new();
   let s2 = root2.trace_events();
   let _sc1 = root2.on_cascade_async::<CascadeEv, _>(|_, _| Box::pin(async { Ok("short".into()) }), opt_pl(1, "sc1")).unwrap();
   let _sc2 = root2.on_cascade_async::<CascadeEv, _>(|_, next| Box::pin(async move { next().await }), opt_pl(2, "sc2")).unwrap();
@@ -4591,7 +4591,7 @@ async fn wave7_cascade_async_traced_order_skips_short_circuit_mismatch_and_panic
   assert!(d2.stopped_by.is_some() && d2.called.len() == 1);
   assert_eq!(skipped_pairs(d2), vec![(Some("sc2"), SkipReason::PropagationStopped)]);
 
-  let root3 = Context::new();
+  let root3 = RootHandle::new();
   let s3 = root3.trace_events();
   let _mm = root3.on_cascade_async::<CascadeMismatch, _>(|_, next| Box::pin(async move { next().await }), opt_pl(1, "mm")).unwrap();
   let _after = root3.on_cascade_async::<CascadeEv, _>(|_, next| Box::pin(async move { next().await }), opt_pl(2, "after")).unwrap();
@@ -4600,7 +4600,7 @@ async fn wave7_cascade_async_traced_order_skips_short_circuit_mismatch_and_panic
   assert!(r3.has_errors() && r3.dispatches[0].called.len() == 1 && r3.dispatches[0].called[0].error.is_some() && r3.dispatches[0].skipped[0].reason == SkipReason::PriorError);
 
   for traced in [false, true] {
-    let ctx = Context::new();
+    let ctx = RootHandle::new();
     let _sess = traced.then(|| ctx.trace_events());
     let outer_after_next = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&outer_after_next);
@@ -4941,7 +4941,7 @@ async fn cascade_async_traced_prescan_mismatch_and_dropped_unpolled_next() {
   cordis_core::event_key!(CascadeMismatchEv => "cascade.mismatch.traced", AsyncCascadeMode, u32, u32);
   cordis_core::event_key!(CascadeMismatchWrong => "cascade.mismatch.traced", SyncMode, u32, ());
 
-  let root = Context::new();
+  let root = RootHandle::new();
   let sibling = root.with_child_scope();
   let _vb = root.on_cascade_async::<CascadeMismatchEv, _>(|_, next| next(), opt_pl(1, "valid-before")).unwrap();
   let _oos = sibling.on_cascade_async::<CascadeMismatchEv, _>(|_, next| next(), opt_pl(2, "out-of-scope")).unwrap();
@@ -4992,7 +4992,7 @@ async fn cascade_async_traced_prescan_mismatch_and_dropped_unpolled_next() {
 async fn emit_async_parallel_with_and_traced_parity() {
   use std::future::ready;
   cordis_core::event_key!(ParParityEv => "par.parity.ev", AsyncMode, u32);
-  let (root, built, seen) = (Context::new(), cnt_new(), cnt_new());
+  let (root, built, seen) = (RootHandle::new(), cnt_new(), cnt_new());
   let sibling = root.with_child_scope();
 
   let b = Arc::clone(&built);
@@ -5352,10 +5352,10 @@ fn p2_scoped_trace_session_isolation_truncation_and_max_listeners_lowering() {
   let root = RootHandle::new();
   let (ca, cb) = (root.with_child_scope(), root.with_child_scope());
   let (_da, _db) = (ca.on_default::<TrEvA, _>(|_| Ok(())).unwrap(), cb.on_default::<TrEvB, _>(|_| Ok(())).unwrap());
-  let (sa, sr) = (ca.trace_events(), root.trace_events());
+  let sr = root.trace_events();
   ca.emit::<TrEvA>(&1).unwrap();
   cb.emit::<TrEvB>(&2).unwrap();
-  let ra = sa.finish();
+  let ra = ca.event_trace_report();
   assert!(ra.dispatches.len() == 1 && ra.dispatches[0].event == TrEvA::NAME && ra.not_called.is_empty() && ra.dropped_dispatches == 0 && !ra.is_truncated());
   assert_eq!(sr.finish().dispatches.len(), 2);
 
@@ -5401,7 +5401,7 @@ async fn p2_bail_cascade_traced_all_listeners_order_o1_priority_and_readonly_emi
   cordis_core::event_key!(OrdB => "ord.b", u32);
   cordis_core::event_key!(OrdAsync => "ord.async", AsyncMode, u32);
 
-  let (root, other_bus) = (Context::new(), Context::new());
+  let (root, other_bus) = (RootHandle::new(), Context::new());
   let _b1 = root.on::<BailSyncEv, _>(|_| Ok(None), opt_pl(1, "s1")).unwrap();
   let _b2 = root.on::<BailSyncEv, _>(|v| Ok(Some(*v * 2)), opt_pl(2, "s2")).unwrap();
   let _b3 = root.on::<BailSyncEv, _>(|_| Ok(Some(999)), opt_pl(3, "s3")).unwrap();
@@ -5897,13 +5897,16 @@ async fn emitter_trace_events_and_listener_observer_parity_ordering_panic_safety
   let _d_child = child.on::<ObsSyncEv, _>(|_| Ok(()), opt_l("child-sync")).unwrap();
 
   {
-    let session = emitter.trace_events();
+    let session = root.trace_events();
     assert!(emitter.is_event_tracing_enabled());
     root.emit::<ObsSyncEv>(&1).unwrap();
     emitter.emit::<ObsSyncEv>(&2).unwrap();
+    let child_report = emitter.event_trace_report();
+    assert_eq!(child_report.dispatch_count(), 1);
+    assert_eq!(child_report.called.len(), 2);
     let report = session.finish();
-    assert_eq!(report.dispatch_count(), 1);
-    assert_eq!(report.called.len(), 2);
+    assert_eq!(report.dispatch_count(), 2);
+    assert_eq!(report.called.len(), 3);
   }
   assert!(!emitter.is_event_tracing_enabled());
 
@@ -7773,4 +7776,150 @@ async fn wave30_wildcard_merge_cache_boundary_emit_async_and_emit_mut() {
   d_ma_wa.dispose_sync().unwrap();
   d_ma_e0.dispose_sync().unwrap();
   d_ma_e10.dispose_sync().unwrap();
+}
+
+#[tokio::test]
+async fn drive_fast_fut_polls_pending_listeners_once_per_wake() {
+  use std::{
+    future::Future,
+    pin::Pin,
+    task::{Context as TaskContext, Poll},
+  };
+
+  struct YieldOnce<T> {
+    polls: Arc<AtomicUsize>,
+    yielded: bool,
+    val: Option<T>,
+  }
+  impl<T: Unpin> Future for YieldOnce<T> {
+    type Output = T;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<T> {
+      self.polls.fetch_add(1, Ordering::SeqCst);
+      if !self.yielded {
+        self.yielded = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+      } else {
+        Poll::Ready(self.val.take().unwrap())
+      }
+    }
+  }
+
+  cordis_core::event_key!(SinglePollMutEv => "w34/single-poll-mut", MutAsyncMode, Vec<&'static str>);
+  cordis_core::event_key!(SinglePollAsyncEv => "w34/single-poll-async", AsyncMode, u32);
+
+  let root = RootHandle::new();
+  let (p1, p2) = (cnt_new(), cnt_new());
+  let (c1, c2) = (Arc::clone(&p1), Arc::clone(&p2));
+  let _dm1 = root
+    .on_mut_async::<SinglePollMutEv, _, _>(
+      move |mut v, ctrl| {
+        v.push("l1");
+        YieldOnce { polls: Arc::clone(&c1), yielded: false, val: Some(Ok((v, ctrl))) }
+      },
+      opt_p(1),
+    )
+    .unwrap();
+  let _dm2 = root
+    .on_mut_async::<SinglePollMutEv, _, _>(
+      move |mut v, ctrl| {
+        v.push("l2");
+        YieldOnce { polls: Arc::clone(&c2), yielded: false, val: Some(Ok((v, ctrl))) }
+      },
+      opt_p(2),
+    )
+    .unwrap();
+
+  let (out, stopped) = root.emit_mut_async::<SinglePollMutEv>(Vec::new()).await.unwrap();
+  assert!(!stopped);
+  assert_eq!(out, vec!["l1", "l2"]);
+  assert_eq!(p1.load(Ordering::SeqCst), 2, "listener 1 must be polled exactly twice (Pending then Ready)");
+  assert_eq!(p2.load(Ordering::SeqCst), 2, "listener 2 must be polled exactly twice (no double-poll on transition)");
+
+  let (a1, a2) = (cnt_new(), cnt_new());
+  let (ac1, ac2) = (Arc::clone(&a1), Arc::clone(&a2));
+  let _da1 = root.on_async::<SinglePollAsyncEv, _, _>(move |_| YieldOnce { polls: Arc::clone(&ac1), yielded: false, val: Some(Ok(())) }, opt_p(1)).unwrap();
+  let _da2 = root.on_async::<SinglePollAsyncEv, _, _>(move |_| YieldOnce { polls: Arc::clone(&ac2), yielded: false, val: Some(Ok(())) }, opt_p(2)).unwrap();
+
+  root.emit_async::<SinglePollAsyncEv>(Arc::new(7)).await.unwrap();
+  assert_eq!(a1.load(Ordering::SeqCst), 2, "async listener 1 must be polled exactly twice");
+  assert_eq!(a2.load(Ordering::SeqCst), 2, "async listener 2 must be polled exactly twice");
+}
+
+#[tokio::test]
+async fn cascade_async_traced_mismatch_invokes_listener_observer() {
+  use cordis_core::prelude::{EventListenerObserver, ListenerEvent};
+  use std::{future::ready, time::Duration};
+
+  cordis_core::event_key!(CascObsEv => "w34/casc-obs", AsyncCascadeMode, u32, u32);
+  cordis_core::event_key!(CascObsWrong => "w34/casc-obs", SyncMode, u32, ());
+
+  type ObsRow = (String, Option<Duration>, bool);
+  struct ObsLog(Arc<Mutex<Vec<ObsRow>>>);
+  impl EventListenerObserver for ObsLog {
+    fn on_enter(&self, l: &ListenerEvent<'_>) {
+      self.0.lock().unwrap().push((format!("enter:{}:{}", l.event, l.label.unwrap_or("-")), None, false));
+    }
+    fn on_exit(&self, l: &ListenerEvent<'_>, dur: Duration, _stopped: bool, err: Option<&str>) {
+      self.0.lock().unwrap().push((format!("exit:{}:{}", l.event, l.label.unwrap_or("-")), Some(dur), err.is_some()));
+    }
+  }
+
+  let root = RootHandle::new();
+  let log = Arc::new(Mutex::new(Vec::new()));
+  root.set_event_listener_observer(ObsLog(Arc::clone(&log)));
+
+  let _wrong = root.on::<CascObsWrong, _>(|_| Ok(()), opt_pl(1, "bad-kind")).unwrap();
+  let (res, rep) = root.cascade_async_traced::<CascObsEv, _>(Arc::new(1), || Box::pin(ready(Ok(0)))).await;
+  assert!(res.is_err());
+  assert_eq!(rep.called.len(), 1);
+  assert!(rep.called[0].error.is_some());
+
+  let entries = log.lock().unwrap().clone();
+  assert_eq!(entries.len(), 2);
+  assert_eq!(entries[0], ("enter:w34/casc-obs:bad-kind".to_owned(), None, false));
+  assert_eq!(entries[1], ("exit:w34/casc-obs:bad-kind".to_owned(), Some(Duration::ZERO), true));
+  root.clear_event_listener_observer();
+}
+
+#[test]
+fn concurrent_wildcard_cache_clear_and_populate_does_not_pin_stale_hooks() {
+  use std::sync::atomic::AtomicBool;
+
+  cordis_core::event_key!(WildRaceA => "w34.race.a", u32);
+  cordis_core::event_key!(WildRaceB => "w34.race.b", u32);
+
+  let root = RootHandle::new();
+  let done = Arc::new(AtomicBool::new(false));
+  let ctx_emit = root.context().clone();
+  let done_emit = Arc::clone(&done);
+
+  let emitter_thread = std::thread::spawn(move || {
+    while !done_emit.load(Ordering::Relaxed) {
+      let _ = ctx_emit.emit::<WildRaceA>(&1);
+      let _ = ctx_emit.emit::<WildRaceB>(&2);
+    }
+  });
+
+  let mut tokens = Vec::new();
+  for _ in 0..200 {
+    let token = Arc::new(());
+    let t_cap = Arc::clone(&token);
+    let d = root
+      .on_pattern_default("w34.race.*", move |_| {
+        let _keep = &t_cap;
+        Ok(())
+      })
+      .unwrap();
+    let _ = root.emit::<WildRaceA>(&1);
+    d.dispose_sync().unwrap();
+    tokens.push(token);
+  }
+  done.store(true, Ordering::Relaxed);
+  emitter_thread.join().unwrap();
+
+  // No disposed wildcard hook may remain pinned in WildcardRegistry::resolve_cache.
+  for (i, token) in tokens.iter().enumerate() {
+    assert_eq!(Arc::strong_count(token), 1, "stale wildcard hook #{i} remained pinned in resolve_cache");
+  }
 }
