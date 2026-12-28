@@ -334,6 +334,153 @@ async fn payload_slab_off_thread_polling_and_early_drop() {
   dispose(&ctx).await;
 }
 
+async fn read_keep_alive_response(stream: &mut TcpStream) -> (u16, Vec<u8>) {
+  let mut raw = Vec::new();
+  let mut buf = [0u8; 1024];
+  let hdr_end = loop {
+    let n = stream.read(&mut buf).await.unwrap();
+    assert!(n > 0, "unexpected EOF reading HTTP response headers");
+    raw.extend_from_slice(&buf[..n]);
+    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+      break pos;
+    }
+  };
+  let hdr_str = std::str::from_utf8(&raw[..hdr_end]).unwrap();
+  let status = hdr_str.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
+  let cl = hdr_str.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse::<usize>().ok())).unwrap_or(0);
+  while raw.len() < hdr_end + 4 + cl {
+    let n = stream.read(&mut buf).await.unwrap();
+    assert!(n > 0, "unexpected EOF reading HTTP response body");
+    raw.extend_from_slice(&buf[..n]);
+  }
+  (status, raw[hdr_end + 4..hdr_end + 4 + cl].to_vec())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn payload_slab_survives_handler_return_for_deferred_and_off_thread_reads() {
+  use tokio::sync::{Mutex, oneshot};
+
+  let (ctx, server) = start_with(|c| {
+    c.workers = Some(1);
+    c.compression = CompressionConfig::disabled();
+    c.body_limit = BodyLimit::Bytes(2 * 1024 * 1024);
+  })
+  .await;
+  let addr = server.public_url().strip_prefix("http://").unwrap().to_owned();
+  let off_rt = tokio::runtime::Handle::current();
+
+  let (stream_ready_tx, stream_ready_rx) = oneshot::channel::<()>();
+  let (stream_gate_tx, stream_gate_rx) = oneshot::channel::<()>();
+  let (stream_res_tx, stream_res_rx) = oneshot::channel::<Result<Vec<u8>, ServerError>>();
+  let stream_ready = Arc::new(Mutex::new(Some((stream_ready_tx, stream_ready_rx))));
+  let stream_gate = Arc::new(Mutex::new(Some(stream_gate_rx)));
+  let stream_res = Arc::new(Mutex::new(Some(stream_res_tx)));
+  let rt_stream = off_rt.clone();
+  server
+    .on(&ctx, "POST", "/off-thread-stream-after-return", move |req, res| {
+      let rt = rt_stream.clone();
+      let ready = Arc::clone(&stream_ready);
+      let gate = Arc::clone(&stream_gate);
+      let result = Arc::clone(&stream_res);
+      async move {
+        let worker_tid = std::thread::current().id();
+        let (ready_tx, ready_rx) = ready.lock().await.take().expect("stream ready pair");
+        let gate_rx = gate.lock().await.take().expect("stream gate rx");
+        let res_tx = result.lock().await.take().expect("stream result tx");
+        rt.spawn(async move {
+          assert_ne!(std::thread::current().id(), worker_tid, "expected off-thread tokio worker");
+          let read = async {
+            let mut s = req.stream().await?;
+            let _ = ready_tx.send(());
+            let _ = gate_rx.await;
+            let mut out = Vec::new();
+            while let Some(chunk) = s.next().await {
+              out.extend_from_slice(&chunk?);
+            }
+            Ok::<_, ServerError>(out)
+          }
+          .await;
+          let _ = res_tx.send(read);
+        });
+        let _ = ready_rx.await;
+        res.text("accepted");
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let (body_gate_tx, body_gate_rx) = oneshot::channel::<()>();
+  let (body_res_tx, body_res_rx) = oneshot::channel::<Result<Vec<u8>, ServerError>>();
+  let body_gate = Arc::new(Mutex::new(Some(body_gate_rx)));
+  let body_res = Arc::new(Mutex::new(Some(body_res_tx)));
+  let rt_body = off_rt.clone();
+  server
+    .on(&ctx, "POST", "/off-thread-body-after-return", move |req, res| {
+      let rt = rt_body.clone();
+      let gate = Arc::clone(&body_gate);
+      let result = Arc::clone(&body_res);
+      async move {
+        let worker_tid = std::thread::current().id();
+        let gate_rx = gate.lock().await.take().expect("body gate rx");
+        let res_tx = result.lock().await.take().expect("body result tx");
+        rt.spawn(async move {
+          assert_ne!(std::thread::current().id(), worker_tid, "expected off-thread tokio worker");
+          let _ = gate_rx.await;
+          let _ = res_tx.send(req.body_bytes().await.map(|b| b.to_vec()));
+        });
+        res.text("accepted");
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  server
+    .on(&ctx, "POST", "/unpolled-read-all-after-return", |req, res| async move {
+      // `SlabReadAll` is created and polled only when ntex streams the response after handler return.
+      res.stream(Box::pin(futures_util::stream::once(async move { req.body_bytes().await })));
+      Ok(())
+    })
+    .unwrap();
+
+  // 1. Off-thread req.stream() where handler returns before reading finishes.
+  let payload_stream = make_pattern(256 * 1024, 51);
+  let mut conn = TcpStream::connect(&addr).await.unwrap();
+  conn.set_nodelay(true).unwrap();
+  let hdr = format!("POST /off-thread-stream-after-return HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", payload_stream.len());
+  conn.write_all(hdr.as_bytes()).await.unwrap();
+  conn.write_all(&payload_stream[..32 * 1024]).await.unwrap();
+  let (st, resp_body) = read_keep_alive_response(&mut conn).await;
+  assert_eq!((st, resp_body), (200, b"accepted".to_vec()));
+  let _ = stream_gate_tx.send(());
+  conn.write_all(&payload_stream[32 * 1024..]).await.unwrap();
+  let read_stream = stream_res_rx.await.unwrap().unwrap();
+  assert_eq!(read_stream, payload_stream);
+  drop(conn);
+
+  // 2. Off-thread req.body_bytes() where handler returns before reading finishes.
+  let payload_body = make_pattern(256 * 1024, 63);
+  let mut conn = TcpStream::connect(&addr).await.unwrap();
+  conn.set_nodelay(true).unwrap();
+  let hdr = format!("POST /off-thread-body-after-return HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", payload_body.len());
+  conn.write_all(hdr.as_bytes()).await.unwrap();
+  conn.write_all(&payload_body[..32 * 1024]).await.unwrap();
+  let (st, resp_body) = read_keep_alive_response(&mut conn).await;
+  assert_eq!((st, resp_body), (200, b"accepted".to_vec()));
+  let _ = body_gate_tx.send(());
+  conn.write_all(&payload_body[32 * 1024..]).await.unwrap();
+  let read_body = body_res_rx.await.unwrap().unwrap();
+  assert_eq!(read_body, payload_body);
+  drop(conn);
+
+  // 3. Unpolled SlabReadAll future polled only after handler return.
+  let payload_deferred = make_pattern(256 * 1024, 89);
+  let (st, body) = send_raw_http(&addr, &build_chunked_request("/unpolled-read-all-after-return", &payload_deferred, 16 * 1024)).await;
+  assert_eq!(st, 200);
+  assert_eq!(body, payload_deferred);
+
+  dispose(&ctx).await;
+}
+
 #[cfg(feature = "compression")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn payload_slab_large_request_decompression() {
