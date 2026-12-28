@@ -75,7 +75,7 @@ mod params {
   use std::borrow::Cow;
   use std::collections::BTreeMap;
   use std::sync::{Arc, OnceLock};
-  const NO_WILDCARD: (u32, u32) = (u32::MAX, u32::MAX);
+  #[derive(Clone)]
   pub(super) enum ParamVal {
     Slice(u32, u32),
     Owned(String),
@@ -101,37 +101,34 @@ mod params {
       Self { names, wildcard_name, has_dup_names }
     }
   }
-  pub(super) enum MatchedVals {
-    Slices { vals: [(u32, u32); 4], len: u8, wildcard: (u32, u32) },
-    General(Box<(Box<[ParamVal]>, Option<ParamVal>)>),
+  #[derive(Clone)]
+  pub(super) struct MatchedVals {
+    vals: Box<[ParamVal]>,
+    wildcard: Option<ParamVal>,
   }
   impl MatchedVals {
     #[inline]
     pub(super) fn len(&self) -> usize {
-      match self {
-        Self::Slices { len, .. } => *len as usize,
-        Self::General(g) => g.0.len(),
-      }
+      self.vals.len()
     }
     #[inline]
     pub(super) fn get_val<'a>(&'a self, idx: usize, path: &'a str) -> Option<&'a str> {
-      match self {
-        Self::Slices { vals, len, .. } => (idx < *len as usize).then(|| &path[vals[idx].0 as usize..vals[idx].1 as usize]),
-        Self::General(g) => g.0.get(idx).map(|v| v.as_str(path)),
-      }
+      self.vals.get(idx).map(|v| v.as_str(path))
     }
     #[inline]
     pub(super) fn wildcard<'a>(&'a self, path: &'a str) -> Option<&'a str> {
-      match self {
-        Self::Slices { wildcard, .. } => (*wildcard != NO_WILDCARD).then(|| &path[wildcard.0 as usize..wildcard.1 as usize]),
-        Self::General(g) => g.1.as_ref().map(|w| w.as_str(path)),
-      }
+      self.wildcard.as_ref().map(|w| w.as_str(path))
     }
   }
   pub struct MatchedParams {
     pub(super) schema: Arc<ParamSchema>,
     pub(super) vals: MatchedVals,
     pub(super) materialized: OnceLock<Box<RouteParams>>,
+  }
+  impl Clone for MatchedParams {
+    fn clone(&self) -> Self {
+      Self { schema: Arc::clone(&self.schema), vals: self.vals.clone(), materialized: OnceLock::new() }
+    }
   }
   #[cfg(not(target_arch = "wasm32"))]
   impl MatchedParams {
@@ -141,41 +138,16 @@ mod params {
       let end = ptr.saturating_add(sub.len());
       (ptr >= base && end <= base.saturating_add(full_path.len())).then(|| Some((u32::try_from(ptr - base).ok()?, u32::try_from(end - base).ok()?))).flatten()
     }
-    #[cold]
-    #[inline(never)]
-    fn build_general_vals<'a>(full_path: &'a str, vals: &[&'a str], wc: Option<Cow<'a, str>>) -> MatchedVals {
+    #[inline]
+    pub fn build<'a>(full_path: &'a str, schema: &Arc<ParamSchema>, vals: &[&'a str], wc: Option<Cow<'a, str>>) -> Self {
+      let count = schema.names.len().min(vals.len());
       let to_val = |s: Cow<'_, str>| match s {
         Cow::Borrowed("") => ParamVal::Slice(0, 0),
         Cow::Borrowed(sub) => Self::sub_range(full_path, sub).map_or_else(|| ParamVal::Owned(sub.to_owned()), |(st, en)| ParamVal::Slice(st, en)),
         Cow::Owned(owned) => ParamVal::Owned(owned),
       };
-      let pvals: Box<[ParamVal]> = vals.iter().map(|&v| to_val(if v.as_bytes().contains(&b'%') { crate::http::decode_percent_lenient(v) } else { Cow::Borrowed(v) })).collect();
-      MatchedVals::General(Box::new((pvals, wc.map(to_val))))
-    }
-    #[inline(always)]
-    pub fn build<'a>(full_path: &'a str, schema: &Arc<ParamSchema>, vals: &[&'a str], wc: Option<Cow<'a, str>>) -> Self {
-      let count = schema.names.len().min(vals.len());
-      let wc_slice = match &wc {
-        None => Some(NO_WILDCARD),
-        Some(Cow::Borrowed("")) => Some((0, 0)),
-        Some(Cow::Borrowed(sub)) => Self::sub_range(full_path, sub),
-        Some(Cow::Owned(_)) => None,
-      };
-      let mut arr = [(0u32, 0u32); 4];
-      let vals_body = if count <= 4
-        && let Some(wildcard) = wc_slice
-        && vals[..count].iter().enumerate().all(|(i, &v)| {
-          !v.as_bytes().contains(&b'%')
-            && Self::sub_range(full_path, v).is_some_and(|r| {
-              arr[i] = r;
-              true
-            })
-        }) {
-        MatchedVals::Slices { vals: arr, len: count as u8, wildcard }
-      } else {
-        Self::build_general_vals(full_path, &vals[..count], wc)
-      };
-      Self { schema: Arc::clone(schema), vals: vals_body, materialized: OnceLock::new() }
+      let pvals: Box<[ParamVal]> = vals[..count].iter().map(|&v| to_val(if v.as_bytes().contains(&b'%') { crate::http::decode_percent_lenient(v) } else { Cow::Borrowed(v) })).collect();
+      Self { schema: Arc::clone(schema), vals: MatchedVals { vals: pvals, wildcard: wc.map(to_val) }, materialized: OnceLock::new() }
     }
   }
   impl MatchedParams {
@@ -217,6 +189,8 @@ struct LazyRequestData {
   app_state: OnceLock<Arc<AppStateMap>>,
   #[cfg(not(target_arch = "wasm32"))]
   named_routes: OnceLock<Arc<NamedRouteIndex>>,
+  #[cfg(not(target_arch = "wasm32"))]
+  matched_params: OnceLock<Arc<MatchedParams>>,
   #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
   decompression: OnceLock<Arc<RequestDecompressionConfig>>,
 }
@@ -270,7 +244,7 @@ impl Clone for RequestInner {
         true
       }) | clone_once(&l.app_state, &lazy.app_state);
       #[cfg(not(target_arch = "wasm32"))]
-      let any = any | clone_once(&l.named_routes, &lazy.named_routes);
+      let any = any | clone_once(&l.named_routes, &lazy.named_routes) | clone_once(&l.matched_params, &lazy.matched_params);
       #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
       let any = any | clone_once(&l.decompression, &lazy.decompression);
       any.then(|| cloned.lazy.set(lazy));
@@ -480,9 +454,12 @@ impl Request {
   #[inline]
   fn active_params(&self) -> Option<&MatchedParams> {
     #[cfg(not(target_arch = "wasm32"))]
-    match self.step.as_deref()? {
-      RouteStep::Params(p) => Some(p),
-      RouteStep::Step { params, .. } => params.as_deref(),
+    {
+      match self.step.as_deref() {
+        Some(RouteStep::Params(p)) => Some(p),
+        Some(RouteStep::Step { params: Some(p), .. }) => Some(p),
+        _ => self.inner.lazy.get().and_then(|l| l.matched_params.get()).map(Arc::as_ref),
+      }
     }
     #[cfg(target_arch = "wasm32")]
     None
@@ -731,6 +708,18 @@ impl Request {
   pub(crate) fn set_matched_route(&self, route: &Arc<RouteDescriptor>) {
     let _ = self.inner.matched_route.get_or_init(|| Arc::clone(route));
   }
+  #[cold]
+  #[inline(never)]
+  pub(crate) fn persist_step_params(&self, other: &Self) {
+    let params = match other.step.as_deref() {
+      Some(RouteStep::Params(p)) => Some(Arc::new(p.clone())),
+      Some(RouteStep::Step { params: Some(p), .. }) => Some(Arc::clone(p)),
+      _ => None,
+    };
+    if let Some(p) = params {
+      let _ = self.lazy().matched_params.set(p);
+    }
+  }
   #[inline]
   pub(crate) fn with_params(&self, params: MatchedParams) -> Self {
     Self { inner: Arc::clone(&self.inner), step: Some(Arc::new(RouteStep::Params(params))) }
@@ -743,8 +732,9 @@ impl Request {
   pub(crate) fn with_scoped_state(&self, state: Option<Arc<AppStateMap>>) -> Self {
     let Some(state) = state else { return self.clone() };
     let (params, route) = match self.step.as_deref() {
+      Some(RouteStep::Params(p)) => (Some(Arc::new(p.clone())), None),
       Some(RouteStep::Step { params, route, .. }) => (params.clone(), route.clone()),
-      _ => (None, None),
+      None => (None, None),
     };
     Self { inner: Arc::clone(&self.inner), step: Some(Arc::new(RouteStep::Step { params, route, state: Some(state) })) }
   }
@@ -875,6 +865,7 @@ impl<'de> de::Deserializer<'de> for ParamValueDeserializer<'de> {
   impl_param_de!(
     parse:
       deserialize_bool => bool, visit_bool;
+      deserialize_char => char, visit_char;
       deserialize_i8 => i8, visit_i8;
       deserialize_i16 => i16, visit_i16;
       deserialize_i32 => i32, visit_i32;
@@ -883,21 +874,11 @@ impl<'de> de::Deserializer<'de> for ParamValueDeserializer<'de> {
       deserialize_u8 => u8, visit_u8;
       deserialize_u16 => u16, visit_u16;
       deserialize_u32 => u32, visit_u32;
+      deserialize_u64 => u64, visit_u64;
       deserialize_u128 => u128, visit_u128;
       deserialize_f32 => f32, visit_f32;
       deserialize_f64 => f64, visit_f64
   );
-  #[inline]
-  fn deserialize_u64<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-    let b = self.0.as_bytes();
-    if !b.is_empty()
-      && b.len() <= 19
-      && let Some(acc) = b.iter().try_fold(0u64, |a, &c| (c.wrapping_sub(b'0') <= 9).then(|| a * 10 + u64::from(c - b'0')))
-    {
-      return v.visit_u64(acc);
-    }
-    v.visit_u64(self.0.parse::<u64>().map_err(|e| param_err(format!("invalid route parameter '{}': {e}", self.0)))?)
-  }
   impl_param_de!(
     unsupported:
       deserialize_seq() => "unsupported sequence inside single route parameter";
@@ -906,10 +887,6 @@ impl<'de> de::Deserializer<'de> for ParamValueDeserializer<'de> {
       deserialize_map() => "unsupported map inside single route parameter";
       deserialize_struct(_name: &'static str, _fields: &'static [&'static str]) => "unsupported struct inside single route parameter"
   );
-  fn deserialize_char<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-    let mut c = self.0.chars();
-    c.next().filter(|_| c.next().is_none()).map_or_else(|| Err(param_err(format!("invalid char route parameter '{}'", self.0))), |ch| v.visit_char(ch))
-  }
 }
 #[derive(Clone, Copy)]
 struct ParamsDeserializer<'de> {

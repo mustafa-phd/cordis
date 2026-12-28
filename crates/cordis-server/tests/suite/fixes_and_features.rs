@@ -867,7 +867,7 @@ async fn route_group_layered_scoped_state_and_from_ref_derivation() {
   }
 
   let (ctx, srv) = in_mem(no_comp_cfg());
-  srv.with_state(GlobalTag("global-v0")).with_state(AppConfig { auth_key: "global-auth", rate_policy: "global-rate" }).derive_state::<AppConfig, AuthConfig>();
+  srv.with_state(GlobalTag("global-v0")).with_state(AppConfig { auth_key: "global-auth", rate_policy: "global-rate" }).derive_state::<AppConfig, AuthConfig>().unwrap();
 
   // Sibling groups with distinct values of the same type `Tenant`.
   let v1 = srv
@@ -905,7 +905,7 @@ async fn route_group_layered_scoped_state_and_from_ref_derivation() {
   v2.handle("GET", "/info", |State(t): State<Tenant>, State(g): State<GlobalTag>| async move { format!("{}:{}", t.0, g.0) }).unwrap();
 
   // Nested group: inherits parent state, derives sub-state via FromRef, shadows RatePolicy in child.
-  let api = srv.group(&ctx, "/api").with_state(AppConfig { auth_key: "api-auth", rate_policy: "api-rate" }).derive_state::<AppConfig, AuthConfig>().with_state(RatePolicy("parent-rate"));
+  let api = srv.group(&ctx, "/api").with_state(AppConfig { auth_key: "api-auth", rate_policy: "api-rate" }).derive_state::<AppConfig, AuthConfig>().unwrap().with_state(RatePolicy("parent-rate"));
   let child = api.group("/child").with_state(RatePolicy("child-rate"));
 
   api
@@ -999,6 +999,216 @@ async fn route_group_layered_scoped_state_and_from_ref_derivation() {
   let r_global = srv.inject(Request::get("/global")).await;
   assert_eq!((r_global.status, r_global.headers.get("x-batch")), (200, Some("ok")));
   assert_eq!(r_global.into_text().await.unwrap(), "has_tenant=false:auth=global-auth");
+
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
+async fn derive_state_fails_fast_and_scoped_error_hooks_preserve_params_and_isolation() {
+  use cordis_server::{FromRef, ServerError};
+
+  #[derive(Clone)]
+  struct MissingOuter;
+  #[derive(Clone)]
+  struct DerivedFromMissing;
+  impl FromRef<MissingOuter> for DerivedFromMissing {
+    fn from_ref(_: &MissingOuter) -> Self {
+      Self
+    }
+  }
+  #[derive(Clone)]
+  struct ServerOuter(&'static str);
+  #[derive(Clone)]
+  struct DerivedFromServer(&'static str);
+  impl FromRef<ServerOuter> for DerivedFromServer {
+    fn from_ref(outer: &ServerOuter) -> Self {
+      Self(outer.0)
+    }
+  }
+  #[derive(Clone)]
+  struct ScopeTag(&'static str);
+
+  let (ctx, srv) = in_mem(no_comp_cfg());
+  let missing_name = std::any::type_name::<MissingOuter>();
+
+  // 1. Server::derive_state and RouteGroup::derive_state fail fast naming the missing Outer type.
+  assert_internal_err(srv.derive_state::<MissingOuter, DerivedFromMissing>(), missing_name);
+  assert_internal_err(srv.group(&ctx, "/missing").derive_state::<MissingOuter, DerivedFromMissing>(), missing_name);
+
+  // 2. RouteGroup::derive_state resolves Outer from Server when absent on RouteGroup.
+  srv.with_state(ServerOuter("from-server"));
+  let derived_grp = srv.group(&ctx, "/derived").derive_state::<ServerOuter, DerivedFromServer>().unwrap();
+  derived_grp
+    .get_async("/check", |req, res| async move {
+      res.text(req.state::<DerivedFromServer>().unwrap().0);
+      Ok(())
+    })
+    .unwrap();
+  let r = srv.inject(Request::get("/derived/check")).await;
+  assert_eq!((r.status, r.into_text().await.unwrap().as_str()), (200, "from-server"));
+
+  // 3. RouteGroup::on_error reads matched path params on single-match routes (with and without scoped state),
+  //    and scoped on_error hooks are isolated from global Server::on_error (no scoped state leak).
+  let trace = TraceLog::new();
+  let t_global = trace.clone();
+  srv
+    .on_error(&ctx, move |_err, req, res| {
+      let t = t_global.clone();
+      async move {
+        let leaked = req.state::<ScopeTag>().map(|s| s.0).unwrap_or("none");
+        let id = req.param("id").unwrap_or("none");
+        t.push(format!("global:tag={leaked}:id={id}"));
+        res.status(502).text(format!("global:tag={leaked}:id={id}"));
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let handled_grp = srv.group(&ctx, "/items").with_state(ScopeTag("items-scope"));
+  handled_grp.get_async("/:id", |_req, _res| async move { Err(ServerError::bad_request("item-err")) }).unwrap();
+  let t_items = trace.clone();
+  handled_grp
+    .on_error(move |_err, req, res| {
+      let t = t_items.clone();
+      async move {
+        let tag = req.state::<ScopeTag>().map(|s| s.0).unwrap_or("none");
+        let id = req.param("id").unwrap_or("none");
+        t.push(format!("scoped:tag={tag}:id={id}"));
+        res.status(418).text(format!("scoped:tag={tag}:id={id}"));
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  // Bubbling scoped hook (does not finalize) -> global on_error runs and must NOT see ScopeTag.
+  let bubble_grp = srv.group(&ctx, "/bubble").with_state(ScopeTag("bubble-scope"));
+  bubble_grp.get_async("/:id", |_req, _res| async move { Err(ServerError::bad_request("bubble-err")) }).unwrap();
+  let t_bubble = trace.clone();
+  bubble_grp
+    .on_error(move |_err, req, _res| {
+      let t = t_bubble.clone();
+      async move {
+        let tag = req.state::<ScopeTag>().map(|s| s.0).unwrap_or("none");
+        let id = req.param("id").unwrap_or("none");
+        t.push(format!("bubble-scoped:tag={tag}:id={id}"));
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  // Outside group prefix -> only global on_error runs.
+  srv.get_async(&ctx, "/plain/:id", |_req, _res| async move { Err(ServerError::bad_request("plain-err")) }).unwrap();
+
+  trace.clear();
+  let r_item = srv.inject(Request::get("/items/42")).await;
+  assert_eq!((r_item.status, r_item.into_text().await.unwrap().as_str()), (418, "scoped:tag=items-scope:id=42"));
+  assert_eq!(trace.snapshot(), vec!["scoped:tag=items-scope:id=42"]);
+
+  trace.clear();
+  let r_bubble = srv.inject(Request::get("/bubble/99")).await;
+  assert_eq!((r_bubble.status, r_bubble.into_text().await.unwrap().as_str()), (502, "global:tag=none:id=99"));
+  assert_eq!(trace.snapshot(), vec!["bubble-scoped:tag=bubble-scope:id=99", "global:tag=none:id=99"]);
+
+  trace.clear();
+  let r_plain = srv.inject(Request::get("/plain/7")).await;
+  assert_eq!((r_plain.status, r_plain.into_text().await.unwrap().as_str()), (502, "global:tag=none:id=7"));
+  assert_eq!(trace.snapshot(), vec!["global:tag=none:id=7"]);
+
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
+async fn server_route_check_event_sees_scoped_state_across_dispatch_paths() {
+  use cordis_server::ServerRouteCheckEvent;
+  #[derive(Clone)]
+  struct CheckScope(&'static str);
+
+  let (ctx, srv) = in_mem(no_comp_cfg());
+  let seen = TraceLog::new();
+  let s = seen.clone();
+  let _hook = ctx
+    .on_default::<ServerRouteCheckEvent, _>(move |p| {
+      let tag = p.req.state::<CheckScope>().map(|v| v.0).unwrap_or("none");
+      let id = p.req.param("id").unwrap_or("-");
+      s.push(format!("{tag}:{}:{id}", p.req.path()));
+      Ok(Some(tag == "blocked"))
+    })
+    .unwrap();
+
+  // Single-match route with scoped state
+  let allowed = srv.group(&ctx, "/ok").with_state(CheckScope("allowed"));
+  allowed
+    .get_async("/:id", |req, res| async move {
+      res.text(format!("ok:{}", req.param("id").unwrap_or("-")));
+      Ok(())
+    })
+    .unwrap();
+
+  // Blocked group (single-match) + fallback with scoped state
+  let blocked = srv.group(&ctx, "/deny").with_state(CheckScope("blocked"));
+  blocked
+    .get_async("/:id", |_req, res| async move {
+      res.text("should-not-run");
+      Ok(())
+    })
+    .unwrap();
+  let fb_grp = srv.group(&ctx, "/deny").with_state(CheckScope("fb-allowed"));
+  fb_grp
+    .fallback_async(|req, res| async move {
+      res.status(404).text(format!("fb:{}", req.state::<CheckScope>().map(|v| v.0).unwrap_or("none")));
+      Ok(())
+    })
+    .unwrap();
+
+  // Multi-match chain: first bailed by scoped state, second allowed
+  let chain_deny = srv.group(&ctx, "/multi").with_state(CheckScope("blocked"));
+  chain_deny
+    .get_async("/item", |_req, res| async move {
+      res.text("deny");
+      Ok(())
+    })
+    .unwrap();
+  let chain_ok = srv.group(&ctx, "/multi").with_state(CheckScope("chain-ok"));
+  chain_ok
+    .get_async("/item", |req, res| async move {
+      res.text(req.state::<CheckScope>().unwrap().0);
+      Ok(())
+    })
+    .unwrap();
+
+  // Unscoped route sees "none"
+  srv
+    .get_async(&ctx, "/unscoped", |_req, res| async move {
+      res.text("unscoped");
+      Ok(())
+    })
+    .unwrap();
+
+  seen.clear();
+  let r1 = srv.inject(Request::get("/ok/12")).await;
+  assert_eq!((r1.status, r1.into_text().await.unwrap().as_str()), (200, "ok:12"));
+  assert_eq!(seen.snapshot(), vec!["allowed:/ok/12:12"]);
+
+  seen.clear();
+  let r2 = srv.inject(Request::get("/deny/55")).await;
+  assert_eq!((r2.status, r2.into_text().await.unwrap().as_str()), (404, "fb:fb-allowed"));
+  assert_eq!(seen.snapshot(), vec!["blocked:/deny/55:55", "fb-allowed:/deny/55:-"]);
+
+  seen.clear();
+  let r3 = srv.inject(Request::get("/multi/item")).await;
+  assert_eq!((r3.status, r3.into_text().await.unwrap().as_str()), (200, "chain-ok"));
+  assert_eq!(seen.snapshot(), vec!["blocked:/multi/item:-", "chain-ok:/multi/item:-"]);
+
+  seen.clear();
+  let r4 = srv.inject(Request::get("/unscoped")).await;
+  assert_eq!((r4.status, r4.into_text().await.unwrap().as_str()), (200, "unscoped"));
+  assert_eq!(seen.snapshot(), vec!["none:/unscoped:-"]);
+
+  // Other-methods / 405 path also passes scoped state to ServerRouteCheckEvent
+  seen.clear();
+  let r5 = srv.inject(Request::post("/ok/12")).await;
+  assert_eq!((r5.status, r5.headers.get("allow")), (405, Some("GET, HEAD, OPTIONS")));
+  assert_eq!(seen.snapshot(), vec!["allowed:/ok/12:12"]);
 
   dispose(&ctx).await;
 }

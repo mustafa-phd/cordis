@@ -104,17 +104,13 @@ async fn with_deadline<T>(deadline: Option<Instant>, fut: impl Future<Output = R
   if let Some(dl) = deadline { with_lazy_sleep(fut, || tokio::time::sleep_until(dl)).await } else { fut.await }
 }
 #[inline]
-async fn with_timeout<T>(ms: u64, fut: impl Future<Output = Res<T>>) -> Res<T> {
-  if ms == 0 { fut.await } else { with_lazy_sleep(fut, || tokio::time::sleep(Duration::from_millis(ms))).await }
-}
-#[inline]
 async fn with_dl<T>(dl: &mut RequestDeadline, fut: impl Future<Output = Res<T>>) -> Res<T> {
   if dl.timeout_ms == 0 {
     fut.await
   } else if dl.state.is_none() {
     with_lazy_sleep(fut, || tokio::time::sleep_until(*dl.base.get_or_insert_with(|| Instant::now() + Duration::from_millis(dl.timeout_ms)))).await
   } else {
-    with_deadline(dl.effective(), fut).await
+    with_pausable_deadline(dl, fut).await
   }
 }
 pub(super) async fn execute_http_pipeline(state: &Arc<ServerState>, req: Request, hbytes: usize) -> HttpResponseData {
@@ -211,9 +207,9 @@ async fn apply_response_compression(comp: &CompressionConfig, ae: Option<&str>, 
       FinalizedBody::Bytes(b) => cordis_http::bytes_to_native(b),
       FinalizedBody::Stream { stream, content_length } => {
         let len = content_length.or_else(|| single_content_length(&data.headers));
-        match try_comp_s(comp, ae, data, len, stream.into_stream()) {
+        match try_comp_s(comp, ae, data, len, stream) {
           Ok(cs) => *native = Some(NativeBody::Stream(cs)),
-          Err(s) => data.body = FinalizedBody::Stream { stream: crate::OwnedByteStream::new(s), content_length: len },
+          Err(s) => data.body = FinalizedBody::Stream { stream: s, content_length: len },
         }
         return;
       }
@@ -273,7 +269,8 @@ async fn with_route_timeout<T>(override_ms: Option<u64>, dl: &RequestDeadline, f
   let Some(ms) = override_ms else {
     return match (&dl.state, dl.base) {
       (None, Some(base)) => with_deadline(Some(base), fut).await,
-      (None, None) => with_timeout(dl.timeout_ms, fut).await,
+      (None, None) if dl.timeout_ms > 0 => with_lazy_sleep(fut, || tokio::time::sleep(Duration::from_millis(dl.timeout_ms))).await,
+      (None, None) => fut.await,
       (Some(st), _) if st.depth.load(Ordering::Acquire) > 0 => fut.await,
       _ => with_pausable_deadline(dl, fut).await,
     };
@@ -294,7 +291,7 @@ async fn with_route_timeout<T>(override_ms: Option<u64>, dl: &RequestDeadline, f
     first.then(|| st.notify.notify_waiters());
     (st, first.then(Instant::now))
   }));
-  with_timeout(ms, fut).await
+  if ms == 0 { fut.await } else { with_lazy_sleep(fut, || tokio::time::sleep(Duration::from_millis(ms))).await }
 }
 async fn with_pausable_deadline<T>(dl: &RequestDeadline, fut: impl Future<Output = Res<T>>) -> Res<T> {
   let Some(st) = dl.state.as_deref() else { return with_deadline(dl.effective(), fut).await };
@@ -357,20 +354,8 @@ async fn invoke_route_cascade(state: &Arc<ServerState>, entry: &Arc<RouteEntry>,
   Ok(None)
 }
 #[inline]
-async fn invoke_route_entry_mut(state: &Arc<ServerState>, entry: &Arc<RouteEntry>, req: Request, res: &Response, next: RouteNext, dl: &mut RequestDeadline) -> Res<Option<HttpResponseData>> {
-  if !state.ctx.has_hooks_of::<ServerRouteRequestEvent>() {
-    with_route_timeout_mut(entry.0.options.timeout_ms, dl, (entry.1)(req, res.clone(), next)).await
-  } else {
-    with_route_timeout_mut(entry.0.options.timeout_ms, dl, invoke_route_cascade(state, entry, req, res, next)).await
-  }
-}
-#[inline]
-async fn invoke_route_entry(state: &Arc<ServerState>, entry: &Arc<RouteEntry>, req: Request, res: &Response, next: RouteNext, dl: &RequestDeadline) -> Res<Option<HttpResponseData>> {
-  if !state.ctx.has_hooks_of::<ServerRouteRequestEvent>() {
-    with_route_timeout(entry.0.options.timeout_ms, dl, (entry.1)(req, res.clone(), next)).await
-  } else {
-    with_route_timeout(entry.0.options.timeout_ms, dl, invoke_route_cascade(state, entry, req, res, next)).await
-  }
+async fn call_route_entry(state: &Arc<ServerState>, entry: &Arc<RouteEntry>, req: Request, res: &Response, next: RouteNext) -> Res<Option<HttpResponseData>> {
+  if !state.ctx.has_hooks_of::<ServerRouteRequestEvent>() { (entry.1)(req, res.clone(), next).await } else { invoke_route_cascade(state, entry, req, res, next).await }
 }
 fn resolve_other_methods(state: &ServerState, req: &Request, res: &Response, is_options: bool, has_route_check: bool, other_methods: Vec<RouteCandidate<'_>>) -> Res<bool> {
   let mut allowed = BTreeSet::new();
@@ -396,14 +381,26 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchS
   let (has_route_check, mut all_bailed) = (state.ctx.has_hooks_of::<ServerRouteCheckEvent>(), false);
   let out = match snap.routes.lookup(req.method(), req.path(), has_route_check) {
     RouteLookup::Single(entry, params) => {
+      let has_params = params.is_some();
       let req_for_route = if entry.2.is_some() { req.with_step(params.map(Arc::new), None, entry.2.clone()) } else { params.map_or_else(|| req.clone(), |p| req.with_params(p)) };
       if has_route_check && route_bailed(state, req_for_route.clone(), &entry.0) {
         all_bailed = true;
         None
       } else {
+        struct ErrParamsGuard<'a>(&'a Request, Option<Request>);
+        impl Drop for ErrParamsGuard<'_> {
+          fn drop(&mut self) {
+            if let Some(ref src) = self.1 {
+              self.0.persist_step_params(src);
+            }
+          }
+        }
+        let mut pg = ErrParamsGuard(req, has_params.then(|| req_for_route.clone()));
         let _g = apply_route_request_overrides(req, state, &entry.0.options);
         req.set_matched_route(&entry.0);
-        invoke_route_entry_mut(state, entry, req_for_route, res, noop_next(), dl).await?
+        let out = with_route_timeout_mut(entry.0.options.timeout_ms, dl, call_route_entry(state, entry, req_for_route, res, noop_next())).await?;
+        pg.1 = None;
+        out
       }
     }
     RouteLookup::Matched(matched) => {
@@ -462,7 +459,7 @@ async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnap
           })
         },
       );
-      if dl.state.is_none() { with_dl(dl, chain).await? } else { with_pausable_deadline(dl, chain).await? }
+      with_dl(dl, chain).await?
     };
     if let Some(data) = out {
       res.apply_data(data);
@@ -491,7 +488,7 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
       Arc::new(move || run_chain(Arc::clone(&n), idx + 1))
     };
     ctx.5.store(true, Ordering::Release);
-    let result = invoke_route_entry(state, entry, ctx.1.with_step(params.clone(), Some(Arc::clone(&entry.0)), entry.2.clone()), res, next, dl).await;
+    let result = with_route_timeout(entry.0.options.timeout_ms, dl, call_route_entry(state, entry, ctx.1.with_step(params.clone(), Some(Arc::clone(&entry.0)), entry.2.clone()), res, next)).await;
     (result.is_err() || matches!(result, Ok(Some(_))) || res.is_finalized()).then(|| ctx.1.set_matched_route(&entry.0));
     result
   })

@@ -702,7 +702,7 @@ async fn native_bytes_and_native_stream_over_loopback_and_inject() {
     assert!(r.status == status && matches!(r.body, FinalizedBody::Empty));
   }
   let FinalizedBody::Stream { stream, .. } = inject_raw(&server, "GET", "/native-stream", &[]).await.body else { panic!("expected stream") };
-  assert_eq!(collect_stream(stream.into_inner().unwrap()).await, b"native-chunk-1-native-chunk-2");
+  assert_eq!(collect_stream(stream).await, b"native-chunk-1-native-chunk-2");
   dispose(&ctx).await;
 }
 
@@ -1003,7 +1003,7 @@ async fn stream_compression_respects_threshold_for_sized_streams_and_static_file
               status: 200,
               status_text: None,
               headers: hdrs(&[("content-type", "text/plain; charset=utf-8")]),
-              body: FinalizedBody::Stream { stream: cordis_server::OwnedByteStream::new(s), content_length: Some(len) },
+              body: FinalizedBody::Stream { stream: s, content_length: Some(len) },
               force_close: false,
               trailers: None,
             }))
@@ -1191,9 +1191,9 @@ async fn set_html_stream_with_options_propagates_strict_and_fallback_errors() {
   let strict = inject_raw(&server, "GET", "/strict-err", &[]).await;
   assert_eq!(strict.status, 200);
   let FinalizedBody::Stream { stream, .. } = strict.body else { panic!("expected stream") };
-  assert_stream_err(stream.into_inner().unwrap(), "boom").await;
+  assert_stream_err(stream, "boom").await;
   let FinalizedBody::Stream { stream, .. } = inject_raw(&server, "GET", "/fallback-err", &[]).await.body else { panic!("expected stream") };
-  assert!(String::from_utf8(collect_stream(stream.into_inner().unwrap()).await).unwrap().contains("temporarily unavailable"));
+  assert!(String::from_utf8(collect_stream(stream).await).unwrap().contains("temporarily unavailable"));
   dispose(&ctx).await;
 }
 
@@ -2164,7 +2164,7 @@ async fn static_files_inlines_small_bodies_streams_large_bodies_and_handles_head
   let sr = inject_raw(&app.server, "GET", "/small.txt", &[]).await;
   assert!(sr.status == 200 && matches!(sr.body, FinalizedBody::Bytes(ref b) if b.as_ref() == small.as_slice()));
   let FinalizedBody::Stream { stream, content_length } = inject_raw(&app.server, "GET", "/large.bin", &[]).await.body else { panic!("expected stream") };
-  assert_eq!((content_length, collect_stream(stream.into_inner().unwrap()).await), (Some(large.len() as u64), large.clone()));
+  assert_eq!((content_length, collect_stream(stream).await), (Some(large.len() as u64), large.clone()));
   let rr = inject_raw(&app.server, "GET", "/large.bin", &[("range", "bytes=0-15")]).await;
   assert!(rr.status == 206 && rr.headers.get("content-range") == Some("bytes 0-15/307200") && matches!(rr.body, FinalizedBody::Bytes(ref b) if b.as_ref() == &large[..16]));
   let hr = inject_raw(&app.server, "HEAD", "/large.bin", &[]).await;
@@ -2461,7 +2461,7 @@ async fn static_files_single_hop_resolve_and_open_batch_semantics() {
   provider.reset_open_counts();
   let lr = inject_raw(&server, "GET", "/large.bin", &[]).await;
   let FinalizedBody::Stream { stream, content_length } = lr.body else { panic!("expected stream") };
-  assert_eq!((lr.status, content_length, collect_stream(stream.into_inner().unwrap()).await, provider.open_counts()), (200, Some(l300k.len() as u64), l300k.clone(), (1, 0, 0)));
+  assert_eq!((lr.status, content_length, collect_stream(stream).await, provider.open_counts()), (200, Some(l300k.len() as u64), l300k.clone(), (1, 0, 0)));
 
   provider.reset_open_counts();
   let h = send(&server, TestRequest::head("/large.bin")).await;
@@ -2487,7 +2487,7 @@ async fn static_files_single_hop_resolve_and_open_batch_semantics() {
   let rl = inject_raw(&server, "GET", "/large.bin", &[("range", "bytes=1000-299999")]).await;
   assert_eq!((rl.status, rl.headers.get("content-range")), (206, Some("bytes 1000-299999/307200")));
   let FinalizedBody::Stream { stream, content_length } = rl.body else { panic!("expected stream") };
-  assert_eq!((content_length, collect_stream(stream.into_inner().unwrap()).await), (Some(299_000), l300k[1000..=299_999].to_vec()));
+  assert_eq!((content_length, collect_stream(stream).await), (Some(299_000), l300k[1000..=299_999].to_vec()));
   provider.reset_open_counts();
   let r416 = send_get_hdr(&server, "/1k.txt", "range", "bytes=2000-2010").await;
   assert_eq!((r416.status, r416.header("content-range").as_deref(), provider.open_counts()), (416, Some("bytes */1024"), (1, 0, 0)));

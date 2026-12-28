@@ -688,7 +688,7 @@ async fn request_target_validation_and_live_payload_fast_path() {
   // Bounded response buffering: content_length pre-check, runaway chunk streams, and custom limits.
   let mk_stream = |chunks: Vec<&'static [u8]>, content_length: Option<u64>| {
     let s = futures_util::stream::iter(chunks.into_iter().map(|c| Ok(bytes::Bytes::from_static(c))));
-    cordis_server::FinalizedBody::Stream { stream: cordis_server::OwnedByteStream::new(Box::pin(s)), content_length }
+    cordis_server::FinalizedBody::Stream { stream: Box::pin(s), content_length }
   };
   let assert_413 = |err: ServerError| {
     assert!(matches!(err, ServerError::Http(ref h) if h.status == 413 && h.code.as_deref() == Some("PAYLOAD_TOO_LARGE")), "unexpected err: {err:?}");
@@ -2107,6 +2107,78 @@ async fn cors_preserves_preset_native_response_body() {
   let pre = send(&server, TestRequest::options("/preset-text").header("origin", "https://app.example").header("access-control-request-method", "GET")).await;
   assert_eq!((pre.status, pre.body.as_slice()), (204, &b""[..]));
   assert_eq!(pre.header("access-control-allow-origin").as_deref(), Some("https://app.example"));
+  dispose(&ctx).await;
+}
+
+#[cfg(feature = "cors")]
+#[tokio::test]
+async fn cors_register_with_origin_predicate_subdomain_tenant_preflight_and_malformed_rejection() {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let (ctx, srv) = in_mem(no_comp_cfg());
+  let calls = Arc::new(AtomicUsize::new(0));
+  let calls_cb = Arc::clone(&calls);
+
+  // Default cfg.origin is OriginPolicy::Any, yet credentials: true is allowed with a predicate.
+  cors::register_with_origin(&ctx, CorsConfig { credentials: true, exposed_headers: vec!["x-trace".into()], max_age: Some(600), ..CorsConfig::default() }, move |origin, req| {
+    calls_cb.fetch_add(1, Ordering::SeqCst);
+    if let Some(tenant) = req.header_first("x-tenant") {
+      let expected = format!("https://{tenant}.trusted.example");
+      return origin == expected;
+    }
+    origin.ends_with(".trusted.example") && origin.starts_with("https://")
+  })
+  .unwrap();
+  ok_route(&srv, &ctx, "/data");
+
+  // 1. Subdomain suffix match succeeds with credentials and Vary: Origin
+  let (st, h, _) = inject_req(&srv, "GET", "/data", &[("origin", "https://app.trusted.example")], b"").await;
+  assert_eq!(
+    (st, h.get("access-control-allow-origin"), h.get("access-control-allow-credentials"), h.get("access-control-expose-headers")),
+    (200, Some("https://app.trusted.example"), Some("true"), Some("x-trace"))
+  );
+  assert!(h.get_all("vary").iter().any(|v| v.eq_ignore_ascii_case("origin")));
+
+  // 2. Non-matching valid origin is rejected, still emits Vary: Origin
+  let (st, h, _) = inject_req(&srv, "GET", "/data", &[("origin", "https://evil.example")], b"").await;
+  assert_eq!((st, h.get("access-control-allow-origin"), h.get("access-control-allow-credentials")), (200, None, None));
+  assert!(h.get_all("vary").iter().any(|v| v.eq_ignore_ascii_case("origin")));
+
+  // 3. Request-aware multi-tenant check
+  let (st, h, _) = inject_req(&srv, "GET", "/data", &[("origin", "https://acme.trusted.example"), ("x-tenant", "acme")], b"").await;
+  assert_eq!((st, h.get("access-control-allow-origin"), h.get("access-control-allow-credentials")), (200, Some("https://acme.trusted.example"), Some("true")));
+  let (st, h, _) = inject_req(&srv, "GET", "/data", &[("origin", "https://other.trusted.example"), ("x-tenant", "acme")], b"").await;
+  assert_eq!((st, h.get("access-control-allow-origin"), h.get("access-control-allow-credentials")), (200, None, None));
+  assert!(h.get_all("vary").iter().any(|v| v.eq_ignore_ascii_case("origin")));
+
+  // 4. Credentialed preflight OPTIONS response
+  let (st, h, body) = inject_req(
+    &srv,
+    "OPTIONS",
+    "/data",
+    &[("origin", "https://acme.trusted.example"), ("x-tenant", "acme"), ("access-control-request-method", "POST"), ("access-control-request-headers", "x-tenant, content-type")],
+    b"",
+  )
+  .await;
+  assert_eq!((st, body.as_slice()), (204, &b""[..]));
+  assert_eq!(
+    (h.get("access-control-allow-origin"), h.get("access-control-allow-credentials"), h.get("access-control-max-age"), h.get("access-control-allow-headers")),
+    (Some("https://acme.trusted.example"), Some("true"), Some("600"), Some("x-tenant, content-type"))
+  );
+  assert!(h.get_all("vary").iter().any(|v| v.eq_ignore_ascii_case("origin")));
+
+  // 5. Malformed and `null` origins MUST be rejected BEFORE predicate execution
+  calls.store(0, Ordering::SeqCst);
+  for bad in [
+    "null", "NULL", "https://evil.com?.trusted.example", "https://evil.com#.trusted.example", "https://user@app.trusted.example", "https://app.trusted.example/path", "javascript:alert(1)",
+    "https://a.trusted.example, https://b.trusted.example",
+  ] {
+    let (st, h, _) = inject_req(&srv, "GET", "/data", &[("origin", bad)], b"").await;
+    assert_eq!((st, h.get("access-control-allow-origin"), h.get("access-control-allow-credentials")), (200, None, None), "bad origin={bad:?}");
+    assert!(h.get_all("vary").iter().any(|v| v.eq_ignore_ascii_case("origin")), "missing Vary: Origin for {bad:?}");
+  }
+  assert_eq!(calls.load(Ordering::SeqCst), 0, "malformed or null origins must never invoke predicate");
+
   dispose(&ctx).await;
 }
 

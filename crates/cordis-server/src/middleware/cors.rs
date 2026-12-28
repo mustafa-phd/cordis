@@ -38,12 +38,22 @@ impl Default for CorsConfig {
 mod native {
   use super::{CorsConfig, OriginPolicy};
   use ntex::http::header::*;
+  type OriginPredicate = Box<dyn Fn(&str, &crate::Request) -> bool + Send + Sync>;
   enum CompiledOrigin {
     Any,
     Reflect,
     Exact(Box<str>, Option<HeaderValue>),
     SmallList(Box<[(Box<str>, HeaderValue)]>),
     MapList(std::collections::HashMap<Box<str>, HeaderValue, cordis_core::FastBuildHasher>),
+    Predicate(OriginPredicate),
+  }
+  fn validate_origin_hv(origin: &str) -> Option<HeaderValue> {
+    let ok = !origin.is_empty()
+      && !origin.bytes().any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b',' | b'\\' | b'@' | b'?' | b'#'))
+      && origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://")).is_some_and(|a| !a.is_empty() && !a.contains('/'))
+      && url::Url::parse(origin)
+        .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host() && u.username().is_empty() && u.password().is_none() && u.path() == "/" && u.query().is_none() && u.fragment().is_none());
+    ok.then(|| HeaderValue::from_bytes(origin.as_bytes()).ok()).flatten()
   }
   struct CompiledCors {
     origin: CompiledOrigin,
@@ -58,16 +68,19 @@ mod native {
     options_success_status: u16,
   }
   impl CompiledCors {
-    fn new(cfg: CorsConfig) -> Self {
+    fn new(cfg: CorsConfig, predicate: Option<OriginPredicate>) -> Self {
       let to_hv = crate::http::sanitized_header_value;
-      let varies = !matches!(cfg.origin, OriginPolicy::Any);
+      let varies = predicate.is_some() || !matches!(cfg.origin, OriginPolicy::Any);
       let pairs = |l: Vec<String>| l.into_iter().filter_map(|o| to_hv(&o).map(|hv| (o.into_boxed_str(), hv)));
-      let origin = match cfg.origin {
-        OriginPolicy::Any => CompiledOrigin::Any,
-        OriginPolicy::Reflect => CompiledOrigin::Reflect,
-        OriginPolicy::Exact(e) => CompiledOrigin::Exact(e.clone().into_boxed_str(), to_hv(&e)),
-        OriginPolicy::List(l) if l.len() <= 8 => CompiledOrigin::SmallList(pairs(l).collect()),
-        OriginPolicy::List(l) => CompiledOrigin::MapList(pairs(l).collect()),
+      let origin = match predicate {
+        Some(pred) => CompiledOrigin::Predicate(pred),
+        None => match cfg.origin {
+          OriginPolicy::Any => CompiledOrigin::Any,
+          OriginPolicy::Reflect => CompiledOrigin::Reflect,
+          OriginPolicy::Exact(e) => CompiledOrigin::Exact(e.clone().into_boxed_str(), to_hv(&e)),
+          OriginPolicy::List(l) if l.len() <= 8 => CompiledOrigin::SmallList(pairs(l).collect()),
+          OriginPolicy::List(l) => CompiledOrigin::MapList(pairs(l).collect()),
+        },
       };
       Self {
         origin,
@@ -82,31 +95,25 @@ mod native {
         options_success_status: cfg.options_success_status,
       }
     }
-    fn match_origin_hv(&self, origin: &str) -> Option<HeaderValue> {
+    fn match_origin_hv(&self, origin: &str, req: &crate::Request) -> Option<HeaderValue> {
       match &self.origin {
         CompiledOrigin::Any => Some(HeaderValue::from_static("*")),
         CompiledOrigin::Exact(e, hv) => (e.as_ref() == origin).then(|| hv.clone()).flatten(),
         CompiledOrigin::SmallList(l) => l.iter().find_map(|(k, hv)| (k.as_ref() == origin).then(|| hv.clone())),
         CompiledOrigin::MapList(m) => m.get(origin).cloned(),
-        CompiledOrigin::Reflect => {
-          let ok = !origin.is_empty()
-            && !origin.bytes().any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b',' | b'\\' | b'@' | b'?' | b'#'))
-            && origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://")).is_some_and(|a| !a.is_empty() && !a.contains('/'))
-            && url::Url::parse(origin).is_ok_and(|u| {
-              matches!(u.scheme(), "http" | "https") && u.has_host() && u.username().is_empty() && u.password().is_none() && u.path() == "/" && u.query().is_none() && u.fragment().is_none()
-            });
-          ok.then(|| HeaderValue::from_bytes(origin.as_bytes()).ok()).flatten()
+        CompiledOrigin::Reflect => validate_origin_hv(origin),
+        CompiledOrigin::Predicate(pred) => {
+          let hv = validate_origin_hv(origin)?;
+          pred(origin, req).then_some(hv)
         }
       }
     }
   }
-  pub fn register(ctx: &cordis_core::Context, cfg: CorsConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
+  fn register_compiled(ctx: &cordis_core::Context, cfg: CompiledCors) -> Result<cordis_core::Disposable, crate::ServerError> {
     const HV_VARY_ORIGIN: HeaderValue = HeaderValue::from_static("Origin");
-    ensure!(!(cfg.credentials && matches!(cfg.origin, OriginPolicy::Any)), crate::ServerError::internal("CORS credentials cannot be combined with wildcard origin '*'"));
-    let cfg = CompiledCors::new(cfg);
     on_request!(ctx, move |p, next| {
       let origin = p.req.headers().get_ntex_joined(&ORIGIN);
-      let matched = origin.as_deref().and_then(|o| cfg.match_origin_hv(o));
+      let matched = origin.as_deref().and_then(|o| cfg.match_origin_hv(o, &p.req));
       let is_preflight = p.req.method().as_bytes() == b"OPTIONS" && matched.is_some() && p.req.headers().get_ntex_first(&ACCESS_CONTROL_REQUEST_METHOD).is_some();
       let req_hdrs = (is_preflight && !cfg.has_allowed_headers).then(|| p.req.headers().get_ntex_joined(&ACCESS_CONTROL_REQUEST_HEADERS)).flatten();
       if req_hdrs.as_deref().is_some_and(|h| !cordis_http::is_valid_http_field_value(h) || !h.is_ascii() || h.contains('\t')) {
@@ -138,6 +145,15 @@ mod native {
     })
     .map_err(Into::into)
   }
+  pub fn register(ctx: &cordis_core::Context, cfg: CorsConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
+    ensure!(!(cfg.credentials && matches!(cfg.origin, OriginPolicy::Any)), crate::ServerError::internal("CORS credentials cannot be combined with wildcard origin '*'"));
+    register_compiled(ctx, CompiledCors::new(cfg, None))
+  }
+  pub fn register_with_origin<F: Fn(&str, &crate::Request) -> bool + Send + Sync + 'static>(
+    ctx: &cordis_core::Context, cfg: CorsConfig, predicate: F,
+  ) -> Result<cordis_core::Disposable, crate::ServerError> {
+    register_compiled(ctx, CompiledCors::new(cfg, Some(Box::new(predicate))))
+  }
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::register;
+pub use native::{register, register_with_origin};
