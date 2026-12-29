@@ -1,0 +1,186 @@
+use bytes::Bytes;
+use cordis_http::{HttpError, HttpErrorCode, HttpResponse, SseConfig, SseEvent};
+use futures_util::{StreamExt, stream};
+use std::time::Duration;
+
+fn sse_response_from_chunks<I>(chunks: I) -> HttpResponse
+where
+  I: IntoIterator<Item = Result<Bytes, HttpError>>,
+  I::IntoIter: Send + 'static,
+{
+  HttpResponse::streaming(200, "OK", stream::iter(chunks))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn sse_basic_framing_multiline_event_id_retry_comments_and_bom() {
+  let payload = concat!(
+    "\u{FEFF}", ": leading comment\n", "data: first line\n", "data: second line\n", "\n", "event: custom\n", "id: 42\n", "retry: 2500\n", "data:  two leading spaces\n", "data:\ttab preserved\n",
+    "data: a:b:c\n", "\n", // Persists id=42; null byte in id must be ignored; invalid retries must be ignored.
+    "id: bad\0id\n", "retry:\n", "retry: -5\n", "retry: 100ms\n", "retry: 100 \n", "unknown-field: ignored\n", "data:\n", "\n",
+    // Empty `id:` clears last_event_id; `data` without colon dispatches empty string; empty `event:` defaults to "message".
+    "id:\n", "event:\n", "data\n", "\n", // Block with no `data:` updates retry & id but does NOT dispatch an event, and resets event type.
+    "event: dropped-type\n", "id: 99\n", "retry: 5000\n", "\n", // Next event should have default "message" event type and id="99".
+    "data: after-control\n", "\n", // Incomplete trailing event without blank line must be discarded at EOF.
+    "data: incomplete-at-eof\n",
+  );
+
+  let resp = HttpResponse::new(200, "OK", payload);
+  let mut sse = resp.sse();
+
+  let ev1 = sse.next_event().await.unwrap().unwrap();
+  assert_eq!(ev1, SseEvent { event: "message".into(), data: "first line\nsecond line".into(), id: None, retry: None });
+  assert_eq!(sse.last_event_id(), None);
+  assert_eq!(sse.retry_ms(), None);
+
+  let ev2 = sse.next_event().await.unwrap().unwrap();
+  assert_eq!(ev2, SseEvent { event: "custom".into(), data: " two leading spaces\n\ttab preserved\na:b:c".into(), id: Some("42".into()), retry: Some(2500) });
+  assert_eq!(ev2.event_type(), "custom");
+  assert_eq!(ev2.retry_duration(), Some(Duration::from_millis(2500)));
+  assert_eq!(sse.last_event_id(), Some("42"));
+  assert_eq!(sse.retry_ms(), Some(2500));
+  assert_eq!(sse.retry(), Some(Duration::from_millis(2500)));
+
+  let ev3 = sse.next_event().await.unwrap().unwrap();
+  assert_eq!(ev3, SseEvent { event: "message".into(), data: String::new(), id: Some("42".into()), retry: None });
+  assert_eq!(sse.last_event_id(), Some("42"));
+  assert_eq!(sse.retry_ms(), Some(2500));
+
+  let ev4 = sse.next_event().await.unwrap().unwrap();
+  assert_eq!(ev4, SseEvent { event: "message".into(), data: String::new(), id: None, retry: None });
+  assert_eq!(sse.last_event_id(), None);
+
+  let ev5 = sse.next_event().await.unwrap().unwrap();
+  assert_eq!(ev5, SseEvent { event: "message".into(), data: "after-control".into(), id: Some("99".into()), retry: None });
+  assert_eq!(sse.last_event_id(), Some("99"));
+  assert_eq!(sse.retry_ms(), Some(5000));
+
+  assert!(sse.next_event().await.is_none(), "incomplete trailing event must not dispatch at EOF");
+  assert!(sse.next_event().await.is_none(), "stream must remain terminated");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn sse_chunked_1byte_splits_utf8_bom_and_crlf_boundaries() {
+  let raw = concat!("\u{FEFF}", "event: greet\r\nid: u-1\r\ndata: héllo 🌍 世界\r\n\r\n", "data: bare-cr-1\rdata: bare-cr-2\r\r", "data: lf-only\n\n",);
+  let mut chunks: Vec<Result<Bytes, HttpError>> = Vec::new();
+  for &b in raw.as_bytes() {
+    chunks.push(Ok(Bytes::new()));
+    chunks.push(Ok(Bytes::copy_from_slice(&[b])));
+  }
+
+  let resp = sse_response_from_chunks(chunks);
+  let events: Vec<SseEvent> = resp.sse().map(|r| r.unwrap()).collect().await;
+  assert_eq!(
+    events,
+    vec![
+      SseEvent { event: "greet".into(), data: "héllo 🌍 世界".into(), id: Some("u-1".into()), retry: None },
+      SseEvent { event: "message".into(), data: "bare-cr-1\nbare-cr-2".into(), id: Some("u-1".into()), retry: None },
+      SseEvent { event: "message".into(), data: "lf-only".into(), id: Some("u-1".into()), retry: None },
+    ]
+  );
+
+  // Only a single leading BOM is stripped; a partial BOM followed by non-BOM bytes is handled cleanly.
+  let partial_bom_chunks = vec![Ok(Bytes::from_static(&[0xEF, 0xBB])), Ok(Bytes::from_static(b"\ndata: ok\n\n"))];
+  let mut partial_sse = sse_response_from_chunks(partial_bom_chunks).sse();
+  let ev = partial_sse.next_event().await.unwrap().unwrap();
+  assert_eq!(ev.data, "ok");
+  assert!(partial_sse.next_event().await.is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn sse_enforces_line_and_event_buffer_limits_and_propagates_errors() {
+  // 1. Line buffer limit exceeded across split chunks.
+  let line_chunks = vec![Ok(Bytes::from_static(b"data: 123456")), Ok(Bytes::from_static(b"78901234567890\n\n"))];
+  let mut line_sse = sse_response_from_chunks(line_chunks).sse_with_config(SseConfig::new().with_max_line_bytes(16));
+  let err = line_sse.next_event().await.unwrap().unwrap_err();
+  assert_eq!(err.code(), Some(HttpErrorCode::ResponseBodyTooLarge));
+  assert!(err.message().contains("max_line_bytes"));
+  assert!(line_sse.next_event().await.is_none(), "stream must terminate after line limit error");
+
+  // 2. Event data buffer limit exceeded across multiple `data:` lines.
+  let ev_resp = HttpResponse::new(200, "OK", "data: 12345\ndata: 67890\n\n");
+  let mut ev_sse = ev_resp.sse_with_config(SseConfig::new().with_max_event_bytes(10));
+  let err = ev_sse.next_event().await.unwrap().unwrap_err();
+  assert_eq!(err.code(), Some(HttpErrorCode::ResponseBodyTooLarge));
+  assert!(err.message().contains("max_event_bytes"));
+  assert!(ev_sse.next_event().await.is_none(), "stream must terminate after event limit error");
+
+  // 3. Underlying stream error propagates cleanly after earlier events and terminates the stream.
+  let err_chunks =
+    vec![Ok(Bytes::from_static(b"data: before-error\n\n")), Err(HttpError::network("GET", "http://example.test/events", "connection reset", None)), Ok(Bytes::from_static(b"data: never-seen\n\n"))];
+  let mut err_sse = sse_response_from_chunks(err_chunks).sse();
+  assert_eq!(err_sse.next_event().await.unwrap().unwrap().data, "before-error");
+  let net_err = err_sse.next_event().await.unwrap().unwrap_err();
+  assert_eq!(net_err.code(), Some(HttpErrorCode::NetworkError));
+  assert!(err_sse.next_event().await.is_none());
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+#[tokio::test]
+async fn sse_event_json_decoding() {
+  #[derive(Debug, PartialEq, serde::Deserialize)]
+  struct Payload {
+    seq: u32,
+    msg: String,
+  }
+  let resp = HttpResponse::new(200, "OK", "event: tick\ndata: {\"seq\":7,\"msg\":\"hi\"}\n\ndata: not-json\n\n");
+  let mut sse = resp.sse();
+  let ev1 = sse.next_event().await.unwrap().unwrap();
+  assert_eq!(ev1.json::<Payload>().unwrap(), Payload { seq: 7, msg: "hi".into() });
+  let ev2 = sse.next_event().await.unwrap().unwrap();
+  assert_eq!(ev2.json::<Payload>().unwrap_err().code(), Some(HttpErrorCode::DecodeError));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn sse_real_http_streaming_over_tcp() {
+  use cordis_http::HttpConfig;
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpListener;
+  use tokio::sync::Notify;
+
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  let send_second = std::sync::Arc::new(Notify::new());
+  let send_second_srv = std::sync::Arc::clone(&send_second);
+
+  let srv = tokio::spawn(async move {
+    let (mut sock, _) = listener.accept().await.unwrap();
+    let mut req_buf = [0u8; 1024];
+    let _ = sock.read(&mut req_buf).await.unwrap();
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+    sock.write_all(head.as_bytes()).await.unwrap();
+
+    let chunk1 = b"event: open\nid: 1\ndata: first\n\n";
+    sock.write_all(format!("{:x}\r\n", chunk1.len()).as_bytes()).await.unwrap();
+    sock.write_all(chunk1).await.unwrap();
+    sock.write_all(b"\r\n").await.unwrap();
+    sock.flush().await.unwrap();
+
+    // Wait until client has already received event 1 before sending event 2 (proves true streaming).
+    send_second_srv.notified().await;
+    let chunk2 = b"data: second\n\n";
+    sock.write_all(format!("{:x}\r\n", chunk2.len()).as_bytes()).await.unwrap();
+    sock.write_all(chunk2).await.unwrap();
+    sock.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+    sock.flush().await.unwrap();
+  });
+
+  let (ctx, http) = crate::common::single_worker_http(HttpConfig::new().block_private_ips(false));
+  let resp = http.get(format!("http://{addr}/events")).send().await.unwrap();
+  assert_eq!(resp.status, 200);
+  let mut sse = resp.sse();
+
+  let ev1 = sse.next_event().await.unwrap().unwrap();
+  assert_eq!(ev1, SseEvent { event: "open".into(), data: "first".into(), id: Some("1".into()), retry: None });
+  send_second.notify_one();
+
+  let ev2 = sse.next_event().await.unwrap().unwrap();
+  assert_eq!(ev2, SseEvent { event: "message".into(), data: "second".into(), id: Some("1".into()), retry: None });
+  assert!(sse.next_event().await.is_none());
+
+  srv.await.unwrap();
+  ctx.fiber().dispose().await.unwrap();
+}

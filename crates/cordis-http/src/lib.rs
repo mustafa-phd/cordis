@@ -126,6 +126,7 @@ mod proxy;
 mod retry;
 pub mod security;
 mod settings;
+mod sse;
 mod transport;
 mod url;
 pub use self as config;
@@ -153,6 +154,7 @@ pub use settings::{
   DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DECOMPRESSION_RATIO, DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, HttpConfig, HttpVersionPolicy, RedirectAction, RedirectHook, RedirectHop,
   RedirectMode, RequestConfig, validate_http_config,
 };
+pub use sse::{DEFAULT_SSE_MAX_EVENT_BYTES, DEFAULT_SSE_MAX_LINE_BYTES, SseConfig, SseEvent, SseStream};
 pub use transport::{FetchFuture, FetchInit, HttpTransport, WasmStubTransport, default_transport};
 #[cfg(not(target_arch = "wasm32"))]
 pub use transport::{HAPPY_EYEBALLS_DELAY, NtexHttpTransport, NtexTransportConfig, happy_eyeballs_race, interleave_addrs};

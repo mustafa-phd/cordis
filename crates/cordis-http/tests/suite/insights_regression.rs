@@ -1017,3 +1017,93 @@ async fn tls_der_parse_error_proxy_zeroize_bounds_and_connect_auth_handshake() {
     ctx.fiber().dispose().await.unwrap();
   }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn request_body_take_stream_adapts_native_stream_and_multipart() {
+  use bytes::Bytes;
+  use cordis_http::{FetchFuture, FetchInit, Form, Http, HttpConfig, HttpError, HttpResponse, HttpTransport, Part, RequestBody};
+  use futures_util::{StreamExt, stream};
+  use std::sync::{Arc, Mutex};
+
+  // 1. Direct RequestBody::native_stream is consumable via portable take_stream() once.
+  let native_body = RequestBody::native_stream(
+    stream::iter(vec![Ok::<ntex::util::Bytes, HttpError>(ntex::util::Bytes::from_static(b"alpha-")), Ok(ntex::util::Bytes::from_static(b"beta"))]),
+    Some("application/octet-stream".into()),
+  );
+  let mut portable = native_body.take_stream().expect("take_stream must adapt NativeStream");
+  let mut collected = Vec::new();
+  while let Some(chunk) = portable.next().await {
+    collected.extend_from_slice(&chunk.unwrap());
+  }
+  assert_eq!(collected, b"alpha-beta");
+  assert!(native_body.take_stream().is_none(), "second take_stream must return None");
+  assert!(native_body.take_native_stream().is_none(), "take_native_stream after take_stream must return None");
+
+  // 2. Streaming Form::into_body() (which constructs NativeStream on native) is consumable via take_stream().
+  let part_stream = stream::iter(vec![Ok::<Bytes, HttpError>(Bytes::from_static(b"hello ")), Ok(Bytes::from_static(b"multipart"))]);
+  let form_body = Form::with_boundary("wave43a").unwrap().text("meta", "v1").part("file", Part::stream_with_length(part_stream, 15).file_name("note.txt")).into_body();
+  let expected_len = form_body.content_length().expect("known content length");
+  let mut form_stream = form_body.take_stream().expect("take_stream must yield multipart NativeStream");
+  let mut form_bytes = Vec::new();
+  while let Some(chunk) = form_stream.next().await {
+    form_bytes.extend_from_slice(&chunk.unwrap());
+  }
+  assert_eq!(form_bytes.len() as u64, expected_len);
+  let form_text = String::from_utf8(form_bytes).unwrap();
+  assert!(form_text.contains("name=\"meta\"\r\n\r\nv1\r\n"));
+  assert!(form_text.contains("name=\"file\"; filename=\"note.txt\""));
+  assert!(form_text.contains("hello multipart\r\n--wave43a--\r\n"));
+  assert!(form_body.take_stream().is_none());
+
+  // 3. Custom portable HttpTransport calling only init.body.take_stream() receives streaming multipart body.
+  struct PortableCaptureTransport {
+    captured: Arc<Mutex<Vec<u8>>>,
+  }
+  impl HttpTransport for PortableCaptureTransport {
+    fn fetch(&self, _url: Url, init: FetchInit) -> FetchFuture {
+      let captured = Arc::clone(&self.captured);
+      Box::pin(async move {
+        let mut s = init.body.take_stream().expect("portable transport must receive multipart stream via take_stream");
+        let mut out = Vec::new();
+        while let Some(chunk) = s.next().await {
+          out.extend_from_slice(&chunk?);
+        }
+        *captured.lock().unwrap() = out;
+        Ok(HttpResponse::new(200, "OK", "captured"))
+      })
+    }
+  }
+  let captured = Arc::new(Mutex::new(Vec::new()));
+  let transport = Arc::new(PortableCaptureTransport { captured: Arc::clone(&captured) });
+  let ctx = cordis_core::Context::new();
+  let http = Http::register_with_transport(&ctx, HttpConfig::new().block_private_ips(false), transport).unwrap();
+  let form = Form::with_boundary("custom-t").unwrap().part("upload", Part::stream(stream::iter(vec![Ok::<Bytes, HttpError>(Bytes::from_static(b"streamed-payload"))])));
+  let resp = http.post("http://example.test/upload").multipart(form).send().await.unwrap();
+  assert_eq!(resp.status, 200);
+  let wire = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+  assert!(wire.contains("streamed-payload"));
+  assert!(wire.ends_with("--custom-t--\r\n"));
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[test]
+fn resolve_url_without_base_redacts_embedded_credentials() {
+  use cordis_http::{HttpErrorCode, resolve_url};
+
+  let cases = [
+    ("https://alice:s3cr3t@bad host:99999/path", &["alice", "s3cr3t"][..], "bad host:99999/path"),
+    ("http://user:p@ssword@exa[mple.com/secret", &["user", "p@ssword"][..], "exa[mple.com/secret"),
+    ("https://token123@:invalid", &["token123"][..], ":invalid"),
+    ("http://bob:hunter2@[::1", &["bob", "hunter2"][..], "[::1"),
+  ];
+  for (raw, secrets, expected_fragment) in cases {
+    let err = resolve_url(raw, None, &[]).expect_err(&format!("expected invalid URL error for {raw:?}"));
+    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+    let msg = err.message();
+    for secret in secrets {
+      assert!(!msg.contains(secret), "error message leaked credential {secret:?} for {raw:?}: {msg}");
+    }
+    assert!(msg.contains(expected_fragment), "error message lost sanitized URL context {expected_fragment:?}: {msg}");
+  }
+}

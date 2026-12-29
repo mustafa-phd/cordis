@@ -15,5 +15,6 @@ mod core;
 mod insights_regression;
 #[cfg(not(target_arch = "wasm32"))]
 mod security_and_proxy;
+mod sse;
 #[cfg(not(target_arch = "wasm32"))]
 mod transport;
