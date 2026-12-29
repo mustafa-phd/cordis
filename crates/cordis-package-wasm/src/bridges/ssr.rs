@@ -146,9 +146,13 @@ type SlotSnapshotMap = HashMap<Arc<str>, Arc<[SlotProviderSnap]>>;
 type HeadHookDedupKey = (Option<u64>, i32, Arc<str>);
 type SlotProviderDedupKey = (Option<u64>, i32, Arc<str>, StoredSlotSource);
 #[cfg(feature = "bridge-template")]
-type TemplateHelperScopeKey = (Option<Arc<str>>, Arc<str>);
+type TemplateHelperScopeKey = (usize, Option<Arc<str>>, Arc<str>);
 #[cfg(feature = "bridge-template")]
 type TemplateHelperDedupKey = (Option<u64>, TemplateHelperScopeKey, Arc<str>);
+#[cfg(feature = "bridge-template")]
+fn template_service_id(svc: &cordis_core::Scoped<cordis_template::TemplateService>) -> usize {
+  std::ptr::from_ref::<cordis_template::TemplateService>(&**svc).addr()
+}
 struct HeadHookEntry {
   priority: i32,
   event_name: Arc<str>,
@@ -293,7 +297,7 @@ impl SsrInner {
   }
   #[cfg(feature = "bridge-template")]
   fn insert_template_helper(&mut self, state: &SsrState, id: u64, owner: Option<u64>, entry: TemplateHelperEntry) {
-    let scope_key = (entry.namespace.clone(), Arc::clone(&entry.helper_name));
+    let scope_key = (template_service_id(&entry.template_service), entry.namespace.clone(), Arc::clone(&entry.helper_name));
     self.template_helper_dedup.entry((owner, scope_key.clone(), Arc::clone(&entry.event_name))).or_insert(id);
     self.template_helpers_by_name.insert(scope_key, id);
     self.template_helpers.insert(id, owner, entry);
@@ -302,7 +306,7 @@ impl SsrInner {
   #[cfg(feature = "bridge-template")]
   fn remove_template_helper(&mut self, state: &SsrState, id: u64) -> Option<super::OwnedBridgeEntry<TemplateHelperEntry>> {
     let entry = self.template_helpers.remove(id)?;
-    let scope_key = (entry.value.namespace.clone(), Arc::clone(&entry.value.helper_name));
+    let scope_key = (template_service_id(&entry.value.template_service), entry.value.namespace.clone(), Arc::clone(&entry.value.helper_name));
     let key = (entry.owner, scope_key.clone(), Arc::clone(&entry.value.event_name));
     if self.template_helper_dedup.get(&key) == Some(&id) {
       self.template_helper_dedup.remove(&key);
@@ -564,7 +568,7 @@ fn register_template_helper_entry(bridge: &SsrBridge, caller: &crate::WasmRpcCal
   let (svc, namespace) = require_template_helper_access(caller)?;
   let handle_slot = caller.plugin_handle().cloned().ok_or_else(|| "template helper requires a WASM plugin handle".to_owned())?;
   let (helper_name, event_name) = (Arc::<str>::from(req.helper_name), Arc::<str>::from(req.event_name));
-  let scope_key = (namespace.clone(), Arc::clone(&helper_name));
+  let scope_key = (template_service_id(&svc), namespace.clone(), Arc::clone(&helper_name));
   register_ssr_entry(
     bridge,
     caller,
@@ -594,27 +598,30 @@ fn register_template_helper_entry(bridge: &SsrBridge, caller: &crate::WasmRpcCal
         let _guard = HelperReentryGuard::enter()?;
         let handle = handle_slot.get().ok_or_else(|| "template helper plugin is no longer loaded".to_owned())?;
         let ev = Arc::clone(&ev_call);
-        let (in_blocking_render, tl_stack) = BLOCKING_RENDER_CTX.with(|cell| match cell.borrow().as_ref() {
-          Some(stack) => (true, stack.clone()),
-          None => (false, None),
-        });
+        let tl_stack = BLOCKING_RENDER_CTX.with(|cell| cell.borrow().as_ref().and_then(Clone::clone));
         let inherited_stack = crate::runtime::current_active_plugin_stack().or(tl_stack);
-        let run_async = || {
-          rt_handle.block_on(tokio::time::timeout(
-            HELPER_CALL_TIMEOUT,
-            crate::runtime::with_inherited_plugin_stack(inherited_stack, IN_SSR_RENDER.scope(true, handle.call_service_bytes(SERVICE_SSR, &ev, req_bytes))),
-          ))
-        };
         let outcome = match tokio::runtime::Handle::try_current() {
-          Ok(cur) if cur.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(run_async),
           Ok(cur) => {
-            if in_blocking_render || (cur.id() == rt_handle.id() && Some(std::thread::current().id()) != rt_thread_id) {
-              run_async()
-            } else {
+            if rt_handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread && Some(std::thread::current().id()) == rt_thread_id {
               return Err("template helper cannot block on a current-thread Tokio runtime".to_owned());
             }
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let req_owned = req_bytes.to_vec();
+            drop(rt_handle.spawn(async move {
+              let res = tokio::time::timeout(
+                HELPER_CALL_TIMEOUT,
+                crate::runtime::with_inherited_plugin_stack(inherited_stack, IN_SSR_RENDER.scope(true, handle.call_service_bytes(SERVICE_SSR, &ev, &req_owned))),
+              )
+              .await;
+              let _ = tx.send(res);
+            }));
+            let recv_res = if cur.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread { tokio::task::block_in_place(|| rx.recv()) } else { rx.recv() };
+            recv_res.map_err(|_| "template helper execution task cancelled".to_owned())?
           }
-          Err(_) => run_async(),
+          Err(_) => rt_handle.block_on(tokio::time::timeout(
+            HELPER_CALL_TIMEOUT,
+            crate::runtime::with_inherited_plugin_stack(inherited_stack, IN_SSR_RENDER.scope(true, handle.call_service_bytes(SERVICE_SSR, &ev, req_bytes))),
+          )),
         };
         let resp = outcome.map_err(|_| "template helper call timed out".to_owned())?.map_err(|e| e.to_string())?;
         if resp.len() > payload_limit {

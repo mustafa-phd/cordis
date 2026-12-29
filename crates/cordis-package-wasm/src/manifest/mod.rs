@@ -2,7 +2,10 @@ use crate::{abi::is_reserved_service_name, error::WasmHostError, limits::WasmRes
 pub use cordis_integrity::constant_time_eq_32;
 use cordis_spec::ConfigValue;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::{
+  collections::{BTreeMap, BTreeSet, HashSet},
+  net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+};
 pub const WASM_MANIFEST_SIDECAR_EXT: &str = "postcard";
 pub const DEFAULT_MAX_SIDECAR_MANIFEST_BYTES: usize = 64 * 1024;
 macro_rules! set_builders {
@@ -177,6 +180,163 @@ impl Default for WasmWasiPolicy {
     }
   }
 }
+#[inline]
+fn v4_prefix_mask(prefix: u8) -> u32 {
+  if prefix == 0 { 0 } else { !0u32 << (32 - prefix) }
+}
+#[inline]
+fn v6_prefix_mask(prefix: u8) -> u128 {
+  if prefix == 0 { 0 } else { !0u128 << (128 - prefix) }
+}
+fn parse_ascii_u16(s: &str) -> Option<u16> {
+  if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+    return None;
+  }
+  s.parse::<u16>().ok()
+}
+fn parse_ascii_prefix(s: &str, max: u8) -> Option<u8> {
+  if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+    return None;
+  }
+  s.parse::<u8>().ok().filter(|&p| p <= max)
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum IpNet {
+  V4 { network: u32, prefix: u8 },
+  V6 { network: u128, prefix: u8 },
+}
+impl IpNet {
+  #[inline]
+  fn v4(addr: Ipv4Addr, prefix: u8) -> Self {
+    Self::V4 { network: u32::from(addr) & v4_prefix_mask(prefix), prefix }
+  }
+  #[inline]
+  fn v6(addr: Ipv6Addr, prefix: u8) -> Self {
+    Self::V6 { network: u128::from(addr) & v6_prefix_mask(prefix), prefix }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  #[inline]
+  pub(crate) fn exact_ip(&self) -> Option<IpAddr> {
+    match *self {
+      Self::V4 { network, prefix: 32 } => Some(IpAddr::V4(Ipv4Addr::from(network))),
+      Self::V6 { network, prefix: 128 } => Some(IpAddr::V6(Ipv6Addr::from(network))),
+      _ => None,
+    }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  #[inline]
+  pub(crate) fn contains(&self, ip: IpAddr) -> bool {
+    match (*self, ip) {
+      (Self::V4 { network, prefix }, IpAddr::V4(v4)) => (u32::from(v4) & v4_prefix_mask(prefix)) == network,
+      (Self::V6 { network, prefix }, IpAddr::V6(v6)) => (u128::from(v6) & v6_prefix_mask(prefix)) == network,
+      _ => false,
+    }
+  }
+  fn intersect(self, other: Self) -> Option<Self> {
+    match (self, other) {
+      (Self::V4 { network: n1, prefix: p1 }, Self::V4 { network: n2, prefix: p2 }) => {
+        let mask = v4_prefix_mask(p1.min(p2));
+        ((n1 & mask) == (n2 & mask)).then_some(if p1 >= p2 { Self::V4 { network: n1, prefix: p1 } } else { Self::V4 { network: n2, prefix: p2 } })
+      }
+      (Self::V6 { network: n1, prefix: p1 }, Self::V6 { network: n2, prefix: p2 }) => {
+        let mask = v6_prefix_mask(p1.min(p2));
+        ((n1 & mask) == (n2 & mask)).then_some(if p1 >= p2 { Self::V6 { network: n1, prefix: p1 } } else { Self::V6 { network: n2, prefix: p2 } })
+      }
+      _ => None,
+    }
+  }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PortRange {
+  pub(crate) start: u16,
+  pub(crate) end: u16,
+}
+impl PortRange {
+  fn parse(s: &str) -> Option<Self> {
+    if s == "*" {
+      return Some(Self { start: 0, end: u16::MAX });
+    }
+    if let Some((a, b)) = s.split_once('-') {
+      let (start, end) = (parse_ascii_u16(a)?, parse_ascii_u16(b)?);
+      return (start <= end).then_some(Self { start, end });
+    }
+    let port = parse_ascii_u16(s)?;
+    Some(Self { start: port, end: port })
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  #[inline]
+  pub(crate) fn exact_port(&self) -> Option<u16> {
+    (self.start == self.end).then_some(self.start)
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  #[inline]
+  pub(crate) fn contains(&self, port: u16) -> bool {
+    port >= self.start && port <= self.end
+  }
+  fn intersect(self, other: Self) -> Option<Self> {
+    let (start, end) = (self.start.max(other.start), self.end.min(other.end));
+    (start <= end).then_some(Self { start, end })
+  }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct SocketAddrRule {
+  pub(crate) net: IpNet,
+  pub(crate) ports: PortRange,
+}
+impl SocketAddrRule {
+  pub(crate) fn parse(s: &str) -> Option<Self> {
+    if s.is_empty() || s.trim() != s || s.bytes().any(|b| b == 0 || b.is_ascii_whitespace() || b.is_ascii_control()) {
+      return None;
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+      let (inside, after) = rest.split_once(']')?;
+      let (ip_str, prefix, port_str) = if let Some(port_str) = after.strip_prefix(':') {
+        if let Some((ip, pfx)) = inside.split_once('/') { (ip, parse_ascii_prefix(pfx, 128)?, port_str) } else { (inside, 128, port_str) }
+      } else {
+        let pfx_port = after.strip_prefix('/')?;
+        if inside.contains('/') {
+          return None;
+        }
+        let (pfx, port_str) = pfx_port.split_once(':')?;
+        (inside, parse_ascii_prefix(pfx, 128)?, port_str)
+      };
+      let v6 = ip_str.parse::<Ipv6Addr>().ok()?;
+      let ports = PortRange::parse(port_str)?;
+      return Some(Self { net: IpNet::v6(v6, prefix), ports });
+    }
+    let (host_part, port_str) = s.split_once(':')?;
+    let (ip_str, prefix) = if let Some((ip, pfx)) = host_part.split_once('/') { (ip, parse_ascii_prefix(pfx, 32)?) } else { (host_part, 32) };
+    let v4 = ip_str.parse::<Ipv4Addr>().ok()?;
+    let ports = PortRange::parse(port_str)?;
+    Some(Self { net: IpNet::v4(v4, prefix), ports })
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  #[inline]
+  pub(crate) fn exact_addr(&self) -> Option<SocketAddr> {
+    Some(SocketAddr::new(self.net.exact_ip()?, self.ports.exact_port()?))
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  #[inline]
+  pub(crate) fn matches(&self, addr: SocketAddr) -> bool {
+    self.net.contains(addr.ip()) && self.ports.contains(addr.port())
+  }
+  fn intersect(self, other: Self) -> Option<Self> {
+    Some(Self { net: self.net.intersect(other.net)?, ports: self.ports.intersect(other.ports)? })
+  }
+  fn to_canonical_string(self) -> String {
+    let host = match self.net {
+      IpNet::V4 { network, prefix: 32 } => Ipv4Addr::from(network).to_string(),
+      IpNet::V4 { network, prefix } => format!("{}/{prefix}", Ipv4Addr::from(network)),
+      IpNet::V6 { network, prefix: 128 } => format!("[{}]", Ipv6Addr::from(network)),
+      IpNet::V6 { network, prefix } => format!("[{}/{prefix}]", Ipv6Addr::from(network)),
+    };
+    match (self.ports.start, self.ports.end) {
+      (0, u16::MAX) => format!("{host}:*"),
+      (s, e) if s == e => format!("{host}:{s}"),
+      (s, e) => format!("{host}:{s}-{e}"),
+    }
+  }
+}
 fn validate_socket_addr_set(addrs: &BTreeSet<String>, field: &str) -> Result<(), WasmHostError> {
   for addr in addrs {
     if addr.trim().is_empty() {
@@ -185,42 +345,104 @@ fn validate_socket_addr_set(addrs: &BTreeSet<String>, field: &str) -> Result<(),
     if addr.as_bytes().contains(&0) {
       return Err(inv(format!("wasi.{field} entry cannot contain NUL")));
     }
-    if addr.trim() != addr || addr.parse::<std::net::SocketAddr>().is_err() {
-      return Err(inv(format!("wasi.{field} entry {addr:?} is not a valid IP:port socket address")));
+    if SocketAddrRule::parse(addr).is_none() {
+      return Err(inv(format!("wasi.{field} entry {addr:?} is not a valid IP/CIDR:port socket rule")));
     }
   }
   Ok(())
 }
-fn normalize_dns_host_entry(host: &str) -> Option<String> {
+pub(crate) fn normalize_dns_host_entry(host: &str) -> Option<String> {
   let trimmed = host.trim_end_matches('.');
   if trimmed.is_empty() || host.trim() != host || host.as_bytes().contains(&0) || host.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '\\' | '@' | ':')) {
     return None;
   }
-  if trimmed.split('.').any(str::is_empty) {
+  if let Some(suffix) = trimmed.strip_prefix("*.") {
+    if suffix.is_empty() || suffix.contains('*') || suffix.split('.').any(str::is_empty) {
+      return None;
+    }
+    return Some(format!("*.{}", suffix.to_ascii_lowercase()));
+  }
+  if trimmed.contains('*') || trimmed.split('.').any(str::is_empty) {
     return None;
   }
   Some(trimmed.to_ascii_lowercase())
 }
-fn clamp_normalized_set<K: Eq + std::hash::Hash>(req: &BTreeSet<String>, ceiling: &BTreeSet<String>, max: usize, normalize: impl Fn(&str) -> Option<(K, String)>) -> BTreeSet<String> {
+fn dns_dot_suffixes(host: &str) -> impl Iterator<Item = &str> {
+  host.match_indices('.').map(|(i, _)| &host[i + 1..]).filter(|s| !s.is_empty())
+}
+fn clamp_socket_addr_rules(req: &BTreeSet<String>, ceiling: &BTreeSet<String>, max: usize) -> BTreeSet<String> {
   let mut out = BTreeSet::new();
   if max == 0 || req.is_empty() || ceiling.is_empty() {
     return out;
   }
-  let ceiling_keys: HashSet<K> = ceiling.iter().filter_map(|s| normalize(s).map(|(k, _)| k)).collect();
+  let ceiling_rules: Vec<SocketAddrRule> = ceiling.iter().filter_map(|s| SocketAddrRule::parse(s)).collect();
   for item in req {
     if out.len() >= max {
       break;
     }
-    if let Some((key, val)) = normalize(item)
-      && ceiling_keys.contains(&key)
-    {
-      out.insert(val);
+    let Some(req_rule) = SocketAddrRule::parse(item) else {
+      continue;
+    };
+    for c_rule in &ceiling_rules {
+      if out.len() >= max {
+        break;
+      }
+      if let Some(inter) = req_rule.intersect(*c_rule) {
+        out.insert(inter.to_canonical_string());
+      }
     }
   }
   out
 }
-fn parse_socket_addr_norm(s: &str) -> Option<(std::net::SocketAddr, String)> {
-  (s.trim() == s).then(|| s.parse::<std::net::SocketAddr>().ok().map(|a| (a, s.to_owned()))).flatten()
+fn clamp_dns_hosts(req: &BTreeSet<String>, ceiling: &BTreeSet<String>, max: usize) -> BTreeSet<String> {
+  let mut out = BTreeSet::new();
+  if max == 0 || req.is_empty() || ceiling.is_empty() {
+    return out;
+  }
+  let (mut ceiling_exact, mut ceiling_wild) = (BTreeSet::new(), BTreeSet::new());
+  for item in ceiling {
+    let Some(norm) = normalize_dns_host_entry(item) else {
+      continue;
+    };
+    if let Some(suffix) = norm.strip_prefix("*.") {
+      ceiling_wild.insert(suffix.to_owned());
+    } else {
+      ceiling_exact.insert(norm);
+    }
+  }
+  for item in req {
+    if out.len() >= max {
+      break;
+    }
+    let Some(norm) = normalize_dns_host_entry(item) else {
+      continue;
+    };
+    if let Some(req_suffix) = norm.strip_prefix("*.") {
+      if ceiling_wild.contains(req_suffix) || dns_dot_suffixes(req_suffix).any(|s| ceiling_wild.contains(s)) {
+        out.insert(norm);
+      } else {
+        for c_wild in &ceiling_wild {
+          if out.len() >= max {
+            break;
+          }
+          if dns_dot_suffixes(c_wild).any(|s| s == req_suffix) {
+            out.insert(format!("*.{c_wild}"));
+          }
+        }
+        for c_exact in &ceiling_exact {
+          if out.len() >= max {
+            break;
+          }
+          if dns_dot_suffixes(c_exact).any(|s| s == req_suffix) {
+            out.insert(c_exact.clone());
+          }
+        }
+      }
+    } else if ceiling_exact.contains(&norm) || dns_dot_suffixes(&norm).any(|s| ceiling_wild.contains(s)) {
+      out.insert(norm);
+    }
+  }
+  out
 }
 impl WasmWasiPolicy {
   pub fn new() -> Self {
@@ -380,15 +602,9 @@ impl WasmWasiPolicy {
     let allow_tcp = self.allow_tcp && ceiling.allow_tcp && limits.allow_tcp;
     let allow_udp = self.allow_udp && ceiling.allow_udp && limits.allow_udp;
     let allow_ip_name_lookup = self.allow_ip_name_lookup && ceiling.allow_ip_name_lookup && limits.allow_ip_name_lookup;
-    let allowed_socket_addrs =
-      if allow_tcp || allow_udp { clamp_normalized_set(&self.allowed_socket_addrs, &ceiling.allowed_socket_addrs, limits.max_socket_addrs, parse_socket_addr_norm) } else { BTreeSet::new() };
-    let allowed_bind_addrs =
-      if allow_tcp || allow_udp { clamp_normalized_set(&self.allowed_bind_addrs, &ceiling.allowed_bind_addrs, limits.max_socket_addrs, parse_socket_addr_norm) } else { BTreeSet::new() };
-    let allowed_dns_hosts = if allow_ip_name_lookup {
-      clamp_normalized_set(&self.allowed_dns_hosts, &ceiling.allowed_dns_hosts, limits.max_socket_addrs, |h| normalize_dns_host_entry(h).map(|n| (n.clone(), n)))
-    } else {
-      BTreeSet::new()
-    };
+    let allowed_socket_addrs = if allow_tcp || allow_udp { clamp_socket_addr_rules(&self.allowed_socket_addrs, &ceiling.allowed_socket_addrs, limits.max_socket_addrs) } else { BTreeSet::new() };
+    let allowed_bind_addrs = if allow_tcp || allow_udp { clamp_socket_addr_rules(&self.allowed_bind_addrs, &ceiling.allowed_bind_addrs, limits.max_socket_addrs) } else { BTreeSet::new() };
+    let allowed_dns_hosts = if allow_ip_name_lookup { clamp_dns_hosts(&self.allowed_dns_hosts, &ceiling.allowed_dns_hosts, limits.max_socket_addrs) } else { BTreeSet::new() };
     Self {
       stdio_mode: if is_log { WasmWasiStdioMode::BoundedLogger } else { WasmWasiStdioMode::Drop },
       allow_stdin: self.allow_stdin && ceiling.allow_stdin && limits.allow_stdin,

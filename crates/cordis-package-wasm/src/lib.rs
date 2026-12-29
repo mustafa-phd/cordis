@@ -49,6 +49,8 @@ pub mod host {
 }
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 pub mod loader {
+  #[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
+  pub use crate::runtime::WasmHttpPolicy;
   pub use crate::runtime::{
     CompileOptions, CompiledWasmPlugin, ComponentOptions, WasiCommandInput, WasiCommandOutput, WasmComponentWorld, WasmPluginHandle, WasmPluginHandleSlot, WasmPluginHealth, WasmPluginLoader,
     WasmPluginMetricsSnapshot, WasmPluginObserver, WasmSource, validate_fs_root, validate_wasm_component_header,

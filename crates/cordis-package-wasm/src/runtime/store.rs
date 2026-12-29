@@ -332,13 +332,42 @@ pub(super) fn is_blocked_hostname_for_wasi_policy(host: &str, allow_loopback: bo
 }
 pub(super) struct WasiDnsPolicy {
   pub(super) allow_ip_name_lookup: bool,
-  pub(super) allowed_dns_hosts: FxHashSet<String>,
+  pub(super) exact_dns_hosts: FxHashSet<String>,
+  pub(super) wildcard_dns_suffixes: FxHashSet<String>,
   pub(super) allow_loopback: bool,
   pub(super) block_private_ips: bool,
 }
+struct WasiSocketRuleSet {
+  exact: FxHashSet<SocketAddr>,
+  rules: Vec<crate::manifest::SocketAddrRule>,
+}
+impl WasiSocketRuleSet {
+  fn from_entries<'a>(entries: impl IntoIterator<Item = &'a String>) -> Self {
+    let mut exact = FxHashSet::default();
+    let mut rules = Vec::new();
+    for raw in entries {
+      if let Some(rule) = crate::manifest::SocketAddrRule::parse(raw) {
+        if let Some(addr) = rule.exact_addr() {
+          exact.insert(addr);
+        } else if !rules.contains(&rule) {
+          rules.push(rule);
+        }
+      }
+    }
+    Self { exact, rules }
+  }
+  #[inline]
+  fn is_empty(&self) -> bool {
+    self.exact.is_empty() && self.rules.is_empty()
+  }
+  #[inline]
+  fn matches(&self, addr: SocketAddr) -> bool {
+    self.exact.contains(&addr) || self.rules.iter().any(|r| r.matches(addr))
+  }
+}
 pub(super) struct WasiSocketPolicy {
-  allowed_socket_addrs: FxHashSet<SocketAddr>,
-  allowed_bind_addrs: FxHashSet<SocketAddr>,
+  allowed_socket_addrs: WasiSocketRuleSet,
+  allowed_bind_addrs: WasiSocketRuleSet,
   allow_tcp: bool,
   allow_udp: bool,
   allow_loopback: bool,
@@ -360,9 +389,9 @@ impl WasiSocketPolicy {
     if !proto_ok {
       return false;
     }
-    let matches_bind = || !self.allowed_bind_addrs.is_empty() && (self.allowed_bind_addrs.contains(&addr) || self.allowed_bind_addrs.contains(&SocketAddr::new(addr.ip(), 0)));
+    let matches_bind = || !self.allowed_bind_addrs.is_empty() && (self.allowed_bind_addrs.matches(addr) || self.allowed_bind_addrs.matches(SocketAddr::new(addr.ip(), 0)));
     if outbound_only {
-      !is_blocked_ip_for_wasi_policy(addr.ip(), self.allow_loopback, self.block_private_ips) && !self.allowed_socket_addrs.is_empty() && self.allowed_socket_addrs.contains(&addr)
+      !is_blocked_ip_for_wasi_policy(addr.ip(), self.allow_loopback, self.block_private_ips) && !self.allowed_socket_addrs.is_empty() && self.allowed_socket_addrs.matches(addr)
     } else if !bind_only && addr.ip().is_unspecified() && addr.port() == 0 {
       !self.allowed_socket_addrs.is_empty() || matches_bind()
     } else {
@@ -387,8 +416,8 @@ impl CompiledWasiPolicy {
     let (allow_stdout, allow_stderr) =
       (policy.effective_allow_stdout() && max_stdio_buffer_bytes > 0 && max_stdio_line_bytes > 0, policy.effective_allow_stderr() && max_stdio_buffer_bytes > 0 && max_stdio_line_bytes > 0);
     let socket_policy = (policy.allow_tcp || policy.allow_udp).then(|| {
-      let allowed_socket_addrs: FxHashSet<SocketAddr> = policy.allowed_socket_addrs.iter().filter_map(|s| s.parse::<SocketAddr>().ok()).collect();
-      let allowed_bind_addrs: FxHashSet<SocketAddr> = policy.allowed_bind_addrs.iter().filter_map(|s| s.parse::<SocketAddr>().ok()).collect();
+      let allowed_socket_addrs = WasiSocketRuleSet::from_entries(&policy.allowed_socket_addrs);
+      let allowed_bind_addrs = WasiSocketRuleSet::from_entries(&policy.allowed_bind_addrs);
       let has_bind_addrs = !allowed_bind_addrs.is_empty();
       let allow_outbound_tcp = policy.allow_tcp && !allowed_socket_addrs.is_empty();
       let allow_outbound_udp = policy.allow_udp && !allowed_socket_addrs.is_empty();
@@ -404,9 +433,20 @@ impl CompiledWasiPolicy {
         allow_outbound_udp,
       })
     });
+    let (mut exact_dns_hosts, mut wildcard_dns_suffixes) = (FxHashSet::default(), FxHashSet::default());
+    for h in &policy.allowed_dns_hosts {
+      if let Some(norm) = crate::manifest::normalize_dns_host_entry(h) {
+        if let Some(suffix) = norm.strip_prefix("*.") {
+          wildcard_dns_suffixes.insert(suffix.to_owned());
+        } else {
+          exact_dns_hosts.insert(norm);
+        }
+      }
+    }
     let dns_policy = Arc::new(WasiDnsPolicy {
       allow_ip_name_lookup: policy.allow_ip_name_lookup,
-      allowed_dns_hosts: policy.allowed_dns_hosts.iter().map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase()).collect(),
+      exact_dns_hosts,
+      wildcard_dns_suffixes,
       allow_loopback: policy.allow_loopback,
       block_private_ips: policy.block_private_ips,
     });
@@ -420,7 +460,7 @@ pub(super) struct WasiTransientResourceTracker {
 }
 impl WasiDnsPolicy {
   pub(super) fn is_host_allowed(&self, host: &str) -> bool {
-    if !self.allow_ip_name_lookup || self.allowed_dns_hosts.is_empty() {
+    if !self.allow_ip_name_lookup || (self.exact_dns_hosts.is_empty() && self.wildcard_dns_suffixes.is_empty()) {
       return false;
     }
     let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
@@ -432,7 +472,9 @@ impl WasiDnsPolicy {
       Ok(ip) => is_blocked_ip_for_wasi_policy(ip, self.allow_loopback, self.block_private_ips),
       Err(_) => is_blocked_hostname_for_wasi_policy(&normalized, self.allow_loopback, self.block_private_ips),
     };
-    !blocked && self.allowed_dns_hosts.contains(normalized.as_ref())
+    !blocked
+      && (self.exact_dns_hosts.contains(normalized.as_ref())
+        || (!self.wildcard_dns_suffixes.is_empty() && super::capability::dot_suffixes(normalized.as_ref()).any(|suffix| self.wildcard_dns_suffixes.contains(suffix))))
   }
   #[inline]
   pub(super) fn is_resolved_ip_allowed(&self, ip: IpAddr) -> bool {

@@ -40,7 +40,6 @@ const WASI_HTTP_WRITE_CHUNK_LIMIT: usize = 64 * 1024;
 const WASI_HTTP_REQ_BODY_CHANNEL_CAPACITY: usize = 4;
 const WASI_HTTP_RESP_BODY_CHANNEL_CAPACITY: usize = 8;
 const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 8;
-const DEFAULT_WASI_HTTP_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_WASI_HTTP_INBOUND_BETWEEN_BYTES_TIMEOUT: Duration = Duration::from_secs(30);
 const HOST_HEAP_BUDGET_ERR: &str = "WASI HTTP host heap budget exceeded";
 pub const LOCAL_HTTP_SERVICE_DOMAIN: &str = ".cordis.internal";
@@ -219,6 +218,8 @@ pub(super) struct WasiHttpHostState {
   pub(super) allow_loopback: bool,
   pub(super) block_private_ips: bool,
   pub(super) max_redirects: usize,
+  pub(super) default_timeout_ms: u64,
+  pub(super) max_timeout_ms: u64,
   local_services: Arc<std::sync::RwLock<FxHashMap<String, WasmPluginHandle>>>,
   outbound_hook: Arc<std::sync::RwLock<Option<WasiHttpOutboundHook>>>,
   has_outbound_hook: Arc<AtomicBool>,
@@ -229,7 +230,24 @@ type IsolatedHttpClientFast = Arc<std::sync::OnceLock<(cordis_core::Context, Arc
 
 impl WasiHttpHostState {
   pub(super) fn new() -> Self {
-    Self { max_open_streams: crate::limits::DEFAULT_MAX_OPEN_HTTP_STREAMS, block_private_ips: true, max_redirects: 5, max_chain_depth: DEFAULT_MAX_HTTP_CHAIN_DEPTH, ..Self::default() }
+    let policy = WasmHttpPolicy::default();
+    Self {
+      max_open_streams: crate::limits::DEFAULT_MAX_OPEN_HTTP_STREAMS,
+      allow_loopback: policy.allow_loopback,
+      block_private_ips: policy.block_private_ips,
+      max_redirects: policy.max_redirects,
+      default_timeout_ms: policy.default_timeout_ms,
+      max_timeout_ms: policy.max_timeout_ms,
+      max_chain_depth: DEFAULT_MAX_HTTP_CHAIN_DEPTH,
+      ..Self::default()
+    }
+  }
+  pub(super) fn apply_policy(&mut self, policy: WasmHttpPolicy) {
+    self.allow_loopback = policy.allow_loopback;
+    self.block_private_ips = policy.block_private_ips;
+    self.max_redirects = policy.max_redirects;
+    self.default_timeout_ms = policy.default_timeout_ms;
+    self.max_timeout_ms = policy.max_timeout_ms;
   }
   pub(super) fn register_local_service(&self, service_name: &str, handle: WasmPluginHandle) -> Result<(), crate::error::WasmHostError> {
     write(&self.local_services).insert(normalize_local_service_name(service_name)?, handle);
@@ -256,8 +274,8 @@ impl WasiHttpHostState {
       allow_loopback: self.allow_loopback,
       block_private_ips: self.block_private_ips,
       max_redirects: self.max_redirects,
-      default_timeout_ms: DEFAULT_WASI_HTTP_TIMEOUT_MS,
-      max_timeout_ms: u64::MAX,
+      default_timeout_ms: self.default_timeout_ms,
+      max_timeout_ms: self.max_timeout_ms,
     }
   }
   fn outbound_semaphore(&self) -> &Arc<Semaphore> {

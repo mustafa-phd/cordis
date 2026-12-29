@@ -5,7 +5,6 @@ use cordis_http::{HttpError, HttpResponse, RedirectAction, RedirectMode, Request
 use std::{net::IpAddr, sync::Arc, time::Duration};
 use url::Url;
 #[derive(Debug, Clone)]
-#[cfg_attr(not(feature = "bridge-http"), allow(dead_code))]
 pub struct WasmHttpPolicy {
   pub block_private_ips: bool,
   pub allow_loopback: bool,
@@ -18,7 +17,6 @@ impl Default for WasmHttpPolicy {
     Self { block_private_ips: true, allow_loopback: false, max_redirects: 5, default_timeout_ms: 10_000, max_timeout_ms: 60_000 }
   }
 }
-#[cfg_attr(not(feature = "bridge-http"), allow(dead_code))]
 impl WasmHttpPolicy {
   opt_builders! {
     with_allow_loopback(allow: bool) => allow_loopback = allow;

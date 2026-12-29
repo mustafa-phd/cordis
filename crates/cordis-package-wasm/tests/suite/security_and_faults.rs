@@ -2275,3 +2275,123 @@ async fn wasm_fs_scope_enforces_intercept_policies_and_custom_file_mounts() {
   assert_eq!(custom_rd.data, b"from-memory-provider");
   assert_eq!(custom_fs.read_bytes("file:///virtual-custom-mount/mounted.txt").await.unwrap(), b"from-memory-provider");
 }
+
+#[cfg(feature = "bridges")]
+#[tokio::test]
+async fn fs_write_stream_error_paths_do_not_self_deadlock_with_fiber_cleanup() {
+  use cordis_fs::{Fs, MemoryFs};
+  use cordis_package_wasm::bridges::{WasmFsScope, fs_rpc_service};
+  use cordis_package_wasm::wire::fs::{WriteStreamChunkRequest, WriteStreamChunkResponse, WriteStreamFinishRequest, WriteStreamOpenRequest, WriteStreamOpenResponse};
+
+  let ctx = Context::new();
+  let fs = Fs::new();
+  let _m = fs.mount("mem:///", Arc::new(MemoryFs::new())).unwrap();
+  fs.mkdir_all(url::Url::parse("mem:///sandbox/sub/").unwrap()).await.unwrap();
+  let scope = WasmFsScope::new(fs, url::Url::parse("mem:///sandbox/").unwrap()).unwrap();
+  let svc = fs_rpc_service(scope);
+  // Real Context fiber ensures register_bridge_cleanup attaches a sync disposer that acquires write_streams lock.
+  let limits = WasmResourceLimits { max_payload_bytes: 64, ..Default::default() };
+  let caller = WasmRpcCallerContext::for_plugin(901, Arc::new(HashSet::new()), &limits).with_context(ctx.clone()).with_fs_root(Some("sub".into()));
+
+  // 1. Trigger fail_write_stream via cumulative chunk overflow (> max_payload_bytes * multiplier) without self-deadlocking.
+  let open_raw = svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "overflow.bin".into() }).unwrap()).await.unwrap();
+  let opened: WriteStreamOpenResponse = cordis_package_wasm::decode_postcard(&open_raw).unwrap();
+  let mut overflow_err = None;
+  for _ in 0..128 {
+    let res = tokio::time::timeout(
+      Duration::from_secs(5),
+      svc.call_with_context(&caller, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: opened.stream_id, chunk: vec![b'x'; 40] }).unwrap()),
+    )
+    .await
+    .expect("fail_write_stream must not self-deadlock on write_streams lock");
+    if let Err(e) = res {
+      overflow_err = Some(e);
+      break;
+    }
+  }
+  let overflow_err = overflow_err.expect("expected cumulative write limit error within 128 chunks");
+  assert!(overflow_err.contains("exceeds maximum cumulative write size"), "expected cumulative write limit error, got: {overflow_err}");
+
+  // Stream must already be removed from registry.
+  let finish_err = svc.call_with_context(&caller, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: opened.stream_id }).unwrap()).await.unwrap_err();
+  assert!(finish_err.contains("not found") || finish_err.contains("closed"), "expected removed stream after failure, got: {finish_err}");
+
+  // 2. Normal write stream followed by fiber disposal also completes cleanly without deadlocking.
+  let open2_raw = svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "ok.bin".into() }).unwrap()).await.unwrap();
+  let opened2: WriteStreamOpenResponse = cordis_package_wasm::decode_postcard(&open2_raw).unwrap();
+  let chunk2_raw = svc.call_with_context(&caller, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: opened2.stream_id, chunk: b"hello".to_vec() }).unwrap()).await.unwrap();
+  let chunk2: WriteStreamChunkResponse = cordis_package_wasm::decode_postcard(&chunk2_raw).unwrap();
+  assert_eq!(chunk2.written, 5);
+  svc.call_with_context(&caller, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: opened2.stream_id }).unwrap()).await.unwrap();
+
+  tokio::time::timeout(Duration::from_secs(5), ctx.fiber().dispose()).await.expect("fiber disposal must not deadlock").unwrap();
+}
+
+#[cfg(feature = "bridges")]
+#[tokio::test]
+async fn fs_nested_uncreated_fs_root_allows_writes_and_blocks_escapes() {
+  use cordis_fs::{Fs, LocalFs, MemoryFs};
+  use cordis_package_wasm::bridges::{WasmFsScope, fs_rpc_service};
+  use cordis_package_wasm::wire::fs::{
+    MkdirRequest, ReadFileRequest, ReadFileResponse, WriteFileRequest, WriteStreamChunkRequest, WriteStreamFinishRequest, WriteStreamOpenRequest, WriteStreamOpenResponse,
+  };
+
+  let limits = WasmResourceLimits::default();
+  let caller = WasmRpcCallerContext::for_plugin(902, Arc::new(HashSet::new()), &limits).with_fs_root(Some("plugins/nested/deep".into()));
+
+  // 1. MemoryFs with multi-segment uncreated fs_root.
+  let mem_fs = Fs::new();
+  let _mm = mem_fs.mount("mem:///", Arc::new(MemoryFs::new())).unwrap();
+  mem_fs.mkdir_all(url::Url::parse("mem:///sandbox/").unwrap()).await.unwrap();
+  let mem_svc = fs_rpc_service(WasmFsScope::new(mem_fs.clone(), url::Url::parse("mem:///sandbox/").unwrap()).unwrap());
+
+  mem_svc.call_with_context(&caller, "mkdir", encode_postcard(&MkdirRequest { path: "sub/dir".into(), recursive: true }).unwrap()).await.expect("mkdir under nested uncreated fs_root");
+  mem_svc
+    .call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "sub/dir/hello.txt".into(), data: b"nested-mem".to_vec() }).unwrap())
+    .await
+    .expect("write_file under nested uncreated fs_root");
+  let rd_raw = mem_svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "sub/dir/hello.txt".into() }).unwrap()).await.unwrap();
+  let rd: ReadFileResponse = cordis_package_wasm::decode_postcard(&rd_raw).unwrap();
+  assert_eq!(rd.data, b"nested-mem");
+  assert!(mem_svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "../../../escape.txt".into(), data: b"no".to_vec() }).unwrap()).await.is_err());
+
+  // 2. LocalFs with multi-segment uncreated fs_root (write_file + write_stream + escape denial).
+  let tmp = TempDir::new("wasm-fs-nested-uncreated-root");
+  let base_url = url::Url::from_directory_path(tmp.path()).unwrap();
+  let local_fs = Fs::new();
+  let _lm = local_fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let local_svc = fs_rpc_service(WasmFsScope::new(local_fs, base_url).unwrap());
+
+  local_svc.call_with_context(&caller, "mkdir", encode_postcard(&MkdirRequest { path: "data".into(), recursive: true }).unwrap()).await.expect("local mkdir under nested uncreated fs_root");
+  local_svc
+    .call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "data/a.txt".into(), data: b"nested-local".to_vec() }).unwrap())
+    .await
+    .expect("local write_file under nested uncreated fs_root");
+
+  let open_raw =
+    local_svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "data/stream.txt".into() }).unwrap()).await.expect("local write_stream_open");
+  let opened: WriteStreamOpenResponse = cordis_package_wasm::decode_postcard(&open_raw).unwrap();
+  local_svc.call_with_context(&caller, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: opened.stream_id, chunk: b"stream-ok".to_vec() }).unwrap()).await.unwrap();
+  local_svc.call_with_context(&caller, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: opened.stream_id }).unwrap()).await.unwrap();
+
+  let lrd_raw = local_svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "data/stream.txt".into() }).unwrap()).await.unwrap();
+  let lrd: ReadFileResponse = cordis_package_wasm::decode_postcard(&lrd_raw).unwrap();
+  assert_eq!(lrd.data, b"stream-ok");
+  assert_eq!(std::fs::read(tmp.path().join("plugins/nested/deep/data/a.txt")).unwrap(), b"nested-local");
+  assert!(local_svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "../sibling.txt".into(), data: b"no".to_vec() }).unwrap()).await.is_err());
+
+  // 3. On Unix, a symlink at an intermediate segment of fs_root pointing outside the base root must still be denied.
+  #[cfg(unix)]
+  {
+    let outside = TempDir::new("wasm-fs-nested-sym-outside");
+    let sym_base = TempDir::new("wasm-fs-nested-sym-base");
+    std::fs::create_dir_all(sym_base.path().join("plugins")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), sym_base.path().join("plugins/nested")).unwrap();
+    let sym_fs = Fs::new();
+    let _sm = sym_fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+    let sym_svc = fs_rpc_service(WasmFsScope::new(sym_fs, url::Url::from_directory_path(sym_base.path()).unwrap()).unwrap());
+    let sym_err = sym_svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "pwn.txt".into(), data: b"no".to_vec() }).unwrap()).await.unwrap_err();
+    assert!(sym_err.contains("symlink") || sym_err.contains("denied") || sym_err.contains("outside"), "expected symlink denial, got: {sym_err}");
+    assert!(!outside.path().join("deep/pwn.txt").exists());
+  }
+}

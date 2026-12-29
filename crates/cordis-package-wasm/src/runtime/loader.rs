@@ -286,6 +286,11 @@ impl WasmPluginLoader {
     self
   }
   #[cfg(feature = "wasi-http")]
+  pub fn with_http_policy(mut self, policy: super::http_policy::WasmHttpPolicy) -> Self {
+    self.wasi_http.apply_policy(policy);
+    self
+  }
+  #[cfg(feature = "wasi-http")]
   pub fn with_allow_loopback_http(mut self, allow: bool) -> Self {
     self.wasi_http.allow_loopback = allow;
     self

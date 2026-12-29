@@ -1346,3 +1346,138 @@ fn wal_confined_capdir_sync_on_write_compaction_and_truncation_recovery() {
   assert_eq!(reloaded.get("app", "post").as_deref(), Some(&b"after-compact"[..]));
   assert_eq!(reloaded.get("app", "repaired").as_deref(), Some(&b"ok"[..]));
 }
+
+#[test]
+fn wal_manual_compaction_preserves_concurrent_writes_via_delta_buffering() {
+  use cordis_package_wasm::{KvLoadedEntry, KvLoadedState};
+  use std::sync::Barrier;
+
+  let tmp = TempDir::new("kv-wal-manual-compact-concurrent");
+  let wal_path = tmp.path().join("concurrent.wal");
+  let wal = Arc::new(PostcardWalBackend::open(&wal_path).unwrap().with_compact_threshold_ops(u64::MAX).with_compact_threshold_bytes(u64::MAX));
+  let kv = Arc::new(KvStore::new().with_backend(Arc::clone(&wal) as Arc<dyn KvBackend>).unwrap());
+
+  // Seed initial entries so snapshot writing does real work.
+  for i in 0..64u32 {
+    kv.set("seed".to_owned(), format!("s-{i:03}"), vec![b's'; 256], None).unwrap();
+  }
+
+  let barrier = Arc::new(Barrier::new(3));
+  let mut handles = Vec::new();
+  for worker in 0..2u32 {
+    let kv_w = Arc::clone(&kv);
+    let b = Arc::clone(&barrier);
+    handles.push(std::thread::spawn(move || {
+      b.wait();
+      for i in 0..80u32 {
+        kv_w.set("live".to_owned(), format!("w{worker}-k{i:03}"), format!("val-{worker}-{i:03}").into_bytes(), None).unwrap();
+      }
+    }));
+  }
+
+  // Concurrently run manual PostcardWalBackend::compact AND KvStore::compact while writers are active.
+  let wal_c = Arc::clone(&wal);
+  let kv_c = Arc::clone(&kv);
+  let b_c = Arc::clone(&barrier);
+  let compactor = std::thread::spawn(move || {
+    b_c.wait();
+    for round in 0..4u32 {
+      if round % 2 == 0 {
+        let snap = KvLoadedState {
+          entries: (0..64u32).map(|i| KvLoadedEntry { store: "seed".to_owned(), key: format!("s-{i:03}"), value: vec![b's'; 256], expires_at_unix_ms: None, version: u64::from(i) + 1 }).collect(),
+          store_versions: vec![("seed".to_owned(), 64)],
+        };
+        wal_c.compact(&snap).unwrap();
+      } else {
+        kv_c.compact().unwrap();
+      }
+    }
+  });
+
+  for h in handles {
+    h.join().unwrap();
+  }
+  compactor.join().unwrap();
+  drop(kv);
+  drop(wal);
+
+  // Every concurrent write must survive reload from disk without any dropped deltas.
+  let reloaded = KvStore::new().with_backend(Arc::new(PostcardWalBackend::open(&wal_path).unwrap())).unwrap();
+  for i in 0..64u32 {
+    assert_eq!(reloaded.get("seed", &format!("s-{i:03}")).as_deref(), Some(&vec![b's'; 256][..]));
+  }
+  for worker in 0..2u32 {
+    for i in 0..80u32 {
+      let key = format!("w{worker}-k{i:03}");
+      let expected = format!("val-{worker}-{i:03}");
+      assert_eq!(reloaded.get("live", &key).as_deref(), Some(expected.as_bytes()), "concurrent write {key} must not be dropped during manual compaction");
+    }
+  }
+}
+
+#[test]
+fn wal_load_restores_ops_since_compact_and_evaluates_needs_compaction_thresholds() {
+  let tmp = TempDir::new("kv-wal-load-needs-compact");
+  let wal_path = tmp.path().join("thresholds.wal");
+
+  // 1. Write 6 mutations without compacting.
+  {
+    let wal = Arc::new(PostcardWalBackend::open(&wal_path).unwrap().with_compact_threshold_ops(u64::MAX).with_compact_threshold_bytes(u64::MAX));
+    let kv = KvStore::new().with_backend(wal).unwrap();
+    for i in 0..6u32 {
+      kv.set("app".to_owned(), format!("k{i}"), vec![b'a'; 64], None).unwrap();
+    }
+  }
+
+  // 2. Reopen with low op threshold (5): load() must restore ops_since_compact=6 and set needs_compaction()=true.
+  let ops_wal = PostcardWalBackend::open(&wal_path).unwrap().with_compact_threshold_ops(5).with_compact_threshold_bytes(u64::MAX);
+  let loaded = ops_wal.load().unwrap();
+  assert_eq!(loaded.entries.len(), 6);
+  assert!(ops_wal.needs_compaction(), "load() must set needs_compaction when replayed ops >= compact_threshold_ops");
+
+  // 3. Reopen with low byte threshold (128 bytes): load() must set needs_compaction()=true.
+  let bytes_wal = PostcardWalBackend::open(&wal_path).unwrap().with_compact_threshold_ops(u64::MAX).with_compact_threshold_bytes(128);
+  let _ = bytes_wal.load().unwrap();
+  assert!(bytes_wal.needs_compaction(), "load() must set needs_compaction when WAL file bytes >= compact_threshold_bytes");
+
+  // 4. Compact once and reload with ops threshold=5: snapshot resets ops_since_compact to 0 so needs_compaction()=false.
+  ops_wal.compact(&loaded).unwrap();
+  let after_wal = PostcardWalBackend::open(&wal_path).unwrap().with_compact_threshold_ops(5).with_compact_threshold_bytes(u64::MAX);
+  let after_loaded = after_wal.load().unwrap();
+  assert_eq!(after_loaded.entries.len(), 6);
+  assert!(!after_wal.needs_compaction(), "compacted snapshot with 0 trailing ops must not report needs_compaction");
+}
+
+#[test]
+fn kv_zero_ttl_cas_on_uninitialized_bucket_advances_version_monotonically_across_reload() {
+  use cordis_package_wasm::wire::services::kv::KvCasResult;
+
+  let tmp = TempDir::new("kv-wal-zero-ttl-cas");
+  let wal_path = tmp.path().join("zero_ttl_cas.wal");
+
+  {
+    let wal = Arc::new(PostcardWalBackend::open(&wal_path).unwrap());
+    let kv = KvStore::new().with_backend(wal).unwrap();
+
+    // Uninitialized bucket "fresh": zero-TTL CAS with expected_version=None must advance version to 1 and then 2 (no ABA reuse).
+    let r1 = kv.compare_and_swap("fresh".to_owned(), "k".to_owned(), None, b"v1".to_vec(), Some(0)).unwrap();
+    assert_eq!(r1, KvCasResult::Swapped { version: 1 });
+    assert_eq!(kv.get("fresh", "k"), None);
+
+    let r2 = kv.compare_and_swap("fresh".to_owned(), "k".to_owned(), None, b"v2".to_vec(), Some(0)).unwrap();
+    assert_eq!(r2, KvCasResult::Swapped { version: 2 });
+    assert_eq!(kv.get("fresh", "k"), None);
+
+    // Non-None expected_version on a still-uninitialized bucket must still return Conflict(None) without creating a bucket.
+    let c = kv.compare_and_swap("never_created".to_owned(), "k".to_owned(), Some(1), b"v".to_vec(), Some(0)).unwrap();
+    assert_eq!(c, KvCasResult::Conflict { current_version: None });
+  }
+
+  // Reload from WAL: bucket version must be persisted at >= 2 so the next CAS advances to 3 without reusing version 1.
+  let reloaded = KvStore::new().with_backend(Arc::new(PostcardWalBackend::open(&wal_path).unwrap())).unwrap();
+  assert_eq!(reloaded.get("fresh", "k"), None);
+  let r3 = reloaded.compare_and_swap("fresh".to_owned(), "k".to_owned(), None, b"v3".to_vec(), None).unwrap();
+  assert_eq!(r3, KvCasResult::Swapped { version: 3 }, "reloaded bucket must not reuse version 1 after zero-TTL CAS");
+  let stale = reloaded.compare_and_swap("fresh".to_owned(), "k".to_owned(), Some(1), b"stale".to_vec(), None).unwrap();
+  assert_eq!(stale, KvCasResult::Conflict { current_version: Some(3) });
+}
