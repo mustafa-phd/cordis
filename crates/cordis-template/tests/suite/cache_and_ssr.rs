@@ -3796,3 +3796,130 @@ async fn scoped_postcard_host_fns_isolate_namespaces_shadow_global_and_cleanup_o
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[test]
+fn wave43a_cache_sequence_tagged_queues_reload_eviction_clock_and_compaction() {
+  // 1. Reload-at-capacity eviction order: reloading `a` moves it behind `b`, so inserting `c` evicts `b`, not freshly reloaded `a`.
+  let mut cache = TemplateCache::new();
+  cache.set_max_artifacts(2);
+  cache.compile_and_insert("a.cordis", "<p>a-v1</p>").unwrap();
+  cache.compile_and_insert("b.cordis", "<p>b-v1</p>").unwrap();
+  cache.reload_source("a.cordis", "<p>a-v2</p>").unwrap();
+  cache.compile_and_insert("c.cordis", "<p>c-v1</p>").unwrap();
+  assert!(cache.get_by_path("a.cordis").is_some(), "freshly reloaded `a` must not be evicted by stale queue entry");
+  assert!(cache.get_by_path("c.cordis").is_some());
+  assert!(cache.get_by_path("b.cordis").is_none(), "oldest untouched `b` should be evicted");
+
+  // 2. CLOCK second-chance survival after repeated reloads.
+  let mut clock_cache = TemplateCache::new();
+  clock_cache.set_max_artifacts(2);
+  clock_cache.compile_and_insert("hot.cordis", "<p>hot-0</p>").unwrap();
+  clock_cache.compile_and_insert("cold.cordis", "<p>cold-0</p>").unwrap();
+  for i in 1..=20 {
+    clock_cache.reload_source("hot.cordis", &format!("<p>hot-{i}</p>")).unwrap();
+  }
+  // Touch `hot` to grant CLOCK second chance, then insert `new1` -> `cold` must be evicted, `hot` survives.
+  assert!(clock_cache.get_by_path("hot.cordis").is_some());
+  clock_cache.compile_and_insert("new1.cordis", "<p>new1</p>").unwrap();
+  assert!(clock_cache.get_by_path("hot.cordis").is_some(), "hot template with CLOCK reference must survive");
+  assert!(clock_cache.get_by_path("cold.cordis").is_none());
+
+  // 3. unbound_order pruning after invalidate/re-bind cycles: newly unbound entries must not be pruned early by stale entries.
+  let mut ucache = TemplateCache::new();
+  ucache.set_max_artifacts(2); // unbound limit = 2 * 2 = 4
+  let p_a = ucache.compile_and_insert("parent.cordis", "<p>p</p>").unwrap().id;
+  let u1 = ucache.intern_path("u1.cordis");
+  let u2 = ucache.intern_path("u2.cordis");
+  let u3 = ucache.intern_path("u3.cordis");
+  let u4 = ucache.intern_path("u4.cordis");
+  ucache.add_dependency(p_a, u1);
+  ucache.add_dependency(p_a, u2);
+  ucache.add_dependency(p_a, u3);
+  ucache.add_dependency(p_a, u4);
+  // Re-bind u1, then invalidate u1 so u1 moves to the tail of unbound_order (after u2, u3, u4).
+  for round in 0..10 {
+    ucache.compile_and_insert("u1.cordis", &format!("<p>u1-{round}</p>")).unwrap();
+    ucache.invalidate(u1);
+  }
+  // Interning u5 triggers pruning of the oldest unbound entry (`u2`), NOT `u1` which was recently re-unbound.
+  let _u5 = ucache.intern_path("u5.cordis");
+  assert!(ucache.entry_count() <= 6);
+  // Re-binding u1 should reuse its existing TemplateId (it was not pruned).
+  let rebound = ucache.compile_and_insert("u1.cordis", "<p>u1-final</p>").unwrap();
+  assert_eq!(rebound.id, u1, "recently re-unbound u1 should not have been pruned by stale unbound_order entries");
+
+  // 4. Thousands of hot reloads stay bounded and preserve accurate eviction order.
+  let mut hot = TemplateCache::new();
+  hot.set_max_artifacts(4);
+  for i in 0..4 {
+    hot.compile_and_insert(format!("t{i}.cordis"), &format!("<p>init-{i}</p>")).unwrap();
+  }
+  for rev in 0..2_000 {
+    hot.reload_source("t0.cordis", &format!("<p>rev-{rev}</p>")).unwrap();
+  }
+  // t0 is the most recently reloaded; inserting t4 must evict t1 (oldest), not t0.
+  hot.compile_and_insert("t4.cordis", "<p>t4</p>").unwrap();
+  assert!(hot.get_by_path("t0.cordis").is_some());
+  assert!(hot.get_by_path("t1.cordis").is_none());
+  assert!(hot.get_by_path("t4.cordis").is_some());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn wave43a_vm_budget_enforced_on_postcard_host_and_slot_props() {
+  use cordis_integrity::codec::encode_postcard;
+  use cordis_template::{SlotFuture, TemplateSlotResolver, TemplateSlotResolverService, VmErrorKind, VmLimits};
+
+  // 1. Tight VmLimits::max_allocations on slot fallback serialization returns AllocationLimitExceeded.
+  struct OkResolver;
+  impl TemplateSlotResolver for OkResolver {
+    fn has_providers(&self) -> bool {
+      true
+    }
+    fn has_provider_for(&self, slot_name: &str) -> bool {
+      slot_name == "remote"
+    }
+    fn resolve_slot(&self, _slot_name: &str, _raw_props: &[u8]) -> SlotFuture {
+      Box::pin(async { Ok(Some("<span>OK</span>".into())) })
+    }
+  }
+  let resolver = TemplateSlotResolverService::new(Arc::new(OkResolver));
+  let slot_tpl = compile(r#"<slot name="remote">fb</slot>"#);
+  let mut tight_ctx = RenderContext::new().with_slot_resolver(resolver.clone());
+  tight_ctx.limits = VmLimits { max_allocations: 64, ..VmLimits::default() };
+  let big_props = props([("blob", TemplateValue::String("x".repeat(512)))]);
+  let slot_err = cordis_template::render_to_string_async(&slot_tpl, &big_props, &tight_ctx).await.unwrap_err();
+  assert!(matches!(slot_err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 64 }, .. }), "got {slot_err:?}");
+
+  // Many small props should also trip budget while collecting before postcard serialization.
+  let many_props: HashMap<String, TemplateValue> = (0..20).map(|i| (format!("k{i}"), TemplateValue::Int(i))).collect();
+  let slot_err2 = cordis_template::render_to_string_async(&slot_tpl, &many_props, &tight_ctx).await.unwrap_err();
+  assert!(matches!(slot_err2, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 64 }, .. }), "got {slot_err2:?}");
+
+  // Small props within budget succeed (encoded on stack via with_encoded_postcard_bounded).
+  let small_props = props([("a", TemplateValue::Int(1))]);
+  let ok_ctx = RenderContext::new().with_slot_resolver(resolver);
+  assert_eq!(cordis_template::render_to_string_async(&slot_tpl, &small_props, &ok_ctx).await.unwrap(), "<span>OK</span>");
+
+  // 2. Postcard host calls: tight VmLimits::max_allocations returns AllocationLimitExceeded for both request and response,
+  // while tighter max_payload_bytes preserves HostCallFailed.
+  let svc = TemplateService::with_config(TemplateConfig { limits: VmLimits { max_allocations: 120, ..VmLimits::default() }, ..Default::default() });
+  svc.register_template("req.cordis", "<p>{echo(v)}</p>").unwrap();
+  svc.register_template("resp.cordis", "<p>{big_resp()}</p>").unwrap();
+  svc.try_register_postcard_host_fn("echo", 4096, |req| Ok(req.to_vec())).unwrap();
+  svc.try_register_postcard_host_fn("big_resp", 4096, |_| encode_postcard(&TemplateValue::String("r".repeat(512))).map_err(|e| e.to_string())).unwrap();
+
+  // Request exceeds remaining alloc budget (drain_owned + encoded request > 120, while max_payload_bytes = 4096).
+  let req_err = svc.render("req.cordis", &props([("v", TemplateValue::String("a".repeat(80)))])).unwrap_err();
+  assert!(matches!(req_err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 120 }, .. }), "got {req_err:?}");
+
+  // Response exceeds remaining alloc budget (512 > ~115, while max_payload_bytes = 4096).
+  let resp_err = svc.render("resp.cordis", &HashMap::new()).unwrap_err();
+  assert!(matches!(resp_err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 120 }, .. }), "got {resp_err:?}");
+
+  // Helper with tighter max_payload_bytes (16 < 120) still returns HostCallFailed.
+  svc.register_template("tight_helper.cordis", "<p>{small_resp()}</p>").unwrap();
+  svc.try_register_postcard_host_fn("small_resp", 16, |_| encode_postcard(&TemplateValue::String("z".repeat(40))).map_err(|e| e.to_string())).unwrap();
+  let helper_err = svc.render("tight_helper.cordis", &HashMap::new()).unwrap_err();
+  assert!(matches!(helper_err, TemplateError::Vm { kind: VmErrorKind::HostCallFailed(_), .. }), "got {helper_err:?}");
+}

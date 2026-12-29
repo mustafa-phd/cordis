@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use cordis_template::{
-  BinOp, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_JSON_DEPTH, DEFAULT_MAX_SOURCE_BYTES, EscapeContext, ExprId, ExprNode, Frontmatter, HostEntry, HostRegistry, IrOp, MAX_EXEC_BUILD_DEPTH,
-  MAX_EXPR_ARITY, MAX_EXPR_NODES, MAX_EXPR_STACK, PropSchema, RenderContext, SourceSpan, TemplateCompiler, TemplateError, TemplateService, TemplateValue, VmBudget, VmErrorKind, VmLimits,
+  BinOp, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_JSON_DEPTH, DEFAULT_MAX_SOURCE_BYTES, EscapeContext, HostEntry, HostRegistry, MAX_EXEC_BUILD_DEPTH, MAX_EXPR_ARITY, MAX_EXPR_NODES,
+  MAX_EXPR_STACK, PropSchema, RenderContext, SanitizedAttrKind, SourceSpan, TemplateCompiler, TemplateError, TemplateImport, TemplateService, TemplateValue, VmBudget, VmErrorKind, VmLimits,
   render_stream, render_to_string, render_to_string_async,
 };
 use futures_util::{Stream, StreamExt};
@@ -34,13 +34,132 @@ fn nested_map(depth: usize, leaf: TemplateValue) -> TemplateValue {
 fn eval_expr_val(expr: &str, p: &HashMap<String, TemplateValue>) -> Result<String, TemplateError> {
   render(&format!("{{{expr}}}"), p, &RenderContext::new())
 }
-fn make_tpl(exprs: Vec<ExprNode>, ops: Vec<IrOp>) -> CompiledTemplate {
-  let mut tpl = compile("{0}");
-  (tpl.exprs, tpl.ops) = (exprs, ops);
-  tpl
+#[derive(serde::Serialize, Default)]
+struct WireBlockBatch {
+  static_fuel: u32,
+  static_bytes: u32,
+  max_depth: u16,
+  straight_line: bool,
 }
-fn text_op(expr: ExprId) -> IrOp {
-  IrOp::TextExpr { expr, span: SourceSpan::default(), context: EscapeContext::Text }
+#[derive(serde::Serialize)]
+#[allow(dead_code)]
+enum WireSimpleRef {
+  Local(u32),
+  LocalField(u32, (u32, u32)),
+  PropField(u32, bool),
+}
+#[derive(serde::Serialize)]
+#[allow(dead_code)]
+enum WireExprInstr {
+  PushInt(i64),
+  PushFloat(f64),
+  PushBool(bool),
+  PushNull,
+  PushStr((u32, u32)),
+  PushConst(u32),
+  LoadLocal(u32),
+  LoadLocalField(u32, (u32, u32)),
+  LoadPropField(u32, bool),
+  LoadPropsMap,
+  Field((u32, u32)),
+  Index,
+  PropIndex,
+  Not,
+  Neg,
+  Bin(BinOp),
+  BinIntImm(BinOp, i32),
+  CheckHost((u32, u32)),
+  Call((u32, u32), u32),
+  MakeList(u32),
+  JumpIfFalse(u32),
+  ShortCircuit(bool, u32),
+  Jump(u32),
+  BranchGuard(u32, u16),
+  OobErr(u32),
+  StackOverflowErr,
+}
+#[derive(serde::Serialize)]
+#[allow(dead_code)]
+enum WireExecOp {
+  StaticHtml((u32, u32)),
+  WriteLocalField { slot: u32, field: (u32, u32), ctx: Option<EscapeContext>, span: u32 },
+  WriteRef { target: WireSimpleRef, ctx: Option<EscapeContext>, span: u32 },
+  WriteLocalAddInt { slot: u32, imm: i32, fallback_prog: u32, ctx: Option<EscapeContext>, span: u32 },
+  WriteLocalFieldTernary(u32),
+  WriteExpr { prog_idx: u32, ctx: Option<EscapeContext>, span: u32 },
+  BatchRun(u32),
+  Cond(u32),
+  Loop(u32),
+  SanitizedAttr(u32),
+  GuardedAttr(u32),
+  SlotOutlet(u32),
+  ComponentCall(u32),
+}
+#[derive(serde::Serialize)]
+#[allow(dead_code)]
+enum WireGuardedTarget {
+  Ref(WireSimpleRef),
+  Parts((u32, u32)),
+}
+#[derive(serde::Serialize)]
+#[allow(dead_code)]
+enum WireFastPropArg {
+  Static(TemplateValue),
+  Ref { target: WireSimpleRef, span: u32 },
+  Expr { prog_idx: u32, span: u32 },
+}
+type WireCompSlot = ((u32, u32), (u32, u32), WireBlockBatch);
+#[derive(serde::Serialize, Default)]
+struct WireComponentExec {
+  name: (u32, u32),
+  props: Vec<((u32, u32), WireFastPropArg)>,
+  prop_order: Option<Box<[u32]>>,
+  slots: Vec<WireCompSlot>,
+  has_dup_props: bool,
+  has_props_key: bool,
+}
+type WireTernary = (u32, (u32, u32), u32, u32, (u32, u32), (u32, u32), bool, Option<EscapeContext>, u32);
+type WireCond = (Vec<(u32, u32, (u32, u32))>, (u32, u32), u32);
+type WireLoop = (u32, u32, Option<u32>, u32, (u32, u32), (u32, u32), u32, WireBlockBatch);
+type WireSlotExec = (Option<(u32, u32)>, (u32, u32));
+#[derive(serde::Serialize, Default)]
+struct WireExecProgram {
+  pool: String,
+  prop_names: Vec<(u32, u32)>,
+  consts: Vec<TemplateValue>,
+  spans: Vec<SourceSpan>,
+  ops: Vec<WireExecOp>,
+  expr_instrs: Vec<WireExprInstr>,
+  expr_progs: Vec<((u32, u32), u32, u16, u16)>,
+  fm_bindings: Vec<(u32, u32, u32)>,
+  root_range: (u32, u32),
+  root_batch: WireBlockBatch,
+  max_slots: u32,
+  single_use_slots: bool,
+  ternaries: Vec<WireTernary>,
+  batches: Vec<((u32, u32), WireBlockBatch)>,
+  conds: Vec<WireCond>,
+  loops: Vec<WireLoop>,
+  sanitized: Vec<(SanitizedAttrKind, (u32, u32), u32)>,
+  guarded: Vec<((u32, u32), char, WireGuardedTarget, u32)>,
+  slots: Vec<WireSlotExec>,
+  components: Vec<WireComponentExec>,
+}
+#[derive(serde::Serialize)]
+struct WireCompiledTemplate {
+  hash: cordis_integrity::Blake3Hash,
+  prop_schema: PropSchema,
+  imports: Vec<TemplateImport>,
+  fm_slots: u32,
+  estimated_size: usize,
+  exec: WireExecProgram,
+}
+fn wire_tpl(fm_slots: u32, exec: WireExecProgram) -> Vec<u8> {
+  cordis_integrity::codec::encode_postcard(&WireCompiledTemplate { hash: cordis_integrity::Blake3Hash::ZERO, prop_schema: PropSchema::new(), imports: Vec::new(), fm_slots, estimated_size: 64, exec })
+    .unwrap()
+}
+fn assert_wire_codec_err(bytes: &[u8]) {
+  assert!(matches!(CompiledTemplate::from_postcard(bytes), Err(TemplateError::Codec(_))), "expected Codec error, got {:?}", CompiledTemplate::from_postcard(bytes));
 }
 fn csv_zeros(n: usize) -> String {
   std::iter::repeat_n("0", n).collect::<Vec<_>>().join(",")
@@ -53,9 +172,6 @@ fn int_list(r: std::ops::Range<i64>) -> TemplateValue {
 }
 fn sum_ints<'a>(iter: impl Iterator<Item = &'a TemplateValue>) -> Result<TemplateValue, String> {
   Ok(TemplateValue::Int(iter.filter_map(|v| if let TemplateValue::Int(n) = v { Some(*n) } else { None }).sum()))
-}
-fn assert_codec_err(tpl: &CompiledTemplate) {
-  assert!(matches!(CompiledTemplate::from_postcard(&tpl.to_postcard().unwrap()), Err(TemplateError::Codec(_))));
 }
 fn assert_depth_err(res: Result<String, TemplateError>, expected: Option<usize>) {
   assert!(matches!(res, Err(TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit }, .. }) if expected.is_none_or(|e| limit == e)), "got {res:?}");
@@ -445,7 +561,7 @@ async fn stripped_dynamic_attrs_emit_no_dead_ir_and_coalesce_static_html() {
     ("<div class=\"a\" onclick=\"x{handler}\" data-cordis-s=\"{#if ok}{foo}{/if}\"class=\"b\">hi</div>", "<div class=\"a\" class=\"b\">hi</div>"),
   ] {
     let tpl = compile(src);
-    assert_eq!(tpl.ops, vec![IrOp::StaticHtml(expected.into())]);
+    assert_eq!(tpl.single_static_html(), Some(expected));
     assert_eq!(render_all_modes(&tpl, &empty, &ctx).await, expected);
   }
   for (src, msg) in
@@ -513,11 +629,18 @@ fn sanitized_and_guarded_attrs_charge_allocations_once_and_lexical_slots_preserv
   ));
   assert!(CompiledTemplate::from_postcard_with_limits(&encoded, &VmLimits::default()).is_ok());
   assert_eq!(render_empty(&format!("{{{}}}", "(".repeat(10) + "1" + &")".repeat(10))), "1");
-  assert!(matches!(
-    CompiledTemplate::from_postcard(&make_tpl(vec![ExprNode::Not(ExprId(0))], vec![text_op(ExprId(0))]).to_postcard().unwrap()),
-    Err(TemplateError::Vm { kind: VmErrorKind::DepthExceeded { .. }, .. })
+  // Backward jump in expr_instrs and out-of-bounds expr_prog index must be rejected as Codec errors.
+  assert_wire_codec_err(&wire_tpl(
+    0,
+    WireExecProgram {
+      ops: vec![WireExecOp::WriteExpr { prog_idx: 0, ctx: Some(EscapeContext::Text), span: 0 }],
+      expr_instrs: vec![WireExprInstr::PushBool(true), WireExprInstr::Jump(0)],
+      expr_progs: vec![((0, 2), 2, 1, 1)],
+      root_range: (0, 1),
+      ..Default::default()
+    },
   ));
-  assert_codec_err(&make_tpl(vec![ExprNode::Not(ExprId(99))], vec![text_op(ExprId(0))]));
+  assert_wire_codec_err(&wire_tpl(0, WireExecProgram { ops: vec![WireExecOp::WriteExpr { prog_idx: 99, ctx: Some(EscapeContext::Text), span: 0 }], root_range: (0, 1), ..Default::default() }));
 }
 
 #[test]
@@ -575,13 +698,19 @@ fn compound_list_and_map_render_compactly_and_enforce_budgets() {
   );
   assert_alloc_err(render_to_string(&tpl, &props([("v", nested)]), &ctx_with_limits(|l| l.max_allocations = 32)), Some(32));
   assert_depth_err(render_to_string(&compile("{v}"), &props([("v", nested_list(10, 1.into()))]), &ctx_with_limits(|l| l.max_depth = 4)), Some(4));
-  let base = compile("{#each items as it}<span>{it}</span>{/each}");
   for (item_slot, index_slot) in [(u32::MAX - 1, None), (u32::MAX, None), (0, Some(u32::MAX - 1)), (0, Some(u32::MAX)), (2, None), (0, Some(2))] {
-    let mut crafted = base.clone();
-    if let Some(IrOp::Loop { item_slot: is, index_slot: idxs, .. }) = crafted.ops.first_mut() {
-      (*is, *idxs) = (item_slot, index_slot);
-    }
-    assert_codec_err(&crafted);
+    assert_wire_codec_err(&wire_tpl(
+      0,
+      WireExecProgram {
+        ops: vec![WireExecOp::Loop(0)],
+        expr_instrs: vec![WireExprInstr::PushNull],
+        expr_progs: vec![((0, 1), 1, 1, 1)],
+        root_range: (0, 1),
+        max_slots: 2,
+        loops: vec![(0, item_slot, index_slot, 0, (0, 0), (0, 0), 0, WireBlockBatch::default())],
+        ..Default::default()
+      },
+    ));
   }
   let decoded = CompiledTemplate::from_postcard(&compile("{#each rows as row, r}{#each row as cell, c}[{r},{c}:{cell}]{/each}{/each}").to_postcard().unwrap()).unwrap();
   let p = props([("rows", TemplateValue::List(vec![TemplateValue::List(vec![10.into(), 20.into()]), TemplateValue::List(vec![30.into()])]))]);
@@ -714,27 +843,52 @@ fn bound_vm_stack_depth_and_expression_arity_regressions() {
   }
   assert_eq!(render_empty(&format!("{{[{}].length}}", csv_zeros(MAX_EXPR_ARITY))), MAX_EXPR_ARITY.to_string());
   assert!(TemplateCompiler::new().compile(&format!("{{f({})}}", csv_zeros(MAX_EXPR_ARITY))).is_ok());
-  let (over_list_tpl, over_call_tpl, manual_65536) = (
-    make_tpl(vec![ExprNode::Literal(0.into()), ExprNode::List(vec![ExprId(0); MAX_EXPR_ARITY + 1])], vec![text_op(ExprId(1))]),
-    make_tpl(vec![ExprNode::Literal(0.into()), ExprNode::Call { name: "f".into(), args: vec![ExprId(0); MAX_EXPR_ARITY + 1] }], vec![text_op(ExprId(1))]),
-    make_tpl(vec![ExprNode::Literal(0.into()), ExprNode::List(vec![ExprId(0); 65_536])], vec![text_op(ExprId(1))]),
-  );
-  let (chunk, mut nested_exprs, mut cur, mut acc_peak) = ((MAX_EXPR_ARITY / 2).max(1), vec![ExprNode::Literal(1.into())], ExprId(0), 1usize);
-  while acc_peak <= MAX_EXPR_STACK {
-    let mut items = vec![ExprId(0); chunk - 1];
-    items.push(cur);
-    cur = ExprId(nested_exprs.len() as u32);
-    nested_exprs.push(ExprNode::List(items));
-    acc_peak += chunk - 1;
+  // Deserialized bytecode exceeding MAX_EXPR_ARITY or MAX_EXPR_STACK must be rejected with Codec error.
+  for bad in [
+    wire_tpl(
+      0,
+      WireExecProgram {
+        ops: vec![WireExecOp::WriteExpr { prog_idx: 0, ctx: Some(EscapeContext::Text), span: 0 }],
+        expr_instrs: vec![WireExprInstr::MakeList((MAX_EXPR_ARITY + 1) as u32)],
+        expr_progs: vec![((0, 1), 1, 1, 1)],
+        root_range: (0, 1),
+        ..Default::default()
+      },
+    ),
+    wire_tpl(
+      0,
+      WireExecProgram {
+        pool: "f".into(),
+        ops: vec![WireExecOp::WriteExpr { prog_idx: 0, ctx: Some(EscapeContext::Text), span: 0 }],
+        expr_instrs: vec![WireExprInstr::Call((0, 1), (MAX_EXPR_ARITY + 1) as u32)],
+        expr_progs: vec![((0, 1), 1, 1, 1)],
+        root_range: (0, 1),
+        ..Default::default()
+      },
+    ),
+    wire_tpl(
+      0,
+      WireExecProgram {
+        ops: vec![WireExecOp::WriteExpr { prog_idx: 0, ctx: Some(EscapeContext::Text), span: 0 }],
+        expr_instrs: vec![WireExprInstr::PushInt(0)],
+        expr_progs: vec![((0, 1), 1, 1, (MAX_EXPR_STACK + 1) as u16)],
+        root_range: (0, 1),
+        ..Default::default()
+      },
+    ),
+    wire_tpl(
+      0,
+      WireExecProgram {
+        ops: vec![WireExecOp::WriteExpr { prog_idx: 0, ctx: Some(EscapeContext::Text), span: 0 }],
+        expr_instrs: vec![WireExprInstr::StackOverflowErr],
+        expr_progs: vec![((0, 1), 1, 1, 1)],
+        root_range: (0, 1),
+        ..Default::default()
+      },
+    ),
+  ] {
+    assert_wire_codec_err(&bad);
   }
-  let (nested_overflow_tpl, n) = (make_tpl(nested_exprs.clone(), vec![text_op(cur)]), nested_exprs.len());
-  let remap = |id: ExprId| ExprId((n - 1 - id.0 as usize) as u32);
-  let rev_overflow_tpl = make_tpl(
-    nested_exprs.iter().rev().map(|node| if let ExprNode::List(xs) = node { ExprNode::List(xs.iter().copied().map(remap).collect()) } else { node.clone() }).collect(),
-    vec![text_op(remap(cur))],
-  );
-  [&over_list_tpl, &over_call_tpl, &nested_overflow_tpl, &rev_overflow_tpl].into_iter().for_each(assert_codec_err);
-  [&manual_65536, &nested_overflow_tpl].into_iter().for_each(|bad| assert_depth_err(render_to_string(bad, &HashMap::new(), &RenderContext::new()), Some(MAX_EXPR_STACK)));
   let mut host_ctx = RenderContext::new();
   host_ctx.hosts = Arc::new(HostRegistry::from([
     ("zero_slice".into(), HostEntry::Slice(Arc::new(|args| Ok(TemplateValue::Int(if args.is_empty() { 7 } else { -1 }))))),
@@ -762,40 +916,74 @@ fn bound_vm_stack_depth_and_expression_arity_regressions() {
 
 #[test]
 fn bound_expanded_expr_dag_and_bytecode_count() {
-  let build_binary_dag = |nodes: usize| -> Vec<ExprNode> {
-    std::iter::once(ExprNode::Literal(1.into())).chain((1..nodes).map(|i| ExprNode::Binary { op: BinOp::Add, left: ExprId((i - 1) as u32), right: ExprId((i - 1) as u32) })).collect()
-  };
-  let (dag32, remap) = (build_binary_dag(32), |id: ExprId| ExprId((31 - id.0 as usize) as u32));
-  let (dag32_tpl, rev_dag32_tpl, dead_dag_tpl) = (
-    make_tpl(dag32.clone(), vec![text_op(ExprId(31))]),
-    make_tpl(
-      dag32.iter().rev().map(|n| if let ExprNode::Binary { op, left, right } = n { ExprNode::Binary { op: *op, left: remap(*left), right: remap(*right) } } else { n.clone() }).collect(),
-      vec![text_op(ExprId(0))],
-    ),
-    make_tpl(dag32, vec![text_op(ExprId(0))]),
-  );
-  let (dag10, reps) = (build_binary_dag(10), MAX_EXPR_NODES / 1023 + 1);
-  let (repeated_ops_tpl, mut repeated_fm_tpl) = (make_tpl(dag10.clone(), vec![text_op(ExprId(9)); reps]), make_tpl(dag10, vec![text_op(ExprId(0))]));
-  repeated_fm_tpl.fm_slots = reps as u32;
-  repeated_fm_tpl.frontmatter = Some(Frontmatter { imports: Vec::new(), bindings: (0..reps).map(|i| (i as u32, ExprId(9), SourceSpan::default())).collect() });
-  for bad in [&dag32_tpl, &rev_dag32_tpl, &dead_dag_tpl, &repeated_ops_tpl, &repeated_fm_tpl] {
-    assert_codec_err(bad);
+  // Malformed ExecProgram wire payloads: cycle in ops, out-of-bounds pool/UTF-8 span, out-of-bounds OpRange,
+  // out-of-bounds prop_order, under-reported batch cost, and excessive nesting depth.
+  assert_wire_codec_err(&wire_tpl(
+    0,
+    WireExecProgram {
+      ops: vec![WireExecOp::Cond(0)],
+      expr_instrs: vec![WireExprInstr::PushBool(true)],
+      expr_progs: vec![((0, 1), 1, 1, 1)],
+      root_range: (0, 1),
+      conds: vec![(vec![(0, 0, (0, 1))], (0, 0), 0)],
+      ..Default::default()
+    },
+  ));
+  // Out-of-bounds pool span and mid-UTF8 char-boundary span
+  for bad_span in [(0, 10), (1, 1)] {
+    assert_wire_codec_err(&wire_tpl(0, WireExecProgram { pool: "é".into(), ops: vec![WireExecOp::StaticHtml(bad_span)], root_range: (0, 1), ..Default::default() }));
   }
-  assert!(matches!(render_to_string(&dag32_tpl, &HashMap::new(), &RenderContext::new()), Err(TemplateError::Codec(_))));
+  // Out-of-bounds OpRange and invalid prop_order
+  assert_wire_codec_err(&wire_tpl(0, WireExecProgram { root_range: (0, 5), ..Default::default() }));
+  assert_wire_codec_err(&wire_tpl(
+    0,
+    WireExecProgram {
+      pool: "Carda".into(),
+      ops: vec![WireExecOp::ComponentCall(0)],
+      root_range: (0, 1),
+      components: vec![WireComponentExec { name: (0, 4), props: vec![((4, 1), WireFastPropArg::Static(TemplateValue::Int(1)))], prop_order: Some(Box::new([9])), ..Default::default() }],
+      ..Default::default()
+    },
+  ));
+  // Excessive expression depth and excessive Cond nesting depth fail with DepthExceeded
+  let deep_expr = wire_tpl(
+    0,
+    WireExecProgram {
+      ops: vec![WireExecOp::WriteExpr { prog_idx: 0, ctx: Some(EscapeContext::Text), span: 0 }],
+      expr_instrs: vec![WireExprInstr::PushBool(true)],
+      expr_progs: vec![((0, 1), 1, (MAX_EXEC_BUILD_DEPTH + 1) as u16, 1)],
+      root_range: (0, 1),
+      ..Default::default()
+    },
+  );
+  assert!(matches!(
+    CompiledTemplate::from_postcard_with_limits(&deep_expr, &VmLimits { max_depth: MAX_EXEC_BUILD_DEPTH, ..VmLimits::default() }),
+    Err(TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit: MAX_EXEC_BUILD_DEPTH }, .. })
+  ));
+  let mut cond_ops = Vec::new();
+  let mut conds = Vec::new();
+  for i in 0..=MAX_EXEC_BUILD_DEPTH {
+    cond_ops.push(WireExecOp::Cond(i as u32));
+    let next_range = if i == MAX_EXEC_BUILD_DEPTH { (0, 0) } else { ((i + 1) as u32, (i + 2) as u32) };
+    conds.push((vec![(0, 0, next_range)], (0, 0), 0));
+  }
+  let deep_cond =
+    wire_tpl(0, WireExecProgram { ops: cond_ops, expr_instrs: vec![WireExprInstr::PushBool(true)], expr_progs: vec![((0, 1), 1, 1, 1)], root_range: (0, 1), conds, ..Default::default() });
+  assert!(matches!(
+    CompiledTemplate::from_postcard_with_limits(&deep_cond, &VmLimits { max_depth: MAX_EXEC_BUILD_DEPTH, ..VmLimits::default() }),
+    Err(TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit: MAX_EXEC_BUILD_DEPTH }, .. })
+  ));
   let compiled = compile(
     "---\nconst doubled = count * 2;\nconst label = active ? \"on\" : \"off\";\n---\n<section data-state={label}><h1>{title}</h1><p>{doubled + 1}</p>{#each items as item, idx}<span>{idx}:{item}</span>{/each}</section>",
   );
+  // Cloning CompiledTemplate shares the same Arc<ExecProgram> pointer in O(1) with zero re-lowering.
+  let cloned = compiled.clone();
+  assert!(compiled.shares_exec_program(&cloned));
   let decoded = CompiledTemplate::from_postcard(&compiled.to_postcard().unwrap()).unwrap();
+  assert_eq!(decoded, compiled);
   let p = props([("title", "Cordis".into()), ("count", 21.into()), ("active", true.into()), ("items", TemplateValue::List(vec!["a".into(), "b".into()]))]);
   let expected = "<section data-state=\"on\"><h1>Cordis</h1><p>43</p><span>0:a</span><span>1:b</span></section>";
   assert_eq!((render_to_string(&compiled, &p, &RenderContext::new()).unwrap(), render_to_string(&decoded, &p, &RenderContext::new()).unwrap()), (expected.into(), expected.into()));
-  let not_chain = |n: usize| make_tpl(std::iter::once(ExprNode::Literal(true.into())).chain((0..n).map(|i| ExprNode::Not(ExprId(i as u32)))).collect(), vec![text_op(ExprId(n as u32))]);
-  let ok_ctx = ctx_with_limits(|l| l.max_depth = MAX_EXEC_BUILD_DEPTH);
-  assert_eq!(render_to_string(&not_chain(MAX_EXEC_BUILD_DEPTH - 1), &HashMap::new(), &ok_ctx).unwrap(), if (MAX_EXEC_BUILD_DEPTH - 1).is_multiple_of(2) { "true" } else { "false" });
-  let ops = (0..=MAX_EXEC_BUILD_DEPTH).fold(vec![IrOp::StaticHtml("ok".into())], |ops, _| vec![IrOp::Conditional { branches: vec![(ExprId(0), SourceSpan::default(), ops)], else_ops: Vec::new() }]);
-  for bad in [not_chain(MAX_EXEC_BUILD_DEPTH), make_tpl(vec![ExprNode::Not(ExprId(0))], vec![text_op(ExprId(0))]), make_tpl(vec![ExprNode::Literal(true.into())], ops)] {
-    assert_depth_err(render_to_string(&bad, &HashMap::new(), &ok_ctx), Some(MAX_EXEC_BUILD_DEPTH));
-  }
 }
 
 #[tokio::test]

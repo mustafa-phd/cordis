@@ -80,7 +80,7 @@ fn perf_bench_all() {
   {
     let compiler = TemplateCompiler::new();
     let src = complex_template_source();
-    bench_sync("compile_complex", 100, 3_000, || compiler.compile(src).unwrap().ops.len());
+    bench_sync("compile_complex", 100, 3_000, || compiler.compile(src).unwrap().op_count());
   }
 
   // 3. render_expr_heavy: expression evaluation (arithmetic, comparisons, string concat, ternary, locals, props)
@@ -316,7 +316,7 @@ import C2 from "../components/c2.cordis"
   {
     let tpl = TemplateCompiler::new().compile(complex_template_source()).unwrap();
     let encoded = tpl.to_postcard().unwrap();
-    bench_sync("postcard_decode_validate", 100, 5_000, || CompiledTemplate::from_postcard(&encoded).unwrap().ops.len());
+    bench_sync("postcard_decode_validate", 100, 5_000, || CompiledTemplate::from_postcard(&encoded).unwrap().op_count());
   }
 
   println!("====================================================================\n");
