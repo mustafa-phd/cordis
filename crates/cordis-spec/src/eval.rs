@@ -345,10 +345,8 @@ pub struct CompiledSchema {
   bitmasks: Vec<u64>,
   fields: Vec<CompiledField>,
   defaults: Vec<(u32, ConfigValue, u8)>,
-  unions: Vec<(Span, bool, u8, [u32; 6], u32, u32)>,
+  unions: Vec<(Span, bool, u8, [u32; 6], u32)>,
   union_tags: Vec<(Span, u64, CompiledStrSet)>,
-  union_buckets: Vec<[Span; 6]>,
-  union_bucket_vars: Vec<u32>,
   variants: Vec<(u32, u8)>,
   str_rules: Vec<(usize, usize, Option<StringFormat>, Option<CompiledStrSet>)>,
   vals: Vec<ConfigValue>,
@@ -511,17 +509,6 @@ impl CompiledSchema {
       });
       u.2 = all;
       u.3 = std::array::from_fn(|k| (((all & !twice) & (1u8 << k)) != 0).then(|| self.variants[s..e].iter().find_map(|&(v, m)| ((m & (1u8 << k)) != 0).then_some(v))).flatten().unwrap_or(NO_IDX));
-      if (twice & 63) != 0 {
-        let buckets = std::array::from_fn(|k| {
-          if (twice & (1u8 << k)) == 0 {
-            return (0, 0);
-          }
-          let bs = self.union_bucket_vars.len() as u32;
-          self.union_bucket_vars.extend(self.variants[s..e].iter().filter_map(|&(v, m)| ((m & (1u8 << k)) != 0).then_some(v)));
-          (bs, self.union_bucket_vars.len() as u32)
-        });
-        u.5 = push_idx(&mut self.union_buckets, buckets);
-      }
     }
   }
   fn propagate_has_defaults(&mut self) {
@@ -636,7 +623,7 @@ impl CompiledSchema {
         });
         let fm = if tag_idx != NO_IDX { 32 } else { 0 };
         let (vspan, any_def) = self.compile_variants(variants, depth + 1, fm, defs, hr)?;
-        (CompiledNode::Union(push_idx(&mut self.unions, (vspan, matches!(schema.kind(), SchemaKind::OneOf { .. }), fm, [NO_IDX; 6], tag_idx, NO_IDX))), any_def)
+        (CompiledNode::Union(push_idx(&mut self.unions, (vspan, matches!(schema.kind(), SchemaKind::OneOf { .. }), fm, [NO_IDX; 6], tag_idx))), any_def)
       }
       SchemaKind::AllOf { variants } => self.compile_variants(variants, depth + 1, 63, defs, hr).map(|(v, hd)| (CompiledNode::AllOf(v), hd))?,
       SchemaKind::Tuple { prefix_items, rest, min_items, max_items, unique_items, contains, min_contains, max_contains } => {
@@ -929,7 +916,7 @@ impl CompiledSchema {
   }
   fn eval_union<const SILENT: bool, M: EvalMode>(&self, uid: u32, v: &ConfigValue, d: usize, steps: &mut usize) -> Result<M, EvalErr> {
     consume_step(steps)?;
-    let ((vspan, exclusive, all_mask, unique_by_kind, tag_idx, buckets_idx), cd) = (&self.unions[uid as usize], d + 1);
+    let ((vspan, exclusive, all_mask, unique_by_kind, tag_idx), cd) = (&self.unions[uid as usize], d + 1);
     let at_limit = cd >= MAX_SCHEMA_DEPTH;
     let try_m = |var: u32, steps: &mut usize| -> Result<M, EvalErr> {
       if !M::RESOLVE { self.eval_val::<true>(var, v, cd, steps).map(|()| M::default()) } else { self.eval_node::<true, M>(var, v, cd, steps) }
@@ -978,16 +965,20 @@ impl CompiledSchema {
     if !at_limit && (*all_mask & vbit) == 0 {
       return self.union_none::<SILENT, M>(*vspan, v, d, steps);
     }
-    let mut matched = None::<M>;
-    let mut step_var = |idx: usize, var: u32, steps: &mut usize| -> Result<Option<M>, EvalErr> {
-      if idx > 0 {
+    let (mut matched, mut tried) = (None::<M>, 0usize);
+    for &(var, mask) in self.variant_slice(*vspan) {
+      if !at_limit && (mask & vbit) == 0 {
+        continue;
+      }
+      if tried > 0 {
         consume_step(steps)?;
       }
+      tried += 1;
       match try_m(var, steps) {
         Ok(m) => {
           if matched.is_none() {
             if !*exclusive {
-              return Ok(Some(m));
+              return Ok(m);
             }
             matched = Some(m);
           } else if *exclusive {
@@ -996,21 +987,6 @@ impl CompiledSchema {
         }
         Err(e) if e.is_fatal() => return Err(e),
         Err(_) => {}
-      }
-      Ok(None)
-    };
-    if !at_limit && *buckets_idx != NO_IDX {
-      let (bs, be) = self.union_buckets[*buckets_idx as usize][kidx];
-      for (i, &var) in self.union_bucket_vars[bs as usize..be as usize].iter().enumerate() {
-        if let Some(m) = step_var(i, var, steps)? {
-          return Ok(m);
-        }
-      }
-    } else {
-      for (i, &(var, _)) in self.variant_slice(*vspan).iter().enumerate() {
-        if let Some(m) = step_var(i, var, steps)? {
-          return Ok(m);
-        }
       }
     }
     if let Some(m) = matched { Ok(m) } else { self.union_none::<SILENT, M>(*vspan, v, d, steps) }
