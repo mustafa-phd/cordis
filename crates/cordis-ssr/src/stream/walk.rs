@@ -158,6 +158,10 @@ impl WalkBudget {
     self.ns.reset();
   }
   #[inline(always)]
+  pub(super) fn in_rawtext(&self) -> bool {
+    self.rawtext_depth != 0 || self.in_plaintext
+  }
+  #[inline(always)]
   fn suppresses_nonce(&self) -> bool {
     self.in_plaintext || self.nonce_suppress_depth > 0 || self.foreign_raw_depth > 0
   }
@@ -180,11 +184,16 @@ impl WalkBudget {
     }
   }
   #[inline(always)]
-  fn enter_element(&mut self, tag: &str, flags: TagFlags, attrs: &Attrs, track_rawtext: bool, track_ctx: bool) -> u8 {
+  fn enter_element(&mut self, tag: &str, flags: TagFlags, attrs: &Attrs, track_rawtext: bool, track_ctx: bool, skip_close: bool) -> u8 {
     if !track_ctx {
-      if track_rawtext && flags.has(TagFlags::RAWTEXT_OR_RCDATA | TagFlags::NOSCRIPT) {
-        self.rawtext_depth += 1;
-        return EXIT_RAWTEXT;
+      if track_rawtext {
+        if flags.has(TagFlags::PLAINTEXT) {
+          self.in_plaintext = true;
+        }
+        if !skip_close && flags.has(TagFlags::RAWTEXT_OR_RCDATA | TagFlags::NOSCRIPT) {
+          self.rawtext_depth += 1;
+          return EXIT_RAWTEXT;
+        }
       }
       return 0;
     }
@@ -193,7 +202,7 @@ impl WalkBudget {
     }
     let mut close_flags = 0u8;
     let in_foreign = self.ns.in_foreign();
-    if track_rawtext && (if in_foreign { flags.has(TagFlags::SCRIPT_OR_STYLE) } else { flags.has(TagFlags::RAWTEXT_OR_RCDATA | TagFlags::NOSCRIPT) }) {
+    if !skip_close && track_rawtext && (if in_foreign { flags.has(TagFlags::SCRIPT_OR_STYLE) } else { flags.has(TagFlags::RAWTEXT_OR_RCDATA | TagFlags::NOSCRIPT) }) {
       self.rawtext_depth += 1;
       close_flags |= EXIT_RAWTEXT;
     }
@@ -219,10 +228,10 @@ impl WalkBudget {
     }
     if flags.has(TagFlags::PLAINTEXT) {
       self.in_plaintext = true;
-    } else if flags.has(TagFlags::RAWTEXT_OR_RCDATA) {
+    } else if !skip_close && flags.has(TagFlags::RAWTEXT_OR_RCDATA) {
       self.nonce_suppress_depth += 1;
       close_flags |= EXIT_NONCE_SUPPRESS;
-    } else if !self.ns.is_root() || flags.has(TagFlags::SPECIAL_TMPL) {
+    } else if !skip_close && (!self.ns.is_root() || flags.has(TagFlags::SPECIAL_TMPL)) {
       let pending = self.ns.hit(true, tag.as_bytes());
       if matches!(pending, TagPending::OpenNs(_)) {
         self.ns.apply_ns_pending(pending, false, false);
@@ -508,7 +517,7 @@ impl WalkMode for OooWalk<'_, '_, '_> {
   fn on_async<T: TmplSink>(
     &mut self, fb_node: Option<Html>, err_fb: Option<Box<Html>>, content: SuspFut, out: &mut String, tmpl: &mut T, budget: &mut WalkBudget,
   ) -> Option<(Option<Html>, Option<u64>)> {
-    let slot_id = match self.pend.as_deref_mut().filter(|_| budget.rawtext_depth == 0) {
+    let slot_id = match self.pend.as_deref_mut().filter(|_| !budget.in_rawtext()) {
       Some((v, nid)) => {
         let id = push_pend(v, nid, err_fb, content, budget)?;
         emit_slot_marker(tmpl, out, self.id_prefix, id);
@@ -657,7 +666,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
         if !T::HAS_TMPL && flags.has(TagFlags::HEAD) && self.mode.on_head_tag(tag, std::mem::take(ch), self.out, self.budget) {
           return;
         }
-        let close_flags = if skip_close { 0 } else { self.budget.enter_element(tag, flags, attrs, self.mode.track_rawtext(), track_ctx) };
+        let close_flags = self.budget.enter_element(tag, flags, attrs, self.mode.track_rawtext(), track_ctx, skip_close);
         if depth == 0 && !skip_close {
           self.stack.push(Frame::Close(tag, flags, close_flags));
         }

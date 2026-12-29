@@ -7722,3 +7722,66 @@ fn ppr_validate_nonce_offsets_rejects_foreign_cdata_comment_decl_and_nested_scri
     assert_both_err(html, vec![off], label);
   }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn sticky_plaintext_blocks_subsequent_slots_and_suppresses_ooo_slot_nonces() {
+  use cordis_ssr::{PostponedSlots, RenderOptions, StreamingMode, prerender, resume};
+
+  let nonce = "pt_st1cky_n0nc3_42";
+
+  // 1. Sibling Suspense after </plaintext> must be blocked in OOO streaming (with and without options).
+  let make_ooo_plaintext_page = || {
+    document(
+      "en",
+      h("head").child(title("Plaintext OOO Slot Block")),
+      h("body").child(h("plaintext").text("raw")).child(suspense(h("span").text("pt_susp_fb"), async { h("span").text("pt_susp_resolved") })),
+    )
+  };
+  let ooo_plain = drain_html_stream(render_stream(make_ooo_plaintext_page())).await.expect("ooo stream without options");
+  assert!(ooo_plain.contains("<plaintext>raw</plaintext><span>pt_susp_fb</span>"), "OOO stream without options must render fallback inline after plaintext:\n{ooo_plain}");
+  assert!(!ooo_plain.contains("cordis-s-"), "OOO stream without options must not emit slot marker after plaintext:\n{ooo_plain}");
+  assert!(!ooo_plain.contains("pt_susp_resolved"), "OOO stream without options must not resolve slot after plaintext:\n{ooo_plain}");
+
+  let ooo_opts = drain_html_stream(render_stream_with_options(make_ooo_plaintext_page(), RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::OutOfOrder)))
+    .await
+    .expect("ooo stream with nonce");
+  assert!(ooo_opts.contains("<plaintext>raw</plaintext><span>pt_susp_fb</span>"), "OOO stream with nonce must render fallback inline after plaintext:\n{ooo_opts}");
+  assert!(!ooo_opts.contains("cordis-s-"), "OOO stream with nonce must not emit slot marker after plaintext:\n{ooo_opts}");
+  assert!(!ooo_opts.contains("pt_susp_resolved"), "OOO stream with nonce must not resolve slot after plaintext:\n{ooo_opts}");
+
+  // 2. Sibling Postponed after </plaintext> must be blocked in PPR prerender.
+  let ppr_page = document("en", h("head").child(title("Plaintext PPR Slot Block")), h("body").child(h("plaintext").text("raw")).child(postpone("blocked_after_pt", h("span").text("pt_ppr_fb"))));
+  let state = prerender(ppr_page).await.expect("prerender after plaintext");
+  state.validate().expect("PostponedState::validate() must succeed");
+  assert!(state.slots().is_empty(), "Postponed sibling after <plaintext> must be blocked, got {:?}", state.slots());
+  assert!(state.prelude().contains("<plaintext>raw</plaintext><span>pt_ppr_fb</span>"), "PPR prelude must render fallback inline after plaintext:\n{}", state.prelude());
+  assert!(!state.prelude().contains("cordis-s-"), "PPR prelude must not emit slot marker after plaintext:\n{}", state.prelude());
+  let resumed = drain_html_stream(resume(&state, PostponedSlots::new(), RenderOptions::new().with_nonce(nonce))).await.expect("resume");
+  assert!(resumed.contains("<plaintext>raw</plaintext><span>pt_ppr_fb</span>"), "resumed output must keep inline fallback:\n{resumed}");
+
+  // 3. Sticky <plaintext> inside an OOO resolved Suspense slot (WithTmpl, skip_close == true)
+  //    must suppress nonces on children and following siblings while hoisted head scripts still get nonces.
+  let ooo_slot_pt = document(
+    "en",
+    h("head").child(title("OOO Slot Plaintext Nonce")),
+    h("body").child(suspense(h("span").text("loading"), async {
+      Html::Fragment(vec![
+        head([h("script").text("slot_hoisted_head_ok")]),
+        h("plaintext").child(h("script").text("slot_pt_child_s")),
+        h("script").text("slot_pt_sibling_s"),
+        h("style").text("slot_pt_sibling_c"),
+      ])
+    })),
+  );
+  let slot_html =
+    drain_html_stream(render_stream_with_options(ooo_slot_pt, RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::OutOfOrder))).await.expect("ooo slot with plaintext");
+  assert!(!slot_html.contains(&format!(r#"<script nonce="{nonce}">slot_pt_child_s</script>"#)), "OOO slot plaintext child leaked nonce:\n{slot_html}");
+  assert!(!slot_html.contains(&format!(r#"<script nonce="{nonce}">slot_pt_sibling_s</script>"#)), "OOO slot script sibling after plaintext leaked nonce:\n{slot_html}");
+  assert!(!slot_html.contains(&format!(r#"<style nonce="{nonce}">slot_pt_sibling_c</style>"#)), "OOO slot style sibling after plaintext leaked nonce:\n{slot_html}");
+  assert!(
+    slot_html.contains("&lt;plaintext><script>slot_pt_child_s</script><script>slot_pt_sibling_s</script><style>slot_pt_sibling_c</style>"),
+    "OOO slot plaintext body missing un-nonced tags:\n{slot_html}"
+  );
+  assert!(slot_html.contains(&format!(r#"<script nonce="{nonce}">slot_hoisted_head_ok</script>"#)), "OOO slot hoisted head script must still be nonced:\n{slot_html}");
+}
