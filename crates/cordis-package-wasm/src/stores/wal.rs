@@ -1,7 +1,9 @@
 use super::{KvBackend, KvBatchMutation, KvLoadedEntry, KvLoadedState, KvMutation};
+use crate::safe_open::{CapDir, SafeOpenOptions, create_dir_all_leaf_nofollow, has_trailing_separator, open_file_nofollow_in_dir};
 use cordis_core::lock::lock;
 use cordis_integrity::fxhash::FxHashMap;
 use std::{
+  path::{Component, Path, PathBuf},
   sync::{
     Mutex,
     atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
@@ -33,7 +35,9 @@ struct WalFileState {
   compaction_aborted: bool,
 }
 pub struct PostcardWalBackend {
-  path: std::path::PathBuf,
+  path: PathBuf,
+  parent_dir: CapDir,
+  file_name: PathBuf,
   inner: Mutex<WalFileState>,
   compact_mu: Mutex<()>,
   created_at: Instant,
@@ -49,16 +53,56 @@ pub struct PostcardWalBackend {
   fault_partial_write_bytes: AtomicUsize,
 }
 impl PostcardWalBackend {
-  pub fn open(path: impl Into<std::path::PathBuf>) -> Result<Self, String> {
+  fn validate_wal_leaf(path: &Path) -> Result<PathBuf, String> {
+    let raw = path.as_os_str().as_encoded_bytes();
+    let bad_tail = raw.is_empty()
+      || raw == b"."
+      || raw == b".."
+      || has_trailing_separator(path)
+      || raw.ends_with(b"/.")
+      || raw.ends_with(b"/..")
+      || (cfg!(windows) && (raw.ends_with(b"\\.") || raw.ends_with(b"\\..")));
+    if bad_tail {
+      return Err(format!("invalid KV WAL path {}: must end with a regular file name", path.display()));
+    }
+    match path.components().next_back() {
+      Some(Component::Normal(name)) => Ok(PathBuf::from(name)),
+      _ => Err(format!("invalid KV WAL path {}: must end with a regular file name", path.display())),
+    }
+  }
+  fn open_in_parent(parent_dir: &CapDir, file_name: &Path, opts: SafeOpenOptions) -> std::io::Result<std::fs::File> {
+    let file = open_file_nofollow_in_dir(parent_dir, file_name, opts)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+      return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("path {} is not a regular file", file_name.display())));
+    }
+    Ok(file)
+  }
+  fn open_wal_append_file(&self) -> std::io::Result<std::fs::File> {
+    Self::open_in_parent(&self.parent_dir, &self.file_name, SafeOpenOptions { read: true, ..SafeOpenOptions::append_create() })
+  }
+  fn open_wal_write_file(&self) -> std::io::Result<std::fs::File> {
+    Self::open_in_parent(&self.parent_dir, &self.file_name, SafeOpenOptions { write: true, ..SafeOpenOptions::default() })
+  }
+  #[cfg(unix)]
+  fn sync_parent_dir_best_effort(dir: &CapDir) {
+    if let Ok(dir_file) = dir.open_with(Path::new("."), &SafeOpenOptions::read_only().to_cap_options(true)) {
+      let _ = dir_file.sync_all();
+    }
+  }
+  pub fn open(path: impl Into<PathBuf>) -> Result<Self, String> {
     use std::io::Write;
     let path = path.into();
-    if let Some(parent) = path.parent()
-      && !parent.as_os_str().is_empty()
-    {
-      std::fs::create_dir_all(parent).map_err(|e| format!("failed to create WAL directory {}: {e}", parent.display()))?;
+    let file_name = Self::validate_wal_leaf(&path)?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let parent_dir = create_dir_all_leaf_nofollow(parent, None).map_err(|e| format!("failed to create WAL directory {}: {e}", parent.display()))?;
+    let mut file =
+      Self::open_in_parent(&parent_dir, &file_name, SafeOpenOptions { read: true, ..SafeOpenOptions::append_create() }).map_err(|e| format!("failed to open KV WAL {}: {e}", path.display()))?;
+    let meta = file.metadata().map_err(|e| format!("failed to stat KV WAL {}: {e}", path.display()))?;
+    if !meta.is_file() {
+      return Err(format!("failed to open KV WAL {}: path is not a regular file", path.display()));
     }
-    let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(&path).map_err(|e| format!("failed to open KV WAL {}: {e}", path.display()))?;
-    let mut file_bytes = file.metadata().map_err(|e| format!("failed to stat KV WAL {}: {e}", path.display()))?.len();
+    let mut file_bytes = meta.len();
     if file_bytes == 0 {
       file.write_all(KV_WAL_MAGIC).map_err(|e| format!("failed to write KV WAL header {}: {e}", path.display()))?;
       file.flush().map_err(|e| format!("failed to flush KV WAL header {}: {e}", path.display()))?;
@@ -66,6 +110,8 @@ impl PostcardWalBackend {
     }
     Ok(Self {
       path,
+      parent_dir,
+      file_name,
       inner: Mutex::new(WalFileState {
         file: Some(file),
         file_bytes,
@@ -215,13 +261,14 @@ impl PostcardWalBackend {
   fn write_compacted_file(&self, loaded_state: &KvLoadedState) -> Result<(), String> {
     use std::io::Write;
     let frames = Self::encode_snapshot_frames(loaded_state)?;
-    let tmp_path = {
+    let tmp_name = {
       let mut state = lock(&self.inner);
       state.compact_seq = state.compact_seq.wrapping_add(1);
-      let file_name = self.path.file_name().and_then(|n| n.to_str()).unwrap_or("kv.wal");
-      self.path.with_file_name(format!(".{file_name}.tmp.{}.{}", std::process::id(), state.compact_seq))
+      let file_name = self.file_name.to_string_lossy();
+      PathBuf::from(format!(".{file_name}.tmp.{}.{}", std::process::id(), state.compact_seq))
     };
-    let mut tmp = std::fs::OpenOptions::new().create_new(true).read(true).append(true).open(&tmp_path).map_err(|e| format!("failed to create KV WAL temp file {}: {e}", tmp_path.display()))?;
+    let mut tmp = Self::open_in_parent(&self.parent_dir, &tmp_name, SafeOpenOptions { read: true, append: true, ..SafeOpenOptions::write_create_new() })
+      .map_err(|e| format!("failed to create KV WAL temp file {}: {e}", self.path.with_file_name(&tmp_name).display()))?;
     let mut written_bytes = KV_WAL_MAGIC.len() as u64;
     let write_res: Result<(), String> = (|| {
       tmp.write_all(KV_WAL_MAGIC).map_err(|e| format!("failed to write KV WAL temp header: {e}"))?;
@@ -233,7 +280,7 @@ impl PostcardWalBackend {
     })();
     if let Err(err) = write_res {
       drop(tmp);
-      let _ = std::fs::remove_file(&tmp_path);
+      let _ = self.parent_dir.remove_file(&tmp_name);
       return Err(err);
     }
     let mut state = lock(&self.inner);
@@ -243,7 +290,7 @@ impl PostcardWalBackend {
       state.compaction_delta_bytes = 0;
       drop(state);
       drop(tmp);
-      let _ = std::fs::remove_file(&tmp_path);
+      let _ = self.parent_dir.remove_file(&tmp_name);
       return Err("KV WAL compaction aborted: buffered compaction deltas exceeded byte cap".to_owned());
     }
     let deltas = state.compaction_deltas.take().unwrap_or_default();
@@ -265,15 +312,18 @@ impl PostcardWalBackend {
     })();
     if let Err(err) = finalize_res {
       drop(tmp);
-      let _ = std::fs::remove_file(&tmp_path);
+      let _ = self.parent_dir.remove_file(&tmp_name);
       return Err(err);
     }
     #[cfg(unix)]
     {
-      if let Err(e) = std::fs::rename(&tmp_path, &self.path) {
+      if let Err(e) = self.parent_dir.rename(&tmp_name, &self.parent_dir, &self.file_name) {
         drop(tmp);
-        let _ = std::fs::remove_file(&tmp_path);
+        let _ = self.parent_dir.remove_file(&tmp_name);
         return Err(format!("failed to commit compacted KV WAL {}: {e}", self.path.display()));
+      }
+      if self.sync_on_write.load(Ordering::Acquire) {
+        Self::sync_parent_dir_best_effort(&self.parent_dir);
       }
       state.file = Some(tmp);
     }
@@ -281,12 +331,12 @@ impl PostcardWalBackend {
     {
       drop(tmp);
       state.file = None;
-      if let Err(e) = std::fs::rename(&tmp_path, &self.path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        state.file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(&self.path).ok();
+      if let Err(e) = self.parent_dir.rename(&tmp_name, &self.parent_dir, &self.file_name) {
+        let _ = self.parent_dir.remove_file(&tmp_name);
+        state.file = self.open_wal_append_file().ok();
         return Err(format!("failed to commit compacted KV WAL {}: {e}", self.path.display()));
       }
-      let reopened = std::fs::OpenOptions::new().create(true).read(true).append(true).open(&self.path).map_err(|e| format!("failed to reopen compacted KV WAL {}: {e}", self.path.display()))?;
+      let reopened = self.open_wal_append_file().map_err(|e| format!("failed to reopen compacted KV WAL {}: {e}", self.path.display()))?;
       state.file = Some(reopened);
     }
     state.file_bytes = written_bytes;
@@ -496,11 +546,11 @@ impl KvBackend for PostcardWalBackend {
       return Err(format!("corrupt KV WAL {}: incomplete multi-chunk snapshot at EOF", self.path.display()));
     }
     if truncated {
-      if let Ok(trunc_file) = std::fs::OpenOptions::new().write(true).open(&self.path) {
+      if let Ok(trunc_file) = self.open_wal_write_file() {
         let _ = trunc_file.set_len(offset as u64);
       }
       state.file = None;
-      let reopened = std::fs::OpenOptions::new().create(true).read(true).append(true).open(&self.path).map_err(|e| format!("failed to reopen KV WAL {}: {e}", self.path.display()))?;
+      let reopened = self.open_wal_append_file().map_err(|e| format!("failed to reopen KV WAL {}: {e}", self.path.display()))?;
       state.file = Some(reopened);
     }
     state.file_bytes = offset as u64;

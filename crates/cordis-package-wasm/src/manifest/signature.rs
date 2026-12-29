@@ -175,7 +175,13 @@ pub fn verify_wasm_envelope(
 pub fn verify_wasm_envelope_with_digest_at(
   store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>, now_unix_secs: u64,
 ) -> Result<VerifiedWasmArtifact, WasmHostError> {
-  verify_wasm_envelope_with_precomputed_digest_at(store, actual, env, expected_name, expected_manifest.map(|m| m.name.as_str()), expected_manifest.map(manifest_canonical_digest), now_unix_secs, None)
+  verify_wasm_envelope_with_precomputed_digest_at(
+    store,
+    env,
+    ExpectedWasmArtifact { digest: actual, name: expected_name, manifest_name: expected_manifest.map(|m| m.name.as_str()), manifest_digest: expected_manifest.map(manifest_canonical_digest) },
+    now_unix_secs,
+    None,
+  )
 }
 fn map_trust_store_err(err: IntegrityError, key_id: Blake3Hash) -> WasmHostError {
   match err {
@@ -230,7 +236,13 @@ pub(crate) fn verify_wasm_envelope_cached_with_precomputed_digest(
   store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest_name: Option<&str>, expected_manifest_digest: Option<Blake3Hash>,
   sig_cache: &std::sync::Mutex<cordis_core::LruCache<VerifiedSigCacheKey, ()>>,
 ) -> Result<VerifiedWasmArtifact, WasmHostError> {
-  verify_wasm_envelope_with_precomputed_digest_at(store, actual, env, expected_name, expected_manifest_name, expected_manifest_digest, now_unix_secs()?, Some(sig_cache))
+  verify_wasm_envelope_with_precomputed_digest_at(
+    store,
+    env,
+    ExpectedWasmArtifact { digest: actual, name: expected_name, manifest_name: expected_manifest_name, manifest_digest: expected_manifest_digest },
+    now_unix_secs()?,
+    Some(sig_cache),
+  )
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn revalidate_cached_signer(store: &TrustStore, key_id: Blake3Hash, window: (Option<u64>, Option<u64>)) -> Result<(), WasmHostError> {
@@ -255,17 +267,23 @@ fn has_ext_ci(name: &str, exts: &[&str]) -> bool {
 fn trust_path_io_err(path: &Path, msg: impl std::fmt::Display) -> IntegrityError {
   IntegrityError::Io { path: path.display().to_string(), message: msg.to_string() }
 }
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct ExpectedWasmArtifact<'a> {
+  digest: Blake3Hash,
+  name: Option<&'a str>,
+  manifest_name: Option<&'a str>,
+  manifest_digest: Option<Blake3Hash>,
+}
 fn verify_wasm_envelope_with_precomputed_digest_at(
-  store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest_name: Option<&str>, expected_manifest_digest: Option<Blake3Hash>,
-  now_unix_secs: u64, #[cfg(not(target_arch = "wasm32"))] sig_cache: Option<&std::sync::Mutex<cordis_core::LruCache<VerifiedSigCacheKey, ()>>>, #[cfg(target_arch = "wasm32")] _sig_cache: Option<&()>,
+  store: &TrustStore, env: &WasmSignedEnvelope, expected: ExpectedWasmArtifact<'_>, now_unix_secs: u64,
+  #[cfg(not(target_arch = "wasm32"))] sig_cache: Option<&std::sync::Mutex<cordis_core::LruCache<VerifiedSigCacheKey, ()>>>, #[cfg(target_arch = "wasm32")] _sig_cache: Option<&()>,
 ) -> Result<VerifiedWasmArtifact, WasmHostError> {
   if env.version != WASM_SIGNATURE_ENVELOPE_VERSION {
     return Err(sig_err(format!("unsupported signature envelope version {} (expected {WASM_SIGNATURE_ENVELOPE_VERSION})", env.version)));
   }
   validate_validity_window(env.body.not_before, env.body.expires_at)?;
-  if actual != env.body.artifact_digest {
-    return Err(WasmHostError::DigestMismatch { expected: env.body.artifact_digest, actual });
+  if expected.digest != env.body.artifact_digest {
+    return Err(WasmHostError::DigestMismatch { expected: env.body.artifact_digest, actual: expected.digest });
   }
   let verify_direct = || {
     env
@@ -286,26 +304,26 @@ fn verify_wasm_envelope_with_precomputed_digest_at(
   #[cfg(target_arch = "wasm32")]
   verify_direct()?;
   check_validity_window_at(env.key_id, env.body.not_before, env.body.expires_at, now_unix_secs)?;
-  if let Some(exp) = expected_name.filter(|&e| env.body.plugin_name.as_deref() != Some(e)) {
+  if let Some(exp) = expected.name.filter(|&e| env.body.plugin_name.as_deref() != Some(e)) {
     return Err(WasmHostError::PluginNameMismatch { expected: exp.to_owned(), actual: env.body.plugin_name.clone() });
   }
-  match (env.body.manifest_digest, expected_manifest_digest) {
+  match (env.body.manifest_digest, expected.manifest_digest) {
     (Some(expected_md), Some(actual_md)) if expected_md == actual_md => {}
     (Some(_), Some(_)) | (None, Some(_)) => {
       return Err(WasmHostError::IntegrityMismatch {
-        plugin_name: expected_name.or(expected_manifest_name).unwrap_or("<unknown>").to_owned(),
+        plugin_name: expected.name.or(expected.manifest_name).unwrap_or("<unknown>").to_owned(),
         reason: "signature envelope manifest_digest does not match canonical manifest".into(),
       });
     }
     (Some(_), None) => {
       return Err(WasmHostError::IntegrityMismatch {
-        plugin_name: expected_name.or(env.body.plugin_name.as_deref()).unwrap_or("<unknown>").to_owned(),
+        plugin_name: expected.name.or(env.body.plugin_name.as_deref()).unwrap_or("<unknown>").to_owned(),
         reason: "signature envelope binds a manifest_digest but no manifest was provided".into(),
       });
     }
     (None, None) => {}
   }
-  Ok(VerifiedWasmArtifact { digest: actual, signer_key_id: Some(env.key_id) })
+  Ok(VerifiedWasmArtifact { digest: expected.digest, signer_key_id: Some(env.key_id) })
 }
 /// Reads a WASM artifact and its sidecars under optional `CapDir` confinement and verifies its
 /// ML-DSA-65 signature against `trust_store`.
@@ -344,7 +362,13 @@ pub fn verify_confined_wasm_artifact(
     expected_name.or_else(|| manifest.as_ref().map(|m| m.name.trim()).filter(|s| !s.is_empty())).or_else(|| bundle.wasm_path.file_stem().and_then(|s| s.to_str())).unwrap_or("<unknown>");
   reject_unbound_policy_overrides(manifest.as_ref(), &envelope, fallback_name)?;
   let check_md = manifest_digest.filter(|_| envelope.body.manifest_digest.is_some());
-  let verified = verify_wasm_envelope_with_precomputed_digest_at(trust_store, digest, &envelope, expected_name, manifest.as_ref().map(|m| m.name.as_str()), check_md, now_unix_secs()?, None)?;
+  let verified = verify_wasm_envelope_with_precomputed_digest_at(
+    trust_store,
+    &envelope,
+    ExpectedWasmArtifact { digest, name: expected_name, manifest_name: manifest.as_ref().map(|m| m.name.as_str()), manifest_digest: check_md },
+    now_unix_secs()?,
+    None,
+  )?;
   Ok(VerifiedWasmBundle {
     wasm_path: bundle.wasm_path,
     wasm_bytes: bundle.wasm_bytes,
