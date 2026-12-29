@@ -46,22 +46,17 @@ impl CookieOptions {
   cookie_opt_setters!(val: with_http_only(http_only: bool) => http_only; with_secure(secure: bool) => secure; with_partitioned(partitioned: bool) => partitioned);
 }
 #[inline]
-fn trim_quotes(s: &str) -> &str {
-  let b = s.as_bytes();
-  if b.first() == Some(&b'"') || b.last() == Some(&b'"') { s.trim_matches('"') } else { s }
-}
-#[inline]
 pub(crate) fn find_cookie_value<'a>(header: &'a str, name: &str) -> Option<&'a str> {
   header.split(';').find_map(|p| {
     let (k, v) = p.split_once('=')?;
-    (super::trim_http_ows(k) == name).then(|| trim_quotes(super::trim_http_ows(v)))
+    (super::trim_http_ows(k) == name).then(|| super::trim_http_ows(v).trim_matches('"'))
   })
 }
 pub fn parse_cookie_header_into(header: &str, out: &mut HashMap<String, String>) {
   (out.is_empty() && !header.is_empty()).then(|| out.reserve(header.as_bytes().iter().filter(|&&b| b == b';').count() + 1));
   for (k, v) in header.split(';').filter_map(|p| p.split_once('=')) {
     let n = super::trim_http_ows(k);
-    (!n.is_empty() && !out.contains_key(n)).then(|| out.insert(n.to_owned(), trim_quotes(super::trim_http_ows(v)).to_owned()));
+    (!n.is_empty() && !out.contains_key(n)).then(|| out.insert(n.to_owned(), super::trim_http_ows(v).trim_matches('"').to_owned()));
   }
 }
 #[inline]

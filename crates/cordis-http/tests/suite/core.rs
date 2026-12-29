@@ -1069,6 +1069,13 @@ http_test!(postcard_forms_and_deferred_builder_errors, {
   // Deferred builder errors
   expect_err_code(http.get("/never").bearer_auth("bad\r\ntoken").send().await, HttpErrorCode::ConfigError);
   expect_err_code(http.get("/never").basic_auth("user:colon", Some("pw")).send().await, HttpErrorCode::ConfigError);
+  let bad_http_cfg = HttpConfig::new().basic_auth("user:colon", Some("pw"));
+  let cfg_err = validate_http_config(&bad_http_cfg).unwrap_err();
+  assert!(cfg_err.message.contains("':'"), "expected colon validation error, got: {cfg_err}");
+  assert!(Http::register(&Context::new(), bad_http_cfg.clone()).is_err());
+  expect_err_code(http.extend(bad_http_cfg).get("/never").send().await, HttpErrorCode::ConfigError);
+  let bad_req_err = expect_err_code(http.request("/never", RequestConfig::new().basic_auth("user:colon", Some("pw"))).await, HttpErrorCode::ConfigError);
+  assert!(bad_req_err.to_string().contains("':'"), "expected colon error on RequestConfig, got: {bad_req_err}");
   expect_err_code(http.get("/never").query(&"bare-string").send().await, HttpErrorCode::ConfigError);
   #[cfg(feature = "json")]
   expect_err_code(http.post("/never").json(&FailingSerialize).send().await, HttpErrorCode::ConfigError);

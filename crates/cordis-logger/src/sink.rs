@@ -812,7 +812,6 @@ mod backend {
     bucket: Option<u64>,
     last_archive: Option<(u64, [u8; 16], usize, u64)>,
     archives: Option<VecDeque<CachedArchive>>,
-    max_scan_entries: usize,
     last_error: Arc<ErrorSlot>,
   }
   impl FileState {
@@ -913,7 +912,7 @@ mod backend {
           Err(e) => return Err(e),
         }
         if !std::mem::replace(&mut scanned, true) {
-          seq = scan_archives(&self.dir, &self.file_name, self.max_scan_entries)?.0.into_iter().filter(|((d, _, _), _)| d == &sb).map(|((_, s, _), _)| s).max().unwrap_or(seq).max(seq);
+          seq = scan_archives(&self.dir, &self.file_name, 16_384)?.0.into_iter().filter(|((d, _, _), _)| d == &sb).map(|((_, s, _), _)| s).max().unwrap_or(seq).max(seq);
         }
         seq = seq.checked_add(1).ok_or_else(|| invalid("archive sequence overflow"))?;
       }
@@ -923,7 +922,7 @@ mod backend {
       let (archives, truncated) = match self.archives.as_mut() {
         Some(a) => (a, false),
         None => {
-          let (entries, trunc) = scan_archives(&self.dir, &self.file_name, self.max_scan_entries)?;
+          let (entries, trunc) = scan_archives(&self.dir, &self.file_name, 16_384)?;
           let mut found: Vec<_> = entries.into_iter().filter_map(|(a, reg)| reg.then_some(a)).collect();
           found.sort_unstable_by_key(|a| (a.0, a.1));
           (self.archives.insert(VecDeque::from(found)), trunc)
@@ -943,7 +942,7 @@ mod backend {
       }
       if truncated {
         self.archives = None;
-        err.get_or_insert_with(|| io::Error::other(format!("archive scan truncated after {} entries", self.max_scan_entries)));
+        err.get_or_insert_with(|| io::Error::other("archive scan truncated after 16384 entries"));
       }
       err.map_or(Ok(()), Err)
     }
@@ -992,10 +991,6 @@ mod backend {
   }
   impl FileExporter {
     pub fn new(config: FileExporterConfig) -> io::Result<Self> {
-      Self::new_with_scan_limit_for_test(config, 16_384)
-    }
-    #[doc(hidden)]
-    pub fn new_with_scan_limit_for_test(config: FileExporterConfig, max_scan_entries: usize) -> io::Result<Self> {
       let (cap, max_bytes, (_, bms, limit)) = (config.exporter.queue_capacity, config.exporter.queue_max_bytes, config.rotation.parts());
       if limit == Some(0) || config.max_files == Some(0) || cap == 0 || max_bytes == 0 {
         return Err(invalid("rotation size, max_files, queue_capacity, and queue_max_bytes must be greater than 0"));
@@ -1015,7 +1010,6 @@ mod backend {
         bucket: None,
         last_archive: None,
         archives: None,
-        max_scan_entries,
         last_error: Arc::clone(&last_error),
       };
       state.open_in_dir(None)?;

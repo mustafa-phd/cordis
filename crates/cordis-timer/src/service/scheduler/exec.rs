@@ -34,6 +34,10 @@ pub(super) fn eval_oneshot_outcome(clock: &VirtualClock, ctx: &Context, state: &
   state.set_removal_reason(if err.is_none() { TimerRemovalReason::Completed } else { TimerRemovalReason::FailureStopped });
   err.is_none()
 }
+fn finalize_plan(state: &JobState, now: Instant, now_ms: i64, eff: Duration, logical: Option<Instant>, target_ms: Option<i64>, jitter_target: Option<i64>) -> RepeatPlan {
+  let (chunk, rem) = split_sleep_chunk(now, eff.saturating_add(compute_bounded_jitter(state, now_ms, jitter_target)));
+  RepeatPlan(chunk, rem, logical, target_ms)
+}
 pub(super) fn compute_delay_plan(state: &JobState, now: Instant, now_ms: i64, delay: Duration, logical: Option<Instant>, period_ms: Option<i64>) -> Option<RepeatPlan> {
   let mut target_ms = delay_to_ms(delay).and_then(|ms| now_ms.checked_add(ms));
   let Some(opts) = state.opts() else {
@@ -53,49 +57,31 @@ pub(super) fn compute_delay_plan(state: &JobState, now: Instant, now_ms: i64, de
       Some(p_ms) if !delay.is_zero() => cal.next_allowed_every_ms(ts, p_ms, opts.end_at_ms),
       _ => cal.next_allowed_ms(ts, opts.end_at_ms),
     };
-    let Some(allowed_ts) = allowed else {
-      state.set_next_run_ms(None);
-      return None;
-    };
+    let Some(allowed_ts) = allowed else { return (state.set_next_run_ms(None), None).1 };
     if allowed_ts != ts {
-      target_ms = Some(allowed_ts);
-      eff = Duration::from_millis(allowed_ts.saturating_sub(now_ms).max(0) as u64);
+      (target_ms, eff) = (Some(allowed_ts), Duration::from_millis(allowed_ts.saturating_sub(now_ms).max(0) as u64));
       logical_dl = now.checked_add(eff);
     }
   }
   ret_if!(opts.end_at_ms.is_some_and(|end| target_ms.is_none_or(|ts| ts > end)), (state.set_next_run_ms(None), None).1);
-  let (chunk, rem) = split_sleep_chunk(now, eff.saturating_add(compute_bounded_jitter(state, now_ms, target_ms)));
-  Some(RepeatPlan(chunk, rem, logical_dl, target_ms))
+  Some(finalize_plan(state, now, now_ms, eff, logical_dl, target_ms, target_ms))
 }
 pub(super) fn compute_at_plan(state: &JobState, now: Instant, now_ms: i64, timestamp_ms: i64) -> Option<RepeatPlan> {
   let opts = state.opts();
-  if let Some(opts) = opts {
-    ret_if!(opts.max_runs.is_some_and(|max| state.runs() >= max), (state.set_removal_reason(TimerRemovalReason::MaxRuns), None).1);
-  }
+  ret_if!(opts.is_some_and(|o| o.max_runs.is_some_and(|max| state.runs() >= max)), (state.set_removal_reason(TimerRemovalReason::MaxRuns), None).1);
   let mut target_ms = opts.and_then(|o| o.start_at_ms).map_or(timestamp_ms, |s| timestamp_ms.max(s));
-  if target_ms < now_ms && opts.and_then(|o| o.misfire) == Some(MisfirePolicy::Skip) {
-    state.set_next_run_ms(None);
-    return None;
-  }
+  ret_if!(target_ms < now_ms && opts.and_then(|o| o.misfire) == Some(MisfirePolicy::Skip), (state.set_next_run_ms(None), None).1);
   let end_at_ms = opts.and_then(|o| o.end_at_ms);
   if let Some(cal) = opts.and_then(|o| o.exclusion_calendar.as_deref()) {
     let mut allowed = cal.next_allowed_ms(target_ms, end_at_ms);
-    if let Some(ts) = allowed
-      && ts <= now_ms
-      && cal.is_excluded_ms(now_ms)
-    {
+    if allowed.is_some_and(|ts| ts <= now_ms) && cal.is_excluded_ms(now_ms) {
       allowed = cal.next_allowed_ms(now_ms, end_at_ms);
     }
-    let Some(allowed_ts) = allowed else {
-      state.set_next_run_ms(None);
-      return None;
-    };
+    let Some(allowed_ts) = allowed else { return (state.set_next_run_ms(None), None).1 };
     target_ms = allowed_ts;
   }
   ret_if!(end_at_ms.is_some_and(|end| target_ms > end || now_ms > end), (state.set_next_run_ms(None), None).1);
-  let base_delay = Duration::from_millis(target_ms.saturating_sub(now_ms).max(0) as u64);
-  let (chunk, rem) = split_sleep_chunk(now, base_delay.saturating_add(compute_bounded_jitter(state, now_ms, Some(target_ms.max(now_ms)))));
-  Some(RepeatPlan(chunk, rem, None, Some(target_ms)))
+  Some(finalize_plan(state, now, now_ms, Duration::from_millis(target_ms.saturating_sub(now_ms).max(0) as u64), None, Some(target_ms), Some(target_ms.max(now_ms))))
 }
 fn splitmix64(mut x: u64) -> u64 {
   x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);

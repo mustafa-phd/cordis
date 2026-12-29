@@ -518,17 +518,6 @@ impl LoggerService {
   pub fn sampled_dropped_count(&self) -> u64 {
     self.inner.sampled_dropped.0.load(Ordering::Relaxed)
   }
-  #[doc(hidden)]
-  pub fn check_sampling_at(&self, level: u8, target: &str, first_arg: Option<&LogValue>, now_ms: u64) -> bool {
-    let snap = self.inner.snapshot.0.load();
-    if let Some(sampler) = snap.sampler.as_ref()
-      && !sampler.allow_at(level, target, first_arg, now_ms)
-    {
-      self.inner.sampled_dropped.0.fetch_add(1, Ordering::Relaxed);
-      return false;
-    }
-    true
-  }
   fn make_logger(&self, name: String, level: Option<u8>) -> Logger {
     let shared_name = Arc::from(name.as_str());
     Logger { name, level, bindings: Arc::clone(&self.inner.empty_bindings), flat_bindings: None, shared_name, service: self.clone() }

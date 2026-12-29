@@ -33,30 +33,19 @@ impl SamplingPolicy {
   }
 }
 
-#[derive(Default)]
-struct SamplerBucket {
-  state: AtomicU64,
-}
-
-const _: () = assert!(std::mem::size_of::<SamplerBucket>() == std::mem::size_of::<u64>());
-
 #[inline(always)]
 fn should_emit(policy: SamplingPolicy, n: u32) -> bool {
-  if n <= policy.initial {
-    return true;
-  }
-  policy.thereafter > 0 && (n - policy.initial).is_multiple_of(policy.thereafter)
+  n <= policy.initial || (policy.thereafter > 0 && (n - policy.initial).is_multiple_of(policy.thereafter))
 }
 
 pub(crate) struct Sampler {
   policy: SamplingPolicy,
-  buckets: Box<[SamplerBucket]>,
+  buckets: Box<[AtomicU64]>,
 }
 
 impl Sampler {
   pub(crate) fn new(policy: SamplingPolicy) -> Self {
-    let buckets = (0..SAMPLER_BUCKETS).map(|_| SamplerBucket::default()).collect::<Vec<_>>().into_boxed_slice();
-    Self { policy, buckets }
+    Self { policy, buckets: (0..SAMPLER_BUCKETS).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice() }
   }
 
   #[inline(always)]
@@ -69,19 +58,17 @@ impl Sampler {
     if self.policy.tick_ms == 0 {
       return should_emit(self.policy, 1);
     }
-    let idx = bucket_index(level, target, first_arg);
-    let bucket = &self.buckets[idx];
+    let bucket = &self.buckets[bucket_index(level, target, first_arg)];
     let window = (now_ms / self.policy.tick_ms) as u32;
-    let mut cur = bucket.state.load(Ordering::Relaxed);
+    let mut cur = bucket.load(Ordering::Relaxed);
     let n = loop {
-      let cur_window = (cur >> 32) as u32;
-      let cur_count = cur as u32;
+      let (cur_window, cur_count) = ((cur >> 32) as u32, cur as u32);
       let (next_window, next_count) = if cur_count == 0 || (window.wrapping_sub(cur_window) as i32) > 0 { (window, 1) } else { (cur_window, cur_count.saturating_add(1)) };
       let next = (u64::from(next_window) << 32) | u64::from(next_count);
       if next == cur {
         break next_count;
       }
-      match bucket.state.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+      match bucket.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
         Ok(_) => break next_count,
         Err(observed) => cur = observed,
       }
@@ -98,36 +85,14 @@ fn bucket_index(level: u8, target: &str, first_arg: Option<&LogValue>) -> usize 
   h.write_word(target.len() as u64);
   match first_arg {
     None => h.write_u8(0),
-    Some(LogValue::String(s)) => {
-      h.write_u8(1);
-      h.write(s.as_bytes());
-      h.write_word(s.len() as u64);
-    }
-    Some(LogValue::Int(i)) => {
-      h.write_u8(2);
-      h.write_i64(*i);
-    }
-    Some(LogValue::Uint(u)) => {
-      h.write_u8(3);
-      h.write_u64(*u);
-    }
-    Some(LogValue::Float(f)) => {
-      h.write_u8(4);
-      h.write_u64(if *f == 0.0 { 0 } else { f.to_bits() });
-    }
-    Some(LogValue::Bool(b)) => {
-      h.write_u8(5);
-      h.write_u8(u8::from(*b));
-    }
+    Some(LogValue::String(s)) => (h.write_u8(1), h.write(s.as_bytes()), h.write_word(s.len() as u64)).0,
+    Some(LogValue::Int(i)) => (h.write_u8(2), h.write_i64(*i)).0,
+    Some(LogValue::Uint(u)) => (h.write_u8(3), h.write_u64(*u)).0,
+    Some(LogValue::Float(f)) => (h.write_u8(4), h.write_u64(if *f == 0.0 { 0 } else { f.to_bits() })).0,
+    Some(LogValue::Bool(b)) => (h.write_u8(5), h.write_u8(u8::from(*b))).0,
     Some(LogValue::Null) => h.write_u8(6),
-    Some(LogValue::Array(items)) => {
-      h.write_u8(7);
-      h.write_usize(items.len());
-    }
-    Some(LogValue::Object(map)) => {
-      h.write_u8(8);
-      h.write_usize(map.len());
-    }
+    Some(LogValue::Array(items)) => (h.write_u8(7), h.write_usize(items.len())).0,
+    Some(LogValue::Object(map)) => (h.write_u8(8), h.write_usize(map.len())).0,
   }
   (h.finish_avalanching() as usize) & SAMPLER_BUCKET_MASK
 }

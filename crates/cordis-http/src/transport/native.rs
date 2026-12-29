@@ -334,9 +334,7 @@ impl FilterLayer for H2PriorKnowledgeFilter {
   }
   fn process_write_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
     buf.with_write_buffers(|src, dst| {
-      if !src.is_empty() {
-        src.move_to(dst);
-      }
+      (!src.is_empty()).then(|| src.move_to(dst));
     });
     Ok(())
   }
@@ -380,7 +378,7 @@ fn build_ntex_client<F: Filter, C: Service<SharedCfg, Connect<ntex::url::Url>, R
   #[cfg(feature = "tls")]
   let b = if with_tls {
     let tls_conn = TlsConnector::from(Arc::clone(tls)).connector(conn);
-    if http_version == HttpVersionPolicy::Http2Only {
+    if matches!(http_version, HttpVersionPolicy::Http2Only | HttpVersionPolicy::Http2PriorKnowledge) {
       b.tls_connector(TimeoutConnector(RequireHttp2Connector(tls_conn), connect_timeout_ms))
     } else {
       b.tls_connector(TimeoutConnector(tls_conn, connect_timeout_ms))
@@ -445,10 +443,6 @@ impl NtexHttpTransport {
   }
   pub fn is_closed(&self) -> bool {
     self.closed.load(Ordering::Acquire)
-  }
-  #[doc(hidden)]
-  pub fn local_pool_count() -> usize {
-    0
   }
   tls_stat!(tls_cache_len => validated_tls_cache_len: usize, tls_cache_builds => validated_tls_cache_builds: u64, tls_cache_hits => validated_tls_cache_hits: u64);
   pub fn new() -> Self {
@@ -710,24 +704,6 @@ impl AuthorityTargets {
     self.entries.insert(shared.clone(), (addr, new_exp, seq, shared));
     self.compact_if_needed();
     None
-  }
-}
-#[doc(hidden)]
-pub struct AuthorityTargetCache(AuthorityTargets);
-impl AuthorityTargetCache {
-  pub fn with_capacity(cap: usize) -> Self {
-    Self(AuthorityTargets::with_capacity(cap))
-  }
-  pub fn len(&self) -> usize {
-    self.0.entries.len()
-  }
-  pub fn is_empty(&self) -> bool {
-    self.0.entries.is_empty()
-  }
-  pub fn resolve_at(&mut self, host: &str, port: u16, addr: Option<SocketAddr>, lifetime: Duration, now: Instant) -> Option<Option<SocketAddr>> {
-    let base = PoolKeyBase(None, HttpVersionPolicy::Auto, false, 60, 4, false, false, None, 0);
-    let key = AuthorityKeyRef(ClientPoolKeyRef(base, None, None, None), false, AsciiStr(host), port);
-    self.0.resolve_at(key, addr, lifetime, now)
   }
 }
 #[derive(Clone)]

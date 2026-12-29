@@ -107,9 +107,17 @@ pub(crate) fn format_ymd(days: i64) -> Option<[u8; 10]> {
   Some([l[yh], l[yh + 1], l[yl], l[yl + 1], b'-', l[mi], l[mi + 1], b'-', l[di], l[di + 1]])
 }
 #[inline(always)]
+fn hex4(c: u16) -> [u8; 4] {
+  [HEX_LOWER[((c >> 12) & 0xF) as usize], HEX_LOWER[((c >> 8) & 0xF) as usize], HEX_LOWER[((c >> 4) & 0xF) as usize], HEX_LOWER[(c & 0xF) as usize]]
+}
+#[inline(always)]
 fn push_u_escape_braced(out: &mut Vec<u8>, c: u16) {
-  let h = [HEX_LOWER[((c >> 12) & 0xF) as usize], HEX_LOWER[((c >> 8) & 0xF) as usize], HEX_LOWER[((c >> 4) & 0xF) as usize], HEX_LOWER[(c & 0xF) as usize]];
+  let h = hex4(c);
   out.extend_from_slice(&[b'\\', b'u', b'{', h[0], h[1], h[2], h[3], b'}']);
+}
+#[inline(always)]
+fn utf8_width(b: u8) -> usize {
+  if b < 0x80 { 1 } else { 1 + usize::from(b >= 0xC0) + usize::from(b >= 0xE0) + usize::from(b >= 0xF0) }
 }
 const fn is_control_cp(cp: u32, line_sep: bool) -> bool {
   matches!(cp, 0x0080..=0x009F | 0x061C | 0x200E..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069) || (line_sep && matches!(cp, 0x2028..=0x2029))
@@ -189,7 +197,7 @@ fn push_escaped_slow(out: &mut Vec<u8>, input: &str, flags: usize, max_bytes: us
       push_u_escape_braced(out, cp);
       (i, start) = (i + width, i + width);
     } else {
-      i += if b < 0x80 { 1 } else { 1 + usize::from(b >= 0xC0) + usize::from(b >= 0xE0) + usize::from(b >= 0xF0) };
+      i += utf8_width(b);
     }
   }
   check_cap(out.len(), (bytes.len() - start).saturating_add(1), max_bytes)?;
@@ -349,12 +357,11 @@ mod json_ser {
   use std::io::{self, Write as _};
   use std::sync::Arc;
 
-  use cordis_integrity::HEX_LOWER;
   use cordis_integrity::codec::encode_hex_lower;
   use serde::Serialize;
   use serde::ser::{Error as _, SerializeMap as _};
 
-  use super::{EncErr, EncodeScratch, FormatOptions, TimestampFormat, check_msg_depth, enc_err_msg, match_utf8_control};
+  use super::{EncErr, EncodeScratch, FormatOptions, TimestampFormat, check_msg_depth, enc_err_msg, hex4, match_utf8_control, utf8_width};
   use crate::level::LoggerType;
   use crate::message::{Bindings, LogValue, Message};
 
@@ -390,23 +397,22 @@ mod json_ser {
       let (mut i, mut start) = (0, 0);
       while i < bytes.len() {
         let b = bytes[i];
-        if b == 0x7F {
+        let esc_cp = if b == 0x7F {
+          Some((0x7Fu16, 1))
+        } else if matches!(b, 0xC2 | 0xD8 | 0xE2) {
+          match_utf8_control(bytes, i, false)
+        } else {
+          None
+        };
+        if let Some((cp, width)) = esc_cp {
           if start < i {
             writer.write_all(&bytes[start..i])?;
           }
-          writer.write_all(b"\\u007f")?;
-          (i, start) = (i + 1, i + 1);
-        } else if matches!(b, 0xC2 | 0xD8 | 0xE2)
-          && let Some((cp, width)) = match_utf8_control(bytes, i, false)
-        {
-          if start < i {
-            writer.write_all(&bytes[start..i])?;
-          }
-          let esc = [b'\\', b'u', HEX_LOWER[((cp >> 12) & 0xF) as usize], HEX_LOWER[((cp >> 8) & 0xF) as usize], HEX_LOWER[((cp >> 4) & 0xF) as usize], HEX_LOWER[(cp & 0xF) as usize]];
-          writer.write_all(&esc)?;
+          let h = hex4(cp);
+          writer.write_all(&[b'\\', b'u', h[0], h[1], h[2], h[3]])?;
           (i, start) = (i + width, i + width);
         } else {
-          i += if b < 0x80 { 1 } else { 1 + usize::from(b >= 0xC0) + usize::from(b >= 0xE0) + usize::from(b >= 0xF0) };
+          i += utf8_width(b);
         }
       }
       if start < bytes.len() {
@@ -443,24 +449,18 @@ mod json_ser {
     map.end()
   }
 
-  enum JsonTs {
+  #[derive(Serialize)]
+  #[serde(untagged)]
+  enum JsonTs<'a> {
     Epoch(u64),
-    Ascii([u8; 24], usize),
-  }
-  impl Serialize for JsonTs {
-    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
-      match self {
-        Self::Epoch(ts) => ser.serialize_u64(*ts),
-        Self::Ascii(buf, len) => ser.serialize_str(std::str::from_utf8(&buf[..*len]).unwrap_or("")),
-      }
-    }
+    Ascii(&'a str),
   }
 
   #[derive(Serialize)]
   struct JsonEnvelope<'a> {
     sn: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    ts: Option<JsonTs>,
+    ts: Option<JsonTs<'a>>,
     name: &'a str,
     #[serde(rename = "type")]
     kind: LoggerType,
@@ -484,24 +484,15 @@ mod json_ser {
   pub(super) fn encode_json_into(opts: FormatOptions, msg: &Message, scratch: &mut EncodeScratch) -> Result<(), String> {
     let max_bytes = scratch.max_bytes;
     check_msg_depth(msg).map_err(|e| enc_err_msg(e, max_bytes))?;
-    let ts = if opts.timestamps {
-      let iso_ok = !matches!(opts.timestamp_format, TimestampFormat::EpochMs) && scratch.update_civil_ts(msg.ts);
+    let iso_ok = opts.timestamps && !matches!(opts.timestamp_format, TimestampFormat::EpochMs) && scratch.update_civil_ts(msg.ts);
+    let ts = opts.timestamps.then(|| {
       if matches!(opts.timestamp_format, TimestampFormat::EpochMs) || (matches!(opts.timestamp_format, TimestampFormat::Iso8601) && !iso_ok) {
-        Some(JsonTs::Epoch(msg.ts))
+        JsonTs::Epoch(msg.ts)
       } else {
-        let mut buf = [0u8; 24];
-        let len = if matches!(opts.timestamp_format, TimestampFormat::TimeOnly) {
-          buf[..12].copy_from_slice(&scratch.last_iso_ansi[15..27]);
-          12
-        } else {
-          buf.copy_from_slice(&scratch.last_iso_ansi[4..28]);
-          24
-        };
-        Some(JsonTs::Ascii(buf, len))
+        let slice = if matches!(opts.timestamp_format, TimestampFormat::TimeOnly) { &scratch.last_iso_ansi[15..27] } else { &scratch.last_iso_ansi[4..28] };
+        JsonTs::Ascii(std::str::from_utf8(slice).unwrap_or(""))
       }
-    } else {
-      None
-    };
+    });
     let (span_name, spans, trace_id, span_id, trace_flags) = match msg.valid_span_context() {
       Some(ctx) => {
         let spans = opts.span_list.then(|| msg.span_names()).filter(|s| !s.is_empty());

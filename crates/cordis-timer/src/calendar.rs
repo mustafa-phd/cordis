@@ -1,9 +1,9 @@
 //! Compact, zero-dependency, WASM-compatible exclusion calendars for `cordis-timer`.
-use crate::cron::{CronSchedule, SECS_PER_DAY, check_utc_offset, days_in_month_leap, de_bounded_string, div_euclid_pos, dow_from_days, is_leap_year};
+use crate::cron::{CUM_DAYS, CronSchedule, SECS_PER_DAY, check_utc_offset, days_from_year_start_checked, days_in_month_leap, de_bounded_string, div_euclid_pos, dow_from_days, is_leap_year};
 #[cfg(feature = "cron-tz")]
 use crate::tz::CronTimeZone;
 use serde::de::{SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{fmt, marker::PhantomData};
 
 const MS_PER_DAY: i64 = SECS_PER_DAY * 1_000;
@@ -37,7 +37,7 @@ impl std::error::Error for CalendarError {}
 
 /// Immutable exclusion calendar supporting O(1) weekday bitmasks, O(log N) holiday lists,
 /// daily second-of-day blackout windows, millisecond maintenance ranges, and exclusion cron rules.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct ExclusionCalendar {
   excluded_weekdays: u8,
   holidays: Vec<i64>,
@@ -95,36 +95,6 @@ struct WireCalendar {
   timezone: CronTimeZone,
 }
 
-#[derive(Serialize)]
-struct WireCalendarRef<'a> {
-  excluded_weekdays: u8,
-  holidays: &'a [i64],
-  daily_windows: &'a [(u32, u32)],
-  ranges_ms: &'a [(i64, i64)],
-  cron_rules: &'a [CronSchedule],
-  #[cfg(not(feature = "cron-tz"))]
-  utc_offset_secs: i32,
-  #[cfg(feature = "cron-tz")]
-  timezone: &'a CronTimeZone,
-}
-
-impl Serialize for ExclusionCalendar {
-  fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    WireCalendarRef {
-      excluded_weekdays: self.excluded_weekdays,
-      holidays: &self.holidays,
-      daily_windows: &self.daily_windows,
-      ranges_ms: &self.ranges_ms,
-      cron_rules: &self.cron_rules,
-      #[cfg(not(feature = "cron-tz"))]
-      utc_offset_secs: self.utc_offset_secs,
-      #[cfg(feature = "cron-tz")]
-      timezone: &self.timezone,
-    }
-    .serialize(s)
-  }
-}
-
 impl<'de> Deserialize<'de> for ExclusionCalendar {
   fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
     let mut w = WireCalendar::deserialize(d)?;
@@ -147,13 +117,10 @@ impl<'de> Deserialize<'de> for ExclusionCalendar {
     normalize_ranges(&mut daily_windows);
     cal.daily_windows = daily_windows;
     for &(s, e) in &w.ranges_ms {
-      if s >= e {
-        return Err(serde::de::Error::custom(format!("maintenance range [{s}, {e}) must have start_ms < end_ms")));
-      }
+      ensure!(s < e, serde::de::Error::custom(format!("maintenance range [{s}, {e}) must have start_ms < end_ms")));
     }
     normalize_ranges(&mut w.ranges_ms);
-    cal.ranges_ms = w.ranges_ms;
-    cal.cron_rules = w.cron_rules;
+    (cal.ranges_ms, cal.cron_rules) = (w.ranges_ms, w.cron_rules);
     cal.validate().map_err(serde::de::Error::custom)?;
     Ok(cal)
   }
@@ -174,16 +141,9 @@ fn push_daily_window(dst: &mut Vec<(u32, u32)>, start_sec: u32, end_sec: u32) ->
 }
 
 fn days_from_civil(year: i64, month: u8, day: u8) -> Option<i64> {
-  ret_if!(!(1..=12).contains(&month), None);
-  let dim = days_in_month_leap(is_leap_year(year), month);
-  ret_if!(day == 0 || day > dim, None);
-  let y = year - i64::from(month <= 2);
-  let era = div_euclid_pos(y, 400);
-  let yoe = (y - era * 400) as u64;
-  let m = u64::from(month);
-  let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
-  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-  era.checked_mul(146_097)?.checked_add(doe as i64)?.checked_sub(719_468)
+  let leap = is_leap_year(year);
+  ret_if!(!(1..=12).contains(&month) || day == 0 || day > days_in_month_leap(leap, month), None);
+  days_from_year_start_checked(year)?.checked_add(i64::from(CUM_DAYS[usize::from(leap)][usize::from(month - 1)]) + i64::from(day - 1))
 }
 
 fn normalize_ranges<T: Ord + Copy>(items: &mut Vec<(T, T)>) {

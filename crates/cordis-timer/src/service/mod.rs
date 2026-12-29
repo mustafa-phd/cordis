@@ -10,10 +10,10 @@ pub use types::{
 
 use crate::CronSchedule;
 use cordis_core::lock::lock;
-use cordis_core::{AbortSignal, AbortSubscription, BoxFuture, Context, CoreError, FastSet, Service};
+use cordis_core::{AbortSignal, AbortSubscription, BoxFuture, Context, CoreError, Service};
 use handle::NONE_TS;
 use scheduler::{
-  AfterTask, CACHED_SCHED, CtxTask, IntoRunOutcome, LIST_ACTIVE, LIST_FIBER, LIST_GROUP, MIN_INTERVAL, RepeatSpec, RepeatTask, RunOutcome, Scheduler, Shard, ZeroArgTask, apply_cron_options,
+  AfterTask, CtxTask, IntoRunOutcome, LIST_ACTIVE, LIST_FIBER, LIST_GROUP, MIN_INTERVAL, RepeatSpec, RepeatTask, RunOutcome, Scheduler, Shard, ZeroArgTask, apply_cron_options,
   collect_active_list_into, current_scheduler, fiber_key_of, is_context_live, schedule_after_job, schedule_repeat_job, validate_options,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -320,34 +320,6 @@ impl TimerService {
           }
         }
       })
-    })
-  }
-  #[doc(hidden)]
-  pub fn __test_shift_wall_clock_ms(&self, delta_ms: i64) {
-    if let Some(s) = current_scheduler() {
-      s.2.5.fetch_add(delta_ms, Ordering::AcqRel);
-    }
-  }
-  #[doc(hidden)]
-  pub fn __test_group_map_len(&self) -> usize {
-    current_scheduler().map_or(0, |s| {
-      let mut names = FastSet::default();
-      s.for_each_group_shard(|_, shard| names.extend(lock(&shard.5).7.keys().cloned()));
-      names.len()
-    })
-  }
-  #[doc(hidden)]
-  pub fn __test_cached_scheduler_alive(&self) -> bool {
-    CACHED_SCHED.try_with(|c| c.borrow().as_ref().is_some_and(|(_, w)| w.strong_count() > 0)).unwrap_or(false)
-  }
-  #[doc(hidden)]
-  pub fn __test_max_shard_slots_capacity(&self) -> usize {
-    current_scheduler().map_or(0, |s| {
-      let mut max_cap = 0usize;
-      s.for_each_shard_in_mask(s.3.load(Ordering::Acquire), |_, shard| {
-        max_cap = max_cap.max(lock(&shard.5).0.capacity());
-      });
-      max_cap
     })
   }
   fn collect_jobs(sched: &Scheduler, mask: u32, cap: usize, mut f: impl FnMut(&Arc<Shard>, &mut Vec<TimerHandle>)) -> Vec<TimerHandle> {

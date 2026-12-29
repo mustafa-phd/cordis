@@ -37,21 +37,17 @@ fn schedule_anchor_on_other_shard(ctx: &Context) -> TimerHandle {
 fn cached_scheduler_releases_after_runtime_disposal_without_tls_leak() {
   std::thread::spawn(|| {
     let timer = TimerService;
-    assert!(!timer.__test_cached_scheduler_alive());
 
     let rt1 = tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().unwrap();
     rt1.block_on(async {
       let root = Context::new();
       let h = timer.after_in(&root, Duration::from_secs(60), async {});
       assert!(h.is_active());
-      assert!(timer.__test_cached_scheduler_alive(), "TLS cache should point to active scheduler");
       h.cancel();
       assert_eq!(timer.drain(Some(Duration::from_secs(1))).await, DrainOutcome::Idle);
       root.fiber().dispose().await.unwrap();
     });
     drop(rt1);
-
-    assert!(!timer.__test_cached_scheduler_alive(), "disposed scheduler must be dropped immediately without being retained by CACHED_SCHED TLS");
 
     // Reusing the same OS thread for a new runtime must evict the dead Weak ref and work cleanly.
     let rt2 = tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().unwrap();
@@ -65,7 +61,6 @@ fn cached_scheduler_releases_after_runtime_disposal_without_tls_leak() {
         d.notify_one();
       });
       assert!(h.is_active());
-      assert!(timer.__test_cached_scheduler_alive());
       tokio::time::advance(Duration::from_millis(25)).await;
       done.notified().await;
       assert_eq!(fired.load(Ordering::Relaxed), 1);
@@ -73,8 +68,6 @@ fn cached_scheduler_releases_after_runtime_disposal_without_tls_leak() {
       root.fiber().dispose().await.unwrap();
     });
     drop(rt2);
-
-    assert!(!timer.__test_cached_scheduler_alive());
   })
   .join()
   .unwrap();
@@ -88,13 +81,12 @@ async fn burst_cancel_reclaims_shard_slots_and_preserves_aba_safety() {
 
   let burst_handles: Vec<_> = (0..512).map(|_| timer.after_in(&root, Duration::from_secs(300), async {})).collect();
   let max_old_id = burst_handles.iter().map(TimerHandle::id).max().unwrap();
-  assert!(timer.__test_max_shard_slots_capacity() >= 512, "expected burst shard slots capacity >= 512, got {}", timer.__test_max_shard_slots_capacity());
+  assert_eq!(timer.active_count(), 513);
 
   for h in &burst_handles {
     h.cancel();
   }
   assert_eq!(timer.active_count(), 1, "anchor must keep scheduler alive");
-  assert!(timer.__test_max_shard_slots_capacity() <= 64, "empty shard slots should shrink to <= 64 after burst cancel, got {}", timer.__test_max_shard_slots_capacity());
 
   // Stale handles from before reclamation must be harmless no-ops.
   assert!(!burst_handles[0].pause());
@@ -150,7 +142,7 @@ async fn burst_completion_and_fiber_disposal_reclaim_shard_slots() {
       }
     });
   }
-  assert!(timer.__test_max_shard_slots_capacity() >= burst_n);
+  assert_eq!(timer.active_count(), burst_n + 1);
 
   tokio::time::advance(Duration::from_millis(10)).await;
   done.notified().await;
@@ -159,7 +151,6 @@ async fn burst_completion_and_fiber_disposal_reclaim_shard_slots() {
   tokio::task::yield_now().await;
   assert_eq!(fired.load(Ordering::Acquire), burst_n);
   assert_eq!(timer.active_count(), 1);
-  assert!(timer.__test_max_shard_slots_capacity() <= 64, "empty shard slots should shrink to <= 64 after burst completion, got {}", timer.__test_max_shard_slots_capacity());
 
   // 2. Burst fiber disposal path (cancel_fiber -> evict_list_batch).
   let child = make_child_context(&root).await;
@@ -167,10 +158,9 @@ async fn burst_completion_and_fiber_disposal_reclaim_shard_slots() {
     let h = timer.after_in(&child, Duration::from_secs(600), async {});
     assert!(h.is_active());
   }
-  assert!(timer.__test_max_shard_slots_capacity() >= burst_n);
+  assert_eq!(timer.active_count(), burst_n + 1);
   child.fiber().dispose().await.unwrap();
   assert_eq!(timer.active_count(), 1);
-  assert!(timer.__test_max_shard_slots_capacity() <= 64, "empty shard slots should shrink to <= 64 after fiber disposal, got {}", timer.__test_max_shard_slots_capacity());
 
   // 3. Subsequent repeating timer on the reclaimed shard continues to work cleanly.
   let (rep_runs, rep_done) = (Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));

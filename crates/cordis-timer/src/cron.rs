@@ -353,31 +353,24 @@ impl CronSchedule {
     } else {
       (y0, mon, y0_start)
     };
-    if year_constrained {
-      let mut y = next_year(self.year, sy)?;
-      loop {
-        let leap = is_leap_year(y);
-        let ys = if y == y0 { y0_start } else { days_from_year_start(y) };
-        let (cum, mut mc) = (&CUM_DAYS[usize::from(leap)], if y == sy { sm } else { 1 });
-        while let Some(mo) = next_bit(u64::from(self.m.4), mc) {
-          let d1 = ys.checked_add(i64::from(cum[usize::from(mo - 1)]))?;
-          let dm = self.day_mask_with_start(leap, mo, d1);
-          ret_if!(dm != 0, d1.checked_add(i64::from(dm.trailing_zeros() as u8 - 1))?.checked_mul(SECS_PER_DAY)?.checked_add(i64::from(self.f.1)));
-          mc = mo + 1;
-        }
-        y = next_year(self.year, y + 1)?;
-      }
-    }
-    for y in sy..=sy.saturating_add(40) {
+    let mut y = if year_constrained { next_year(self.year, sy)? } else { sy };
+    let y_limit = sy.saturating_add(40);
+    while year_constrained || y <= y_limit {
       let leap = is_leap_year(y);
+      let ys = if year_constrained { if y == y0 { y0_start } else { days_from_year_start(y) } } else { year_start };
       let (cum, mut mc) = (&CUM_DAYS[usize::from(leap)], if y == sy { sm } else { 1 });
       while let Some(mo) = next_bit(u64::from(self.m.4), mc) {
-        let d1 = year_start.checked_add(i64::from(cum[usize::from(mo - 1)]))?;
+        let d1 = ys.checked_add(i64::from(cum[usize::from(mo - 1)]))?;
         let dm = self.day_mask_with_start(leap, mo, d1);
         ret_if!(dm != 0, d1.checked_add(i64::from(dm.trailing_zeros() as u8 - 1))?.checked_mul(SECS_PER_DAY)?.checked_add(i64::from(self.f.1)));
         mc = mo + 1;
       }
-      year_start = year_start.checked_add(365 + i64::from(leap))?;
+      if year_constrained {
+        y = next_year(self.year, y + 1)?;
+      } else {
+        year_start = year_start.checked_add(365 + i64::from(leap))?;
+        y += 1;
+      }
     }
     None
   }
@@ -449,22 +442,12 @@ impl fmt::Display for CronSchedule {
 fn de_bounded_cow<'de, 'a, D: Deserializer<'de>>(d: D) -> Result<Cow<'a, str>, D::Error> {
   de_bounded_string::<MAX_CRON_EXPR_BYTES, D>(d).map(Cow::Owned)
 }
-#[derive(Deserialize)]
-struct Wire {
+#[derive(Serialize, Deserialize)]
+struct Wire<'a, #[cfg(feature = "cron-tz")] T> {
   #[serde(deserialize_with = "de_bounded_cow")]
-  expression: Cow<'static, str>,
+  expression: Cow<'a, str>,
   #[cfg(feature = "cron-tz")]
-  timezone: CronTimeZone,
-  #[cfg(feature = "cron-tz")]
-  dst_policy: DstPolicy,
-  #[cfg(not(feature = "cron-tz"))]
-  utc_offset_secs: i32,
-}
-#[derive(Serialize)]
-struct WireRef<'a> {
-  expression: &'a str,
-  #[cfg(feature = "cron-tz")]
-  timezone: &'a CronTimeZone,
+  timezone: T,
   #[cfg(feature = "cron-tz")]
   dst_policy: DstPolicy,
   #[cfg(not(feature = "cron-tz"))]
@@ -472,8 +455,8 @@ struct WireRef<'a> {
 }
 impl Serialize for CronSchedule {
   fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    WireRef {
-      expression: self.expression.as_str(),
+    Wire {
+      expression: Cow::Borrowed(self.expression.as_str()),
       #[cfg(feature = "cron-tz")]
       timezone: &self.timezone,
       #[cfg(feature = "cron-tz")]
@@ -486,6 +469,9 @@ impl Serialize for CronSchedule {
 }
 impl<'de> Deserialize<'de> for CronSchedule {
   fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    #[cfg(feature = "cron-tz")]
+    let w = Wire::<CronTimeZone>::deserialize(d)?;
+    #[cfg(not(feature = "cron-tz"))]
     let w = Wire::deserialize(d)?;
     #[cfg(feature = "cron-tz")]
     let res = Self::parse_with_timezone(&w.expression, w.timezone).map(|s| s.with_dst_policy(w.dst_policy));
@@ -601,8 +587,7 @@ fn parse_mask(raw: &str, field: u8, min: u32, max: u32) -> Result<u64, CronError
   for_each_item(raw, field, |it| parse_mask_item(it, field, min, max).map(|m| mask |= m))?;
   Ok(mask)
 }
-fn parse_mask_item(item: &str, field: u8, min: u32, max: u32) -> Result<u64, CronError> {
-  let (is_dow, cmax) = (field == F_DOW, if field == F_DOW { 6 } else { max });
+fn parse_item_range_step(item: &str, field: u8, min: u32, max: u32, cmax: u32) -> Result<(u32, u32, u32), CronError> {
   let (base, step) = match item.split_once('/') {
     Some((l, r)) if !l.is_empty() && !r.is_empty() && !r.contains('/') => {
       let s = parse_u32(r, field, item)?;
@@ -618,10 +603,14 @@ fn parse_mask_item(item: &str, field: u8, min: u32, max: u32) -> Result<u64, Cro
     Some(_) => return Err(invalid_tok(item, field)),
     None => {
       let a = parse_val(base, field, min, max)?;
-      (a, if step.is_none() || (is_dow && a == 7) { a } else { cmax })
+      (a, if step.is_none() || (field == F_DOW && a == 7) { a } else { cmax })
     }
   };
-  let step = step.unwrap_or(1);
+  Ok((start, end, step.unwrap_or(1)))
+}
+fn parse_mask_item(item: &str, field: u8, min: u32, max: u32) -> Result<u64, CronError> {
+  let (is_dow, cmax) = (field == F_DOW, if field == F_DOW { 6 } else { max });
+  let (start, end, step) = parse_item_range_step(item, field, min, max, cmax)?;
   ret_if!(step == 1 && start <= end, Ok(if is_dow && end == 7 { (if start < 7 { ((1u64 << (7 - start)) - 1) << start } else { 0 }) | 1 } else { ((1u64 << (end - start + 1)) - 1) << start }));
   let (mut mask, mut off) = (0u64, 0u32);
   let first_len = if start <= end { end - start + 1 } else { cmax.saturating_add(1).saturating_sub(start) };
@@ -648,29 +637,9 @@ fn parse_year(raw: &str) -> Result<[u64; 3], CronError> {
   ret_if!(raw == "*", Ok([0; 3]));
   let mut mask = [0u64; 3];
   for_each_item(raw, F_YEAR, |item| {
-    let (base, step) = match item.split_once('/') {
-      Some((l, r)) if !l.is_empty() && !r.is_empty() && !r.contains('/') => {
-        let s = parse_u32(r, F_YEAR, item)?;
-        ensure!(s > 0, CronError("step value must be > 0 in year field".into()));
-        (l, Some(s))
-      }
-      Some(_) => return Err(invalid_tok(item, F_YEAR)),
-      None => (item, None),
-    };
-    let (start, end) = match base.split_once('-') {
-      None if base == "*" => (YEAR_MIN, YEAR_MAX),
-      Some((a, b)) if !a.is_empty() && !b.is_empty() && !b.contains('-') => {
-        let (s, e) = (parse_range(a, F_YEAR, item, YEAR_MIN, YEAR_MAX, "year")?, parse_range(b, F_YEAR, item, YEAR_MIN, YEAR_MAX, "year")?);
-        ensure!(s <= e, CronError(format!("year range {s}-{e} cannot wrap around")));
-        (s, e)
-      }
-      Some(_) => return Err(invalid_tok(item, F_YEAR)),
-      None => {
-        let a = parse_range(base, F_YEAR, item, YEAR_MIN, YEAR_MAX, "year")?;
-        (a, if step.is_none() { a } else { YEAR_MAX })
-      }
-    };
-    let (step, mut y) = (step.unwrap_or(1), start);
+    let (start, end, step) = parse_item_range_step(item, F_YEAR, YEAR_MIN, YEAR_MAX, YEAR_MAX)?;
+    ensure!(start <= end, CronError(format!("year range {start}-{end} cannot wrap around")));
+    let mut y = start;
     while y <= end {
       let bit = (y - YEAR_MIN) as usize;
       mask[bit >> 6] |= 1u64 << (bit & 63);
@@ -703,6 +672,14 @@ fn next_year(mask: [u64; 3], from: i64) -> Option<i64> {
     b = 0;
   }
   None
+}
+#[inline]
+pub(crate) fn days_from_year_start_checked(year: i64) -> Option<i64> {
+  let y = year.checked_sub(1)?;
+  let era = div_euclid_pos(y, 400);
+  let yoe = (y - era * 400) as u64;
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + 306;
+  era.checked_mul(146_097)?.checked_add(doe as i64)?.checked_sub(719_468)
 }
 #[inline]
 fn days_from_year_start(year: i64) -> i64 {

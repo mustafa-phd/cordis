@@ -1,5 +1,7 @@
 use super::handle::{FLAG_CANCELLED, FLAG_REMOVAL_EMITTED, JobState};
 use super::scheduler::{Scheduler, Shard};
+#[cfg(doc)]
+use super::{TimerHandle, TimerService};
 use crate::{CronSchedule, ExclusionCalendar};
 #[cfg(feature = "cron-tz")]
 use crate::{CronTimeZone, DstPolicy};

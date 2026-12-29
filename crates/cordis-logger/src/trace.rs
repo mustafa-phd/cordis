@@ -56,48 +56,40 @@ impl SpanEvents {
   }
 }
 macro_rules! impl_span_event_bitops {
-  ($(($trait:ident, $fn:ident, $op:tt, $assign_trait:ident, $assign_fn:ident, $assign_op:tt)),+ $(,)?) => {
-    $(
-      impl std::ops::$trait for SpanEvents {
-        type Output = Self;
-        #[inline]
-        fn $fn(self, rhs: Self) -> Self { Self(self.0 $op rhs.0) }
-      }
-      impl std::ops::$assign_trait for SpanEvents {
-        #[inline]
-        fn $assign_fn(&mut self, rhs: Self) { self.0 $assign_op rhs.0; }
-      }
-    )+
+  ($(($t:ident, $f:ident, $op:tt, $at:ident, $af:ident, $aop:tt)),+) => {
+    $(impl std::ops::$t for SpanEvents { type Output = Self; #[inline] fn $f(self, rhs: Self) -> Self { Self(self.0 $op rhs.0) } }
+      impl std::ops::$at for SpanEvents { #[inline] fn $af(&mut self, rhs: Self) { self.0 $aop rhs.0; } })+
   };
 }
 impl_span_event_bitops!((BitOr, bitor, |, BitOrAssign, bitor_assign, |=), (BitAnd, bitand, &, BitAndAssign, bitand_assign, &=));
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
-struct MonotonicTime {
-  #[cfg(not(target_arch = "wasm32"))]
-  instant: std::time::Instant,
-  #[cfg(target_arch = "wasm32")]
-  epoch_ms: u64,
-}
+struct MonotonicTime(std::time::Instant);
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy)]
+struct MonotonicTime(u64);
 impl MonotonicTime {
   #[inline]
   fn now() -> Self {
-    Self {
-      #[cfg(not(target_arch = "wasm32"))]
-      instant: std::time::Instant::now(),
-      #[cfg(target_arch = "wasm32")]
-      epoch_ms: cordis_core::now_epoch_ms(),
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      Self(std::time::Instant::now())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      Self(cordis_core::now_epoch_ms())
     }
   }
   #[inline]
   fn elapsed_ns(self) -> u64 {
     #[cfg(not(target_arch = "wasm32"))]
     {
-      u64::try_from(self.instant.elapsed().as_nanos()).unwrap_or(u64::MAX)
+      u64::try_from(self.0.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
     #[cfg(target_arch = "wasm32")]
     {
-      cordis_core::now_epoch_ms().saturating_sub(self.epoch_ms).saturating_mul(1_000_000)
+      cordis_core::now_epoch_ms().saturating_sub(self.0).saturating_mul(1_000_000)
     }
   }
 }

@@ -64,7 +64,13 @@ macro_rules! header_patch_builders {
     pub fn headers(mut self, p: HeaderPatch) -> Self { self.$($path)+.extend_from(&p); self }
     pub fn user_agent(self, v: impl Into<String>) -> Self { self.header("user-agent", v) }
     pub fn bearer_auth(self, tok: impl AsRef<str>) -> Self { self.header("authorization", format!("Bearer {}", tok.as_ref())) }
-    pub fn basic_auth<U: AsRef<str>, P: AsRef<str>>(self, u: U, p: Option<P>) -> Self { self.header("authorization", encode_basic_auth(u.as_ref(), p.as_ref().map_or("", AsRef::as_ref))) }
+    pub fn basic_auth<U: AsRef<str>, P: AsRef<str>>(self, u: U, p: Option<P>) -> Self {
+      if u.as_ref().contains(':') {
+        self.header("authorization", crate::headers::INVALID_BASIC_AUTH_SENTINEL)
+      } else {
+        self.header("authorization", encode_basic_auth(u.as_ref(), p.as_ref().map_or("", AsRef::as_ref)))
+      }
+    }
     duration_setters!(
       timeout_duration => timeout, connect_timeout_duration => connect_timeout, headers_timeout_duration => headers_timeout,
       body_timeout_duration => body_timeout, pool_idle_timeout_duration => pool_idle_timeout
