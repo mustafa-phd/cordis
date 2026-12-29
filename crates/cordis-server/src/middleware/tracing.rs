@@ -83,45 +83,140 @@ impl TraceRecord {
     self.latency.as_secs_f64() * 1000.0
   }
 }
-impl fmt::Display for TraceRecord {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+struct TraceFields<'a> {
+  level: TraceLevel,
+  method: &'a str,
+  path: &'a str,
+  matched_route: Option<&'a str>,
+  status: u16,
+  latency: Duration,
+  request_id: Option<&'a str>,
+}
+impl TraceFields<'_> {
+  fn write_to(&self, f: &mut impl fmt::Write) -> fmt::Result {
     write!(f, "level={} method={} path={}", self.level.as_str(), self.method, self.path)?;
-    if let Some(ref route) = self.matched_route {
+    if let Some(route) = self.matched_route {
       write!(f, " route={route}")?;
     }
-    write!(f, " status={} latency_ms={:.3}", self.status, self.latency_ms())?;
-    if let Some(ref req_id) = self.request_id {
+    write!(f, " status={} latency_ms={:.3}", self.status, self.latency.as_secs_f64() * 1000.0)?;
+    if let Some(req_id) = self.request_id {
       write!(f, " request_id={req_id}")?;
     }
     Ok(())
   }
 }
+impl fmt::Display for TraceRecord {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    TraceFields {
+      level: self.level,
+      method: &self.method,
+      path: &self.path,
+      matched_route: self.matched_route.as_deref(),
+      status: self.status,
+      latency: self.latency,
+      request_id: self.request_id.as_deref(),
+    }
+    .write_to(f)
+  }
+}
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-  use super::{TraceLevel, TraceRecord, TracingConfig};
+  use super::{TraceFields, TraceLevel, TraceRecord, TracingConfig};
   use crate::{Request, Res, ResponseInfo, Server, ServerError, ServerHookHandle};
   use cordis_core::{Context, FastBuildHasher};
   use std::collections::HashSet;
-  use std::io::Write;
-  use std::sync::Arc;
+  use std::io::{BufWriter, Write};
+  use std::sync::atomic::{AtomicU64, Ordering};
+  use std::sync::{Arc, Mutex, mpsc};
+
+  const DEFAULT_WRITER_CAPACITY: usize = 4096;
+  const WRITER_BUF_CAPACITY: usize = 16 * 1024;
+
+  struct BackgroundWriter {
+    tx: Option<mpsc::SyncSender<String>>,
+    dropped: Arc<AtomicU64>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+  }
+  impl BackgroundWriter {
+    fn spawn<W: Write + Send + 'static>(capacity: usize, writer: W) -> Res<Self> {
+      let (tx, rx) = mpsc::sync_channel::<String>(capacity.max(1));
+      let dropped = Arc::new(AtomicU64::new(0));
+      let th = std::thread::Builder::new()
+        .name("cordis-tracing".into())
+        .spawn(move || {
+          let mut out = BufWriter::with_capacity(WRITER_BUF_CAPACITY, writer);
+          while let Ok(line) = rx.recv() {
+            let _ = out.write_all(line.as_bytes());
+            while let Ok(next) = rx.try_recv() {
+              let _ = out.write_all(next.as_bytes());
+            }
+            let _ = out.flush();
+          }
+          let _ = out.flush();
+        })
+        .map_err(|e| ServerError::internal(format!("spawn tracing writer thread: {e}")))?;
+      Ok(Self { tx: Some(tx), dropped, thread: Mutex::new(Some(th)) })
+    }
+    #[inline]
+    fn send(&self, line: String) {
+      if let Some(ref tx) = self.tx
+        && tx.try_send(line).is_err()
+      {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+      }
+    }
+  }
+  impl Drop for BackgroundWriter {
+    fn drop(&mut self) {
+      drop(self.tx.take());
+      if let Some(th) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take()
+        && th.thread().id() != std::thread::current().id()
+      {
+        let _ = th.join();
+      }
+    }
+  }
+
+  fn get_server(ctx: &Context) -> Res<cordis_core::Scoped<Server>> {
+    ctx.get_named::<Server>("std:server").ok_or_else(|| ServerError::internal("std:server not registered"))
+  }
 
   pub fn register(ctx: &Context, cfg: TracingConfig) -> Res<Arc<ServerHookHandle>> {
-    register_with_sink(ctx, cfg, |record, _, _| {
-      let mut stderr = std::io::stderr().lock();
-      let _ = writeln!(stderr, "{record}");
-    })
+    register_with_writer(ctx, cfg, std::io::stderr(), DEFAULT_WRITER_CAPACITY).map(|(handle, _)| handle)
   }
+
+  pub fn register_with_writer<W: Write + Send + 'static>(ctx: &Context, cfg: TracingConfig, writer: W, channel_capacity: usize) -> Res<(Arc<ServerHookHandle>, Arc<AtomicU64>)> {
+    let srv = get_server(ctx)?;
+    bail_if!(!cfg.enabled, Ok((srv.noop_hook_handle(), Arc::new(AtomicU64::new(0)))));
+    let bg = BackgroundWriter::spawn(channel_capacity, writer)?;
+    let dropped = Arc::clone(&bg.dropped);
+    let skip_paths: HashSet<Box<str>, FastBuildHasher> = cfg.skip_paths.into_iter().map(String::into_boxed_str).collect();
+    let has_skips = !skip_paths.is_empty();
+    let min_level = cfg.min_level;
+    let handle = srv.on_response_sync(ctx, move |req, info| {
+      let level = TraceLevel::from_status(info.status());
+      if level >= min_level && !(has_skips && skip_paths.contains(req.path())) {
+        let cap = 64 + req.method().len() + req.path().len() + info.matched_route().map_or(0, |r| 7 + r.len()) + info.request_id().map_or(0, |id| 12 + id.len());
+        let mut line = String::with_capacity(cap);
+        let _ = TraceFields { level, method: req.method(), path: req.path(), matched_route: info.matched_route(), status: info.status(), latency: info.latency(), request_id: info.request_id() }
+          .write_to(&mut line);
+        line.push('\n');
+        bg.send(line);
+      }
+    })?;
+    Ok((handle, dropped))
+  }
+
   pub fn register_with_sink<F>(ctx: &Context, cfg: TracingConfig, sink: F) -> Res<Arc<ServerHookHandle>>
   where
     F: Fn(TraceRecord, &Request, &ResponseInfo) + Send + Sync + 'static,
   {
-    let srv = ctx.get_named::<Server>("std:server").ok_or_else(|| ServerError::internal("std:server not registered"))?;
+    let srv = get_server(ctx)?;
     bail_if!(!cfg.enabled, Ok(srv.noop_hook_handle()));
     let skip_paths: HashSet<Box<str>, FastBuildHasher> = cfg.skip_paths.into_iter().map(String::into_boxed_str).collect();
     let has_skips = !skip_paths.is_empty();
     let min_level = cfg.min_level;
-    let sink = Arc::new(sink);
-    srv.on_response(ctx, move |req, info| {
+    srv.on_response_sync(ctx, move |req, info| {
       let level = TraceLevel::from_status(info.status());
       if level >= min_level && !(has_skips && skip_paths.contains(req.path())) {
         let record = TraceRecord {
@@ -133,11 +228,11 @@ mod native {
           latency: info.latency(),
           request_id: info.request_id().map(str::to_owned),
         };
-        sink(record, &req, &info);
+        let owned_info = info.to_owned_info();
+        sink(record, req, &owned_info);
       }
-      std::future::ready(())
     })
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{register, register_with_sink};
+pub use native::{register, register_with_sink, register_with_writer};

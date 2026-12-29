@@ -210,6 +210,59 @@ impl ResponseInfo {
     self.headers.get_joined(name)
   }
 }
+#[derive(Debug, Clone, Copy)]
+pub struct ResponseRef<'a> {
+  status: u16,
+  latency: std::time::Duration,
+  request_id: Option<&'a str>,
+  matched_route: Option<&'a str>,
+  path: &'a str,
+  headers: &'a Headers,
+}
+impl<'a> ResponseRef<'a> {
+  #[cfg(not(target_arch = "wasm32"))]
+  #[inline]
+  pub(crate) fn new(status: u16, latency: std::time::Duration, request_id: Option<&'a str>, matched_route: Option<&'a str>, path: &'a str, headers: &'a Headers) -> Self {
+    Self { status, latency, request_id, matched_route, path, headers }
+  }
+  #[inline]
+  pub fn status(&self) -> u16 {
+    self.status
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  #[inline]
+  pub fn status_code(&self) -> ntex::http::StatusCode {
+    ntex::http::StatusCode::from_u16(self.status).unwrap_or(ntex::http::StatusCode::INTERNAL_SERVER_ERROR)
+  }
+  #[inline]
+  pub fn latency(&self) -> std::time::Duration {
+    self.latency
+  }
+  #[inline]
+  pub fn request_id(&self) -> Option<&'a str> {
+    self.request_id
+  }
+  #[inline]
+  pub fn matched_route(&self) -> Option<&'a str> {
+    self.matched_route
+  }
+  #[inline]
+  pub fn path(&self) -> &'a str {
+    self.path
+  }
+  #[inline]
+  pub fn headers(&self) -> &'a Headers {
+    self.headers
+  }
+  #[inline]
+  pub fn header(&self, name: &str) -> Option<Cow<'a, str>> {
+    self.headers.get_joined(name)
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn to_owned_info(&self) -> ResponseInfo {
+    ResponseInfo::new(self.status, self.latency, self.request_id.map(Arc::<str>::from), self.matched_route.map(Arc::<str>::from), Arc::<str>::from(self.path), Arc::new(self.headers.clone()))
+  }
+}
 pub struct HttpResponseData {
   pub status: u16,
   pub status_text: Option<String>,

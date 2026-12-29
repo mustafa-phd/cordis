@@ -249,22 +249,21 @@ struct CompiledMeta {
 struct RadixNode<E, M> {
   meta: M,
   stat: RouteMap<Box<str>, Self>,
-  #[allow(clippy::box_collection)]
-  inline: Option<Box<Vec<(InlineMatcher, Self)>>>,
+  inline: Vec<(InlineMatcher, Self)>,
   param: Option<Box<Self>>,
   wc: Vec<CompiledRoute<E>>,
   ids: Vec<CompiledRoute<E>>,
 }
 impl<E, M: Default> Default for RadixNode<E, M> {
   fn default() -> Self {
-    Self { meta: M::default(), stat: RouteMap::default(), inline: None, param: None, wc: Vec::new(), ids: Vec::new() }
+    Self { meta: M::default(), stat: RouteMap::default(), inline: Vec::new(), param: None, wc: Vec::new(), ids: Vec::new() }
   }
 }
 type DynamicRadixNode<E> = RadixNode<E, MaskCounts>;
 type CompiledNode<E> = RadixNode<E, CompiledMeta>;
 impl<E: Clone> DynamicRadixNode<E> {
   fn is_empty(&self) -> bool {
-    self.ids.is_empty() && self.wc.is_empty() && self.param.is_none() && self.inline.is_none() && self.stat.is_empty()
+    self.ids.is_empty() && self.wc.is_empty() && self.param.is_none() && self.inline.is_empty() && self.stat.is_empty()
   }
   fn insert(&mut self, segs: &[CompiledSeg], route: CompiledRoute<E>) {
     self.meta.update(route.method_mask, true);
@@ -273,12 +272,11 @@ impl<E: Clone> DynamicRadixNode<E> {
       Some((CompiledSeg::Wildcard, _)) => insert_sorted(&mut self.wc, route),
       Some((CompiledSeg::Param, rest)) => self.param.get_or_insert_with(Box::default).insert(rest, route),
       Some((CompiledSeg::Inline(matcher), rest)) => {
-        let edges = self.inline.get_or_insert_with(Default::default);
-        if let Some((_, c)) = edges.iter_mut().find(|(m, _)| m == matcher) {
+        if let Some((_, c)) = self.inline.iter_mut().find(|(m, _)| m == matcher) {
           c.insert(rest, route);
         } else {
-          edges.push((matcher.clone(), Self::default()));
-          edges.last_mut().unwrap().1.insert(rest, route);
+          self.inline.push((matcher.clone(), Self::default()));
+          self.inline.last_mut().unwrap().1.insert(rest, route);
         }
       }
       Some((CompiledSeg::Static(h), rest)) => self.stat.entry(h.clone()).or_default().insert(rest, route),
@@ -294,11 +292,9 @@ impl<E: Clone> DynamicRadixNode<E> {
         Some(r)
       }
       Some((CompiledSeg::Inline(matcher), rest)) => {
-        let edges = self.inline.as_mut()?;
-        let pos = edges.iter().position(|(m, _)| m == matcher)?;
-        let r = edges[pos].1.remove(rest, id)?;
-        edges[pos].1.is_empty().then(|| edges.swap_remove(pos));
-        edges.is_empty().then(|| self.inline = None);
+        let pos = self.inline.iter().position(|(m, _)| m == matcher)?;
+        let r = self.inline[pos].1.remove(rest, id)?;
+        self.inline[pos].1.is_empty().then(|| self.inline.swap_remove(pos));
         Some(r)
       }
       Some((CompiledSeg::Static(h), rest)) => {
@@ -313,13 +309,11 @@ impl<E: Clone> DynamicRadixNode<E> {
     let Some((h, rest)) = next_seg(path) else { return !self.ids.is_empty() || !self.wc.is_empty() };
     !self.wc.is_empty()
       || self.stat.get(h).is_some_and(|c| c.visit_exact_path(rest, cap))
-      || self.inline.as_ref().is_some_and(|edges| {
-        edges.iter().any(|(m, c)| {
-          let b = cap.len();
-          let ok = m.match_seg(h, cap) && c.visit_exact_path(rest, cap);
-          cap.truncate(b);
-          ok
-        })
+      || self.inline.iter().any(|(m, c)| {
+        let b = cap.len();
+        let ok = m.match_seg(h, cap) && c.visit_exact_path(rest, cap);
+        cap.truncate(b);
+        ok
       })
       || self.param.as_ref().is_some_and(|c| c.visit_exact_path(rest, cap))
   }
@@ -334,7 +328,7 @@ fn strip_prefix_seg<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
 impl<E: Clone> CompiledNode<E> {
   fn from_dynamic(mut node: &DynamicRadixNode<E>) -> Self {
     let mut prefix = String::new();
-    while node.ids.is_empty() && node.wc.is_empty() && node.inline.is_none() && node.param.is_none() && node.stat.len() == 1 {
+    while node.ids.is_empty() && node.wc.is_empty() && node.inline.is_empty() && node.param.is_none() && node.stat.len() == 1 {
       let (seg, child) = node.stat.iter().next().unwrap();
       (!prefix.is_empty()).then(|| prefix.push('/'));
       prefix.push_str(seg);
@@ -343,7 +337,7 @@ impl<E: Clone> CompiledNode<E> {
     Self {
       meta: CompiledMeta { mask: node.meta.mask, prefix: prefix.into_boxed_str() },
       stat: node.stat.iter().map(|(k, c)| (k.clone(), Self::from_dynamic(c))).collect(),
-      inline: node.inline.as_ref().map(|v| Box::new(v.iter().map(|(m, c)| (m.clone(), Self::from_dynamic(c))).collect())),
+      inline: node.inline.iter().map(|(m, c)| (m.clone(), Self::from_dynamic(c))).collect(),
       param: node.param.as_ref().map(|c| Box::new(Self::from_dynamic(c))),
       wc: node.wc.clone(),
       ids: node.ids.clone(),
@@ -369,7 +363,7 @@ impl<E> CompiledNode<E> {
         node.wc.iter().for_each(|r| on_route(r, slice, Some("")));
         break;
       };
-      let (has_stat, has_inline, has_param, has_wc) = (!node.stat.is_empty(), node.inline.is_some(), node.param.is_some(), !node.wc.is_empty());
+      let (has_stat, has_inline, has_param, has_wc) = (!node.stat.is_empty(), !node.inline.is_empty(), node.param.is_some(), !node.wc.is_empty());
       if !has_inline && !has_wc && (has_stat ^ has_param) {
         let Some(c) = (if has_stat {
           node.stat.get(h)
@@ -385,13 +379,11 @@ impl<E> CompiledNode<E> {
       if has_stat && let Some(c) = node.stat.get(h) {
         c.visit(rest, mask, cap, on_route);
       }
-      if let Some(ref edges) = node.inline {
-        for (matcher, c) in edges.iter().filter(|(_, c)| (c.meta.mask & mask) != 0) {
-          let before = cap.len();
-          if matcher.match_seg(h, cap) {
-            c.visit(rest, mask, cap, on_route);
-            cap.truncate(before);
-          }
+      for (matcher, c) in node.inline.iter().filter(|(_, c)| (c.meta.mask & mask) != 0) {
+        let before = cap.len();
+        if matcher.match_seg(h, cap) {
+          c.visit(rest, mask, cap, on_route);
+          cap.truncate(before);
         }
       }
       if let Some(ref c) = node.param {
