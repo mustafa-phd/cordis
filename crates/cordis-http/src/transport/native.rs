@@ -868,6 +868,7 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
         Empty,
         Bytes(ntex::util::Bytes),
         Stream(crate::body::BoxByteStream),
+        NativeStream(crate::body::BoxNativeByteStream),
       }
       let consumed_err = || {
         ClientError::Error(Rc::new(HttpError::new(
@@ -883,7 +884,9 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       let prepared = match body {
         RequestBody::Empty => Ok(PreparedBody::Empty),
         RequestBody::Bytes { data, .. } => Ok(PreparedBody::Bytes(bytes_to_native(data))),
+        RequestBody::NativeBytes { data, .. } => Ok(PreparedBody::Bytes(data)),
         RequestBody::Stream { .. } => body.take_stream().map(PreparedBody::Stream).ok_or_else(consumed_err),
+        RequestBody::NativeStream { .. } => body.take_native_stream().map(PreparedBody::NativeStream).ok_or_else(consumed_err),
       };
       let req = client.request(method.clone(), url.as_str());
       let req = if force_close { req.force_close() } else { req };
@@ -900,6 +903,7 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
           PreparedBody::Empty => req.send().await,
           PreparedBody::Bytes(data) => req.send_body(data).await,
           PreparedBody::Stream(stream) => req.send_stream(stream.map(|r| r.map(bytes_to_native).map_err(io::Error::other))).await,
+          PreparedBody::NativeStream(stream) => req.send_stream(stream.map(|r| r.map_err(io::Error::other))).await,
         }
       }
     };

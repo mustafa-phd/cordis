@@ -6,7 +6,13 @@ use std::{borrow::Cow, fmt, net::SocketAddr, pin::Pin, sync::Arc, sync::Mutex, s
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
 pub fn bytes_to_native(data: Bytes) -> ntex::util::Bytes {
-  if data.is_empty() { ntex::util::Bytes::new() } else { ntex::util::Bytes::copy_from_slice(&data) }
+  if data.is_empty() {
+    return ntex::util::Bytes::new();
+  }
+  match data.try_into_mut() {
+    Ok(bm) => ntex::util::Bytes::from(Vec::from(bm)),
+    Err(shared) => ntex::util::Bytes::copy_from_slice(&shared),
+  }
 }
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
@@ -69,8 +75,19 @@ pub enum RequestBody {
     data: Bytes,
     content_type: Option<Cow<'static, str>>,
   },
+  #[cfg(not(target_arch = "wasm32"))]
+  NativeBytes {
+    data: ntex::util::Bytes,
+    content_type: Option<Cow<'static, str>>,
+  },
   Stream {
     stream: Arc<Mutex<Option<BoxByteStream>>>,
+    content_type: Option<Cow<'static, str>>,
+    content_length: Option<u64>,
+  },
+  #[cfg(not(target_arch = "wasm32"))]
+  NativeStream {
+    stream: Arc<Mutex<Option<BoxNativeByteStream>>>,
     content_type: Option<Cow<'static, str>>,
     content_length: Option<u64>,
   },
@@ -80,7 +97,11 @@ impl fmt::Debug for RequestBody {
     match self {
       Self::Empty => f.write_str("RequestBody::Empty"),
       Self::Bytes { data, content_type } => write!(f, "RequestBody::Bytes({}B, ct={content_type:?})", data.len()),
+      #[cfg(not(target_arch = "wasm32"))]
+      Self::NativeBytes { data, content_type } => write!(f, "RequestBody::NativeBytes({}B, ct={content_type:?})", data.len()),
       Self::Stream { content_type, content_length, .. } => write!(f, "RequestBody::Stream(ct={content_type:?}, len={content_length:?})"),
+      #[cfg(not(target_arch = "wasm32"))]
+      Self::NativeStream { content_type, content_length, .. } => write!(f, "RequestBody::NativeStream(ct={content_type:?}, len={content_length:?})"),
     }
   }
 }
@@ -89,55 +110,40 @@ macro_rules! req_body_from {
 }
 req_body_from!(
   String => |v| Self::text(v),
-  &str => |v| Self::bytes_with_content_type(Bytes::copy_from_slice(v.as_bytes()), "text/plain; charset=utf-8"),
   Bytes => |v| Self::bytes(v),
-  Vec<u8> => |v| Self::bytes(v),
+  #[cfg(not(target_arch = "wasm32"))] &str => |v| Self::native_bytes_with_content_type(ntex::util::Bytes::copy_from_slice(v.as_bytes()), "text/plain; charset=utf-8"),
+  #[cfg(target_arch = "wasm32")] &str => |v| Self::text(v),
+  #[cfg(not(target_arch = "wasm32"))] Vec<u8> => |v| Self::native_bytes(ntex::util::Bytes::from(v)),
+  #[cfg(target_arch = "wasm32")] Vec<u8> => |v| Self::bytes(v),
   #[cfg(not(target_arch = "wasm32"))] ntex::util::Bytes => |v| Self::native_bytes(v),
 );
+macro_rules! req_body_variants {
+  (bytes: [$($(#[$m:meta])* $v:ident ($ty:ty): $f:ident, $fct:ident),*]; streams: [$($(#[$sm:meta])* $sv:ident ($sty:ty, $box:ty): $sf:ident, $sfl:ident, $stake:ident),*]) => {
+    $($(#[$m])* pub fn $f(data: impl Into<$ty>) -> Self { Self::$v { data: data.into(), content_type: None } }
+      $(#[$m])* pub fn $fct(data: impl Into<$ty>, ct: impl Into<Cow<'static, str>>) -> Self { Self::$v { data: data.into(), content_type: Some(ct.into()) } })*
+    $($(#[$sm])* pub fn $sf<S: Stream<Item = Result<$sty, HttpError>> + Send + 'static>(s: S, ct: Option<String>) -> Self { Self::$sfl(s, ct, None) }
+      $(#[$sm])* pub fn $sfl<S: Stream<Item = Result<$sty, HttpError>> + Send + 'static>(s: S, content_type: Option<String>, content_length: Option<u64>) -> Self {
+        Self::$sv { stream: Arc::new(Mutex::new(Some(Box::pin(s)))), content_type: content_type.map(Cow::Owned), content_length }
+      }
+      $(#[$sm])* pub fn $stake(&self) -> Option<$box> { match self { Self::$sv { stream, .. } => stream.lock().ok().and_then(|mut g| g.take()), _ => None } })*
+  };
+}
 impl RequestBody {
-  pub fn bytes(data: impl Into<Bytes>) -> Self {
-    Self::Bytes { data: data.into(), content_type: None }
-  }
-  pub fn bytes_with_content_type(data: impl Into<Bytes>, ct: impl Into<Cow<'static, str>>) -> Self {
-    Self::Bytes { data: data.into(), content_type: Some(ct.into()) }
-  }
-  pub fn stream<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: S, ct: Option<String>) -> Self {
-    Self::stream_with_length(s, ct, None)
-  }
-  pub fn stream_with_length<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: S, content_type: Option<String>, content_length: Option<u64>) -> Self {
-    Self::Stream { stream: Arc::new(Mutex::new(Some(Box::pin(s)))), content_type: content_type.map(Cow::Owned), content_length }
-  }
-  pub fn take_stream(&self) -> Option<BoxByteStream> {
-    match self {
-      Self::Stream { stream, .. } => stream.lock().ok().and_then(|mut g| g.take()),
-      _ => None,
-    }
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn native_bytes(data: impl Into<ntex::util::Bytes>) -> Self {
-    Self::bytes(native_to_bytes(data.into()))
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn native_bytes_with_content_type(data: impl Into<ntex::util::Bytes>, ct: impl Into<Cow<'static, str>>) -> Self {
-    Self::bytes_with_content_type(native_to_bytes(data.into()), ct)
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn native_stream<S: Stream<Item = Result<ntex::util::Bytes, HttpError>> + Send + 'static>(s: S, ct: Option<String>) -> Self {
-    Self::native_stream_with_length(s, ct, None)
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn native_stream_with_length<S: Stream<Item = Result<ntex::util::Bytes, HttpError>> + Send + 'static>(s: S, content_type: Option<String>, content_length: Option<u64>) -> Self {
-    Self::stream_with_length(s.map(|r| r.map(native_to_bytes)), content_type, content_length)
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn take_native_stream(&self) -> Option<BoxNativeByteStream> {
-    self.take_stream().map(|s| Box::pin(s.map(|r| r.map(bytes_to_native))) as BoxNativeByteStream)
-  }
+  req_body_variants!(
+    bytes: [
+      Bytes (Bytes): bytes, bytes_with_content_type,
+      #[cfg(not(target_arch = "wasm32"))] NativeBytes (ntex::util::Bytes): native_bytes, native_bytes_with_content_type
+    ];
+    streams: [
+      Stream (Bytes, BoxByteStream): stream, stream_with_length, take_stream,
+      #[cfg(not(target_arch = "wasm32"))] NativeStream (ntex::util::Bytes, BoxNativeByteStream): native_stream, native_stream_with_length, take_native_stream
+    ]
+  );
   pub fn empty() -> Self {
     Self::Empty
   }
   pub fn text(s: impl Into<String>) -> Self {
-    Self::bytes_with_content_type(s.into().into_bytes(), "text/plain; charset=utf-8")
+    Self::encoded_bytes(s.into().into_bytes(), "text/plain; charset=utf-8")
   }
   pub fn is_empty(&self) -> bool {
     matches!(self, Self::Empty)
@@ -149,13 +155,13 @@ impl RequestBody {
     self.is_replayable().then(|| self.clone())
   }
   pub fn postcard<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> {
-    Ok(Self::bytes_with_content_type(to_postcard_bytes(v).map_err(|e| HttpError::config_error(e.message()))?, "application/x-postcard"))
+    Ok(Self::encoded_bytes(to_postcard_bytes(v).map_err(|e| HttpError::config_error(e.message()))?, "application/x-postcard"))
   }
   pub fn form<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> {
-    Ok(Self::bytes_with_content_type(serde_urlencoded::to_string(v).map_err(|e| HttpError::config_error(format!("form encode: {e}")))?.into_bytes(), "application/x-www-form-urlencoded"))
+    Ok(Self::encoded_bytes(serde_urlencoded::to_string(v).map_err(|e| HttpError::config_error(format!("form encode: {e}")))?.into_bytes(), "application/x-www-form-urlencoded"))
   }
   pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(pairs: I) -> Self {
-    Self::bytes_with_content_type(url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish().into_bytes(), "application/x-www-form-urlencoded")
+    Self::encoded_bytes(url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish().into_bytes(), "application/x-www-form-urlencoded")
   }
   pub fn multipart(form: crate::multipart::Form) -> Self {
     form.into_body()
@@ -163,24 +169,46 @@ impl RequestBody {
   pub fn content_length(&self) -> Option<u64> {
     self.as_bytes().map(|b| b.len() as u64).or(match self {
       Self::Stream { content_length, .. } => *content_length,
+      #[cfg(not(target_arch = "wasm32"))]
+      Self::NativeStream { content_length, .. } => *content_length,
       _ => None,
     })
+  }
+  pub(crate) fn from_owned_with_content_type(b: Vec<u8>, ct: impl Into<Cow<'static, str>>) -> Self {
+    #[cfg(not(target_arch = "wasm32"))]
+    return Self::native_bytes_with_content_type(ntex::util::Bytes::from(b), ct);
+    #[cfg(target_arch = "wasm32")]
+    Self::bytes_with_content_type(b, ct)
+  }
+  fn encoded_bytes(b: Vec<u8>, ct: &'static str) -> Self {
+    Self::from_owned_with_content_type(b, ct)
   }
   pub fn as_bytes(&self) -> Option<&[u8]> {
     match self {
       Self::Empty => Some(&[]),
       Self::Bytes { data, .. } => Some(data.as_ref()),
-      Self::Stream { .. } => None,
+      #[cfg(not(target_arch = "wasm32"))]
+      Self::NativeBytes { data, .. } => Some(data.as_ref()),
+      _ => None,
     }
   }
   pub fn default_content_type(&self) -> Option<&str> {
     match self {
       Self::Empty => None,
       Self::Bytes { content_type, .. } | Self::Stream { content_type, .. } => content_type.as_deref(),
+      #[cfg(not(target_arch = "wasm32"))]
+      Self::NativeBytes { content_type, .. } | Self::NativeStream { content_type, .. } => content_type.as_deref(),
     }
   }
   #[cfg(feature = "json")]
   pub fn json<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      let mut w = NativeBytesWriter(ntex::util::BytesMut::with_capacity(128));
+      serde_json::to_writer(&mut w, v).map_err(|e| HttpError::config_error(format!("JSON encode: {e}")))?;
+      Ok(Self::native_bytes_with_content_type(w.0.freeze(), "application/json"))
+    }
+    #[cfg(target_arch = "wasm32")]
     Ok(Self::bytes_with_content_type(serde_json::to_vec(v).map_err(|e| HttpError::config_error(format!("JSON encode: {e}")))?, "application/json"))
   }
 }

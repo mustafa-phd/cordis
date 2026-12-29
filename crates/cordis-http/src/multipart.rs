@@ -2,7 +2,7 @@
 
 use crate::body::RequestBody;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::body::native_to_bytes;
+use crate::body::bytes_to_native;
 use crate::error::HttpError;
 use crate::headers::{is_valid_http_field_value, is_valid_http_token};
 use crate::url::mime_type_for_path;
@@ -18,6 +18,9 @@ use std::{fmt, pin::Pin};
 
 const INLINE_BUFFERED_PART_MAX: usize = 4096;
 
+#[cfg(not(target_arch = "wasm32"))]
+type StreamChunk = ntex::util::Bytes;
+#[cfg(target_arch = "wasm32")]
 type StreamChunk = Bytes;
 type BoxChunkStream = Pin<Box<dyn Stream<Item = Result<StreamChunk, HttpError>> + Send>>;
 
@@ -124,16 +127,24 @@ impl Part {
   }
 
   pub fn bytes(value: impl Into<Bytes>) -> Self {
-    Self::from_body(PartBody::Buffered(value.into()))
+    #[cfg(not(target_arch = "wasm32"))]
+    let chunk = bytes_to_native(value.into());
+    #[cfg(target_arch = "wasm32")]
+    let chunk = value.into();
+    Self::from_body(PartBody::Buffered(chunk))
   }
 
   #[cfg(not(target_arch = "wasm32"))]
   pub fn native_bytes(value: impl Into<ntex::util::Bytes>) -> Self {
-    Self::from_body(PartBody::Buffered(native_to_bytes(value.into())))
+    Self::from_body(PartBody::Buffered(value.into()))
   }
 
   fn from_bytes_stream<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(stream: S, length: Option<u64>) -> Self {
-    Self::from_body(PartBody::Stream(Box::pin(stream), length))
+    #[cfg(not(target_arch = "wasm32"))]
+    let boxed: BoxChunkStream = Box::pin(stream.map(|r| r.map(bytes_to_native)));
+    #[cfg(target_arch = "wasm32")]
+    let boxed: BoxChunkStream = Box::pin(stream);
+    Self::from_body(PartBody::Stream(boxed, length))
   }
 
   pub fn stream<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(stream: S) -> Self {
@@ -146,12 +157,12 @@ impl Part {
 
   #[cfg(not(target_arch = "wasm32"))]
   pub fn native_stream<S: Stream<Item = Result<ntex::util::Bytes, HttpError>> + Send + 'static>(stream: S) -> Self {
-    Self::from_bytes_stream(stream.map(|r| r.map(native_to_bytes)), None)
+    Self::from_body(PartBody::Stream(Box::pin(stream), None))
   }
 
   #[cfg(not(target_arch = "wasm32"))]
   pub fn native_stream_with_length<S: Stream<Item = Result<ntex::util::Bytes, HttpError>> + Send + 'static>(stream: S, length: u64) -> Self {
-    Self::from_bytes_stream(stream.map(|r| r.map(native_to_bytes)), Some(length))
+    Self::from_body(PartBody::Stream(Box::pin(stream), Some(length)))
   }
 
   pub fn file_name(mut self, name: impl Into<String>) -> Self {
@@ -286,7 +297,7 @@ impl Form {
         }
       }
       write_closing_boundary(&mut buf, &self.boundary, !self.parts.is_empty());
-      return RequestBody::bytes_with_content_type(buf, content_type);
+      return RequestBody::from_owned_with_content_type(buf, content_type);
     }
 
     let mut total_len: Option<u64> = Some(closing_boundary_len(&self.boundary, !self.parts.is_empty()) as u64);
@@ -295,6 +306,9 @@ impl Form {
       total_len = total_len.and_then(|acc| acc.checked_add(hdr_len)).and_then(|acc| part.body.known_len().and_then(|len| acc.checked_add(len)));
     }
     let stream = MultipartStream { boundary: self.boundary, parts: self.parts.into_iter(), part_idx: 0, state: StreamState::NextPart };
+    #[cfg(not(target_arch = "wasm32"))]
+    return RequestBody::native_stream_with_length(stream, Some(content_type), total_len);
+    #[cfg(target_arch = "wasm32")]
     RequestBody::stream_with_length(stream, Some(content_type), total_len)
   }
 }
