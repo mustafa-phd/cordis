@@ -13,7 +13,7 @@ use super::{
 };
 use crate::runtime::{
   handle::{ActivePluginStack, WasmPluginHandle, current_active_plugin_stack, with_inherited_plugin_stack},
-  http_policy::{WasmHttpPolicy, build_outbound_request_config, check_target_url_policy_with_local},
+  http_policy::{OutboundHttpTimeouts, WasmHttpPolicy, build_outbound_request_config, check_response_content_length, check_target_url_policy_with_local},
   rpc::WasmRpcCallerContext,
   store::{HostHeapBudget, HostHeapReservation, WasmStoreState},
 };
@@ -65,9 +65,6 @@ fn validate_passthrough_headers(headers: &[(String, Vec<u8>)]) -> Result<(), Err
   }
   Ok(())
 }
-fn ns_to_clamped_ms(ns: Option<u64>, host_cap_ms: u64) -> Option<u64> {
-  ns.map(|n| (n / 1_000_000).max(1).min(host_cap_ms))
-}
 fn resolve_outbound_target(
   parsed: &Url, caller_context: &WasmRpcCallerContext, policy: &WasmHttpPolicy, wasi_http: &WasiHttpHostState, current_chain_depth: u8, lookup_local: bool,
 ) -> Result<Option<(WasmPluginHandle, u8)>, ErrorCode> {
@@ -108,26 +105,16 @@ fn extract_outgoing_headers(headers: WasiHttpFields, request_reservation: &mut H
   Ok(Ok(raw_headers))
 }
 struct OutboundTimeouts {
-  overall_ms: u64,
-  connect_ms: Option<u64>,
-  first_byte_ms: Option<u64>,
-  between_bytes_ms: Option<u64>,
+  kernel: OutboundHttpTimeouts,
   between_bytes: Duration,
 }
 impl OutboundTimeouts {
   fn from_opts(opts: WasiHttpRequestOptions, host_cap_ms: u64) -> Self {
-    let default_ms = DEFAULT_WASI_HTTP_TIMEOUT_MS.clamp(1, host_cap_ms);
-    let (c, fb, bb) = (ns_to_clamped_ms(opts.connect_timeout, host_cap_ms), ns_to_clamped_ms(opts.first_byte_timeout, host_cap_ms), ns_to_clamped_ms(opts.between_bytes_timeout, host_cap_ms));
-    let (overall, connect_ms) = match (c, fb) {
-      (Some(c), Some(fb)) => (c.saturating_add(fb), Some(c)),
-      (Some(c), None) => (c.saturating_add(default_ms), Some(c)),
-      (None, Some(fb)) => (default_ms.saturating_add(fb), Some(default_ms)),
-      (None, None) => (default_ms, None),
-    };
-    Self { overall_ms: overall.clamp(1, host_cap_ms), connect_ms, first_byte_ms: fb, between_bytes_ms: bb, between_bytes: Duration::from_millis(bb.unwrap_or(default_ms)) }
+    let (kernel, between_bytes) = OutboundHttpTimeouts::from_wasi_ns(DEFAULT_WASI_HTTP_TIMEOUT_MS, host_cap_ms, opts.connect_timeout, opts.first_byte_timeout, opts.between_bytes_timeout);
+    Self { kernel, between_bytes }
   }
   fn overall(&self) -> Duration {
-    Duration::from_millis(self.overall_ms)
+    self.kernel.overall()
   }
 }
 struct OutboundDispatchTask {
@@ -231,16 +218,7 @@ async fn execute_outbound_request(mut t: OutboundDispatchTask) -> Result<Incomin
     return Err(ErrorCode::HttpProtocolError);
   }
   let http_client = t.wasi_http.resolve_isolated_client()?;
-  let mut cfg = build_outbound_request_config(t.req.method, &t.policy, &t.caller_context, t.timeouts.overall_ms).max_body_bytes(max_resp_bytes.max(1));
-  if let Some(ms) = t.timeouts.connect_ms {
-    cfg = cfg.connect_timeout(ms);
-  }
-  if let Some(ms) = t.timeouts.first_byte_ms {
-    cfg = cfg.headers_timeout(ms);
-  }
-  if let Some(ms) = t.timeouts.between_bytes_ms {
-    cfg = cfg.body_timeout(ms);
-  }
+  let mut cfg = build_outbound_request_config(t.req.method, &t.policy, &t.caller_context, t.timeouts.kernel, Some(max_resp_bytes));
   for (k, v) in t.req.headers {
     cfg.config.headers.push_append(k, String::from_utf8(v).map_err(|_| ErrorCode::HttpProtocolError)?);
   }
@@ -253,9 +231,8 @@ async fn execute_outbound_request(mut t: OutboundDispatchTask) -> Result<Incomin
     let _req_res = t.request_reservation.take();
     http_client.request(&t.req.url, cfg).await.map_err(|e| map_http_error(&e))?
   };
-  if resp.content_length().is_some_and(|len| len > max_resp_bytes as u64) {
-    resp.cancel();
-    return Err(ErrorCode::HttpResponseBodySize(Some(max_resp_bytes as u64)));
+  if let Err(cap) = check_response_content_length(&resp, max_resp_bytes) {
+    return Err(ErrorCode::HttpResponseBodySize(Some(cap as u64)));
   }
   let hdrs = collect_response_headers(resp.headers.iter().map(|(k, v)| (k, v.as_bytes())), &t.budget);
   let (status, cancel_body) = (resp.status, resp.body.clone());

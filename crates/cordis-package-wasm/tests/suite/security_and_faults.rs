@@ -2032,3 +2032,145 @@ async fn memory_fs_missing_sub_scope_root_enforces_confinement() {
     assert!(mk.as_ref().is_err_and(|e| e.contains("access denied")), "{escape_path}: mkdir must fail closed, got: {mk:?}");
   }
 }
+
+#[cfg(feature = "bridges")]
+#[tokio::test(start_paused = true)]
+async fn fs_write_stream_deadline_reaper_restores_quota_immediately_and_compacts_stale_heap() {
+  use cordis_fs::{Fs, LocalFs, MemoryFs};
+  use cordis_package_wasm::bridges::{WasmFsScope, fs_rpc_service};
+  use cordis_package_wasm::wire::fs::{ReadFileRequest, ReadFileResponse, WriteStreamAbortRequest, WriteStreamChunkRequest, WriteStreamFinishRequest, WriteStreamOpenRequest, WriteStreamOpenResponse};
+
+  async fn verify_immediate_quota_and_churn(label: &str, scope: WasmFsScope) {
+    let svc = fs_rpc_service(scope);
+    let caller = WasmRpcCallerContext::host();
+
+    // 1. Open and abandon all 16 allowed write streams.
+    for i in 0..16usize {
+      let _ = svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: format!("abandoned-{i}.bin") }).unwrap()).await.unwrap();
+    }
+    let overflow = svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "blocked.bin".into() }).unwrap()).await.unwrap_err();
+    assert!(overflow.contains("write stream limit exceeded"), "{label}: expected quota error, got: {overflow}");
+
+    // Advance mock time past 30s deadline; do NOT send any follow-up RPCs on the abandoned streams.
+    tokio::time::advance(Duration::from_secs(31)).await;
+    for _ in 0..16 {
+      tokio::task::yield_now().await;
+    }
+
+    // Opening a 17th write stream must succeed IMMEDIATELY with zero follow-up RPCs on the abandoned 16.
+    let raw = svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "immediate.bin".into() }).unwrap()).await.unwrap();
+    let fresh: WriteStreamOpenResponse = cordis_package_wasm::decode_postcard(&raw).unwrap();
+    svc.call_with_context(&caller, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: fresh.stream_id, chunk: b"instant-quota".to_vec() }).unwrap()).await.unwrap();
+    svc.call_with_context(&caller, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: fresh.stream_id }).unwrap()).await.unwrap();
+    let read_raw = svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "immediate.bin".into() }).unwrap()).await.unwrap();
+    let read_resp: ReadFileResponse = cordis_package_wasm::decode_postcard(&read_raw).unwrap();
+    assert_eq!(read_resp.data, b"instant-quota", "{label}: immediate.bin mismatch");
+
+    // 2. Stale heap compaction under rapid open/close churn while keeping 1 stream active.
+    let raw_keep = svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "kept.bin".into() }).unwrap()).await.unwrap();
+    let _kept: WriteStreamOpenResponse = cordis_package_wasm::decode_postcard(&raw_keep).unwrap();
+    for i in 0..80usize {
+      let r = svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: format!("churn-{i}.bin") }).unwrap()).await.unwrap();
+      let opened: WriteStreamOpenResponse = cordis_package_wasm::decode_postcard(&r).unwrap();
+      let _ = svc.call_with_context(&caller, "write_stream_abort", encode_postcard(&WriteStreamAbortRequest { stream_id: opened.stream_id }).unwrap()).await.unwrap();
+    }
+    tokio::time::advance(Duration::from_secs(31)).await;
+    for _ in 0..16 {
+      tokio::task::yield_now().await;
+    }
+    // Reaper must have reaped the kept stream and exited cleanly; new stream opens without issue.
+    let raw_after = svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "after-churn.bin".into() }).unwrap()).await.unwrap();
+    let after: WriteStreamOpenResponse = cordis_package_wasm::decode_postcard(&raw_after).unwrap();
+    svc.call_with_context(&caller, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: after.stream_id }).unwrap()).await.unwrap();
+  }
+
+  let tmp = TempDir::new("fs-reaper-immediate-local");
+  let local_fs = Fs::new();
+  let _ml = local_fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  verify_immediate_quota_and_churn("LocalFs", WasmFsScope::new(local_fs, url::Url::from_directory_path(tmp.path()).unwrap()).unwrap()).await;
+
+  let mem_fs = Fs::new();
+  let _mm = mem_fs.mount("mem:///", Arc::new(MemoryFs::new())).unwrap();
+  let mem_root = url::Url::parse("mem:///reaper-immediate/").unwrap();
+  mem_fs.mkdir(mem_root.clone()).await.unwrap();
+  verify_immediate_quota_and_churn("MemoryFs", WasmFsScope::new(mem_fs, mem_root).unwrap()).await;
+}
+
+#[cfg(feature = "bridge-http")]
+#[tokio::test]
+async fn http_stream_deadline_reaper_wakes_on_shorter_deadline_and_restores_quota() {
+  use cordis_http::{Http, HttpConfig};
+  use cordis_package_wasm::bridges::{WasmHttpPolicy, http_client_rpc_service_with_policy};
+  use cordis_package_wasm::wire::services::http::{
+    HttpRequest as HttpRpcRequest, HttpResponse as HttpRpcResponse, HttpStreamOpenRequest, HttpStreamOpenResponse, HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse,
+  };
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpListener;
+
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  let server = tokio::spawn(async move {
+    let mut held = Vec::new();
+    loop {
+      let Ok((mut sock, _)) = listener.accept().await else { break };
+      let mut buf = [0u8; 512];
+      let n = sock.read(&mut buf).await.unwrap_or(0);
+      let head = &buf[..n];
+      if head.starts_with(b"GET /dl") {
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\nhello").await;
+        held.push(sock);
+      } else if head.starts_with(b"GET /ok") {
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+      } else {
+        held.push(sock);
+      }
+    }
+    drop(held);
+  });
+
+  let ctx = Context::new();
+  let http = Arc::new(Http::register(&ctx, HttpConfig::default()).unwrap());
+  let policy = WasmHttpPolicy::default().with_allow_loopback(true).with_block_private_ips(false);
+  let svc = http_client_rpc_service_with_policy(http, policy);
+  let limits = WasmResourceLimits { max_open_http_streams: 2, ..Default::default() };
+  let origin = format!("http://{addr}");
+  let caller =
+    WasmRpcCallerContext::for_plugin(77, Arc::new(HashSet::new()), &limits).with_allowed_outbound_hosts(Arc::new(cordis_package_wasm::OutboundHostMatcher::compile([origin.as_str()]).unwrap()));
+
+  // 1. Open a download stream with 20s timeout (slot 1/2).
+  let dl_req = HttpStreamOpenRequest { url: format!("http://{addr}/dl"), method: "GET".into(), headers: vec![], body: vec![], timeout_ms: Some(20_000) };
+  let dl_raw = svc.call_with_context(&caller, "stream_open", encode_postcard(&dl_req).unwrap()).await.unwrap();
+  let _dl: HttpStreamOpenResponse = cordis_package_wasm::decode_postcard(&dl_raw).unwrap();
+
+  // 2. Open an upload stream with a SHORTER 2s timeout (slot 2/2) -> must wake background reaper earlier!
+  let up_req = HttpStreamRequestOpenRequest { url: format!("http://{addr}/up"), method: "POST".into(), headers: vec![], timeout_ms: Some(2_000) };
+  let up_raw = svc.call_with_context(&caller, "stream_request_open", encode_postcard(&up_req).unwrap()).await.unwrap();
+  let _up: HttpStreamRequestOpenResponse = cordis_package_wasm::decode_postcard(&up_raw).unwrap();
+
+  // Quota is now full (2/2): a buffered request must fail with stream limit exceeded.
+  let blocked_req = HttpRpcRequest { url: format!("http://{addr}/ok"), method: "GET".into(), headers: vec![], body: vec![], timeout_ms: Some(5_000) };
+  let err = svc.call_with_context(&caller, "request", encode_postcard(&blocked_req).unwrap()).await.unwrap_err();
+  assert!(err.contains("stream limit exceeded"), "expected quota error when 2/2 streams open, got: {err}");
+
+  // Pause mock time and advance by 3s: the 2s upload stream must be reaped (freeing 1 slot),
+  // then resume for the real TCP buffered request which succeeds immediately!
+  tokio::time::pause();
+  tokio::time::advance(Duration::from_secs(3)).await;
+  for _ in 0..16 {
+    tokio::task::yield_now().await;
+  }
+  tokio::time::resume();
+
+  let ok_raw = svc.call_with_context(&caller, "request", encode_postcard(&blocked_req).unwrap()).await.expect("shorter-deadline upload stream must be reaped to restore quota");
+  let ok_resp: HttpRpcResponse = cordis_package_wasm::decode_postcard(&ok_raw).unwrap();
+  assert_eq!((ok_resp.status, ok_resp.body.as_slice()), (200, b"ok".as_slice()));
+
+  // Advance another 20s so the remaining 20s download stream is also reaped and reaper exits cleanly.
+  tokio::time::pause();
+  tokio::time::advance(Duration::from_secs(20)).await;
+  for _ in 0..16 {
+    tokio::task::yield_now().await;
+  }
+  tokio::time::resume();
+  server.abort();
+}

@@ -1,8 +1,6 @@
 //! Ergonomic WASI HTTP (`wasi:http@0.2.0`) guest request/response wrappers, streaming bodies, traits, and macros.
 #[path = "wasi_router.rs"]
 mod wasi_router;
-#[path = "wasi_urlencoded.rs"]
-mod wasi_urlencoded;
 use alloc::{borrow::Cow, boxed::Box, collections::BTreeMap, format, rc::Rc, string::String, string::ToString, vec::Vec};
 use cordis_package_wasm::wire::codec::{GuestError, decode, encode};
 pub use cordis_package_wasm::wire::services::http::HttpHeaders;
@@ -20,7 +18,101 @@ pub use wasi_router::{
   StatefulStreamingRouteNext, StreamingRouteHandler, StreamingRouteMiddleware, StreamingRouteNext, StreamingRouter,
 };
 pub const DEFAULT_MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_URLENCODED_BYTES: usize = 256 * 1024;
+pub const MAX_URLENCODED_PAIRS: usize = 1_024;
 pub const TEXT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
+const URLENCODED_HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+#[inline]
+fn urlencoded_hex_val(b: u8) -> Option<u8> {
+  match b {
+    b'0'..=b'9' => Some(b - b'0'),
+    b'a'..=b'f' => Some(b - b'a' + 10),
+    b'A'..=b'F' => Some(b - b'A' + 10),
+    _ => None,
+  }
+}
+fn decode_urlencoded_component(input: &[u8]) -> Cow<'_, str> {
+  if !input.iter().any(|&b| b == b'+' || b == b'%') {
+    return match core::str::from_utf8(input) {
+      Ok(s) => Cow::Borrowed(s),
+      Err(_) => String::from_utf8_lossy(input),
+    };
+  }
+  let (mut out, mut i) = (Vec::with_capacity(input.len()), 0usize);
+  while i < input.len() {
+    match input[i] {
+      b'+' => {
+        out.push(b' ');
+        i += 1;
+      }
+      b'%' if i + 2 < input.len() => {
+        if let (Some(hi), Some(lo)) = (urlencoded_hex_val(input[i + 1]), urlencoded_hex_val(input[i + 2])) {
+          out.push((hi << 4) | lo);
+          i += 3;
+        } else {
+          out.push(b'%');
+          i += 1;
+        }
+      }
+      b => {
+        out.push(b);
+        i += 1;
+      }
+    }
+  }
+  match String::from_utf8(out) {
+    Ok(s) => Cow::Owned(s),
+    Err(e) => Cow::Owned(String::from_utf8_lossy(e.as_bytes()).into_owned()),
+  }
+}
+fn parse_urlencoded_pairs(input: &[u8]) -> impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)> {
+  let bounded = &input[..input.len().min(MAX_URLENCODED_BYTES)];
+  bounded.split(|&b| b == b'&').filter(|seg| !seg.is_empty()).take(MAX_URLENCODED_PAIRS).map(|seg| match seg.iter().position(|&b| b == b'=') {
+    Some(eq) => (decode_urlencoded_component(&seg[..eq]), decode_urlencoded_component(&seg[eq + 1..])),
+    None => (decode_urlencoded_component(seg), Cow::Borrowed("")),
+  })
+}
+fn encode_urlencoded_component(s: &str, out: &mut String) {
+  for &b in s.as_bytes() {
+    match b {
+      b' ' => out.push('+'),
+      b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'*' | b'-' | b'.' | b'_' => out.push(b as char),
+      _ => {
+        out.push('%');
+        out.push(URLENCODED_HEX_UPPER[(b >> 4) as usize] as char);
+        out.push(URLENCODED_HEX_UPPER[(b & 0x0F) as usize] as char);
+      }
+    }
+  }
+}
+fn encode_urlencoded_pairs<I, K, V>(pairs: I) -> String
+where
+  I: IntoIterator<Item = (K, V)>,
+  K: AsRef<str>,
+  V: AsRef<str>,
+{
+  let mut out = String::new();
+  for (k, v) in pairs {
+    if !out.is_empty() {
+      out.push('&');
+    }
+    encode_urlencoded_component(k.as_ref(), &mut out);
+    out.push('=');
+    encode_urlencoded_component(v.as_ref(), &mut out);
+  }
+  out
+}
+#[cfg(feature = "std")]
+fn validate_urlencoded_input(bytes: &[u8]) -> Result<(), HttpError> {
+  if bytes.len() > MAX_URLENCODED_BYTES {
+    return Err(HttpError::UrlEncoded(format!("URL-encoded payload ({} bytes) exceeds maximum allowed ({MAX_URLENCODED_BYTES} bytes)", bytes.len())));
+  }
+  let pairs = bytes.split(|&b| b == b'&').filter(|seg| !seg.is_empty()).take(MAX_URLENCODED_PAIRS + 1).count();
+  if pairs > MAX_URLENCODED_PAIRS {
+    return Err(HttpError::UrlEncoded(format!("URL-encoded pair count exceeds maximum allowed ({MAX_URLENCODED_PAIRS})")));
+  }
+  Ok(())
+}
 pub const HTML_CONTENT_TYPE: &str = "text/html; charset=utf-8";
 pub const JSON_CONTENT_TYPE: &str = "application/json";
 pub const FORM_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
@@ -592,7 +684,7 @@ impl<B> Request<B> {
     None
   }
   pub fn query_pairs(&self) -> impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)> {
-    wasi_urlencoded::parse_pairs(self.query().unwrap_or("").as_bytes())
+    parse_urlencoded_pairs(self.query().unwrap_or("").as_bytes())
   }
   pub fn query_param_decoded(&self, key: &str) -> Option<Cow<'_, str>> {
     self.query_pairs().find_map(|(k, v)| (k == key).then_some(v))
@@ -600,16 +692,22 @@ impl<B> Request<B> {
   pub fn query_params<'a>(&'a self, key: &'a str) -> impl Iterator<Item = Cow<'a, str>> {
     self.query_pairs().filter_map(move |(k, v)| (k == key).then_some(v))
   }
+  #[cfg(feature = "std")]
   pub fn query_as<T: DeserializeOwned>(&self) -> Result<T, HttpError> {
-    wasi_urlencoded::from_str(self.query().unwrap_or("")).map_err(HttpError::UrlEncoded)
+    let raw = self.query().unwrap_or("");
+    validate_urlencoded_input(raw.as_bytes())?;
+    serde_urlencoded::from_str(raw).map_err(|e| HttpError::UrlEncoded(e.to_string()))
   }
 }
 impl<B: AsRef<[u8]>> Request<B> {
   pub fn form_pairs(&self) -> impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)> {
-    wasi_urlencoded::parse_pairs(self.body.as_ref())
+    parse_urlencoded_pairs(self.body.as_ref())
   }
+  #[cfg(feature = "std")]
   pub fn form<T: DeserializeOwned>(&self) -> Result<T, HttpError> {
-    wasi_urlencoded::from_bytes(self.body.as_ref()).map_err(HttpError::UrlEncoded)
+    let raw = self.body.as_ref();
+    validate_urlencoded_input(raw)?;
+    serde_urlencoded::from_bytes(raw).map_err(|e| HttpError::UrlEncoded(e.to_string()))
   }
 }
 macro_rules! impl_method_constructors {
@@ -646,10 +744,12 @@ impl Request {
     K: AsRef<str>,
     V: AsRef<str>,
   {
-    self.body_with_ct(FORM_CONTENT_TYPE, wasi_urlencoded::encode_pairs(pairs).into_bytes())
+    self.body_with_ct(FORM_CONTENT_TYPE, encode_urlencoded_pairs(pairs).into_bytes())
   }
+  #[cfg(feature = "std")]
   pub fn body_form<T: Serialize + ?Sized>(self, value: &T) -> Result<Self, HttpError> {
-    let encoded = wasi_urlencoded::to_string(value).map_err(HttpError::UrlEncoded)?;
+    let encoded = serde_urlencoded::to_string(value).map_err(|e| HttpError::UrlEncoded(e.to_string()))?;
+    validate_urlencoded_input(encoded.as_bytes())?;
     Ok(self.body_with_ct(FORM_CONTENT_TYPE, encoded.into_bytes()))
   }
   impl_method_constructors!(get => Get, head => Head, post => Post, put => Put, patch => Patch, delete => Delete, options => Options);

@@ -1,9 +1,12 @@
 use super::{KvBackend, KvBatchMutation, KvLoadedEntry, KvLoadedState, KvMutation};
 use cordis_core::lock::lock;
 use cordis_integrity::fxhash::FxHashMap;
-use std::sync::{
-  Mutex,
-  atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+use std::{
+  sync::{
+    Mutex,
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+  },
+  time::Instant,
 };
 const KV_WAL_MAGIC: &[u8; 8] = b"CKVWAL01";
 const KV_WAL_FRAME_MUTATION: u8 = 1;
@@ -15,6 +18,9 @@ const DEFAULT_WAL_COMPACT_THRESHOLD_OPS: u64 = 4_096;
 pub const MAX_WAL_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const WAL_SNAPSHOT_CHUNK_TARGET_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_WAL_BYTES: u64 = 128 * 1024 * 1024;
+pub const DEFAULT_MAX_COMPACTION_DELTA_BYTES: usize = 32 * 1024 * 1024;
+const COMPACT_BACKOFF_BASE_MS: u64 = 500;
+const COMPACT_BACKOFF_MAX_MS: u64 = 60_000;
 struct WalFileState {
   file: std::fs::File,
   file_bytes: u64,
@@ -22,16 +28,23 @@ struct WalFileState {
   ops_since_compact: u64,
   compact_seq: u64,
   compaction_deltas: Option<Vec<Vec<u8>>>,
+  compaction_delta_bytes: usize,
+  compaction_aborted: bool,
 }
 pub struct PostcardWalBackend {
   path: std::path::PathBuf,
   inner: Mutex<WalFileState>,
   compact_mu: Mutex<()>,
+  created_at: Instant,
   compact_threshold_bytes: AtomicU64,
   compact_threshold_ops: AtomicU64,
   max_wal_bytes: AtomicU64,
+  max_compaction_delta_bytes: AtomicUsize,
   sync_on_write: AtomicBool,
   needs_compact: AtomicBool,
+  compacting: AtomicBool,
+  consecutive_compact_failures: AtomicU32,
+  compact_backoff_until_ms: AtomicU64,
   fault_partial_write_bytes: AtomicUsize,
 }
 impl PostcardWalBackend {
@@ -52,13 +65,18 @@ impl PostcardWalBackend {
     }
     Ok(Self {
       path,
-      inner: Mutex::new(WalFileState { file, file_bytes, bytes_since_compact: 0, ops_since_compact: 0, compact_seq: 0, compaction_deltas: None }),
+      inner: Mutex::new(WalFileState { file, file_bytes, bytes_since_compact: 0, ops_since_compact: 0, compact_seq: 0, compaction_deltas: None, compaction_delta_bytes: 0, compaction_aborted: false }),
       compact_mu: Mutex::new(()),
+      created_at: Instant::now(),
       compact_threshold_bytes: AtomicU64::new(DEFAULT_WAL_COMPACT_THRESHOLD_BYTES),
       compact_threshold_ops: AtomicU64::new(DEFAULT_WAL_COMPACT_THRESHOLD_OPS),
       max_wal_bytes: AtomicU64::new(DEFAULT_MAX_WAL_BYTES),
+      max_compaction_delta_bytes: AtomicUsize::new(DEFAULT_MAX_COMPACTION_DELTA_BYTES),
       sync_on_write: AtomicBool::new(false),
       needs_compact: AtomicBool::new(false),
+      compacting: AtomicBool::new(false),
+      consecutive_compact_failures: AtomicU32::new(0),
+      compact_backoff_until_ms: AtomicU64::new(0),
       fault_partial_write_bytes: AtomicUsize::new(0),
     })
   }
@@ -77,9 +95,27 @@ impl PostcardWalBackend {
     self.max_wal_bytes.store(max_bytes.max(KV_WAL_MAGIC.len() as u64), Ordering::Release);
     self
   }
+  pub fn with_max_compaction_delta_bytes(self, max_bytes: usize) -> Self {
+    self.max_compaction_delta_bytes.store(max_bytes.max(1), Ordering::Release);
+    self
+  }
   pub fn with_sync_on_write(self, sync: bool) -> Self {
     self.sync_on_write.store(sync, Ordering::Release);
     self
+  }
+  fn elapsed_ms(&self) -> u64 {
+    u64::try_from(self.created_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+  }
+  fn record_compact_success(&self) {
+    self.consecutive_compact_failures.store(0, Ordering::Release);
+    self.compact_backoff_until_ms.store(0, Ordering::Release);
+  }
+  fn record_compact_failure(&self) {
+    let failures = self.consecutive_compact_failures.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+    let shift = failures.saturating_sub(1).min(10);
+    let delay_ms = COMPACT_BACKOFF_BASE_MS.saturating_mul(1u64 << shift).min(COMPACT_BACKOFF_MAX_MS);
+    let until = self.elapsed_ms().saturating_add(delay_ms).max(1);
+    self.compact_backoff_until_ms.store(until, Ordering::Release);
   }
   #[doc(hidden)]
   pub fn inject_partial_write_failure(&self, partial_bytes: usize) {
@@ -177,7 +213,17 @@ impl PostcardWalBackend {
       return Err(err);
     }
     let mut state = lock(&self.inner);
+    if state.compaction_aborted {
+      state.compaction_aborted = false;
+      state.compaction_deltas = None;
+      state.compaction_delta_bytes = 0;
+      drop(state);
+      drop(tmp);
+      let _ = std::fs::remove_file(&tmp_path);
+      return Err("KV WAL compaction aborted: buffered compaction deltas exceeded byte cap".to_owned());
+    }
     let deltas = state.compaction_deltas.take().unwrap_or_default();
+    state.compaction_delta_bytes = 0;
     let delta_ops = deltas.len() as u64;
     let mut delta_bytes = 0u64;
     let finalize_res: Result<(), String> = (|| {
@@ -208,6 +254,7 @@ impl PostcardWalBackend {
     state.ops_since_compact = delta_ops;
     let needs_compact = delta_ops >= self.compact_threshold_ops.load(Ordering::Acquire) || delta_bytes >= self.compact_threshold_bytes.load(Ordering::Acquire);
     self.needs_compact.store(needs_compact, Ordering::Release);
+    self.record_compact_success();
     Ok(())
   }
   fn bump_store_version(store_versions: &mut FxHashMap<String, u64>, store: String, version: u64) {
@@ -384,8 +431,18 @@ impl KvBackend for PostcardWalBackend {
     state.file_bytes = state.file_bytes.saturating_add(frame_len);
     state.bytes_since_compact = state.bytes_since_compact.saturating_add(frame_len);
     state.ops_since_compact = state.ops_since_compact.saturating_add(1);
-    if let Some(deltas) = state.compaction_deltas.as_mut() {
-      deltas.push(frame);
+    if state.compaction_deltas.is_some() {
+      let next_bytes = state.compaction_delta_bytes.saturating_add(frame.len());
+      if next_bytes > self.max_compaction_delta_bytes.load(Ordering::Acquire) {
+        state.compaction_deltas = None;
+        state.compaction_delta_bytes = 0;
+        state.compaction_aborted = true;
+      } else {
+        state.compaction_delta_bytes = next_bytes;
+        if let Some(deltas) = state.compaction_deltas.as_mut() {
+          deltas.push(frame);
+        }
+      }
     }
     if state.ops_since_compact >= self.compact_threshold_ops.load(Ordering::Acquire) || state.bytes_since_compact >= self.compact_threshold_bytes.load(Ordering::Acquire) {
       self.needs_compact.store(true, Ordering::Release);
@@ -393,25 +450,53 @@ impl KvBackend for PostcardWalBackend {
     Ok(())
   }
   fn needs_compaction(&self) -> bool {
-    self.needs_compact.load(Ordering::Acquire)
+    if !self.needs_compact.load(Ordering::Acquire) || self.compacting.load(Ordering::Acquire) {
+      return false;
+    }
+    let until = self.compact_backoff_until_ms.load(Ordering::Acquire);
+    until == 0 || self.elapsed_ms() >= until
+  }
+  fn try_begin_auto_compact(&self) -> bool {
+    self.compacting.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+  }
+  fn finish_auto_compact(&self) {
+    self.compacting.store(false, Ordering::Release);
   }
   fn compact(&self, loaded_state: &KvLoadedState) -> Result<(), String> {
     let _compact_guard = lock(&self.compact_mu);
-    self.write_compacted_file(loaded_state)
+    self.write_compacted_file(loaded_state).inspect_err(|_| self.record_compact_failure())
   }
   fn compact_live(&self, collect: &mut dyn FnMut() -> KvLoadedState) -> Result<(), String> {
+    let _compact_guard = lock(&self.compact_mu);
+    self.run_compact_live_locked(collect)
+  }
+  fn compact_live_if_needed(&self, collect: &mut dyn FnMut() -> KvLoadedState) -> Result<(), String> {
+    let _compact_guard = lock(&self.compact_mu);
+    if !self.needs_compact.load(Ordering::Acquire) {
+      return Ok(());
+    }
+    self.run_compact_live_locked(collect)
+  }
+}
+impl PostcardWalBackend {
+  fn run_compact_live_locked(&self, collect: &mut dyn FnMut() -> KvLoadedState) -> Result<(), String> {
     struct DeltaResetGuard<'a>(&'a Mutex<WalFileState>);
     impl Drop for DeltaResetGuard<'_> {
       fn drop(&mut self) {
-        lock(self.0).compaction_deltas = None;
+        let mut s = lock(self.0);
+        s.compaction_deltas = None;
+        s.compaction_delta_bytes = 0;
+        s.compaction_aborted = false;
       }
     }
-    let _compact_guard = lock(&self.compact_mu);
     {
-      lock(&self.inner).compaction_deltas = Some(Vec::new());
+      let mut s = lock(&self.inner);
+      s.compaction_deltas = Some(Vec::new());
+      s.compaction_delta_bytes = 0;
+      s.compaction_aborted = false;
     }
     let _reset_guard = DeltaResetGuard(&self.inner);
     let loaded_state = collect();
-    self.write_compacted_file(&loaded_state)
+    self.write_compacted_file(&loaded_state).inspect_err(|_| self.record_compact_failure())
   }
 }

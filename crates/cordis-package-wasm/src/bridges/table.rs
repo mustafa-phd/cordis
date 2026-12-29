@@ -1,6 +1,10 @@
 use crate::WasmRpcCallerContext;
 use cordis_integrity::fxhash::FxHashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::{
+  cmp::Reverse,
+  collections::BinaryHeap,
+  sync::{Arc, Mutex, RwLock},
+};
 pub(super) trait BridgeLock: Send + Sync + 'static {
   type State;
   fn with_write<R>(&self, f: impl FnOnce(&mut Self::State) -> R) -> R;
@@ -201,41 +205,207 @@ pub(super) fn remove_owned_entry<L: BridgeLock, T>(
     None => false,
   }
 }
+pub(super) struct DeadlineBridgeTable<T> {
+  table: OwnedBridgeTable<T>,
+  deadlines: BinaryHeap<Reverse<(tokio::time::Instant, u64)>>,
+  reaper_running: bool,
+  notify: Arc<tokio::sync::Notify>,
+}
+impl<T> Default for DeadlineBridgeTable<T> {
+  fn default() -> Self {
+    Self { table: OwnedBridgeTable::default(), deadlines: BinaryHeap::new(), reaper_running: false, notify: Arc::new(tokio::sync::Notify::new()) }
+  }
+}
+impl<T> DeadlineBridgeTable<T> {
+  pub(super) fn table(&self) -> &OwnedBridgeTable<T> {
+    &self.table
+  }
+  pub(super) fn table_mut(&mut self) -> &mut OwnedBridgeTable<T> {
+    &mut self.table
+  }
+  pub(super) fn get_owned(&self, id: u64, caller: &WasmRpcCallerContext, label: &str) -> Result<T, String>
+  where
+    T: Clone,
+  {
+    self.table.get_owned(id, caller, label)
+  }
+  #[cfg(feature = "bridge-http")]
+  pub(super) fn get_entry(&self, id: u64) -> Option<&OwnedBridgeEntry<T>> {
+    self.table.get_entry(id)
+  }
+  fn maybe_compact_deadlines(&mut self, notify_if_empty: bool) {
+    let active = self.table.entries.len();
+    if active == 0 {
+      if !self.deadlines.is_empty() {
+        self.deadlines.clear();
+      }
+      if notify_if_empty && self.reaper_running {
+        self.notify.notify_one();
+      }
+      return;
+    }
+    if self.deadlines.len() > active.saturating_mul(2) {
+      let entries = &self.table.entries;
+      self.deadlines.retain(|Reverse((_, id))| entries.contains_key(id));
+    }
+  }
+  pub(super) fn remove(&mut self, id: u64) -> Option<OwnedBridgeEntry<T>> {
+    let entry = self.table.remove(id);
+    if entry.is_some() {
+      self.maybe_compact_deadlines(true);
+    }
+    entry
+  }
+  fn reap_expired(&mut self, now: tokio::time::Instant) -> Vec<(u64, OwnedBridgeEntry<T>)> {
+    let mut reaped = Vec::new();
+    while let Some(&Reverse((deadline, id))) = self.deadlines.peek() {
+      if !self.table.entries.contains_key(&id) {
+        let _ = self.deadlines.pop();
+        continue;
+      }
+      if deadline > now {
+        break;
+      }
+      let _ = self.deadlines.pop();
+      if let Some(entry) = self.table.remove(id) {
+        reaped.push((id, entry));
+      }
+    }
+    self.maybe_compact_deadlines(false);
+    reaped
+  }
+  fn peek_live_deadline(&mut self) -> Option<tokio::time::Instant> {
+    while let Some(&Reverse((deadline, id))) = self.deadlines.peek() {
+      if self.table.entries.contains_key(&id) {
+        return Some(deadline);
+      }
+      let _ = self.deadlines.pop();
+    }
+    None
+  }
+  fn push_deadline(&mut self, id: u64, deadline: tokio::time::Instant) -> Option<Arc<tokio::sync::Notify>> {
+    let earlier = self.deadlines.peek().is_none_or(|Reverse((top, _))| deadline < *top);
+    self.deadlines.push(Reverse((deadline, id)));
+    self.maybe_compact_deadlines(false);
+    if !self.reaper_running {
+      Some(Arc::clone(&self.notify))
+    } else {
+      if earlier {
+        self.notify.notify_one();
+      }
+      None
+    }
+  }
+}
 #[cfg(feature = "bridge-timer")]
 pub(super) use crate::stores::MAX_DURATION_MS;
 pub(super) use cordis_integrity::postcard_varint_len;
-pub(super) struct BridgeQuotaReservation<S, T, A: Fn(&mut S) -> &mut OwnedBridgeTable<T>, L: BridgeLock<State = S> = RwLock<S>> {
+pub(super) struct BridgeQuotaReservation<S, T, A: Fn(&mut S) -> &mut DeadlineBridgeTable<T>, L: BridgeLock<State = S> = RwLock<S>> {
   registry: Arc<L>,
   owner: Option<u64>,
   access: A,
   committed: bool,
   _marker: std::marker::PhantomData<T>,
 }
-impl<S, T, A: Fn(&mut S) -> &mut OwnedBridgeTable<T>, L: BridgeLock<State = S>> BridgeQuotaReservation<S, T, A, L> {
-  pub(super) fn acquire(registry: &Arc<L>, owner: Option<u64>, max_open: usize, access: A, err_msg: impl FnOnce() -> String) -> Result<Self, String> {
-    registry.with_write(|g| {
-      let table = access(g);
-      if table.count(owner) >= max_open {
-        return Err(err_msg());
+impl<S, T, A: Fn(&mut S) -> &mut DeadlineBridgeTable<T>, L: BridgeLock<State = S>> BridgeQuotaReservation<S, T, A, L> {
+  pub(super) fn acquire(
+    registry: &Arc<L>, owner: Option<u64>, max_open: usize, access: A, mut on_evict: impl FnMut(&mut S, u64, &OwnedBridgeEntry<T>), on_reap: impl Fn(T), err_msg: impl FnOnce() -> String,
+  ) -> Result<Self, String> {
+    let (res, reaped) = registry.with_write(|g| {
+      let mut reaped = Vec::new();
+      if access(g).table.count(owner) >= max_open {
+        let now = tokio::time::Instant::now();
+        reaped = access(g).reap_expired(now);
+        for (id, entry) in &reaped {
+          on_evict(g, *id, entry);
+        }
       }
-      table.reserve(owner);
-      Ok(())
-    })?;
+      let dtable = access(g);
+      if dtable.table.count(owner) >= max_open {
+        (Err(err_msg()), reaped)
+      } else {
+        dtable.table.reserve(owner);
+        (Ok(()), reaped)
+      }
+    });
+    for (_, entry) in reaped {
+      on_reap(entry.into_value_and_detach());
+    }
+    res?;
     Ok(Self { registry: Arc::clone(registry), owner, access, committed: false, _marker: std::marker::PhantomData })
   }
   #[cfg(feature = "bridge-http")]
   pub(super) fn registry(&self) -> &Arc<L> {
     &self.registry
   }
-  pub(super) fn commit(mut self, id: u64, value: T) {
-    self.registry.with_write(|g| (self.access)(g).insert_reserved(id, self.owner, value));
+  pub(super) fn commit_with_deadline<E, C>(mut self, id: u64, value: T, deadline: tokio::time::Instant, on_evict: E, on_reap: C)
+  where
+    A: Copy + Send + Sync + 'static,
+    T: Send + 'static,
+    E: Fn(&mut S, u64, &OwnedBridgeEntry<T>) + Send + Sync + 'static,
+    C: Fn(T) + Send + Sync + 'static,
+  {
+    let spawn_notify = self.registry.with_write(|g| {
+      let dtable = (self.access)(g);
+      dtable.table.insert_reserved(id, self.owner, value);
+      let notify = dtable.push_deadline(id, deadline);
+      if notify.is_some() && tokio::runtime::Handle::try_current().is_ok() {
+        dtable.reaper_running = true;
+        notify
+      } else {
+        None
+      }
+    });
     self.committed = true;
+    if let Some(notify) = spawn_notify {
+      let weak = Arc::downgrade(&self.registry);
+      let access = self.access;
+      tokio::spawn(async move {
+        let mut wake_floor: Option<tokio::time::Instant> = None;
+        loop {
+          let now = wake_floor.take().map_or_else(tokio::time::Instant::now, |t| tokio::time::Instant::now().max(t));
+          let (reaped, next_deadline, should_exit) = {
+            let Some(reg) = weak.upgrade() else {
+              break;
+            };
+            reg.with_write(|g| {
+              let reaped = access(g).reap_expired(now);
+              for (rid, entry) in &reaped {
+                on_evict(g, *rid, entry);
+              }
+              let dtable = access(g);
+              let next = dtable.peek_live_deadline();
+              if next.is_none() {
+                dtable.reaper_running = false;
+                (reaped, None, true)
+              } else {
+                (reaped, next, false)
+              }
+            })
+          };
+          for (_, entry) in reaped {
+            on_reap(entry.into_value_and_detach());
+          }
+          if should_exit {
+            break;
+          }
+          if let Some(target) = next_deadline {
+            tokio::select! {
+              _ = tokio::time::sleep_until(target) => {
+                wake_floor = Some(target);
+              }
+              _ = notify.notified() => {}
+            }
+          }
+        }
+      });
+    }
   }
 }
-impl<S, T, A: Fn(&mut S) -> &mut OwnedBridgeTable<T>, L: BridgeLock<State = S>> Drop for BridgeQuotaReservation<S, T, A, L> {
+impl<S, T, A: Fn(&mut S) -> &mut DeadlineBridgeTable<T>, L: BridgeLock<State = S>> Drop for BridgeQuotaReservation<S, T, A, L> {
   fn drop(&mut self) {
     if !self.committed {
-      self.registry.with_write(|g| (self.access)(g).release_reservation(self.owner));
+      self.registry.with_write(|g| (self.access)(g).table.release_reservation(self.owner));
     }
   }
 }

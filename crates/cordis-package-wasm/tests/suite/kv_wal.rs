@@ -871,3 +871,252 @@ fn wal_concurrent_deltas_during_compaction_accounted_in_bytes_since_compact() {
     .expect("compact_live case 2");
   assert!(wal.needs_compaction(), "concurrent delta exceeding threshold during compaction must set needs_compaction");
 }
+
+#[test]
+fn in_memory_concurrent_cross_bucket_import_snapshot_quota_pressure_never_deadlocks() {
+  use std::sync::Barrier;
+
+  // Default in-memory KvStore::new() with NO backend: exercises try_purge_bucket under concurrent
+  // cross-bucket import_snapshot quota pressure without ABBA lock inversion.
+  let build_snap = |store: &str, prefix: &str| {
+    let seed = KvStore::new();
+    for i in 0..4usize {
+      seed.set(store.to_owned(), format!("{prefix}-{i}"), vec![b'v'; 32], Some(1)).unwrap();
+    }
+    seed.export_snapshot().unwrap()
+  };
+  let snap_a = Arc::new(build_snap("bucket_a", "a"));
+  let snap_b = Arc::new(build_snap("bucket_b", "b"));
+
+  let kv = KvStore::new().with_max_keys_per_store(8).with_max_bytes_per_store(512).with_max_total_keys(8).with_max_total_bytes(512);
+  let barrier = Arc::new(Barrier::new(4));
+  let mut handles = Vec::new();
+  for tid in 0..4usize {
+    let kv = kv.clone();
+    let barrier = Arc::clone(&barrier);
+    let (store, snap) = if tid % 2 == 0 { ("bucket_a", Arc::clone(&snap_a)) } else { ("bucket_b", Arc::clone(&snap_b)) };
+    handles.push(std::thread::spawn(move || {
+      barrier.wait();
+      for iter in 0..60usize {
+        let _ = kv.import_snapshot(&snap);
+        let _ = kv.set(store.to_owned(), format!("s-{tid}-{iter}"), vec![b'x'; 24], Some(1));
+        let _ = kv.get(store, &format!("s-{tid}-{iter}"));
+      }
+    }));
+  }
+  for h in handles {
+    h.join().expect("worker thread must not panic or deadlock");
+  }
+  // Verify accounting invariants: deleting all remaining keys returns counters to exact zero.
+  for store in ["bucket_a", "bucket_b"] {
+    for key in kv.list_keys(store, None) {
+      let _ = kv.delete(store, &key);
+    }
+  }
+  kv.set("bucket_a".to_owned(), "final".to_owned(), b"ok".to_vec(), None).expect("post-stress set must succeed");
+  assert_eq!(kv.get("bucket_a", "final").as_deref(), Some(b"ok".as_slice()));
+}
+
+#[cfg(feature = "bridges")]
+#[tokio::test]
+async fn kv_rpc_backed_write_offloads_off_tokio_worker_and_respects_timeout() {
+  use cordis_package_wasm::bridges::kv_rpc_service;
+  use cordis_package_wasm::wire::services::kv::{KvGetRequest as GetRequest, KvGetResponse as GetResponse, KvSetRequest as SetRequest};
+  use cordis_package_wasm::{WasmRpcCallerContext, encode_postcard};
+  use std::sync::{Condvar, Mutex};
+
+  struct GatedBackend {
+    entered: (Mutex<bool>, Condvar),
+    release: (Mutex<bool>, Condvar),
+  }
+  impl GatedBackend {
+    fn new() -> Self {
+      Self { entered: (Mutex::new(false), Condvar::new()), release: (Mutex::new(false), Condvar::new()) }
+    }
+    fn wait_entered(&self) {
+      let mut g = self.entered.0.lock().unwrap();
+      while !*g {
+        g = self.entered.1.wait(g).unwrap();
+      }
+    }
+    fn release_all(&self) {
+      let mut g = self.release.0.lock().unwrap();
+      *g = true;
+      self.release.1.notify_all();
+    }
+  }
+  impl KvBackend for GatedBackend {
+    fn load(&self) -> Result<KvLoadedState, String> {
+      Ok(KvLoadedState::default())
+    }
+    fn apply(&self, _mutation: &KvMutation) -> Result<(), String> {
+      {
+        let mut g = self.entered.0.lock().unwrap();
+        *g = true;
+        self.entered.1.notify_all();
+      }
+      let mut r = self.release.0.lock().unwrap();
+      while !*r {
+        r = self.release.1.wait(r).unwrap();
+      }
+      Ok(())
+    }
+  }
+
+  let backend = Arc::new(GatedBackend::new());
+  let kv = KvStore::new().with_store_backend("backed", backend.clone()).expect("attach backed store");
+  let svc = kv_rpc_service(kv);
+  let caller = WasmRpcCallerContext::host();
+
+  let svc_write = svc.clone();
+  let caller_write = caller.clone();
+  let write_task = tokio::spawn(async move {
+    let payload = encode_postcard(&SetRequest { store: "backed".into(), key: "k1".into(), value: b"v1".to_vec() }).unwrap();
+    svc_write.call_with_context(&caller_write, "set", payload).await
+  });
+
+  // Wait on a blocking thread until KvBackend::apply is entered.
+  let backend_wait = Arc::clone(&backend);
+  tokio::task::spawn_blocking(move || backend_wait.wait_entered()).await.unwrap();
+
+  // While the backed write is blocked in spawn_blocking, Tokio worker remains responsive:
+  // 1) An unbacked store write + read completes immediately.
+  let unbacked_set = encode_postcard(&SetRequest { store: "mem".into(), key: "fast".into(), value: b"yes".to_vec() }).unwrap();
+  svc.call_with_context(&caller, "set", unbacked_set).await.expect("unbacked set must not block");
+  let unbacked_get = encode_postcard(&GetRequest { store: "mem".into(), key: "fast".into() }).unwrap();
+  let raw = svc.call_with_context(&caller, "get", unbacked_get).await.expect("unbacked get");
+  let resp: GetResponse = cordis_package_wasm::decode_postcard(&raw).unwrap();
+  assert_eq!(resp.value.as_deref(), Some(b"yes".as_slice()));
+
+  // 2) Concurrent Tokio timer ticks without starvation.
+  tokio::time::timeout(Duration::from_secs(2), async {
+    for _ in 0..8 {
+      tokio::task::yield_now().await;
+    }
+  })
+  .await
+  .expect("Tokio worker must not be starved by backed KV write");
+
+  // 3) A second backed write wrapped in a short timeout times out cleanly while backend is blocked.
+  let stalled_payload = encode_postcard(&SetRequest { store: "backed".into(), key: "k2".into(), value: b"v2".to_vec() }).unwrap();
+  let timed_out = tokio::time::timeout(Duration::from_millis(20), svc.call_with_context(&caller, "set", stalled_payload)).await;
+  assert!(timed_out.is_err(), "stalled backed KV RPC write must respect caller timeout");
+
+  // Release backend and verify the first write finishes cleanly.
+  backend.release_all();
+  write_task.await.unwrap().expect("backed set must succeed after release");
+  let get_backed = encode_postcard(&GetRequest { store: "backed".into(), key: "k1".into() }).unwrap();
+  let raw_backed = svc.call_with_context(&caller, "get", get_backed).await.unwrap();
+  let resp_backed: GetResponse = cordis_package_wasm::decode_postcard(&raw_backed).unwrap();
+  assert_eq!(resp_backed.value.as_deref(), Some(b"v1".as_slice()));
+}
+
+#[test]
+fn wal_auto_compaction_single_flight_delta_cap_and_failure_backoff() {
+  use std::sync::{
+    Barrier,
+    atomic::{AtomicUsize, Ordering},
+  };
+
+  // Part 1: N concurrent writers crossing compaction threshold execute only 1 compaction.
+  struct CountingCompactBackend {
+    inner: Arc<PostcardWalBackend>,
+    compactions: AtomicUsize,
+  }
+  impl KvBackend for CountingCompactBackend {
+    fn load(&self) -> Result<KvLoadedState, String> {
+      self.inner.load()
+    }
+    fn apply(&self, mutation: &KvMutation) -> Result<(), String> {
+      self.inner.apply(mutation)
+    }
+    fn needs_compaction(&self) -> bool {
+      self.inner.needs_compaction()
+    }
+    fn try_begin_auto_compact(&self) -> bool {
+      self.inner.try_begin_auto_compact()
+    }
+    fn finish_auto_compact(&self) {
+      self.inner.finish_auto_compact();
+    }
+    fn compact_live(&self, snapshot: &mut dyn FnMut() -> KvLoadedState) -> Result<(), String> {
+      self.compactions.fetch_add(1, Ordering::AcqRel);
+      self.inner.compact_live(snapshot)
+    }
+    fn compact_live_if_needed(&self, snapshot: &mut dyn FnMut() -> KvLoadedState) -> Result<(), String> {
+      let mut counted = || {
+        self.compactions.fetch_add(1, Ordering::AcqRel);
+        snapshot()
+      };
+      self.inner.compact_live_if_needed(&mut counted)
+    }
+  }
+
+  let tmp1 = TempDir::new("kv-wal-single-flight");
+  let wal1 = Arc::new(PostcardWalBackend::open(tmp1.path().join("kv.wal")).unwrap().with_compact_threshold_ops(8).with_compact_threshold_bytes(u64::MAX));
+  let counting = Arc::new(CountingCompactBackend { inner: wal1, compactions: AtomicUsize::new(0) });
+  let kv1 = KvStore::new().with_backend(counting.clone()).unwrap();
+  let barrier = Arc::new(Barrier::new(8));
+  let mut threads = Vec::new();
+  for i in 0..8usize {
+    let kv = kv1.clone();
+    let b = Arc::clone(&barrier);
+    threads.push(std::thread::spawn(move || {
+      b.wait();
+      kv.set("app".into(), format!("k{i}"), vec![b'a'; 16], None).unwrap();
+    }));
+  }
+  for t in threads {
+    t.join().unwrap();
+  }
+  assert_eq!(counting.compactions.load(Ordering::Acquire), 1, "8 concurrent writers crossing ops threshold=8 must trigger exactly 1 compaction");
+
+  // Part 2: Strict byte cap on compaction_deltas aborts compaction cleanly without data loss.
+  let tmp2 = TempDir::new("kv-wal-delta-cap");
+  let wal2_path = tmp2.path().join("kv.wal");
+  let wal2 = Arc::new(PostcardWalBackend::open(&wal2_path).unwrap().with_max_compaction_delta_bytes(64));
+  wal2.apply(&KvMutation::Put { store: "app".into(), key: "base".into(), value: vec![b'B'; 64], expires_at_unix_ms: None, version: 1 }).unwrap();
+  let snap =
+    KvLoadedState { entries: vec![KvLoadedEntry { store: "app".into(), key: "base".into(), value: vec![b'B'; 64], expires_at_unix_ms: None, version: 1 }], store_versions: vec![("app".into(), 1)] };
+  let wal2_ref = Arc::clone(&wal2);
+  let err = wal2
+    .compact_live(&mut || {
+      // Write > 64 bytes while compaction is capturing deltas -> exceeds cap and aborts compaction.
+      wal2_ref.apply(&KvMutation::Put { store: "app".into(), key: "overflow".into(), value: vec![b'Z'; 128], expires_at_unix_ms: None, version: 2 }).unwrap();
+      snap.clone()
+    })
+    .unwrap_err();
+  assert!(err.contains("exceeded byte cap"), "expected delta byte cap error, got: {err}");
+  // Both base and overflow mutations remain intact on disk.
+  let reopened = PostcardWalBackend::open(&wal2_path).unwrap().load().unwrap();
+  assert!(reopened.entries.iter().any(|e| e.key == "base"));
+  assert!(reopened.entries.iter().any(|e| e.key == "overflow"));
+
+  // Part 3: Compaction failure triggers exponential backoff cooldown while explicit KvStore::compact() runs immediately.
+  // Make the WAL path's parent directory read-only or place a colliding directory at `.wal.tmp`?
+  // Placing a non-empty directory at `<wal>.compact.tmp` causes atomic temp creation/rename to fail reliably!
+  let tmp3 = TempDir::new("kv-wal-backoff");
+  let wal3_path = tmp3.path().join("kv.wal");
+  let wal3 = Arc::new(PostcardWalBackend::open(&wal3_path).unwrap().with_compact_threshold_ops(1).with_compact_threshold_bytes(1));
+  let kv3 = KvStore::new().with_backend(wal3.clone()).unwrap();
+  // Create a directory at the exact temp path used by compact_live (`.wal.tmp`)? No, temp path is `<stem>.compact.<pid>.<seq>.tmp`
+  // Instead, make `wal3_path` parent dir non-writable? On Linux root/uid 1001, chmod 0555 blocks creating temp files in tmp3!
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    // Trigger needs_compaction first, then make directory read-only so compaction fails.
+    let wal3_fail = Arc::new(PostcardWalBackend::open(&wal3_path).unwrap().with_compact_threshold_ops(1).with_compact_threshold_bytes(1));
+    wal3_fail.apply(&KvMutation::Put { store: "app".into(), key: "k1".into(), value: b"v1".to_vec(), expires_at_unix_ms: None, version: 1 }).unwrap();
+    assert!(wal3_fail.needs_compaction());
+    std::fs::set_permissions(tmp3.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let fail_res = wal3_fail.compact_live(&mut || KvLoadedState::default());
+    std::fs::set_permissions(tmp3.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(fail_res.is_err(), "compaction in read-only directory must fail");
+    // Immediately after failure, needs_compaction() must return false due to exponential backoff cooldown.
+    assert!(!wal3_fail.needs_compaction(), "needs_compaction must be suppressed during exponential backoff cooldown");
+    // Explicit KvStore::compact() must still run immediately and succeed once permissions are restored.
+    let kv_explicit = KvStore::new().with_backend(wal3_fail.clone()).unwrap();
+    kv_explicit.compact().expect("explicit KvStore::compact() must bypass auto-compaction backoff");
+  }
+  let _ = kv3;
+}

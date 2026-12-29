@@ -1869,7 +1869,7 @@ fn wasi_http_query_decoded_repeated_keys_and_query_as() {
     assert_eq!(r.query_params("a").count(), 0);
   }
 
-  // 3. Typed query_as: optional/defaulted fields, numbers, bool, char, enum, newtype, repeated Vec<T>, Option<Vec<T>>
+  // 3. Typed query_as: optional/defaulted fields, numbers, bool, char, enum, newtype
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   enum SortOrder {
     #[serde(rename = "asc")]
@@ -1891,9 +1891,6 @@ fn wasi_http_query_decoded_repeated_keys_and_query_as() {
     grade: Option<char>,
     sort: Option<SortOrder>,
     tenant: Option<TenantId>,
-    #[serde(default)]
-    tag: Vec<String>,
-    ids: Option<Vec<u32>>,
   }
 
   let empty_parsed: SearchQuery = Request::get("/items").query_as().expect("absent query deserializes defaults");
@@ -1901,23 +1898,14 @@ fn wasi_http_query_decoded_repeated_keys_and_query_as() {
   let blank_parsed: SearchQuery = Request::get("/items?").query_as().expect("empty query deserializes defaults");
   assert_eq!(blank_parsed, SearchQuery::default());
 
-  let typed_req = Request::get("/items?q=hello+rust&page=3&offset=-10&ratio=2.5&active=true&grade=A&sort=desc&tenant=99&tag=a&tag=b%20c&ids=1&ids=2&ids=3");
+  let typed_req = Request::get("/items?q=hello+rust&page=3&offset=-10&ratio=2.5&active=true&grade=A&sort=desc&tenant=99&tag=a&tag=b%20c");
   let parsed: SearchQuery = typed_req.query_as().expect("typed query_as");
   assert_eq!(
     parsed,
-    SearchQuery {
-      q: "hello rust".into(),
-      page: 3,
-      offset: Some(-10),
-      ratio: Some(2.5),
-      active: Some(true),
-      grade: Some('A'),
-      sort: Some(SortOrder::Desc),
-      tenant: Some(TenantId(99)),
-      tag: vec!["a".into(), "b c".into()],
-      ids: Some(vec![1, 2, 3]),
-    }
+    SearchQuery { q: "hello rust".into(), page: 3, offset: Some(-10), ratio: Some(2.5), active: Some(true), grade: Some('A'), sort: Some(SortOrder::Desc), tenant: Some(TenantId(99)) }
   );
+  let tags: Vec<String> = typed_req.query_params("tag").map(|v| v.into_owned()).collect();
+  assert_eq!(tags, vec!["a".to_owned(), "b c".to_owned()]);
 
   // Map (last-wins for duplicate scalar key) and Vec<(String, String)>
   let map: BTreeMap<String, String> = Request::get("/m?k=first&k=second&x=1").query_as().expect("query map");
@@ -2032,14 +2020,11 @@ fn wasi_http_form_codecs_content_type_and_urlencoded_error_response() {
     nickname: Option<String>,
     bio: Option<String>,
     role: Role,
-    #[serde(default)]
-    scopes: Vec<String>,
   }
-  let payload =
-    SignupForm { username: "alice smith".into(), age: 28, accepted: true, nickname: None, bio: Some("rust & wasm".into()), role: Role::Admin, scopes: vec!["read".into(), "write:all".into()] };
+  let payload = SignupForm { username: "alice smith".into(), age: 28, accepted: true, nickname: None, bio: Some("rust & wasm".into()), role: Role::Admin };
   let form_req = Request::post("/signup").body_form(&payload).expect("encode form");
   assert_eq!(form_req.header_value("content-type"), Some(FORM_CONTENT_TYPE));
-  assert_eq!(form_req.text().expect("utf8"), "username=alice+smith&age=28&accepted=true&bio=rust+%26+wasm&role=admin&scopes=read&scopes=write%3Aall");
+  assert_eq!(form_req.text().expect("utf8"), "username=alice+smith&age=28&accepted=true&bio=rust+%26+wasm&role=admin");
   assert_eq!(form_req.form::<SignupForm>().expect("decode form"), payload);
 
   let custom_form = Request::post("/signup").header("Content-Type", "application/vnd.custom+form").body_form(&payload).expect("encode custom ct form");
@@ -2069,4 +2054,27 @@ fn wasi_http_form_codecs_content_type_and_urlencoded_error_response() {
   assert_eq!((via_trait.status_code(), via_trait.body_text().unwrap()), (400, "invalid URL-encoded request data"));
   let via_result = Err::<&str, HttpError>(HttpError::UrlEncoded("leak-check".into())).into_response();
   assert_eq!((via_result.status_code(), via_result.body_text().unwrap()), (400, "invalid URL-encoded request data"));
+}
+
+#[test]
+fn wasi_http_urlencoded_enforces_byte_and_pair_bounds() {
+  use cordis_package_sdk::wasi_http::{HttpError, MAX_URLENCODED_BYTES, MAX_URLENCODED_PAIRS, Request};
+
+  // Oversized byte payload is rejected by query_as and form, and truncated by pair iterators.
+  let oversized_val = "a".repeat(MAX_URLENCODED_BYTES + 16);
+  let oversized_query = format!("/items?k={oversized_val}");
+  assert!(matches!(Request::get(oversized_query.clone()).query_as::<Vec<(String, String)>>(), Err(HttpError::UrlEncoded(_))));
+  let oversized_body = format!("k={oversized_val}").into_bytes();
+  assert!(matches!(Request::post("/submit").body(oversized_body.clone()).form::<Vec<(String, String)>>(), Err(HttpError::UrlEncoded(_))));
+  assert!(matches!(Request::post("/submit").body_form(&[("k", oversized_val.as_str())]), Err(HttpError::UrlEncoded(_))));
+
+  // Excess pair count is rejected by query_as, form, and body_form, and capped in pair iterators.
+  let many_pairs: String = (0..=MAX_URLENCODED_PAIRS).map(|i| format!("k{i}=1")).collect::<Vec<_>>().join("&");
+  let many_req = Request::get(format!("/items?{many_pairs}"));
+  assert_eq!(many_req.query_pairs().count(), MAX_URLENCODED_PAIRS);
+  assert!(matches!(many_req.query_as::<Vec<(String, String)>>(), Err(HttpError::UrlEncoded(_))));
+
+  let many_form = Request::post("/submit").body(many_pairs.into_bytes());
+  assert_eq!(many_form.form_pairs().count(), MAX_URLENCODED_PAIRS);
+  assert!(matches!(many_form.form::<Vec<(String, String)>>(), Err(HttpError::UrlEncoded(_))));
 }

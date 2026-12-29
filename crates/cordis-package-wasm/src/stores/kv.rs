@@ -1,4 +1,7 @@
-use crate::wire::services::kv::{KvCasResult, KvListKeysPageResponse, KvSetEntry, KvVersionedValue};
+use crate::{
+  runtime::WasmRpcCallerContext,
+  wire::services::kv::{KvCasResult, KvListKeysPageResponse, KvSetEntry, KvVersionedValue},
+};
 use cordis_core::lock::{lock, read, write};
 use cordis_integrity::{fxhash::FxHashMap, postcard_varint_len};
 use std::{
@@ -17,8 +20,23 @@ pub const DEFAULT_MAX_TOTAL_KEYS: usize = 100_000;
 pub const DEFAULT_MAX_BYTES_PER_STORE: usize = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_BATCH_ITEMS: usize = 1_024;
-pub(crate) fn check_kv_val_len(len: usize, max: usize) -> Result<(), String> {
+pub const DEFAULT_MAX_CONCURRENT_BLOCKING_WRITES: usize = 32;
+fn check_kv_val_len(len: usize, max: usize) -> Result<(), String> {
   if len > max { Err(format!("kv value ({len} bytes) exceeds maximum allowed ({max} bytes)")) } else { Ok(()) }
+}
+#[cfg(any(feature = "bridges", feature = "wasi-cloud"))]
+pub(crate) enum KvOpError {
+  AccessDenied(String),
+  Other(String),
+}
+#[cfg(any(feature = "bridges", feature = "wasi-cloud"))]
+impl KvOpError {
+  #[cfg(feature = "bridges")]
+  pub(crate) fn into_message(self) -> String {
+    match self {
+      Self::AccessDenied(m) | Self::Other(m) => m,
+    }
+  }
 }
 struct KvEntry {
   value: Arc<[u8]>,
@@ -222,12 +240,22 @@ pub trait KvBackend: Send + Sync + 'static {
   fn needs_compaction(&self) -> bool {
     false
   }
+  fn try_begin_auto_compact(&self) -> bool {
+    true
+  }
+  fn finish_auto_compact(&self) {}
   fn compact(&self, _state: &KvLoadedState) -> Result<(), String> {
     Ok(())
   }
   fn compact_live(&self, collect: &mut dyn FnMut() -> KvLoadedState) -> Result<(), String> {
     let state = collect();
     self.compact(&state)
+  }
+  fn compact_live_if_needed(&self, collect: &mut dyn FnMut() -> KvLoadedState) -> Result<(), String> {
+    if !self.needs_compaction() {
+      return Ok(());
+    }
+    self.compact_live(collect)
   }
 }
 #[derive(Default)]
@@ -239,6 +267,7 @@ struct KvInner {
   stores: RwLock<StoreDir>,
   backends: RwLock<KvBackends>,
   has_backends: AtomicBool,
+  auto_compacting: AtomicBool,
   total_keys: AtomicUsize,
   total_bytes: AtomicUsize,
   max_keys_per_store: AtomicUsize,
@@ -254,6 +283,7 @@ impl Default for KvInner {
       stores: RwLock::new(StoreDir::default()),
       backends: RwLock::new(KvBackends::default()),
       has_backends: AtomicBool::new(false),
+      auto_compacting: AtomicBool::new(false),
       total_keys: AtomicUsize::new(0),
       total_bytes: AtomicUsize::new(0),
       max_keys_per_store: AtomicUsize::new(DEFAULT_MAX_KEYS_PER_STORE),
@@ -371,7 +401,11 @@ impl KvInner {
       None
     };
     let (rk, rb, bytes) = {
-      let mut g = write(&bucket.data);
+      let mut g = match bucket.data.try_write() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+      };
       let (rk, rb) = if g.expiry_heap.is_empty() { (0, 0) } else { g.purge_expired(now) };
       (rk, rb, g.bytes)
     };
@@ -567,9 +601,15 @@ impl KvInner {
     Err("kv global limit exceeded".to_owned())
   }
 }
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct KvStore {
   inner: Arc<KvInner>,
+  write_semaphore: Arc<tokio::sync::Semaphore>,
+}
+impl Default for KvStore {
+  fn default() -> Self {
+    Self { inner: Arc::new(KvInner::default()), write_semaphore: Arc::new(tokio::sync::Semaphore::new(DEFAULT_MAX_CONCURRENT_BLOCKING_WRITES)) }
+  }
 }
 macro_rules! kv_limit_setters { ($($fn:ident => $field:ident),+ $(,)?) => { $(pub fn $fn(self, max: usize) -> Self { self.inner.$field.store(max, Ordering::Release); self })+ }; }
 struct KeyScanQuery<'a> {
@@ -614,18 +654,88 @@ impl KvStore {
     }
     Ok(())
   }
+  pub fn with_max_concurrent_writes(mut self, max: usize) -> Self {
+    self.write_semaphore = Arc::new(tokio::sync::Semaphore::new(max.max(1)));
+    self
+  }
+  #[cfg(any(feature = "bridges", feature = "wasi-cloud"))]
+  pub(crate) fn has_backend_for(&self, store: &str) -> bool {
+    self.inner.backend_for(store).is_some()
+  }
+  #[cfg(any(feature = "bridges", feature = "wasi-cloud"))]
+  pub(crate) async fn run_blocking_write<T: Send + 'static>(&self, op: impl FnOnce(KvStore) -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    let permit = self.write_semaphore.clone().acquire_owned().await.map_err(|_| "kv write semaphore closed".to_owned())?;
+    let store = self.clone();
+    tokio::task::spawn_blocking(move || {
+      let _permit = permit;
+      op(store)
+    })
+    .await
+    .map_err(|e| format!("kv blocking write task failed: {e}"))?
+  }
+  #[cfg(any(feature = "bridges", feature = "wasi-cloud"))]
+  pub(crate) fn check_caller_store(caller: &WasmRpcCallerContext, store: &str) -> Result<(), KvOpError> {
+    caller.check_kv_store(store).map_err(KvOpError::AccessDenied)
+  }
+  #[cfg(any(feature = "bridges", feature = "wasi-cloud"))]
+  pub(crate) fn check_caller_value_len(caller: &WasmRpcCallerContext, len: usize) -> Result<(), KvOpError> {
+    check_kv_val_len(len, caller.max_payload_bytes()).map_err(KvOpError::Other)
+  }
+  #[cfg(any(feature = "bridges", feature = "wasi-cloud"))]
+  pub(crate) fn validated_get_many(&self, caller: &WasmRpcCallerContext, store: &str, keys: &[String]) -> Result<Vec<Option<Arc<[u8]>>>, KvOpError> {
+    Self::check_caller_store(caller, store)?;
+    self.get_many_bounded(store, keys, caller.max_payload_bytes()).map_err(KvOpError::Other)
+  }
+  #[cfg(any(feature = "bridges", feature = "wasi-cloud"))]
+  pub(crate) fn validated_list_keys_page(
+    &self, caller: &WasmRpcCallerContext, store: &str, prefix: Option<&str>, cursor: Option<&str>, limit: Option<u32>,
+  ) -> Result<KvListKeysPageResponse, KvOpError> {
+    Self::check_caller_store(caller, store)?;
+    self.list_keys_page(store, prefix, cursor, limit, caller.max_payload_bytes()).map_err(KvOpError::Other)
+  }
   fn maybe_auto_compact(&self, backend: Option<&Arc<dyn KvBackend>>, store: &str) {
+    struct AutoCompactGuard {
+      inner: Arc<KvInner>,
+      backend: Arc<dyn KvBackend>,
+    }
+    impl Drop for AutoCompactGuard {
+      fn drop(&mut self) {
+        self.inner.auto_compacting.store(false, Ordering::Release);
+        self.backend.finish_auto_compact();
+      }
+    }
     let Some(be) = backend else {
       return;
     };
     if !be.needs_compaction() {
       return;
     }
+    if !be.try_begin_auto_compact() {
+      return;
+    }
+    if self.inner.auto_compacting.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+      be.finish_auto_compact();
+      return;
+    }
+    let guard = AutoCompactGuard { inner: Arc::clone(&self.inner), backend: Arc::clone(be) };
     let is_per_store = read(&self.inner.backends).per_store.get(store).is_some_and(|registered| Arc::ptr_eq(registered, be));
-    let _ = self.compact_backend(be, is_per_store.then_some(store));
+    let store_filter = is_per_store.then(|| store.to_owned());
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+      let (kv, be) = (self.clone(), Arc::clone(be));
+      handle.spawn_blocking(move || {
+        let _guard = guard;
+        let _ = kv.compact_backend_if_needed(&be, store_filter.as_deref());
+      });
+    } else {
+      let _guard = guard;
+      let _ = self.compact_backend_if_needed(be, store_filter.as_deref());
+    }
   }
   fn compact_backend(&self, backend: &Arc<dyn KvBackend>, store_filter: Option<&str>) -> Result<(), String> {
     backend.compact_live(&mut || self.collect_loaded_state(store_filter))
+  }
+  fn compact_backend_if_needed(&self, backend: &Arc<dyn KvBackend>, store_filter: Option<&str>) -> Result<(), String> {
+    backend.compact_live_if_needed(&mut || self.collect_loaded_state(store_filter))
   }
   fn collect_loaded_state(&self, store_filter: Option<&str>) -> KvLoadedState {
     let mut now: Option<Instant> = None;
@@ -759,7 +869,7 @@ impl KvStore {
     self.with_entry(store, key, |e| e.is_some())
   }
   #[inline]
-  pub(crate) fn max_batch_items(&self) -> usize {
+  pub fn max_batch_items(&self) -> usize {
     self.inner.max_batch_items.load(Ordering::Acquire)
   }
   fn check_batch_len(&self, op: &str, len: usize) -> Result<(), String> {

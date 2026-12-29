@@ -1028,3 +1028,141 @@ async fn wasi_kv_cas_set_cas_delete_exhausts_shared_host_heap_budget_on_minimal(
   assert_eq!(out[2], 0, "fresh cas.new must succeed after dropping previous WasiKvCas handles");
   fiber.dispose().await.expect("dispose");
 }
+
+#[tokio::test]
+async fn wasi_keyvalue_backed_write_offloads_async_and_respects_max_call_duration() {
+  use cordis_package_wasm::{KvBackend, KvLoadedState, KvMutation};
+  use std::sync::{Condvar, Mutex};
+  use std::time::Duration;
+
+  struct SlowKvBackend {
+    entered: (Mutex<bool>, Condvar),
+    release: (Mutex<bool>, Condvar),
+  }
+  impl SlowKvBackend {
+    fn new() -> Self {
+      Self { entered: (Mutex::new(false), Condvar::new()), release: (Mutex::new(false), Condvar::new()) }
+    }
+    fn wait_entered(&self) {
+      let mut g = self.entered.0.lock().unwrap();
+      while !*g {
+        g = self.entered.1.wait(g).unwrap();
+      }
+    }
+    fn release_all(&self) {
+      let mut g = self.release.0.lock().unwrap();
+      *g = true;
+      self.release.1.notify_all();
+    }
+  }
+  impl KvBackend for SlowKvBackend {
+    fn load(&self) -> Result<KvLoadedState, String> {
+      Ok(KvLoadedState::default())
+    }
+    fn apply(&self, _mutation: &KvMutation) -> Result<(), String> {
+      {
+        let mut g = self.entered.0.lock().unwrap();
+        *g = true;
+        self.entered.1.notify_all();
+      }
+      let mut r = self.release.0.lock().unwrap();
+      while !*r {
+        r = self.release.1.wait(r).unwrap();
+      }
+      Ok(())
+    }
+  }
+
+  let wat = format!(
+    r#"(component
+      (import "wasi:keyvalue/store@0.2.0-draft" (instance $kv-store
+        (type $err (variant (case "no-such-store") (case "access-denied") (case "other" string)))
+        (export "error" (type $e (eq $err)))
+        (export "bucket" (type $bucket (sub resource)))
+        (export "open" (func (param "identifier" string) (result (result (own $bucket) (error $e)))))
+        (export "[method]bucket.set" (func (param "self" (borrow $bucket)) (param "key" string) (param "value" (list u8)) (result (result (error $e)))))
+      ))
+      (alias export $kv-store "bucket" (type $bucket))
+      {mem}
+      (core func $c-open (canon lower (func $kv-store "open") (memory $memory) (realloc $realloc)))
+      (core func $c-set (canon lower (func $kv-store "[method]bucket.set") (memory $memory) (realloc $realloc)))
+      (core func $c-bdrop (canon resource.drop $bucket))
+      (core module $impl
+        (import "env" "memory" (memory 2))
+        (import "env" "open" (func $open (param i32 i32 i32)))
+        (import "env" "set" (func $set (param i32 i32 i32 i32 i32 i32)))
+        (import "env" "bdrop" (func $bdrop (param i32)))
+        (func $ret (param $p i32) (param $l i32) (result i32)
+          (i32.store (i32.const 256) (i32.const 0))
+          (i32.store (i32.const 260) (local.get $p))
+          (i32.store (i32.const 264) (local.get $l))
+          (i32.const 256)
+        )
+        (func (export "apply") (param i32 i32) (result i32) {ok_unit})
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) {ok_unit})
+        (func (export "dispose"))
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+          (local $b i32)
+          (call $open (i32.const 1024) (i32.const 3) (i32.const 512))
+          (local.set $b (i32.load (i32.const 516)))
+          (call $set (local.get $b) (i32.const 1032) (i32.const 1) (i32.const 1040) (i32.const 2) (i32.const 512))
+          (i32.store8 (i32.const 2048) (i32.load8_u (i32.const 512)))
+          (call $bdrop (local.get $b))
+          (call $ret (i32.const 2048) (i32.const 1))
+        )
+      )
+      (core instance $impl_inst (instantiate $impl (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "open" (func $c-open))
+        (export "set" (func $c-set))
+        (export "bdrop" (func $c-bdrop))
+      ))))
+      {lifts}
+    )"#,
+    mem = mem_mod_wat(2, 4096, r#"(data (i32.const 1024) "app") (data (i32.const 1032) "k") (data (i32.const 1040) "ok")"#),
+    ok_unit = OK_UNIT_WAT,
+    lifts = GUEST_LIFTS_AND_EXPORT_WAT,
+  );
+  let wasm = wat::parse_str(&wat).expect("parse wasi:kv async offload WAT");
+
+  // 1. Slow backend write does not block concurrent Tokio task, then completes when released.
+  let backend = Arc::new(SlowKvBackend::new());
+  let kv = KvStore::new().with_store_backend("app", backend.clone()).expect("attach slow backend");
+  let ctx = Context::new();
+  let loader = permissive_loader(WasmResourceLimits::default()).with_kv_store(kv.clone()).with_allowed_kv_stores(["app"]);
+  let (fiber, handle) = mount_loaded(&ctx, &loader, "kv-async-offload", wasm.clone()).await.expect("mount");
+  let call_task = tokio::spawn({
+    let handle = handle.clone();
+    async move { handle.call_service("kv", "set", Vec::new()).await }
+  });
+  let backend_wait = Arc::clone(&backend);
+  tokio::task::spawn_blocking(move || backend_wait.wait_entered()).await.unwrap();
+  // Concurrent Tokio task makes immediate progress while WASI bucket.set is blocked in spawn_blocking.
+  tokio::time::timeout(Duration::from_secs(2), async {
+    for _ in 0..8 {
+      tokio::task::yield_now().await;
+    }
+  })
+  .await
+  .expect("Tokio runtime must not stall during backed wasi:keyvalue write");
+  backend.release_all();
+  let out = call_task.await.unwrap().expect("call_service after release");
+  assert_eq!(out, vec![0], "bucket.set must succeed with Ok (tag 0)");
+  assert_eq!(kv.get("app", "k").as_deref(), Some(b"ok".as_slice()));
+  fiber.dispose().await.expect("dispose");
+
+  // 2. Backed WASI keyvalue write respects max_call_duration timeout.
+  let stuck_backend = Arc::new(SlowKvBackend::new());
+  let kv2 = KvStore::new().with_store_backend("app", stuck_backend.clone()).expect("attach stuck backend");
+  let limits = WasmResourceLimits { max_call_duration: Some(Duration::from_millis(50)), ..Default::default() };
+  let loader2 = permissive_loader(limits).with_kv_store(kv2).with_allowed_kv_stores(["app"]);
+  let (fiber2, handle2) = mount_loaded(&ctx, &loader2, "kv-async-timeout", wasm).await.expect("mount 2");
+  let out2 = handle2.call_service("kv", "set", Vec::new()).await;
+  stuck_backend.release_all();
+  // Either the host call returns KvErr::Other (tag 1) due to inner timeout or call_service times out at outer call budget.
+  match out2 {
+    Ok(bytes) => assert_eq!(bytes, vec![1], "timed-out bucket.set must return Err (tag 1), got: {bytes:?}"),
+    Err(err) => assert!(err.to_string().to_lowercase().contains("time"), "expected timeout error, got: {err}"),
+  }
+  fiber2.dispose().await.expect("dispose 2");
+}
