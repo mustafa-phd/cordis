@@ -643,7 +643,9 @@ type OldTypedSlot = (Option<Arc<TypedShard>>, Option<Arc<TypedEntry>>, Option<Ar
 type RemovedTypedSlot = (Option<Arc<TypedEntry>>, Option<Arc<TypedEntry>>);
 static EMPTY_NAMED_SHARD: LazyLock<Arc<NamedShard>> = LazyLock::new(|| Arc::new(NamedShard::default()));
 static EMPTY_TYPED_SHARD: LazyLock<Arc<TypedShard>> = LazyLock::new(|| Arc::new(TypedShard::Empty));
-type SlotLookup<'a> = (&'a str, u64, Option<TypeId>, RealmId, u64, (u64, u64, u64, bool));
+type TlsCacheMeta = (u64, u64, u64, bool);
+type PreparedSlotLookup = (RealmId, TlsCacheMeta, Option<Fiber>);
+type SlotLookup<'a> = (&'a str, u64, Option<TypeId>, RealmId, u64, TlsCacheMeta);
 
 #[derive(Clone, Copy)]
 struct NamedSlotLookup<'a> {
@@ -1162,8 +1164,7 @@ impl ServiceRegistryInner {
     }
   }
   #[inline(always)]
-  #[allow(clippy::type_complexity)]
-  fn prepare_slot_lookup(&self, ctx: &Context, name: &str, name_hash: u64) -> Result<(RealmId, (u64, u64, u64, bool), Option<Fiber>), CoreError> {
+  fn prepare_slot_lookup(&self, ctx: &Context, name: &str, name_hash: u64) -> Result<PreparedSlotLookup, CoreError> {
     if ctx.inner.is_root_fiber {
       return Ok((if ctx.inner.isolate_id == 0 { RealmId::SHARED } else { ctx.realm_id(name) }, (0, 0, 0, false), None));
     }
