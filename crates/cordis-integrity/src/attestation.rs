@@ -5,7 +5,7 @@
 use crate::codec::decode_hex_array;
 use crate::error::{IntegrityError, check_bounded_str, check_digest, check_limit, ser_err};
 use crate::fxhash::{FxHashMap, FxHashSet};
-use crate::hash::{Blake3Hash, StackBlake3Hasher, blake3_hash};
+use crate::hash::{Blake3Hash, StackBlake3Hasher, blake3_hash, constant_time_eq_bytes};
 use crate::pqc::{ML_DSA_65_SIGNATURE_LEN, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, current_unix_secs, sign_bytes};
 use crate::trust_store::{KeyRoles, TrustStore};
 use base64::Engine as _;
@@ -37,17 +37,6 @@ const DSSE_ENVELOPE_DIGEST_DOMAIN: &[u8] = b"cordis:integrity:dsse-envelope:v1\0
 
 fn is_valid_lowercase_hex(hex: &str) -> bool {
   !hex.is_empty() && hex.len().is_multiple_of(2) && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
-  if a.len() != b.len() {
-    return false;
-  }
-  let mut diff = 0u8;
-  for (&x, &y) in a.iter().zip(b.iter()) {
-    diff |= x ^ y;
-  }
-  core::hint::black_box(diff) == 0
 }
 
 /// Computes canonical DSSE Pre-Authentication Encoding:

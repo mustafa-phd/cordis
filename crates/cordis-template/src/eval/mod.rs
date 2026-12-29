@@ -372,17 +372,17 @@ impl SegBuf {
 
 #[derive(Clone, Copy)]
 pub(super) struct HostLookup<'a> {
-  pub(super) global: &'a HostRegistry,
-  pub(super) scoped: Option<&'a HostRegistry>,
+  pub global: &'a HostRegistry,
+  pub scoped: Option<&'a HostRegistry>,
 }
 
 impl<'a> HostLookup<'a> {
   #[inline(always)]
-  pub(super) fn contains(&self, name: &str) -> bool {
+  pub(super) fn contains_key(self, name: &str) -> bool {
     self.scoped.is_some_and(|s| s.contains_key(name)) || self.global.contains_key(name)
   }
   #[inline(always)]
-  pub(super) fn get(&self, name: &str) -> Option<&'a HostEntry> {
+  pub(super) fn get(self, name: &str) -> Option<&'a HostEntry> {
     self.scoped.and_then(|s| s.get(name)).or_else(|| self.global.get(name))
   }
 }

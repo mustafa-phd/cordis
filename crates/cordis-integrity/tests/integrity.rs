@@ -17,7 +17,7 @@ use cordis_integrity::codec::{
   decode_postcard_with_limits, encode_hex_lower, encode_postcard, hex_nibble,
 };
 #[cfg(feature = "hash")]
-use cordis_integrity::{BLAKE3_HASH_LEN, Blake3HashFlavor, constant_time_eq_32};
+use cordis_integrity::{BLAKE3_HASH_LEN, Blake3HashFlavor, constant_time_eq_32, constant_time_eq_bytes};
 #[cfg(any(feature = "hash", feature = "ledger", feature = "pqc"))]
 use cordis_integrity::{Blake3Hash, IntegrityError};
 #[cfg(any(feature = "hash", feature = "ledger"))]
@@ -190,6 +190,24 @@ fn blake3_hash_hex_ct_eq_ord_and_postcard() {
   let map = HashMap::from([(h1, 1), (h2, 2)]);
   assert_eq!(map.get(&h1), Some(&1));
   assert_eq!(BTreeSet::from([h2, h1, Blake3Hash::ZERO]).len(), 3);
+}
+
+#[cfg(feature = "hash")]
+#[test]
+fn constant_time_eq_bytes_handles_equal_diff_and_length_mismatch() {
+  assert!(constant_time_eq_bytes(b"", b""));
+  assert!(constant_time_eq_bytes(b"secret-key-material", b"secret-key-material"));
+  assert!(!constant_time_eq_bytes(b"", b"a"));
+  assert!(!constant_time_eq_bytes(b"a", b""));
+  assert!(!constant_time_eq_bytes(b"secret", b"secret!"));
+  assert!(!constant_time_eq_bytes(b"secret!", b"secret"));
+
+  let base = [0x5Au8; 64];
+  for idx in [0usize, 1, 31, 32, 63] {
+    let mut flipped = base;
+    flipped[idx] ^= 1;
+    assert!(!constant_time_eq_bytes(&base, &flipped), "single-bit flip at index {idx} must compare unequal");
+  }
 }
 
 #[cfg(feature = "hash")]

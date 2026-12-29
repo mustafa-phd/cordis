@@ -603,6 +603,51 @@ fn tls_config_digest_varies_across_every_field_and_shares_secret_arc() {
   assert!(proxy.authorization.is_none());
 }
 
+#[test]
+fn secret_bytes_partial_eq_and_hash_semantics() {
+  use cordis_http::{ClientIdentity, SecretBytes};
+  use std::collections::hash_map::DefaultHasher;
+  use std::hash::{Hash, Hasher};
+
+  let hash_of = |s: &SecretBytes| {
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+  };
+
+  let empty_a = SecretBytes::new(Vec::new());
+  let empty_b = SecretBytes::new(Vec::new());
+  assert_eq!(empty_a, empty_b);
+  assert_eq!(hash_of(&empty_a), hash_of(&empty_b));
+
+  let a = SecretBytes::new(b"pem-private-key-material-0123456789".to_vec());
+  let a_same_alloc = a.clone();
+  let a_distinct_alloc = SecretBytes::new(b"pem-private-key-material-0123456789".to_vec());
+  assert!(!a.ptr_eq(&a_distinct_alloc));
+  assert_eq!(a, a_same_alloc);
+  assert_eq!(a, a_distinct_alloc);
+  assert_eq!(hash_of(&a), hash_of(&a_distinct_alloc));
+
+  let mut diff_first = a.as_slice().to_vec();
+  diff_first[0] ^= 1;
+  assert_ne!(a, SecretBytes::new(diff_first));
+
+  let mut diff_last = a.as_slice().to_vec();
+  *diff_last.last_mut().unwrap() ^= 1;
+  assert_ne!(a, SecretBytes::new(diff_last));
+
+  let mut longer = a.as_slice().to_vec();
+  longer.push(0);
+  assert_ne!(a, SecretBytes::new(longer));
+  assert_ne!(a, empty_a);
+
+  let id_a = ClientIdentity::from_pem(b"cert".to_vec(), b"key-A".to_vec());
+  let id_a2 = ClientIdentity::from_pem(b"cert".to_vec(), b"key-A".to_vec());
+  let id_b = ClientIdentity::from_pem(b"cert".to_vec(), b"key-B".to_vec());
+  assert_eq!(id_a, id_a2);
+  assert_ne!(id_a, id_b);
+}
+
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 #[test]
 fn tls_cache_isolates_distinct_configs() {

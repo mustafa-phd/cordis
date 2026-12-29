@@ -494,7 +494,7 @@ where
       ExprInstr::BranchGuard(fuel, max_depth) => _ = (budget.check_depth(max_depth as usize, sp)?, budget.charge_fuel(u64::from(fuel), sp)?),
       ExprInstr::CheckHost(nspan) => {
         let name = (budget.check_cancelled(sp)?, prog.pool_str(nspan)).1;
-        hosts.contains(name).then_some(()).ok_or_else(|| vm_err(VmErrorKind::UnknownHostFunction(name.to_owned()), sp))?;
+        hosts.contains_key(name).then_some(()).ok_or_else(|| vm_err(VmErrorKind::UnknownHostFunction(name.to_owned()), sp))?;
       }
       ExprInstr::Call(nspan, argc) => {
         let (name, n) = (prog.pool_str(nspan), argc as usize);

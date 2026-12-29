@@ -987,7 +987,7 @@ impl TemplateServiceRegistry {
   pub(crate) fn cache_info(&self, cache: &Arc<std::sync::RwLock<cordis_template::TemplateCache>>) -> (Option<PathBuf>, Vec<PathBuf>) {
     lock(&self.state).entries.values().find_map(|(svc, root, paths)| Arc::ptr_eq(&svc.cache(), cache).then(|| (root.clone(), paths.clone()))).unwrap_or_default()
   }
-  #[cfg(feature = "hmr")]
+  #[cfg(all(feature = "hmr", feature = "builder"))]
   pub(crate) fn root_dirs(&self) -> Vec<PathBuf> {
     lock(&self.state).entries.values().filter_map(|(_, root, _)| root.as_ref().filter(|p| !p.as_os_str().is_empty()).cloned()).collect()
   }

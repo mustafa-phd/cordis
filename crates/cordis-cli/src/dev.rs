@@ -211,9 +211,9 @@ fn open_dev_browser(base_url: Option<&str>, open_path: Option<&str>) {
   }
 }
 pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std::future::Future<Output = ()>) -> crate::builder::BuildResult<i32> {
-  let base_dir_bg = opts.config.base_url.as_ref().map_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), PathBuf::from);
-  let cfg_path = resolve_relative_path(&base_dir_bg, &opts.config.path);
-  let cfg_dir_bg = non_empty_parent(&cfg_path).unwrap_or(&base_dir_bg).to_path_buf();
+  let base_dir = opts.config.base_url.as_ref().map_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), PathBuf::from);
+  let cfg_path = resolve_relative_path(&base_dir, &opts.config.path);
+  let cfg_dir = non_empty_parent(&cfg_path).unwrap_or(&base_dir).to_path_buf();
   let cfg_path_str = cfg_path.to_string_lossy().into_owned();
   let base_process_env = resolve_base_process_env(exec.process_env, exec.cli_env);
   let mut current_env = if let Some(e) = exec.cli_env { e.clone() } else { crate::builder::load_env_async(&cfg_path_str, &opts.env, Some(&base_process_env)).await? };
@@ -291,15 +291,12 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   let (hmr, hmr_server) = if !opts.no_hmr {
     let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), HmrConfig { debounce: win, max_wait, ..Default::default() });
     #[cfg(feature = "template")]
-    let extra_dirs = {
-      hmr.bind_template_registry(rt.template_services());
-      let mut dirs = vec![cfg_dir_bg.clone()];
-      dirs.extend(rt.template_services().root_dirs());
-      dirs
-    };
+    hmr.bind_template_registry(rt.template_services());
+    #[cfg(feature = "template")]
+    let hmr_dirs: Vec<PathBuf> = std::iter::once(cfg_dir.clone()).chain(rt.template_services().root_dirs()).collect();
     #[cfg(not(feature = "template"))]
-    let extra_dirs = vec![cfg_dir_bg.clone()];
-    sync_hmr_wasm_plugins_async(&hmr, rt.include(), &fs, &extra_dirs).await;
+    let hmr_dirs = [cfg_dir.clone()];
+    sync_hmr_wasm_plugins_async(&hmr, rt.include(), &fs, &hmr_dirs).await;
     let srv = match HmrHttpControl::try_new(hmr.clone()).map_err(crate::builder::bmsg) {
       Ok(ctrl) => HmrServerHandle::start_with_port_fallback(opts.hmr_port, opts.strict_port, ctrl).await.map_err(crate::builder::bmsg),
       Err(e) => Err(e),
@@ -334,19 +331,20 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   let (has_runtime_env_watch, bg_state) = (rt.env_watch_count() > 0, Arc::new(std::sync::Mutex::new((specs, plugin_ws, Arc::new(current_env.loaded.env.as_map().clone())))));
   let (bg_state_main, kc, jobs, live_env, initial_len, ov_task) = (Arc::clone(&bg_state), key, opts.build.jobs, rt.live_env(), dev_watch_max_pending(lock(&bg_state).0.len()), Arc::clone(&overflow));
   let (wasm_loader_bg, trust_keys_bg, allow_unsigned_bg) = (rt.wasm_loader().clone(), opts.config.trust_keys.clone(), opts.config.allow_unsigned_wasm);
+  let (base_dir_bg, cfg_dir_bg) = (base_dir, cfg_dir);
   #[cfg(feature = "hmr")]
   let reload_sync_task = hmr.as_ref().map(|hmr_ref| {
-    let (hmr_sub, include_sub, fs_sub, mut reload_rx) = (hmr_ref.clone(), rt.include().clone(), fs.clone(), rt.include().subscribe_reload());
+    let (hmr_sub, include_sub, fs_sub, cfg_dir_sub, mut reload_rx) = (hmr_ref.clone(), rt.include().clone(), fs.clone(), cfg_dir_bg.clone(), rt.include().subscribe_reload());
     #[cfg(feature = "template")]
-    let template_services_sub = rt.template_services().clone();
+    let tpl_sub = rt.template_services().clone();
     tokio::spawn(async move {
       while reload_rx.changed().await.is_ok() {
         _ = include_sub.settle().await;
         #[cfg(feature = "template")]
-        let extra_dirs = template_services_sub.root_dirs();
+        let extra: Vec<PathBuf> = std::iter::once(cfg_dir_sub.clone()).chain(tpl_sub.root_dirs()).collect();
         #[cfg(not(feature = "template"))]
-        let extra_dirs: Vec<PathBuf> = Vec::new();
-        sync_hmr_wasm_plugins_async(&hmr_sub, &include_sub, &fs_sub, &extra_dirs).await;
+        let extra = [cfg_dir_sub.clone()];
+        sync_hmr_wasm_plugins_async(&hmr_sub, &include_sub, &fs_sub, &extra).await;
       }
     })
   });

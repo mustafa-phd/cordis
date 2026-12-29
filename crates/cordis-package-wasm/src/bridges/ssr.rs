@@ -303,21 +303,17 @@ impl SsrInner {
   fn remove_template_helper(&mut self, state: &SsrState, id: u64) -> Option<super::OwnedBridgeEntry<TemplateHelperEntry>> {
     let entry = self.template_helpers.remove(id)?;
     let scope_key = (entry.value.namespace.clone(), Arc::clone(&entry.value.helper_name));
-    let dedup_key = (entry.owner, scope_key.clone(), Arc::clone(&entry.value.event_name));
-    if self.template_helper_dedup.get(&dedup_key) == Some(&id) {
-      self.template_helper_dedup.remove(&dedup_key);
+    let key = (entry.owner, scope_key.clone(), Arc::clone(&entry.value.event_name));
+    if self.template_helper_dedup.get(&key) == Some(&id) {
+      self.template_helper_dedup.remove(&key);
     }
     if self.template_helpers_by_name.get(&scope_key) == Some(&id) {
       self.template_helpers_by_name.remove(&scope_key);
     }
-    match entry.value.namespace.as_deref() {
-      Some(ns) => {
-        let _ = entry.value.template_service.unregister_scoped_host_fn(ns, &entry.value.helper_name);
-      }
-      None => {
-        let _ = entry.value.template_service.unregister_host_fn(&entry.value.helper_name);
-      }
-    }
+    let _ = match entry.value.namespace.as_deref() {
+      Some(ns) => entry.value.template_service.unregister_scoped_host_fn(ns, &entry.value.helper_name),
+      None => entry.value.template_service.unregister_host_fn(&entry.value.helper_name),
+    };
     state.template_helper_count.store(self.template_helpers.len(), Ordering::Release);
     Some(entry)
   }
@@ -552,14 +548,14 @@ fn validate_helper_event_name(name: &str) -> Result<(), String> {
   if valid { Ok(()) } else { Err(format!("invalid template helper event `{name}`")) }
 }
 #[cfg(feature = "bridge-template")]
-fn require_template_helper_access(caller: &crate::WasmRpcCallerContext) -> Result<(cordis_core::Scoped<cordis_template::TemplateService>, Option<String>), String> {
+fn require_template_helper_access(caller: &crate::WasmRpcCallerContext) -> Result<(cordis_core::Scoped<cordis_template::TemplateService>, Option<Arc<str>>), String> {
   caller.check_inject_capability(cordis_template::TEMPLATE_SERVICE_NAME)?;
   let svc = caller.ctx().and_then(|c| c.get_service::<cordis_template::TemplateService>()).ok_or_else(|| "template service is not registered".to_owned())?;
   if caller.is_host() {
     return Ok((svc, None));
   }
-  let ns = svc.resolve_intercept().namespace.as_deref().and_then(cordis_template::normalize_namespace_str).ok_or_else(|| "TEMPLATE_NOT_FOUND".to_owned())?;
-  Ok((svc, Some(ns)))
+  let ns = svc.resolve_intercept().namespace.as_deref().and_then(cordis_template::TemplateService::normalize_namespace).ok_or_else(|| "TEMPLATE_NOT_FOUND".to_owned())?;
+  Ok((svc, Some(Arc::from(ns))))
 }
 #[cfg(feature = "bridge-template")]
 fn register_template_helper_entry(bridge: &SsrBridge, caller: &crate::WasmRpcCallerContext, max_bytes: usize, req: RegisterTemplateHelperRequest) -> Result<Vec<u8>, String> {
@@ -567,7 +563,6 @@ fn register_template_helper_entry(bridge: &SsrBridge, caller: &crate::WasmRpcCal
   validate_helper_event_name(&req.event_name)?;
   let (svc, namespace) = require_template_helper_access(caller)?;
   let handle_slot = caller.plugin_handle().cloned().ok_or_else(|| "template helper requires a WASM plugin handle".to_owned())?;
-  let namespace: Option<Arc<str>> = namespace.map(Arc::from);
   let (helper_name, event_name) = (Arc::<str>::from(req.helper_name), Arc::<str>::from(req.event_name));
   let scope_key = (namespace.clone(), Arc::clone(&helper_name));
   register_ssr_entry(
@@ -592,7 +587,7 @@ fn register_template_helper_entry(bridge: &SsrBridge, caller: &crate::WasmRpcCal
       let rt_handle = tokio::runtime::Handle::current();
       let rt_thread_id = (rt_handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread).then(|| std::thread::current().id());
       let (ev_call, payload_limit) = (Arc::clone(&event_name), max_bytes.min(cordis_integrity::codec::DEFAULT_MAX_POSTCARD_BYTES));
-      let host_fn = move |req_bytes: &[u8]| {
+      let handler = move |req_bytes: &[u8]| {
         if req_bytes.len() > payload_limit {
           return Err(format!("template helper request payload ({} bytes) exceeds maximum allowed ({payload_limit} bytes)", req_bytes.len()));
         }
@@ -628,8 +623,8 @@ fn register_template_helper_entry(bridge: &SsrBridge, caller: &crate::WasmRpcCal
         Ok(resp)
       };
       match namespace.as_deref() {
-        Some(ns) => svc.try_register_scoped_postcard_host_fn(ns, helper_name.as_ref(), payload_limit, host_fn)?,
-        None => svc.try_register_postcard_host_fn(helper_name.as_ref(), payload_limit, host_fn)?,
+        Some(ns) => svc.try_register_scoped_postcard_host_fn(ns, helper_name.as_ref(), payload_limit, handler)?,
+        None => svc.try_register_postcard_host_fn(helper_name.as_ref(), payload_limit, handler)?,
       }
       Ok(TemplateHelperEntry { namespace: namespace.clone(), helper_name: Arc::clone(&helper_name), event_name: Arc::clone(&event_name), template_service: svc })
     },

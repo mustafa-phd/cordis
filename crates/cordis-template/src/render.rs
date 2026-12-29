@@ -58,8 +58,8 @@ pub struct RenderContext {
   pub max_component_depth: usize,
   pub async_slots: HashMap<String, AsyncSlotProducer>,
   slot_resolver: Option<TemplateSlotResolverService>,
-  scoped_hosts: Option<Arc<HostRegistry>>,
   scoped_components: Option<Arc<ScopedComponents>>,
+  scoped_hosts: Option<Arc<HostRegistry>>,
   resolved_plan: Option<Arc<ResolvedPlan>>,
   base_components: Option<Arc<ComponentLibrary>>,
   cancel: Option<Arc<AtomicBool>>,
@@ -101,7 +101,7 @@ impl RenderContext {
   ) -> Self {
     let (base_components, max_component_depth, async_slots, slot_resolver, cancel) =
       ((scoped_components.is_some() || resolved_plan.is_some()).then(|| Arc::clone(&components)), DEFAULT_MAX_COMPONENT_DEPTH, HashMap::new(), None, None);
-    Self { components, hosts, limits, options, max_component_depth, async_slots, slot_resolver, scoped_hosts, scoped_components, resolved_plan, base_components, cancel }
+    Self { components, hosts, limits, options, max_component_depth, async_slots, slot_resolver, scoped_components, scoped_hosts, resolved_plan, base_components, cancel }
   }
   #[inline(always)]
   pub(crate) fn eval_ctx(&self) -> EvalCtx<'_> {

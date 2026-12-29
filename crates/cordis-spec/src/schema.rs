@@ -625,13 +625,13 @@ impl SchemaType {
         let ev = one_of.as_ref().map(|vs| V::Array(vs.iter().cloned().map(V::String).collect()));
         push_opts(out, [("minLength", mn.map(il)), ("maxLength", mx.map(il)), ("format", format.map(|f| V::String(f.as_str().into()))), ("enum", ev)]);
       }
-      SchemaKind::Array { items: it, max_items: mx, min_items: mn, unique_items: uq, contains: ct, min_contains: mnc, max_contains: mxc } => {
+      SchemaKind::Array { items: it, max_items: max, min_items: min, unique_items: unique, contains, min_contains, max_contains } => {
         out.push(("items".into(), em.node(it, depth + 1)));
-        push_seq_bounds(out, em, depth, *mn, *mx, *uq, ct.as_deref(), *mnc, *mxc);
+        push_seq_bounds(out, em, depth, SeqBoundsRef { min: *min, max: *max, unique: *unique, contains: contains.as_deref(), min_contains: *min_contains, max_contains: *max_contains });
       }
-      SchemaKind::Tuple { prefix_items, rest, min_items, max_items, unique_items, contains, min_contains, max_contains } => {
+      SchemaKind::Tuple { prefix_items, rest, min_items: min, max_items: max, unique_items: unique, contains, min_contains, max_contains } => {
         push_opts(out, [("prefixItems", Some(em.build_seq(prefix_items, depth + 1))), ("items", extra(rest.as_opt(), em))]);
-        push_seq_bounds(out, em, depth, *min_items, *max_items, *unique_items, contains.as_deref(), *min_contains, *max_contains);
+        push_seq_bounds(out, em, depth, SeqBoundsRef { min: *min, max: *max, unique: *unique, contains: contains.as_deref(), min_contains: *min_contains, max_contains: *max_contains });
       }
       SchemaKind::Object { fields, additional, min_properties, max_properties, dependent_required: dr } => {
         let cap = fields.len().min(em.0);
@@ -725,23 +725,18 @@ impl<'a> JsonSchemaEmitter<'a> {
     ConfigValue::Array(out)
   }
 }
-#[allow(clippy::too_many_arguments)]
-fn push_seq_bounds<'a>(
-  out: &mut Vec<(String, ConfigValue)>, em: &mut JsonSchemaEmitter<'a>, depth: usize, min_items: Option<usize>, max_items: Option<usize>, unique_items: bool, contains: Option<&'a SchemaType>,
-  min_contains: Option<usize>, max_contains: Option<usize>,
-) {
+struct SeqBoundsRef<'a> {
+  min: Option<usize>,
+  max: Option<usize>,
+  unique: bool,
+  contains: Option<&'a SchemaType>,
+  min_contains: Option<usize>,
+  max_contains: Option<usize>,
+}
+fn push_seq_bounds<'a>(out: &mut Vec<(String, ConfigValue)>, em: &mut JsonSchemaEmitter<'a>, depth: usize, b: SeqBoundsRef<'a>) {
   let il = |n: usize| ConfigValue::Int(i64::try_from(n).unwrap_or(i64::MAX));
-  push_opts(
-    out,
-    [
-      ("minItems", min_items.map(il)),
-      ("maxItems", max_items.map(il)),
-      ("uniqueItems", unique_items.then_some(ConfigValue::Bool(true))),
-      ("contains", contains.map(|s| em.node(s, depth + 1))),
-      ("minContains", min_contains.map(il)),
-      ("maxContains", max_contains.map(il)),
-    ],
-  );
+  push_opts(out, [("minItems", b.min.map(il)), ("maxItems", b.max.map(il)), ("uniqueItems", b.unique.then_some(ConfigValue::Bool(true)))]);
+  push_opts(out, [("contains", b.contains.map(|s| em.node(s, depth + 1))), ("minContains", b.min_contains.map(il)), ("maxContains", b.max_contains.map(il))]);
 }
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn push_opts<const N: usize>(out: &mut Vec<(String, ConfigValue)>, items: [(&str, Option<ConfigValue>); N]) {

@@ -11,6 +11,17 @@ pub fn blake3_hash(d: &[u8]) -> Blake3Hash {
 pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
   blake3::Hash::from(*a) == blake3::Hash::from(*b)
 }
+#[inline]
+pub fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  let mut diff = 0u8;
+  for (&x, &y) in a.iter().zip(b.iter()) {
+    diff |= x ^ y;
+  }
+  core::hint::black_box(diff) == 0
+}
 #[derive(Clone, Copy, Eq, Default, PartialOrd, Ord, serde::Serialize)]
 #[repr(transparent)]
 pub struct Blake3Hash([u8; BLAKE3_HASH_LEN]);

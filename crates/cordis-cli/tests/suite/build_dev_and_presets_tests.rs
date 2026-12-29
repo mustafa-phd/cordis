@@ -1763,66 +1763,61 @@ async fn rust_build_hardening_enforces_full_graph_policy_pinned_allowlist_and_ro
 }
 
 #[cfg(all(unix, feature = "hmr", feature = "template", feature = "server"))]
-crate::common::mt_test!(run_dev_resolves_hmr_cfg_dir_against_base_url_and_watches_template_roots, async {
-  use std::net::TcpListener;
-  use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-  let port = listener.local_addr().unwrap().port();
-  drop(listener);
-
-  let dir = TestProject::new("dev-hmr-base-url-template")
-    .with_file(
-      "config/cordis.yaml",
-      format!(
-        "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: \"127.0.0.1\"\n    port: {port}\n- id: tpl\n  name: \"@cordisjs/template\"\n  config:\n    dir: \"pages\"\n    render_options:\n      nonce_policy: \"disabled\"\n      emit_link_headers: false\n    routes:\n      \"/\": \"index.cordis\"\n"
-      ),
-    )
-    .with_file("config/pages/index.cordis", "<h1>v1</h1>");
-
-  let dev_opts = DevOptions {
+crate::common::mt_test!(run_dev_resolves_hmr_cfg_dir_against_base_url_and_watches_template_roots_on_start_and_reload, async {
+  let port = crate::common::free_loopback_port();
+  let dir = TestProject::new("dev-hmr-base-url-tpl-roots").with_file("config/views/index.cordis", "<p>v1</p>").with_file("config/views2/about.cordis", "<p>about-v1</p>");
+  let cfg_v1 = format!(
+    "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: \"127.0.0.1\"\n    port: {port}\n- id: tpl\n  name: \"@cordisjs/template\"\n  config:\n    dir: views\n    routes:\n      - path: /\n        template: index.cordis\n"
+  );
+  let cfg_path = dir.write_file("config/cordis.yaml", &cfg_v1);
+  let opts = DevOptions {
     config: WorkerConfig { path: "config/cordis.yaml".into(), base_url: Some(ps(dir.path())), allow_unsigned_wasm: true, watch: true, env: no_env_opts(), ..Default::default() },
-    debounce_ms: 25,
+    debounce_ms: 40,
     no_hmr: false,
     hmr_port: 0,
-    strict_port: false,
+    strict_port: true,
     env: no_env_opts(),
     ..Default::default()
   };
-  let (shutdown_tx, handle) = spawn_dev_ready(dev_opts, BTreeMap::new(), 10).await;
+  let ((ready_tx, ready_rx), (sh_tx, sh_rx)) = (tokio::sync::oneshot::channel(), tokio::sync::oneshot::channel::<()>());
+  let handle = tokio::spawn(async move {
+    run_dev(opts, DevExec { output: CliOutputOptions { quiet: true, ..Default::default() }, ready: Some(ready_tx), ..Default::default() }, async move {
+      let _ = sh_rx.await;
+    })
+    .await
+  });
+  if tmo(10, "dev ready timeout", ready_rx).await.is_err() {
+    panic!("run_dev exited before ready: {:?}", handle.await);
+  }
 
-  let http_get_root = || async move {
-    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.ok()?;
-    stream.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await.ok()?;
-    let mut buf = String::new();
-    stream.read_to_string(&mut buf).await.ok()?;
-    Some(buf)
+  let poll_http = |path: &'static str, expected: &'static str| async move {
+    let mut iv = tokio::time::interval(Duration::from_millis(25));
+    iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tokio::time::timeout(Duration::from_secs(10), async {
+      loop {
+        if crate::common::send_raw_http_get(port, path).await.contains(expected) {
+          return true;
+        }
+        iv.tick().await;
+      }
+    })
+    .await
+    .unwrap_or(false)
   };
 
-  let mut iv = tokio::time::interval(Duration::from_millis(25));
-  let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-  let mut initial_ok = false;
-  while tokio::time::Instant::now() < deadline {
-    if http_get_root().await.is_some_and(|body| body.contains("<h1>v1</h1>")) {
-      initial_ok = true;
-      break;
-    }
-    iv.tick().await;
-  }
-  assert!(initial_ok, "expected initial rendered template `<h1>v1</h1>` on port {port}");
+  assert!(poll_http("/", "<p>v1</p>").await, "initial template route must serve v1");
+  wr(dir.join("config/views/index.cordis"), "<p>v2</p>");
+  assert!(poll_http("/", "<p>v2</p>").await, "editing preloaded template root must trigger HMR reload");
 
-  // Edit the template under the base_url-resolved relative config directory; HMR must invalidate and serve v2.
-  wr(dir.join("config/pages/index.cordis"), "<h1>v2</h1>");
-  let reload_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-  let mut reloaded_ok = false;
-  while tokio::time::Instant::now() < reload_deadline {
-    if http_get_root().await.is_some_and(|body| body.contains("<h1>v2</h1>")) {
-      reloaded_ok = true;
-      break;
-    }
-    iv.tick().await;
-  }
-  let _ = shutdown_tx.send(());
-  assert_eq!(handle.await.unwrap().unwrap(), 0);
-  assert!(reloaded_ok, "expected template edit under base_url-resolved config/pages to trigger HMR reload to `<h1>v2</h1>`");
+  let cfg_v2 = format!(
+    "{cfg_v1}- id: tpl2\n  name: \"@cordisjs/template\"\n  isolate:\n    \"std:template\": views2\n  config:\n    dir: views2\n    routes:\n      - path: /about\n        template: about.cordis\n"
+  );
+  wr(&cfg_path, &cfg_v2);
+  assert!(poll_http("/about", "<p>about-v1</p>").await, "reloaded config must mount newly added template root");
+
+  wr(dir.join("config/views2/about.cordis"), "<p>about-v2</p>");
+  assert!(poll_http("/about", "<p>about-v2</p>").await, "editing template root added after config reload must trigger HMR reload");
+
+  let _ = sh_tx.send(());
+  assert_eq!(tmo(10, "run_dev shutdown", handle).await.unwrap().unwrap(), 0);
 });

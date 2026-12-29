@@ -180,7 +180,7 @@ impl TemplateInterceptMeta {
     }
   }
 }
-pub fn normalize_namespace_str(raw: &str) -> Option<String> {
+fn normalize_namespace_str(raw: &str) -> Option<String> {
   let ns = raw.trim();
   (!ns.is_empty() && !ns.starts_with(['/', '\\']) && !ns.contains(['\0', '\\']) && !Path::new(ns).is_absolute() && !ns.split('/').any(|seg| seg == "..")).then_some(())?;
   let norm = normalize_path(Path::new(ns));
@@ -355,6 +355,9 @@ impl TemplateService {
   pub fn unregister_host_fn(&self, name: &str) -> bool {
     Self::rcu_update(&self.hosts, |next| next.remove(name).is_some())
   }
+  pub fn normalize_namespace(raw: &str) -> Option<String> {
+    normalize_namespace_str(raw)
+  }
   pub fn has_scoped_host_fn(&self, namespace: &str, name: &str) -> bool {
     let Some(ns) = normalize_namespace_str(namespace) else { return false };
     self.scoped_hosts.load().get(&ns).is_some_and(|reg| reg.contains_key(name))
@@ -382,20 +385,19 @@ impl TemplateService {
     let Some(ns) = normalize_namespace_str(namespace) else { return false };
     Self::rcu_update(&self.scoped_hosts, |next| {
       let Some(cur) = next.get(&ns).filter(|reg| reg.contains_key(name)) else { return false };
-      let mut updated = (**cur).clone();
-      updated.remove(name);
-      if updated.is_empty() {
+      let mut reg = (**cur).clone();
+      reg.remove(name);
+      if reg.is_empty() {
         next.remove(&ns);
       } else {
-        next.insert(ns.clone(), Arc::new(updated));
+        next.insert(ns.clone(), Arc::new(reg));
       }
       true
     })
   }
-  #[inline]
-  fn scoped_hosts_for(&self, namespace: Option<&Path>) -> Option<Arc<HostRegistry>> {
-    let ns = namespace.and_then(|p| p.to_str()).and_then(normalize_namespace_str)?;
-    self.scoped_hosts.load().get(&ns).cloned()
+  fn load_scoped_hosts(&self, namespace: Option<&Path>) -> Option<Arc<HostRegistry>> {
+    let ns = namespace.and_then(Path::to_str)?;
+    self.scoped_hosts.load().get(ns).cloned()
   }
   pub fn register_async_slot<F, Fut>(&self, name: impl Into<String>, producer: F)
   where
@@ -417,7 +419,7 @@ impl TemplateService {
     &self, entry: &ResolvedEntry, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>, limits: VmLimits, cancel: Option<&Arc<AtomicBool>>,
   ) -> Result<String, TemplateError> {
     let hosts_guard = entry.has_host_call.then(|| self.hosts.load());
-    let scoped_hosts_arc = entry.has_host_call.then(|| self.scoped_hosts_for(namespace)).flatten();
+    let scoped_hosts_arc = entry.has_host_call.then(|| self.load_scoped_hosts(namespace)).flatten();
     let (components, hosts, scoped_hosts, max_component_depth, max_output_bytes) =
       (&*entry.graph.components, hosts_guard.as_deref().map_or(&*EMPTY_HOSTS, |g| g), scoped_hosts_arc.as_deref(), DEFAULT_MAX_COMPONENT_DEPTH, self.cfg.render_options.max_output_bytes);
     let (async_slots, slot_resolver, scoped_components, resolved_plan, components_overridden) = (None, None, Some(&*entry.graph.scoped), entry.plan_arc().map(Arc::as_ref), false);
@@ -457,12 +459,12 @@ impl TemplateService {
     })
   }
   pub fn render_context(&self) -> Result<RenderContext, TemplateError> {
-    self.finish_render_context(&TemplateCache::resolve_all_components_cached(&self.cache, &self.resolved), self.hosts.load_full(), None)
+    self.finish_render_context(&TemplateCache::resolve_all_components_cached(&self.cache, &self.resolved), self.hosts.load_full(), None, None)
   }
   pub fn render_context_for(&self, path: impl AsRef<Path>) -> Result<RenderContext, TemplateError> {
     let norm = normalize_path_cow(path.as_ref());
     if let Ok(entry) = TemplateCache::resolve_for_render_cached(&self.cache, &self.resolved, &norm, None) {
-      return self.finish_render_context(&entry.graph, self.hosts.load_full(), entry.plan_arc().cloned());
+      return self.finish_render_context(&entry.graph, self.hosts.load_full(), None, entry.plan_arc().cloned());
     }
     Ok(RenderContext::from_resolved(
       Arc::new(ComponentLibrary::new()),
@@ -593,11 +595,13 @@ impl TemplateService {
   }
   fn entry_render_context_with_opts(&self, entry: &ResolvedEntry, namespace: Option<&Path>, opts: RenderOptions) -> RenderContext {
     let hosts = if entry.has_host_call { self.hosts.load_full() } else { Arc::clone(&EMPTY_HOSTS) };
-    let scoped_hosts = entry.has_host_call.then(|| self.scoped_hosts_for(namespace)).flatten();
+    let scoped_hosts = if entry.has_host_call { self.load_scoped_hosts(namespace) } else { None };
     self.finish_render_context_with_opts(&entry.graph, hosts, scoped_hosts, entry.plan_arc().cloned(), opts)
   }
-  fn finish_render_context(&self, graph: &ResolvedGraph, hosts: Arc<HostRegistry>, plan: Option<Arc<crate::cache::ResolvedPlan>>) -> Result<RenderContext, TemplateError> {
-    Ok(self.finish_render_context_with_opts(graph, hosts, None, plan, self.request_opts()?))
+  fn finish_render_context(
+    &self, graph: &ResolvedGraph, hosts: Arc<HostRegistry>, scoped_hosts: Option<Arc<HostRegistry>>, plan: Option<Arc<crate::cache::ResolvedPlan>>,
+  ) -> Result<RenderContext, TemplateError> {
+    Ok(self.finish_render_context_with_opts(graph, hosts, scoped_hosts, plan, self.request_opts()?))
   }
   fn finish_render_context_with_opts(
     &self, graph: &ResolvedGraph, hosts: Arc<HostRegistry>, scoped_hosts: Option<Arc<HostRegistry>>, plan: Option<Arc<crate::cache::ResolvedPlan>>, opts: RenderOptions,
