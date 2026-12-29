@@ -47,6 +47,21 @@ pub enum IntegrityError {
     current_version: u64,
     update_version: u64,
   },
+  TrustStoreVersionSkip {
+    current_version: u64,
+    expected_version: u64,
+    update_version: u64,
+  },
+  TrustStoreVersionOverflow {
+    current_version: u64,
+  },
+  TrustStoreMissingRootCounterSignature {
+    version: u64,
+    old_key_id: Blake3Hash,
+  },
+  TrustStoreRootLockout {
+    version: u64,
+  },
   TrustStoreExpired {
     version: u64,
     expires_at: u64,
@@ -101,6 +116,14 @@ impl_display_error!(IntegrityError, |s, f| match s {
   Self::ClockUnavailable(m) => f.write_str(m),
   Self::OriginMismatch { expected, actual } => write!(f, "ledger checkpoint origin mismatch: expected {expected:?}, got {actual:?}"),
   Self::TrustStoreRollback { current_version, update_version } => write!(f, "trust store update version {update_version} is not greater than current version {current_version}"),
+  Self::TrustStoreVersionSkip { current_version, expected_version, update_version } => {
+    write!(f, "trust store update version {update_version} skips sequential version {expected_version} from current version {current_version}")
+  }
+  Self::TrustStoreVersionOverflow { current_version } => write!(f, "trust store version {current_version} cannot be incremented without overflow"),
+  Self::TrustStoreMissingRootCounterSignature { version, old_key_id } => {
+    write!(f, "trust store root rotation update version {version} signed by {old_key_id} requires an incoming root counter-signature")
+  }
+  Self::TrustStoreRootLockout { version } => write!(f, "trust store update version {version} leaves zero active, currently valid ROOT keys"),
   Self::TrustStoreExpired { version, expires_at, now } => write!(f, "trust store update version {version} is expired: expires_at {expires_at}, now {now}"),
   Self::Serialization(m) => write!(f, "integrity postcard serialization error: {m}"),
   Self::SequenceMismatch { index, expected, actual } => write!(f, "ledger sequence mismatch at entry {index}: expected {expected}, got {actual}"),
