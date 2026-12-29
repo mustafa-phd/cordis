@@ -331,17 +331,8 @@ impl Context {
     }
     comps.check_cycles(&replaced_ids, &overrides, &overlay)?;
     let (same_id, mk_rt) = (old_id == new_comp.id, |c: &Component| ComponentRuntime::new(c.id, c.name.clone(), c.provide.clone(), c.executor.clone()));
-    let (old_rt, new_rt, _dropped) = {
+    let (rts_pair, _dropped) = {
       let mut rts = write(&comps.runtimes);
-      let (prev, fresh) = if same_id {
-        let Some(slot) = rts.get_mut(&old_id) else { return Ok(Vec::new()) };
-        let fresh = mk_rt(&new_comp);
-        (std::mem::replace(slot, Arc::clone(&fresh)), fresh)
-      } else {
-        let Some(old_rt) = rts.get(&old_id).cloned() else { return Ok(Vec::new()) };
-        let new_rt = Arc::clone(rts.entry(new_comp.id).or_insert_with(|| mk_rt(&new_comp)));
-        (old_rt, new_rt)
-      };
       let mut a = write(&comps.aliases);
       let dropped = if same_id {
         (a.targets.insert(old_id, new_comp.clone()), None)
@@ -368,7 +359,22 @@ impl Context {
         (d, a.targets.insert(new_comp.id, new_comp.clone()))
       };
       comps.alias_count.store(a.targets.len(), Ordering::Release);
-      (prev, fresh, dropped)
+      drop(a);
+      let rts_pair = if same_id {
+        rts.get_mut(&old_id).map(|slot| {
+          let fresh = mk_rt(&new_comp);
+          (std::mem::replace(slot, Arc::clone(&fresh)), fresh)
+        })
+      } else {
+        rts.get(&old_id).cloned().filter(|rt| !rt.is_empty()).map(|old_rt| {
+          let new_rt = Arc::clone(rts.entry(new_comp.id).or_insert_with(|| mk_rt(&new_comp)));
+          (old_rt, new_rt)
+        })
+      };
+      (rts_pair, dropped)
+    };
+    let Some((old_rt, new_rt)) = rts_pair else {
+      return Ok(Vec::new());
     };
     let (updated, new_inject) = (old_rt.fibers(), Arc::new(new_comp.inject));
     updated.iter().for_each(|f| f.replace_runtime(Arc::clone(&new_rt), Arc::clone(&new_inject)));

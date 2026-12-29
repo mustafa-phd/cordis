@@ -1171,3 +1171,76 @@ async fn high_fanout_component_fiber_registration_replace_and_disposal() {
   assert!(root.try_replace(&comp_v2, noop_comp()).unwrap().is_empty());
   assert!(root.try_replace(&comp_v1, noop_comp()).unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn wave43a_try_replace_unmounted_and_disposed_component_redirects_future_mounts() {
+  let root = cordis_core::RootHandle::new();
+
+  // 1. Replace a component that has NEVER been mounted, then mount the old handle.
+  let (a_runs, b_runs) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let (ar, br) = (Arc::clone(&a_runs), Arc::clone(&b_runs));
+  let comp_a = Component::new(move |_| {
+    ar.fetch_add(1, Ordering::SeqCst);
+    Ok(EffectOutput::None)
+  })
+  .with_name("unmounted-a");
+  let comp_b = Component::new(move |_| {
+    br.fetch_add(1, Ordering::SeqCst);
+    Ok(EffectOutput::None)
+  })
+  .with_name("replacement-b");
+
+  assert!(root.try_replace(&comp_a, comp_b).unwrap().is_empty());
+  let f1 = root.use_component(comp_a).unwrap();
+  f1.await_active().await.unwrap();
+  assert_eq!(a_runs.load(Ordering::SeqCst), 0);
+  assert_eq!(b_runs.load(Ordering::SeqCst), 1);
+  assert_eq!(f1.name(), "replacement-b");
+  f1.dispose().await.unwrap();
+
+  // 2. Mount a component, dispose it completely, replace it while unmounted, then mount again.
+  let (c_runs, d_runs) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let (cr, dr) = (Arc::clone(&c_runs), Arc::clone(&d_runs));
+  let comp_c = Component::new(move |_| {
+    cr.fetch_add(1, Ordering::SeqCst);
+    Ok(EffectOutput::None)
+  })
+  .with_name("disposed-c");
+  let comp_d = Component::new(move |_| {
+    dr.fetch_add(1, Ordering::SeqCst);
+    Ok(EffectOutput::None)
+  })
+  .with_name("replacement-d");
+
+  let f_c = root.use_component(comp_c.clone()).unwrap();
+  f_c.await_active().await.unwrap();
+  assert_eq!(c_runs.load(Ordering::SeqCst), 1);
+  f_c.dispose().await.unwrap();
+  root.flush().await;
+
+  assert!(root.try_replace(&comp_c, comp_d).unwrap().is_empty());
+  let f2 = root.use_component(comp_c).unwrap();
+  f2.await_active().await.unwrap();
+  assert_eq!(c_runs.load(Ordering::SeqCst), 1);
+  assert_eq!(d_runs.load(Ordering::SeqCst), 1);
+  assert_eq!(f2.name(), "replacement-d");
+  f2.dispose().await.unwrap();
+
+  // 3. Chained replacement on unmounted components: e -> f -> g.
+  let g_runs = Arc::new(AtomicUsize::new(0));
+  let gr = Arc::clone(&g_runs);
+  let comp_e = Component::new(|_| Ok(EffectOutput::None)).with_name("chain-e");
+  let comp_f = Component::new(|_| Ok(EffectOutput::None)).with_name("chain-f");
+  let comp_g = Component::new(move |_| {
+    gr.fetch_add(1, Ordering::SeqCst);
+    Ok(EffectOutput::None)
+  })
+  .with_name("chain-g");
+  assert!(root.try_replace(&comp_e, comp_f.clone()).unwrap().is_empty());
+  assert!(root.try_replace(&comp_f, comp_g).unwrap().is_empty());
+  let f3 = root.use_component(comp_e).unwrap();
+  f3.await_active().await.unwrap();
+  assert_eq!(g_runs.load(Ordering::SeqCst), 1);
+  assert_eq!(f3.name(), "chain-g");
+  f3.dispose().await.unwrap();
+}

@@ -549,22 +549,28 @@ impl_debug! {
 }
 
 impl Fiber {
-  fn build(id: u64, is_root: bool, root: Arc<RootState>, parent: Option<Context>, options: FiberOptions, data: FiberData) -> Self {
-    let ancestor_ids = parent.as_ref().map_or_else(|| IdPath::single(id), |p| p.fiber().inner.ancestor_ids.push(id));
+  fn build(id: u64, is_root: bool, root: Arc<RootState>, parent: Option<Context>, ancestor_ids: IdPath, options: FiberOptions, data: FiberData) -> Self {
     let (state_bits, generation, active_tasks, settle_waiters) =
       (AtomicU8::new(data.state.encode(data.disposed, data.is_busy())), AtomicU64::new(data.generation), AtomicUsize::new(0), AtomicUsize::new(0));
     let (tasks_notify, settle_notify, data) = (Notify::new(), Notify::new(), RwLock::new(data));
     Self { inner: Arc::new(FiberInner { id, is_root, root, parent, ancestor_ids, options, state_bits, generation, active_tasks, settle_waiters, tasks_notify, settle_notify, data }) }
   }
   pub(super) fn new_root(root: Arc<RootState>) -> Self {
-    Self::build(0, true, root, None, FiberOptions::default(), FiberData { state: FiberState::Active, generation: 1, config: Some(unit_arc()), ..Default::default() })
+    Self::build(0, true, root, None, IdPath::single(0), FiberOptions::default(), FiberData { state: FiberState::Active, generation: 1, config: Some(unit_arc()), ..Default::default() })
+  }
+  pub(super) fn new_derived_root(root: Arc<RootState>) -> Self {
+    let id = NEXT_FIBER_ID.fetch_add(1, Ordering::Relaxed);
+    Self::build(id, false, root, None, IdPath::single(0).push(id), FiberOptions::default(), FiberData { state: FiberState::Active, generation: 1, config: Some(unit_arc()), ..Default::default() })
   }
   pub(super) fn new_child(root: Arc<RootState>, parent: Context, options: FiberOptions, config: AnyArc, inject: Arc<Inject>, runtime: Arc<ComponentRuntime>) -> Self {
+    let id = NEXT_FIBER_ID.fetch_add(1, Ordering::Relaxed);
+    let ancestor_ids = parent.fiber().inner.ancestor_ids.push(id);
     Self::build(
-      NEXT_FIBER_ID.fetch_add(1, Ordering::Relaxed),
+      id,
       false,
       root,
       Some(parent),
+      ancestor_ids,
       options,
       FiberData { state: FiberState::Pending, config: Some(config), inject: (!inject.is_empty()).then_some(inject), runtime: Some(runtime), ..Default::default() },
     )

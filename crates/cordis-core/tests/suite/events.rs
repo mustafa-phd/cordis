@@ -5902,7 +5902,8 @@ async fn emitter_trace_events_and_listener_observer_parity_ordering_panic_safety
     emitter.emit::<ObsSyncEv>(&2).unwrap();
     let child_report = emitter.event_trace_report();
     assert_eq!(child_report.dispatch_count(), 1);
-    assert_eq!(child_report.called.len(), 2);
+    assert_eq!(child_report.called.len(), 1);
+    assert_eq!(child_report.called[0].label.as_deref(), Some("child-sync"));
     let report = session.finish();
     assert_eq!(report.dispatch_count(), 2);
     assert_eq!(report.called.len(), 3);
@@ -8630,4 +8631,419 @@ fn exact_lazy_disposal_drops_immediately_and_rebuilds_on_emit() {
     }
     assert!(!root.has_any_hooks());
   }
+}
+
+#[test]
+fn wave43a_concurrent_disposal_never_drops_live_listeners_single_and_map() {
+  use std::sync::Barrier;
+
+  cordis_core::event_key!(SingleEv => "wave43a.conc.single", u64);
+  cordis_core::event_key!(MapEvA => "wave43a.prefix", u64);
+  cordis_core::event_key!(MapEvB => "wave43a.prefix.sub69", u64);
+
+  // 1. Single mode: 1 permanent listener + churn thread registering/disposing temporary listeners + 2 emitter threads.
+  {
+    let root = Context::new();
+    let perm_hits = cnt_new();
+    let ph = Arc::clone(&perm_hits);
+    let _perm = root
+      .on_default::<SingleEv, _>(move |_| {
+        ph.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      })
+      .unwrap();
+
+    const EMITTERS: usize = 2;
+    const EMITS_PER_THREAD: usize = 4_000;
+    let barrier = Arc::new(Barrier::new(EMITTERS + 1));
+    let done = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::new();
+    for _ in 0..EMITTERS {
+      let (ctx, b) = (root.clone(), Arc::clone(&barrier));
+      handles.push(std::thread::spawn(move || {
+        b.wait();
+        for i in 0..EMITS_PER_THREAD as u64 {
+          ctx.emit::<SingleEv>(&i).unwrap();
+        }
+      }));
+    }
+    let churn_handle = {
+      let (ctx, b, d) = (root.clone(), Arc::clone(&barrier), Arc::clone(&done));
+      std::thread::spawn(move || {
+        b.wait();
+        while !d.load(Ordering::Relaxed) {
+          let tmp1 = ctx.on_default::<SingleEv, _>(|_| Ok(())).unwrap();
+          let tmp2 = ctx.on_default::<SingleEv, _>(|_| Ok(())).unwrap();
+          tmp1.dispose_sync().unwrap();
+          tmp2.dispose_sync().unwrap();
+        }
+      })
+    };
+    for h in handles {
+      h.join().unwrap();
+    }
+    done.store(true, Ordering::Relaxed);
+    churn_handle.join().unwrap();
+    assert_eq!(perm_hits.load(Ordering::Relaxed), EMITTERS * EMITS_PER_THREAD);
+  }
+
+  // 2. Map mode: 2 topics in the same shard (MapEvA & MapEvB both hash to shard 49).
+  {
+    let root = Context::new();
+    let perm_hits = cnt_new();
+    let ph = Arc::clone(&perm_hits);
+    let _perm_a = root
+      .on_default::<MapEvA, _>(move |_| {
+        ph.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      })
+      .unwrap();
+    let _perm_b = root.on_default::<MapEvB, _>(|_| Ok(())).unwrap();
+    root.emit::<MapEvA>(&0).unwrap();
+    root.emit::<MapEvB>(&0).unwrap();
+    perm_hits.store(0, Ordering::SeqCst);
+
+    const EMITTERS: usize = 2;
+    const EMITS_PER_THREAD: usize = 4_000;
+    let barrier = Arc::new(Barrier::new(EMITTERS + 1));
+    let done = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::new();
+    for _ in 0..EMITTERS {
+      let (ctx, b) = (root.clone(), Arc::clone(&barrier));
+      handles.push(std::thread::spawn(move || {
+        b.wait();
+        for i in 0..EMITS_PER_THREAD as u64 {
+          ctx.emit::<MapEvA>(&i).unwrap();
+        }
+      }));
+    }
+    let churn_handle = {
+      let (ctx, b, d) = (root.clone(), Arc::clone(&barrier), Arc::clone(&done));
+      std::thread::spawn(move || {
+        b.wait();
+        while !d.load(Ordering::Relaxed) {
+          let tmp_a = ctx.on_default::<MapEvA, _>(|_| Ok(())).unwrap();
+          let tmp_b = ctx.on_default::<MapEvB, _>(|_| Ok(())).unwrap();
+          tmp_a.dispose_sync().unwrap();
+          tmp_b.dispose_sync().unwrap();
+        }
+      })
+    };
+    for h in handles {
+      h.join().unwrap();
+    }
+    done.store(true, Ordering::Relaxed);
+    churn_handle.join().unwrap();
+    assert_eq!(perm_hits.load(Ordering::Relaxed), EMITTERS * EMITS_PER_THREAD);
+  }
+}
+
+#[test]
+fn wave43a_aba_drain_reregister_never_reuses_stale_tls_snapshot() {
+  cordis_core::event_key!(AbaEv => "wave43a.aba.topic", u64);
+
+  let root = Context::new();
+  for round in 0..100u64 {
+    let old_hits = cnt_new();
+    let new_hits = cnt_new();
+    let oh = Arc::clone(&old_hits);
+    let d1 = root
+      .on_default::<AbaEv, _>(move |_| {
+        oh.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      })
+      .unwrap();
+    // Warm EVENT_TLS on this thread.
+    root.emit::<AbaEv>(&round).unwrap();
+    assert_eq!(old_hits.load(Ordering::SeqCst), 1);
+
+    // Drain shard completely to empty.
+    d1.dispose_sync().unwrap();
+    root.emit::<AbaEv>(&round).unwrap();
+    assert_eq!(old_hits.load(Ordering::SeqCst), 1);
+
+    // Re-register a brand-new listener on the exact same topic; version must NOT reset to ABA-collide.
+    let nh = Arc::clone(&new_hits);
+    let d2 = root
+      .on_default::<AbaEv, _>(move |_| {
+        nh.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      })
+      .unwrap();
+    root.emit::<AbaEv>(&round).unwrap();
+    assert_eq!(old_hits.load(Ordering::SeqCst), 1, "stale disposed listener must never be invoked in round {round}");
+    assert_eq!(new_hits.load(Ordering::SeqCst), 1, "new listener must be invoked in round {round}");
+    d2.dispose_sync().unwrap();
+  }
+}
+
+#[test]
+fn wave43a_tls_slot_topic_len_prevents_static_prefix_slice_aliasing() {
+  const FULL_TOPIC: &str = "wave43a.prefix.sub69";
+  const PREFIX_TOPIC: &str = FULL_TOPIC.split_at(14).0;
+  assert_eq!(PREFIX_TOPIC, "wave43a.prefix");
+  assert!(std::ptr::eq(FULL_TOPIC.as_ptr(), PREFIX_TOPIC.as_ptr()));
+  assert_ne!(FULL_TOPIC.len(), PREFIX_TOPIC.len());
+
+  struct FullEv;
+  impl EventKey for FullEv {
+    const NAME: &'static str = FULL_TOPIC;
+    type Mode = SyncMode;
+    type Payload = u32;
+    type Output = ();
+  }
+  struct PrefixEv;
+  impl EventKey for PrefixEv {
+    const NAME: &'static str = PREFIX_TOPIC;
+    type Mode = SyncMode;
+    type Payload = String;
+    type Output = ();
+  }
+
+  let root = Context::new();
+  let (full_hits, prefix_hits) = (cnt_new(), cnt_new());
+  let fh = Arc::clone(&full_hits);
+  let _d_full = root
+    .on_default::<FullEv, _>(move |v| {
+      fh.fetch_add(*v as usize, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+
+  // Warm EVENT_TLS with FULL_TOPIC (ptr == PREFIX_TOPIC.as_ptr(), len == 20).
+  root.emit::<FullEv>(&7).unwrap();
+  assert_eq!(full_hits.load(Ordering::SeqCst), 7);
+
+  // Emit PREFIX_TOPIC (same ptr, same EventShard 49, different len == 14, different payload type String).
+  // Must NOT hit FullEv's TLS slot or trigger a payload type mismatch error!
+  root.emit::<PrefixEv>(&"hello".to_owned()).unwrap();
+  assert_eq!(full_hits.load(Ordering::SeqCst), 7);
+
+  // Register a listener on PREFIX_TOPIC and verify both dispatch independently without aliasing.
+  let ph = Arc::clone(&prefix_hits);
+  let _d_prefix = root
+    .on_default::<PrefixEv, _>(move |s| {
+      ph.fetch_add(s.len(), Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  root.emit::<FullEv>(&3).unwrap();
+  root.emit::<PrefixEv>(&"world!".to_owned()).unwrap();
+  assert_eq!(full_hits.load(Ordering::SeqCst), 10);
+  assert_eq!(prefix_hits.load(Ordering::SeqCst), 6);
+}
+
+#[tokio::test(start_paused = true)]
+async fn wave43a_unpolled_child_block_async_stream_does_not_stall_root_dispatch() {
+  use cordis_core::{Component, EffectOutput, EventStreamOptions, OverflowPolicy};
+  use futures_util::StreamExt;
+
+  cordis_core::event_key!(StreamEv => "wave43a.stream.dos", AsyncMode, u32);
+
+  let root = RootHandle::new();
+  let child_ctx_slot = Arc::new(Mutex::new(None::<Context>));
+  let slot_cl = Arc::clone(&child_ctx_slot);
+  let child_fiber = root
+    .use_component(Component::new(move |ctx| {
+      *slot_cl.lock().unwrap() = Some(ctx.clone());
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
+  child_fiber.await_active().await.unwrap();
+  let child = child_ctx_slot.lock().unwrap().clone().unwrap();
+  let sibling_hits = cnt_new();
+  let sh = Arc::clone(&sibling_hits);
+  let _d_sib = root
+    .on_async_default::<StreamEv, _, _>(move |v| {
+      let sh = Arc::clone(&sh);
+      async move {
+        sh.fetch_add(*v as usize, Ordering::SeqCst);
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  // 1. Unpolled child stream_async with BlockAsync + capacity 1 must not stall root dispatch.
+  let unpolled = child.stream_async::<StreamEv>(EventStreamOptions::default().with_capacity(1).with_overflow(OverflowPolicy::BlockAsync)).unwrap();
+  // 1st emit fills capacity 1.
+  root.emit_async::<StreamEv>(Arc::new(10)).await.unwrap();
+  // 2nd emit encounters full unpolled child buffer; under paused time, bounded wait times out & drops instead of deadlocking.
+  root.emit_async::<StreamEv>(Arc::new(20)).await.unwrap();
+  assert_eq!(sibling_hits.load(Ordering::SeqCst), 30);
+  assert_eq!(unpolled.dropped_count(), 1);
+  drop(unpolled);
+
+  // 2. Unpolled child stream_pattern with BlockAsync + capacity 1 must also not stall root dispatch.
+  let unpolled_wild = child.stream_pattern("wave43a.stream.*", EventStreamOptions::default().with_capacity(1).with_overflow(OverflowPolicy::BlockAsync)).unwrap();
+  root.emit_async::<StreamEv>(Arc::new(1)).await.unwrap();
+  root.emit_async::<StreamEv>(Arc::new(2)).await.unwrap();
+  assert_eq!(sibling_hits.load(Ordering::SeqCst), 33);
+  assert_eq!(unpolled_wild.dropped_count(), 1);
+  drop(unpolled_wild);
+
+  // 3. Actively polled child BlockAsync stream delivers every item with zero drops.
+  let mut polled = child.stream_async::<StreamEv>(EventStreamOptions::default().with_capacity(1).with_overflow(OverflowPolicy::BlockAsync)).unwrap();
+  let emit_task = tokio::spawn({
+    let root = root.clone();
+    async move {
+      for i in 1..=5u32 {
+        root.emit_async::<StreamEv>(Arc::new(i)).await.unwrap();
+      }
+    }
+  });
+  let mut got = Vec::new();
+  for _ in 0..5 {
+    got.push(*polled.next().await.unwrap());
+  }
+  emit_task.await.unwrap();
+  assert_eq!(got, vec![1, 2, 3, 4, 5]);
+  assert_eq!(polled.dropped_count(), 0);
+}
+
+#[test]
+fn wave43a_wildcard_flush_and_leading_wildcard_scaling() {
+  cordis_core::event_key!(HitPref => "w43p-750/item", u32);
+  cordis_core::event_key!(HitLead => "svc/w43l-420/done", u32);
+  cordis_core::event_key!(MissEv => "unmatched/other/topic", u32);
+
+  let root = Context::new();
+  let (pref_hits, lead_hits) = (cnt_new(), cnt_new());
+  let mut disps = Vec::with_capacity(1_500);
+  for i in 0..1_000 {
+    let ph = Arc::clone(&pref_hits);
+    disps.push(
+      root
+        .on_pattern_default(format!("w43p-{i}/*"), move |_| {
+          ph.fetch_add(1, Ordering::Relaxed);
+          Ok(())
+        })
+        .unwrap(),
+    );
+  }
+  for i in 0..500 {
+    let lh = Arc::clone(&lead_hits);
+    disps.push(
+      root
+        .on_pattern_default(format!("*/w43l-{i}/done"), move |_| {
+          lh.fetch_add(1, Ordering::Relaxed);
+          Ok(())
+        })
+        .unwrap(),
+    );
+  }
+
+  root.emit::<HitPref>(&1).unwrap();
+  root.emit::<HitLead>(&1).unwrap();
+  root.emit::<MissEv>(&1).unwrap();
+  assert_eq!(pref_hits.load(Ordering::Relaxed), 1);
+  assert_eq!(lead_hits.load(Ordering::Relaxed), 1);
+
+  for d in disps {
+    d.dispose_sync().unwrap();
+  }
+  assert!(!root.has_any_hooks());
+}
+
+#[tokio::test]
+async fn wave43a_collect_all_sync_serial_and_parallel_dispatch() {
+  use tokio::sync::Notify;
+
+  cordis_core::event_key!(SyncValEv => "wave43a.collect.sync", SyncMode, i32, i32);
+  cordis_core::event_key!(SyncUnitEv => "wave43a.collect.unit", i32);
+  cordis_core::event_key!(AsyncValEv => "wave43a.collect.async", AsyncMode, i32, String);
+
+  let root = Context::new();
+  let emitter = root.emitter();
+
+  // 1. Empty listeners return Ok(vec![]).
+  assert_eq!(root.emit_collect::<SyncValEv>(&5).unwrap(), Vec::<i32>::new());
+  assert_eq!(emitter.emit_collect::<SyncValEv>(&5).unwrap(), Vec::<i32>::new());
+  assert_eq!(root.serial_collect::<AsyncValEv>(Arc::new(5)).await.unwrap(), Vec::<String>::new());
+  assert_eq!(emitter.parallel_collect::<AsyncValEv>(Arc::new(5), 4).await.unwrap(), Vec::<String>::new());
+
+  // 2. Sync emit_collect preserves lower-number-first priority order and handles once.
+  let _d1 = root.on::<SyncValEv, _>(|v| Ok(*v + 10), opt_p(20)).unwrap();
+  let _d2 = root.on::<SyncValEv, _>(|v| Ok(*v + 1), opt_p(5)).unwrap();
+  let _d3 = root.once::<SyncValEv, _>(|v| Ok(*v + 5), opt_p(10)).unwrap();
+  assert_eq!(root.emit_collect::<SyncValEv>(&100).unwrap(), vec![101, 105, 110]);
+  assert_eq!(emitter.emit_collect::<SyncValEv>(&100).unwrap(), vec![101, 110]);
+
+  // Unit output E::Output = () also works.
+  let _du1 = root.on_default::<SyncUnitEv, _>(|_| Ok(())).unwrap();
+  let _du2 = root.on_default::<SyncUnitEv, _>(|_| Ok(())).unwrap();
+  assert_eq!(root.emit_collect::<SyncUnitEv>(&1).unwrap().len(), 2);
+
+  // 3. Async serial_collect and parallel_collect preserve priority order even when parallel finishes out-of-order.
+  let gate_first = Arc::new(Notify::new());
+  let second_entered = Arc::new(Notify::new());
+  let (gf1, gf2, se) = (Arc::clone(&gate_first), Arc::clone(&gate_first), Arc::clone(&second_entered));
+  let _da1 = root
+    .on_async::<AsyncValEv, _, _>(
+      move |v| {
+        let gf = Arc::clone(&gf1);
+        async move {
+          gf.notified().await;
+          Ok(format!("p1:{}", *v))
+        }
+      },
+      opt_p(1),
+    )
+    .unwrap();
+  let _da2 = root
+    .on_async::<AsyncValEv, _, _>(
+      move |v| {
+        let (gf, se) = (Arc::clone(&gf2), Arc::clone(&se));
+        async move {
+          se.notify_one();
+          gf.notify_one();
+          Ok(format!("p2:{}", *v))
+        }
+      },
+      opt_p(2),
+    )
+    .unwrap();
+  // In parallel_collect(concurrency = 2), p2 runs concurrently, unblocks p1, finishes BEFORE p1,
+  // yet returned Vec preserves priority order [p1, p2]!
+  let par_out = emitter.parallel_collect::<AsyncValEv>(Arc::new(42), 2).await.unwrap();
+  assert_eq!(par_out, vec!["p1:42".to_owned(), "p2:42".to_owned()]);
+
+  // Serial collect executes sequentially in priority order.
+  let serial_ctx = Context::new();
+  let order = log_new::<&'static str>();
+  let (o1, o2) = (Arc::clone(&order), Arc::clone(&order));
+  let _s1 = serial_ctx
+    .on_async::<AsyncValEv, _, _>(
+      move |v| {
+        let o1 = Arc::clone(&o1);
+        async move {
+          o1.lock().unwrap().push("first");
+          Ok(format!("s1:{}", *v))
+        }
+      },
+      opt_p(-10),
+    )
+    .unwrap();
+  let _s2 = serial_ctx
+    .on_async::<AsyncValEv, _, _>(
+      move |v| {
+        let o2 = Arc::clone(&o2);
+        async move {
+          o2.lock().unwrap().push("second");
+          Ok(format!("s2:{}", *v))
+        }
+      },
+      opt_p(10),
+    )
+    .unwrap();
+  let ser_out = serial_ctx.emitter().serial_collect::<AsyncValEv>(Arc::new(7)).await.unwrap();
+  assert_eq!(ser_out, vec!["s1:7".to_owned(), "s2:7".to_owned()]);
+  assert_eq!(*order.lock().unwrap(), vec!["first", "second"]);
+
+  // 4. Error aggregation returns Err(AggregateError).
+  let err_ctx = Context::new();
+  let _e1 = err_ctx.on_default::<SyncValEv, _>(|v| Ok(*v)).unwrap();
+  let _e2 = err_ctx.on_default::<SyncValEv, _>(|_| Err(CoreError::custom("collect-boom"))).unwrap();
+  let agg = err_ctx.emit_collect::<SyncValEv>(&1).unwrap_err();
+  assert_eq!(agg.errors.len(), 1);
+  assert!(agg.errors[0].contains("collect-boom"));
 }
