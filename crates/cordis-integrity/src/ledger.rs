@@ -341,6 +341,47 @@ impl IntegrityLedger {
   pub fn append(&mut self, kind: impl Into<String>, payload_hash: Blake3Hash) -> Result<&LedgerEntry, IntegrityError> {
     self.try_append(kind, payload_hash)
   }
+  /// Appends a batch of `(kind, payload_hash)` entries atomically, coalescing tile-store WAL
+  /// frames and durability syncs into a single commit cycle.
+  pub fn append_batch<K: Into<String>, I: IntoIterator<Item = (K, Blake3Hash)>>(&mut self, entries: I) -> Result<usize, IntegrityError> {
+    let iter = entries.into_iter();
+    let mut prepared = Vec::with_capacity(iter.size_hint().0);
+    let mut prev_hash = self.head();
+    let base_seq = self.evicted_count.checked_add(self.entries.len() as u64).ok_or(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: u64::MAX, actual: self.total_count() })?;
+    for (raw_kind, payload_hash) in iter {
+      let kind = raw_kind.into();
+      self.check_kind(&kind)?;
+      let seq = base_seq.checked_add(prepared.len() as u64).filter(|&n| n < u64::MAX).ok_or(IntegrityError::SequenceMismatch {
+        index: self.entries.len().saturating_add(prepared.len()),
+        expected: u64::MAX,
+        actual: self.total_count().saturating_add(prepared.len() as u64),
+      })?;
+      let entry_hash = LedgerEntry::compute_entry_hash(seq, &prev_hash, &payload_hash, &kind);
+      let leaf_hash = merkle_leaf_hash(&entry_hash);
+      let entry_prev = prev_hash;
+      prev_hash = entry_hash;
+      prepared.push((LedgerEntry { seq, prev_hash: entry_prev, payload_hash, kind, entry_hash }, leaf_hash));
+    }
+    let count = prepared.len();
+    if count == 0 {
+      return Ok(0);
+    }
+    let evict_count = self.entries.len().saturating_add(count).saturating_sub(self.limits.max_entries) as u64;
+    self.evicted_count.checked_add(evict_count).ok_or(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: u64::MAX, actual: self.total_count() })?;
+    self.tiles.append_leaves(&prepared)?;
+    for (entry, leaf_hash) in prepared {
+      if self.entries.len() >= self.limits.max_entries
+        && let Some(evicted) = self.entries.pop_front()
+      {
+        (self.evicted_frontier.len() == self.evicted_count).then(|| self.evicted_frontier.push(&evicted.entry_hash));
+        self.evicted_count += 1;
+        self.anchor_prev_hash = evicted.entry_hash;
+      }
+      self.entries.push_back(entry);
+      self.frontier.push_leaf_hash(leaf_hash);
+    }
+    Ok(count)
+  }
   fn try_push_entry(&mut self, kind: String, payload_hash: Blake3Hash) -> Result<&LedgerEntry, IntegrityError> {
     let seq_err = || IntegrityError::SequenceMismatch { index: self.entries.len(), expected: u64::MAX, actual: self.total_count() };
     let seq = self.evicted_count.checked_add(self.entries.len() as u64).filter(|&n| n < u64::MAX).ok_or_else(seq_err)?;

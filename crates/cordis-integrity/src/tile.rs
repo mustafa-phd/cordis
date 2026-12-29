@@ -18,6 +18,40 @@ pub const FULL_TILE_BYTES: usize = TILE_WIDTH * TILE_HASH_LEN;
 pub const MAX_TILE_LEVEL: u8 = 7;
 pub const MAX_DATA_TILE_BYTES: usize = 512 * 1024;
 const TILE_LEVEL_COUNT: usize = (MAX_TILE_LEVEL as usize) + 1;
+const HASH_PREFIX_KEY: [u8; BLAKE3_HASH_LEN] = *b"cordis:tile:hash-prefix:v1\0\0\0\0\0\0";
+const DATA_PREFIX_KEY: [u8; BLAKE3_HASH_LEN] = *b"cordis:tile:data-prefix:v1\0\0\0\0\0\0";
+
+#[inline]
+fn advance_prefix_digest_with(key: &[u8; BLAKE3_HASH_LEN], prev: Blake3Hash, item: &Blake3Hash) -> Blake3Hash {
+  let mut buf = [0u8; BLAKE3_HASH_LEN * 2];
+  buf[..BLAKE3_HASH_LEN].copy_from_slice(prev.as_bytes());
+  buf[BLAKE3_HASH_LEN..].copy_from_slice(item.as_bytes());
+  Blake3Hash::from_bytes(*blake3::keyed_hash(key, &buf).as_bytes())
+}
+
+#[inline]
+fn advance_hash_prefix_digest(prev: Blake3Hash, hash: &Blake3Hash) -> Blake3Hash {
+  advance_prefix_digest_with(&HASH_PREFIX_KEY, prev, hash)
+}
+
+#[inline]
+fn advance_data_prefix_digest(prev: Blake3Hash, entry: &LedgerEntry) -> Blake3Hash {
+  advance_prefix_digest_with(&DATA_PREFIX_KEY, prev, &entry.entry_hash)
+}
+
+fn fold_hash_prefix_digest(mut acc: Blake3Hash, hashes: &[Blake3Hash]) -> Blake3Hash {
+  for h in hashes {
+    acc = advance_hash_prefix_digest(acc, h);
+  }
+  acc
+}
+
+fn fold_data_prefix_digest(mut acc: Blake3Hash, entries: &[LedgerEntry]) -> Blake3Hash {
+  for e in entries {
+    acc = advance_data_prefix_digest(acc, e);
+  }
+  acc
+}
 fn validate_tile_width(width: usize) -> Result<(), IntegrityError> {
   (width > 0 && width <= TILE_WIDTH).then_some(()).ok_or(IntegrityError::InvalidLength { kind: "merkle tile width", expected: TILE_WIDTH, actual: width })
 }
@@ -137,6 +171,16 @@ pub struct TileAppend<'a> {
   pub prior_width: usize,
   pub hash: Blake3Hash,
   pub hashes: &'a [Blake3Hash],
+  pub prefix_digest: Option<Blake3Hash>,
+}
+impl<'a> TileAppend<'a> {
+  pub const fn new(level: u8, index: u64, prior_width: usize, hash: Blake3Hash, hashes: &'a [Blake3Hash]) -> Self {
+    Self { level, index, prior_width, hash, hashes, prefix_digest: None }
+  }
+  pub const fn with_prefix_digest(mut self, prefix_digest: Blake3Hash) -> Self {
+    self.prefix_digest = Some(prefix_digest);
+    self
+  }
 }
 #[derive(Debug, Clone, Copy)]
 pub struct DataTileAppend<'a> {
@@ -145,11 +189,16 @@ pub struct DataTileAppend<'a> {
   pub entry: &'a LedgerEntry,
   pub entries: &'a [LedgerEntry],
   pub encoded_entry: Option<&'a [u8]>,
+  pub prefix_digest: Option<Blake3Hash>,
   encoded_tile: Option<&'a [u8]>,
 }
 impl<'a> DataTileAppend<'a> {
   pub const fn new(index: u64, prior_width: usize, entry: &'a LedgerEntry, entries: &'a [LedgerEntry], encoded_entry: Option<&'a [u8]>) -> Self {
-    Self { index, prior_width, entry, entries, encoded_entry, encoded_tile: None }
+    Self { index, prior_width, entry, entries, encoded_entry, prefix_digest: None, encoded_tile: None }
+  }
+  pub const fn with_prefix_digest(mut self, prefix_digest: Blake3Hash) -> Self {
+    self.prefix_digest = Some(prefix_digest);
+    self
   }
   const fn with_encoded_tile(mut self, encoded_tile: &'a [u8]) -> Self {
     self.encoded_tile = Some(encoded_tile);
@@ -171,6 +220,12 @@ pub trait MerkleTileStore: Send + Sync {
   }
   fn write_tiles_with_data(&self, batch: &[TileWrite<'_>], data_tile: Option<(u64, &[LedgerEntry])>) -> Result<(), IntegrityError> {
     if let Some((index, entries)) = data_tile {
+      self.write_data_tile(index, entries)?;
+    }
+    self.write_tiles(batch)
+  }
+  fn write_tiles_with_data_batch(&self, batch: &[TileWrite<'_>], data_tiles: &[(u64, &[LedgerEntry])]) -> Result<(), IntegrityError> {
+    for &(index, entries) in data_tiles {
       self.write_data_tile(index, entries)?;
     }
     self.write_tiles(batch)
@@ -232,12 +287,34 @@ fn coalesce_tile_batch<'a>(batch: &[TileWrite<'a>]) -> Result<Vec<TileWrite<'a>>
   }
   Ok(out)
 }
+type CoalescedDataTile<'a> = (u64, &'a [LedgerEntry], usize);
+fn coalesce_data_batch<'a>(data_tiles: &[(u64, &'a [LedgerEntry])]) -> Result<Vec<CoalescedDataTile<'a>>, IntegrityError> {
+  let (mut out, mut seen) = (Vec::<CoalescedDataTile<'a>>::with_capacity(data_tiles.len()), InlineMap::<u64, usize, 16>::new());
+  for &(index, entries) in data_tiles {
+    let encoded_len = check_data_tile_limits(entries)?;
+    let body_bytes = encoded_len - postcard_varint_len(entries.len());
+    if let Some(&pos) = seen.get(&index) {
+      check_data_prefix_compatible(index, out[pos].1, entries)?;
+      if entries.len() > out[pos].1.len() {
+        out[pos] = (index, entries, body_bytes);
+      }
+    } else {
+      seen.insert(index, out.len());
+      out.push((index, entries, body_bytes));
+    }
+  }
+  Ok(out)
+}
 #[derive(Debug, Clone)]
 struct MemoryTile {
   hashes: Vec<Blake3Hash>,
   internal: Vec<Blake3Hash>,
+  prefix_digest: Blake3Hash,
 }
 impl MemoryTile {
+  fn with_capacity(cap: usize) -> Self {
+    Self { hashes: Vec::with_capacity(cap), internal: Vec::new(), prefix_digest: Blake3Hash::ZERO }
+  }
   fn populate_internal_tree(&mut self) -> Blake3Hash {
     let mut tree = vec![Blake3Hash::ZERO; TILE_WIDTH];
     tree[TILE_WIDTH / 2..].iter_mut().zip(self.hashes.as_chunks::<2>().0).for_each(|(dst, pair)| *dst = merkle_node_hash(&pair[0], &pair[1]));
@@ -251,6 +328,7 @@ impl MemoryTile {
 struct MemoryDataTile {
   entries: Vec<LedgerEntry>,
   body_bytes: usize,
+  prefix_digest: Blake3Hash,
 }
 #[derive(Debug, Clone, Default)]
 struct MemoryLevels {
@@ -260,14 +338,14 @@ struct MemoryLevels {
 }
 impl MemoryLevels {
   fn push_leaf_entry(&mut self, entry: LedgerEntry, cur: Blake3Hash) {
-    let tile = self.data_tiles.entry(entry.seq >> 8).or_insert_with(|| MemoryDataTile { entries: Vec::with_capacity(TILE_WIDTH), body_bytes: 0 });
+    let tile = self.data_tiles.entry(entry.seq >> 8).or_insert_with(|| MemoryDataTile { entries: Vec::with_capacity(TILE_WIDTH), body_bytes: 0, prefix_digest: Blake3Hash::ZERO });
     tile.entries.push(entry);
     self.push_leaf_hash(cur);
   }
   fn push_leaf_hash(&mut self, mut cur: Blake3Hash) {
     for level in 0..TILE_LEVEL_COUNT {
       let pos = self.seq_counts[level];
-      let tile = self.levels[level].entry(pos >> 8).or_insert_with(|| MemoryTile { hashes: Vec::with_capacity(TILE_WIDTH), internal: Vec::new() });
+      let tile = self.levels[level].entry(pos >> 8).or_insert_with(|| MemoryTile::with_capacity(TILE_WIDTH));
       tile.hashes.push(cur);
       self.seq_counts[level] = pos + 1;
       let true = tile.hashes.len() == TILE_WIDTH else { break };
@@ -292,26 +370,28 @@ impl MemoryLevels {
     self.levels.get(usize::from(level)).and_then(|m| m.get(&index)).is_some_and(|t| !t.internal.is_empty())
   }
   fn write_tiles_with_data(&mut self, batch: &[TileWrite<'_>], data_tile: Option<(u64, &[LedgerEntry])>) -> Result<(), IntegrityError> {
-    let data_body_bytes = if let Some((index, entries)) = data_tile {
-      let encoded_len = check_data_tile_limits(entries)?;
-      self.data_tiles.get(&index).map_or(Ok(()), |ex| check_data_prefix_compatible(index, &ex.entries, entries))?;
-      Some(encoded_len - postcard_varint_len(entries.len()))
-    } else {
-      None
-    };
+    self.write_tiles_with_data_batch(batch, data_tile.as_slice())
+  }
+  fn write_tiles_with_data_batch(&mut self, batch: &[TileWrite<'_>], data_tiles: &[(u64, &[LedgerEntry])]) -> Result<(), IntegrityError> {
+    let coalesced_data = coalesce_data_batch(data_tiles)?;
+    coalesced_data.iter().try_for_each(|&(index, entries, _)| self.data_tiles.get(&index).map_or(Ok(()), |ex| check_data_prefix_compatible(index, &ex.entries, entries)))?;
     let coalesced = coalesce_tile_batch(batch)?;
     coalesced.iter().try_for_each(|t| self.levels[usize::from(t.level)].get(&t.index).map_or(Ok(()), |ex| check_tile_prefix_compatible(t.level, t.index, &ex.hashes, t.hashes)))?;
-    if let (Some((index, entries)), Some(body_bytes)) = (data_tile, data_body_bytes) {
+    for (index, entries, body_bytes) in coalesced_data {
       let ex = self.data_tiles.entry(index).or_default();
       if entries.len() > ex.entries.len() {
-        ex.entries.extend_from_slice(&entries[ex.entries.len()..]);
+        let added = &entries[ex.entries.len()..];
+        ex.prefix_digest = fold_data_prefix_digest(ex.prefix_digest, added);
+        ex.entries.extend_from_slice(added);
         ex.body_bytes = body_bytes;
       }
     }
     for t in coalesced {
-      let ex = self.levels[usize::from(t.level)].entry(t.index).or_insert_with(|| MemoryTile { hashes: Vec::new(), internal: Vec::new() });
+      let ex = self.levels[usize::from(t.level)].entry(t.index).or_insert_with(|| MemoryTile::with_capacity(0));
       if t.hashes.len() > ex.hashes.len() {
-        ex.hashes.extend_from_slice(&t.hashes[ex.hashes.len()..]);
+        let added = &t.hashes[ex.hashes.len()..];
+        ex.prefix_digest = fold_hash_prefix_digest(ex.prefix_digest, added);
+        ex.hashes.extend_from_slice(added);
         if ex.hashes.len() == TILE_WIDTH && ex.internal.is_empty() {
           ex.populate_internal_tree();
         }
@@ -330,7 +410,9 @@ impl MemoryLevels {
         fast_path = false;
         break;
       }
-      if let Some(ex) = existing {
+      if let Some(ex) = existing
+        && t.prefix_digest != Some(ex.prefix_digest)
+      {
         check_tile_prefix_compatible(t.level, t.index, &ex.hashes, t.hashes)?;
       }
       seen_levels |= bit;
@@ -348,7 +430,9 @@ impl MemoryLevels {
         };
         let body_bytes = existing.map_or(0, |ex| ex.body_bytes).saturating_add(entry_len);
         check_limit(postcard_varint_len(d.entries.len()).saturating_add(body_bytes), MAX_DATA_TILE_BYTES, "data tile bytes")?;
-        if let Some(ex) = existing {
+        if let Some(ex) = existing
+          && d.prefix_digest != Some(ex.prefix_digest)
+        {
           check_data_prefix_compatible(d.index, &ex.entries, d.entries)?;
         }
         Some((d.index, d.entry, body_bytes))
@@ -361,12 +445,14 @@ impl MemoryLevels {
       return self.write_tiles_with_data(&writes, data_tile.map(|d| (d.index, d.entries)));
     }
     if let Some((index, entry, body_bytes)) = next_data_body {
-      let ex = self.data_tiles.entry(index).or_insert_with(|| MemoryDataTile { entries: Vec::with_capacity(TILE_WIDTH), body_bytes: 0 });
+      let ex = self.data_tiles.entry(index).or_insert_with(|| MemoryDataTile { entries: Vec::with_capacity(TILE_WIDTH), body_bytes: 0, prefix_digest: Blake3Hash::ZERO });
+      ex.prefix_digest = advance_data_prefix_digest(ex.prefix_digest, entry);
       ex.entries.push(entry.clone());
       ex.body_bytes = body_bytes;
     }
     for t in batch {
-      let ex = self.levels[usize::from(t.level)].entry(t.index).or_insert_with(|| MemoryTile { hashes: Vec::with_capacity(TILE_WIDTH), internal: Vec::new() });
+      let ex = self.levels[usize::from(t.level)].entry(t.index).or_insert_with(|| MemoryTile::with_capacity(TILE_WIDTH));
+      ex.prefix_digest = advance_hash_prefix_digest(ex.prefix_digest, &t.hash);
       ex.hashes.push(t.hash);
       if ex.hashes.len() == TILE_WIDTH && ex.internal.is_empty() {
         ex.populate_internal_tree();
@@ -419,6 +505,9 @@ impl MerkleTileStore for MemoryTileStore {
   fn write_tiles_with_data(&self, batch: &[TileWrite<'_>], data_tile: Option<(u64, &[LedgerEntry])>) -> Result<(), IntegrityError> {
     self.inner.write().unwrap_or_else(PoisonError::into_inner).write_tiles_with_data(batch, data_tile)
   }
+  fn write_tiles_with_data_batch(&self, batch: &[TileWrite<'_>], data_tiles: &[(u64, &[LedgerEntry])]) -> Result<(), IntegrityError> {
+    self.inner.write().unwrap_or_else(PoisonError::into_inner).write_tiles_with_data_batch(batch, data_tiles)
+  }
   fn append_tiles_with_data(&self, batch: &[TileAppend<'_>], data_tile: Option<DataTileAppend<'_>>) -> Result<(), IntegrityError> {
     self.inner.write().unwrap_or_else(PoisonError::into_inner).append_tiles_with_data(batch, data_tile)
   }
@@ -459,35 +548,60 @@ fn tile_subtree_hash_with<F: FnMut(u64, u32) -> Result<Option<Blake3Hash>, Integ
   Ok((count > 0).then(|| peaks[..count - 1].iter().rev().fold(peaks[count - 1], |acc, p| merkle_node_hash(p, &acc))))
 }
 #[derive(Clone)]
+struct ActiveHashTile {
+  index: u64,
+  hashes: Vec<Blake3Hash>,
+  prefix_digest: Blake3Hash,
+}
+impl ActiveHashTile {
+  fn new(index: u64) -> Self {
+    Self { index, hashes: Vec::with_capacity(TILE_WIDTH), prefix_digest: Blake3Hash::ZERO }
+  }
+  fn from_existing(index: u64, mut hashes: Vec<Blake3Hash>) -> Self {
+    let prefix_digest = fold_hash_prefix_digest(Blake3Hash::ZERO, &hashes);
+    hashes.reserve(TILE_WIDTH.saturating_sub(hashes.len()));
+    Self { index, hashes, prefix_digest }
+  }
+  fn push(&mut self, hash: Blake3Hash) -> Blake3Hash {
+    let prior_digest = self.prefix_digest;
+    self.hashes.push(hash);
+    self.prefix_digest = advance_hash_prefix_digest(prior_digest, &hash);
+    prior_digest
+  }
+}
+#[derive(Clone)]
 struct ActiveDataTile {
   index: u64,
   entries: Vec<LedgerEntry>,
   payload: Vec<u8>,
   hdr_off: usize,
+  prefix_digest: Blake3Hash,
 }
 impl ActiveDataTile {
   fn new(index: u64) -> Self {
     let mut payload = Vec::with_capacity(256);
     payload.extend_from_slice(&[0, 0]);
-    Self { index, entries: Vec::with_capacity(TILE_WIDTH), payload, hdr_off: 1 }
+    Self { index, entries: Vec::with_capacity(TILE_WIDTH), payload, hdr_off: 1, prefix_digest: Blake3Hash::ZERO }
   }
   fn from_existing(index: u64, entries: Vec<LedgerEntry>) -> Result<Self, IntegrityError> {
     let mut active = Self::new(index);
     for (i, entry) in entries.iter().enumerate() {
       encode_data_tile_entry_into(entry, &mut active.payload, i + 1)?;
+      active.prefix_digest = advance_data_prefix_digest(active.prefix_digest, entry);
     }
     active.hdr_off = write_data_tile_header(&mut active.payload, entries.len());
     active.entries = entries;
     active.entries.reserve(TILE_WIDTH.saturating_sub(active.entries.len()));
     Ok(active)
   }
-  fn push_entry(&mut self, entry: &LedgerEntry) -> Result<usize, IntegrityError> {
-    let prev_end = self.payload.len() - 2;
+  fn push_entry(&mut self, entry: &LedgerEntry) -> Result<(usize, Blake3Hash), IntegrityError> {
+    let (prev_end, prior_digest) = (self.payload.len() - 2, self.prefix_digest);
     let next_width = self.entries.len() + 1;
     encode_data_tile_entry_into(entry, &mut self.payload, next_width)?;
     self.entries.push(entry.clone());
     self.hdr_off = write_data_tile_header(&mut self.payload, next_width);
-    Ok(prev_end)
+    self.prefix_digest = advance_data_prefix_digest(prior_digest, entry);
+    Ok((prev_end, prior_digest))
   }
   fn encoded_tile(&self) -> &[u8] {
     &self.payload[self.hdr_off..]
@@ -503,7 +617,7 @@ enum LedgerTileStoreInner {
   Memory(Box<MemoryLevels>),
   External {
     store: Arc<dyn MerkleTileStore>,
-    active: Vec<Option<(u64, Vec<Blake3Hash>)>>,
+    active: Vec<Option<ActiveHashTile>>,
     active_data: Option<ActiveDataTile>,
   },
 }
@@ -521,7 +635,30 @@ impl LedgerTileStore {
       LedgerTileStoreInner::None => Ok(()),
       LedgerTileStoreInner::Memory(levels) => (levels.push_leaf_entry(entry.clone(), cur), Ok(())).1,
       LedgerTileStoreInner::External { store, active, active_data } => {
-        let (seq, mut prepared, mut prepared_len, mut prepared_data) = (entry.seq, [const { None::<(u8, u64, usize, Blake3Hash, Vec<Blake3Hash>)> }; 8], 0usize, None::<(ActiveDataTile, usize)>);
+        let (seq, off) = (entry.seq, (entry.seq & 0xFF) as usize);
+        let tile_idx = seq >> 8;
+        if off + 1 < TILE_WIDTH
+          && let Some(data) = active_data.as_mut().filter(|d| d.index == tile_idx && d.entries.len() == off)
+          && let Some(Some(hash_tile)) = active.first_mut()
+          && hash_tile.index == tile_idx
+          && hash_tile.hashes.len() == off
+        {
+          let res = (|| -> Result<(), IntegrityError> {
+            let (prev_end, data_prior_digest) = data.push_entry(entry)?;
+            let hash_prior_digest = hash_tile.push(cur);
+            let tile_append = TileAppend::new(0, tile_idx, off, cur, &hash_tile.hashes).with_prefix_digest(hash_prior_digest);
+            let data_append = DataTileAppend::new(tile_idx, off, entry, &data.entries, Some(data.encoded_entry(prev_end))).with_encoded_tile(data.encoded_tile()).with_prefix_digest(data_prior_digest);
+            store.append_tiles_with_data(&[tile_append], Some(data_append))
+          })();
+          if res.is_err() {
+            *active_data = None;
+            if let Some(slot) = active.first_mut() {
+              *slot = None;
+            }
+          }
+          return res;
+        }
+        let (mut prepared, mut prepared_len, mut prepared_data) = ([const { None::<(u8, usize, Blake3Hash, Blake3Hash, ActiveHashTile)> }; 8], 0usize, None::<(ActiveDataTile, usize, Blake3Hash)>);
         let res = (|| -> Result<(), IntegrityError> {
           let (data_idx, data_off) = (seq >> 8, (seq & 0xFF) as usize);
           let maybe_data = match active_data.take_if(|d| d.index == data_idx && d.entries.len() == data_off) {
@@ -530,48 +667,51 @@ impl LedgerTileStore {
             None => store.read_data_tile(data_idx, data_off)?.map(|entries| ActiveDataTile::from_existing(data_idx, entries)).transpose()?,
           };
           if let Some(mut data) = maybe_data {
-            let prev_end = data.push_entry(entry)?;
-            prepared_data = Some((data, prev_end));
+            let (prev_end, prior_digest) = data.push_entry(entry)?;
+            prepared_data = Some((data, prev_end, prior_digest));
           }
           for level in 0..=MAX_TILE_LEVEL {
             let (global_idx, lvl) = (seq >> (8 * u32::from(level)), usize::from(level));
             let (tile_idx, off) = (global_idx >> 8, (global_idx & 0xFF) as usize);
-            let mut hashes = match active.get_mut(lvl).and_then(|s| s.take_if(|(idx, h)| *idx == tile_idx && h.len() == off)) {
-              Some((_, h)) => h,
-              None if off == 0 => Vec::with_capacity(TILE_WIDTH),
-              None => store
-                .read_tile(level, tile_idx, off)?
-                .ok_or_else(|| IntegrityError::Io { path: format_tile_path("", level, tile_idx, off).unwrap_or_default(), message: "missing partial tile in attached tile store".into() })?,
+            let mut tile = match active.get_mut(lvl).and_then(|s| s.take_if(|t| t.index == tile_idx && t.hashes.len() == off)) {
+              Some(t) => t,
+              None if off == 0 => ActiveHashTile::new(tile_idx),
+              None => ActiveHashTile::from_existing(
+                tile_idx,
+                store
+                  .read_tile(level, tile_idx, off)?
+                  .ok_or_else(|| IntegrityError::Io { path: format_tile_path("", level, tile_idx, off).unwrap_or_default(), message: "missing partial tile in attached tile store".into() })?,
+              ),
             };
-            hashes.reserve(TILE_WIDTH.saturating_sub(hashes.len()));
             let appended_hash = cur;
-            hashes.push(appended_hash);
-            let done = hashes.len() == TILE_WIDTH;
-            done.then(|| cur = merkle_complete_root(&hashes));
-            prepared[prepared_len] = Some((level, tile_idx, off, appended_hash, hashes));
+            let prior_digest = tile.push(appended_hash);
+            let done = tile.hashes.len() == TILE_WIDTH;
+            done.then(|| cur = merkle_complete_root(&tile.hashes));
+            prepared[prepared_len] = Some((level, off, appended_hash, prior_digest, tile));
             prepared_len += 1;
             let true = done else { break };
           }
-          let mut appends = [TileAppend { level: 0, index: 0, prior_width: 0, hash: Blake3Hash::ZERO, hashes: &[] }; 8];
+          let mut appends = [TileAppend::new(0, 0, 0, Blake3Hash::ZERO, &[]); 8];
           for (dst, slot) in appends[..prepared_len].iter_mut().zip(prepared[..prepared_len].iter().rev()) {
-            if let Some((l, idx, prior_width, hash, h)) = slot.as_ref() {
-              *dst = TileAppend { level: *l, index: *idx, prior_width: *prior_width, hash: *hash, hashes: h };
+            if let Some((l, prior_width, hash, prior_digest, t)) = slot.as_ref() {
+              *dst = TileAppend::new(*l, t.index, *prior_width, *hash, &t.hashes).with_prefix_digest(*prior_digest);
             }
           }
-          let data_append =
-            prepared_data.as_ref().map(|(d, prev_end)| DataTileAppend::new(d.index, d.entries.len() - 1, entry, &d.entries, Some(d.encoded_entry(*prev_end))).with_encoded_tile(d.encoded_tile()));
+          let data_append = prepared_data.as_ref().map(|(d, prev_end, prior_digest)| {
+            DataTileAppend::new(d.index, d.entries.len() - 1, entry, &d.entries, Some(d.encoded_entry(*prev_end))).with_encoded_tile(d.encoded_tile()).with_prefix_digest(*prior_digest)
+          });
           store.append_tiles_with_data(&appends[..prepared_len], data_append)
         })();
         if res.is_ok() {
-          *active_data = prepared_data.map(|(d, _)| d).filter(|d| d.entries.len() != TILE_WIDTH);
+          *active_data = prepared_data.map(|(d, _, _)| d).filter(|d| d.entries.len() != TILE_WIDTH);
         } else {
           *active_data = None;
         }
-        for (lvl_u8, idx, _, _, h) in prepared.into_iter().take(prepared_len).flatten() {
+        for (lvl_u8, _, _, _, t) in prepared.into_iter().take(prepared_len).flatten() {
           let lvl = usize::from(lvl_u8);
           if res.is_ok() {
             (active.len() <= lvl).then(|| active.resize_with(lvl + 1, || None));
-            active[lvl] = (h.len() != TILE_WIDTH).then_some((idx, h));
+            active[lvl] = (t.hashes.len() != TILE_WIDTH).then_some(t);
           } else if let Some(s) = active.get_mut(lvl) {
             *s = None;
           }
@@ -579,6 +719,107 @@ impl LedgerTileStore {
         res
       }
     }
+  }
+  pub(crate) fn append_leaves(&mut self, batch: &[(LedgerEntry, Blake3Hash)]) -> Result<(), IntegrityError> {
+    let [(entry, leaf_hash)] = batch else {
+      if batch.is_empty() {
+        return Ok(());
+      }
+      return match &mut self.0 {
+        LedgerTileStoreInner::None => Ok(()),
+        LedgerTileStoreInner::Memory(levels) => {
+          batch.iter().for_each(|(e, h)| levels.push_leaf_entry(e.clone(), *h));
+          Ok(())
+        }
+        LedgerTileStoreInner::External { store, active, active_data } => {
+          let (mut cur_data, mut full_data): (Option<ActiveDataTile>, Vec<ActiveDataTile>) = (None, Vec::new());
+          let (mut cur_hashes, mut full_hashes, mut touched_levels): ([Option<ActiveHashTile>; TILE_LEVEL_COUNT], Vec<(u8, ActiveHashTile)>, u8) = ([const { None }; TILE_LEVEL_COUNT], Vec::new(), 0);
+          let res = (|| -> Result<(), IntegrityError> {
+            for (entry, leaf_hash) in batch {
+              let (seq, mut cur) = (entry.seq, *leaf_hash);
+              let (data_idx, data_off) = (seq >> 8, (seq & 0xFF) as usize);
+              let maybe_data = match cur_data.take_if(|d| d.index == data_idx && d.entries.len() == data_off).or_else(|| active_data.take_if(|d| d.index == data_idx && d.entries.len() == data_off)) {
+                Some(d) => Some(d),
+                None if data_off == 0 => Some(ActiveDataTile::new(data_idx)),
+                None => store.read_data_tile(data_idx, data_off)?.map(|entries| ActiveDataTile::from_existing(data_idx, entries)).transpose()?,
+              };
+              if let Some(mut data) = maybe_data {
+                data.push_entry(entry)?;
+                if data.entries.len() == TILE_WIDTH {
+                  full_data.push(data);
+                } else {
+                  cur_data = Some(data);
+                }
+              }
+              for level in 0..=MAX_TILE_LEVEL {
+                let (global_idx, lvl) = (seq >> (8 * u32::from(level)), usize::from(level));
+                let (tile_idx, off) = (global_idx >> 8, (global_idx & 0xFF) as usize);
+                let mut tile = match cur_hashes[lvl]
+                  .take_if(|t| t.index == tile_idx && t.hashes.len() == off)
+                  .or_else(|| active.get_mut(lvl).and_then(|s| s.take_if(|t| t.index == tile_idx && t.hashes.len() == off)))
+                {
+                  Some(t) => t,
+                  None if off == 0 => ActiveHashTile::new(tile_idx),
+                  None => ActiveHashTile::from_existing(
+                    tile_idx,
+                    store
+                      .read_tile(level, tile_idx, off)?
+                      .ok_or_else(|| IntegrityError::Io { path: format_tile_path("", level, tile_idx, off).unwrap_or_default(), message: "missing partial tile in attached tile store".into() })?,
+                  ),
+                };
+                touched_levels |= 1u8 << level;
+                tile.push(cur);
+                let done = tile.hashes.len() == TILE_WIDTH;
+                if done {
+                  cur = merkle_complete_root(&tile.hashes);
+                  full_hashes.push((level, tile));
+                } else {
+                  cur_hashes[lvl] = Some(tile);
+                  break;
+                }
+              }
+            }
+            let mut data_writes: Vec<(u64, &[LedgerEntry])> = Vec::with_capacity(full_data.len() + usize::from(cur_data.is_some()));
+            full_data.iter().for_each(|d| data_writes.push((d.index, &d.entries)));
+            if let Some(d) = cur_data.as_ref() {
+              data_writes.push((d.index, &d.entries));
+            }
+            let mut hash_writes: Vec<TileWrite<'_>> = Vec::with_capacity(full_hashes.len() + usize::from(touched_levels.count_ones() as u8));
+            for level in (0..=MAX_TILE_LEVEL).rev() {
+              if let Some(t) = cur_hashes[usize::from(level)].as_ref() {
+                hash_writes.push(TileWrite { level, index: t.index, hashes: &t.hashes });
+              }
+              for (l, t) in &full_hashes {
+                if *l == level {
+                  hash_writes.push(TileWrite { level, index: t.index, hashes: &t.hashes });
+                }
+              }
+            }
+            store.write_tiles_with_data_batch(&hash_writes, &data_writes)
+          })();
+          if res.is_ok() {
+            *active_data = cur_data;
+            for (lvl, slot) in cur_hashes.into_iter().enumerate() {
+              if (touched_levels & (1u8 << lvl)) != 0 {
+                (active.len() <= lvl).then(|| active.resize_with(lvl + 1, || None));
+                active[lvl] = slot;
+              }
+            }
+          } else {
+            *active_data = None;
+            for lvl in 0..TILE_LEVEL_COUNT {
+              if (touched_levels & (1u8 << lvl)) != 0
+                && let Some(s) = active.get_mut(lvl)
+              {
+                *s = None;
+              }
+            }
+          }
+          res
+        }
+      };
+    };
+    self.append_leaf(entry, *leaf_hash)
   }
   pub(crate) fn read_verified_entry(&self, tree_size: u64, seq: u64) -> Result<Option<LedgerEntry>, IntegrityError> {
     let Some((_, tile_idx, off, _, width)) = tile_coords(tree_size, seq, 0) else { return Ok(None) };
@@ -597,7 +838,7 @@ impl LedgerTileStore {
         } else {
           return Ok(None);
         };
-        let leaf = if let Some(h) = active.first().and_then(Option::as_ref).filter(|(idx, h)| *idx == tile_idx && h.len() > off).map(|(_, h)| h[off]) {
+        let leaf = if let Some(h) = active.first().and_then(Option::as_ref).filter(|t| t.index == tile_idx && t.hashes.len() > off).map(|t| t.hashes[off]) {
           h
         } else if let Some(h) = store.read_tile(0, tile_idx, width)?.and_then(|v| v.get(off).copied()) {
           h
@@ -619,7 +860,7 @@ impl LedgerTileStore {
       LedgerTileStoreInner::None => Ok(false),
       LedgerTileStoreInner::Memory(levels) => Ok(levels.read_slice(0, tile_idx, width).is_some()),
       LedgerTileStoreInner::External { store, active, .. } => {
-        Ok(active.first().and_then(Option::as_ref).is_some_and(|(idx, h)| *idx == tile_idx && h.len() > off) || store.read_tile(0, tile_idx, width)?.is_some())
+        Ok(active.first().and_then(Option::as_ref).is_some_and(|t| t.index == tile_idx && t.hashes.len() > off) || store.read_tile(0, tile_idx, width)?.is_some())
       }
     }
   }
@@ -628,8 +869,8 @@ impl LedgerTileStore {
     match &self.0 {
       LedgerTileStoreInner::None => Ok(None),
       LedgerTileStoreInner::Memory(levels) => Ok(levels.complete_subtree_hash(level, tile_idx, off, height % 8, width)),
-      LedgerTileStoreInner::External { store, active, .. } => match active.get(usize::from(level)).and_then(Option::as_ref).filter(|(idx, h)| *idx == tile_idx && h.len() >= off + count) {
-        Some((_, h)) => Ok(Some(merkle_complete_root(&h[off..off + count]))),
+      LedgerTileStoreInner::External { store, active, .. } => match active.get(usize::from(level)).and_then(Option::as_ref).filter(|t| t.index == tile_idx && t.hashes.len() >= off + count) {
+        Some(t) => Ok(Some(merkle_complete_root(&t.hashes[off..off + count]))),
         None => tile_complete_subtree_hash(store.as_ref(), tree_size, lo, height, cache),
       },
     }
