@@ -343,6 +343,7 @@ impl TagFlags {
   pub(crate) const BODY: u16 = 1 << 7;
   pub(crate) const SCRIPT_OR_STYLE: u16 = 1 << 8;
   pub(crate) const TEMPLATE: u16 = 1 << 9;
+  pub(crate) const NOSCRIPT: u16 = 1 << 10;
   const VALID_ONLY: Self = Self(Self::VALID);
   #[inline]
   pub(crate) fn classify(tag: &str) -> Self {
@@ -383,7 +384,8 @@ fn classify_tag(tag: &str) -> TagFlags {
     (7, b'n') if b.eq_ignore_ascii_case(b"noembed") => return TagFlags(TagFlags::VALID | RAW_TMPL),
     (7, b'a') if b == b"article" => return TagFlags::VALID_ONLY,
     (8, b't') if b.eq_ignore_ascii_case(b"template") => return TagFlags(TagFlags::VALID | TagFlags::SPECIAL_TMPL | TagFlags::TEMPLATE),
-    (8, b't' | b'n') if b.eq_ignore_ascii_case(b"textarea") || b.eq_ignore_ascii_case(b"noframes") || b.eq_ignore_ascii_case(b"noscript") => return TagFlags(TagFlags::VALID | RAW_TMPL),
+    (8, b't' | b'n') if b.eq_ignore_ascii_case(b"textarea") || b.eq_ignore_ascii_case(b"noframes") => return TagFlags(TagFlags::VALID | RAW_TMPL),
+    (8, b'n') if b.eq_ignore_ascii_case(b"noscript") => return TagFlags(TagFlags::VALID | TagFlags::SPECIAL_TMPL | TagFlags::NOSCRIPT),
     (9, b'p') if b.eq_ignore_ascii_case(b"plaintext") => return TagFlags(TagFlags::VALID | RAW_TMPL | TagFlags::PLAINTEXT),
     _ => {}
   }
@@ -399,7 +401,7 @@ pub fn is_void_tag(t: &str) -> bool {
 }
 #[inline]
 pub fn is_raw_text_tag(t: &str) -> bool {
-  classify_tag(t).has(TagFlags::RAWTEXT_OR_RCDATA) && !t.eq_ignore_ascii_case("iframe") && !t.eq_ignore_ascii_case("noscript")
+  classify_tag(t).has(TagFlags::RAWTEXT_OR_RCDATA) && !t.eq_ignore_ascii_case("iframe")
 }
 #[inline]
 pub fn is_url_attr(n: &str) -> bool {
