@@ -7,11 +7,13 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{
-  Arc, LazyLock,
+  Arc, LazyLock, Mutex, OnceLock,
   atomic::{AtomicU64, Ordering},
 };
 use std::task::{Context, Poll};
 
+use arc_swap::ArcSwapOption;
+use cordis_core::lock::lock;
 use cordis_integrity::codec::{decode_hex_array, encode_hex_lower};
 
 use crate::message::{LogValue, MAX_LOG_BINDINGS, MAX_LOG_KEY_BYTES, MAX_LOG_TOTAL_BYTES, MAX_LOG_VALUE_DEPTH, MergedLayersIter, approx_entries_bytes, clamp_entries_into};
@@ -337,11 +339,93 @@ impl<'a> IntoIterator for &SpanFields<'a> {
   }
 }
 pub type SpanFieldsIter<'a> = MergedLayersIter<'a, MAX_SPAN_CHAIN_DEPTH>;
-#[derive(Debug, PartialEq)]
+struct DynamicSpanFields {
+  entries: Mutex<Vec<(String, LogValue)>>,
+  snapshot: ArcSwapOption<SpanFieldNode>,
+}
+impl DynamicSpanFields {
+  fn new() -> Self {
+    Self { entries: Mutex::new(Vec::new()), snapshot: ArcSwapOption::empty() }
+  }
+}
+impl fmt::Debug for DynamicSpanFields {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("DynamicSpanFields").field("snapshot", &self.snapshot.load()).finish()
+  }
+}
+#[derive(Debug)]
 pub(crate) struct SpanMeta {
   pub(crate) name: Arc<str>,
   pub(crate) names: Arc<[Arc<str>]>,
   pub(crate) fields: Option<SpanFieldsArc>,
+  dynamic: OnceLock<DynamicSpanFields>,
+}
+impl PartialEq for SpanMeta {
+  fn eq(&self, other: &Self) -> bool {
+    std::ptr::eq(self, other) || (self.name == other.name && self.names == other.names && self.current_fields_arc() == other.current_fields_arc())
+  }
+}
+impl SpanMeta {
+  #[inline(always)]
+  pub(crate) fn dynamic_fields(&self) -> Option<SpanFieldsArc> {
+    self.dynamic.get().and_then(|d| d.snapshot.load_full())
+  }
+
+  fn current_fields_arc(&self) -> Option<SpanFieldsArc> {
+    self.dynamic_fields().or_else(|| self.fields.clone())
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn record_fields<K: Into<String>>(&self, fields: impl IntoIterator<Item = (K, LogValue)>) {
+    let mut iter = fields.into_iter().peekable();
+    if iter.peek().is_none() {
+      return;
+    }
+    let dyn_fields = self.dynamic.get_or_init(DynamicSpanFields::new);
+    let mut entries = lock(&dyn_fields.entries);
+    let (parent_depth, parent_total, parent_bytes) = self.fields.as_deref().map_or((0, 0, 0), |p| (usize::from(p.depth), p.total_entries, p.approx_bytes));
+    let at_max_depth = parent_depth >= MAX_SPAN_CHAIN_DEPTH;
+    if at_max_depth {
+      // Static chain is already at MAX_SPAN_CHAIN_DEPTH: merge into a replacement leaf node sharing the parent's parent.
+      let Some(leaf) = self.fields.as_deref() else {
+        return;
+      };
+      let (gp_total, gp_bytes) = leaf.parent.as_deref().map_or((0, 0), |gp| (gp.total_entries, gp.approx_bytes));
+      if entries.is_empty() && !leaf.entries.is_empty() {
+        entries.extend(leaf.entries.iter().cloned());
+      }
+      let cur_bytes = approx_entries_bytes(&entries);
+      let mut rem_bytes = MAX_LOG_TOTAL_BYTES.saturating_sub(gp_bytes).saturating_sub(cur_bytes);
+      let max_entries = MAX_SPAN_FIELDS.saturating_sub(gp_total);
+      clamp_entries_into(&mut entries, iter, max_entries, &mut rem_bytes);
+      if entries.is_empty() {
+        return;
+      }
+      if entries.len() >= 2 {
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+      }
+      let boxed = entries.clone().into_boxed_slice();
+      let approx_bytes = gp_bytes.saturating_add(approx_entries_bytes(&boxed));
+      let node = SpanFieldNode { parent: leaf.parent.clone(), total_entries: gp_total + boxed.len(), entries: boxed, depth: leaf.depth, approx_bytes };
+      dyn_fields.snapshot.store(Some(Arc::new(node)));
+      return;
+    }
+    let cur_bytes = approx_entries_bytes(&entries);
+    let mut rem_bytes = MAX_LOG_TOTAL_BYTES.saturating_sub(parent_bytes).saturating_sub(cur_bytes);
+    let max_entries = MAX_SPAN_FIELDS.saturating_sub(parent_total);
+    clamp_entries_into(&mut entries, iter, max_entries, &mut rem_bytes);
+    if entries.is_empty() {
+      return;
+    }
+    if entries.len() >= 2 {
+      entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    }
+    let boxed = entries.clone().into_boxed_slice();
+    let approx_bytes = parent_bytes.saturating_add(approx_entries_bytes(&boxed));
+    let node = SpanFieldNode { parent: self.fields.clone(), total_entries: parent_total + boxed.len(), entries: boxed, depth: (parent_depth + 1) as u8, approx_bytes };
+    dyn_fields.snapshot.store(Some(Arc::new(node)));
+  }
 }
 fn build_span_fields<K: Into<String>>(parent: Option<&SpanFieldsArc>, extra: impl IntoIterator<Item = (K, LogValue)>) -> Option<SpanFieldsArc> {
   let (parent_depth, parent_total, parent_bytes) = parent.map_or((0, 0, 0), |p| (usize::from(p.depth), p.total_entries, p.approx_bytes));
@@ -440,7 +524,7 @@ impl Span {
       Some(p) => p.iter().cloned().chain(std::iter::once(Arc::clone(&name))).collect(),
       None => Arc::from([Arc::clone(&name)]),
     };
-    Self { context, meta: Some(Arc::new(SpanMeta { name, names, fields })), lifecycle: None }
+    Self { context, meta: Some(Arc::new(SpanMeta { name, names, fields, dynamic: OnceLock::new() })), lifecycle: None }
   }
   fn meta_fields(&self) -> Option<&SpanFieldsArc> {
     self.meta.as_deref().and_then(|m| m.fields.as_ref())
@@ -498,10 +582,26 @@ impl Span {
   }
   pub fn child_named_with_fields<K: Into<String>>(&self, name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Self {
     let parent_meta = self.context.is_valid().then_some(self.meta.as_deref()).flatten();
-    Self::with_meta(self.context.child(), parent_meta.map(|m| &m.names), name, build_span_fields(parent_meta.and_then(|m| m.fields.as_ref()), fields))
+    let parent_fields = parent_meta.and_then(SpanMeta::current_fields_arc);
+    Self::with_meta(self.context.child(), parent_meta.map(|m| &m.names), name, build_span_fields(parent_fields.as_ref(), fields))
   }
   pub fn child_named(&self, name: impl Into<Arc<str>>) -> Self {
     self.child_named_with_fields(name, std::iter::empty::<(&str, LogValue)>())
+  }
+  /// Dynamically attaches or updates a structured field on this span after creation.
+  ///
+  /// Recorded fields propagate to nested logs emitted while the span is entered, child spans
+  /// created afterward, and subsequent span lifecycle events (including `exit` and `close`).
+  /// No-op on unnamed context-only spans (`Span::root`, `Span::from_context`).
+  pub fn record(&self, key: impl Into<String>, value: impl Into<LogValue>) -> &Self {
+    self.record_fields(std::iter::once((key.into(), value.into())))
+  }
+  /// Dynamically attaches or updates multiple structured fields on this span in a single update.
+  pub fn record_fields<K: Into<String>>(&self, fields: impl IntoIterator<Item = (K, LogValue)>) -> &Self {
+    if let Some(meta) = self.meta.as_deref() {
+      meta.record_fields(fields);
+    }
+    self
   }
   pub fn field(&self, key: &str) -> Option<&LogValue> {
     self.meta_fields().and_then(|n| n.get(key))
@@ -533,11 +633,13 @@ impl Span {
     let cur_state = 1 + u8::from(self.meta.is_some());
     let (prev, prev_state) = CURRENT_SPAN.try_with(|s| (s.ctx.replace(self.context), s.state.replace(cur_state))).unwrap_or((SpanContext::EMPTY, 0));
     let prev_meta = if ((cur_state | prev_state) & 2) != 0 { CURRENT_SPAN_META.try_with(|m| m.replace(self.meta.clone())).ok().flatten() } else { None };
-    let (lifecycle, entered_at) = match &self.lifecycle {
-      Some(lc) => enter_span_lifecycle(lc),
-      None => (None, None),
-    };
-    SpanGuard { prev, prev_meta, prev_state, cur_state, lifecycle, entered_at, _not_send_sync: PhantomData }
+    let mut guard = SpanGuard { prev, prev_meta, prev_state, cur_state, lifecycle: None, entered_at: None, _not_send_sync: PhantomData };
+    if let Some(lc) = &self.lifecycle {
+      let (lifecycle, entered_at) = enter_span_lifecycle(lc);
+      guard.lifecycle = lifecycle;
+      guard.entered_at = entered_at;
+    }
+    guard
   }
   #[inline]
   pub fn in_scope<F: FnOnce() -> R, R>(&self, f: F) -> R {

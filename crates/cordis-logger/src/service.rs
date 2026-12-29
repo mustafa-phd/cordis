@@ -16,7 +16,7 @@ use crate::level::{LogLevelFilter, LoggerLevel, LoggerType, PrefixMap};
 use crate::message::{Bindings, FlatBindings, LogValue, MAX_LOG_BINDINGS, MAX_LOG_TOTAL_BYTES, Message, clamp_args, clamp_entries_into};
 use crate::sampler::{Sampler, SamplingPolicy};
 use crate::sink::{CachePadded, ConsoleExporter, Exporter, ExporterConfig};
-use crate::trace::{Span, SpanContext, SpanEvents, SpanFieldsArc, SpanMeta, with_current_span};
+use crate::trace::{MAX_SPAN_NAME_BYTES, Span, SpanContext, SpanEvents, SpanFieldsArc, SpanMeta, with_current_span};
 #[cfg(not(target_arch = "wasm32"))]
 const OK_SHARDS: usize = 32;
 #[cfg(target_arch = "wasm32")]
@@ -40,6 +40,10 @@ const fn level_allows(limit: u8, level: u8) -> bool {
 fn env_filter(get: impl Fn(&str) -> Option<String>) -> Option<LogLevelFilter> {
   ["CORDIS_LOG_LEVEL", "LOG_LEVEL", "RUST_LOG"].into_iter().find_map(|k| get(k).and_then(|v| LogLevelFilter::parse(&v)))
 }
+#[inline]
+fn clamp_logger_name(name: &str) -> &str {
+  if name.len() <= MAX_SPAN_NAME_BYTES { name } else { &name[..name.floor_char_boundary(MAX_SPAN_NAME_BYTES)] }
+}
 fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
   (sn, ts, kind, level): (u64, u64, LoggerType, u8), name: &str, shared_name: &Arc<str>, args: Vec<LogValue>, span: Option<(SpanContext, Option<&SpanMeta>)>, pooled: Option<Arc<Message>>, fill: F,
 ) -> Arc<Message> {
@@ -48,13 +52,16 @@ fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
     Some((ctx, sm)) if ctx.is_valid() => (Some(ctx.trace_id()), Some(ctx.span_id()), ctx.trace_flags(), sm),
     _ => (None, None, 0, None),
   };
-  let (span_fields, resolve_name) = (span_meta.and_then(|m| m.fields.as_ref()), || if shared_name.as_ref() == name { Arc::clone(shared_name) } else { Arc::from(name) });
+  let dynamic_fields = span_meta.and_then(SpanMeta::dynamic_fields);
+  let span_fields = dynamic_fields.as_ref().or_else(|| span_meta.and_then(|m| m.fields.as_ref()));
+  let clamped_name = clamp_logger_name(name);
+  let resolve_name = || if shared_name.as_ref() == clamped_name { Arc::clone(shared_name) } else { Arc::from(clamped_name) };
   #[cfg(not(target_arch = "wasm32"))]
   if let Some(mut pooled) = pooled
     && let Some(m) = Arc::get_mut(&mut pooled)
   {
     (m.sn, m.ts, m.kind, m.level, m.args, m.trace_id, m.span_id, m.trace_flags) = (sn, ts, kind, level, args, trace_id, span_id, trace_flags);
-    if m.name.as_ref() != name {
+    if m.name.as_ref() != clamped_name {
       m.name = resolve_name();
     }
     crate::message::assign_arc(&mut m.span_name, span_meta.map(|sm| &sm.name));
@@ -546,7 +553,11 @@ impl LoggerService {
     }
     true
   }
-  fn make_logger(&self, name: String, level: Option<u8>) -> Logger {
+  fn make_logger(&self, mut name: String, level: Option<u8>) -> Logger {
+    if name.len() > MAX_SPAN_NAME_BYTES {
+      name.truncate(name.floor_char_boundary(MAX_SPAN_NAME_BYTES));
+      name.shrink_to_fit();
+    }
     let shared_name = Arc::from(name.as_str());
     Logger { name, level, bindings: Arc::clone(&self.inner.empty_bindings), flat_bindings: None, shared_name, service: self.clone() }
   }

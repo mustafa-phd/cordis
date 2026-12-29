@@ -755,3 +755,63 @@ fn counter_folding_preserves_exact_thereafter_periodicity_past_20bit_max() {
   assert_eq!(counter.0.load(Ordering::Relaxed), expected_emitted);
   assert_eq!(svc.sampled_dropped_count(), (TOTAL - expected_emitted) as u64);
 }
+
+#[test]
+fn idle_gaps_across_half_epoch_and_full_epoch_do_not_blackout_or_block_eviction() {
+  use std::sync::atomic::AtomicU64;
+
+  let clock = Arc::new(AtomicU64::new(0));
+  let clock_clone = Arc::clone(&clock);
+  let svc = LoggerService::with_clock(0, move || clock_clone.load(Ordering::Relaxed));
+  if let Some(id) = svc.console_exporter_id() {
+    svc.remove_exporter(id);
+  }
+  svc.refresh_env_log_filter_from(|_| None);
+  let cap = CaptureExporter::new(LoggerLevel::Info);
+  svc.register_exporter(cap.clone());
+
+  let tick_ms = 1_000u64;
+  svc.set_sampling_policy(Some(SamplingPolicy::new(tick_ms, 1, 0)));
+  let log = svc.logger("svc:idle-gap");
+
+  // 1. Matched key must reset cleanly across half-epoch (524,288), full-epoch (1,048,576),
+  //    intermediate (700,000), and >32-bit (u32::MAX) idle gaps without saturated-window blackouts.
+  let gaps_in_ticks: [u64; 5] = [0, 524_288, 1_048_576, 700_000, u64::from(u32::MAX)];
+  let mut cur_tick = 0u64;
+  for (step, &gap) in gaps_in_ticks.iter().enumerate() {
+    cur_tick += gap;
+    clock.store(cur_tick * tick_ms, Ordering::Relaxed);
+    cap.clear();
+
+    log.info(vec!["steady-key".into()]);
+    log.info(vec!["steady-key".into()]);
+    assert_eq!(cap.snapshot().len(), 1, "step {step} (gap={gap} ticks): matched key must emit once and suppress duplicate");
+  }
+
+  // Backward clock skew after a large jump must still not re-trigger the initial burst.
+  clock.store((cur_tick - 10) * tick_ms, Ordering::Relaxed);
+  cap.clear();
+  log.info(vec!["steady-key".into()]);
+  assert_eq!(cap.snapshot().len(), 0, "backward skew must not re-trigger initial burst");
+
+  // 2. Unmatched keys must evict stale slots after half-epoch and full-epoch idle gaps
+  //    instead of failing open due to blocked eviction.
+  let mut base_tick = cur_tick + 10;
+  for (label, gap) in [("half-epoch", 524_288u64), ("full-epoch", 1_048_576u64)] {
+    clock.store(base_tick * tick_ms, Ordering::Relaxed);
+    // Saturate all 4,096 x 2 = 8,192 slots with distinct keys at `base_tick`.
+    for i in 0..20_000u64 {
+      log.info(vec![format!("stale-{label}-{i}").into()]);
+    }
+
+    base_tick += gap;
+    clock.store(base_tick * tick_ms, Ordering::Relaxed);
+    cap.clear();
+
+    // A brand-new key must evict a stale slot and enforce initial=1, thereafter=0 (1 emit, 4 drops).
+    for _ in 0..5 {
+      log.info(vec![format!("fresh-{label}").into()]);
+    }
+    assert_eq!(cap.snapshot().len(), 1, "{label} gap ({gap} ticks): stale slots must be evicted so new key is sampled, not failed open");
+  }
+}

@@ -220,3 +220,62 @@ fn message_streaming_budgets_and_amplification_rejection() {
     assert_eq!(m.span_name, None);
   }
 }
+
+#[test]
+fn message_unknown_map_fields_charged_to_decode_budget() {
+  let base = r#""sn":1,"ts":2,"name":"min","type":"info","level":2,"args":[]"#;
+
+  // 1. Small unknown fields (scalar, string, shallow array/object) still decode cleanly.
+  let small_unknown = format!(r#"{{{base},"u_num":42,"u_str":"ok","u_arr":[1,true,null],"u_obj":{{"a":"b"}}}}"#);
+  let decoded: Message = serde_json::from_str(&small_unknown).unwrap();
+  assert_eq!(decoded.name.as_ref(), "min");
+
+  // 2. Single oversized unknown key exceeds MAX_LOG_TOTAL_BYTES.
+  let huge_key = "k".repeat(MAX_LOG_TOTAL_BYTES + 64);
+  let json_huge_key = format!(r#"{{{base},"{huge_key}":1}}"#);
+  assert!(serde_json::from_str::<Message>(&json_huge_key).is_err(), "oversized unknown map key must exceed DecodeBudget");
+
+  // 3. Many tiny unknown keys exceed MAX_LOG_TOTAL_BYTES.
+  let mut many_keys = format!("{{{base}");
+  for i in 0..3_000usize {
+    many_keys.push_str(&format!(r#","u{i}":0"#));
+  }
+  many_keys.push('}');
+  assert!(serde_json::from_str::<Message>(&many_keys).is_err(), "unbounded count of unknown keys must exceed DecodeBudget");
+
+  // 4. Oversized unknown string value exceeds MAX_LOG_TOTAL_BYTES.
+  let huge_val = "v".repeat(MAX_LOG_TOTAL_BYTES + 64);
+  let json_huge_val = format!(r#"{{{base},"extra":"{huge_val}"}}"#);
+  assert!(serde_json::from_str::<Message>(&json_huge_val).is_err(), "oversized unknown string value must exceed DecodeBudget");
+
+  // 5. Large unknown array of nulls exceeds MAX_LOG_TOTAL_BYTES.
+  let mut huge_arr = format!(r#"{{{base},"extra":["#);
+  for i in 0..3_000usize {
+    if i > 0 {
+      huge_arr.push(',');
+    }
+    huge_arr.push_str("null");
+  }
+  huge_arr.push_str("]}");
+  assert!(serde_json::from_str::<Message>(&huge_arr).is_err(), "large unknown array must exceed DecodeBudget");
+
+  // 6. Deeply nested unknown array and object enforce MAX_LOG_VALUE_DEPTH.
+  let ok_nested_arr = format!(r#"{{{base},"extra":{}1{}}}"#, "[".repeat(MAX_LOG_VALUE_DEPTH), "]".repeat(MAX_LOG_VALUE_DEPTH));
+  assert!(serde_json::from_str::<Message>(&ok_nested_arr).is_ok());
+  let bad_nested_arr = format!(r#"{{{base},"extra":{}1{}}}"#, "[".repeat(MAX_LOG_VALUE_DEPTH + 1), "]".repeat(MAX_LOG_VALUE_DEPTH + 1));
+  assert!(serde_json::from_str::<Message>(&bad_nested_arr).is_err(), "deeply nested unknown array must be rejected");
+
+  let mut ok_nested_obj = String::from("1");
+  for _ in 0..MAX_LOG_VALUE_DEPTH {
+    ok_nested_obj = format!(r#"{{"a":{ok_nested_obj}}}"#);
+  }
+  assert!(serde_json::from_str::<Message>(&format!(r#"{{{base},"extra":{ok_nested_obj}}}"#)).is_ok());
+  let bad_nested_obj = format!(r#"{{"a":{ok_nested_obj}}}"#);
+  assert!(serde_json::from_str::<Message>(&format!(r#"{{{base},"extra":{bad_nested_obj}}}"#)).is_err(), "deeply nested unknown object must be rejected");
+
+  // 7. Shared DecodeBudget across known args + unknown field: each < 64 KiB, combined > 64 KiB.
+  let arg_chunk = "a".repeat(14 * 1024);
+  let extra_chunk = "e".repeat(28 * 1024);
+  let combined = format!(r#"{{"sn":1,"ts":2,"name":"min","type":"info","level":2,"args":[{{"String":"{arg_chunk}"}},{{"String":"{arg_chunk}"}},{{"String":"{arg_chunk}"}}],"extra":"{extra_chunk}"}}"#);
+  assert!(serde_json::from_str::<Message>(&combined).is_err(), "combined known args + unknown field exceeding 64 KiB must be rejected");
+}

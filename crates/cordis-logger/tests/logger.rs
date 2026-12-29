@@ -5558,3 +5558,202 @@ fn ancestor_span_stack_nesting_anonymous_depth_cap_escaping_and_postcard() {
   let too_long_err = Message::from_postcard(&too_long).expect_err("postcard decode must reject span name > MAX_SPAN_NAME_BYTES");
   assert!(matches!(too_long_err, cordis_logger::PostcardDecodeError::Postcard(postcard::Error::SerdeDeCustom)), "expected SerdeDeCustom length rejection, got: {too_long_err:?}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn span_enter_restores_tls_on_exporter_panic() {
+  struct PanicOnEnterExporter {
+    should_panic: AtomicBool,
+    records: Mutex<Vec<Arc<Message>>>,
+  }
+  impl Exporter for PanicOnEnterExporter {
+    fn config(&self) -> ExporterConfig {
+      ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8())
+    }
+    fn export(&self, msg: &Message) -> Result<(), String> {
+      if self.should_panic.load(Ordering::Acquire) && msg.args.first().and_then(LogValue::as_str) == Some("enter") {
+        panic!("boom during span enter");
+      }
+      self.records.lock().unwrap().push(Arc::new(msg.clone()));
+      Ok(())
+    }
+  }
+
+  let svc = service_clean();
+  svc.set_span_events(SpanEvents::FULL);
+  svc.set_span_event_level(LoggerLevel::Debug);
+  let exp = Arc::new(PanicOnEnterExporter { should_panic: AtomicBool::new(true), records: Mutex::new(Vec::new()) });
+  svc.register_exporter(exp.clone());
+
+  let log = svc.logger("svc:panic-enter");
+
+  // Case 1: No prior span active; panic during enter must leave Span::current() == None.
+  assert!(Span::current().is_none());
+  let root_span = log.span("failing-root");
+  let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let _g = root_span.enter();
+  }));
+  assert!(res.is_err(), "exporter panic must propagate");
+  assert!(Span::current().is_none(), "TLS span state must be restored to None after enter panic");
+  assert!(SpanContext::current().is_none());
+
+  // Case 2: Parent span active; panic during child enter must restore parent span in TLS.
+  exp.should_panic.store(false, Ordering::Release);
+  let parent = log.span_with_fields("parent-span", [("role", LogValue::from("parent"))]);
+  let _parent_guard = parent.enter();
+  assert_eq!(Span::current().as_ref().and_then(Span::name), Some("parent-span"));
+
+  exp.should_panic.store(true, Ordering::Release);
+  let child = log.span("failing-child");
+  let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let _g = child.enter();
+  }));
+  assert!(res.is_err());
+  let restored = Span::current().expect("parent span must be restored after child enter panic");
+  assert_eq!(restored.context(), parent.context());
+  assert_eq!(restored.name(), Some("parent-span"));
+  assert_eq!(restored.field("role"), Some(&LogValue::from("parent")));
+
+  // Subsequent non-panicking enter must still emit lifecycle events cleanly (IN_SPAN_EVENT was reset).
+  exp.should_panic.store(false, Ordering::Release);
+  let ok_child = log.span("ok-child");
+  {
+    let _g = ok_child.enter();
+    assert_eq!(Span::current().as_ref().and_then(Span::name), Some("ok-child"));
+  }
+  drop(ok_child);
+  drop(_parent_guard);
+  drop(parent);
+  assert!(Span::current().is_none());
+
+  let recs = exp.records.lock().unwrap();
+  assert!(recs.iter().any(|m| m.span_name.as_deref() == Some("ok-child") && m.args.first().and_then(LogValue::as_str) == Some("enter")));
+  assert!(recs.iter().any(|m| m.span_name.as_deref() == Some("ok-child") && m.args.first().and_then(LogValue::as_str) == Some("exit")));
+}
+
+#[test]
+fn logger_name_clamped_to_256_bytes_and_roundtrips_postcard_and_json() {
+  let svc = service_clean();
+  let cap = rec(LoggerLevel::Info);
+  svc.register_exporter(cap.clone());
+
+  // 1. ASCII name > MAX_SPAN_NAME_BYTES is clamped to exactly 256 bytes.
+  let long_ascii = "a".repeat(MAX_SPAN_NAME_BYTES + 100);
+  let ascii_log = svc.logger(long_ascii);
+  assert_eq!(ascii_log.name.len(), MAX_SPAN_NAME_BYTES);
+  ascii_log.info(vec!["ascii".into()]);
+
+  // 2. Multi-byte UTF-8 straddling byte 256 (255 ASCII + 3-byte '€') clamps to 255 bytes on char boundary.
+  let mut utf8_name = "b".repeat(MAX_SPAN_NAME_BYTES - 1);
+  utf8_name.push_str("€€€");
+  let utf8_log = svc.logger(utf8_name);
+  assert_eq!(utf8_log.name.len(), MAX_SPAN_NAME_BYTES - 1);
+  assert!(utf8_log.name.is_char_boundary(utf8_log.name.len()));
+  utf8_log.info(vec!["utf8".into()]);
+
+  // 3. Direct mutation of `Logger.name` beyond 256 bytes is also clamped on emitted messages.
+  let mut mutated_log = svc.logger("short");
+  mutated_log.name = "c".repeat(MAX_SPAN_NAME_BYTES + 50);
+  mutated_log.info(vec!["mutated".into()]);
+
+  let msgs = cap.snapshot();
+  assert_eq!(msgs.len(), 3);
+  assert_eq!(msgs[0].name.len(), MAX_SPAN_NAME_BYTES);
+  assert_eq!(msgs[1].name.len(), MAX_SPAN_NAME_BYTES - 1);
+  assert_eq!(msgs[2].name.len(), MAX_SPAN_NAME_BYTES);
+
+  // Every emitted message round-trips cleanly over postcard and JSON.
+  for msg in &msgs {
+    let pc = msg.to_postcard().unwrap();
+    let from_pc = Message::from_postcard(&pc).unwrap();
+    assert_eq!(from_pc, **msg);
+
+    let json = serde_json::to_string(msg.as_ref()).unwrap();
+    let from_json: Message = serde_json::from_str(&json).unwrap();
+    assert_eq!(from_json, **msg);
+  }
+}
+
+#[test]
+fn span_record_propagates_to_nested_logs_child_spans_and_close_events() {
+  let svc = service_clean();
+  svc.set_span_events(SpanEvents::NEW | SpanEvents::ENTER | SpanEvents::EXIT | SpanEvents::CLOSE);
+  svc.set_span_event_level(LoggerLevel::Debug);
+  let cap = rec(LoggerLevel::Trace);
+  svc.register_exporter(cap.clone());
+
+  let log = svc.logger("http:middleware");
+  let span = log.span_with_fields("http:request", [("method", LogValue::from("POST")), ("status", LogValue::from("pending"))]);
+
+  {
+    let _guard = span.enter();
+    log.info(vec!["before-record".into()]);
+
+    // Attach new outcome field and overwrite an initial static field via chained `record`.
+    span.record("user.id", "u-42").record("status", 200u16);
+    log.info(vec!["after-record".into()]);
+
+    // Update via `Span::current()` and batch `record_fields`.
+    Span::current().unwrap().record_fields([("status", LogValue::Uint(201)), ("bytes", LogValue::Uint(1024))]);
+    log.info(vec!["after-current-record".into()]);
+
+    // Child span created after recording inherits dynamically recorded fields.
+    let child = log.span_with_fields("db:query", [("table", LogValue::from("orders"))]);
+    child.record("rows", 7u64);
+    child.in_scope(|| {
+      log.info(vec!["inside-child".into()]);
+    });
+    drop(child);
+
+    // Oversized key is safely dropped without panicking or corrupting existing fields.
+    span.record("x".repeat(MAX_SPAN_KEY_BYTES + 10), "ignored");
+  }
+  drop(span);
+
+  let msgs = cap.snapshot();
+  let find = |text: &str| msgs.iter().find(|m| m.args.first().and_then(LogValue::as_str) == Some(text)).unwrap();
+
+  let before = find("before-record");
+  assert_eq!(before.bindings.get("method"), Some(&LogValue::from("POST")));
+  assert_eq!(before.bindings.get("status"), Some(&LogValue::from("pending")));
+  assert_eq!(before.bindings.get("user.id"), None);
+
+  let after = find("after-record");
+  assert_eq!(after.bindings.get("method"), Some(&LogValue::from("POST")));
+  assert_eq!(after.bindings.get("status"), Some(&LogValue::Uint(200)));
+  assert_eq!(after.bindings.get("user.id"), Some(&LogValue::from("u-42")));
+
+  let after_current = find("after-current-record");
+  assert_eq!(after_current.bindings.get("status"), Some(&LogValue::Uint(201)));
+  assert_eq!(after_current.bindings.get("bytes"), Some(&LogValue::Uint(1024)));
+  assert_eq!(after_current.bindings.get("user.id"), Some(&LogValue::from("u-42")));
+
+  let inside_child = find("inside-child");
+  assert_eq!(inside_child.bindings.get("method"), Some(&LogValue::from("POST")));
+  assert_eq!(inside_child.bindings.get("status"), Some(&LogValue::Uint(201)));
+  assert_eq!(inside_child.bindings.get("user.id"), Some(&LogValue::from("u-42")));
+  assert_eq!(inside_child.bindings.get("table"), Some(&LogValue::from("orders")));
+  assert_eq!(inside_child.bindings.get("rows"), Some(&LogValue::Uint(7)));
+
+  // Close event for parent span includes all recorded outcome fields + timing.
+  let parent_close = msgs.iter().find(|m| m.span_name.as_deref() == Some("http:request") && m.args.first().and_then(LogValue::as_str) == Some("close")).expect("parent close event must be emitted");
+  assert_eq!(parent_close.bindings.get("method"), Some(&LogValue::from("POST")));
+  assert_eq!(parent_close.bindings.get("status"), Some(&LogValue::Uint(201)));
+  assert_eq!(parent_close.bindings.get("user.id"), Some(&LogValue::from("u-42")));
+  assert_eq!(parent_close.bindings.get("bytes"), Some(&LogValue::Uint(1024)));
+  assert!(parent_close.bindings.get("time.busy").is_some());
+  assert!(parent_close.bindings.get("time.idle").is_some());
+
+  // Recording at MAX_SPAN_CHAIN_DEPTH still attaches fields without exceeding chain depth.
+  let mut deep = Span::named_with_fields("d00", [("d00", LogValue::Uint(0))]);
+  for i in 1..MAX_SPAN_CHAIN_DEPTH {
+    deep = deep.child_named_with_fields(format!("d{i:02}"), [(format!("d{i:02}"), LogValue::Uint(i as u64))]);
+  }
+  deep.record("outcome", "ok");
+  deep.in_scope(|| {
+    log.info(vec!["at-max-depth".into()]);
+  });
+  let deep_msg = cap.snapshot().into_iter().find(|m| m.args.first().and_then(LogValue::as_str) == Some("at-max-depth")).unwrap();
+  assert_eq!(deep_msg.bindings.get("d00"), Some(&LogValue::Uint(0)));
+  assert_eq!(deep_msg.bindings.get("outcome"), Some(&LogValue::from("ok")));
+}
