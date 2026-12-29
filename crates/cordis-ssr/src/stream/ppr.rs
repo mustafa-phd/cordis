@@ -7,18 +7,21 @@ use super::{
 use crate::{
   error::SsrError,
   fragment::decode_postcard,
-  head::{AttrCollector, HeadKey, HeadKeySet, LinkHeaderSet},
+  head::{AttrCollector, DEFAULT_MAX_HEAD_ELEMENTS, HeadKey, HeadKeySet, LinkHeaderSet},
   html::{Attrs, Html, raw},
   http::{is_valid_http_field_value, is_valid_same_origin_link_header},
   response::{DEFAULT_MAX_HEADER_VALUE_BYTES, DEFAULT_MAX_OUTPUT_BYTES, NoncePolicy, RenderOptions, StreamingMode, is_valid_identifier_prefix, require_script_nonce, validate_identifier_prefix},
+  scan::validate_script_style_nonce_offsets,
 };
-use cordis_integrity::InlineMap;
+use cordis_integrity::{Blake3Hasher, InlineMap, blake3_hash, constant_time_eq_32};
 use serde::{Deserialize, Serialize};
 use std::{
   borrow::Cow,
   collections::{HashSet, VecDeque},
+  fmt,
   future::Future,
   prelude::v1::*,
+  sync::atomic::{Ordering, compiler_fence},
 };
 
 #[derive(Default)]
@@ -187,13 +190,100 @@ pub struct PostponedState {
   identifier_prefix: String,
 }
 
+/// 32-byte symmetric authentication key for signing and verifying [`PostponedState`] envelopes.
+#[derive(Clone, Eq)]
+pub struct PprKey([u8; 32]);
+impl PartialEq for PprKey {
+  #[inline]
+  fn eq(&self, other: &Self) -> bool {
+    constant_time_eq_32(&self.0, &other.0)
+  }
+}
+impl fmt::Debug for PprKey {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_tuple("PprKey").field(&"[REDACTED]").finish()
+  }
+}
+impl PprKey {
+  pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+    Self(bytes)
+  }
+  pub fn from_secret(secret: &[u8]) -> Self {
+    Self(*blake3_hash(secret).as_bytes())
+  }
+}
+impl AsRef<Self> for PprKey {
+  #[inline]
+  fn as_ref(&self) -> &Self {
+    self
+  }
+}
+impl Drop for PprKey {
+  fn drop(&mut self) {
+    self.0.fill(0);
+    std::hint::black_box(&self.0);
+    compiler_fence(Ordering::SeqCst);
+  }
+}
+
+/// Primary signing key plus fallback verification keys for zero-downtime PPR key rotation.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PprKeyRing {
+  primary: PprKey,
+  fallbacks: Vec<PprKey>,
+}
+impl fmt::Debug for PprKeyRing {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("PprKeyRing").field("primary", &self.primary).field("fallbacks", &self.fallbacks.len()).finish()
+  }
+}
+impl PprKeyRing {
+  pub fn new(primary: PprKey) -> Self {
+    Self { primary, fallbacks: Vec::new() }
+  }
+  pub fn with_fallback(mut self, key: PprKey) -> Self {
+    self.fallbacks.push(key);
+    self
+  }
+  pub fn with_fallbacks(mut self, keys: impl IntoIterator<Item = PprKey>) -> Self {
+    self.fallbacks.extend(keys);
+    self
+  }
+  #[inline]
+  pub fn primary(&self) -> &PprKey {
+    &self.primary
+  }
+  #[inline]
+  pub fn fallbacks(&self) -> &[PprKey] {
+    &self.fallbacks
+  }
+}
+impl AsRef<PprKey> for PprKeyRing {
+  #[inline]
+  fn as_ref(&self) -> &PprKey {
+    &self.primary
+  }
+}
+impl From<PprKey> for PprKeyRing {
+  fn from(primary: PprKey) -> Self {
+    Self::new(primary)
+  }
+}
+
+const PPR_ENVELOPE_VERSION: u8 = 1;
+const PPR_ENVELOPE_HEADER_LEN: usize = 1 + 32;
+const PPR_MAC_DOMAIN: &[u8] = b"cordis-ssr:ppr-state:v1";
+
+#[inline]
+fn compute_ppr_mac(key: &PprKey, payload: &[u8]) -> [u8; 32] {
+  let mut hasher = Blake3Hasher::new_keyed(&key.0);
+  hasher.update(PPR_MAC_DOMAIN).update_len_prefixed(payload);
+  *hasher.finalize().as_bytes()
+}
+
 fn validate_nonce_offsets(html: &str, offsets: &[usize], msg: &str) -> Result<(), SsrError> {
-  let mut prev_off = 0usize;
-  for (idx, &off) in offsets.iter().enumerate() {
-    if off > html.len() || !html.is_char_boundary(off) || (idx > 0 && off <= prev_off) {
-      return Err(SsrError::Codec(msg.into()));
-    }
-    prev_off = off;
+  if !validate_script_style_nonce_offsets(html, offsets) {
+    return Err(SsrError::Codec(msg.into()));
   }
   Ok(())
 }
@@ -211,11 +301,23 @@ impl_getters!(PostponedState {
 });
 impl PostponedState {
   pub fn validate(&self) -> Result<(), SsrError> {
+    if self.emitted_bytes != self.prelude.len() {
+      return Err(SsrError::Codec("invalid emitted_bytes in postponed state".into()));
+    }
     if self.next_id != self.slots.len() as u64 {
       return Err(SsrError::Codec("invalid next_id in postponed state".into()));
     }
     if !self.identifier_prefix.is_empty() && !is_valid_identifier_prefix(&self.identifier_prefix) {
       return Err(SsrError::Codec("invalid identifier_prefix in postponed state".into()));
+    }
+    if self.head_keys.len() > DEFAULT_MAX_HEAD_ELEMENTS {
+      return Err(SsrError::Codec("head_keys limit exceeded in postponed state".into()));
+    }
+    let mut seen_head_keys: HashSet<&HeadKey> = HashSet::with_capacity(self.head_keys.len());
+    for key in &self.head_keys {
+      if !key.is_normalized() || !seen_head_keys.insert(key) {
+        return Err(SsrError::Codec("invalid or duplicate head_key in postponed state".into()));
+      }
     }
     validate_nonce_offsets(&self.prelude, &self.nonce_offsets, "invalid nonce offset in postponed state")?;
     let mut seen_keys: HashSet<&str> = HashSet::with_capacity(self.slots.len());
@@ -264,16 +366,65 @@ impl PostponedState {
     }
     Ok(())
   }
+  /// Encodes this state as raw unsigned `postcard` bytes.
+  ///
+  /// For untrusted caches or external storage, prefer [`Self::to_signed_bytes`] and [`Self::from_signed_bytes`].
   pub fn to_bytes(&self) -> Result<Vec<u8>, SsrError> {
     postcard::to_allocvec(self).map_err(|e| SsrError::Codec(e.to_string()))
   }
+  /// Decodes and validates raw unsigned `postcard` bytes using [`DEFAULT_MAX_OUTPUT_BYTES`].
+  ///
+  /// For untrusted caches or external storage, use [`Self::from_signed_bytes`] instead.
   pub fn from_bytes(bytes: &[u8]) -> Result<Self, SsrError> {
     Self::from_bytes_with_limit(bytes, DEFAULT_MAX_OUTPUT_BYTES)
   }
+  /// Decodes and validates raw unsigned `postcard` bytes with an explicit payload size limit.
+  ///
+  /// For untrusted caches or external storage, use [`Self::from_signed_bytes_with_limit`] instead.
   pub fn from_bytes_with_limit(bytes: &[u8], max_bytes: usize) -> Result<Self, SsrError> {
     let state: Self = decode_postcard(bytes, max_bytes)?;
     state.validate()?;
     Ok(state)
+  }
+  /// Encodes this state in a versioned binary envelope authenticated with a keyed BLAKE3 MAC.
+  ///
+  /// Required when persisting or caching `PostponedState` across untrusted storage boundaries.
+  pub fn to_signed_bytes(&self, key: impl AsRef<PprKey>) -> Result<Vec<u8>, SsrError> {
+    let payload = self.to_bytes()?;
+    let mac = compute_ppr_mac(key.as_ref(), &payload);
+    let mut out = Vec::with_capacity(PPR_ENVELOPE_HEADER_LEN.saturating_add(payload.len()));
+    out.push(PPR_ENVELOPE_VERSION);
+    out.extend_from_slice(&mac);
+    out.extend_from_slice(&payload);
+    Ok(out)
+  }
+  /// Verifies the keyed BLAKE3 MAC envelope in constant time before decoding and validating the state.
+  ///
+  /// Required when loading `PostponedState` from untrusted caches or external storage.
+  pub fn from_signed_bytes(bytes: &[u8], ring: &PprKeyRing) -> Result<Self, SsrError> {
+    Self::from_signed_bytes_with_limit(bytes, ring, DEFAULT_MAX_OUTPUT_BYTES)
+  }
+  /// Verifies the keyed BLAKE3 MAC envelope in constant time before decoding and validating the state
+  /// with an explicit `postcard` payload byte limit.
+  pub fn from_signed_bytes_with_limit(bytes: &[u8], ring: &PprKeyRing, max_bytes: usize) -> Result<Self, SsrError> {
+    if bytes.len() < PPR_ENVELOPE_HEADER_LEN {
+      return Err(SsrError::Codec("truncated signed postponed state envelope".into()));
+    }
+    if bytes[0] != PPR_ENVELOPE_VERSION {
+      return Err(SsrError::Codec("unsupported signed postponed state version".into()));
+    }
+    let payload = &bytes[PPR_ENVELOPE_HEADER_LEN..];
+    if payload.len() > max_bytes {
+      return Err(SsrError::Codec("signed postponed state exceeds size limit".into()));
+    }
+    let Ok(tag): Result<[u8; 32], _> = bytes[1..PPR_ENVELOPE_HEADER_LEN].try_into() else {
+      return Err(SsrError::Codec("invalid signed postponed state header".into()));
+    };
+    let mac_ok = std::iter::once(&ring.primary).chain(ring.fallbacks.iter()).fold(false, |acc, k| acc | constant_time_eq_32(&compute_ppr_mac(k, payload), &tag));
+    if !mac_ok {
+      return Err(SsrError::Codec("invalid postponed state signature".into()));
+    }
+    Self::from_bytes_with_limit(payload, max_bytes)
   }
   #[inline]
   pub fn slot(&self, id: u64) -> Option<&PostponedSlot> {

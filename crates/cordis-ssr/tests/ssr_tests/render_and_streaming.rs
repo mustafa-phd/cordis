@@ -7023,6 +7023,7 @@ async fn wave35a_ppr_validate_head_slots_script_free_prepare_resume_prefix_and_i
   assert!(matches!(timeout_io, Err(SsrError::Timeout(_))), "InOrder Strict timeout must fail with Timeout, got: {timeout_io:?}");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn ppr_rejects_duplicate_postponed_slot_keys() {
   use cordis_ssr::{PostponedSlots, PostponedState, RenderOptions, SsrError, postpone, prerender, prerender_with_options, resume};
@@ -7091,4 +7092,276 @@ async fn ppr_rejects_duplicate_postponed_slot_keys() {
   .await
   .expect("unique multi-slot resume");
   assert!(html.contains(r#"<meta name="h" content="ready">"#) && html.contains("<p>ALPHA</p>") && html.contains("<p>BETA</p>"), "unexpected multi-slot output: {html}");
+}
+
+#[derive(serde::Serialize)]
+enum WireHeadKey {
+  Title,
+  Charset,
+  Canonical,
+  MetaName(String),
+  MetaProp(String),
+  MetaHttpEquiv(String),
+  Stylesheet(String),
+  ModulePreload(String),
+  Preload((Option<String>, String)),
+}
+
+#[derive(serde::Serialize)]
+struct WireFullPostponedState {
+  prelude: String,
+  tail: Option<String>,
+  slots: Vec<WirePostponedSlot>,
+  nonce_offsets: Vec<usize>,
+  head_keys: Vec<WireHeadKey>,
+  has_island: bool,
+  link_headers: Vec<String>,
+  emitted_bytes: usize,
+  next_id: u64,
+  identifier_prefix: String,
+}
+
+fn wire_state_for_html(prelude: &str, nonce_offsets: Vec<usize>) -> WireFullPostponedState {
+  WireFullPostponedState {
+    prelude: prelude.into(),
+    tail: None,
+    slots: Vec::new(),
+    nonce_offsets,
+    head_keys: Vec::new(),
+    has_island: false,
+    link_headers: Vec::new(),
+    emitted_bytes: prelude.len(),
+    next_id: 0,
+    identifier_prefix: String::new(),
+  }
+}
+
+#[test]
+fn ppr_signed_envelope_mac_verification_and_key_rotation() {
+  use cordis_ssr::{PostponedState, PprKey, PprKeyRing};
+
+  let raw = postcard::to_allocvec(&wire_state_for_html("<script>ok()</script>", vec![7])).expect("encode");
+  let state = PostponedState::from_bytes(&raw).expect("valid state");
+
+  let k1 = PprKey::from_bytes([0x11; 32]);
+  let k2 = PprKey::from_secret(b"cordis-ppr-rotated-key-v2");
+  let k3 = PprKey::from_secret(b"cordis-ppr-rotated-key-v3");
+  let unrelated = PprKey::from_bytes([0x99; 32]);
+
+  // Debug output must never leak key material.
+  let dbg_key = format!("{k1:?}");
+  assert!(dbg_key.contains("REDACTED") && !dbg_key.contains("17"), "key debug leaked bytes: {dbg_key}");
+  let ring_rot = PprKeyRing::new(k2.clone()).with_fallback(k1.clone());
+  let dbg_ring = format!("{ring_rot:?}");
+  assert!(dbg_ring.contains("REDACTED") && dbg_ring.contains("fallbacks: 1"), "ring debug: {dbg_ring}");
+  assert_eq!(ring_rot.primary(), &k2);
+  assert_eq!(ring_rot.fallbacks().len(), 1);
+
+  // Sign with primary key and verify with single-key ring.
+  let signed_k1 = state.to_signed_bytes(&k1).expect("sign k1");
+  let ring_k1 = PprKeyRing::from(k1.clone());
+  assert_eq!(PostponedState::from_signed_bytes(&signed_k1, &ring_k1).expect("verify k1"), state);
+
+  // Sign via &PprKeyRing (uses primary) and verify.
+  let signed_k2 = state.to_signed_bytes(&ring_rot).expect("sign ring primary");
+  assert_eq!(PostponedState::from_signed_bytes(&signed_k2, &ring_rot).expect("verify primary"), state);
+
+  // Key rotation: payload signed by old k1 verifies under ring_rot (primary=k2, fallback=k1).
+  assert_eq!(PostponedState::from_signed_bytes(&signed_k1, &ring_rot).expect("verify fallback k1"), state);
+
+  // Multiple fallbacks via with_fallbacks.
+  let ring_multi = PprKeyRing::new(k3).with_fallbacks([k2, k1]);
+  assert_eq!(PostponedState::from_signed_bytes(&signed_k1, &ring_multi).expect("verify multi fallback"), state);
+  assert_eq!(PostponedState::from_signed_bytes(&signed_k2, &ring_multi).expect("verify multi fallback 2"), state);
+
+  // Unrelated key must fail closed.
+  let ring_bad = PprKeyRing::new(unrelated);
+  let err = PostponedState::from_signed_bytes(&signed_k1, &ring_bad);
+  assert!(matches!(err, Err(SsrError::Codec(_))), "unrelated key must fail: {err:?}");
+
+  // Tamper version byte.
+  let mut bad_ver = signed_k1.clone();
+  bad_ver[0] ^= 1;
+  assert!(matches!(PostponedState::from_signed_bytes(&bad_ver, &ring_k1), Err(SsrError::Codec(_))));
+
+  // Tamper MAC tag bytes (first, middle, last).
+  for idx in [1usize, 16, 32] {
+    let mut bad_mac = signed_k1.clone();
+    bad_mac[idx] ^= 0x80;
+    assert!(matches!(PostponedState::from_signed_bytes(&bad_mac, &ring_k1), Err(SsrError::Codec(_))), "tampered mac byte {idx} must fail");
+  }
+
+  // Tamper postcard payload byte and append trailing byte.
+  let mut bad_payload = signed_k1.clone();
+  let last = bad_payload.len() - 1;
+  bad_payload[last] ^= 0x01;
+  assert!(matches!(PostponedState::from_signed_bytes(&bad_payload, &ring_k1), Err(SsrError::Codec(_))));
+  let mut extended = signed_k1.clone();
+  extended.push(0x00);
+  assert!(matches!(PostponedState::from_signed_bytes(&extended, &ring_k1), Err(SsrError::Codec(_))));
+
+  // Truncated envelopes.
+  for len in [0usize, 1, 32] {
+    assert!(matches!(PostponedState::from_signed_bytes(&signed_k1[..len], &ring_k1), Err(SsrError::Codec(_))));
+  }
+
+  // MAC verification must fail BEFORE postcard deserialization (garbage payload with bad MAC reports signature error).
+  let mut forged = vec![1u8];
+  forged.extend_from_slice(&[0xAA; 32]);
+  forged.extend_from_slice(&[0xFF; 16]);
+  let err = PostponedState::from_signed_bytes(&forged, &ring_k1);
+  assert!(matches!(err, Err(SsrError::Codec(ref m)) if m.contains("signature")), "expected signature error before postcard decode, got {err:?}");
+
+  // Explicit size limit enforcement.
+  let payload_len = signed_k1.len() - 33;
+  assert!(PostponedState::from_signed_bytes_with_limit(&signed_k1, &ring_k1, payload_len).is_ok());
+  assert!(matches!(PostponedState::from_signed_bytes_with_limit(&signed_k1, &ring_k1, payload_len - 1), Err(SsrError::Codec(_))));
+}
+
+#[test]
+fn ppr_validate_nonce_offsets_rejects_forged_html_contexts() {
+  use cordis_ssr::PostponedState;
+
+  let assert_prelude_ok = |html: &str, offsets: Vec<usize>, label: &str| {
+    let bytes = postcard::to_allocvec(&wire_state_for_html(html, offsets)).expect("encode");
+    PostponedState::from_bytes(&bytes).unwrap_or_else(|e| panic!("{label}: expected Ok, got {e:?}"));
+  };
+  let assert_prelude_err = |html: &str, offsets: Vec<usize>, label: &str| {
+    let bytes = postcard::to_allocvec(&wire_state_for_html(html, offsets)).expect("encode");
+    let res = PostponedState::from_bytes(&bytes);
+    assert!(matches!(res, Err(SsrError::Codec(_))), "{label}: expected Codec error, got {res:?}");
+  };
+  let assert_fallback_err = |fb_html: &str, fb_offsets: Vec<usize>, label: &str| {
+    let mut w = wire_state_for_html("<div>slot</div>", Vec::new());
+    w.slots.push(WirePostponedSlot {
+      id: 0,
+      key: "s".into(),
+      is_head: false,
+      prelude_span: (5, 9),
+      error_fallback_html: Some(fb_html.into()),
+      error_fallback_nonce_offsets: fb_offsets,
+      error_fallback_has_island: false,
+    });
+    w.next_id = 1;
+    let bytes = postcard::to_allocvec(&w).expect("encode");
+    let res = PostponedState::from_bytes(&bytes);
+    assert!(matches!(res, Err(SsrError::Codec(_))), "{label} (fallback): expected Codec error, got {res:?}");
+  };
+
+  // Valid <script>, <style>, attributes containing '>', <template>, and multiple tags.
+  assert_prelude_ok("<script>1</script>", vec![7], "plain script");
+  assert_prelude_ok("<style>.a{}</style>", vec![6], "plain style");
+  let attr_gt = r#"<SCRIPT type="module" data-x=">">1</SCRIPT>"#;
+  assert_prelude_ok(attr_gt, vec![attr_gt.find(">1").unwrap()], "script with > in attr");
+  let tmpl = "<template><script>1</script></template>";
+  assert_prelude_ok(tmpl, vec![tmpl.find(">1").unwrap()], "script inside template");
+  let multi = r#"<style>a{}</style><script src="/a.js"></script>"#;
+  assert_prelude_ok(multi, vec![6, multi.find("></script>").unwrap()], "style and script");
+
+  // Forged / adversarial offsets that MUST be rejected in both prelude and error_fallback_html.
+  let attr_val = r#"<script data-x=">">1</script>"#;
+  let comment = "<!--<script>evil()</script>-->";
+  let raw_script = r#"<script>var s = "<script>x</script>";</script>"#;
+  let raw_style = "<style>/* <script> */</style>";
+  let textarea = "<textarea><script>x</script></textarea>";
+  let title_raw = "<title><script>x</script></title>";
+  let xmp = "<xmp><script>x</script></xmp>";
+  let noscript = "<noscript><script>x</script></noscript>";
+  let iframe = "<iframe><script>x</script></iframe>";
+  let plaintext = "<plaintext><script>x</script>";
+  let svg_foreign = "<svg><script>x</script></svg>";
+  let img_exfil = r#"<img src="https://evil.example/?x=" alt=">">"#;
+
+  let cases: &[(&str, usize, &str)] = &[
+    (attr_val, attr_val.find('>').unwrap(), "gt inside script attribute value"),
+    (img_exfil, img_exfil.find('>').unwrap(), "gt inside img attribute value"),
+    (img_exfil, img_exfil.len() - 1, "img start tag"),
+    ("<div>hello>world</div>", 10, "gt inside text node"),
+    ("<div></div>", 4, "div start tag"),
+    ("<scripts></scripts>", 8, "non-script prefix tag"),
+    ("<script>x</script>", 17, "closing script tag"),
+    ("<script/>", 8, "self-closing script"),
+    (r#"<script src="/a.js"/>"#, 20, "self-closing script with attr"),
+    ("<style/>", 7, "self-closing style"),
+    (r#"<script nonce="fixed">x</script>"#, 21, "script with existing nonce"),
+    (r#"<script NONCE="fixed">x</script>"#, 21, "script with uppercase NONCE"),
+    (r#"<script type="module" nonce="fixed">x</script>"#, 35, "script with nonce after attr"),
+    ("<script nonce>x</script>", 13, "script with boolean nonce"),
+    ("<script nonce=fixed>x</script>", 19, "script with unquoted nonce"),
+    (r#"<style nonce="fixed"></style>"#, 20, "style with existing nonce"),
+    (comment, comment.find("evil").unwrap() - 1, "script inside html comment"),
+    (raw_script, raw_script.rfind(">x").unwrap(), "script inside script rawtext"),
+    (raw_style, raw_style.find(" */").unwrap() - 1, "script inside style rawtext"),
+    (textarea, textarea.find(">x").unwrap(), "script inside textarea"),
+    (title_raw, title_raw.find(">x").unwrap(), "script inside title"),
+    (xmp, xmp.find(">x").unwrap(), "script inside xmp"),
+    (noscript, noscript.find(">x").unwrap(), "script inside noscript"),
+    (iframe, iframe.find(">x").unwrap(), "script inside iframe"),
+    (plaintext, plaintext.find(">x").unwrap(), "script inside plaintext"),
+    (svg_foreign, svg_foreign.find(">x").unwrap(), "script inside foreign svg"),
+  ];
+  for &(html, off, label) in cases {
+    assert_prelude_err(html, vec![off], label);
+    assert_fallback_err(html, vec![off], label);
+  }
+}
+
+#[test]
+fn ppr_validate_enforces_emitted_bytes_and_head_keys_invariants() {
+  use cordis_ssr::{DEFAULT_MAX_HEAD_ELEMENTS, PostponedState};
+
+  // 1. emitted_bytes != prelude.len() must be rejected.
+  for bad_len in [0usize, 11, 13, 999] {
+    let mut w = wire_state_for_html("<div>x</div>", Vec::new());
+    w.emitted_bytes = bad_len;
+    let res = PostponedState::from_bytes(&postcard::to_allocvec(&w).expect("encode"));
+    assert!(matches!(res, Err(SsrError::Codec(_))), "emitted_bytes={bad_len} must fail: {res:?}");
+  }
+
+  // 2. head_keys.len() == DEFAULT_MAX_HEAD_ELEMENTS is accepted; +1 is rejected.
+  let mut w_max = wire_state_for_html("<div>x</div>", Vec::new());
+  w_max.head_keys = (0..DEFAULT_MAX_HEAD_ELEMENTS).map(|i| WireHeadKey::MetaName(format!("k{i}"))).collect();
+  assert!(PostponedState::from_bytes(&postcard::to_allocvec(&w_max).expect("encode")).is_ok());
+
+  w_max.head_keys.push(WireHeadKey::MetaName("overflow".into()));
+  let res = PostponedState::from_bytes(&postcard::to_allocvec(&w_max).expect("encode"));
+  assert!(matches!(res, Err(SsrError::Codec(_))), "head_keys overflow must fail: {res:?}");
+
+  // 3. Duplicate HeadKey entries must be rejected.
+  for dup in [vec![WireHeadKey::Title, WireHeadKey::Title], vec![WireHeadKey::MetaName("description".into()), WireHeadKey::MetaName("description".into())]] {
+    let mut w = wire_state_for_html("<div>x</div>", Vec::new());
+    w.head_keys = dup;
+    let res = PostponedState::from_bytes(&postcard::to_allocvec(&w).expect("encode"));
+    assert!(matches!(res, Err(SsrError::Codec(_))), "duplicate head_keys must fail: {res:?}");
+  }
+
+  // 4. Non-lowercase MetaName, MetaProp, MetaHttpEquiv, and Preload `as` keys must be rejected.
+  let bad_keys = [
+    WireHeadKey::MetaName("Viewport".into()),
+    WireHeadKey::MetaProp("og:Title".into()),
+    WireHeadKey::MetaHttpEquiv("Content-Type".into()),
+    WireHeadKey::Preload((Some("Script".into()), "/app.js".into())),
+  ];
+  for bad in bad_keys {
+    let mut w = wire_state_for_html("<div>x</div>", Vec::new());
+    w.head_keys = vec![bad];
+    let res = PostponedState::from_bytes(&postcard::to_allocvec(&w).expect("encode"));
+    assert!(matches!(res, Err(SsrError::Codec(_))), "non-lowercase head_key must fail: {res:?}");
+  }
+
+  // 5. Case-sensitive URLs in Stylesheet, ModulePreload, and Preload href remain valid.
+  let mut w_ok = wire_state_for_html("<div>x</div>", Vec::new());
+  w_ok.head_keys = vec![
+    WireHeadKey::Title,
+    WireHeadKey::Charset,
+    WireHeadKey::Canonical,
+    WireHeadKey::MetaName("viewport".into()),
+    WireHeadKey::MetaProp("og:title".into()),
+    WireHeadKey::MetaHttpEquiv("content-type".into()),
+    WireHeadKey::Stylesheet("/App/Main.CSS".into()),
+    WireHeadKey::ModulePreload("/Mod/Entry.JS".into()),
+    WireHeadKey::Preload((Some("style".into()), "/App/Font.WOFF2".into())),
+    WireHeadKey::Preload((None, "/Data/File.JSON".into())),
+  ];
+  assert!(PostponedState::from_bytes(&postcard::to_allocvec(&w_ok).expect("encode")).is_ok());
 }
