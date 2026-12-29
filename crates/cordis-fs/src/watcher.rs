@@ -1,7 +1,8 @@
-use super::{FsError, FsPermissionSet, FsPolicy, WatchFilter, is_temporary_file};
+use super::{FsError, FsErrorCode, FsPermissionSet, FsPolicy, WatchFilter, is_temporary_file};
 use cordis_core::lock::{read, write};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, RwLock};
+use std::task::{Poll, Waker};
 use url::Url;
 pub type ChangeListener = Arc<dyn Fn(Url) + Send + Sync>;
 pub type EventListener = Arc<dyn Fn(WatchEvent) + Send + Sync>;
@@ -67,6 +68,8 @@ struct State {
   snapshot: Arc<ListenerSnapshot>,
   ready: bool,
   closed: bool,
+  ready_error: Option<FsError>,
+  ready_wakers: Vec<Waker>,
   disposer: Option<WatchDisposer>,
   unregister: Option<WatchDisposer>,
 }
@@ -111,6 +114,25 @@ impl Watcher {
   }
   pub fn is_closed(&self) -> bool {
     read(&self.state).closed
+  }
+  pub async fn wait_ready(&self) -> Result<(), FsError> {
+    std::future::poll_fn(|cx| {
+      let mut s = write(&self.state);
+      if s.ready {
+        return Poll::Ready(Ok(()));
+      }
+      if let Some(err) = s.ready_error.clone() {
+        return Poll::Ready(Err(err));
+      }
+      if s.closed {
+        return Poll::Ready(Err(FsError::new(FsErrorCode::Unknown, Some(self.url.clone()), "watcher disposed before becoming ready")));
+      }
+      if !s.ready_wakers.iter().any(|w| w.will_wake(cx.waker())) {
+        s.ready_wakers.push(cx.waker().clone());
+      }
+      Poll::Pending
+    })
+    .await
   }
   fn replace_slot(&self, d: Option<WatchDisposer>, slot: impl FnOnce(&mut State) -> &mut Option<WatchDisposer>) -> Result<Option<WatchDisposer>, WatchDisposer> {
     let mut s = write(&self.state);
@@ -195,41 +217,92 @@ impl Watcher {
     }
   }
   pub fn emit_ready(&self) {
-    let ls: Vec<_> = {
+    let (wakers, ls): (Vec<_>, Vec<_>) = {
       let mut s = write(&self.state);
       if s.closed || s.ready {
         return;
       }
       s.ready = true;
-      s.hooks.iter().filter_map(|(_, h)| if let Hook::Ready(f) = h { Some(Arc::clone(f)) } else { None }).collect()
+      (std::mem::take(&mut s.ready_wakers), s.hooks.iter().filter_map(|(_, h)| if let Hook::Ready(f) = h { Some(Arc::clone(f)) } else { None }).collect())
     };
+    wakers.into_iter().for_each(Waker::wake);
     ls.into_iter().for_each(|l| l());
   }
   pub fn emit_error(&self, err: FsError) {
-    let ls: Vec<_> = {
-      let s = read(&self.state);
+    let (wakers, ls): (Vec<_>, Vec<_>) = {
+      let mut s = write(&self.state);
       if s.closed {
         return;
       }
-      s.hooks.iter().filter_map(|(_, h)| if let Hook::Error(f) = h { Some(Arc::clone(f)) } else { None }).collect()
+      let wakers = if !s.ready {
+        s.ready_error.get_or_insert_with(|| err.clone());
+        std::mem::take(&mut s.ready_wakers)
+      } else {
+        Vec::new()
+      };
+      (wakers, s.hooks.iter().filter_map(|(_, h)| if let Hook::Error(f) = h { Some(Arc::clone(f)) } else { None }).collect())
     };
+    wakers.into_iter().for_each(Waker::wake);
     Self::dispatch(&ls, err);
   }
   pub fn dispose(&self) {
-    let (d, u) = {
+    let (wakers, d, u) = {
       let mut s = write(&self.state);
       if s.closed {
         return;
       }
       (s.closed, s.snapshot) = (true, Arc::new(ListenerSnapshot::default()));
       s.hooks.clear();
-      (s.disposer.take(), s.unregister.take())
+      (std::mem::take(&mut s.ready_wakers), s.disposer.take(), s.unregister.take())
     };
+    wakers.into_iter().for_each(Waker::wake);
     [d, u].into_iter().flatten().for_each(|f| f());
   }
 }
 impl Drop for Watcher {
   fn drop(&mut self) {
     self.dispose();
+  }
+}
+
+#[cfg(any(feature = "local", feature = "memory"))]
+pub(crate) struct WatchBucket<T> {
+  pub(crate) recursive: Vec<T>,
+  pub(crate) direct: Vec<T>,
+}
+#[cfg(any(feature = "local", feature = "memory"))]
+impl<T> Default for WatchBucket<T> {
+  fn default() -> Self {
+    Self { recursive: Vec::new(), direct: Vec::new() }
+  }
+}
+#[cfg(any(feature = "local", feature = "memory"))]
+impl<T> WatchBucket<T> {
+  pub(crate) fn is_empty(&self) -> bool {
+    self.recursive.is_empty() && self.direct.is_empty()
+  }
+  pub(crate) fn vec_mut(&mut self, recursive: bool) -> &mut Vec<T> {
+    if recursive { &mut self.recursive } else { &mut self.direct }
+  }
+  pub(crate) fn push(&mut self, recursive: bool, item: T) -> usize {
+    let subs = self.vec_mut(recursive);
+    let idx = subs.len();
+    subs.push(item);
+    idx
+  }
+  pub(crate) fn swap_remove(&mut self, recursive: bool, idx: usize, on_moved: impl FnOnce(&T, usize)) -> Option<T> {
+    let subs = self.vec_mut(recursive);
+    if idx >= subs.len() {
+      return None;
+    }
+    let removed = subs.swap_remove(idx);
+    if let Some(moved) = subs.get(idx) {
+      on_moved(moved, idx);
+    }
+    Some(removed)
+  }
+  #[cfg(all(feature = "local", not(target_arch = "wasm32")))]
+  pub(crate) fn iter_all(&self) -> impl Iterator<Item = &T> {
+    self.recursive.iter().chain(self.direct.iter())
   }
 }

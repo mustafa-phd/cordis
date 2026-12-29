@@ -12,7 +12,7 @@ use cordis_cli::{
 #[cfg(feature = "builder")]
 use cordis_cli::{
   BuildError, BuildRunOptions, BuildSummary, ConfigOutput, DependencyGraphSnapshot, DevWatchEvent, InfoOptions, PluginBuildOutcome, PluginBuildSuccess, WatchDebouncer, diff_plugin_specs,
-  format_build_summary_lines, format_dependency_graph, load_cli_env_for_config, next_debounced_batch, reload_dev_specs_on_watch_batch, run_check, run_dev, try_collect_info,
+  format_build_summary_lines, format_dependency_graph, load_cli_env_for_config, next_debounced_batch, reload_dev_specs_with_env_on_watch_batch, run_check, run_dev, try_collect_info,
 };
 #[cfg(all(feature = "builder", feature = "json"))]
 use cordis_cli::{export_config_json_schema, run_manifest};
@@ -450,7 +450,7 @@ async fn dev_watch_overflow_and_quiet_log_level_e2e() {
   let (env_opts, env_map, build_opts) = (no_env_opts(), BTreeMap::new(), BuildRunOptions::default());
   let reload_input =
     cordis_cli::DevSpecReloadInput { config_path: cfg.to_str().unwrap(), build_opts: &build_opts, env_opts: &env_opts, base_process_env: &env_map, config_overrides: &[], plugins_filter: &[] };
-  assert!(reload_dev_specs_on_watch_batch(&[DevWatchEvent::Plugin("plug-a".into())], false, reload_input).await.is_none());
+  assert!(reload_dev_specs_with_env_on_watch_batch(&[DevWatchEvent::Plugin("plug-a".into())], false, reload_input).await.is_none());
   wr(&cfg, format!("plugins:\n{p_a}{p_b}"));
   let (tx, mut rx) = mpsc::channel::<DevWatchEvent>(1);
   let overflow = Arc::new(AtomicBool::new(false));
@@ -462,17 +462,17 @@ async fn dev_watch_overflow_and_quiet_log_level_e2e() {
   let mut deb = WatchDebouncer::with_limits(Duration::from_millis(10), Duration::from_millis(40), 4);
   let batch = next_debounced_batch(&mut rx, &overflow, &mut deb).await.unwrap();
   assert!(batch.overflowed && !batch.items.contains(&DevWatchEvent::ConfigReload));
-  let initial = reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, reload_input).await.unwrap().unwrap();
-  let reloaded = reload_dev_specs_on_watch_batch(&batch.items, batch.overflowed, reload_input).await.unwrap().unwrap();
+  let (initial, _) = reload_dev_specs_with_env_on_watch_batch(&[DevWatchEvent::ConfigReload], false, reload_input).await.unwrap().unwrap();
+  let (reloaded, _) = reload_dev_specs_with_env_on_watch_batch(&batch.items, batch.overflowed, reload_input).await.unwrap().unwrap();
   assert_eq!(reloaded.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["plug-a", "plug-b"]);
   let (unchanged, dirty) = diff_plugin_specs(&initial, &reloaded);
   assert!(!unchanged && dirty.is_empty());
   wr(&cfg, format!("plugins:\n{p_a_mod}{p_b}"));
-  let modified = reload_dev_specs_on_watch_batch(&[], true, reload_input).await.unwrap().unwrap();
+  let (modified, _) = reload_dev_specs_with_env_on_watch_batch(&[], true, reload_input).await.unwrap().unwrap();
   let (mod_changed, mod_dirty) = diff_plugin_specs(&reloaded, &modified);
   assert!(mod_changed && mod_dirty.iter().map(|s| s.id.as_str()).collect::<Vec<_>>() == vec!["plug-a"]);
   wr(&cfg, format!("plugins:\n{p_a_mod}"));
-  let removed = reload_dev_specs_on_watch_batch(&[], true, reload_input).await.unwrap().unwrap();
+  let (removed, _) = reload_dev_specs_with_env_on_watch_batch(&[], true, reload_input).await.unwrap().unwrap();
   let (rem_changed, rem_dirty) = diff_plugin_specs(&modified, &removed);
   assert!(rem_changed && rem_dirty.is_empty());
   let qdir = TestProject::new("quiet-log-level-e2e").with_config("[]\n");
@@ -1083,17 +1083,17 @@ async fn reload_dev_specs_on_watch_batch_returns_errors_for_malformed_yaml_and_i
   let reload_input =
     cordis_cli::DevSpecReloadInput { config_path: cfg_path.to_str().unwrap(), build_opts: &build_opts, env_opts: &env_opts, base_process_env: &env_map, config_overrides: &[], plugins_filter: &[] };
   dir.write_config("plugins:\n  - [unterminated\n");
-  assert!(!reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, reload_input).await.unwrap().unwrap_err().to_string().is_empty());
+  assert!(!reload_dev_specs_with_env_on_watch_batch(&[DevWatchEvent::ConfigReload], false, reload_input).await.unwrap().unwrap_err().to_string().is_empty());
   dir.write_config(valid_cfg);
   dir.write_file(".env", [0xff, 0xfe, b'\n']);
-  assert!(!reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, reload_input).await.unwrap().unwrap_err().to_string().is_empty());
+  assert!(!reload_dev_specs_with_env_on_watch_batch(&[DevWatchEvent::ConfigReload], false, reload_input).await.unwrap().unwrap_err().to_string().is_empty());
   dir.remove_file(".env");
   dir.create_dir(".env");
-  assert!(!reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, reload_input).await.unwrap().unwrap_err().to_string().is_empty());
+  assert!(!reload_dev_specs_with_env_on_watch_batch(&[DevWatchEvent::ConfigReload], false, reload_input).await.unwrap().unwrap_err().to_string().is_empty());
   std::fs::remove_dir(dir.path().join(".env")).unwrap();
   let missing_explicit = cordis_cli::EnvLoadOptions { env_files: vec!["missing.env".into()], ..Default::default() };
   assert!(
-    reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, cordis_cli::DevSpecReloadInput { env_opts: &missing_explicit, ..reload_input })
+    reload_dev_specs_with_env_on_watch_batch(&[DevWatchEvent::ConfigReload], false, cordis_cli::DevSpecReloadInput { env_opts: &missing_explicit, ..reload_input })
       .await
       .unwrap()
       .unwrap_err()
@@ -1101,7 +1101,7 @@ async fn reload_dev_specs_on_watch_batch_returns_errors_for_malformed_yaml_and_i
       .contains("missing.env")
   );
   dir.write_file(".env", "OK_KEY=1\n");
-  let ok_specs = reload_dev_specs_on_watch_batch(&[DevWatchEvent::ConfigReload], false, reload_input).await.unwrap().unwrap();
+  let (ok_specs, _) = reload_dev_specs_with_env_on_watch_batch(&[DevWatchEvent::ConfigReload], false, reload_input).await.unwrap().unwrap();
   assert!(ok_specs.len() == 1 && ok_specs[0].id == "plug-a");
 }
 #[test]

@@ -88,6 +88,9 @@ pub fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
 pub fn non_empty_parent(path: &Path) -> Option<&Path> {
   path.parent().filter(|p| !p.as_os_str().is_empty())
 }
+fn dir_or_dot(path: &Path) -> &Path {
+  if path.as_os_str().is_empty() { Path::new(".") } else { path }
+}
 pub fn parent_dir_or_dot(path: &Path) -> &Path {
   non_empty_parent(path).unwrap_or_else(|| Path::new("."))
 }
@@ -196,7 +199,7 @@ pub fn create_dir_all_leaf_nofollow(path: &Path, mode: Option<u32>) -> io::Resul
   if !matches!(norm.components().next_back(), Some(Component::Normal(_))) {
     return open_ambient_dir(&norm);
   }
-  let open = |p: &Path| open_ambient_dir(if p.as_os_str().is_empty() { Path::new(".") } else { p });
+  let open = |p: &Path| open_ambient_dir(dir_or_dot(p));
   let (mut cur, mut missing) = (norm.as_path(), Vec::new());
   let dir = loop {
     match cur.components().next_back() {
@@ -613,7 +616,7 @@ impl Target {
   }
   fn open_ambient(path: &Path, url: &Url, op: Op, require_parent: bool) -> FsResult<Self> {
     let (dir_path, rel, is_root) = match (path.parent(), path.file_name()) {
-      (Some(par), Some(name)) => (if par.as_os_str().is_empty() { Path::new(".") } else { par }, PathBuf::from(name), false),
+      (Some(par), Some(name)) => (dir_or_dot(par), PathBuf::from(name), false),
       _ => {
         ensure(!require_parent, || fserr(FsErrorCode::PermissionDenied, url, "no parent"))?;
         (path, PathBuf::from("."), true)

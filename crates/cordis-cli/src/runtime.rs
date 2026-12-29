@@ -650,12 +650,16 @@ impl NativeRuntime {
     let (intercept, wasm_confined_root) = match validated_wasm_fs_root.as_deref() {
       Some(root) => {
         let mut u = cordis_fs::resolve_path(root, Some(&base_url)).map_err(StartupError::boot)?;
-        (!u.path().ends_with('/')).then(|| u.set_path(&format!("{}/", u.path())));
+        if !u.path().ends_with('/') {
+          u.set_path(&format!("{}/", u.path()));
+        }
         let confined_path = u.to_file_path().map_or_else(
           |()| base_dir_canon.clone(),
           |p| {
             let canon = std::fs::canonicalize(&p).unwrap_or(p);
-            Url::from_directory_path(&canon).into_iter().for_each(|cu| u = cu);
+            if let Ok(cu) = Url::from_directory_path(&canon) {
+              u = cu;
+            }
             canon
           },
         );
@@ -1071,6 +1075,11 @@ async fn arm_env_watchers(fs: &Fs, by_dir: HashMap<PathBuf, HashSet<String>>) ->
     if let Ok(w) = fs.watch_async_with(url, WatchOptions { debounce_ms: Some(15), filter: Some(filter), recursive: false }).await {
       let tx_c = tx.clone();
       let unsub = w.on_change(move |_| _ = tx_c.try_send(()));
+      if w.wait_ready().await.is_err() {
+        unsub();
+        w.dispose();
+        continue;
+      }
       handles.push((w, unsub));
     }
   }

@@ -90,11 +90,14 @@ fn keygen_role_scoped_trust_bundles_enforce_separation_of_duties() {
       assert!(e.contains("lacks required role") || e.contains("CHECKPOINT"), "{e}");
     }
     let sk = cordis_cli::load_secret_key(&kg.secret_key_path).unwrap();
-    let update = TrustStoreUpdate::sign_deterministic(&sk, 1, 2_000, TrustStore::new()).unwrap();
     let mut store = cordis_package_wasm::load_trust_store_from_path(ts_path).unwrap();
+    let next_store = store.clone();
+    let update = TrustStoreUpdate::sign_deterministic(&sk, 1, 2_000, next_store).unwrap();
     let ur = store.apply_signed_update_at(&update, 1_000);
     if exp_role == KeyRoles::ROOT {
       assert_eq!(ur.unwrap(), kg.key_id);
+      let lockout_update = TrustStoreUpdate::sign_deterministic(&sk, 2, 2_000, TrustStore::new()).unwrap();
+      assert!(matches!(store.apply_signed_update_at(&lockout_update, 1_000), Err(IntegrityError::TrustStoreRootLockout { .. })));
     } else {
       assert_eq!(ur, Err(IntegrityError::UnauthorizedRole { key_id: kg.key_id, required: KeyRoles::ROOT, actual: exp_role }));
     }

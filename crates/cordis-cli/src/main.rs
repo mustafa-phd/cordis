@@ -133,12 +133,9 @@ mod app {
     match parse_args(&args, base_config).unwrap_or_else(|e| fail_cli(e, c_err)) {
       CliAction::Output(t) => emit_text(&t),
       CliAction::None => {}
-      CliAction::Init(o) => {
-        vdiag(out_opts, "init", format!("cwd={} template={}", cwd.display(), o.template.as_deref().unwrap_or("default")));
-        exit_if(run_scaffold_with_args(ScaffoldOptions { name: "cordis".into(), version: CORDIS_VERSION.into(), output: out_opts, ..Default::default() }, o, &cwd))
-      }
-      CliAction::New(o) => {
-        vdiag(out_opts, "new", format!("cwd={} project={} template={}", cwd.display(), o.project.as_deref().unwrap_or("<prompt>"), o.template.as_deref().unwrap_or("default")));
+      CliAction::Init(o) | CliAction::New(o) => {
+        let is_new = o.project.as_deref() != Some(".");
+        vdiag(out_opts, if is_new { "new" } else { "init" }, format!("cwd={} template={}", cwd.display(), o.template.as_deref().unwrap_or("default")));
         exit_if(run_scaffold_with_args(ScaffoldOptions { name: "cordis".into(), version: CORDIS_VERSION.into(), output: out_opts, ..Default::default() }, o, &cwd))
       }
       CliAction::Info(o) => {

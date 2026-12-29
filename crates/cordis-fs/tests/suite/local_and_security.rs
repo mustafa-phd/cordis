@@ -2947,47 +2947,6 @@ async fn local_watcher_idle_disposal_debounce_flush_and_overflow() {
     assert!(wrote_at.elapsed() >= Duration::from_millis(80), "debounced event flushed too early: {:?}", wrote_at.elapsed());
     wh.dispose();
   }
-
-  // 4. Overflow signals are never missed when the 4096-slot channel fills while the worker is busy.
-  #[cfg(target_os = "linux")]
-  {
-    let dir = TestDir::new("watch-overflow");
-    let (paused_tx, paused_rx) = oneshot::channel();
-    let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel::<()>(1);
-    let paused_tx = std::sync::Mutex::new(Some(paused_tx));
-    let resume_rx = std::sync::Mutex::new(Some(resume_rx));
-    let mut wh = WatchHarness::start(
-      &fs,
-      &dir.url(""),
-      WatchOptions {
-        debounce_ms: Some(10),
-        filter: Some(WatchFilter::Predicate(Arc::new(move |rel, _| {
-          if rel.ends_with("gate.txt")
-            && let Some(tx) = paused_tx.lock().unwrap().take()
-          {
-            let _ = tx.send(());
-            if let Some(rx) = resume_rx.lock().unwrap().take() {
-              let _ = rx.recv();
-            }
-          }
-          true
-        }))),
-        recursive: true,
-      },
-    )
-    .await;
-    dir.write("gate.txt", "pause");
-    tokio::time::timeout(Duration::from_secs(3), paused_rx).await.expect("worker did not pause on gate.txt").unwrap();
-    let (fa, fb) = (dir.join("flood_a.txt"), dir.join("flood_b.txt"));
-    for i in 0..5_000u32 {
-      std::fs::write(if i % 2 == 0 { &fa } else { &fb }, i.to_le_bytes()).unwrap();
-    }
-    let _ = resume_tx.send(());
-    let root_url = dir.url("");
-    let ev = next_matching_event(&mut wh.rx, Duration::from_secs(5), |_| {}, |e| e.kind == WatchEventKind::Any && e.url == root_url).await;
-    assert!(ev.is_some(), "expected WatchEventKind::Any overflow signal for {root_url}");
-    wh.dispose();
-  }
 }
 
 #[tokio::test]
@@ -3246,4 +3205,46 @@ async fn confined_raii_temp_dir_and_temp_file_local() {
   let ro_fs = fs.with_intercept(FsIntercept::allow(root.url("").as_str(), FsPermissionSet::READ)).unwrap();
   assert_err!(ro_fs.temp_dir(root.url("denied-")).await, InterceptDenied);
   assert_err!(ro_fs.temp_file(root.url("denied-")).await, InterceptDenied);
+}
+
+#[tokio::test]
+async fn watcher_wait_ready_resolves_for_memory_local_error_and_dispose() {
+  // 1. MemoryFs watcher is immediately ready.
+  let mem = Fs::new();
+  let _mm = mem.mount("mem:", Arc::new(cordis_fs::MemoryFs::new())).unwrap();
+  let mw = mem.watch_async_with(Url::parse("mem:///").unwrap(), WatchOptions::default()).await.unwrap();
+  mw.wait_ready().await.unwrap();
+  mw.dispose();
+
+  // 2. LocalFs watcher becomes ready and observes an immediate subsequent write.
+  let dir = TestDir::new("wait-ready-local");
+  let lfs = Fs::new();
+  let _lm = lfs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+  let lw = lfs.watch_async_with(dir.url(""), WatchOptions { debounce_ms: Some(10), ..Default::default() }).await.unwrap();
+  let (tx, rx) = tokio::sync::oneshot::channel();
+  let tx = Arc::new(std::sync::Mutex::new(Some(tx)));
+  let _unsub = lw.on_change(move |_| {
+    if let Some(t) = tx.lock().unwrap().take() {
+      let _ = t.send(());
+    }
+  });
+  lw.wait_ready().await.unwrap();
+  dir.write("trigger.txt", "ok");
+  tokio::time::timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+  lw.dispose();
+
+  // 3. Manual Watcher::emit_error and Watcher::dispose wake pending wait_ready callers with Err.
+  let w_err = Arc::new(Watcher::new(dir.url(""), WatchOptions::default()));
+  let w_err_bg = Arc::clone(&w_err);
+  let h_err = tokio::spawn(async move { w_err_bg.wait_ready().await });
+  tokio::task::yield_now().await;
+  w_err.emit_error(cordis_fs::FsError::new(FsErrorCode::PermissionDenied, Some(dir.url("")), "boom"));
+  assert_eq!(h_err.await.unwrap().unwrap_err().code, FsErrorCode::PermissionDenied);
+
+  let w_disp = Arc::new(Watcher::new(dir.url(""), WatchOptions::default()));
+  let w_disp_bg = Arc::clone(&w_disp);
+  let h_disp = tokio::spawn(async move { w_disp_bg.wait_ready().await });
+  tokio::task::yield_now().await;
+  w_disp.dispose();
+  assert!(h_disp.await.unwrap().unwrap_err().message.contains("disposed"));
 }

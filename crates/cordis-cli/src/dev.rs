@@ -133,10 +133,6 @@ fn format_dev_shortcut_urls(server_urls: Option<&DevServerUrls>, hmr_url: Option
     None => format_dev_urls(None, hmr_url),
   }
 }
-#[doc(hidden)]
-pub async fn reload_dev_specs_on_watch_batch(batch_items: &[DevWatchEvent], overflowed: bool, input: DevSpecReloadInput<'_>) -> Option<crate::builder::BuildResult<Vec<ResolvedPluginBuild>>> {
-  reload_dev_specs_with_env_on_watch_batch(batch_items, overflowed, input).await.map(|r| r.map(|(specs, _)| specs))
-}
 pub fn format_dev_readiness_banner(mode: &str, config_path: &str, hmr_status: &str, watched_plugins: usize) -> String {
   format!("cordis dev ready (mode={mode}, config={config_path}, hmr={hmr_status}, watched_plugins={watched_plugins})")
 }
@@ -247,7 +243,6 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
     key = Some(Arc::new(kp.secret_key().clone()));
   }
   let (mut extra_trust_keys, win) = (refresh_dev_trust_keys(opts.config.allow_unsigned_wasm, key.clone(), specs.clone()).await?, Duration::from_millis(opts.debounce_ms.max(10)));
-  let max_wait = win.saturating_mul(4);
   let DevWatchContext { fs, _fs_mount, tx, mut rx, overflow, fs_debounce_ms, mut plugin_ws, config_ws } = start_watch_context(&specs, &cfg_path_str, opts.debounce_ms).await?;
   let reload_spec = Arc::new(WatchReloadSpec::new(cfg_path_str, opts.build.clone(), opts.config.env.clone(), base_process_env.clone(), opts.config.config_overrides.clone(), opts.plugins.clone()));
   tokio::pin!(shutdown);
@@ -289,7 +284,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   };
   #[cfg(feature = "hmr")]
   let (hmr, hmr_server) = if !opts.no_hmr {
-    let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), HmrConfig { debounce: win, max_wait, ..Default::default() });
+    let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), HmrConfig { debounce: win, max_wait: win.saturating_mul(4), ..Default::default() });
     #[cfg(feature = "template")]
     hmr.bind_template_registry(rt.template_services());
     let hmr_dirs = collect_hmr_extra_dirs(
@@ -330,7 +325,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   let open_url = |rt: &NativeRuntime| active_dev_server_url(rt).or_else(|| hmr_url.clone());
   opts.open.as_deref().into_iter().for_each(|p| open_dev_browser(open_url(&rt).as_deref(), Some(p)));
   let (has_runtime_env_watch, bg_state) = (rt.env_watch_count() > 0, Arc::new(std::sync::Mutex::new((specs, plugin_ws, Arc::new(current_env.loaded.env.as_map().clone())))));
-  let (bg_state_main, kc, jobs, live_env, initial_len, ov_task) = (Arc::clone(&bg_state), key, opts.build.jobs, rt.live_env(), dev_watch_max_pending(lock(&bg_state).0.len()), Arc::clone(&overflow));
+  let (bg_state_main, kc, jobs, live_env, initial_specs, ov_task) = (Arc::clone(&bg_state), key, opts.build.jobs, rt.live_env(), lock(&bg_state).0.len(), Arc::clone(&overflow));
   let (wasm_loader_bg, trust_keys_bg, allow_unsigned_bg) = (rt.wasm_loader().clone(), opts.config.trust_keys.clone(), opts.config.allow_unsigned_wasm);
   let (base_dir_bg, cfg_dir_bg) = (base_dir, cfg_dir);
   #[cfg(feature = "hmr")]
@@ -359,7 +354,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   let no_hmr_bg = opts.no_hmr;
   let (clear_screen_bg, fs_bg, tx_bg, ov_bg) = (opts.clear_screen, fs.clone(), tx.clone(), Arc::clone(&overflow));
   let task = tokio::spawn(async move {
-    let deb = WatchDebouncer::with_limits(win, max_wait, initial_len);
+    let deb = dev_watch_debouncer(win, initial_specs);
     run_debounced_channel_loop(rx, ov_task, deb, move |batch| {
       let (bg_state, reload_spec, kc, live_env, fs_bg, tx_bg, ov_bg) =
         (Arc::clone(&bg_state), Arc::clone(&reload_spec), kc.clone(), live_env.clone(), fs_bg.clone(), tx_bg.clone(), Arc::clone(&ov_bg));
@@ -626,11 +621,6 @@ fn resolve_dev_server_urls_inner(tree: &[ConfigValue], port: u16, probe_lan: boo
 pub fn resolve_dev_server_urls_from_tree(tree: &[ConfigValue], port: u16) -> DevServerUrls {
   resolve_dev_server_urls_inner(tree, port, true)
 }
-#[cfg(feature = "server")]
-#[doc(hidden)]
-pub fn resolve_dev_server_url_from_tree(tree: &[ConfigValue], port: u16) -> String {
-  resolve_dev_server_urls_inner(tree, port, false).local
-}
 fn active_dev_server_urls_inner(rt: &NativeRuntime, probe_lan: bool) -> Option<DevServerUrls> {
   #[cfg(feature = "server")]
   {
@@ -787,7 +777,12 @@ async fn push_dir_watcher(ws: &mut EnvWatchGuard, fs: &Fs, dir: &Path, opts: Wat
   {
     let (tx_i, ov_i) = (sink.0.clone(), Arc::clone(sink.1));
     let unsub = w.on_change(move |_| _ = matches!(tx_i.try_send(event.clone()), Err(mpsc::error::TrySendError::Full(_))).then(|| ov_i.store(true, Ordering::Release)));
-    ws.push(w, unsub);
+    if w.wait_ready().await.is_ok() {
+      ws.push(w, unsub);
+    } else {
+      drop(unsub);
+      w.dispose();
+    }
   }
 }
 async fn spawn_config_watcher(fs: &Fs, config_path: &str, fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>) -> EnvWatchGuard {
@@ -805,7 +800,8 @@ async fn spawn_config_watcher(fs: &Fs, config_path: &str, fs_debounce_ms: u64, t
   }
   ws
 }
-async fn reload_dev_specs_with_env_on_watch_batch(
+#[doc(hidden)]
+pub async fn reload_dev_specs_with_env_on_watch_batch(
   batch_items: &[DevWatchEvent], overflowed: bool, input: DevSpecReloadInput<'_>,
 ) -> Option<crate::builder::BuildResult<(Vec<ResolvedPluginBuild>, CliEnvResult)>> {
   let true = (overflowed || batch_items.contains(&DevWatchEvent::ConfigReload)) else { return None };

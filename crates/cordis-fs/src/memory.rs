@@ -148,8 +148,7 @@ fn pending_one(hw: bool, root: &str, key: &str, is_dir: bool, kind: WatchEventKi
   hw.then(|| (root.to_owned(), vec![(key.to_owned(), is_dir, kind)]))
 }
 fn format_version(v: u64) -> String {
-  let mut buf = [0u8; 20];
-  format!("v{}", std::str::from_utf8(cordis_integrity::ascii::fmt_u64(v, &mut buf)).unwrap_or(""))
+  format!("v{v}")
 }
 fn check_file_target(trail: bool, is_root: bool, has_im: bool, url: &Url) -> FsResult<()> {
   ensure(!trail && !is_root, || dir_err(has_im, url))
@@ -246,18 +245,11 @@ struct WatchSub {
 }
 struct PrefixBucket {
   prefix: Arc<str>,
-  recursive: Vec<WatchSub>,
-  direct: Vec<WatchSub>,
+  subs: crate::watcher::WatchBucket<WatchSub>,
 }
 impl PrefixBucket {
   fn new(prefix: Arc<str>) -> Self {
-    Self { prefix, recursive: Vec::new(), direct: Vec::new() }
-  }
-  fn is_empty(&self) -> bool {
-    self.recursive.is_empty() && self.direct.is_empty()
-  }
-  fn vec_mut(&mut self, recursive: bool) -> &mut Vec<WatchSub> {
-    if recursive { &mut self.recursive } else { &mut self.direct }
+    Self { prefix, subs: crate::watcher::WatchBucket::default() }
   }
 }
 struct RootWatchers {
@@ -280,16 +272,12 @@ struct WatchRegistry {
 impl WatchRegistry {
   fn remove_in_root(re: &mut RootWatchers, by_id: &mut FastHashMap<u64, WatchLoc>, loc: &WatchLoc) {
     if let Some(bucket) = re.by_prefix.get_mut(&loc.prefix) {
-      let subs = bucket.vec_mut(loc.recursive);
-      if loc.idx < subs.len() {
-        subs.swap_remove(loc.idx);
-        if let Some(moved) = subs.get(loc.idx)
-          && let Some(moved_loc) = by_id.get_mut(&moved.id)
-        {
-          moved_loc.idx = loc.idx;
+      bucket.subs.swap_remove(loc.recursive, loc.idx, |moved, new_idx| {
+        if let Some(moved_loc) = by_id.get_mut(&moved.id) {
+          moved_loc.idx = new_idx;
         }
-      }
-      if bucket.is_empty() {
+      });
+      if bucket.subs.is_empty() {
         re.by_prefix.remove(&loc.prefix);
       }
     }
@@ -356,14 +344,12 @@ impl WatchHub {
     let id = (reg.next_id, reg.next_id += 1).0;
     let Some(re) = reg.roots.get_mut(root) else { return Ok(id) };
     let (prefix_arc, idx) = if let Some(bucket) = re.by_prefix.get_mut(prefix) {
-      let subs = bucket.vec_mut(recursive);
-      let idx = subs.len();
-      subs.push(WatchSub { id, weak, filter });
+      let idx = bucket.subs.push(recursive, WatchSub { id, weak, filter });
       (Arc::clone(&bucket.prefix), idx)
     } else {
       let p: Arc<str> = Arc::from(prefix);
       let mut bucket = PrefixBucket::new(Arc::clone(&p));
-      bucket.vec_mut(recursive).push(WatchSub { id, weak, filter });
+      bucket.subs.push(recursive, WatchSub { id, weak, filter });
       re.by_prefix.insert(Arc::clone(&p), bucket);
       (p, 0)
     };
@@ -387,7 +373,7 @@ impl WatchHub {
         let mut url_cache = None;
         visit_watch_prefixes(key, |pre, rel, is_nested| {
           if let Some(bucket) = re.by_prefix.get(pre) {
-            let iter = bucket.recursive.iter().chain(if is_nested { &[][..] } else { &bucket.direct[..] });
+            let iter = bucket.subs.recursive.iter().chain(if is_nested { &[][..] } else { &bucket.subs.direct[..] });
             for sub in iter {
               match sub.weak.upgrade().filter(|w| !w.is_closed()) {
                 None => dead.push(sub.id),

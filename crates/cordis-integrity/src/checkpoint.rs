@@ -53,7 +53,7 @@ mod c2sp_wire {
   }
   pub(super) fn parse_c2sp_ext_line(rest: &str) -> Result<(u16, Blake3Hash, Blake3Hash), IntegrityError> {
     let lower_hash = |hex: &str, field: &str| {
-      hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')).then_some(()).ok_or_else(|| IntegrityError::InvalidHex(format!("C2SP cordis extension {field} must be canonical lowercase hex")))?;
+      crate::codec::is_lowercase_hex(hex).then_some(()).ok_or_else(|| IntegrityError::InvalidHex(format!("C2SP cordis extension {field} must be canonical lowercase hex")))?;
       Blake3Hash::from_hex(hex)
     };
     let mut parts = rest.split(' ');

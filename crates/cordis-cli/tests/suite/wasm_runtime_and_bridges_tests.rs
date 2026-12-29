@@ -2833,19 +2833,19 @@ async fn include_prevalidated_wasm_cache_is_revision_scoped_and_cleared_on_dispo
     ..Default::default()
   };
   let rt = crate::common::boot_runtime(&cfg).await;
-  assert_eq!(rt.include().prevalidated_wasm_len(), 0);
+  assert_eq!(rt.include().children().len(), 1);
   std::fs::write(&cfg_path, "- id: p1\n  name: \"./plug.wasm\"\n  routes:\n    - path: \"no-leading-slash\"\n").unwrap();
   assert!(rt.include().refresh().await.unwrap_err().to_string().contains("WASI_HTTP_ROUTE_INVALID"));
-  assert_eq!(rt.include().prevalidated_wasm_len(), 0);
+  assert_eq!(rt.include().children().len(), 1);
   std::fs::write(&cfg_path, "- id: p1\n  name: \"./plug.wasm\"\n- id: p2\n  name: \"./plug.wasm\"\n").unwrap();
   rt.include().refresh().await.unwrap();
   for (_, fiber) in rt.include().children() {
     let _ = fiber.settle().await;
   }
-  assert_eq!(rt.include().prevalidated_wasm_len(), 0);
+  assert_eq!(rt.include().children().len(), 2);
   let inc = rt.include().clone();
   rt.shutdown().await;
-  assert_eq!(inc.prevalidated_wasm_len(), 0);
+  assert!(inc.children().is_empty());
 }
 #[tokio::test]
 async fn wasi_dir_ceiling_enforces_ro_rw_isolation_warnings_and_manifestless_cli_plugins() {

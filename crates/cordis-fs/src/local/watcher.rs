@@ -130,14 +130,16 @@ pub fn merge_event_kind(prev: WatchEventKind, next: WatchEventKind) -> WatchEven
     (_, K::Modify | K::Any) => K::Modify,
   }
 }
-fn notify_err(err: notify::Error, url: &Url) -> FsError {
-  let code = match &err.kind {
+fn notify_err_code(kind: &notify::ErrorKind) -> FsErrorCode {
+  match kind {
     notify::ErrorKind::PathNotFound => FsErrorCode::NotFound,
     notify::ErrorKind::MaxFilesWatch => FsErrorCode::Busy,
     notify::ErrorKind::Io(e) => classify_io(e, Op::Other),
     _ => FsErrorCode::Unknown,
-  };
-  fserr(code, url, err.to_string()).with_cause(err)
+  }
+}
+fn notify_err(err: notify::Error, url: &Url) -> FsError {
+  fserr(notify_err_code(&err.kind), url, err.to_string()).with_cause(err)
 }
 fn emit_one(w: &Watcher, p: &Path, kind: WatchEventKind) {
   let _ = path_url(p, kind.is_dir()).or_else(|_| Url::from_file_path(p)).map(|url| w.emit_event(WatchEvent { url, kind }));
@@ -400,19 +402,7 @@ impl Subscriber {
   }
 }
 
-#[derive(Default)]
-struct PathBucket {
-  recursive: Vec<Subscriber>,
-  direct: Vec<Subscriber>,
-}
-impl PathBucket {
-  fn is_empty(&self) -> bool {
-    self.recursive.is_empty() && self.direct.is_empty()
-  }
-  fn vec_mut(&mut self, recursive: bool) -> &mut Vec<Subscriber> {
-    if recursive { &mut self.recursive } else { &mut self.direct }
-  }
-}
+type PathBucket = crate::watcher::WatchBucket<Subscriber>;
 struct SubLoc {
   root: PathBuf,
   recursive: bool,
@@ -533,16 +523,10 @@ impl HubWorker {
         };
         if let Err(e) = res {
           self.os_watches.remove(root);
+          let (code, msg) = (notify_err_code(&e.kind), e.to_string());
           let mut dead = Vec::new();
           if let Some(bucket) = self.by_root.get(root) {
-            let msg = e.to_string();
-            let code = match &e.kind {
-              notify::ErrorKind::PathNotFound => FsErrorCode::NotFound,
-              notify::ErrorKind::MaxFilesWatch => FsErrorCode::Busy,
-              notify::ErrorKind::Io(io) => classify_io(io, Op::Other),
-              _ => FsErrorCode::Unknown,
-            };
-            for sub in bucket.direct.iter().chain(bucket.recursive.iter()) {
+            for sub in bucket.iter_all() {
               if let Some(w) = sub.alive() {
                 w.emit_error(fserr(code, w.url(), msg.clone()));
               } else {
@@ -550,28 +534,40 @@ impl HubWorker {
               }
             }
           }
-          for id in dead {
-            self.remove_subscriber(id);
-          }
+          self.prune_dead(dead);
         }
         self.reassert_descendant_watches(root);
       }
     }
   }
+  fn prune_dead(&mut self, dead: Vec<u64>) {
+    for id in dead {
+      self.remove_subscriber(id);
+    }
+  }
+  fn broadcast_all(&mut self, mut f: impl FnMut(&Watcher)) {
+    let mut dead = Vec::new();
+    for bucket in self.by_root.values() {
+      for sub in bucket.iter_all() {
+        if let Some(w) = sub.alive() {
+          f(&w);
+        } else {
+          dead.push(sub.id);
+        }
+      }
+    }
+    self.prune_dead(dead);
+  }
   fn remove_subscriber(&mut self, id: u64) {
     let Some(loc) = self.by_id.remove(&id) else { return };
     if let Some(bucket) = self.by_root.get_mut(&loc.root) {
-      let subs = bucket.vec_mut(loc.recursive);
-      if loc.idx < subs.len() {
-        let removed = subs.swap_remove(loc.idx);
-        if let Some(q) = removed.quota_slot {
-          q.release();
+      if let Some(removed) = bucket.swap_remove(loc.recursive, loc.idx, |moved, new_idx| {
+        if let Some(moved_loc) = self.by_id.get_mut(&moved.id) {
+          moved_loc.idx = new_idx;
         }
-        if let Some(moved) = subs.get(loc.idx)
-          && let Some(moved_loc) = self.by_id.get_mut(&moved.id)
-        {
-          moved_loc.idx = loc.idx;
-        }
+      }) && let Some(q) = removed.quota_slot
+      {
+        q.release();
       }
       if bucket.is_empty() {
         self.by_root.remove(&loc.root);
@@ -616,10 +612,7 @@ impl HubWorker {
         continue;
       }
       let (id, root) = (sub.id, sub.root.clone());
-      let bucket = self.by_root.entry(root.clone()).or_default();
-      let subs = bucket.vec_mut(os_rec);
-      let idx = subs.len();
-      subs.push(sub);
+      let idx = self.by_root.entry(root.clone()).or_default().push(os_rec, sub);
       self.by_id.insert(id, SubLoc { root, recursive: os_rec, idx });
       w.emit_ready();
     }
@@ -662,19 +655,7 @@ impl HubWorker {
     }
   }
   fn emit_any_global(&mut self) {
-    let mut dead = Vec::new();
-    for bucket in self.by_root.values() {
-      for sub in bucket.recursive.iter().chain(bucket.direct.iter()) {
-        if let Some(w) = sub.alive() {
-          w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any });
-        } else {
-          dead.push(sub.id);
-        }
-      }
-    }
-    for id in dead {
-      self.remove_subscriber(id);
-    }
+    self.broadcast_all(|w| w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any }));
   }
   fn emit_any_for_paths(&mut self, paths: &[PathBuf]) {
     if paths.is_empty() {
@@ -686,9 +667,7 @@ impl HubWorker {
         w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any });
       });
     }
-    for id in dead {
-      self.remove_subscriber(id);
-    }
+    self.prune_dead(dead);
   }
   fn emit_overflow(&mut self, state: OverflowState) {
     if state.global {
@@ -705,9 +684,7 @@ impl HubWorker {
         w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any });
       });
     }
-    for id in dead {
-      self.remove_subscriber(id);
-    }
+    self.prune_dead(dead);
   }
   fn next_due(&mut self) -> Option<Instant> {
     while let Some(&Reverse((due, id))) = self.due_heap.peek() {
@@ -753,42 +730,23 @@ impl HubWorker {
         self.due_heap.push(Reverse((next_d, id)));
       }
     }
-    for id in dead {
-      self.remove_subscriber(id);
-    }
+    self.prune_dead(dead);
   }
   fn handle(&mut self, res: notify::Result<Event>, now: Instant) {
     let ev = match res {
       Ok(ev) => ev,
       Err(e) => {
-        let mut dead = Vec::new();
-        let msg = e.to_string();
-        let code = match &e.kind {
-          notify::ErrorKind::PathNotFound => FsErrorCode::NotFound,
-          notify::ErrorKind::MaxFilesWatch => FsErrorCode::Busy,
-          notify::ErrorKind::Io(io) => classify_io(io, Op::Other),
-          _ => FsErrorCode::Unknown,
-        };
+        let (code, msg) = (notify_err_code(&e.kind), e.to_string());
         if e.paths.is_empty() {
-          for bucket in self.by_root.values() {
-            for sub in bucket.recursive.iter().chain(bucket.direct.iter()) {
-              if let Some(w) = sub.alive() {
-                w.emit_error(fserr(code, w.url(), msg.clone()));
-              } else {
-                dead.push(sub.id);
-              }
-            }
-          }
+          self.broadcast_all(|w| w.emit_error(fserr(code, w.url(), msg.clone())));
         } else {
-          let mut seen = FastHashSet::default();
+          let (mut seen, mut dead) = (FastHashSet::default(), Vec::new());
           for p in &e.paths {
             self.visit_matching_path(p, 0, &mut seen, &mut dead, |w| {
               w.emit_error(fserr(code, w.url(), msg.clone()));
             });
           }
-        }
-        for id in dead {
-          self.remove_subscriber(id);
+          self.prune_dead(dead);
         }
         return;
       }

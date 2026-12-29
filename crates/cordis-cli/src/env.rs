@@ -287,10 +287,7 @@ pub fn try_resolve_env_files(config: &EnvConfig, process_env: &BTreeMap<String, 
       .collect();
   }
   let mode = effective_mode_str(config.mode.as_deref(), process_env);
-  let b = mode.as_bytes();
-  ensure(!(b.iter().any(|&c| matches!(c, 0 | b'/' | b'\\')) || b.windows(2).any(|w| w == b"..")), || {
-    EnvError::Config(format!("invalid mode {mode:?}: must not contain '/', '\\\\', '..', or NUL bytes"))
-  })?;
+  ensure(!mode.contains(['\0', '/', '\\']) && !mode.contains(".."), || EnvError::Config(format!("invalid mode {mode:?}: must not contain '/', '\\\\', '..', or NUL bytes")))?;
   Ok(vec![format!("{prefix}.env"), format!("{prefix}.env.local"), format!("{prefix}.env.{mode}"), format!("{prefix}.env.{mode}.local")])
 }
 pub fn load_env_from_files(reader: &dyn FileReader, process_env: &BTreeMap<String, String>, files: &[String], explicit: bool, config: &EnvConfig) -> Result<LoadedEnv, EnvError> {
