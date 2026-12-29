@@ -380,7 +380,7 @@ caller_limit_getters!(
   max_payload_bytes: usize, max_event_hops: u8, max_routes_per_plugin: usize, max_head_hooks_per_plugin: usize, max_slot_providers_per_plugin: usize, max_template_helpers_per_plugin: usize,
   max_active_timers: usize, min_timer_interval_ms: u64, max_outbound_http_timeout_ms: u64, max_open_http_streams: usize, max_inbound_stream_bytes: usize
 );
-pub(super) enum WasmRpcOutput {
+pub(crate) enum WasmRpcOutput {
   Ready(Result<Vec<u8>, String>),
   Future(BoxFuture<'static, Result<Vec<u8>, String>>),
 }
@@ -402,6 +402,10 @@ impl WasmRpcService {
   }
   pub fn new_with_context<F: Fn(&WasmRpcCallerContext, &str, Vec<u8>) -> BoxFuture<'static, Result<Vec<u8>, String>> + Send + Sync + 'static>(n: impl Into<String>, h: F) -> Self {
     Self { name: n.into(), handler: WasmRpcHandler::Dynamic(Arc::new(move |c, m, p| WasmRpcOutput::Future(h(c, m, p)))) }
+  }
+  #[cfg(feature = "bridges")]
+  pub(crate) fn new_dynamic_with_context<F: Fn(&WasmRpcCallerContext, &str, Vec<u8>) -> WasmRpcOutput + Send + Sync + 'static>(n: impl Into<String>, h: F) -> Self {
+    Self { name: n.into(), handler: WasmRpcHandler::Dynamic(Arc::new(h)) }
   }
   pub fn new_sync<F: Fn(&str, Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync + 'static>(n: impl Into<String>, h: F) -> Self {
     Self { name: n.into(), handler: WasmRpcHandler::Dynamic(Arc::new(move |_, m, p| WasmRpcOutput::Ready(h(m, p)))) }

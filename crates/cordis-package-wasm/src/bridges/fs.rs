@@ -19,7 +19,7 @@ use cordis_fs::{
 };
 use futures_util::StreamExt;
 use std::{
-  collections::HashMap,
+  collections::{HashMap, VecDeque},
   ffi::OsStr,
   io::{self, ErrorKind},
   path::{Component, Path},
@@ -35,6 +35,7 @@ const DEFAULT_MAX_OPEN_FS_WRITE_STREAMS: usize = 16;
 const FS_WRITE_CHANNEL_CAPACITY: usize = 4;
 const MAX_FS_WRITE_STREAM_MULTIPLIER: usize = 64;
 const DEFAULT_FS_WRITE_STREAM_TIMEOUT_MS: u64 = 30_000;
+const MAX_EXPIRED_FS_TOMBSTONES: usize = 256;
 
 fn max_range_data_bytes(max_bytes: usize) -> usize {
   if max_bytes <= 2 {
@@ -131,7 +132,30 @@ struct FsWriteStreamHandle {
 }
 #[derive(Default)]
 struct FsWriteStreamRegistry {
-  streams: super::OwnedBridgeTable<Arc<FsWriteStreamHandle>>,
+  streams: super::DeadlineBridgeTable<Arc<FsWriteStreamHandle>>,
+  expired_errors: cordis_integrity::fxhash::FxHashMap<u64, (Option<u64>, String)>,
+  expired_order: VecDeque<u64>,
+}
+impl FsWriteStreamRegistry {
+  fn record_expired_error(&mut self, id: u64, owner: Option<u64>, timeout_ms: u64) {
+    let msg = format!("fs write stream {id} timed out after {timeout_ms}ms");
+    if self.expired_errors.insert(id, (owner, msg)).is_none() {
+      self.expired_order.push_back(id);
+      while self.expired_errors.len() > MAX_EXPIRED_FS_TOMBSTONES {
+        let Some(oldest) = self.expired_order.pop_front() else {
+          break;
+        };
+        let _ = self.expired_errors.remove(&oldest);
+      }
+    }
+  }
+  fn take_expired_error(&mut self, id: u64, caller: &crate::WasmRpcCallerContext) -> Option<String> {
+    let belongs = self.expired_errors.get(&id).is_some_and(|(owner, _)| caller.is_host() || *owner == caller.owner_id());
+    if belongs { self.expired_errors.remove(&id).map(|(_, msg)| msg) } else { None }
+  }
+  fn clear_expired_error(&mut self, id: u64, caller: &crate::WasmRpcCallerContext) {
+    let _ = self.take_expired_error(id, caller);
+  }
 }
 impl FsWriteStreamHandle {
   fn cancel(&self) {
@@ -192,7 +216,7 @@ fn is_escape_io_err(e: &io::Error, dir: &CapDir, name: &OsStr) -> bool {
 }
 fn take_write_stream(registry: &Arc<RwLock<FsWriteStreamRegistry>>, id: u64, caller: &crate::WasmRpcCallerContext) -> Option<Arc<FsWriteStreamHandle>> {
   let mut handle = None;
-  super::remove_owned_entry(registry, id, caller, |g| &g.streams, |g, i| g.streams.remove(i), |h| handle = Some(h));
+  super::remove_owned_entry(registry, id, caller, |g| g.streams.table(), |g, i| g.streams.remove(i), |h| handle = Some(h));
   handle
 }
 fn url_within(boundary: &Url, target: &Url) -> bool {
@@ -605,9 +629,15 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
         },
         "write_stream_open" (req: FsWriteStreamOpenRequest) => {
           let max_open = caller.max_open_http_streams().clamp(1, DEFAULT_MAX_OPEN_FS_WRITE_STREAMS);
-          let reservation = super::BridgeQuotaReservation::acquire(&write_streams, caller.owner_id(), max_open, |g: &mut FsWriteStreamRegistry| &mut g.streams, || {
-            format!("open fs write stream limit exceeded (max {max_open})")
-          })?;
+          let reservation = super::BridgeQuotaReservation::acquire(
+            &write_streams,
+            caller.owner_id(),
+            max_open,
+            |g: &mut FsWriteStreamRegistry| &mut g.streams,
+            |g, id, entry| g.record_expired_error(id, entry.owner, entry.value.timeout_ms),
+            |h| h.cancel(),
+            || format!("open fs write stream limit exceeded (max {max_open})"),
+          )?;
           let url = if is_local {
             let (local, url) = scope.local_file_target(&req.path, "write", true)?;
             if let Some(st) = stat_local_non_symlink(local, url.clone(), &req.path, true).await?
@@ -648,7 +678,13 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
           });
           {
             let mut state = handle.state.lock().await;
-            reservation.commit(stream_id, Arc::clone(&handle));
+            reservation.commit_with_deadline(
+              stream_id,
+              Arc::clone(&handle),
+              deadline,
+              |g, id, entry| g.record_expired_error(id, entry.owner, entry.value.timeout_ms),
+              |h| h.cancel(),
+            );
             let (local_fs_opt, fs_clone, vp_owned) = (scope.local_fs.clone(), scope.fs().clone(), req.path);
             let task = tokio::spawn(async move {
               let write_opts = WriteOptions { atomic: true, ..Default::default() };
@@ -666,7 +702,7 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
           }
           if let Err(err) = super::register_bridge_cleanup(
             super::BridgeCleanupTarget { ctx: caller.ctx(), state: &write_streams, id: stream_id, label: "fs:write-stream", kind: "fs write stream" },
-            |g| &mut g.streams,
+            |g| g.streams.table_mut(),
             |g, id| g.streams.remove(id),
             |h| h.cancel(),
           ) {
@@ -681,7 +717,16 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
         },
         "write_stream_chunk" (req: FsWriteStreamChunkRequest) => {
           if req.chunk.len() > max_bytes { return Err(format!("write stream chunk ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", req.chunk.len())); }
-          let handle = read(&write_streams).streams.get_owned(req.stream_id, &caller, "fs write stream")?;
+          let lookup = read(&write_streams).streams.get_owned(req.stream_id, &caller, "fs write stream");
+          let handle = match lookup {
+            Ok(h) => h,
+            Err(err) => {
+              if let Some(expired) = write(&write_streams).take_expired_error(req.stream_id, &caller) {
+                return Err(expired);
+              }
+              return Err(err);
+            }
+          };
           let len = req.chunk.len();
           let mut state = handle.state.lock().await;
           let limit = state.max_total_bytes;
@@ -711,7 +756,12 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
           }
         },
         "write_stream_finish" (req: FsWriteStreamFinishRequest) -> {
-          let handle = take_write_stream(&write_streams, req.stream_id, &caller).ok_or_else(|| format!("fs write stream {} not found", req.stream_id))?;
+          let Some(handle) = take_write_stream(&write_streams, req.stream_id, &caller) else {
+            if let Some(expired) = write(&write_streams).take_expired_error(req.stream_id, &caller) {
+              return Err(expired);
+            }
+            return Err(format!("fs write stream {} not found", req.stream_id));
+          };
           match handle.finish_task(true).await {
             None => Err(format!("fs write stream {} already finished", req.stream_id)),
             Some(Ok(res)) => res,
@@ -721,6 +771,7 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
         },
         "write_stream_abort" (req: FsWriteStreamAbortRequest) -> {
           let handle = take_write_stream(&write_streams, req.stream_id, &caller);
+          write(&write_streams).clear_expired_error(req.stream_id, &caller);
           let aborted = handle.is_some();
           if let Some(handle) = handle { let _ = handle.finish_task(false).await; }
           Ok::<_, String>(FsWriteStreamAbortResponse { aborted })

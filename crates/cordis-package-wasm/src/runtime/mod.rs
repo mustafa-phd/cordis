@@ -40,6 +40,8 @@ pub use engine::{validate_fs_root, validate_wasm_component_header};
 pub(crate) use handle::{ActivePluginStack, current_active_plugin_stack, with_inherited_plugin_stack};
 pub use handle::{CompiledWasmPlugin, WasiCommandInput, WasiCommandOutput, WasmPluginHandle, WasmPluginHandleSlot, WasmPluginHealth, WasmPluginMetricsSnapshot, WasmPluginObserver};
 pub use loader::{CompileOptions, ComponentOptions, WasmPluginLoader, WasmSource};
+#[cfg(feature = "bridges")]
+pub(crate) use rpc::WasmRpcOutput;
 pub use rpc::{WasmRpcCallerContext, WasmRpcService};
 pub use store::WasmStoreState;
 #[cfg(feature = "wasi-http")]
