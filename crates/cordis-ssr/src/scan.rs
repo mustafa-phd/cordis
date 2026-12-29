@@ -106,7 +106,7 @@ impl TagMatch {
     if self != Self::None { self } else { f() }
   }
 }
-struct NsStack {
+pub(crate) struct NsStack {
   stack: [u8; 64],
   len: u8,
   overflow: usize,
@@ -120,10 +120,12 @@ impl NsStack {
   fn top(&self) -> Option<u8> {
     self.len.checked_sub(1).map(|i| self.stack[i as usize])
   }
-  fn in_foreign(&self) -> bool {
+  #[inline(always)]
+  pub(crate) fn in_foreign(&self) -> bool {
     self.overflow > 0 || self.top().is_some_and(|f| f <= 3)
   }
-  fn is_root(&self) -> bool {
+  #[inline(always)]
+  pub(crate) fn is_root(&self) -> bool {
     self.len == 0 && self.overflow == 0
   }
   fn pop_foreign(&mut self) {
@@ -203,6 +205,29 @@ impl NsStack {
       TagPending::ForeignFont if attr_matched => self.pop_foreign(),
       TagPending::MathAnnotationXml if attr_matched && !self_closing => self.push(4),
       _ => {}
+    }
+  }
+  pub(crate) fn enter_elem<'a>(&mut self, tag: &str, attrs: impl IntoIterator<Item = (&'a str, &'a str)>, is_void: bool) -> bool {
+    let pending = self.hit(true, tag.as_bytes());
+    if self.in_foreign() {
+      let attr_hit = match pending {
+        TagPending::ForeignFont => attrs.into_iter().any(|(k, _)| is_foreign_font_breakout_attr(k.as_bytes())),
+        TagPending::MathAnnotationXml => attrs.into_iter().find(|(k, _)| k.eq_ignore_ascii_case("encoding")).is_some_and(|(_, v)| is_html_annotation_encoding(v.as_bytes())),
+        _ => false,
+      };
+      self.apply_ns_pending(pending, is_void, attr_hit);
+      !is_void && (matches!(pending, TagPending::OpenNs(_)) || (pending == TagPending::MathAnnotationXml && attr_hit))
+    } else if !is_void && matches!(pending, TagPending::OpenNs(_)) {
+      self.apply_ns_pending(pending, false, false);
+      true
+    } else {
+      false
+    }
+  }
+  pub(crate) fn exit_elem(&mut self, tag: &str) {
+    let pending = self.hit(false, tag.as_bytes());
+    if matches!(pending, TagPending::CloseNs(_)) {
+      self.apply_ns_pending(pending, false, false);
     }
   }
 }
@@ -652,9 +677,13 @@ fn match_foreign_attrs(pending: TagPending, attrs: &str) -> bool {
 }
 fn scan_html_data<const SKIP_TEMPLATE: bool, const VISIT_FOREIGN_AND_NOSCRIPT: bool, T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize, usize, bool) -> Option<T>) -> Option<T> {
   let (b, mut i, mut ns, mut tmpl_ns, mut foreign_tmpl) = (src.as_bytes(), 0usize, NsStack::default(), Vec::<(u8, usize)>::new(), Vec::<(u8, usize)>::new());
-  let prune_foreign_tmpl = |ft: &mut Vec<(u8, usize)>, ns: &NsStack| {
+  let mut foreign_raw: Option<(&'static str, u8, usize, usize)> = None;
+  let prune_foreign = |ft: &mut Vec<(u8, usize)>, fr: &mut Option<(&'static str, u8, usize, usize)>, ns: &NsStack| {
     while ft.last().is_some_and(|&(l, o)| (l, o) > (ns.len, ns.overflow)) {
       ft.pop();
+    }
+    if fr.is_some_and(|(_, l, o, _)| !ns.in_foreign() || (ns.len, ns.overflow) < (l, o)) {
+      *fr = None;
     }
   };
   while let Some(rel) = memchr(b'<', &b[i..]) {
@@ -684,18 +713,30 @@ fn scan_html_data<const SKIP_TEMPLATE: bool, const VISIT_FOREIGN_AND_NOSCRIPT: b
         Err(TagOpenError::UnclosedQuote(_)) => attr_start + memchr(b'>', &b[attr_start..])? + 1,
         Err(_) => return None,
       };
+      if let Some((raw_tag, _, _, ref mut depth)) = foreign_raw
+        && tag.eq_ignore_ascii_case(raw_tag)
+      {
+        if *depth > 1 {
+          *depth -= 1;
+        } else {
+          foreign_raw = None;
+        }
+        i = after;
+        continue;
+      }
       let pending = ns.hit(false, tag.as_bytes());
       if tag.eq_ignore_ascii_case("template") {
         if ns.in_foreign() && foreign_tmpl.last().is_some_and(|&(l, o)| (l, o) <= (ns.len, ns.overflow)) {
           foreign_tmpl.pop();
         } else if let Some((len, ov)) = tmpl_ns.pop() {
           (ns.len, ns.overflow) = (ns.len.min(len), ns.overflow.min(ov));
-          prune_foreign_tmpl(&mut foreign_tmpl, &ns);
+          prune_foreign(&mut foreign_tmpl, &mut foreign_raw, &ns);
         }
       } else if pending != TagPending::None {
         ns.apply_ns_pending(pending, false, false);
-        prune_foreign_tmpl(&mut foreign_tmpl, &ns);
-      } else if !ns.in_foreign()
+        prune_foreign(&mut foreign_tmpl, &mut foreign_raw, &ns);
+      } else if foreign_raw.is_none()
+        && !ns.in_foreign()
         && (!SKIP_TEMPLATE || tmpl_ns.is_empty())
         && let Some(hit) = on_tag(false, tag, pos, attr_start, after - 1, false)
       {
@@ -709,23 +750,42 @@ fn scan_html_data<const SKIP_TEMPLATE: bool, const VISIT_FOREIGN_AND_NOSCRIPT: b
     if ns.in_foreign() {
       let pending = ns.hit(true, tag.as_bytes());
       let attr_hit = match_foreign_attrs(pending, attrs);
-      ns.apply_ns_pending(pending, sc, attr_hit);
-      prune_foreign_tmpl(&mut foreign_tmpl, &ns);
-      if pending != TagPending::BreakoutForeign && !(pending == TagPending::ForeignFont && attr_hit) {
-        if VISIT_FOREIGN_AND_NOSCRIPT
-          && (!SKIP_TEMPLATE || tmpl_ns.is_empty())
-          && let Some(hit) = on_tag(true, tag, pos, attr_start, attr_start + attrs.len(), sc)
-        {
-          return Some(hit);
+      let is_breakout = pending == TagPending::BreakoutForeign || (pending == TagPending::ForeignFont && attr_hit);
+      if let Some((raw_tag, _, _, ref mut depth)) = foreign_raw {
+        if is_breakout {
+          ns.apply_ns_pending(pending, sc, attr_hit);
+          prune_foreign(&mut foreign_tmpl, &mut foreign_raw, &ns);
+        } else {
+          if !sc && tag.eq_ignore_ascii_case(raw_tag) {
+            *depth = depth.saturating_add(1);
+          }
+          i = after;
+          continue;
         }
-        if !sc && ns.in_foreign() && tag.eq_ignore_ascii_case("template") {
-          foreign_tmpl.push((ns.len, ns.overflow));
+      } else {
+        ns.apply_ns_pending(pending, sc, attr_hit);
+        prune_foreign(&mut foreign_tmpl, &mut foreign_raw, &ns);
+        if !is_breakout {
+          if VISIT_FOREIGN_AND_NOSCRIPT
+            && (!SKIP_TEMPLATE || tmpl_ns.is_empty())
+            && let Some(hit) = on_tag(true, tag, pos, attr_start, attr_start + attrs.len(), sc)
+          {
+            return Some(hit);
+          }
+          if !sc && ns.in_foreign() {
+            if tag.eq_ignore_ascii_case("template") {
+              foreign_tmpl.push((ns.len, ns.overflow));
+            } else if VISIT_FOREIGN_AND_NOSCRIPT {
+              if tag.eq_ignore_ascii_case("script") {
+                foreign_raw = Some(("script", ns.len, ns.overflow, 1));
+              } else if tag.eq_ignore_ascii_case("style") {
+                foreign_raw = Some(("style", ns.len, ns.overflow, 1));
+              }
+            }
+          }
+          i = after;
+          continue;
         }
-        i = after;
-        if VISIT_FOREIGN_AND_NOSCRIPT && !sc && (tag.eq_ignore_ascii_case("script") || tag.eq_ignore_ascii_case("style")) {
-          i += find_raw_tag_close(&src[after..], tag)?.1;
-        }
-        continue;
       }
     }
     let pending = ns.hit(true, tag.as_bytes());

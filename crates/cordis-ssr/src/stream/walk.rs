@@ -6,7 +6,7 @@ use crate::{
   html::{Attrs, ClientDirective, Html, Island},
   http::is_same_origin_path,
   sanitize::{AttrKind, TagFlags, classify_attr, has_ascii_prefix, is_blocked_fragment_id, sanitize_style_attr, sanitize_url_slice, visit_sanitized_srcset_attr},
-  scan::TemplateScanState,
+  scan::{NsStack, TemplateScanState},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cordis_integrity::ascii::push_u64;
@@ -111,9 +111,13 @@ fn write_island_open_prefix(n: &str, d: Option<&ClientDirective>, mod_url: Optio
   }
 }
 
+const UNDO_RAW: u8 = 1 << 0;
+const UNDO_NONCE: u8 = 1 << 1;
+const UNDO_NS: u8 = 1 << 2;
+
 pub(super) enum Frame {
   Node(Html),
-  Close(&'static str, TagFlags),
+  Close(&'static str, TagFlags, u8),
   EndSlot(u64),
 }
 pub(super) enum Seg {
@@ -131,13 +135,76 @@ pub(super) struct WalkBudget {
   pub(super) limit: usize,
   pub(super) max_suspense: Option<usize>,
   pub(super) rawtext_depth: usize,
+  nonce_suppress_depth: usize,
+  plaintext: bool,
+  foreign_ns: NsStack,
   pub(super) err: Option<SsrError>,
 }
 impl WalkBudget {
   pub(super) fn new(base: usize, max_bytes: Option<usize>, max_suspense: Option<usize>) -> Self {
-    let mut b = Self { base_bytes: 0, max_bytes, limit: usize::MAX, max_suspense, rawtext_depth: 0, err: None };
+    let mut b = Self { base_bytes: 0, max_bytes, limit: usize::MAX, max_suspense, rawtext_depth: 0, nonce_suppress_depth: 0, plaintext: false, foreign_ns: NsStack::default(), err: None };
     b.set_base_bytes(base);
     b
+  }
+  #[inline(always)]
+  pub(super) fn in_rawtext(&self) -> bool {
+    self.rawtext_depth != 0 || self.plaintext
+  }
+  #[inline(always)]
+  fn suppress_nonce(&self) -> bool {
+    self.plaintext || self.nonce_suppress_depth != 0
+  }
+  fn reset_walk_context(&mut self) {
+    self.rawtext_depth = 0;
+    self.nonce_suppress_depth = 0;
+    self.plaintext = false;
+    self.foreign_ns = NsStack::default();
+  }
+  #[inline(always)]
+  fn enter_elem(&mut self, tag: &str, flags: TagFlags, attrs: &Attrs, skip_close: bool, track_ctx: bool, track_raw: bool) -> u8 {
+    if self.foreign_ns.is_root() && !flags.has(TagFlags::SPECIAL_TMPL) {
+      return 0;
+    }
+    let mut undo = 0u8;
+    let was_suppressed = self.suppress_nonce();
+    let was_foreign = self.foreign_ns.in_foreign();
+    if track_raw && !skip_close && flags.has(TagFlags::RAWTEXT_OR_RCDATA | TagFlags::NOSCRIPT) && (!was_foreign || flags.has(TagFlags::SCRIPT_OR_STYLE)) {
+      self.rawtext_depth += 1;
+      undo |= UNDO_RAW;
+    }
+    if track_ctx && !was_suppressed {
+      if was_foreign {
+        if flags.has(TagFlags::SCRIPT_OR_STYLE) {
+          self.nonce_suppress_depth += 1;
+          undo |= UNDO_NONCE;
+        } else if self.foreign_ns.enter_elem(tag, attrs.iter().map(|(k, v)| (k.as_ref(), v.as_ref())), false) {
+          undo |= UNDO_NS;
+        }
+      } else if flags.has(TagFlags::PLAINTEXT) {
+        self.plaintext = true;
+      } else if flags.has(TagFlags::RAWTEXT_OR_RCDATA) {
+        self.nonce_suppress_depth += 1;
+        undo |= UNDO_NONCE;
+      } else if self.foreign_ns.enter_elem(tag, attrs.iter().map(|(k, v)| (k.as_ref(), v.as_ref())), false) {
+        undo |= UNDO_NS;
+      }
+    }
+    undo
+  }
+  #[inline(always)]
+  fn exit_elem(&mut self, tag: &str, undo: u8) {
+    if undo == 0 {
+      return;
+    }
+    if (undo & UNDO_RAW) != 0 {
+      self.rawtext_depth = self.rawtext_depth.saturating_sub(1);
+    }
+    if (undo & UNDO_NONCE) != 0 {
+      self.nonce_suppress_depth = self.nonce_suppress_depth.saturating_sub(1);
+    }
+    if (undo & UNDO_NS) != 0 {
+      self.foreign_ns.exit_elem(tag);
+    }
   }
   #[cold]
   #[inline(never)]
@@ -395,7 +462,7 @@ impl WalkMode for OooWalk<'_, '_, '_> {
   fn on_async<T: TmplSink>(
     &mut self, fb_node: Option<Html>, err_fb: Option<Box<Html>>, content: SuspFut, out: &mut String, tmpl: &mut T, budget: &mut WalkBudget,
   ) -> Option<(Option<Html>, Option<u64>)> {
-    let slot_id = match self.pend.as_deref_mut().filter(|_| budget.rawtext_depth == 0) {
+    let slot_id = match self.pend.as_deref_mut().filter(|_| !budget.in_rawtext()) {
       Some((v, nid)) => {
         let id = push_pend(v, nid, err_fb, content, budget)?;
         emit_slot_marker(tmpl, out, self.id_prefix, id);
@@ -420,10 +487,8 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
   #[inline(always)]
   fn emit_frame(&mut self, frame: Frame) {
     match frame {
-      Frame::Close(t, flags) => {
-        if self.mode.track_rawtext() && flags.has(TagFlags::RAWTEXT_OR_RCDATA) {
-          self.budget.rawtext_depth = self.budget.rawtext_depth.saturating_sub(1);
-        }
+      Frame::Close(t, flags, undo) => {
+        self.budget.exit_elem(t, undo);
         self.tmpl.emit_ok(self.out, Some((t, flags, false)), false, |o| {
           o.reserve(t.len() + 3);
           o.push_str("</");
@@ -511,8 +576,9 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
           self.walk_list(std::mem::take(ch), depth);
           return;
         }
+        let track_ctx = WITH_OPTS || M::TRACK_NONCES;
         let skip_close = T::HAS_TMPL && flags.has(TagFlags::PLAINTEXT) && self.tmpl.state().is_some_and(TemplateScanState::is_html_data);
-        let needs_nonce = (WITH_OPTS || M::TRACK_NONCES) && flags.has(TagFlags::SCRIPT_OR_STYLE) && (attrs.is_empty() || !attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("nonce")));
+        let needs_nonce = track_ctx && flags.has(TagFlags::SCRIPT_OR_STYLE) && !self.budget.suppress_nonce() && (attrs.is_empty() || !attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("nonce")));
         let auto_nonce = if WITH_OPTS && needs_nonce { self.nonce } else { None };
         let record_nonce = M::TRACK_NONCES && needs_nonce;
         let mut nonce_pos = None;
@@ -536,22 +602,28 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
         if let Some(pos) = nonce_pos {
           self.mode.record_nonce_offset(pos);
         }
-        if !ok || self.budget.err.is_some() || flags.has(TagFlags::VOID) {
+        if !ok || self.budget.err.is_some() {
+          return;
+        }
+        if flags.has(TagFlags::VOID) {
+          if track_ctx && !self.budget.suppress_nonce() && self.budget.foreign_ns.in_foreign() {
+            self.budget.foreign_ns.enter_elem(tag, attrs.iter().map(|(k, v)| (k.as_ref(), v.as_ref())), true);
+          }
           return;
         }
         if !T::HAS_TMPL && flags.has(TagFlags::HEAD) && self.mode.on_head_tag(tag, std::mem::take(ch), self.out, self.budget) {
           return;
         }
-        let entered_raw = !skip_close && self.mode.track_rawtext() && flags.has(TagFlags::RAWTEXT_OR_RCDATA);
-        self.budget.rawtext_depth += usize::from(entered_raw);
+        let track_raw = self.mode.track_rawtext();
+        let undo = if track_ctx || track_raw { self.budget.enter_elem(tag, flags, attrs, skip_close, track_ctx, track_raw) } else { 0 };
         if depth == 0 && !skip_close {
-          self.stack.push(Frame::Close(tag, flags));
+          self.stack.push(Frame::Close(tag, flags, undo));
         }
         self.walk_list(std::mem::take(ch), depth);
         if depth > 0 && self.budget.err.is_some() {
-          self.budget.rawtext_depth = self.budget.rawtext_depth.saturating_sub(usize::from(entered_raw));
+          self.budget.exit_elem(tag, undo);
         } else if depth > 0 && !skip_close {
-          self.emit_frame(Frame::Close(tag, flags));
+          self.emit_frame(Frame::Close(tag, flags, undo));
         }
       }
       Html::Island(island) => {
@@ -572,7 +644,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
           return;
         }
         let child = if matches!(island.directive, Some(ClientDirective::Only(_))) { island.fallback.take() } else { Some(std::mem::replace(&mut island.child, Html::Empty)) };
-        self.walk_single_scoped(child, depth, Some(Frame::Close("cordis-island", TagFlags::default())));
+        self.walk_single_scoped(child, depth, Some(Frame::Close("cordis-island", TagFlags::default(), 0)));
       }
       Html::Suspense(_, _, _) | Html::Blocking(_, _) => {
         let (fb, e, c) = match &mut node {
@@ -597,6 +669,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
 pub(super) fn walk_with_sink<I: IntoIterator<Item = Html>, M: WalkMode, T: TmplSink, const WITH_OPTS: bool>(
   nodes: I, out: &mut String, has_island: &mut bool, nonce: Option<&str>, budget: &mut WalkBudget, mode: &mut M, tmpl: T,
 ) {
+  budget.reset_walk_context();
   let mut ctx = WalkCtx::<M, T, WITH_OPTS> { out, mode, tmpl, has_island, nonce, budget, stack: Vec::new() };
   for node in nodes {
     ctx.walk_node(node, REC_WALK_DEPTH);

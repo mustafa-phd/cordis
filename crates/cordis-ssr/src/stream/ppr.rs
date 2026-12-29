@@ -101,7 +101,7 @@ impl WalkMode for PrerenderWalk<'_> {
     Some((fb_node, None))
   }
   fn on_postponed<T: TmplSink>(&mut self, key: Cow<'static, str>, fb: Html, err_fb: Option<Box<Html>>, out: &mut String, tmpl: &mut T, budget: &mut WalkBudget) -> Option<(Option<Html>, Option<u64>)> {
-    if budget.rawtext_depth != 0 || self.slot_depth != 0 {
+    if budget.in_rawtext() || self.slot_depth != 0 {
       return Some((Some(fb), None));
     }
     if self.seen_keys.contains(key.as_ref()) {
