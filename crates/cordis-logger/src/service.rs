@@ -541,7 +541,10 @@ impl LoggerService {
     } else {
       return;
     };
-    let ts = if !is_report && let Some(sampler) = snap.sampler.as_ref() {
+    let ts = if !is_report
+      && let Some(sampler) = snap.sampler.as_ref()
+      && level >= sampler.policy().min_level
+    {
       let now = cordis_core::now_epoch_ms();
       if !sampler.allow_at(level, name, args.first(), now) {
         self.inner.sampled_dropped.0.fetch_add(1, Ordering::Relaxed);

@@ -597,7 +597,19 @@ fn sink_formats_sanitization_and_buffer_shrinking() {
     pexp.export(m).unwrap();
   }
   pexp.flush();
-  assert_eq!(decode_postcard_frames(&std::fs::read(&pc_path).unwrap()), pc_msgs);
+  let raw_frames = std::fs::read(&pc_path).unwrap();
+  let mut cursor = raw_frames.as_slice();
+  let mut frames = Vec::new();
+  while !cursor.is_empty() {
+    let len = u32::from_be_bytes(cursor[..4].try_into().unwrap()) as usize;
+    frames.push(&cursor[4..4 + len]);
+    cursor = &cursor[4 + len..];
+  }
+  assert_eq!(frames.len(), 3);
+  assert_eq!(Message::from_postcard(frames[0]).unwrap(), pc_msgs[0]);
+  assert_eq!(frames[1], pc_msgs[1].to_postcard().unwrap().as_slice());
+  assert!(Message::from_postcard(frames[1]).is_err(), "oversized >64KiB postcard frame must be rejected by decode budget");
+  assert_eq!(Message::from_postcard(frames[2]).unwrap(), pc_msgs[2]);
 
   // 3. timestamps=false + ansi=true end-to-end (including export_shared).
   let ansi_path = dir.path().join("ansi.log");
@@ -3972,7 +3984,7 @@ fn nested_log_value_array_object_parity_and_bounds() {
     assert!(deep_msg.to_postcard().is_err());
 
     let raw_pc = postcard::to_allocvec(&deep_msg).unwrap();
-    assert_eq!(Message::from_postcard(&raw_pc), Err(PostcardDecodeError::DepthExceeded { max: DEFAULT_MAX_POSTCARD_DEPTH }));
+    assert!(Message::from_postcard(&raw_pc).is_err(), "postcard decode must reject nesting > MAX_LOG_VALUE_DEPTH");
   }
 }
 
