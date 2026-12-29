@@ -850,18 +850,17 @@ impl CompiledSchema {
       }
       SchemaKind::Not { inner } => self.compile_node(inner, depth + 1, defs, hr).map(|(c, _)| (CompiledNode::Not(c), false))?,
       SchemaKind::UnevaluatedProperties { inner, unevaluated } => {
-        let (in_n, mut hd) = self.compile_node(inner, depth + 1, defs, hr)?;
-        let pol = unevaluated.as_opt().map_or(Some(ADDL_OPEN), |o| o.map_or(Some(NO_IDX), |s| self.compile_node(s, depth + 1, defs, hr).map(|(n, shd)| (hd |= shd, n).1)))?;
-        (CompiledNode::UnevaluatedProperties(in_n, pol), hd)
+        self.compile_unevaluated(inner, unevaluated.as_opt(), depth, defs, hr).map(|(i, p, h)| (CompiledNode::UnevaluatedProperties(i, p), h))?
       }
-      SchemaKind::UnevaluatedItems { inner, unevaluated } => {
-        let (in_n, mut hd) = self.compile_node(inner, depth + 1, defs, hr)?;
-        let pol = unevaluated.as_opt().map_or(Some(ADDL_OPEN), |o| o.map_or(Some(NO_IDX), |s| self.compile_node(s, depth + 1, defs, hr).map(|(n, shd)| (hd |= shd, n).1)))?;
-        (CompiledNode::UnevaluatedItems(in_n, pol), hd)
-      }
+      SchemaKind::UnevaluatedItems { inner, unevaluated } => self.compile_unevaluated(inner, unevaluated.as_opt(), depth, defs, hr).map(|(i, p, h)| (CompiledNode::UnevaluatedItems(i, p), h))?,
     };
     (self.nodes[idx], self.has_defaults[idx]) = (node, has_def);
     Some(has_def)
+  }
+  fn compile_unevaluated<'a>(&mut self, inner: &'a SchemaType, opt: Option<Option<&'a SchemaType>>, depth: usize, defs: &mut HashMap<&'a str, u32>, hr: &mut bool) -> Option<(u32, u32, bool)> {
+    let (in_n, mut hd) = self.compile_node(inner, depth + 1, defs, hr)?;
+    let pol = opt.map_or(Some(ADDL_OPEN), |o| o.map_or(Some(NO_IDX), |s| self.compile_node(s, depth + 1, defs, hr).map(|(n, shd)| (hd |= shd, n).1)))?;
+    Some((in_n, pol, hd))
   }
   fn compile_variants<'a>(&mut self, variants: &'a [SchemaType], child_depth: usize, fixed_mask: u8, defs: &mut HashMap<&'a str, u32>, hr: &mut bool) -> Option<(Span, bool)> {
     let (start, len, mut any_def) = (self.variants.len(), variants.len(), false);

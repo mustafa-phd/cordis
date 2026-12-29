@@ -384,8 +384,8 @@ fn classify_tag(tag: &str) -> TagFlags {
     (7, b'n') if b.eq_ignore_ascii_case(b"noembed") => return TagFlags(TagFlags::VALID | RAW_TMPL),
     (7, b'a') if b == b"article" => return TagFlags::VALID_ONLY,
     (8, b't') if b.eq_ignore_ascii_case(b"template") => return TagFlags(TagFlags::VALID | TagFlags::SPECIAL_TMPL | TagFlags::TEMPLATE),
-    (8, b'n') if b.eq_ignore_ascii_case(b"noscript") => return TagFlags(TagFlags::VALID | TagFlags::NOSCRIPT | TagFlags::SPECIAL_TMPL),
     (8, b't' | b'n') if b.eq_ignore_ascii_case(b"textarea") || b.eq_ignore_ascii_case(b"noframes") => return TagFlags(TagFlags::VALID | RAW_TMPL),
+    (8, b'n') if b.eq_ignore_ascii_case(b"noscript") => return TagFlags(TagFlags::VALID | TagFlags::SPECIAL_TMPL | TagFlags::NOSCRIPT),
     (9, b'p') if b.eq_ignore_ascii_case(b"plaintext") => return TagFlags(TagFlags::VALID | RAW_TMPL | TagFlags::PLAINTEXT),
     _ => {}
   }
