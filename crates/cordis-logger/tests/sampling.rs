@@ -72,7 +72,7 @@ fn none_policy_emits_all_level_matched_records() {
 #[test]
 fn active_policy_emits_initial_and_every_thereafter() {
   let (svc, cap) = new_test_service(256, LoggerLevel::Info);
-  let policy = SamplingPolicy::new(60_000, 3, 5);
+  let policy = SamplingPolicy::new(60_000, 3, 5).with_min_level(LoggerLevel::Error.as_u8());
   svc.set_sampling_policy(Some(policy));
   assert_eq!(svc.sampling_policy(), Some(policy));
 
@@ -107,7 +107,7 @@ fn thereafter_zero_and_initial_zero_semantics() {
   let log = svc.logger("svc:auth");
 
   // thereafter == 0 drops all records after initial within a tick.
-  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 2, 0)));
+  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 2, 0).with_min_level(LoggerLevel::Warn.as_u8())));
   for _ in 0..20 {
     log.warn(vec!["invalid token".into()]);
   }
@@ -116,7 +116,7 @@ fn thereafter_zero_and_initial_zero_semantics() {
 
   // initial == 0, thereafter == 0 drops everything.
   cap.clear();
-  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 0, 0)));
+  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 0, 0).with_min_level(LoggerLevel::Warn.as_u8())));
   for _ in 0..10 {
     log.warn(vec!["invalid token".into()]);
   }
@@ -125,7 +125,7 @@ fn thereafter_zero_and_initial_zero_semantics() {
 
   // initial == 0, thereafter == 3 emits 3rd, 6th, 9th.
   cap.clear();
-  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 0, 3)));
+  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 0, 3).with_min_level(LoggerLevel::Warn.as_u8())));
   for _ in 0..9 {
     log.warn(vec!["invalid token".into()]);
   }
@@ -165,7 +165,7 @@ fn tick_ms_zero_and_extreme_timestamps_handled_gracefully() {
 
   // Verify policy reset and re-application with initial=1, thereafter=0.
   cap.clear();
-  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 1, 0)));
+  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 1, 0).with_min_level(LoggerLevel::Warn.as_u8())));
   log.warn(vec!["edge".into()]);
   log.warn(vec!["edge".into()]);
   assert_eq!(cap.snapshot().len(), 1);
@@ -175,7 +175,7 @@ fn tick_ms_zero_and_extreme_timestamps_handled_gracefully() {
 #[test]
 fn distinct_targets_levels_and_message_keys_do_not_starve_each_other() {
   let (svc, cap) = new_test_service(0, LoggerLevel::Trace);
-  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 1, 0)));
+  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 1, 0).with_min_level(LoggerLevel::Error.as_u8())));
 
   let log_a = svc.logger("svc:alpha");
   let log_b = svc.logger("svc:beta");
@@ -254,7 +254,7 @@ fn noisy_target_does_not_cause_queue_drops_for_unrelated_targets() {
   let default_cfg = ExporterConfig::default();
   let exp = Arc::new(BoundedQueueExporter { config: default_cfg.clone(), queued: Mutex::new(Vec::new()), queue_drops: AtomicUsize::new(0) });
   svc.register_exporter(exp.clone());
-  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 5, 100)));
+  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 5, 100).with_min_level(LoggerLevel::Error.as_u8())));
 
   let noisy = svc.logger("noisy:db");
   let healthy = svc.logger("healthy:api");
@@ -299,7 +299,7 @@ fn exporter_failure_reports_bypass_sampling() {
   svc.register_exporter(failing.clone());
 
   // Exhaust the ("logger", "sink-failure") bucket at Error level with initial=1, thereafter=0.
-  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 1, 0)));
+  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 1, 0).with_min_level(LoggerLevel::Error.as_u8())));
   let logger_target = svc.logger("logger");
   logger_target.error(vec!["sink-failure".into()]);
   logger_target.error(vec!["sink-failure".into()]);
@@ -318,7 +318,7 @@ fn exporter_failure_reports_bypass_sampling() {
 #[test]
 fn sampling_policy_reset_and_clear_via_public_api() {
   let (svc, cap) = new_test_service(0, LoggerLevel::Info);
-  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 2, 3)));
+  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 2, 3).with_min_level(LoggerLevel::Warn.as_u8())));
   let log = svc.logger("net:pool");
 
   // Emit 1, 2, drop 3, 4, emit 5, drop 6.
@@ -330,7 +330,7 @@ fn sampling_policy_reset_and_clear_via_public_api() {
 
   // Replacing policy creates a fresh sampler window and emits a fresh initial=2 burst.
   cap.clear();
-  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 2, 3)));
+  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 2, 3).with_min_level(LoggerLevel::Warn.as_u8())));
   for _ in 0..4 {
     log.warn(vec!["retrying".into()]);
   }
@@ -355,7 +355,7 @@ fn concurrent_sampling_exact_window_totals() {
   let (svc, cap) = new_test_service(0, LoggerLevel::Info);
   let initial = 3u32;
   let thereafter = 5u32;
-  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, initial, thereafter)));
+  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, initial, thereafter).with_min_level(LoggerLevel::Error.as_u8())));
 
   let threads = 8usize;
   let per_thread = 20usize;
@@ -390,7 +390,7 @@ fn concurrent_sampling_and_runtime_policy_updates() {
   use std::sync::Barrier;
 
   let (svc, cap) = new_test_service(0, LoggerLevel::Info);
-  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 10, 5)));
+  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 10, 5).with_min_level(LoggerLevel::Error.as_u8())));
 
   // Phase 1: Fixed policy under 8-thread contention on the same key.
   let threads = 8usize;
@@ -456,4 +456,154 @@ fn concurrent_sampling_and_runtime_policy_updates() {
   }
   let final_policy = updater.join().unwrap();
   assert_eq!(svc.sampling_policy(), Some(final_policy));
+}
+
+#[test]
+fn default_policy_exempts_error_and_warn_and_supports_opt_in_min_level() {
+  let (svc, cap) = new_test_service(0, LoggerLevel::Trace);
+  let policy = SamplingPolicy::new(60_000, 1, 0);
+  assert_eq!(policy.min_level, LoggerLevel::Info.as_u8());
+  assert_eq!(SamplingPolicy::default().min_level, LoggerLevel::Info.as_u8());
+  svc.set_sampling_policy(Some(policy));
+
+  let log = svc.logger("svc:critical");
+  for _ in 0..10 {
+    log.error(vec!["disk full".into()]);
+    log.warn(vec!["high latency".into()]);
+    log.info(vec!["request ok".into()]);
+    log.debug(vec!["cache hit".into()]);
+    log.trace(vec!["step".into()]);
+  }
+
+  // Error (10) and Warn (10) are never sampled; Info/Debug/Trace emit 1 each (3 total), dropping 27.
+  assert_eq!(cap.snapshot().len(), 23);
+  assert_eq!(svc.sampled_dropped_count(), 27);
+
+  // Lowering min_level to Warn exempts Error while sampling Warn and above.
+  cap.clear();
+  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 1, 0).with_min_level(LoggerLevel::Warn.as_u8())));
+  for _ in 0..5 {
+    log.error(vec!["disk full".into()]);
+    log.warn(vec!["high latency".into()]);
+    log.info(vec!["request ok".into()]);
+  }
+  assert_eq!(cap.snapshot().len(), 7);
+  assert_eq!(svc.sampled_dropped_count(), 27 + 8);
+
+  // Serde deserialization without `min_level` defaults to LoggerLevel::Info.
+  let decoded: SamplingPolicy = serde_json::from_str(r#"{"tick_ms":1000,"initial":5,"thereafter":10}"#).unwrap();
+  assert_eq!(decoded, SamplingPolicy::new(1_000, 5, 10));
+  assert_eq!(decoded.min_level, LoggerLevel::Info.as_u8());
+}
+
+#[test]
+fn equal_length_array_and_object_keys_hash_distinctly() {
+  let (svc, cap) = new_test_service(0, LoggerLevel::Info);
+  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 1, 0)));
+  let log = svc.logger("svc:structured");
+
+  let arrays: Vec<LogValue> = vec![
+    LogValue::Array(vec![LogValue::Uint(1), LogValue::Uint(2)]),
+    LogValue::Array(vec![LogValue::Uint(1), LogValue::Uint(3)]),
+    LogValue::Array(vec![LogValue::String("a".into()), LogValue::String("b".into())]),
+    LogValue::Array(vec![LogValue::String("a".into()), LogValue::String("c".into())]),
+    LogValue::Array(vec![LogValue::Array(vec![LogValue::Int(1)]), LogValue::Array(vec![LogValue::Int(2)])]),
+    LogValue::Array(vec![LogValue::Array(vec![LogValue::Int(1)]), LogValue::Array(vec![LogValue::Int(9)])]),
+  ];
+  let objects: Vec<LogValue> = vec![
+    LogValue::Object(BTreeMap::from([("a".into(), LogValue::Uint(1)), ("b".into(), LogValue::Uint(2))])),
+    LogValue::Object(BTreeMap::from([("a".into(), LogValue::Uint(1)), ("b".into(), LogValue::Uint(3))])),
+    LogValue::Object(BTreeMap::from([("a".into(), LogValue::Uint(1)), ("c".into(), LogValue::Uint(2))])),
+    LogValue::Object(BTreeMap::from([("x".into(), LogValue::String("one".into())), ("y".into(), LogValue::Bool(true))])),
+    LogValue::Object(BTreeMap::from([("x".into(), LogValue::String("two".into())), ("y".into(), LogValue::Bool(true))])),
+  ];
+
+  for v in arrays.iter().chain(objects.iter()) {
+    for _ in 0..4 {
+      log.info(vec![v.clone()]);
+    }
+  }
+
+  let expected_keys = arrays.len() + objects.len();
+  assert_eq!(cap.snapshot().len(), expected_keys);
+  assert_eq!(svc.sampled_dropped_count(), (expected_keys * 3) as u64);
+}
+
+#[test]
+fn two_way_set_saturation_fails_open_without_cross_key_suppression() {
+  struct CountingExporter(AtomicUsize);
+  impl Exporter for CountingExporter {
+    fn config(&self) -> ExporterConfig {
+      ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8())
+    }
+    fn export(&self, _msg: &Message) -> Result<(), String> {
+      self.0.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    }
+    fn export_shared(&self, _msg: &Arc<Message>) -> Result<(), String> {
+      self.0.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    }
+  }
+
+  let svc = LoggerService::with_buffer_capacity(0);
+  if let Some(id) = svc.console_exporter_id() {
+    svc.remove_exporter(id);
+  }
+  svc.refresh_env_log_filter_from(|_| None);
+  let counter = Arc::new(CountingExporter(AtomicUsize::new(0)));
+  svc.register_exporter(counter.clone());
+  svc.set_sampling_policy(Some(SamplingPolicy::new(60_000, 1, 0)));
+
+  let log = svc.logger("svc:cardinality");
+  // 12,000 distinct keys > 8,192 total slots (4,096 x 2 ways), guaranteeing thousands of 2-way set collisions.
+  const DISTINCT_KEYS: usize = 12_000;
+  for i in 0..DISTINCT_KEYS {
+    log.info(vec![LogValue::Uint(i as u64)]);
+  }
+
+  // Every distinct key must be emitted on its first occurrence (fail open on saturated sets).
+  assert_eq!(counter.0.load(Ordering::Relaxed), DISTINCT_KEYS);
+  assert_eq!(svc.sampled_dropped_count(), 0);
+}
+
+#[test]
+fn counter_folding_preserves_exact_thereafter_periodicity_past_20bit_max() {
+  struct CountingExporter(AtomicUsize);
+  impl Exporter for CountingExporter {
+    fn config(&self) -> ExporterConfig {
+      ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8())
+    }
+    fn export(&self, _msg: &Message) -> Result<(), String> {
+      self.0.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    }
+    fn export_shared(&self, _msg: &Arc<Message>) -> Result<(), String> {
+      self.0.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    }
+  }
+
+  let svc = LoggerService::with_buffer_capacity(0);
+  if let Some(id) = svc.console_exporter_id() {
+    svc.remove_exporter(id);
+  }
+  svc.refresh_env_log_filter_from(|_| None);
+  let counter = Arc::new(CountingExporter(AtomicUsize::new(0)));
+  svc.register_exporter(counter.clone());
+
+  let initial = 3u32;
+  let thereafter = 7u32;
+  svc.set_sampling_policy(Some(SamplingPolicy::new(600_000, initial, thereafter)));
+  let log = svc.logger("svc:folding");
+
+  // Cross the 20-bit counter max (1_048_575) by 45 records to exercise folding modulo `thereafter`.
+  const TOTAL: usize = (1 << 20) + 44;
+  for _ in 0..TOTAL {
+    log.info(vec![LogValue::Uint(42)]);
+  }
+
+  let expected_emitted = (initial as usize) + (TOTAL - initial as usize) / (thereafter as usize);
+  assert_eq!(counter.0.load(Ordering::Relaxed), expected_emitted);
+  assert_eq!(svc.sampled_dropped_count(), (TOTAL - expected_emitted) as u64);
 }

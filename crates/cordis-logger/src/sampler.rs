@@ -1,14 +1,34 @@
-use std::hash::Hasher as _;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher as _, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cordis_integrity::fxhash::FxHasher;
 use serde::{Deserialize, Serialize};
 
+use crate::level::LoggerLevel;
 use crate::message::LogValue;
 
-const SAMPLER_BUCKETS: usize = 4_096;
-const SAMPLER_BUCKET_MASK: usize = SAMPLER_BUCKETS - 1;
-const _: () = assert!(SAMPLER_BUCKETS.is_power_of_two());
+const SAMPLER_SETS: usize = 4_096;
+const SAMPLER_WAYS: usize = 2;
+const SAMPLER_SLOTS: usize = SAMPLER_SETS * SAMPLER_WAYS;
+const SAMPLER_SET_MASK: usize = SAMPLER_SETS - 1;
+const _: () = assert!(SAMPLER_SETS.is_power_of_two());
+
+const TAG_BITS: u32 = 24;
+const WINDOW_BITS: u32 = 20;
+const COUNT_BITS: u32 = 20;
+const _: () = assert!(TAG_BITS + WINDOW_BITS + COUNT_BITS == 64);
+
+const TAG_MASK: u32 = (1 << TAG_BITS) - 1;
+const WINDOW_MASK: u32 = (1 << WINDOW_BITS) - 1;
+const COUNT_MASK: u32 = (1 << COUNT_BITS) - 1;
+const WINDOW_HALF: u32 = 1 << (WINDOW_BITS - 1);
+
+const MAX_HASH_DEPTH: usize = 4;
+const MAX_HASH_NODES: usize = 16;
+
+const fn default_min_level() -> u8 {
+  LoggerLevel::Info.as_u8()
+}
 
 /// Configuration for lock-free per-key log sampling within fixed tick windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -19,17 +39,25 @@ pub struct SamplingPolicy {
   pub initial: u32,
   /// Emit every `thereafter`-th matching record after `initial` (`0` drops all after `initial`).
   pub thereafter: u32,
+  /// Minimum numeric severity level subject to sampling (defaults to `LoggerLevel::Info`, exempting `Error` and `Warn`).
+  #[serde(default = "default_min_level")]
+  pub min_level: u8,
 }
 
 impl Default for SamplingPolicy {
   fn default() -> Self {
-    Self { tick_ms: 1_000, initial: 100, thereafter: 100 }
+    Self { tick_ms: 1_000, initial: 100, thereafter: 100, min_level: default_min_level() }
   }
 }
 
 impl SamplingPolicy {
   pub const fn new(tick_ms: u64, initial: u32, thereafter: u32) -> Self {
-    Self { tick_ms, initial, thereafter }
+    Self { tick_ms, initial, thereafter, min_level: default_min_level() }
+  }
+
+  pub const fn with_min_level(mut self, min_level: u8) -> Self {
+    self.min_level = min_level;
+    self
   }
 }
 
@@ -38,14 +66,49 @@ fn should_emit(policy: SamplingPolicy, n: u32) -> bool {
   n <= policy.initial || (policy.thereafter > 0 && (n - policy.initial).is_multiple_of(policy.thereafter))
 }
 
+#[inline(always)]
+const fn pack_slot(tag: u32, window: u32, count: u32) -> u64 {
+  ((tag as u64) << 40) | (((window & WINDOW_MASK) as u64) << 20) | ((count & COUNT_MASK) as u64)
+}
+
+#[inline(always)]
+const fn unpack_slot(raw: u64) -> (u32, u32, u32) {
+  ((raw >> 40) as u32, ((raw >> 20) as u32) & WINDOW_MASK, (raw as u32) & COUNT_MASK)
+}
+
+#[inline(always)]
+const fn is_window_newer(window: u32, cur_window: u32) -> bool {
+  let diff = window.wrapping_sub(cur_window) & WINDOW_MASK;
+  diff > 0 && diff < WINDOW_HALF
+}
+
+#[inline(always)]
+fn next_counter(policy: SamplingPolicy, cur_count: u32) -> Option<u32> {
+  if cur_count < COUNT_MASK {
+    return Some(cur_count + 1);
+  }
+  if policy.thereafter == 0 {
+    return if policy.initial >= COUNT_MASK { None } else { Some(COUNT_MASK) };
+  }
+  if cur_count < policy.initial {
+    return None;
+  }
+  let offset = u64::from(cur_count - policy.initial) + 1;
+  let rem = offset % u64::from(policy.thereafter);
+  let folded_offset = if rem == 0 { u64::from(policy.thereafter) } else { rem };
+  let folded = u64::from(policy.initial) + folded_offset;
+  (folded <= u64::from(COUNT_MASK)).then_some(folded as u32)
+}
+
 pub(crate) struct Sampler {
   policy: SamplingPolicy,
-  buckets: Box<[AtomicU64]>,
+  hasher: RandomState,
+  slots: Box<[AtomicU64]>,
 }
 
 impl Sampler {
   pub(crate) fn new(policy: SamplingPolicy) -> Self {
-    Self { policy, buckets: (0..SAMPLER_BUCKETS).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice() }
+    Self { policy, hasher: RandomState::new(), slots: (0..SAMPLER_SLOTS).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice() }
   }
 
   #[inline(always)]
@@ -58,41 +121,136 @@ impl Sampler {
     if self.policy.tick_ms == 0 {
       return should_emit(self.policy, 1);
     }
-    let bucket = &self.buckets[bucket_index(level, target, first_arg)];
-    let window = (now_ms / self.policy.tick_ms) as u32;
-    let mut cur = bucket.load(Ordering::Relaxed);
-    let n = loop {
-      let (cur_window, cur_count) = ((cur >> 32) as u32, cur as u32);
-      let (next_window, next_count) = if cur_count == 0 || (window.wrapping_sub(cur_window) as i32) > 0 { (window, 1) } else { (cur_window, cur_count.saturating_add(1)) };
-      let next = (u64::from(next_window) << 32) | u64::from(next_count);
-      if next == cur {
-        break next_count;
+    let (set_idx, tag) = self.hash_key(level, target, first_arg);
+    let base = set_idx * SAMPLER_WAYS;
+    let slot0 = &self.slots[base];
+    let slot1 = &self.slots[base + 1];
+    let window = ((now_ms / self.policy.tick_ms) as u32) & WINDOW_MASK;
+
+    loop {
+      let s0 = slot0.load(Ordering::Relaxed);
+      let s1 = slot1.load(Ordering::Relaxed);
+      let (t0, w0, c0) = unpack_slot(s0);
+      let (t1, w1, c1) = unpack_slot(s1);
+
+      let matched = if t0 == tag && c0 > 0 {
+        Some((slot0, s0, w0, c0))
+      } else if t1 == tag && c1 > 0 {
+        Some((slot1, s1, w1, c1))
+      } else {
+        None
+      };
+
+      if let Some((slot, cur, cur_window, cur_count)) = matched {
+        let (next_window, next_count) = if is_window_newer(window, cur_window) {
+          (window, 1)
+        } else {
+          let Some(nc) = next_counter(self.policy, cur_count) else {
+            return true;
+          };
+          (cur_window, nc)
+        };
+        let next = pack_slot(tag, next_window, next_count);
+        if next == cur || slot.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+          return should_emit(self.policy, next_count);
+        }
+        continue;
       }
-      match bucket.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
-        Ok(_) => break next_count,
-        Err(observed) => cur = observed,
+
+      let claimable = if t0 == 0 || c0 == 0 || is_window_newer(window, w0) {
+        Some((slot0, s0))
+      } else if t1 == 0 || c1 == 0 || is_window_newer(window, w1) {
+        Some((slot1, s1))
+      } else {
+        None
+      };
+
+      if let Some((slot, cur)) = claimable {
+        let next = pack_slot(tag, window, 1);
+        if slot.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+          return should_emit(self.policy, 1);
+        }
+        continue;
       }
-    };
-    should_emit(self.policy, n)
+
+      return true;
+    }
+  }
+
+  #[inline]
+  fn hash_key(&self, level: u8, target: &str, first_arg: Option<&LogValue>) -> (usize, u32) {
+    let mut h = self.hasher.build_hasher();
+    h.write_u8(level);
+    h.write_usize(target.len());
+    h.write(target.as_bytes());
+    match first_arg {
+      None => h.write_u8(0),
+      Some(val) => {
+        let mut budget = MAX_HASH_NODES;
+        hash_log_value(&mut h, val, 0, &mut budget);
+      }
+    }
+    let hash = h.finish();
+    let set_idx = (hash as usize) & SAMPLER_SET_MASK;
+    let raw_tag = ((hash >> 12) as u32) & TAG_MASK;
+    (set_idx, if raw_tag == 0 { 1 } else { raw_tag })
   }
 }
 
-#[inline]
-fn bucket_index(level: u8, target: &str, first_arg: Option<&LogValue>) -> usize {
-  let mut h = FxHasher::new();
-  h.write_u8(level);
-  h.write(target.as_bytes());
-  h.write_word(target.len() as u64);
-  match first_arg {
-    None => h.write_u8(0),
-    Some(LogValue::String(s)) => (h.write_u8(1), h.write(s.as_bytes()), h.write_word(s.len() as u64)).0,
-    Some(LogValue::Int(i)) => (h.write_u8(2), h.write_i64(*i)).0,
-    Some(LogValue::Uint(u)) => (h.write_u8(3), h.write_u64(*u)).0,
-    Some(LogValue::Float(f)) => (h.write_u8(4), h.write_u64(if *f == 0.0 { 0 } else { f.to_bits() })).0,
-    Some(LogValue::Bool(b)) => (h.write_u8(5), h.write_u8(u8::from(*b))).0,
-    Some(LogValue::Null) => h.write_u8(6),
-    Some(LogValue::Array(items)) => (h.write_u8(7), h.write_usize(items.len())).0,
-    Some(LogValue::Object(map)) => (h.write_u8(8), h.write_usize(map.len())).0,
+fn hash_log_value(h: &mut impl Hasher, val: &LogValue, depth: usize, budget: &mut usize) {
+  if *budget == 0 {
+    h.write_u8(0xFF);
+    return;
   }
-  (h.finish_avalanching() as usize) & SAMPLER_BUCKET_MASK
+  *budget -= 1;
+  match val {
+    LogValue::String(s) => {
+      h.write_u8(1);
+      h.write_usize(s.len());
+      h.write(s.as_bytes());
+    }
+    LogValue::Int(i) => {
+      h.write_u8(2);
+      h.write_i64(*i);
+    }
+    LogValue::Uint(u) => {
+      h.write_u8(3);
+      h.write_u64(*u);
+    }
+    LogValue::Float(f) => {
+      h.write_u8(4);
+      h.write_u64(if *f == 0.0 { 0 } else { f.to_bits() });
+    }
+    LogValue::Bool(b) => {
+      h.write_u8(5);
+      h.write_u8(u8::from(*b));
+    }
+    LogValue::Null => h.write_u8(6),
+    LogValue::Array(items) => {
+      h.write_u8(7);
+      h.write_usize(items.len());
+      if depth < MAX_HASH_DEPTH {
+        for item in items {
+          if *budget == 0 {
+            break;
+          }
+          hash_log_value(h, item, depth + 1, budget);
+        }
+      }
+    }
+    LogValue::Object(map) => {
+      h.write_u8(8);
+      h.write_usize(map.len());
+      if depth < MAX_HASH_DEPTH {
+        for (k, v) in map {
+          if *budget == 0 {
+            break;
+          }
+          h.write_usize(k.len());
+          h.write(k.as_bytes());
+          hash_log_value(h, v, depth + 1, budget);
+        }
+      }
+    }
+  }
 }
