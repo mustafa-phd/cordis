@@ -131,13 +131,7 @@ fn check_platform() -> io::Result<()> {
 }
 
 fn map_integrity_err(e: io::Error, name: &OsStr) -> io::Error {
-  if is_eloop(&e) {
-    symlink_err(name)
-  } else if e.kind() == io::ErrorKind::NotADirectory {
-    invalid(format!("not a directory: {}", Path::new(name).display()))
-  } else {
-    e
-  }
+  if is_eloop(&e) { symlink_err(name) } else { e }
 }
 
 fn map_leaf_err(dir: &CapDir, name: &OsStr, e: io::Error, require_file: bool) -> io::Error {
