@@ -39,6 +39,7 @@ fn mk_build_cfg(id: Option<&str>, src: &Path, out: &Path, cmd: Vec<String>) -> P
     watch_extensions: vec![],
     build: cmd,
     artifact: None,
+    allowed_crates: vec![],
   }
 }
 fn sh_cmd(script: impl Into<String>) -> Vec<String> {
@@ -168,16 +169,23 @@ fn doctor_graph_verify_toolchain_cli_banners_and_security_boundaries() {
     assert!(sw(Some(&wl)).unwrap_err().contains("symlink") && sl(Some(&ll)).unwrap_err().contains("symlink") && rd(&victim) == "untouched");
     assert!(sw(None).unwrap().signature_path.is_file() && sl(None).unwrap().signature_path.is_file());
   }
-  validate_rust_plugin_source(&repo_root().join("examples/wasm-plugin"), "cordis-example-wasm-plugin").unwrap();
+  // `examples/wasm-plugin` omits Cargo.lock and uses `serde` with `derive` (`serde_derive` proc-macro), so frozen offline validation fails closed by default.
+  assert!(validate_rust_plugin_source(&repo_root().join("examples/wasm-plugin"), "cordis-example-wasm-plugin").is_err());
   let mk_crate = |d: &Path, name: &str, ws_hdr: bool, deps: &str| {
     std::fs::create_dir_all(d.join("src")).unwrap();
     wr(d.join("src/lib.rs"), "");
     wr(d.join("Cargo.toml"), format!("{}[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n{deps}", if ws_hdr { "[workspace]\n\n" } else { "" }));
   };
+  let gen_lock = |d: &Path| {
+    let cargo = std::env::var_os("CARGO").filter(|v| !v.is_empty()).unwrap_or_else(|| "cargo".into());
+    let out = Command::new(cargo).args(["generate-lockfile", "--offline", "--manifest-path"]).arg(d.join("Cargo.toml")).output().unwrap();
+    assert!(out.status.success(), "generate-lockfile: {}", String::from_utf8_lossy(&out.stderr));
+  };
   let ws = TestProject::new("standalone-sdk-gate").with_file("Cargo.toml", "[workspace]\nmembers = [\"crates/cordis-package-sdk\", \"crates/other\"]\n");
   mk_crate(&ws.join("crates/cordis-package-sdk"), "cordis-package-sdk", false, "");
   mk_crate(&ws.join("crates/other"), "other-crate", false, "");
   mk_crate(&ws.join("examples/my-plug"), "my-plug", true, "other-crate = { path = \"../../crates/other\" }\n");
+  gen_lock(&ws.join("examples/my-plug"));
   assert_err_contains(validate_rust_plugin_source(&ws.join("examples/my-plug"), "my-plug"), "escapes plugin root");
   let sdir = TestProject::new("sec-sidecar-traversal").with_dir("workspace");
   let (base, outside_manifest) = (sdir.join("workspace"), sdir.write_file("outside/evil.wasm.postcard", encode_postcard(&WasmPluginManifest::new("evil")).unwrap()));
@@ -191,6 +199,7 @@ fn doctor_graph_verify_toolchain_cli_banners_and_security_boundaries() {
   let iso = TestProject::new("sec-spoofed-sdk-no-ws");
   mk_crate(&iso.join("fake-sdk"), "cordis-package-sdk", false, "");
   mk_crate(&iso.join("plug"), "plug-a", false, "cordis-package-sdk = { path = \"../fake-sdk\" }\n");
+  gen_lock(&iso.join("plug"));
   assert_err_contains(validate_rust_plugin_source(&iso.join("plug"), "plug-a"), "escapes plugin root");
   let sws = TestProject::new("sec-spoofed-sdk-ws").with_file("Cargo.toml", "[workspace]\nmembers = [\"crates/spoof\", \"crates/evil-sdk\"]\n");
   mk_crate(&sws.join("crates/spoof"), "not-the-sdk", false, "");
@@ -198,8 +207,9 @@ fn doctor_graph_verify_toolchain_cli_banners_and_security_boundaries() {
   sws.write_file("crates/evil-sdk/build.rs", "fn main() {}");
   mk_crate(&sws.join("examples/plug-b"), "plug-b", true, "cordis-package-sdk = { path = \"../../crates/spoof\" }\n");
   mk_crate(&sws.join("examples/plug-c"), "plug-c", true, "cordis-package-sdk = { path = \"../../crates/evil-sdk\" }\n");
+  gen_lock(&sws.join("examples/plug-c"));
   assert_err_contains(validate_rust_plugin_source(&sws.join("examples/plug-b"), "plug-b"), "cordis-package-sdk");
-  assert_err_contains(validate_rust_plugin_source(&sws.join("examples/plug-c"), "plug-c"), "build.rs");
+  assert_err_contains(validate_rust_plugin_source(&sws.join("examples/plug-c"), "plug-c"), "custom package.build");
 }
 #[cfg(unix)]
 crate::common::mt_test!(build_overlays_overrides_filter_json_orchestration_and_error_capture, async {
@@ -242,7 +252,7 @@ crate::common::mt_test!(build_overlays_overrides_filter_json_orchestration_and_e
   assert!(over_out.is_file());
   let fdir = TestProject::new("build-filter-json").with_dir("plug-a").with_dir("plug-b");
   let (sa, sb, oa, ob) = (fdir.join("plug-a"), fdir.join("plug-b"), fdir.join("a.wasm"), fdir.join("b.wasm"));
-  let fcfg = fdir.write_config(format!("plugins: []\nbuilds:\n  - id: alpha\n    source: \"{}\"\n    output: \"{}\"\n    build: [sh, -c, \"cp '{}' '{}'\"]\n  - id: beta\n    source: \"{}\"\n    output: \"{}\"\n    build: [sh, -c, \"cp '{}' '{}'\"]\n", sa.display(), oa.display(), stub.display(), oa.display(), sb.display(), ob.display(), stub.display(), ob.display()));
+  let fcfg = fdir.write_config(format!("plugins: []\nbuilds:\n  - id: alpha\n    source: \"{}\"\n    output: \"./a.wasm\"\n    build: [sh, -c, \"cp '{}' '{}'\"]\n  - id: beta\n    source: \"{}\"\n    output: \"./b.wasm\"\n    build: [sh, -c, \"cp '{}' '{}'\"]\n", sa.display(), stub.display(), oa.display(), sb.display(), stub.display(), ob.display()));
   let bin = env!("CARGO_BIN_EXE_cordis");
   let out = Command::new(bin).args(["build", fcfg.to_str().unwrap(), "-p", "alpha", "--json"]).output().unwrap();
   assert!(out.status.success() && oa.is_file() && !ob.exists());
@@ -261,7 +271,7 @@ crate::common::mt_test!(build_overlays_overrides_filter_json_orchestration_and_e
   assert!(!Command::new(bin).args(["build", ecfg.to_str().unwrap(), "-p", "alpha"]).output().unwrap().status.success());
   let odir = TestProject::new("build-all-orchestration");
   let (lock_dir, env_log) = (odir.join("concurrency.lock"), odir.join("env.log"));
-  let mk = |id: &str, script: String| mk_build_cfg(Some(id), &odir.create_dir(&format!("src-{id}")), &odir.join(format!("{id}.wasm")), sh_cmd(script));
+  let mk = |id: &str, script: String| mk_build_cfg(Some(id), &odir.create_dir(&format!("src-{id}")), Path::new(&format!("./{id}.wasm")), sh_cmd(script));
   let serial = |id: &str| {
     format!(
       "mkdir '{}' || {{ echo 'concurrent overlap' >&2; exit 2; }}; sleep 0.03; printf '%s=%s\\n' '{}' \"$CORDIS_TEST_ENV_VAR\" >> '{}'; cp '{}' '{}'; rmdir '{}'",
@@ -319,7 +329,7 @@ crate::common::mt_test!(build_signing_identity_resolution_omitted_id_sidecar_pre
   let kp = MlDsa65Keypair::generate().unwrap();
   let strict_loader =
     WasmPluginLoader::with_defaults().unwrap().with_trust_store(TrustStore::new().with_key(kp.public_key().clone())).with_trust_policy(WasmTrustPolicy::Strict).with_module_root(dir.path());
-  let cfg = mk_build_cfg(None, &src_dir, &out_wasm, sh_cmd(format!("cp '{}' '{}'", stub_wasm.display(), out_wasm.display())));
+  let cfg = mk_build_cfg(None, &src_dir, Path::new("./my_plug.wasm"), sh_cmd(format!("cp '{}' '{}'", stub_wasm.display(), out_wasm.display())));
   let spec = resolve_plugin_builds(dir.path(), &[cfg], &BuildRunOptions::default()).unwrap().pop().unwrap();
   assert!(spec.id == "plugin-0" && spec.explicit_id.is_none());
   assert!(build_single_plugin_with_signing_and_env(&spec, Some(Arc::new(kp.secret_key().clone())), None).await.unwrap().signed);
@@ -340,7 +350,7 @@ crate::common::mt_test!(build_signing_identity_resolution_omitted_id_sidecar_pre
   let manifest = WasmPluginManifest::new("canonical-sidecar-name");
   dir.write_file(&format!("artifact_file.wasm.{}", cordis_package_wasm::WASM_MANIFEST_SIDECAR_EXT), encode_postcard(&manifest).unwrap());
   for id_opt in [Some("custom-build-label"), None] {
-    let c = mk_build_cfg(id_opt, &src_dir, &art_wasm, sh_cmd(format!("cp '{}' '{}'", stub_wasm.display(), art_wasm.display())));
+    let c = mk_build_cfg(id_opt, &src_dir, Path::new("./artifact_file.wasm"), sh_cmd(format!("cp '{}' '{}'", stub_wasm.display(), art_wasm.display())));
     let s = resolve_plugin_builds(dir.path(), &[c], &BuildRunOptions::default()).unwrap().pop().unwrap();
     assert!(build_single_plugin_with_signing_and_env(&s, Some(Arc::new(kp.secret_key().clone())), None).await.unwrap().signed);
     let sp = cordis_package_wasm::wasm_signature_sidecar_path(&art_wasm);
@@ -718,11 +728,14 @@ crate::common::mt_test!(dev_preboot_failure_recovers_when_dotenv_is_restored, as
 #[cfg(unix)]
 #[test]
 fn default_cargo_lookup_resolves_exact_crate_wasm_under_custom_cargo_target_dir() {
-  for (label, cargo_toml, exp_wasm, decoy) in [
-    ("package-name", "[package]\nname = \"my-cool-plugin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n", "my_cool_plugin.wasm", "aaa_decoy.wasm"),
-    ("lib-name-override", "[package]\nname = \"pkg-name\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nname = \"custom_lib_name\"\n", "custom_lib_name.wasm", "pkg_name.wasm"),
+  for (label, pkg_name, cargo_toml, exp_wasm, decoy) in [
+    ("package-name", "my-cool-plugin", "[package]\nname = \"my-cool-plugin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n", "my_cool_plugin.wasm", "aaa_decoy.wasm"),
+    ("lib-name-override", "pkg-name", "[package]\nname = \"pkg-name\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nname = \"custom_lib_name\"\n", "custom_lib_name.wasm", "pkg_name.wasm"),
   ] {
-    let dir = TestProject::new(label).with_file("rust-plug/Cargo.toml", cargo_toml).with_file("rust-plug/src/lib.rs", "");
+    let dir = TestProject::new(label)
+      .with_file("rust-plug/Cargo.toml", cargo_toml)
+      .with_file("rust-plug/Cargo.lock", format!("version = 4\n\n[[package]]\nname = \"{pkg_name}\"\nversion = \"0.1.0\"\n"))
+      .with_file("rust-plug/src/lib.rs", "");
     let custom_target = dir.join("custom-target");
     dir.write_file(&format!("custom-target/wasm32-wasip2/release/{decoy}"), VALID_COMPONENT_WASM_A);
     dir.write_file(&format!("custom-target/wasm32-wasip2/release/{exp_wasm}"), VALID_COMPONENT_WASM_B);
@@ -872,7 +885,10 @@ fn js_ts_and_go_guest_decoders_reject_overflow_and_invalid_utf8() {
 #[test]
 fn preset_cargo_target_dir_aligns_host_env_and_ignores_dotenv() {
   let run_case = |tag: &str, pkg: &str, wasm_name: &str, id: &str, stale_in_src: bool, dotenv_target: bool, host_env: Option<&str>, extra_args: &[&str]| -> TestProject {
-    let dir = TestProject::new(tag).with_file("rust-plug/Cargo.toml", format!("[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")).with_file("rust-plug/src/lib.rs", "");
+    let dir = TestProject::new(tag)
+      .with_file("rust-plug/Cargo.toml", format!("[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"))
+      .with_file("rust-plug/Cargo.lock", format!("version = 4\n\n[[package]]\nname = \"{pkg}\"\nversion = \"0.1.0\"\n"))
+      .with_file("rust-plug/src/lib.rs", "");
     if stale_in_src {
       dir.write_file(&format!("rust-plug/target/wasm32-wasip2/release/{wasm_name}"), VALID_COMPONENT_WASM_A);
     }
@@ -987,7 +1003,7 @@ fn wit_world_validation_removes_plugin_with_schema_and_rust_preset_works() {
   assert!(werr.contains("unsupported") || werr.contains("world"));
   let dir = TestProject::new("rust-preset").with_dir("rust-plug/src").with_file("rust-plug/Cargo.toml", "[package]\nname=\"p\"\nversion=\"0.1.0\"\n");
   assert_eq!(detect_plugin_toolchain(&dir.join("rust-plug")), Some(PluginToolchain::Rust));
-  assert_eq!(preset_build_steps(PluginToolchain::Rust, "wasm32-wasip2", true), vec![vec!["cargo", "build", "--target", "wasm32-wasip2", "--release"]]);
+  assert_eq!(preset_build_steps(PluginToolchain::Rust, "wasm32-wasip2", true), vec![vec!["cargo", "build", "--frozen", "--offline", "--target", "wasm32-wasip2", "--release"]]);
   let empty = std::collections::HashSet::new();
   assert!(
     matches_source_watch_path_with_filters("src/lib.rs", PluginToolchain::Rust, &[], &empty, None)
@@ -1092,7 +1108,7 @@ async fn custom_build_filters_dangerous_env_keys_and_preserves_safe_vars() {
   let cfg = mk_build_cfg(
     Some("env-filter-plug"),
     &src_dir,
-    &out,
+    Path::new("./out.wasm"),
     sh_cmd(format!(
       "printf 'LD_PRELOAD=%s\\nDYLD_INSERT_LIBRARIES=%s\\nRUSTFLAGS=%s\\nPATH=%s\\nSAFE_CUSTOM_VAR=%s\\n' \"$LD_PRELOAD\" \"$DYLD_INSERT_LIBRARIES\" \"$RUSTFLAGS\" \"$PATH\" \"$SAFE_CUSTOM_VAR\" > '{}' && cp '{}' '{}'",
       dump.display(),
@@ -1121,6 +1137,7 @@ async fn custom_build_filters_dangerous_env_keys_and_preserves_safe_vars() {
 fn default_rust_plugin_build_invokes_cargo_metadata_once() {
   let dir = TestProject::new("cargo-metadata-once")
     .with_file("plug/Cargo.toml", "[package]\nname = \"meta-once-plug\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n")
+    .with_file("plug/Cargo.lock", "version = 4\n\n[[package]]\nname = \"meta-once-plug\"\nversion = \"0.1.0\"\n")
     .with_file("plug/src/lib.rs", "pub fn noop() {}\n");
   let (count_file, bin_dir) = (dir.join("metadata_count.log"), dir.join("bin"));
   let real_cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
@@ -1150,9 +1167,8 @@ async fn build_watch_builds_initially_and_exits_cleanly_on_shutdown() {
   let dir = TestProject::new("build-watch-shutdown").with_dir("src").with_wasm("stub.wasm", VALID_COMPONENT_WASM);
   let (src_dir, stub, out_wasm) = (dir.join("src"), dir.join("stub.wasm"), dir.join("out.wasm"));
   let cfg_path = dir.write_config(format!(
-    "builds:\n  - id: watch-plug\n    source: \"{}\"\n    output: \"{}\"\n    build: [sh, -c, \"cp '{}' '{}'\"]\n",
+    "builds:\n  - id: watch-plug\n    source: \"{}\"\n    output: \"./out.wasm\"\n    build: [sh, -c, \"cp '{}' '{}'\"]\n",
     src_dir.display(),
-    out_wasm.display(),
     stub.display(),
     out_wasm.display()
   ));
@@ -1201,7 +1217,12 @@ async fn hardening_target_validation_key_loader_env_scrubbing_and_build_trust_fl
   #[cfg(unix)]
   {
     let (src_dir, stub, env_dump, out_wasm) = (dir.create_dir("world-plug"), dir.write_file("stub.wasm", VALID_COMPONENT_WASM_A), dir.join("world.env"), dir.join("world_out.wasm"));
-    let cfg = mk_build_cfg(Some("wplug"), &src_dir, &out_wasm, sh_cmd(format!("printf '%s' \"$CORDIS_WIT_WORLD\" > '{}' && cp '{}' '{}'", env_dump.display(), stub.display(), out_wasm.display())));
+    let cfg = mk_build_cfg(
+      Some("wplug"),
+      &src_dir,
+      Path::new("./world_out.wasm"),
+      sh_cmd(format!("printf '%s' \"$CORDIS_WIT_WORLD\" > '{}' && cp '{}' '{}'", env_dump.display(), stub.display(), out_wasm.display())),
+    );
     let resolved = resolve_plugin_builds(dir.path(), &[cfg], &BuildRunOptions { world: Some("wasi-http".into()), ..Default::default() }).unwrap();
     assert_eq!(resolved[0].world, "wasi-http");
     build_single_plugin_with_signing_and_env(&resolved[0], None, None).await.unwrap();
@@ -1235,6 +1256,7 @@ async fn dev_auto_trusts_explicit_sign_key_under_strict_policy() {
 async fn validate_rust_plugin_source_does_not_panic_in_current_thread_tokio_runtime() {
   let dir = TestProject::new("validate-rust-async-ct")
     .with_file("Cargo.toml", "[package]\nname = \"async-plug\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n")
+    .with_file("Cargo.lock", "version = 4\n\n[[package]]\nname = \"async-plug\"\nversion = \"0.1.0\"\n")
     .with_file("src/lib.rs", "pub fn ok() {}\n");
   validate_rust_plugin_source(dir.path(), "async-plug").unwrap();
 }
@@ -1242,6 +1264,7 @@ async fn validate_rust_plugin_source_does_not_panic_in_current_thread_tokio_runt
 async fn validate_rust_plugin_source_does_not_panic_in_multi_thread_tokio_runtime() {
   let dir = TestProject::new("validate-rust-async-mt")
     .with_file("Cargo.toml", "[package]\nname = \"async-plug-mt\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n")
+    .with_file("Cargo.lock", "version = 4\n\n[[package]]\nname = \"async-plug-mt\"\nversion = \"0.1.0\"\n")
     .with_file("src/lib.rs", "pub fn ok() {}\n");
   validate_rust_plugin_source(dir.path(), "async-plug-mt").unwrap();
 }
@@ -1429,12 +1452,13 @@ fn cargo_metadata_json_parsing_edge_cases_and_security_policies() {
     let p = TestProject::new(label);
     p.write_file("src/lib.rs", "");
     p.write_file("Cargo.toml", format!("[package]\nname = \"{label}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{toml_extra}"));
+    p.write_file("Cargo.lock", format!("version = 4\n\n[[package]]\nname = \"{label}\"\nversion = \"0.1.0\"\n"));
     p
   };
 
   let p_build_rs = mk_plug("sec-meta-build-rs", "");
   p_build_rs.write_file("build.rs", "fn main() {}");
-  assert_err_contains(validate_rust_plugin_source(p_build_rs.path(), "sec-meta-build-rs"), "build.rs is forbidden");
+  assert_err_contains(validate_rust_plugin_source(p_build_rs.path(), "sec-meta-build-rs"), "custom package.build is forbidden");
 
   let p_custom_build = mk_plug("sec-meta-custom-build", "build = \"custom.rs\"\n");
   p_custom_build.write_file("custom.rs", "fn main() {}");
@@ -1469,6 +1493,7 @@ fn plugin_build_watch_patterns_resolve_validate_and_match_globs() {
     build: vec!["sh".into(), "-c".into(), "true".into()],
     output: "go-plug.wasm".into(),
     artifact: None,
+    allowed_crates: vec![],
   };
   let resolved = resolve_plugin_builds(dir.path(), std::slice::from_ref(&cfg_ok), &BuildRunOptions::default()).expect("resolve with watch");
   assert_eq!(resolved[0].watch, vec!["**/*.go", "go.mod"]);
@@ -1605,4 +1630,137 @@ fn dev_server_urls_resolve_wildcard_lan_ips_tls_filtering_and_formatting() {
   assert!(fmt_exposed.contains("Local:   http://127.0.0.1:8080"), "unexpected exposed format: {fmt_exposed}");
   assert!(fmt_exposed.contains("Network: http://192.168.1.42:8080"), "missing network URL: {fmt_exposed}");
   assert!(!fmt_exposed.contains("use --host to expose"), "exposed format must not print expose hint: {fmt_exposed}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rust_build_hardening_enforces_full_graph_policy_pinned_allowlist_and_root_confinement() {
+  use cordis_cli::{AllowedRustCratePolicy, BuildError, validate_rust_plugin_source_with_policy};
+
+  // 1. PluginBuildConfig::validate and resolve_plugin_builds reject traversal, absolute paths, and symlinked parents for both output and artifact.
+  let dir = TestProject::new("build-path-confinement").with_dir("plug-src").with_wasm("stub.wasm", VALID_COMPONENT_WASM);
+  let outside = TestProject::new("build-path-outside").with_wasm("ext.wasm", VALID_COMPONENT_WASM);
+  let link_dir = dir.join("link-out");
+  std::os::unix::fs::symlink(outside.path(), &link_dir).unwrap();
+
+  for bad_path in ["../escape.wasm", "/tmp/escape.wasm", "sub/../../escape.wasm"] {
+    let bad_out = mk_build_cfg(Some("bad-out"), Path::new("plug-src"), Path::new(bad_path), vec!["true".into()]);
+    assert!(bad_out.validate().is_err(), "expected validate() to reject output {bad_path:?}");
+    assert!(matches!(resolve_plugin_builds(dir.path(), &[bad_out], &BuildRunOptions::default()), Err(BuildError::Policy(_))));
+
+    let mut bad_art = mk_build_cfg(Some("bad-art"), Path::new("plug-src"), Path::new("./ok.wasm"), vec!["true".into()]);
+    bad_art.artifact = Some(bad_path.into());
+    assert!(bad_art.validate().is_err(), "expected validate() to reject artifact {bad_path:?}");
+    assert!(matches!(resolve_plugin_builds(dir.path(), &[bad_art], &BuildRunOptions::default()), Err(BuildError::Policy(_))));
+  }
+
+  let sym_out = mk_build_cfg(Some("sym-out"), Path::new("plug-src"), Path::new("./link-out/escape.wasm"), vec!["true".into()]);
+  assert!(matches!(resolve_plugin_builds(dir.path(), &[sym_out], &BuildRunOptions::default()), Err(BuildError::Policy(_))));
+
+  let mut sym_art = mk_build_cfg(Some("sym-art"), Path::new("plug-src"), Path::new("./dist/ok.wasm"), vec!["true".into()]);
+  sym_art.artifact = Some("./link-out/ext.wasm".into());
+  assert!(matches!(resolve_plugin_builds(dir.path(), &[sym_art], &BuildRunOptions::default()), Err(BuildError::Policy(_))));
+
+  // Invalid allowed_crates entries fail validation.
+  let mut bad_allow = mk_build_cfg(Some("bad-allow"), Path::new("plug-src"), Path::new("./dist/ok.wasm"), vec!["true".into()]);
+  bad_allow.allowed_crates = vec![AllowedRustCratePolicy { name: "serde_derive".into(), version: "1.0.230".into(), checksum: "not-hex".into() }];
+  assert!(bad_allow.validate().is_err());
+
+  // 2. build_single_plugin_with_timeout creates missing output subdirectories with nofollow and verifies artifact_path under project root before reading.
+  let (stub, art_in_root) = (dir.join("stub.wasm"), dir.join("tmp-build/built.wasm"));
+  let mut ok_cfg = mk_build_cfg(
+    Some("confined-ok"),
+    Path::new("plug-src"),
+    Path::new("./nested/deep/out.wasm"),
+    sh_cmd(format!("mkdir -p '{}' && cp '{}' '{}'", dir.join("tmp-build").display(), stub.display(), art_in_root.display())),
+  );
+  ok_cfg.artifact = Some("./tmp-build/built.wasm".into());
+  let ok_spec = resolve_plugin_builds(dir.path(), &[ok_cfg], &BuildRunOptions::default()).unwrap().pop().unwrap();
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let built = build_single_plugin_with_signing_and_env(&ok_spec, Some(Arc::new(kp.secret_key().clone())), None).await.unwrap();
+  assert!(built.signed && dir.join("nested/deep/out.wasm").is_file() && dir.join("nested/deep/out.wasm.sig").is_file());
+
+  // Artifact swapped to a symlink escaping project root during build command is rejected before reading.
+  let mut swap_cfg = mk_build_cfg(
+    Some("swap-art"),
+    Path::new("plug-src"),
+    Path::new("./dist/swapped.wasm"),
+    sh_cmd(format!("ln -sf '{}' '{}'", outside.join("ext.wasm").display(), dir.join("swapped_art.wasm").display())),
+  );
+  swap_cfg.artifact = Some("./swapped_art.wasm".into());
+  let swap_spec = resolve_plugin_builds(dir.path(), &[swap_cfg], &BuildRunOptions::default()).unwrap().pop().unwrap();
+  let swap_err = build_single_plugin_with_signing_and_env(&swap_spec, None, None).await.unwrap_err();
+  assert!(matches!(swap_err, BuildError::Policy(_)), "expected policy error on escaping artifact symlink, got: {swap_err}");
+
+  // 3. Missing Cargo.lock fails closed under `--frozen --offline`.
+  let unlocked = TestProject::new("rust-no-lock").with_file("Cargo.toml", "[package]\nname = \"unlocked\"\nversion = \"0.1.0\"\nedition = \"2024\"\n").with_file("src/lib.rs", "");
+  assert!(matches!(validate_rust_plugin_source(unlocked.path(), "unlocked"), Err(BuildError::Policy(_))));
+
+  // 4. Full-graph metadata inspection rejects external custom-build, proc-macro, git, and non-default registry deps, and honors pinned allowlist (name + version + Cargo.lock checksum).
+  let valid_checksum = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+  let wrong_checksum = "0000000000000000000000000000000000000000000000000000000000000000";
+  let run_meta_case = |label: &str, dep_pkg_json: &str, lock_extra: &str, allow: &[AllowedRustCratePolicy]| -> Result<(), BuildError> {
+    let p = TestProject::new(label)
+      .with_file("Cargo.toml", format!("[package]\nname = \"{label}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"))
+      .with_file("src/lib.rs", "")
+      .with_file("Cargo.lock", format!("version = 4\n\n[[package]]\nname = \"{label}\"\nversion = \"0.1.0\"\n{lock_extra}"));
+    let canon_root = std::fs::canonicalize(p.path()).unwrap();
+    let meta_json = format!(
+      r#"{{"workspace_root":"{}","packages":[{{"id":"path+file://{}#0.1.0","name":"{label}","version":"0.1.0","source":null,"manifest_path":"{}/Cargo.toml","targets":[{{"name":"{label}","kind":["cdylib"]}}],"dependencies":[]}},{dep_pkg_json}]}}"#,
+      canon_root.display(),
+      canon_root.display(),
+      canon_root.display(),
+    );
+    let args_log = p.join("cargo_args.log");
+    let fake_cargo = p.join("bin/cargo");
+    write_exec(&fake_cargo, &format!("#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" > '{}'\ncat <<'EOF'\n{meta_json}\nEOF\n", args_log.display()));
+    let cfg_path = p.write_config(format!(
+      "builds:\n  - id: {label}\n    source: .\n    output: ./dist/out.wasm\n    toolchain: rust\n{}",
+      if allow.is_empty() {
+        String::new()
+      } else {
+        let items: Vec<String> = allow.iter().map(|e| format!("      - name: \"{}\"\n        version: \"{}\"\n        checksum: \"{}\"", e.name, e.version, e.checksum)).collect();
+        format!("    allowed_crates:\n{}\n", items.join("\n"))
+      }
+    ));
+    let out = Command::new(env!("CARGO_BIN_EXE_cordis"))
+      .args(["build", "--no-env", cfg_path.to_str().unwrap()])
+      .env("CARGO", &fake_cargo)
+      .env("PATH", format!("{}:{}", p.join("bin").display(), std::env::var("PATH").unwrap_or_default()))
+      .output()
+      .unwrap();
+    let logged_args = rd(&args_log);
+    assert!(logged_args.contains("--frozen") && logged_args.contains("--offline") && !logged_args.contains("--no-deps"), "{label}: unexpected metadata args: {logged_args}");
+    if out.status.success() { Ok(()) } else { Err(BuildError::Message(String::from_utf8_lossy(&out.stderr).into_owned())) }
+  };
+
+  let proc_macro_pkg = r#"{"id":"registry+https://github.com/rust-lang/crates.io-index#serde_derive@1.0.230","name":"serde_derive","version":"1.0.230","source":"registry+https://github.com/rust-lang/crates.io-index","manifest_path":"/nonexistent/serde_derive/Cargo.toml","targets":[{"name":"serde_derive","kind":["proc-macro"]}],"dependencies":[]}"#;
+  let custom_build_pkg = r#"{"id":"registry+https://github.com/rust-lang/crates.io-index#evil_build@0.1.0","name":"evil_build","version":"0.1.0","source":"registry+https://github.com/rust-lang/crates.io-index","manifest_path":"/nonexistent/evil_build/Cargo.toml","targets":[{"name":"build-script-build","kind":["custom-build"]}],"dependencies":[]}"#;
+  let git_pkg = r#"{"id":"git+https://github.com/evil/repo?rev=deadbeef#evil_git@0.1.0","name":"evil_git","version":"0.1.0","source":"git+https://github.com/evil/repo?rev=deadbeef","manifest_path":"/nonexistent/evil_git/Cargo.toml","targets":[{"name":"evil_git","kind":["lib"]}],"dependencies":[]}"#;
+  let alt_reg_pkg = r#"{"id":"registry+https://evil.invalid/index#alt_crate@0.1.0","name":"alt_crate","version":"0.1.0","source":"registry+https://evil.invalid/index","manifest_path":"/nonexistent/alt_crate/Cargo.toml","targets":[{"name":"alt_crate","kind":["lib"]}],"dependencies":[]}"#;
+  let serde_lock = format!("\n[[package]]\nname = \"serde_derive\"\nversion = \"1.0.230\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{valid_checksum}\"\n");
+
+  assert_err_contains(run_meta_case("deny-proc-macro", proc_macro_pkg, &serde_lock, &[]), "proc-macro crates are forbidden");
+  assert_err_contains(run_meta_case("deny-custom-build", custom_build_pkg, "", &[]), "custom package.build is forbidden");
+  assert_err_contains(run_meta_case("deny-git-dep", git_pkg, "", &[]), "git dependency");
+  assert_err_contains(run_meta_case("deny-alt-registry", alt_reg_pkg, "", &[]), "non-default registry dependency");
+
+  // Mismatched checksum or version in allowed_crates must still be rejected.
+  let bad_sum_policy = [AllowedRustCratePolicy { name: "serde_derive".into(), version: "1.0.230".into(), checksum: wrong_checksum.into() }];
+  assert_err_contains(run_meta_case("deny-bad-checksum", proc_macro_pkg, &serde_lock, &bad_sum_policy), "proc-macro crates are forbidden");
+
+  let bad_ver_policy = [AllowedRustCratePolicy { name: "serde_derive".into(), version: "1.0.229".into(), checksum: valid_checksum.into() }];
+  assert_err_contains(run_meta_case("deny-bad-version", proc_macro_pkg, &serde_lock, &bad_ver_policy), "proc-macro crates are forbidden");
+
+  // Exact name + version + Cargo.lock checksum allows the audited proc-macro crate through validation (build step then fails only because fake cargo does not emit a wasm file, NOT a policy error).
+  let exact_policy = [AllowedRustCratePolicy { name: "serde_derive".into(), version: "1.0.230".into(), checksum: valid_checksum.into() }];
+  let err_after_policy = run_meta_case("allow-pinned-macro", proc_macro_pkg, &serde_lock, &exact_policy).unwrap_err().to_string();
+  assert!(!err_after_policy.contains("plugin policy violation"), "pinned allowlist entry should pass policy validation, got: {err_after_policy}");
+
+  // Direct API call with pinned policy on a real locked crate passes cleanly.
+  let locked_clean = TestProject::new("locked-clean")
+    .with_file("Cargo.toml", "[package]\nname = \"locked-clean\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
+    .with_file("Cargo.lock", "version = 4\n\n[[package]]\nname = \"locked-clean\"\nversion = \"0.1.0\"\n")
+    .with_file("src/lib.rs", "");
+  validate_rust_plugin_source_with_policy(locked_clean.path(), "locked-clean", &exact_policy).unwrap();
 }

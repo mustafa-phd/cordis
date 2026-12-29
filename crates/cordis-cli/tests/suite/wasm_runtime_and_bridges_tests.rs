@@ -3538,7 +3538,7 @@ crate::common::mt_test!(cli_wasm_signed_without_sidecar_colliding_stems_and_stem
   let signed_cfg = WorkerConfig {
     base_url: Some(ps(dir.path())),
     path: ps(&cfg_empty),
-    wasm_plugins: vec![ps(&alpha_path)],
+    wasm_plugins: vec!["./alpha.wasm".into()],
     trust_keys: vec![ps(&pk_path)],
     allow_unsigned_wasm: false,
     env: no_env_opts(),
@@ -3561,7 +3561,7 @@ crate::common::mt_test!(cli_wasm_signed_without_sidecar_colliding_stems_and_stem
   let colliding_cfg = WorkerConfig {
     base_url: Some(ps(dir.path())),
     path: ps(&cfg_empty),
-    wasm_plugins: vec![ps(&p_a), ps(&p_b)],
+    wasm_plugins: vec!["./dir_a/plugin.wasm".into(), "./dir_b/plugin.wasm".into()],
     wasm_manifests: vec![ps(&m_a), ps(&m_b)],
     allow_unsigned_wasm: true,
     env: no_env_opts(),
@@ -3601,4 +3601,89 @@ crate::common::mt_test!(cli_wasm_signed_without_sidecar_colliding_stems_and_stem
     hmr.dispose();
   }
   rt_stem.shutdown().await;
+});
+
+#[cfg(feature = "json")]
+crate::common::mt_test!(unnamed_cli_wasm_manifest_preserves_capabilities_under_file_stem_and_respects_verified_sidecar, async {
+  use crate::common::{no_env_opts, ps};
+  use cordis_cli::resolve_worker_wasm_capabilities;
+  use cordis_package_wasm::{WasmCapabilitySet, WasmPluginManifest};
+
+  // 1. Unit check: synthetic `cli-wasm-0` declaration with an unnamed manifest populates all 7 capability sets under `.wasm` file stem.
+  let mut unnamed = WasmPluginManifest::new("");
+  unnamed.inject.insert("std:http".into());
+  unnamed.allowed_events.insert("demo:allowed".into());
+  unnamed.allowed_outbound_hosts.insert("api.example.com".into());
+  unnamed.allowed_env.insert("DEMO_KEY".into());
+  unnamed.allowed_kv_stores.insert("demo-kv".into());
+  unnamed.allowed_variables.insert("demo-var".into());
+  unnamed.allowed_provides.insert("custom:demo".into());
+
+  let tree = vec![cfg_val!({ "id": "cli-wasm-0", "name": "./plugins/demo.wasm" })];
+  let manifests = HashMap::from([("cli-wasm-0".to_owned(), unnamed.clone())]);
+  let policy = resolve_worker_wasm_capabilities(&["std:logger".into()], &["DEMO_KEY".into()], &tree, &manifests, &[]).unwrap();
+  let stem_ceiling = policy.ceiling_for_plugin("demo");
+  assert!(stem_ceiling.allowed_inject().contains("std:http"));
+  assert!(stem_ceiling.allowed_inject().contains("std:logger"));
+  assert!(stem_ceiling.allowed_events().contains("demo:allowed"));
+  assert!(stem_ceiling.allowed_outbound_hosts().is_allowed(&url::Url::parse("https://api.example.com/v1").unwrap()));
+  assert!(!stem_ceiling.allowed_outbound_hosts().is_allowed(&url::Url::parse("https://evil.example.com/").unwrap()));
+  assert!(stem_ceiling.allowed_env().contains("DEMO_KEY"));
+  assert!(stem_ceiling.allowed_kv_stores().contains("demo-kv"));
+  assert!(stem_ceiling.allowed_variables().contains("demo-var"));
+  assert!(stem_ceiling.allowed_provides().contains("custom:demo"));
+
+  // 2. Verified sidecar recorded in `verified_keys` blocks an unnamed CLI manifest from widening capabilities on that stem.
+  let mut verified_sc = WasmPluginManifest::new("demo");
+  verified_sc.allowed_events.insert("signed:only".into());
+  let strict_policy = resolve_worker_wasm_capabilities(&["std:logger".into()], &["DEMO_KEY".into()], &tree, &manifests, &[(None, verified_sc)]).unwrap();
+  let strict_ceiling = strict_policy.ceiling_for_plugin("demo");
+  assert!(strict_ceiling.allowed_events().contains("signed:only"));
+  assert!(!strict_ceiling.allowed_events().contains("demo:allowed"));
+  assert!(!strict_ceiling.allowed_inject().contains("std:http"));
+  assert!(!strict_ceiling.allowed_inject().contains("std:logger"));
+  assert!(strict_ceiling.allowed_env().is_empty());
+  assert!(strict_ceiling.allowed_kv_stores().is_empty());
+  assert!(strict_ceiling.allowed_variables().is_empty());
+  assert!(strict_ceiling.allowed_provides().is_empty());
+
+  // 3. End-to-end runtime spawn: `--wasm ./plugins/demo.wasm` + unnamed `--wasm-manifest ./demo.json` retains declared capabilities after loader clamping and denies undeclared ones.
+  let dir = TestProject::new("unnamed-cli-manifest-runtime").with_empty_config();
+  let wasm_path = dir.write_file("plugins/demo.wasm", build_static_plugin_wasm(b"ok", b"demo:allowed"));
+  let manifest_path = dir.write_file(
+    "demo.json",
+    r#"{
+      "inject": ["std:http"],
+      "allowed_events": ["demo:allowed"],
+      "allowed_outbound_hosts": ["api.example.com"],
+      "allowed_env": ["DEMO_KEY"],
+      "allowed_kv_stores": ["demo-kv"],
+      "allowed_variables": ["demo-var"],
+      "allowed_provides": ["custom:demo"]
+    }"#,
+  );
+  let cfg = WorkerConfig {
+    base_url: Some(ps(dir.path())),
+    path: ps(dir.cfg_path()),
+    wasm_plugins: vec!["./plugins/demo.wasm".into()],
+    wasm_manifests: vec![ps(&manifest_path)],
+    env_allow: vec!["DEMO_KEY".into()],
+    allow_unsigned_wasm: true,
+    env: no_env_opts(),
+    ..Default::default()
+  };
+  let rt = crate::common::boot_runtime(&cfg).await;
+  let active = rt.include().wasm_plugins().get(&wasm_path).expect("demo.wasm spawned");
+  assert_eq!(active.manifest.name, "demo");
+  let boot_ceiling = rt.wasm_loader().capability_ceiling();
+  let clamped = WasmCapabilitySet::from_manifest(&active.manifest).unwrap().clamp_to_policy_for_plugin(boot_ceiling, &active.manifest.name, false);
+  assert!(clamped.allowed_inject().contains("std:http") && !clamped.allowed_inject().contains("std:kv"));
+  assert!(clamped.allowed_events().contains("demo:allowed") && !clamped.allowed_events().contains("demo:denied"));
+  assert!(clamped.allowed_outbound_hosts().is_allowed(&url::Url::parse("https://api.example.com/").unwrap()));
+  assert!(!clamped.allowed_outbound_hosts().is_allowed(&url::Url::parse("https://denied.example.com/").unwrap()));
+  assert!(clamped.allowed_env().contains("DEMO_KEY") && !clamped.allowed_env().contains("OTHER_KEY"));
+  assert!(clamped.allowed_kv_stores().contains("demo-kv") && !clamped.allowed_kv_stores().contains("other-kv"));
+  assert!(clamped.allowed_variables().contains("demo-var") && !clamped.allowed_variables().contains("other-var"));
+  assert!(clamped.allowed_provides().contains("custom:demo") && !clamped.allowed_provides().contains("custom:other"));
+  rt.shutdown().await;
 });

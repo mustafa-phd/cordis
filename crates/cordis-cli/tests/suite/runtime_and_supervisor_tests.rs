@@ -237,16 +237,17 @@ crate::common::mt_test!(native_runtime_wires_cli_wasm_plugins_manifests_and_inje
   let wasm_path = dir.write_file("cli_plug.wasm", build_static_plugin_wasm(b"ok", b"ev"));
   let manifest_path = dir.write_file("cli_plug.manifest.json", r#"{"name":"cli-plug-from-manifest","allowed_events":["demo:ping"]}"#);
   let mut cfg = base_worker_config(cfg_path.clone());
-  (cfg.allow_unsigned_wasm, cfg.wasm_plugins, cfg.wasm_manifests, cfg.wasm_inject) = (true, vec![ps(&wasm_path)], vec![ps(&manifest_path)], vec!["std:logger".into()]);
+  (cfg.allow_unsigned_wasm, cfg.wasm_plugins, cfg.wasm_manifests, cfg.wasm_inject) = (true, vec!["./cli_plug.wasm".into()], vec![ps(&manifest_path)], vec!["std:logger".into()]);
   let penv = BTreeMap::new();
   let rt = boot_rt(&cfg, &penv).await;
   let loaded = rt.include().wasm_plugins().all();
   assert!(loaded.len() == 1 && loaded[0].manifest.name == "cli-plug-from-manifest" && loaded[0].manifest.inject.contains("std:logger") && loaded[0].manifest.allowed_events.contains("demo:ping"));
   rt.shutdown().await;
   let mut bad = base_worker_config(cfg_path);
-  (bad.allow_unsigned_wasm, bad.wasm_plugins) = (true, vec![ps(dir.join("bad.so"))]);
+  (bad.allow_unsigned_wasm, bad.wasm_plugins) = (true, vec!["./bad.so".into()]);
   let svc = build_logger(&bad).unwrap();
   assert_err_contains(NativeRuntime::boot(&bad, &svc.logger("cordis"), BootOptions { base_process_env: Some(&penv), ..Default::default() }).await, ".wasm");
+  let _ = wasm_path;
 });
 #[cfg(feature = "builder")]
 crate::common::mt_test!(native_runtime_watch_reloads_config_and_env_files, async {
@@ -284,10 +285,7 @@ crate::common::mt_test!(native_runtime_watch_reloads_config_and_env_files, async
 crate::common::mt_test!(run_dev_reports_initial_build_failures_and_manages_hmr_server_lifecycle, async {
   let dir = TestProject::new("run-dev");
   let src_dir = dir.create_dir("bad-plugin");
-  let cfg_path = dir.write_file(
-    "cordis.yml",
-    format!("plugins: []\nbuilds:\n  - id: bad-plug\n    source: \"{}\"\n    output: \"{}\"\n    build:\n      - \"false\"\n", src_dir.display(), dir.join("bad.wasm").display()),
-  );
+  let cfg_path = dir.write_file("cordis.yml", format!("plugins: []\nbuilds:\n  - id: bad-plug\n    source: \"{}\"\n    output: \"./bad.wasm\"\n    build:\n      - \"false\"\n", src_dir.display()));
   let fail_opts = DevOptions { config: base_worker_config(cfg_path.clone()), debounce_ms: 50, no_hmr: true, ..Default::default() };
   let (ftx, frx) = oneshot::channel::<()>();
   let fh = tokio::spawn(async move {
@@ -717,8 +715,8 @@ crate::common::mt_test!(run_dev_supports_plugin_filter_rejects_unknown_ids_and_s
   let cfg_path = dir.write_file(
     "cordis.yml",
     format!(
-      "- id: env-svc\n  name: \"@cordisjs/env\"\n  builds:\n    - id: alpha\n      source: \"{}\"\n      output: \"{}\"\n      build: [sh, -c, \"cp '{}' '{}' && echo a >> '{}'\"]\n    - id: beta\n      source: \"{}\"\n      output: \"{}\"\n      build: [sh, -c, \"cp '{}' '{}' && echo b >> '{}'\"]\n",
-      src_a.display(), out_a.display(), stub_wasm.display(), out_a.display(), build_log.display(), src_b.display(), out_b.display(), stub_wasm.display(), out_b.display(), build_log.display()
+      "- id: env-svc\n  name: \"@cordisjs/env\"\n  builds:\n    - id: alpha\n      source: \"{}\"\n      output: \"./a.wasm\"\n      build: [sh, -c, \"cp '{}' '{}' && echo a >> '{}'\"]\n    - id: beta\n      source: \"{}\"\n      output: \"./b.wasm\"\n      build: [sh, -c, \"cp '{}' '{}' && echo b >> '{}'\"]\n",
+      src_a.display(), stub_wasm.display(), out_a.display(), build_log.display(), src_b.display(), stub_wasm.display(), out_b.display(), build_log.display()
     ),
   );
   let penv = BTreeMap::new();
@@ -1543,9 +1541,9 @@ fn diagnostics_rejects_oversized_and_non_regular_files() {
   let ok_cfg = dir.write_file("cordis.yml", "[]\n");
   let big_wasm = dir.join("big.wasm");
   create_sparse(&big_wasm, (MAX_WASM_FILE_BYTES + 1) as u64);
-  let wasm_dir = dir.create_dir("dir.wasm");
+  let _wasm_dir = dir.create_dir("dir.wasm");
   let doc = run_doctor(
-    &DoctorOptions { path: ps(&ok_cfg), extra_plugins: vec![ps(&big_wasm), ps(&wasm_dir)], allow_unsigned_wasm: true, env: env_opts.clone(), ..Default::default() },
+    &DoctorOptions { path: ps(&ok_cfg), extra_plugins: vec!["./big.wasm".into(), "./dir.wasm".into()], allow_unsigned_wasm: true, env: env_opts.clone(), ..Default::default() },
     Some(&penv),
     Some(dir.path()),
   );
@@ -1558,7 +1556,8 @@ fn diagnostics_rejects_oversized_and_non_regular_files() {
   keygen(&sk, &pk, true).unwrap();
   let valid_wasm = dir.write_file("ok.wasm", VALID_COMPONENT_WASM);
   create_sparse(&wasm_signature_sidecar_path(&valid_wasm), (MAX_SIGNATURE_FILE_BYTES + 1) as u64);
-  let doc_sig = run_doctor(&DoctorOptions { path: ps(&ok_cfg), extra_plugins: vec![ps(&valid_wasm)], trust_keys: vec![ps(&pk)], env: env_opts, ..Default::default() }, Some(&penv), Some(dir.path()));
+  let doc_sig =
+    run_doctor(&DoctorOptions { path: ps(&ok_cfg), extra_plugins: vec!["./ok.wasm".into()], trust_keys: vec![ps(&pk)], env: env_opts, ..Default::default() }, Some(&penv), Some(dir.path()));
   assert!(doc_sig.has_failures() && doc_sig.checks.iter().any(|c| c.status == CheckStatus::Fail && c.message.contains("exceeds maximum allowed size")));
 }
 #[cfg(feature = "builder")]

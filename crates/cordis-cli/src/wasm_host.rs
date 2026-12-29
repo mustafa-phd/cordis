@@ -547,12 +547,21 @@ fn resolve_worker_wasm_capabilities_with_signed(
     (add_cli && m.signature.is_none() && !signed_keys.contains(k)).then(|| acc[0].extend(cli_inject.iter().cloned()));
   };
   _ = walk_wasm_decls(effective_tree, |decl, _| -> Result<(), ()> {
+    let stem = is_wasm_path(decl_name(decl)).then(|| wasm_stem(decl_name(decl))).flatten();
     if let Ok(m) = parse_decl_wasm_manifest(decl)
       && !verified_keys.contains(m.name.trim())
     {
       let key = m.name.trim();
       merge_for_key(key, &m, true);
-      is_wasm_path(decl_name(decl)).then(|| wasm_stem(decl_name(decl))).flatten().filter(|&s| s != key && !verified_keys.contains(s)).into_iter().for_each(|s| merge_for_key(s, &m, true));
+      stem.filter(|&s| s != key && !verified_keys.contains(s)).into_iter().for_each(|s| merge_for_key(s, &m, true));
+    }
+    if let Some(spec_id) = decl.spec_id().map(str::trim).filter(|s| !s.is_empty())
+      && let Some(m) = wasm_manifests.get(spec_id)
+      && m.name.trim().is_empty()
+      && !verified_keys.contains(spec_id)
+      && let Some(s) = stem.filter(|&s| !verified_keys.contains(s))
+    {
+      merge_for_key(s, m, true);
     }
     Ok(())
   });
