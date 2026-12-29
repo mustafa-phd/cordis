@@ -1,7 +1,7 @@
 use super::{
-  DEFER_RUNTIME_BODY, DeferFut, FALLBACK, IN_FLIGHT_SMALL_CAP, ISLAND_RUNTIME_BODY, MAX_BLOCKING_DEPTH, Pend, PendItem, PendKind, PendingOutcome, SWAP_RUNTIME_BODY, StreamCore, SuspFut, To,
-  apply_doc_splices, assemble_sync_final, assemble_with_root_attrs, attrs_empty, check_aborted, check_max_bytes, err_fallback_str, find_closing_tail_start, limit_err, make_to,
-  maybe_append_tail_scripts, merge_attrs, remaining, slot_index, slot_set, slot_take, tail_scripts_extra, valid_nonce, validate_bootstrap,
+  DEFER_RUNTIME_BODY, DeferFut, FALLBACK, ISLAND_RUNTIME_BODY, MAX_BLOCKING_DEPTH, Pend, PendItem, PendKind, PendingOutcome, SWAP_RUNTIME_BODY, StreamCore, SuspFut, To, apply_doc_splices,
+  assemble_sync_final, assemble_with_root_attrs, attrs_empty, check_aborted, check_max_bytes, err_fallback_str, find_closing_tail_start, limit_err, make_to, maybe_append_tail_scripts, merge_attrs,
+  remaining, slot_index, slot_set, slot_take, tail_scripts_extra, valid_nonce, validate_bootstrap,
   walk::{BufferedWalk, HeadShell, HeadState, OooWalk, Seg, WalkBudget, WithTmpl, initial_capacity, push_segs_front, segs_bytes, shell_bytes, take_single_html, walk_body_then_head, walk_with_sink},
   write_bootstrap_scripts, write_root_attr_tpls, write_script, write_swap_rc_call, write_tpl_open,
 };
@@ -14,21 +14,14 @@ use crate::{
   },
   scan::TemplateScanState,
 };
-use futures_util::{
-  stream::{FuturesUnordered, Stream},
-  task::AtomicWaker,
-};
+use futures_util::stream::{FuturesUnordered, Stream};
 use std::{
   borrow::Cow,
   collections::VecDeque,
   future::Future,
   pin::Pin,
   prelude::v1::*,
-  sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-  },
-  task::{Context, Poll, Wake, Waker},
+  task::{Context, Poll},
 };
 
 pub(super) enum PendingFut {
@@ -55,28 +48,13 @@ impl Future for PendingBoundary {
   }
 }
 
-pub(super) struct ProbeWake {
-  woken: AtomicBool,
-  parent: AtomicWaker,
-}
-impl Wake for ProbeWake {
-  fn wake(self: Arc<Self>) {
-    self.wake_by_ref();
-  }
-  fn wake_by_ref(self: &Arc<Self>) {
-    self.woken.store(true, Ordering::Release);
-    self.parent.wake();
-  }
-}
-
 pub(super) enum InFlight {
-  Small(VecDeque<PendingBoundary>, Option<(Arc<ProbeWake>, Waker)>),
-  Hybrid(PendingBoundary, Arc<ProbeWake>, Waker, FuturesUnordered<PendingBoundary>),
-  Large(FuturesUnordered<PendingBoundary>),
+  One(Option<PendingBoundary>),
+  Many(FuturesUnordered<PendingBoundary>),
 }
 impl Default for InFlight {
   fn default() -> Self {
-    Self::Small(VecDeque::new(), None)
+    Self::One(None)
   }
 }
 impl InFlight {
@@ -96,69 +74,26 @@ impl InFlight {
   #[inline]
   pub(super) fn push(&mut self, item: PendingBoundary) {
     match self {
-      Self::Small(items, _) if items.len() < IN_FLIGHT_SMALL_CAP => items.push_back(item),
-      Self::Small(items, _) => *self = Self::Large(items.drain(..).chain(std::iter::once(item)).collect()),
-      Self::Hybrid(_, _, _, f) | Self::Large(f) => f.push(item),
+      Self::One(slot @ None) => *slot = Some(item),
+      Self::One(slot) => {
+        let f: FuturesUnordered<_> = slot.take().into_iter().chain(std::iter::once(item)).collect();
+        *self = Self::Many(f);
+      }
+      Self::Many(f) => f.push(item),
     }
   }
   #[inline]
   fn poll_next_item(&mut self, cx: &mut Context<'_>) -> Poll<Option<(u64, Result<PendingOutcome, SsrError>)>> {
-    loop {
-      match self {
-        Self::Small(items, probe_slot) => {
-          let len = items.len();
-          if len == 0 {
-            return Poll::Ready(None);
-          }
-          if len == 1 {
-            return match Pin::new(&mut items[0]).poll(cx) {
-              Poll::Ready(res) => {
-                items.pop_front();
-                Poll::Ready(Some(res))
-              }
-              Poll::Pending => Poll::Pending,
-            };
-          }
-          let (probe, waker) = probe_slot.get_or_insert_with(|| {
-            let p = Arc::new(ProbeWake { woken: AtomicBool::new(false), parent: AtomicWaker::new() });
-            let w = Waker::from(Arc::clone(&p));
-            (p, w)
-          });
-          probe.woken.store(false, Ordering::Relaxed);
-          let mut probe_cx = Context::from_waker(waker);
-          if let Poll::Ready(res) = Pin::new(&mut items[0]).poll(&mut probe_cx) {
-            items.pop_front();
-            return Poll::Ready(Some(res));
-          }
-          probe.parent.register(cx.waker());
-          let Some((probe, waker)) = probe_slot.take() else { return Poll::Ready(None) };
-          let mut drained = std::mem::take(items).into_iter();
-          let Some(first) = drained.next() else { return Poll::Ready(None) };
-          let rest: FuturesUnordered<PendingBoundary> = drained.collect();
-          *self = Self::Hybrid(first, probe, waker, rest);
+    match self {
+      Self::One(None) => Poll::Ready(None),
+      Self::One(Some(fut)) => match Pin::new(fut).poll(cx) {
+        Poll::Ready(res) => {
+          *self = Self::One(None);
+          Poll::Ready(Some(res))
         }
-        Self::Hybrid(first, probe, waker, rest) => {
-          if probe.woken.swap(false, Ordering::AcqRel) {
-            let mut probe_cx = Context::from_waker(waker);
-            if let Poll::Ready(res) = Pin::new(first).poll(&mut probe_cx) {
-              let rest = std::mem::take(rest);
-              *self = Self::Large(rest);
-              return Poll::Ready(Some(res));
-            }
-          }
-          match Pin::new(&mut *rest).poll_next(cx) {
-            Poll::Ready(Some(res)) => return Poll::Ready(Some(res)),
-            Poll::Ready(None) | Poll::Pending => {
-              probe.parent.register(cx.waker());
-              if probe.woken.load(Ordering::Acquire) {
-                continue;
-              }
-              return Poll::Pending;
-            }
-          }
-        }
-        Self::Large(f) => return Pin::new(f).poll_next(cx),
-      }
+        Poll::Pending => Poll::Pending,
+      },
+      Self::Many(f) => Pin::new(f).poll_next(cx),
     }
   }
 }
@@ -900,7 +835,7 @@ async fn resolve_blocking_wave(pending: Vec<BlockingPendItem>, opts: &RenderOpti
   let (wave_len, rem) = (pending.len(), remaining(to));
   let mut err_fbs = Vec::with_capacity(wave_len);
   let mut abort_reg = opts.abort_signal.clone().map(AbortRegistration::from);
-  let mut inf = if wave_len <= IN_FLIGHT_SMALL_CAP { InFlight::Small(VecDeque::with_capacity(wave_len), None) } else { InFlight::Large(FuturesUnordered::new()) };
+  let mut inf = if wave_len <= 1 { InFlight::One(None) } else { InFlight::Many(FuturesUnordered::new()) };
   for (idx, (id, efb, fut)) in pending.into_iter().enumerate() {
     err_fbs.push(efb);
     inf.push(PendingBoundary::slot(idx as u64, TimeoutFuture::new_checked(fut, to.0, rem, "blocking", id, to.2, None)));
