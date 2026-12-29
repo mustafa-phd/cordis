@@ -59,6 +59,7 @@ pub struct RenderContext {
   pub async_slots: HashMap<String, AsyncSlotProducer>,
   slot_resolver: Option<TemplateSlotResolverService>,
   scoped_components: Option<Arc<ScopedComponents>>,
+  scoped_hosts: Option<Arc<HostRegistry>>,
   resolved_plan: Option<Arc<ResolvedPlan>>,
   base_components: Option<Arc<ComponentLibrary>>,
   cancel: Option<Arc<AtomicBool>>,
@@ -70,7 +71,7 @@ impl Default for RenderContext {
 }
 impl RenderContext {
   pub fn new() -> Self {
-    Self::from_resolved(Arc::new(ComponentLibrary::new()), Arc::new(HostRegistry::new()), VmLimits::default(), RenderOptions::default(), None, None)
+    Self::from_resolved(Arc::new(ComponentLibrary::new()), Arc::new(HostRegistry::new()), None, VmLimits::default(), RenderOptions::default(), None, None)
   }
   pub fn with_options(mut self, o: RenderOptions) -> Self {
     (self.options = o, self).1
@@ -95,19 +96,21 @@ impl RenderContext {
     self.slot_resolver = resolver;
   }
   pub(crate) fn from_resolved(
-    components: Arc<ComponentLibrary>, hosts: Arc<HostRegistry>, limits: VmLimits, options: RenderOptions, scoped_components: Option<Arc<ScopedComponents>>, resolved_plan: Option<Arc<ResolvedPlan>>,
+    components: Arc<ComponentLibrary>, hosts: Arc<HostRegistry>, scoped_hosts: Option<Arc<HostRegistry>>, limits: VmLimits, options: RenderOptions, scoped_components: Option<Arc<ScopedComponents>>,
+    resolved_plan: Option<Arc<ResolvedPlan>>,
   ) -> Self {
     let (base_components, max_component_depth, async_slots, slot_resolver, cancel) =
       ((scoped_components.is_some() || resolved_plan.is_some()).then(|| Arc::clone(&components)), DEFAULT_MAX_COMPONENT_DEPTH, HashMap::new(), None, None);
-    Self { components, hosts, limits, options, max_component_depth, async_slots, slot_resolver, scoped_components, resolved_plan, base_components, cancel }
+    Self { components, hosts, limits, options, max_component_depth, async_slots, slot_resolver, scoped_components, scoped_hosts, resolved_plan, base_components, cancel }
   }
   #[inline(always)]
   pub(crate) fn eval_ctx(&self) -> EvalCtx<'_> {
     let over = self.base_components.as_ref().is_some_and(|b| !Arc::ptr_eq(b, &self.components));
-    let (components, hosts, limits, max_component_depth, max_output_bytes) = (&*self.components, &*self.hosts, self.limits, self.max_component_depth, self.options.max_output_bytes);
+    let (components, hosts, scoped_hosts, limits, max_component_depth, max_output_bytes) =
+      (&*self.components, &*self.hosts, self.scoped_hosts.as_deref(), self.limits, self.max_component_depth, self.options.max_output_bytes);
     let (async_slots, slot_resolver, scoped_components) = (Some(&self.async_slots), self.slot_resolver.as_ref().filter(|r| r.has_providers()), self.scoped_components.as_deref());
     let (resolved_plan, components_overridden, cancel, abort) = ((!over).then_some(self.resolved_plan.as_deref()).flatten(), over, self.cancel.as_ref(), self.options.abort_signal.as_ref());
-    EvalCtx { components, hosts, limits, max_component_depth, max_output_bytes, async_slots, slot_resolver, scoped_components, resolved_plan, components_overridden, cancel, abort }
+    EvalCtx { components, hosts, scoped_hosts, limits, max_component_depth, max_output_bytes, async_slots, slot_resolver, scoped_components, resolved_plan, components_overridden, cancel, abort }
   }
 }
 fn poll_cancellable<T>(cancel: Option<&Arc<AtomicBool>>, slot_cancelled: Option<&Arc<AtomicBool>>, poll_inner: impl FnOnce() -> Poll<T>) -> Result<Poll<T>, TemplateError> {
@@ -201,7 +204,9 @@ pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateVal
   let html = seg_buf_to_ssr_html(seg_buf, ctx.cancel.as_ref(), true, Some(&slot_cancelled));
   Ok(TemplateStream::new(render_stream_with_options(html, ctx.options.clone()), ctx.cancel.clone(), Some(slot_cancelled)))
 }
-async fn await_cancellable<T>(fut: impl std::future::Future<Output = Result<T, SsrError>>, cancel: Option<&Arc<AtomicBool>>, slot_cancelled: Option<&Arc<AtomicBool>>) -> Result<T, TemplateError> {
+pub(crate) async fn await_cancellable<T>(
+  fut: impl std::future::Future<Output = Result<T, SsrError>>, cancel: Option<&Arc<AtomicBool>>, slot_cancelled: Option<&Arc<AtomicBool>>,
+) -> Result<T, TemplateError> {
   let mut fut = std::pin::pin!(fut);
   std::future::poll_fn(|cx| match poll_cancellable(cancel, slot_cancelled, || fut.as_mut().poll(cx)) {
     Err(err) => Poll::Ready(Err(err)),
@@ -341,12 +346,13 @@ async fn resolve_async_segments_inner(mut seg_buf: SegBuf, ctx: &RenderContext, 
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn finish_html_with_head(html: String, nodes: Vec<Html>, opts: &RenderOptions) -> Result<String, TemplateError> {
+pub(crate) async fn finish_html_with_head(html: String, nodes: Vec<Html>, opts: &RenderOptions, cancel: Option<&Arc<AtomicBool>>) -> Result<String, TemplateError> {
+  check_not_cancelled(cancel)?;
   if nodes.is_empty() && !opts.has_bootstrap() {
     return Ok(html);
   }
   let node = if nodes.is_empty() { if html.is_empty() { Html::Empty } else { raw(html) } } else { fragment([Html::Head(nodes), raw(html)]) };
-  render_to_string_with_options(node, opts).await.map_err(map_ssr_err)
+  await_cancellable(render_to_string_with_options(node, opts), cancel, None).await
 }
 pub async fn render_to_string_async(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
   check_ready(ctx.cancel.as_ref(), &ctx.options)?;
