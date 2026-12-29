@@ -4105,3 +4105,256 @@ async fn wasi_http_fields_pre_budget_and_http_handle_cap() {
   assert!(cap_err.contains("WASI HTTP resource limit exceeded"), "expected HTTP resource cap trap before wasi_table exhaustion, got: {cap_err}");
   f_cap.dispose().await.unwrap();
 }
+
+fn build_wasi_http_outbound_with_options_wasm(authority: &str, path: &str, first_byte_ns: u64, between_bytes_ns: u64) -> Vec<u8> {
+  let types_decl = common::WASI_HTTP_TYPES_IMPORT_DECL;
+  let wat = format!(
+    r#"(component
+      {types_decl}
+      (alias export $io-streams "output-stream" (type $out-s))
+      (alias export $http-types "outgoing-request" (type $out-req-t))
+      (alias export $http-types "request-options" (type $req-opts-t))
+      (alias export $http-types "future-incoming-response" (type $fut-resp-t))
+      (alias export $http-types "error-code" (type $err-code-t))
+      (import "wasi:http/outgoing-handler@0.2.0" (instance $out-handler
+        (alias outer 1 $out-req-t (type $or-o))
+        (export "outgoing-request" (type $or (eq $or-o)))
+        (alias outer 1 $req-opts-t (type $ro-o))
+        (export "request-options" (type $ro (eq $ro-o)))
+        (alias outer 1 $fut-resp-t (type $fr-o))
+        (export "future-incoming-response" (type $fr (eq $fr-o)))
+        (alias outer 1 $err-code-t (type $ec-o))
+        (export "error-code" (type $ec (eq $ec-o)))
+        (export "handle" (func (param "request" (own $or)) (param "options" (option (own $ro))) (result (result (own $fr) (error $ec)))))
+      ))
+      {mem}
+      (alias export $io-poll "[method]pollable.block" (func $poll-block))
+      (alias export $io-streams "[method]input-stream.blocking-read" (func $in-read))
+      (alias export $io-streams "[method]output-stream.blocking-write-and-flush" (func $out-write))
+      (alias export $http-types "[constructor]fields" (func $fields-new))
+      (alias export $http-types "[constructor]outgoing-request" (func $oreq-new))
+      (alias export $http-types "[method]outgoing-request.set-scheme" (func $oreq-scheme))
+      (alias export $http-types "[method]outgoing-request.set-authority" (func $oreq-auth))
+      (alias export $http-types "[method]outgoing-request.set-path-with-query" (func $oreq-path))
+      (alias export $http-types "[constructor]request-options" (func $opts-new))
+      (alias export $http-types "[method]request-options.set-first-byte-timeout" (func $opts-fb))
+      (alias export $http-types "[method]request-options.set-between-bytes-timeout" (func $opts-bb))
+      (alias export $http-types "[method]future-incoming-response.subscribe" (func $fut-sub))
+      (alias export $http-types "[method]future-incoming-response.get" (func $fut-get))
+      (alias export $http-types "[method]incoming-response.status" (func $ir-status))
+      (alias export $http-types "[method]incoming-response.consume" (func $ir-consume))
+      (alias export $http-types "[method]incoming-body.stream" (func $ib-stream))
+      (alias export $http-types "[constructor]outgoing-response" (func $resp-new))
+      (alias export $http-types "[method]outgoing-response.set-status-code" (func $resp-status))
+      (alias export $http-types "[method]outgoing-response.body" (func $resp-body))
+      (alias export $http-types "[method]outgoing-body.write" (func $body-write))
+      (alias export $http-types "[static]outgoing-body.finish" (func $body-finish))
+      (alias export $http-types "[static]response-outparam.set" (func $outparam-set))
+      (alias export $out-handler "handle" (func $oh-handle))
+      (core func $c-poll-block (canon lower (func $poll-block)))
+      (core func $c-poll-drop (canon resource.drop $pollable))
+      (core func $c-in-read (canon lower (func $in-read) (memory $memory) (realloc $realloc)))
+      (core func $c-out-write (canon lower (func $out-write) (memory $memory)))
+      (core func $c-out-drop (canon resource.drop $out-s))
+      (core func $c-fields-new (canon lower (func $fields-new)))
+      (core func $c-oreq-new (canon lower (func $oreq-new)))
+      (core func $c-oreq-scheme (canon lower (func $oreq-scheme) (memory $memory)))
+      (core func $c-oreq-auth (canon lower (func $oreq-auth) (memory $memory)))
+      (core func $c-oreq-path (canon lower (func $oreq-path) (memory $memory)))
+      (core func $c-opts-new (canon lower (func $opts-new)))
+      (core func $c-opts-fb (canon lower (func $opts-fb)))
+      (core func $c-opts-bb (canon lower (func $opts-bb)))
+      (core func $c-fut-sub (canon lower (func $fut-sub)))
+      (core func $c-fut-get (canon lower (func $fut-get) (memory $memory) (realloc $realloc)))
+      (core func $c-ir-status (canon lower (func $ir-status)))
+      (core func $c-ir-consume (canon lower (func $ir-consume) (memory $memory)))
+      (core func $c-ib-stream (canon lower (func $ib-stream) (memory $memory)))
+      (core func $c-resp-new (canon lower (func $resp-new)))
+      (core func $c-resp-status (canon lower (func $resp-status)))
+      (core func $c-resp-body (canon lower (func $resp-body) (memory $memory)))
+      (core func $c-body-write (canon lower (func $body-write) (memory $memory)))
+      (core func $c-body-finish (canon lower (func $body-finish) (memory $memory) (realloc $realloc)))
+      (core func $c-outparam-set (canon lower (func $outparam-set) (memory $memory)))
+      (core func $c-oh-handle (canon lower (func $oh-handle) (memory $memory) (realloc $realloc)))
+      (core module $impl
+        (import "env" "memory" (memory 2))
+        (import "env" "poll-block" (func $poll-block (param i32)))
+        (import "env" "poll-drop" (func $poll-drop (param i32)))
+        (import "env" "in-stream-read" (func $in-stream-read (param i32 i64 i32)))
+        (import "env" "stream-write" (func $stream-write (param i32 i32 i32 i32)))
+        (import "env" "stream-drop" (func $stream-drop (param i32)))
+        (import "env" "fields-new" (func $fields-new (result i32)))
+        (import "env" "out-req-new" (func $out-req-new (param i32) (result i32)))
+        (import "env" "out-req-set-scheme" (func $out-req-set-scheme (param i32 i32 i32 i32 i32) (result i32)))
+        (import "env" "out-req-set-authority" (func $out-req-set-authority (param i32 i32 i32 i32) (result i32)))
+        (import "env" "out-req-set-path" (func $out-req-set-path (param i32 i32 i32 i32) (result i32)))
+        (import "env" "opts-new" (func $opts-new (result i32)))
+        (import "env" "opts-fb" (func $opts-fb (param i32 i32 i64) (result i32)))
+        (import "env" "opts-bb" (func $opts-bb (param i32 i32 i64) (result i32)))
+        (import "env" "fut-sub" (func $fut-sub (param i32) (result i32)))
+        (import "env" "fut-get" (func $fut-get (param i32 i32)))
+        (import "env" "in-resp-status" (func $in-resp-status (param i32) (result i32)))
+        (import "env" "in-resp-consume" (func $in-resp-consume (param i32 i32)))
+        (import "env" "in-body-stream" (func $in-body-stream (param i32 i32)))
+        (import "env" "resp-new" (func $resp-new (param i32) (result i32)))
+        (import "env" "resp-set-status" (func $resp-set-status (param i32 i32) (result i32)))
+        (import "env" "resp-body" (func $resp-body (param i32 i32)))
+        (import "env" "body-write" (func $body-write (param i32 i32)))
+        (import "env" "body-finish" (func $body-finish (param i32 i32 i32 i32)))
+        (import "env" "outparam-set" (func $outparam-set (param i32 i32 i32 i32 i64 i32 i32 i32 i32)))
+        (import "env" "oh-handle" (func $oh-handle (param i32 i32 i32 i32)))
+        (func (export "handle") (param $req i32) (param $out i32)
+          (local $hdrs i32) (local $oreq i32) (local $opts i32) (local $fut i32) (local $poll i32) (local $iresp i32) (local $status i32) (local $ibody i32) (local $istream i32) (local $chunk_ptr i32) (local $chunk_len i32) (local $resp i32) (local $obody i32) (local $ostream i32)
+          (local.set $hdrs (call $fields-new))
+          (local.set $oreq (call $out-req-new (local.get $hdrs)))
+          (drop (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+          (drop (call $out-req-set-authority (local.get $oreq) (i32.const 1) (i32.const 1024) (i32.const {auth_len})))
+          (drop (call $out-req-set-path (local.get $oreq) (i32.const 1) (i32.const 1280) (i32.const {path_len})))
+          (local.set $opts (call $opts-new))
+          (drop (call $opts-fb (local.get $opts) (i32.const 1) (i64.const {first_byte_ns})))
+          (drop (call $opts-bb (local.get $opts) (i32.const 1) (i64.const {between_bytes_ns})))
+          (call $oh-handle (local.get $oreq) (i32.const 1) (local.get $opts) (i32.const 2048))
+          (if (i32.ne (i32.load8_u (i32.const 2048)) (i32.const 0)) (then
+            (call $outparam-set (local.get $out) (i32.const 1) (i32.load8_u (i32.const 2056)) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+            (return)
+          ))
+          (local.set $fut (i32.load (i32.const 2056)))
+          (local.set $poll (call $fut-sub (local.get $fut)))
+          (call $poll-block (local.get $poll))
+          (call $poll-drop (local.get $poll))
+          (call $fut-get (local.get $fut) (i32.const 2048))
+          (if (i32.ne (i32.load8_u (i32.const 2064)) (i32.const 0)) (then
+            (call $outparam-set (local.get $out) (i32.const 1) (i32.load8_u (i32.const 2072)) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+            (return)
+          ))
+          {forward}
+        )
+      )
+      (core instance $impl_inst (instantiate $impl (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "poll-block" (func $c-poll-block))
+        (export "poll-drop" (func $c-poll-drop))
+        (export "in-stream-read" (func $c-in-read))
+        (export "stream-write" (func $c-out-write))
+        (export "stream-drop" (func $c-out-drop))
+        (export "fields-new" (func $c-fields-new))
+        (export "out-req-new" (func $c-oreq-new))
+        (export "out-req-set-scheme" (func $c-oreq-scheme))
+        (export "out-req-set-authority" (func $c-oreq-auth))
+        (export "out-req-set-path" (func $c-oreq-path))
+        (export "opts-new" (func $c-opts-new))
+        (export "opts-fb" (func $c-opts-fb))
+        (export "opts-bb" (func $c-opts-bb))
+        (export "fut-sub" (func $c-fut-sub))
+        (export "fut-get" (func $c-fut-get))
+        (export "in-resp-status" (func $c-ir-status))
+        (export "in-resp-consume" (func $c-ir-consume))
+        (export "in-body-stream" (func $c-ib-stream))
+        (export "resp-new" (func $c-resp-new))
+        (export "resp-set-status" (func $c-resp-status))
+        (export "resp-body" (func $c-resp-body))
+        (export "body-write" (func $c-body-write))
+        (export "body-finish" (func $c-body-finish))
+        (export "outparam-set" (func $c-outparam-set))
+        (export "oh-handle" (func $c-oh-handle))
+      ))))
+      (alias export $http-types "incoming-request" (type $inc-req))
+      (alias export $http-types "response-outparam" (type $resp-out))
+      (func $lifted-handle (param "request" (own $inc-req)) (param "response-out" (own $resp-out)) (canon lift (core func $impl_inst "handle")))
+      (instance $ih (export "incoming-request" (type $inc-req)) (export "response-outparam" (type $resp-out)) (export "handle" (func $lifted-handle)))
+      (export "wasi:http/incoming-handler@0.2.0" (instance $ih))
+    )"#,
+    mem = common::mem_mod_wat(2, 8192, &format!(r#"(data (i32.const 1024) "{authority}") (data (i32.const 1280) "{path}")"#)),
+    auth_len = authority.len(),
+    path_len = path.len(),
+    first_byte_ns = first_byte_ns,
+    between_bytes_ns = between_bytes_ns,
+    forward = FORWARD_UPSTREAM_BODY_WAT,
+  );
+  wat::parse_str(&wat).expect("parse outbound-with-options WAT")
+}
+
+#[tokio::test]
+async fn wasi_http_outbound_enforces_wasm_http_policy_timeout_limits() {
+  use cordis_package_wasm::{WasiHttpOutboundHook, WasiHttpOutboundHookOutcome, WasiHttpOutboundHookRequest, WasiHttpOutboundHookResponse, WasmHttpPolicy};
+
+  let ctx = Context::new();
+  let seen = Arc::new(Mutex::new(Vec::<(Duration, Duration)>::new()));
+  let seen_c = Arc::clone(&seen);
+  let hook: WasiHttpOutboundHook = Arc::new(move |req: WasiHttpOutboundHookRequest| {
+    let seen_c = Arc::clone(&seen_c);
+    Box::pin(async move {
+      seen_c.lock().unwrap().push((req.timeout, req.between_bytes_timeout));
+      WasiHttpOutboundHookOutcome::Handled(Ok(WasiHttpOutboundHookResponse::buffered(200, Vec::new(), b"ok".to_vec())))
+    })
+  });
+
+  // 1. Policy default_timeout_ms=1500, max_timeout_ms=3000 with permissive resource limits (60s).
+  let policy = WasmHttpPolicy::default().with_default_timeout_ms(1_500).with_max_timeout_ms(3_000);
+  let loader = permissive_loader(WasmResourceLimits { max_outbound_http_timeout_ms: 60_000, ..Default::default() })
+    .with_allowed_outbound_hosts(["http://timeout.example"])
+    .unwrap()
+    .with_http_policy(policy)
+    .with_outbound_http_hook(Arc::clone(&hook));
+
+  // Guest without request-options receives policy.default_timeout_ms (1500ms).
+  let (f_def, h_def) = mount_loaded(&ctx, &loader, "to-def", build_wasi_http_outbound_client_wasm("timeout.example", "/def")).await.unwrap();
+  let r_def = h_def.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.unwrap();
+  assert_eq!((r_def.status, r_def.body.as_slice()), (200, b"ok".as_slice()));
+
+  // Guest requesting 60s first-byte and 45s between-bytes is clamped to policy.max_timeout_ms (3000ms).
+  let (f_cap, h_cap) = mount_loaded(&ctx, &loader, "to-cap", build_wasi_http_outbound_with_options_wasm("timeout.example", "/cap", 60_000_000_000, 45_000_000_000)).await.unwrap();
+  let r_cap = h_cap.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.unwrap();
+  assert_eq!((r_cap.status, r_cap.body.as_slice()), (200, b"ok".as_slice()));
+
+  // 2. When WasmResourceLimits.max_outbound_http_timeout_ms (1200ms) is tighter than policy.max_timeout_ms (10000ms),
+  //    the tighter resource limit caps both default and guest-requested timeouts.
+  let tight_policy = WasmHttpPolicy::default().with_default_timeout_ms(5_000).with_max_timeout_ms(10_000);
+  let tight_loader = permissive_loader(WasmResourceLimits { max_outbound_http_timeout_ms: 1_200, ..Default::default() })
+    .with_allowed_outbound_hosts(["http://timeout.example"])
+    .unwrap()
+    .with_http_policy(tight_policy)
+    .with_outbound_http_hook(hook);
+  let (f_tight, h_tight) = mount_loaded(&ctx, &tight_loader, "to-tight", build_wasi_http_outbound_with_options_wasm("timeout.example", "/tight", 30_000_000_000, 30_000_000_000)).await.unwrap();
+  let r_tight = h_tight.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.unwrap();
+  assert_eq!((r_tight.status, r_tight.body.as_slice()), (200, b"ok".as_slice()));
+
+  let recorded = seen.lock().unwrap().clone();
+  assert_eq!(recorded.len(), 3);
+  assert_eq!(recorded[0], (Duration::from_millis(1_500), Duration::from_millis(1_500)), "default timeout must follow WasmHttpPolicy.default_timeout_ms");
+  assert_eq!(recorded[1], (Duration::from_millis(3_000), Duration::from_millis(3_000)), "guest timeouts must be clamped to WasmHttpPolicy.max_timeout_ms");
+  assert_eq!(recorded[2], (Duration::from_millis(1_200), Duration::from_millis(1_200)), "tighter WasmResourceLimits.max_outbound_http_timeout_ms must cap policy");
+
+  f_def.dispose().await.unwrap();
+  f_cap.dispose().await.unwrap();
+  f_tight.dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn wasi_http_outbound_times_out_at_wasm_http_policy_cap() {
+  use cordis_package_wasm::{WasiHttpOutboundHook, WasmHttpPolicy};
+
+  let ctx = Context::new();
+  let hook: WasiHttpOutboundHook = Arc::new(|_req| Box::pin(futures_util::future::pending()));
+  let policy = WasmHttpPolicy::default().with_default_timeout_ms(200).with_max_timeout_ms(400);
+  let loader = permissive_loader(WasmResourceLimits { max_outbound_http_timeout_ms: 60_000, ..Default::default() })
+    .with_allowed_outbound_hosts(["http://stall.example"])
+    .unwrap()
+    .with_http_policy(policy)
+    .with_outbound_http_hook(hook);
+
+  // Guest asks for 30s, but WasmHttpPolicy caps it at 400ms.
+  let (fiber, handle) = mount_loaded(&ctx, &loader, "to-stall", build_wasi_http_outbound_with_options_wasm("stall.example", "/hang", 30_000_000_000, 30_000_000_000)).await.unwrap();
+  let req_fut = handle.handle_wasi_http_request(wasi_get_request("localhost", "/"));
+  tokio::pin!(req_fut);
+  let err = tokio::select! {
+    res = &mut req_fut => res.unwrap_err().to_string(),
+    _ = async {
+      tokio::task::yield_now().await;
+      tokio::time::advance(Duration::from_millis(450)).await;
+      futures_util::future::pending::<()>().await;
+    } => unreachable!(),
+  };
+  assert!(err.contains("HttpResponseTimeout"), "expected HttpResponseTimeout at policy cap, got: {err}");
+  fiber.dispose().await.unwrap();
+}

@@ -1,6 +1,6 @@
 use super::{
-  ACTIVE_HTTP_CHAIN_DEPTH, DEFAULT_WASI_HTTP_TIMEOUT_MS, ErrorCode, HOST_HEAP_BUDGET_ERR, MAX_HTTP_HEADERS, MAX_HTTP_TOTAL_HEADER_BYTES, Method, Scheme, WASI_HTTP_REQ_BODY_CHANNEL_CAPACITY,
-  WasiHttpHostState, WasiHttpOutboundHook, WasiHttpOutboundHookOutcome, WasiHttpOutboundHookRequest, WasiHttpStreamingIncomingRequest,
+  ACTIVE_HTTP_CHAIN_DEPTH, ErrorCode, HOST_HEAP_BUDGET_ERR, MAX_HTTP_HEADERS, MAX_HTTP_TOTAL_HEADER_BYTES, Method, Scheme, WASI_HTTP_REQ_BODY_CHANNEL_CAPACITY, WasiHttpHostState,
+  WasiHttpOutboundHook, WasiHttpOutboundHookOutcome, WasiHttpOutboundHookRequest, WasiHttpStreamingIncomingRequest,
   body::{BodyChannel, BodyChannelKind, BudgetedChunk, StreamingBodyInner, body_channel_stream, body_size_err_msg, body_size_error},
   fields::{WasiHttpFields, is_valid_header_value_within_limit, sanitize_inbound_trailers, validate_header_name},
   lift::{map_http_error, map_policy_error},
@@ -109,8 +109,10 @@ struct OutboundTimeouts {
   between_bytes: Duration,
 }
 impl OutboundTimeouts {
-  fn from_opts(opts: WasiHttpRequestOptions, host_cap_ms: u64) -> Self {
-    let (kernel, between_bytes) = OutboundHttpTimeouts::from_wasi_ns(DEFAULT_WASI_HTTP_TIMEOUT_MS, host_cap_ms, opts.connect_timeout, opts.first_byte_timeout, opts.between_bytes_timeout);
+  fn from_opts(opts: WasiHttpRequestOptions, policy: &WasmHttpPolicy, caller: &WasmRpcCallerContext) -> Self {
+    let host_cap_ms = policy.max_timeout_ms.min(caller.max_outbound_http_timeout_ms()).max(1);
+    let default_base_ms = policy.default_timeout_ms.clamp(1, host_cap_ms);
+    let (kernel, between_bytes) = OutboundHttpTimeouts::from_wasi_ns(default_base_ms, host_cap_ms, opts.connect_timeout, opts.first_byte_timeout, opts.between_bytes_timeout);
     Self { kernel, between_bytes }
   }
   fn overall(&self) -> Duration {
@@ -378,7 +380,7 @@ impl WasmStoreState {
     let Ok(permit) = Arc::clone(self.wasi_http.outbound_semaphore()).try_acquire_owned() else {
       return Ok(Err(ErrorCode::ConnectionLimitReached));
     };
-    let timeouts = OutboundTimeouts::from_opts(opts, self.caller_context.max_outbound_http_timeout_ms().max(1));
+    let timeouts = OutboundTimeouts::from_opts(opts, &policy, &self.caller_context);
     let mut request_reservation = req.string_reservation;
     let raw_headers = match extract_outgoing_headers(req.headers, &mut request_reservation)? {
       Ok(h) => h,

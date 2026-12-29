@@ -2602,3 +2602,217 @@ async fn wasi_udp_receive_clamps_max_results_and_dns_skip_charges_host_calls() {
     df.dispose().await.unwrap();
   }
 }
+
+#[test]
+fn wasi_socket_and_dns_cidr_port_range_wildcard_validation_and_clamping() {
+  // 1. Valid CIDR, port range, wildcard port, and wildcard DNS rules pass validation.
+  let valid = WasmWasiPolicy::new()
+    .with_tcp(true)
+    .with_udp(true)
+    .with_ip_name_lookup(true)
+    .with_allowed_socket_addrs(["127.0.0.0/8:8000-9000", "10.0.0.0/8:*", "[::1]/128:8080-8090", "[fd00::]/16:*", "192.168.1.5:443"])
+    .with_allowed_dns_hosts(["*.example.com", "*.localhost", "api.example.org"]);
+  valid.validate().unwrap();
+
+  // 2. Invalid CIDR prefixes, inverted/zero port ranges, and malformed wildcard DNS rules are rejected.
+  for bad_sock in ["127.0.0.0/33:80", "[::1]/129:80", "127.0.0.1:9000-8000", "127.0.0.1:80-0", "127.0.0.1:80-70000", "127.0.0.0/8", "[::1]/128", "127.0.0.1:**", "127.0.0.1:80-*", "127.0.0.0/abc:80"] {
+    let p = WasmWasiPolicy::new().with_allowed_socket_addr(bad_sock);
+    assert!(matches!(p.validate(), Err(WasmHostError::InvalidManifest(_))), "expected invalid manifest for socket rule {bad_sock:?}");
+  }
+  for bad_dns in ["*", "*.", "*.*.example.com", "sub.*.example.com", "foo*.example.com", "*.example..com", "*.bad:80.com", "*.bad host.com"] {
+    let p = WasmWasiPolicy::new().with_allowed_dns_host(bad_dns);
+    assert!(matches!(p.validate(), Err(WasmHostError::InvalidManifest(_))), "expected invalid manifest for DNS rule {bad_dns:?}");
+  }
+
+  // 3. Capability ceiling clamping intersects CIDRs, port ranges, wildcard ports, and wildcard DNS without ever escalating.
+  let ceiling =
+    WasmWasiPolicy::new().with_tcp(true).with_ip_name_lookup(true).with_allowed_socket_addrs(["10.0.0.0/8:8000-9000", "[fd00::]/16:*"]).with_allowed_dns_hosts(["*.example.com", "exact.test"]);
+  let requested = WasmWasiPolicy::new()
+    .with_tcp(true)
+    .with_ip_name_lookup(true)
+    .with_allowed_socket_addrs([
+      "10.1.0.0/16:8500-9500", // intersects to 10.1.0.0/16:8500-9000
+      "10.2.3.4:*",            // intersects to 10.2.3.4:8000-9000
+      "192.168.0.0/16:*",      // disjoint -> dropped
+      "[fd00:1::]/32:443",     // inside [fd00::]/16:* -> kept
+    ])
+    .with_allowed_dns_hosts([
+      "api.example.com",   // covered by *.example.com -> kept
+      "*.sub.example.com", // narrower wildcard covered by *.example.com -> kept
+      "example.com",       // apex NOT covered by *.example.com -> dropped
+      "*.exact.test",      // broader than exact.test -> dropped
+      "exact.test",        // exact match -> kept
+    ]);
+  let clamped = requested.clamp_to(&ceiling, WasmWasiClampLimits { allow_tcp: true, allow_udp: true, allow_ip_name_lookup: true, max_socket_addrs: 16, ..Default::default() });
+  assert!(clamped.allowed_socket_addrs.contains("10.1.0.0/16:8500-9000"), "got: {:?}", clamped.allowed_socket_addrs);
+  assert!(clamped.allowed_socket_addrs.contains("10.2.3.4:8000-9000"), "got: {:?}", clamped.allowed_socket_addrs);
+  assert!(clamped.allowed_socket_addrs.contains("[fd00:1::/32]:443"), "got: {:?}", clamped.allowed_socket_addrs);
+  assert!(!clamped.allowed_socket_addrs.iter().any(|s| s.starts_with("192.168.")));
+
+  assert!(clamped.allowed_dns_hosts.contains("api.example.com"), "got: {:?}", clamped.allowed_dns_hosts);
+  assert!(clamped.allowed_dns_hosts.contains("*.sub.example.com"), "got: {:?}", clamped.allowed_dns_hosts);
+  assert!(clamped.allowed_dns_hosts.contains("exact.test"), "got: {:?}", clamped.allowed_dns_hosts);
+  assert!(!clamped.allowed_dns_hosts.contains("example.com"), "apex must not match *.example.com");
+  assert!(!clamped.allowed_dns_hosts.contains("*.exact.test"), "wildcard must not escalate exact host");
+
+  // 4. Canonical digest is deterministic regardless of insertion order, and clamp_to canonicalizes equivalent spellings.
+  let m1 = WasmPluginManifest::new("cidr-plugin")
+    .with_wasi(WasmWasiPolicy::new().with_tcp(true).with_allowed_socket_addrs(["10.0.0.0/8:8000", "127.0.0.1:*"]).with_allowed_dns_hosts(["*.example.com", "api.example.org"]));
+  let m2 = WasmPluginManifest::new("cidr-plugin")
+    .with_wasi(WasmWasiPolicy::new().with_tcp(true).with_allowed_socket_addrs(["127.0.0.1:*", "10.0.0.0/8:8000"]).with_allowed_dns_hosts(["api.example.org", "*.example.com"]));
+  assert_eq!(manifest_canonical_digest(&m1), manifest_canonical_digest(&m2));
+
+  let norm_ceil = WasmWasiPolicy::new().with_tcp(true).with_ip_name_lookup(true).with_allowed_socket_addr("10.0.0.0/8:8000").with_allowed_dns_host("*.example.com");
+  let unnorm_req = WasmWasiPolicy::new().with_tcp(true).with_ip_name_lookup(true).with_allowed_socket_addr("10.1.2.3/8:8000-8000").with_allowed_dns_host("*.EXAMPLE.COM.");
+  let norm_clamped = unnorm_req.clamp_to(&norm_ceil, WasmWasiClampLimits { allow_tcp: true, allow_ip_name_lookup: true, max_socket_addrs: 8, ..Default::default() });
+  assert!(norm_clamped.allowed_socket_addrs.contains("10.0.0.0/8:8000"));
+  assert!(norm_clamped.allowed_dns_hosts.contains("*.example.com"));
+}
+
+#[tokio::test]
+async fn wasi_sockets_runtime_enforces_cidr_port_range_wildcard_port_and_wildcard_dns() {
+  use tokio::net::UdpSocket;
+
+  let ctx = Context::new();
+  let limits = WasmResourceLimits { wasi_allow_tcp: true, wasi_allow_udp: true, wasi_allow_ip_name_lookup: true, ..Default::default() };
+
+  // 1. TCP connect allowed by CIDR + port range and denied for a port outside that range.
+  let allowed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let allowed_port = allowed_listener.local_addr().unwrap().port();
+  let allowed_addr = allowed_listener.local_addr().unwrap().to_string();
+
+  // Bind a second listener guaranteed to have a distinct port; build a 1-port range [allowed_port..=allowed_port] on 127.0.0.0/8.
+  let denied_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let denied_addr = denied_listener.local_addr().unwrap().to_string();
+  let range_rule = format!("127.0.0.0/8:{allowed_port}-{allowed_port}");
+
+  let echo_task = tokio::spawn(async move {
+    let (mut sock, _) = allowed_listener.accept().await.unwrap();
+    let mut buf = Vec::new();
+    sock.read_to_end(&mut buf).await.unwrap();
+    let mut reply = b"cidr:".to_vec();
+    reply.extend_from_slice(&buf);
+    sock.write_all(&reply).await.unwrap();
+  });
+
+  let policy = WasmWasiPolicy::new().with_tcp(true).with_allow_loopback(true).with_allowed_socket_addr(&range_rule);
+  let loader = permissive_loader(limits.clone()).with_allowed_provides(["sock_cidr"]).with_wasi_policy(policy.clone());
+  let manifest = WasmPluginManifest::new("sock-cidr").with_allowed_provides(["sock_cidr"]).with_wasi(policy);
+  let compiled = compile_bytes(&loader, "sock-cidr", common::e2e_guest_wasm_bytes().to_vec(), CompileOptions::default()).await.unwrap();
+  let (fiber, handle, _) = common::mount_compiled(&ctx, &loader, compiled, Inject::default(), Some(manifest), e2e_cfg("sock_cidr"), None).await;
+
+  let reply = handle.call_service("sock_cidr", "tcp_roundtrip", encode_postcard(&(allowed_addr, b"hi".to_vec())).unwrap()).await.expect("CIDR+port-range TCP connect must succeed");
+  assert_eq!(reply, b"cidr:hi");
+  echo_task.await.unwrap();
+
+  let out_of_range = handle.call_service("sock_cidr", "tcp_roundtrip", encode_postcard(&(denied_addr, b"no".to_vec())).unwrap()).await.unwrap_err();
+  assert!(out_of_range.to_string().contains("tcp connect failed"), "port outside CIDR port range must be denied, got: {out_of_range}");
+  fiber.dispose().await.unwrap();
+
+  // 2. UDP outbound allowed by CIDR + wildcard port (127.0.0.0/8:*).
+  let udp_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+  let udp_peer_addr = udp_peer.local_addr().unwrap().to_string();
+  let udp_task = tokio::spawn(async move {
+    let mut buf = [0u8; 64];
+    let (n, from) = udp_peer.recv_from(&mut buf).await.unwrap();
+    let mut reply = b"wc:".to_vec();
+    reply.extend_from_slice(&buf[..n]);
+    udp_peer.send_to(&reply, from).await.unwrap();
+  });
+
+  let udp_policy = WasmWasiPolicy::new().with_udp(true).with_allow_loopback(true).with_allowed_socket_addr("127.0.0.0/8:*");
+  let udp_loader = permissive_loader(limits.clone()).with_allowed_provides(["sock_wc_udp"]).with_wasi_policy(udp_policy.clone());
+  let udp_manifest = WasmPluginManifest::new("sock-wc-udp").with_allowed_provides(["sock_wc_udp"]).with_wasi(udp_policy);
+  let udp_compiled = compile_bytes(&udp_loader, "sock-wc-udp", common::e2e_guest_wasm_bytes().to_vec(), CompileOptions::default()).await.unwrap();
+  let (uf, uh, _) = common::mount_compiled(&ctx, &udp_loader, udp_compiled, Inject::default(), Some(udp_manifest), e2e_cfg("sock_wc_udp"), None).await;
+  let udp_reply = uh.call_service("sock_wc_udp", "udp_roundtrip", encode_postcard(&(udp_peer_addr, b"ping".to_vec())).unwrap()).await.expect("CIDR wildcard-port UDP must succeed");
+  assert_eq!(udp_reply, b"wc:ping");
+  udp_task.await.unwrap();
+  uf.dispose().await.unwrap();
+
+  // 3. Wildcard DNS policy (*.example.test): subdomain passes policy check (returns Ok stream), while apex (example.test) and unrelated host return AccessDenied (=1).
+  let dns_wat = r#"
+    (component
+      (import "wasi:sockets/network@0.2.0" (instance $net
+        (export "network" (type (sub resource)))
+        (type $net_err_def (enum "unknown" "access-denied" "not-supported" "invalid-argument" "out-of-memory" "timeout" "concurrency-conflict" "not-in-progress" "would-block" "invalid-state" "new-socket-limit" "address-not-bindable" "address-in-use" "remote-unreachable" "connection-refused" "connection-reset" "connection-aborted" "datagram-too-large" "name-unresolvable" "temporary-resolver-failure" "permanent-resolver-failure"))
+        (export "error-code" (type (eq $net_err_def)))
+      ))
+      (alias export $net "network" (type $network))
+      (alias export $net "error-code" (type $net_err))
+      (import "wasi:sockets/instance-network@0.2.0" (instance $inet
+        (alias outer 1 $network (type $nw))
+        (export "instance-network" (func (result (own $nw))))
+      ))
+      (import "wasi:sockets/ip-name-lookup@0.2.0" (instance $dns
+        (alias outer 1 $network (type $dnw))
+        (alias outer 1 $net_err (type $derr))
+        (export "resolve-address-stream" (type $ras (sub resource)))
+        (export "resolve-addresses" (func (param "network" (borrow $dnw)) (param "name" string) (result (result (own $ras) (error $derr)))))
+      ))
+      (core module $mem_mod
+        (memory (export "memory") 2)
+        (global $bump (mut i32) (i32.const 65536))
+        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+          (local $p i32) (local.set $p (global.get $bump))
+          (global.set $bump (i32.add (local.get $p) (local.get 3)))
+          (local.get $p))
+        (data (i32.const 512) "api.example.test")
+        (data (i32.const 544) "a.b.example.test")
+        (data (i32.const 576) "example.test")
+        (data (i32.const 608) "evil.other.test")
+      )
+      (core instance $mem_inst (instantiate $mem_mod))
+      (alias core export $mem_inst "memory" (core memory $mem))
+      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      (alias export $inet "instance-network" (func $inet_fn))
+      (alias export $dns "resolve-addresses" (func $res_fn))
+      (core func $f_inet (canon lower (func $inet_fn)))
+      (core func $f_res (canon lower (func $res_fn) (memory $mem)))
+      (core module $m
+        (import "env" "memory" (memory 2))
+        (import "d" "inet" (func $inet (result i32)))
+        (import "d" "res" (func $res (param i32 i32 i32 i32)))
+        (func (export "apply") (param i32 i32) (result i32) (i32.const 0))
+        (func (export "dispose"))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+          (local $net i32)
+          (local.set $net (call $inet))
+          ;; api.example.test -> allowed (Ok tag = 0)
+          (call $res (local.get $net) (i32.const 512) (i32.const 16) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          ;; a.b.example.test -> allowed (Ok tag = 0)
+          (call $res (local.get $net) (i32.const 544) (i32.const 16) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          ;; example.test (apex) -> denied (Err tag = 1, code = 1 access-denied)
+          (call $res (local.get $net) (i32.const 576) (i32.const 12) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 1)) (then (unreachable)))
+          (if (i32.ne (i32.load8_u (i32.const 1028)) (i32.const 1)) (then (unreachable)))
+          ;; evil.other.test -> denied (Err tag = 1, code = 1 access-denied)
+          (call $res (local.get $net) (i32.const 608) (i32.const 15) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 1)) (then (unreachable)))
+          (if (i32.ne (i32.load8_u (i32.const 1028)) (i32.const 1)) (then (unreachable)))
+          (i32.const 0))
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
+      )
+      (core instance $i (instantiate $m
+        (with "env" (instance (export "memory" (memory $mem))))
+        (with "d" (instance (export "inet" (func $f_inet)) (export "res" (func $f_res))))
+      ))
+      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
+      (func $dispose (canon lift (core func $i "dispose")))
+      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
+      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
+      (instance $guest (export "apply" (func $apply)) (export "dispose" (func $dispose)) (export "on-event" (func $on_event)) (export "on-call" (func $on_call)))
+      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+    )
+  "#;
+  let dns_wasm = wat::parse_str(dns_wat).expect("parse wildcard dns WAT");
+  let dns_policy = WasmWasiPolicy::new().with_ip_name_lookup(true).with_allowed_dns_host("*.example.test");
+  let dns_loader = permissive_loader(limits).with_wasi_policy(dns_policy.clone());
+  let dns_manifest = WasmPluginManifest::new("dns-wildcard").with_wasi(dns_policy);
+  let dns_compiled = compile_bytes(&dns_loader, "dns-wildcard", dns_wasm, CompileOptions::default()).await.unwrap();
+  let (df, dh, _) = common::mount_compiled(&ctx, &dns_loader, dns_compiled, Inject::default(), Some(dns_manifest), WasmPluginConfig::default(), None).await;
+  dh.call_event("go", vec![]).await.expect("wildcard DNS policy must allow subdomains and deny apex/other");
+  df.dispose().await.unwrap();
+}

@@ -247,7 +247,8 @@ fn fail_write_stream<T>(
 ) -> Result<T, String> {
   drop(state.tx.take());
   drop(state);
-  match write(registry).streams.remove(id) {
+  let removed = write(registry).streams.remove(id);
+  match removed {
     Some(entry) => entry.into_value_and_detach().cancel(),
     None => handle.cancel(),
   }
@@ -257,6 +258,7 @@ fn fail_write_stream<T>(
 #[derive(Clone)]
 pub struct WasmFsScope {
   fs: Fs,
+  parent_fs: Option<Fs>,
   root_url: Url,
   canonical_root: Arc<OnceCell<Url>>,
   parent_boundary: Option<Arc<Url>>,
@@ -267,12 +269,13 @@ impl WasmFsScope {
   }
   fn new_confined(fs: Fs, root_url: Url, pre_canon: Option<Url>, parent_boundary: Option<Arc<Url>>) -> Result<Self, WasmHostError> {
     let root_url = ensure_dir_url(root_url)?;
-    let mut confined = fs;
+    let mut parent_confined = fs;
     if let Some(ref boundary) = parent_boundary {
-      confined = confined.with_intercept(FsIntercept::allow(boundary.as_str(), FsPermissionSet::ALL)).map_err(|e| WasmHostError::CapabilityDenied(e.to_string()))?;
+      parent_confined = parent_confined.with_intercept(FsIntercept::allow(boundary.as_str(), FsPermissionSet::ALL)).map_err(|e| WasmHostError::CapabilityDenied(e.to_string()))?;
     }
-    confined = confined.with_intercept(FsIntercept::allow(root_url.as_str(), FsPermissionSet::ALL)).map_err(|e| WasmHostError::CapabilityDenied(e.to_string()))?;
-    Ok(Self { fs: confined, root_url, canonical_root: Arc::new(OnceCell::new_with(pre_canon)), parent_boundary })
+    let parent_fs = parent_boundary.as_ref().map(|_| parent_confined.clone());
+    let confined = parent_confined.with_intercept(FsIntercept::allow(root_url.as_str(), FsPermissionSet::ALL)).map_err(|e| WasmHostError::CapabilityDenied(e.to_string()))?;
+    Ok(Self { fs: confined, parent_fs, root_url, canonical_root: Arc::new(OnceCell::new_with(pre_canon)), parent_boundary })
   }
   pub fn resolve_sandboxed(&self, vp: &str) -> Result<Url, String> {
     let resolved = resolve_path(vp.trim_start_matches('/'), Some(&self.root_url)).map_err(|e| format!("invalid virtual path {vp:?}: {e}"))?;
@@ -366,8 +369,11 @@ impl WasmFsScope {
     Ok(target)
   }
   async fn check_non_symlink(&self, url: Url, vp: &str, symlink_msg: &str) -> Result<(), String> {
+    self.check_non_symlink_with(&self.fs, url, vp, symlink_msg).await
+  }
+  async fn check_non_symlink_with(&self, fs: &Fs, url: Url, vp: &str, symlink_msg: &str) -> Result<(), String> {
     let inspect_url = if !self.is_root_url(&url) { strip_trailing_slash(&url) } else { url };
-    match self.fs.lstat(inspect_url).await {
+    match fs.lstat(inspect_url).await {
       Ok(st) if st.entry_type == EntryType::Symlink => Err(format!("access denied: {symlink_msg} for {vp:?} escapes sandbox root")),
       Ok(_) => Ok(()),
       Err(e) if e.code == FsErrorCode::NotFound => Ok(()),
@@ -401,9 +407,10 @@ impl WasmFsScope {
         }
         return Ok(target);
       }
-      match self.fs.realpath(cur.clone()).await {
+      let inspect_fs = if require_under_self_root && !url_within(&self.root_url, &cur) { self.parent_fs.as_ref().unwrap_or(&self.fs) } else { &self.fs };
+      match inspect_fs.realpath(cur.clone()).await {
         Ok(canon_ancestor) => {
-          self.check_non_symlink(cur.clone(), vp, "symlink in write path").await?;
+          self.check_non_symlink_with(inspect_fs, cur.clone(), vp, "symlink in write path").await?;
           if !self.is_within_bounds(&bound_root, &canon_ancestor) {
             return Err(escapes_err(vp));
           }
@@ -604,7 +611,8 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
             |g, id| g.streams.remove(id),
             |h| h.cancel(),
           ) {
-            if let Some(entry) = write(&write_streams).streams.remove(stream_id) {
+            let removed = write(&write_streams).streams.remove(stream_id);
+            if let Some(entry) = removed {
               entry.into_value_and_detach().cancel();
             } else {
               handle.cancel();
@@ -638,7 +646,8 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
             }
             SharedSendOutcome::Closed => {
               drop(state);
-              let removed = write(&write_streams).streams.remove(req.stream_id).map(|entry| entry.into_value_and_detach());
+              let removed_entry = write(&write_streams).streams.remove(req.stream_id);
+              let removed = removed_entry.map(|entry| entry.into_value_and_detach());
               let h = removed.as_ref().unwrap_or(&handle);
               match h.finish_task(false).await {
                 Some(Ok(Err(err))) => Err(err),

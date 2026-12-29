@@ -3397,3 +3397,143 @@ async fn ssr_template_helper_namespace_isolation_and_identifier_validation() {
   assert_eq!(bridge.template_helper_count(), 0);
   root_ctx.fiber().dispose().await.unwrap();
 }
+
+#[cfg(all(feature = "bridge-server", feature = "bridge-ssr", feature = "bridge-template"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasm_template_helper_executes_on_live_ntex_http_route_without_deadlock() {
+  use cordis_package_wasm::bridges::{SsrBridge, ssr_rpc_service};
+  use cordis_package_wasm::wire::services::SERVICE_SSR;
+  use cordis_package_wasm::wire::services::ssr::{RegisterTemplateHelperRequest, TemplateValue};
+  use cordis_package_wasm::{CompileOptions, ComponentOptions, WasmPluginConfig, WasmPluginLoader, WasmResourceLimits, WasmResourceProfile, WasmTrustPolicy};
+  use cordis_server::{Server, ServerConfig};
+  use cordis_template::{TemplateInterceptMeta, TemplateService, mount_template_route};
+  use std::collections::HashMap;
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+  let root_ctx = Context::new();
+  let tpl_svc = Arc::new(TemplateService::new());
+  let bridge = SsrBridge::new();
+  let rpc = ssr_rpc_service(bridge.clone());
+  let _tp = root_ctx.provide(Arc::clone(&tpl_svc)).unwrap();
+  let _sp = root_ctx.provide_named(SERVICE_SSR, Arc::new(rpc)).unwrap();
+
+  let server = Server::start(&root_ctx, ServerConfig { host: "127.0.0.1".into(), port: 0, max_port: None, ..Default::default() }).await.expect("start live ntex server");
+  let port = server.port();
+
+  let loader = WasmPluginLoader::new(WasmResourceLimits::from_profile(WasmResourceProfile::Standard))
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_allowed_inject([SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME]);
+
+  let ns_ctx = root_ctx.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some("live".into()) });
+  let reg = encode_postcard(&RegisterTemplateHelperRequest { helper_name: "wasm_banner".into(), event_name: "ev:banner".into() }).unwrap();
+  let reply = encode_postcard(&TemplateValue::String("LIVE_NTEX_WASM_OK".into())).unwrap();
+  let wasm = common::build_service_calling_plugin_wasm_with_payload(SERVICE_SSR, "register_template_helper", &reg, Some(&reply));
+  let compiled = loader.compile(cordis_package_wasm::WasmSource::Bytes { name: "ntex-helper.wasm".into(), bytes: wasm }, CompileOptions::default()).await.unwrap().unwrap();
+  let comp = loader.into_component(compiled, ComponentOptions { inject: Inject::from_names([SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME]), ..Default::default() }).unwrap();
+  let fiber = ns_ctx.use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+  tpl_svc.register_template("live/live_ntex.cordis", "<section>{wasm_banner()}</section>").unwrap();
+  let _route = mount_template_route(&ns_ctx, "/live-wasm-helper", "live_ntex.cordis", |_| HashMap::new()).expect("mount template route");
+
+  // Issue 4 concurrent live HTTP requests over TCP to exercise ntex current-thread workers without starving Tokio workers.
+  let mut req_tasks = Vec::new();
+  for _ in 0..4 {
+    req_tasks.push(tokio::spawn(async move {
+      let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.expect("connect live ntex server");
+      stream.write_all(b"GET /live-wasm-helper HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await.unwrap();
+      let mut resp = Vec::new();
+      stream.read_to_end(&mut resp).await.unwrap();
+      String::from_utf8(resp).unwrap()
+    }));
+  }
+  for task in req_tasks {
+    let raw_resp = tokio::time::timeout(Duration::from_secs(5), task).await.expect("live ntex HTTP route must not hang").unwrap();
+    assert!(raw_resp.starts_with("HTTP/1.1 200 OK"), "expected 200 OK from live ntex route, got: {raw_resp}");
+    assert!(raw_resp.contains("<section>LIVE_NTEX_WASM_OK</section>"), "expected WASM helper output in ntex HTTP body, got: {raw_resp}");
+  }
+
+  fiber.dispose().await.unwrap();
+  root_ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(all(feature = "bridge-ssr", feature = "bridge-template"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssr_bridge_template_helpers_do_not_collide_across_template_service_instances() {
+  use cordis_package_wasm::bridges::{SsrBridge, ssr_rpc_service};
+  use cordis_package_wasm::wire::services::SERVICE_SSR;
+  use cordis_package_wasm::wire::services::ssr::{RegisterTemplateHelperRequest, RenderTemplateRequest, RenderTemplateResponse, TemplateValue};
+  use cordis_package_wasm::{CompileOptions, ComponentOptions, WasmPluginConfig, WasmPluginLoader, WasmResourceLimits, WasmResourceProfile, WasmTrustPolicy};
+  use cordis_template::{TemplateInterceptMeta, TemplateService};
+
+  let bridge = SsrBridge::new();
+  let rpc = ssr_rpc_service(bridge.clone());
+  let loader = WasmPluginLoader::new(WasmResourceLimits::from_profile(WasmResourceProfile::Standard))
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_allowed_inject([SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME]);
+
+  // Two distinct TemplateService instances sharing a single SsrBridge.
+  let ctx_a = Context::new();
+  let tpl_a = Arc::new(TemplateService::new());
+  let _pa = ctx_a.provide(Arc::clone(&tpl_a)).unwrap();
+  let _sa = ctx_a.provide_named(SERVICE_SSR, Arc::new(rpc.clone())).unwrap();
+  tpl_a.register_template("shared_ns/view.cordis", "<p>{badge()}</p>").unwrap();
+
+  let ctx_b = Context::new();
+  let tpl_b = Arc::new(TemplateService::new());
+  let _pb = ctx_b.provide(Arc::clone(&tpl_b)).unwrap();
+  let _sb = ctx_b.provide_named(SERVICE_SSR, Arc::new(rpc.clone())).unwrap();
+  tpl_b.register_template("shared_ns/view.cordis", "<p>{badge()}</p>").unwrap();
+
+  let reg = encode_postcard(&RegisterTemplateHelperRequest { helper_name: "badge".into(), event_name: "ev:badge".into() }).unwrap();
+  let wasm_a = common::build_service_calling_plugin_wasm_with_payload(SERVICE_SSR, "register_template_helper", &reg, Some(&encode_postcard(&TemplateValue::String("FROM_A".into())).unwrap()));
+  let wasm_b = common::build_service_calling_plugin_wasm_with_payload(SERVICE_SSR, "register_template_helper", &reg, Some(&encode_postcard(&TemplateValue::String("FROM_B".into())).unwrap()));
+
+  let comp_a = loader
+    .into_component(
+      loader.compile(cordis_package_wasm::WasmSource::Bytes { name: "tpl-a.wasm".into(), bytes: wasm_a }, CompileOptions::default()).await.unwrap().unwrap(),
+      ComponentOptions { inject: Inject::from_names([SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME]), ..Default::default() },
+    )
+    .unwrap();
+  let comp_b = loader
+    .into_component(
+      loader.compile(cordis_package_wasm::WasmSource::Bytes { name: "tpl-b.wasm".into(), bytes: wasm_b }, CompileOptions::default()).await.unwrap().unwrap(),
+      ComponentOptions { inject: Inject::from_names([SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME]), ..Default::default() },
+    )
+    .unwrap();
+
+  let ns_a = ctx_a.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some("shared_ns".into()) });
+  let ns_b = ctx_b.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some("shared_ns".into()) });
+  let fiber_a = ns_a.use_component_with(comp_a, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  let fiber_b = ns_b.use_component_with(comp_b, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber_a.settle().await, FiberSnapshot::Active);
+  assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
+
+  assert!(tpl_a.has_scoped_host_fn("shared_ns", "badge"), "tpl_a must have scoped helper");
+  assert!(tpl_b.has_scoped_host_fn("shared_ns", "badge"), "tpl_b must have scoped helper without colliding with tpl_a");
+  assert_eq!(bridge.template_helper_count(), 2, "both TemplateService registrations must coexist in SsrBridge");
+
+  let resp_a: RenderTemplateResponse =
+    rpc_call(&rpc, &WasmRpcCallerContext::host().with_context(ns_a.clone()), "render_template", &RenderTemplateRequest { template_id: "view.cordis".into(), props: Vec::new() }).await.unwrap();
+  let resp_b: RenderTemplateResponse =
+    rpc_call(&rpc, &WasmRpcCallerContext::host().with_context(ns_b.clone()), "render_template", &RenderTemplateRequest { template_id: "view.cordis".into(), props: Vec::new() }).await.unwrap();
+  assert_eq!(resp_a.html, "<p>FROM_A</p>");
+  assert_eq!(resp_b.html, "<p>FROM_B</p>");
+
+  // Disposing fiber_a must remove only tpl_a's helper while leaving tpl_b's helper functional.
+  fiber_a.dispose().await.unwrap();
+  assert!(!tpl_a.has_scoped_host_fn("shared_ns", "badge"));
+  assert!(tpl_b.has_scoped_host_fn("shared_ns", "badge"));
+  assert_eq!(bridge.template_helper_count(), 1);
+
+  let resp_b_after: RenderTemplateResponse =
+    rpc_call(&rpc, &WasmRpcCallerContext::host().with_context(ns_b.clone()), "render_template", &RenderTemplateRequest { template_id: "view.cordis".into(), props: Vec::new() }).await.unwrap();
+  assert_eq!(resp_b_after.html, "<p>FROM_B</p>");
+
+  fiber_b.dispose().await.unwrap();
+  assert_eq!(bridge.template_helper_count(), 0);
+  ctx_a.fiber().dispose().await.unwrap();
+  ctx_b.fiber().dispose().await.unwrap();
+}

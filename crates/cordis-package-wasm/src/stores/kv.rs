@@ -1195,9 +1195,9 @@ impl KvStore {
     let backend = self.inner.backend_for(&store);
     let (mut now, zero_ttl) = (None, ttl_ms == Some(0));
     let expires_at = if zero_ttl { None } else { self.inner.resolve_expires_at_lazy(&mut now, ttl_ms)? };
-    let bucket = if expected_version.is_some() || zero_ttl {
+    let bucket = if expected_version.is_some() {
       let Some(existing) = self.inner.get_bucket(&store) else {
-        return Ok(if expected_version.is_none() { KvCasResult::Swapped { version: 1 } } else { KvCasResult::Conflict { current_version: None } });
+        return Ok(KvCasResult::Conflict { current_version: None });
       };
       existing
     } else {
