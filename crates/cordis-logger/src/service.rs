@@ -239,6 +239,7 @@ struct ServiceInner {
   empty_bindings: Arc<BTreeMap<String, LogValue>>,
   span_events: AtomicU8,
   span_event_level: AtomicU8,
+  clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
 }
 #[derive(Clone)]
 pub struct LoggerService {
@@ -254,6 +255,12 @@ impl LoggerService {
     Self::with_buffer_capacity(DEFAULT_BUFFER_CAPACITY)
   }
   pub fn with_buffer_capacity(capacity: usize) -> Self {
+    Self::with_buffer_capacity_inner(capacity, None)
+  }
+  pub fn with_clock(capacity: usize, clock: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
+    Self::with_buffer_capacity_inner(capacity, Some(Arc::new(clock)))
+  }
+  fn with_buffer_capacity_inner(capacity: usize, clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>) -> Self {
     #[cfg(not(target_arch = "wasm32"))]
     let (env_filter, service_id) = (env_filter(|k| std::env::var(k).ok()), {
       static NEXT_SERVICE_ID: AtomicU64 = AtomicU64::new(1);
@@ -278,7 +285,15 @@ impl LoggerService {
         empty_bindings: Arc::default(),
         span_events: AtomicU8::new(SpanEvents::NONE.bits()),
         span_event_level: AtomicU8::new(LoggerLevel::Debug.as_u8()),
+        clock,
       }),
+    }
+  }
+  #[inline(always)]
+  fn now_ms(&self) -> u64 {
+    match self.inner.clock {
+      Some(ref f) => f(),
+      None => cordis_core::now_epoch_ms(),
     }
   }
   fn acquire_local(&self, is_report: bool) -> (u64, Option<Arc<Message>>, usize) {
@@ -517,6 +532,20 @@ impl LoggerService {
   pub fn sampled_dropped_count(&self) -> u64 {
     self.inner.sampled_dropped.0.load(Ordering::Relaxed)
   }
+  /// Evaluates sampling at an explicit `now_ms` timestamp.
+  /// Non-production test hook; disabled by default and gated behind `test-hooks`.
+  #[cfg(feature = "test-hooks")]
+  #[doc(hidden)]
+  pub fn check_sampling_at(&self, level: u8, target: &str, first_arg: Option<&LogValue>, now_ms: u64) -> bool {
+    let snap = self.inner.snapshot.0.load();
+    if let Some(sampler) = snap.sampler.as_ref()
+      && !sampler.allow_at(level, target, first_arg, now_ms)
+    {
+      self.inner.sampled_dropped.0.fetch_add(1, Ordering::Relaxed);
+      return false;
+    }
+    true
+  }
   fn make_logger(&self, name: String, level: Option<u8>) -> Logger {
     let shared_name = Arc::from(name.as_str());
     Logger { name, level, bindings: Arc::clone(&self.inner.empty_bindings), flat_bindings: None, shared_name, service: self.clone() }
@@ -545,14 +574,14 @@ impl LoggerService {
       && let Some(sampler) = snap.sampler.as_ref()
       && level >= sampler.policy().min_level
     {
-      let now = cordis_core::now_epoch_ms();
+      let now = self.now_ms();
       if !sampler.allow_at(level, name, args.first(), now) {
         self.inner.sampled_dropped.0.fetch_add(1, Ordering::Relaxed);
         return;
       }
       now
     } else {
-      cordis_core::now_epoch_ms()
+      self.now_ms()
     };
     let (sn, pooled, shard_idx) = self.acquire_local(is_report);
     let make = |span: Option<(SpanContext, Option<&SpanMeta>)>| alloc_message((sn, ts, kind, level), name, shared_name, args, span, pooled, fill_bindings);

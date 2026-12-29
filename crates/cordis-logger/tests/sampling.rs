@@ -41,8 +41,10 @@ impl Exporter for CaptureExporter {
   }
 }
 
+const PINNED_EPOCH_MS: u64 = 1_700_000_000_000;
+
 fn new_test_service(buffer_capacity: usize, level: LoggerLevel) -> (LoggerService, Arc<CaptureExporter>) {
-  let svc = LoggerService::with_buffer_capacity(buffer_capacity);
+  let svc = LoggerService::with_clock(buffer_capacity, || PINNED_EPOCH_MS);
   if let Some(id) = svc.console_exporter_id() {
     svc.remove_exporter(id);
   }
@@ -245,7 +247,7 @@ fn noisy_target_does_not_cause_queue_drops_for_unrelated_targets() {
     }
   }
 
-  let svc = LoggerService::with_buffer_capacity(0);
+  let svc = LoggerService::with_clock(0, || PINNED_EPOCH_MS);
   if let Some(id) = svc.console_exporter_id() {
     svc.remove_exporter(id);
   }
@@ -345,6 +347,152 @@ fn sampling_policy_reset_and_clear_via_public_api() {
   }
   assert_eq!(cap.snapshot().len(), 3);
   assert_eq!(svc.sampled_dropped_count(), 5);
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn test_hooks_tick_ms_zero_and_extreme_timestamps() {
+  let (svc, _) = new_test_service(0, LoggerLevel::Info);
+  let msg = LogValue::from("edge");
+  let lvl = LoggerLevel::Info.as_u8();
+
+  svc.set_sampling_policy(Some(SamplingPolicy::new(0, 1, 0)));
+  for ts in [0, 1, u64::MAX / 2, u64::MAX] {
+    assert!(svc.check_sampling_at(lvl, "svc:edge", Some(&msg), ts));
+  }
+  assert_eq!(svc.sampled_dropped_count(), 0);
+
+  svc.set_sampling_policy(Some(SamplingPolicy::new(0, 0, 0)));
+  assert!(!svc.check_sampling_at(lvl, "svc:edge", Some(&msg), 0));
+  assert!(!svc.check_sampling_at(lvl, "svc:edge", Some(&msg), u64::MAX));
+  assert_eq!(svc.sampled_dropped_count(), 2);
+
+  svc.set_sampling_policy(Some(SamplingPolicy::new(1_000, 1, 0)));
+  assert!(svc.check_sampling_at(lvl, "svc:edge", Some(&msg), 0));
+  assert!(!svc.check_sampling_at(lvl, "svc:edge", Some(&msg), 0));
+  assert!(svc.check_sampling_at(lvl, "svc:edge", Some(&msg), u64::MAX));
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn test_hooks_tick_window_rollover_deterministic() {
+  let (svc, _) = new_test_service(0, LoggerLevel::Info);
+  svc.set_sampling_policy(Some(SamplingPolicy::new(1_000, 2, 3).with_min_level(LoggerLevel::Warn.as_u8())));
+  let arg = LogValue::from("retrying");
+  let lvl = LoggerLevel::Warn.as_u8();
+
+  let t0: Vec<bool> = (0..5).map(|_| svc.check_sampling_at(lvl, "net:pool", Some(&arg), 10_000)).collect();
+  assert_eq!(t0, vec![true, true, false, false, true]);
+  assert_eq!(svc.sampled_dropped_count(), 2);
+
+  assert!(!svc.check_sampling_at(lvl, "net:pool", Some(&arg), 10_999));
+  assert_eq!(svc.sampled_dropped_count(), 3);
+
+  let t1: Vec<bool> = (0..4).map(|_| svc.check_sampling_at(lvl, "net:pool", Some(&arg), 11_000)).collect();
+  assert_eq!(t1, vec![true, true, false, false]);
+  assert_eq!(svc.sampled_dropped_count(), 5);
+
+  let t2: Vec<bool> = (0..3).map(|_| svc.check_sampling_at(lvl, "net:pool", Some(&arg), 12_500)).collect();
+  assert_eq!(t2, vec![true, true, false]);
+  assert_eq!(svc.sampled_dropped_count(), 6);
+
+  svc.set_sampling_policy(None);
+  assert!(svc.check_sampling_at(lvl, "net:pool", Some(&arg), 12_500));
+  assert_eq!(svc.sampled_dropped_count(), 6);
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn test_hooks_backward_clock_skew_and_epoch_wraparound() {
+  let (svc, _) = new_test_service(0, LoggerLevel::Info);
+  svc.set_sampling_policy(Some(SamplingPolicy::new(1_000, 2, 0).with_min_level(LoggerLevel::Warn.as_u8())));
+  let arg = LogValue::from("skew");
+  let lvl = LoggerLevel::Warn.as_u8();
+
+  assert!(svc.check_sampling_at(lvl, "net:skew", Some(&arg), 11_000));
+  assert!(svc.check_sampling_at(lvl, "net:skew", Some(&arg), 11_000));
+  assert!(!svc.check_sampling_at(lvl, "net:skew", Some(&arg), 11_000));
+
+  // Backward skew must not rewind or re-trigger initial burst.
+  assert!(!svc.check_sampling_at(lvl, "net:skew", Some(&arg), 10_500));
+  assert!(!svc.check_sampling_at(lvl, "net:skew", Some(&arg), 11_000));
+
+  // 20-bit window wraparound (WINDOW_MASK = (1 << 20) - 1 -> 0) and 32-bit epoch wraparound.
+  let wrap_arg = LogValue::from("wrap");
+  let last_window_ms = ((1u64 << 20) - 1) * 1_000;
+  let wrapped_window_ms = (1u64 << 20) * 1_000;
+  assert!(svc.check_sampling_at(lvl, "net:wrap", Some(&wrap_arg), last_window_ms));
+  assert!(svc.check_sampling_at(lvl, "net:wrap", Some(&wrap_arg), last_window_ms));
+  assert!(!svc.check_sampling_at(lvl, "net:wrap", Some(&wrap_arg), last_window_ms));
+
+  assert!(svc.check_sampling_at(lvl, "net:wrap", Some(&wrap_arg), wrapped_window_ms));
+  assert!(svc.check_sampling_at(lvl, "net:wrap", Some(&wrap_arg), wrapped_window_ms));
+  assert!(!svc.check_sampling_at(lvl, "net:wrap", Some(&wrap_arg), wrapped_window_ms));
+  assert!(!svc.check_sampling_at(lvl, "net:wrap", Some(&wrap_arg), last_window_ms));
+
+  let u32_wrap_arg = LogValue::from("u32-wrap");
+  let last_u32_ms = u64::from(u32::MAX) * 1_000;
+  let wrapped_u32_ms = (u64::from(u32::MAX) + 1) * 1_000;
+  assert!(svc.check_sampling_at(lvl, "net:u32", Some(&u32_wrap_arg), last_u32_ms));
+  assert!(svc.check_sampling_at(lvl, "net:u32", Some(&u32_wrap_arg), last_u32_ms));
+  assert!(!svc.check_sampling_at(lvl, "net:u32", Some(&u32_wrap_arg), last_u32_ms));
+  assert!(svc.check_sampling_at(lvl, "net:u32", Some(&u32_wrap_arg), wrapped_u32_ms));
+  assert!(svc.check_sampling_at(lvl, "net:u32", Some(&u32_wrap_arg), wrapped_u32_ms));
+  assert!(!svc.check_sampling_at(lvl, "net:u32", Some(&u32_wrap_arg), wrapped_u32_ms));
+  assert!(!svc.check_sampling_at(lvl, "net:u32", Some(&u32_wrap_arg), last_u32_ms));
+}
+
+#[cfg(all(feature = "test-hooks", not(target_arch = "wasm32")))]
+#[test]
+fn test_hooks_concurrent_tick_rollover_exact_per_window_totals() {
+  use std::sync::Barrier;
+
+  let (svc, _) = new_test_service(0, LoggerLevel::Info);
+  let tick_ms = 1_000u64;
+  let initial = 3u32;
+  let thereafter = 5u32;
+  svc.set_sampling_policy(Some(SamplingPolicy::new(tick_ms, initial, thereafter).with_min_level(LoggerLevel::Error.as_u8())));
+
+  let threads = 8usize;
+  let windows = 64usize;
+  let per_thread_per_window = 20usize;
+  let total_per_window = threads * per_thread_per_window;
+  let expected_allowed_per_window = (initial as usize) + (total_per_window - initial as usize) / (thereafter as usize);
+
+  let barrier = Arc::new(Barrier::new(threads));
+  let per_window_allowed: Arc<Vec<AtomicUsize>> = Arc::new((0..windows).map(|_| AtomicUsize::new(0)).collect());
+  let lvl = LoggerLevel::Error.as_u8();
+
+  let handles: Vec<_> = (0..threads)
+    .map(|_| {
+      let (svc, barrier, allowed) = (svc.clone(), Arc::clone(&barrier), Arc::clone(&per_window_allowed));
+      std::thread::spawn(move || {
+        let arg = LogValue::from("rollover-storm");
+        for w in 0..windows {
+          let now_ms = ((w as u64) + 1) * tick_ms;
+          barrier.wait();
+          let mut local_allowed = 0usize;
+          for _ in 0..per_thread_per_window {
+            if svc.check_sampling_at(lvl, "concurrent:rollover", Some(&arg), now_ms) {
+              local_allowed += 1;
+            }
+          }
+          allowed[w].fetch_add(local_allowed, Ordering::Relaxed);
+          barrier.wait();
+        }
+      })
+    })
+    .collect();
+
+  for h in handles {
+    h.join().unwrap();
+  }
+
+  for (w, count) in per_window_allowed.iter().enumerate() {
+    assert_eq!(count.load(Ordering::Relaxed), expected_allowed_per_window, "window {w} had unexpected allowed count");
+  }
+  let expected_total_dropped = (windows * (total_per_window - expected_allowed_per_window)) as u64;
+  assert_eq!(svc.sampled_dropped_count(), expected_total_dropped);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

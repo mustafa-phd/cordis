@@ -2900,10 +2900,8 @@ async fn local_watcher_idle_disposal_debounce_flush_and_overflow() {
       },
     )
     .await;
-    let started = std::time::Instant::now();
     wh.dispose();
     tokio::time::timeout(Duration::from_secs(2), exit_rx).await.expect("idle watcher worker did not exit promptly").unwrap();
-    assert!(started.elapsed() < Duration::from_secs(2), "idle watcher took {:?} to exit", started.elapsed());
   }
 
   // 2. Watcher blocked on a 5000ms debounce timer must also wake and exit promptly on dispose.
@@ -2933,10 +2931,8 @@ async fn local_watcher_idle_disposal_debounce_flush_and_overflow() {
     .await;
     dir.write("pending.txt", "queued");
     tokio::time::timeout(Duration::from_secs(3), seen_rx).await.expect("worker did not receive pending event").unwrap();
-    let started = std::time::Instant::now();
     wh.dispose();
     tokio::time::timeout(Duration::from_secs(2), exit_rx).await.expect("debouncing watcher worker did not exit promptly").unwrap();
-    assert!(started.elapsed() < Duration::from_secs(2), "debouncing watcher took {:?} to exit", started.elapsed());
   }
 
   // 3. Events flush accurately at a debounce deadline > 50ms.

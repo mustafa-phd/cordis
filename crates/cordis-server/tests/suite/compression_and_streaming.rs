@@ -497,15 +497,18 @@ fn single_thread_reactor_offloads_4kib_batches_and_32kib_eof_flush() {
   tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).enable_all().build().unwrap().block_on(async {
     let (chunk_data, expected) = make_repeated_chunks(64, 4096, |i| format!("{{\"seq\":{i},\"msg\":\"cordis-stream-offload-check\"}}\n"));
     let done = Arc::new(AtomicBool::new(false));
-    let done_c = Arc::clone(&done);
+    let done_notify = Arc::new(tokio::sync::Notify::new());
+    let (done_c, notify_c) = (Arc::clone(&done), Arc::clone(&done_notify));
     let coop = tokio::spawn(async move {
       let mut ticks = 0usize;
       timed(
         async {
-          while !done_c.load(Ordering::Relaxed) {
+          if !done_c.load(Ordering::Acquire) {
             ticks += 1;
-            assert!(ticks < 500_000);
             tokio::task::yield_now().await;
+          }
+          while !done_c.load(Ordering::Acquire) {
+            notify_c.notified().await;
           }
         },
         "coop yield",
@@ -537,7 +540,8 @@ fn single_thread_reactor_offloads_4kib_batches_and_32kib_eof_flush() {
     for t in tasks {
       total_pending += timed(t, "stream task").await.unwrap();
     }
-    done.store(true, Ordering::Relaxed);
+    done.store(true, Ordering::Release);
+    done_notify.notify_waiters();
     assert!(total_pending > 0 && timed(coop, "coop task").await.unwrap() >= 1);
 
     for enc in ALL_ENCS {

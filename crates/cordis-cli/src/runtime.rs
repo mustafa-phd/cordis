@@ -601,6 +601,9 @@ impl NativeRuntime {
   pub fn env_watch_count(&self) -> usize {
     self.env_watches.0.len()
   }
+  pub fn env_watchers_are_non_recursive(&self) -> bool {
+    !self.env_watches.0.is_empty() && self.env_watches.0.iter().all(|w| !w.0.options().recursive)
+  }
   pub fn env_reload(&self) -> &EnvReloadRegistry {
     &self.env_reload
   }

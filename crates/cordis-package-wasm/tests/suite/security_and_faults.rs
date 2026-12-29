@@ -1828,14 +1828,16 @@ async fn local_fs_scope_concurrent_symlink_swap_never_escapes_confinement() {
   let swaps_bg = Arc::clone(&swaps);
   let sub_bg = sub.clone();
   let outside_bg = outside.clone();
+  let swap_ready = Arc::new(tokio::sync::Notify::new());
+  let swap_ready_bg = Arc::clone(&swap_ready);
   let swapper = std::thread::spawn(move || {
     let mut toggle = false;
     while !stop_bg.load(Ordering::Acquire) {
       let _ = std::fs::remove_dir_all(&sub_bg);
       let _ = std::fs::remove_file(&sub_bg);
       if toggle {
-        if std::os::unix::fs::symlink(&outside_bg, &sub_bg).is_ok() {
-          swaps_bg.fetch_add(1, Ordering::Release);
+        if std::os::unix::fs::symlink(&outside_bg, &sub_bg).is_ok() && swaps_bg.fetch_add(1, Ordering::Release) == 0 {
+          swap_ready_bg.notify_one();
         }
       } else {
         let _ = std::fs::create_dir(&sub_bg);
@@ -1844,8 +1846,8 @@ async fn local_fs_scope_concurrent_symlink_swap_never_escapes_confinement() {
     }
   });
 
-  while swaps.load(Ordering::Acquire) == 0 {
-    tokio::task::yield_now().await;
+  if swaps.load(Ordering::Acquire) == 0 {
+    tokio::time::timeout(Duration::from_secs(5), swap_ready.notified()).await.expect("swapper thread did not perform initial symlink swap");
   }
 
   let mut access_denied_count = 0u64;
@@ -1955,13 +1957,20 @@ async fn fs_write_stream_idle_timeout_reaper_evicts_and_releases_quota() {
 
     // Advance mock time past the 30s idle timeout without sending any guest RPCs.
     tokio::time::advance(Duration::from_secs(31)).await;
-    for _ in 0..32 {
-      tokio::task::yield_now().await;
-    }
 
     // All 16 idle streams have timed out; the first chunk surfaces the timeout error and removes the handle.
     for id in &ids {
-      let chunk_err = svc.call_with_context(&caller, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: *id, chunk: b"late".to_vec() }).unwrap()).await.unwrap_err();
+      let mut chunk_err = None;
+      for _ in 0..16 {
+        match svc.call_with_context(&caller, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: *id, chunk: b"late".to_vec() }).unwrap()).await {
+          Err(err) => {
+            chunk_err = Some(err);
+            break;
+          }
+          Ok(_) => tokio::time::advance(Duration::from_millis(1)).await,
+        }
+      }
+      let chunk_err = chunk_err.unwrap_or_else(|| panic!("{label}: stream {id} did not time out after advancing past idle deadline"));
       assert!(chunk_err.contains("timed out"), "{label}: stream {id} must surface timeout error on chunk, got: {chunk_err}");
       let fin_err = svc.call_with_context(&caller, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: *id }).unwrap()).await.unwrap_err();
       assert!(fin_err.contains("not found"), "{label}: stream {id} must be evicted on finish, got: {fin_err}");

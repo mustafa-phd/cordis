@@ -3017,6 +3017,14 @@ async fn ssr_template_helper_capability_scoping_async_handoff_reentrancy_and_slo
   let t0 = std::time::Instant::now();
   let reentrant_err = loop_handle.call_service_bytes("s", "trigger", &[]).await.expect_err("self-reentrant template helper call must fail");
   let elapsed = t0.elapsed();
+  let mut root_reentrant = &reentrant_err;
+  while let WasmHostError::Plugin { source, .. } = root_reentrant {
+    root_reentrant = source.as_ref();
+  }
+  assert!(
+    matches!(root_reentrant, WasmHostError::GuestError(msg) if msg.contains("template eval error") && msg.contains("host call failed")),
+    "expected GuestError from self-reentrant template helper, got: {reentrant_err:?}"
+  );
   assert!(elapsed < std::time::Duration::from_secs(2), "self-reentrant call must fail immediately, not deadlock for 5s timeout (took {elapsed:?}, err: {reentrant_err})");
   fiber_loop.dispose().await.unwrap();
 
@@ -3069,35 +3077,37 @@ async fn fs_write_stream_preserves_backend_io_error_and_releases_quota() {
   use cordis_package_wasm::wire::fs::{WriteStreamChunkRequest, WriteStreamChunkResponse, WriteStreamFinishRequest, WriteStreamOpenRequest, WriteStreamOpenResponse};
 
   let fs = cordis_fs::Fs::new();
-  let _m = fs.mount("mem:///", Arc::new(cordis_fs::MemoryFs::new())).unwrap();
+  let _m = fs.mount("mem:///", Arc::new(cordis_fs::MemoryFs::with_max_file_bytes(4))).unwrap();
   fs.mkdir_all(url::Url::parse("mem:///sandbox/sub/dir_target/").unwrap()).await.unwrap();
   let fs_svc = fs_rpc_service(WasmFsScope::new(fs, url::Url::parse("mem:///sandbox/").unwrap()).unwrap());
   let limits = WasmResourceLimits { max_open_http_streams: 1, ..Default::default() };
   let caller = WasmRpcCallerContext::for_plugin(201, Arc::new(HashSet::new()), &limits).with_fs_root(Some("sub".into()));
 
-  // Case A: writer exits with backend I/O error (IsADirectory) before write_stream_chunk.
-  let opened: WriteStreamOpenResponse = rpc_call(&fs_svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: "dir_target".into() }).await.unwrap();
+  // Case A: backend writer fails mid-stream (exceeding max_file_bytes=4) so write_stream_chunk itself
+  // hits SharedSendOutcome::Closed and surfaces the real backend error without falling back to write_stream_finish.
+  let opened: WriteStreamOpenResponse = rpc_call(&fs_svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: "too_big.txt".into() }).await.unwrap();
   let mut chunk_err = None;
   for _ in 0..8 {
-    tokio::task::yield_now().await;
     match rpc_call::<_, WriteStreamChunkResponse>(&fs_svc, &caller, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: opened.stream_id, chunk: b"hello".to_vec() }).await {
-      Ok(_) => continue,
+      Ok(_) => tokio::task::yield_now().await,
       Err(err) => {
         chunk_err = Some(err);
         break;
       }
     }
   }
-  let err = if let Some(err) = chunk_err { err } else { rpc_call::<_, ()>(&fs_svc, &caller, "write_stream_finish", &WriteStreamFinishRequest { stream_id: opened.stream_id }).await.unwrap_err() };
+  let err = chunk_err.expect("write_stream_chunk must propagate backend I/O error without falling back to write_stream_finish");
+  assert!(err.contains("exceeds") || err.to_ascii_lowercase().contains("limit") || err.contains("size"), "must surface backend size-limit error, got: {err}");
   assert!(!err.contains("not found"), "must surface real backend error, not 'not found': {err}");
   assert!(!err.contains("writer closed unexpectedly"), "must surface real backend error, not generic closed message: {err}");
 
-  // Quota slot (max 1) must be released after failure.
+  // Case B: quota slot (max 1) must be released after chunk failure; writing to a directory surfaces IsADirectory on finish.
   let opened2: WriteStreamOpenResponse = rpc_call(&fs_svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: "dir_target".into() }).await.expect("quota slot must be released");
   for _ in 0..8 {
     tokio::task::yield_now().await;
   }
   let finish_err = rpc_call::<_, ()>(&fs_svc, &caller, "write_stream_finish", &WriteStreamFinishRequest { stream_id: opened2.stream_id }).await.unwrap_err();
+  assert!(finish_err.contains("IsADirectory") || finish_err.to_ascii_lowercase().contains("is a directory"), "finish must surface IsADirectory backend error, got: {finish_err}");
   assert!(!finish_err.contains("not found"), "finish must surface real backend error, not 'not found': {finish_err}");
 
   // Verify a normal write stream succeeds immediately (quota slot released again).

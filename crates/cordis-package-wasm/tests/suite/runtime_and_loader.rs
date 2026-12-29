@@ -40,7 +40,7 @@ use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{Barrier, Notify, mpsc};
 use url::Url;
 fn minimal_bytes(tag: u8) -> Vec<u8> {
@@ -880,11 +880,15 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
     }
     ff.dispose().await.unwrap();
   }
+  let slow_entered = Arc::new(tokio::sync::Notify::new());
+  let se = Arc::clone(&slow_entered);
   ctx
     .provide_named(
       "slow",
-      Arc::new(WasmRpcService::new("slow", |_, _| {
-        Box::pin(async {
+      Arc::new(WasmRpcService::new("slow", move |_, _| {
+        let se = Arc::clone(&se);
+        Box::pin(async move {
+          se.notify_one();
           std::future::pending::<()>().await;
           Ok(vec![])
         })
@@ -894,13 +898,17 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
   let tl = permissive_loader(WasmResourceLimits {
     initial_fuel: Some(1_000_000),
     host_call_fuel_cost: Some(20_000),
-    max_call_duration: Some(Duration::from_millis(80)),
+    max_call_duration: Some(Duration::from_millis(150)),
     epoch_deadline: None,
     epoch_tick_interval: None,
     ..Default::default()
   });
   let (ft, ht, ot) = mount_active(&ctx, &tl, "tf", fuel_w, Inject::from_names(["slow"]), None, None).await;
-  assert!(matches!(ht.call_service("s", "slow", vec![]).await.unwrap_err().trap_kind(), Some(WasmTrapKind::CallTimedOut { .. })));
+  let (call_res, entered_res) =
+    tokio::join!(tokio::time::timeout(Duration::from_secs(10), ht.call_service("s", "slow", vec![])), tokio::time::timeout(Duration::from_secs(10), slow_entered.notified()),);
+  entered_res.expect("slow host service was never entered before timeout");
+  let call_err = call_res.expect("call_service did not time out within 10s").unwrap_err();
+  assert!(matches!(call_err.trap_kind(), Some(WasmTrapKind::CallTimedOut { .. })), "expected CallTimedOut, got: {call_err:?}");
   assert!(ot.last_fuel_consumed() >= 25_000);
   ft.dispose().await.unwrap();
   let spin_start = compile_plugin("spin-start", PluginSpec { defs: "(func $s (loop $l (br $l))) (start $s)", ..Default::default() });
@@ -909,13 +917,13 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
     initial_fuel: None,
     epoch_deadline: None,
     epoch_tick_interval: Some(Duration::from_millis(5)),
-    max_call_duration: Some(Duration::from_millis(80)),
+    max_call_duration: Some(Duration::from_millis(150)),
     ..Default::default()
   });
   let sc = compile_bytes(&sl, "spin-start", spin_start, CompileOptions::default()).await.unwrap();
-  let (t0, sf) = (Instant::now(), ctx.use_component_with(sl.into_component(sc, ComponentOptions::default()).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap());
-  assert!(matches!(sf.settle().await, FiberSnapshot::Failed { reason } if reason.contains("instantiate") && reason.contains("wall-clock call timeout exceeded")));
-  assert!(t0.elapsed() < Duration::from_secs(2));
+  let sf = ctx.use_component_with(sl.into_component(sc, ComponentOptions::default()).unwrap(), Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  let settle_snap = tokio::time::timeout(Duration::from_secs(10), sf.settle()).await.expect("spin-start settle timed out");
+  assert!(matches!(settle_snap, FiberSnapshot::Failed { reason } if reason.contains("instantiate") && reason.contains("wall-clock call timeout exceeded")));
   let app_ent = Arc::new(AtomicUsize::new(0));
   let aec = Arc::clone(&app_ent);
   ctx

@@ -342,6 +342,15 @@ impl TimerService {
   pub async fn drain(&self, timeout: Option<Duration>) -> DrainOutcome {
     if let Some(s) = current_scheduler() { s.drain_inner(timeout).await } else { DrainOutcome::Idle }
   }
+  /// Shifts the virtual wall-clock offset by `delta_ms` for deterministic NTP drift testing.
+  /// Non-production test hook; disabled by default and gated behind `test-hooks`.
+  #[cfg(feature = "test-hooks")]
+  #[doc(hidden)]
+  pub fn shift_wall_clock_ms(&self, delta_ms: i64) {
+    if let Some(s) = current_scheduler() {
+      s.2.5.fetch_add(delta_ms, Ordering::AcqRel);
+    }
+  }
 }
 impl Service for TimerService {
   const NAME: &'static str = "std:timer";

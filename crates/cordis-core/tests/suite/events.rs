@@ -8353,3 +8353,143 @@ fn single_topic_dirty_insert_promoted_to_map_flushes_both_listeners() {
   assert_eq!(hits.load(Ordering::SeqCst), 12);
   drop(others);
 }
+
+#[test]
+fn fast_single_transitions_flag_invalidation_and_concurrent_emit() {
+  use cordis_core::{EventListenerObserver, ListenerEvent};
+  use std::sync::Barrier;
+  use std::time::Duration;
+
+  const FAST_NAMES: [&str; 8] = ["fast-single/0", "fast-single/1", "fast-single/2", "fast-single/3", "fast-single/4", "fast-single/5", "fast-single/6", "fast-single/7"];
+
+  struct FastEv<const N: usize>;
+  impl<const N: usize> EventKey for FastEv<N> {
+    const NAME: &'static str = FAST_NAMES[N];
+    type Mode = SyncMode;
+    type Payload = usize;
+    type Output = ();
+  }
+
+  struct CountingObserver {
+    hits: Arc<AtomicUsize>,
+  }
+  impl EventListenerObserver for CountingObserver {
+    fn on_enter(&self, l: &ListenerEvent<'_>) {
+      if l.event == "fast-single/0" {
+        self.hits.fetch_add(1, Ordering::SeqCst);
+      }
+    }
+    fn on_exit(&self, _l: &ListenerEvent<'_>, _dur: Duration, _stopped: bool, _err: Option<&str>) {}
+  }
+
+  let root = RootHandle::new();
+  let hits = cnt_new();
+  let h0 = Arc::clone(&hits);
+  let d0 = root
+    .on_default::<FastEv<0>, _>(move |v| {
+      h0.fetch_add(*v, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+
+  // 1. Empty -> Single (populates fast_single on first emit).
+  root.emit::<FastEv<0>>(&1).unwrap();
+  root.emit::<FastEv<0>>(&2).unwrap();
+  assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+  // 2. Single -> Map (register sibling topics) -> Single (dispose siblings) -> Empty (dispose d0).
+  let mut siblings = Vec::new();
+  let sib_hits = cnt_new();
+  macro_rules! reg_sibs {
+    ($($n:literal),*) => {
+      $(
+        let sh = Arc::clone(&sib_hits);
+        siblings.push(root.on_default::<FastEv<$n>, _>(move |v| { sh.fetch_add(*v, Ordering::SeqCst); Ok(()) }).unwrap());
+      )*
+    };
+  }
+  reg_sibs!(1, 2, 3, 4, 5, 6, 7);
+  root.emit::<FastEv<0>>(&5).unwrap();
+  root.emit::<FastEv<1>>(&10).unwrap();
+  assert_eq!(hits.load(Ordering::SeqCst), 8);
+  assert_eq!(sib_hits.load(Ordering::SeqCst), 10);
+
+  // Demote Map -> Single by disposing all siblings, then re-emit to exercise repopulate_fast_single.
+  for s in siblings.drain(..) {
+    s.dispose_sync().unwrap();
+  }
+  root.emit::<FastEv<0>>(&4).unwrap();
+  root.emit::<FastEv<0>>(&4).unwrap();
+  assert_eq!(hits.load(Ordering::SeqCst), 16);
+
+  // 3. Flag-bit invalidation: wildcard, observer, and traced emit must bypass fast_single, then repopulate cleanly.
+  let wild_hits = cnt_new();
+  let wh = Arc::clone(&wild_hits);
+  let d_wild = root
+    .on_pattern_default("fast-single/*", move |_| {
+      wh.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  root.emit::<FastEv<0>>(&1).unwrap();
+  assert_eq!((hits.load(Ordering::SeqCst), wild_hits.load(Ordering::SeqCst)), (17, 1));
+  d_wild.dispose_sync().unwrap();
+  root.emit::<FastEv<0>>(&1).unwrap();
+  assert_eq!((hits.load(Ordering::SeqCst), wild_hits.load(Ordering::SeqCst)), (18, 1));
+
+  let obs_hits = cnt_new();
+  root.set_event_listener_observer(CountingObserver { hits: Arc::clone(&obs_hits) });
+  root.emit::<FastEv<0>>(&1).unwrap();
+  assert_eq!((hits.load(Ordering::SeqCst), obs_hits.load(Ordering::SeqCst)), (19, 1));
+  root.clear_event_listener_observer();
+  root.emit::<FastEv<0>>(&1).unwrap();
+  assert_eq!((hits.load(Ordering::SeqCst), obs_hits.load(Ordering::SeqCst)), (20, 1));
+
+  let session = root.trace_events();
+  root.emit::<FastEv<0>>(&1).unwrap();
+  let trace = session.finish();
+  assert_eq!(trace.called.len(), 1);
+  assert_eq!(hits.load(Ordering::SeqCst), 21);
+
+  // 4. Concurrent emitters racing with wildcard + observer + sibling add/remove.
+  let barrier = Arc::new(Barrier::new(5));
+  let mut threads = Vec::new();
+  for _ in 0..4 {
+    let (ctx, b) = (root.clone(), Arc::clone(&barrier));
+    threads.push(std::thread::spawn(move || {
+      b.wait();
+      for _ in 0..200 {
+        ctx.emit::<FastEv<0>>(&1).unwrap();
+      }
+    }));
+  }
+  {
+    let (ctx, b) = (root.clone(), Arc::clone(&barrier));
+    let race_obs = cnt_new();
+    threads.push(std::thread::spawn(move || {
+      b.wait();
+      for i in 0..60 {
+        let dw = ctx.on_pattern_default("fast-single/*", |_| Ok(())).unwrap();
+        ctx.set_event_listener_observer(CountingObserver { hits: Arc::clone(&race_obs) });
+        let ds = ctx.on_default::<FastEv<1>, _>(|_| Ok(())).unwrap();
+        if i % 3 == 0 {
+          let session = ctx.trace_events();
+          let _ = ctx.emit::<FastEv<0>>(&0);
+          let _ = session.finish();
+        }
+        dw.dispose_sync().unwrap();
+        ctx.clear_event_listener_observer();
+        ds.dispose_sync().unwrap();
+      }
+    }));
+  }
+  for t in threads {
+    t.join().unwrap();
+  }
+  assert_eq!(hits.load(Ordering::SeqCst), 21 + 4 * 200);
+
+  // 5. Single -> Empty transition: disposing d0 clears fast_single and delivers zero further events.
+  d0.dispose_sync().unwrap();
+  root.emit::<FastEv<0>>(&99).unwrap();
+  assert_eq!(hits.load(Ordering::SeqCst), 21 + 4 * 200);
+}

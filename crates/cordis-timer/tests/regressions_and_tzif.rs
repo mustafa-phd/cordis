@@ -150,9 +150,18 @@ mod tzif_tests {
     }
 
     // Exercise TZif validation end-to-end via TZDIR + CronTimeZone::parse in a child process (keeps #![forbid(unsafe_code)]).
-    let dir = std::env::temp_dir().join(format!("cordis-tzif-test-{}", std::process::id()));
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+      fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+      }
+    }
+    static TZIF_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TZIF_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir_guard = TempDirGuard(std::env::temp_dir().join(format!("cordis-tzif-test-{}-{seq}", std::process::id())));
+    let dir = &dir_guard.0;
     let zone_dir = dir.join("Test");
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(&zone_dir).unwrap();
     let valid = build_minimal_tzif(b'2', &[1_000, 2_000], &[0, 1], &[(0, 0, 0), (3600, 1, 0)], b"\nUTC0\n");
     let v1_only = build_minimal_tzif(0, &[], &[], &[(0, 0, 0)], b"\nUTC0\n");
@@ -180,11 +189,11 @@ mod tzif_tests {
     }
     let output = std::process::Command::new(std::env::current_exe().unwrap())
       .args(["--exact", "tzif_tests::tzif_disk_validation_child", "--nocapture"])
-      .env("TZDIR", &dir)
+      .env("TZDIR", dir)
       .env("CORDIS_TZIF_CHILD", "1")
       .output()
       .unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(dir_guard);
     assert!(output.status.success(), "TZif child validation failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
   }
 
