@@ -1,0 +1,71 @@
+{
+  "name": "@cordisjs/hmr",
+  "description": "Hot module replacement for Cordis",
+  "version": "2.0.0-rc.3",
+  "sideEffects": false,
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "files": [
+    "lib"
+  ],
+  "author": "Shigma <shigma10826@gmail.com>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cordiverse/cordis.git",
+    "directory": "packages/hmr"
+  },
+  "bugs": {
+    "url": "https://github.com/cordiverse/cordis/issues"
+  },
+  "homepage": "https://cordis.io/",
+  "keywords": [
+    "cordis",
+    "component",
+    "hmr",
+    "hot",
+    "module",
+    "replacement",
+    "reload"
+  ],
+  "yakumo": {
+    "tsc": {
+      "ignore": [
+        "@cordisjs/include"
+      ]
+    }
+  },
+  "cordis": {
+    "description": {
+      "en": "Hot Module Replacement",
+      "zh": "模块热替换"
+    }
+  },
+  "peerDependencies": {
+    "@cordisjs/fs": "^2.0.0-rc.3",
+    "cordis": "^4.0.0-rc.16",
+    "node-addon-require-builtin": "^0.1.0"
+  },
+  "peerDependenciesMeta": {
+    "node-addon-require-builtin": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@cordisjs/fs": "^2.0.0-rc.3",
+    "@cordisjs/fs-node": "^1.0.0-rc.1",
+    "@cordisjs/group": "^2.0.0-rc.1",
+    "@cordisjs/include": "^2.0.0-rc.3",
+    "@cordisjs/logger": "^1.0.0-rc.0",
+    "@cordisjs/logger-console": "^2.0.0-rc.1",
+    "@cordisjs/spec": "^1.0.0-rc.1",
+    "@types/babel__code-frame": "^7.27.0",
+    "cordis": "^4.0.0-rc.16",
+    "esbuild": "^0.27.3"
+  },
+  "dependencies": {
+    "@babel/code-frame": "^7.29.0",
+    "schemastery": "^3.18.1"
+  }
+}
