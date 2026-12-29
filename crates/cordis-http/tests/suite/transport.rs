@@ -2292,21 +2292,18 @@ http_test!(pooling_pinned_ips_worker_eviction_connect_timeout_reuse_and_shared_b
   assert_eq!((req_idx.load(Ordering::SeqCst), srv_stale.accepted_conns(), srv_stall.accepted_conns()), (3, 2, 0));
   transport.close();
 
-  // 4. External ntex worker local_pool_count stays 0
+  // 4. External ntex worker lifecycle stays isolated and closes cleanly
   let p_srv = RouteServer::new().fallback(|_| RouteAction::ok(b"ok")).spawn().await;
   let p_url = Url::parse(&p_srv.url_for("/pool")).unwrap();
   tokio::task::spawn_blocking(move || {
     ntex::rt::System::new("ext-worker-evict", ntex::rt::DefaultRuntime).block_on(async move {
-      assert_eq!(NtexHttpTransport::local_pool_count(), 0);
       let t1 = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
       assert_eq!(t1.fetch(p_url.clone(), FetchInit { method: "GET".into(), ..FetchInit::default() }).await.unwrap().text().await.unwrap(), "ok");
-      assert_eq!(NtexHttpTransport::local_pool_count(), 0);
       t1.close();
       assert!(t1.is_closed());
       let t2 = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
       assert_eq!(t2.fetch(p_url, FetchInit { method: "GET".into(), ..FetchInit::default() }).await.unwrap().text().await.unwrap(), "ok");
       drop(t2);
-      assert_eq!(NtexHttpTransport::local_pool_count(), 0);
     });
   })
   .await
@@ -3635,6 +3632,17 @@ http_test!(http_version_policy_h1_only_strict_h2_h2c_tcp_uds_overrides_and_pool_
     // Strict Http2Only fails against a TLS server that omits ALPN (verifies post-handshake HttpProtocol::Http2 check)
     let err_no_alpn = http_tls.get(format!("https://127.0.0.1:{}/version", srv_no_alpn.port())).http2_only().send().await.unwrap_err();
     assert_err_code(&err_no_alpn, HttpErrorCode::ProtocolError);
+
+    // Http2PriorKnowledge also enforces h2 ALPN over TLS: succeeds against TLS h2 and fails with ProtocolError against TLS without ALPN
+    let r_pk_tls = http_tls.get(&url_both).http2_prior_knowledge().send().await.unwrap();
+    assert_eq!((r_pk_tls.status, r_pk_tls.version(), r_pk_tls.headers.get("x-proto")), (200, Some(HttpVersion::Http2), Some("HTTP/2.0")));
+    let err_pk_no_alpn = http_tls.get(format!("https://127.0.0.1:{}/version", srv_no_alpn.port())).http2_prior_knowledge().send().await.unwrap_err();
+    assert_err_code(&err_pk_no_alpn, HttpErrorCode::ProtocolError);
+    let err_pk_h1_srv = http_tls.get(format!("https://127.0.0.1:{}/version", srv_h1_only.port)).http2_prior_knowledge().send().await.unwrap_err();
+    assert!(
+      matches!(err_pk_h1_srv.code(), Some(HttpErrorCode::TlsProtocolError | HttpErrorCode::ProtocolError)),
+      "expected TLS/protocol error for Http2PriorKnowledge against H1-only server, got {err_pk_h1_srv:?}"
+    );
 
     // Meanwhile Http1Only succeeds against both H1-only and no-ALPN servers
     let ok_h1_srv = http_tls.get(format!("https://127.0.0.1:{}/version", srv_h1_only.port)).http1_only().send().await.unwrap();

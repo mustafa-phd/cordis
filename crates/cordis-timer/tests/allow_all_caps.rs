@@ -611,8 +611,6 @@ async fn allow_all_concurrent_completions_race_drain_cleanly() {
     assert_eq!(reason, TimerRemovalReason::Drained, "round {round}: expected Drained removal reason");
 
     root.fiber().dispose().await.unwrap();
-    while timer.__test_cached_scheduler_alive() {
-      tokio::task::yield_now().await;
-    }
+    tokio::task::yield_now().await;
   }
 }

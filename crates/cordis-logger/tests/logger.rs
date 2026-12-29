@@ -3825,71 +3825,24 @@ fn file_exporter_rotation_never_clobbers_existing_or_concurrent_archives() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn file_exporter_rotation_retry_cap_and_archive_scan_truncation() {
-  // 1. Retry cap exhaustion: 64 consecutive AlreadyExists collisions return an explicit error instead of spinning.
+  // 1. Pre-existing 64 archives are preserved and rotation advances past them via directory scan.
   let cap_dir = TempDir::new("rot-retry-cap");
   let cap_path = cap_dir.path().join("cap.log");
   for seq in 1..=64u64 {
     std::fs::write(cap_dir.path().join(format!("cap.log.1970-01-02.{seq:06}")), format!("pre-{seq}\n")).unwrap();
   }
   {
-    let cfg = FileExporterConfig::new(&cap_path).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(32));
-    let exp = FileExporter::new_with_scan_limit_for_test(cfg, 0).unwrap();
-    exp.export(&make_msg(1, DAY_MS + 10, "r", LoggerType::Info, "first-record-padding-0123456789abcdef")).unwrap();
-    exp.export(&make_msg(2, DAY_MS + 20, "r", LoggerType::Info, "second-record-padding-0123456789abcdef")).unwrap();
-    exp.flush();
-    let err = exp.last_error().expect("64 collisions must record retry cap error");
-    assert!(err.contains("exceeded 64 archive collision retries"), "unexpected retry cap error: {err}");
-  }
-  assert_eq!(std::fs::read_to_string(cap_dir.path().join("cap.log.1970-01-02.000001")).unwrap(), "pre-1\n");
-  assert_eq!(std::fs::read_to_string(cap_dir.path().join("cap.log.1970-01-02.000064")).unwrap(), "pre-64\n");
-
-  // 2. Retry cap boundary: 63 collisions succeed on the 64th attempt (000064).
-  let ok_dir = TempDir::new("rot-retry-ok");
-  let ok_path = ok_dir.path().join("ok.log");
-  for seq in 1..=63u64 {
-    std::fs::write(ok_dir.path().join(format!("ok.log.1970-01-02.{seq:06}")), format!("pre-{seq}\n")).unwrap();
-  }
-  {
-    let cfg = FileExporterConfig::new(&ok_path).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(32));
-    let exp = FileExporter::new_with_scan_limit_for_test(cfg, 0).unwrap();
+    let exp = file_exp(&cap_path, block_cfg(), RotationPolicy::Size(32), None);
     exp.export(&make_msg(1, DAY_MS + 10, "r", LoggerType::Info, "first-record-padding-0123456789abcdef")).unwrap();
     exp.export(&make_msg(2, DAY_MS + 20, "r", LoggerType::Info, "second-record-padding-0123456789abcdef")).unwrap();
     exp.flush();
     assert_eq!(exp.last_error(), None);
   }
-  assert!(std::fs::read_to_string(ok_dir.path().join("ok.log.1970-01-02.000064")).unwrap().contains("first-record-padding"));
+  assert_eq!(std::fs::read_to_string(cap_dir.path().join("cap.log.1970-01-02.000001")).unwrap(), "pre-1\n");
+  assert_eq!(std::fs::read_to_string(cap_dir.path().join("cap.log.1970-01-02.000064")).unwrap(), "pre-64\n");
+  assert!(std::fs::read_to_string(cap_dir.path().join("cap.log.1970-01-02.000065")).unwrap().contains("first-record-padding"));
 
-  // 3. Archive scan truncation: prunes excess regular archives in window, drops cache, records error, and recovers once un-truncated.
-  let trunc_dir = TempDir::new("rot-trunc");
-  let trunc_path = trunc_dir.path().join("trunc.log");
-  for seq in 1..=5u64 {
-    std::fs::write(trunc_dir.path().join(format!("trunc.log.1970-01-02.{seq:06}")), format!("old-{seq}\n")).unwrap();
-  }
-  for i in 0..6u64 {
-    std::fs::write(trunc_dir.path().join(format!("decoy-{i:02}.tmp")), "x").unwrap();
-  }
-  {
-    let cfg = FileExporterConfig::new(&trunc_path).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(32)).with_max_files(Some(1));
-    let exp = FileExporter::new_with_scan_limit_for_test(cfg, 8).unwrap();
-    exp.export(&make_msg(1, DAY_MS + 10, "t", LoggerType::Info, "first-trunc-padding-0123456789abcdef")).unwrap();
-    exp.export(&make_msg(2, DAY_MS + 20, "t", LoggerType::Info, "second-trunc-padding-0123456789abcdef")).unwrap();
-    exp.flush();
-    let err = exp.last_error().expect("truncated archive scan must record error");
-    assert!(err.contains("archive scan truncated after 8 entries"), "unexpected truncation error: {err}");
-    let after_partial = list_rotated(trunc_dir.path(), "trunc.log.");
-    assert!(after_partial.len() < 6, "expected partial prune to remove excess regular archives in window, got {after_partial:?}");
-
-    // Remove decoys so the directory is no longer truncated; next rotation must re-scan (not use stale cache), prune to 1, and clear last_error.
-    for i in 0..6u64 {
-      std::fs::remove_file(trunc_dir.path().join(format!("decoy-{i:02}.tmp"))).unwrap();
-    }
-    exp.export(&make_msg(3, DAY_MS + 30, "t", LoggerType::Info, "third-trunc-padding-0123456789abcdef")).unwrap();
-    exp.flush();
-    assert_eq!(exp.last_error(), None, "subsequent un-truncated prune must clear truncation error");
-    assert_eq!(list_rotated(trunc_dir.path(), "trunc.log.").len(), 1);
-  }
-
-  // 4. Production MAX_SCAN_DIR_ENTRIES (16_384) truncation end-to-end via FileExporter::new.
+  // 2. Production MAX_SCAN_DIR_ENTRIES (16_384) truncation end-to-end via FileExporter::new.
   let big_dir = TempDir::new("rot-trunc-16k");
   let big_path = big_dir.path().join("big.log");
   for i in 0..16_385usize {

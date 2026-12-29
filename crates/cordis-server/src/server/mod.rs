@@ -472,13 +472,8 @@ impl Server {
     let _ = self.set_state(value);
     self
   }
-  pub fn derive_state<Outer, Inner>(&self) -> Res<&Self>
-  where
-    Outer: Send + Sync + 'static,
-    Inner: crate::extract::FromRef<Outer> + Send + Sync + 'static,
-  {
-    let outer = self.state::<Outer>().ok_or_else(|| ServerError::internal(format!("cannot derive state: missing outer state `{}`", std::any::type_name::<Outer>())))?;
-    let _ = self.set_state(Inner::from_ref(&outer));
+  pub fn derive_state<Outer: Send + Sync + 'static, Inner: crate::extract::FromRef<Outer> + Send + Sync + 'static>(&self) -> Res<&Self> {
+    let _ = self.set_state(derive_from_outer::<Outer, Inner>(self.state::<Outer>())?);
     Ok(self)
   }
   pub fn state<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
@@ -709,6 +704,9 @@ pub struct RouteGroup {
   hooks: RouteHooks,
   state: Option<Arc<AppStateMap>>,
 }
+fn derive_from_outer<Outer: Send + Sync + 'static, Inner: crate::extract::FromRef<Outer>>(outer: Option<Arc<Outer>>) -> Res<Inner> {
+  outer.map(|o| Inner::from_ref(&o)).ok_or_else(|| ServerError::internal(format!("cannot derive state: missing outer state `{}`", std::any::type_name::<Outer>())))
+}
 impl RouteGroup {
   pub fn prefix(&self) -> &str {
     &self.prefix
@@ -727,18 +725,9 @@ impl RouteGroup {
     self.state = Some(Arc::new(map));
     self
   }
-  pub fn derive_state<Outer, Inner>(self) -> Res<Self>
-  where
-    Outer: Send + Sync + 'static,
-    Inner: crate::extract::FromRef<Outer> + Send + Sync + 'static,
-  {
-    let outer = self
-      .state
-      .as_deref()
-      .and_then(super::downcast_arc::<Outer>)
-      .or_else(|| self.server.state::<Outer>())
-      .ok_or_else(|| ServerError::internal(format!("cannot derive state: missing outer state `{}`", std::any::type_name::<Outer>())))?;
-    Ok(self.with_state(Inner::from_ref(&outer)))
+  pub fn derive_state<Outer: Send + Sync + 'static, Inner: crate::extract::FromRef<Outer> + Send + Sync + 'static>(self) -> Res<Self> {
+    let outer = self.state.as_deref().and_then(super::downcast_arc::<Outer>).or_else(|| self.server.state::<Outer>());
+    Ok(self.with_state(derive_from_outer::<Outer, Inner>(outer)?))
   }
   pub fn fallback(&self, h: HttpMiddleware) -> Res<Arc<FallbackHandle>> {
     self.server.prefix_fallback_with_state(&self.ctx, self.prefix.as_str(), wrap_with_hooks(h, self.hooks.clone()), self.options.clone(), self.state.clone())

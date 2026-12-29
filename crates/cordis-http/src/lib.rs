@@ -153,9 +153,9 @@ pub use settings::{
   DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DECOMPRESSION_RATIO, DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, HttpConfig, HttpVersionPolicy, RedirectAction, RedirectHook, RedirectHop,
   RedirectMode, RequestConfig, validate_http_config,
 };
-#[cfg(not(target_arch = "wasm32"))]
-pub use transport::{AuthorityTargetCache, HAPPY_EYEBALLS_DELAY, NtexHttpTransport, NtexTransportConfig, happy_eyeballs_race, interleave_addrs};
 pub use transport::{FetchFuture, FetchInit, HttpTransport, WasmStubTransport, default_transport};
+#[cfg(not(target_arch = "wasm32"))]
+pub use transport::{HAPPY_EYEBALLS_DELAY, NtexHttpTransport, NtexTransportConfig, happy_eyeballs_race, interleave_addrs};
 pub use url::{decode_percent_lenient, decode_percent_strict, from_postcard_bytes, mime_type_for_path, resolve_url, sanitize_parsed_url, sanitize_url, to_postcard_bytes};
 pub fn config_schema() -> &'static cordis_spec::SchemaType {
   use cordis_spec::SchemaType;

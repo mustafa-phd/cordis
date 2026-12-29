@@ -149,38 +149,65 @@ mod tzif_tests {
       assert_eq!(CronTimeZone::parse(bad_name).unwrap_err().to_string(), expected_err, "unexpected rejection for {bad_name:?}");
     }
 
-    // Valid minimal v2 TZif succeeds.
+    // Exercise TZif validation end-to-end via TZDIR + CronTimeZone::parse in a child process (keeps #![forbid(unsafe_code)]).
+    let dir = std::env::temp_dir().join(format!("cordis-tzif-test-{}", std::process::id()));
+    let zone_dir = dir.join("Test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&zone_dir).unwrap();
     let valid = build_minimal_tzif(b'2', &[1_000, 2_000], &[0, 1], &[(0, 0, 0), (3600, 1, 0)], b"\nUTC0\n");
-    assert!(CronTimeZone::__validate_tzif_bytes(&valid).is_ok());
-
-    // Bad magic.
-    assert_eq!(CronTimeZone::__validate_tzif_bytes(b"NOPE2").unwrap_err().to_string(), "malformed TZif header");
-    // v1-only rejected.
     let v1_only = build_minimal_tzif(0, &[], &[], &[(0, 0, 0)], b"\nUTC0\n");
-    assert_eq!(CronTimeZone::__validate_tzif_bytes(&v1_only).unwrap_err().to_string(), "unsupported TZif version (expected v2 or v3)");
-    // Truncated.
-    assert_eq!(CronTimeZone::__validate_tzif_bytes(&valid[..valid.len() - 3]).unwrap_err().to_string(), "malformed TZif POSIX footer");
-    // Non-monotonic transitions.
     let non_mono = build_minimal_tzif(b'2', &[2_000, 1_000], &[0, 1], &[(0, 0, 0), (3600, 1, 0)], b"\nUTC0\n");
-    assert_eq!(CronTimeZone::__validate_tzif_bytes(&non_mono).unwrap_err().to_string(), "non-monotonic TZif transition timestamps");
-    // Type index out of bounds.
     let bad_idx = build_minimal_tzif(b'2', &[1_000], &[2], &[(0, 0, 0)], b"\nUTC0\n");
-    assert_eq!(CronTimeZone::__validate_tzif_bytes(&bad_idx).unwrap_err().to_string(), "TZif transition type index out of bounds");
-    // Invalid isdst flag.
     let bad_dst = build_minimal_tzif(b'2', &[1_000], &[0], &[(0, 2, 0)], b"\nUTC0\n");
-    assert_eq!(CronTimeZone::__validate_tzif_bytes(&bad_dst).unwrap_err().to_string(), "invalid TZif isdst flag");
-    // Out-of-range UTC offset (> 24h).
     let bad_off = build_minimal_tzif(b'2', &[1_000], &[0], &[(100_000, 0, 0)], b"\nUTC0\n");
-    assert_eq!(CronTimeZone::__validate_tzif_bytes(&bad_off).unwrap_err().to_string(), "TZif UTC offset 100000s out of range");
-    // Missing newline delimiters in footer.
     let bad_footer = build_minimal_tzif(b'2', &[], &[], &[(0, 0, 0)], b"UTC0");
-    assert_eq!(CronTimeZone::__validate_tzif_bytes(&bad_footer).unwrap_err().to_string(), "malformed TZif POSIX footer");
-    // Malformed POSIX footer.
     let bad_posix = build_minimal_tzif(b'2', &[], &[], &[(0, 0, 0)], b"\nNOT_A_POSIX_TZ\n");
-    assert_eq!(CronTimeZone::__validate_tzif_bytes(&bad_posix).unwrap_err().to_string(), "invalid numeric field in timezone 'NOT_A_POSIX_TZ'");
-    // Oversized (> 64 KiB).
     let oversized = vec![0u8; 65_537];
-    assert_eq!(CronTimeZone::__validate_tzif_bytes(&oversized).unwrap_err().to_string(), "TZif payload exceeds maximum of 65536 bytes");
+    for (file, data) in [
+      ("Valid", valid.as_slice()),
+      ("BadMagic", b"NOPE2".as_slice()),
+      ("V1Only", v1_only.as_slice()),
+      ("Truncated", &valid[..valid.len() - 3]),
+      ("NonMono", non_mono.as_slice()),
+      ("BadIdx", bad_idx.as_slice()),
+      ("BadDst", bad_dst.as_slice()),
+      ("BadOff", bad_off.as_slice()),
+      ("BadFooter", bad_footer.as_slice()),
+      ("BadPosix", bad_posix.as_slice()),
+      ("Oversized", oversized.as_slice()),
+    ] {
+      std::fs::write(zone_dir.join(file), data).unwrap();
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+      .args(["--exact", "tzif_tests::tzif_disk_validation_child", "--nocapture"])
+      .env("TZDIR", &dir)
+      .env("CORDIS_TZIF_CHILD", "1")
+      .output()
+      .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(output.status.success(), "TZif child validation failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+  }
+
+  #[test]
+  fn tzif_disk_validation_child() {
+    if std::env::var_os("CORDIS_TZIF_CHILD").is_none() {
+      return;
+    }
+    assert!(CronTimeZone::parse("Test/Valid").is_ok());
+    for (zone, expected) in [
+      ("Test/BadMagic", "malformed TZif header"),
+      ("Test/V1Only", "unsupported TZif version (expected v2 or v3)"),
+      ("Test/Truncated", "malformed TZif POSIX footer"),
+      ("Test/NonMono", "non-monotonic TZif transition timestamps"),
+      ("Test/BadIdx", "TZif transition type index out of bounds"),
+      ("Test/BadDst", "invalid TZif isdst flag"),
+      ("Test/BadOff", "TZif UTC offset 100000s out of range"),
+      ("Test/BadFooter", "malformed TZif POSIX footer"),
+      ("Test/BadPosix", "invalid numeric field in timezone 'NOT_A_POSIX_TZ'"),
+      ("Test/Oversized", "timezone file 'Test/Oversized' exceeds maximum of 65536 bytes"),
+    ] {
+      assert_eq!(CronTimeZone::parse(zone).unwrap_err().to_string(), expected, "unexpected error for {zone}");
+    }
   }
 
   #[test]

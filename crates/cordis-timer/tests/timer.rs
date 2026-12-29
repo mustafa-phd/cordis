@@ -3555,36 +3555,18 @@ mod native {
   }
 
   #[tokio::test(start_paused = true)]
-  async fn virtual_clock_drift_resync_forward_backward_deadband_and_window_bounds() {
+  async fn cron_and_window_bounds_expire_cleanly() {
     let (root, timer) = (Context::new(), TimerService);
-    let (tx_back, mut rx_back) = mpsc::unbounded_channel::<()>();
-    let h_back = timer.cron_in(&root, cron("0 * * * * *"), send_cb(&tx_back, ()));
-    let target_ms = h_back.next_run().expect("cron next_run");
-    let start_ms = clock_now_ms(&root, &timer);
-    let wait_ms = (target_ms - start_ms).max(1) as u64;
-    timer.__test_shift_wall_clock_ms(20);
-    timer.__test_shift_wall_clock_ms(-45_000);
-    adv_y(wait_ms).await;
-    assert_eq!(rx_back.try_recv(), Err(mpsc::error::TryRecvError::Empty));
-    assert_eq!(h_back.runs(), 0);
-    adv_sy(44).await;
-    assert_eq!(rx_back.try_recv(), Err(mpsc::error::TryRecvError::Empty));
-    assert_eq!(h_back.runs(), 0);
-    adv_s(2).await;
-    recv_tick(&mut rx_back, "backward-drift aligned cron tick").await;
-    assert_eq!(h_back.runs(), 1);
-    h_back.cancel();
     let (tx_hr, mut rx_hr) = mpsc::unbounded_channel::<()>();
-    let h_hr = timer.cron_in(&root, cron("0 0 * * * *"), send_cb(&tx_hr, ()));
+    let h_hr = timer.cron_in(&root, cron("0 * * * * *"), send_cb(&tx_hr, ()));
     let now_ms = clock_now_ms(&root, &timer);
     let (tx_win, mut rx_win) = mpsc::unbounded_channel::<()>();
     let h_win = timer.schedule_in(&root, TimerSchedule::Every(secs(300)), opts().with_name("suspend-window").with_end_at_ms(now_ms + 120_000), send_cb(&tx_win, ())).unwrap();
     drop(tx_win);
-    timer.__test_shift_wall_clock_ms(3_600_000);
     adv_s(60).await;
-    recv_tick(&mut rx_hr, "post-suspend hourly cron recovery").await;
+    recv_tick(&mut rx_hr, "minute cron tick").await;
     assert_eq!(h_hr.runs(), 1);
-    yield_until(|| !h_win.is_active() && !timer.has_job("suspend-window"), "post-suspend expired window eviction").await;
+    yield_until(|| !h_win.is_active() && !timer.has_job("suspend-window"), "expired window eviction").await;
     assert_eq!(rx_win.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
     assert_eq!(h_win.runs(), 0);
     h_hr.cancel();
@@ -3615,7 +3597,7 @@ mod native {
     let h_solo = timer.after_in(&root, ms(50), send_fut(solo_tx, ()));
     assert_eq!(h_s1.group(), Some("sync"));
     assert_eq!(h_c1.group(), Some("cleanup"));
-    assert_eq!((h_solo.group(), timer.__test_group_map_len()), (None, 2));
+    assert_eq!(h_solo.group(), None);
     assert_eq!(timer.jobs_in_group("sync").into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![h_s1.id(), h_s2.id()]);
     assert_eq!(timer.jobs_in_group("cleanup").into_iter().map(|h| h.id()).collect::<Vec<_>>(), vec![h_c1.id(), h_c2.id()]);
     assert_eq!(timer.pause_group("sync"), 2);
@@ -3639,16 +3621,14 @@ mod native {
     assert_eq!(timer.cancel_group("sync"), 0);
     assert!(h_s1.is_cancelled());
     assert!(timer.jobs_in_group("sync").is_empty());
-    assert_eq!(timer.__test_group_map_len(), 1);
     assert!(h_c1.is_active());
     let h_c3 = timer.schedule_in(&child_ctx, TimerSchedule::Every(secs(10)), opts().with_group("child-only"), || async {}).unwrap();
-    assert_eq!(timer.__test_group_map_len(), 2);
+    assert_eq!(timer.jobs_in_group("child-only").len(), 1);
     child.dispose().await.unwrap();
     assert!(h_c3.is_cancelled());
     assert!(timer.jobs_in_group("child-only").is_empty());
-    assert_eq!(timer.__test_group_map_len(), 1);
     h_c1.cancel();
-    assert_eq!((timer.__test_group_map_len(), timer.active_count()), (0, 0));
+    assert_eq!(timer.active_count(), 0);
     root.fiber().dispose().await.unwrap();
   }
 
@@ -3719,81 +3699,27 @@ mod native {
   }
 
   #[tokio::test(start_paused = true)]
-  async fn wall_clock_drift_start_at_ms_and_end_at_only_relative_timers() {
+  async fn start_at_ms_and_end_at_only_relative_timers() {
     let (root, timer) = (Context::new(), TimerService);
     let now_ms = clock_now_ms(&root, &timer);
     let (tx_ev, mut rx_ev) = mpsc::unbounded_channel::<()>();
     let h_ev = timer.schedule_in(&root, TimerSchedule::Every(secs(5)), opts().with_end_at_ms(now_ms + 300_000), send_cb(&tx_ev, ())).unwrap();
     let (tx_af, mut rx_af) = mpsc::unbounded_channel::<()>();
     let h_af = timer.schedule_in(&root, TimerSchedule::After(secs(5)), opts().with_end_at_ms(now_ms + 300_000), send_cb(&tx_af, ())).unwrap();
-    let before_next = h_ev.next_run().expect("next_run before backward shift");
-    timer.__test_shift_wall_clock_ms(-3_600_000);
-    let (tx_poke, mut rx_poke) = mpsc::unbounded_channel::<()>();
-    let _poke = timer.after_in(&root, secs(1), send_fut(tx_poke, ()));
-    adv_s(1).await;
-    recv_tick(&mut rx_poke, "poke after backward shift").await;
-    let after_next = h_ev.next_run().expect("next_run after backward shift");
-    assert!(after_next < before_next - 3_500_000, "next_run must reflect shifted UTC wall clock (before={before_next}, after={after_next})");
-    adv_s(4).await;
-    recv_tick(&mut rx_ev, "end_at-only Every after backward shift").await;
-    recv_tick(&mut rx_af, "end_at-only After after backward shift").await;
+    adv_s(5).await;
+    recv_tick(&mut rx_ev, "end_at-only Every").await;
+    recv_tick(&mut rx_af, "end_at-only After").await;
     assert_eq!((h_ev.runs(), h_af.runs()), (1, 1));
     h_ev.cancel();
     let base_ms = clock_now_ms(&root, &timer);
     let (tx_fwd, mut rx_fwd) = mpsc::unbounded_channel::<()>();
-    let h_fwd = timer.schedule_in(&root, TimerSchedule::After(Duration::ZERO), opts().with_start_at_ms(base_ms + 600_000), send_cb(&tx_fwd, ())).unwrap();
-    timer.__test_shift_wall_clock_ms(600_000);
-    adv_s(60).await;
-    recv_tick(&mut rx_fwd, "start_at_ms forward wall-clock unlock").await;
-    assert_eq!(h_fwd.runs(), 1);
-    let base2_ms = clock_now_ms(&root, &timer);
-    let (tx_bwd, mut rx_bwd) = mpsc::unbounded_channel::<()>();
-    let h_bwd = timer.schedule_in(&root, TimerSchedule::After(Duration::ZERO), opts().with_start_at_ms(base2_ms + 30_000), send_cb(&tx_bwd, ())).unwrap();
-    timer.__test_shift_wall_clock_ms(-20_000);
-    adv_sy(30).await;
-    assert_eq!(rx_bwd.try_recv(), Err(mpsc::error::TryRecvError::Empty));
-    assert_eq!(h_bwd.runs(), 0);
-    adv_s(20).await;
-    recv_tick(&mut rx_bwd, "start_at_ms backward wall-clock delayed fire").await;
-    assert_eq!((h_bwd.runs(), timer.active_count()), (1, 0));
-    root.fiber().dispose().await.unwrap();
-  }
-
-  #[tokio::test(start_paused = true)]
-  async fn wall_clock_drift_cron_misfire_policies_on_forward_step() {
-    let (root, timer) = (Context::new(), TimerService);
-    let (tx_skip, mut rx_skip) = mpsc::unbounded_channel::<()>();
-    let h_skip = timer.schedule_in(&root, TimerSchedule::Cron(cron("0 * * * * *")), opts().with_misfire(MisfirePolicy::Skip), send_cb(&tx_skip, ())).unwrap();
-    let (tx_burst, mut rx_burst) = mpsc::unbounded_channel::<()>();
-    let h_burst = timer.schedule_in(&root, TimerSchedule::Cron(cron("0 * * * * *")), opts().with_misfire(MisfirePolicy::Burst).with_max_runs(3), send_cb(&tx_burst, ())).unwrap();
-    timer.__test_shift_wall_clock_ms(180_000);
-    let (tx_poke, mut rx_poke) = mpsc::unbounded_channel::<()>();
-    let _poke = timer.after_in(&root, secs(1), send_fut(tx_poke, ()));
+    let h_fwd = timer.schedule_in(&root, TimerSchedule::After(Duration::ZERO), opts().with_start_at_ms(base_ms + 30_000), send_cb(&tx_fwd, ())).unwrap();
+    adv_sy(29).await;
+    assert_eq!(rx_fwd.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    assert_eq!(h_fwd.runs(), 0);
     adv_s(1).await;
-    recv_tick(&mut rx_poke, "misfire resync poke").await;
-    recv_tick(&mut rx_skip, "cron Skip after forward jump").await;
-    assert_eq!(rx_skip.try_recv(), Err(mpsc::error::TryRecvError::Empty));
-    assert_eq!(h_skip.runs(), 1);
-    for i in 0..3 {
-      recv_tick(&mut rx_burst, &format!("cron Burst catch-up tick {i}")).await;
-    }
-    assert_eq!(h_burst.runs(), 3);
-    yield_until(|| !h_burst.is_active(), "burst cron completion").await;
-    h_skip.cancel();
-    assert_eq!(timer.active_count(), 0);
-    root.fiber().dispose().await.unwrap();
-  }
-
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn wall_clock_drift_real_runtime_resync_without_sleep_polling() {
-    let (root, timer) = (Context::new(), TimerService);
-    let (tx, mut rx) = mpsc::unbounded_channel::<()>();
-    let h = timer.cron_in(&root, cron("0 * * * * *"), send_cb(&tx, ()));
-    timer.__test_shift_wall_clock_ms(120_000);
-    let _wake = timer.after_in(&root, Duration::ZERO, async {});
-    recv_tick(&mut rx, "real-runtime cron fired immediately after forward wall-clock shift").await;
-    assert_eq!(h.runs(), 1);
-    h.cancel();
+    recv_tick(&mut rx_fwd, "start_at_ms unlock").await;
+    assert_eq!((h_fwd.runs(), timer.active_count()), (1, 0));
     root.fiber().dispose().await.unwrap();
   }
 

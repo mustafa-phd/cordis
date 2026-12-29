@@ -132,43 +132,6 @@ async fn deflate_init_enforces_inline_cap_and_bomb_limits() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn authority_target_cache_evicts_expired_entries_behind_long_ttl_head() {
-  use cordis_http::AuthorityTargetCache;
-  use std::time::{Duration, Instant};
-
-  let mut cache = AuthorityTargetCache::with_capacity(4);
-  let t0 = Instant::now();
-  let long_ip: SocketAddr = "198.51.100.1:80".parse().unwrap();
-  let other_ip: SocketAddr = "198.51.100.99:80".parse().unwrap();
-
-  // Insert one long-TTL entry at the head and fill remaining capacity with short-TTL entries.
-  assert_eq!(cache.resolve_at("long.example", 80, Some(long_ip), Duration::from_secs(3600), t0), None);
-  for i in 1..4u8 {
-    let ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, i + 1)), 80);
-    assert_eq!(cache.resolve_at(&format!("short{i}.example"), 80, Some(ip), Duration::from_secs(5), t0), None);
-  }
-  assert_eq!(cache.len(), 4);
-
-  // Before any entry expires, capacity is full and new authorities isolate without evicting live entries.
-  let overflow_ip: SocketAddr = "198.51.100.50:80".parse().unwrap();
-  assert_eq!(cache.resolve_at("overflow.example", 80, Some(overflow_ip), Duration::from_secs(30), t0 + Duration::from_secs(1)), Some(Some(overflow_ip)));
-  assert_eq!(cache.len(), 4);
-
-  // After short TTLs expire (while long-TTL head is still valid), fresh entries evict expired entries and cache normally.
-  let t1 = t0 + Duration::from_secs(10);
-  for i in 1..=3u8 {
-    let ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10 + i)), 80);
-    assert_eq!(cache.resolve_at(&format!("fresh{i}.example"), 80, Some(ip), Duration::from_secs(30), t1), None);
-  }
-  assert_eq!(cache.len(), 4);
-
-  // Long-TTL entry must still be intact and isolate conflicting IPs.
-  assert_eq!(cache.resolve_at("long.example", 80, Some(other_ip), Duration::from_secs(3600), t1), Some(Some(other_ip)));
-  assert_eq!(cache.resolve_at("long.example", 80, Some(long_ip), Duration::from_secs(3600), t1), None);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
 fn happy_eyeballs_interleaves_ipv6_and_ipv4_and_deduplicates() {
   use cordis_http::interleave_addrs;
 

@@ -26,7 +26,8 @@ pub fn sanitize_header_value(v: &str) -> Cow<'_, str> {
   (out.push_str(&v[seg..]), Cow::Owned(out)).1
 }
 fn into_lower(mut s: String) -> String {
-  (s.bytes().any(|b| b.is_ascii_uppercase()).then(|| s.make_ascii_lowercase()), s).1
+  s.make_ascii_lowercase();
+  s
 }
 fn join_header_vals<'a>(mut it: impl Iterator<Item = &'a str>) -> Option<Cow<'a, str>> {
   let first = it.next()?;
@@ -52,24 +53,22 @@ impl Default for HttpHeaders {
     Self { map: Arc::clone(&EMPTY_HEADERS) }
   }
 }
+#[derive(Serialize, Deserialize)]
+struct HeadersWire<T> {
+  #[serde(default)]
+  entries: T,
+}
 impl Serialize for HttpHeaders {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    use serde::ser::SerializeStruct;
     let mut entries: HashMap<&str, Vec<&str>> = HashMap::with_capacity(self.map.len());
     self.iter().for_each(|(k, v)| entries.entry(k).or_default().push(v));
-    let mut st = s.serialize_struct("W", 1)?;
-    (st.serialize_field("entries", &entries)?, st.end()).1
+    HeadersWire { entries }.serialize(s)
   }
 }
 impl<'de> Deserialize<'de> for HttpHeaders {
   fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    #[derive(Deserialize)]
-    struct W {
-      #[serde(default)]
-      entries: HashMap<String, Vec<String>>,
-    }
     let mut out = Self::new();
-    W::deserialize(d)?.entries.into_iter().for_each(|(k, vs)| vs.into_iter().for_each(|v| out.append(&k, v)));
+    HeadersWire::<HashMap<String, Vec<String>>>::deserialize(d)?.entries.into_iter().for_each(|(k, vs)| vs.into_iter().for_each(|v| out.append(&k, v)));
     Ok(out)
   }
 }
@@ -268,10 +267,12 @@ pub enum HeaderPatchOp {
   Append(String),
   Omit,
 }
+pub(crate) const INVALID_BASIC_AUTH_SENTINEL: &str = "\0basic-auth-username-colon";
 #[inline]
 fn check_patch_op(k: &str, op: &HeaderPatchOp) -> (Option<&'static str>, bool) {
   let touches = k.eq_ignore_ascii_case("accept-encoding") || k.eq_ignore_ascii_case("range");
   bail_if!(!is_valid_http_token(k), (Some("invalid HTTP header name"), touches));
+  bail_if!(matches!(op, HeaderPatchOp::Set(v) if v == INVALID_BASIC_AUTH_SENTINEL), (Some("basic auth username must not contain ':'"), touches));
   bail_if!(matches!(op, HeaderPatchOp::Set(v) | HeaderPatchOp::Append(v) if !is_valid_http_field_value(v)), (Some("invalid HTTP header value"), touches));
   (None, touches)
 }
@@ -321,20 +322,18 @@ impl PartialEq for HeaderPatch {
   }
 }
 impl Eq for HeaderPatch {}
+#[derive(Serialize, Deserialize)]
+struct PatchWire<T> {
+  ops: T,
+}
 impl Serialize for HeaderPatch {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    use serde::ser::SerializeStruct;
-    let mut st = s.serialize_struct("Wire", 1)?;
-    (st.serialize_field("ops", self.entries())?, st.end()).1
+    PatchWire { ops: self.entries() }.serialize(s)
   }
 }
 impl<'de> Deserialize<'de> for HeaderPatch {
   fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    #[derive(Deserialize)]
-    struct Wire {
-      ops: Vec<(String, HeaderPatchOp)>,
-    }
-    Ok(Self::from_ops(Wire::deserialize(d)?.ops.into_iter().map(|(k, op)| (into_lower(k), op)).collect()))
+    Ok(Self::from_ops(PatchWire::<Vec<(String, HeaderPatchOp)>>::deserialize(d)?.ops.into_iter().map(|(k, op)| (into_lower(k), op)).collect()))
   }
 }
 macro_rules! patch_builders {

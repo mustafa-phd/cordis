@@ -15,7 +15,7 @@ mod native;
 #[cfg(not(target_arch = "wasm32"))]
 mod proxy_wire;
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{AuthorityTargetCache, HAPPY_EYEBALLS_DELAY, NtexHttpTransport, NtexTransportConfig, happy_eyeballs_race, interleave_addrs};
+pub use native::{HAPPY_EYEBALLS_DELAY, NtexHttpTransport, NtexTransportConfig, happy_eyeballs_race, interleave_addrs};
 #[derive(Clone, Default)]
 pub struct FetchInit {
   pub method: Cow<'static, str>,

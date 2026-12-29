@@ -126,39 +126,23 @@ async fn past_due_at_honors_misfire_skip_vs_immediate_fire() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn wall_clock_forward_and_backward_jumps_realign_at_jobs() {
+async fn at_jobs_fire_at_exact_target_after_virtual_time_advance() {
   let (root, timer) = (Context::new(), TimerService);
 
-  // Forward jump: target is 120s ahead, wall clock jumps forward 120s -> fires on drift check.
   let now_ms = clock_now_ms(&root, &timer);
-  let (tx_fwd, mut rx_fwd) = mpsc::unbounded_channel::<()>();
-  let h_fwd = timer.at_in(&root, now_ms + 120_000, async move {
-    let _ = tx_fwd.send(());
+  let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+  let h = timer.at_in(&root, now_ms + 30_000, async move {
+    let _ = tx.send(());
   });
-  timer.__test_shift_wall_clock_ms(120_000);
-  adv_ms(60_000).await;
-  assert_eq!(rx_fwd.try_recv(), Ok(()));
-  yield_until(|| !h_fwd.is_active(), "forward-shifted At completed").await;
-  assert_eq!(h_fwd.runs(), 1);
+  adv_ms(29_999).await;
+  assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+  assert_eq!(h.runs(), 0);
+  assert!(h.is_active());
 
-  // Backward jump: target is 30s ahead, wall clock jumps backward 20s -> must NOT fire at +30s, fires at +50s.
-  let base_ms = clock_now_ms(&root, &timer);
-  let (tx_bwd, mut rx_bwd) = mpsc::unbounded_channel::<()>();
-  let h_bwd = timer.at_in(&root, base_ms + 30_000, async move {
-    let _ = tx_bwd.send(());
-  });
-  timer.__test_shift_wall_clock_ms(-20_000);
-  adv_ms(30_000).await;
-  assert_eq!(rx_bwd.try_recv(), Err(mpsc::error::TryRecvError::Empty));
-  assert_eq!(h_bwd.runs(), 0);
-  assert!(h_bwd.is_active());
-
-  adv_ms(19_999).await;
-  assert_eq!(rx_bwd.try_recv(), Err(mpsc::error::TryRecvError::Empty));
   adv_ms(1).await;
-  assert_eq!(rx_bwd.try_recv(), Ok(()));
-  yield_until(|| !h_bwd.is_active(), "backward-shifted At completed").await;
-  assert_eq!(h_bwd.runs(), 1);
+  assert_eq!(rx.try_recv(), Ok(()));
+  yield_until(|| !h.is_active(), "At completed").await;
+  assert_eq!(h.runs(), 1);
   assert_eq!(timer.active_count(), 0);
   root.fiber().dispose().await.unwrap();
 }

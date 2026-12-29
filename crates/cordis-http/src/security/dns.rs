@@ -76,8 +76,7 @@ impl SsrfDnsCache {
   pub fn is_empty(&self) -> bool {
     self.shards.iter().all(|s| s.lock().is_ok_and(|g| g.cache.is_empty()))
   }
-  #[doc(hidden)]
-  pub fn shard_index_for(&self, host: &str) -> usize {
+  fn shard_index_for(&self, host: &str) -> usize {
     (self.hasher.hash_one(host) as usize) & (DNS_SHARDS - 1)
   }
   pub fn with_clock(mut self, clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {

@@ -451,33 +451,17 @@ impl PartialEq for Message {
       && self.bindings.span_names == other.bindings.span_names
   }
 }
-#[derive(Serialize)]
-struct MessageSer<'a> {
+#[derive(Serialize, Deserialize)]
+struct MessageWire<N, A, B, SN, SNS> {
   sn: u64,
   ts: u64,
-  name: &'a Arc<str>,
+  name: N,
   #[serde(rename = "type")]
   kind: LoggerType,
   level: u8,
-  args: &'a [LogValue],
-  bindings: &'a Bindings,
-  trace_id: Option<[u8; 16]>,
-  span_id: Option<[u8; 8]>,
-  trace_flags: u8,
-  span_name: &'a Option<Arc<str>>,
-  span_names: &'a Option<Arc<[Arc<str>]>>,
-}
-#[derive(Deserialize)]
-struct MessageDe {
-  sn: u64,
-  ts: u64,
-  name: Arc<str>,
-  #[serde(rename = "type")]
-  kind: LoggerType,
-  level: u8,
-  args: Vec<LogValue>,
+  args: A,
   #[serde(default)]
-  bindings: Bindings,
+  bindings: B,
   #[serde(default)]
   trace_id: Option<[u8; 16]>,
   #[serde(default)]
@@ -485,19 +469,19 @@ struct MessageDe {
   #[serde(default)]
   trace_flags: u8,
   #[serde(default)]
-  span_name: Option<Arc<str>>,
+  span_name: SN,
   #[serde(default)]
-  span_names: Option<Arc<[Arc<str>]>>,
+  span_names: SNS,
 }
 impl Serialize for Message {
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-    MessageSer {
+    MessageWire {
       sn: self.sn,
       ts: self.ts,
       name: &self.name,
       kind: self.kind,
       level: self.level,
-      args: &self.args,
+      args: self.args.as_slice(),
       bindings: &self.bindings,
       trace_id: self.trace_id,
       span_id: self.span_id,
@@ -511,7 +495,7 @@ impl Serialize for Message {
 impl<'de> Deserialize<'de> for Message {
   fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
     use serde::de::Error as _;
-    let mut w = MessageDe::deserialize(deserializer)?;
+    let mut w = MessageWire::<Arc<str>, Vec<LogValue>, Bindings, Option<Arc<str>>, Option<Arc<[Arc<str>]>>>::deserialize(deserializer)?;
     if let Some(names) = w.span_names.as_deref() {
       if names.len() > MAX_SPAN_CHAIN_DEPTH {
         return Err(D::Error::custom("span_names exceeds maximum chain depth"));

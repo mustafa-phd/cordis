@@ -191,6 +191,14 @@ struct ResponseSlot {
   finalized: AtomicBool,
   inner: Mutex<HttpResponseData>,
 }
+impl ResponseSlot {
+  fn take_finalized(&self) -> HttpResponseData {
+    let mut g = lock(&self.inner);
+    self.finalized.store(true, Ordering::Release);
+    let st = g.status;
+    std::mem::replace(&mut *g, HttpResponseData::new(st, Bytes::new()))
+  }
+}
 pub struct ResponseBatch<'a> {
   inner: &'a mut HttpResponseData,
   finalized: &'a AtomicBool,
@@ -260,6 +268,11 @@ macro_rules! redirect_ctors {
   (res: $($fn:ident => $st:literal),*) => { $(pub fn $fn(&self, location: impl AsRef<str>) -> Res<&Self> { self.redirect_with_status($st, location) })* };
   ($($fn:ident => $st:literal),*) => { $(pub fn $fn(location: impl Into<String>) -> Self { Self::with_status($st, location) })* };
 }
+macro_rules! fwd_batch {
+  ($($(#[$m:meta])* $fn:ident($($arg:ident: $ty:ty),*)),* $(,)?) => {
+    $($(#[$m])* pub fn $fn(&self, $($arg: $ty),*) -> &Self { self.batch(|b| { b.$fn($($arg),*); }); self })*
+  };
+}
 impl Response {
   #[inline]
   pub fn new() -> Self {
@@ -271,12 +284,17 @@ impl Response {
     let mut batch = ResponseBatch { inner: &mut g, finalized: &self.slot.finalized };
     f(&mut batch)
   }
-  pub fn status(&self, s: u16) -> &Self {
-    self.batch(|b| {
-      b.status(s);
-    });
-    self
-  }
+  fwd_batch!(
+    status(s: u16),
+    set_status_text(text: impl Into<String>),
+    remove_header(name: impl AsRef<str>),
+    set_header(n: impl AsRef<str>, v: impl Into<String>),
+    append_header(n: impl AsRef<str>, v: impl Into<String>),
+    bytes(d: impl Into<Bytes>),
+    #[inline] text(text: impl Into<String>),
+    html(html: impl Into<String>),
+    no_content(),
+  );
   pub fn status_code(&self) -> u16 {
     lock(&self.slot.inner).status
   }
@@ -284,35 +302,11 @@ impl Response {
     let g = lock(&self.slot.inner);
     g.status_text.as_deref().unwrap_or_else(|| crate::protocol::default_status_message(g.status)).to_owned()
   }
-  pub fn set_status_text(&self, text: impl Into<String>) -> &Self {
-    self.batch(|b| {
-      b.set_status_text(text);
-    });
-    self
-  }
   pub fn header(&self, name: impl AsRef<str>) -> Option<String> {
     lock(&self.slot.inner).headers.get_joined(name.as_ref()).map(Cow::into_owned)
   }
   pub fn has_header(&self, name: impl AsRef<str>) -> bool {
     lock(&self.slot.inner).headers.has(name.as_ref())
-  }
-  pub fn remove_header(&self, name: impl AsRef<str>) -> &Self {
-    self.batch(|b| {
-      b.remove_header(name);
-    });
-    self
-  }
-  pub fn set_header(&self, n: impl AsRef<str>, v: impl Into<String>) -> &Self {
-    self.batch(|b| {
-      b.set_header(n, v);
-    });
-    self
-  }
-  pub fn append_header(&self, n: impl AsRef<str>, v: impl Into<String>) -> &Self {
-    self.batch(|b| {
-      b.append_header(n, v);
-    });
-    self
   }
   pub fn with_headers(&self, f: impl FnOnce(&mut Headers)) -> &Self {
     f(&mut lock(&self.slot.inner).headers);
@@ -332,25 +326,6 @@ impl Response {
       (d.body, d.trailers, *fin) = (body, None, true);
     })
   }
-  pub fn bytes(&self, d: impl Into<Bytes>) -> &Self {
-    self.batch(|b| {
-      b.bytes(d);
-    });
-    self
-  }
-  #[inline]
-  pub fn text(&self, text: impl Into<String>) -> &Self {
-    self.batch(|b| {
-      b.text(text);
-    });
-    self
-  }
-  pub fn html(&self, html: impl Into<String>) -> &Self {
-    self.batch(|b| {
-      b.html(html);
-    });
-    self
-  }
   pub fn postcard<T: Serialize>(&self, value: &T) -> Res<&Self> {
     Ok(self.finish_with_ct(CT_POSTCARD, true, cordis_integrity::codec::encode_postcard(value).map_err(|e| ServerError::internal(format!("postcard error: {e}")))?))
   }
@@ -362,12 +337,6 @@ impl Response {
   }
   pub fn clear_cookie(&self, name: &str, options: &http::cookie::CookieOptions) -> Res<&Self> {
     self.set_cookie(name, "", &http::cookie::CookieOptions { max_age: Some(0), expires: Some(0), ..options.clone() })
-  }
-  pub fn no_content(&self) -> &Self {
-    self.batch(|b| {
-      b.no_content();
-    });
-    self
   }
   redirect_ctors!(res: redirect => 303, redirect_temporary => 307, redirect_permanent => 308);
   pub fn stream(&self, s: BoxByteStream) -> &Self {
@@ -416,10 +385,7 @@ impl Response {
     });
   }
   pub fn finalize(&self) -> HttpResponseData {
-    let mut g = lock(&self.slot.inner);
-    self.slot.finalized.store(true, Ordering::Release);
-    let st = g.status;
-    std::mem::replace(&mut *g, HttpResponseData::new(st, Bytes::new()))
+    self.slot.take_finalized()
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -442,15 +408,7 @@ impl Response {
   }
   #[inline]
   pub(crate) fn into_data(self) -> HttpResponseData {
-    Arc::try_unwrap(self.slot).map_or_else(
-      |a| {
-        let mut g = lock(&a.inner);
-        a.finalized.store(true, Ordering::Release);
-        let st = g.status;
-        std::mem::replace(&mut *g, HttpResponseData::new(st, Bytes::new()))
-      },
-      |slot| cordis_core::lock::into_inner(slot.inner),
-    )
+    Arc::try_unwrap(self.slot).map_or_else(|a| a.take_finalized(), |slot| cordis_core::lock::into_inner(slot.inner))
   }
 }
 #[cfg(feature = "ssr")]
