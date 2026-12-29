@@ -8493,3 +8493,141 @@ fn fast_single_transitions_flag_invalidation_and_concurrent_emit() {
   root.emit::<FastEv<0>>(&99).unwrap();
   assert_eq!(hits.load(Ordering::SeqCst), 21 + 4 * 200);
 }
+
+#[test]
+fn exact_lazy_disposal_drops_immediately_and_rebuilds_on_emit() {
+  struct DropFlag(Arc<AtomicUsize>);
+  impl Drop for DropFlag {
+    fn drop(&mut self) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+  cordis_core::event_key!(LazySingleEv => "lazy-dispose/single", u64);
+  const MAP_NAMES: [&str; 65] = [
+    "lazy-dispose/map-0", "lazy-dispose/map-1", "lazy-dispose/map-2", "lazy-dispose/map-3", "lazy-dispose/map-4", "lazy-dispose/map-5", "lazy-dispose/map-6", "lazy-dispose/map-7",
+    "lazy-dispose/map-8", "lazy-dispose/map-9", "lazy-dispose/map-10", "lazy-dispose/map-11", "lazy-dispose/map-12", "lazy-dispose/map-13", "lazy-dispose/map-14", "lazy-dispose/map-15",
+    "lazy-dispose/map-16", "lazy-dispose/map-17", "lazy-dispose/map-18", "lazy-dispose/map-19", "lazy-dispose/map-20", "lazy-dispose/map-21", "lazy-dispose/map-22", "lazy-dispose/map-23",
+    "lazy-dispose/map-24", "lazy-dispose/map-25", "lazy-dispose/map-26", "lazy-dispose/map-27", "lazy-dispose/map-28", "lazy-dispose/map-29", "lazy-dispose/map-30", "lazy-dispose/map-31",
+    "lazy-dispose/map-32", "lazy-dispose/map-33", "lazy-dispose/map-34", "lazy-dispose/map-35", "lazy-dispose/map-36", "lazy-dispose/map-37", "lazy-dispose/map-38", "lazy-dispose/map-39",
+    "lazy-dispose/map-40", "lazy-dispose/map-41", "lazy-dispose/map-42", "lazy-dispose/map-43", "lazy-dispose/map-44", "lazy-dispose/map-45", "lazy-dispose/map-46", "lazy-dispose/map-47",
+    "lazy-dispose/map-48", "lazy-dispose/map-49", "lazy-dispose/map-50", "lazy-dispose/map-51", "lazy-dispose/map-52", "lazy-dispose/map-53", "lazy-dispose/map-54", "lazy-dispose/map-55",
+    "lazy-dispose/map-56", "lazy-dispose/map-57", "lazy-dispose/map-58", "lazy-dispose/map-59", "lazy-dispose/map-60", "lazy-dispose/map-61", "lazy-dispose/map-62", "lazy-dispose/map-63",
+    "lazy-dispose/map-64",
+  ];
+  struct LazyMapEv<const N: usize>;
+  impl<const N: usize> EventKey for LazyMapEv<N> {
+    const NAME: &'static str = MAP_NAMES[N];
+    type Mode = SyncMode;
+    type Payload = u64;
+    type Output = ();
+  }
+
+  // 1. ShardSnap::Single mode: dispose part of N listeners, verify immediate drop, has_any_hooks, emit, then dispose to empty.
+  {
+    let root = Context::new();
+    let (dropped, hits) = (cnt_new(), cnt_new());
+    let mut ds = Vec::new();
+    for _ in 0..8 {
+      let (flag, h) = (DropFlag(Arc::clone(&dropped)), Arc::clone(&hits));
+      ds.push(
+        root
+          .on_default::<LazySingleEv, _>(move |v| {
+            let _ = &flag;
+            h.fetch_add(*v as usize, Ordering::SeqCst);
+            Ok(())
+          })
+          .unwrap(),
+      );
+    }
+    root.emit::<LazySingleEv>(&1).unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 8);
+
+    // Dispose 5 listeners without emitting in between; every closure must drop immediately.
+    for d in ds.drain(..5) {
+      d.dispose_sync().unwrap();
+    }
+    assert_eq!(dropped.load(Ordering::SeqCst), 5);
+    assert!(root.has_any_hooks());
+
+    // Immediate emit rebuilds snapshot once for the remaining 3 listeners.
+    root.emit::<LazySingleEv>(&10).unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 8 + 30);
+
+    // Insert a new listener (clearing b.in_snap while snap is Single), then dispose an old listener before emitting.
+    let (flag_new, h_new) = (DropFlag(Arc::clone(&dropped)), Arc::clone(&hits));
+    let d_new = root
+      .on_default::<LazySingleEv, _>(move |v| {
+        let _ = &flag_new;
+        h_new.fetch_add(*v as usize, Ordering::SeqCst);
+        Ok(())
+      })
+      .unwrap();
+    ds.remove(0).dispose_sync().unwrap();
+    assert_eq!(dropped.load(Ordering::SeqCst), 6);
+    root.emit::<LazySingleEv>(&1).unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 8 + 30 + 3);
+
+    // Dispose all remaining listeners down to empty.
+    for d in ds.drain(..) {
+      d.dispose_sync().unwrap();
+    }
+    d_new.dispose_sync().unwrap();
+    assert_eq!(dropped.load(Ordering::SeqCst), 9);
+    assert!(!root.has_any_hooks());
+    root.emit::<LazySingleEv>(&100).unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 8 + 30 + 3);
+  }
+
+  // 2. ShardSnap::Map mode (64 sibling topics guarantee same-shard collision): verify immediate drop, lazy rebuild, and empty prune.
+  {
+    let root = Context::new();
+    let (dropped, hits) = (cnt_new(), cnt_new());
+    let mut ds = Vec::new();
+    for _ in 0..4 {
+      let (flag, h) = (DropFlag(Arc::clone(&dropped)), Arc::clone(&hits));
+      ds.push(
+        root
+          .on_default::<LazyMapEv<0>, _>(move |v| {
+            let _ = &flag;
+            h.fetch_add(*v as usize, Ordering::SeqCst);
+            Ok(())
+          })
+          .unwrap(),
+      );
+    }
+    let mut siblings = Vec::new();
+    macro_rules! reg_sibs {
+      ($($n:literal),*) => {
+        $(siblings.push(root.on_default::<LazyMapEv<$n>, _>(|_| Ok(())).unwrap());)*
+      };
+    }
+    reg_sibs!(
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50,
+      51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64
+    );
+    root.emit::<LazyMapEv<0>>(&1).unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
+
+    // Dispose 2 listeners in Map mode; closures must drop immediately before next emit.
+    for d in ds.drain(..2) {
+      d.dispose_sync().unwrap();
+    }
+    assert_eq!(dropped.load(Ordering::SeqCst), 2);
+    assert!(root.has_any_hooks());
+
+    root.emit::<LazyMapEv<0>>(&5).unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 4 + 10);
+
+    // Dispose remaining listeners on LazyMapEv<0> and all siblings.
+    for d in ds.drain(..) {
+      d.dispose_sync().unwrap();
+    }
+    assert_eq!(dropped.load(Ordering::SeqCst), 4);
+    root.emit::<LazyMapEv<0>>(&5).unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 4 + 10);
+    for s in siblings {
+      s.dispose_sync().unwrap();
+    }
+    assert!(!root.has_any_hooks());
+  }
+}
