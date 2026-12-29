@@ -49,6 +49,53 @@ if (!customElements.get('cordis-island')) {
           })
         : r
     }
+    if (!window.$cordisData) {
+      const dd = Object.create(null),
+        dp0 = Object.create(null),
+        csd = dp && Object.getOwnPropertyDescriptor(dp, 'currentScript'),
+        rm = function () {
+          const cs = csd && csd.get ? csd.get.call(document) : document.currentScript
+          if (cs) cs.remove()
+        }
+      window.$cordisD = function (k, v, bin) {
+        let val = v
+        if (bin) {
+          const s = atob(v)
+          val = new Uint8Array(s.length)
+          for (let i = 0; i < s.length; i++) val[i] = s.charCodeAt(i)
+        }
+        dd[k] = { s: 1, v: val }
+        const e = dp0[k]
+        if (e) {
+          delete dp0[k]
+          e.r(val)
+        }
+        rm()
+      }
+      window.$cordisDE = function (k, msg) {
+        const err = new Error(msg)
+        dd[k] = { s: 2, e: err }
+        const e = dp0[k]
+        if (e) {
+          delete dp0[k]
+          e.j(err)
+        }
+        rm()
+      }
+      window.$cordisData = function (k) {
+        const hit = dd[k]
+        if (hit) return hit.s === 1 ? Promise.resolve(hit.v) : Promise.reject(hit.e)
+        const wait = dp0[k]
+        if (wait) return wait.p
+        let r, j
+        const pr = new Promise(function (res, rej) {
+          r = res
+          j = rej
+        })
+        dp0[k] = { p: pr, r: r, j: j }
+        return pr
+      }
+    }
     const b0 = window.$cordisIslands
     window.$cordisIslands = wrap(b0 && typeof b0 === 'object' ? b0 : Object.create(null))
     window.$cordisRegisterIsland = function (n, fn) {
@@ -171,6 +218,7 @@ if (!customElements.get('cordis-island')) {
               media: e.getAttribute('data-cordis-media'),
               only: e.getAttribute('data-cordis-only'),
               margin: e.getAttribute('data-cordis-margin'),
+              deferred: window.$cordisData,
             })
             if (res && typeof res.then === 'function') {
               res.then(

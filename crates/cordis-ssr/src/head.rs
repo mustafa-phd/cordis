@@ -106,6 +106,9 @@ impl HeadKeySet {
 #[derive(Default)]
 pub(crate) struct LinkHeaderSet(InlineSet<String>);
 impl LinkHeaderSet {
+  pub(crate) fn insert(&mut self, hdr: String) -> bool {
+    set_insert(&mut self.0, hdr)
+  }
   pub(crate) fn collect(&mut self, nodes: Option<&[Html]>, scripts: &[String], modules: &[String], mut on_header: impl FnMut(String)) {
     let mut push = |hdr: String| {
       let map = self.0.get_or_insert_with(Default::default);

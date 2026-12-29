@@ -1,5 +1,5 @@
 use super::{
-  HtmlStream, PendItem, PreparedStream, SWAP_RUNTIME_BODY, SpliceTrack, StreamCore, SuspFut, To, assemble_with_root_attrs_tracked, check_aborted, check_max_bytes,
+  HtmlStream, PendItem, PendKind, PreparedStream, SWAP_RUNTIME_BODY, SpliceTrack, StreamCore, SuspFut, To, assemble_with_root_attrs_tracked, check_aborted, check_max_bytes,
   engine::{EngineMode, InOrderMode, OooMode, StreamEngine, resolve_blocking_slice_inner},
   find_closing_tail_start, limit_err, make_to, notify_prepare_err, shell_timeout_to, slot_index, slot_set, stream_from_engine, tail_scripts_extra, valid_nonce, validate_bootstrap,
   walk::{HeadShell, HeadState, Seg, TmplSink, WalkBudget, WalkMode, alloc_slot_id, emit_slot_marker, hoist_or_flatten_head, segs_bytes, walk_body_then_head, walk_with_sink},
@@ -175,8 +175,21 @@ impl_getters!(PostponedSlot {
   error_fallback_has_island: copy -> bool,
 });
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PostponedState {
+  prelude: String,
+  tail: Option<String>,
+  slots: Vec<PostponedSlot>,
+  nonce_offsets: Vec<usize>,
+  head_keys: Vec<HeadKey>,
+  has_island: bool,
+  link_headers: Vec<String>,
+  emitted_bytes: usize,
+  next_id: u64,
+  identifier_prefix: String,
+}
+#[derive(Deserialize)]
+struct PostponedStateWire {
   prelude: String,
   tail: Option<String>,
   slots: Vec<PostponedSlot>,
@@ -188,6 +201,29 @@ pub struct PostponedState {
   next_id: u64,
   #[serde(default)]
   identifier_prefix: String,
+}
+impl From<PostponedStateWire> for PostponedState {
+  fn from(wire: PostponedStateWire) -> Self {
+    Self {
+      prelude: wire.prelude,
+      tail: wire.tail,
+      slots: wire.slots,
+      nonce_offsets: wire.nonce_offsets,
+      head_keys: wire.head_keys,
+      has_island: wire.has_island,
+      link_headers: wire.link_headers,
+      emitted_bytes: wire.emitted_bytes,
+      next_id: wire.next_id,
+      identifier_prefix: wire.identifier_prefix,
+    }
+  }
+}
+impl<'de> Deserialize<'de> for PostponedState {
+  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    let state = Self::from(PostponedStateWire::deserialize(deserializer)?);
+    state.validate().map_err(serde::de::Error::custom)?;
+    Ok(state)
+  }
 }
 
 /// 32-byte symmetric authentication key for signing and verifying [`PostponedState`] envelopes.
@@ -382,7 +418,7 @@ impl PostponedState {
   ///
   /// For untrusted caches or external storage, use [`Self::from_signed_bytes_with_limit`] instead.
   pub fn from_bytes_with_limit(bytes: &[u8], max_bytes: usize) -> Result<Self, SsrError> {
-    let state: Self = decode_postcard(bytes, max_bytes)?;
+    let state = Self::from(decode_postcard::<PostponedStateWire>(bytes, max_bytes)?);
     state.validate()?;
     Ok(state)
   }
@@ -610,7 +646,9 @@ pub async fn prerender_with_options(mut html: Html, opts: &RenderOptions) -> Res
     assemble_prerender_prelude(shell, (head_html, body), &root_attrs, (pre_offsets, head_offsets, body_offsets), &mut slots, (pre_slot_end, body_slot_end), opts.max_output_bytes)?;
   check_max_bytes(prelude.len().saturating_add(tail.as_deref().map_or(0, str::len)), opts.max_output_bytes)?;
   let emitted_bytes = prelude.len();
-  Ok(PostponedState { prelude, tail, slots, nonce_offsets, head_keys: head_keys.to_vec(), has_island, link_headers, emitted_bytes, next_id: nid, identifier_prefix })
+  let state = PostponedState { prelude, tail, slots, nonce_offsets, head_keys: head_keys.to_vec(), has_island, link_headers, emitted_bytes, next_id: nid, identifier_prefix };
+  state.validate()?;
+  Ok(state)
 }
 
 fn splice_prelude_nonces(prelude: &str, offsets: &[usize], nonce: Option<&str>, extra_cap: usize, max_bytes: Option<usize>) -> Result<String, SsrError> {
@@ -685,7 +723,7 @@ fn collect_postponed_pending(state: &PostponedState, slots: &mut PostponedSlots,
       Box::pin(async move { Err(SsrError::from(format!("missing postponed slot: {key}"))) })
     });
     let err_fb = slot.error_fallback_html.as_deref().map(|h| splice_prelude_nonces(h, &slot.error_fallback_nonce_offsets, nonce, 0, core.opts.max_output_bytes).map(raw)).transpose()?;
-    pending.push((slot.id, err_fb, fut));
+    pending.push((slot.id, PendKind::Slot(err_fb, fut)));
   }
   Ok(pending)
 }
@@ -693,7 +731,6 @@ fn collect_postponed_pending(state: &PostponedState, slots: &mut PostponedSlots,
 impl StreamEngine {
   fn try_from_postponed(state: &PostponedState, mut slots: PostponedSlots, opts: RenderOptions, to: To) -> Result<Self, SsrError> {
     check_aborted(opts.abort_signal.as_ref())?;
-    state.validate()?;
     validate_bootstrap(&opts)?;
     let opt_prefix = validate_identifier_prefix(opts.identifier_prefix.as_deref())?;
     let id_prefix = if opt_prefix.is_empty() {
@@ -711,17 +748,17 @@ impl StreamEngine {
     let has_slots = !state.slots.is_empty();
     let has_island = state.has_island;
     let has_boot = opts.has_bootstrap();
-    let needs_script = has_slots || has_island || has_boot || !state.nonce_offsets.is_empty();
+    let streaming_mode = opts.streaming_mode;
+    let needs_script = (has_slots && streaming_mode == StreamingMode::OutOfOrder) || has_island || has_boot || !state.nonce_offsets.is_empty();
     let nonce_policy = if needs_script { opts.nonce_policy } else { NoncePolicy::Disabled };
     let nonce = require_script_nonce(opts.nonce.as_deref(), nonce_policy)?.map(str::to_owned);
     let nonce_ref = nonce.as_deref();
-    let streaming_mode = opts.streaming_mode;
     let mut core = StreamCore::from_owned(opts, 0, to, id_prefix);
     core.nid = state.next_id;
     core.head_keys = HeadKeySet::from_vec(state.head_keys.clone());
     if core.opts.emit_link_headers {
       for hdr in &state.link_headers {
-        if core.opts.response.append_validated_link_header(hdr.clone()) {
+        if core.emitted_links.insert(hdr.clone()) && core.opts.response.append_validated_link_header(hdr.clone()) {
           core.link_headers.push(hdr.clone());
         }
       }
@@ -743,7 +780,7 @@ impl StreamEngine {
     let tail_len = if has_slots { 0 } else { state.tail.as_deref().map_or(0, str::len) };
     let extra = (if has_slots { open.len() + SWAP_RUNTIME_BODY.len() + 9 } else { 0 }) + tail_scripts_extra(has_island, boot, nonce_ref) + tail_len;
     let mut init = splice_prelude_nonces(&state.prelude, &state.nonce_offsets, nonce_ref, extra, core.opts.max_output_bytes)?;
-    Self::append_ooo_scripts(&mut core, &mut init, &open, has_slots, has_island);
+    Self::append_ooo_scripts(&mut core, &mut init, &open, has_slots, has_island, false);
     if !has_slots {
       if let Some(ref tail) = state.tail {
         init.push_str(tail);

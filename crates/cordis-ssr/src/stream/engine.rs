@@ -1,14 +1,14 @@
 use super::{
-  FALLBACK, IN_FLIGHT_SMALL_CAP, ISLAND_RUNTIME_BODY, MAX_BLOCKING_DEPTH, Pend, PendItem, SWAP_RUNTIME_BODY, StreamCore, SuspFut, To, apply_doc_splices, assemble_sync_final, assemble_with_root_attrs,
-  attrs_empty, check_aborted, check_max_bytes, err_fallback_str, find_closing_tail_start, limit_err, make_to, maybe_append_tail_scripts, merge_attrs, remaining, slot_index, slot_set, slot_take,
-  tail_scripts_extra, valid_nonce, validate_bootstrap,
+  DEFER_RUNTIME_BODY, DeferFut, FALLBACK, IN_FLIGHT_SMALL_CAP, ISLAND_RUNTIME_BODY, MAX_BLOCKING_DEPTH, Pend, PendItem, PendKind, PendingOutcome, SWAP_RUNTIME_BODY, StreamCore, SuspFut, To,
+  apply_doc_splices, assemble_sync_final, assemble_with_root_attrs, attrs_empty, check_aborted, check_max_bytes, err_fallback_str, find_closing_tail_start, limit_err, make_to,
+  maybe_append_tail_scripts, merge_attrs, remaining, slot_index, slot_set, slot_take, tail_scripts_extra, valid_nonce, validate_bootstrap,
   walk::{BufferedWalk, HeadShell, HeadState, OooWalk, Seg, WalkBudget, WithTmpl, initial_capacity, push_segs_front, segs_bytes, shell_bytes, take_single_html, walk_body_then_head, walk_with_sink},
   write_bootstrap_scripts, write_root_attr_tpls, write_script, write_swap_rc_call, write_tpl_open,
 };
 use crate::{
   error::SsrError,
   head::{AttrCollector, DEFAULT_MAX_HEAD_ELEMENTS, HeadCollector, LinkHeaderSet},
-  html::{ClientDirective, Html, raw},
+  html::{ClientDirective, DeferredPayload, Html, raw},
   response::{
     AbortRegistration, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_SUSPENSE_BOUNDARIES, ErrorMode, NoncePolicy, RenderOptions, StreamingMode, TimeoutFuture, require_script_nonce, validate_identifier_prefix,
   },
@@ -19,6 +19,7 @@ use futures_util::{
   task::AtomicWaker,
 };
 use std::{
+  borrow::Cow,
   collections::VecDeque,
   future::Future,
   pin::Pin,
@@ -30,11 +31,27 @@ use std::{
   task::{Context, Poll, Wake, Waker},
 };
 
-pub(super) struct PendingBoundary(pub(super) u64, pub(super) TimeoutFuture<SuspFut>);
+pub(super) enum PendingFut {
+  Slot(TimeoutFuture<SuspFut>),
+  Deferred(TimeoutFuture<DeferFut>),
+}
+pub(super) struct PendingBoundary(pub(super) u64, pub(super) PendingFut);
+impl PendingBoundary {
+  pub(super) fn slot(id: u64, fut: TimeoutFuture<SuspFut>) -> Self {
+    Self(id, PendingFut::Slot(fut))
+  }
+  pub(super) fn deferred(id: u64, fut: TimeoutFuture<DeferFut>) -> Self {
+    Self(id, PendingFut::Deferred(fut))
+  }
+}
 impl Future for PendingBoundary {
-  type Output = (u64, Result<Html, SsrError>);
+  type Output = (u64, Result<PendingOutcome, SsrError>);
   fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    Pin::new(&mut self.1).poll(cx).map(|res| (self.0, res))
+    let id = self.0;
+    match &mut self.1 {
+      PendingFut::Slot(f) => Pin::new(f).poll(cx).map(|res| (id, res.map(PendingOutcome::Slot))),
+      PendingFut::Deferred(f) => Pin::new(f).poll(cx).map(|res| (id, res.map(PendingOutcome::Deferred))),
+    }
   }
 }
 
@@ -63,7 +80,7 @@ impl Default for InFlight {
   }
 }
 impl InFlight {
-  async fn next_abortable(&mut self, abort_reg: &mut Option<AbortRegistration>) -> Result<Option<(u64, Result<Html, SsrError>)>, SsrError> {
+  async fn next_abortable(&mut self, abort_reg: &mut Option<AbortRegistration>) -> Result<Option<(u64, Result<PendingOutcome, SsrError>)>, SsrError> {
     std::future::poll_fn(|cx| {
       if abort_reg.as_mut().is_some_and(|r| r.poll_aborted(None)) {
         return Poll::Ready(Err(SsrError::Aborted));
@@ -85,7 +102,7 @@ impl InFlight {
     }
   }
   #[inline]
-  fn poll_next_item(&mut self, cx: &mut Context<'_>) -> Poll<Option<(u64, Result<Html, SsrError>)>> {
+  fn poll_next_item(&mut self, cx: &mut Context<'_>) -> Poll<Option<(u64, Result<PendingOutcome, SsrError>)>> {
     loop {
       match self {
         Self::Small(items, probe_slot) => {
@@ -244,31 +261,67 @@ impl OooMode {
     loop {
       let (id, res) = cur;
       let idx = slot_index(id, core.base_id)?;
-      let slot_fb = slot_take(&mut core.err_fbs, idx);
-      let fb_island = slot_take(&mut core.err_fb_islands, idx).is_some() && res.is_err() && slot_fb.is_some();
-      let node = match resolve_boundary_outcome(res, slot_fb, &core.opts) {
-        BoundaryOutcome::Aborted => return Err(SsrError::Aborted),
-        BoundaryOutcome::Strict(e) => {
-          (core.opts.on_all_ready, core.inf, self.queued) = (None, InFlight::default(), Some(Err(e)));
-          core.err_fbs.clear();
-          core.err_fb_islands.clear();
-          for idx in std::mem::take(&mut self.act).into_iter().enumerate().filter_map(|(i, a)| a.map(|()| i)) {
-            self.write_slot(core, (core.base_id + idx as u64, false), raw(FALLBACK), &mut chunk, None, &mut budget);
-            budget.check_err()?;
+      if let Some(key) = slot_take(&mut core.defer_keys, idx) {
+        match res {
+          Ok(PendingOutcome::Deferred(payload)) => {
+            core.emit_deferred_script(&key, Ok(&payload), &mut chunk)?;
           }
-          chunk.push_str(self.tail.take().as_deref().unwrap_or(""));
-          core.account_bytes(chunk.len())?;
-          return Ok(Poll::Ready(Some(chunk)));
+          Ok(PendingOutcome::Slot(_)) => return Err(SsrError::Codec("unexpected slot outcome for deferred key".into())),
+          Err(SsrError::Aborted) => return Err(SsrError::Aborted),
+          Err(e) if core.opts.error_mode == ErrorMode::Strict => {
+            (core.opts.on_all_ready, core.inf, self.queued) = (None, InFlight::default(), Some(Err(e)));
+            core.err_fbs.clear();
+            core.err_fb_islands.clear();
+            core.defer_keys.clear();
+            for idx in std::mem::take(&mut self.act).into_iter().enumerate().filter_map(|(i, a)| a.map(|()| i)) {
+              self.write_slot(core, (core.base_id + idx as u64, false), raw(FALLBACK), &mut chunk, None, &mut budget);
+              budget.check_err()?;
+            }
+            chunk.push_str(self.tail.take().as_deref().unwrap_or(""));
+            core.account_bytes(chunk.len())?;
+            return Ok(Poll::Ready(Some(chunk)));
+          }
+          Err(e) => {
+            core.opts.notify_error(&e);
+            let msg = e.to_string();
+            core.emit_deferred_script(&key, Err(&msg), &mut chunk)?;
+          }
         }
-        BoundaryOutcome::Node(n) => {
-          slot_take(&mut self.act, idx);
-          n
-        }
-      };
-      self.write_slot(core, (id, fb_island), node, &mut chunk, Some(&mut pend), &mut budget);
-      budget.check_err()?;
-      core.nid = pend.1;
-      core.spawn(std::mem::take(&mut pend.0), Some(&mut self.act));
+        budget.check_bytes(chunk.len());
+        budget.check_err()?;
+      } else {
+        let slot_res = match res {
+          Ok(PendingOutcome::Slot(h)) => Ok(h),
+          Ok(PendingOutcome::Deferred(_)) => return Err(SsrError::Codec("unexpected deferred outcome for slot".into())),
+          Err(e) => Err(e),
+        };
+        let slot_fb = slot_take(&mut core.err_fbs, idx);
+        let fb_island = slot_take(&mut core.err_fb_islands, idx).is_some() && slot_res.is_err() && slot_fb.is_some();
+        let node = match resolve_boundary_outcome(slot_res, slot_fb, &core.opts) {
+          BoundaryOutcome::Aborted => return Err(SsrError::Aborted),
+          BoundaryOutcome::Strict(e) => {
+            (core.opts.on_all_ready, core.inf, self.queued) = (None, InFlight::default(), Some(Err(e)));
+            core.err_fbs.clear();
+            core.err_fb_islands.clear();
+            core.defer_keys.clear();
+            for idx in std::mem::take(&mut self.act).into_iter().enumerate().filter_map(|(i, a)| a.map(|()| i)) {
+              self.write_slot(core, (core.base_id + idx as u64, false), raw(FALLBACK), &mut chunk, None, &mut budget);
+              budget.check_err()?;
+            }
+            chunk.push_str(self.tail.take().as_deref().unwrap_or(""));
+            core.account_bytes(chunk.len())?;
+            return Ok(Poll::Ready(Some(chunk)));
+          }
+          BoundaryOutcome::Node(n) => {
+            slot_take(&mut self.act, idx);
+            n
+          }
+        };
+        self.write_slot(core, (id, fb_island), node, &mut chunk, Some(&mut pend), &mut budget);
+        budget.check_err()?;
+        core.nid = pend.1;
+        core.spawn(std::mem::take(&mut pend.0), Some(&mut self.act));
+      }
       match core.inf.poll_next_item(cx) {
         Poll::Ready(Some(item)) => cur = item,
         Poll::Ready(None) => {
@@ -288,6 +341,7 @@ type HeadFlushPending = (VecDeque<Seg>, String, HeadShell, [AttrCollector; 2], b
 enum ReadySlot {
   Html(String),
   Segs(Vec<Seg>),
+  Deferred(Cow<'static, str>, Result<DeferredPayload, SsrError>),
   Err(SsrError),
   Consumed,
 }
@@ -478,6 +532,16 @@ impl InOrderMode {
                 }
               }
             }
+            ReadySlot::Deferred(key, res) => match res {
+              Ok(payload) => core.emit_deferred_script(&key, Ok(&payload), out)?,
+              Err(SsrError::Aborted) => return Err(SsrError::Aborted),
+              Err(e) if core.opts.error_mode == ErrorMode::Strict => return Ok(DrainStop::StrictErr(id, e)),
+              Err(e) => {
+                core.opts.notify_error(&e);
+                let msg = e.to_string();
+                core.emit_deferred_script(&key, Err(&msg), out)?;
+              }
+            },
             ReadySlot::Html(h) => {
               slot_take(&mut core.err_fbs, idx);
               slot_take(&mut core.err_fb_islands, idx);
@@ -495,22 +559,32 @@ impl InOrderMode {
     check_max_bytes(core.emitted_bytes.saturating_add(out.len()).saturating_add(self.pending_bytes()), core.opts.max_output_bytes)?;
     Ok(DrainStop::Done)
   }
-  fn record_resolved(&mut self, core: &mut StreamCore, id: u64, res: Result<Html, SsrError>) -> Result<(), SsrError> {
+  fn record_resolved(&mut self, core: &mut StreamCore, id: u64, res: Result<PendingOutcome, SsrError>) -> Result<(), SsrError> {
     let idx = slot_index(id, core.base_id)?;
-    let entry = match res {
-      Ok(node) => {
-        let (node, is_head) = core.filter_head_slot(id, node);
-        match self.walk_segs(core, node, self.out.len(), is_head, 256) {
-          Ok(segs) => {
-            self.buffered_bytes = self.buffered_bytes.saturating_add(segs_bytes(&segs));
-            take_single_html(segs).map_or_else(ReadySlot::Segs, ReadySlot::Html)
-          }
-          Err(e @ (SsrError::Limit(_) | SsrError::Aborted)) => return Err(e),
-          Err(e) => ReadySlot::Err(e),
-        }
+    let entry = if let Some(key) = slot_take(&mut core.defer_keys, idx) {
+      match res {
+        Ok(PendingOutcome::Deferred(p)) => ReadySlot::Deferred(key, Ok(p)),
+        Ok(PendingOutcome::Slot(_)) => return Err(SsrError::Codec("unexpected slot outcome for deferred key".into())),
+        Err(e @ SsrError::Aborted) => return Err(e),
+        Err(e) => ReadySlot::Deferred(key, Err(e)),
       }
-      Err(e @ SsrError::Aborted) => return Err(e),
-      Err(e) => ReadySlot::Err(e),
+    } else {
+      match res {
+        Ok(PendingOutcome::Slot(node)) => {
+          let (node, is_head) = core.filter_head_slot(id, node);
+          match self.walk_segs(core, node, self.out.len(), is_head, 256) {
+            Ok(segs) => {
+              self.buffered_bytes = self.buffered_bytes.saturating_add(segs_bytes(&segs));
+              take_single_html(segs).map_or_else(ReadySlot::Segs, ReadySlot::Html)
+            }
+            Err(e @ (SsrError::Limit(_) | SsrError::Aborted)) => return Err(e),
+            Err(e) => ReadySlot::Err(e),
+          }
+        }
+        Ok(PendingOutcome::Deferred(_)) => return Err(SsrError::Codec("unexpected deferred outcome for slot".into())),
+        Err(e @ SsrError::Aborted) => return Err(e),
+        Err(e) => ReadySlot::Err(e),
+      }
     };
     slot_set(&mut self.ready, idx, entry);
     Ok(())
@@ -637,7 +711,7 @@ impl InOrderMode {
         DrainStop::StrictErr(_, e) => return Err(e),
         DrainStop::Blocked => match core.inf.poll_next_item(cx) {
           Poll::Pending => return Ok(if self.flushed && !self.out.is_empty() { Poll::Ready(Some(self.flush_out_chunk(core)?)) } else { Poll::Pending }),
-          Poll::Ready(Some((id, Ok(node)))) if self.head_tmpl.is_none() && matches!(self.q.front(), Some(Seg::Slot(fid)) if *fid == id) => {
+          Poll::Ready(Some((id, Ok(PendingOutcome::Slot(node))))) if self.head_tmpl.is_none() && matches!(self.q.front(), Some(Seg::Slot(fid)) if *fid == id) => {
             self.q.pop_front();
             let idx = slot_index(id, core.base_id)?;
             slot_set(&mut self.ready, idx, ReadySlot::Consumed);
@@ -742,9 +816,13 @@ impl StreamEngine {
     let open = Self::make_script_open(nonce);
     let tail = find_closing_tail_start(&body).map(|idx| body.split_off(idx));
     let boot = core.opts.has_bootstrap().then_some(&core.opts);
-    let extra = open.len() + SWAP_RUNTIME_BODY.len() + 9 + tail_scripts_extra(has_island, boot, nonce);
+    let has_slots = pending.iter().any(|(_, k)| matches!(k, PendKind::Slot(..)));
+    let has_deferred = pending.iter().any(|(_, k)| matches!(k, PendKind::Deferred(..)));
+    let extra = (if has_slots { open.len() + SWAP_RUNTIME_BODY.len() + 9 } else { 0 })
+      + (if has_deferred && !has_island { open.len() + DEFER_RUNTIME_BODY.len() + 9 } else { 0 })
+      + tail_scripts_extra(has_island, boot, nonce);
     let (mut init, _) = assemble_with_root_attrs(shell, head_html, body, &root_attrs, extra, core.opts.max_output_bytes)?;
-    Self::append_ooo_scripts(&mut core, &mut init, &open, true, has_island);
+    Self::append_ooo_scripts(&mut core, &mut init, &open, has_slots, has_island, has_deferred);
     Self::finish_ooo_pending(core, init, tail, open, pending)
   }
   pub(super) fn make_script_open(nonce: Option<&str>) -> String {
@@ -752,7 +830,7 @@ impl StreamEngine {
     write_script(&mut open, nonce, &[">"]);
     open
   }
-  pub(super) fn append_ooo_scripts(core: &mut StreamCore, init: &mut String, open: &str, has_slots: bool, has_island: bool) {
+  pub(super) fn append_ooo_scripts(core: &mut StreamCore, init: &mut String, open: &str, has_slots: bool, has_island: bool, has_deferred: bool) {
     if has_slots {
       init.extend([open, SWAP_RUNTIME_BODY, "</script>"]);
       core.swap_emitted = true;
@@ -760,6 +838,10 @@ impl StreamEngine {
     if has_island {
       init.extend([open, ISLAND_RUNTIME_BODY, "</script>"]);
       core.island_emitted = true;
+      core.defer_emitted = true;
+    } else if has_deferred {
+      init.extend([open, DEFER_RUNTIME_BODY, "</script>"]);
+      core.defer_emitted = true;
     }
     core.bootstrap_emitted = core.opts.has_bootstrap();
     if core.bootstrap_emitted {
@@ -777,6 +859,7 @@ impl StreamEngine {
     (self.core.abort_reg, self.core.opts.on_all_ready, self.core.inf, self.mode) = (None, None, InFlight::default(), EngineMode::Done);
     self.core.err_fbs.clear();
     self.core.err_fb_islands.clear();
+    self.core.defer_keys.clear();
     self.core.head_slots.clear();
     Poll::Ready(Some(Err(e)))
   }
@@ -811,7 +894,8 @@ impl Stream for StreamEngine {
   }
 }
 
-async fn resolve_blocking_wave(pending: Vec<PendItem>, opts: &RenderOptions, to: To) -> Result<Vec<Html>, SsrError> {
+type BlockingPendItem = (u64, Option<Html>, SuspFut);
+async fn resolve_blocking_wave(pending: Vec<BlockingPendItem>, opts: &RenderOptions, to: To) -> Result<Vec<Html>, SsrError> {
   check_aborted(opts.abort_signal.as_ref())?;
   let (wave_len, rem) = (pending.len(), remaining(to));
   let mut err_fbs = Vec::with_capacity(wave_len);
@@ -819,13 +903,18 @@ async fn resolve_blocking_wave(pending: Vec<PendItem>, opts: &RenderOptions, to:
   let mut inf = if wave_len <= IN_FLIGHT_SMALL_CAP { InFlight::Small(VecDeque::with_capacity(wave_len), None) } else { InFlight::Large(FuturesUnordered::new()) };
   for (idx, (id, efb, fut)) in pending.into_iter().enumerate() {
     err_fbs.push(efb);
-    inf.push(PendingBoundary(idx as u64, TimeoutFuture::new_checked(fut, to.0, rem, "blocking", id, to.2, None)));
+    inf.push(PendingBoundary::slot(idx as u64, TimeoutFuture::new_checked(fut, to.0, rem, "blocking", id, to.2, None)));
   }
   let mut resolved: Vec<Html> = (0..wave_len).map(|_| Html::Empty).collect();
   while let Some((slot, res)) = inf.next_abortable(&mut abort_reg).await? {
     let idx = slot as usize;
     let fb = err_fbs.get_mut(idx).and_then(Option::take);
-    resolved[idx] = match resolve_boundary_outcome(res, fb, opts) {
+    let slot_res = match res {
+      Ok(PendingOutcome::Slot(h)) => Ok(h),
+      Ok(PendingOutcome::Deferred(_)) => return Err(SsrError::Codec("unexpected deferred outcome in blocking wave".into())),
+      Err(e) => Err(e),
+    };
+    resolved[idx] = match resolve_boundary_outcome(slot_res, fb, opts) {
       BoundaryOutcome::Node(n) => n,
       BoundaryOutcome::Aborted => return Err(SsrError::Aborted),
       BoundaryOutcome::Strict(e) => return Err(e),
@@ -849,7 +938,7 @@ struct BlockScan<'a> {
   max_susp: u64,
   resolve_suspense: bool,
   targets: Vec<(&'a mut Html, bool)>,
-  pending: Vec<PendItem>,
+  pending: Vec<BlockingPendItem>,
   err: Option<SsrError>,
 }
 impl<'a> BlockScan<'a> {
