@@ -182,8 +182,6 @@ struct LazyRequestData {
   app_state: OnceLock<Arc<AppStateMap>>,
   #[cfg(not(target_arch = "wasm32"))]
   named_routes: OnceLock<Arc<NamedRouteIndex>>,
-  #[cfg(not(target_arch = "wasm32"))]
-  matched_params: OnceLock<Arc<MatchedParams>>,
   #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
   decompression: OnceLock<Arc<RequestDecompressionConfig>>,
 }
@@ -200,6 +198,8 @@ struct RequestInner {
   remote_ip: Option<std::net::IpAddr>,
   lazy: OnceLock<Box<LazyRequestData>>,
   matched_route: OnceLock<Arc<RouteDescriptor>>,
+  #[cfg(not(target_arch = "wasm32"))]
+  matched_params: OnceLock<Arc<MatchedParams>>,
 }
 impl Clone for RequestInner {
   #[cold]
@@ -236,12 +236,14 @@ impl Clone for RequestInner {
         true
       }) | clone_once(&l.app_state, &lazy.app_state);
       #[cfg(not(target_arch = "wasm32"))]
-      let any = any | clone_once(&l.named_routes, &lazy.named_routes) | clone_once(&l.matched_params, &lazy.matched_params);
+      let any = any | clone_once(&l.named_routes, &lazy.named_routes);
       #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
       let any = any | clone_once(&l.decompression, &lazy.decompression);
       any.then(|| cloned.lazy.set(lazy));
     }
     clone_once(&self.matched_route, &cloned.matched_route);
+    #[cfg(not(target_arch = "wasm32"))]
+    clone_once(&self.matched_params, &cloned.matched_params);
     #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
     cloned.decompression_override.store(self.decompression_override.load(Ordering::Acquire), Ordering::Release);
     cloned
@@ -260,9 +262,10 @@ const TARGET_BYTE_LUT: [u8; 256] = {
   t
 };
 #[cfg(not(target_arch = "wasm32"))]
-enum RouteStep {
-  Params(MatchedParams),
-  Step { params: Option<Arc<MatchedParams>>, route: Option<Arc<RouteDescriptor>>, state: Option<Arc<AppStateMap>> },
+struct RouteStep {
+  params: Option<Arc<MatchedParams>>,
+  route: Option<Arc<RouteDescriptor>>,
+  state: Option<Arc<AppStateMap>>,
 }
 #[derive(Clone)]
 pub struct Request {
@@ -384,7 +387,7 @@ impl Request {
   #[inline]
   fn scoped_state(&self) -> Option<&AppStateMap> {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(RouteStep::Step { state: Some(s), .. }) = self.step.as_deref() {
+    if let Some(s) = self.step.as_deref().and_then(|s| s.state.as_deref()) {
       return Some(s);
     }
     None
@@ -447,11 +450,7 @@ impl Request {
   fn active_params(&self) -> Option<&MatchedParams> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-      match self.step.as_deref() {
-        Some(RouteStep::Params(p)) => Some(p),
-        Some(RouteStep::Step { params: Some(p), .. }) => Some(p),
-        _ => self.inner.lazy.get().and_then(|l| l.matched_params.get()).map(Arc::as_ref),
-      }
+      self.step.as_deref().and_then(|s| s.params.as_deref()).or_else(|| self.inner.matched_params.get().map(Arc::as_ref))
     }
     #[cfg(target_arch = "wasm32")]
     None
@@ -505,7 +504,7 @@ impl Request {
   }
   fn active_route(&self) -> Option<&Arc<RouteDescriptor>> {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(RouteStep::Step { route: Some(route), .. }) = self.step.as_deref() {
+    if let Some(route) = self.step.as_deref().and_then(|s| s.route.as_ref()) {
       return Some(route);
     }
     self.inner.matched_route.get()
@@ -701,38 +700,25 @@ impl Request {
     self.inner.lazy.get().and_then(|l| l.named_routes.get()).map_or_else(|| Err(NamedRouteIndex::unknown_route_err(name)), |idx| idx.url_for(name, params))
   }
   #[inline]
-  pub(crate) fn set_matched_route(&self, route: &Arc<RouteDescriptor>) {
-    let _ = self.inner.matched_route.get_or_init(|| Arc::clone(route));
-  }
-  #[cold]
-  #[inline(never)]
-  pub(crate) fn persist_step_params(&self, other: &Self) {
-    let params = match other.step.as_deref() {
-      Some(RouteStep::Params(p)) => Some(Arc::new(p.clone())),
-      Some(RouteStep::Step { params: Some(p), .. }) => Some(Arc::clone(p)),
-      _ => None,
-    };
-    if let Some(p) = params {
-      let _ = self.lazy().matched_params.set(p);
+  pub(crate) fn set_matched(&self, route: &Arc<RouteDescriptor>, params: Option<Arc<MatchedParams>>) {
+    if self.inner.matched_route.set(Arc::clone(route)).is_ok()
+      && let Some(p) = params
+    {
+      let _ = self.inner.matched_params.set(p);
     }
   }
   #[inline]
-  pub(crate) fn with_params(&self, params: MatchedParams) -> Self {
-    Self { inner: Arc::clone(&self.inner), step: Some(Arc::new(RouteStep::Params(params))) }
-  }
-  #[inline]
   pub(crate) fn with_step(&self, params: Option<Arc<MatchedParams>>, route: Option<Arc<RouteDescriptor>>, state: Option<Arc<AppStateMap>>) -> Self {
-    Self { inner: Arc::clone(&self.inner), step: Some(Arc::new(RouteStep::Step { params, route, state })) }
+    Self { inner: Arc::clone(&self.inner), step: Some(Arc::new(RouteStep { params, route, state })) }
   }
   #[inline]
   pub(crate) fn with_scoped_state(&self, state: Option<Arc<AppStateMap>>) -> Self {
     let Some(state) = state else { return self.clone() };
     let (params, route) = match self.step.as_deref() {
-      Some(RouteStep::Params(p)) => (Some(Arc::new(p.clone())), None),
-      Some(RouteStep::Step { params, route, .. }) => (params.clone(), route.clone()),
+      Some(s) => (s.params.clone(), s.route.clone()),
       None => (None, None),
     };
-    Self { inner: Arc::clone(&self.inner), step: Some(Arc::new(RouteStep::Step { params, route, state: Some(state) })) }
+    Self { inner: Arc::clone(&self.inner), step: Some(Arc::new(RouteStep { params, route, state: Some(state) })) }
   }
 
   #[inline]

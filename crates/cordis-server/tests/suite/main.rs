@@ -19,6 +19,8 @@ mod extractors_and_routing;
 #[cfg(not(target_arch = "wasm32"))]
 mod fixes_and_features;
 #[cfg(not(target_arch = "wasm32"))]
+mod params_cookies_tracing;
+#[cfg(not(target_arch = "wasm32"))]
 mod payload_slab;
 #[cfg(not(target_arch = "wasm32"))]
 mod routing_and_middleware;
