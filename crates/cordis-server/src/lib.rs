@@ -11,6 +11,22 @@ use std::{collections::HashMap, pin::Pin, sync::Arc};
 macro_rules! impl_from {
   ($($src:ty => $dst:ty : |$v:ident| $body:expr);* $(;)?) => { $(impl From<$src> for $dst { fn from($v: $src) -> Self { $body } })* };
 }
+macro_rules! impl_zeroize_on_drop {
+  ($ty:ty, |$s:ident| $body:expr) => {
+    impl zeroize::Zeroize for $ty {
+      fn zeroize(&mut self) {
+        let $s = self;
+        $body;
+      }
+    }
+    impl zeroize::ZeroizeOnDrop for $ty {}
+    impl Drop for $ty {
+      fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(self);
+      }
+    }
+  };
+}
 mod error;
 pub mod events;
 pub mod extract;

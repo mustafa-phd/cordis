@@ -463,15 +463,7 @@ impl RequestBuilder<'_> {
     two: [header, append_header, param];
     body_res: [#[cfg(feature = "json")] json, postcard, form]
   );
-  pub fn http1_only(self) -> Self {
-    self.http_version(HttpVersionPolicy::Http1Only)
-  }
-  pub fn http2_only(self) -> Self {
-    self.http_version(HttpVersionPolicy::Http2Only)
-  }
-  pub fn http2_prior_knowledge(self) -> Self {
-    self.http_version(HttpVersionPolicy::Http2PriorKnowledge)
-  }
+  http_version_setters!();
   pub fn params<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, pairs: I) -> Self {
     (self.req = self.req.params(pairs), self).1
   }

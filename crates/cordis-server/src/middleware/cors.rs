@@ -43,7 +43,6 @@ mod native {
     Any,
     Reflect,
     Exact(Box<str>, Option<HeaderValue>),
-    SmallList(Box<[(Box<str>, HeaderValue)]>),
     MapList(std::collections::HashMap<Box<str>, HeaderValue, cordis_core::FastBuildHasher>),
     Predicate(OriginPredicate),
   }
@@ -78,7 +77,6 @@ mod native {
           OriginPolicy::Any => CompiledOrigin::Any,
           OriginPolicy::Reflect => CompiledOrigin::Reflect,
           OriginPolicy::Exact(e) => CompiledOrigin::Exact(e.clone().into_boxed_str(), to_hv(&e)),
-          OriginPolicy::List(l) if l.len() <= 8 => CompiledOrigin::SmallList(pairs(l).collect()),
           OriginPolicy::List(l) => CompiledOrigin::MapList(pairs(l).collect()),
         },
       };
@@ -99,7 +97,6 @@ mod native {
       match &self.origin {
         CompiledOrigin::Any => Some(HeaderValue::from_static("*")),
         CompiledOrigin::Exact(e, hv) => (e.as_ref() == origin).then(|| hv.clone()).flatten(),
-        CompiledOrigin::SmallList(l) => l.iter().find_map(|(k, hv)| (k.as_ref() == origin).then(|| hv.clone())),
         CompiledOrigin::MapList(m) => m.get(origin).cloned(),
         CompiledOrigin::Reflect => validate_origin_hv(origin),
         CompiledOrigin::Predicate(pred) => {

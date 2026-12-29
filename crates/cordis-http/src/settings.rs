@@ -152,15 +152,7 @@ impl HttpConfig {
     nz: [effective_max_body_bytes => max_body_bytes = DEFAULT_MAX_BODY_BYTES, effective_max_decompression_ratio => max_decompression_ratio = DEFAULT_MAX_DECOMPRESSION_RATIO];
     alias: [with_tls => tls: HttpTlsConfig, with_proxy => proxy: ProxyConfig]
   );
-  pub fn http1_only(self) -> Self {
-    self.http_version(HttpVersionPolicy::Http1Only)
-  }
-  pub fn http2_only(self) -> Self {
-    self.http_version(HttpVersionPolicy::Http2Only)
-  }
-  pub fn http2_prior_knowledge(self) -> Self {
-    self.http_version(HttpVersionPolicy::Http2PriorKnowledge)
-  }
+  http_version_setters!();
   pub fn base_url(mut self, v: impl Into<String>) -> Self {
     (self.base_url = Some(v.into()), self).1
   }
@@ -255,15 +247,7 @@ impl RequestConfig {
     body_res: [#[cfg(feature = "json")] json, form]
   );
   header_patch_builders!(config.headers);
-  pub fn http1_only(self) -> Self {
-    self.http_version(HttpVersionPolicy::Http1Only)
-  }
-  pub fn http2_only(self) -> Self {
-    self.http_version(HttpVersionPolicy::Http2Only)
-  }
-  pub fn http2_prior_knowledge(self) -> Self {
-    self.http_version(HttpVersionPolicy::Http2PriorKnowledge)
-  }
+  http_version_setters!();
   pub fn base_url(mut self, v: impl Into<String>) -> Self {
     (self.config.base_url = Some(v.into()), self).1
   }
@@ -303,6 +287,15 @@ impl RequestConfig {
     (self.params.extend(url::form_urlencoded::parse(qs.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned()))), Ok(self)).1
   }
 }
+pub(crate) fn validate_unix_socket_path(uds: &str, has_proxy: bool) -> Result<(), &'static str> {
+  ensure!(!uds.is_empty(), "unix_socket path must not be empty");
+  ensure!(memchr::memchr(0, uds.as_bytes()).is_none(), "unix_socket path must not contain NUL bytes");
+  ensure!(!has_proxy, "unix_socket cannot be combined with proxy");
+  #[cfg(not(unix))]
+  return Err("unix_socket is only supported on Unix platforms");
+  #[cfg(unix)]
+  Ok(())
+}
 pub(crate) fn validate_http_config_full(config: &HttpConfig) -> Result<(Option<Url>, Option<Arc<CompiledProxy>>), ConfigValidationError> {
   let ve = |path: String, message: &str| ConfigValidationError { path, message: message.into() };
   let parsed_base_url =
@@ -315,11 +308,7 @@ pub(crate) fn validate_http_config_full(config: &HttpConfig) -> Result<(Option<U
   })?;
   let compiled_proxy = config.proxy.as_ref().map(CompiledProxy::compile).transpose()?;
   if let Some(uds) = &config.unix_socket {
-    ensure!(!uds.is_empty(), ve("unix_socket".into(), "unix_socket path must not be empty"));
-    ensure!(memchr::memchr(0, uds.as_bytes()).is_none(), ve("unix_socket".into(), "unix_socket path must not contain NUL bytes"));
-    ensure!(config.proxy.is_none(), ve("unix_socket".into(), "unix_socket cannot be combined with proxy"));
-    #[cfg(not(unix))]
-    return Err(ve("unix_socket".into(), "unix_socket is only supported on Unix platforms"));
+    validate_unix_socket_path(uds, config.proxy.is_some()).map_err(|msg| ve("unix_socket".into(), msg))?;
   }
   if let Some(tls) = &config.tls {
     tls.validate_version_bounds().map_err(|m| ve("tls".into(), m))?;

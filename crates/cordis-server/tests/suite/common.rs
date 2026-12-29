@@ -350,7 +350,7 @@ pub async fn inject_compressed_bytes(enc: CompressionEncoding, input: Bytes) -> 
     Ok(())
   });
   match srv.inject(Request::new("GET", "/b", hdrs(&[("accept-encoding", enc.as_str())]), None, BodyLimit::default())).await.body {
-    FinalizedBody::Bytes(b) => b,
+    FinalizedBody::Bytes(b) => cordis_http::native_to_bytes(b),
     _ => panic!("expected compressed FinalizedBody::Bytes"),
   }
 }

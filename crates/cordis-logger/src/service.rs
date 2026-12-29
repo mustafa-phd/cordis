@@ -539,20 +539,6 @@ impl LoggerService {
   pub fn sampled_dropped_count(&self) -> u64 {
     self.inner.sampled_dropped.0.load(Ordering::Relaxed)
   }
-  /// Evaluates sampling at an explicit `now_ms` timestamp.
-  /// Non-production test hook; disabled by default and gated behind `test-hooks`.
-  #[cfg(feature = "test-hooks")]
-  #[doc(hidden)]
-  pub fn check_sampling_at(&self, level: u8, target: &str, first_arg: Option<&LogValue>, now_ms: u64) -> bool {
-    let snap = self.inner.snapshot.0.load();
-    if let Some(sampler) = snap.sampler.as_ref()
-      && !sampler.allow_at(level, target, first_arg, now_ms)
-    {
-      self.inner.sampled_dropped.0.fetch_add(1, Ordering::Relaxed);
-      return false;
-    }
-    true
-  }
   fn make_logger(&self, mut name: String, level: Option<u8>) -> Logger {
     if name.len() > MAX_SPAN_NAME_BYTES {
       name.truncate(name.floor_char_boundary(MAX_SPAN_NAME_BYTES));

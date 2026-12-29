@@ -216,14 +216,7 @@ impl RequestBody {
   }
   #[cfg(feature = "json")]
   pub fn json<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      let mut w = NativeBytesWriter(ntex::util::BytesMut::with_capacity(128));
-      serde_json::to_writer(&mut w, v).map_err(|e| HttpError::config_error(format!("JSON encode: {e}")))?;
-      Ok(Self::native_bytes_with_content_type(w.0.freeze(), "application/json"))
-    }
-    #[cfg(target_arch = "wasm32")]
-    Ok(Self::bytes_with_content_type(serde_json::to_vec(v).map_err(|e| HttpError::config_error(format!("JSON encode: {e}")))?, "application/json"))
+    Ok(Self::encoded_bytes(serde_json::to_vec(v).map_err(|e| HttpError::config_error(format!("JSON encode: {e}")))?, "application/json"))
   }
 }
 #[derive(Debug, Clone, Default)]

@@ -5,7 +5,6 @@ pub use cordis_http::{CompressionEncoding, TlsVersion};
 pub use cordis_integrity::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use zeroize::{Zeroize, ZeroizeOnDrop};
 
 macro_rules! cfg_disabled { ($($t:ty),*) => { $(impl $t { pub fn disabled() -> Self { Self { enabled: false, ..Self::default() } } })* }; }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,23 +144,14 @@ impl std::fmt::Debug for ServerTlsConfig {
       .finish()
   }
 }
-impl Zeroize for ServerTlsConfig {
-  fn zeroize(&mut self) {
-    if let Some(ref mut k) = self.private_key_pem {
-      k.zeroize();
-    }
-    if let Some(ref mut k) = self.private_key_der {
-      k.zeroize();
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+impl_zeroize_on_drop!(ServerTlsConfig, |s| {
+  if let Some(ref mut k) = s.private_key_pem {
+    k.zeroize();
   }
-}
-impl ZeroizeOnDrop for ServerTlsConfig {}
-impl Drop for ServerTlsConfig {
-  fn drop(&mut self) {
-    self.zeroize();
+  if let Some(ref mut k) = s.private_key_der {
+    k.zeroize();
   }
-}
+});
 impl ServerTlsConfig {
   pub fn from_pem(c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
     let mut cfg = Self::default();

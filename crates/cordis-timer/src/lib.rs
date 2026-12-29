@@ -20,6 +20,24 @@ macro_rules! ret_if {
     }
   };
 }
+macro_rules! define_string_error {
+  ($(#[$meta:meta])* $vis:vis struct $name:ident;) => {
+    $(#[$meta])*
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+    $vis struct $name(String);
+    impl<'de> serde::Deserialize<'de> for $name {
+      fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        crate::cron::de_bounded_string::<4096, D>(d).map(Self)
+      }
+    }
+    impl std::fmt::Display for $name {
+      fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+      }
+    }
+    impl std::error::Error for $name {}
+  };
+}
 
 pub mod calendar;
 pub mod cron;

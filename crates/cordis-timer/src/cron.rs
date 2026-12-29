@@ -41,19 +41,9 @@ pub(crate) fn check_utc_offset(off: i32) -> Result<i32, CronError> {
 pub(crate) fn cron_err(msg: String) -> CronError {
   CronError(msg)
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CronError(String);
-impl<'de> Deserialize<'de> for CronError {
-  fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    de_bounded_string::<4096, D>(d).map(Self)
-  }
-}
-impl fmt::Display for CronError {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str(&self.0)
-  }
-}
-impl std::error::Error for CronError {}
+define_string_error!(
+  pub struct CronError;
+);
 #[derive(Clone, PartialEq, Eq)]
 enum ExprText {
   Inline(u8, [u8; 30]),
@@ -683,11 +673,7 @@ pub(crate) fn days_from_year_start_checked(year: i64) -> Option<i64> {
 }
 #[inline]
 fn days_from_year_start(year: i64) -> i64 {
-  let y = year - 1;
-  let era = div_euclid_pos(y, 400);
-  let yoe = (y - era * 400) as u64;
-  let doe = yoe * 365 + yoe / 4 - yoe / 100 + 306;
-  era * 146_097 + doe as i64 - 719_468
+  days_from_year_start_checked(year).unwrap_or_default()
 }
 fn parse_u32(s: &str, field: u8, full: &str) -> Result<u32, CronError> {
   (!s.starts_with('+')).then(|| s.parse::<u32>().ok()).flatten().ok_or_else(|| invalid_tok(full, field))
