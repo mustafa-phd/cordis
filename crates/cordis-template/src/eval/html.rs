@@ -137,20 +137,12 @@ pub(super) fn write_null(out: &mut HtmlOut<'_>, ctx: Option<EscapeContext>) -> R
 
 #[inline(always)]
 pub(super) fn push_i64_batched(n: i64, out: &mut HtmlOut<'_>) -> Result<(), TemplateError> {
-  let mut num = [0u8; 21];
-  let s = fmt_i64_buf(&mut num, n);
-  if s.len() <= out.budget.alloc_remaining {
-    out.budget.alloc_remaining -= s.len();
-    out.buf.push_str(s);
-    Ok(())
-  } else {
-    out.budget.alloc_exceeded(out.prog.span(out.span))
-  }
+  write_raw_charged(fmt_i64_buf(&mut [0u8; 21], n), false, out)
 }
 
 #[inline(always)]
 pub(super) fn write_i64(n: i64, out: &mut HtmlOut<'_>, ctx: Option<EscapeContext>) -> Result<(), TemplateError> {
-  if ctx == Some(EscapeContext::AttrUnquoted) { write_raw_charged(fmt_i64_buf(&mut [0u8; 21], n), true, out) } else { push_i64_batched(n, out) }
+  write_raw_charged(fmt_i64_buf(&mut [0u8; 21], n), ctx == Some(EscapeContext::AttrUnquoted), out)
 }
 
 #[inline]

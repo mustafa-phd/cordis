@@ -131,7 +131,6 @@ fn int_weight(n: i64) -> usize {
 fn str_weight(s: &str) -> usize {
   s.len().saturating_add(s.bytes().filter(|&b| b < 0x20).count().saturating_mul(5)).max(1)
 }
-#[cfg(not(feature = "json"))]
 fn fmt_bounded_value(val: &TemplateValue, depth: usize, f: &mut fmt::Formatter<'_>) -> fmt::Result {
   match val {
     TemplateValue::Null => f.write_str("Null"),
@@ -171,9 +170,6 @@ impl fmt::Display for TemplateValue {
       Self::Int(n) => write!(f, "{n}"),
       Self::Float(fl) => write!(f, "{fl}"),
       Self::String(s) => f.write_str(s),
-      #[cfg(feature = "json")]
-      Self::List(_) | Self::Map(_) => f.write_str(&self.to_json_string()),
-      #[cfg(not(feature = "json"))]
       Self::List(_) | Self::Map(_) => fmt_bounded_value(self, 0, f),
     }
   }

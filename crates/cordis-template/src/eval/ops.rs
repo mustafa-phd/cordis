@@ -140,28 +140,12 @@ impl<'b, 'a> Eval<'b, 'a> {
   }
   #[inline(always)]
   fn eval_child(&mut self, t: ChildTarget<'_>, props: Props<'_>, slots: Option<&SlotScope<'_>>, out: &mut SegBuf) -> Result<(), TemplateError> {
-    if t.1.max_slots == 0 && t.1.fm_bindings.is_empty() && t.0.prop_schema.is_empty() && self.depth < self.ctx.max_component_depth {
-      self.budget.check_cancelled(SourceSpan::default())?;
-      if t.1.root_batch.straight_line
-        && !self.raw_attr_mode
-        && self.budget.try_commit_batch(1 + u64::from(t.1.root_batch.static_fuel), t.1.root_batch.static_bytes as usize, usize::from(t.1.root_batch.max_depth))
-      {
-        return exec_straight_line(t.1.ops_slice(t.1.root_range), t.1, &EvalEnv { props, prop_schema: None, slots: &[] }, self.ctx.hosts, self.budget, &mut out.buf);
-      }
-      self.budget.charge_fuel(1, SourceSpan::default())?;
-      let scope = FrameScope(t.2, (t.3.is_none() && !t.0.imports.is_empty()).then(|| self.ctx.scoped_components.zip(t.2).and_then(|(sc, p)| sc.scope_map(p))).flatten());
-      self.depth += 1;
-      let env = EvalEnv { props, prop_schema: None, slots: &[] };
-      let res = self.exec_ops(t.1.ops_slice(t.1.root_range), EvalFrame { prog: t.1, scope, plan_node: t.3, env: &env, slots }, out);
-      self.depth -= 1;
-      return res;
-    }
     self.depth += 1;
     let res = self.eval_tpl(TplCall { target: t, props, slots }, out);
     self.depth -= 1;
     res
   }
-  #[inline]
+  #[inline(always)]
   pub(super) fn eval_tpl(&mut self, call: TplCall<'_>, out: &mut SegBuf) -> Result<(), TemplateError> {
     let ChildTarget(tpl, prog, cur_path, plan_node) = call.target;
     self.budget.check_cancelled(SourceSpan::default())?;
@@ -208,6 +192,14 @@ impl<'b, 'a> Eval<'b, 'a> {
       (item_slot as usize, index_slot.map(|s| s as usize).filter(|&s| s < slot_buf.len()), batch.straight_line && !self.raw_attr_mode, frame.prog.ops_slice(body));
     let has_item = item_idx < slot_buf.len();
     self.with_op_depth(sp, |e| {
+      let bind_iter = |slot_buf: &mut [SlotVal<'s>], idx: usize, elem: &'s TemplateValue| {
+        if let Some(s) = idx_slot {
+          slot_buf[s] = SlotVal::Int(idx as i64);
+        }
+        if has_item {
+          slot_buf[item_idx] = SlotVal::Ref(elem);
+        }
+      };
       let mut i = 0;
       while i < slice.len() {
         if can_batch {
@@ -215,12 +207,7 @@ impl<'b, 'a> Eval<'b, 'a> {
           if chunk > 0 {
             let (prog, hosts, buf) = (frame.prog, e.ctx.hosts, &mut out.buf);
             for elem in &slice[i..i + chunk] {
-              if let Some(s) = idx_slot {
-                slot_buf[s] = SlotVal::Int(i as i64);
-              }
-              if has_item {
-                slot_buf[item_idx] = SlotVal::Ref(elem);
-              }
+              bind_iter(slot_buf, i, elem);
               let iter_env = EvalEnv { props: frame.env.props, prop_schema: frame.env.prop_schema, slots: slot_buf };
               exec_straight_line(body_ops, prog, &iter_env, hosts, e.budget, buf)?;
               i += 1;
@@ -229,12 +216,7 @@ impl<'b, 'a> Eval<'b, 'a> {
           }
         }
         e.budget.charge_loop_iteration(sp)?;
-        if let Some(s) = idx_slot {
-          slot_buf[s] = SlotVal::Int(i as i64);
-        }
-        if has_item {
-          slot_buf[item_idx] = SlotVal::Ref(&slice[i]);
-        }
+        bind_iter(slot_buf, i, &slice[i]);
         let iter_env = EvalEnv { props: frame.env.props, prop_schema: frame.env.prop_schema, slots: slot_buf };
         e.exec_ops(body_ops, EvalFrame { env: &iter_env, ..frame }, out)?;
         i += 1;
@@ -514,24 +496,23 @@ impl<'b, 'a> Eval<'b, 'a> {
     }
     self.budget.charge_alloc(props.len().saturating_mul(std::mem::size_of::<(&str, Cow<'_, TemplateValue>)>()), SourceSpan::default())?;
     let mut pairs: Vec<(&str, Cow<'_, TemplateValue>)> = Vec::with_capacity(props.len());
-    if props.len() > 8 {
-      let mut idx_map: HashMap<&str, usize> = HashMap::with_capacity(props.len());
-      for &(kspan, ref v) in props {
-        let (k, val) = (frame.prog.pool_str(kspan), self.resolve_fast_prop_arg(frame.prog, v, frame.env, slot_slice)?);
-        if let Some(&pos) = idx_map.get(k) {
-          pairs[pos].1 = val;
-        } else {
-          idx_map.insert(k, pairs.len());
-          pairs.push((k, val));
-        }
-      }
-      return self.eval_child(target, Props::Slice(&pairs, Some(&idx_map)), slot_scope, out);
-    }
+    let mut idx_map: Option<HashMap<&str, usize>> = (props.len() > 8).then(|| HashMap::with_capacity(props.len()));
     for &(kspan, ref v) in props {
       let (k, val) = (frame.prog.pool_str(kspan), self.resolve_fast_prop_arg(frame.prog, v, frame.env, slot_slice)?);
-      if let Some((_, slot)) = pairs.iter_mut().find(|(ek, _)| *ek == k) { *slot = val } else { pairs.push((k, val)) }
+      if let Some(map) = idx_map.as_mut() {
+        if let Some(&pos) = map.get(k) {
+          pairs[pos].1 = val;
+        } else {
+          map.insert(k, pairs.len());
+          pairs.push((k, val));
+        }
+      } else if let Some((_, slot)) = pairs.iter_mut().find(|(ek, _)| *ek == k) {
+        *slot = val;
+      } else {
+        pairs.push((k, val));
+      }
     }
-    self.eval_child(target, Props::Slice(&pairs, None), slot_scope, out)
+    self.eval_child(target, Props::Slice(&pairs, idx_map.as_ref()), slot_scope, out)
   }
 }
 

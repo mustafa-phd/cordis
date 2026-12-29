@@ -246,22 +246,21 @@ fn http_validators_json_depth_and_template_value_bounds() {
     ("a".into(), TemplateValue::List(vec![TemplateValue::Null, TemplateValue::Bool(false), TemplateValue::Int(-5), TemplateValue::Float(f64::NAN), TemplateValue::from("x\"\\y\n\x00")])),
     ("b".into(), TemplateValue::Float(1.5)),
   ]));
+  assert_eq!(format!("{nested_sample}"), format!("{nested_sample:?}"));
+  let sample_list_disp = TemplateValue::List(vec![TemplateValue::Int(1)]);
+  assert_eq!(format!("{sample_list_disp}"), format!("{sample_list_disp:?}"));
+  let (mut d_list, mut d_map) = (TemplateValue::Int(7), TemplateValue::Int(7));
+  for _ in 0..(DEFAULT_MAX_JSON_DEPTH + 128) {
+    d_list = TemplateValue::List(vec![d_list]);
+    d_map = TemplateValue::Map(BTreeMap::from([("k".into(), d_map)]));
+  }
+  assert_eq!(format!("{d_list}"), format!("{}...{}", "List([".repeat(DEFAULT_MAX_JSON_DEPTH), "])".repeat(DEFAULT_MAX_JSON_DEPTH)));
+  assert_eq!(format!("{d_map}"), format!("{}...{}", "Map({\"k\": ".repeat(DEFAULT_MAX_JSON_DEPTH), "})".repeat(DEFAULT_MAX_JSON_DEPTH)));
   #[cfg(feature = "json")]
   {
-    assert_eq!(format!("{nested_sample}"), r#"{"a":[null,false,-5,null,"x\"\\y\n\u0000"],"b":1.5}"#);
-    let (mut d_list, mut d_map) = (TemplateValue::Int(7), TemplateValue::Int(7));
-    for _ in 0..(DEFAULT_MAX_JSON_DEPTH + 128) {
-      d_list = TemplateValue::List(vec![d_list]);
-      d_map = TemplateValue::Map(BTreeMap::from([("k".into(), d_map)]));
-    }
-    assert_eq!(format!("{d_list}"), format!("{}null{}", "[".repeat(DEFAULT_MAX_JSON_DEPTH), "]".repeat(DEFAULT_MAX_JSON_DEPTH)));
-    assert_eq!(format!("{d_map}"), format!("{}null{}", "{\"k\":".repeat(DEFAULT_MAX_JSON_DEPTH), "}".repeat(DEFAULT_MAX_JSON_DEPTH)));
-  }
-  #[cfg(not(feature = "json"))]
-  {
-    assert_eq!(format!("{nested_sample}"), format!("{nested_sample:?}"));
-    let sample_list_disp = TemplateValue::List(vec![TemplateValue::Int(1)]);
-    assert_eq!(format!("{sample_list_disp}"), format!("{sample_list_disp:?}"));
+    assert_eq!(nested_sample.to_json_string(), r#"{"a":[null,false,-5,null,"x\"\\y\n\u0000"],"b":1.5}"#);
+    assert_eq!(d_list.to_json_string(), format!("{}null{}", "[".repeat(DEFAULT_MAX_JSON_DEPTH), "]".repeat(DEFAULT_MAX_JSON_DEPTH)));
+    assert_eq!(d_map.to_json_string(), format!("{}null{}", "{\"k\":".repeat(DEFAULT_MAX_JSON_DEPTH), "}".repeat(DEFAULT_MAX_JSON_DEPTH)));
   }
 
   #[cfg(feature = "runtime")]
@@ -341,7 +340,7 @@ fn http_validators_json_depth_and_template_value_bounds() {
     assert_eq!(parsed["inf"], serde_json::Value::Null);
     assert_eq!(parsed["ninf"], serde_json::Value::Null);
     assert_eq!(parsed["nested"][1]["k"], serde_json::json!("v"));
-    assert_eq!(format!("{parity_val}"), parity_json);
+    assert_eq!(format!("{parity_val}"), format!("{parity_val:?}"));
   }
 }
 

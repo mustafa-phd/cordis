@@ -413,14 +413,12 @@ impl ResolvedCache {
     };
     self.all_version.fetch_add(1, AtomicOrdering::AcqRel);
     if let Some(second) = iter.next() {
-      let mut stack = [(path_shard_idx(first), first); 16];
+      let (mut stack, mut len, mut heap) = ([(path_shard_idx(first), first); 16], 2usize, Vec::new());
       stack[1] = (path_shard_idx(second), second);
-      let (mut len, mut heap) = (2usize, Vec::new());
       for p in iter {
         let pair = (path_shard_idx(p), p);
         if heap.is_empty() && len < stack.len() {
-          stack[len] = pair;
-          len += 1;
+          (stack[len], len) = (pair, len + 1);
         } else {
           if heap.is_empty() {
             heap.reserve(len + 8);
@@ -431,16 +429,9 @@ impl ResolvedCache {
       }
       let items: &mut [(usize, &Path)] = if heap.is_empty() { &mut stack[..len] } else { &mut heap };
       items.sort_unstable_by_key(|&(s, _)| s);
-      let mut i = 0;
-      while i < items.len() {
-        let shard_idx = items[i].0;
-        let start = i;
-        while i < items.len() && items[i].0 == shard_idx {
-          i += 1;
-        }
-        let group = &items[start..i];
+      for group in items.chunk_by(|a, b| a.0 == b.0) {
         self.invalidate_shard(
-          shard_idx,
+          group[0].0,
           |s| {
             for &(_, p) in group {
               s.unscoped.remove(p);

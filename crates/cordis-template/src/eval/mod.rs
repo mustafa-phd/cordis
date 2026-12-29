@@ -101,15 +101,19 @@ impl VmBudget {
   pub(super) fn alloc_exceeded(&mut self, sp: SourceSpan) -> Result<(), TemplateError> {
     (self.alloc_remaining = 0, Err(vm_err(VmErrorKind::AllocationLimitExceeded { limit: self.limits.max_allocations }, sp))).1
   }
-  #[inline]
-  pub fn charge_fuel(&mut self, units: u64, sp: SourceSpan) -> Result<(), TemplateError> {
+  #[inline(always)]
+  fn charge_fuel_lazy(&mut self, units: u64, sp: impl FnOnce() -> SourceSpan) -> Result<(), TemplateError> {
     match self.fuel_remaining.checked_sub(units) {
       Some(next) if next >= self.cancel_floor && (units != 0 || self.cancel_floor != u64::MAX) => {
         let _: () = self.fuel_remaining = next;
         Ok(())
       }
-      _ => self.charge_fuel_slow(units, sp),
+      _ => self.charge_fuel_slow(units, sp()),
     }
+  }
+  #[inline]
+  pub fn charge_fuel(&mut self, units: u64, sp: SourceSpan) -> Result<(), TemplateError> {
+    self.charge_fuel_lazy(units, || sp)
   }
   #[inline]
   pub fn charge_loop_iteration(&mut self, sp: SourceSpan) -> Result<(), TemplateError> {
@@ -138,14 +142,7 @@ impl VmBudget {
   }
   #[inline(always)]
   pub(super) fn charge_str_fuel_lazy(&mut self, len: usize, sp: impl FnOnce() -> SourceSpan) -> Result<(), TemplateError> {
-    let units = len.div_ceil(STR_CMP_CHUNK) as u64;
-    match self.fuel_remaining.checked_sub(units) {
-      Some(next) if next >= self.cancel_floor && (units != 0 || self.cancel_floor != u64::MAX) => {
-        let _: () = self.fuel_remaining = next;
-        Ok(())
-      }
-      _ => self.charge_fuel_slow(units, sp()),
-    }
+    self.charge_fuel_lazy(len.div_ceil(STR_CMP_CHUNK) as u64, sp)
   }
   pub(super) fn charge_loop_batch(&mut self, max_count: usize, fuel: u64, alloc: usize, max_depth: usize, sp: SourceSpan) -> Result<usize, TemplateError> {
     let avail = self.limits.max_loop_iterations.saturating_sub(self.loop_iterations);

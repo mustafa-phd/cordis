@@ -432,6 +432,27 @@ impl TemplateService {
     Self::call_scoped(scope, input, cancel, false)
   }
   #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn resolve_async_hooks(&self, ctx: Option<&CordisContext>) -> (Option<Scoped<RenderHead>>, Option<TemplateSlotResolverService>, bool, bool) {
+    let (head, resolver) = (self.resolve_render_head(ctx), self.resolve_slot_resolver(ctx));
+    let slots_active = self.has_async_slots() || resolver.as_ref().is_some_and(TemplateSlotResolverService::has_providers);
+    let head_active = head.as_deref().is_some_and(RenderHead::has_active_hooks);
+    (head, resolver, slots_active, head_active)
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) async fn spawn_resolve_and_eval<T: Send + 'static>(
+    svc: Scoped<Self>, path: PathBuf, ns: Option<PathBuf>, render_opts: RenderOptions, slot_resolver: Option<TemplateSlotResolverService>, cancel: Option<Arc<AtomicBool>>,
+    render: impl FnOnce(&CompiledTemplate, &RenderContext) -> Result<T, TemplateError> + Send + 'static,
+  ) -> Result<(T, RenderContext), TemplateError> {
+    tokio::task::spawn_blocking(move || {
+      let (tpl, mut rc) = svc.resolve_with_context(&path, ns.as_deref(), render_opts)?;
+      rc.set_slot_resolver(slot_resolver);
+      rc.set_cancel_flag(cancel);
+      Ok((render(&tpl, &rc)?, rc))
+    })
+    .await
+    .map_err(|_| TemplateError::Render("template render task failed".into()))?
+  }
+  #[cfg(not(target_arch = "wasm32"))]
   pub async fn render_scoped_with_permit_and_cancel(
     scope: &Scoped<Self>, ctx: Option<&CordisContext>, input: TemplateRequest, permit: tokio::sync::OwnedSemaphorePermit, cancel: Arc<AtomicBool>,
   ) -> Result<TemplateResponse, TemplateError> {
@@ -440,24 +461,18 @@ impl TemplateService {
       render::{finish_html_with_head, resolve_async_segments_body},
     };
     let (path, ns) = resolve_scoped_entry(scope, &input.path)?;
-    let (head, resolver) = (scope.resolve_render_head(ctx), scope.resolve_slot_resolver(ctx));
-    let slots_active = scope.has_async_slots() || resolver.as_ref().is_some_and(TemplateSlotResolverService::has_providers);
-    let head_active = head.as_deref().is_some_and(RenderHead::has_active_hooks);
+    let (head, resolver, slots_active, head_active) = scope.resolve_async_hooks(ctx);
     if !slots_active && !head_active {
       let (svc, cancel_cl) = (scope.clone(), Arc::clone(&cancel));
       return tokio::task::spawn_blocking(move || Self::call_with_permit_and_cancel(&svc, input, permit, cancel_cl)).await.map_err(|_| TemplateError::Render("template render task failed".into()))?;
     }
     let opts = scope.request_opts()?;
     let page_title = extract_page_title(&input.props, head_active);
-    let (svc, props, render_opts, active_resolver, cancel_bg) = (scope.clone(), input.props, opts.clone(), slots_active.then_some(resolver).flatten(), Arc::clone(&cancel));
-    let (digest, seg_buf, rc) = tokio::task::spawn_blocking(move || {
-      let (tpl, mut rc) = svc.resolve_with_context(&path, ns.as_deref(), render_opts)?;
-      rc.set_slot_resolver(active_resolver);
-      rc.set_cancel_flag(Some(cancel_bg));
-      Ok::<_, TemplateError>((tpl.hash, eval_root(&tpl, &props, &rc.eval_ctx(), slots_active)?, rc))
+    let props = input.props;
+    let ((digest, seg_buf), rc) = Self::spawn_resolve_and_eval(scope.clone(), path, ns, opts.clone(), slots_active.then_some(resolver).flatten(), Some(cancel), move |tpl, rc| {
+      Ok((tpl.hash, eval_root(tpl, &props, &rc.eval_ctx(), slots_active)?))
     })
-    .await
-    .map_err(|_| TemplateError::Render("template render task failed".into()))??;
+    .await?;
     let head_fut = collect_head_nodes(&input.path, head.as_ref(), page_title, &opts);
     let (body_html, nodes) = futures_util::future::try_join(resolve_async_segments_body(seg_buf, &rc), head_fut).await?;
     let final_opts = rc.options;

@@ -2,8 +2,8 @@ use super::{
   FALLBACK, IN_FLIGHT_SMALL_CAP, ISLAND_RUNTIME_BODY, MAX_BLOCKING_DEPTH, Pend, PendItem, SWAP_RUNTIME_BODY, StreamCore, SuspFut, To, apply_doc_splices, assemble_sync_final, assemble_with_root_attrs,
   attrs_empty, check_aborted, check_max_bytes, err_fallback_str, find_closing_tail_start, limit_err, make_to, maybe_append_tail_scripts, merge_attrs, remaining, slot_index, slot_set, slot_take,
   tail_scripts_extra, valid_nonce, validate_bootstrap,
-  walk::{BufferedWalk, HeadShell, HeadState, OooWalk, Seg, WalkBudget, WithTmpl, initial_capacity, push_segs_front, segs_bytes, shell_bytes, take_single_html, walk_with_sink},
-  write_root_attr_tpls, write_script, write_swap_rc_call, write_tpl_open,
+  walk::{BufferedWalk, HeadShell, HeadState, OooWalk, Seg, WalkBudget, WithTmpl, initial_capacity, push_segs_front, segs_bytes, shell_bytes, take_single_html, walk_body_then_head, walk_with_sink},
+  write_bootstrap_scripts, write_root_attr_tpls, write_script, write_swap_rc_call, write_tpl_open,
 };
 use crate::{
   error::SsrError,
@@ -702,54 +702,71 @@ impl StreamEngine {
     }
   }
   fn init_ooo_core(html: Html, mut core: StreamCore) -> Result<Self, SsrError> {
-    let (mut body, mut hs, mut pend) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), (Vec::new(), core.base_id));
+    let (mut pend, mut head_pend_start) = ((Vec::new(), core.base_id), 0usize);
     let mut budget = WalkBudget::new(0, core.opts.max_output_bytes, core.opts.max_suspense_boundaries);
     let id_prefix = core.id_prefix.clone();
-    walk_with_sink::<_, _, _, true>(
-      [html],
-      &mut body,
-      &mut core.island_emitted,
-      valid_nonce(core.opts.nonce.as_deref()),
-      &mut budget,
-      &mut OooWalk { head: Some(&mut hs), pend: Some(&mut pend), id_prefix: &id_prefix },
-      (),
-    );
-    budget.check_err()?;
-    validate_bootstrap(&core.opts)?;
-    let (pre_len, (hoisted_nodes, root_attrs)) = (shell_bytes(&hs.shell), hs.hoisted.finish(Some(&mut core.head_keys)));
-    core.synthesize_links_with(Some(&hoisted_nodes));
-    core.synthesize_links_with(None);
-    let mut head_html = String::with_capacity(if hoisted_nodes.is_empty() { 0 } else { 256 });
-    budget.set_base_bytes(pre_len.saturating_add(body.len()));
-    let head_pend_start = pend.0.len();
-    walk_with_sink::<_, _, _, true>(
-      hoisted_nodes,
-      &mut head_html,
-      &mut core.island_emitted,
-      valid_nonce(core.opts.nonce.as_deref()),
-      &mut budget,
-      &mut OooWalk { head: None, pend: Some(&mut pend), id_prefix: &id_prefix },
-      (),
-    );
-    budget.check_err()?;
+    let nonce_owned = valid_nonce(core.opts.nonce.as_deref()).map(str::to_owned);
+    let (opts_ref, link_headers, has_island, head_keys) = (&core.opts, &mut core.link_headers, &mut core.island_emitted, &mut core.head_keys);
+    let (shell, head_html, mut body, root_attrs) = walk_body_then_head(
+      html,
+      nonce_owned.as_deref(),
+      (&mut budget, has_island, head_keys),
+      &mut pend,
+      (
+        |pend, html, hs, body, hi, n, b| walk_with_sink::<_, _, _, true>([html], body, hi, n, b, &mut OooWalk { head: Some(hs), pend: Some(pend), id_prefix: &id_prefix }, ()),
+        |pend, hoisted| {
+          validate_bootstrap(opts_ref)?;
+          if opts_ref.emit_link_headers {
+            let mut set = LinkHeaderSet::default();
+            set.collect(Some(hoisted), &opts_ref.bootstrap_scripts, &opts_ref.bootstrap_modules, |hdr| {
+              if opts_ref.response.append_validated_link_header(hdr.clone()) {
+                link_headers.push(hdr);
+              }
+            });
+          }
+          head_pend_start = pend.0.len();
+          Ok(())
+        },
+        |pend, hoisted, hh, hi, n, b| walk_with_sink::<_, _, _, true>(hoisted, hh, hi, n, b, &mut OooWalk { head: None, pend: Some(pend), id_prefix: &id_prefix }, ()),
+      ),
+    )?;
     core.mark_head_slots(&pend.0[head_pend_start..]);
     let ((pending, nid), has_island) = (pend, core.island_emitted);
     core.nid = nid;
     if pending.is_empty() {
       core.bootstrap_emitted = core.opts.has_bootstrap();
-      let init = assemble_sync_final(hs.shell, head_html, body, &root_attrs, has_island, Some(&core.opts))?;
+      let init = assemble_sync_final(shell, head_html, body, &root_attrs, has_island, Some(&core.opts))?;
       return Ok(Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), ..OooMode::default() }) });
     }
     let nonce = require_script_nonce(core.opts.nonce.as_deref(), core.opts.nonce_policy)?;
-    let mut open = String::with_capacity(nonce.map_or(8, |n| n.len() + 18));
-    write_script(&mut open, nonce, &[">"]);
+    let open = Self::make_script_open(nonce);
     let tail = find_closing_tail_start(&body).map(|idx| body.split_off(idx));
     let boot = core.opts.has_bootstrap().then_some(&core.opts);
     let extra = open.len() + SWAP_RUNTIME_BODY.len() + 9 + tail_scripts_extra(has_island, boot, nonce);
-    let (mut init, _) = assemble_with_root_attrs(hs.shell, head_html, body, &root_attrs, extra, core.opts.max_output_bytes)?;
-    init.extend([open.as_str(), SWAP_RUNTIME_BODY, "</script>"]);
-    core.bootstrap_emitted = boot.is_some();
-    maybe_append_tail_scripts(&mut init, has_island, boot, nonce, core.opts.nonce_policy)?;
+    let (mut init, _) = assemble_with_root_attrs(shell, head_html, body, &root_attrs, extra, core.opts.max_output_bytes)?;
+    Self::append_ooo_scripts(&mut core, &mut init, &open, true, has_island);
+    Self::finish_ooo_pending(core, init, tail, open, pending)
+  }
+  pub(super) fn make_script_open(nonce: Option<&str>) -> String {
+    let mut open = String::with_capacity(nonce.map_or(8, |n| n.len() + 18));
+    write_script(&mut open, nonce, &[">"]);
+    open
+  }
+  pub(super) fn append_ooo_scripts(core: &mut StreamCore, init: &mut String, open: &str, has_slots: bool, has_island: bool) {
+    if has_slots {
+      init.extend([open, SWAP_RUNTIME_BODY, "</script>"]);
+      core.swap_emitted = true;
+    }
+    if has_island {
+      init.extend([open, ISLAND_RUNTIME_BODY, "</script>"]);
+      core.island_emitted = true;
+    }
+    core.bootstrap_emitted = core.opts.has_bootstrap();
+    if core.bootstrap_emitted {
+      write_bootstrap_scripts(init, valid_nonce(core.opts.nonce.as_deref()), &core.opts);
+    }
+  }
+  pub(super) fn finish_ooo_pending(mut core: StreamCore, init: String, tail: Option<String>, open: String, pending: Vec<PendItem>) -> Result<Self, SsrError> {
     core.account_bytes(init.len())?;
     let mut act = Vec::new();
     core.spawn(pending, Some(&mut act));
@@ -846,18 +863,9 @@ impl<'a> BlockScan<'a> {
     if depth > MAX_BLOCKING_DEPTH {
       return self.fail("blocking traversal depth", MAX_BLOCKING_DEPTH);
     }
+    let is_target = matches!(node, Html::Blocking(..)) || (self.resolve_suspense && matches!(node, Html::Suspense(..)));
     match node {
-      Html::Blocking(err_fb, fut) => {
-        if self.total >= self.max_susp {
-          return self.fail("suspense boundaries", self.max_susp as usize);
-        }
-        let id = self.total;
-        self.total += 1;
-        self.pending.push((id, err_fb.as_mut().map(|b| std::mem::replace(b.as_mut(), Html::Empty)), std::mem::replace(fut, Box::pin(std::future::pending()))));
-        self.targets.push((node, in_fb));
-        true
-      }
-      Html::Suspense(_, err_fb, fut) if self.resolve_suspense => {
+      Html::Blocking(err_fb, fut) | Html::Suspense(_, err_fb, fut) if is_target => {
         if self.total >= self.max_susp {
           return self.fail("suspense boundaries", self.max_susp as usize);
         }

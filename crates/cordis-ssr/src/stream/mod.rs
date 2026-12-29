@@ -89,9 +89,16 @@ pub(super) fn splice_one(src: &str, span: Option<(usize, usize)>, a: &AttrCollec
   *base = base.saturating_sub(e - s).saturating_add(rep.len());
   Ok(Some((s, e, rep)))
 }
-pub(super) fn splice_html_in_place(s: &mut String, a: &AttrCollector, base: &mut usize, max: Option<usize>) -> Result<bool, SsrError> {
+fn splice_html_tracked(s: &mut String, a: &AttrCollector, base: &mut usize, max: Option<usize>, on_splice: impl FnOnce(usize, usize, usize)) -> Result<bool, SsrError> {
   let span = (!a.entries.is_empty()).then(|| find_doc_markers(s, false, true, false).1).flatten();
-  Ok(splice_one(s, span, a, base, max)?.inspect(|(st, en, rep)| s.replace_range(*st..*en, rep)).is_some())
+  Ok(
+    splice_one(s, span, a, base, max)?
+      .inspect(|(st, en, rep)| {
+        s.replace_range(*st..*en, rep);
+        on_splice(*st, *en - *st, rep.len());
+      })
+      .is_some(),
+  )
 }
 pub(super) fn write_script(out: &mut String, nonce: Option<&str>, tail: &[&str]) {
   out.push_str("<script");
@@ -224,9 +231,17 @@ pub(super) fn render_spliced_root_attrs(raw_span: &str, hoisted: &AttrCollector,
   }
   Ok(out)
 }
-pub(super) fn write_splices_sorted(src: &str, splices: &[(usize, usize, &str)], out: &mut String) {
+pub(super) trait SpliceTrack {
+  fn on_pre_splice(&mut self, _s: usize, _old_len: usize, _new_len: usize) {}
+  fn on_body_splice(&mut self, _s: usize, _old_len: usize, _new_len: usize) {}
+  fn on_join_pre(&mut self, _head_base: usize, _body_base: usize) {}
+  fn on_final_splice(&mut self, _s: usize, _old_len: usize, _new_len: usize) {}
+  fn on_doc_splices(&mut self, _splices: &[(usize, usize, &str, bool)]) {}
+}
+impl SpliceTrack for () {}
+fn write_splices_sorted(src: &str, splices: &[(usize, usize, &str, bool)], out: &mut String) {
   let mut pos = 0;
-  for &(s, e, rep) in splices {
+  for &(s, e, rep, _) in splices {
     if s >= pos {
       out.extend([&src[pos..s], rep]);
       pos = e;
@@ -247,27 +262,35 @@ fn finish_prefix_splice(mut dst: String, cut: usize, mut prefix: String, prefix_
     prefix
   }
 }
-pub(super) fn apply_doc_splices(mut post: String, mut head_html: String, attrs: &[AttrCollector; 2], extra: usize, max_output_bytes: Option<usize>) -> Result<(String, [bool; 2]), SsrError> {
+pub(super) fn apply_doc_splices(post: String, head_html: String, attrs: &[AttrCollector; 2], extra: usize, max_output_bytes: Option<usize>) -> Result<(String, [bool; 2]), SsrError> {
+  apply_doc_splices_tracked(post, head_html, attrs, extra, max_output_bytes, &mut ())
+}
+fn apply_doc_splices_tracked<T: SpliceTrack>(
+  mut post: String, mut head_html: String, attrs: &[AttrCollector; 2], extra: usize, max_output_bytes: Option<usize>, track: &mut T,
+) -> Result<(String, [bool; 2]), SsrError> {
   let (head_pos, html_span, body_span) = find_doc_markers(&post, !head_html.is_empty(), !attrs[0].entries.is_empty(), !attrs[1].entries.is_empty());
   let mut base = post.len().saturating_add(head_html.len());
   let (html_rep, body_rep) = (splice_one(&post, html_span, &attrs[0], &mut base, max_output_bytes)?, splice_one(&post, body_span, &attrs[1], &mut base, max_output_bytes)?);
-  let (mut splices, mut n) = ([(0usize, 0usize, ""); 3], 0);
-  for s in head_pos.map(|hp| (hp, hp, head_html.as_str())).into_iter().chain([&html_rep, &body_rep].into_iter().flatten().map(|r| (r.0, r.1, r.2.as_str()))) {
+  let (mut splices, mut n) = ([(0usize, 0usize, "", false); 3], 0);
+  for s in head_pos.map(|hp| (hp, hp, head_html.as_str(), true)).into_iter().chain([&html_rep, &body_rep].into_iter().flatten().map(|r| (r.0, r.1, r.2.as_str(), false))) {
     (splices[n], n) = (s, n + 1);
   }
   let res = if n == 0 {
     post.reserve(extra);
     post
-  } else if n == 1 && head_pos == Some(0) && post.capacity() < post.len() + head_html.len() + extra {
-    head_html.reserve_exact(post.len() + extra);
-    head_html.push_str(&post);
-    head_html
   } else {
     let sl = &mut splices[..n];
-    sl.sort_unstable_by_key(|&(s, e, _)| (s, e));
-    let (new_len, max_end) = sl.iter().fold((post.len(), 0usize), |(nl, me), &(s, e, rep)| (nl.saturating_sub(e - s).saturating_add(rep.len()), me.max(e)));
-    let prefix_add = new_len.saturating_sub(post.len() - max_end);
-    finish_prefix_splice(post, max_end, String::new(), prefix_add, extra, |pre, out| write_splices_sorted(pre, sl, out))
+    sl.sort_unstable_by_key(|&(s, e, _, _)| (s, e));
+    track.on_doc_splices(sl);
+    if n == 1 && head_pos == Some(0) && post.capacity() < post.len() + head_html.len() + extra {
+      head_html.reserve_exact(post.len() + extra);
+      head_html.push_str(&post);
+      head_html
+    } else {
+      let (new_len, max_end) = sl.iter().fold((post.len(), 0usize), |(nl, me), &(s, e, rep, _)| (nl.saturating_sub(e - s).saturating_add(rep.len()), me.max(e)));
+      let prefix_add = new_len.saturating_sub(post.len() - max_end);
+      finish_prefix_splice(post, max_end, String::new(), prefix_add, extra, |pre, out| write_splices_sorted(pre, sl, out))
+    }
   };
   Ok((res, [html_rep.is_some(), body_rep.is_some()]))
 }
@@ -286,13 +309,23 @@ fn write_root_attr_tpls(id: u64, user_prefix: &str, attrs: &[AttrCollector; 2], 
   }
 }
 pub(super) fn assemble_with_root_attrs(
-  (pre, close_tag): HeadShell, head_html: String, body: String, attrs: &[AttrCollector; 2], extra: usize, max_output_bytes: Option<usize>,
+  shell: HeadShell, head_html: String, body: String, attrs: &[AttrCollector; 2], extra: usize, max_output_bytes: Option<usize>,
 ) -> Result<(String, [bool; 2]), SsrError> {
-  let Some(mut p) = pre else { return apply_doc_splices(body, head_html, attrs, extra, max_output_bytes) };
+  assemble_with_root_attrs_tracked(shell, head_html, body, attrs, extra, max_output_bytes, &mut ())
+}
+pub(super) fn assemble_with_root_attrs_tracked<T: SpliceTrack>(
+  (pre, close_tag): HeadShell, head_html: String, body: String, attrs: &[AttrCollector; 2], extra: usize, max_output_bytes: Option<usize>, track: &mut T,
+) -> Result<(String, [bool; 2]), SsrError> {
+  let Some(mut p) = pre else { return apply_doc_splices_tracked(body, head_html, attrs, extra, max_output_bytes, track) };
   let close_len = close_tag.map_or(0, |t| t.len() + 3);
   let mut base = p.len().saturating_add(head_html.len()).saturating_add(close_len).saturating_add(body.len());
-  let mut hs = splice_html_in_place(&mut p, &attrs[0], &mut base, max_output_bytes)?;
+  let mut hs = splice_html_tracked(&mut p, &attrs[0], &mut base, max_output_bytes, |s, old, new| track.on_pre_splice(s, old, new))?;
   let body_splice = splice_one(&body, (!attrs[1].entries.is_empty()).then(|| find_doc_markers(&body, false, false, true).2).flatten(), &attrs[1], &mut base, max_output_bytes)?;
+  if let Some((s, e, ref rep)) = body_splice {
+    track.on_body_splice(s, e - s, rep.len());
+  }
+  let head_base = p.len();
+  track.on_join_pre(head_base, head_base + head_html.len() + close_len);
   let (bs, (body_cut, body_rep_len)) = (body_splice.is_some(), body_splice.as_ref().map_or((0, 0), |(s, e, r)| (*e, s + r.len())));
   let mut res = finish_prefix_splice(body, body_cut, p, head_html.len() + close_len + body_rep_len, extra, |pre_body, out| {
     out.push_str(&head_html);
@@ -305,7 +338,7 @@ pub(super) fn assemble_with_root_attrs(
   });
   if !hs {
     let mut res_len = res.len();
-    hs = splice_html_in_place(&mut res, &attrs[0], &mut res_len, max_output_bytes)?;
+    hs = splice_html_tracked(&mut res, &attrs[0], &mut res_len, max_output_bytes, |s, old, new| track.on_final_splice(s, old, new))?;
   }
   Ok((res, [hs, bs]))
 }
@@ -505,15 +538,16 @@ pub fn render_stream_with_options(html: Html, opts: RenderOptions) -> HtmlStream
   let (mode, to, cbs) = (opts.streaming_mode, make_to(&opts), opts.clone());
   stream_from_engine(StreamEngine::try_new_owned(html, opts, mode, 0, to), (&cbs,))
 }
+pub(super) fn notify_prepare_err(opts: &RenderOptions, e: SsrError) -> SsrError {
+  opts.notify_error(&e);
+  opts.notify_shell_error(&e);
+  e
+}
 pub async fn prepare_stream_with_options(mut html: Html, opts: RenderOptions) -> Result<PreparedStream, SsrError> {
-  let fail = |e: SsrError| {
-    opts.notify_error(&e);
-    opts.notify_shell_error(&e);
-    e
-  };
-  check_aborted(opts.abort_signal.as_ref()).map_err(fail)?;
+  check_aborted(opts.abort_signal.as_ref()).map_err(|e| notify_prepare_err(&opts, e))?;
   let to = make_to(&opts);
   let shell_to = shell_timeout_to(to, &opts);
-  let eng = resolve_blocking_slice(&mut html, &opts, shell_to).await.and_then(|n| StreamEngine::try_new_owned(html, opts.clone(), opts.streaming_mode, n, to)).map_err(fail)?;
+  let eng =
+    resolve_blocking_slice(&mut html, &opts, shell_to).await.and_then(|n| StreamEngine::try_new_owned(html, opts.clone(), opts.streaming_mode, n, to)).map_err(|e| notify_prepare_err(&opts, e))?;
   Ok(PreparedStream::from_engine(eng, opts))
 }

@@ -1,9 +1,8 @@
 use super::{
-  HtmlStream, ISLAND_RUNTIME_BODY, PendItem, PreparedStream, SWAP_RUNTIME_BODY, StreamCore, SuspFut, To, check_aborted, check_max_bytes,
+  HtmlStream, PendItem, PreparedStream, SWAP_RUNTIME_BODY, SpliceTrack, StreamCore, SuspFut, To, assemble_with_root_attrs_tracked, check_aborted, check_max_bytes,
   engine::{EngineMode, InOrderMode, OooMode, StreamEngine, resolve_blocking_slice_inner},
-  find_closing_tail_start, limit_err, make_to, shell_timeout_to, slot_index, slot_set, splice_one, stream_from_engine, tail_scripts_extra, valid_nonce, validate_bootstrap,
-  walk::{HeadShell, HeadState, Seg, TmplSink, WalkBudget, WalkMode, hoist_or_flatten_head, initial_capacity, segs_bytes, shell_bytes, walk_with_sink},
-  write_bootstrap_scripts, write_script, write_splices_sorted, write_tpl_open,
+  find_closing_tail_start, limit_err, make_to, notify_prepare_err, shell_timeout_to, slot_index, slot_set, stream_from_engine, tail_scripts_extra, valid_nonce, validate_bootstrap,
+  walk::{HeadShell, HeadState, Seg, TmplSink, WalkBudget, WalkMode, alloc_slot_id, emit_slot_marker, hoist_or_flatten_head, segs_bytes, walk_body_then_head, walk_with_sink},
 };
 use crate::{
   error::SsrError,
@@ -12,11 +11,15 @@ use crate::{
   html::{Attrs, Html, raw},
   http::{is_valid_http_field_value, is_valid_same_origin_link_header},
   response::{DEFAULT_MAX_HEADER_VALUE_BYTES, DEFAULT_MAX_OUTPUT_BYTES, NoncePolicy, RenderOptions, StreamingMode, is_valid_identifier_prefix, require_script_nonce, validate_identifier_prefix},
-  scan::{TemplateScanState, find_doc_markers},
 };
 use cordis_integrity::InlineMap;
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, collections::VecDeque, future::Future, prelude::v1::*};
+use std::{
+  borrow::Cow,
+  collections::{HashSet, VecDeque},
+  future::Future,
+  prelude::v1::*,
+};
 
 #[derive(Default)]
 struct FallbackWalk {
@@ -45,6 +48,7 @@ impl WalkMode for FallbackWalk {
 struct PrerenderWalk<'a> {
   head: Option<&'a mut HeadState>,
   slots: &'a mut Vec<PostponedSlot>,
+  seen_keys: &'a mut HashSet<String>,
   nid: &'a mut u64,
   is_head: bool,
   id_prefix: &'a str,
@@ -52,6 +56,11 @@ struct PrerenderWalk<'a> {
   pre_slot_count: usize,
   pre_nonce_offsets: Vec<usize>,
   nonce_offsets: Vec<usize>,
+}
+impl<'a> PrerenderWalk<'a> {
+  fn new(head: Option<&'a mut HeadState>, slots: &'a mut Vec<PostponedSlot>, seen_keys: &'a mut HashSet<String>, nid: &'a mut u64, is_head: bool, id_prefix: &'a str) -> Self {
+    Self { head, slots, seen_keys, nid, is_head, id_prefix, slot_depth: 0, pre_slot_count: 0, pre_nonce_offsets: Vec::new(), nonce_offsets: Vec::new() }
+  }
 }
 impl WalkMode for PrerenderWalk<'_> {
   const TRACK_NONCES: bool = true;
@@ -92,15 +101,11 @@ impl WalkMode for PrerenderWalk<'_> {
     if budget.rawtext_depth != 0 || self.slot_depth != 0 {
       return Some((Some(fb), None));
     }
-    if !budget.check_suspense(*self.nid) {
+    if self.seen_keys.contains(key.as_ref()) {
+      budget.err.get_or_insert_with(|| SsrError::Codec(format!("duplicate postponed slot key: {key}")));
       return None;
     }
-    let id = *self.nid;
-    let Some(next) = id.checked_add(1).filter(|_| usize::try_from(id).is_ok()) else {
-      budget.fail_limit("suspense boundaries", usize::MAX);
-      return None;
-    };
-    *self.nid = next;
+    let id = alloc_slot_id(self.nid, budget)?;
     let (error_fallback_html, error_fallback_nonce_offsets, error_fallback_has_island) = if let Some(efb) = err_fb {
       let mut fb_html = String::new();
       let mut fb_island = false;
@@ -116,10 +121,10 @@ impl WalkMode for PrerenderWalk<'_> {
       (None, Vec::new(), false)
     };
     let start = out.len();
-    let suffix = if tmpl.state().is_some_and(TemplateScanState::in_foreign) { "\"/>" } else { "\"></template>" };
-    let prefix = self.id_prefix;
-    tmpl.emit_ok(out, None, false, |o| write_tpl_open(o, "cordis-s-", prefix, id, Some("data-cordis-s"), suffix));
-    self.slots.push(PostponedSlot { id, key: key.into_owned(), is_head: self.is_head, prelude_span: (start, start), error_fallback_html, error_fallback_nonce_offsets, error_fallback_has_island });
+    emit_slot_marker(tmpl, out, self.id_prefix, id);
+    let key = key.into_owned();
+    self.seen_keys.insert(key.clone());
+    self.slots.push(PostponedSlot { id, key, is_head: self.is_head, prelude_span: (start, start), error_fallback_html, error_fallback_nonce_offsets, error_fallback_has_island });
     self.slot_depth += 1;
     Some((Some(fb), Some(id)))
   }
@@ -149,36 +154,23 @@ pub struct PostponedSlot {
   error_fallback_nonce_offsets: Vec<usize>,
   error_fallback_has_island: bool,
 }
-impl PostponedSlot {
-  #[inline]
-  pub fn id(&self) -> u64 {
-    self.id
-  }
-  #[inline]
-  pub fn key(&self) -> &str {
-    &self.key
-  }
-  #[inline]
-  pub fn is_head(&self) -> bool {
-    self.is_head
-  }
-  #[inline]
-  pub fn prelude_span(&self) -> (usize, usize) {
-    self.prelude_span
-  }
-  #[inline]
-  pub fn error_fallback_html(&self) -> Option<&str> {
-    self.error_fallback_html.as_deref()
-  }
-  #[inline]
-  pub fn error_fallback_nonce_offsets(&self) -> &[usize] {
-    &self.error_fallback_nonce_offsets
-  }
-  #[inline]
-  pub fn error_fallback_has_island(&self) -> bool {
-    self.error_fallback_has_island
-  }
+macro_rules! impl_getters {
+  ($ty:ty { $( $field:ident : $kind:ident -> $ret:ty ),* $(,)? }) => {
+    impl $ty { $( impl_getters!(@one $field, $kind, $ret); )* }
+  };
+  (@one $f:ident, copy, $ret:ty) => { #[inline] pub fn $f(&self) -> $ret { self.$f } };
+  (@one $f:ident, ref, $ret:ty) => { #[inline] pub fn $f(&self) -> $ret { &self.$f } };
+  (@one $f:ident, opt, $ret:ty) => { #[inline] pub fn $f(&self) -> $ret { self.$f.as_deref() } };
 }
+impl_getters!(PostponedSlot {
+  id: copy -> u64,
+  key: ref -> &str,
+  is_head: copy -> bool,
+  prelude_span: copy -> (usize, usize),
+  error_fallback_html: opt -> Option<&str>,
+  error_fallback_nonce_offsets: ref -> &[usize],
+  error_fallback_has_island: copy -> bool,
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostponedState {
@@ -206,43 +198,18 @@ fn validate_nonce_offsets(html: &str, offsets: &[usize], msg: &str) -> Result<()
   Ok(())
 }
 
+impl_getters!(PostponedState {
+  prelude: ref -> &str,
+  tail: opt -> Option<&str>,
+  slots: ref -> &[PostponedSlot],
+  nonce_offsets: ref -> &[usize],
+  has_island: copy -> bool,
+  link_headers: ref -> &[String],
+  emitted_bytes: copy -> usize,
+  next_id: copy -> u64,
+  identifier_prefix: ref -> &str,
+});
 impl PostponedState {
-  #[inline]
-  pub fn prelude(&self) -> &str {
-    &self.prelude
-  }
-  #[inline]
-  pub fn tail(&self) -> Option<&str> {
-    self.tail.as_deref()
-  }
-  #[inline]
-  pub fn slots(&self) -> &[PostponedSlot] {
-    &self.slots
-  }
-  #[inline]
-  pub fn nonce_offsets(&self) -> &[usize] {
-    &self.nonce_offsets
-  }
-  #[inline]
-  pub fn has_island(&self) -> bool {
-    self.has_island
-  }
-  #[inline]
-  pub fn link_headers(&self) -> &[String] {
-    &self.link_headers
-  }
-  #[inline]
-  pub fn emitted_bytes(&self) -> usize {
-    self.emitted_bytes
-  }
-  #[inline]
-  pub fn next_id(&self) -> u64 {
-    self.next_id
-  }
-  #[inline]
-  pub fn identifier_prefix(&self) -> &str {
-    &self.identifier_prefix
-  }
   pub fn validate(&self) -> Result<(), SsrError> {
     if self.next_id != self.slots.len() as u64 {
       return Err(SsrError::Codec("invalid next_id in postponed state".into()));
@@ -251,10 +218,14 @@ impl PostponedState {
       return Err(SsrError::Codec("invalid identifier_prefix in postponed state".into()));
     }
     validate_nonce_offsets(&self.prelude, &self.nonce_offsets, "invalid nonce offset in postponed state")?;
+    let mut seen_keys: HashSet<&str> = HashSet::with_capacity(self.slots.len());
     let mut spans: Vec<(usize, usize)> = Vec::with_capacity(self.slots.len());
     for (idx, slot) in self.slots.iter().enumerate() {
       if slot.id != idx as u64 || usize::try_from(slot.id).is_err() {
         return Err(SsrError::Codec("invalid slot index in postponed state".into()));
+      }
+      if !seen_keys.insert(slot.key.as_str()) {
+        return Err(SsrError::Codec(format!("duplicate postponed slot key in postponed state: {}", slot.key)));
       }
       let (s, e) = slot.prelude_span;
       if s >= e || e > self.prelude.len() || !self.prelude.is_char_boundary(s) || !self.prelude.is_char_boundary(e) {
@@ -375,102 +346,74 @@ fn map_body_pos_through_splices(pos: usize, splices: &[(usize, usize, &str, bool
   (pos as isize + delta) as usize
 }
 
-fn assemble_prerender_prelude(
-  (pre, close_tag): HeadShell, (head_html, body): (String, String), attrs: &[AttrCollector; 2], (mut pre_offsets, head_offsets, mut body_offsets): (Vec<usize>, Vec<usize>, Vec<usize>),
-  slots: &mut [PostponedSlot], (pre_slot_end, body_slot_end): (usize, usize), max_output_bytes: Option<usize>,
-) -> Result<(String, Vec<usize>), SsrError> {
-  if let Some(mut p) = pre {
-    let close_len = close_tag.map_or(0, |t| t.len() + 3);
-    let mut base = p.len().saturating_add(head_html.len()).saturating_add(close_len).saturating_add(body.len());
-    let html_splice = (!attrs[0].entries.is_empty()).then(|| find_doc_markers(&p, false, true, false).1).flatten();
-    let mut hs = false;
-    if let Some((s, e, rep)) = splice_one(&p, html_splice, &attrs[0], &mut base, max_output_bytes)? {
-      p.replace_range(s..e, &rep);
-      shift_offsets(&mut pre_offsets, s, e - s, rep.len());
-      shift_spans(&mut slots[..pre_slot_end], s, e - s, rep.len());
-      hs = true;
-    }
-    let body_splice = splice_one(&body, (!attrs[1].entries.is_empty()).then(|| find_doc_markers(&body, false, false, true).2).flatten(), &attrs[1], &mut base, max_output_bytes)?;
-    if let Some((s, e, ref rep)) = body_splice {
-      shift_offsets(&mut body_offsets, s, e - s, rep.len());
-      shift_spans(&mut slots[pre_slot_end..body_slot_end], s, e - s, rep.len());
-    }
-    let head_base = p.len();
-    let body_base = head_base + head_html.len() + close_len;
-    let body_cut = body_splice.as_ref().map_or(0, |(_, e, _)| *e);
-    let body_rep_len = body_splice.as_ref().map_or(0, |(s, _, r)| s + r.len());
-    p.reserve_exact(head_html.len() + close_len + body_rep_len + (body.len() - body_cut));
-    p.push_str(&head_html);
-    if let Some(tag) = close_tag {
-      p.extend(["</", tag, ">"]);
-    }
-    if let Some((s, _, ref rep)) = body_splice {
-      p.extend([&body[..s], rep.as_str()]);
-    }
-    p.push_str(&body[body_cut..]);
-    add_span_base(&mut slots[body_slot_end..], head_base);
-    add_span_base(&mut slots[pre_slot_end..body_slot_end], body_base);
-    let mut offsets = Vec::with_capacity(pre_offsets.len() + head_offsets.len() + body_offsets.len());
-    offsets.extend(pre_offsets);
-    offsets.extend(head_offsets.into_iter().map(|o| head_base + o));
-    offsets.extend(body_offsets.into_iter().map(|o| body_base + o));
-    if !hs && !attrs[0].entries.is_empty() {
-      let mut res_len = p.len();
-      let span = find_doc_markers(&p, false, true, false).1;
-      if let Some((s, e, rep)) = splice_one(&p, span, &attrs[0], &mut res_len, max_output_bytes)? {
-        p.replace_range(s..e, &rep);
-        shift_offsets(&mut offsets, s, e - s, rep.len());
-        shift_spans(slots, s, e - s, rep.len());
+struct PrerenderTrack<'a> {
+  pre_offsets: Vec<usize>,
+  head_offsets: Vec<usize>,
+  body_offsets: Vec<usize>,
+  out_offsets: Vec<usize>,
+  slots: &'a mut [PostponedSlot],
+  pre_slot_end: usize,
+  body_slot_end: usize,
+  used_splices: bool,
+}
+impl SpliceTrack for PrerenderTrack<'_> {
+  fn on_pre_splice(&mut self, s: usize, old_len: usize, new_len: usize) {
+    shift_offsets(&mut self.pre_offsets, s, old_len, new_len);
+    shift_spans(&mut self.slots[..self.pre_slot_end], s, old_len, new_len);
+  }
+  fn on_body_splice(&mut self, s: usize, old_len: usize, new_len: usize) {
+    shift_offsets(&mut self.body_offsets, s, old_len, new_len);
+    shift_spans(&mut self.slots[self.pre_slot_end..self.body_slot_end], s, old_len, new_len);
+  }
+  fn on_join_pre(&mut self, head_base: usize, body_base: usize) {
+    add_span_base(&mut self.slots[self.body_slot_end..], head_base);
+    add_span_base(&mut self.slots[self.pre_slot_end..self.body_slot_end], body_base);
+    self.out_offsets = Vec::with_capacity(self.pre_offsets.len() + self.head_offsets.len() + self.body_offsets.len());
+    self.out_offsets.extend(&self.pre_offsets);
+    self.out_offsets.extend(self.head_offsets.iter().map(|&o| head_base + o));
+    self.out_offsets.extend(self.body_offsets.iter().map(|&o| body_base + o));
+    self.used_splices = true;
+  }
+  fn on_final_splice(&mut self, s: usize, old_len: usize, new_len: usize) {
+    shift_offsets(&mut self.out_offsets, s, old_len, new_len);
+    shift_spans(self.slots, s, old_len, new_len);
+  }
+  fn on_doc_splices(&mut self, splices: &[(usize, usize, &str, bool)]) {
+    self.out_offsets = Vec::with_capacity(self.body_offsets.len() + self.head_offsets.len());
+    let (mut bi, mut delta, mut head_base) = (0usize, 0isize, 0usize);
+    for &(s, e, rep, is_head) in splices {
+      while bi < self.body_offsets.len() && self.body_offsets[bi] < s {
+        self.out_offsets.push((self.body_offsets[bi] as isize + delta) as usize);
+        bi += 1;
       }
+      if is_head {
+        head_base = (s as isize + delta) as usize;
+        self.out_offsets.extend(self.head_offsets.iter().map(|&o| head_base + o));
+      }
+      while bi < self.body_offsets.len() && self.body_offsets[bi] < e {
+        bi += 1;
+      }
+      delta += rep.len() as isize - (e - s) as isize;
     }
-    return Ok((p, offsets));
-  }
-  let (head_pos, html_span, body_span) = find_doc_markers(&body, !head_html.is_empty(), !attrs[0].entries.is_empty(), !attrs[1].entries.is_empty());
-  let mut base = body.len().saturating_add(head_html.len());
-  let (html_rep, body_rep) = (splice_one(&body, html_span, &attrs[0], &mut base, max_output_bytes)?, splice_one(&body, body_span, &attrs[1], &mut base, max_output_bytes)?);
-  let mut splices: Vec<(usize, usize, &str, bool)> = Vec::with_capacity(3);
-  if let Some(hp) = head_pos {
-    splices.push((hp, hp, head_html.as_str(), true));
-  }
-  if let Some((s, e, ref r)) = html_rep {
-    splices.push((s, e, r.as_str(), false));
-  }
-  if let Some((s, e, ref r)) = body_rep {
-    splices.push((s, e, r.as_str(), false));
-  }
-  if splices.is_empty() {
-    return Ok((body, body_offsets));
-  }
-  splices.sort_unstable_by_key(|&(s, e, _, _)| (s, e));
-  let new_len = splices.iter().fold(body.len(), |nl, &(s, e, rep, _)| nl.saturating_sub(e - s).saturating_add(rep.len()));
-  let plain_splices: Vec<(usize, usize, &str)> = splices.iter().map(|&(s, e, r, _)| (s, e, r)).collect();
-  let mut res = String::with_capacity(new_len);
-  write_splices_sorted(&body, &plain_splices, &mut res);
-  let mut out_offsets = Vec::with_capacity(body_offsets.len() + head_offsets.len());
-  let (mut bi, mut delta, mut head_base) = (0usize, 0isize, 0usize);
-  for &(s, e, rep, is_head) in &splices {
-    while bi < body_offsets.len() && body_offsets[bi] < s {
-      out_offsets.push((body_offsets[bi] as isize + delta) as usize);
+    while bi < self.body_offsets.len() {
+      self.out_offsets.push((self.body_offsets[bi] as isize + delta) as usize);
       bi += 1;
     }
-    if is_head {
-      head_base = (s as isize + delta) as usize;
-      out_offsets.extend(head_offsets.iter().map(|&o| head_base + o));
+    for slot in &mut self.slots[..self.body_slot_end] {
+      slot.prelude_span = (map_body_pos_through_splices(slot.prelude_span.0, splices), map_body_pos_through_splices(slot.prelude_span.1, splices));
     }
-    while bi < body_offsets.len() && body_offsets[bi] < e {
-      bi += 1;
-    }
-    delta += rep.len() as isize - (e - s) as isize;
+    add_span_base(&mut self.slots[self.body_slot_end..], head_base);
+    self.used_splices = true;
   }
-  while bi < body_offsets.len() {
-    out_offsets.push((body_offsets[bi] as isize + delta) as usize);
-    bi += 1;
-  }
-  for slot in &mut slots[..body_slot_end] {
-    slot.prelude_span = (map_body_pos_through_splices(slot.prelude_span.0, &splices), map_body_pos_through_splices(slot.prelude_span.1, &splices));
-  }
-  add_span_base(&mut slots[body_slot_end..], head_base);
-  Ok((res, out_offsets))
+}
+
+fn assemble_prerender_prelude(
+  shell: HeadShell, (head_html, body): (String, String), attrs: &[AttrCollector; 2], (pre_offsets, head_offsets, body_offsets): (Vec<usize>, Vec<usize>, Vec<usize>), slots: &mut [PostponedSlot],
+  (pre_slot_end, body_slot_end): (usize, usize), max_output_bytes: Option<usize>,
+) -> Result<(String, Vec<usize>), SsrError> {
+  let mut track = PrerenderTrack { pre_offsets, head_offsets, body_offsets, out_offsets: Vec::new(), slots, pre_slot_end, body_slot_end, used_splices: false };
+  let (res, _) = assemble_with_root_attrs_tracked(shell, head_html, body, attrs, 0, max_output_bytes, &mut track)?;
+  Ok((res, if track.used_splices { track.out_offsets } else { track.body_offsets }))
 }
 
 pub async fn prerender(html: Html) -> Result<PostponedState, SsrError> {
@@ -483,75 +426,50 @@ pub async fn prerender_with_options(mut html: Html, opts: &RenderOptions) -> Res
   let to = make_to(opts);
   let shell_to = shell_timeout_to(to, opts);
   resolve_blocking_slice_inner(&mut html, opts, shell_to, true).await?;
-  let (mut body, mut hs, mut slots, mut nid, mut has_island) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), Vec::new(), 0u64, false);
+  let (mut walk_state, mut has_island, mut head_keys, mut link_headers) = ((Vec::new(), HashSet::new(), 0u64), false, HeadKeySet::default(), Vec::new());
+  let (mut pre_offsets, mut body_offsets, mut head_offsets, mut pre_slot_end, mut body_slot_end) = (Vec::new(), Vec::new(), Vec::new(), 0, 0);
   let mut budget = WalkBudget::new(0, opts.max_output_bytes, opts.max_suspense_boundaries);
-  let mut pw = PrerenderWalk {
-    head: Some(&mut hs),
-    slots: &mut slots,
-    nid: &mut nid,
-    is_head: false,
-    id_prefix: &identifier_prefix,
-    slot_depth: 0,
-    pre_slot_count: 0,
-    pre_nonce_offsets: Vec::new(),
-    nonce_offsets: Vec::new(),
-  };
-  walk_with_sink::<_, _, _, false>([html], &mut body, &mut has_island, None, &mut budget, &mut pw, ());
-  budget.check_err()?;
-  let (pre_offsets, body_offsets, pre_slot_end, body_slot_end) = (pw.pre_nonce_offsets, pw.nonce_offsets, pw.pre_slot_count, slots.len());
-  let mut head_keys = HeadKeySet::default();
-  let (pre_len, (hoisted_nodes, root_attrs)) = (shell_bytes(&hs.shell), hs.hoisted.finish(Some(&mut head_keys)));
-  let mut link_headers = Vec::new();
-  if opts.emit_link_headers {
-    let mut link_set = LinkHeaderSet::default();
-    link_set.collect(Some(&hoisted_nodes), &[], &[], |hdr| link_headers.push(hdr));
-  }
-  let mut head_html = String::with_capacity(if hoisted_nodes.is_empty() { 0 } else { 256 });
-  budget.set_base_bytes(pre_len.saturating_add(body.len()));
-  let mut hpw = PrerenderWalk {
-    head: None,
-    slots: &mut slots,
-    nid: &mut nid,
-    is_head: true,
-    id_prefix: &identifier_prefix,
-    slot_depth: 0,
-    pre_slot_count: 0,
-    pre_nonce_offsets: Vec::new(),
-    nonce_offsets: Vec::new(),
-  };
-  walk_with_sink::<_, _, _, false>(hoisted_nodes, &mut head_html, &mut has_island, None, &mut budget, &mut hpw, ());
-  budget.check_err()?;
-  let head_offsets = hpw.nonce_offsets;
+  let (shell, head_html, mut body, root_attrs) = walk_body_then_head(
+    html,
+    None,
+    (&mut budget, &mut has_island, &mut head_keys),
+    &mut walk_state,
+    (
+      |(slots, seen_keys, nid), html, hs, body, hi, n, b| {
+        let mut pw = PrerenderWalk::new(Some(hs), slots, seen_keys, nid, false, &identifier_prefix);
+        walk_with_sink::<_, _, _, false>([html], body, hi, n, b, &mut pw, ());
+        (pre_offsets, body_offsets, pre_slot_end, body_slot_end) = (pw.pre_nonce_offsets, pw.nonce_offsets, pw.pre_slot_count, slots.len());
+      },
+      |_, hoisted| {
+        if opts.emit_link_headers {
+          LinkHeaderSet::default().collect(Some(hoisted), &[], &[], |hdr| link_headers.push(hdr));
+        }
+        Ok(())
+      },
+      |(slots, seen_keys, nid), hoisted, hh, hi, n, b| {
+        let mut hpw = PrerenderWalk::new(None, slots, seen_keys, nid, true, &identifier_prefix);
+        walk_with_sink::<_, _, _, false>(hoisted, hh, hi, n, b, &mut hpw, ());
+        head_offsets = hpw.nonce_offsets;
+      },
+    ),
+  )?;
+  let (mut slots, _, nid) = walk_state;
   let tail = find_closing_tail_start(&body).map(|idx| body.split_off(idx));
   let (prelude, nonce_offsets) =
-    assemble_prerender_prelude(hs.shell, (head_html, body), &root_attrs, (pre_offsets, head_offsets, body_offsets), &mut slots, (pre_slot_end, body_slot_end), opts.max_output_bytes)?;
+    assemble_prerender_prelude(shell, (head_html, body), &root_attrs, (pre_offsets, head_offsets, body_offsets), &mut slots, (pre_slot_end, body_slot_end), opts.max_output_bytes)?;
   check_max_bytes(prelude.len().saturating_add(tail.as_deref().map_or(0, str::len)), opts.max_output_bytes)?;
   let emitted_bytes = prelude.len();
   Ok(PostponedState { prelude, tail, slots, nonce_offsets, head_keys: head_keys.to_vec(), has_island, link_headers, emitted_bytes, next_id: nid, identifier_prefix })
 }
 
 fn splice_prelude_nonces(prelude: &str, offsets: &[usize], nonce: Option<&str>, extra_cap: usize, max_bytes: Option<usize>) -> Result<String, SsrError> {
-  let Some(n) = nonce.filter(|_| !offsets.is_empty()) else {
-    check_max_bytes(prelude.len(), max_bytes)?;
-    let mut out = String::with_capacity(prelude.len().saturating_add(extra_cap));
-    out.push_str(prelude);
-    return Ok(out);
-  };
-  let attr_len = n.len().saturating_add(9);
-  let total_len = prelude.len().saturating_add(offsets.len().saturating_mul(attr_len));
-  check_max_bytes(total_len, max_bytes)?;
-  let mut out = String::with_capacity(total_len.saturating_add(extra_cap));
-  let mut prev = 0usize;
-  for &off in offsets {
-    out.push_str(&prelude[prev..off]);
-    out.extend([" nonce=\"", n, "\""]);
-    prev = off;
-  }
-  out.push_str(&prelude[prev..]);
-  Ok(out)
+  let nonce_extra = nonce.map_or(0, |n| offsets.len().saturating_mul(n.len().saturating_add(9)));
+  check_max_bytes(prelude.len().saturating_add(nonce_extra), max_bytes)?;
+  let mut idx = 0;
+  Ok(splice_slice_nonces(prelude, 0, prelude.len(), offsets, &mut idx, nonce, extra_cap))
 }
 
-fn splice_slice_nonces(src: &str, start: usize, end: usize, offsets: &[usize], nonce_idx: &mut usize, nonce: Option<&str>) -> String {
+fn splice_slice_nonces(src: &str, start: usize, end: usize, offsets: &[usize], nonce_idx: &mut usize, nonce: Option<&str>, extra_cap: usize) -> String {
   let mut seg_end_idx = *nonce_idx;
   while seg_end_idx < offsets.len() && offsets[seg_end_idx] <= end {
     seg_end_idx += 1;
@@ -559,9 +477,11 @@ fn splice_slice_nonces(src: &str, start: usize, end: usize, offsets: &[usize], n
   let sub = &offsets[*nonce_idx..seg_end_idx];
   *nonce_idx = seg_end_idx;
   let Some(n) = nonce.filter(|_| !sub.is_empty()) else {
-    return src[start..end].to_owned();
+    let mut out = String::with_capacity((end - start).saturating_add(extra_cap));
+    out.push_str(&src[start..end]);
+    return out;
   };
-  let mut out = String::with_capacity((end - start).saturating_add(sub.len().saturating_mul(n.len() + 9)));
+  let mut out = String::with_capacity((end - start).saturating_add(sub.len().saturating_mul(n.len() + 9)).saturating_add(extra_cap));
   let mut prev = start;
   for &off in sub {
     out.push_str(&src[prev..off]);
@@ -584,13 +504,13 @@ fn split_prelude_with_spans(state: &PostponedState, nonce: Option<&str>, max_byt
   let (mut cur, mut nonce_idx) = (0usize, 0usize);
   for (start, end, id) in ordered {
     if start > cur {
-      segs.push(Seg::Html(splice_slice_nonces(&state.prelude, cur, start, &state.nonce_offsets, &mut nonce_idx, nonce)));
+      segs.push(Seg::Html(splice_slice_nonces(&state.prelude, cur, start, &state.nonce_offsets, &mut nonce_idx, nonce, 0)));
     }
     segs.push(Seg::Slot(id));
     cur = end;
   }
   if cur < state.prelude.len() {
-    segs.push(Seg::Html(splice_slice_nonces(&state.prelude, cur, state.prelude.len(), &state.nonce_offsets, &mut nonce_idx, nonce)));
+    segs.push(Seg::Html(splice_slice_nonces(&state.prelude, cur, state.prelude.len(), &state.nonce_offsets, &mut nonce_idx, nonce, 0)));
   }
   if let Some(t) = state.tail.as_deref().filter(|t| !t.is_empty()) {
     segs.push(Seg::Html(t.to_owned()));
@@ -668,23 +588,11 @@ impl StreamEngine {
       core.spawn(pending, None);
       return Ok(Self { core, mode: EngineMode::InOrder(io) });
     }
-    let mut open = String::with_capacity(nonce_ref.map_or(8, |n| n.len() + 18));
-    write_script(&mut open, nonce_ref, &[">"]);
+    let open = Self::make_script_open(nonce_ref);
     let tail_len = if has_slots { 0 } else { state.tail.as_deref().map_or(0, str::len) };
     let extra = (if has_slots { open.len() + SWAP_RUNTIME_BODY.len() + 9 } else { 0 }) + tail_scripts_extra(has_island, boot, nonce_ref) + tail_len;
     let mut init = splice_prelude_nonces(&state.prelude, &state.nonce_offsets, nonce_ref, extra, core.opts.max_output_bytes)?;
-    if has_slots {
-      init.extend([open.as_str(), SWAP_RUNTIME_BODY, "</script>"]);
-      core.swap_emitted = true;
-    }
-    if has_island {
-      init.extend([open.as_str(), ISLAND_RUNTIME_BODY, "</script>"]);
-      core.island_emitted = true;
-    }
-    core.bootstrap_emitted = boot.is_some();
-    if let Some(o) = boot {
-      write_bootstrap_scripts(&mut init, nonce_ref, o);
-    }
+    Self::append_ooo_scripts(&mut core, &mut init, &open, has_slots, has_island);
     if !has_slots {
       if let Some(ref tail) = state.tail {
         init.push_str(tail);
@@ -692,11 +600,8 @@ impl StreamEngine {
       core.account_bytes(init.len())?;
       return Ok(Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), ..OooMode::default() }) });
     }
-    core.account_bytes(init.len())?;
     let pending = collect_postponed_pending(state, &mut slots, &mut core)?;
-    let mut act = Vec::new();
-    core.spawn(pending, Some(&mut act));
-    Ok(Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), tail: state.tail.clone(), open, act, ..OooMode::default() }) })
+    Self::finish_ooo_pending(core, init, state.tail.clone(), open, pending)
   }
 }
 
@@ -706,12 +611,7 @@ pub fn resume(state: &PostponedState, slots: PostponedSlots, opts: RenderOptions
 }
 
 pub fn prepare_resume(state: &PostponedState, slots: PostponedSlots, opts: RenderOptions) -> Result<PreparedStream, SsrError> {
-  let fail = |e: SsrError| {
-    opts.notify_error(&e);
-    opts.notify_shell_error(&e);
-    e
-  };
   let to = make_to(&opts);
-  let eng = StreamEngine::try_from_postponed(state, slots, opts.clone(), to).map_err(fail)?;
+  let eng = StreamEngine::try_from_postponed(state, slots, opts.clone(), to).map_err(|e| notify_prepare_err(&opts, e))?;
   Ok(PreparedStream::from_engine(eng, opts))
 }
