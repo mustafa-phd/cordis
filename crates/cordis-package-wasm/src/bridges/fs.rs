@@ -397,15 +397,18 @@ impl WasmFsScope {
         (boundary.as_ref().clone(), boundary.as_ref().clone(), true)
       }
     };
+    let finish_target = |base: &Url, tail: &mut Vec<String>| -> Result<Url, String> {
+      tail.reverse();
+      let target = append_url_segments(base, tail, trailing_slash)?;
+      if !self.is_within_bounds(&bound_root, &target) || (require_under_self_root && !url_within(&self.root_url, &target)) {
+        return Err(escapes_err(vp));
+      }
+      Ok(target)
+    };
     let (mut cur, mut tail) = (lexical, Vec::new());
     loop {
       if require_under_self_root && cur.as_str().trim_end_matches('/') == stop_url.as_str().trim_end_matches('/') {
-        tail.reverse();
-        let target = append_url_segments(&bound_root, &tail, trailing_slash)?;
-        if !self.is_within_bounds(&bound_root, &target) || !url_within(&self.root_url, &target) {
-          return Err(escapes_err(vp));
-        }
-        return Ok(target);
+        return finish_target(&bound_root, &mut tail);
       }
       let inspect_fs = if require_under_self_root && !url_within(&self.root_url, &cur) { self.parent_fs.as_ref().unwrap_or(&self.fs) } else { &self.fs };
       match inspect_fs.realpath(cur.clone()).await {
@@ -414,12 +417,7 @@ impl WasmFsScope {
           if !self.is_within_bounds(&bound_root, &canon_ancestor) {
             return Err(escapes_err(vp));
           }
-          tail.reverse();
-          let target = append_url_segments(&canon_ancestor, &tail, trailing_slash)?;
-          if !self.is_within_bounds(&bound_root, &target) || (require_under_self_root && !url_within(&self.root_url, &target)) {
-            return Err(escapes_err(vp));
-          }
-          return Ok(target);
+          return finish_target(&canon_ancestor, &mut tail);
         }
         Err(e) if e.code == FsErrorCode::NotFound => {
           if cur.as_str().trim_end_matches('/') == stop_url.as_str().trim_end_matches('/') {
@@ -522,8 +520,11 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
           }
           let resp = if requested == 0 {
             let st = scope.fs().lstat(url).await.map_err(|e| map_fs_err(e, &req.path))?;
-            if st.entry_type == EntryType::Symlink {
-              return Err(escapes_err(&req.path));
+            match st.entry_type {
+              EntryType::Symlink => return Err(escapes_err(&req.path)),
+              EntryType::Directory => return Err(format!("cannot read directory {:?}", req.path)),
+              EntryType::Other => return Err(format!("cannot read non-file {:?}", req.path)),
+              EntryType::File => {}
             }
             FsReadFileRangeResponse { data: Vec::new(), eof: req.offset >= st.size }
           } else {

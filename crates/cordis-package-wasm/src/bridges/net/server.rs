@@ -897,21 +897,25 @@ pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
           .await;
           match outcome {
             super::StreamReadOutcome::Chunk(out) => Ok(out),
-            super::StreamReadOutcome::Eof => {
+            terminal => {
               close_inbound_state(state, &registry.inner, req.stream_id);
-              encode_rpc_bounded(&super::BorrowedHttpStreamReadResponse { chunk: &[], eof: true }, max_bytes)
+              match terminal {
+                super::StreamReadOutcome::Eof => encode_rpc_bounded(&super::BorrowedHttpStreamReadResponse { chunk: &[], eof: true }, max_bytes),
+                super::StreamReadOutcome::Timeout => Err(format!("HTTP request body stream {} timed out after {}ms", req.stream_id, handle.timeout_ms)),
+                super::StreamReadOutcome::Overflow(msg) => {
+                  handle.overflowed.store(true, Ordering::Release);
+                  Err(msg)
+                }
+                super::StreamReadOutcome::StreamErr(err) => {
+                  if matches!(err, ServerError::Http(ref h) if h.status == 413) {
+                    handle.overflowed.store(true, Ordering::Release);
+                  }
+                  Err(err.to_string())
+                }
+                super::StreamReadOutcome::EncodeErr(msg) => Err(msg),
+                super::StreamReadOutcome::Chunk(_) => Ok(Vec::new()),
+              }
             }
-            super::StreamReadOutcome::Timeout => {
-              close_inbound_state(state, &registry.inner, req.stream_id);
-              Err(format!("HTTP request body stream {} timed out after {}ms", req.stream_id, handle.timeout_ms))
-            }
-            super::StreamReadOutcome::Overflow(msg) => { close_inbound_state(state, &registry.inner, req.stream_id); handle.overflowed.store(true, Ordering::Release); Err(msg) }
-            super::StreamReadOutcome::StreamErr(err) => {
-              close_inbound_state(state, &registry.inner, req.stream_id);
-              if matches!(err, ServerError::Http(ref h) if h.status == 413) { handle.overflowed.store(true, Ordering::Release); }
-              Err(err.to_string())
-            }
-            super::StreamReadOutcome::EncodeErr(msg) => { close_inbound_state(state, &registry.inner, req.stream_id); Err(msg) }
           }
         },
         "request_body_close" (req: HttpRequestBodyCloseRequest) -> {

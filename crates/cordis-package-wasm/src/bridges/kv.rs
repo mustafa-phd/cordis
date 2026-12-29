@@ -28,6 +28,21 @@ macro_rules! try_ready {
     }
   };
 }
+macro_rules! kv_write_arm {
+  ($caller:expr, $store:expr, $payload:expr, $max_bytes:expr, $req:ident: $ty:ty, check_val, |$s:ident| $body:expr) => {{
+    let $req: $ty = try_ready!(decode_rpc_bounded($payload, $max_bytes));
+    try_ready!(KvStore::check_caller_store($caller, &$req.store).map_err(KvOpError::into_message));
+    try_ready!(KvStore::check_caller_value_len($caller, $req.value.len()).map_err(KvOpError::into_message));
+    let store_name = $req.store.clone();
+    dispatch_kv_write($store, &store_name, $max_bytes, move |$s| $body)
+  }};
+  ($caller:expr, $store:expr, $payload:expr, $max_bytes:expr, $req:ident: $ty:ty, |$s:ident| $body:expr) => {{
+    let $req: $ty = try_ready!(decode_rpc_bounded($payload, $max_bytes));
+    try_ready!(KvStore::check_caller_store($caller, &$req.store).map_err(KvOpError::into_message));
+    let store_name = $req.store.clone();
+    dispatch_kv_write($store, &store_name, $max_bytes, move |$s| $body)
+  }};
+}
 pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
   WasmRpcService::new_dynamic_with_context(SERVICE_KV, move |caller, method, payload| {
     let max_bytes = caller.max_payload_bytes();
@@ -80,45 +95,16 @@ pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
         let shared = store.validated_get_many(caller, &req.store, &req.keys).map_err(KvOpError::into_message)?;
         encode_rpc_bounded(&(SharedSliceList(&shared),), max_bytes)
       })()),
-      "set" => {
-        let req: KvSetRequest = try_ready!(decode_rpc_bounded(&payload, max_bytes));
-        try_ready!(KvStore::check_caller_store(caller, &req.store).map_err(KvOpError::into_message));
-        try_ready!(KvStore::check_caller_value_len(caller, req.value.len()).map_err(KvOpError::into_message));
-        let store_name = req.store.clone();
-        dispatch_kv_write(&store, &store_name, max_bytes, move |s| s.set(req.store, req.key, req.value, None))
-      }
-      "set_with_ttl" => {
-        let req: KvSetWithTtlRequest = try_ready!(decode_rpc_bounded(&payload, max_bytes));
-        try_ready!(KvStore::check_caller_store(caller, &req.store).map_err(KvOpError::into_message));
-        try_ready!(KvStore::check_caller_value_len(caller, req.value.len()).map_err(KvOpError::into_message));
-        let store_name = req.store.clone();
-        dispatch_kv_write(&store, &store_name, max_bytes, move |s| s.set(req.store, req.key, req.value, Some(req.ttl_ms)))
-      }
-      "increment" => {
-        let req: KvIncrementRequest = try_ready!(decode_rpc_bounded(&payload, max_bytes));
-        try_ready!(KvStore::check_caller_store(caller, &req.store).map_err(KvOpError::into_message));
-        let store_name = req.store.clone();
-        dispatch_kv_write(&store, &store_name, max_bytes, move |s| Ok(KvIncrementResponse { value: s.increment(req.store, req.key, req.delta, req.ttl_ms)? }))
-      }
+      "set" => kv_write_arm!(caller, &store, &payload, max_bytes, req: KvSetRequest, check_val, |s| s.set(req.store, req.key, req.value, None)),
+      "set_with_ttl" => kv_write_arm!(caller, &store, &payload, max_bytes, req: KvSetWithTtlRequest, check_val, |s| s.set(req.store, req.key, req.value, Some(req.ttl_ms))),
+      "increment" => kv_write_arm!(caller, &store, &payload, max_bytes, req: KvIncrementRequest, |s| Ok(KvIncrementResponse { value: s.increment(req.store, req.key, req.delta, req.ttl_ms)? })),
       "compare_and_swap" => {
-        let req: KvCompareAndSwapRequest = try_ready!(decode_rpc_bounded(&payload, max_bytes));
-        try_ready!(KvStore::check_caller_store(caller, &req.store).map_err(KvOpError::into_message));
-        try_ready!(KvStore::check_caller_value_len(caller, req.value.len()).map_err(KvOpError::into_message));
-        let store_name = req.store.clone();
-        dispatch_kv_write(&store, &store_name, max_bytes, move |s| Ok(KvCompareAndSwapResponse { result: s.compare_and_swap(req.store, req.key, req.expected_version, req.value, req.ttl_ms)? }))
+        kv_write_arm!(caller, &store, &payload, max_bytes, req: KvCompareAndSwapRequest, check_val, |s| Ok(KvCompareAndSwapResponse {
+          result: s.compare_and_swap(req.store, req.key, req.expected_version, req.value, req.ttl_ms)?
+        }))
       }
-      "set_many" => {
-        let req: KvSetManyRequest = try_ready!(decode_rpc_bounded(&payload, max_bytes));
-        try_ready!(KvStore::check_caller_store(caller, &req.store).map_err(KvOpError::into_message));
-        let store_name = req.store.clone();
-        dispatch_kv_write(&store, &store_name, max_bytes, move |s| s.set_many(req.store, req.entries, Some(max_bytes)))
-      }
-      "delete_many" => {
-        let req: KvDeleteManyRequest = try_ready!(decode_rpc_bounded(&payload, max_bytes));
-        try_ready!(KvStore::check_caller_store(caller, &req.store).map_err(KvOpError::into_message));
-        let store_name = req.store.clone();
-        dispatch_kv_write(&store, &store_name, max_bytes, move |s| Ok(KvDeleteManyResponse { deleted: s.delete_many(&req.store, &req.keys)? }))
-      }
+      "set_many" => kv_write_arm!(caller, &store, &payload, max_bytes, req: KvSetManyRequest, |s| s.set_many(req.store, req.entries, Some(max_bytes))),
+      "delete_many" => kv_write_arm!(caller, &store, &payload, max_bytes, req: KvDeleteManyRequest, |s| Ok(KvDeleteManyResponse { deleted: s.delete_many(&req.store, &req.keys)? })),
       other => WasmRpcOutput::Ready(Err(format!("unknown kv method \"{other}\""))),
     }
   })

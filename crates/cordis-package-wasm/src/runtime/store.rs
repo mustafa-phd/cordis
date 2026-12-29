@@ -636,15 +636,16 @@ impl WasmStoreState {
     if !effective_args.is_empty() {
       wb.args(effective_args);
     }
-    if let Some(ov_env) = ov_env {
-      let mut merged = wp.env.clone();
-      merged.extend(ov_env);
-      if !merged.is_empty() {
-        let env: Vec<(&str, &str)> = merged.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        wb.envs(&env);
-      }
-    } else if !wp.env.is_empty() {
-      let env: Vec<(&str, &str)> = wp.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let mut merged_env;
+    let effective_env = if let Some(ov_env) = ov_env {
+      merged_env = wp.env.clone();
+      merged_env.extend(ov_env);
+      &merged_env
+    } else {
+      &wp.env
+    };
+    if !effective_env.is_empty() {
+      let env: Vec<(&str, &str)> = effective_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
       wb.envs(&env);
     }
     if !wp.allow_wall_clock {

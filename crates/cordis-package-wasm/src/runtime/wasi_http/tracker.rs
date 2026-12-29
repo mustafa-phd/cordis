@@ -83,7 +83,6 @@ pub(in super::super) struct WasiHttpTaskTracker {
   heap_budget: HostHeapBudget,
   max_resources: usize,
   pub(super) buffered_response: Option<Result<CapturedOutgoingResponse, CapturedResponseError>>,
-  peak_tracked: usize,
   pub(super) streaming_response: bool,
   pub(super) chain_depth: u8,
 }
@@ -161,7 +160,6 @@ impl WasiHttpTaskTracker {
       heap_budget,
       max_resources: max_resources.max(1),
       buffered_response: None,
-      peak_tracked: 0,
       streaming_response: false,
       chain_depth: 0,
     }
@@ -182,9 +180,6 @@ impl WasiHttpTaskTracker {
   pub(super) fn is_streaming_response(&self) -> bool {
     self.streaming_response
   }
-  pub(in super::super) fn peak_tracked(&self) -> usize {
-    self.peak_tracked
-  }
   #[inline]
   pub(in super::super) fn take_buffered_response(&mut self) -> Option<Result<CapturedOutgoingResponse, CapturedResponseError>> {
     self.buffered_response.take()
@@ -192,10 +187,6 @@ impl WasiHttpTaskTracker {
   #[inline]
   fn tracked_count(&self) -> usize {
     self.resources.len() + self.streams.len() + self.child_pollables.len()
-  }
-  #[inline]
-  fn record_peak(&mut self) {
-    self.peak_tracked = self.peak_tracked.max(self.tracked_count())
   }
   fn prune_stale_handles(&mut self, table: &ResourceTable) {
     if !self.streams.is_empty() {
@@ -263,7 +254,6 @@ impl WasiHttpTaskTracker {
       }
     };
     self.streams.insert(rep, TrackedStream { rep, alive: Arc::downgrade(token), is_output, _meta: meta });
-    self.record_peak();
     Ok(())
   }
   /// Aborts all in-flight outbound HTTP tasks and deletes only transient per-call
@@ -302,7 +292,6 @@ impl WasiHttpTaskTracker {
     let res = table.push(val)?;
     self.remove_rep_from_maps(res.rep());
     self.resources.insert(res.rep(), TrackedTypedResource { rep: res.rep(), delete: delete_typed_resource::<T>, _meta: meta });
-    self.record_peak();
     Ok(res)
   }
   pub(super) fn track_child_pollable<P: Send + 'static>(&mut self, table: &mut ResourceTable, pollable_rep: u32, parent_rep: u32) -> wasmtime::Result<()> {
@@ -315,7 +304,6 @@ impl WasiHttpTaskTracker {
       }
     };
     self.child_pollables.insert(pollable_rep, TrackedChildPollable { pollable_rep, parent_rep, has_exact_child: parent_has_exact_child::<P>, _meta: meta });
-    self.record_peak();
     Ok(())
   }
 }

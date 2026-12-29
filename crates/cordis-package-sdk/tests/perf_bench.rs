@@ -48,6 +48,16 @@ struct DefaultBenchConfig {
 struct RawCfgPlugin;
 impl CordisPlugin for RawCfgPlugin {
   type Config = BenchConfig;
+  const CONFIG_ENCODING: ConfigEncoding = ConfigEncoding::Raw;
+  fn apply(cfg: Self::Config) -> Result<(), String> {
+    let _ = black_box(cfg);
+    Ok(())
+  }
+}
+
+struct WireCfgPlugin;
+impl CordisPlugin for WireCfgPlugin {
+  type Config = BenchConfig;
   fn apply(cfg: Self::Config) -> Result<(), String> {
     let _ = black_box(cfg);
     Ok(())
@@ -191,7 +201,7 @@ fn cordis_package_sdk_perf_suite() {
   ]);
   let wire_cfg_bytes = encode(&wire_cfg).unwrap();
   bench("apply_trait_plugin_wire_config", 25_000, || {
-    __apply_trait_plugin::<RawCfgPlugin>(black_box(&wire_cfg_bytes)).unwrap();
+    __apply_trait_plugin::<WireCfgPlugin>(black_box(&wire_cfg_bytes)).unwrap();
   });
 
   // 13. __apply_trait_plugin empty config for defaulted struct

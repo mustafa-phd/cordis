@@ -544,24 +544,27 @@ fn wal_fault_hardening_corrupt_header_max_bytes_torn_rollback_delete_errors_and_
   let cap_err = capped_wal.load().expect_err("WAL over max_wal_bytes must fail");
   assert!(cap_err.contains("exceeds maximum allowed"), "unexpected cap err: {cap_err}");
 
-  // 4. Torn/failed apply rolls back partial frame bytes so subsequent writes survive reload.
+  // 4. Torn tail frame bytes on disk are truncated on reload so prior & subsequent writes survive.
   let torn_path = tmp.path().join("torn.wal");
   {
-    let wal = Arc::new(PostcardWalBackend::open(&torn_path).expect("open torn"));
-    let kv = KvStore::new().with_backend(wal.clone()).expect("attach torn");
+    let kv = KvStore::new().with_backend(Arc::new(PostcardWalBackend::open(&torn_path).expect("open torn"))).expect("attach torn");
     kv.set("s".to_owned(), "k1".to_owned(), b"first".to_vec(), None).expect("set k1");
-    let len_before = std::fs::metadata(&torn_path).expect("len before").len();
-    wal.inject_partial_write_failure(17);
-    let err = kv.set("s".to_owned(), "k_torn".to_owned(), b"broken".to_vec(), None).expect_err("expected torn write error");
-    assert!(err.contains("injected partial write failure"), "unexpected torn err: {err}");
-    assert_eq!(std::fs::metadata(&torn_path).expect("len after rollback").len(), len_before, "failed apply must truncate torn bytes");
-    assert_eq!(kv.get("s", "k_torn"), None);
-    kv.set("s".to_owned(), "k2".to_owned(), b"second".to_vec(), None).expect("set k2 after rollback");
   }
-  let torn_reloaded = KvStore::new().with_backend(Arc::new(PostcardWalBackend::open(&torn_path).expect("reopen torn"))).expect("reload torn");
+  let len_before = std::fs::metadata(&torn_path).expect("len before").len();
+  {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().append(true).open(&torn_path).expect("open torn for append");
+    f.write_all(&[1u8; 17]).expect("append torn tail");
+  }
+  {
+    let kv = KvStore::new().with_backend(Arc::new(PostcardWalBackend::open(&torn_path).expect("reopen torn"))).expect("reload torn");
+    assert_eq!(std::fs::metadata(&torn_path).expect("len after truncate").len(), len_before, "load must truncate torn tail bytes");
+    assert_eq!(kv.get("s", "k1").as_deref(), Some(&b"first"[..]));
+    kv.set("s".to_owned(), "k2".to_owned(), b"second".to_vec(), None).expect("set k2 after recovery");
+  }
+  let torn_reloaded = KvStore::new().with_backend(Arc::new(PostcardWalBackend::open(&torn_path).expect("reopen torn 2"))).expect("reload torn 2");
   assert_eq!(torn_reloaded.get("s", "k1").as_deref(), Some(&b"first"[..]));
   assert_eq!(torn_reloaded.get("s", "k2").as_deref(), Some(&b"second"[..]));
-  assert_eq!(torn_reloaded.get("s", "k_torn"), None);
 
   // 5. try_delete, delete_many, set(ttl=0), and import_snapshot propagate WAL errors without mutating memory.
   let rec = Arc::new(RecordingBackend { initial: KvLoadedState::default(), mutations: Mutex::new(Vec::new()), fail_writes: AtomicBool::new(false) });

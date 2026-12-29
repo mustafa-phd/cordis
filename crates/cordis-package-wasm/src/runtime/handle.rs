@@ -144,10 +144,6 @@ impl CompiledWasmPlugin {
   pub fn verified_manifest_digest(&self) -> Option<Blake3Hash> {
     self.verified_manifest_digest
   }
-  #[doc(hidden)]
-  pub fn same_pre(&self, other: &Self) -> bool {
-    Arc::ptr_eq(&self.plugin_pre, &other.plugin_pre)
-  }
 }
 #[derive(Clone)]
 pub(crate) struct ActivePluginStack(Vec<u64>);
@@ -458,13 +454,6 @@ impl WasmPluginHandle {
       data.flush_stdio();
       if hops != 0 {
         data.set_active_event_hops(0);
-      }
-      #[cfg(feature = "wasi-http")]
-      {
-        let peak = data.wasi_http_tasks.peak_tracked();
-        if peak > 0 && peak > host.wasi_http_peak_tracked.load(Ordering::Relaxed) {
-          host.wasi_http_peak_tracked.fetch_max(peak, Ordering::Relaxed);
-        }
       }
       data.reset_transient_wasi_state();
     }
@@ -921,11 +910,6 @@ impl WasmPluginHandle {
     let payload = encode_postcard(req)?;
     let bytes = self.call_service_bytes(service, method, &payload).await?;
     decode_postcard(&bytes).map_err(|e| e.with_context(self.decode_ctx(Some(&format!("{service}.{method}")))))
-  }
-  #[cfg(feature = "wasi-http")]
-  #[doc(hidden)]
-  pub fn wasi_http_peak_tracked_resources(&self) -> usize {
-    self.host.wasi_http_peak_tracked.load(Ordering::Relaxed)
   }
   pub fn health(&self) -> WasmPluginHealth {
     if self.host.disposed.load(Ordering::Acquire) {

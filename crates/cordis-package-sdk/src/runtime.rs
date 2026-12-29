@@ -208,6 +208,3 @@ impl ServiceRouter {
     provide(service, move |method, payload| self.dispatch(method, payload))
   }
 }
-#[cfg(not(target_arch = "wasm32"))]
-#[doc(hidden)]
-pub use host::{NativeHostOverride, with_native_host};

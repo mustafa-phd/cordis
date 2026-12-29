@@ -36,7 +36,7 @@ pub use codec::{DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, GuestErr
 pub use config::{ConfigFieldSchema, ConfigFieldType, ConfigSchema, MAX_CONFIG_DECODE_DEPTH, WireConfigValue};
 pub use cordis_package_wasm::wire::{codec, fs, services};
 #[cfg(feature = "runtime")]
-pub use plugin::{__apply_trait_plugin, CordisPlugin};
+pub use plugin::{__apply_trait_plugin, ConfigEncoding, CordisPlugin};
 #[cfg(feature = "runtime")]
 pub use rpc::{http::HttpRequestStream, http::HttpResponseStream, kv::KvStore, logger::Logger};
 #[cfg(feature = "runtime")]
@@ -60,7 +60,7 @@ pub mod prelude {
   pub use crate::wasi_http::Json;
   pub use crate::wasi_http::{Extension, ExtractionRejection, Form, FromRequest, FromRequestParts, Handler, Headers, Path, Postcard, Query, RequestParts, State, typed};
   pub use crate::{
-    ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin, DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HostLogLevel, HttpRequestEnvelope,
+    ConfigEncoding, ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin, DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HostLogLevel, HttpRequestEnvelope,
     HttpRequestStream, HttpResponseEnvelope, HttpResponseStream, HttpStreamingRequestEnvelope, KvStore, Logger, MAX_CONFIG_DECODE_DEPTH, SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV,
     SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, Serialize, ServiceRouter, String, ToString, Vec, WireConfigValue, call, call_raw, debug, decode, decode_bounded,
     decode_bounded_with_depth, emit, emit_raw, encode, encode_bounded, env, error, export_http_handler, export_plugin, export_streaming_http_handler, format, fs, http, http_handler, info, kv, log,
