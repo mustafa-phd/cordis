@@ -410,7 +410,7 @@ pub(super) enum PollStep<T> {
   Pending(BoxFuture<'static, T>),
 }
 
-async fn catch_future_panic<T>(ctx: &str, fut: impl Future<Output = Result<T, CoreError>>) -> Result<T, CoreError> {
+pub(super) async fn catch_future_panic<T>(ctx: &str, fut: impl Future<Output = Result<T, CoreError>>) -> Result<T, CoreError> {
   AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, ctx)))
 }
 #[inline]
