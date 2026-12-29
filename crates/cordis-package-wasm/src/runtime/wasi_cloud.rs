@@ -61,7 +61,7 @@ enum KvErr {
 impl From<KvOpError> for KvErr {
   fn from(err: KvOpError) -> Self {
     match err {
-      KvOpError::AccessDenied(_) => Self::AccessDenied,
+      KvOpError::AccessDenied(..) => Self::AccessDenied,
       KvOpError::Other(m) => Self::Other(m),
     }
   }

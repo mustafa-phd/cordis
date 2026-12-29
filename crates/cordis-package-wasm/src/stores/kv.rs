@@ -26,7 +26,7 @@ fn check_kv_val_len(len: usize, max: usize) -> Result<(), String> {
 }
 #[cfg(any(feature = "bridges", feature = "wasi-cloud"))]
 pub(crate) enum KvOpError {
-  AccessDenied(String),
+  AccessDenied(#[cfg(feature = "bridges")] String),
   Other(String),
 }
 #[cfg(any(feature = "bridges", feature = "wasi-cloud"))]
@@ -681,7 +681,14 @@ impl KvStore {
   }
   #[cfg(any(feature = "bridges", feature = "wasi-cloud"))]
   pub(crate) fn check_caller_store(caller: &WasmRpcCallerContext, store: &str) -> Result<(), KvOpError> {
-    caller.check_kv_store(store).map_err(KvOpError::AccessDenied)
+    #[cfg(feature = "bridges")]
+    {
+      caller.check_kv_store(store).map_err(KvOpError::AccessDenied)
+    }
+    #[cfg(not(feature = "bridges"))]
+    {
+      caller.check_kv_store(store).map_err(|_| KvOpError::AccessDenied())
+    }
   }
   #[cfg(any(feature = "bridges", feature = "wasi-cloud"))]
   pub(crate) fn check_caller_value_len(caller: &WasmRpcCallerContext, len: usize) -> Result<(), KvOpError> {

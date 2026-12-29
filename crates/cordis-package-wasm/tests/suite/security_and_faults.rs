@@ -2184,6 +2184,7 @@ async fn http_stream_deadline_reaper_wakes_on_shorter_deadline_and_restores_quot
   server.abort();
 }
 
+#[cfg(feature = "bridges")]
 #[tokio::test]
 async fn wasm_fs_scope_enforces_intercept_policies_and_custom_file_mounts() {
   use cordis_fs::{Fs, FsIntercept, FsPermissionSet, LocalFs, MemoryFs};
