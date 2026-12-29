@@ -2508,3 +2508,73 @@ fn posix_tile_store_syncs_newly_created_ancestor_dirs_on_wal_and_full_tile_commi
     store.write_tile(0, 1000, &hashes).unwrap();
   }
 }
+
+#[test]
+fn posix_active_tile_cache_validation_and_concurrent_reads() {
+  let tmp = TempDir::new("active-tile-validation");
+  let hashes = tile_hashes();
+  let store_a = Arc::new(PosixTileStore::new(tmp.path()).unwrap());
+  let store_b = PosixTileStore::new(tmp.path()).unwrap();
+
+  // Populate active cache in store_a and verify cache hit.
+  store_a.write_tile(0, 0, &hashes[..8]).unwrap();
+  assert_eq!(store_a.read_tile(0, 0, 8).unwrap().as_deref(), Some(&hashes[..8]));
+  assert_eq!(store_a.read_tile(0, 0, 4).unwrap().as_deref(), Some(&hashes[..4]));
+
+  // Out-of-band WAL truncation without updating .write.lock must invalidate the active cache.
+  let wal_path = store_a.tile_wal_path(0, 0).unwrap();
+  let orig_wal = fs::read(&wal_path).unwrap();
+  fs::write(&wal_path, &orig_wal[..orig_wal.len() - 1]).unwrap();
+  assert_eq!(store_a.read_tile(0, 0, 8).unwrap(), None);
+
+  // Restore WAL and verify external writer via store_b invalidates store_a's cache.
+  fs::write(&wal_path, &orig_wal).unwrap();
+  assert_eq!(store_a.read_tile(0, 0, 8).unwrap().as_deref(), Some(&hashes[..8]));
+  store_b.write_tile(0, 0, &hashes[..16]).unwrap();
+  assert_eq!(store_a.read_tile(0, 0, 16).unwrap().as_deref(), Some(&hashes[..16]));
+  assert_eq!(store_a.read_tile(0, 0, 8).unwrap().as_deref(), Some(&hashes[..8]));
+
+  // Out-of-band WAL removal must never return stale cached data.
+  store_a.write_tile(0, 1, &hashes[..6]).unwrap();
+  assert_eq!(store_a.read_tile(0, 1, 6).unwrap().as_deref(), Some(&hashes[..6]));
+  fs::remove_file(store_a.tile_wal_path(0, 1).unwrap()).unwrap();
+  assert_eq!(store_a.read_tile(0, 1, 6).unwrap(), None);
+
+  // Concurrent local writes and prefix reads on the same PosixTileStore instance.
+  let done = Arc::new(AtomicBool::new(false));
+  let writer_store = Arc::clone(&store_a);
+  let writer_hashes = hashes.clone();
+  let writer_done = Arc::clone(&done);
+  let writer = std::thread::spawn(move || {
+    for w in 1..=32usize {
+      writer_store.write_tile(0, 2, &writer_hashes[..w]).unwrap();
+    }
+    writer_done.store(true, Ordering::Release);
+  });
+
+  let mut readers = Vec::new();
+  for _ in 0..3 {
+    let reader_store = Arc::clone(&store_a);
+    let reader_hashes = hashes.clone();
+    let reader_done = Arc::clone(&done);
+    readers.push(std::thread::spawn(move || {
+      let mut prev_max = 0usize;
+      while !reader_done.load(Ordering::Acquire) {
+        for w in [1usize, 4, 8, 16, 24, 32] {
+          if let Some(got) = reader_store.read_tile(0, 2, w).unwrap() {
+            assert_eq!(got, reader_hashes[..w]);
+            prev_max = prev_max.max(w);
+          } else {
+            assert!(w > prev_max, "observed width {prev_max} disappeared when reading {w}");
+          }
+        }
+      }
+      assert_eq!(reader_store.read_tile(0, 2, 32).unwrap().as_deref(), Some(&reader_hashes[..32]));
+    }));
+  }
+
+  writer.join().unwrap();
+  for r in readers {
+    r.join().unwrap();
+  }
+}

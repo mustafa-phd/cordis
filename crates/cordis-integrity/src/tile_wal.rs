@@ -362,21 +362,29 @@ impl PosixTileStore {
     let Some(bytes) = self.root.read_file(&self.write_lock_rel_path(), 8, "write lock")? else { return Ok(None) };
     Ok(bytes.try_into().ok().map(u64::from_le_bytes))
   }
-  fn read_active_tile<K: Eq + Hash, V: Clone>(&self, pdir: &Path, width: usize, select: impl FnOnce(&ActiveIndex) -> &FxHashMap<K, ActiveTile<V>>, key: &K) -> Result<Option<Vec<V>>, IntegrityError> {
+  fn read_active_tile<K: Eq + Hash, V: Clone>(&self, pdir: &Path, width: usize, select: impl Fn(&ActiveIndex) -> &FxHashMap<K, ActiveTile<V>>, key: &K) -> Result<Option<Vec<V>>, IntegrityError> {
     if width >= TILE_WIDTH {
       return Ok(None);
     }
     let Some(disk_gen) = self.read_disk_gen()? else { return Ok(None) };
-    let (wal_len, cached) = {
+    let expected_wal_len = {
       let index = self.active.lock().unwrap_or_else(PoisonError::into_inner);
       if index.local_gen != disk_gen {
         return Ok(None);
       }
       let Some(t) = select(&index).get(key).filter(|t| t.items.len() >= width) else { return Ok(None) };
-      (t.wal_len, t.items[..width].to_vec())
+      t.wal_len
     };
     let disk_wal_len = self.root.with_dir(pdir, false, |d| Ok(d.symlink_metadata(Path::new(WAL_FILE_NAME)).ok().filter(|m| m.is_file()).map(|m| m.len())))?.flatten();
-    if disk_wal_len == Some(wal_len) { Ok(Some(cached)) } else { Ok(None) }
+    if disk_wal_len != Some(expected_wal_len) {
+      return Ok(None);
+    }
+    let index = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+    if index.local_gen != disk_gen {
+      return Ok(None);
+    }
+    let Some(t) = select(&index).get(key).filter(|t| t.wal_len == expected_wal_len && t.items.len() >= width) else { return Ok(None) };
+    Ok(Some(t.items[..width].to_vec()))
   }
   fn decode_hash_tile(bytes: &[u8], expected_hashes: usize, truncate_to: usize) -> Result<Vec<Blake3Hash>, IntegrityError> {
     let expected = expected_hashes * TILE_HASH_LEN;
@@ -710,7 +718,7 @@ impl PosixTileStore {
     Ok(IncomingTile { key: index, items: entries, full_rel, pdir, wal_rel, pre_encoded_full })
   }
   fn read_tile_or_active<K: Eq + Hash, V: Clone + DeserializeOwned>(
-    &self, (full_rel, exact_rel): (&Path, &Path), width: usize, select: impl FnOnce(&ActiveIndex) -> &FxHashMap<K, ActiveTile<V>>, key: &K, codec: &TileCodec<V>,
+    &self, (full_rel, exact_rel): (&Path, &Path), width: usize, select: impl Fn(&ActiveIndex) -> &FxHashMap<K, ActiveTile<V>>, key: &K, codec: &TileCodec<V>,
     read_file: impl Fn(&Path, usize, usize) -> Result<Option<Vec<V>>, IntegrityError>,
   ) -> Result<Option<Vec<V>>, IntegrityError> {
     let pdir = partial_rel_dir_for(full_rel.to_path_buf());
