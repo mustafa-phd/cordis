@@ -4746,7 +4746,7 @@ async fn wave7_event_stream_policies_drop_abort_fiber_and_close() {
     }
   }
   let fiber = root.plugin(StreamFiberPlugin).unwrap();
-  let mut s_fiber = fiber.ctx().stream_default::<StreamSyncEv>().unwrap();
+  let mut s_fiber = root.fiber_context(&fiber).unwrap().stream_default::<StreamSyncEv>().unwrap();
   root.emit::<StreamSyncEv>(&77).unwrap();
   fiber.dispose().await.unwrap();
   assert!(s_fiber.next().await == Some(77) && s_fiber.next().await.is_none());
@@ -7990,10 +7990,14 @@ async fn wave35a_pre_claim_error_filtering_preserves_budgets_traces_and_fallback
   assert_eq!(rep_root.skipped.len(), 3, "all 3 child A listeners must be recorded as skipped");
   assert!(rep_root.skipped.iter().all(|s| s.reason == SkipReason::OutOfScope));
 
+  let session = root.trace_events();
   let rep_b = b_ctx.emit_traced::<ErrorEvent>(&FiberErrorReport::new(&b_ctx, CoreError::custom("sibling-b-err")));
   assert!(rep_b.called.is_empty());
-  assert_eq!(rep_b.skipped.len(), 3);
-  assert!(rep_b.skipped.iter().all(|s| s.reason == SkipReason::OutOfScope));
+  assert!(rep_b.skipped.is_empty(), "non-root sibling B must not see sibling A's skipped listeners");
+  let trace_for_b = session.finish();
+  assert_eq!(trace_for_b.dispatches.len(), 1);
+  assert_eq!(trace_for_b.dispatches[0].skipped.len(), 3, "RootHandle trace session must still retain all 3 skipped listeners");
+  assert!(trace_for_b.dispatches[0].skipped.iter().all(|s| s.reason == SkipReason::OutOfScope));
 
   // report_error on root and B must also leave budgets completely intact (0 handled -> stderr fallback path)
   root.report_error(CoreError::custom("root-fallback"));
@@ -8010,4 +8014,207 @@ async fn wave35a_pre_claim_error_filtering_preserves_budgets_traces_and_fallback
 
   fiber_b.dispose().await.unwrap();
   fiber_a.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn fast_single_repopulation_concurrent_stress_all_six_modes() {
+  use std::sync::{Barrier, atomic::AtomicBool};
+
+  cordis_core::event_key!(RaceSyncA => "race/sync/a", SyncMode, u64);
+  cordis_core::event_key!(RaceSyncB => "race/sync/b", SyncMode, u64);
+  cordis_core::event_key!(RaceMutA => "race/mut/a", MutSyncMode, u64);
+  cordis_core::event_key!(RaceAsyncA => "race/async/a", AsyncMode, u64);
+  cordis_core::event_key!(RaceMutAsyncA => "race/mut_async/a", MutAsyncMode, u64);
+  cordis_core::event_key!(RaceBailA => "race/bail/a", SyncMode, u64, Option<u64>);
+  cordis_core::event_key!(RaceCascadeA => "race/cascade/a", AsyncCascadeMode, u64, u64);
+
+  let root = RootHandle::new();
+  let stop = Arc::new(AtomicBool::new(false));
+  let bar = Arc::new(Barrier::new(5));
+
+  let s1 = Arc::clone(&stop);
+  let b1 = Arc::clone(&bar);
+  let ctx1 = root.context().clone();
+  let reader_sync = std::thread::spawn(move || {
+    b1.wait();
+    let mut i = 0u64;
+    while !s1.load(Ordering::Relaxed) {
+      let _ = ctx1.emit::<RaceSyncA>(&i);
+      let mut m = i;
+      let _ = ctx1.emit_mut::<RaceMutA>(&mut m);
+      let _ = ctx1.bail::<RaceBailA, u64>(&i);
+      i = i.wrapping_add(1);
+    }
+  });
+
+  let s2 = Arc::clone(&stop);
+  let b2 = Arc::clone(&bar);
+  let ctx2 = root.context().clone();
+  let reader_async = std::thread::spawn(move || {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    b2.wait();
+    rt.block_on(async {
+      let mut i = 0u64;
+      while !s2.load(Ordering::Relaxed) {
+        let _ = ctx2.emit_async::<RaceAsyncA>(Arc::new(i)).await;
+        let _ = ctx2.emit_mut_async::<RaceMutAsyncA>(i).await;
+        let _ = ctx2.cascade_async::<RaceCascadeA, _>(Arc::new(i), || Box::pin(async { Ok(0) })).await;
+        i = i.wrapping_add(1);
+      }
+    });
+  });
+
+  let s3 = Arc::clone(&stop);
+  let b3 = Arc::clone(&bar);
+  let ctx3 = root.context().clone();
+  let flag_toggler = std::thread::spawn(move || {
+    b3.wait();
+    for _ in 0..80 {
+      if s3.load(Ordering::Relaxed) {
+        break;
+      }
+      let d_w = ctx3.on_pattern_default("race/other/*", |_| Ok(())).unwrap();
+      let _ = d_w.dispose_sync();
+    }
+  });
+
+  let b4 = Arc::clone(&bar);
+  let root_mut = root.clone();
+  let mutator = std::thread::spawn(move || {
+    b4.wait();
+    for round in 0..80u64 {
+      let d_s1 = root_mut.on_default::<RaceSyncA, _>(|_| Ok(())).unwrap();
+      let d_m1 = root_mut
+        .on_mut_default::<RaceMutA, _>(|v, _| {
+          *v = v.wrapping_add(1);
+          Ok(())
+        })
+        .unwrap();
+      let d_a1 = root_mut.on_async_default::<RaceAsyncA, _, _>(|_| async { Ok(()) }).unwrap();
+      let d_ma1 = root_mut.on_mut_async_default::<RaceMutAsyncA, _, _>(|v, c| async move { Ok((v.wrapping_add(1), c)) }).unwrap();
+      let d_b1 = root_mut.on_default::<RaceBailA, _>(|_| Ok(None)).unwrap();
+      let d_c1 = root_mut.on_cascade_async_default::<RaceCascadeA, _>(|_, next| Box::pin(async move { next().await })).unwrap();
+      // Trigger trace flag toggle to force fast_single clearing & repopulation windows.
+      if round % 3 == 0 {
+        root_mut.set_event_tracing(true);
+        root_mut.set_event_tracing(false);
+      }
+      // Exercise ShardSnap::Single -> Map promotion and full shard drain.
+      let d_s2 = root_mut.on_default::<RaceSyncB, _>(|_| Ok(())).unwrap();
+      let _ = d_s1.dispose_sync();
+      let _ = d_s2.dispose_sync();
+      let _ = d_m1.dispose_sync();
+      let _ = d_a1.dispose_sync();
+      let _ = d_ma1.dispose_sync();
+      let _ = d_b1.dispose_sync();
+      let _ = d_c1.dispose_sync();
+    }
+  });
+
+  bar.wait();
+  mutator.join().unwrap();
+  stop.store(true, Ordering::Relaxed);
+  reader_sync.join().unwrap();
+  reader_async.join().unwrap();
+  flag_toggler.join().unwrap();
+
+  // After all concurrent mutations settle, register fresh active listeners across all 6 modes and verify zero loss.
+  let (sync_hits, mut_hits, async_hits, mut_async_hits, bail_hits, casc_hits) = (cnt_new(), cnt_new(), cnt_new(), cnt_new(), cnt_new(), cnt_new());
+  let (sh, mh, ah, mah, bh, ch) = (Arc::clone(&sync_hits), Arc::clone(&mut_hits), Arc::clone(&async_hits), Arc::clone(&mut_async_hits), Arc::clone(&bail_hits), Arc::clone(&casc_hits));
+  let _ds = root
+    .on_default::<RaceSyncA, _>(move |_| {
+      sh.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  let _dm = root
+    .on_mut_default::<RaceMutA, _>(move |v, _| {
+      mh.fetch_add(1, Ordering::SeqCst);
+      *v += 10;
+      Ok(())
+    })
+    .unwrap();
+  let _da = root
+    .on_async_default::<RaceAsyncA, _, _>(move |_| {
+      let ah = Arc::clone(&ah);
+      async move {
+        ah.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      }
+    })
+    .unwrap();
+  let _dma = root
+    .on_mut_async_default::<RaceMutAsyncA, _, _>(move |v, c| {
+      let mah = Arc::clone(&mah);
+      async move {
+        mah.fetch_add(1, Ordering::SeqCst);
+        Ok((v + 20, c))
+      }
+    })
+    .unwrap();
+  let _db = root
+    .on_default::<RaceBailA, _>(move |v| {
+      bh.fetch_add(1, Ordering::SeqCst);
+      Ok(Some(*v + 1))
+    })
+    .unwrap();
+  let _dc = root
+    .on_cascade_async_default::<RaceCascadeA, _>(move |_, next| {
+      let ch = Arc::clone(&ch);
+      Box::pin(async move {
+        ch.fetch_add(1, Ordering::SeqCst);
+        Ok(next().await? + 5)
+      })
+    })
+    .unwrap();
+
+  root.emit::<RaceSyncA>(&1).unwrap();
+  let mut mv = 0u64;
+  root.emit_mut::<RaceMutA>(&mut mv).unwrap();
+  root.emit_async::<RaceAsyncA>(Arc::new(1)).await.unwrap();
+  let (mav, _) = root.emit_mut_async::<RaceMutAsyncA>(1).await.unwrap();
+  let bv = root.bail::<RaceBailA, u64>(&41).unwrap();
+  let cv = root.cascade_async::<RaceCascadeA, _>(Arc::new(1), || Box::pin(async { Ok(10) })).await.unwrap();
+
+  assert_eq!((sync_hits.load(Ordering::SeqCst), mut_hits.load(Ordering::SeqCst), async_hits.load(Ordering::SeqCst)), (1, 1, 1));
+  assert_eq!((mut_async_hits.load(Ordering::SeqCst), bail_hits.load(Ordering::SeqCst), casc_hits.load(Ordering::SeqCst)), (1, 1, 1));
+  assert_eq!((mv, mav, bv, cv), (10, 21, Some(42), 15));
+}
+
+#[test]
+fn event_tls_cache_drops_disposed_listener_on_parked_worker_without_reemit() {
+  use std::sync::Barrier;
+
+  cordis_core::event_key!(ParkedDropEv => "tls/parked/drop", SyncMode, u64);
+
+  let root = Context::new();
+  let sentinel = Arc::new(AtomicUsize::new(0));
+  let weak_sentinel = Arc::downgrade(&sentinel);
+  let disp = root
+    .on_default::<ParkedDropEv, _>(move |v| {
+      sentinel.fetch_add(*v as usize, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+
+  let emitted = Arc::new(Barrier::new(2));
+  let release = Arc::new(Barrier::new(2));
+  let (e_c, r_c, ctx_c) = (Arc::clone(&emitted), Arc::clone(&release), root.clone());
+  let worker = std::thread::spawn(move || {
+    // Emit twice to populate and hit EVENT_TLS on this worker thread.
+    ctx_c.emit::<ParkedDropEv>(&1).unwrap();
+    ctx_c.emit::<ParkedDropEv>(&2).unwrap();
+    drop(ctx_c);
+    // Signal main thread and remain parked without emitting again.
+    e_c.wait();
+    r_c.wait();
+  });
+
+  emitted.wait();
+  assert!(weak_sentinel.upgrade().is_some(), "listener must still be alive before dispose");
+  disp.dispose_sync().unwrap();
+  assert!(weak_sentinel.upgrade().is_none(), "disposed listener must drop immediately even while emitting worker thread stays parked");
+
+  release.wait();
+  worker.join().unwrap();
 }

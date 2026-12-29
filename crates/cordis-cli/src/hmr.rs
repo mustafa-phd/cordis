@@ -753,7 +753,8 @@ impl WasmHmr {
       (self.inner.ctx.get_service::<cordis_template::TemplateService>().map(|svc| Arc::as_ptr(&svc.cache()) as usize), Arc::as_ptr(watcher) as usize, HashSet::<usize>::new());
     for fiber in children {
       let false = matches!(fiber.state(), cordis_core::FiberState::Disposed | cordis_core::FiberState::Unloading | cordis_core::FiberState::Failed) else { continue };
-      let Some(svc) = fiber.ctx().get_service::<cordis_template::TemplateService>() else { continue };
+      let Some(fctx) = self.inner.ctx.fiber_context(&fiber) else { continue };
+      let Some(svc) = fctx.get_service::<cordis_template::TemplateService>() else { continue };
       let (cache, fid) = (svc.cache(), fiber.id());
       let ckey = Arc::as_ptr(&cache) as usize;
       let false = root_key == Some(ckey) else { continue };
@@ -761,7 +762,7 @@ impl WasmHmr {
       (!has_watcher && seen.insert(ckey)).then(|| self.attach_template_watcher_with_service(Arc::clone(watcher), cache, Some(svc.into_inner())));
       if !has_child {
         let weak = Arc::downgrade(&self.inner);
-        match fiber.ctx().on_dispose(move || {
+        match fctx.on_dispose(move || {
           weak.upgrade().into_iter().for_each(|i| Self::prune_template_cache_watchers(&i, ckey, Some(fid), false));
           Ok(())
         }) {

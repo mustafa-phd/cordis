@@ -859,7 +859,7 @@ crate::common::mt_test!(server_bridge_unregister_detaches_disposer_and_reattach_
   let root = Context::new();
   let long_f = root.inject(Inject::default(), |_| Ok(EffectOutput::None)).unwrap();
   long_f.settle().await;
-  let long_fiber = long_f.ctx();
+  let long_fiber = root.fiber_context(&long_f).unwrap();
   let caller = pcaller(10, &limits).with_context(long_fiber.clone());
   for i in 0..50usize {
     let method = if i % 2 == 0 { "register_route" } else { "register_streaming_route" };
@@ -875,7 +875,7 @@ crate::common::mt_test!(server_bridge_unregister_detaches_disposer_and_reattach_
   let (fa, fb) = (root.inject(Inject::default(), |_| Ok(EffectOutput::None)).unwrap(), root.inject(Inject::default(), |_| Ok(EffectOutput::None)).unwrap());
   fa.settle().await;
   fb.settle().await;
-  let (fiber_a, fiber_b) = (fa.ctx(), fb.ctx());
+  let (fiber_a, fiber_b) = (root.fiber_context(&fa).unwrap(), root.fiber_context(&fb).unwrap());
   let (caller_a, caller_b) = (pcaller(20, &limits).with_context(fiber_a.clone()), pcaller(21, &limits).with_context(fiber_b.clone()));
   let reg_a: RegisterRouteResponse = rpc_ok(&rpc, &caller_a, "register_route", &RegisterRouteRequest { method: "GET".into(), path: "/stale-a".into(), event_name: "ev_a".into() }).await;
   rpc_unit(&rpc, &caller_b, "register_route", &RegisterRouteRequest { method: "GET".into(), path: "/healthy-b".into(), event_name: "ev_b".into() }).await;
@@ -1433,8 +1433,11 @@ crate::common::mt_test!(cordis_variables_enforces_host_env_allowlist_preserves_e
   assert_eq!((get_v("SECRET_DOTENV").await, get_v("CANARY_SECRET_VAR").await), (None, None));
   assert!(rpc_err(&var_svc, &plugin, "get", &VariableGetRequest { key: "HOST_ONLY_ALLOWED".into() }).await.contains("HOST_ONLY_ALLOWED"));
   assert_eq!(rpc_empty_ok::<VariableListKeysResponse>(&var_svc, &plugin, "list_keys").await.keys, vec!["ALLOWED_DOTENV", "ALLOWED_PROCESS"]);
-  let try_get_std_env =
-    |r: &NativeRuntime| r.ctx().get_named::<cordis_cli::LoadedEnv>("std:env").or_else(|| r.include().children().into_iter().find_map(|(_, f)| f.ctx().get_named::<cordis_cli::LoadedEnv>("std:env")));
+  let try_get_std_env = |r: &NativeRuntime| {
+    r.ctx()
+      .get_named::<cordis_cli::LoadedEnv>("std:env")
+      .or_else(|| r.include().children().into_iter().find_map(|(_, f)| r.ctx().fiber_context(&f).and_then(|c| c.get_named::<cordis_cli::LoadedEnv>("std:env"))))
+  };
   let (svc_notify, _svc_sub) = crate::common::subscribe_service_notify(&rt_watch);
   tmp.write_file(".env", "ALLOWED_DOTENV=reloaded-dotenv\nSECRET_DOTENV=still-hidden\nHOT_SECRET=hot-leaked\n");
   assert!(crate::common::wait_notified(&svc_notify, Duration::from_secs(5), || try_get_std_env(&rt_watch).is_some_and(|cur| cur.env.get("ALLOWED_DOTENV") == Some("reloaded-dotenv"))).await);

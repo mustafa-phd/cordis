@@ -601,32 +601,24 @@ impl fmt::Display for EffectLabel {
   }
 }
 
-static EMPTY_IDS: LazyLock<Arc<[u64]>> = LazyLock::new(|| Arc::from([]));
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct IdPath(Arc<[u64]>);
-impl Default for IdPath {
-  #[inline]
-  fn default() -> Self {
-    Self(Arc::clone(&EMPTY_IDS))
-  }
-}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub(super) struct IdPath(Option<Arc<[u64]>>);
 impl IdPath {
   #[inline]
   pub(super) fn single(id: u64) -> Self {
-    Self(Arc::from([id]))
+    Self(Some(Arc::from([id])))
   }
   #[inline(always)]
   pub(super) fn is_empty(&self) -> bool {
-    self.0.is_empty()
+    self.0.is_none()
   }
   #[inline(always)]
   pub(super) fn as_slice(&self) -> &[u64] {
-    &self.0
+    self.0.as_deref().unwrap_or(&[])
   }
   #[inline]
   pub(super) fn push(&self, id: u64) -> Self {
-    Self(self.0.iter().copied().chain([id]).collect())
+    Self(Some(self.as_slice().iter().copied().chain([id]).collect()))
   }
   #[inline(always)]
   pub(super) fn is_ancestor_of(&self, other: &Self) -> bool {

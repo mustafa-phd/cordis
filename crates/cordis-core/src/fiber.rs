@@ -648,7 +648,7 @@ impl Fiber {
     }
   }
   fn make_ctx(&self, g: u64) -> Context {
-    self.inner.parent.as_ref().map_or_else(|| Context::root_with_fiber(Arc::clone(&self.inner.root), self.clone()), |p| p.set_child_fiber(self.clone(), g))
+    self.inner.parent.as_ref().map_or_else(|| Context::root_with_fiber(Arc::clone(&self.inner.root), self.clone(), false), |p| p.set_child_fiber(self.clone(), g))
   }
   fn timeout_err(&self, phase: &str, d: Duration) -> CoreError {
     timeout_err_for(Some(self), phase, d)
@@ -656,9 +656,12 @@ impl Fiber {
   pub fn state(&self) -> FiberState {
     FiberState::decode(self.inner.state_bits.load(Ordering::Acquire))
   }
-  pub fn ctx(&self) -> Context {
+  pub(crate) fn ctx(&self) -> Context {
     let d = read(&self.inner.data);
     d.ctx.clone().unwrap_or_else(|| self.make_ctx(d.generation))
+  }
+  pub(super) fn same_runtime(&self, root: &Arc<RootState>) -> bool {
+    Arc::ptr_eq(&self.inner.root, root)
   }
   pub(super) fn is_ancestor_of(&self, other: &Fiber) -> bool {
     Arc::ptr_eq(&self.inner.root, &other.inner.root) && self.inner.ancestor_ids.is_ancestor_of(&other.inner.ancestor_ids)
