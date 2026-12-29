@@ -3500,7 +3500,7 @@ async fn wasm_template_bridge_slots_props_render_template_reentrancy_and_helpers
   tpl_svc
     .register_template(
       "cli/full.cordis",
-      r#"<!doctype html><html><head><title>{title}</title></head><body><h1>{cli__greet(user)}</h1><slot name="card">fb</slot><slot name="async_slot">afb</slot><slot name="reenter">rfb</slot></body></html>"#,
+      r#"<!doctype html><html><head><title>{title}</title></head><body><h1>{greet(user)}</h1><slot name="card">fb</slot><slot name="async_slot">afb</slot><slot name="reenter">rfb</slot></body></html>"#,
     )
     .unwrap();
   tpl_svc.register_template("cli/leaf.cordis", "<p>LEAF</p>").unwrap();
@@ -3548,7 +3548,8 @@ async fn wasm_template_bridge_slots_props_render_template_reentrancy_and_helpers
     &[SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME],
   )
   .await;
-  assert!(tpl_svc.has_host_fn("cli__greet"));
+  assert!(tpl_svc.has_scoped_host_fn("cli", "greet"));
+  assert!(!tpl_svc.has_host_fn("greet"));
 
   // 4. Top-level render_template resolves helper, async_slot, WASM slot provider (with props + HtmlNode), RenderHead hook, and blocks nested render_template.
   let host_caller = WasmRpcCallerContext::host().with_context(ctx.clone());
@@ -3563,7 +3564,7 @@ async fn wasm_template_bridge_slots_props_render_template_reentrancy_and_helpers
 
   // 5. Unloading the helper plugin removes the helper from HostRegistry.
   f_helper.dispose().await.unwrap();
-  assert!(!tpl_svc.has_host_fn("cli__greet"));
+  assert!(!tpl_svc.has_scoped_host_fn("cli", "greet"));
   assert_eq!(bridge.template_helper_count(), 0);
 
   for f in [f_reenter, f_card] {

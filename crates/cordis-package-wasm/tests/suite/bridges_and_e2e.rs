@@ -2853,7 +2853,7 @@ async fn ssr_independent_slot_quota_structured_html_validation_and_wasm_helper_l
   // 3. Real WASM slot provider returning validated structured HtmlNode (sanitizing <script>, onclick, javascript:) and rejecting over-deep trees.
   let ctx = Context::new();
   let tpl_svc = Arc::new(TemplateService::new());
-  tpl_svc.register_template("acme/helper.cordis", "<p>{acme__badge(name)}</p>").unwrap();
+  tpl_svc.register_template("acme/helper.cordis", "<p>{badge(name)}</p>").unwrap();
   let _tp = ctx.provide(Arc::clone(&tpl_svc)).unwrap();
   let ctx = ctx.intercept::<TemplateService>(cordis_template::TemplateInterceptMeta { namespace: Some("acme".into()) });
   let bridge2 = SsrBridge::new();
@@ -2908,7 +2908,7 @@ async fn ssr_independent_slot_quota_structured_html_validation_and_wasm_helper_l
   assert_eq!(fiber_helper.settle().await, FiberSnapshot::Active);
   assert_eq!(bridge2.template_helper_count(), 1);
   assert!(!tpl_svc.has_host_fn("badge"), "non-host plugin must not squat global helper name");
-  assert!(tpl_svc.has_host_fn("acme__badge"), "non-host plugin helper must be namespace-scoped");
+  assert!(tpl_svc.has_scoped_host_fn("acme", "badge"), "non-host plugin helper must be namespace-scoped");
 
   let host_caller = WasmRpcCallerContext::host().with_context(ctx.clone());
   let props = encode_postcard(&std::collections::HashMap::from([("name".to_owned(), TemplateValue::String("ada".into()))])).unwrap();
@@ -2925,7 +2925,7 @@ async fn ssr_independent_slot_quota_structured_html_validation_and_wasm_helper_l
 
   fiber_helper.dispose().await.unwrap();
   assert_eq!(bridge2.template_helper_count(), 0);
-  assert!(!tpl_svc.has_host_fn("acme__badge"));
+  assert!(!tpl_svc.has_scoped_host_fn("acme", "badge"));
   ctx.fiber().dispose().await.unwrap();
 }
 
@@ -2942,8 +2942,8 @@ async fn ssr_template_helper_capability_scoping_async_handoff_reentrancy_and_slo
 
   let ctx = Context::new();
   let tpl_svc = Arc::new(TemplateService::new());
-  tpl_svc.register_template("tenant_a/page.cordis", "<p>{tenant_a__greet(name)}</p>").unwrap();
-  tpl_svc.register_template("tenant_a/loop.cordis", "<p>{tenant_a__self_loop()}</p>").unwrap();
+  tpl_svc.register_template("tenant_a/page.cordis", "<p>{greet(name)}</p>").unwrap();
+  tpl_svc.register_template("tenant_a/loop.cordis", "<p>{self_loop()}</p>").unwrap();
   let _tp = ctx.provide(Arc::clone(&tpl_svc)).unwrap();
   let ctx = ctx.intercept::<TemplateService>(cordis_template::TemplateInterceptMeta { namespace: Some("tenant_a".into()) });
   let bridge = SsrBridge::new();
@@ -2960,7 +2960,7 @@ async fn ssr_template_helper_capability_scoping_async_handoff_reentrancy_and_slo
   assert!(reg_denied.contains("std:template") && reg_denied.contains("capability denied"), "unexpected reg_denied: {reg_denied}");
   let unreg_denied = rpc_call::<_, UnregisterTemplateHelperResponse>(&rpc, &ssr_only_caller, "unregister_template_helper", &UnregisterTemplateHelperRequest { helper_id: 1 }).await.unwrap_err();
   assert!(unreg_denied.contains("std:template") && unreg_denied.contains("capability denied"), "unexpected unreg_denied: {unreg_denied}");
-  assert!(!tpl_svc.has_host_fn("evil") && !tpl_svc.has_host_fn("tenant_a__evil"));
+  assert!(!tpl_svc.has_host_fn("evil") && !tpl_svc.has_scoped_host_fn("tenant_a", "evil"));
 
   // 2. Plugin with std:template succeeds, is namespace-scoped, and invoking helper from async Tokio worker succeeds without panicking.
   let loader = WasmPluginLoader::new(WasmResourceLimits::from_profile(WasmResourceProfile::Standard))
@@ -2974,15 +2974,17 @@ async fn ssr_template_helper_capability_scoping_async_handoff_reentrancy_and_slo
   let comp_greet = loader.into_component(compiled_greet, ComponentOptions { inject: Inject::from_names([SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME]), ..Default::default() }).unwrap();
   let fiber_greet = ctx.use_component_with(comp_greet, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(fiber_greet.settle().await, FiberSnapshot::Active);
-  assert!(tpl_svc.has_host_fn("tenant_a__greet"));
+  assert!(tpl_svc.has_scoped_host_fn("tenant_a", "greet"));
   assert!(!tpl_svc.has_host_fn("greet"));
 
-  // Direct sync TemplateService::render on an async multi-threaded Tokio worker must NOT panic!
+  // Direct sync scoped TemplateService call on an async multi-threaded Tokio worker must NOT panic!
+  let scoped_tpl = ctx.get_service::<TemplateService>().unwrap();
   let props = std::collections::HashMap::from([("name".to_owned(), TemplateValue::String("world".into()))]);
-  let rendered = tpl_svc.render("tenant_a/page.cordis", &props).expect("async worker render with WASM helper must succeed");
+  let rendered =
+    TemplateService::call_with_cancel(&scoped_tpl, cordis_template::TemplateRequest { path: "page.cordis".into(), props }, None).expect("async worker render with WASM helper must succeed");
   assert_eq!(rendered.html, "<p>HELLO_ASYNC</p>");
   fiber_greet.dispose().await.unwrap();
-  assert!(!tpl_svc.has_host_fn("tenant_a__greet"));
+  assert!(!tpl_svc.has_scoped_host_fn("tenant_a", "greet"));
 
   // 3. Self-reentrant render_template -> plugin's own helper fails immediately (well below 5s timeout).
   let reg_loop = encode_postcard(&RegisterTemplateHelperRequest { helper_name: "self_loop".into(), event_name: "on_loop".into() }).unwrap();
@@ -3179,9 +3181,9 @@ async fn ssr_template_helper_current_thread_blocking_context_and_stack_isolation
 
   let ctx = Context::new();
   let tpl_svc = Arc::new(TemplateService::new());
-  tpl_svc.register_template("tenant_a/page.cordis", "<p>{tenant_a__greet()}</p>").unwrap();
+  tpl_svc.register_template("tenant_a/page.cordis", "<p>{greet()}</p>").unwrap();
   tpl_svc.register_template("tenant_a/slow.cordis", "<p>{host_wait()}</p>").unwrap();
-  tpl_svc.register_template("tenant_a/loop.cordis", "<p>{tenant_a__self_loop()}</p>").unwrap();
+  tpl_svc.register_template("tenant_a/loop.cordis", "<p>{self_loop()}</p>").unwrap();
   let entered = Arc::new(std::sync::Barrier::new(2));
   let release = Arc::new(std::sync::Barrier::new(2));
   let (e_cl, r_cl) = (Arc::clone(&entered), Arc::clone(&release));
@@ -3211,12 +3213,17 @@ async fn ssr_template_helper_current_thread_blocking_context_and_stack_isolation
   assert_eq!(fiber_greet.settle().await, FiberSnapshot::Active);
 
   // 1. Host spawn_blocking render with zero active RPC renders must succeed on current_thread runtime.
-  let tpl_bg = Arc::clone(&tpl_svc);
-  let bg_res = tokio::task::spawn_blocking(move || tpl_bg.render("tenant_a/page.cordis", &std::collections::HashMap::new())).await.unwrap().expect("host spawn_blocking render must succeed");
+  let scoped_tpl = ctx.get_service::<TemplateService>().unwrap();
+  let scoped_bg = scoped_tpl.clone();
+  let bg_res =
+    tokio::task::spawn_blocking(move || TemplateService::call_with_cancel(&scoped_bg, cordis_template::TemplateRequest { path: "page.cordis".into(), props: std::collections::HashMap::new() }, None))
+      .await
+      .unwrap()
+      .expect("host spawn_blocking render must succeed");
   assert_eq!(bg_res.html, "<p>HELLO_CT</p>");
 
   // 2. While a render_template RPC is actively running on a blocking thread, a direct synchronous
-  //    TemplateService::render on the current_thread runtime thread must return a clean error without panicking.
+  //    TemplateService render on the current_thread runtime thread must return a clean error without panicking.
   let host_caller = WasmRpcCallerContext::host().with_context(ctx.clone());
   let rpc_slow = Arc::clone(&rpc);
   let slow_task =
@@ -3230,7 +3237,8 @@ async fn ssr_template_helper_current_thread_blocking_context_and_stack_isolation
   });
   entered_wait.await.unwrap();
 
-  let sync_err = tpl_svc.render("tenant_a/page.cordis", &std::collections::HashMap::new()).expect_err("sync render on current_thread runtime thread must return clean error, not panic");
+  let sync_err = TemplateService::call_with_cancel(&scoped_tpl, cordis_template::TemplateRequest { path: "page.cordis".into(), props: std::collections::HashMap::new() }, None)
+    .expect_err("sync render on current_thread runtime thread must return clean error, not panic");
   assert!(sync_err.to_string().contains("current-thread"), "expected current-thread error, got: {sync_err}");
 
   let release_wait = tokio::task::spawn_blocking({
@@ -3280,4 +3288,140 @@ async fn ssr_template_helper_current_thread_blocking_context_and_stack_isolation
 
   fiber_loop.dispose().await.unwrap();
   fiber_greet.dispose().await.unwrap();
+}
+
+#[cfg(all(feature = "bridge-ssr", feature = "bridge-template"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssr_template_helper_namespace_isolation_validation_and_quota() {
+  use cordis_package_wasm::bridges::ssr::{SsrBridge, ssr_rpc_service};
+  use cordis_package_wasm::wire::services::SERVICE_SSR;
+  use cordis_package_wasm::wire::services::ssr::{RegisterTemplateHelperRequest, RegisterTemplateHelperResponse, RenderTemplateRequest, RenderTemplateResponse, TemplateValue};
+  use cordis_template::{TemplateInterceptMeta, TemplateService};
+
+  let root_ctx = Context::new();
+  let tpl_svc = Arc::new(TemplateService::new());
+  let _tp = root_ctx.provide(Arc::clone(&tpl_svc)).unwrap();
+  let bridge = SsrBridge::new();
+  let rpc = Arc::new(ssr_rpc_service(bridge.clone()));
+  let _sp = root_ctx.provide_named(SERVICE_SSR, Arc::clone(&rpc)).unwrap();
+
+  let loader = WasmPluginLoader::new(WasmResourceLimits { max_template_helpers_per_plugin: 1, ..WasmResourceLimits::from_profile(WasmResourceProfile::Standard) })
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_allowed_inject([SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME]);
+
+  // 1. Distinct normalized namespaces that previously collapsed to `foo_bar__` or digit-leading prefixes all register `fmt` without collision.
+  let namespaces = ["foo-bar", "foo_bar", "foo/bar", "foo.bar", "_foo_bar_", "42"];
+  let mut mounted = Vec::new();
+  for ns in namespaces {
+    tpl_svc.register_template(format!("{ns}/page.cordis"), "<p>{fmt()}</p>").unwrap();
+    let ns_ctx = root_ctx.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some(ns.into()) });
+    let reg = encode_postcard(&RegisterTemplateHelperRequest { helper_name: "fmt".into(), event_name: "ev:helper-1".into() }).unwrap();
+    let reply = encode_postcard(&TemplateValue::String(format!("OUT:{ns}"))).unwrap();
+    let wasm = common::build_service_calling_plugin_wasm_with_payload(SERVICE_SSR, "register_template_helper", &reg, Some(&reply));
+    let compiled = loader.compile(cordis_package_wasm::WasmSource::Bytes { name: format!("{ns}.wasm"), bytes: wasm }, CompileOptions::default()).await.unwrap().unwrap();
+    let comp = loader.into_component(compiled, ComponentOptions { inject: Inject::from_names([SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME]), ..Default::default() }).unwrap();
+    let fiber = ns_ctx.use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    assert!(tpl_svc.has_scoped_host_fn(ns, "fmt"));
+    assert!(!tpl_svc.has_host_fn("fmt"));
+    mounted.push((ns, ns_ctx, fiber));
+  }
+  for (ns, ns_ctx, _) in &mounted {
+    let caller = WasmRpcCallerContext::host().with_context(ns_ctx.clone());
+    let resp: RenderTemplateResponse = rpc_call(&rpc, &caller, "render_template", &RenderTemplateRequest { template_id: "page.cordis".into(), props: Vec::new() }).await.unwrap();
+    assert_eq!(resp.html, format!("<p>OUT:{ns}</p>"));
+  }
+
+  // 2. Plugin in namespace `a` registering `b__fmt` does not block or intercept `fmt` in `a/b` or `a-b`, and `a` cannot call `b`'s helper.
+  tpl_svc.register_template("a/page.cordis", "<p>{b__fmt()}</p>").unwrap();
+  tpl_svc.register_template("a/cross.cordis", "<p>{only_b()}</p>").unwrap();
+  tpl_svc.register_template("a/b/page.cordis", "<p>{fmt()}</p>").unwrap();
+  tpl_svc.register_template("a-b/page.cordis", "<p>{fmt()}</p>").unwrap();
+  let mount_helper = |ns: &str, helper: &str, out: &str| {
+    let root_ctx = root_ctx.clone();
+    let loader = loader.clone();
+    let (ns, helper, out) = (ns.to_owned(), helper.to_owned(), out.to_owned());
+    async move {
+      let ns_ctx = root_ctx.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some(ns.clone()) });
+      let reg = encode_postcard(&RegisterTemplateHelperRequest { helper_name: helper.clone(), event_name: "ev:run".into() }).unwrap();
+      let reply = encode_postcard(&TemplateValue::String(out)).unwrap();
+      let wasm = common::build_service_calling_plugin_wasm_with_payload(SERVICE_SSR, "register_template_helper", &reg, Some(&reply));
+      let compiled = loader.compile(cordis_package_wasm::WasmSource::Bytes { name: format!("{ns}-{helper}.wasm"), bytes: wasm }, CompileOptions::default()).await.unwrap().unwrap();
+      let comp = loader.into_component(compiled, ComponentOptions { inject: Inject::from_names([SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME]), ..Default::default() }).unwrap();
+      let fiber = ns_ctx.use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+      assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+      (ns_ctx, fiber)
+    }
+  };
+  let (ctx_a, f_a) = mount_helper("a", "b__fmt", "A_SQUAT").await;
+  let (ctx_ab, f_ab) = mount_helper("a/b", "fmt", "AB_REAL").await;
+  let (ctx_adashb, f_adashb) = mount_helper("a-b", "fmt", "ADASHB_REAL").await;
+  let (_ctx_b, f_b) = mount_helper("b", "only_b", "B_ONLY").await;
+
+  assert_eq!(
+    rpc_call::<_, RenderTemplateResponse>(
+      &rpc,
+      &WasmRpcCallerContext::host().with_context(ctx_a.clone()),
+      "render_template",
+      &RenderTemplateRequest { template_id: "page.cordis".into(), props: Vec::new() }
+    )
+    .await
+    .unwrap()
+    .html,
+    "<p>A_SQUAT</p>"
+  );
+  assert_eq!(
+    rpc_call::<_, RenderTemplateResponse>(&rpc, &WasmRpcCallerContext::host().with_context(ctx_ab), "render_template", &RenderTemplateRequest { template_id: "page.cordis".into(), props: Vec::new() })
+      .await
+      .unwrap()
+      .html,
+    "<p>AB_REAL</p>"
+  );
+  assert_eq!(
+    rpc_call::<_, RenderTemplateResponse>(
+      &rpc,
+      &WasmRpcCallerContext::host().with_context(ctx_adashb),
+      "render_template",
+      &RenderTemplateRequest { template_id: "page.cordis".into(), props: Vec::new() }
+    )
+    .await
+    .unwrap()
+    .html,
+    "<p>ADASHB_REAL</p>"
+  );
+  let cross_err = rpc_call::<_, RenderTemplateResponse>(
+    &rpc,
+    &WasmRpcCallerContext::host().with_context(ctx_a.clone()),
+    "render_template",
+    &RenderTemplateRequest { template_id: "cross.cordis".into(), props: Vec::new() },
+  )
+  .await
+  .unwrap_err();
+  assert!(cross_err.contains("template eval error"), "expected cross-namespace lookup failure, got: {cross_err}");
+
+  // 3. Invalid helper names are rejected before consuming quota; valid helper with `:`/`-` event name still succeeds.
+  let quota_limits = WasmResourceLimits { max_template_helpers_per_plugin: 1, ..Default::default() };
+  let quota_ctx = root_ctx.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some("quota_ns".into()) });
+  let quota_caller =
+    WasmRpcCallerContext::for_plugin(99, Arc::new(HashSet::from([SERVICE_SSR.to_owned(), cordis_template::TEMPLATE_SERVICE_NAME.to_owned()])), &quota_limits).with_context(quota_ctx.clone());
+  let before_count = bridge.template_helper_count();
+  for bad in ["", "bad-name", "bad:name", "1leading", "true", "false", "null", "props"] {
+    let err = rpc_call::<_, RegisterTemplateHelperResponse>(&rpc, &quota_caller, "register_template_helper", &RegisterTemplateHelperRequest { helper_name: bad.into(), event_name: "ev:ok".into() })
+      .await
+      .unwrap_err();
+    assert!(err.contains("invalid template helper name"), "expected invalid name error for {bad:?}, got: {err}");
+  }
+  assert_eq!(bridge.template_helper_count(), before_count, "rejected names must not consume helper quota");
+
+  // 4. Disposing all mounted plugins removes every scoped helper cleanly.
+  for (ns, _, fiber) in mounted {
+    fiber.dispose().await.unwrap();
+    assert!(!tpl_svc.has_scoped_host_fn(ns, "fmt"));
+  }
+  for f in [f_a, f_ab, f_adashb, f_b] {
+    f.dispose().await.unwrap();
+  }
+  assert_eq!(bridge.template_helper_count(), 0);
+  root_ctx.fiber().dispose().await.unwrap();
 }

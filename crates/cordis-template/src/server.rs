@@ -34,7 +34,7 @@ async fn run_ssr_until<T>(deadline: Instant, error_mode: ErrorMode, abort: &Abor
 async fn maybe_collect_head(
   req: &Request, head: Option<&Scoped<RenderHead>>, page_title: Option<String>, opts: &RenderOptions, deadline: Instant, abort: &AbortController,
 ) -> Result<Vec<Html>, ServerError> {
-  run_ssr_until(deadline, opts.error_mode, abort, collect_head_nodes(req.path(), head, page_title, opts)).await
+  run_ssr_until(deadline, opts.error_mode, abort, collect_head_nodes(req.path(), head, page_title, opts, None)).await
 }
 struct AbortOnDrop(AbortController, bool);
 impl Drop for AbortOnDrop {
@@ -132,7 +132,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
           };
           let ((body_html, _permit), nodes) = try_join(render_fut, maybe_collect_head(&req, head.as_ref(), page_title, &opts, deadline, &abort)).await?;
           opts.render_timeout = rem();
-          let html = run_ssr_until(deadline, opts.error_mode, &abort, finish_html_with_head(body_html, nodes, &opts)).await?;
+          let html = run_ssr_until(deadline, opts.error_mode, &abort, finish_html_with_head(body_html, nodes, &opts, None)).await?;
           guard.1 = false;
           res.set_html_with_options(html, &opts);
         }
