@@ -1415,7 +1415,7 @@ fn safe_open_primitives_reject_traversal_symlinks_and_fifos() {
   assert!(matches!(open_path_nofollow(&data_path), Ok(PathTarget::File(_))));
   assert!(matches!(open_path_nofollow(&nested), Ok(PathTarget::Dir(_))));
   assert!(matches!(open_path_nofollow(Path::new(&format!("{}/", nested.display()))), Ok(PathTarget::Dir(_))));
-  assert_eq!(open_path_nofollow(Path::new(&format!("{}/", data_path.display()))).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+  assert_eq!(open_path_nofollow(Path::new(&format!("{}/", data_path.display()))).err().unwrap().kind(), io::ErrorKind::NotADirectory);
 
   let _ = create_dir_all_nofollow_temp(&nested.join("child"), true).unwrap();
   assert_eq!(open_regular_file_in_dir(&cap_dir, OsStr::new("child"), false).unwrap_err().kind(), io::ErrorKind::InvalidInput);
@@ -1451,7 +1451,7 @@ fn safe_open_primitives_reject_traversal_symlinks_and_fifos() {
       assert_eq!(open_regular_file_in_dir(&cap_dir, OsStr::new("pipe.fifo"), append).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
     assert_eq!(open_path_nofollow(&fifo).err().unwrap().kind(), io::ErrorKind::InvalidData);
-    assert_eq!(create_dir_all_nofollow_temp(&fifo, true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(create_dir_all_nofollow_temp(&fifo, true).unwrap_err().kind(), io::ErrorKind::NotADirectory);
   }
 }
 
