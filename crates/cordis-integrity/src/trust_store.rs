@@ -1,7 +1,7 @@
 use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_canonical_seed_with_limits, encode_postcard_into_bounded};
 use crate::error::{ErrorSlot, IntegrityError, bounded_seq_seed, bounded_str_seed, check_bounded_str, check_limit, check_version, map_encode_bounded_err, ser_err, slot_check};
 use crate::hash::{Blake3Hash, StackBlake3Hasher};
-use crate::pqc::{ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, MlDsa65SecretKey, SignedEnvelope, current_unix_secs};
+use crate::pqc::{ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, SignedEnvelope, current_unix_secs, sign_digest};
 use serde::de;
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,8 @@ pub(crate) const MAX_C2SP_SIGNER_NAME_BYTES: usize = 256;
 pub const TRUST_STORE_UPDATE_VERSION: u16 = 1;
 const TRUST_STORE_UPDATE_CONTEXT: &[u8] = b"cordis:integrity:trust-store-update:v1";
 const TRUST_STORE_UPDATE_DOMAIN: &[u8] = b"cordis:integrity:trust-store-update:v1\0";
+const TRUST_STORE_ROTATION_CONTEXT: &[u8] = b"cordis:integrity:trust-store-root-rotation:v1";
+const TRUST_STORE_ROTATION_DOMAIN: &[u8] = b"cordis:integrity:trust-store-root-rotation:v1\0";
 const TRUST_STORE_UPDATE_LABEL: &str = "trust store update";
 const FLAG_HAS_NOT_BEFORE: u8 = 1 << 6;
 const FLAG_HAS_EXPIRES_AT: u8 = 1 << 7;
@@ -125,12 +127,19 @@ impl PartialEq for TrustStore {
   }
 }
 impl Eq for TrustStore {}
+/// Proof-of-possession counter-signature from an incoming `KeyRoles::ROOT` key during root rotation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootCounterSignature {
+  pub key_id: Blake3Hash,
+  pub signature: MlDsa65Signature,
+}
 /// Postcard-native payload for a signed monotonic [`TrustStore`] update.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustStoreUpdate {
   pub version: u64,
   pub expires_at: u64,
   pub store: TrustStore,
+  pub counter_signature: Option<RootCounterSignature>,
 }
 pub type SignedTrustStoreUpdate = SignedEnvelope<TrustStoreUpdate>;
 impl TrustStoreUpdate {
@@ -140,12 +149,48 @@ impl TrustStoreUpdate {
     [TRUST_STORE_UPDATE_DOMAIN, &envelope_version.to_le_bytes(), key_id.as_bytes(), &body.version.to_le_bytes(), &body.expires_at.to_le_bytes(), d.as_bytes()].into_iter().for_each(|p| h.update(p));
     h.finalize()
   }
+  pub fn counter_signing_payload(envelope_version: u16, old_key_id: &Blake3Hash, new_key_id: &Blake3Hash, body: &Self) -> Blake3Hash {
+    let mut h = StackBlake3Hasher::<192>::new();
+    let d = body.store.digest(TRUST_STORE_ROTATION_DOMAIN);
+    [TRUST_STORE_ROTATION_DOMAIN, &envelope_version.to_le_bytes(), old_key_id.as_bytes(), new_key_id.as_bytes(), &body.version.to_le_bytes(), &body.expires_at.to_le_bytes(), d.as_bytes()]
+      .into_iter()
+      .for_each(|p| h.update(p));
+    h.finalize()
+  }
+  fn counter_sign_with(update: &mut SignedTrustStoreUpdate, new_sk: &MlDsa65SecretKey, deterministic: bool) -> Result<(), IntegrityError> {
+    check_version(update.version, TRUST_STORE_UPDATE_VERSION, TRUST_STORE_UPDATE_LABEL)?;
+    let new_key_id = new_sk.key_id();
+    let digest = Self::counter_signing_payload(update.version, &update.key_id, &new_key_id, &update.body);
+    let signature = sign_digest(new_sk, &digest, TRUST_STORE_ROTATION_CONTEXT, deterministic)?;
+    update.body.counter_signature = Some(RootCounterSignature { key_id: new_key_id, signature });
+    Ok(())
+  }
+  fn sign_rotation_with(old_sk: &MlDsa65SecretKey, new_sk: &MlDsa65SecretKey, version: u64, expires_at: u64, store: TrustStore, deterministic: bool) -> Result<SignedTrustStoreUpdate, IntegrityError> {
+    let mut update =
+      SignedEnvelope::sign_with(old_sk, TRUST_STORE_UPDATE_VERSION, Self { version, expires_at, store, counter_signature: None }, Self::signing_payload, TRUST_STORE_UPDATE_CONTEXT, deterministic)?;
+    Self::counter_sign_with(&mut update, new_sk, deterministic)?;
+    Ok(update)
+  }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn sign(sk: &MlDsa65SecretKey, version: u64, expires_at: u64, store: TrustStore) -> Result<SignedTrustStoreUpdate, IntegrityError> {
-    SignedEnvelope::sign_with(sk, TRUST_STORE_UPDATE_VERSION, Self { version, expires_at, store }, Self::signing_payload, TRUST_STORE_UPDATE_CONTEXT, false)
+    SignedEnvelope::sign_with(sk, TRUST_STORE_UPDATE_VERSION, Self { version, expires_at, store, counter_signature: None }, Self::signing_payload, TRUST_STORE_UPDATE_CONTEXT, false)
   }
   pub fn sign_deterministic(sk: &MlDsa65SecretKey, version: u64, expires_at: u64, store: TrustStore) -> Result<SignedTrustStoreUpdate, IntegrityError> {
-    SignedEnvelope::sign_with(sk, TRUST_STORE_UPDATE_VERSION, Self { version, expires_at, store }, Self::signing_payload, TRUST_STORE_UPDATE_CONTEXT, true)
+    SignedEnvelope::sign_with(sk, TRUST_STORE_UPDATE_VERSION, Self { version, expires_at, store, counter_signature: None }, Self::signing_payload, TRUST_STORE_UPDATE_CONTEXT, true)
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn sign_rotation(old_sk: &MlDsa65SecretKey, new_sk: &MlDsa65SecretKey, version: u64, expires_at: u64, store: TrustStore) -> Result<SignedTrustStoreUpdate, IntegrityError> {
+    Self::sign_rotation_with(old_sk, new_sk, version, expires_at, store, false)
+  }
+  pub fn sign_rotation_deterministic(old_sk: &MlDsa65SecretKey, new_sk: &MlDsa65SecretKey, version: u64, expires_at: u64, store: TrustStore) -> Result<SignedTrustStoreUpdate, IntegrityError> {
+    Self::sign_rotation_with(old_sk, new_sk, version, expires_at, store, true)
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn counter_sign(update: &mut SignedTrustStoreUpdate, new_sk: &MlDsa65SecretKey) -> Result<(), IntegrityError> {
+    Self::counter_sign_with(update, new_sk, false)
+  }
+  pub fn counter_sign_deterministic(update: &mut SignedTrustStoreUpdate, new_sk: &MlDsa65SecretKey) -> Result<(), IntegrityError> {
+    Self::counter_sign_with(update, new_sk, true)
   }
   pub fn from_postcard(bytes: &[u8]) -> Result<SignedTrustStoreUpdate, IntegrityError> {
     Self::from_postcard_with_max_bytes(bytes, DEFAULT_MAX_POSTCARD_BYTES)
@@ -290,14 +335,44 @@ impl TrustStore {
   pub fn version(&self) -> u64 {
     self.version
   }
+  fn resolve_effective_root_at<'a>(&self, inc: &'a TrustStore, id: &Blake3Hash, now: u64) -> Result<&'a MlDsa65PublicKey, IntegrityError> {
+    if self.is_revoked(id) {
+      return Err(IntegrityError::RevokedKey(*id));
+    }
+    inc.resolve_slot(id, Some(now), Some(KeyRoles::ROOT))
+  }
   pub fn verify_signed_update(&self, update: &SignedTrustStoreUpdate) -> Result<Blake3Hash, IntegrityError> {
     self.verify_signed_update_at(update, current_unix_secs("verify_signed_update_at")?)
   }
   pub fn verify_signed_update_at(&self, update: &SignedTrustStoreUpdate, now: u64) -> Result<Blake3Hash, IntegrityError> {
     check_version(update.version, TRUST_STORE_UPDATE_VERSION, TRUST_STORE_UPDATE_LABEL)?;
-    (update.body.version > self.version).then_some(()).ok_or(IntegrityError::TrustStoreRollback { current_version: self.version, update_version: update.body.version })?;
+    let expected_version = self.version.checked_add(1).ok_or(IntegrityError::TrustStoreVersionOverflow { current_version: self.version })?;
+    if update.body.version <= self.version {
+      return Err(IntegrityError::TrustStoreRollback { current_version: self.version, update_version: update.body.version });
+    }
+    if update.body.version != expected_version {
+      return Err(IntegrityError::TrustStoreVersionSkip { current_version: self.version, expected_version, update_version: update.body.version });
+    }
     (now <= update.body.expires_at).then_some(()).ok_or(IntegrityError::TrustStoreExpired { version: update.body.version, expires_at: update.body.expires_at, now })?;
-    update.verify_with_trust_store_for_role_at(TRUST_STORE_UPDATE_VERSION, self, KeyRoles::ROOT, now, TrustStoreUpdate::signing_payload, TRUST_STORE_UPDATE_CONTEXT, TRUST_STORE_UPDATE_LABEL)
+    let signer =
+      update.verify_with_trust_store_for_role_at(TRUST_STORE_UPDATE_VERSION, self, KeyRoles::ROOT, now, TrustStoreUpdate::signing_payload, TRUST_STORE_UPDATE_CONTEXT, TRUST_STORE_UPDATE_LABEL)?;
+    let inc = &update.body.store;
+    let has_active_root = inc.entries.iter().any(|(id, slot)| !self.is_revoked(id) && slot.as_ref().is_some_and(|e| e.roles().contains(KeyRoles::ROOT) && now >= e.not_before && now <= e.expires_at));
+    if !has_active_root {
+      return Err(IntegrityError::TrustStoreRootLockout { version: update.body.version });
+    }
+    let old_root_remains_active = self.resolve_effective_root_at(inc, &signer, now).is_ok();
+    let cosig = match update.body.counter_signature.as_ref() {
+      Some(c) => Some(c),
+      None if !old_root_remains_active => return Err(IntegrityError::TrustStoreMissingRootCounterSignature { version: update.body.version, old_key_id: signer }),
+      None => None,
+    };
+    if let Some(c) = cosig {
+      let new_pk = self.resolve_effective_root_at(inc, &c.key_id, now)?;
+      let digest = TrustStoreUpdate::counter_signing_payload(update.version, &signer, &c.key_id, &update.body);
+      new_pk.verify_strict(digest.as_bytes(), &c.signature, TRUST_STORE_ROTATION_CONTEXT)?;
+    }
+    Ok(signer)
   }
   pub fn apply_signed_update(&mut self, update: &SignedTrustStoreUpdate) -> Result<Blake3Hash, IntegrityError> {
     self.apply_signed_update_at(update, current_unix_secs("apply_signed_update_at")?)
@@ -561,16 +636,49 @@ impl_seq_seed!(
     slot_check(s.0, TrustStore::from_wire(keys, revoked, windows, version, roles, signer_names))
   }
 );
+#[derive(Clone, Copy)]
+struct RootCounterSignatureSeed<'a>(&'a ErrorSlot);
+impl_seq_seed!(
+  RootCounterSignatureSeed<'_> => RootCounterSignature,
+  expecting: "root counter-signature",
+  de: |s, d| d.deserialize_struct("RootCounterSignature", &["key_id", "signature"], s),
+  visit_seq: |s, seq| {
+    let key_id: Blake3Hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &s))?;
+    let signature = seq.next_element_seed(MlDsa65Signature::de_seed(Some(s.0)))?.ok_or_else(|| de::Error::invalid_length(1, &s))?;
+    Ok(RootCounterSignature { key_id, signature })
+  }
+);
+#[derive(Clone, Copy)]
+struct OptionRootCounterSignatureSeed<'a>(&'a ErrorSlot);
+impl<'de> de::Visitor<'de> for OptionRootCounterSignatureSeed<'_> {
+  type Value = Option<RootCounterSignature>;
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("optional root counter-signature")
+  }
+  fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+    Ok(None)
+  }
+  fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    de::DeserializeSeed::deserialize(RootCounterSignatureSeed(self.0), d).map(Some)
+  }
+}
+impl<'de> de::DeserializeSeed<'de> for OptionRootCounterSignatureSeed<'_> {
+  type Value = Option<RootCounterSignature>;
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    d.deserialize_option(self)
+  }
+}
 struct TrustStoreUpdateSeed<'a>(&'a ErrorSlot);
 impl_seq_seed!(
   TrustStoreUpdateSeed<'_> => TrustStoreUpdate,
   expecting: "trust store update",
-  de: |s, d| d.deserialize_struct("TrustStoreUpdate", &["version", "expires_at", "store"], s),
+  de: |s, d| d.deserialize_struct("TrustStoreUpdate", &["version", "expires_at", "store", "counter_signature"], s),
   visit_seq: |s, seq| {
     let version: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &s))?;
     let expires_at: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &s))?;
     let store = seq.next_element_seed(TrustStoreSeed(Some(s.0)))?.ok_or_else(|| de::Error::invalid_length(2, &s))?;
-    Ok(TrustStoreUpdate { version, expires_at, store })
+    let counter_signature = seq.next_element_seed(OptionRootCounterSignatureSeed(s.0))?.ok_or_else(|| de::Error::invalid_length(3, &s))?;
+    Ok(TrustStoreUpdate { version, expires_at, store, counter_signature })
   }
 );
 struct IterSeq<F>(usize, F);

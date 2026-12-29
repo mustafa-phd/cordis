@@ -30,7 +30,7 @@ use cordis_integrity::{DEFAULT_LEDGER_ORIGIN, LedgerCheckpoint, MAX_LEDGER_ORIGI
 use cordis_integrity::{
   KeyRoles, ML_DSA_65_MAX_CONTEXT_LEN, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SECRET_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, ML_KEM_768_CIPHERTEXT_LEN, ML_KEM_768_PUBLIC_KEY_LEN, ML_KEM_768_SECRET_KEY_LEN,
   ML_KEM_768_SEED_LEN, ML_KEM_768_SESSION_KEY_LEN, MlDsa65Keypair, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, MlKem768Ciphertext, MlKem768Keypair, MlKem768PublicKey, MlKem768SecretKey,
-  MlKem768SessionKey, SignedEnvelope, TRUST_STORE_UPDATE_VERSION, TrustStore, TrustStoreUpdate, Zeroizing,
+  MlKem768SessionKey, RootCounterSignature, SignedEnvelope, TRUST_STORE_UPDATE_VERSION, TrustStore, TrustStoreUpdate, Zeroizing,
 };
 
 #[cfg(any(feature = "ledger", feature = "pqc"))]
@@ -719,10 +719,11 @@ fn trust_store_signed_monotonic_updates_prevent_rollback_and_freeze() {
 
   let (mut bad_ver, mut bad_exp, mut bad_store, mut bad_sig) = (v1_rt.clone(), v1_rt.clone(), v1_rt.clone(), v1_rt.clone());
   bad_ver.body.version = 2;
+  assert_eq!(store.apply_signed_update_at(&bad_ver, 250), Err(IntegrityError::TrustStoreVersionSkip { current_version: 0, expected_version: 1, update_version: 2 }));
   bad_exp.body.expires_at = 9999;
   bad_store.body.store.insert(rogue_kp.public_key().clone()).unwrap();
   bad_sig.signature = flip_sig(&bad_sig.signature);
-  for bad in [&bad_ver, &bad_exp, &bad_store, &bad_sig] {
+  for bad in [&bad_exp, &bad_store, &bad_sig] {
     assert!(matches!(store.apply_signed_update_at(bad, 250), Err(IntegrityError::VerificationFailed)));
   }
 
@@ -839,8 +840,11 @@ fn trust_store_version_persists_across_reload_and_supports_legacy_wire_formats()
   let mut v5_target = TrustStore::new();
   v5_target.insert_with_window_and_roles(root_kp.public_key().clone(), Some(100), Some(2_000), KeyRoles::ROOT).unwrap();
   v5_target.insert_with_window_and_roles(rotated_kp.public_key().clone(), Some(150), Some(1_500), KeyRoles::ROOT).unwrap();
-  let v5 = TrustStoreUpdate::sign_deterministic(root_kp.secret_key(), 5, 1_000, v5_target).unwrap();
-  assert_eq!(store.apply_signed_update_at(&v5, 500).unwrap(), root_id);
+  let mut v5 = TrustStoreUpdate::sign_deterministic(root_kp.secret_key(), 1, 1_000, v5_target.clone()).unwrap();
+  for ver in 1..=5 {
+    v5 = TrustStoreUpdate::sign_deterministic(root_kp.secret_key(), ver, 1_000, v5_target.clone()).unwrap();
+    assert_eq!(store.apply_signed_update_at(&v5, 500).unwrap(), root_id);
+  }
   assert_eq!(store.version(), 5);
 
   let mut reloaded = TrustStore::from_postcard(&store.to_postcard().unwrap()).unwrap();
@@ -1568,7 +1572,7 @@ fn trust_store_and_update_reject_overlong_non_canonical_varints() {
   let u_wire = update.to_postcard().unwrap();
   assert_eq!(TrustStoreUpdate::from_postcard(&u_wire).unwrap(), update);
   let sig_len = encode_postcard(&(ML_DSA_65_SIGNATURE_LEN as u64)).unwrap();
-  let bu = |ev: &[u8], bv: &[u8], exp: &[u8], sb: &[u8], sl: &[u8]| concat(&[ev, update.key_id.as_bytes(), bv, exp, sb, sl, update.signature.as_slice()]);
+  let bu = |ev: &[u8], bv: &[u8], exp: &[u8], sb: &[u8], sl: &[u8]| concat(&[ev, update.key_id.as_bytes(), bv, exp, sb, &[0], sl, update.signature.as_slice()]);
   assert_eq!(bu(&[1], &[1], &[0x0A], &wire, &sig_len), u_wire);
   let over_inner = b(&[1], &pk_len, &[0], &[1], &[1], &[0x80, 0], &[1]);
   for bad in [
@@ -1846,6 +1850,7 @@ fn trust_store_digest_and_signed_update_authenticate_embedded_store_version() {
     &encode_postcard(&update.body.version).unwrap(),
     &encode_postcard(&update.body.expires_at).unwrap(),
     &forged_wire,
+    &[0],
     &encode_postcard(&update.signature).unwrap(),
   ]);
   let decoded = TrustStoreUpdate::from_postcard(&u_forged).unwrap();
@@ -2877,6 +2882,7 @@ fn trust_store_signed_update_authenticates_and_preserves_signer_names() {
       &encode_postcard(&update.body.version).unwrap(),
       &encode_postcard(&update.body.expires_at).unwrap(),
       &tampered_store.to_postcard().unwrap(),
+      &[0],
       &encode_postcard(&update.signature).unwrap(),
     ]);
     let forged_update = TrustStoreUpdate::from_postcard(&forged_wire).unwrap();
@@ -3087,4 +3093,221 @@ fn trust_store_btreemap_canonical_order_determinism_and_merge_invariants() {
   assert_eq!(store_a.digest(b"wave33-canonical"), store_b.digest(b"wave33-canonical"));
   assert_eq!(serde_json::to_string(&store_a).unwrap(), serde_json::to_string(&store_b).unwrap());
   assert_eq!(TrustStore::from_postcard(&wire_a).unwrap(), store_a);
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_tuf_sequential_versions_reject_skip_replay_rollback_and_overflow() {
+  let root_kp = kp(201);
+  let root_id = root_kp.public_key().key_id();
+  let mut store = TrustStore::new();
+  store.insert_with_roles(root_kp.public_key().clone(), KeyRoles::ROOT).unwrap();
+
+  let mut target = TrustStore::new();
+  target.insert_with_roles(root_kp.public_key().clone(), KeyRoles::ROOT).unwrap();
+
+  // Replay at v0 (0 -> 0) fails with TrustStoreRollback.
+  let v0 = TrustStoreUpdate::sign_deterministic(root_kp.secret_key(), 0, 5_000, target.clone()).unwrap();
+  assert_eq!(store.verify_signed_update_at(&v0, 1_000), Err(IntegrityError::TrustStoreRollback { current_version: 0, update_version: 0 }));
+  assert_eq!(store.apply_signed_update_at(&v0, 1_000), Err(IntegrityError::TrustStoreRollback { current_version: 0, update_version: 0 }));
+
+  // Arbitrary version skip (0 -> 2) fails with TrustStoreVersionSkip and leaves store untouched.
+  let v2_skip = TrustStoreUpdate::sign_deterministic(root_kp.secret_key(), 2, 5_000, target.clone()).unwrap();
+  assert_eq!(store.verify_signed_update_at(&v2_skip, 1_000), Err(IntegrityError::TrustStoreVersionSkip { current_version: 0, expected_version: 1, update_version: 2 }));
+  assert_eq!(store.apply_signed_update_at(&v2_skip, 1_000), Err(IntegrityError::TrustStoreVersionSkip { current_version: 0, expected_version: 1, update_version: 2 }));
+  assert_eq!(store.version(), 0);
+
+  // Sequential increment (0 -> 1) succeeds.
+  let v1 = TrustStoreUpdate::sign_deterministic(root_kp.secret_key(), 1, 5_000, target.clone()).unwrap();
+  assert_eq!(store.apply_signed_update_at(&v1, 1_000).unwrap(), root_id);
+  assert_eq!(store.version(), 1);
+
+  // Replay (1 -> 1) and rollback (1 -> 0) fail with TrustStoreRollback.
+  assert_eq!(store.verify_signed_update_at(&v1, 1_000), Err(IntegrityError::TrustStoreRollback { current_version: 1, update_version: 1 }));
+  assert_eq!(store.apply_signed_update_at(&v0, 1_000), Err(IntegrityError::TrustStoreRollback { current_version: 1, update_version: 0 }));
+
+  // Version skip from v1 (1 -> 3) fails with TrustStoreVersionSkip.
+  let v3_skip = TrustStoreUpdate::sign_deterministic(root_kp.secret_key(), 3, 5_000, target.clone()).unwrap();
+  assert_eq!(store.apply_signed_update_at(&v3_skip, 1_000), Err(IntegrityError::TrustStoreVersionSkip { current_version: 1, expected_version: 2, update_version: 3 }));
+  assert_eq!(store.version(), 1);
+
+  // Overflow when current store is at u64::MAX fails with TrustStoreVersionOverflow.
+  let empty_names = Vec::<(Blake3Hash, String)>::new();
+  let max_wire = encode_postcard(&(vec![root_kp.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(None::<u64>, None::<u64>)], u64::MAX, vec![KeyRoles::ROOT.bits()], &empty_names)).unwrap();
+  let mut max_store = TrustStore::from_postcard(&max_wire).unwrap();
+  assert_eq!(max_store.version(), u64::MAX);
+  let u_max = TrustStoreUpdate::sign_deterministic(root_kp.secret_key(), u64::MAX, 5_000, target).unwrap();
+  assert_eq!(max_store.verify_signed_update_at(&u_max, 1_000), Err(IntegrityError::TrustStoreVersionOverflow { current_version: u64::MAX }));
+  assert_eq!(max_store.apply_signed_update_at(&u_max, 1_000), Err(IntegrityError::TrustStoreVersionOverflow { current_version: u64::MAX }));
+  assert_eq!(max_store.version(), u64::MAX);
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_tuf_root_rotation_requires_valid_cross_signature_and_prevents_lockout() {
+  let (root1, root2, root3, revoked_root, op_kp, rogue_kp) = (kp(202), kp(203), kp(204), kp(205), kp(206), kp(207));
+  let (r1_id, r3_id, rev_id, op_id, rogue_id) =
+    (root1.public_key().key_id(), root3.public_key().key_id(), revoked_root.public_key().key_id(), op_kp.public_key().key_id(), rogue_kp.public_key().key_id());
+
+  let mut store = TrustStore::new();
+  store.insert_with_window_and_roles(root1.public_key().clone(), Some(100), Some(10_000), KeyRoles::ROOT).unwrap();
+  store.insert(op_kp.public_key().clone()).unwrap();
+  store.revoke(rev_id);
+  let snapshot = store.clone();
+
+  // 1. Zero-active-root lockout cases must be rejected before mutating `store`:
+  //    (a) empty target store
+  let empty_u = TrustStoreUpdate::sign_deterministic(root1.secret_key(), 1, 5_000, TrustStore::new()).unwrap();
+  assert_eq!(store.apply_signed_update_at(&empty_u, 1_000), Err(IntegrityError::TrustStoreRootLockout { version: 1 }));
+  assert_eq!(store, snapshot);
+
+  //    (b) operational-only keys (no KeyRoles::ROOT)
+  let mut op_only = TrustStore::new();
+  op_only.insert(op_kp.public_key().clone()).unwrap();
+  let op_only_u = TrustStoreUpdate::sign_deterministic(root1.secret_key(), 1, 5_000, op_only).unwrap();
+  assert_eq!(store.apply_signed_update_at(&op_only_u, 1_000), Err(IntegrityError::TrustStoreRootLockout { version: 1 }));
+  assert_eq!(store, snapshot);
+
+  //    (c) only root key in target is permanently revoked in `store`
+  let mut only_rev_root = TrustStore::new();
+  only_rev_root.insert_with_roles(revoked_root.public_key().clone(), KeyRoles::ROOT).unwrap();
+  let rev_root_u = TrustStoreUpdate::sign_rotation_deterministic(root1.secret_key(), revoked_root.secret_key(), 1, 5_000, only_rev_root).unwrap();
+  assert_eq!(store.apply_signed_update_at(&rev_root_u, 1_000), Err(IntegrityError::TrustStoreRootLockout { version: 1 }));
+  assert_eq!(store, snapshot);
+
+  //    (d) only root key in target is expired or not-yet-valid at `now`
+  let mut exp_root = TrustStore::new();
+  exp_root.insert_with_window_and_roles(root2.public_key().clone(), Some(100), Some(999), KeyRoles::ROOT).unwrap();
+  let exp_root_u = TrustStoreUpdate::sign_rotation_deterministic(root1.secret_key(), root2.secret_key(), 1, 5_000, exp_root).unwrap();
+  assert_eq!(store.apply_signed_update_at(&exp_root_u, 1_000), Err(IntegrityError::TrustStoreRootLockout { version: 1 }));
+  let mut future_root = TrustStore::new();
+  future_root.insert_with_window_and_roles(root2.public_key().clone(), Some(1_001), Some(5_000), KeyRoles::ROOT).unwrap();
+  let future_root_u = TrustStoreUpdate::sign_rotation_deterministic(root1.secret_key(), root2.secret_key(), 1, 5_000, future_root).unwrap();
+  assert_eq!(store.apply_signed_update_at(&future_root_u, 1_000), Err(IntegrityError::TrustStoreRootLockout { version: 1 }));
+  assert_eq!(store, snapshot);
+
+  // 2. Root rotation without incoming counter-signature must be rejected whenever old root is:
+  //    (a) absent, (b) revoked, (c) expired in target, or (d) demoted from KeyRoles::ROOT.
+  let mut r2_only = TrustStore::new();
+  r2_only.insert_with_roles(root2.public_key().clone(), KeyRoles::ROOT).unwrap();
+
+  let mut r1_revoked = r2_only.clone();
+  r1_revoked.revoke(r1_id);
+
+  let mut r1_expired = r2_only.clone();
+  r1_expired.insert_with_window_and_roles(root1.public_key().clone(), Some(100), Some(999), KeyRoles::ROOT).unwrap();
+
+  let mut r1_demoted = r2_only.clone();
+  r1_demoted.insert_with_roles(root1.public_key().clone(), KeyRoles::OPERATIONAL).unwrap();
+
+  for target in [r2_only.clone(), r1_revoked, r1_expired, r1_demoted] {
+    let missing_cosig = TrustStoreUpdate::sign_deterministic(root1.secret_key(), 1, 5_000, target).unwrap();
+    assert_eq!(store.verify_signed_update_at(&missing_cosig, 1_000), Err(IntegrityError::TrustStoreMissingRootCounterSignature { version: 1, old_key_id: r1_id }));
+    assert_eq!(store.apply_signed_update_at(&missing_cosig, 1_000), Err(IntegrityError::TrustStoreMissingRootCounterSignature { version: 1, old_key_id: r1_id }));
+    assert_eq!(store, snapshot);
+  }
+
+  // 3. Invalid / tampered / replayed / revoked / unauthorized / expired counter-signatures must be rejected.
+  let valid_rot = TrustStoreUpdate::sign_rotation_deterministic(root1.secret_key(), root2.secret_key(), 1, 5_000, r2_only.clone()).unwrap();
+
+  //    (a) flipped counter-signature bytes
+  let mut bad_cosig_sig = valid_rot.clone();
+  let cs = bad_cosig_sig.body.counter_signature.as_mut().unwrap();
+  cs.signature = flip_sig(&cs.signature);
+  assert_eq!(store.apply_signed_update_at(&bad_cosig_sig, 1_000), Err(IntegrityError::VerificationFailed));
+
+  //    (b) domain-separation replay: old-root signature copied into counter_signature (even when old root stays active!)
+  let mut keep_r1 = TrustStore::new();
+  keep_r1.insert_with_roles(root1.public_key().clone(), KeyRoles::ROOT).unwrap();
+  let mut replay_sig = TrustStoreUpdate::sign_deterministic(root1.secret_key(), 1, 5_000, keep_r1).unwrap();
+  replay_sig.body.counter_signature = Some(RootCounterSignature { key_id: r1_id, signature: replay_sig.signature.clone() });
+  assert_eq!(store.apply_signed_update_at(&replay_sig, 1_000), Err(IntegrityError::VerificationFailed));
+
+  //    (c) counter-signature from untrusted key not in target store
+  let rogue_cosig = TrustStoreUpdate::sign_rotation_deterministic(root1.secret_key(), rogue_kp.secret_key(), 1, 5_000, r2_only.clone()).unwrap();
+  assert_eq!(store.apply_signed_update_at(&rogue_cosig, 1_000), Err(IntegrityError::UntrustedKey(rogue_id)));
+
+  //    (d) counter-signature from key permanently revoked in `store` (even if target includes another active root + tries to re-insert revoked_root)
+  let mut r2_plus_rev = r2_only.clone();
+  r2_plus_rev.insert_with_roles(revoked_root.public_key().clone(), KeyRoles::ROOT).unwrap();
+  let rev_cosig = TrustStoreUpdate::sign_rotation_deterministic(root1.secret_key(), revoked_root.secret_key(), 1, 5_000, r2_plus_rev).unwrap();
+  assert_eq!(store.apply_signed_update_at(&rev_cosig, 1_000), Err(IntegrityError::RevokedKey(rev_id)));
+
+  //    (e) counter-signature from non-ROOT key in target store
+  let mut r2_plus_op = r2_only.clone();
+  r2_plus_op.insert_with_roles(op_kp.public_key().clone(), KeyRoles::OPERATIONAL).unwrap();
+  let op_cosig = TrustStoreUpdate::sign_rotation_deterministic(root1.secret_key(), op_kp.secret_key(), 1, 5_000, r2_plus_op).unwrap();
+  assert_eq!(store.apply_signed_update_at(&op_cosig, 1_000), Err(IntegrityError::UnauthorizedRole { key_id: op_id, required: KeyRoles::ROOT, actual: KeyRoles::OPERATIONAL }));
+
+  //    (f) counter-signature from not-yet-valid or expired root key in target store
+  let mut r2_plus_future_r3 = r2_only.clone();
+  r2_plus_future_r3.insert_with_window_and_roles(root3.public_key().clone(), Some(2_000), Some(5_000), KeyRoles::ROOT).unwrap();
+  let future_cosig = TrustStoreUpdate::sign_rotation_deterministic(root1.secret_key(), root3.secret_key(), 1, 5_000, r2_plus_future_r3).unwrap();
+  assert_eq!(store.apply_signed_update_at(&future_cosig, 1_000), Err(IntegrityError::NotYetValid { key_id: r3_id, not_before: 2_000, now: 1_000 }));
+  assert_eq!(store, snapshot);
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_tuf_chained_root_rotations_and_canonical_postcard_roundtrip() {
+  let (root1, root2, root3, root4, op_kp) = (kp(208), kp(209), kp(210), kp(211), kp(212));
+  let (r1_id, r2_id, r3_id, r4_id, op_id) = (root1.public_key().key_id(), root2.public_key().key_id(), root3.public_key().key_id(), root4.public_key().key_id(), op_kp.public_key().key_id());
+
+  let mut store = TrustStore::new();
+  store.insert_with_roles(root1.public_key().clone(), KeyRoles::ROOT).unwrap();
+
+  // v0 -> v1: routine operational update keeping root1 active (compact wire format, no counter-signature).
+  let mut v1_target = TrustStore::new();
+  v1_target.insert_with_roles(root1.public_key().clone(), KeyRoles::ROOT).unwrap();
+  v1_target.insert(op_kp.public_key().clone()).unwrap();
+  let v1 = TrustStoreUpdate::sign_deterministic(root1.secret_key(), 1, 5_000, v1_target).unwrap();
+  assert!(v1.body.counter_signature.is_none());
+  let v1_wire = v1.to_postcard().unwrap();
+  assert_eq!(TrustStoreUpdate::from_postcard(&v1_wire).unwrap(), v1);
+  assert_eq!(store.apply_signed_update_at(&v1, 1_000).unwrap(), r1_id);
+  assert_eq!((store.version(), store.contains(&r1_id), store.contains(&op_id)), (1, true, true));
+
+  // v1 -> v2: cross-signed root rotation root1 -> root2 (revoking root1) via `sign_rotation_deterministic`.
+  let mut v2_target = TrustStore::new();
+  v2_target.insert_with_roles(root2.public_key().clone(), KeyRoles::ROOT).unwrap();
+  v2_target.insert(op_kp.public_key().clone()).unwrap();
+  v2_target.revoke(r1_id);
+  let v2 = TrustStoreUpdate::sign_rotation_deterministic(root1.secret_key(), root2.secret_key(), 2, 5_000, v2_target).unwrap();
+  assert_eq!(v2.body.counter_signature.as_ref().map(|c| c.key_id), Some(r2_id));
+  let v2_wire = v2.to_postcard().unwrap();
+  let v2_rt = TrustStoreUpdate::from_postcard(&v2_wire).unwrap();
+  assert_eq!(v2_rt, v2);
+  // Canonical postcard rejects invalid Option discriminant (0x02) on counter_signature.
+  let mut bad_opt = v1_wire.clone();
+  let sig_tail = encode_postcard(&v1.signature).unwrap().len();
+  bad_opt[v1_wire.len() - sig_tail - 1] = 2;
+  assert!(matches!(TrustStoreUpdate::from_postcard(&bad_opt), Err(IntegrityError::Serialization(_))));
+
+  assert_eq!(store.apply_signed_update_at(&v2_rt, 1_000).unwrap(), r1_id);
+  assert_eq!((store.version(), store.is_revoked(&r1_id), store.contains(&r2_id)), (2, true, true));
+
+  // v2 -> v3: cross-signed root rotation root2 -> root3 via two-step `sign_deterministic` + `counter_sign_deterministic`.
+  let mut v3_target = TrustStore::new();
+  v3_target.insert_with_roles(root3.public_key().clone(), KeyRoles::ROOT).unwrap();
+  let mut v3 = TrustStoreUpdate::sign_deterministic(root2.secret_key(), 3, 5_000, v3_target).unwrap();
+  assert_eq!(store.verify_signed_update_at(&v3, 1_000), Err(IntegrityError::TrustStoreMissingRootCounterSignature { version: 3, old_key_id: r2_id }));
+  TrustStoreUpdate::counter_sign_deterministic(&mut v3, root3.secret_key()).unwrap();
+  let v3_rt = TrustStoreUpdate::from_postcard(&v3.to_postcard().unwrap()).unwrap();
+  assert_eq!(v3_rt, v3);
+  assert_eq!(store.apply_signed_update_at(&v3_rt, 1_000).unwrap(), r2_id);
+  assert_eq!((store.version(), store.contains(&r2_id), store.contains(&r3_id)), (3, false, true));
+
+  // v3 -> v4: explicit cross-signed operational update keeping root3 active AND pre-staging root4.
+  let mut v4_target = TrustStore::new();
+  v4_target.insert_with_roles(root3.public_key().clone(), KeyRoles::ROOT).unwrap();
+  v4_target.insert_with_roles(root4.public_key().clone(), KeyRoles::ROOT).unwrap();
+  let v4 = TrustStoreUpdate::sign_rotation_deterministic(root3.secret_key(), root4.secret_key(), 4, 5_000, v4_target).unwrap();
+  assert_eq!(store.apply_signed_update_at(&v4, 1_000).unwrap(), r3_id);
+  assert_eq!((store.version(), store.contains(&r3_id), store.contains(&r4_id)), (4, true, true));
+
+  // Old revoked root1 cannot sign any further updates.
+  let mut bogus = TrustStore::new();
+  bogus.insert_with_roles(root4.public_key().clone(), KeyRoles::ROOT).unwrap();
+  let rev_attempt = TrustStoreUpdate::sign_rotation_deterministic(root1.secret_key(), root4.secret_key(), 5, 5_000, bogus).unwrap();
+  assert_eq!(store.apply_signed_update_at(&rev_attempt, 1_000), Err(IntegrityError::RevokedKey(r1_id)));
 }

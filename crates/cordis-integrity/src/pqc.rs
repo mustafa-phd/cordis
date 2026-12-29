@@ -5,7 +5,7 @@ use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, decod
 use crate::error::{ErrorSlot, IntegrityError, MAX_ML_DSA_65_CONTEXT_LEN, check_version, map_decode_err, slot_check, to_arr};
 use crate::hash::{Blake3Hash, blake3_hash, constant_time_eq_32};
 use crate::mldsa65_verify::ExpandedVerifyKey;
-pub use crate::trust_store::{KeyRoles, SignedTrustStoreUpdate, TRUST_STORE_UPDATE_VERSION, TrustStore, TrustStoreUpdate};
+pub use crate::trust_store::{KeyRoles, RootCounterSignature, SignedTrustStoreUpdate, TRUST_STORE_UPDATE_VERSION, TrustStore, TrustStoreUpdate};
 use fips203::ml_kem_768;
 use fips203::traits::{Decaps as KemDecaps, Encaps as KemEncaps, KeyGen as KemKeyGen, SerDes as KemSerDes};
 use fips204::ml_dsa_65;
