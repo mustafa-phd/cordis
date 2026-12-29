@@ -8,12 +8,13 @@ use crate::{
   error::SsrError,
   escape::{escape_attr, write_attr, write_escaped_attr, write_escaped_attr_preserving_entities, write_escaped_script_content},
   head::{AttrCollector, DEFAULT_MAX_HEAD_ELEMENTS, HeadCollector, HeadKeySet, LinkHeaderSet},
-  html::Html,
+  html::{DeferredPayload, Html},
   http::{is_same_origin_path, is_valid_http_field_value},
   response::{AbortRegistration, AbortSignal, DEFAULT_MAX_OUTPUT_BYTES, NoncePolicy, RenderOptions, ResponseMeta, TimeoutFuture, require_script_nonce},
   sanitize::{AttrKind, classify_attr},
   scan::{decode_entities, find_doc_markers, for_each_html_attr},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use cordis_integrity::ascii::push_u64;
 use engine::{EngineMode, InFlight, OooMode, PendingBoundary, StreamEngine, render_to_string_opt, resolve_blocking_slice};
@@ -27,6 +28,7 @@ use walk::{HeadShell, Seg, WalkBudget, write_one_elem_attr};
 pub const FALLBACK: &str = "<section role=\"alert\"><p>This section is temporarily unavailable.</p></section>";
 pub(super) const SWAP_RUNTIME_BODY: &str = include_str!("../swap_runtime.js");
 pub(super) const ISLAND_RUNTIME_BODY: &str = include_str!("../island_runtime.js");
+pub(super) const DEFER_RUNTIME_BODY: &str = include_str!("../defer_runtime.js");
 pub(super) const REC_WALK_DEPTH: usize = 64;
 pub(super) const MAX_BLOCKING_DEPTH: usize = 128;
 pub(super) const IN_FLIGHT_SMALL_CAP: usize = 64;
@@ -37,7 +39,16 @@ pub(super) type Deadline = Option<tokio::time::Instant>;
 pub(super) type Deadline = ();
 pub(super) type To = (Option<Duration>, Deadline, bool);
 pub(super) type SuspFut = BoxFuture<'static, Result<Html, SsrError>>;
-pub(super) type PendItem = (u64, Option<Html>, SuspFut);
+pub(super) type DeferFut = BoxFuture<'static, Result<DeferredPayload, SsrError>>;
+pub(super) enum PendKind {
+  Slot(Option<Html>, SuspFut),
+  Deferred(Cow<'static, str>, DeferFut),
+}
+pub(super) enum PendingOutcome {
+  Slot(Html),
+  Deferred(DeferredPayload),
+}
+pub(super) type PendItem = (u64, PendKind);
 pub(super) type Pend = (Vec<PendItem>, u64);
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -170,6 +181,59 @@ pub(super) fn write_swap_rc_call(out: &mut String, id: u64, prefix: &str) {
     out.extend([",\"", prefix, "\""]);
   }
   out.push_str(")</script>");
+}
+const HEX: &[u8; 16] = b"0123456789abcdef";
+pub(super) fn write_js_escaped_string(s: &str, out: &mut String) {
+  out.reserve(s.len().saturating_add(2));
+  out.push('"');
+  let mut last = 0;
+  for (i, ch) in s.char_indices() {
+    let esc = match ch {
+      '"' => "\\\"",
+      '\\' => "\\\\",
+      '\n' => "\\n",
+      '\r' => "\\r",
+      '\t' => "\\t",
+      '<' => "\\u003c",
+      '>' => "\\u003e",
+      '&' => "\\u0026",
+      '\u{2028}' => "\\u2028",
+      '\u{2029}' => "\\u2029",
+      c if (c as u32) < 0x20 => {
+        out.push_str(&s[last..i]);
+        let b = c as u8;
+        out.push_str("\\u00");
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+        last = i + ch.len_utf8();
+        continue;
+      }
+      _ => continue,
+    };
+    out.push_str(&s[last..i]);
+    out.push_str(esc);
+    last = i + ch.len_utf8();
+  }
+  out.push_str(&s[last..]);
+  out.push('"');
+}
+pub(super) fn write_js_escaped_json(s: &str, out: &mut String) {
+  out.reserve(s.len());
+  let mut last = 0;
+  for (i, ch) in s.char_indices() {
+    let esc = match ch {
+      '<' => "\\u003c",
+      '>' => "\\u003e",
+      '&' => "\\u0026",
+      '\u{2028}' => "\\u2028",
+      '\u{2029}' => "\\u2029",
+      _ => continue,
+    };
+    out.push_str(&s[last..i]);
+    out.push_str(esc);
+    last = i + ch.len_utf8();
+  }
+  out.push_str(&s[last..]);
 }
 pub(super) fn merge_attrs(dst: &mut [AttrCollector; 2], src: [AttrCollector; 2]) {
   for (d, s) in dst.iter_mut().zip(src) {
@@ -384,11 +448,13 @@ struct StreamCore {
   inf: InFlight,
   err_fbs: Vec<Option<Html>>,
   err_fb_islands: Vec<Option<()>>,
+  defer_keys: Vec<Option<Cow<'static, str>>>,
   head_keys: HeadKeySet,
   head_slots: Vec<Option<()>>,
   emitted_links: LinkHeaderSet,
   link_headers: Vec<String>,
   island_emitted: bool,
+  defer_emitted: bool,
   bootstrap_emitted: bool,
   swap_emitted: bool,
   id_prefix: String,
@@ -409,8 +475,10 @@ impl StreamCore {
     check_max_bytes(self.emitted_bytes, self.opts.max_output_bytes)
   }
   fn mark_head_slots(&mut self, items: &[PendItem]) {
-    for &(id, _, _) in items {
-      if let Ok(idx) = slot_index(id, self.base_id) {
+    for (id, kind) in items {
+      if matches!(kind, PendKind::Slot(..))
+        && let Ok(idx) = slot_index(*id, self.base_id)
+      {
         slot_set(&mut self.head_slots, idx, ());
       }
     }
@@ -436,16 +504,56 @@ impl StreamCore {
   }
   fn spawn(&mut self, ps: Vec<PendItem>, mut act: Option<&mut Vec<Option<()>>>) {
     let (to, rem, base_id) = (self.to, remaining(self.to), self.base_id);
-    for (id, err_fb, content) in ps {
+    for (id, kind) in ps {
       let Ok(idx) = slot_index(id, base_id) else { continue };
-      if let Some(a) = act.as_deref_mut() {
-        slot_set(a, idx, ());
+      match kind {
+        PendKind::Slot(err_fb, content) => {
+          if let Some(a) = act.as_deref_mut() {
+            slot_set(a, idx, ());
+          }
+          if let Some(efb) = err_fb {
+            slot_set(&mut self.err_fbs, idx, efb);
+          }
+          self.inf.push(PendingBoundary::slot(id, TimeoutFuture::new_checked(content, to.0, rem, "boundary", id, to.2, None)));
+        }
+        PendKind::Deferred(key, fut) => {
+          slot_set(&mut self.defer_keys, idx, key);
+          self.inf.push(PendingBoundary::deferred(id, TimeoutFuture::new_checked(fut, to.0, rem, "deferred", id, to.2, None)));
+        }
       }
-      if let Some(efb) = err_fb {
-        slot_set(&mut self.err_fbs, idx, efb);
-      }
-      self.inf.push(PendingBoundary(id, TimeoutFuture::new_checked(content, to.0, rem, "boundary", id, to.2, None)));
     }
+  }
+  fn emit_deferred_script(&mut self, key: &str, payload: Result<&DeferredPayload, &str>, out: &mut String) -> Result<(), SsrError> {
+    let nonce = require_script_nonce(self.opts.nonce.as_deref(), self.opts.nonce_policy)?;
+    if !self.defer_emitted && !self.island_emitted {
+      self.defer_emitted = true;
+      write_script(out, nonce, &[">", DEFER_RUNTIME_BODY, "</script>"]);
+    }
+    write_script(out, nonce, &[">"]);
+    match payload {
+      Ok(DeferredPayload::Json(json)) => {
+        out.push_str("window.$cordisD(");
+        write_js_escaped_string(key, out);
+        out.push(',');
+        write_js_escaped_json(json, out);
+        out.push_str(")</script>");
+      }
+      Ok(DeferredPayload::Bytes(bytes)) => {
+        out.push_str("window.$cordisD(");
+        write_js_escaped_string(key, out);
+        out.push_str(",\"");
+        STANDARD.encode_string(bytes, out);
+        out.push_str("\",1)</script>");
+      }
+      Err(msg) => {
+        out.push_str("window.$cordisDE(");
+        write_js_escaped_string(key, out);
+        out.push(',');
+        write_js_escaped_string(msg, out);
+        out.push_str(")</script>");
+      }
+    }
+    Ok(())
   }
   fn filter_head_slot(&mut self, id: u64, mut body: Html) -> (Html, bool) {
     let is_head = slot_index(id, self.base_id).ok().and_then(|idx| slot_take(&mut self.head_slots, idx)).is_some();

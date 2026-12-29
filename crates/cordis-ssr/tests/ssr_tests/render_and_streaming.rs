@@ -7793,3 +7793,428 @@ async fn sticky_plaintext_blocks_subsequent_slots_and_suppresses_ooo_slot_nonces
   );
   assert!(slot_html.contains(&format!(r#"<script nonce="{nonce}">slot_hoisted_head_ok</script>"#)), "OOO slot hoisted head script must still be nonced:\n{slot_html}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn wave43a_raw_html_tracks_html5_contexts_and_suppresses_nonces_and_slots() {
+  use cordis_ssr::{PostponedSlots, RenderOptions, StreamingMode, prerender, resume};
+
+  let nonce = "w43a_r4w_n0nc3_01";
+  let opts = |mode| RenderOptions::new().with_nonce(nonce).with_streaming_mode(mode);
+
+  // 1. Html::Raw opening and closing rawtext / RCDATA / comment / foreign CDATA / noscript
+  //    must suppress nonces inside those contexts and re-enable them after closing.
+  let cases: &[(&str, &str, &str)] = &[
+    ("raw_textarea", "<textarea>", "</textarea>"),
+    ("raw_title", "<title>", "</title>"),
+    ("raw_script", "<script>", "</script>"),
+    ("raw_style", "<style>", "</style>"),
+    ("raw_xmp", "<xmp>", "</xmp>"),
+    ("raw_iframe", "<iframe>", "</iframe>"),
+    ("raw_noembed", "<noembed>", "</noembed>"),
+    ("raw_noframes", "<noframes>", "</noframes>"),
+    ("raw_comment", "<!--", "-->"),
+    ("raw_svg_cdata", "<svg><![CDATA[", "]]></svg>"),
+    ("raw_math_cdata", "<math><![CDATA[", "]]></math>"),
+  ];
+
+  for &(label, open_raw, close_raw) in cases {
+    let make_doc = || {
+      let mut body = h("body").child(raw(open_raw));
+      if label != "raw_style" {
+        body = body.child(h("style").text("inside_raw_css"));
+      }
+      if label != "raw_script" {
+        body = body.child(h("script").text("inside_raw"));
+      }
+      document("en", h("head").child(title(label)), body.child(suspense(h("span").text("raw_fb"), async { h("span").text("raw_resolved") })).child(raw(close_raw)).child(h("script").text("after_raw")))
+    };
+
+    let s_str = render_to_string_with_options(make_doc(), &opts(StreamingMode::InOrder)).await.expect("render_to_string");
+    let s_io = drain_html_stream(render_stream_with_options(make_doc(), opts(StreamingMode::InOrder))).await.expect("in_order");
+    let s_ooo = drain_html_stream(render_stream_with_options(make_doc(), opts(StreamingMode::OutOfOrder))).await.expect("ooo");
+
+    for (mode_name, html) in [("render_to_string", &s_str), ("in_order", &s_io), ("ooo", &s_ooo)] {
+      assert!(!html.contains(&format!(r#"<script nonce="{nonce}">inside_raw</script>"#)), "{label}/{mode_name}: nonce leaked into raw-opened script:\n{html}");
+      assert!(!html.contains(&format!(r#"<style nonce="{nonce}">inside_raw_css</style>"#)), "{label}/{mode_name}: nonce leaked into raw-opened style:\n{html}");
+      assert!(html.contains(&format!(r#"<script nonce="{nonce}">after_raw</script>"#)), "{label}/{mode_name}: nonce missing after closing raw context:\n{html}");
+    }
+    assert!(!s_ooo.contains("cordis-s-"), "{label}/ooo: slot marker leaked into raw-opened context:\n{s_ooo}");
+    assert!(!s_ooo.contains("raw_resolved"), "{label}/ooo: suspense resolved inside raw-opened context:\n{s_ooo}");
+
+    // PPR prerender + validate + from_bytes + resume must stay 100% in sync.
+    let inner_tag = if label == "raw_script" { "style" } else { "script" };
+    let ppr_doc = document(
+      "en",
+      h("head").child(title(label)),
+      h("body").child(raw(open_raw)).child(h(inner_tag).text("inside_raw")).child(postpone("blocked_in_raw", h("span").text("ppr_raw_fb"))).child(raw(close_raw)).child(h("script").text("after_raw")),
+    );
+    let state = prerender(ppr_doc).await.unwrap_or_else(|e| panic!("{label}: prerender failed: {e:?}"));
+    assert!(state.slots().is_empty(), "{label}: postponed slot inside raw-opened context must be blocked");
+    let bytes = state.to_bytes().expect("to_bytes");
+    let decoded = PostponedState::from_bytes(&bytes).unwrap_or_else(|e| panic!("{label}: from_bytes failed: {e:?}"));
+    let resumed = drain_html_stream(resume(&decoded, PostponedSlots::new(), opts(StreamingMode::OutOfOrder))).await.expect("resume");
+    assert!(!resumed.contains(&format!(r#"<{inner_tag} nonce="{nonce}">inside_raw</{inner_tag}>"#)), "{label}/ppr: nonce leaked:\n{resumed}");
+    assert!(resumed.contains(&format!(r#"<script nonce="{nonce}">after_raw</script>"#)), "{label}/ppr: nonce missing after close:\n{resumed}");
+  }
+
+  // 2. Unclosed Html::Raw <plaintext> suppresses nonces and slots for the rest of the document.
+  let pt_doc = document(
+    "en",
+    h("head").child(title("raw_plaintext")),
+    h("body").child(raw("<plaintext>")).child(h("script").text("after_raw_pt")).child(suspense(h("span").text("pt_fb"), async { h("span").text("pt_res") })),
+  );
+  let pt_ooo = drain_html_stream(render_stream_with_options(pt_doc, opts(StreamingMode::OutOfOrder))).await.expect("raw plaintext ooo");
+  assert!(!pt_ooo.contains(&format!(r#"<script nonce="{nonce}">after_raw_pt</script>"#)), "nonce leaked after raw <plaintext>:\n{pt_ooo}");
+  assert!(!pt_ooo.contains("cordis-s-"), "slot marker leaked after raw <plaintext>:\n{pt_ooo}");
+  assert!(!pt_ooo.contains("pt_res"), "suspense resolved after raw <plaintext>:\n{pt_ooo}");
+
+  // 3. Html::Raw <noscript> blocks OOO/PPR slot markers while still allowing nonces.
+  let ns_doc = document(
+    "en",
+    h("head").child(title("raw_noscript")),
+    h("body").child(raw("<noscript>")).child(h("style").text(".ns{}")).child(suspense(h("span").text("ns_fb"), async { h("span").text("ns_res") })).child(raw("</noscript>")),
+  );
+  let ns_ooo = drain_html_stream(render_stream_with_options(ns_doc, opts(StreamingMode::OutOfOrder))).await.expect("raw noscript ooo");
+  assert!(ns_ooo.contains(&format!(r#"<style nonce="{nonce}">.ns{{}}</style>"#)), "style inside raw <noscript> must keep nonce:\n{ns_ooo}");
+  assert!(!ns_ooo.contains("cordis-s-"), "slot marker must be blocked inside raw <noscript>:\n{ns_ooo}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn wave43a_nested_foreign_and_template_tags_inside_foreign_raw() {
+  use cordis_ssr::{PostponedSlots, RenderOptions, StreamingMode, prerender, resume};
+
+  let nonce = "w43a_f0r31gn_r4w";
+  let opts = RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::OutOfOrder);
+
+  // 1. Nested <svg></svg>, <math></math>, and <template></template> inside foreign <script>/<style>
+  //    must NOT pop the outer foreign namespace or clear foreign_raw.
+  let nested_cases: &[(&str, &str, &str, &str)] = &[
+    ("svg_script_nested_svg", "<svg><script><svg></svg>", "</script></svg>", "script"),
+    ("math_style_nested_math", "<math><style><math></math>", "</style></math>", "style"),
+    ("tmpl_svg_script_nested_tmpl", "<template><svg><script><template></template>", "</script></svg></template>", "script"),
+    ("svg_style_deep_nested_svg", "<svg><style><svg><svg></svg></svg>", "</style></svg>", "style"),
+  ];
+
+  for &(label, open_raw, close_raw, inner_tag) in nested_cases {
+    let doc = document("en", h("head").child(title(label)), h("body").child(raw(open_raw)).child(h(inner_tag).text("evil_inner")).child(raw(close_raw)).child(h("script").text("safe_after")));
+    let rendered = render_to_string_with_options(doc, &opts).await.expect("render");
+    assert!(!rendered.contains(&format!(r#"<{inner_tag} nonce="{nonce}">evil_inner</{inner_tag}>"#)), "{label}: inner tag inside nested foreign_raw must NOT receive nonce:\n{rendered}");
+    assert!(rendered.contains(&format!(r#"<script nonce="{nonce}">safe_after</script>"#)), "{label}: sibling script after closing outer foreign_raw must receive nonce:\n{rendered}");
+
+    // PPR prerender + validate + resume round-trip, plus forged nonce offset rejection via Deserialize.
+    let ppr_doc = document("en", h("head").child(title(label)), h("body").child(raw(open_raw)).child(h(inner_tag).text("evil_inner")).child(raw(close_raw)).child(h("script").text("safe_after")));
+    let state = prerender(ppr_doc).await.unwrap_or_else(|e| panic!("{label}: prerender failed: {e:?}"));
+    let needle = format!("<{inner_tag}>evil_inner");
+    let forged_off = state.prelude().find(&needle).expect("needle") + 1 + inner_tag.len();
+    let mut forged_val = serde_json::to_value(&state).expect("to_value");
+    forged_val["nonce_offsets"] = serde_json::json!([forged_off]);
+    assert!(serde_json::from_value::<PostponedState>(forged_val).is_err(), "{label}: validator must reject forged nonce offset inside nested foreign_raw");
+    let resumed = drain_html_stream(resume(&state, PostponedSlots::new(), opts.clone())).await.expect("resume");
+    assert!(!resumed.contains(&format!(r#"<{inner_tag} nonce="{nonce}">evil_inner</{inner_tag}>"#)), "{label}/ppr: inner nonce leaked:\n{resumed}");
+    assert!(resumed.contains(&format!(r#"<script nonce="{nonce}">safe_after</script>"#)), "{label}/ppr: outer nonce missing:\n{resumed}");
+  }
+
+  // 2. TemplateScanState (OOO slot escaping) must escape inner </template> inside foreign_raw safely.
+  assert_slot_body(raw("<template><svg><script><template></template></script></svg></template>"), "<template><svg><script><template>&lt;/template></script></svg></template>").await;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn wave43a_postponed_state_custom_deserialize_enforces_invariants() {
+  use cordis_ssr::prerender;
+
+  let doc =
+    document("en", h("head").child(title("Deser")).child(h("script").text("ok()")), h("body").child(h("textarea").child(raw("<script>fake</script>"))).child(postpone("s1", h("span").text("fb1"))));
+  let state = prerender(doc).await.expect("prerender");
+
+  // 1. Valid serde_json and postcard direct Deserialize round-trip succeeds.
+  let json_val = serde_json::to_value(&state).expect("to_value");
+  let from_json: PostponedState = serde_json::from_value(json_val.clone()).expect("valid json deserialize");
+  assert_eq!(from_json, state);
+  let raw_pc = postcard::to_allocvec(&state).expect("postcard encode");
+  let from_pc: PostponedState = postcard::from_bytes(&raw_pc).expect("valid postcard deserialize");
+  assert_eq!(from_pc, state);
+
+  // 2. Forged nonce offset inside <textarea> rejected directly by serde::Deserialize.
+  let fake_off = state.prelude().find("<script>fake").expect("fake script") + "<script".len();
+  let mut bad_nonce = json_val.clone();
+  bad_nonce["nonce_offsets"] = serde_json::json!([fake_off]);
+  let err = serde_json::from_value::<PostponedState>(bad_nonce).expect_err("forged nonce offset must fail Deserialize");
+  assert!(err.to_string().contains("nonce offset"), "unexpected error: {err}");
+
+  // 3. Forged emitted_bytes rejected directly by serde::Deserialize.
+  let mut bad_bytes = json_val.clone();
+  bad_bytes["emitted_bytes"] = serde_json::json!(state.prelude().len() + 1);
+  let err = serde_json::from_value::<PostponedState>(bad_bytes).expect_err("forged emitted_bytes must fail Deserialize");
+  assert!(err.to_string().contains("emitted_bytes"), "unexpected error: {err}");
+
+  // 4. Forged cross-origin Link header rejected directly by serde::Deserialize.
+  let mut bad_link = json_val.clone();
+  bad_link["link_headers"] = serde_json::json!(["<https://evil.example/x.js>; rel=modulepreload"]);
+  let err = serde_json::from_value::<PostponedState>(bad_link).expect_err("forged link header must fail Deserialize");
+  assert!(err.to_string().contains("link header"), "unexpected error: {err}");
+
+  // 5. Direct postcard::from_bytes rejects tampered duplicate slot key.
+  let two = document("en", h("head").child(title("Two")), h("body").child(postpone("aaa1", h("span").text("1"))).child(postpone("aaa2", h("span").text("2"))));
+  let state_two = prerender(two).await.expect("prerender two");
+  let mut pc_bytes = postcard::to_allocvec(&state_two).expect("encode");
+  let pos = pc_bytes.windows(4).position(|w| w == b"aaa2").expect("aaa2");
+  pc_bytes[pos..pos + 4].copy_from_slice(b"aaa1");
+  assert!(postcard::from_bytes::<PostponedState>(&pc_bytes).is_err(), "direct postcard::from_bytes must reject duplicate slot keys");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn wave43a_ppr_resume_deduplicates_prerendered_and_bootstrap_link_headers() {
+  use cordis_ssr::{PostponedSlots, RenderOptions, prepare_resume, prerender};
+
+  let doc = document(
+    "en",
+    h("head").child(title("Link Dedup")).child(h("link").attr("rel", "modulepreload").attr("href", "/app.js")).child(h("link").attr("rel", "preload").attr("as", "script").attr("href", "/boot.js")),
+    h("body").child(postpone("main", h("div").text("loading"))),
+  );
+  let state = prerender(doc).await.expect("prerender");
+  assert_eq!(state.link_headers().len(), 2, "expected 2 prerendered link headers: {:?}", state.link_headers());
+
+  let slots = PostponedSlots::new().insert("main", async { h("div").text("done") });
+  let opts =
+    RenderOptions::new().with_nonce("w43a_l1nk_d3dup").with_emit_link_headers(true).with_bootstrap_modules(["/app.js", "/extra-mod.js"]).with_bootstrap_scripts(["/boot.js", "/extra-script.js"]);
+
+  let prepared = prepare_resume(&state, slots, opts).expect("prepare_resume");
+  let links = prepared.link_headers();
+  assert_eq!(links.iter().filter(|h| h.contains("</app.js>")).count(), 1, "duplicate /app.js Link header: {links:?}");
+  assert_eq!(links.iter().filter(|h| h.contains("</boot.js>")).count(), 1, "duplicate /boot.js Link header: {links:?}");
+  assert_eq!(links.iter().filter(|h| h.contains("</extra-mod.js>")).count(), 1, "missing /extra-mod.js Link header: {links:?}");
+  assert_eq!(links.iter().filter(|h| h.contains("</extra-script.js>")).count(), 1, "missing /extra-script.js Link header: {links:?}");
+  assert_eq!(links.len(), 4, "expected exactly 4 deduplicated Link headers: {links:?}");
+
+  let resp_headers = prepared.response().headers();
+  let resp_links: Vec<&str> = resp_headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("link")).map(|(_, v)| v.as_str()).collect();
+  assert_eq!(resp_links.len(), 4, "response headers must also have exactly 4 deduplicated Link headers: {resp_links:?}");
+  let html = drain_html_stream(prepared.into_stream()).await.expect("stream");
+  assert!(html.contains("<div>done</div>"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn wave43a_ppr_in_order_script_free_resume_does_not_require_nonce() {
+  use cordis_ssr::{NoncePolicy, PostponedSlots, RenderOptions, StreamingMode, prepare_resume, prerender, resume};
+
+  // 1. Script-free document with postponed slot: InOrder resume must succeed with PerRequest policy and NO nonce.
+  let doc = document("en", h("head").child(title("Bot Friendly")), h("body").child(postpone("hero", h("p").text("loading"))));
+  let state = prerender(doc).await.expect("prerender");
+
+  let slots = PostponedSlots::new().insert("hero", async { h("h1").text("Hello Bot") });
+  let opts_in_order = RenderOptions::default().with_streaming_mode(StreamingMode::InOrder);
+  assert_eq!(opts_in_order.nonce_policy, NoncePolicy::PerRequest);
+  assert!(opts_in_order.nonce.is_none());
+
+  let prepared = prepare_resume(&state, slots, opts_in_order).expect("script-free InOrder PPR resume must not require nonce");
+  let html = drain_html_stream(prepared.into_stream()).await.expect("drain in-order");
+  assert!(html.contains("<h1>Hello Bot</h1>"));
+  assert_js_free_in_order_html(&html);
+
+  // 2. Bot User-Agent via with_streaming_mode(StreamingMode::for_user_agent(Some("Googlebot/2.1"))) selects InOrder and succeeds without nonce.
+  let bot_slots = PostponedSlots::new().insert("hero", async { h("h1").text("Googlebot Content") });
+  let bot_opts = RenderOptions::default().with_user_agent(Some("Googlebot/2.1"));
+  let bot_html = drain_html_stream(resume(&state, bot_slots, bot_opts)).await.expect("bot InOrder resume without nonce");
+  assert!(bot_html.contains("<h1>Googlebot Content</h1>"));
+  assert_js_free_in_order_html(&bot_html);
+
+  // 3. OutOfOrder resume with slots STILL requires a nonce under PerRequest.
+  let ooo_slots = PostponedSlots::new().insert("hero", async { h("h1").text("OOO") });
+  let ooo_err = prepare_resume(&state, ooo_slots, RenderOptions::default().with_streaming_mode(StreamingMode::OutOfOrder)).err().expect("OOO resume with slots must require nonce");
+  assert!(ooo_err.to_string().contains("nonce"), "unexpected OOO error: {ooo_err:?}");
+
+  // 4. InOrder resume WITH prelude <script> STILL requires a nonce under PerRequest.
+  let scripted_doc = document("en", h("head").child(title("Scripted")).child(h("script").text("init()")), h("body").child(postpone("hero", h("p").text("loading"))));
+  let scripted_state = prerender(scripted_doc).await.expect("prerender scripted");
+  let scripted_slots = PostponedSlots::new().insert("hero", async { h("h1").text("Scripted") });
+  let scripted_err =
+    prepare_resume(&scripted_state, scripted_slots, RenderOptions::default().with_streaming_mode(StreamingMode::InOrder)).err().expect("InOrder resume with prelude <script> must require nonce");
+  assert!(scripted_err.to_string().contains("nonce"), "unexpected scripted error: {scripted_err:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn wave43a_deferred_island_data_streaming_and_client_runtime() {
+  use cordis_ssr::{ErrorMode, RenderOptions, StreamingMode, defer_bytes, defer_json, defer_postcard, island, try_defer_json};
+  use serde::{Deserialize, Serialize};
+  use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+  };
+
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  struct UserPayload {
+    name: String,
+    tag: String,
+    sep: String,
+  }
+
+  let nonce = "w43a_d3f3r_n0nc3";
+
+  // 1. OutOfOrder streaming: shell flushes immediately BEFORE deferred oneshot gates open (non-blocking TTFB),
+  //    no SWAP_RUNTIME_BODY emitted when there are no Suspense slots, no DEFER_RUNTIME_BODY duplicate when an island is present.
+  let (tx_json, rx_json) = tokio::sync::oneshot::channel::<UserPayload>();
+  let (tx_pc, rx_pc) = tokio::sync::oneshot::channel::<UserPayload>();
+  let (tx_bin, rx_bin) = tokio::sync::oneshot::channel::<Vec<u8>>();
+  let (tx_err, rx_err) = tokio::sync::oneshot::channel::<Result<UserPayload, SsrError>>();
+
+  let err_count = Arc::new(AtomicUsize::new(0));
+  let err_count_cb = Arc::clone(&err_count);
+
+  let page = document(
+    "en",
+    h("head").child(title("Deferred Islands")),
+    h("body")
+      .child(island("ProfileCard", vec![42], None, h("div").text("Shell Card")))
+      .child(defer_json("user</script>", async move { rx_json.await.expect("json gate") }))
+      .child(defer_postcard("pc_data", async move { rx_pc.await.expect("pc gate") }))
+      .child(defer_bytes("raw_bytes", async move { rx_bin.await.expect("bin gate") }))
+      .child(try_defer_json("failing_key", async move { rx_err.await.expect("err gate") })),
+  );
+
+  let opts = RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::OutOfOrder).with_on_error(move |_| {
+    err_count_cb.fetch_add(1, Ordering::SeqCst);
+  });
+  let mut stream = render_stream_with_options(page, opts);
+
+  // First chunk MUST arrive immediately while all 4 deferred futures are still pending!
+  let shell_chunk = stream.next().await.expect("shell chunk").expect("shell ok");
+  assert!(shell_chunk.contains("data-cordis-island=\"ProfileCard\""), "shell missing island:\n{shell_chunk}");
+  assert!(shell_chunk.contains("window.$cordisData"), "shell must include island runtime with deferred registry:\n{shell_chunk}");
+  assert!(!shell_chunk.contains("$cordisRC"), "shell must NOT emit swap runtime when there are no Suspense slots:\n{shell_chunk}");
+  assert!(!shell_chunk.contains("</body></html>"), "shell must defer closing body/html until deferred payloads finish:\n{shell_chunk}");
+
+  // Release gates one by one.
+  let user = UserPayload { name: "Ada".into(), tag: "</script><!--&-->".into(), sep: "a\u{2028}b\u{2029}c".into() };
+  let pc_val = UserPayload { name: "Grace".into(), tag: "<b>ok</b>".into(), sep: "x".into() };
+  let pc_expected = postcard::to_allocvec(&pc_val).expect("postcard encode");
+  tx_json.send(user.clone()).expect("send json");
+  tx_pc.send(pc_val).expect("send pc");
+  tx_bin.send(vec![0, 1, 2, 254, 255]).expect("send bin");
+  tx_err.send(Err(SsrError::from("db down</script>"))).expect("send err");
+
+  let mut rest = String::new();
+  while let Some(chunk) = stream.next().await {
+    rest.push_str(&chunk.expect("deferred chunk ok"));
+  }
+  let full_html = format!("{shell_chunk}{rest}");
+  assert_eq!(err_count.load(Ordering::SeqCst), 1, "on_error must fire once for failed deferred payload");
+  assert!(rest.contains(&format!(r#"<script nonce="{nonce}">window.$cordisD("user\u003c/script\u003e","#)), "missing escaped json $cordisD:\n{rest}");
+  assert!(rest.contains(r#"\u003c/script\u003e\u003c!--\u0026--\u003e"#), "XSS chars in JSON payload must be escaped:\n{rest}");
+  assert!(rest.contains(r#"a\u2028b\u2029c"#), "LS/PS line separators must be escaped:\n{rest}");
+  assert!(rest.contains(&format!(r#"<script nonce="{nonce}">window.$cordisDE("failing_key",""#)), "missing escaped $cordisDE:\n{rest}");
+  assert!(rest.contains(r#"db down\u003c/script\u003e")</script>"#), "missing escaped error payload in $cordisDE:\n{rest}");
+  assert!(rest.ends_with("</body></html>"), "closing tail must arrive at end of stream:\n{rest}");
+
+  // 2. CSP nonce enforcement: PerRequest without nonce fails closed.
+  let no_nonce_page = document("en", h("head").child(title("No Nonce")), h("body").child(defer_json("k", async { 1u32 })));
+  let no_nonce_err = drain_html_stream(render_stream_with_options(no_nonce_page, RenderOptions::default())).await.expect_err("deferred without nonce must fail under PerRequest");
+  assert!(no_nonce_err.to_string().contains("nonce"), "unexpected error: {no_nonce_err:?}");
+
+  // 3. Strict error mode terminates the stream on deferred failure.
+  let strict_page = document("en", h("head").child(title("Strict")), h("body").child(try_defer_json::<u32, _>("boom", async { Err(SsrError::from("strict-boom")) })));
+  let strict_err =
+    drain_html_stream(render_stream_with_options(strict_page, RenderOptions::new().with_nonce(nonce).with_error_mode(ErrorMode::Strict))).await.expect_err("strict deferred failure must error stream");
+  assert!(strict_err.to_string().contains("strict-boom"), "unexpected strict error: {strict_err:?}");
+
+  // 4. InOrder streaming & render_to_string_with_options work without islands (emitting standalone DEFER_RUNTIME_BODY once).
+  let make_standalone = || document("en", h("head").child(title("Standalone Defer")), h("body").child(defer_json("a", async { 123u32 })).child(defer_bytes("b", async { vec![7u8, 8u8] })));
+  let io_html = drain_html_stream(render_stream_with_options(make_standalone(), RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::InOrder))).await.expect("in-order defer");
+  let str_html = render_to_string_with_options(make_standalone(), &RenderOptions::new().with_nonce(nonce)).await.expect("render_to_string defer");
+  for (label, html) in [("in_order", &io_html), ("render_to_string", &str_html)] {
+    assert_eq!(html.matches("if (!window.$cordisData)").count(), 1, "{label}: DEFER_RUNTIME_BODY must be emitted exactly once:\n{html}");
+    assert!(html.contains(&format!(r#"<script nonce="{nonce}">window.$cordisD("a",123)</script>"#)), "{label}: missing json defer:\n{html}");
+    assert!(html.contains(&format!(r#"<script nonce="{nonce}">window.$cordisD("b","Bwg=",1)</script>"#)), "{label}: missing bytes defer:\n{html}");
+  }
+
+  // 5. Execute the actual emitted <script> tags in Node.js VM to verify pre-arrival, post-arrival,
+  //    binary Uint8Array decoding, error rejection, meta.deferred, and DOM-clobbering resistance.
+  let script_prefix = format!(r#"<script nonce="{nonce}">"#);
+  let mut scripts = Vec::new();
+  let mut rest_scan = full_html.as_str();
+  while let Some(s) = rest_scan.find(&script_prefix) {
+    let body_start = s + script_prefix.len();
+    let end = rest_scan[body_start..].find("</script>").expect("closing script");
+    scripts.push(rest_scan[body_start..body_start + end].to_owned());
+    rest_scan = &rest_scan[body_start + end + "</script>".len()..];
+  }
+  assert_eq!(scripts.len(), 5, "expected 1 island runtime + 4 deferred payload scripts, got {}", scripts.len());
+
+  let runtime_js = &scripts[0];
+  let payload_scripts_json = serde_json::to_string(&scripts[1..]).expect("scripts json");
+  let pc_expected_json = serde_json::to_string(&pc_expected).expect("pc expected json");
+
+  let vm_test = format!(
+    r#"
+(async () => {{
+  let preUserPromise = null;
+  let preErrPromise = null;
+  const env = createIslandEnv({{
+    readyState: 'complete',
+    preIslands: {{
+      ProfileCard(el, props, meta) {{
+        assert.equal(typeof meta.deferred, 'function');
+        assert.strictEqual(meta.deferred, env.sandbox.window.$cordisData);
+        // Pre-arrival subscription BEFORE $cordisD / $cordisDE scripts execute:
+        preUserPromise = meta.deferred('user</script>');
+        preErrPromise = meta.deferred('failing_key');
+      }},
+    }},
+  }});
+  // Mount island (triggers pre-arrival subscriptions).
+  env.mount({{ 'data-cordis-island': 'ProfileCard', 'data-cordis-props': 'Kg==' }});
+  assert.ok(preUserPromise && preErrPromise);
+
+  // Run the 4 streamed deferred <script> payloads in order.
+  const payloads = {payload_scripts_json};
+  for (const src of payloads) vm.runInContext(src, env.sandbox);
+
+  // Pre-arrival JSON promise resolves with unescaped XSS-safe data.
+  const userVal = await preUserPromise;
+  assert.deepEqual(plain(userVal), {{ name: 'Ada', tag: '</script><!--&-->', sep: 'a\u2028b\u2029c' }});
+
+  // Pre-arrival error promise rejects with the server error message.
+  await assert.rejects(preErrPromise, /db down<\/script>/);
+
+  // Post-arrival binary promises resolve immediately with exact Uint8Array bytes.
+  const pcBytes = await env.sandbox.window.$cordisData('pc_data');
+  assert.ok(pcBytes instanceof env.sandbox.Uint8Array);
+  assert.deepEqual(Array.from(pcBytes), {pc_expected_json});
+
+  const rawBytes = await env.sandbox.window.$cordisData('raw_bytes');
+  assert.ok(rawBytes instanceof env.sandbox.Uint8Array);
+  assert.deepEqual(Array.from(rawBytes), [0, 1, 2, 254, 255]);
+
+  // Post-arrival error promise also rejects.
+  await assert.rejects(env.sandbox.window.$cordisData('failing_key'), /db down<\/script>/);
+
+  // Standalone DEFER_RUNTIME_BODY DOM-clobbering resistance test:
+  let protoCsRemoved = 0;
+  function FakeDoc() {{}}
+  Object.defineProperty(FakeDoc.prototype, 'currentScript', {{
+    get() {{ return {{ remove() {{ protoCsRemoved++; }} }}; }},
+    configurable: true,
+  }});
+  const clobberedDoc = Object.create(FakeDoc.prototype);
+  clobberedDoc.currentScript = {{ remove() {{ throw new Error('clobbered currentScript called'); }} }};
+  const deferSandbox = {{ Document: FakeDoc, document: clobberedDoc, Object, Promise, Error, Uint8Array, atob: strictAtob }};
+  deferSandbox.window = deferSandbox;
+  vm.createContext(deferSandbox);
+  vm.runInContext(process.env.CORDIS_DEFER_JS, deferSandbox);
+  vm.runInContext('window.$cordisD("ok",{{v:1}})', deferSandbox);
+  assert.equal(protoCsRemoved, 2);
+  assert.deepEqual(plain(await deferSandbox.window.$cordisData('ok')), {{ v: 1 }});
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"#
+  );
+  // Extract standalone DEFER_RUNTIME_BODY from io_html.
+  let defer_rt_start = io_html.find(&script_prefix).expect("io defer script") + script_prefix.len();
+  let defer_rt_end = defer_rt_start + io_html[defer_rt_start..].find("</script>").expect("io defer script end");
+  let defer_rt_js = &io_html[defer_rt_start..defer_rt_end];
+  run_node_vm(&vm_test, &[("CORDIS_RUNTIME_JS", runtime_js), ("CORDIS_DEFER_JS", defer_rt_js)]);
+}

@@ -30,6 +30,11 @@ pub struct Island {
   pub child: Html,
   pub fallback: Option<Html>,
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeferredPayload {
+  Json(String),
+  Bytes(Vec<u8>),
+}
 pub enum Html {
   Element(&'static str, Attrs, Vec<Html>),
   Text(Cow<'static, str>),
@@ -39,6 +44,7 @@ pub enum Html {
   Suspense(Box<Html>, Option<Box<Html>>, BoxFuture<'static, Result<Html, SsrError>>),
   Blocking(Option<Box<Html>>, BoxFuture<'static, Result<Html, SsrError>>),
   Postponed(Cow<'static, str>, Box<Html>, Option<Box<Html>>),
+  DeferredData(Cow<'static, str>, BoxFuture<'static, Result<DeferredPayload, SsrError>>),
   Island(Box<Island>),
   HtmlAttrs(Attrs),
   BodyAttrs(Attrs),
@@ -158,6 +164,38 @@ pub fn postpone(key: impl Into<Cow<'static, str>>, loading: impl Into<Html>) -> 
 }
 pub fn postpone_with_fallback(key: impl Into<Cow<'static, str>>, loading: impl Into<Html>, error_fallback: Option<Html>) -> Html {
   Html::Postponed(key.into(), Box::new(loading.into()), error_fallback.map(Box::new))
+}
+pub fn defer_payload(key: impl Into<Cow<'static, str>>, fut: impl Future<Output = DeferredPayload> + Send + 'static) -> Html {
+  try_defer_payload(key, async move { Ok::<DeferredPayload, SsrError>(fut.await) })
+}
+pub fn try_defer_payload<E: Into<SsrError>>(key: impl Into<Cow<'static, str>>, fut: impl Future<Output = Result<DeferredPayload, E>> + Send + 'static) -> Html {
+  Html::DeferredData(key.into(), Box::pin(async move { fut.await.map_err(Into::into) }))
+}
+pub fn defer_bytes(key: impl Into<Cow<'static, str>>, fut: impl Future<Output = Vec<u8>> + Send + 'static) -> Html {
+  defer_payload(key, async move { DeferredPayload::Bytes(fut.await) })
+}
+pub fn try_defer_bytes<E: Into<SsrError>>(key: impl Into<Cow<'static, str>>, fut: impl Future<Output = Result<Vec<u8>, E>> + Send + 'static) -> Html {
+  try_defer_payload(key, async move { fut.await.map(DeferredPayload::Bytes).map_err(Into::into) })
+}
+pub fn defer_postcard<T: Serialize + Send + 'static>(key: impl Into<Cow<'static, str>>, fut: impl Future<Output = T> + Send + 'static) -> Html {
+  try_defer_postcard(key, async move { Ok::<T, SsrError>(fut.await) })
+}
+pub fn try_defer_postcard<T: Serialize + Send + 'static, E: Into<SsrError>>(key: impl Into<Cow<'static, str>>, fut: impl Future<Output = Result<T, E>> + Send + 'static) -> Html {
+  try_defer_payload(key, async move {
+    let val = fut.await.map_err(Into::into)?;
+    postcard::to_allocvec(&val).map(DeferredPayload::Bytes).map_err(|e| SsrError::Codec(e.to_string()))
+  })
+}
+#[cfg(feature = "json")]
+pub fn defer_json<T: Serialize + Send + 'static>(key: impl Into<Cow<'static, str>>, fut: impl Future<Output = T> + Send + 'static) -> Html {
+  try_defer_json(key, async move { Ok::<T, SsrError>(fut.await) })
+}
+#[cfg(feature = "json")]
+pub fn try_defer_json<T: Serialize + Send + 'static, E: Into<SsrError>>(key: impl Into<Cow<'static, str>>, fut: impl Future<Output = Result<T, E>> + Send + 'static) -> Html {
+  try_defer_payload(key, async move {
+    let val = fut.await.map_err(Into::into)?;
+    serde_json::to_string(&val).map(DeferredPayload::Json).map_err(|e| SsrError::Codec(e.to_string()))
+  })
 }
 impl Html {
   #[inline]
