@@ -214,7 +214,7 @@ impl<T, E> SharedChunkQueue<T, E> {
     let wakers = lock(&self.inner).queue.close_with_error(None);
     wake_all(wakers);
   }
-  pub(crate) fn into_stream(self) -> SharedChunkStream<T, E> {
+  pub(crate) fn into_stream(self) -> impl futures_util::Stream<Item = Result<T, E>> {
     SharedChunkStream { inner: self.inner, done: false }
   }
   pub(crate) async fn send_chunk(&self, len: usize, make_item: impl FnOnce() -> T, deadline: tokio::time::Instant, chunk_label: &str) -> Result<SharedSendOutcome, String> {
@@ -260,7 +260,7 @@ impl<T, E> SharedChunkQueue<T, E> {
 }
 
 #[cfg(feature = "bridge-http")]
-pub(crate) struct SharedChunkStream<T, E> {
+struct SharedChunkStream<T, E> {
   inner: Arc<Mutex<SharedChunkQueueInner<T, E>>>,
   done: bool,
 }

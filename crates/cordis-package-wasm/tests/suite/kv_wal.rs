@@ -1271,3 +1271,78 @@ fn shared_backend_compaction_preserves_all_routed_stores_manual_auto_and_default
   assert!(iso_loaded.entries.iter().any(|e| e.store == "isolated" && e.key == "i1"));
   assert_eq!(iso_loaded.entries.len(), 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn wal_open_rejects_symlink_leaf_and_symlink_parent_dir() {
+  use std::os::unix::fs::symlink;
+
+  let tmp = TempDir::new("kv-wal-symlink");
+
+  // 1. Symlink at WAL path pointing to an existing regular file must be rejected without touching the target.
+  let victim = tmp.path().join("victim.txt");
+  std::fs::write(&victim, b"DO_NOT_OVERWRITE").expect("write victim");
+  let sym_wal = tmp.path().join("linked.wal");
+  symlink(&victim, &sym_wal).expect("create symlink to victim");
+  let err = PostcardWalBackend::open(&sym_wal).err().expect("open must reject symlink WAL path");
+  assert!(err.contains("failed to open KV WAL"), "unexpected symlink open err: {err}");
+  assert_eq!(std::fs::read(&victim).expect("read victim"), b"DO_NOT_OVERWRITE", "symlink target must remain untouched");
+
+  // 2. Dangling symlink at WAL path must be rejected without creating the target file.
+  let missing_target = tmp.path().join("never_created.wal");
+  let dangling_wal = tmp.path().join("dangling.wal");
+  symlink(&missing_target, &dangling_wal).expect("create dangling symlink");
+  let dangling_err = PostcardWalBackend::open(&dangling_wal).err().expect("open must reject dangling symlink");
+  assert!(dangling_err.contains("failed to open KV WAL"), "unexpected dangling symlink err: {dangling_err}");
+  assert!(!missing_target.exists(), "dangling symlink target must not be created");
+
+  // 3. Symlink parent directory must be rejected.
+  let real_dir = tmp.path().join("real_dir");
+  std::fs::create_dir(&real_dir).expect("create real_dir");
+  let sym_dir = tmp.path().join("sym_dir");
+  symlink(&real_dir, &sym_dir).expect("create symlink parent dir");
+  let parent_err = PostcardWalBackend::open(sym_dir.join("kv.wal")).err().expect("open must reject symlink parent dir");
+  assert!(parent_err.contains("failed to create WAL directory"), "unexpected symlink parent err: {parent_err}");
+  assert!(!real_dir.join("kv.wal").exists(), "WAL file must not be created through symlink parent");
+
+  // 4. Existing directory at WAL path must be rejected as non-regular file.
+  let dir_as_wal = tmp.path().join("dir.wal");
+  std::fs::create_dir(&dir_as_wal).expect("create dir at wal path");
+  assert!(PostcardWalBackend::open(&dir_as_wal).is_err(), "open must reject directory at WAL path");
+}
+
+#[test]
+fn wal_confined_capdir_sync_on_write_compaction_and_truncation_recovery() {
+  let tmp = TempDir::new("kv-wal-confined-ops");
+  let wal_path = tmp.path().join("nested").join("confined.wal");
+
+  // Open creates missing nested parent dir safely, writes with sync_on_write(true), and compacts via CapDir::rename + dir fsync.
+  {
+    let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("open nested WAL").with_sync_on_write(true).with_compact_threshold_ops(10_000).with_compact_threshold_bytes(u64::MAX));
+    let kv = KvStore::new().with_backend(wal).expect("attach WAL");
+    for i in 0..16u32 {
+      kv.set("app".to_owned(), "k".to_owned(), format!("val-{i:02}").into_bytes(), None).expect("set");
+    }
+    kv.compact().expect("sync_on_write compaction must succeed");
+    kv.set("app".to_owned(), "post".to_owned(), b"after-compact".to_vec(), None).expect("post-compact write");
+  }
+
+  // Append a partial/corrupt trailing frame and verify CapDir-anchored truncation & reopen repair it cleanly.
+  {
+    let mut f = OpenOptions::new().append(true).open(&wal_path).expect("open for tail append");
+    f.write_all(&[1u8, 64, 0, 0, 0, 0x11, 0x22]).expect("append truncated tail");
+    f.flush().expect("flush");
+  }
+  {
+    let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("reopen WAL").with_sync_on_write(true));
+    let kv = KvStore::new().with_backend(wal).expect("replay and truncate tail");
+    assert_eq!(kv.get("app", "k").as_deref(), Some(&b"val-15"[..]));
+    assert_eq!(kv.get("app", "post").as_deref(), Some(&b"after-compact"[..]));
+    kv.set("app".to_owned(), "repaired".to_owned(), b"ok".to_vec(), None).expect("write after truncation repair");
+  }
+
+  let reloaded = KvStore::new().with_backend(Arc::new(PostcardWalBackend::open(&wal_path).expect("reopen final"))).expect("reload final");
+  assert_eq!(reloaded.get("app", "k").as_deref(), Some(&b"val-15"[..]));
+  assert_eq!(reloaded.get("app", "post").as_deref(), Some(&b"after-compact"[..]));
+  assert_eq!(reloaded.get("app", "repaired").as_deref(), Some(&b"ok"[..]));
+}
