@@ -245,7 +245,7 @@ mod tzif_tests {
   }
 
   #[test]
-  fn tzif_cache_eviction_negative_caching_and_zero_disk_io_deserialize() {
+  fn tzif_cache_negative_isolation_and_on_demand_disk_deserialize() {
     #[derive(serde::Serialize)]
     enum FakeWireTz<'a> {
       _Utc,
@@ -254,38 +254,144 @@ mod tzif_tests {
       Iana(&'a str),
     }
 
-    // Disk-only zone (not in built-in table): deserialize must not hit disk before parse().
+    // Disk-only zone (not in built-in table): deserialize loads TZif from disk on demand.
     let disk_only = "Pacific/Fiji";
     let has_fiji = std::path::Path::new("/usr/share/zoneinfo/Pacific/Fiji").is_file();
     let fiji_wire = postcard::to_allocvec(&FakeWireTz::Iana(disk_only)).unwrap();
-    if has_fiji {
-      assert_eq!(postcard::from_bytes::<CronTimeZone>(&fiji_wire), Err(postcard::Error::SerdeDeCustom), "deserialize must not perform disk I/O for uncached zone");
+    let fiji_decoded = if has_fiji {
+      let decoded: CronTimeZone = postcard::from_bytes(&fiji_wire).expect("deserialize should load uncached disk zone");
       let parsed = CronTimeZone::parse(disk_only).unwrap();
-      let decoded: CronTimeZone = postcard::from_bytes(&fiji_wire).unwrap();
       assert_eq!(decoded, parsed);
-    }
+      assert!(matches!(decoded, CronTimeZone::Iana(ref tz) if tz.name() == disk_only));
+      Some(decoded)
+    } else {
+      None
+    };
 
-    // Fill and overflow TZIF_CACHE (> 1024 distinct entries) with nonexistent zones:
-    // negative caching and FIFO eviction must stay bounded and never fail on capacity.
+    // Flood both parse() and deserialize() with > 1024 nonexistent zones:
+    // negative cache is bounded and isolated so it must never evict valid positive entries.
     for i in 0..1_100 {
-      assert!(CronTimeZone::parse(&format!("Fake/Zone_{i}")).is_err());
+      let bad = format!("Fake/Zone_{i}");
+      assert!(CronTimeZone::parse(&bad).is_err());
+      let bad_wire = postcard::to_allocvec(&FakeWireTz::Iana(&bad)).unwrap();
+      assert_eq!(postcard::from_bytes::<CronTimeZone>(&bad_wire), Err(postcard::Error::SerdeDeCustom));
     }
-    // Recent nonexistent entry hits negative cache.
     assert!(CronTimeZone::parse("Fake/Zone_1099").is_err());
 
-    // Previously cached disk-only zone was evicted by FIFO; deserialize returns Err again without disk I/O,
-    // and parse() reloads it cleanly without failing on capacity.
-    if has_fiji {
-      assert_eq!(postcard::from_bytes::<CronTimeZone>(&fiji_wire), Err(postcard::Error::SerdeDeCustom));
-      let reloaded = CronTimeZone::parse(disk_only).unwrap();
-      assert_eq!(postcard::from_bytes::<CronTimeZone>(&fiji_wire).unwrap(), reloaded);
+    // Previously cached disk-only zone must remain cached and intact after negative-cache flood.
+    if let Some(expected) = fiji_decoded {
+      let decoded_after: CronTimeZone = postcard::from_bytes(&fiji_wire).unwrap();
+      assert_eq!(decoded_after, expected);
+      assert!(matches!(decoded_after, CronTimeZone::Iana(ref tz) if tz.name() == disk_only));
     }
 
-    // Built-in zone fallback still works for both parse and deserialize when cache is full.
+    // Built-in zone still resolves cleanly (and as Iana when disk zoneinfo exists).
     let ny = CronTimeZone::parse("America/New_York").unwrap();
     assert_eq!(ny.offset_at_utc(utc(2026, 1, 15, 12, 0, 0)), -5 * 3600);
     let ny_wire = postcard::to_allocvec(&FakeWireTz::Iana("America/New_York")).unwrap();
-    assert_eq!(postcard::from_bytes::<CronTimeZone>(&ny_wire).unwrap().offset_at_utc(utc(2026, 7, 15, 12, 0, 0)), -4 * 3600);
+    let ny_decoded: CronTimeZone = postcard::from_bytes(&ny_wire).unwrap();
+    assert_eq!(ny_decoded, ny);
+    assert_eq!(ny_decoded.offset_at_utc(utc(2026, 7, 15, 12, 0, 0)), -4 * 3600);
+  }
+
+  #[test]
+  fn tzif_cold_process_deserialization_roundtrips() {
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(&exe).args(["--exact", "tzif_tests::tzif_cold_process_deserialization_child", "--nocapture"]).env("CORDIS_TZIF_COLD_CHILD", "1").output().unwrap();
+    assert!(out.status.success(), "cold-process TZif deserialize child failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+
+    let out_fallback = std::process::Command::new(&exe)
+      .args(["--exact", "tzif_tests::tzif_tzdata_less_fallback_child", "--nocapture"])
+      .env("TZDIR", "/nonexistent/cordis-no-zoneinfo-dir")
+      .env("CORDIS_TZIF_FALLBACK_CHILD", "1")
+      .output()
+      .unwrap();
+    assert!(
+      out_fallback.status.success(),
+      "tzdata-less fallback child failed:\nstdout:\n{}\nstderr:\n{}",
+      String::from_utf8_lossy(&out_fallback.stdout),
+      String::from_utf8_lossy(&out_fallback.stderr)
+    );
+  }
+
+  #[test]
+  fn tzif_cold_process_deserialization_child() {
+    if std::env::var_os("CORDIS_TZIF_COLD_CHILD").is_none() {
+      return;
+    }
+    use cordis_timer::ExclusionCalendar;
+
+    #[derive(serde::Serialize)]
+    enum FakeWireTz<'a> {
+      _Utc,
+      _FixedOffset(i32),
+      _Dst,
+      Iana(&'a str),
+    }
+
+    // 1. Cold-cache deserialize of unlisted disk zone (Pacific/Fiji) BEFORE any CronTimeZone::parse().
+    let has_fiji = std::path::Path::new("/usr/share/zoneinfo/Pacific/Fiji").is_file();
+    if has_fiji {
+      let fiji_wire = postcard::to_allocvec(&FakeWireTz::Iana("Pacific/Fiji")).unwrap();
+      let fiji: CronTimeZone = postcard::from_bytes(&fiji_wire).expect("cold deserialize of Pacific/Fiji must succeed");
+      assert!(matches!(fiji, CronTimeZone::Iana(ref tz) if tz.name() == "Pacific/Fiji"));
+      assert_eq!(fiji.offset_at_utc(utc(2026, 7, 15, 12, 0, 0)), 12 * 3600);
+
+      let sched = CronSchedule::parse_with_timezone("0 9 * * *", fiji.clone()).unwrap();
+      let sched_rt: CronSchedule = postcard::from_bytes(&postcard::to_allocvec(&sched).unwrap()).unwrap();
+      assert_eq!(sched_rt, sched);
+      assert_eq!(sched_rt.next_utc_secs_after(utc(2026, 7, 15, 0, 0, 0)), sched.next_utc_secs_after(utc(2026, 7, 15, 0, 0, 0)));
+
+      let cal = ExclusionCalendar::new().with_timezone(fiji).unwrap().exclude_date(2026, 7, 15).unwrap();
+      let cal_rt: ExclusionCalendar = postcard::from_bytes(&postcard::to_allocvec(&cal).unwrap()).unwrap();
+      assert_eq!(cal_rt, cal);
+      assert!(cal_rt.is_excluded_ms(utc(2026, 7, 15, 0, 0, 0) * 1_000));
+    }
+
+    // 2. Cold-cache deserialize of fallback-table zone (America/New_York) BEFORE any CronTimeZone::parse():
+    // must load Iana TZif from disk when present rather than silently downgrading to Dst.
+    let has_ny = std::path::Path::new("/usr/share/zoneinfo/America/New_York").is_file();
+    let ny_wire = postcard::to_allocvec(&FakeWireTz::Iana("America/New_York")).unwrap();
+    let ny: CronTimeZone = postcard::from_bytes(&ny_wire).expect("cold deserialize of America/New_York must succeed");
+    if has_ny {
+      assert!(matches!(ny, CronTimeZone::Iana(ref tz) if tz.name() == "America/New_York"), "expected Iana variant, got {ny:?}");
+    }
+    assert_eq!(ny.offset_at_utc(utc(2026, 1, 15, 12, 0, 0)), -5 * 3600);
+    assert_eq!(ny.offset_at_utc(utc(2026, 7, 15, 12, 0, 0)), -4 * 3600);
+
+    let ny_sched = CronSchedule::parse_with_timezone("0 9 * * *", ny.clone()).unwrap();
+    let ny_sched_rt: CronSchedule = postcard::from_bytes(&postcard::to_allocvec(&ny_sched).unwrap()).unwrap();
+    assert_eq!(ny_sched_rt, ny_sched);
+
+    let ny_cal = ExclusionCalendar::new().with_timezone(ny).unwrap().exclude_date(2026, 3, 8).unwrap();
+    let ny_cal_rt: ExclusionCalendar = postcard::from_bytes(&postcard::to_allocvec(&ny_cal).unwrap()).unwrap();
+    assert_eq!(ny_cal_rt, ny_cal);
+    assert!(ny_cal_rt.is_excluded_ms(utc(2026, 3, 8, 5, 0, 0) * 1_000));
+  }
+
+  #[test]
+  fn tzif_tzdata_less_fallback_child() {
+    if std::env::var_os("CORDIS_TZIF_FALLBACK_CHILD").is_none() {
+      return;
+    }
+    #[derive(serde::Serialize)]
+    enum FakeWireTz<'a> {
+      _Utc,
+      _FixedOffset(i32),
+      _Dst,
+      Iana(&'a str),
+    }
+
+    // Without disk zoneinfo, fallback-table zones still deserialize via lookup_iana_zone.
+    let ny_wire = postcard::to_allocvec(&FakeWireTz::Iana("America/New_York")).unwrap();
+    let ny: CronTimeZone = postcard::from_bytes(&ny_wire).expect("fallback deserialize of America/New_York must succeed");
+    assert!(matches!(ny, CronTimeZone::Dst(_)));
+    assert_eq!(ny.offset_at_utc(utc(2026, 1, 15, 12, 0, 0)), -5 * 3600);
+    assert_eq!(ny.offset_at_utc(utc(2026, 7, 15, 12, 0, 0)), -4 * 3600);
+
+    // Unlisted zone cleanly fails without disk zoneinfo.
+    let fiji_wire = postcard::to_allocvec(&FakeWireTz::Iana("Pacific/Fiji")).unwrap();
+    assert_eq!(postcard::from_bytes::<CronTimeZone>(&fiji_wire), Err(postcard::Error::SerdeDeCustom));
   }
 
   #[cfg(unix)]

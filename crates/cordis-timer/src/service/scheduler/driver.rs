@@ -25,14 +25,14 @@ pub(super) async fn driver_loop(mut guard: DriverDropGuard) {
     notified.as_mut().enable();
     shard.drain_pending_evictions_into(&mut pending_ids);
     let mut inline_has_named = false;
-    let (next_deadline, sleep_anchor, has_wall_clock) = {
+    let (next_deadline, sleep_anchor, has_wall_clock, park_standby) = {
       let mut inner = lock(&shard.5);
       inner.evict_ids(&pending_ids, shard, &mut evicted_batch);
       pending_ids.clear();
       let now = Instant::now();
       let now_ms = if inner.4.0 > 0 {
         let (nms, drift_ms) = sched.2.now_ms_impl(now, true);
-        ((drift_ms != inner.4.1).then(|| (inner.4.1 = drift_ms, inner.realign_wall_clock_jobs(now, nms))), nms).1
+        ((drift_ms != inner.4.1).then(|| (inner.4.1 = drift_ms, inner.realign_wall_clock_jobs(shard, now, nms, &mut evicted_batch))), nms).1
       } else {
         sched.2.now_ms_at(now)
       };
@@ -42,8 +42,27 @@ pub(super) async fn driver_loop(mut guard: DriverDropGuard) {
         evicted_batch.extend(ev);
         dispatches.extend(item);
       };
-      if shard.4.3[0].load(Ordering::Acquire) {
+      let park_standby = if shard.4.3[0].load(Ordering::Acquire) {
         inner.9.clear();
+        false
+      } else if sched.4.3[2].load(Ordering::Acquire) {
+        while let Some(&top_slot) = inner.8.1.first() {
+          let slot = top_slot as usize;
+          let Some(Slot::Occupied(job)) = inner.0.get(slot) else {
+            let _ = inner.heap_remove_at(0);
+            continue;
+          };
+          let flags = job.0.3[1].load(Ordering::Acquire);
+          if (flags & FLAG_CANCELLED != 0) || (flags & FLAG_FINISHED == 0 && job.0.7.is_aborted()) || !is_context_live(&job.1) {
+            note_fiber_disposed(&job.0, &job.1);
+            push_item(None, 0, inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED));
+          } else if flags & FLAG_PAUSED != 0 {
+            let _ = inner.heap_remove_at(0);
+          } else {
+            break;
+          }
+        }
+        inner.needs_driver()
       } else {
         while let Some(job_id) = inner.9.pop_front() {
           match inner.get_by_id(job_id).map(|(s, j)| match &j.2 {
@@ -93,8 +112,9 @@ pub(super) async fn driver_loop(mut guard: DriverDropGuard) {
             }
           }
         }
-      }
-      ((newly_running_batch > 0).then(|| sched.4.2[0].fetch_add(newly_running_batch, Ordering::AcqRel)), inner.10.2 = false, (next, now, inner.4.0 > 0)).2
+        false
+      };
+      ((newly_running_batch > 0).then(|| sched.4.2[0].fetch_add(newly_running_batch, Ordering::AcqRel)), inner.10.2 = false, (next, now, inner.4.0 > 0, park_standby)).2
     };
     drop_evicted(Some(&sched), None, std::mem::take(&mut evicted_batch));
     let (mut started_at, mut had_repeat_work) = ((!dispatches.is_empty()).then(Instant::now), false);
@@ -237,6 +257,10 @@ pub(super) async fn driver_loop(mut guard: DriverDropGuard) {
     if let Some(deadline) = next_deadline {
       sleep.as_mut().reset(cap_wall_clock_deadline(sleep_anchor, deadline, has_wall_clock));
       std::future::poll_fn(|cx| if notified.as_mut().poll(cx).is_ready() || sleep.as_mut().poll(cx).is_ready() { Poll::Ready(()) } else { Poll::Pending }).await;
+    } else if park_standby {
+      if !shard.4.3[2].load(Ordering::Acquire) && pending_ids.is_empty() {
+        notified.await;
+      }
     } else if !shard.4.3[2].load(Ordering::Acquire) && pending_ids.is_empty() {
       let mut inner = lock(&shard.5);
       if !inner.needs_driver() && !shard.4.3[2].load(Ordering::Acquire) {

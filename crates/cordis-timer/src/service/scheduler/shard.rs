@@ -1,8 +1,9 @@
 use super::driver::driver_loop;
 use super::exec::{compute_at_plan, compute_delay_plan, compute_next_repeat_schedule};
 use super::{
-  DriverDropGuard, EvictedJob, FiberKey, FiberMeta, JobBody, LIST_ACTIVE, LIST_FIBER, LIST_GROUP, MAX_SLEEP_CHUNK, MIN_INTERVAL, NEXT_JOB_SEQ, NONE_SLOT, NextSchedule, RepeatPlan, RepeatSpec,
-  SEQ_SHIFT, SHARD_MASK_U64, SHARD_SLOTS_SHRINK_THRESHOLD, SLOT_BITS, SLOT_MASK, Scheduler, apply_cron_options, delay_to_ms, drop_evicted, is_context_live, split_sleep_chunk,
+  DriverDropGuard, EvictedJob, FiberKey, FiberMeta, JobBody, LIST_ACTIVE, LIST_FIBER, LIST_GROUP, MAX_SLEEP_CHUNK, MIN_INTERVAL, NEXT_JOB_SEQ, NONE_SLOT, NextSchedule, REC_FLAG_SAVED_REM,
+  REC_FLAG_WC_ANCHORED, RepeatPlan, RepeatSpec, SEQ_SHIFT, SHARD_MASK_U64, SHARD_SLOTS_SHRINK_THRESHOLD, SLOT_BITS, SLOT_MASK, Scheduler, apply_cron_options, delay_to_ms, drop_evicted,
+  is_context_live, split_sleep_chunk,
 };
 use crate::service::handle::{FLAG_CANCELLED, FLAG_COUNTED, FLAG_EVICTED, FLAG_FINISHED, FLAG_PAUSED, FLAG_RUNNING, FLAG_STOPPED, JobExtra, JobState, NONE_TS, VirtualClock, load_ts};
 use crate::service::types::{JobOptions, OverlapPolicy, ScheduleError, TimerKind, TimerRemovalReason, TimerSchedule};
@@ -45,14 +46,14 @@ pub(in crate::service) struct JobRecord(
   pub(super) u32,
   pub(super) [(u32, u32); 3],
   pub(super) Duration,
-  pub(super) bool,
+  pub(super) u8,
   pub(super) u32,
 );
 impl JobRecord {
   fn plan_repeat_body(&mut self, now: Instant, now_ms: i64, next: NextSchedule) -> Option<RepeatPlan> {
     let JobBody::Repeat(rb) = &mut self.2 else { return None };
     let plan = rb.0.plan(&self.0, now, now_ms, next)?;
-    ((self.5, self.6) = (plan.1, false), self.0.set_next_run_ms(plan.3), (rb.2, rb.3) = (plan.2, plan.3), Some(plan)).3
+    ((self.5, self.6) = (plan.1, if plan.4 { REC_FLAG_WC_ANCHORED } else { 0 }), self.0.set_next_run_ms(plan.3), (rb.2, rb.3) = (plan.2, plan.3), Some(plan)).3
   }
 }
 pub(in crate::service) enum Slot {
@@ -203,11 +204,12 @@ impl Shard {
       JobBody::After(_, target) => {
         (job.5, job.6) = (!defers && target.is_none())
           .then(|| (if h_idx != NONE_SLOT { inner.8.0[h_idx as usize].saturating_duration_since(now) } else { Duration::ZERO }).saturating_add(job.5))
-          .map_or((Duration::ZERO, false), |r| (r, true));
+          .map_or((Duration::ZERO, 0), |r| (r, REC_FLAG_SAVED_REM));
       }
       JobBody::Repeat(rb) => {
         let keep_rem = (!is_running || job.0.overlap_policy() == OverlapPolicy::AllowAll) && (matches!(&rb.0, RepeatSpec::Every(_)) || matches!(&rb.0, RepeatSpec::Cron(s) if s.1 == NONE_TS));
-        (job.5, job.6) = (keep_rem && h_idx != NONE_SLOT).then(|| inner.8.0[h_idx as usize].saturating_duration_since(now).saturating_add(job.5)).map_or((Duration::ZERO, false), |r| (r, true));
+        (job.5, job.6) =
+          (keep_rem && h_idx != NONE_SLOT).then(|| inner.8.0[h_idx as usize].saturating_duration_since(now).saturating_add(job.5)).map_or((Duration::ZERO, 0), |r| (r, REC_FLAG_SAVED_REM));
         (rb.2, rb.3, rb.4[0]) = (None, None, rb.4[0].wrapping_add(1));
       }
     }
@@ -221,7 +223,10 @@ impl Shard {
       }
       return Some((None, false, None));
     }
-    let saved_rem = std::mem::take(&mut job.6).then_some(std::mem::take(&mut job.5));
+    let saved_rem = (job.6 & REC_FLAG_SAVED_REM != 0).then(|| {
+      job.6 &= !REC_FLAG_SAVED_REM;
+      std::mem::take(&mut job.5)
+    });
     Some(
       match match &job.2 {
         JobBody::After(_, Some(ts)) => Ok(Err(*ts)),
@@ -264,7 +269,7 @@ impl Shard {
       _ => return Err(ScheduleError::UnsupportedReschedule),
     };
     let (is_now_wc, deferred) = (job.2.is_wall_clock(job.0.opts()), flags & FLAG_PAUSED != 0 || job.0.defers_schedule_while_running(flags));
-    (job.7, job.5, job.6) = if deferred && flags & FLAG_PAUSED != 0 { paused_rem.map_or((0, Duration::ZERO, false), |r| (0, r, true)) } else { (0, Duration::ZERO, false) };
+    (job.7, job.5, job.6) = if deferred && flags & FLAG_PAUSED != 0 { paused_rem.map_or((0, Duration::ZERO, 0), |r| (0, r, REC_FLAG_SAVED_REM)) } else { (0, Duration::ZERO, 0) };
     if deferred {
       job.0.set_next_run_ms(None);
       if let JobBody::Repeat(rb) = &mut job.2 {
@@ -391,7 +396,7 @@ impl ShardInner {
   pub(super) fn rearm_slot_delay(&mut self, slot: usize, now: Instant, delay: Duration) -> Option<Instant> {
     let job = self.get_slot_mut(slot)?;
     let (dl, rem) = split_sleep_chunk(now, delay);
-    (job.5, job.6) = (rem, false);
+    (job.5, job.6) = (rem, job.6 & !REC_FLAG_SAVED_REM);
     let h_idx = job.3;
     if let Some(dl) = dl {
       self.heap_upsert_at(slot, h_idx, dl);
@@ -438,7 +443,7 @@ impl ShardInner {
     {
       cs.1 = NONE_TS;
     }
-    ret_if!(job.0.is_paused(), ((job.5, job.6) = (delay, true), job.0.set_next_run_ms(None), self.heap_remove_slot(slot), (None, false, None)).3);
+    ret_if!(job.0.is_paused(), ((job.5, job.6) = (delay, REC_FLAG_SAVED_REM), job.0.set_next_run_ms(None), self.heap_remove_slot(slot), (None, false, None)).3);
     self.schedule_repeat_or_evict(shard, slot, now, now_ms, Some(Ok((delay, now.checked_add(delay)))), evict_if_none)
   }
   pub(super) fn schedule_repeat_or_evict(&mut self, shard: &Shard, slot: usize, now: Instant, now_ms: i64, next: NextSchedule, evict_if_none: bool) -> (Option<u64>, bool, Option<EvictedJob>) {
@@ -600,7 +605,7 @@ impl ShardInner {
     });
     let old_active = list_link_head(&mut self.0, &mut self.1[1], slot as u32, LIST_ACTIVE);
     self.adjust_wall_clock(shard, &body, state.opts(), true);
-    self.0[slot] = Slot::Occupied(JobRecord(Arc::clone(&state), ctx, body, NONE_SLOT, [(NONE_SLOT, old_active), (NONE_SLOT, old_fiber), (NONE_SLOT, old_group)], Duration::ZERO, false, 0));
+    self.0[slot] = Slot::Occupied(JobRecord(Arc::clone(&state), ctx, body, NONE_SLOT, [(NONE_SLOT, old_active), (NONE_SLOT, old_fiber), (NONE_SLOT, old_group)], Duration::ZERO, 0, 0));
     self.2 += 1;
     shard.4.2[1].store(self.2, Ordering::Release);
     (slot, state)
@@ -661,32 +666,74 @@ impl ShardInner {
     self.reclaim_empty_slots();
     Some(((record, sub), was_top))
   }
-  pub(super) fn realign_wall_clock_jobs(&mut self, now: Instant, now_ms: i64) {
+  pub(super) fn realign_wall_clock_jobs(&mut self, shard: &Shard, now: Instant, now_ms: i64, evicted: &mut Vec<EvictedJob>) {
     ret_if!(self.4.0 == 0);
     let mut cur = self.1[1];
     while let Some(Slot::Occupied(j)) = self.0.get_mut(cur as usize) {
       let slot = std::mem::replace(&mut cur, j.4[LIST_ACTIVE].1) as usize;
       if j.0.is_active() && !j.0.is_paused() && j.3 != NONE_SLOT {
         let rem = j.5.saturating_add(self.8.0[j.3 as usize].saturating_duration_since(now));
-        let (delay, set_logical) = match &j.2 {
+        let wc_anchored = j.6 & REC_FLAG_WC_ANCHORED != 0;
+        let (action, set_logical) = match &j.2 {
           JobBody::After(_, Some(target_ms)) => {
             let effective_target = load_ts(&j.0.4[0]).unwrap_or(*target_ms);
-            (Some(if !j.0.is_within_end_at(now_ms) { Duration::ZERO } else { Duration::from_millis(effective_target.saturating_sub(now_ms).max(0) as u64) }), false)
+            let d = if !j.0.is_within_end_at(now_ms) { Duration::ZERO } else { Duration::from_millis(effective_target.saturating_sub(now_ms).max(0) as u64) };
+            (RealignAction::Rearm { delay: d, target_ms: None, wc_anchored }, false)
           }
-          JobBody::After(_, None) => (realign_window(&j.0, now_ms, || rem), false),
+          JobBody::After(_, None) => (realign_window(&j.0, now_ms, wc_anchored, None, || rem), false),
           JobBody::Repeat(rb) => match &rb.0 {
-            RepeatSpec::Cron(cs) if cs.1 != NONE_TS => (Some(if !j.0.is_within_end_at(now_ms) { Duration::ZERO } else { Duration::from_millis(cs.1.saturating_sub(now_ms).max(0) as u64) }), false),
-            RepeatSpec::Every(_) if rb.0.is_wall_clock(j.0.opts()) => (realign_window(&j.0, now_ms, || rem), true),
-            _ => (None, false),
+            RepeatSpec::Cron(cs) if cs.1 != NONE_TS => {
+              let d = if !j.0.is_within_end_at(now_ms) { Duration::ZERO } else { Duration::from_millis(cs.1.saturating_sub(now_ms).max(0) as u64) };
+              (RealignAction::Rearm { delay: d, target_ms: None, wc_anchored }, false)
+            }
+            RepeatSpec::Every(p) if rb.0.is_wall_clock(j.0.opts()) => {
+              let p_ms = i64::try_from(p.as_millis()).ok().filter(|&ms| ms > 0);
+              (realign_window(&j.0, now_ms, wc_anchored, p_ms, || rem), true)
+            }
+            _ => (RealignAction::Keep, false),
           },
         };
-        if let Some(delay) = delay {
-          let dl = self.rearm_slot_delay(slot, now, delay);
-          if set_logical
-            && let Some(Slot::Occupied(j2)) = self.0.get_mut(slot)
-            && let JobBody::Repeat(rb2) = &mut j2.2
-          {
-            rb2.2 = if delay <= MAX_SLEEP_CHUNK { dl } else { now.checked_add(delay) };
+        match action {
+          RealignAction::Keep => {}
+          RealignAction::UpdateTarget(ts) => {
+            j.0.set_next_run_ms(Some(ts));
+            if let JobBody::Repeat(rb) = &mut j.2 {
+              rb.3 = Some(ts);
+            }
+          }
+          RealignAction::Rearm { delay, target_ms, wc_anchored: new_anchored } => {
+            if let Some(ts) = target_ms {
+              j.0.set_next_run_ms(Some(ts));
+              if let JobBody::Repeat(rb) = &mut j.2 {
+                rb.3 = Some(ts);
+              }
+            }
+            if new_anchored {
+              j.6 |= REC_FLAG_WC_ANCHORED;
+            } else {
+              j.6 &= !REC_FLAG_WC_ANCHORED;
+            }
+            let dl = self.rearm_slot_delay(slot, now, delay);
+            if set_logical
+              && let Some(Slot::Occupied(j2)) = self.0.get_mut(slot)
+              && let JobBody::Repeat(rb2) = &mut j2.2
+            {
+              rb2.2 = if delay <= MAX_SLEEP_CHUNK { dl } else { now.checked_add(delay) };
+            }
+          }
+          RealignAction::Evict => {
+            j.0.set_next_run_ms(None);
+            let defer = match (j.0.overlap_policy(), &j.2) {
+              (OverlapPolicy::AllowAll, JobBody::Repeat(_)) => {
+                j.0.allow_all_active().is_some_and(|c| c.load(Ordering::Acquire) > 0 && (j.0.3[1].fetch_or(FLAG_STOPPED, Ordering::SeqCst), c.load(Ordering::SeqCst) > 0).1)
+              }
+              (OverlapPolicy::CancelOther, JobBody::Repeat(_)) => j.0.has_flag(FLAG_RUNNING),
+              _ => false,
+            };
+            let _ = self.heap_remove_slot(slot);
+            if !defer {
+              evicted.extend(self.terminal_evict_slot(slot, shard, FLAG_FINISHED));
+            }
           }
         }
       }
@@ -730,23 +777,71 @@ impl ShardInner {
         Ok(delay) => compute_delay_plan(&j.0, now, now_ms, delay, None, None),
         Err(ts) => compute_at_plan(&j.0, now, now_ms, ts),
       }?;
-      ((j.5, j.6) = (plan.1, false), j.0.set_next_run_ms(plan.3), Some((j.3, plan.0))).2
+      ((j.5, j.6) = (plan.1, if plan.4 { REC_FLAG_WC_ANCHORED } else { 0 }), j.0.set_next_run_ms(plan.3), Some((j.3, plan.0))).2
     }) else {
       return (None, self.idle_notify(), self.terminal_evict_slot(slot, shard, FLAG_FINISHED));
     };
     self.finish_schedule_slot(shard, slot, h_idx, dl, prev_top)
   }
 }
-fn realign_window(state: &JobState, now_ms: i64, rem_dl: impl FnOnce() -> Duration) -> Option<Duration> {
-  let opts = state.opts()?;
-  let has_end = opts.end_at_ms.is_some();
-  ret_if!(has_end && !state.is_within_end_at(now_ms), Some(Duration::ZERO));
-  if let Some(start) = opts.start_at_ms
-    && let Some(target) = load_ts(&state.4[0])
-    && (now_ms < start || target == start)
-  {
-    return Some(Duration::from_millis(target.max(start).saturating_sub(now_ms).max(0) as u64));
+enum RealignAction {
+  Keep,
+  UpdateTarget(i64),
+  Rearm { delay: Duration, target_ms: Option<i64>, wc_anchored: bool },
+  Evict,
+}
+fn realign_window(state: &JobState, now_ms: i64, wc_anchored: bool, period_ms: Option<i64>, rem_dl: impl FnOnce() -> Duration) -> RealignAction {
+  let Some(opts) = state.opts() else { return RealignAction::Keep };
+  ret_if!(opts.end_at_ms.is_some_and(|end| now_ms > end), RealignAction::Evict);
+  if wc_anchored {
+    let Some(mut target) = load_ts(&state.4[0]) else { return RealignAction::Keep };
+    if let Some(start) = opts.start_at_ms {
+      target = target.max(start);
+    }
+    if let Some(cal) = opts.exclusion_calendar.as_deref() {
+      if target <= now_ms && cal.is_excluded_ms(now_ms) {
+        let Some(allowed) = cal.next_allowed_ms(now_ms, opts.end_at_ms) else { return RealignAction::Evict };
+        target = allowed;
+      } else if cal.is_excluded_ms(target) {
+        let allowed = match period_ms {
+          Some(p) => cal.next_allowed_every_ms(target, p, opts.end_at_ms),
+          None => cal.next_allowed_ms(target, opts.end_at_ms),
+        };
+        let Some(allowed) = allowed else { return RealignAction::Evict };
+        target = allowed;
+      }
+    }
+    ret_if!(opts.end_at_ms.is_some_and(|end| target > end), RealignAction::Evict);
+    let delay = Duration::from_millis(target.saturating_sub(now_ms).max(0) as u64);
+    return RealignAction::Rearm { delay, target_ms: Some(target), wc_anchored: true };
   }
-  has_end.then(|| state.set_next_run_ms(delay_to_ms(rem_dl()).and_then(|ms| now_ms.checked_add(ms))));
-  None
+  let rem = rem_dl();
+  let Some(mut cand_ms) = delay_to_ms(rem).and_then(|ms| now_ms.checked_add(ms)) else {
+    return if opts.end_at_ms.is_some() { RealignAction::Evict } else { RealignAction::Keep };
+  };
+  let mut anchored = false;
+  if let Some(start) = opts.start_at_ms
+    && cand_ms < start
+  {
+    cand_ms = start;
+    anchored = true;
+  }
+  if let Some(cal) = opts.exclusion_calendar.as_deref() {
+    let allowed = match period_ms {
+      Some(p) if !rem.is_zero() => cal.next_allowed_every_ms(cand_ms, p, opts.end_at_ms),
+      _ => cal.next_allowed_ms(cand_ms, opts.end_at_ms),
+    };
+    let Some(allowed_ts) = allowed else { return RealignAction::Evict };
+    if allowed_ts != cand_ms {
+      cand_ms = allowed_ts;
+      anchored = true;
+    }
+  }
+  ret_if!(opts.end_at_ms.is_some_and(|end| cand_ms > end), RealignAction::Evict);
+  if anchored {
+    let delay = Duration::from_millis(cand_ms.saturating_sub(now_ms).max(0) as u64);
+    RealignAction::Rearm { delay, target_ms: Some(cand_ms), wc_anchored: true }
+  } else {
+    RealignAction::UpdateTarget(cand_ms)
+  }
 }

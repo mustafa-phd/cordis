@@ -14,7 +14,7 @@ use cordis_core::{AbortSignal, AbortSubscription, BoxFuture, Context, CoreError,
 use handle::NONE_TS;
 use scheduler::{
   AfterTask, CtxTask, IntoRunOutcome, LIST_ACTIVE, LIST_FIBER, LIST_GROUP, MIN_INTERVAL, RepeatSpec, RepeatTask, RunOutcome, Scheduler, Shard, ZeroArgTask, apply_cron_options,
-  collect_active_list_into, current_scheduler, fiber_key_of, is_context_live, schedule_after_job, schedule_repeat_job, validate_options,
+  collect_active_list_into, current_scheduler, fiber_key_of, is_context_live, schedule_after_job, schedule_repeat_job, standby_current, validate_options,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -335,6 +335,18 @@ impl TimerService {
       out.sort_unstable_by_key(TimerHandle::id);
     }
     out
+  }
+  /// Atomically places the current Tokio runtime's scheduler into global standby mode, returning `true` only if the state transitioned from active to standby.
+  pub fn standby(&self) -> bool {
+    standby_current()
+  }
+  /// Atomically clears global standby mode on the current Tokio runtime's scheduler and wakes all active shards, returning `true` only if the scheduler was in standby.
+  pub fn resume_all(&self) -> bool {
+    current_scheduler().is_some_and(|s| s.resume_all_inner())
+  }
+  /// Returns `true` if the current Tokio runtime's scheduler is currently in global standby mode.
+  pub fn is_standby(&self) -> bool {
+    current_scheduler().is_some_and(|s| s.is_standby())
   }
   pub async fn wait_idle(&self, timeout: Option<Duration>) -> bool {
     if let Some(s) = current_scheduler() { s.wait_idle_inner(timeout).await } else { true }
