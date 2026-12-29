@@ -3,7 +3,7 @@
 
 use crate::error::IntegrityError;
 use crate::fs_confinement::{
-  self, BoundedReadError, CapDir, SafeOpenOptions, TempFileGuard, create_temp_file, open_ambient_nofollow, open_leaf_nofollow_in_dir, read_bounded_file_into, step_or_create_dir,
+  self, BoundedReadError, CapDir, SafeOpenOptions, TempFileGuard, create_temp_file, open_ambient_nofollow, open_leaf_nofollow_in_dir, read_bounded_file_into, step_or_create_dir_status,
 };
 use std::ffi::OsStr;
 use std::fs;
@@ -59,12 +59,20 @@ impl PosixRoot {
     let (mut cur_path, mut owned) = (PathBuf::new(), None::<CapDir>);
     for comp in rel_dir.components() {
       let Component::Normal(seg) = comp else { return Err(IntegrityError::Serialization(format!("invalid {} directory path: {}", self.kind, rel_dir.display()))) };
-      cur_path.push(seg);
       let parent = owned.as_ref().unwrap_or(&self.dir);
-      match step_or_create_dir(parent, seg, create.then_some(None)) {
-        Ok(next) => owned = Some(next),
+      match step_or_create_dir_status(parent, seg, create.then_some(None)) {
+        Ok((next, created)) => {
+          if created {
+            fs_confinement::sync_dir(parent).map_err(|e| self.rel_err(&cur_path, e))?;
+          }
+          cur_path.push(seg);
+          owned = Some(next);
+        }
         Err(e) if !create && e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(self.rel_err(&cur_path, e)),
+        Err(e) => {
+          cur_path.push(seg);
+          return Err(self.rel_err(&cur_path, e));
+        }
       }
     }
     f(owned.as_ref().unwrap_or(&self.dir)).map(Some)
