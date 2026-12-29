@@ -645,6 +645,14 @@ static EMPTY_NAMED_SHARD: LazyLock<Arc<NamedShard>> = LazyLock::new(|| Arc::new(
 static EMPTY_TYPED_SHARD: LazyLock<Arc<TypedShard>> = LazyLock::new(|| Arc::new(TypedShard::Empty));
 type SlotLookup<'a> = (&'a str, u64, Option<TypeId>, RealmId, u64, (u64, u64, u64, bool));
 
+#[derive(Clone, Copy)]
+struct NamedSlotLookup<'a> {
+  shard_idx: usize,
+  name: &'a str,
+  realm: RealmId,
+  allow_unmaterialized_lazy: bool,
+}
+
 struct TypedBucket {
   single: ArcSwapOption<TypedEntry>,
   map: ArcSwap<TypedShard>,
@@ -776,10 +784,7 @@ impl ServiceRegistryInner {
     self
       .resolve_named_slot(
         check_ctx,
-        self.shard_idx(hash_str_const(name), realm),
-        name,
-        realm,
-        true,
+        NamedSlotLookup { shard_idx: self.shard_idx(hash_str_const(name), realm), name, realm, allow_unmaterialized_lazy: true },
         |e| e.provider.is_ready() || (!strict && e.provider.is_ancestor_of(check_ctx.fiber())),
         |b, ch, val, chk, _, _| Ok(val.is_none_or(|v| chk.is_none_or(|c| c(v.as_ref(), check_ctx))).then(|| ch.unwrap_or_else(|| BindingChain::single(Arc::clone(b))))),
       )
@@ -1089,19 +1094,18 @@ impl ServiceRegistryInner {
     });
   }
   #[inline]
-  #[allow(clippy::too_many_arguments)]
   fn resolve_named_slot<R>(
-    &self, ctx: &Context, shard_idx: usize, name: &str, realm: RealmId, allow_unmaterialized_lazy: bool, is_vis: impl Fn(&SlotEntry) -> bool,
+    &self, ctx: &Context, target: NamedSlotLookup<'_>, is_vis: impl Fn(&SlotEntry) -> bool,
     on_found: impl FnOnce(&Arc<ServiceBinding>, Option<BindingChain>, Option<&AnyArc>, Option<ValueCheckFn>, Option<TypeId>, Option<bool>) -> Result<R, CoreError>,
   ) -> Result<Option<R>, CoreError> {
     let (binding, data, check, typed_key) = {
-      let guard = self.by_name[shard_idx].load();
-      let Some(cell) = guard.get(name, realm) else { return Ok(None) };
+      let guard = self.by_name[target.shard_idx].load();
+      let Some(cell) = guard.get(target.name, target.realm) else { return Ok(None) };
       let e_guard = cell.load();
       let Some(e) = e_guard.as_deref().filter(|e| is_vis(e)) else { return Ok(None) };
       match &e.data {
         SlotData::Eager(val) => return on_found(&e.binding, None, Some(val), e.check, e.typed_key, None).map(Some),
-        d if allow_unmaterialized_lazy && d.is_deferred() && (e.check.is_none() || d.defers_check()) => {
+        d if target.allow_unmaterialized_lazy && d.is_deferred() && (e.check.is_none() || d.defers_check()) => {
           return on_found(&e.binding, None, None, None, e.typed_key, Some(false)).map(Some);
         }
         _ => (Arc::clone(&e.binding), e.data.clone(), e.check, e.typed_key),
@@ -1118,19 +1122,19 @@ impl ServiceRegistryInner {
         on_found(&binding, None, Some(&val), check, typed_key, None).map(Some)
       }
       SlotData::AsyncLazy(_) | SlotData::AsyncTransient(_) | SlotData::AsyncScoped(_) => Err(CoreError::AsyncResolutionRequired(binding.name.as_ref().to_owned())),
-      SlotData::Alias { target, target_hash, target_realm } => {
-        let (chain, td, checks) = match self.resolve_alias_chain(&binding, check, &target, target_hash, target_realm, is_vis) {
+      SlotData::Alias { target: alias_target, target_hash, target_realm } => {
+        let (chain, td, checks) = match self.resolve_alias_chain(&binding, check, &alias_target, target_hash, target_realm, is_vis) {
           Ok(res) => res,
           Err(None) => return Ok(None),
           Err(Some(cycle)) => return Err(CoreError::CircularDependency { component: Some(ctx.fiber().name()), cycle }),
         };
         let target_b = Arc::clone(chain.terminal());
-        if allow_unmaterialized_lazy && td.is_deferred() && (checks.1 == 0 || td.defers_check()) {
+        if target.allow_unmaterialized_lazy && td.is_deferred() && (checks.1 == 0 || td.defers_check()) {
           return on_found(&target_b, Some(chain), None, None, typed_key, Some(true)).map(Some);
         }
         let Some(val) = self.materialize_data(ctx, &target_b, td)? else { return Ok(None) };
         if !Self::checks_pass(&checks, &val, ctx) {
-          return Err(CoreError::NotProvided(name.to_owned()));
+          return Err(CoreError::NotProvided(target.name.to_owned()));
         }
         on_found(&target_b, Some(chain), Some(&val), None, typed_key, Some(true)).map(Some)
       }
@@ -1191,10 +1195,7 @@ impl ServiceRegistryInner {
     }
     self.resolve_named_slot(
       ctx,
-      si,
-      l.0,
-      l.3,
-      false,
+      NamedSlotLookup { shard_idx: si, name: l.0, realm: l.3, allow_unmaterialized_lazy: false },
       |e| provider_visible_to(e.provider_is_root, &e.provider, ctx),
       |_, _, val, chk, typed_key, slow_alias| {
         self.cache_slow_typed(si, l, typed_key, slow_alias);
