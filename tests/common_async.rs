@@ -11,7 +11,7 @@ mod imp {
 
   /// Deterministically waits until `pred()` returns `true` by pinning `notify.notified()` and
   /// registering the waiter via `enable()` before checking the predicate, preventing lost wakeups.
-  pub async fn wait_notified(notify: &Notify, timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+  pub(crate) async fn wait_notified(notify: &Notify, timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
     tokio::time::timeout(timeout, async {
       loop {
         let notified = notify.notified();
@@ -28,12 +28,12 @@ mod imp {
   }
 
   /// Like `wait_notified`, panicking with `msg` if `timeout` elapses before `pred()` becomes true.
-  pub async fn wait_notified_or_panic(notify: &Notify, timeout: Duration, pred: impl FnMut() -> bool, msg: &str) {
+  pub(crate) async fn wait_notified_or_panic(notify: &Notify, timeout: Duration, pred: impl FnMut() -> bool, msg: &str) {
     assert!(wait_notified(notify, timeout, pred).await, "{msg}");
   }
 
   /// Polls `condition()` every `poll_interval` up to `timeout`, returning `true` once satisfied.
-  pub async fn poll_until(timeout: Duration, poll_interval: Duration, mut condition: impl FnMut() -> bool) -> bool {
+  pub(crate) async fn poll_until(timeout: Duration, poll_interval: Duration, mut condition: impl FnMut() -> bool) -> bool {
     tokio::time::timeout(timeout, async {
       let mut ticker = tokio::time::interval(poll_interval);
       ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -50,10 +50,11 @@ mod imp {
 
   /// Polls `check()` every `poll_interval` up to `timeout`, invoking `nudge(seq)` after each
   /// unsatisfied poll until `check()` returns `true` or `timeout` elapses.
-  pub async fn poll_until_with_nudge(timeout: Duration, poll_interval: Duration, mut check: impl FnMut() -> bool, mut nudge: impl FnMut(u32)) -> bool {
+  pub(crate) async fn poll_until_with_nudge(timeout: Duration, poll_interval: Duration, mut check: impl FnMut() -> bool, mut nudge: impl FnMut(u32)) -> bool {
     let mut seq = 0u32;
     tokio::time::timeout(timeout, async {
       let mut tick = tokio::time::interval(poll_interval);
+      tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
       loop {
         tick.tick().await;
         if check() {
@@ -68,12 +69,12 @@ mod imp {
   }
 
   /// Awaits `fut` with a 5-second timeout, panicking with `msg` on timeout.
-  pub async fn timed<F: Future>(fut: F, msg: &str) -> F::Output {
+  pub(crate) async fn timed<F: Future>(fut: F, msg: &str) -> F::Output {
     tokio::time::timeout(Duration::from_secs(5), fut).await.expect(msg)
   }
 
   /// Creates a one-shot readiness callback and receiver pair for `Watcher::on_ready` style hooks.
-  pub fn ready_signal() -> (impl Fn() + Send + Sync + 'static, oneshot::Receiver<()>) {
+  pub(crate) fn ready_signal() -> (impl Fn() + Send + Sync + 'static, oneshot::Receiver<()>) {
     let (tx, rx) = oneshot::channel::<()>();
     let cell = Mutex::new(Some(tx));
     let signal = move || {
@@ -87,11 +88,11 @@ mod imp {
   }
 
   /// Awaits a readiness receiver created by `ready_signal()` with `timeout`.
-  pub async fn wait_ready(timeout: Duration, rx: oneshot::Receiver<()>, label: &str) {
+  pub(crate) async fn wait_ready(timeout: Duration, rx: oneshot::Receiver<()>, label: &str) {
     tokio::time::timeout(timeout, rx).await.unwrap_or_else(|_| panic!("timed out waiting for {label} readiness")).expect("watcher ready channel closed before readiness");
   }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unused_imports)]
-pub use imp::{poll_until, poll_until_with_nudge, ready_signal, timed, wait_notified, wait_notified_or_panic, wait_ready};
+pub(crate) use imp::{poll_until, poll_until_with_nudge, ready_signal, timed, wait_notified, wait_notified_or_panic, wait_ready};

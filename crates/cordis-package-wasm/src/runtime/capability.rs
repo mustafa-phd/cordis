@@ -12,13 +12,13 @@ pub enum CapabilitySource {
   Manifest,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum SchemeFilter {
+enum SchemeFilter {
   Any,
   Http,
   Https,
 }
 #[derive(Debug, Clone)]
-pub(super) enum HostRuleTable {
+enum HostRuleTable {
   Small(SmallHostArena),
   Large(FxHashMap<String, SchemePortRules>),
 }
@@ -75,7 +75,7 @@ impl SchemeFilter {
   }
 }
 #[derive(Debug, Default, Clone)]
-pub(super) struct SchemePortRules {
+struct SchemePortRules {
   any_port_mask: u8,
   default_port_mask: u8,
   inline_mask: u8,
@@ -84,15 +84,15 @@ pub(super) struct SchemePortRules {
   extra_ports: Option<Box<Vec<(u16, u8)>>>,
 }
 #[derive(Debug, Default, Clone)]
-pub(super) struct SmallHostArena {
+struct SmallHostArena {
   buf: String,
   entries: Vec<(u32, u32, SchemePortRules)>,
 }
 #[derive(Debug, Default, Clone)]
 pub struct OutboundHostMatcher {
-  pub(super) exact: HostRuleTable,
-  pub(super) wildcards: HostRuleTable,
-  pub(super) rule_count: usize,
+  exact: HostRuleTable,
+  wildcards: HostRuleTable,
+  rule_count: usize,
 }
 #[derive(Debug, Clone, Default)]
 pub(super) struct CapStringSet(Arc<HashSet<String>>);
@@ -369,7 +369,7 @@ impl HostRuleTable {
 pub(super) fn dot_suffixes(host: &str) -> impl Iterator<Item = &str> {
   host.match_indices('.').map(|(i, _)| &host[i + 1..]).filter(|s| !s.is_empty())
 }
-pub(super) fn bad_host_pattern(raw: &str, detail: &str) -> WasmHostError {
+fn bad_host_pattern(raw: &str, detail: &str) -> WasmHostError {
   WasmHostError::InvalidManifest(format!("invalid allowed_outbound_hosts pattern {raw:?}: {detail}"))
 }
 #[inline]
@@ -467,7 +467,7 @@ impl OutboundHostMatcher {
     }
     Ok(matcher)
   }
-  pub(super) fn insert_pattern(&mut self, raw: &str) -> Result<(), WasmHostError> {
+  fn insert_pattern(&mut self, raw: &str) -> Result<(), WasmHostError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
       return Err(bad_host_pattern(raw, "must be non-empty without whitespace"));
@@ -533,13 +533,13 @@ impl OutboundHostMatcher {
   pub fn is_empty(&self) -> bool {
     self.rule_count == 0
   }
-  pub(super) fn insert_intersected(dst_map: &mut HostRuleTable, count: &mut usize, key: &str, a: &SchemePortRules, b: &SchemePortRules) {
+  fn insert_intersected(dst_map: &mut HostRuleTable, count: &mut usize, key: &str, a: &SchemePortRules, b: &SchemePortRules) {
     let matched = SchemePortRules::intersect(a, b);
     if !matched.is_empty() {
       *count += dst_map.get_or_insert_str_mut(key, false).merge_from(&matched);
     }
   }
-  pub(super) fn intersect_against_wildcards(src: &HostRuleTable, wild: &HostRuleTable, dst: &mut HostRuleTable, count: &mut usize, include_self: bool) {
+  fn intersect_against_wildcards(src: &HostRuleTable, wild: &HostRuleTable, dst: &mut HostRuleTable, count: &mut usize, include_self: bool) {
     if src.is_empty() || wild.is_empty() {
       return;
     }
@@ -554,7 +554,7 @@ impl OutboundHostMatcher {
       }
     });
   }
-  pub(super) fn merge(&mut self, other: Self) {
+  fn merge(&mut self, other: Self) {
     if other.rule_count == 0 {
       return;
     }
@@ -620,14 +620,14 @@ impl OutboundHostMatcher {
   }
 }
 impl CapStringSet {
-  pub(super) fn from_hash_set(set: HashSet<String>) -> Self {
+  fn from_hash_set(set: HashSet<String>) -> Self {
     Self(Arc::new(set))
   }
   pub(super) fn from_arc(set: Arc<HashSet<String>>) -> Self {
     Self(set)
   }
   #[inline]
-  pub(super) fn as_hash_set(&self) -> &HashSet<String> {
+  fn as_hash_set(&self) -> &HashSet<String> {
     &self.0
   }
   #[inline]

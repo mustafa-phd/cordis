@@ -43,8 +43,8 @@ fn depth_err(limit: usize) -> TemplateError {
 }
 pub type PropSchema = BTreeMap<String, Option<TemplateValue>>;
 pub type ComponentLibrary = HashMap<String, Arc<CompiledTemplate>>;
-pub type HostSliceFn = Arc<dyn Fn(&[TemplateValue]) -> Result<TemplateValue, String> + Send + Sync>;
-pub type HostRefFn = Arc<dyn Fn(&[&TemplateValue]) -> Result<TemplateValue, String> + Send + Sync>;
+pub(crate) type HostSliceFn = Arc<dyn Fn(&[TemplateValue]) -> Result<TemplateValue, String> + Send + Sync>;
+pub(crate) type HostRefFn = Arc<dyn Fn(&[&TemplateValue]) -> Result<TemplateValue, String> + Send + Sync>;
 pub type HostPostcardFn = Arc<dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync>;
 #[derive(Clone)]
 pub enum HostEntry {
@@ -302,31 +302,31 @@ pub(crate) struct ExecProgram {
 }
 impl ExecProgram {
   #[inline(always)]
-  pub fn pool_str(&self, (off, len): StrSpan) -> &str {
+  pub(crate) fn pool_str(&self, (off, len): StrSpan) -> &str {
     &self.pool[off as usize..off as usize + len as usize]
   }
   #[inline]
-  pub fn prop_name(&self, prop_id: u32) -> &str {
+  pub(crate) fn prop_name(&self, prop_id: u32) -> &str {
     self.pool_str(self.prop_names[prop_id as usize])
   }
   #[inline]
-  pub fn const_val(&self, idx: u32) -> &TemplateValue {
+  pub(crate) fn const_val(&self, idx: u32) -> &TemplateValue {
     &self.consts[idx as usize]
   }
   #[inline]
-  pub fn span(&self, idx: u32) -> SourceSpan {
+  pub(crate) fn span(&self, idx: u32) -> SourceSpan {
     if idx == 0 { SourceSpan::default() } else { self.spans.get(idx as usize - 1).copied().unwrap_or_default() }
   }
   #[inline(always)]
-  pub fn ops_slice(&self, (start, end): OpRange) -> &[ExecOp] {
+  pub(crate) fn ops_slice(&self, (start, end): OpRange) -> &[ExecOp] {
     &self.ops[start as usize..end as usize]
   }
   #[inline]
-  pub fn expr_prog(&self, idx: u32) -> (&[ExprInstr], u32, u16, u16) {
+  pub(crate) fn expr_prog(&self, idx: u32) -> (&[ExprInstr], u32, u16, u16) {
     let (r, f, d, s) = self.expr_progs[idx as usize];
     (&self.expr_instrs[r.0 as usize..r.1 as usize], f, d, s)
   }
-  pub fn fill_call_maps(&self, comp: &ComponentExec, callee: &Self, pbuf: &mut [u8], sbuf: &mut [u8]) -> (u8, u8) {
+  pub(crate) fn fill_call_maps(&self, comp: &ComponentExec, callee: &Self, pbuf: &mut [u8], sbuf: &mut [u8]) -> (u8, u8) {
     fn fill_map<'a, S, T>(src: &'a [S], dst: &'a [T], out: &mut [u8], src_key: impl Fn(&'a S) -> &'a str, dst_key: impl Fn(&'a T) -> &'a str) -> u8 {
       if src.len() > 8 {
         let map: HashMap<&str, u8> = src.iter().enumerate().map(|(i, s)| (src_key(s), i as u8)).collect();
@@ -1084,10 +1084,10 @@ mod arc_exec_serde {
   use super::ExecProgram;
   use serde::{Deserialize, Deserializer, Serialize, Serializer};
   use std::sync::Arc;
-  pub fn serialize<S: Serializer>(val: &Arc<ExecProgram>, s: S) -> Result<S::Ok, S::Error> {
+  pub(super) fn serialize<S: Serializer>(val: &Arc<ExecProgram>, s: S) -> Result<S::Ok, S::Error> {
     val.as_ref().serialize(s)
   }
-  pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<ExecProgram>, D::Error> {
+  pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<ExecProgram>, D::Error> {
     ExecProgram::deserialize(d).map(Arc::new)
   }
 }

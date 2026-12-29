@@ -201,7 +201,7 @@ fn parse_ascii_prefix(s: &str, max: u8) -> Option<u8> {
   s.parse::<u8>().ok().filter(|&p| p <= max)
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum IpNet {
+enum IpNet {
   V4 { network: u32, prefix: u8 },
   V6 { network: u128, prefix: u8 },
 }
@@ -216,7 +216,7 @@ impl IpNet {
   }
   #[cfg(not(target_arch = "wasm32"))]
   #[inline]
-  pub(crate) fn exact_ip(&self) -> Option<IpAddr> {
+  fn exact_ip(&self) -> Option<IpAddr> {
     match *self {
       Self::V4 { network, prefix: 32 } => Some(IpAddr::V4(Ipv4Addr::from(network))),
       Self::V6 { network, prefix: 128 } => Some(IpAddr::V6(Ipv6Addr::from(network))),
@@ -247,7 +247,7 @@ impl IpNet {
   }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct PortRange {
+struct PortRange {
   pub(crate) start: u16,
   pub(crate) end: u16,
 }
@@ -265,7 +265,7 @@ impl PortRange {
   }
   #[cfg(not(target_arch = "wasm32"))]
   #[inline]
-  pub(crate) fn exact_port(&self) -> Option<u16> {
+  fn exact_port(&self) -> Option<u16> {
     (self.start == self.end).then_some(self.start)
   }
   #[cfg(not(target_arch = "wasm32"))]
@@ -280,8 +280,8 @@ impl PortRange {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct SocketAddrRule {
-  pub(crate) net: IpNet,
-  pub(crate) ports: PortRange,
+  net: IpNet,
+  ports: PortRange,
 }
 impl SocketAddrRule {
   pub(crate) fn parse(s: &str) -> Option<Self> {
@@ -874,7 +874,7 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
   &SCHEMA
 }
 #[cfg(not(target_arch = "wasm32"))]
-mod sidecar_io;
+pub mod sidecar_io;
 #[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
 pub use sidecar_io::{ConfinedWasmBundle, ConfinedWasmSidecars, read_confined_wasm_bundle, read_confined_wasm_bundle_if_signed, read_confined_wasm_sidecars};
 #[cfg(not(target_arch = "wasm32"))]

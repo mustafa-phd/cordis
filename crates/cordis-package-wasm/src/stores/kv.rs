@@ -15,12 +15,17 @@ use std::{
 const EXPIRY_HEAP_COMPACT_MIN: usize = 64;
 const KV_SNAPSHOT_VERSION: u8 = 1;
 pub(crate) const MAX_DURATION_MS: u64 = 100 * 365 * 24 * 60 * 60 * 1_000;
+#[cfg_attr(not(feature = "bridges"), allow(unreachable_pub))]
 pub const DEFAULT_MAX_KEYS_PER_STORE: usize = 10_000;
+#[cfg_attr(not(feature = "bridges"), allow(unreachable_pub))]
 pub const DEFAULT_MAX_TOTAL_KEYS: usize = 100_000;
+#[cfg_attr(not(feature = "bridges"), allow(unreachable_pub))]
 pub const DEFAULT_MAX_BYTES_PER_STORE: usize = 16 * 1024 * 1024;
+#[cfg_attr(not(feature = "bridges"), allow(unreachable_pub))]
 pub const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+#[cfg_attr(not(feature = "bridges"), allow(unreachable_pub))]
 pub const DEFAULT_MAX_BATCH_ITEMS: usize = 1_024;
-pub const DEFAULT_MAX_CONCURRENT_BLOCKING_WRITES: usize = 32;
+pub(crate) const DEFAULT_MAX_CONCURRENT_BLOCKING_WRITES: usize = 32;
 fn check_kv_val_len(len: usize, max: usize) -> Result<(), String> {
   if len > max { Err(format!("kv value ({len} bytes) exceeds maximum allowed ({max} bytes)")) } else { Ok(()) }
 }

@@ -48,7 +48,7 @@ static NEXT_JOB_SEQ: AlignedSeq = AlignedSeq(AtomicU64::new(1));
 static SCHEDULERS: LazyLock<Mutex<FastMap<RuntimeId, Arc<Scheduler>>>> = LazyLock::new(|| Mutex::new(FastMap::default()));
 thread_local! {
   static THREAD_SHARD_IDX: Cell<usize> = Cell::new(NEXT_SHARD_IDX.fetch_add(1, Ordering::Relaxed) & 31);
-  pub(super) static CACHED_SCHED: RefCell<Option<(RuntimeId, Weak<Scheduler>)>> = const { RefCell::new(None) };
+  static CACHED_SCHED: RefCell<Option<(RuntimeId, Weak<Scheduler>)>> = const { RefCell::new(None) };
 }
 pub(super) fn fiber_key_of(fiber: &cordis_core::Fiber, ctx: &Context) -> FiberKey {
   (fiber.id(), if fiber.is_root() { 0 } else { ctx.generation() })
@@ -365,7 +365,7 @@ impl Scheduler {
       f(idx, &self.5[idx]);
     }
   }
-  pub(super) fn for_each_group_shard(&self, mut f: impl FnMut(usize, &Arc<Shard>)) {
+  fn for_each_group_shard(&self, mut f: impl FnMut(usize, &Arc<Shard>)) {
     self.for_each_shard_in_mask(self.3.load(Ordering::Acquire), |idx, shard| {
       if shard.4.2[2].load(Ordering::Acquire) != 0 {
         f(idx, shard)

@@ -54,10 +54,10 @@ impl WasmPluginConfig {
 mod arc_bytes_serde {
   use alloc::sync::Arc;
   use serde::{Deserialize, Deserializer, Serialize, Serializer};
-  pub fn serialize<S: Serializer>(bytes: &Arc<[u8]>, serializer: S) -> Result<S::Ok, S::Error> {
+  pub(super) fn serialize<S: Serializer>(bytes: &Arc<[u8]>, serializer: S) -> Result<S::Ok, S::Error> {
     bytes.as_ref().serialize(serializer)
   }
-  pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<[u8]>, D::Error> {
+  pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<[u8]>, D::Error> {
     Vec::<u8>::deserialize(deserializer).map(Arc::from)
   }
 }

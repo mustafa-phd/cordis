@@ -1104,28 +1104,24 @@ fn wal_auto_compaction_single_flight_delta_cap_and_failure_backoff() {
   assert!(reopened.entries.iter().any(|e| e.key == "overflow"));
 
   // Part 3: Compaction failure triggers exponential backoff cooldown while explicit KvStore::compact() runs immediately.
-  // Make the WAL path's parent directory read-only or place a colliding directory at `.wal.tmp`?
-  // Placing a non-empty directory at `<wal>.compact.tmp` causes atomic temp creation/rename to fail reliably!
+  // Placing a colliding directory at the deterministic temp path `.{file_name}.tmp.{pid}.{seq}` causes
+  // create_new(true) temp-file creation to fail reliably under both root and non-root UIDs.
   let tmp3 = TempDir::new("kv-wal-backoff");
   let wal3_path = tmp3.path().join("kv.wal");
   let wal3 = Arc::new(PostcardWalBackend::open(&wal3_path).unwrap().with_compact_threshold_ops(1).with_compact_threshold_bytes(1));
   let kv3 = KvStore::new().with_backend(wal3.clone()).unwrap();
-  // Create a directory at the exact temp path used by compact_live (`.wal.tmp`)? No, temp path is `<stem>.compact.<pid>.<seq>.tmp`
-  // Instead, make `wal3_path` parent dir non-writable? On Linux root/uid 1001, chmod 0555 blocks creating temp files in tmp3!
-  #[cfg(unix)]
   {
-    use std::os::unix::fs::PermissionsExt;
-    // Trigger needs_compaction first, then make directory read-only so compaction fails.
     let wal3_fail = Arc::new(PostcardWalBackend::open(&wal3_path).unwrap().with_compact_threshold_ops(1).with_compact_threshold_bytes(1));
     wal3_fail.apply(&KvMutation::Put { store: "app".into(), key: "k1".into(), value: b"v1".to_vec(), expires_at_unix_ms: None, version: 1 }).unwrap();
     assert!(wal3_fail.needs_compaction());
-    std::fs::set_permissions(tmp3.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
-    let fail_res = wal3_fail.compact_live(&mut || KvLoadedState::default());
-    std::fs::set_permissions(tmp3.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(fail_res.is_err(), "compaction in read-only directory must fail");
+    let collide_path = tmp3.path().join(format!(".kv.wal.tmp.{}.1", std::process::id()));
+    std::fs::create_dir(&collide_path).unwrap();
+    let fail_err = wal3_fail.compact_live(&mut || KvLoadedState::default()).expect_err("compaction with colliding temp path must fail");
+    let _ = std::fs::remove_dir(&collide_path);
+    assert!(fail_err.contains("failed to create KV WAL temp file"), "unexpected compaction error: {fail_err}");
     // Immediately after failure, needs_compaction() must return false due to exponential backoff cooldown.
     assert!(!wal3_fail.needs_compaction(), "needs_compaction must be suppressed during exponential backoff cooldown");
-    // Explicit KvStore::compact() must still run immediately and succeed once permissions are restored.
+    // Explicit KvStore::compact() must still run immediately and succeed on the next sequence number.
     let kv_explicit = KvStore::new().with_backend(wal3_fail.clone()).unwrap();
     kv_explicit.compact().expect("explicit KvStore::compact() must bypass auto-compaction backoff");
   }
@@ -1211,14 +1207,14 @@ fn wal_compaction_handle_swap_persists_post_compact_writes_and_preserves_handle_
   kv.set("app".to_owned(), "trigger_auto".to_owned(), b"v3".to_vec(), None).unwrap();
   kv.set("app".to_owned(), "after_auto".to_owned(), b"v4".to_vec(), None).unwrap();
 
-  // Pre-rename compaction failure (read-only parent dir on Unix) must leave original WAL handle intact.
-  #[cfg(unix)]
+  // Pre-rename compaction failure via deterministic temp-path collision (seq=3 after 1 manual + 1 auto)
+  // must leave original WAL handle intact under both root and non-root UIDs.
   {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
-    let compact_err = kv.compact();
-    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(compact_err.is_err(), "pre-rename compaction in read-only dir must fail");
+    let collide_path = tmp.path().join(format!(".swap.wal.tmp.{}.3", std::process::id()));
+    std::fs::create_dir(&collide_path).unwrap();
+    let compact_err = kv.compact().expect_err("pre-rename compaction with colliding temp path must fail");
+    let _ = std::fs::remove_dir(&collide_path);
+    assert!(compact_err.contains("failed to create KV WAL temp file"), "unexpected compaction error: {compact_err}");
   }
   kv.set("app".to_owned(), "after_failed_compact".to_owned(), b"v5".to_vec(), None).unwrap();
   drop(kv);

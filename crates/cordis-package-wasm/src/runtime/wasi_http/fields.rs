@@ -133,7 +133,7 @@ impl FieldsInner {
     inner.push_lower_entries(entries, false);
     inner
   }
-  pub(super) fn append_validated_lower(&mut self, lower: String, value: &[u8]) -> wasmtime::Result<Result<(), HeaderError>> {
+  fn append_validated_lower(&mut self, lower: String, value: &[u8]) -> wasmtime::Result<Result<(), HeaderError>> {
     let add = lower.len().saturating_add(value.len());
     let next = self.total_bytes.checked_add(add).ok_or_else(|| wasmtime::Error::msg("header section size overflow"))?;
     Self::check_header_limits(self.entry_count + 1, next)?;
@@ -266,6 +266,8 @@ impl FieldsStorage {
   }
 }
 
+// Required to be `pub` by `wasmtime::component::bindgen!` `with:` re-exports.
+#[allow(unreachable_pub)]
 pub struct WasiHttpFields {
   pub(super) storage: FieldsStorage,
   pub(super) mutable: bool,

@@ -1,5 +1,7 @@
 //! Zero-allocation `#![no_std]` integer-to-ASCII formatting, parsing, and SWAR byte-scan helpers.
 
+use alloc::{string::String, vec::Vec};
+
 const SWAR_LO: u64 = 0x0101_0101_0101_0101;
 const SWAR_7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
 #[inline(always)]
@@ -57,14 +59,14 @@ pub fn fmt_u64(v: u64, buf: &mut [u8; 20]) -> &[u8] {
   &buf[i..]
 }
 #[inline]
-pub fn push_u64(out: &mut alloc::string::String, v: u64) {
+pub fn push_u64(out: &mut String, v: u64) {
   let mut buf = [0u8; 20];
   if let Ok(s) = core::str::from_utf8(fmt_u64(v, &mut buf)) {
     out.push_str(s);
   }
 }
 #[inline]
-pub fn push_u64_bytes(out: &mut alloc::vec::Vec<u8>, v: u64) {
+pub fn push_u64_bytes(out: &mut Vec<u8>, v: u64) {
   let mut buf = [0u8; 20];
   out.extend_from_slice(fmt_u64(v, &mut buf));
 }

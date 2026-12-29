@@ -286,7 +286,7 @@ fn next_jitter_u64() -> u64 {
       let mut h = cordis_integrity::Blake3Hasher::new();
       h.update(b"cordis-http:entropy:v1").update(&SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
       #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-      if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH) {
+      if let Ok(d) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
         h.update(&d.as_nanos().to_le_bytes());
       }
       #[cfg(not(target_arch = "wasm32"))]

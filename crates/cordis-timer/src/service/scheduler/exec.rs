@@ -91,7 +91,7 @@ fn splitmix64(mut x: u64) -> u64 {
   x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
   x ^ (x >> 31)
 }
-pub(super) type StartInvoke<T> = Option<Result<T, Box<dyn std::any::Any + Send>>>;
+type StartInvoke<T> = Option<Result<T, Box<dyn std::any::Any + Send>>>;
 pub(super) fn start_and_invoke<T>(ctx: &Context, state: &JobState, run_number: u64, fire_time_ms: i64, is_manual_trigger: bool, invoke: impl FnOnce() -> T) -> StartInvoke<T> {
   ret_if!(check_cancelled_or_disposed(state, ctx), None);
   let _ = ctx.emit_with::<TimerStartedEvent>(|| TimerStartedPayload::new(state, fire_time_ms, run_number, is_manual_trigger));
@@ -127,7 +127,7 @@ pub(super) fn compute_bounded_jitter(state: &JobState, clock_ms: i64, target_ms:
   };
   Duration::new((offset_ns / 1_000_000_000) as u64, (offset_ns % 1_000_000_000) as u32)
 }
-pub(super) type OneshotDispatch = (Arc<JobState>, Context, u64, i64, bool, AfterTask, Option<JobContext>);
+type OneshotDispatch = (Arc<JobState>, Context, u64, i64, bool, AfterTask, Option<JobContext>);
 struct CallbackExitGuard(Arc<Scheduler>, Arc<JobState>, Context, bool);
 impl Drop for CallbackExitGuard {
   fn drop(&mut self) {
@@ -368,7 +368,7 @@ pub(super) fn prepare_after_dispatch_slot(
     .then(|| JobContext::new(&state, run_number, scheduled_ms, now_ms, is_manual_trigger, state.opts().and_then(|o| o.run_timeout).and_then(|d| now.checked_add(d))));
   (Some((state, ctx, run_number, now_ms, is_manual_trigger, task, job_ctx)), newly_running, None)
 }
-pub(super) type RepeatDisposition = Option<Option<(Duration, u64)>>;
+type RepeatDisposition = Option<Option<(Duration, u64)>>;
 pub(super) fn poll_once_caught(cx: &mut std::task::Context<'_>, poll_once: &mut impl FnMut(&mut std::task::Context<'_>) -> Poll<RunOutcome>) -> Poll<RunOutcome> {
   std::panic::catch_unwind(AssertUnwindSafe(|| poll_once(cx))).unwrap_or_else(|p| Poll::Ready(RunOutcome::Panicked(p)))
 }
@@ -505,7 +505,7 @@ pub(super) enum DispatchItem {
   After(OneshotDispatch),
   Repeat(Box<RepeatDispatch>),
 }
-pub(super) type RepeatDispatch = (Arc<JobState>, Context, &'static str, u64, i64, i64, bool, RepeatDispatchMode);
+type RepeatDispatch = (Arc<JobState>, Context, &'static str, u64, i64, i64, bool, RepeatDispatchMode);
 pub(super) fn return_repeat_task_locked(inner: &mut ShardInner, job_id: u64, task_fn: RepeatTaskFn) -> Option<RepeatTaskFn> {
   match inner.get_mut_by_id(job_id).map(|(_, j)| &mut j.2) {
     Some(JobBody::Repeat(rb)) if rb.1.is_none() => (rb.1 = Some(task_fn), None).1,
@@ -632,7 +632,7 @@ pub(super) fn prepare_repeat_dispatch_slot(
   };
   (Some((state, ctx, label, run_number, scheduled_ms, now_ms, is_manual_trigger, mode)), newly_running, None)
 }
-pub(super) type FinishRepeatMode = Result<(Option<Instant>, Option<i64>), u64>;
+type FinishRepeatMode = Result<(Option<Instant>, Option<i64>), u64>;
 pub(super) struct FinishRepeatCtx {
   pub(super) now: Instant,
   pub(super) now_ms: i64,
@@ -754,7 +754,7 @@ fn spawn_repeat_bg(sched: &Arc<Scheduler>, ctx: &Context, fut: impl Future<Outpu
   sched.4.2[1].fetch_add(1, Ordering::AcqRel);
   ctx.fiber().task(fut).ok().map(|tracked| sched.0.spawn(tracked));
 }
-pub(super) type PendingRepeatKind = Option<(Option<Instant>, Option<i64>, u64)>;
+type PendingRepeatKind = Option<(Option<Instant>, Option<i64>, u64)>;
 pub(super) struct PendingRepeatRun {
   pub(super) state: Arc<JobState>,
   pub(super) ctx: Context,
@@ -788,7 +788,7 @@ pub(super) fn spawn_pending_repeat(sched: &Arc<Scheduler>, run: PendingRepeatRun
     drop(guard);
   });
 }
-pub(super) type RepeatInvokeRes = (Option<(Duration, Instant)>, Option<JobContext>, Result<RunOutcome, BoxFuture<'static, RunOutcome>>);
+type RepeatInvokeRes = (Option<(Duration, Instant)>, Option<JobContext>, Result<RunOutcome, BoxFuture<'static, RunOutcome>>);
 pub(super) fn invoke_repeat_fn(
   sched: &Scheduler, ctx: &Context, state: &JobState, task_fn: &mut RepeatTaskFn, (run_number, is_manual_trigger): (u64, bool), (scheduled_ms, fire_time_ms): (i64, i64), start: Instant,
 ) -> RepeatInvokeRes {
@@ -802,7 +802,7 @@ pub(super) fn invoke_repeat_fn(
   };
   (timeout_at, job_ctx, res)
 }
-pub(super) type CancelOtherInit = Result<(Instant, Option<(Duration, Instant)>, Option<JobContext>, BoxFuture<'static, RunOutcome>), (i64, ActiveCancelHandle)>;
+type CancelOtherInit = Result<(Instant, Option<(Duration, Instant)>, Option<JobContext>, BoxFuture<'static, RunOutcome>), (i64, ActiveCancelHandle)>;
 pub(super) struct CancelOtherRun {
   pub(super) state: Arc<JobState>,
   pub(super) ctx: Context,

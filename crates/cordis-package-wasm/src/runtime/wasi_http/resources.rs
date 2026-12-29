@@ -30,7 +30,7 @@ pub(super) enum OneShotFuture<T> {
   Taken,
 }
 impl<T> OneShotFuture<T> {
-  pub(super) async fn poll_ready(&mut self, on_closed: impl FnOnce() -> T) {
+  async fn poll_ready(&mut self, on_closed: impl FnOnce() -> T) {
     // Cancel-safe: borrow `rx` in place so dropping during `wasi:io/poll` never loses the result.
     if let Self::Pending(rx) = self {
       *self = Self::Ready(rx.await.unwrap_or_else(|_| on_closed()));
@@ -61,19 +61,24 @@ impl<T> OneShotFuture<T> {
   }
 }
 pub(super) type TrailersOutcome = Result<Option<Vec<(String, Vec<u8>)>>, ErrorCode>;
+// Required to be `pub` by `wasmtime::component::bindgen!` `with:` re-exports.
+#[allow(unreachable_pub)]
 pub struct WasiHttpIncomingBody {
   pub(super) source: Option<IncomingBodySource>,
   pub(super) trailers: Option<WasiHttpTrailersReceiver>,
 }
+#[allow(unreachable_pub)]
 pub struct WasiHttpFutureTrailers {
   pub(super) state: OneShotFuture<TrailersOutcome>,
   pub(super) budget: HostHeapBudget,
 }
+#[allow(unreachable_pub)]
 pub struct WasiHttpOutgoingBody {
   pub(super) channel: Arc<Mutex<BodyChannel>>,
   pub(super) stream_taken: bool,
   pub(super) finished: bool,
 }
+#[allow(unreachable_pub)]
 pub struct WasiHttpIncomingRequest {
   pub(super) method: Method,
   pub(super) path_with_query: Option<String>,
@@ -82,6 +87,7 @@ pub struct WasiHttpIncomingRequest {
   pub(super) headers: WasiHttpFields,
   pub(super) body: Option<WasiHttpIncomingBody>,
 }
+#[allow(unreachable_pub)]
 pub struct WasiHttpOutgoingRequest {
   pub(super) method: Method,
   pub(super) path_with_query: Option<String>,
@@ -93,6 +99,7 @@ pub struct WasiHttpOutgoingRequest {
   pub(super) body_taken: bool,
 }
 #[derive(Default)]
+#[allow(unreachable_pub)]
 pub struct WasiHttpRequestOptions {
   pub(super) connect_timeout: Option<u64>,
   pub(super) first_byte_timeout: Option<u64>,
@@ -114,12 +121,14 @@ pub(in super::super) struct CapturedResponseError {
 pub(in super::super) struct StreamingOutparamSlot {
   slot: Arc<Mutex<Option<Result<CapturedOutgoingResponse, CapturedResponseError>>>>,
 }
+#[allow(unreachable_pub)]
 pub struct WasiHttpOutgoingResponse {
   pub(super) status_code: u16,
   pub(super) headers: WasiHttpFields,
   pub(super) channel: Arc<Mutex<BodyChannel>>,
   pub(super) body_taken: bool,
 }
+#[allow(unreachable_pub)]
 pub struct WasiHttpResponseOutparam {
   pub(super) target: Option<ResponseOutparamTarget>,
 }
@@ -130,11 +139,13 @@ pub(super) struct IncomingResponseData {
   pub(super) body: StreamingBodyInner,
   pub(super) trailers: Option<WasiHttpTrailersReceiver>,
 }
+#[allow(unreachable_pub)]
 pub struct WasiHttpIncomingResponse {
   pub(super) status: u16,
   pub(super) headers: WasiHttpFields,
   pub(super) body: Option<WasiHttpIncomingBody>,
 }
+#[allow(unreachable_pub)]
 pub struct WasiHttpFutureIncomingResponse {
   pub(super) state: OneShotFuture<Result<IncomingResponseData, ErrorCode>>,
   pub(super) abort_handle: Option<tokio::task::AbortHandle>,

@@ -121,7 +121,7 @@ pub(super) fn record_wasm_ledger_event(ledger: &Mutex<IntegrityLedger>, kind: &s
   }
   let _ = lock(ledger).append(kind, h.finalize());
 }
-pub(super) fn report_delivery_error(ctx: &Context, err: &WasmHostError) {
+fn report_delivery_error(ctx: &Context, err: &WasmHostError) {
   let report = FiberErrorReport::new(ctx, CoreError::custom(err.to_string()));
   if !ctx.has_hooks(ErrorEvent::NAME) {
     eprintln!("[cordis-package-wasm] unhandled event delivery error on fiber #{}: {err}", ctx.fiber().id());
@@ -129,7 +129,7 @@ pub(super) fn report_delivery_error(ctx: &Context, err: &WasmHostError) {
     eprintln!("[cordis-package-wasm] error listener failed while reporting fiber #{} error ({err}): {le}", ctx.fiber().id());
   }
 }
-pub(super) fn call_timeout_err(plugin: &str, stage: WasmLifecycleStage, timeout: Duration) -> WasmHostError {
+fn call_timeout_err(plugin: &str, stage: WasmLifecycleStage, timeout: Duration) -> WasmHostError {
   WasmHostError::CallTimedOut { timeout }.with_context(WasmErrorContext::new(plugin, stage).with_trap(WasmTrapKind::CallTimedOut { timeout }))
 }
 pub(super) fn contextualize_wasmtime_error(plugin: &str, stage: WasmLifecycleStage, event: Option<&str>, limits: &WasmResourceLimits, err: wasmtime::Error, stderr: Option<String>) -> WasmHostError {
@@ -169,7 +169,7 @@ pub(super) fn validate_manifest_config_bytes(schema: &WasmConfigSchema, plugin_n
     )
   }
 }
-pub(super) fn handle_delivery_err(alive: bool, obs: &Option<WasmPluginObserver>, ctx: &Context, err: &WasmHostError) -> bool {
+fn handle_delivery_err(alive: bool, obs: &Option<WasmPluginObserver>, ctx: &Context, err: &WasmHostError) -> bool {
   if !alive {
     return false;
   }
@@ -179,7 +179,7 @@ pub(super) fn handle_delivery_err(alive: bool, obs: &Option<WasmPluginObserver>,
   report_delivery_error(ctx, err);
   true
 }
-pub(super) fn classify_wasmtime_error(err: &wasmtime::Error, limits: &WasmResourceLimits, stage: WasmLifecycleStage) -> WasmTrapKind {
+fn classify_wasmtime_error(err: &wasmtime::Error, limits: &WasmResourceLimits, stage: WasmLifecycleStage) -> WasmTrapKind {
   if let Some(trap) = err.downcast_ref::<Trap>().copied().or_else(|| err.chain().find_map(|c| c.downcast_ref::<Trap>().copied())) {
     return match trap {
       Trap::OutOfFuel => WasmTrapKind::OutOfFuel {
@@ -202,18 +202,18 @@ pub(super) fn classify_wasmtime_error(err: &wasmtime::Error, limits: &WasmResour
   }
   WasmTrapKind::Other { detail: err.root_cause().to_string() }
 }
-pub(super) struct EpochTickerEntry {
+struct EpochTickerEntry {
   pub(super) engine: EngineWeak,
   pub(super) tick_epoch: Arc<AtomicU64>,
   pub(super) interval: Duration,
 }
-pub(super) struct EpochTickerRegistry {
+struct EpochTickerRegistry {
   pub(super) entries: HashMap<u64, EpochTickerEntry>,
   pub(super) heap: BinaryHeap<Reverse<(Instant, u64)>>,
   pub(super) next_id: u64,
   pub(super) generation: u64,
 }
-pub(super) struct SharedEpochTicker {
+struct SharedEpochTicker {
   pub(super) registry: Mutex<EpochTickerRegistry>,
   pub(super) notify: Condvar,
 }
@@ -233,7 +233,7 @@ pub(super) struct LivePluginInstance {
   pub(super) disposed: bool,
   pub(super) ephemeral: bool,
 }
-pub(super) static SHARED_EPOCH_TICKER: LazyLock<Arc<SharedEpochTicker>> = LazyLock::new(|| {
+static SHARED_EPOCH_TICKER: LazyLock<Arc<SharedEpochTicker>> = LazyLock::new(|| {
   let state = Arc::new(SharedEpochTicker { registry: Mutex::new(EpochTickerRegistry { entries: HashMap::new(), heap: BinaryHeap::new(), next_id: 0, generation: 0 }), notify: Condvar::new() });
   let worker_state = Arc::clone(&state);
   let _ = std::thread::Builder::new().name("cordis-wasm-epoch-ticker".to_owned()).spawn(move || {
@@ -280,7 +280,7 @@ pub(super) static SHARED_EPOCH_TICKER: LazyLock<Arc<SharedEpochTicker>> = LazyLo
   });
   state
 });
-pub(super) fn register_epoch_ticker(engine: &Engine, tick_epoch: Arc<AtomicU64>, interval: Duration) -> Duration {
+fn register_epoch_ticker(engine: &Engine, tick_epoch: Arc<AtomicU64>, interval: Duration) -> Duration {
   let (interval, ticker) = (interval.max(Duration::from_millis(1)), &*SHARED_EPOCH_TICKER);
   let mut guard = lock(&ticker.registry);
   let id = guard.next_id;
@@ -292,7 +292,7 @@ pub(super) fn register_epoch_ticker(engine: &Engine, tick_epoch: Arc<AtomicU64>,
   ticker.notify.notify_one();
   interval
 }
-pub(super) fn add_selective_wasi_to_linker_async(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<()> {
+fn add_selective_wasi_to_linker_async(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<()> {
   super::wasi_meter::add_metered_wasi_p2_to_linker_async(linker)?;
   #[cfg(feature = "wasi-http")]
   wasi_http::add_to_linker(linker)?;
@@ -452,7 +452,7 @@ impl LivePluginInstance {
     }
   }
 }
-pub(super) fn configure_store(engine: &Engine, state: WasmStoreState, plugin: &str, limits: &WasmResourceLimits) -> Result<Store<WasmStoreState>, WasmHostError> {
+fn configure_store(engine: &Engine, state: WasmStoreState, plugin: &str, limits: &WasmResourceLimits) -> Result<Store<WasmStoreState>, WasmHostError> {
   let mut store = Store::new(engine, state);
   store.limiter(|s| &mut s.limits);
   #[inline]
@@ -461,7 +461,7 @@ pub(super) fn configure_store(engine: &Engine, state: WasmStoreState, plugin: &s
     let data = store.data();
     let pending = data.pending_wasi_fuel.load(Ordering::Relaxed);
     if pending > 0 && data.invocation_fuel_budget.is_some() && store.as_context().get_fuel().is_ok_and(|rem| rem < pending) {
-      return Err(wasmtime::Error::from(wasmtime::Trap::OutOfFuel));
+      return Err(wasmtime::Error::from(Trap::OutOfFuel));
     }
     Ok(())
   }

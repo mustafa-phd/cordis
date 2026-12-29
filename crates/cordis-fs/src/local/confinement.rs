@@ -15,12 +15,12 @@ use cordis_core::{
   lock::{read, write},
 };
 #[cfg(unix)]
-pub use cordis_integrity::fs_confinement::CapMetadataExt;
+pub(crate) use cordis_integrity::fs_confinement::CapMetadataExt;
 use cordis_integrity::fs_confinement::{
   BoundedReadError, is_eloop, open_ambient_dir, open_ambient_nofollow, open_dir_step, open_leaf_nofollow_in_dir, read_bounded_file_into, split_anchor_comps, sync_dir, walk_dirs_nofollow,
   walk_dirs_nofollow_ref,
 };
-pub use cordis_integrity::fs_confinement::{CapDir, SafeOpenOptions};
+pub(crate) use cordis_integrity::fs_confinement::{CapDir, SafeOpenOptions};
 const MAX_LINKS: usize = 40;
 #[cfg(target_os = "linux")]
 use std::ffi::CStr;

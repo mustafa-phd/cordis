@@ -23,7 +23,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::{io::AsyncReadExt, sync::Semaphore};
-pub(crate) type BuildResult<T> = std::result::Result<T, BuildError>;
+pub(crate) type BuildResult<T> = Result<T, BuildError>;
 pub const DEFAULT_BUILD_CMD_TIMEOUT: Duration = Duration::from_secs(600);
 fn read_stream_bounded_sync<R: Read>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
   let mut out = Vec::new();
@@ -124,14 +124,14 @@ pub struct CargoMetadataDep {
   pub path: Option<String>,
 }
 #[doc(hidden)]
-pub fn parse_cargo_metadata_json(bytes: &[u8]) -> std::result::Result<CargoMetadata, String> {
+pub fn parse_cargo_metadata_json(bytes: &[u8]) -> Result<CargoMetadata, String> {
   ensure(bytes.len() <= MAX_CARGO_METADATA_BYTES, || format!("cargo metadata output exceeds maximum allowed size of {MAX_CARGO_METADATA_BYTES} bytes"))?;
   std::str::from_utf8(bytes).map_err(|e| format!("parse cargo metadata JSON: {e}"))?;
   let meta: CargoMetadata = serde_json::from_slice(bytes).map_err(|e| format!("parse cargo metadata JSON: {e}"))?;
   ensure(!meta.workspace_root.is_empty(), || "cargo metadata missing workspace_root".to_owned())?;
   Ok(meta)
 }
-fn run_cargo_metadata(manifest_path: &Path) -> std::result::Result<CargoMetadata, String> {
+fn run_cargo_metadata(manifest_path: &Path) -> Result<CargoMetadata, String> {
   let cargo = std::env::var_os("CARGO").filter(|v| !v.is_empty()).unwrap_or_else(|| "cargo".into());
   let mut cmd = std::process::Command::new(cargo);
   cmd.env_clear().envs(preset_build_host_env()).args(["metadata", "--frozen", "--offline", "--format-version", "1", "--manifest-path"]).arg(manifest_path);
@@ -217,8 +217,8 @@ pub enum PluginBuildOutcome {
   Success(PluginBuildSuccess),
   Failed { id: String, error: BuildError },
 }
-impl std::fmt::Display for BuildError {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for BuildError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::Policy(e) => write!(f, "{e}"),
       Self::Message(m) => f.write_str(m),
@@ -496,7 +496,7 @@ pub fn format_build_summary_lines(sum: &BuildSummary, quiet: bool, color_stdout:
   });
   (stdout_lines, stderr_lines)
 }
-pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl std::future::Future<Output = ()>) -> BuildResult<i32> {
+pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl Future<Output = ()>) -> BuildResult<i32> {
   #[cfg(not(feature = "json"))]
   let false = opts.json else { return Err(bmsg("`cordis build --json` requires the `json` feature")) };
   let base_process_env = resolve_base_process_env(exec.process_env, exec.cli_env);
@@ -997,7 +997,7 @@ pub(crate) fn check_unselected_signed(specs: &[ResolvedPluginBuild], selected: &
     .iter()
     .filter(|u| {
       !store.as_ref().is_some_and(|st| {
-        let (base, target) = crate::wasm_host::confine_sidecar_target(&u.output_path, Some(cfg_dir), false).unwrap_or((None, u.output_path.as_path()));
+        let (base, target) = cordis_package_wasm::manifest::sidecar_io::confine_sidecar_target(&u.output_path, Some(cfg_dir), false).unwrap_or((None, u.output_path.as_path()));
         let base_ref = base.as_deref().unwrap_or(cfg_dir);
         let Ok(verified) = cordis_package_wasm::verify_confined_wasm_artifact(target, Some(base_ref), st, None, MAX_WASM_FILE_BYTES, crate::MAX_SIGNATURE_FILE_BYTES, crate::MAX_MANIFEST_FILE_BYTES)
         else {

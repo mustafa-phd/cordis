@@ -1,8 +1,8 @@
 #[cfg(target_arch = "wasm32")]
 mod imp {
-  pub use crate::wit::cordis::plugin::host::{call, emit, provide, subscribe};
+  pub(crate) use crate::wit::cordis::plugin::host::{call, emit, provide, subscribe};
   use crate::{HostLogLevel as H, wit::cordis::plugin::host as wit_host};
-  pub fn log(level: H, message: &str) {
+  pub(crate) fn log(level: H, message: &str) {
     use wit_host::Level as W;
     let l = match level {
       H::Trace => W::Trace,
@@ -20,17 +20,17 @@ mod imp {
   fn unsupported<T>() -> Result<T, String> {
     Err(String::from("cordis:plugin/host@1.0.0 is only available on wasm32 targets"))
   }
-  pub fn log(_level: HostLogLevel, _message: &str) {}
-  pub fn subscribe(_topic: &str) -> Result<(), String> {
+  pub(crate) fn log(_level: HostLogLevel, _message: &str) {}
+  pub(crate) fn subscribe(_topic: &str) -> Result<(), String> {
     unsupported()
   }
-  pub fn emit(_topic: &str, _payload: &[u8]) -> Result<u32, String> {
+  pub(crate) fn emit(_topic: &str, _payload: &[u8]) -> Result<u32, String> {
     unsupported()
   }
-  pub fn provide(_service: &str) -> Result<(), String> {
+  pub(crate) fn provide(_service: &str) -> Result<(), String> {
     unsupported()
   }
-  pub fn call(_service: &str, _method: &str, _payload: &[u8]) -> Result<Vec<u8>, String> {
+  pub(crate) fn call(_service: &str, _method: &str, _payload: &[u8]) -> Result<Vec<u8>, String> {
     unsupported()
   }
 }

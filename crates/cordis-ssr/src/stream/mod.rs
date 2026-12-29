@@ -33,9 +33,9 @@ pub(super) const REC_WALK_DEPTH: usize = 64;
 pub(super) const MAX_BLOCKING_DEPTH: usize = 128;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) type Deadline = Option<tokio::time::Instant>;
+type Deadline = Option<tokio::time::Instant>;
 #[cfg(target_arch = "wasm32")]
-pub(super) type Deadline = ();
+type Deadline = ();
 pub(super) type To = (Option<Duration>, Deadline, bool);
 pub(super) type SuspFut = BoxFuture<'static, Result<Html, SsrError>>;
 pub(super) type DeferFut = BoxFuture<'static, Result<DeferredPayload, SsrError>>;
@@ -93,7 +93,7 @@ pub(super) fn slot_set<T>(v: &mut Vec<Option<T>>, idx: usize, val: T) {
 pub(super) fn slot_take<T>(v: &mut [Option<T>], idx: usize) -> Option<T> {
   v.get_mut(idx).and_then(Option::take)
 }
-pub(super) fn splice_one(src: &str, span: Option<(usize, usize)>, a: &AttrCollector, base: &mut usize, max: Option<usize>) -> Result<Option<(usize, usize, String)>, SsrError> {
+fn splice_one(src: &str, span: Option<(usize, usize)>, a: &AttrCollector, base: &mut usize, max: Option<usize>) -> Result<Option<(usize, usize, String)>, SsrError> {
   let Some((s, e)) = span else { return Ok(None) };
   let rep = render_spliced_root_attrs(&src[s..e], a, base.saturating_sub(e - s), max)?;
   *base = base.saturating_sub(e - s).saturating_add(rep.len());
@@ -182,7 +182,7 @@ pub(super) fn write_swap_rc_call(out: &mut String, id: u64, prefix: &str) {
   out.push_str(")</script>");
 }
 const HEX: &[u8; 16] = b"0123456789abcdef";
-pub(super) fn write_js_escaped_string(s: &str, out: &mut String) {
+fn write_js_escaped_string(s: &str, out: &mut String) {
   out.reserve(s.len().saturating_add(2));
   out.push('"');
   let mut last = 0;
@@ -216,7 +216,7 @@ pub(super) fn write_js_escaped_string(s: &str, out: &mut String) {
   out.push_str(&s[last..]);
   out.push('"');
 }
-pub(super) fn write_js_escaped_json(s: &str, out: &mut String) {
+fn write_js_escaped_json(s: &str, out: &mut String) {
   out.reserve(s.len());
   let mut last = 0;
   for (i, ch) in s.char_indices() {

@@ -59,7 +59,7 @@ pub(super) fn fill_slot_table<'s>(dst: &mut [SlotVal<'s>], src: &'s [Option<Cow<
 pub(super) fn run_frontmatter<'a>(
   prog: &'a ExecProgram, fm_slots: u32, props: Props<'a>, prop_schema: Option<&'a PropSchema>, nonce: Option<&'a str>, hosts: HostLookup<'_>, budget: &mut VmBudget,
 ) -> Result<InlineSlots<Option<Cow<'a, TemplateValue>>, 4>, TemplateError> {
-  let (n, mut slots) = (fm_slots as usize, InlineSlots::new_with(fm_slots as usize, std::mem::size_of::<usize>(), || None, budget, SourceSpan::default())?);
+  let (n, mut slots) = (fm_slots as usize, InlineSlots::new_with(fm_slots as usize, size_of::<usize>(), || None, budget, SourceSpan::default())?);
   for &(slot, prog_idx, sp_idx) in &prog.fm_bindings {
     let (sp, mut vi, mut vh) = (prog.span(sp_idx), [SlotVal::Empty; 16], Vec::new());
     let view = if n <= 16 { &mut vi[..n] } else { (vh.resize(n, SlotVal::Empty), &mut vh).1 };
@@ -690,7 +690,7 @@ pub(super) fn encode_slot_props(env: &EvalEnv<'_, '_>, budget: &mut VmBudget) ->
   use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_BYTES, PostcardDecodeError, with_encoded_postcard_bounded};
   let (sp, mut props, mut err) = (SourceSpan::default(), BTreeMap::new(), None);
   env.props.for_each_merged(env.prop_schema, |k, v| {
-    if let Err(e) = budget.charge_fuel(1, sp).and_then(|()| budget.charge_alloc(std::mem::size_of::<(&str, &TemplateValue)>(), sp)) {
+    if let Err(e) = budget.charge_fuel(1, sp).and_then(|()| budget.charge_alloc(size_of::<(&str, &TemplateValue)>(), sp)) {
       err = Some(e);
       return true;
     }

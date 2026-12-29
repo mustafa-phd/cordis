@@ -16,7 +16,7 @@ use cordis_fs::{
 use cordis_http::{Http, HttpConfig};
 use cordis_integrity::{FxHashSet, IntegrityLedger, MlDsa65PublicKey, TrustStore};
 use cordis_logger::{ConsoleExporter, ExporterConfig, FileExporter, FileExporterConfig, LogValue, Logger, LoggerService, RotationPolicy};
-use cordis_package_wasm::{self as wasm, WasmPluginLoader, WasmResourceLimits, WasmTrustPolicy};
+use cordis_package_wasm::{WasmPluginLoader, WasmResourceLimits, WasmTrustPolicy};
 use cordis_spec::value::ConfigValue;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -87,7 +87,7 @@ pub struct BuiltinComponentDeps {
   pub env_map: Option<Arc<BTreeMap<String, String>>>,
   pub route_registry: wasm_bridges::ServerRouteRegistry,
   pub allow_loopback_http: bool,
-  pub wasm_loader: Option<wasm::WasmPluginLoader>,
+  pub wasm_loader: Option<WasmPluginLoader>,
   pub env_reload: Option<EnvReloadRegistry>,
   #[cfg(feature = "template")]
   pub template_registry: Option<TemplateServiceRegistry>,
@@ -119,7 +119,7 @@ pub fn format_startup_error(prefix: &str, err: &dyn fmt::Display, path: Option<&
 pub(crate) fn is_default_ignored_watch_dir(seg: &str) -> bool {
   crate::signing::DEFAULT_IGNORED_WATCH_DIRS.contains(&seg)
 }
-fn ce(ctx: &str, e: impl std::fmt::Display) -> CoreError {
+fn ce(ctx: &str, e: impl fmt::Display) -> CoreError {
   CoreError::custom(format!("{ctx}: {e}"))
 }
 async fn boot_blocking<T: Send + 'static>(label: &'static str, f: impl FnOnce() -> Result<T, StartupError> + Send + 'static) -> Result<T, StartupError> {
@@ -155,7 +155,7 @@ impl Drop for EnvWatchGuard {
 }
 impl LiveEnvReader {
   pub fn snapshot(&self) -> Arc<BTreeMap<String, String>> {
-    Arc::clone(&cordis_core::lock::read(&self.0))
+    Arc::clone(&read(&self.0))
   }
 }
 impl EnvReloadRegistry {
@@ -551,8 +551,8 @@ pub fn build_logger(config: &WorkerConfig) -> Result<Arc<LoggerService>, Startup
   }
   Ok(Arc::new(svc))
 }
-impl std::fmt::Display for StartupError {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for StartupError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match &self.kind {
       StartupErrorKind::MissingConfig { path } => write!(f, "config file not found: {path}"),
       StartupErrorKind::BootFailed { message } => f.write_str(message),
@@ -669,8 +669,8 @@ impl NativeRuntime {
     };
     let wasm_fs = Fs::with_base_url(base_url.clone()).map_err(StartupError::boot)?;
     let _wasm_fs_mount = wasm_fs.mount("file:", Arc::new(LocalFs::confined(wasm_confined_root))).map_err(StartupError::boot)?;
-    let fs_scope = crate::wasm_bridges::WasmFsScope::new(wasm_fs.with_intercept(intercept).map_err(StartupError::boot)?, base_url).map_err(StartupError::boot)?;
-    ctx.provide_named(cordis_package_wasm::wire::services::SERVICE_FS, Arc::new(crate::wasm_bridges::fs_rpc_service(fs_scope))).map_err(StartupError::boot)?;
+    let fs_scope = wasm_bridges::WasmFsScope::new(wasm_fs.with_intercept(intercept).map_err(StartupError::boot)?, base_url).map_err(StartupError::boot)?;
+    ctx.provide_named(cordis_package_wasm::wire::services::SERVICE_FS, Arc::new(wasm_bridges::fs_rpc_service(fs_scope))).map_err(StartupError::boot)?;
     let (icfg_env, icfg_pfx) =
       (Some(Arc::new(env_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())), config.env.env_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned));
     let (mode, watch, ov, wi) = (config.mode.clone(), config.watch, config.config_overrides.clone(), config.wasm_inject.clone());
@@ -829,9 +829,7 @@ pub(crate) async fn flush_logger_async(svc: Arc<LoggerService>) {
 pub async fn run_in_process_with_env(config: WorkerConfig, base_process_env: Option<&BTreeMap<String, String>>) -> Result<i32, StartupError> {
   run_in_process_with_boot_options(config, base_process_env, &[]).await
 }
-pub async fn run_in_process_with_boot_options(
-  config: WorkerConfig, base_process_env: Option<&BTreeMap<String, String>>, extra_trust_keys: &[cordis_integrity::MlDsa65PublicKey],
-) -> Result<i32, StartupError> {
+pub async fn run_in_process_with_boot_options(config: WorkerConfig, base_process_env: Option<&BTreeMap<String, String>>, extra_trust_keys: &[MlDsa65PublicKey]) -> Result<i32, StartupError> {
   let mut signals = ShutdownSignals::new().map_err(StartupError::boot)?;
   let svc = build_logger_async(&config).await?;
   let rt = match NativeRuntime::boot(&config, &svc.logger("cordis"), BootOptions { base_process_env, extra_trust_keys, ..Default::default() }).await {
@@ -937,7 +935,7 @@ impl<T: Eq + Hash> WatchDebouncer<T> {
     Some(WatchBatch { items: self.pending.drain().collect(), overflowed: std::mem::take(&mut self.overflowed) })
   }
 }
-pub async fn next_debounced_batch<T: Eq + Hash>(rx: &mut tokio::sync::mpsc::Receiver<T>, overflow: &AtomicBool, deb: &mut WatchDebouncer<T>) -> Option<WatchBatch<T>> {
+pub async fn next_debounced_batch<T: Eq + Hash>(rx: &mut mpsc::Receiver<T>, overflow: &AtomicBool, deb: &mut WatchDebouncer<T>) -> Option<WatchBatch<T>> {
   loop {
     overflow.swap(false, Ordering::AcqRel).then(|| deb.mark_overflow(tokio::time::Instant::now().into_std()));
     tokio::select! {
@@ -959,7 +957,7 @@ pub async fn next_debounced_batch<T: Eq + Hash>(rx: &mut tokio::sync::mpsc::Rece
   }
 }
 pub async fn run_debounced_channel_loop<T: Eq + Hash, F: FnMut(WatchBatch<T>) -> Fut, Fut: Future<Output = bool>>(
-  mut rx: tokio::sync::mpsc::Receiver<T>, overflow: Arc<AtomicBool>, mut deb: WatchDebouncer<T>, mut on_batch: F,
+  mut rx: mpsc::Receiver<T>, overflow: Arc<AtomicBool>, mut deb: WatchDebouncer<T>, mut on_batch: F,
 ) {
   while let Some(batch) = next_debounced_batch(&mut rx, &overflow, &mut deb).await {
     let true = on_batch(batch).await else { break };
@@ -988,7 +986,7 @@ impl TemplateServiceRegistry {
     self.register_with_root_and_paths(svc, root, Vec::new())
   }
   #[cfg(feature = "hmr")]
-  pub(crate) fn cache_info(&self, cache: &Arc<std::sync::RwLock<cordis_template::TemplateCache>>) -> (Option<PathBuf>, Vec<PathBuf>) {
+  pub(crate) fn cache_info(&self, cache: &Arc<RwLock<cordis_template::TemplateCache>>) -> (Option<PathBuf>, Vec<PathBuf>) {
     lock(&self.state).entries.values().find_map(|(svc, root, paths)| Arc::ptr_eq(&svc.cache(), cache).then(|| (root.clone(), paths.clone()))).unwrap_or_default()
   }
   #[cfg(all(feature = "hmr", feature = "builder"))]
@@ -1025,12 +1023,12 @@ impl TemplateServiceRegistry {
     let state = Arc::clone(&self.state);
     (active, Box::new(move || _ = lock(&state).listeners.remove(&sub_id)))
   }
-  fn snapshot_unified_ledger(&self, root_cache: Option<Arc<std::sync::RwLock<cordis_template::TemplateCache>>>) -> Option<cordis_integrity::IntegrityLedger> {
+  fn snapshot_unified_ledger(&self, root_cache: Option<Arc<RwLock<cordis_template::TemplateCache>>>) -> Option<IntegrityLedger> {
     let (active, mut merged) = {
       let st = lock(&self.state);
       (Self::active_in(&st), st.archived_ledger.clone())
     };
-    let mut seen = std::collections::HashSet::with_capacity(active.len() + 1);
+    let mut seen = HashSet::with_capacity(active.len() + 1);
     let deduped: Vec<_> = root_cache.into_iter().chain(active.into_iter().map(|s| s.cache())).filter(|c| seen.insert(Arc::as_ptr(c) as usize)).collect();
     let false = (merged.is_empty() && deduped.is_empty()) else { return None };
     deduped.into_iter().for_each(|c| read(&c).ledger().iter().for_each(|e| _ = merged.append(e.kind.clone(), e.payload_hash)));

@@ -19,8 +19,8 @@ use std::{
   },
 };
 
-pub(super) type ExecutorFn = Arc<dyn Fn(Context, AnyArc) -> BoxFuture<'static, Result<EffectOutput, CoreError>> + Send + Sync>;
-pub(super) type SyncExecutorFn = Arc<dyn Fn(Context, AnyArc) -> Result<EffectOutput, CoreError> + Send + Sync>;
+type ExecutorFn = Arc<dyn Fn(Context, AnyArc) -> BoxFuture<'static, Result<EffectOutput, CoreError>> + Send + Sync>;
+type SyncExecutorFn = Arc<dyn Fn(Context, AnyArc) -> Result<EffectOutput, CoreError> + Send + Sync>;
 
 #[derive(Clone)]
 pub(super) enum ComponentExecutor {

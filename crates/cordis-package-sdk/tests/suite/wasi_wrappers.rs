@@ -124,7 +124,7 @@ fn wasi_http_into_response_handler_trait_and_declarative_macros() {
   mod anon_mod {
     use super::*;
     http_handler!(|req: Request| format!("anon:{}", req.path()));
-    pub fn run(req: Request) -> Response {
+    pub(crate) fn run(req: Request) -> Response {
       dispatch_handler::<__CordisFnHttpHandler>(req)
     }
   }

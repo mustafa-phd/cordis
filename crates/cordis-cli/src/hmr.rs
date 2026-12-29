@@ -450,7 +450,7 @@ impl WasmHmr {
         let effective = if prev_generation > 1 && sig_same && man_same {
           prep_manifest
         } else {
-          let decoded = crate::wasm_host::decode_optional_sidecar(bundle.manifest_path.as_deref(), bundle.manifest_bytes.as_deref())?;
+          let decoded = cordis_package_wasm::manifest::sidecar_io::decode_optional_sidecar(bundle.manifest_path.as_deref(), bundle.manifest_bytes.as_deref())?;
           match (&prep_rc, decoded) {
             (Some(rc), dec) => {
               resolve_wasm_manifest_from_preread((&prep_fallback, &rc.decl), &prep_loader, rc.preloaded_manifest.as_ref(), dec, bundle.sig_path.as_deref(), &rc.cli_inject, rc.ignore_decl_id)
@@ -580,7 +580,9 @@ impl WasmHmr {
     wasm_path: &Path, module_root: Option<&Path>, rc_base_dir: Option<&Path>, sidecar_base: Option<&Path>, prev_canon_base: Option<&Path>, max_wasm_bytes: usize,
   ) -> Result<cordis_package_wasm::ConfinedWasmBundle, WasmHostError> {
     let Some(root) = module_root else {
-      return crate::wasm_host::read_confined_wasm_bundle_with_canon(wasm_path, sidecar_base, prev_canon_base, false, max_wasm_bytes);
+      return cordis_package_wasm::manifest::sidecar_io::read_confined_wasm_bundle_with_canon(
+        wasm_path, sidecar_base, prev_canon_base, false, max_wasm_bytes, MAX_SIGNATURE_FILE_BYTES, MAX_MANIFEST_FILE_BYTES,
+      );
     };
     let canon_root = std::fs::canonicalize(root).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to canonicalize wasm module root {}: {e}", root.display())))?;
     let raw_rel = if !wasm_path.is_absolute() {
@@ -597,7 +599,7 @@ impl WasmHmr {
       r
     };
     if let Some(rc_base) = rc_base_dir {
-      let (canon_rc, stripped) = crate::wasm_host::confine_sidecar_with_canon(wasm_path, Some(rc_base), prev_canon_base, false).map_err(WasmHostError::CapabilityDenied)?;
+      let (canon_rc, stripped) = cordis_package_wasm::manifest::sidecar_io::confine_sidecar_with_canon(wasm_path, Some(rc_base), prev_canon_base, false).map_err(WasmHostError::CapabilityDenied)?;
       if wasm_path.is_absolute() && stripped == wasm_path {
         let disp = canon_rc.as_deref().unwrap_or(rc_base).display();
         return Err(WasmHostError::CapabilityDenied(format!("wasm module path {} escapes base directory {disp}", wasm_path.display())));

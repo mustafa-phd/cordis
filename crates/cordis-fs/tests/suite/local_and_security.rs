@@ -28,17 +28,38 @@ const W10: WatchOptions = WatchOptions { debounce_ms: Some(10), filter: None, re
 
 #[cfg(unix)]
 async fn assert_single_file_unreadable_and_fifo(dir: &TestDir, fs: &Fs, name: &str, fifo_name: &str, check_head: bool) {
-  use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+  use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+  use std::os::unix::process::CommandExt as _;
   let secret = dir.write(name, "secret-body");
   std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
   let file_url = dir.url(name);
   let confined = fs.with_intercept(FsIntercept::allow(file_url.as_str(), FsPermissionSet::READ)).unwrap();
+
+  // Confined-escape denial verifies resolve_and_open_batch PermissionDenied propagation under all UIDs (including root).
+  let escape_dir = TestDir::new("single-file-escape-target");
+  let outside = escape_dir.write("outside.txt", "outside-secret");
+  let escape_link_name = format!("{name}.escape");
+  symlink(&outside, dir.join(&escape_link_name)).unwrap();
+  let escape_url = dir.url(&escape_link_name);
+  let confined_root = confined_local_fs(&dir.url(""), FsPermissionSet::READ);
+  let escape_res = confined_root.resolve_and_open_batch(std::slice::from_ref(&escape_url), StatOptions { follow: true }, 1024).await.unwrap();
+  assert_eq!(escape_res[0].as_ref().err().expect("confined symlink escape must fail under all UIDs").code, FsErrorCode::InterceptDenied);
+
   let is_root = std::fs::metadata(&secret).unwrap().uid() == 0;
   if !is_root {
     for follow in [true, false] {
       let res = confined.resolve_and_open_batch(std::slice::from_ref(&file_url), StatOptions { follow }, 1024).await.unwrap();
       assert_eq!(res[0].as_ref().err().expect("0o000 must fail for non-root").code, FsErrorCode::PermissionDenied, "follow={follow}");
     }
+  } else if std::env::var_os("CORDIS_FS_DROPPED_UID").is_none() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+      .args(["--exact", "local_and_security::confined_single_file_resolve_and_open_propagates_permission_denied", "--nocapture"])
+      .env("CORDIS_FS_DROPPED_UID", "1")
+      .uid(65534)
+      .gid(65534)
+      .output()
+      .expect("spawn unprivileged UID 65534 probe");
+    assert!(output.status.success(), "unprivileged 0o000 permission probe failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
   }
   // Atomic writes against a 0o000 target enforce write-bit checks in LocalFs even under root UID.
   let confined_write = fs.with_intercept(FsIntercept::allow(dir.url("").as_str(), FsPermissionSet::WRITE)).unwrap();

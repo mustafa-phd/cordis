@@ -1,5 +1,6 @@
 //! `#![no_std]` + `alloc` binary `postcard` framing, depth-bounded codec helpers,
 //! and core config value wire encoding shared by `cordis-package-wasm` and `cordis-package-sdk`.
+use alloc::vec::Vec;
 /// Structured log severity level for `cordis:plugin/host@1.0.0`.
 pub use services::logger::LogLevel as HostLogLevel;
 pub mod codec;
@@ -28,7 +29,7 @@ fn map_decode_err(err: codec::GuestError) -> postcard::Error {
     _ => postcard::Error::DeserializeBadEncoding,
   }
 }
-fn encode_validated<T: serde::Serialize + ?Sized>(value: &T, valid: Result<(), &'static str>) -> Result<alloc::vec::Vec<u8>, codec::GuestError> {
+fn encode_validated<T: serde::Serialize + ?Sized>(value: &T, valid: Result<(), &'static str>) -> Result<Vec<u8>, codec::GuestError> {
   valid.map_err(|_| codec::GuestError::Postcard(postcard::Error::SerdeSerCustom))?;
   codec::encode(value)
 }

@@ -287,7 +287,7 @@ fn push_quoted_escaped(out: &mut String, s: &str, escape_backslash: bool) {
   }
 }
 pub fn format_dependency_graph(s: &DependencyGraphSnapshot, fmt: GraphFormat) -> Result<ConfigOutput, String> {
-  let false = matches!(fmt, GraphFormat::Postcard) else { return cordis_integrity::codec::encode_postcard(s).map(ConfigOutput::Binary).map_err(|e| e.to_string()) };
+  let false = matches!(fmt, GraphFormat::Postcard) else { return encode_postcard(s).map(ConfigOutput::Binary).map_err(|e| e.to_string()) };
   let mut o = String::with_capacity(64 + s.nodes.len() * 32 + s.edges.len() * 48);
   if matches!(fmt, GraphFormat::Dot) {
     o.push_str("digraph cordis {\n");
@@ -358,7 +358,8 @@ pub fn run_check(o: &CheckOptions, penv: Option<&BTreeMap<String, String>>) -> C
   };
   let base = base_dir(path);
   for (check_name, p) in wasm_paths.iter().map(|n| (false, n.as_str())).chain(o.extra_plugins.iter().map(|ep| (true, ep.as_str()))) {
-    let res = if check_name { validate_wasm_plugin_path(p).map_err(|e| ("plugin_policy", e.to_string())) } else { Ok(()) }.and_then(|()| crate::wasm_host::check_confined_wasm_file(base, p));
+    let res = if check_name { validate_wasm_plugin_path(p).map_err(|e| ("plugin_policy", e.to_string())) } else { Ok(()) }
+      .and_then(|()| cordis_package_wasm::manifest::sidecar_io::check_confined_wasm_file(base, p));
     _ = res.inspect_err(|(kind, msg)| diags.push(fdiag(kind, p, msg.clone())));
   }
   CheckReport { config_path: ps, mode, diagnostics: diags }
@@ -547,10 +548,23 @@ fn run_doctor_pass(
     let lbl = format!("plugin:{raw}");
     let fail_hint = |checks: &mut Vec<DoctorCheck>, msg: String, hint: String| checks.push(dcheck_with_fix(&lbl, Fail, msg, Some(hint), None, false));
     let Ok(()) = validate_wasm_plugin_path(&raw).map_err(|e| checks.push(dcheck(&lbl, Fail, e.to_string()))) else { continue };
-    let Ok((clean, rel)) = crate::wasm_host::validate_confined_wasm_specifier_with_canon(base, canon_base.as_deref(), &raw).map_err(|e| checks.push(dcheck(&lbl, Fail, e))) else { continue };
-    let matched_build =
-      plugin_builds.iter().enumerate().find(|(_, b)| cordis_fs::normalize_confined_rel_path(Path::new(crate::wasm_host::normalize_wasm_specifier(&b.output))).as_deref() == Some(rel.as_path()));
-    let bundle = match crate::wasm_host::read_confined_wasm_bundle_with_canon(&rel, Some(base), canon_base.as_deref(), false, MAX_WASM_FILE_BYTES) {
+    let Ok((clean, rel)) = cordis_package_wasm::manifest::sidecar_io::validate_confined_wasm_specifier_with_canon(base, canon_base.as_deref(), &raw).map_err(|e| checks.push(dcheck(&lbl, Fail, e)))
+    else {
+      continue;
+    };
+    let matched_build = plugin_builds
+      .iter()
+      .enumerate()
+      .find(|(_, b)| cordis_fs::normalize_confined_rel_path(Path::new(cordis_package_wasm::manifest::sidecar_io::normalize_wasm_specifier(&b.output))).as_deref() == Some(rel.as_path()));
+    let bundle = match cordis_package_wasm::manifest::sidecar_io::read_confined_wasm_bundle_with_canon(
+      &rel,
+      Some(base),
+      canon_base.as_deref(),
+      false,
+      MAX_WASM_FILE_BYTES,
+      crate::MAX_SIGNATURE_FILE_BYTES,
+      crate::MAX_MANIFEST_FILE_BYTES,
+    ) {
       Ok(b) => b,
       Err(WasmHostError::Io { path, source }) if source.kind() == std::io::ErrorKind::NotFound => {
         let msg = format!("missing file {}", path.display());
@@ -575,14 +589,16 @@ fn run_doctor_pass(
     if let Some(ref st) = store {
       let se = |e: &dyn std::fmt::Display| format!("signature verification failed: {e}");
       let explicit_id = decl_id.as_deref().or_else(|| matched_build.and_then(|(_, b)| b.id.as_deref()));
-      let Ok(sidecar) = crate::wasm_host::decode_optional_sidecar(bundle.manifest_path.as_deref(), bundle.manifest_bytes.as_deref()).map_err(|e| checks.push(dcheck(&lbl, Fail, se(&e)))) else {
+      let Ok(sidecar) =
+        cordis_package_wasm::manifest::sidecar_io::decode_optional_sidecar(bundle.manifest_path.as_deref(), bundle.manifest_bytes.as_deref()).map_err(|e| checks.push(dcheck(&lbl, Fail, se(&e))))
+      else {
         continue;
       };
       let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&p, None, sidecar.as_ref().map(|(_, m)| m), explicit_id);
       let verify_res: Result<_, WasmHostError> = (|| {
         let sm = sidecar.as_ref().map(|(_, m)| m);
-        let envelope =
-          crate::wasm_host::decode_bundle_envelope(bundle.sig_bytes.as_deref(), sm)?.ok_or_else(|| WasmHostError::MissingSignature { path: cordis_package_wasm::wasm_signature_sidecar_path(&p) })?;
+        let envelope = cordis_package_wasm::manifest::sidecar_io::decode_bundle_envelope(bundle.sig_bytes.as_deref(), sm)?
+          .ok_or_else(|| WasmHostError::MissingSignature { path: cordis_package_wasm::wasm_signature_sidecar_path(&p) })?;
         crate::wasm_host::verify_wasm_bundle_envelope(st, &p, &bundle.wasm_bytes, &envelope, sm, expected_name.as_deref(), crate::wasm_host::ManifestCheckMode::Strict)
       })();
       match verify_res {
@@ -798,7 +814,7 @@ fn encode_config_output(val: &ConfigValue, fmt: ConfigFormat) -> Result<ConfigOu
       #[cfg(not(feature = "json"))]
       Err("`--format json` requires the `json` feature".into())
     }
-    ConfigFormat::Postcard => cordis_integrity::codec::encode_postcard(val).map(ConfigOutput::Binary).map_err(|e| e.to_string()),
+    ConfigFormat::Postcard => encode_postcard(val).map(ConfigOutput::Binary).map_err(|e| e.to_string()),
   }
 }
 fn build_info_report(o: &InfoOptions, env_res: Option<&CliEnvResult>, penv: &BTreeMap<String, String>) -> InfoReport {

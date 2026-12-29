@@ -180,7 +180,7 @@ impl<'b, 'a> Eval<'b, 'a> {
   fn eval_tpl_with_slots(&mut self, call: TplCall<'_>, scope: FrameScope<'_>, prop_schema: Option<&PropSchema>, out: &mut SegBuf) -> Result<(), TemplateError> {
     let ChildTarget(tpl, prog, _, plan_node) = call.target;
     let fm = (!prog.fm_bindings.is_empty()).then(|| run_frontmatter(prog, tpl.fm_slots, call.props, prop_schema, self.ctx.nonce, self.ctx.host_lookup(), self.budget)).transpose()?;
-    let mut table = InlineSlots::<SlotVal<'_>, 16>::new_with(prog.max_slots as usize, std::mem::size_of::<SlotVal<'_>>(), SlotVal::default, self.budget, SourceSpan::default())?;
+    let mut table = InlineSlots::<SlotVal<'_>, 16>::new_with(prog.max_slots as usize, size_of::<SlotVal<'_>>(), SlotVal::default, self.budget, SourceSpan::default())?;
     if let Some(f) = fm.as_ref() {
       fill_slot_table(table.as_mut_slice(), f.as_slice());
     }
@@ -192,7 +192,7 @@ impl<'b, 'a> Eval<'b, 'a> {
     if est_body_bytes > 0 {
       out.buf.reserve(slice.len().saturating_mul(est_body_bytes as usize).min(self.budget.alloc_remaining));
     }
-    let mut table = InlineSlots::<SlotVal<'s>, 16>::new_with(frame.env.slots.len(), std::mem::size_of::<SlotVal<'_>>(), SlotVal::default, self.budget, sp)?;
+    let mut table = InlineSlots::<SlotVal<'s>, 16>::new_with(frame.env.slots.len(), size_of::<SlotVal<'_>>(), SlotVal::default, self.budget, sp)?;
     let slot_buf: &mut [SlotVal<'s>] = table.as_mut_slice();
     slot_buf.copy_from_slice(frame.env.slots);
     let (item_idx, idx_slot, can_batch, body_ops) =
@@ -421,7 +421,7 @@ impl<'b, 'a> Eval<'b, 'a> {
   fn dispatch_component_buffered_slots(
     &mut self, frame: EvalFrame<'_>, comp: &ComponentExec, target: ChildTarget<'_>, prop_map: Option<&[u8]>, slot_map: Option<&[u8]>, out: &mut SegBuf,
   ) -> Result<(), TemplateError> {
-    let states = InlineSlots::<_, 4>::new_with(comp.slots.len(), std::mem::size_of::<RefCell<SlotState>>(), || RefCell::new(SlotState::Unrendered), self.budget, SourceSpan::default())?;
+    let states = InlineSlots::<_, 4>::new_with(comp.slots.len(), size_of::<RefCell<SlotState>>(), || RefCell::new(SlotState::Unrendered), self.budget, SourceSpan::default())?;
     self.dispatch_component_props(frame, comp, target, prop_map, Some(&SlotScope { prog: frame.prog, slots: &comp.slots, states: states.as_slice(), slot_map, parent: frame }), out)
   }
   #[inline]
@@ -496,13 +496,13 @@ impl<'b, 'a> Eval<'b, 'a> {
         4 => self.exec_mapped_stack::<4>(frame, props, target, prop_map, slot_scope, out),
         5..=8 => self.exec_mapped_stack::<8>(frame, props, target, prop_map, slot_scope, out),
         _ => {
-          self.budget.charge_alloc(props.len().saturating_mul(std::mem::size_of::<Cow<'_, TemplateValue>>()), SourceSpan::default())?;
+          self.budget.charge_alloc(props.len().saturating_mul(size_of::<Cow<'_, TemplateValue>>()), SourceSpan::default())?;
           let vals = props.iter().map(|(_, v)| self.resolve_fast_prop_arg(frame.prog, v, frame.env, slot_slice)).collect::<Result<Vec<_>, _>>()?;
           self.eval_child(target, Props::Mapped(&MappedProps(frame.prog, props, &vals, prop_map, comp.prop_order.as_deref())), slot_scope, out)
         }
       };
     }
-    self.budget.charge_alloc(props.len().saturating_mul(std::mem::size_of::<(&str, Cow<'_, TemplateValue>)>()), SourceSpan::default())?;
+    self.budget.charge_alloc(props.len().saturating_mul(size_of::<(&str, Cow<'_, TemplateValue>)>()), SourceSpan::default())?;
     let mut pairs: Vec<(&str, Cow<'_, TemplateValue>)> = Vec::with_capacity(props.len());
     let mut idx_map: Option<HashMap<&str, usize>> = (props.len() > 8).then(|| HashMap::with_capacity(props.len()));
     for &(kspan, ref v) in props {

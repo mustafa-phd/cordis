@@ -1311,7 +1311,7 @@ struct HookSnap {
   entries: Arc<[Arc<HookEntry>]>,
   cold: Box<HookSnapCold>,
 }
-const _: () = assert!(std::mem::size_of::<HookSnap>() <= 64);
+const _: () = assert!(size_of::<HookSnap>() <= 64);
 
 impl HookSnap {
   #[inline(always)]

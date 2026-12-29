@@ -709,7 +709,7 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
             removed: super::remove_owned_entry(&bridge.state, req.slot_id, &caller, |g| &g.slot_providers, move |g, id| SsrInner::remove_slot_provider(g, &state, id), |_| {}),
           })
         },
-        "register_template_helper" (req: crate::wire::services::ssr::RegisterTemplateHelperRequest) => {
+        "register_template_helper" (req: RegisterTemplateHelperRequest) => {
           #[cfg(feature = "bridge-template")]
           { register_template_helper_entry(&bridge, &caller, max_bytes, req) }
           #[cfg(not(feature = "bridge-template"))]

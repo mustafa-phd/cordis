@@ -126,7 +126,7 @@ mod flat_wire {
     }
   }
   #[inline]
-  pub fn decode_empty_object<T: DeserializeOwned>() -> Result<T, GuestError> {
+  pub(crate) fn decode_empty_object<T: DeserializeOwned>() -> Result<T, GuestError> {
     deserialize_config_node(EmptyObj, FLAT_OPTS).map_err(map_cfg_err)
   }
   fn check_wire_depth(val: &WireConfigValue, depth: usize) -> Result<(), GuestError> {
@@ -145,7 +145,7 @@ mod flat_wire {
     check_wire_depth(&val, 0)?;
     decode_wire_config(&val)
   }
-  pub fn decode_wire_config_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GuestError> {
+  pub(crate) fn decode_wire_config_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GuestError> {
     if bytes.len() > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
       return Err(GuestError::PayloadTooLarge { size: bytes.len(), limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES });
     }

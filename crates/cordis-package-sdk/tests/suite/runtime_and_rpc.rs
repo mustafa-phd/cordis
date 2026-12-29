@@ -382,7 +382,7 @@ fn cordis_plugin_macros_and_service_router_contract() {
       Ok(())
     }
     plugin!(raw PluginConfig, init);
-    pub fn check() {
+    pub(crate) fn check() {
       cordis_package_sdk::__apply_trait_plugin::<__CordisFnPlugin>(&encode(&PluginConfig { greeting: "hi".into() }).unwrap()).unwrap();
       let payload = encode(&("hero", b"".as_slice())).unwrap();
       assert_eq!(decode::<String>(&__CordisFnPlugin::on_call(SERVICE_SSR, "fn.slot", &payload).unwrap()).unwrap(), "hi:hero");
@@ -396,7 +396,7 @@ fn cordis_plugin_macros_and_service_router_contract() {
       Err(format!("bad greeting: {}", cfg.greeting))
     }
     plugin!(raw PluginConfig, fail);
-    pub fn check() {
+    pub(crate) fn check() {
       let err = cordis_package_sdk::__apply_trait_plugin::<__CordisFnPlugin>(&encode(&PluginConfig { greeting: "nope".into() }).unwrap()).unwrap_err();
       assert_eq!(err, "bad greeting: nope");
     }
@@ -428,12 +428,12 @@ fn dx_helpers_plugin_macros_responses_timers_kv_and_http() {
   let _guard = ResetGuard::new();
   mod zero_cfg_plugin {
     use super::*;
-    pub static APPLIED: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static APPLIED: AtomicUsize = AtomicUsize::new(0);
     plugin!(|| {
       APPLIED.fetch_add(1, Ordering::SeqCst);
       Ok(())
     });
-    pub fn run() {
+    pub(crate) fn run() {
       cordis_package_sdk::__apply_trait_plugin::<__CordisFnPlugin>(&[]).unwrap();
     }
   }
@@ -441,7 +441,7 @@ fn dx_helpers_plugin_macros_responses_timers_kv_and_http() {
   assert_eq!(zero_cfg_plugin::APPLIED.load(Ordering::SeqCst), 1);
   mod dispose_plugin {
     use super::*;
-    pub static ORDER: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    pub(crate) static ORDER: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
     plugin!(
       raw PluginConfig,
       |cfg| {
@@ -453,7 +453,7 @@ fn dx_helpers_plugin_macros_responses_timers_kv_and_http() {
         ORDER.lock().unwrap().push("custom-dispose");
       }
     );
-    pub fn run_and_dispose() {
+    pub(crate) fn run_and_dispose() {
       let bytes = encode(&PluginConfig { greeting: "hi".into() }).unwrap();
       cordis_package_sdk::__apply_trait_plugin::<__CordisFnPlugin>(&bytes).unwrap();
       <__CordisFnPlugin as CordisPlugin>::dispose();

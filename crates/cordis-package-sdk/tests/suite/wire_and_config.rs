@@ -541,7 +541,7 @@ fn apply_trait_plugin_decodes_postcard_entries_wire_falsy_and_defaults() {
       let _ = (cfg.0, cfg.1);
       Ok(())
     });
-    pub fn encoding() -> cordis_package_sdk::ConfigEncoding {
+    pub(crate) fn encoding() -> cordis_package_sdk::ConfigEncoding {
       <__CordisFnPlugin as cordis_package_sdk::CordisPlugin>::CONFIG_ENCODING
     }
   }

@@ -612,7 +612,7 @@ fn write_yaml_kv(out: &mut String, k: &str, v: &ConfigValue, child_indent: usize
   }
 }
 fn write_yaml_depth(out: &mut String, val: &ConfigValue, indent: usize, depth: usize) {
-  let true = depth <= crate::MAX_EVAL_DEPTH else { return (push_indent(out, indent), out.push_str("null\n")).1 };
+  let true = depth <= MAX_EVAL_DEPTH else { return (push_indent(out, indent), out.push_str("null\n")).1 };
   match val {
     ConfigValue::Object(es) if !es.is_empty() => es.iter().for_each(|(k, v)| _ = (push_indent(out, indent), write_yaml_kv(out, k, v, indent + 2, depth))),
     ConfigValue::Array(xs) if !xs.is_empty() => xs.iter().for_each(|item| match item {

@@ -75,6 +75,6 @@ where
   }
 }
 #[cfg(feature = "bridge-http")]
-pub mod http;
+pub(super) mod http;
 #[cfg(feature = "bridge-server")]
-pub mod server;
+pub(super) mod server;

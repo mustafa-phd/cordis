@@ -1,4 +1,6 @@
 use crate::error::{IntegrityError, to_arr};
+#[cfg(any(feature = "ledger", feature = "pqc"))]
+use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use core::fmt;
 
@@ -189,7 +191,7 @@ impl postcard::ser_flavors::Flavor for Blake3HashFlavor<'_> {
 pub(crate) struct StackBlake3Hasher<const N: usize> {
   buf: [u8; N],
   len: usize,
-  hasher: Option<alloc::boxed::Box<blake3::Hasher>>,
+  hasher: Option<Box<blake3::Hasher>>,
 }
 #[cfg(any(feature = "ledger", feature = "pqc"))]
 impl<const N: usize> StackBlake3Hasher<N> {
@@ -197,8 +199,8 @@ impl<const N: usize> StackBlake3Hasher<N> {
     Self { buf: [0u8; N], len: 0, hasher: None }
   }
   #[cold]
-  fn spill_update(hasher: &mut Option<alloc::boxed::Box<blake3::Hasher>>, prev: &[u8], direct: Option<&[u8]>) {
-    flush_into_hasher(hasher.get_or_insert_with(|| alloc::boxed::Box::new(blake3::Hasher::new())), prev, direct);
+  fn spill_update(hasher: &mut Option<Box<blake3::Hasher>>, prev: &[u8], direct: Option<&[u8]>) {
+    flush_into_hasher(hasher.get_or_insert_with(|| Box::new(blake3::Hasher::new())), prev, direct);
   }
   pub(crate) fn update(&mut self, data: &[u8]) {
     buffered_write(&mut self.buf, &mut self.len, data, |p, d| Self::spill_update(&mut self.hasher, p, d));

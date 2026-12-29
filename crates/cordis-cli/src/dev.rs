@@ -206,7 +206,7 @@ fn open_dev_browser(base_url: Option<&str>, open_path: Option<&str>) {
     Err(e) => eprintln!("cordis dev: {e}"),
   }
 }
-pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std::future::Future<Output = ()>) -> crate::builder::BuildResult<i32> {
+pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Future<Output = ()>) -> crate::builder::BuildResult<i32> {
   let base_dir = opts.config.base_url.as_ref().map_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), PathBuf::from);
   let cfg_path = resolve_relative_path(&base_dir, &opts.config.path);
   let cfg_dir = non_empty_parent(&cfg_path).unwrap_or(&base_dir).to_path_buf();
@@ -664,11 +664,11 @@ async fn start_watch_context(specs: &[ResolvedPluginBuild], config_path: &str, d
   Ok(DevWatchContext { fs, _fs_mount, tx, rx, overflow, fs_debounce_ms, plugin_ws, config_ws })
 }
 pub(crate) async fn run_build_watch_loop<F, Fut>(
-  specs: &mut Vec<ResolvedPluginBuild>, current_env: &mut CliEnvResult, spec: WatchReloadSpec, debounce_ms: u64, shutdown: impl std::future::Future<Output = ()>, mut on_dirty: F,
+  specs: &mut Vec<ResolvedPluginBuild>, current_env: &mut CliEnvResult, spec: WatchReloadSpec, debounce_ms: u64, shutdown: impl Future<Output = ()>, mut on_dirty: F,
 ) -> crate::builder::BuildResult<()>
 where
   F: FnMut(Vec<ResolvedPluginBuild>, BTreeMap<String, String>) -> Fut,
-  Fut: std::future::Future<Output = crate::builder::BuildResult<()>>,
+  Fut: Future<Output = crate::builder::BuildResult<()>>,
 {
   let (win, mut wctx) = (Duration::from_millis(debounce_ms.max(10)), start_watch_context(specs, &spec.config_path, debounce_ms).await?);
   let mut deb = dev_watch_debouncer(win, specs.len());

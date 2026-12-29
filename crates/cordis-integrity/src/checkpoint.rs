@@ -80,7 +80,7 @@ pub(crate) fn parse_canonical_u64(s: &str, label: &str) -> Result<u64, Integrity
 }
 fn de_bounded_signer_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
   let s = de_bounded_str(d, MAX_C2SP_SIGNER_NAME_BYTES, "C2SP signer name bytes", Some("C2SP signer name cannot be empty"))?;
-  validate_c2sp_signer_name(&s).map_err(serde::de::Error::custom)?;
+  validate_c2sp_signer_name(&s).map_err(de::Error::custom)?;
   Ok(s)
 }
 fn de_bounded_cosignatures<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<WitnessCosignature>, D::Error> {
@@ -322,7 +322,7 @@ impl Serialize for LedgerCheckpoint {
 impl<'de> Deserialize<'de> for LedgerCheckpoint {
   fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
     let w = LedgerCheckpointWire::deserialize(d)?;
-    validate_origin_len(w.body.origin.len()).map_err(serde::de::Error::custom)?;
+    validate_origin_len(w.body.origin.len()).map_err(de::Error::custom)?;
     Ok(Self::from_env(SignedEnvelope { version: w.version, key_id: w.key_id, body: w.body, signature: w.signature }, w.cosignatures))
   }
 }

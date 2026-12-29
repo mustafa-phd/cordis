@@ -3284,7 +3284,8 @@ async fn ssr_template_helper_current_thread_blocking_context_and_stack_isolation
   let page_req = RenderTemplateRequest { template_id: "page.cordis".into(), props: Vec::new() };
   let (ok_render, reentrant_res) = tokio::join!(rpc_call::<_, RenderTemplateResponse>(&rpc, &host_caller2, "render_template", &page_req), loop_handle.call_service_bytes("s", "trigger", &[]));
   assert_eq!(ok_render.expect("concurrent non-reentrant render must succeed").html, "<p>HELLO_CT</p>");
-  assert!(reentrant_res.is_err(), "self-reentrant plugin render must fail even alongside concurrent renders");
+  let reentrant_err = reentrant_res.expect_err("self-reentrant plugin render must fail even alongside concurrent renders");
+  assert!(reentrant_err.is_reentrant(), "expected WasmHostError::ReentrantCall, got: {reentrant_err:?}");
 
   fiber_loop.dispose().await.unwrap();
   fiber_greet.dispose().await.unwrap();

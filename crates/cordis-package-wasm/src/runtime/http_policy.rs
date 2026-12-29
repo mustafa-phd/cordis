@@ -54,7 +54,7 @@ fn is_blocked_host_for_policy(host: &str, allow_loopback: bool, block_private_ip
   }
   is_blocked_hostname_for_policy(trimmed, allow_loopback, block_private_ips)
 }
-pub(super) fn check_target_url_policy(url: &Url, caller: &WasmRpcCallerContext, policy: &WasmHttpPolicy, kind: &'static str) -> Result<(), UrlPolicyError> {
+fn check_target_url_policy(url: &Url, caller: &WasmRpcCallerContext, policy: &WasmHttpPolicy, kind: &'static str) -> Result<(), UrlPolicyError> {
   check_target_url_policy_with_local(url, caller, policy, kind, false)
 }
 pub(super) fn check_target_url_policy_with_local(url: &Url, caller: &WasmRpcCallerContext, policy: &WasmHttpPolicy, kind: &'static str, allow_local_service: bool) -> Result<(), UrlPolicyError> {

@@ -1,4 +1,7 @@
-use super::{DEFAULT_MAX_SIDECAR_MANIFEST_BYTES, WASM_MANIFEST_SIDECAR_EXT, WasmPluginManifest, inv};
+use super::{
+  DEFAULT_MAX_SIDECAR_MANIFEST_BYTES, WASM_MANIFEST_SIDECAR_EXT, WasmPluginManifest, inv,
+  signature::{WasmSignedEnvelope, decode_wasm_envelope},
+};
 use crate::{
   abi::decode_postcard,
   error::WasmHostError,
@@ -6,7 +9,7 @@ use crate::{
 };
 use std::{
   io::{self, Read as _},
-  path::{Path, PathBuf},
+  path::{Component, Path, PathBuf},
 };
 fn sidecar_candidates(p: &Path) -> (PathBuf, Option<PathBuf>) {
   let mut os = p.as_os_str().to_os_string();
@@ -187,4 +190,87 @@ pub fn load_wasm_sidecar_manifest_confined(wasm_path: &Path, base_dir: Option<&P
 }
 pub fn load_wasm_sidecar_manifest(wasm_path: &Path) -> Result<Option<(PathBuf, WasmPluginManifest)>, WasmHostError> {
   load_wasm_sidecar_manifest_confined(wasm_path, None, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES)
+}
+pub fn normalize_wasm_specifier(spec: &str) -> &str {
+  crate::wasm_policy::strip_query_and_fragment(spec).trim()
+}
+fn strip_under_base<'a>(wasm_path: &'a Path, canon: &Path, raw_base: Option<&Path>) -> &'a Path {
+  if wasm_path.is_absolute() { wasm_path.strip_prefix(canon).or_else(|_| raw_base.map_or(Err(()), |b| wasm_path.strip_prefix(b).map_err(|_| ()))).unwrap_or(wasm_path) } else { wasm_path }
+}
+pub fn confine_sidecar_with_canon<'a>(wasm_path: &'a Path, base_dir: Option<&Path>, canon_base: Option<&Path>, fallback_parent: bool) -> Result<(Option<PathBuf>, &'a Path), String> {
+  match (canon_base, base_dir) {
+    (Some(c), _) => Ok((Some(c.to_path_buf()), strip_under_base(wasm_path, c, base_dir))),
+    (None, Some(b)) => {
+      let c = std::fs::canonicalize(b).map_err(|e| format!("failed to canonicalize wasm sidecar base directory {}: {e}", b.display()))?;
+      Ok((Some(c.clone()), strip_under_base(wasm_path, &c, Some(b))))
+    }
+    (None, None) if fallback_parent => {
+      let parent = cordis_fs::parent_dir_or_dot(wasm_path);
+      let c = std::fs::canonicalize(parent).map_err(|e| format!("failed to canonicalize wasm sidecar directory {}: {e}", parent.display()))?;
+      Ok((Some(c), Path::new(wasm_path.file_name().ok_or_else(|| format!("wasm path {} has no file name", wasm_path.display()))?)))
+    }
+    (None, None) => Ok((None, wasm_path)),
+  }
+}
+pub fn confine_sidecar_target<'a>(wasm_path: &'a Path, base_dir: Option<&Path>, fallback_parent: bool) -> Result<(Option<PathBuf>, &'a Path), String> {
+  confine_sidecar_with_canon(wasm_path, base_dir, None, fallback_parent)
+}
+pub fn decode_optional_sidecar(manifest_path: Option<&Path>, manifest_bytes: Option<&[u8]>) -> Result<Option<(PathBuf, WasmPluginManifest)>, String> {
+  manifest_path.zip(manifest_bytes).map(|(p, b)| Ok((p.to_path_buf(), decode_and_validate_sidecar(b, p).map_err(|e| e.to_string())?))).transpose()
+}
+pub fn decode_bundle_envelope(sig_bytes: Option<&[u8]>, manifest: Option<&WasmPluginManifest>) -> Result<Option<WasmSignedEnvelope>, WasmHostError> {
+  Ok(sig_bytes.map(decode_wasm_envelope).transpose()?.or_else(|| manifest.and_then(|m| m.signature.clone())))
+}
+#[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
+pub fn read_confined_wasm_bundle_with_canon(
+  wasm_path: &Path, base_dir: Option<&Path>, canon_base: Option<&Path>, fallback_parent: bool, max_wasm_bytes: usize, max_sig_bytes: usize, max_manifest_bytes: usize,
+) -> Result<ConfinedWasmBundle, WasmHostError> {
+  let (canon_base, target) = confine_sidecar_with_canon(wasm_path, base_dir, canon_base, fallback_parent).map_err(WasmHostError::CapabilityDenied)?;
+  read_confined_wasm_bundle(target, canon_base.as_deref(), max_wasm_bytes, max_sig_bytes, max_manifest_bytes)
+}
+pub fn load_confined_sidecar_manifest_with_max(wasm_path: &Path, base_dir: Option<&Path>, max_bytes: usize) -> Result<Option<(PathBuf, WasmPluginManifest)>, String> {
+  let (base, target) = confine_sidecar_target(wasm_path, base_dir, true)?;
+  load_wasm_sidecar_manifest_confined(target, base.as_deref(), max_bytes).map_err(|e| e.to_string())
+}
+pub fn validate_confined_wasm_specifier_with_canon<'a>(base: &Path, canon_base: Option<&Path>, spec: &'a str) -> Result<(&'a str, PathBuf), String> {
+  let clean = normalize_wasm_specifier(spec);
+  let p = Path::new(clean);
+  let esc = || format!("wasm `{spec}` escapes {}", base.display());
+  if clean.is_empty() || clean.contains('\0') || (clean.len() >= 5 && clean[..5].eq_ignore_ascii_case("file:")) {
+    return Err(format!("wasm `{spec}` must be relative to {}", base.display()));
+  }
+  let rel_candidate = if p.is_absolute() {
+    p.strip_prefix(base)
+      .ok()
+      .or_else(|| canon_base.and_then(|cb| p.strip_prefix(cb).ok()))
+      .map(Path::to_path_buf)
+      .or_else(|| canon_base.is_none().then(|| std::fs::canonicalize(base).ok().and_then(|cb| p.strip_prefix(&cb).ok().map(Path::to_path_buf))).flatten())
+      .ok_or_else(esc)?
+  } else {
+    if cordis_fs::has_traversal_or_abs(p) {
+      return Err(esc());
+    }
+    p.to_path_buf()
+  };
+  let rel = cordis_fs::normalize_confined_rel_path(&rel_candidate).filter(|r| !r.as_os_str().is_empty()).ok_or_else(esc)?;
+  if !rel.components().any(|c| matches!(c, Component::Normal(_))) {
+    return Err(format!("wasm `{spec}` has no file component"));
+  }
+  Ok((clean, rel))
+}
+pub fn check_confined_wasm_file(base: &Path, spec: &str) -> Result<(), (&'static str, String)> {
+  let canon_base = std::fs::canonicalize(base).map_err(|e| ("wasm_confinement", format!("canonicalize {}: {e}", base.display())))?;
+  let (_, rel) = validate_confined_wasm_specifier_with_canon(base, Some(&canon_base), spec).map_err(|m| ("wasm_confinement", m))?;
+  let anchor = open_dir_nofollow(&canon_base).map_err(|e| ("wasm_confinement", format!("failed to open wasm base directory {}: {e}", canon_base.display())))?;
+  let display = canon_base.join(&rel);
+  let missing = || Err(("missing_file", format!("extra WASM plugin not found: {}", display.display())));
+  match open_file_nofollow_in_dir(&anchor, &rel, SafeOpenOptions::read_only()) {
+    Ok(file) if file.metadata().is_ok_and(|m| m.is_file()) => Ok(()),
+    Ok(_) => missing(),
+    Err(e) if is_symlink_io_error(&e, &anchor, &rel) => {
+      Err(("wasm_confinement", format!("symlink rejected for wasm module {} within base directory {}: {e}", display.display(), canon_base.display())))
+    }
+    Err(e) if e.kind() == io::ErrorKind::NotFound => missing(),
+    Err(e) => Err(("wasm_confinement", format!("failed to access wasm `{spec}`: {e}"))),
+  }
 }

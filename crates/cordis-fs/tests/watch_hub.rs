@@ -1,52 +1,20 @@
 #![forbid(unsafe_code)]
 #![cfg(all(not(target_arch = "wasm32"), feature = "local"))]
 
+#[path = "../../../tests/common_temp_dir.rs"]
+mod common_temp_dir;
+
+use common_temp_dir::TempDir;
 use cordis_fs::{Fs, LocalFs, WatchEvent, WatchEventKind, WatchFilter, WatchOptions, Watcher};
-use std::{
-  path::PathBuf,
-  sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-  },
-  time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static HUB_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-struct TempDir(PathBuf);
-impl TempDir {
-  fn new(prefix: &str) -> Self {
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("cordis-fs-hub-{prefix}-{}-{id}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).unwrap();
-    Self(std::fs::canonicalize(&path).unwrap_or(path))
-  }
-  fn join(&self, rel: &str) -> PathBuf {
-    self.0.join(rel)
-  }
-  fn mkdir(&self, rel: &str) {
-    std::fs::create_dir_all(self.join(rel)).unwrap();
-  }
-  fn write(&self, rel: &str, data: &str) {
-    let p = self.join(rel);
-    if let Some(par) = p.parent() {
-      std::fs::create_dir_all(par).unwrap();
-    }
-    std::fs::write(p, data).unwrap();
-  }
-  fn url(&self, rel: &str) -> Url {
-    let p = if rel.is_empty() { self.0.clone() } else { self.join(rel) };
-    if rel.is_empty() || rel.ends_with('/') { Url::from_directory_path(p).unwrap() } else { Url::from_file_path(p).unwrap() }
-  }
-}
-impl Drop for TempDir {
-  fn drop(&mut self) {
-    let _ = std::fs::remove_dir_all(&self.0);
-  }
+fn dir_url(dir: &TempDir, rel: &str) -> Url {
+  let p = if rel.is_empty() { dir.path().to_path_buf() } else { dir.join(rel) };
+  if rel.is_empty() || rel.ends_with('/') { Url::from_directory_path(p).unwrap() } else { Url::from_file_path(p).unwrap() }
 }
 
 struct WatchHarness {
@@ -113,34 +81,34 @@ async fn local_watch_hub_multiplexes_200_concurrent_watches_and_shuts_down() {
 
   let fs = Fs::new();
   let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
-  let dir = TempDir::new("200-watches");
+  let dir = TempDir::new_canonical("fs-hub-200-watches");
   let opts = WatchOptions { debounce_ms: Some(10), filter: None, recursive: true };
 
   let mut harnesses = Vec::with_capacity(200);
   for i in 0..200 {
     let name = format!("d{i:03}");
-    dir.mkdir(&name);
-    harnesses.push(WatchHarness::start(&fs, &dir.url(&format!("{name}/")), opts.clone()).await);
+    dir.create_dir(&name);
+    harnesses.push(WatchHarness::start(&fs, &dir_url(&dir, &format!("{name}/")), opts.clone()).await);
   }
 
   #[cfg(target_os = "linux")]
   assert_eq!(count_watcher_threads(), 1, "expected exactly 1 shared cordis-fs-watcher thread for 200 watches");
 
   // Verify ancestor-walk dispatch to first and last directories without cross-delivery.
-  dir.write("d000/first.txt", "hello");
-  dir.write("d199/last.txt", "world");
+  dir.write_file("d000/first.txt", "hello");
+  dir.write_file("d199/last.txt", "world");
   let ev0 = harnesses[0].expect(WatchEventKind::Create, "/d000/first.txt").await;
   let ev199 = harnesses[199].expect(WatchEventKind::Create, "/d199/last.txt").await;
   assert!(ev0.is_file() && ev199.is_file());
 
   // Verify OS watch deduplication + NonRecursive -> Recursive upgrade on the same canonical root.
-  dir.mkdir("shared/nested");
-  let mut non_rec = WatchHarness::start(&fs, &dir.url("shared/"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
-  let mut rec = WatchHarness::start(&fs, &dir.url("shared/"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
-  dir.write("shared/nested/deep.txt", "v1");
+  dir.create_dir("shared/nested");
+  let mut non_rec = WatchHarness::start(&fs, &dir_url(&dir, "shared/"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+  let mut rec = WatchHarness::start(&fs, &dir_url(&dir, "shared/"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
+  dir.write_file("shared/nested/deep.txt", "v1");
   rec.expect(WatchEventKind::Create, "/shared/nested/deep.txt").await;
   rec.dispose();
-  dir.write("shared/top.txt", "v2");
+  dir.write_file("shared/top.txt", "v2");
   non_rec.expect(WatchEventKind::Create, "/shared/top.txt").await;
   non_rec.dispose();
 
@@ -149,7 +117,7 @@ async fn local_watch_hub_multiplexes_200_concurrent_watches_and_shuts_down() {
   let guard = Arc::new(DropNotify(Some(exit_tx)));
   let sentinel = WatchHarness::start(
     &fs,
-    &dir.url("d000/"),
+    &dir_url(&dir, "d000/"),
     WatchOptions {
       debounce_ms: Some(10),
       filter: Some(WatchFilter::Predicate(Arc::new(move |_, _| {
@@ -169,14 +137,14 @@ async fn local_watch_hub_multiplexes_200_concurrent_watches_and_shuts_down() {
   // Run overflow burst-then-idle wakeup cycles in the same isolated test so no other test is starved.
   #[cfg(target_os = "linux")]
   for cycle in 0..3 {
-    let odir = TempDir::new(&format!("overflow-wakeup-{cycle}"));
+    let odir = TempDir::new_canonical(&format!("fs-hub-overflow-wakeup-{cycle}"));
     let (paused_tx, paused_rx) = oneshot::channel();
     let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let paused_tx = std::sync::Mutex::new(Some(paused_tx));
     let resume_rx = std::sync::Mutex::new(Some(resume_rx));
     let mut wh = WatchHarness::start(
       &fs,
-      &odir.url(""),
+      &dir_url(&odir, ""),
       WatchOptions {
         debounce_ms: Some(5),
         filter: Some(WatchFilter::Predicate(Arc::new(move |rel, _| {
@@ -194,14 +162,14 @@ async fn local_watch_hub_multiplexes_200_concurrent_watches_and_shuts_down() {
       },
     )
     .await;
-    odir.write("trigger.txt", "go");
+    odir.write_file("trigger.txt", "go");
     tokio::time::timeout(Duration::from_secs(3), paused_rx).await.expect("worker did not pause on trigger").unwrap();
     let (fa, fb) = (odir.join("a.txt"), odir.join("b.txt"));
     for i in 0..5_000u32 {
       std::fs::write(if i % 2 == 0 { &fa } else { &fb }, i.to_le_bytes()).unwrap();
     }
     let _ = resume_tx.send(());
-    let root_url = odir.url("");
+    let root_url = dir_url(&odir, "");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut saw_any = false;
     while !saw_any {
@@ -231,27 +199,27 @@ async fn watch_hub_tenant_isolation_downgrade_and_async_quota_release() {
   {
     let fs = Fs::new();
     let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
-    let dir = TempDir::new("downgrade");
-    dir.mkdir("shared");
+    let dir = TempDir::new_canonical("fs-hub-downgrade");
+    dir.create_dir("shared");
     for i in 0..24 {
-      dir.mkdir(&format!("shared/sub{i:02}"));
+      dir.create_dir(format!("shared/sub{i:02}"));
     }
-    let mut non_rec = WatchHarness::start(&fs, &dir.url("shared/"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+    let mut non_rec = WatchHarness::start(&fs, &dir_url(&dir, "shared/"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
     #[cfg(target_os = "linux")]
     let before_rec = count_inotify_watches();
 
-    let mut rec = WatchHarness::start(&fs, &dir.url("shared/"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
+    let mut rec = WatchHarness::start(&fs, &dir_url(&dir, "shared/"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
     #[cfg(target_os = "linux")]
     let with_rec = count_inotify_watches();
     #[cfg(target_os = "linux")]
     assert!(with_rec >= before_rec + 24, "expected recursive watch to add >=24 inotify watches (before={before_rec}, with_rec={with_rec})");
 
-    dir.write("shared/sub00/deep.txt", "deep");
+    dir.write_file("shared/sub00/deep.txt", "deep");
     rec.expect(WatchEventKind::Create, "/shared/sub00/deep.txt").await;
     rec.dispose();
 
     // Verify non-recursive subscriber still receives direct events after downgrade.
-    dir.write("shared/after_downgrade.txt", "top");
+    dir.write_file("shared/after_downgrade.txt", "top");
     non_rec.expect(WatchEventKind::Create, "/shared/after_downgrade.txt").await;
 
     #[cfg(target_os = "linux")]
@@ -265,12 +233,12 @@ async fn watch_hub_tenant_isolation_downgrade_and_async_quota_release() {
   // 2. Tenant-scoped overflow isolation across confined roots sharing the global watch hub.
   #[cfg(target_os = "linux")]
   {
-    let dir_a = TempDir::new("tenant-a-overflow");
-    let dir_b = TempDir::new("tenant-b-isolated");
+    let dir_a = TempDir::new_canonical("fs-hub-tenant-a-overflow");
+    let dir_b = TempDir::new_canonical("fs-hub-tenant-b-isolated");
     let fs_a = Fs::new();
-    let _ma = fs_a.mount("file:///", Arc::new(LocalFs::confined(&dir_a.0))).unwrap();
+    let _ma = fs_a.mount("file:///", Arc::new(LocalFs::confined(dir_a.path()))).unwrap();
     let fs_b = Fs::new();
-    let _mb = fs_b.mount("file:///", Arc::new(LocalFs::confined(&dir_b.0))).unwrap();
+    let _mb = fs_b.mount("file:///", Arc::new(LocalFs::confined(dir_b.path()))).unwrap();
 
     let (paused_tx, paused_rx) = oneshot::channel();
     let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel::<()>(1);
@@ -279,7 +247,7 @@ async fn watch_hub_tenant_isolation_downgrade_and_async_quota_release() {
 
     let mut wh_a = WatchHarness::start(
       &fs_a,
-      &dir_a.url(""),
+      &dir_url(&dir_a, ""),
       WatchOptions {
         debounce_ms: Some(5),
         filter: Some(WatchFilter::Predicate(Arc::new(move |rel, _| {
@@ -297,9 +265,9 @@ async fn watch_hub_tenant_isolation_downgrade_and_async_quota_release() {
       },
     )
     .await;
-    let mut wh_b = WatchHarness::start(&fs_b, &dir_b.url(""), WatchOptions { debounce_ms: Some(5), filter: None, recursive: true }).await;
+    let mut wh_b = WatchHarness::start(&fs_b, &dir_url(&dir_b, ""), WatchOptions { debounce_ms: Some(5), filter: None, recursive: true }).await;
 
-    dir_a.write("trigger.txt", "go");
+    dir_a.write_file("trigger.txt", "go");
     tokio::time::timeout(Duration::from_secs(3), paused_rx).await.expect("worker did not pause").unwrap();
     let (fa, fb) = (dir_a.join("a.txt"), dir_a.join("b.txt"));
     for i in 0..5_000u32 {
@@ -321,7 +289,7 @@ async fn watch_hub_tenant_isolation_downgrade_and_async_quota_release() {
     assert!(saw_any_a, "tenant A must receive WatchEventKind::Any on overflow");
 
     // Tenant B must receive its own probe event WITHOUT any spurious WatchEventKind::Any from Tenant A.
-    dir_b.write("probe.txt", "ok");
+    dir_b.write_file("probe.txt", "ok");
     let mut saw_probe_b = false;
     let deadline_b = tokio::time::Instant::now() + Duration::from_secs(5);
     while !saw_probe_b {
@@ -342,16 +310,16 @@ async fn watch_hub_tenant_isolation_downgrade_and_async_quota_release() {
   {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir_a = TempDir::new("tenant-a-err");
-    let dir_b = TempDir::new("tenant-b-err");
-    let staging = TempDir::new("tenant-a-staging");
+    let dir_a = TempDir::new_canonical("fs-hub-tenant-a-err");
+    let dir_b = TempDir::new_canonical("fs-hub-tenant-b-err");
+    let staging = TempDir::new_canonical("fs-hub-tenant-a-staging");
     let fs_a = Fs::new();
-    let _ma = fs_a.mount("file:///", Arc::new(LocalFs::confined(&dir_a.0))).unwrap();
+    let _ma = fs_a.mount("file:///", Arc::new(LocalFs::confined(dir_a.path()))).unwrap();
     let fs_b = Fs::new();
-    let _mb = fs_b.mount("file:///", Arc::new(LocalFs::confined(&dir_b.0))).unwrap();
+    let _mb = fs_b.mount("file:///", Arc::new(LocalFs::confined(dir_b.path()))).unwrap();
 
-    let wh_a = WatchHarness::start(&fs_a, &dir_a.url(""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
-    let mut wh_b = WatchHarness::start(&fs_b, &dir_b.url(""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
+    let wh_a = WatchHarness::start(&fs_a, &dir_url(&dir_a, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
+    let mut wh_b = WatchHarness::start(&fs_b, &dir_url(&dir_b, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
 
     let (err_a_tx, _err_a_rx) = mpsc::unbounded_channel();
     let _ua = wh_a.watcher.on_error(move |e| {
@@ -370,7 +338,7 @@ async fn watch_hub_tenant_isolation_downgrade_and_async_quota_release() {
     let _ = std::fs::rename(&locked_src, &locked_dst);
 
     // Synchronize via a normal event on Tenant B and assert Tenant B received zero errors.
-    dir_b.write("clean.txt", "ok");
+    dir_b.write_file("clean.txt", "ok");
     wh_b.expect(WatchEventKind::Create, "/clean.txt").await;
     assert!(err_b_rx.try_recv().is_err(), "tenant B must not receive OS errors originating from tenant A");
 
@@ -383,9 +351,9 @@ async fn watch_hub_tenant_isolation_downgrade_and_async_quota_release() {
 
   // 4. Immediate watcher quota release in LocalFs when asynchronous watch registration fails.
   {
-    let pause_dir = TempDir::new("quota-pauser");
-    let victim_dir = TempDir::new("quota-victim");
-    let ok_dir = TempDir::new("quota-ok");
+    let pause_dir = TempDir::new_canonical("fs-hub-quota-pauser");
+    let victim_dir = TempDir::new_canonical("fs-hub-quota-victim");
+    let ok_dir = TempDir::new_canonical("fs-hub-quota-ok");
 
     let fs_pauser = Fs::new();
     let _mp = fs_pauser.mount("file:///", Arc::new(LocalFs::new())).unwrap();
@@ -396,7 +364,7 @@ async fn watch_hub_tenant_isolation_downgrade_and_async_quota_release() {
 
     let pauser = WatchHarness::start(
       &fs_pauser,
-      &pause_dir.url(""),
+      &dir_url(&pause_dir, ""),
       WatchOptions {
         debounce_ms: Some(5),
         filter: Some(WatchFilter::Predicate(Arc::new(move |rel, _| {
@@ -416,11 +384,11 @@ async fn watch_hub_tenant_isolation_downgrade_and_async_quota_release() {
     .await;
 
     // Pause HubWorker so victim_dir can be deleted before async add_os_watch runs.
-    pause_dir.write("pause.txt", "1");
+    pause_dir.write_file("pause.txt", "1");
     tokio::time::timeout(Duration::from_secs(3), paused_rx).await.expect("pauser did not trigger").unwrap();
 
     let capped = LocalFs::new().with_max_watchers(1);
-    let w_fail = Arc::new(Watcher::new(victim_dir.url(""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }));
+    let w_fail = Arc::new(Watcher::new(dir_url(&victim_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }));
     let (err_tx, err_rx) = oneshot::channel();
     let err_tx = std::sync::Mutex::new(Some(err_tx));
     let _err_unsub = w_fail.on_error(move |e| {
@@ -431,18 +399,18 @@ async fn watch_hub_tenant_isolation_downgrade_and_async_quota_release() {
 
     // Synchronous registration succeeds and occupies the single quota slot (1/1).
     let d_fail = capped.watch(Arc::clone(&w_fail)).expect("initial watch should acquire quota slot");
-    let w_busy = Arc::new(Watcher::new(ok_dir.url(""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }));
+    let w_busy = Arc::new(Watcher::new(dir_url(&ok_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }));
     assert_eq!(capped.watch(Arc::clone(&w_busy)).err().expect("quota should be full").code, FsErrorCode::Busy);
 
     // Delete victim_dir while HubWorker is paused, then resume so async add_os_watch fails.
-    std::fs::remove_dir_all(&victim_dir.0).unwrap();
+    std::fs::remove_dir_all(victim_dir.path()).unwrap();
     let _ = resume_tx.send(());
 
     let async_err = tokio::time::timeout(Duration::from_secs(5), err_rx).await.expect("timed out waiting for async watch error").unwrap();
     assert!(matches!(async_err.code, FsErrorCode::NotFound | FsErrorCode::Unknown), "unexpected async error: {async_err:?}");
 
     // Without calling d_fail() or disposing/dropping w_fail, the quota slot MUST already be released!
-    let w_ok = Arc::new(Watcher::new(ok_dir.url(""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }));
+    let w_ok = Arc::new(Watcher::new(dir_url(&ok_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }));
     let d_ok = capped.watch(Arc::clone(&w_ok)).expect("quota slot must be released immediately after async watch failure");
 
     // Subsequent disposal of failed watcher must be idempotent and not underflow quota.

@@ -77,7 +77,7 @@ fn decode_rpc_borrowed<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8], max_bytes
   crate::wire::codec::decode_bounded_borrowed(bytes, max_bytes).map_err(|e| e.to_string())
 }
 #[inline]
-pub(super) fn decode_postcard_str(bytes: &[u8]) -> Result<(&str, &[u8]), crate::wire::codec::GuestError> {
+fn decode_postcard_str(bytes: &[u8]) -> Result<(&str, &[u8]), crate::wire::codec::GuestError> {
   use crate::wire::codec::GuestError;
   use cordis_integrity::codec::{VarintError, WireCursor, WireCursorError};
   let mut cur = WireCursor::new(bytes);

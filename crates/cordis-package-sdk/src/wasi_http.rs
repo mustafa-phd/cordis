@@ -1063,7 +1063,7 @@ mod imp {
     types::Fields::from_list(&entries).map_err(|e| HttpError::InvalidHeader(format!("{e:?}")))
   }
   fn map_error_code(code: &types::ErrorCode) -> HttpError {
-    super::map_wit_error_code(code)
+    map_wit_error_code(code)
   }
   impl IncomingBodyStream {
     fn from_wit(is_request: bool, b: types::IncomingBody, err_msg: &str) -> Result<Self, HttpError> {

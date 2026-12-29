@@ -85,7 +85,7 @@ impl RenderContext {
   pub fn with_async_slot<F, Fut>(mut self, name: impl Into<String>, producer: F) -> Self
   where
     F: Fn() -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = Result<String, TemplateError>> + Send + 'static,
+    Fut: Future<Output = Result<String, TemplateError>> + Send + 'static,
   {
     (self.async_slots.insert(name.into(), Arc::new(move || Box::pin(producer()))), self).1
   }
@@ -220,9 +220,7 @@ pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateVal
   let html = seg_buf_to_ssr_html(seg_buf, ctx.cancel.as_ref(), true, Some(&slot_cancelled));
   Ok(TemplateStream::new(render_stream_with_options(html, ctx.options.clone()), ctx.cancel.clone(), Some(slot_cancelled)))
 }
-pub(crate) async fn await_cancellable<T>(
-  fut: impl std::future::Future<Output = Result<T, SsrError>>, cancel: Option<&Arc<AtomicBool>>, slot_cancelled: Option<&Arc<AtomicBool>>,
-) -> Result<T, TemplateError> {
+pub(crate) async fn await_cancellable<T>(fut: impl Future<Output = Result<T, SsrError>>, cancel: Option<&Arc<AtomicBool>>, slot_cancelled: Option<&Arc<AtomicBool>>) -> Result<T, TemplateError> {
   let mut fut = std::pin::pin!(fut);
   std::future::poll_fn(|cx| match poll_cancellable(cancel, slot_cancelled, || fut.as_mut().poll(cx)) {
     Err(err) => Poll::Ready(Err(err)),

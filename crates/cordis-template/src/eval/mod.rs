@@ -327,7 +327,7 @@ pub(crate) enum Seg {
 }
 
 impl Seg {
-  pub fn as_str(&self) -> Option<&str> {
+  pub(crate) fn as_str(&self) -> Option<&str> {
     if let Self::Ready(s) = self { Some(s) } else { None }
   }
   pub(super) fn approx_len(&self) -> usize {
@@ -345,13 +345,13 @@ pub(crate) struct SegBuf {
 }
 
 impl SegBuf {
-  pub fn is_empty(&self) -> bool {
+  pub(crate) fn is_empty(&self) -> bool {
     self.segs.is_empty() && self.buf.is_empty()
   }
   pub(super) fn approx_len(&self) -> usize {
     self.segs.iter().fold(self.buf.len(), |a, s| a.saturating_add(s.approx_len()))
   }
-  pub fn push_loading_text(&self, out: &mut String) {
+  pub(crate) fn push_loading_text(&self, out: &mut String) {
     self.segs.iter().for_each(|s| match s {
       Seg::Ready(t) => out.push_str(t),
       Seg::Pending(Some(fb), _) => fb.push_loading_text(out),

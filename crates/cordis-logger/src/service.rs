@@ -459,12 +459,8 @@ impl LoggerService {
         return Ok(());
       }
       let (_g, msg) = (Guard, vec![LogValue::from(report.error.to_string())]);
-      if let Some(scoped) = report.get_service::<LoggerService>() {
-        scoped.call(None).error(msg);
-      } else {
-        let ic = report.resolve_intercept(&svc);
-        svc.make_logger(ic.name.filter(|s| !s.is_empty()).unwrap_or_else(|| hyphenate(&report.fiber.name())), ic.level).error(msg);
-      }
+      let ic = report.resolve_intercept(&svc);
+      svc.make_logger(ic.name.filter(|s| !s.is_empty()).unwrap_or_else(|| hyphenate(&report.fiber_name())), ic.level).error(msg);
       Ok(())
     })
   }

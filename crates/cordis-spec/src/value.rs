@@ -176,10 +176,10 @@ impl SerdeGuard {
 }
 pub(super) mod guarded {
   use super::*;
-  pub fn serialize<T: Serialize + ?Sized, S: serde::Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error> {
+  pub(crate) fn serialize<T: Serialize + ?Sized, S: serde::Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error> {
     SerdeGuard::enter(false, serde::ser::Error::custom).and_then(|_g| v.serialize(s))
   }
-  pub fn deserialize<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(d: D) -> Result<T, D::Error> {
+  pub(crate) fn deserialize<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(d: D) -> Result<T, D::Error> {
     SerdeGuard::enter(false, serde::de::Error::custom).and_then(|_g| T::deserialize(d))
   }
 }

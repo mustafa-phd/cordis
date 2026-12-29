@@ -3029,7 +3029,7 @@ fn ledger_checkpoint_decode_postcard_requires_5_fields_while_from_postcard_suppo
   let legacy_decoded = LedgerCheckpoint::from_postcard(legacy_v1).unwrap();
   assert_eq!(legacy_decoded, cp);
   assert!(legacy_decoded.cosignatures().is_empty());
-  assert!(decode_postcard::<LedgerCheckpoint>(legacy_v1).is_err());
+  assert_eq!(decode_postcard::<LedgerCheckpoint>(legacy_v1), Err(postcard::Error::DeserializeUnexpectedEnd));
 }
 
 #[cfg(feature = "pqc")]
