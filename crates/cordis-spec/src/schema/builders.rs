@@ -1,0 +1,281 @@
+use super::{Field, ObjectAdditional, SchemaKind, SchemaType, StringFormat, TupleRest};
+use crate::value::ConfigValue;
+use std::collections::{BTreeMap, HashSet};
+
+fn merge_dep_reqs(map: &mut BTreeMap<String, Vec<String>>, trigger: String, reqs: impl IntoIterator<Item = String>) {
+  let deps = map.entry(trigger).or_default();
+  reqs.into_iter().for_each(|r| _ = (!deps.contains(&r)).then(|| deps.push(r)));
+}
+#[derive(Debug, Clone)]
+struct SeqBounds<C = Box<SchemaType>> {
+  min_items: Option<usize>,
+  max_items: Option<usize>,
+  unique_items: bool,
+  contains: Option<C>,
+  min_contains: Option<usize>,
+  max_contains: Option<usize>,
+}
+impl<C> Default for SeqBounds<C> {
+  fn default() -> Self {
+    Self { min_items: None, max_items: None, unique_items: false, contains: None, min_contains: None, max_contains: None }
+  }
+}
+macro_rules! seq_builder_setters {
+  () => {
+    builder_setters! {
+      min_items(min: usize) => bounds.min_items = Some(min);
+      max_items(max: usize) => bounds.max_items = Some(max);
+      unique_items(unique: bool) => bounds.unique_items = unique;
+      contains(schema: SchemaType) => bounds.contains = Some(Box::new(schema));
+      min_contains(min: usize) => bounds.min_contains = Some(min);
+      max_contains(max: usize) => bounds.max_contains = Some(max);
+    }
+  };
+}
+#[derive(Debug, Clone)]
+pub struct ArrayBuilder {
+  items: SchemaType,
+  bounds: SeqBounds,
+}
+impl ArrayBuilder {
+  seq_builder_setters!();
+  pub fn build(self) -> SchemaType {
+    let SeqBounds { min_items, max_items, unique_items, contains, min_contains, max_contains } = self.bounds;
+    SchemaType::new(SchemaKind::Array { items: Box::new(self.items), max_items, min_items, unique_items, contains, min_contains, max_contains })
+  }
+}
+#[derive(Debug, Clone)]
+pub struct TupleBuilder {
+  prefix_items: Vec<SchemaType>,
+  rest: TupleRest,
+  bounds: SeqBounds,
+}
+impl TupleBuilder {
+  builder_setters! {
+    closed() => rest = TupleRest::Closed;
+    open() => rest = TupleRest::Open;
+    rest(schema: SchemaType) => rest = TupleRest::Schema(Box::new(schema));
+  }
+  seq_builder_setters!();
+  pub fn build(self) -> SchemaType {
+    let SeqBounds { min_items, max_items, unique_items, contains, min_contains, max_contains } = self.bounds;
+    SchemaType::new(SchemaKind::Tuple { prefix_items: self.prefix_items, rest: self.rest, min_items, max_items, unique_items, contains, min_contains, max_contains })
+  }
+}
+#[derive(Debug, Clone)]
+pub struct ObjectBuilder {
+  fields: BTreeMap<String, Field>,
+  additional: ObjectAdditional,
+  min_properties: Option<usize>,
+  max_properties: Option<usize>,
+  dependent_required: BTreeMap<String, Vec<String>>,
+  last: Option<String>,
+}
+impl ObjectBuilder {
+  pub fn field(mut self, name: &str, schema: SchemaType, required: bool) -> Self {
+    self.fields.insert(name.into(), Field::new(schema, required));
+    self.last = Some(name.into());
+    self
+  }
+  fn mod_last(mut self, f: impl FnOnce(&mut Field)) -> Self {
+    _ = self.last.as_deref().and_then(|k| self.fields.get_mut(k)).map(f);
+    self
+  }
+  pub fn with_default(self, default: ConfigValue) -> Self {
+    self.mod_last(|f| f.default = Some(default))
+  }
+  pub fn with_description(self, description: impl Into<String>) -> Self {
+    self.mod_last(|f| f.description = Some(description.into()))
+  }
+  builder_setters! {
+    strict() => additional = ObjectAdditional::Closed;
+    lenient() => additional = ObjectAdditional::Open;
+    catchall(schema: SchemaType) => additional = ObjectAdditional::Schema(Box::new(schema));
+    min_properties(min: usize) => min_properties = Some(min);
+    max_properties(max: usize) => max_properties = Some(max);
+  }
+  pub fn required_field(self, name: &str, schema: SchemaType) -> Self {
+    self.field(name, schema, true)
+  }
+  pub fn optional_field(self, name: &str, schema: SchemaType) -> Self {
+    self.field(name, schema, false)
+  }
+  pub fn field_with_default(self, name: &str, schema: SchemaType, default: ConfigValue) -> Self {
+    self.field(name, schema, false).with_default(default)
+  }
+  pub fn dependent_required(mut self, trigger: impl Into<String>, required: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    merge_dep_reqs(&mut self.dependent_required, trigger.into(), required.into_iter().map(Into::into));
+    self
+  }
+  pub fn build(self) -> SchemaType {
+    SchemaType::new(SchemaKind::Object {
+      fields: self.fields,
+      additional: self.additional,
+      min_properties: self.min_properties,
+      max_properties: self.max_properties,
+      dependent_required: self.dependent_required,
+    })
+  }
+}
+impl SchemaType {
+  pub const fn boolean() -> Self {
+    Self::new(SchemaKind::Boolean)
+  }
+  pub const fn string() -> Self {
+    Self::new(SchemaKind::String { min_len: None, max_len: None, one_of: None, format: None })
+  }
+  pub const fn string_format(format: StringFormat) -> Self {
+    Self::new(SchemaKind::String { min_len: None, max_len: None, one_of: None, format: Some(format) })
+  }
+  const fn int_bounds(min: Option<i64>, max: Option<i64>, exclusive_min: Option<i64>, exclusive_max: Option<i64>) -> Self {
+    Self::new(SchemaKind::Integer { min, max, exclusive_min, exclusive_max, multiple_of: None })
+  }
+  const fn num_bounds(min: Option<f64>, max: Option<f64>, exclusive_min: Option<f64>, exclusive_max: Option<f64>) -> Self {
+    Self::new(SchemaKind::Number { min, max, integer: false, exclusive_min, exclusive_max, multiple_of: None })
+  }
+  pub const fn number() -> Self {
+    Self::num_bounds(None, None, None, None)
+  }
+  pub const fn integer() -> Self {
+    Self::int_bounds(None, None, None, None)
+  }
+  pub const fn integer_range(min: Option<i64>, max: Option<i64>) -> Self {
+    Self::int_bounds(min, max, None, None)
+  }
+  pub const fn number_range(min: Option<f64>, max: Option<f64>) -> Self {
+    Self::num_bounds(min, max, None, None)
+  }
+  pub const fn integer_exclusive_range(exclusive_min: Option<i64>, exclusive_max: Option<i64>) -> Self {
+    Self::int_bounds(None, None, exclusive_min, exclusive_max)
+  }
+  pub const fn number_exclusive_range(exclusive_min: Option<f64>, exclusive_max: Option<f64>) -> Self {
+    Self::num_bounds(None, None, exclusive_min, exclusive_max)
+  }
+  pub fn array(items: SchemaType) -> ArrayBuilder {
+    ArrayBuilder { items, bounds: SeqBounds::default() }
+  }
+  pub fn map(values: SchemaType) -> Self {
+    Self::new(SchemaKind::Map { values: Box::new(values), min_properties: None, max_properties: None })
+  }
+  pub fn object() -> ObjectBuilder {
+    ObjectBuilder { fields: BTreeMap::new(), additional: ObjectAdditional::Closed, min_properties: None, max_properties: None, dependent_required: BTreeMap::new(), last: None }
+  }
+  pub fn tuple(prefix_items: impl Into<Vec<SchemaType>>) -> TupleBuilder {
+    TupleBuilder { prefix_items: prefix_items.into(), rest: TupleRest::Closed, bounds: SeqBounds::default() }
+  }
+  pub fn one_of(values: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    Self::new(SchemaKind::String { min_len: None, max_len: None, one_of: Some(values.into_iter().map(Into::into).collect()), format: None })
+  }
+  pub fn literal(value: impl Into<ConfigValue>) -> Self {
+    Self::new(SchemaKind::Const(value.into()))
+  }
+  pub fn enum_values(values: impl IntoIterator<Item = impl Into<ConfigValue>>) -> Self {
+    Self::new(SchemaKind::Enum(values.into_iter().map(Into::into).collect()))
+  }
+  pub fn union(variants: impl Into<Vec<SchemaType>>) -> Self {
+    Self::new(SchemaKind::Union { variants: variants.into() })
+  }
+  pub fn all_of(variants: impl Into<Vec<SchemaType>>) -> Self {
+    Self::new(SchemaKind::AllOf { variants: variants.into() })
+  }
+  #[allow(clippy::should_implement_trait)]
+  pub fn not(inner: SchemaType) -> Self {
+    Self::new(SchemaKind::Not { inner: Box::new(inner) })
+  }
+  pub fn conditional(if_schema: SchemaType, then_schema: Option<SchemaType>, else_schema: Option<SchemaType>) -> Self {
+    Self::new(SchemaKind::Conditional { if_schema: Box::new(if_schema), then_schema: then_schema.map(Box::new), else_schema: else_schema.map(Box::new) })
+  }
+  pub fn ref_def(name: impl Into<String>) -> Self {
+    Self::new(SchemaKind::Ref(name.into()))
+  }
+  pub fn defs(defs: impl IntoIterator<Item = (impl Into<String>, SchemaType)>, root: SchemaType) -> Self {
+    Self::new(SchemaKind::Defs { defs: defs.into_iter().map(|(k, v)| (k.into(), v)).collect(), root: Box::new(root) })
+  }
+  pub fn with_def(self, name: impl Into<String>, schema: SchemaType) -> Self {
+    self.with_defs([(name, schema)])
+  }
+  pub fn optional(self) -> Self {
+    Self::new(SchemaKind::Optional { inner: Box::new(self) })
+  }
+  pub fn partial(self) -> Self {
+    self.set_required(false)
+  }
+  pub fn required(self) -> Self {
+    self.set_required(true)
+  }
+  pub fn with_defs(self, defs: impl IntoIterator<Item = (impl Into<String>, SchemaType)>) -> Self {
+    match self.into_kind() {
+      SchemaKind::Defs { defs: mut e, root } => (e.extend(defs.into_iter().map(|(k, v)| (k.into(), v))), Self::new(SchemaKind::Defs { defs: e, root })).1,
+      s => Self::defs(defs, Self::new(s)),
+    }
+  }
+  schema_mutators! {
+    with_format(StringFormat) => String { format };
+    exclusive_min_f64(f64) => Number { exclusive_min };
+    exclusive_max_f64(f64) => Number { exclusive_max };
+    multiple_of_f64(f64) => Number { multiple_of };
+    exclusive_min_i64(i64) => Integer { exclusive_min };
+    exclusive_max_i64(i64) => Integer { exclusive_max };
+    multiple_of_i64(i64) => Integer { multiple_of };
+    min_properties(usize) => Object | Map { min_properties };
+    max_properties(usize) => Object | Map { max_properties };
+  }
+  pub fn extend(mut self, extra: impl IntoIterator<Item = (impl Into<String>, Field)>) -> Self {
+    if let SchemaKind::Object { fields, .. } = self.kind_mut() {
+      fields.extend(extra.into_iter().map(|(k, f)| (k.into(), f)));
+    }
+    self
+  }
+  pub fn merge(mut self, other: Self) -> Self {
+    let SchemaKind::Object { fields: f, additional: a, min_properties: mn, max_properties: mx, dependent_required: d } = self.kind_mut() else {
+      return self;
+    };
+    if let SchemaKind::Object { fields: rf, additional: ra, min_properties: rmn, max_properties: rmx, dependent_required: rd } = other.into_kind() {
+      f.extend(rf);
+      (*a, *mn, *mx) = (ra, rmn.or(*mn), rmx.or(*mx));
+      rd.into_iter().for_each(|(k, r)| merge_dep_reqs(d, k, r));
+    }
+    self
+  }
+  pub fn pick(self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+    self.filter_fields(keys, true)
+  }
+  pub fn omit(self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+    self.filter_fields(keys, false)
+  }
+  fn filter_fields(mut self, keys: impl IntoIterator<Item = impl AsRef<str>>, keep: bool) -> Self {
+    if let SchemaKind::Object { fields, dependent_required, .. } = self.kind_mut() {
+      let owned: Vec<_> = keys.into_iter().collect();
+      let set: HashSet<&str> = owned.iter().map(AsRef::as_ref).collect();
+      fields.retain(|k, _| set.contains(k.as_str()) == keep);
+      dependent_required.retain(|k, reqs| (reqs.retain(|r| set.contains(r.as_str()) == keep), set.contains(k.as_str()) == keep && !reqs.is_empty()).1);
+    }
+    self
+  }
+  fn set_required(mut self, req: bool) -> Self {
+    if let SchemaKind::Object { fields, .. } = self.kind_mut() {
+      fields.values_mut().for_each(|f| f.required = req);
+    }
+    self
+  }
+  pub fn name(&self) -> &'static str {
+    match self.kind() {
+      SchemaKind::Boolean => "boolean",
+      SchemaKind::Number { .. } | SchemaKind::Integer { .. } => "number",
+      SchemaKind::String { .. } => "string",
+      SchemaKind::Array { .. } | SchemaKind::Tuple { .. } => "array",
+      SchemaKind::Object { .. } => "object",
+      SchemaKind::Union { .. } => "union",
+      SchemaKind::OneOf { .. } => "oneOf",
+      SchemaKind::AllOf { .. } => "allOf",
+      SchemaKind::Optional { .. } => "optional",
+      SchemaKind::Map { .. } => "map",
+      SchemaKind::Const(_) => "const",
+      SchemaKind::Enum(_) => "enum",
+      SchemaKind::Conditional { .. } => "conditional",
+      SchemaKind::Ref(_) => "ref",
+      SchemaKind::Defs { .. } => "defs",
+      SchemaKind::Not { .. } => "not",
+    }
+  }
+}

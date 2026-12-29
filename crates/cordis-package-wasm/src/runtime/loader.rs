@@ -13,6 +13,7 @@ use super::{
   rpc::PluginResourceRegistry,
   store::{CompiledWasiPolicy, WasmStoreState},
 };
+use crate::lru::LruCache;
 use crate::signature::{
   TrustStore, VerifiedSigCacheKey, VerifiedWasmArtifact, WasmSignedEnvelope, WasmTrustPolicy, decode_wasm_envelope, manifest_canonical_digest, reject_unbound_policy_overrides,
   revalidate_cached_signer, verified_sig_cache_key, verify_wasm_envelope_cached_with_precomputed_digest, wasm_signature_sidecar_path,
@@ -26,7 +27,7 @@ use crate::{
 };
 use cordis_core::{
   lock::{lock, read, write},
-  {Component, CoreError, EffectOutput, Inject, LruCache},
+  {Component, CoreError, EffectOutput, Inject},
 };
 use cordis_integrity::{Blake3Hash, IntegrityError, IntegrityLedger, MlDsa65PublicKey, blake3_hash};
 use std::{

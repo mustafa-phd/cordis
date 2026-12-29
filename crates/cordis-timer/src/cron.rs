@@ -1,5 +1,5 @@
 //! Zero-dependency bitmask cron parser and O(1) UTC next-run calculator (WASM-compatible).
-use cordis_core::civil_from_days;
+use crate::civil_from_days;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{borrow::Cow, fmt, str::FromStr};
 pub(crate) const SECS_PER_DAY: i64 = 86_400;

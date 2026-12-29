@@ -687,9 +687,9 @@ async fn listener_introspection_metadata_scopes_cleanup_and_serde_roundtrip() {
   assert_eq!((all_ping[1].priority, all_ping[1].label.as_deref(), all_ping[1].matches_scope), (0, Some("child-only"), false));
   assert_eq!((all_ping[2].priority, all_ping[2].label.as_deref(), all_ping[2].matches_scope), (20, Some("late"), true));
 
-  let root_in_scope = root.listeners_in_scope_of::<Ping>();
+  let root_in_scope = root.context().listeners_of::<Ping>();
   assert_eq!(root_in_scope.iter().map(|l| l.priority).collect::<Vec<_>>(), vec![-10, 20]);
-  assert_eq!(child.listeners_in_scope(Ping::NAME).len(), 3);
+  assert_eq!(child.listeners(Ping::NAME).len(), 3);
 
   assert_eq!(
     (root.listeners_of::<AsyncEv>()[0].kind, root.listeners_of::<CascadeEv>()[0].kind, root.listeners_of::<MutSyncEv>()[0].kind, root.listeners_of::<MutAsyncEv>()[0].kind),
@@ -1442,10 +1442,7 @@ fn wildcard_introspection_event_names_listeners_count_has_hooks_and_priority() {
   assert_eq!(up.iter().map(|l| l.label.as_deref()).collect::<Vec<_>>(), vec![Some("child-wild"), Some("user-wild")]);
   assert!(up.iter().all(|l| l.event == "user.*" && l.kind == EventListenerKind::Wildcard));
   assert_eq!((root.listener_count("user.*"), root.listener_count("user.**"), root.has_hooks("user.*"), root.has_hooks("user.**")), (2, 0, true, false));
-  assert_eq!(
-    (root.listeners_in_scope("user.*").len(), child.listeners_in_scope("user.*").len(), root.listener_priority("user.*", &d_user), root.listener_priority("user.*", &d_any)),
-    (1, 2, Some(-10), None)
-  );
+  assert_eq!((root.context().listeners("user.*").len(), child.listeners("user.*").len(), root.listener_priority("user.*", &d_user), root.listener_priority("user.*", &d_any)), (1, 2, Some(-10), None));
 
   let concrete = root.listeners_of::<UserCreated>();
   assert_eq!(
@@ -1458,7 +1455,7 @@ fn wildcard_introspection_event_names_listeners_count_has_hooks_and_priority() {
     ]
   );
   assert_eq!(
-    (root.listener_count_of::<UserCreated>(), root.has_hooks_of::<UserCreated>(), root.listeners_in_scope_of::<UserCreated>().len(), child.listeners_in_scope_of::<UserCreated>().len()),
+    (root.listener_count_of::<UserCreated>(), root.has_hooks_of::<UserCreated>(), root.context().listeners_of::<UserCreated>().len(), child.listeners_of::<UserCreated>().len()),
     (4, true, 3, 4)
   );
   assert_eq!(
@@ -4672,96 +4669,15 @@ async fn wave7_traced_forwarding_lazy_emit_with_skips_and_symfony_parity() {
   assert!(!root_nc.iter().find(|l| l.label.as_deref() == Some("child-ping")).unwrap().matches_scope);
   assert!(root_nc.iter().find(|l| l.label.as_deref() == Some("root-ping")).unwrap().matches_scope);
 
-  assert!(root.all_listeners().len() >= 6 && root.all_listeners_in_scope().iter().all(|l| l.matches_scope));
-  assert!(!root.all_listeners_in_scope().iter().any(|l| l.label.as_deref() == Some("only-in-child")));
-  assert!(child.all_listeners_in_scope().iter().any(|l| l.label.as_deref() == Some("only-in-child")));
-  assert!(!root.has_hooks_in_scope("w7/child-only") && !root.has_hooks_in_scope_of::<ChildOnlyEv>());
-  assert!(child.has_hooks_in_scope("w7/child-only") && child.has_hooks_in_scope_of::<ChildOnlyEv>());
+  assert!(root.all_listeners().len() >= 6 && root.context().all_listeners().iter().all(|l| l.matches_scope));
+  assert!(!root.context().all_listeners().iter().any(|l| l.label.as_deref() == Some("only-in-child")));
+  assert!(child.all_listeners().iter().any(|l| l.label.as_deref() == Some("only-in-child")));
+  assert!(!root.context().has_hooks("w7/child-only") && !root.context().has_hooks_of::<ChildOnlyEv>());
+  assert!(child.has_hooks("w7/child-only") && child.has_hooks_of::<ChildOnlyEv>());
 }
 
 #[tokio::test]
-async fn wave7_event_stream_policies_drop_abort_fiber_and_close() {
-  use cordis_core::{EventStreamOptions, OverflowPolicy, Plugin};
-  use futures_util::StreamExt;
-  cordis_core::event_key!(StreamSyncEv => "stream/sync", i32);
-  cordis_core::event_key!(StreamAsyncEv => "stream/async", AsyncMode, i32);
-
-  let root = Context::new();
-  let mut s_newest = root.stream::<StreamSyncEv>(EventStreamOptions::default().with_capacity(2).with_overflow(OverflowPolicy::DropNewest)).unwrap();
-  for i in 1..=4 {
-    root.emit::<StreamSyncEv>(&i).unwrap();
-  }
-  assert!(s_newest.dropped_count() == 2 && s_newest.next().await == Some(1) && s_newest.next().await == Some(2));
-  drop(s_newest);
-  assert!(!root.has_hooks_of::<StreamSyncEv>());
-
-  let mut s_oldest = root.stream::<StreamSyncEv>(EventStreamOptions::default().with_capacity(2).with_overflow(OverflowPolicy::DropOldest)).unwrap();
-  for i in 1..=4 {
-    root.emit::<StreamSyncEv>(&i).unwrap();
-  }
-  assert!(s_oldest.dropped_count() == 2 && s_oldest.next().await == Some(3) && s_oldest.next().await == Some(4));
-  drop(s_oldest);
-
-  let mut s_block = root.stream_async::<StreamAsyncEv>(EventStreamOptions::default().with_capacity(1).with_overflow(OverflowPolicy::BlockAsync)).unwrap();
-  let ctx_emit = root.clone();
-  let producer = tokio::spawn(async move {
-    for i in 1..=3 {
-      ctx_emit.emit_async::<StreamAsyncEv>(Arc::new(i)).await.unwrap();
-    }
-  });
-  let mut got = Vec::new();
-  for _ in 0..3 {
-    got.push(*s_block.next().await.unwrap());
-  }
-  producer.await.unwrap();
-  assert!(got == vec![1, 2, 3] && s_block.dropped_count() == 0);
-  drop(s_block);
-
-  let (mut s_pat, mut s_any) = (root.stream_pattern_default("stream/*").unwrap(), root.stream_any_default().unwrap());
-  root.emit_async::<StreamAsyncEv>(Arc::new(99)).await.unwrap();
-  for ev in [s_pat.next().await.unwrap(), s_any.next().await.unwrap()] {
-    assert!(ev.name == "stream/async" && ev.downcast_payload::<i32>() == Some(&99));
-  }
-  drop((s_pat, s_any));
-
-  let ac = AbortController::new();
-  let mut s_abort = root.stream::<StreamSyncEv>(EventStreamOptions::default().with_signal(ac.signal())).unwrap();
-  let waiter = tokio::spawn(async move { s_abort.next().await });
-  tokio::task::yield_now().await;
-  ac.abort();
-  assert_eq!(waiter.await.unwrap(), None);
-
-  let mut s_cap = root.stream::<StreamSyncEv>(EventStreamOptions::default().with_max_calls(2)).unwrap();
-  for i in [10, 20, 30] {
-    root.emit::<StreamSyncEv>(&i).unwrap();
-  }
-  assert!(s_cap.next().await == Some(10) && s_cap.next().await == Some(20) && s_cap.next().await.is_none());
-
-  struct StreamFiberPlugin;
-  impl Plugin for StreamFiberPlugin {
-    const NAME: &'static str = "stream-fiber";
-    type Config = ();
-    fn apply(&self, _: Context, _: Arc<()>) -> Result<cordis_core::EffectOutput, CoreError> {
-      Ok(cordis_core::EffectOutput::None)
-    }
-  }
-  let fiber = root.plugin(StreamFiberPlugin).unwrap();
-  let mut s_fiber = root.fiber_context(&fiber).unwrap().stream_default::<StreamSyncEv>().unwrap();
-  root.emit::<StreamSyncEv>(&77).unwrap();
-  fiber.dispose().await.unwrap();
-  assert!(s_fiber.next().await == Some(77) && s_fiber.next().await.is_none());
-
-  let mut s_close = root.stream_default::<StreamSyncEv>().unwrap();
-  root.emit::<StreamSyncEv>(&55).unwrap();
-  s_close.close();
-  assert!(!root.has_hooks_of::<StreamSyncEv>());
-  root.emit::<StreamSyncEv>(&66).unwrap();
-  assert!(s_close.next().await == Some(55) && s_close.next().await.is_none());
-}
-
-#[tokio::test]
-async fn emit_async_delivers_to_async_wildcards_and_streams_alongside_exact_listener() {
-  use futures_util::StreamExt;
+async fn emit_async_delivers_to_async_wildcards_alongside_exact_listener() {
   cordis_core::event_key!(FastAsyncWildEv => "order/created", AsyncMode, i32);
 
   let (root, exact_hits, any_hits, pat_hits) = (Context::new(), cnt_new(), cnt_new(), cnt_new());
@@ -4792,20 +4708,15 @@ async fn emit_async_delivers_to_async_wildcards_and_streams_alongside_exact_list
   };
   let d_any = root.on_any_async_default(wild_cb(&any_hits)).unwrap();
   let d_pat = root.on_pattern_async_default("order/*", wild_cb(&pat_hits)).unwrap();
-  let mut s_any = root.stream_any_default().unwrap();
 
   root.emit_async::<FastAsyncWildEv>(Arc::new(10)).await.unwrap();
   assert!((exact_hits.load(Ordering::SeqCst), any_hits.load(Ordering::SeqCst), pat_hits.load(Ordering::SeqCst)) == (11, 10, 10));
-  let streamed = s_any.next().await.unwrap();
-  assert!(streamed.name == FastAsyncWildEv::NAME && streamed.downcast_payload::<i32>() == Some(&10));
 
   d_any.dispose().await.unwrap();
   root.emit_async::<FastAsyncWildEv>(Arc::new(5)).await.unwrap();
   assert!((exact_hits.load(Ordering::SeqCst), any_hits.load(Ordering::SeqCst), pat_hits.load(Ordering::SeqCst)) == (16, 10, 15));
-  assert_eq!(s_any.next().await.unwrap().downcast_payload::<i32>(), Some(&5));
 
   d_pat.dispose().await.unwrap();
-  s_any.close();
   root.emit_async::<FastAsyncWildEv>(Arc::new(7)).await.unwrap();
   assert!((exact_hits.load(Ordering::SeqCst), any_hits.load(Ordering::SeqCst), pat_hits.load(Ordering::SeqCst)) == (23, 10, 15));
 
@@ -4857,81 +4768,14 @@ fn max_listeners_guard_hook_wildcards_and_priority_preservation() {
   assert_eq!(root.listener_count_of::<Ping>(), 4);
 }
 
-#[tokio::test]
-async fn stream_any_and_stream_pattern_capture_sync_and_async_once_with_backpressure() {
-  use cordis_core::{EventStreamOptions, OverflowPolicy};
-  use futures_util::{FutureExt, StreamExt};
-  cordis_core::event_key!(UserSync => "user.created", u32);
-  cordis_core::event_key!(UserMut => "user.updated", MutSyncMode, u32);
-  cordis_core::event_key!(UserAsync => "user.deleted", AsyncMode, u32);
-  cordis_core::event_key!(UserMutAsync => "user.archived", MutAsyncMode, u32);
-  cordis_core::event_key!(UserParallel => "user.synced", AsyncMode, u32);
-  cordis_core::event_key!(OtherSync => "order.created", u32);
-
-  let root = Context::new();
-  let (mut any_stream, mut pat_stream) = (root.stream_any_default().unwrap(), root.stream_pattern_default("user.*").unwrap());
-  root.emit::<UserSync>(&1).unwrap();
-  let mut m = 2u32;
-  root.emit_mut::<UserMut>(&mut m).unwrap();
-  root.emit_async::<UserAsync>(Arc::new(3)).await.unwrap();
-  assert_eq!(root.emit_mut_async::<UserMutAsync>(4).await.unwrap().0, 4);
-  root.emit_async_parallel::<UserParallel>(Arc::new(5), 2).await.unwrap();
-  root.emit::<OtherSync>(&6).unwrap();
-
-  let mut any_names = Vec::new();
-  for _ in 0..6 {
-    let ev = any_stream.next().await.unwrap();
-    if ev.name == UserAsync::NAME {
-      assert_eq!(ev.downcast_payload::<u32>(), Some(&3));
-    } else if ev.name == UserParallel::NAME {
-      assert_eq!(ev.downcast_payload::<u32>(), Some(&5));
-    } else {
-      assert_eq!(ev.downcast_payload::<()>(), Some(&()));
-    }
-    any_names.push(ev.name);
-  }
-  assert_eq!(any_names, vec!["user.created", "user.updated", "user.deleted", "user.archived", "user.synced", "order.created"]);
-  assert!(any_stream.next().now_or_never().is_none());
-
-  let mut pat_names = Vec::new();
-  for _ in 0..5 {
-    pat_names.push(pat_stream.next().await.unwrap().name);
-  }
-  assert_eq!(pat_names, vec!["user.created", "user.updated", "user.deleted", "user.archived", "user.synced"]);
-  assert!(pat_stream.next().now_or_never().is_none());
-  any_stream.close();
-  pat_stream.close();
-
-  let mut bp = root.stream_pattern("user.*", EventStreamOptions::default().with_capacity(1).with_overflow(OverflowPolicy::BlockAsync)).unwrap();
-  root.emit_async::<UserAsync>(Arc::new(10)).await.unwrap();
-  root.emit::<UserSync>(&11).unwrap();
-  assert_eq!(bp.dropped_count(), 1);
-
-  let done = Arc::new(AtomicBool::new(false));
-  let (done_c, root_c) = (Arc::clone(&done), root.clone());
-  let emitter = tokio::spawn(async move {
-    root_c.emit_async::<UserAsync>(Arc::new(12)).await.unwrap();
-    done_c.store(true, Ordering::SeqCst);
-  });
-  for _ in 0..8 {
-    tokio::task::yield_now().await;
-  }
-  assert!(!done.load(Ordering::SeqCst));
-  assert_eq!(bp.next().await.unwrap().downcast_payload::<u32>(), Some(&10));
-  emitter.await.unwrap();
-  assert!(done.load(Ordering::SeqCst));
-  assert_eq!(bp.next().await.unwrap().downcast_payload::<u32>(), Some(&12));
-  bp.close();
-}
-
 #[test]
-fn has_hooks_in_scope_respects_exact_wildcard_pattern_buckets() {
+fn has_hooks_respects_exact_wildcard_pattern_buckets() {
   let root = Context::new();
   let _catch_all = root.on_any_default(|_| Ok(())).unwrap();
-  assert!(root.has_hooks_in_scope("**") && !root.has_hooks_in_scope("user.*") && root.has_hooks_in_scope("user.login"));
+  assert!(root.has_hooks("**") && !root.has_hooks("user.*") && root.has_hooks("user.login"));
   let (child, sibling) = (root.with_child_scope(), root.with_child_scope());
   let _pat = child.on_pattern_default("user.*", |_| Ok(())).unwrap();
-  assert!(child.has_hooks_in_scope("user.*") && !sibling.has_hooks_in_scope("user.*") && !root.has_hooks_in_scope("user.*"));
+  assert!(child.has_hooks("user.*") && !sibling.has_hooks("user.*") && !root.has_hooks("user.*"));
 }
 
 #[tokio::test]
@@ -5068,10 +4912,7 @@ fn max_listeners_warns_once_per_crossing_and_resets_when_below_limit() {
 }
 
 #[tokio::test]
-async fn smallbuf_overflow_multi_pattern_priority_and_ring_queue_waker_replacement() {
-  use cordis_core::{EventStreamOptions, OverflowPolicy};
-  use futures_util::{Stream, StreamExt};
-  use std::pin::Pin;
+async fn smallbuf_overflow_multi_pattern_priority() {
   cordis_core::event_key!(DeepEv => "s0.s1.s2.s3.s4.s5.s6.s7.s8.s9.s10.s11.s12.s13.s14.s15.s16.s17.s18.s19.s20.s21.s22.s23.s24.s25.s26.s27.s28.s29.s30.s31.s32.s33.s34.s35", u32);
   let (root, order) = (Context::new(), log_new::<&'static str>());
   let long_pat = "s0.s1.s2.s3.s4.s5.s6.s7.s8.s9.s10.s11.s12.s13.s14.s15.s16.**.s35";
@@ -5084,24 +4925,6 @@ async fn smallbuf_overflow_multi_pattern_priority_and_ring_queue_waker_replaceme
   dispose_all(disps);
   root.emit::<DeepEv>(&2).unwrap();
   assert!(order.lock().unwrap().is_empty());
-
-  cordis_core::event_key!(RingWakeEv => "ring.wake.ev", u32);
-  let mut stream = root.stream::<RingWakeEv>(EventStreamOptions::default().with_capacity(2).with_overflow(OverflowPolicy::DropOldest)).unwrap();
-  struct CountingWake(AtomicUsize);
-  impl std::task::Wake for CountingWake {
-    fn wake(self: Arc<Self>) {
-      self.0.fetch_add(1, Ordering::SeqCst);
-    }
-  }
-  let (w1_cnt, w2_cnt) = (Arc::new(CountingWake(AtomicUsize::new(0))), Arc::new(CountingWake(AtomicUsize::new(0))));
-  let (w1, w2) = (std::task::Waker::from(Arc::clone(&w1_cnt)), std::task::Waker::from(Arc::clone(&w2_cnt)));
-  let (mut cx1, mut cx2) = (std::task::Context::from_waker(&w1), std::task::Context::from_waker(&w2));
-
-  assert!(Pin::new(&mut stream).poll_next(&mut cx1).is_pending());
-  assert!(Pin::new(&mut stream).poll_next(&mut cx1).is_pending());
-  assert!(Pin::new(&mut stream).poll_next(&mut cx2).is_pending());
-  root.emit::<RingWakeEv>(&77).unwrap();
-  assert!(w1_cnt.0.load(Ordering::SeqCst) == 0 && w2_cnt.0.load(Ordering::SeqCst) == 1 && stream.next().await == Some(77));
 }
 
 #[test]
@@ -5434,7 +5257,7 @@ async fn p2_bail_cascade_traced_all_listeners_order_o1_priority_and_readonly_emi
 
   let labels = |xs: Vec<ListenerInfo>| xs.into_iter().filter_map(|l| l.label).collect::<Vec<_>>();
   assert_eq!(labels(r2.all_listeners()), vec!["wild", "a-prepend", "a-append", "child-only", "b-5", "b10"]);
-  assert_eq!(labels(r2.all_listeners_in_scope()), vec!["wild", "a-prepend", "a-append", "b-5", "b10"]);
+  assert_eq!(labels(r2.context().all_listeners()), vec!["wild", "a-prepend", "a-append", "b-5", "b10"]);
   assert_eq!(
     (
       r2.listener_priority_of::<OrdB>(&d_b10),
@@ -5449,8 +5272,7 @@ async fn p2_bail_cascade_traced_all_listeners_order_o1_priority_and_readonly_emi
   d_b10.dispose_sync().unwrap();
   assert_eq!(r2.listener_priority_of::<OrdB>(&d_b10), None);
 
-  let em = r2.emitter();
-  assert!(em.has_any_hooks() && em.has_hooks_of::<OrdA>() && em.listener_count("ord.*") == 1 && em.all_listeners_in_scope().len() == 4);
+  assert!(r2.has_any_hooks() && r2.has_hooks_of::<OrdA>() && r2.listener_count("ord.*") == 1 && r2.context().all_listeners().len() == 4);
   let ah = cnt_new();
   let ahc = Arc::clone(&ah);
   let _da = r2
@@ -5462,15 +5284,14 @@ async fn p2_bail_cascade_traced_all_listeners_order_o1_priority_and_readonly_emi
       }
     })
     .unwrap();
-  em.emit::<OrdA>(&1).unwrap();
-  em.emit_async::<OrdAsync>(Arc::new(1)).await.unwrap();
+  r2.emit::<OrdA>(&1).unwrap();
+  r2.emit_async::<OrdAsync>(Arc::new(1)).await.unwrap();
   assert_eq!(ah.load(Ordering::SeqCst), 1);
-  assert!(em.with_child_scope().has_hooks_in_scope_of::<OrdA>());
+  assert!(r2.with_child_scope().has_hooks_of::<OrdA>());
 }
 
 #[tokio::test]
-async fn remove_all_listeners_modes_scopes_reentrant_drops_streams_and_reregistration() {
-  use futures_util::StreamExt;
+async fn remove_all_listeners_modes_scopes_reentrant_drops_and_reregistration() {
   cordis_core::event_key!(BulkA => "bulk.a", u32);
   cordis_core::event_key!(BulkB => "bulk.b", u32);
 
@@ -5493,7 +5314,7 @@ async fn remove_all_listeners_modes_scopes_reentrant_drops_streams_and_reregistr
     root.emit::<BulkA>(&1).unwrap();
   }
   assert_eq!((ha.load(Ordering::Relaxed), hw.load(Ordering::Relaxed)), (8, 8));
-  assert_eq!((root.remove_all_listeners_in_scope_of::<BulkA>(), root.remove_all_listeners_in_scope_of::<BulkA>()), (1, 0));
+  assert_eq!((root.context().remove_all_listeners_of::<BulkA>(), root.context().remove_all_listeners_of::<BulkA>()), (1, 0));
   d_a1.dispose_sync().unwrap();
 
   child.emit::<BulkA>(&1).unwrap();
@@ -5640,14 +5461,10 @@ async fn remove_all_listeners_modes_scopes_reentrant_drops_streams_and_reregistr
   r2.emit::<OtherPing>(&9).unwrap();
   r2.emit::<UserCreated>(&9).unwrap();
   assert_eq!((re.load(Ordering::SeqCst), r2.remove_all_listeners(None), r2.has_any_hooks()), (11, 2, false));
-
-  let mut stream = r2.stream_default::<Ping>().unwrap();
-  assert_eq!(r2.remove_all_listeners_of::<Ping>(), 1);
-  assert_eq!(stream.next().await, None);
 }
 
 #[tokio::test]
-async fn emitter_diagnostic_getters_remaining_calls_scoped_fast_paths_and_reentrancy() {
+async fn diagnostic_getters_remaining_calls_scoped_fast_paths_and_reentrancy() {
   cordis_core::event_key!(DiagSync => "diag/sync", u32);
   cordis_core::event_key!(DiagAsync => "diag/async", AsyncMode, u32);
   cordis_core::event_key!(ScSync1 => "sc/sync1", u32);
@@ -5661,16 +5478,15 @@ async fn emitter_diagnostic_getters_remaining_calls_scoped_fast_paths_and_reentr
   cordis_core::event_key!(ReentEv => "reentrant.tls.ev", u32);
   cordis_core::event_key!(ReentWildEv => "reentrant-tls-wild/a", u32);
 
-  // 1. EventEmitter diagnostic getters & remaining_calls countdown
+  // 1. Diagnostic getters & remaining_calls countdown
   let root = RootHandle::new();
-  let (child, rem, cem) = (root.with_child_scope(), root.emitter(), root.with_child_scope());
-  let cem = cem.emitter();
-  assert!(!rem.is_event_tracing_enabled() && rem.event_trace_limit() == root.event_trace_limit() && rem.max_listeners() == 0 && rem.event_trace_report().is_empty());
+  let (child, cem) = (root.with_child_scope(), root.with_child_scope());
+  assert!(!root.is_event_tracing_enabled() && root.max_listeners() == 0 && root.event_trace_report().is_empty());
   root.set_max_listeners(42);
   root.set_event_trace_limit(128);
   root.set_event_tracing(true);
-  assert_eq!((rem.max_listeners(), cem.max_listeners(), rem.event_trace_limit(), cem.event_trace_limit()), (42, 42, 128, 128));
-  assert!(rem.is_event_tracing_enabled() && cem.is_event_tracing_enabled());
+  assert_eq!((root.max_listeners(), cem.max_listeners(), root.event_trace_limit(), cem.event_trace_limit()), (42, 42, 128, 128));
+  assert!(root.is_event_tracing_enabled() && cem.is_event_tracing_enabled());
 
   let _d1 = root.on::<DiagSync, _>(|_| Ok(()), opt_l("uncapped")).unwrap();
   let _d2 = root.once::<DiagSync, _>(|_| Ok(()), opt_l("once")).unwrap();
@@ -5680,30 +5496,29 @@ async fn emitter_diagnostic_getters_remaining_calls_scoped_fast_paths_and_reentr
   let _d6 = root.on_pattern("diag/*", |_| Ok(()), EventOptions::max_calls(2).with_label("wild2")).unwrap();
 
   let rem_of = |infos: &[ListenerInfo], lbl: &str| infos.iter().find(|i| i.label.as_deref() == Some(lbl)).map(|i| i.remaining_calls);
-  let infos = rem.listeners_of::<DiagSync>();
+  let infos = root.context().listeners_of::<DiagSync>();
   assert_eq!((rem_of(&infos, "uncapped"), rem_of(&infos, "once"), rem_of(&infos, "times3"), rem_of(&infos, "wild2")), (Some(None), Some(Some(1)), Some(Some(3)), Some(Some(2))));
   for info in &infos {
     assert_eq!(postcard_roundtrip(info).remaining_calls, info.remaining_calls);
   }
-  assert_eq!(rem_of(&rem.listeners_of::<DiagAsync>(), "async2"), Some(Some(2)));
+  assert_eq!(rem_of(&root.context().listeners_of::<DiagAsync>(), "async2"), Some(Some(2)));
 
-  rem.emit::<DiagSync>(&1).unwrap();
-  let infos = rem.listeners_of::<DiagSync>();
+  root.emit::<DiagSync>(&1).unwrap();
+  let infos = root.context().listeners_of::<DiagSync>();
   assert_eq!((rem_of(&infos, "uncapped"), rem_of(&infos, "once"), rem_of(&infos, "times3"), rem_of(&infos, "wild2")), (Some(None), None, Some(Some(2)), Some(Some(1))));
-  child.emitter().emit::<DiagSync>(&2).unwrap();
-  let infos = rem.listeners_of::<DiagSync>();
+  child.emit::<DiagSync>(&2).unwrap();
+  let infos = root.context().listeners_of::<DiagSync>();
   assert_eq!((rem_of(&infos, "times3"), rem_of(&infos, "wild2")), (Some(Some(1)), None));
-  rem.emit::<DiagSync>(&3).unwrap();
-  assert_eq!(rem_of(&rem.listeners_of::<DiagSync>(), "times3"), None);
+  root.emit::<DiagSync>(&3).unwrap();
+  assert_eq!(rem_of(&root.context().listeners_of::<DiagSync>(), "times3"), None);
 
-  rem.emit_async::<DiagAsync>(Arc::new(1)).await.unwrap();
-  assert_eq!(rem_of(&rem.listeners_of::<DiagAsync>(), "async2"), Some(Some(1)));
-  rem.emit_async::<DiagAsync>(Arc::new(2)).await.unwrap();
-  assert_eq!(rem_of(&rem.listeners_of::<DiagAsync>(), "async2"), None);
-  assert_eq!((rem.event_trace_report(), child.emitter().event_trace_report()), (root.event_trace_report(), child.event_trace_report()));
-  assert_eq!((rem.event_trace_report().dispatch_count(), child.emitter().event_trace_report().dispatch_count()), (5, 1));
+  root.emit_async::<DiagAsync>(Arc::new(1)).await.unwrap();
+  assert_eq!(rem_of(&root.context().listeners_of::<DiagAsync>(), "async2"), Some(Some(1)));
+  root.emit_async::<DiagAsync>(Arc::new(2)).await.unwrap();
+  assert_eq!(rem_of(&root.context().listeners_of::<DiagAsync>(), "async2"), None);
+  assert_eq!((root.event_trace_report().dispatch_count(), child.event_trace_report().dispatch_count()), (5, 1));
   root.set_event_tracing(false);
-  assert!(!rem.is_event_tracing_enabled());
+  assert!(!root.is_event_tracing_enabled());
 
   // 2. Scoped 1/2/Many sync, mut_sync, async, parallel, and mut_async isolation
   let r2 = Context::new();
@@ -5848,7 +5663,7 @@ async fn emitter_diagnostic_getters_remaining_calls_scoped_fast_paths_and_reentr
   r3.emit::<ReentEv>(&1).unwrap();
   r3.emit::<ReentWildEv>(&1).unwrap();
   assert_eq!((oh.load(Ordering::SeqCst), ih.load(Ordering::SeqCst), wh.load(Ordering::SeqCst)), (7, 1, 7));
-  assert!(r3.has_hooks_of::<ReentEv>() && r3.has_hooks_in_scope_of::<ReentEv>() && !r3.has_hooks_of::<ScSync1>());
+  assert!(r3.has_hooks_of::<ReentEv>() && !r3.has_hooks_of::<ScSync1>());
   r3.emit_with::<ScSync1>(move || {
     bc.fetch_add(1, Ordering::SeqCst);
     1
@@ -5891,16 +5706,15 @@ async fn emitter_trace_events_and_listener_observer_parity_ordering_panic_safety
 
   let root = RootHandle::new();
   let child = root.with_child_scope();
-  let emitter = child.emitter();
   let _d_root = root.on::<ObsSyncEv, _>(|_| Ok(()), opt_l("root-sync")).unwrap();
   let _d_child = child.on::<ObsSyncEv, _>(|_| Ok(()), opt_l("child-sync")).unwrap();
 
   {
     let session = root.trace_events();
-    assert!(emitter.is_event_tracing_enabled());
+    assert!(child.is_event_tracing_enabled());
     root.emit::<ObsSyncEv>(&1).unwrap();
-    emitter.emit::<ObsSyncEv>(&2).unwrap();
-    let child_report = emitter.event_trace_report();
+    child.emit::<ObsSyncEv>(&2).unwrap();
+    let child_report = child.event_trace_report();
     assert_eq!(child_report.dispatch_count(), 1);
     assert_eq!(child_report.called.len(), 1);
     assert_eq!(child_report.called[0].label.as_deref(), Some("child-sync"));
@@ -5908,11 +5722,11 @@ async fn emitter_trace_events_and_listener_observer_parity_ordering_panic_safety
     assert_eq!(report.dispatch_count(), 2);
     assert_eq!(report.called.len(), 3);
   }
-  assert!(!emitter.is_event_tracing_enabled());
+  assert!(!child.is_event_tracing_enabled());
 
   let log = log_new::<String>();
   root.set_event_listener_observer(RecordingObserver { log: Arc::clone(&log) });
-  assert!(root.has_event_listener_observer() && emitter.has_event_listener_observer());
+  assert!(root.has_event_listener_observer() && child.has_event_listener_observer());
   assert!(!root.is_event_tracing_enabled());
 
   let _d_wild = root.on_pattern("obs/*", |_| Ok(()), opt_pl(10, "wild")).unwrap();
@@ -6372,7 +6186,7 @@ async fn fast_paths_par_pending_cascade_bail_and_single_disposal_wildcard_churn(
 
 #[tokio::test]
 async fn introspection_parity_wildcard_postcard_mismatch_observer_and_ergonomics() {
-  use cordis_core::{EventListenerObserver, EventStreamOptions, ListenerEvent, ListenerInfo};
+  use cordis_core::{EventListenerObserver, ListenerEvent, ListenerInfo};
 
   cordis_core::event_key!(ParSyncEv => "parity/sync", u32);
   cordis_core::event_key!(ParSyncMismatch => "parity/sync", String);
@@ -6402,21 +6216,13 @@ async fn introspection_parity_wildcard_postcard_mismatch_observer_and_ergonomics
       Ok(())
     })
     .unwrap();
-  assert_eq!(root.listener_count_in_scope("scoped/mut"), 0);
-  assert_eq!(child.listener_count_in_scope("scoped/mut"), 1);
-  assert_eq!(sibling.listener_count_in_scope("scoped/mut"), 0);
-  assert_eq!(child.listener_count_in_scope_of::<ParMutEv>(), 1);
-  assert_eq!(sibling.listener_count_in_scope_of::<ParMutEv>(), 0);
-  assert!(child.event_names_in_scope().contains(&"scoped/mut".to_owned()));
-  assert!(!sibling.event_names_in_scope().contains(&"scoped/mut".to_owned()));
-
-  let child_em = child.emitter();
-  let sib_em = sibling.emitter();
-  assert_eq!(child_em.listener_count_in_scope("scoped/mut"), 1);
-  assert_eq!(child_em.listener_count_in_scope_of::<ParMutEv>(), 1);
-  assert_eq!(sib_em.listener_count_in_scope_of::<ParMutEv>(), 0);
-  assert!(child_em.event_names_in_scope().contains(&"scoped/mut".to_owned()));
-  assert!(!sib_em.event_names_in_scope().contains(&"scoped/mut".to_owned()));
+  assert_eq!(root.context().listener_count("scoped/mut"), 0);
+  assert_eq!(child.listener_count("scoped/mut"), 1);
+  assert_eq!(sibling.listener_count("scoped/mut"), 0);
+  assert_eq!(child.listener_count_of::<ParMutEv>(), 1);
+  assert_eq!(sibling.listener_count_of::<ParMutEv>(), 0);
+  assert!(child.event_names().contains(&"scoped/mut".to_owned()));
+  assert!(!sibling.event_names().contains(&"scoped/mut".to_owned()));
 
   let err_seen = Arc::new(Mutex::new(Vec::new()));
   let es = Arc::clone(&err_seen);
@@ -6426,8 +6232,8 @@ async fn introspection_parity_wildcard_postcard_mismatch_observer_and_ergonomics
       Ok(())
     })
     .unwrap();
-  child_em.report_error(CoreError::custom("emitter-reported"));
-  assert!(err_seen.lock().unwrap().iter().any(|m| m.contains("emitter-reported")));
+  child.report_error(CoreError::custom("child-reported"));
+  assert!(err_seen.lock().unwrap().iter().any(|m| m.contains("child-reported")));
 
   // 3. Observer enter/exit fired on mismatch (TraceAcc::record_mismatch)
   struct MismatchObs(Arc<Mutex<Vec<String>>>);
@@ -6491,16 +6297,6 @@ async fn introspection_parity_wildcard_postcard_mismatch_observer_and_ergonomics
   let w_async = root.wait_for_async_default::<ParAsyncEv>();
   root.emit_async::<ParAsyncEv>(Arc::new(88)).await.unwrap();
   assert_eq!(*w_async.await.unwrap(), 88);
-
-  let mut stream1 = root.stream::<ParSyncEv>(EventStreamOptions::default()).unwrap();
-  assert!(!stream1.is_closed());
-  stream1.close();
-  assert!(stream1.is_closed());
-
-  let stream2 = child.stream_default::<ParSyncEv>().unwrap();
-  assert!(!stream2.is_closed());
-  child.remove_all_listeners_in_scope_of::<ParSyncEv>();
-  assert!(stream2.is_closed());
 }
 
 #[test]
@@ -8833,73 +8629,6 @@ fn wave43a_tls_slot_topic_len_prevents_static_prefix_slice_aliasing() {
   assert_eq!(prefix_hits.load(Ordering::SeqCst), 6);
 }
 
-#[tokio::test(start_paused = true)]
-async fn wave43a_unpolled_child_block_async_stream_does_not_stall_root_dispatch() {
-  use cordis_core::{Component, EffectOutput, EventStreamOptions, OverflowPolicy};
-  use futures_util::StreamExt;
-
-  cordis_core::event_key!(StreamEv => "wave43a.stream.dos", AsyncMode, u32);
-
-  let root = RootHandle::new();
-  let child_ctx_slot = Arc::new(Mutex::new(None::<Context>));
-  let slot_cl = Arc::clone(&child_ctx_slot);
-  let child_fiber = root
-    .use_component(Component::new(move |ctx| {
-      *slot_cl.lock().unwrap() = Some(ctx.clone());
-      Ok(EffectOutput::None)
-    }))
-    .unwrap();
-  child_fiber.await_active().await.unwrap();
-  let child = child_ctx_slot.lock().unwrap().clone().unwrap();
-  let sibling_hits = cnt_new();
-  let sh = Arc::clone(&sibling_hits);
-  let _d_sib = root
-    .on_async_default::<StreamEv, _, _>(move |v| {
-      let sh = Arc::clone(&sh);
-      async move {
-        sh.fetch_add(*v as usize, Ordering::SeqCst);
-        Ok(())
-      }
-    })
-    .unwrap();
-
-  // 1. Unpolled child stream_async with BlockAsync + capacity 1 must not stall root dispatch.
-  let unpolled = child.stream_async::<StreamEv>(EventStreamOptions::default().with_capacity(1).with_overflow(OverflowPolicy::BlockAsync)).unwrap();
-  // 1st emit fills capacity 1.
-  root.emit_async::<StreamEv>(Arc::new(10)).await.unwrap();
-  // 2nd emit encounters full unpolled child buffer; under paused time, bounded wait times out & drops instead of deadlocking.
-  root.emit_async::<StreamEv>(Arc::new(20)).await.unwrap();
-  assert_eq!(sibling_hits.load(Ordering::SeqCst), 30);
-  assert_eq!(unpolled.dropped_count(), 1);
-  drop(unpolled);
-
-  // 2. Unpolled child stream_pattern with BlockAsync + capacity 1 must also not stall root dispatch.
-  let unpolled_wild = child.stream_pattern("wave43a.stream.*", EventStreamOptions::default().with_capacity(1).with_overflow(OverflowPolicy::BlockAsync)).unwrap();
-  root.emit_async::<StreamEv>(Arc::new(1)).await.unwrap();
-  root.emit_async::<StreamEv>(Arc::new(2)).await.unwrap();
-  assert_eq!(sibling_hits.load(Ordering::SeqCst), 33);
-  assert_eq!(unpolled_wild.dropped_count(), 1);
-  drop(unpolled_wild);
-
-  // 3. Actively polled child BlockAsync stream delivers every item with zero drops.
-  let mut polled = child.stream_async::<StreamEv>(EventStreamOptions::default().with_capacity(1).with_overflow(OverflowPolicy::BlockAsync)).unwrap();
-  let emit_task = tokio::spawn({
-    let root = root.clone();
-    async move {
-      for i in 1..=5u32 {
-        root.emit_async::<StreamEv>(Arc::new(i)).await.unwrap();
-      }
-    }
-  });
-  let mut got = Vec::new();
-  for _ in 0..5 {
-    got.push(*polled.next().await.unwrap());
-  }
-  emit_task.await.unwrap();
-  assert_eq!(got, vec![1, 2, 3, 4, 5]);
-  assert_eq!(polled.dropped_count(), 0);
-}
-
 #[test]
 fn wave43a_wildcard_flush_and_leading_wildcard_scaling() {
   cordis_core::event_key!(HitPref => "w43p-750/item", u32);
@@ -8953,20 +8682,18 @@ async fn wave43a_collect_all_sync_serial_and_parallel_dispatch() {
   cordis_core::event_key!(AsyncValEv => "wave43a.collect.async", AsyncMode, i32, String);
 
   let root = Context::new();
-  let emitter = root.emitter();
 
   // 1. Empty listeners return Ok(vec![]).
   assert_eq!(root.emit_collect::<SyncValEv>(&5).unwrap(), Vec::<i32>::new());
-  assert_eq!(emitter.emit_collect::<SyncValEv>(&5).unwrap(), Vec::<i32>::new());
   assert_eq!(root.serial_collect::<AsyncValEv>(Arc::new(5)).await.unwrap(), Vec::<String>::new());
-  assert_eq!(emitter.parallel_collect::<AsyncValEv>(Arc::new(5), 4).await.unwrap(), Vec::<String>::new());
+  assert_eq!(root.parallel_collect::<AsyncValEv>(Arc::new(5), 4).await.unwrap(), Vec::<String>::new());
 
   // 2. Sync emit_collect preserves lower-number-first priority order and handles once.
   let _d1 = root.on::<SyncValEv, _>(|v| Ok(*v + 10), opt_p(20)).unwrap();
   let _d2 = root.on::<SyncValEv, _>(|v| Ok(*v + 1), opt_p(5)).unwrap();
   let _d3 = root.once::<SyncValEv, _>(|v| Ok(*v + 5), opt_p(10)).unwrap();
   assert_eq!(root.emit_collect::<SyncValEv>(&100).unwrap(), vec![101, 105, 110]);
-  assert_eq!(emitter.emit_collect::<SyncValEv>(&100).unwrap(), vec![101, 110]);
+  assert_eq!(root.emit_collect::<SyncValEv>(&100).unwrap(), vec![101, 110]);
 
   // Unit output E::Output = () also works.
   let _du1 = root.on_default::<SyncUnitEv, _>(|_| Ok(())).unwrap();
@@ -9004,7 +8731,7 @@ async fn wave43a_collect_all_sync_serial_and_parallel_dispatch() {
     .unwrap();
   // In parallel_collect(concurrency = 2), p2 runs concurrently, unblocks p1, finishes BEFORE p1,
   // yet returned Vec preserves priority order [p1, p2]!
-  let par_out = emitter.parallel_collect::<AsyncValEv>(Arc::new(42), 2).await.unwrap();
+  let par_out = root.parallel_collect::<AsyncValEv>(Arc::new(42), 2).await.unwrap();
   assert_eq!(par_out, vec!["p1:42".to_owned(), "p2:42".to_owned()]);
 
   // Serial collect executes sequentially in priority order.
@@ -9035,7 +8762,7 @@ async fn wave43a_collect_all_sync_serial_and_parallel_dispatch() {
       opt_p(10),
     )
     .unwrap();
-  let ser_out = serial_ctx.emitter().serial_collect::<AsyncValEv>(Arc::new(7)).await.unwrap();
+  let ser_out = serial_ctx.serial_collect::<AsyncValEv>(Arc::new(7)).await.unwrap();
   assert_eq!(ser_out, vec!["s1:7".to_owned(), "s2:7".to_owned()]);
   assert_eq!(*order.lock().unwrap(), vec!["first", "second"]);
 

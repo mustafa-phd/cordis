@@ -34,7 +34,7 @@ use cordis_package_wasm::wasm_policy::is_forbidden_native_extension;
 #[cfg(all(feature = "json", feature = "server", feature = "http", feature = "template"))]
 use cordis_spec::SchemaType;
 #[cfg(all(feature = "json", feature = "server", feature = "http", feature = "template"))]
-use cordis_spec::schema::MAX_SCHEMA_DEPTH;
+const MAX_SCHEMA_DEPTH: usize = 128;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 #[cfg(feature = "builder")]
@@ -1493,7 +1493,7 @@ fn json_schema_export_cli_custom_depth_bounds_and_runtime_validate_parity() {
       && deep_raw.contains("\"items\": {}")
       && !deep_raw.contains("\"boolean\"")
   );
-  let deep_doc = deep.to_json_schema(Some("deep-plugin"), None);
+  let deep_doc = cordis_cli::to_json_schema(&deep, Some("deep-plugin"), None);
   let mut cur = &deep_doc;
   for _ in 0..MAX_SCHEMA_DEPTH {
     assert_eq!(cur.get("type"), Some(&cfg_val!("array")));

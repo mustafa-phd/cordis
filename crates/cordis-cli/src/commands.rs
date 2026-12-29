@@ -222,7 +222,7 @@ pub fn format_info(r: &InfoReport) -> String {
 }
 #[cfg(feature = "json")]
 pub fn export_schema_type_json_schema(schema: &SchemaType, title: Option<&str>, description: Option<&str>) -> Result<String, String> {
-  let doc = schema.to_json_schema(title, description);
+  let doc = crate::json_schema::to_json_schema(schema, title, description);
   let mut out = serde_json::to_string_pretty(&ConfigValueJson(&doc)).map_err(|e| e.to_string())?;
   out.push('\n');
   Ok(out)

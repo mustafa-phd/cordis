@@ -17,6 +17,8 @@ pub mod bridges;
 pub mod error;
 #[cfg(feature = "host")]
 pub mod limits;
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
+pub(crate) mod lru;
 #[cfg(feature = "host")]
 pub mod manifest;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]

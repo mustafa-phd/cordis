@@ -2,7 +2,6 @@
 
 mod eval;
 mod format;
-mod json_schema;
 pub mod schema;
 pub mod value;
 

@@ -1,6 +1,6 @@
 //! Zero-dependency TZif v2/v3 and POSIX timezone parser (WASM-compatible).
+use crate::civil_from_days;
 use crate::cron::{CUM_DAYS, CronError, MAX_TIMEZONE_BYTES, SECS_PER_DAY, check_utc_offset, cron_err, days_in_month_leap, de_bounded_string, div_euclid_pos, dow_from_days, is_leap_year};
-use cordis_core::civil_from_days;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::VecDeque;

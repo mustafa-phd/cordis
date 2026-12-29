@@ -111,9 +111,6 @@ impl RootHandle {
   pub fn into_context(self) -> Context {
     self.ctx
   }
-  pub fn fiber_context(&self, fiber: &Fiber) -> Option<Context> {
-    self.ctx.fiber_context(fiber)
-  }
 }
 
 #[derive(Clone)]

@@ -1,17 +1,18 @@
+use super::{ConfigValue, eq_loop, eq_objects};
 use crate::schema::{MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES};
 use serde::{Deserialize, Serialize};
-use std::{cell::Cell, cmp::Ordering, ops::Deref, slice, sync::Arc};
+use std::{cell::Cell, ops::Deref, slice, sync::Arc};
 const OBJECT_INDEX_THRESHOLD: usize = 8;
 const EMPTY_SLOT: u32 = u32::MAX;
 const SLOT_IDX_MASK: u32 = 0x00FF_FFFF;
 const SLOT_TAG_MASK: u32 = 0x7F00_0000;
-pub(super) const I64_MIN_F64: f64 = i64::MIN as f64;
+pub(crate) const I64_MIN_F64: f64 = i64::MIN as f64;
 #[inline(always)]
-pub(super) fn f64_as_exact_i64(f: f64) -> Option<i64> {
+pub(crate) fn f64_as_exact_i64(f: f64) -> Option<i64> {
   (f.is_finite() && (I64_MIN_F64..-I64_MIN_F64).contains(&f) && (f as i64) as f64 == f).then_some(f as i64)
 }
 #[inline(always)]
-fn wymix(a: u64, b: u64) -> u64 {
+pub(super) fn wymix(a: u64, b: u64) -> u64 {
   let r = u128::from(a).wrapping_mul(u128::from(b));
   (r as u64) ^ ((r >> 64) as u64)
 }
@@ -24,11 +25,11 @@ fn init_hash_seed() -> u64 {
   HASH_SEED.compare_exchange(0, s, Relaxed, Relaxed).map_or_else(|e| e, |_| s)
 }
 #[inline(always)]
-pub(super) fn hash_seed() -> u64 {
+pub(crate) fn hash_seed() -> u64 {
   let s = HASH_SEED.load(std::sync::atomic::Ordering::Relaxed);
   if s != 0 { s } else { init_hash_seed() }
 }
-pub(super) fn unique_hash_seed() -> u64 {
+pub(crate) fn unique_hash_seed() -> u64 {
   std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), hash_seed()) | 1
 }
 #[cold]
@@ -40,7 +41,7 @@ fn hash_str_long(b: &[u8], seed: u64) -> u64 {
   b.last_chunk::<16>().map_or(h, |c| mix16(c, h ^ (b.len() as u64)))
 }
 #[inline(always)]
-pub(super) fn hash_str_with_seed(s: &str, seed: u64) -> u64 {
+pub(crate) fn hash_str_with_seed(s: &str, seed: u64) -> u64 {
   let (b, len) = (s.as_bytes(), s.len());
   if len > 16 {
     return hash_str_long(b, seed);
@@ -57,20 +58,20 @@ pub(super) fn hash_str_with_seed(s: &str, seed: u64) -> u64 {
   wymix(a ^ 0xe703_7ed1_a0b4_28db, c ^ seed ^ 0x8ebc_6af0_9c88_c6e3 ^ (len as u64))
 }
 #[derive(Debug, Clone, Default)]
-pub(super) struct SlotTable(Box<[u32]>);
+pub(crate) struct SlotTable(pub(super) Box<[u32]>);
 impl SlotTable {
-  pub(super) fn with_capacity(entries: usize) -> Self {
+  pub(crate) fn with_capacity(entries: usize) -> Self {
     Self(vec![EMPTY_SLOT; entries.saturating_mul(10).div_ceil(7).max(8).next_power_of_two()].into_boxed_slice())
   }
   #[inline(always)]
-  pub(super) fn set_slot(&mut self, pos: usize, hash: u64, idx: usize) {
+  pub(crate) fn set_slot(&mut self, pos: usize, hash: u64, idx: usize) {
     self.0[pos] = (((hash >> 57) as u32) << 24) | (idx as u32 & SLOT_IDX_MASK);
   }
   #[inline(always)]
-  pub(super) fn get_hashed(&self, hash: u64, eq: impl FnMut(usize) -> bool) -> Option<usize> {
+  pub(crate) fn get_hashed(&self, hash: u64, eq: impl FnMut(usize) -> bool) -> Option<usize> {
     self.lookup_or_empty(hash, eq).ok()
   }
-  pub(super) fn build(len: usize, mut hash_at: impl FnMut(usize) -> u64) -> Self {
+  pub(crate) fn build(len: usize, mut hash_at: impl FnMut(usize) -> u64) -> Self {
     let mut t = Self::with_capacity(len);
     let (mask, slots) = (t.0.len() - 1, &mut *t.0);
     for i in 0..len {
@@ -128,12 +129,12 @@ impl SlotTable {
     slots[hole] = EMPTY_SLOT;
   }
   #[inline(always)]
-  pub(super) fn lookup_or_empty(&self, hash: u64, mut eq: impl FnMut(usize) -> bool) -> Result<usize, usize> {
+  pub(crate) fn lookup_or_empty(&self, hash: u64, mut eq: impl FnMut(usize) -> bool) -> Result<usize, usize> {
     let Ok(res) = self.probe::<(), std::convert::Infallible>(hash, &mut (), |_| Ok(()), |i, ()| Ok(eq(i)));
     res.map(|(_, i)| i)
   }
   #[inline(always)]
-  pub(super) fn try_lookup_or_empty<E>(&self, hash: u64, steps: &mut usize, step_err: impl FnOnce() -> E, eq: impl FnMut(usize, &mut usize) -> Result<bool, E>) -> Result<Result<usize, usize>, E> {
+  pub(crate) fn try_lookup_or_empty<E>(&self, hash: u64, steps: &mut usize, step_err: impl FnOnce() -> E, eq: impl FnMut(usize, &mut usize) -> Result<bool, E>) -> Result<Result<usize, usize>, E> {
     let mut step_err = Some(step_err);
     self
       .probe(
@@ -152,7 +153,7 @@ impl SlotTable {
   }
 }
 thread_local! { static SERDE_STATE: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) }; }
-pub(super) struct SerdeGuard(bool);
+pub(crate) struct SerdeGuard(bool);
 impl Drop for SerdeGuard {
   fn drop(&mut self) {
     _ = SERDE_STATE.try_with(|c| {
@@ -163,7 +164,7 @@ impl Drop for SerdeGuard {
 }
 impl SerdeGuard {
   #[inline(always)]
-  pub(super) fn enter<E>(node: bool, err: impl FnOnce(String) -> E) -> Result<Self, E> {
+  pub(crate) fn enter<E>(node: bool, err: impl FnOnce(String) -> E) -> Result<Self, E> {
     match SERDE_STATE.try_with(|c| {
       let (d, a, n) = c.get();
       if node { (n < MAX_SCHEMA_NODES).then(|| c.set((d, a + 1, n + 1))).is_some() } else { (d < MAX_SCHEMA_DEPTH).then(|| c.set((d + 1, a, n))).is_some() }
@@ -174,7 +175,7 @@ impl SerdeGuard {
     }
   }
 }
-pub(super) mod guarded {
+pub(crate) mod guarded {
   use super::*;
   pub(crate) fn serialize<T: Serialize + ?Sized, S: serde::Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error> {
     SerdeGuard::enter(false, serde::ser::Error::custom).and_then(|_g| v.serialize(s))
@@ -184,13 +185,13 @@ pub(super) mod guarded {
   }
 }
 #[derive(Debug, Clone)]
-struct ObjectData(Vec<(String, ConfigValue)>, SlotTable);
+pub(super) struct ObjectData(pub(super) Vec<(String, ConfigValue)>, pub(super) SlotTable);
 fn rebuild_index(entries: &[(String, ConfigValue)]) -> SlotTable {
   let seed = hash_seed();
   SlotTable::build(entries.len(), |i| hash_str_with_seed(&entries[i].0, seed))
 }
 #[derive(Debug, Clone, Default)]
-pub struct ConfigObject(Option<Arc<ObjectData>>);
+pub struct ConfigObject(pub(super) Option<Arc<ObjectData>>);
 impl ConfigObject {
   pub fn new() -> Self {
     Self(None)
@@ -212,7 +213,7 @@ impl ConfigObject {
     }
   }
   #[inline(always)]
-  pub(super) fn pos(&self, key: &str, hash: Option<u64>) -> Option<usize> {
+  pub(crate) fn pos(&self, key: &str, hash: Option<u64>) -> Option<usize> {
     self.pos_slot(key, hash).map(|(_, i)| i)
   }
   #[inline(always)]
@@ -224,14 +225,14 @@ impl ConfigObject {
     self.pos(key, None).is_some()
   }
   #[inline(always)]
-  fn ptr_eq(&self, other: &Self) -> bool {
+  pub(super) fn ptr_eq(&self, other: &Self) -> bool {
     matches!((&self.0, &other.0), (None, None)) || self.0.as_ref().zip(other.0.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b))
   }
   fn data_mut(&mut self) -> &mut ObjectData {
     Arc::make_mut(self.0.get_or_insert_with(|| Arc::new(ObjectData(Vec::with_capacity(4), SlotTable::default()))))
   }
   #[inline(always)]
-  pub(super) fn from_deduped(entries: Vec<(String, ConfigValue)>, index: Option<SlotTable>) -> Self {
+  pub(crate) fn from_deduped(entries: Vec<(String, ConfigValue)>, index: Option<SlotTable>) -> Self {
     if entries.is_empty() {
       Self(None)
     } else {
@@ -344,237 +345,4 @@ impl PartialEq for ConfigObject {
   fn eq(&self, other: &Self) -> bool {
     self.ptr_eq(other) || (self.len() == other.len() && eq_loop::<false>(&mut 0, |st, s| eq_objects::<false>(self, other, 0, s, st)) == Ok(true))
   }
-}
-impl PartialEq for ConfigValue {
-  fn eq(&self, other: &Self) -> bool {
-    deep_equal(self, other)
-  }
-}
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum PathSegment {
-  Key(String),
-  Index(usize),
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum ConfigValue {
-  Null,
-  Bool(bool),
-  Int(i64),
-  Float(f64),
-  String(String),
-  Array(#[serde(with = "guarded")] Vec<ConfigValue>),
-  Object(ConfigObject),
-}
-impl ConfigValue {
-  pub fn object(entries: impl Into<ConfigObject>) -> Self {
-    Self::Object(entries.into())
-  }
-  pub fn is_null(&self) -> bool {
-    matches!(self, Self::Null)
-  }
-  pub fn get(&self, key: &str) -> Option<&ConfigValue> {
-    self.as_object_ref()?.get(key)
-  }
-  pub fn spec_id(&self) -> Option<&str> {
-    self.get("id").and_then(Self::as_str).filter(|s| !s.is_empty())
-  }
-  pub fn spec_name(&self) -> Option<&str> {
-    self.get("name").and_then(Self::as_str)
-  }
-  pub fn as_f64(&self) -> Option<f64> {
-    if let Self::Float(v) = *self { Some(v) } else { self.as_i64().map(|v| v as f64) }
-  }
-  #[inline]
-  pub(super) fn kind_idx(&self) -> usize {
-    match self {
-      Self::Null => 0,
-      Self::Bool(_) => 1,
-      Self::Int(_) | Self::Float(_) => 2,
-      Self::String(_) => 3,
-      Self::Array(_) => 4,
-      Self::Object(_) => 5,
-    }
-  }
-  pub fn kind(&self) -> &'static str {
-    ["null", "boolean", "number", "string", "array", "object"][self.kind_idx()]
-  }
-  pub fn get_path(&self, path: &[PathSegment]) -> Option<&ConfigValue> {
-    path.iter().try_fold(self, |cur, seg| match seg {
-      PathSegment::Key(k) => cur.get(k),
-      PathSegment::Index(i) => cur.as_array()?.get(*i),
-    })
-  }
-  pub fn get_mut(&mut self, key: &str) -> Option<&mut ConfigValue> {
-    self.as_object_mut()?.get_mut(key)
-  }
-  pub fn set_field(&mut self, key: impl Into<String>, value: ConfigValue) {
-    _ = self.as_object_mut().map(|e| e.insert(key, value));
-  }
-}
-macro_rules! impl_cv_accessors {
-  ($(ref $m:ident -> $r:ty => $v:ident;)* $(copy $cm:ident -> $cr:ty => $cv:ident;)* $(mut $mm:ident -> $mr:ty => $mv:ident;)*) => {
-    impl ConfigValue {
-      $(pub fn $m(&self) -> Option<$r> { match self { Self::$v(v) => Some(v), _ => None } })*
-      $(pub fn $cm(&self) -> Option<$cr> { match self { Self::$cv(v) => Some(*v), _ => None } })*
-      $(pub fn $mm(&mut self) -> Option<$mr> { match self { Self::$mv(v) => Some(v), _ => None } })*
-    }
-  };
-}
-impl_cv_accessors! {
-  ref as_object_ref -> &ConfigObject => Object;
-  ref as_object -> &[(String, ConfigValue)] => Object;
-  ref as_array -> &[ConfigValue] => Array;
-  ref as_str -> &str => String;
-  copy as_bool -> bool => Bool;
-  copy as_i64 -> i64 => Int;
-  mut as_object_mut -> &mut ConfigObject => Object;
-  mut as_array_mut -> &mut Vec<ConfigValue> => Array;
-}
-macro_rules! impl_from_cv {
-  ($($t:ty => $v:ident $(.$m:ident())?),+ $(,)?) => {
-    $(impl From<$t> for ConfigValue { fn from(v: $t) -> Self { Self::$v(v $(.$m())?) } })+
-  };
-}
-impl_from_cv!(bool => Bool, i64 => Int, f64 => Float, String => String, &str => String.into(), Vec<ConfigValue> => Array, ConfigObject => Object);
-pub fn cmp_i64_f64(i: i64, f: f64) -> Option<Ordering> {
-  match f {
-    f if f.is_nan() => None,
-    f if f < I64_MIN_F64 => Some(Ordering::Greater),
-    f if f >= -I64_MIN_F64 => Some(Ordering::Less),
-    f => Some(i.cmp(&(f as i64))).filter(|&o| o != Ordering::Equal).or_else(|| 0.0_f64.partial_cmp(&(f - (f as i64) as f64))),
-  }
-}
-pub fn deep_equal(a: &ConfigValue, b: &ConfigValue) -> bool {
-  eq_pair::<false>(a, b, 0, &mut 0) == Ok(true)
-}
-pub(super) fn deep_equal_budgeted(a: &ConfigValue, b: &ConfigValue, depth: usize, steps: &mut usize) -> Result<bool, bool> {
-  eq_pair::<true>(a, b, depth, steps)
-}
-#[inline(always)]
-fn eq_pair<const BUDGETED: bool>(a: &ConfigValue, b: &ConfigValue, depth: usize, steps: &mut usize) -> Result<bool, bool> {
-  if BUDGETED {
-    if depth >= MAX_SCHEMA_DEPTH {
-      return Err(false);
-    }
-    if *steps == 0 {
-      return Err(true);
-    }
-    *steps -= 1;
-  }
-  eq_flat(a, b).map_or_else(|| eq_loop::<BUDGETED>(steps, |st, _| (st.push((a, b, depth)), Ok(true)).1), Ok)
-}
-#[inline(always)]
-fn eq_or_push<'a, const BUDGETED: bool>(a: &'a ConfigValue, b: &'a ConfigValue, next_d: usize, steps: &mut usize, st: &mut Vec<(&'a ConfigValue, &'a ConfigValue, usize)>) -> Result<bool, bool> {
-  if BUDGETED {
-    if *steps == 0 {
-      return Err(true);
-    }
-    *steps -= 1;
-  }
-  eq_flat(a, b).map_or_else(|| if BUDGETED && next_d >= MAX_SCHEMA_DEPTH { Err(false) } else { (st.push((a, b, next_d)), Ok(true)).1 }, Ok)
-}
-#[inline(always)]
-fn eq_flat(a: &ConfigValue, b: &ConfigValue) -> Option<bool> {
-  use ConfigValue as V;
-  match (a, b) {
-    (V::Null, V::Null) => Some(true),
-    (V::Bool(x), V::Bool(y)) => Some(x == y),
-    (V::Int(x), V::Int(y)) => Some(x == y),
-    (V::Float(x), V::Float(y)) => Some((x.is_nan() && y.is_nan()) || x == y),
-    (V::Int(x), V::Float(y)) | (V::Float(y), V::Int(x)) => Some(cmp_i64_f64(*x, *y) == Some(Ordering::Equal)),
-    (V::String(x), V::String(y)) => Some(x == y),
-    (V::Array(x), V::Array(y)) => (x.len() != y.len() || x.is_empty()).then_some(x.is_empty() && y.is_empty()),
-    (V::Object(x), V::Object(y)) => x.ptr_eq(y).then_some(true).or_else(|| (x.len() != y.len() || x.is_empty()).then_some(x.is_empty() && y.is_empty())),
-    _ => Some(false),
-  }
-}
-#[inline]
-fn eq_objects<'a, const BUDGETED: bool>(x: &'a ConfigObject, y: &'a ConfigObject, next_d: usize, steps: &mut usize, st: &mut Vec<(&'a ConfigValue, &'a ConfigValue, usize)>) -> Result<bool, bool> {
-  let (xs, ys, mut i) = (x.as_slice(), y.as_slice(), 0);
-  while i < xs.len() && ys[i].0.as_bytes() == xs[i].0.as_bytes() {
-    if !eq_or_push::<BUDGETED>(&xs[i].1, &ys[i].1, next_d, steps, st)? {
-      return Ok(false);
-    }
-    i += 1;
-  }
-  match y.0.as_deref() {
-    _ if i == xs.len() => Ok(true),
-    Some(yd) if !yd.1.0.is_empty() => {
-      let seed = hash_seed();
-      for (k, v) in &xs[i..] {
-        let Some(j) = yd.1.get_hashed(hash_str_with_seed(k, seed), |j| yd.0[j].0.as_bytes() == k.as_bytes()) else { return Ok(false) };
-        if !eq_or_push::<BUDGETED>(v, &yd.0[j].1, next_d, steps, st)? {
-          return Ok(false);
-        }
-      }
-      Ok(true)
-    }
-    _ => {
-      for (k, v) in &xs[i..] {
-        let Some((_, yv)) = ys.iter().find(|(yk, _)| yk.as_bytes() == k.as_bytes()) else { return Ok(false) };
-        if !eq_or_push::<BUDGETED>(v, yv, next_d, steps, st)? {
-          return Ok(false);
-        }
-      }
-      Ok(true)
-    }
-  }
-}
-#[inline(never)]
-fn eq_loop<'a, const BUDGETED: bool>(steps: &mut usize, first: impl FnOnce(&mut Vec<(&'a ConfigValue, &'a ConfigValue, usize)>, &mut usize) -> Result<bool, bool>) -> Result<bool, bool> {
-  let mut st = Vec::new();
-  if !first(&mut st, steps)? {
-    return Ok(false);
-  }
-  while let Some((a, b, cur_d)) = st.pop() {
-    let next_d = cur_d + 1;
-    let ok = match (a, b) {
-      (ConfigValue::Array(x), ConfigValue::Array(y)) => {
-        for (p, q) in x.iter().zip(y) {
-          if !eq_or_push::<BUDGETED>(p, q, next_d, steps, &mut st)? {
-            return Ok(false);
-          }
-        }
-        true
-      }
-      (ConfigValue::Object(x), ConfigValue::Object(y)) => eq_objects::<BUDGETED>(x, y, next_d, steps, &mut st)?,
-      _ => false,
-    };
-    if !ok {
-      return Ok(false);
-    }
-  }
-  Ok(true)
-}
-pub(super) fn hash_config_value_budgeted(v: &ConfigValue, depth: usize, seed: u64, steps: &mut usize) -> Result<u64, bool> {
-  if depth >= MAX_SCHEMA_DEPTH {
-    return Err(false);
-  }
-  if *steps == 0 {
-    return Err(true);
-  }
-  *steps -= 1;
-  let hi = |i: i64| wymix(0x3002 ^ seed, i as u64);
-  Ok(match v {
-    ConfigValue::Null => wymix(0x1001, seed),
-    ConfigValue::Bool(b) => wymix(0x2000 | u64::from(*b), seed),
-    ConfigValue::Int(i) => hi(*i),
-    ConfigValue::Float(f) if f.is_nan() => wymix(0x3001, seed),
-    ConfigValue::Float(f) => f64_as_exact_i64(*f).map_or_else(|| wymix(0x3003 ^ seed, f.to_bits()), hi),
-    ConfigValue::String(s) => wymix(0x4001, hash_str_with_seed(s, seed)),
-    ConfigValue::Array(items) => {
-      let mut h = wymix(0x5001 ^ seed, items.len() as u64);
-      for it in items {
-        h = wymix(h ^ 0x9e37_79b9_7f4a_7c15, hash_config_value_budgeted(it, depth + 1, seed, steps)?);
-      }
-      h
-    }
-    ConfigValue::Object(o) => {
-      let mut acc = 0u64;
-      for (k, val) in o.as_slice() {
-        acc = acc.wrapping_add(wymix(hash_str_with_seed(k, seed) ^ 0x6001, hash_config_value_budgeted(val, depth + 1, seed, steps)?));
-      }
-      wymix(0x6002 ^ seed ^ (o.len() as u64), acc)
-    }
-  })
 }
