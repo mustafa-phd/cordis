@@ -3,7 +3,7 @@ use super::{ActiveGuard, DispatchSnapshot, Res, RouteEntry, RouteNext, RouteOut,
 #[cfg(feature = "compression")]
 use crate::http::compression::{BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, apply_compression_headers, select_compression};
 use crate::request::{MatchedParams, Request};
-use crate::response::{FinalizedBody, HttpResponseData, NativeBody, Response};
+use crate::response::{FinalizedBody, HttpResponseData, NativeBody, Response, ResponseInfo};
 use crate::{Headers, NativeBytes, events::*, protocol::*};
 use bytes::Bytes;
 use futures_util::FutureExt;
@@ -134,6 +134,8 @@ pub(super) async fn execute_http_pipeline_native(state: &Arc<ServerState>, snap:
   if let Some(early) = check_early_reject_native(state, hbytes) {
     return early;
   }
+  let has_on_response = state.flags.has_on_response.load(Ordering::Acquire);
+  let started_at = has_on_response.then(Instant::now);
   let has_headers = !req.headers().is_empty();
   req.attach_context(
     state.flags.has_app_state.load(Ordering::Acquire).then_some(&snap.app_state),
@@ -190,6 +192,14 @@ pub(super) async fn execute_http_pipeline_native(state: &Arc<ServerState>, snap:
     apply_response_compression(&state.config.compression, ae.as_deref(), &mut data, &mut native).await;
     if let (None, FinalizedBody::Stream { content_length, .. }) = (&native, &mut data.body) {
       *content_length = content_length.or_else(|| single_content_length(&data.headers));
+    }
+  }
+  if has_on_response && !snap.global_hooks.on_response.is_empty() {
+    let latency = started_at.map_or(Duration::ZERO, |t| t.elapsed());
+    let request_id = state.request_id_header.as_ref().and_then(|h| data.headers.get_ntex_first(h)).or_else(|| req_id_val.as_ref().and_then(|v| v.to_str().ok())).map(Arc::<str>::from);
+    let info = ResponseInfo::new(data.status, latency, request_id, req.matched_route().map(Arc::<str>::from), Arc::<str>::from(req.path()), Arc::new(data.headers.clone()));
+    for h in snap.global_hooks.on_response.iter() {
+      let _ = AssertUnwindSafe(h(req.clone(), info.clone())).catch_unwind().await;
     }
   }
   (data, native)
@@ -394,26 +404,22 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchS
   let (has_route_check, mut all_bailed) = (state.ctx.has_hooks_of::<ServerRouteCheckEvent>(), false);
   let out = match snap.routes.lookup(req.method(), req.path(), has_route_check) {
     RouteLookup::Single(entry, params) => {
-      let has_params = params.is_some();
-      let req_for_route = if entry.2.is_some() { req.with_step(params.map(Arc::new), None, entry.2.clone()) } else { params.map_or_else(|| req.clone(), |p| req.with_params(p)) };
-      if has_route_check && route_bailed(state, req_for_route.clone(), &entry.0) {
-        all_bailed = true;
-        None
-      } else {
-        struct ErrParamsGuard<'a>(&'a Request, Option<Request>);
-        impl Drop for ErrParamsGuard<'_> {
-          fn drop(&mut self) {
-            if let Some(ref src) = self.1 {
-              self.0.persist_step_params(src);
-            }
-          }
+      if has_route_check {
+        let params_arc = params.map(Arc::new);
+        let check_req = if params_arc.is_some() || entry.2.is_some() { req.with_step(params_arc.clone(), None, entry.2.clone()) } else { req.clone() };
+        if route_bailed(state, check_req.clone(), &entry.0) {
+          all_bailed = true;
+          None
+        } else {
+          let _g = apply_route_request_overrides(req, state, &entry.0.options);
+          req.set_matched(&entry.0, params_arc);
+          with_route_timeout_mut(entry.0.options.timeout_ms, dl, call_route_entry(state, entry, check_req, res, noop_next())).await?
         }
-        let mut pg = ErrParamsGuard(req, has_params.then(|| req_for_route.clone()));
+      } else {
         let _g = apply_route_request_overrides(req, state, &entry.0.options);
-        req.set_matched_route(&entry.0);
-        let out = with_route_timeout_mut(entry.0.options.timeout_ms, dl, call_route_entry(state, entry, req_for_route, res, noop_next())).await?;
-        pg.1 = None;
-        out
+        req.set_matched(&entry.0, params.map(Arc::new));
+        let req_for_route = if entry.2.is_some() { req.with_scoped_state(entry.2.clone()) } else { req.clone() };
+        with_route_timeout_mut(entry.0.options.timeout_ms, dl, call_route_entry(state, entry, req_for_route, res, noop_next())).await?
       }
     }
     RouteLookup::Matched(matched) => {
@@ -501,8 +507,25 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
       Arc::new(move || run_chain(Arc::clone(&n), idx + 1))
     };
     ctx.5.store(true, Ordering::Release);
+    struct ChainPersistGuard<'a> {
+      req: &'a Request,
+      route: &'a Arc<RouteDescriptor>,
+      params: Option<&'a Arc<MatchedParams>>,
+      armed: bool,
+    }
+    impl Drop for ChainPersistGuard<'_> {
+      fn drop(&mut self) {
+        if self.armed {
+          self.req.set_matched(self.route, self.params.cloned());
+        }
+      }
+    }
+    let mut persist = ChainPersistGuard { req: &ctx.1, route: &entry.0, params: params.as_ref(), armed: true };
     let result = with_route_timeout(entry.0.options.timeout_ms, dl, call_route_entry(state, entry, ctx.1.with_step(params.clone(), Some(Arc::clone(&entry.0)), entry.2.clone()), res, next)).await;
-    (result.is_err() || matches!(result, Ok(Some(_))) || res.is_finalized()).then(|| ctx.1.set_matched_route(&entry.0));
+    if !(result.is_err() || matches!(result, Ok(Some(_))) || res.is_finalized()) {
+      persist.armed = false;
+    }
+    drop(persist);
     result
   })
 }

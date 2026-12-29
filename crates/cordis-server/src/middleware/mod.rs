@@ -1,4 +1,4 @@
-//! Feature-gated server middlewares: `acl`, `cors`, `forwarded`, `rate_limit`, `static_files`.
+//! Server middlewares: built-in `tracing` and feature-gated `acl`, `cors`, `forwarded`, `rate_limit`, `static_files`.
 
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "acl", feature = "cors", feature = "rate-limit")))]
 macro_rules! on_request {
@@ -16,3 +16,4 @@ pub mod forwarded;
 pub mod rate_limit;
 #[cfg(feature = "static-files")]
 pub mod static_files;
+pub mod tracing;

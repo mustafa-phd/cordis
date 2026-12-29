@@ -2,7 +2,7 @@ mod dispatch;
 mod ntex;
 pub(crate) mod router;
 use crate::request::{AppStateMap, Request, RoutePath};
-use crate::response::{HttpResponseData, Response};
+use crate::response::{HttpResponseData, Response, ResponseInfo};
 #[cfg(feature = "tls")]
 use crate::tls::build_ntex_tls_server_config;
 use crate::{extract::Handler, protocol::*, wasm::*};
@@ -21,12 +21,14 @@ type Res<T = ()> = Result<T, ServerError>;
 type RouteRes = Res<Arc<HttpRoute>>;
 type RouteOut = BoxFuture<'static, Res<Option<HttpResponseData>>>;
 type OnSendOut = BoxFuture<'static, Res>;
+type OnResponseOut = BoxFuture<'static, ()>;
 type RouteEntry = (Arc<RouteDescriptor>, HttpMiddleware, Option<Arc<AppStateMap>>);
 type FallbackEntry = (Arc<RouteDescriptor>, HttpMiddleware, Option<Arc<AppStateMap>>);
 type NtexRuntime = (::ntex::server::Server, ::ntex::rt::System, Option<std::thread::JoinHandle<()>>);
 type PreHook = Arc<dyn Fn(Request, Response) -> RouteOut + Send + Sync + 'static>;
 type OnSendHook = Arc<dyn Fn(Request, Response) -> OnSendOut + Send + Sync + 'static>;
 type OnErrorHook = Arc<dyn Fn(ServerError, Request, Response) -> OnSendOut + Send + Sync + 'static>;
+type OnResponseHook = Arc<dyn Fn(Request, ResponseInfo) -> OnResponseOut + Send + Sync + 'static>;
 pub type RouteNext = Arc<dyn Fn() -> RouteOut + Send + Sync + 'static>;
 pub type HttpMiddleware = Arc<dyn Fn(Request, Response, RouteNext) -> RouteOut + Send + Sync + 'static>;
 
@@ -91,6 +93,7 @@ struct GlobalHookSnapshot {
   middlewares: Arc<[HttpMiddleware]>,
   on_send: Arc<[OnSendHook]>,
   on_error: Arc<[OnErrorHook]>,
+  on_response: Arc<[OnResponseHook]>,
 }
 #[derive(Default)]
 struct GlobalHooks {
@@ -98,6 +101,7 @@ struct GlobalHooks {
   middlewares: Vec<(u64, HttpMiddleware)>,
   on_send: Vec<(u64, OnSendHook)>,
   on_error: Vec<(u64, OnErrorHook)>,
+  on_response: Vec<(u64, OnResponseHook)>,
 }
 #[derive(Clone, Default)]
 struct DispatchSnapshot {
@@ -126,6 +130,7 @@ struct ServerFlags {
   has_app_state: AtomicBool,
   has_global_hooks: AtomicBool,
   has_error_hooks: AtomicBool,
+  has_on_response: AtomicBool,
   has_fallbacks: AtomicBool,
   has_route_timeout_override: AtomicBool,
   dispatch_dirty: AtomicBool,
@@ -161,9 +166,16 @@ impl ServerState {
     fn to_arc<T: Clone>(v: &[(u64, T)]) -> Arc<[T]> {
       v.iter().map(|(_, h)| h.clone()).collect()
     }
-    next.global_hooks = Arc::new(GlobalHookSnapshot { pre_handlers: to_arc(&g.pre_handlers), middlewares: to_arc(&g.middlewares), on_send: to_arc(&g.on_send), on_error: to_arc(&g.on_error) });
+    next.global_hooks = Arc::new(GlobalHookSnapshot {
+      pre_handlers: to_arc(&g.pre_handlers),
+      middlewares: to_arc(&g.middlewares),
+      on_send: to_arc(&g.on_send),
+      on_error: to_arc(&g.on_error),
+      on_response: to_arc(&g.on_response),
+    });
     self.flags.has_global_hooks.store(!g.pre_handlers.is_empty() || !g.middlewares.is_empty() || !g.on_send.is_empty(), Ordering::Release);
     self.flags.has_error_hooks.store(!g.on_error.is_empty() || !m.error_hooks.items.is_empty(), Ordering::Release);
+    self.flags.has_on_response.store(!g.on_response.is_empty(), Ordering::Release);
   }
   fn remove_global_hook(&self, id: u64) {
     self.update_dispatch(|m, next| {
@@ -171,6 +183,7 @@ impl ServerState {
       m.global_hooks.middlewares.retain(|(hid, _)| *hid != id);
       m.global_hooks.on_send.retain(|(hid, _)| *hid != id);
       m.global_hooks.on_error.retain(|(hid, _)| *hid != id);
+      m.global_hooks.on_response.retain(|(hid, _)| *hid != id);
       m.error_hooks_dirty |= m.error_hooks.remove(id);
       self.sync_hook_flags(m, next);
     })
@@ -486,6 +499,12 @@ impl Server {
   pub fn on_error<F: Fn(ServerError, Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static>(&self, ctx: &Context, h: F) -> Res<Arc<ServerHookHandle>> {
     self.register_global_hook(ctx, "server.on_error", |hooks, id| hooks.on_error.push((id, Arc::new(move |err, req, res| Box::pin(h(err, req, res))))))
   }
+  pub fn on_response<F: Fn(Request, ResponseInfo) -> Fut + Send + Sync + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, h: F) -> Res<Arc<ServerHookHandle>> {
+    self.register_global_hook(ctx, "server.on_response", |hooks, id| hooks.on_response.push((id, Arc::new(move |req, info| Box::pin(h(req, info))))))
+  }
+  pub(crate) fn noop_hook_handle(&self) -> Arc<ServerHookHandle> {
+    Arc::new(ServerHookHandle { id: 0, state: Arc::clone(&self.state), disposed: AtomicBool::new(true) })
+  }
   pub fn set_state<T: Send + Sync + 'static>(&self, value: T) -> Option<Arc<T>> {
     self.mutate_state(|m| m.insert(TypeId::of::<T>(), Arc::new(value)))
   }
@@ -606,7 +625,7 @@ impl Server {
       let mut m = lock(&self.state.dispatch_write);
       let pair = (std::mem::take(&mut *m), std::mem::replace(&mut *write(&self.state.dispatch_pub), Arc::new(DispatchSnapshot::default())));
       let f = &self.state.flags;
-      [&f.has_app_state, &f.has_global_hooks, &f.has_error_hooks, &f.has_fallbacks, &f.dispatch_dirty].into_iter().for_each(|fl| fl.store(false, Ordering::Release));
+      [&f.has_app_state, &f.has_global_hooks, &f.has_error_hooks, &f.has_on_response, &f.has_fallbacks, &f.dispatch_dirty].into_iter().for_each(|fl| fl.store(false, Ordering::Release));
       self.state.ids.dispatch_ver.fetch_add(1, Ordering::Release);
       pair
     });

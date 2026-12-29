@@ -133,6 +133,54 @@ impl ResponseTrailers {
     f(lock(&self.inner).as_ref())
   }
 }
+#[derive(Debug, Clone)]
+pub struct ResponseInfo {
+  status: u16,
+  latency: std::time::Duration,
+  request_id: Option<Arc<str>>,
+  matched_route: Option<Arc<str>>,
+  path: Arc<str>,
+  headers: Arc<Headers>,
+}
+impl ResponseInfo {
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn new(status: u16, latency: std::time::Duration, request_id: Option<Arc<str>>, matched_route: Option<Arc<str>>, path: Arc<str>, headers: Arc<Headers>) -> Self {
+    Self { status, latency, request_id, matched_route, path, headers }
+  }
+  #[inline]
+  pub fn status(&self) -> u16 {
+    self.status
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  #[inline]
+  pub fn status_code(&self) -> ntex::http::StatusCode {
+    ntex::http::StatusCode::from_u16(self.status).unwrap_or(ntex::http::StatusCode::INTERNAL_SERVER_ERROR)
+  }
+  #[inline]
+  pub fn latency(&self) -> std::time::Duration {
+    self.latency
+  }
+  #[inline]
+  pub fn request_id(&self) -> Option<&str> {
+    self.request_id.as_deref()
+  }
+  #[inline]
+  pub fn matched_route(&self) -> Option<&str> {
+    self.matched_route.as_deref()
+  }
+  #[inline]
+  pub fn path(&self) -> &str {
+    &self.path
+  }
+  #[inline]
+  pub fn headers(&self) -> &Headers {
+    &self.headers
+  }
+  #[inline]
+  pub fn header(&self, name: &str) -> Option<Cow<'_, str>> {
+    self.headers.get_joined(name)
+  }
+}
 pub struct HttpResponseData {
   pub status: u16,
   pub status_text: Option<String>,
