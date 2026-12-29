@@ -881,9 +881,7 @@ async fn multipart_streaming_fault_empty_yield_chunk_and_quoted_boundaries() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn tls_der_parse_error_proxy_zeroize_bounds_and_connect_auth_handshake() {
-  use cordis_http::{HttpConfig, HttpErrorCode, ProxyConfig, ResolvedProxy};
-  use tokio::io::{AsyncReadExt, AsyncWriteExt};
-  use tokio::net::TcpListener;
+  use cordis_http::{ProxyConfig, ResolvedProxy};
   use url::Url;
   use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -910,7 +908,7 @@ async fn tls_der_parse_error_proxy_zeroize_bounds_and_connect_auth_handshake() {
   // TLS DER parse-error handling
   #[cfg(feature = "tls")]
   {
-    use cordis_http::{ClientIdentity, HttpTlsConfig, build_rustls_client_config};
+    use cordis_http::{ClientIdentity, HttpErrorCode, HttpTlsConfig, build_rustls_client_config};
     let bad_der_tls = HttpTlsConfig::new().with_client_identity(ClientIdentity::from_der(vec![vec![0x30, 0x82, 0x01, 0x01]], vec![0xDE, 0xAD, 0xBE, 0xEF]));
     let err = build_rustls_client_config(&bad_der_tls, vec![b"http/1.1".to_vec()]).unwrap_err();
     assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
@@ -920,6 +918,10 @@ async fn tls_der_parse_error_proxy_zeroize_bounds_and_connect_auth_handshake() {
   // Authenticated CONNECT proxy handshake (verifying Zeroizing wire request buffer sends Proxy-Authorization)
   #[cfg(feature = "tls")]
   {
+    use cordis_http::{HttpConfig, HttpErrorCode};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = listener.local_addr().unwrap();
     let seen_req = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
