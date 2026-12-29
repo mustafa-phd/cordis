@@ -11,7 +11,8 @@ use notify::{
 };
 use std::{
   borrow::Cow,
-  collections::{BTreeMap, VecDeque},
+  cmp::Reverse,
+  collections::{BTreeMap, BinaryHeap, VecDeque},
   ffi::{OsStr, OsString},
   ops::Bound,
   path::{Path, PathBuf},
@@ -27,6 +28,7 @@ use url::Url;
 const MAX_DEBOUNCE_PENDING: usize = 16_384;
 const MAX_KNOWN_DIRS: usize = 16_384;
 const MAX_SEED_DEPTH: usize = 32;
+const HUB_CHANNEL_CAPACITY: usize = 4_096;
 
 fn path_url(p: &Path, is_dir: bool) -> Result<Url, ()> {
   if is_dir { Url::from_directory_path(p) } else { Url::from_file_path(p) }
@@ -85,9 +87,10 @@ fn stat_path(conf: Option<&ConfinedRoot>, path: &Path, url: &Url) -> (Option<(bo
   (meta, is_dir)
 }
 
-enum Msg {
+enum HubMsg {
   Ev(notify::Result<Event>),
-  Stop,
+  Overflow,
+  Wake,
 }
 struct GenQueue<T> {
   queue: VecDeque<T>,
@@ -188,7 +191,8 @@ impl DebounceQueue {
   }
 }
 
-struct Worker {
+struct Subscriber {
+  id: u64,
   root: PathBuf,
   is_file: bool,
   recursive: bool,
@@ -197,20 +201,25 @@ struct Worker {
   conf: Option<ConfinedRoot>,
   debounce: Duration,
   deb: DebounceQueue,
+  scheduled_due: Option<Instant>,
   known_dirs: KnownDirs,
-  nw: Arc<Mutex<Option<RecommendedWatcher>>>,
   weak: Weak<Watcher>,
-  stop: Arc<AtomicBool>,
+  last_refresh_gen: u64,
+  last_refresh_ok: bool,
 }
-impl Worker {
-  fn stopped(&self) -> bool {
-    self.stop.load(Ordering::Acquire)
+struct DispatchCtx<'a> {
+  kind: EventKind,
+  both_dst: Option<&'a Path>,
+  batch_gen: u64,
+  now: Instant,
+  shutdown: &'a AtomicBool,
+}
+impl Subscriber {
+  fn os_recursive(&self) -> bool {
+    !self.is_file && self.recursive
   }
   fn alive(&self) -> Option<Arc<Watcher>> {
     self.weak.upgrade().filter(|w| !w.is_closed())
-  }
-  fn seed_dir(&mut self, w: &Watcher, dir: &Path) {
-    self.seed_from(w, dir.to_path_buf(), dir.strip_prefix(&self.root).map_or(0, |r| r.components().count()));
   }
   fn filter_ok(&self, cand: &Path, is_dir: Option<bool>) -> bool {
     self.is_file
@@ -221,11 +230,14 @@ impl Worker {
         })
       })
   }
-  fn seed_from(&mut self, w: &Watcher, start: PathBuf, start_depth: usize) {
+  fn seed_dir(&mut self, w: &Watcher, dir: &Path, shutdown: &AtomicBool) {
+    self.seed_from(w, dir.to_path_buf(), dir.strip_prefix(&self.root).map_or(0, |r| r.components().count()), shutdown);
+  }
+  fn seed_from(&mut self, w: &Watcher, start: PathBuf, start_depth: usize, shutdown: &AtomicBool) {
     let max_depth = if self.recursive { MAX_SEED_DEPTH } else { 1 };
     let mut queue = VecDeque::from([(start, start_depth)]);
     while let Some((dir, depth)) = queue.pop_front() {
-      if self.stopped() || self.known_dirs.entries.len() >= MAX_KNOWN_DIRS || depth >= max_depth {
+      if shutdown.load(Ordering::Acquire) || w.is_closed() || self.known_dirs.entries.len() >= MAX_KNOWN_DIRS || depth >= max_depth {
         break;
       }
       let subdirs: Vec<PathBuf> = if let Some(cs) = self.conf.as_ref() {
@@ -242,132 +254,472 @@ impl Worker {
         rd.flatten().filter_map(|e| e.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()).then(|| e.path())).collect()
       };
       for p in subdirs {
-        if self.stopped() || self.known_dirs.entries.len() >= MAX_KNOWN_DIRS {
+        if shutdown.load(Ordering::Acquire) || w.is_closed() || self.known_dirs.entries.len() >= MAX_KNOWN_DIRS {
           break;
         }
         (self.filter_ok(&p, None) && self.known_dirs.insert(p.clone()) && depth + 1 < max_depth).then(|| queue.push_back((p, depth + 1)));
       }
     }
   }
-  fn handle(&mut self, res: notify::Result<Event>, refresh_state: &mut Option<bool>, now: Instant) -> bool {
-    let Some(w) = self.alive() else { return false };
-    let ev = match res {
-      Ok(ev) => ev,
-      Err(e) => return (w.emit_error(notify_err(e, w.url())), true).1,
-    };
-    if map_event_kind(&ev.kind).is_none() {
-      return true;
+  fn handle_path(&mut self, p: &Path, idx: usize, ctx: &DispatchCtx<'_>) -> Result<Option<Instant>, ()> {
+    let Some(w) = self.alive() else { return Err(()) };
+    if if self.is_file {
+      p.parent() != Some(self.root.as_path()) || self.target_file.as_deref() != p.file_name()
+    } else {
+      p.file_name().and_then(OsStr::to_str).is_some_and(is_temporary_file)
+        || !p.starts_with(&self.root)
+        || (!self.recursive && p != self.root && p.parent() != Some(self.root.as_path()))
+        || !self.filter_ok(p, None)
+    } {
+      return Ok(None);
+    }
+    if let Some(cs) = self.conf.as_mut() {
+      if self.last_refresh_gen != ctx.batch_gen {
+        self.last_refresh_gen = ctx.batch_gen;
+        self.last_refresh_ok = cs.refresh(w.url()).is_ok();
+      }
+      if !self.last_refresh_ok {
+        return Ok(None);
+      }
+    }
+    let (meta, is_dir) = stat_path(self.conf.as_ref(), p, w.url());
+    if meta.is_some_and(|(f, d, s)| !f && !d && !s) {
+      return Ok(None);
     }
     let pol = w.policy().map(Arc::as_ref);
-    let both_dst = matches!(ev.kind, EventKind::Modify(MK::Name(RM::Both))).then(|| ev.paths.get(1).cloned()).flatten();
-    for (idx, p) in ev.paths.into_iter().enumerate() {
-      if self.stopped() {
-        return false;
-      }
-      if if self.is_file {
-        p.parent() != Some(self.root.as_path()) || self.target_file.as_deref() != p.file_name()
-      } else {
-        p.file_name().and_then(OsStr::to_str).is_some_and(is_temporary_file)
-          || !p.starts_with(&self.root)
-          || (!self.recursive && p != self.root && p.parent() != Some(self.root.as_path()))
-          || !self.filter_ok(&p, None)
-      } {
-        continue;
-      }
-      if let Some(cs) = self.conf.as_mut()
-        && !*refresh_state.get_or_insert_with(|| cs.refresh(w.url()).is_ok())
-      {
-        return true;
-      }
-      let (meta, is_dir) = stat_path(self.conf.as_ref(), &p, w.url());
-      if meta.is_some_and(|(f, d, s)| !f && !d && !s) {
-        continue;
-      }
-      let is_both_src = idx == 0 && matches!(ev.kind, EventKind::Modify(MK::Name(RM::Both)));
-      let both_dst_is_dir = is_both_src && both_dst.as_deref().is_some_and(|dst| stat_path(self.conf.as_ref(), dst, w.url()).1);
-      let kind = if is_both_src { EventKind::Modify(MK::Name(RM::From)) } else { ev.kind };
-      let was_dir = (!self.is_file && p == self.root) || self.known_dirs.entries.contains_key(&p) || both_dst_is_dir || self.deb.pending.get(&p).is_some_and(|&(k, _)| k == WatchEventKind::RemoveDir);
-      let classified = classify_event_kind(&kind, meta.is_some(), is_dir, was_dir);
-      let cp = match &self.conf {
-        Some(cs) => cs.resolve_path_buf(&p, w.url(), true).ok(),
-        None => pol
-          .is_some()
-          .then(|| std::fs::canonicalize(&p).unwrap_or_else(|_| p.parent().and_then(|par| std::fs::canonicalize(par).ok()).zip(p.file_name()).map_or_else(|| p.clone(), |(par, n)| par.join(n)))),
-      };
-      let perm_ok = pol.is_none_or(|po| path_url(cp.as_deref().unwrap_or(&p), is_dir || classified == Some(WatchEventKind::RemoveDir)).is_ok_and(|u| po.permits(&u, FsPermissionSet::WATCH)));
-      if (self.conf.is_some() && cp.is_none()) || !perm_ok {
-        continue;
-      }
-      if !self.is_file {
-        match (is_both_src && both_dst_is_dir, is_dir) {
-          (true, _) => {
-            let removed = self.known_dirs.remove_subtree(&p);
-            if let Some(dst) = both_dst.as_deref().filter(|d| d.starts_with(&self.root) && (self.recursive || d.parent() == Some(self.root.as_path())) && self.filter_ok(d, None)) {
-              let is_new = self.known_dirs.insert(dst.to_path_buf());
-              if self.recursive {
-                for old in removed {
-                  if let Some(np) = old.strip_prefix(&p).ok().filter(|r| !r.as_os_str().is_empty()).map(|rel| dst.join(rel)).filter(|np| self.filter_ok(np, None)) {
-                    self.known_dirs.insert(np);
-                  }
+    let is_both_src = idx == 0 && matches!(ctx.kind, EventKind::Modify(MK::Name(RM::Both)));
+    let both_dst_is_dir = is_both_src && ctx.both_dst.is_some_and(|dst| stat_path(self.conf.as_ref(), dst, w.url()).1);
+    let kind = if is_both_src { EventKind::Modify(MK::Name(RM::From)) } else { ctx.kind };
+    let was_dir = (!self.is_file && p == self.root) || self.known_dirs.entries.contains_key(p) || both_dst_is_dir || self.deb.pending.get(p).is_some_and(|&(k, _)| k == WatchEventKind::RemoveDir);
+    let classified = classify_event_kind(&kind, meta.is_some(), is_dir, was_dir);
+    let cp = match &self.conf {
+      Some(cs) => cs.resolve_path_buf(p, w.url(), true).ok(),
+      None => pol
+        .is_some()
+        .then(|| std::fs::canonicalize(p).unwrap_or_else(|_| p.parent().and_then(|par| std::fs::canonicalize(par).ok()).zip(p.file_name()).map_or_else(|| p.to_path_buf(), |(par, n)| par.join(n)))),
+    };
+    let perm_ok = pol.is_none_or(|po| path_url(cp.as_deref().unwrap_or(p), is_dir || classified == Some(WatchEventKind::RemoveDir)).is_ok_and(|u| po.permits(&u, FsPermissionSet::WATCH)));
+    if (self.conf.is_some() && cp.is_none()) || !perm_ok {
+      return Ok(None);
+    }
+    if !self.is_file {
+      match (is_both_src && both_dst_is_dir, is_dir) {
+        (true, _) => {
+          let removed = self.known_dirs.remove_subtree(p);
+          if let Some(dst) = ctx.both_dst.filter(|d| d.starts_with(&self.root) && (self.recursive || d.parent() == Some(self.root.as_path())) && self.filter_ok(d, None)) {
+            let is_new = self.known_dirs.insert(dst.to_path_buf());
+            if self.recursive {
+              for old in removed {
+                if let Some(np) = old.strip_prefix(p).ok().filter(|r| !r.as_os_str().is_empty()).map(|rel| dst.join(rel)).filter(|np| self.filter_ok(np, None)) {
+                  self.known_dirs.insert(np);
                 }
-                is_new.then(|| self.seed_dir(&w, dst));
+              }
+              is_new.then(|| self.seed_dir(&w, dst, ctx.shutdown));
+            }
+          }
+        }
+        (false, true) => _ = (self.known_dirs.insert(p.to_path_buf()) && self.recursive).then(|| self.seed_dir(&w, p, ctx.shutdown)),
+        (false, false) if classified == Some(WatchEventKind::RemoveDir) || meta.is_some() => _ = self.known_dirs.remove_subtree(p),
+        _ => {}
+      }
+    }
+    if let Some(k) = classified.filter(|k| self.filter_ok(p, Some(is_dir || k.is_dir()))) {
+      self.deb.push(&w, p.to_path_buf(), k, ctx.now, self.debounce);
+      if let Some(d) = self.deb.next_due()
+        && self.scheduled_due.is_none_or(|cur| d < cur)
+      {
+        self.scheduled_due = Some(d);
+        return Ok(Some(d));
+      }
+    }
+    Ok(None)
+  }
+}
+
+#[derive(Default)]
+struct PathBucket {
+  recursive: Vec<Subscriber>,
+  direct: Vec<Subscriber>,
+}
+impl PathBucket {
+  fn is_empty(&self) -> bool {
+    self.recursive.is_empty() && self.direct.is_empty()
+  }
+  fn vec_mut(&mut self, recursive: bool) -> &mut Vec<Subscriber> {
+    if recursive { &mut self.recursive } else { &mut self.direct }
+  }
+}
+struct SubLoc {
+  root: PathBuf,
+  recursive: bool,
+  idx: usize,
+}
+struct OsWatchRef {
+  non_recursive: usize,
+  recursive: usize,
+}
+
+struct HubWorker {
+  nw: RecommendedWatcher,
+  by_root: FastHashMap<PathBuf, PathBucket>,
+  by_id: FastHashMap<u64, SubLoc>,
+  os_watches: FastHashMap<PathBuf, OsWatchRef>,
+  due_heap: BinaryHeap<Reverse<(Instant, u64)>>,
+  shutdown: Arc<AtomicBool>,
+  pending_registers: Arc<Mutex<Vec<Subscriber>>>,
+  pending_removals: Arc<Mutex<Vec<u64>>>,
+  batch_gen: u64,
+}
+impl HubWorker {
+  fn new(nw: RecommendedWatcher, shutdown: Arc<AtomicBool>, pending_registers: Arc<Mutex<Vec<Subscriber>>>, pending_removals: Arc<Mutex<Vec<u64>>>) -> Self {
+    Self {
+      nw,
+      by_root: FastHashMap::default(),
+      by_id: FastHashMap::default(),
+      os_watches: FastHashMap::default(),
+      due_heap: BinaryHeap::new(),
+      shutdown,
+      pending_registers,
+      pending_removals,
+      batch_gen: 0,
+    }
+  }
+  fn add_os_watch(&mut self, root: &Path, recursive: bool) -> notify::Result<()> {
+    if let Some(rc) = self.os_watches.get_mut(root) {
+      if recursive && rc.recursive == 0 {
+        self.nw.watch(root, RecursiveMode::Recursive)?;
+      }
+      if recursive {
+        rc.recursive += 1;
+      } else {
+        rc.non_recursive += 1;
+      }
+      return Ok(());
+    }
+    self.nw.watch(root, if recursive { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive })?;
+    self.os_watches.insert(root.to_path_buf(), OsWatchRef { non_recursive: usize::from(!recursive), recursive: usize::from(recursive) });
+    Ok(())
+  }
+  fn remove_os_watch(&mut self, root: &Path, recursive: bool) {
+    let should_unwatch = if let Some(rc) = self.os_watches.get_mut(root) {
+      if recursive {
+        rc.recursive = rc.recursive.saturating_sub(1);
+      } else {
+        rc.non_recursive = rc.non_recursive.saturating_sub(1);
+      }
+      rc.recursive == 0 && rc.non_recursive == 0
+    } else {
+      false
+    };
+    if should_unwatch {
+      self.os_watches.remove(root);
+      let _ = self.nw.unwatch(root);
+    }
+  }
+  fn remove_subscriber(&mut self, id: u64) {
+    let Some(loc) = self.by_id.remove(&id) else { return };
+    if let Some(bucket) = self.by_root.get_mut(&loc.root) {
+      let subs = bucket.vec_mut(loc.recursive);
+      if loc.idx < subs.len() {
+        subs.swap_remove(loc.idx);
+        if let Some(moved) = subs.get(loc.idx)
+          && let Some(moved_loc) = self.by_id.get_mut(&moved.id)
+        {
+          moved_loc.idx = loc.idx;
+        }
+      }
+      if bucket.is_empty() {
+        self.by_root.remove(&loc.root);
+      }
+    }
+    self.remove_os_watch(&loc.root, loc.recursive);
+  }
+  fn drain_control(&mut self) {
+    let regs = std::mem::take(&mut *lock(&self.pending_registers));
+    for mut sub in regs {
+      if self.shutdown.load(Ordering::Acquire) {
+        break;
+      }
+      let Some(w) = sub.alive() else { continue };
+      let os_rec = sub.os_recursive();
+      if let Err(e) = self.add_os_watch(&sub.root, os_rec) {
+        w.emit_error(notify_err(e, w.url()));
+        continue;
+      }
+      if !sub.is_file && sub.conf.as_mut().is_none_or(|cs| cs.refresh(w.url()).is_ok()) {
+        sub.seed_from(&w, sub.root.clone(), 0, &self.shutdown);
+      }
+      if self.shutdown.load(Ordering::Acquire) || w.is_closed() {
+        self.remove_os_watch(&sub.root, os_rec);
+        continue;
+      }
+      let (id, root) = (sub.id, sub.root.clone());
+      let bucket = self.by_root.entry(root.clone()).or_default();
+      let subs = bucket.vec_mut(os_rec);
+      let idx = subs.len();
+      subs.push(sub);
+      self.by_id.insert(id, SubLoc { root, recursive: os_rec, idx });
+      w.emit_ready();
+    }
+    let rems = std::mem::take(&mut *lock(&self.pending_removals));
+    for id in rems {
+      self.remove_subscriber(id);
+    }
+  }
+  fn emit_overflow(&mut self) {
+    let mut dead = Vec::new();
+    for bucket in self.by_root.values() {
+      for sub in bucket.recursive.iter().chain(bucket.direct.iter()) {
+        if let Some(w) = sub.alive() {
+          w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any });
+        } else {
+          dead.push(sub.id);
+        }
+      }
+    }
+    for id in dead {
+      self.remove_subscriber(id);
+    }
+  }
+  fn next_due(&mut self) -> Option<Instant> {
+    while let Some(&Reverse((due, id))) = self.due_heap.peek() {
+      let Some(loc) = self.by_id.get(&id) else {
+        self.due_heap.pop();
+        continue;
+      };
+      let Some(sub) = self.by_root.get_mut(&loc.root).and_then(|b| b.vec_mut(loc.recursive).get_mut(loc.idx)) else {
+        self.due_heap.pop();
+        continue;
+      };
+      match sub.deb.next_due() {
+        Some(actual) if actual == due => return Some(due),
+        Some(actual) => {
+          self.due_heap.pop();
+          sub.scheduled_due = Some(actual);
+          self.due_heap.push(Reverse((actual, id)));
+        }
+        None => {
+          self.due_heap.pop();
+          sub.scheduled_due = None;
+        }
+      }
+    }
+    None
+  }
+  fn flush_due(&mut self, now: Instant) {
+    let mut dead = Vec::new();
+    while let Some(&Reverse((due, id))) = self.due_heap.peek() {
+      if due > now {
+        break;
+      }
+      self.due_heap.pop();
+      let Some(loc) = self.by_id.get(&id) else { continue };
+      let Some(sub) = self.by_root.get_mut(&loc.root).and_then(|b| b.vec_mut(loc.recursive).get_mut(loc.idx)) else { continue };
+      let Some(w) = sub.alive() else {
+        dead.push(id);
+        continue;
+      };
+      sub.deb.flush_due(&w, now);
+      sub.scheduled_due = sub.deb.next_due();
+      if let Some(next_d) = sub.scheduled_due {
+        self.due_heap.push(Reverse((next_d, id)));
+      }
+    }
+    for id in dead {
+      self.remove_subscriber(id);
+    }
+  }
+  fn handle(&mut self, res: notify::Result<Event>, now: Instant) {
+    let ev = match res {
+      Ok(ev) => ev,
+      Err(e) => {
+        let mut dead = Vec::new();
+        let msg = e.to_string();
+        let code = match &e.kind {
+          notify::ErrorKind::PathNotFound => FsErrorCode::NotFound,
+          notify::ErrorKind::MaxFilesWatch => FsErrorCode::Busy,
+          notify::ErrorKind::Io(io) => classify_io(io, Op::Other),
+          _ => FsErrorCode::Unknown,
+        };
+        for bucket in self.by_root.values() {
+          for sub in bucket.recursive.iter().chain(bucket.direct.iter()) {
+            if let Some(w) = sub.alive() {
+              w.emit_error(fserr(code, w.url(), msg.clone()));
+            } else {
+              dead.push(sub.id);
+            }
+          }
+        }
+        for id in dead {
+          self.remove_subscriber(id);
+        }
+        return;
+      }
+    };
+    if map_event_kind(&ev.kind).is_none() {
+      return;
+    }
+    let both_dst = matches!(ev.kind, EventKind::Modify(MK::Name(RM::Both))).then(|| ev.paths.get(1).cloned()).flatten();
+    let ctx = DispatchCtx { kind: ev.kind, both_dst: both_dst.as_deref(), batch_gen: self.batch_gen, now, shutdown: &self.shutdown };
+    let mut dead = Vec::new();
+    let mut new_dues = Vec::new();
+    for (idx, p) in ev.paths.iter().enumerate() {
+      let mut cur: Option<&Path> = Some(p.as_path());
+      let mut depth = 0usize;
+      while let Some(anc) = cur {
+        if let Some(bucket) = self.by_root.get_mut(anc) {
+          if depth <= 1 {
+            for sub in &mut bucket.direct {
+              if self.shutdown.load(Ordering::Acquire) {
+                return;
+              }
+              match sub.handle_path(p, idx, &ctx) {
+                Ok(Some(due)) => new_dues.push((due, sub.id)),
+                Ok(None) => {}
+                Err(()) => dead.push(sub.id),
               }
             }
           }
-          (false, true) => _ = (self.known_dirs.insert(p.clone()) && self.recursive).then(|| self.seed_dir(&w, &p)),
-          (false, false) if classified == Some(WatchEventKind::RemoveDir) || meta.is_some() => _ = self.known_dirs.remove_subtree(&p),
-          _ => {}
+          for sub in &mut bucket.recursive {
+            if self.shutdown.load(Ordering::Acquire) {
+              return;
+            }
+            match sub.handle_path(p, idx, &ctx) {
+              Ok(Some(due)) => new_dues.push((due, sub.id)),
+              Ok(None) => {}
+              Err(()) => dead.push(sub.id),
+            }
+          }
         }
-      }
-      if let Some(k) = classified.filter(|k| self.filter_ok(&p, Some(is_dir || k.is_dir()))) {
-        self.deb.push(&w, p, k, now, self.debounce);
+        cur = anc.parent();
+        depth += 1;
       }
     }
-    true
+    for (due, id) in new_dues {
+      self.due_heap.push(Reverse((due, id)));
+    }
+    for id in dead {
+      self.remove_subscriber(id);
+    }
   }
-  fn run(mut self, rx: mpsc::Receiver<Msg>, overflow: Arc<AtomicBool>) {
-    if !self.is_file
-      && !self.stopped()
-      && let Some(w) = self.alive()
-      && self.conf.as_mut().is_none_or(|cs| cs.refresh(w.url()).is_ok())
-    {
-      self.seed_from(&w, self.root.clone(), 0);
-    }
-    'outer: while !self.stopped() {
-      if overflow.swap(false, Ordering::AcqRel) {
-        let Some(w) = self.alive() else { break };
-        w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any });
+  fn run(mut self, rx: mpsc::Receiver<HubMsg>, overflow: Arc<AtomicBool>) {
+    'outer: while !self.shutdown.load(Ordering::Acquire) {
+      self.drain_control();
+      if self.shutdown.load(Ordering::Acquire) {
+        break;
       }
-      let mut first = match self.deb.next_due() {
+      if overflow.swap(false, Ordering::AcqRel) {
+        self.emit_overflow();
+      }
+      let mut first = match self.next_due() {
         None => match rx.recv() {
-          Ok(Msg::Stop) | Err(_) => break,
-          Ok(Msg::Ev(res)) => Some(res),
+          Err(_) => break,
+          Ok(HubMsg::Ev(res)) => Some(res),
+          Ok(HubMsg::Overflow | HubMsg::Wake) => None,
         },
         Some(due) => match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
-          Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-          Ok(Msg::Ev(res)) => Some(res),
-          Err(RecvTimeoutError::Timeout) => None,
+          Err(RecvTimeoutError::Disconnected) => break,
+          Ok(HubMsg::Ev(res)) => Some(res),
+          Ok(HubMsg::Overflow | HubMsg::Wake) | Err(RecvTimeoutError::Timeout) => None,
         },
       };
-      let (mut refresh_state, batch_now) = (None, Instant::now());
+      if self.shutdown.load(Ordering::Acquire) {
+        break;
+      }
+      self.drain_control();
+      let batch_now = Instant::now();
+      self.batch_gen = self.batch_gen.wrapping_add(1);
       for _ in 0..256 {
         let Some(res) = first.take().or_else(|| match rx.try_recv() {
-          Ok(Msg::Ev(r)) => Some(r),
-          Ok(Msg::Stop) | Err(TryRecvError::Disconnected) => (self.stop.store(true, Ordering::Release), None).1,
+          Ok(HubMsg::Ev(r)) => Some(r),
+          Ok(HubMsg::Overflow | HubMsg::Wake) => None,
+          Err(TryRecvError::Disconnected) => (self.shutdown.store(true, Ordering::Release), None).1,
           Err(TryRecvError::Empty) => None,
         }) else {
           break;
         };
-        if self.stopped() || !self.handle(res, &mut refresh_state, batch_now) {
+        if self.shutdown.load(Ordering::Acquire) {
           break 'outer;
         }
+        self.handle(res, batch_now);
       }
-      if !self.stopped() && !self.deb.pending.is_empty() {
-        let Some(w) = self.alive() else { break };
-        self.deb.flush_due(&w, Instant::now());
+      if !self.shutdown.load(Ordering::Acquire) {
+        self.flush_due(Instant::now());
       }
     }
-    *lock(&self.nw) = None;
+  }
+}
+
+struct HubState {
+  epoch: u64,
+  active: usize,
+  next_id: u64,
+  tx: mpsc::SyncSender<HubMsg>,
+  shutdown: Arc<AtomicBool>,
+  pending_registers: Arc<Mutex<Vec<Subscriber>>>,
+  pending_removals: Arc<Mutex<Vec<u64>>>,
+}
+struct LocalWatchHub {
+  next_epoch: u64,
+  slot: Option<HubState>,
+}
+static HUB: Mutex<LocalWatchHub> = Mutex::new(LocalWatchHub { next_epoch: 1, slot: None });
+
+impl LocalWatchHub {
+  fn register(mut sub: Subscriber, url: &Url) -> FsResult<WatchDisposer> {
+    let (map_io, map_n) = (|e| io_err(e, url, Op::Other), |e| notify_err(e, url));
+    let (hub_epoch, id, tx) = {
+      let mut hub = lock(&HUB);
+      if hub.slot.is_none() {
+        let (tx, rx) = mpsc::sync_channel::<HubMsg>(HUB_CHANNEL_CAPACITY);
+        let overflow = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let pending_registers = Arc::new(Mutex::new(Vec::new()));
+        let pending_removals = Arc::new(Mutex::new(Vec::new()));
+        let (ctx, cov, csh) = (tx.clone(), Arc::clone(&overflow), Arc::clone(&shutdown));
+        let nw = RecommendedWatcher::new(
+          move |res| {
+            if !csh.load(Ordering::Acquire) && matches!(ctx.try_send(HubMsg::Ev(res)), Err(TrySendError::Full(_))) {
+              cov.store(true, Ordering::Release);
+              let _ = ctx.try_send(HubMsg::Overflow);
+            }
+          },
+          Config::default().with_follow_symlinks(false),
+        )
+        .map_err(map_n)?;
+        let worker = HubWorker::new(nw, Arc::clone(&shutdown), Arc::clone(&pending_registers), Arc::clone(&pending_removals));
+        std::thread::Builder::new().name("cordis-fs-watcher".into()).spawn(move || worker.run(rx, overflow)).map_err(map_io)?;
+        let epoch = hub.next_epoch;
+        hub.next_epoch = epoch.wrapping_add(1);
+        hub.slot = Some(HubState { epoch, active: 0, next_id: 1, tx, shutdown, pending_registers, pending_removals });
+      }
+      let Some(slot) = hub.slot.as_mut() else {
+        return Err(fserr(FsErrorCode::Unknown, url, "local watch hub unavailable"));
+      };
+      let id = slot.next_id;
+      slot.next_id = id.wrapping_add(1);
+      slot.active += 1;
+      sub.id = id;
+      lock(&slot.pending_registers).push(sub);
+      (slot.epoch, id, slot.tx.clone())
+    };
+    let _ = tx.try_send(HubMsg::Wake);
+    Ok(Box::new(move || Self::unregister(hub_epoch, id)))
+  }
+  fn unregister(hub_epoch: u64, id: u64) {
+    let mut hub = lock(&HUB);
+    let Some(slot) = hub.slot.as_mut().filter(|s| s.epoch == hub_epoch) else { return };
+    slot.active = slot.active.saturating_sub(1);
+    let last = slot.active == 0;
+    let tx = slot.tx.clone();
+    if last {
+      slot.shutdown.store(true, Ordering::Release);
+      hub.slot = None;
+    } else {
+      lock(&slot.pending_removals).push(id);
+    }
+    drop(hub);
+    let _ = tx.try_send(HubMsg::Wake);
   }
 }
 
@@ -376,7 +728,7 @@ pub fn watch_path(watcher: Arc<Watcher>, filename: PathBuf) -> FsResult<WatchDis
 }
 
 pub(super) fn watch_path_with_root(watcher: Arc<Watcher>, filename: PathBuf, conf_root: Option<&Path>, roots: Option<&RootCache>) -> FsResult<WatchDisposer> {
-  let (u, map_io, map_n) = (watcher.url(), |e| io_err(e, watcher.url(), Op::Other), |e| notify_err(e, watcher.url()));
+  let (u, map_io) = (watcher.url(), |e| io_err(e, watcher.url(), Op::Other));
   let pol_root = match (conf_root, watcher.policy()) {
     (None, Some(p)) => p.check_and_confinement_path(u, FsPermissionSet::WATCH).map_err(|()| denied(u, format!("policy denied watch() for {u}")))?,
     _ => None,
@@ -391,22 +743,10 @@ pub(super) fn watch_path_with_root(watcher: Arc<Watcher>, filename: PathBuf, con
     if is_file { (resolved.parent().ok_or_else(|| FsError::invalid_path(Some(u.clone()), "no parent"))?, resolved.file_name().map(OsStr::to_os_string)) } else { (resolved.as_path(), None) };
   let root = if conf.is_some() { base_dir.to_path_buf() } else { std::fs::canonicalize(base_dir).map_err(map_io)? };
   let (filter, debounce) = (watcher.options().filter.as_ref().map(CompiledWatchFilter::compile).transpose()?, Duration::from_millis(watcher.options().debounce_ms.unwrap_or(50)));
-  let ((tx, rx), overflow, stop) = (mpsc::sync_channel::<Msg>(4096), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-  let (ctx, cov, cst) = (tx.clone(), Arc::clone(&overflow), Arc::clone(&stop));
-  let mut nw = RecommendedWatcher::new(
-    move |res| {
-      if !cst.load(Ordering::Acquire) && matches!(ctx.try_send(Msg::Ev(res)), Err(TrySendError::Full(_))) {
-        cov.store(true, Ordering::Release);
-      }
-    },
-    Config::default().with_follow_symlinks(false),
-  )
-  .map_err(map_n)?;
   let recursive = watcher.options().recursive;
-  nw.watch(&root, if is_file || !recursive { RecursiveMode::NonRecursive } else { RecursiveMode::Recursive }).map_err(map_n)?;
   let known_dirs = KnownDirs { cap: if is_file { 0 } else { MAX_KNOWN_DIRS }, ..Default::default() };
-  let nw_slot = Arc::new(Mutex::new(Some(nw)));
-  let worker = Worker {
+  let sub = Subscriber {
+    id: 0,
     root,
     is_file,
     recursive,
@@ -415,17 +755,11 @@ pub(super) fn watch_path_with_root(watcher: Arc<Watcher>, filename: PathBuf, con
     conf,
     debounce,
     deb: DebounceQueue::default(),
+    scheduled_due: None,
     known_dirs,
-    nw: Arc::clone(&nw_slot),
     weak: Arc::downgrade(&watcher),
-    stop: Arc::clone(&stop),
+    last_refresh_gen: 0,
+    last_refresh_ok: true,
   };
-  std::thread::Builder::new().name("cordis-fs-watcher".into()).spawn(move || worker.run(rx, overflow)).map_err(map_io)?;
-  watcher.emit_ready();
-  Ok(Box::new(move || {
-    stop.store(true, Ordering::Release);
-    let _ = tx.try_send(Msg::Stop);
-    drop(tx);
-    *lock(&nw_slot) = None;
-  }))
+  LocalWatchHub::register(sub, u)
 }

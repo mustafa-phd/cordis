@@ -474,19 +474,33 @@ fn read_chunk_with(to_read: usize, f: impl FnOnce(&mut [u8]) -> FsResult<usize>)
   (buf.truncate(filled), Ok(buf)).1
 }
 
-pub(super) fn read_to_eof_std(sf: &mut std::fs::File, size_hint: u64, url: &Url) -> FsResult<Vec<u8>> {
+pub(super) fn read_to_eof_std(sf: &mut std::fs::File, size_hint: u64, max_bytes: Option<u64>, url: &Url) -> FsResult<Vec<u8>> {
+  let limit_err = |len: u64, max: u64| fserr(FsErrorCode::PermissionDenied, url, format!("file size {len} exceeds limit of {max} bytes"));
+  if let Some(max) = max_bytes {
+    ensure(size_hint <= max, || limit_err(size_hint, max))?;
+  }
+  let read_cap = max_bytes.map_or(usize::MAX, |max| usize::try_from(max).unwrap_or(usize::MAX).saturating_add(1));
+  let check_len = |len: usize| -> FsResult<()> {
+    if let Some(max) = max_bytes {
+      ensure((len as u64) <= max, || limit_err(len as u64, max))?;
+    }
+    Ok(())
+  };
   let mut buf = if size_hint == 0 {
-    read_chunk_std(sf, SMALL_READ_STACK, url)?
+    read_chunk_std(sf, SMALL_READ_STACK.min(read_cap), url)?
   } else {
-    let cap = usize::try_from(size_hint).ok().and_then(|n| n.checked_add(1)).ok_or_else(|| fserr(FsErrorCode::Unknown, url, format!("file size {size_hint} exceeds addressable memory")))?;
+    let cap =
+      usize::try_from(size_hint).ok().and_then(|n| n.checked_add(1)).ok_or_else(|| fserr(FsErrorCode::Unknown, url, format!("file size {size_hint} exceeds addressable memory")))?.min(read_cap);
     let mut b = Vec::new();
     read_grow(&mut b, cap, cap, url, |_, dst| read_loop(dst, url, |s, _| Ok(sf.read(s))).map(Some))?;
     b
   };
-  if (size_hint == 0 && buf.len() < SMALL_READ_STACK) || (size_hint > 0 && (buf.len() as u64) <= size_hint) {
+  check_len(buf.len())?;
+  if (size_hint == 0 && buf.len() < SMALL_READ_STACK.min(read_cap)) || (size_hint > 0 && (buf.len() as u64) <= size_hint) {
     return Ok(buf);
   }
-  read_grow(&mut buf, usize::MAX, CHUNK, url, |_, dst| read_loop(dst, url, |s, _| Ok(sf.read(s))).map(Some))?;
+  read_grow(&mut buf, read_cap, CHUNK, url, |_, dst| read_loop(dst, url, |s, _| Ok(sf.read(s))).map(Some))?;
+  check_len(buf.len())?;
   Ok(buf)
 }
 
@@ -975,7 +989,7 @@ pub(super) fn open_for_write(path: &Path, root: Option<&Path>, cache: Option<&Ro
     ..Default::default()
   };
   let (sf, meta) = open_local(path, root, cache, url, Op::Mut, spec, opts.if_match.as_deref())?;
-  let (orig_len, created, me) = (meta.len(), opts.exclusive.then(|| dev_ino_of(&meta)), |e| io_err(e, url, Op::Mut));
+  let (orig_len, created, me) = (meta.len(), create_new.then(|| dev_ino_of(&meta)), |e| io_err(e, url, Op::Mut));
   let prep = (|| -> FsResult<()> {
     #[cfg(unix)]
     opts.mode.map(|m| sf.set_permissions(std::fs::Permissions::from_mode(m & 0o7777))).transpose().map_err(me)?;

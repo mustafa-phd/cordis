@@ -11,6 +11,18 @@ impl LocalFs {
   pub fn confined(_root: impl Into<std::path::PathBuf>) -> Self {
     Self
   }
+  pub fn with_max_watchers(self, _max: usize) -> Self {
+    self
+  }
+  pub fn max_watchers(&self) -> Option<usize> {
+    None
+  }
+  pub fn with_max_read_bytes(self, _max: u64) -> Self {
+    self
+  }
+  pub fn max_read_bytes(&self) -> Option<u64> {
+    None
+  }
 }
 #[cfg(target_arch = "wasm32")]
 impl crate::FsProvider for LocalFs {}
