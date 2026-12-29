@@ -354,7 +354,6 @@ pub async fn poll_once<F: std::future::Future + Unpin>(fut: &mut F) -> Option<F:
 }
 #[path = "../../../../tests/common_async.rs"]
 mod common_async;
-pub use common_async::poll_until;
 /// Deterministically waits until `pred()` returns `true` by pinning `notify.notified()` and
 /// registering the waiter via `enable()` before checking the predicate, preventing lost wakeups.
 pub async fn wait_until<F>(notify: &tokio::sync::Notify, timeout: std::time::Duration, msg: &str, pred: F)

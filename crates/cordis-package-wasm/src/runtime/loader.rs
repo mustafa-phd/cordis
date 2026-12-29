@@ -34,7 +34,6 @@ use std::{
   path::{Path, PathBuf},
   sync::atomic::{AtomicBool, AtomicU64, Ordering},
   sync::{Arc, Mutex, OnceLock, RwLock},
-  time::Duration,
 };
 use tokio::sync::watch;
 use wasmtime::{
@@ -134,7 +133,6 @@ pub struct WasmPluginLoader {
   component_cache: Arc<Mutex<LruCache<Blake3Hash, CachedCompiledPlugin>>>,
   in_flight: InFlightCompileMap,
   tick_epoch: Arc<AtomicU64>,
-  epoch_tick_interval: Option<Duration>,
   compile_count: Arc<AtomicU64>,
 }
 /// Source artifact passed to [`WasmPluginLoader::compile`].
@@ -262,7 +260,6 @@ impl WasmPluginLoader {
       component_cache: Arc::new(Mutex::new(LruCache::with_capacity(cap))),
       in_flight: Arc::default(),
       tick_epoch: built.tick_epoch,
-      epoch_tick_interval: built.epoch_tick_interval,
       compile_count: Arc::default(),
     })
   }
@@ -338,10 +335,6 @@ impl WasmPluginLoader {
     trust_policy(&self) -> WasmTrustPolicy => self.trust_policy;
     trust_store(&self) -> Arc<TrustStore> => Arc::clone(&read(&self.trust_store).0);
     #[doc(hidden)] compile_count(&self) -> u64 => self.compile_count.load(Ordering::Acquire);
-    #[doc(hidden)] tick_epoch(&self) -> u64 => self.tick_epoch.load(Ordering::Acquire);
-    #[doc(hidden)] effective_epoch_tick_interval(&self) -> Option<Duration> => self.epoch_tick_interval;
-    #[doc(hidden)] tick_epoch_weak(&self) -> std::sync::Weak<AtomicU64> => Arc::downgrade(&self.tick_epoch);
-    #[doc(hidden)] in_flight_len(&self) -> usize => self.lock_in_flight().len();
     ledger_snapshot(&self) -> IntegrityLedger => lock(&self.ledger).clone();
     ledger_len(&self) -> usize => lock(&self.ledger).len();
     verify_ledger(&self) -> Result<(), IntegrityError> => lock(&self.ledger).verify();
@@ -990,8 +983,6 @@ impl WasmPluginLoader {
           dispose_tx,
           resources,
           factory,
-          #[cfg(feature = "wasi-http")]
-          wasi_http_peak_tracked: std::sync::atomic::AtomicUsize::new(0),
         });
         let handle = WasmPluginHandle { plugin_name: Arc::clone(&spec.plugin_name), host: Arc::clone(&host) };
         handle_slot.set(handle.clone());

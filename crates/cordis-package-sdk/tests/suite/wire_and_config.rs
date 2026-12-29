@@ -407,18 +407,27 @@ struct ComplexConfig {
 }
 #[cfg(all(feature = "runtime", feature = "std"))]
 fn apply_and_capture<T: DeserializeOwned + 'static>(bytes: &[u8]) -> Result<T, String> {
+  apply_and_capture_with::<T, false>(bytes)
+}
+#[cfg(all(feature = "runtime", feature = "std"))]
+fn apply_and_capture_raw<T: DeserializeOwned + 'static>(bytes: &[u8]) -> Result<T, String> {
+  apply_and_capture_with::<T, true>(bytes)
+}
+#[cfg(all(feature = "runtime", feature = "std"))]
+fn apply_and_capture_with<T: DeserializeOwned + 'static, const RAW: bool>(bytes: &[u8]) -> Result<T, String> {
   std::thread_local! {
     static SLOT: RefCell<Option<Box<dyn std::any::Any>>> = const { RefCell::new(None) };
   }
-  struct Capture<C>(core::marker::PhantomData<C>);
-  impl<C: DeserializeOwned + 'static> CordisPlugin for Capture<C> {
+  struct Capture<C, const R: bool>(core::marker::PhantomData<C>);
+  impl<C: DeserializeOwned + 'static, const R: bool> CordisPlugin for Capture<C, R> {
     type Config = C;
+    const CONFIG_ENCODING: cordis_package_sdk::ConfigEncoding = if R { cordis_package_sdk::ConfigEncoding::Raw } else { cordis_package_sdk::ConfigEncoding::Wire };
     fn apply(config: Self::Config) -> Result<(), String> {
       SLOT.with(|s| *s.borrow_mut() = Some(Box::new(config)));
       Ok(())
     }
   }
-  __apply_trait_plugin::<Capture<T>>(bytes)?;
+  __apply_trait_plugin::<Capture<T, RAW>>(bytes)?;
   Ok(*SLOT.with(|s| s.borrow_mut().take()).expect("captured config").downcast::<T>().expect("type match"))
 }
 #[cfg(all(feature = "runtime", feature = "std"))]
@@ -436,8 +445,11 @@ fn apply_trait_plugin_decodes_postcard_entries_wire_falsy_and_defaults() {
     api_key: String,
   }
   assert_eq!(apply_and_capture::<()>(&[]).unwrap(), ());
+  assert_eq!(apply_and_capture_raw::<()>(&[]).unwrap(), ());
   assert_eq!(apply_and_capture::<Defaulted>(&[]).unwrap(), Defaulted::default());
+  assert_eq!(apply_and_capture_raw::<Defaulted>(&[]).unwrap(), Defaulted::default());
   assert!(apply_and_capture::<Required>(&[]).unwrap_err().contains("config decode failed"));
+  assert!(apply_and_capture_raw::<Required>(&[]).unwrap_err().contains("config decode failed"));
   macro_rules! check_falsy {
     ($name:ident { $field:ident: $ty:ty } = $val:expr) => {{
       #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -447,7 +459,7 @@ fn apply_trait_plugin_decodes_postcard_entries_wire_falsy_and_defaults() {
       let v = $name { $field: $val };
       let b = encode(&v).unwrap();
       assert_eq!(b, [0x00]);
-      assert_eq!(apply_and_capture::<$name>(&b).unwrap(), v);
+      assert_eq!(apply_and_capture_raw::<$name>(&b).unwrap(), v);
     }};
   }
   check_falsy!(ReqBool { flag: bool } = false);
@@ -462,7 +474,7 @@ fn apply_trait_plugin_decodes_postcard_entries_wire_falsy_and_defaults() {
     matrix: vec![vec![10, 20], vec![-5]],
     metadata: BTreeMap::from([("env".into(), "staging".into())]),
   };
-  assert_eq!(apply_and_capture::<ComplexConfig>(&encode(&expected).unwrap()).unwrap(), expected);
+  assert_eq!(apply_and_capture_raw::<ComplexConfig>(&encode(&expected).unwrap()).unwrap(), expected);
   let wire = cfg_val!({
     "greeting" => "Hello",
     "ratio" => 0.25,
@@ -472,7 +484,7 @@ fn apply_trait_plugin_decodes_postcard_entries_wire_falsy_and_defaults() {
   });
   assert_eq!(apply_and_capture::<ComplexConfig>(&encode(&wire).unwrap()).unwrap(), expected);
 
-  // Short WireConfigValue::Object payloads (starting with 0x06) must decode as wire configs, not raw positional structs.
+  // Wire mode decodes WireConfigValue::Object payloads (0x06); Raw mode decodes raw positional structs including 0x00..=0x06 without collision.
   fn default_greeting() -> String {
     "Hello".into()
   }
@@ -485,14 +497,14 @@ fn apply_trait_plugin_decodes_postcard_entries_wire_falsy_and_defaults() {
   assert_eq!(id_one_bytes[0], 0x06);
   assert_eq!(apply_and_capture::<PluginConfig>(&id_one_bytes).unwrap(), PluginConfig { greeting: "Hello".into() });
 
-  #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+  #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
   struct DefaultedPair {
     #[serde(default)]
     count: u32,
     #[serde(default)]
     enabled: bool,
   }
-  #[derive(Debug, PartialEq, Eq, Deserialize)]
+  #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
   struct RequiredPair {
     count: u32,
     enabled: bool,
@@ -502,6 +514,38 @@ fn apply_trait_plugin_decodes_postcard_entries_wire_falsy_and_defaults() {
   assert_eq!(apply_and_capture::<DefaultedPair>(&empty_obj_bytes).unwrap(), DefaultedPair::default());
   let req_err = apply_and_capture::<RequiredPair>(&empty_obj_bytes).unwrap_err();
   assert!(req_err.contains("config decode error"), "unexpected error: {req_err}");
+
+  // Raw mode decodes every leading byte 0x00..=0x06 accurately, including (6u32, false) == [0x06, 0x00].
+  for leading in 0u32..=6 {
+    let raw_def = DefaultedPair { count: leading, enabled: false };
+    let raw_req = RequiredPair { count: leading, enabled: false };
+    let raw_bytes = encode(&raw_req).unwrap();
+    assert_eq!(raw_bytes, [leading as u8, 0x00]);
+    assert_eq!(apply_and_capture_raw::<DefaultedPair>(&raw_bytes).unwrap(), raw_def);
+    assert_eq!(apply_and_capture_raw::<RequiredPair>(&raw_bytes).unwrap(), raw_req);
+  }
+  // Wire mode decodes every WireConfigValue discriminant 0x00..=0x06 cleanly.
+  assert_eq!(apply_and_capture::<Option<i64>>(&encode(&WireConfigValue::Null).unwrap()).unwrap(), None);
+  assert!(apply_and_capture::<bool>(&encode(&WireConfigValue::Bool(true)).unwrap()).unwrap());
+  assert_eq!(apply_and_capture::<i64>(&encode(&WireConfigValue::Int(42)).unwrap()).unwrap(), 42);
+  assert_eq!(apply_and_capture::<f64>(&encode(&WireConfigValue::Float(1.5)).unwrap()).unwrap(), 1.5);
+  assert_eq!(apply_and_capture::<String>(&encode(&WireConfigValue::String("hi".into())).unwrap()).unwrap(), "hi");
+  assert_eq!(apply_and_capture::<Vec<i64>>(&encode(&cfg_val!([1, 2])).unwrap()).unwrap(), vec![1, 2]);
+  assert_eq!(apply_and_capture::<DefaultedPair>(&encode(&cfg_val!({ "count" => 6, "enabled" => true })).unwrap()).unwrap(), DefaultedPair { count: 6, enabled: true });
+
+  // Verify `plugin!(raw ...)` macro arm compiles and sets ConfigEncoding::Raw.
+  mod raw_macro_check {
+    #[derive(serde::Deserialize)]
+    struct Cfg(u32, bool);
+    cordis_package_sdk::plugin!(raw Cfg, |cfg| {
+      let _ = (cfg.0, cfg.1);
+      Ok(())
+    });
+    pub fn encoding() -> cordis_package_sdk::ConfigEncoding {
+      <__CordisFnPlugin as cordis_package_sdk::CordisPlugin>::CONFIG_ENCODING
+    }
+  }
+  assert_eq!(raw_macro_check::encoding(), cordis_package_sdk::ConfigEncoding::Raw);
 }
 #[cfg(all(feature = "runtime", feature = "std"))]
 #[test]

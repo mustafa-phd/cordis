@@ -26,7 +26,7 @@ use cordis_package_wasm::{
 };
 #[cfg(feature = "bridge-template")]
 use cordis_template::TemplateService;
-#[cfg(any(feature = "bridge-template", feature = "bridge-ssr"))]
+#[cfg(feature = "bridges")]
 use std::collections::HashSet;
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error as StdError;
@@ -707,7 +707,7 @@ async fn strict_manifest_trust_revocation_blake3_and_oversized_compile_bounds() 
   let allow_loader = default_loader();
   let c_fresh = compile_bytes(&allow_loader, "blake3-plugin", wasm.clone(), CompileOptions::default()).await.unwrap();
   let c_cached = compile_bytes(&allow_loader, "blake3-plugin", wasm.clone(), CompileOptions::default()).await.unwrap();
-  assert!(allow_loader.compile_count() == 1 && c_cached.same_pre(&c_fresh));
+  assert!(allow_loader.compile_count() == 1 && c_cached.digest() == c_fresh.digest());
   let hex = digest.to_hex();
   for c in [c_fresh, c_cached] {
     assert!(matches!(

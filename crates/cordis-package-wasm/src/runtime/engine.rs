@@ -122,7 +122,7 @@ pub(super) fn record_wasm_ledger_event(ledger: &Mutex<IntegrityLedger>, kind: &s
   let _ = lock(ledger).append(kind, h.finalize());
 }
 pub(super) fn report_delivery_error(ctx: &Context, err: &WasmHostError) {
-  let report = FiberErrorReport { fiber: ctx.fiber().clone(), error: CoreError::custom(err.to_string()) };
+  let report = FiberErrorReport::new(ctx, CoreError::custom(err.to_string()));
   if !ctx.has_hooks(ErrorEvent::NAME) {
     eprintln!("[cordis-package-wasm] unhandled event delivery error on fiber #{}: {err}", ctx.fiber().id());
   } else if let Err(le) = ctx.emit::<ErrorEvent>(&report) {
@@ -221,7 +221,6 @@ pub(super) struct BuiltEngineComponents {
   pub(super) engine: Engine,
   pub(super) linker: Arc<Linker<WasmStoreState>>,
   pub(super) tick_epoch: Arc<AtomicU64>,
-  pub(super) epoch_tick_interval: Option<Duration>,
   pub(super) compilation_cache: Option<Cache>,
 }
 pub(super) struct LivePluginInstance {
@@ -370,8 +369,10 @@ pub(super) fn build_engine_components(limits: &WasmResourceLimits) -> Result<Bui
   add_selective_wasi_to_linker_async(&mut linker)?;
   add_host_to_linker(&mut linker)?;
   let tick_epoch = Arc::new(AtomicU64::new(0));
-  let epoch_tick_interval = limits.epoch_tick_interval.map(|interval| register_epoch_ticker(&engine, Arc::clone(&tick_epoch), interval));
-  Ok(BuiltEngineComponents { engine, linker: Arc::new(linker), tick_epoch, epoch_tick_interval, compilation_cache })
+  if let Some(interval) = limits.epoch_tick_interval {
+    let _ = register_epoch_ticker(&engine, Arc::clone(&tick_epoch), interval);
+  }
+  Ok(BuiltEngineComponents { engine, linker: Arc::new(linker), tick_epoch, compilation_cache })
 }
 impl LivePluginInstance {
   pub(super) fn should_recycle_on_checkin(&self) -> bool {
@@ -399,18 +400,22 @@ impl LivePluginInstance {
     self.limits.idle_ttl.is_some_and(|ttl| self.last_used_at.is_some_and(|t| now.saturating_duration_since(t) >= ttl))
   }
   #[inline]
-  pub(super) fn arm_invocation(&mut self, fuel_budget: Option<u64>, hops: u8) -> wasmtime::Result<u64> {
+  fn arm_store(store: &mut Store<WasmStoreState>, limits: &WasmResourceLimits, tick_epoch: &AtomicU64, fuel_budget: Option<u64>, hops: u8) -> wasmtime::Result<u64> {
     let fuel = fuel_budget.unwrap_or(u64::MAX);
-    self.store.set_fuel(fuel)?;
-    let next = self.limits.epoch_deadline.map_or(u64::MAX, |t| self.tick_epoch.load(Ordering::Acquire).saturating_add(t));
-    self.store.set_epoch_deadline(1);
-    let data = self.store.data_mut();
+    store.set_fuel(fuel)?;
+    let next = limits.epoch_deadline.map_or(u64::MAX, |t| tick_epoch.load(Ordering::Acquire).saturating_add(t));
+    store.set_epoch_deadline(1);
+    let data = store.data_mut();
     data.deadline_tick = next;
     if hops != 0 {
       data.set_active_event_hops(hops);
     }
     data.reset_host_call_budget(fuel_budget);
     Ok(fuel)
+  }
+  #[inline]
+  pub(super) fn arm_invocation(&mut self, fuel_budget: Option<u64>, hops: u8) -> wasmtime::Result<u64> {
+    Self::arm_store(&mut self.store, &self.limits, &self.tick_epoch, fuel_budget, hops)
   }
   pub(super) async fn dispose(&mut self, plugin_name: &str, clear_abort_callback: bool, deadline: Option<(Duration, tokio::time::Instant)>) -> Result<(), WasmHostError> {
     if self.disposed {
@@ -421,15 +426,13 @@ impl LivePluginInstance {
     if clear_abort_callback {
       self.store.data_mut().ignore_abort = true;
     }
-    if !matches!(self.bindings, LiveBindings::CordisPlugin(_)) {
-      return Ok(());
-    }
-    self.arm_invocation(self.limits.dispose_fuel, 0).map_err(|e| contextualize_wasmtime_error(plugin_name, WasmLifecycleStage::Dispose, None, &self.limits, e, None))?;
-    let fiber_id = self.store.data().resources.fiber_id();
     #[allow(irrefutable_let_patterns)]
     let LiveBindings::CordisPlugin(plugin_bindings) = &self.bindings else {
       return Ok(());
     };
+    Self::arm_store(&mut self.store, &self.limits, &self.tick_epoch, self.limits.dispose_fuel, 0)
+      .map_err(|e| contextualize_wasmtime_error(plugin_name, WasmLifecycleStage::Dispose, None, &self.limits, e, None))?;
+    let fiber_id = self.store.data().resources.fiber_id();
     let dispose_fut = with_active_plugin_fiber(fiber_id, plugin_bindings.cordis_plugin_guest().call_dispose(&mut self.store));
     let outcome = match deadline {
       Some((dur, instant)) => tokio::time::timeout_at(instant, dispose_fut).await.map_err(|_| dur),
@@ -550,8 +553,6 @@ pub(super) struct PluginInstanceHost {
   pub(super) dispose_tx: watch::Sender<bool>,
   pub(super) resources: Arc<PluginResourceRegistry>,
   pub(super) factory: InstanceFactory,
-  #[cfg(feature = "wasi-http")]
-  pub(super) wasi_http_peak_tracked: std::sync::atomic::AtomicUsize,
 }
 impl LazyEventDelivery {
   pub(super) fn new(capacity: usize, ctx: Context, observer: Option<WasmPluginObserver>, handle_slot: WasmPluginHandleSlot, delivery_stack: Option<ActivePluginStack>) -> Arc<Self> {

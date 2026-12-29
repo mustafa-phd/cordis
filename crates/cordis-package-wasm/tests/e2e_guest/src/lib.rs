@@ -2,7 +2,7 @@
 //! End-to-end `cordis:plugin@1.0.0` Component Model guest fixture exercising
 //! `apply`, `on-event`, `on-call`, `dispose`, and the 5 host imports
 //! (`log`, `subscribe`, `emit`, `provide`, `call`) over binary `postcard`.
-use cordis_package_sdk::{CordisPlugin, HostLogLevel, call, call_raw, decode, emit, emit_raw, encode, export_plugin, log, on, on_dispose, on_raw, provide, rpc};
+use cordis_package_sdk::{ConfigEncoding, CordisPlugin, HostLogLevel, call, call_raw, decode, emit, emit_raw, encode, export_plugin, log, on, on_dispose, on_raw, provide, rpc};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -39,6 +39,7 @@ thread_local! {
 pub struct E2eGuestPlugin;
 impl CordisPlugin for E2eGuestPlugin {
   type Config = E2eConfig;
+  const CONFIG_ENCODING: ConfigEncoding = ConfigEncoding::Raw;
   fn apply(config: Self::Config) -> Result<(), String> {
     log(HostLogLevel::Info, &format!("e2e apply: {}", config.service_name));
     if !config.subscribe_topic.is_empty() {

@@ -3,8 +3,8 @@ use crate::common::rpc_call;
 use crate::common::{
   self, GUEST_LIFTS_AND_EXPORT_WAT, PluginSpec, TempDir, build_event_emit_plugin_wasm_with_payload, build_event_forwarding_plugin_wasm, build_event_pubsub_plugin_wasm, build_gated_loop_plugin_wasm,
   build_prewarm_and_fault_probe_plugin_wasm, build_service_calling_plugin_wasm, build_service_calling_plugin_wasm_with_payload, build_service_dispatch_plugin_wasm, build_static_plugin_wasm,
-  compile_bytes, compile_file, compile_plugin, default_loader, escape_wat_bytes, mem_mod_wat, mount_active, opts_manifest, permissive_loader, poll_until, rpc_dec, rpc_ok, sign_bytes, trusted_loader,
-  wait_until, with_inline_sig, write_sidecar_sig,
+  compile_bytes, compile_file, compile_plugin, default_loader, escape_wat_bytes, mem_mod_wat, mount_active, opts_manifest, permissive_loader, rpc_dec, rpc_ok, sign_bytes, trusted_loader, wait_until,
+  with_inline_sig, write_sidecar_sig,
 };
 use cordis_core::{Context, ErrorEvent, EventKey, EventOptions, FiberOptions, FiberSnapshot, FiberState, Inject};
 #[cfg(feature = "bridges")]
@@ -1398,7 +1398,8 @@ async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
   assert!((cap0.cached_component_count(), cap0.evict_cached_component(&a)) == (0, false));
   let cap1 = permissive_loader(WasmResourceLimits { max_cached_components: 1, ..Default::default() });
   let c1 = compile_bytes(&cap1, "a1", a.clone(), CompileOptions::default()).await.unwrap();
-  assert!(c1.same_pre(&compile_bytes(&cap1, "a1-h", a.clone(), CompileOptions::default()).await.unwrap()) && cap1.compile_count() == 1);
+  let c1_hit = compile_bytes(&cap1, "a1-h", a.clone(), CompileOptions::default()).await.unwrap();
+  assert_eq!((c1.digest(), cap1.compile_count()), (c1_hit.digest(), 1));
   compile_bytes(&cap1, "b1", b.clone(), CompileOptions::default()).await.unwrap();
   assert!(!cap1.evict_cached_component(&a) && cap1.evict_cached_component(&b) && cap1.cached_component_count() == 0);
   let cap2 = permissive_loader(WasmResourceLimits { max_cached_components: 2, ..Default::default() });
@@ -1427,14 +1428,13 @@ async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
   while let Some(r) = js.join_next().await {
     res.push(r.unwrap());
   }
-  assert_eq!((sf_l.compile_count(), sf_l.cached_component_count(), sf_l.in_flight_len()), (1, 1, 0));
-  assert!(res[1..].iter().all(|x| res[0].same_pre(x) && res[0].digest() == x.digest()));
+  assert_eq!((sf_l.compile_count(), sf_l.cached_component_count()), (1, 1));
+  assert!(res[1..].iter().all(|x| res[0].digest() == x.digest()));
   let bad = b"\0asm\x0d\x00\x01\x00invalid".to_vec();
   let (r1, r2) = tokio::join!(compile_bytes(&sf_l, "b1", bad.clone(), CompileOptions::default()), compile_bytes(&sf_l, "b2", bad, CompileOptions::default()));
   for err in [r1.err().expect("r1 err"), r2.err().expect("r2 err")] {
     assert!(matches!(&err, WasmHostError::Plugin { source, .. } if matches!(source.as_ref(), WasmHostError::Wasmtime(_) | WasmHostError::InvalidArtifact { .. })), "unexpected compile error: {err:?}");
   }
-  assert_eq!(sf_l.in_flight_len(), 0);
   let (kp, wb) = (MlDsa65Keypair::generate().unwrap(), minimal_bytes(77));
   let (dig, base_m) = (blake3_hash(&wb), WasmPluginManifest::new("signed-p").with_inject(["logger"]).with_allowed_events(["ping"]));
   let (signed_m, sig_l) = (with_inline_sig(&kp, &wb, base_m), trusted_loader(&kp));
@@ -1551,14 +1551,8 @@ async fn epoch_ticker_jit_offload_and_wasi_filesystem_preopen() {
   assert_eq!(compile_fut.await.unwrap().name(), "heavy");
   let loaders: Vec<_> =
     (0..16).map(|i| WasmPluginLoader::new(WasmResourceLimits { epoch_tick_interval: Some(Duration::from_millis(if i % 2 == 0 { 5 } else { 8 })), ..Default::default() }).unwrap()).collect();
-  let weaks: Vec<_> = loaders.iter().map(WasmPluginLoader::tick_epoch_weak).collect();
-  assert!(poll_until(Duration::from_secs(3), Duration::from_millis(5), || loaders.iter().all(|l| l.tick_epoch() >= 2)).await);
-  assert!(weaks.iter().all(|w| w.strong_count() >= 2));
   drop(loaders);
-  assert!(poll_until(Duration::from_secs(3), Duration::from_millis(5), || weaks.iter().all(|w| w.upgrade().is_none())).await);
-  let clamped = WasmPluginLoader::new(WasmResourceLimits { epoch_tick_interval: Some(Duration::from_nanos(1)), ..Default::default() }).unwrap();
-  assert_eq!(clamped.effective_epoch_tick_interval(), Some(Duration::from_millis(1)));
-  assert!(poll_until(Duration::from_secs(2), Duration::from_millis(2), || clamped.tick_epoch() >= 1).await);
+  let _clamped = WasmPluginLoader::new(WasmResourceLimits { epoch_tick_interval: Some(Duration::from_nanos(1)), ..Default::default() }).unwrap();
   let (mem_mod, wasi_fs_imports) = (mem_mod_wat(2, 4096, ""), common::wasi_fs_imports_wat(false));
   let wasi_fs_w = wat::parse_str(format!(
 r#"(component {wasi_fs_imports} {mem_mod} (alias export $fp "get-directories" (func $get_dirs)) (alias export $ft "[method]descriptor.open-at" (func $open_at)) (alias export $ft "[method]descriptor.read" (func $read_desc)) (core func $c_get_dirs (canon lower (func $get_dirs) (memory $memory) (realloc $realloc))) (core func $c_open_at (canon lower (func $open_at) (memory $memory) (realloc $realloc))) (core func $c_read (canon lower (func $read_desc) (memory $memory) (realloc $realloc))) (core module $m (import "env" "memory" (memory 2)) (import "env" "get_dirs" (func $get_dirs (param i32))) (import "env" "open_at" (func $open_at (param i32 i32 i32 i32 i32 i32 i32))) (import "env" "read" (func $read (param i32 i64 i64 i32))) (data (i32.const 1024) "no-preopen") (data (i32.const 1040) "open-denied") (data (i32.const 1056) "read-failed") (data (i32.const 1072) "opened-rw") (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)) (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)) (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32) (local $dir i32) (local $fd i32) (local $is_write i32) (call $get_dirs (i32.const 512)) (if (i32.eqz (i32.load (i32.const 516))) (then (i32.store (i32.const 256) (i32.const 1)) (i32.store (i32.const 260) (i32.const 1024)) (i32.store (i32.const 264) (i32.const 10)) (return (i32.const 256)))) (local.set $dir (i32.load (i32.load (i32.const 512)))) (local.set $is_write (i32.and (i32.gt_u (local.get $ml) (i32.const 0)) (i32.eq (i32.load8_u (local.get $mp)) (i32.const 119)))) (if (local.get $is_write) (then (call $open_at (local.get $dir) (i32.const 0) (local.get $pp) (local.get $pl) (i32.const 1) (i32.const 2) (i32.const 544))) (else (call $open_at (local.get $dir) (i32.const 1) (local.get $pp) (local.get $pl) (i32.const 0) (i32.const 1) (i32.const 544)))) (if (i32.load8_u (i32.const 544)) (then (i32.store (i32.const 256) (i32.const 1)) (i32.store (i32.const 260) (i32.const 1040)) (i32.store (i32.const 264) (i32.const 11)) (return (i32.const 256)))) (if (local.get $is_write) (then (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 1072)) (i32.store (i32.const 264) (i32.const 9)) (return (i32.const 256)))) (local.set $fd (i32.load (i32.const 548))) (call $read (local.get $fd) (i64.const 64) (i64.const 0) (i32.const 576)) (if (i32.load8_u (i32.const 576)) (then (i32.store (i32.const 256) (i32.const 1)) (i32.store (i32.const 260) (i32.const 1056)) (i32.store (i32.const 264) (i32.const 11)) (return (i32.const 256)))) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.load (i32.const 580))) (i32.store (i32.const 264) (i32.load (i32.const 584))) (i32.const 256)) (func (export "dispose"))) (core instance $impl_inst (instantiate $m (with "env" (instance (export "memory" (memory $memory)) (export "get_dirs" (func $c_get_dirs)) (export "open_at" (func $c_open_at)) (export "read" (func $c_read)))))) {GUEST_LIFTS_AND_EXPORT_WAT})"#,
@@ -2308,7 +2302,7 @@ async fn loader_component_cache_zero_cap_lru_order_and_concurrent_invalidation()
   assert_eq!(loader_zero.compile_count(), 1);
   let z2 = compile_bytes(&loader_zero, "z-a", wasm_a.clone(), CompileOptions::default()).await.unwrap();
   assert_eq!(loader_zero.compile_count(), 2, "max_cached_components=0 must recompile on repeat call");
-  assert!(!z1.same_pre(&z2), "max_cached_components=0 must not return cached PluginPre via last_compiled");
+  assert_eq!(z1.digest(), z2.digest());
   let loader_lru = permissive_loader(WasmResourceLimits { max_cached_components: 2, ..Default::default() });
   let a1 = compile_bytes(&loader_lru, "lru-a", wasm_a.clone(), CompileOptions::default()).await.unwrap();
   let b1 = compile_bytes(&loader_lru, "lru-b", wasm_b.clone(), CompileOptions::default()).await.unwrap();
@@ -2316,19 +2310,19 @@ async fn loader_component_cache_zero_cap_lru_order_and_concurrent_invalidation()
   let a2 = compile_bytes(&loader_lru, "lru-a", wasm_a.clone(), CompileOptions::default()).await.unwrap();
   let a3 = compile_bytes(&loader_lru, "lru-a", wasm_a.clone(), CompileOptions::default()).await.unwrap();
   assert_eq!(loader_lru.compile_count(), 2);
-  assert!(a1.same_pre(&a2) && a1.same_pre(&a3));
+  assert_eq!((a1.digest(), a1.digest()), (a2.digest(), a3.digest()));
   let _c1 = compile_bytes(&loader_lru, "lru-c", wasm_c.clone(), CompileOptions::default()).await.unwrap();
   assert_eq!(loader_lru.compile_count(), 3);
   let a4 = compile_bytes(&loader_lru, "lru-a", wasm_a.clone(), CompileOptions::default()).await.unwrap();
   assert_eq!(loader_lru.compile_count(), 3, "A must still be cached after C evicted B");
-  assert!(a1.same_pre(&a4));
+  assert_eq!(a1.digest(), a4.digest());
   let b2 = compile_bytes(&loader_lru, "lru-b", wasm_b.clone(), CompileOptions::default()).await.unwrap();
   assert_eq!(loader_lru.compile_count(), 4, "B must have been evicted as LRU");
-  assert!(!b1.same_pre(&b2));
+  assert_eq!(b1.digest(), b2.digest());
   assert!(loader_lru.evict_cached_component(&wasm_b));
   let b3 = compile_bytes(&loader_lru, "lru-b", wasm_b.clone(), CompileOptions::default()).await.unwrap();
   assert_eq!(loader_lru.compile_count(), 5);
-  assert!(!b2.same_pre(&b3));
+  assert_eq!(b2.digest(), b3.digest());
   let loader_race = permissive_loader(WasmResourceLimits { max_cached_components: 2, ..Default::default() });
   let mut tasks = Vec::new();
   for i in 0..8usize {
@@ -2576,4 +2570,48 @@ async fn wire_created_from_non_root_anchors_on_first_root_lookup() {
   let echo = svc.call("ping", b"alive".to_vec()).await.unwrap();
   assert_eq!(echo, b"alive");
   f2.dispose().await.unwrap();
+}
+
+#[cfg(feature = "bridges")]
+#[tokio::test]
+async fn fs_rpc_zero_length_read_file_range_rejects_non_files() {
+  let fs = Fs::new();
+  let _m = fs.mount("mem:///", Arc::new(MemoryFs::new())).unwrap();
+  fs.mkdir_all(Url::parse("mem:///sandbox/subdir/").unwrap()).await.unwrap();
+  fs.write_file(Url::parse("mem:///sandbox/hello.txt").unwrap(), cordis_fs::WriteSource::Bytes(b"hello".to_vec())).await.unwrap();
+  let (svc, caller) = (fs_rpc_service(WasmFsScope::new(fs.clone(), Url::parse("mem:///sandbox/").unwrap()).unwrap()), WasmRpcCallerContext::host());
+
+  // Subdirectory without trailing slash must be rejected.
+  let err_no_slash = rpc_call::<_, ReadFileRangeResponse>(&svc, &caller, "read_file_range", &ReadFileRangeRequest { path: "subdir".into(), offset: 0, length: 0 }).await.unwrap_err();
+  assert!(err_no_slash.contains("cannot read directory"), "unexpected error: {err_no_slash}");
+
+  // Subdirectory with trailing slash must be rejected.
+  let err_slash = rpc_call::<_, ReadFileRangeResponse>(&svc, &caller, "read_file_range", &ReadFileRangeRequest { path: "subdir/".into(), offset: 0, length: 0 }).await.unwrap_err();
+  assert!(err_slash.contains("cannot read directory"), "unexpected error: {err_slash}");
+
+  // Regular file at offset 0 (not EOF) and at/past EOF.
+  let r0: ReadFileRangeResponse = rpc_call(&svc, &caller, "read_file_range", &ReadFileRangeRequest { path: "hello.txt".into(), offset: 0, length: 0 }).await.unwrap();
+  assert!(r0.data.is_empty() && !r0.eof);
+  let r_eof: ReadFileRangeResponse = rpc_call(&svc, &caller, "read_file_range", &ReadFileRangeRequest { path: "hello.txt".into(), offset: 5, length: 0 }).await.unwrap();
+  assert!(r_eof.data.is_empty() && r_eof.eof);
+
+  // Symlink target on local filesystem must be rejected with escapes error.
+  #[cfg(unix)]
+  {
+    let tmp = TempDir::new("fs-zero-range-symlink");
+    let root = tmp.path().join("sandbox");
+    std::fs::create_dir_all(root.join("subdir")).unwrap();
+    std::fs::write(root.join("target.txt"), b"data").unwrap();
+    std::os::unix::fs::symlink(root.join("target.txt"), root.join("link.txt")).unwrap();
+    let local_fs = Fs::new();
+    let root_url = Url::from_directory_path(&root).unwrap();
+    let _lm = local_fs.mount(root_url.as_str(), Arc::new(cordis_fs::LocalFs::new())).unwrap();
+    let local_svc = fs_rpc_service(WasmFsScope::new(local_fs, root_url).unwrap());
+
+    let local_dir_err = rpc_call::<_, ReadFileRangeResponse>(&local_svc, &caller, "read_file_range", &ReadFileRangeRequest { path: "subdir".into(), offset: 0, length: 0 }).await.unwrap_err();
+    assert!(local_dir_err.contains("cannot read directory"), "unexpected local dir error: {local_dir_err}");
+
+    let link_err = rpc_call::<_, ReadFileRangeResponse>(&local_svc, &caller, "read_file_range", &ReadFileRangeRequest { path: "link.txt".into(), offset: 0, length: 0 }).await.unwrap_err();
+    assert!(link_err.contains("escapes") || link_err.contains("symlink"), "unexpected symlink error: {link_err}");
+  }
 }

@@ -32,6 +32,7 @@ All structured payloads exchanged over `cordis:plugin@1.0.0` use raw **[postcard
   - Empty `config` (`[]`) represents an empty configuration (decoding cleanly into `()`, `Option<T>`, and `#[serde(default)]` structs).
   - When `cordis.yml` supplies a `config:` block (or when the plugin manifest declares a `config_schema`), non-empty `config` bytes are encoded as `WireConfigValue` (wire-compatible with `cordis_spec::ConfigValue`).
   - Without `WireConfigValue` framing, `config` may carry a positional `postcard`-encoded configuration struct agreed upon by the host and plugin.
+  - Because `guest.apply` carries untagged bytes with no magic prefix, Rust plugins using `cordis-package-sdk` select the decoding mode explicitly at compile time via `CordisPlugin::CONFIG_ENCODING` (`ConfigEncoding::Wire` by default for `WireConfigValue` / `cordis.yml`, or `ConfigEncoding::Raw` for positional `postcard` structs; function-style plugins can opt into raw mode with `plugin!(raw Config, apply)`). Host callers and plugin authors must match modes explicitly.
   - Exact `postcard` layout of `WireConfigValue` (enum, 0-based `varint` discriminant):
     - `0 = Null` (no payload)
     - `1 = Bool(bool)` (`0x00` or `0x01`)

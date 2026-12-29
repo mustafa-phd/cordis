@@ -61,7 +61,34 @@ pub struct PostcardWalBackend {
   compacting: AtomicBool,
   consecutive_compact_failures: AtomicU32,
   compact_backoff_until_ms: AtomicU64,
-  fault_partial_write_bytes: AtomicUsize,
+}
+struct TempWalFile<'a> {
+  dir: &'a CapDir,
+  name: PathBuf,
+  file: Option<std::fs::File>,
+  committed: bool,
+}
+impl<'a> TempWalFile<'a> {
+  fn file_mut(&mut self) -> Result<&mut std::fs::File, String> {
+    self.file.as_mut().ok_or_else(|| "KV WAL temp file handle missing".to_owned())
+  }
+  #[cfg(unix)]
+  fn commit_and_take(mut self) -> Option<std::fs::File> {
+    self.committed = true;
+    self.file.take()
+  }
+  #[cfg(not(unix))]
+  fn disarm(mut self) {
+    self.committed = true;
+  }
+}
+impl Drop for TempWalFile<'_> {
+  fn drop(&mut self) {
+    self.file = None;
+    if !self.committed {
+      let _ = self.dir.remove_file(&self.name);
+    }
+  }
 }
 impl PostcardWalBackend {
   fn validate_wal_leaf(path: &Path) -> Result<PathBuf, String> {
@@ -145,31 +172,17 @@ impl PostcardWalBackend {
       compacting: AtomicBool::new(false),
       consecutive_compact_failures: AtomicU32::new(0),
       compact_backoff_until_ms: AtomicU64::new(0),
-      fault_partial_write_bytes: AtomicUsize::new(0),
     })
   }
   pub fn path(&self) -> &std::path::Path {
     &self.path
   }
-  pub fn with_compact_threshold_bytes(self, bytes: u64) -> Self {
-    self.compact_threshold_bytes.store(bytes.max(1), Ordering::Release);
-    self
-  }
-  pub fn with_compact_threshold_ops(self, ops: u64) -> Self {
-    self.compact_threshold_ops.store(ops.max(1), Ordering::Release);
-    self
-  }
-  pub fn with_max_wal_bytes(self, max_bytes: u64) -> Self {
-    self.max_wal_bytes.store(max_bytes.max(KV_WAL_MAGIC.len() as u64), Ordering::Release);
-    self
-  }
-  pub fn with_max_compaction_delta_bytes(self, max_bytes: usize) -> Self {
-    self.max_compaction_delta_bytes.store(max_bytes.max(1), Ordering::Release);
-    self
-  }
-  pub fn with_sync_on_write(self, sync: bool) -> Self {
-    self.sync_on_write.store(sync, Ordering::Release);
-    self
+  opt_builders! {
+    with_compact_threshold_bytes(bytes: u64) => compact_threshold_bytes = AtomicU64::new(bytes.max(1));
+    with_compact_threshold_ops(ops: u64) => compact_threshold_ops = AtomicU64::new(ops.max(1));
+    with_max_wal_bytes(max_bytes: u64) => max_wal_bytes = AtomicU64::new(max_bytes.max(KV_WAL_MAGIC.len() as u64));
+    with_max_compaction_delta_bytes(max_bytes: usize) => max_compaction_delta_bytes = AtomicUsize::new(max_bytes.max(1));
+    with_sync_on_write(sync: bool) => sync_on_write = AtomicBool::new(sync);
   }
   fn elapsed_ms(&self) -> u64 {
     u64::try_from(self.created_at.elapsed().as_millis()).unwrap_or(u64::MAX)
@@ -184,10 +197,6 @@ impl PostcardWalBackend {
     let delay_ms = COMPACT_BACKOFF_BASE_MS.saturating_mul(1u64 << shift).min(COMPACT_BACKOFF_MAX_MS);
     let until = self.elapsed_ms().saturating_add(delay_ms).max(1);
     self.compact_backoff_until_ms.store(until, Ordering::Release);
-  }
-  #[doc(hidden)]
-  pub fn inject_partial_write_failure(&self, partial_bytes: usize) {
-    self.fault_partial_write_bytes.store(partial_bytes, Ordering::Release);
   }
   fn frame_checksum(frame_type: u8, len_le: [u8; 4], payload: &[u8]) -> [u8; 32] {
     let mut hasher = cordis_integrity::Blake3Hasher::new();
@@ -280,24 +289,16 @@ impl PostcardWalBackend {
       let file_name = self.file_name.to_string_lossy();
       PathBuf::from(format!(".{file_name}.tmp.{}.{}", std::process::id(), state.compact_seq))
     };
-    let mut tmp = Self::open_in_parent(&self.parent_dir, &tmp_name, SafeOpenOptions { read: true, append: true, ..SafeOpenOptions::write_create_new() })
+    let tmp_file = Self::open_in_parent(&self.parent_dir, &tmp_name, SafeOpenOptions { read: true, append: true, ..SafeOpenOptions::write_create_new() })
       .map_err(|e| format!("failed to create KV WAL temp file {}: {e}", self.path.with_file_name(&tmp_name).display()))?;
+    let mut tmp = TempWalFile { dir: &self.parent_dir, name: tmp_name, file: Some(tmp_file), committed: false };
     let mut written_bytes = KV_WAL_MAGIC.len() as u64;
-    let write_res: Result<(), String> = (|| {
-      tmp.write_all(KV_WAL_MAGIC).map_err(|e| format!("failed to write KV WAL temp header: {e}"))?;
-      for frame in &frames {
-        tmp.write_all(frame).map_err(|e| format!("failed to write KV WAL temp snapshot: {e}"))?;
-        written_bytes = written_bytes.saturating_add(frame.len() as u64);
-      }
-      Ok(())
-    })();
-    if let Err(err) = write_res {
-      drop(tmp);
-      let _ = self.parent_dir.remove_file(&tmp_name);
-      return Err(err);
+    tmp.file_mut()?.write_all(KV_WAL_MAGIC).map_err(|e| format!("failed to write KV WAL temp header: {e}"))?;
+    for frame in &frames {
+      tmp.file_mut()?.write_all(frame).map_err(|e| format!("failed to write KV WAL temp snapshot: {e}"))?;
+      written_bytes = written_bytes.saturating_add(frame.len() as u64);
     }
-    let mut delta_ops = 0u64;
-    let mut delta_bytes = 0u64;
+    let (mut delta_ops, mut delta_bytes) = (0u64, 0u64);
     for _ in 0..MAX_DRAIN_ROUNDS {
       let batch = {
         let mut state = lock(&self.inner);
@@ -305,9 +306,6 @@ impl PostcardWalBackend {
           state.compaction_aborted = false;
           state.compaction_deltas = None;
           state.compaction_delta_bytes = 0;
-          drop(state);
-          drop(tmp);
-          let _ = self.parent_dir.remove_file(&tmp_name);
           return Err("KV WAL compaction aborted: buffered compaction deltas exceeded byte cap".to_owned());
         }
         state.compaction_deltas.as_mut().map(std::mem::take).unwrap_or_default()
@@ -315,34 +313,18 @@ impl PostcardWalBackend {
       if batch.is_empty() {
         break;
       }
-      let drain_res: Result<(), String> = (|| {
-        for frame in &batch {
-          tmp.write_all(frame).map_err(|e| format!("failed to write KV WAL temp delta: {e}"))?;
-          let frame_len = frame.len() as u64;
-          written_bytes = written_bytes.saturating_add(frame_len);
-          delta_bytes = delta_bytes.saturating_add(frame_len);
-        }
-        delta_ops = delta_ops.saturating_add(batch.len() as u64);
-        Ok(())
-      })();
-      if let Err(err) = drain_res {
-        drop(tmp);
-        let _ = self.parent_dir.remove_file(&tmp_name);
-        return Err(err);
+      for frame in &batch {
+        tmp.file_mut()?.write_all(frame).map_err(|e| format!("failed to write KV WAL temp delta: {e}"))?;
+        let frame_len = frame.len() as u64;
+        written_bytes = written_bytes.saturating_add(frame_len);
+        delta_bytes = delta_bytes.saturating_add(frame_len);
       }
+      delta_ops = delta_ops.saturating_add(batch.len() as u64);
     }
     let sync_on_write = self.sync_on_write.load(Ordering::Acquire);
-    let pre_sync_res: Result<(), String> = (|| {
-      tmp.flush().map_err(|e| format!("failed to flush KV WAL temp file: {e}"))?;
-      if sync_on_write {
-        tmp.sync_data().map_err(|e| format!("failed to sync KV WAL temp file: {e}"))?;
-      }
-      Ok(())
-    })();
-    if let Err(err) = pre_sync_res {
-      drop(tmp);
-      let _ = self.parent_dir.remove_file(&tmp_name);
-      return Err(err);
+    tmp.file_mut()?.flush().map_err(|e| format!("failed to flush KV WAL temp file: {e}"))?;
+    if sync_on_write {
+      tmp.file_mut()?.sync_data().map_err(|e| format!("failed to sync KV WAL temp file: {e}"))?;
     }
     #[cfg(unix)]
     {
@@ -352,18 +334,12 @@ impl PostcardWalBackend {
           state.compaction_aborted = false;
           state.compaction_deltas = None;
           state.compaction_delta_bytes = 0;
-          drop(state);
-          drop(tmp);
-          let _ = self.parent_dir.remove_file(&tmp_name);
           return Err("KV WAL compaction aborted: buffered compaction deltas exceeded byte cap".to_owned());
         }
         state.compaction_committing = true;
       }
-      if let Err(e) = self.parent_dir.rename(&tmp_name, &self.parent_dir, &self.file_name) {
-        drop(tmp);
-        let _ = self.parent_dir.remove_file(&tmp_name);
-        return Err(format!("failed to commit compacted KV WAL {}: {e}", self.path.display()));
-      }
+      self.parent_dir.rename(&tmp.name, &self.parent_dir, &self.file_name).map_err(|e| format!("failed to commit compacted KV WAL {}: {e}", self.path.display()))?;
+      let mut committed_file = tmp.commit_and_take().ok_or_else(|| "KV WAL temp file handle missing".to_owned())?;
       let (sync_tail_fd, commit_err) = {
         let mut state = lock(&self.inner);
         let tail_deltas = state.compaction_deltas.take().unwrap_or_default();
@@ -373,18 +349,18 @@ impl PostcardWalBackend {
         let tail_res: Result<(), String> = (|| {
           if !tail_deltas.is_empty() {
             for frame in &tail_deltas {
-              tmp.write_all(frame).map_err(|e| format!("failed to write KV WAL tail delta: {e}"))?;
+              committed_file.write_all(frame).map_err(|e| format!("failed to write KV WAL tail delta: {e}"))?;
               let frame_len = frame.len() as u64;
               written_bytes = written_bytes.saturating_add(frame_len);
               delta_bytes = delta_bytes.saturating_add(frame_len);
             }
             delta_ops = delta_ops.saturating_add(tail_deltas.len() as u64);
-            tmp.flush().map_err(|e| format!("failed to flush KV WAL tail delta: {e}"))?;
+            committed_file.flush().map_err(|e| format!("failed to flush KV WAL tail delta: {e}"))?;
           }
           Ok(())
         })();
-        let sync_fd = if tail_res.is_ok() && sync_on_write && !tail_deltas.is_empty() { tmp.try_clone().ok() } else { None };
-        state.file = Some(tmp);
+        let sync_fd = if tail_res.is_ok() && sync_on_write && !tail_deltas.is_empty() { committed_file.try_clone().ok() } else { None };
+        state.file = Some(committed_file);
         state.file_bytes = written_bytes;
         state.bytes_since_compact = delta_bytes;
         state.ops_since_compact = delta_ops;
@@ -409,41 +385,30 @@ impl PostcardWalBackend {
         state.compaction_aborted = false;
         state.compaction_deltas = None;
         state.compaction_delta_bytes = 0;
-        drop(state);
-        drop(tmp);
-        let _ = self.parent_dir.remove_file(&tmp_name);
         return Err("KV WAL compaction aborted: buffered compaction deltas exceeded byte cap".to_owned());
       }
       let tail_deltas = state.compaction_deltas.take().unwrap_or_default();
       state.compaction_delta_bytes = 0;
-      let tail_res: Result<(), String> = (|| {
-        if !tail_deltas.is_empty() {
-          for frame in &tail_deltas {
-            tmp.write_all(frame).map_err(|e| format!("failed to write KV WAL tail delta: {e}"))?;
-            let frame_len = frame.len() as u64;
-            written_bytes = written_bytes.saturating_add(frame_len);
-            delta_bytes = delta_bytes.saturating_add(frame_len);
-          }
-          delta_ops = delta_ops.saturating_add(tail_deltas.len() as u64);
-          tmp.flush().map_err(|e| format!("failed to flush KV WAL temp file: {e}"))?;
-          if sync_on_write {
-            tmp.sync_data().map_err(|e| format!("failed to sync KV WAL temp file: {e}"))?;
-          }
+      if !tail_deltas.is_empty() {
+        for frame in &tail_deltas {
+          tmp.file_mut()?.write_all(frame).map_err(|e| format!("failed to write KV WAL tail delta: {e}"))?;
+          let frame_len = frame.len() as u64;
+          written_bytes = written_bytes.saturating_add(frame_len);
+          delta_bytes = delta_bytes.saturating_add(frame_len);
         }
-        Ok(())
-      })();
-      if let Err(err) = tail_res {
-        drop(tmp);
-        let _ = self.parent_dir.remove_file(&tmp_name);
-        return Err(err);
+        delta_ops = delta_ops.saturating_add(tail_deltas.len() as u64);
+        tmp.file_mut()?.flush().map_err(|e| format!("failed to flush KV WAL temp file: {e}"))?;
+        if sync_on_write {
+          tmp.file_mut()?.sync_data().map_err(|e| format!("failed to sync KV WAL temp file: {e}"))?;
+        }
       }
-      drop(tmp);
+      tmp.file = None;
       state.file = None;
-      if let Err(e) = self.parent_dir.rename(&tmp_name, &self.parent_dir, &self.file_name) {
-        let _ = self.parent_dir.remove_file(&tmp_name);
+      if let Err(e) = self.parent_dir.rename(&tmp.name, &self.parent_dir, &self.file_name) {
         state.file = self.open_wal_append_file().ok();
         return Err(format!("failed to commit compacted KV WAL {}: {e}", self.path.display()));
       }
+      tmp.disarm();
       let reopened = self.open_wal_append_file().map_err(|e| format!("failed to reopen compacted KV WAL {}: {e}", self.path.display()))?;
       state.file = Some(reopened);
       state.file_bytes = written_bytes;
@@ -680,16 +645,9 @@ impl KvBackend for PostcardWalBackend {
     let frame = Self::encode_frame(KV_WAL_FRAME_MUTATION, &payload)?;
     let mut state = lock(&self.inner);
     let prev_len = state.file_bytes;
-    let partial_fault = self.fault_partial_write_bytes.swap(0, Ordering::AcqRel);
     let write_res: Result<(), String> = {
       let file = state.file.as_mut().ok_or_else(|| format!("KV WAL {} handle is detached", self.path.display()))?;
       let res: Result<(), String> = (|| {
-        if partial_fault > 0 {
-          let n = partial_fault.min(frame.len());
-          let _ = file.write_all(&frame[..n]);
-          let _ = file.flush();
-          return Err(format!("injected partial write failure on KV WAL {}", self.path.display()));
-        }
         file.write_all(&frame).map_err(|e| format!("failed to append KV WAL {}: {e}", self.path.display()))?;
         file.flush().map_err(|e| format!("failed to flush KV WAL {}: {e}", self.path.display()))?;
         if self.sync_on_write.load(Ordering::Acquire) {

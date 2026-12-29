@@ -404,23 +404,24 @@ impl fmt::Display for HttpError {
 }
 impl core::error::Error for HttpError {}
 macro_rules! impl_http_errors {
-  ($($ty:ty => |$e:ident| $body:expr;)*) => {
+  ($($(#[$meta:meta])* $ty:ty => |$e:ident| $body:expr;)*) => {
     impl IntoErrorResponse for HttpError { fn into_error_response(self) -> Response { self.to_response() } }
-    $(impl From<$ty> for HttpError { fn from($e: $ty) -> Self { $body } } impl IntoErrorResponse for $ty { fn into_error_response(self) -> Response { HttpError::from(self).to_response() } })*
+    $(
+      $(#[$meta])*
+      impl From<$ty> for HttpError { fn from($e: $ty) -> Self { $body } }
+      $(#[$meta])*
+      impl IntoErrorResponse for $ty { fn into_error_response(self) -> Response { HttpError::from(self).to_response() } }
+    )*
   };
 }
-impl_http_errors! { ErrorCode => |e| Self::Wasi(e); GuestError => |e| Self::Codec(e); Utf8Error => |e| Self::Utf8(e.to_string()); String => |e| Self::Other(e); &str => |e| Self::Other(String::from(e)); }
-#[cfg(feature = "json")]
-impl From<serde_json::Error> for HttpError {
-  fn from(e: serde_json::Error) -> Self {
-    Self::Json(e.to_string())
-  }
-}
-#[cfg(feature = "json")]
-impl IntoErrorResponse for serde_json::Error {
-  fn into_error_response(self) -> Response {
-    HttpError::from(self).to_response()
-  }
+impl_http_errors! {
+  ErrorCode => |e| Self::Wasi(e);
+  GuestError => |e| Self::Codec(e);
+  Utf8Error => |e| Self::Utf8(e.to_string());
+  String => |e| Self::Other(e);
+  &str => |e| Self::Other(String::from(e));
+  #[cfg(feature = "json")]
+  serde_json::Error => |e| Self::Json(e.to_string());
 }
 fn transport_err(msg: &str) -> HttpError {
   HttpError::Transport(String::from(msg))
@@ -907,7 +908,6 @@ pub struct IncomingBodyStream {
   eof: bool,
   stream_open: bool,
   body_open: bool,
-  drop_trace: Option<Rc<RefCell<Vec<&'static str>>>>,
   trailers: Option<HttpHeaders>,
 }
 impl IncomingBodyStream {
@@ -1243,33 +1243,22 @@ mod imp {
   use super::*;
   impl IncomingBodyStream {
     pub fn from_request_bytes(data: impl Into<Vec<u8>>) -> Self {
-      Self { is_request: true, data: data.into(), offset: 0, eof: false, stream_open: true, body_open: true, drop_trace: None, trailers: None }
+      Self { is_request: true, data: data.into(), offset: 0, eof: false, stream_open: true, body_open: true, trailers: None }
     }
     pub fn from_response_bytes(data: impl Into<Vec<u8>>) -> Self {
-      Self { is_request: false, data: data.into(), offset: 0, eof: false, stream_open: true, body_open: true, drop_trace: None, trailers: None }
+      Self { is_request: false, data: data.into(), offset: 0, eof: false, stream_open: true, body_open: true, trailers: None }
     }
     pub fn with_trailers(mut self, trailers: impl Into<HttpHeaders>) -> Self {
       self.trailers = Some(trailers.into()).filter(|t| !t.is_empty());
       self
     }
-    #[doc(hidden)]
-    pub fn with_drop_trace(mut self, trace: Rc<RefCell<Vec<&'static str>>>) -> Self {
-      self.drop_trace = Some(trace);
-      self
-    }
     fn close_handles(&mut self) {
       if self.stream_open {
         self.stream_open = false;
-        if let Some(trace) = &self.drop_trace {
-          trace.borrow_mut().push("stream");
-        }
       }
       if self.body_open {
         debug_assert!(!self.stream_open, "child stream must be dropped before parent body");
         self.body_open = false;
-        if let Some(trace) = &self.drop_trace {
-          trace.borrow_mut().push("body");
-        }
       }
     }
     pub fn next_chunk(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, HttpError> {

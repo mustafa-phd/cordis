@@ -126,11 +126,7 @@ fn push_cas_resource(state: &mut WasmStoreState, store_name: String, key: String
     .map_err(|err| KvErr::Other(format!("WASI resource table limit exceeded: {err}")))
 }
 fn resolve_kv_bucket(state: &WasmStoreState, bucket: &Resource<WasiKvBucket>) -> wasmtime::Result<Result<(String, KvStore), KvErr>> {
-  let store_name = state.wasi_table.get(bucket)?.store_name.as_str();
-  if let Err(err) = KvStore::check_caller_store(&state.caller_context, store_name) {
-    return Ok(Err(err.into()));
-  }
-  Ok(state.kv_store.as_ref().map(|kv| (store_name.to_owned(), kv.clone())).ok_or(KvErr::NoSuchStore))
+  Ok(resolve_kv_bucket_ref(state, bucket)?.map(|(s, kv)| (s.to_owned(), kv.clone())))
 }
 fn max_batch_items(state: &WasmStoreState) -> usize {
   state.kv_store.as_ref().map_or(crate::stores::DEFAULT_MAX_BATCH_ITEMS, KvStore::max_batch_items)
@@ -340,6 +336,14 @@ macro_rules! link_keyvalue_pkg {
         }
       };
     }
+    macro_rules! kv_async_write {
+      ($store:expr, $b:expr, $iface:literal, $op:literal, |$s:ident, $kv:ident| $body:expr) => {{
+        let ($s, $kv) = try_lift!(resolve_kv_bucket($store.data(), &$b)?);
+        let timeout = $store.data().caller_context.limits.max_call_duration;
+        let s_name = $s.clone();
+        Ok((run_wasi_kv_write(&$kv, &s_name, timeout, concat!("wasi:keyvalue/", $iface, "@", $ver, ".", $op), move |$kv| $body).await.map_err(Error::from),))
+      }};
+    }
     {
       use wasi::$pkg::store::{Error, KeyResponse};
       let mut inst = $linker.instance(concat!("wasi:keyvalue/store@", $ver))?;
@@ -362,20 +366,14 @@ macro_rules! link_keyvalue_pkg {
           charge_kv!(store, "store", "bucket.set");
           let k = try_lift!(lift_bounded_kv_str(&store, key, "kv key")?);
           let v = try_lift!(lift_bounded_kv_bytes(&store, val, "kv value"));
-          let (s, kv) = try_lift!(resolve_kv_bucket(store.data(), &b)?);
-          let timeout = store.data().caller_context.limits.max_call_duration;
-          let s_move = s.clone();
-          Ok((run_wasi_kv_write(&kv, &s, timeout, concat!("wasi:keyvalue/store@", $ver, ".bucket.set"), move |kv| kv.set(s_move, k, v, None)).await.map_err(Error::from),))
+          kv_async_write!(store, b, "store", "bucket.set", |s, kv| kv.set(s, k, v, None))
         })
       })?;
       inst.func_wrap_async("[method]bucket.delete", |mut store, (b, key): (Resource<WasiKvBucket>, WasmStr)| {
         Box::new(async move {
           charge_kv!(store, "store", "bucket.delete");
           let k = try_lift!(lift_bounded_kv_str(&store, key, "kv key")?);
-          let (s, kv) = try_lift!(resolve_kv_bucket(store.data(), &b)?);
-          let timeout = store.data().caller_context.limits.max_call_duration;
-          let s_move = s.clone();
-          Ok((run_wasi_kv_write(&kv, &s, timeout, concat!("wasi:keyvalue/store@", $ver, ".bucket.delete"), move |kv| kv.try_delete(&s_move, &k).map(|_| ())).await.map_err(Error::from),))
+          kv_async_write!(store, b, "store", "bucket.delete", |s, kv| kv.try_delete(&s, &k).map(|_| ()))
         })
       })?;
       inst.func_wrap("[method]bucket.exists", |mut store, (b, key): (Resource<WasiKvBucket>, WasmStr)| {
@@ -400,10 +398,7 @@ macro_rules! link_keyvalue_pkg {
         Box::new(async move {
           charge_kv!(store, "atomics", "increment");
           let k = try_lift!(lift_bounded_kv_str(&store, key, "kv key")?);
-          let (s, kv) = try_lift!(resolve_kv_bucket(store.data(), &b)?);
-          let timeout = store.data().caller_context.limits.max_call_duration;
-          let s_move = s.clone();
-          Ok((run_wasi_kv_write(&kv, &s, timeout, concat!("wasi:keyvalue/atomics@", $ver, ".increment"), move |kv| kv.increment(s_move, k, delta, None)).await.map_err(Error::from),))
+          kv_async_write!(store, b, "atomics", "increment", |s, kv| kv.increment(s, k, delta, None))
         })
       })?;
       inst.func_wrap("[static]cas.new", |mut store, (b, key): (Resource<WasiKvBucket>, WasmStr)| {
@@ -453,21 +448,15 @@ macro_rules! link_keyvalue_pkg {
         Box::new(async move {
           charge_kv!(store, "batch", "set-many");
           let entries = try_lift!(lift_bounded_kv_set_many(&mut store, kvs)?);
-          let (s, kv) = try_lift!(resolve_kv_bucket(store.data(), &b)?);
           let max_bytes = store.data().caller_context.max_payload_bytes();
-          let timeout = store.data().caller_context.limits.max_call_duration;
-          let s_move = s.clone();
-          Ok((run_wasi_kv_write(&kv, &s, timeout, concat!("wasi:keyvalue/batch@", $ver, ".set-many"), move |kv| kv.set_many(s_move, entries, Some(max_bytes))).await.map_err(Error::from),))
+          kv_async_write!(store, b, "batch", "set-many", |s, kv| kv.set_many(s, entries, Some(max_bytes)))
         })
       })?;
       inst.func_wrap_async("delete-many", |mut store, (b, keys): (Resource<WasiKvBucket>, WasmList<WasmStr>)| {
         Box::new(async move {
           charge_kv!(store, "batch", "delete-many");
           let keys = try_lift!(lift_bounded_kv_keys(&mut store, keys, "delete_many")?);
-          let (s, kv) = try_lift!(resolve_kv_bucket(store.data(), &b)?);
-          let timeout = store.data().caller_context.limits.max_call_duration;
-          let s_move = s.clone();
-          Ok((run_wasi_kv_write(&kv, &s, timeout, concat!("wasi:keyvalue/batch@", $ver, ".delete-many"), move |kv| kv.delete_many(&s_move, &keys).map(|_| ())).await.map_err(Error::from),))
+          kv_async_write!(store, b, "batch", "delete-many", |s, kv| kv.delete_many(&s, &keys).map(|_| ()))
         })
       })?;
     }

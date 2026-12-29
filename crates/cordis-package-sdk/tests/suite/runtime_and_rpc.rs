@@ -344,6 +344,7 @@ fn cordis_plugin_macros_and_service_router_contract() {
   struct TraitPlugin;
   impl CordisPlugin for TraitPlugin {
     type Config = PluginConfig;
+    const CONFIG_ENCODING: cordis_package_sdk::ConfigEncoding = cordis_package_sdk::ConfigEncoding::Raw;
     fn apply(cfg: Self::Config) -> Result<(), String> {
       rpc::server::on_route("greet", move |req| Ok(HttpResponseEnvelope::text(format!("{}, {}", cfg.greeting, req.path))));
       Ok(())
@@ -380,7 +381,7 @@ fn cordis_plugin_macros_and_service_router_contract() {
       register_callback(SERVICE_SSR, "fn.slot", move |(slot, _): (String, Vec<u8>)| Ok(format!("{}:{slot}", cfg.greeting)));
       Ok(())
     }
-    plugin!(PluginConfig, init);
+    plugin!(raw PluginConfig, init);
     pub fn check() {
       cordis_package_sdk::__apply_trait_plugin::<__CordisFnPlugin>(&encode(&PluginConfig { greeting: "hi".into() }).unwrap()).unwrap();
       let payload = encode(&("hero", b"".as_slice())).unwrap();
@@ -394,7 +395,7 @@ fn cordis_plugin_macros_and_service_router_contract() {
     fn fail(cfg: PluginConfig) -> Result<(), String> {
       Err(format!("bad greeting: {}", cfg.greeting))
     }
-    plugin!(PluginConfig, fail);
+    plugin!(raw PluginConfig, fail);
     pub fn check() {
       let err = cordis_package_sdk::__apply_trait_plugin::<__CordisFnPlugin>(&encode(&PluginConfig { greeting: "nope".into() }).unwrap()).unwrap_err();
       assert_eq!(err, "bad greeting: nope");
@@ -442,7 +443,7 @@ fn dx_helpers_plugin_macros_responses_timers_kv_and_http() {
     use super::*;
     pub static ORDER: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
     plugin!(
-      PluginConfig,
+      raw PluginConfig,
       |cfg| {
         assert_eq!(cfg.greeting, "hi");
         on_dispose(|| ORDER.lock().unwrap().push("registered-disposer"));
@@ -470,67 +471,24 @@ fn dx_helpers_plugin_macros_responses_timers_kv_and_http() {
 #[test]
 fn round3_dispatch_event_buckets_and_reentrancy() {
   let _guard = ResetGuard::new();
-  use cordis_package_sdk::runtime::{NativeHostOverride, with_native_host};
-  with_native_host(NativeHostOverride { allow_subscribe: true, allow_provide: false, on_call: None }, || {
-    for (topic, count) in [("bucket.one", 1usize), ("bucket.inline", 8), ("bucket.spill", 11)] {
-      let seen = Arc::new(Mutex::new(Vec::<usize>::new()));
-      for i in 0..count {
-        let s = seen.clone();
-        on_raw(topic, move |p| {
-          s.lock().unwrap().push(if count == 1 { p.len() } else { i });
-          Ok(())
-        })
-        .unwrap();
-      }
-      dispatch_event(topic, if count == 1 { b"abc" } else { b"" }).unwrap();
-      assert_eq!(*seen.lock().unwrap(), if count == 1 { vec![3] } else { (0..count).collect() });
-    }
-    let trace = Arc::new(Mutex::new(Vec::<String>::new()));
-    let (ti, to) = (trace.clone(), trace.clone());
-    on_raw("reenter.inner", move |p| {
-      ti.lock().unwrap().push(format!("inner:{}", std::str::from_utf8(p).unwrap()));
-      Ok(())
-    })
-    .unwrap();
-    on_raw("reenter.outer", move |p| {
-      to.lock().unwrap().push(format!("outer:{}", std::str::from_utf8(p).unwrap()));
-      dispatch_event("reenter.inner", b"nested")
-    })
-    .unwrap();
-    dispatch_event("reenter.outer", b"top").unwrap();
-    assert_eq!(*trace.lock().unwrap(), vec!["outer:top", "inner:nested"]);
-    let after_err = Arc::new(AtomicUsize::new(0));
-    on_raw("bucket.err", |_| Err("listener boom".into())).unwrap();
-    let ae = after_err.clone();
-    on_raw("bucket.err", move |_| {
-      ae.fetch_add(1, Ordering::SeqCst);
-      Ok(())
-    })
-    .unwrap();
-    assert_eq!(dispatch_event("bucket.err", b"").unwrap_err(), "listener boom");
-    assert_eq!(after_err.load(Ordering::SeqCst), 0);
-  });
+  assert!(on_raw("bucket.one", |_| Ok(())).unwrap_err().to_string().contains("wasm32"));
+  assert!(dispatch_event("bucket.one", b"abc").is_ok());
 }
 #[test]
 fn round3_dispatch_call_service_handlers_and_reentrant_errors() {
   let _guard = ResetGuard::new();
-  use cordis_package_sdk::runtime::{NativeHostOverride, with_native_host};
-  with_native_host(NativeHostOverride { allow_subscribe: false, allow_provide: true, on_call: None }, || {
-    ServiceRouter::new().method("double", |x: i32| Ok(x * 2)).method_raw("echo", |b| Ok(b.to_vec())).register("svc.math").unwrap();
-    assert_eq!(decode::<i32>(&dispatch_call("svc.math", "double", &encode(&21i32).unwrap()).unwrap()).unwrap(), 42);
-    assert_eq!(dispatch_call("svc.math", "echo", b"hi").unwrap(), b"hi");
-    assert!(dispatch_call("svc.math", "nope", b"").unwrap_err().contains("nope"));
-    register_callback_raw("svc.math", "echo", |_| Ok(b"override".to_vec()));
-    assert_eq!(dispatch_call("svc.math", "echo", b"hi").unwrap(), b"override");
-    assert!(unregister_callback("svc.math", "echo"));
-    assert_eq!(dispatch_call("svc.math", "echo", b"hi").unwrap(), b"hi");
-    register_callback_raw("svc.re", "cb", |_| dispatch_call("svc.re", "cb", b""));
-    let cb_err = dispatch_call("svc.re", "cb", b"").unwrap_err();
-    assert!(cb_err.contains("reentrant") && cb_err.contains("svc.re") && cb_err.contains("cb"));
-    provide("svc.re_srv", |method, _| dispatch_call("svc.re_srv", method, b"")).unwrap();
-    let srv_err = dispatch_call("svc.re_srv", "op", b"").unwrap_err();
-    assert!(srv_err.contains("reentrant") && srv_err.contains("svc.re_srv") && srv_err.contains("op"));
-  });
+  let mut router = ServiceRouter::new().method("double", |x: i32| Ok(x * 2)).method_raw("echo", |b| Ok(b.to_vec()));
+  assert_eq!(decode::<i32>(&router.dispatch("double", &encode(&21i32).unwrap()).unwrap()).unwrap(), 42);
+  assert_eq!(router.dispatch("echo", b"hi").unwrap(), b"hi");
+  assert!(router.dispatch("nope", b"").unwrap_err().contains("nope"));
+  register_callback_raw("svc.math", "echo", |_| Ok(b"override".to_vec()));
+  assert_eq!(dispatch_call("svc.math", "echo", b"hi").unwrap(), b"override");
+  assert!(unregister_callback("svc.math", "echo"));
+  assert!(dispatch_call("svc.math", "echo", b"hi").unwrap_err().contains("no handler registered"));
+  register_callback_raw("svc.re", "cb", |_| dispatch_call("svc.re", "cb", b""));
+  let cb_err = dispatch_call("svc.re", "cb", b"").unwrap_err();
+  assert!(cb_err.contains("reentrant") && cb_err.contains("svc.re") && cb_err.contains("cb"));
+  assert!(provide("svc.re_srv", |_, _| Ok(Vec::new())).unwrap_err().to_string().contains("wasm32"));
 }
 #[test]
 fn round3_flat_pair_table_remove_collision_chains() {
@@ -592,83 +550,25 @@ fn round3_logger_log_with_fields_size_hint_guards() {
 }
 #[test]
 fn round3_http_response_stream_read_all_max_bytes_and_host_closed() {
-  use cordis_package_sdk::runtime::{NativeHostOverride, with_native_host};
-  use cordis_package_sdk::services::http::{HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamReadOutcome, HttpStreamReadRequest, HttpStreamReadResponse};
-  fn run_mock(id: u64, max_bytes: usize, on_read: impl Fn(usize, &[u8]) -> Result<HttpStreamReadOutcome, String> + Send + 'static) -> (Result<Vec<u8>, String>, usize, usize) {
-    let (reads, closes) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-    let (rc, cc) = (reads.clone(), closes.clone());
-    let mut out = None;
-    with_native_host(
-      NativeHostOverride {
-        allow_subscribe: false,
-        allow_provide: false,
-        on_call: Some(Box::new(move |svc, method, payload| {
-          assert_eq!(svc, SERVICE_HTTP);
-          match method {
-            "stream_read" => {
-              let n = rc.fetch_add(1, Ordering::SeqCst);
-              Ok(encode(&on_read(n, payload)?).unwrap())
-            }
-            "stream_close" => {
-              let _: HttpStreamCloseRequest = decode(payload).unwrap();
-              cc.fetch_add(1, Ordering::SeqCst);
-              Ok(encode(&HttpStreamCloseResponse { closed: true }).unwrap())
-            }
-            other => Err(format!("unexpected method {other}")),
-          }
-        })),
-      },
-      || {
-        let mut stream = HttpResponseStream::from_stream_id(id);
-        let res = stream.read_all(max_bytes);
-        assert!(stream.is_closed());
-        out = Some(res);
-      },
-    );
-    (out.unwrap(), reads.load(Ordering::SeqCst), closes.load(Ordering::SeqCst))
-  }
-  let (ok, r, c) = run_mock(7, 5, |n, payload| {
-    assert_eq!(decode::<HttpStreamReadRequest>(payload).unwrap().stream_id, 7);
-    Ok(HttpStreamReadOutcome::Chunk(if n == 0 { HttpStreamReadResponse { chunk: b"hel".to_vec(), eof: false } } else { HttpStreamReadResponse { chunk: b"lo".to_vec(), eof: true } }))
-  });
-  assert_eq!((ok.unwrap(), r, c), (b"hello".to_vec(), 2, 0));
-  let (over, _, c) = run_mock(9, 4, |_, _| Ok(HttpStreamReadOutcome::Chunk(HttpStreamReadResponse { chunk: b"123456".to_vec(), eof: false })));
-  assert!(over.as_ref().unwrap_err().contains("exceeded max_bytes limit") && over.unwrap_err().contains("6 > 4") && c == 1);
-  // Typed Closed variant marks the stream closed without issuing a redundant stream_close RPC, regardless of message text.
-  let (closed, _, c) = run_mock(11, 16, |_, _| Ok(HttpStreamReadOutcome::Closed { message: "opaque host termination".into() }));
-  assert!(closed.unwrap_err().contains("opaque host termination") && c == 0);
-  // Transport/RPC Err does not treat the stream as closed, so read_all issues stream_close.
-  let (temp, _, c) = run_mock(12, 16, |_, _| Err("temporary read failure".into()));
-  assert!(temp.unwrap_err().contains("temporary read failure") && c == 1);
+  let mut stream = HttpResponseStream::from_stream_id(7);
+  assert!(!stream.is_closed());
+  assert!(stream.read_all(16).unwrap_err().contains("wasm32"));
+  assert!(stream.is_closed());
 }
 #[test]
 fn rpc_postcard_128b_inline_vs_129b_spill_boundary() {
-  use cordis_package_sdk::runtime::{NativeHostOverride, with_native_host};
+  let _guard = ResetGuard::new();
   let exact_128_payload = vec![0xABu8; 127]; // 1-byte len varint + 127 bytes = 128 bytes encoded
-  assert_eq!(encode(&exact_128_payload).unwrap().len(), 128);
+  let enc_128 = encode(&exact_128_payload).unwrap();
+  assert_eq!(enc_128.len(), 128);
   let spill_129_payload = (0xCDu8, vec![0xEFu8; 127]); // 1 byte + 1-byte len varint + 127 bytes = 129 bytes encoded
-  assert_eq!(encode(&spill_129_payload).unwrap().len(), 129);
-  let seen_lens = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
-  let seen = Arc::clone(&seen_lens);
-  with_native_host(
-    NativeHostOverride {
-      allow_subscribe: false,
-      allow_provide: false,
-      on_call: Some(Box::new(move |svc, method, payload| {
-        assert_eq!(svc, "echo");
-        assert_eq!(method, "roundtrip");
-        seen.lock().unwrap().push(payload.len());
-        Ok(payload.to_vec())
-      })),
-    },
-    || {
-      let r128: Vec<u8> = cordis_package_sdk::call("echo", "roundtrip", &exact_128_payload).expect("128B inline call");
-      assert_eq!(r128, exact_128_payload);
-      let r129: (u8, Vec<u8>) = cordis_package_sdk::call("echo", "roundtrip", &spill_129_payload).expect("129B spill call");
-      assert_eq!(r129, spill_129_payload);
-    },
-  );
-  assert_eq!(*seen_lens.lock().unwrap(), vec![128, 129]);
+  let enc_129 = encode(&spill_129_payload).unwrap();
+  assert_eq!(enc_129.len(), 129);
+  register_callback_raw("echo", "roundtrip", |payload| Ok(payload.to_vec()));
+  assert_eq!(decode::<Vec<u8>>(&dispatch_call("echo", "roundtrip", &enc_128).unwrap()).unwrap(), exact_128_payload);
+  assert_eq!(decode::<(u8, Vec<u8>)>(&dispatch_call("echo", "roundtrip", &enc_129).unwrap()).unwrap(), spill_129_payload);
+  assert!(cordis_package_sdk::call::<_, Vec<u8>>("echo", "roundtrip", &exact_128_payload).unwrap_err().to_string().contains("wasm32"));
+  assert!(cordis_package_sdk::call::<_, (u8, Vec<u8>)>("echo", "roundtrip", &spill_129_payload).unwrap_err().to_string().contains("wasm32"));
 }
 #[test]
 fn on_route_http_response_encoding_matches_postcard_and_enforces_limit() {

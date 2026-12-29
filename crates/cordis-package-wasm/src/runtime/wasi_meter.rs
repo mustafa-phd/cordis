@@ -165,33 +165,29 @@ macro_rules! meter_methods {
 }
 macro_rules! wrap_wasi {
   (sync $inst:expr, $view:ident, $map:ident, $pfx:literal; $($op:literal, $tr:ident :: $meth:ident ($($a:ident : $t:ty),*);)+) => {
-    $($inst.func_wrap(concat!("[method]", $op), |mut store, ($($a,)*): ($($t,)*)| {
-      charge_wasi_store(&mut store, concat!($pfx, ".", $op))?;
-      let res = $tr::$meth(wasi_view!(store.data_mut(), $view), $($a),*);
-      $map(store.data_mut(), res)
-    })?;)+
+    wrap_wasi!(@sync $inst, $view, $map, $pfx; $($op, $tr::$meth($($a : $t),*);)+);
   };
   (sync_clamp $inst:expr, $view:ident, $map:ident, $pfx:literal, |$s:ident| $cap:expr; $($op:literal, $tr:ident :: $meth:ident ($($a:ident : $t:ty),*) clamp $clamped:ident;)+) => {
+    wrap_wasi!(@sync $inst, $view, $map, $pfx; $($op, $tr::$meth($($a : $t),*) clamp $clamped |$s| $cap;)+);
+  };
+  (@sync $inst:expr, $view:ident, $map:ident, $pfx:literal; $($op:literal, $tr:ident :: $meth:ident ($($a:ident : $t:ty),*) $(clamp $clamped:ident |$s:ident| $cap:expr)?;)+) => {
     $($inst.func_wrap(concat!("[method]", $op), |mut store, ($($a,)*): ($($t,)*)| {
       charge_wasi_store(&mut store, concat!($pfx, ".", $op))?;
-      let $clamped = $clamped.min({ let $s = store.data(); $cap });
+      $(let $clamped = $clamped.min({ let $s = store.data(); $cap });)?
       let res = $tr::$meth(wasi_view!(store.data_mut(), $view), $($a),*);
       $map(store.data_mut(), res)
     })?;)+
   };
   (async $inst:expr, $view:ident, $map:ident, $pfx:literal; $($op:literal, $tr:ident :: $meth:ident ($($a:ident : $t:ty),*);)+) => {
-    $($inst.func_wrap_async(concat!("[method]", $op), |mut store, ($($a,)*): ($($t,)*)| {
-      if let Err(err) = charge_wasi_store(&mut store, concat!($pfx, ".", $op)) { ready_ret!(Err(err)); }
-      Box::new(async move {
-        let res = $tr::$meth(wasi_view!(store.data_mut(), $view), $($a),*).await;
-        $map(store.data_mut(), res)
-      })
-    })?;)+
+    wrap_wasi!(@async $inst, $view, $map, $pfx; $($op, $tr::$meth($($a : $t),*);)+);
   };
   (async_clamp $inst:expr, $view:ident, $map:ident, $pfx:literal, |$s:ident| $cap:expr; $($op:literal, $tr:ident :: $meth:ident ($($a:ident : $t:ty),*) clamp $clamped:ident;)+) => {
+    wrap_wasi!(@async $inst, $view, $map, $pfx; $($op, $tr::$meth($($a : $t),*) clamp $clamped |$s| $cap;)+);
+  };
+  (@async $inst:expr, $view:ident, $map:ident, $pfx:literal; $($op:literal, $tr:ident :: $meth:ident ($($a:ident : $t:ty),*) $(clamp $clamped:ident |$s:ident| $cap:expr)?;)+) => {
     $($inst.func_wrap_async(concat!("[method]", $op), |mut store, ($($a,)*): ($($t,)*)| {
       if let Err(err) = charge_wasi_store(&mut store, concat!($pfx, ".", $op)) { ready_ret!(Err(err)); }
-      let $clamped = $clamped.min({ let $s = store.data(); $cap });
+      $(let $clamped = $clamped.min({ let $s = store.data(); $cap });)?
       Box::new(async move {
         let res = $tr::$meth(wasi_view!(store.data_mut(), $view), $($a),*).await;
         $map(store.data_mut(), res)

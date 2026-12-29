@@ -156,26 +156,27 @@ impl WasmHostError {
   pub fn stderr_excerpt(&self) -> Option<&str> {
     self.context().and_then(|c| c.stderr_excerpt.as_deref())
   }
-  pub fn is_payload_too_large(&self) -> bool {
-    match self {
-      Self::PayloadTooLarge { .. } => true,
-      Self::Plugin { source, .. } => source.is_payload_too_large(),
-      _ => false,
+  fn root_cause(&self) -> &Self {
+    let mut cur = self;
+    while let Self::Plugin { source, .. } = cur {
+      cur = source;
     }
+    cur
+  }
+  pub fn is_payload_too_large(&self) -> bool {
+    matches!(self.root_cause(), Self::PayloadTooLarge { .. })
   }
   pub fn is_reentrant(&self) -> bool {
-    match self {
-      Self::ReentrantCall { .. } => true,
-      Self::Plugin { source, .. } => source.is_reentrant(),
-      _ => false,
-    }
+    matches!(self.root_cause(), Self::ReentrantCall { .. })
   }
   pub fn is_wasmtime(&self) -> bool {
-    match self {
-      #[cfg(not(target_arch = "wasm32"))]
-      Self::Wasmtime(_) => true,
-      Self::Plugin { source, .. } => source.is_wasmtime(),
-      _ => false,
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      matches!(self.root_cause(), Self::Wasmtime(_))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      false
     }
   }
 }

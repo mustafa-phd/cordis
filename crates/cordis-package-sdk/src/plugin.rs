@@ -1,10 +1,18 @@
 use crate::codec::GuestError;
 use crate::config::{self, WireConfigValue};
 use crate::{String, Vec, format, runtime};
-use cordis_integrity::codec::PostcardDecodeError;
+/// Compile-time configuration decoding format for [`CordisPlugin::apply`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigEncoding {
+  /// Decode non-empty `guest.apply` bytes as [`WireConfigValue`] (default, used by `cordis.yml` / `config_schema`).
+  Wire,
+  /// Decode non-empty `guest.apply` bytes directly as raw positional `postcard` for `Self::Config`.
+  Raw,
+}
 /// Trait implemented by `cordis:plugin@1.0.0` guest plugins.
 pub trait CordisPlugin {
   type Config: serde::de::DeserializeOwned;
+  const CONFIG_ENCODING: ConfigEncoding = ConfigEncoding::Wire;
   fn apply(config: Self::Config) -> Result<(), String>;
   fn on_event(topic: &str, payload: &[u8]) -> Result<(), String> {
     runtime::dispatch_event(topic, payload)
@@ -38,30 +46,16 @@ fn apply_empty_config<P: CordisPlugin>() -> Result<(), String> {
   }
   config::decode_empty_object::<P::Config>().map_or_else(|_| apply_empty_fallback::<P>(), P::apply)
 }
-#[inline(never)]
-fn apply_raw_fallback<P: CordisPlugin>(config_bytes: &[u8], wire_err: GuestError) -> Result<(), String> {
-  if matches!(wire_err, GuestError::PayloadTooLarge { .. } | GuestError::DepthExceeded { .. }) || (config_bytes.first() == Some(&0x06) && matches!(wire_err, GuestError::ConfigDecode(_))) {
-    return Err(fmt_cfg_err(wire_err));
-  }
-  match runtime::decode_raw::<P::Config>(config_bytes) {
-    Ok(cfg) => P::apply(cfg),
-    Err(raw_err @ (PostcardDecodeError::PayloadTooLarge { .. } | PostcardDecodeError::DepthExceeded { .. })) => Err(fmt_cfg_err(GuestError::from(raw_err))),
-    Err(raw_err) => {
-      let err = match wire_err {
-        err @ GuestError::TrailingBytes { remaining } if !matches!(raw_err, PostcardDecodeError::TrailingBytes { count } if count <= remaining) => err,
-        _ => GuestError::from(raw_err),
-      };
-      Err(fmt_cfg_err(err))
-    }
-  }
-}
 #[doc(hidden)]
 #[inline]
 pub fn __apply_trait_plugin<P: CordisPlugin>(config_bytes: &[u8]) -> Result<(), String> {
   if config_bytes.is_empty() {
     apply_empty_config::<P>()
   } else {
-    config::decode_wire_config_bytes::<P::Config>(config_bytes).map_or_else(|wire_err| apply_raw_fallback::<P>(config_bytes, wire_err), P::apply)
+    match P::CONFIG_ENCODING {
+      ConfigEncoding::Wire => config::decode_wire_config_bytes::<P::Config>(config_bytes).map_err(fmt_cfg_err).and_then(P::apply),
+      ConfigEncoding::Raw => runtime::decode_raw::<P::Config>(config_bytes).map_err(|e| fmt_cfg_err(GuestError::from(e))).and_then(P::apply),
+    }
   }
 }
 #[macro_export]
@@ -86,6 +80,16 @@ macro_rules! export_plugin {
 #[macro_export]
 macro_rules! plugin {
   ($apply:expr) => { $crate::plugin!((), |()| { let f: fn() -> Result<(), $crate::String> = $apply; f() }); };
+  (raw $config:ty, $apply:expr $(, $dispose:expr)? $(,)?) => {
+    struct __CordisFnPlugin;
+    impl $crate::CordisPlugin for __CordisFnPlugin {
+      type Config = $config;
+      const CONFIG_ENCODING: $crate::ConfigEncoding = $crate::ConfigEncoding::Raw;
+      fn apply(config: Self::Config) -> Result<(), $crate::String> { let f: fn($config) -> Result<(), $crate::String> = $apply; f(config) }
+      $(fn dispose() { let d: fn() = $dispose; d(); $crate::runtime::run_disposers(); })?
+    }
+    $crate::export_plugin!(__CordisFnPlugin);
+  };
   ($config:ty, $apply:expr $(, $dispose:expr)? $(,)?) => {
     struct __CordisFnPlugin;
     impl $crate::CordisPlugin for __CordisFnPlugin {
