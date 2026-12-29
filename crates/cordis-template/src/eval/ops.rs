@@ -442,7 +442,7 @@ impl<'b, 'a> Eval<'b, 'a> {
       allow_flat.then(resolve_flat).flatten()
     }
     .ok_or_else(|| TemplateError::Render(format!("component `<{name}>` is not registered")))?;
-    let cprog = child.exec_program()?;
+    let cprog = child.exec_program();
     let (plen, slen) = prog.fill_call_maps(comp, cprog, pbuf, sbuf);
     let (prog_ptr, scope_map_ptr) = (std::ptr::from_ref(prog), scope.1.map_or(std::ptr::null(), std::ptr::from_ref));
     self.comp_cache.get_or_insert_with(|| Box::new([None; COMP_CACHE_SIZE]))[cache_slot] =

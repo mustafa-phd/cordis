@@ -8,10 +8,10 @@ use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::{
   collections::{BTreeMap, HashMap, HashSet},
-  sync::{Arc, OnceLock},
+  sync::Arc,
 };
 pub(crate) const DEFAULT_SLOT: &str = "default";
-pub const TEMPLATE_HASH_DOMAIN: &[u8] = b"cordis-template-ir-v4\0";
+pub const TEMPLATE_HASH_DOMAIN: &[u8] = b"cordis-template-ir-v5\0";
 pub(crate) const DEFAULT_MAX_COMPONENT_DEPTH: usize = 32;
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 1024 * 1024;
 pub const MAX_EXEC_BUILD_DEPTH: usize = 64;
@@ -109,18 +109,6 @@ pub enum ExprNode {
   Call { name: String, args: Vec<ExprId> },
   List(Vec<ExprId>),
 }
-impl ExprNode {
-  #[inline(always)]
-  fn try_for_each_child(&self, mut f: impl FnMut(usize, ExprId) -> Result<bool, TemplateError>) -> Result<bool, TemplateError> {
-    match self {
-      Self::PropIndex(a) | Self::Field(a, _) | Self::Not(a) | Self::Neg(a) => f(0, *a),
-      Self::Index(a, b) | Self::Binary { left: a, right: b, .. } => Ok(f(0, *a)? && f(1, *b)?),
-      Self::Ternary { cond, then_expr, else_expr } => Ok(f(0, *cond)? && f(1, *then_expr)? && f(2, *else_expr)?),
-      Self::Call { args, .. } | Self::List(args) => args.iter().enumerate().try_fold(true, |ok, (i, &c)| if ok { f(i, c) } else { Ok(false) }),
-      _ => Ok(true),
-    }
-  }
-}
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Frontmatter {
   pub imports: Vec<TemplateImport>,
@@ -190,64 +178,7 @@ pub enum IrOp {
   SlotOutlet { name: Option<String>, fallback: Vec<IrOp> },
   ComponentCall { name: String, props: Vec<(String, PropArg)>, slots: BTreeMap<String, Vec<IrOp>> },
 }
-fn walk_ops_summary(
-  frontmatter: Option<&Frontmatter>, exprs_len: usize, expr_lit_bytes: usize, ops: &[IrOp], max_depth: Option<usize>, fm_slots: Option<u32>,
-  mut check_expr: impl FnMut(ExprId) -> Result<(), TemplateError>,
-) -> Result<(InlineSummary, usize), TemplateError> {
-  fn walk(
-    ops: &[IrOp], depth: usize, max_depth: Option<usize>, fm_slots: Option<u32>, check: &mut impl FnMut(ExprId) -> Result<(), TemplateError>, s: &mut InlineSummary, est: &mut usize,
-  ) -> Result<(), TemplateError> {
-    max_depth.filter(|&l| depth > l).map_or(Ok(()), |l| Err(depth_err(l)))?;
-    for op in ops {
-      s.3 = s.3.saturating_add(1);
-      match op {
-        IrOp::StaticHtml(h) => *est = est.saturating_add(h.len()),
-        IrOp::TextExpr { expr, .. } | IrOp::RawExpr { expr, .. } => (*est = est.saturating_add(32), check(*expr)?).1,
-        IrOp::SanitizedAttr { parts, .. } | IrOp::GuardedAttr { parts, .. } | IrOp::SlotOutlet { fallback: parts, .. } => {
-          *est = est.saturating_add(match op {
-            IrOp::SanitizedAttr { .. } => 32,
-            IrOp::GuardedAttr { prefix, .. } => prefix.len().saturating_add(2),
-            _ => 0,
-          });
-          walk(parts, depth + 1, max_depth, fm_slots, check, s, est)?;
-        }
-        IrOp::Conditional { branches, else_ops } => {
-          branches.iter().try_for_each(|(c, _, b)| check(*c).and_then(|()| walk(b, depth + 1, max_depth, fm_slots, check, s, est)))?;
-          walk(else_ops, depth + 1, max_depth, fm_slots, check, s, est)?;
-        }
-        IrOp::Loop { iterable, item_slot, index_slot, body, else_ops, .. } => {
-          s.1 = true;
-          if let Some(fms) = fm_slots {
-            let max_slot = (fms as u64).saturating_add((depth as u64 + 1) * 2).min(u32::MAX as u64 - 1) as u32;
-            [("item_slot", Some(*item_slot)), ("index_slot", *index_slot)]
-              .into_iter()
-              .try_for_each(|(label, sl)| check_max(sl.is_none_or(|x| x < max_slot), || format!("loop {label} {} out of bounds (max {max_slot})", sl.unwrap())))?;
-          }
-          check(*iterable)?;
-          walk(body, depth + 1, max_depth, fm_slots, check, s, est)?;
-          walk(else_ops, depth + 1, max_depth, fm_slots, check, s, est)?;
-        }
-        IrOp::ComponentCall { props, slots, .. } => {
-          (s.2, s.3) = (true, s.3.saturating_add(props.len()));
-          props.iter().try_for_each(|(_, a)| match a {
-            PropArg::Static(TemplateValue::String(st)) => {
-              let _: () = *est = est.saturating_add(st.len());
-              Ok(())
-            }
-            PropArg::Expr { expr, .. } => check(*expr),
-            _ => Ok(()),
-          })?;
-          slots.values().try_for_each(|sops| walk(sops, depth + 1, max_depth, fm_slots, check, s, est))?;
-        }
-      }
-    }
-    Ok(())
-  }
-  let (mut s, mut est) = ((false, false, false, frontmatter.map_or(0, |fm| fm.bindings.len()).saturating_add(exprs_len)), expr_lit_bytes);
-  walk(ops, 0, max_depth, fm_slots, &mut check_expr, &mut s, &mut est)?;
-  Ok((s, est.max(64)))
-}
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(crate) enum ExprInstr {
   PushInt(i64),
   PushFloat(f64),
@@ -276,7 +207,7 @@ pub(crate) enum ExprInstr {
   OobErr(u32),
   StackOverflowErr,
 }
-#[derive(Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BlockBatch {
   pub static_fuel: u32,
   pub static_bytes: u32,
@@ -288,7 +219,7 @@ impl BlockBatch {
     (self.static_fuel, self.static_bytes, self.max_depth) = (self.static_fuel.saturating_add(fuel), self.static_bytes.saturating_add(bytes), self.max_depth.max(depth));
   }
 }
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum SimpleRef {
   Local(u32),
   LocalField(u32, StrSpan),
@@ -299,7 +230,7 @@ impl SimpleRef {
     if matches!(self, Self::Local(_) | Self::PropField(_, false)) { (2, 1) } else { (3, 2) }
   }
 }
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ExecOp {
   StaticHtml(StrSpan),
   WriteLocalField { slot: u32, field: StrSpan, ctx: WriteCtx, span: u32 },
@@ -315,16 +246,18 @@ pub(crate) enum ExecOp {
   SlotOutlet(u32),
   ComponentCall(u32),
 }
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum GuardedTarget {
   Ref(SimpleRef),
   Parts(OpRange),
 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) enum FastPropArg {
   Static(TemplateValue),
   Ref { target: SimpleRef, span: u32 },
   Expr { prog_idx: u32, span: u32 },
 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ComponentExec {
   pub name: StrSpan,
   pub props: Vec<(StrSpan, FastPropArg)>,
@@ -340,7 +273,7 @@ type LoopExec = (u32, u32, Option<u32>, u32, OpRange, OpRange, u32, BlockBatch);
 type SanitizedExec = (SanitizedAttrKind, OpRange, u32);
 type GuardedExec = (StrSpan, char, GuardedTarget, u32);
 type SlotExec = (Option<StrSpan>, OpRange);
-#[derive(Default)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ExecProgram {
   pool: String,
   pub prop_names: Vec<StrSpan>,
@@ -804,65 +737,395 @@ impl ExecProgram {
     }
     Ok(((start_u32, checked_u32(self.ops.len(), "exec op")?), est_bytes, batch))
   }
-}
-#[derive(Default)]
-struct ExecSlot(OnceLock<Result<Arc<ExecProgram>, TemplateError>>);
-impl std::fmt::Debug for ExecSlot {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.write_str("ExecSlot")
+  fn check_str_span(&self, (off, len): StrSpan) -> Result<(), TemplateError> {
+    let start = off as usize;
+    let end = start.checked_add(len as usize).ok_or_else(|| TemplateError::Codec("string pool span overflow".into()))?;
+    check_max(end <= self.pool.len() && self.pool.is_char_boundary(start) && self.pool.is_char_boundary(end), || format!("string pool span ({off}, {len}) out of bounds (len {})", self.pool.len()))
+  }
+  fn check_op_range(table_len: usize, (start, end): OpRange, label: &'static str) -> Result<std::ops::Range<usize>, TemplateError> {
+    let (s, e) = (start as usize, end as usize);
+    check_max(s <= e && e <= table_len, || format!("{label} range ({start}, {end}) out of bounds (len {table_len})"))?;
+    Ok(s..e)
+  }
+  fn verify_batch(&self, range: OpRange, batch: BlockBatch) -> Result<(), TemplateError> {
+    if !batch.straight_line {
+      return Ok(());
+    }
+    let r = Self::check_op_range(self.ops.len(), range, "op")?;
+    let mut expected = BlockBatch { straight_line: true, ..Default::default() };
+    for op in &self.ops[r] {
+      let Some((f, b, d)) = self.straight_line_op_cost(op) else {
+        return Err(TemplateError::Codec("non-straight-line op inside straight-line batch".into()));
+      };
+      expected.add(f, b, d);
+    }
+    check_max(batch.static_fuel >= expected.static_fuel && batch.static_bytes >= expected.static_bytes && batch.max_depth >= expected.max_depth, || {
+      "straight-line batch metadata under-reported".into()
+    })
+  }
+  fn compute_summary(&self) -> (InlineSummary, usize) {
+    let (mut has_host_call, mut expr_lit_bytes) = (false, 0usize);
+    for &instr in &self.expr_instrs {
+      match instr {
+        ExprInstr::PushStr(sp) => expr_lit_bytes = expr_lit_bytes.saturating_add(sp.1 as usize),
+        ExprInstr::CheckHost(_) | ExprInstr::Call(_, _) => has_host_call = true,
+        _ => {}
+      }
+    }
+    let mut op_count = self.fm_bindings.len().saturating_add(self.expr_progs.len());
+    let mut est = expr_lit_bytes;
+    for &op in &self.ops {
+      if !matches!(op, ExecOp::BatchRun(_)) {
+        op_count = op_count.saturating_add(1);
+      }
+      match op {
+        ExecOp::StaticHtml(sp) => est = est.saturating_add(sp.1 as usize),
+        ExecOp::WriteLocalField { .. } | ExecOp::WriteRef { .. } | ExecOp::WriteLocalAddInt { .. } | ExecOp::WriteLocalFieldTernary(_) | ExecOp::WriteExpr { .. } | ExecOp::SanitizedAttr(_) => {
+          est = est.saturating_add(32);
+        }
+        ExecOp::GuardedAttr(idx) => est = est.saturating_add((self.guarded[idx as usize].0.1 as usize).saturating_add(1)),
+        ExecOp::ComponentCall(idx) => {
+          let comp = &self.components[idx as usize];
+          op_count = op_count.saturating_add(comp.props.len());
+          for (_, arg) in &comp.props {
+            if let FastPropArg::Static(TemplateValue::String(st)) = arg {
+              est = est.saturating_add(st.len());
+            }
+          }
+        }
+        _ => {}
+      }
+    }
+    ((has_host_call, !self.loops.is_empty(), !self.components.is_empty(), op_count), est.max(64))
+  }
+  fn validate_decoded(&self, fm_slots: u32, max_depth: usize) -> Result<(InlineSummary, usize), TemplateError> {
+    check_max(self.expr_instrs.len() <= MAX_EXPR_INSTRS, || format!("compiled expression bytecode length {} exceeds maximum of {MAX_EXPR_INSTRS}", self.expr_instrs.len()))?;
+    check_max(self.expr_progs.len() <= MAX_EXPR_NODES, || format!("expression program count {} exceeds maximum of {MAX_EXPR_NODES}", self.expr_progs.len()))?;
+    check_max(fm_slots as usize <= self.fm_bindings.len(), || format!("frontmatter slot count {fm_slots} exceeds binding count {}", self.fm_bindings.len()))?;
+    check_max(fm_slots <= self.max_slots, || format!("frontmatter slot count {fm_slots} exceeds max_slots {}", self.max_slots))?;
+    let max_allowed_slots = (fm_slots as u64).saturating_add((max_depth as u64).saturating_add(1).saturating_mul(2)).min(u32::MAX as u64) as u32;
+    check_max(self.max_slots <= max_allowed_slots, || format!("max_slots {} exceeds maximum {max_allowed_slots}", self.max_slots))?;
+    for &sp in &self.prop_names {
+      self.check_str_span(sp)?;
+    }
+    for comp in &self.components {
+      self.check_str_span(comp.name)?;
+    }
+    let check_span = |idx: u32| check_max((idx as usize) <= self.spans.len(), || format!("span index {idx} out of bounds (len {})", self.spans.len()));
+    let check_prop = |pid: u32| check_max((pid as usize) < self.prop_names.len(), || format!("prop index {pid} out of bounds (len {})", self.prop_names.len()));
+    let check_expr = |idx: u32| check_max((idx as usize) < self.expr_progs.len(), || format!("expr_prog index {idx} out of bounds (len {})", self.expr_progs.len()));
+    let check_sref = |r: SimpleRef| -> Result<(), TemplateError> {
+      match r {
+        SimpleRef::Local(slot) => check_max(slot < self.max_slots, || format!("local slot {slot} out of bounds ({})", self.max_slots)),
+        SimpleRef::LocalField(slot, f) => {
+          check_max(slot < self.max_slots, || format!("local slot {slot} out of bounds ({})", self.max_slots))?;
+          self.check_str_span(f)
+        }
+        SimpleRef::PropField(pid, _) => check_prop(pid),
+      }
+    };
+    let (mut has_host_call, mut expr_lit_bytes) = (false, 0usize);
+    for &((start, end), _static_fuel, prog_depth, prog_stack) in &self.expr_progs {
+      let r = Self::check_op_range(self.expr_instrs.len(), (start, end), "expr_instrs")?;
+      if !r.is_empty() && max_depth == 0 {
+        return Err(depth_err(0));
+      }
+      if usize::from(prog_depth) > max_depth {
+        return Err(depth_err(max_depth));
+      }
+      check_max(usize::from(prog_stack) <= MAX_EXPR_STACK, || format!("expression stack depth {prog_stack} exceeds maximum of {MAX_EXPR_STACK}"))?;
+      let slice = &self.expr_instrs[r];
+      for (pc, &instr) in slice.iter().enumerate() {
+        match instr {
+          ExprInstr::PushStr(sp) => {
+            self.check_str_span(sp)?;
+            expr_lit_bytes = expr_lit_bytes.saturating_add(sp.1 as usize);
+          }
+          ExprInstr::PushConst(idx) => check_max((idx as usize) < self.consts.len(), || format!("const index {idx} out of bounds (len {})", self.consts.len()))?,
+          ExprInstr::LoadLocal(slot) => check_max(slot < self.max_slots, || format!("local slot {slot} out of bounds ({})", self.max_slots))?,
+          ExprInstr::LoadLocalField(slot, f) => {
+            check_max(slot < self.max_slots, || format!("local slot {slot} out of bounds ({})", self.max_slots))?;
+            self.check_str_span(f)?;
+          }
+          ExprInstr::LoadPropField(pid, _) => check_prop(pid)?,
+          ExprInstr::Field(f) => self.check_str_span(f)?,
+          ExprInstr::CheckHost(n) => {
+            self.check_str_span(n)?;
+            has_host_call = true;
+          }
+          ExprInstr::Call(n, argc) => {
+            self.check_str_span(n)?;
+            check_max((argc as usize) <= MAX_EXPR_ARITY, || format!("expression arity {argc} exceeds maximum of {MAX_EXPR_ARITY}"))?;
+            has_host_call = true;
+          }
+          ExprInstr::MakeList(count) => check_max((count as usize) <= MAX_EXPR_ARITY, || format!("expression arity {count} exceeds maximum of {MAX_EXPR_ARITY}"))?,
+          ExprInstr::JumpIfFalse(target) | ExprInstr::ShortCircuit(_, target) | ExprInstr::Jump(target) => {
+            let t = target as usize;
+            check_max(t > pc && t <= slice.len(), || format!("expression jump target {target} out of bounds for pc {pc} (len {})", slice.len()))?;
+          }
+          ExprInstr::BranchGuard(_, bd) => {
+            if usize::from(bd) > max_depth {
+              return Err(depth_err(max_depth));
+            }
+          }
+          ExprInstr::OobErr(id) => return Err(TemplateError::Codec(format!("expression index {id} out of bounds"))),
+          ExprInstr::StackOverflowErr => return Err(TemplateError::Codec(format!("expression stack depth exceeds maximum of {MAX_EXPR_STACK}"))),
+          _ => {}
+        }
+      }
+    }
+    for &(slot, prog_idx, sp_idx) in &self.fm_bindings {
+      check_max(slot < fm_slots, || format!("frontmatter slot {slot} out of bounds ({fm_slots})"))?;
+      check_expr(prog_idx)?;
+      check_span(sp_idx)?;
+    }
+    struct WalkState<'a> {
+      prog: &'a ExecProgram,
+      fm_slots: u32,
+      max_depth: usize,
+      visited_ops: usize,
+      summary: InlineSummary,
+      est: usize,
+    }
+    impl WalkState<'_> {
+      fn check_span(&self, idx: u32) -> Result<(), TemplateError> {
+        check_max((idx as usize) <= self.prog.spans.len(), || format!("span index {idx} out of bounds (len {})", self.prog.spans.len()))
+      }
+      fn check_expr(&self, idx: u32) -> Result<(), TemplateError> {
+        check_max((idx as usize) < self.prog.expr_progs.len(), || format!("expr_prog index {idx} out of bounds (len {})", self.prog.expr_progs.len()))
+      }
+      fn check_sref(&self, r: SimpleRef) -> Result<(), TemplateError> {
+        match r {
+          SimpleRef::Local(slot) => check_max(slot < self.prog.max_slots, || format!("local slot {slot} out of bounds ({})", self.prog.max_slots)),
+          SimpleRef::LocalField(slot, f) => {
+            check_max(slot < self.prog.max_slots, || format!("local slot {slot} out of bounds ({})", self.prog.max_slots))?;
+            self.prog.check_str_span(f)
+          }
+          SimpleRef::PropField(pid, _) => check_max((pid as usize) < self.prog.prop_names.len(), || format!("prop index {pid} out of bounds (len {})", self.prog.prop_names.len())),
+        }
+      }
+      fn walk_range(&mut self, range: OpRange, depth: usize, in_batch: bool) -> Result<(), TemplateError> {
+        if depth > self.max_depth {
+          return Err(depth_err(self.max_depth));
+        }
+        let r = ExecProgram::check_op_range(self.prog.ops.len(), range, "op")?;
+        self.visited_ops = self.visited_ops.saturating_add(r.len());
+        check_max(self.visited_ops <= self.prog.ops.len(), || format!("op graph visits {} ops exceeding table length {}", self.visited_ops, self.prog.ops.len()))?;
+        for &op in &self.prog.ops[r] {
+          if !matches!(op, ExecOp::BatchRun(_)) {
+            self.summary.3 = self.summary.3.saturating_add(1);
+          }
+          match op {
+            ExecOp::StaticHtml(sp) => {
+              self.prog.check_str_span(sp)?;
+              self.est = self.est.saturating_add(sp.1 as usize);
+            }
+            ExecOp::WriteLocalField { slot, field, span, .. } => {
+              check_max(slot < self.prog.max_slots, || format!("local slot {slot} out of bounds ({})", self.prog.max_slots))?;
+              self.prog.check_str_span(field)?;
+              self.check_span(span)?;
+              self.est = self.est.saturating_add(32);
+            }
+            ExecOp::WriteRef { target, span, .. } => {
+              self.check_sref(target)?;
+              self.check_span(span)?;
+              self.est = self.est.saturating_add(32);
+            }
+            ExecOp::WriteLocalAddInt { slot, fallback_prog, span, .. } => {
+              check_max(slot < self.prog.max_slots, || format!("local slot {slot} out of bounds ({})", self.prog.max_slots))?;
+              self.check_expr(fallback_prog)?;
+              self.check_span(span)?;
+              self.est = self.est.saturating_add(32);
+            }
+            ExecOp::WriteLocalFieldTernary(idx) => {
+              check_max((idx as usize) < self.prog.ternaries.len(), || format!("ternary index {idx} out of bounds (len {})", self.prog.ternaries.len()))?;
+              let (slot, field, then_prog, else_prog, then_str, else_str, _, _, span) = self.prog.ternaries[idx as usize];
+              check_max(slot < self.prog.max_slots, || format!("local slot {slot} out of bounds ({})", self.prog.max_slots))?;
+              self.prog.check_str_span(field)?;
+              self.check_expr(then_prog)?;
+              self.check_expr(else_prog)?;
+              self.prog.check_str_span(then_str)?;
+              self.prog.check_str_span(else_str)?;
+              self.check_span(span)?;
+              self.est = self.est.saturating_add(32);
+            }
+            ExecOp::WriteExpr { prog_idx, span, .. } => {
+              self.check_expr(prog_idx)?;
+              self.check_span(span)?;
+              self.est = self.est.saturating_add(32);
+            }
+            ExecOp::BatchRun(idx) => {
+              check_max(!in_batch, || "nested BatchRun op is not allowed".into())?;
+              check_max((idx as usize) < self.prog.batches.len(), || format!("batch index {idx} out of bounds (len {})", self.prog.batches.len()))?;
+              let (br, batch) = self.prog.batches[idx as usize];
+              check_max(batch.straight_line, || "BatchRun must be marked straight-line".into())?;
+              self.walk_range(br, depth, true)?;
+              self.prog.verify_batch(br, batch)?;
+            }
+            ExecOp::Cond(idx) => {
+              check_max((idx as usize) < self.prog.conds.len(), || format!("cond index {idx} out of bounds (len {})", self.prog.conds.len()))?;
+              let (branches, else_range, default_span) = &self.prog.conds[idx as usize];
+              self.check_span(*default_span)?;
+              for &(cprog, sp, brange) in branches {
+                self.check_expr(cprog)?;
+                self.check_span(sp)?;
+                self.walk_range(brange, depth + 1, false)?;
+              }
+              self.walk_range(*else_range, depth + 1, false)?;
+            }
+            ExecOp::Loop(idx) => {
+              self.summary.1 = true;
+              check_max((idx as usize) < self.prog.loops.len(), || format!("loop index {idx} out of bounds (len {})", self.prog.loops.len()))?;
+              let (iter_prog, item_slot, index_slot, span, body, else_range, _, batch) = self.prog.loops[idx as usize];
+              self.check_expr(iter_prog)?;
+              self.check_span(span)?;
+              let max_slot = (self.fm_slots as u64).saturating_add((depth as u64 + 1) * 2).min(u32::MAX as u64 - 1) as u32;
+              check_max(item_slot < max_slot && item_slot < self.prog.max_slots, || format!("loop item_slot {item_slot} out of bounds (max {max_slot})"))?;
+              if let Some(is) = index_slot {
+                check_max(is < max_slot && is < self.prog.max_slots, || format!("loop index_slot {is} out of bounds (max {max_slot})"))?;
+              }
+              self.walk_range(body, depth + 1, false)?;
+              self.prog.verify_batch(body, batch)?;
+              self.walk_range(else_range, depth + 1, false)?;
+            }
+            ExecOp::SanitizedAttr(idx) => {
+              check_max((idx as usize) < self.prog.sanitized.len(), || format!("sanitized index {idx} out of bounds (len {})", self.prog.sanitized.len()))?;
+              let (_, parts, span) = self.prog.sanitized[idx as usize];
+              self.check_span(span)?;
+              self.est = self.est.saturating_add(32);
+              self.walk_range(parts, depth + 1, false)?;
+            }
+            ExecOp::GuardedAttr(idx) => {
+              check_max((idx as usize) < self.prog.guarded.len(), || format!("guarded index {idx} out of bounds (len {})", self.prog.guarded.len()))?;
+              let (pq, _, target, span) = self.prog.guarded[idx as usize];
+              self.prog.check_str_span(pq)?;
+              self.check_span(span)?;
+              self.est = self.est.saturating_add((pq.1 as usize).saturating_add(1));
+              match target {
+                GuardedTarget::Ref(r) => self.check_sref(r)?,
+                GuardedTarget::Parts(parts) => self.walk_range(parts, depth + 1, false)?,
+              }
+            }
+            ExecOp::SlotOutlet(idx) => {
+              check_max((idx as usize) < self.prog.slots.len(), || format!("slot index {idx} out of bounds (len {})", self.prog.slots.len()))?;
+              let (name, fallback) = self.prog.slots[idx as usize];
+              if let Some(n) = name {
+                self.prog.check_str_span(n)?;
+              }
+              self.walk_range(fallback, depth + 1, false)?;
+            }
+            ExecOp::ComponentCall(idx) => {
+              self.summary.2 = true;
+              check_max((idx as usize) < self.prog.components.len(), || format!("component index {idx} out of bounds (len {})", self.prog.components.len()))?;
+              let comp = &self.prog.components[idx as usize];
+              self.summary.3 = self.summary.3.saturating_add(comp.props.len());
+              for &(k, ref arg) in &comp.props {
+                self.prog.check_str_span(k)?;
+                match arg {
+                  FastPropArg::Static(TemplateValue::String(st)) => self.est = self.est.saturating_add(st.len()),
+                  FastPropArg::Static(_) => {}
+                  FastPropArg::Ref { target, span } => {
+                    self.check_sref(*target)?;
+                    self.check_span(*span)?;
+                  }
+                  FastPropArg::Expr { prog_idx, span } => {
+                    self.check_expr(*prog_idx)?;
+                    self.check_span(*span)?;
+                  }
+                }
+              }
+              if let Some(order) = &comp.prop_order {
+                check_max(order.len() == comp.props.len(), || format!("component prop_order len {} does not match props len {}", order.len(), comp.props.len()))?;
+                for &i in order {
+                  check_max((i as usize) < comp.props.len(), || format!("component prop_order index {i} out of bounds (len {})", comp.props.len()))?;
+                }
+              }
+              for &(sname, srange, sbatch) in &comp.slots {
+                self.prog.check_str_span(sname)?;
+                self.walk_range(srange, depth + 1, false)?;
+                self.prog.verify_batch(srange, sbatch)?;
+              }
+            }
+          }
+        }
+        Ok(())
+      }
+    }
+    let _ = check_sref;
+    let mut ws =
+      WalkState { prog: self, fm_slots, max_depth, visited_ops: 0, summary: (has_host_call, false, false, self.fm_bindings.len().saturating_add(self.expr_progs.len())), est: expr_lit_bytes };
+    ws.walk_range(self.root_range, 0, false)?;
+    self.verify_batch(self.root_range, self.root_batch)?;
+    if self.single_use_slots {
+      check_max(self.loops.is_empty(), || "single_use_slots cannot be true when loops are present".into())?;
+      if self.slots.len() > 1 {
+        let mut seen = HashSet::with_capacity(self.slots.len());
+        for s in &self.slots {
+          if let Some(n) = s.0 {
+            self.check_str_span(n)?;
+          }
+          check_max(seen.insert(s.0.map_or(DEFAULT_SLOT, |n| self.pool_str(n))), || "single_use_slots cannot be true with duplicate slot names".into())?;
+        }
+      }
+    }
+    Ok((ws.summary, ws.est.max(64)))
   }
 }
-impl Clone for ExecSlot {
-  fn clone(&self) -> Self {
-    Self(OnceLock::new())
+mod arc_exec_serde {
+  use super::ExecProgram;
+  use serde::{Deserialize, Deserializer, Serialize, Serializer};
+  use std::sync::Arc;
+  pub fn serialize<S: Serializer>(val: &Arc<ExecProgram>, s: S) -> Result<S::Ok, S::Error> {
+    val.as_ref().serialize(s)
   }
-}
-impl PartialEq for ExecSlot {
-  fn eq(&self, _: &Self) -> bool {
-    true
+  pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<ExecProgram>, D::Error> {
+    ExecProgram::deserialize(d).map(Arc::new)
   }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompiledTemplate {
   pub hash: Blake3Hash,
-  pub frontmatter: Option<Frontmatter>,
   pub prop_schema: PropSchema,
   pub imports: Vec<TemplateImport>,
-  pub exprs: Vec<ExprNode>,
   pub fm_slots: u32,
-  pub ops: Vec<IrOp>,
   pub estimated_size: usize,
+  #[serde(with = "arc_exec_serde")]
+  exec: Arc<ExecProgram>,
   #[serde(skip)]
   inline_summary: InlineSummary,
-  #[serde(skip)]
-  exec: ExecSlot,
 }
 impl CompiledTemplate {
-  pub(crate) fn from_compiled(hash: Blake3Hash, frontmatter: Option<Frontmatter>, prop_schema: PropSchema, imports: Vec<TemplateImport>, exprs: Vec<ExprNode>, fm_slots: u32, ops: Vec<IrOp>) -> Self {
-    let (has_host_call, expr_lit_bytes) = exprs.iter().fold((false, 0usize), |(h, b), n| match n {
-      ExprNode::Call { .. } => (true, b),
-      ExprNode::Literal(TemplateValue::String(s)) => (h, b.saturating_add(s.len())),
-      _ => (h, b),
-    });
-    let (mut inline_summary, estimated_size) = walk_ops_summary(frontmatter.as_ref(), exprs.len(), expr_lit_bytes, &ops, None, None, |_| Ok(())).unwrap_or((InlineSummary::default(), 64));
-    inline_summary.0 = has_host_call;
-    Self { hash, frontmatter, prop_schema, imports, exprs, fm_slots, ops, estimated_size, inline_summary, exec: ExecSlot::default() }
+  pub(crate) fn from_compiled(
+    hash: Blake3Hash, frontmatter: Option<&Frontmatter>, prop_schema: PropSchema, imports: Vec<TemplateImport>, exprs: &[ExprNode], fm_slots: u32, ops: &[IrOp],
+  ) -> Result<Self, TemplateError> {
+    let est_pool = ops.iter().fold(64usize, |acc, op| if let IrOp::StaticHtml(s) = op { acc.saturating_add(s.len()) } else { acc.saturating_add(32) });
+    let prog = ExecProgram::build(frontmatter, exprs, ops, fm_slots, est_pool)?;
+    let (inline_summary, estimated_size) = prog.compute_summary();
+    Ok(Self { hash, prop_schema, imports, fm_slots, estimated_size, exec: Arc::new(prog), inline_summary })
+  }
+  #[inline]
+  pub fn op_count(&self) -> usize {
+    self.exec.ops.len()
+  }
+  #[inline]
+  pub fn shares_exec_program(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.exec, &other.exec)
+  }
+  #[inline]
+  pub fn single_static_html(&self) -> Option<&str> {
+    if let [ExecOp::StaticHtml(sp)] = self.exec.ops_slice(self.exec.root_range) { Some(self.exec.pool_str(*sp)) } else { None }
   }
   #[inline]
   pub(crate) fn summary_flags(&self) -> InlineSummary {
     self.inline_summary
   }
   #[inline]
-  fn exec_program_slot(&self) -> Result<&Arc<ExecProgram>, TemplateError> {
-    self.exec.0.get_or_init(|| ExecProgram::build(self.frontmatter.as_ref(), &self.exprs, &self.ops, self.fm_slots, self.estimated_size).map(Arc::new)).as_ref().map_err(Clone::clone)
+  pub(crate) fn exec_program(&self) -> &ExecProgram {
+    self.exec.as_ref()
   }
   #[inline]
-  pub(crate) fn exec_program(&self) -> Result<&ExecProgram, TemplateError> {
-    self.exec_program_slot().map(Arc::as_ref)
-  }
-  #[inline]
-  pub(crate) fn exec_program_arc(&self) -> Result<Arc<ExecProgram>, TemplateError> {
-    self.exec_program_slot().map(Arc::clone)
+  pub(crate) fn exec_program_arc(&self) -> Arc<ExecProgram> {
+    Arc::clone(&self.exec)
   }
   pub fn to_postcard(&self) -> Result<Vec<u8>, TemplateError> {
     encode_postcard(self).map_err(|e| TemplateError::Codec(e.to_string()))
@@ -871,105 +1134,12 @@ impl CompiledTemplate {
     Self::from_postcard_with_limits(b, &VmLimits::default())
   }
   pub fn from_postcard_with_limits(b: &[u8], limits: &VmLimits) -> Result<Self, TemplateError> {
-    let mut tpl: Self = decode_postcard_with_limits(b, DEFAULT_MAX_POSTCARD_BYTES, limits.max_depth.saturating_add(4).min(DEFAULT_MAX_POSTCARD_DEPTH))
+    let mut tpl: Self = decode_postcard_with_limits(b, DEFAULT_MAX_POSTCARD_BYTES, limits.max_depth.saturating_add(8).min(DEFAULT_MAX_POSTCARD_DEPTH))
       .map_err(|e| if matches!(e, PostcardDecodeError::DepthExceeded { .. }) { depth_err(limits.max_depth) } else { TemplateError::from(e) })?;
-    (tpl.validate_decoded(limits.max_depth)?, Ok(tpl)).1
+    let (summary, estimated_size) = tpl.exec.validate_decoded(tpl.fm_slots, limits.max_depth)?;
+    (tpl.estimated_size, tpl.inline_summary) = (estimated_size, summary);
+    Ok(tpl)
   }
-  fn validate_decoded(&mut self, max_depth: usize) -> Result<(), TemplateError> {
-    let (len, max_fm_slots) = (self.exprs.len(), self.frontmatter.as_ref().map_or(0, |fm| fm.bindings.len()));
-    check_max(len <= MAX_EXPR_NODES, || format!("expression arena length {len} exceeds maximum of {MAX_EXPR_NODES}"))?;
-    (len == 0 || max_depth > 0).then_some(()).ok_or_else(|| depth_err(0))?;
-    check_max(self.fm_slots as usize <= max_fm_slots, || format!("frontmatter slot count {} exceeds binding count {max_fm_slots}", self.fm_slots))?;
-    let check_id = |id: ExprId| ((id.0 as usize) < len).then_some(id.0 as usize).ok_or_else(|| TemplateError::Codec(format!("expression index {} out of bounds (len {len})", id.0)));
-    let (mut has_host_call, mut expr_lit_bytes, mut topo_ok) = (false, 0usize, true);
-    let (mut s_m, mut h_m) = ([(0u32, 0u16, 0u32); 64], Vec::new());
-    let metrics: &mut [(u32, u16, u32)] = if len <= s_m.len() { &mut s_m[..len] } else { (h_m.resize(len, (0, 0, 0)), &mut h_m).1 };
-    for (idx, node) in self.exprs.iter().enumerate() {
-      match node {
-        ExprNode::Literal(_) | ExprNode::Local(_) | ExprNode::Var(_) | ExprNode::PropsMap | ExprNode::PropField(_) => {
-          if let ExprNode::Literal(TemplateValue::String(s)) = node {
-            expr_lit_bytes = expr_lit_bytes.saturating_add(s.len());
-          }
-          metrics[idx] = (1, 1, 1);
-          continue;
-        }
-        ExprNode::Call { args, .. } | ExprNode::List(args) if args.len() > MAX_EXPR_ARITY => {
-          return Err(TemplateError::Codec(format!("expression arity {} exceeds maximum of {MAX_EXPR_ARITY}", args.len())));
-        }
-        ExprNode::Call { .. } => has_host_call = true,
-        _ => {}
-      }
-      if topo_ok {
-        if let Some(m) = eval_node_metrics(node, len, metrics, max_depth, idx)? {
-          metrics[idx] = m;
-        } else {
-          topo_ok = false;
-        }
-      }
-    }
-    if !topo_ok {
-      let (mut state, mut stack) = (vec![0u8; len], Vec::new());
-      metrics.fill((0, 0, 0));
-      for root in 0..len {
-        if state[root] != 0 {
-          continue;
-        }
-        stack.push((root, false));
-        while let Some((idx, expanded)) = stack.pop() {
-          if expanded {
-            (metrics[idx], state[idx]) = (eval_node_metrics(&self.exprs[idx], len, metrics, max_depth, len)?.unwrap_or((1, 1, 1)), 2);
-          } else if state[idx] == 1 {
-            return Err(depth_err(max_depth));
-          } else if state[idx] == 0 {
-            (state[idx], _) = (1, stack.push((idx, true)));
-            self.exprs[idx].try_for_each_child(|_, cid| {
-              let c = check_id(cid)?;
-              (state[c] != 1).then_some(()).ok_or_else(|| depth_err(max_depth))?;
-              (state[c] == 0).then(|| stack.push((c, false)));
-              Ok(true)
-            })?;
-          }
-        }
-      }
-    }
-    let mut total_expanded = 0usize;
-    let mut add_root_weight = |id: ExprId| -> Result<(), TemplateError> {
-      total_expanded = total_expanded.saturating_add(metrics[check_id(id)?].2 as usize);
-      check_max(total_expanded <= MAX_EXPR_NODES, || format!("total expanded expression size {total_expanded} exceeds maximum of {MAX_EXPR_NODES}"))
-    };
-    if let Some(fm) = &self.frontmatter {
-      for &(slot, expr_id, _) in &fm.bindings {
-        check_max(slot < self.fm_slots, || format!("frontmatter slot {slot} out of bounds ({})", self.fm_slots))?;
-        add_root_weight(expr_id)?;
-      }
-    }
-    let (mut summary, estimated_size) = walk_ops_summary(self.frontmatter.as_ref(), len, expr_lit_bytes, &self.ops, Some(max_depth), Some(self.fm_slots), add_root_weight)?;
-    summary.0 = has_host_call;
-    (self.estimated_size, self.inline_summary, self.exec) = (estimated_size, summary, ExecSlot::default());
-    Ok(())
-  }
-}
-#[inline(always)]
-fn eval_node_metrics(node: &ExprNode, len: usize, metrics: &[(u32, u16, u32)], max_depth: usize, topo_limit: usize) -> Result<Option<(u32, u16, u32)>, TemplateError> {
-  let stack_step = !matches!(node, ExprNode::Binary { op: BinOp::Or | BinOp::And, .. } | ExprNode::Ternary { .. });
-  let (mut mc, mut peak, mut weight) = (0u32, 1usize, 1u32);
-  let ok = node.try_for_each_child(|i, cid| {
-    let c = cid.0 as usize;
-    if c >= topo_limit {
-      return if c >= len { Err(TemplateError::Codec(format!("expression index {} out of bounds (len {len})", cid.0))) } else { Ok(false) };
-    }
-    let m = metrics[c];
-    (mc, peak, weight) = (mc.max(m.0), peak.max(if stack_step { i } else { 0 }.saturating_add(usize::from(m.1))), weight.saturating_add(m.2));
-    Ok(true)
-  })?;
-  if !ok {
-    return Ok(None);
-  }
-  let d = mc.saturating_add(1);
-  (d as usize <= max_depth).then_some(()).ok_or_else(|| depth_err(max_depth))?;
-  check_max(weight as usize <= MAX_EXPR_NODES, || format!("expanded expression size {weight} exceeds maximum of {MAX_EXPR_NODES}"))?;
-  check_max(peak <= MAX_EXPR_STACK, || format!("expression stack depth {peak} exceeds maximum of {MAX_EXPR_STACK}"))?;
-  Ok(Some((d, peak as u16, weight)))
 }
 pub(crate) fn compute_template_hash(source: &str, props: &PropSchema) -> Blake3Hash {
   let mut h = Blake3Hasher::new();

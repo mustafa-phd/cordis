@@ -500,28 +500,29 @@ where
         let (name, n) = (prog.pool_str(nspan), argc as usize);
         let (entry, args_slice) = (hosts.get(name).ok_or_else(|| vm_err(VmErrorKind::UnknownHostFunction(name.to_owned()), sp))?, stack_pop_slice(stack, &mut top, n, sp)?);
         let out = match entry {
-          HostEntry::Slice(func) if n == 0 => func(&[]),
-          HostEntry::Slice(func) if n == 1 => func(std::slice::from_ref(std::mem::replace(&mut args_slice[0], FastVal::Null).into_cow_budgeted(budget, sp)?.as_ref())),
-          HostEntry::Slice(func) => (budget.charge_alloc(n, sp)?, func(&drain_owned(args_slice, budget, sp)?)).1,
-          HostEntry::Ref(func) if n == 0 => func(&[]),
+          HostEntry::Slice(func) if n == 0 => func(&[]).map_err(|m| vm_err(VmErrorKind::HostCallFailed(m), sp)),
+          HostEntry::Slice(func) if n == 1 => {
+            func(std::slice::from_ref(std::mem::replace(&mut args_slice[0], FastVal::Null).into_cow_budgeted(budget, sp)?.as_ref())).map_err(|m| vm_err(VmErrorKind::HostCallFailed(m), sp))
+          }
+          HostEntry::Slice(func) => (budget.charge_alloc(n, sp)?, func(&drain_owned(args_slice, budget, sp)?).map_err(|m| vm_err(VmErrorKind::HostCallFailed(m), sp))).1,
+          HostEntry::Ref(func) if n == 0 => func(&[]).map_err(|m| vm_err(VmErrorKind::HostCallFailed(m), sp)),
           HostEntry::Ref(func) if n <= 8 => {
             let mut vals = [const { Cow::Borrowed(&NULL_VALUE) }; 8];
             for (dst, item) in vals.iter_mut().zip(args_slice) {
               *dst = std::mem::replace(item, FastVal::Null).into_cow_budgeted(budget, sp)?;
             }
             let refs: [&TemplateValue; 8] = std::array::from_fn(|i| vals[i].as_ref());
-            func(&refs[..n])
+            func(&refs[..n]).map_err(|m| vm_err(VmErrorKind::HostCallFailed(m), sp))
           }
           HostEntry::Ref(func) => {
             let vals = (budget.charge_alloc(n, sp)?, args_slice.iter_mut().map(|item| std::mem::replace(item, FastVal::Null).into_cow_budgeted(budget, sp)).collect::<Result<Vec<_>, _>>()?).1;
-            func(&vals.iter().map(Cow::as_ref).collect::<Vec<_>>())
+            func(&vals.iter().map(Cow::as_ref).collect::<Vec<_>>()).map_err(|m| vm_err(VmErrorKind::HostCallFailed(m), sp))
           }
           HostEntry::Postcard { func, max_payload_bytes } => {
             let owned = if n == 0 { Vec::new() } else { (budget.charge_alloc(n, sp)?, drain_owned(args_slice, budget, sp)?).1 };
-            call_postcard_host(func, &owned, *max_payload_bytes)
+            call_postcard_host(func, &owned, *max_payload_bytes, budget, sp)
           }
-        }
-        .map_err(|m| vm_err(VmErrorKind::HostCallFailed(m), sp))?;
+        }?;
         budget.check_cancelled(sp)?;
         budget.charge_alloc(out.alloc_weight_capped(budget.alloc_remaining), sp)?;
         stack_push(stack, &mut top, FastVal::from_owned(out), sp)?;
@@ -657,23 +658,63 @@ fn eval_value_eq(left: &TemplateValue, right: &TemplateValue, budget: &mut VmBud
   Ok(true)
 }
 
-fn call_postcard_host(func: &HostPostcardFn, args: &[TemplateValue], max_payload_bytes: usize) -> Result<TemplateValue, String> {
-  use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits, encode_postcard_bounded};
-  let encoded = encode_postcard_bounded(args, max_payload_bytes).map_err(|e| e.to_string())?;
-  let resp = func(&encoded)?;
-  decode_postcard_with_limits::<TemplateValue>(&resp, max_payload_bytes, DEFAULT_MAX_POSTCARD_DEPTH).map_err(|e| e.to_string())
+fn call_postcard_host(func: &HostPostcardFn, args: &[TemplateValue], max_payload_bytes: usize, budget: &mut VmBudget, sp: SourceSpan) -> Result<TemplateValue, TemplateError> {
+  use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, decode_postcard_with_limits, with_encoded_postcard_bounded};
+  let req_limit = max_payload_bytes.min(budget.alloc_remaining);
+  let resp = with_encoded_postcard_bounded(args, req_limit, |encoded| {
+    budget.charge_alloc(encoded.len(), sp)?;
+    func(encoded).map_err(|m| vm_err(VmErrorKind::HostCallFailed(m), sp))
+  })
+  .map_err(|e| match e {
+    PostcardDecodeError::PayloadTooLarge { .. } if budget.alloc_remaining < max_payload_bytes => {
+      let _ = budget.alloc_exceeded(sp);
+      vm_err(VmErrorKind::AllocationLimitExceeded { limit: budget.limits.max_allocations }, sp)
+    }
+    other => vm_err(VmErrorKind::HostCallFailed(other.to_string()), sp),
+  })??;
+  let resp_limit = max_payload_bytes.min(budget.alloc_remaining);
+  if resp.len() > resp_limit {
+    return if budget.alloc_remaining < max_payload_bytes {
+      let _ = budget.alloc_exceeded(sp);
+      Err(vm_err(VmErrorKind::AllocationLimitExceeded { limit: budget.limits.max_allocations }, sp))
+    } else {
+      Err(vm_err(VmErrorKind::HostCallFailed(PostcardDecodeError::PayloadTooLarge { actual: resp.len(), max: max_payload_bytes }.to_string()), sp))
+    };
+  }
+  let max_depth = budget.limits.max_depth.saturating_sub(budget.depth).min(DEFAULT_MAX_POSTCARD_DEPTH);
+  decode_postcard_with_limits::<TemplateValue>(&resp, resp_limit, max_depth).map_err(|e| match e {
+    PostcardDecodeError::DepthExceeded { .. } => vm_err(VmErrorKind::DepthExceeded { limit: budget.limits.max_depth }, sp),
+    other => vm_err(VmErrorKind::HostCallFailed(other.to_string()), sp),
+  })
 }
 
 pub(super) fn encode_slot_props(env: &EvalEnv<'_, '_>, budget: &mut VmBudget) -> Result<Arc<[u8]>, TemplateError> {
-  let mut props = BTreeMap::new();
+  use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_BYTES, PostcardDecodeError, with_encoded_postcard_bounded};
+  let (sp, mut props, mut err) = (SourceSpan::default(), BTreeMap::new(), None);
   env.props.for_each_merged(env.prop_schema, |k, v| {
+    if let Err(e) = budget.charge_fuel(1, sp).and_then(|()| budget.charge_alloc(std::mem::size_of::<(&str, &TemplateValue)>(), sp)) {
+      err = Some(e);
+      return true;
+    }
     props.insert(k, v);
     false
   });
+  if let Some(e) = err {
+    return Err(e);
+  }
   if props.is_empty() {
     return Ok(Arc::from([]));
   }
-  let bytes = cordis_integrity::codec::encode_postcard_bounded(&props, cordis_integrity::codec::DEFAULT_MAX_POSTCARD_BYTES).map_err(|e| TemplateError::Codec(e.to_string()))?;
-  budget.charge_alloc(bytes.len(), SourceSpan::default())?;
-  Ok(Arc::from(bytes))
+  let max_bytes = DEFAULT_MAX_POSTCARD_BYTES.min(budget.alloc_remaining);
+  with_encoded_postcard_bounded(&props, max_bytes, |bytes| {
+    budget.charge_alloc(bytes.len(), sp)?;
+    Ok::<Arc<[u8]>, TemplateError>(Arc::from(bytes))
+  })
+  .map_err(|e| match e {
+    PostcardDecodeError::PayloadTooLarge { actual, .. } if actual > budget.alloc_remaining => {
+      let _ = budget.alloc_exceeded(sp);
+      vm_err(VmErrorKind::AllocationLimitExceeded { limit: budget.limits.max_allocations }, sp)
+    }
+    other => TemplateError::Codec(other.to_string()),
+  })?
 }

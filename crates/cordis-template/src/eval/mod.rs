@@ -418,7 +418,7 @@ pub(crate) fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, Template
   ctx.abort.into_iter().for_each(|a| budget.set_abort_signal(Some(a.clone())));
   let (root_plan, root_prog, root_path) = match ctx.resolved_plan.and_then(|p| p.root_prog(tpl)) {
     Some((prog, path)) => (Some(0u32), prog, path),
-    None => (None, tpl.exec_program()?, ctx.scoped_components.and_then(|sc| sc.root_path_for(tpl))),
+    None => (None, tpl.exec_program(), ctx.scoped_components.and_then(|sc| sc.root_path_for(tpl))),
   };
   let mut ev = Eval::new(&mut budget, ctx, root_path, allow_async);
   (ev.eval_tpl(TplCall { target: ChildTarget(tpl, root_prog, root_path, root_plan), props: Props::Root(props), slots: None }, &mut seg_buf)?, Ok(seg_buf)).1
