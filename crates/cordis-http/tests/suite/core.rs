@@ -1072,7 +1072,8 @@ http_test!(postcard_forms_and_deferred_builder_errors, {
   let bad_http_cfg = HttpConfig::new().basic_auth("user:colon", Some("pw"));
   let cfg_err = validate_http_config(&bad_http_cfg).unwrap_err();
   assert!(cfg_err.message.contains("':'"), "expected colon validation error, got: {cfg_err}");
-  assert!(Http::register(&Context::new(), bad_http_cfg.clone()).is_err());
+  let reg_err = Http::register(&Context::new(), bad_http_cfg.clone()).unwrap_err();
+  assert!(reg_err.to_string().contains("':'"), "expected colon validation error on register, got: {reg_err}");
   expect_err_code(http.extend(bad_http_cfg).get("/never").send().await, HttpErrorCode::ConfigError);
   let bad_req_err = expect_err_code(http.request("/never", RequestConfig::new().basic_auth("user:colon", Some("pw"))).await, HttpErrorCode::ConfigError);
   assert!(bad_req_err.to_string().contains("':'"), "expected colon error on RequestConfig, got: {bad_req_err}");
@@ -2172,7 +2173,7 @@ fn config_schema_roundtrip_default_populated_and_rejects_phantoms() {
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-http_test!(codec_multiframe_stacked_budget_and_bombs, {
+http_test!(current_thread codec_multiframe_stacked_budget_and_bombs, {
   use cordis_http::{CompressionEncoding, codec};
   let zstd_unsized = |d: &[u8]| {
     let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
@@ -2232,17 +2233,33 @@ http_test!(codec_multiframe_stacked_budget_and_bombs, {
     assert_eq!(http.get(p).send().await.unwrap().bytes().await.unwrap_err().code(), Some(HttpErrorCode::DecodeError));
   }
   assert_eq!(http.get("/stacked-bomb").max_body_bytes(8 * 1024).send().await.unwrap().bytes().await.unwrap_err().code(), Some(HttpErrorCode::ResponseBodyTooLarge));
-  let ticked = Arc::new(AtomicUsize::new(0));
-  let tb = Arc::clone(&ticked);
-  let bg = tokio::spawn(async move {
-    tokio::task::yield_now().await;
-    tb.fetch_add(1, Ordering::SeqCst);
-  });
   assert_eq!(http.get("/multi-ok").send().await.unwrap().bytes().await.unwrap().as_ref(), exp.as_slice());
-  bg.await.unwrap();
-  assert_eq!(ticked.load(Ordering::SeqCst), 1);
   assert_eq!(http.get("/stacked-2").max_body_bytes(tight_2).max_decompression_ratio(1).send().await.unwrap().bytes().await.unwrap().as_ref(), payload.as_slice());
-  assert_eq!(http.get("/stacked-4").max_body_bytes(tight_4).max_decompression_ratio(2).send().await.unwrap().bytes().await.unwrap().as_ref(), payload.as_slice());
+  let ticked = Arc::new(AtomicUsize::new(0));
+  let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let (tb, db) = (Arc::clone(&ticked), Arc::clone(&done));
+  let resp_4 = http.get("/stacked-4").max_body_bytes(tight_4).max_decompression_ratio(2).send().await.unwrap();
+  let (decompressed_4, ()) = timed(
+    async {
+      tokio::join!(
+        async {
+          let bytes = resp_4.bytes().await.unwrap();
+          db.store(true, Ordering::SeqCst);
+          bytes
+        },
+        async move {
+          while !done.load(Ordering::SeqCst) {
+            tb.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+          }
+        }
+      )
+    },
+    "non-blocking stacked decompression",
+  )
+  .await;
+  assert_eq!(decompressed_4.as_ref(), payload.as_slice());
+  assert!(ticked.load(Ordering::SeqCst) > 0, "reactor task must tick concurrently before offloaded decompression completes");
   for p in ["/outer-bomb", "/inner-bomb"] {
     assert_eq!(http.get(p).max_body_bytes(16 * 1024).max_decompression_ratio(0).send().await.unwrap().bytes().await.unwrap_err().code(), Some(HttpErrorCode::ResponseBodyTooLarge));
     assert_eq!(http.get(p).max_body_bytes(512 * 1024).max_decompression_ratio(10).send().await.unwrap().bytes().await.unwrap_err().code(), Some(HttpErrorCode::DecodeError));
@@ -2508,9 +2525,12 @@ fn http_config_resolve_overrides_validation_merge_and_serialization() {
   assert_eq!(merged.resolve_overrides.get("other.test"), Some(&vec![a3]));
   assert_eq!(HttpConfig::merge_all([&base, &ov]), merged);
 
-  assert!(validate_http_config(&HttpConfig::new().resolve("", a1)).is_err());
-  assert!(validate_http_config(&HttpConfig::new().resolve("   ", a1)).is_err());
-  assert!(validate_http_config(&HttpConfig::new().resolve_to_addrs("empty.test", [])).is_err());
+  let empty_host_err = validate_http_config(&HttpConfig::new().resolve("", a1)).unwrap_err();
+  assert!(empty_host_err.message.contains("hostname must not be empty"), "unexpected error: {empty_host_err}");
+  let ws_host_err = validate_http_config(&HttpConfig::new().resolve("   ", a1)).unwrap_err();
+  assert!(ws_host_err.message.contains("hostname must not be empty"), "unexpected error: {ws_host_err}");
+  let empty_addrs_err = validate_http_config(&HttpConfig::new().resolve_to_addrs("empty.test", [])).unwrap_err();
+  assert!(empty_addrs_err.message.contains("at least one") || empty_addrs_err.message.contains("empty"), "unexpected error: {empty_addrs_err}");
 
   let pc_rt: HttpConfig = from_postcard_bytes(&to_postcard_bytes(&merged).unwrap()).unwrap();
   assert_eq!(pc_rt, merged);
@@ -2737,7 +2757,8 @@ fn http_version_policy_config_serde_schema_merge_and_builders() {
   }
   let mut bad = cordis_spec::ConfigObject::new();
   bad.insert("http_version", ConfigValue::String("http3_only".into()));
-  assert!(schema.validate(&ConfigValue::Object(bad)).is_err());
+  let schema_err = schema.validate(&ConfigValue::Object(bad)).unwrap_err();
+  assert!(schema_err.path.contains("http_version"), "expected http_version schema error, got: {schema_err}");
 
   #[cfg(feature = "json")]
   {
@@ -2754,6 +2775,7 @@ fn http_version_policy_config_serde_schema_merge_and_builders() {
 
   #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
   {
+    let _tls_guard = crate::common::tls_cache_read_guard_blocking();
     use cordis_http::{cached_http_rustls_client_config_for_version, cached_http_rustls_client_config_with_digest};
     let tls = HttpTlsConfig::new().with_session_cache_capacity(73);
     let (c_auto, d_auto) = cached_http_rustls_client_config_for_version(&tls, HttpVersionPolicy::Auto).unwrap();

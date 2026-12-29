@@ -10,6 +10,7 @@ repository.workspace = true
 [features]
 default = []
 cron-tz = []
+test-hooks = []
 
 [dependencies]
 cordis-core = { path = "../cordis-core" }

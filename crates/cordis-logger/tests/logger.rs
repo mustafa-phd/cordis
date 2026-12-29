@@ -5552,7 +5552,9 @@ fn ancestor_span_stack_nesting_anonymous_depth_cap_escaping_and_postcard() {
     span_names: Some(span_names),
   };
   let too_deep = postcard::to_allocvec(&base_wire((0..=MAX_SPAN_CHAIN_DEPTH).map(|i| format!("s{i}")).collect())).unwrap();
-  assert!(Message::from_postcard(&too_deep).is_err(), "postcard decode must reject span_names > MAX_SPAN_CHAIN_DEPTH");
+  let too_deep_err = Message::from_postcard(&too_deep).expect_err("postcard decode must reject span_names > MAX_SPAN_CHAIN_DEPTH");
+  assert!(matches!(too_deep_err, cordis_logger::PostcardDecodeError::Postcard(postcard::Error::SerdeDeCustom)), "expected SerdeDeCustom depth rejection, got: {too_deep_err:?}");
   let too_long = postcard::to_allocvec(&base_wire(vec!["x".repeat(MAX_SPAN_NAME_BYTES + 1)])).unwrap();
-  assert!(Message::from_postcard(&too_long).is_err(), "postcard decode must reject span name > MAX_SPAN_NAME_BYTES");
+  let too_long_err = Message::from_postcard(&too_long).expect_err("postcard decode must reject span name > MAX_SPAN_NAME_BYTES");
+  assert!(matches!(too_long_err, cordis_logger::PostcardDecodeError::Postcard(postcard::Error::SerdeDeCustom)), "expected SerdeDeCustom length rejection, got: {too_long_err:?}");
 }

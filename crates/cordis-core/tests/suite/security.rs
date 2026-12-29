@@ -646,21 +646,27 @@ async fn child_context_cannot_replace_components_while_root_handle_can() {
 
   let orig_for_child = orig.clone();
   let hijack_for_child = hijack_comp.clone();
-  let child_results = Arc::new(Mutex::new(None::<(bool, usize)>));
+  let child_results = Arc::new(Mutex::new(None::<(Result<(), String>, usize)>));
   let cr = Arc::clone(&child_results);
   let attacker = root
     .use_component(
       Component::new(move |ctx| {
-        let try_err = ctx.try_replace(&orig_for_child, hijack_for_child.clone()).is_err();
+        let try_res = ctx.try_replace(&orig_for_child, hijack_for_child.clone()).map(|_| ()).map_err(|e| match e {
+          CoreError::Custom(msg) => msg,
+          other => panic!("expected CoreError::Custom, got {other:?}"),
+        });
         let replaced = ctx.replace(&orig_for_child, hijack_for_child.clone()).len();
-        *cr.lock().unwrap() = Some((try_err, replaced));
+        *cr.lock().unwrap() = Some((try_res, replaced));
         Ok(EffectOutput::None)
       })
       .with_name("attacker"),
     )
     .unwrap();
   assert_eq!(attacker.settle().await, FiberSnapshot::Active);
-  assert_eq!(*child_results.lock().unwrap(), Some((true, 0)));
+  let (try_res, replaced) = child_results.lock().unwrap().clone().unwrap();
+  assert_eq!(replaced, 0);
+  let try_msg = try_res.expect_err("child try_replace must fail");
+  assert!(try_msg.contains("root context"), "expected root context error, got: {try_msg}");
   assert_eq!(hijack_runs.load(Ordering::SeqCst), 0);
   assert_eq!(target_fiber.name(), "target-v1");
 
@@ -694,17 +700,17 @@ async fn child_context_cannot_register_global_event_listeners() {
   cordis_core::event_key!(SecAsyncEv => "sec:async", AsyncMode, u32);
 
   let root = RootHandle::new();
-  let child_outcomes = Arc::new(Mutex::new(Vec::<bool>::new()));
+  let child_outcomes = Arc::new(Mutex::new(Vec::<CoreError>::new()));
   let co = Arc::clone(&child_outcomes);
   let child = root
     .use_component(
       Component::new(move |ctx| {
         let mut errs = Vec::new();
-        errs.push(ctx.on::<SecGlobalEvent, _>(|_| Ok(()), EventOptions::global()).is_err());
-        errs.push(ctx.once::<SecGlobalEvent, _>(|_| Ok(()), EventOptions::global()).is_err());
-        errs.push(ctx.on_async::<SecAsyncEv, _, _>(|_| async { Ok(()) }, EventOptions::global()).is_err());
-        errs.push(ctx.on_pattern("sec:*", |_| Ok(()), EventOptions::global()).is_err());
-        errs.push(ctx.stream::<SecGlobalEvent>(EventStreamOptions::default().with_global(true)).is_err());
+        errs.push(ctx.on::<SecGlobalEvent, _>(|_| Ok(()), EventOptions::global()).unwrap_err());
+        errs.push(ctx.once::<SecGlobalEvent, _>(|_| Ok(()), EventOptions::global()).unwrap_err());
+        errs.push(ctx.on_async::<SecAsyncEv, _, _>(|_| async { Ok(()) }, EventOptions::global()).unwrap_err());
+        errs.push(ctx.on_pattern("sec:*", |_| Ok(()), EventOptions::global()).unwrap_err());
+        errs.push(ctx.stream::<SecGlobalEvent>(EventStreamOptions::default().with_global(true)).unwrap_err());
         *co.lock().unwrap() = errs;
         Ok(EffectOutput::None)
       })
@@ -712,7 +718,13 @@ async fn child_context_cannot_register_global_event_listeners() {
     )
     .unwrap();
   assert_eq!(child.settle().await, FiberSnapshot::Active);
-  assert_eq!(*child_outcomes.lock().unwrap(), vec![true, true, true, true, true]);
+  {
+    let errs = child_outcomes.lock().unwrap();
+    assert_eq!(errs.len(), 5);
+    for err in errs.iter() {
+      assert!(matches!(err, CoreError::Custom(msg) if msg.contains("root context")), "expected root context CoreError::Custom, got: {err:?}");
+    }
+  }
   assert!(!root.has_any_hooks());
 
   // Root context can still register global listeners.

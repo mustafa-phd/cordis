@@ -729,7 +729,7 @@ crate::common::mt_test!(first_load_conflicting_preloaded_manifest_rejected_and_b
   let elevate_cfg =
     cordis_cli::WorkerConfig { base_url: Some(ps(dir.path())), path: ps(&elevate_cfg_path), trust_keys: vec![ps(&ts_path)], allow_unsigned_wasm: false, env: no_env_opts(), ..Default::default() };
   let err = crate::common::try_boot_runtime(&elevate_cfg).await.err().expect("inline profile must not alter signed sidecar").to_string();
-  assert!(err.contains("profile") || err.contains("signed"), "expected signed profile rejection, got: {err}");
+  assert!(err.contains("inline `profile` cannot alter signed sidecar"), "expected exact signed sidecar profile rejection, got: {err}");
 
   // Clean boot with only the signed sidecar keeps Minimal profile.
   let clean_cfg =

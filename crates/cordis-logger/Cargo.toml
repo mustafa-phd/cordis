@@ -10,6 +10,7 @@ repository.workspace = true
 [features]
 default = []
 json = ["dep:serde_json"]
+test-hooks = []
 
 [dependencies]
 arc-swap = { workspace = true }

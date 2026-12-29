@@ -41,27 +41,32 @@ fn clock_now_ms(ctx: &Context, timer: &TimerService) -> i64 {
 
 #[test]
 fn calendar_validation_and_limits() {
-  assert!(ExclusionCalendar::new().exclude_date(2026, 2, 29).is_err());
-  assert!(ExclusionCalendar::new().exclude_date(2026, 13, 1).is_err());
+  let assert_cal_err = |res: Result<ExclusionCalendar, cordis_timer::CalendarError>, expected: &str| {
+    let err = res.expect_err(&format!("expected CalendarError containing {expected:?}")).to_string();
+    assert!(err.contains(expected), "expected CalendarError containing {expected:?}, got: {err}");
+  };
+
+  assert_cal_err(ExclusionCalendar::new().exclude_date(2026, 2, 29), "invalid calendar date 2026-02-29");
+  assert_cal_err(ExclusionCalendar::new().exclude_date(2026, 13, 1), "invalid calendar date 2026-13-01");
   assert!(ExclusionCalendar::new().exclude_date(2024, 2, 29).is_ok());
 
-  assert!(ExclusionCalendar::new().exclude_daily_window(86_400, 86_401).is_err());
-  assert!(ExclusionCalendar::new().exclude_daily_window(3600, 3600).is_err());
+  assert_cal_err(ExclusionCalendar::new().exclude_daily_window(86_400, 86_401), "out of range");
+  assert_cal_err(ExclusionCalendar::new().exclude_daily_window(3600, 3600), "cannot be empty");
   assert!(ExclusionCalendar::new().exclude_daily_window(22 * 3600, 6 * 3600).is_ok());
 
-  assert!(ExclusionCalendar::new().exclude_range_ms(1000, 1000).is_err());
-  assert!(ExclusionCalendar::new().exclude_range_ms(2000, 1000).is_err());
+  assert_cal_err(ExclusionCalendar::new().exclude_range_ms(1000, 1000), "must have start_ms < end_ms");
+  assert_cal_err(ExclusionCalendar::new().exclude_range_ms(2000, 1000), "must have start_ms < end_ms");
 
-  assert!(ExclusionCalendar::new().with_excluded_weekdays_mask(0x80).is_err());
-  assert!(ExclusionCalendar::new().exclude_weekday(7).is_err());
-  assert!(ExclusionCalendar::new().with_utc_offset_secs(90_000).is_err());
+  assert_cal_err(ExclusionCalendar::new().with_excluded_weekdays_mask(0x80), "invalid weekday bitmask");
+  assert_cal_err(ExclusionCalendar::new().exclude_weekday(7), "weekday 7 out of range");
+  assert_cal_err(ExclusionCalendar::new().with_utc_offset_secs(90_000), "offset");
 
   // Hard cap: holidays
   let mut cal = ExclusionCalendar::new();
   for i in 0..MAX_CALENDAR_HOLIDAYS {
     cal = cal.exclude_epoch_day(20_000 + i as i64).unwrap();
   }
-  assert!(cal.exclude_date(2099, 12, 31).is_err());
+  assert_cal_err(cal.exclude_date(2099, 12, 31), "holiday count exceeds maximum");
 
   // Hard cap: daily windows (non-overlapping 60s windows)
   let mut cal = ExclusionCalendar::new();
@@ -69,7 +74,7 @@ fn calendar_validation_and_limits() {
     let s = (i as u32) * 120;
     cal = cal.exclude_daily_window(s, s + 60).unwrap();
   }
-  assert!(cal.exclude_daily_window(80_000, 80_060).is_err());
+  assert_cal_err(cal.exclude_daily_window(80_000, 80_060), "daily window count");
 
   // Hard cap: maintenance ranges
   let mut cal = ExclusionCalendar::new();
@@ -77,7 +82,7 @@ fn calendar_validation_and_limits() {
     let s = (i as i64) * 10_000;
     cal = cal.exclude_range_ms(s, s + 5_000).unwrap();
   }
-  assert!(cal.exclude_range_ms(99_999_000, 99_999_500).is_err());
+  assert_cal_err(cal.exclude_range_ms(99_999_000, 99_999_500), "maintenance range count");
 
   // Hard cap: cron rules
   let mut cal = ExclusionCalendar::new();
@@ -85,7 +90,7 @@ fn calendar_validation_and_limits() {
     let sched = CronSchedule::parse(&format!("0 {i} * * *")).unwrap();
     cal = cal.exclude_cron(sched).unwrap();
   }
-  assert!(cal.exclude_cron(CronSchedule::parse("0 23 * * *").unwrap()).is_err());
+  assert_cal_err(cal.exclude_cron(CronSchedule::parse("0 23 * * *").unwrap()), "cron exclusion rule count exceeds maximum");
 }
 
 #[test]

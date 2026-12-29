@@ -2792,13 +2792,19 @@ crate::common::mt_test!(runtime_env_watcher_is_non_recursive_and_ignores_nested_
 
   assert_eq!(get_mode(&rt).as_deref(), Some("top-initial"));
   assert!(rt.env_watch_count() > 0);
+  assert!(rt.env_watchers_are_non_recursive(), "env watchers must be configured with recursive: false");
   let rev_initial = rt.include().revision();
 
   // Mutating an identically named .env in a nested directory must not trigger a reload.
+  let (svc_notify, _svc_sub) = crate::common::subscribe_service_notify(&rt);
   wr(&nested_env, "CORDIS__ENV_SVC__MODE=nested-reloaded\n");
+  assert!(
+    !crate::common::wait_notified(&svc_notify, Duration::from_millis(80), || rt.include().revision() != rev_initial).await,
+    "mutating nested/.env must not trigger an env reload within the debounce window"
+  );
+  assert_eq!(rt.include().revision(), rev_initial);
 
   // Mutating the top-level .env must trigger a reload deterministically.
-  let (svc_notify, _svc_sub) = crate::common::subscribe_service_notify(&rt);
   wr(&env_path, "CORDIS__ENV_SVC__MODE=top-reloaded\n");
   assert!(crate::common::wait_notified(&svc_notify, Duration::from_secs(5), || get_mode(&rt).as_deref() == Some("top-reloaded")).await);
   // A single `refresh_with_env` bumps revision twice (bump_revision_with + finish_reconcile).

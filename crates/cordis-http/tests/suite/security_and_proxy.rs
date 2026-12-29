@@ -921,8 +921,30 @@ async fn ssrf_dns_cache_concurrency_timeout_and_seeded_hashing() {
   let _ = (ra_tx.send(()), rb_tx.send(()), h1.await, h2.await);
 
   // Cache clone shares underlying shards while distinct instances remain isolated
-  let (s1, s2) = (SsrfDnsCache::new(), SsrfDnsCache::new());
-  assert!(s1.is_empty() && s1.clone().is_empty() && s2.is_empty());
+  let (c1_calls, c2_calls) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let (c1r, c2r) = (Arc::clone(&c1_calls), Arc::clone(&c2_calls));
+  let s1 = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 16, ttl: Duration::from_secs(60) }, move |_, _| {
+    c1r.fetch_add(1, Ordering::SeqCst);
+    Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 40))])
+  });
+  let s2 = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 16, ttl: Duration::from_secs(60) }, move |_, _| {
+    c2r.fetch_add(1, Ordering::SeqCst);
+    Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 41))])
+  });
+  let s1_clone = s1.clone();
+  let addrs = timed(s1.resolve_host_port_with_loopback("shared.cordis.test", 443, false), "s1 resolve").await.unwrap();
+  assert_eq!(addrs, vec!["93.184.216.40:443".parse().unwrap()]);
+  assert_eq!((s1.len(), s1_clone.len(), s2.len(), c1_calls.load(Ordering::SeqCst), c2_calls.load(Ordering::SeqCst)), (1, 1, 0, 1, 0));
+  // Resolving via clone hits the shared cache without invoking resolver again.
+  let addrs_clone = timed(s1_clone.resolve_host_port_with_loopback("shared.cordis.test", 443, false), "s1_clone hit").await.unwrap();
+  assert_eq!(addrs_clone, addrs);
+  assert_eq!(c1_calls.load(Ordering::SeqCst), 1);
+  // Distinct instance s2 resolves independently and is unaffected by s1.clear().
+  let addrs_s2 = timed(s2.resolve_host_port_with_loopback("shared.cordis.test", 443, false), "s2 resolve").await.unwrap();
+  assert_eq!(addrs_s2, vec!["93.184.216.41:443".parse().unwrap()]);
+  assert_eq!(c2_calls.load(Ordering::SeqCst), 1);
+  s1.clear();
+  assert!(s1.is_empty() && s1_clone.is_empty() && s2.len() == 1);
 }
 
 #[cfg(feature = "tls")]

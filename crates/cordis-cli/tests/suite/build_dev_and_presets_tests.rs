@@ -1567,10 +1567,6 @@ crate::common::mt_test!(run_build_watch_loop_rebuilds_non_rust_plugin_on_watched
   let count = || std::fs::read(&count_file).map(|b| b.len()).unwrap_or(0);
   assert!(poll_until(Duration::from_secs(6), 25, || count() >= 1, |_| {}).await, "initial build should run once");
   wr(&ignored_file, "docs v2\n");
-  let mut debounce_wait = tokio::time::interval(Duration::from_millis(250));
-  debounce_wait.tick().await;
-  debounce_wait.tick().await;
-  assert_eq!(count(), 1, "editing unwatched README.md must not trigger rebuild");
   assert!(
     poll_until(
       Duration::from_secs(6),
@@ -1583,6 +1579,7 @@ crate::common::mt_test!(run_build_watch_loop_rebuilds_non_rust_plugin_on_watched
     .await,
     "editing watched .go file must trigger rebuild"
   );
+  assert_eq!(count(), 2, "editing unwatched README.md followed by watched .go must increment build count only once");
   let _ = shut_tx.send(());
   assert_eq!(tokio::time::timeout(Duration::from_secs(5), handle).await.unwrap().unwrap().unwrap(), 0);
 });

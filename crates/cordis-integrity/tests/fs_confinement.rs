@@ -151,7 +151,8 @@ fn symlinks_are_rejected_in_dir_hops_leaf_opens_and_open_path_nofollow() {
   let dir_trailing = PathBuf::from(format!("{}/real_dir/", tmp.path().display()));
   assert!(matches!(open_path_nofollow(&dir_trailing).expect("expected dir"), PathTarget::Dir(_)));
   let file_trailing = PathBuf::from(format!("{}/real.txt/", tmp.path().display()));
-  assert!(open_path_nofollow(&file_trailing).is_err());
+  let trailing_err = open_path_nofollow(&file_trailing).err().expect("regular file with trailing slash must fail");
+  assert_eq!(trailing_err.kind(), ErrorKind::NotADirectory, "expected NotADirectory for file with trailing slash, got: {trailing_err:?}");
   let link_trailing = PathBuf::from(format!("{}/dir_link/", tmp.path().display()));
   assert_symlink_err(open_path_nofollow(&link_trailing).err().expect("expected symlink error"));
 

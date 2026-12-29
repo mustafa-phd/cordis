@@ -897,12 +897,16 @@ async fn memory_vectored_write_enforces_quota_atomically() {
   assert_eq!(f.write_vectored_at(0, &[IoSlice::new(b"1234"), IoSlice::new(b"56")]).await.unwrap(), 6);
 
   // Exceeds max_file_bytes (6 + 5 = 11 > 10): must fail atomically without partial write.
-  assert!(f.write_vectored_at(6, &[IoSlice::new(b"ab"), IoSlice::new(b"cde")]).await.is_err());
+  let file_limit_err = f.write_vectored_at(6, &[IoSlice::new(b"ab"), IoSlice::new(b"cde")]).await.expect_err("exceeding max_file_bytes must fail");
+  assert_eq!(file_limit_err.code, FsErrorCode::PermissionDenied);
+  assert!(file_limit_err.message.contains("exceeds limit of 10 bytes"), "unexpected file limit error: {file_limit_err}");
   assert_eq!(f.read_at(0, 16).await.unwrap(), b"123456");
 
   // Second file consumes remaining total quota (12 - 6 = 6 bytes).
   let f2 = fs.open("memq:///q2.bin", OpenOptions::new().read(true).write(true).create(true).truncate(true)).await.unwrap();
-  assert!(f2.write_vectored_at(0, &[IoSlice::new(b"xxxx"), IoSlice::new(b"yyy")]).await.is_err());
+  let total_limit_err = f2.write_vectored_at(0, &[IoSlice::new(b"xxxx"), IoSlice::new(b"yyy")]).await.expect_err("exceeding total quota must fail");
+  assert_eq!(total_limit_err.code, FsErrorCode::PermissionDenied);
+  assert!(total_limit_err.message.contains("exceeds limit of 12 bytes"), "unexpected total quota error: {total_limit_err}");
   assert_eq!(f2.read_at(0, 16).await.unwrap(), b"");
   assert_eq!(f2.write_vectored_at(0, &[IoSlice::new(b"xxx"), IoSlice::new(b"yyy")]).await.unwrap(), 6);
   assert_eq!(f2.read_at(0, 16).await.unwrap(), b"xxxyyy");
@@ -1173,5 +1177,175 @@ async fn opened_file_poll_read_vectored_scatters_sequentially_across_pending() {
     let mut tail = Vec::new();
     f.read_to_end(&mut tail).await.unwrap();
     assert_eq!(tail, b"lo world");
+  }
+}
+
+#[tokio::test]
+async fn opened_file_poll_write_vectored_pending_cancel_and_buffer_change() {
+  use cordis_fs::{BoxFuture, EntryType, FileHandle, FsError, FsErrorCode, FsProvider, FsResult, OpContext, OpenOptions, Stats, SupportedOps};
+  use futures_util::io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt};
+  use std::{
+    io::IoSlice,
+    pin::Pin,
+    sync::{
+      Arc, Mutex,
+      atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
+  };
+  use tokio::sync::Notify;
+  use url::Url;
+
+  struct VecWriteGateState {
+    data: Mutex<Vec<u8>>,
+    events: Mutex<Vec<&'static str>>,
+    gate: Notify,
+    released: AtomicBool,
+    fail_next: AtomicBool,
+  }
+  struct VecWriteGateHandle(Arc<VecWriteGateState>);
+  impl FileHandle for VecWriteGateHandle {
+    fn read_at(&self, _o: u64, _l: usize) -> BoxFuture<'_, FsResult<Vec<u8>>> {
+      Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+    fn write_at(&self, offset: u64, buf: Vec<u8>) -> BoxFuture<'_, FsResult<usize>> {
+      self.write_vectored_at(offset, vec![buf])
+    }
+    fn write_vectored_at(&self, offset: u64, bufs: Vec<Vec<u8>>) -> BoxFuture<'_, FsResult<usize>> {
+      let st = Arc::clone(&self.0);
+      Box::pin(async move {
+        st.events.lock().unwrap().push("vec_write_start");
+        while !st.released.load(Ordering::SeqCst) {
+          st.gate.notified().await;
+        }
+        if st.fail_next.swap(false, Ordering::SeqCst) {
+          st.events.lock().unwrap().push("vec_write_err");
+          return Err(FsError::new(FsErrorCode::PermissionDenied, None, "injected vectored write error"));
+        }
+        let flat: Vec<u8> = bufs.into_iter().flatten().collect();
+        let mut data = st.data.lock().unwrap();
+        let end = offset as usize + flat.len();
+        if end > data.len() {
+          data.resize(end, 0);
+        }
+        data[offset as usize..end].copy_from_slice(&flat);
+        st.events.lock().unwrap().push("vec_write_end");
+        Ok(flat.len())
+      })
+    }
+    fn truncate(&self, _l: u64) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+    fn stat(&self) -> BoxFuture<'_, FsResult<Stats>> {
+      let sz = self.0.data.lock().unwrap().len() as u64;
+      Box::pin(std::future::ready(Ok(Stats { entry_type: EntryType::File, size: sz, mtime_ms: 0, atime_ms: None, birthtime_ms: None, mode: None, version: None, dev: None, ino: None })))
+    }
+    fn sync_data(&self) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+    fn sync_all(&self) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+    fn close(&self) -> BoxFuture<'_, FsResult<()>> {
+      Box::pin(std::future::ready(Ok(())))
+    }
+  }
+  struct VecWriteGateProvider(Arc<VecWriteGateState>);
+  impl FsProvider for VecWriteGateProvider {
+    fn supported_ops(&self) -> SupportedOps {
+      SupportedOps { open: true, ..SupportedOps::default() }
+    }
+    fn open(&self, _u: Url, _o: OpenOptions, _c: &OpContext) -> BoxFuture<'_, FsResult<Box<dyn FileHandle>>> {
+      let st = Arc::clone(&self.0);
+      Box::pin(std::future::ready(Ok(Box::new(VecWriteGateHandle(st)) as Box<dyn FileHandle>)))
+    }
+  }
+
+  async fn open_gated() -> (cordis_fs::OpenedFile, Arc<VecWriteGateState>) {
+    let st = Arc::new(VecWriteGateState { data: Mutex::new(Vec::new()), events: Mutex::new(Vec::new()), gate: Notify::new(), released: AtomicBool::new(false), fail_next: AtomicBool::new(false) });
+    let fs = Fs::new();
+    let _m = fs.mount("vwgate:", Arc::new(VecWriteGateProvider(Arc::clone(&st)))).unwrap();
+    let f = fs.open("vwgate:///f.bin", OpenOptions::new().read(true).write(true).create(true)).await.unwrap();
+    (f, st)
+  }
+
+  fn poll_once_pending<T>(mut f: impl FnMut(&mut Context<'_>) -> Poll<T>) {
+    let waker = std::task::Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert!(matches!(f(&mut cx), Poll::Pending), "expected Poll::Pending");
+  }
+
+  // 1. Poll::Pending resumed with identical vectored slices completes once and advances cursor.
+  {
+    let (mut f, st) = open_gated().await;
+    let slices = [IoSlice::new(b"ab"), IoSlice::new(b""), IoSlice::new(b"cde")];
+    poll_once_pending(|cx| Pin::new(&mut f).poll_write_vectored(cx, &slices));
+    st.released.store(true, Ordering::SeqCst);
+    st.gate.notify_waiters();
+    let n = f.write_vectored(&slices).await.unwrap();
+    assert_eq!(n, 5);
+    assert_eq!(*st.data.lock().unwrap(), b"abcde");
+    assert_eq!(*st.events.lock().unwrap(), vec!["vec_write_start", "vec_write_end"]);
+    assert_eq!(f.stream_position().await.unwrap(), 5);
+  }
+
+  // 2. Cancelled pending vectored write followed by smaller vectored write drains prior write first.
+  {
+    let (mut f, st) = open_gated().await;
+    poll_once_pending(|cx| Pin::new(&mut f).poll_write_vectored(cx, &[IoSlice::new(b"01234"), IoSlice::new(b"56789")]));
+    poll_once_pending(|cx| Pin::new(&mut f).poll_write_vectored(cx, &[IoSlice::new(b"h"), IoSlice::new(b"i")]));
+    st.released.store(true, Ordering::SeqCst);
+    st.gate.notify_waiters();
+    let n = f.write_vectored(&[IoSlice::new(b"h"), IoSlice::new(b"i")]).await.unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(*st.data.lock().unwrap(), b"0123456789hi");
+    assert_eq!(*st.events.lock().unwrap(), vec!["vec_write_start", "vec_write_end", "vec_write_start", "vec_write_end"]);
+    assert_eq!(f.stream_position().await.unwrap(), 12);
+  }
+
+  // 3. Cancelled pending vectored write followed by same-length changed buffer drains prior write and writes new data.
+  {
+    let (mut f, st) = open_gated().await;
+    poll_once_pending(|cx| Pin::new(&mut f).poll_write_vectored(cx, &[IoSlice::new(b"aa"), IoSlice::new(b"aa")]));
+    poll_once_pending(|cx| Pin::new(&mut f).poll_write_vectored(cx, &[IoSlice::new(b"bb"), IoSlice::new(b"bb")]));
+    st.released.store(true, Ordering::SeqCst);
+    st.gate.notify_waiters();
+    let n = f.write_vectored(&[IoSlice::new(b"bb"), IoSlice::new(b"bb")]).await.unwrap();
+    assert_eq!(n, 4);
+    assert_eq!(*st.data.lock().unwrap(), b"aaaabbbb");
+    assert_eq!(*st.events.lock().unwrap(), vec!["vec_write_start", "vec_write_end", "vec_write_start", "vec_write_end"]);
+    assert_eq!(f.stream_position().await.unwrap(), 8);
+  }
+
+  // 4. Cancelled pending vectored write followed by all-empty slices drains prior write and returns Ok(0).
+  {
+    let (mut f, st) = open_gated().await;
+    poll_once_pending(|cx| Pin::new(&mut f).poll_write_vectored(cx, &[IoSlice::new(b"hel"), IoSlice::new(b"lo")]));
+    poll_once_pending(|cx| Pin::new(&mut f).poll_write_vectored(cx, &[IoSlice::new(b""), IoSlice::new(b"")]));
+    st.released.store(true, Ordering::SeqCst);
+    st.gate.notify_waiters();
+    let n = f.write_vectored(&[IoSlice::new(b""), IoSlice::new(b"")]).await.unwrap();
+    assert_eq!(n, 0);
+    assert_eq!(*st.data.lock().unwrap(), b"hello");
+    assert_eq!(*st.events.lock().unwrap(), vec!["vec_write_start", "vec_write_end"]);
+    assert_eq!(f.stream_position().await.unwrap(), 5);
+  }
+
+  // 5. Cancelled pending vectored write that fails propagates error on drain and leaves cursor clean.
+  {
+    let (mut f, st) = open_gated().await;
+    poll_once_pending(|cx| Pin::new(&mut f).poll_write_vectored(cx, &[IoSlice::new(b"fail"), IoSlice::new(b"-vec")]));
+    st.fail_next.store(true, Ordering::SeqCst);
+    st.released.store(true, Ordering::SeqCst);
+    st.gate.notify_waiters();
+    let err = f.write_vectored(&[IoSlice::new(b"o"), IoSlice::new(b"k")]).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    assert_eq!(*st.data.lock().unwrap(), b"");
+    assert_eq!(*st.events.lock().unwrap(), vec!["vec_write_start", "vec_write_err"]);
+    assert_eq!(f.stream_position().await.unwrap(), 0);
+    let n = f.write_vectored(&[IoSlice::new(b"o"), IoSlice::new(b"k")]).await.unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(*st.data.lock().unwrap(), b"ok");
+    assert_eq!(f.stream_position().await.unwrap(), 2);
   }
 }

@@ -211,8 +211,9 @@ fn parses_manifest_and_validates_config_schema() {
   let ok_cfg = cfg_val!({ "token": "abc" });
   validate_decl_wasm_config("./p.wasm", Some(&ok_cfg), schema).expect("valid config");
   assert!(matches!(config_value_to_wire(&ok_cfg).expect("lower"), cordis_package_wasm::WireConfigValue::Object(map) if map.len() == 1));
-  for bad in [cfg_val!({ "token": 123 }), cfg_val!("not-an-object"), cfg_val!([1])] {
-    assert!(validate_decl_wasm_config("./p.wasm", Some(&bad), schema).is_err());
+  for (bad, expected) in [(cfg_val!({ "token": 123 }), "token"), (cfg_val!("not-an-object"), "object"), (cfg_val!([1]), "object")] {
+    let err = validate_decl_wasm_config("./p.wasm", Some(&bad), schema).unwrap_err().to_string();
+    assert!(err.contains(expected), "expected error containing {expected:?} for {bad:?}, got: {err}");
   }
 }
 #[tokio::test]
@@ -293,7 +294,8 @@ fn parses_shorthand_config_schema_numeric_types_and_defaults() {
   assert_eq!(schema.fields["prefix"].default, Some(cfg_val!("ok")));
   assert!(matches!(schema.fields["nested"].default, Some(ConfigValue::Object(_))));
   validate_decl_wasm_config("./schema.wasm", Some(&cfg_val!({ "count": 10, "ratio": 1.5, "amount": 42, "score": 9.25 })), &schema).unwrap();
-  assert!(validate_decl_wasm_config("./schema.wasm", Some(&cfg_val!({ "count": 1.5 })), &schema).is_err());
+  let count_err = validate_decl_wasm_config("./schema.wasm", Some(&cfg_val!({ "count": 1.5 })), &schema).unwrap_err().to_string();
+  assert!(count_err.contains("count"), "expected count type error, got: {count_err}");
 }
 #[test]
 fn parses_camel_case_aliases_inject_map_hex_signature_and_null_stripping() {
@@ -328,7 +330,8 @@ fn rejects_unknown_limits_and_wasi_fields_and_invalid_hex_signature() {
   ] {
     assert!(parse_decl_wasm_manifest(&bad).unwrap_err().to_string().contains("invalid wasm manifest"));
   }
-  assert!(parse_decl_wasm_manifest(&cfg_val!({ "name": "./bad.wasm", "config_schema": { "x": "not_a_type" } })).is_err());
+  let bad_type_err = parse_decl_wasm_manifest(&cfg_val!({ "name": "./bad.wasm", "config_schema": { "x": "not_a_type" } })).unwrap_err().to_string();
+  assert!(bad_type_err.contains("not_a_type") || bad_type_err.contains("invalid wasm manifest"), "unexpected schema type error: {bad_type_err}");
 }
 #[tokio::test]
 async fn signed_sidecar_postcard_round_trip_and_fill_vs_override_semantics() {
@@ -1032,8 +1035,8 @@ async fn kv_list_keys_and_prefix_enforce_caller_max_payload_bytes() {
   let exact_beta = encode_postcard(&KvListKeysResponse { keys: vec!["beta:1".to_owned()] }).unwrap().len();
   assert_eq!(exact_beta, 8);
   assert_eq!(store.list_keys_bounded("cache", Some("beta:"), exact_beta).unwrap(), vec!["beta:1"]);
-  assert!(store.list_keys_bounded("cache", Some("beta:"), exact_beta - 1).is_err());
-  assert!(store.list_keys_bounded("cache", Some("none:"), 0).is_err() && store.list_keys_bounded("cache", Some("none:"), 1).unwrap().is_empty());
+  assert!(store.list_keys_bounded("cache", Some("beta:"), exact_beta - 1).unwrap_err().contains("exceeds maximum allowed"));
+  assert!(store.list_keys_bounded("cache", Some("none:"), 0).unwrap_err().contains("exceeds maximum allowed") && store.list_keys_bounded("cache", Some("none:"), 1).unwrap().is_empty());
   let rpc = kv_rpc_service(store);
   let allowed_kv = sset(&["cache"]);
   let tight = pcaller(1, &WasmResourceLimits { max_payload_bytes: 13, ..Default::default() }).with_allowed_kv_stores(Arc::clone(&allowed_kv));
@@ -1291,7 +1294,8 @@ fn parse_template_config_value_applies_max_artifacts() {
   let bp_camel = parse_template_config_value(&cfg_val!({ "maxConcurrentRenders": 4, "renderPermitTimeoutMs": 750 })).unwrap();
   assert_eq!((bp_camel.max_concurrent_renders, bp_camel.render_permit_timeout), (4, Duration::from_millis(750)));
   assert!(parse_template_config_value(&cfg_val!({ "max_concurrent_renders": 0 })).err().unwrap().contains("max_concurrent_renders"));
-  assert!(parse_template_config_value(&cfg_val!({ "render_permit_timeout_ms": -1 })).is_err());
+  let neg_timeout_err = parse_template_config_value(&cfg_val!({ "render_permit_timeout_ms": -1 })).err().expect("negative render_permit_timeout_ms must fail");
+  assert!(neg_timeout_err.contains("render_permit_timeout_ms"), "expected render_permit_timeout_ms error, got: {neg_timeout_err}");
 }
 #[cfg(feature = "ssr")]
 #[tokio::test]
@@ -1871,24 +1875,25 @@ async fn declarative_template_intercepts_and_injects_confine_wasm_plugins_and_re
   assert_eq!(parse_template_intercept(&cfg_val!("  tenant_a/sub  ")).unwrap(), TemplateInterceptMeta { namespace: Some("tenant_a/sub".into()) });
   assert_eq!(parse_template_intercept(&obj(vec![("namespace", cfg_val!("tenant_a"))])).unwrap(), TemplateInterceptMeta { namespace: Some("tenant_a".into()) });
   assert_eq!(parse_template_intercept(&obj(vec![("required", cfg_val!(true)), ("namespace", cfg_val!("tenant_a"))])).unwrap(), TemplateInterceptMeta { namespace: Some("tenant_a".into()) });
-  for bad in [
-    ConfigValue::String(String::new()),
-    cfg_val!("   \t\n "),
-    cfg_val!("/tenant_a"),
-    cfg_val!("tenant_a\0evil"),
-    cfg_val!("tenant_a\\sub"),
-    cfg_val!("../tenant_b"),
-    cfg_val!("tenant_a/../tenant_b"),
-    cfg_val!("."),
-    obj(vec![]),
-    obj(vec![("namespace", cfg_val!(null))]),
-    obj(vec![("namespace", cfg_val!(42))]),
-    cfg_val!(null),
-    cfg_val!(true),
-    cfg_val!(7),
-    cfg_val!(["tenant_a"]),
+  for (bad, expected) in [
+    (ConfigValue::String(String::new()), "namespace must not be empty"),
+    (cfg_val!("   \t\n "), "namespace must not be empty"),
+    (cfg_val!("/tenant_a"), "invalid intercept.template:"),
+    (cfg_val!("tenant_a\0evil"), "invalid intercept.template:"),
+    (cfg_val!("tenant_a\\sub"), "invalid intercept.template:"),
+    (cfg_val!("../tenant_b"), "invalid intercept.template:"),
+    (cfg_val!("tenant_a/../tenant_b"), "invalid intercept.template:"),
+    (cfg_val!("."), "invalid namespace path"),
+    (obj(vec![]), "namespace must be a non-empty string"),
+    (obj(vec![("namespace", cfg_val!(null))]), "namespace must be a non-empty string"),
+    (obj(vec![("namespace", cfg_val!(42))]), "namespace must be a string, got number"),
+    (cfg_val!(null), "expected string or object"),
+    (cfg_val!(true), "expected string or object"),
+    (cfg_val!(7), "expected string or object"),
+    (cfg_val!(["tenant_a"]), "expected string or object"),
   ] {
-    assert!(parse_template_intercept(&bad).is_err(), "must reject: {bad:?}");
+    let err = parse_template_intercept(&bad).unwrap_err().to_string();
+    assert!(err.contains(expected), "expected {expected:?} for {bad:?}, got: {err}");
   }
   let dir = TestProject::new("decl-tpl-wasm");
   for (f, tid) in [("ok.wasm", "pages/Home.cordis"), ("cross.wasm", "../tenant_b/Secret.cordis"), ("direct_b.wasm", "tenant_b/Secret.cordis"), ("leak.wasm", "pages/Leak.cordis")] {
@@ -1963,7 +1968,7 @@ fn kv_zero_ttl_deletes_without_inserting_or_charging_quota_and_list_keys_matches
   let exact_long = encode_postcard(&KvListKeysResponse { keys: vec![long_key.clone()] }).unwrap().len();
   assert_eq!(exact_long, 1 + 2 + 130);
   assert_eq!(big_store.list_keys_bounded("long", None, exact_long).unwrap(), vec![long_key]);
-  assert!(big_store.list_keys_bounded("long", None, exact_long - 1).is_err());
+  assert!(big_store.list_keys_bounded("long", None, exact_long - 1).unwrap_err().contains("exceeds maximum allowed"));
   let (many_store, mut expected_many) = (KvStore::new(), Vec::new());
   for i in 0..130 {
     let k = format!("k{i:03}");
@@ -1973,7 +1978,7 @@ fn kv_zero_ttl_deletes_without_inserting_or_charging_quota_and_list_keys_matches
   let exact_many = encode_postcard(&KvListKeysResponse { keys: expected_many.clone() }).unwrap().len();
   assert_eq!(exact_many, 2 + 130 * (1 + 4));
   assert_eq!(many_store.list_keys_bounded("many", None, exact_many).unwrap(), expected_many);
-  assert!(many_store.list_keys_bounded("many", None, exact_many - 1).is_err());
+  assert!(many_store.list_keys_bounded("many", None, exact_many - 1).unwrap_err().contains("exceeds maximum allowed"));
 }
 #[cfg(unix)]
 #[tokio::test]

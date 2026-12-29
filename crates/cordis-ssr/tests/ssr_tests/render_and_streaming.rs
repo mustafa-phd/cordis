@@ -6964,14 +6964,20 @@ async fn wave35a_ppr_validate_head_slots_script_free_prepare_resume_prefix_and_i
 
   let shell_err_called = Arc::new(AtomicBool::new(false));
   let shell_err_cb = Arc::clone(&shell_err_called);
-  let err_prep = prepare_resume(&link_state, PostponedSlots::new(), RenderOptions::new().with_on_shell_error(move |_| shell_err_cb.store(true, Ordering::SeqCst)));
-  assert!(err_prep.is_err(), "missing nonce for scripted PPR resume must fail eagerly");
+  let err_prep = prepare_resume(&link_state, PostponedSlots::new(), RenderOptions::new().with_on_shell_error(move |_| shell_err_cb.store(true, Ordering::SeqCst)))
+    .err()
+    .expect("missing nonce for scripted PPR resume must fail eagerly");
+  assert!(matches!(err_prep, SsrError::Deferred(ref msg) if msg.contains("missing CSP nonce")), "missing nonce for scripted PPR resume must fail eagerly with missing CSP nonce, got: {err_prep:?}");
   assert!(shell_err_called.load(Ordering::SeqCst), "notify_shell_error must fire on eager failure");
 
   // 5. Multi-root identifier_prefix isolation, validation, and PPR conflict rejection.
   for bad_prefix in ["a--b", "has space", "bad/slash", &"a".repeat(65)] {
     let bad_stream = render_stream_with_options(h("p").text("x"), RenderOptions::new().with_nonce(nonce).with_identifier_prefix(bad_prefix));
-    assert!(drain_html_stream(bad_stream).await.is_err(), "invalid identifier_prefix {bad_prefix:?} must be rejected");
+    let bad_err = drain_html_stream(bad_stream).await;
+    assert!(
+      matches!(bad_err, Err(SsrError::Deferred(ref msg)) if msg.contains("invalid identifier_prefix")),
+      "invalid identifier_prefix {bad_prefix:?} must be rejected with invalid identifier_prefix, got: {bad_err:?}"
+    );
   }
   let pref_shell = document("en", h("head").child(title("Pref")), h("body").child(postpone("s", h("span").text("load"))));
   let pref_state = prerender_with_options(pref_shell, &RenderOptions::new().with_identifier_prefix("mfe1_")).await.expect("pref prerender");
@@ -6980,8 +6986,13 @@ async fn wave35a_ppr_validate_head_slots_script_free_prepare_resume_prefix_and_i
   let pref_html = drain_html_stream(resume(&pref_state, PostponedSlots::new().insert("s", async { h("b").text("ok") }), RenderOptions::new().with_nonce(nonce))).await.expect("inherit prefix");
   assert!(pref_html.contains("cordis-s-mfe1_0") && pref_html.contains("cordis-c-mfe1_0") && pref_html.contains(r#"$cordisRC(0,"mfe1_")"#), "prefix missing: {pref_html}");
   // Resume with conflicting prefix fails
-  let conflict = prepare_resume(&pref_state, PostponedSlots::new().insert("s", async { h("b").text("ok") }), RenderOptions::new().with_nonce(nonce).with_identifier_prefix("mfe2_"));
-  assert!(conflict.is_err(), "conflicting identifier_prefix must fail");
+  let conflict = prepare_resume(&pref_state, PostponedSlots::new().insert("s", async { h("b").text("ok") }), RenderOptions::new().with_nonce(nonce).with_identifier_prefix("mfe2_"))
+    .err()
+    .expect("conflicting identifier_prefix must fail");
+  assert!(
+    matches!(conflict, SsrError::Deferred(ref msg) if msg.contains("identifier_prefix conflicts with postponed state")),
+    "conflicting identifier_prefix must fail with conflict error, got: {conflict:?}"
+  );
 
   // 6. Foreign-content </template> inside <template><svg><template></template></svg></template>.
   let foreign_html = render_to_string(fragment([raw("<template><svg><template></template></head></svg></template>"), h("div").text("after")])).await;
@@ -7011,7 +7022,7 @@ async fn wave35a_ppr_validate_head_slots_script_free_prepare_resume_prefix_and_i
     RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::InOrder).with_error_mode(ErrorMode::Strict),
   ))
   .await;
-  assert!(err_io.is_err(), "InOrder Strict error must fail stream");
+  assert!(matches!(err_io, Err(SsrError::Deferred(ref msg)) if msg.as_ref() == "io-fail"), "InOrder Strict error must fail stream with Deferred(\"io-fail\"), got: {err_io:?}");
 
   tokio::time::pause();
   let timeout_io = drain_html_stream(resume(

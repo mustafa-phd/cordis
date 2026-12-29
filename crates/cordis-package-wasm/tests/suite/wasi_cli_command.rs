@@ -397,10 +397,38 @@ async fn wasi_cli_command_stdin_args_env_overrides_policy_and_pool_isolation() {
   assert!(matches!(root_err(&nul_arg), WasmHostError::InvalidManifest(_)), "expected InvalidManifest for NUL arg, got: {nul_arg:?}");
   let bad_env_key = h.run_wasi_command_with(WasiCommandInput::new().with_env([("BAD=KEY", "1")])).await.expect_err("'=' in env key must fail");
   assert!(matches!(root_err(&bad_env_key), WasmHostError::InvalidManifest(_)), "expected InvalidManifest for '=' in env key, got: {bad_env_key:?}");
+  let nul_env_key = h.run_wasi_command_with(WasiCommandInput::new().with_env([("BAD\0KEY", "1")])).await.expect_err("NUL in env key must fail");
+  assert!(matches!(root_err(&nul_env_key), WasmHostError::InvalidManifest(_)), "expected InvalidManifest for NUL in env key, got: {nul_env_key:?}");
   let empty_env_key = h.run_wasi_command_with(WasiCommandInput::new().with_env([("  ", "1")])).await.expect_err("blank env key must fail");
   assert!(matches!(root_err(&empty_env_key), WasmHostError::InvalidManifest(_)), "expected InvalidManifest for blank env key, got: {empty_env_key:?}");
   let nul_env_val = h.run_wasi_command_with(WasiCommandInput::new().with_env([("OK", "bad\0val")])).await.expect_err("NUL in env value must fail");
   assert!(matches!(root_err(&nul_env_val), WasmHostError::InvalidManifest(_)), "expected InvalidManifest for NUL env value, got: {nul_env_val:?}");
+
+  // 3f. Boundary-value caps for max_wasi_args (4), args byte cap (64), max_wasi_env_entries (4 merged), and env byte cap (64).
+  let exact_args = h.run_wasi_command_with(WasiCommandInput::new().with_args(["a1", "a2", "a3", "a4"])).await.expect("exact max_wasi_args (4) must succeed");
+  assert_eq!(exact_args.exit_code, 0);
+  let over_args = h.run_wasi_command_with(WasiCommandInput::new().with_args(["a1", "a2", "a3", "a4", "a5"])).await.expect_err("exceeding max_wasi_args (5 > 4) must fail");
+  assert!(matches!(root_err(&over_args), WasmHostError::CapabilityDenied(msg) if msg.contains("max_wasi_args")), "expected CapabilityDenied for max_wasi_args, got: {over_args:?}");
+
+  let exact_args_bytes = h.run_wasi_command_with(WasiCommandInput::new().with_args(["a".repeat(32), "b".repeat(32)])).await.expect("exact args byte cap (64) must succeed");
+  assert_eq!(exact_args_bytes.exit_code, 0);
+  let over_args_bytes = h.run_wasi_command_with(WasiCommandInput::new().with_args(["a".repeat(32), "b".repeat(33)])).await.expect_err("exceeding args byte cap (65 > 64) must fail");
+  assert!(matches!(root_err(&over_args_bytes), WasmHostError::PayloadTooLarge { actual_bytes: 65, max_bytes: 64 }), "expected PayloadTooLarge for args bytes, got: {over_args_bytes:?}");
+
+  // Base policy already has 2 env entries (BASE, SHARED). Adding 2 new + overriding 1 existing => merged count == 4 (allowed).
+  let exact_env_entries = h.run_wasi_command_with(WasiCommandInput::new().with_env([("SHARED", "ov"), ("E1", "1"), ("E2", "2")])).await.expect("exact merged max_wasi_env_entries (4) must succeed");
+  assert_eq!(exact_env_entries.exit_code, 0);
+  // Adding 3 new env entries => merged count == 5 > 4 (denied).
+  let over_env_entries = h.run_wasi_command_with(WasiCommandInput::new().with_env([("E1", "1"), ("E2", "2"), ("E3", "3")])).await.expect_err("exceeding merged max_wasi_env_entries (5 > 4) must fail");
+  assert!(
+    matches!(root_err(&over_env_entries), WasmHostError::CapabilityDenied(msg) if msg.contains("max_wasi_env_entries")),
+    "expected CapabilityDenied for max_wasi_env_entries, got: {over_env_entries:?}"
+  );
+
+  let exact_env_bytes = h.run_wasi_command_with(WasiCommandInput::new().with_env([("K1", "v".repeat(62))])).await.expect("exact env byte cap (64) must succeed");
+  assert_eq!(exact_env_bytes.exit_code, 0);
+  let over_env_bytes = h.run_wasi_command_with(WasiCommandInput::new().with_env([("K1", "v".repeat(63))])).await.expect_err("exceeding env byte cap (65 > 64) must fail");
+  assert!(matches!(root_err(&over_env_bytes), WasmHostError::PayloadTooLarge { actual_bytes: 65, max_bytes: 64 }), "expected PayloadTooLarge for env bytes, got: {over_env_bytes:?}");
 
   f.dispose().await.unwrap();
 }

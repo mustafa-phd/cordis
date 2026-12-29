@@ -283,19 +283,27 @@ fn resource_descriptor_and_in_toto_statement_hardening() {
   let empty_rd = ResourceDescriptor { name: Some("x".to_owned()), uri: None, digest: BTreeMap::new(), media_type: None };
   assert!(matches!(empty_rd.validate_digests(), Err(IntegrityError::Serialization(_))));
 
-  // Invalid algorithm keys rejected (empty, uppercase, >32B).
-  for bad_alg in ["", "SHA256", "sha 256", &"a".repeat(33)] {
+  // Invalid algorithm keys rejected (empty, uppercase, space, >32B).
+  for bad_alg in ["", "SHA256", "sha 256"] {
     let mut bad = rd.clone();
     bad.digest.insert(bad_alg.to_owned(), "00".to_owned());
-    assert!(bad.validate_digests().is_err(), "expected error for alg {bad_alg:?}");
+    let res = bad.validate_digests();
+    assert!(matches!(res, Err(IntegrityError::Serialization(_))), "expected Serialization error for alg {bad_alg:?}, got: {res:?}");
   }
+  let mut long_alg = rd.clone();
+  long_alg.digest.insert("a".repeat(33), "00".to_owned());
+  let long_alg_res = long_alg.validate_digests();
+  assert!(matches!(long_alg_res, Err(IntegrityError::LimitExceeded { kind: "in-toto digest algorithm bytes", .. })), "expected LimitExceeded for 33-byte alg, got: {long_alg_res:?}");
 
   // Invalid hex values rejected (empty, odd, uppercase, >128 chars).
-  for bad_hex in ["", "abc", "ABCDEF", &"a".repeat(130)] {
-    let mut bad = ResourceDescriptor { name: Some("x".to_owned()), uri: None, digest: BTreeMap::from([("custom-alg".to_owned(), bad_hex.to_owned())]), media_type: None };
-    assert!(bad.validate_digests().is_err(), "expected error for hex len {}", bad_hex.len());
-    bad.digest.clear();
+  for bad_hex in ["", "abc", "ABCDEF"] {
+    let bad = ResourceDescriptor { name: Some("x".to_owned()), uri: None, digest: BTreeMap::from([("custom-alg".to_owned(), bad_hex.to_owned())]), media_type: None };
+    let res = bad.validate_digests();
+    assert!(matches!(res, Err(IntegrityError::InvalidHex(_))), "expected InvalidHex for hex {bad_hex:?}, got: {res:?}");
   }
+  let long_hex = ResourceDescriptor { name: Some("x".to_owned()), uri: None, digest: BTreeMap::from([("custom-alg".to_owned(), "a".repeat(130))]), media_type: None };
+  let long_hex_res = long_hex.validate_digests();
+  assert!(matches!(long_hex_res, Err(IntegrityError::LimitExceeded { kind: "in-toto digest hex bytes", .. })), "expected LimitExceeded for 130-char hex, got: {long_hex_res:?}");
 
   // Wrong byte lengths for blake3, sha256, sha384, sha512 rejected.
   for (alg, wrong_hex_len) in [("blake3", 62), ("sha256", 66), ("sha384", 64), ("sha512", 96)] {

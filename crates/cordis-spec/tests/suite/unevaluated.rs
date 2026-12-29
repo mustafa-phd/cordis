@@ -282,7 +282,7 @@ fn unevaluated_cyclic_ref_bounds_json_schema_and_postcard() {
   // Cyclic $ref wrapped in UnevaluatedProperties hits depth/step limits cleanly
   let cyclic = SchemaType::defs([("loop", SchemaType::all_of([SchemaType::ref_def("loop")]))], SchemaType::ref_def("loop").unevaluated_properties(ObjectAdditional::Closed));
   let err = cyclic.validate(&cfg_val!({ "a" => 1 })).expect_err("cyclic ref must fail");
-  assert!(err.message.contains("depth exceeded") || err.message.contains("step budget exceeded"), "unexpected error: {err}");
+  assert!(err.message.contains("depth exceeded"), "expected deterministic depth exceeded error, got: {err}");
   assert_parity(&cyclic, &[cfg_val!({ "a" => 1 })]);
 
   // JSON Schema Draft 2020-12 inline emission
