@@ -258,6 +258,12 @@ pub(super) trait TmplSink {
   fn state(&self) -> Option<&TemplateScanState> {
     None
   }
+  fn suppresses_nonce(&self) -> bool {
+    false
+  }
+  fn blocks_slot_markers(&self) -> bool {
+    false
+  }
   fn push_raw(&mut self, r: &str, out: &mut String);
   fn emit(&mut self, out: &mut String, elem: Option<(&str, TagFlags, bool)>, plain_text: bool, write_fn: impl FnOnce(&mut String, usize) -> bool) -> bool;
   #[inline(always)]
@@ -285,6 +291,14 @@ impl TmplSink for WithTmpl<'_> {
   #[inline(always)]
   fn state(&self) -> Option<&TemplateScanState> {
     Some(self.0)
+  }
+  #[inline(always)]
+  fn suppresses_nonce(&self) -> bool {
+    self.0.suppresses_nonce()
+  }
+  #[inline(always)]
+  fn blocks_slot_markers(&self) -> bool {
+    self.0.blocks_slot_markers()
   }
   #[inline(always)]
   fn push_raw(&mut self, r: &str, out: &mut String) {
@@ -321,7 +335,7 @@ pub(super) trait WalkMode {
   ) -> Option<(Option<Html>, Option<u64>)> {
     Some((Some(fb), None))
   }
-  fn on_deferred(&mut self, _key: Cow<'static, str>, _fut: DeferFut, _out: &mut String, _budget: &mut WalkBudget) {}
+  fn on_deferred<T: TmplSink>(&mut self, _key: Cow<'static, str>, _fut: DeferFut, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget) {}
   fn on_end_slot(&mut self, _id: u64, _end_off: usize) {}
   fn record_nonce_offset(&mut self, _off: usize) {}
 }
@@ -385,7 +399,7 @@ impl WalkMode for BufferedWalk {
     push_seg(&mut self.segs, out, Seg::Slot(id), budget);
     None
   }
-  fn on_deferred(&mut self, key: Cow<'static, str>, fut: DeferFut, out: &mut String, budget: &mut WalkBudget) {
+  fn on_deferred<T: TmplSink>(&mut self, key: Cow<'static, str>, fut: DeferFut, out: &mut String, _tmpl: &T, budget: &mut WalkBudget) {
     self.in_order = true;
     if let Some(id) = push_defer(&mut self.pend.0, &mut self.pend.1, key, fut, budget) {
       push_seg(&mut self.segs, out, Seg::Slot(id), budget);
@@ -425,7 +439,8 @@ impl WalkMode for OooWalk<'_, '_, '_> {
   fn on_async<T: TmplSink>(
     &mut self, fb_node: Option<Html>, err_fb: Option<Box<Html>>, content: SuspFut, out: &mut String, tmpl: &mut T, budget: &mut WalkBudget,
   ) -> Option<(Option<Html>, Option<u64>)> {
-    let slot_id = match self.pend.as_deref_mut().filter(|_| !budget.in_rawtext()) {
+    let blocked = if T::HAS_TMPL { tmpl.blocks_slot_markers() } else { budget.in_rawtext() };
+    let slot_id = match self.pend.as_deref_mut().filter(|_| !blocked) {
       Some((v, nid)) => {
         let id = push_pend(v, nid, err_fb, content, budget)?;
         emit_slot_marker(tmpl, out, self.id_prefix, id);
@@ -435,8 +450,9 @@ impl WalkMode for OooWalk<'_, '_, '_> {
     };
     Some((fb_node, slot_id))
   }
-  fn on_deferred(&mut self, key: Cow<'static, str>, fut: DeferFut, _out: &mut String, budget: &mut WalkBudget) {
-    if let Some((v, nid)) = self.pend.as_deref_mut().filter(|_| !budget.in_rawtext()) {
+  fn on_deferred<T: TmplSink>(&mut self, key: Cow<'static, str>, fut: DeferFut, _out: &mut String, tmpl: &T, budget: &mut WalkBudget) {
+    let blocked = if T::HAS_TMPL { tmpl.blocks_slot_markers() } else { budget.in_rawtext() };
+    if let Some((v, nid)) = self.pend.as_deref_mut().filter(|_| !blocked) {
       let _ = push_defer(v, nid, key, fut, budget);
     }
   }
@@ -528,7 +544,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
     if !self.budget.check_bytes(self.out.len()) {
       return;
     }
-    let track_ctx = WITH_OPTS || M::TRACK_NONCES || self.mode.track_rawtext();
+    let track_ctx = !T::HAS_TMPL && ((WITH_OPTS && self.nonce.is_some()) || M::TRACK_NONCES || self.mode.track_rawtext());
     match &mut node {
       Html::HtmlAttrs(a) => self.mode.on_root_attrs(false, std::mem::take(a), self.out, self.budget),
       Html::BodyAttrs(a) => self.mode.on_root_attrs(true, std::mem::take(a), self.out, self.budget),
@@ -565,7 +581,8 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
           self.budget.html5.check_foreign_breakout(tag, attrs);
         }
         let nonce_ctx = WITH_OPTS || M::TRACK_NONCES;
-        let needs_nonce = nonce_ctx && !self.budget.suppresses_nonce() && flags.has(TagFlags::SCRIPT_OR_STYLE) && (attrs.is_empty() || !attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("nonce")));
+        let suppresses_nonce = if T::HAS_TMPL { self.tmpl.suppresses_nonce() } else { self.budget.suppresses_nonce() };
+        let needs_nonce = nonce_ctx && !suppresses_nonce && flags.has(TagFlags::SCRIPT_OR_STYLE) && (attrs.is_empty() || !attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("nonce")));
         let auto_nonce = if WITH_OPTS && needs_nonce { self.nonce } else { None };
         let record_nonce = M::TRACK_NONCES && needs_nonce;
         let mut nonce_pos = None;
@@ -651,7 +668,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
       }
       Html::DeferredData(key, fut) => {
         let (key, fut) = (std::mem::take(key), std::mem::replace(fut, Box::pin(std::future::pending())));
-        self.mode.on_deferred(key, fut, self.out, self.budget);
+        self.mode.on_deferred(key, fut, self.out, &self.tmpl, self.budget);
       }
     }
   }
