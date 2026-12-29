@@ -1044,6 +1044,7 @@ pub(crate) struct Html5Scanner {
   foreign_raw: Vec<(&'static str, u8, usize)>,
   noscript_depth: usize,
   raw_elem_depth: usize,
+  escaped_plaintext: bool,
   buf: [u8; SCAN_BUF_CAP],
   buf_len: u8,
 }
@@ -1059,6 +1060,7 @@ impl Html5Scanner {
     self.foreign_raw.clear();
     self.noscript_depth = 0;
     self.raw_elem_depth = 0;
+    self.escaped_plaintext = false;
     self.buf_len = 0;
   }
   #[inline(always)]
@@ -1079,7 +1081,7 @@ impl Html5Scanner {
   }
   #[inline(always)]
   pub(crate) fn suppresses_nonce(&self) -> bool {
-    self.mode != ScanMode::Data || self.raw_tag.is_some() || self.raw_elem_depth > 0 || !self.foreign_raw.is_empty()
+    self.mode != ScanMode::Data || self.raw_tag.is_some() || self.raw_elem_depth > 0 || !self.foreign_raw.is_empty() || self.escaped_plaintext
   }
   #[inline(always)]
   pub(crate) fn blocks_slot_markers(&self) -> bool {
@@ -1166,7 +1168,7 @@ impl Html5Scanner {
   }
   #[inline]
   pub(crate) fn feed_raw(&mut self, s: &str) {
-    self.feed_str::<false, false>(s, None);
+    self.feed_str::<false>(s, None);
   }
   #[cold]
   #[inline(never)]
@@ -1178,7 +1180,7 @@ impl Html5Scanner {
     let mut tmp = [0u8; SCAN_LOOKAHEAD];
     tmp[..old].copy_from_slice(&self.buf[..old]);
     tmp[old] = b'<';
-    let _ = self.scan_cand::<false, false>(&tmp[..old + 1], old, None);
+    let _ = self.scan_cand::<false>(&tmp[..old + 1], old, None);
     self.buf_len = 0;
   }
   #[inline(always)]
@@ -1304,8 +1306,8 @@ impl Html5Scanner {
     }
     let _ = self.apply_close_tag::<true>(tag.as_bytes());
   }
-  fn scan_lt<const ESCAPE_TMPL: bool, const NOSCRIPT_RAWTEXT: bool>(&mut self, s: &str, pos: usize, out: Option<&mut String>) -> Option<usize> {
-    self.scan_cand::<ESCAPE_TMPL, NOSCRIPT_RAWTEXT>(&s.as_bytes()[pos..s.len().min(pos + SCAN_LOOKAHEAD)], 0, out).map(|adv| pos + adv)
+  fn scan_lt<const ESCAPE_TMPL: bool>(&mut self, s: &str, pos: usize, out: Option<&mut String>) -> Option<usize> {
+    self.scan_cand::<ESCAPE_TMPL>(&s.as_bytes()[pos..s.len().min(pos + SCAN_LOOKAHEAD)], 0, out).map(|adv| pos + adv)
   }
   #[cold]
   #[inline(never)]
@@ -1331,7 +1333,7 @@ impl Html5Scanner {
           out.push(q as char);
         }
         out.push('>');
-        self.finish_tag::<true, true>(p, st == 6 && q == 0);
+        self.finish_tag::<true>(p, st == 6 && q == 0);
       }
       ScanMode::Comment((_, d)) => out.push_str(["-->", "->", ">"][d.min(2) as usize]),
       ScanMode::BogusDecl => out.push('>'),
@@ -1345,12 +1347,15 @@ impl Html5Scanner {
       Some("plaintext") | None => {}
       Some(rt) => out.extend(["</", rt, ">"]),
     }
+    if self.noscript_depth > 0 {
+      out.push_str("</noscript>");
+    }
     let depth = self.tmpl_ns.len();
     (0..depth).for_each(|_| out.push_str("</template>"));
     self.reset();
   }
   #[inline]
-  fn classify<const ESCAPE_TMPL: bool, const NOSCRIPT_RAWTEXT: bool>(&self, cand: &[u8]) -> Classify {
+  fn classify<const ESCAPE_TMPL: bool>(&self, cand: &[u8]) -> Classify {
     if cand.len() < 2 {
       return Classify::Partial;
     }
@@ -1413,23 +1418,24 @@ impl Html5Scanner {
         false if tag.len() <= t.len() && t[..tag.len()].eq_ignore_ascii_case(tag) => TagMatch::Partial,
         _ => TagMatch::None,
       };
-      if !ESCAPE_TMPL {
-        let extra = if !is_open {
-          let fr = if !self.foreign_raw.is_empty() { chk(b"script", TagPending::CloseForeignRaw("script")).or_else(|| chk(b"style", TagPending::CloseForeignRaw("style"))) } else { TagMatch::None };
-          fr.or_else(|| chk(b"template", TagPending::CloseTemplate)).or_else(|| if !NOSCRIPT_RAWTEXT && !self.in_foreign() { chk(b"noscript", TagPending::CloseNoscript) } else { TagMatch::None })
-        } else if self.in_foreign() {
-          chk(b"template", TagPending::OpenTemplate).or_else(|| chk(b"script", TagPending::OpenForeignRaw("script"))).or_else(|| chk(b"style", TagPending::OpenForeignRaw("style")))
-        } else {
-          TagMatch::None
-        };
-        match extra {
-          TagMatch::Hit(pending) => return Classify::Hit(ClassifyKind::Tag(pending), end),
-          TagMatch::Partial => return Classify::Partial,
-          TagMatch::None => {}
-        }
+      let extra = if !is_open {
+        let fr = if !self.foreign_raw.is_empty() { chk(b"script", TagPending::CloseForeignRaw("script")).or_else(|| chk(b"style", TagPending::CloseForeignRaw("style"))) } else { TagMatch::None };
+        fr.or_else(|| if !ESCAPE_TMPL { chk(b"template", TagPending::CloseTemplate) } else { TagMatch::None })
+          .or_else(|| if !self.in_foreign() { chk(b"noscript", TagPending::CloseNoscript) } else { TagMatch::None })
+      } else if self.in_foreign() {
+        (if !ESCAPE_TMPL { chk(b"template", TagPending::OpenTemplate) } else { TagMatch::None })
+          .or_else(|| chk(b"script", TagPending::OpenForeignRaw("script")))
+          .or_else(|| chk(b"style", TagPending::OpenForeignRaw("style")))
+      } else {
+        TagMatch::None
+      };
+      match extra {
+        TagMatch::Hit(pending) => return Classify::Hit(ClassifyKind::Tag(pending), end),
+        TagMatch::Partial => return Classify::Partial,
+        TagMatch::None => {}
       }
       match self.ns.classify_tag(is_open, tag, complete) {
-        TagMatch::Hit(TagPending::OpenRaw("noscript")) if !NOSCRIPT_RAWTEXT => return Classify::Hit(ClassifyKind::Tag(TagPending::OpenNoscript), end),
+        TagMatch::Hit(TagPending::OpenRaw("noscript")) => return Classify::Hit(ClassifyKind::Tag(TagPending::OpenNoscript), end),
         TagMatch::Hit(pending) => return Classify::Hit(ClassifyKind::Tag(pending), end),
         TagMatch::Partial => return Classify::Partial,
         TagMatch::None => {}
@@ -1437,7 +1443,7 @@ impl Html5Scanner {
     }
     Classify::Hit(ClassifyKind::GenericTag, 2)
   }
-  fn finish_tag<const ESCAPE_TMPL: bool, const NOSCRIPT_RAWTEXT: bool>(&mut self, pending: TagPending, self_closing: bool) {
+  fn finish_tag<const ESCAPE_TMPL: bool>(&mut self, pending: TagPending, self_closing: bool) {
     self.mode = ScanMode::Data;
     match pending {
       TagPending::OpenTemplate => {
@@ -1445,7 +1451,7 @@ impl Html5Scanner {
           if !self_closing {
             self.foreign_tmpl.push((self.ns.len, self.ns.overflow));
           }
-        } else {
+        } else if !ESCAPE_TMPL || self.noscript_depth == 0 {
           self.tmpl_ns.push((self.ns.len, self.ns.overflow));
         }
       }
@@ -1453,7 +1459,7 @@ impl Html5Scanner {
         let _ = self.apply_close_tag::<true>(b"template");
       }
       TagPending::OpenRaw(rt) => {
-        if !NOSCRIPT_RAWTEXT && rt == "noscript" {
+        if rt == "noscript" {
           self.noscript_depth += 1;
         } else {
           (self.raw_tag, self.script_esc) = (Some(rt), 0);
@@ -1470,7 +1476,7 @@ impl Html5Scanner {
       TagPending::CloseForeignRaw(rt) => {
         let _ = self.apply_close_tag::<true>(rt.as_bytes());
       }
-      TagPending::OpenNs(frame) if !ESCAPE_TMPL && !self.foreign_raw.is_empty() && self.ns.in_foreign() => {
+      TagPending::OpenNs(frame) if !self.foreign_raw.is_empty() && self.ns.in_foreign() => {
         if !self_closing && frame <= 3 {
           self.ns.apply_ns_pending(TagPending::OpenNs(frame), false, false);
         }
@@ -1480,7 +1486,7 @@ impl Html5Scanner {
           self.attr_track.finish(p);
           self.attr_track.matched
         };
-        if !ESCAPE_TMPL && !self.foreign_raw.is_empty() && p == TagPending::MathAnnotationXml {
+        if !self.foreign_raw.is_empty() && p == TagPending::MathAnnotationXml {
           return;
         }
         self.ns.apply_ns_pending(p, self_closing, attr_matched);
@@ -1488,8 +1494,8 @@ impl Html5Scanner {
       }
     }
   }
-  fn scan_cand<const ESCAPE_TMPL: bool, const NOSCRIPT_RAWTEXT: bool>(&mut self, cand: &[u8], old: usize, out: Option<&mut String>) -> Option<usize> {
-    let (kind, len) = match self.classify::<ESCAPE_TMPL, NOSCRIPT_RAWTEXT>(cand) {
+  fn scan_cand<const ESCAPE_TMPL: bool>(&mut self, cand: &[u8], old: usize, out: Option<&mut String>) -> Option<usize> {
+    let (kind, len) = match self.classify::<ESCAPE_TMPL>(cand) {
       Classify::Partial => {
         self.buf[..cand.len()].copy_from_slice(cand);
         self.buf_len = cand.len() as u8;
@@ -1509,8 +1515,11 @@ impl Html5Scanner {
       Classify::Hit(kind, n) => (kind, n),
     };
     self.buf_len = 0;
-    let escaped =
-      ESCAPE_TMPL && (matches!(kind, ClassifyKind::Tag(TagPending::OpenRaw("plaintext"))) || (matches!(kind, ClassifyKind::CloseTemplate) && !(self.is_html_data() && !self.tmpl_ns.is_empty())));
+    let is_escaped_plaintext = ESCAPE_TMPL && matches!(kind, ClassifyKind::Tag(TagPending::OpenRaw("plaintext")));
+    let escaped = is_escaped_plaintext || (ESCAPE_TMPL && matches!(kind, ClassifyKind::CloseTemplate) && !(self.is_html_data() && self.noscript_depth == 0 && !self.tmpl_ns.is_empty()));
+    if is_escaped_plaintext {
+      self.escaped_plaintext = true;
+    }
     if escaped {
       if let Some(out) = out {
         let tok = String::from_utf8_lossy(&cand[..len.max(old)]);
@@ -1541,7 +1550,7 @@ impl Html5Scanner {
     }
     Some(len.saturating_sub(old))
   }
-  fn step_delim<const ESCAPE_TMPL: bool, const NOSCRIPT_RAWTEXT: bool>(&mut self, s: &str, i: usize, delim: u8, mut out: Option<&mut String>) -> Option<usize> {
+  fn step_delim<const ESCAPE_TMPL: bool>(&mut self, s: &str, i: usize, delim: u8, mut out: Option<&mut String>) -> Option<usize> {
     let b = s.as_bytes();
     let res = if ESCAPE_TMPL || (self.mode == ScanMode::Data && self.raw_tag == Some("script") && self.script_esc > 0) {
       memchr2(b'<', delim, &b[i..]).map(|rel| (i + rel, b[i + rel] == delim))
@@ -1588,10 +1597,10 @@ impl Html5Scanner {
         ScanMode::Tag(_, q, _) if *q != 0 && self.attr_track.capture_val => self.attr_track.push_val_byte(b'<'),
         _ => {}
       }
-      self.scan_lt::<ESCAPE_TMPL, NOSCRIPT_RAWTEXT>(s, pos, out)
+      self.scan_lt::<ESCAPE_TMPL>(s, pos, out)
     }
   }
-  fn feed_str<const ESCAPE_TMPL: bool, const NOSCRIPT_RAWTEXT: bool>(&mut self, s: &str, mut out: Option<&mut String>) {
+  fn feed_str<const ESCAPE_TMPL: bool>(&mut self, s: &str, mut out: Option<&mut String>) {
     let b = s.as_bytes();
     if b.is_empty() {
       return;
@@ -1605,7 +1614,7 @@ impl Html5Scanner {
       let mut tmp = [0u8; SCAN_LOOKAHEAD];
       tmp[..old].copy_from_slice(&self.buf[..old]);
       tmp[old..old + take].copy_from_slice(&b[..take]);
-      let Some(adv) = self.scan_cand::<ESCAPE_TMPL, NOSCRIPT_RAWTEXT>(&tmp[..old + take], old, out.as_deref_mut()) else { return };
+      let Some(adv) = self.scan_cand::<ESCAPE_TMPL>(&tmp[..old + take], old, out.as_deref_mut()) else { return };
       i = adv;
     }
     let mut copy_start = i;
@@ -1625,7 +1634,7 @@ impl Html5Scanner {
               i = pos + 3;
               continue;
             }
-            if (b1 == b'/' && b2.is_ascii_alphabetic() && (b2 | 0x20) != b't' && (NOSCRIPT_RAWTEXT || (b2 | 0x20) != b'n'))
+            if (b1 == b'/' && b2.is_ascii_alphabetic() && (b2 | 0x20) != b't' && (b2 | 0x20) != b'n')
               || (b1.is_ascii_alphabetic()
                 && !matches!((b1 | 0x20, b2 | 0x20), (b't', b'e' | b'i') | (b's', b'v' | b't' | b'c') | (b'm', b'a') | (b'x', b'm') | (b'i', b'f') | (b'n', b'o') | (b'p', b'l')))
             {
@@ -1648,7 +1657,7 @@ impl Html5Scanner {
           {
             o.push_str(&s[copy_start..pos]);
           }
-          let Some(n) = self.scan_lt::<ESCAPE_TMPL, NOSCRIPT_RAWTEXT>(s, pos, out.as_deref_mut()) else { return };
+          let Some(n) = self.scan_lt::<ESCAPE_TMPL>(s, pos, out.as_deref_mut()) else { return };
           (i, copy_start) = (n, n);
         }
         ScanMode::Tag(mut st, 0, p) => {
@@ -1661,7 +1670,7 @@ impl Html5Scanner {
               if let Some(o) = out.as_deref_mut() {
                 o.push_str(&s[i..=pos]);
               }
-              self.finish_tag::<ESCAPE_TMPL, NOSCRIPT_RAWTEXT>(p, sc);
+              self.finish_tag::<ESCAPE_TMPL>(p, sc);
               (i, copy_start) = (pos + 1, pos + 1);
             }
             TagScanStop::Lt(pos) => {
@@ -1670,7 +1679,7 @@ impl Html5Scanner {
               }
               self.mode = ScanMode::Tag(if st == 6 { 1 } else { st }, 0, p);
               if ESCAPE_TMPL {
-                let Some(n) = self.scan_lt::<ESCAPE_TMPL, NOSCRIPT_RAWTEXT>(s, pos, out.as_deref_mut()) else { return };
+                let Some(n) = self.scan_lt::<ESCAPE_TMPL>(s, pos, out.as_deref_mut()) else { return };
                 (i, copy_start) = (n, n);
               } else {
                 (i, copy_start) = (pos + 1, pos + 1);
@@ -1694,7 +1703,7 @@ impl Html5Scanner {
         }
         mode => {
           let delim = if let ScanMode::Tag(_, q, _) = mode { q } else { b'>' };
-          let Some(n) = self.step_delim::<ESCAPE_TMPL, NOSCRIPT_RAWTEXT>(s, i, delim, out.as_deref_mut()) else { return };
+          let Some(n) = self.step_delim::<ESCAPE_TMPL>(s, i, delim, out.as_deref_mut()) else { return };
           (i, copy_start) = (n, n);
         }
       }
@@ -1717,10 +1726,22 @@ impl TemplateScanState {
   pub(crate) fn is_html_data(&self) -> bool {
     self.0.is_html_data()
   }
+  #[inline]
+  pub(crate) fn suppresses_nonce(&self) -> bool {
+    self.0.suppresses_nonce()
+  }
+  #[inline]
+  pub(crate) fn blocks_slot_markers(&self) -> bool {
+    self.0.blocks_slot_markers()
+  }
   #[inline(always)]
   pub(crate) fn emit_direct(&mut self, out: &mut String, scratch: &mut String, elem: Option<(&str, TagFlags, bool)>, plain_text: bool, write_fn: impl FnOnce(&mut String, usize) -> bool) -> bool {
     if self.0.buf_len != 0 {
       self.0.flush_non_empty(Some(out));
+    }
+    let track_raw_elem = elem.filter(|&(_, flags, _)| flags.has(TagFlags::RAWTEXT_OR_RCDATA) && !flags.has(TagFlags::PLAINTEXT));
+    if let Some((_, _, false)) = track_raw_elem {
+      self.0.raw_elem_depth = self.0.raw_elem_depth.saturating_sub(1);
     }
     let direct = match elem {
       Some((tag, flags, is_open)) => self.try_direct_element(tag, flags, is_open),
@@ -1734,7 +1755,11 @@ impl TemplateScanState {
     if !write_fn(scratch, out.len()) {
       return false;
     }
+    let inc_raw = matches!(track_raw_elem, Some((_, _, true))) && (self.0.raw_elem_depth > 0 || !self.0.in_foreign());
     self.push_raw(scratch, out);
+    if inc_raw {
+      self.0.raw_elem_depth += 1;
+    }
     true
   }
   #[inline(always)]
@@ -1746,7 +1771,7 @@ impl TemplateScanState {
       if !flags.has(TagFlags::SPECIAL_TMPL) {
         return true;
       }
-      if flags.has(TagFlags::TEMPLATE) {
+      if self.0.noscript_depth == 0 && flags.has(TagFlags::TEMPLATE) {
         return if is_open {
           self.0.tmpl_ns.push((0, 0));
           true
@@ -1761,6 +1786,7 @@ impl TemplateScanState {
     }
     if !is_open && self.0.ns.in_foreign() && tag.eq_ignore_ascii_case("svg") {
       self.0.ns.pop(0);
+      self.0.prune_foreign();
       return true;
     }
     !flags.has(TagFlags::SPECIAL_TMPL) && self.0.ns.classify_tag(is_open, tag.as_bytes(), true) == TagMatch::None
@@ -1769,6 +1795,6 @@ impl TemplateScanState {
     self.0.finish_template(out);
   }
   pub(crate) fn push_raw(&mut self, s: &str, out: &mut String) {
-    self.0.feed_str::<true, true>(s, Some(out));
+    self.0.feed_str::<true>(s, Some(out));
   }
 }

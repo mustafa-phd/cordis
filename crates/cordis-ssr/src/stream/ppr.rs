@@ -304,6 +304,15 @@ fn compute_ppr_mac(key: &PprKey, payload: &[u8]) -> [u8; 32] {
 fn codec_ensure(cond: bool, msg: &str) -> Result<(), SsrError> {
   if cond { Ok(()) } else { Err(SsrError::Codec(msg.into())) }
 }
+#[inline]
+fn validate_nonce_offset_bounds(src: &str, offsets: &[usize], msg: &str) -> Result<(), SsrError> {
+  let mut prev = 0usize;
+  for (i, &off) in offsets.iter().enumerate() {
+    codec_ensure((i == 0 || off > prev) && off <= src.len() && src.is_char_boundary(off), msg)?;
+    prev = off;
+  }
+  Ok(())
+}
 
 impl_getters!(PostponedState {
   prelude: ref -> &str,
@@ -363,6 +372,22 @@ impl PostponedState {
     }
     Ok(())
   }
+  fn validate_structural_bounds(&self) -> Result<(), SsrError> {
+    codec_ensure(self.emitted_bytes == self.prelude.len(), "invalid emitted_bytes in postponed state")?;
+    codec_ensure(self.next_id == self.slots.len() as u64, "invalid next_id in postponed state")?;
+    validate_nonce_offset_bounds(&self.prelude, &self.nonce_offsets, "invalid nonce offset in postponed state")?;
+    for (idx, slot) in self.slots.iter().enumerate() {
+      codec_ensure(slot.id == idx as u64 && usize::try_from(slot.id).is_ok(), "invalid slot index in postponed state")?;
+      let (s, e) = slot.prelude_span;
+      codec_ensure(s < e && e <= self.prelude.len() && self.prelude.is_char_boundary(s) && self.prelude.is_char_boundary(e), "invalid prelude_span in postponed state")?;
+      if let Some(ref fb) = slot.error_fallback_html {
+        validate_nonce_offset_bounds(fb, &slot.error_fallback_nonce_offsets, "invalid error fallback nonce offset in postponed state")?;
+      } else {
+        codec_ensure(slot.error_fallback_nonce_offsets.is_empty() && !slot.error_fallback_has_island, "invalid error fallback metadata in postponed state")?;
+      }
+    }
+    Ok(())
+  }
   /// Encodes this state as raw unsigned `postcard` bytes.
   ///
   /// For untrusted caches or external storage, prefer [`Self::to_signed_bytes`] and [`Self::from_signed_bytes`].
@@ -411,7 +436,9 @@ impl PostponedState {
     let tag: [u8; 32] = bytes[1..PPR_ENVELOPE_HEADER_LEN].try_into().map_err(|_| SsrError::Codec("invalid signed postponed state header".into()))?;
     let mac_ok = std::iter::once(&ring.primary).chain(ring.fallbacks.iter()).fold(false, |acc, k| acc | constant_time_eq_32(&compute_ppr_mac(k, payload), &tag));
     codec_ensure(mac_ok, "invalid postponed state signature")?;
-    Self::from_bytes_with_limit(payload, max_bytes)
+    let state = Self::from(decode_postcard::<PostponedStateWire>(payload, max_bytes)?);
+    state.validate_structural_bounds()?;
+    Ok(state)
   }
   #[inline]
   pub fn slot(&self, id: u64) -> Option<&PostponedSlot> {
@@ -577,7 +604,7 @@ pub async fn prerender_with_options(mut html: Html, opts: &RenderOptions) -> Res
   check_max_bytes(prelude.len().saturating_add(tail.as_deref().map_or(0, str::len)), opts.max_output_bytes)?;
   let emitted_bytes = prelude.len();
   let state = PostponedState { prelude, tail, slots, nonce_offsets, head_keys: head_keys.to_vec(), has_island, link_headers, emitted_bytes, next_id: nid, identifier_prefix };
-  state.validate()?;
+  debug_assert!(state.validate().is_ok());
   Ok(state)
 }
 

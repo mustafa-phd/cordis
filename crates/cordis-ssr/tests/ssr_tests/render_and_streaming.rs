@@ -8218,3 +8218,188 @@ async fn wave43a_deferred_island_data_streaming_and_client_runtime() {
   let defer_rt_js = &io_html[defer_rt_start..defer_rt_end];
   run_node_vm(&vm_test, &[("CORDIS_RUNTIME_JS", runtime_js), ("CORDIS_DEFER_JS", defer_rt_js)]);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn ooo_template_unified_scan_nonce_suppression_and_nested_suspense_blocking() {
+  use cordis_ssr::{NoncePolicy, RenderOptions, StreamingMode, defer_json};
+
+  let nonce = "un1f13d_tmpl_n0nc3_99";
+  let ooo_opts = RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::OutOfOrder);
+
+  // 1. Nonce suppression inside <script>, <style>, <textarea>, <title>, <svg><script>, <svg><style>, and <noscript>
+  //    within OOO <template> chunks, plus nested suspense & deferred_data blocking inside rawtext and <noscript>.
+  let page = document(
+    "en",
+    h("head").child(title("Unified OOO Template Scan")),
+    h("body").child(suspense(h("span").text("loading"), async {
+      fragment([
+        h("script").child(h("script").text("nested_in_script")).child(suspense(h("span").text("fb_script"), async { h("span").text("RES_SCRIPT") })),
+        h("style").child(h("style").text("nested_in_style")).child(suspense(h("span").text("fb_style"), async { h("span").text("RES_STYLE") })),
+        h("textarea")
+          .child(h("script").text("nested_in_textarea"))
+          .child(suspense(h("span").text("fb_textarea"), async { h("span").text("RES_TEXTAREA") }))
+          .child(defer_json("blocked_ta", async { serde_json::json!(1) })),
+        h("title").child(h("script").text("nested_in_title")).child(suspense(h("span").text("fb_title"), async { h("span").text("RES_TITLE") })),
+        h("svg")
+          .child(h("script").child(h("script").text("nested_in_svg_script")).child(suspense(h("span").text("fb_svg_s"), async { h("span").text("RES_SVG_S") })))
+          .child(h("style").child(h("style").text("nested_in_svg_style"))),
+        // Raw unclosed <script> inside <svg> must be pruned when </svg> closes so following <script> gets a nonce.
+        h("svg").child(raw("<script>unclosed_svg_raw")),
+        h("script").text("after_svg_pruned_ok"),
+        // <noscript>: direct <style> gets a nonce, <noscript><textarea><script> suppresses nonce,
+        // nested suspense & deferred_data are blocked, and </template> is escaped.
+        h("noscript")
+          .child(h("style").text(".ns_ok{}"))
+          .child(h("textarea").child(h("script").text("ns_ta_suppressed")))
+          .child(suspense(h("span").text("fb_ns"), async { h("span").text("RES_NS") }))
+          .child(defer_json("blocked_ns", async { serde_json::json!(2) }))
+          .child(raw("</template>")),
+        // Raw <svg><script> and raw <textarea> inside OOO template must also suppress nonces and block nested slots.
+        raw("<svg><script>"),
+        h("script").text("raw_svg_script_suppressed"),
+        suspense(h("span").text("fb_raw_svg"), async { h("span").text("RES_RAW_SVG") }),
+        raw("</script></svg>"),
+        raw("<textarea>"),
+        h("script").text("raw_ta_suppressed"),
+        raw("</textarea>"),
+        h("script").text("final_top_level_ok"),
+      ])
+    })),
+  );
+
+  let html = drain_html_stream(render_stream_with_options(page, ooo_opts)).await.expect("ooo unified scan");
+
+  for suppressed in [
+    "nested_in_script", "nested_in_style", "nested_in_textarea", "nested_in_title", "nested_in_svg_script", "nested_in_svg_style", "ns_ta_suppressed", "raw_svg_script_suppressed", "raw_ta_suppressed",
+  ] {
+    assert!(!html.contains(&format!(r#"nonce="{nonce}">{suppressed}"#)), "nonce leaked into suppressed context ({suppressed}):\n{html}");
+    assert!(html.contains(suppressed), "missing suppressed payload ({suppressed}):\n{html}");
+  }
+
+  for nonced in
+    [format!(r#"<style nonce="{nonce}">.ns_ok{{}}</style>"#), format!(r#"<script nonce="{nonce}">after_svg_pruned_ok</script>"#), format!(r#"<script nonce="{nonce}">final_top_level_ok</script>"#)]
+  {
+    assert!(html.contains(&nonced), "expected nonced element ({nonced}):\n{html}");
+  }
+
+  assert!(html.contains("&lt;/template></noscript>"), "</template> inside <noscript> must stay escaped:\n{html}");
+
+  for blocked in ["RES_SCRIPT", "RES_STYLE", "RES_TEXTAREA", "RES_TITLE", "RES_SVG_S", "RES_NS", "RES_RAW_SVG", "blocked_ta", "blocked_ns"] {
+    assert!(!html.contains(blocked), "nested suspense/deferred should be blocked inside rawtext/noscript ({blocked}):\n{html}");
+  }
+
+  // 2. Nonce-free buffered and in-order renders skip scanner overhead while preserving exact output.
+  let no_nonce = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled);
+  let raw_doc = raw("<div><script>1</script><p>hello</p></div>");
+  let fast = render_to_string_with_options(raw_doc, &no_nonce).await.expect("buffered no nonce");
+  assert_eq!(fast, "<div><script>1</script><p>hello</p></div>");
+  let io_opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(StreamingMode::InOrder);
+  let io_page = document("en", h("head").child(title("IO")), h("body").child(suspense(h("span").text("fb"), async { raw("<p>streamed</p>") })));
+  let io_html = drain_html_stream(render_stream_with_options(io_page, io_opts)).await.expect("io no nonce");
+  assert!(io_html.contains("<p>streamed</p>") && !io_html.contains("nonce="), "unexpected in-order output:\n{io_html}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn ppr_signed_fast_path_roundtrip_and_structural_bounds_safety() {
+  use cordis_integrity::Blake3Hasher;
+  use cordis_ssr::{NoncePolicy, PostponedSlots, PostponedState, PprKey, PprKeyRing, RenderOptions, StreamingMode, postpone_with_fallback, prerender_with_options, resume};
+
+  let key_bytes = [0x42u8; 32];
+  let key = PprKey::from_bytes(key_bytes);
+  let ring = PprKeyRing::new(key.clone());
+  let nonce = "ppr_f4st_p4th_n0nc3_7";
+
+  // 1. Signed round-trip prerender -> sign -> verify -> resume (OOO & InOrder) with nonces and error fallback.
+  let page = document(
+    "en",
+    h("head").child(title("PPR Fast Path")).child(h("style").text(".hdr{color:red}")),
+    h("body")
+      .child(h("main").child(raw("<p>static shell</p>")).child(postpone_with_fallback("hero", h("span").text("hero_fb"), Some(h("script").text("err_fb_s")))))
+      .child(h("script").text("footer_s")),
+  );
+  let state = prerender_with_options(page, &RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled)).await.expect("prerender");
+  let signed = state.to_signed_bytes(&key).expect("sign");
+  let decoded = PostponedState::from_signed_bytes(&signed, &ring).expect("verify signed");
+  assert_eq!(decoded, state);
+
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let slots = PostponedSlots::new().insert("hero", async { h("section").text("hero_live") });
+    let opts = RenderOptions::new().with_nonce(nonce).with_streaming_mode(mode);
+    let html = drain_html_stream(resume(&decoded, slots, opts)).await.expect("resume");
+    assert!(html.contains(&format!(r#"<style nonce="{nonce}">.hdr{{color:red}}</style>"#)), "{mode:?}: missing head style nonce:\n{html}");
+    assert!(html.contains(&format!(r#"<script nonce="{nonce}">footer_s</script>"#)), "{mode:?}: missing footer script nonce:\n{html}");
+    assert!(html.contains("<section>hero_live</section>"), "{mode:?}: missing resolved slot:\n{html}");
+  }
+
+  // 2. Tampered MAC must be rejected.
+  let mut bad_mac = signed.clone();
+  bad_mac[5] ^= 0x01;
+  assert!(matches!(PostponedState::from_signed_bytes(&bad_mac, &ring), Err(SsrError::Codec(_))));
+
+  // 3. Unsigned decoders (from_bytes, from_bytes_with_limit, Deserialize) still run full HTML5 validation.
+  let forged_ctx = wire_state_for_html("<textarea><script>x</script></textarea>", vec![17]);
+  let forged_bytes = postcard::to_allocvec(&forged_ctx).expect("encode forged");
+  assert!(matches!(PostponedState::from_bytes(&forged_bytes), Err(SsrError::Codec(_))));
+  assert!(matches!(PostponedState::from_bytes_with_limit(&forged_bytes, 4096), Err(SsrError::Codec(_))));
+  assert!(postcard::from_bytes::<PostponedState>(&forged_bytes).is_err());
+
+  // 4. validate_structural_bounds must reject malformed signed payloads without panicking.
+  let sign_wire = |wire: &WireFullPostponedState| -> Vec<u8> {
+    let payload = postcard::to_allocvec(wire).expect("encode wire");
+    let mut hasher = Blake3Hasher::new_keyed(&key_bytes);
+    hasher.update(b"cordis-ssr:ppr-state:v1").update_len_prefixed(&payload);
+    let mac = *hasher.finalize().as_bytes();
+    let mut env = Vec::with_capacity(33 + payload.len());
+    env.push(1u8);
+    env.extend_from_slice(&mac);
+    env.extend_from_slice(&payload);
+    env
+  };
+
+  let mut bad_emitted = wire_state_for_html("<p>ok</p>", vec![]);
+  bad_emitted.emitted_bytes = 999;
+
+  let mut bad_next_id = wire_state_for_html("<p>ok</p>", vec![]);
+  bad_next_id.next_id = 1;
+
+  let bad_nonce_oob = wire_state_for_html("<script>1</script>", vec![999]);
+  let bad_nonce_unsorted = wire_state_for_html("<script>1</script><script>2</script>", vec![25, 7]);
+  let bad_nonce_dup = wire_state_for_html("<script>1</script>", vec![7, 7]);
+  let bad_nonce_utf8 = wire_state_for_html("<p>é</p>", vec![4]); // byte 4 is inside 2-byte 'é' (bytes 3..5)
+
+  let make_slot_wire = |span: (usize, usize), fb: Option<&str>, fb_offs: Vec<usize>| {
+    let mut w = wire_state_for_html("<p>é</p>", vec![]);
+    w.next_id = 1;
+    w.slots.push(WirePostponedSlot {
+      id: 0,
+      key: "s".into(),
+      is_head: false,
+      prelude_span: span,
+      error_fallback_html: fb.map(str::to_owned),
+      error_fallback_nonce_offsets: fb_offs,
+      error_fallback_has_island: false,
+    });
+    w
+  };
+  let bad_span_oob = make_slot_wire((0, 999), None, vec![]);
+  let bad_span_utf8 = make_slot_wire((3, 4), None, vec![]); // mid-UTF8 char boundary
+  let bad_fb_nonce = make_slot_wire((0, 3), Some("<p>é</p>"), vec![4]);
+
+  for (label, wire) in [
+    ("emitted_bytes mismatch", bad_emitted),
+    ("next_id mismatch", bad_next_id),
+    ("nonce offset oob", bad_nonce_oob),
+    ("nonce offsets unsorted", bad_nonce_unsorted),
+    ("nonce offsets duplicate", bad_nonce_dup),
+    ("nonce offset mid-utf8", bad_nonce_utf8),
+    ("prelude_span oob", bad_span_oob),
+    ("prelude_span mid-utf8", bad_span_utf8),
+    ("error fallback nonce mid-utf8", bad_fb_nonce),
+  ] {
+    let env = sign_wire(&wire);
+    let res = PostponedState::from_signed_bytes(&env, &ring);
+    assert!(matches!(res, Err(SsrError::Codec(_))), "{label}: expected Codec error, got {res:?}");
+  }
+}
