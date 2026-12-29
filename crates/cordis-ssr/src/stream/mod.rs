@@ -31,7 +31,6 @@ pub(super) const ISLAND_RUNTIME_BODY: &str = include_str!("../island_runtime.js"
 pub(super) const DEFER_RUNTIME_BODY: &str = include_str!("../defer_runtime.js");
 pub(super) const REC_WALK_DEPTH: usize = 64;
 pub(super) const MAX_BLOCKING_DEPTH: usize = 128;
-pub(super) const IN_FLIGHT_SMALL_CAP: usize = 64;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) type Deadline = Option<tokio::time::Instant>;

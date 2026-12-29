@@ -304,12 +304,18 @@ pub(super) trait WalkMode {
   fn id_prefix(&self) -> &str {
     ""
   }
-  fn on_head(&mut self, v: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> Option<Vec<Html>>;
-  fn on_root_attrs(&mut self, is_body: bool, attrs: Attrs, out: &mut String, budget: &mut WalkBudget);
-  fn on_head_tag(&mut self, tag: &'static str, ch: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool;
+  fn on_head(&mut self, v: Vec<Html>, _out: &mut String, _budget: &mut WalkBudget) -> Option<Vec<Html>> {
+    hoist_or_flatten_head(None, v)
+  }
+  fn on_root_attrs(&mut self, _is_body: bool, _attrs: Attrs, _out: &mut String, _budget: &mut WalkBudget) {}
+  fn on_head_tag(&mut self, _tag: &'static str, _ch: Vec<Html>, _out: &mut String, _budget: &mut WalkBudget) -> bool {
+    false
+  }
   fn on_async<T: TmplSink>(
-    &mut self, fb_node: Option<Html>, err_fb: Option<Box<Html>>, content: SuspFut, out: &mut String, tmpl: &mut T, budget: &mut WalkBudget,
-  ) -> Option<(Option<Html>, Option<u64>)>;
+    &mut self, fb_node: Option<Html>, _err_fb: Option<Box<Html>>, _content: SuspFut, _out: &mut String, _tmpl: &mut T, _budget: &mut WalkBudget,
+  ) -> Option<(Option<Html>, Option<u64>)> {
+    Some((fb_node, None))
+  }
   fn on_postponed<T: TmplSink>(
     &mut self, _key: Cow<'static, str>, fb: Html, _err_fb: Option<Box<Html>>, _out: &mut String, _tmpl: &mut T, _budget: &mut WalkBudget,
   ) -> Option<(Option<Html>, Option<u64>)> {

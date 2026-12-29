@@ -7,7 +7,7 @@ use crate::{
   },
   compiler::TemplateCompiler,
   error::TemplateError,
-  eval::{EvalCtx, check_not_cancelled, eval_to_string},
+  eval::{EvalCtx, check_not_cancelled, eval_to_string, validated_nonce},
   ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_MAX_SOURCE_BYTES, HostEntry, HostRegistry, VmLimits},
   render::{RenderContext, SERVICE_TEMPLATE_SLOT_RESOLVER, TemplateSlotResolverService, TemplateStream, render_raw_via_ssr_sync, render_stream},
 };
@@ -339,18 +339,14 @@ impl TemplateService {
   pub fn has_host_fn(&self, name: &str) -> bool {
     self.hosts.load().contains_key(name)
   }
+  fn postcard_host_entry<F: Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static>(max_payload_bytes: usize, f: F) -> HostEntry {
+    HostEntry::Postcard { func: Arc::new(f), max_payload_bytes: max_payload_bytes.clamp(1, cordis_integrity::codec::DEFAULT_MAX_POSTCARD_BYTES) }
+  }
   pub fn try_register_postcard_host_fn<F: Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static>(&self, name: impl Into<String>, max_payload_bytes: usize, f: F) -> Result<(), String> {
-    let (name, entry) = (name.into(), HostEntry::Postcard { func: Arc::new(f), max_payload_bytes: max_payload_bytes.clamp(1, cordis_integrity::codec::DEFAULT_MAX_POSTCARD_BYTES) });
-    if Self::rcu_update(&self.hosts, |next| {
-      !next.contains_key(&name) && {
-        next.insert(name.clone(), entry.clone());
-        true
-      }
-    }) {
-      Ok(())
-    } else {
-      Err(format!("template helper `{name}` is already registered"))
-    }
+    let (name, entry) = (name.into(), Self::postcard_host_entry(max_payload_bytes, f));
+    Self::rcu_update(&self.hosts, |next| !next.contains_key(&name) && (next.insert(name.clone(), entry.clone()), true).1)
+      .then_some(())
+      .ok_or_else(|| format!("template helper `{name}` is already registered"))
   }
   pub fn unregister_host_fn(&self, name: &str) -> bool {
     Self::rcu_update(&self.hosts, |next| next.remove(name).is_some())
@@ -366,8 +362,8 @@ impl TemplateService {
     &self, namespace: &str, name: impl Into<String>, max_payload_bytes: usize, f: F,
   ) -> Result<(), String> {
     let ns = normalize_namespace_str(namespace).ok_or_else(|| format!("invalid template namespace `{namespace}`"))?;
-    let (name, entry) = (name.into(), HostEntry::Postcard { func: Arc::new(f), max_payload_bytes: max_payload_bytes.clamp(1, cordis_integrity::codec::DEFAULT_MAX_POSTCARD_BYTES) });
-    if Self::rcu_update(&self.scoped_hosts, |next| {
+    let (name, entry) = (name.into(), Self::postcard_host_entry(max_payload_bytes, f));
+    Self::rcu_update(&self.scoped_hosts, |next| {
       if next.get(&ns).is_some_and(|reg| reg.contains_key(&name)) {
         return false;
       }
@@ -375,11 +371,9 @@ impl TemplateService {
       reg.insert(name.clone(), entry.clone());
       next.insert(ns.clone(), Arc::new(reg));
       true
-    }) {
-      Ok(())
-    } else {
-      Err(format!("template helper `{name}` is already registered in namespace `{ns}`"))
-    }
+    })
+    .then_some(())
+    .ok_or_else(|| format!("template helper `{name}` is already registered in namespace `{ns}`"))
   }
   pub fn unregister_scoped_host_fn(&self, namespace: &str, name: &str) -> bool {
     let Some(ns) = normalize_namespace_str(namespace) else { return false };
@@ -416,12 +410,12 @@ impl TemplateService {
   }
   #[inline]
   fn eval_entry_with_limits(
-    &self, entry: &ResolvedEntry, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>, limits: VmLimits, cancel: Option<&Arc<AtomicBool>>,
+    &self, entry: &ResolvedEntry, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>, limits: VmLimits, cancel: Option<&Arc<AtomicBool>>, opts: &RenderOptions,
   ) -> Result<String, TemplateError> {
     let hosts_guard = entry.has_host_call.then(|| self.hosts.load());
     let scoped_hosts_arc = entry.has_host_call.then(|| self.load_scoped_hosts(namespace)).flatten();
     let (components, hosts, scoped_hosts, max_component_depth, max_output_bytes) =
-      (&*entry.graph.components, hosts_guard.as_deref().map_or(&*EMPTY_HOSTS, |g| g), scoped_hosts_arc.as_deref(), DEFAULT_MAX_COMPONENT_DEPTH, self.cfg.render_options.max_output_bytes);
+      (&*entry.graph.components, hosts_guard.as_deref().map_or(&*EMPTY_HOSTS, |g| g), scoped_hosts_arc.as_deref(), DEFAULT_MAX_COMPONENT_DEPTH, opts.max_output_bytes);
     let (async_slots, slot_resolver, scoped_components, resolved_plan, components_overridden) = (None, None, Some(&*entry.graph.scoped), entry.plan_arc().map(Arc::as_ref), false);
     let ctx = EvalCtx {
       components,
@@ -437,8 +431,9 @@ impl TemplateService {
       components_overridden,
       cancel,
       abort: None,
+      nonce: validated_nonce(opts),
     };
-    eval_to_string(&entry.tpl, props, &ctx, &self.cfg.render_options)
+    eval_to_string(&entry.tpl, props, &ctx, opts)
   }
   #[inline]
   fn render_buffered(
@@ -447,24 +442,25 @@ impl TemplateService {
     check_not_cancelled(cancel)?;
     let _permit = acquire_permit.then(|| self.render_permits.try_acquire()).transpose()?;
     TemplateCache::with_resolved_entry(&self.cache, &self.resolved, path, namespace, |entry| {
-      let mut html = self.eval_entry_with_limits(entry, namespace, props, self.cfg.limits, cancel)?;
-      let (nonce, link_headers) = if self.cfg.render_options.has_bootstrap() {
+      if self.cfg.render_options.has_bootstrap() {
         let opts = self.request_opts()?;
-        html = render_raw_via_ssr_sync(html, &opts)?;
-        (opts.nonce, opts.response.header_values("link"))
+        let html = self.eval_entry_with_limits(entry, namespace, props, self.cfg.limits, cancel, &opts)?;
+        let html = render_raw_via_ssr_sync(html, &opts)?;
+        Ok(TemplateResponse { digest: entry.tpl.hash, html, nonce: opts.nonce, link_headers: opts.response.header_values("link") })
       } else {
-        (None, Vec::new())
-      };
-      Ok(TemplateResponse { digest: entry.tpl.hash, html, nonce, link_headers })
+        let html = self.eval_entry_with_limits(entry, namespace, props, self.cfg.limits, cancel, &self.cfg.render_options)?;
+        let nonce = validated_nonce(&self.cfg.render_options).map(str::to_owned);
+        Ok(TemplateResponse { digest: entry.tpl.hash, html, nonce, link_headers: Vec::new() })
+      }
     })
   }
   pub fn render_context(&self) -> Result<RenderContext, TemplateError> {
-    self.finish_render_context(&TemplateCache::resolve_all_components_cached(&self.cache, &self.resolved), self.hosts.load_full(), None, None)
+    Ok(self.build_render_context(&TemplateCache::resolve_all_components_cached(&self.cache, &self.resolved), self.hosts.load_full(), None, None, self.request_opts()?))
   }
   pub fn render_context_for(&self, path: impl AsRef<Path>) -> Result<RenderContext, TemplateError> {
     let norm = normalize_path_cow(path.as_ref());
     if let Ok(entry) = TemplateCache::resolve_for_render_cached(&self.cache, &self.resolved, &norm, None) {
-      return self.finish_render_context(&entry.graph, self.hosts.load_full(), None, entry.plan_arc().cloned());
+      return Ok(self.build_render_context(&entry.graph, self.hosts.load_full(), None, entry.plan_arc().cloned(), self.request_opts()?));
     }
     Ok(RenderContext::from_resolved(
       Arc::new(ComponentLibrary::new()),
@@ -569,7 +565,7 @@ impl TemplateService {
     #[cfg(not(target_arch = "wasm32"))]
     let permit = self.try_acquire_render_permit()?;
     let entry = TemplateCache::resolve_for_render_cached(&self.cache, &self.resolved, path.as_ref(), None)?;
-    let stream = render_stream(&entry.tpl, props, &self.entry_render_context(&entry)?)?;
+    let stream = render_stream(&entry.tpl, props, &self.entry_render_context(&entry, None, self.request_opts()?))?;
     #[cfg(not(target_arch = "wasm32"))]
     let stream = stream.with_permit(permit);
     Ok(stream)
@@ -578,8 +574,9 @@ impl TemplateService {
   pub(crate) fn try_render_inline(&self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>) -> Result<Option<(String, RenderOptions)>, TemplateError> {
     let Some(entry) = (!self.cfg.render_options.has_bootstrap()).then(|| self.resolved.get(&normalize_path_cow(path), namespace).filter(|e| e.is_inline_safe())).flatten() else { return Ok(None) };
     let inline_limits = VmLimits { max_fuel: self.cfg.limits.max_fuel.min(1024), max_allocations: self.cfg.limits.max_allocations.min(32 * 1024), ..self.cfg.limits };
-    match self.eval_entry_with_limits(&entry, namespace, props, inline_limits, None) {
-      Ok(html) => Ok(Some((html, self.request_opts()?))),
+    let opts = self.request_opts()?;
+    match self.eval_entry_with_limits(&entry, namespace, props, inline_limits, None, &opts) {
+      Ok(html) => Ok(Some((html, opts))),
       Err(TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit }, .. }) if limit < self.cfg.limits.max_fuel => Ok(None),
       Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit }, .. }) if limit < self.cfg.limits.max_allocations => Ok(None),
       Err(e) => Err(e),
@@ -588,22 +585,14 @@ impl TemplateService {
   #[cfg(not(target_arch = "wasm32"))]
   fn resolve_with_context(&self, path: &Path, namespace: Option<&Path>, opts: RenderOptions) -> Result<(Arc<CompiledTemplate>, RenderContext), TemplateError> {
     let entry = TemplateCache::resolve_for_render_cached(&self.cache, &self.resolved, path, namespace)?;
-    Ok((Arc::clone(&entry.tpl), self.entry_render_context_with_opts(&entry, namespace, opts)))
+    Ok((Arc::clone(&entry.tpl), self.entry_render_context(&entry, namespace, opts)))
   }
-  fn entry_render_context(&self, entry: &ResolvedEntry) -> Result<RenderContext, TemplateError> {
-    Ok(self.entry_render_context_with_opts(entry, None, self.request_opts()?))
-  }
-  fn entry_render_context_with_opts(&self, entry: &ResolvedEntry, namespace: Option<&Path>, opts: RenderOptions) -> RenderContext {
+  fn entry_render_context(&self, entry: &ResolvedEntry, namespace: Option<&Path>, opts: RenderOptions) -> RenderContext {
     let hosts = if entry.has_host_call { self.hosts.load_full() } else { Arc::clone(&EMPTY_HOSTS) };
     let scoped_hosts = if entry.has_host_call { self.load_scoped_hosts(namespace) } else { None };
-    self.finish_render_context_with_opts(&entry.graph, hosts, scoped_hosts, entry.plan_arc().cloned(), opts)
+    self.build_render_context(&entry.graph, hosts, scoped_hosts, entry.plan_arc().cloned(), opts)
   }
-  fn finish_render_context(
-    &self, graph: &ResolvedGraph, hosts: Arc<HostRegistry>, scoped_hosts: Option<Arc<HostRegistry>>, plan: Option<Arc<crate::cache::ResolvedPlan>>,
-  ) -> Result<RenderContext, TemplateError> {
-    Ok(self.finish_render_context_with_opts(graph, hosts, scoped_hosts, plan, self.request_opts()?))
-  }
-  fn finish_render_context_with_opts(
+  fn build_render_context(
     &self, graph: &ResolvedGraph, hosts: Arc<HostRegistry>, scoped_hosts: Option<Arc<HostRegistry>>, plan: Option<Arc<crate::cache::ResolvedPlan>>, opts: RenderOptions,
   ) -> RenderContext {
     let mut rc = RenderContext::from_resolved(graph.components_for_context(), hosts, scoped_hosts, self.cfg.limits, opts, Some(Arc::clone(&graph.scoped)), plan);

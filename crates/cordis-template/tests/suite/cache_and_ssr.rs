@@ -3923,3 +3923,155 @@ async fn wave43a_vm_budget_enforced_on_postcard_host_and_slot_props() {
   let helper_err = svc.render("tight_helper.cordis", &HashMap::new()).unwrap_err();
   assert!(matches!(helper_err, TemplateError::Vm { kind: VmErrorKind::HostCallFailed(_), .. }), "got {helper_err:?}");
 }
+
+#[test]
+fn wave43b_csp_nonce_compile_ops_dollar_nonce_and_service_render() {
+  use cordis_ssr::{NoncePolicy, RenderOptions};
+  use cordis_template::{CompiledTemplate, TemplateCompiler, render_to_string};
+
+  let src = concat!(
+    "---\nconst fm_n = $nonce\n---\n", "<style>.a{color:red}</style>", "<script>boot()</script>", "<script type=\"module\">mod()</script>", "<script nonce=\"custom\">keep()</script>",
+    "<script NONCE=\"UPPER\">upper()</script>", "<style nonce=\"s1\">.b{}</style>", "<script nonce={$nonce}>expr()</script>",
+    "<meta data-n={$nonce} data-fm={fm_n} data-has={$nonce ? \"yes\" : \"no\"}>", "{@html raw_html}"
+  );
+  let compiled = compile(src);
+  // Postcard round-trip preserves CspNonceAttr and LoadCspNonce.
+  let rt = CompiledTemplate::from_postcard(&compiled.to_postcard().unwrap()).unwrap();
+  let p = props([("raw_html", TemplateValue::String("<script>untrusted()</script><style>.x{}</style>".into()))]);
+
+  // 1. Valid nonce injects into script/style without explicit nonce, evaluates $nonce, never touches @html or explicit nonce.
+  let ctx_nonce = RenderContext::new().with_options(RenderOptions::default().with_nonce("abc123XYZ_-"));
+  let out = render_to_string(&rt, &p, &ctx_nonce).unwrap();
+  assert!(out.contains(r#"<style nonce="abc123XYZ_-">.a{color:red}</style>"#), "missing style nonce: {out}");
+  assert!(out.contains(r#"<script nonce="abc123XYZ_-">boot()</script>"#), "missing script nonce: {out}");
+  assert!(out.contains(r#"<script type="module" nonce="abc123XYZ_-">mod()</script>"#), "missing module script nonce: {out}");
+  assert!(out.contains(r#"<script nonce="custom">keep()</script>"#), "explicit nonce altered or duplicated: {out}");
+  assert!(out.contains(r#"<script NONCE="UPPER">upper()</script>"#), "uppercase explicit nonce altered or duplicated: {out}");
+  assert!(out.contains(r#"<style nonce="s1">.b{}</style>"#), "explicit style nonce altered or duplicated: {out}");
+  assert!(out.contains(r#"<script nonce="abc123XYZ_-">expr()</script>"#), "dynamic explicit nonce duplicated: {out}");
+  assert!(out.contains(r#"<meta data-n="abc123XYZ_-" data-fm="abc123XYZ_-" data-has="yes">"#), "$nonce binding failed: {out}");
+  assert!(out.contains("<script>untrusted()</script><style>.x{}</style>"), "@html must never receive auto-nonce: {out}");
+
+  // 2. Absent or invalid nonce emits no nonce attrs and evaluates $nonce to null.
+  for bad_opts in [RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled), RenderOptions::default().with_nonce("\" onclick=\"alert(1)"), RenderOptions::default().with_nonce("")] {
+    let out_none = render_to_string(&rt, &p, &RenderContext::new().with_options(bad_opts)).unwrap();
+    assert!(out_none.contains("<style>.a{color:red}</style><script>boot()</script>"), "unexpected nonce emitted: {out_none}");
+    assert!(out_none.contains(r#"<meta data-n="" data-fm="" data-has="no">"#), "$nonce should be null: {out_none}");
+  }
+
+  // 3. $nonce is read-only and cannot be bound in frontmatter or #each.
+  assert!(TemplateCompiler::new().compile("---\nconst $nonce = \"x\"\n---\n<p>{$nonce}</p>").is_err());
+  assert!(TemplateCompiler::new().compile("{#each items as $nonce}<p>{$nonce}</p>{/each}").is_err());
+
+  // 4. Plain TemplateService::render() without bootstrap emits no nonce and returns nonce: None.
+  let plain = TemplateService::new();
+  plain.register_template("p.cordis", "<script>x()</script><p>{$nonce ? \"yes\" : \"no\"}</p>").unwrap();
+  let r_plain = plain.render("p.cordis", &HashMap::new()).unwrap();
+  assert_eq!(r_plain.nonce, None);
+  assert_eq!(r_plain.html, "<script>x()</script><p>no</p>");
+
+  // 5. TemplateService::render() with bootstrap propagates one nonce to template scripts, $nonce, and bootstrap.
+  let boot = TemplateService::with_config(TemplateConfig { render_options: RenderOptions::default().with_bootstrap_scripts(["/app.js"]), ..Default::default() });
+  boot.register_template("b.cordis", "<html><body><script>inline()</script><span data-n={$nonce}></span></body></html>").unwrap();
+  let r_boot = boot.render("b.cordis", &HashMap::new()).unwrap();
+  let bnonce = r_boot.nonce.as_deref().expect("bootstrap render must return nonce");
+  assert!(r_boot.html.contains(&format!(r#"<script nonce="{bnonce}">inline()</script>"#)), "template script missing nonce: {}", r_boot.html);
+  assert!(r_boot.html.contains(&format!(r#"<span data-n="{bnonce}"></span>"#)), "$nonce mismatch: {}", r_boot.html);
+  assert!(r_boot.html.contains(&format!(r#"<script nonce="{bnonce}" src="/app.js" async></script>"#)), "bootstrap script missing nonce: {}", r_boot.html);
+}
+
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn wave43b_csp_nonce_http_buffered_inline_and_streaming_routes() {
+  use crate::{extract_csp_nonce, inject_bytes, inject_stream, start_server_with_templates};
+  use cordis_ssr::{NoncePolicy, RenderHead, RenderOptions, h};
+  use cordis_template::{mount_template_route, mount_template_stream_route};
+
+  let (ctx, server, svc) = start_server_with_templates(None).await;
+  svc
+    .register_template(
+      "inline.cordis",
+      concat!(
+        "<style>.i{color:blue}</style>", "<script>inlineRun()</script>", "<script nonce=\"fixed\">keep()</script>", "<script nonce={$nonce}>dyn()</script>", "<div data-n={$nonce}></div>",
+        "{@html raw_html}"
+      ),
+    )
+    .unwrap();
+  svc.register_template("Card.cordis", "<section><style>.c{}</style><script>card()</script><span data-cn={$nonce}></span><slot /><slot name=\"foot\" /></section>").unwrap();
+  svc
+    .register_template(
+      "page.cordis",
+      concat!(
+        "---\nimport Card from \"./Card.cordis\"\n---\n", "<!doctype html><html><head><style>.p{}</style><script>root()</script></head>", "<body><Card>", "<script>defSlot()</script>",
+        "<div slot=\"foot\"><style>.f{}</style><script>namedSlot()</script></div>", "</Card>", "<script nonce=\"keep\">explicit()</script>", "<p data-n={$nonce}></p>{@html raw_html}</body></html>"
+      ),
+    )
+    .unwrap();
+
+  // Warm cache so inline.cordis takes the try_render_inline fast path.
+  let raw_props = || props([("raw_html", TemplateValue::String("<script>xss()</script>".into()))]);
+  let _ = svc.render("inline.cordis", &raw_props()).unwrap();
+  assert_eq!(svc.is_cached_inline_safe("inline.cordis"), Some(true), "inline.cordis must remain inline-safe");
+
+  mount_template_route(&ctx, "/inline", "inline.cordis", move |_| raw_props()).unwrap();
+  mount_template_route(&ctx, "/page-buf", "page.cordis", move |_| raw_props()).unwrap();
+  mount_template_stream_route(&ctx, "/page-stream", "page.cordis", move |_| raw_props()).unwrap();
+
+  // 1. Inline fast path: two requests get distinct nonces matching their CSP headers while sharing compiled IR.
+  let tpl_before = svc.get_by_path("inline.cordis").unwrap();
+  let (st1, h1, b1) = inject_bytes(&server, "/inline").await;
+  let (st2, h2, b2) = inject_bytes(&server, "/inline").await;
+  assert_eq!((st1, st2), (200, 200));
+  let n1 = extract_csp_nonce(h1.get("content-security-policy").unwrap());
+  let n2 = extract_csp_nonce(h2.get("content-security-policy").unwrap());
+  assert_ne!(n1, n2, "per-request nonces must be unique");
+  assert!(Arc::ptr_eq(&tpl_before, &svc.get_by_path("inline.cordis").unwrap()), "compiled template must stay cached");
+  for (n, body) in [(&n1, &b1), (&n2, &b2)] {
+    assert!(body.contains(&format!(r#"<style nonce="{n}">.i{{color:blue}}</style>"#)), "inline style nonce missing: {body}");
+    assert!(body.contains(&format!(r#"<script nonce="{n}">inlineRun()</script>"#)), "inline script nonce missing: {body}");
+    assert!(body.contains(r#"<script nonce="fixed">keep()</script>"#), "explicit nonce broken: {body}");
+    assert!(body.contains(&format!(r#"<script nonce="{n}">dyn()</script>"#)), "explicit $nonce duplicated: {body}");
+    assert!(body.contains(&format!(r#"<div data-n="{n}"></div>"#)), "$nonce binding missing: {body}");
+    assert!(body.contains("<script>xss()</script>"), "@html script must not be nonced: {body}");
+  }
+
+  // 2. Buffered + streaming routes with child components, default/named slots, and RenderHead hooks.
+  let mut head = RenderHead::new();
+  head.register_fn(|_| vec![h("script").text("headHook()")]);
+  let _hp = ctx.provide_named("std:ssr", Arc::new(head)).unwrap();
+  for (path, is_stream) in [("/page-buf", false), ("/page-stream", true)] {
+    let (st, hdrs, body) = if is_stream { inject_stream(&server, path).await } else { inject_bytes(&server, path).await };
+    assert_eq!(st, 200, "route {path}");
+    let n = extract_csp_nonce(hdrs.get("content-security-policy").unwrap());
+    for expected in [
+      format!(r#"<style nonce="{n}">.p{{}}</style>"#),
+      format!(r#"<script nonce="{n}">root()</script>"#),
+      format!(r#"<script nonce="{n}">headHook()</script>"#),
+      format!(r#"<style nonce="{n}">.c{{}}</style>"#),
+      format!(r#"<script nonce="{n}">card()</script>"#),
+      format!(r#"<span data-cn="{n}"></span>"#),
+      format!(r#"<script nonce="{n}">defSlot()</script>"#),
+      format!(r#"<style nonce="{n}">.f{{}}</style>"#),
+      format!(r#"<script nonce="{n}">namedSlot()</script>"#),
+      r#"<script nonce="keep">explicit()</script>"#.to_owned(),
+      format!(r#"<p data-n="{n}"></p>"#),
+      "<script>xss()</script>".to_owned(),
+    ] {
+      assert!(body.contains(&expected), "route {path} missing `{expected}` in {body}");
+    }
+  }
+  ctx.fiber().dispose().await.unwrap();
+
+  // 3. NoncePolicy::Disabled route emits no nonce attributes and $nonce evaluates to null.
+  let disabled_cfg = TemplateConfig { render_options: RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled), ..Default::default() };
+  let (dctx, dserver, dsvc) = start_server_with_templates(Some(disabled_cfg)).await;
+  dsvc.register_template("d.cordis", "<script>ok()</script><p>{$nonce ? \"yes\" : \"no\"}</p>").unwrap();
+  mount_template_route(&dctx, "/disabled-buf", "d.cordis", |_| HashMap::new()).unwrap();
+  mount_template_stream_route(&dctx, "/disabled-stream", "d.cordis", |_| HashMap::new()).unwrap();
+  for (path, is_stream) in [("/disabled-buf", false), ("/disabled-stream", true)] {
+    let (st, _, body) = if is_stream { inject_stream(&dserver, path).await } else { inject_bytes(&dserver, path).await };
+    assert_eq!(st, 200);
+    assert_eq!(body, "<script>ok()</script><p>no</p>", "route {path}");
+  }
+  dctx.fiber().dispose().await.unwrap();
+}

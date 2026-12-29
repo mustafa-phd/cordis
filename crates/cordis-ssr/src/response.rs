@@ -419,7 +419,7 @@ fn is_safe_redirect_location(loc: &str) -> bool {
   }
   true
 }
-fn is_valid_csp_nonce(nonce: &str) -> bool {
+pub fn is_valid_csp_nonce(nonce: &str) -> bool {
   let b = nonce.as_bytes();
   let pad = b.iter().rev().take_while(|&&c| c == b'=').count();
   pad <= 2 && pad < b.len() && b[..b.len() - pad].iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'-' | b'_'))

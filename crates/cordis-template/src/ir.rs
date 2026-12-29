@@ -108,6 +108,7 @@ pub enum ExprNode {
   Ternary { cond: ExprId, then_expr: ExprId, else_expr: ExprId },
   Call { name: String, args: Vec<ExprId> },
   List(Vec<ExprId>),
+  CspNonce,
 }
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Frontmatter {
@@ -177,6 +178,7 @@ pub enum IrOp {
   Loop { iterable: ExprId, item_slot: u32, index_slot: Option<u32>, span: SourceSpan, body: Vec<IrOp>, else_ops: Vec<IrOp> },
   SlotOutlet { name: Option<String>, fallback: Vec<IrOp> },
   ComponentCall { name: String, props: Vec<(String, PropArg)>, slots: BTreeMap<String, Vec<IrOp>> },
+  CspNonceAttr,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(crate) enum ExprInstr {
@@ -206,6 +208,7 @@ pub(crate) enum ExprInstr {
   BranchGuard(u32, u16),
   OobErr(u32),
   StackOverflowErr,
+  LoadCspNonce,
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BlockBatch {
@@ -245,6 +248,7 @@ pub(crate) enum ExecOp {
   GuardedAttr(u32),
   SlotOutlet(u32),
   ComponentCall(u32),
+  CspNonceAttr,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum GuardedTarget {
@@ -485,6 +489,7 @@ impl ExecProgram {
             self.leaf(ExprInstr::LoadPropField(pid, matches!(node, ExprNode::PropField(_))), d)
           }
           ExprNode::PropsMap => self.leaf(ExprInstr::LoadPropsMap, d),
+          ExprNode::CspNonce => self.leaf(ExprInstr::LoadCspNonce, d),
           ExprNode::PropIndex(a) | ExprNode::Not(a) | ExprNode::Neg(a) => {
             let (f, md) = self.emit(*a, d)?;
             self.instrs.push(match node {
@@ -596,6 +601,7 @@ impl ExecProgram {
   fn straight_line_op_cost(&self, op: &ExecOp) -> Option<(u32, u32, u16)> {
     match *op {
       ExecOp::StaticHtml(span) => Some((1, span.1, 0)),
+      ExecOp::CspNonceAttr => Some((1, 0, 0)),
       ExecOp::WriteLocalField { .. } => Some((3, 0, 2)),
       ExecOp::WriteRef { target, .. } => Some((target.fuel_and_depth().0, 0, target.fuel_and_depth().1)),
       ExecOp::WriteLocalAddInt { .. } => Some((4, 0, 2)),
@@ -633,6 +639,7 @@ impl ExecProgram {
           let span = self.push_pool(h)?;
           (est_bytes = est_bytes.saturating_add(span.1), batch.add(1, span.1, 0), ExecOp::StaticHtml(span)).2
         }
+        IrOp::CspNonceAttr => (est_bytes = est_bytes.saturating_add(40), batch.add(1, 0, 0), ExecOp::CspNonceAttr).2,
         IrOp::TextExpr { expr, span, .. } | IrOp::RawExpr { expr, span } => {
           let (ctx, sp) = (if let IrOp::TextExpr { context, .. } = op { Some(*context) } else { None }, self.push_span(*span)?);
           let e = self.lower_write(exprs, *expr, ctx, sp, prop_idx)?;
@@ -780,6 +787,7 @@ impl ExecProgram {
       }
       match op {
         ExecOp::StaticHtml(sp) => est = est.saturating_add(sp.1 as usize),
+        ExecOp::CspNonceAttr => est = est.saturating_add(40),
         ExecOp::WriteLocalField { .. } | ExecOp::WriteRef { .. } | ExecOp::WriteLocalAddInt { .. } | ExecOp::WriteLocalFieldTernary(_) | ExecOp::WriteExpr { .. } | ExecOp::SanitizedAttr(_) => {
           est = est.saturating_add(32);
         }
@@ -920,6 +928,7 @@ impl ExecProgram {
               self.prog.check_str_span(sp)?;
               self.est = self.est.saturating_add(sp.1 as usize);
             }
+            ExecOp::CspNonceAttr => self.est = self.est.saturating_add(40),
             ExecOp::WriteLocalField { slot, field, span, .. } => {
               check_max(slot < self.prog.max_slots, || format!("local slot {slot} out of bounds ({})", self.prog.max_slots))?;
               self.prog.check_str_span(field)?;

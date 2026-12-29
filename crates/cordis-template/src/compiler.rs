@@ -57,17 +57,12 @@ impl TemplateCompiler {
   }
   pub(crate) fn compile_with_props_and_hash(&self, source: &str, prop_schema: PropSchema, hash: Blake3Hash) -> Result<CompiledTemplate, TemplateError> {
     let (fm_src, _, body_offset) = split_frontmatter_with_offset(source)?;
-    let (mut ls_stack, mut ls_heap, bytes, mut ls_len, mut pos) = ([0usize; 64], Vec::new(), source.as_bytes(), 1usize, 0usize);
+    let (mut line_starts, bytes, mut pos) = (vec![0usize], source.as_bytes(), 0usize);
     while let Some(rel) = find_byte(b'\n', &bytes[pos..]) {
       pos += rel + 1;
-      if ls_heap.is_empty() && ls_len < ls_stack.len() {
-        (ls_stack[ls_len], ls_len) = (pos, ls_len + 1)
-      } else {
-        ls_heap.is_empty().then(|| ls_heap.extend_from_slice(&ls_stack));
-        ls_heap.push(pos);
-      }
+      line_starts.push(pos);
     }
-    let line_starts: &[usize] = if ls_heap.is_empty() { &ls_stack[..ls_len] } else { &ls_heap };
+    let line_starts: &[usize] = &line_starts;
     let mut lower = LowerState { exprs: Vec::with_capacity((source.len() / 32).clamp(8, 128)), scopes: ScopeTable::new(), next_slot: 0 };
     let frontmatter = fm_src
       .filter(|(fm, _)| !fm.trim().is_empty())
@@ -368,6 +363,8 @@ impl<'a> Scanner<'a, '_> {
     &mut self, ops: &mut Vec<IrOp>, lit: &mut String, mut slot_out: Option<&mut Option<String>>, stop_kws: &[&str], mut stripped: bool, open_tag: Option<(usize, &str)>,
   ) -> Result<bool, TemplateError> {
     let bytes = self.src.as_bytes();
+    let needs_csp_nonce = open_tag.is_some_and(|(_, tag)| tag.eq_ignore_ascii_case("script") || tag.eq_ignore_ascii_case("style"));
+    let mut has_nonce_attr = false;
     while self.i < self.end {
       let ws_start = self.i;
       while self.i < self.end && bytes[self.i].is_ascii_whitespace() {
@@ -381,6 +378,10 @@ impl<'a> Scanner<'a, '_> {
       if is_tag_end(bytes, self.i, self.end) {
         let sc = b == b'/';
         stop_kws.is_empty().then_some(()).ok_or_else(|| TemplateError::parse(if sc { "unexpected `/>` inside start-tag block" } else { "unexpected `>` inside start-tag block" }, self.sp(self.i)))?;
+        if needs_csp_nonce && !has_nonce_attr {
+          Self::flush_lit(ops, lit);
+          ops.push(IrOp::CspNonceAttr);
+        }
         return Ok(((self.i += 1 + usize::from(sc), lit.push_str(&self.src[ws_start..self.i])), sc).1);
       }
       let need_space = stripped && ws_start == self.i && !lit.ends_with(|c: char| c.is_ascii_whitespace());
@@ -418,6 +419,9 @@ impl<'a> Scanner<'a, '_> {
         .then_some(())
         .ok_or_else(|| TemplateError::parse("dynamic interpolation is not allowed inside HTML attribute names", self.sp(attr.after_name)))?;
       self.i = attr.next;
+      if needs_csp_nonce && attr.name.eq_ignore_ascii_case("nonce") {
+        has_nonce_attr = true;
+      }
       if let Some(slot_target) = slot_out.as_deref_mut()
         && attr.name.eq_ignore_ascii_case("slot")
         && let Some((_, _, rs, re)) = attr.val

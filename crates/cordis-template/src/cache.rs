@@ -273,19 +273,28 @@ impl<K1: Eq + std::hash::Hash + Clone, K2: Eq + std::hash::Hash + Clone, V> Fifo
     ((self.len == 0).then(|| self.order.clear()), Some(removed)).1
   }
 }
-#[cfg(not(target_arch = "wasm32"))]
 struct DirIndex<V> {
+  #[cfg(not(target_arch = "wasm32"))]
   by_dir: HashMap<Arc<Path>, HashSet<V>>,
+  #[cfg(not(target_arch = "wasm32"))]
   relative: HashSet<V>,
+  #[cfg(target_arch = "wasm32")]
+  _marker: std::marker::PhantomData<V>,
 }
-#[cfg(not(target_arch = "wasm32"))]
 impl<V> Default for DirIndex<V> {
   fn default() -> Self {
-    Self { by_dir: HashMap::new(), relative: HashSet::new() }
+    Self {
+      #[cfg(not(target_arch = "wasm32"))]
+      by_dir: HashMap::new(),
+      #[cfg(not(target_arch = "wasm32"))]
+      relative: HashSet::new(),
+      #[cfg(target_arch = "wasm32")]
+      _marker: std::marker::PhantomData,
+    }
   }
 }
-#[cfg(not(target_arch = "wasm32"))]
 impl<V: Eq + std::hash::Hash + Clone> DirIndex<V> {
+  #[cfg(not(target_arch = "wasm32"))]
   fn insert(&mut self, path: &Path, val: &V) {
     if path.is_relative() {
       self.relative.insert(val.clone());
@@ -294,12 +303,13 @@ impl<V: Eq + std::hash::Hash + Clone> DirIndex<V> {
       if let Some(set) = self.by_dir.get_mut(anc) {
         set.insert(val.clone());
       } else {
-        let mut set = HashSet::new();
-        set.insert(val.clone());
-        self.by_dir.insert(Arc::from(anc), set);
+        self.by_dir.insert(Arc::from(anc), HashSet::from([val.clone()]));
       }
     }
   }
+  #[cfg(target_arch = "wasm32")]
+  fn insert(&mut self, _: &Path, _: &V) {}
+  #[cfg(not(target_arch = "wasm32"))]
   fn remove(&mut self, path: &Path, val: &V) {
     if path.is_relative() {
       self.relative.remove(val);
@@ -308,25 +318,16 @@ impl<V: Eq + std::hash::Hash + Clone> DirIndex<V> {
       map_remove_if_empty(&mut self.by_dir, anc, |s| s.remove(val) && s.is_empty());
     }
   }
+  #[cfg(target_arch = "wasm32")]
+  fn remove(&mut self, _: &Path, _: &V) {}
+  #[cfg(not(target_arch = "wasm32"))]
   fn has_descendants(&self, dir: &Path) -> bool {
     self.by_dir.contains_key(dir)
   }
+  #[cfg(not(target_arch = "wasm32"))]
   fn descendants(&self, dir: &Path) -> Option<&HashSet<V>> {
     self.by_dir.get(dir)
   }
-}
-#[cfg(target_arch = "wasm32")]
-struct DirIndex<V>(std::marker::PhantomData<V>);
-#[cfg(target_arch = "wasm32")]
-impl<V> Default for DirIndex<V> {
-  fn default() -> Self {
-    Self(std::marker::PhantomData)
-  }
-}
-#[cfg(target_arch = "wasm32")]
-impl<V> DirIndex<V> {
-  fn insert(&mut self, _: &Path, _: &V) {}
-  fn remove(&mut self, _: &Path, _: &V) {}
 }
 #[derive(Default)]
 struct ResolvedShard {
@@ -399,49 +400,22 @@ impl ResolvedCache {
     remove(&mut s);
   }
   fn invalidate_paths<'a>(&self, paths: impl IntoIterator<Item = &'a Path>, clear_all: bool) -> bool {
-    let mut iter = paths.into_iter();
-    let Some(first) = iter.next() else {
+    let mut items: Vec<(usize, &Path)> = paths.into_iter().map(|p| (path_shard_idx(p), p)).collect();
+    if items.is_empty() {
       return false;
-    };
+    }
     self.all_version.fetch_add(1, AtomicOrdering::AcqRel);
-    if let Some(second) = iter.next() {
-      let (mut stack, mut len, mut heap) = ([(path_shard_idx(first), first); 16], 2usize, Vec::new());
-      stack[1] = (path_shard_idx(second), second);
-      for p in iter {
-        let pair = (path_shard_idx(p), p);
-        if heap.is_empty() && len < stack.len() {
-          (stack[len], len) = (pair, len + 1);
-        } else {
-          if heap.is_empty() {
-            heap.reserve(len + 8);
-            heap.extend_from_slice(&stack[..len]);
-          }
-          heap.push(pair);
-        }
-      }
-      let items: &mut [(usize, &Path)] = if heap.is_empty() { &mut stack[..len] } else { &mut heap };
+    let remove_one = |s: &mut ResolvedShard, p: &Path| {
+      s.unscoped.remove(p);
+      s.scoped.remove_k1(p);
+    };
+    if items.len() == 1 {
+      self.invalidate_shard(items[0].0, |s| remove_one(s, items[0].1), Some(items[0].1));
+    } else {
       items.sort_unstable_by_key(|&(s, _)| s);
       for group in items.chunk_by(|a, b| a.0 == b.0) {
-        self.invalidate_shard(
-          group[0].0,
-          |s| {
-            for &(_, p) in group {
-              s.unscoped.remove(p);
-              s.scoped.remove_k1(p);
-            }
-          },
-          None,
-        );
+        self.invalidate_shard(group[0].0, |s| group.iter().for_each(|&(_, p)| remove_one(s, p)), None);
       }
-    } else {
-      self.invalidate_shard(
-        path_shard_idx(first),
-        |s| {
-          s.unscoped.remove(first);
-          s.scoped.remove_k1(first);
-        },
-        Some(first),
-      );
     }
     clear_all.then(|| {
       let _g = lock::lock(&self.all_write_lock);
@@ -1039,6 +1013,21 @@ impl TemplateCache {
   fn lookup_for_compile(&self, norm: &Path, hash: Blake3Hash) -> Result<Option<Arc<CompiledTemplate>>, CacheUpdateOutcome> {
     self.path_to_id.get(norm).and_then(|&id| self.lookup_unchanged_by_id(id, hash)).map_or_else(|| Ok(self.artifacts.get(&hash).map(|a| Arc::clone(&a.tpl))), Err)
   }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn has_direct_path(&self, n: &Path) -> bool {
+    self.path_to_id.contains_key(n) || self.waiting_deps.by_path.contains_key(n)
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn any_overflowed_matches(&self, mut pred: impl FnMut(&Path) -> bool) -> bool {
+    self.waiting_deps.overflowed_parents.iter().any(|&pid| self.overflowed_parent_matches(pid, &mut pred))
+  }
+  fn push_matching_overflowed(&self, mut pred: impl FnMut(&Path) -> bool, mut on_match: impl FnMut(TemplateId)) {
+    for &pid in &self.waiting_deps.overflowed_parents {
+      if self.overflowed_parent_matches(pid, &mut pred) {
+        on_match(pid);
+      }
+    }
+  }
   pub(crate) fn evict_paths(&mut self, paths: &[Option<&Path>]) -> Vec<TemplateId> {
     let (mut targets, mut waiting, mut norms) = (Vec::new(), Vec::new(), Vec::new());
     for p in paths.iter().flatten() {
@@ -1052,11 +1041,7 @@ impl TemplateCache {
       }
     }
     if !norms.is_empty() {
-      for &pid in &self.waiting_deps.overflowed_parents {
-        if self.overflowed_parent_matches(pid, |dp| norms.iter().any(|n| n.as_ref() == dp)) {
-          waiting.push(pid);
-        }
-      }
+      self.push_matching_overflowed(|dp| norms.iter().any(|n| n.as_ref() == dp), |pid| waiting.push(pid));
     }
     self.evict_targets(targets, waiting)
   }
@@ -1065,7 +1050,7 @@ impl TemplateCache {
     paths.iter().flatten().any(|p| {
       let norm = normalize_path_cow(p);
       let n = norm.as_ref();
-      self.path_to_id.contains_key(n) || self.waiting_deps.by_path.contains_key(n) || self.waiting_deps.overflowed_parents.iter().any(|&pid| self.overflowed_parent_matches(pid, |dp| dp == n))
+      self.has_direct_path(n) || self.any_overflowed_matches(|dp| dp == n)
     })
   }
   #[cfg(not(target_arch = "wasm32"))]
@@ -1088,24 +1073,18 @@ impl TemplateCache {
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn has_dir_prefixes(&self, prefixes: &[Option<&Path>], strict: bool) -> bool {
     let entry_dirs = self.entry_dirs();
-    for p in prefixes.iter().flatten() {
+    prefixes.iter().flatten().any(|p| {
       let norm = normalize_path_cow(p);
       let n = norm.as_ref();
       if n.as_os_str().is_empty() {
-        if !strict && (!self.entries.is_empty() || !self.waiting_deps.by_path.is_empty() || self.waiting_deps.overflowed_parents.iter().any(|&pid| self.overflowed_parent_matches(pid, |_| true))) {
-          return true;
-        }
-        continue;
+        !strict && (!self.entries.is_empty() || !self.waiting_deps.by_path.is_empty() || self.any_overflowed_matches(|_| true))
+      } else {
+        (!strict && self.has_direct_path(n))
+          || entry_dirs.has_descendants(n)
+          || self.waiting_deps.dirs.has_descendants(n)
+          || self.any_overflowed_matches(|dp| if strict { dp != n && dp.starts_with(n) } else { dp == n || dp.starts_with(n) })
       }
-      if (!strict && (self.path_to_id.contains_key(n) || self.waiting_deps.by_path.contains_key(n)))
-        || entry_dirs.has_descendants(n)
-        || self.waiting_deps.dirs.has_descendants(n)
-        || self.waiting_deps.overflowed_parents.iter().any(|&pid| self.overflowed_parent_matches(pid, |dp| if strict { dp != n && dp.starts_with(n) } else { dp == n || dp.starts_with(n) }))
-      {
-        return true;
-      }
-    }
-    false
+    })
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn evict_dir_prefixes(&mut self, prefixes: &[Option<&Path>], include_relative: bool) -> Vec<TemplateId> {
@@ -1126,18 +1105,15 @@ impl TemplateCache {
         match_all = true;
         break;
       }
-      if let Some(&id) = self.path_to_id.get(n) {
-        push_inline_unique(id, &mut targets, &mut seen_targets);
-      }
-      if let Some(ids) = entry_dirs.descendants(n) {
-        ids.iter().for_each(|&id| push_inline_unique(id, &mut targets, &mut seen_targets));
-      }
-      if let Some(parents) = self.waiting_deps.by_path.get(n) {
-        parents.iter().for_each(|&pid| push_inline_unique(pid, &mut waiting, &mut seen_waiting));
-      }
-      if let Some(paths) = self.waiting_deps.dirs.descendants(n) {
-        paths.iter().filter_map(|wp| self.waiting_deps.by_path.get(wp)).flatten().for_each(|&pid| push_inline_unique(pid, &mut waiting, &mut seen_waiting));
-      }
+      self.path_to_id.get(n).into_iter().chain(entry_dirs.descendants(n).into_iter().flatten()).for_each(|&id| push_inline_unique(id, &mut targets, &mut seen_targets));
+      self
+        .waiting_deps
+        .by_path
+        .get(n)
+        .into_iter()
+        .flatten()
+        .chain(self.waiting_deps.dirs.descendants(n).into_iter().flatten().filter_map(|wp| self.waiting_deps.by_path.get(wp)).flatten())
+        .for_each(|&pid| push_inline_unique(pid, &mut waiting, &mut seen_waiting));
       if has_overflow {
         norm_prefixes.push(norm);
       }
@@ -1154,17 +1130,13 @@ impl TemplateCache {
         self.waiting_deps.dirs.relative.iter().filter_map(|wp| self.waiting_deps.by_path.get(wp)).flatten().for_each(|&pid| push_inline_unique(pid, &mut waiting, &mut seen_waiting));
       }
       if has_overflow {
-        for &pid in &self.waiting_deps.overflowed_parents {
-          if self.overflowed_parent_matches(pid, |dp| (include_relative && dp.is_relative()) || norm_prefixes.iter().any(|n| dp == n.as_ref() || dp.starts_with(n.as_ref()))) {
-            push_inline_unique(pid, &mut waiting, &mut seen_waiting);
-          }
-        }
+        self.push_matching_overflowed(
+          |dp| (include_relative && dp.is_relative()) || norm_prefixes.iter().any(|n| dp == n.as_ref() || dp.starts_with(n.as_ref())),
+          |pid| push_inline_unique(pid, &mut waiting, &mut seen_waiting),
+        );
       }
     }
-    if targets.is_empty() && waiting.is_empty() {
-      return None;
-    }
-    Some(self.evict_targets(targets, waiting))
+    (!(targets.is_empty() && waiting.is_empty())).then(|| self.evict_targets(targets, waiting))
   }
   #[inline]
   pub(crate) fn with_resolved_entry<R>(

@@ -266,6 +266,10 @@ impl<'a, F: Fn(&str) -> Option<u32>> ExprParser<'a, '_, F> {
         };
         Ok((self.push(ExprNode::Literal(lit))?, 1))
       }
+      b'$' if self.s[start..].starts_with("$nonce") && !bytes.get(start + 6).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') => {
+        self.i = start + 6;
+        Ok((self.push(ExprNode::CspNonce)?, 1))
+      }
       _ => match self.take_ident() {
         Some("true") => Ok((self.push(ExprNode::Literal(TemplateValue::Bool(true)))?, 1)),
         Some("false") => Ok((self.push(ExprNode::Literal(TemplateValue::Bool(false)))?, 1)),

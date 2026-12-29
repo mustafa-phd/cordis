@@ -131,6 +131,16 @@ fn int_weight(n: i64) -> usize {
 fn str_weight(s: &str) -> usize {
   s.len().saturating_add(s.bytes().filter(|&b| b < 0x20).count().saturating_mul(5)).max(1)
 }
+fn fmt_delim<T>(f: &mut fmt::Formatter<'_>, open: &str, close: &str, items: impl IntoIterator<Item = T>, mut write_item: impl FnMut(&mut fmt::Formatter<'_>, T) -> fmt::Result) -> fmt::Result {
+  f.write_str(open)?;
+  for (i, item) in items.into_iter().enumerate() {
+    if i > 0 {
+      f.write_str(", ")?;
+    }
+    write_item(f, item)?;
+  }
+  f.write_str(close)
+}
 fn fmt_bounded_value(val: &TemplateValue, depth: usize, f: &mut fmt::Formatter<'_>) -> fmt::Result {
   match val {
     TemplateValue::Null => f.write_str("Null"),
@@ -139,27 +149,8 @@ fn fmt_bounded_value(val: &TemplateValue, depth: usize, f: &mut fmt::Formatter<'
     TemplateValue::Float(fl) => write!(f, "Float({fl:?})"),
     TemplateValue::String(s) => write!(f, "String({s:?})"),
     TemplateValue::List(_) | TemplateValue::Map(_) if depth >= DEFAULT_MAX_JSON_DEPTH => f.write_str("..."),
-    TemplateValue::List(xs) => {
-      f.write_str("List([")?;
-      for (i, x) in xs.iter().enumerate() {
-        if i > 0 {
-          f.write_str(", ")?;
-        }
-        fmt_bounded_value(x, depth + 1, f)?;
-      }
-      f.write_str("])")
-    }
-    TemplateValue::Map(m) => {
-      f.write_str("Map({")?;
-      for (i, (k, v)) in m.iter().enumerate() {
-        if i > 0 {
-          f.write_str(", ")?;
-        }
-        write!(f, "{k:?}: ")?;
-        fmt_bounded_value(v, depth + 1, f)?;
-      }
-      f.write_str("})")
-    }
+    TemplateValue::List(xs) => fmt_delim(f, "List([", "])", xs, |f, x| fmt_bounded_value(x, depth + 1, f)),
+    TemplateValue::Map(m) => fmt_delim(f, "Map({", "})", m, |f, (k, v)| (write!(f, "{k:?}: ")?, fmt_bounded_value(v, depth + 1, f)).1),
   }
 }
 impl fmt::Display for TemplateValue {

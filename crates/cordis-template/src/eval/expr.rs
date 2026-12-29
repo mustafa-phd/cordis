@@ -57,14 +57,14 @@ pub(super) fn fill_slot_table<'s>(dst: &mut [SlotVal<'s>], src: &'s [Option<Cow<
 
 #[inline(never)]
 pub(super) fn run_frontmatter<'a>(
-  prog: &'a ExecProgram, fm_slots: u32, props: Props<'a>, prop_schema: Option<&'a PropSchema>, hosts: HostLookup<'_>, budget: &mut VmBudget,
+  prog: &'a ExecProgram, fm_slots: u32, props: Props<'a>, prop_schema: Option<&'a PropSchema>, nonce: Option<&'a str>, hosts: HostLookup<'_>, budget: &mut VmBudget,
 ) -> Result<InlineSlots<Option<Cow<'a, TemplateValue>>, 4>, TemplateError> {
   let (n, mut slots) = (fm_slots as usize, InlineSlots::new_with(fm_slots as usize, std::mem::size_of::<usize>(), || None, budget, SourceSpan::default())?);
   for &(slot, prog_idx, sp_idx) in &prog.fm_bindings {
     let (sp, mut vi, mut vh) = (prog.span(sp_idx), [SlotVal::Empty; 16], Vec::new());
     let view = if n <= 16 { &mut vi[..n] } else { (vh.resize(n, SlotVal::Empty), &mut vh).1 };
     fill_slot_table(view, slots.as_slice());
-    let val = eval_expr_prog(prog, prog_idx, &EvalEnv { props, prop_schema, slots: view }, hosts, budget, sp, false)?.into_cow_cloned(budget, sp)?;
+    let val = eval_expr_prog(prog, prog_idx, &EvalEnv { props, prop_schema, slots: view, nonce }, hosts, budget, sp, false)?.into_cow_cloned(budget, sp)?;
     if let Some(c) = slots.as_mut_slice().get_mut(slot as usize) {
       *c = Some(val);
     }
@@ -162,10 +162,7 @@ impl<'a, 'e> FastVal<'a, 'e> {
   }
   fn from_owned(v: TemplateValue) -> Self {
     match v {
-      TemplateValue::Null => Self::Null,
-      TemplateValue::Bool(b) => Self::Bool(b),
-      TemplateValue::Int(n) => Self::Int(n),
-      TemplateValue::Float(f) => Self::Float(f),
+      TemplateValue::Null | TemplateValue::Bool(_) | TemplateValue::Int(_) | TemplateValue::Float(_) => Self::from_ref(&v, |_| unreachable!()),
       other => Self::Owned(Box::new(other)),
     }
   }
@@ -425,6 +422,7 @@ where
         };
         stack_push(stack, &mut top, v, sp)?;
       }
+      ExprInstr::LoadCspNonce => stack_push(stack, &mut top, env.nonce.map_or(FastVal::Null, FastVal::Str), sp)?,
       ExprInstr::LoadPropField(prop_id, check_props_key) => {
         let v = match env.get_prop_field(prop_id, prog, check_props_key) {
           (Some(pv), true) => ((budget.check_depth(1, sp)?, budget.charge_fuel(1, sp)?), fast_field(FastVal::from_borrowed(pv), prog.prop_name(prop_id), sp)?).1,

@@ -2,7 +2,7 @@ use super::{
   EvalCtx, EvalEnv, HostLookup, InlineSlots, MappedProps, NULL_VALUE, PendingSource, Props, Seg, SegBuf, SlotVal, VmBudget,
   expr::{FastVal, encode_slot_props, eval_expr_prog, eval_simple_ref, fill_slot_table, run_frontmatter, vm_err},
   html::{
-    HtmlOut, push_i64_batched, slot_field_truthy_slow, write_escaped_fast, write_fast_val, write_guarded_simple, write_guarded_str, write_i64, write_null, write_raw_charged, write_sanitized_charged,
+    HtmlOut, slot_field_truthy_slow, write_escaped_fast, write_fast_val, write_guarded_simple, write_guarded_str, write_i64, write_null, write_raw_charged, write_sanitized_charged,
     write_slot_field_slow, write_str_ctx, write_val,
   },
 };
@@ -159,12 +159,19 @@ impl<'b, 'a> Eval<'b, 'a> {
       && !self.raw_attr_mode
       && self.budget.try_commit_batch(1 + u64::from(prog.root_batch.static_fuel), prog.root_batch.static_bytes as usize, usize::from(prog.root_batch.max_depth))
     {
-      return exec_straight_line(prog.ops_slice(prog.root_range), prog, &EvalEnv { props: call.props, prop_schema, slots: &[] }, self.ctx.host_lookup(), self.budget, &mut out.buf);
+      return exec_straight_line(
+        prog.ops_slice(prog.root_range),
+        prog,
+        &EvalEnv { props: call.props, prop_schema, slots: &[], nonce: self.ctx.nonce },
+        self.ctx.host_lookup(),
+        self.budget,
+        &mut out.buf,
+      );
     }
     self.budget.charge_fuel(1, SourceSpan::default())?;
     let scope = FrameScope(cur_path, (plan_node.is_none() && !tpl.imports.is_empty()).then(|| self.ctx.scoped_components.zip(cur_path).and_then(|(sc, p)| sc.scope_map(p))).flatten());
     if prog.max_slots == 0 && prog.fm_bindings.is_empty() {
-      let env = EvalEnv { props: call.props, prop_schema, slots: &[] };
+      let env = EvalEnv { props: call.props, prop_schema, slots: &[], nonce: self.ctx.nonce };
       return self.exec_ops(prog.ops_slice(prog.root_range), EvalFrame { prog, scope, plan_node, env: &env, slots: call.slots }, out);
     }
     self.eval_tpl_with_slots(call, scope, prop_schema, out)
@@ -172,12 +179,12 @@ impl<'b, 'a> Eval<'b, 'a> {
   #[inline(never)]
   fn eval_tpl_with_slots(&mut self, call: TplCall<'_>, scope: FrameScope<'_>, prop_schema: Option<&PropSchema>, out: &mut SegBuf) -> Result<(), TemplateError> {
     let ChildTarget(tpl, prog, _, plan_node) = call.target;
-    let fm = (!prog.fm_bindings.is_empty()).then(|| run_frontmatter(prog, tpl.fm_slots, call.props, prop_schema, self.ctx.host_lookup(), self.budget)).transpose()?;
+    let fm = (!prog.fm_bindings.is_empty()).then(|| run_frontmatter(prog, tpl.fm_slots, call.props, prop_schema, self.ctx.nonce, self.ctx.host_lookup(), self.budget)).transpose()?;
     let mut table = InlineSlots::<SlotVal<'_>, 16>::new_with(prog.max_slots as usize, std::mem::size_of::<SlotVal<'_>>(), SlotVal::default, self.budget, SourceSpan::default())?;
     if let Some(f) = fm.as_ref() {
       fill_slot_table(table.as_mut_slice(), f.as_slice());
     }
-    let env = EvalEnv { props: call.props, prop_schema, slots: table.as_slice() };
+    let env = EvalEnv { props: call.props, prop_schema, slots: table.as_slice(), nonce: self.ctx.nonce };
     self.exec_maybe_batched(prog.root_range, 0, prog.root_batch, EvalFrame { prog, scope, plan_node, env: &env, slots: call.slots }, out)
   }
   fn run_loop_slice<'s>(&mut self, lp_idx: u32, sp: SourceSpan, slice: &'s [TemplateValue], frame: EvalFrame<'s>, out: &mut SegBuf) -> Result<(), TemplateError> {
@@ -208,7 +215,7 @@ impl<'b, 'a> Eval<'b, 'a> {
             let (prog, hosts, buf) = (frame.prog, e.ctx.host_lookup(), &mut out.buf);
             for elem in &slice[i..i + chunk] {
               bind_iter(slot_buf, i, elem);
-              let iter_env = EvalEnv { props: frame.env.props, prop_schema: frame.env.prop_schema, slots: slot_buf };
+              let iter_env = EvalEnv { props: frame.env.props, prop_schema: frame.env.prop_schema, slots: slot_buf, nonce: frame.env.nonce };
               exec_straight_line(body_ops, prog, &iter_env, hosts, e.budget, buf)?;
               i += 1;
             }
@@ -217,7 +224,7 @@ impl<'b, 'a> Eval<'b, 'a> {
         }
         e.budget.charge_loop_iteration(sp)?;
         bind_iter(slot_buf, i, &slice[i]);
-        let iter_env = EvalEnv { props: frame.env.props, prop_schema: frame.env.prop_schema, slots: slot_buf };
+        let iter_env = EvalEnv { props: frame.env.props, prop_schema: frame.env.prop_schema, slots: slot_buf, nonce: frame.env.nonce };
         e.exec_ops(body_ops, EvalFrame { env: &iter_env, ..frame }, out)?;
         i += 1;
       }
@@ -237,6 +244,7 @@ impl<'b, 'a> Eval<'b, 'a> {
           })?;
         }
         ExecOp::StaticHtml(_)
+        | ExecOp::CspNonceAttr
         | ExecOp::WriteLocalField { .. }
         | ExecOp::WriteRef { .. }
         | ExecOp::WriteLocalAddInt { .. }
@@ -529,6 +537,17 @@ fn exec_leaf_op<const FAST: bool>(op: ExecOp, lctx: LeafCtx<'_, '_>, budget: &mu
         buf.push_str(prog.pool_str(span));
       }
     }
+    ExecOp::CspNonceAttr => {
+      (!FAST).then(|| budget.charge_fuel(1, SourceSpan::default())).transpose()?;
+      if let Some(nonce) = env.nonce {
+        let need = 9 + nonce.len();
+        budget.charge_alloc(need, SourceSpan::default())?;
+        buf.reserve(need);
+        buf.push_str(" nonce=\"");
+        buf.push_str(nonce);
+        buf.push('"');
+      }
+    }
     ExecOp::WriteLocalField { slot, field, ctx, span } => {
       let wctx = eff(ctx);
       if !FAST && !budget.try_commit_batch(3, 0, 2) {
@@ -558,7 +577,7 @@ fn exec_leaf_op<const FAST: bool>(op: ExecOp, lctx: LeafCtx<'_, '_>, budget: &mu
       let out = &mut HtmlOut { budget, prog, span, buf };
       match slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
         SlotVal::Ref(TemplateValue::String(s)) => write_escaped_fast::<false, false>(s, 0, out)?,
-        SlotVal::Int(n) | SlotVal::Ref(&TemplateValue::Int(n)) => push_i64_batched(n, out)?,
+        SlotVal::Int(n) | SlotVal::Ref(&TemplateValue::Int(n)) => write_i64(n, out, None)?,
         SlotVal::Ref(v) => write_val(Some(EscapeContext::Text), v, out)?,
         SlotVal::Empty => {}
       }
