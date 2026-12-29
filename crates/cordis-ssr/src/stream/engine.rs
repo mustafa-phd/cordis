@@ -63,7 +63,7 @@ impl Default for InFlight {
   }
 }
 impl InFlight {
-  pub(super) async fn next_abortable(&mut self, abort_reg: &mut Option<AbortRegistration>) -> Result<Option<(u64, Result<Html, SsrError>)>, SsrError> {
+  async fn next_abortable(&mut self, abort_reg: &mut Option<AbortRegistration>) -> Result<Option<(u64, Result<Html, SsrError>)>, SsrError> {
     std::future::poll_fn(|cx| {
       if abort_reg.as_mut().is_some_and(|r| r.poll_aborted(None)) {
         return Poll::Ready(Err(SsrError::Aborted));
@@ -85,7 +85,7 @@ impl InFlight {
     }
   }
   #[inline]
-  pub(super) fn poll_next_item(&mut self, cx: &mut Context<'_>) -> Poll<Option<(u64, Result<Html, SsrError>)>> {
+  fn poll_next_item(&mut self, cx: &mut Context<'_>) -> Poll<Option<(u64, Result<Html, SsrError>)>> {
     loop {
       match self {
         Self::Small(items, probe_slot) => {

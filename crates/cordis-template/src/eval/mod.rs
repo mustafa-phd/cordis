@@ -80,7 +80,7 @@ impl VmBudget {
     self.cancel = cancel.into();
     self.refresh_cancel_floor();
   }
-  pub(super) fn set_abort_signal(&mut self, abort: Option<AbortSignal>) {
+  fn set_abort_signal(&mut self, abort: Option<AbortSignal>) {
     self.abort = abort;
     self.refresh_cancel_floor();
   }

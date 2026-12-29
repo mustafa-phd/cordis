@@ -164,7 +164,7 @@ fn version_str_nanos(len: u64, mt: u128, di: Option<(u64, u64)>) -> String {
   }
 }
 #[cfg(not(unix))]
-pub(super) fn version_str(len: u64, modified: Option<SystemTime>, di: Option<(u64, u64)>) -> String {
+fn version_str(len: u64, modified: Option<SystemTime>, di: Option<(u64, u64)>) -> String {
   let mt = modified.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
   version_str_nanos(len, mt, di)
 }

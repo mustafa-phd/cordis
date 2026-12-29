@@ -78,7 +78,7 @@ pub(super) fn vm_err(kind: VmErrorKind, sp: SourceSpan) -> TemplateError {
 }
 
 #[cold]
-pub(super) fn field_err(field: &str, ty: &str, sp: SourceSpan) -> TemplateError {
+fn field_err(field: &str, ty: &str, sp: SourceSpan) -> TemplateError {
   vm_err(VmErrorKind::TypeMismatch(format!("cannot access `.{field}` on {ty}")), sp)
 }
 
@@ -153,7 +153,7 @@ impl<'a, 'e> FastVal<'a, 'e> {
     }
   }
   #[inline]
-  pub(super) fn from_borrowed(v: &'a TemplateValue) -> Self {
+  fn from_borrowed(v: &'a TemplateValue) -> Self {
     Self::from_ref(v, Self::Borrowed)
   }
   #[inline]
@@ -212,7 +212,7 @@ impl<'a, 'e> FastVal<'a, 'e> {
       _ => TemplateValue::Null,
     }
   }
-  pub(super) fn into_cow_cloned(self, budget: &mut VmBudget, sp: SourceSpan) -> Result<Cow<'a, TemplateValue>, TemplateError> {
+  fn into_cow_cloned(self, budget: &mut VmBudget, sp: SourceSpan) -> Result<Cow<'a, TemplateValue>, TemplateError> {
     match self {
       Self::Local(v) => (budget.charge_alloc(v.alloc_weight_capped(budget.alloc_remaining), sp)?, Ok(Cow::Owned(v.clone()))).1,
       Self::Borrowed(v) => Ok(Cow::Borrowed(v)),

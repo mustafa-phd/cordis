@@ -30,7 +30,7 @@ fn hex_val(b: u8) -> Option<u8> {
 ///
 /// `+` is decoded as ASCII space (` `), valid `%XX` hex escapes are decoded to bytes, malformed
 /// `%` sequences are preserved literally, and non-UTF-8 byte sequences are converted lossily.
-pub(crate) fn decode_component(input: &[u8]) -> Cow<'_, str> {
+fn decode_component(input: &[u8]) -> Cow<'_, str> {
   let has_special = input.iter().any(|&b| b == b'+' || b == b'%');
   if !has_special {
     if let Ok(s) = core::str::from_utf8(input) {
@@ -76,7 +76,7 @@ pub(crate) fn parse_pairs(input: &[u8]) -> impl Iterator<Item = (Cow<'_, str>, C
 }
 
 /// Encodes a single `application/x-www-form-urlencoded` key or value component into `out`.
-pub(crate) fn encode_component(s: &str, out: &mut String) {
+fn encode_component(s: &str, out: &mut String) {
   for &b in s.as_bytes() {
     match b {
       b' ' => out.push('+'),

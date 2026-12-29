@@ -492,7 +492,7 @@ impl BindingChain {
     Self { terminal, intermediates: [const { None }; MAX_ALIAS_HOPS], intermediate_len: 0 }
   }
   #[inline]
-  pub(super) fn terminal(&self) -> &Arc<ServiceBinding> {
+  fn terminal(&self) -> &Arc<ServiceBinding> {
     &self.terminal
   }
   #[inline]

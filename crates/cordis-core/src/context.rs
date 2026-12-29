@@ -123,7 +123,7 @@ impl Context {
     Self { inner: Arc::new(ContextInner { root, fiber, is_root_fiber: is_root, is_root_admin: is_root, generation, scope, scoped_instances, isolate_id, isolate_named, intercepts, meta }) }
   }
   #[inline]
-  pub(super) fn map_inner(&self, f: impl FnOnce(&mut ContextInner)) -> Self {
+  fn map_inner(&self, f: impl FnOnce(&mut ContextInner)) -> Self {
     let mut i = (*self.inner).clone();
     f(&mut i);
     Self { inner: Arc::new(i) }

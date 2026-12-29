@@ -114,7 +114,7 @@ pub(super) fn check_max_bytes(total: usize, max_bytes: Option<usize>) -> Result<
   max_bytes.filter(|&max| total > max).map_or(Ok(()), |max| Err(limit_err("output bytes", max)))
 }
 #[inline]
-pub(super) fn non_empty_str(s: Option<&str>) -> Option<&str> {
+fn non_empty_str(s: Option<&str>) -> Option<&str> {
   s.filter(|s| !s.is_empty())
 }
 pub(super) fn check_aborted(sig: Option<&AbortSignal>) -> Result<(), SsrError> {
@@ -180,7 +180,7 @@ pub(super) fn merge_attrs(dst: &mut [AttrCollector; 2], src: [AttrCollector; 2])
     }
   }
 }
-pub(super) fn render_spliced_root_attrs(raw_span: &str, hoisted: &AttrCollector, base_bytes: usize, max_output_bytes: Option<usize>) -> Result<String, SsrError> {
+fn render_spliced_root_attrs(raw_span: &str, hoisted: &AttrCollector, base_bytes: usize, max_output_bytes: Option<usize>) -> Result<String, SsrError> {
   let mut raw_c = AttrCollector::default();
   for_each_html_attr(raw_span, |n, v| {
     raw_c.extend_capped([(Cow::Owned(n.to_owned()), Cow::Owned(v.unwrap_or("").to_owned()))], usize::MAX);

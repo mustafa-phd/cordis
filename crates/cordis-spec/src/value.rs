@@ -11,7 +11,7 @@ pub(super) fn f64_as_exact_i64(f: f64) -> Option<i64> {
   (f.is_finite() && (I64_MIN_F64..-I64_MIN_F64).contains(&f) && (f as i64) as f64 == f).then_some(f as i64)
 }
 #[inline(always)]
-pub(super) fn wymix(a: u64, b: u64) -> u64 {
+fn wymix(a: u64, b: u64) -> u64 {
   let r = u128::from(a).wrapping_mul(u128::from(b));
   (r as u64) ^ ((r >> 64) as u64)
 }
@@ -97,11 +97,11 @@ impl SlotTable {
     }
   }
   #[inline(always)]
-  pub(super) fn lookup_slot(&self, hash: u64, mut eq: impl FnMut(usize) -> bool) -> Option<(usize, usize)> {
+  fn lookup_slot(&self, hash: u64, mut eq: impl FnMut(usize) -> bool) -> Option<(usize, usize)> {
     let Ok(res) = self.probe::<(), std::convert::Infallible>(hash, &mut (), |_| Ok(()), |i, ()| Ok(eq(i)));
     res.ok()
   }
-  pub(super) fn replace_index(&mut self, hash: u64, old_idx: usize, new_idx: usize) {
+  fn replace_index(&mut self, hash: u64, old_idx: usize, new_idx: usize) {
     let Some(mask) = self.0.len().checked_sub(1) else { return };
     let slots = &mut *self.0;
     let mut pos = (hash as usize) & mask;
@@ -113,7 +113,7 @@ impl SlotTable {
       pos = (pos + 1) & mask;
     }
   }
-  pub(super) fn remove_slot(&mut self, rem_pos: usize, mut hash_at: impl FnMut(usize) -> u64) {
+  fn remove_slot(&mut self, rem_pos: usize, mut hash_at: impl FnMut(usize) -> u64) {
     let Some(mask) = self.0.len().checked_sub(1) else { return };
     let slots = &mut *self.0;
     let (mut hole, mut cur) = (rem_pos, (rem_pos + 1) & mask);

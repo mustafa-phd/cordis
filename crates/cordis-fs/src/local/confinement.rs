@@ -285,7 +285,7 @@ impl RootCache {
   pub(super) fn remove(&self, root: &Path) {
     self.evict_if(root, |_| true);
   }
-  pub(super) fn evict_if(&self, root: &Path, pred: impl FnOnce(&Arc<ConfinedDir>) -> bool) {
+  fn evict_if(&self, root: &Path, pred: impl FnOnce(&Arc<ConfinedDir>) -> bool) {
     let (ref mut map, ref mut order) = *write(&self.inner);
     if map.get(root).is_some_and(pred) {
       map.remove(root);
@@ -420,7 +420,7 @@ impl ConfinedDir {
   pub(super) fn join_canon_url(&self, rel: &Path, dir: bool, orig: &Url) -> FsResult<Url> {
     join_rel_to_url(self.canon_root_url.as_ref(), &self.canon_root, rel, dir, orig)
   }
-  pub(super) fn rel_for(&self, p: &Path, url: &Url) -> FsResult<PathBuf> {
+  fn rel_for(&self, p: &Path, url: &Url) -> FsResult<PathBuf> {
     let entry = to_entry(p);
     clean_rel(&self.canon_root, &entry, url).or_else(|_| clean_rel(&self.root, &entry, url))
   }
@@ -469,7 +469,7 @@ pub(super) fn get_or_open_root(cache: Option<&RootCache>, root: &Path, url: &Url
     })
     .inspect_err(|_| _ = cache.map(|c| c.evict_if(root, |_| true)))
 }
-pub(super) fn open_parent_nofollow<'a>(root: &'a Path, url: &Url, op: Op) -> FsResult<(CapDir, OsString, &'a Path)> {
+fn open_parent_nofollow<'a>(root: &'a Path, url: &Url, op: Op) -> FsResult<(CapDir, OsString, &'a Path)> {
   let (par, name) = (root.parent().ok_or_else(|| denied(url, "no parent"))?, root.file_name().ok_or_else(|| denied(url, "no filename"))?);
   let dir = open_dir_nofollow(par).map_err(|e| err_for(true, e, url, op))?;
   ensure(!dir.symlink_metadata(name).is_ok_and(|m| m.file_type().is_symlink()), || denied(url, "confinement root is symlink"))?;
@@ -611,7 +611,7 @@ impl Target {
     };
     Ok(Self { handle, rel, is_root, confined: true, ambient_path: None })
   }
-  pub(super) fn open_ambient(path: &Path, url: &Url, op: Op, require_parent: bool) -> FsResult<Self> {
+  fn open_ambient(path: &Path, url: &Url, op: Op, require_parent: bool) -> FsResult<Self> {
     let (dir_path, rel, is_root) = match (path.parent(), path.file_name()) {
       (Some(par), Some(name)) => (if par.as_os_str().is_empty() { Path::new(".") } else { par }, PathBuf::from(name), false),
       _ => {
