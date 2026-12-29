@@ -13,15 +13,15 @@ const SAMPLER_SLOTS: usize = SAMPLER_SETS * SAMPLER_WAYS;
 const SAMPLER_SET_MASK: usize = SAMPLER_SETS - 1;
 const _: () = assert!(SAMPLER_SETS.is_power_of_two());
 
+const UPDATING_BIT: u64 = 1 << 63;
 const TAG_BITS: u32 = 24;
-const WINDOW_BITS: u32 = 20;
+const GEN_BITS: u32 = 19;
 const COUNT_BITS: u32 = 20;
-const _: () = assert!(TAG_BITS + WINDOW_BITS + COUNT_BITS == 64);
+const _: () = assert!(1 + TAG_BITS + GEN_BITS + COUNT_BITS == 64);
 
 const TAG_MASK: u32 = (1 << TAG_BITS) - 1;
-const WINDOW_MASK: u32 = (1 << WINDOW_BITS) - 1;
+const GEN_MASK: u32 = (1 << GEN_BITS) - 1;
 const COUNT_MASK: u32 = (1 << COUNT_BITS) - 1;
-const WINDOW_HALF: u32 = 1 << (WINDOW_BITS - 1);
 
 const MAX_HASH_DEPTH: usize = 4;
 const MAX_HASH_NODES: usize = 16;
@@ -67,19 +67,13 @@ fn should_emit(policy: SamplingPolicy, n: u32) -> bool {
 }
 
 #[inline(always)]
-const fn pack_slot(tag: u32, window: u32, count: u32) -> u64 {
-  ((tag as u64) << 40) | (((window & WINDOW_MASK) as u64) << 20) | ((count & COUNT_MASK) as u64)
+const fn pack_state(tag: u32, generation: u32, count: u32) -> u64 {
+  (((tag & TAG_MASK) as u64) << 39) | (((generation & GEN_MASK) as u64) << 20) | ((count & COUNT_MASK) as u64)
 }
 
 #[inline(always)]
-const fn unpack_slot(raw: u64) -> (u32, u32, u32) {
-  ((raw >> 40) as u32, ((raw >> 20) as u32) & WINDOW_MASK, (raw as u32) & COUNT_MASK)
-}
-
-#[inline(always)]
-const fn is_window_newer(window: u32, cur_window: u32) -> bool {
-  let diff = window.wrapping_sub(cur_window) & WINDOW_MASK;
-  diff > 0 && diff < WINDOW_HALF
+const fn unpack_state(raw: u64) -> (u32, u32, u32) {
+  (((raw >> 39) as u32) & TAG_MASK, ((raw >> 20) as u32) & GEN_MASK, (raw as u32) & COUNT_MASK)
 }
 
 #[inline(always)]
@@ -100,15 +94,26 @@ fn next_counter(policy: SamplingPolicy, cur_count: u32) -> Option<u32> {
   (folded <= u64::from(COUNT_MASK)).then_some(folded as u32)
 }
 
+struct Slot {
+  state: AtomicU64,
+  window: AtomicU64,
+}
+
+impl Slot {
+  fn new() -> Self {
+    Self { state: AtomicU64::new(0), window: AtomicU64::new(0) }
+  }
+}
+
 pub(crate) struct Sampler {
   policy: SamplingPolicy,
   hasher: RandomState,
-  slots: Box<[AtomicU64]>,
+  slots: Box<[Slot]>,
 }
 
 impl Sampler {
   pub(crate) fn new(policy: SamplingPolicy) -> Self {
-    Self { policy, hasher: RandomState::new(), slots: (0..SAMPLER_SLOTS).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice() }
+    Self { policy, hasher: RandomState::new(), slots: (0..SAMPLER_SLOTS).map(|_| Slot::new()).collect::<Vec<_>>().into_boxed_slice() }
   }
 
   #[inline(always)]
@@ -125,54 +130,82 @@ impl Sampler {
     let base = set_idx * SAMPLER_WAYS;
     let slot0 = &self.slots[base];
     let slot1 = &self.slots[base + 1];
-    let window = ((now_ms / self.policy.tick_ms) as u32) & WINDOW_MASK;
+    let window = now_ms / self.policy.tick_ms;
 
     loop {
-      let s0 = slot0.load(Ordering::Relaxed);
-      let s1 = slot1.load(Ordering::Relaxed);
-      let (t0, w0, c0) = unpack_slot(s0);
-      let (t1, w1, c1) = unpack_slot(s1);
+      let s0 = slot0.state.load(Ordering::Acquire);
+      if (s0 & UPDATING_BIT) != 0 {
+        std::hint::spin_loop();
+        continue;
+      }
+      let w0 = slot0.window.load(Ordering::Relaxed);
+
+      let s1 = slot1.state.load(Ordering::Acquire);
+      if (s1 & UPDATING_BIT) != 0 {
+        std::hint::spin_loop();
+        continue;
+      }
+      let w1 = slot1.window.load(Ordering::Relaxed);
+
+      let (t0, g0, c0) = unpack_state(s0);
+      let (t1, g1, c1) = unpack_state(s1);
 
       let matched = if t0 == tag && c0 > 0 {
-        Some((slot0, s0, w0, c0))
+        Some((slot0, s0, g0, w0, c0))
       } else if t1 == tag && c1 > 0 {
-        Some((slot1, s1, w1, c1))
+        Some((slot1, s1, g1, w1, c1))
       } else {
         None
       };
 
-      if let Some((slot, cur, cur_window, cur_count)) = matched {
-        let (next_window, next_count) = if is_window_newer(window, cur_window) {
-          (window, 1)
-        } else {
-          let Some(nc) = next_counter(self.policy, cur_count) else {
+      if let Some((slot, cur, cur_gen, cur_window, cur_count)) = matched {
+        if window > cur_window {
+          if slot.state.compare_exchange_weak(cur, cur | UPDATING_BIT, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            slot.window.store(window, Ordering::Relaxed);
+            slot.state.store(pack_state(tag, cur_gen.wrapping_add(1), 1), Ordering::Release);
+            return should_emit(self.policy, 1);
+          }
+          continue;
+        }
+        let Some(next_count) = next_counter(self.policy, cur_count) else {
+          if slot.state.load(Ordering::Acquire) == cur {
             return true;
-          };
-          (cur_window, nc)
+          }
+          continue;
         };
-        let next = pack_slot(tag, next_window, next_count);
-        if next == cur || slot.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        let next = pack_state(tag, cur_gen, next_count);
+        if next == cur {
+          if slot.state.load(Ordering::Acquire) == cur {
+            return should_emit(self.policy, next_count);
+          }
+          continue;
+        }
+        if slot.state.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
           return should_emit(self.policy, next_count);
         }
         continue;
       }
 
-      let claimable = if t0 == 0 || c0 == 0 || is_window_newer(window, w0) {
-        Some((slot0, s0))
-      } else if t1 == 0 || c1 == 0 || is_window_newer(window, w1) {
-        Some((slot1, s1))
+      let claimable = if t0 == 0 || c0 == 0 || window > w0 {
+        Some((slot0, s0, g0))
+      } else if t1 == 0 || c1 == 0 || window > w1 {
+        Some((slot1, s1, g1))
       } else {
         None
       };
 
-      if let Some((slot, cur)) = claimable {
-        let next = pack_slot(tag, window, 1);
-        if slot.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+      if let Some((slot, cur, cur_gen)) = claimable {
+        if slot.state.compare_exchange_weak(cur, cur | UPDATING_BIT, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+          slot.window.store(window, Ordering::Relaxed);
+          slot.state.store(pack_state(tag, cur_gen.wrapping_add(1), 1), Ordering::Release);
           return should_emit(self.policy, 1);
         }
         continue;
       }
 
+      if slot0.state.load(Ordering::Acquire) != s0 || slot1.state.load(Ordering::Acquire) != s1 {
+        continue;
+      }
       return true;
     }
   }

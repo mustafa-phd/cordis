@@ -985,33 +985,148 @@ impl<'de> Deserialize<'de> for Message {
           SpanNames,
           Ignore,
         }
-        impl<'de> Deserialize<'de> for Field {
-          fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            struct FieldVisitor;
-            impl Visitor<'_> for FieldVisitor {
-              type Value = Field;
-              fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a Message field identifier")
+        struct MessageFieldSeed<'a> {
+          budget: &'a mut DecodeBudget,
+        }
+        impl<'de> DeserializeSeed<'de> for MessageFieldSeed<'_> {
+          type Value = Field;
+
+          fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_identifier(self)
+          }
+        }
+        impl Visitor<'_> for MessageFieldSeed<'_> {
+          type Value = Field;
+
+          fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a Message field identifier")
+          }
+
+          fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(match v {
+              "sn" => Field::Sn,
+              "ts" => Field::Ts,
+              "name" => Field::Name,
+              "type" => Field::Kind,
+              "level" => Field::Level,
+              "args" => Field::Args,
+              "bindings" => Field::Bindings,
+              "trace_id" => Field::TraceId,
+              "span_id" => Field::SpanId,
+              "trace_flags" => Field::TraceFlags,
+              "span_name" => Field::SpanName,
+              "span_names" => Field::SpanNames,
+              _ => {
+                self.budget.charge(std::mem::size_of::<String>().saturating_add(v.len()))?;
+                Field::Ignore
               }
-              fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(match v {
-                  "sn" => Field::Sn,
-                  "ts" => Field::Ts,
-                  "name" => Field::Name,
-                  "type" => Field::Kind,
-                  "level" => Field::Level,
-                  "args" => Field::Args,
-                  "bindings" => Field::Bindings,
-                  "trace_id" => Field::TraceId,
-                  "span_id" => Field::SpanId,
-                  "trace_flags" => Field::TraceFlags,
-                  "span_name" => Field::SpanName,
-                  "span_names" => Field::SpanNames,
-                  _ => Field::Ignore,
-                })
-              }
+            })
+          }
+
+          fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+            if let Ok(s) = std::str::from_utf8(v) {
+              self.visit_str(s)
+            } else {
+              self.budget.charge(std::mem::size_of::<String>().saturating_add(v.len()))?;
+              Ok(Field::Ignore)
             }
-            d.deserialize_identifier(FieldVisitor)
+          }
+
+          fn visit_u64<E: de::Error>(self, _v: u64) -> Result<Self::Value, E> {
+            self.budget.charge(LOG_VALUE_BASE_BYTES)?;
+            Ok(Field::Ignore)
+          }
+        }
+        struct BoundedIgnoredSeed<'a> {
+          budget: &'a mut DecodeBudget,
+          depth: usize,
+        }
+        impl<'de> DeserializeSeed<'de> for BoundedIgnoredSeed<'_> {
+          type Value = ();
+
+          fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_any(self)
+          }
+        }
+        impl<'de> Visitor<'de> for BoundedIgnoredSeed<'_> {
+          type Value = ();
+
+          fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a bounded ignored value")
+          }
+
+          fn visit_bool<E: de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+            self.budget.charge(LOG_VALUE_BASE_BYTES)
+          }
+
+          fn visit_i64<E: de::Error>(self, _v: i64) -> Result<Self::Value, E> {
+            self.budget.charge(LOG_VALUE_BASE_BYTES)
+          }
+
+          fn visit_i128<E: de::Error>(self, _v: i128) -> Result<Self::Value, E> {
+            self.budget.charge(LOG_VALUE_BASE_BYTES)
+          }
+
+          fn visit_u64<E: de::Error>(self, _v: u64) -> Result<Self::Value, E> {
+            self.budget.charge(LOG_VALUE_BASE_BYTES)
+          }
+
+          fn visit_u128<E: de::Error>(self, _v: u128) -> Result<Self::Value, E> {
+            self.budget.charge(LOG_VALUE_BASE_BYTES)
+          }
+
+          fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+            self.budget.charge(LOG_VALUE_BASE_BYTES)
+          }
+
+          fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            self.budget.charge(LOG_VALUE_BASE_BYTES.saturating_add(v.len()))
+          }
+
+          fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+            self.budget.charge(LOG_VALUE_BASE_BYTES.saturating_add(v.len()))
+          }
+
+          fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            self.budget.charge(LOG_VALUE_BASE_BYTES)
+          }
+
+          fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            self.budget.charge(LOG_VALUE_BASE_BYTES)
+          }
+
+          fn visit_some<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+            if self.depth >= MAX_LOG_VALUE_DEPTH {
+              return Err(de::Error::custom("ignored field exceeds maximum nesting depth"));
+            }
+            BoundedIgnoredSeed { budget: self.budget, depth: self.depth + 1 }.deserialize(deserializer)
+          }
+
+          fn visit_newtype_struct<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+            if self.depth >= MAX_LOG_VALUE_DEPTH {
+              return Err(de::Error::custom("ignored field exceeds maximum nesting depth"));
+            }
+            BoundedIgnoredSeed { budget: self.budget, depth: self.depth + 1 }.deserialize(deserializer)
+          }
+
+          fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            if self.depth >= MAX_LOG_VALUE_DEPTH {
+              return Err(de::Error::custom("ignored field exceeds maximum nesting depth"));
+            }
+            self.budget.charge(LOG_VALUE_BASE_BYTES)?;
+            while seq.next_element_seed(BoundedIgnoredSeed { budget: self.budget, depth: self.depth + 1 })?.is_some() {}
+            Ok(())
+          }
+
+          fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            if self.depth >= MAX_LOG_VALUE_DEPTH {
+              return Err(de::Error::custom("ignored field exceeds maximum nesting depth"));
+            }
+            self.budget.charge(LOG_VALUE_BASE_BYTES)?;
+            while map.next_key_seed(BoundedIgnoredSeed { budget: self.budget, depth: self.depth + 1 })?.is_some() {
+              map.next_value_seed(BoundedIgnoredSeed { budget: self.budget, depth: self.depth + 1 })?;
+            }
+            Ok(())
           }
         }
 
@@ -1019,7 +1134,7 @@ impl<'de> Deserialize<'de> for Message {
         let (mut sn, mut ts, mut name, mut kind, mut level, mut args) = (None, None, None, None, None, None);
         let (mut bindings, mut trace_id, mut span_id, mut trace_flags, mut span_name, mut span_names) = (None, None, None, None, None, None);
 
-        while let Some(field) = map.next_key::<Field>()? {
+        while let Some(field) = map.next_key_seed(MessageFieldSeed { budget: &mut budget })? {
           match field {
             Field::Sn => {
               if sn.is_some() {
@@ -1095,7 +1210,7 @@ impl<'de> Deserialize<'de> for Message {
               span_names = Some(map.next_value_seed(OptionSeed(SpanNamesSeed { budget: &mut budget }))?);
             }
             Field::Ignore => {
-              let _ = map.next_value::<de::IgnoredAny>()?;
+              map.next_value_seed(BoundedIgnoredSeed { budget: &mut budget, depth: 0 })?;
             }
           }
         }
