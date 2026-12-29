@@ -594,11 +594,7 @@ impl AsRef<str> for EffectLabel {
     self.as_str()
   }
 }
-impl fmt::Debug for EffectLabel {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    fmt::Debug::fmt(self.as_str(), f)
-  }
-}
+impl_debug! { EffectLabel: |s, f| fmt::Debug::fmt(s.as_str(), f); }
 impl fmt::Display for EffectLabel {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.write_str(self.as_str())

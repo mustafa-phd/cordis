@@ -3354,3 +3354,178 @@ async fn async_coordinator_cancellation_cleans_up_waiter_and_in_flight_state() -
 
   Ok(())
 }
+
+#[tokio::test]
+async fn checked_async_and_scoped_services_activate_and_enforce_runtime_check() -> Result<(), CoreError> {
+  fn allow_meta(ctx: &Context) -> bool {
+    ctx.meta::<bool>("allow").as_deref().copied().unwrap_or(false)
+  }
+
+  struct CheckedAsyncLazy(&'static str);
+  impl Service for CheckedAsyncLazy {
+    const NAME: &'static str = "checked_di.async_lazy";
+    type Metadata = ();
+    const HAS_CHECK: bool = true;
+    fn check(&self, dependent_ctx: &Context) -> bool {
+      allow_meta(dependent_ctx)
+    }
+  }
+
+  struct CheckedAsyncScoped(usize);
+  impl Service for CheckedAsyncScoped {
+    const NAME: &'static str = "checked_di.async_scoped";
+    type Metadata = ();
+    const HAS_CHECK: bool = true;
+    fn check(&self, dependent_ctx: &Context) -> bool {
+      allow_meta(dependent_ctx)
+    }
+  }
+
+  struct CheckedScoped(usize);
+  impl Service for CheckedScoped {
+    const NAME: &'static str = "checked_di.scoped";
+    type Metadata = ();
+    const HAS_CHECK: bool = true;
+    fn check(&self, dependent_ctx: &Context) -> bool {
+      allow_meta(dependent_ctx)
+    }
+  }
+
+  struct CheckedSyncLazy;
+  impl Service for CheckedSyncLazy {
+    const NAME: &'static str = "checked_di.sync_lazy";
+    type Metadata = ();
+    const HAS_CHECK: bool = true;
+    fn check(&self, dependent_ctx: &Context) -> bool {
+      allow_meta(dependent_ctx)
+    }
+  }
+
+  const ASYNC_ALIAS: &str = "checked_di.async_alias";
+  const SCOPED_ALIAS: &str = "checked_di.scoped_alias";
+
+  let root = Context::new();
+  let _d1 = root.provide_lazy_async::<CheckedAsyncLazy, _, _>(|_| async { Ok(Arc::new(CheckedAsyncLazy("ok"))) })?;
+  let _d2 = root.provide_scoped_async::<CheckedAsyncScoped, _, _>(|_| async { Ok(Arc::new(CheckedAsyncScoped(11))) })?;
+  let _d3 = root.provide_scoped::<CheckedScoped, _>(|_| Ok(Arc::new(CheckedScoped(22))))?;
+  let _d4 = root.provide_named_alias(ASYNC_ALIAS, CheckedAsyncLazy::NAME)?;
+  let _d5 = root.provide_named_alias(SCOPED_ALIAS, CheckedScoped::NAME)?;
+  let _d6 = root.provide_lazy::<CheckedSyncLazy, _>(|_| Ok(Arc::new(CheckedSyncLazy)))?;
+
+  let inj = Inject::empty().require::<CheckedAsyncLazy>().require::<CheckedAsyncScoped>().require::<CheckedScoped>().with_name(ASYNC_ALIAS).with_name(SCOPED_ALIAS);
+
+  // Mount both allowed and denied fibers before CheckedAsyncLazy is materialized/promoted:
+  // neither deadlocks in Pending, and both report FiberSnapshot::Active.
+  let allowed_ctx = root.extend_with("allow", true);
+  let denied_ctx = root.extend_with("allow", false);
+  let allowed_fiber = allowed_ctx.inject(inj.clone(), |_| Ok(EffectOutput::None))?;
+  let denied_fiber = denied_ctx.inject(inj, |_| Ok(EffectOutput::None))?;
+  allowed_fiber.await_active().await?;
+  denied_fiber.await_active().await?;
+  assert_eq!(allowed_fiber.snapshot(), FiberSnapshot::Active);
+  assert_eq!(denied_fiber.snapshot(), FiberSnapshot::Active);
+
+  // Runtime Service::check enforcement on denied fiber returns NotProvided for async, scoped, and aliased slots.
+  let dc = denied_fiber.ctx();
+  let dc_scope = dc.with_child_scope();
+  assert_eq!(dc_scope.service_async::<CheckedAsyncScoped>().await.unwrap_err(), CoreError::NotProvided(CheckedAsyncScoped::NAME.into()));
+  assert_eq!(dc_scope.service::<CheckedScoped>().unwrap_err(), CoreError::NotProvided(CheckedScoped::NAME.into()));
+  assert_eq!(dc_scope.service_named::<CheckedScoped>(SCOPED_ALIAS).unwrap_err(), CoreError::NotProvided(SCOPED_ALIAS.into()));
+  assert_eq!(dc.service_named_async::<CheckedAsyncLazy>(ASYNC_ALIAS).await.unwrap_err(), CoreError::NotProvided(ASYNC_ALIAS.into()));
+  assert_eq!(dc.service_async::<CheckedAsyncLazy>().await.unwrap_err(), CoreError::NotProvided(CheckedAsyncLazy::NAME.into()));
+
+  // Allowed fiber resolves all checked async, scoped, and aliased services cleanly.
+  let ac = allowed_fiber.ctx();
+  assert_eq!(ac.service_async::<CheckedAsyncLazy>().await?.0, "ok");
+  assert_eq!(ac.service_named_async::<CheckedAsyncLazy>(ASYNC_ALIAS).await?.0, "ok");
+  let ac_scope = ac.with_child_scope();
+  assert_eq!(ac_scope.service_async::<CheckedAsyncScoped>().await?.0, 11);
+  assert_eq!(ac_scope.service::<CheckedScoped>()?.0, 22);
+  assert_eq!(ac_scope.service_named::<CheckedScoped>(SCOPED_ALIAS)?.0, 22);
+
+  // Synchronous checked Lazy still evaluates Service::check during lookup_slot.
+  let sync_denied = denied_ctx.inject(Inject::empty().require::<CheckedSyncLazy>(), |_| Ok(EffectOutput::None))?;
+  root.flush().await;
+  assert_eq!(sync_denied.snapshot(), FiberSnapshot::Pending { missing: vec![CheckedSyncLazy::NAME.into()] });
+
+  let sync_allowed = allowed_ctx.inject(Inject::empty().require::<CheckedSyncLazy>(), |_| Ok(EffectOutput::None))?;
+  sync_allowed.await_active().await?;
+  assert_eq!(sync_allowed.snapshot(), FiberSnapshot::Active);
+
+  Ok(())
+}
+
+#[tokio::test]
+async fn promote_lazy_slot_notifies_direct_watchers_and_respects_provider_readiness() -> Result<(), CoreError> {
+  struct PromoLazy(&'static str);
+  impl Service for PromoLazy {
+    const NAME: &'static str = "promo.lazy";
+    type Metadata = ();
+  }
+
+  struct PromoAsyncLazy(&'static str);
+  impl Service for PromoAsyncLazy {
+    const NAME: &'static str = "promo.async_lazy";
+    type Metadata = ();
+    const HAS_CHECK: bool = true;
+    fn check(&self, dependent_ctx: &Context) -> bool {
+      dependent_ctx.meta::<bool>("allow").as_deref().copied().unwrap_or(false)
+    }
+  }
+
+  struct PromoAlias;
+  impl Service for PromoAlias {
+    const NAME: &'static str = "promo.alias";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+  let s_cb = Arc::clone(&seen);
+  let _dw = root.on_service(move |ev| {
+    s_cb.lock().unwrap().push(ev.name.clone());
+    Ok(())
+  })?;
+
+  let _d_lazy = root.provide_lazy::<PromoLazy, _>(|_| Ok(Arc::new(PromoLazy("v1"))))?;
+  let _d_alias = root.provide_alias::<PromoAlias>(PromoLazy::NAME)?;
+  let _d_alazy = root.provide_lazy_async::<PromoAsyncLazy, _, _>(|_| async { Ok(Arc::new(PromoAsyncLazy("v2"))) })?;
+  seen.lock().unwrap().clear();
+
+  // Direct fiber watcher on PromoLazy (kept pending by an unsatisfied companion dep, then checked after promotion).
+  // Promote PromoLazy: direct service event fires for PromoLazy before PromoAlias.
+  assert_eq!(root.service::<PromoLazy>()?.0, "v1");
+  assert_eq!(seen.lock().unwrap().as_slice(), &[PromoLazy::NAME.to_owned(), PromoAlias::NAME.to_owned()]);
+  seen.lock().unwrap().clear();
+
+  // Promote PromoAsyncLazy via root: direct watcher on PromoAsyncLazy wakes up and receives the change event.
+  let denied_fiber = root.extend_with("allow", false).inject(Inject::empty().require::<PromoAsyncLazy>(), |_| Ok(EffectOutput::None))?;
+  denied_fiber.await_active().await?;
+  assert_eq!(denied_fiber.snapshot(), FiberSnapshot::Active);
+
+  let allowed_root = root.extend_with("allow", true);
+  assert_eq!(allowed_root.service_async::<PromoAsyncLazy>().await?.0, "v2");
+  root.flush().await;
+  // Direct service event fired for PromoAsyncLazy, and denied_fiber was re-evaluated (now Pending because Eager check fails).
+  assert_eq!(seen.lock().unwrap().as_slice(), &[PromoAsyncLazy::NAME.to_owned()]);
+  assert_eq!(denied_fiber.snapshot(), FiberSnapshot::Pending { missing: vec![PromoAsyncLazy::NAME.into()] });
+
+  // Promotion while provider fiber is not ready must NOT notify direct watchers.
+  seen.lock().unwrap().clear();
+  struct UnreadyLazy;
+  impl Service for UnreadyLazy {
+    const NAME: &'static str = "promo.unready_lazy";
+    type Metadata = ();
+  }
+  let provider = root.use_component(Component::new(|ctx| {
+    let _d = ctx.provide_lazy::<UnreadyLazy, _>(|_| Ok(Arc::new(UnreadyLazy)))?;
+    // Materialize while this provider fiber is still Loading (not ready).
+    let _ = ctx.service::<UnreadyLazy>()?;
+    Ok(EffectOutput::None)
+  }))?;
+  provider.await_active().await?;
+  // Only the post-activation readiness notification (not the mid-Loading promotion) should have fired.
+  assert_eq!(seen.lock().unwrap().iter().filter(|n| n.as_str() == UnreadyLazy::NAME).count(), 1);
+
+  Ok(())
+}

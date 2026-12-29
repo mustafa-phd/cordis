@@ -224,8 +224,8 @@ impl<'de> Deserialize<'de> for SchemaType {
   }
 }
 macro_rules! builder_setters {
-  ($($m:ident($($arg:ident: $ty:ty),*) => $field:ident = $val:expr;)+) => {
-    $(pub fn $m(mut self $(, $arg: $ty)*) -> Self { self.$field = $val; self })+
+  ($($m:ident($($arg:ident: $ty:ty),*) => $($field:ident).+ = $val:expr;)+) => {
+    $(pub fn $m(mut self $(, $arg: $ty)*) -> Self { self.$($field).+ = $val; self })+
   };
 }
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -281,29 +281,13 @@ struct SeqBounds {
 }
 macro_rules! seq_builder_setters {
   () => {
-    pub fn min_items(mut self, min: usize) -> Self {
-      self.bounds.min_items = Some(min);
-      self
-    }
-    pub fn max_items(mut self, max: usize) -> Self {
-      self.bounds.max_items = Some(max);
-      self
-    }
-    pub fn unique_items(mut self, unique: bool) -> Self {
-      self.bounds.unique_items = unique;
-      self
-    }
-    pub fn contains(mut self, schema: SchemaType) -> Self {
-      self.bounds.contains = Some(Box::new(schema));
-      self
-    }
-    pub fn min_contains(mut self, min: usize) -> Self {
-      self.bounds.min_contains = Some(min);
-      self
-    }
-    pub fn max_contains(mut self, max: usize) -> Self {
-      self.bounds.max_contains = Some(max);
-      self
+    builder_setters! {
+      min_items(min: usize) => bounds.min_items = Some(min);
+      max_items(max: usize) => bounds.max_items = Some(max);
+      unique_items(unique: bool) => bounds.unique_items = unique;
+      contains(schema: SchemaType) => bounds.contains = Some(Box::new(schema));
+      min_contains(min: usize) => bounds.min_contains = Some(min);
+      max_contains(max: usize) => bounds.max_contains = Some(max);
     }
   };
 }
@@ -315,16 +299,8 @@ pub struct ArrayBuilder {
 impl ArrayBuilder {
   seq_builder_setters!();
   pub fn build(self) -> SchemaType {
-    let b = self.bounds;
-    SchemaType::new(SchemaKind::Array {
-      items: Box::new(self.items),
-      max_items: b.max_items,
-      min_items: b.min_items,
-      unique_items: b.unique_items,
-      contains: b.contains,
-      min_contains: b.min_contains,
-      max_contains: b.max_contains,
-    })
+    let SeqBounds { min_items, max_items, unique_items, contains, min_contains, max_contains } = self.bounds;
+    SchemaType::new(SchemaKind::Array { items: Box::new(self.items), max_items, min_items, unique_items, contains, min_contains, max_contains })
   }
 }
 #[derive(Debug, Clone)]
@@ -341,17 +317,8 @@ impl TupleBuilder {
   }
   seq_builder_setters!();
   pub fn build(self) -> SchemaType {
-    let b = self.bounds;
-    SchemaType::new(SchemaKind::Tuple {
-      prefix_items: self.prefix_items,
-      rest: self.rest,
-      min_items: b.min_items,
-      max_items: b.max_items,
-      unique_items: b.unique_items,
-      contains: b.contains,
-      min_contains: b.min_contains,
-      max_contains: b.max_contains,
-    })
+    let SeqBounds { min_items, max_items, unique_items, contains, min_contains, max_contains } = self.bounds;
+    SchemaType::new(SchemaKind::Tuple { prefix_items: self.prefix_items, rest: self.rest, min_items, max_items, unique_items, contains, min_contains, max_contains })
   }
 }
 #[derive(Debug, Clone)]
@@ -658,32 +625,13 @@ impl SchemaType {
         let ev = one_of.as_ref().map(|vs| V::Array(vs.iter().cloned().map(V::String).collect()));
         push_opts(out, [("minLength", mn.map(il)), ("maxLength", mx.map(il)), ("format", format.map(|f| V::String(f.as_str().into()))), ("enum", ev)]);
       }
-      SchemaKind::Array { items: it, max_items: mx, min_items: mn, unique_items: uq, contains: ct, min_contains: mnc, max_contains: mxc } => push_opts(
-        out,
-        [
-          ("items", Some(em.node(it, depth + 1))),
-          ("minItems", mn.map(il)),
-          ("maxItems", mx.map(il)),
-          ("uniqueItems", uq.then_some(V::Bool(true))),
-          ("contains", ct.as_deref().map(|s| em.node(s, depth + 1))),
-          ("minContains", mnc.map(il)),
-          ("maxContains", mxc.map(il)),
-        ],
-      ),
+      SchemaKind::Array { items: it, max_items: mx, min_items: mn, unique_items: uq, contains: ct, min_contains: mnc, max_contains: mxc } => {
+        out.push(("items".into(), em.node(it, depth + 1)));
+        push_seq_bounds(out, em, depth, *mn, *mx, *uq, ct.as_deref(), *mnc, *mxc);
+      }
       SchemaKind::Tuple { prefix_items, rest, min_items, max_items, unique_items, contains, min_contains, max_contains } => {
-        push_opts(
-          out,
-          [
-            ("prefixItems", Some(em.build_seq(prefix_items, depth + 1))),
-            ("items", extra(rest.as_opt(), em)),
-            ("minItems", min_items.map(il)),
-            ("maxItems", max_items.map(il)),
-            ("uniqueItems", unique_items.then_some(V::Bool(true))),
-            ("contains", contains.as_deref().map(|s| em.node(s, depth + 1))),
-            ("minContains", min_contains.map(il)),
-            ("maxContains", max_contains.map(il)),
-          ],
-        );
+        push_opts(out, [("prefixItems", Some(em.build_seq(prefix_items, depth + 1))), ("items", extra(rest.as_opt(), em))]);
+        push_seq_bounds(out, em, depth, *min_items, *max_items, *unique_items, contains.as_deref(), *min_contains, *max_contains);
       }
       SchemaKind::Object { fields, additional, min_properties, max_properties, dependent_required: dr } => {
         let cap = fields.len().min(em.0);
@@ -743,21 +691,11 @@ impl SchemaType {
       SchemaKind::Not { inner } => out.push(("not".into(), em.node(inner, depth + 1))),
       SchemaKind::UnevaluatedProperties { inner, unevaluated } => {
         wrap_inner_if_colliding(inner, depth + 1, "unevaluatedProperties", em, out);
-        let val = match unevaluated {
-          ObjectAdditional::Closed => V::Bool(false),
-          ObjectAdditional::Open => V::Bool(true),
-          ObjectAdditional::Schema(s) => em.node(s, depth + 1),
-        };
-        out.push(("unevaluatedProperties".into(), val));
+        out.push(("unevaluatedProperties".into(), extra(unevaluated.as_opt(), em).unwrap_or(V::Bool(true))));
       }
       SchemaKind::UnevaluatedItems { inner, unevaluated } => {
         wrap_inner_if_colliding(inner, depth + 1, "unevaluatedItems", em, out);
-        let val = match unevaluated {
-          TupleRest::Closed => V::Bool(false),
-          TupleRest::Open => V::Bool(true),
-          TupleRest::Schema(s) => em.node(s, depth + 1),
-        };
-        out.push(("unevaluatedItems".into(), val));
+        out.push(("unevaluatedItems".into(), extra(unevaluated.as_opt(), em).unwrap_or(V::Bool(true))));
       }
       SchemaKind::Boolean | SchemaKind::String { .. } | SchemaKind::Defs { .. } => {}
     }
@@ -786,6 +724,24 @@ impl<'a> JsonSchemaEmitter<'a> {
     _ = items.iter().try_for_each(|it| (self.0 > 0).then(|| out.push(self.node(it, depth))));
     ConfigValue::Array(out)
   }
+}
+#[allow(clippy::too_many_arguments)]
+fn push_seq_bounds<'a>(
+  out: &mut Vec<(String, ConfigValue)>, em: &mut JsonSchemaEmitter<'a>, depth: usize, min_items: Option<usize>, max_items: Option<usize>, unique_items: bool, contains: Option<&'a SchemaType>,
+  min_contains: Option<usize>, max_contains: Option<usize>,
+) {
+  let il = |n: usize| ConfigValue::Int(i64::try_from(n).unwrap_or(i64::MAX));
+  push_opts(
+    out,
+    [
+      ("minItems", min_items.map(il)),
+      ("maxItems", max_items.map(il)),
+      ("uniqueItems", unique_items.then_some(ConfigValue::Bool(true))),
+      ("contains", contains.map(|s| em.node(s, depth + 1))),
+      ("minContains", min_contains.map(il)),
+      ("maxContains", max_contains.map(il)),
+    ],
+  );
 }
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn push_opts<const N: usize>(out: &mut Vec<(String, ConfigValue)>, items: [(&str, Option<ConfigValue>); N]) {

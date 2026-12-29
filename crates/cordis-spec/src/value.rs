@@ -20,13 +20,7 @@ static HASH_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 #[inline(never)]
 fn init_hash_seed() -> u64 {
   use std::sync::atomic::Ordering::Relaxed;
-  #[cfg(feature = "std")]
   let s = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0x9e37_79b9_7f4a_7c15_u64) | 1;
-  #[cfg(not(feature = "std"))]
-  let s = {
-    let stack = 0u64;
-    wymix(0xcbf2_9ce4_8422_2325 ^ (std::ptr::from_ref(&HASH_SEED) as usize as u64), (std::ptr::from_ref(&stack) as usize as u64) ^ 0x9e37_79b9_7f4a_7c15) | 1
-  };
   HASH_SEED.compare_exchange(0, s, Relaxed, Relaxed).unwrap_or_else(|e| e)
 }
 #[inline(always)]
@@ -35,16 +29,7 @@ pub(super) fn hash_seed() -> u64 {
   if s != 0 { s } else { init_hash_seed() }
 }
 pub(super) fn unique_hash_seed() -> u64 {
-  #[cfg(feature = "std")]
-  {
-    std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), hash_seed()) | 1
-  }
-  #[cfg(not(feature = "std"))]
-  {
-    static SALT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let n = SALT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    wymix(hash_seed(), n.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xa076_1d64_78bd_642f) | 1
-  }
+  std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), hash_seed()) | 1
 }
 #[cold]
 #[inline(never)]
@@ -99,16 +84,22 @@ impl SlotTable {
     t
   }
   #[inline(always)]
-  pub(super) fn lookup_slot(&self, hash: u64, mut eq: impl FnMut(usize) -> bool) -> Option<(usize, usize)> {
-    let (slots, tag, Some(mask)) = (&*self.0, ((hash >> 57) as u32) << 24, self.0.len().checked_sub(1)) else { return None };
+  fn probe<S, E>(&self, hash: u64, state: &mut S, mut on_step: impl FnMut(&mut S) -> Result<(), E>, mut eq: impl FnMut(usize, &mut S) -> Result<bool, E>) -> Result<Result<(usize, usize), usize>, E> {
+    let (slots, tag, Some(mask)) = (&*self.0, ((hash >> 57) as u32) << 24, self.0.len().checked_sub(1)) else { return Ok(Err(0)) };
     let mut pos = (hash as usize) & mask;
     loop {
+      on_step(state)?;
       match slots[pos] {
-        EMPTY_SLOT => return None,
-        s if (s & SLOT_TAG_MASK) == tag && eq((s & SLOT_IDX_MASK) as usize) => return Some((pos, (s & SLOT_IDX_MASK) as usize)),
+        EMPTY_SLOT => return Ok(Err(pos)),
+        s if (s & SLOT_TAG_MASK) == tag && eq((s & SLOT_IDX_MASK) as usize, state)? => return Ok(Ok((pos, (s & SLOT_IDX_MASK) as usize))),
         _ => pos = (pos + 1) & mask,
       }
     }
+  }
+  #[inline(always)]
+  pub(super) fn lookup_slot(&self, hash: u64, mut eq: impl FnMut(usize) -> bool) -> Option<(usize, usize)> {
+    let Ok(res) = self.probe::<(), std::convert::Infallible>(hash, &mut (), |_| Ok(()), |i, ()| Ok(eq(i)));
+    res.ok()
   }
   pub(super) fn replace_index(&mut self, hash: u64, old_idx: usize, new_idx: usize) {
     let Some(mask) = self.0.len().checked_sub(1) else { return };
@@ -138,31 +129,26 @@ impl SlotTable {
   }
   #[inline(always)]
   pub(super) fn lookup_or_empty(&self, hash: u64, mut eq: impl FnMut(usize) -> bool) -> Result<usize, usize> {
-    let (slots, tag, Some(mask)) = (&*self.0, ((hash >> 57) as u32) << 24, self.0.len().checked_sub(1)) else { return Err(0) };
-    let mut pos = (hash as usize) & mask;
-    loop {
-      match slots[pos] {
-        EMPTY_SLOT => return Err(pos),
-        s if (s & SLOT_TAG_MASK) == tag && eq((s & SLOT_IDX_MASK) as usize) => return Ok((s & SLOT_IDX_MASK) as usize),
-        _ => pos = (pos + 1) & mask,
-      }
-    }
+    let Ok(res) = self.probe::<(), std::convert::Infallible>(hash, &mut (), |_| Ok(()), |i, ()| Ok(eq(i)));
+    res.map(|(_, i)| i)
   }
   #[inline(always)]
-  pub(super) fn try_lookup_or_empty<E>(&self, hash: u64, steps: &mut usize, step_err: impl FnOnce() -> E, mut eq: impl FnMut(usize, &mut usize) -> Result<bool, E>) -> Result<Result<usize, usize>, E> {
-    let (slots, tag, Some(mask)) = (&*self.0, ((hash >> 57) as u32) << 24, self.0.len().checked_sub(1)) else { return Ok(Err(0)) };
-    let mut pos = (hash as usize) & mask;
-    loop {
-      if *steps == 0 {
-        return Err(step_err());
-      }
-      *steps -= 1;
-      match slots[pos] {
-        EMPTY_SLOT => return Ok(Err(pos)),
-        s if (s & SLOT_TAG_MASK) == tag && eq((s & SLOT_IDX_MASK) as usize, steps)? => return Ok(Ok((s & SLOT_IDX_MASK) as usize)),
-        _ => pos = (pos + 1) & mask,
-      }
-    }
+  pub(super) fn try_lookup_or_empty<E>(&self, hash: u64, steps: &mut usize, step_err: impl FnOnce() -> E, eq: impl FnMut(usize, &mut usize) -> Result<bool, E>) -> Result<Result<usize, usize>, E> {
+    let mut step_err = Some(step_err);
+    self
+      .probe(
+        hash,
+        steps,
+        |s| {
+          if *s == 0 {
+            return Err(step_err.take().unwrap()());
+          }
+          *s -= 1;
+          Ok(())
+        },
+        eq,
+      )
+      .map(|r| r.map(|(_, i)| i))
   }
 }
 thread_local! { static SERDE_STATE: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) }; }
