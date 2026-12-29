@@ -488,33 +488,28 @@ fn run_doctor_pass(
     Ok((_, None, errs)) if !errs.is_empty() => checks.push(dcheck("config", Fail, crate::yaml::format_yaml_errors(&cs, &errs))),
     Ok((val, mode_opt, _)) => {
       checks.push(dcheck("config", Pass, mode_opt.map_or_else(|| format!("parsed {cs}"), |m| format!("resolved {cs} (mode={m})"))));
-      let mut decl_entries = Vec::new();
-      collect_plugins(&val, &mut decl_entries);
-      for (id, name, decl, _) in decl_entries.into_iter().filter(|e| !e.3) {
-        if !name.starts_with("@cordisjs/") {
+      validate_decl_plugins(&val, |ev| match ev {
+        DeclCheckEvent::Disabled(_) => {}
+        DeclCheckEvent::Wasm(id, name, decl) => {
           validate_wasm_decl_entry(name, decl, |_, msg| checks.push(dcheck(&format!("manifest:{name}"), Fail, msg)));
           is_wasm_path(name).then(|| wasm_paths.push((id.map(String::from), String::from(name))));
-        } else {
-          if let Err(e) = validate_builtin_service_config(name, decl.get("config").unwrap_or(&ConfigValue::Null)) {
-            let check_name = format!("service:{name}");
-            if let Some(cap) = builtin_service_feature(name).filter(|c| !c.enabled) {
-              checks.push(dcheck_with_fix(
-                &check_name,
-                Fail,
-                format!("{name}: {e}"),
-                Some(format!("Rebuild cordis-cli with `--features {}` or `--features full-services`", cap.feature)),
-                Some(format!("cargo build -p cordis-cli --features {}", cap.feature)),
-                false,
-              ));
-            } else {
-              checks.push(dcheck(&check_name, Fail, format!("{name}: {e}")));
-            }
-          }
-          if let Err((_, msg)) = crate::include::parse_decl_intercepts(decl) {
-            checks.push(dcheck(&format!("manifest:{name}"), Fail, msg));
-          }
         }
-      }
+        DeclCheckEvent::Service(name, err, disabled_cap) => {
+          let check_name = format!("service:{name}");
+          checks.push(match disabled_cap {
+            Some(c) => dcheck_with_fix(
+              &check_name,
+              Fail,
+              format!("{name}: {err}"),
+              Some(format!("Rebuild cordis-cli with `--features {}` or `--features full-services`", c.feature)),
+              Some(format!("cargo build -p cordis-cli --features {}", c.feature)),
+              false,
+            ),
+            None => dcheck(&check_name, Fail, format!("{name}: {err}")),
+          });
+        }
+        DeclCheckEvent::Intercept(name, _, msg) => checks.push(dcheck(&format!("manifest:{name}"), Fail, msg)),
+      });
       resolved_value = Some(val);
     }
     Err((missing_file, e)) => {
@@ -647,24 +642,22 @@ pub fn run_wit_for_world_output(version: &str, world: &str, out_path: Option<&st
   write_file_atomic(path, content.as_bytes(), "WIT")?;
   Ok(CommandOutput::Status(format!("Wrote cordis:plugin@{v} WIT contract to {p} ({} bytes)", content.len())))
 }
-#[cfg(feature = "json")]
 pub fn run_schema_output(service: Option<&str>, out_path: Option<&str>) -> Result<CommandOutput, String> {
-  emit_schema_command_output(export_config_json_schema(service)?, out_path)
+  #[cfg(feature = "json")]
+  return emit_schema_command_output(export_config_json_schema(service)?, out_path);
+  #[cfg(not(feature = "json"))]
+  Err(((service, out_path), "`cordis schema` requires the `json` feature".into()).1)
 }
-#[cfg(not(feature = "json"))]
-pub fn run_schema_output(_service: Option<&str>, _out_path: Option<&str>) -> Result<CommandOutput, String> {
-  Err("`cordis schema` requires the `json` feature".into())
-}
-#[cfg(feature = "json")]
 pub fn run_schema_file_output(schema_path: &str, out_path: Option<&str>) -> Result<CommandOutput, String> {
-  let path = Path::new(schema_path);
-  let schema: SchemaType = serde_json::from_slice(&read_bounded_bytes(path, MAX_CONFIG_FILE_BYTES).map_err(|e| format!("read schema {schema_path}: {e}"))?)
-    .map_err(|e| format!("invalid SchemaType JSON {schema_path}: {e}"))?;
-  emit_schema_command_output(export_schema_type_json_schema(&schema, path.file_stem().and_then(|s| s.to_str()), None)?, out_path)
-}
-#[cfg(not(feature = "json"))]
-pub fn run_schema_file_output(_schema_path: &str, _out_path: Option<&str>) -> Result<CommandOutput, String> {
-  Err("`cordis schema --schema` requires the `json` feature".into())
+  #[cfg(feature = "json")]
+  {
+    let path = Path::new(schema_path);
+    let schema: SchemaType = serde_json::from_slice(&read_bounded_bytes(path, MAX_CONFIG_FILE_BYTES).map_err(|e| format!("read schema {schema_path}: {e}"))?)
+      .map_err(|e| format!("invalid SchemaType JSON {schema_path}: {e}"))?;
+    emit_schema_command_output(export_schema_type_json_schema(&schema, path.file_stem().and_then(|s| s.to_str()), None)?, out_path)
+  }
+  #[cfg(not(feature = "json"))]
+  Err(((schema_path, out_path), "`cordis schema --schema` requires the `json` feature".into()).1)
 }
 fn emit_manifest_json(subcmd: &str, val: &impl Serialize, pretty: bool) -> Result<CommandOutput, String> {
   #[cfg(feature = "json")]
@@ -703,25 +696,40 @@ pub fn run_manifest_output(action: &ManifestAction) -> Result<CommandOutput, Str
     }
   }
 }
-fn check_config_value(value: &ConfigValue, cfg_path: &str, diags: &mut Vec<CheckDiagnostic>) {
-  _ = extract_plugin_builds(value).inspect_err(|e| diags.push(fdiag("invalid_config", cfg_path, e.to_string())));
+enum DeclCheckEvent<'a> {
+  Disabled(&'a str),
+  Wasm(Option<&'a str>, &'a str, &'a ConfigValue),
+  Service(&'a str, String, Option<crate::config::BuiltinServiceFeature>),
+  Intercept(&'a str, &'static str, String),
+}
+fn validate_decl_plugins(value: &ConfigValue, mut on_event: impl FnMut(DeclCheckEvent<'_>)) {
   let mut entries = Vec::new();
   collect_plugins(value, &mut entries);
-  for (_, name, decl, disabled) in entries {
+  for (id, name, decl, disabled) in entries {
     if disabled {
-      _ = cordis_package_wasm::find_forbidden_native_extension(name).map(|_| validate_wasm_plugin_path(name).inspect_err(|e| diags.push(fdiag("plugin_policy", name, e.to_string()))));
-      continue;
-    }
-    if !name.starts_with("@cordisjs/") {
-      _ = validate_wasm_plugin_path(name).inspect_err(|e| diags.push(fdiag("plugin_policy", name, e.to_string())));
-      validate_wasm_decl_entry(name, decl, |kind, msg| diags.push(fdiag(kind, name, msg)));
+      on_event(DeclCheckEvent::Disabled(name));
+    } else if !name.starts_with("@cordisjs/") {
+      on_event(DeclCheckEvent::Wasm(id, name, decl));
     } else {
-      _ = validate_builtin_service_config(name, decl.get("config").unwrap_or(&ConfigValue::Null)).inspect_err(|e| {
-        diags.push(fdiag(if builtin_service_feature(name).is_some_and(|c| !c.enabled) { "feature_disabled" } else { "invalid_config" }, name, format!("{name}: {e}")));
-      });
-      _ = crate::include::parse_decl_intercepts(decl).inspect_err(|(code, msg)| diags.push(fdiag(if *code == "FEATURE_DISABLED" { "feature_disabled" } else { "invalid_config" }, name, msg.clone())));
+      _ = validate_builtin_service_config(name, decl.get("config").unwrap_or(&ConfigValue::Null))
+        .inspect_err(|e| on_event(DeclCheckEvent::Service(name, e.clone(), builtin_service_feature(name).filter(|c| !c.enabled))));
+      _ = crate::include::parse_decl_intercepts(decl).inspect_err(|(code, msg)| on_event(DeclCheckEvent::Intercept(name, code, msg.clone())));
     }
   }
+}
+fn check_config_value(value: &ConfigValue, cfg_path: &str, diags: &mut Vec<CheckDiagnostic>) {
+  _ = extract_plugin_builds(value).inspect_err(|e| diags.push(fdiag("invalid_config", cfg_path, e.to_string())));
+  validate_decl_plugins(value, |ev| match ev {
+    DeclCheckEvent::Disabled(name) => {
+      _ = cordis_package_wasm::find_forbidden_native_extension(name).map(|_| validate_wasm_plugin_path(name).inspect_err(|e| diags.push(fdiag("plugin_policy", name, e.to_string()))))
+    }
+    DeclCheckEvent::Wasm(_, name, decl) => {
+      _ = validate_wasm_plugin_path(name).inspect_err(|e| diags.push(fdiag("plugin_policy", name, e.to_string())));
+      validate_wasm_decl_entry(name, decl, |kind, msg| diags.push(fdiag(kind, name, msg)));
+    }
+    DeclCheckEvent::Service(name, err, disabled_cap) => diags.push(fdiag(if disabled_cap.is_some() { "feature_disabled" } else { "invalid_config" }, name, format!("{name}: {err}"))),
+    DeclCheckEvent::Intercept(name, code, msg) => diags.push(fdiag(if code == "FEATURE_DISABLED" { "feature_disabled" } else { "invalid_config" }, name, msg)),
+  });
 }
 fn build_env_doctor_check(result: Result<&CliEnvResult, &EnvError>) -> DoctorCheck {
   use CheckStatus::*;

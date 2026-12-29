@@ -222,18 +222,15 @@ impl fmt::Debug for WalkOptions {
       .finish()
   }
 }
+fn opt_arc_ptr_eq<T: ?Sized>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
+  match (a, b) {
+    (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+    (None, None) => true,
+    _ => false,
+  }
+}
 impl PartialEq for WalkOptions {
   fn eq(&self, other: &Self) -> bool {
-    let opt_ptr_eq = |a: Option<&WalkFilter>, b: Option<&WalkFilter>| match (a, b) {
-      (Some(x), Some(y)) => Arc::ptr_eq(x, y),
-      (None, None) => true,
-      _ => false,
-    };
-    let opt_cmp_eq = |a: Option<&WalkComparator>, b: Option<&WalkComparator>| match (a, b) {
-      (Some(x), Some(y)) => Arc::ptr_eq(x, y),
-      (None, None) => true,
-      _ => false,
-    };
     self.min_depth == other.min_depth
       && self.max_depth == other.max_depth
       && self.follow_symlinks == other.follow_symlinks
@@ -244,8 +241,8 @@ impl PartialEq for WalkOptions {
       && self.sort == other.sort
       && self.same_file_system == other.same_file_system
       && self.stat == other.stat
-      && opt_ptr_eq(self.filter_entry.as_ref(), other.filter_entry.as_ref())
-      && opt_cmp_eq(self.sort_by.as_ref(), other.sort_by.as_ref())
+      && opt_arc_ptr_eq(self.filter_entry.as_ref(), other.filter_entry.as_ref())
+      && opt_arc_ptr_eq(self.sort_by.as_ref(), other.sort_by.as_ref())
   }
 }
 impl Eq for WalkOptions {}

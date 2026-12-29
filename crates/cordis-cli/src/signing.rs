@@ -358,22 +358,19 @@ pub fn run_verify_ledger_at(ledger_path: &Path, sig_path: Option<&Path>, trust_k
 pub fn run_verify_wasm(o: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String> {
   ensure(!o.trust_keys.is_empty(), || "missing required `--trust-key <path>` to verify WASM signature".to_owned())?;
   let (wp, store) = (PathBuf::from(&o.wasm_path), load_trust_store_from_paths(&o.trust_keys, None)?);
-  let (bytes, manifest, sp, sig_bytes, missing_err) = if o.sig_path.is_none() && o.manifest_path.is_none() {
-    let bundle = cordis_package_wasm::read_confined_wasm_bundle(&wp, None, MAX_WASM_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_MANIFEST_FILE_BYTES).map_err(|e| format!("read wasm bundle: {e}"))?;
-    validate_wasm_component_header(Some(&wp), &bundle.wasm_bytes).map_err(|e| format!("invalid WASM component: {e}"))?;
-    let manifest = crate::wasm_host::decode_optional_sidecar(bundle.manifest_path.as_deref(), bundle.manifest_bytes.as_deref()).map_err(|e| format!("verify failed: {e}"))?.map(|(_, m)| m);
-    let sp = bundle.sig_path.unwrap_or_else(|| wasm_signature_sidecar_path(&wp));
-    let missing_err = format!("read sig: {}", WasmHostError::MissingSignature { path: sp.clone() });
-    (bundle.wasm_bytes, manifest, sp, bundle.sig_bytes, missing_err)
+  let sp = o.sig_path.as_deref().map_or_else(|| wasm_signature_sidecar_path(&wp), PathBuf::from);
+  let (bytes, manifest, sig_bytes, missing_err) = if o.sig_path.is_none() && o.manifest_path.is_none() {
+    let b = cordis_package_wasm::read_confined_wasm_bundle(&wp, None, MAX_WASM_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_MANIFEST_FILE_BYTES).map_err(|e| format!("read wasm bundle: {e}"))?;
+    validate_wasm_component_header(Some(&wp), &b.wasm_bytes).map_err(|e| format!("invalid WASM component: {e}"))?;
+    let m = crate::wasm_host::decode_optional_sidecar(b.manifest_path.as_deref(), b.manifest_bytes.as_deref()).map_err(|e| format!("verify failed: {e}"))?.map(|(_, m)| m);
+    (b.wasm_bytes, m, b.sig_bytes, format!("read sig: {}", WasmHostError::MissingSignature { path: sp.clone() }))
   } else {
-    let (bytes, manifest, sp) =
-      (read_valid_wasm(&wp)?, load_sign_or_verify_manifest(&wp, o.manifest_path.as_deref())?, o.sig_path.as_deref().map_or_else(|| wasm_signature_sidecar_path(&wp), PathBuf::from));
     let (sig_bytes, missing_err) = match read_bounded_bytes(&sp, MAX_SIGNATURE_FILE_BYTES) {
       Ok(sb) => (Some(sb), String::new()),
-      Err(err) if err.kind() == std::io::ErrorKind::NotFound && o.sig_path.is_none() => (None, format!("read sig: {err}")),
-      Err(err) => return Err(format!("read sig: {err}")),
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound && o.sig_path.is_none() => (None, format!("read sig: {e}")),
+      Err(e) => return Err(format!("read sig: {e}")),
     };
-    (bytes, manifest, sp, sig_bytes, missing_err)
+    (read_valid_wasm(&wp)?, load_sign_or_verify_manifest(&wp, o.manifest_path.as_deref())?, sig_bytes, missing_err)
   };
   let env = crate::wasm_host::decode_bundle_envelope(sig_bytes.as_deref(), manifest.as_ref()).map_err(|e| format!("invalid sig: {e}"))?.ok_or(missing_err)?;
   let expected_name = resolve_wasm_plugin_name_with_manifest(&wp, o.plugin_name.as_deref(), manifest.as_ref(), None);

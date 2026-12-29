@@ -164,6 +164,29 @@ macro_rules! unsup_handle_methods {
     $(fn $name(&self) -> BoxFuture<'_, FsResult<()>> { unsup_handle(stringify!($name)) })+
   };
 }
+async fn write_vectored_chunks<F, Fut>(offset: u64, bufs: Vec<Vec<u8>>, mut step: F) -> FsResult<(usize, u64)>
+where
+  F: FnMut(u64, Vec<u8>) -> Fut,
+  Fut: std::future::Future<Output = FsResult<(usize, u64)>>,
+{
+  if bufs.iter().all(Vec::is_empty) {
+    return step(offset, Vec::new()).await;
+  }
+  let (mut pos, mut total) = (offset, 0usize);
+  for buf in bufs {
+    if buf.is_empty() {
+      continue;
+    }
+    let len = buf.len();
+    let (n, next) = step(pos, buf).await?;
+    total = total.saturating_add(n);
+    pos = next;
+    if n < len {
+      break;
+    }
+  }
+  Ok((total, pos))
+}
 pub trait FileHandle: Send + Sync {
   fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'_, FsResult<Vec<u8>>>;
   fn read_vectored_at(&self, offset: u64, lens: Vec<usize>) -> BoxFuture<'_, FsResult<Vec<Vec<u8>>>> {
@@ -198,23 +221,14 @@ pub trait FileHandle: Send + Sync {
   fn write_at(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<usize>>;
   fn write_vectored_at(&self, offset: u64, bufs: Vec<Vec<u8>>) -> BoxFuture<'_, FsResult<usize>> {
     Box::pin(async move {
-      if bufs.iter().all(Vec::is_empty) {
-        return self.write_at(offset, Vec::new()).await;
-      }
-      let (mut pos, mut total) = (offset, 0usize);
-      for buf in bufs {
-        if buf.is_empty() {
-          continue;
-        }
-        let len = buf.len();
-        let n = self.write_at(pos, buf).await?;
-        total = total.saturating_add(n);
-        pos = pos.saturating_add(n as u64);
-        if n < len {
-          break;
-        }
-      }
-      Ok(total)
+      Ok(
+        write_vectored_chunks(offset, bufs, |pos, buf| async move {
+          let n = self.write_at(pos, buf).await?;
+          Ok((n, pos.saturating_add(n as u64)))
+        })
+        .await?
+        .0,
+      )
     })
   }
   fn append_write(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<(usize, u64)>> {
@@ -224,25 +238,7 @@ pub trait FileHandle: Send + Sync {
     })
   }
   fn append_write_vectored(&self, offset: u64, bufs: Vec<Vec<u8>>) -> BoxFuture<'_, FsResult<(usize, u64)>> {
-    Box::pin(async move {
-      if bufs.iter().all(Vec::is_empty) {
-        return self.append_write(offset, Vec::new()).await;
-      }
-      let (mut cur, mut total) = (offset, 0usize);
-      for buf in bufs {
-        if buf.is_empty() {
-          continue;
-        }
-        let len = buf.len();
-        let (n, next) = self.append_write(cur, buf).await?;
-        total = total.saturating_add(n);
-        cur = next;
-        if n < len {
-          break;
-        }
-      }
-      Ok((total, cur))
-    })
+    Box::pin(write_vectored_chunks(offset, bufs, move |pos, buf| self.append_write(pos, buf)))
   }
   fn truncate(&self, len: u64) -> BoxFuture<'_, FsResult<()>>;
   fn stat(&self) -> BoxFuture<'_, FsResult<Stats>>;

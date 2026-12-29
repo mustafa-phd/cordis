@@ -581,44 +581,41 @@ fn server_host_and_tls_from_tree(tree: &[ConfigValue]) -> (String, bool) {
   (host, tls)
 }
 #[cfg(feature = "server")]
-pub fn resolve_dev_server_urls_from_tree(tree: &[ConfigValue], port: u16) -> DevServerUrls {
+fn resolve_dev_server_urls_inner(tree: &[ConfigValue], port: u16, probe_lan: bool) -> DevServerUrls {
   let (host, tls) = server_host_and_tls_from_tree(tree);
-  let lan_ips = match host.as_str() {
-    "0.0.0.0" => detect_lan_ips(true, false),
-    "::" | "[::]" => detect_lan_ips(true, true),
+  let lan_ips = match (probe_lan, host.as_str()) {
+    (true, "0.0.0.0") => detect_lan_ips(true, false),
+    (true, "::" | "[::]") => detect_lan_ips(true, true),
     _ => Vec::new(),
   };
   resolve_dev_server_urls_with_lan_ips(&host, tls, port, &lan_ips)
 }
 #[cfg(feature = "server")]
+pub fn resolve_dev_server_urls_from_tree(tree: &[ConfigValue], port: u16) -> DevServerUrls {
+  resolve_dev_server_urls_inner(tree, port, true)
+}
+#[cfg(feature = "server")]
 #[doc(hidden)]
 pub fn resolve_dev_server_url_from_tree(tree: &[ConfigValue], port: u16) -> String {
-  let (host, tls) = server_host_and_tls_from_tree(tree);
-  resolve_dev_server_urls_with_lan_ips(&host, tls, port, &[]).local
+  resolve_dev_server_urls_inner(tree, port, false).local
+}
+fn active_dev_server_urls_inner(rt: &NativeRuntime, probe_lan: bool) -> Option<DevServerUrls> {
+  #[cfg(feature = "server")]
+  {
+    let srv = rt.ctx().get_named::<cordis_server::Server>("std:server")?;
+    Some(resolve_dev_server_urls_inner(&rt.include().effective_tree(), srv.port(), probe_lan))
+  }
+  #[cfg(not(feature = "server"))]
+  {
+    let _ = (rt, probe_lan);
+    None
+  }
 }
 fn active_dev_server_urls(rt: &NativeRuntime) -> Option<DevServerUrls> {
-  #[cfg(feature = "server")]
-  {
-    let srv = rt.ctx().get_named::<cordis_server::Server>("std:server")?;
-    Some(resolve_dev_server_urls_from_tree(&rt.include().effective_tree(), srv.port()))
-  }
-  #[cfg(not(feature = "server"))]
-  {
-    let _ = rt;
-    None
-  }
+  active_dev_server_urls_inner(rt, true)
 }
 fn active_dev_server_url(rt: &NativeRuntime) -> Option<String> {
-  #[cfg(feature = "server")]
-  {
-    let srv = rt.ctx().get_named::<cordis_server::Server>("std:server")?;
-    Some(resolve_dev_server_url_from_tree(&rt.include().effective_tree(), srv.port()))
-  }
-  #[cfg(not(feature = "server"))]
-  {
-    let _ = rt;
-    None
-  }
+  active_dev_server_urls_inner(rt, false).map(|u| u.local)
 }
 fn spawn_tty_shortcut_reader() -> mpsc::Receiver<DevShortcut> {
   let (tx, rx) = mpsc::channel(16);
