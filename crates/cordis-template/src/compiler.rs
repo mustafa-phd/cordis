@@ -12,8 +12,8 @@ use cordis_ssr::{
   scan_html_attr_with, scan_markup_decl, scan_tag_open_with, scan_unquoted_bytes, write_escaped_attr,
 };
 use std::{borrow::Cow, cell::Cell, collections::BTreeMap};
-#[allow(clippy::type_complexity)]
-fn split_frontmatter_with_offset(src: &str) -> Result<(Option<(&str, usize)>, &str, usize), TemplateError> {
+type FrontmatterSplit<'a> = (Option<(&'a str, usize)>, &'a str, usize);
+fn split_frontmatter_with_offset(src: &str) -> Result<FrontmatterSplit<'_>, TemplateError> {
   let pos = if src.as_bytes().starts_with(&[0xEF, 0xBB, 0xBF]) { 3 } else { 0 };
   let rest = &src[pos..];
   let mut lines = rest.split_inclusive('\n');

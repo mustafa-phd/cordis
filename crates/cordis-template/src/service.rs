@@ -272,11 +272,11 @@ impl TemplateService {
     self.has_async_slots.load(AtomicOrdering::Acquire)
   }
   #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn resolve_render_head(&self, ctx: Option<&CordisContext>) -> Option<Scoped<RenderHead>> {
+  fn resolve_render_head(&self, ctx: Option<&CordisContext>) -> Option<Scoped<RenderHead>> {
     ctx.and_then(|c| c.get_named::<RenderHead>("std:ssr")).or_else(|| self.render_head.load_full().map(|h| (*h).clone()))
   }
   #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn resolve_slot_resolver(&self, ctx: Option<&CordisContext>) -> Option<TemplateSlotResolverService> {
+  fn resolve_slot_resolver(&self, ctx: Option<&CordisContext>) -> Option<TemplateSlotResolverService> {
     ctx.and_then(|c| c.get_named::<TemplateSlotResolverService>(SERVICE_TEMPLATE_SLOT_RESOLVER)).map(|s| (*s).clone()).or_else(|| self.slot_resolver.load_full().map(|r| (*r).clone()))
   }
   pub fn auto_detect_bots(&self) -> bool {
@@ -586,7 +586,7 @@ impl TemplateService {
     }
   }
   #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn resolve_with_context(&self, path: &Path, namespace: Option<&Path>, opts: RenderOptions) -> Result<(Arc<CompiledTemplate>, RenderContext), TemplateError> {
+  fn resolve_with_context(&self, path: &Path, namespace: Option<&Path>, opts: RenderOptions) -> Result<(Arc<CompiledTemplate>, RenderContext), TemplateError> {
     let entry = TemplateCache::resolve_for_render_cached(&self.cache, &self.resolved, path, namespace)?;
     Ok((Arc::clone(&entry.tpl), self.entry_render_context_with_opts(&entry, namespace, opts)))
   }

@@ -48,6 +48,7 @@ type FlatPaths = HashMap<Arc<str>, (Blake3Hash, Arc<Path>)>;
 type HashPathTable = HashMap<Blake3Hash, Option<Arc<Path>>>;
 type PlanCallEntry = (u32, Option<Box<[u8]>>, Option<Box<[u8]>>);
 type PlanNode = (Arc<CompiledTemplate>, Arc<ExecProgram>, Option<Arc<Path>>, Vec<Option<PlanCallEntry>>);
+type ResolvedPlanCall<'a> = (&'a CompiledTemplate, &'a ExecProgram, Option<&'a Path>, u32, Option<&'a [u8]>, Option<&'a [u8]>);
 #[derive(Default)]
 pub(crate) struct ResolvedPlan {
   nodes: Vec<PlanNode>,
@@ -58,8 +59,7 @@ impl ResolvedPlan {
     self.nodes.first().filter(|n| std::ptr::eq(Arc::as_ptr(&n.0), tpl)).map(|n| (n.1.as_ref(), n.2.as_deref()))
   }
   #[inline]
-  #[allow(clippy::type_complexity)]
-  pub fn call(&self, node_idx: u32, call_idx: u32) -> Option<(&CompiledTemplate, &ExecProgram, Option<&Path>, u32, Option<&[u8]>, Option<&[u8]>)> {
+  pub fn call(&self, node_idx: u32, call_idx: u32) -> Option<ResolvedPlanCall<'_>> {
     let (child_idx, pm, sm) = self.nodes[node_idx as usize].3.get(call_idx as usize)?.as_ref()?;
     let c = &self.nodes[*child_idx as usize];
     Some((c.0.as_ref(), c.1.as_ref(), c.2.as_deref(), *child_idx, pm.as_deref(), sm.as_deref()))
