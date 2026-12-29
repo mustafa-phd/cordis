@@ -534,3 +534,208 @@ async fn builtin_tracing_middleware_reports_structured_records_and_respects_conf
 
   dispose(&ctx).await;
 }
+
+#[tokio::test]
+async fn tracing_background_writer_formats_filters_flushes_and_handles_backpressure() {
+  use std::io::Write;
+  use std::sync::atomic::Ordering;
+  use std::sync::mpsc;
+  use std::time::Duration;
+
+  struct VecWriter(Arc<Mutex<Vec<u8>>>);
+  impl Write for VecWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+      self.0.lock().unwrap().extend_from_slice(buf);
+      Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+      Ok(())
+    }
+  }
+
+  let (ctx, srv) = crate::common::in_mem(cordis_server::ServerConfig { request_id_header: Some("x-request-id".into()), ..cordis_server::ServerConfig::default() });
+  srv
+    .get_async(&ctx, "/healthz", |_, res| async move {
+      res.text("ok");
+      Ok(())
+    })
+    .unwrap();
+  srv
+    .get_async(&ctx, "/items/:id", |req, res| async move {
+      res.text(req.param("id").unwrap_or("-").to_owned());
+      Ok(())
+    })
+    .unwrap();
+  srv.get_async(&ctx, "/err", |_, _| async move { Err(ServerError::bad_request("bad")) }).unwrap();
+  srv
+    .get_async(&ctx, "/boom", |_, _| async move {
+      panic!("writer-panic");
+    })
+    .unwrap();
+
+  // Part A: exact formatting, skip_paths, min_level, disabled config, and clean flush on dispose
+  let out = Arc::new(Mutex::new(Vec::new()));
+  let (handle, dropped) = tracing::register_with_writer(&ctx, TracingConfig::new().with_skip_paths(["/healthz"]), VecWriter(Arc::clone(&out)), 64).unwrap();
+
+  let warn_out = Arc::new(Mutex::new(Vec::new()));
+  let (warn_handle, _) = tracing::register_with_writer(&ctx, TracingConfig::new().with_min_level(TraceLevel::Warn), VecWriter(Arc::clone(&warn_out)), 64).unwrap();
+
+  let disabled_out = Arc::new(Mutex::new(Vec::new()));
+  let (_disabled_handle, disabled_dropped) = tracing::register_with_writer(&ctx, TracingConfig::new().with_enabled(false), VecWriter(Arc::clone(&disabled_out)), 64).unwrap();
+
+  assert_eq!(srv.inject(cordis_server::Request::get("/healthz")).await.status, 200);
+  assert_eq!(srv.inject(cordis_server::Request::get("/items/42").with_header("x-request-id", "req-trace-42")).await.status, 200);
+  assert_eq!(srv.inject(cordis_server::Request::get("/err")).await.status, 400);
+  assert_eq!(srv.inject(cordis_server::Request::get("/boom")).await.status, 500);
+  assert_eq!(srv.inject(cordis_server::Request::get("/missing")).await.status, 404);
+
+  // Disposing flushes buffered lines and joins the background thread cleanly
+  handle.dispose();
+  warn_handle.dispose();
+
+  // Post-dispose request must not be logged
+  assert_eq!(srv.inject(cordis_server::Request::get("/items/99")).await.status, 200);
+
+  assert_eq!(dropped.load(Ordering::Acquire), 0);
+  assert_eq!(disabled_dropped.load(Ordering::Acquire), 0);
+  assert!(disabled_out.lock().unwrap().is_empty());
+
+  let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+  let lines: Vec<&str> = text.lines().collect();
+  assert_eq!(lines.len(), 4, "expected 4 lines, got: {lines:?}");
+  assert!(lines[0].starts_with("level=INFO method=GET path=/items/42 route=/items/:id status=200 latency_ms="), "line[0]={}", lines[0]);
+  assert!(lines[0].ends_with(" request_id=req-trace-42"), "line[0]={}", lines[0]);
+  assert!(lines[1].starts_with("level=WARN method=GET path=/err route=/err status=400 latency_ms="), "line[1]={}", lines[1]);
+  assert!(lines[1].contains(" request_id=req-"), "line[1]={}", lines[1]);
+  assert!(lines[2].starts_with("level=ERROR method=GET path=/boom route=/boom status=500 latency_ms="), "line[2]={}", lines[2]);
+  assert!(lines[3].starts_with("level=WARN method=GET path=/missing status=404 latency_ms="), "line[3]={}", lines[3]);
+  assert!(!lines[3].contains(" route="), "404 should omit route field: {}", lines[3]);
+
+  let warn_text = String::from_utf8(warn_out.lock().unwrap().clone()).unwrap();
+  let warn_lines: Vec<&str> = warn_text.lines().collect();
+  assert_eq!(warn_lines.len(), 3, "warn_lines={warn_lines:?}");
+  assert!(warn_lines.iter().all(|l| l.starts_with("level=WARN ") || l.starts_with("level=ERROR ")));
+
+  // Part B: backpressure drops via try_send without blocking workers
+  struct BlockingWriter {
+    entered_tx: Option<mpsc::Sender<()>>,
+    release_rx: Option<mpsc::Receiver<()>>,
+    buf: Arc<Mutex<Vec<u8>>>,
+  }
+  impl Write for BlockingWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+      if let Some(tx) = self.entered_tx.take() {
+        let _ = tx.send(());
+      }
+      if let Some(rx) = self.release_rx.take() {
+        let _ = rx.recv_timeout(Duration::from_secs(5));
+      }
+      self.buf.lock().unwrap().extend_from_slice(data);
+      Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+      Ok(())
+    }
+  }
+
+  let (entered_tx, entered_rx) = mpsc::channel();
+  let (release_tx, release_rx) = mpsc::channel();
+  let bp_buf = Arc::new(Mutex::new(Vec::new()));
+  let (bp_handle, bp_dropped) =
+    tracing::register_with_writer(&ctx, TracingConfig::new(), BlockingWriter { entered_tx: Some(entered_tx), release_rx: Some(release_rx), buf: Arc::clone(&bp_buf) }, 2).unwrap();
+
+  // First request wakes the background thread and blocks inside BlockingWriter::write
+  assert_eq!(srv.inject(cordis_server::Request::get("/items/0")).await.status, 200);
+  entered_rx.recv_timeout(Duration::from_secs(5)).expect("background writer should enter write()");
+
+  // Enqueue 16 more requests while writer is blocked; must not block and must drop excess lines
+  for i in 1..=16 {
+    assert_eq!(srv.inject(cordis_server::Request::get(format!("/items/{i}"))).await.status, 200);
+  }
+  assert!(bp_dropped.load(Ordering::Acquire) >= 10, "expected dropped records under saturation, got {}", bp_dropped.load(Ordering::Acquire));
+
+  // Unblock writer and dispose cleanly
+  let _ = release_tx.send(());
+  bp_handle.dispose();
+  let bp_text = String::from_utf8(bp_buf.lock().unwrap().clone()).unwrap();
+  assert!(!bp_text.is_empty(), "buffered lines should flush before shutdown");
+
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
+async fn on_response_sync_provides_borrowed_view_isolates_panics_and_coexists_with_async_on_response() {
+  let (ctx, srv) = crate::common::in_mem(cordis_server::ServerConfig { request_id_header: Some("x-request-id".into()), ..cordis_server::ServerConfig::default() });
+  srv
+    .get_async(&ctx, "/users/:id", |req, res| async move {
+      res.set_header("x-custom", "sync-ok").text(req.param("id").unwrap_or("-").to_owned());
+      Ok(())
+    })
+    .unwrap();
+
+  // Panicking sync hook must not break response, subsequent sync hooks, or async hooks
+  srv
+    .on_response_sync(&ctx, |req, _info| {
+      if req.path() == "/users/panic" {
+        panic!("sync hook boom");
+      }
+    })
+    .unwrap();
+
+  type SyncEntry = (u16, String, Option<String>, Option<String>, Option<String>, Option<String>);
+  let sync_seen: Arc<Mutex<Vec<SyncEntry>>> = Arc::new(Mutex::new(Vec::new()));
+  let ss = Arc::clone(&sync_seen);
+  let sync_handle = srv
+    .on_response_sync(&ctx, move |req, info| {
+      let owned = info.to_owned_info();
+      assert_eq!(owned.status(), info.status());
+      assert_eq!(owned.status_code(), info.status_code());
+      assert_eq!(owned.path(), info.path());
+      assert_eq!(owned.matched_route(), info.matched_route());
+      assert_eq!(owned.request_id(), info.request_id());
+      let _ = (info.latency(), info.headers().len());
+      ss.lock().unwrap().push((
+        info.status(),
+        info.path().to_owned(),
+        info.matched_route().map(str::to_owned),
+        info.request_id().map(str::to_owned),
+        info.header("x-custom").map(|v| v.into_owned()),
+        req.param("id").map(str::to_owned),
+      ));
+    })
+    .unwrap();
+
+  let async_seen: Arc<Mutex<Vec<(u16, String)>>> = Arc::new(Mutex::new(Vec::new()));
+  let as_seen = Arc::clone(&async_seen);
+  srv
+    .on_response(&ctx, move |_req, info| {
+      let as_seen = Arc::clone(&as_seen);
+      async move {
+        as_seen.lock().unwrap().push((info.status(), info.path().to_owned()));
+      }
+    })
+    .unwrap();
+
+  let r1 = srv.inject(cordis_server::Request::get("/users/42").with_header("x-request-id", "rid-42")).await;
+  assert_eq!(r1.status, 200);
+  let r2 = srv.inject(cordis_server::Request::get("/users/panic").with_header("x-request-id", "rid-p")).await;
+  assert_eq!(r2.status, 200);
+
+  {
+    let s = sync_seen.lock().unwrap();
+    assert_eq!(s.len(), 2);
+    assert_eq!(s[0], (200, "/users/42".into(), Some("/users/:id".into()), Some("rid-42".into()), Some("sync-ok".into()), Some("42".into())));
+    assert_eq!(s[1], (200, "/users/panic".into(), Some("/users/:id".into()), Some("rid-p".into()), Some("sync-ok".into()), Some("panic".into())));
+    let a = async_seen.lock().unwrap();
+    assert_eq!(*a, vec![(200, "/users/42".into()), (200, "/users/panic".into())]);
+  }
+
+  // Disposing sync hook stops only sync hook; async hook continues firing
+  sync_handle.dispose();
+  let r3 = srv.inject(cordis_server::Request::get("/users/99")).await;
+  assert_eq!(r3.status, 200);
+  assert_eq!(sync_seen.lock().unwrap().len(), 2);
+  assert_eq!(async_seen.lock().unwrap().len(), 3);
+
+  dispose(&ctx).await;
+}

@@ -3,7 +3,7 @@ use super::{ActiveGuard, DispatchSnapshot, Res, RouteEntry, RouteNext, RouteOut,
 #[cfg(feature = "compression")]
 use crate::http::compression::{BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, apply_compression_headers, select_compression};
 use crate::request::{MatchedParams, Request};
-use crate::response::{FinalizedBody, HttpResponseData, Response, ResponseInfo};
+use crate::response::{FinalizedBody, HttpResponseData, Response, ResponseInfo, ResponseRef};
 use crate::{Headers, NativeBytes, events::*, protocol::*};
 use bytes::Bytes;
 use futures_util::FutureExt;
@@ -184,12 +184,20 @@ pub(super) async fn execute_http_pipeline_with_snap(state: &Arc<ServerState>, sn
       *content_length = content_length.or_else(|| single_content_length(&data.headers));
     }
   }
-  if has_on_response && !snap.global_hooks.on_response.is_empty() {
+  if has_on_response && (!snap.global_hooks.on_response_sync.is_empty() || !snap.global_hooks.on_response.is_empty()) {
     let latency = started_at.map_or(Duration::ZERO, |t| t.elapsed());
-    let request_id = state.request_id_header.as_ref().and_then(|h| data.headers.get_ntex_first(h)).or_else(|| req_id_val.as_ref().and_then(|v| v.to_str().ok())).map(Arc::<str>::from);
-    let info = ResponseInfo::new(data.status, latency, request_id, req.matched_route().map(Arc::<str>::from), Arc::<str>::from(req.path()), Arc::new(data.headers.clone()));
-    for h in snap.global_hooks.on_response.iter() {
-      let _ = AssertUnwindSafe(h(req.clone(), info.clone())).catch_unwind().await;
+    let req_id_str = state.request_id_header.as_ref().and_then(|h| data.headers.get_ntex_first(h)).or_else(|| req_id_val.as_ref().and_then(|v| v.to_str().ok()));
+    if !snap.global_hooks.on_response_sync.is_empty() {
+      let info_ref = ResponseRef::new(data.status, latency, req_id_str, req.matched_route(), req.path(), &data.headers);
+      for h in snap.global_hooks.on_response_sync.iter() {
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| h(&req, &info_ref)));
+      }
+    }
+    if !snap.global_hooks.on_response.is_empty() {
+      let info = ResponseInfo::new(data.status, latency, req_id_str.map(Arc::<str>::from), req.matched_route().map(Arc::<str>::from), Arc::<str>::from(req.path()), Arc::new(data.headers.clone()));
+      for h in snap.global_hooks.on_response.iter() {
+        let _ = AssertUnwindSafe(h(req.clone(), info.clone())).catch_unwind().await;
+      }
     }
   }
   data
