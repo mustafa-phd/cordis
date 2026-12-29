@@ -177,6 +177,9 @@ macro_rules! fwd_handle {
   ($(fn $name:ident(&self $(, $a:ident: $t:ty)*) -> $ret:ty;)*) => {
     $(fn $name(&self $(, $a: $t)*) -> BoxFuture<'_, FsResult<$ret>> { Box::pin(OpenedFile::$name(self $(, $a)*)) })*
   };
+  (active $(fn $name:ident(&self, $flag:ident, $op:literal $(, $a:ident: $t:ty)*) -> $ret:ty;)*) => {
+    $(fn $name(&self $(, $a: $t)*) -> BoxFuture<'_, FsResult<$ret>> { Box::pin(async move { self.inner.active_for(self.inner.$flag, $op)?.$name($($a),*).await }) })*
+  };
 }
 impl FileHandle for OpenedFile {
   fwd_handle! {
@@ -185,20 +188,13 @@ impl FileHandle for OpenedFile {
     fn sync_data(&self) -> (); fn sync_all(&self) -> ();
     fn lock(&self) -> (); fn lock_shared(&self) -> (); fn try_lock(&self) -> (); fn try_lock_shared(&self) -> (); fn unlock(&self) -> (); fn close(&self) -> ();
   }
-  fn read_vectored_at(&self, offset: u64, lens: Vec<usize>) -> BoxFuture<'_, FsResult<Vec<Vec<u8>>>> {
-    Box::pin(async move { self.inner.active_for(self.inner.can_read, "reading")?.read_vectored_at(offset, lens).await })
-  }
-  fn write_at(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<usize>> {
-    Box::pin(async move { self.inner.active_for(self.inner.can_write, "writing")?.write_at(offset, data).await })
-  }
-  fn write_vectored_at(&self, offset: u64, bufs: Vec<Vec<u8>>) -> BoxFuture<'_, FsResult<usize>> {
-    Box::pin(async move { self.inner.active_for(self.inner.can_write, "writing")?.write_vectored_at(offset, bufs).await })
-  }
-  fn append_write(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<(usize, u64)>> {
-    Box::pin(async move { self.inner.active_for(self.inner.can_write, "writing")?.append_write(offset, data).await })
-  }
-  fn append_write_vectored(&self, offset: u64, bufs: Vec<Vec<u8>>) -> BoxFuture<'_, FsResult<(usize, u64)>> {
-    Box::pin(async move { self.inner.active_for(self.inner.can_write, "writing")?.append_write_vectored(offset, bufs).await })
+  fwd_handle! {
+    active
+    fn read_vectored_at(&self, can_read, "reading", offset: u64, lens: Vec<usize>) -> Vec<Vec<u8>>;
+    fn write_at(&self, can_write, "writing", offset: u64, data: Vec<u8>) -> usize;
+    fn write_vectored_at(&self, can_write, "writing", offset: u64, bufs: Vec<Vec<u8>>) -> usize;
+    fn append_write(&self, can_write, "writing", offset: u64, data: Vec<u8>) -> (usize, u64);
+    fn append_write_vectored(&self, can_write, "writing", offset: u64, bufs: Vec<Vec<u8>>) -> (usize, u64);
   }
 }
 impl AsyncRead for OpenedFile {

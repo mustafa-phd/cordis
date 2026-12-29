@@ -359,16 +359,7 @@ impl Supervisor {
     let _ = expected_uid;
     let (mut policy, mut shared, mut restarts) = (SupervisorPolicy::new(self.config.daemon.clone()), SharedState { start_time_ms: now_epoch_ms(), entries: Default::default() }, 0usize);
     let outcome = loop {
-      let rm_path = sock_path.clone();
-      _ = tokio::task::spawn_blocking(move || _ = std::fs::remove_file(&rm_path)).await;
-      let listener = UnixListener::bind(&sock_path)?;
-      #[cfg(unix)]
-      {
-        let p = sock_path.clone();
-        tokio::task::spawn_blocking(move || std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o600)))
-          .await
-          .map_err(|e| IpcError::Io(std::io::Error::other(format!("socket chmod task failed: {e}"))))??;
-      }
+      let listener = bind_unix_listener(&sock_path)?;
       let mut cmd = Command::new(&self.launch_spec.program);
       cmd.args(&self.launch_spec.pre_args).arg(WORKER_IPC_FLAG).arg(&sock_path).stdin(Stdio::null());
       self.launch_spec.extra_env.iter().for_each(|(k, v)| if is_dangerous_env_key(k) { eprintln!("cordis warning: supervisor skipping dangerous env key `{k}`") } else { _ = cmd.env(k, v) });

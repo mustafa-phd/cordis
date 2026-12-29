@@ -2,7 +2,7 @@
 //! SLSA Provenance v1.0 supply-chain attestation primitives backed by ML-DSA-65
 //! and [`TrustStore`].
 
-use crate::codec::decode_hex_array;
+use crate::codec::{decode_hex_array, is_lowercase_hex};
 use crate::error::{IntegrityError, check_bounded_str, check_digest, check_limit, ser_err};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::hash::{Blake3Hash, StackBlake3Hasher, blake3_hash, constant_time_eq_bytes};
@@ -36,7 +36,7 @@ const DSSE_ML_DSA_65_CONTEXT: &[u8] = b"cordis:integrity:dsse:v1";
 const DSSE_ENVELOPE_DIGEST_DOMAIN: &[u8] = b"cordis:integrity:dsse-envelope:v1\0";
 
 fn is_valid_lowercase_hex(hex: &str) -> bool {
-  !hex.is_empty() && hex.len().is_multiple_of(2) && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+  !hex.is_empty() && hex.len().is_multiple_of(2) && is_lowercase_hex(hex)
 }
 
 /// Computes canonical DSSE Pre-Authentication Encoding:

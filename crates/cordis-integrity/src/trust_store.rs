@@ -113,7 +113,7 @@ fn intersect_roles(id: &Blake3Hash, a: KeyRoles, b: KeyRoles) -> Result<KeyRoles
 }
 /// Canonical sorted ML-DSA-65 trust store with permanent revocation tracking, optional key validity windows,
 /// optional canonical witness signer-name bindings, and zero-allocation canonical serde.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrustStore {
   entries: Blake3Map<Option<TrustStoreEntry>>,
   signer_names: Blake3Map<String>,
@@ -121,12 +121,6 @@ pub struct TrustStore {
   revoked_len: usize,
   version: u64,
 }
-impl PartialEq for TrustStore {
-  fn eq(&self, o: &Self) -> bool {
-    (self.version, self.active_len, self.revoked_len) == (o.version, o.active_len, o.revoked_len) && self.entries == o.entries && self.signer_names == o.signer_names
-  }
-}
-impl Eq for TrustStore {}
 /// Proof-of-possession counter-signature from an incoming `KeyRoles::ROOT` key during root rotation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootCounterSignature {

@@ -145,7 +145,7 @@ fn canonical_http_method(raw: &str) -> Option<&'static str> {
 fn strip_under_base<'a>(wasm_path: &'a Path, canon: &Path, raw_base: Option<&Path>) -> &'a Path {
   if wasm_path.is_absolute() { wasm_path.strip_prefix(canon).or_else(|_| raw_base.map_or(Err(()), |b| wasm_path.strip_prefix(b).map_err(|_| ()))).unwrap_or(wasm_path) } else { wasm_path }
 }
-fn confine_sidecar_with_canon<'a>(wasm_path: &'a Path, base_dir: Option<&Path>, canon_base: Option<&Path>, fallback_parent: bool) -> Result<(Option<PathBuf>, &'a Path), String> {
+pub(crate) fn confine_sidecar_with_canon<'a>(wasm_path: &'a Path, base_dir: Option<&Path>, canon_base: Option<&Path>, fallback_parent: bool) -> Result<(Option<PathBuf>, &'a Path), String> {
   match (canon_base, base_dir) {
     (Some(c), _) => Ok((Some(c.to_path_buf()), strip_under_base(wasm_path, c, base_dir))),
     (None, Some(b)) => {

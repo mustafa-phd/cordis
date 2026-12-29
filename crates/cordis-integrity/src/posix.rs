@@ -114,19 +114,13 @@ impl PosixRoot {
       });
       match res {
         Ok((mut file, guard)) => {
-          let tmp_rel = if parent.as_os_str().is_empty() { PathBuf::from(guard.temp_name()) } else { parent.join(guard.temp_name()) };
+          let tmp_rel = parent.join(guard.temp_name());
           file.write_all(bytes).and_then(|()| file.sync_all()).map_err(|err| self.rel_err(&tmp_rel, err))?;
           return Ok(guard);
         }
         Err(err) if err.kind() == ErrorKind::NotFound && !parent.as_os_str().is_empty() && attempt + 1 < MAX_TEMP_RETRIES => continue,
         Err(err) => {
-          let err_rel = if last_name.is_empty() {
-            target_rel.to_path_buf()
-          } else if parent.as_os_str().is_empty() {
-            PathBuf::from(&last_name)
-          } else {
-            parent.join(&last_name)
-          };
+          let err_rel = if last_name.is_empty() { target_rel.to_path_buf() } else { parent.join(&last_name) };
           return Err(self.rel_err(&err_rel, err));
         }
       }

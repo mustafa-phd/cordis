@@ -967,6 +967,7 @@ async fn supervisor_worker_helper() {
   match mode.as_str() {
     "heartbeat_keepalive" => {
       let mut tick = tokio::time::interval(Duration::from_millis(80));
+      tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
       tick.tick().await;
       for i in 1..=5u64 {
         tick.tick().await;

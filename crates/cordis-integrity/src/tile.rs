@@ -146,15 +146,13 @@ pub struct DataTileAppend<'a> {
   pub entries: &'a [LedgerEntry],
   pub encoded_entry: Option<&'a [u8]>,
   encoded_tile: Option<&'a [u8]>,
-  entry_ends: Option<&'a [usize]>,
 }
 impl<'a> DataTileAppend<'a> {
   pub const fn new(index: u64, prior_width: usize, entry: &'a LedgerEntry, entries: &'a [LedgerEntry], encoded_entry: Option<&'a [u8]>) -> Self {
-    Self { index, prior_width, entry, entries, encoded_entry, encoded_tile: None, entry_ends: None }
+    Self { index, prior_width, entry, entries, encoded_entry, encoded_tile: None }
   }
-  const fn with_encoded_tile(mut self, encoded_tile: &'a [u8], entry_ends: &'a [usize]) -> Self {
+  const fn with_encoded_tile(mut self, encoded_tile: &'a [u8]) -> Self {
     self.encoded_tile = Some(encoded_tile);
-    self.entry_ends = Some(entry_ends);
     self
   }
 }
@@ -344,7 +342,6 @@ impl MemoryLevels {
         None
       } else {
         check_bounded_str(d.entry.kind.len(), DEFAULT_LEDGER_MAX_KIND_BYTES, "ledger entry kind bytes", None)?;
-        let _ = d.entry_ends;
         let entry_len = match d.encoded_tile.and(d.encoded_entry) {
           Some(bytes) => bytes.len(),
           None => postcard::serialize_with_flavor(d.entry, postcard::ser_flavors::Size::default()).map_err(ser_err)?,
@@ -466,20 +463,18 @@ struct ActiveDataTile {
   index: u64,
   entries: Vec<LedgerEntry>,
   payload: Vec<u8>,
-  entry_ends: Vec<usize>,
   hdr_off: usize,
 }
 impl ActiveDataTile {
   fn new(index: u64) -> Self {
     let mut payload = Vec::with_capacity(256);
     payload.extend_from_slice(&[0, 0]);
-    Self { index, entries: Vec::with_capacity(TILE_WIDTH), payload, entry_ends: Vec::with_capacity(TILE_WIDTH), hdr_off: 1 }
+    Self { index, entries: Vec::with_capacity(TILE_WIDTH), payload, hdr_off: 1 }
   }
   fn from_existing(index: u64, entries: Vec<LedgerEntry>) -> Result<Self, IntegrityError> {
     let mut active = Self::new(index);
     for (i, entry) in entries.iter().enumerate() {
-      let end = encode_data_tile_entry_into(entry, &mut active.payload, i + 1)?;
-      active.entry_ends.push(end);
+      encode_data_tile_entry_into(entry, &mut active.payload, i + 1)?;
     }
     active.hdr_off = write_data_tile_header(&mut active.payload, entries.len());
     active.entries = entries;
@@ -487,10 +482,9 @@ impl ActiveDataTile {
     Ok(active)
   }
   fn push_entry(&mut self, entry: &LedgerEntry) -> Result<usize, IntegrityError> {
-    let prev_end = self.entry_ends.last().copied().unwrap_or(0);
+    let prev_end = self.payload.len() - 2;
     let next_width = self.entries.len() + 1;
-    let new_end = encode_data_tile_entry_into(entry, &mut self.payload, next_width)?;
-    self.entry_ends.push(new_end);
+    encode_data_tile_entry_into(entry, &mut self.payload, next_width)?;
     self.entries.push(entry.clone());
     self.hdr_off = write_data_tile_header(&mut self.payload, next_width);
     Ok(prev_end)
@@ -564,9 +558,8 @@ impl LedgerTileStore {
               *dst = TileAppend { level: *l, index: *idx, prior_width: *prior_width, hash: *hash, hashes: h };
             }
           }
-          let data_append = prepared_data
-            .as_ref()
-            .map(|(d, prev_end)| DataTileAppend::new(d.index, d.entries.len() - 1, entry, &d.entries, Some(d.encoded_entry(*prev_end))).with_encoded_tile(d.encoded_tile(), &d.entry_ends));
+          let data_append =
+            prepared_data.as_ref().map(|(d, prev_end)| DataTileAppend::new(d.index, d.entries.len() - 1, entry, &d.entries, Some(d.encoded_entry(*prev_end))).with_encoded_tile(d.encoded_tile()));
           store.append_tiles_with_data(&appends[..prepared_len], data_append)
         })();
         if res.is_ok() {

@@ -593,6 +593,10 @@ fn decode_hex_into(bytes: &[u8], out: &mut [u8]) -> Result<(), String> {
     Ok(())
   })
 }
+#[cfg(any(feature = "c2sp", feature = "attestation"))]
+pub(crate) fn is_lowercase_hex(hex: &str) -> bool {
+  hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 pub fn decode_hex_array<const N: usize>(hex: &str) -> Result<[u8; N], String> {
   let b = hex.as_bytes();
   (b.len() == N * 2).then_some(()).ok_or_else(|| alloc::format!("expected {} hex chars, got {}", N * 2, b.len()))?;

@@ -630,6 +630,11 @@ impl Include {
       .await?;
     let weak = Arc::downgrade(&self.state);
     let unsub = watcher.on_event(move |_| _ = weak.upgrade().map(|s| (s.dirty_read.store(true, Ordering::SeqCst), s.watch_notify.notify_one())));
+    if let Err(err) = watcher.wait_ready().await {
+      unsub();
+      watcher.dispose();
+      return Err(err.into());
+    }
     let (bg, notify) = (self.clone(), Arc::clone(&st.watch_notify));
     let task = Some(tokio::spawn(async move {
       loop {
@@ -675,10 +680,6 @@ impl Include {
   }
   pub fn ledger_snapshot(&self) -> IntegrityLedger {
     lock(&self.state.inner).ledger.clone()
-  }
-  #[doc(hidden)]
-  pub fn prevalidated_wasm_len(&self) -> usize {
-    lock(&lock(&self.state.inner).wasm.prevalidated).len()
   }
   pub fn subscribe_reload(&self) -> tokio::sync::watch::Receiver<u64> {
     self.state.reload_tx.subscribe()
@@ -778,7 +779,7 @@ fn parse_builtin_intercept(canon: &str, meta: &ConfigValue) -> Result<Option<Bui
       #[cfg(not(feature = "template"))]
       {
         let _ = meta;
-        Err(("FEATURE_DISABLED", "built-in service `std:template` is not enabled in this build".into()))
+        Err(("FEATURE_DISABLED", feature_disabled_msg("std:template", None)))
       }
     }
     _ => Ok(None),
@@ -948,9 +949,15 @@ fn validate_decl_target(decl: &ConfigValue, components: &ComponentMap, anc_dis: 
   if let Some(cap) = builtin_service_feature(name)
     && !cap.enabled
   {
-    return Err(HostError::new("FEATURE_DISABLED", format!("built-in service `{name}` is not enabled in this build; rebuild with `--features {}` or `--features full-services`", cap.feature)));
+    return Err(HostError::new("FEATURE_DISABLED", feature_disabled_msg(name, Some(cap.feature))));
   }
   Err(HostError::new("MODULE_NOT_FOUND", format!("component `{name}` is not registered")))
+}
+fn feature_disabled_msg(name: &str, feature: Option<&str>) -> String {
+  match feature {
+    Some(f) => format!("built-in service `{name}` is not enabled in this build; rebuild with `--features {f}` or `--features full-services`"),
+    None => format!("built-in service `{name}` is not enabled in this build"),
+  }
 }
 async fn spawn_inner(ctx: &Context, decl: &ConfigValue, env: &SpecRuntimeEnv) -> Result<Fiber, CoreError> {
   let name = crate::wasm_host::decl_name(decl);

@@ -924,10 +924,10 @@ mod rt {
     let max_p = if matches!(c, "keygen" | "schema") { 0 } else { 1 + usize::from(matches!(c, "manifest" | "help")) };
     ensure(p.pos.len() <= max_p, || syn(c, format!("unexpected argument `{}`", p.pos[max_p])))?;
     match c {
-      "help" => match p.pos.as_slice() {
-        [] => Ok(CliAction::Output(show_command_list())),
-        [cmd] => show_command_help(cmd).map(CliAction::Output).ok_or_else(|| unknown_cmd_err(c, cmd)),
-        [cmd, sub] => {
+      "help" => match (p.pos.first().copied(), p.pos.get(1).copied()) {
+        (None, _) => Ok(CliAction::Output(show_command_list())),
+        (Some(cmd), None) => show_command_help(cmd).map(CliAction::Output).ok_or_else(|| unknown_cmd_err(c, cmd)),
+        (Some(cmd), Some(sub)) => {
           let t = find_command(cmd).ok_or_else(|| unknown_cmd_err(c, cmd))?;
           show_command_help(&format!("{cmd} {sub}")).map(CliAction::Output).ok_or_else(|| {
             let msg = if t.subcommands.is_empty() {
@@ -938,7 +938,6 @@ mod rt {
             syn(c, msg)
           })
         }
-        _ => Err(syn(c, format!("unexpected argument `{}`", p.pos[2]))),
       },
       "init" | "new" => {
         let (forced, ignore_existing) = (p.fl("force"), p.fl("ignore-existing"));
@@ -1286,15 +1285,12 @@ mod rt {
           .map_err(|e| syn(cmd, format!("invalid JSON in `--variable` file `{trimmed}`: {e}")))?
           .into_iter()
           .try_for_each(|(k, v)| {
-            emit_kv(
-              "JSON",
-              k,
-              match v {
-                serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_) => None,
-                serde_json::Value::String(s) => Some(s),
-                o => Some(o.to_string()),
-              },
-            )
+            let s = match v {
+              serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_) => None,
+              serde_json::Value::String(s) => Some(s),
+              o => Some(o.to_string()),
+            };
+            emit_kv("JSON", k, s)
           });
         #[cfg(not(feature = "json"))]
         Err(syn(cmd, format!("`--variable` JSON file `{trimmed}` requires the `json` feature")))
@@ -1302,15 +1298,12 @@ mod rt {
       "toml" => {
         #[cfg(feature = "builder")]
         return toml::from_str::<toml::Table>(&text).map_err(|e| syn(cmd, format!("invalid TOML in `--variable` file `{trimmed}`: {e}")))?.into_iter().try_for_each(|(k, v)| {
-          emit_kv(
-            "TOML",
-            k,
-            match v {
-              toml::Value::Array(_) | toml::Value::Table(_) => None,
-              toml::Value::String(s) => Some(s),
-              o => Some(o.to_string()),
-            },
-          )
+          let s = match v {
+            toml::Value::Array(_) | toml::Value::Table(_) => None,
+            toml::Value::String(s) => Some(s),
+            o => Some(o.to_string()),
+          };
+          emit_kv("TOML", k, s)
         });
         #[cfg(not(feature = "builder"))]
         Err(syn(cmd, format!("`--variable` TOML file `{trimmed}` requires the `builder` feature")))

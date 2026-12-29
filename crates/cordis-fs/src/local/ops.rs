@@ -435,14 +435,23 @@ pub(super) fn read_dir_batch(iter: &mut cap_std::fs::ReadDir, is_conf: bool, url
 }
 
 #[inline(always)]
+fn retry_io<T>(url: &Url, op: Op, mut f: impl FnMut() -> FsResult<io::Result<T>>) -> FsResult<T> {
+  loop {
+    match f()? {
+      Ok(v) => return Ok(v),
+      Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+      Err(e) => return Err(io_err(e, url, op)),
+    }
+  }
+}
+
+#[inline(always)]
 fn read_loop(dst: &mut [u8], url: &Url, mut f: impl FnMut(&mut [u8], usize) -> FsResult<io::Result<usize>>) -> FsResult<usize> {
   let mut filled = 0;
   while filled < dst.len() {
-    match f(&mut dst[filled..], filled)? {
-      Ok(0) => break,
-      Ok(n) => filled += n,
-      Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-      Err(e) => return Err(io_err(e, url, Op::Read)),
+    match retry_io(url, Op::Read, || f(&mut dst[filled..], filled))? {
+      0 => break,
+      n => filled += n,
     }
   }
   Ok(filled)
@@ -452,11 +461,9 @@ fn read_loop(dst: &mut [u8], url: &Url, mut f: impl FnMut(&mut [u8], usize) -> F
 fn write_all_loop(data: &[u8], url: &Url, mut f: impl FnMut(&[u8], usize) -> FsResult<io::Result<usize>>) -> FsResult<usize> {
   let mut written = 0;
   while written < data.len() {
-    match f(&data[written..], written)? {
-      Ok(0) => return Err(io_err(io::Error::new(ErrorKind::WriteZero, "failed to write whole buffer"), url, Op::Mut)),
-      Ok(n) => written += n,
-      Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-      Err(e) => return Err(io_err(e, url, Op::Mut)),
+    match retry_io(url, Op::Mut, || f(&data[written..], written))? {
+      0 => return Err(io_err(io::Error::new(ErrorKind::WriteZero, "failed to write whole buffer"), url, Op::Mut)),
+      n => written += n,
     }
   }
   Ok(written)
@@ -602,13 +609,7 @@ fn preadv_bufs(file: &std::fs::File, offset: u64, bufs: &mut [Vec<u8>], url: &Ur
     for b in rest.iter_mut().filter(|b| !b.is_empty()).take(MAX_IOV - 1) {
       iov.push(io::IoSliceMut::new(b));
     }
-    let n = loop {
-      match rustix::io::preadv(file, &mut iov, cur_off) {
-        Ok(n) => break n,
-        Err(Errno::INTR) => continue,
-        Err(e) => return Err(io_err(io::Error::from(e), url, Op::Read)),
-      }
-    };
+    let n = retry_io(url, Op::Read, || Ok(rustix::io::preadv(file, &mut iov, cur_off).map_err(io::Error::from)))?;
     if n == 0 {
       break;
     }
@@ -647,13 +648,9 @@ fn write_vectored_loop(bufs: &[Vec<u8>], url: &Url, mut f: impl FnMut(&[io::IoSl
     for b in bufs[idx + 1..].iter().filter(|b| !b.is_empty()).take(MAX_IOV - 1) {
       iov.push(io::IoSlice::new(b));
     }
-    let n = loop {
-      match f(&iov, total)? {
-        Ok(0) => return Err(io_err(io::Error::new(ErrorKind::WriteZero, "failed to write whole buffer"), url, Op::Mut)),
-        Ok(n) => break n,
-        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-        Err(e) => return Err(io_err(e, url, Op::Mut)),
-      }
+    let n = match retry_io(url, Op::Mut, || f(&iov, total))? {
+      0 => return Err(io_err(io::Error::new(ErrorKind::WriteZero, "failed to write whole buffer"), url, Op::Mut)),
+      n => n,
     };
     total += n;
     advance_iov_cursor(bufs, &mut idx, &mut in_buf, n);

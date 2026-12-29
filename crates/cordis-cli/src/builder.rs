@@ -725,18 +725,19 @@ fn inspect_metadata_packages(
       } else if src != DEFAULT_CRATES_IO_SOURCE {
         ensure(allowed, || pol(format!("non-default registry dependency `{pkg_lbl}` ({src}) is forbidden")))?;
       }
-      for kind in pkg.targets.iter().flat_map(|t| &t.kind) {
-        if kind == "custom-build" {
-          ensure(allowed, || pol(format!("custom package.build is forbidden in dependency `{pkg_lbl}`")))?;
-        } else if kind == "proc-macro" {
-          ensure(allowed, || pol(format!("proc-macro crates are forbidden in dependency `{pkg_lbl}`")))?;
-        }
-      }
+      check_forbidden_targets(&pkg.targets, allowed, &format!("dependency `{pkg_lbl}`"), pol)?;
     } else {
-      for kind in pkg.targets.iter().flat_map(|t| &t.kind) {
-        ensure(kind != "custom-build", || pol(format!("custom package.build is forbidden in crate `{pkg_lbl}`")))?;
-        ensure(kind != "proc-macro", || pol(format!("proc-macro crates are forbidden in crate `{pkg_lbl}`")))?;
-      }
+      check_forbidden_targets(&pkg.targets, false, &format!("crate `{pkg_lbl}`"), pol)?;
+    }
+  }
+  Ok(())
+}
+fn check_forbidden_targets(targets: &[CargoMetadataTarget], allowed: bool, scope: &str, pol: &impl Fn(String) -> BuildError) -> BuildResult<()> {
+  for kind in targets.iter().flat_map(|t| &t.kind) {
+    if kind == "custom-build" {
+      ensure(allowed, || pol(format!("custom package.build is forbidden in {scope}")))?;
+    } else if kind == "proc-macro" {
+      ensure(allowed, || pol(format!("proc-macro crates are forbidden in {scope}")))?;
     }
   }
   Ok(())
@@ -799,9 +800,8 @@ fn validate_rust_plugin_source_with_artifact(dir: &Path, id: &str, allowed_crate
         inspect_metadata_packages(&sub.packages, None, &lock_checksums, allowed_crates, &pol)?;
         index_local_pkgs(sub.packages, &mut pkg_by_dir);
       }
-      for kind in pkg_by_dir.get(&cdir).into_iter().flat_map(|p| &p.targets).flat_map(|t| &t.kind) {
-        ensure(kind != "custom-build", || pol(format!("custom package.build is forbidden in {lbl}")))?;
-        ensure(kind != "proc-macro", || pol(format!("proc-macro crates are forbidden in {lbl}")))?;
+      if let Some(pkg) = pkg_by_dir.get(&cdir) {
+        check_forbidden_targets(&pkg.targets, false, &lbl, &pol)?;
       }
       let pkg_deps = pkg_by_dir.get(&cdir).into_iter().flat_map(|p| &p.dependencies).filter_map(|d| Some((format!("dependency `{}`", d.name.as_deref()?), PathBuf::from(d.path.as_deref()?))));
       let override_deps = collect_override_paths_from_toml(&text, cdir == root).into_iter().map(|(dlbl, dp)| (dlbl, cdir.join(dp)));

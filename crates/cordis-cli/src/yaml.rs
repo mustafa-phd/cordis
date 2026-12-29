@@ -10,8 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::HashMap, fmt::Write as _};
 #[inline]
 fn push_i64(out: &mut String, n: i64) {
-  let mut buf = [0u8; 21];
-  std::str::from_utf8(cordis_integrity::ascii::fmt_i64(n, &mut buf)).into_iter().for_each(|s| out.push_str(s));
+  let _ = write!(out, "{n}");
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct YamlError {

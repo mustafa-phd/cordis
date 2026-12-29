@@ -398,7 +398,12 @@ impl WasmHmr {
     self.record_watch_fs(fs);
     let input = dir.into();
     let root = if let Some(p) = Self::resolve_file_root(fs, &input) { tokio::task::spawn_blocking(move || Self::canon(&p)).await.ok() } else { None };
-    Ok(self.finish_watch_dir(fs.watch_async_with(input, self.watch_dir_options()).await.map_err(HmrError::Fs)?, root))
+    let watcher = self.finish_watch_dir(fs.watch_async_with(input, self.watch_dir_options()).await.map_err(HmrError::Fs)?, root);
+    if let Err(err) = watcher.wait_ready().await {
+      watcher.dispose();
+      return Err(HmrError::Fs(err));
+    }
+    Ok(watcher)
   }
   pub async fn reload_path(&self, path: impl AsRef<Path>) -> ReloadEvent {
     let _g = self.inner.reload_lock.lock().await;
@@ -592,14 +597,10 @@ impl WasmHmr {
       r
     };
     if let Some(rc_base) = rc_base_dir {
-      let canon_rc = match prev_canon_base {
-        Some(c) => std::borrow::Cow::Borrowed(c),
-        None => std::borrow::Cow::Owned(
-          std::fs::canonicalize(rc_base).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to canonicalize wasm sidecar base directory {}: {e}", rc_base.display())))?,
-        ),
-      };
-      if wasm_path.is_absolute() && wasm_path.strip_prefix(canon_rc.as_ref()).is_err() && wasm_path.strip_prefix(rc_base).is_err() {
-        return Err(WasmHostError::CapabilityDenied(format!("wasm module path {} escapes base directory {}", wasm_path.display(), canon_rc.display())));
+      let (canon_rc, stripped) = crate::wasm_host::confine_sidecar_with_canon(wasm_path, Some(rc_base), prev_canon_base, false).map_err(WasmHostError::CapabilityDenied)?;
+      if wasm_path.is_absolute() && stripped == wasm_path {
+        let disp = canon_rc.as_deref().unwrap_or(rc_base).display();
+        return Err(WasmHostError::CapabilityDenied(format!("wasm module path {} escapes base directory {disp}", wasm_path.display())));
       }
     }
     cordis_package_wasm::read_confined_wasm_bundle(raw_rel, Some(&canon_root), max_wasm_bytes, MAX_SIGNATURE_FILE_BYTES, MAX_MANIFEST_FILE_BYTES)
@@ -991,10 +992,6 @@ impl WasmHmr {
     self.apply_updated_template_known(updated);
     outcome
   }
-  #[doc(hidden)]
-  pub fn tracked_template_known_paths(&self, cache: &Arc<std::sync::RwLock<cordis_template::TemplateCache>>) -> Option<HashSet<PathBuf>> {
-    lock(&self.inner.template_caches).get(&(Arc::as_ptr(cache) as usize)).map(|e| e.known_paths.clone())
-  }
   pub async fn rescan_all_template_caches(&self) -> Vec<ReloadError> {
     let roots: Vec<PathBuf> = lock(&self.inner.watches).iter().map(|(w, cached, _)| Self::watcher_roots(w, cached.as_deref()).1).collect();
     let caches = self.snapshot_template_caches();
@@ -1287,32 +1284,16 @@ impl HmrHttpControl {
   }
   fn encode_sse(env: &HmrEventEnvelope) -> Result<SseEvent, ServerError> {
     #[derive(Serialize)]
-    #[serde(untagged)]
-    enum SseEventBody<'a> {
-      Connected { latest_seq: u64 },
-      FullReload { reason: &'a str },
-      Reloaded { path: &'a str, plugin_name: &'a str, replaced_fibers: usize },
-      Failed { path: &'a str, error: &'a ReloadError },
-      Skipped { path: &'a str, reason: &'a str },
-      Custom { event: &'a str, payload: &'a str },
-      CssUpdated { path: &'a str, href: &'a str, timestamp_ms: u64 },
-    }
-    #[derive(Serialize)]
-    struct SsePayload<'a> {
+    struct SsePayload {
       seq: u64,
       timestamp_ms: u64,
       #[serde(rename = "type")]
       kind: &'static str,
-      event: SseEventBody<'a>,
+      event: serde_json::Value,
     }
-    let event = match &env.event {
-      ReloadEvent::Connected { latest_seq } => SseEventBody::Connected { latest_seq: *latest_seq },
-      ReloadEvent::FullReload { reason } => SseEventBody::FullReload { reason },
-      ReloadEvent::Reloaded { path, plugin_name, replaced_fibers } => SseEventBody::Reloaded { path, plugin_name, replaced_fibers: *replaced_fibers },
-      ReloadEvent::Failed { path, error } => SseEventBody::Failed { path, error },
-      ReloadEvent::Skipped { path, reason } => SseEventBody::Skipped { path, reason },
-      ReloadEvent::Custom { event, payload } => SseEventBody::Custom { event, payload },
-      ReloadEvent::CssUpdated { path, href, timestamp_ms } => SseEventBody::CssUpdated { path, href, timestamp_ms: *timestamp_ms },
+    let event = match serde_json::to_value(&env.event).map_err(|e| ServerError::internal(e.to_string()))? {
+      serde_json::Value::Object(map) if map.len() == 1 => map.into_iter().next().map_or(serde_json::Value::Null, |(_, v)| v),
+      other => other,
     };
     let data = serde_json::to_string(&SsePayload { seq: env.seq, timestamp_ms: env.timestamp_ms, kind: env.event.event_type(), event }).map_err(|e| ServerError::internal(e.to_string()))?;
     Ok(SseEvent::new().id(env.seq.to_string())?.event(env.event.event_type())?.data(data))

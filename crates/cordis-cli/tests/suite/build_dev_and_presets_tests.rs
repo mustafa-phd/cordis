@@ -712,6 +712,7 @@ crate::common::mt_test!(dev_preboot_failure_recovers_when_dotenv_is_restored, as
   let mut seq = 0u32;
   let booted = tokio::time::timeout(Duration::from_secs(6), async {
     let mut tick = tokio::time::interval(Duration::from_millis(120));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
       tokio::select! {
         res = &mut ready_rx => return res.is_ok(),
@@ -1384,7 +1385,7 @@ fn dev_server_url_discovers_nested_group_and_skips_disabled() {
   )
   .value;
   let items = tree.as_array().unwrap();
-  assert_eq!(cordis_cli::resolve_dev_server_url_from_tree(items, 8443), "https://127.0.0.1:8443");
+  assert_eq!(cordis_cli::resolve_dev_server_urls_from_tree(items, 8443).local, "https://127.0.0.1:8443");
 }
 
 #[cfg(feature = "hmr")]

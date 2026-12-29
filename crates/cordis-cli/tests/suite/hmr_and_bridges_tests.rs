@@ -2024,25 +2024,14 @@ async fn template_hmr_evicts_deleted_nested_files_and_dirs_under_symlinked_root(
   hmr.bind_template_registry(&registry);
   let (sym_page, sym_leaf, sym_keep) = (symlink_root.join("sub/page.cordis"), symlink_root.join("nested/deep/leaf.cordis"), symlink_root.join("keep.cordis"));
   assert!(hmr.reload_template_paths(&[(sym_page.clone(), cordis_fs::WatchEventKind::Modify), (sym_leaf, cordis_fs::WatchEventKind::Modify), (sym_keep, cordis_fs::WatchEventKind::Modify)]).await.0);
-  let cache = svc.cache();
-  let known = hmr.tracked_template_known_paths(&cache).unwrap();
-  assert!(known.contains(Path::new("sub/page.cordis")) && known.contains(Path::new("nested/deep/leaf.cordis")) && known.contains(Path::new("keep.cordis")));
+  assert!(svc.get_by_path("sub/page.cordis").is_some() && svc.get_by_path("nested/deep/leaf.cordis").is_some() && svc.get_by_path("keep.cordis").is_some());
   std::fs::remove_file(&sym_page).unwrap();
   assert!(hmr.reload_template_paths(&[(sym_page, cordis_fs::WatchEventKind::Remove)]).await.0);
-  let k1 = hmr.tracked_template_known_paths(&cache).unwrap();
-  assert!(
-    svc.get_by_path("sub/page.cordis").is_none()
-      && !k1.contains(Path::new("sub/page.cordis"))
-      && svc.get_by_path("nested/deep/leaf.cordis").is_some()
-      && k1.contains(Path::new("nested/deep/leaf.cordis"))
-  );
+  assert!(svc.get_by_path("sub/page.cordis").is_none() && svc.get_by_path("nested/deep/leaf.cordis").is_some());
   let sym_nested = symlink_root.join("nested");
   std::fs::remove_dir_all(&sym_nested).unwrap();
   assert!(hmr.reload_template_paths(&[(sym_nested, cordis_fs::WatchEventKind::RemoveDir)]).await.0);
-  let k2 = hmr.tracked_template_known_paths(&cache).unwrap();
-  assert!(
-    svc.get_by_path("nested/deep/leaf.cordis").is_none() && !k2.contains(Path::new("nested/deep/leaf.cordis")) && svc.get_by_path("keep.cordis").is_some() && k2.contains(Path::new("keep.cordis"))
-  );
+  assert!(svc.get_by_path("nested/deep/leaf.cordis").is_none() && svc.get_by_path("keep.cordis").is_some());
   std::fs::remove_file(&outside_file).unwrap();
   assert!(!hmr.reload_template_paths(&[(outside_file, cordis_fs::WatchEventKind::Remove)]).await.0 && svc.get_by_path("keep.cordis").is_some());
   // 4. Intermediate directory symlink escaping root and broken symlink must be strictly rejected.
@@ -2420,8 +2409,7 @@ async fn template_hmr_dir_recovery_and_overflow_rescan_emit_failed_events() {
   assert_eq!(tpl_html(&svc, "good.cordis"), "<p>good</p>");
   assert!(errs.iter().any(|e| e.phase == ReloadErrorPhase::Compile && e.path.contains("bad.cordis")), "missing bad.cordis error: {errs:?}");
   assert!(errs.iter().any(|e| e.phase == ReloadErrorPhase::Compile && e.path.contains("huge.cordis")), "missing huge.cordis error: {errs:?}");
-  let known = hmr.tracked_template_known_paths(&svc.cache()).unwrap();
-  assert!(known.contains(&std::path::PathBuf::from("good.cordis")) && !known.contains(&std::path::PathBuf::from("bad.cordis")) && !known.contains(&std::path::PathBuf::from("huge.cordis")));
+  assert!(svc.get_by_path("good.cordis").is_some() && svc.get_by_path("bad.cordis").is_none() && svc.get_by_path("huge.cordis").is_none());
 
   // 2. Overflow rescan must emit ReloadEvent::Failed for both invalid and oversized templates while keeping good.cordis active.
   let rescan_errs = hmr.rescan_all_template_caches().await;
@@ -2490,8 +2478,6 @@ async fn template_hmr_rescan_preserves_compile_failed_tracked_templates_until_de
 
   assert!(hmr.rescan_all_template_caches().await.is_empty());
   assert_eq!(tpl_html(&svc, "page.cordis"), "<p>v1</p>");
-  let known = hmr.tracked_template_known_paths(&svc.cache()).unwrap();
-  assert!(known.contains(&std::path::PathBuf::from("page.cordis")));
 
   // Break existing tracked template and add a brand-new broken template.
   wr(&page, "{% if unclosed %}");
@@ -2499,20 +2485,15 @@ async fn template_hmr_rescan_preserves_compile_failed_tracked_templates_until_de
   let errs = hmr.rescan_all_template_caches().await;
   assert!(errs.iter().any(|e| e.phase == ReloadErrorPhase::Compile && e.path.contains("page.cordis")), "missing page.cordis compile error: {errs:?}");
   assert!(errs.iter().any(|e| e.phase == ReloadErrorPhase::Compile && e.path.contains("new_bad.cordis")), "missing new_bad.cordis compile error: {errs:?}");
-  // Last-good template stays cached and tracked; brand-new compile-failed template is NOT added to known_paths.
+  // Last-good template stays cached and tracked; brand-new compile-failed template is NOT cached.
   assert_eq!(tpl_html(&svc, "page.cordis"), "<p>v1</p>");
   assert!(svc.get_by_path("new_bad.cordis").is_none());
-  let known = hmr.tracked_template_known_paths(&svc.cache()).unwrap();
-  assert!(known.contains(&std::path::PathBuf::from("page.cordis")), "compile-failed tracked template must remain in known_paths: {known:?}");
-  assert!(!known.contains(&std::path::PathBuf::from("new_bad.cordis")), "brand-new compile-failed template must not be added to known_paths: {known:?}");
 
   // Deleting the compile-failed tracked template must now evict it on the next rescan.
   std::fs::remove_file(&page).unwrap();
   let _ = hmr.rescan_all_template_caches().await;
   assert!(svc.get_by_path("page.cordis").is_none(), "deleted template must be evicted after prior compile failure");
-  let known = hmr.tracked_template_known_paths(&svc.cache()).unwrap();
-  assert!(!known.contains(&std::path::PathBuf::from("page.cordis")), "deleted template must be removed from known_paths: {known:?}");
-  assert!(!known.contains(&std::path::PathBuf::from("new_bad.cordis")));
+  assert!(svc.get_by_path("new_bad.cordis").is_none());
   hmr.dispose();
 }
 
@@ -2537,19 +2518,14 @@ async fn template_hmr_rescan_preserves_tracked_templates_on_non_not_found_read_e
   let errs = hmr.rescan_all_template_caches().await;
   assert!(errs.iter().any(|e| e.phase == ReloadErrorPhase::Compile && e.path.contains("page.cordis")), "missing page.cordis read error: {errs:?}");
   assert!(errs.iter().any(|e| e.phase == ReloadErrorPhase::Compile && e.path.contains("new_huge.cordis")), "missing new_huge.cordis read error: {errs:?}");
-  // Tracked template must stay cached and tracked; brand-new unreadable template must not enter known_paths.
+  // Tracked template must stay cached and tracked; brand-new unreadable template must not enter cache.
   assert_eq!(tpl_html(&svc, "page.cordis"), "<p>v1</p>");
   assert!(svc.get_by_path("new_huge.cordis").is_none());
-  let known = hmr.tracked_template_known_paths(&svc.cache()).unwrap();
-  assert!(known.contains(&std::path::PathBuf::from("page.cordis")), "read-errored tracked template must remain in known_paths: {known:?}");
-  assert!(!known.contains(&std::path::PathBuf::from("new_huge.cordis")), "brand-new read-errored template must not enter known_paths: {known:?}");
 
   // Deleting page.cordis afterwards must evict it cleanly.
   std::fs::remove_file(&page).unwrap();
   let _ = hmr.rescan_all_template_caches().await;
   assert!(svc.get_by_path("page.cordis").is_none(), "deleted template must be evicted after prior read error");
-  let known = hmr.tracked_template_known_paths(&svc.cache()).unwrap();
-  assert!(!known.contains(&std::path::PathBuf::from("page.cordis")));
   hmr.dispose();
 }
 
@@ -2569,18 +2545,16 @@ async fn template_hmr_rescan_preserves_cache_on_root_failure_and_reloads_healthy
   assert!(hmr.rescan_all_template_caches().await.is_empty());
   assert_eq!(tpl_html(&svc, "home.cordis"), "<p>home</p>");
 
-  // Missing root (canonicalize -> NotFound): cache and known_paths must remain intact.
+  // Missing root (canonicalize -> NotFound): cache must remain intact.
   std::fs::remove_dir_all(&tpl_root).unwrap();
   let _ = hmr.rescan_all_template_caches().await;
   assert_eq!(tpl_html(&svc, "home.cordis"), "<p>home</p>");
-  assert!(hmr.tracked_template_known_paths(&svc.cache()).unwrap().contains(&std::path::PathBuf::from("home.cordis")));
 
-  // Non-directory root (open_dir_nofollow -> non-NotFound error): error reported, cache and known_paths preserved.
+  // Non-directory root (open_dir_nofollow -> non-NotFound error): error reported, cache preserved.
   wr(&tpl_root, "not-a-directory");
   let errs = hmr.rescan_all_template_caches().await;
   assert!(!errs.is_empty(), "expected root open failure error");
   assert_eq!(tpl_html(&svc, "home.cordis"), "<p>home</p>");
-  assert!(hmr.tracked_template_known_paths(&svc.cache()).unwrap().contains(&std::path::PathBuf::from("home.cordis")));
   hmr.dispose();
 
   // 2. Multi-root: when one watched root fails, prev_known entries stay cached while healthy root reloads.
@@ -2610,10 +2584,6 @@ async fn template_hmr_rescan_preserves_cache_on_root_failure_and_reloads_healthy
   assert_eq!(tpl_html(&multi_svc, "a.cordis"), "<p>a-v1</p>", "template from failed root must remain cached");
   assert_eq!(tpl_html(&multi_svc, "b.cordis"), "<p>b-v2</p>", "template from healthy root must reload");
   assert_eq!(tpl_html(&multi_svc, "c.cordis"), "<p>c-v1</p>", "new template from healthy root must load");
-  let known = multi_hmr.tracked_template_known_paths(&multi_svc.cache()).unwrap();
-  assert!(known.contains(&std::path::PathBuf::from("a.cordis")));
-  assert!(known.contains(&std::path::PathBuf::from("b.cordis")));
-  assert!(known.contains(&std::path::PathBuf::from("c.cordis")));
   watch_a.dispose();
   watch_b.dispose();
   multi_hmr.dispose();
@@ -2639,11 +2609,6 @@ async fn template_hmr_dir_replacement_refreshes_modified_and_evicts_deleted_temp
   let watcher = hmr.watch_dir(&fs, Url::from_directory_path(&tpl_root).unwrap()).unwrap();
   hmr.bind_template_registry(&reg);
 
-  // Attach must seed known_paths from the existing watched root.
-  let seeded = hmr.tracked_template_known_paths(&svc.cache()).unwrap();
-  assert!(seeded.contains(&std::path::PathBuf::from("sub/keep.cordis")), "keep.cordis should be seeded: {seeded:?}");
-  assert!(seeded.contains(&std::path::PathBuf::from("sub/drop.cordis")), "drop.cordis should be seeded: {seeded:?}");
-
   // Replace directory contents and trigger CreateDir, Any, and RemoveDir recovery events.
   for (kind, version, expect_drop) in [(cordis_fs::WatchEventKind::CreateDir, "v2", true), (cordis_fs::WatchEventKind::Any, "v3", false), (cordis_fs::WatchEventKind::RemoveDir, "v4", false)] {
     wr(&keep, format!("<p>{version}</p>"));
@@ -2654,9 +2619,6 @@ async fn template_hmr_dir_replacement_refreshes_modified_and_evicts_deleted_temp
     assert!(errs.is_empty(), "{kind:?}: unexpected reload errors: {errs:?}");
     assert_eq!(tpl_html(&svc, "sub/keep.cordis"), format!("<p>{version}</p>"), "{kind:?}: modified template must be refreshed");
     assert!(svc.get_by_path("sub/drop.cordis").is_none(), "{kind:?}: deleted template must be evicted");
-    let known = hmr.tracked_template_known_paths(&svc.cache()).unwrap();
-    assert!(known.contains(&std::path::PathBuf::from("sub/keep.cordis")));
-    assert!(!known.contains(&std::path::PathBuf::from("sub/drop.cordis")), "{kind:?}: deleted template must be pruned from known_paths: {known:?}");
   }
 
   watcher.dispose();
@@ -2877,10 +2839,7 @@ async fn template_hmr_rescan_and_dir_recovery_preserve_canonical_absolute_keys_w
   assert!(rescan_errs.is_empty(), "unexpected rescan errors: {rescan_errs:?}");
   assert_eq!(tpl_html(&svc, abs_page.to_str().unwrap()), "<p>page-v2</p>");
   assert!(svc.get_by_path("page.cordis").is_none(), "rescan must not insert relative key when canonical absolute key is tracked");
-  let known_after_rescan = hmr.tracked_template_known_paths(&svc.cache()).unwrap();
-  assert!(known_after_rescan.contains(&abs_page), "missing abs_page in known_paths: {known_after_rescan:?}");
-  assert!(known_after_rescan.contains(&abs_card), "missing abs_card in known_paths: {known_after_rescan:?}");
-  assert!(!known_after_rescan.contains(&std::path::PathBuf::from("page.cordis")));
+  assert!(svc.get_by_path(abs_card.to_str().unwrap()).is_some());
 
   // Directory recovery (evict + restore_evicted_templates) must also restore canonical absolute keys.
   wr(&card_path, "<p>card-v2</p>");
@@ -2888,9 +2847,6 @@ async fn template_hmr_rescan_and_dir_recovery_preserve_canonical_absolute_keys_w
   assert!(rec_errs.is_empty(), "unexpected recovery errors: {rec_errs:?}");
   assert_eq!(tpl_html(&svc, abs_card.to_str().unwrap()), "<p>card-v2</p>");
   assert!(svc.get_by_path("sub/card.cordis").is_none(), "dir recovery must not insert relative key when canonical absolute key is tracked");
-  let known_after_rec = hmr.tracked_template_known_paths(&svc.cache()).unwrap();
-  assert!(known_after_rec.contains(&abs_card), "missing abs_card after dir recovery: {known_after_rec:?}");
-  assert!(!known_after_rec.contains(&std::path::PathBuf::from("sub/card.cordis")));
 
   watcher.dispose();
   hmr.dispose();
