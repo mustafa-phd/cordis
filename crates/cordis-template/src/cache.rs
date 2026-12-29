@@ -767,15 +767,13 @@ impl TemplateCache {
       let (mut deps, mut dep_paths) = (HashSet::with_capacity(tpl.imports.len()), Vec::new());
       for imp in &tpl.imports {
         let Some(dep_path) = resolve_rel_path(path, &imp.path) else { continue };
-        let did = self.path_to_id.get(dep_path.as_path()).copied().unwrap_or_else(|| {
-          let did = self.intern_path_inner(dep_path.clone(), true);
-          dep_paths.extend((did != id).then_some((did, dep_path)));
-          did
-        });
-        (did != id).then(|| deps.insert(did));
+        let did = self.path_to_id.get(dep_path.as_path()).copied().unwrap_or_else(|| self.intern_path_inner(dep_path.clone(), true));
+        if did != id && deps.insert(did) && self.entries.get(&did).is_some_and(|e| e.hash.is_none()) {
+          dep_paths.push((did, dep_path));
+        }
       }
       let wait_cap = self.max_artifacts.saturating_mul(2);
-      dep_paths.into_iter().filter(|(d, _)| !self.entries.contains_key(d)).for_each(|(_, pb)| self.waiting_deps.add(id, Arc::from(pb), wait_cap));
+      dep_paths.into_iter().filter(|(d, pb)| !self.entries.contains_key(d) && !self.path_to_id.contains_key(pb.as_path())).for_each(|(_, pb)| self.waiting_deps.add(id, Arc::from(pb), wait_cap));
       self.set_dependencies_inner(id, deps);
     } else if has_deps {
       self.set_dependencies_inner(id, HashSet::new());
@@ -998,7 +996,9 @@ impl TemplateCache {
     for p in paths.iter().flatten() {
       let norm = normalize_path_cow(p);
       targets.extend(self.path_to_id.get(norm.as_ref()).copied().filter(|id| !targets.contains(id)));
-      waiting.extend(self.waiting_deps.take_for_path(norm.as_ref()));
+      if let Some(parents) = self.waiting_deps.by_path.get(norm.as_ref()) {
+        waiting.extend(parents.iter().copied());
+      }
       if !self.waiting_deps.overflowed_parents.is_empty() {
         norms.push(norm);
       }
@@ -1066,8 +1066,7 @@ impl TemplateCache {
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn evict_dir_prefixes_if_any(&mut self, prefixes: &[Option<&Path>], include_relative: bool) -> Option<Vec<TemplateId>> {
     let (mut targets, mut seen_targets) = (Vec::new(), None::<HashSet<TemplateId>>);
-    let (mut matched_wait, mut seen_wait) = (Vec::new(), None::<HashSet<Arc<Path>>>);
-    let mut matched_overflow = Vec::new();
+    let (mut waiting, mut seen_waiting) = (Vec::new(), None::<HashSet<TemplateId>>);
     let mut match_all = false;
     let has_overflow = !self.waiting_deps.overflowed_parents.is_empty();
     let mut norm_prefixes = if has_overflow { Vec::with_capacity(prefixes.len()) } else { Vec::new() };
@@ -1085,11 +1084,11 @@ impl TemplateCache {
       if let Some(ids) = entry_dirs.descendants(n) {
         ids.iter().for_each(|&id| push_inline_unique(id, &mut targets, &mut seen_targets));
       }
-      if let Some((k, _)) = self.waiting_deps.by_path.get_key_value(n) {
-        push_inline_unique(Arc::clone(k), &mut matched_wait, &mut seen_wait);
+      if let Some(parents) = self.waiting_deps.by_path.get(n) {
+        parents.iter().for_each(|&pid| push_inline_unique(pid, &mut waiting, &mut seen_waiting));
       }
       if let Some(paths) = self.waiting_deps.dirs.descendants(n) {
-        paths.iter().for_each(|wp| push_inline_unique(Arc::clone(wp), &mut matched_wait, &mut seen_wait));
+        paths.iter().filter_map(|wp| self.waiting_deps.by_path.get(wp)).flatten().for_each(|&pid| push_inline_unique(pid, &mut waiting, &mut seen_waiting));
       }
       if has_overflow {
         norm_prefixes.push(norm);
@@ -1097,28 +1096,26 @@ impl TemplateCache {
     }
     if match_all {
       targets = self.entries.keys().copied().collect();
-      matched_wait = self.waiting_deps.by_path.keys().cloned().collect();
+      waiting = self.waiting_deps.by_path.values().flatten().copied().collect();
       if has_overflow {
-        matched_overflow = self.waiting_deps.overflowed_parents.iter().copied().collect();
+        waiting.extend(self.waiting_deps.overflowed_parents.iter().copied());
       }
     } else {
       if include_relative {
         entry_dirs.relative.iter().for_each(|&id| push_inline_unique(id, &mut targets, &mut seen_targets));
-        self.waiting_deps.dirs.relative.iter().for_each(|wp| push_inline_unique(Arc::clone(wp), &mut matched_wait, &mut seen_wait));
+        self.waiting_deps.dirs.relative.iter().filter_map(|wp| self.waiting_deps.by_path.get(wp)).flatten().for_each(|&pid| push_inline_unique(pid, &mut waiting, &mut seen_waiting));
       }
       if has_overflow {
         for &pid in &self.waiting_deps.overflowed_parents {
           if self.overflowed_parent_matches(pid, |dp| (include_relative && dp.is_relative()) || norm_prefixes.iter().any(|n| dp == n.as_ref() || dp.starts_with(n.as_ref()))) {
-            matched_overflow.push(pid);
+            push_inline_unique(pid, &mut waiting, &mut seen_waiting);
           }
         }
       }
     }
-    if targets.is_empty() && matched_wait.is_empty() && matched_overflow.is_empty() {
+    if targets.is_empty() && waiting.is_empty() {
       return None;
     }
-    let mut waiting: Vec<_> = matched_wait.into_iter().flat_map(|p| self.waiting_deps.take_for_path(&p)).collect();
-    waiting.extend(matched_overflow);
     Some(self.evict_targets(targets, waiting))
   }
   #[inline]

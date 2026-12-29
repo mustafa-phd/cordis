@@ -2713,7 +2713,13 @@ fn watcher_ancestor_dir_index_boundaries_strict_cordis_dirs_relative_root_and_cl
   let evs = harness.take_events();
   assert_eq!(evs.len(), 1);
   assert!(!evs[0].invalidated.is_empty(), "removing dir of waiting dep must invalidate parent");
-  // After waiting dep is removed, another Any on /app/wait_sub must not trigger.
+  // While parent is still cached, waiting_deps stays intact so another Any on /app/wait_sub still invalidates parent.
+  harness.emit("mem:///app/wait_sub", WatchEventKind::Any);
+  let evs = harness.take_events();
+  assert_eq!(evs.len(), 1);
+  assert!(!evs[0].invalidated.is_empty(), "surviving parent must remain in waiting_deps until evicted or dep binds");
+  // Once the waiting parent itself is evicted, its waiting_deps directory index entry is cleaned up.
+  assert!(!cache.write().unwrap().remove_path("/app/parent.cordis").is_empty());
   harness.emit("mem:///app/wait_sub", WatchEventKind::Any);
   assert!(harness.take_events().is_empty());
 
@@ -3058,6 +3064,118 @@ fn waiting_deps_fifo_overflow_restores_reverse_deps_and_invalidates_shards_and_a
   assert_eq!(svc2.render("s/p.cordis", &empty).unwrap().html, "<b><em>one</em></b>");
   svc2.register_template("s/l.cordis", "<em>two</em>").unwrap();
   assert_eq!(svc2.render("s/p.cordis", &empty).unwrap().html, "<b><em>two</em></b>");
+}
+
+#[test]
+fn waiting_deps_by_path_survives_remove_path_and_relinks_on_late_bind() {
+  let svc = TemplateService::with_config(TemplateConfig { max_artifacts: 4, render_options: no_nonce_opts(), ..Default::default() });
+  let empty = HashMap::new();
+
+  svc.register_template("app/parent.cordis", "---\nimport Late from './late.cordis';\n---\n<div><Late /></div>").unwrap();
+  {
+    let cache = svc.cache();
+    let mut c = cache.write().unwrap();
+    // Prune `app/late.cordis` from unbound entries (cap = 2 * 4 = 8) into `waiting_deps.by_path` without overflowing it.
+    for i in 0..10 {
+      c.intern_path(format!("app/noise_{i}.cordis"));
+    }
+    assert!(!c.remove_path("app/late.cordis").is_empty(), "remove_path must report waiting parent");
+    assert!(!c.remove_path("app/late.cordis").is_empty(), "waiting_deps.by_path must survive remove_path");
+  }
+
+  svc.register_template("app/late.cordis", "<span>v1</span>").unwrap();
+  assert_eq!(svc.render("app/parent.cordis", &empty).unwrap().html, "<div><span>v1</span></div>");
+  let parent_tpl = svc.cache().read().unwrap().get_by_path("app/parent.cordis").unwrap();
+  let all_ctx_v1 = svc.render_context().unwrap();
+  assert_eq!(cordis_template::render_to_string(&parent_tpl, &empty, &all_ctx_v1).unwrap(), "<div><span>v1</span></div>");
+
+  svc.register_template("app/late.cordis", "<span>v2</span>").unwrap();
+  assert_eq!(svc.render("app/parent.cordis", &empty).unwrap().html, "<div><span>v2</span></div>");
+  let all_ctx_v2 = svc.render_context().unwrap();
+  assert_eq!(cordis_template::render_to_string(&parent_tpl, &empty, &all_ctx_v2).unwrap(), "<div><span>v2</span></div>");
+
+  // Evicting a waiting parent itself must still clean up its waiting_deps entries.
+  svc.register_template("app/ephemeral.cordis", "---\nimport Ghost from './ghost.cordis';\n---\n<p><Ghost /></p>").unwrap();
+  {
+    let cache = svc.cache();
+    let mut c = cache.write().unwrap();
+    for i in 0..10 {
+      c.intern_path(format!("app/cleanup_noise_{i}.cordis"));
+    }
+    assert!(!c.remove_path("app/ephemeral.cordis").is_empty());
+    assert!(c.remove_path("app/ghost.cordis").is_empty(), "evicted waiting parent must be removed from waiting_deps");
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn waiting_deps_by_path_survives_watcher_create_and_remove_dir_events() {
+  use cordis_fs::WatchEventKind;
+
+  let svc = TemplateService::with_config(TemplateConfig { max_artifacts: 4, render_options: no_nonce_opts(), ..Default::default() });
+  let empty = HashMap::new();
+  let harness = crate::MemWatcherHarness::new("mem:///site", svc.cache());
+
+  svc.register_template("/site/page.cordis", "---\nimport Late from './components/late.cordis';\n---\n<main><Late /></main>").unwrap();
+  {
+    let cache = svc.cache();
+    let mut c = cache.write().unwrap();
+    for i in 0..10 {
+      c.intern_path(format!("/site/noise_{i}.cordis"));
+    }
+  }
+
+  // Directory removal on waiting dep prefix must invalidate the parent without erasing waiting_deps.by_path.
+  harness.emit("mem:///site/components", WatchEventKind::RemoveDir);
+  let dir_evs = harness.take_events();
+  assert_eq!(dir_evs.len(), 1);
+  assert!(!dir_evs[0].invalidated.is_empty(), "RemoveDir must report waiting parent");
+
+  // File creation event (default Immediate eviction) must also preserve waiting_deps.by_path until bind runs.
+  harness.emit("mem:///site/components/late.cordis", WatchEventKind::Create);
+  let create_evs = harness.take_events();
+  assert_eq!(create_evs.len(), 1);
+  assert!(!create_evs[0].invalidated.is_empty(), "Create must still see waiting parent after RemoveDir");
+
+  svc.register_template("/site/components/late.cordis", "<span>v1</span>").unwrap();
+  assert_eq!(svc.render("/site/page.cordis", &empty).unwrap().html, "<main><span>v1</span></main>");
+
+  svc.register_template("/site/components/late.cordis", "<span>v2</span>").unwrap();
+  assert_eq!(svc.render("/site/page.cordis", &empty).unwrap().html, "<main><span>v2</span></main>");
+}
+
+#[test]
+fn bind_mid_loop_unbound_stub_pruning_tracks_preexisting_and_duplicate_imports() {
+  let empty = HashMap::new();
+
+  // 1. Pre-existing unbound stub pruned mid-loop by subsequent missing imports in the same bind call.
+  let svc = TemplateService::with_config(TemplateConfig { max_artifacts: 2, render_options: no_nonce_opts(), ..Default::default() });
+  svc.cache().write().unwrap().intern_path("app/preexisting.cordis");
+  svc
+    .register_template(
+      "app/parent.cordis",
+      "---\nimport Pre from './preexisting.cordis';\nimport M0 from './m0.cordis';\nimport M1 from './m1.cordis';\nimport M2 from './m2.cordis';\nimport M3 from './m3.cordis';\nimport M4 from './m4.cordis';\n---\n<div><Pre /></div>",
+    )
+    .unwrap();
+  svc.register_template("app/preexisting.cordis", "<span>v1</span>").unwrap();
+  assert_eq!(svc.render("app/parent.cordis", &empty).unwrap().html, "<div><span>v1</span></div>");
+  svc.register_template("app/preexisting.cordis", "<span>v2</span>").unwrap();
+  assert_eq!(svc.render("app/parent.cordis", &empty).unwrap().html, "<div><span>v2</span></div>");
+
+  // 2. Duplicate missing import whose first stub is pruned mid-loop and re-interned later in the same bind loop.
+  let svc2 = TemplateService::with_config(TemplateConfig { max_artifacts: 2, render_options: no_nonce_opts(), ..Default::default() });
+  svc2
+    .register_template(
+      "dup/parent.cordis",
+      "---\nimport First from './dup.cordis';\nimport M0 from './m0.cordis';\nimport M1 from './m1.cordis';\nimport M2 from './m2.cordis';\nimport M3 from './m3.cordis';\nimport M4 from './m4.cordis';\nimport Second from './dup.cordis';\n---\n<div><First />|<Second /></div>",
+    )
+    .unwrap();
+  svc2.register_template("dup/dup.cordis", "<b>v1</b>").unwrap();
+  assert_eq!(svc2.render("dup/parent.cordis", &empty).unwrap().html, "<div><b>v1</b>|<b>v1</b></div>");
+  svc2.register_template("dup/dup.cordis", "<b>v2</b>").unwrap();
+  assert_eq!(svc2.render("dup/parent.cordis", &empty).unwrap().html, "<div><b>v2</b>|<b>v2</b></div>");
+  assert!(!svc2.cache().write().unwrap().remove_path("dup/dup.cordis").is_empty());
+  assert!(svc2.render("dup/parent.cordis", &empty).is_err());
 }
 
 #[cfg(not(target_arch = "wasm32"))]
