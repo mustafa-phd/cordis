@@ -183,6 +183,19 @@ impl OooMode {
     out.push_str(&self.open);
     write_swap_rc_call(out, id, &core.id_prefix);
   }
+  fn abort_strict(&mut self, core: &mut StreamCore, err: SsrError, mut chunk: String, budget: &mut WalkBudget) -> Result<Poll<Option<String>>, SsrError> {
+    (core.opts.on_all_ready, core.inf, self.queued) = (None, InFlight::default(), Some(Err(err)));
+    core.err_fbs.clear();
+    core.err_fb_islands.clear();
+    core.defer_keys.clear();
+    for idx in std::mem::take(&mut self.act).into_iter().enumerate().filter_map(|(i, a)| a.map(|()| i)) {
+      self.write_slot(core, (core.base_id + idx as u64, false), raw(FALLBACK), &mut chunk, None, budget);
+      budget.check_err()?;
+    }
+    chunk.push_str(self.tail.take().as_deref().unwrap_or(""));
+    core.account_bytes(chunk.len())?;
+    Ok(Poll::Ready(Some(chunk)))
+  }
   fn poll_step(&mut self, core: &mut StreamCore, cx: &mut Context<'_>) -> Result<Poll<Option<String>>, SsrError> {
     if let Some(r) = self.queued.take() {
       return r.map(|s| Poll::Ready(Some(s)));
@@ -203,19 +216,7 @@ impl OooMode {
           }
           Ok(PendingOutcome::Slot(_)) => return Err(SsrError::Codec("unexpected slot outcome for deferred key".into())),
           Err(SsrError::Aborted) => return Err(SsrError::Aborted),
-          Err(e) if core.opts.error_mode == ErrorMode::Strict => {
-            (core.opts.on_all_ready, core.inf, self.queued) = (None, InFlight::default(), Some(Err(e)));
-            core.err_fbs.clear();
-            core.err_fb_islands.clear();
-            core.defer_keys.clear();
-            for idx in std::mem::take(&mut self.act).into_iter().enumerate().filter_map(|(i, a)| a.map(|()| i)) {
-              self.write_slot(core, (core.base_id + idx as u64, false), raw(FALLBACK), &mut chunk, None, &mut budget);
-              budget.check_err()?;
-            }
-            chunk.push_str(self.tail.take().as_deref().unwrap_or(""));
-            core.account_bytes(chunk.len())?;
-            return Ok(Poll::Ready(Some(chunk)));
-          }
+          Err(e) if core.opts.error_mode == ErrorMode::Strict => return self.abort_strict(core, e, chunk, &mut budget),
           Err(e) => {
             core.opts.notify_error(&e);
             let msg = e.to_string();
@@ -234,19 +235,7 @@ impl OooMode {
         let fb_island = slot_take(&mut core.err_fb_islands, idx).is_some() && slot_res.is_err() && slot_fb.is_some();
         let node = match resolve_boundary_outcome(slot_res, slot_fb, &core.opts) {
           BoundaryOutcome::Aborted => return Err(SsrError::Aborted),
-          BoundaryOutcome::Strict(e) => {
-            (core.opts.on_all_ready, core.inf, self.queued) = (None, InFlight::default(), Some(Err(e)));
-            core.err_fbs.clear();
-            core.err_fb_islands.clear();
-            core.defer_keys.clear();
-            for idx in std::mem::take(&mut self.act).into_iter().enumerate().filter_map(|(i, a)| a.map(|()| i)) {
-              self.write_slot(core, (core.base_id + idx as u64, false), raw(FALLBACK), &mut chunk, None, &mut budget);
-              budget.check_err()?;
-            }
-            chunk.push_str(self.tail.take().as_deref().unwrap_or(""));
-            core.account_bytes(chunk.len())?;
-            return Ok(Poll::Ready(Some(chunk)));
-          }
+          BoundaryOutcome::Strict(e) => return self.abort_strict(core, e, chunk, &mut budget),
           BoundaryOutcome::Node(n) => {
             slot_take(&mut self.act, idx);
             n

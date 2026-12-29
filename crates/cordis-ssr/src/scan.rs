@@ -1101,6 +1101,15 @@ impl Html5Scanner {
       }
     }
   }
+  fn push_foreign_tag<const TRACK_FOREIGN_RAW: bool>(&mut self, tag: &[u8]) {
+    if tag.eq_ignore_ascii_case(b"template") {
+      self.foreign_tmpl.push((self.ns.len, self.ns.overflow));
+    } else if TRACK_FOREIGN_RAW && tag.eq_ignore_ascii_case(b"script") {
+      self.foreign_raw.push(("script", self.ns.len, self.ns.overflow));
+    } else if TRACK_FOREIGN_RAW && tag.eq_ignore_ascii_case(b"style") {
+      self.foreign_raw.push(("style", self.ns.len, self.ns.overflow));
+    }
+  }
   fn apply_foreign_open<const TRACK_FOREIGN_RAW: bool>(&mut self, tag: &[u8], pending: TagPending, self_closing: bool, attr_hit: bool) -> bool {
     let is_breakout = pending == TagPending::BreakoutForeign || (pending == TagPending::ForeignFont && attr_hit);
     if !self.foreign_raw.is_empty() {
@@ -1112,12 +1121,8 @@ impl Html5Scanner {
       if !self_closing {
         if matches!(pending, TagPending::OpenNs(f) if f <= 3) {
           self.ns.apply_ns_pending(pending, false, false);
-        } else if tag.eq_ignore_ascii_case(b"template") {
-          self.foreign_tmpl.push((self.ns.len, self.ns.overflow));
-        } else if TRACK_FOREIGN_RAW && tag.eq_ignore_ascii_case(b"script") {
-          self.foreign_raw.push(("script", self.ns.len, self.ns.overflow));
-        } else if TRACK_FOREIGN_RAW && tag.eq_ignore_ascii_case(b"style") {
-          self.foreign_raw.push(("style", self.ns.len, self.ns.overflow));
+        } else {
+          self.push_foreign_tag::<TRACK_FOREIGN_RAW>(tag);
         }
       }
       return false;
@@ -1128,13 +1133,7 @@ impl Html5Scanner {
       return true;
     }
     if !self_closing && self.ns.in_foreign() {
-      if tag.eq_ignore_ascii_case(b"template") {
-        self.foreign_tmpl.push((self.ns.len, self.ns.overflow));
-      } else if TRACK_FOREIGN_RAW && tag.eq_ignore_ascii_case(b"script") {
-        self.foreign_raw.push(("script", self.ns.len, self.ns.overflow));
-      } else if TRACK_FOREIGN_RAW && tag.eq_ignore_ascii_case(b"style") {
-        self.foreign_raw.push(("style", self.ns.len, self.ns.overflow));
-      }
+      self.push_foreign_tag::<TRACK_FOREIGN_RAW>(tag);
     }
     false
   }

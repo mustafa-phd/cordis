@@ -3393,7 +3393,7 @@ async fn slot_props_postcard_helpers_and_scoped_render_with_slots_and_head() {
   let scoped = ctx.get_service::<TemplateService>().unwrap();
   let permit = scoped.acquire_render_permit().await.unwrap();
   let req = TemplateRequest { path: "page.cordis".into(), props: HashMap::from([("title".into(), TemplateValue::String("Home".into())), ("user".into(), TemplateValue::String("ada".into()))]) };
-  let resp = TemplateService::render_scoped_with_permit_and_cancel(&scoped, Some(&ctx), req.clone(), permit, Arc::new(AtomicBool::new(false))).await.unwrap();
+  let resp = TemplateService::render_scoped_with_permit_and_cancel_with_scope(&scoped, Some(&ctx), req.clone(), permit, Arc::new(AtomicBool::new(false)), || ()).await.unwrap();
   assert!(resp.html.contains(r#"<meta name="page-title" content="Home"></head>"#), "head hook missing: {}", resp.html);
   assert!(resp.html.contains("<h1>ADA!</h1>"), "postcard helper output missing: {}", resp.html);
   assert!(resp.html.contains(r#"<section data-slot="widget">ada</section>"#), "slot props missing: {}", resp.html);
@@ -3402,7 +3402,7 @@ async fn slot_props_postcard_helpers_and_scoped_render_with_slots_and_head() {
   assert!(svc.unregister_host_fn("shout"));
   assert!(!svc.has_host_fn("shout") && !svc.unregister_host_fn("shout"));
   let permit2 = scoped.acquire_render_permit().await.unwrap();
-  let err = TemplateService::render_scoped_with_permit_and_cancel(&scoped, Some(&ctx), req, permit2, Arc::new(AtomicBool::new(false))).await.unwrap_err();
+  let err = TemplateService::render_scoped_with_permit_and_cancel_with_scope(&scoped, Some(&ctx), req, permit2, Arc::new(AtomicBool::new(false)), || ()).await.unwrap_err();
   assert!(err.to_string().contains("shout"), "expected unknown helper error after unregister, got: {err}");
   ctx.fiber().dispose().await.unwrap();
 }
@@ -3473,9 +3473,16 @@ async fn wave35a_postcard_host_faults_slot_props_typed_errors_past_64_and_single
   let _tp = ctx.provide(Arc::clone(&svc_p)).unwrap();
   let scoped = ctx.get_service::<TemplateService>().unwrap();
   let p1 = scoped.acquire_render_permit().await.unwrap();
-  let r1 = TemplateService::render_scoped_with_permit_and_cancel(&scoped, Some(&ctx), TemplateRequest { path: "empty.cordis".into(), props: HashMap::new() }, p1, Arc::new(AtomicBool::new(false)))
-    .await
-    .unwrap();
+  let r1 = TemplateService::render_scoped_with_permit_and_cancel_with_scope(
+    &scoped,
+    Some(&ctx),
+    TemplateRequest { path: "empty.cordis".into(), props: HashMap::new() },
+    p1,
+    Arc::new(AtomicBool::new(false)),
+    || (),
+  )
+  .await
+  .unwrap();
   assert_eq!(r1.html, "<span>EMPTY</span>");
   let schema = BTreeMap::from([("theme".into(), Some(TemplateValue::String("dark".into())))]);
   let default_tpl = cordis_template::TemplateCompiler::new().compile_with_props(r#"<slot name="default_slot">fb</slot>"#, schema).unwrap();
@@ -3484,9 +3491,16 @@ async fn wave35a_postcard_host_faults_slot_props_typed_errors_past_64_and_single
 
   // Pre-cancelled render_scoped_with_permit_and_cancel returns Cancelled and releases permit.
   let p3 = scoped.acquire_render_permit().await.unwrap();
-  let err_c = TemplateService::render_scoped_with_permit_and_cancel(&scoped, Some(&ctx), TemplateRequest { path: "empty.cordis".into(), props: HashMap::new() }, p3, Arc::new(AtomicBool::new(true)))
-    .await
-    .unwrap_err();
+  let err_c = TemplateService::render_scoped_with_permit_and_cancel_with_scope(
+    &scoped,
+    Some(&ctx),
+    TemplateRequest { path: "empty.cordis".into(), props: HashMap::new() },
+    p3,
+    Arc::new(AtomicBool::new(true)),
+    || (),
+  )
+  .await
+  .unwrap_err();
   assert!(matches!(err_c, TemplateError::Vm { kind: cordis_template::VmErrorKind::Cancelled, .. }));
 
   // 3. Typed deferred slot errors past 64 entries: 70 slots failing with TemplateError::Cache must NOT downgrade to Render.
@@ -3519,12 +3533,13 @@ async fn wave35a_postcard_host_faults_slot_props_typed_errors_past_64_and_single
   let _tp = ctx_h.provide(Arc::clone(&svc_h)).unwrap();
   let scoped_h = ctx_h.get_service::<TemplateService>().unwrap();
   let ph = scoped_h.acquire_render_permit().await.unwrap();
-  let rh = TemplateService::render_scoped_with_permit_and_cancel(
+  let rh = TemplateService::render_scoped_with_permit_and_cancel_with_scope(
     &scoped_h,
     Some(&ctx_h),
     TemplateRequest { path: "head_once.cordis".into(), props: props([("title", TemplateValue::String("Once".into()))]) },
     ph,
     Arc::new(AtomicBool::new(false)),
+    || (),
   )
   .await
   .unwrap();
@@ -3690,7 +3705,7 @@ async fn cooperative_cancel_aborts_head_collection_and_html_assembly_and_release
   assert!(scoped.try_acquire_render_permit().is_err(), "single permit must be held while render is in flight");
   let req = TemplateRequest { path: "page.cordis".into(), props: HashMap::from([("title".into(), TemplateValue::String("T".into()))]) };
   let (scoped_t, ctx_t, req_t, cancel_t) = (scoped.clone(), ctx.clone(), req.clone(), Arc::clone(&cancel));
-  let task = tokio::spawn(async move { TemplateService::render_scoped_with_permit_and_cancel(&scoped_t, Some(&ctx_t), req_t, permit, cancel_t).await });
+  let task = tokio::spawn(async move { TemplateService::render_scoped_with_permit_and_cancel_with_scope(&scoped_t, Some(&ctx_t), req_t, permit, cancel_t, || ()).await });
 
   entered.notified().await;
   cancel.store(true, Ordering::Release);
@@ -3722,7 +3737,7 @@ async fn cooperative_cancel_aborts_head_collection_and_html_assembly_and_release
     let scoped2 = ctx2.get_service::<TemplateService>().unwrap();
 
     let permit2 = scoped2.try_acquire_render_permit().unwrap();
-    let err2 = TemplateService::render_scoped_with_permit_and_cancel(&scoped2, Some(&ctx2), req.clone(), permit2, Arc::clone(&cancel_late))
+    let err2 = TemplateService::render_scoped_with_permit_and_cancel_with_scope(&scoped2, Some(&ctx2), req.clone(), permit2, Arc::clone(&cancel_late), || ())
       .await
       .expect_err("late cancel before finish_html_with_head must return Cancelled");
     assert!(matches!(err2, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }), "emit_node={emit_node}: expected Cancelled, got: {err2:?}");

@@ -216,24 +216,6 @@ fn write_js_escaped_string(s: &str, out: &mut String) {
   out.push_str(&s[last..]);
   out.push('"');
 }
-fn write_js_escaped_json(s: &str, out: &mut String) {
-  out.reserve(s.len());
-  let mut last = 0;
-  for (i, ch) in s.char_indices() {
-    let esc = match ch {
-      '<' => "\\u003c",
-      '>' => "\\u003e",
-      '&' => "\\u0026",
-      '\u{2028}' => "\\u2028",
-      '\u{2029}' => "\\u2029",
-      _ => continue,
-    };
-    out.push_str(&s[last..i]);
-    out.push_str(esc);
-    last = i + ch.len_utf8();
-  }
-  out.push_str(&s[last..]);
-}
 pub(super) fn merge_attrs(dst: &mut [AttrCollector; 2], src: [AttrCollector; 2]) {
   for (d, s) in dst.iter_mut().zip(src) {
     if d.entries.is_empty() {
@@ -534,7 +516,7 @@ impl StreamCore {
         out.push_str("window.$cordisD(");
         write_js_escaped_string(key, out);
         out.push(',');
-        write_js_escaped_json(json, out);
+        out.push_str(&crate::escape::escape_script_json(json));
         out.push_str(")</script>");
       }
       Ok(DeferredPayload::Bytes(bytes)) => {

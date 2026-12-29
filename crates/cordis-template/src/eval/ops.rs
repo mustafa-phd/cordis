@@ -9,7 +9,7 @@ use super::{
 use crate::{
   cache::ScopeMap,
   error::{SourceSpan, TemplateError, VmErrorKind},
-  ir::{BlockBatch, CompiledTemplate, ComponentExec, DEFAULT_SLOT, EscapeContext, ExecOp, ExecProgram, FastPropArg, GuardedTarget, PropSchema, SanitizedAttrKind, SimpleRef},
+  ir::{BlockBatch, CompiledTemplate, ComponentExec, DEFAULT_SLOT, EscapeContext, ExecOp, ExecProgram, FastPropArg, GuardedTarget, PropSchema, SimpleRef},
 };
 use cordis_ssr::TemplateValue;
 use std::{borrow::Cow, cell::RefCell, collections::HashMap, path::Path, sync::Arc};
@@ -558,13 +558,7 @@ fn exec_leaf_op<const FAST: bool>(op: ExecOp, lctx: LeafCtx<'_, '_>, budget: &mu
       let out = &mut HtmlOut { budget, prog, span, buf };
       match slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
         SlotVal::Ref(TemplateValue::Map(m)) => match m.get(prog.pool_str(field)) {
-          Some(TemplateValue::String(s)) => match wctx {
-            Some(EscapeContext::Text) => write_escaped_fast::<false, false>(s, 0, out)?,
-            Some(EscapeContext::AttrQuoted) => write_escaped_fast::<true, false>(s, 0, out)?,
-            Some(EscapeContext::AttrUnquoted) => write_escaped_fast::<true, true>(s, 0, out)?,
-            Some(EscapeContext::UrlAttr) => write_sanitized_charged(s, SanitizedAttrKind::Url, 0, out)?,
-            _ => write_str_ctx(s, out, wctx, 0)?,
-          },
+          Some(TemplateValue::String(s)) => write_str_ctx(s, out, wctx, 0)?,
           Some(TemplateValue::Int(n)) => write_i64(*n, out, wctx)?,
           Some(v) => write_val(wctx, v, out)?,
           None => write_null(out, wctx)?,
