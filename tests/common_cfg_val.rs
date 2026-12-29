@@ -71,7 +71,7 @@ pub(crate) use cfg_val;
 macro_rules! define_json_helpers {
   () => {
     #[allow(dead_code)]
-    pub fn json_to_cv(v: &serde_json::Value) -> cordis_spec::ConfigValue {
+    pub(crate) fn json_to_cv(v: &serde_json::Value) -> cordis_spec::ConfigValue {
       use cordis_spec::ConfigValue;
       match v {
         serde_json::Value::Null => ConfigValue::Null,
@@ -84,7 +84,7 @@ macro_rules! define_json_helpers {
     }
 
     #[allow(dead_code)]
-    pub fn cv_to_json(v: &cordis_spec::ConfigValue) -> serde_json::Value {
+    pub(crate) fn cv_to_json(v: &cordis_spec::ConfigValue) -> serde_json::Value {
       use cordis_spec::ConfigValue;
       match v {
         ConfigValue::Null => serde_json::Value::Null,

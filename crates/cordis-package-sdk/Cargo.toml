@@ -33,6 +33,7 @@ wit-bindgen = { workspace = true, optional = true }
 # while `wit_bindgen::generate!` requires `#[allow(unsafe_code)]` on `wasm32` targets.
 [lints.rust]
 unsafe_code = "deny"
+unreachable_pub = "warn"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }

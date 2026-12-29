@@ -215,7 +215,7 @@ async fn error_event_filters_by_logger_realm_and_guards_reentrancy() {
       let n = *count;
       drop(count);
       if n == 1 && msg.kind == LoggerType::Error {
-        let _ = self.ctx.emit::<ErrorEvent>(&FiberErrorReport { fiber: self.ctx.fiber().clone(), error: CoreError::custom("reentrant boom") });
+        let _ = self.ctx.emit::<ErrorEvent>(&FiberErrorReport::new(&self.ctx, CoreError::custom("reentrant boom")));
       }
       Ok(())
     }
@@ -224,7 +224,7 @@ async fn error_event_filters_by_logger_realm_and_guards_reentrancy() {
   let reentrant = Arc::new(ReentrantExporter { ctx: ctx.clone(), calls: Mutex::new(0) });
   let _d3 = main_svc.exporter(&ctx, reentrant.clone()).unwrap();
 
-  let _ = ctx.emit::<ErrorEvent>(&FiberErrorReport { fiber: ctx.fiber().clone(), error: CoreError::custom("outer boom") });
+  let _ = ctx.emit::<ErrorEvent>(&FiberErrorReport::new(&ctx, CoreError::custom("outer boom")));
 
   assert_eq!(*reentrant.calls.lock().unwrap(), 1, "re-entrant ErrorEvent must be suppressed to prevent infinite recursion");
 }

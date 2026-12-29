@@ -22,7 +22,7 @@ impl<S: Send + Sync + 'static> BridgeLock for RwLock<S> {
   }
 }
 #[derive(Default)]
-pub(super) struct OwnerCounts(FxHashMap<Option<u64>, usize>);
+struct OwnerCounts(FxHashMap<Option<u64>, usize>);
 impl OwnerCounts {
   pub(super) fn count(&self, owner: Option<u64>) -> usize {
     self.0.get(&owner).copied().unwrap_or(0)
@@ -40,7 +40,7 @@ impl OwnerCounts {
     }
   }
 }
-pub(super) fn dispose_cleanup(slot: &mut Option<cordis_core::Disposable>) {
+fn dispose_cleanup(slot: &mut Option<cordis_core::Disposable>) {
   if let Some(d) = slot.take() {
     let _ = d.dispose_sync();
   }
@@ -80,10 +80,10 @@ impl<T> OwnedBridgeTable<T> {
   pub(super) fn reserve(&mut self, owner: Option<u64>) {
     self.counts.inc(owner)
   }
-  pub(super) fn release_reservation(&mut self, owner: Option<u64>) {
+  fn release_reservation(&mut self, owner: Option<u64>) {
     self.counts.dec(owner)
   }
-  pub(super) fn insert_reserved(&mut self, id: u64, owner: Option<u64>, value: T) {
+  fn insert_reserved(&mut self, id: u64, owner: Option<u64>, value: T) {
     self.entries.insert(id, OwnedBridgeEntry { owner, value, disposer: None });
   }
   #[cfg(any(feature = "bridge-server", feature = "bridge-timer", feature = "bridge-ssr"))]
@@ -99,7 +99,7 @@ impl<T> OwnedBridgeTable<T> {
   pub(super) fn get_mut(&mut self, id: u64) -> Option<&mut T> {
     self.entries.get_mut(&id).map(|e| &mut e.value)
   }
-  pub(super) fn is_accessible_by(&self, id: u64, is_host: bool, caller_owner: Option<u64>) -> bool {
+  fn is_accessible_by(&self, id: u64, is_host: bool, caller_owner: Option<u64>) -> bool {
     self.entries.get(&id).is_some_and(|e| is_host || e.owner == caller_owner)
   }
   #[cfg(any(feature = "bridge-http", feature = "bridge-timer"))]
@@ -123,7 +123,7 @@ impl<T> OwnedBridgeTable<T> {
     self.counts.dec(entry.owner);
     Some(entry)
   }
-  pub(super) fn attach_disposer(&mut self, id: u64, disposer: cordis_core::Disposable) -> Option<cordis_core::Disposable> {
+  fn attach_disposer(&mut self, id: u64, disposer: cordis_core::Disposable) -> Option<cordis_core::Disposable> {
     if let Some(entry) = self.entries.get_mut(&id) {
       entry.disposer = Some(disposer);
       None

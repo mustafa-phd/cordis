@@ -39,10 +39,10 @@ use std::{
 };
 use url::Url;
 
-pub(super) const CHUNK: usize = 256 * 1024;
-pub(super) const READ_BATCH_CHUNKS: usize = 4;
+const CHUNK: usize = 256 * 1024;
+const READ_BATCH_CHUNKS: usize = 4;
 pub(super) const READDIR_BATCH: usize = 256;
-pub(super) const WALK_BATCH: usize = 512;
+const WALK_BATCH: usize = 512;
 const SMALL_READ_STACK: usize = 4096;
 const MAX_IOV: usize = 1024;
 
@@ -982,7 +982,7 @@ pub(super) fn stream_from_file(sf: std::fs::File, initial: Option<Vec<u8>>, rem:
     Ok((batch, (rem != Some(0)).then_some((sf, rem, max_read))))
   })
 }
-pub(super) type BatchFn<S, T> = fn(S, &Url) -> FsResult<(VecDeque<FsResult<T>>, Option<S>)>;
+type BatchFn<S, T> = fn(S, &Url) -> FsResult<(VecDeque<FsResult<T>>, Option<S>)>;
 pub(super) fn batched_stream<S: Send + 'static, T: Send + 'static>(
   state: S, initial: VecDeque<FsResult<T>>, url: Url, next_batch: BatchFn<S, T>,
 ) -> std::pin::Pin<Box<dyn futures_util::Stream<Item = FsResult<T>> + Send>> {
@@ -1021,7 +1021,7 @@ pub(super) async fn stream_write_chunks<F: Send + 'static>(
   }
   Ok((file, pending))
 }
-pub(super) type OpenWriteResult = (std::fs::File, Option<(u64, u64)>, u64);
+type OpenWriteResult = (std::fs::File, Option<(u64, u64)>, u64);
 pub(super) fn open_for_write(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, opts: &WriteOptions, truncate_on_open: bool) -> FsResult<OpenWriteResult> {
   let (no_im, create_new) = (opts.if_match.is_none(), opts.if_match.is_none() && opts.exclusive);
   let spec = SafeOpenOptions {
@@ -1270,7 +1270,7 @@ impl WalkBackend for LocalWalkBackend {
   fn child_dir(_parent: &LocalWalkDir, name: &str) -> LocalWalkDir {
     LocalWalkDir::Child(name.to_owned())
   }
-  fn init(&mut self, root_url: &Url, follow_symlinks: bool, same_fs: bool) -> impl std::future::Future<Output = FsResult<Option<(LocalWalkDir, Option<u64>, Option<Url>)>>> {
+  fn init(&mut self, root_url: &Url, follow_symlinks: bool, same_fs: bool) -> impl Future<Output = FsResult<Option<(LocalWalkDir, Option<u64>, Option<Url>)>>> {
     std::future::ready((|| {
       let WalkRoot::Uninit { root_path, roots } = std::mem::replace(&mut self.root, WalkRoot::Unconfined) else { return Ok(None) };
       self.follow_symlinks = follow_symlinks;
@@ -1294,7 +1294,7 @@ impl WalkBackend for LocalWalkBackend {
       Ok(Some((LocalWalkDir::Root, dev, canon)))
     })())
   }
-  fn read_dir(&mut self, dir: &LocalWalkDir, _dir_url: &Url, depth: usize) -> impl std::future::Future<Output = FsResult<Option<Vec<DirEntry>>>> {
+  fn read_dir(&mut self, dir: &LocalWalkDir, _dir_url: &Url, depth: usize) -> impl Future<Output = FsResult<Option<Vec<DirEntry>>>> {
     std::future::ready((|| {
       let is_conf = matches!(self.root, WalkRoot::Confined { .. });
       if !matches!(dir, LocalWalkDir::Root) {
@@ -1325,7 +1325,7 @@ impl WalkBackend for LocalWalkBackend {
       self.read_dir_entries(is_conf)
     })())
   }
-  fn stat_child(&self, _parent: &LocalWalkDir, name: &str, _url: &Url) -> impl std::future::Future<Output = FsResult<Option<Stats>>> {
+  fn stat_child(&self, _parent: &LocalWalkDir, name: &str, _url: &Url) -> impl Future<Output = FsResult<Option<Stats>>> {
     std::future::ready((|| {
       let Some(cur_dir) = self.dir_stack.last() else { return Ok(None) };
       let is_conf = matches!(self.root, WalkRoot::Confined { .. });
@@ -1339,7 +1339,7 @@ impl WalkBackend for LocalWalkBackend {
       cur_dir.symlink_metadata(name).map(|m| Some(cap_to_stats(&m))).or_else(map)
     })())
   }
-  fn resolve_symlink(&mut self, _parent: &LocalWalkDir, name: &str, sym_url: &Url) -> impl std::future::Future<Output = FsResult<Option<(Url, EntryType, LocalWalkDir, Option<Stats>)>>> {
+  fn resolve_symlink(&mut self, _parent: &LocalWalkDir, name: &str, sym_url: &Url) -> impl Future<Output = FsResult<Option<(Url, EntryType, LocalWalkDir, Option<Stats>)>>> {
     std::future::ready((|| {
       let path = self.path_stack.last().map_or_else(|| PathBuf::from(name), |p| p.join(name));
       match &self.root {

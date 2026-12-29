@@ -1,7 +1,13 @@
 #![forbid(unsafe_code)]
 
+#[cfg(all(feature = "cron-tz", not(target_arch = "wasm32")))]
+#[path = "../../../tests/common_temp_dir.rs"]
+mod common_temp_dir;
+
 #[cfg(feature = "cron-tz")]
 mod tzif_tests {
+  #[cfg(not(target_arch = "wasm32"))]
+  use crate::common_temp_dir::TempDir;
   use cordis_timer::{CronSchedule, CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, MAX_TIMEZONE_BYTES};
 
   fn utc(y: i64, mo: u8, d: u8, h: u8, mi: u8, s: u8) -> i64 {
@@ -130,8 +136,28 @@ mod tzif_tests {
     out
   }
 
+  #[cfg(not(target_arch = "wasm32"))]
   #[test]
   fn path_traversal_and_malformed_tzif_rejection() {
+    if std::env::var_os("CORDIS_TZIF_CHILD").is_some() {
+      assert!(CronTimeZone::parse("Test/Valid").is_ok());
+      for (zone, expected) in [
+        ("Test/BadMagic", "malformed TZif header"),
+        ("Test/V1Only", "unsupported TZif version (expected v2 or v3)"),
+        ("Test/Truncated", "malformed TZif POSIX footer"),
+        ("Test/NonMono", "non-monotonic TZif transition timestamps"),
+        ("Test/BadIdx", "TZif transition type index out of bounds"),
+        ("Test/BadDst", "invalid TZif isdst flag"),
+        ("Test/BadOff", "TZif UTC offset 100000s out of range"),
+        ("Test/BadFooter", "malformed TZif POSIX footer"),
+        ("Test/BadPosix", "invalid numeric field in timezone 'NOT_A_POSIX_TZ'"),
+        ("Test/Oversized", "timezone file 'Test/Oversized' exceeds maximum of 65536 bytes"),
+      ] {
+        assert_eq!(CronTimeZone::parse(zone).unwrap_err().to_string(), expected, "unexpected error for {zone}");
+      }
+      return;
+    }
+
     for (bad_name, expected_err) in [
       ("../etc/passwd", "unknown or malformed timezone '../etc/passwd'"),
       ("/etc/passwd", "unknown or malformed timezone '/etc/passwd'"),
@@ -150,19 +176,7 @@ mod tzif_tests {
     }
 
     // Exercise TZif validation end-to-end via TZDIR + CronTimeZone::parse in a child process (keeps #![forbid(unsafe_code)]).
-    struct TempDirGuard(std::path::PathBuf);
-    impl Drop for TempDirGuard {
-      fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-      }
-    }
-    static TZIF_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = TZIF_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir_guard = TempDirGuard(std::env::temp_dir().join(format!("cordis-tzif-test-{}-{seq}", std::process::id())));
-    let dir = &dir_guard.0;
-    let zone_dir = dir.join("Test");
-    let _ = std::fs::remove_dir_all(dir);
-    std::fs::create_dir_all(&zone_dir).unwrap();
+    let dir = TempDir::new("tzif-test");
     let valid = build_minimal_tzif(b'2', &[1_000, 2_000], &[0, 1], &[(0, 0, 0), (3600, 1, 0)], b"\nUTC0\n");
     let v1_only = build_minimal_tzif(0, &[], &[], &[(0, 0, 0)], b"\nUTC0\n");
     let non_mono = build_minimal_tzif(b'2', &[2_000, 1_000], &[0, 1], &[(0, 0, 0), (3600, 1, 0)], b"\nUTC0\n");
@@ -173,50 +187,28 @@ mod tzif_tests {
     let bad_posix = build_minimal_tzif(b'2', &[], &[], &[(0, 0, 0)], b"\nNOT_A_POSIX_TZ\n");
     let oversized = vec![0u8; 65_537];
     for (file, data) in [
-      ("Valid", valid.as_slice()),
-      ("BadMagic", b"NOPE2".as_slice()),
-      ("V1Only", v1_only.as_slice()),
-      ("Truncated", &valid[..valid.len() - 3]),
-      ("NonMono", non_mono.as_slice()),
-      ("BadIdx", bad_idx.as_slice()),
-      ("BadDst", bad_dst.as_slice()),
-      ("BadOff", bad_off.as_slice()),
-      ("BadFooter", bad_footer.as_slice()),
-      ("BadPosix", bad_posix.as_slice()),
-      ("Oversized", oversized.as_slice()),
+      ("Test/Valid", valid.as_slice()),
+      ("Test/BadMagic", b"NOPE2".as_slice()),
+      ("Test/V1Only", v1_only.as_slice()),
+      ("Test/Truncated", &valid[..valid.len() - 3]),
+      ("Test/NonMono", non_mono.as_slice()),
+      ("Test/BadIdx", bad_idx.as_slice()),
+      ("Test/BadDst", bad_dst.as_slice()),
+      ("Test/BadOff", bad_off.as_slice()),
+      ("Test/BadFooter", bad_footer.as_slice()),
+      ("Test/BadPosix", bad_posix.as_slice()),
+      ("Test/Oversized", oversized.as_slice()),
     ] {
-      std::fs::write(zone_dir.join(file), data).unwrap();
+      dir.write_file(file, data);
     }
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .args(["--exact", "tzif_tests::tzif_disk_validation_child", "--nocapture"])
-      .env("TZDIR", dir)
+      .args(["--exact", "tzif_tests::path_traversal_and_malformed_tzif_rejection", "--nocapture"])
+      .env("TZDIR", dir.path())
       .env("CORDIS_TZIF_CHILD", "1")
       .output()
       .unwrap();
-    drop(dir_guard);
+    drop(dir);
     assert!(output.status.success(), "TZif child validation failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-  }
-
-  #[test]
-  fn tzif_disk_validation_child() {
-    if std::env::var_os("CORDIS_TZIF_CHILD").is_none() {
-      return;
-    }
-    assert!(CronTimeZone::parse("Test/Valid").is_ok());
-    for (zone, expected) in [
-      ("Test/BadMagic", "malformed TZif header"),
-      ("Test/V1Only", "unsupported TZif version (expected v2 or v3)"),
-      ("Test/Truncated", "malformed TZif POSIX footer"),
-      ("Test/NonMono", "non-monotonic TZif transition timestamps"),
-      ("Test/BadIdx", "TZif transition type index out of bounds"),
-      ("Test/BadDst", "invalid TZif isdst flag"),
-      ("Test/BadOff", "TZif UTC offset 100000s out of range"),
-      ("Test/BadFooter", "malformed TZif POSIX footer"),
-      ("Test/BadPosix", "invalid numeric field in timezone 'NOT_A_POSIX_TZ'"),
-      ("Test/Oversized", "timezone file 'Test/Oversized' exceeds maximum of 65536 bytes"),
-    ] {
-      assert_eq!(CronTimeZone::parse(zone).unwrap_err().to_string(), expected, "unexpected error for {zone}");
-    }
   }
 
   #[test]
@@ -244,6 +236,7 @@ mod tzif_tests {
     }
   }
 
+  #[cfg(not(target_arch = "wasm32"))]
   #[test]
   fn tzif_cache_negative_isolation_and_on_demand_disk_deserialize() {
     #[derive(serde::Serialize)]
@@ -254,19 +247,29 @@ mod tzif_tests {
       Iana(&'a str),
     }
 
-    // Disk-only zone (not in built-in table): deserialize loads TZif from disk on demand.
+    if std::env::var_os("CORDIS_TZIF_CACHE_CHILD").is_none() {
+      let dir = TempDir::new("tzif-cache-fixture");
+      let fiji_tzif = build_minimal_tzif(b'2', &[], &[], &[(12 * 3600, 0, 0)], b"\n<+12>-12\n");
+      dir.write_file("Pacific/Fiji", &fiji_tzif);
+      let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tzif_tests::tzif_cache_negative_isolation_and_on_demand_disk_deserialize", "--nocapture"])
+        .env("TZDIR", dir.path())
+        .env("CORDIS_TZIF_CACHE_CHILD", "1")
+        .output()
+        .unwrap();
+      drop(dir);
+      assert!(output.status.success(), "TZif cache child failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+      return;
+    }
+
+    // Disk-only zone (not in built-in table): deserialize loads synthetic TZif from TZDIR on demand.
     let disk_only = "Pacific/Fiji";
-    let has_fiji = std::path::Path::new("/usr/share/zoneinfo/Pacific/Fiji").is_file();
     let fiji_wire = postcard::to_allocvec(&FakeWireTz::Iana(disk_only)).unwrap();
-    let fiji_decoded = if has_fiji {
-      let decoded: CronTimeZone = postcard::from_bytes(&fiji_wire).expect("deserialize should load uncached disk zone");
-      let parsed = CronTimeZone::parse(disk_only).unwrap();
-      assert_eq!(decoded, parsed);
-      assert!(matches!(decoded, CronTimeZone::Iana(ref tz) if tz.name() == disk_only));
-      Some(decoded)
-    } else {
-      None
-    };
+    let fiji_decoded: CronTimeZone = postcard::from_bytes(&fiji_wire).expect("deserialize should load uncached disk zone");
+    let parsed = CronTimeZone::parse(disk_only).unwrap();
+    assert_eq!(fiji_decoded, parsed);
+    assert!(matches!(fiji_decoded, CronTimeZone::Iana(ref tz) if tz.name() == disk_only));
+    assert_eq!(fiji_decoded.offset_at_utc(utc(2026, 7, 15, 12, 0, 0)), 12 * 3600);
 
     // Flood both parse() and deserialize() with > 1024 nonexistent zones:
     // negative cache is bounded and isolated so it must never evict valid positive entries.
@@ -279,13 +282,11 @@ mod tzif_tests {
     assert!(CronTimeZone::parse("Fake/Zone_1099").is_err());
 
     // Previously cached disk-only zone must remain cached and intact after negative-cache flood.
-    if let Some(expected) = fiji_decoded {
-      let decoded_after: CronTimeZone = postcard::from_bytes(&fiji_wire).unwrap();
-      assert_eq!(decoded_after, expected);
-      assert!(matches!(decoded_after, CronTimeZone::Iana(ref tz) if tz.name() == disk_only));
-    }
+    let decoded_after: CronTimeZone = postcard::from_bytes(&fiji_wire).unwrap();
+    assert_eq!(decoded_after, fiji_decoded);
+    assert!(matches!(decoded_after, CronTimeZone::Iana(ref tz) if tz.name() == disk_only));
 
-    // Built-in zone still resolves cleanly (and as Iana when disk zoneinfo exists).
+    // Built-in zone still resolves cleanly.
     let ny = CronTimeZone::parse("America/New_York").unwrap();
     assert_eq!(ny.offset_at_utc(utc(2026, 1, 15, 12, 0, 0)), -5 * 3600);
     let ny_wire = postcard::to_allocvec(&FakeWireTz::Iana("America/New_York")).unwrap();
@@ -294,16 +295,91 @@ mod tzif_tests {
     assert_eq!(ny_decoded.offset_at_utc(utc(2026, 7, 15, 12, 0, 0)), -4 * 3600);
   }
 
+  #[cfg(not(target_arch = "wasm32"))]
   #[test]
   fn tzif_cold_process_deserialization_roundtrips() {
+    #[derive(serde::Serialize)]
+    enum FakeWireTz<'a> {
+      _Utc,
+      _FixedOffset(i32),
+      _Dst,
+      Iana(&'a str),
+    }
+
+    if let Some(mode) = std::env::var_os("CORDIS_TZIF_COLD_MODE") {
+      if mode == "cold" {
+        use cordis_timer::ExclusionCalendar;
+
+        // 1. Cold-cache deserialize of unlisted disk zone (Pacific/Fiji) BEFORE any CronTimeZone::parse().
+        let fiji_wire = postcard::to_allocvec(&FakeWireTz::Iana("Pacific/Fiji")).unwrap();
+        let fiji: CronTimeZone = postcard::from_bytes(&fiji_wire).expect("cold deserialize of Pacific/Fiji must succeed");
+        assert!(matches!(fiji, CronTimeZone::Iana(ref tz) if tz.name() == "Pacific/Fiji"));
+        assert_eq!(fiji.offset_at_utc(utc(2026, 7, 15, 12, 0, 0)), 12 * 3600);
+
+        let sched = CronSchedule::parse_with_timezone("0 9 * * *", fiji.clone()).unwrap();
+        let sched_rt: CronSchedule = postcard::from_bytes(&postcard::to_allocvec(&sched).unwrap()).unwrap();
+        assert_eq!(sched_rt, sched);
+        assert_eq!(sched_rt.next_utc_secs_after(utc(2026, 7, 15, 0, 0, 0)), sched.next_utc_secs_after(utc(2026, 7, 15, 0, 0, 0)));
+
+        let cal = ExclusionCalendar::new().with_timezone(fiji).unwrap().exclude_date(2026, 7, 15).unwrap();
+        let cal_rt: ExclusionCalendar = postcard::from_bytes(&postcard::to_allocvec(&cal).unwrap()).unwrap();
+        assert_eq!(cal_rt, cal);
+        assert!(cal_rt.is_excluded_ms(utc(2026, 7, 15, 0, 0, 0) * 1_000));
+
+        // 2. Cold-cache deserialize of fallback-table zone (America/New_York) BEFORE any CronTimeZone::parse():
+        // must load Iana TZif from disk when present rather than silently downgrading to Dst.
+        let ny_wire = postcard::to_allocvec(&FakeWireTz::Iana("America/New_York")).unwrap();
+        let ny: CronTimeZone = postcard::from_bytes(&ny_wire).expect("cold deserialize of America/New_York must succeed");
+        assert!(matches!(ny, CronTimeZone::Iana(ref tz) if tz.name() == "America/New_York"), "expected Iana variant, got {ny:?}");
+        assert_eq!(ny.offset_at_utc(utc(2026, 1, 15, 12, 0, 0)), -5 * 3600);
+        assert_eq!(ny.offset_at_utc(utc(2026, 7, 15, 12, 0, 0)), -4 * 3600);
+
+        let ny_sched = CronSchedule::parse_with_timezone("0 9 * * *", ny.clone()).unwrap();
+        let ny_sched_rt: CronSchedule = postcard::from_bytes(&postcard::to_allocvec(&ny_sched).unwrap()).unwrap();
+        assert_eq!(ny_sched_rt, ny_sched);
+
+        let ny_cal = ExclusionCalendar::new().with_timezone(ny).unwrap().exclude_date(2026, 3, 8).unwrap();
+        let ny_cal_rt: ExclusionCalendar = postcard::from_bytes(&postcard::to_allocvec(&ny_cal).unwrap()).unwrap();
+        assert_eq!(ny_cal_rt, ny_cal);
+        assert!(ny_cal_rt.is_excluded_ms(utc(2026, 3, 8, 5, 0, 0) * 1_000));
+        return;
+      }
+      if mode == "fallback" {
+        // Without disk zoneinfo, fallback-table zones still deserialize via lookup_iana_zone.
+        let ny_wire = postcard::to_allocvec(&FakeWireTz::Iana("America/New_York")).unwrap();
+        let ny: CronTimeZone = postcard::from_bytes(&ny_wire).expect("fallback deserialize of America/New_York must succeed");
+        assert!(matches!(ny, CronTimeZone::Dst(_)));
+        assert_eq!(ny.offset_at_utc(utc(2026, 1, 15, 12, 0, 0)), -5 * 3600);
+        assert_eq!(ny.offset_at_utc(utc(2026, 7, 15, 12, 0, 0)), -4 * 3600);
+
+        // Unlisted zone cleanly fails without disk zoneinfo.
+        let fiji_wire = postcard::to_allocvec(&FakeWireTz::Iana("Pacific/Fiji")).unwrap();
+        assert_eq!(postcard::from_bytes::<CronTimeZone>(&fiji_wire), Err(postcard::Error::SerdeDeCustom));
+        return;
+      }
+      panic!("unexpected CORDIS_TZIF_COLD_MODE: {mode:?}");
+    }
+
+    let dir = TempDir::new("tzif-cold-fixture");
+    let fiji_tzif = build_minimal_tzif(b'2', &[], &[], &[(12 * 3600, 0, 0)], b"\n<+12>-12\n");
+    let ny_tzif = build_minimal_tzif(b'2', &[], &[], &[(-5 * 3600, 0, 0)], b"\nEST5EDT,M3.2.0,M11.1.0\n");
+    dir.write_file("Pacific/Fiji", &fiji_tzif);
+    dir.write_file("America/New_York", &ny_tzif);
+
     let exe = std::env::current_exe().unwrap();
-    let out = std::process::Command::new(&exe).args(["--exact", "tzif_tests::tzif_cold_process_deserialization_child", "--nocapture"]).env("CORDIS_TZIF_COLD_CHILD", "1").output().unwrap();
+    let out = std::process::Command::new(&exe)
+      .args(["--exact", "tzif_tests::tzif_cold_process_deserialization_roundtrips", "--nocapture"])
+      .env("TZDIR", dir.path())
+      .env("CORDIS_TZIF_COLD_MODE", "cold")
+      .output()
+      .unwrap();
+    drop(dir);
     assert!(out.status.success(), "cold-process TZif deserialize child failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 
     let out_fallback = std::process::Command::new(&exe)
-      .args(["--exact", "tzif_tests::tzif_tzdata_less_fallback_child", "--nocapture"])
+      .args(["--exact", "tzif_tests::tzif_cold_process_deserialization_roundtrips", "--nocapture"])
       .env("TZDIR", "/nonexistent/cordis-no-zoneinfo-dir")
-      .env("CORDIS_TZIF_FALLBACK_CHILD", "1")
+      .env("CORDIS_TZIF_COLD_MODE", "fallback")
       .output()
       .unwrap();
     assert!(
@@ -314,112 +390,45 @@ mod tzif_tests {
     );
   }
 
-  #[test]
-  fn tzif_cold_process_deserialization_child() {
-    if std::env::var_os("CORDIS_TZIF_COLD_CHILD").is_none() {
-      return;
-    }
-    use cordis_timer::ExclusionCalendar;
-
-    #[derive(serde::Serialize)]
-    enum FakeWireTz<'a> {
-      _Utc,
-      _FixedOffset(i32),
-      _Dst,
-      Iana(&'a str),
-    }
-
-    // 1. Cold-cache deserialize of unlisted disk zone (Pacific/Fiji) BEFORE any CronTimeZone::parse().
-    let has_fiji = std::path::Path::new("/usr/share/zoneinfo/Pacific/Fiji").is_file();
-    if has_fiji {
-      let fiji_wire = postcard::to_allocvec(&FakeWireTz::Iana("Pacific/Fiji")).unwrap();
-      let fiji: CronTimeZone = postcard::from_bytes(&fiji_wire).expect("cold deserialize of Pacific/Fiji must succeed");
-      assert!(matches!(fiji, CronTimeZone::Iana(ref tz) if tz.name() == "Pacific/Fiji"));
-      assert_eq!(fiji.offset_at_utc(utc(2026, 7, 15, 12, 0, 0)), 12 * 3600);
-
-      let sched = CronSchedule::parse_with_timezone("0 9 * * *", fiji.clone()).unwrap();
-      let sched_rt: CronSchedule = postcard::from_bytes(&postcard::to_allocvec(&sched).unwrap()).unwrap();
-      assert_eq!(sched_rt, sched);
-      assert_eq!(sched_rt.next_utc_secs_after(utc(2026, 7, 15, 0, 0, 0)), sched.next_utc_secs_after(utc(2026, 7, 15, 0, 0, 0)));
-
-      let cal = ExclusionCalendar::new().with_timezone(fiji).unwrap().exclude_date(2026, 7, 15).unwrap();
-      let cal_rt: ExclusionCalendar = postcard::from_bytes(&postcard::to_allocvec(&cal).unwrap()).unwrap();
-      assert_eq!(cal_rt, cal);
-      assert!(cal_rt.is_excluded_ms(utc(2026, 7, 15, 0, 0, 0) * 1_000));
-    }
-
-    // 2. Cold-cache deserialize of fallback-table zone (America/New_York) BEFORE any CronTimeZone::parse():
-    // must load Iana TZif from disk when present rather than silently downgrading to Dst.
-    let has_ny = std::path::Path::new("/usr/share/zoneinfo/America/New_York").is_file();
-    let ny_wire = postcard::to_allocvec(&FakeWireTz::Iana("America/New_York")).unwrap();
-    let ny: CronTimeZone = postcard::from_bytes(&ny_wire).expect("cold deserialize of America/New_York must succeed");
-    if has_ny {
-      assert!(matches!(ny, CronTimeZone::Iana(ref tz) if tz.name() == "America/New_York"), "expected Iana variant, got {ny:?}");
-    }
-    assert_eq!(ny.offset_at_utc(utc(2026, 1, 15, 12, 0, 0)), -5 * 3600);
-    assert_eq!(ny.offset_at_utc(utc(2026, 7, 15, 12, 0, 0)), -4 * 3600);
-
-    let ny_sched = CronSchedule::parse_with_timezone("0 9 * * *", ny.clone()).unwrap();
-    let ny_sched_rt: CronSchedule = postcard::from_bytes(&postcard::to_allocvec(&ny_sched).unwrap()).unwrap();
-    assert_eq!(ny_sched_rt, ny_sched);
-
-    let ny_cal = ExclusionCalendar::new().with_timezone(ny).unwrap().exclude_date(2026, 3, 8).unwrap();
-    let ny_cal_rt: ExclusionCalendar = postcard::from_bytes(&postcard::to_allocvec(&ny_cal).unwrap()).unwrap();
-    assert_eq!(ny_cal_rt, ny_cal);
-    assert!(ny_cal_rt.is_excluded_ms(utc(2026, 3, 8, 5, 0, 0) * 1_000));
-  }
-
-  #[test]
-  fn tzif_tzdata_less_fallback_child() {
-    if std::env::var_os("CORDIS_TZIF_FALLBACK_CHILD").is_none() {
-      return;
-    }
-    #[derive(serde::Serialize)]
-    enum FakeWireTz<'a> {
-      _Utc,
-      _FixedOffset(i32),
-      _Dst,
-      Iana(&'a str),
-    }
-
-    // Without disk zoneinfo, fallback-table zones still deserialize via lookup_iana_zone.
-    let ny_wire = postcard::to_allocvec(&FakeWireTz::Iana("America/New_York")).unwrap();
-    let ny: CronTimeZone = postcard::from_bytes(&ny_wire).expect("fallback deserialize of America/New_York must succeed");
-    assert!(matches!(ny, CronTimeZone::Dst(_)));
-    assert_eq!(ny.offset_at_utc(utc(2026, 1, 15, 12, 0, 0)), -5 * 3600);
-    assert_eq!(ny.offset_at_utc(utc(2026, 7, 15, 12, 0, 0)), -4 * 3600);
-
-    // Unlisted zone cleanly fails without disk zoneinfo.
-    let fiji_wire = postcard::to_allocvec(&FakeWireTz::Iana("Pacific/Fiji")).unwrap();
-    assert_eq!(postcard::from_bytes::<CronTimeZone>(&fiji_wire), Err(postcard::Error::SerdeDeCustom));
-  }
-
   #[cfg(unix)]
   #[test]
   fn tzif_symlink_confinement_internal_escape_and_loop() {
-    use std::os::unix::fs::symlink;
-    struct TempDirGuard(std::path::PathBuf);
-    impl Drop for TempDirGuard {
-      fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+    if std::env::var_os("CORDIS_TZIF_SYMLINK_CHILD").is_some() {
+      let sample_utc = utc(2026, 7, 15, 12, 0, 0);
+
+      // Legitimate internal relative symlinks load cleanly.
+      let alias = CronTimeZone::parse("Test/Alias").expect("internal relative symlink should load");
+      assert_eq!(alias.offset_at_utc(sample_utc), 3600);
+      let parent_alias = CronTimeZone::parse("Other/ParentAlias").expect("internal parent-relative symlink should load");
+      assert_eq!(parent_alias.offset_at_utc(sample_utc), 3600);
+
+      // Escaping symlinks (relative, absolute, intermediate directory) are rejected.
+      for escaping in ["Test/EscapeRel", "Test/EscapeAbs", "Test/EscapeDir/Secret"] {
+        let err = CronTimeZone::parse(escaping).expect_err(&format!("escaping symlink {escaping} must be rejected"));
+        assert!(err.to_string().contains("escapes zoneinfo directory"), "unexpected error for {escaping}: {err}");
       }
+
+      // Symlink loops are rejected without hanging.
+      for looping in ["Test/LoopA", "Test/SelfLoop"] {
+        let err = CronTimeZone::parse(looping).expect_err(&format!("symlink loop {looping} must be rejected"));
+        assert!(err.to_string().contains("symlink loop"), "unexpected error for {looping}: {err}");
+      }
+      return;
     }
-    static SYMLINK_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SYMLINK_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let root_guard = TempDirGuard(std::env::temp_dir().join(format!("cordis-tzif-symlink-{}-{seq}", std::process::id())));
-    let root = &root_guard.0;
-    let _ = std::fs::remove_dir_all(root);
+
+    use std::os::unix::fs::symlink;
+    let root = TempDir::new("tzif-symlink");
     let tzdir = root.join("tzdir");
     let outside = root.join("outside");
-    std::fs::create_dir_all(tzdir.join("Test/Sub")).unwrap();
-    std::fs::create_dir_all(tzdir.join("Other")).unwrap();
-    std::fs::create_dir_all(&outside).unwrap();
+    root.create_dir("tzdir/Test/Sub");
+    root.create_dir("tzdir/Other");
+    root.create_dir("outside");
 
     // Valid TZif inside TZDIR (+3600s) and another valid TZif outside TZDIR (+7200s).
     let internal_tzif = build_minimal_tzif(b'2', &[], &[], &[(3600, 0, 0)], b"\n<+01>-1\n");
     let external_tzif = build_minimal_tzif(b'2', &[], &[], &[(7200, 0, 0)], b"\n<+02>-2\n");
-    std::fs::write(tzdir.join("Test/Sub/Zone"), &internal_tzif).unwrap();
-    std::fs::write(outside.join("Secret"), &external_tzif).unwrap();
+    root.write_file("tzdir/Test/Sub/Zone", &internal_tzif);
+    root.write_file("outside/Secret", &external_tzif);
 
     // Legitimate internal relative symlinks (sibling/subdir and parent-relative like US/Eastern -> ../America/New_York).
     symlink("Sub/Zone", tzdir.join("Test/Alias")).unwrap();
@@ -436,40 +445,13 @@ mod tzif_tests {
     symlink("SelfLoop", tzdir.join("Test/SelfLoop")).unwrap();
 
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .args(["--exact", "tzif_tests::tzif_symlink_confinement_child", "--nocapture"])
+      .args(["--exact", "tzif_tests::tzif_symlink_confinement_internal_escape_and_loop", "--nocapture"])
       .env("TZDIR", &tzdir)
       .env("CORDIS_TZIF_SYMLINK_CHILD", "1")
       .output()
       .unwrap();
-    drop(root_guard);
+    drop(root);
     assert!(output.status.success(), "TZif symlink confinement child failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-  }
-
-  #[cfg(unix)]
-  #[test]
-  fn tzif_symlink_confinement_child() {
-    if std::env::var_os("CORDIS_TZIF_SYMLINK_CHILD").is_none() {
-      return;
-    }
-    let sample_utc = utc(2026, 7, 15, 12, 0, 0);
-
-    // Legitimate internal relative symlinks load cleanly.
-    let alias = CronTimeZone::parse("Test/Alias").expect("internal relative symlink should load");
-    assert_eq!(alias.offset_at_utc(sample_utc), 3600);
-    let parent_alias = CronTimeZone::parse("Other/ParentAlias").expect("internal parent-relative symlink should load");
-    assert_eq!(parent_alias.offset_at_utc(sample_utc), 3600);
-
-    // Escaping symlinks (relative, absolute, intermediate directory) are rejected.
-    for escaping in ["Test/EscapeRel", "Test/EscapeAbs", "Test/EscapeDir/Secret"] {
-      let err = CronTimeZone::parse(escaping).expect_err(&format!("escaping symlink {escaping} must be rejected"));
-      assert!(err.to_string().contains("escapes zoneinfo directory"), "unexpected error for {escaping}: {err}");
-    }
-
-    // Symlink loops are rejected without hanging.
-    for looping in ["Test/LoopA", "Test/SelfLoop"] {
-      let err = CronTimeZone::parse(looping).expect_err(&format!("symlink loop {looping} must be rejected"));
-      assert!(err.to_string().contains("symlink loop"), "unexpected error for {looping}: {err}");
-    }
   }
 }
 

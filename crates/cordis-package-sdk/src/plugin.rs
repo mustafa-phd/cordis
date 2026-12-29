@@ -39,7 +39,7 @@ fn apply_empty_fallback<P: CordisPlugin>() -> Result<(), String> {
 }
 #[inline]
 fn apply_empty_config<P: CordisPlugin>() -> Result<(), String> {
-  if core::mem::size_of::<P::Config>() == 0
+  if size_of::<P::Config>() == 0
     && let Ok(cfg) = runtime::decode_raw::<P::Config>(&[])
   {
     return P::apply(cfg);

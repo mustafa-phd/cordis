@@ -608,7 +608,7 @@ fn sink_formats_sanitization_and_buffer_shrinking() {
   assert_eq!(frames.len(), 3);
   assert_eq!(Message::from_postcard(frames[0]).unwrap(), pc_msgs[0]);
   assert_eq!(frames[1], pc_msgs[1].to_postcard().unwrap().as_slice());
-  assert!(Message::from_postcard(frames[1]).is_err(), "oversized >64KiB postcard frame must be rejected by decode budget");
+  assert_eq!(Message::from_postcard(frames[1]), Err(PostcardDecodeError::Postcard(postcard::Error::SerdeDeCustom)), "oversized >64KiB postcard frame must be rejected by decode budget");
   assert_eq!(Message::from_postcard(frames[2]).unwrap(), pc_msgs[2]);
 
   // 3. timestamps=false + ansi=true end-to-end (including export_shared).
@@ -2772,7 +2772,8 @@ fn logging_during_thread_local_destructor_exits_cleanly() {
 #[cfg(all(not(target_arch = "wasm32"), unix))]
 #[test]
 fn file_exporter_retries_pruning_after_transient_permission_error_and_handles_not_found() {
-  use std::os::unix::fs::PermissionsExt as _;
+  use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+  use std::os::unix::process::CommandExt as _;
   struct ModeGuard(std::path::PathBuf, bool);
   impl ModeGuard {
     fn lock(p: &Path) -> Self {
@@ -2795,6 +2796,18 @@ fn file_exporter_retries_pruning_after_transient_permission_error_and_handles_no
   }
 
   let dir = TempDir::new("prune-retry");
+  if std::fs::metadata(dir.path()).unwrap().uid() == 0 && std::env::var_os("CORDIS_LOGGER_PRUNE_DROPPED_UID").is_none() {
+    drop(dir);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+      .args(["--exact", "file_exporter_retries_pruning_after_transient_permission_error_and_handles_not_found", "--nocapture"])
+      .env("CORDIS_LOGGER_PRUNE_DROPPED_UID", "1")
+      .uid(65534)
+      .gid(65534)
+      .output()
+      .expect("spawn unprivileged UID 65534 logger prune subprocess");
+    assert!(output.status.success(), "unprivileged logger prune test failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    return;
+  }
   let path = dir.path().join("retry.log");
   let exp = file_exp(&path, block_cfg(), RotationPolicy::Size(64), Some(1));
   let pad = "P".repeat(48);
@@ -3981,10 +3994,10 @@ fn nested_log_value_array_object_parity_and_bounds() {
     let pc_err = encode_record_into(fo(OutputFormat::Postcard, false, TimestampFormat::Iso8601, false), &deep_msg, &mut scratch).unwrap_err();
     assert!(pc_err.contains("nesting depth"), "unexpected postcard depth error: {pc_err}");
     assert!(scratch.as_bytes().is_empty());
-    assert!(deep_msg.to_postcard().is_err());
+    assert_eq!(deep_msg.to_postcard(), Err(postcard::Error::SerdeSerCustom));
 
     let raw_pc = postcard::to_allocvec(&deep_msg).unwrap();
-    assert!(Message::from_postcard(&raw_pc).is_err(), "postcard decode must reject nesting > MAX_LOG_VALUE_DEPTH");
+    assert_eq!(Message::from_postcard(&raw_pc), Err(PostcardDecodeError::Postcard(postcard::Error::SerdeDeCustom)), "postcard decode must reject nesting > MAX_LOG_VALUE_DEPTH");
   }
 }
 
@@ -4489,7 +4502,7 @@ fn serde_codecs_wire_compat_depth_limits_and_non_finite_rejection() {
   let ok_msg = msg_full(1, 1_700_000_000_000, "d", LoggerType::Info, vec![mk_depth(DEFAULT_MAX_POSTCARD_DEPTH)], Bindings::default());
   let bad_msg = msg_full(2, 1_700_000_000_000, "d", LoggerType::Info, vec![mk_depth(DEFAULT_MAX_POSTCARD_DEPTH + 1)], Bindings::default());
   assert!(ok_msg.to_postcard().is_ok());
-  assert!(bad_msg.to_postcard().is_err());
+  assert_eq!(bad_msg.to_postcard(), Err(postcard::Error::SerdeSerCustom));
 
   #[cfg(feature = "json")]
   {

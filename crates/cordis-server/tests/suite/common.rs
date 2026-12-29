@@ -45,14 +45,14 @@ use url::Url;
 
 #[cfg(feature = "static-files")]
 #[derive(Clone)]
-pub enum ReadAction {
+pub(crate) enum ReadAction {
   Overwrite(Vec<u8>),
   StreamChunks(Vec<Vec<u8>>),
   VersionMismatch,
 }
 
 #[cfg(feature = "static-files")]
-pub struct HookedLocalFs {
+pub(crate) struct HookedLocalFs {
   inner: LocalFs,
   root_url: Option<String>,
   target: Option<PathBuf>,
@@ -74,7 +74,7 @@ pub struct HookedLocalFs {
 
 #[cfg(feature = "static-files")]
 impl HookedLocalFs {
-  pub fn new() -> Self {
+  pub(crate) fn new() -> Self {
     Self {
       inner: LocalFs::new(),
       root_url: None,
@@ -96,79 +96,79 @@ impl HookedLocalFs {
     }
   }
 
-  pub fn with_root_dir(mut self, root: &Path) -> Self {
+  pub(crate) fn with_root_dir(mut self, root: &Path) -> Self {
     self.root_url = Some(Url::from_directory_path(root).expect("valid root directory path").as_str().trim_end_matches('/').to_owned());
     self
   }
 
-  pub fn with_target(mut self, target: PathBuf) -> Self {
+  pub(crate) fn with_target(mut self, target: PathBuf) -> Self {
     self.target = Some(target);
     self
   }
 
   #[cfg(feature = "compression")]
-  pub fn deny_suffix(mut self, suffix: impl Into<String>) -> Self {
+  pub(crate) fn deny_suffix(mut self, suffix: impl Into<String>) -> Self {
     self.denied_suffix = Some(suffix.into());
     self
   }
 
-  pub fn native_open_batch(mut self) -> Self {
+  pub(crate) fn native_open_batch(mut self) -> Self {
     self.native_open_batch = true;
     self
   }
 
-  pub fn fail_first_root_realpath(self) -> Self {
+  pub(crate) fn fail_first_root_realpath(self) -> Self {
     self.fail_first_root_realpath.store(true, Ordering::SeqCst);
     self
   }
 
-  pub fn fail_non_root_realpath(mut self) -> Self {
+  pub(crate) fn fail_non_root_realpath(mut self) -> Self {
     self.fail_non_root_realpath = true;
     self
   }
 
-  pub fn set_script(&self, strip_version: bool, actions: Vec<ReadAction>) {
+  pub(crate) fn set_script(&self, strip_version: bool, actions: Vec<ReadAction>) {
     self.strip_version.store(strip_version, Ordering::SeqCst);
     self.read_calls.store(0, Ordering::SeqCst);
     *self.actions.lock().unwrap() = actions.into();
   }
 
-  pub fn reset_open_counts(&self) {
+  pub(crate) fn reset_open_counts(&self) {
     for c in [&self.open_batch_calls, &self.stat_batch_calls, &self.read_calls] {
       c.store(0, Ordering::SeqCst);
     }
     self.last_inline_limit.store(usize::MAX, Ordering::SeqCst);
   }
 
-  pub fn open_counts(&self) -> (usize, usize, usize) {
+  pub(crate) fn open_counts(&self) -> (usize, usize, usize) {
     (self.open_batch_calls.load(Ordering::SeqCst), self.stat_batch_calls.load(Ordering::SeqCst), self.read_calls.load(Ordering::SeqCst))
   }
 
-  pub fn last_inline_limit(&self) -> usize {
+  pub(crate) fn last_inline_limit(&self) -> usize {
     self.last_inline_limit.load(Ordering::SeqCst)
   }
 
-  pub fn set_next_inline_override(&self, bytes: Vec<u8>) {
+  pub(crate) fn set_next_inline_override(&self, bytes: Vec<u8>) {
     *self.next_inline_override.lock().unwrap() = Some(bytes);
   }
 
-  pub fn read_calls(&self) -> usize {
+  pub(crate) fn read_calls(&self) -> usize {
     self.read_calls.load(Ordering::SeqCst)
   }
 
-  pub fn root_realpath_calls(&self) -> usize {
+  pub(crate) fn root_realpath_calls(&self) -> usize {
     self.root_realpath_calls.load(Ordering::Relaxed)
   }
 
-  pub fn resolve_and_stat_calls(&self) -> usize {
+  pub(crate) fn resolve_and_stat_calls(&self) -> usize {
     self.resolve_and_stat_calls.load(Ordering::Relaxed)
   }
 
-  pub fn resolve_batches(&self) -> Vec<Vec<String>> {
+  pub(crate) fn resolve_batches(&self) -> Vec<Vec<String>> {
     self.resolve_batches.lock().unwrap().clone()
   }
 
-  pub fn clear_batches(&self) {
+  pub(crate) fn clear_batches(&self) {
     self.resolve_batches.lock().unwrap().clear()
   }
 
@@ -299,15 +299,15 @@ impl FsProvider for HookedLocalFs {
 }
 
 #[cfg(feature = "compression")]
-pub const ALL_ENCS: [CompressionEncoding; 4] = [CompressionEncoding::Zstd, CompressionEncoding::Br, CompressionEncoding::Gzip, CompressionEncoding::Deflate];
+pub(crate) const ALL_ENCS: [CompressionEncoding; 4] = [CompressionEncoding::Zstd, CompressionEncoding::Br, CompressionEncoding::Gzip, CompressionEncoding::Deflate];
 
 #[cfg(feature = "compression")]
-pub fn decompress_all(enc: CompressionEncoding, data: &[u8]) -> Vec<u8> {
+pub(crate) fn decompress_all(enc: CompressionEncoding, data: &[u8]) -> Vec<u8> {
   cordis_http::codec::decompress_bytes(enc, data, None, None).unwrap()
 }
 
 #[cfg(feature = "compression")]
-pub fn make_repeated_chunks(count: usize, chunk_size: usize, line_fn: impl Fn(usize) -> String) -> (Vec<Bytes>, Vec<u8>) {
+pub(crate) fn make_repeated_chunks(count: usize, chunk_size: usize, line_fn: impl Fn(usize) -> String) -> (Vec<Bytes>, Vec<u8>) {
   let chunks: Vec<Bytes> = (0..count)
     .map(|i| {
       let line = line_fn(i);
@@ -324,7 +324,7 @@ pub fn make_repeated_chunks(count: usize, chunk_size: usize, line_fn: impl Fn(us
 }
 
 #[cfg(feature = "compression")]
-pub fn yielding_stream(chunks: Vec<Bytes>, capacity: usize) -> (BoxByteStream, tokio::task::JoinHandle<()>) {
+pub(crate) fn yielding_stream(chunks: Vec<Bytes>, capacity: usize) -> (BoxByteStream, tokio::task::JoinHandle<()>) {
   let (tx, mut rx) = mpsc::channel::<Result<Bytes, ServerError>>(capacity);
   let producer = tokio::spawn(async move {
     for c in chunks {
@@ -338,12 +338,12 @@ pub fn yielding_stream(chunks: Vec<Bytes>, capacity: usize) -> (BoxByteStream, t
 }
 
 #[cfg(feature = "compression")]
-pub fn comp_in_mem(enc: CompressionEncoding) -> (Context, Server) {
+pub(crate) fn comp_in_mem(enc: CompressionEncoding) -> (Context, Server) {
   in_mem(ServerConfig { request_timeout_ms: 0, compression: CompressionConfig { enabled: true, threshold: 0, encodings: vec![enc], mime_types: None }, ..ServerConfig::default() })
 }
 
 #[cfg(feature = "compression")]
-pub async fn inject_compressed_bytes(enc: CompressionEncoding, input: Bytes) -> Bytes {
+pub(crate) async fn inject_compressed_bytes(enc: CompressionEncoding, input: Bytes) -> Bytes {
   let (ctx, srv) = comp_in_mem(enc);
   get_sync(&srv, &ctx, "/b", move |_, res| {
     res.set_header("content-type", "text/plain; charset=utf-8").bytes(input.clone());
@@ -356,7 +356,7 @@ pub async fn inject_compressed_bytes(enc: CompressionEncoding, input: Bytes) -> 
 }
 
 #[cfg(feature = "compression")]
-pub async fn inject_compressed_stream(enc: CompressionEncoding, input: BoxByteStream) -> BoxByteStream {
+pub(crate) async fn inject_compressed_stream(enc: CompressionEncoding, input: BoxByteStream) -> BoxByteStream {
   let (ctx, srv) = comp_in_mem(enc);
   let slot = Arc::new(Mutex::new(Some(input)));
   get_sync(&srv, &ctx, "/s", move |_, res| {
@@ -370,7 +370,7 @@ pub async fn inject_compressed_stream(enc: CompressionEncoding, input: BoxByteSt
 }
 
 #[cfg(feature = "compression")]
-pub async fn assert_compressed_get(server: &Server, path: &str, enc: CompressionEncoding, expected: &[u8]) -> TestResponse {
+pub(crate) async fn assert_compressed_get(server: &Server, path: &str, enc: CompressionEncoding, expected: &[u8]) -> TestResponse {
   let resp = send_ae(server, path, enc.as_str()).await;
   assert_eq!((resp.status, resp.header("content-encoding").as_deref()), (200, Some(enc.as_str())), "{path} {enc:?}");
   assert_eq!(decompress_all(enc, &resp.body), expected, "{path} {enc:?}");
@@ -378,87 +378,87 @@ pub async fn assert_compressed_get(server: &Server, path: &str, enc: Compression
 }
 
 #[cfg(feature = "compression")]
-pub async fn assert_stream_roundtrip(enc: CompressionEncoding, input: BoxByteStream, expected: &[u8]) {
+pub(crate) async fn assert_stream_roundtrip(enc: CompressionEncoding, input: BoxByteStream, expected: &[u8]) {
   assert_eq!(decompress_all(enc, &collect_stream(inject_compressed_stream(enc, input).await).await), expected, "{enc:?}");
 }
 
 #[cfg(feature = "static-files")]
-pub use crate::common_temp_dir::TempDir;
+pub(crate) use crate::common_temp_dir::TempDir;
 
 #[path = "../../../../tests/common_async.rs"]
 mod common_async;
-pub use common_async::timed;
+pub(crate) use common_async::timed;
 
 #[derive(Debug, Clone)]
-pub struct TestRequest {
+pub(crate) struct TestRequest {
   pub method: String,
   pub url: String,
   pub headers: Vec<(String, String)>,
   pub body: Option<Vec<u8>>,
 }
-macro_rules! req_verbs { ($($f:ident => $m:literal),* $(,)?) => { $(pub fn $f(url: impl Into<String>) -> Self { Self::new($m, url) })* }; }
+macro_rules! req_verbs { ($($f:ident => $m:literal),* $(,)?) => { $(pub(crate) fn $f(url: impl Into<String>) -> Self { Self::new($m, url) })* }; }
 impl TestRequest {
   req_verbs!(get => "GET", head => "HEAD", post => "POST", put => "PUT", delete => "DELETE", options => "OPTIONS");
 
-  pub fn new(m: impl Into<String>, url: impl Into<String>) -> Self {
+  pub(crate) fn new(m: impl Into<String>, url: impl Into<String>) -> Self {
     Self { method: m.into().to_ascii_uppercase(), url: url.into(), headers: Vec::new(), body: None }
   }
 
-  pub fn header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self {
+  pub(crate) fn header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self {
     self.headers.push((k.as_ref().to_owned(), v.into()));
     self
   }
 
-  pub fn body(mut self, b: impl Into<Vec<u8>>) -> Self {
+  pub(crate) fn body(mut self, b: impl Into<Vec<u8>>) -> Self {
     self.body = Some(b.into());
     self
   }
 }
 
 #[derive(Debug, Clone)]
-pub struct TestResponse {
+pub(crate) struct TestResponse {
   pub status: u16,
   pub status_text: String,
   pub headers: Headers,
   pub body: Vec<u8>,
 }
 impl TestResponse {
-  pub fn status(&self) -> u16 {
+  pub(crate) fn status(&self) -> u16 {
     self.status
   }
 
-  pub fn body(&self) -> &[u8] {
+  pub(crate) fn body(&self) -> &[u8] {
     &self.body
   }
 
-  pub fn text(&self) -> String {
+  pub(crate) fn text(&self) -> String {
     String::from_utf8_lossy(&self.body).into_owned()
   }
 
-  pub fn headers(&self) -> &Headers {
+  pub(crate) fn headers(&self) -> &Headers {
     &self.headers
   }
 
-  pub fn header(&self, name: &str) -> Option<String> {
+  pub(crate) fn header(&self, name: &str) -> Option<String> {
     self.headers.get_joined(name).map(std::borrow::Cow::into_owned)
   }
 
   #[cfg(feature = "json")]
-  pub fn json<T: serde::de::DeserializeOwned>(&self) -> T {
+  pub(crate) fn json<T: serde::de::DeserializeOwned>(&self) -> T {
     serde_json::from_slice(&self.body).expect("valid JSON response body")
   }
 
-  pub fn assert_headers(&self, expected: &[(&str, Option<&str>)]) {
+  pub(crate) fn assert_headers(&self, expected: &[(&str, Option<&str>)]) {
     assert_hdrs(&self.headers, expected)
   }
 
   #[cfg(feature = "cors")]
-  pub fn has_vary(&self, token: &str) -> bool {
+  pub(crate) fn has_vary(&self, token: &str) -> bool {
     self.headers.get_all("vary").iter().any(|v| v.eq_ignore_ascii_case(token))
   }
 }
 
-pub struct FailingSerialize(pub &'static str);
+pub(crate) struct FailingSerialize(pub &'static str);
 impl serde::Serialize for FailingSerialize {
   fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
     Err(serde::ser::Error::custom(self.0))
@@ -466,7 +466,7 @@ impl serde::Serialize for FailingSerialize {
 }
 
 #[cfg(feature = "static-files")]
-pub struct StaticApp {
+pub(crate) struct StaticApp {
   _dir: TempDir,
   pub ctx: Context,
   pub server: Server,
@@ -474,28 +474,28 @@ pub struct StaticApp {
 }
 #[cfg(feature = "static-files")]
 impl StaticApp {
-  pub async fn new(prefix: &str, files: &[(&str, &[u8])], cfg_fn: impl FnOnce(&mut StaticConfig)) -> Self {
+  pub(crate) async fn new(prefix: &str, files: &[(&str, &[u8])], cfg_fn: impl FnOnce(&mut StaticConfig)) -> Self {
     Self::with_opts(prefix, files, Arc::new(LocalFs::new()), ServerConfig::default(), cfg_fn).await
   }
 
-  pub async fn no_comp(prefix: &str, files: &[(&str, &[u8])], cfg_fn: impl FnOnce(&mut StaticConfig)) -> Self {
+  pub(crate) async fn no_comp(prefix: &str, files: &[(&str, &[u8])], cfg_fn: impl FnOnce(&mut StaticConfig)) -> Self {
     Self::with_opts(prefix, files, Arc::new(LocalFs::new()), no_comp_cfg(), cfg_fn).await
   }
 
-  pub async fn with_opts(prefix: &str, files: &[(&str, &[u8])], provider: Arc<dyn FsProvider>, srv_cfg: ServerConfig, cfg_fn: impl FnOnce(&mut StaticConfig)) -> Self {
+  pub(crate) async fn with_opts(prefix: &str, files: &[(&str, &[u8])], provider: Arc<dyn FsProvider>, srv_cfg: ServerConfig, cfg_fn: impl FnOnce(&mut StaticConfig)) -> Self {
     let dir = TempDir::new(prefix);
     write_files(dir.path(), files);
     let (ctx, server, _mount) = mount_static(dir.path(), provider, srv_cfg, cfg_fn).await;
     Self { _dir: dir, ctx, server, _mount }
   }
 
-  pub async fn dispose(self) {
+  pub(crate) async fn dispose(self) {
     self.ctx.fiber().dispose().await.unwrap()
   }
 }
 
 #[cfg(feature = "tls")]
-pub struct CertBundle {
+pub(crate) struct CertBundle {
   pub cert_pem: Vec<u8>,
   pub cert_der: Vec<u8>,
   pub key_pem: Vec<u8>,
@@ -503,7 +503,7 @@ pub struct CertBundle {
 }
 
 #[cfg(feature = "tls")]
-pub fn generate_ca(cn: &str) -> (CertBundle, Issuer<'static, KeyPair>) {
+pub(crate) fn generate_ca(cn: &str) -> (CertBundle, Issuer<'static, KeyPair>) {
   let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
   params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
   params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
@@ -514,7 +514,7 @@ pub fn generate_ca(cn: &str) -> (CertBundle, Issuer<'static, KeyPair>) {
 }
 
 #[cfg(feature = "tls")]
-pub fn generate_leaf(sans: Vec<String>, cn: &str, eku: ExtendedKeyUsagePurpose, issuer: &Issuer<'static, KeyPair>) -> CertBundle {
+pub(crate) fn generate_leaf(sans: Vec<String>, cn: &str, eku: ExtendedKeyUsagePurpose, issuer: &Issuer<'static, KeyPair>) -> CertBundle {
   let mut params = CertificateParams::new(sans).unwrap();
   params.distinguished_name.push(DnType::CommonName, cn);
   params.extended_key_usages = vec![eku];
@@ -524,7 +524,7 @@ pub fn generate_leaf(sans: Vec<String>, cn: &str, eku: ExtendedKeyUsagePurpose, 
 }
 
 #[cfg(feature = "tls")]
-pub async fn run_tls_client<F: FnOnce(Client) -> Fut + Send + 'static, Fut: std::future::Future<Output = T>, T: Send + 'static>(
+pub(crate) async fn run_tls_client<F: FnOnce(Client) -> Fut + Send + 'static, Fut: std::future::Future<Output = T>, T: Send + 'static>(
   tls_cfg: HttpTlsConfig, alpn: Vec<Vec<u8>>, name: &'static str, f: F,
 ) -> Result<T, String> {
   let rustls_cfg = build_rustls_client_config(&tls_cfg, alpn).map_err(|e| e.to_string())?;
@@ -536,7 +536,7 @@ pub async fn run_tls_client<F: FnOnce(Client) -> Fut + Send + 'static, Fut: std:
 }
 
 #[cfg(feature = "tls")]
-pub async fn start_h2_server(cfg_fn: impl FnOnce(&mut ServerConfig)) -> (Context, Server, Vec<u8>) {
+pub(crate) async fn start_h2_server(cfg_fn: impl FnOnce(&mut ServerConfig)) -> (Context, Server, Vec<u8>) {
   let CertifiedKey { cert, signing_key } = generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
   let cert_pem = cert.pem().into_bytes();
   let mut cfg = ServerConfig::new(0).with_tls(ServerTlsConfig::from_pem(cert_pem.clone(), signing_key.serialize_pem().into_bytes()));
@@ -547,31 +547,31 @@ pub async fn start_h2_server(cfg_fn: impl FnOnce(&mut ServerConfig)) -> (Context
 }
 
 #[cfg(feature = "tls")]
-pub async fn run_h2_client<F: FnOnce(Client) -> Fut + Send + 'static, Fut: std::future::Future<Output = T>, T: Send + 'static>(cert_pem: Vec<u8>, f: F) -> T {
+pub(crate) async fn run_h2_client<F: FnOnce(Client) -> Fut + Send + 'static, Fut: std::future::Future<Output = T>, T: Send + 'static>(cert_pem: Vec<u8>, f: F) -> T {
   run_tls_client(HttpTlsConfig::new().with_custom_ca_pem(cert_pem), vec![b"h2".to_vec()], "h2-test-client", f).await.unwrap()
 }
 
 #[derive(Clone, Default)]
-pub struct TraceLog(Arc<Mutex<Vec<String>>>);
+pub(crate) struct TraceLog(Arc<Mutex<Vec<String>>>);
 impl TraceLog {
-  pub fn new() -> Self {
+  pub(crate) fn new() -> Self {
     Self::default()
   }
 
-  pub fn push(&self, entry: impl Into<String>) {
+  pub(crate) fn push(&self, entry: impl Into<String>) {
     self.0.lock().unwrap().push(entry.into())
   }
 
-  pub fn clear(&self) {
+  pub(crate) fn clear(&self) {
     self.0.lock().unwrap().clear()
   }
 
-  pub fn snapshot(&self) -> Vec<String> {
+  pub(crate) fn snapshot(&self) -> Vec<String> {
     self.0.lock().unwrap().clone()
   }
 }
 
-pub fn assert_internal_err<T>(res: Result<T, ServerError>, needle: &str) {
+pub(crate) fn assert_internal_err<T>(res: Result<T, ServerError>, needle: &str) {
   match res {
     Err(ServerError::Internal(msg)) => assert!(msg.contains(needle), "expected ServerError::Internal containing {needle:?}, got: {msg:?}"),
     Err(other) => panic!("expected Err(ServerError::Internal(_)) containing {needle:?}, got: Err({other:?})"),
@@ -579,7 +579,7 @@ pub fn assert_internal_err<T>(res: Result<T, ServerError>, needle: &str) {
   }
 }
 
-pub fn hdrs(pairs: &[(&str, &str)]) -> Headers {
+pub(crate) fn hdrs(pairs: &[(&str, &str)]) -> Headers {
   let mut h = Headers::new();
   for &(k, v) in pairs {
     h.append(k, v);
@@ -587,7 +587,7 @@ pub fn hdrs(pairs: &[(&str, &str)]) -> Headers {
   h
 }
 
-pub fn assert_hdrs(headers: &Headers, expected: &[(&str, Option<&str>)]) {
+pub(crate) fn assert_hdrs(headers: &Headers, expected: &[(&str, Option<&str>)]) {
   for &(name, val) in expected {
     assert_eq!(headers.get_joined(name).as_deref(), val, "header {name}");
   }
@@ -601,16 +601,16 @@ async fn body_bytes(body: FinalizedBody) -> Vec<u8> {
   }
 }
 
-pub async fn inject_req(server: &Server, method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> (u16, Headers, Vec<u8>) {
+pub(crate) async fn inject_req(server: &Server, method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> (u16, Headers, Vec<u8>) {
   let res = server.inject(Request::new(method, url, hdrs(headers), (!body.is_empty()).then(|| body.to_vec()), BodyLimit::default())).await;
   (res.status, res.headers, body_bytes(res.body).await)
 }
 
-pub async fn inject_get(server: &Server, url: &str) -> (u16, Headers, Vec<u8>) {
+pub(crate) async fn inject_get(server: &Server, url: &str) -> (u16, Headers, Vec<u8>) {
   inject_req(server, "GET", url, &[], b"").await
 }
 
-pub async fn check_gets(srv: &Server, cases: &[(&str, u16, &str)]) {
+pub(crate) async fn check_gets(srv: &Server, cases: &[(&str, u16, &str)]) {
   for &(path, status, body) in cases {
     let r = send_get(srv, path).await;
     assert_eq!(r.status, status, "GET {path}");
@@ -620,7 +620,7 @@ pub async fn check_gets(srv: &Server, cases: &[(&str, u16, &str)]) {
   }
 }
 
-pub async fn check_inject(srv: &Server, req: Request, status: u16, body: &str) {
+pub(crate) async fn check_inject(srv: &Server, req: Request, status: u16, body: &str) {
   let r = srv.inject(req).await;
   assert_eq!(r.status, status);
   if !body.is_empty() {
@@ -628,13 +628,13 @@ pub async fn check_inject(srv: &Server, req: Request, status: u16, body: &str) {
   }
 }
 
-pub async fn check_405(srv: &Server, req: TestRequest, allow: &str) {
+pub(crate) async fn check_405(srv: &Server, req: TestRequest, allow: &str) {
   let r = send(srv, req).await;
   assert_eq!((r.status, r.header("allow").as_deref()), (405, Some(allow)));
 }
 
 #[cfg(feature = "compression")]
-pub fn echo_stream_route(srv: &Server, ctx: &Context, path: &str) {
+pub(crate) fn echo_stream_route(srv: &Server, ctx: &Context, path: &str) {
   srv
     .on(ctx, "POST", path, |req, res| async move {
       let mut st = req.stream().await?;
@@ -648,7 +648,7 @@ pub fn echo_stream_route(srv: &Server, ctx: &Context, path: &str) {
     .unwrap();
 }
 
-pub async fn collect_stream(mut stream: BoxByteStream) -> Vec<u8> {
+pub(crate) async fn collect_stream(mut stream: BoxByteStream) -> Vec<u8> {
   let mut out = Vec::new();
   while let Some(item) = stream.next().await {
     out.extend_from_slice(&item.expect("stream chunk"));
@@ -657,7 +657,7 @@ pub async fn collect_stream(mut stream: BoxByteStream) -> Vec<u8> {
 }
 
 #[cfg(any(feature = "compression", feature = "ssr"))]
-pub async fn assert_stream_err(mut stream: BoxByteStream, needle: &str) {
+pub(crate) async fn assert_stream_err(mut stream: BoxByteStream, needle: &str) {
   let mut saw_err = false;
   while let Some(item) = stream.next().await {
     if let Err(e) = item {
@@ -670,7 +670,7 @@ pub async fn assert_stream_err(mut stream: BoxByteStream, needle: &str) {
 }
 
 #[cfg(feature = "static-files")]
-pub fn write_files(root: &Path, files: &[(&str, &[u8])]) {
+pub(crate) fn write_files(root: &Path, files: &[(&str, &[u8])]) {
   for &(rel, data) in files {
     let p = root.join(rel);
     if let Some(parent) = p.parent() {
@@ -681,7 +681,7 @@ pub fn write_files(root: &Path, files: &[(&str, &[u8])]) {
 }
 
 #[cfg(feature = "static-files")]
-pub async fn mount_static(root: &Path, provider: Arc<dyn FsProvider>, srv_cfg: ServerConfig, cfg_fn: impl FnOnce(&mut StaticConfig)) -> (Context, Server, cordis_fs::MountGuard) {
+pub(crate) async fn mount_static(root: &Path, provider: Arc<dyn FsProvider>, srv_cfg: ServerConfig, cfg_fn: impl FnOnce(&mut StaticConfig)) -> (Context, Server, cordis_fs::MountGuard) {
   let ctx = Context::new();
   let fs = Fs::new();
   let mount = fs.mount("file:///", provider).unwrap();
@@ -694,22 +694,22 @@ pub async fn mount_static(root: &Path, provider: Arc<dyn FsProvider>, srv_cfg: S
 }
 
 #[cfg(feature = "static-files")]
-pub async fn mount_static_no_comp(root: &Path, provider: Arc<dyn FsProvider>, cfg_fn: impl FnOnce(&mut StaticConfig)) -> (Context, Server, cordis_fs::MountGuard) {
+pub(crate) async fn mount_static_no_comp(root: &Path, provider: Arc<dyn FsProvider>, cfg_fn: impl FnOnce(&mut StaticConfig)) -> (Context, Server, cordis_fs::MountGuard) {
   mount_static(root, provider, no_comp_cfg(), cfg_fn).await
 }
 
-pub fn no_comp_cfg() -> ServerConfig {
+pub(crate) fn no_comp_cfg() -> ServerConfig {
   ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }
 }
 
-pub async fn start_server(ctx: &Context, mut cfg: ServerConfig) -> Server {
+pub(crate) async fn start_server(ctx: &Context, mut cfg: ServerConfig) -> Server {
   cfg.host = "127.0.0.1".into();
   cfg.port = 0;
   cfg.max_port = None;
   Server::start(ctx, cfg).await.expect("start loopback test server")
 }
 
-pub async fn start_with(cfg_fn: impl FnOnce(&mut ServerConfig)) -> (Context, Server) {
+pub(crate) async fn start_with(cfg_fn: impl FnOnce(&mut ServerConfig)) -> (Context, Server) {
   let ctx = Context::new();
   let mut cfg = ServerConfig::default();
   cfg_fn(&mut cfg);
@@ -717,25 +717,25 @@ pub async fn start_with(cfg_fn: impl FnOnce(&mut ServerConfig)) -> (Context, Ser
   (ctx, srv)
 }
 
-pub async fn start_default() -> (Context, Server) {
+pub(crate) async fn start_default() -> (Context, Server) {
   start_with(|_| {}).await
 }
 
-pub async fn start_no_comp() -> (Context, Server) {
+pub(crate) async fn start_no_comp() -> (Context, Server) {
   start_with(|c| c.compression = CompressionConfig::disabled()).await
 }
 
-pub async fn dispose(ctx: &Context) {
+pub(crate) async fn dispose(ctx: &Context) {
   ctx.fiber().dispose().await.unwrap()
 }
 
-pub fn in_mem(cfg: ServerConfig) -> (Context, Server) {
+pub(crate) fn in_mem(cfg: ServerConfig) -> (Context, Server) {
   let ctx = Context::new();
   let srv = Server::new_in_memory(&ctx, cfg).unwrap();
   (ctx, srv)
 }
 
-pub fn on_sync(server: &Server, ctx: &Context, method: &str, path: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
+pub(crate) fn on_sync(server: &Server, ctx: &Context, method: &str, path: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
   let f = Arc::new(f);
   server
     .on(ctx, method, path, move |req, res| {
@@ -745,30 +745,32 @@ pub fn on_sync(server: &Server, ctx: &Context, method: &str, path: impl Into<Rou
     .unwrap()
 }
 
-pub fn get_sync(s: &Server, c: &Context, p: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
+pub(crate) fn get_sync(s: &Server, c: &Context, p: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
   on_sync(s, c, "GET", p, f)
 }
 
-pub fn get_text(s: &Server, c: &Context, p: impl Into<RoutePath>, f: impl Fn(Request) -> String + Send + Sync + 'static) -> Arc<HttpRoute> {
+pub(crate) fn get_text(s: &Server, c: &Context, p: impl Into<RoutePath>, f: impl Fn(Request) -> String + Send + Sync + 'static) -> Arc<HttpRoute> {
   get_sync(s, c, p, move |req, res| {
     res.text(f(req));
     Ok(())
   })
 }
 
-pub fn post_sync(s: &Server, c: &Context, p: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
+pub(crate) fn post_sync(s: &Server, c: &Context, p: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
   on_sync(s, c, "POST", p, f)
 }
 
-pub fn head_sync(s: &Server, c: &Context, p: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
+pub(crate) fn head_sync(s: &Server, c: &Context, p: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
   on_sync(s, c, "HEAD", p, f)
 }
 
-pub fn all_sync(s: &Server, c: &Context, p: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
+pub(crate) fn all_sync(s: &Server, c: &Context, p: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
   on_sync(s, c, "ALL", p, f)
 }
 
-pub fn wasm_typed(server: &Server, ctx: &Context, method: &str, path: &str, f: impl Fn(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
+pub(crate) fn wasm_typed(
+  server: &Server, ctx: &Context, method: &str, path: &str, f: impl Fn(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, ServerError> + Send + Sync + 'static,
+) -> Arc<HttpRoute> {
   let f = Arc::new(f);
   server
     .register_typed_wasm_route(
@@ -784,33 +786,33 @@ pub fn wasm_typed(server: &Server, ctx: &Context, method: &str, path: &str, f: i
     .unwrap()
 }
 
-pub fn text_route(server: &Server, ctx: &Context, method: &str, path: &str, body: &'static str) {
+pub(crate) fn text_route(server: &Server, ctx: &Context, method: &str, path: &str, body: &'static str) {
   on_sync(server, ctx, method, path, move |_, res| {
     res.text(body);
     Ok(())
   });
 }
 
-pub fn ok_route(server: &Server, ctx: &Context, path: &str) {
+pub(crate) fn ok_route(server: &Server, ctx: &Context, path: &str) {
   text_route(server, ctx, "GET", path, "ok")
 }
 
-pub fn typed_get<F: Fn(Request) -> Fut + Send + Sync + 'static, Fut: std::future::Future<Output = R> + Send + 'static, R: IntoResponse + 'static>(
+pub(crate) fn typed_get<F: Fn(Request) -> Fut + Send + Sync + 'static, Fut: std::future::Future<Output = R> + Send + 'static, R: IntoResponse + 'static>(
   server: &Server, ctx: &Context, path: &str, f: F,
 ) -> Arc<HttpRoute> {
   server.get(ctx, path, typed_handler(f), RouteOptions::new()).unwrap()
 }
 
-pub fn prefix_text_fallback(server: &Server, ctx: &Context, prefix: impl Into<String>, status: u16, body: &'static str) -> Arc<FallbackHandle> {
+pub(crate) fn prefix_text_fallback(server: &Server, ctx: &Context, prefix: impl Into<String>, status: u16, body: &'static str) -> Arc<FallbackHandle> {
   server.prefix_fallback(ctx, prefix.into(), Arc::new(move |_, _, _| Box::pin(async move { Ok(Some(HttpResponseData::text(status, body))) })), RouteOptions::new()).unwrap()
 }
 
 #[cfg(any(feature = "static-files", feature = "acl"))]
-pub fn root_text_fallback(server: &Server, ctx: &Context, status: u16, body: &'static str) -> Arc<FallbackHandle> {
+pub(crate) fn root_text_fallback(server: &Server, ctx: &Context, status: u16, body: &'static str) -> Arc<FallbackHandle> {
   server.fallback(ctx, Arc::new(move |_, _, _| Box::pin(async move { Ok(Some(HttpResponseData::text(status, body))) }))).unwrap()
 }
 
-pub fn trace_pre_noop(trace: &TraceLog, label: &'static str) -> impl Fn(Request, Response) -> std::future::Ready<Result<Option<HttpResponseData>, ServerError>> + Send + Sync + 'static {
+pub(crate) fn trace_pre_noop(trace: &TraceLog, label: &'static str) -> impl Fn(Request, Response) -> std::future::Ready<Result<Option<HttpResponseData>, ServerError>> + Send + Sync + 'static {
   let t = trace.clone();
   move |_, _| {
     t.push(label);
@@ -818,7 +820,9 @@ pub fn trace_pre_noop(trace: &TraceLog, label: &'static str) -> impl Fn(Request,
   }
 }
 
-pub fn trace_on_send(trace: &TraceLog, label: &'static str, hdr: &'static str, val: &'static str) -> impl Fn(Request, Response) -> std::future::Ready<Result<(), ServerError>> + Send + Sync + 'static {
+pub(crate) fn trace_on_send(
+  trace: &TraceLog, label: &'static str, hdr: &'static str, val: &'static str,
+) -> impl Fn(Request, Response) -> std::future::Ready<Result<(), ServerError>> + Send + Sync + 'static {
   let t = trace.clone();
   move |_, res| {
     res.set_header(hdr, val);
@@ -827,7 +831,7 @@ pub fn trace_on_send(trace: &TraceLog, label: &'static str, hdr: &'static str, v
   }
 }
 
-pub fn trace_wrap_hdr(trace: &TraceLog, before: &'static str, after: &'static str, hdr: &'static str, val: &'static str) -> HttpMiddleware {
+pub(crate) fn trace_wrap_hdr(trace: &TraceLog, before: &'static str, after: &'static str, hdr: &'static str, val: &'static str) -> HttpMiddleware {
   let t = trace.clone();
   async_middleware(move |_, res, next| {
     let t = t.clone();
@@ -841,7 +845,7 @@ pub fn trace_wrap_hdr(trace: &TraceLog, before: &'static str, after: &'static st
   })
 }
 
-pub fn on_cascade<
+pub(crate) fn on_cascade<
   E: EventKey<Mode = AsyncCascadeMode>,
   F: Fn(Arc<E::Payload>, AsyncNext<E::Output>) -> Fut + Send + Sync + 'static,
   Fut: std::future::Future<Output = Result<E::Output, CoreError>> + Send + 'static,
@@ -851,7 +855,7 @@ pub fn on_cascade<
   ctx.on_cascade_async::<E, _>(move |p, next| Box::pin(f(p, next)), Default::default()).unwrap()
 }
 
-pub fn observe_errors(ctx: &Context) -> (Arc<Mutex<Vec<String>>>, Disposable) {
+pub(crate) fn observe_errors(ctx: &Context) -> (Arc<Mutex<Vec<String>>>, Disposable) {
   let seen = Arc::new(Mutex::new(Vec::new()));
   let obs = Arc::clone(&seen);
   let d = on_cascade::<ServerErrorEvent, _, _>(ctx, move |p, next| {
@@ -864,50 +868,50 @@ pub fn observe_errors(ctx: &Context) -> (Arc<Mutex<Vec<String>>>, Disposable) {
   (seen, d)
 }
 
-pub fn on_route_check(ctx: &Context, f: impl Fn(&ServerRouteCheckPayload) -> Result<Option<bool>, CoreError> + Send + Sync + 'static) -> Disposable {
+pub(crate) fn on_route_check(ctx: &Context, f: impl Fn(&ServerRouteCheckPayload) -> Result<Option<bool>, CoreError> + Send + Sync + 'static) -> Disposable {
   ctx.on::<ServerRouteCheckEvent, _>(f, Default::default()).unwrap()
 }
 
-pub async fn inject_raw(server: &Server, method: &str, path: &str, headers: &[(&str, &str)]) -> HttpResponseData {
+pub(crate) async fn inject_raw(server: &Server, method: &str, path: &str, headers: &[(&str, &str)]) -> HttpResponseData {
   server.inject(Request::new(method, path, hdrs(headers), None, BodyLimit::default())).await
 }
 
-pub async fn inject_get_raw(server: &Server, path: &str) -> HttpResponseData {
+pub(crate) async fn inject_get_raw(server: &Server, path: &str) -> HttpResponseData {
   inject_raw(server, "GET", path, &[]).await
 }
 
-pub async fn send_get_hdr(server: &Server, url: &str, k: &str, v: &str) -> TestResponse {
+pub(crate) async fn send_get_hdr(server: &Server, url: &str, k: &str, v: &str) -> TestResponse {
   send(server, TestRequest::get(url).header(k, v)).await
 }
 
-pub async fn send_post(server: &Server, url: &str, body: impl Into<Vec<u8>>) -> TestResponse {
+pub(crate) async fn send_post(server: &Server, url: &str, body: impl Into<Vec<u8>>) -> TestResponse {
   send(server, TestRequest::post(url).body(body.into())).await
 }
 
-pub async fn send_post_ct(server: &Server, url: &str, ct: &str, body: impl Into<Vec<u8>>) -> TestResponse {
+pub(crate) async fn send_post_ct(server: &Server, url: &str, ct: &str, body: impl Into<Vec<u8>>) -> TestResponse {
   send(server, TestRequest::post(url).header("content-type", ct).body(body.into())).await
 }
 
-pub async fn send_ae(server: &Server, url: &str, ae: &str) -> TestResponse {
+pub(crate) async fn send_ae(server: &Server, url: &str, ae: &str) -> TestResponse {
   send_get_hdr(server, url, "accept-encoding", ae).await
 }
 
-pub async fn connect_loopback(port: u16) -> TcpStream {
+pub(crate) async fn connect_loopback(port: u16) -> TcpStream {
   TcpStream::connect(("127.0.0.1", port)).await.expect("connect to loopback server")
 }
 
-pub async fn open_raw(server: &Server, wire: &[u8]) -> TcpStream {
+pub(crate) async fn open_raw(server: &Server, wire: &[u8]) -> TcpStream {
   let mut stream = connect_loopback(server.port()).await;
   stream.write_all(wire).await.expect("write raw request");
   stream.flush().await.expect("flush raw request");
   stream
 }
 
-pub async fn open_raw_get(server: &Server, path: &str) -> TcpStream {
+pub(crate) async fn open_raw_get(server: &Server, path: &str) -> TcpStream {
   open_raw(server, format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", server.port()).as_bytes()).await
 }
 
-pub async fn read_stream_until_eof_paced(server: &Server, path: &str, mut on_chunk: impl FnMut(&str)) -> String {
+pub(crate) async fn read_stream_until_eof_paced(server: &Server, path: &str, mut on_chunk: impl FnMut(&str)) -> String {
   let mut stream = open_raw_get(server, path).await;
   let mut raw = Vec::new();
   let mut buf = [0u8; 2048];
@@ -925,7 +929,7 @@ pub async fn read_stream_until_eof_paced(server: &Server, path: &str, mut on_chu
   String::from_utf8_lossy(&raw).into_owned()
 }
 
-pub async fn read_keep_alive_response(stream: &mut TcpStream) -> (u16, Vec<u8>) {
+pub(crate) async fn read_keep_alive_response(stream: &mut TcpStream) -> (u16, Vec<u8>) {
   let mut raw = Vec::new();
   let mut buf = [0u8; 4096];
   let head_end = tokio::time::timeout(Duration::from_secs(3), async {
@@ -956,7 +960,7 @@ pub async fn read_keep_alive_response(stream: &mut TcpStream) -> (u16, Vec<u8>) 
   (status, raw[head_end + 4..total].to_vec())
 }
 
-pub async fn send_raw(server: &Server, wire: &[u8]) -> Vec<u8> {
+pub(crate) async fn send_raw(server: &Server, wire: &[u8]) -> Vec<u8> {
   let mut stream = open_raw(server, wire).await;
   let mut raw = Vec::new();
   stream.read_to_end(&mut raw).await.unwrap_or_else(|e| panic!("send_raw read failed after {} bytes: {e}", raw.len()));
@@ -964,7 +968,7 @@ pub async fn send_raw(server: &Server, wire: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(feature = "compression")]
-pub async fn send_raw_chunked<C: AsRef<[u8]>>(server: &Server, head: &[u8], chunks: &[C]) -> Vec<u8> {
+pub(crate) async fn send_raw_chunked<C: AsRef<[u8]>>(server: &Server, head: &[u8], chunks: &[C]) -> Vec<u8> {
   let mut stream = open_raw(server, head).await;
   for piece in chunks {
     let b = piece.as_ref();
@@ -980,7 +984,7 @@ pub async fn send_raw_chunked<C: AsRef<[u8]>>(server: &Server, head: &[u8], chun
   raw
 }
 
-pub async fn send(server: &Server, req: TestRequest) -> TestResponse {
+pub(crate) async fn send(server: &Server, req: TestRequest) -> TestResponse {
   let has = |name: &str| req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
   let mut wire = format!("{} {} HTTP/1.1\r\n", req.method, req.url).into_bytes();
   if !has("host") {
@@ -1004,7 +1008,7 @@ pub async fn send(server: &Server, req: TestRequest) -> TestResponse {
   parse_http_response(&send_raw(server, &wire).await, req.method.eq_ignore_ascii_case("HEAD"))
 }
 
-pub async fn send_get(server: &Server, url: &str) -> TestResponse {
+pub(crate) async fn send_get(server: &Server, url: &str) -> TestResponse {
   send(server, TestRequest::get(url)).await
 }
 
@@ -1055,23 +1059,23 @@ fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
 
 #[cfg(not(feature = "json"))]
 #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
-pub struct DecodedLegacyError {
-  pub status: u16,
-  pub message: String,
-  pub code: Option<String>,
+pub(crate) struct DecodedLegacyError {
+  pub(crate) status: u16,
+  pub(crate) message: String,
+  pub(crate) code: Option<String>,
 }
 
 #[cfg(not(feature = "json"))]
 #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
-pub struct DecodedProblemDetailsError {
-  pub kind: String,
-  pub title: String,
-  pub status: u16,
-  pub detail: String,
-  pub code: Option<String>,
+pub(crate) struct DecodedProblemDetailsError {
+  pub(crate) kind: String,
+  pub(crate) title: String,
+  pub(crate) status: u16,
+  pub(crate) detail: String,
+  pub(crate) code: Option<String>,
 }
 
-pub fn expected_error_ct(format: cordis_server::ErrorFormat) -> &'static str {
+pub(crate) fn expected_error_ct(format: cordis_server::ErrorFormat) -> &'static str {
   #[cfg(feature = "json")]
   match format {
     cordis_server::ErrorFormat::Legacy => "application/json",
@@ -1084,7 +1088,7 @@ pub fn expected_error_ct(format: cordis_server::ErrorFormat) -> &'static str {
   }
 }
 
-pub fn decode_error_fields(format: cordis_server::ErrorFormat, body: &[u8]) -> (u16, String, Option<String>) {
+pub(crate) fn decode_error_fields(format: cordis_server::ErrorFormat, body: &[u8]) -> (u16, String, Option<String>) {
   #[cfg(feature = "json")]
   {
     let v: serde_json::Value = serde_json::from_slice(body).expect("valid JSON error body");

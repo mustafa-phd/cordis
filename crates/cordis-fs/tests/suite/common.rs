@@ -30,7 +30,7 @@ pub(crate) use assert_err;
 
 #[cfg(any(feature = "memory", feature = "local"))]
 #[allow(dead_code)]
-pub async fn mkdirs(fs: &Fs, urls: &[&str]) {
+pub(crate) async fn mkdirs(fs: &Fs, urls: &[&str]) {
   for &u in urls {
     fs.mkdir_all(u).await.unwrap();
   }
@@ -38,26 +38,26 @@ pub async fn mkdirs(fs: &Fs, urls: &[&str]) {
 
 #[cfg(any(feature = "memory", feature = "local"))]
 #[allow(dead_code)]
-pub async fn writes(fs: &Fs, files: &[(&str, &str)]) {
+pub(crate) async fn writes(fs: &Fs, files: &[(&str, &str)]) {
   for &(u, data) in files {
     fs.write_file(u, data).await.unwrap();
   }
 }
 
 #[cfg(any(feature = "memory", feature = "local"))]
-pub fn pos_lt(items: &[String], a: &str, b: &str) {
+pub(crate) fn pos_lt(items: &[String], a: &str, b: &str) {
   let pa = items.iter().position(|x| x == a).unwrap_or_else(|| panic!("missing {a} in {items:?}"));
   let pb = items.iter().position(|x| x == b).unwrap_or_else(|| panic!("missing {b} in {items:?}"));
   assert!(pa < pb, "expected {a} ({pa}) before {b} ({pb}) in {items:?}");
 }
 
 #[cfg(any(feature = "memory", feature = "local"))]
-pub async fn set_mtime(fs: &Fs, url: &str, ms: i64) {
+pub(crate) async fn set_mtime(fs: &Fs, url: &str, ms: i64) {
   fs.set_times(url, FileTimes { accessed_ms: None, modified_ms: Some(ms) }).await.unwrap();
 }
 
 #[cfg(feature = "local")]
-pub struct WatchHarness {
+pub(crate) struct WatchHarness {
   pub watcher: Arc<Watcher>,
   pub rx: mpsc::UnboundedReceiver<WatchEvent>,
   _unsub: Box<dyn FnOnce() + Send>,
@@ -65,18 +65,18 @@ pub struct WatchHarness {
 
 #[cfg(feature = "local")]
 impl WatchHarness {
-  pub async fn start(fs: &Fs, root: &Url, opts: WatchOptions) -> Self {
+  pub(crate) async fn start(fs: &Fs, root: &Url, opts: WatchOptions) -> Self {
     let watcher = fs.watch_with(root, opts).unwrap();
     let (rx, _unsub) = watch_rx(&watcher);
     wait_ready(&watcher).await;
     Self { watcher, rx, _unsub }
   }
 
-  pub async fn expect(&mut self, kind: WatchEventKind, suffix: &str) -> WatchEvent {
+  pub(crate) async fn expect(&mut self, kind: WatchEventKind, suffix: &str) -> WatchEvent {
     next_matching_event(&mut self.rx, Duration::from_secs(3), |_| {}, |e| e.kind == kind && e.url.as_str().ends_with(suffix)).await.unwrap_or_else(|| panic!("expected {kind:?} ending with {suffix}"))
   }
 
-  pub async fn expect_dir_rename(&mut self, from_suffix: &str, to_suffix: &str) {
+  pub(crate) async fn expect_dir_rename(&mut self, from_suffix: &str, to_suffix: &str) {
     let (mut saw_rm, mut saw_mk) = (false, false);
     let _ = next_matching_event(
       &mut self.rx,
@@ -96,40 +96,40 @@ impl WatchHarness {
     assert!(saw_rm && saw_mk, "expected RemoveDir({from_suffix})={saw_rm} & CreateDir({to_suffix})={saw_mk}");
   }
 
-  pub fn dispose(self) {
+  pub(crate) fn dispose(self) {
     drop(self._unsub);
     self.watcher.dispose();
   }
 }
 
 #[cfg(feature = "local")]
-pub struct TestDir(TempDir);
+pub(crate) struct TestDir(TempDir);
 
 #[cfg(feature = "local")]
 impl TestDir {
-  pub fn new(prefix: &str) -> Self {
+  pub(crate) fn new(prefix: &str) -> Self {
     Self(TempDir::new_canonical(&format!("fs-{prefix}")))
   }
-  pub fn path(&self) -> &Path {
+  pub(crate) fn path(&self) -> &Path {
     self.0.path()
   }
-  pub fn join(&self, rel: &str) -> PathBuf {
+  pub(crate) fn join(&self, rel: &str) -> PathBuf {
     self.0.join(rel)
   }
-  pub fn url(&self, rel: &str) -> Url {
+  pub(crate) fn url(&self, rel: &str) -> Url {
     let is_dir = rel.is_empty() || rel.ends_with('/');
     let trimmed = rel.trim_matches('/');
     let p = if trimmed.is_empty() { self.0.path().to_path_buf() } else { self.0.join(trimmed) };
     if is_dir { Url::from_directory_path(&p).expect("dir url") } else { Url::from_file_path(&p).expect("file url") }
   }
-  pub fn write(&self, rel: &str, data: impl AsRef<[u8]>) -> PathBuf {
+  pub(crate) fn write(&self, rel: &str, data: impl AsRef<[u8]>) -> PathBuf {
     self.0.write_file(rel, data)
   }
-  pub fn mkdir(&self, rel: &str) -> PathBuf {
+  pub(crate) fn mkdir(&self, rel: &str) -> PathBuf {
     self.0.create_dir(rel)
   }
   #[cfg(unix)]
-  pub fn symlink(&self, target: impl AsRef<Path>, link_rel: &str) -> PathBuf {
+  pub(crate) fn symlink(&self, target: impl AsRef<Path>, link_rel: &str) -> PathBuf {
     let p = self.0.join(link_rel);
     if let Some(par) = p.parent() {
       std::fs::create_dir_all(par).expect("mkdir parent");
@@ -140,26 +140,26 @@ impl TestDir {
 }
 
 #[cfg(feature = "local")]
-pub fn local_fs() -> Fs {
+pub(crate) fn local_fs() -> Fs {
   let fs = Fs::new();
   std::mem::forget(fs.mount("file:", Arc::new(LocalFs::new())).expect("mount file:"));
   fs
 }
 
 #[cfg(feature = "local")]
-pub fn confined_local_fs(root: &Url, perms: FsPermissionSet) -> Fs {
+pub(crate) fn confined_local_fs(root: &Url, perms: FsPermissionSet) -> Fs {
   local_fs().with_intercept(FsIntercept::allow(root.as_str(), perms)).expect("with_intercept")
 }
 
 #[cfg(all(feature = "local", unix))]
-pub fn create_fifo(path: &Path) {
+pub(crate) fn create_fifo(path: &Path) {
   if let Some(par) = path.parent() {
     std::fs::create_dir_all(par).expect("mkdir parent");
   }
   assert!(std::process::Command::new("mkfifo").arg(path).status().expect("run mkfifo").success(), "mkfifo failed for {}", path.display());
 }
 
-pub fn watch_rx(w: &Arc<Watcher>) -> (mpsc::UnboundedReceiver<WatchEvent>, Box<dyn FnOnce() + Send>) {
+pub(crate) fn watch_rx(w: &Arc<Watcher>) -> (mpsc::UnboundedReceiver<WatchEvent>, Box<dyn FnOnce() + Send>) {
   let (tx, rx) = mpsc::unbounded_channel();
   let unsub = w.on_event(move |ev| {
     let _ = tx.send(ev.clone());
@@ -167,7 +167,7 @@ pub fn watch_rx(w: &Arc<Watcher>) -> (mpsc::UnboundedReceiver<WatchEvent>, Box<d
   (rx, unsub)
 }
 
-pub async fn recv_timeout<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> T {
+pub(crate) async fn recv_timeout<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> T {
   tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.expect("timed out waiting for channel message").expect("channel closed unexpectedly")
 }
 
@@ -176,7 +176,7 @@ pub async fn recv_timeout<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> T {
 mod common_async;
 
 #[cfg(feature = "local")]
-pub async fn wait_ready(w: &Arc<Watcher>) {
+pub(crate) async fn wait_ready(w: &Arc<Watcher>) {
   if w.is_ready() {
     return;
   }
@@ -188,7 +188,7 @@ pub async fn wait_ready(w: &Arc<Watcher>) {
 }
 
 #[cfg(feature = "local")]
-pub async fn next_matching_event(
+pub(crate) async fn next_matching_event(
   rx: &mut mpsc::UnboundedReceiver<WatchEvent>, timeout: Duration, mut inspect: impl FnMut(&WatchEvent), mut pred: impl FnMut(&WatchEvent) -> bool,
 ) -> Option<WatchEvent> {
   let deadline = tokio::time::Instant::now() + timeout;
@@ -210,7 +210,7 @@ pub async fn next_matching_event(
 }
 
 #[cfg(any(feature = "memory", feature = "local"))]
-pub async fn assert_file_handle_conformance(fs: &Fs, dir_url: &Url) {
+pub(crate) async fn assert_file_handle_conformance(fs: &Fs, dir_url: &Url) {
   let file_url = dir_url.join("handle_test.bin").expect("file url");
   let h = fs.open(&file_url, OpenOptions::new().read(true).write(true).create(true)).await.unwrap();
   assert!(h.url() == &file_url && !h.is_closed());
@@ -444,7 +444,7 @@ async fn assert_file_handle_locking_conformance(fs: &Fs, dir_url: &Url) {
 }
 
 #[cfg(any(feature = "memory", feature = "local"))]
-pub async fn assert_direct_provider_handle_invariants(provider: &dyn FsProvider, dir_url: &Url, ctx: &OpContext) {
+pub(crate) async fn assert_direct_provider_handle_invariants(provider: &dyn FsProvider, dir_url: &Url, ctx: &OpContext) {
   let target = dir_url.join("direct_invariants.bin").expect("target url");
   for invalid in [
     OpenOptions::new(),

@@ -82,14 +82,14 @@ mod params {
       }
     }
   }
-  pub struct ParamSchema {
+  pub(crate) struct ParamSchema {
     pub(super) names: Box<[Box<str>]>,
     pub(super) wildcard_name: Option<Box<str>>,
     pub(super) has_dup_names: bool,
   }
   #[cfg(not(target_arch = "wasm32"))]
   impl ParamSchema {
-    pub fn new(names: Box<[Box<str>]>, wildcard_name: Option<Box<str>>) -> Self {
+    pub(crate) fn new(names: Box<[Box<str>]>, wildcard_name: Option<Box<str>>) -> Self {
       let has_dup_names = (0..names.len()).any(|i| names[i + 1..].iter().any(|p| p == &names[i]));
       Self { names, wildcard_name, has_dup_names }
     }
@@ -113,7 +113,7 @@ mod params {
       self.wildcard.as_ref().map(|w| w.as_str(path))
     }
   }
-  pub struct MatchedParams {
+  pub(crate) struct MatchedParams {
     pub(super) schema: Arc<ParamSchema>,
     pub(super) vals: MatchedVals,
     pub(super) materialized: OnceLock<Box<RouteParams>>,
@@ -132,7 +132,7 @@ mod params {
       (ptr >= base && end <= base.saturating_add(full_path.len())).then(|| Some((u32::try_from(ptr - base).ok()?, u32::try_from(end - base).ok()?))).flatten()
     }
     #[inline]
-    pub fn build<'a>(full_path: &'a str, schema: &Arc<ParamSchema>, vals: &[&'a str], wc: Option<Cow<'a, str>>) -> Self {
+    pub(crate) fn build<'a>(full_path: &'a str, schema: &Arc<ParamSchema>, vals: &[&'a str], wc: Option<Cow<'a, str>>) -> Self {
       let count = schema.names.len().min(vals.len());
       let to_val = |s: Cow<'_, str>| match s {
         Cow::Borrowed("") => ParamVal::Slice(0, 0),
@@ -274,7 +274,7 @@ pub struct Request {
   step: Option<Arc<RouteStep>>,
 }
 #[cfg(not(target_arch = "wasm32"))]
-const _: () = assert!(std::mem::size_of::<Request>() == 2 * std::mem::size_of::<usize>());
+const _: () = assert!(size_of::<Request>() == 2 * size_of::<usize>());
 macro_rules! verb_ctors {
   ($($f:ident => $m:literal),* $(,)?) => {
     $(#[inline] pub fn $f(u: impl Into<String>) -> Self {

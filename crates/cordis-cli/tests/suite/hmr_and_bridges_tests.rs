@@ -2711,7 +2711,11 @@ crate::common::mt_test!(hmr_reload_with_module_root_enforces_confinement_and_com
   revoked_store.revoke(key_id);
   loader.replace_trust_store(revoked_store);
   let rev_ev = hmr.reload_path(&inside_path).await;
-  assert!(matches!(rev_ev, ReloadEvent::Failed { error: ReloadError { phase: ReloadErrorPhase::Compile, .. }, .. }), "expected Failed on revoked key with module_root, got: {rev_ev:?}");
+  let key_id_hex = key_id.to_string();
+  assert!(
+    matches!(rev_ev, ReloadEvent::Failed { error: ReloadError { phase: ReloadErrorPhase::Compile, ref message, .. }, .. } if message.contains("revoked ML-DSA-65 signing key") && message.contains(&key_id_hex)),
+    "expected Failed on revoked key {key_id_hex} with module_root, got: {rev_ev:?}"
+  );
   hmr.dispose();
 });
 

@@ -32,7 +32,7 @@ mod app {
     }
     std::process::exit(1)
   }
-  fn run_async<F: std::future::Future>(fut: F, use_color: bool) -> F::Output {
+  fn run_async<F: Future>(fut: F, use_color: bool) -> F::Output {
     tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap_or_else(|e| die("", format!("Tokio init failed: {e}"), use_color)).block_on(fut)
   }
   fn vdiag(out: CliOutputOptions, cmd: &str, msg: impl std::fmt::Display) {
@@ -99,9 +99,7 @@ mod app {
       acc.replace(k, &format!("{pad}\x1b[{c}m{trimmed}\x1b[0m"))
     })
   }
-  fn run_with_signals<E: std::fmt::Display, F: std::future::Future<Output = Result<i32, E>>>(
-    cmd: &str, c_err: bool, f: impl FnOnce(std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>) -> F,
-  ) -> i32 {
+  fn run_with_signals<E: std::fmt::Display, F: Future<Output = Result<i32, E>>>(cmd: &str, c_err: bool, f: impl FnOnce(std::pin::Pin<Box<dyn Future<Output = ()>>>) -> F) -> i32 {
     run_async(
       async move {
         let mut signals = ShutdownSignals::new().unwrap_or_else(|e| die(cmd, format!("register shutdown signals: {e}"), c_err));
@@ -111,7 +109,7 @@ mod app {
     )
     .unwrap_or_else(|e| die(cmd, e, c_err))
   }
-  pub fn run() {
+  pub(super) fn run() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.len() >= 2 && raw_args[0] == WORKER_IPC_FLAG {
       let c_err = ColorChoice::Auto.should_color_stderr();

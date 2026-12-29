@@ -41,9 +41,9 @@ pub(crate) fn sanitize_status_text(raw: String) -> Option<String> {
   (!val.is_empty()).then_some(val)
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub type BodyBytes = NativeBytes;
+pub(crate) type BodyBytes = NativeBytes;
 #[cfg(target_arch = "wasm32")]
-pub type BodyBytes = Bytes;
+pub(crate) type BodyBytes = Bytes;
 pub enum FinalizedBody {
   Empty,
   Head { content_length: Option<u64> },

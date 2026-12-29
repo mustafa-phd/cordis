@@ -23,8 +23,8 @@ use std::{
 };
 use tokio::sync::watch;
 use wasmtime::{AsContextMut, Store};
-pub(super) type WasmEventDropHook = Arc<dyn Fn(&str) + Send + Sync + 'static>;
-pub(super) type WasmPluginErrorHook = Arc<dyn Fn(&WasmHostError) + Send + Sync + 'static>;
+type WasmEventDropHook = Arc<dyn Fn(&str) + Send + Sync + 'static>;
+type WasmPluginErrorHook = Arc<dyn Fn(&WasmHostError) + Send + Sync + 'static>;
 pub(super) const MAX_GUEST_ERROR_BYTES: usize = 4 * 1024;
 const FALLBACK_CHECKIN_DISPOSE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) fn truncate_guest_error(msg: String) -> String {
@@ -98,7 +98,7 @@ impl WasiCommandInput {
     self.env = Some(env.into_iter().map(|(k, v)| (k.into(), v.into())).collect());
     self
   }
-  pub(super) fn has_overrides(&self) -> bool {
+  fn has_overrides(&self) -> bool {
     self.stdin.is_some() || self.args.is_some() || self.env.is_some()
   }
 }
@@ -153,7 +153,7 @@ impl ActivePluginStack {
     Self(vec![fiber_id])
   }
   #[inline]
-  pub(super) fn push_cloned(&self, fiber_id: u64) -> Self {
+  fn push_cloned(&self, fiber_id: u64) -> Self {
     let mut next = Vec::with_capacity(self.0.len() + 1);
     next.extend_from_slice(&self.0);
     next.push(fiber_id);
@@ -168,7 +168,7 @@ tokio::task_local! { static ACTIVE_PLUGIN_STACK: ActivePluginStack; }
 pub(super) fn active_plugin_fiber_depth(fiber_id: u64) -> usize {
   ACTIVE_PLUGIN_STACK.try_with(|s| s.count(fiber_id)).unwrap_or(0)
 }
-pub(super) fn try_push_active_plugin_fiber(fiber_id: u64) -> Result<ActivePluginStack, usize> {
+fn try_push_active_plugin_fiber(fiber_id: u64) -> Result<ActivePluginStack, usize> {
   ACTIVE_PLUGIN_STACK
     .try_with(|s| {
       let d = s.count(fiber_id);
@@ -231,7 +231,7 @@ async fn race_disposed_slow<T, F: Future<Output = T>>(
   }
 }
 #[inline]
-pub(super) async fn race_disposed_inner<T, F: Future<Output = T>>(
+async fn race_disposed_inner<T, F: Future<Output = T>>(
   disposed: &AtomicBool, dispose_tx: &watch::Sender<bool>, dispose_rx: &mut Option<watch::Receiver<bool>>, timeout: Option<(Duration, &mut Option<Option<tokio::time::Instant>>)>, fut: F,
 ) -> Option<Result<T, Duration>> {
   if disposed.load(Ordering::Acquire) {
@@ -284,7 +284,7 @@ impl WasmPluginHandle {
   pub fn world(&self) -> WasmComponentWorld {
     self.host.factory.spec.plugin_pre.world()
   }
-  pub(super) fn decode_ctx(&self, ev: Option<&str>) -> WasmErrorContext {
+  fn decode_ctx(&self, ev: Option<&str>) -> WasmErrorContext {
     let ctx = WasmErrorContext::new(&*self.plugin_name, WasmLifecycleStage::Decode);
     if let Some(e) = ev { ctx.with_event(e) } else { ctx }
   }
@@ -542,7 +542,7 @@ impl WasmPluginHandle {
       }
     }
   }
-  pub(super) async fn run_call<'a, T, L, F>(&self, stage: WasmLifecycleStage, label: L, hops: u8, f: F) -> Result<T, WasmHostError>
+  async fn run_call<'a, T, L, F>(&self, stage: WasmLifecycleStage, label: L, hops: u8, f: F) -> Result<T, WasmHostError>
   where
     L: Fn() -> Cow<'a, str>,
     F: AsyncFnOnce(&mut LivePluginInstance) -> Result<Result<T, String>, wasmtime::Error>,
@@ -592,7 +592,7 @@ impl WasmPluginHandle {
     }
     Ok(())
   }
-  pub(super) fn check_return_size<'a, L>(&self, label: L, actual: usize, max: usize) -> Result<(), WasmHostError>
+  fn check_return_size<'a, L>(&self, label: L, actual: usize, max: usize) -> Result<(), WasmHostError>
   where
     L: FnOnce() -> Cow<'a, str>,
   {
@@ -1038,7 +1038,7 @@ impl WasmPluginObserver {
     }
   }
   #[inline]
-  pub(super) fn record_invocation(&self, fuel: u64, us: u64) {
+  fn record_invocation(&self, fuel: u64, us: u64) {
     self.inner.invocation_count.fetch_add(1, Ordering::Relaxed);
     if fuel != 0 {
       self.inner.total_fuel_consumed.fetch_add(fuel, Ordering::Relaxed);

@@ -18,10 +18,10 @@ const KV_WAL_FRAME_HDR_LEN: usize = 1 + 4 + 32;
 const KV_WAL_SNAPSHOT_CHUNK_META_LEN: usize = 8;
 const DEFAULT_WAL_COMPACT_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_WAL_COMPACT_THRESHOLD_OPS: u64 = 4_096;
-pub const MAX_WAL_FRAME_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_WAL_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const WAL_SNAPSHOT_CHUNK_TARGET_BYTES: usize = 4 * 1024 * 1024;
-pub const DEFAULT_MAX_WAL_BYTES: u64 = 128 * 1024 * 1024;
-pub const DEFAULT_MAX_COMPACTION_DELTA_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_WAL_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_COMPACTION_DELTA_BYTES: usize = 32 * 1024 * 1024;
 const COMPACT_BACKOFF_BASE_MS: u64 = 500;
 const COMPACT_BACKOFF_MAX_MS: u64 = 60_000;
 struct WalFileState {
@@ -174,7 +174,7 @@ impl PostcardWalBackend {
       compact_backoff_until_ms: AtomicU64::new(0),
     })
   }
-  pub fn path(&self) -> &std::path::Path {
+  pub fn path(&self) -> &Path {
     &self.path
   }
   opt_builders! {

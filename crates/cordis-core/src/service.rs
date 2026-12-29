@@ -532,7 +532,7 @@ enum SlotSource {
 }
 type HopChecks = Vec<ValueCheckFn>;
 type SlotValue = (SlotData, Option<TypeId>, Option<ValueCheckFn>);
-pub(super) type ServiceDependents = (bool, SingleOrMap<u64, Fiber>);
+type ServiceDependents = (bool, SingleOrMap<u64, Fiber>);
 
 pub(super) struct ServiceBinding {
   pub(super) id: u64,
@@ -999,7 +999,7 @@ impl ServiceRegistryInner {
     if self.alias_count.load(Ordering::Acquire) == 0 {
       return Vec::new();
     }
-    let (rev, mut out, mut seen, mut queue, mut head) = (read(&self.reverse_aliases), Vec::new(), crate::utils::FastSet::default(), Vec::<(Arc<str>, RealmId, usize)>::new(), 0usize);
+    let (rev, mut out, mut seen, mut queue, mut head) = (read(&self.reverse_aliases), Vec::new(), FastSet::default(), Vec::<(Arc<str>, RealmId, usize)>::new(), 0usize);
     let (mut cn, mut cr, mut depth) = (name, realm, 0usize);
     loop {
       for link in rev.get(cn, cr).into_iter().flat_map(FastMap::values) {

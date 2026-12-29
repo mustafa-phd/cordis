@@ -20,7 +20,7 @@ pub enum LogValue {
   Array(Vec<LogValue>),
   Object(BTreeMap<String, LogValue>),
 }
-const _: () = assert!(std::mem::size_of::<LogValue>() <= 32);
+const _: () = assert!(size_of::<LogValue>() <= 32);
 impl LogValue {
   pub fn as_str(&self) -> Option<&str> {
     if let Self::String(x) = self { Some(x) } else { None }
@@ -117,8 +117,8 @@ pub const MAX_LOG_BINDINGS: usize = 64;
 pub const MAX_LOG_ARGS: usize = 32;
 pub const MAX_LOG_TOTAL_BYTES: usize = 64 * 1024;
 
-const LOG_VALUE_BASE_BYTES: usize = std::mem::size_of::<LogValue>();
-const LOG_ENTRY_BASE_BYTES: usize = std::mem::size_of::<(String, LogValue)>();
+const LOG_VALUE_BASE_BYTES: usize = size_of::<LogValue>();
+const LOG_ENTRY_BASE_BYTES: usize = size_of::<(String, LogValue)>();
 const LOG_VALUE_VARIANTS: &[&str] = &["String", "Int", "Uint", "Float", "Bool", "Null", "Array", "Object"];
 const MESSAGE_FIELDS: &[&str] = &["sn", "ts", "name", "type", "level", "args", "bindings", "trace_id", "span_id", "trace_flags", "span_name", "span_names"];
 
@@ -298,7 +298,7 @@ impl<'de> SeqItemFactory<'de> for SpanNameItemFactory {
   type Item = Arc<str>;
   type Seed<'a> = BoundedStrSeed<'a, Arc<str>>;
   fn make_seed<'a>(&self, budget: &'a mut DecodeBudget) -> Self::Seed<'a> {
-    BoundedStrSeed::new(budget, MAX_SPAN_NAME_BYTES, std::mem::size_of::<Arc<str>>(), "span name exceeds maximum byte length")
+    BoundedStrSeed::new(budget, MAX_SPAN_NAME_BYTES, size_of::<Arc<str>>(), "span name exceeds maximum byte length")
   }
 }
 struct BoundedSeqSeed<'a, F> {
@@ -368,7 +368,7 @@ impl<'de> Visitor<'de> for LogObjectSeed<'_> {
         let _ = map.next_key_seed(RejectExcessSeed("log object exceeds maximum entries"))?;
         break;
       }
-      let Some(k) = map.next_key_seed(BoundedStrSeed::<String>::new(self.budget, MAX_LOG_KEY_BYTES, std::mem::size_of::<String>(), "log key exceeds maximum byte length"))? else {
+      let Some(k) = map.next_key_seed(BoundedStrSeed::<String>::new(self.budget, MAX_LOG_KEY_BYTES, size_of::<String>(), "log key exceeds maximum byte length"))? else {
         break;
       };
       let v = map.next_value_seed(LogValueSeed { budget: self.budget, depth: self.depth })?;
@@ -412,7 +412,7 @@ impl<'de> Visitor<'de> for BindingsSeed<'_> {
         let _ = map.next_key_seed(RejectExcessSeed("log bindings exceed maximum entries"))?;
         break;
       }
-      let Some(k) = map.next_key_seed(BoundedStrSeed::<String>::new(self.budget, MAX_LOG_KEY_BYTES, std::mem::size_of::<String>(), "log key exceeds maximum byte length"))? else {
+      let Some(k) = map.next_key_seed(BoundedStrSeed::<String>::new(self.budget, MAX_LOG_KEY_BYTES, size_of::<String>(), "log key exceeds maximum byte length"))? else {
         break;
       };
       let v = map.next_value_seed(LogValueSeed { budget: self.budget, depth: 0 })?;
@@ -438,7 +438,7 @@ impl<'de> Visitor<'de> for BindingsSeed<'_> {
 }
 
 fn span_names_seed(budget: &mut DecodeBudget) -> BoundedSeqSeed<'_, SpanNameItemFactory> {
-  BoundedSeqSeed::new(budget, MAX_SPAN_CHAIN_DEPTH, std::mem::size_of::<Arc<str>>(), "span_names exceeds maximum chain depth", SpanNameItemFactory)
+  BoundedSeqSeed::new(budget, MAX_SPAN_CHAIN_DEPTH, size_of::<Arc<str>>(), "span_names exceeds maximum chain depth", SpanNameItemFactory)
 }
 
 #[inline]
@@ -478,7 +478,7 @@ fn clamp_log_value_nested(val: LogValue, depth: usize, budget: &mut usize) -> Lo
         if k.len() > MAX_LOG_KEY_BYTES || *budget < LOG_ENTRY_BASE_BYTES.saturating_add(k.len()) {
           continue;
         }
-        *budget = budget.saturating_sub(std::mem::size_of::<String>().saturating_add(k.len()));
+        *budget = budget.saturating_sub(size_of::<String>().saturating_add(k.len()));
         let clamped_v = clamp_log_value(v, depth + 1, budget);
         out.insert(k, clamped_v);
       }
@@ -515,7 +515,7 @@ pub(crate) fn clamp_entries_into<K: Into<String>>(dst: &mut Vec<(String, LogValu
       *budget = budget.saturating_add(approx_log_value_bytes(&ex.1, 0)).min(MAX_LOG_TOTAL_BYTES);
       ex.1 = clamp_log_value(v, 0, budget);
     } else if dst.len() < max_entries && *budget >= LOG_ENTRY_BASE_BYTES.saturating_add(key.len()) {
-      *budget = budget.saturating_sub(std::mem::size_of::<String>().saturating_add(key.len()));
+      *budget = budget.saturating_sub(size_of::<String>().saturating_add(key.len()));
       dst.push((key, clamp_log_value(v, 0, budget)));
     }
   }
@@ -548,17 +548,17 @@ pub(crate) fn clamp_args(mut args: Vec<LogValue>) -> Vec<LogValue> {
 }
 
 fn approx_log_value_bytes(v: &LogValue, depth: usize) -> usize {
-  const BASE: usize = std::mem::size_of::<LogValue>();
+  const BASE: usize = size_of::<LogValue>();
   match v {
     _ if depth >= DEFAULT_MAX_POSTCARD_DEPTH => BASE,
     LogValue::String(s) => BASE.saturating_add(s.capacity()),
     LogValue::Array(items) => items.iter().fold(BASE.saturating_add(items.capacity().saturating_mul(BASE)), |a, x| a.saturating_add(approx_log_value_bytes(x, depth + 1))),
-    LogValue::Object(map) => map.iter().fold(BASE, |a, (k, x)| a.saturating_add(std::mem::size_of::<String>()).saturating_add(k.capacity()).saturating_add(approx_log_value_bytes(x, depth + 1))),
+    LogValue::Object(map) => map.iter().fold(BASE, |a, (k, x)| a.saturating_add(size_of::<String>()).saturating_add(k.capacity()).saturating_add(approx_log_value_bytes(x, depth + 1))),
     _ => BASE,
   }
 }
 pub(crate) fn approx_entries_bytes(entries: &[(String, LogValue)]) -> usize {
-  entries.iter().fold(0usize, |acc, (k, v)| acc.saturating_add(std::mem::size_of::<(String, LogValue)>()).saturating_add(k.capacity()).saturating_add(approx_log_value_bytes(v, 0)))
+  entries.iter().fold(0usize, |acc, (k, v)| acc.saturating_add(size_of::<(String, LogValue)>()).saturating_add(k.capacity()).saturating_add(approx_log_value_bytes(v, 0)))
 }
 #[derive(Debug, PartialEq)]
 pub(crate) struct FlatBindings {
@@ -887,7 +887,7 @@ impl<'de> Deserialize<'de> for Message {
               "span_name" => Field::SpanName,
               "span_names" => Field::SpanNames,
               _ => {
-                self.budget.charge(std::mem::size_of::<String>().saturating_add(v.len()))?;
+                self.budget.charge(size_of::<String>().saturating_add(v.len()))?;
                 Field::Ignore
               }
             })
@@ -897,7 +897,7 @@ impl<'de> Deserialize<'de> for Message {
             if let Ok(s) = std::str::from_utf8(v) {
               self.visit_str(s)
             } else {
-              self.budget.charge(std::mem::size_of::<String>().saturating_add(v.len()))?;
+              self.budget.charge(size_of::<String>().saturating_add(v.len()))?;
               Ok(Field::Ignore)
             }
           }
@@ -1069,8 +1069,8 @@ impl Message {
   }
   pub(crate) fn approx_bytes(&self) -> usize {
     let args_bytes = self.args.iter().fold(self.args.capacity().saturating_sub(self.args.len()).saturating_mul(LOG_VALUE_BASE_BYTES), |a, v| a.saturating_add(approx_log_value_bytes(v, 0)));
-    let span_names_bytes = self.bindings.span_names.as_deref().map_or(0, |ns| ns.len().saturating_mul(std::mem::size_of::<Arc<str>>()).saturating_add(ns.iter().map(|s| s.len()).sum::<usize>()));
-    std::mem::size_of::<Self>()
+    let span_names_bytes = self.bindings.span_names.as_deref().map_or(0, |ns| ns.len().saturating_mul(size_of::<Arc<str>>()).saturating_add(ns.iter().map(|s| s.len()).sum::<usize>()));
+    size_of::<Self>()
       .saturating_add(self.name.len())
       .saturating_add(self.span_name.as_deref().map_or(0, str::len))
       .saturating_add(span_names_bytes)

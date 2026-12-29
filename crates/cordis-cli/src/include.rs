@@ -104,8 +104,8 @@ impl Drop for WatchGuard {
     self.task.take().into_iter().for_each(|t| t.abort());
   }
 }
-impl std::fmt::Display for HostError {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for HostError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     write!(f, "{}: {}", self.code, self.message)
   }
 }
@@ -134,8 +134,8 @@ pub enum GroupAction {
   Update { id: String, config: ConfigValue },
   Remove { id: String },
 }
-impl std::fmt::Display for LoadReconcileError {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for LoadReconcileError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let (label, items): (&str, Vec<String>) = match self {
       Self::Yaml(e) => ("YAML", e.iter().map(ToString::to_string).collect()),
       Self::EnvInterpolation(i) => ("env interpolation", i.iter().map(|x| format!("{}: {}", fmt_path(&x.path), x.message)).collect()),
@@ -149,8 +149,8 @@ impl std::fmt::Display for LoadReconcileError {
   }
 }
 impl std::error::Error for LoadReconcileError {}
-impl std::fmt::Display for IncludeError {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for IncludeError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::UnsupportedExtension(p) => write!(f, "unsupported config file extension: {p}"),
       Self::Fs(e) => write!(f, "fs error: {e}"),

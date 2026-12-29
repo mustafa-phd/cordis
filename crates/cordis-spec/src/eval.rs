@@ -43,7 +43,7 @@ enum EvalErr {
   Mismatch(Option<Box<RawError>>),
   Fatal(FatalKind),
 }
-const _: () = assert!(std::mem::size_of::<Result<(), EvalErr>>() <= 16);
+const _: () = assert!(size_of::<Result<(), EvalErr>>() <= 16);
 impl EvalErr {
   #[inline(always)]
   fn is_fatal(&self) -> bool {
@@ -440,7 +440,7 @@ enum CompiledNode {
   UnevaluatedItems(u32, u32),
   Limit(bool),
 }
-const _: () = assert!(std::mem::size_of::<CompiledNode>() <= 16);
+const _: () = assert!(size_of::<CompiledNode>() <= 16);
 #[derive(Debug, Clone, Default)]
 pub struct CompiledSchema {
   nodes: Vec<CompiledNode>,

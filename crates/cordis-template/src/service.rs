@@ -396,7 +396,7 @@ impl TemplateService {
   pub fn register_async_slot<F, Fut>(&self, name: impl Into<String>, producer: F)
   where
     F: Fn() -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = Result<String, TemplateError>> + Send + 'static,
+    Fut: Future<Output = Result<String, TemplateError>> + Send + 'static,
   {
     Self::rcu_insert(&self.async_slots, name.into(), Arc::new(move || Box::pin(producer())));
     self.has_async_slots.store(true, AtomicOrdering::Release);

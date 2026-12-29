@@ -37,7 +37,7 @@ mod imp {
   /// restores directory write permissions recursively on `Drop` (for read-only
   /// fault tests), and removes the directory tree automatically.
   #[derive(Debug)]
-  pub struct TempDir(PathBuf);
+  pub(crate) struct TempDir(PathBuf);
 
   impl TempDir {
     fn create(prefix: &str, canonicalize: bool) -> Self {
@@ -62,27 +62,27 @@ mod imp {
       Self(path)
     }
 
-    pub fn new(prefix: &str) -> Self {
+    pub(crate) fn new(prefix: &str) -> Self {
       Self::create(prefix, false)
     }
 
-    pub fn new_canonical(prefix: &str) -> Self {
+    pub(crate) fn new_canonical(prefix: &str) -> Self {
       Self::create(prefix, true)
     }
 
-    pub fn from_existing(path: PathBuf) -> Self {
+    pub(crate) fn from_existing(path: PathBuf) -> Self {
       Self(path)
     }
 
-    pub fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
       &self.0
     }
 
-    pub fn join(&self, rel: impl AsRef<Path>) -> PathBuf {
+    pub(crate) fn join(&self, rel: impl AsRef<Path>) -> PathBuf {
       self.0.join(rel)
     }
 
-    pub fn write_file(&self, rel: impl AsRef<Path>, content: impl AsRef<[u8]>) -> PathBuf {
+    pub(crate) fn write_file(&self, rel: impl AsRef<Path>, content: impl AsRef<[u8]>) -> PathBuf {
       let p = self.0.join(rel);
       if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent).expect("create parent directory");
@@ -91,13 +91,13 @@ mod imp {
       p
     }
 
-    pub fn create_dir(&self, rel: impl AsRef<Path>) -> PathBuf {
+    pub(crate) fn create_dir(&self, rel: impl AsRef<Path>) -> PathBuf {
       let p = self.0.join(rel);
       std::fs::create_dir_all(&p).expect("create temp subdirectory");
       p
     }
 
-    pub fn remove_file(&self, rel: impl AsRef<Path>) {
+    pub(crate) fn remove_file(&self, rel: impl AsRef<Path>) {
       let _ = std::fs::remove_file(self.0.join(rel));
     }
   }
@@ -132,4 +132,4 @@ mod imp {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use imp::TempDir;
+pub(crate) use imp::TempDir;

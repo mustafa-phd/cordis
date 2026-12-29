@@ -21,14 +21,9 @@ use std::{
 use tokio::sync::{Semaphore, oneshot};
 
 pub(super) use body::ClientCancelGuard;
-pub use fields::WasiHttpFields;
 pub(super) use linker::{WasiHttpProxy, WasiHttpProxyPre, add_to_linker, find_incoming_handler_export};
 pub(super) use resources::{
   CapturedOutgoingResponse, CapturedResponseError, finalize_captured_response, into_streaming_response, push_incoming_request_and_outparam, push_streaming_incoming_request_and_outparam,
-};
-pub use resources::{
-  WasiHttpFutureIncomingResponse, WasiHttpFutureTrailers, WasiHttpIncomingBody, WasiHttpIncomingRequest, WasiHttpIncomingResponse, WasiHttpOutgoingBody, WasiHttpOutgoingRequest,
-  WasiHttpOutgoingResponse, WasiHttpRequestOptions, WasiHttpResponseOutparam,
 };
 pub(super) use tracker::WasiHttpTaskTracker;
 
@@ -44,7 +39,7 @@ const DEFAULT_WASI_HTTP_INBOUND_BETWEEN_BYTES_TIMEOUT: Duration = Duration::from
 const HOST_HEAP_BUDGET_ERR: &str = "WASI HTTP host heap budget exceeded";
 pub const LOCAL_HTTP_SERVICE_DOMAIN: &str = ".cordis.internal";
 pub const DEFAULT_MAX_HTTP_CHAIN_DEPTH: u8 = 8;
-pub const MAX_HTTP_CHAIN_DEPTH_CAP: u8 = 32;
+pub(super) const MAX_HTTP_CHAIN_DEPTH_CAP: u8 = 32;
 
 tokio::task_local! {
   static ACTIVE_HTTP_CHAIN_DEPTH: u8;
@@ -139,17 +134,17 @@ wasmtime::component::bindgen!({
     "wasi:io/streams": wasmtime_wasi::p2::bindings::io::streams,
     "wasi:io/error": wasmtime_wasi::p2::bindings::io::error,
     "wasi:clocks/monotonic-clock": wasmtime_wasi::p2::bindings::clocks::monotonic_clock,
-    "wasi:http/types.fields": WasiHttpFields,
-    "wasi:http/types.incoming-request": WasiHttpIncomingRequest,
-    "wasi:http/types.outgoing-request": WasiHttpOutgoingRequest,
-    "wasi:http/types.request-options": WasiHttpRequestOptions,
-    "wasi:http/types.response-outparam": WasiHttpResponseOutparam,
-    "wasi:http/types.incoming-response": WasiHttpIncomingResponse,
-    "wasi:http/types.incoming-body": WasiHttpIncomingBody,
-    "wasi:http/types.future-trailers": WasiHttpFutureTrailers,
-    "wasi:http/types.outgoing-response": WasiHttpOutgoingResponse,
-    "wasi:http/types.outgoing-body": WasiHttpOutgoingBody,
-    "wasi:http/types.future-incoming-response": WasiHttpFutureIncomingResponse
+    "wasi:http/types.fields": fields::WasiHttpFields,
+    "wasi:http/types.incoming-request": resources::WasiHttpIncomingRequest,
+    "wasi:http/types.outgoing-request": resources::WasiHttpOutgoingRequest,
+    "wasi:http/types.request-options": resources::WasiHttpRequestOptions,
+    "wasi:http/types.response-outparam": resources::WasiHttpResponseOutparam,
+    "wasi:http/types.incoming-response": resources::WasiHttpIncomingResponse,
+    "wasi:http/types.incoming-body": resources::WasiHttpIncomingBody,
+    "wasi:http/types.future-trailers": resources::WasiHttpFutureTrailers,
+    "wasi:http/types.outgoing-response": resources::WasiHttpOutgoingResponse,
+    "wasi:http/types.outgoing-body": resources::WasiHttpOutgoingBody,
+    "wasi:http/types.future-incoming-response": resources::WasiHttpFutureIncomingResponse
   },
   imports: { default: trappable },
   exports: { default: async },

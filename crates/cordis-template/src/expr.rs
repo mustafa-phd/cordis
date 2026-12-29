@@ -4,19 +4,19 @@ use cordis_ssr::{TemplateValue, find_byte, find_byte2, scan_unquoted_bytes};
 use std::collections::HashMap;
 pub(crate) struct ScopeTable<'a>(HashMap<&'a str, u32>);
 impl<'a> ScopeTable<'a> {
-  pub fn new() -> Self {
+  pub(crate) fn new() -> Self {
     Self(HashMap::new())
   }
-  pub fn get(&self, name: &str) -> Option<u32> {
+  pub(crate) fn get(&self, name: &str) -> Option<u32> {
     self.0.get(name).copied()
   }
   fn get_or_insert_frontmatter(&mut self, name: &'a str, next_slot: &mut u32) -> u32 {
     *self.0.entry(name).or_insert_with(|| (*next_slot, *next_slot += 1).0)
   }
-  pub fn push_scoped(&mut self, name: &'a str, slot: u32) -> (&'a str, Option<u32>) {
+  pub(crate) fn push_scoped(&mut self, name: &'a str, slot: u32) -> (&'a str, Option<u32>) {
     (name, self.0.insert(name, slot))
   }
-  pub fn pop_scoped(&mut self, (name, prev): (&'a str, Option<u32>)) {
+  pub(crate) fn pop_scoped(&mut self, (name, prev): (&'a str, Option<u32>)) {
     if let Some(old) = prev {
       self.0.insert(name, old);
     } else {

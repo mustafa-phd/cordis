@@ -1641,28 +1641,37 @@ async fn rust_build_hardening_enforces_full_graph_policy_pinned_allowlist_and_ro
   let link_dir = dir.join("link-out");
   std::os::unix::fs::symlink(outside.path(), &link_dir).unwrap();
 
+  let assert_policy_reason = |res: Result<(), cordis_cli::PluginPolicyError>, expected: &str, ctx: &str| {
+    let err = res.expect_err(ctx);
+    assert!(err.reason.contains(expected), "{ctx}: expected reason containing {expected:?}, got: {}", err.reason);
+  };
+  let assert_build_policy_reason = |res: Result<Vec<cordis_cli::ResolvedPluginBuild>, BuildError>, expected: &str, ctx: &str| match res {
+    Err(BuildError::Policy(err)) => assert!(err.reason.contains(expected), "{ctx}: expected reason containing {expected:?}, got: {}", err.reason),
+    other => panic!("{ctx}: expected BuildError::Policy containing {expected:?}, got: {other:?}"),
+  };
+
   for bad_path in ["../escape.wasm", "/tmp/escape.wasm", "sub/../../escape.wasm"] {
     let bad_out = mk_build_cfg(Some("bad-out"), Path::new("plug-src"), Path::new(bad_path), vec!["true".into()]);
-    assert!(bad_out.validate().is_err(), "expected validate() to reject output {bad_path:?}");
-    assert!(matches!(resolve_plugin_builds(dir.path(), &[bad_out], &BuildRunOptions::default()), Err(BuildError::Policy(_))));
+    assert_policy_reason(bad_out.validate(), "without `..` traversal or absolute prefix", &format!("validate output {bad_path:?}"));
+    assert_build_policy_reason(resolve_plugin_builds(dir.path(), &[bad_out], &BuildRunOptions::default()), "without `..` traversal or absolute prefix", &format!("resolve output {bad_path:?}"));
 
     let mut bad_art = mk_build_cfg(Some("bad-art"), Path::new("plug-src"), Path::new("./ok.wasm"), vec!["true".into()]);
     bad_art.artifact = Some(bad_path.into());
-    assert!(bad_art.validate().is_err(), "expected validate() to reject artifact {bad_path:?}");
-    assert!(matches!(resolve_plugin_builds(dir.path(), &[bad_art], &BuildRunOptions::default()), Err(BuildError::Policy(_))));
+    assert_policy_reason(bad_art.validate(), "without `..` traversal or absolute prefix", &format!("validate artifact {bad_path:?}"));
+    assert_build_policy_reason(resolve_plugin_builds(dir.path(), &[bad_art], &BuildRunOptions::default()), "without `..` traversal or absolute prefix", &format!("resolve artifact {bad_path:?}"));
   }
 
   let sym_out = mk_build_cfg(Some("sym-out"), Path::new("plug-src"), Path::new("./link-out/escape.wasm"), vec!["true".into()]);
-  assert!(matches!(resolve_plugin_builds(dir.path(), &[sym_out], &BuildRunOptions::default()), Err(BuildError::Policy(_))));
+  assert_build_policy_reason(resolve_plugin_builds(dir.path(), &[sym_out], &BuildRunOptions::default()), "contains forbidden symlink component", "resolve symlinked output");
 
   let mut sym_art = mk_build_cfg(Some("sym-art"), Path::new("plug-src"), Path::new("./dist/ok.wasm"), vec!["true".into()]);
   sym_art.artifact = Some("./link-out/ext.wasm".into());
-  assert!(matches!(resolve_plugin_builds(dir.path(), &[sym_art], &BuildRunOptions::default()), Err(BuildError::Policy(_))));
+  assert_build_policy_reason(resolve_plugin_builds(dir.path(), &[sym_art], &BuildRunOptions::default()), "contains forbidden symlink component", "resolve symlinked artifact");
 
   // Invalid allowed_crates entries fail validation.
   let mut bad_allow = mk_build_cfg(Some("bad-allow"), Path::new("plug-src"), Path::new("./dist/ok.wasm"), vec!["true".into()]);
   bad_allow.allowed_crates = vec![AllowedRustCratePolicy { name: "serde_derive".into(), version: "1.0.230".into(), checksum: "not-hex".into() }];
-  assert!(bad_allow.validate().is_err());
+  assert_policy_reason(bad_allow.validate(), "64-character hex", "validate invalid checksum");
 
   // 2. build_single_plugin_with_timeout creates missing output subdirectories with nofollow and verifies artifact_path under project root before reading.
   let (stub, art_in_root) = (dir.join("stub.wasm"), dir.join("tmp-build/built.wasm"));

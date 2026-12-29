@@ -213,7 +213,7 @@ impl<T> Default for UrlPrefixTrie<T> {
 }
 impl<T> UrlPrefixTrie<T> {
   #[inline]
-  pub fn get_scheme(&self, sc: &str) -> Option<&T> {
+  pub(crate) fn get_scheme(&self, sc: &str) -> Option<&T> {
     self.schemes.iter().find(|(k, _)| k == sc).map(|(_, v)| v)
   }
   fn get_or_insert_in<'a, V>(list: &'a mut Vec<(String, V)>, key: &str, init: impl FnOnce() -> V) -> &'a mut V {
@@ -231,13 +231,13 @@ impl<T> UrlPrefixTrie<T> {
     let root = Self::get_or_insert_in(&mut self.prefixes, sc, TrieNode::default);
     Some(&mut trie_segs(root_seg, tail).fold(root, |n, s| n.get_or_insert_child(s)).value)
   }
-  pub fn get_or_insert_with(&mut self, prefix: &str, init: impl FnOnce() -> T) -> Option<&mut T> {
+  pub(crate) fn get_or_insert_with(&mut self, prefix: &str, init: impl FnOnce() -> T) -> Option<&mut T> {
     if let Some(sc) = prefix.strip_suffix(':') {
       return Some(Self::get_or_insert_in(&mut self.schemes, sc, init));
     }
     Some(self.slot_mut(prefix)?.get_or_insert_with(init))
   }
-  pub fn insert_unique(&mut self, prefix: &str, value: T) -> Result<(), Option<&T>> {
+  pub(crate) fn insert_unique(&mut self, prefix: &str, value: T) -> Result<(), Option<&T>> {
     if let Some(sc) = prefix.strip_suffix(':') {
       if let Some(i) = self.schemes.iter().position(|(k, _)| k == sc) {
         return Err(Some(&self.schemes[i].1));
@@ -248,7 +248,7 @@ impl<T> UrlPrefixTrie<T> {
     let slot = self.slot_mut(prefix).ok_or(None)?;
     if slot.is_some() { Err(slot.as_ref()) } else { (*slot = Some(value), Ok(())).1 }
   }
-  pub fn remove(&mut self, prefix: &str) {
+  pub(crate) fn remove(&mut self, prefix: &str) {
     if prefix.is_empty() {
       self.catch_all = None;
     } else if let Some(sc) = prefix.strip_suffix(':') {
@@ -260,13 +260,13 @@ impl<T> UrlPrefixTrie<T> {
       self.prefixes.swap_remove(i);
     }
   }
-  pub fn has_descendant(&self, url: &Url) -> bool {
+  pub(crate) fn has_descendant(&self, url: &Url) -> bool {
     let Some(mut node) = self.prefixes.iter().find(|(k, _)| k == url.scheme()).map(|(_, n)| n) else { return false };
     let Some((_, root_seg, tail)) = url_segments(url.as_str()) else { return false };
     trie_segs(root_seg, tail).try_for_each(|seg| node.get_child(seg).map(|n| node = n)).is_some() && !node.children.is_empty()
   }
   #[inline]
-  pub fn walk_prefixes<'a>(&'a self, sc: &str, url: &str, mut visit: impl FnMut(&'a T) -> bool) {
+  pub(crate) fn walk_prefixes<'a>(&'a self, sc: &str, url: &str, mut visit: impl FnMut(&'a T) -> bool) {
     let Some(mut node) = self.prefixes.iter().find(|(k, _)| k == sc).map(|(_, n)| n) else { return };
     let Some((_, root_seg, tail)) = url_segments(url) else { return };
     if node.value.as_ref().is_some_and(&mut visit) {

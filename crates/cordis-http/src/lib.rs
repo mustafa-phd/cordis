@@ -47,7 +47,7 @@ macro_rules! http_version_setters {
   };
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn select_either<A, B>(a: impl std::future::Future<Output = A>, b: impl std::future::Future<Output = B>) -> Result<A, B> {
+pub(crate) async fn select_either<A, B>(a: impl Future<Output = A>, b: impl Future<Output = B>) -> Result<A, B> {
   futures_util::pin_mut!(a, b);
   match futures_util::future::select(a, b).await {
     futures_util::future::Either::Left((v, _)) => Ok(v),

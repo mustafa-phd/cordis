@@ -6,7 +6,7 @@ mod imp {
   use std::fmt::Write;
 
   /// Escapes raw bytes into WAT string hex escape sequences (`\xx`).
-  pub fn escape_wat_bytes(bytes: &[u8]) -> String {
+  pub(crate) fn escape_wat_bytes(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 3);
     for &b in bytes {
       let _ = write!(out, "\\{b:02x}");
@@ -15,7 +15,7 @@ mod imp {
   }
 
   /// Standard `cordis:plugin/guest@1.0.0` lift & export block assuming `$impl_inst`, `$memory`, `$realloc`.
-  pub const GUEST_LIFTS_AND_EXPORT_WAT: &str = r#"
+  pub(crate) const GUEST_LIFTS_AND_EXPORT_WAT: &str = r#"
   (func $lifted_apply (param "config" (list u8)) (result (result (error string)))
     (canon lift (core func $impl_inst "apply") (memory $memory) (realloc $realloc))
   )
@@ -38,7 +38,7 @@ mod imp {
   (export "cordis:plugin/guest@1.0.0" (instance $guest_inst))
 "#;
 
-  pub const REALLOC_WAT: &str = r#"
+  pub(crate) const REALLOC_WAT: &str = r#"
     (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
       (local $ptr i32) (local $mask i32)
       (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
@@ -47,7 +47,7 @@ mod imp {
       (local.get $ptr)
     )"#;
 
-  pub fn mem_mod_wat(pages: usize, bump_start: usize, data: &str) -> String {
+  pub(crate) fn mem_mod_wat(pages: usize, bump_start: usize, data: &str) -> String {
     format!(
       r#"  (core module $mem_mod
     (memory (export "memory") {pages})
@@ -61,11 +61,11 @@ mod imp {
     )
   }
 
-  pub const OK_UNIT_WAT: &str = "(i32.store (i32.const 256) (i32.const 0)) (i32.const 256)";
-  pub const OK_EMPTY_BYTES_WAT: &str = "(i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (i32.const 256)";
+  pub(crate) const OK_UNIT_WAT: &str = "(i32.store (i32.const 256) (i32.const 0)) (i32.const 256)";
+  pub(crate) const OK_EMPTY_BYTES_WAT: &str = "(i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (i32.const 256)";
 
   /// Declarative specification for compiling a `cordis:plugin/guest@1.0.0` test component.
-  pub struct PluginSpec<'a> {
+  pub(crate) struct PluginSpec<'a> {
     pub pages: usize,
     pub bump_start: usize,
     pub host_call: bool,
@@ -100,7 +100,7 @@ mod imp {
   }
 
   /// Compiles a `cordis:plugin/guest@1.0.0` component from a `PluginSpec`.
-  pub fn compile_plugin(label: &str, s: PluginSpec<'_>) -> Vec<u8> {
+  pub(crate) fn compile_plugin(label: &str, s: PluginSpec<'_>) -> Vec<u8> {
     let has_host = s.host_call || s.host_emit || s.host_sub || s.host_provide || s.host_log;
     let pages = s.pages;
     let bump = s.bump_start;
@@ -204,7 +204,7 @@ mod imp {
 
   /// Selects which `cordis:plugin/host@1.0.0` functions a custom guest component imports under `"host"`.
   #[derive(Clone, Copy, Default)]
-  pub struct HostImports {
+  pub(crate) struct HostImports {
     pub call: bool,
     pub provide: bool,
     pub emit: bool,
@@ -212,13 +212,13 @@ mod imp {
   }
 
   impl HostImports {
-    pub const NONE: Self = Self { call: false, provide: false, emit: false, log: false };
-    pub const CALL_ONLY: Self = Self { call: true, provide: false, emit: false, log: false };
+    pub(crate) const NONE: Self = Self { call: false, provide: false, emit: false, log: false };
+    pub(crate) const CALL_ONLY: Self = Self { call: true, provide: false, emit: false, log: false };
   }
 
   /// Builds a Component Model `.wasm` binary implementing `cordis:plugin/guest@1.0.0` with a
   /// raw core module body (`impl_body`) and optional `"host"` imports (`$call`, `$provide`, `$emit`, `$log`).
-  pub fn build_guest_component_wasm(imports: HostImports, init_pages: usize, heap_start: usize, impl_body: &str) -> Vec<u8> {
+  pub(crate) fn build_guest_component_wasm(imports: HostImports, init_pages: usize, heap_start: usize, impl_body: &str) -> Vec<u8> {
     let any_host = imports.call || imports.provide || imports.emit || imports.log;
 
     let mut host_import_block = String::new();
@@ -285,7 +285,7 @@ mod imp {
   /// Builds a Component Model `.wasm` binary that executes each `(service, method, payload)` host
   /// `$call` during `apply` (optionally propagating the first error) and returns `on_call_bytes`
   /// from `on-call`.
-  pub fn build_apply_calls_wasm(calls: &[(&str, &str, &[u8])], on_call_bytes: &[u8], propagate_apply_err: bool) -> Vec<u8> {
+  pub(crate) fn build_apply_calls_wasm(calls: &[(&str, &str, &[u8])], on_call_bytes: &[u8], propagate_apply_err: bool) -> Vec<u8> {
     let mut data_segs = String::new();
     let mut apply_calls = String::new();
     let mut off = 512usize;
@@ -343,7 +343,7 @@ mod imp {
   }
 
   /// Builds a minimal Component Model `.wasm` binary embedding `tag_bytes` and returning `call_bytes` from `on-call`.
-  pub fn build_static_plugin_wasm(tag_bytes: &[u8], call_bytes: &[u8]) -> Vec<u8> {
+  pub(crate) fn build_static_plugin_wasm(tag_bytes: &[u8], call_bytes: &[u8]) -> Vec<u8> {
     let call_off = 512 + tag_bytes.len() + 64;
     let pages = ((call_off + call_bytes.len() + 4096) / 65536) + 2;
     let bump_start = (call_off + call_bytes.len() + 64).max(4096);
@@ -356,7 +356,7 @@ mod imp {
   // Parameterized WASI HTTP 0.2.0 component WAT builder
   // ---------------------------------------------------------------------------
 
-  pub const WASI_HTTP_TYPES_IMPORT_DECL: &str = r#"
+  pub(crate) const WASI_HTTP_TYPES_IMPORT_DECL: &str = r#"
   (import "wasi:io/error@0.2.0" (instance $io-error
     (export "error" (type $e (sub resource)))
   ))
@@ -532,7 +532,7 @@ mod imp {
   (export "wasi:http/incoming-handler@0.2.0" (instance $ih))
 "#;
 
-  pub struct WasiHttpWatSpec<'a> {
+  pub(crate) struct WasiHttpWatSpec<'a> {
     pub pages: usize,
     pub bump_start: usize,
     pub outgoing_handler: bool,
@@ -659,7 +659,7 @@ mod imp {
     }
   }
 
-  pub fn compile_wasi_http_component(label: &str, s: WasiHttpWatSpec<'_>) -> Vec<u8> {
+  pub(crate) fn compile_wasi_http_component(label: &str, s: WasiHttpWatSpec<'_>) -> Vec<u8> {
     let mono_import = if s.mono_clock {
       r#"
   (import "wasi:clocks/monotonic-clock@0.2.0" (instance $mono-clock
@@ -731,7 +731,7 @@ mod imp {
 
   /// Builds a `wasi:http/incoming-handler@0.2.0` component returning `status`, `content-type: text/plain`,
   /// any `extra_headers`, and `body`.
-  pub fn build_wasi_http_responder_wasm(status: u16, body: &str, extra_headers: &[(&str, &str)]) -> Vec<u8> {
+  pub(crate) fn build_wasi_http_responder_wasm(status: u16, body: &str, extra_headers: &[(&str, &str)]) -> Vec<u8> {
     let mut data = String::from(r#"(data (i32.const 1024) "content-type") (data (i32.const 1040) "text/plain")"#);
     let mut header_appends = String::from("\n      (call $fields-append (local.get $hdrs) (i32.const 1024) (i32.const 12) (i32.const 1040) (i32.const 10) (i32.const 2048))");
     let mut off = 1056usize;
@@ -780,7 +780,7 @@ mod imp {
   // Parameterized WASI cloud (keyvalue / logging) component WAT builder
   // ---------------------------------------------------------------------------
 
-  pub const WASI_LOGGING_IMPORT_DECL: &str = r#"
+  pub(crate) const WASI_LOGGING_IMPORT_DECL: &str = r#"
   (import "wasi:logging/logging@0.1.0-draft" (instance $log
     (type $lvl (enum "trace" "debug" "info" "warn" "error" "critical"))
     (export "level" (type $lvl-t (eq $lvl)))
@@ -788,7 +788,7 @@ mod imp {
   ))"#;
 
   #[derive(Default)]
-  pub struct WasiKvWatSpec<'a> {
+  pub(crate) struct WasiKvWatSpec<'a> {
     pub data: &'a str,
     pub with_atomics: bool,
     pub with_get: bool,
@@ -797,7 +797,7 @@ mod imp {
     pub impl_body: &'a str,
   }
 
-  pub fn compile_wasi_kv_component(label: &str, spec: WasiKvWatSpec<'_>) -> Vec<u8> {
+  pub(crate) fn compile_wasi_kv_component(label: &str, spec: WasiKvWatSpec<'_>) -> Vec<u8> {
     let mem = mem_mod_wat(2, 16384, spec.data);
     let get_export =
       if spec.with_get { "\n    (export \"[method]bucket.get\" (func (param \"self\" (borrow $bucket)) (param \"key\" string) (result (result (option (list u8)) (error $err)))))" } else { "" };
@@ -885,7 +885,7 @@ mod imp {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unused_imports)]
-pub use imp::{
+pub(crate) use imp::{
   GUEST_LIFTS_AND_EXPORT_WAT, HostImports, OK_EMPTY_BYTES_WAT, OK_UNIT_WAT, PluginSpec, REALLOC_WAT, WASI_HTTP_TYPES_IMPORT_DECL, WASI_LOGGING_IMPORT_DECL, WasiHttpWatSpec, WasiKvWatSpec,
   build_apply_calls_wasm, build_guest_component_wasm, build_static_plugin_wasm, build_wasi_http_responder_wasm, compile_plugin, compile_wasi_http_component, compile_wasi_kv_component,
   escape_wat_bytes, mem_mod_wat,

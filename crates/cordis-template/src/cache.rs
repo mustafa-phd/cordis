@@ -55,11 +55,11 @@ pub(crate) struct ResolvedPlan {
 }
 impl ResolvedPlan {
   #[inline]
-  pub fn root_prog(&self, tpl: &CompiledTemplate) -> Option<(&ExecProgram, Option<&Path>)> {
+  pub(crate) fn root_prog(&self, tpl: &CompiledTemplate) -> Option<(&ExecProgram, Option<&Path>)> {
     self.nodes.first().filter(|n| std::ptr::eq(Arc::as_ptr(&n.0), tpl)).map(|n| (n.1.as_ref(), n.2.as_deref()))
   }
   #[inline]
-  pub fn call(&self, node_idx: u32, call_idx: u32) -> Option<ResolvedPlanCall<'_>> {
+  pub(crate) fn call(&self, node_idx: u32, call_idx: u32) -> Option<ResolvedPlanCall<'_>> {
     let (child_idx, pm, sm) = self.nodes[node_idx as usize].3.get(call_idx as usize)?.as_ref()?;
     let c = &self.nodes[*child_idx as usize];
     Some((c.0.as_ref(), c.1.as_ref(), c.2.as_deref(), *child_idx, pm.as_deref(), sm.as_deref()))
@@ -108,7 +108,7 @@ fn arc_or_empty<K, V>(map: HashMap<K, V>, empty: &LazyLock<Arc<HashMap<K, V>>>) 
   if map.is_empty() { Arc::clone(empty) } else { Arc::new(map) }
 }
 impl ScopedComponents {
-  pub fn with_root(root: Option<Arc<Path>>, root_hash: Option<Blake3Hash>) -> Self {
+  pub(crate) fn with_root(root: Option<Arc<Path>>, root_hash: Option<Blake3Hash>) -> Self {
     Self::from_parts(root, root_hash, HashMap::new(), HashMap::new(), HashMap::new())
   }
   fn from_parts(root: Option<Arc<Path>>, root_hash: Option<Blake3Hash>, by_path: ScopedByPath, hash_to_path: HashPathTable, flat_paths: FlatPaths) -> Self {
@@ -121,13 +121,13 @@ impl ScopedComponents {
     }
     self.hash_to_path.get(hash).and_then(Option::as_ref)
   }
-  pub fn root_path_for(&self, tpl: &CompiledTemplate) -> Option<&Path> {
+  pub(crate) fn root_path_for(&self, tpl: &CompiledTemplate) -> Option<&Path> {
     self.root.as_deref().filter(|_| self.root_hash.is_none_or(|h| h == tpl.hash)).or_else(|| self.hash_path(&tpl.hash).map(Arc::as_ref))
   }
-  pub fn scope_map(&self, path: &Path) -> Option<&ScopeMap> {
+  pub(crate) fn scope_map(&self, path: &Path) -> Option<&ScopeMap> {
     (!self.by_path.is_empty()).then(|| self.by_path.get(path)).flatten()
   }
-  pub fn resolve_fallback(&self, name: &str, hash: &Blake3Hash) -> Option<&Arc<Path>> {
+  pub(crate) fn resolve_fallback(&self, name: &str, hash: &Blake3Hash) -> Option<&Arc<Path>> {
     self
       .flat_paths
       .get(name)
@@ -136,7 +136,9 @@ impl ScopedComponents {
       .or_else(|| self.root.as_ref().and_then(|r| self.by_path.get(r)).and_then(|m| m.get(name)).filter(|(_, t)| t.hash == *hash).map(|(p, _)| p))
       .or_else(|| self.hash_path(hash))
   }
-  pub fn resolve_in_scope<'a>(&'a self, components: &'a ComponentLibrary, scope_map: Option<&'a ScopeMap>, allow_flat: bool, name: &str) -> Option<(Option<&'a Arc<Path>>, &'a Arc<CompiledTemplate>)> {
+  pub(crate) fn resolve_in_scope<'a>(
+    &'a self, components: &'a ComponentLibrary, scope_map: Option<&'a ScopeMap>, allow_flat: bool, name: &str,
+  ) -> Option<(Option<&'a Arc<Path>>, &'a Arc<CompiledTemplate>)> {
     scope_map.and_then(|m| m.get(name)).map(|(dp, dt)| (Some(dp), dt)).or_else(|| allow_flat.then(|| components.get(name).map(|dt| (self.resolve_fallback(name, &dt.hash), dt))).flatten())
   }
 }
@@ -147,7 +149,7 @@ pub(crate) struct ResolvedGraph {
   ctx_components: OnceLock<Arc<ComponentLibrary>>,
 }
 impl ResolvedGraph {
-  pub fn components_for_context(&self) -> Arc<ComponentLibrary> {
+  pub(crate) fn components_for_context(&self) -> Arc<ComponentLibrary> {
     if !self.components.is_empty() {
       return Arc::clone(&self.components);
     }
@@ -173,7 +175,7 @@ pub(crate) struct ResolvedEntry {
 }
 impl ResolvedEntry {
   #[inline]
-  pub fn plan_arc(&self) -> Option<&Arc<ResolvedPlan>> {
+  pub(crate) fn plan_arc(&self) -> Option<&Arc<ResolvedPlan>> {
     if let Some(plan) = self.plan.get() {
       return plan.as_ref();
     }
@@ -183,7 +185,7 @@ impl ResolvedEntry {
       .flatten()
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-  pub fn is_inline_safe(&self) -> bool {
+  pub(crate) fn is_inline_safe(&self) -> bool {
     *self.inline_safe.get_or_init(|| is_inline_safe(&self.tpl, &self.graph))
   }
 }
@@ -374,7 +376,7 @@ impl ResolvedCache {
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
   #[inline]
-  pub fn get(&self, norm_path: &Path, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
+  pub(crate) fn get(&self, norm_path: &Path, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
     self.get_in_shard(norm_path, path_shard_idx(norm_path), namespace)
   }
   fn insert_if_version(&self, shard_idx: usize, norm_path: Arc<Path>, namespace: Option<&Path>, entry: Arc<ResolvedEntry>, expected_ver: u64) {

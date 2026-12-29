@@ -11,8 +11,8 @@ use wasmtime_wasi::p2::StreamError;
 
 #[derive(Debug)]
 pub(super) struct WasiHttpStreamError(pub(super) ErrorCode);
-impl std::fmt::Display for WasiHttpStreamError {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for WasiHttpStreamError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match &self.0 {
       ErrorCode::HttpRequestBodySize(Some(limit)) => write!(f, "HTTP request body exceeds maximum allowed ({limit} bytes)"),
       ErrorCode::HttpResponseBodySize(Some(limit)) => write!(f, "HTTP response body exceeds maximum allowed ({limit} bytes)"),

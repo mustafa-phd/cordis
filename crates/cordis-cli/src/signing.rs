@@ -205,10 +205,10 @@ pub async fn load_secret_key_async(p: &Path) -> Result<MlDsa65SecretKey, String>
   let owned = p.to_path_buf();
   crate::blocking(move || load_secret_key(&owned), |e| format!("read secret key task failed: {e}")).await
 }
-pub fn write_file_atomic(p: &Path, b: &[u8], lbl: &str) -> std::result::Result<(), String> {
+pub fn write_file_atomic(p: &Path, b: &[u8], lbl: &str) -> Result<(), String> {
   cordis_fs::write_file_atomic_nofollow(p, b, 0o644, lbl, true)
 }
-pub fn load_trust_store_from_paths(paths: &[String], base: Option<&Path>) -> Result<cordis_package_wasm::TrustStore, String> {
+pub fn load_trust_store_from_paths(paths: &[String], base: Option<&Path>) -> Result<TrustStore, String> {
   load_trust_store_from_paths_with_fallback(paths, base, None)
 }
 fn load_sign_or_verify_manifest(wasm_path: &Path, explicit_manifest: Option<&str>) -> Result<Option<WasmPluginManifest>, String> {
@@ -296,8 +296,8 @@ fn open_secret_key_checked(path: &Path) -> Result<std::fs::File, String> {
   }
   Ok(file)
 }
-pub fn load_trust_store_from_paths_with_fallback(paths: &[String], primary_base: Option<&Path>, fallback_base: Option<&Path>) -> Result<cordis_package_wasm::TrustStore, String> {
-  let mut store = cordis_package_wasm::TrustStore::new();
+pub fn load_trust_store_from_paths_with_fallback(paths: &[String], primary_base: Option<&Path>, fallback_base: Option<&Path>) -> Result<TrustStore, String> {
+  let mut store = TrustStore::new();
   for raw in paths {
     let res = if Path::new(raw).is_absolute() {
       PathBuf::from(raw)
@@ -378,7 +378,7 @@ pub fn run_verify_wasm(o: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String
   let (bytes, manifest, sig_bytes, missing_err) = if o.sig_path.is_none() && o.manifest_path.is_none() {
     let b = cordis_package_wasm::read_confined_wasm_bundle(&wp, None, MAX_WASM_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_MANIFEST_FILE_BYTES).map_err(|e| format!("read wasm bundle: {e}"))?;
     validate_wasm_component_header(Some(&wp), &b.wasm_bytes).map_err(|e| format!("invalid WASM component: {e}"))?;
-    let m = crate::wasm_host::decode_optional_sidecar(b.manifest_path.as_deref(), b.manifest_bytes.as_deref()).map_err(|e| format!("verify failed: {e}"))?.map(|(_, m)| m);
+    let m = cordis_package_wasm::manifest::sidecar_io::decode_optional_sidecar(b.manifest_path.as_deref(), b.manifest_bytes.as_deref()).map_err(|e| format!("verify failed: {e}"))?.map(|(_, m)| m);
     (b.wasm_bytes, m, b.sig_bytes, format!("read sig: {}", WasmHostError::MissingSignature { path: sp.clone() }))
   } else {
     let (sig_bytes, missing_err) = match read_bounded_bytes(&sp, MAX_SIGNATURE_FILE_BYTES) {
@@ -388,7 +388,7 @@ pub fn run_verify_wasm(o: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String
     };
     (read_valid_wasm(&wp)?, load_sign_or_verify_manifest(&wp, o.manifest_path.as_deref())?, sig_bytes, missing_err)
   };
-  let env = crate::wasm_host::decode_bundle_envelope(sig_bytes.as_deref(), manifest.as_ref()).map_err(|e| format!("invalid sig: {e}"))?.ok_or(missing_err)?;
+  let env = cordis_package_wasm::manifest::sidecar_io::decode_bundle_envelope(sig_bytes.as_deref(), manifest.as_ref()).map_err(|e| format!("invalid sig: {e}"))?.ok_or(missing_err)?;
   let expected_name = resolve_wasm_plugin_name_with_manifest(&wp, o.plugin_name.as_deref(), manifest.as_ref(), None);
   let mode = if o.manifest_path.is_some() { crate::wasm_host::ManifestCheckMode::Explicit } else { crate::wasm_host::ManifestCheckMode::Strict };
   crate::wasm_host::verify_wasm_bundle_envelope(&store, &wp, &bytes, &env, manifest.as_ref(), expected_name.as_deref(), mode).map_err(|e| format!("verify failed: {e}"))?;

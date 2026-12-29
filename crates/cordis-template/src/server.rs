@@ -25,10 +25,10 @@ fn map_tpl_err(e: TemplateError) -> ServerError {
     other => ServerError::internal(other.redacted_message()),
   }
 }
-async fn run_until_deadline<T>(deadline: Instant, abort: &AbortController, fut: impl std::future::Future<Output = Result<T, TemplateError>>) -> Result<T, ServerError> {
+async fn run_until_deadline<T>(deadline: Instant, abort: &AbortController, fut: impl Future<Output = Result<T, TemplateError>>) -> Result<T, ServerError> {
   tokio::time::timeout_at(deadline, fut).await.map_err(|_| (abort.abort(), ServerError::internal(VmErrorKind::Cancelled.redacted_label())).1)?.map_err(map_tpl_err)
 }
-async fn run_ssr_until<T>(deadline: Instant, error_mode: ErrorMode, abort: &AbortController, fut: impl std::future::Future<Output = Result<T, TemplateError>>) -> Result<T, ServerError> {
+async fn run_ssr_until<T>(deadline: Instant, error_mode: ErrorMode, abort: &AbortController, fut: impl Future<Output = Result<T, TemplateError>>) -> Result<T, ServerError> {
   if error_mode == ErrorMode::Fallback { fut.await.map_err(map_tpl_err) } else { run_until_deadline(deadline, abort, fut).await }
 }
 async fn maybe_collect_head(

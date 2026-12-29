@@ -19,7 +19,7 @@ mod declarative_engine;
 mod perf_bench;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use common_temp_dir::TempDir;
+pub(crate) use common_temp_dir::TempDir;
 
 pub fn compile(src: &str) -> CompiledTemplate {
   TemplateCompiler::new().compile(src).unwrap()

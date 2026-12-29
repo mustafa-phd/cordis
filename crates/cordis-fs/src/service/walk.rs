@@ -18,10 +18,10 @@ enum WalkTask<D> {
   Leave(WalkEntry),
 }
 
-pub type WalkInit<P> = (P, Option<u64>, Option<Url>);
-pub type WalkSymTarget<P> = (Url, EntryType, P, Option<Stats>);
+pub(crate) type WalkInit<P> = (P, Option<u64>, Option<Url>);
+pub(crate) type WalkSymTarget<P> = (Url, EntryType, P, Option<Stats>);
 
-pub trait WalkBackend {
+pub(crate) trait WalkBackend {
   type Dir;
   fn child_dir(parent: &Self::Dir, name: &str) -> Self::Dir;
   fn init(&mut self, root_url: &Url, follow_symlinks: bool, same_fs: bool) -> impl Future<Output = FsResult<Option<WalkInit<Self::Dir>>>>;
@@ -43,7 +43,7 @@ struct WalkState {
   inited: bool,
 }
 
-pub struct WalkDriver<P> {
+pub(crate) struct WalkDriver<P> {
   root_url: Url,
   opts: WalkOptions,
   exclude: Option<GlobMatcher>,
@@ -55,17 +55,17 @@ pub struct WalkDriver<P> {
   s: WalkState,
 }
 impl<P> WalkDriver<P> {
-  pub fn new(root_url: Url, opts: WalkOptions, exclude: Option<GlobMatcher>, matcher: Option<GlobMatcher>, policy: Option<Arc<FsPolicy>>) -> Self {
+  pub(crate) fn new(root_url: Url, opts: WalkOptions, exclude: Option<GlobMatcher>, matcher: Option<GlobMatcher>, policy: Option<Arc<FsPolicy>>) -> Self {
     Self { root_url, opts, exclude, matcher, policy, stack: Vec::new(), frame_dirs: Vec::new(), cur: None, s: WalkState::default() }
   }
   #[cfg(feature = "memory")]
   #[inline]
-  pub fn is_done(&self) -> bool {
+  pub(crate) fn is_done(&self) -> bool {
     self.s.done
   }
   #[cfg(feature = "memory")]
   #[inline]
-  pub fn mark_done(&mut self) {
+  pub(crate) fn mark_done(&mut self) {
     self.s.done = true;
   }
   #[inline]
@@ -101,7 +101,7 @@ impl<P> WalkDriver<P> {
     let (push_entry, ret) = if self.opts.contents_first && entry.is_some() { (entry, None) } else { (None, entry) };
     (self.frame_dirs.push((WalkFrame { dir, canon, rel, depth: depth + 1 }, push_entry)), ret).1
   }
-  pub async fn next_entry<B: WalkBackend<Dir = P>>(&mut self, backend: &mut B) -> FsResult<Option<WalkEntry>> {
+  pub(crate) async fn next_entry<B: WalkBackend<Dir = P>>(&mut self, backend: &mut B) -> FsResult<Option<WalkEntry>> {
     if self.s.done || self.opts.max_entries.is_some_and(|m| self.s.yielded >= m) {
       return Ok((self.s.done = true, None).1);
     }
@@ -226,7 +226,7 @@ impl<P> WalkDriver<P> {
   }
   #[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
   #[inline]
-  pub fn next_entry_sync<B: WalkBackend<Dir = P>>(&mut self, backend: &mut B) -> FsResult<Option<WalkEntry>> {
+  pub(crate) fn next_entry_sync<B: WalkBackend<Dir = P>>(&mut self, backend: &mut B) -> FsResult<Option<WalkEntry>> {
     let std::task::Poll::Ready(res) = std::pin::pin!(self.next_entry(backend)).poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) else {
       unreachable!("sync walk backend yielded Pending")
     };

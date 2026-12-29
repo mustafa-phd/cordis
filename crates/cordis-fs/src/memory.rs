@@ -1507,7 +1507,7 @@ impl WalkBackend for MemWalkBackend<'_> {
   fn child_dir(parent: &String, name: &str) -> String {
     join_key(parent, name)
   }
-  fn init(&mut self, root_url: &Url, follow_symlinks: bool, _same_fs: bool) -> impl std::future::Future<Output = FsResult<Option<(String, Option<u64>, Option<Url>)>>> {
+  fn init(&mut self, root_url: &Url, follow_symlinks: bool, _same_fs: bool) -> impl Future<Output = FsResult<Option<(String, Option<u64>, Option<Url>)>>> {
     std::future::ready((|| {
       let loc = locate(root_url.clone())?;
       let (start_key, exists) = if loc.segs.is_empty() && !self.st.roots.contains_key(&loc.root) { (String::new(), false) } else { self.st.resolve(&loc.root, &loc.segs, &loc.url, FOLLOW)? };
@@ -1520,13 +1520,13 @@ impl WalkBackend for MemWalkBackend<'_> {
       Ok(Some((start_key, None, canon)))
     })())
   }
-  fn read_dir(&mut self, dir: &String, _dir_url: &Url, _depth: usize) -> impl std::future::Future<Output = FsResult<Option<Vec<DirEntry>>>> {
+  fn read_dir(&mut self, dir: &String, _dir_url: &Url, _depth: usize) -> impl Future<Output = FsResult<Option<Vec<DirEntry>>>> {
     std::future::ready(Ok(Some(self.store.map_or_else(Vec::new, |s| s.direct_children(dir)))))
   }
-  fn stat_child(&self, parent: &String, name: &str, _url: &Url) -> impl std::future::Future<Output = FsResult<Option<Stats>>> {
+  fn stat_child(&self, parent: &String, name: &str, _url: &Url) -> impl Future<Output = FsResult<Option<Stats>>> {
     std::future::ready(Ok(self.store.and_then(|s| s.entries.get(&join_key(parent, name))).map(Entry::stats)))
   }
-  fn resolve_symlink(&mut self, parent: &String, name: &str, sym_url: &Url) -> impl std::future::Future<Output = FsResult<Option<(Url, EntryType, String, Option<Stats>)>>> {
+  fn resolve_symlink(&mut self, parent: &String, name: &str, sym_url: &Url) -> impl Future<Output = FsResult<Option<(Url, EntryType, String, Option<Stats>)>>> {
     std::future::ready((|| {
       let Some(root_key) = self.root_key.as_deref() else { return Ok(None) };
       let segs: Vec<String> = join_key(parent, name).split('/').filter(|s| !s.is_empty()).map(str::to_owned).collect();

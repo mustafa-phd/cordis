@@ -303,7 +303,7 @@ impl WasmPluginLoader {
     self
   }
   #[cfg(feature = "wasi-http")]
-  pub fn register_local_http_service(&self, service_name: &str, handle: super::handle::WasmPluginHandle) -> Result<(), WasmHostError> {
+  pub fn register_local_http_service(&self, service_name: &str, handle: WasmPluginHandle) -> Result<(), WasmHostError> {
     self.wasi_http.register_local_service(service_name, handle)
   }
   #[cfg(feature = "wasi-http")]

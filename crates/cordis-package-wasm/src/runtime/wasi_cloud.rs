@@ -18,10 +18,13 @@ wasmtime::component::bindgen!({
   },
   imports: { default: trappable },
 });
+// Required to be `pub` by `wasmtime::component::bindgen!` `with:` re-exports.
+#[allow(unreachable_pub)]
 pub struct WasiKvBucket {
   store_name: String,
   _reservation: HostHeapReservation,
 }
+#[allow(unreachable_pub)]
 pub struct WasiKvCas {
   store_name: String,
   key: String,

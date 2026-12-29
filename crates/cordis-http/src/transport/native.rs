@@ -28,8 +28,8 @@ use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use url::Url;
 const INLINE_BODY_LIMIT: usize = 64 * 1024;
 const AUTHORITY_TARGET_CAP: usize = 4096;
-pub const DEFAULT_WORKER_QUEUE_CAPACITY: usize = 1024;
-pub const DEFAULT_MAX_IN_FLIGHT_PER_WORKER: usize = 256;
+pub(crate) const DEFAULT_WORKER_QUEUE_CAPACITY: usize = 1024;
+pub(crate) const DEFAULT_MAX_IN_FLIGHT_PER_WORKER: usize = 256;
 pub const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 pub fn interleave_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
   bail_if!(addrs.len() <= 1, addrs);

@@ -45,7 +45,7 @@ use wasmtime_wasi::{
   sockets::SocketAddrUse,
 };
 pub(super) const STDIO_WRITE_BUDGET: usize = 64 * 1024;
-pub(super) struct DeniedWallClock;
+struct DeniedWallClock;
 impl HostWallClock for DeniedWallClock {
   fn resolution(&self) -> Duration {
     Duration::from_secs(1)
@@ -54,7 +54,7 @@ impl HostWallClock for DeniedWallClock {
     Duration::ZERO
   }
 }
-pub(super) struct DeniedMonotonicClock;
+struct DeniedMonotonicClock;
 impl HostMonotonicClock for DeniedMonotonicClock {
   fn resolution(&self) -> u64 {
     1_000_000_000
@@ -64,16 +64,16 @@ impl HostMonotonicClock for DeniedMonotonicClock {
   }
 }
 #[derive(Default)]
-pub(super) struct BoundedStdioBuffer {
-  pub(super) bytes: Vec<u8>,
-  pub(super) current_line_len: usize,
+struct BoundedStdioBuffer {
+  bytes: Vec<u8>,
+  current_line_len: usize,
 }
 #[derive(Clone)]
 pub(super) struct BoundedStdioStream {
-  pub(super) buffer: Option<Arc<Mutex<BoundedStdioBuffer>>>,
-  pub(super) max_line_bytes: usize,
-  pub(super) max_buffer_bytes: usize,
-  pub(super) non_empty: Option<Arc<AtomicBool>>,
+  buffer: Option<Arc<Mutex<BoundedStdioBuffer>>>,
+  max_line_bytes: usize,
+  max_buffer_bytes: usize,
+  non_empty: Option<Arc<AtomicBool>>,
 }
 impl BoundedStdioStream {
   pub(super) fn new(max_line_bytes: usize, max_buffer_bytes: usize) -> Self {
@@ -83,14 +83,14 @@ impl BoundedStdioStream {
     }
     Self { buffer: Some(Arc::new(Mutex::new(BoundedStdioBuffer::default()))), max_line_bytes, max_buffer_bytes, non_empty: Some(Arc::new(AtomicBool::new(false))) }
   }
-  pub(super) fn disabled() -> Self {
+  fn disabled() -> Self {
     Self { buffer: None, max_line_bytes: 0, max_buffer_bytes: 0, non_empty: None }
   }
   #[inline]
-  pub(super) fn is_non_empty(&self) -> bool {
+  fn is_non_empty(&self) -> bool {
     self.non_empty.as_ref().is_some_and(|b| b.load(Ordering::Acquire))
   }
-  pub(super) fn drain_bytes(&self) -> Vec<u8> {
+  fn drain_bytes(&self) -> Vec<u8> {
     let (Some(buffer), Some(non_empty)) = (&self.buffer, &self.non_empty) else {
       return Vec::new();
     };
@@ -102,7 +102,7 @@ impl BoundedStdioStream {
     g.current_line_len = 0;
     std::mem::take(&mut g.bytes)
   }
-  pub(super) fn write_bytes(&self, bytes: &[u8]) {
+  fn write_bytes(&self, bytes: &[u8]) {
     let (Some(buffer), Some(non_empty)) = (&self.buffer, &self.non_empty) else {
       return;
     };
@@ -283,7 +283,7 @@ impl Drop for HostHeapReservation {
     self.release_all()
   }
 }
-pub(super) fn is_blocked_ip_for_wasi_policy(ip: IpAddr, allow_loopback: bool, block_private_ips: bool) -> bool {
+fn is_blocked_ip_for_wasi_policy(ip: IpAddr, allow_loopback: bool, block_private_ips: bool) -> bool {
   #[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
   {
     cordis_http::is_blocked_ip_for_policy(ip, allow_loopback, block_private_ips)
@@ -309,7 +309,7 @@ pub(super) fn is_blocked_ip_for_wasi_policy(ip: IpAddr, allow_loopback: bool, bl
     }
   }
 }
-pub(super) fn is_blocked_hostname_for_wasi_policy(host: &str, allow_loopback: bool, block_private_ips: bool) -> bool {
+fn is_blocked_hostname_for_wasi_policy(host: &str, allow_loopback: bool, block_private_ips: bool) -> bool {
   #[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
   {
     cordis_http::is_blocked_hostname_for_policy(host, allow_loopback, block_private_ips)
@@ -365,7 +365,7 @@ impl WasiSocketRuleSet {
     self.exact.contains(&addr) || self.rules.iter().any(|r| r.matches(addr))
   }
 }
-pub(super) struct WasiSocketPolicy {
+struct WasiSocketPolicy {
   allowed_socket_addrs: WasiSocketRuleSet,
   allowed_bind_addrs: WasiSocketRuleSet,
   allow_tcp: bool,
@@ -510,7 +510,7 @@ impl WasiTransientResourceTracker {
   pub(super) fn untrack(&mut self, kind: TransientKind, rep: u32) {
     self.sets[kind as usize].remove(&rep);
   }
-  pub(super) fn reset_pollables(&mut self, table: &mut wasmtime_wasi::ResourceTable) {
+  fn reset_pollables(&mut self, table: &mut wasmtime_wasi::ResourceTable) {
     self.drain_kind::<wasmtime_wasi::p2::bindings::io::poll::Pollable>(TransientKind::Pollable, table)
   }
   fn drain_kind<T: 'static>(&mut self, kind: TransientKind, table: &mut wasmtime_wasi::ResourceTable) {
@@ -519,7 +519,7 @@ impl WasiTransientResourceTracker {
       debug_assert!(!matches!(res, Err(wasmtime_wasi::ResourceTableError::HasChildren)), "WASI transient resource {rep} still had active children during reset");
     }
   }
-  pub(super) fn reset_remaining(&mut self, table: &mut wasmtime_wasi::ResourceTable) {
+  fn reset_remaining(&mut self, table: &mut wasmtime_wasi::ResourceTable) {
     use wasmtime_wasi::p2::bindings::{filesystem, io, sockets};
     // Strict child-before-parent topological order (pollables already reset before WASI HTTP reset):
     macro_rules! drain { ($($t:ty => $k:ident),+ $(,)?) => { $(self.drain_kind::<$t>(TransientKind::$k, table);)+ }; }
@@ -768,7 +768,7 @@ impl WasmStoreState {
   }
   #[cfg(feature = "wasi-http")]
   #[inline]
-  pub(super) fn reset_wasi_http_state(&mut self) {
+  fn reset_wasi_http_state(&mut self) {
     if self.wasi_http_tasks.is_active() {
       self.wasi_http_tasks.reset(&mut self.wasi_table);
     }
@@ -799,26 +799,26 @@ impl WasmStoreState {
     (len <= self.max_payload_bytes).then_some(()).ok_or_else(|| format!("payload size {len} exceeds maximum allowed {} bytes", self.max_payload_bytes))
   }
   #[inline]
-  pub(super) fn check_ident_len(&self, kind: &str, value: &str) -> Result<(), String> {
+  fn check_ident_len(&self, kind: &str, value: &str) -> Result<(), String> {
     let max = MAX_HOST_IDENT_BYTES.min(self.max_payload_bytes);
     (value.len() <= max).then_some(()).ok_or_else(|| format!("{kind} length {} exceeds maximum allowed {max} bytes", value.len()))
   }
-  pub(super) fn cached_wire_ref(&mut self) -> Option<&Wire> {
+  fn cached_wire_ref(&mut self) -> Option<&Wire> {
     if self.wire.is_none() {
       self.wire = Wire::for_context(&self.root_ctx).ok();
     }
     self.wire.as_deref()
   }
-  pub(super) fn warn_sink(&self, msg: &str) {
+  fn warn_sink(&self, msg: &str) {
     if let Some(sink) = &self.log_sink {
       sink(self.plugin_name(), WasmLogLevel::Warn, msg);
     }
   }
-  pub(super) fn validate_host_subscribe(&self, topic: &str) -> Result<(), String> {
+  fn validate_host_subscribe(&self, topic: &str) -> Result<(), String> {
     self.check_ident_len("event topic", topic)?;
     self.caller_context.check_event_capability(topic)
   }
-  pub(super) fn check_service_capability(&self, service: &str) -> Result<(), String> {
+  fn check_service_capability(&self, service: &str) -> Result<(), String> {
     if !self.inject.contains(service) {
       return Err(self.caller_context.deny("service", service, "inject"));
     }
@@ -831,11 +831,11 @@ impl WasmStoreState {
   fn lookup_cached_service(&self, service: &str) -> Option<&Arc<WasmRpcService>> {
     self.service_cache.get(service)
   }
-  pub(super) fn host_subscribe_validated(&mut self, topic: String) -> Result<(), String> {
+  fn host_subscribe_validated(&mut self, topic: String) -> Result<(), String> {
     let tx = self.event_delivery.ensure_started()?;
     self.resources.subscribe(self.slot_id, &self.root_ctx, topic, tx, self.observer.clone())
   }
-  pub(super) fn validate_host_emit(&self, topic: &str, payload_len: usize) -> Result<u8, String> {
+  fn validate_host_emit(&self, topic: &str, payload_len: usize) -> Result<u8, String> {
     self
       .check_ident_len("event topic", topic)
       .and_then(|()| self.caller_context.check_event_capability(topic))
@@ -843,7 +843,7 @@ impl WasmStoreState {
       .and_then(|()| self.caller_context.next_event_hops(topic))
       .inspect_err(|err| self.warn_sink(err))
   }
-  pub(super) fn validate_host_provide(&self, service: &str) -> Result<(), String> {
+  fn validate_host_provide(&self, service: &str) -> Result<(), String> {
     self.check_ident_len("service name", service)?;
     if service.trim().is_empty() {
       return Err("service name cannot be empty".into());
@@ -854,7 +854,7 @@ impl WasmStoreState {
     }
     Ok(())
   }
-  pub(super) fn validate_host_call(&self, service: &str, method: &str, payload_len: usize) -> Result<(), String> {
+  fn validate_host_call(&self, service: &str, method: &str, payload_len: usize) -> Result<(), String> {
     self.check_ident_len("service name", service)?;
     self.check_ident_len("rpc method name", method)?;
     self.check_service_capability(service)?;
@@ -886,7 +886,7 @@ impl WasmStoreState {
       self.wasi_transient_resources.reset_remaining(&mut self.wasi_table);
     }
   }
-  pub(super) fn emit_stdio_lines(sink: &WasmLogSink, plugin: &str, level: WasmLogLevel, bytes: &[u8], max_line: usize) {
+  fn emit_stdio_lines(sink: &WasmLogSink, plugin: &str, level: WasmLogLevel, bytes: &[u8], max_line: usize) {
     if bytes.is_empty() || max_line == 0 {
       return;
     }
@@ -911,7 +911,7 @@ impl WasmStoreState {
     (out, err)
   }
   #[inline]
-  pub(super) fn flush_stdio_inner(&mut self, take_excerpt: bool) -> Option<String> {
+  fn flush_stdio_inner(&mut self, take_excerpt: bool) -> Option<String> {
     let (_, err) = self.take_stdio_and_emit();
     (take_excerpt && !err.is_empty() && self.max_stdio_buffer_bytes > 0)
       .then(|| {
@@ -923,7 +923,7 @@ impl WasmStoreState {
       .flatten()
   }
   #[inline]
-  pub(super) fn sync_service_cache_epoch(&mut self) -> bool {
+  fn sync_service_cache_epoch(&mut self) -> bool {
     let ctx_epoch = self.resources.service_epoch();
     if ctx_epoch == UNCACHED_SERVICE_EPOCH {
       if !self.service_cache.is_empty() {
@@ -939,7 +939,7 @@ impl WasmStoreState {
     }
     true
   }
-  pub(super) fn resolve_rpc_service(&mut self, service: &str) -> Result<Arc<WasmRpcService>, String> {
+  fn resolve_rpc_service(&mut self, service: &str) -> Result<Arc<WasmRpcService>, String> {
     self.resources.ensure_service_listener(&self.ctx);
     let cacheable = self.sync_service_cache_epoch();
     if cacheable && let Some(svc) = self.lookup_cached_service(service).cloned() {
@@ -964,7 +964,7 @@ impl WasmStoreState {
       fut => fut,
     }
   }
-  pub(super) fn host_log_str(&self, level: bindings::cordis::plugin::host::Level, message: &str) {
+  fn host_log_str(&self, level: bindings::cordis::plugin::host::Level, message: &str) {
     use bindings::cordis::plugin::host::Level as L;
     let Some(sink) = &self.log_sink else {
       return;
@@ -979,7 +979,7 @@ impl WasmStoreState {
     let max_bytes = self.max_stdio_line_bytes.min(self.caller_context.max_payload_bytes());
     sink(self.plugin_name(), mapped, &message[..message.floor_char_boundary(max_bytes)]);
   }
-  pub(super) fn host_emit_slice(&self, wire: Option<&Wire>, topic: &str, payload: &[u8], next_hops: u8) -> Result<u32, String> {
+  fn host_emit_slice(&self, wire: Option<&Wire>, topic: &str, payload: &[u8], next_hops: u8) -> Result<u32, String> {
     let Some(wire) = wire else {
       let err = "event wire is unavailable for this plugin context".to_owned();
       self.warn_sink(&err);
@@ -987,7 +987,7 @@ impl WasmStoreState {
     };
     wire.publish_slice(&self.root_ctx, topic, payload, next_hops).inspect_err(|err| self.warn_sink(err))
   }
-  pub(super) fn host_provide_validated(&mut self, service: String) -> Result<(), String> {
+  fn host_provide_validated(&mut self, service: String) -> Result<(), String> {
     let Some(handle_slot) = self.caller_context.plugin_handle().cloned() else {
       return Err("cannot provide a service outside a running plugin fiber".into());
     };
@@ -1003,7 +1003,7 @@ impl WasmStoreState {
     }));
     self.resources.provide(&self.ctx, service, rpc)
   }
-  pub(super) async fn host_call_future(&mut self, fut: futures_util::future::BoxFuture<'static, Result<Vec<u8>, String>>, service: &str, method: &str) -> Result<Vec<u8>, String> {
+  async fn host_call_future(&mut self, fut: futures_util::future::BoxFuture<'static, Result<Vec<u8>, String>>, service: &str, method: &str) -> Result<Vec<u8>, String> {
     let fiber_id = self.resources.fiber_id();
     let in_active_call = active_plugin_fiber_depth(fiber_id) > 0;
     let call_fut = async { if in_active_call { fut.await } else { with_active_plugin_fiber(fiber_id, fut).await } };

@@ -1,7 +1,7 @@
 use crate::hash::Blake3Hash;
-use alloc::string::String;
 #[cfg(any(feature = "ledger", feature = "pqc"))]
-use alloc::string::ToString;
+use alloc::{borrow::ToOwned, string::ToString};
+use alloc::{string::String, vec::Vec};
 use core::fmt;
 
 pub(crate) const MAX_ML_DSA_65_CONTEXT_LEN: usize = 255;
@@ -214,7 +214,7 @@ impl serde::de::Visitor<'_> for BoundedStrSeed<'_> {
     write!(f, "{}{} (max {} bytes)", if self.empty_err.is_some() { "non-empty " } else { "" }, self.kind, self.max)
   }
   fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<String, E> {
-    slot_check(self.err, check_bounded_str(v.len(), self.max, self.kind, self.empty_err)).map(|()| alloc::borrow::ToOwned::to_owned(v))
+    slot_check(self.err, check_bounded_str(v.len(), self.max, self.kind, self.empty_err)).map(|()| ToOwned::to_owned(v))
   }
   fn visit_string<E: serde::de::Error>(self, v: String) -> Result<String, E> {
     slot_check(self.err, check_bounded_str(v.len(), self.max, self.kind, self.empty_err)).map(|()| v)
@@ -252,7 +252,7 @@ struct BoundedSeqSeed<'a, S> {
   elem: S,
 }
 impl<'de, S: Copy + serde::de::DeserializeSeed<'de>> serde::de::Visitor<'de> for BoundedSeqSeed<'_, S> {
-  type Value = alloc::vec::Vec<S::Value>;
+  type Value = Vec<S::Value>;
   fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     write!(f, "a sequence of at most {} {}", self.max, self.kind)
   }
@@ -260,7 +260,7 @@ impl<'de, S: Copy + serde::de::DeserializeSeed<'de>> serde::de::Visitor<'de> for
     if let Some(h) = seq.size_hint() {
       slot_check(self.err, check_limit(h, self.max, self.kind))?;
     }
-    let mut out = alloc::vec::Vec::with_capacity(seq.size_hint().map_or(0, |h| h.min(self.max).min(1024)));
+    let mut out = Vec::with_capacity(seq.size_hint().map_or(0, |h| h.min(self.max).min(1024)));
     while let Some(item) = seq.next_element_seed(self.elem)? {
       if out.len() >= self.max {
         let actual = out.len().saturating_add(1).saturating_add(seq.size_hint().unwrap_or(0));
@@ -272,21 +272,19 @@ impl<'de, S: Copy + serde::de::DeserializeSeed<'de>> serde::de::Visitor<'de> for
   }
 }
 impl<'de, S: Copy + serde::de::DeserializeSeed<'de>> serde::de::DeserializeSeed<'de> for BoundedSeqSeed<'_, S> {
-  type Value = alloc::vec::Vec<S::Value>;
+  type Value = Vec<S::Value>;
   fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
     d.deserialize_seq(self)
   }
 }
 #[cfg(any(feature = "ledger", feature = "pqc"))]
-pub(crate) fn bounded_seq_seed<'a, T, S>(
-  max: usize, kind: &'static str, err: Option<&'a ErrorSlot>, elem: S,
-) -> impl for<'de> serde::de::DeserializeSeed<'de, Value = alloc::vec::Vec<T>> + Copy + use<'a, T, S>
+pub(crate) fn bounded_seq_seed<'a, T, S>(max: usize, kind: &'static str, err: Option<&'a ErrorSlot>, elem: S) -> impl for<'de> serde::de::DeserializeSeed<'de, Value = Vec<T>> + Copy + use<'a, T, S>
 where
   S: Copy + for<'de> serde::de::DeserializeSeed<'de, Value = T>,
 {
   BoundedSeqSeed { max, kind, err, elem }
 }
-pub(crate) fn de_bounded_seq<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(d: D, max: usize, kind: &'static str) -> Result<alloc::vec::Vec<T>, D::Error> {
+pub(crate) fn de_bounded_seq<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(d: D, max: usize, kind: &'static str) -> Result<Vec<T>, D::Error> {
   serde::de::DeserializeSeed::deserialize(BoundedSeqSeed { max, kind, err: None, elem: core::marker::PhantomData::<T> }, d)
 }
 #[cfg(any(feature = "ledger", feature = "pqc"))]

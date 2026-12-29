@@ -389,8 +389,8 @@ pub(super) enum WasmRpcHandler {
   Dynamic(WasmRpcDispatchHandler),
   SyncBorrowed(WasmRpcBorrowedSyncHandler),
 }
-pub(super) type WasmRpcDispatchHandler = Arc<dyn Fn(&WasmRpcCallerContext, &str, Vec<u8>) -> WasmRpcOutput + Send + Sync + 'static>;
-pub(super) type WasmRpcBorrowedSyncHandler = Arc<dyn Fn(&WasmRpcCallerContext, &str, &[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static>;
+type WasmRpcDispatchHandler = Arc<dyn Fn(&WasmRpcCallerContext, &str, Vec<u8>) -> WasmRpcOutput + Send + Sync + 'static>;
+type WasmRpcBorrowedSyncHandler = Arc<dyn Fn(&WasmRpcCallerContext, &str, &[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static>;
 #[derive(Clone)]
 pub struct WasmRpcService {
   pub(super) name: String,

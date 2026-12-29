@@ -80,7 +80,7 @@ impl EffectOutput {
 }
 impl_from! { () => EffectOutput: |_v| Self::None; Disposable => EffectOutput: |d| Self::Children(vec![d]); Vec<Disposable> => EffectOutput: |ds| Self::Children(ds); }
 
-pub(super) enum InternalDisposer {
+enum InternalDisposer {
   User(DisposerFn),
   Provider { svcs: Arc<ServiceRegistryInner>, binding: Arc<ServiceBinding> },
   ChildFiber(Fiber),

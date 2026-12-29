@@ -279,13 +279,13 @@ mod enc {
     (scores, wc)
   }
   #[cfg(feature = "static-files")]
-  pub fn encoding_q_triple(header: &str) -> (u16, u16, u16) {
+  pub(crate) fn encoding_q_triple(header: &str) -> (u16, u16, u16) {
     let (s, wc) = score_known_encodings(header);
     (s[0].unwrap_or(wc), s[1].unwrap_or(wc), s[2].unwrap_or(wc))
   }
   #[cfg(feature = "compression")]
   #[inline]
-  pub fn negotiate_compression_encoding(header: Option<&str>, offered: &[crate::protocol::CompressionEncoding]) -> Option<crate::protocol::CompressionEncoding> {
+  pub(crate) fn negotiate_compression_encoding(header: Option<&str>, offered: &[crate::protocol::CompressionEncoding]) -> Option<crate::protocol::CompressionEncoding> {
     use crate::protocol::CompressionEncoding::*;
     let idx = |enc| match enc {
       Zstd => 0,

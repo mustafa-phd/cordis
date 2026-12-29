@@ -613,20 +613,23 @@ fn posix_tile_store_multi_instance_concurrent_promotion_reads_never_miss() {
   run_concurrent_promotion("multi-instance-promotion", PromotionMode::TwoInstances, 8, &[&[2, 8, 32, 128, TILE_WIDTH]], 2, 32);
 }
 
-#[cfg(unix)]
 #[test]
 fn posix_tile_store_prune_failure_does_not_wedge_ledger_appends() {
-  use std::os::unix::fs::PermissionsExt;
   let tmp = TempDir::new("prune-nonfatal");
   let store = Arc::new(PosixTileStore::new(tmp.path()).unwrap());
   let mut ledger = IntegrityLedger::with_tile_store(LedgerLimits { max_entries: 16, ..LedgerLimits::default() }, Arc::clone(&store) as Arc<dyn MerkleTileStore>);
   let mut entry_hashes: Vec<_> = (0..255u64).map(|i| ledger.append("p", blake3_hash(&i.to_le_bytes())).unwrap().entry_hash).collect();
 
+  // Structural prune failure: a non-empty `.tmp.*` subdirectory inside the partial dir causes
+  // both `remove_file` (EISDIR) and `remove_empty_dir` (ENOTEMPTY) to fail under all UIDs.
   let pdir = store.tile_path(0, 0, 255).unwrap().parent().unwrap().to_path_buf();
-  fs::set_permissions(&pdir, fs::Permissions::from_mode(0o500)).unwrap();
+  let blocker = pdir.join(".tmp.undeletable");
+  fs::create_dir_all(&blocker).unwrap();
+  fs::write(blocker.join("keep"), b"x").unwrap();
 
   entry_hashes.push(ledger.append("p", blake3_hash(&255u64.to_le_bytes())).unwrap().entry_hash);
   assert!(ledger.total_count() == 256 && store.tile_path(0, 0, TILE_WIDTH).unwrap().exists());
+  assert!(blocker.exists(), "colliding subdirectory must have blocked partial-dir pruning");
   for i in 256..265u64 {
     entry_hashes.push(ledger.append("p", blake3_hash(&i.to_le_bytes())).unwrap().entry_hash);
   }
@@ -670,32 +673,32 @@ fn posix_tile_store_two_instances_sharing_root_write_concurrently() {
   }
 }
 
-#[cfg(unix)]
 #[test]
 fn posix_tile_store_temp_file_already_exists_retries_without_deleting_colliding_file() {
-  use std::os::unix::fs::PermissionsExt;
-  let probe_tmp = TempDir::new("temp-seq-probe");
-  let probe_store = PosixTileStore::new(probe_tmp.path()).unwrap();
-  let probe_parent = probe_store.tile_path(0, 0, TILE_WIDTH).unwrap().parent().unwrap().to_path_buf();
-  fs::create_dir_all(&probe_parent).unwrap();
-  fs::set_permissions(&probe_parent, fs::Permissions::from_mode(0o500)).unwrap();
+  const CHILD_ENV: &str = "CORDIS_INTEGRITY_TEMP_SEQ_CHILD";
+  if std::env::var_os(CHILD_ENV).is_none() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+      .args(["--exact", "posix_tile_store_temp_file_already_exists_retries_without_deleting_colliding_file", "--nocapture"])
+      .env(CHILD_ENV, "1")
+      .output()
+      .unwrap();
+    assert!(output.status.success(), "clean-process temp-seq child failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    return;
+  }
 
-  let hashes = tile_hashes();
-  let probe_err = probe_store.write_tile(0, 0, &hashes).unwrap_err();
-  fs::set_permissions(&probe_parent, fs::Permissions::from_mode(0o700)).unwrap();
-  let IntegrityError::Io { path: probe_path, .. } = probe_err else { panic!("expected Io error") };
-  let pid = std::process::id();
-  let base_seq: u64 = probe_path.rsplit('/').next().and_then(|n| n.strip_prefix(&format!(".tmp.{pid}."))).unwrap().parse().unwrap();
-
+  // Fresh process starts with POSIX_TEMP_SEQ == 0, so pre-creating .tmp.{pid}.0..32 deterministically
+  // forces AlreadyExists retries under both root and non-root UIDs without chmod traps.
   let tmp = TempDir::new("temp-already-exists");
   let store = PosixTileStore::new(tmp.path()).unwrap();
+  let hashes = tile_hashes();
   let target_parent = store.tile_path(0, 0, TILE_WIDTH).unwrap().parent().unwrap().to_path_buf();
   fs::create_dir_all(&target_parent).unwrap();
 
+  let pid = std::process::id();
   let sentinel = b"foreign-writer-in-flight-temp";
-  let colliding: Vec<_> = (1..=32u64)
-    .map(|off| {
-      let p = target_parent.join(format!(".tmp.{pid}.{}", base_seq.wrapping_add(off)));
+  let colliding: Vec<_> = (0..32u64)
+    .map(|seq| {
+      let p = target_parent.join(format!(".tmp.{pid}.{seq}"));
       fs::write(&p, sentinel).unwrap();
       p
     })
@@ -983,11 +986,8 @@ fn posix_tile_store_concurrent_lock_free_reads_during_multi_stripe_writes() {
   }
 }
 
-#[cfg(unix)]
 #[test]
 fn posix_tile_store_mid_batch_sync_failure_rolls_back_and_invalidates_active_slots() {
-  use std::os::unix::fs::PermissionsExt;
-
   let tmp = TempDir::new("mid-batch-rollback");
   let posix = Arc::new(PosixTileStore::new(tmp.path()).unwrap());
   let counting_reads = Arc::new(AtomicUsize::new(0));
@@ -1013,13 +1013,16 @@ fn posix_tile_store_mid_batch_sync_failure_rolls_back_and_invalidates_active_slo
   let mut ledger = IntegrityLedger::with_tile_store(limits, proxy as Arc<dyn MerkleTileStore>);
   let mut entry_hashes: Vec<_> = (0..255u64).map(|i| ledger.append("rb", blake3_hash(&i.to_le_bytes())).unwrap().entry_hash).collect();
 
-  // Make tile/0 write+execute only (0o300): staging and rename succeed, but sync_dir(O_RDONLY) fails!
-  let lvl0_dir = posix.tile_path(0, 0, TILE_WIDTH).unwrap().parent().unwrap().to_path_buf();
-  fs::set_permissions(&lvl0_dir, fs::Permissions::from_mode(0o300)).unwrap();
+  // Structural mid-batch commit failure: level 0 is already tracked in active_map so plan_tile
+  // stages the temp file and appends level-1 partial WAL first, then publish_temp fails with
+  // EISDIR/ENOTEMPTY because tile/0/000 is a non-empty directory (root- and platform-agnostic).
+  let full_lvl0 = posix.tile_path(0, 0, TILE_WIDTH).unwrap();
+  fs::create_dir_all(full_lvl0.join("blocker")).unwrap();
 
   let res = ledger.append("rb", blake3_hash(b"rollover-fail"));
-  fs::set_permissions(&lvl0_dir, fs::Permissions::from_mode(0o700)).unwrap();
-  assert!(matches!(res, Err(IntegrityError::Io { .. })));
+  assert!(matches!(res, Err(IntegrityError::Io { .. })), "expected Io error on publish collision, got: {res:?}");
+  assert!(full_lvl0.is_dir(), "colliding directory must remain untouched");
+  fs::remove_dir_all(&full_lvl0).unwrap();
   assert_eq!(ledger.total_count(), 255);
 
   // Both newly published targets (level 1 partial WAL and level 0 full) must be rolled back,

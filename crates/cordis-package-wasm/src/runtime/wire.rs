@@ -26,25 +26,25 @@ pub(super) struct SharedWasmEvent {
   pub(super) payload: Arc<[u8]>,
   pub(super) hops: u8,
 }
-pub(super) struct ActiveListener {
-  pub(super) disposable: Disposable,
-  pub(super) active: Arc<AtomicBool>,
-  pub(super) owner_fiber_id: u64,
+struct ActiveListener {
+  disposable: Disposable,
+  active: Arc<AtomicBool>,
+  owner_fiber_id: u64,
 }
-pub(super) struct TopicSubscriber {
-  pub(super) ref_count: usize,
-  pub(super) event_tx: mpsc::Sender<SharedWasmEvent>,
-  pub(super) observer: Option<WasmPluginObserver>,
-  pub(super) ctx: Context,
+struct TopicSubscriber {
+  ref_count: usize,
+  event_tx: mpsc::Sender<SharedWasmEvent>,
+  observer: Option<WasmPluginObserver>,
+  ctx: Context,
 }
 #[derive(Default)]
-pub(super) struct TopicBucket {
-  pub(super) subscribers: FxHashMap<u64, TopicSubscriber>,
+struct TopicBucket {
+  subscribers: FxHashMap<u64, TopicSubscriber>,
 }
 #[derive(Default)]
 pub(super) struct TopicsState {
-  pub(super) map: FxHashMap<Arc<str>, TopicBucket>,
-  pub(super) shared_listener: Option<ActiveListener>,
+  map: FxHashMap<Arc<str>, TopicBucket>,
+  shared_listener: Option<ActiveListener>,
 }
 pub(super) struct OwnedService {
   pub(super) owner_id: u64,
@@ -62,7 +62,7 @@ pub struct Wire {
 thread_local! {
   static ACTIVE_WASM_EMIT_HOPS: Cell<Option<u8>> = const { Cell::new(None) };
 }
-pub(super) struct TlsGuard<T: 'static> {
+struct TlsGuard<T: 'static> {
   pub(super) key: &'static LocalKey<Cell<T>>,
   pub(super) prev: Option<T>,
 }
@@ -78,22 +78,22 @@ impl<T: 'static> Drop for TlsGuard<T> {
     }
   }
 }
-pub(super) static WIRE_REGISTRY: LazyLock<RwLock<FxHashMap<u64, Weak<Wire>>>> = LazyLock::new(|| RwLock::new(FxHashMap::default()));
-pub(super) const WASM_WIRE_SERVICE: &str = "__cordis_package_wasm::wire";
+static WIRE_REGISTRY: LazyLock<RwLock<FxHashMap<u64, Weak<Wire>>>> = LazyLock::new(|| RwLock::new(FxHashMap::default()));
+const WASM_WIRE_SERVICE: &str = "__cordis_package_wasm::wire";
 impl ActiveListener {
   pub(super) fn new(disposable: Disposable, active: Arc<AtomicBool>, owner_fiber_id: u64) -> Self {
     Self { disposable, active, owner_fiber_id }
   }
-  pub(super) fn activate(&self) {
+  fn activate(&self) {
     self.active.store(true, Ordering::Release)
   }
-  pub(super) fn deactivate(self) -> Disposable {
+  fn deactivate(self) -> Disposable {
     self.active.store(false, Ordering::Release);
     self.disposable
   }
 }
 impl Wire {
-  pub(super) fn register_shared_listener(self: &Arc<Self>, ctx: &Context, owner_fiber_id: u64) -> Result<ActiveListener, String> {
+  fn register_shared_listener(self: &Arc<Self>, ctx: &Context, owner_fiber_id: u64) -> Result<ActiveListener, String> {
     let (weak, active) = (Arc::downgrade(self), Arc::new(AtomicBool::new(false)));
     let active_cb = Arc::clone(&active);
     let opts = if ctx.fiber().is_root() { EventOptions::default().with_global(true) } else { EventOptions::default() };
@@ -177,7 +177,7 @@ impl Wire {
     }
     Ok(wire)
   }
-  pub(super) fn dispatch_bucket(topic_key: &Arc<str>, bucket: &TopicBucket, payload: Arc<[u8]>, hops: u8) -> (u32, Vec<WasmPluginObserver>) {
+  fn dispatch_bucket(topic_key: &Arc<str>, bucket: &TopicBucket, payload: Arc<[u8]>, hops: u8) -> (u32, Vec<WasmPluginObserver>) {
     let (mut shared, mut reached, mut dropped, mut rem) = (Some(SharedWasmEvent { topic: Arc::clone(topic_key), payload, hops }), 0u32, Vec::new(), bucket.subscribers.len());
     for sub in bucket.subscribers.values() {
       rem -= 1;
@@ -195,7 +195,7 @@ impl Wire {
     }
     (reached, dropped)
   }
-  pub(super) fn dispatch_to_topic(&self, topic: &str, payload: Arc<[u8]>, hops: u8) -> u32 {
+  fn dispatch_to_topic(&self, topic: &str, payload: Arc<[u8]>, hops: u8) -> u32 {
     if self.topic_count.load(Ordering::Acquire) == 0 {
       return 0;
     }
@@ -323,7 +323,7 @@ impl Wire {
   pub fn service_count(&self) -> usize {
     read(&self.services).len()
   }
-  pub(super) fn publish_shared(&self, root: &Context, topic: &str, into_shared: impl FnOnce() -> Arc<[u8]>, hops: u8) -> Result<u32, String> {
+  fn publish_shared(&self, root: &Context, topic: &str, into_shared: impl FnOnce() -> Arc<[u8]>, hops: u8) -> Result<u32, String> {
     if self.topic_count.load(Ordering::Acquire) == 0 {
       if !root.has_any_hooks() {
         return Ok(0);
