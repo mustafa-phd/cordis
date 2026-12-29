@@ -123,7 +123,7 @@ pub(crate) fn resolve_url_with_base(raw: &str, base: Option<&Url>, params: &[(St
   let mut url = match (matches!(raw.as_bytes().first(), Some(b'/' | b'?' | b'#')), base) {
     (true, Some(b)) => join(b)?,
     (false, Some(b)) => Url::parse(raw).or_else(|_| join(b))?,
-    (_, None) => Url::parse(raw).map_err(|e| HttpError::invalid_url(format!("invalid URL '{raw}': {e}")))?,
+    (_, None) => Url::parse(raw).map_err(|e| HttpError::invalid_url(format!("invalid URL '{}': {e}", sanitize_url(raw))))?,
   };
   if !params.is_empty() {
     url.query_pairs_mut().extend_pairs(params.iter().map(|(k, v)| (k.as_str(), v.as_str())));

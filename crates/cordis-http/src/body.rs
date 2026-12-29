@@ -118,14 +118,13 @@ req_body_from!(
   #[cfg(not(target_arch = "wasm32"))] ntex::util::Bytes => |v| Self::native_bytes(v),
 );
 macro_rules! req_body_variants {
-  (bytes: [$($(#[$m:meta])* $v:ident ($ty:ty): $f:ident, $fct:ident),*]; streams: [$($(#[$sm:meta])* $sv:ident ($sty:ty, $box:ty): $sf:ident, $sfl:ident, $stake:ident),*]) => {
+  (bytes: [$($(#[$m:meta])* $v:ident ($ty:ty): $f:ident, $fct:ident),*]; streams: [$($(#[$sm:meta])* $sv:ident ($sty:ty): $sf:ident, $sfl:ident),*]) => {
     $($(#[$m])* pub fn $f(data: impl Into<$ty>) -> Self { Self::$v { data: data.into(), content_type: None } }
       $(#[$m])* pub fn $fct(data: impl Into<$ty>, ct: impl Into<Cow<'static, str>>) -> Self { Self::$v { data: data.into(), content_type: Some(ct.into()) } })*
     $($(#[$sm])* pub fn $sf<S: Stream<Item = Result<$sty, HttpError>> + Send + 'static>(s: S, ct: Option<String>) -> Self { Self::$sfl(s, ct, None) }
       $(#[$sm])* pub fn $sfl<S: Stream<Item = Result<$sty, HttpError>> + Send + 'static>(s: S, content_type: Option<String>, content_length: Option<u64>) -> Self {
         Self::$sv { stream: Arc::new(Mutex::new(Some(Box::pin(s)))), content_type: content_type.map(Cow::Owned), content_length }
-      }
-      $(#[$sm])* pub fn $stake(&self) -> Option<$box> { match self { Self::$sv { stream, .. } => stream.lock().ok().and_then(|mut g| g.take()), _ => None } })*
+      })*
   };
 }
 impl RequestBody {
@@ -135,10 +134,25 @@ impl RequestBody {
       #[cfg(not(target_arch = "wasm32"))] NativeBytes (ntex::util::Bytes): native_bytes, native_bytes_with_content_type
     ];
     streams: [
-      Stream (Bytes, BoxByteStream): stream, stream_with_length, take_stream,
-      #[cfg(not(target_arch = "wasm32"))] NativeStream (ntex::util::Bytes, BoxNativeByteStream): native_stream, native_stream_with_length, take_native_stream
+      Stream (Bytes): stream, stream_with_length,
+      #[cfg(not(target_arch = "wasm32"))] NativeStream (ntex::util::Bytes): native_stream, native_stream_with_length
     ]
   );
+  pub fn take_stream(&self) -> Option<BoxByteStream> {
+    match self {
+      Self::Stream { stream, .. } => stream.lock().ok().and_then(|mut g| g.take()),
+      #[cfg(not(target_arch = "wasm32"))]
+      Self::NativeStream { stream, .. } => stream.lock().ok().and_then(|mut g| g.take()).map(|s| Box::pin(s.map(|r| r.map(native_to_bytes))) as BoxByteStream),
+      _ => None,
+    }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn take_native_stream(&self) -> Option<BoxNativeByteStream> {
+    match self {
+      Self::NativeStream { stream, .. } => stream.lock().ok().and_then(|mut g| g.take()),
+      _ => None,
+    }
+  }
   pub fn empty() -> Self {
     Self::Empty
   }
@@ -448,6 +462,12 @@ impl HttpResponse {
   pub async fn json_bytes(&self) -> Result<Bytes, HttpError> {
     let b = self.bytes().await?;
     decode_json_bytes::<serde::de::IgnoredAny>(&b).map(|_| b)
+  }
+  pub fn sse(&self) -> crate::sse::SseStream {
+    crate::sse::SseStream::new(self.stream())
+  }
+  pub fn sse_with_config(&self, config: crate::sse::SseConfig) -> crate::sse::SseStream {
+    crate::sse::SseStream::with_config(self.stream(), config)
   }
 }
 #[derive(Default)]
