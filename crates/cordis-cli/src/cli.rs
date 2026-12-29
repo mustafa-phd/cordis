@@ -398,6 +398,17 @@ fn take_opt_val<'a, S: AsRef<str>>(args: &'a [S], i: &mut usize, inline: Option<
   *i += step;
   Ok(v)
 }
+#[inline(always)]
+fn scan_short_cluster<'a>(body: &'a str, mut on_opt: impl FnMut(char, &'a str, Option<&'a str>) -> Result<bool, CliError>) -> Result<(), CliError> {
+  for (byte_pos, ch) in body.char_indices() {
+    let rem = &body[byte_pos + ch.len_utf8()..];
+    let inl = rem.strip_prefix('=').or_else(|| (!rem.is_empty()).then_some(rem));
+    if on_opt(ch, rem, inl)? {
+      break;
+    }
+  }
+  Ok(())
+}
 /// Pure single-pass O(N) extractor for global `-C <dir>` / `--cwd <dir>`, `-q` / `--quiet`,
 /// `--verbose`, and `--color <auto|always|never>` flags before or after any subcommand (stopping at `--`).
 pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<String>), CliError> {
@@ -451,28 +462,27 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
       continue;
     }
     let (mut kept, mut take_next, mut consumed_next) = (String::new(), false, false);
-    for (byte_pos, ch) in body.char_indices() {
-      let rem = &body[byte_pos + ch.len_utf8()..];
+    scan_short_cluster(body, |ch, rem, inl| {
       match ch {
         'C' => {
-          let raw = if rem.is_empty() {
-            (consumed_next = true, args.get(i + 1).ok_or_else(|| syn("", "global option `-C`/`--cwd` requires a directory argument"))?.as_str()).1
-          } else {
-            rem.strip_prefix('=').unwrap_or(rem)
+          let raw = match inl {
+            Some(v) => v,
+            None => (consumed_next = true, args.get(i + 1).ok_or_else(|| syn("", "global option `-C`/`--cwd` requires a directory argument"))?.as_str()).1,
           };
           apply_cwd(&mut globals.cwd, raw)?;
-          break;
+          return Ok(true);
         }
         'q' => globals.quiet = true,
         _ => {
           _ = (kept.is_empty().then(|| kept.push('-')), kept.push(ch));
           if takes(ch) {
             _ = (kept.push_str(rem), take_next = rem.is_empty() && args.get(i + 1).is_some());
-            break;
+            return Ok(true);
           }
         }
       }
-    }
+      Ok(false)
+    })?;
     (!kept.is_empty()).then(|| _ = (out.push(kept), take_next.then(|| args.get(i + 1).into_iter().for_each(|n| out.push(n.clone())))));
     i += usize::from(take_next || consumed_next) + 1;
   }
@@ -1170,22 +1180,16 @@ mod rt {
         };
         (usize::from(oi), &spec.options[usize::from(oi)], inl, None)
       } else {
-        let (body, mut found_val) = (&tok[1..], None);
-        for (byte_pos, ch) in body.char_indices() {
+        let mut found_val = None;
+        scan_short_cluster(&tok[1..], |ch, _, inl| {
           let Some(oi) = idx.get_short(ch) else {
             let shorts: Vec<String> = spec.options.iter().flat_map(|o| o.all_shorts().map(|c| format!("-{c}"))).collect();
             let msg = if shorts.is_empty() { format!("unknown option `-{ch}`") } else { format!("unknown option `-{ch}` (valid short options: {})", shorts.join(", ")) };
             return Err(syn(spec.name, msg));
           };
           let o = &spec.options[oi];
-          if matches!(o.kind, OptKind::Bool | OptKind::OptionalValue(_)) {
-            p.set_flag_idx(oi, true);
-          } else {
-            let rem = &body[byte_pos + ch.len_utf8()..];
-            found_val = Some((oi, o, rem.strip_prefix('=').or_else(|| (!rem.is_empty()).then_some(rem)), Some(ch)));
-            break;
-          }
-        }
+          if matches!(o.kind, OptKind::Bool | OptKind::OptionalValue(_)) { (p.set_flag_idx(oi, true), Ok(false)).1 } else { (found_val = Some((oi, o, inl, Some(ch))), Ok(true)).1 }
+        })?;
         let Some(val_opt) = found_val else {
           i += 1;
           continue;
@@ -1268,34 +1272,51 @@ mod rt {
     let text = crate::read_bounded_string(path, crate::MAX_CONFIG_FILE_BYTES).map_err(|e| CliError::Runtime(format!("read `--variable` file `{trimmed}`: {e}")))?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     #[cfg(any(feature = "json", feature = "builder"))]
-    let mut push_kv = |k: String, v: Option<String>, fmt: &str| -> Result<(), CliError> {
+    let mut emit_kv = |fmt: &str, k: String, v: Option<String>| -> Result<(), CliError> {
       let s = v.ok_or_else(|| syn(cmd, format!("invalid {fmt} in `--variable` file `{trimmed}`: expected scalar value for `{k}`")))?;
       ensure(!k.trim().is_empty(), || syn(cmd, format!("`--variable` file `{trimmed}` contains an empty key")))?;
       (out.push((k.trim().to_owned(), s)), Ok(())).1
     };
     #[cfg(not(any(feature = "json", feature = "builder")))]
     let _ = (&text, &out);
-    if ext.eq_ignore_ascii_case("json") {
-      #[cfg(feature = "json")]
-      return serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text).map_err(|e| syn(cmd, format!("invalid JSON in `--variable` file `{trimmed}`: {e}")))?.into_iter().try_for_each(
-        |(k, v)| {
-          let s = (!matches!(v, serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_))).then(|| if let serde_json::Value::String(s) = v { s } else { v.to_string() });
-          push_kv(k, s, "JSON")
-        },
-      );
-      #[cfg(not(feature = "json"))]
-      return Err(syn(cmd, format!("`--variable` JSON file `{trimmed}` requires the `json` feature")));
+    match ext.to_ascii_lowercase().as_str() {
+      "json" => {
+        #[cfg(feature = "json")]
+        return serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text)
+          .map_err(|e| syn(cmd, format!("invalid JSON in `--variable` file `{trimmed}`: {e}")))?
+          .into_iter()
+          .try_for_each(|(k, v)| {
+            emit_kv(
+              "JSON",
+              k,
+              match v {
+                serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_) => None,
+                serde_json::Value::String(s) => Some(s),
+                o => Some(o.to_string()),
+              },
+            )
+          });
+        #[cfg(not(feature = "json"))]
+        Err(syn(cmd, format!("`--variable` JSON file `{trimmed}` requires the `json` feature")))
+      }
+      "toml" => {
+        #[cfg(feature = "builder")]
+        return toml::from_str::<toml::Table>(&text).map_err(|e| syn(cmd, format!("invalid TOML in `--variable` file `{trimmed}`: {e}")))?.into_iter().try_for_each(|(k, v)| {
+          emit_kv(
+            "TOML",
+            k,
+            match v {
+              toml::Value::Array(_) | toml::Value::Table(_) => None,
+              toml::Value::String(s) => Some(s),
+              o => Some(o.to_string()),
+            },
+          )
+        });
+        #[cfg(not(feature = "builder"))]
+        Err(syn(cmd, format!("`--variable` TOML file `{trimmed}` requires the `builder` feature")))
+      }
+      _ => Err(syn(cmd, format!("unsupported `--variable` file `{trimmed}`: expected `.json` or `.toml`"))),
     }
-    if ext.eq_ignore_ascii_case("toml") {
-      #[cfg(feature = "builder")]
-      return toml::from_str::<toml::Table>(&text).map_err(|e| syn(cmd, format!("invalid TOML in `--variable` file `{trimmed}`: {e}")))?.into_iter().try_for_each(|(k, v)| {
-        let s = (!matches!(v, toml::Value::Array(_) | toml::Value::Table(_))).then(|| if let toml::Value::String(s) = v { s } else { v.to_string() });
-        push_kv(k, s, "TOML")
-      });
-      #[cfg(not(feature = "builder"))]
-      return Err(syn(cmd, format!("`--variable` TOML file `{trimmed}` requires the `builder` feature")));
-    }
-    Err(syn(cmd, format!("unsupported `--variable` file `{trimmed}`: expected `.json` or `.toml`")))
   }
   fn parse_variable_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<(String, String)>) -> Result<(), CliError> {
     for raw in raw_specs {

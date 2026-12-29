@@ -551,13 +551,25 @@ fn read_at_buf(file: &std::fs::File, offset: u64, dst: &mut [u8], url: &Url) -> 
   read_loop(dst, url, |slice, done| Ok(read_at_file(file, slice, offset.checked_add(done as u64).ok_or_else(|| inv(url, "read offset overflow"))?)))
 }
 
+fn advance_iov_cursor(bufs: &[Vec<u8>], idx: &mut usize, in_buf: &mut usize, mut rem: usize) {
+  while rem > 0 && *idx < bufs.len() {
+    let avail = bufs[*idx].len() - *in_buf;
+    if rem < avail {
+      *in_buf += rem;
+      return;
+    }
+    rem -= avail;
+    *idx += 1;
+    *in_buf = 0;
+  }
+}
+
 #[cfg(unix)]
 fn preadv_bufs(file: &std::fs::File, offset: u64, bufs: &mut [Vec<u8>], url: &Url) -> FsResult<usize> {
   let (mut total, mut idx, mut in_buf) = (0usize, 0usize, 0usize);
   while idx < bufs.len() {
     if in_buf >= bufs[idx].len() {
-      idx += 1;
-      in_buf = 0;
+      (idx, in_buf) = (idx + 1, 0);
       continue;
     }
     let cur_off = offset.checked_add(total as u64).ok_or_else(|| inv(url, "read offset overflow"))?;
@@ -567,13 +579,8 @@ fn preadv_bufs(file: &std::fs::File, offset: u64, bufs: &mut [Vec<u8>], url: &Ur
     let mut iov = Vec::with_capacity((bufs.len() - idx).min(MAX_IOV));
     let (first, rest) = bufs[idx..].split_first_mut().unwrap();
     iov.push(io::IoSliceMut::new(&mut first[in_buf..]));
-    for b in rest {
-      if iov.len() >= MAX_IOV {
-        break;
-      }
-      if !b.is_empty() {
-        iov.push(io::IoSliceMut::new(b));
-      }
+    for b in rest.iter_mut().filter(|b| !b.is_empty()).take(MAX_IOV - 1) {
+      iov.push(io::IoSliceMut::new(b));
     }
     let n = loop {
       match rustix::io::preadv(file, &mut iov, cur_off) {
@@ -586,18 +593,7 @@ fn preadv_bufs(file: &std::fs::File, offset: u64, bufs: &mut [Vec<u8>], url: &Ur
       break;
     }
     total += n;
-    let mut rem = n;
-    while rem > 0 && idx < bufs.len() {
-      let avail = bufs[idx].len() - in_buf;
-      if rem < avail {
-        in_buf += rem;
-        rem = 0;
-      } else {
-        rem -= avail;
-        idx += 1;
-        in_buf = 0;
-      }
-    }
+    advance_iov_cursor(bufs, &mut idx, &mut in_buf, n);
   }
   Ok(total)
 }
@@ -623,19 +619,13 @@ fn write_vectored_loop(bufs: &[Vec<u8>], url: &Url, mut f: impl FnMut(&[io::IoSl
   let (mut total, mut idx, mut in_buf) = (0usize, 0usize, 0usize);
   while idx < bufs.len() {
     if in_buf >= bufs[idx].len() {
-      idx += 1;
-      in_buf = 0;
+      (idx, in_buf) = (idx + 1, 0);
       continue;
     }
     let mut iov = Vec::with_capacity((bufs.len() - idx).min(MAX_IOV));
     iov.push(io::IoSlice::new(&bufs[idx][in_buf..]));
-    for b in &bufs[idx + 1..] {
-      if iov.len() >= MAX_IOV {
-        break;
-      }
-      if !b.is_empty() {
-        iov.push(io::IoSlice::new(b));
-      }
+    for b in bufs[idx + 1..].iter().filter(|b| !b.is_empty()).take(MAX_IOV - 1) {
+      iov.push(io::IoSlice::new(b));
     }
     let n = loop {
       match f(&iov, total)? {
@@ -646,18 +636,7 @@ fn write_vectored_loop(bufs: &[Vec<u8>], url: &Url, mut f: impl FnMut(&[io::IoSl
       }
     };
     total += n;
-    let mut rem = n;
-    while rem > 0 && idx < bufs.len() {
-      let avail = bufs[idx].len() - in_buf;
-      if rem < avail {
-        in_buf += rem;
-        rem = 0;
-      } else {
-        rem -= avail;
-        idx += 1;
-        in_buf = 0;
-      }
-    }
+    advance_iov_cursor(bufs, &mut idx, &mut in_buf, n);
   }
   Ok(total)
 }
@@ -766,56 +745,63 @@ impl LocalFileHandle {
     let url = self.url.clone();
     Box::pin(async move { spawn_fs(move || f(res?, url)).await })
   }
-  fn write_impl(&self, offset: u64, data: Vec<u8>, want_pos: bool) -> BoxFuture<'_, FsResult<(usize, u64)>> {
+  fn run_write(&self, offset: u64, is_empty: bool, want_pos: bool, f: impl FnOnce(&std::fs::File, &Url, bool) -> FsResult<usize> + Send + 'static) -> BoxFuture<'_, FsResult<(usize, u64)>> {
     let file_res = self.get_file_for(self.can_write, "writing");
-    if data.is_empty() {
+    if is_empty {
       return ready_fut(file_res.map(|_| (0, offset)));
     }
     let append = self.append;
     self.run_with(file_res, move |file, url| {
-      if append {
-        use std::io::{Seek as _, Write as _};
-        let n = write_all_loop(&data, &url, |slice, _| Ok((&*file).write(slice)))?;
-        let pos = if want_pos { (&*file).stream_position().map_err(|e| io_err(e, &url, Op::Mut))? } else { 0 };
-        Ok((n, pos))
+      let n = f(&file, &url, append)?;
+      let pos = if append {
+        if want_pos {
+          use std::io::Seek as _;
+          (&*file).stream_position().map_err(|e| io_err(e, &url, Op::Mut))?
+        } else {
+          0
+        }
       } else {
-        let n = write_all_loop(&data, &url, |slice, done| Ok(write_at_file(&file, slice, offset.checked_add(done as u64).ok_or_else(|| inv(&url, "write offset overflow"))?)))?;
-        Ok((n, offset.saturating_add(n as u64)))
+        offset.saturating_add(n as u64)
+      };
+      Ok((n, pos))
+    })
+  }
+  fn write_impl(&self, offset: u64, data: Vec<u8>, want_pos: bool) -> BoxFuture<'_, FsResult<(usize, u64)>> {
+    self.run_write(offset, data.is_empty(), want_pos, move |file, url, append| {
+      if append {
+        use std::io::Write as _;
+        write_all_loop(&data, url, |slice, _| Ok((&*file).write(slice)))
+      } else {
+        write_all_loop(&data, url, |slice, done| Ok(write_at_file(file, slice, offset.checked_add(done as u64).ok_or_else(|| inv(url, "write offset overflow"))?)))
       }
     })
   }
   fn write_vectored_impl(&self, offset: u64, bufs: Vec<Vec<u8>>, want_pos: bool) -> BoxFuture<'_, FsResult<(usize, u64)>> {
-    let file_res = self.get_file_for(self.can_write, "writing");
-    if bufs.iter().all(Vec::is_empty) {
-      return ready_fut(file_res.map(|_| (0, offset)));
-    }
-    let append = self.append;
-    self.run_with(file_res, move |file, url| {
+    self.run_write(offset, bufs.iter().all(Vec::is_empty), want_pos, move |file, url, append| {
       if append {
-        use std::io::{Seek as _, Write as _};
-        let n = write_vectored_loop(&bufs, &url, |iov, _| Ok((&*file).write_vectored(iov)))?;
-        let pos = if want_pos { (&*file).stream_position().map_err(|e| io_err(e, &url, Op::Mut))? } else { 0 };
-        Ok((n, pos))
+        use std::io::Write as _;
+        write_vectored_loop(&bufs, url, |iov, _| Ok((&*file).write_vectored(iov)))
       } else {
         #[cfg(unix)]
-        let n = write_vectored_loop(&bufs, &url, |iov, done| {
-          let cur_off = offset.checked_add(done as u64).filter(|&o| o <= i64::MAX as u64).ok_or_else(|| inv(&url, "write offset overflow"))?;
-          Ok(rustix::io::pwritev(&file, iov, cur_off).map_err(io::Error::from))
-        })?;
+        {
+          write_vectored_loop(&bufs, url, |iov, done| {
+            let cur_off = offset.checked_add(done as u64).filter(|&o| o <= i64::MAX as u64).ok_or_else(|| inv(url, "write offset overflow"))?;
+            Ok(rustix::io::pwritev(file, iov, cur_off).map_err(io::Error::from))
+          })
+        }
         #[cfg(not(unix))]
-        let n = {
+        {
           let mut total = 0usize;
           for b in &bufs {
             if !b.is_empty() {
-              total += write_all_loop(b, &url, |slice, done| {
-                let cur_off = offset.checked_add((total + done) as u64).ok_or_else(|| inv(&url, "write offset overflow"))?;
-                Ok(write_at_file(&file, slice, cur_off))
+              total += write_all_loop(b, url, |slice, done| {
+                let cur_off = offset.checked_add((total + done) as u64).ok_or_else(|| inv(url, "write offset overflow"))?;
+                Ok(write_at_file(file, slice, cur_off))
               })?;
             }
           }
-          total
-        };
-        Ok((n, offset.saturating_add(n as u64)))
+          Ok(total)
+        }
       }
     })
   }

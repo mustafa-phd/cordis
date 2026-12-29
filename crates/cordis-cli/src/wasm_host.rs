@@ -848,6 +848,9 @@ fn resolve_worker_wasm_profile(
   });
   hi
 }
+fn detached_sig_suffix(det: Option<&Path>) -> String {
+  det.map_or_else(String::new, |p| format!(" (detached signature {})", p.display()))
+}
 fn finalize_wasm_manifest(
   (name, decl): (&str, &ConfigValue), loader: Option<&WasmPluginLoader>, preloaded: Option<&WasmPluginManifest>, disk_sidecar: Option<(PathBuf, WasmPluginManifest)>, cli_inject: &[String],
   detached_sig: Option<PathBuf>, (disk_verified, ignore_decl_id): (bool, bool),
@@ -858,8 +861,7 @@ fn finalize_wasm_manifest(
   let (effective_sidecar, (is_signed, det_path)) = match (disk_sidecar, preloaded) {
     (Some((sp, sc)), Some(pm)) => match sig_for(&sc, true) {
       (true, det) => {
-        let sfx = det.as_ref().map_or_else(String::new, |p| format!(" (detached signature {})", p.display()));
-        ensure(*pm == sc, || herr("INVALID_WASM_MANIFEST", format!("manifest for `{name}` cannot alter signed sidecar {}{sfx}", sp.display())))?;
+        ensure(*pm == sc, || herr("INVALID_WASM_MANIFEST", format!("manifest for `{name}` cannot alter signed sidecar {}{}", sp.display(), detached_sig_suffix(det.as_deref()))))?;
         (Some((sp, sc)), (true, det))
       }
       (false, _) => (Some((PathBuf::from("<cli-manifest>"), pm.clone())), sig_for(pm, false)),
@@ -881,32 +883,46 @@ fn finalize_wasm_manifest(
   Ok(manifest)
 }
 pub fn parse_decl_wasi_http_routes(decl: &ConfigValue) -> Result<Vec<DeclarativeWasiHttpRoute>, CoreError> {
+  #[derive(serde::Deserialize)]
+  #[serde(untagged)]
+  enum RawRoute {
+    Str(String),
+    Obj {
+      #[serde(default)]
+      method: Option<String>,
+      #[serde(default)]
+      path: Option<String>,
+      #[serde(default, alias = "maxBodyBytes")]
+      max_body_bytes: Option<usize>,
+    },
+  }
+  #[derive(serde::Deserialize)]
+  #[serde(untagged)]
+  enum RawRoutes {
+    Many(Vec<RawRoute>),
+    One(RawRoute),
+  }
   let Some(raw) = [Some(decl), decl.get("manifest")].into_iter().flatten().find_map(|v| ["routes", "http_routes", "httpRoutes"].into_iter().find_map(|k| v.get(k))) else { return Ok(Vec::new()) };
-  let items = match raw {
-    ConfigValue::Null => return Ok(Vec::new()),
-    ConfigValue::Array(xs) => xs.as_slice(),
-    other => std::slice::from_ref(other),
+  let items = match crate::runtime::decode_cv::<Option<RawRoutes>>(raw).map_err(|e| cerr(format!("WASI_HTTP_ROUTE_INVALID: {e}")))? {
+    None => return Ok(Vec::new()),
+    Some(RawRoutes::Many(xs)) => xs,
+    Some(RawRoutes::One(x)) => vec![x],
   };
   items
-    .iter()
+    .into_iter()
     .map(|item| {
       let (method_raw, path_raw, max_body_bytes) = match item {
-        ConfigValue::String(s) => s.trim().split_once(char::is_whitespace).map_or(("GET", s.trim(), 0), |(m, p)| (m.trim(), p.trim(), 0)),
-        ConfigValue::Object(obj) => {
-          let path = obj.get("path").and_then(ConfigValue::as_str).map(str::trim).unwrap_or_default();
-          let method = obj.get("method").and_then(ConfigValue::as_str).map(str::trim).filter(|m| !m.is_empty()).unwrap_or("GET");
-          let max_body = match obj.get("max_body_bytes").or_else(|| obj.get("maxBodyBytes")) {
-            None | Some(ConfigValue::Null) => 0usize,
-            Some(ConfigValue::Int(n)) if *n >= 0 => usize::try_from(*n).map_err(|_| cerr("WASI_HTTP_ROUTE_INVALID: max_body_bytes out of range"))?,
-            _ => return Err(cerr("WASI_HTTP_ROUTE_INVALID: max_body_bytes must be a non-negative integer")),
-          };
-          (method, path, max_body)
+        RawRoute::Str(s) => {
+          let t = s.trim();
+          t.split_once(char::is_whitespace).map_or(("GET".to_owned(), t.to_owned(), 0), |(m, p)| (m.trim().to_owned(), p.trim().to_owned(), 0))
         }
-        other => return Err(cerr(format!("WASI_HTTP_ROUTE_INVALID: expected route string or object, got {}", other.kind()))),
+        RawRoute::Obj { method, path, max_body_bytes } => {
+          (method.as_deref().map(str::trim).filter(|m| !m.is_empty()).unwrap_or("GET").to_owned(), path.as_deref().map(str::trim).unwrap_or_default().to_owned(), max_body_bytes.unwrap_or(0))
+        }
       };
-      let method = canonical_http_method(method_raw).ok_or_else(|| cerr(format!("WASI_HTTP_ROUTE_INVALID: unsupported HTTP method `{method_raw}`")))?;
+      let method = canonical_http_method(&method_raw).ok_or_else(|| cerr(format!("WASI_HTTP_ROUTE_INVALID: unsupported HTTP method `{method_raw}`")))?;
       ensure(!path_raw.is_empty() && path_raw.starts_with('/') && !path_raw.contains('\0'), || cerr(format!("WASI_HTTP_ROUTE_INVALID: route path `{path_raw}` must start with `/`")))?;
-      Ok(DeclarativeWasiHttpRoute { method: method.to_owned(), path: path_raw.to_owned(), max_body_bytes })
+      Ok(DeclarativeWasiHttpRoute { method: method.to_owned(), path: path_raw, max_body_bytes })
     })
     .collect()
 }
@@ -1011,10 +1027,8 @@ impl BootSidecarLoader<'_> {
     let (canon_dir, target) = confine_sidecar_with_canon(&wp, Some(self.cfg_dir), Some(canon_cfg), false)?;
     let expected_canon = canon_dir.as_deref().and_then(|cb| cordis_fs::normalize_confined_rel_path(target).map(|r| cb.join(r)));
     let has_preloaded_sig = preloaded.is_some_and(|m| m.signature.is_some());
-    let conflict_err = |sp: &Path, det: Option<&Path>| {
-      let sfx = det.map_or_else(String::new, |p| format!(" (detached signature {})", p.display()));
-      format!("wasm signature verification failed for {}: preloaded manifest conflicts with signed sidecar {}{sfx}", wp.display(), sp.display())
-    };
+    let verify_err = |msg: &dyn std::fmt::Display| format!("wasm signature verification failed for {}: {msg}", wp.display());
+    let conflict_err = |sp: &Path, det: Option<&Path>| verify_err(&format!("preloaded manifest conflicts with signed sidecar {}{}", sp.display(), detached_sig_suffix(det)));
     if let Some(ref key_path) = expected_canon {
       if let Some(existing) = self.verified_boot.get(key_path) {
         let baseline = if let Some(ref sp) = existing.manifest_path {
@@ -1028,12 +1042,11 @@ impl BootSidecarLoader<'_> {
         };
         let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&wp, None, baseline, explicit_id);
         if let Some(exp) = expected_name.as_deref().filter(|&n| existing.envelope.body.plugin_name.as_deref() != Some(n)) {
-          let err = WasmHostError::PluginNameMismatch { expected: exp.to_owned(), actual: existing.envelope.body.plugin_name.clone() };
-          return Err(format!("wasm signature verification failed for {}: {err}", wp.display()));
+          return Err(verify_err(&WasmHostError::PluginNameMismatch { expected: exp.to_owned(), actual: existing.envelope.body.plugin_name.clone() }));
         }
         if existing.manifest_path.is_none() && baseline != existing.manifest.as_ref() {
           verify_wasm_bundle_envelope(self.trust_store, &wp, &existing.wasm_bytes, &existing.envelope, baseline, expected_name.as_deref(), ManifestCheckMode::WithFallback)
-            .map_err(|e| format!("wasm signature verification failed for {}: {e}", wp.display()))?;
+            .map_err(|e| verify_err(&e))?;
         }
         return Ok(Some(key_path.clone()));
       }
@@ -1058,8 +1071,8 @@ impl BootSidecarLoader<'_> {
       return Err(conflict_err(sp, bundle.sig_path.as_deref()));
     }
     let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&wp, None, baseline.as_ref(), explicit_id);
-    let v = verify_wasm_bundle_envelope(self.trust_store, &wp, &bundle.wasm_bytes, &envelope, baseline.as_ref(), expected_name.as_deref(), ManifestCheckMode::WithFallback)
-      .map_err(|e| format!("wasm signature verification failed for {}: {e}", wp.display()))?;
+    let v =
+      verify_wasm_bundle_envelope(self.trust_store, &wp, &bundle.wasm_bytes, &envelope, baseline.as_ref(), expected_name.as_deref(), ManifestCheckMode::WithFallback).map_err(|e| verify_err(&e))?;
     let (manifest_digest, signer_key_id) = (baseline.as_ref().map(cordis_package_wasm::manifest_canonical_digest), v.signer_key_id.unwrap_or(envelope.key_id));
     let wasm_path = if canon_dir.is_some() { bundle.wasm_path } else { std::fs::canonicalize(&bundle.wasm_path).unwrap_or(bundle.wasm_path) };
     let b = VerifiedWasmBundle {

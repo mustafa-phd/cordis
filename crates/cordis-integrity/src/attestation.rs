@@ -29,6 +29,7 @@ pub const MAX_IN_TOTO_SUBJECTS: usize = 64;
 pub const MAX_IN_TOTO_DIGESTS_PER_SUBJECT: usize = 8;
 
 const MAX_DSSE_SIG_B64_BYTES: usize = ML_DSA_65_SIGNATURE_LEN.div_ceil(3) * 4;
+const MAX_DSSE_PAYLOAD_B64_BYTES: usize = MAX_DSSE_PAYLOAD_BYTES.div_ceil(3) * 4;
 const MAX_IN_TOTO_DIGEST_ALG_BYTES: usize = 32;
 const MAX_IN_TOTO_DIGEST_HEX_BYTES: usize = 128;
 const DSSE_ML_DSA_65_CONTEXT: &[u8] = b"cordis:integrity:dsse:v1";
@@ -114,8 +115,7 @@ impl DsseEnvelope {
   fn validate_bounds(&self) -> Result<(), IntegrityError> {
     check_bounded_str(self.payload_type.len(), MAX_DSSE_PAYLOAD_TYPE_BYTES, "DSSE payloadType bytes", Some("DSSE payloadType cannot be empty"))?;
     check_limit(self.signatures.len(), MAX_DSSE_SIGNATURES, "DSSE signatures")?;
-    let max_b64_payload = MAX_DSSE_PAYLOAD_BYTES.div_ceil(3).saturating_mul(4);
-    check_limit(self.payload.len(), max_b64_payload, "DSSE payload bytes")?;
+    check_limit(self.payload.len(), MAX_DSSE_PAYLOAD_B64_BYTES, "DSSE payload bytes")?;
     for s in &self.signatures {
       check_limit(s.keyid.len(), MAX_DSSE_KEYID_BYTES, "DSSE keyid bytes")?;
       if !s.keyid.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -142,8 +142,7 @@ impl DsseEnvelope {
   }
 
   pub fn decode_payload(&self) -> Result<Vec<u8>, IntegrityError> {
-    let max_b64_payload = MAX_DSSE_PAYLOAD_BYTES.div_ceil(3).saturating_mul(4);
-    check_limit(self.payload.len(), max_b64_payload, "DSSE payload bytes")?;
+    check_limit(self.payload.len(), MAX_DSSE_PAYLOAD_B64_BYTES, "DSSE payload bytes")?;
     let decoded = BASE64_STANDARD.decode(&self.payload).map_err(|e| ser_err(format!("invalid DSSE payload base64: {e}")))?;
     check_limit(decoded.len(), MAX_DSSE_PAYLOAD_BYTES, "DSSE payload bytes")?;
     Ok(decoded)
@@ -262,10 +261,7 @@ impl ResourceDescriptor {
     check_limit(self.digest.len(), MAX_IN_TOTO_DIGESTS_PER_SUBJECT, "in-toto subject digests")?;
     for (alg, hex) in &self.digest {
       check_bounded_str(alg.len(), MAX_IN_TOTO_DIGEST_ALG_BYTES, "in-toto digest algorithm bytes", Some("in-toto digest algorithm cannot be empty"))?;
-      let Some((&first, rest)) = alg.as_bytes().split_first() else {
-        return Err(ser_err("in-toto digest algorithm cannot be empty"));
-      };
-      if !first.is_ascii_lowercase() || !rest.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+      if !matches!(alg.as_bytes(), [first, rest @ ..] if first.is_ascii_lowercase() && rest.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))) {
         return Err(ser_err(format!("invalid in-toto digest algorithm {alg:?}")));
       }
       if hex.is_empty() {
@@ -275,20 +271,15 @@ impl ResourceDescriptor {
       if !is_valid_lowercase_hex(hex) {
         return Err(IntegrityError::InvalidHex(format!("invalid {alg} subject digest hex: must be even-length lowercase hex")));
       }
-      match alg.as_str() {
-        "blake3" | "sha256" if hex.len() != 64 => {
-          return Err(IntegrityError::InvalidHex(format!("invalid {alg} subject digest hex: expected 64 hex chars, got {}", hex.len())));
-        }
-        "sha384" if hex.len() != 96 => {
-          return Err(IntegrityError::InvalidHex(format!("invalid {alg} subject digest hex: expected 96 hex chars, got {}", hex.len())));
-        }
-        "sha512" if hex.len() != 128 => {
-          return Err(IntegrityError::InvalidHex(format!("invalid {alg} subject digest hex: expected 128 hex chars, got {}", hex.len())));
-        }
-        "gitCommit" | "gitTree" | "gitBlob" | "gitTag" if !matches!(hex.len(), 40 | 64) => {
-          return Err(IntegrityError::InvalidHex(format!("invalid {alg} subject digest hex: expected 40 or 64 hex chars, got {}", hex.len())));
-        }
-        _ => {}
+      let expected = match alg.as_str() {
+        "blake3" | "sha256" if hex.len() != 64 => Some("64"),
+        "sha384" if hex.len() != 96 => Some("96"),
+        "sha512" if hex.len() != 128 => Some("128"),
+        "gitCommit" | "gitTree" | "gitBlob" | "gitTag" if !matches!(hex.len(), 40 | 64) => Some("40 or 64"),
+        _ => None,
+      };
+      if let Some(exp) = expected {
+        return Err(IntegrityError::InvalidHex(format!("invalid {alg} subject digest hex: expected {exp} hex chars, got {}", hex.len())));
       }
     }
     Ok(())
@@ -456,33 +447,22 @@ impl SlsaProvenancePolicy {
   }
 
   pub fn allow_builder(mut self, id: impl Into<String>) -> Self {
-    self.allowed_builders.insert(id.into());
-    self
+    (self.allowed_builders.insert(id.into()), self).1
   }
-
   pub fn allow_build_type(mut self, build_type: impl Into<String>) -> Self {
-    self.allowed_build_types.insert(build_type.into());
-    self
+    (self.allowed_build_types.insert(build_type.into()), self).1
   }
-
   pub fn require_source_uri(mut self, uri: impl Into<String>) -> Self {
-    self.required_source_uris.insert(uri.into());
-    self
+    (self.required_source_uris.insert(uri.into()), self).1
   }
-
   pub fn require_external_parameter(mut self, key: impl Into<String>, value: serde_json::Value) -> Self {
-    self.required_external_parameters.insert(key.into(), value);
-    self
+    (self.required_external_parameters.insert(key.into(), value), self).1
   }
-
   pub fn require_dependency_digest(mut self, uri: impl Into<String>, algorithm: impl Into<String>, hex_digest: impl Into<String>) -> Self {
-    self.required_dependency_digests.entry(uri.into()).or_default().insert(algorithm.into(), hex_digest.into());
-    self
+    (self.required_dependency_digests.entry(uri.into()).or_default().insert(algorithm.into(), hex_digest.into()), self).1
   }
-
   pub fn require_builder_version(mut self, component: impl Into<String>, version: impl Into<String>) -> Self {
-    self.required_builder_versions.insert(component.into(), version.into());
-    self
+    (self.required_builder_versions.insert(component.into(), version.into()), self).1
   }
 
   pub fn verify(&self, provenance: &SlsaProvenanceV1) -> Result<(), IntegrityError> {

@@ -762,6 +762,28 @@ fn ensure_valid(decls: &[ConfigValue]) -> Result<(), CoreError> {
     .collect();
   Err(CoreError::custom(format!("invalid group config: {}", issues.join("; "))))
 }
+enum BuiltinIntercept {
+  Fs(cordis_fs::FsIntercept),
+  Logger(cordis_logger::LoggerIntercept),
+  #[cfg(feature = "template")]
+  Template(cordis_template::TemplateInterceptMeta),
+}
+fn parse_builtin_intercept(canon: &str, meta: &ConfigValue) -> Result<Option<BuiltinIntercept>, (&'static str, String)> {
+  match canon {
+    s if s == Fs::NAME => parse_fs_intercept(meta).map(|m| Some(BuiltinIntercept::Fs(m))).map_err(|e| ("INVALID_CONFIG", e.to_string())),
+    s if s == LoggerService::NAME => parse_logger_intercept(meta).map(|m| Some(BuiltinIntercept::Logger(m))).map_err(|e| ("INVALID_CONFIG", e.to_string())),
+    s if s == TEMPLATE_SERVICE_NAME => {
+      #[cfg(feature = "template")]
+      return parse_template_intercept(meta).map(|m| Some(BuiltinIntercept::Template(m))).map_err(|e| ("INVALID_CONFIG", e.to_string()));
+      #[cfg(not(feature = "template"))]
+      {
+        let _ = meta;
+        Err(("FEATURE_DISABLED", "built-in service `std:template` is not enabled in this build".into()))
+      }
+    }
+    _ => Ok(None),
+  }
+}
 fn parse_decl_inject(decl: &ConfigValue) -> Result<Inject, CoreError> {
   let Some(raw) = decl.get("inject") else { return Ok(Inject::empty()) };
   let mut inject = Inject::empty();
@@ -776,20 +798,15 @@ fn parse_decl_inject(decl: &ConfigValue) -> Result<Inject, CoreError> {
           ConfigValue::Bool(false) | ConfigValue::Null => {}
           ConfigValue::Bool(true) => inject = inject.with_name(canon),
           ConfigValue::Object(obj) if optional && obj.iter().all(|(k, _)| k == "required") => inject = inject.optional_name(canon),
-          other if canon == Fs::NAME => inject = add_inject_meta(inject, optional, Fs::NAME.to_owned(), parse_fs_intercept(other)?),
-          other if canon == LoggerService::NAME => inject = add_inject_meta(inject, optional, LoggerService::NAME.to_owned(), parse_logger_intercept(other)?),
-          other if canon == TEMPLATE_SERVICE_NAME => {
-            #[cfg(feature = "template")]
-            {
-              inject = add_inject_meta(inject, optional, TEMPLATE_SERVICE_NAME.to_owned(), parse_template_intercept(other)?);
-            }
-            #[cfg(not(feature = "template"))]
-            {
-              let _ = other;
-              return Err(crate::wasm_host::cerr("built-in service `std:template` is not enabled in this build"));
-            }
+          other => {
+            inject = match parse_builtin_intercept(canon, other).map_err(|(_, m)| crate::wasm_host::cerr(m))? {
+              Some(BuiltinIntercept::Fs(m)) => add_inject_meta(inject, optional, Fs::NAME.to_owned(), m),
+              Some(BuiltinIntercept::Logger(m)) => add_inject_meta(inject, optional, LoggerService::NAME.to_owned(), m),
+              #[cfg(feature = "template")]
+              Some(BuiltinIntercept::Template(m)) => add_inject_meta(inject, optional, TEMPLATE_SERVICE_NAME.to_owned(), m),
+              None => add_inject_meta(inject, optional, svc.clone(), other.clone()),
+            };
           }
-          other => inject = add_inject_meta(inject, optional, svc.clone(), other.clone()),
         }
       }
     }
@@ -844,16 +861,12 @@ pub(crate) fn parse_decl_intercepts(decl: &ConfigValue) -> Result<InterceptBatch
   };
   let mut batch: Vec<(String, Arc<dyn Any + Send + Sync>)> = Vec::with_capacity(entries.len() * 2);
   for (svc, meta) in entries.iter().filter(|(s, m)| !s.is_empty() && !matches!(m, ConfigValue::Null)) {
-    match normalize_service_alias(svc) {
-      s if s == Fs::NAME => batch.push((Fs::NAME.to_owned(), Arc::new(parse_fs_intercept(meta).map_err(|e| ("INVALID_CONFIG", e.to_string()))?))),
-      s if s == LoggerService::NAME => batch.push((LoggerService::NAME.to_owned(), Arc::new(parse_logger_intercept(meta).map_err(|e| ("INVALID_CONFIG", e.to_string()))?))),
-      s if s == TEMPLATE_SERVICE_NAME => {
-        #[cfg(feature = "template")]
-        batch.push((TEMPLATE_SERVICE_NAME.to_owned(), Arc::new(parse_template_intercept(meta).map_err(|e| ("INVALID_CONFIG", e.to_string()))?)));
-        #[cfg(not(feature = "template"))]
-        return Err(("FEATURE_DISABLED", "built-in service `std:template` is not enabled in this build".into()));
-      }
-      _ => {
+    match parse_builtin_intercept(normalize_service_alias(svc), meta)? {
+      Some(BuiltinIntercept::Fs(m)) => batch.push((Fs::NAME.to_owned(), Arc::new(m))),
+      Some(BuiltinIntercept::Logger(m)) => batch.push((LoggerService::NAME.to_owned(), Arc::new(m))),
+      #[cfg(feature = "template")]
+      Some(BuiltinIntercept::Template(m)) => batch.push((TEMPLATE_SERVICE_NAME.to_owned(), Arc::new(m))),
+      None => {
         batch.push((svc.clone(), Arc::new(meta.clone())));
         batch.push((svc.clone(), Arc::new(Some(meta.clone()))));
       }

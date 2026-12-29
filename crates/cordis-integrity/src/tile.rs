@@ -182,24 +182,18 @@ pub trait MerkleTileStore: Send + Sync {
     self.write_tiles_with_data(&writes, data_tile.map(|d| (d.index, d.entries)))
   }
 }
+fn check_append_item<T: PartialEq>(prior: usize, items: &[T], trailing: &T, kind: &'static str, msg: &'static str) -> Result<(), IntegrityError> {
+  (prior.checked_add(1) == Some(items.len())).then_some(()).ok_or(IntegrityError::InvalidLength { kind, expected: prior.saturating_add(1), actual: items.len() })?;
+  (items[prior] == *trailing).then_some(()).ok_or_else(|| IntegrityError::Serialization(msg.into()))
+}
 fn validate_append_inputs(batch: &[TileAppend<'_>], data_tile: Option<DataTileAppend<'_>>) -> Result<(), IntegrityError> {
   for t in batch {
     validate_tile_coords(t.level, t.hashes.len())?;
-    (t.prior_width.checked_add(1) == Some(t.hashes.len())).then_some(()).ok_or(IntegrityError::InvalidLength {
-      kind: "merkle tile width",
-      expected: t.prior_width.saturating_add(1),
-      actual: t.hashes.len(),
-    })?;
-    (t.hashes[t.prior_width] == t.hash).then_some(()).ok_or_else(|| IntegrityError::Serialization("incremental tile append hash does not match trailing hash".into()))?;
+    check_append_item(t.prior_width, t.hashes, &t.hash, "merkle tile width", "incremental tile append hash does not match trailing hash")?;
   }
   if let Some(d) = data_tile {
     validate_tile_width(d.entries.len())?;
-    (d.prior_width.checked_add(1) == Some(d.entries.len())).then_some(()).ok_or(IntegrityError::InvalidLength {
-      kind: "data tile entries",
-      expected: d.prior_width.saturating_add(1),
-      actual: d.entries.len(),
-    })?;
-    (d.entries[d.prior_width] == *d.entry).then_some(()).ok_or_else(|| IntegrityError::Serialization("incremental data tile append entry does not match trailing entry".into()))?;
+    check_append_item(d.prior_width, d.entries, d.entry, "data tile entries", "incremental data tile append entry does not match trailing entry")?;
   }
   Ok(())
 }
@@ -212,15 +206,15 @@ fn tile_prefix_mismatch_err(path: String, is_full: bool, is_data: bool) -> Integ
   };
   IntegrityError::Io { path, message: message.into() }
 }
-fn check_tile_prefix_compatible(level: u8, index: u64, existing: &[Blake3Hash], incoming: &[Blake3Hash]) -> Result<(), IntegrityError> {
+fn check_prefix_compatible<T: PartialEq>(existing: &[T], incoming: &[T], path: Result<String, IntegrityError>, is_data: bool) -> Result<(), IntegrityError> {
   let cmp = existing.len().min(incoming.len());
-  (existing[..cmp] == incoming[..cmp])
-    .then_some(())
-    .ok_or_else(|| tile_prefix_mismatch_err(format_tile_path("", level, index, incoming.len()).unwrap_or_default(), existing.len() == TILE_WIDTH, false))
+  (existing[..cmp] == incoming[..cmp]).then_some(()).ok_or_else(|| tile_prefix_mismatch_err(path.unwrap_or_default(), existing.len() == TILE_WIDTH, is_data))
+}
+fn check_tile_prefix_compatible(level: u8, index: u64, existing: &[Blake3Hash], incoming: &[Blake3Hash]) -> Result<(), IntegrityError> {
+  check_prefix_compatible(existing, incoming, format_tile_path("", level, index, incoming.len()), false)
 }
 fn check_data_prefix_compatible(index: u64, existing: &[LedgerEntry], incoming: &[LedgerEntry]) -> Result<(), IntegrityError> {
-  let cmp = existing.len().min(incoming.len());
-  (existing[..cmp] == incoming[..cmp]).then_some(()).ok_or_else(|| tile_prefix_mismatch_err(format_data_tile_path("", index, incoming.len()).unwrap_or_default(), existing.len() == TILE_WIDTH, true))
+  check_prefix_compatible(existing, incoming, format_data_tile_path("", index, incoming.len()), true)
 }
 fn coalesce_tile_batch<'a>(batch: &[TileWrite<'a>]) -> Result<Vec<TileWrite<'a>>, IntegrityError> {
   if batch.len() <= 1 {

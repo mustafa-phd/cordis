@@ -799,6 +799,20 @@ impl WasmHmr {
     let mut guard = cordis_core::lock::write(cache);
     evicted.into_iter().for_each(|k| _ = (guard.remove_path(&k), known.remove(&k)));
   }
+  fn apply_template_read(
+    cache: &std::sync::RwLock<cordis_template::TemplateCache>, service: Option<&Arc<cordis_template::TemplateService>>, key: PathBuf, full_path: &Path,
+    read_res: Result<&str, (std::io::ErrorKind, &str)>, known: &mut HashSet<PathBuf>, errors: &mut Vec<ReloadError>,
+  ) -> bool {
+    match read_res {
+      Ok(src) => match Self::reload_template_entry(cache, service, &key, src) {
+        Ok(()) => _ = known.insert(key),
+        Err(err) => errors.push(Self::template_compile_error(&key, full_path, err.to_string())),
+      },
+      Err((std::io::ErrorKind::NotFound, _)) => return true,
+      Err((_, err)) => errors.push(Self::template_compile_error(&key, full_path, format!("failed to read template: {err}"))),
+    }
+    false
+  }
   fn restore_evicted_templates(
     cache: &std::sync::RwLock<cordis_template::TemplateCache>, service: Option<&Arc<cordis_template::TemplateService>>, scan_roots: &[PathBuf], max_source_bytes: usize, known: &mut HashSet<PathBuf>,
     errors: &mut Vec<ReloadError>,
@@ -812,16 +826,10 @@ impl WasmHmr {
       for (rel, full_path) in crate::runtime::collect_template_paths_in_dir(&canon_root, &anchor, max_art) {
         disk_paths.insert(rel.clone());
         disk_paths.insert(full_path.clone());
-        match cordis_fs::read_bounded_string_in_dir(&anchor, &rel, &full_path, max_source_bytes) {
-          Ok(src) => match Self::reload_template_entry(cache, service, &rel, &src) {
-            Ok(()) => _ = known.insert(rel),
-            Err(err) => errors.push(Self::template_compile_error(&rel, &full_path, err.to_string())),
-          },
-          Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            disk_paths.remove(&rel);
-            disk_paths.remove(&full_path);
-          }
-          Err(err) => errors.push(Self::template_compile_error(&rel, &full_path, format!("failed to read template: {err}"))),
+        let read_res = cordis_fs::read_bounded_string_in_dir(&anchor, &rel, &full_path, max_source_bytes).map_err(|e| (e.kind(), e.to_string()));
+        let missing = Self::apply_template_read(cache, service, rel.clone(), &full_path, read_res.as_deref().map_err(|(k, s)| (*k, s.as_str())), known, errors);
+        if missing {
+          _ = (disk_paths.remove(&rel), disk_paths.remove(&full_path));
         }
       }
     }
@@ -877,13 +885,8 @@ impl WasmHmr {
               Err(err) => Err(err.clone()),
             }
           });
-          match read_res {
-            Ok(source) => match Self::reload_template_entry(&cache, service.as_ref(), &key, source) {
-              Ok(()) => _ = known.insert(key),
-              Err(err) => errors.push(Self::template_compile_error(&key, path, err.to_string())),
-            },
-            Err((std::io::ErrorKind::NotFound, _)) => _ = (cordis_core::lock::write(&cache).remove_path(&key), known.remove(&key)),
-            Err((_, err)) => errors.push(Self::template_compile_error(&key, path, format!("failed to read template: {err}"))),
+          if Self::apply_template_read(&cache, service.as_ref(), key.clone(), path, read_res.as_deref().map_err(|(k, s)| (*k, s.as_str())), &mut known, &mut errors) {
+            _ = (cordis_core::lock::write(&cache).remove_path(&key), known.remove(&key));
           }
         }
         needs_dir_recovery

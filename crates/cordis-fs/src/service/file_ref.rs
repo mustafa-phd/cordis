@@ -63,16 +63,9 @@ impl Clone for OpenedFile {
 fn checked_seek(base: u64, delta: i64) -> io::Result<u64> {
   base.checked_add_signed(delta).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid seek to a negative or overflowing position"))
 }
-fn write_buf_hash(buf: &[u8]) -> u64 {
-  let mut h = FastHasher::default();
-  h.write(buf);
-  h.finish()
-}
 fn write_slices_hash(bufs: &[IoSlice<'_>]) -> u64 {
   let mut h = FastHasher::default();
-  for b in bufs {
-    h.write(b);
-  }
+  bufs.iter().for_each(|b| h.write(b));
   h.finish()
 }
 fn scatter_into(bufs: &mut [IoSliceMut<'_>], chunks: Vec<Vec<u8>>) -> usize {
@@ -252,58 +245,56 @@ impl AsyncRead for OpenedFile {
     Poll::Ready(Ok(n))
   }
 }
-impl AsyncWrite for OpenedFile {
-  fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-    let (this, mut buf_hash) = (self.get_mut(), None);
+impl OpenedFile {
+  fn poll_write_inner(
+    &mut self, cx: &mut Context<'_>, total_len: usize, hash_fn: impl FnOnce() -> u64, make_fut: impl FnOnce(Arc<dyn FileHandle>, bool, u64) -> BoxFuture<'static, FsResult<(usize, u64)>>,
+  ) -> Poll<io::Result<usize>> {
+    let (mut buf_hash, mut hash_fn, mut make_fut) = (None, Some(hash_fn), Some(make_fut));
     let res = loop {
-      if let IoState::Write { len, hash, fut } = this.state_mut() {
-        if !buf.is_empty() && *len == buf.len() && *hash == *buf_hash.get_or_insert_with(|| write_buf_hash(buf)) {
+      if let IoState::Write { len, hash, fut } = self.state_mut() {
+        if total_len > 0 && *len == total_len && *hash == *buf_hash.get_or_insert_with(|| hash_fn.take().unwrap()()) {
           break ready!(fut.as_mut().poll(cx));
         }
-        ready!(this.poll_drain_write(cx))?;
+        ready!(self.poll_drain_write(cx))?;
       } else {
-        *this.state_mut() = IoState::Idle;
+        *self.state_mut() = IoState::Idle;
       }
-      let handle = this.inner.active_for(this.inner.can_write, "writing")?;
-      if buf.is_empty() {
-        return Poll::Ready(Ok(0));
-      }
-      let hash = *buf_hash.get_or_insert_with(|| write_buf_hash(buf));
-      let (append, offset, data) = (this.inner.append, this.cursor, buf.to_vec());
-      let fut: BoxFuture<'static, FsResult<(usize, u64)>> =
-        Box::pin(async move { if append { handle.append_write(offset, data).await } else { handle.write_at(offset, data).await.map(|n| (n, offset.saturating_add(n as u64))) } });
-      *this.state_mut() = IoState::Write { len: buf.len(), hash, fut };
-    };
-    *this.state_mut() = IoState::Idle;
-    let (n, next_cursor) = res?;
-    (this.cursor = next_cursor, Poll::Ready(Ok(n.min(buf.len())))).1
-  }
-  fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
-    let (this, mut buf_hash) = (self.get_mut(), None);
-    let total_len: usize = bufs.iter().map(|b| b.len()).fold(0, usize::saturating_add);
-    let res = loop {
-      if let IoState::Write { len, hash, fut } = this.state_mut() {
-        if total_len > 0 && *len == total_len && *hash == *buf_hash.get_or_insert_with(|| write_slices_hash(bufs)) {
-          break ready!(fut.as_mut().poll(cx));
-        }
-        ready!(this.poll_drain_write(cx))?;
-      } else {
-        *this.state_mut() = IoState::Idle;
-      }
-      let handle = this.inner.active_for(this.inner.can_write, "writing")?;
+      let handle = self.inner.active_for(self.inner.can_write, "writing")?;
       if total_len == 0 {
         return Poll::Ready(Ok(0));
       }
-      let hash = *buf_hash.get_or_insert_with(|| write_slices_hash(bufs));
-      let (append, offset) = (this.inner.append, this.cursor);
-      let data: Vec<Vec<u8>> = bufs.iter().filter(|b| !b.is_empty()).map(|b| b.to_vec()).collect();
-      let fut: BoxFuture<'static, FsResult<(usize, u64)>> =
-        Box::pin(async move { if append { handle.append_write_vectored(offset, data).await } else { handle.write_vectored_at(offset, data).await.map(|n| (n, offset.saturating_add(n as u64))) } });
-      *this.state_mut() = IoState::Write { len: total_len, hash, fut };
+      let hash = *buf_hash.get_or_insert_with(|| hash_fn.take().unwrap()());
+      let fut = make_fut.take().unwrap()(handle, self.inner.append, self.cursor);
+      *self.state_mut() = IoState::Write { len: total_len, hash, fut };
     };
-    *this.state_mut() = IoState::Idle;
+    *self.state_mut() = IoState::Idle;
     let (n, next_cursor) = res?;
-    (this.cursor = next_cursor, Poll::Ready(Ok(n.min(total_len)))).1
+    (self.cursor = next_cursor, Poll::Ready(Ok(n.min(total_len)))).1
+  }
+}
+impl AsyncWrite for OpenedFile {
+  fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    self.get_mut().poll_write_inner(
+      cx,
+      buf.len(),
+      || write_slices_hash(&[IoSlice::new(buf)]),
+      |handle, append, offset| {
+        let data = buf.to_vec();
+        Box::pin(async move { if append { handle.append_write(offset, data).await } else { handle.write_at(offset, data).await.map(|n| (n, offset.saturating_add(n as u64))) } })
+      },
+    )
+  }
+  fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
+    let total_len: usize = bufs.iter().map(|b| b.len()).fold(0, usize::saturating_add);
+    self.get_mut().poll_write_inner(
+      cx,
+      total_len,
+      || write_slices_hash(bufs),
+      |handle, append, offset| {
+        let data: Vec<Vec<u8>> = bufs.iter().filter(|b| !b.is_empty()).map(|b| b.to_vec()).collect();
+        Box::pin(async move { if append { handle.append_write_vectored(offset, data).await } else { handle.write_vectored_at(offset, data).await.map(|n| (n, offset.saturating_add(n as u64))) } })
+      },
+    )
   }
   fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     self.get_mut().poll_unit(cx, false)

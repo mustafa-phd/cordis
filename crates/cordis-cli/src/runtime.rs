@@ -128,8 +128,11 @@ async fn boot_blocking<T: Send + 'static>(label: &'static str, f: impl FnOnce() 
 fn pn<T: Send + Sync + 'static>(ctx: &Context, k: &str, v: T) -> Result<(), CoreError> {
   ctx.provide_named(k, Arc::new(v)).map(|_| ())
 }
-fn decode_cv<T: Default + serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, String> {
+pub(crate) fn decode_cv<T: Default + serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, String> {
   if matches!(v, ConfigValue::Null) { Ok(T::default()) } else { crate::config::extract_config::<T>(v).map_err(|e| e.to_string()) }
+}
+fn emit_wasm_log<L: PartialEq>(logger: &Logger, levels: &[L; 5], level: L, target: &str, msg: String, fields: Vec<(String, String)>) {
+  emit_log(logger, target, levels.iter().position(|x| *x == level).unwrap_or(2) as u8, msg, fields);
 }
 impl StartupError {
   fn boot(e: impl fmt::Display) -> Self {
@@ -192,6 +195,30 @@ impl EnvReloadRegistry {
 type ParsedTemplateCfg = (cordis_template::TemplateConfig, Option<String>, Vec<(String, String, bool)>);
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32"), feature = "template"))]
 fn parse_template_plugin_config(v: &ConfigValue) -> Result<ParsedTemplateCfg, String> {
+  #[derive(serde::Deserialize)]
+  #[serde(untagged)]
+  enum RawTarget {
+    Str(String),
+    Obj {
+      template: String,
+      #[serde(default)]
+      stream: Option<bool>,
+    },
+  }
+  #[derive(serde::Deserialize)]
+  #[serde(deny_unknown_fields)]
+  struct RawItem {
+    path: String,
+    template: String,
+    #[serde(default)]
+    stream: Option<bool>,
+  }
+  #[derive(serde::Deserialize)]
+  #[serde(untagged)]
+  enum RawRoutes {
+    Map(BTreeMap<String, RawTarget>),
+    List(Vec<RawItem>),
+  }
   let false = matches!(v, ConfigValue::Null) else { return Ok((cordis_template::TemplateConfig::default(), None, Vec::new())) };
   let obj = v.as_object_ref().ok_or_else(|| format!("expected object, got {}", v.kind()))?;
   let (mut dir_raw, mut routes_raw, mut rest) = (None::<&ConfigValue>, None::<&ConfigValue>, cordis_spec::ConfigObject::with_capacity(obj.len()));
@@ -215,12 +242,7 @@ fn parse_template_plugin_config(v: &ConfigValue) -> Result<ParsedTemplateCfg, St
     })
     .transpose()?;
   let mut routes = Vec::new();
-  if let Some(rv) = routes_raw.filter(|v| !matches!(v, ConfigValue::Null)) {
-    let parse_stream = |o: &cordis_spec::ConfigObject| match o.get("stream") {
-      None | Some(ConfigValue::Null) => Ok(false),
-      Some(ConfigValue::Bool(b)) => Ok(*b),
-      Some(other) => Err(format!("template route `stream` must be a boolean, got {}", other.kind())),
-    };
+  if let Some(raw) = routes_raw.map(decode_cv::<Option<RawRoutes>>).transpose()?.flatten() {
     let mut push_route = |p: &str, tpl: &str, stream: bool| -> Result<(), String> {
       let (path, template) = (p.trim(), tpl.trim());
       ensure(!path.is_empty() && path.starts_with('/'), || format!("template route path `{p}` must start with `/`"))?;
@@ -228,20 +250,12 @@ fn parse_template_plugin_config(v: &ConfigValue) -> Result<ParsedTemplateCfg, St
       routes.push((path.to_owned(), template.to_owned(), stream));
       Ok(())
     };
-    match rv {
-      ConfigValue::Object(m) => m.iter().try_for_each(|(p, t)| match t {
-        ConfigValue::String(tpl) => push_route(p, tpl, false),
-        ConfigValue::Object(o) => push_route(p, o.get("template").and_then(ConfigValue::as_str).ok_or_else(|| "template route missing string `template`".to_owned())?, parse_stream(o)?),
-        other => Err(format!("template route target must be string or object, got {}", other.kind())),
+    match raw {
+      RawRoutes::Map(m) => m.into_iter().try_for_each(|(p, t)| match t {
+        RawTarget::Str(tpl) => push_route(&p, &tpl, false),
+        RawTarget::Obj { template, stream } => push_route(&p, &template, stream.unwrap_or(false)),
       })?,
-      ConfigValue::Array(xs) => xs.iter().try_for_each(|item| {
-        let o = item.as_object_ref().ok_or_else(|| format!("template route item must be an object, got {}", item.kind()))?;
-        o.iter().find(|(k, _)| !matches!(k.as_str(), "path" | "template" | "stream")).map_or(Ok(()), |(k, _)| Err(format!("unknown field `{k}` in template route")))?;
-        let p = o.get("path").and_then(ConfigValue::as_str).ok_or_else(|| "template route missing string `path`".to_owned())?;
-        let tpl = o.get("template").and_then(ConfigValue::as_str).ok_or_else(|| "template route missing string `template`".to_owned())?;
-        push_route(p, tpl, parse_stream(o)?)
-      })?,
-      other => return Err(format!("template `routes` must be a map or list, got {}", other.kind())),
+      RawRoutes::List(xs) => xs.into_iter().try_for_each(|r| push_route(&r.path, &r.template, r.stream.unwrap_or(false)))?,
     }
   }
   Ok((config, dir, routes))
@@ -374,14 +388,6 @@ fn preload_templates_from_dir(svc: &cordis_template::TemplateService, root: &Pat
   }
   (ok_paths, errors)
 }
-#[cfg(feature = "template")]
-fn format_confine_error(label: &str, base: &Path, err: ConfineError) -> String {
-  match err {
-    ConfineError::BaseIo(io) => format!("{label}: failed to resolve base directory `{}`: {io}", base.display()),
-    ConfineError::TargetIo(io) => format!("{label}: {io}"),
-    ConfineError::Escapes => format!("{label} escapes base directory `{}`", base.display()),
-  }
-}
 pub fn register_builtin_components_with_wasm_loader(map: &ComponentMap, deps: BuiltinComponentDeps) {
   register_builtin_components_internal(map, deps, None);
 }
@@ -463,7 +469,15 @@ fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinCompone
               let dir = match (tpl_base_dir, parsed_dir) {
                 (Some(base), Some(sub)) => {
                   let cb = std::fs::canonicalize(&base).map_err(|e| ce("@cordisjs/template dir", format!("template base dir `{}`: {e}", base.display())))?;
-                  canonicalize_under_canon_root(&cb, &base.join(&sub), true).map_err(|e| ce("@cordisjs/template dir", format_confine_error(&format!("template dir `{sub}`"), &base, e)))?
+                  canonicalize_under_canon_root(&cb, &base.join(&sub), true).map_err(|e| {
+                    ce(
+                      "@cordisjs/template dir",
+                      match e {
+                        ConfineError::Escapes => format!("template dir `{sub}` escapes base directory `{}`", base.display()),
+                        ConfineError::BaseIo(io) | ConfineError::TargetIo(io) => format!("template dir `{sub}`: {io}"),
+                      },
+                    )
+                  })?
                 }
                 (Some(base), None) => std::fs::canonicalize(&base).unwrap_or(base),
                 (None, Some(sub)) => std::fs::canonicalize(&sub).unwrap_or_else(|_| PathBuf::from(sub)),
@@ -686,8 +700,7 @@ impl NativeRuntime {
     let sink_logger = logger.clone();
     let log_sink: cordis_package_wasm::WasmLogSink = Arc::new(move |plugin, level, msg| {
       use cordis_package_wasm::WasmLogLevel::*;
-      let lvl = [Error, Warn, Info, Debug, Trace].iter().position(|&x| x == level).unwrap_or(2) as u8;
-      emit_log(&sink_logger, plugin, lvl, msg.to_owned(), Vec::new());
+      emit_wasm_log(&sink_logger, &[Error, Warn, Info, Debug, Trace], level, plugin, msg.to_owned(), Vec::new());
     });
     #[cfg(any(feature = "http", feature = "server"))]
     let allow_loopback_http = config.allow_loopback_http;
@@ -1070,8 +1083,7 @@ fn register_wasm_rpc_bridges(
   let lt = logger.clone();
   let log_svc = wasm_bridges::logger_rpc_service_with_sink(move |e| {
     use ws::logger::LogLevel::*;
-    let lvl = [Error, Warn, Info, Debug, Trace].iter().position(|&x| x == e.level).unwrap_or(2) as u8;
-    emit_log(&lt, &e.target, lvl, e.message, e.fields);
+    emit_wasm_log(&lt, &[Error, Warn, Info, Debug, Trace], e.level, &e.target, e.message, e.fields);
   });
   pn(ctx, ws::SERVICE_LOGGER, log_svc)?;
   let er = Arc::clone(&live_env);
