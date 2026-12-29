@@ -2888,3 +2888,77 @@ fn property_names_json_schema_collision_wrapping() {
   let leaf = &mid.get("allOf").and_then(ConfigValue::as_array).expect("mid allOf")[0];
   assert_eq!(leaf.get("propertyNames").and_then(|v| v.get("minLength")), Some(&cfg_val!(2)));
 }
+
+#[test]
+fn combinator_per_variant_step_budget_and_kind_bucketed_union_dispatch() {
+  let uri_rule = || SchemaType::string_format(StringFormat::Uri);
+  let seven_one_of = || SchemaType::one_of(["a0", "a1", "a2", "a3", "a4", "a5", "a6"]);
+
+  // 1. AllOf of 4,000 StringRule URI validators against an 8,000-string array fails fast with StepBudget
+  let all_of_uris = SchemaType::array(SchemaType::all_of((0..4_000).map(|_| uri_rule()).collect::<Vec<_>>())).build();
+  let all_of_uris_c = all_of_uris.compile();
+  let uris_8k = ConfigValue::Array((0..8_000).map(|_| cfg_val!("https://example.com/resource")).collect());
+  assert_err_contains(all_of_uris.validate(&uris_8k), "step budget exceeded");
+  assert_err_contains(all_of_uris.resolve(&uris_8k), "step budget exceeded");
+  assert_err_contains(all_of_uris_c.validate(&uris_8k), "step budget exceeded");
+  assert_err_contains(all_of_uris_c.resolve(&uris_8k), "step budget exceeded");
+
+  // Exercise AllOf M::RESOLVE (try_fold) branch directly with has_defaults == true
+  let mut all_of_def_vars: Vec<SchemaType> = vec![SchemaType::object().field_with_default("d", s_int(), cfg_val!(1)).lenient().build()];
+  all_of_def_vars.extend((0..3_900).map(|_| SchemaType::object().lenient().build()));
+  let all_of_def = SchemaType::array(SchemaType::all_of(all_of_def_vars)).build();
+  let all_of_def_c = all_of_def.compile();
+  let objs_10 = ConfigValue::Array((0..10).map(|_| cfg_val!({})).collect());
+  assert_err_contains(all_of_def.validate(&objs_10), "step budget exceeded");
+  assert_err_contains(all_of_def.resolve(&objs_10), "step budget exceeded");
+  assert_err_contains(all_of_def_c.validate(&objs_10), "step budget exceeded");
+  assert_err_contains(all_of_def_c.resolve(&objs_10), "step budget exceeded");
+
+  // 2. Union and OneOf of 4,000 7-item one_of rules against an 8,000-string array fail fast with StepBudget
+  let mut union_vars: Vec<SchemaType> = (0..3_999).map(|_| seven_one_of()).collect();
+  union_vars.push(SchemaType::one_of(["b0", "b1", "b2", "b3", "b4", "b5", "target"]));
+  let union_one_of = SchemaType::array(SchemaType::union(union_vars.clone())).build();
+  let oneof_one_of = SchemaType::array(SchemaType::from(SchemaKind::OneOf { variants: union_vars })).build();
+  let target_8k = ConfigValue::Array((0..8_000).map(|_| cfg_val!("target")).collect());
+  for schema in [&union_one_of, &oneof_one_of] {
+    let c = schema.compile();
+    assert_err_contains(schema.validate(&target_8k), "step budget exceeded");
+    assert_err_contains(schema.resolve(&target_8k), "step budget exceeded");
+    assert_err_contains(c.validate(&target_8k), "step budget exceeded");
+    assert_err_contains(c.resolve(&target_8k), "step budget exceeded");
+  }
+
+  // union_none diagnostic re-evaluation also enforces StepBudget when remaining steps run out during error formatting
+  let eight_rules = SchemaType::array(SchemaType::union((0..8).map(|i| SchemaType::one_of([format!("k{i}")])).collect::<Vec<_>>())).build();
+  let mut near_limit: Vec<ConfigValue> = (0..8_186).map(|_| cfg_val!("k0")).collect();
+  near_limit.push(cfg_val!("miss"));
+  assert_err_contains(eight_rules.validate(&ConfigValue::Array(near_limit)), "step budget exceeded");
+
+  // 3. Mixed-kind untagged Union (3,998 Integer + 2 String) validated against 8,000-string array completes in O(1) per element
+  let mut mixed_vars: Vec<SchemaType> = (0..3_998).map(|_| s_ir(Some(0), Some(10))).collect();
+  mixed_vars.push(SchemaType::one_of(["alpha", "beta"]));
+  mixed_vars.push(SchemaType::one_of(["gamma", "delta"]));
+  let mixed_union = SchemaType::array(SchemaType::union(mixed_vars.clone())).build();
+  let mixed_union_c = mixed_union.compile();
+  let alpha_8k = ConfigValue::Array((0..8_000).map(|_| cfg_val!("alpha")).collect());
+  assert!(mixed_union.validate(&alpha_8k).is_ok());
+  assert!(mixed_union_c.validate(&alpha_8k).is_ok());
+  assert!(mixed_union_c.resolve(&alpha_8k).is_ok());
+
+  // Second String bucket variant also dispatches without scanning the 3,998 Integer variants
+  let gamma_4k = ConfigValue::Array((0..4_000).map(|_| cfg_val!("gamma")).collect());
+  assert!(mixed_union_c.validate(&gamma_4k).is_ok());
+
+  // Non-matching kind (boolean) short-circuits in O(1) via all_mask without scanning any of the 4,000 variants
+  let mixed_single = SchemaType::union(mixed_vars);
+  let mixed_single_c = mixed_single.compile();
+  assert_err_contains(mixed_single_c.validate(&cfg_val!(true)), "no union variant matched a boolean");
+  assert_err_contains(mixed_single_c.validate(&cfg_val!("zzz")), "no union variant matched a string");
+
+  // 4. Preserve OneOf multi-match diagnostics and normal union_none errors within MAX_EVAL_STEPS
+  let small_oneof = SchemaType::from(SchemaKind::OneOf { variants: vec![s_ir(Some(0), Some(10)), s_ir(Some(5), Some(20)), SchemaType::one_of(["x"]), SchemaType::one_of(["x", "y"])] });
+  assert_compiled_parity(&small_oneof, &[cfg_val!(2), cfg_val!(7), cfg_val!(15), cfg_val!(99), cfg_val!("x"), cfg_val!("y"), cfg_val!("z"), cfg_val!(false)]);
+  assert_err_contains(small_oneof.validate(&cfg_val!("x")), "matched more than one oneOf variant for a string");
+  assert_err_contains(small_oneof.validate(&cfg_val!(7)), "matched more than one oneOf variant for a number");
+  assert_err_contains(small_oneof.validate(&cfg_val!(false)), "no union variant matched a boolean");
+}

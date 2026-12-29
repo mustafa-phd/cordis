@@ -480,8 +480,10 @@ pub struct CompiledSchema {
   bitmasks: Vec<u64>,
   fields: Vec<CompiledField>,
   defaults: Vec<(u32, ConfigValue, u8)>,
-  unions: Vec<(Span, bool, u8, [u32; 6], u32)>,
+  unions: Vec<(Span, bool, u8, [u32; 6], u32, u32)>,
   union_tags: Vec<(Span, u64, CompiledStrSet)>,
+  union_buckets: Vec<[Span; 6]>,
+  union_bucket_vars: Vec<u32>,
   variants: Vec<(u32, u8)>,
   str_rules: Vec<(usize, usize, Option<StringFormat>, Option<CompiledStrSet>)>,
   vals: Vec<ConfigValue>,
@@ -602,6 +604,17 @@ impl CompiledSchema {
       self.variants[s..e].iter_mut().for_each(|(v, vm)| (*vm, twice, all) = (masks[*v as usize], twice | (all & masks[*v as usize]), all | masks[*v as usize]));
       u.2 = all;
       u.3 = std::array::from_fn(|k| (((all & !twice) & (1u8 << k)) != 0).then(|| self.variants[s..e].iter().find_map(|&(v, m)| ((m & (1u8 << k)) != 0).then_some(v))).flatten().unwrap_or(NO_IDX));
+      if twice != 0 {
+        let buckets = std::array::from_fn(|k| {
+          if (twice & (1u8 << k)) == 0 {
+            return (0, 0);
+          }
+          let bs = self.union_bucket_vars.len() as u32;
+          self.union_bucket_vars.extend(self.variants[s..e].iter().filter_map(|&(v, m)| ((m & (1u8 << k)) != 0).then_some(v)));
+          (bs, self.union_bucket_vars.len() as u32)
+        });
+        u.5 = push_idx(&mut self.union_buckets, buckets);
+      }
     }
   }
   fn propagate_has_defaults(&mut self) {
@@ -717,7 +730,7 @@ impl CompiledSchema {
         });
         let fm = if tag_idx != NO_IDX { 32 } else { 0 };
         let (vspan, any_def) = self.compile_variants(variants, depth + 1, fm, defs, hr)?;
-        (CompiledNode::Union(push_idx(&mut self.unions, (vspan, matches!(schema.kind(), SchemaKind::OneOf { .. }), fm, [NO_IDX; 6], tag_idx))), any_def)
+        (CompiledNode::Union(push_idx(&mut self.unions, (vspan, matches!(schema.kind(), SchemaKind::OneOf { .. }), fm, [NO_IDX; 6], tag_idx, NO_IDX))), any_def)
       }
       SchemaKind::AllOf { variants } => self.compile_variants(variants, depth + 1, 63, defs, hr).map(|(v, hd)| (CompiledNode::AllOf(v), hd))?,
       SchemaKind::Tuple { prefix_items, rest, min_items, max_items, unique_items, contains, min_contains, max_contains } => {
@@ -1039,19 +1052,22 @@ impl CompiledSchema {
           (leaf, ld) = (i, ld + 1);
         }
         reasons.push(("$".into(), format!("expected {}, got {}", if ld >= MAX_SCHEMA_DEPTH { "schema" } else { self.node_name(leaf) }, v.kind())));
-      } else if let Err(raw) = self.eval_node::<false, M>(var, v, d + 1, steps) {
-        if raw.is_fatal() {
-          return Err(raw);
+      } else {
+        consume_step(steps)?;
+        if let Err(raw) = self.eval_node::<false, M>(var, v, d + 1, steps) {
+          if raw.is_fatal() {
+            return Err(raw);
+          }
+          let e = into_schema_error(self, raw);
+          reasons.push((e.path, e.message));
         }
-        let e = into_schema_error(self, raw);
-        reasons.push((e.path, e.message));
       }
     }
     Err(EvalErr::Mismatch(Some(Box::new((Vec::new(), ErrBody::Union(v.kind(), reasons, vs.len()))))))
   }
   fn eval_union<const SILENT: bool, M: EvalMode, A: Annotator>(&self, uid: u32, v: &ConfigValue, d: usize, steps: &mut usize, ann: &mut A) -> Result<M, EvalErr> {
     consume_step(steps)?;
-    let ((vspan, exclusive, all_mask, unique_by_kind, tag_idx), cd) = (&self.unions[uid as usize], d + 1);
+    let ((vspan, exclusive, all_mask, unique_by_kind, tag_idx, buckets_idx), cd) = (&self.unions[uid as usize], d + 1);
     let try_m = |var: u32, steps: &mut usize, a: &mut A| -> Result<M, EvalErr> {
       if !A::ACTIVE && !M::RESOLVE { self.eval_val::<true>(var, v, cd, steps).map(|()| M::default()) } else { self.eval_node_ann::<true, M, A>(var, v, cd, steps, a) }
     };
@@ -1105,14 +1121,21 @@ impl CompiledSchema {
         Err(_) => self.union_none::<SILENT, M>(*vspan, v, d, steps),
       };
     }
-    let (vbit, mut matched, mut merged) = (1u8 << kidx, None::<M>, A::default());
-    for &(var, _) in self.variant_slice(*vspan).iter().filter(|&&(_, m)| at_limit || ((*all_mask & vbit) != 0 && (m & vbit) != 0)) {
+    let vbit = 1u8 << kidx;
+    if !at_limit && (*all_mask & vbit) == 0 {
+      return self.union_none::<SILENT, M>(*vspan, v, d, steps);
+    }
+    let (mut matched, mut merged) = (None::<M>, A::default());
+    let mut step_var = |idx: usize, var: u32, steps: &mut usize| -> Result<Option<M>, EvalErr> {
+      if idx > 0 {
+        consume_step(steps)?;
+      }
       let mut vb = A::default();
       if matched.is_none() {
         match try_m(var, steps, &mut vb) {
           Ok(m) => {
             if !A::ACTIVE && !*exclusive {
-              return Ok(m);
+              return Ok(Some(m));
             }
             matched = Some(m);
             merged.union_with(&vb);
@@ -1130,6 +1153,21 @@ impl CompiledSchema {
           }
           Err(e) if e.is_fatal() => return Err(e),
           Err(_) => {}
+        }
+      }
+      Ok(None)
+    };
+    if !at_limit && *buckets_idx != NO_IDX {
+      let (bs, be) = self.union_buckets[*buckets_idx as usize][kidx];
+      for (i, &var) in self.union_bucket_vars[bs as usize..be as usize].iter().enumerate() {
+        if let Some(m) = step_var(i, var, steps)? {
+          return Ok(m);
+        }
+      }
+    } else {
+      for (i, &(var, _)) in self.variant_slice(*vspan).iter().enumerate() {
+        if let Some(m) = step_var(i, var, steps)? {
+          return Ok(m);
         }
       }
     }
@@ -1246,17 +1284,17 @@ impl CompiledSchema {
           consume_step(steps)?;
           let mut local = A::default();
           if !M::RESOLVE {
-            self
-              .variant_slice(vspan)
-              .iter()
-              .try_for_each(|&(var, _)| if !A::ACTIVE { self.eval_val::<SILENT>(var, v, d + 1, steps) } else { self.eval_node_ann::<SILENT, (), A>(var, v, d + 1, steps, &mut local) })?;
+            self.variant_slice(vspan).iter().try_for_each(|&(var, _)| {
+              consume_step(steps)?;
+              if !A::ACTIVE { self.eval_val::<SILENT>(var, v, d + 1, steps) } else { self.eval_node_ann::<SILENT, (), A>(var, v, d + 1, steps, &mut local) }
+            })?;
             ann.union_with(&local);
             Ok(M::default())
           } else {
-            let res = self
-              .variant_slice(vspan)
-              .iter()
-              .try_fold(None::<ConfigValue>, |cur, &(var, _)| self.eval_node_ann::<SILENT, Option<ConfigValue>, A>(var, cur.as_ref().unwrap_or(v), d + 1, steps, &mut local).map(|o| o.or(cur)))?;
+            let res = self.variant_slice(vspan).iter().try_fold(None::<ConfigValue>, |cur, &(var, _)| {
+              consume_step(steps)?;
+              self.eval_node_ann::<SILENT, Option<ConfigValue>, A>(var, cur.as_ref().unwrap_or(v), d + 1, steps, &mut local).map(|o| o.or(cur))
+            })?;
             ann.union_with(&local);
             Ok(M::from_opt(res))
           }
