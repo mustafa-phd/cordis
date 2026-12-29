@@ -30,18 +30,6 @@ struct FallbackWalk {
 }
 impl WalkMode for FallbackWalk {
   const TRACK_NONCES: bool = true;
-  fn on_head(&mut self, v: Vec<Html>, _out: &mut String, _budget: &mut WalkBudget) -> Option<Vec<Html>> {
-    hoist_or_flatten_head(None, v)
-  }
-  fn on_root_attrs(&mut self, _is_body: bool, _attrs: Attrs, _out: &mut String, _budget: &mut WalkBudget) {}
-  fn on_head_tag(&mut self, _tag: &'static str, _ch: Vec<Html>, _out: &mut String, _budget: &mut WalkBudget) -> bool {
-    false
-  }
-  fn on_async<T: TmplSink>(
-    &mut self, fb_node: Option<Html>, _err_fb: Option<Box<Html>>, _content: SuspFut, _out: &mut String, _tmpl: &mut T, _budget: &mut WalkBudget,
-  ) -> Option<(Option<Html>, Option<u64>)> {
-    Some((fb_node, None))
-  }
   #[inline(always)]
   fn record_nonce_offset(&mut self, off: usize) {
     self.nonce_offsets.push(off);
@@ -94,11 +82,6 @@ impl WalkMode for PrerenderWalk<'_> {
     } else {
       false
     }
-  }
-  fn on_async<T: TmplSink>(
-    &mut self, fb_node: Option<Html>, _err_fb: Option<Box<Html>>, _content: SuspFut, _out: &mut String, _tmpl: &mut T, _budget: &mut WalkBudget,
-  ) -> Option<(Option<Html>, Option<u64>)> {
-    Some((fb_node, None))
   }
   fn on_postponed<T: TmplSink>(&mut self, key: Cow<'static, str>, fb: Html, err_fb: Option<Box<Html>>, out: &mut String, tmpl: &mut T, budget: &mut WalkBudget) -> Option<(Option<Html>, Option<u64>)> {
     if budget.in_rawtext() || self.slot_depth != 0 {
@@ -317,11 +300,9 @@ fn compute_ppr_mac(key: &PprKey, payload: &[u8]) -> [u8; 32] {
   *hasher.finalize().as_bytes()
 }
 
-fn validate_nonce_offsets(html: &str, offsets: &[usize], msg: &str) -> Result<(), SsrError> {
-  if !validate_script_style_nonce_offsets(html, offsets) {
-    return Err(SsrError::Codec(msg.into()));
-  }
-  Ok(())
+#[inline]
+fn codec_ensure(cond: bool, msg: &str) -> Result<(), SsrError> {
+  if cond { Ok(()) } else { Err(SsrError::Codec(msg.into())) }
 }
 
 impl_getters!(PostponedState {
@@ -337,51 +318,35 @@ impl_getters!(PostponedState {
 });
 impl PostponedState {
   pub fn validate(&self) -> Result<(), SsrError> {
-    if self.emitted_bytes != self.prelude.len() {
-      return Err(SsrError::Codec("invalid emitted_bytes in postponed state".into()));
-    }
-    if self.next_id != self.slots.len() as u64 {
-      return Err(SsrError::Codec("invalid next_id in postponed state".into()));
-    }
-    if !self.identifier_prefix.is_empty() && !is_valid_identifier_prefix(&self.identifier_prefix) {
-      return Err(SsrError::Codec("invalid identifier_prefix in postponed state".into()));
-    }
-    if self.head_keys.len() > DEFAULT_MAX_HEAD_ELEMENTS {
-      return Err(SsrError::Codec("head_keys limit exceeded in postponed state".into()));
-    }
+    codec_ensure(self.emitted_bytes == self.prelude.len(), "invalid emitted_bytes in postponed state")?;
+    codec_ensure(self.next_id == self.slots.len() as u64, "invalid next_id in postponed state")?;
+    codec_ensure(self.identifier_prefix.is_empty() || is_valid_identifier_prefix(&self.identifier_prefix), "invalid identifier_prefix in postponed state")?;
+    codec_ensure(self.head_keys.len() <= DEFAULT_MAX_HEAD_ELEMENTS, "head_keys limit exceeded in postponed state")?;
     let mut seen_head_keys: HashSet<&HeadKey> = HashSet::with_capacity(self.head_keys.len());
     for key in &self.head_keys {
-      if !key.is_normalized() || !seen_head_keys.insert(key) {
-        return Err(SsrError::Codec("invalid or duplicate head_key in postponed state".into()));
-      }
+      codec_ensure(key.is_normalized() && seen_head_keys.insert(key), "invalid or duplicate head_key in postponed state")?;
     }
-    validate_nonce_offsets(&self.prelude, &self.nonce_offsets, "invalid nonce offset in postponed state")?;
+    codec_ensure(validate_script_style_nonce_offsets(&self.prelude, &self.nonce_offsets), "invalid nonce offset in postponed state")?;
     let mut seen_keys: HashSet<&str> = HashSet::with_capacity(self.slots.len());
     let mut spans: Vec<(usize, usize)> = Vec::with_capacity(self.slots.len());
     for (idx, slot) in self.slots.iter().enumerate() {
-      if slot.id != idx as u64 || usize::try_from(slot.id).is_err() {
-        return Err(SsrError::Codec("invalid slot index in postponed state".into()));
-      }
+      codec_ensure(slot.id == idx as u64 && usize::try_from(slot.id).is_ok(), "invalid slot index in postponed state")?;
       if !seen_keys.insert(slot.key.as_str()) {
         return Err(SsrError::Codec(format!("duplicate postponed slot key in postponed state: {}", slot.key)));
       }
       let (s, e) = slot.prelude_span;
-      if s >= e || e > self.prelude.len() || !self.prelude.is_char_boundary(s) || !self.prelude.is_char_boundary(e) {
-        return Err(SsrError::Codec("invalid prelude_span in postponed state".into()));
-      }
+      codec_ensure(s < e && e <= self.prelude.len() && self.prelude.is_char_boundary(s) && self.prelude.is_char_boundary(e), "invalid prelude_span in postponed state")?;
       spans.push((s, e));
       if let Some(ref fb) = slot.error_fallback_html {
-        validate_nonce_offsets(fb, &slot.error_fallback_nonce_offsets, "invalid error fallback nonce offset in postponed state")?;
-      } else if !slot.error_fallback_nonce_offsets.is_empty() || slot.error_fallback_has_island {
-        return Err(SsrError::Codec("invalid error fallback metadata in postponed state".into()));
+        codec_ensure(validate_script_style_nonce_offsets(fb, &slot.error_fallback_nonce_offsets), "invalid error fallback nonce offset in postponed state")?;
+      } else {
+        codec_ensure(slot.error_fallback_nonce_offsets.is_empty() && !slot.error_fallback_has_island, "invalid error fallback metadata in postponed state")?;
       }
     }
     if spans.len() > 1 {
       spans.sort_unstable_by_key(|&(s, _)| s);
       for w in spans.windows(2) {
-        if w[0].1 > w[1].0 {
-          return Err(SsrError::Codec("overlapping prelude_span in postponed state".into()));
-        }
+        codec_ensure(w[0].1 <= w[1].0, "overlapping prelude_span in postponed state")?;
       }
     }
     if !spans.is_empty() && !self.nonce_offsets.is_empty() {
@@ -390,15 +355,11 @@ impl PostponedState {
         while si < spans.len() && spans[si].1 < off {
           si += 1;
         }
-        if si < spans.len() && off >= spans[si].0 && off <= spans[si].1 {
-          return Err(SsrError::Codec("nonce offset falls inside prelude_span in postponed state".into()));
-        }
+        codec_ensure(!(si < spans.len() && off >= spans[si].0 && off <= spans[si].1), "nonce offset falls inside prelude_span in postponed state")?;
       }
     }
     for hdr in &self.link_headers {
-      if hdr.len() > DEFAULT_MAX_HEADER_VALUE_BYTES || !is_valid_http_field_value(hdr) || !is_valid_same_origin_link_header(hdr) {
-        return Err(SsrError::Codec("invalid link header in postponed state".into()));
-      }
+      codec_ensure(hdr.len() <= DEFAULT_MAX_HEADER_VALUE_BYTES && is_valid_http_field_value(hdr) && is_valid_same_origin_link_header(hdr), "invalid link header in postponed state")?;
     }
     Ok(())
   }
@@ -443,23 +404,13 @@ impl PostponedState {
   /// Verifies the keyed BLAKE3 MAC envelope in constant time before decoding and validating the state
   /// with an explicit `postcard` payload byte limit.
   pub fn from_signed_bytes_with_limit(bytes: &[u8], ring: &PprKeyRing, max_bytes: usize) -> Result<Self, SsrError> {
-    if bytes.len() < PPR_ENVELOPE_HEADER_LEN {
-      return Err(SsrError::Codec("truncated signed postponed state envelope".into()));
-    }
-    if bytes[0] != PPR_ENVELOPE_VERSION {
-      return Err(SsrError::Codec("unsupported signed postponed state version".into()));
-    }
+    codec_ensure(bytes.len() >= PPR_ENVELOPE_HEADER_LEN, "truncated signed postponed state envelope")?;
+    codec_ensure(bytes[0] == PPR_ENVELOPE_VERSION, "unsupported signed postponed state version")?;
     let payload = &bytes[PPR_ENVELOPE_HEADER_LEN..];
-    if payload.len() > max_bytes {
-      return Err(SsrError::Codec("signed postponed state exceeds size limit".into()));
-    }
-    let Ok(tag): Result<[u8; 32], _> = bytes[1..PPR_ENVELOPE_HEADER_LEN].try_into() else {
-      return Err(SsrError::Codec("invalid signed postponed state header".into()));
-    };
+    codec_ensure(payload.len() <= max_bytes, "signed postponed state exceeds size limit")?;
+    let tag: [u8; 32] = bytes[1..PPR_ENVELOPE_HEADER_LEN].try_into().map_err(|_| SsrError::Codec("invalid signed postponed state header".into()))?;
     let mac_ok = std::iter::once(&ring.primary).chain(ring.fallbacks.iter()).fold(false, |acc, k| acc | constant_time_eq_32(&compute_ppr_mac(k, payload), &tag));
-    if !mac_ok {
-      return Err(SsrError::Codec("invalid postponed state signature".into()));
-    }
+    codec_ensure(mac_ok, "invalid postponed state signature")?;
     Self::from_bytes_with_limit(payload, max_bytes)
   }
   #[inline]
@@ -502,34 +453,16 @@ impl PostponedSlots {
   }
 }
 
-fn shift_pos(pos: usize, start: usize, old_len: usize, new_len: usize) -> usize {
-  if pos >= start + old_len { pos - old_len + new_len } else { pos }
-}
-fn shift_offsets(offsets: &mut [usize], start: usize, old_len: usize, new_len: usize) {
-  for off in offsets {
-    *off = shift_pos(*off, start, old_len, new_len);
-  }
-}
-fn shift_spans(slots: &mut [PostponedSlot], start: usize, old_len: usize, new_len: usize) {
-  for slot in slots {
-    slot.prelude_span = (shift_pos(slot.prelude_span.0, start, old_len, new_len), shift_pos(slot.prelude_span.1, start, old_len, new_len));
-  }
+fn shift_region(offsets: &mut [usize], slots: &mut [PostponedSlot], s: usize, old_len: usize, new_len: usize) {
+  let shift = |p: usize| if p >= s + old_len { p - old_len + new_len } else { p };
+  offsets.iter_mut().for_each(|o| *o = shift(*o));
+  slots.iter_mut().for_each(|sl| sl.prelude_span = (shift(sl.prelude_span.0), shift(sl.prelude_span.1)));
 }
 fn add_span_base(slots: &mut [PostponedSlot], base: usize) {
-  for slot in slots {
-    slot.prelude_span = (slot.prelude_span.0 + base, slot.prelude_span.1 + base);
-  }
+  slots.iter_mut().for_each(|sl| sl.prelude_span = (sl.prelude_span.0 + base, sl.prelude_span.1 + base));
 }
 fn map_body_pos_through_splices(pos: usize, splices: &[(usize, usize, &str, bool)]) -> usize {
-  let mut delta = 0isize;
-  for &(s, e, rep, _) in splices {
-    if pos < s {
-      break;
-    }
-    if pos >= e {
-      delta += rep.len() as isize - (e - s) as isize;
-    }
-  }
+  let delta: isize = splices.iter().take_while(|&&(s, _, _, _)| pos >= s).filter(|&&(_, e, _, _)| pos >= e).map(|&(s, e, rep, _)| rep.len() as isize - (e - s) as isize).sum();
   (pos as isize + delta) as usize
 }
 
@@ -545,12 +478,10 @@ struct PrerenderTrack<'a> {
 }
 impl SpliceTrack for PrerenderTrack<'_> {
   fn on_pre_splice(&mut self, s: usize, old_len: usize, new_len: usize) {
-    shift_offsets(&mut self.pre_offsets, s, old_len, new_len);
-    shift_spans(&mut self.slots[..self.pre_slot_end], s, old_len, new_len);
+    shift_region(&mut self.pre_offsets, &mut self.slots[..self.pre_slot_end], s, old_len, new_len);
   }
   fn on_body_splice(&mut self, s: usize, old_len: usize, new_len: usize) {
-    shift_offsets(&mut self.body_offsets, s, old_len, new_len);
-    shift_spans(&mut self.slots[self.pre_slot_end..self.body_slot_end], s, old_len, new_len);
+    shift_region(&mut self.body_offsets, &mut self.slots[self.pre_slot_end..self.body_slot_end], s, old_len, new_len);
   }
   fn on_join_pre(&mut self, head_base: usize, body_base: usize) {
     add_span_base(&mut self.slots[self.body_slot_end..], head_base);
@@ -562,8 +493,7 @@ impl SpliceTrack for PrerenderTrack<'_> {
     self.used_splices = true;
   }
   fn on_final_splice(&mut self, s: usize, old_len: usize, new_len: usize) {
-    shift_offsets(&mut self.out_offsets, s, old_len, new_len);
-    shift_spans(self.slots, s, old_len, new_len);
+    shift_region(&mut self.out_offsets, self.slots, s, old_len, new_len);
   }
   fn on_doc_splices(&mut self, splices: &[(usize, usize, &str, bool)]) {
     self.out_offsets = Vec::with_capacity(self.body_offsets.len() + self.head_offsets.len());

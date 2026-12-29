@@ -2,7 +2,7 @@ use super::{
   EvalCtx, EvalEnv, HostLookup, InlineSlots, MappedProps, NULL_VALUE, PendingSource, Props, Seg, SegBuf, SlotVal, VmBudget,
   expr::{FastVal, encode_slot_props, eval_expr_prog, eval_simple_ref, fill_slot_table, run_frontmatter, vm_err},
   html::{
-    HtmlOut, push_i64_batched, slot_field_truthy_slow, write_escaped_fast, write_fast_val, write_guarded_simple, write_guarded_str, write_i64, write_null, write_raw_charged, write_sanitized_charged,
+    HtmlOut, slot_field_truthy_slow, write_escaped_fast, write_fast_val, write_guarded_simple, write_guarded_str, write_i64, write_null, write_raw_charged, write_sanitized_charged,
     write_slot_field_slow, write_str_ctx, write_val,
   },
 };
@@ -577,7 +577,7 @@ fn exec_leaf_op<const FAST: bool>(op: ExecOp, lctx: LeafCtx<'_, '_>, budget: &mu
       let out = &mut HtmlOut { budget, prog, span, buf };
       match slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
         SlotVal::Ref(TemplateValue::String(s)) => write_escaped_fast::<false, false>(s, 0, out)?,
-        SlotVal::Int(n) | SlotVal::Ref(&TemplateValue::Int(n)) => push_i64_batched(n, out)?,
+        SlotVal::Int(n) | SlotVal::Ref(&TemplateValue::Int(n)) => write_i64(n, out, None)?,
         SlotVal::Ref(v) => write_val(Some(EscapeContext::Text), v, out)?,
         SlotVal::Empty => {}
       }

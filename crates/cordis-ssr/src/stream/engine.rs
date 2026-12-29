@@ -1006,6 +1006,13 @@ enum AsyncRender {
   Head(Box<AsyncHeadPayload>),
   Body(Box<(HeadState, Vec<Seg>, Pend, bool)>),
 }
+fn walk_sync(nodes: impl IntoIterator<Item = Html>, out: &mut String, has_island: &mut bool, elem_nonce: Option<&str>, has_opts: bool, budget: &mut WalkBudget, bw: &mut BufferedWalk) {
+  if has_opts {
+    walk_with_sink::<_, _, _, true>(nodes, out, has_island, elem_nonce, budget, bw, ());
+  } else {
+    walk_with_sink::<_, _, _, false>(nodes, out, has_island, None, budget, bw, ());
+  }
+}
 fn render_to_string_sync_pass(html: Html, opts: Option<&RenderOptions>) -> Result<Result<String, AsyncRender>, SsrError> {
   check_aborted(opts.and_then(|o| o.abort_signal.as_ref()))?;
   if let Some(o) = opts {
@@ -1018,11 +1025,7 @@ fn render_to_string_sync_pass(html: Html, opts: Option<&RenderOptions>) -> Resul
   let (elem_nonce, mut out, mut has_island) = (valid_nonce(nonce), String::with_capacity(initial_capacity(&html)), false);
   let mut bw = BufferedWalk { hoist_head: true, ..BufferedWalk::default() };
   let mut budget = WalkBudget::new(0, max_output_bytes, max_suspense_boundaries);
-  if opts.is_some() {
-    walk_with_sink::<_, _, _, true>([html], &mut out, &mut has_island, elem_nonce, &mut budget, &mut bw, ());
-  } else {
-    walk_with_sink::<_, _, _, false>([html], &mut out, &mut has_island, None, &mut budget, &mut bw, ());
-  }
+  walk_sync([html], &mut out, &mut has_island, elem_nonce, opts.is_some(), &mut budget, &mut bw);
   budget.check_err()?;
   if !bw.in_order {
     let (pre_len, (hoisted_nodes, root_attrs)) = (shell_bytes(&bw.hs.shell), bw.hs.hoisted.finish(None));
@@ -1035,11 +1038,7 @@ fn render_to_string_sync_pass(html: Html, opts: Option<&RenderOptions>) -> Resul
     if !hoisted_nodes.is_empty() {
       let mut hbw = BufferedWalk::default();
       budget.set_base_bytes(pre_len.saturating_add(out.len()));
-      if opts.is_some() {
-        walk_with_sink::<_, _, _, true>(hoisted_nodes, &mut head_html, &mut has_island, elem_nonce, &mut budget, &mut hbw, ());
-      } else {
-        walk_with_sink::<_, _, _, false>(hoisted_nodes, &mut head_html, &mut has_island, None, &mut budget, &mut hbw, ());
-      }
+      walk_sync(hoisted_nodes, &mut head_html, &mut has_island, elem_nonce, opts.is_some(), &mut budget, &mut hbw);
       budget.check_err()?;
       if hbw.in_order {
         hbw.segs.extend((!head_html.is_empty()).then_some(Seg::Html(head_html)));

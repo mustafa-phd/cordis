@@ -162,10 +162,7 @@ impl<'a, 'e> FastVal<'a, 'e> {
   }
   fn from_owned(v: TemplateValue) -> Self {
     match v {
-      TemplateValue::Null => Self::Null,
-      TemplateValue::Bool(b) => Self::Bool(b),
-      TemplateValue::Int(n) => Self::Int(n),
-      TemplateValue::Float(f) => Self::Float(f),
+      TemplateValue::Null | TemplateValue::Bool(_) | TemplateValue::Int(_) | TemplateValue::Float(_) => Self::from_ref(&v, |_| unreachable!()),
       other => Self::Owned(Box::new(other)),
     }
   }

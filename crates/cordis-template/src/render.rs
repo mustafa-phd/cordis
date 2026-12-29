@@ -231,11 +231,14 @@ pub(crate) async fn await_cancellable<T>(
   })
   .await
 }
-fn resolve_pending_source<'a>(src: PendingSource, fb_str: &'a str) -> BoxFuture<'a, Result<String, TemplateError>> {
+async fn resolve_pending_opt(src: PendingSource) -> Result<Option<String>, TemplateError> {
   match src {
-    PendingSource::AsyncSlot(p) => p(),
-    PendingSource::Resolver(r, n, p) => Box::pin(async move { r.resolve_slot(&n, &p).await.map(|o| o.unwrap_or_else(|| fb_str.to_owned())) }),
+    PendingSource::AsyncSlot(p) => p().await.map(Some),
+    PendingSource::Resolver(r, n, p) => r.resolve_slot(&n, &p).await,
   }
+}
+fn resolve_pending_source<'a>(src: PendingSource, fb_str: &'a str) -> BoxFuture<'a, Result<String, TemplateError>> {
+  Box::pin(async move { resolve_pending_opt(src).await.map(|o| o.unwrap_or_else(|| fb_str.to_owned())) })
 }
 #[cold]
 async fn resolve_pending_cancellable(src: PendingSource, fb_str: &str, cancel: &Arc<AtomicBool>) -> Result<String, TemplateError> {
@@ -398,10 +401,7 @@ fn pending_to_ssr_html(fb: Option<Arc<SegBuf>>, src: PendingSource, cancel: Opti
         SsrError::deferred_source(err)
       };
       check_not_cancelled(cancel_cl.as_ref()).map_err(record_err)?;
-      let resolved = match src {
-        PendingSource::AsyncSlot(prod) => prod().await.map(raw),
-        PendingSource::Resolver(resolver, slot_name, props) => resolver.resolve_slot(&slot_name, &props).await.map(|opt| opt.map_or_else(|| none_fb.unwrap_or(Html::Empty), raw)),
-      };
+      let resolved = resolve_pending_opt(src).await.map(|opt| opt.map_or_else(|| none_fb.unwrap_or(Html::Empty), raw));
       check_not_cancelled(cancel_cl.as_ref()).map_err(record_err)?;
       resolved.map_err(record_err)
     }),

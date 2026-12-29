@@ -339,18 +339,14 @@ impl TemplateService {
   pub fn has_host_fn(&self, name: &str) -> bool {
     self.hosts.load().contains_key(name)
   }
+  fn postcard_host_entry<F: Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static>(max_payload_bytes: usize, f: F) -> HostEntry {
+    HostEntry::Postcard { func: Arc::new(f), max_payload_bytes: max_payload_bytes.clamp(1, cordis_integrity::codec::DEFAULT_MAX_POSTCARD_BYTES) }
+  }
   pub fn try_register_postcard_host_fn<F: Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static>(&self, name: impl Into<String>, max_payload_bytes: usize, f: F) -> Result<(), String> {
-    let (name, entry) = (name.into(), HostEntry::Postcard { func: Arc::new(f), max_payload_bytes: max_payload_bytes.clamp(1, cordis_integrity::codec::DEFAULT_MAX_POSTCARD_BYTES) });
-    if Self::rcu_update(&self.hosts, |next| {
-      !next.contains_key(&name) && {
-        next.insert(name.clone(), entry.clone());
-        true
-      }
-    }) {
-      Ok(())
-    } else {
-      Err(format!("template helper `{name}` is already registered"))
-    }
+    let (name, entry) = (name.into(), Self::postcard_host_entry(max_payload_bytes, f));
+    Self::rcu_update(&self.hosts, |next| !next.contains_key(&name) && (next.insert(name.clone(), entry.clone()), true).1)
+      .then_some(())
+      .ok_or_else(|| format!("template helper `{name}` is already registered"))
   }
   pub fn unregister_host_fn(&self, name: &str) -> bool {
     Self::rcu_update(&self.hosts, |next| next.remove(name).is_some())
@@ -366,8 +362,8 @@ impl TemplateService {
     &self, namespace: &str, name: impl Into<String>, max_payload_bytes: usize, f: F,
   ) -> Result<(), String> {
     let ns = normalize_namespace_str(namespace).ok_or_else(|| format!("invalid template namespace `{namespace}`"))?;
-    let (name, entry) = (name.into(), HostEntry::Postcard { func: Arc::new(f), max_payload_bytes: max_payload_bytes.clamp(1, cordis_integrity::codec::DEFAULT_MAX_POSTCARD_BYTES) });
-    if Self::rcu_update(&self.scoped_hosts, |next| {
+    let (name, entry) = (name.into(), Self::postcard_host_entry(max_payload_bytes, f));
+    Self::rcu_update(&self.scoped_hosts, |next| {
       if next.get(&ns).is_some_and(|reg| reg.contains_key(&name)) {
         return false;
       }
@@ -375,11 +371,9 @@ impl TemplateService {
       reg.insert(name.clone(), entry.clone());
       next.insert(ns.clone(), Arc::new(reg));
       true
-    }) {
-      Ok(())
-    } else {
-      Err(format!("template helper `{name}` is already registered in namespace `{ns}`"))
-    }
+    })
+    .then_some(())
+    .ok_or_else(|| format!("template helper `{name}` is already registered in namespace `{ns}`"))
   }
   pub fn unregister_scoped_host_fn(&self, namespace: &str, name: &str) -> bool {
     let Some(ns) = normalize_namespace_str(namespace) else { return false };
@@ -461,12 +455,12 @@ impl TemplateService {
     })
   }
   pub fn render_context(&self) -> Result<RenderContext, TemplateError> {
-    self.finish_render_context(&TemplateCache::resolve_all_components_cached(&self.cache, &self.resolved), self.hosts.load_full(), None, None)
+    Ok(self.build_render_context(&TemplateCache::resolve_all_components_cached(&self.cache, &self.resolved), self.hosts.load_full(), None, None, self.request_opts()?))
   }
   pub fn render_context_for(&self, path: impl AsRef<Path>) -> Result<RenderContext, TemplateError> {
     let norm = normalize_path_cow(path.as_ref());
     if let Ok(entry) = TemplateCache::resolve_for_render_cached(&self.cache, &self.resolved, &norm, None) {
-      return self.finish_render_context(&entry.graph, self.hosts.load_full(), None, entry.plan_arc().cloned());
+      return Ok(self.build_render_context(&entry.graph, self.hosts.load_full(), None, entry.plan_arc().cloned(), self.request_opts()?));
     }
     Ok(RenderContext::from_resolved(
       Arc::new(ComponentLibrary::new()),
@@ -571,7 +565,7 @@ impl TemplateService {
     #[cfg(not(target_arch = "wasm32"))]
     let permit = self.try_acquire_render_permit()?;
     let entry = TemplateCache::resolve_for_render_cached(&self.cache, &self.resolved, path.as_ref(), None)?;
-    let stream = render_stream(&entry.tpl, props, &self.entry_render_context(&entry)?)?;
+    let stream = render_stream(&entry.tpl, props, &self.entry_render_context(&entry, None, self.request_opts()?))?;
     #[cfg(not(target_arch = "wasm32"))]
     let stream = stream.with_permit(permit);
     Ok(stream)
@@ -591,22 +585,14 @@ impl TemplateService {
   #[cfg(not(target_arch = "wasm32"))]
   fn resolve_with_context(&self, path: &Path, namespace: Option<&Path>, opts: RenderOptions) -> Result<(Arc<CompiledTemplate>, RenderContext), TemplateError> {
     let entry = TemplateCache::resolve_for_render_cached(&self.cache, &self.resolved, path, namespace)?;
-    Ok((Arc::clone(&entry.tpl), self.entry_render_context_with_opts(&entry, namespace, opts)))
+    Ok((Arc::clone(&entry.tpl), self.entry_render_context(&entry, namespace, opts)))
   }
-  fn entry_render_context(&self, entry: &ResolvedEntry) -> Result<RenderContext, TemplateError> {
-    Ok(self.entry_render_context_with_opts(entry, None, self.request_opts()?))
-  }
-  fn entry_render_context_with_opts(&self, entry: &ResolvedEntry, namespace: Option<&Path>, opts: RenderOptions) -> RenderContext {
+  fn entry_render_context(&self, entry: &ResolvedEntry, namespace: Option<&Path>, opts: RenderOptions) -> RenderContext {
     let hosts = if entry.has_host_call { self.hosts.load_full() } else { Arc::clone(&EMPTY_HOSTS) };
     let scoped_hosts = if entry.has_host_call { self.load_scoped_hosts(namespace) } else { None };
-    self.finish_render_context_with_opts(&entry.graph, hosts, scoped_hosts, entry.plan_arc().cloned(), opts)
+    self.build_render_context(&entry.graph, hosts, scoped_hosts, entry.plan_arc().cloned(), opts)
   }
-  fn finish_render_context(
-    &self, graph: &ResolvedGraph, hosts: Arc<HostRegistry>, scoped_hosts: Option<Arc<HostRegistry>>, plan: Option<Arc<crate::cache::ResolvedPlan>>,
-  ) -> Result<RenderContext, TemplateError> {
-    Ok(self.finish_render_context_with_opts(graph, hosts, scoped_hosts, plan, self.request_opts()?))
-  }
-  fn finish_render_context_with_opts(
+  fn build_render_context(
     &self, graph: &ResolvedGraph, hosts: Arc<HostRegistry>, scoped_hosts: Option<Arc<HostRegistry>>, plan: Option<Arc<crate::cache::ResolvedPlan>>, opts: RenderOptions,
   ) -> RenderContext {
     let mut rc = RenderContext::from_resolved(graph.components_for_context(), hosts, scoped_hosts, self.cfg.limits, opts, Some(Arc::clone(&graph.scoped)), plan);

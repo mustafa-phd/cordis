@@ -57,17 +57,12 @@ impl TemplateCompiler {
   }
   pub(crate) fn compile_with_props_and_hash(&self, source: &str, prop_schema: PropSchema, hash: Blake3Hash) -> Result<CompiledTemplate, TemplateError> {
     let (fm_src, _, body_offset) = split_frontmatter_with_offset(source)?;
-    let (mut ls_stack, mut ls_heap, bytes, mut ls_len, mut pos) = ([0usize; 64], Vec::new(), source.as_bytes(), 1usize, 0usize);
+    let (mut line_starts, bytes, mut pos) = (vec![0usize], source.as_bytes(), 0usize);
     while let Some(rel) = find_byte(b'\n', &bytes[pos..]) {
       pos += rel + 1;
-      if ls_heap.is_empty() && ls_len < ls_stack.len() {
-        (ls_stack[ls_len], ls_len) = (pos, ls_len + 1)
-      } else {
-        ls_heap.is_empty().then(|| ls_heap.extend_from_slice(&ls_stack));
-        ls_heap.push(pos);
-      }
+      line_starts.push(pos);
     }
-    let line_starts: &[usize] = if ls_heap.is_empty() { &ls_stack[..ls_len] } else { &ls_heap };
+    let line_starts: &[usize] = &line_starts;
     let mut lower = LowerState { exprs: Vec::with_capacity((source.len() / 32).clamp(8, 128)), scopes: ScopeTable::new(), next_slot: 0 };
     let frontmatter = fm_src
       .filter(|(fm, _)| !fm.trim().is_empty())

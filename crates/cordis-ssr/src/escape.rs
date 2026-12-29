@@ -1,18 +1,7 @@
 use crate::sanitize::has_ascii_prefix;
 use memchr::{memchr, memchr2, memchr3};
+pub use memchr::{memchr as find_byte, memchr2 as find_byte2, memchr3 as find_byte3};
 use std::{borrow::Cow, prelude::v1::*};
-#[inline]
-pub fn find_byte(needle: u8, hay: &[u8]) -> Option<usize> {
-  memchr(needle, hay)
-}
-#[inline]
-pub fn find_byte2(a: u8, b: u8, hay: &[u8]) -> Option<usize> {
-  memchr2(a, b, hay)
-}
-#[inline]
-pub fn find_byte3(a: u8, b: u8, c: u8, hay: &[u8]) -> Option<usize> {
-  memchr3(a, b, c, hay)
-}
 /// Writes a single HTML attribute ` name="escaped_val"` to `o`.
 #[inline]
 pub fn write_attr(o: &mut String, name: &str, val: &str) {

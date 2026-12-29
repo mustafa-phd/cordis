@@ -136,11 +136,6 @@ pub(super) fn write_null(out: &mut HtmlOut<'_>, ctx: Option<EscapeContext>) -> R
 }
 
 #[inline(always)]
-pub(super) fn push_i64_batched(n: i64, out: &mut HtmlOut<'_>) -> Result<(), TemplateError> {
-  write_raw_charged(fmt_i64_buf(&mut [0u8; 21], n), false, out)
-}
-
-#[inline(always)]
 pub(super) fn write_i64(n: i64, out: &mut HtmlOut<'_>, ctx: Option<EscapeContext>) -> Result<(), TemplateError> {
   write_raw_charged(fmt_i64_buf(&mut [0u8; 21], n), ctx == Some(EscapeContext::AttrUnquoted), out)
 }
