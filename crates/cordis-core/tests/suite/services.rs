@@ -228,7 +228,7 @@ async fn fiber_adm_cache_inline_to_map_transition_and_512_eviction() -> Result<(
   let root = Context::new();
   let fiber = root.use_component(noop_comp())?;
   fiber.await_active().await?;
-  let fctx = fiber.ctx();
+  let fctx = root.fiber_context(&fiber).unwrap();
 
   let mut contexts = Vec::with_capacity(520);
   let mut disposables = Vec::with_capacity(520);
@@ -292,7 +292,7 @@ async fn sharded_isolated_lookups_contended_conflicts_and_striped_invalidation()
   let comp_v1 = noop_comp().with_inject(Inject::of::<Db>());
   let child_fiber = root.use_component(comp_v1.clone())?;
   child_fiber.await_active().await?;
-  let stale_ctx = child_fiber.ctx();
+  let stale_ctx = root.fiber_context(&child_fiber).unwrap();
   assert_eq!(stale_ctx.with_service::<Db, _>(|db| db.url.clone())?, "sibling");
 
   let d_other = root.provide_named("unrelated.stripe.svc", Arc::new(1u32))?;
@@ -302,7 +302,7 @@ async fn sharded_isolated_lookups_contended_conflicts_and_striped_invalidation()
 
   assert_eq!(root.try_replace(&comp_v1, noop_comp())?.len(), 1);
   child_fiber.await_active().await?;
-  assert!(matches!(child_fiber.ctx().service::<Db>(), Err(CoreError::NotInjected(_))));
+  assert!(matches!(root.fiber_context(&child_fiber).unwrap().service::<Db>(), Err(CoreError::NotInjected(_))));
   assert!(matches!(stale_ctx.on_dispose(|| Ok(())), Err(CoreError::StaleContext { .. })));
   child_fiber.dispose().await?;
 
@@ -324,7 +324,7 @@ async fn sharded_isolated_lookups_contended_conflicts_and_striped_invalidation()
   assert_eq!(mounted.len(), 128);
   for f in mounted {
     f.await_active().await?;
-    assert_eq!(f.ctx().with_service::<Db, _>(|db| db.url.clone())?, "sibling");
+    assert_eq!(root.fiber_context(&f).unwrap().with_service::<Db, _>(|db| db.url.clone())?, "sibling");
     f.dispose().await?;
   }
   provider_fiber.dispose().await?;
@@ -370,12 +370,12 @@ async fn concurrent_admission_seqlock_stress_and_alternating_two_service_promoti
   let (f_root, f_iso_a, f_iso_b) = (root.use_component(make_worker())?, iso_a.use_component(make_worker())?, iso_b.use_component(make_worker())?);
   let f_parent = root.use_component(noop_comp().with_inject(Inject::of::<SvcAlpha>()))?;
   f_parent.await_active().await?;
-  let f_grandchild = f_parent.ctx().use_component(noop_comp())?;
+  let f_grandchild = root.fiber_context(&f_parent).unwrap().use_component(noop_comp())?;
   for f in [&f_root, &f_iso_a, &f_iso_b, &f_grandchild] {
     f.await_active().await?;
   }
 
-  let (ctx_root, ctx_grand) = (f_root.ctx(), f_grandchild.ctx());
+  let (ctx_root, ctx_grand) = (root.fiber_context(&f_root).unwrap(), root.fiber_context(&f_grandchild).unwrap());
   for _ in 0..64 {
     assert_eq!((ctx_root.with_service::<SvcAlpha, _>(|s| s.0)?, ctx_root.with_service::<SvcBeta, _>(|s| s.0)?, ctx_root.with_service::<SvcLongName, _>(|s| s.0)?), (101, 202, 303));
     assert!(matches!(ctx_root.service_named::<u64>("adm.denied"), Err(CoreError::NotInjected(_))));
@@ -383,7 +383,7 @@ async fn concurrent_admission_seqlock_stress_and_alternating_two_service_promoti
     assert!(matches!(ctx_grand.service::<SvcBeta>(), Err(CoreError::NotInjected(_))));
   }
 
-  let contexts = [f_root.ctx(), f_iso_a.ctx(), f_iso_b.ctx()];
+  let contexts = [root.fiber_context(&f_root).unwrap(), root.fiber_context(&f_iso_a).unwrap(), root.fiber_context(&f_iso_b).unwrap()];
   let expected = [(101u64, 202u64), (1001u64, 1002u64), (2001u64, 2002u64)];
   let (stop, barrier) = (Arc::new(AtomicBool::new(false)), Arc::new(Barrier::new(7)));
   std::thread::scope(|s| {
@@ -502,16 +502,18 @@ async fn pack_short_name_24_vs_25_byte_boundary() -> Result<(), CoreError> {
   admitted.await_active().await?;
   denied.await_active().await?;
 
-  for ctx in [&root, &admitted.ctx()] {
+  let admitted_ctx = root.fiber_context(&admitted).unwrap();
+  let denied_ctx = root.fiber_context(&denied).unwrap();
+  for ctx in [&root, &admitted_ctx] {
     assert_eq!((ctx.with_service::<Svc24Bytes, _>(|s| s.0)?, ctx.with_service::<Svc25Bytes, _>(|s| s.0)?, ctx.service::<Svc24Bytes>()?.0, ctx.service::<Svc25Bytes>()?.0), (24, 25, 24, 25));
   }
-  assert!(matches!(denied.ctx().service::<Svc24Bytes>(), Err(CoreError::NotInjected(_))));
-  assert!(matches!(denied.ctx().service::<Svc25Bytes>(), Err(CoreError::NotInjected(_))));
+  assert!(matches!(denied_ctx.service::<Svc24Bytes>(), Err(CoreError::NotInjected(_))));
+  assert!(matches!(denied_ctx.service::<Svc25Bytes>(), Err(CoreError::NotInjected(_))));
 
   for _ in 0..2 {
     for (n, exp) in &cases {
-      assert_eq!((root.with_service_named::<u32, _>(n, |v| *v)?, admitted.ctx().with_service_named::<u32, _>(n, |v| *v)?, *admitted.ctx().service_named::<u32>(n)?), (*exp, *exp, *exp));
-      assert!(matches!(denied.ctx().with_service_named::<u32, _>(n, |v| *v), Err(CoreError::NotInjected(_))));
+      assert_eq!((root.with_service_named::<u32, _>(n, |v| *v)?, admitted_ctx.with_service_named::<u32, _>(n, |v| *v)?, *admitted_ctx.service_named::<u32>(n)?), (*exp, *exp, *exp));
+      assert!(matches!(denied_ctx.with_service_named::<u32, _>(n, |v| *v), Err(CoreError::NotInjected(_))));
     }
   }
   for f in [admitted, denied, provider] {
@@ -528,7 +530,7 @@ async fn fast_adm_slot_concurrent_epoch_invalidation() -> Result<(), CoreError> 
   let root = Context::new();
   let child_fiber = root.use_component(noop_comp())?;
   child_fiber.await_active().await?;
-  let child = child_fiber.ctx();
+  let child = root.fiber_context(&child_fiber).unwrap();
 
   let [b_ap, b_bd, b_ad, b_rd] = std::array::from_fn(|_| Arc::new(Barrier::new(READERS + 1)));
   let handles: Vec<_> = (0..READERS)
@@ -3426,7 +3428,7 @@ async fn checked_async_and_scoped_services_activate_and_enforce_runtime_check() 
   assert_eq!(denied_fiber.snapshot(), FiberSnapshot::Active);
 
   // Runtime Service::check enforcement on denied fiber returns NotProvided for async, scoped, and aliased slots.
-  let dc = denied_fiber.ctx();
+  let dc = root.fiber_context(&denied_fiber).unwrap();
   let dc_scope = dc.with_child_scope();
   assert_eq!(dc_scope.service_async::<CheckedAsyncScoped>().await.unwrap_err(), CoreError::NotProvided(CheckedAsyncScoped::NAME.into()));
   assert_eq!(dc_scope.service::<CheckedScoped>().unwrap_err(), CoreError::NotProvided(CheckedScoped::NAME.into()));
@@ -3435,7 +3437,7 @@ async fn checked_async_and_scoped_services_activate_and_enforce_runtime_check() 
   assert_eq!(dc.service_async::<CheckedAsyncLazy>().await.unwrap_err(), CoreError::NotProvided(CheckedAsyncLazy::NAME.into()));
 
   // Allowed fiber resolves all checked async, scoped, and aliased services cleanly.
-  let ac = allowed_fiber.ctx();
+  let ac = root.fiber_context(&allowed_fiber).unwrap();
   assert_eq!(ac.service_async::<CheckedAsyncLazy>().await?.0, "ok");
   assert_eq!(ac.service_named_async::<CheckedAsyncLazy>(ASYNC_ALIAS).await?.0, "ok");
   let ac_scope = ac.with_child_scope();

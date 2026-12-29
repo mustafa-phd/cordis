@@ -83,7 +83,7 @@ fn main() {
       }
       let f = leaf.use_component(comp).unwrap();
       f.await_active().await.unwrap();
-      leaf = f.ctx();
+      leaf = root.fiber_context(&f).unwrap();
     }
     assert_eq!(leaf.service::<BenchService>().unwrap().version, 7);
 
@@ -99,7 +99,7 @@ fn main() {
       }
       let f = iso_leaf.use_component(comp).unwrap();
       f.await_active().await.unwrap();
-      iso_leaf = f.ctx();
+      iso_leaf = root.fiber_context(&f).unwrap();
     }
     assert_eq!(iso_leaf.service::<BenchService>().unwrap().version, 99);
 

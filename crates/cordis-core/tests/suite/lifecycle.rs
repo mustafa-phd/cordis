@@ -438,10 +438,11 @@ fn sync_mount_failure_outside_tokio_runtime_disposes_sync_child_fibers() {
   let (child_slot, grandchild_slot) = (Arc::new(Mutex::new(None::<Fiber>)), Arc::new(Mutex::new(None::<Fiber>)));
   let (cc, gc, hh, cs, gs) = (Arc::clone(&child_cleaned), Arc::clone(&grandchild_cleaned), Arc::clone(&hook_hits), Arc::clone(&child_slot), Arc::clone(&grandchild_slot));
 
+  let root_chk = root.clone();
   let parent = root
     .use_component(
       Component::new(move |ctx| {
-        let (cc, gc, hh, gs, gs_chk) = (Arc::clone(&cc), Arc::clone(&gc), Arc::clone(&hh), Arc::clone(&gs), Arc::clone(&gs));
+        let (cc, gc, hh, gs, gs_chk, root_chk) = (Arc::clone(&cc), Arc::clone(&gc), Arc::clone(&hh), Arc::clone(&gs), Arc::clone(&gs), root_chk.clone());
         let child = ctx.use_component(
           Component::new(move |cctx| {
             let _pa = cctx.provide::<SvcA>(Arc::new(SvcA))?;
@@ -480,7 +481,11 @@ fn sync_mount_failure_outside_tokio_runtime_disposes_sync_child_fibers() {
           })
           .with_name("sync-child"),
         )?;
-        assert!(child.state() == FiberState::Active && child.ctx().get_service::<SvcA>().is_some() && gs_chk.lock().unwrap().as_ref().unwrap().ctx().get_service::<SvcB>().is_some());
+        assert!(
+          child.state() == FiberState::Active
+            && root_chk.fiber_context(&child).unwrap().get_service::<SvcA>().is_some()
+            && root_chk.fiber_context(gs_chk.lock().unwrap().as_ref().unwrap()).unwrap().get_service::<SvcB>().is_some()
+        );
         *cs.lock().unwrap() = Some(child);
         Err(CoreError::custom("parent failed outside tokio"))
       })
@@ -663,10 +668,10 @@ async fn deferred_child_disposal_is_cancellation_safe_when_caller_future_dropped
 #[test]
 fn deferred_child_disposal_outside_tokio_runtime_runs_sync_fallback() {
   let (root, child_slot, child_disposed): (_, Arc<Mutex<Option<Fiber>>>, _) = (Context::new(), Arc::default(), Arc::new(AtomicUsize::new(0)));
-  let (cs, cd) = (Arc::clone(&child_slot), Arc::clone(&child_disposed));
+  let (cs, cd, root_c) = (Arc::clone(&child_slot), Arc::clone(&child_disposed), root.clone());
   let parent = root
     .use_component(Component::new(move |ctx| {
-      let cd_in = Arc::clone(&cd);
+      let (cd_in, root_c) = (Arc::clone(&cd), root_c.clone());
       let child = ctx.use_component(Component::new(move |_| {
         let cd2 = Arc::clone(&cd_in);
         Ok(EffectOutput::sync(move || {
@@ -676,7 +681,7 @@ fn deferred_child_disposal_outside_tokio_runtime_runs_sync_fallback() {
       }))?;
       *cs.lock().unwrap() = Some(child.clone());
       Ok(EffectOutput::sync(move || {
-        let _p = child.ctx().provide::<SvcA>(Arc::new(SvcA))?;
+        let _p = root_c.fiber_context(&child).unwrap().provide::<SvcA>(Arc::new(SvcA))?;
         Ok(())
       }))
     }))
@@ -870,7 +875,7 @@ async fn fiber_spawn_rejects_non_running_states_pending_unloading_and_failed() {
     let guard = OnDrop(Some(Box::new(move || {
       d.fetch_add(1, Ordering::SeqCst);
     })));
-    pending_fiber.ctx().spawn(Box::pin(async move {
+    root.fiber_context(&pending_fiber).unwrap().spawn(Box::pin(async move {
       let _g = guard;
       r.fetch_add(1, Ordering::SeqCst);
     }));
@@ -918,7 +923,7 @@ async fn fiber_spawn_rejects_non_running_states_pending_unloading_and_failed() {
     let guard = OnDrop(Some(Box::new(move || {
       d.fetch_add(1, Ordering::SeqCst);
     })));
-    unloading_fiber.ctx().spawn(Box::pin(async move {
+    root.fiber_context(&unloading_fiber).unwrap().spawn(Box::pin(async move {
       let _g = guard;
       r.fetch_add(1, Ordering::SeqCst);
     }));
@@ -937,7 +942,7 @@ async fn fiber_spawn_rejects_non_running_states_pending_unloading_and_failed() {
     let guard = OnDrop(Some(Box::new(move || {
       d.fetch_add(1, Ordering::SeqCst);
     })));
-    failed_fiber.ctx().spawn(Box::pin(async move {
+    root.fiber_context(&failed_fiber).unwrap().spawn(Box::pin(async move {
       let _g = guard;
       r.fetch_add(1, Ordering::SeqCst);
     }));

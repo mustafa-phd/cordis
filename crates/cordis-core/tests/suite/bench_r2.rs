@@ -279,7 +279,7 @@ fn bench_r2_comprehensive() {
         }
         let f = leaf.use_component(comp).unwrap();
         f.await_active().await.unwrap();
-        leaf = f.ctx();
+        leaf = root.fiber_context(&f).unwrap();
       }
       (root, iso64, leaf)
     });
@@ -371,9 +371,10 @@ fn bench_r2_comprehensive() {
     rec!("fiber_nested_forks_d16", 100, || rt.block_on(async {
       for _ in 0..100u32 {
         let top = r.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name("top")).unwrap();
-        let mut cur = top.ctx();
+        let mut cur = r.fiber_context(&top).unwrap();
         for d in 0..15u32 {
-          cur = cur.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name(format!("n-{d}"))).unwrap().ctx();
+          let next = cur.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name(format!("n-{d}"))).unwrap();
+          cur = r.fiber_context(&next).unwrap();
         }
         top.dispose().await.unwrap();
       }

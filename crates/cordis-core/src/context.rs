@@ -94,7 +94,7 @@ impl RootHandle {
   pub fn new() -> Self {
     let root = Arc::new(RootState::default());
     let rf = Fiber::new_root(Arc::clone(&root));
-    Self { ctx: Context::root_with_fiber(root, rf) }
+    Self { ctx: Context::root_with_fiber(root, rf, true) }
   }
   #[inline(always)]
   pub fn context(&self) -> &Context {
@@ -103,6 +103,9 @@ impl RootHandle {
   #[inline(always)]
   pub fn into_context(self) -> Context {
     self.ctx
+  }
+  pub fn fiber_context(&self, fiber: &Fiber) -> Option<Context> {
+    self.ctx.fiber_context(fiber)
   }
 }
 
@@ -117,10 +120,13 @@ impl Context {
   pub fn new() -> Self {
     RootHandle::new().into_context()
   }
-  pub(super) fn root_with_fiber(root: Arc<RootState>, fiber: Fiber) -> Self {
+  pub(super) fn root_with_fiber(root: Arc<RootState>, fiber: Fiber, is_root_admin: bool) -> Self {
     let is_root = fiber.is_root();
     let (generation, scope, scoped_instances, isolate_id, isolate_named, intercepts, meta) = (1, Scope::default(), None, 0, SmallArcMap::Empty, SmallArcMap::Empty, SmallArcMap::Empty);
-    Self { inner: Arc::new(ContextInner { root, fiber, is_root_fiber: is_root, is_root_admin: is_root, generation, scope, scoped_instances, isolate_id, isolate_named, intercepts, meta }) }
+    Self { inner: Arc::new(ContextInner { root, fiber, is_root_fiber: is_root, is_root_admin, generation, scope, scoped_instances, isolate_id, isolate_named, intercepts, meta }) }
+  }
+  pub fn fiber_context(&self, fiber: &Fiber) -> Option<Context> {
+    (self.inner.is_root_admin && fiber.same_runtime(&self.inner.root)).then(|| fiber.ctx())
   }
   #[inline]
   fn map_inner(&self, f: impl FnOnce(&mut ContextInner)) -> Self {

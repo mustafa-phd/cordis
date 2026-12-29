@@ -433,15 +433,14 @@ impl LoggerService {
     }
     let (svc, realm) = (self.clone(), ctx.realm_id(Self::NAME));
     ctx.on_error(move |report| {
-      let fctx = report.fiber.ctx();
-      if fctx.realm_id(Self::NAME) != realm || !IN_ERROR_LOG.try_with(|f| !f.replace(true)).unwrap_or(false) {
+      if report.realm_id(Self::NAME) != realm || !IN_ERROR_LOG.try_with(|f| !f.replace(true)).unwrap_or(false) {
         return Ok(());
       }
       let (_g, msg) = (Guard, vec![LogValue::from(report.error.to_string())]);
-      if let Some(scoped) = fctx.get_service::<LoggerService>() {
+      if let Some(scoped) = report.get_service::<LoggerService>() {
         scoped.call(None).error(msg);
       } else {
-        let ic = svc.resolve_intercept(&fctx);
+        let ic = report.resolve_intercept(&svc);
         svc.make_logger(ic.name.filter(|s| !s.is_empty()).unwrap_or_else(|| hyphenate(&report.fiber.name())), ic.level).error(msg);
       }
       Ok(())

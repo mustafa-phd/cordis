@@ -70,7 +70,7 @@ fn tmp_leftovers(dir: &Path) -> Vec<std::fs::DirEntry> {
 }
 #[cfg(feature = "builder")]
 fn try_std_env(rt: &NativeRuntime) -> Option<cordis_core::Scoped<LoadedEnv>> {
-  rt.ctx().get_named::<LoadedEnv>("std:env").or_else(|| rt.include().children().into_iter().find_map(|(_, f)| f.ctx().get_named::<LoadedEnv>("std:env")))
+  rt.ctx().get_named::<LoadedEnv>("std:env").or_else(|| rt.include().children().into_iter().find_map(|(_, f)| rt.ctx().fiber_context(&f).and_then(|c| c.get_named::<LoadedEnv>("std:env"))))
 }
 #[cfg(feature = "builder")]
 fn tree_str(rt: &NativeRuntime) -> String {
@@ -208,7 +208,11 @@ crate::common::mt_test!(native_runtime_wires_trust_keys_unsigned_policy_and_hmr_
   let rt = boot_rt(&strict_cfg, &penv).await;
   assert_eq!(rt.wasm_loader().trust_policy(), WasmTrustPolicy::Strict);
   assert_err_contains(rt.wasm_loader().compile(WasmSource::File(wasm_path.clone()), CompileOptions::default()).await.map(|o| o.unwrap()), "signature");
-  let hmr = rt.ctx().get_named::<WasmHmr>("std:hmr").or_else(|| rt.include().children().into_iter().find_map(|(_, f)| f.ctx().get_named::<WasmHmr>("std:hmr"))).expect("std:hmr");
+  let hmr = rt
+    .ctx()
+    .get_named::<WasmHmr>("std:hmr")
+    .or_else(|| rt.include().children().into_iter().find_map(|(_, f)| rt.ctx().fiber_context(&f).and_then(|c| c.get_named::<WasmHmr>("std:hmr"))))
+    .expect("std:hmr");
   let sig_path = wasm_signature_sidecar_path(&wasm_path);
   let env = sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some("hello".into()), None).unwrap();
   wr(&sig_path, encode_wasm_envelope(&env).unwrap());
@@ -760,7 +764,7 @@ async fn env_reload_replaces_std_env_atomically_without_empty_lookup_gap() {
   let env_path = dir.write_file(".env", "SEQ=0\n");
   let cfg_path = dir.write_file("cordis.yml", "- id: env-svc\n  name: \"@cordisjs/env\"\n");
   let rt = boot_rt(&base_worker_config(cfg_path), &BTreeMap::new()).await;
-  let env_ctx = rt.include().children().into_iter().find_map(|(_, f)| f.ctx().get_named::<LoadedEnv>("std:env").map(|_| f.ctx().clone())).unwrap_or_else(|| rt.ctx().clone());
+  let env_ctx = rt.include().children().into_iter().find_map(|(_, f)| rt.ctx().fiber_context(&f).filter(|c| c.get_named::<LoadedEnv>("std:env").is_some())).unwrap_or_else(|| rt.ctx().clone());
   assert_eq!(env_ctx.get_named::<LoadedEnv>("std:env").unwrap().env.get("SEQ"), Some("0"));
   let (done, empty_gaps, total_reads) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
   let readers: Vec<_> = (0..3)
