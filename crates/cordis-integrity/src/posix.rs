@@ -172,6 +172,19 @@ impl PosixRoot {
     Ok(file)
   }
 
+  pub(crate) fn open_read_only(&self, rel: &Path) -> Result<Option<fs::File>, IntegrityError> {
+    let (parent, leaf) = self.split_parent_leaf(rel)?;
+    Ok(
+      self
+        .with_dir(parent, false, |d| match open_leaf_nofollow_in_dir(d, leaf, SafeOpenOptions::read_only()) {
+          Ok(f) => Ok(Some(f)),
+          Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+          Err(e) => Err(self.rel_err(rel, e)),
+        })?
+        .flatten(),
+    )
+  }
+
   pub(crate) fn open_wal_file(&self, rel: &Path, create: bool) -> Result<Option<fs::File>, IntegrityError> {
     let (parent, leaf) = self.split_parent_leaf(rel)?;
     let opts = SafeOpenOptions { read: true, write: true, create, ..SafeOpenOptions::default() };

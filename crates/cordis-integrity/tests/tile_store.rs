@@ -1804,7 +1804,7 @@ fn incremental_tile_append_correctness_error_recovery_and_corrupt_prefix_rejecti
   let assert_append_and_concurrent_fallback = |store: &dyn MerkleTileStore| {
     // Mismatched prior_width rejected with InvalidLength.
     assert!(matches!(
-      store.append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 1, hash: leaves[0], hashes: &leaves[..1] }], None),
+      store.append_tiles_with_data(&[TileAppend::new(0, 0, 1, leaves[0], &leaves[..1])], None),
       Err(IntegrityError::InvalidLength { kind: "merkle tile width", expected: 2, actual: 1 })
     ));
     assert!(matches!(
@@ -1812,38 +1812,28 @@ fn incremental_tile_append_correctness_error_recovery_and_corrupt_prefix_rejecti
       Err(IntegrityError::InvalidLength { kind: "data tile entries", expected: 2, actual: 1 })
     ));
     // Mismatched trailing hash or entry rejected with Serialization.
-    assert!(matches!(store.append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 0, hash: leaves[1], hashes: &leaves[..1] }], None), Err(IntegrityError::Serialization(_))));
+    assert!(matches!(store.append_tiles_with_data(&[TileAppend::new(0, 0, 0, leaves[1], &leaves[..1])], None), Err(IntegrityError::Serialization(_))));
     assert!(matches!(store.append_tiles_with_data(&[], Some(DataTileAppend::new(0, 0, &entries[1], &entries[..1], None))), Err(IntegrityError::Serialization(_))));
 
     // Normal incremental appends advance cleanly to width 2.
-    store
-      .append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 0, hash: leaves[0], hashes: &leaves[..1] }], Some(DataTileAppend::new(0, 0, &entries[0], &entries[..1], None)))
-      .unwrap();
-    store
-      .append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 1, hash: leaves[1], hashes: &leaves[..2] }], Some(DataTileAppend::new(0, 1, &entries[1], &entries[..2], None)))
-      .unwrap();
+    store.append_tiles_with_data(&[TileAppend::new(0, 0, 0, leaves[0], &leaves[..1])], Some(DataTileAppend::new(0, 0, &entries[0], &entries[..1], None))).unwrap();
+    store.append_tiles_with_data(&[TileAppend::new(0, 0, 1, leaves[1], &leaves[..2])], Some(DataTileAppend::new(0, 1, &entries[1], &entries[..2], None))).unwrap();
 
     // Skewed concurrent advancement: hash tile already advanced to width 3 while data tile is at width 2.
     // Fallback path reconciles existing_len != prior_width, preserving width-3 hash tile and advancing data tile to width 3.
     store.write_tile(0, 0, &leaves[..3]).unwrap();
-    store
-      .append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 2, hash: leaves[2], hashes: &leaves[..3] }], Some(DataTileAppend::new(0, 2, &entries[2], &entries[..3], None)))
-      .unwrap();
+    store.append_tiles_with_data(&[TileAppend::new(0, 0, 2, leaves[2], &leaves[..3])], Some(DataTileAppend::new(0, 2, &entries[2], &entries[..3], None))).unwrap();
     assert_eq!(store.read_tile(0, 0, 3).unwrap().as_deref(), Some(&leaves[..3]));
     assert_eq!(store.read_data_tile(0, 3).unwrap().as_deref(), Some(&entries[..3]));
 
     // Stale concurrent writers with compatible prefixes succeed without regressing the width-3 tiles.
-    store
-      .append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 0, hash: leaves[0], hashes: &leaves[..1] }], Some(DataTileAppend::new(0, 0, &entries[0], &entries[..1], None)))
-      .unwrap();
-    store
-      .append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 1, hash: leaves[1], hashes: &leaves[..2] }], Some(DataTileAppend::new(0, 1, &entries[1], &entries[..2], None)))
-      .unwrap();
+    store.append_tiles_with_data(&[TileAppend::new(0, 0, 0, leaves[0], &leaves[..1])], Some(DataTileAppend::new(0, 0, &entries[0], &entries[..1], None))).unwrap();
+    store.append_tiles_with_data(&[TileAppend::new(0, 0, 1, leaves[1], &leaves[..2])], Some(DataTileAppend::new(0, 1, &entries[1], &entries[..2], None))).unwrap();
     assert_eq!(store.read_tile(0, 0, 3).unwrap().as_deref(), Some(&leaves[..3]));
     assert_eq!(store.read_data_tile(0, 3).unwrap().as_deref(), Some(&entries[..3]));
 
     // Diverging stale hash or data writes fail with Io and leave width-3 tiles intact.
-    assert!(matches!(store.append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 0, hash: diverging_leaf, hashes: &[diverging_leaf] }], None), Err(IntegrityError::Io { .. })));
+    assert!(matches!(store.append_tiles_with_data(&[TileAppend::new(0, 0, 0, diverging_leaf, &[diverging_leaf])], None), Err(IntegrityError::Io { .. })));
     assert!(matches!(store.append_tiles_with_data(&[], Some(DataTileAppend::new(0, 0, &diverging, std::slice::from_ref(&diverging), None))), Err(IntegrityError::Io { .. })));
     assert_eq!(store.read_tile(0, 0, 3).unwrap().as_deref(), Some(&leaves[..3]));
     assert_eq!(store.read_data_tile(0, 3).unwrap().as_deref(), Some(&entries[..3]));
@@ -1878,9 +1868,7 @@ fn incremental_tile_append_correctness_error_recovery_and_corrupt_prefix_rejecti
     }
   }
   let default_store = Arc::new(DefaultAppendStore { inner: MemoryTileStore::new(), write_batch_calls: AtomicUsize::new(0) });
-  default_store
-    .append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 0, hash: leaves[0], hashes: &leaves[..1] }], Some(DataTileAppend::new(0, 0, &entries[0], &entries[..1], None)))
-    .unwrap();
+  default_store.append_tiles_with_data(&[TileAppend::new(0, 0, 0, leaves[0], &leaves[..1])], Some(DataTileAppend::new(0, 0, &entries[0], &entries[..1], None))).unwrap();
   assert_eq!(default_store.write_batch_calls.load(Ordering::Relaxed), 1);
   assert_eq!(default_store.read_tile(0, 0, 1).unwrap().as_deref(), Some(&leaves[..1]));
   assert_eq!(default_store.read_data_tile(0, 1).unwrap().as_deref(), Some(&entries[..1]));
@@ -2065,17 +2053,14 @@ fn memory_tile_store_append_fast_path_rejects_conflicting_prefixes() {
   let lvl1 = [blake3_hash(b"lvl1-0"), blake3_hash(b"lvl1-1")];
 
   let store = MemoryTileStore::new();
-  store.append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 0, hash: leaves[0], hashes: &leaves[..1] }], Some(DataTileAppend::new(0, 0, &entries[0], &entries[..1], None))).unwrap();
-  store.append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 1, hash: leaves[1], hashes: &leaves[..2] }], Some(DataTileAppend::new(0, 1, &entries[1], &entries[..2], None))).unwrap();
-  store.append_tiles_with_data(&[TileAppend { level: 1, index: 0, prior_width: 0, hash: lvl1[0], hashes: &lvl1[..1] }], None).unwrap();
+  store.append_tiles_with_data(&[TileAppend::new(0, 0, 0, leaves[0], &leaves[..1])], Some(DataTileAppend::new(0, 0, &entries[0], &entries[..1], None))).unwrap();
+  store.append_tiles_with_data(&[TileAppend::new(0, 0, 1, leaves[1], &leaves[..2])], Some(DataTileAppend::new(0, 1, &entries[1], &entries[..2], None))).unwrap();
+  store.append_tiles_with_data(&[TileAppend::new(1, 0, 0, lvl1[0], &lvl1[..1])], None).unwrap();
 
   // Conflicting hash prefix on fast path (prior_width == existing_len == 2) leaves hash and data tiles unchanged.
   let mut bad_leaves = leaves.clone();
   bad_leaves[0] = blake3_hash(b"conflicting-leaf-prefix");
-  assert!(matches!(
-    store.append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 2, hash: leaves[2], hashes: &bad_leaves }], Some(DataTileAppend::new(0, 2, &entries[2], &entries, None))),
-    Err(IntegrityError::Io { .. })
-  ));
+  assert!(matches!(store.append_tiles_with_data(&[TileAppend::new(0, 0, 2, leaves[2], &bad_leaves)], Some(DataTileAppend::new(0, 2, &entries[2], &entries, None))), Err(IntegrityError::Io { .. })));
   assert_eq!(store.read_tile(0, 0, 2).unwrap().as_deref(), Some(&leaves[..2]));
   assert_eq!(store.read_tile(0, 0, 3).unwrap(), None);
   assert_eq!(store.read_data_tile(0, 2).unwrap().as_deref(), Some(&entries[..2]));
@@ -2084,10 +2069,7 @@ fn memory_tile_store_append_fast_path_rejects_conflicting_prefixes() {
   // Conflicting data prefix on fast path (prior_width == existing_len == 2) leaves hash and data tiles unchanged.
   let mut bad_entries = entries.clone();
   bad_entries[0].kind = "conflicting-entry-prefix".into();
-  assert!(matches!(
-    store.append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: 2, hash: leaves[2], hashes: &leaves }], Some(DataTileAppend::new(0, 2, &entries[2], &bad_entries, None))),
-    Err(IntegrityError::Io { .. })
-  ));
+  assert!(matches!(store.append_tiles_with_data(&[TileAppend::new(0, 0, 2, leaves[2], &leaves)], Some(DataTileAppend::new(0, 2, &entries[2], &bad_entries, None))), Err(IntegrityError::Io { .. })));
   assert_eq!(store.read_tile(0, 0, 2).unwrap().as_deref(), Some(&leaves[..2]));
   assert_eq!(store.read_tile(0, 0, 3).unwrap(), None);
   assert_eq!(store.read_data_tile(0, 2).unwrap().as_deref(), Some(&entries[..2]));
@@ -2096,10 +2078,7 @@ fn memory_tile_store_append_fast_path_rejects_conflicting_prefixes() {
   // Multi-level fast-path conflict on second batch item leaves all tiles unchanged.
   let bad_lvl1 = [blake3_hash(b"conflicting-lvl1-prefix"), lvl1[1]];
   assert!(matches!(
-    store.append_tiles_with_data(
-      &[TileAppend { level: 0, index: 0, prior_width: 2, hash: leaves[2], hashes: &leaves }, TileAppend { level: 1, index: 0, prior_width: 1, hash: lvl1[1], hashes: &bad_lvl1 }],
-      Some(DataTileAppend::new(0, 2, &entries[2], &entries, None))
-    ),
+    store.append_tiles_with_data(&[TileAppend::new(0, 0, 2, leaves[2], &leaves), TileAppend::new(1, 0, 1, lvl1[1], &bad_lvl1)], Some(DataTileAppend::new(0, 2, &entries[2], &entries, None))),
     Err(IntegrityError::Io { .. })
   ));
   assert_eq!(store.read_tile(0, 0, 3).unwrap(), None);
@@ -2107,12 +2086,7 @@ fn memory_tile_store_append_fast_path_rejects_conflicting_prefixes() {
   assert_eq!(store.read_data_tile(0, 3).unwrap(), None);
 
   // Valid fast-path append succeeds cleanly afterwards.
-  store
-    .append_tiles_with_data(
-      &[TileAppend { level: 0, index: 0, prior_width: 2, hash: leaves[2], hashes: &leaves }, TileAppend { level: 1, index: 0, prior_width: 1, hash: lvl1[1], hashes: &lvl1 }],
-      Some(DataTileAppend::new(0, 2, &entries[2], &entries, None)),
-    )
-    .unwrap();
+  store.append_tiles_with_data(&[TileAppend::new(0, 0, 2, leaves[2], &leaves), TileAppend::new(1, 0, 1, lvl1[1], &lvl1)], Some(DataTileAppend::new(0, 2, &entries[2], &entries, None))).unwrap();
   assert_eq!(store.read_tile(0, 0, 3).unwrap().as_deref(), Some(leaves.as_slice()));
   assert_eq!(store.read_tile(1, 0, 2).unwrap().as_deref(), Some(lvl1.as_slice()));
   assert_eq!(store.read_data_tile(0, 3).unwrap().as_deref(), Some(entries.as_slice()));
@@ -2214,9 +2188,7 @@ fn memory_levels_full_tile_internal_cache_population_and_proof_equivalence() {
   // 2. append_tiles_with_data populates internal Merkle cache on the 256th single-leaf append.
   let store_append = MemoryTileStore::new();
   for i in 0..TILE_WIDTH {
-    store_append
-      .append_tiles_with_data(&[TileAppend { level: 0, index: 0, prior_width: i, hash: hashes[i], hashes: &hashes[..=i] }], Some(DataTileAppend::new(0, i, &entries[i], &entries[..=i], None)))
-      .unwrap();
+    store_append.append_tiles_with_data(&[TileAppend::new(0, 0, i, hashes[i], &hashes[..=i])], Some(DataTileAppend::new(0, i, &entries[i], &entries[..=i], None))).unwrap();
     assert_eq!(store_append.is_tile_cached(0, 0), i + 1 == TILE_WIDTH);
   }
 
@@ -2618,4 +2590,134 @@ fn posix_active_tile_cache_miss_skips_write_lock_read() {
   assert!(matches!(active_hit_res, Err(IntegrityError::Io { .. })));
 
   assert_eq!(store.read_tile(0, 1, 8).unwrap().as_deref(), Some(&hashes[..8]));
+}
+
+#[test]
+fn prefix_digest_forged_or_missing_preserves_exact_prefix_mismatch_errors() {
+  let entries = sample_ledger_entries(4);
+  let leaves: Vec<Blake3Hash> = entries.iter().map(|e| merkle_leaf_hash(&e.entry_hash)).collect();
+  let forged = blake3_hash(b"forged-prefix-digest");
+
+  let check_store = |store: &dyn MerkleTileStore| {
+    store.append_tiles_with_data(&[TileAppend::new(0, 0, 0, leaves[0], &leaves[..1])], Some(DataTileAppend::new(0, 0, &entries[0], &entries[..1], None))).unwrap();
+    store.append_tiles_with_data(&[TileAppend::new(0, 0, 1, leaves[1], &leaves[..2])], Some(DataTileAppend::new(0, 1, &entries[1], &entries[..2], None))).unwrap();
+
+    let mut bad_leaves = leaves[..3].to_vec();
+    bad_leaves[0] = blake3_hash(b"tampered-hash-prefix");
+    let mut bad_entries = entries[..3].to_vec();
+    bad_entries[1].kind = "tampered-data-prefix".into();
+
+    for digest in [None, Some(forged)] {
+      let mut hash_append = TileAppend::new(0, 0, 2, leaves[2], &bad_leaves);
+      hash_append.prefix_digest = digest;
+      let err = store.append_tiles_with_data(&[hash_append], None).unwrap_err();
+      assert!(matches!(err, IntegrityError::Io { ref message, .. } if message == "cannot overwrite existing Merkle tile prefix with differing content"), "unexpected hash error: {err:?}");
+
+      let mut data_append = DataTileAppend::new(0, 2, &entries[2], &bad_entries, None);
+      data_append.prefix_digest = digest;
+      let err = store.append_tiles_with_data(&[], Some(data_append)).unwrap_err();
+      assert!(matches!(err, IntegrityError::Io { ref message, .. } if message == "cannot overwrite existing data tile prefix with differing content"), "unexpected data error: {err:?}");
+    }
+
+    // Forged digest with an actually matching prefix falls back to slice verification and succeeds.
+    store
+      .append_tiles_with_data(
+        &[TileAppend::new(0, 0, 2, leaves[2], &leaves[..3]).with_prefix_digest(forged)],
+        Some(DataTileAppend::new(0, 2, &entries[2], &entries[..3], None).with_prefix_digest(forged)),
+      )
+      .unwrap();
+    assert_eq!(store.read_tile(0, 0, 3).unwrap().as_deref(), Some(&leaves[..3]));
+    assert_eq!(store.read_data_tile(0, 3).unwrap().as_deref(), Some(&entries[..3]));
+  };
+
+  check_store(&MemoryTileStore::new());
+  let tmp = TempDir::new("prefix-digest-posix");
+  check_store(&PosixTileStore::new(tmp.path()).unwrap());
+}
+
+#[test]
+fn posix_write_lock_generation_change_invalidates_active_partial_cache() {
+  let tmp = TempDir::new("posix-gen-invalidate");
+  let store_a = PosixTileStore::new(tmp.path()).unwrap();
+  let store_b = PosixTileStore::new(tmp.path()).unwrap();
+  let hashes = tile_hashes();
+  let entries = sample_ledger_entries(16);
+
+  // Store A writes partial tile width 4 and warms both lock_reader and active WAL caches.
+  store_a.write_tiles_with_data(&[TileWrite { level: 0, index: 0, hashes: &hashes[..4] }], Some((0, &entries[..4]))).unwrap();
+  assert_eq!(store_a.read_tile(0, 0, 4).unwrap().as_deref(), Some(&hashes[..4]));
+  assert_eq!(store_a.read_data_tile(0, 4).unwrap().as_deref(), Some(&entries[..4]));
+
+  // Store B advances the same tile to width 10, bumping .write.lock generation.
+  store_b.write_tiles_with_data(&[TileWrite { level: 0, index: 0, hashes: &hashes[..10] }], Some((0, &entries[..10]))).unwrap();
+
+  // Store A detects the generation bump via cached lock_reader, invalidates its stale active cache, and reads fresh data.
+  assert_eq!(store_a.read_tile(0, 0, 4).unwrap().as_deref(), Some(&hashes[..4]));
+  assert_eq!(store_a.read_tile(0, 0, 10).unwrap().as_deref(), Some(&hashes[..10]));
+  assert_eq!(store_a.read_data_tile(0, 10).unwrap().as_deref(), Some(&entries[..10]));
+
+  // Store B promotes the tile to full (removing WAL); Store A reads from the full tile without stale cache hits.
+  store_b.write_tile(0, 0, &hashes).unwrap();
+  assert_eq!(store_a.read_tile(0, 0, 10).unwrap().as_deref(), Some(&hashes[..10]));
+  assert_eq!(store_a.read_tile(0, 0, TILE_WIDTH).unwrap().as_deref(), Some(hashes.as_slice()));
+}
+
+#[test]
+fn ledger_append_batch_matches_sequential_append_and_wal_recovery() {
+  let limits = LedgerLimits { max_entries: 32, ..LedgerLimits::default() };
+  let total = 600u64;
+
+  // Sequential reference ledger on PosixTileStore.
+  let tmp_seq = TempDir::new("append-batch-seq");
+  let store_seq = Arc::new(PosixTileStore::new(tmp_seq.path()).unwrap());
+  let mut seq_ledger = IntegrityLedger::with_tile_store(limits, Arc::clone(&store_seq) as Arc<dyn MerkleTileStore>);
+  let mut entry_hashes = Vec::with_capacity(total as usize);
+  for i in 0..total {
+    entry_hashes.push(seq_ledger.append(format!("ev-{i}"), blake3_hash(&i.to_le_bytes())).unwrap().entry_hash);
+  }
+
+  // Batched ledger on PosixTileStore spanning partial, full-promotion, multi-tile, and empty batches.
+  let tmp_batch = TempDir::new("append-batch-posix");
+  let store_batch = Arc::new(PosixTileStore::new(tmp_batch.path()).unwrap());
+  let mut batch_ledger = IntegrityLedger::with_tile_store(limits, Arc::clone(&store_batch) as Arc<dyn MerkleTileStore>);
+  assert_eq!(batch_ledger.append_batch(std::iter::empty::<(&str, Blake3Hash)>()).unwrap(), 0);
+
+  let mut cursor = 0u64;
+  for chunk in [1u64, 15, 64, 176, 1, 300, 43] {
+    let items = (cursor..cursor + chunk).map(|i| (format!("ev-{i}"), blake3_hash(&i.to_le_bytes())));
+    assert_eq!(batch_ledger.append_batch(items).unwrap(), chunk as usize);
+    cursor += chunk;
+  }
+  assert_eq!(cursor, total);
+
+  // Validation error in a batch leaves ledger completely unchanged.
+  let bad_kind = "k".repeat(DEFAULT_LEDGER_MAX_KIND_BYTES + 1);
+  assert!(matches!(batch_ledger.append_batch([("ok", blake3_hash(b"ok")), (bad_kind.as_str(), blake3_hash(b"bad"))]), Err(IntegrityError::LimitExceeded { .. })));
+  assert_eq!(batch_ledger.total_count(), total);
+
+  // Identical Merkle roots, heads, evicted counts, and inclusion/consistency proofs.
+  assert_eq!(batch_ledger.merkle_root(), seq_ledger.merkle_root());
+  assert_eq!(batch_ledger.head(), seq_ledger.head());
+  assert_eq!(batch_ledger.evicted_count(), seq_ledger.evicted_count());
+  let root = batch_ledger.merkle_root();
+  for seq in [0u64, 1, 15, 79, 255, 256, 257, 511, 512, 599] {
+    let p_seq = seq_ledger.merkle_inclusion_proof(seq).unwrap();
+    let p_batch = batch_ledger.merkle_inclusion_proof(seq).unwrap();
+    assert_eq!(p_batch, p_seq);
+    verify_inclusion(&p_batch, &entry_hashes[seq as usize], &root).unwrap();
+    assert_eq!(batch_ledger.get_verified(seq).unwrap(), seq_ledger.get_verified(seq).unwrap());
+  }
+
+  // Reopen PosixTileStore from disk to verify WAL recovery matches sequential store.
+  let wire = batch_ledger.to_postcard().unwrap();
+  drop((batch_ledger, store_batch));
+  let reopened = Arc::new(PosixTileStore::new(tmp_batch.path()).unwrap());
+  let mut reloaded = IntegrityLedger::from_postcard_verified_with_tile_store(&wire, limits, Arc::clone(&reopened) as Arc<dyn MerkleTileStore>).unwrap();
+  assert_eq!(reloaded.merkle_root(), root);
+  assert_eq!(reopened.read_tile(0, 2, 88).unwrap(), store_seq.read_tile(0, 2, 88).unwrap());
+  assert_eq!(reopened.read_data_tile(2, 88).unwrap(), store_seq.read_data_tile(2, 88).unwrap());
+
+  // Subsequent single append after append_batch + reopen still succeeds with valid prefix digest.
+  let next_eh = reloaded.append("after-batch", blake3_hash(b"after")).unwrap().entry_hash;
+  verify_inclusion(&reloaded.merkle_inclusion_proof(total).unwrap(), &next_eh, &reloaded.merkle_root()).unwrap();
 }

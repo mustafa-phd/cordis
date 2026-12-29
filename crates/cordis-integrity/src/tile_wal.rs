@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::hash::Hash;
-use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{ErrorKind, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -72,8 +72,34 @@ fn validate_data_wal_items(items: &[LedgerEntry]) -> bool {
 }
 
 fn read_lock_gen(lock_file: &mut File) -> u64 {
+  read_lock_gen_opt(lock_file).unwrap_or(0)
+}
+
+fn read_lock_gen_opt(lock_file: &mut File) -> Option<u64> {
   let mut buf = [0u8; 8];
-  if lock_file.seek(SeekFrom::Start(0)).is_ok() && lock_file.read_exact(&mut buf).is_ok() { u64::from_le_bytes(buf) } else { 0 }
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::FileExt;
+    lock_file.read_exact_at(&mut buf, 0).ok().map(|()| u64::from_le_bytes(buf))
+  }
+  #[cfg(not(unix))]
+  {
+    use std::io::Read as _;
+    (lock_file.seek(SeekFrom::Start(0)).is_ok() && lock_file.read_exact(&mut buf).is_ok()).then(|| u64::from_le_bytes(buf))
+  }
+}
+
+fn wal_file_matches_len(f: &File, expected_len: u64) -> bool {
+  let Ok(meta) = f.metadata() else { return false };
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_file() && meta.nlink() > 0 && meta.len() == expected_len
+  }
+  #[cfg(not(unix))]
+  {
+    meta.is_file() && meta.len() == expected_len
+  }
 }
 
 fn write_lock_gen(lock_file: &mut File, generation: u64) {
@@ -86,10 +112,12 @@ struct ActiveTile<V> {
   items: Vec<V>,
   wal_file: Option<File>,
   wal_len: u64,
+  prefix_digest: Blake3Hash,
 }
 #[derive(Default)]
 struct ActiveIndex {
   local_gen: u64,
+  lock_reader: Option<File>,
   hash_tiles: FxHashMap<(u8, u64), ActiveTile<Blake3Hash>>,
   data_tiles: FxHashMap<u64, ActiveTile<LedgerEntry>>,
 }
@@ -101,6 +129,8 @@ struct IncomingTile<'a, K, V> {
   pdir: PathBuf,
   wal_rel: PathBuf,
   pre_encoded_full: Option<Cow<'a, [u8]>>,
+  prior_width: Option<usize>,
+  prefix_digest: Option<Blake3Hash>,
 }
 
 enum TileAction<'a, K, V> {
@@ -123,6 +153,7 @@ struct PendingWal<K, V> {
 
 struct DoneWal<K, V> {
   key: K,
+  wal_rel: PathBuf,
   base_items: Option<Vec<V>>,
   delta_items: Vec<V>,
   wal_file: Option<File>,
@@ -154,6 +185,7 @@ struct TileCodec<V> {
   max_tile_bytes: fn(usize) -> usize,
   decode_tile: TileDecodeFn<V>,
   encode_full: fn(&[V]) -> Result<Vec<u8>, IntegrityError>,
+  fold_prefix_digest: fn(Blake3Hash, &[V]) -> Blake3Hash,
 }
 
 fn decode_hash_tile(bytes: &[u8], expected_hashes: usize, truncate_to: usize) -> Result<Vec<Blake3Hash>, IntegrityError> {
@@ -176,6 +208,7 @@ const HASH_CODEC: TileCodec<Blake3Hash> = TileCodec {
   max_tile_bytes: |w| (w * TILE_HASH_LEN).min(FULL_TILE_BYTES),
   decode_tile: decode_hash_tile,
   encode_full: |h| Ok(encode_hash_tile_bytes(h)),
+  fold_prefix_digest: fold_hash_prefix_digest,
 };
 const DATA_CODEC: TileCodec<LedgerEntry> = TileCodec {
   is_data: true,
@@ -186,6 +219,7 @@ const DATA_CODEC: TileCodec<LedgerEntry> = TileCodec {
   max_tile_bytes: |_| MAX_DATA_TILE_BYTES,
   decode_tile: decode_data_tile_truncated,
   encode_full: encode_data_tile,
+  fold_prefix_digest: fold_data_prefix_digest,
 };
 
 fn encode_hash_tile_bytes(hashes: &[Blake3Hash]) -> Vec<u8> {
@@ -208,15 +242,17 @@ fn wal_rel_for_pdir(pdir: &Path) -> PathBuf {
   pdir.join(WAL_FILE_NAME)
 }
 
-fn apply_done_wal<K: Eq + Hash, V>(map: &mut FxHashMap<K, ActiveTile<V>>, done: DoneWal<K, V>) {
+fn apply_done_wal<K: Eq + Hash, V>(map: &mut FxHashMap<K, ActiveTile<V>>, done: DoneWal<K, V>, codec: &TileCodec<V>) {
   if let Some(active) = map.get_mut(&done.key) {
+    active.prefix_digest = (codec.fold_prefix_digest)(active.prefix_digest, &done.delta_items);
     active.items.extend(done.delta_items);
     active.wal_file = done.wal_file;
     active.wal_len = done.wal_len;
   } else {
     let mut items = done.base_items.unwrap_or_default();
     items.extend(done.delta_items);
-    map.insert(done.key, ActiveTile { items, wal_file: done.wal_file, wal_len: done.wal_len });
+    let prefix_digest = (codec.fold_prefix_digest)(Blake3Hash::ZERO, &items);
+    map.insert(done.key, ActiveTile { items, wal_file: done.wal_file, wal_len: done.wal_len, prefix_digest });
   }
 }
 
@@ -246,8 +282,16 @@ impl<K: Eq + Hash + Copy, V> DomainBatch<K, V> {
     }
     Ok(())
   }
-  fn finish(self, map: &mut FxHashMap<K, ActiveTile<V>>) {
-    self.done.into_iter().for_each(|d| apply_done_wal(map, d));
+  fn sync_wals(&self, store: &PosixTileStore) -> Result<(), IntegrityError> {
+    for d in &self.done {
+      if let Some(ref f) = d.wal_file {
+        f.sync_data().map_err(|e| store.root.rel_err(&d.wal_rel, e))?;
+      }
+    }
+    Ok(())
+  }
+  fn finish(self, map: &mut FxHashMap<K, ActiveTile<V>>, codec: &TileCodec<V>) {
+    self.done.into_iter().for_each(|d| apply_done_wal(map, d, codec));
     self.promoted.into_iter().for_each(|k| _ = map.remove(&k));
   }
 }
@@ -326,7 +370,8 @@ impl PosixTileStore {
         }
       }
       if !items.is_empty() {
-        map.insert(key, ActiveTile { items, wal_file: None, wal_len: valid_len as u64 });
+        let prefix_digest = (codec.fold_prefix_digest)(Blake3Hash::ZERO, &items);
+        map.insert(key, ActiveTile { items, wal_file: None, wal_len: valid_len as u64, prefix_digest });
       }
     }
     Ok(())
@@ -391,27 +436,47 @@ impl PosixTileStore {
       }
     }
   }
-  fn read_disk_gen(&self) -> Result<Option<u64>, IntegrityError> {
-    let Some(bytes) = self.root.read_file(&self.write_lock_rel, 8, "write lock")? else { return Ok(None) };
-    Ok(bytes.try_into().ok().map(u64::from_le_bytes))
+  fn read_disk_gen_cached(&self, lock_reader: &mut Option<File>) -> Result<Option<u64>, IntegrityError> {
+    if lock_reader.is_none() {
+      *lock_reader = self.root.open_read_only(&self.write_lock_rel)?;
+    }
+    let Some(f) = lock_reader.as_mut() else { return Ok(None) };
+    Ok(read_lock_gen_opt(f))
   }
-  fn read_active_tile<K: Eq + Hash, V: Clone>(&self, pdir: &Path, width: usize, select: impl Fn(&ActiveIndex) -> &FxHashMap<K, ActiveTile<V>>, key: &K) -> Result<Option<Vec<V>>, IntegrityError> {
+  fn read_active_tile<K: Eq + Hash, V: Clone>(
+    &self, width: usize, select: impl Fn(&ActiveIndex) -> &FxHashMap<K, ActiveTile<V>>, key: &K, pdir_fn: impl FnOnce() -> Result<PathBuf, IntegrityError>,
+  ) -> Result<Option<Vec<V>>, IntegrityError> {
     if width >= TILE_WIDTH {
       return Ok(None);
     }
-    let (local_gen, expected_wal_len, items) = {
-      let index = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-      let Some(t) = select(&index).get(key).filter(|t| t.items.len() >= width) else { return Ok(None) };
-      (index.local_gen, t.wal_len, t.items[..width].to_vec())
+    let (local_gen, expected_wal_len) = {
+      let mut index = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+      let Some(wal_len) = select(&index).get(key).filter(|t| t.items.len() >= width).map(|t| t.wal_len) else { return Ok(None) };
+      let local_gen = index.local_gen;
+      let disk_gen = self.read_disk_gen_cached(&mut index.lock_reader)?;
+      if disk_gen != Some(local_gen) {
+        index.hash_tiles.clear();
+        index.data_tiles.clear();
+        index.local_gen = disk_gen.unwrap_or(0);
+        return Ok(None);
+      }
+      if let Some(t) = select(&index).get(key)
+        && let Some(ref f) = t.wal_file
+      {
+        return Ok(wal_file_matches_len(f, wal_len).then(|| t.items[..width].to_vec()));
+      }
+      (local_gen, wal_len)
     };
-    if self.read_disk_gen()? != Some(local_gen) {
-      return Ok(None);
-    }
-    let disk_wal_len = self.root.with_dir(pdir, false, |d| Ok(d.symlink_metadata(Path::new(WAL_FILE_NAME)).ok().filter(|m| m.is_file()).map(|m| m.len())))?.flatten();
+    let pdir = pdir_fn()?;
+    let disk_wal_len = self.root.with_dir(&pdir, false, |d| Ok(d.symlink_metadata(Path::new(WAL_FILE_NAME)).ok().filter(|m| m.is_file()).map(|m| m.len())))?.flatten();
     if disk_wal_len != Some(expected_wal_len) {
       return Ok(None);
     }
-    Ok(Some(items))
+    let index = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+    if index.local_gen != local_gen {
+      return Ok(None);
+    }
+    Ok(select(&index).get(key).filter(|t| t.wal_len == expected_wal_len && t.items.len() >= width).map(|t| t.items[..width].to_vec()))
   }
   fn read_tile_file_with<V>(&self, rel: &Path, expected: usize, truncate_to: usize, codec: &TileCodec<V>) -> Result<Option<Vec<V>>, IntegrityError> {
     let Some(bytes) = self.root.read_file(rel, (codec.max_tile_bytes)(expected), codec.limit_kind)? else { return Ok(None) };
@@ -523,9 +588,12 @@ impl PosixTileStore {
     &self, active_map: &FxHashMap<K, ActiveTile<V>>, tile: IncomingTile<'a, K, V>, codec: &TileCodec<V>,
   ) -> Result<TileAction<'a, K, V>, IntegrityError> {
     let (start_w, wal_off, created_new, had_legacy, base_items) = if let Some(active) = active_map.get(&tile.key) {
-      let cmp = active.items.len().min(tile.items.len());
-      if active.items[..cmp] != tile.items[..cmp] {
-        return Err(tile_prefix_mismatch_err(self.root().join(&tile.full_rel).display().to_string(), false, codec.is_data));
+      let fast_match = tile.prior_width == Some(active.items.len()) && tile.prefix_digest == Some(active.prefix_digest) && tile.items.len() >= active.items.len();
+      if !fast_match {
+        let cmp = active.items.len().min(tile.items.len());
+        if active.items[..cmp] != tile.items[..cmp] {
+          return Err(tile_prefix_mismatch_err(self.root().join(&tile.full_rel).display().to_string(), false, codec.is_data));
+        }
       }
       if tile.items.len() <= active.items.len() {
         return Ok(TileAction::NoOp { prune_pdir: None });
@@ -589,15 +657,18 @@ impl PosixTileStore {
     })
   }
   fn write_wal_append(&self, file_opt: &mut Option<File>, wal_rel: &Path, prev_len: u64, frame: &[u8]) -> Result<u64, IntegrityError> {
-    if file_opt.is_none() {
+    let reused = file_opt.is_some();
+    if !reused {
       *file_opt = self.root.open_wal_file(wal_rel, true)?;
     }
     let f = file_opt.as_mut().ok_or_else(|| self.root.rel_err(wal_rel, std::io::Error::new(ErrorKind::NotFound, "failed to open WAL file")))?;
-    let cur_len = f.metadata().map_err(|e| self.root.rel_err(wal_rel, e))?.len();
-    if cur_len != prev_len {
-      f.set_len(prev_len).map_err(|e| self.root.rel_err(wal_rel, e))?;
+    if !reused {
+      let cur_len = f.metadata().map_err(|e| self.root.rel_err(wal_rel, e))?.len();
+      if cur_len != prev_len {
+        f.set_len(prev_len).map_err(|e| self.root.rel_err(wal_rel, e))?;
+      }
     }
-    f.seek(SeekFrom::Start(prev_len)).and_then(|_| f.write_all(frame)).and_then(|()| f.sync_data()).map_err(|e| self.root.rel_err(wal_rel, e))?;
+    f.seek(SeekFrom::Start(prev_len)).and_then(|_| f.write_all(frame)).map_err(|e| self.root.rel_err(wal_rel, e))?;
     Ok(prev_len + frame.len() as u64)
   }
   fn append_pending_wal<K: Eq + Hash + Copy, V>(
@@ -609,9 +680,9 @@ impl PosixTileStore {
     if p.created_new {
       synced_dirs.insert(p.pdir);
     }
-    Ok(DoneWal { key: p.key, base_items: p.base_items, delta_items: p.delta_items, wal_file: file_opt, wal_len: new_len })
+    Ok(DoneWal { key: p.key, wal_rel: p.wal_rel, base_items: p.base_items, delta_items: p.delta_items, wal_file: file_opt, wal_len: new_len })
   }
-  fn commit_tiles(&self, incoming_data: Option<IncomingTile<'_, u64, LedgerEntry>>, incoming_hashes: Vec<IncomingTile<'_, (u8, u64), Blake3Hash>>) -> Result<(), IntegrityError> {
+  fn commit_tiles(&self, incoming_data: Vec<IncomingTile<'_, u64, LedgerEntry>>, incoming_hashes: Vec<IncomingTile<'_, (u8, u64), Blake3Hash>>) -> Result<(), IntegrityError> {
     let (_guard, mut lock_file) = (self.root.lock_stripe(fx_hash_str(&self.prefix)), self.root.lock_exclusive(&self.write_lock_rel)?);
     let mut index = self.active.lock().unwrap_or_else(PoisonError::into_inner);
     let disk_gen = read_lock_gen(&mut lock_file);
@@ -622,7 +693,7 @@ impl PosixTileStore {
     }
 
     let (mut staged_full, mut prunes, mut data_batch, mut hash_batch) = (Vec::new(), Vec::new(), DomainBatch::default(), DomainBatch::default());
-    if let Some(d) = incoming_data {
+    for d in incoming_data {
       let a = self.plan_tile(&index.data_tiles, d, &DATA_CODEC)?;
       data_batch.stage(self, a, &mut staged_full, &mut prunes)?;
     }
@@ -638,6 +709,8 @@ impl PosixTileStore {
     let commit_res: Result<(), IntegrityError> = (|| {
       data_batch.append(self, &mut index.data_tiles, WalRollbackKey::Data, &mut wal_rollbacks, &mut synced_dirs)?;
       hash_batch.append(self, &mut index.hash_tiles, WalRollbackKey::Hash, &mut wal_rollbacks, &mut synced_dirs)?;
+      data_batch.sync_wals(self)?;
+      hash_batch.sync_wals(self)?;
       for (staged, target) in staged_full {
         let parent_rel = self.root.publish_temp(staged, &target)?;
         synced_dirs.insert(parent_rel.to_path_buf());
@@ -666,8 +739,8 @@ impl PosixTileStore {
       return Err(err);
     }
 
-    data_batch.finish(&mut index.data_tiles);
-    hash_batch.finish(&mut index.hash_tiles);
+    data_batch.finish(&mut index.data_tiles, &DATA_CODEC);
+    hash_batch.finish(&mut index.hash_tiles, &HASH_CODEC);
     prunes.into_iter().for_each(|(pdir, w)| self.prune_superseded_partials_in(&pdir, w));
     index.local_gen = index.local_gen.wrapping_add(1);
     write_lock_gen(&mut lock_file, index.local_gen);
@@ -697,38 +770,41 @@ impl PosixTileStore {
     }
     Ok(())
   }
-  fn prepare_data_tile<'a>(&self, index: u64, entries: &'a [LedgerEntry], pre_encoded_full: Option<Cow<'a, [u8]>>) -> Result<IncomingTile<'a, u64, LedgerEntry>, IntegrityError> {
+  fn prepare_data_tile<'a>(
+    &self, index: u64, entries: &'a [LedgerEntry], pre_encoded_full: Option<Cow<'a, [u8]>>, prior_width: Option<usize>, prefix_digest: Option<Blake3Hash>,
+  ) -> Result<IncomingTile<'a, u64, LedgerEntry>, IntegrityError> {
     let full_rel = self.data_tile_rel_path(index, TILE_WIDTH)?;
     let pdir = partial_rel_dir_for(full_rel.clone());
     let wal_rel = wal_rel_for_pdir(&pdir);
-    Ok(IncomingTile { key: index, items: entries, full_rel, pdir, wal_rel, pre_encoded_full })
+    Ok(IncomingTile { key: index, items: entries, full_rel, pdir, wal_rel, pre_encoded_full, prior_width, prefix_digest })
   }
   fn read_tile_or_active<K: Eq + Hash, V: Clone + DeserializeOwned>(
-    &self, full_rel: &Path, width: usize, select: impl Fn(&ActiveIndex) -> &FxHashMap<K, ActiveTile<V>>, key: &K, codec: &TileCodec<V>,
+    &self, width: usize, select: impl Fn(&ActiveIndex) -> &FxHashMap<K, ActiveTile<V>>, key: &K, full_rel_fn: impl Fn() -> Result<PathBuf, IntegrityError>, codec: &TileCodec<V>,
   ) -> Result<Option<Vec<V>>, IntegrityError> {
-    let pdir = partial_rel_dir_for(full_rel.to_path_buf());
-    if let Some(cached) = self.read_active_tile(&pdir, width, select, key)? {
+    if let Some(cached) = self.read_active_tile(width, select, key, || full_rel_fn().map(partial_rel_dir_for))? {
       return Ok(Some(cached));
     }
-    self.read_tile_with(full_rel, &pdir, width, codec)
+    let full_rel = full_rel_fn()?;
+    let pdir = partial_rel_dir_for(full_rel.clone());
+    self.read_tile_with(&full_rel, &pdir, width, codec)
   }
 }
 impl MerkleTileStore for PosixTileStore {
   fn read_tile(&self, level: u8, index: u64, width: usize) -> Result<Option<Vec<Blake3Hash>>, IntegrityError> {
     validate_tile_coords(level, width)?;
-    let full_rel = self.tile_rel_path(level, index, TILE_WIDTH)?;
     if width == TILE_WIDTH {
+      let full_rel = self.tile_rel_path(level, index, TILE_WIDTH)?;
       return self.read_tile_file_with(&full_rel, TILE_WIDTH, TILE_WIDTH, &HASH_CODEC);
     }
-    self.read_tile_or_active(&full_rel, width, |idx| &idx.hash_tiles, &(level, index), &HASH_CODEC)
+    self.read_tile_or_active(width, |idx| &idx.hash_tiles, &(level, index), || self.tile_rel_path(level, index, TILE_WIDTH), &HASH_CODEC)
   }
   fn read_data_tile(&self, index: u64, width: usize) -> Result<Option<Vec<LedgerEntry>>, IntegrityError> {
     validate_tile_width(width)?;
-    let full_rel = self.data_tile_rel_path(index, TILE_WIDTH)?;
     if width == TILE_WIDTH {
+      let full_rel = self.data_tile_rel_path(index, TILE_WIDTH)?;
       return self.read_tile_file_with(&full_rel, TILE_WIDTH, TILE_WIDTH, &DATA_CODEC);
     }
-    self.read_tile_or_active(&full_rel, width, |idx| &idx.data_tiles, &index, &DATA_CODEC)
+    self.read_tile_or_active(width, |idx| &idx.data_tiles, &index, || self.data_tile_rel_path(index, TILE_WIDTH), &DATA_CODEC)
   }
   fn write_tile(&self, level: u8, index: u64, hashes: &[Blake3Hash]) -> Result<(), IntegrityError> {
     self.write_tiles(&[TileWrite { level, index, hashes }])
@@ -740,15 +816,19 @@ impl MerkleTileStore for PosixTileStore {
     self.write_tiles_with_data(&[], Some((index, entries)))
   }
   fn write_tiles_with_data(&self, batch: &[TileWrite<'_>], data_tile: Option<(u64, &[LedgerEntry])>) -> Result<(), IntegrityError> {
+    self.write_tiles_with_data_batch(batch, data_tile.as_slice())
+  }
+  fn write_tiles_with_data_batch(&self, batch: &[TileWrite<'_>], data_tiles: &[(u64, &[LedgerEntry])]) -> Result<(), IntegrityError> {
     let incoming_hashes = self.prepare_hash_tiles(batch)?;
-    let false = (incoming_hashes.is_empty() && data_tile.is_none()) else { return Ok(()) };
-    let incoming_data = data_tile
-      .map(|(index, entries)| {
-        check_data_tile_limits(entries)?;
+    let coalesced_data = coalesce_data_batch(data_tiles)?;
+    let false = (incoming_hashes.is_empty() && coalesced_data.is_empty()) else { return Ok(()) };
+    let incoming_data = coalesced_data
+      .into_iter()
+      .map(|(index, entries, _)| {
         let pre_encoded_full = (entries.len() == TILE_WIDTH).then(|| encode_data_tile(entries).map(Cow::Owned)).transpose()?;
-        self.prepare_data_tile(index, entries, pre_encoded_full)
+        self.prepare_data_tile(index, entries, pre_encoded_full, None, None)
       })
-      .transpose()?;
+      .collect::<Result<Vec<_>, _>>()?;
     self.commit_tiles(incoming_data, incoming_hashes)
   }
   fn append_tiles_with_data(&self, batch: &[TileAppend<'_>], data_tile: Option<DataTileAppend<'_>>) -> Result<(), IntegrityError> {
@@ -764,15 +844,18 @@ impl MerkleTileStore for PosixTileStore {
           check_data_tile_limits(d.entries)?;
           (d.entries.len() == TILE_WIDTH).then(|| encode_data_tile(d.entries).map(Cow::Owned)).transpose()?
         };
-        self.prepare_data_tile(d.index, d.entries, pre_encoded_full)
+        self.prepare_data_tile(d.index, d.entries, pre_encoded_full, Some(d.prior_width), d.prefix_digest)
       })
-      .transpose()?;
-    let writes: Vec<_> = batch.iter().map(|t| TileWrite { level: t.level, index: t.index, hashes: t.hashes }).collect();
-    let incoming_hashes = self.prepare_hash_tiles(&writes)?;
+      .transpose()?
+      .into_iter()
+      .collect();
+    let incoming_hashes = self.prepare_hash_appends(batch)?;
     self.commit_tiles(incoming_data, incoming_hashes)
   }
 }
 type PreparedHashTile<'a> = IncomingTile<'a, (u8, u64), Blake3Hash>;
+
+type CoalescedHashAppend<'a> = (u8, u64, &'a [Blake3Hash], Option<usize>, Option<Blake3Hash>);
 
 impl PosixTileStore {
   fn prepare_hash_tiles<'a>(&self, batch: &[TileWrite<'a>]) -> Result<Vec<PreparedHashTile<'a>>, IntegrityError> {
@@ -784,7 +867,34 @@ impl PosixTileStore {
         let full_rel = self.tile_rel_path(tile.level, tile.index, TILE_WIDTH)?;
         let pdir = partial_rel_dir_for(full_rel.clone());
         let wal_rel = wal_rel_for_pdir(&pdir);
-        Ok(IncomingTile { key: (tile.level, tile.index), items: tile.hashes, full_rel, pdir, wal_rel, pre_encoded_full: None })
+        Ok(IncomingTile { key: (tile.level, tile.index), items: tile.hashes, full_rel, pdir, wal_rel, pre_encoded_full: None, prior_width: None, prefix_digest: None })
+      })
+      .collect()
+  }
+  fn prepare_hash_appends<'a>(&self, batch: &[TileAppend<'a>]) -> Result<Vec<PreparedHashTile<'a>>, IntegrityError> {
+    let mut out: Vec<CoalescedHashAppend<'a>> = Vec::with_capacity(batch.len());
+    let mut seen = InlineMap::<(u8, u64), usize, 16>::new();
+    for &t in batch {
+      if let Some(&pos) = seen.get(&(t.level, t.index)) {
+        check_tile_prefix_compatible(t.level, t.index, out[pos].2, t.hashes)?;
+        if t.hashes.len() > out[pos].2.len() {
+          out[pos].2 = t.hashes;
+        }
+        out[pos].3 = None;
+        out[pos].4 = None;
+      } else {
+        seen.insert((t.level, t.index), out.len());
+        out.push((t.level, t.index, t.hashes, Some(t.prior_width), t.prefix_digest));
+      }
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| (a.2.len() == TILE_WIDTH).cmp(&(b.2.len() == TILE_WIDTH))));
+    out
+      .into_iter()
+      .map(|(level, index, items, prior_width, prefix_digest)| {
+        let full_rel = self.tile_rel_path(level, index, TILE_WIDTH)?;
+        let pdir = partial_rel_dir_for(full_rel.clone());
+        let wal_rel = wal_rel_for_pdir(&pdir);
+        Ok(IncomingTile { key: (level, index), items, full_rel, pdir, wal_rel, pre_encoded_full: None, prior_width, prefix_digest })
       })
       .collect()
   }
