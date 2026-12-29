@@ -3158,3 +3158,116 @@ async fn fs_write_stream_preserves_timeout_error_and_releases_quota_on_finish_or
   rpc_call::<_, ()>(&fs_svc, &caller, "write_stream_finish", &WriteStreamFinishRequest { stream_id: opened4.stream_id }).await.unwrap();
   root.fiber().dispose().await.unwrap();
 }
+
+#[cfg(all(feature = "bridge-ssr", feature = "bridge-template"))]
+#[tokio::test(flavor = "current_thread")]
+async fn ssr_template_helper_current_thread_blocking_context_and_stack_isolation() {
+  use cordis_package_wasm::bridges::ssr::{SsrBridge, ssr_rpc_service};
+  use cordis_package_wasm::wire::services::SERVICE_SSR;
+  use cordis_package_wasm::wire::services::ssr::{RegisterTemplateHelperRequest, RenderTemplateRequest, RenderTemplateResponse};
+  use cordis_template::{TemplateService, TemplateValue};
+
+  let ctx = Context::new();
+  let tpl_svc = Arc::new(TemplateService::new());
+  tpl_svc.register_template("tenant_a/page.cordis", "<p>{tenant_a__greet()}</p>").unwrap();
+  tpl_svc.register_template("tenant_a/slow.cordis", "<p>{host_wait()}</p>").unwrap();
+  tpl_svc.register_template("tenant_a/loop.cordis", "<p>{tenant_a__self_loop()}</p>").unwrap();
+  let entered = Arc::new(std::sync::Barrier::new(2));
+  let release = Arc::new(std::sync::Barrier::new(2));
+  let (e_cl, r_cl) = (Arc::clone(&entered), Arc::clone(&release));
+  tpl_svc.register_host_fn("host_wait", move |_| {
+    e_cl.wait();
+    r_cl.wait();
+    Ok(TemplateValue::String("SLOW_DONE".into()))
+  });
+  let _tp = ctx.provide(Arc::clone(&tpl_svc)).unwrap();
+  let ctx = ctx.intercept::<TemplateService>(cordis_template::TemplateInterceptMeta { namespace: Some("tenant_a".into()) });
+  let bridge = SsrBridge::new();
+  let rpc = Arc::new(ssr_rpc_service(bridge));
+  let _sp = ctx.provide_named(SERVICE_SSR, Arc::clone(&rpc)).unwrap();
+
+  let loader = WasmPluginLoader::new(WasmResourceLimits::from_profile(WasmResourceProfile::Standard))
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_allowed_inject([SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME]);
+
+  // Register a normal WASM template helper plugin.
+  let reg_greet = encode_postcard(&RegisterTemplateHelperRequest { helper_name: "greet".into(), event_name: "on_greet".into() }).unwrap();
+  let greet_reply = encode_postcard(&TemplateValue::String("HELLO_CT".into())).unwrap();
+  let greet_wasm = common::build_service_calling_plugin_wasm_with_payload(SERVICE_SSR, "register_template_helper", &reg_greet, Some(&greet_reply));
+  let compiled_greet = loader.compile(cordis_package_wasm::WasmSource::Bytes { name: "greet.wasm".into(), bytes: greet_wasm }, CompileOptions::default()).await.unwrap().unwrap();
+  let comp_greet = loader.into_component(compiled_greet, ComponentOptions { inject: Inject::from_names([SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME]), ..Default::default() }).unwrap();
+  let fiber_greet = ctx.use_component_with(comp_greet, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber_greet.settle().await, FiberSnapshot::Active);
+
+  // 1. Host spawn_blocking render with zero active RPC renders must succeed on current_thread runtime.
+  let tpl_bg = Arc::clone(&tpl_svc);
+  let bg_res = tokio::task::spawn_blocking(move || tpl_bg.render("tenant_a/page.cordis", &std::collections::HashMap::new())).await.unwrap().expect("host spawn_blocking render must succeed");
+  assert_eq!(bg_res.html, "<p>HELLO_CT</p>");
+
+  // 2. While a render_template RPC is actively running on a blocking thread, a direct synchronous
+  //    TemplateService::render on the current_thread runtime thread must return a clean error without panicking.
+  let host_caller = WasmRpcCallerContext::host().with_context(ctx.clone());
+  let rpc_slow = Arc::clone(&rpc);
+  let slow_task =
+    tokio::spawn(
+      async move { rpc_call::<_, RenderTemplateResponse>(&rpc_slow, &host_caller, "render_template", &RenderTemplateRequest { template_id: "slow.cordis".into(), props: Vec::new() }).await },
+    );
+  // Yield until slow_task spawns its blocking thread and hits the `entered` barrier.
+  let entered_wait = tokio::task::spawn_blocking({
+    let entered = Arc::clone(&entered);
+    move || entered.wait()
+  });
+  entered_wait.await.unwrap();
+
+  let sync_err = tpl_svc.render("tenant_a/page.cordis", &std::collections::HashMap::new()).expect_err("sync render on current_thread runtime thread must return clean error, not panic");
+  assert!(sync_err.to_string().contains("current-thread"), "expected current-thread error, got: {sync_err}");
+
+  let release_wait = tokio::task::spawn_blocking({
+    let release = Arc::clone(&release);
+    move || release.wait()
+  });
+  release_wait.await.unwrap();
+  let slow_resp = slow_task.await.unwrap().expect("slow RPC render must complete");
+  assert_eq!(slow_resp.html, "<p>SLOW_DONE</p>");
+
+  // 3. Concurrent plugin renders keep isolated ActivePluginStack self-reentrancy detection.
+  let reg_loop = encode_postcard(&RegisterTemplateHelperRequest { helper_name: "self_loop".into(), event_name: "on_loop".into() }).unwrap();
+  let render_req = encode_postcard(&RenderTemplateRequest { template_id: "loop.cordis".into(), props: Vec::new() }).unwrap();
+  let loop_wasm = {
+    let defs = format!(
+      r#"(data (i32.const 1024) "{svc}") (data (i32.const 1040) "register_template_helper") (data (i32.const 1080) "render_template") (data (i32.const 2048) "{reg}") (data (i32.const 3072) "{ren}")"#,
+      svc = common::escape_wat_bytes(SERVICE_SSR.as_bytes()),
+      reg = common::escape_wat_bytes(&reg_loop),
+      ren = common::escape_wat_bytes(&render_req),
+    );
+    let apply = format!(
+      "(call $host_call (i32.const 1024) (i32.const {svc_len}) (i32.const 1040) (i32.const 24) (i32.const 2048) (i32.const {reg_len}) (i32.const 512)) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)",
+      svc_len = SERVICE_SSR.len(),
+      reg_len = reg_loop.len(),
+    );
+    let on_call = format!(
+      "(call $host_call (i32.const 1024) (i32.const {svc_len}) (i32.const 1080) (i32.const 15) (i32.const 3072) (i32.const {ren_len}) (i32.const 512)) (i32.const 512)",
+      svc_len = SERVICE_SSR.len(),
+      ren_len = render_req.len(),
+    );
+    common::compile_plugin("ct_self_reentrant_loop", common::PluginSpec { pages: 2, bump_start: 8192, host_call: true, defs: &defs, apply: &apply, on_call: &on_call, ..Default::default() })
+  };
+  let obs = cordis_package_wasm::WasmPluginObserver::new();
+  let compiled_loop = loader.compile(cordis_package_wasm::WasmSource::Bytes { name: "ct-loop.wasm".into(), bytes: loop_wasm }, CompileOptions::default()).await.unwrap().unwrap();
+  let comp_loop = loader
+    .into_component(compiled_loop, ComponentOptions { inject: Inject::from_names([SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME]), observer: Some(obs.clone()), ..Default::default() })
+    .unwrap();
+  let fiber_loop = ctx.use_component_with(comp_loop, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber_loop.settle().await, FiberSnapshot::Active);
+  let loop_handle = obs.latest_handle().expect("loop handle");
+
+  let host_caller2 = WasmRpcCallerContext::host().with_context(ctx.clone());
+  let page_req = RenderTemplateRequest { template_id: "page.cordis".into(), props: Vec::new() };
+  let (ok_render, reentrant_res) = tokio::join!(rpc_call::<_, RenderTemplateResponse>(&rpc, &host_caller2, "render_template", &page_req), loop_handle.call_service_bytes("s", "trigger", &[]));
+  assert_eq!(ok_render.expect("concurrent non-reentrant render must succeed").html, "<p>HELLO_CT</p>");
+  assert!(reentrant_res.is_err(), "self-reentrant plugin render must fail even alongside concurrent renders");
+
+  fiber_loop.dispose().await.unwrap();
+  fiber_greet.dispose().await.unwrap();
+}

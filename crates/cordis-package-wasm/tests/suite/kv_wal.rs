@@ -476,18 +476,26 @@ fn large_store_over_32_mib_compacts_into_bounded_chunks_and_reloads_intact() {
   let raw = std::fs::read(&wal_path).expect("read compacted WAL");
   assert_eq!(&raw[..8], b"CKVWAL01");
   let mut offset = 8usize;
-  let mut frame_types = Vec::new();
+  let mut frame_metas = Vec::new();
   while offset < raw.len() {
     let ftype = raw[offset];
     let payload_len = u32::from_le_bytes([raw[offset + 1], raw[offset + 2], raw[offset + 3], raw[offset + 4]]) as usize;
     assert!(payload_len <= 64 * 1024 * 1024, "frame payload_len {payload_len} exceeds MAX_WAL_FRAME_BYTES");
-    frame_types.push(ftype);
+    let payload = &raw[offset + 37..offset + 37 + payload_len];
+    assert!(payload.len() >= 8, "multi-chunk snapshot frame must carry 8-byte (chunk_idx, total_chunks) header");
+    let chunk_idx = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let total_chunks = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    frame_metas.push((ftype, chunk_idx, total_chunks));
     offset += 37 + payload_len;
   }
   assert_eq!(offset, raw.len(), "compacted WAL must end cleanly on frame boundary");
-  assert!(frame_types.len() > 1, "expected >32MiB store to compact into multiple bounded frames, got {}", frame_types.len());
-  assert_eq!(frame_types[0], 2, "first compacted frame must be KV_WAL_FRAME_SNAPSHOT");
-  assert!(frame_types[1..].iter().all(|&t| t == 3), "subsequent compacted frames must be KV_WAL_FRAME_SNAPSHOT_CHUNK");
+  assert!(frame_metas.len() > 1, "expected >32MiB store to compact into multiple bounded frames, got {}", frame_metas.len());
+  let total_chunks = frame_metas.len() as u32;
+  for (i, &(ftype, chunk_idx, total)) in frame_metas.iter().enumerate() {
+    assert_eq!(ftype, 3, "multi-chunk compacted frame {i} must be KV_WAL_FRAME_SNAPSHOT_CHUNK");
+    assert_eq!(chunk_idx, i as u32, "chunk_idx must be sequential");
+    assert_eq!(total, total_chunks, "total_chunks must match frame count");
+  }
 
   let reloaded = KvStore::new()
     .with_max_bytes_per_store(64 * 1024 * 1024)
@@ -1119,4 +1127,147 @@ fn wal_auto_compaction_single_flight_delta_cap_and_failure_backoff() {
     kv_explicit.compact().expect("explicit KvStore::compact() must bypass auto-compaction backoff");
   }
   let _ = kv3;
+}
+
+#[test]
+fn multi_chunk_wal_snapshot_rejects_truncation_corruption_missing_and_out_of_order_without_truncating_disk() {
+  let tmp = TempDir::new("kv-wal-multichunk-crash");
+  let src_path = tmp.path().join("src.wal");
+  let wal = Arc::new(PostcardWalBackend::open(&src_path).unwrap().with_compact_threshold_bytes(u64::MAX).with_compact_threshold_ops(u64::MAX));
+  let kv = KvStore::new().with_max_bytes_per_store(32 * 1024 * 1024).with_max_total_bytes(32 * 1024 * 1024).with_backend(wal).unwrap();
+  // > 4 MiB so compaction emits multiple KV_WAL_FRAME_SNAPSHOT_CHUNK frames.
+  for i in 0..7usize {
+    kv.set("s".to_owned(), format!("k{i}"), vec![(i as u8) + 1; 1024 * 1024], None).unwrap();
+  }
+  kv.compact().unwrap();
+  drop(kv);
+
+  let raw = std::fs::read(&src_path).unwrap();
+  let mut frames: Vec<Vec<u8>> = Vec::new();
+  let mut offset = 8usize;
+  while offset < raw.len() {
+    let payload_len = u32::from_le_bytes([raw[offset + 1], raw[offset + 2], raw[offset + 3], raw[offset + 4]]) as usize;
+    let end = offset + 37 + payload_len;
+    frames.push(raw[offset..end].to_vec());
+    offset = end;
+  }
+  assert!(frames.len() >= 2, "expected >= 2 snapshot chunks, got {}", frames.len());
+
+  let build_wal = |chunks: &[&[u8]]| -> Vec<u8> {
+    let mut out = b"CKVWAL01".to_vec();
+    for c in chunks {
+      out.extend_from_slice(c);
+    }
+    out
+  };
+
+  // Case 1: Truncated continuation chunk (cut off last 128 bytes).
+  let mut truncated = raw.clone();
+  truncated.truncate(truncated.len() - 128);
+
+  // Case 2: Corrupted chunk checksum (flip a byte in the second chunk's payload).
+  let mut corrupted = raw.clone();
+  let last_idx = corrupted.len() - 1;
+  corrupted[last_idx] ^= 0xFF;
+
+  // Case 3: Missing trailing chunk (drop the final chunk).
+  let missing_refs: Vec<&[u8]> = frames[..frames.len() - 1].iter().map(Vec::as_slice).collect();
+  let missing_trailing = build_wal(&missing_refs);
+
+  // Case 4: Out-of-order chunks (swap chunk 0 and chunk 1).
+  let mut swapped_refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+  swapped_refs.swap(0, 1);
+  let out_of_order = build_wal(&swapped_refs);
+
+  // Case 5: Orphaned non-zero chunk (only chunk 1).
+  let orphaned = build_wal(&[frames[1].as_slice()]);
+
+  for (name, bytes) in [("truncated.wal", truncated), ("corrupted.wal", corrupted), ("missing_trailing.wal", missing_trailing), ("out_of_order.wal", out_of_order), ("orphaned.wal", orphaned)] {
+    let path = tmp.path().join(name);
+    std::fs::write(&path, &bytes).unwrap();
+    let backend = PostcardWalBackend::open(&path).unwrap();
+    let err = backend.load().expect_err(&format!("{name} must fail load"));
+    assert!(err.contains("corrupt KV WAL"), "{name}: unexpected error: {err}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes, "{name}: load() must NOT truncate or modify WAL bytes on disk");
+  }
+}
+
+#[test]
+fn wal_compaction_handle_swap_persists_post_compact_writes_and_preserves_handle_on_pre_rename_failure() {
+  let tmp = TempDir::new("kv-wal-handle-swap");
+  let wal_path = tmp.path().join("swap.wal");
+  let wal = Arc::new(PostcardWalBackend::open(&wal_path).unwrap().with_compact_threshold_ops(2).with_compact_threshold_bytes(u64::MAX));
+  let kv = KvStore::new().with_backend(wal.clone()).unwrap();
+
+  // Manual compaction + post-compaction writes persist across restart.
+  kv.set("app".to_owned(), "before_manual".to_owned(), b"v1".to_vec(), None).unwrap();
+  kv.compact().unwrap();
+  kv.set("app".to_owned(), "after_manual".to_owned(), b"v2".to_vec(), None).unwrap();
+
+  // Trigger auto-compaction (threshold = 2 ops) + post-auto-compaction write.
+  kv.set("app".to_owned(), "trigger_auto".to_owned(), b"v3".to_vec(), None).unwrap();
+  kv.set("app".to_owned(), "after_auto".to_owned(), b"v4".to_vec(), None).unwrap();
+
+  // Pre-rename compaction failure (read-only parent dir on Unix) must leave original WAL handle intact.
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let compact_err = kv.compact();
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(compact_err.is_err(), "pre-rename compaction in read-only dir must fail");
+  }
+  kv.set("app".to_owned(), "after_failed_compact".to_owned(), b"v5".to_vec(), None).unwrap();
+  drop(kv);
+
+  let reloaded = KvStore::new().with_backend(Arc::new(PostcardWalBackend::open(&wal_path).unwrap())).unwrap();
+  for (k, v) in [("before_manual", &b"v1"[..]), ("after_manual", &b"v2"[..]), ("trigger_auto", &b"v3"[..]), ("after_auto", &b"v4"[..]), ("after_failed_compact", &b"v5"[..])] {
+    assert_eq!(reloaded.get("app", k).as_deref(), Some(v), "key {k} must persist on active WAL inode");
+  }
+}
+
+#[test]
+fn shared_backend_compaction_preserves_all_routed_stores_manual_auto_and_default() {
+  let tmp = TempDir::new("kv-wal-shared-backend");
+
+  // 1. Two per_store registrations sharing one PostcardWalBackend survive manual & auto compaction.
+  let shared_path = tmp.path().join("shared.wal");
+  let shared_wal: Arc<dyn KvBackend> = Arc::new(PostcardWalBackend::open(&shared_path).unwrap().with_compact_threshold_ops(3).with_compact_threshold_bytes(u64::MAX));
+  let kv = KvStore::new().with_store_backend("store_a", Arc::clone(&shared_wal)).unwrap().with_store_backend("store_b", Arc::clone(&shared_wal)).unwrap();
+  kv.set("store_a".to_owned(), "ka".to_owned(), b"va1".to_vec(), None).unwrap();
+  kv.set("store_b".to_owned(), "kb".to_owned(), b"vb1".to_vec(), None).unwrap();
+  // Manual compaction must preserve both stores.
+  kv.compact().unwrap();
+  // Trigger auto-compaction solely via writes to store_a (threshold = 3 ops).
+  kv.set("store_a".to_owned(), "ka2".to_owned(), b"va2".to_vec(), None).unwrap();
+  kv.set("store_a".to_owned(), "ka3".to_owned(), b"va3".to_vec(), None).unwrap();
+  kv.set("store_a".to_owned(), "ka4".to_owned(), b"va4".to_vec(), None).unwrap();
+  drop(kv);
+
+  let reloaded_wal: Arc<dyn KvBackend> = Arc::new(PostcardWalBackend::open(&shared_path).unwrap());
+  let reloaded = KvStore::new().with_store_backend("store_a", Arc::clone(&reloaded_wal)).unwrap().with_store_backend("store_b", Arc::clone(&reloaded_wal)).unwrap();
+  assert_eq!(reloaded.get("store_a", "ka").as_deref(), Some(&b"va1"[..]));
+  assert_eq!(reloaded.get("store_a", "ka4").as_deref(), Some(&b"va4"[..]));
+  assert_eq!(reloaded.get("store_b", "kb").as_deref(), Some(&b"vb1"[..]));
+
+  // 2. Backend registered as BOTH default_backend and per_store alongside an isolated store backend.
+  let def_path = tmp.path().join("default_and_explicit.wal");
+  let iso_path = tmp.path().join("isolated.wal");
+  let def_wal: Arc<dyn KvBackend> = Arc::new(PostcardWalBackend::open(&def_path).unwrap().with_compact_threshold_ops(u64::MAX).with_compact_threshold_bytes(u64::MAX));
+  let iso_wal: Arc<dyn KvBackend> = Arc::new(PostcardWalBackend::open(&iso_path).unwrap().with_compact_threshold_ops(u64::MAX).with_compact_threshold_bytes(u64::MAX));
+  let kv2 = KvStore::new().with_backend(Arc::clone(&def_wal)).unwrap().with_store_backend("explicit", Arc::clone(&def_wal)).unwrap().with_store_backend("isolated", Arc::clone(&iso_wal)).unwrap();
+  kv2.set("default_bucket".to_owned(), "d1".to_owned(), b"dv".to_vec(), None).unwrap();
+  kv2.set("explicit".to_owned(), "e1".to_owned(), b"ev".to_vec(), None).unwrap();
+  kv2.set("isolated".to_owned(), "i1".to_owned(), b"iv".to_vec(), None).unwrap();
+  kv2.compact().unwrap();
+  drop(kv2);
+
+  let def_loaded = PostcardWalBackend::open(&def_path).unwrap().load().unwrap();
+  assert!(def_loaded.entries.iter().any(|e| e.store == "default_bucket" && e.key == "d1"));
+  assert!(def_loaded.entries.iter().any(|e| e.store == "explicit" && e.key == "e1"));
+  assert!(!def_loaded.entries.iter().any(|e| e.store == "isolated"), "isolated store must not leak into default WAL");
+
+  let iso_loaded = PostcardWalBackend::open(&iso_path).unwrap().load().unwrap();
+  assert!(iso_loaded.entries.iter().any(|e| e.store == "isolated" && e.key == "i1"));
+  assert_eq!(iso_loaded.entries.len(), 1);
 }

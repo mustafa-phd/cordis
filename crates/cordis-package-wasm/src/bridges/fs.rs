@@ -12,17 +12,10 @@ use crate::{
   {WasmHostError, WasmRpcService, format_capability_denial_with_source},
 };
 use cordis_core::lock::{lock, read, write};
-use cordis_fs::{
-  ByteStream, EntryType, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsProvider as _, FsResult, LocalFs, MkdirOptions, OpContext, ReadOptions, ReaddirEntry, RemoveOptions, WriteOptions,
-  WriteSource, assert_location, normalize_confined_rel_path, resolve_path,
-  safe_open::{CapDir, is_symlink_io_error, open_dir_nofollow, open_dir_step},
-};
+use cordis_fs::{ByteStream, EntryType, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsResult, MkdirOptions, RemoveOptions, WriteOptions, WriteSource, assert_location, resolve_path};
 use futures_util::StreamExt;
 use std::{
   collections::{HashMap, VecDeque},
-  ffi::OsStr,
-  io::{self, ErrorKind},
-  path::{Component, Path},
   sync::atomic::{AtomicBool, AtomicU64, Ordering},
   sync::{Arc, Mutex, RwLock},
 };
@@ -208,11 +201,8 @@ fn escapes_err(vp: &str) -> String {
 fn is_local_escape(e: &FsError) -> bool {
   matches!(e.code, FsErrorCode::InterceptDenied | FsErrorCode::CrossesDevices)
 }
-fn map_local_fs_err(e: FsError, vp: &str) -> String {
+fn map_fs_err(e: FsError, vp: &str) -> String {
   if is_local_escape(&e) { escapes_err(vp) } else { e.to_string() }
-}
-fn is_escape_io_err(e: &io::Error, dir: &CapDir, name: &OsStr) -> bool {
-  e.kind() == ErrorKind::CrossesDevices || (e.kind() == ErrorKind::PermissionDenied && e.raw_os_error().is_none()) || is_symlink_io_error(e, dir, Path::new(name))
 }
 fn take_write_stream(registry: &Arc<RwLock<FsWriteStreamRegistry>>, id: u64, caller: &crate::WasmRpcCallerContext) -> Option<Arc<FsWriteStreamHandle>> {
   let mut handle = None;
@@ -229,6 +219,9 @@ fn ensure_dir_url(url: Url) -> Result<Url, WasmHostError> {
     return Ok(url);
   }
   Url::parse(&format!("{}/", url.as_str())).map_err(|e| WasmHostError::CapabilityDenied(e.to_string()))
+}
+fn strip_trailing_slash(url: &Url) -> Url {
+  if url.as_str().ends_with('/') && url.path() != "/" { Url::parse(url.as_str().trim_end_matches('/')).unwrap_or_else(|_| url.clone()) } else { url.clone() }
 }
 fn split_url_parent_leaf(url: &Url) -> Option<(Url, String)> {
   let trimmed = url.as_str().trim_end_matches('/');
@@ -267,32 +260,19 @@ pub struct WasmFsScope {
   root_url: Url,
   canonical_root: Arc<OnceCell<Url>>,
   parent_boundary: Option<Arc<Url>>,
-  local_fs: Option<LocalFs>,
 }
 impl WasmFsScope {
   pub fn new(fs: Fs, root_url: Url) -> Result<Self, WasmHostError> {
-    let root_url = ensure_dir_url(root_url)?;
-    let (pre_canon, local_fs) = if root_url.scheme() == "file" {
-      if let Ok(path) = root_url.to_file_path()
-        && open_dir_nofollow(&path).is_ok()
-      {
-        (Some(root_url.clone()), Some(LocalFs::confined(path)))
-      } else {
-        (None, None)
-      }
-    } else {
-      (None, None)
-    };
-    Self::new_confined(fs, root_url, pre_canon, None, local_fs)
+    Self::new_confined(fs, root_url, None, None)
   }
-  fn new_confined(fs: Fs, root_url: Url, pre_canon: Option<Url>, parent_boundary: Option<Arc<Url>>, local_fs: Option<LocalFs>) -> Result<Self, WasmHostError> {
+  fn new_confined(fs: Fs, root_url: Url, pre_canon: Option<Url>, parent_boundary: Option<Arc<Url>>) -> Result<Self, WasmHostError> {
     let root_url = ensure_dir_url(root_url)?;
     let mut confined = fs;
     if let Some(ref boundary) = parent_boundary {
       confined = confined.with_intercept(FsIntercept::allow(boundary.as_str(), FsPermissionSet::ALL)).map_err(|e| WasmHostError::CapabilityDenied(e.to_string()))?;
     }
     confined = confined.with_intercept(FsIntercept::allow(root_url.as_str(), FsPermissionSet::ALL)).map_err(|e| WasmHostError::CapabilityDenied(e.to_string()))?;
-    Ok(Self { fs: confined, root_url, canonical_root: Arc::new(OnceCell::new_with(pre_canon)), parent_boundary, local_fs })
+    Ok(Self { fs: confined, root_url, canonical_root: Arc::new(OnceCell::new_with(pre_canon)), parent_boundary })
   }
   pub fn resolve_sandboxed(&self, vp: &str) -> Result<Url, String> {
     let resolved = resolve_path(vp.trim_start_matches('/'), Some(&self.root_url)).map_err(|e| format!("invalid virtual path {vp:?}: {e}"))?;
@@ -304,17 +284,6 @@ impl WasmFsScope {
   }
   fn is_root_url(&self, url: &Url) -> bool {
     url.as_str().trim_end_matches('/') == self.root_url.as_str().trim_end_matches('/')
-  }
-  fn local_sandbox(&self, vp: &str, uncanon_msg: bool) -> Result<(&LocalFs, Url), String> {
-    let local = self.local_fs.as_ref().ok_or_else(|| if uncanon_msg { format!("access denied: uncanonicalized sandbox root for {vp:?}") } else { escapes_err(vp) })?;
-    Ok((local, self.resolve_sandboxed(vp)?))
-  }
-  fn local_file_target(&self, vp: &str, action: &str, uncanon_msg: bool) -> Result<(&LocalFs, Url), String> {
-    let (local, url) = self.local_sandbox(vp, uncanon_msg)?;
-    if self.is_root_url(&url) || url.as_str().ends_with('/') {
-      return Err(format!("cannot {action} directory {vp:?}"));
-    }
-    Ok((local, url))
   }
   fn is_within_bounds(&self, canon_root: &Url, target: &Url) -> bool {
     url_within(canon_root, target) && self.parent_boundary.as_ref().is_none_or(|b| url_within(b, target))
@@ -338,19 +307,17 @@ impl WasmFsScope {
     self
       .canonical_root
       .get_or_try_init(|| async {
-        let resolved = if self.root_url.scheme() == "file" {
-          if let Some(ref local) = self.local_fs {
-            local.realpath(self.root_url.clone(), &OpContext::unconfined()).await.map_err(|_| "access denied: failed to resolve sandbox root".to_owned())?;
-          } else {
-            let path = self.root_url.to_file_path().map_err(|()| "access denied: invalid sandbox root path".to_owned())?;
-            tokio::task::spawn_blocking(move || open_dir_nofollow(&path).map(|_| ()))
-              .await
-              .map_err(|_| "access denied: failed to resolve sandbox root".to_owned())?
-              .map_err(|_| "access denied: failed to resolve sandbox root".to_owned())?;
-          }
-          self.root_url.clone()
-        } else {
-          self.fs.realpath(self.root_url.clone()).await.map_err(|_| "access denied: failed to resolve sandbox root".to_owned())?
+        match self.fs.lstat(strip_trailing_slash(&self.root_url)).await {
+          Ok(st) if st.entry_type == EntryType::Symlink => return Err("access denied: symlink in sandbox root".to_owned()),
+          Ok(_) => {}
+          Err(e) if e.code == FsErrorCode::NotFound => return Err("not found: sandbox root does not exist".to_owned()),
+          Err(e) if e.code == FsErrorCode::InterceptDenied => return Ok(self.root_url.clone()),
+          Err(_) => return Err("access denied: failed to resolve sandbox root".to_owned()),
+        }
+        let resolved = match self.fs.realpath(self.root_url.clone()).await {
+          Ok(u) => u,
+          Err(e) if e.code == FsErrorCode::InterceptDenied => self.root_url.clone(),
+          Err(_) => return Err("access denied: failed to resolve sandbox root".to_owned()),
         };
         if self.parent_boundary.as_ref().is_some_and(|b| !url_within(b, &resolved)) {
           return Err("access denied: sandbox root escapes parent workspace boundary".to_owned());
@@ -361,17 +328,9 @@ impl WasmFsScope {
   }
   pub async fn resolve_canonical(&self, vp: &str) -> Result<Url, String> {
     let lexical = self.resolve_sandboxed(vp)?;
-    if self.root_url.scheme() == "file" {
-      let local = self.local_fs.as_ref().ok_or_else(|| escapes_err(vp))?;
-      match local.stat(lexical.clone(), false, &OpContext::unconfined()).await {
-        Ok(st) if st.entry_type == EntryType::Symlink => return Err(escapes_err(vp)),
-        Ok(_) => return Ok(lexical),
-        Err(e) if is_local_escape(&e) => return Err(escapes_err(vp)),
-        Err(e) => return Err(format!("access denied: failed to resolve virtual path {vp:?}: {}", e.code)),
-      }
-    }
-    let canon_root = self.canonical_root_url().await.map_err(|_| escapes_err(vp))?;
-    let canon_target = self.fs.realpath(lexical).await.map_err(|e| format!("access denied: failed to resolve virtual path {vp:?}: {}", e.code))?;
+    self.check_non_symlink(lexical.clone(), vp, "symlink").await?;
+    let canon_root = self.canonical_root_url().await?;
+    let canon_target = self.fs.realpath(lexical).await.map_err(|e| if is_local_escape(&e) { escapes_err(vp) } else { format!("access denied: failed to resolve virtual path {vp:?}: {}", e.code) })?;
     if !self.is_within_bounds(canon_root, &canon_target) {
       return Err(escapes_err(vp));
     }
@@ -389,7 +348,11 @@ impl WasmFsScope {
       return Err((None, escapes_err(vp)));
     }
     let canon_root = self.canonical_root_url().await.map_err(|_| (None, escapes_err(vp)))?;
-    let canon_parent = self.fs.realpath(parent).await.map_err(|e| (Some(e.code), format!("access denied: failed to resolve parent of virtual path {vp:?}: {}", e.code)))?;
+    let canon_parent = self
+      .fs
+      .realpath(parent)
+      .await
+      .map_err(|e| if is_local_escape(&e) { (Some(e.code), escapes_err(vp)) } else { (Some(e.code), format!("access denied: failed to resolve parent of virtual path {vp:?}: {}", e.code)) })?;
     if !self.is_within_bounds(canon_root, &canon_parent) {
       return Err((None, escapes_err(vp)));
     }
@@ -403,26 +366,18 @@ impl WasmFsScope {
     Ok(target)
   }
   async fn check_non_symlink(&self, url: Url, vp: &str, symlink_msg: &str) -> Result<(), String> {
-    match self.fs.lstat(url).await {
-      Ok(st) if st.entry_type == EntryType::Symlink => Err(format!("access denied: {symlink_msg} for {vp:?}")),
+    let inspect_url = if !self.is_root_url(&url) { strip_trailing_slash(&url) } else { url };
+    match self.fs.lstat(inspect_url).await {
+      Ok(st) if st.entry_type == EntryType::Symlink => Err(format!("access denied: {symlink_msg} for {vp:?} escapes sandbox root")),
       Ok(_) => Ok(()),
       Err(e) if e.code == FsErrorCode::NotFound => Ok(()),
+      Err(e) if is_local_escape(&e) => Err(escapes_err(vp)),
       Err(e) => Err(format!("access denied: failed to inspect virtual path {vp:?}: {}", e.code)),
     }
   }
   pub async fn resolve_canonical_for_write(&self, vp: &str) -> Result<Url, String> {
     let lexical = self.resolve_sandboxed(vp)?;
     let trailing_slash = lexical.as_str().ends_with('/');
-    if self.root_url.scheme() == "file" {
-      let local = self.local_fs.as_ref().ok_or_else(|| format!("access denied: uncanonicalized sandbox root for {vp:?}"))?;
-      return match local.stat(lexical.clone(), false, &OpContext::unconfined()).await {
-        Ok(st) if st.entry_type == EntryType::Symlink => Err(escapes_err(vp)),
-        Ok(_) => Ok(lexical),
-        Err(e) if e.code == FsErrorCode::NotFound => Ok(lexical),
-        Err(e) if is_local_escape(&e) => Err(escapes_err(vp)),
-        Err(e) => Err(format!("access denied: failed to resolve virtual path {vp:?}: {}", e.code)),
-      };
-    }
     if self.parent_boundary.as_ref().is_some_and(|b| !url_within(b, &lexical)) {
       return Err(escapes_err(vp));
     }
@@ -431,17 +386,21 @@ impl WasmFsScope {
       Ok(canon_root) => (canon_root.clone(), self.root_url.clone(), false),
       Err(_) => {
         let Some(ref boundary) = self.parent_boundary else {
-          return Err(escapes_err(vp));
+          return Err(format!("access denied: uncanonicalized sandbox root for {vp:?}"));
         };
-        let canon_boundary = self.fs.realpath(boundary.as_ref().clone()).await.map_err(|_| escapes_err(vp))?;
-        if !url_within(boundary, &canon_boundary) {
-          return Err(escapes_err(vp));
-        }
-        (canon_boundary, boundary.as_ref().clone(), true)
+        (boundary.as_ref().clone(), boundary.as_ref().clone(), true)
       }
     };
     let (mut cur, mut tail) = (lexical, Vec::new());
     loop {
+      if require_under_self_root && cur.as_str().trim_end_matches('/') == stop_url.as_str().trim_end_matches('/') {
+        tail.reverse();
+        let target = append_url_segments(&bound_root, &tail, trailing_slash)?;
+        if !self.is_within_bounds(&bound_root, &target) || !url_within(&self.root_url, &target) {
+          return Err(escapes_err(vp));
+        }
+        return Ok(target);
+      }
       match self.fs.realpath(cur.clone()).await {
         Ok(canon_ancestor) => {
           self.check_non_symlink(cur.clone(), vp, "symlink in write path").await?;
@@ -465,81 +424,41 @@ impl WasmFsScope {
           tail.push(leaf);
           cur = parent;
         }
+        Err(e) if is_local_escape(&e) => return Err(escapes_err(vp)),
         Err(e) => return Err(format!("access denied: failed to resolve virtual path {vp:?}: {}", e.code)),
       }
     }
   }
   pub async fn sub_scope_async(&self, sub_root: &str) -> Result<Self, WasmHostError> {
-    let (valid, resolved) = self.validate_sub_root(sub_root)?;
+    let (valid, _resolved) = self.validate_sub_root(sub_root)?;
     let deny = WasmHostError::CapabilityDenied;
-    if self.root_url.scheme() != "file" {
-      let canon_parent_url = ensure_dir_url(self.canonical_root_url().await.map_err(deny)?.clone())?;
-      let resolved_under_canon = ensure_dir_url(resolve_path(valid.as_str(), Some(&canon_parent_url)).map_err(|e| deny(format!("invalid fs_root {sub_root:?}: {e}")))?)?;
-      let parent_boundary = Some(self.parent_boundary.clone().unwrap_or_else(|| Arc::new(canon_parent_url)));
-      self.check_non_symlink(resolved_under_canon.clone(), sub_root, "symlink in fs_root").await.map_err(deny)?;
-      return match self.fs.realpath(resolved_under_canon.clone()).await {
-        Ok(canon_child) => {
-          let canon_child_url = ensure_dir_url(canon_child)?;
-          if parent_boundary.as_ref().is_some_and(|b| !url_within(b, &canon_child_url)) {
-            return Err(deny(format!("access denied: fs_root {sub_root:?} escapes workspace root")));
-          }
-          Self::new_confined(self.fs.clone(), canon_child_url.clone(), Some(canon_child_url), parent_boundary, None)
-        }
-        Err(e) if e.code == FsErrorCode::NotFound => Self::new_confined(self.fs.clone(), resolved_under_canon, None, parent_boundary, None),
-        Err(e) => Err(deny(format!("access denied: failed to resolve fs_root {sub_root:?}: {}", e.code))),
-      };
+    let canon_parent_url = ensure_dir_url(self.canonical_root_url().await.map_err(deny)?.clone())?;
+    let resolved_under_canon = ensure_dir_url(resolve_path(valid.as_str(), Some(&canon_parent_url)).map_err(|e| deny(format!("invalid fs_root {sub_root:?}: {e}")))?)?;
+    let parent_boundary = Some(self.parent_boundary.clone().unwrap_or_else(|| Arc::new(canon_parent_url)));
+    match self.fs.lstat(strip_trailing_slash(&resolved_under_canon)).await {
+      Ok(st) if st.entry_type == EntryType::Symlink => return Err(deny(format!("access denied: symlink in fs_root {sub_root:?} escapes sandbox root"))),
+      Ok(_) => {}
+      Err(e) if e.code == FsErrorCode::NotFound => return Self::new_confined(self.fs.clone(), resolved_under_canon, None, parent_boundary),
+      Err(e) if is_local_escape(&e) => return Err(deny(format!("access denied: fs_root {sub_root:?} escapes workspace root"))),
+      Err(e) => return Err(deny(format!("access denied: failed to inspect fs_root {sub_root:?}: {}", e.code))),
     }
-    if self.local_fs.is_none() {
-      return Err(deny(format!("access denied: uncanonicalized workspace root for fs_root {sub_root:?}")));
-    }
-    let sub_rel = normalize_confined_rel_path(Path::new(&valid)).ok_or_else(|| deny(format!("access denied: fs_root {sub_root:?} escapes workspace root")))?;
-    let child_url = ensure_dir_url(resolved)?;
-    let (Ok(parent_path), Ok(child_path)) = (self.root_url.to_file_path(), child_url.to_file_path()) else {
-      return Err(deny(format!("access denied: invalid workspace path for fs_root {sub_root:?}")));
-    };
-    let parent_boundary = Some(self.parent_boundary.clone().unwrap_or_else(|| Arc::new(self.root_url.clone())));
-    let sub_root_owned = sub_root.to_owned();
-    let exists = tokio::task::spawn_blocking(move || {
-      let base = match open_dir_nofollow(&parent_path) {
-        Ok(d) => d,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(WasmHostError::CapabilityDenied(format!("access denied: fs_root {sub_root_owned:?}: {e}"))),
-      };
-      let mut owned_cur: Option<CapDir> = None;
-      for comp in sub_rel.components().filter_map(|c| if let Component::Normal(s) = c { Some(s) } else { None }) {
-        let dir = owned_cur.as_ref().unwrap_or(&base);
-        match open_dir_step(dir, comp, false) {
-          Ok(next) => owned_cur = Some(next),
-          Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-          Err(e) if is_escape_io_err(&e, dir, comp) => {
-            return Err(WasmHostError::CapabilityDenied(format!("access denied: fs_root {sub_root_owned:?} symlink escapes workspace root")));
-          }
-          Err(e) => return Err(WasmHostError::CapabilityDenied(format!("access denied: fs_root {sub_root_owned:?}: {e}"))),
+    match self.fs.realpath(resolved_under_canon.clone()).await {
+      Ok(canon_child) => {
+        let canon_child_url = ensure_dir_url(canon_child)?;
+        if parent_boundary.as_ref().is_some_and(|b| !url_within(b, &canon_child_url)) {
+          return Err(deny(format!("access denied: fs_root {sub_root:?} escapes workspace root")));
         }
+        Self::new_confined(self.fs.clone(), canon_child_url.clone(), Some(canon_child_url), parent_boundary)
       }
-      Ok(true)
-    })
-    .await
-    .map_err(|e| deny(format!("failed to resolve fs_root {sub_root:?}: {e}")))??;
-    let pre_canon = exists.then(|| child_url.clone());
-    Self::new_confined(self.fs.clone(), child_url, pre_canon, parent_boundary, Some(LocalFs::confined(child_path)))
+      Err(e) if e.code == FsErrorCode::NotFound => Self::new_confined(self.fs.clone(), resolved_under_canon, None, parent_boundary),
+      Err(e) if is_local_escape(&e) => Err(deny(format!("access denied: fs_root {sub_root:?} escapes workspace root"))),
+      Err(e) => Err(deny(format!("access denied: failed to resolve fs_root {sub_root:?}: {}", e.code))),
+    }
   }
 }
 
-fn map_entry(e: ReaddirEntry) -> FsDirEntry {
-  FsDirEntry { name: e.name(), entry_type: e.entry_type() }
-}
 pub fn fs_rpc_service(base_scope: WasmFsScope) -> WasmRpcService {
   fs_rpc_service_with_max_dir_entries(base_scope, DEFAULT_MAX_READ_DIR_ENTRIES)
-}
-
-async fn stat_local_non_symlink(local: &LocalFs, url: Url, vp: &str, allow_not_found: bool) -> Result<Option<cordis_fs::Stats>, String> {
-  match local.stat(url, false, &OpContext::unconfined()).await {
-    Ok(st) if st.entry_type == EntryType::Symlink => Err(escapes_err(vp)),
-    Ok(st) => Ok(Some(st)),
-    Err(e) if allow_not_found && e.code == FsErrorCode::NotFound => Ok(None),
-    Err(e) => Err(map_local_fs_err(e, vp)),
-  }
 }
 
 pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entries: usize) -> WasmRpcService {
@@ -575,57 +494,44 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
         None if is_host => base_scope,
         None => return Err(denial.unwrap_or_else(|| "access denied: missing fs_root capability".to_owned())),
       };
-      let is_local = scope.root_url.scheme() == "file";
-      let ctx = OpContext::unconfined();
       rpc_dispatch! {
         "fs", method.as_str(), payload, max_bytes;
         "read_file" (req: FsReadFileRequest) => {
-          let buf = if is_local {
-            let (local, url) = scope.local_file_target(&req.path, "read", false)?;
-            let stream = local.read(url, ReadOptions::default(), &ctx).await.map_err(|e| map_local_fs_err(e, &req.path))?.stream;
-            collect_bounded_stream(stream, max_bytes, |e| map_local_fs_err(e, &req.path)).await?
-          } else {
-            let url = scope.resolve_canonical(&req.path).await?;
-            let stream = scope.fs().file(url).map_err(|e| e.to_string())?.stream().map_err(|e| e.to_string())?;
-            collect_bounded_stream(stream, max_bytes, |e| e.to_string()).await?
-          };
+          let url = scope.resolve_canonical(&req.path).await?;
+          if scope.is_root_url(&url) || url.as_str().ends_with('/') {
+            return Err(format!("cannot read directory {:?}", req.path));
+          }
+          let stream = scope.fs().file(url).map_err(|e| map_fs_err(e, &req.path))?.stream().map_err(|e| map_fs_err(e, &req.path))?;
+          let buf = collect_bounded_stream(stream, max_bytes, |e| map_fs_err(e, &req.path)).await?;
           encode_rpc_bounded(&FsReadFileResponse { data: buf }, max_bytes)
         },
         "read_file_range" (req: FsReadFileRangeRequest) => {
           let (requested, effective_len) = validate_read_range(&req, max_bytes)?;
           let start = i64::try_from(req.offset).map_err(|_| "range offset exceeds i64::MAX".to_owned())?;
           let probe_end = req.offset.checked_add(effective_len as u64).and_then(|v| v.checked_add(1)).and_then(|v| i64::try_from(v).ok());
-          let resp = if is_local {
-            let (local, url) = scope.local_file_target(&req.path, "read", false)?;
-            if requested == 0 {
-              let st = stat_local_non_symlink(local, url, &req.path, false).await?.ok_or_else(|| escapes_err(&req.path))?;
-              FsReadFileRangeResponse { data: Vec::new(), eof: req.offset >= st.size }
-            } else {
-              let opts = ReadOptions { start: Some(start), end: probe_end, ..Default::default() };
-              let stream = local.read(url, opts, &ctx).await.map_err(|e| map_local_fs_err(e, &req.path))?.stream;
-              collect_range_stream(stream, effective_len, |e| map_local_fs_err(e, &req.path)).await?
+          let url = scope.resolve_canonical(&req.path).await?;
+          if scope.is_root_url(&url) || url.as_str().ends_with('/') {
+            return Err(format!("cannot read directory {:?}", req.path));
+          }
+          let resp = if requested == 0 {
+            let st = scope.fs().lstat(url).await.map_err(|e| map_fs_err(e, &req.path))?;
+            if st.entry_type == EntryType::Symlink {
+              return Err(escapes_err(&req.path));
             }
+            FsReadFileRangeResponse { data: Vec::new(), eof: req.offset >= st.size }
           } else {
-            let url = scope.resolve_canonical(&req.path).await?;
-            if requested == 0 {
-              let st = scope.fs().stat(url).await.map_err(|e| e.to_string())?;
-              FsReadFileRangeResponse { data: Vec::new(), eof: req.offset >= st.size }
-            } else {
-              let stream = scope.fs().file(url).map_err(|e| e.to_string())?.slice(Some(start), probe_end).stream().map_err(|e| e.to_string())?;
-              collect_range_stream(stream, effective_len, |e| e.to_string()).await?
-            }
+            let stream = scope.fs().file(url).map_err(|e| map_fs_err(e, &req.path))?.slice(Some(start), probe_end).stream().map_err(|e| map_fs_err(e, &req.path))?;
+            collect_range_stream(stream, effective_len, |e| map_fs_err(e, &req.path)).await?
           };
           encode_rpc_bounded(&resp, max_bytes)
         },
         "write_file" (req: FsWriteFileRequest) -> {
           if req.data.len() > max_bytes { return Err(format!("write payload ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", req.data.len())); }
-          if is_local {
-            let (local, url) = scope.local_file_target(&req.path, "write", true)?;
-            local.write_bytes(url, req.data, WriteOptions { atomic: true, ..Default::default() }, &ctx).await.map_err(|e| map_local_fs_err(e, &req.path))
-          } else {
-            let url = scope.resolve_canonical_for_write(&req.path).await?;
-            scope.fs().write_file(url, WriteSource::Bytes(req.data)).await.map_err(|e| e.to_string())
+          let url = scope.resolve_canonical_for_write(&req.path).await?;
+          if scope.is_root_url(&url) || url.as_str().ends_with('/') {
+            return Err(format!("cannot write directory {:?}", req.path));
           }
+          scope.fs().write_file_with(url, WriteSource::Bytes(req.data), WriteOptions { atomic: true, ..Default::default() }).await.map(|_| ()).map_err(|e| map_fs_err(e, &req.path))
         },
         "write_stream_open" (req: FsWriteStreamOpenRequest) => {
           let max_open = caller.max_open_http_streams().clamp(1, DEFAULT_MAX_OPEN_FS_WRITE_STREAMS);
@@ -638,17 +544,16 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
             |h| h.cancel(),
             || format!("open fs write stream limit exceeded (max {max_open})"),
           )?;
-          let url = if is_local {
-            let (local, url) = scope.local_file_target(&req.path, "write", true)?;
-            if let Some(st) = stat_local_non_symlink(local, url.clone(), &req.path, true).await?
-              && st.entry_type == EntryType::Directory
-            {
-              return Err(format!("is a directory: {:?}", req.path));
-            }
-            url
-          } else {
-            scope.resolve_canonical_for_write(&req.path).await?
-          };
+          let url = scope.resolve_canonical_for_write(&req.path).await?;
+          if scope.is_root_url(&url) || url.as_str().ends_with('/') {
+            return Err(format!("cannot write directory {:?}", req.path));
+          }
+          match scope.fs().lstat(url.clone()).await {
+            Ok(st) if st.entry_type == EntryType::Symlink => return Err(escapes_err(&req.path)),
+            Ok(_) => {}
+            Err(e) if e.code == FsErrorCode::NotFound => {}
+            Err(e) => return Err(map_fs_err(e, &req.path)),
+          }
           let max_total_bytes = max_bytes.saturating_mul(MAX_FS_WRITE_STREAM_MULTIPLIER);
           let (tx, rx) = mpsc::channel::<FsResult<Vec<u8>>>(FS_WRITE_CHANNEL_CAPACITY);
           let finished = Arc::new(AtomicBool::new(false));
@@ -685,17 +590,10 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
               |g, id, entry| g.record_expired_error(id, entry.owner, entry.value.timeout_ms),
               |h| h.cancel(),
             );
-            let (local_fs_opt, fs_clone, vp_owned) = (scope.local_fs.clone(), scope.fs().clone(), req.path);
+            let (fs_clone, vp_owned) = (scope.fs().clone(), req.path);
             let task = tokio::spawn(async move {
               let write_opts = WriteOptions { atomic: true, ..Default::default() };
-              if let Some(local) = local_fs_opt {
-                local.write(url, byte_stream, write_opts, &OpContext::unconfined()).await.map(|_| ()).map_err(|e| map_local_fs_err(e, &vp_owned))
-              } else {
-                match fs_clone.file(url) {
-                  Ok(file) => file.write_with(WriteSource::Stream(byte_stream), write_opts).await.map(|_| ()).map_err(|e| e.to_string()),
-                  Err(e) => Err(e.to_string()),
-                }
-              }
+              fs_clone.write_file_with(url, WriteSource::Stream(byte_stream), write_opts).await.map(|_| ()).map_err(|e| map_fs_err(e, &vp_owned))
             });
             *lock(&handle.abort_handle) = Some(task.abort_handle());
             state.task = Some(task);
@@ -777,82 +675,45 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
           Ok::<_, String>(FsWriteStreamAbortResponse { aborted })
         },
         "stat" (req: FsStatRequest) -> {
-          if is_local {
-            let (local, url) = scope.local_sandbox(&req.path, false)?;
-            stat_local_non_symlink(local, url, &req.path, false).await?.ok_or_else(|| escapes_err(&req.path))
-          } else {
-            let url = scope.resolve_canonical(&req.path).await?;
-            scope.fs().stat(url).await.map_err(|e| e.to_string())
+          let url = scope.resolve_canonical(&req.path).await?;
+          let st = scope.fs().lstat(url).await.map_err(|e| map_fs_err(e, &req.path))?;
+          if st.entry_type == EntryType::Symlink {
+            return Err(escapes_err(&req.path));
           }
+          Ok::<_, String>(st)
         },
         "read_dir" (req: FsReadDirRequest) => {
           let (mut entries, mut used_bytes) = (Vec::new(), 0usize);
-          if is_local {
-            let (local, url) = scope.local_sandbox(&req.path, false)?;
-            let mut stream = local.readdir(url, &ctx).await.map_err(|e| map_local_fs_err(e, &req.path))?;
-            while let Some(item) = stream.next().await {
-              let item = item.map_err(|e| map_local_fs_err(e, &req.path))?;
-              push_dir_entry_bounded(&mut entries, &mut used_bytes, FsDirEntry { name: item.name, entry_type: item.entry_type }, max_dir_entries, max_bytes)?;
-            }
-          } else {
-            let url = scope.resolve_canonical(&req.path).await?;
-            let raw_entries = scope.fs().readdir(url).await.map_err(|e| e.to_string())?;
-            if raw_entries.len() > max_dir_entries { return Err(format!("directory listing ({} entries) exceeds maximum allowed ({max_dir_entries} entries)", raw_entries.len())); }
-            entries.reserve(raw_entries.len());
-            for entry in raw_entries {
-              push_dir_entry_bounded(&mut entries, &mut used_bytes, map_entry(entry), max_dir_entries, max_bytes)?;
-            }
+          let url = scope.resolve_canonical(&req.path).await?;
+          let mut stream = scope.fs().readdir_stream(url).await.map_err(|e| map_fs_err(e, &req.path))?;
+          while let Some(item) = stream.next().await {
+            let item = item.map_err(|e| map_fs_err(e, &req.path))?;
+            push_dir_entry_bounded(&mut entries, &mut used_bytes, FsDirEntry { name: item.name, entry_type: item.entry_type }, max_dir_entries, max_bytes)?;
           }
           encode_rpc_bounded(&FsReadDirResponse { entries }, max_bytes)
         },
         "mkdir" (req: FsMkdirRequest) -> {
-          if is_local {
-            let (local, url) = scope.local_sandbox(&req.path, true)?;
-            local.mkdir(url, req.recursive, &ctx).await.map_err(|e| map_local_fs_err(e, &req.path))
-          } else {
-            let url = scope.resolve_canonical_for_write(&req.path).await?;
-            scope.fs().mkdir_with(url, MkdirOptions { recursive: req.recursive }).await.map_err(|e| e.to_string())
-          }
+          let url = scope.resolve_canonical_for_write(&req.path).await?;
+          scope.fs().mkdir_with(url, MkdirOptions { recursive: req.recursive }).await.map_err(|e| map_fs_err(e, &req.path))
         },
         "remove" (req: FsRemoveRequest) -> {
-          if is_local {
-            let (local, url) = scope.local_sandbox(&req.path, false)?;
-            if scope.is_root_url(&url) {
-              return Err("access denied: cannot remove sandbox root".to_owned());
-            }
-            match local.remove(url, req.recursive, &ctx).await {
-              Ok(()) => Ok(()),
-              Err(e) if req.force && matches!(e.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory) => Ok(()),
-              Err(e) => Err(map_local_fs_err(e, &req.path)),
-            }
-          } else {
-            let url = match scope.resolve_parent_canonical_checked(&req.path, "remove").await {
-              Ok(u) => u,
-              Err((Some(FsErrorCode::NotFound | FsErrorCode::NotADirectory), _)) if req.force => return encode_rpc_bounded(&(), max_bytes),
-              Err((_, e)) => return Err(e),
-            };
-            match scope.fs().remove_with(url, RemoveOptions { recursive: req.recursive, force: req.force }).await {
-              Ok(()) => Ok(()),
-              Err(e) if req.force && matches!(e.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory) => Ok(()),
-              Err(e) => Err(e.to_string()),
-            }
+          let url = match scope.resolve_parent_canonical_checked(&req.path, "remove").await {
+            Ok(u) => u,
+            Err((Some(FsErrorCode::NotFound | FsErrorCode::NotADirectory), _)) if req.force => return encode_rpc_bounded(&(), max_bytes),
+            Err((_, e)) => return Err(e),
+          };
+          match scope.fs().remove_with(url, RemoveOptions { recursive: req.recursive, force: req.force }).await {
+            Ok(()) => Ok(()),
+            Err(e) if req.force && matches!(e.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory) => Ok(()),
+            Err(e) => Err(map_fs_err(e, &req.path)),
           }
         },
         "rename" (req: FsRenameRequest) -> {
-          if is_local {
-            let (local, from_url) = scope.local_sandbox(&req.from, false)?;
-            let to_url = scope.resolve_sandboxed(&req.to)?;
-            if scope.is_root_url(&from_url) || scope.is_root_url(&to_url) {
-              return Err("access denied: cannot rename sandbox root".to_owned());
-            }
-            stat_local_non_symlink(local, from_url.clone(), &req.from, true).await?;
-            stat_local_non_symlink(local, to_url.clone(), &req.to, true).await?;
-            local.rename(from_url, to_url, &ctx).await.map_err(|e| map_local_fs_err(e, &req.to))
-          } else {
-            let from = scope.resolve_parent_canonical_checked(&req.from, "rename").await.map_err(|(_, e)| e)?;
-            let to = scope.resolve_parent_canonical_checked(&req.to, "rename").await.map_err(|(_, e)| e)?;
-            scope.fs().rename(from, to).await.map_err(|e| e.to_string())
-          }
+          let from = scope.resolve_parent_canonical_checked(&req.from, "rename").await.map_err(|(_, e)| e)?;
+          let to = scope.resolve_parent_canonical_checked(&req.to, "rename").await.map_err(|(_, e)| e)?;
+          scope.check_non_symlink(from.clone(), &req.from, "symlink source").await?;
+          scope.check_non_symlink(to.clone(), &req.to, "symlink target").await?;
+          scope.fs().rename(from, to).await.map_err(|e| map_fs_err(e, &req.to))
         }
       }
     })

@@ -3,7 +3,7 @@ mod variables;
 mod wal;
 #[cfg(any(feature = "bridges", feature = "wasi-cloud"))]
 pub(crate) use kv::KvOpError;
-#[cfg(feature = "bridges")]
+#[cfg(feature = "bridge-timer")]
 pub(crate) use kv::MAX_DURATION_MS;
 pub use kv::{DEFAULT_MAX_BATCH_ITEMS, KvBackend, KvBatchMutation, KvLoadedEntry, KvLoadedState, KvMutation, KvStore};
 #[cfg(feature = "bridges")]

@@ -280,11 +280,6 @@ impl WasmPluginHandle {
   pub fn name(&self) -> &str {
     &self.plugin_name
   }
-  #[cfg(feature = "bridge-template")]
-  #[inline]
-  pub(crate) fn fiber_id(&self) -> u64 {
-    self.host.resources.fiber_id()
-  }
   #[inline]
   pub fn abi_version(&self) -> WasmPluginAbiVersion {
     WasmPluginAbiVersion::V1_0_0

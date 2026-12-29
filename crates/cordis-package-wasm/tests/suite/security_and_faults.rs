@@ -2174,3 +2174,94 @@ async fn http_stream_deadline_reaper_wakes_on_shorter_deadline_and_restores_quot
   tokio::time::resume();
   server.abort();
 }
+
+#[tokio::test]
+async fn wasm_fs_scope_enforces_intercept_policies_and_custom_file_mounts() {
+  use cordis_fs::{Fs, FsIntercept, FsPermissionSet, LocalFs, MemoryFs};
+  use cordis_package_wasm::bridges::{WasmFsScope, fs_rpc_service};
+  use cordis_package_wasm::wire::fs::{
+    MkdirRequest, ReadDirRequest, ReadDirResponse, ReadFileRangeRequest, ReadFileRangeResponse, ReadFileRequest, ReadFileResponse, RemoveRequest, RenameRequest, StatRequest, WriteFileRequest,
+    WriteStreamChunkRequest, WriteStreamFinishRequest, WriteStreamOpenRequest, WriteStreamOpenResponse,
+  };
+
+  let tmp = TempDir::new("wasm-fs-intercept-and-mount");
+  let ws = tmp.path();
+  let sandbox = ws.join("sandbox");
+  std::fs::create_dir_all(&sandbox).unwrap();
+  std::fs::write(ws.join("sibling.txt"), b"outside-sandbox").unwrap();
+  std::fs::write(sandbox.join("allowed.txt"), b"inside-sandbox").unwrap();
+  let ws_url = url::Url::from_directory_path(ws).unwrap();
+  let sandbox_url = url::Url::from_directory_path(&sandbox).unwrap();
+  let caller = WasmRpcCallerContext::host();
+
+  // 1. FsIntercept::deny_all() blocks all 9 RPC methods and sub_scope_async on file:// URLs.
+  let deny_fs = Fs::new();
+  let _m1 = deny_fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let deny_scope = WasmFsScope::new(deny_fs.with_intercept(FsIntercept::deny_all()).unwrap(), ws_url.clone()).unwrap();
+  assert!(deny_scope.sub_scope_async("sandbox").await.is_err(), "deny_all must block sub_scope_async");
+  let deny_svc = fs_rpc_service(deny_scope);
+  assert!(deny_svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "sandbox/allowed.txt".into() }).unwrap()).await.is_err());
+  assert!(deny_svc.call_with_context(&caller, "read_file_range", encode_postcard(&ReadFileRangeRequest { path: "sandbox/allowed.txt".into(), offset: 0, length: 4 }).unwrap()).await.is_err());
+  assert!(deny_svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "sandbox/w.txt".into(), data: b"x".to_vec() }).unwrap()).await.is_err());
+  assert!(deny_svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "sandbox/ws.txt".into() }).unwrap()).await.is_err());
+  assert!(deny_svc.call_with_context(&caller, "stat", encode_postcard(&StatRequest { path: "sandbox/allowed.txt".into() }).unwrap()).await.is_err());
+  assert!(deny_svc.call_with_context(&caller, "read_dir", encode_postcard(&ReadDirRequest { path: "sandbox".into() }).unwrap()).await.is_err());
+  assert!(deny_svc.call_with_context(&caller, "mkdir", encode_postcard(&MkdirRequest { path: "sandbox/new".into(), recursive: false }).unwrap()).await.is_err());
+  assert!(deny_svc.call_with_context(&caller, "remove", encode_postcard(&RemoveRequest { path: "sandbox/allowed.txt".into(), recursive: false, force: false }).unwrap()).await.is_err());
+  assert!(deny_svc.call_with_context(&caller, "rename", encode_postcard(&RenameRequest { from: "sandbox/allowed.txt".into(), to: "sandbox/moved.txt".into() }).unwrap()).await.is_err());
+
+  // 2. Read-only FsPermissionSet::READ allows read/stat/read_dir and denies write/mkdir/remove/rename.
+  let ro_fs = Fs::new();
+  let _m2 = ro_fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let ro_scope = WasmFsScope::new(ro_fs.with_intercept(FsIntercept::allow(sandbox_url.as_str(), FsPermissionSet::READ)).unwrap(), sandbox_url.clone()).unwrap();
+  let ro_svc = fs_rpc_service(ro_scope);
+  let rd_raw = ro_svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "allowed.txt".into() }).unwrap()).await.unwrap();
+  let rd: ReadFileResponse = cordis_package_wasm::decode_postcard(&rd_raw).unwrap();
+  assert_eq!(rd.data, b"inside-sandbox");
+  let rng_raw = ro_svc.call_with_context(&caller, "read_file_range", encode_postcard(&ReadFileRangeRequest { path: "allowed.txt".into(), offset: 0, length: 6 }).unwrap()).await.unwrap();
+  let rng: ReadFileRangeResponse = cordis_package_wasm::decode_postcard(&rng_raw).unwrap();
+  assert_eq!(rng.data, b"inside");
+  ro_svc.call_with_context(&caller, "stat", encode_postcard(&StatRequest { path: "allowed.txt".into() }).unwrap()).await.unwrap();
+  let dir_raw = ro_svc.call_with_context(&caller, "read_dir", encode_postcard(&ReadDirRequest { path: ".".into() }).unwrap()).await.unwrap();
+  let dir: ReadDirResponse = cordis_package_wasm::decode_postcard(&dir_raw).unwrap();
+  assert!(dir.entries.iter().any(|e| e.name == "allowed.txt"));
+  assert!(ro_svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "ro.txt".into(), data: b"no".to_vec() }).unwrap()).await.is_err());
+  assert!(ro_svc.call_with_context(&caller, "mkdir", encode_postcard(&MkdirRequest { path: "ro_dir".into(), recursive: false }).unwrap()).await.is_err());
+  assert!(ro_svc.call_with_context(&caller, "remove", encode_postcard(&RemoveRequest { path: "allowed.txt".into(), recursive: false, force: false }).unwrap()).await.is_err());
+  assert!(ro_svc.call_with_context(&caller, "rename", encode_postcard(&RenameRequest { from: "allowed.txt".into(), to: "moved.txt".into() }).unwrap()).await.is_err());
+  let stream_ro_res = async {
+    let open_raw = ro_svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "ro_stream.txt".into() }).unwrap()).await?;
+    let open: WriteStreamOpenResponse = cordis_package_wasm::decode_postcard(&open_raw).map_err(|e| e.to_string())?;
+    ro_svc.call_with_context(&caller, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: open.stream_id, chunk: b"no".to_vec() }).unwrap()).await?;
+    ro_svc.call_with_context(&caller, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: open.stream_id }).unwrap()).await
+  }
+  .await;
+  assert!(stream_ro_res.is_err(), "read-only policy must deny write_stream");
+
+  // 3. Narrow prefix allowlist (workspace root with allow only on sandbox/) allows sandbox/ and denies sibling files.
+  let narrow_fs = Fs::new();
+  let _m3 = narrow_fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let narrow_scope = WasmFsScope::new(narrow_fs.with_intercept(FsIntercept::allow(sandbox_url.as_str(), FsPermissionSet::ALL)).unwrap(), ws_url.clone()).unwrap();
+  assert!(narrow_scope.sub_scope_async("sandbox").await.is_ok(), "narrow allowlist must allow sub_scope_async inside sandbox");
+  assert!(narrow_scope.sub_scope_async("outside").await.is_err(), "narrow allowlist must deny sub_scope_async outside sandbox");
+  let narrow_svc = fs_rpc_service(narrow_scope);
+  let ok_raw = narrow_svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "sandbox/allowed.txt".into() }).unwrap()).await.unwrap();
+  let ok_rd: ReadFileResponse = cordis_package_wasm::decode_postcard(&ok_raw).unwrap();
+  assert_eq!(ok_rd.data, b"inside-sandbox");
+  assert!(narrow_svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "sibling.txt".into() }).unwrap()).await.is_err());
+  assert!(narrow_svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "sibling.txt".into(), data: b"pwn".to_vec() }).unwrap()).await.is_err());
+  assert_eq!(std::fs::read(ws.join("sibling.txt")).unwrap(), b"outside-sandbox");
+
+  // 4. Custom file: FsProvider mount (MemoryFs mounted on file:/) is used instead of host LocalFs.
+  let mem_mount_url = url::Url::parse("file:///virtual-custom-mount/").unwrap();
+  let custom_fs = Fs::new();
+  let _m4 = custom_fs.mount("file:///", Arc::new(MemoryFs::new())).unwrap();
+  custom_fs.mkdir_all(mem_mount_url.clone()).await.unwrap();
+  let custom_scope = WasmFsScope::new(custom_fs.clone(), mem_mount_url.clone()).unwrap();
+  let custom_svc = fs_rpc_service(custom_scope);
+  custom_svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "mounted.txt".into(), data: b"from-memory-provider".to_vec() }).unwrap()).await.unwrap();
+  let custom_rd_raw = custom_svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "mounted.txt".into() }).unwrap()).await.unwrap();
+  let custom_rd: ReadFileResponse = cordis_package_wasm::decode_postcard(&custom_rd_raw).unwrap();
+  assert_eq!(custom_rd.data, b"from-memory-provider");
+  assert_eq!(custom_fs.read_bytes("file:///virtual-custom-mount/mounted.txt").await.unwrap(), b"from-memory-provider");
+}

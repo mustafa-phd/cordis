@@ -13,6 +13,7 @@ const KV_WAL_FRAME_MUTATION: u8 = 1;
 const KV_WAL_FRAME_SNAPSHOT: u8 = 2;
 const KV_WAL_FRAME_SNAPSHOT_CHUNK: u8 = 3;
 const KV_WAL_FRAME_HDR_LEN: usize = 1 + 4 + 32;
+const KV_WAL_SNAPSHOT_CHUNK_META_LEN: usize = 8;
 const DEFAULT_WAL_COMPACT_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_WAL_COMPACT_THRESHOLD_OPS: u64 = 4_096;
 pub const MAX_WAL_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -22,7 +23,7 @@ pub const DEFAULT_MAX_COMPACTION_DELTA_BYTES: usize = 32 * 1024 * 1024;
 const COMPACT_BACKOFF_BASE_MS: u64 = 500;
 const COMPACT_BACKOFF_MAX_MS: u64 = 60_000;
 struct WalFileState {
-  file: std::fs::File,
+  file: Option<std::fs::File>,
   file_bytes: u64,
   bytes_since_compact: u64,
   ops_since_compact: u64,
@@ -65,7 +66,16 @@ impl PostcardWalBackend {
     }
     Ok(Self {
       path,
-      inner: Mutex::new(WalFileState { file, file_bytes, bytes_since_compact: 0, ops_since_compact: 0, compact_seq: 0, compaction_deltas: None, compaction_delta_bytes: 0, compaction_aborted: false }),
+      inner: Mutex::new(WalFileState {
+        file: Some(file),
+        file_bytes,
+        bytes_since_compact: 0,
+        ops_since_compact: 0,
+        compact_seq: 0,
+        compaction_deltas: None,
+        compaction_delta_bytes: 0,
+        compaction_aborted: false,
+      }),
       compact_mu: Mutex::new(()),
       created_at: Instant::now(),
       compact_threshold_bytes: AtomicU64::new(DEFAULT_WAL_COMPACT_THRESHOLD_BYTES),
@@ -148,13 +158,12 @@ impl PostcardWalBackend {
       entries: &'a [KvLoadedEntry],
       store_versions: &'a [(String, u64)],
     }
-    let mut frames = Vec::new();
-    let mut first = true;
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
     let mut idx = 0usize;
     let total = loaded_state.entries.len();
     loop {
       let start = idx;
-      let mut est_bytes = if first { loaded_state.store_versions.iter().map(|(s, _)| s.len().saturating_add(16)).sum::<usize>() } else { 0 };
+      let mut est_bytes = if ranges.is_empty() { loaded_state.store_versions.iter().map(|(s, _)| s.len().saturating_add(16)).sum::<usize>() } else { 0 };
       while idx < total {
         let entry = &loaded_state.entries[idx];
         let entry_est = entry.store.len().saturating_add(entry.key.len()).saturating_add(entry.value.len()).saturating_add(32);
@@ -164,14 +173,29 @@ impl PostcardWalBackend {
         est_bytes = est_bytes.saturating_add(entry_est);
         idx += 1;
       }
-      let chunk_state = KvLoadedStateRef { entries: &loaded_state.entries[start..idx], store_versions: if first { &loaded_state.store_versions } else { &[] } };
-      let payload = crate::wire::codec::encode_bounded(&chunk_state, MAX_WAL_FRAME_BYTES).map_err(|e| format!("failed to encode KV WAL snapshot: {e}"))?;
-      let frame_type = if first { KV_WAL_FRAME_SNAPSHOT } else { KV_WAL_FRAME_SNAPSHOT_CHUNK };
-      frames.push(Self::encode_frame(frame_type, &payload)?);
-      first = false;
+      ranges.push((start, idx));
       if idx >= total {
         break;
       }
+    }
+    if ranges.len() == 1 {
+      let (start, end) = ranges[0];
+      let chunk_state = KvLoadedStateRef { entries: &loaded_state.entries[start..end], store_versions: &loaded_state.store_versions };
+      let payload = crate::wire::codec::encode_bounded(&chunk_state, MAX_WAL_FRAME_BYTES).map_err(|e| format!("failed to encode KV WAL snapshot: {e}"))?;
+      return Ok(vec![Self::encode_frame(KV_WAL_FRAME_SNAPSHOT, &payload)?]);
+    }
+    let total_chunks = u32::try_from(ranges.len()).map_err(|_| "KV WAL snapshot chunk count exceeds u32 maximum".to_owned())?;
+    let max_chunk_body = MAX_WAL_FRAME_BYTES.saturating_sub(KV_WAL_SNAPSHOT_CHUNK_META_LEN);
+    let mut frames = Vec::with_capacity(ranges.len());
+    for (chunk_idx, (start, end)) in ranges.into_iter().enumerate() {
+      let chunk_idx_u32 = u32::try_from(chunk_idx).map_err(|_| "KV WAL snapshot chunk index exceeds u32 maximum".to_owned())?;
+      let chunk_state = KvLoadedStateRef { entries: &loaded_state.entries[start..end], store_versions: if chunk_idx == 0 { &loaded_state.store_versions } else { &[] } };
+      let body = crate::wire::codec::encode_bounded(&chunk_state, max_chunk_body).map_err(|e| format!("failed to encode KV WAL snapshot chunk {chunk_idx}: {e}"))?;
+      let mut payload = Vec::with_capacity(KV_WAL_SNAPSHOT_CHUNK_META_LEN.saturating_add(body.len()));
+      payload.extend_from_slice(&chunk_idx_u32.to_le_bytes());
+      payload.extend_from_slice(&total_chunks.to_le_bytes());
+      payload.extend_from_slice(&body);
+      frames.push(Self::encode_frame(KV_WAL_FRAME_SNAPSHOT_CHUNK, &payload)?);
     }
     Ok(frames)
   }
@@ -197,7 +221,7 @@ impl PostcardWalBackend {
       let file_name = self.path.file_name().and_then(|n| n.to_str()).unwrap_or("kv.wal");
       self.path.with_file_name(format!(".{file_name}.tmp.{}.{}", std::process::id(), state.compact_seq))
     };
-    let mut tmp = std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp_path).map_err(|e| format!("failed to create KV WAL temp file {}: {e}", tmp_path.display()))?;
+    let mut tmp = std::fs::OpenOptions::new().create_new(true).read(true).append(true).open(&tmp_path).map_err(|e| format!("failed to create KV WAL temp file {}: {e}", tmp_path.display()))?;
     let mut written_bytes = KV_WAL_MAGIC.len() as u64;
     let write_res: Result<(), String> = (|| {
       tmp.write_all(KV_WAL_MAGIC).map_err(|e| format!("failed to write KV WAL temp header: {e}"))?;
@@ -239,16 +263,32 @@ impl PostcardWalBackend {
       }
       Ok(())
     })();
-    drop(tmp);
     if let Err(err) = finalize_res {
+      drop(tmp);
       let _ = std::fs::remove_file(&tmp_path);
       return Err(err);
     }
-    std::fs::rename(&tmp_path, &self.path).map_err(|e| {
-      let _ = std::fs::remove_file(&tmp_path);
-      format!("failed to commit compacted KV WAL {}: {e}", self.path.display())
-    })?;
-    state.file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(&self.path).map_err(|e| format!("failed to reopen compacted KV WAL {}: {e}", self.path.display()))?;
+    #[cfg(unix)]
+    {
+      if let Err(e) = std::fs::rename(&tmp_path, &self.path) {
+        drop(tmp);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to commit compacted KV WAL {}: {e}", self.path.display()));
+      }
+      state.file = Some(tmp);
+    }
+    #[cfg(not(unix))]
+    {
+      drop(tmp);
+      state.file = None;
+      if let Err(e) = std::fs::rename(&tmp_path, &self.path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        state.file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(&self.path).ok();
+        return Err(format!("failed to commit compacted KV WAL {}: {e}", self.path.display()));
+      }
+      let reopened = std::fs::OpenOptions::new().create(true).read(true).append(true).open(&self.path).map_err(|e| format!("failed to reopen compacted KV WAL {}: {e}", self.path.display()))?;
+      state.file = Some(reopened);
+    }
     state.file_bytes = written_bytes;
     state.bytes_since_compact = delta_bytes;
     state.ops_since_compact = delta_ops;
@@ -309,43 +349,60 @@ impl KvBackend for PostcardWalBackend {
     use std::io::{Read, Seek, SeekFrom, Write};
     let mut state = lock(&self.inner);
     let max_wal_bytes = self.max_wal_bytes.load(Ordering::Acquire);
-    let meta_len = state.file.metadata().map_err(|e| format!("failed to stat KV WAL {}: {e}", self.path.display()))?.len();
-    if meta_len > max_wal_bytes {
-      return Err(format!("KV WAL {} ({meta_len} bytes) exceeds maximum allowed ({max_wal_bytes} bytes)", self.path.display()));
-    }
     let mut raw = Vec::new();
-    state.file.seek(SeekFrom::Start(0)).map_err(|e| format!("failed to seek KV WAL {}: {e}", self.path.display()))?;
-    (&state.file).take(max_wal_bytes.saturating_add(1)).read_to_end(&mut raw).map_err(|e| format!("failed to read KV WAL {}: {e}", self.path.display()))?;
-    if raw.len() as u64 > max_wal_bytes {
-      return Err(format!("KV WAL {} exceeds maximum allowed ({max_wal_bytes} bytes)", self.path.display()));
-    }
-    if raw.is_empty() {
-      state.file.write_all(KV_WAL_MAGIC).map_err(|e| format!("failed to write KV WAL header {}: {e}", self.path.display()))?;
-      state.file.flush().map_err(|e| format!("failed to flush KV WAL header {}: {e}", self.path.display()))?;
-      if self.sync_on_write.load(Ordering::Acquire) {
-        state.file.sync_data().map_err(|e| format!("failed to sync KV WAL header {}: {e}", self.path.display()))?;
+    {
+      let file = state.file.as_mut().ok_or_else(|| format!("KV WAL {} handle is detached", self.path.display()))?;
+      let meta_len = file.metadata().map_err(|e| format!("failed to stat KV WAL {}: {e}", self.path.display()))?.len();
+      if meta_len > max_wal_bytes {
+        return Err(format!("KV WAL {} ({meta_len} bytes) exceeds maximum allowed ({max_wal_bytes} bytes)", self.path.display()));
       }
-      state.file_bytes = KV_WAL_MAGIC.len() as u64;
-      state.bytes_since_compact = 0;
-      return Ok(KvLoadedState::default());
+      file.seek(SeekFrom::Start(0)).map_err(|e| format!("failed to seek KV WAL {}: {e}", self.path.display()))?;
+      (&*file).take(max_wal_bytes.saturating_add(1)).read_to_end(&mut raw).map_err(|e| format!("failed to read KV WAL {}: {e}", self.path.display()))?;
+      if raw.len() as u64 > max_wal_bytes {
+        return Err(format!("KV WAL {} exceeds maximum allowed ({max_wal_bytes} bytes)", self.path.display()));
+      }
+      if raw.is_empty() {
+        file.write_all(KV_WAL_MAGIC).map_err(|e| format!("failed to write KV WAL header {}: {e}", self.path.display()))?;
+        file.flush().map_err(|e| format!("failed to flush KV WAL header {}: {e}", self.path.display()))?;
+        if self.sync_on_write.load(Ordering::Acquire) {
+          file.sync_data().map_err(|e| format!("failed to sync KV WAL header {}: {e}", self.path.display()))?;
+        }
+        state.file_bytes = KV_WAL_MAGIC.len() as u64;
+        state.bytes_since_compact = 0;
+        return Ok(KvLoadedState::default());
+      }
     }
     if raw.len() < KV_WAL_MAGIC.len() || &raw[..KV_WAL_MAGIC.len()] != KV_WAL_MAGIC {
       return Err(format!("corrupt KV WAL header in {}: invalid magic bytes", self.path.display()));
+    }
+    struct StagedSnapshot {
+      next_chunk_idx: u32,
+      total_chunks: u32,
+      entries: FxHashMap<(String, String), KvLoadedEntry>,
+      store_versions: FxHashMap<String, u64>,
     }
     let mut offset = KV_WAL_MAGIC.len();
     let mut bytes_since_compact = 0u64;
     let mut entries: FxHashMap<(String, String), KvLoadedEntry> = FxHashMap::default();
     let mut store_versions: FxHashMap<String, u64> = FxHashMap::default();
+    let mut staged_snapshot: Option<StagedSnapshot> = None;
     let mut truncated = false;
     while offset < raw.len() {
       if raw.len().saturating_sub(offset) < KV_WAL_FRAME_HDR_LEN {
+        if staged_snapshot.is_some() || matches!(raw[offset], KV_WAL_FRAME_SNAPSHOT | KV_WAL_FRAME_SNAPSHOT_CHUNK) {
+          return Err(format!("corrupt KV WAL {}: truncated snapshot frame header at offset {offset}", self.path.display()));
+        }
         truncated = true;
         break;
       }
       let frame_type = raw[offset];
+      let is_snapshot_frame = matches!(frame_type, KV_WAL_FRAME_SNAPSHOT | KV_WAL_FRAME_SNAPSHOT_CHUNK);
       let len_le = [raw[offset + 1], raw[offset + 2], raw[offset + 3], raw[offset + 4]];
       let payload_len = u32::from_le_bytes(len_le) as usize;
       if payload_len > MAX_WAL_FRAME_BYTES || raw.len().saturating_sub(offset + KV_WAL_FRAME_HDR_LEN) < payload_len {
+        if staged_snapshot.is_some() || is_snapshot_frame {
+          return Err(format!("corrupt KV WAL {}: truncated or oversized snapshot frame at offset {offset}", self.path.display()));
+        }
         truncated = true;
         break;
       }
@@ -353,46 +410,98 @@ impl KvBackend for PostcardWalBackend {
       let payload = &raw[offset + KV_WAL_FRAME_HDR_LEN..offset + KV_WAL_FRAME_HDR_LEN + payload_len];
       let actual_hash = Self::frame_checksum(frame_type, len_le, payload);
       if !cordis_integrity::constant_time_eq_32(&actual_hash, expected_hash.try_into().unwrap_or(&[0u8; 32])) {
+        if staged_snapshot.is_some() || is_snapshot_frame {
+          return Err(format!("corrupt KV WAL {}: snapshot frame checksum mismatch at offset {offset}", self.path.display()));
+        }
         truncated = true;
         break;
       }
       let frame_bytes = (KV_WAL_FRAME_HDR_LEN + payload_len) as u64;
       match frame_type {
-        KV_WAL_FRAME_MUTATION => match postcard::from_bytes::<KvMutation>(payload) {
-          Ok(mutation) => {
-            Self::apply_mutation_to_replay(&mut entries, &mut store_versions, mutation);
-            bytes_since_compact = bytes_since_compact.saturating_add(frame_bytes);
+        KV_WAL_FRAME_MUTATION => {
+          if staged_snapshot.is_some() {
+            return Err(format!("corrupt KV WAL {}: incomplete multi-chunk snapshot interrupted at offset {offset}", self.path.display()));
           }
-          Err(_) => {
-            truncated = true;
-            break;
-          }
-        },
-        KV_WAL_FRAME_SNAPSHOT | KV_WAL_FRAME_SNAPSHOT_CHUNK => match Self::decode_snapshot_payload(payload) {
-          Ok(snap) => {
-            let is_base = frame_type == KV_WAL_FRAME_SNAPSHOT;
-            if is_base {
-              bytes_since_compact = 0;
+          match postcard::from_bytes::<KvMutation>(payload) {
+            Ok(mutation) => {
+              Self::apply_mutation_to_replay(&mut entries, &mut store_versions, mutation);
+              bytes_since_compact = bytes_since_compact.saturating_add(frame_bytes);
             }
-            Self::merge_loaded_state(&mut entries, &mut store_versions, snap, is_base);
+            Err(_) => {
+              truncated = true;
+              break;
+            }
           }
-          Err(_) => {
-            truncated = true;
-            break;
+        }
+        KV_WAL_FRAME_SNAPSHOT => {
+          if staged_snapshot.is_some() {
+            return Err(format!("corrupt KV WAL {}: incomplete multi-chunk snapshot interrupted at offset {offset}", self.path.display()));
           }
-        },
+          let snap = Self::decode_snapshot_payload(payload).map_err(|e| format!("corrupt KV WAL {} snapshot at offset {offset}: {e}", self.path.display()))?;
+          bytes_since_compact = 0;
+          Self::merge_loaded_state(&mut entries, &mut store_versions, snap, true);
+        }
+        KV_WAL_FRAME_SNAPSHOT_CHUNK => {
+          if payload.len() < KV_WAL_SNAPSHOT_CHUNK_META_LEN {
+            return Err(format!("corrupt KV WAL {}: snapshot chunk missing metadata at offset {offset}", self.path.display()));
+          }
+          let chunk_idx = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+          let total_chunks = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+          if total_chunks < 2 || chunk_idx >= total_chunks {
+            return Err(format!("corrupt KV WAL {}: invalid snapshot chunk metadata ({chunk_idx}/{total_chunks}) at offset {offset}", self.path.display()));
+          }
+          let snap = Self::decode_snapshot_payload(&payload[KV_WAL_SNAPSHOT_CHUNK_META_LEN..])
+            .map_err(|e| format!("corrupt KV WAL {} snapshot chunk {chunk_idx} at offset {offset}: {e}", self.path.display()))?;
+          match staged_snapshot.as_mut() {
+            None => {
+              if chunk_idx != 0 {
+                return Err(format!("corrupt KV WAL {}: unexpected snapshot chunk {chunk_idx}/{total_chunks} at offset {offset}", self.path.display()));
+              }
+              let mut staged = StagedSnapshot { next_chunk_idx: 1, total_chunks, entries: FxHashMap::default(), store_versions: FxHashMap::default() };
+              Self::merge_loaded_state(&mut staged.entries, &mut staged.store_versions, snap, false);
+              staged_snapshot = Some(staged);
+            }
+            Some(staged) => {
+              if staged.total_chunks != total_chunks || staged.next_chunk_idx != chunk_idx {
+                return Err(format!(
+                  "corrupt KV WAL {}: out-of-order snapshot chunk {chunk_idx}/{total_chunks} (expected {}/{}) at offset {offset}",
+                  self.path.display(),
+                  staged.next_chunk_idx,
+                  staged.total_chunks
+                ));
+              }
+              Self::merge_loaded_state(&mut staged.entries, &mut staged.store_versions, snap, false);
+              staged.next_chunk_idx += 1;
+              if staged.next_chunk_idx == staged.total_chunks
+                && let Some(completed) = staged_snapshot.take()
+              {
+                entries = completed.entries;
+                store_versions = completed.store_versions;
+                bytes_since_compact = 0;
+              }
+            }
+          }
+        }
         _ => {
+          if staged_snapshot.is_some() {
+            return Err(format!("corrupt KV WAL {}: incomplete multi-chunk snapshot interrupted by unknown frame at offset {offset}", self.path.display()));
+          }
           truncated = true;
           break;
         }
       }
       offset += KV_WAL_FRAME_HDR_LEN + payload_len;
     }
+    if staged_snapshot.is_some() {
+      return Err(format!("corrupt KV WAL {}: incomplete multi-chunk snapshot at EOF", self.path.display()));
+    }
     if truncated {
       if let Ok(trunc_file) = std::fs::OpenOptions::new().write(true).open(&self.path) {
         let _ = trunc_file.set_len(offset as u64);
       }
-      state.file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(&self.path).map_err(|e| format!("failed to reopen KV WAL {}: {e}", self.path.display()))?;
+      state.file = None;
+      let reopened = std::fs::OpenOptions::new().create(true).read(true).append(true).open(&self.path).map_err(|e| format!("failed to reopen KV WAL {}: {e}", self.path.display()))?;
+      state.file = Some(reopened);
     }
     state.file_bytes = offset as u64;
     state.bytes_since_compact = bytes_since_compact;
@@ -405,27 +514,35 @@ impl KvBackend for PostcardWalBackend {
     let mut state = lock(&self.inner);
     let prev_len = state.file_bytes;
     let partial_fault = self.fault_partial_write_bytes.swap(0, Ordering::AcqRel);
-    let write_res: Result<(), String> = (|| {
-      if partial_fault > 0 {
-        let n = partial_fault.min(frame.len());
-        let _ = state.file.write_all(&frame[..n]);
-        let _ = state.file.flush();
-        return Err(format!("injected partial write failure on KV WAL {}", self.path.display()));
+    let write_res: Result<(), String> = {
+      let file = state.file.as_mut().ok_or_else(|| format!("KV WAL {} handle is detached", self.path.display()))?;
+      let res: Result<(), String> = (|| {
+        if partial_fault > 0 {
+          let n = partial_fault.min(frame.len());
+          let _ = file.write_all(&frame[..n]);
+          let _ = file.flush();
+          return Err(format!("injected partial write failure on KV WAL {}", self.path.display()));
+        }
+        file.write_all(&frame).map_err(|e| format!("failed to append KV WAL {}: {e}", self.path.display()))?;
+        file.flush().map_err(|e| format!("failed to flush KV WAL {}: {e}", self.path.display()))?;
+        if self.sync_on_write.load(Ordering::Acquire) {
+          file.sync_data().map_err(|e| format!("failed to sync KV WAL {}: {e}", self.path.display()))?;
+        }
+        Ok(())
+      })();
+      if let Err(err) = res {
+        let rollback_res = file.set_len(prev_len).and_then(|()| file.seek(SeekFrom::End(0)).map(|_| ()));
+        Err(match rollback_res {
+          Ok(()) => err,
+          Err(rb_err) => format!("{err}; WAL rollback to {prev_len} bytes also failed: {rb_err}"),
+        })
+      } else {
+        Ok(())
       }
-      state.file.write_all(&frame).map_err(|e| format!("failed to append KV WAL {}: {e}", self.path.display()))?;
-      state.file.flush().map_err(|e| format!("failed to flush KV WAL {}: {e}", self.path.display()))?;
-      if self.sync_on_write.load(Ordering::Acquire) {
-        state.file.sync_data().map_err(|e| format!("failed to sync KV WAL {}: {e}", self.path.display()))?;
-      }
-      Ok(())
-    })();
+    };
     if let Err(err) = write_res {
-      let rollback_res = state.file.set_len(prev_len).and_then(|()| state.file.seek(SeekFrom::End(0)).map(|_| ()));
       state.file_bytes = prev_len;
-      return match rollback_res {
-        Ok(()) => Err(err),
-        Err(rb_err) => Err(format!("{err}; WAL rollback to {prev_len} bytes also failed: {rb_err}")),
-      };
+      return Err(err);
     }
     let frame_len = frame.len() as u64;
     state.file_bytes = state.file_bytes.saturating_add(frame_len);
