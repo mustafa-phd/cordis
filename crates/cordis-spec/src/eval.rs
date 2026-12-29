@@ -14,6 +14,7 @@ const NUM_MIN: u8 = 2;
 const NUM_MAX: u8 = 4;
 const NUM_EMIN: u8 = 8;
 const NUM_EMAX: u8 = 16;
+const MASK_FATAL: u8 = 64;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaError {
   pub path: String,
@@ -547,7 +548,7 @@ impl CompiledSchema {
       return Self { nodes: vec![CompiledNode::Limit(true)], node_names: vec!["schema"], has_defaults: vec![false], ..Self::default() };
     }
     _ = has_refs.then(|| c.propagate_has_defaults());
-    c.compute_union_kind_masks();
+    c.compute_union_kind_masks(has_refs);
     let static_depths: Vec<u8> = c.defaults.iter_mut().map(|d| std::mem::replace(&mut d.2, 0)).collect();
     for di in (0..c.defaults.len()).rev() {
       let (node, sd) = (c.defaults[di].0, usize::from(static_depths[di]));
@@ -573,38 +574,96 @@ impl CompiledSchema {
     }
     c
   }
-  fn compute_union_kind_masks(&mut self) {
+  fn compute_union_kind_masks(&mut self, has_refs: bool) {
     if self.unions.iter().all(|u| u.4 != NO_IDX) {
       return;
     }
-    let mut masks = vec![0u8; self.nodes.len()];
-    while (0..self.nodes.len()).rev().fold(false, |ch, i| {
-      let m = match self.nodes[i] {
-        CompiledNode::Boolean => 2,
-        CompiledNode::Number(_) | CompiledNode::Integer32(..) | CompiledNode::Integer(_) => 4,
-        CompiledNode::String(..) | CompiledNode::StringConst(_) | CompiledNode::StringRule(_) => 8,
-        CompiledNode::Tuple(_) => 16,
-        CompiledNode::Object(..) => 32,
-        CompiledNode::Optional(inner) => 1 | masks[inner as usize],
-        CompiledNode::Ref(t) | CompiledNode::PropertyNames(t, _) | CompiledNode::UnevaluatedProperties(t, _) | CompiledNode::UnevaluatedItems(t, _) => masks[t as usize],
-        CompiledNode::Union(uid) => self.variant_slice(self.unions[uid as usize].0).iter().fold(0u8, |a, &(v, _)| a | masks[v as usize]),
-        CompiledNode::AllOf(vspan) => self.variant_slice(vspan).iter().fold(63u8, |a, &(v, _)| a & masks[v as usize]),
-        CompiledNode::Const(ci) => 1u8 << self.vals[ci as usize].kind_idx(),
-        CompiledNode::Enum(ei) => self.enums[ei as usize].1,
-        CompiledNode::Conditional(ci) => {
-          let (ic, tc, ec) = self.conditionals[ci as usize];
-          (if tc != NO_IDX { masks[ic as usize] & masks[tc as usize] } else { masks[ic as usize] }) | if ec != NO_IDX { masks[ec as usize] } else { 63 }
+    let n = self.nodes.len();
+    let mut masks = vec![0u8; n];
+    if has_refs {
+      let (mut color, mut hops, mut stack) = (vec![0u8; n], vec![0u8; n], Vec::<(usize, usize)>::new());
+      for start in 0..n {
+        if color[start] != 0 {
+          continue;
         }
-        CompiledNode::Not(_) | CompiledNode::UnresolvedRef(_) | CompiledNode::Limit(_) => 63,
-      };
+        color[start] = 1;
+        stack.push((start, 0));
+        while let Some((u, ei)) = stack.last_mut() {
+          let (u, idx) = (*u, *ei);
+          let next = match self.nodes[u] {
+            CompiledNode::Ref(t) | CompiledNode::Optional(t) | CompiledNode::Not(t) | CompiledNode::UnevaluatedProperties(t, _) | CompiledNode::UnevaluatedItems(t, _) => (idx == 0).then_some(t),
+            CompiledNode::PropertyNames(t, nm) => [t, nm].get(idx).copied(),
+            CompiledNode::Union(uid) => self.variant_slice(self.unions[uid as usize].0).get(idx).map(|&(v, _)| v),
+            CompiledNode::AllOf(vspan) => self.variant_slice(vspan).get(idx).map(|&(v, _)| v),
+            CompiledNode::Conditional(ci) => {
+              let (ic, tc, ec) = self.conditionals[ci as usize];
+              [ic, tc, ec].into_iter().filter(|&x| x != NO_IDX).nth(idx)
+            }
+            _ => None,
+          };
+          if let Some(v) = next {
+            *ei += 1;
+            let v = v as usize;
+            match color[v] {
+              0 => {
+                color[v] = 1;
+                stack.push((v, 0));
+              }
+              1 => hops[u] = MAX_SCHEMA_DEPTH as u8,
+              _ => hops[u] = hops[u].max(hops[v].saturating_add(1)),
+            }
+          } else {
+            color[u] = 2;
+            if hops[u] >= MAX_SCHEMA_DEPTH as u8 {
+              masks[u] |= MASK_FATAL;
+            }
+            stack.pop();
+            if let Some(&(p, _)) = stack.last() {
+              hops[p] = hops[p].max(hops[u].saturating_add(1));
+            }
+          }
+        }
+      }
+    }
+    while (0..n).rev().fold(false, |ch, i| {
+      let m = (masks[i] & MASK_FATAL)
+        | match self.nodes[i] {
+          CompiledNode::Boolean => 2,
+          CompiledNode::Number(_) | CompiledNode::Integer32(..) | CompiledNode::Integer(_) => 4,
+          CompiledNode::String(..) | CompiledNode::StringConst(_) | CompiledNode::StringRule(_) => 8,
+          CompiledNode::Tuple(_) => 16,
+          CompiledNode::Object(..) => 32,
+          CompiledNode::Optional(inner) => 1 | masks[inner as usize],
+          CompiledNode::Ref(t) => masks[t as usize],
+          CompiledNode::PropertyNames(t, nm) => masks[t as usize] | (masks[nm as usize] & MASK_FATAL),
+          CompiledNode::UnevaluatedProperties(t, pol) | CompiledNode::UnevaluatedItems(t, pol) => masks[t as usize] | if pol < ADDL_OPEN { masks[pol as usize] & MASK_FATAL } else { 0 },
+          CompiledNode::Union(uid) => self.variant_slice(self.unions[uid as usize].0).iter().fold(0u8, |a, &(v, _)| a | masks[v as usize]),
+          CompiledNode::AllOf(vspan) => {
+            let (kind, fatal) = self.variant_slice(vspan).iter().fold((63u8, 0u8), |(k, f), &(v, _)| (k & masks[v as usize], f | (masks[v as usize] & MASK_FATAL)));
+            kind | fatal
+          }
+          CompiledNode::Const(ci) => 1u8 << self.vals[ci as usize].kind_idx(),
+          CompiledNode::Enum(ei) => self.enums[ei as usize].1,
+          CompiledNode::Conditional(ci) => {
+            let (ic, tc, ec) = self.conditionals[ci as usize];
+            let (im, tm, em) = (masks[ic as usize], if tc != NO_IDX { masks[tc as usize] } else { 63 }, if ec != NO_IDX { masks[ec as usize] } else { 63 });
+            (((im & tm) | em) & 63) | ((im | tm | em) & MASK_FATAL)
+          }
+          CompiledNode::Not(inner) => 63 | (masks[inner as usize] & MASK_FATAL),
+          CompiledNode::UnresolvedRef(_) | CompiledNode::Limit(_) => 63 | MASK_FATAL,
+        };
       if m != masks[i] { (masks[i] = m, true).1 } else { ch }
     }) {}
     for u in self.unions.iter_mut().filter(|u| u.4 == NO_IDX) {
       let (s, e, mut all, mut twice) = (u.0.0 as usize, u.0.1 as usize, 0u8, 0u8);
-      self.variants[s..e].iter_mut().for_each(|(v, vm)| (*vm, twice, all) = (masks[*v as usize], twice | (all & masks[*v as usize]), all | masks[*v as usize]));
+      self.variants[s..e].iter_mut().for_each(|(v, vm)| {
+        let m = masks[*v as usize];
+        let m = if (m & MASK_FATAL) != 0 { 63 | MASK_FATAL } else { m };
+        (*vm, twice, all) = (m, twice | (all & m), all | m);
+      });
       u.2 = all;
       u.3 = std::array::from_fn(|k| (((all & !twice) & (1u8 << k)) != 0).then(|| self.variants[s..e].iter().find_map(|&(v, m)| ((m & (1u8 << k)) != 0).then_some(v))).flatten().unwrap_or(NO_IDX));
-      if twice != 0 {
+      if (twice & 63) != 0 {
         let buckets = std::array::from_fn(|k| {
           if (twice & (1u8 << k)) == 0 {
             return (0, 0);
@@ -1068,10 +1127,11 @@ impl CompiledSchema {
   fn eval_union<const SILENT: bool, M: EvalMode, A: Annotator>(&self, uid: u32, v: &ConfigValue, d: usize, steps: &mut usize, ann: &mut A) -> Result<M, EvalErr> {
     consume_step(steps)?;
     let ((vspan, exclusive, all_mask, unique_by_kind, tag_idx, buckets_idx), cd) = (&self.unions[uid as usize], d + 1);
+    let at_limit = cd >= MAX_SCHEMA_DEPTH;
     let try_m = |var: u32, steps: &mut usize, a: &mut A| -> Result<M, EvalErr> {
       if !A::ACTIVE && !M::RESOLVE { self.eval_val::<true>(var, v, cd, steps).map(|()| M::default()) } else { self.eval_node_ann::<true, M, A>(var, v, cd, steps, a) }
     };
-    if *tag_idx != NO_IDX {
+    if !at_limit && *tag_idx != NO_IDX {
       let ConfigValue::Object(entries) = v else { return self.union_none::<SILENT, M>(*vspan, v, d, steps) };
       let ((field_sp, hash, (sp, l)), slice, bytes) = (&self.union_tags[*tag_idx as usize], entries.as_slice(), self.strings.as_bytes());
       let field_str = self.str_at(*field_sp);
@@ -1109,7 +1169,7 @@ impl CompiledSchema {
       }
       return self.union_none::<SILENT, M>(*vspan, v, d, steps);
     }
-    let (kidx, at_limit) = (v.kind_idx(), cd >= MAX_SCHEMA_DEPTH);
+    let kidx = v.kind_idx();
     if !at_limit && unique_by_kind[kidx] != NO_IDX {
       let mut vb = A::default();
       return match try_m(unique_by_kind[kidx], steps, &mut vb) {
@@ -1225,11 +1285,11 @@ impl CompiledSchema {
         (CompiledNode::Tuple(tid), V::Array(arr)) => {
           let (prefix, rest, min, max, unique, cidx) = self.tuples[tid as usize];
           let (_, ps, mut out) = (check_len::<SILENT>(arr.len(), min, max, "items")?, self.variant_slice(prefix), None::<Vec<ConfigValue>>);
-          let head = if M::RESOLVE { arr.len() } else { arr.len().min(ps.len()) };
+          let head = if M::RESOLVE && rest != NO_IDX { arr.len() } else { arr.len().min(ps.len()) };
           if head > 0 {
             consume_steps(steps, head)?;
             for (i, item) in arr[..head].iter().enumerate() {
-              let Some(n) = ps.get(i).map(|&(n, _)| n).or((rest != NO_IDX).then_some(rest)) else { continue };
+              let n = ps.get(i).map_or(rest, |&(n, _)| n);
               if !M::RESOLVE {
                 self.eval_val::<SILENT>(n, item, d + 1, steps).map_err(|e| err_idx::<SILENT>(e, i))?;
               } else if let Some(io) = self.eval_node::<SILENT, Option<ConfigValue>>(n, item, d + 1, steps).map_err(|e| err_idx::<SILENT>(e, i))? {
