@@ -3099,4 +3099,151 @@ async fn local_fs_max_read_bytes_enforces_cap() {
   let confined_capped = LocalFs::confined(dir.path()).with_max_read_bytes(16);
   assert_eq!(confined_capped.read_bytes(dir.url("exact16.bin"), &ctx).await.unwrap(), b"0123456789abcdef");
   assert_err!(confined_capped.read_bytes(dir.url("over17.bin"), &ctx).await, PermissionDenied);
+
+  // Streaming reads, FileRef helpers, OpenedFile handles, and resolve_and_open_batch must all enforce max_read_bytes.
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::confined(dir.path()).with_max_read_bytes(16))).unwrap();
+
+  // FileRef::bytes / text / text_with_version / stream / slice
+  assert_eq!(fs.file(dir.url("exact16.bin")).unwrap().bytes().await.unwrap(), b"0123456789abcdef");
+  assert_eq!(fs.file(dir.url("exact16.bin")).unwrap().text().await.unwrap(), "0123456789abcdef");
+  assert_eq!(fs.file(dir.url("exact16.bin")).unwrap().text_with_version().await.unwrap().text, "0123456789abcdef");
+  assert_err!(fs.file(dir.url("over17.bin")).unwrap().bytes().await, PermissionDenied);
+  assert_err!(fs.file(dir.url("over17.bin")).unwrap().text().await, PermissionDenied);
+  assert_err!(fs.file(dir.url("over17.bin")).unwrap().text_with_version().await, PermissionDenied);
+  assert_err!(collect_stream(fs.file(dir.url("over17.bin")).unwrap().stream().unwrap()).await, PermissionDenied);
+  // Bounded slice within cap succeeds; slice exceeding cap fails.
+  assert_eq!(fs.file(dir.url("over17.bin")).unwrap().slice(Some(0), Some(10)).bytes().await.unwrap(), b"0123456789");
+  assert_err!(fs.file(dir.url("over17.bin")).unwrap().slice(Some(0), Some(17)).bytes().await, PermissionDenied);
+
+  // OpenedFile: read_at, cumulative multi-chunk reads, read_vectored_at, and AsyncReadExt::read_to_end.
+  {
+    use futures_util::io::{AsyncReadExt, BufReader};
+    use std::io::IoSliceMut;
+
+    let f_ok = fs.open(dir.url("exact16.bin"), OpenOptions::new().read(true)).await.unwrap();
+    assert_eq!(f_ok.read_at(0, 16).await.unwrap(), b"0123456789abcdef");
+    assert_eq!(f_ok.read_at(16, 16).await.unwrap(), b"");
+    f_ok.close().await.unwrap();
+
+    // Cumulative multi-chunk read_at cannot bypass max_read_bytes.
+    let f_cum = fs.open(dir.url("over17.bin"), OpenOptions::new().read(true)).await.unwrap();
+    assert_eq!(f_cum.read_at(0, 8).await.unwrap(), b"01234567");
+    assert_eq!(f_cum.read_at(8, 8).await.unwrap(), b"89abcdef");
+    assert_err!(f_cum.read_at(16, 1).await, PermissionDenied);
+    f_cum.close().await.unwrap();
+
+    // read_vectored_at enforces max_read_bytes.
+    let f_vec = fs.open(dir.url("over17.bin"), OpenOptions::new().read(true)).await.unwrap();
+    let (mut a, mut b) = ([0u8; 10], [0u8; 10]);
+    assert_err!(f_vec.read_vectored_at(0, &mut [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)]).await, PermissionDenied);
+    f_vec.close().await.unwrap();
+
+    // AsyncReadExt::read_to_end (and small BufReader) enforces max_read_bytes.
+    let mut f_end_ok = fs.open(dir.url("exact16.bin"), OpenOptions::new().read(true)).await.unwrap();
+    let mut buf = Vec::new();
+    f_end_ok.read_to_end(&mut buf).await.unwrap();
+    assert_eq!(buf, b"0123456789abcdef");
+    f_end_ok.close().await.unwrap();
+
+    let f_end_over = fs.open(dir.url("over17.bin"), OpenOptions::new().read(true)).await.unwrap();
+    let mut br = BufReader::with_capacity(6, f_end_over);
+    let mut over_buf = Vec::new();
+    let io_err = br.read_to_end(&mut over_buf).await.unwrap_err();
+    assert_eq!(io_err.kind(), std::io::ErrorKind::PermissionDenied);
+  }
+
+  // resolve_and_open_batch: inline within cap succeeds, streaming within cap succeeds, over cap fails.
+  dir.mkdir("subdir");
+  dir.write("twelve.bin", "0123456789ab");
+  let urls = [dir.url("exact16.bin"), dir.url("over17.bin"), dir.url("subdir/")];
+  let res = fs.resolve_and_open_batch(&urls, StatOptions::default(), 64).await.unwrap();
+  assert!(matches!(&res[0], Ok(r) if matches!(&r.body, OpenedBody::Inline(b) if b == b"0123456789abcdef")));
+  assert!(matches!(&res[1], Err(e) if e.code == FsErrorCode::PermissionDenied));
+  assert!(matches!(&res[2], Ok(r) if matches!(r.body, OpenedBody::None)));
+
+  // With inline_limit smaller than file size (8 < 12 <= 16), OpenedBody::Stream succeeds; 17 fails.
+  let stream_urls = [dir.url("twelve.bin"), dir.url("over17.bin")];
+  let stream_res = fs.resolve_and_open_batch(&stream_urls, StatOptions::default(), 8).await.unwrap();
+  match stream_res.into_iter().collect::<Vec<_>>().as_mut_slice() {
+    [Ok(first), Err(second)] => {
+      let body = std::mem::replace(&mut first.body, OpenedBody::None);
+      match body {
+        OpenedBody::Stream(s) => assert_eq!(collect_stream(s).await.unwrap(), b"0123456789ab"),
+        _ => panic!("expected OpenedBody::Stream for 12-byte file with inline_limit=8"),
+      }
+      assert_eq!(second.code, FsErrorCode::PermissionDenied);
+    }
+    _ => panic!("expected [Ok(Stream), Err(PermissionDenied)]"),
+  }
+}
+
+#[tokio::test]
+async fn confined_raii_temp_dir_and_temp_file_local() {
+  let root = TestDir::new("raii-temp-local");
+  let outside = TestDir::new("raii-temp-outside");
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::confined(root.path()))).unwrap();
+
+  // 1. TempDir: drop cleans up recursively synchronously.
+  let dropped_dir_url = {
+    let td = fs.temp_dir(root.url("work-")).await.unwrap();
+    assert!(fs.exists(td.url()).await.unwrap());
+    let nested = td.file("nested/hello.txt").unwrap();
+    fs.mkdir_all(td.resolve("nested/").unwrap()).await.unwrap();
+    nested.write("world").await.unwrap();
+    assert_eq!(nested.text().await.unwrap(), "world");
+    // Path escape from TempDir is rejected.
+    assert_err!(td.resolve("../escape.txt"), InterceptDenied);
+    td.url().clone()
+  };
+  assert!(!fs.exists(&dropped_dir_url).await.unwrap(), "TempDir must clean up on drop");
+
+  // 2. TempDir::close() removes explicitly.
+  let td_close = fs.temp_dir(root.url("")).await.unwrap();
+  let close_url = td_close.url().clone();
+  td_close.file("a.txt").unwrap().write("x").await.unwrap();
+  td_close.close().await.unwrap();
+  assert!(!fs.exists(&close_url).await.unwrap());
+
+  // 3. TempDir::keep() preserves directory on drop.
+  let kept_dir_url = {
+    let td = fs.temp_dir(root.url("keep-")).await.unwrap();
+    td.file("stay.txt").unwrap().write("kept").await.unwrap();
+    td.keep()
+  };
+  assert!(fs.exists(&kept_dir_url).await.unwrap());
+  assert_eq!(fs.read_text(kept_dir_url.join("stay.txt").unwrap()).await.unwrap(), "kept");
+  fs.remove_all(&kept_dir_url).await.unwrap();
+
+  // 4. TempFile: drop cleans up synchronously, close() removes, keep() preserves.
+  let dropped_file_url = {
+    let tf = fs.temp_file(root.url("tmpfile-")).await.unwrap();
+    assert!(fs.exists(tf.url()).await.unwrap());
+    tf.write("secret").await.unwrap();
+    assert_eq!(tf.read_text().await.unwrap(), "secret");
+    tf.url().clone()
+  };
+  assert!(!fs.exists(&dropped_file_url).await.unwrap(), "TempFile must clean up on drop");
+
+  let tf_close = fs.temp_file(root.url("")).await.unwrap();
+  let tf_close_url = tf_close.url().clone();
+  tf_close.close().await.unwrap();
+  assert!(!fs.exists(&tf_close_url).await.unwrap());
+
+  let kept_file_url = {
+    let tf = fs.temp_file(root.url("kept-")).await.unwrap();
+    tf.write("persist").await.unwrap();
+    tf.keep()
+  };
+  assert_eq!(fs.read_text(&kept_file_url).await.unwrap(), "persist");
+  fs.remove(&kept_file_url).await.unwrap();
+
+  // 5. Confinement: LocalFs::confined and FsIntercept reject escapes outside allowed root.
+  assert_err!(fs.temp_dir(outside.url("escape-")).await, InterceptDenied);
+  assert_err!(fs.temp_file(outside.url("escape-")).await, InterceptDenied);
+
+  let ro_fs = fs.with_intercept(FsIntercept::allow(root.url("").as_str(), FsPermissionSet::READ)).unwrap();
+  assert_err!(ro_fs.temp_dir(root.url("denied-")).await, InterceptDenied);
+  assert_err!(ro_fs.temp_file(root.url("denied-")).await, InterceptDenied);
 }

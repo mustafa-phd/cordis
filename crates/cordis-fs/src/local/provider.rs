@@ -4,11 +4,11 @@ use super::{
   io_util::{Op, assert_file, denied, err_for, io_err, is_escape_err, ms_to_system_time, not_dir, to_entry, to_entry_owned, to_path, to_path_cow, to_version},
   ops::{
     LocalFileHandle, LocalWalkState, READDIR_BATCH, batched_stream, copy_sync, ensure_dir_stats, hard_link_sync, initial_read_len, mkdir_sync, open_for_write, open_local, read_chunk_std,
-    read_dir_batch, read_link_sync, read_to_eof_std, rename_sync, resolve_with_root, spawn_fs, stat_sync, statfs_sync, stream_from_file, stream_write_chunks, symlink_sync, unlink_if_inode,
-    walk_next_batch,
+    read_dir_batch, read_limit_err, read_link_sync, read_to_eof_std, rename_sync, resolve_with_root, spawn_fs, stat_sync, statfs_sync, stream_from_file, stream_write_chunks, symlink_sync,
+    unlink_if_inode, walk_next_batch,
   },
   safe_open::{CapDir, SafeOpenOptions},
-  watcher::watch_path_with_root,
+  watcher::{WatcherQuotaSlot, watch_path_with_root},
 };
 use crate::{
   BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, CopyOptions, DirEntryStream, EntryType, FileHandle, FileTimes, FsError, FsErrorCode, FsPolicy, FsProvider, FsResult, GlobMatcher,
@@ -31,17 +31,17 @@ use std::{
 use url::Url;
 
 struct WatcherSlotGuard {
-  counter: Option<Arc<AtomicUsize>>,
+  slot: Option<Arc<WatcherQuotaSlot>>,
 }
 impl WatcherSlotGuard {
-  fn disarm(&mut self) -> Option<Arc<AtomicUsize>> {
-    self.counter.take()
+  fn disarm(&mut self) -> Option<Arc<WatcherQuotaSlot>> {
+    self.slot.take()
   }
 }
 impl Drop for WatcherSlotGuard {
   fn drop(&mut self) {
-    if let Some(c) = self.counter.take() {
-      c.fetch_sub(1, Ordering::AcqRel);
+    if let Some(slot) = self.slot.take() {
+      slot.release();
     }
   }
 }
@@ -152,6 +152,17 @@ impl LocalFs {
   }
 }
 
+fn remove_local_sync(e: &Path, t: bool, ctx: &OpContext, r: &RootCache, u: &Url, recursive: bool) -> FsResult<()> {
+  let mut target = Target::open(e, ctx.primary_root(), Some(r), u, Op::DirMut, true, false)?;
+  let st = target.run_io(false, false, u, Op::DirMut, false, |tg| tg.stat_raw(false))?;
+  ensure_dir_stats(&st, t, u)?;
+  target.run_io(false, false, u, Op::DirMut, false, |tg| tg.remove(st.entry_type == EntryType::Directory, recursive))?;
+  if let Some(rp) = ctx.primary_root().filter(|&rp| e == rp) {
+    r.remove(rp);
+  }
+  Ok(())
+}
+
 impl FsProvider for LocalFs {
   fn capabilities(&self) -> Capabilities {
     Capabilities {
@@ -178,15 +189,15 @@ impl FsProvider for LocalFs {
         .active_watchers
         .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| (cur < max).then_some(cur + 1))
         .map_err(|_| fserr(FsErrorCode::Busy, url, format!("local watcher limit of {max} reached")))?;
-      WatcherSlotGuard { counter: Some(Arc::clone(&self.active_watchers)) }
+      WatcherSlotGuard { slot: Some(Arc::new(WatcherQuotaSlot::new(Arc::clone(&self.active_watchers)))) }
     } else {
-      WatcherSlotGuard { counter: None }
+      WatcherSlotGuard { slot: None }
     };
-    let disposer = watch_path_with_root(watcher, path, conf_root.as_deref(), Some(&self.roots))?;
-    if let Some(counter) = slot.disarm() {
+    let disposer = watch_path_with_root(watcher, path, conf_root.as_deref(), Some(&self.roots), slot.slot.as_ref().map(Arc::clone))?;
+    if let Some(quota_slot) = slot.disarm() {
       Ok(Box::new(move || {
         disposer();
-        counter.fetch_sub(1, Ordering::AcqRel);
+        quota_slot.release();
       }))
     } else {
       Ok(disposer)
@@ -216,7 +227,7 @@ impl FsProvider for LocalFs {
     })
   }
   fn read(&self, url: Url, opts: ReadOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
-    let (roots, ctx) = (Arc::clone(&self.roots), self.effective_ctx(ctx));
+    let (roots, ctx, max_read_bytes) = (Arc::clone(&self.roots), self.effective_ctx(ctx), self.max_read_bytes);
     Box::pin(async move {
       let (p, t) = to_path(&url)?;
       assert_file(t, &url)?;
@@ -227,15 +238,25 @@ impl FsProvider for LocalFs {
         if rem == Some(0) {
           return Ok((ver, Vec::new(), None, url));
         }
+        if let Some(max) = max_read_bytes {
+          let avail = meta.len().saturating_sub(start);
+          let expected = rem.map_or(avail, |r| r.min(avail));
+          ensure(expected <= max, || read_limit_err(expected, max, &url))?;
+        }
         (start > 0).then(|| sf.seek(SeekFrom::Start(start))).transpose().map_err(|e| io_err(e, &url, Op::Read))?;
-        let to_read = initial_read_len(meta.len(), start, rem);
+        let max_probe = max_read_bytes.map_or(usize::MAX, |m| usize::try_from(m).unwrap_or(usize::MAX).saturating_add(1));
+        let to_read = initial_read_len(meta.len(), start, rem).min(max_probe);
         let buf = read_chunk_std(&mut sf, to_read, &url)?;
+        if let Some(max) = max_read_bytes {
+          ensure((buf.len() as u64) <= max, || read_limit_err(buf.len() as u64, max, &url))?;
+        }
         let (n, rem_after) = (buf.len(), rem.map(|r| r.saturating_sub(buf.len() as u64)));
         Ok((ver, buf, (n == to_read && rem_after != Some(0)).then_some((sf, rem_after)), url))
       })
       .await?;
       let Some((sf, rem)) = cont else { return Ok(ReadResult { stream: crate::bytes_stream(first), version: ver }) };
-      Ok(ReadResult { stream: stream_from_file(sf, Some(first), rem, url), version: ver })
+      let read_so_far = first.len() as u64;
+      Ok(ReadResult { stream: stream_from_file(sf, Some(first), rem, max_read_bytes.map(|m| (read_so_far, m)), url), version: ver })
     })
   }
   fn write_bytes(&self, url: Url, data: Vec<u8>, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
@@ -347,16 +368,14 @@ impl FsProvider for LocalFs {
     self.run_pair(src, dest, ctx, false, |s, d, req_dir, ctx, roots, src, dest| rename_sync((&s, ctx.primary_root(), &src), (&d, ctx.secondary_root(), &dest), Some(&roots), req_dir))
   }
   fn remove(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-    self.run(url, ctx, false, move |e, t, ctx, r, u| {
-      let mut target = Target::open(&e, ctx.primary_root(), Some(&r), &u, Op::DirMut, true, false)?;
-      let st = target.run_io(false, false, &u, Op::DirMut, false, |tg| tg.stat_raw(false))?;
-      ensure_dir_stats(&st, t, &u)?;
-      target.run_io(false, false, &u, Op::DirMut, false, |tg| tg.remove(st.entry_type == EntryType::Directory, recursive))?;
-      if let Some(rp) = ctx.primary_root().filter(|&rp| e == rp) {
-        r.remove(rp);
-      }
-      Ok(())
-    })
+    self.run(url, ctx, false, move |e, t, ctx, r, u| remove_local_sync(&e, t, &ctx, &r, &u, recursive))
+  }
+  fn remove_sync(&self, url: &Url, recursive: bool, ctx: &OpContext) -> Option<FsResult<()>> {
+    let ctx = self.effective_ctx(ctx);
+    Some((|| {
+      let (p, t) = to_path_cow(url)?;
+      remove_local_sync(&to_entry(&p), t, &ctx, &self.roots, url, recursive)
+    })())
   }
   fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
     self.spawn_with(ctx, move |ctx, roots| {
@@ -403,13 +422,14 @@ impl FsProvider for LocalFs {
   fn resolve_and_stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
     self.spawn_with(ctx, move |ctx, roots| {
       let opened = ctx.primary_root().map(|rp| (rp, ConfinedRoot::open(rp, Some(&roots), &url, Op::Other, false)));
-      resolve_with_root(&url, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow, None, None).map(|r| ResolveAndStatResult { url: r.url, stats: r.stats })
+      resolve_with_root(&url, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow, None, None, None).map(|r| ResolveAndStatResult { url: r.url, stats: r.stats })
     })
   }
   fn open(&self, url: Url, opts: OpenOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<Box<dyn FileHandle>>> {
     if let Err(e) = validate_open_opts(&opts, &url) {
       return ready_fut(Err(e));
     }
+    let max_read_bytes = self.max_read_bytes;
     self.spawn_with(ctx, move |ctx, roots| {
       let (p, t) = to_path_cow(&url)?;
       assert_file(t, &url)?;
@@ -427,14 +447,15 @@ impl FsProvider for LocalFs {
       };
       let (file, meta) = open_local(&e, ctx.primary_root(), Some(&roots), &url, op, spec, opts.if_match.as_deref())?;
       (!no_im && opts.truncate).then(|| file.set_len(0)).transpose().map_err(|er| io_err(er, &url, Op::Mut))?;
-      Ok(Box::new(LocalFileHandle::new(file, &meta, url, opts.read, opts.write || opts.append, opts.append)) as Box<dyn FileHandle>)
+      Ok(Box::new(LocalFileHandle::new(file, &meta, url, opts.read, opts.write || opts.append, opts.append, max_read_bytes)) as Box<dyn FileHandle>)
     })
   }
   fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
-    self.run_batch(urls, opts, ctx, |u, opened, follow, bp| resolve_with_root(u, opened, follow, None, Some(bp)).map(|r| ResolveAndStatResult { url: r.url, stats: r.stats }))
+    self.run_batch(urls, opts, ctx, |u, opened, follow, bp| resolve_with_root(u, opened, follow, None, None, Some(bp)).map(|r| ResolveAndStatResult { url: r.url, stats: r.stats }))
   }
   fn resolve_and_open_batch(&self, urls: &[Url], opts: StatOptions, inline_limit: usize, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndOpenResult>>> {
-    self.run_batch(urls, opts, ctx, move |u, opened, follow, bp| resolve_with_root(u, opened, follow, Some(inline_limit), Some(bp)))
+    let max_read_bytes = self.max_read_bytes;
+    self.run_batch(urls, opts, ctx, move |u, opened, follow, bp| resolve_with_root(u, opened, follow, Some(inline_limit), max_read_bytes, Some(bp)))
   }
   fn walk(
     &self, root: Url, opts: WalkOptions, exclude: Option<GlobMatcher>, matcher: Option<GlobMatcher>, policy: Option<Arc<FsPolicy>>, ctx: &OpContext,

@@ -1031,6 +1031,22 @@ impl MemoryFs {
     store.touch_parent(key, now_millis());
     Ok((hw && !events.is_empty()).then_some((root.to_owned(), events)))
   }
+  fn remove_sync_inner(&self, url: Url, recursive: bool, _ctx: &OpContext) -> FsResult<()> {
+    let fast = self.try_fast_write(&url, |store, root, key, trail, hw| {
+      store.entries.contains_key(key).then(|| self.remove_in_store(store, (root, key), (trail, recursive, hw), &url)).transpose().map(|p| (p.is_some().then_some(()), p.flatten()))
+    })?;
+    if fast.is_some() {
+      return Ok(());
+    }
+    let loc = locate(url)?;
+    self.with_write(|st, hw| {
+      ensure(!loc.segs.is_empty(), || fserr(FsErrorCode::PermissionDenied, &loc.url, "cannot remove root"))?;
+      let (key, exists) = st.resolve(&loc.root, &loc.segs, &loc.url, NO_FOLLOW)?;
+      ensure(!key.is_empty(), || fserr(FsErrorCode::PermissionDenied, &loc.url, "cannot remove root"))?;
+      let store = st.roots.get_mut(&loc.root).filter(|_| exists).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
+      Ok(((), self.remove_in_store(store, (&loc.root, &key), (loc.trail, recursive, hw), &loc.url)?))
+    })
+  }
   fn try_fast_write<T>(&self, url: &Url, f: impl FnOnce(&mut RootStore, &str, &str, bool, bool) -> FsResult<(Option<T>, Option<PendingBatch>)>) -> FsResult<Option<T>> {
     let Some((key, trail)) = fast_key(url).filter(|(k, _)| !k.is_empty()) else { return Ok(None) };
     let root = fast_root(url);
@@ -1347,23 +1363,11 @@ impl FsProvider for MemoryFs {
       Ok((Box::new(h) as Box<dyn FileHandle>, pending))
     })
   }
-  fn remove(&self, url: Url, recursive: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-    ready_fut((|| {
-      let fast = self.try_fast_write(&url, |store, root, key, trail, hw| {
-        store.entries.contains_key(key).then(|| self.remove_in_store(store, (root, key), (trail, recursive, hw), &url)).transpose().map(|p| (p.is_some().then_some(()), p.flatten()))
-      })?;
-      if fast.is_some() {
-        return Ok(());
-      }
-      let loc = locate(url)?;
-      self.with_write(|st, hw| {
-        ensure(!loc.segs.is_empty(), || fserr(FsErrorCode::PermissionDenied, &loc.url, "cannot remove root"))?;
-        let (key, exists) = st.resolve(&loc.root, &loc.segs, &loc.url, NO_FOLLOW)?;
-        ensure(!key.is_empty(), || fserr(FsErrorCode::PermissionDenied, &loc.url, "cannot remove root"))?;
-        let store = st.roots.get_mut(&loc.root).filter(|_| exists).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
-        Ok(((), self.remove_in_store(store, (&loc.root, &key), (loc.trail, recursive, hw), &loc.url)?))
-      })
-    })())
+  fn remove(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+    ready_fut(self.remove_sync_inner(url, recursive, ctx))
+  }
+  fn remove_sync(&self, url: &Url, recursive: bool, ctx: &OpContext) -> Option<FsResult<()>> {
+    Some(self.remove_sync_inner(url.clone(), recursive, ctx))
   }
   fn stat(&self, url: Url, follow: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
     ready_fut(self.read_lookup(url, follow, false, false, Some(virtual_root_stats), |_, _, entry, trail, u| check_trail_dir(trail, entry.is_dir(), u).map(|()| entry.stats())))

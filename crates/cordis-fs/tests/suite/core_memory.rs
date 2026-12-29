@@ -2355,3 +2355,152 @@ async fn direct_memory_write_validates_options_before_stream_collection() {
 
   assert_eq!(mem.read_bytes(url, &ctx).await.unwrap(), b"original");
 }
+
+#[tokio::test]
+async fn concurrent_remount_during_start_watcher_preserves_new_mount_and_quota() {
+  use cordis_fs::{FsProvider, FsResult, SupportedOps};
+  use std::sync::{
+    Mutex,
+    atomic::{AtomicUsize, Ordering},
+  };
+
+  struct SlowWatchProvider {
+    entered_tx: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+    release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    disposed: Arc<AtomicUsize>,
+  }
+  impl FsProvider for SlowWatchProvider {
+    fn supported_ops(&self) -> SupportedOps {
+      SupportedOps { watch: true, ..SupportedOps::default() }
+    }
+    fn watch(&self, _watcher: Arc<Watcher>) -> FsResult<cordis_fs::WatchDisposer> {
+      if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+        let _ = tx.send(());
+      }
+      if let Some(rx) = self.release_rx.lock().unwrap().take() {
+        let _ = rx.recv();
+      }
+      let disposed = Arc::clone(&self.disposed);
+      Ok(Box::new(move || {
+        disposed.fetch_add(1, Ordering::SeqCst);
+      }))
+    }
+  }
+
+  struct NewWatchProvider {
+    watch_calls: Arc<AtomicUsize>,
+    disposed: Arc<AtomicUsize>,
+  }
+  impl FsProvider for NewWatchProvider {
+    fn supported_ops(&self) -> SupportedOps {
+      SupportedOps { watch: true, ..SupportedOps::default() }
+    }
+    fn watch(&self, _watcher: Arc<Watcher>) -> FsResult<cordis_fs::WatchDisposer> {
+      self.watch_calls.fetch_add(1, Ordering::SeqCst);
+      let disposed = Arc::clone(&self.disposed);
+      Ok(Box::new(move || {
+        disposed.fetch_add(1, Ordering::SeqCst);
+      }))
+    }
+  }
+
+  let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+  let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+  let old_disposed = Arc::new(AtomicUsize::new(0));
+  let new_watch_calls = Arc::new(AtomicUsize::new(0));
+  let new_disposed = Arc::new(AtomicUsize::new(0));
+
+  let fs = Fs::new().with_max_watchers(1);
+  let old_guard = fs.mount("race:", Arc::new(SlowWatchProvider { entered_tx: Mutex::new(Some(entered_tx)), release_rx: Mutex::new(Some(release_rx)), disposed: Arc::clone(&old_disposed) })).unwrap();
+
+  let fs_bg = fs.clone();
+  let handle = std::thread::spawn(move || fs_bg.watch("race:///dir/"));
+
+  // Wait until start_watcher is inside OldProvider::watch().
+  entered_rx.recv().unwrap();
+
+  // Remount while start_watcher is in-flight.
+  drop(old_guard);
+  let _new_guard = fs.mount("race:", Arc::new(NewWatchProvider { watch_calls: Arc::clone(&new_watch_calls), disposed: Arc::clone(&new_disposed) })).unwrap();
+
+  // Release OldProvider::watch() and wait for start_watcher to complete.
+  release_tx.send(()).unwrap();
+  let watcher = handle.join().unwrap().expect("start_watcher should succeed across concurrent remount");
+
+  assert_eq!(old_disposed.load(Ordering::SeqCst), 1, "stale old mount disposer must be disposed");
+  assert_eq!(new_watch_calls.load(Ordering::SeqCst), 1, "watcher must be attached to new mount");
+  assert_eq!(new_disposed.load(Ordering::SeqCst), 0, "new mount disposer must NOT be prematurely disposed");
+
+  // Quota tracking (max_watchers = 1) must still account for the watcher.
+  assert_eq!(fs.watch("race:///dir2/").err().expect("watcher quota must remain occupied").code, FsErrorCode::Busy);
+
+  // Disposing the watcher disposes the new mount watcher and frees quota.
+  watcher.dispose();
+  assert_eq!(new_disposed.load(Ordering::SeqCst), 1);
+  let w2 = fs.watch("race:///dir2/").expect("quota must be freed after dispose");
+  w2.dispose();
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn confined_raii_temp_dir_and_temp_file_memory() {
+  let fs = Fs::new();
+  let _guard = fs.mount("memory:", Arc::new(MemoryFs::new())).unwrap();
+  fs.mkdir_all("memory:///sandbox/").await.unwrap();
+  fs.mkdir_all("memory:///outside/").await.unwrap();
+
+  let scoped = fs.with_intercept(FsIntercept::allow("memory:///sandbox/", FsPermissionSet::ALL)).unwrap();
+
+  // 1. TempDir drop cleans up synchronously on MemoryFs.
+  let dropped_dir_url = {
+    let td = scoped.temp_dir("memory:///sandbox/work-").await.unwrap();
+    assert!(scoped.exists(td.url()).await.unwrap());
+    td.file("item.txt").unwrap().write("hello").await.unwrap();
+    assert_eq!(td.file("item.txt").unwrap().text().await.unwrap(), "hello");
+    assert_err!(td.resolve("../escape.txt"), InterceptDenied);
+    td.url().clone()
+  };
+  assert!(!scoped.exists(&dropped_dir_url).await.unwrap(), "MemoryFs TempDir must clean up on drop");
+
+  // 2. TempDir::close() and TempDir::keep().
+  let td_close = scoped.temp_dir("memory:///sandbox/").await.unwrap();
+  let close_url = td_close.url().clone();
+  td_close.close().await.unwrap();
+  assert!(!scoped.exists(&close_url).await.unwrap());
+
+  let kept_dir_url = {
+    let td = scoped.temp_dir("memory:///sandbox/keep-").await.unwrap();
+    td.file("stay.txt").unwrap().write("ok").await.unwrap();
+    td.keep()
+  };
+  assert!(scoped.exists(&kept_dir_url).await.unwrap());
+  assert_eq!(scoped.read_text(kept_dir_url.join("stay.txt").unwrap()).await.unwrap(), "ok");
+  scoped.remove_all(&kept_dir_url).await.unwrap();
+
+  // 3. TempFile drop, close(), keep().
+  let dropped_file_url = {
+    let tf = scoped.temp_file("memory:///sandbox/f-").await.unwrap();
+    assert!(scoped.exists(tf.url()).await.unwrap());
+    tf.write("temp-data").await.unwrap();
+    assert_eq!(tf.read_text().await.unwrap(), "temp-data");
+    tf.url().clone()
+  };
+  assert!(!scoped.exists(&dropped_file_url).await.unwrap(), "MemoryFs TempFile must clean up on drop");
+
+  let tf_close = scoped.temp_file("memory:///sandbox/").await.unwrap();
+  let tf_close_url = tf_close.url().clone();
+  tf_close.close().await.unwrap();
+  assert!(!scoped.exists(&tf_close_url).await.unwrap());
+
+  let kept_file_url = {
+    let tf = scoped.temp_file("memory:///sandbox/kept-").await.unwrap();
+    tf.write("kept").await.unwrap();
+    tf.keep()
+  };
+  assert_eq!(scoped.read_text(&kept_file_url).await.unwrap(), "kept");
+  scoped.remove(&kept_file_url).await.unwrap();
+
+  // 4. Policy confinement rejects temp_dir/temp_file outside allowed prefix.
+  assert_err!(scoped.temp_dir("memory:///outside/bad-").await, InterceptDenied);
+  assert_err!(scoped.temp_file("memory:///outside/bad-").await, InterceptDenied);
+}
