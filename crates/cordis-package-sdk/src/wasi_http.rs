@@ -2,6 +2,7 @@
 #[path = "wasi_router.rs"]
 mod wasi_router;
 use alloc::{borrow::Cow, boxed::Box, collections::BTreeMap, format, rc::Rc, string::String, string::ToString, vec::Vec};
+use cordis_integrity::HEX_NIBBLE_LUT;
 use cordis_package_wasm::wire::codec::{GuestError, decode, encode};
 pub use cordis_package_wasm::wire::services::http::HttpHeaders;
 use cordis_package_wasm::wire::services::http::{HttpHeaderValues, HttpHeadersIter, is_forbidden_http_header, is_forbidden_http_trailer};
@@ -22,15 +23,6 @@ pub const MAX_URLENCODED_BYTES: usize = 256 * 1024;
 pub const MAX_URLENCODED_PAIRS: usize = 1_024;
 pub const TEXT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 const URLENCODED_HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
-#[inline]
-fn urlencoded_hex_val(b: u8) -> Option<u8> {
-  match b {
-    b'0'..=b'9' => Some(b - b'0'),
-    b'a'..=b'f' => Some(b - b'a' + 10),
-    b'A'..=b'F' => Some(b - b'A' + 10),
-    _ => None,
-  }
-}
 fn decode_urlencoded_component(input: &[u8]) -> Cow<'_, str> {
   if !input.iter().any(|&b| b == b'+' || b == b'%') {
     return match core::str::from_utf8(input) {
@@ -46,7 +38,8 @@ fn decode_urlencoded_component(input: &[u8]) -> Cow<'_, str> {
         i += 1;
       }
       b'%' if i + 2 < input.len() => {
-        if let (Some(hi), Some(lo)) = (urlencoded_hex_val(input[i + 1]), urlencoded_hex_val(input[i + 2])) {
+        let (hi, lo) = (HEX_NIBBLE_LUT[input[i + 1] as usize], HEX_NIBBLE_LUT[input[i + 2] as usize]);
+        if (hi | lo) < 16 {
           out.push((hi << 4) | lo);
           i += 3;
         } else {

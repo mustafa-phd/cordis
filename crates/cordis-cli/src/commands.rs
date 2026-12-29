@@ -816,10 +816,8 @@ fn build_info_report(o: &InfoOptions, env_res: Option<&CliEnvResult>, penv: &BTr
   let log_level = o.log_level.clone().or(cfg_lvl).unwrap_or_else(|| "info".into());
   InfoReport { version: CORDIS_VERSION.into(), config_path: o.config_path.clone(), mode, log_level, wasm_policy: WASM_POLICY_STATUS.into(), features: compiled_features(), env_files_loaded }
 }
-#[allow(clippy::type_complexity)]
-fn run_check_or_doctor_load(
-  path: &Path, ps: &str, env_res: Result<&CliEnvResult, &EnvError>, env_prefix: Option<&str>, cli_overrides: &[(String, String)],
-) -> Result<(ConfigValue, Option<String>, Vec<YamlError>), (bool, String)> {
+type ConfigLoadResult = Result<(ConfigValue, Option<String>, Vec<YamlError>), (bool, String)>;
+fn run_check_or_doctor_load(path: &Path, ps: &str, env_res: Result<&CliEnvResult, &EnvError>, env_prefix: Option<&str>, cli_overrides: &[(String, String)]) -> ConfigLoadResult {
   if let Ok(er) = env_res {
     resolve_config_sync(path, er, env_prefix, cli_overrides).map(|r| (r.value, Some(r.mode), Vec::new())).map_err(|e| (false, e))
   } else {
