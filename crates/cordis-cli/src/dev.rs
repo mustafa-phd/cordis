@@ -7,7 +7,7 @@ use crate::env::{CliEnvResult, EnvLoadOptions, load_cli_env_for_config, resolve_
 use crate::hmr::{HmrConfig, HmrHttpControl, HmrServerHandle, ReloadError, ReloadErrorPhase, ReloadEvent, WasmHmr};
 #[cfg(feature = "hmr")]
 use crate::include::Include;
-use crate::runtime::{BootOptions, EnvWatchGuard, NativeRuntime, WatchDebouncer, build_logger_async, flush_logger_async, next_debounced_batch, run_debounced_channel_loop};
+use crate::runtime::{BootOptions, EnvWatchGuard, NativeRuntime, WatchBatch, WatchDebouncer, build_logger_async, flush_logger_async, next_debounced_batch, run_debounced_channel_loop};
 use crate::signing::BuildRunOptions;
 #[cfg(feature = "hmr")]
 use crate::wasm_host::WasmPluginTable;
@@ -75,6 +75,11 @@ struct DevWatchContext {
   config_ws: EnvWatchGuard,
 }
 type ReloadedWatchSpecs = (CliEnvResult, Option<(Vec<ResolvedPluginBuild>, EnvWatchGuard, Vec<ResolvedPluginBuild>)>);
+struct WatchBatchReload {
+  overflowed: bool,
+  env: Option<CliEnvResult>,
+  updated: Option<(Vec<ResolvedPluginBuild>, EnvWatchGuard, Vec<ResolvedPluginBuild>)>,
+}
 pub(crate) struct WatchReloadSpec {
   config_path: String,
   build: BuildRunOptions,
@@ -252,31 +257,23 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
       let mut deb = dev_watch_debouncer(win, specs.len());
       while !failed.is_empty() {
         let Some(batch) = (tokio::select! { () = &mut shutdown => None, b = next_debounced_batch(&mut rx, &overflow, &mut deb) => b }) else { return Ok(1) };
-        let (overflowed, mut reloaded_cfg) = (batch.overflowed || overflow.swap(false, Ordering::AcqRel), false);
-        if let Some((env, updated)) = reload_spec.reload_on_batch((&batch.items, overflowed), &specs, (&fs, fs_debounce_ms, &tx, &overflow), "cordis dev").await {
-          let env_changed = env.loaded.env != current_env.loaded.env;
+        let mut reloaded = reload_watch_batch(&reload_spec, &batch, &specs, (&fs, fs_debounce_ms, &tx, &overflow), "cordis dev").await;
+        let env_changed = reloaded.env.take().is_some_and(|env| {
+          let changed = env.loaded.env != current_env.loaded.env;
           current_env = env;
-          if let Some((new_specs, new_ws, _)) = updated {
-            (specs, plugin_ws, reloaded_cfg) = (new_specs, new_ws, true);
-            extra_trust_keys = refresh_dev_trust_keys(opts.config.allow_unsigned_wasm, key.clone(), specs.clone())
-              .await
-              .unwrap_or_else(|e| (eprintln!("cordis dev: failed to refresh dev trust keys after config reload: {e}"), Vec::new()).1);
-            failed = specs.iter().map(|sp| sp.id.clone()).collect();
-            let false = specs.is_empty() else { break };
-          } else {
-            reloaded_cfg = env_changed;
-          }
+          changed
+        });
+        let force_all = reloaded.updated.is_some() || env_changed;
+        let (specs_updated, rebuild) = reloaded.apply(&mut specs, &mut plugin_ws, &batch.items, force_all, Some(&failed));
+        if specs_updated {
+          extra_trust_keys = refresh_dev_trust_keys(opts.config.allow_unsigned_wasm, key.clone(), specs.clone())
+            .await
+            .unwrap_or_else(|e| (eprintln!("cordis dev: failed to refresh dev trust keys after config reload: {e}"), Vec::new()).1);
+          failed = specs.iter().map(|sp| sp.id.clone()).collect();
+          let false = specs.is_empty() else { break };
         }
-        let rebuild: Vec<ResolvedPluginBuild> = if reloaded_cfg || overflowed {
-          specs.clone()
-        } else {
-          let mut wanted = failed.clone();
-          wanted.extend(batch.items.into_iter().filter_map(|ev| if let DevWatchEvent::Plugin(id) = ev { Some(id) } else { None }));
-          specs.iter().filter(|sp| wanted.contains(&sp.id)).cloned().collect()
-        };
         let false = rebuild.is_empty() else { continue };
-        let rsum = build_all_plugins_with_signing_and_env(&rebuild, opts.build.jobs, key.clone(), Some(current_env.loaded.env.as_map())).await;
-        _ = (maybe_clear_dev_screen(opts.clear_screen, output), crate::builder::print_build_summary_with_output(&rsum, output));
+        let rsum = rebuild_dev_plugins(&rebuild, opts.build.jobs, key.clone(), current_env.loaded.env.as_map(), opts.clear_screen, output).await;
         rebuild.iter().zip(rsum.outcomes.iter()).for_each(|(sp, o)| _ = if matches!(o, PluginBuildOutcome::Success(_)) { failed.remove(&sp.id) } else { failed.insert(sp.id.clone()) });
       }
     }
@@ -353,41 +350,37 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
       #[cfg(feature = "hmr")]
       let (hmr_bg, include_bg) = (hmr_bg.clone(), include_bg.clone());
       async move {
-        let (mut dirty, mut reloaded_env_map, overflowed, cur_specs) = (Vec::new(), None, batch.overflowed || ov_bg.swap(false, Ordering::AcqRel), lock(&bg_state).0.clone());
-        if let Some((env, updated)) = reload_spec.reload_on_batch((&batch.items, overflowed), &cur_specs, (&fs_bg, fs_debounce_ms, &tx_bg, &ov_bg), "cordis dev").await {
-          let next_env = Arc::new(env.loaded.env.as_map().clone());
-          reloaded_env_map = Some(Arc::clone(&next_env));
-          let updated_specs = {
-            let mut guard = lock(&bg_state);
-            guard.2 = next_env;
-            updated.and_then(|(new_specs, new_ws, changed)| {
-              let for_trust = (!allow_unsigned_bg).then(|| new_specs.clone());
-              _ = ((guard.0, guard.1) = (new_specs, new_ws), dirty.extend(changed));
-              for_trust
-            })
-          };
-          if !allow_unsigned_bg && let Some(new_specs) = updated_specs {
-            let res: crate::builder::BuildResult<_> = async {
-              let extra = refresh_dev_trust_keys(false, kc.clone(), new_specs).await?;
-              let (tk, bd, cd) = (trust_keys_bg.clone(), base_dir_bg.clone(), cfg_dir_bg.clone());
-              crate::blocking(
-                move || crate::runtime::build_runtime_trust_store(&tk, &extra, Some(&bd), Some(&cd)).map_err(crate::builder::bmsg),
-                |e| crate::builder::bctx("refresh dev trust store task failed", e),
-              )
-              .await
-            }
-            .await;
-            match res {
-              Ok(store) => wasm_loader_bg.replace_trust_store(store.unwrap_or_default()),
-              Err(e) => eprintln!("cordis dev: failed to refresh dev trust store after config reload: {e}"),
-            }
+        let cur_specs = lock(&bg_state).0.clone();
+        let mut reloaded = reload_watch_batch(&reload_spec, &batch, &cur_specs, (&fs_bg, fs_debounce_ms, &tx_bg, &ov_bg), "cordis dev").await;
+        let reloaded_env_map = reloaded.env.take().map(|env| Arc::new(env.loaded.env.as_map().clone()));
+        let (dirty, updated_specs) = {
+          let mut guard = lock(&bg_state);
+          if let Some(ref next_env) = reloaded_env_map {
+            guard.2 = Arc::clone(next_env);
+          }
+          let (specs_ref, ws_ref, _) = &mut *guard;
+          let (specs_updated, dirty) = reloaded.apply(specs_ref, ws_ref, &batch.items, false, None);
+          (dirty, (specs_updated && !allow_unsigned_bg).then(|| specs_ref.clone()))
+        };
+        if let Some(new_specs) = updated_specs {
+          let res: crate::builder::BuildResult<_> = async {
+            let extra = refresh_dev_trust_keys(false, kc.clone(), new_specs).await?;
+            let (tk, bd, cd) = (trust_keys_bg.clone(), base_dir_bg.clone(), cfg_dir_bg.clone());
+            crate::blocking(
+              move || crate::runtime::build_runtime_trust_store(&tk, &extra, Some(&bd), Some(&cd)).map_err(crate::builder::bmsg),
+              |e| crate::builder::bctx("refresh dev trust store task failed", e),
+            )
+            .await
+          }
+          .await;
+          match res {
+            Ok(store) => wasm_loader_bg.replace_trust_store(store.unwrap_or_default()),
+            Err(e) => eprintln!("cordis dev: failed to refresh dev trust store after config reload: {e}"),
           }
         }
-        collect_dirty_specs(&lock(&bg_state).0, &batch.items, overflowed, &mut dirty);
         if !dirty.is_empty() {
           let build_env = reloaded_env_map.unwrap_or_else(|| if has_runtime_env_watch { live_env.snapshot() } else { Arc::clone(&lock(&bg_state).2) });
-          let sum = build_all_plugins_with_signing_and_env(&dirty, jobs, kc, Some(build_env.as_ref())).await;
-          _ = (maybe_clear_dev_screen(clear_screen_bg, output), crate::builder::print_build_summary_with_output(&sum, output));
+          let sum = rebuild_dev_plugins(&dirty, jobs, kc, build_env.as_ref(), clear_screen_bg, output).await;
           #[cfg(feature = "hmr")]
           if let Some(ref hmr_bg) = hmr_bg {
             let mut rebuilt = Vec::new();
@@ -652,25 +645,62 @@ where
   let mut deb = dev_watch_debouncer(win, specs.len());
   tokio::pin!(shutdown);
   while let Some(batch) = tokio::select! { () = &mut shutdown => None, b = next_debounced_batch(&mut wctx.rx, &wctx.overflow, &mut deb) => b } {
-    let (overflowed, mut dirty) = (batch.overflowed || wctx.overflow.swap(false, Ordering::AcqRel), Vec::new());
-    if let Some((env, updated)) = spec.reload_on_batch((&batch.items, overflowed), specs, (&wctx.fs, wctx.fs_debounce_ms, &wctx.tx, &wctx.overflow), "cordis build --watch").await {
+    let mut reloaded = reload_watch_batch(&spec, &batch, specs, (&wctx.fs, wctx.fs_debounce_ms, &wctx.tx, &wctx.overflow), "cordis build --watch").await;
+    if let Some(env) = reloaded.env.take() {
       *current_env = env;
-      _ = updated.map(|(new_specs, new_ws, changed)| _ = ((*specs, wctx.plugin_ws) = (new_specs, new_ws), dirty.extend(changed)));
     }
-    collect_dirty_specs(specs, &batch.items, overflowed, &mut dirty);
+    let (_, dirty) = reloaded.apply(specs, &mut wctx.plugin_ws, &batch.items, false, None);
     if !dirty.is_empty() {
       on_dirty(dirty, current_env.loaded.env.as_map().clone()).await?;
     }
   }
   Ok(())
 }
-fn collect_dirty_specs(specs: &[ResolvedPluginBuild], items: &[DevWatchEvent], overflowed: bool, dirty: &mut Vec<ResolvedPluginBuild>) {
+async fn reload_watch_batch(
+  reload_spec: &WatchReloadSpec, batch: &WatchBatch<DevWatchEvent>, current_specs: &[ResolvedPluginBuild], sink: (&Fs, u64, &mpsc::Sender<DevWatchEvent>, &Arc<AtomicBool>), log_prefix: &'static str,
+) -> WatchBatchReload {
+  let overflowed = batch.overflowed || sink.3.swap(false, Ordering::AcqRel);
+  let (env, updated) = match reload_spec.reload_on_batch((&batch.items, overflowed), current_specs, sink, log_prefix).await {
+    Some((env, updated)) => (Some(env), updated),
+    None => (None, None),
+  };
+  WatchBatchReload { overflowed, env, updated }
+}
+impl WatchBatchReload {
+  fn apply(
+    &mut self, specs: &mut Vec<ResolvedPluginBuild>, plugin_ws: &mut EnvWatchGuard, items: &[DevWatchEvent], force_all: bool, extra_ids: Option<&HashSet<String>>,
+  ) -> (bool, Vec<ResolvedPluginBuild>) {
+    let mut dirty = Vec::new();
+    let specs_updated = if let Some((new_specs, new_ws, changed)) = self.updated.take() {
+      (*specs, *plugin_ws) = (new_specs, new_ws);
+      if !force_all {
+        dirty.extend(changed);
+      }
+      true
+    } else {
+      false
+    };
+    collect_dirty_specs(specs, items, self.overflowed, force_all, extra_ids, &mut dirty);
+    (specs_updated, dirty)
+  }
+}
+async fn rebuild_dev_plugins(
+  specs: &[ResolvedPluginBuild], jobs: Option<usize>, key: Option<Arc<cordis_integrity::MlDsa65SecretKey>>, env: &BTreeMap<String, String>, clear_screen: bool, output: CliOutputOptions,
+) -> crate::builder::BuildSummary {
+  let sum = build_all_plugins_with_signing_and_env(specs, jobs, key, Some(env)).await;
+  _ = (maybe_clear_dev_screen(clear_screen, output), crate::builder::print_build_summary_with_output(&sum, output));
+  sum
+}
+fn collect_dirty_specs(specs: &[ResolvedPluginBuild], items: &[DevWatchEvent], overflowed: bool, force_all: bool, extra_ids: Option<&HashSet<String>>, dirty: &mut Vec<ResolvedPluginBuild>) {
   let mut seen: HashSet<String> = dirty.iter().map(|d| d.id.clone()).collect();
-  let push_unique = |sp: &ResolvedPluginBuild| _ = seen.insert(sp.id.clone()).then(|| dirty.push(sp.clone()));
-  if overflowed || items.contains(&DevWatchEvent::RebuildAll) {
+  let mut push_unique = |sp: &ResolvedPluginBuild| _ = seen.insert(sp.id.clone()).then(|| dirty.push(sp.clone()));
+  if force_all || overflowed || items.contains(&DevWatchEvent::RebuildAll) {
     specs.iter().for_each(push_unique);
   } else {
     let by_id: HashMap<&str, &ResolvedPluginBuild> = specs.iter().map(|sp| (sp.id.as_str(), sp)).collect();
+    if let Some(extra) = extra_ids {
+      specs.iter().filter(|sp| extra.contains(&sp.id)).for_each(&mut push_unique);
+    }
     items.iter().filter_map(|ev| if let DevWatchEvent::Plugin(id) = ev { by_id.get(id.as_str()).copied() } else { None }).for_each(push_unique);
   }
 }
