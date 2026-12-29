@@ -1499,11 +1499,11 @@ impl EventShard {
   );
   #[cold]
   #[inline(never)]
-  fn flush_pending(&self) {
-    let (old, old_fast) = {
+  fn flush_pending(&self) -> Arc<ShardSnap> {
+    let (out, old, old_fast) = {
       let mut st = lock(&self.state);
       if !self.pending_inserts.load(Ordering::Acquire) {
-        return;
+        return self.snap.load_full();
       }
       let ShardState { buckets, pending_keys, has_snap } = &mut *st;
       let mut pending = Vec::new();
@@ -1515,10 +1515,10 @@ impl EventShard {
           pending.push(topic);
         }
       });
-      let (old, old_fast) = if !pending.is_empty() {
+      let (out, old, old_fast) = if !pending.is_empty() {
         let cur = self.snap.load_full();
         let (next, next_fast) = match &*cur {
-          ShardSnap::Empty if pending.len() == 1 && buckets.len() == 1 => {
+          ShardSnap::Empty | ShardSnap::Single(..) if pending.len() == 1 && buckets.len() == 1 => {
             let topic = pending[0];
             let b = buckets.get_mut(topic).unwrap();
             let single = Arc::new(build_hook_snap(topic, &b.buckets, &self.dispose_epoch));
@@ -1532,7 +1532,7 @@ impl EventShard {
               ShardSnap::Single(s0) => {
                 let mut m = FastMap::with_capacity_and_hasher((1 + pending.len()).max(4), FastBuildHasher::default());
                 if let Some(b0) = buckets.get_mut(s0.topic) {
-                  let slot0 = Arc::new(TopicSlot { dirty: AtomicBool::new(false), snap: ArcSwap::new(Arc::clone(s0)) });
+                  let slot0 = Arc::new(TopicSlot { dirty: AtomicBool::new(!b0.in_snap), snap: ArcSwap::new(Arc::clone(s0)) });
                   b0.slot = Some(Arc::clone(&slot0));
                   m.insert(s0.topic, slot0);
                 }
@@ -1553,18 +1553,20 @@ impl EventShard {
             (Arc::new(ShardSnap::Map(Box::new(map))), None)
           }
         };
+        let out = Arc::clone(&next);
         let old = self.snap.swap(next);
         let old_fast = self.publish_fast_single(next_fast);
         *has_snap = true;
         self.bump_version();
-        (Some(old), old_fast)
+        (out, Some(old), old_fast)
       } else {
-        (None, None)
+        (self.snap.load_full(), None, None)
       };
       self.pending_inserts.store(false, Ordering::Release);
-      (old, old_fast)
+      (out, old, old_fast)
     };
     drop((old, old_fast));
+    out
   }
   #[cold]
   #[inline(never)]
@@ -1586,20 +1588,20 @@ impl EventShard {
   }
   #[inline]
   fn load_topic_snap(&self, name: &str) -> Option<Arc<HookSnap>> {
-    let mut flushed = false;
-    let slot = loop {
-      let guard = self.snap.load();
-      let slot = match &**guard {
+    let slot = if self.pending_inserts.load(Ordering::Acquire) {
+      let snap = self.flush_pending();
+      match &*snap {
         ShardSnap::Single(s) if EventBus::str_eq_fast(s.topic, name) => return (!s.entries.is_empty()).then(|| Arc::clone(s)),
         ShardSnap::Map(m) => m.get(name).cloned(),
         ShardSnap::Empty | ShardSnap::Single(..) => None,
-      };
-      drop(guard);
-      if slot.is_some() || flushed || !self.pending_inserts.load(Ordering::Acquire) {
-        break slot;
       }
-      self.flush_pending();
-      flushed = true;
+    } else {
+      let guard = self.snap.load();
+      match &**guard {
+        ShardSnap::Single(s) if EventBus::str_eq_fast(s.topic, name) => return (!s.entries.is_empty()).then(|| Arc::clone(s)),
+        ShardSnap::Map(m) => m.get(name).cloned(),
+        ShardSnap::Empty | ShardSnap::Single(..) => None,
+      }
     }?;
     if slot.dirty.load(Ordering::Acquire) {
       self.flush_topic(name, &slot);
@@ -1611,10 +1613,7 @@ impl EventShard {
     if (self.version.load(Ordering::Acquire) & VERSION_MASK) == 0 {
       return false;
     }
-    if self.pending_inserts.load(Ordering::Acquire) {
-      self.flush_pending();
-    }
-    let snap = self.snap.load_full();
+    let snap = if self.pending_inserts.load(Ordering::Acquire) { self.flush_pending() } else { self.snap.load_full() };
     match &*snap {
       ShardSnap::Empty => false,
       ShardSnap::Single(s) => !s.entries.is_empty() && f(s.topic, &s.entries),
@@ -1627,7 +1626,7 @@ impl EventShard {
   }
   fn insert(&self, nh: u64, name: &'static str, priority: i32, entry: Arc<HookEntry>, prepend: bool, max_guard: Option<(usize, u64)>) -> Option<usize> {
     _ = entry.slot.set(HookSlot::Exact(nh, name, priority));
-    let (warn, old_snap) = {
+    let (warn, old_fast) = {
       let mut st = lock(&self.state);
       if let Some(b) = st.buckets.get_mut(name) {
         b.buckets.insert(priority, entry, prepend);
@@ -1642,11 +1641,9 @@ impl EventShard {
           b.in_snap = false;
           _ = st.pending_keys.insert(name, ());
           self.pending_inserts.store(true, Ordering::Release);
-          let old = self.snap.swap(Arc::clone(&EMPTY_SHARD_SNAP));
           let old_fast = self.fast_single.swap(None);
-          st.has_snap = false;
           self.bump_version();
-          Some((old, old_fast))
+          old_fast
         } else {
           None
         };
@@ -1661,24 +1658,21 @@ impl EventShard {
         (None, None)
       }
     };
-    drop(old_snap);
+    drop(old_fast);
     warn
   }
   fn after_bucket_remove(&self, name: &'static str, b: &mut ExactBucket, drops: &mut ShardDrops, rem: &mut Vec<&'static str>) -> bool {
     let empty = b.buckets.is_empty();
+    self.dispose_epoch.fetch_add(1, Ordering::AcqRel);
     if let Some(slot) = &b.slot {
-      self.dispose_epoch.fetch_add(1, Ordering::AcqRel);
       let next = if empty { Arc::clone(&EMPTY_HOOK_SNAP) } else { Arc::new(build_hook_snap(name, &b.buckets, &self.dispose_epoch)) };
       drops.0.push(slot.snap.swap(next));
       slot.dirty.store(false, Ordering::Release);
-    } else if b.in_snap {
-      self.dispose_epoch.fetch_add(1, Ordering::AcqRel);
-      if !empty {
-        let next = Arc::new(build_hook_snap(name, &b.buckets, &self.dispose_epoch));
-        drops.2.push(self.snap.swap(Arc::new(ShardSnap::Single(Arc::clone(&next)))));
-        drops.1.extend(self.publish_fast_single(Some(next)));
-        self.bump_version();
-      }
+    } else if b.in_snap && !empty {
+      let next = Arc::new(build_hook_snap(name, &b.buckets, &self.dispose_epoch));
+      drops.2.push(self.snap.swap(Arc::new(ShardSnap::Single(Arc::clone(&next)))));
+      drops.1.extend(self.publish_fast_single(Some(next)));
+      self.bump_version();
     }
     (empty && b.in_snap).then(|| rem.push(name));
     empty
@@ -2573,6 +2567,9 @@ impl EventBus {
     let guard = shard.snap.load();
     match &**guard {
       ShardSnap::Single(single) if Self::str_eq_fast(single.topic, name) => {
+        if shard.pending_inserts.load(Ordering::Acquire) {
+          return Err(ctx);
+        }
         if (ver & ALL_FLAG_BITS) == 0 && single.fast.is_some() {
           shard.repopulate_fast_single(single);
         }

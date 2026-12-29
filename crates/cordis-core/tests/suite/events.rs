@@ -8218,3 +8218,138 @@ fn event_tls_cache_drops_disposed_listener_on_parked_worker_without_reemit() {
   release.wait();
   worker.join().unwrap();
 }
+
+#[test]
+fn single_topic_shard_concurrent_insert_dispose_dispatch_and_visit_never_drops_events() {
+  use std::sync::Barrier;
+
+  cordis_core::event_key!(SingleShardEv => "single/shard/stress", SyncMode, u64);
+
+  let root = Context::new();
+  let active_hits = Arc::new(AtomicUsize::new(0));
+  let ah = Arc::clone(&active_hits);
+  let _active = root
+    .on_default::<SingleShardEv, _>(move |v| {
+      ah.fetch_add(*v as usize, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+
+  // Materialize ShardSnap::Single before spawning concurrent threads.
+  root.emit::<SingleShardEv>(&1).unwrap();
+  assert_eq!(active_hits.load(Ordering::SeqCst), 1);
+
+  let iters = 400usize;
+  let barrier = Arc::new(Barrier::new(4));
+  let total_emits = Arc::new(AtomicUsize::new(1));
+
+  let mut handles = Vec::new();
+  // Thread 1: repeatedly inserts and disposes a second listener on the same single-topic shard.
+  {
+    let (b, ctx) = (Arc::clone(&barrier), root.clone());
+    handles.push(std::thread::spawn(move || {
+      b.wait();
+      for _ in 0..iters {
+        let d = ctx.on_default::<SingleShardEv, _>(|_| Ok(())).unwrap();
+        d.dispose_sync().unwrap();
+      }
+    }));
+  }
+  // Thread 2: dispatches exact-topic events and verifies has_hooks_of never transiently drops to false.
+  {
+    let (b, ctx, emits) = (Arc::clone(&barrier), root.clone(), Arc::clone(&total_emits));
+    handles.push(std::thread::spawn(move || {
+      b.wait();
+      for _ in 0..iters {
+        assert!(ctx.has_hooks_of::<SingleShardEv>(), "active single-topic shard must never appear empty");
+        ctx.emit::<SingleShardEv>(&1).unwrap();
+        emits.fetch_add(1, Ordering::SeqCst);
+      }
+    }));
+  }
+  // Thread 3: iterates topics via event_names (visit_topics) and verifies topic never disappears.
+  {
+    let (b, ctx) = (Arc::clone(&barrier), root.clone());
+    handles.push(std::thread::spawn(move || {
+      b.wait();
+      for _ in 0..iters {
+        assert!(ctx.event_names().iter().any(|n| n == SingleShardEv::NAME), "visit_topics must never miss active single-topic shard");
+      }
+    }));
+  }
+  // Thread 4: dispatches exact-topic events via emit_traced (exercises load_topic_snap).
+  {
+    let (b, ctx, emits) = (Arc::clone(&barrier), root.clone(), Arc::clone(&total_emits));
+    handles.push(std::thread::spawn(move || {
+      b.wait();
+      for _ in 0..iters {
+        let rep = ctx.emit_traced::<SingleShardEv>(&1);
+        assert!(!rep.has_errors() && !rep.called.is_empty(), "traced emit must never miss active listener");
+        emits.fetch_add(1, Ordering::SeqCst);
+      }
+    }));
+  }
+
+  for h in handles {
+    h.join().unwrap();
+  }
+  assert_eq!(active_hits.load(Ordering::SeqCst), total_emits.load(Ordering::SeqCst));
+}
+
+#[test]
+fn single_topic_dirty_insert_promoted_to_map_flushes_both_listeners() {
+  const PROMO_NAMES: [&str; 65] = [
+    "promo/00", "promo/01", "promo/02", "promo/03", "promo/04", "promo/05", "promo/06", "promo/07", "promo/08", "promo/09", "promo/10", "promo/11", "promo/12", "promo/13", "promo/14", "promo/15",
+    "promo/16", "promo/17", "promo/18", "promo/19", "promo/20", "promo/21", "promo/22", "promo/23", "promo/24", "promo/25", "promo/26", "promo/27", "promo/28", "promo/29", "promo/30", "promo/31",
+    "promo/32", "promo/33", "promo/34", "promo/35", "promo/36", "promo/37", "promo/38", "promo/39", "promo/40", "promo/41", "promo/42", "promo/43", "promo/44", "promo/45", "promo/46", "promo/47",
+    "promo/48", "promo/49", "promo/50", "promo/51", "promo/52", "promo/53", "promo/54", "promo/55", "promo/56", "promo/57", "promo/58", "promo/59", "promo/60", "promo/61", "promo/62", "promo/63",
+    "promo/64",
+  ];
+  struct PromoEv<const N: usize>;
+  impl<const N: usize> cordis_core::EventKey for PromoEv<N> {
+    const NAME: &'static str = PROMO_NAMES[N];
+    type Mode = cordis_core::SyncMode;
+    type Payload = ();
+    type Output = ();
+  }
+
+  let root = Context::new();
+  let hits = Arc::new(AtomicUsize::new(0));
+  let h1 = Arc::clone(&hits);
+  let _d1 = root
+    .on_default::<PromoEv<0>, _>(move |()| {
+      h1.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  // Materialize ShardSnap::Single for PromoEv<0>.
+  root.emit::<PromoEv<0>>(&()).unwrap();
+  assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+  // Insert second listener on PromoEv<0> without flushing (marks b0.in_snap = false while snap stays Single).
+  let h2 = Arc::clone(&hits);
+  let _d2 = root
+    .on_default::<PromoEv<0>, _>(move |()| {
+      h2.fetch_add(10, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+
+  // Register 64 distinct topics before flushing: pigeonhole guarantees a shard collision with PromoEv<0>,
+  // forcing ShardSnap::Single -> ShardSnap::Map promotion while b0.in_snap is false.
+  let mut others = Vec::with_capacity(64);
+  macro_rules! reg_others {
+    ($($n:literal),* $(,)?) => {
+      $(others.push(root.on_default::<PromoEv<$n>, _>(|()| Ok(())).unwrap());)*
+    };
+  }
+  reg_others!(
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51,
+    52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64
+  );
+
+  // Emit PromoEv<0>: promotion must mark slot0.dirty = true so both listeners run (+1 and +10).
+  root.emit::<PromoEv<0>>(&()).unwrap();
+  assert_eq!(hits.load(Ordering::SeqCst), 12);
+  drop(others);
+}

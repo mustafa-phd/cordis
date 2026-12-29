@@ -2106,30 +2106,26 @@ async fn contender_wake_gated_on_temp_dep_loss_mid_unload_and_pending_disposal()
   }))?;
   assert!(matches!(contender.await_active().await, Err(CoreError::AlreadyRegistered { .. })));
 
-  // Lose Calc temporarily: provider transitions to Pending, contender must stay Failed.
+  // Lose Calc: provider settles into Pending, so withheld keys wake contender to claim Db.
   calc_d1.dispose().await?;
   root.flush().await;
   assert_eq!(provider.state(), FiberState::Pending);
-  assert!(root.get_service::<Db>().is_none());
-  assert_eq!(contender.state(), FiberState::Failed);
-
-  // Restore Calc: provider reclaims Db, contender still Failed.
-  let calc_d2 = root.provide(Arc::new(Calc { factor: 5 }))?;
-  provider.await_active().await?;
-  assert_eq!(root.service::<Db>()?.url, "dep-owner-5");
-  assert_eq!(contender.state(), FiberState::Failed);
-
-  // Lose Calc again so provider is Pending, then dispose provider while Pending:
-  // withheld keys must wake contender.
-  calc_d2.dispose().await?;
-  root.flush().await;
-  assert_eq!(provider.state(), FiberState::Pending);
-  assert_eq!(contender.state(), FiberState::Failed);
-
-  provider.dispose().await?;
   contender.await_active().await?;
   assert_eq!(root.service::<Db>()?.url, "dep-contender");
+
+  // Restore Calc while contender owns Db: provider fails with AlreadyRegistered.
+  let calc_d2 = root.provide(Arc::new(Calc { factor: 5 }))?;
+  assert!(matches!(provider.await_active().await, Err(CoreError::AlreadyRegistered { .. })));
+  assert_eq!(root.service::<Db>()?.url, "dep-contender");
+
+  // Dispose contender: provider wakes up and reclaims Db.
   contender.dispose().await?;
+  provider.await_active().await?;
+  assert_eq!(root.service::<Db>()?.url, "dep-owner-5");
+
+  // Clean up before section 2.
+  provider.dispose().await?;
+  calc_d2.dispose().await?;
 
   // 2. Mid-unload disposal: restart begins unloading, then dispose() arrives during async disposer
   let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
@@ -3528,6 +3524,206 @@ async fn promote_lazy_slot_notifies_direct_watchers_and_respects_provider_readin
   provider.await_active().await?;
   // Only the post-activation readiness notification (not the mid-Loading promotion) should have fired.
   assert_eq!(seen.lock().unwrap().iter().filter(|n| n.as_str() == UnreadyLazy::NAME).count(), 1);
+
+  Ok(())
+}
+
+#[tokio::test]
+async fn withheld_contenders_wake_on_reload_without_reprovide_failed_reload_and_dep_loss() -> Result<(), CoreError> {
+  let root = Context::new();
+  let _d_err = root.on_error(|_| Ok(()))?;
+
+  // 1. Reload settles Active without re-providing Db (while still re-providing Calc):
+  //    Db contender wakes up, Calc contender stays Failed.
+  let provide_db = Arc::new(AtomicBool::new(true));
+  let pdb = Arc::clone(&provide_db);
+  let provider = root.use_component(Component::new(move |ctx| {
+    ctx.provide(Arc::new(Calc { factor: 10 }))?;
+    if pdb.load(Ordering::SeqCst) {
+      ctx.provide(Arc::new(Db { url: "primary-db".into() }))?;
+    }
+    Ok(EffectOutput::None)
+  }))?;
+  provider.await_active().await?;
+
+  let db_contender = root.use_component(Component::new(|ctx| {
+    ctx.provide(Arc::new(Db { url: "fallback-db".into() }))?;
+    Ok(EffectOutput::None)
+  }))?;
+  let calc_contender = root.use_component(Component::new(|ctx| {
+    ctx.provide(Arc::new(Calc { factor: 99 }))?;
+    Ok(EffectOutput::None)
+  }))?;
+  assert!(matches!(db_contender.await_active().await, Err(CoreError::AlreadyRegistered { .. })));
+  assert!(matches!(calc_contender.await_active().await, Err(CoreError::AlreadyRegistered { .. })));
+
+  provide_db.store(false, Ordering::SeqCst);
+  provider.restart()?;
+  provider.await_active().await?;
+  db_contender.await_active().await?;
+  assert_eq!(root.service::<Db>()?.url, "fallback-db");
+  assert_eq!(root.service::<Calc>()?.factor, 10);
+  assert_eq!(calc_contender.state(), FiberState::Failed);
+
+  provider.dispose().await?;
+  calc_contender.await_active().await?;
+  assert_eq!(root.service::<Calc>()?.factor, 99);
+  db_contender.dispose().await?;
+  calc_contender.dispose().await?;
+
+  // 2. Reload fails (settles Failed): withheld contender wakes up and claims Db.
+  let should_fail = Arc::new(AtomicBool::new(false));
+  let sf = Arc::clone(&should_fail);
+  let failing_provider = root.use_component(Component::new(move |ctx| {
+    if sf.load(Ordering::SeqCst) {
+      return Err(CoreError::custom("reload-failed"));
+    }
+    ctx.provide(Arc::new(Db { url: "initial-db".into() }))?;
+    Ok(EffectOutput::None)
+  }))?;
+  failing_provider.await_active().await?;
+
+  let fail_contender = root.use_component(Component::new(|ctx| {
+    ctx.provide(Arc::new(Db { url: "after-fail-db".into() }))?;
+    Ok(EffectOutput::None)
+  }))?;
+  assert!(matches!(fail_contender.await_active().await, Err(CoreError::AlreadyRegistered { .. })));
+
+  should_fail.store(true, Ordering::SeqCst);
+  failing_provider.restart()?;
+  assert!(matches!(failing_provider.settle().await, FiberSnapshot::Failed { .. }));
+  fail_contender.await_active().await?;
+  assert_eq!(root.service::<Db>()?.url, "after-fail-db");
+
+  failing_provider.dispose().await?;
+  fail_contender.dispose().await?;
+
+  // 3. Dependency loss settles Pending: withheld contender wakes up and claims Db.
+  let calc_disp = root.provide(Arc::new(Calc { factor: 3 }))?;
+  let dep_provider = root.use_component(
+    Component::new(|ctx| {
+      let c = ctx.service::<Calc>()?;
+      ctx.provide(Arc::new(Db { url: format!("dep-db-{}", c.factor) }))?;
+      Ok(EffectOutput::None)
+    })
+    .require::<Calc>(),
+  )?;
+  dep_provider.await_active().await?;
+
+  let dep_contender = root.use_component(Component::new(|ctx| {
+    ctx.provide(Arc::new(Db { url: "after-pending-db".into() }))?;
+    Ok(EffectOutput::None)
+  }))?;
+  assert!(matches!(dep_contender.await_active().await, Err(CoreError::AlreadyRegistered { .. })));
+
+  calc_disp.dispose().await?;
+  assert!(matches!(dep_provider.settle().await, FiberSnapshot::Pending { .. }));
+  dep_contender.await_active().await?;
+  assert_eq!(root.service::<Db>()?.url, "after-pending-db");
+
+  dep_provider.dispose().await?;
+  dep_contender.dispose().await?;
+  Ok(())
+}
+
+#[tokio::test]
+async fn async_alias_teardown_falls_back_to_bound_dep_and_preserves_errors() -> Result<(), CoreError> {
+  let root = Context::new();
+
+  // 1. Eager target unregistered during unload while alias remains registered:
+  //    async disposal hook resolves via service_async and service_named_async using bound dep fallback.
+  let eager_target = root.use_component(Component::new(|ctx| {
+    ctx.provide_named("async.alias.eager_target", Arc::new(Db { url: "eager-bound".into() }))?;
+    Ok(EffectOutput::None)
+  }))?;
+  eager_target.await_active().await?;
+  let eager_alias = root.provide_alias::<Db>("async.alias.eager_target")?;
+
+  let eager_results = Arc::new(Mutex::new(Vec::<String>::new()));
+  let er = Arc::clone(&eager_results);
+  let eager_consumer = root.inject(Inject::of::<Db>(), move |ctx| {
+    let c = ctx.clone();
+    let er = Arc::clone(&er);
+    Ok(EffectOutput::async_fn(move || async move {
+      let typed = c.service_async::<Db>().await?;
+      let named = c.service_named_async::<Db>(Db::NAME).await?;
+      let mut g = er.lock().unwrap();
+      g.push(typed.url.clone());
+      g.push(named.url.clone());
+      Ok(())
+    }))
+  })?;
+  eager_consumer.await_active().await?;
+
+  eager_target.dispose().await?;
+  assert_eq!(eager_results.lock().unwrap().as_slice(), &["eager-bound".to_owned(), "eager-bound".to_owned()]);
+  eager_consumer.dispose().await?;
+  eager_alias.dispose().await?;
+
+  // 2. Async-lazy target unregistered during unload while alias remains registered:
+  //    async disposal hook materializes the bound terminal async-lazy slot via service_async and service_named_async.
+  struct AsyncAliasTarget(&'static str);
+  impl Service for AsyncAliasTarget {
+    const NAME: &'static str = "async.alias.lazy_alias";
+    type Metadata = ();
+  }
+
+  let lazy_target = root.use_component(Component::new(|ctx| {
+    ctx.provide_named_lazy_async::<AsyncAliasTarget, _, _>("async.alias.lazy_target", |_| async { Ok(Arc::new(AsyncAliasTarget("lazy-bound"))) })?;
+    Ok(EffectOutput::None)
+  }))?;
+  lazy_target.await_active().await?;
+  let lazy_alias = root.provide_alias::<AsyncAliasTarget>("async.alias.lazy_target")?;
+
+  let lazy_results = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+  let lr = Arc::clone(&lazy_results);
+  let lazy_consumer = root.inject(Inject::of::<AsyncAliasTarget>(), move |ctx| {
+    let c = ctx.clone();
+    let lr = Arc::clone(&lr);
+    Ok(EffectOutput::async_fn(move || async move {
+      let typed = c.service_async::<AsyncAliasTarget>().await?;
+      let named = c.service_named_async::<AsyncAliasTarget>(AsyncAliasTarget::NAME).await?;
+      let mut g = lr.lock().unwrap();
+      g.push(typed.0);
+      g.push(named.0);
+      Ok(())
+    }))
+  })?;
+  lazy_consumer.await_active().await?;
+
+  lazy_target.dispose().await?;
+  assert_eq!(lazy_results.lock().unwrap().as_slice(), &["lazy-bound", "lazy-bound"]);
+  lazy_consumer.dispose().await?;
+  lazy_alias.dispose().await?;
+
+  // 3. Error preservation: alias cycles, failed Service::check, and missing non-bound aliases.
+  let cyc_a = root.provide_named_alias("async.alias.cyc_a", "async.alias.cyc_b")?;
+  assert!(matches!(root.provide_named_alias("async.alias.cyc_b", "async.alias.cyc_a"), Err(CoreError::CircularDependency { .. })));
+  let cyc_target = root.provide_named_lazy_async::<Db, _, _>("async.alias.cyc_b", |ctx| async move {
+    let _ = ctx.service_named_async::<Db>("async.alias.cyc_a").await?;
+    Ok(Arc::new(Db { url: "unreachable".into() }))
+  })?;
+  assert!(matches!(root.service_named_async::<Db>("async.alias.cyc_a").await, Err(CoreError::CircularDependency { .. })));
+  cyc_target.dispose().await?;
+  cyc_a.dispose().await?;
+
+  let missing_alias = root.provide_named_alias("async.alias.dangling", "async.alias.nonexistent")?;
+  assert!(matches!(root.service_named_async::<Db>("async.alias.dangling").await, Err(CoreError::NotProvided(_))));
+  missing_alias.dispose().await?;
+
+  struct CheckedTarget(&'static str);
+  impl Service for CheckedTarget {
+    const NAME: &'static str = "async.alias.checked_alias";
+    type Metadata = ();
+    const HAS_CHECK: bool = true;
+    fn check(&self, dependent_ctx: &Context) -> bool {
+      dependent_ctx.meta::<bool>("allow").as_deref().copied().unwrap_or(false)
+    }
+  }
+  let _d_chk_target = root.provide_named("async.alias.checked_target", Arc::new(CheckedTarget("ok")))?;
+  let _d_chk_alias = root.provide_alias::<CheckedTarget>("async.alias.checked_target")?;
+  assert_eq!(root.extend_with("allow", true).service_async::<CheckedTarget>().await?.0, "ok");
+  assert!(matches!(root.extend_with("allow", false).service_async::<CheckedTarget>().await, Err(CoreError::NotProvided(_))));
 
   Ok(())
 }

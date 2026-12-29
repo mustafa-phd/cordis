@@ -716,12 +716,20 @@ impl Fiber {
     self.sync_bits(d);
     ch
   }
+  fn wake_withheld_contenders(&self, keys: Vec<(Arc<str>, RealmId)>) {
+    keys.iter().for_each(|(name, realm)| self.inner.root.services.wake_contenders(name, *realm));
+  }
   fn set_pending_reeval(&self, reeval: bool) {
-    let mut d = write(&self.inner.data);
-    if !d.disposed {
+    let withheld = {
+      let mut d = write(&self.inner.data);
+      if d.disposed {
+        return;
+      }
       d.needs_reeval |= reeval;
       self.set_state_locked(&mut d, FiberState::Pending);
-    }
+      if reeval { Vec::new() } else { std::mem::take(&mut d.withheld_contender_keys) }
+    };
+    self.wake_withheld_contenders(withheld);
   }
   fn attach_disposable_locked(&self, d: &mut FiberData, gen_id: u64, entry: &Arc<EffectEntry>) -> bool {
     if d.is_running() && (self.inner.is_root || d.generation == gen_id) {
@@ -904,7 +912,7 @@ impl Fiber {
       self.inner.root.components.prune_runtime_if_empty(id, None);
     }
     self.unregister_providers_and_watchers(&declared, has_prov, base.as_ref(), old_inject.as_deref());
-    withheld_contender_keys.iter().for_each(|(name, realm)| self.inner.root.services.wake_contenders(name, *realm));
+    self.wake_withheld_contenders(withheld_contender_keys);
     self.notify_settle();
   }
   fn spawn_then_drive<F: Future<Output = ()> + Send + 'static>(&self, make: impl FnOnce(Fiber) -> F) -> bool {
@@ -1025,8 +1033,10 @@ impl Fiber {
       return (d.failure, d.needs_reeval) = (None, true);
     }
     d.failure = Some(err.clone());
+    let withheld = std::mem::take(&mut d.withheld_contender_keys);
     self.set_state_locked(&mut d, FiberState::Failed);
     drop(d);
+    self.wake_withheld_contenders(withheld);
     self.ctx().report_error(err);
   }
   pub fn snapshot(&self) -> FiberSnapshot {
@@ -1190,14 +1200,17 @@ impl Fiber {
             return (Some(Err((CoreError::custom(format!("component `{}` did not provide declared service(s): {}", self.name(), missing.join(", "))), true))), None);
           }
         }
-        let (notify, finish) = {
+        let (notify, finish, withheld) = {
           let mut d = write(&self.inner.data);
+          let mut withheld = Vec::new();
           let active = !d.disposed && !d.needs_restart && {
-            (d.contender_retry, d.withheld_contender_keys) = (false, Vec::new());
+            d.contender_retry = false;
+            withheld = std::mem::take(&mut d.withheld_contender_keys);
             self.set_state_locked(&mut d, FiberState::Active)
           };
-          (active && !d.provisions.is_empty(), if finish_sync { self.finish_sync_driver_locked(&mut d) } else { None })
+          (active && !d.provisions.is_empty(), if finish_sync { self.finish_sync_driver_locked(&mut d) } else { None }, withheld)
         };
+        self.wake_withheld_contenders(withheld);
         self.notify_provisions_if(notify);
         (None, finish)
       }
@@ -1582,7 +1595,7 @@ impl Fiber {
     match (self.cleanup_effects_and_deps(was_ready).await, disposed || read(&self.inner.data).disposed) {
       (res, true) => (self.report_if_err(res), self.complete_disposed(false)).0,
       (Err(e), false) if was_restart => self.record_failure(e),
-      (Err(e), false) => (self.ctx().report_error(e), _ = self.set_state_locked(&mut write(&self.inner.data), FiberState::Pending)).0,
+      (Err(e), false) => (self.ctx().report_error(e), self.set_pending_reeval(false)).0,
       (Ok(()), false) => self.set_pending_reeval(was_restart),
     }
   }

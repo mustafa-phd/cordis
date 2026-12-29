@@ -1228,17 +1228,22 @@ impl ServiceRegistryInner {
     if let Some((binding, data, check, typed_key)) = loaded {
       let resolved: Option<(AnyArc, Option<ValueCheckFn>, Option<bool>)> = match data {
         SlotData::Alias { target, target_hash, target_realm } => {
-          let (chain, td, checks) = match self.resolve_alias_chain(&binding, check, &target, target_hash, target_realm, |e| provider_visible_to(e.provider_is_root, &e.provider, ctx)) {
-            Ok(res) => res,
-            Err(None) => return Err(miss()),
+          match self.resolve_alias_chain(&binding, check, &target, target_hash, target_realm, |e| provider_visible_to(e.provider_is_root, &e.provider, ctx)) {
+            Ok((chain, td, checks)) => {
+              let target_b = Arc::clone(chain.terminal());
+              match self.materialize_data_async(ctx, &target_b, td).await? {
+                Some(val) => {
+                  if !Self::checks_pass(&checks, &val, ctx) {
+                    return Err(miss());
+                  }
+                  Some((val, None, Some(true)))
+                }
+                None => None,
+              }
+            }
+            Err(None) => None,
             Err(Some(cycle)) => return Err(CoreError::CircularDependency { component: Some(ctx.fiber().name()), cycle }),
-          };
-          let target_b = Arc::clone(chain.terminal());
-          let Some(val) = self.materialize_data_async(ctx, &target_b, td).await? else { return Err(miss()) };
-          if !Self::checks_pass(&checks, &val, ctx) {
-            return Err(miss());
           }
-          Some((val, None, Some(true)))
         }
         SlotData::Lazy(lazy) => Some((self.materialize_slot(&binding, &lazy)?, check, Some(false))),
         SlotData::AsyncLazy(lazy) => Some((self.materialize_async_slot(&binding, &lazy).await?, check, Some(false))),
