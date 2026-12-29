@@ -288,14 +288,6 @@ fn advance_tag_state_no_eq(mut st: u8, mut seg: &[u8]) -> u8 {
 }
 #[inline(always)]
 fn skip_quoted_string(bytes: &[u8], q: u8, mut cur: usize) -> Option<usize> {
-  let fast_end = (cur + 24).min(bytes.len());
-  while cur < fast_end {
-    match bytes[cur] {
-      c if c == q => return Some(cur + 1),
-      b'\\' => cur = (cur + 2 <= bytes.len()).then_some(cur + 2)?,
-      _ => cur += 1,
-    }
-  }
   loop {
     cur += memchr2(q, b'\\', &bytes[cur..])?;
     if bytes[cur] == b'\\' { cur = (cur + 2 <= bytes.len()).then_some(cur + 2)? } else { return Some(cur + 1) }
@@ -530,15 +522,7 @@ fn parse_num_entity<const HEX: bool>(rb: &[u8]) -> (usize, u32, bool) {
 }
 #[inline(always)]
 fn find_next_amp(b: &[u8]) -> Option<usize> {
-  let lim = b.len().min(12);
-  let mut i = 0;
-  while i < lim {
-    if b[i] == b'&' {
-      return Some(i);
-    }
-    i += 1;
-  }
-  if lim == b.len() { None } else { memchr(b'&', &b[lim..]).map(|rel| lim + rel) }
+  memchr(b'&', b)
 }
 #[inline(always)]
 fn decode_entities_inner<const STRICT: bool>(s: &str) -> Option<Cow<'_, str>> {
