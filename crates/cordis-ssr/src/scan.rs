@@ -650,7 +650,7 @@ fn match_foreign_attrs(pending: TagPending, attrs: &str) -> bool {
     _ => false,
   }
 }
-fn scan_html_data<const SKIP_TEMPLATE: bool, T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize, usize, bool) -> Option<T>) -> Option<T> {
+fn scan_html_data<const SKIP_TEMPLATE: bool, const VISIT_FOREIGN_AND_NOSCRIPT: bool, T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize, usize, bool) -> Option<T>) -> Option<T> {
   let (b, mut i, mut ns, mut tmpl_ns, mut foreign_tmpl) = (src.as_bytes(), 0usize, NsStack::default(), Vec::<(u8, usize)>::new(), Vec::<(u8, usize)>::new());
   let prune_foreign_tmpl = |ft: &mut Vec<(u8, usize)>, ns: &NsStack| {
     while ft.last().is_some_and(|&(l, o)| (l, o) > (ns.len, ns.overflow)) {
@@ -712,10 +712,19 @@ fn scan_html_data<const SKIP_TEMPLATE: bool, T>(src: &str, mut on_tag: impl FnMu
       ns.apply_ns_pending(pending, sc, attr_hit);
       prune_foreign_tmpl(&mut foreign_tmpl, &ns);
       if pending != TagPending::BreakoutForeign && !(pending == TagPending::ForeignFont && attr_hit) {
+        if VISIT_FOREIGN_AND_NOSCRIPT
+          && (!SKIP_TEMPLATE || tmpl_ns.is_empty())
+          && let Some(hit) = on_tag(true, tag, pos, attr_start, attr_start + attrs.len(), sc)
+        {
+          return Some(hit);
+        }
         if !sc && ns.in_foreign() && tag.eq_ignore_ascii_case("template") {
           foreign_tmpl.push((ns.len, ns.overflow));
         }
         i = after;
+        if VISIT_FOREIGN_AND_NOSCRIPT && !sc && (tag.eq_ignore_ascii_case("script") || tag.eq_ignore_ascii_case("style")) {
+          i += find_raw_tag_close(&src[after..], tag)?.1;
+        }
         continue;
       }
     }
@@ -733,6 +742,7 @@ fn scan_html_data<const SKIP_TEMPLATE: bool, T>(src: &str, mut on_tag: impl FnMu
     i = after;
     match pending {
       TagPending::OpenRaw("plaintext") => return None,
+      TagPending::OpenRaw("noscript") if VISIT_FOREIGN_AND_NOSCRIPT => {}
       TagPending::OpenRaw(_) => i += find_raw_tag_close(&src[after..], tag)?.1,
       TagPending::OpenTemplate => tmpl_ns.push((ns.len, ns.overflow)),
       TagPending::OpenNs(_) => ns.apply_ns_pending(pending, sc, false),
@@ -760,7 +770,7 @@ type Span = (usize, usize);
 fn find_doc_markers_inner(s: &str, want_head: bool, want_html: bool, want_body: bool, fallback_doctype: bool) -> (Option<usize>, Option<Span>, Option<Span>) {
   let (mut head_close, mut html_span, mut body_span) = (None, None, None);
   if want_head || want_html || want_body {
-    let _ = scan_html_data::<true, _>(s, |is_open, tag, pos, attr_start, attr_end, _| {
+    let _ = scan_html_data::<true, false, _>(s, |is_open, tag, pos, attr_start, attr_end, _| {
       let flags = TagFlags::classify(tag);
       if is_open && flags.has(TagFlags::BODY) {
         body_span = body_span.or_else(|| want_body.then_some((attr_start, attr_end)));
@@ -788,7 +798,7 @@ pub(crate) fn validate_script_style_nonce_offsets(src: &str, offsets: &[usize]) 
     prev = off;
   }
   let mut idx = 0usize;
-  let _ = scan_html_data::<false, _>(src, |is_open, tag, _pos, attr_start, attr_end, sc| {
+  let _ = scan_html_data::<false, true, _>(src, |is_open, tag, _pos, attr_start, attr_end, sc| {
     if !is_open || sc {
       return None;
     }
