@@ -1391,3 +1391,87 @@ async fn wave39a_traced_dispatch_reports_filter_by_caller_ancestry_on_context_an
   fiber_b.dispose().await.unwrap();
   fiber_a.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn wave43a_derived_root_context_isolation_and_fiber_error_report_hardening() {
+  use cordis_core::{RealmId, Service};
+
+  struct IsoSvc;
+  impl Service for IsoSvc {
+    const NAME: &'static str = "w43a.sec.iso_svc";
+    type Metadata = ();
+  }
+
+  cordis_core::event_key!(IsoEv => "wave43a.sec.iso", u32);
+
+  let root = RootHandle::new();
+  let derived_scope = root.with_child_scope();
+  let derived_iso = root.isolate::<IsoSvc>(Some(RealmId::new()));
+  let derived_named = root.isolate_named("sec.db", Some(RealmId::new()));
+  let derived_batch = root.isolate_named_batch([("sec.db", Some(RealmId::new())), ("sec.other", Some(RealmId::new()))]);
+
+  // 1. Derived root contexts must NOT inherit root fiber id (0).
+  for (label, ctx) in [("with_child_scope", &derived_scope), ("isolate", &derived_iso), ("isolate_named", &derived_named), ("isolate_named_batch", &derived_batch)] {
+    assert_ne!(ctx.fiber().id(), root.fiber().id(), "{label} must not inherit root fiber id");
+  }
+
+  // 2. Derived root contexts cannot restart or dispose the root runtime or sibling fibers.
+  let sibling_comp = Component::new(|_| Ok(EffectOutput::None)).with_name("sibling");
+  let sibling = root.use_component(sibling_comp).unwrap();
+  sibling.await_active().await.unwrap();
+
+  derived_scope.fiber().dispose().await.unwrap();
+  assert!(!root.fiber().is_disposed(), "disposing derived root fiber must not dispose root");
+  assert!(!sibling.is_disposed(), "disposing derived root fiber must not dispose sibling");
+
+  // 3. Derived root contexts cannot delete root or sibling listeners, nor see foreign traces.
+  let (root_hits, sib_hits) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let (rh, sh) = (Arc::clone(&root_hits), Arc::clone(&sib_hits));
+  let _d_root = root
+    .on_default::<IsoEv, _>(move |_| {
+      rh.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  let _d_sib = derived_named
+    .on_default::<IsoEv, _>(move |_| {
+      sh.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  let _d_iso = derived_iso.on_default::<IsoEv, _>(|_| Ok(())).unwrap();
+
+  assert_eq!(derived_iso.remove_all_listeners_of::<IsoEv>(), 1, "derived context may only remove its own listeners");
+  root.emit::<IsoEv>(&1).unwrap();
+  assert_eq!(root_hits.load(Ordering::SeqCst), 1, "root listener must survive derived remove_all_listeners");
+  assert_eq!(sib_hits.load(Ordering::SeqCst), 1, "sibling derived listener must survive derived remove_all_listeners");
+
+  let session = root.trace_events();
+  root.emit::<IsoEv>(&2).unwrap();
+  derived_named.emit::<IsoEv>(&3).unwrap();
+  let iso_trace = derived_iso.event_trace_report();
+  assert_eq!(iso_trace.dispatch_count(), 0, "derived context must not see root or sibling dispatches");
+  let named_trace = derived_named.event_trace_report();
+  assert_eq!(named_trace.dispatch_count(), 1);
+  assert!(named_trace.called.iter().all(|c| c.fiber_id == derived_named.fiber().id()), "derived trace must exclude root listeners");
+  drop(session);
+
+  // 4. FiberErrorReport exposes read-only metadata only (no failing fiber handle or service escalation).
+  let seen = Arc::new(Mutex::new(Vec::<(u64, String, String)>::new()));
+  let seen_cl = Arc::clone(&seen);
+  let _d_err = root
+    .on_error(move |rep| {
+      seen_cl.lock().unwrap().push((rep.fiber_id(), rep.fiber_name().to_owned(), rep.error.to_string()));
+      Ok(())
+    })
+    .unwrap();
+  derived_named.report_error(CoreError::custom("isolated-err"));
+  {
+    let reports = seen.lock().unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].0, derived_named.fiber().id());
+    assert!(reports[0].2.contains("isolated-err"));
+  }
+
+  sibling.dispose().await.unwrap();
+}

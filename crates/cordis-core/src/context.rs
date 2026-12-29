@@ -65,8 +65,15 @@ pub(super) struct ContextInner {
   meta: SmallArcMap<Cow<'static, str>, AnyArc>,
 }
 impl ContextInner {
-  fn push_isolate(&mut self, name: Cow<'static, str>, realm: Option<RealmId>) {
+  fn drop_root_admin(&mut self) {
     self.is_root_admin = false;
+    if self.fiber.is_root() {
+      self.fiber = Fiber::new_derived_root(Arc::clone(&self.root));
+      self.generation = 1;
+    }
+  }
+  fn push_isolate(&mut self, name: Cow<'static, str>, realm: Option<RealmId>) {
+    self.drop_root_admin();
     self.isolate_id = NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed);
     self.isolate_named.insert(name, (realm.unwrap_or_default(), self.isolate_id));
   }
@@ -150,7 +157,7 @@ impl Context {
   #[inline]
   pub(super) fn scoped_exec_ctx(&self, caller: &Context) -> Context {
     self.map_inner(|i| {
-      i.is_root_admin = false;
+      i.drop_root_admin();
       i.scope = caller.inner.scope.clone();
       i.scoped_instances = caller.inner.scoped_instances.clone();
       i.meta = caller.inner.meta.clone();
@@ -178,7 +185,7 @@ impl Context {
   }
   pub fn with_child_scope(&self) -> Context {
     self.map_inner(|i| {
-      i.is_root_admin = false;
+      i.drop_root_admin();
       i.scope = i.scope.child();
       i.scoped_instances = Some(Arc::new(ScopeStore::new()));
     })
@@ -217,11 +224,11 @@ impl Context {
   }
   pub fn isolate_named_batch<I: IntoIterator<Item = (N, Option<RealmId>)>, N: Into<String>>(&self, entries: I) -> Context {
     let mut it = entries.into_iter().peekable();
-    if it.peek().is_none() && !self.inner.is_root_admin {
+    if it.peek().is_none() && !self.inner.is_root_admin && !self.inner.fiber.is_root() {
       return self.clone();
     }
     self.map_inner(|i| {
-      i.is_root_admin = false;
+      i.drop_root_admin();
       it.for_each(|(n, r)| i.push_isolate(Cow::Owned(n.into()), r));
     })
   }

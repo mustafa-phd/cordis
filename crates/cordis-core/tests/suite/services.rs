@@ -2282,7 +2282,8 @@ async fn fiber_and_component_reconciliation_helpers() -> Result<(), CoreError> {
   let iso = root.isolate::<Db>(Some(RealmId::new()));
   assert!(iso.service_provider("db").is_none());
   let d_iso = iso.provide(Arc::new(Db { url: "iso-db".into() }))?;
-  assert_eq!(iso.service_provider("db").map(|f| f.id()), Some(root.fiber().id()));
+  assert_ne!(iso.fiber().id(), root.fiber().id());
+  assert_eq!(iso.service_provider("db").map(|f| f.id()), Some(iso.fiber().id()));
   d_iso.dispose().await?;
   assert!(iso.service_provider("db").is_none());
 
@@ -3725,5 +3726,61 @@ async fn async_alias_teardown_falls_back_to_bound_dep_and_preserves_errors() -> 
   assert_eq!(root.extend_with("allow", true).service_async::<CheckedTarget>().await?.0, "ok");
   assert!(matches!(root.extend_with("allow", false).service_async::<CheckedTarget>().await, Err(CoreError::NotProvided(_))));
 
+  Ok(())
+}
+
+#[tokio::test]
+async fn wave43a_unloading_fiber_enforces_service_check_along_alias_chain() -> Result<(), CoreError> {
+  struct CheckedAliasSvc {
+    val: u32,
+    allow: Arc<AtomicBool>,
+  }
+  impl Service for CheckedAliasSvc {
+    const NAME: &'static str = "w43a.chain.hop1";
+    type Metadata = ();
+    const HAS_CHECK: bool = true;
+    fn check(&self, _dependent_ctx: &Context) -> bool {
+      self.allow.load(Ordering::SeqCst)
+    }
+  }
+
+  let root = Context::new();
+  let hop_allowed = Arc::new(AtomicBool::new(true));
+  let _d_target = root.provide_named("w43a.chain.target", Arc::new(CheckedAliasSvc { val: 77, allow: Arc::clone(&hop_allowed) }))?;
+  // Typed alias with Service::check (hop1 -> target), then outer named alias (outer -> hop1).
+  let _d_hop = root.provide_alias::<CheckedAliasSvc>("w43a.chain.target")?;
+  let _d_outer = root.provide_named_alias("w43a.chain.outer", "w43a.chain.hop1")?;
+
+  let sync_direct = Arc::new(Mutex::new(None::<bool>));
+  let async_direct = Arc::new(Mutex::new(None::<bool>));
+  let sync_multi = Arc::new(Mutex::new(None::<bool>));
+  let async_multi = Arc::new(Mutex::new(None::<bool>));
+  let (sd, ad, sm, am, allow_cl) = (Arc::clone(&sync_direct), Arc::clone(&async_direct), Arc::clone(&sync_multi), Arc::clone(&async_multi), Arc::clone(&hop_allowed));
+
+  let consumer = Component::new(move |ctx| {
+    // Verify normal active lookup succeeds while check is true.
+    assert_eq!(ctx.service::<CheckedAliasSvc>()?.val, 77);
+    assert_eq!(ctx.service_named::<CheckedAliasSvc>("w43a.chain.outer")?.val, 77);
+    let (c2, sd, ad, sm, am, allow_cl) = (ctx.clone(), Arc::clone(&sd), Arc::clone(&ad), Arc::clone(&sm), Arc::clone(&am), Arc::clone(&allow_cl));
+    Ok(EffectOutput::async_fn(move || async move {
+      // Flip Service::check to deny while this dependent fiber is unloading!
+      allow_cl.store(false, Ordering::SeqCst);
+      *sd.lock().unwrap() = Some(c2.get_service::<CheckedAliasSvc>().is_some());
+      *ad.lock().unwrap() = Some(c2.service_async::<CheckedAliasSvc>().await.is_ok());
+      *sm.lock().unwrap() = Some(c2.get_named::<CheckedAliasSvc>("w43a.chain.outer").is_some());
+      *am.lock().unwrap() = Some(c2.service_named_async::<CheckedAliasSvc>("w43a.chain.outer").await.is_ok());
+      Ok(())
+    }))
+  })
+  .with_inject(["w43a.chain.hop1", "w43a.chain.outer"]);
+
+  let fiber = root.use_component(consumer)?;
+  fiber.await_active().await?;
+  fiber.dispose().await?;
+
+  assert_eq!(*sync_direct.lock().unwrap(), Some(false), "unloading fiber must not bypass Service::check on direct typed alias (sync)");
+  assert_eq!(*async_direct.lock().unwrap(), Some(false), "unloading fiber must not bypass Service::check on direct typed alias (async)");
+  assert_eq!(*sync_multi.lock().unwrap(), Some(false), "unloading fiber must not bypass intermediate Service::check on multi-hop alias (sync)");
+  assert_eq!(*async_multi.lock().unwrap(), Some(false), "unloading fiber must not bypass intermediate Service::check on multi-hop alias (async)");
   Ok(())
 }

@@ -2,14 +2,14 @@ use crate::{
   context::{Context, RootHandle},
   fiber::{Disposable, EffectEntry, EffectOutput, Fiber, FiberState},
   reflect::RealmId,
-  service::{Scoped, Service},
+  service::Service,
   utils::{
     AbortSignal, AbortSubscription, AggregateError, AnyArc, CachePadded, CoreError, DirtyKeys, EffectLabel, FastBuildHasher, FastMap, FastSet, IdPath, PollStep, SingleOrMap, await_poll_step,
     catch_async_call, catch_async_res, catch_future_panic, catch_sync,
     chain::{Chain, Key},
     finish_agg, hash_str_const,
     lock::lock,
-    poll_async_map, unit_arc, wait_with,
+    poll_async_map, run_before, start_deadline, unit_arc, wait_with,
   },
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -41,10 +41,11 @@ const TRACE_ACTIVE_BIT: u64 = 1 << 62;
 const ASYNC_WILD_ACTIVE_BIT: u64 = 1 << 61;
 const FLAG_BITS: u64 = WILD_ACTIVE_BIT | TRACE_ACTIVE_BIT;
 const ALL_FLAG_BITS: u64 = FLAG_BITS | ASYNC_WILD_ACTIVE_BIT;
-const VERSION_MASK: u64 = !ALL_FLAG_BITS;
+const SHARD_NONEMPTY_BIT: u64 = 1;
+const VERSION_MASK: u64 = !(ALL_FLAG_BITS | SHARD_NONEMPTY_BIT);
 const UNSCOPED_BIT: u64 = 1 << 63;
 const DISPOSE_EPOCH_MASK: u64 = !UNSCOPED_BIT;
-const WILD_PREFIX_SHARDS: usize = 32;
+const WILD_PREFIX_SHARDS: usize = 64;
 const MAX_WILD_CACHE_PER_SHARD: usize = 64;
 const MAX_WILDCARD_PATTERN_BYTES: usize = 512;
 const MAX_WILDCARD_SEGMENTS: usize = 64;
@@ -53,6 +54,7 @@ const STATE_DEAD: usize = 0;
 const STATE_UNBOUNDED: usize = usize::MAX;
 const DEFAULT_MAX_TRACE_DISPATCHES: usize = 4096;
 const DEFAULT_EVENT_STREAM_CAPACITY: usize = 64;
+const NON_ROOT_BLOCK_ASYNC_TIMEOUT: Duration = Duration::from_millis(100);
 static NEXT_BUS_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
@@ -245,7 +247,7 @@ impl Drop for TraceSpan {
 
 #[derive(Clone)]
 pub struct FiberErrorReport {
-  pub fiber: Fiber,
+  fiber: Fiber,
   pub error: CoreError,
 }
 impl_debug! { FiberErrorReport: |s, f| f.debug_struct("FiberErrorReport").field("fiber_id", &s.fiber.id()).field("error", &s.error).finish(); }
@@ -264,7 +266,6 @@ impl FiberErrorReport {
     is_root() -> bool => |s| s.fiber.is_root();
     is_disposed() -> bool => |s| s.fiber.is_disposed();
     realm_id(name: &str) -> RealmId => |s| s.fiber.ctx().realm_id(name);
-    get_service[S: Service]() -> Option<Scoped<S>> => |s| s.fiber.ctx().get_service::<S>();
     resolve_intercept[S: Service](svc: &S) -> S::Metadata => |s| svc.resolve_intercept(&s.fiber.ctx());
   );
 }
@@ -373,14 +374,14 @@ impl EventStreamOptions {
   impl_stream_options!(event: (with_priority: i32), (with_global: bool), (with_prepend: bool), (with_max_calls: usize), (with_signal: AbortSignal), (with_label: impl Into<Arc<str>>));
 }
 
-type RingQueue<T> = (usize, OverflowPolicy, Mutex<(VecDeque<T>, bool, Option<Waker>)>, tokio::sync::Notify, AtomicU64);
+type RingQueue<T> = (usize, OverflowPolicy, Option<Duration>, Mutex<(VecDeque<T>, bool, Option<Waker>)>, tokio::sync::Notify, AtomicU64);
 fn ring_close<T>(r: &RingQueue<T>) {
   let w = {
-    let mut st = lock(&r.2);
+    let mut st = lock(&r.3);
     (st.1 = true, st.2.take()).1
   };
   w.into_iter().for_each(Waker::wake);
-  r.3.notify_waiters();
+  r.4.notify_waiters();
 }
 struct StreamTx<T>(Arc<RingQueue<T>>);
 impl<T> Drop for StreamTx<T> {
@@ -391,10 +392,10 @@ impl<T> Drop for StreamTx<T> {
 impl<T: Send + 'static> StreamTx<T> {
   fn send_sync(&self, item: T) {
     let w = {
-      let mut st = lock(&self.0.2);
+      let mut st = lock(&self.0.3);
       (!st.1).then(|| {
         if st.0.len() >= self.0.0 {
-          self.0.4.fetch_add(1, Ordering::Relaxed);
+          self.0.5.fetch_add(1, Ordering::Relaxed);
           if !matches!(self.0.1, OverflowPolicy::DropOldest) {
             return None;
           }
@@ -409,22 +410,35 @@ impl<T: Send + 'static> StreamTx<T> {
     if !matches!(self.0.1, OverflowPolicy::BlockAsync) {
       return Either::Right(ready((self.send_sync(item), Ok(())).1));
     }
+    let deadline = match self.0.2 {
+      Some(timeout) => match start_deadline(Some(timeout)) {
+        Some(dl) => Some(dl),
+        None => return Either::Right(ready((self.send_sync(item), Ok(())).1)),
+      },
+      None => None,
+    };
     let r = Arc::clone(&self.0);
     Either::Left(async move {
       let mut item = Some(item);
-      loop {
-        let notified = r.3.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        let done = {
-          let mut st = lock(&r.2);
-          (st.1 || st.0.len() < r.0).then(|| ((!st.1).then(|| item.take().map(|v| st.0.push_back(v))), st.2.take()).1)
-        };
-        if let Some(w) = done {
-          return (w.map(Waker::wake), Ok(())).1;
+      let wait = async {
+        loop {
+          let notified = r.4.notified();
+          tokio::pin!(notified);
+          notified.as_mut().enable();
+          let done = {
+            let mut st = lock(&r.3);
+            (st.1 || st.0.len() < r.0).then(|| ((!st.1).then(|| item.take().map(|v| st.0.push_back(v))), st.2.take()).1)
+          };
+          if let Some(w) = done {
+            return w.map(Waker::wake);
+          }
+          notified.await;
         }
-        notified.await;
+      };
+      if run_before(deadline, wait).await.is_err() {
+        r.5.fetch_add(1, Ordering::Relaxed);
       }
+      Ok(())
     })
   }
 }
@@ -435,16 +449,16 @@ pub struct EventStream<T> {
 }
 impl<T> Unpin for EventStream<T> {}
 impl<T: Send + 'static> EventStream<T> {
-  fn build(options: EventStreamOptions, register: impl FnOnce(StreamTx<T>, EventOptions) -> Result<Disposable, CoreError>) -> Result<Self, CoreError> {
+  fn build(options: EventStreamOptions, block_timeout: Option<Duration>, register: impl FnOnce(StreamTx<T>, EventOptions) -> Result<Disposable, CoreError>) -> Result<Self, CoreError> {
     let cap = options.capacity.max(1);
-    let rx = Arc::new((cap, options.overflow, Mutex::new((VecDeque::with_capacity(cap.min(256)), false, None)), tokio::sync::Notify::new(), AtomicU64::new(0)));
+    let rx = Arc::new((cap, options.overflow, block_timeout, Mutex::new((VecDeque::with_capacity(cap.min(256)), false, None)), tokio::sync::Notify::new(), AtomicU64::new(0)));
     Ok(Self { disposable: Some(register(StreamTx(Arc::clone(&rx)), options.event)?), rx })
   }
 }
 impl<T> EventStream<T> {
   impl_ctx_fwd!(sync:
-    dropped_count() -> u64 => |s| s.rx.4.load(Ordering::Relaxed);
-    is_closed() -> bool => |s| lock(&s.rx.2).1;
+    dropped_count() -> u64 => |s| s.rx.5.load(Ordering::Relaxed);
+    is_closed() -> bool => |s| lock(&s.rx.3).1;
   );
   pub fn close(&mut self) {
     self.disposable.take().into_iter().for_each(|d| _ = d.dispose_sync());
@@ -454,9 +468,9 @@ impl<T> EventStream<T> {
 impl<T> Stream for EventStream<T> {
   type Item = T;
   fn poll_next(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
-    let mut st = lock(&self.rx.2);
+    let mut st = lock(&self.rx.3);
     if let Some(item) = st.0.pop_front() {
-      (drop(st), matches!(self.rx.1, OverflowPolicy::BlockAsync).then(|| self.rx.3.notify_one()), Poll::Ready(Some(item))).2
+      (drop(st), matches!(self.rx.1, OverflowPolicy::BlockAsync).then(|| self.rx.4.notify_one()), Poll::Ready(Some(item))).2
     } else if st.1 {
       Poll::Ready(None)
     } else {
@@ -1142,7 +1156,6 @@ struct FastCascadeState<P, O, F> {
   name: &'static str,
   inner: Mutex<Option<F>>,
   called: CascadeCalled,
-  _out: std::marker::PhantomData<fn() -> O>,
 }
 fn fast_cascade_step<P: Send + Sync + 'static, O: Send + 'static, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static>(
   state: &Arc<FastCascadeState<P, O, F>>, idx: usize,
@@ -1284,15 +1297,6 @@ struct HookSnap {
 const _: () = assert!(std::mem::size_of::<HookSnap>() <= 64);
 
 impl HookSnap {
-  fn empty() -> Self {
-    Self {
-      topic: "",
-      dispose_epoch: UNSCOPED_BIT,
-      fast: None,
-      entries: Arc::from([]),
-      cold: Box::new(HookSnapCold { scopes: Box::from([]), clean_ep: [AtomicU64::new(0), AtomicU64::new(0)], wild_cache: ArcSwapOption::empty() }),
-    }
-  }
   #[inline(always)]
   fn all_unscoped(&self) -> bool {
     (self.dispose_epoch & UNSCOPED_BIT) != 0
@@ -1324,8 +1328,7 @@ impl HookSnap {
   #[cold]
   #[inline(never)]
   fn compute_and_cache_wild_merged(&self, name: &str, wildcards: &WildcardRegistry, sync_only: bool, mode: usize, ep: u64) -> Option<Arc<[Arc<HookEntry>]>> {
-    let matched = wildcards.matching_entries(name);
-    let merged = (!matched.is_empty()).then(|| merge_by_priority_filtered(&self.entries, &matched, sync_only)).flatten();
+    let merged = wildcards.matching_entries(name).and_then(|matched| merge_by_priority_filtered(&self.entries, &matched, sync_only));
     if wildcards.epoch_for(sync_only) == ep {
       if merged.is_none() {
         self.cold.clean_ep[mode].store(ep, Ordering::Release);
@@ -1350,7 +1353,6 @@ impl HookSnap {
 }
 
 static EMPTY_HOOK_SLICE: LazyLock<Arc<[Arc<HookEntry>]>> = LazyLock::new(|| Arc::from([]));
-static EMPTY_HOOK_SNAP: LazyLock<Arc<HookSnap>> = LazyLock::new(|| Arc::new(HookSnap::empty()));
 
 fn build_hook_snap(topic: &'static str, by_prio: &TopicBuckets, shard_dispose_epoch: &AtomicU64) -> HookSnap {
   let (disp_ep, v) = (shard_dispose_epoch.load(Ordering::Acquire) & DISPOSE_EPOCH_MASK, by_prio.flatten());
@@ -1370,54 +1372,36 @@ fn build_hook_snap(topic: &'static str, by_prio: &TopicBuckets, shard_dispose_ep
   HookSnap { topic, dispose_epoch: ep | if all_unscoped { UNSCOPED_BIT } else { 0 }, fast, entries: v, cold }
 }
 
-const LEASE_STRIPES: usize = 32;
 const TLS_EVENT_SLOTS: usize = 16;
-static NEXT_THREAD_STRIPE: AtomicUsize = AtomicUsize::new(0);
-type LeaseArc = Arc<CachePadded<Arc<HookSnap>>>;
-struct FastSingle {
-  snap: Arc<HookSnap>,
-  leases: OnceLock<Box<[OnceLock<LeaseArc>; LEASE_STRIPES]>>,
-}
-impl FastSingle {
-  fn new(snap: Arc<HookSnap>) -> Arc<Self> {
-    Arc::new(Self { snap, leases: OnceLock::new() })
-  }
-  #[cold]
-  #[inline(never)]
-  fn lease_for_thread(&self) -> Weak<CachePadded<Arc<HookSnap>>> {
-    let stripe = THREAD_STRIPE.try_with(|&s| s).unwrap_or(0);
-    let table = self.leases.get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
-    Arc::downgrade(table[stripe].get_or_init(|| Arc::new(CachePadded(Arc::clone(&self.snap)))))
-  }
-}
 struct EventTlsSlot {
   bus_id: Cell<u64>,
   ver: Cell<u64>,
   topic_ptr: Cell<usize>,
-  lease: Cell<Weak<CachePadded<Arc<HookSnap>>>>,
+  topic_len: Cell<usize>,
 }
 impl EventTlsSlot {
   const fn empty() -> Self {
-    Self { bus_id: Cell::new(0), ver: Cell::new(0), topic_ptr: Cell::new(0), lease: Cell::new(Weak::new()) }
+    Self { bus_id: Cell::new(0), ver: Cell::new(0), topic_ptr: Cell::new(0), topic_len: Cell::new(0) }
   }
 }
 thread_local! {
-  static THREAD_STRIPE: usize = NEXT_THREAD_STRIPE.fetch_add(1, Ordering::Relaxed) & (LEASE_STRIPES - 1);
   static EVENT_TLS: [EventTlsSlot; TLS_EVENT_SLOTS] = const { [const { EventTlsSlot::empty() }; TLS_EVENT_SLOTS] };
 }
 
 struct TopicSlot {
   dirty: AtomicBool,
-  snap: ArcSwap<HookSnap>,
+  snap: ArcSwapOption<HookSnap>,
 }
 
 #[derive(Clone)]
 enum ShardSnap {
   Empty,
+  Dirty,
   Single(Arc<HookSnap>),
   Map(Box<FastMap<&'static str, Arc<TopicSlot>>>),
 }
 static EMPTY_SHARD_SNAP: LazyLock<Arc<ShardSnap>> = LazyLock::new(|| Arc::new(ShardSnap::Empty));
+static DIRTY_SHARD_SNAP: LazyLock<Arc<ShardSnap>> = LazyLock::new(|| Arc::new(ShardSnap::Dirty));
 
 struct ExactBucket {
   topic: &'static str,
@@ -1427,7 +1411,7 @@ struct ExactBucket {
   slot: Option<Arc<TopicSlot>>,
 }
 #[derive(Default)]
-struct ShardDrops(Vec<Arc<HookSnap>>, Vec<Arc<FastSingle>>, Vec<Arc<ShardSnap>>);
+struct ShardDrops(Vec<Arc<HookSnap>>, Vec<Arc<ShardSnap>>);
 struct ShardState {
   buckets: SingleOrMap<&'static str, ExactBucket>,
   pending_keys: DirtyKeys<&'static str>,
@@ -1440,11 +1424,22 @@ fn bump_even_version(atom: &AtomicU64, mask: u64, flag_mask: u64) {
     Some((v & flag_mask) | if next == 0 { 2 } else { next })
   });
 }
+fn bump_shard_version(atom: &AtomicU64, set_nonempty: Option<bool>) {
+  _ = atom.try_update(Ordering::Release, Ordering::Relaxed, |v| {
+    let next = (v & VERSION_MASK).wrapping_add(2) & VERSION_MASK;
+    let flags = match set_nonempty {
+      Some(true) => (v & ALL_FLAG_BITS) | SHARD_NONEMPTY_BIT,
+      Some(false) => v & ALL_FLAG_BITS,
+      None => v & (ALL_FLAG_BITS | SHARD_NONEMPTY_BIT),
+    };
+    Some(flags | if next == 0 { 2 } else { next })
+  });
+}
 
 #[repr(align(64))]
 #[repr(C)]
 struct EventShard {
-  fast_single: ArcSwapOption<FastSingle>,
+  fast_single: ArcSwapOption<HookSnap>,
   version: AtomicU64,
   dispose_epoch: AtomicU64,
   snap: ArcSwap<ShardSnap>,
@@ -1462,10 +1457,10 @@ impl EventShard {
       state: Mutex::new(ShardState { buckets: SingleOrMap::Empty, pending_keys: DirtyKeys::default(), has_snap: false }),
     }
   }
-  fn publish_fast_single(&self, single: Option<Arc<HookSnap>>) -> Option<Arc<FastSingle>> {
+  fn publish_fast_single(&self, single: Option<Arc<HookSnap>>) -> Option<Arc<HookSnap>> {
     match single {
       Some(s) if s.fast.is_some() && (self.version.load(Ordering::SeqCst) & ALL_FLAG_BITS) == 0 => {
-        let old = self.fast_single.swap(Some(FastSingle::new(s)));
+        let old = self.fast_single.swap(Some(s));
         if (self.version.load(Ordering::SeqCst) & ALL_FLAG_BITS) != 0 {
           drop(self.fast_single.swap(None));
         }
@@ -1491,7 +1486,7 @@ impl EventShard {
     drop(old);
   }
   impl_ctx_fwd!(priv:
-    bump_version() -> () => |s| bump_even_version(&s.version, VERSION_MASK, ALL_FLAG_BITS);
+    bump_version() -> () => |s| bump_shard_version(&s.version, None);
     set_version_bit(bit: u64, active: bool) -> () => |s| if active { s.version.fetch_or(bit, Ordering::SeqCst); drop(s.fast_single.swap(None)); } else { s.version.fetch_and(!bit, Ordering::SeqCst); };
   );
   #[cold]
@@ -1515,7 +1510,7 @@ impl EventShard {
       let (out, old, old_fast) = if !pending.is_empty() {
         let cur = self.snap.load_full();
         let (next, next_fast) = match &*cur {
-          ShardSnap::Empty | ShardSnap::Single(..) if pending.len() == 1 && buckets.len() == 1 => {
+          ShardSnap::Empty | ShardSnap::Dirty | ShardSnap::Single(..) if pending.len() == 1 && buckets.len() == 1 => {
             let topic = pending[0];
             let b = buckets.get_mut(topic).unwrap();
             let single = Arc::new(build_hook_snap(topic, &b.buckets, &self.dispose_epoch));
@@ -1525,11 +1520,11 @@ impl EventShard {
           }
           _ => {
             let mut map = match &*cur {
-              ShardSnap::Empty => FastMap::with_capacity_and_hasher(pending.len().max(4), FastBuildHasher::default()),
+              ShardSnap::Empty | ShardSnap::Dirty => FastMap::with_capacity_and_hasher(pending.len().max(4), FastBuildHasher::default()),
               ShardSnap::Single(s0) => {
                 let mut m = FastMap::with_capacity_and_hasher((1 + pending.len()).max(4), FastBuildHasher::default());
                 if let Some(b0) = buckets.get_mut(s0.topic) {
-                  let slot0 = Arc::new(TopicSlot { dirty: AtomicBool::new(!b0.in_snap), snap: ArcSwap::new(Arc::clone(s0)) });
+                  let slot0 = Arc::new(TopicSlot { dirty: AtomicBool::new(!b0.in_snap), snap: ArcSwapOption::from(Some(Arc::clone(s0))) });
                   b0.slot = Some(Arc::clone(&slot0));
                   m.insert(s0.topic, slot0);
                 }
@@ -1542,7 +1537,7 @@ impl EventShard {
                 && !b.in_snap
                 && !b.buckets.is_empty()
               {
-                let slot = Arc::clone(b.slot.get_or_insert_with(|| Arc::new(TopicSlot { dirty: AtomicBool::new(true), snap: ArcSwap::new(Arc::clone(&EMPTY_HOOK_SNAP)) })));
+                let slot = Arc::clone(b.slot.get_or_insert_with(|| Arc::new(TopicSlot { dirty: AtomicBool::new(true), snap: ArcSwapOption::empty() })));
                 map.insert(topic, slot);
                 b.in_snap = true;
               }
@@ -1567,57 +1562,59 @@ impl EventShard {
   }
   #[cold]
   #[inline(never)]
-  fn flush_topic(&self, name: &str, slot: &TopicSlot) {
-    let old_hook = {
+  fn flush_topic(&self, name: &str, slot: &TopicSlot) -> Option<Arc<HookSnap>> {
+    let (out, old_hook) = {
       let st = lock(&self.state);
-      if !slot.dirty.load(Ordering::Acquire) {
-        return;
+      if !slot.dirty.load(Ordering::Acquire)
+        && let Some(cur) = slot.snap.load_full()
+      {
+        return (!cur.entries.is_empty()).then_some(cur);
       }
       let next = match st.buckets.get(name) {
-        Some(b) if b.slot.as_deref().is_some_and(|s| std::ptr::eq(s, slot)) && !b.buckets.is_empty() => Arc::new(build_hook_snap(b.topic, &b.buckets, &self.dispose_epoch)),
-        _ => Arc::clone(&EMPTY_HOOK_SNAP),
+        Some(b) if b.slot.as_deref().is_some_and(|s| std::ptr::eq(s, slot)) && !b.buckets.is_empty() => Some(Arc::new(build_hook_snap(b.topic, &b.buckets, &self.dispose_epoch))),
+        _ => None,
       };
+      let out = next.clone();
       let old_hook = slot.snap.swap(next);
       slot.dirty.store(false, Ordering::Release);
-      old_hook
+      (out, old_hook)
     };
     drop(old_hook);
+    out
   }
   #[inline]
   fn load_topic_snap(&self, name: &str) -> Option<Arc<HookSnap>> {
-    let slot = if self.pending_inserts.load(Ordering::Acquire) {
-      let snap = self.flush_pending();
-      match &*snap {
-        ShardSnap::Single(s) if EventBus::str_eq_fast(s.topic, name) => return (!s.entries.is_empty()).then(|| Arc::clone(s)),
-        ShardSnap::Map(m) => m.get(name).cloned(),
-        ShardSnap::Empty | ShardSnap::Single(..) => None,
-      }
-    } else {
-      let guard = self.snap.load();
-      match &**guard {
-        ShardSnap::Single(s) if EventBus::str_eq_fast(s.topic, name) => return (!s.entries.is_empty()).then(|| Arc::clone(s)),
-        ShardSnap::Map(m) => m.get(name).cloned(),
-        ShardSnap::Empty | ShardSnap::Single(..) => None,
-      }
-    }?;
-    if slot.dirty.load(Ordering::Acquire) {
-      self.flush_topic(name, &slot);
+    let mut snap = if self.pending_inserts.load(Ordering::Acquire) { self.flush_pending() } else { self.snap.load_full() };
+    if matches!(&*snap, ShardSnap::Dirty) {
+      snap = self.flush_pending();
     }
-    let snap = slot.snap.load_full();
-    (!snap.entries.is_empty()).then_some(snap)
+    let slot = match &*snap {
+      ShardSnap::Single(s) if EventBus::str_eq_fast(s.topic, name) => return (!s.entries.is_empty()).then(|| Arc::clone(s)),
+      ShardSnap::Map(m) => m.get(name).cloned()?,
+      ShardSnap::Empty | ShardSnap::Dirty | ShardSnap::Single(..) => return None,
+    };
+    if slot.dirty.load(Ordering::Acquire) {
+      return self.flush_topic(name, &slot);
+    }
+    match slot.snap.load_full() {
+      Some(h) => (!h.entries.is_empty()).then_some(h),
+      None => self.flush_topic(name, &slot),
+    }
   }
   fn visit_topics(&self, mut f: impl FnMut(&str, &[Arc<HookEntry>]) -> bool) -> bool {
-    if (self.version.load(Ordering::Acquire) & VERSION_MASK) == 0 {
+    if (self.version.load(Ordering::Acquire) & SHARD_NONEMPTY_BIT) == 0 {
       return false;
     }
-    let snap = if self.pending_inserts.load(Ordering::Acquire) { self.flush_pending() } else { self.snap.load_full() };
+    let mut snap = if self.pending_inserts.load(Ordering::Acquire) { self.flush_pending() } else { self.snap.load_full() };
+    if matches!(&*snap, ShardSnap::Dirty) {
+      snap = self.flush_pending();
+    }
     match &*snap {
-      ShardSnap::Empty => false,
+      ShardSnap::Empty | ShardSnap::Dirty => false,
       ShardSnap::Single(s) => !s.entries.is_empty() && f(s.topic, &s.entries),
       ShardSnap::Map(m) => m.iter().any(|(&k, slot)| {
-        slot.dirty.load(Ordering::Acquire).then(|| self.flush_topic(k, slot));
-        let h = slot.snap.load();
-        !h.entries.is_empty() && f(k, &h.entries)
+        let h = if slot.dirty.load(Ordering::Acquire) { self.flush_topic(k, slot) } else { slot.snap.load_full().or_else(|| self.flush_topic(k, slot)) };
+        h.is_some_and(|h| !h.entries.is_empty() && f(k, &h.entries))
       }),
     }
   }
@@ -1651,7 +1648,7 @@ impl EventShard {
         st.buckets.insert(name, ExactBucket { topic: name, warn_gen: 0, in_snap: false, buckets, slot: None });
         _ = st.pending_keys.insert(name, ());
         self.pending_inserts.store(true, Ordering::Release);
-        (st.buckets.len() == 1).then(|| self.version.fetch_or(2, Ordering::Release));
+        (st.buckets.len() == 1).then(|| bump_shard_version(&self.version, Some(true)));
         (None, None)
       }
     };
@@ -1660,11 +1657,21 @@ impl EventShard {
   }
   fn after_bucket_remove(&self, name: &'static str, b: &mut ExactBucket, pending_keys: &mut DirtyKeys<&'static str>, has_snap: &mut bool, drops: &mut ShardDrops, rem: &mut Vec<&'static str>) -> bool {
     let empty = b.buckets.is_empty();
-    self.dispose_epoch.fetch_add(1, Ordering::AcqRel);
+    let live_snap = b.slot.is_some() || b.in_snap || *has_snap;
+    if live_snap {
+      self.dispose_epoch.fetch_add(1, Ordering::AcqRel);
+    }
     if let Some(slot) = &b.slot {
-      drops.0.push(slot.snap.swap(Arc::clone(&EMPTY_HOOK_SNAP)));
-      slot.dirty.store(!empty, Ordering::Release);
-      (empty && b.in_snap).then(|| rem.push(name));
+      if empty {
+        drops.0.extend(slot.snap.swap(None));
+        slot.dirty.store(false, Ordering::Release);
+        if b.in_snap {
+          rem.push(name);
+        }
+      } else {
+        slot.dirty.store(true, Ordering::Release);
+        drops.0.extend(slot.snap.swap(None));
+      }
     } else if b.in_snap || (*has_snap && matches!(&**self.snap.load(), ShardSnap::Single(s) if s.topic == name)) {
       if empty {
         rem.push(name);
@@ -1672,9 +1679,8 @@ impl EventShard {
         b.in_snap = false;
         _ = pending_keys.insert(name, ());
         self.pending_inserts.store(true, Ordering::Release);
-        drops.2.push(self.snap.swap(Arc::clone(&EMPTY_SHARD_SNAP)));
-        drops.1.extend(self.fast_single.swap(None));
-        *has_snap = false;
+        drops.0.extend(self.fast_single.swap(None));
+        drops.1.push(self.snap.swap(Arc::clone(&DIRTY_SHARD_SNAP)));
         self.bump_version();
       }
     }
@@ -1685,11 +1691,11 @@ impl EventShard {
       st.pending_keys.clear_keep_cap();
       self.pending_inserts.store(false, Ordering::Release);
       if st.has_snap {
-        drops.2.push(self.snap.swap(Arc::clone(&EMPTY_SHARD_SNAP)));
-        drops.1.extend(self.fast_single.swap(None));
+        drops.1.push(self.snap.swap(Arc::clone(&EMPTY_SHARD_SNAP)));
+        drops.0.extend(self.fast_single.swap(None));
         st.has_snap = false;
       }
-      self.version.fetch_and(ALL_FLAG_BITS, Ordering::Release);
+      bump_shard_version(&self.version, Some(false));
       return;
     }
     if rem.is_empty() {
@@ -1697,17 +1703,18 @@ impl EventShard {
     }
     let cur = self.snap.load_full();
     let (next, next_fast) = match &*cur {
-      ShardSnap::Empty | ShardSnap::Single(..) => (Arc::clone(&EMPTY_SHARD_SNAP), None),
+      ShardSnap::Empty | ShardSnap::Dirty | ShardSnap::Single(..) => (Arc::clone(&DIRTY_SHARD_SNAP), None),
       ShardSnap::Map(m) => {
         let mut next_map = (**m).clone();
         rem.iter().for_each(|k| _ = next_map.remove(*k));
         if next_map.is_empty() {
-          (Arc::clone(&EMPTY_SHARD_SNAP), None)
+          (Arc::clone(&DIRTY_SHARD_SNAP), None)
         } else if next_map.len() == 1
           && let Some((&rem_k, rem_slot)) = next_map.iter().next()
           && !rem_slot.dirty.load(Ordering::Acquire)
+          && let Some(rem_snap) = rem_slot.snap.load_full()
+          && !rem_snap.entries.is_empty()
         {
-          let rem_snap = rem_slot.snap.load_full();
           _ = st.buckets.get_mut(rem_k).map(|b| b.slot = None);
           (Arc::new(ShardSnap::Single(Arc::clone(&rem_snap))), Some(rem_snap))
         } else {
@@ -1715,9 +1722,9 @@ impl EventShard {
         }
       }
     };
-    st.has_snap = !matches!(&*next, ShardSnap::Empty);
-    drops.2.push(self.snap.swap(next));
-    drops.1.extend(self.publish_fast_single(next_fast));
+    st.has_snap = !matches!(&*next, ShardSnap::Empty | ShardSnap::Dirty);
+    drops.1.push(self.snap.swap(next));
+    drops.0.extend(self.publish_fast_single(next_fast));
     self.bump_version();
   }
   fn remove_with<R>(&self, f: impl FnOnce(&mut ShardState, &mut ShardDrops, &mut Vec<&'static str>) -> (R, bool)) -> R {
@@ -1766,21 +1773,94 @@ impl EventShard {
 }
 
 const DELIMS: [u8; 3] = *b"./:";
-const fn wild_prefix_shard(h: u64) -> usize {
-  ((h ^ (h >> 32)) as usize) & (WILD_PREFIX_SHARDS - 1)
+const fn delim_idx(delim: u8) -> usize {
+  match delim {
+    b'.' => 0,
+    b'/' => 1,
+    _ => 2,
+  }
+}
+const fn wild_seg_shard(delim: u8, h: u64) -> usize {
+  let mixed = (h ^ (delim as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)).wrapping_mul(0x517c_c1b7_2722_0a95);
+  ((mixed ^ (mixed >> 32)) as usize) & (WILD_PREFIX_SHARDS - 1)
 }
 
-type WildPat = (u8, u64, Option<Arc<str>>, Arc<[WildcardSeg]>, Arc<str>, Arc<[Arc<HookEntry>]>);
+type WildPat = (u8, Arc<[WildcardSeg]>, Arc<str>, Arc<[Arc<HookEntry>]>);
+type WildSegMap = FastMap<Arc<str>, Arc<[WildPat]>>;
+type WildFixedMap = FastMap<usize, Arc<[WildPat]>>;
 struct WildSlice(Arc<[Arc<HookEntry>]>);
 
-#[inline]
-fn visit_wild_vec(v: &[WildPat], delim: u8, seg0: Option<(&str, u64)>, name: &str, f: &mut impl FnMut(usize, &str, &[Arc<HookEntry>]) -> bool) -> bool {
-  v.iter().any(|p| p.0 == delim && !p.5.is_empty() && seg0.is_none_or(|(s, h)| p.1 == h && p.2.as_deref() == Some(s)) && matches_delimited(p.0, &p.3, name) && f(p.3.len(), p.4.as_ref(), &p.5))
+const LEAD_SUFFIX_BIT: u8 = 1 << 0;
+const LEAD_INTERIOR_BIT: u8 = 1 << 1;
+const LEAD_FIXED_BIT: u8 = 1 << 2;
+const LEAD_MULTI_BIT: u8 = 1 << 3;
+
+enum WildIndexKind {
+  Prefix(usize, Arc<str>),
+  Suffix(usize, Arc<str>),
+  Interior(usize, Arc<str>),
+  PureFixed(usize, usize),
+  PureMulti(usize),
 }
-fn wild_slot_idx(segments: &[WildcardSeg]) -> Option<usize> {
-  match segments.first() {
-    Some(WildcardSeg::Literal(lit)) => Some(wild_prefix_shard(hash_str_const(lit))),
+fn classify_wild(delim: u8, segments: &[WildcardSeg]) -> WildIndexKind {
+  if let Some(WildcardSeg::Literal(l)) = segments.first() {
+    return WildIndexKind::Prefix(wild_seg_shard(delim, hash_str_const(l)), Arc::clone(l));
+  }
+  if let Some(WildcardSeg::Literal(l)) = segments.last() {
+    return WildIndexKind::Suffix(wild_seg_shard(delim, hash_str_const(l)), Arc::clone(l));
+  }
+  let di = delim_idx(delim);
+  if let Some(l) = segments.iter().find_map(|s| match s {
+    WildcardSeg::Literal(l) => Some(l),
     _ => None,
+  }) {
+    return WildIndexKind::Interior(di, Arc::clone(l));
+  }
+  if !segments.iter().any(|s| matches!(s, WildcardSeg::Multi)) { WildIndexKind::PureFixed(di, segments.len()) } else { WildIndexKind::PureMulti(di) }
+}
+
+#[inline]
+fn visit_wild_pats(pats: &[WildPat], delim: u8, name: &str, f: &mut impl FnMut(usize, &Arc<str>, &Arc<[Arc<HookEntry>]>) -> bool) -> bool {
+  pats.iter().any(|p| p.0 == delim && !p.3.is_empty() && matches_delimited(p.0, &p.1, name) && f(p.1.len(), &p.2, &p.3))
+}
+fn upsert_wild_pat(vec: &mut Vec<WildPat>, delim: u8, segments: &Arc<[WildcardSeg]>, pattern: &Arc<str>, entries: Arc<[Arc<HookEntry>]>) -> bool {
+  if let Some(p) = vec.iter_mut().find(|p| p.0 == delim && p.1.as_ref() == segments.as_ref()) {
+    p.3 = entries;
+    false
+  } else {
+    vec.push((delim, Arc::clone(segments), Arc::clone(pattern), entries));
+    true
+  }
+}
+fn remove_wild_pat(vec: &mut Vec<WildPat>, delim: u8, segments: &[WildcardSeg]) -> bool {
+  if let Some(pos) = vec.iter().position(|p| p.0 == delim && p.1.as_ref() == segments) {
+    vec.swap_remove(pos);
+    true
+  } else {
+    false
+  }
+}
+fn update_seg_map<K: Eq + Hash>(map: &mut FastMap<K, Arc<[WildPat]>>, key: K, delim: u8, segments: &Arc<[WildcardSeg]>, pattern: &Arc<str>, entries: Option<Arc<[Arc<HookEntry>]>>) -> isize {
+  match entries {
+    Some(es) => {
+      let mut vec = map.get(&key).map(|s| s.to_vec()).unwrap_or_else(|| Vec::with_capacity(1));
+      let added = upsert_wild_pat(&mut vec, delim, segments, pattern, es);
+      map.insert(key, Arc::from(vec));
+      isize::from(added)
+    }
+    None => {
+      let Some(cur) = map.get(&key) else { return 0 };
+      let mut vec = cur.to_vec();
+      if !remove_wild_pat(&mut vec, delim, segments) {
+        return 0;
+      }
+      if vec.is_empty() {
+        map.remove(&key);
+      } else {
+        map.insert(key, Arc::from(vec));
+      }
+      -1
+    }
   }
 }
 
@@ -1802,42 +1882,86 @@ impl Default for WildCacheShard {
   }
 }
 
+struct WildIndexState {
+  prefix: [WildSegMap; WILD_PREFIX_SHARDS],
+  suffix: [WildSegMap; WILD_PREFIX_SHARDS],
+  interior: [WildSegMap; 3],
+  pure_fixed: [WildFixedMap; 3],
+  pure_multi: [Vec<WildPat>; 3],
+}
+impl Default for WildIndexState {
+  fn default() -> Self {
+    Self {
+      prefix: std::array::from_fn(|_| FastMap::default()),
+      suffix: std::array::from_fn(|_| FastMap::default()),
+      interior: std::array::from_fn(|_| FastMap::default()),
+      pure_fixed: std::array::from_fn(|_| FastMap::default()),
+      pure_multi: std::array::from_fn(|_| Vec::new()),
+    }
+  }
+}
+
 struct WildcardState {
   buckets: SingleOrMap<WildcardKey, TopicBucket>,
   dirty_keys: DirtyKeys<WildcardKey>,
-  occupied_mask: u32,
+  prefix_mask: u64,
+  suffix_mask: u64,
+  interior_mask: u8,
+  fixed_mask: u8,
+  multi_mask: u8,
   pattern_count: usize,
+  index: Option<Box<WildIndexState>>,
 }
+#[derive(Default)]
+struct WildDrops(Vec<Arc<WildSlice>>, Vec<Arc<WildSegMap>>, Vec<Arc<WildFixedMap>>, Vec<Arc<Arc<[WildPat]>>>);
 
 #[repr(align(64))]
 struct WildcardRegistry {
-  counts: [AtomicUsize; 2],
-  epochs: [AtomicU64; 2],
+  counts: [CachePadded<AtomicUsize>; 2],
+  epochs: [CachePadded<AtomicU64>; 2],
   cache_mask: [AtomicU64; 2],
   locks: [Mutex<()>; 2],
   version: AtomicU64,
   pattern_count: AtomicUsize,
+  leading_mask: std::sync::atomic::AtomicU8,
   catch_all: ArcSwapOption<WildSlice>,
   single_any: ArcSwapOption<WildSlice>,
-  literal_tries: [ArcSwapOption<Vec<WildPat>>; WILD_PREFIX_SHARDS],
-  wild_trie: ArcSwapOption<Vec<WildPat>>,
+  prefix_maps: [ArcSwapOption<WildSegMap>; WILD_PREFIX_SHARDS],
+  suffix_maps: [ArcSwapOption<WildSegMap>; WILD_PREFIX_SHARDS],
+  interior_maps: [ArcSwapOption<WildSegMap>; 3],
+  pure_fixed: [ArcSwapOption<WildFixedMap>; 3],
+  pure_multi: [ArcSwapOption<Arc<[WildPat]>>; 3],
   state: Mutex<WildcardState>,
   resolve_cache: [[WildCacheShard; EVENT_SHARDS]; 2],
 }
 impl Default for WildcardRegistry {
   fn default() -> Self {
     Self {
-      counts: Default::default(),
-      epochs: [AtomicU64::new(1), AtomicU64::new(1)],
+      counts: [CachePadded(AtomicUsize::new(0)), CachePadded(AtomicUsize::new(0))],
+      epochs: [CachePadded(AtomicU64::new(1)), CachePadded(AtomicU64::new(1))],
       cache_mask: Default::default(),
       locks: Default::default(),
       version: AtomicU64::new(0),
       pattern_count: AtomicUsize::new(0),
+      leading_mask: std::sync::atomic::AtomicU8::new(0),
       catch_all: ArcSwapOption::empty(),
       single_any: ArcSwapOption::empty(),
-      literal_tries: std::array::from_fn(|_| ArcSwapOption::empty()),
-      wild_trie: ArcSwapOption::empty(),
-      state: Mutex::new(WildcardState { buckets: SingleOrMap::Empty, dirty_keys: DirtyKeys::default(), occupied_mask: 0, pattern_count: 0 }),
+      prefix_maps: std::array::from_fn(|_| ArcSwapOption::empty()),
+      suffix_maps: std::array::from_fn(|_| ArcSwapOption::empty()),
+      interior_maps: std::array::from_fn(|_| ArcSwapOption::empty()),
+      pure_fixed: std::array::from_fn(|_| ArcSwapOption::empty()),
+      pure_multi: std::array::from_fn(|_| ArcSwapOption::empty()),
+      state: Mutex::new(WildcardState {
+        buckets: SingleOrMap::Empty,
+        dirty_keys: DirtyKeys::default(),
+        prefix_mask: 0,
+        suffix_mask: 0,
+        interior_mask: 0,
+        fixed_mask: 0,
+        multi_mask: 0,
+        pattern_count: 0,
+        index: None,
+      }),
       resolve_cache: [std::array::from_fn(|_| WildCacheShard::default()), std::array::from_fn(|_| WildCacheShard::default())],
     }
   }
@@ -1870,11 +1994,16 @@ impl WildcardRegistry {
     match wk {
       WildcardKey::CatchAll => self.catch_all.load().as_deref().map(|w| Arc::clone(&w.0)),
       WildcardKey::SingleAny => self.single_any.load().as_deref().map(|w| Arc::clone(&w.0)),
-      WildcardKey::Delimited { delim, segments, .. } => wild_slot_idx(segments)
-        .map_or(&self.wild_trie, |i| &self.literal_tries[i])
-        .load()
-        .as_deref()
-        .and_then(|v| v.iter().find(|p| p.0 == *delim && p.3.as_ref() == segments.as_ref()).map(|p| Arc::clone(&p.5))),
+      WildcardKey::Delimited { delim, segments, .. } => {
+        let find_in = |pats: &[WildPat]| pats.iter().find(|p| p.0 == *delim && p.1.as_ref() == segments.as_ref()).map(|p| Arc::clone(&p.3));
+        match classify_wild(*delim, segments) {
+          WildIndexKind::Prefix(si, ref lit) => self.prefix_maps[si].load().as_deref().and_then(|m| m.get(lit.as_ref())).and_then(|v| find_in(v)),
+          WildIndexKind::Suffix(si, ref lit) => self.suffix_maps[si].load().as_deref().and_then(|m| m.get(lit.as_ref())).and_then(|v| find_in(v)),
+          WildIndexKind::Interior(di, ref lit) => self.interior_maps[di].load().as_deref().and_then(|m| m.get(lit.as_ref())).and_then(|v| find_in(v)),
+          WildIndexKind::PureFixed(di, len) => self.pure_fixed[di].load().as_deref().and_then(|m| m.get(&len)).and_then(|v| find_in(v)),
+          WildIndexKind::PureMulti(di) => self.pure_multi[di].load().as_deref().and_then(|v| find_in(v)),
+        }
+      }
     }
   }
   fn visit_all(&self, mut f: impl FnMut(&str, &[Arc<HookEntry>]) -> bool) -> bool {
@@ -1885,18 +2014,22 @@ impl WildcardRegistry {
     if self.pattern_count.load(Ordering::Acquire) == 0 {
       return false;
     }
-    for slot in self.literal_tries.iter().chain(std::iter::once(&self.wild_trie)) {
-      if let Some(v) = slot.load().as_deref()
-        && v.iter().any(|p| !p.5.is_empty() && f(&p.4, &p.5))
-      {
-        return true;
-      }
+    let visit_seg_maps = |slots: &[ArcSwapOption<WildSegMap>], f: &mut dyn FnMut(&str, &[Arc<HookEntry>]) -> bool| -> bool {
+      slots.iter().any(|slot| slot.load().as_deref().is_some_and(|m| m.values().any(|pats| pats.iter().any(|p| !p.3.is_empty() && f(&p.2, &p.3)))))
+    };
+    if visit_seg_maps(&self.prefix_maps, &mut f) || visit_seg_maps(&self.suffix_maps, &mut f) || visit_seg_maps(&self.interior_maps, &mut f) {
+      return true;
     }
-    false
+    if self.pure_fixed.iter().any(|slot| slot.load().as_deref().is_some_and(|m| m.values().any(|pats| pats.iter().any(|p| !p.3.is_empty() && f(&p.2, &p.3))))) {
+      return true;
+    }
+    self.pure_multi.iter().any(|slot| slot.load().as_deref().is_some_and(|pats| pats.iter().any(|p| !p.3.is_empty() && f(&p.2, &p.3))))
   }
-  fn visit_matching(&self, name: &str, mut f: impl FnMut(usize, &str, &[Arc<HookEntry>]) -> bool) {
+  fn visit_matching(&self, name: &str, mut f: impl FnMut(usize, &Arc<str>, &Arc<[Arc<HookEntry>]>) -> bool) {
+    static CATCH_ALL_PAT: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("**"));
+    static SINGLE_ANY_PAT: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("*"));
     self.ensure_clean();
-    if self.catch_all.load().as_deref().is_some_and(|w| !w.0.is_empty() && f(0, "**", &w.0)) {
+    if self.catch_all.load().as_deref().is_some_and(|w| !w.0.is_empty() && f(0, &CATCH_ALL_PAT, &w.0)) {
       return;
     }
     let pat_count = self.pattern_count.load(Ordering::Acquire);
@@ -1905,27 +2038,67 @@ impl WildcardRegistry {
       return;
     }
     let mask = name.bytes().fold(0u8, |m, b| m | DELIMS.iter().position(|&d| d == b).map_or(0, |i| 1 << i));
-    if (mask == 0 && !name.is_empty() && single.as_deref().is_some_and(|w| !w.0.is_empty() && f(1, "*", &w.0))) || pat_count == 0 || name.is_empty() {
+    if (mask == 0 && !name.is_empty() && single.as_deref().is_some_and(|w| !w.0.is_empty() && f(1, &SINGLE_ANY_PAT, &w.0))) || pat_count == 0 || name.is_empty() {
       return;
     }
     drop(single);
+    let leading = self.leading_mask.load(Ordering::Acquire);
     for (di, &delim) in DELIMS.iter().enumerate() {
       if mask != 0 && (mask & (1 << di)) == 0 {
         continue;
       }
-      let seg0 = name.split_once(delim as char).map_or(name, |(s, _)| s);
-      let h0 = if seg0.is_empty() { 0 } else { hash_str_const(seg0) };
-      if (!seg0.is_empty() && self.literal_tries[wild_prefix_shard(h0)].load().as_deref().is_some_and(|v| visit_wild_vec(v, delim, Some((seg0, h0)), name, &mut f)))
-        || self.wild_trie.load().as_deref().is_some_and(|v| visit_wild_vec(v, delim, None, name, &mut f))
+      let ch = delim as char;
+      let seg0 = name.split_once(ch).map_or(name, |(s, _)| s);
+      if !seg0.is_empty() {
+        let si = wild_seg_shard(delim, hash_str_const(seg0));
+        if self.prefix_maps[si].load().as_deref().and_then(|m| m.get(seg0)).is_some_and(|pats| visit_wild_pats(pats, delim, name, &mut f)) {
+          return;
+        }
+      }
+      if leading == 0 {
+        continue;
+      }
+      if (leading & LEAD_SUFFIX_BIT) != 0 {
+        let last = name.rsplit_once(ch).map_or(name, |(_, s)| s);
+        if !last.is_empty() {
+          let si = wild_seg_shard(delim, hash_str_const(last));
+          if self.suffix_maps[si].load().as_deref().and_then(|m| m.get(last)).is_some_and(|pats| visit_wild_pats(pats, delim, name, &mut f)) {
+            return;
+          }
+        }
+      }
+      if (leading & LEAD_INTERIOR_BIT) != 0
+        && let Some(map) = self.interior_maps[di].load().as_deref()
       {
+        let mut offset = 0usize;
+        for seg in name.split(ch) {
+          let seg_start = offset;
+          offset += seg.len() + 1;
+          if seg.is_empty() || (seg_start > 0 && name[..seg_start - 1].split(ch).any(|prev| prev == seg)) {
+            continue;
+          }
+          if map.get(seg).is_some_and(|pats| visit_wild_pats(pats, delim, name, &mut f)) {
+            return;
+          }
+        }
+      }
+      if (leading & LEAD_FIXED_BIT) != 0
+        && let Some(map) = self.pure_fixed[di].load().as_deref()
+      {
+        let seg_count = name.bytes().filter(|&b| b == delim).count() + 1;
+        if map.get(&seg_count).is_some_and(|pats| visit_wild_pats(pats, delim, name, &mut f)) {
+          return;
+        }
+      }
+      if (leading & LEAD_MULTI_BIT) != 0 && self.pure_multi[di].load().as_deref().is_some_and(|pats| visit_wild_pats(pats, delim, name, &mut f)) {
         return;
       }
     }
   }
-  fn matching_entries(&self, name: &str) -> Vec<Arc<HookEntry>> {
-    let (mut first, mut multi) = (None::<(usize, String, Vec<Arc<HookEntry>>)>, None::<Vec<(usize, String, Vec<Arc<HookEntry>>)>>);
+  fn matching_entries(&self, name: &str) -> Option<Arc<[Arc<HookEntry>]>> {
+    let (mut first, mut multi) = (None::<(usize, Arc<str>, Arc<[Arc<HookEntry>]>)>, None::<Vec<(usize, Arc<str>, Arc<[Arc<HookEntry>]>)>>);
     self.visit_matching(name, |depth, pat, es| {
-      let item = (depth, pat.to_owned(), es.to_vec());
+      let item = (depth, Arc::clone(pat), Arc::clone(es));
       match (&mut multi, first.take()) {
         (Some(buf), _) => buf.push(item),
         (None, Some(prev)) => multi = Some(vec![prev, item]),
@@ -1936,99 +2109,171 @@ impl WildcardRegistry {
     match multi {
       Some(mut parts) => {
         parts.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let mut v: Vec<_> = parts.into_iter().flat_map(|(_, _, es)| es).collect();
+        let total: usize = parts.iter().map(|(_, _, es)| es.len()).sum();
+        let mut v = Vec::with_capacity(total);
+        parts.into_iter().for_each(|(_, _, es)| v.extend(es.iter().cloned()));
         v.sort_by_key(|h| h.priority);
-        v
+        Some(Arc::from(v))
       }
-      None => first.map_or_else(Vec::new, |f| f.2),
+      None => first.map(|f| f.2),
     }
   }
   fn resolve_for(&self, name: &str, sync_only: bool) -> Option<Arc<[Arc<HookEntry>]>> {
-    let matched = self.matching_entries(name);
-    if matched.is_empty() {
-      return None;
-    }
+    let matched = self.matching_entries(name)?;
     if !sync_only || matched.iter().all(|h| (h.handler.wild_bits() & 1) != 0) {
-      return Some(Arc::from(matched));
+      return Some(matched);
     }
-    let filtered: Vec<_> = matched.into_iter().filter(|h| (h.handler.wild_bits() & 1) != 0).collect();
+    let filtered: Vec<_> = matched.iter().filter(|h| (h.handler.wild_bits() & 1) != 0).cloned().collect();
     (!filtered.is_empty()).then(|| Arc::from(filtered))
   }
   #[cold]
   #[inline(never)]
   fn flush_dirty(&self) {
-    let (mut old_slices, mut old_vecs) = (Vec::new(), Vec::new());
+    let mut drops = WildDrops::default();
     {
       let mut st = lock(&self.state);
       if (self.version.load(Ordering::Acquire) & 1) == 0 {
         return;
       }
-      let WildcardState { buckets, dirty_keys, occupied_mask, pattern_count } = &mut *st;
+      let WildcardState { buckets, dirty_keys, prefix_mask, suffix_mask, interior_mask, fixed_mask, multi_mask, pattern_count, index } = &mut *st;
+      let (mut dirty_prefix, mut dirty_suffix, mut dirty_interior, mut dirty_fixed, mut dirty_multi) = (0u64, 0u64, 0u8, 0u8, 0u8);
       dirty_keys.drain_keys(|wk| {
         let bucket = buckets.get(&wk).map(|b| &b.1).filter(|b| !b.is_empty());
         match &wk {
-          WildcardKey::CatchAll => old_slices.extend(self.catch_all.swap(bucket.map(|b| Arc::new(WildSlice(b.flatten()))))),
-          WildcardKey::SingleAny => old_slices.extend(self.single_any.swap(bucket.map(|b| Arc::new(WildSlice(b.flatten()))))),
+          WildcardKey::CatchAll => drops.0.extend(self.catch_all.swap(bucket.map(|b| Arc::new(WildSlice(b.flatten()))))),
+          WildcardKey::SingleAny => drops.0.extend(self.single_any.swap(bucket.map(|b| Arc::new(WildSlice(b.flatten()))))),
           WildcardKey::Delimited { delim, segments, pattern } => {
-            let slot_idx = wild_slot_idx(segments);
-            let slot = slot_idx.map_or(&self.wild_trie, |i| &self.literal_tries[i]);
-            let cur = slot.load_full();
-            let next = if let Some(bp) = bucket {
-              let mut vec = cur.as_deref().cloned().unwrap_or_else(|| Vec::with_capacity(1));
-              if let Some(p) = vec.iter_mut().find(|p| p.0 == *delim && p.3.as_ref() == segments.as_ref()) {
-                p.5 = bp.flatten();
-              } else {
-                let (fl, fh) = match segments.first() {
-                  Some(WildcardSeg::Literal(l)) => (Some(Arc::clone(l)), hash_str_const(l)),
-                  _ => (None, 0),
+            let idx = index.get_or_insert_with(|| Box::new(WildIndexState::default()));
+            let entries = bucket.map(TopicBuckets::flatten);
+            let delta = match classify_wild(*delim, segments) {
+              WildIndexKind::Prefix(si, lit) => {
+                let d = update_seg_map(&mut idx.prefix[si], lit, *delim, segments, pattern, entries);
+                dirty_prefix |= 1u64 << si;
+                d
+              }
+              WildIndexKind::Suffix(si, lit) => {
+                let d = update_seg_map(&mut idx.suffix[si], lit, *delim, segments, pattern, entries);
+                dirty_suffix |= 1u64 << si;
+                d
+              }
+              WildIndexKind::Interior(di, lit) => {
+                let d = update_seg_map(&mut idx.interior[di], lit, *delim, segments, pattern, entries);
+                dirty_interior |= 1u8 << di;
+                d
+              }
+              WildIndexKind::PureFixed(di, len) => {
+                let d = update_seg_map(&mut idx.pure_fixed[di], len, *delim, segments, pattern, entries);
+                dirty_fixed |= 1u8 << di;
+                d
+              }
+              WildIndexKind::PureMulti(di) => {
+                let d = match entries {
+                  Some(es) => isize::from(upsert_wild_pat(&mut idx.pure_multi[di], *delim, segments, pattern, es)),
+                  None => -isize::from(remove_wild_pat(&mut idx.pure_multi[di], *delim, segments)),
                 };
-                vec.push((*delim, fh, fl, Arc::clone(segments), Arc::clone(pattern), bp.flatten()));
-                *pattern_count += 1;
+                dirty_multi |= 1u8 << di;
+                d
               }
-              Some(Some(Arc::new(vec)))
-            } else if let Some(prev) = cur.as_deref()
-              && let Some(pos) = prev.iter().position(|p| p.0 == *delim && p.3.as_ref() == segments.as_ref())
-            {
-              *pattern_count = pattern_count.saturating_sub(1);
-              Some((prev.len() > 1).then(|| {
-                let mut vec = prev.clone();
-                vec.swap_remove(pos);
-                Arc::new(vec)
-              }))
-            } else {
-              None
             };
-            if let Some(val) = next {
-              if let Some(i) = slot_idx {
-                if val.is_some() {
-                  *occupied_mask |= 1u32 << i;
-                } else {
-                  *occupied_mask &= !(1u32 << i);
-                }
-              }
-              old_vecs.extend(slot.swap(val));
-            }
+            *pattern_count = pattern_count.saturating_add_signed(delta);
           }
         }
       });
+      if let Some(idx) = index.as_ref() {
+        while dirty_prefix != 0 {
+          let i = dirty_prefix.trailing_zeros() as usize;
+          dirty_prefix &= dirty_prefix - 1;
+          let val = (!idx.prefix[i].is_empty()).then(|| Arc::new(idx.prefix[i].clone()));
+          if val.is_some() {
+            *prefix_mask |= 1u64 << i;
+          } else {
+            *prefix_mask &= !(1u64 << i);
+          }
+          drops.1.extend(self.prefix_maps[i].swap(val));
+        }
+        while dirty_suffix != 0 {
+          let i = dirty_suffix.trailing_zeros() as usize;
+          dirty_suffix &= dirty_suffix - 1;
+          let val = (!idx.suffix[i].is_empty()).then(|| Arc::new(idx.suffix[i].clone()));
+          if val.is_some() {
+            *suffix_mask |= 1u64 << i;
+          } else {
+            *suffix_mask &= !(1u64 << i);
+          }
+          drops.1.extend(self.suffix_maps[i].swap(val));
+        }
+        for di in 0..3 {
+          let bit = 1u8 << di;
+          if (dirty_interior & bit) != 0 {
+            let val = (!idx.interior[di].is_empty()).then(|| Arc::new(idx.interior[di].clone()));
+            if val.is_some() {
+              *interior_mask |= bit;
+            } else {
+              *interior_mask &= !bit;
+            }
+            drops.1.extend(self.interior_maps[di].swap(val));
+          }
+          if (dirty_fixed & bit) != 0 {
+            let val = (!idx.pure_fixed[di].is_empty()).then(|| Arc::new(idx.pure_fixed[di].clone()));
+            if val.is_some() {
+              *fixed_mask |= bit;
+            } else {
+              *fixed_mask &= !bit;
+            }
+            drops.2.extend(self.pure_fixed[di].swap(val));
+          }
+          if (dirty_multi & bit) != 0 {
+            let val = (!idx.pure_multi[di].is_empty()).then(|| Arc::new(Arc::from(idx.pure_multi[di].as_slice())));
+            if val.is_some() {
+              *multi_mask |= bit;
+            } else {
+              *multi_mask &= !bit;
+            }
+            drops.3.extend(self.pure_multi[di].swap(val));
+          }
+        }
+      }
+      let lead = (u8::from(*suffix_mask != 0) * LEAD_SUFFIX_BIT)
+        | (u8::from(*interior_mask != 0) * LEAD_INTERIOR_BIT)
+        | (u8::from(*fixed_mask != 0) * LEAD_FIXED_BIT)
+        | (u8::from(*multi_mask != 0) * LEAD_MULTI_BIT);
+      self.leading_mask.store(lead, Ordering::Release);
       self.pattern_count.store(*pattern_count, Ordering::Release);
       self.mark_clean_version();
     }
-    drop((old_slices, old_vecs));
+    drop(drops);
   }
-  fn invalidate_after_remove(&self, st: &mut WildcardState, old_slices: &mut Vec<Arc<WildSlice>>, old_vecs: &mut Vec<Arc<Vec<WildPat>>>) {
+  fn invalidate_after_remove(&self, st: &mut WildcardState, drops: &mut WildDrops) {
     if st.buckets.is_empty() {
       st.dirty_keys.clear_keep_cap();
-      old_slices.extend(self.catch_all.swap(None));
-      old_slices.extend(self.single_any.swap(None));
-      let mut mask = std::mem::take(&mut st.occupied_mask);
-      while mask != 0 {
-        let i = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        old_vecs.extend(self.literal_tries[i].swap(None));
+      drops.0.extend(self.catch_all.swap(None));
+      drops.0.extend(self.single_any.swap(None));
+      let mut pm = std::mem::take(&mut st.prefix_mask);
+      while pm != 0 {
+        let i = pm.trailing_zeros() as usize;
+        pm &= pm - 1;
+        drops.1.extend(self.prefix_maps[i].swap(None));
       }
-      old_vecs.extend(self.wild_trie.swap(None));
-      st.pattern_count = 0;
+      let mut sm = std::mem::take(&mut st.suffix_mask);
+      while sm != 0 {
+        let i = sm.trailing_zeros() as usize;
+        sm &= sm - 1;
+        drops.1.extend(self.suffix_maps[i].swap(None));
+      }
+      for di in 0..3 {
+        let bit = 1u8 << di;
+        if (st.interior_mask & bit) != 0 {
+          drops.1.extend(self.interior_maps[di].swap(None));
+        }
+        if (st.fixed_mask & bit) != 0 {
+          drops.2.extend(self.pure_fixed[di].swap(None));
+        }
+        if (st.multi_mask & bit) != 0 {
+          drops.3.extend(self.pure_multi[di].swap(None));
+        }
+      }
+      (st.interior_mask, st.fixed_mask, st.multi_mask, st.pattern_count, st.index) = (0, 0, 0, 0, None);
+      self.leading_mask.store(0, Ordering::Release);
       self.pattern_count.store(0, Ordering::Release);
       self.mark_clean_version();
       return;
@@ -2103,7 +2348,7 @@ impl WildcardRegistry {
   }
   fn remove_items(&self, items: &[(&WildcardKey, i32, &HookEntry)]) -> bool {
     let has_sync = items.iter().any(|(_, _, e)| (e.handler.wild_bits() & 1) != 0);
-    let (mut old_slices, mut old_vecs) = (Vec::new(), Vec::new());
+    let mut drops = WildDrops::default();
     let hit = {
       let (mut st, mut hit) = (lock(&self.state), false);
       for &(k, p, e) in items {
@@ -2117,18 +2362,18 @@ impl WildcardRegistry {
         }
       }
       if hit {
-        self.invalidate_after_remove(&mut st, &mut old_slices, &mut old_vecs);
+        self.invalidate_after_remove(&mut st, &mut drops);
       }
       hit
     };
-    drop((old_slices, old_vecs));
+    drop(drops);
     if hit {
       self.finish_remove(has_sync);
     }
     hit
   }
   fn remove_matching(&self, key: Option<&WildcardKey>, mut pred: impl FnMut(&HookEntry) -> bool) -> Vec<Arc<HookEntry>> {
-    let (mut touched, mut removed, mut old_slices, mut old_vecs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut touched, mut removed, mut drops) = (Vec::new(), Vec::new(), WildDrops::default());
     {
       let mut st = lock(&self.state);
       if let Some(k) = key {
@@ -2141,10 +2386,10 @@ impl WildcardRegistry {
       }
       if !touched.is_empty() {
         touched.into_iter().for_each(|k| _ = st.dirty_keys.insert(k, ()));
-        self.invalidate_after_remove(&mut st, &mut old_slices, &mut old_vecs);
+        self.invalidate_after_remove(&mut st, &mut drops);
       }
     }
-    drop((old_slices, old_vecs));
+    drop(drops);
     if !removed.is_empty() {
       self.finish_remove(removed.iter().any(|e| (e.handler.wild_bits() & 1) != 0));
     }
@@ -2547,25 +2792,24 @@ impl EventBus {
     if (ver & flag_mask) != 0 {
       return Err(ctx);
     }
-    if (ver & VERSION_MASK) == 0 {
+    if (ver & SHARD_NONEMPTY_BIT) == 0 {
       return Ok(None);
     }
     let fs_guard = shard.fast_single.load();
-    if let Some(fs) = fs_guard.as_ref()
-      && Self::str_eq_fast(fs.snap.topic, name)
+    if let Some(snap) = fs_guard.as_ref()
+      && Self::str_eq_fast(snap.topic, name)
     {
       if (ver & ALL_FLAG_BITS) == 0 && shard.version.load(Ordering::Acquire) == ver {
-        let lease = fs.lease_for_thread();
         let slot_idx = self.tls_slot_idx(shard);
-        _ = EVENT_TLS.try_with(|c| {
+        EVENT_TLS.with(|c| {
           let sl = &c[slot_idx];
           sl.bus_id.set(self.id);
           sl.ver.set(ver);
           sl.topic_ptr.set(name.as_ptr() as usize);
-          sl.lease.set(lease);
+          sl.topic_len.set(name.len());
         });
       }
-      return on_hit(&fs.snap, ctx).map(Some);
+      return on_hit(snap, ctx).map(Some);
     }
     drop(fs_guard);
     let guard = shard.snap.load();
@@ -2580,10 +2824,14 @@ impl EventBus {
         return on_hit(single, ctx).map(Some);
       }
       ShardSnap::Map(map) => match map.get(name) {
-        Some(slot) if !slot.dirty.load(Ordering::Acquire) => return on_hit(&slot.snap.load(), ctx).map(Some),
+        Some(slot) if !slot.dirty.load(Ordering::Acquire) => match slot.snap.load().as_ref() {
+          Some(h) => return on_hit(h, ctx).map(Some),
+          None => return Err(ctx),
+        },
         Some(_) => return Err(ctx),
         None => {}
       },
+      ShardSnap::Dirty => return Err(ctx),
       ShardSnap::Empty | ShardSnap::Single(..) => {}
     }
     if !shard.pending_inserts.load(Ordering::Acquire) {
@@ -2598,21 +2846,17 @@ impl EventBus {
   fn try_fast_snap<Ctx, R>(&self, shard: &EventShard, name: &'static str, flag_mask: u64, ctx: Ctx, on_hit: impl FnOnce(&Arc<HookSnap>, Ctx) -> Result<R, Ctx>) -> Result<Option<R>, Ctx> {
     let ver = shard.version.load(Ordering::Acquire);
     let slot_idx = self.tls_slot_idx(shard);
-    let cached = EVENT_TLS
-      .try_with(|c| {
-        let sl = &c[slot_idx];
-        if sl.ver.get() == ver && sl.bus_id.get() == self.id && sl.topic_ptr.get() == name.as_ptr() as usize {
-          let w = sl.lease.take();
-          let up = w.upgrade();
-          sl.lease.set(w);
-          return up;
-        }
-        None
-      })
-      .ok()
-      .flatten();
-    if let Some(lease) = cached {
-      return on_hit(&lease.0, ctx).map(Some);
+    let tls_hit = EVENT_TLS.with(|c| {
+      let sl = &c[slot_idx];
+      sl.ver.get() == ver && sl.bus_id.get() == self.id && sl.topic_ptr.get() == name.as_ptr() as usize && sl.topic_len.get() == name.len()
+    });
+    if tls_hit {
+      let fs_guard = shard.fast_single.load();
+      if let Some(snap) = fs_guard.as_ref()
+        && Self::str_eq_fast(snap.topic, name)
+      {
+        return on_hit(snap, ctx).map(Some);
+      }
     }
     self.try_fast_snap_miss(shard, ver, name, flag_mask, ctx, on_hit)
   }
@@ -2707,7 +2951,7 @@ impl EventBus {
     ctx: FastDispatchCtx<'_>, fns: &[F], state: &mut S, mut allows: impl FnMut(&HookEntry, &S) -> bool, mut call: impl FnMut(&F, &mut S) -> Option<Box<ErrMsg>>, stopped: impl Fn(&S) -> bool,
   ) -> Result<usize, Box<AggregateError>> {
     let FastDispatchCtx { name, snap, dispose_epoch: bus_disp_ep, scope } = ctx;
-    let (scopes, snap_disp_ep, target_scope) = (&snap.cold.scopes, snap.dispose_epoch(), if SCOPED { scope.0.as_slice() } else { &[] });
+    let (scopes, snap_disp_ep, target_scope) = if SCOPED { (&snap.cold.scopes[..], snap.dispose_epoch(), scope.0.as_slice()) } else { (&[][..], snap.dispose_epoch(), &[][..]) };
     let len = if SCOPED {
       fns.len().min(scopes.len())
     } else if TypeId::of::<P>() == TypeId::of::<FiberErrorReport>() {
@@ -3062,6 +3306,115 @@ impl EventBus {
     drop(guard);
     (finish_agg(E::NAME, (), errors), acc.finish())
   }
+  fn run_sync_collect<const TRACED: bool, E: EventKey<Mode = SyncMode>>(
+    &self, entries: Option<&[Arc<HookEntry>]>, scope: &Scope, payload: &E::Payload,
+  ) -> (Result<Vec<E::Output>, AggregateError>, Option<TraceOutput>) {
+    let (mut acc, mut outputs, mut errors, mut guard) = (TraceAcc::new::<TRACED>(E::NAME, self, scope), Vec::new(), Vec::new(), OnceGuard(self, Vec::new()));
+    let is_unit = TypeId::of::<E::Output>() == TypeId::of::<()>();
+    if let Some(entries) = entries {
+      for h in entries.iter().filter(|h| h.handler.wild_bits() != 2) {
+        if !acc.prepare_entry::<TRACED, false, E>(h, payload, &mut guard.1, EventListenerKind::Sync, None, &mut errors) {
+          continue;
+        }
+        let t = acc.enter::<TRACED>(h);
+        let err = if h.handler.wild_bits() != 0 {
+          Self::dispatch_wild_or_err::<E>(h, payload, EventListenerKind::Sync).err().map(|e| e.to_string())
+        } else if is_unit {
+          match Self::dispatch_sync::<E>(h, payload) {
+            Ok(()) => {
+              outputs.push(*(Box::new(()) as Box<dyn Any>).downcast::<E::Output>().unwrap());
+              None
+            }
+            Err(e) => Some(e.to_string()),
+          }
+        } else if let Some(f) = h.handler.downcast::<TypedSync<E::Payload, E::Output>>(EventListenerKind::Sync, true) {
+          match catch_sync(E::NAME, || f(payload)) {
+            Ok(v) => {
+              outputs.push(v);
+              None
+            }
+            Err(e) => Some(e.to_string()),
+          }
+        } else {
+          Some(mismatch_err::<E>(h, EventListenerKind::Sync, "output").to_string())
+        };
+        acc.exit::<TRACED>(h, t, false, err.clone());
+        errors.extend(err);
+      }
+    }
+    drop(guard);
+    (finish_agg(E::NAME, outputs, errors), acc.finish())
+  }
+  async fn dispatch_async_collect<E: EventKey<Mode = AsyncMode>>(h: &HookEntry, payload: Arc<E::Payload>, payload_any: AnyArc) -> Result<Option<E::Output>, CoreError> {
+    if h.handler.wild_bits() != 0 {
+      return Self::dispatch_async::<E>(h, payload, payload_any).await.map(|()| None);
+    }
+    if TypeId::of::<E::Output>() == TypeId::of::<()>() {
+      return Self::dispatch_async::<E>(h, payload, payload_any).await.map(|()| Some(*(Box::new(()) as Box<dyn Any>).downcast::<E::Output>().unwrap()));
+    }
+    match h.handler.downcast::<TypedAsync<E::Payload, E::Output>>(EventListenerKind::Async, true) {
+      Some(f) if h.payload_ty == TypeId::of::<E::Payload>() => f(payload).await.map(Some),
+      _ => Err(mismatch_err::<E>(h, EventListenerKind::Async, "output")),
+    }
+  }
+  async fn run_async_collect<const TRACED: bool, E: EventKey<Mode = AsyncMode>>(
+    &self, entries: Option<&[Arc<HookEntry>]>, scope: &Scope, payload: Arc<E::Payload>, concurrency: usize,
+  ) -> (Result<Vec<E::Output>, AggregateError>, Option<TraceOutput>) {
+    let (limit, payload_any, mut acc, mut errors, mut guard): (usize, AnyArc, _, _, _) =
+      (concurrency.max(1), Arc::clone(&payload) as AnyArc, TraceAcc::new::<TRACED>(E::NAME, self, scope), Vec::new(), OnceGuard(self, Vec::new()));
+    let mut ordered: Vec<Option<E::Output>> = Vec::new();
+    if let Some(entries) = entries {
+      type CollectDone<O> = (usize, Result<Option<O>, String>, Option<(ListenerTrace, IdPath)>);
+      let mut futs = futures_util::stream::FuturesUnordered::new();
+      let record_done = |acc: &mut TraceAcc, ordered: &mut Vec<Option<E::Output>>, errors: &mut Vec<String>, (slot, res, tr): CollectDone<E::Output>| {
+        match res {
+          Ok(Some(v)) => ordered[slot] = Some(v),
+          Ok(None) => {}
+          Err(e) => errors.push(e),
+        }
+        if let Some((tr, fp)) = tr {
+          acc.push_called(tr, fp);
+        }
+      };
+      for h in entries.iter() {
+        while limit > 1 && futs.len() >= limit {
+          if let Some(done) = futs.next().await {
+            record_done(&mut acc, &mut ordered, &mut errors, done);
+          }
+        }
+        if !acc.prepare_entry::<TRACED, true, E>(h, payload.as_ref(), &mut guard.1, EventListenerKind::Async, None, &mut errors) {
+          continue;
+        }
+        let slot = ordered.len();
+        ordered.push(None);
+        if limit <= 1 {
+          let t = acc.enter::<TRACED>(h);
+          let res = Self::dispatch_async_collect::<E>(h, Arc::clone(&payload), Arc::clone(&payload_any)).await;
+          let err = res.as_ref().err().map(ToString::to_string);
+          acc.exit::<TRACED>(h, t, false, err.clone());
+          match res {
+            Ok(Some(v)) => ordered[slot] = Some(v),
+            Ok(None) => {}
+            Err(e) => errors.push(e.to_string()),
+          }
+        } else {
+          let (h, pr, pa, obs) = (Arc::clone(h), Arc::clone(&payload), Arc::clone(&payload_any), acc.observer.clone());
+          futs.push(async move {
+            let span = TRACED.then(|| TraceSpan::start(&obs, &h, E::NAME));
+            let res = Self::dispatch_async_collect::<E>(&h, pr, pa).await.map_err(|e| e.to_string());
+            let err = res.as_ref().err().cloned();
+            (slot, res, span.and_then(|s| s.finish(false, err)).map(|tr| (tr, h.clone_fiber_path())))
+          });
+        }
+      }
+      while let Some(done) = futs.next().await {
+        record_done(&mut acc, &mut ordered, &mut errors, done);
+      }
+    }
+    drop(guard);
+    let outputs: Vec<E::Output> = ordered.into_iter().flatten().collect();
+    (finish_agg(E::NAME, outputs, errors), acc.finish())
+  }
   #[cold]
   fn emit_mut_async_slow<'a, E: EventKey<Mode = MutAsyncMode>>(&'a self, ctx: &'a Context, payload: E::Payload) -> BoxFuture<'a, Result<(E::Payload, bool), CoreError>> {
     Box::pin(async move {
@@ -3167,12 +3520,12 @@ impl Context {
     has_event_listener_observer() -> bool => |s| s.inner.root.events.observer_active.load(Ordering::Acquire);
     emit_traced[E: EventKey<Mode = SyncMode>](payload: &E::Payload) -> DispatchReport => |s| { let mut p = payload; s.record_if_tracing(s.inner.root.events.run_traced_sync_with::<E, _>(EventListenerKind::Sync, &s.inner.scope, &mut p, |p| *p, |h, p, _| EventBus::dispatch_sync::<E>(h, *p))) };
     emit_mut_traced[E: EventKey<Mode = MutSyncMode>](payload: &mut E::Payload) -> DispatchReport => |s| s.record_if_tracing(s.inner.root.events.run_traced_sync_with::<E, _>(EventListenerKind::MutSync, &s.inner.scope, payload, |p| p, |h, p, c| EventBus::dispatch_mut_sync::<E>(h, p, c)));
-    stream_pattern(pattern: impl AsRef<str>, options: EventStreamOptions) -> Result<EventStream<AsyncWildcardEvent>, CoreError> => |s| { let wk = parse_wildcard_pattern(pattern.as_ref())?; EventStream::build(options, |tx, ev| s.reg_wild(wk, "AsyncWildcardEvent", false, HookHandler::StreamWildcard(ArcSwapOption::from_pointee(tx)), ev)) };
+    stream_pattern(pattern: impl AsRef<str>, options: EventStreamOptions) -> Result<EventStream<AsyncWildcardEvent>, CoreError> => |s| { let wk = parse_wildcard_pattern(pattern.as_ref())?; EventStream::build(options, (!s.inner.is_root_admin).then_some(NON_ROOT_BLOCK_ASYNC_TIMEOUT), |tx, ev| s.reg_wild(wk, "AsyncWildcardEvent", false, HookHandler::StreamWildcard(ArcSwapOption::from_pointee(tx)), ev)) };
     stream_any(options: EventStreamOptions) -> Result<EventStream<AsyncWildcardEvent>, CoreError> => |s| s.stream_pattern("**", options);
     stream_any_default() -> Result<EventStream<AsyncWildcardEvent>, CoreError> => |s| s.stream_any(EventStreamOptions::default());
     stream_pattern_default(pattern: impl AsRef<str>) -> Result<EventStream<AsyncWildcardEvent>, CoreError> => |s| s.stream_pattern(pattern, EventStreamOptions::default());
-    stream[E: EventKey<Mode = SyncMode>](options: EventStreamOptions) -> Result<EventStream<E::Payload>, CoreError> where [E::Payload: Clone, E::Output: Default] => |s| EventStream::build(options, |tx, ev| s.on::<E, _>(move |p| Ok((tx.send_sync(p.clone()), E::Output::default()).1), ev));
-    stream_async[E: EventKey<Mode = AsyncMode>](options: EventStreamOptions) -> Result<EventStream<Arc<E::Payload>>, CoreError> where [E::Output: Default] => |s| EventStream::build(options, |tx, ev| s.on_async::<E, _, _>(move |p| tx.send_async(p).map(|r| r.map(|()| E::Output::default())), ev));
+    stream[E: EventKey<Mode = SyncMode>](options: EventStreamOptions) -> Result<EventStream<E::Payload>, CoreError> where [E::Payload: Clone, E::Output: Default] => |s| EventStream::build(options, None, |tx, ev| s.on::<E, _>(move |p| Ok((tx.send_sync(p.clone()), E::Output::default()).1), ev));
+    stream_async[E: EventKey<Mode = AsyncMode>](options: EventStreamOptions) -> Result<EventStream<Arc<E::Payload>>, CoreError> where [E::Output: Default] => |s| EventStream::build(options, (!s.inner.is_root_admin).then_some(NON_ROOT_BLOCK_ASYNC_TIMEOUT), |tx, ev| s.on_async::<E, _, _>(move |p| tx.send_async(p).map(|r| r.map(|()| E::Output::default())), ev));
     stream_default[E: EventKey<Mode = SyncMode>]() -> Result<EventStream<E::Payload>, CoreError> where [E::Payload: Clone, E::Output: Default] => |s| s.stream::<E>(EventStreamOptions::default());
     stream_async_default[E: EventKey<Mode = AsyncMode>]() -> Result<EventStream<Arc<E::Payload>>, CoreError> where [E::Output: Default] => |s| s.stream_async::<E>(EventStreamOptions::default());
     wait_for[E: EventKey<Mode = SyncMode>](o: EventOptions, signal: Option<AbortSignal>) -> BoxFuture<'static, Result<E::Payload, CoreError>> where [E::Payload: Clone, E::Output: Default] => |s| wait_with(signal, |tx| s.once::<E, _>(move |p| Ok((_ = lock(&tx).take().map(|tx| tx.send(p.clone())), E::Output::default()).1), o));
@@ -3242,7 +3595,6 @@ impl Context {
             name: E::NAME,
             inner: Mutex::new(Some(inner)),
             called,
-            _out: std::marker::PhantomData,
           });
           Ok(Some(fast_cascade_step(&state, 0)))
         }
@@ -3302,6 +3654,27 @@ impl Context {
   #[inline(always)]
   pub fn emit<E: EventKey<Mode = SyncMode>>(&self, payload: &E::Payload) -> Result<(), AggregateError> {
     self.inner.root.events.emit_sync::<E>(self, payload).map(|_| ()).map_err(|e| *e)
+  }
+  pub fn emit_collect<E: EventKey<Mode = SyncMode>>(&self, payload: &E::Payload) -> Result<Vec<E::Output>, AggregateError> {
+    let (bus, scope) = (&self.inner.root.events, &self.inner.scope);
+    let entries = bus.load_sync_entries::<E>();
+    if bus.is_traced() {
+      bus.finish_traced_opt(scope, self.fiber().ancestor_ids(), bus.run_sync_collect::<true, E>(entries.as_deref(), scope, payload))
+    } else {
+      bus.run_sync_collect::<false, E>(entries.as_deref(), scope, payload).0
+    }
+  }
+  pub async fn serial_collect<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>) -> Result<Vec<E::Output>, AggregateError> {
+    self.parallel_collect::<E>(payload, 1).await
+  }
+  pub async fn parallel_collect<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>, concurrency: usize) -> Result<Vec<E::Output>, AggregateError> {
+    let (bus, scope) = (&self.inner.root.events, &self.inner.scope);
+    let entries = bus.merged_entries_hashed(const { hash_str_const(E::NAME) }, E::NAME);
+    if bus.is_traced() {
+      bus.finish_traced_opt(scope, self.fiber().ancestor_ids(), bus.run_async_collect::<true, E>(entries.as_deref(), scope, payload, concurrency).await)
+    } else {
+      bus.run_async_collect::<false, E>(entries.as_deref(), scope, payload, concurrency).await.0
+    }
   }
   #[inline(always)]
   pub fn emit_mut<E: EventKey<Mode = MutSyncMode>>(&self, mut payload: &mut E::Payload) -> Result<bool, AggregateError> {
@@ -3626,6 +3999,7 @@ impl EventEmitter {
     listener_priority_of[E: EventKey] => [E](handle: &Disposable) -> Option<i32>;
     report_error(err: CoreError) -> ();
     emit[E: EventKey<Mode = SyncMode>] => [E](payload: &E::Payload) -> Result<(), AggregateError>;
+    emit_collect[E: EventKey<Mode = SyncMode>] => [E](payload: &E::Payload) -> Result<Vec<E::Output>, AggregateError>;
     emit_with[E: EventKey<Mode = SyncMode>] => [E](make_payload: impl FnOnce() -> E::Payload) -> Result<(), AggregateError>;
     emit_mut[E: EventKey<Mode = MutSyncMode>] => [E](payload: &mut E::Payload) -> Result<bool, AggregateError>;
     emit_mut_with[E: EventKey<Mode = MutSyncMode>] => [E](make_payload: impl FnOnce() -> E::Payload) -> Result<Option<(E::Payload, bool)>, AggregateError>;
@@ -3638,6 +4012,8 @@ impl EventEmitter {
     emit_mut_async_with[E: EventKey<Mode = MutAsyncMode>] => [E](make_payload: impl FnOnce() -> E::Payload) -> Result<Option<(E::Payload, bool)>, CoreError>;
     emit_async_with[E: EventKey<Mode = AsyncMode>] => [E](make_payload: impl FnOnce() -> E::Payload) -> Result<(), AggregateError>;
     emit_async_parallel[E: EventKey<Mode = AsyncMode>] => [E](payload: Arc<E::Payload>, concurrency: usize) -> Result<(), AggregateError>;
+    serial_collect[E: EventKey<Mode = AsyncMode>] => [E](payload: Arc<E::Payload>) -> Result<Vec<E::Output>, AggregateError>;
+    parallel_collect[E: EventKey<Mode = AsyncMode>] => [E](payload: Arc<E::Payload>, concurrency: usize) -> Result<Vec<E::Output>, AggregateError>;
     emit_async_parallel_with[E: EventKey<Mode = AsyncMode>] => [E](make_payload: impl FnOnce() -> E::Payload, concurrency: usize) -> Result<(), AggregateError>;
     emit_async_traced[E: EventKey<Mode = AsyncMode>] => [E](payload: Arc<E::Payload>) -> DispatchReport;
     emit_async_parallel_traced[E: EventKey<Mode = AsyncMode>] => [E](payload: Arc<E::Payload>, concurrency: usize) -> DispatchReport;
@@ -3718,41 +4094,7 @@ impl<E: EventKey<Mode = MutSyncMode>> SyncDispatch<E> for MutSyncModeDispatch {
   #[inline(always)]
   fn run_fast(shard: &EventShard, snap: &HookSnap, scope: &Scope, arg: &mut &mut E::Payload) -> Option<Result<usize, Box<AggregateError>>> {
     let fast = snap.fast.as_ref()?.downcast_ref::<FastMutSync<E::Payload>>()?;
-    let (p, mut ctrl) = (&mut **arg, EventControl::default());
-    if snap.all_unscoped()
-      && TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>()
-      && let FastSlice::Many(slice) = fast
-      && let [f0, f1] = slice.as_ref()
-    {
-      let snap_ep = snap.dispose_epoch();
-      if shard.dispose_epoch.load(Ordering::Relaxed) == snap_ep {
-        let (mut errs, mut step) = (None::<Box<ErrList>>, 0u8);
-        let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
-          if let Some(e) = f0(p, &mut ctrl) {
-            EventBus::push_err(&mut errs, e);
-          }
-          step = 1;
-          if !ctrl.is_propagation_stopped()
-            && (shard.dispose_epoch.load(Ordering::Relaxed) == snap_ep || EventBus::check_entry_alive_cold(&snap.entries, 1))
-            && let Some(e) = f1(p, &mut ctrl)
-          {
-            EventBus::push_err(&mut errs, e);
-          }
-        }));
-        if let Err(panic) = res {
-          EventBus::push_err(&mut errs, CoreError::from_panic(panic, E::NAME));
-          if step == 0 && !ctrl.is_propagation_stopped() && (shard.dispose_epoch.load(Ordering::Relaxed) == snap_ep || EventBus::check_entry_alive_cold(&snap.entries, 1)) {
-            match std::panic::catch_unwind(AssertUnwindSafe(|| f1(p, &mut ctrl))) {
-              Ok(Some(e)) => EventBus::push_err(&mut errs, e),
-              Err(e) => EventBus::push_err(&mut errs, CoreError::from_panic(e, E::NAME)),
-              Ok(None) => {}
-            }
-          }
-        }
-        return Some(errs.map_or(Ok(usize::from(ctrl.is_propagation_stopped())), |e| Err(EventBus::make_agg_err(E::NAME, *e))));
-      }
-    }
-    let mut state = (p, ctrl);
+    let mut state = (&mut **arg, EventControl::default());
     let allows = |h: &HookEntry, s: &(&mut E::Payload, EventControl)| h.allows_payload(&*s.0);
     let call = |f: &TypedMutSyncEmit<E::Payload>, s: &mut (&mut E::Payload, EventControl)| f(s.0, &mut s.1);
     let stopped = |s: &(&mut E::Payload, EventControl)| s.1.is_propagation_stopped();

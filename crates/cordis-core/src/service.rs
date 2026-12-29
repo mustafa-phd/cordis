@@ -1176,17 +1176,22 @@ impl ServiceRegistryInner {
     }
     Ok((realm, adm.tls_cache_meta(ctx.fiber().id(), struct_ep, svc_ep), af.cloned()))
   }
-  fn resolve_bound_dep(af: Option<&Fiber>, name: &str, realm: RealmId) -> Result<(Arc<ServiceBinding>, SlotData, Option<ValueCheckFn>), CoreError> {
+  fn resolve_bound_dep(af: Option<&Fiber>, name: &str, realm: RealmId) -> Result<(Arc<ServiceBinding>, SlotData, HopChecks), CoreError> {
     let miss = || CoreError::NotProvided(name.to_owned());
-    let bound = af.and_then(|af| read(&af.inner.data).dependencies.get(name, realm).map(|c| Arc::clone(c.terminal()))).ok_or_else(miss)?;
-    let (slot, chk) = {
-      let val = read(&bound.val);
-      match &val.0 {
-        SlotData::Alias { .. } => return Err(miss()),
-        other => (other.clone(), val.2),
+    let chain = af.and_then(|af| read(&af.inner.data).dependencies.get(name, realm).cloned()).ok_or_else(miss)?;
+    let bound = Arc::clone(chain.terminal());
+    let (mut checks, mut clen) = ([None; MAX_ALIAS_HOPS + 1], 0usize);
+    for hop in chain.iter() {
+      if let Some(c) = read(&hop.val).2 {
+        checks[clen] = Some(c);
+        clen += 1;
       }
+    }
+    let slot = match &read(&bound.val).0 {
+      SlotData::Alias { .. } => return Err(miss()),
+      other => other.clone(),
     };
-    Ok((bound, slot, chk))
+    Ok((bound, slot, (checks, clen)))
   }
   #[inline]
   fn with_slot_and_cache<R>(&self, ctx: &Context, l: SlotLookup<'_>, f: impl FnOnce(&AnyArc, Option<ValueCheckFn>) -> Result<R, CoreError>) -> Result<Option<R>, CoreError> {
@@ -1212,9 +1217,12 @@ impl ServiceRegistryInner {
     if let Some(res) = self.with_slot_and_cache(ctx, (name, name_hash, typed, realm, ctx.inner.isolate_id, tls_meta), |val, chk| f.take().ok_or_else(miss)?(val, chk))? {
       return Ok(res);
     }
-    let (bound, slot, chk) = Self::resolve_bound_dep(af.as_ref(), name, realm)?;
+    let (bound, slot, checks) = Self::resolve_bound_dep(af.as_ref(), name, realm)?;
     let Some(val) = self.materialize_data(ctx, &bound, slot)? else { return Err(miss()) };
-    f.ok_or_else(miss)?(&val, chk)
+    if !Self::checks_pass(&checks, &val, ctx) {
+      return Err(miss());
+    }
+    f.ok_or_else(miss)?(&val, None)
   }
   async fn resolve_slot_hashed_async<T: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>) -> Result<Scoped<T>, CoreError> {
     let (realm, tls_meta, af_opt) = self.prepare_slot_lookup(ctx, name, name_hash)?;
@@ -1256,9 +1264,12 @@ impl ServiceRegistryInner {
         return Self::check_and_apply::<T, _>(ctx, name, &val, chk, |v, _| Self::to_scoped::<T>(ctx, name, v))?;
       }
     }
-    let (bound, slot, chk) = Self::resolve_bound_dep(af_opt.as_ref(), name, realm)?;
+    let (bound, slot, checks) = Self::resolve_bound_dep(af_opt.as_ref(), name, realm)?;
     let Some(val) = self.materialize_data_async(ctx, &bound, slot).await? else { return Err(miss()) };
-    Self::check_and_apply::<T, _>(ctx, name, &val, chk, |v, _| Self::to_scoped::<T>(ctx, name, v))?
+    if !Self::checks_pass(&checks, &val, ctx) {
+      return Err(miss());
+    }
+    Self::check_and_apply::<T, _>(ctx, name, &val, None, |v, _| Self::to_scoped::<T>(ctx, name, v))?
   }
   fn notify_single_service_change(&self, ctx: &Context, name: &str, realm: RealmId, mut extra_first: Option<Fiber>, extra_rest: Vec<Fiber>) {
     if self.watcher_count.load(Ordering::Acquire) != 0 {
