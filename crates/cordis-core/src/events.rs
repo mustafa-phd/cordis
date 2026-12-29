@@ -1661,20 +1661,26 @@ impl EventShard {
     drop(old_fast);
     warn
   }
-  fn after_bucket_remove(&self, name: &'static str, b: &mut ExactBucket, drops: &mut ShardDrops, rem: &mut Vec<&'static str>) -> bool {
+  fn after_bucket_remove(&self, name: &'static str, b: &mut ExactBucket, pending_keys: &mut DirtyKeys<&'static str>, has_snap: &mut bool, drops: &mut ShardDrops, rem: &mut Vec<&'static str>) -> bool {
     let empty = b.buckets.is_empty();
     self.dispose_epoch.fetch_add(1, Ordering::AcqRel);
     if let Some(slot) = &b.slot {
-      let next = if empty { Arc::clone(&EMPTY_HOOK_SNAP) } else { Arc::new(build_hook_snap(name, &b.buckets, &self.dispose_epoch)) };
-      drops.0.push(slot.snap.swap(next));
-      slot.dirty.store(false, Ordering::Release);
-    } else if b.in_snap && !empty {
-      let next = Arc::new(build_hook_snap(name, &b.buckets, &self.dispose_epoch));
-      drops.2.push(self.snap.swap(Arc::new(ShardSnap::Single(Arc::clone(&next)))));
-      drops.1.extend(self.publish_fast_single(Some(next)));
-      self.bump_version();
+      drops.0.push(slot.snap.swap(Arc::clone(&EMPTY_HOOK_SNAP)));
+      slot.dirty.store(!empty, Ordering::Release);
+      (empty && b.in_snap).then(|| rem.push(name));
+    } else if b.in_snap || (*has_snap && matches!(&**self.snap.load(), ShardSnap::Single(s) if s.topic == name)) {
+      if empty {
+        rem.push(name);
+      } else {
+        b.in_snap = false;
+        _ = pending_keys.insert(name, ());
+        self.pending_inserts.store(true, Ordering::Release);
+        drops.2.push(self.snap.swap(Arc::clone(&EMPTY_SHARD_SNAP)));
+        drops.1.extend(self.fast_single.swap(None));
+        *has_snap = false;
+        self.bump_version();
+      }
     }
-    (empty && b.in_snap).then(|| rem.push(name));
     empty
   }
   fn prune_shard_snap(&self, st: &mut ShardState, rem: &[&'static str], drops: &mut ShardDrops) {
@@ -1729,13 +1735,14 @@ impl EventShard {
   }
   fn remove_items(&self, items: &[(&'static str, i32, &HookEntry)]) -> bool {
     self.remove_with(|st, drops, rem| {
+      let ShardState { buckets, pending_keys, has_snap } = st;
       let mut hit = false;
       for &(name, prio, entry) in items {
-        if let Some(b) = st.buckets.get_mut(name)
+        if let Some(b) = buckets.get_mut(name)
           && b.buckets.remove(prio, entry).is_some()
         {
           hit = true;
-          self.after_bucket_remove(name, b, drops, rem).then(|| st.buckets.remove(name));
+          self.after_bucket_remove(name, b, pending_keys, has_snap, drops, rem).then(|| buckets.remove(name));
         }
       }
       (hit, hit)
@@ -1743,16 +1750,17 @@ impl EventShard {
   }
   fn remove_matching(&self, name: Option<&str>, mut pred: impl FnMut(&HookEntry) -> bool) -> Vec<Arc<HookEntry>> {
     self.remove_with(|st, drops, rem| {
+      let ShardState { buckets, pending_keys, has_snap } = st;
       let mut removed = Vec::new();
       if let Some(k) = name {
-        if let Some(b) = st.buckets.get_mut(k)
+        if let Some(b) = buckets.get_mut(k)
           && b.buckets.remove_where(&mut pred, &mut removed)
         {
           let dk = b.topic;
-          self.after_bucket_remove(dk, b, drops, rem).then(|| st.buckets.remove(k));
+          self.after_bucket_remove(dk, b, pending_keys, has_snap, drops, rem).then(|| buckets.remove(k));
         }
       } else {
-        st.buckets.retain_kv_mut(|&k, b| !(b.buckets.remove_where(&mut pred, &mut removed) && self.after_bucket_remove(k, b, drops, rem)) && !b.buckets.is_empty());
+        buckets.retain_kv_mut(|&k, b| !(b.buckets.remove_where(&mut pred, &mut removed) && self.after_bucket_remove(k, b, pending_keys, has_snap, drops, rem)) && !b.buckets.is_empty());
       }
       let changed = !removed.is_empty();
       (removed, changed)
