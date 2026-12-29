@@ -118,7 +118,7 @@ impl Inject {
   pub(super) fn has_required(&self) -> bool {
     self.required_count > 0
   }
-  pub(super) fn requirement(&self, name: &str) -> Option<bool> {
+  fn requirement(&self, name: &str) -> Option<bool> {
     self.find(name).map(|(r, _)| r)
   }
   pub(super) fn keys(&self) -> impl Iterator<Item = &str> {

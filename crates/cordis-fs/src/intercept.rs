@@ -145,7 +145,7 @@ fn trim_prefix_key(s: &str) -> &str {
   });
   &s[..s.trim_end_matches('/').len().max(min_len)]
 }
-pub(super) fn url_segments(url: &str) -> Option<(&str, &str, &str)> {
+fn url_segments(url: &str) -> Option<(&str, &str, &str)> {
   let (scheme, rest) = url.split_once(':')?;
   Some(if let Some(after) = rest.strip_prefix("//") {
     after.find('/').map_or((scheme, rest, ""), |s| (scheme, &rest[..2 + s], after[s + 1..].trim_end_matches('/')))
@@ -155,7 +155,7 @@ pub(super) fn url_segments(url: &str) -> Option<(&str, &str, &str)> {
     (scheme, "", rest.trim_end_matches('/'))
   })
 }
-pub(super) fn trie_segs<'a>(root_seg: &'a str, tail: &'a str) -> impl Iterator<Item = &'a str> {
+fn trie_segs<'a>(root_seg: &'a str, tail: &'a str) -> impl Iterator<Item = &'a str> {
   (!root_seg.is_empty()).then_some(root_seg).into_iter().chain((!tail.is_empty()).then(|| tail.split('/')).into_iter().flatten())
 }
 #[derive(Debug, Clone)]

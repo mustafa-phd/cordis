@@ -45,7 +45,6 @@ pub async fn writes(fs: &Fs, files: &[(&str, &str)]) {
 }
 
 #[cfg(any(feature = "memory", feature = "local"))]
-#[allow(dead_code)]
 pub fn pos_lt(items: &[String], a: &str, b: &str) {
   let pa = items.iter().position(|x| x == a).unwrap_or_else(|| panic!("missing {a} in {items:?}"));
   let pb = items.iter().position(|x| x == b).unwrap_or_else(|| panic!("missing {b} in {items:?}"));
@@ -53,7 +52,6 @@ pub fn pos_lt(items: &[String], a: &str, b: &str) {
 }
 
 #[cfg(any(feature = "memory", feature = "local"))]
-#[allow(dead_code)]
 pub async fn set_mtime(fs: &Fs, url: &str, ms: i64) {
   fs.set_times(url, FileTimes { accessed_ms: None, modified_ms: Some(ms) }).await.unwrap();
 }

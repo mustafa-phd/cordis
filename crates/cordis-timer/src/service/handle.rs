@@ -140,7 +140,7 @@ impl JobState {
       self.6.get().inspect(|n| n.notify_waiters());
     }
   }
-  pub(super) fn uncount_if_needed(&self, prev: u8, shard: Option<&Shard>) {
+  fn uncount_if_needed(&self, prev: u8, shard: Option<&Shard>) {
     ret_if!(prev & FLAG_COUNTED == 0);
     let _ = shard.map(|s| s.4.2[0].fetch_sub(1, Ordering::AcqRel)).or_else(|| self.8.upgrade().map(|s| s.4.2[0].fetch_sub(1, Ordering::AcqRel)));
   }
@@ -194,7 +194,7 @@ impl JobState {
     (f & FLAG_CANCELLED != 0) || (f & FLAG_FINISHED == 0 && self.7.is_aborted())
   }
   #[inline]
-  pub(super) fn next_run_ms(&self) -> Option<i64> {
+  fn next_run_ms(&self) -> Option<i64> {
     (self.is_active() && !self.is_paused() && !self.has_flag(FLAG_STOPPED) && !self.has_reached_max_runs())
       .then(|| self.4[0].load(Ordering::Acquire))
       .filter(|&ts| ts != NONE_TS && self.is_within_end_at(ts))

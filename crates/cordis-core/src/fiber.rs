@@ -1049,7 +1049,7 @@ impl Fiber {
       FiberState::Updating => FiberSnapshot::Updating,
     }
   }
-  pub(super) fn effect_with_entry<F: FnOnce() -> Result<Arc<EffectEntry>, CoreError>>(&self, ctx: &Context, setup: F) -> Result<Disposable, CoreError> {
+  fn effect_with_entry<F: FnOnce() -> Result<Arc<EffectEntry>, CoreError>>(&self, ctx: &Context, setup: F) -> Result<Disposable, CoreError> {
     self.assert_running_generation(ctx.generation())?;
     let entry = setup()?;
     let stale_gen = {

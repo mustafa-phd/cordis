@@ -42,7 +42,7 @@ pub(super) fn shell_bytes(s: &HeadShell) -> usize {
 pub(super) fn segs_bytes(segs: &[Seg]) -> usize {
   segs.iter().map(|s| if let Seg::Html(h) = s { h.len() } else { 0 }).fold(0usize, usize::saturating_add)
 }
-pub(super) fn take_prefix_keeping_cap(out: &mut String) -> String {
+fn take_prefix_keeping_cap(out: &mut String) -> String {
   if out.capacity() >= 512 && out.len().saturating_mul(4) <= out.capacity() {
     let s = out.as_str().to_owned();
     out.clear();
@@ -51,7 +51,7 @@ pub(super) fn take_prefix_keeping_cap(out: &mut String) -> String {
     std::mem::take(out)
   }
 }
-pub(super) fn push_seg(segs: &mut Vec<Seg>, out: &mut String, seg: Seg, budget: &mut WalkBudget) {
+fn push_seg(segs: &mut Vec<Seg>, out: &mut String, seg: Seg, budget: &mut WalkBudget) {
   if !out.is_empty() {
     budget.set_base_bytes(budget.base_bytes.saturating_add(out.len()));
     segs.push(Seg::Html(take_prefix_keeping_cap(out)));
@@ -74,7 +74,7 @@ pub(super) fn emit_slot_marker<T: TmplSink>(tmpl: &mut T, out: &mut String, pref
   let suffix = if tmpl.state().is_some_and(TemplateScanState::in_foreign) { "\"/>" } else { "\"></template>" };
   tmpl.emit_ok(out, None, false, |o| write_tpl_open(o, "cordis-s-", prefix, id, Some("data-cordis-s"), suffix));
 }
-pub(super) fn push_pend(v: &mut Vec<PendItem>, nid: &mut u64, err_fb: Option<Box<Html>>, content: SuspFut, budget: &mut WalkBudget) -> Option<u64> {
+fn push_pend(v: &mut Vec<PendItem>, nid: &mut u64, err_fb: Option<Box<Html>>, content: SuspFut, budget: &mut WalkBudget) -> Option<u64> {
   let id = alloc_slot_id(nid, budget)?;
   v.push((id, err_fb.map(|b| *b), content));
   Some(id)
@@ -89,7 +89,7 @@ pub(super) fn push_segs_front(q: &mut VecDeque<Seg>, buffered: &mut usize, segs:
   *buffered = buffered.saturating_add(segs_bytes(&segs));
   segs.into_iter().rev().for_each(|s| q.push_front(s));
 }
-pub(super) fn write_island_open_prefix(n: &str, d: Option<&ClientDirective>, mod_url: Option<&str>, o: &mut String) {
+fn write_island_open_prefix(n: &str, d: Option<&ClientDirective>, mod_url: Option<&str>, o: &mut String) {
   o.push_str("<cordis-island");
   write_attr(o, "data-cordis-island", n);
   if let Some(d) = d {

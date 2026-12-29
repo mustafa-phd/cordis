@@ -246,7 +246,7 @@ async fn resolve_one_flat_pending(src: PendingSource, fb_str: &str, cancel: Opti
     }
   }
 }
-pub(crate) async fn resolve_async_segments(seg_buf: SegBuf, ctx: &RenderContext) -> Result<String, TemplateError> {
+async fn resolve_async_segments(seg_buf: SegBuf, ctx: &RenderContext) -> Result<String, TemplateError> {
   resolve_async_segments_inner(seg_buf, ctx, true).await
 }
 #[cfg(not(target_arch = "wasm32"))]

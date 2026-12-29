@@ -540,7 +540,7 @@ fn collect_postponed_pending(state: &PostponedState, slots: &mut PostponedSlots,
 }
 
 impl StreamEngine {
-  pub(super) fn try_from_postponed(state: &PostponedState, mut slots: PostponedSlots, opts: RenderOptions, to: To) -> Result<Self, SsrError> {
+  fn try_from_postponed(state: &PostponedState, mut slots: PostponedSlots, opts: RenderOptions, to: To) -> Result<Self, SsrError> {
     check_aborted(opts.abort_signal.as_ref())?;
     state.validate()?;
     validate_bootstrap(&opts)?;
