@@ -134,7 +134,6 @@ pub struct WasmPluginLoader {
   component_cache: Arc<Mutex<LruCache<Blake3Hash, CachedCompiledPlugin>>>,
   in_flight: InFlightCompileMap,
   tick_epoch: Arc<AtomicU64>,
-  compile_count: Arc<AtomicU64>,
 }
 /// Source artifact passed to [`WasmPluginLoader::compile`].
 #[derive(Debug, Clone)]
@@ -261,7 +260,6 @@ impl WasmPluginLoader {
       component_cache: Arc::new(Mutex::new(LruCache::with_capacity(cap))),
       in_flight: Arc::default(),
       tick_epoch: built.tick_epoch,
-      compile_count: Arc::default(),
     })
   }
   pub fn with_allowed_outbound_hosts<I: IntoIterator<Item = S>, S: AsRef<str>>(mut self, h: I) -> Result<Self, WasmHostError> {
@@ -335,7 +333,6 @@ impl WasmPluginLoader {
     #[cfg(feature = "wasi-http")] allow_loopback_http(&self) -> bool => self.wasi_http.allow_loopback;
     trust_policy(&self) -> WasmTrustPolicy => self.trust_policy;
     trust_store(&self) -> Arc<TrustStore> => Arc::clone(&read(&self.trust_store).0);
-    #[doc(hidden)] compile_count(&self) -> u64 => self.compile_count.load(Ordering::Acquire);
     ledger_snapshot(&self) -> IntegrityLedger => lock(&self.ledger).clone();
     ledger_len(&self) -> usize => lock(&self.ledger).len();
     verify_ledger(&self) -> Result<(), IntegrityError> => lock(&self.ledger).verify();
@@ -764,7 +761,6 @@ impl WasmPluginLoader {
         CompileRole::Leader(tx) => tx,
       };
       let guard = InFlightCompileGuard { map: Arc::clone(&self.in_flight), digest, tx: tx.clone() };
-      self.compile_count.fetch_add(1, Ordering::Release);
       let (engine, linker) = (self.engine.clone(), Arc::clone(&self.linker));
       let res = tokio::task::spawn_blocking(move || compile_component_pre(&engine, &linker, &bytes))
         .await

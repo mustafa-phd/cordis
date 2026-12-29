@@ -2220,14 +2220,14 @@ crate::common::mt_test!(hmr_watcher_reload_without_module_root_enforces_live_tru
   hmr.register(&wasm_path, comp.clone(), man, Some(obs)).unwrap();
   mount_comp(&ctx, comp).await;
   let initial_gen = hmr.component_generation(&wasm_path).unwrap();
-  let initial_compiles = loader.compile_count();
+  let initial_ledger = loader.ledger_len();
   let mut rx = hmr.subscribe();
   let (_fs, watcher) = watch_ready(&hmr, dir.path()).await;
   // 1. Valid unchanged artifact skips Wasmtime recompilation.
   write_wasm_atomic(&wasm_path, &wasm_bytes);
   let ev_skip = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::Skipped { .. } | ReloadEvent::Reloaded { .. } | ReloadEvent::Failed { .. })).await;
   assert!(matches!(ev_skip, ReloadEvent::Skipped { ref reason, .. } if reason.contains("digest unchanged")), "got: {ev_skip:?}");
-  assert_eq!(loader.compile_count(), initial_compiles);
+  assert_eq!((loader.ledger_len(), loader.cached_component_count()), (initial_ledger, 1));
   assert_eq!(hmr.component_generation(&wasm_path).unwrap(), initial_gen);
   // 2. Live TrustStore key revocation rejects unchanged artifact and preserves active fiber.
   let mut revoked_store = TrustStore::new();

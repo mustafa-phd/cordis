@@ -1,6 +1,6 @@
 #[cfg(feature = "runtime")]
 use cordis_package_sdk::HttpResponseStream;
-use cordis_package_sdk::codec::{GuestError, INITIAL_ENCODE_CAPACITY, decode, decode_bounded, encode, encode_bounded, encode_into_bounded};
+use cordis_package_sdk::codec::{GuestError, decode, decode_bounded, encode, encode_bounded};
 #[cfg(all(feature = "runtime", feature = "std"))]
 use cordis_package_sdk::config::{MAX_CONFIG_DECODE_DEPTH, decode_wire_config};
 use cordis_package_sdk::fs::{
@@ -59,16 +59,10 @@ fn codec_bounds_presizing_and_service_constants() {
   let payload = vec![0x5Au8; 15];
   let expected = encode(&payload).unwrap();
   assert_eq!(expected.len(), 16);
-  let mut buf = vec![0xFFu8; 32];
-  encode_into_bounded(&payload, &mut buf, expected.len()).unwrap();
-  assert_eq!(buf, expected);
-  assert_eq!(encode_into_bounded(&payload, &mut buf, expected.len() - 1).unwrap_err(), GuestError::PayloadTooLarge { size: expected.len(), limit: expected.len() - 1 });
-  assert!(buf.is_empty());
-  buf.extend_from_slice(&[1, 2, 3]);
-  encode_into_bounded(&(), &mut buf, 0).unwrap();
-  assert!(buf.is_empty());
-  assert_eq!(encode_into_bounded(&1u8, &mut buf, 0).unwrap_err(), GuestError::PayloadTooLarge { size: 1, limit: 0 });
-  assert!(buf.is_empty());
+  assert_eq!(encode_bounded(&payload, expected.len()).unwrap(), expected);
+  assert_eq!(encode_bounded(&payload, expected.len() - 1).unwrap_err(), GuestError::PayloadTooLarge { size: expected.len(), limit: expected.len() - 1 });
+  assert!(encode_bounded(&(), 0).unwrap().is_empty());
+  assert_eq!(encode_bounded(&1u8, 0).unwrap_err(), GuestError::PayloadTooLarge { size: 1, limit: 0 });
   struct FailingAfterPartial;
   impl Serialize for FailingAfterPartial {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -78,12 +72,9 @@ fn codec_bounds_presizing_and_service_constants() {
       Err(serde::ser::Error::custom("partial write failure"))
     }
   }
-  let cap_before = buf.capacity();
-  let err = encode_into_bounded(&FailingAfterPartial, &mut buf, 1024).unwrap_err();
+  let err = encode_bounded(&FailingAfterPartial, 1024).unwrap_err();
   assert!(matches!(err, GuestError::Postcard(_)), "expected Postcard error, got {err:?}");
-  assert!(buf.is_empty(), "encode_into_bounded must clear partial bytes on serializer error");
-  assert!(buf.capacity() >= cap_before);
-  assert!(encode_bounded(&42u32, 1024).unwrap().capacity() >= INITIAL_ENCODE_CAPACITY);
+  assert!(encode_bounded(&42u32, 1024).unwrap().capacity() >= 64);
   assert!(encode_bounded(&42u32, 16).unwrap().capacity() >= 16);
 }
 macro_rules! check_rt { ($($v:expr;)+) => { $(assert_rt(&$v);)+ }; }

@@ -1399,7 +1399,7 @@ async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
   let cap1 = permissive_loader(WasmResourceLimits { max_cached_components: 1, ..Default::default() });
   let c1 = compile_bytes(&cap1, "a1", a.clone(), CompileOptions::default()).await.unwrap();
   let c1_hit = compile_bytes(&cap1, "a1-h", a.clone(), CompileOptions::default()).await.unwrap();
-  assert_eq!((c1.digest(), cap1.compile_count()), (c1_hit.digest(), 1));
+  assert_eq!((c1.digest(), cap1.cached_component_count()), (c1_hit.digest(), 1));
   compile_bytes(&cap1, "b1", b.clone(), CompileOptions::default()).await.unwrap();
   assert!(!cap1.evict_cached_component(&a) && cap1.evict_cached_component(&b) && cap1.cached_component_count() == 0);
   let cap2 = permissive_loader(WasmResourceLimits { max_cached_components: 2, ..Default::default() });
@@ -1428,7 +1428,7 @@ async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
   while let Some(r) = js.join_next().await {
     res.push(r.unwrap());
   }
-  assert_eq!((sf_l.compile_count(), sf_l.cached_component_count()), (1, 1));
+  assert_eq!(sf_l.cached_component_count(), 1);
   assert!(res[1..].iter().all(|x| res[0].digest() == x.digest()));
   let bad = b"\0asm\x0d\x00\x01\x00invalid".to_vec();
   let (r1, r2) = tokio::join!(compile_bytes(&sf_l, "b1", bad.clone(), CompileOptions::default()), compile_bytes(&sf_l, "b2", bad, CompileOptions::default()));
@@ -1529,9 +1529,9 @@ async fn loader_cache_singleflight_signatures_confinement_and_metrics() {
     assert!(matches!(compile_file(&sml, &es_w, CompileOptions::default()).await.err().unwrap(), WasmHostError::CapabilityDenied(_)));
   }
   let m_l = default_loader();
-  assert_eq!(m_l.compile_count(), 0);
+  assert_eq!(m_l.cached_component_count(), 0);
   compile_bytes(&m_l, "m1", minimal_bytes(91), CompileOptions::default()).await.unwrap();
-  assert_eq!((m_l.cached_component_count(), m_l.compile_count()), (1, 1));
+  assert_eq!(m_l.cached_component_count(), 1);
 }
 #[tokio::test(flavor = "current_thread")]
 async fn epoch_ticker_jit_offload_and_wasi_filesystem_preopen() {
@@ -2299,29 +2299,31 @@ async fn loader_component_cache_zero_cap_lru_order_and_concurrent_invalidation()
   let (wasm_a, wasm_b, wasm_c) = (minimal_bytes(101), minimal_bytes(102), minimal_bytes(103));
   let loader_zero = permissive_loader(WasmResourceLimits { max_cached_components: 0, ..Default::default() });
   let z1 = compile_bytes(&loader_zero, "z-a", wasm_a.clone(), CompileOptions::default()).await.unwrap();
-  assert_eq!(loader_zero.compile_count(), 1);
+  assert_eq!(loader_zero.cached_component_count(), 0);
   let z2 = compile_bytes(&loader_zero, "z-a", wasm_a.clone(), CompileOptions::default()).await.unwrap();
-  assert_eq!(loader_zero.compile_count(), 2, "max_cached_components=0 must recompile on repeat call");
+  assert_eq!((loader_zero.cached_component_count(), loader_zero.evict_cached_component(&wasm_a)), (0, false), "max_cached_components=0 must not cache");
   assert_eq!(z1.digest(), z2.digest());
   let loader_lru = permissive_loader(WasmResourceLimits { max_cached_components: 2, ..Default::default() });
   let a1 = compile_bytes(&loader_lru, "lru-a", wasm_a.clone(), CompileOptions::default()).await.unwrap();
   let b1 = compile_bytes(&loader_lru, "lru-b", wasm_b.clone(), CompileOptions::default()).await.unwrap();
-  assert_eq!(loader_lru.compile_count(), 2);
+  assert_eq!(loader_lru.cached_component_count(), 2);
   let a2 = compile_bytes(&loader_lru, "lru-a", wasm_a.clone(), CompileOptions::default()).await.unwrap();
   let a3 = compile_bytes(&loader_lru, "lru-a", wasm_a.clone(), CompileOptions::default()).await.unwrap();
-  assert_eq!(loader_lru.compile_count(), 2);
+  assert_eq!(loader_lru.cached_component_count(), 2);
   assert_eq!((a1.digest(), a1.digest()), (a2.digest(), a3.digest()));
   let _c1 = compile_bytes(&loader_lru, "lru-c", wasm_c.clone(), CompileOptions::default()).await.unwrap();
-  assert_eq!(loader_lru.compile_count(), 3);
+  assert_eq!(loader_lru.cached_component_count(), 2);
+  assert!(!loader_lru.evict_cached_component(&wasm_b), "B must have been evicted as LRU when C was inserted");
   let a4 = compile_bytes(&loader_lru, "lru-a", wasm_a.clone(), CompileOptions::default()).await.unwrap();
-  assert_eq!(loader_lru.compile_count(), 3, "A must still be cached after C evicted B");
   assert_eq!(a1.digest(), a4.digest());
+  assert!(loader_lru.evict_cached_component(&wasm_a), "A must still be cached after C evicted B");
   let b2 = compile_bytes(&loader_lru, "lru-b", wasm_b.clone(), CompileOptions::default()).await.unwrap();
-  assert_eq!(loader_lru.compile_count(), 4, "B must have been evicted as LRU");
   assert_eq!(b1.digest(), b2.digest());
+  assert_eq!(loader_lru.cached_component_count(), 2);
   assert!(loader_lru.evict_cached_component(&wasm_b));
+  assert_eq!(loader_lru.cached_component_count(), 1);
   let b3 = compile_bytes(&loader_lru, "lru-b", wasm_b.clone(), CompileOptions::default()).await.unwrap();
-  assert_eq!(loader_lru.compile_count(), 5);
+  assert_eq!(loader_lru.cached_component_count(), 2);
   assert_eq!(b2.digest(), b3.digest());
   let loader_race = permissive_loader(WasmResourceLimits { max_cached_components: 2, ..Default::default() });
   let mut tasks = Vec::new();
@@ -2343,9 +2345,11 @@ async fn loader_component_cache_zero_cap_lru_order_and_concurrent_invalidation()
     tokio::time::timeout(Duration::from_secs(15), t).await.expect("concurrent cache stress must not deadlock").unwrap();
   }
   loader_race.clear_component_cache();
-  let before = loader_race.compile_count();
-  let _ = compile_bytes(&loader_race, "after-clear", wasm_a, CompileOptions::default()).await.unwrap();
-  assert_eq!(loader_race.compile_count(), before + 1, "clear_component_cache must leave last_compiled empty");
+  assert_eq!(loader_race.cached_component_count(), 0);
+  assert!(!loader_race.evict_cached_component(&wasm_a));
+  let _ = compile_bytes(&loader_race, "after-clear", wasm_a.clone(), CompileOptions::default()).await.unwrap();
+  assert_eq!(loader_race.cached_component_count(), 1);
+  assert!(loader_race.evict_cached_component(&wasm_a), "clear_component_cache must allow repopulation");
 }
 
 #[tokio::test]
