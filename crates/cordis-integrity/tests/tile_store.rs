@@ -2578,3 +2578,41 @@ fn posix_active_tile_cache_validation_and_concurrent_reads() {
     r.join().unwrap();
   }
 }
+
+#[cfg(unix)]
+#[test]
+fn posix_active_tile_cache_miss_skips_write_lock_read() {
+  use std::os::unix::fs::PermissionsExt;
+
+  let tmp = TempDir::new("active-tile-miss-no-lock-read");
+  let store = PosixTileStore::new(tmp.path()).unwrap();
+  let hashes = tile_hashes();
+  let entries = sample_ledger_entries(TILE_WIDTH);
+
+  store.write_tile(0, 0, &hashes).unwrap();
+  store.write_data_tile(0, &entries).unwrap();
+  store.write_tile(0, 1, &hashes[..8]).unwrap();
+
+  let lock_path = tmp.path().join(".write.lock");
+  fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o000)).unwrap();
+
+  let full_prefix_res = store.read_tile(0, 0, 16);
+  let full_tile_res = store.read_tile(0, 0, TILE_WIDTH);
+  let absent_tile_res = store.read_tile(0, 99, 4);
+  let full_data_prefix_res = store.read_data_tile(0, 16);
+  let absent_data_res = store.read_data_tile(99, 4);
+  let active_wider_miss_res = store.read_tile(0, 1, 16);
+  let active_hit_res = store.read_tile(0, 1, 8);
+
+  fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+  assert_eq!(full_prefix_res.unwrap().as_deref(), Some(&hashes[..16]));
+  assert_eq!(full_tile_res.unwrap().as_deref(), Some(hashes.as_slice()));
+  assert_eq!(absent_tile_res.unwrap(), None);
+  assert_eq!(full_data_prefix_res.unwrap().as_deref(), Some(&entries[..16]));
+  assert_eq!(absent_data_res.unwrap(), None);
+  assert_eq!(active_wider_miss_res.unwrap(), None);
+  assert!(matches!(active_hit_res, Err(IntegrityError::Io { .. })));
+
+  assert_eq!(store.read_tile(0, 1, 8).unwrap().as_deref(), Some(&hashes[..8]));
+}
