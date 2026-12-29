@@ -1,0 +1,15 @@
+- id: yakumo
+  name: yakumo
+  config:
+    alias:
+      core: /packages/core
+      fs: /packages/fs/core
+      fs-*: /packages/fs/*
+      server: /packages/server/core
+      server-*: /packages/server/*
+- id: yakumo-tsc
+  name: yakumo-tsc
+- id: yakumo-esbuild
+  name: yakumo-esbuild
+- id: yakumo-vitest
+  name: yakumo-vitest

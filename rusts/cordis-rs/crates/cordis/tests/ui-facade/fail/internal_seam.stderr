@@ -1,0 +1,5 @@
+error[E0433]: cannot find `__internal` in `cordis`
+ --> tests/ui-facade/fail/internal_seam.rs:5:21
+  |
+5 |     let _ = cordis::__internal::generation_cleanup_admitted(&ctx);
+  |                     ^^^^^^^^^^ could not find `__internal` in `cordis`
