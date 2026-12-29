@@ -270,14 +270,31 @@ fn merge_dep_reqs(map: &mut BTreeMap<String, Vec<String>>, trigger: String, reqs
   let deps = map.entry(trigger).or_default();
   reqs.into_iter().for_each(|r| _ = (!deps.contains(&r)).then(|| deps.push(r)));
 }
-#[derive(Debug, Clone, Default)]
-struct SeqBounds {
+#[derive(Debug, Clone)]
+struct SeqBounds<C = Box<SchemaType>> {
   min_items: Option<usize>,
   max_items: Option<usize>,
   unique_items: bool,
-  contains: Option<Box<SchemaType>>,
+  contains: Option<C>,
   min_contains: Option<usize>,
   max_contains: Option<usize>,
+}
+impl<C> Default for SeqBounds<C> {
+  fn default() -> Self {
+    Self { min_items: None, max_items: None, unique_items: false, contains: None, min_contains: None, max_contains: None }
+  }
+}
+fn split_pn(s: SchemaType) -> (Option<Box<SchemaType>>, SchemaType) {
+  match s.into_kind() {
+    SchemaKind::PropertyNames { inner, names } => (Some(names), *inner),
+    k => (None, SchemaType::new(k)),
+  }
+}
+fn wrap_pn(inner: SchemaType, names: Option<Box<SchemaType>>) -> SchemaType {
+  match names {
+    Some(names) => SchemaType::new(SchemaKind::PropertyNames { inner: Box::new(inner), names }),
+    None => inner,
+  }
 }
 macro_rules! seq_builder_setters {
   () => {
@@ -376,7 +393,7 @@ impl ObjectBuilder {
       max_properties: self.max_properties,
       dependent_required: self.dependent_required,
     });
-    if let Some(names) = self.property_names { SchemaType::new(SchemaKind::PropertyNames { inner: Box::new(obj), names }) } else { obj }
+    wrap_pn(obj, self.property_names)
   }
 }
 impl SchemaType {
@@ -502,23 +519,17 @@ impl SchemaType {
     self
   }
   pub fn merge(self, other: Self) -> Self {
-    let (lhs_pn, mut lhs) = match self.into_kind() {
-      SchemaKind::PropertyNames { inner, names } => (Some(names), *inner),
-      s => (None, Self::new(s)),
-    };
+    let (lhs_pn, mut lhs) = split_pn(self);
     let SchemaKind::Object { fields: f, additional: a, min_properties: mn, max_properties: mx, dependent_required: d } = lhs.kind_mut() else {
-      return if let Some(names) = lhs_pn { Self::new(SchemaKind::PropertyNames { inner: Box::new(lhs), names }) } else { lhs };
+      return wrap_pn(lhs, lhs_pn);
     };
-    let (rhs_pn, rhs) = match other.into_kind() {
-      SchemaKind::PropertyNames { inner, names } => (Some(names), inner.into_kind()),
-      s => (None, s),
-    };
-    if let SchemaKind::Object { fields: rf, additional: ra, min_properties: rmn, max_properties: rmx, dependent_required: rd } = rhs {
+    let (rhs_pn, rhs) = split_pn(other);
+    if let SchemaKind::Object { fields: rf, additional: ra, min_properties: rmn, max_properties: rmx, dependent_required: rd } = rhs.into_kind() {
       f.extend(rf);
       (*a, *mn, *mx) = (ra, rmn.or(*mn), rmx.or(*mx));
       rd.into_iter().for_each(|(k, r)| merge_dep_reqs(d, k, r));
     }
-    if let Some(names) = rhs_pn.or(lhs_pn) { Self::new(SchemaKind::PropertyNames { inner: Box::new(lhs), names }) } else { lhs }
+    wrap_pn(lhs, rhs_pn.or(lhs_pn))
   }
   pub fn pick(self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
     self.filter_fields(keys, true)
@@ -625,13 +636,23 @@ impl SchemaType {
         let ev = one_of.as_ref().map(|vs| V::Array(vs.iter().cloned().map(V::String).collect()));
         push_opts(out, [("minLength", mn.map(il)), ("maxLength", mx.map(il)), ("format", format.map(|f| V::String(f.as_str().into()))), ("enum", ev)]);
       }
-      SchemaKind::Array { items: it, max_items: max, min_items: min, unique_items: unique, contains, min_contains, max_contains } => {
+      SchemaKind::Array { items: it, max_items, min_items, unique_items, contains, min_contains, max_contains } => {
         out.push(("items".into(), em.node(it, depth + 1)));
-        push_seq_bounds(out, em, depth, SeqBoundsRef { min: *min, max: *max, unique: *unique, contains: contains.as_deref(), min_contains: *min_contains, max_contains: *max_contains });
+        push_seq_bounds(
+          out,
+          em,
+          depth,
+          SeqBounds { min_items: *min_items, max_items: *max_items, unique_items: *unique_items, contains: contains.as_deref(), min_contains: *min_contains, max_contains: *max_contains },
+        );
       }
-      SchemaKind::Tuple { prefix_items, rest, min_items: min, max_items: max, unique_items: unique, contains, min_contains, max_contains } => {
+      SchemaKind::Tuple { prefix_items, rest, min_items, max_items, unique_items, contains, min_contains, max_contains } => {
         push_opts(out, [("prefixItems", Some(em.build_seq(prefix_items, depth + 1))), ("items", extra(rest.as_opt(), em))]);
-        push_seq_bounds(out, em, depth, SeqBoundsRef { min: *min, max: *max, unique: *unique, contains: contains.as_deref(), min_contains: *min_contains, max_contains: *max_contains });
+        push_seq_bounds(
+          out,
+          em,
+          depth,
+          SeqBounds { min_items: *min_items, max_items: *max_items, unique_items: *unique_items, contains: contains.as_deref(), min_contains: *min_contains, max_contains: *max_contains },
+        );
       }
       SchemaKind::Object { fields, additional, min_properties, max_properties, dependent_required: dr } => {
         let cap = fields.len().min(em.0);
@@ -725,17 +746,9 @@ impl<'a> JsonSchemaEmitter<'a> {
     ConfigValue::Array(out)
   }
 }
-struct SeqBoundsRef<'a> {
-  min: Option<usize>,
-  max: Option<usize>,
-  unique: bool,
-  contains: Option<&'a SchemaType>,
-  min_contains: Option<usize>,
-  max_contains: Option<usize>,
-}
-fn push_seq_bounds<'a>(out: &mut Vec<(String, ConfigValue)>, em: &mut JsonSchemaEmitter<'a>, depth: usize, b: SeqBoundsRef<'a>) {
+fn push_seq_bounds<'a>(out: &mut Vec<(String, ConfigValue)>, em: &mut JsonSchemaEmitter<'a>, depth: usize, b: SeqBounds<&'a SchemaType>) {
   let il = |n: usize| ConfigValue::Int(i64::try_from(n).unwrap_or(i64::MAX));
-  push_opts(out, [("minItems", b.min.map(il)), ("maxItems", b.max.map(il)), ("uniqueItems", b.unique.then_some(ConfigValue::Bool(true)))]);
+  push_opts(out, [("minItems", b.min_items.map(il)), ("maxItems", b.max_items.map(il)), ("uniqueItems", b.unique_items.then_some(ConfigValue::Bool(true)))]);
   push_opts(out, [("contains", b.contains.map(|s| em.node(s, depth + 1))), ("minContains", b.min_contains.map(il)), ("maxContains", b.max_contains.map(il))]);
 }
 #[cfg_attr(not(debug_assertions), inline(always))]
