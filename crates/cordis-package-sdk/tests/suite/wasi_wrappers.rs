@@ -1820,6 +1820,7 @@ fn wasi_http_structured_error_code_predicates_display_and_sanitized_responses() 
   assert_eq!((gt.status_code(), gt.body_text().unwrap()), (504, "timed out"));
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn wasi_http_query_decoded_repeated_keys_and_query_as() {
   use cordis_package_sdk::wasi_http::{HttpError, Request};
@@ -1939,6 +1940,7 @@ fn wasi_http_query_decoded_repeated_keys_and_query_as() {
   assert!(matches!(Request::get("/nonempty?a=1").query_as::<()>(), Err(HttpError::UrlEncoded(_))));
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn wasi_http_urlencoded_ignores_repeated_unknown_keys_and_preserves_strict_errors() {
   use cordis_package_sdk::wasi_http::{HttpError, Request};
@@ -1981,6 +1983,7 @@ fn wasi_http_urlencoded_ignores_repeated_unknown_keys_and_preserves_strict_error
   }
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn wasi_http_form_codecs_content_type_and_urlencoded_error_response() {
   use cordis_package_sdk::wasi_http::{FORM_CONTENT_TYPE, HttpError, IntoErrorResponse, IntoResponse, Method, Request};
@@ -2056,6 +2059,7 @@ fn wasi_http_form_codecs_content_type_and_urlencoded_error_response() {
   assert_eq!((via_result.status_code(), via_result.body_text().unwrap()), (400, "invalid URL-encoded request data"));
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn wasi_http_urlencoded_enforces_byte_and_pair_bounds() {
   use cordis_package_sdk::wasi_http::{HttpError, MAX_URLENCODED_BYTES, MAX_URLENCODED_PAIRS, Request};

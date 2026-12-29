@@ -1,4 +1,5 @@
 use super::rpc::WasmRpcCallerContext;
+#[cfg(feature = "bridge-http")]
 use crate::wire::services::http::{validate_http_headers_bounded, validate_outbound_http_method};
 use cordis_http::{HttpError, HttpResponse, RedirectAction, RedirectMode, RequestConfig, is_blocked_hostname_for_policy, is_blocked_ip_for_policy};
 use std::{net::IpAddr, sync::Arc, time::Duration};

@@ -318,7 +318,7 @@ pub(crate) fn validate_http_status(status: u16) -> Result<u16, String> {
   }
   Ok(status)
 }
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "bridge-http", feature = "wasi-http")))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "bridge-http"))]
 pub(crate) fn validate_outbound_http_method(method: &str) -> Result<&str, String> {
   if method.is_empty() || method.len() > MAX_HTTP_METHOD_BYTES || !is_valid_http_token(method) {
     return Err(alloc::format!("invalid HTTP method {method:?}"));
@@ -368,7 +368,7 @@ pub(crate) fn check_http_header_section_limits(count: usize, total_bytes: usize)
   }
   Ok(())
 }
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "bridge-http", feature = "bridge-server", feature = "wasi-http")))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "bridge-http", feature = "bridge-server")))]
 pub(crate) fn validate_http_headers_bounded<'a>(headers: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> Result<(), String> {
   let (mut count, mut total_bytes) = (0usize, 0usize);
   for (name, value) in headers {
