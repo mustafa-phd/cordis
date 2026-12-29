@@ -317,26 +317,21 @@ impl WasiHttpFields {
     Self { storage: FieldsStorage::Shared(arc), mutable: false, sanitized: self.sanitized }
   }
   pub(super) fn into_sanitized_entries(self, budget: &HostHeapBudget) -> wasmtime::Result<ReservedHeaderEntries> {
-    match self.storage.into_owned_or_arc() {
+    let (entries, mut reservation) = match self.storage.into_owned_or_arc() {
       Ok(mut inner) => {
-        let mut reservation = inner.reservation.take();
-        let entries = inner.into_entries(self.sanitized);
-        if !self.sanitized {
-          let kept: usize = entries.iter().map(|(k, v)| k.len().saturating_add(v.len())).sum();
-          reservation.shrink(reservation.bytes().saturating_sub(kept));
-        }
-        Ok((entries, reservation))
+        let reservation = inner.reservation.take();
+        (inner.into_entries(self.sanitized), reservation)
       }
       Err(arc) => {
-        let mut reservation = budget.try_reserve(arc.total_bytes).ok_or_else(|| wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR))?;
-        let entries = arc.snapshot_entries(!self.sanitized);
-        if !self.sanitized {
-          let kept: usize = entries.iter().map(|(k, v)| k.len().saturating_add(v.len())).sum();
-          reservation.shrink(reservation.bytes().saturating_sub(kept));
-        }
-        Ok((entries, reservation))
+        let reservation = budget.try_reserve(arc.total_bytes).ok_or_else(|| wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR))?;
+        (arc.snapshot_entries(!self.sanitized), reservation)
       }
+    };
+    if !self.sanitized {
+      let kept: usize = entries.iter().map(|(k, v)| k.len().saturating_add(v.len())).sum();
+      reservation.shrink(reservation.bytes().saturating_sub(kept));
     }
+    Ok((entries, reservation))
   }
 }
 

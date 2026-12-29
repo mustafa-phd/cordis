@@ -79,48 +79,133 @@ pub struct FieldSizePayload {
   pub field_name: Option<String>,
   pub field_size: Option<u32>,
 }
-/// Structured `wasi:http/types@0.2.0` error code.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ErrorCode {
-  DnsTimeout,
-  DnsError(DnsErrorPayload),
-  DestinationNotFound,
-  DestinationUnavailable,
-  DestinationIpProhibited,
-  DestinationIpUnroutable,
-  ConnectionRefused,
-  ConnectionTerminated,
-  ConnectionTimeout,
-  ConnectionReadTimeout,
-  ConnectionWriteTimeout,
-  ConnectionLimitReached,
-  TlsProtocolError,
-  TlsCertificateError,
-  TlsAlertReceived(TlsAlertReceivedPayload),
-  HttpRequestDenied,
-  HttpRequestLengthRequired,
-  HttpRequestBodySize(Option<u64>),
-  HttpRequestMethodInvalid,
-  HttpRequestUriInvalid,
-  HttpRequestUriTooLong,
-  HttpRequestHeaderSectionSize(Option<u32>),
-  HttpRequestHeaderSize(Option<FieldSizePayload>),
-  HttpRequestTrailerSectionSize(Option<u32>),
-  HttpRequestTrailerSize(FieldSizePayload),
-  HttpResponseIncomplete,
-  HttpResponseHeaderSectionSize(Option<u32>),
-  HttpResponseHeaderSize(FieldSizePayload),
-  HttpResponseBodySize(Option<u64>),
-  HttpResponseTrailerSectionSize(Option<u32>),
-  HttpResponseTrailerSize(FieldSizePayload),
-  HttpResponseTransferCoding(Option<String>),
-  HttpResponseContentCoding(Option<String>),
-  HttpResponseTimeout,
-  HttpUpgradeFailed,
-  HttpProtocolError,
-  LoopDetected,
-  ConfigurationError,
-  InternalError(Option<String>),
+fn write_opt_bytes(f: &mut fmt::Formatter<'_>, label: &str, n: Option<u64>) -> fmt::Result {
+  match n {
+    Some(n) => write!(f, "{label} ({n} bytes)"),
+    None => f.write_str(label),
+  }
+}
+fn write_opt_paren(f: &mut fmt::Formatter<'_>, label: &str, val: Option<&str>) -> fmt::Result {
+  match val {
+    Some(v) => write!(f, "{label} ({v})"),
+    None => f.write_str(label),
+  }
+}
+macro_rules! define_wasi_error_code {
+  (
+    unit { $($u_var:ident => $u_msg:literal),* $(,)? }
+    opt_bytes { $($b_var:ident($b_ty:ty) => $b_msg:literal),* $(,)? }
+    opt_bytes_custom { $($bc_var:ident($bc_ty:ty) => $bc_msg:literal),* $(,)? }
+    opt_paren { $($p_var:ident => $p_msg:literal),* $(,)? }
+    field_size { $($f_var:ident => $f_msg:literal),* $(,)? }
+  ) => {
+    /// Structured `wasi:http/types@0.2.0` error code.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum ErrorCode {
+      $($u_var,)*
+      $($b_var(Option<$b_ty>),)*
+      $($bc_var(Option<$bc_ty>),)*
+      $($p_var(Option<String>),)*
+      $($f_var(FieldSizePayload),)*
+      HttpRequestHeaderSize(Option<FieldSizePayload>),
+      DnsError(DnsErrorPayload),
+      TlsAlertReceived(TlsAlertReceivedPayload),
+      InternalError(Option<String>),
+    }
+    impl fmt::Display for ErrorCode {
+      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+          $(Self::$u_var => f.write_str($u_msg),)*
+          $(Self::$b_var(n) => write_opt_bytes(f, $b_msg, n.map(u64::from)),)*
+          $(Self::$bc_var(n) => write_opt_bytes(f, $bc_msg, n.map(u64::from)),)*
+          $(Self::$p_var(v) => write_opt_paren(f, $p_msg, v.as_deref()),)*
+          $(Self::$f_var(p) => write_field_size(f, $f_msg, p),)*
+          Self::HttpRequestHeaderSize(Some(p)) => write_field_size(f, "HTTP request header size limit exceeded", p),
+          Self::HttpRequestHeaderSize(None) => f.write_str("HTTP request header size limit exceeded"),
+          Self::DnsError(p) => match (&p.rcode, p.info_code) {
+            (Some(rc), Some(code)) => write!(f, "DNS error ({rc}, code {code})"),
+            (Some(rc), None) => write!(f, "DNS error ({rc})"),
+            (None, Some(code)) => write!(f, "DNS error (code {code})"),
+            (None, None) => f.write_str("DNS error"),
+          },
+          Self::TlsAlertReceived(p) => match (p.alert_id, &p.alert_message) {
+            (Some(id), Some(msg)) => write!(f, "TLS alert received ({id}: {msg})"),
+            (Some(id), None) => write!(f, "TLS alert received ({id})"),
+            (None, Some(msg)) => write!(f, "TLS alert received ({msg})"),
+            (None, None) => f.write_str("TLS alert received"),
+          },
+          Self::InternalError(Some(m)) => write!(f, "HTTP internal error: {m}"),
+          Self::InternalError(None) => f.write_str("HTTP internal error"),
+        }
+      }
+    }
+    #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
+    fn map_wit_error_code(code: &crate::wasi_http::wit::wasi::http::types::ErrorCode) -> HttpError {
+      use crate::wasi_http::wit::wasi::http::types::{ErrorCode as E, FieldSizePayload as WitFieldSize};
+      let map_fs = |p: &WitFieldSize| FieldSizePayload { field_name: p.field_name.clone(), field_size: p.field_size };
+      let lim = |l: u64| usize::try_from(l).unwrap_or(usize::MAX);
+      match code {
+        E::HttpRequestBodySize(Some(l)) => HttpError::RequestBodyTooLarge { size: lim(*l).saturating_add(1), limit: lim(*l) },
+        E::HttpRequestBodySize(None) => HttpError::PayloadTooLarge,
+        E::HttpResponseBodySize(l) => HttpError::BodyTooLarge { size: l.map_or(0, |v| lim(v).saturating_add(1)), limit: l.map_or(0, lim) },
+        $(E::$u_var => HttpError::Wasi(ErrorCode::$u_var),)*
+        $(E::$b_var(n) => HttpError::Wasi(ErrorCode::$b_var(*n)),)*
+        $(E::$p_var(s) => HttpError::Wasi(ErrorCode::$p_var(s.clone())),)*
+        $(E::$f_var(p) => HttpError::Wasi(ErrorCode::$f_var(map_fs(p))),)*
+        E::HttpRequestHeaderSize(p) => HttpError::Wasi(ErrorCode::HttpRequestHeaderSize(p.as_ref().map(map_fs))),
+        E::DnsError(p) => HttpError::Wasi(ErrorCode::DnsError(DnsErrorPayload { rcode: p.rcode.clone(), info_code: p.info_code })),
+        E::TlsAlertReceived(p) => HttpError::Wasi(ErrorCode::TlsAlertReceived(TlsAlertReceivedPayload { alert_id: p.alert_id, alert_message: p.alert_message.clone() })),
+        E::InternalError(s) => HttpError::Wasi(ErrorCode::InternalError(s.clone())),
+      }
+    }
+  };
+}
+define_wasi_error_code! {
+  unit {
+    DnsTimeout => "DNS timeout",
+    DestinationNotFound => "destination not found",
+    DestinationUnavailable => "destination unavailable",
+    DestinationIpProhibited => "destination IP prohibited",
+    DestinationIpUnroutable => "destination IP unroutable",
+    ConnectionRefused => "connection refused",
+    ConnectionTerminated => "connection terminated",
+    ConnectionTimeout => "connection timeout",
+    ConnectionReadTimeout => "connection read timeout",
+    ConnectionWriteTimeout => "connection write timeout",
+    ConnectionLimitReached => "connection limit reached",
+    TlsProtocolError => "TLS protocol error",
+    TlsCertificateError => "TLS certificate error",
+    HttpRequestDenied => "HTTP request denied",
+    HttpRequestLengthRequired => "HTTP request length required",
+    HttpRequestMethodInvalid => "HTTP request method invalid",
+    HttpRequestUriInvalid => "HTTP request URI invalid",
+    HttpRequestUriTooLong => "HTTP request URI too long",
+    HttpResponseIncomplete => "HTTP response incomplete",
+    HttpResponseTimeout => "HTTP response timeout",
+    HttpUpgradeFailed => "HTTP upgrade failed",
+    HttpProtocolError => "HTTP protocol error",
+    LoopDetected => "HTTP redirect loop detected",
+    ConfigurationError => "HTTP configuration error",
+  }
+  opt_bytes {
+    HttpRequestHeaderSectionSize(u32) => "HTTP request header section size limit exceeded",
+    HttpRequestTrailerSectionSize(u32) => "HTTP request trailer section size limit exceeded",
+    HttpResponseHeaderSectionSize(u32) => "HTTP response header section size limit exceeded",
+    HttpResponseTrailerSectionSize(u32) => "HTTP response trailer section size limit exceeded",
+  }
+  opt_bytes_custom {
+    HttpRequestBodySize(u64) => "HTTP request body size limit exceeded",
+    HttpResponseBodySize(u64) => "HTTP response body size limit exceeded",
+  }
+  opt_paren {
+    HttpResponseTransferCoding => "HTTP response transfer coding error",
+    HttpResponseContentCoding => "HTTP response content coding error",
+  }
+  field_size {
+    HttpRequestTrailerSize => "HTTP request trailer size limit exceeded",
+    HttpResponseHeaderSize => "HTTP response header size limit exceeded",
+    HttpResponseTrailerSize => "HTTP response trailer size limit exceeded",
+  }
 }
 impl ErrorCode {
   pub const fn is_timeout(&self) -> bool {
@@ -143,71 +228,6 @@ impl ErrorCode {
         | Self::HttpResponseIncomplete
         | Self::HttpResponseTimeout
     )
-  }
-}
-impl fmt::Display for ErrorCode {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match self {
-      Self::DnsTimeout => f.write_str("DNS timeout"),
-      Self::DnsError(p) => match (&p.rcode, p.info_code) {
-        (Some(rc), Some(code)) => write!(f, "DNS error ({rc}, code {code})"),
-        (Some(rc), None) => write!(f, "DNS error ({rc})"),
-        (None, Some(code)) => write!(f, "DNS error (code {code})"),
-        (None, None) => f.write_str("DNS error"),
-      },
-      Self::DestinationNotFound => f.write_str("destination not found"),
-      Self::DestinationUnavailable => f.write_str("destination unavailable"),
-      Self::DestinationIpProhibited => f.write_str("destination IP prohibited"),
-      Self::DestinationIpUnroutable => f.write_str("destination IP unroutable"),
-      Self::ConnectionRefused => f.write_str("connection refused"),
-      Self::ConnectionTerminated => f.write_str("connection terminated"),
-      Self::ConnectionTimeout => f.write_str("connection timeout"),
-      Self::ConnectionReadTimeout => f.write_str("connection read timeout"),
-      Self::ConnectionWriteTimeout => f.write_str("connection write timeout"),
-      Self::ConnectionLimitReached => f.write_str("connection limit reached"),
-      Self::TlsProtocolError => f.write_str("TLS protocol error"),
-      Self::TlsCertificateError => f.write_str("TLS certificate error"),
-      Self::TlsAlertReceived(p) => match (p.alert_id, &p.alert_message) {
-        (Some(id), Some(msg)) => write!(f, "TLS alert received ({id}: {msg})"),
-        (Some(id), None) => write!(f, "TLS alert received ({id})"),
-        (None, Some(msg)) => write!(f, "TLS alert received ({msg})"),
-        (None, None) => f.write_str("TLS alert received"),
-      },
-      Self::HttpRequestDenied => f.write_str("HTTP request denied"),
-      Self::HttpRequestLengthRequired => f.write_str("HTTP request length required"),
-      Self::HttpRequestBodySize(Some(n)) => write!(f, "HTTP request body size limit exceeded ({n} bytes)"),
-      Self::HttpRequestBodySize(None) => f.write_str("HTTP request body size limit exceeded"),
-      Self::HttpRequestMethodInvalid => f.write_str("HTTP request method invalid"),
-      Self::HttpRequestUriInvalid => f.write_str("HTTP request URI invalid"),
-      Self::HttpRequestUriTooLong => f.write_str("HTTP request URI too long"),
-      Self::HttpRequestHeaderSectionSize(Some(n)) => write!(f, "HTTP request header section size limit exceeded ({n} bytes)"),
-      Self::HttpRequestHeaderSectionSize(None) => f.write_str("HTTP request header section size limit exceeded"),
-      Self::HttpRequestHeaderSize(Some(p)) => write_field_size(f, "HTTP request header size limit exceeded", p),
-      Self::HttpRequestHeaderSize(None) => f.write_str("HTTP request header size limit exceeded"),
-      Self::HttpRequestTrailerSectionSize(Some(n)) => write!(f, "HTTP request trailer section size limit exceeded ({n} bytes)"),
-      Self::HttpRequestTrailerSectionSize(None) => f.write_str("HTTP request trailer section size limit exceeded"),
-      Self::HttpRequestTrailerSize(p) => write_field_size(f, "HTTP request trailer size limit exceeded", p),
-      Self::HttpResponseIncomplete => f.write_str("HTTP response incomplete"),
-      Self::HttpResponseHeaderSectionSize(Some(n)) => write!(f, "HTTP response header section size limit exceeded ({n} bytes)"),
-      Self::HttpResponseHeaderSectionSize(None) => f.write_str("HTTP response header section size limit exceeded"),
-      Self::HttpResponseHeaderSize(p) => write_field_size(f, "HTTP response header size limit exceeded", p),
-      Self::HttpResponseBodySize(Some(n)) => write!(f, "HTTP response body size limit exceeded ({n} bytes)"),
-      Self::HttpResponseBodySize(None) => f.write_str("HTTP response body size limit exceeded"),
-      Self::HttpResponseTrailerSectionSize(Some(n)) => write!(f, "HTTP response trailer section size limit exceeded ({n} bytes)"),
-      Self::HttpResponseTrailerSectionSize(None) => f.write_str("HTTP response trailer section size limit exceeded"),
-      Self::HttpResponseTrailerSize(p) => write_field_size(f, "HTTP response trailer size limit exceeded", p),
-      Self::HttpResponseTransferCoding(Some(c)) => write!(f, "HTTP response transfer coding error ({c})"),
-      Self::HttpResponseTransferCoding(None) => f.write_str("HTTP response transfer coding error"),
-      Self::HttpResponseContentCoding(Some(c)) => write!(f, "HTTP response content coding error ({c})"),
-      Self::HttpResponseContentCoding(None) => f.write_str("HTTP response content coding error"),
-      Self::HttpResponseTimeout => f.write_str("HTTP response timeout"),
-      Self::HttpUpgradeFailed => f.write_str("HTTP upgrade failed"),
-      Self::HttpProtocolError => f.write_str("HTTP protocol error"),
-      Self::LoopDetected => f.write_str("HTTP redirect loop detected"),
-      Self::ConfigurationError => f.write_str("HTTP configuration error"),
-      Self::InternalError(Some(m)) => write!(f, "HTTP internal error: {m}"),
-      Self::InternalError(None) => f.write_str("HTTP internal error"),
-    }
   }
 }
 fn write_field_size(f: &mut fmt::Formatter<'_>, label: &str, p: &FieldSizePayload) -> fmt::Result {
@@ -944,54 +964,8 @@ mod imp {
     let entries: Vec<(String, Vec<u8>)> = headers.iter().map(|(k, v)| (String::from(k), v.as_bytes().to_vec())).collect();
     types::Fields::from_list(&entries).map_err(|e| HttpError::InvalidHeader(format!("{e:?}")))
   }
-  fn map_field_size(p: &types::FieldSizePayload) -> FieldSizePayload {
-    FieldSizePayload { field_name: p.field_name.clone(), field_size: p.field_size }
-  }
   fn map_error_code(code: &types::ErrorCode) -> HttpError {
-    use types::ErrorCode as E;
-    let lim = |l: u64| usize::try_from(l).unwrap_or(usize::MAX);
-    match code {
-      E::HttpRequestBodySize(Some(l)) => HttpError::RequestBodyTooLarge { size: lim(*l).saturating_add(1), limit: lim(*l) },
-      E::HttpRequestBodySize(None) => HttpError::PayloadTooLarge,
-      E::HttpResponseBodySize(l) => HttpError::BodyTooLarge { size: l.map_or(0, |v| lim(v).saturating_add(1)), limit: l.map_or(0, lim) },
-      E::DnsTimeout => HttpError::Wasi(ErrorCode::DnsTimeout),
-      E::DnsError(p) => HttpError::Wasi(ErrorCode::DnsError(DnsErrorPayload { rcode: p.rcode.clone(), info_code: p.info_code })),
-      E::DestinationNotFound => HttpError::Wasi(ErrorCode::DestinationNotFound),
-      E::DestinationUnavailable => HttpError::Wasi(ErrorCode::DestinationUnavailable),
-      E::DestinationIpProhibited => HttpError::Wasi(ErrorCode::DestinationIpProhibited),
-      E::DestinationIpUnroutable => HttpError::Wasi(ErrorCode::DestinationIpUnroutable),
-      E::ConnectionRefused => HttpError::Wasi(ErrorCode::ConnectionRefused),
-      E::ConnectionTerminated => HttpError::Wasi(ErrorCode::ConnectionTerminated),
-      E::ConnectionTimeout => HttpError::Wasi(ErrorCode::ConnectionTimeout),
-      E::ConnectionReadTimeout => HttpError::Wasi(ErrorCode::ConnectionReadTimeout),
-      E::ConnectionWriteTimeout => HttpError::Wasi(ErrorCode::ConnectionWriteTimeout),
-      E::ConnectionLimitReached => HttpError::Wasi(ErrorCode::ConnectionLimitReached),
-      E::TlsProtocolError => HttpError::Wasi(ErrorCode::TlsProtocolError),
-      E::TlsCertificateError => HttpError::Wasi(ErrorCode::TlsCertificateError),
-      E::TlsAlertReceived(p) => HttpError::Wasi(ErrorCode::TlsAlertReceived(TlsAlertReceivedPayload { alert_id: p.alert_id, alert_message: p.alert_message.clone() })),
-      E::HttpRequestDenied => HttpError::Wasi(ErrorCode::HttpRequestDenied),
-      E::HttpRequestLengthRequired => HttpError::Wasi(ErrorCode::HttpRequestLengthRequired),
-      E::HttpRequestMethodInvalid => HttpError::Wasi(ErrorCode::HttpRequestMethodInvalid),
-      E::HttpRequestUriInvalid => HttpError::Wasi(ErrorCode::HttpRequestUriInvalid),
-      E::HttpRequestUriTooLong => HttpError::Wasi(ErrorCode::HttpRequestUriTooLong),
-      E::HttpRequestHeaderSectionSize(n) => HttpError::Wasi(ErrorCode::HttpRequestHeaderSectionSize(*n)),
-      E::HttpRequestHeaderSize(p) => HttpError::Wasi(ErrorCode::HttpRequestHeaderSize(p.as_ref().map(map_field_size))),
-      E::HttpRequestTrailerSectionSize(n) => HttpError::Wasi(ErrorCode::HttpRequestTrailerSectionSize(*n)),
-      E::HttpRequestTrailerSize(p) => HttpError::Wasi(ErrorCode::HttpRequestTrailerSize(map_field_size(p))),
-      E::HttpResponseIncomplete => HttpError::Wasi(ErrorCode::HttpResponseIncomplete),
-      E::HttpResponseHeaderSectionSize(n) => HttpError::Wasi(ErrorCode::HttpResponseHeaderSectionSize(*n)),
-      E::HttpResponseHeaderSize(p) => HttpError::Wasi(ErrorCode::HttpResponseHeaderSize(map_field_size(p))),
-      E::HttpResponseTrailerSectionSize(n) => HttpError::Wasi(ErrorCode::HttpResponseTrailerSectionSize(*n)),
-      E::HttpResponseTrailerSize(p) => HttpError::Wasi(ErrorCode::HttpResponseTrailerSize(map_field_size(p))),
-      E::HttpResponseTransferCoding(s) => HttpError::Wasi(ErrorCode::HttpResponseTransferCoding(s.clone())),
-      E::HttpResponseContentCoding(s) => HttpError::Wasi(ErrorCode::HttpResponseContentCoding(s.clone())),
-      E::HttpResponseTimeout => HttpError::Wasi(ErrorCode::HttpResponseTimeout),
-      E::HttpUpgradeFailed => HttpError::Wasi(ErrorCode::HttpUpgradeFailed),
-      E::HttpProtocolError => HttpError::Wasi(ErrorCode::HttpProtocolError),
-      E::LoopDetected => HttpError::Wasi(ErrorCode::LoopDetected),
-      E::ConfigurationError => HttpError::Wasi(ErrorCode::ConfigurationError),
-      E::InternalError(s) => HttpError::Wasi(ErrorCode::InternalError(s.clone())),
-    }
+    super::map_wit_error_code(code)
   }
   impl IncomingBodyStream {
     fn from_wit(is_request: bool, b: types::IncomingBody, err_msg: &str) -> Result<Self, HttpError> {

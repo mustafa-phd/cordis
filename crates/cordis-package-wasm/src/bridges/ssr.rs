@@ -84,6 +84,12 @@ enum SlotRawBody {
 fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
   if s.len() <= max_bytes { s } else { &s[..s.floor_char_boundary(max_bytes)] }
 }
+fn truncate_string(mut s: String, max_bytes: usize) -> String {
+  if s.len() > max_bytes {
+    s.truncate(s.floor_char_boundary(max_bytes));
+  }
+  s
+}
 fn escape_text_bounded(raw: &str, max_bytes: usize) -> String {
   let escaped = escape_text(raw);
   if escaped.len() <= max_bytes {
@@ -416,19 +422,9 @@ impl SsrBridge {
   }
   fn decode_fragment_body(bytes: &[u8], max_slot_bytes: usize) -> Option<(SlotRawBody, usize)> {
     match crate::decode_postcard::<SsrFragmentBody>(bytes) {
-      Ok(SsrFragmentBody::Text(mut text)) => {
-        if text.len() > max_slot_bytes {
-          text.truncate(text.floor_char_boundary(max_slot_bytes));
-        }
-        Some((SlotRawBody::Text(text), max_slot_bytes))
-      }
+      Ok(SsrFragmentBody::Text(text)) => Some((SlotRawBody::Text(truncate_string(text, max_slot_bytes)), max_slot_bytes)),
       Ok(SsrFragmentBody::Nodes(nodes)) => validate_slot_nodes(&nodes, MAX_SLOT_HTML_DEPTH, MAX_SLOT_HTML_NODES).ok().map(|()| (SlotRawBody::Nodes(nodes), max_slot_bytes)),
-      Ok(SsrFragmentBody::Error(mut err)) => {
-        if err.len() > max_slot_bytes {
-          err.truncate(err.floor_char_boundary(max_slot_bytes));
-        }
-        Some((SlotRawBody::Error(err), max_slot_bytes))
-      }
+      Ok(SsrFragmentBody::Error(err)) => Some((SlotRawBody::Error(truncate_string(err, max_slot_bytes)), max_slot_bytes)),
       Err(_) => None,
     }
   }
@@ -442,30 +438,18 @@ impl SsrBridge {
     for (source, slot) in providers.iter() {
       match source {
         StoredSlotSource::Text(text) => return Some((SlotRawBody::Text(truncate_utf8(text, max_slot_bytes).to_owned()), max_slot_bytes)),
-        StoredSlotSource::Event(event_name) => {
+        StoredSlotSource::Event(event_name) | StoredSlotSource::FragmentEvent(event_name) => {
           let Some(handle) = slot.as_ref().and_then(|s| s.get()) else {
             continue;
           };
           let Ok(bytes) = IN_SSR_RENDER.scope(true, handle.call_service_bytes(SERVICE_SSR, event_name, &req_payload)).await else {
             continue;
           };
-          if let Ok(mut text) = crate::decode_postcard::<String>(&bytes) {
-            if text.len() > max_slot_bytes {
-              text.truncate(text.floor_char_boundary(max_slot_bytes));
-            }
-            return Some((SlotRawBody::Text(text), max_slot_bytes));
+          if matches!(source, StoredSlotSource::Event(_))
+            && let Ok(text) = crate::decode_postcard::<String>(&bytes)
+          {
+            return Some((SlotRawBody::Text(truncate_string(text, max_slot_bytes)), max_slot_bytes));
           }
-          if let Some(decoded) = Self::decode_fragment_body(&bytes, max_slot_bytes) {
-            return Some(decoded);
-          }
-        }
-        StoredSlotSource::FragmentEvent(event_name) => {
-          let Some(handle) = slot.as_ref().and_then(|s| s.get()) else {
-            continue;
-          };
-          let Ok(bytes) = IN_SSR_RENDER.scope(true, handle.call_service_bytes(SERVICE_SSR, event_name, &req_payload)).await else {
-            continue;
-          };
           if let Some(decoded) = Self::decode_fragment_body(&bytes, max_slot_bytes) {
             return Some(decoded);
           }

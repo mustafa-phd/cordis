@@ -3061,3 +3061,100 @@ async fn ssr_template_helper_capability_scoping_async_handoff_reentrancy_and_slo
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[cfg(feature = "bridges")]
+#[tokio::test(start_paused = true)]
+async fn fs_write_stream_preserves_backend_io_error_and_releases_quota() {
+  use cordis_package_wasm::bridges::{WasmFsScope, fs_rpc_service};
+  use cordis_package_wasm::wire::fs::{WriteStreamChunkRequest, WriteStreamChunkResponse, WriteStreamFinishRequest, WriteStreamOpenRequest, WriteStreamOpenResponse};
+
+  let fs = cordis_fs::Fs::new();
+  let _m = fs.mount("mem:///", Arc::new(cordis_fs::MemoryFs::new())).unwrap();
+  fs.mkdir_all(url::Url::parse("mem:///sandbox/sub/dir_target/").unwrap()).await.unwrap();
+  let fs_svc = fs_rpc_service(WasmFsScope::new(fs, url::Url::parse("mem:///sandbox/").unwrap()).unwrap());
+  let limits = WasmResourceLimits { max_open_http_streams: 1, ..Default::default() };
+  let caller = WasmRpcCallerContext::for_plugin(201, Arc::new(HashSet::new()), &limits).with_fs_root(Some("sub".into()));
+
+  // Case A: writer exits with backend I/O error (IsADirectory) before write_stream_chunk.
+  let opened: WriteStreamOpenResponse = rpc_call(&fs_svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: "dir_target".into() }).await.unwrap();
+  let mut chunk_err = None;
+  for _ in 0..8 {
+    tokio::task::yield_now().await;
+    match rpc_call::<_, WriteStreamChunkResponse>(&fs_svc, &caller, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: opened.stream_id, chunk: b"hello".to_vec() }).await {
+      Ok(_) => continue,
+      Err(err) => {
+        chunk_err = Some(err);
+        break;
+      }
+    }
+  }
+  let err = if let Some(err) = chunk_err { err } else { rpc_call::<_, ()>(&fs_svc, &caller, "write_stream_finish", &WriteStreamFinishRequest { stream_id: opened.stream_id }).await.unwrap_err() };
+  assert!(!err.contains("not found"), "must surface real backend error, not 'not found': {err}");
+  assert!(!err.contains("writer closed unexpectedly"), "must surface real backend error, not generic closed message: {err}");
+
+  // Quota slot (max 1) must be released after failure.
+  let opened2: WriteStreamOpenResponse = rpc_call(&fs_svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: "dir_target".into() }).await.expect("quota slot must be released");
+  for _ in 0..8 {
+    tokio::task::yield_now().await;
+  }
+  let finish_err = rpc_call::<_, ()>(&fs_svc, &caller, "write_stream_finish", &WriteStreamFinishRequest { stream_id: opened2.stream_id }).await.unwrap_err();
+  assert!(!finish_err.contains("not found"), "finish must surface real backend error, not 'not found': {finish_err}");
+
+  // Verify a normal write stream succeeds immediately (quota slot released again).
+  let ok_open: WriteStreamOpenResponse =
+    rpc_call(&fs_svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: "ok.txt".into() }).await.expect("quota slot must be released after finish error");
+  let chunk_res: WriteStreamChunkResponse = rpc_call(&fs_svc, &caller, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: ok_open.stream_id, chunk: b"data".to_vec() }).await.unwrap();
+  assert_eq!(chunk_res.written, 4);
+  rpc_call::<_, ()>(&fs_svc, &caller, "write_stream_finish", &WriteStreamFinishRequest { stream_id: ok_open.stream_id }).await.unwrap();
+}
+
+#[cfg(feature = "bridges")]
+#[tokio::test(start_paused = true)]
+async fn fs_write_stream_preserves_timeout_error_and_releases_quota_on_finish_or_dispose() {
+  use cordis_package_wasm::bridges::{WasmFsScope, fs_rpc_service};
+  use cordis_package_wasm::wire::fs::{WriteStreamChunkRequest, WriteStreamChunkResponse, WriteStreamFinishRequest, WriteStreamOpenRequest, WriteStreamOpenResponse};
+
+  let fs = cordis_fs::Fs::new();
+  let _m = fs.mount("mem:///", Arc::new(cordis_fs::MemoryFs::new())).unwrap();
+  fs.mkdir_all(url::Url::parse("mem:///sandbox/sub/").unwrap()).await.unwrap();
+  let fs_svc = fs_rpc_service(WasmFsScope::new(fs, url::Url::parse("mem:///sandbox/").unwrap()).unwrap());
+  let limits = WasmResourceLimits { max_open_http_streams: 1, ..Default::default() };
+
+  // Case A: stream times out before finish -> write_stream_finish surfaces timeout error (not "not found") and frees quota.
+  let caller = WasmRpcCallerContext::for_plugin(202, Arc::new(HashSet::new()), &limits).with_fs_root(Some("sub".into()));
+  let opened: WriteStreamOpenResponse = rpc_call(&fs_svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: "timeout1.txt".into() }).await.unwrap();
+  tokio::time::advance(std::time::Duration::from_millis(31_000)).await;
+  for _ in 0..8 {
+    tokio::task::yield_now().await;
+  }
+  let err = rpc_call::<_, ()>(&fs_svc, &caller, "write_stream_finish", &WriteStreamFinishRequest { stream_id: opened.stream_id }).await.unwrap_err();
+  assert!(err.contains("timed out"), "expected timeout error, got: {err}");
+  assert!(!err.contains("not found"), "must not mask timeout error with 'not found': {err}");
+
+  // Case B: stream times out and caller calls write_stream_chunk -> surfaces timeout error and frees quota.
+  let opened2: WriteStreamOpenResponse =
+    rpc_call(&fs_svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: "timeout2.txt".into() }).await.expect("quota must be freed after timeout finish");
+  tokio::time::advance(std::time::Duration::from_millis(31_000)).await;
+  for _ in 0..8 {
+    tokio::task::yield_now().await;
+  }
+  let chunk_err =
+    rpc_call::<_, WriteStreamChunkResponse>(&fs_svc, &caller, "write_stream_chunk", &WriteStreamChunkRequest { stream_id: opened2.stream_id, chunk: b"late".to_vec() }).await.unwrap_err();
+  assert!(chunk_err.contains("timed out"), "expected timeout error on late chunk, got: {chunk_err}");
+
+  // Case C: stream times out and caller never calls chunk/finish/abort -> plugin fiber disposal frees quota.
+  let root = Context::new();
+  let child = root.extend();
+  let fiber_caller = WasmRpcCallerContext::for_plugin(202, Arc::new(HashSet::new()), &limits).with_fs_root(Some("sub".into())).with_context(child.clone());
+  let _opened3: WriteStreamOpenResponse =
+    rpc_call(&fs_svc, &fiber_caller, "write_stream_open", &WriteStreamOpenRequest { path: "timeout3.txt".into() }).await.expect("quota must be freed after timeout chunk");
+  tokio::time::advance(std::time::Duration::from_millis(31_000)).await;
+  for _ in 0..8 {
+    tokio::task::yield_now().await;
+  }
+  child.fiber().dispose().await.unwrap();
+  let opened4: WriteStreamOpenResponse =
+    rpc_call(&fs_svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: "after_dispose.txt".into() }).await.expect("fiber disposal must free timed-out stream quota");
+  rpc_call::<_, ()>(&fs_svc, &caller, "write_stream_finish", &WriteStreamFinishRequest { stream_id: opened4.stream_id }).await.unwrap();
+  root.fiber().dispose().await.unwrap();
+}

@@ -242,6 +242,13 @@ enum GlobalReserveErr {
   BytesLimit { next_total: usize, max: usize },
 }
 type PutBucketResult = Result<Option<KvEntry>, Result<(GlobalReserveErr, Vec<u8>), String>>;
+struct PreparedPut {
+  is_new_key: bool,
+  old_bytes: usize,
+  new_bytes: usize,
+  version: u64,
+  mutation: KvMutation,
+}
 impl KvInner {
   fn now(&self) -> Instant {
     let (offset_ms, now) = (self.clock_offset_ms.load(Ordering::Acquire), Instant::now());
@@ -398,33 +405,6 @@ impl KvInner {
   }
   fn put_into_bucket_in_mem(&self, (store, key): (&str, &str), bucket: &mut StoreBucket, value: Vec<u8>, expires_at: Option<Instant>) -> PutBucketResult {
     let new_bytes = key.len().checked_add(value.len()).ok_or_else(|| Err("kv entry byte size overflow".to_owned()))?;
-    if expires_at.is_none()
-      && let Some(existing) = bucket.entries.get_mut(key)
-    {
-      let old_bytes = key.len().saturating_add(existing.value.len());
-      let next_store_bytes = if new_bytes == old_bytes {
-        bucket.bytes
-      } else {
-        let max = self.max_bytes_per_store.load(Ordering::Acquire);
-        let next = bucket.bytes.saturating_sub(old_bytes).checked_add(new_bytes).ok_or_else(|| Err("kv store byte size overflow".to_owned()))?;
-        if next > max {
-          return Err(Err(format!("kv store {store:?} byte limit exceeded ({next} > {max} bytes)")));
-        }
-        if let Err(err) = self.try_reserve_global(0, old_bytes, new_bytes) {
-          return Err(Ok((err, value)));
-        }
-        next
-      };
-      bucket.next_version = bucket.next_version.wrapping_add(1);
-      let (version, old_had_ttl) = (bucket.next_version, existing.expires_at.is_some());
-      let displaced = std::mem::replace(existing, KvEntry { value: Arc::from(value), expires_at: None, version });
-      bucket.bytes = next_store_bytes;
-      if old_had_ttl {
-        bucket.live_ttl_entries = bucket.live_ttl_entries.saturating_sub(1);
-        bucket.maybe_compact_expiry_heap();
-      }
-      return Ok(Some(displaced));
-    }
     let (old_bytes, is_new_key) = bucket.entries.get(key).map_or((0, true), |e| (key.len().saturating_add(e.value.len()), false));
     self.check_store_quota(store, bucket, 0, usize::from(is_new_key), old_bytes, new_bytes).map_err(Err)?;
     if let Err(err) = self.try_reserve_global(usize::from(is_new_key), old_bytes, new_bytes) {
@@ -433,33 +413,46 @@ impl KvInner {
     let (_, displaced, _) = bucket.insert_entry(key, Arc::from(value), expires_at, true);
     Ok(displaced)
   }
+  fn prepare_put_mutation(
+    &self, store: &str, key: &str, g: &StoreBucket, value: Vec<u8>, cur: Instant, expires_at: Option<Instant>,
+  ) -> Result<PreparedPut, Result<(GlobalReserveErr, Vec<u8>), String>> {
+    let new_bytes = key.len().checked_add(value.len()).ok_or_else(|| Err("kv entry byte size overflow".to_owned()))?;
+    let (old_bytes, is_new_key) = g.entries.get(key).map_or((0, true), |e| (key.len().saturating_add(e.value.len()), false));
+    self.check_store_quota(store, g, 0, usize::from(is_new_key), old_bytes, new_bytes).map_err(Err)?;
+    if let Err(err) = self.try_reserve_global(usize::from(is_new_key), old_bytes, new_bytes) {
+      return Err(Ok((err, value)));
+    }
+    let version = g.next_version.wrapping_add(1);
+    let mutation = KvMutation::Put { store: store.to_owned(), key: key.to_owned(), value, expires_at_unix_ms: self.expires_at_to_unix_ms(cur, expires_at), version };
+    Ok(PreparedPut { is_new_key, old_bytes, new_bytes, version, mutation })
+  }
+  fn commit_put_with_backend(&self, slot: &BucketSlot, key: &str, expires_at: Option<Instant>, backend: &dyn KvBackend, prep: PreparedPut) -> Result<(Option<KvEntry>, u64), String> {
+    if let Err(err) = backend.apply(&prep.mutation) {
+      self.rollback_global(usize::from(prep.is_new_key), prep.old_bytes, prep.new_bytes);
+      return Err(err);
+    }
+    let KvMutation::Put { value, .. } = prep.mutation else {
+      return Err("internal kv error: expected Put mutation".to_owned());
+    };
+    let mut g = write(&slot.data);
+    let (_, displaced, _) = g.insert_entry(key, Arc::from(value), expires_at, true);
+    Ok((displaced, prep.version))
+  }
   fn put_with_backend(
     &self, (store, key): (&str, &str), slot: &BucketSlot, value: Vec<u8>, expires_at: Option<Instant>, backend: &dyn KvBackend, now: &mut Option<Instant>,
   ) -> Result<(Option<KvEntry>, u64), String> {
     let _wguard = lock(&slot.write_mu);
     let mut val_slot = Some(value);
-    let (is_new_key, old_bytes, new_bytes, version, mutation) = self.retry_in_bucket_lazy(slot, now, |g| {
-      let v_len = val_slot.as_ref().map_or(0, Vec::len);
-      let new_bytes = key.len().checked_add(v_len).ok_or_else(|| Err("kv entry byte size overflow".to_owned()))?;
-      let (old_bytes, is_new_key) = g.entries.get(key).map_or((0, true), |e| (key.len().saturating_add(e.value.len()), false));
-      self.check_store_quota(store, g, 0, usize::from(is_new_key), old_bytes, new_bytes).map_err(Err)?;
-      self.try_reserve_global(usize::from(is_new_key), old_bytes, new_bytes).map_err(Ok)?;
+    let prep = self.retry_in_bucket_lazy(slot, now, |g| {
       let cur = self.now();
-      let version = g.next_version.wrapping_add(1);
-      let mutation =
-        KvMutation::Put { store: store.to_owned(), key: key.to_owned(), value: val_slot.take().unwrap_or_default(), expires_at_unix_ms: self.expires_at_to_unix_ms(cur, expires_at), version };
-      Ok((is_new_key, old_bytes, new_bytes, version, mutation))
+      self.prepare_put_mutation(store, key, g, val_slot.take().unwrap_or_default(), cur, expires_at).map_err(|e| {
+        e.map(|(ge, r)| {
+          val_slot = Some(r);
+          ge
+        })
+      })
     })?;
-    if let Err(err) = backend.apply(&mutation) {
-      self.rollback_global(usize::from(is_new_key), old_bytes, new_bytes);
-      return Err(err);
-    }
-    let KvMutation::Put { value, .. } = mutation else {
-      unreachable!("put_with_backend always constructs KvMutation::Put");
-    };
-    let mut g = write(&slot.data);
-    let (_, displaced, _) = g.insert_entry(key, Arc::from(value), expires_at, true);
-    Ok((displaced, version))
+    self.commit_put_with_backend(slot, key, expires_at, backend, prep)
   }
   fn retry_in_bucket_lazy<T>(&self, bucket: &BucketSlot, now: &mut Option<Instant>, mut op: impl FnMut(&mut StoreBucket) -> Result<T, Result<GlobalReserveErr, String>>) -> Result<T, String> {
     for retried in [false, true] {
@@ -813,7 +806,7 @@ impl KvStore {
       let _wguard = lock(&bucket.write_mu);
       enum IncPlan {
         ZeroTtl { next: i64, delete: bool },
-        Put { next: i64, exp: Option<Instant>, is_new_key: bool, old_bytes: usize, new_bytes: usize, mutation: KvMutation },
+        Put { next: i64, exp: Option<Instant>, prep: PreparedPut },
       }
       let plan = self.inner.retry_in_bucket_lazy(&bucket, &mut now, |g| {
         let mut inner_now = None;
@@ -822,16 +815,10 @@ impl KvStore {
         if zero_ttl {
           return Ok(IncPlan::ZeroTtl { next, delete: g.entries.contains_key(key.as_str()) });
         }
-        let value = next.to_string().into_bytes();
         let exp = explicit_exp.or(existing_exp);
-        let new_bytes = key.len().checked_add(value.len()).ok_or_else(|| Err("kv entry byte size overflow".to_owned()))?;
-        let (old_bytes, is_new_key) = g.entries.get(key.as_str()).map_or((0, true), |e| (key.len().saturating_add(e.value.len()), false));
-        self.inner.check_store_quota(&store, g, 0, usize::from(is_new_key), old_bytes, new_bytes).map_err(Err)?;
-        self.inner.try_reserve_global(usize::from(is_new_key), old_bytes, new_bytes).map_err(Ok)?;
         let cur = *inner_now.get_or_insert_with(|| self.inner.now());
-        let version = g.next_version.wrapping_add(1);
-        let mutation = KvMutation::Put { store: store.clone(), key: key.clone(), value, expires_at_unix_ms: self.inner.expires_at_to_unix_ms(cur, exp), version };
-        Ok(IncPlan::Put { next, exp, is_new_key, old_bytes, new_bytes, mutation })
+        let prep = self.inner.prepare_put_mutation(&store, &key, g, next.to_string().into_bytes(), cur, exp).map_err(|e| e.map(|(ge, _)| ge))?;
+        Ok(IncPlan::Put { next, exp, prep })
       })?;
       let (next, old, removed) = match plan {
         IncPlan::ZeroTtl { next, delete } => {
@@ -841,16 +828,8 @@ impl KvStore {
           let removed = if delete { write(&bucket.data).remove_entry(&key, true) } else { None };
           (next, None, removed)
         }
-        IncPlan::Put { next, exp, is_new_key, old_bytes, new_bytes, mutation } => {
-          if let Err(err) = be.apply(&mutation) {
-            self.inner.rollback_global(usize::from(is_new_key), old_bytes, new_bytes);
-            return Err(err);
-          }
-          let KvMutation::Put { value, .. } = mutation else {
-            unreachable!("increment always constructs KvMutation::Put");
-          };
-          let mut g = write(&bucket.data);
-          let (_, displaced, _) = g.insert_entry(&key, Arc::from(value), exp, true);
+        IncPlan::Put { next, exp, prep } => {
+          let (displaced, _) = self.inner.commit_put_with_backend(&bucket, &key, exp, be.as_ref(), prep)?;
           (next, displaced, None)
         }
       };
@@ -994,7 +973,7 @@ impl KvStore {
       enum CasPlan {
         Conflict(Option<u64>),
         ZeroTtl { next_ver: u64, had_current: bool },
-        Put { is_new_key: bool, old_bytes: usize, new_bytes: usize, version: u64, mutation: KvMutation },
+        Put(PreparedPut),
       }
       let mut val_slot = Some(value);
       let plan = self.inner.retry_in_bucket_lazy(&bucket, &mut now, |g| {
@@ -1006,16 +985,13 @@ impl KvStore {
         if zero_ttl {
           return Ok(CasPlan::ZeroTtl { next_ver: g.next_version.wrapping_add(1), had_current: current_version.is_some() });
         }
-        let v_len = val_slot.as_ref().map_or(0, Vec::len);
-        let new_bytes = key.len().checked_add(v_len).ok_or_else(|| Err("kv entry byte size overflow".to_owned()))?;
-        let (old_bytes, is_new_key) = g.entries.get(key.as_str()).map_or((0, true), |e| (key.len().saturating_add(e.value.len()), false));
-        self.inner.check_store_quota(&store, g, 0, usize::from(is_new_key), old_bytes, new_bytes).map_err(Err)?;
-        self.inner.try_reserve_global(usize::from(is_new_key), old_bytes, new_bytes).map_err(Ok)?;
         let cur = *inner_now.get_or_insert_with(|| self.inner.now());
-        let version = g.next_version.wrapping_add(1);
-        let mutation =
-          KvMutation::Put { store: store.clone(), key: key.clone(), value: val_slot.take().unwrap_or_default(), expires_at_unix_ms: self.inner.expires_at_to_unix_ms(cur, expires_at), version };
-        Ok(CasPlan::Put { is_new_key, old_bytes, new_bytes, version, mutation })
+        self.inner.prepare_put_mutation(&store, &key, g, val_slot.take().unwrap_or_default(), cur, expires_at).map(CasPlan::Put).map_err(|e| {
+          e.map(|(ge, r)| {
+            val_slot = Some(r);
+            ge
+          })
+        })
       })?;
       let (result, old, removed) = match plan {
         CasPlan::Conflict(current_version) => (KvCasResult::Conflict { current_version }, None, None),
@@ -1026,16 +1002,8 @@ impl KvStore {
           g.next_version = next_ver;
           (KvCasResult::Swapped { version: next_ver }, None, removed)
         }
-        CasPlan::Put { is_new_key, old_bytes, new_bytes, version, mutation } => {
-          if let Err(err) = be.apply(&mutation) {
-            self.inner.rollback_global(usize::from(is_new_key), old_bytes, new_bytes);
-            return Err(err);
-          }
-          let KvMutation::Put { value, .. } = mutation else {
-            unreachable!("compare_and_swap always constructs KvMutation::Put");
-          };
-          let mut g = write(&bucket.data);
-          let (_, displaced, _) = g.insert_entry(&key, Arc::from(value), expires_at, true);
+        CasPlan::Put(prep) => {
+          let (displaced, version) = self.inner.commit_put_with_backend(&bucket, &key, expires_at, be.as_ref(), prep)?;
           (KvCasResult::Swapped { version }, displaced, None)
         }
       };
@@ -1627,6 +1595,7 @@ pub const DEFAULT_MAX_WAL_BYTES: u64 = 128 * 1024 * 1024;
 struct WalFileState {
   file: std::fs::File,
   file_bytes: u64,
+  bytes_since_compact: u64,
   ops_since_compact: u64,
   compact_seq: u64,
   compaction_deltas: Option<Vec<Vec<u8>>>,
@@ -1662,7 +1631,7 @@ impl PostcardWalBackend {
     }
     Ok(Self {
       path,
-      inner: Mutex::new(WalFileState { file, file_bytes, ops_since_compact: 0, compact_seq: 0, compaction_deltas: None }),
+      inner: Mutex::new(WalFileState { file, file_bytes, bytes_since_compact: 0, ops_since_compact: 0, compact_seq: 0, compaction_deltas: None }),
       compact_mu: Mutex::new(()),
       compact_threshold_bytes: AtomicU64::new(DEFAULT_WAL_COMPACT_THRESHOLD_BYTES),
       compact_threshold_ops: AtomicU64::new(DEFAULT_WAL_COMPACT_THRESHOLD_OPS),
@@ -1789,10 +1758,13 @@ impl PostcardWalBackend {
     let mut state = lock(&self.inner);
     let deltas = state.compaction_deltas.take().unwrap_or_default();
     let delta_ops = deltas.len() as u64;
+    let mut delta_bytes = 0u64;
     let finalize_res: Result<(), String> = (|| {
       for frame in &deltas {
         tmp.write_all(frame).map_err(|e| format!("failed to write KV WAL temp delta: {e}"))?;
-        written_bytes = written_bytes.saturating_add(frame.len() as u64);
+        let frame_len = frame.len() as u64;
+        written_bytes = written_bytes.saturating_add(frame_len);
+        delta_bytes = delta_bytes.saturating_add(frame_len);
       }
       tmp.flush().map_err(|e| format!("failed to flush KV WAL temp file: {e}"))?;
       if self.sync_on_write.load(Ordering::Acquire) {
@@ -1811,25 +1783,39 @@ impl PostcardWalBackend {
     })?;
     state.file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(&self.path).map_err(|e| format!("failed to reopen compacted KV WAL {}: {e}", self.path.display()))?;
     state.file_bytes = written_bytes;
+    state.bytes_since_compact = delta_bytes;
     state.ops_since_compact = delta_ops;
-    self.needs_compact.store(false, Ordering::Release);
+    let needs_compact = delta_ops >= self.compact_threshold_ops.load(Ordering::Acquire) || delta_bytes >= self.compact_threshold_bytes.load(Ordering::Acquire);
+    self.needs_compact.store(needs_compact, Ordering::Release);
     Ok(())
+  }
+  fn bump_store_version(store_versions: &mut FxHashMap<String, u64>, store: String, version: u64) {
+    let slot = store_versions.entry(store).or_insert(0);
+    if version > *slot {
+      *slot = version;
+    }
+  }
+  fn merge_loaded_state(entries: &mut FxHashMap<(String, String), KvLoadedEntry>, store_versions: &mut FxHashMap<String, u64>, state: KvLoadedState, reset: bool) {
+    if reset {
+      entries.clear();
+      store_versions.clear();
+    }
+    for (s, v) in state.store_versions {
+      Self::bump_store_version(store_versions, s, v);
+    }
+    for e in state.entries {
+      entries.insert((e.store.clone(), e.key.clone()), e);
+    }
   }
   fn apply_mutation_to_replay(entries: &mut FxHashMap<(String, String), KvLoadedEntry>, store_versions: &mut FxHashMap<String, u64>, mutation: KvMutation) {
     match mutation {
       KvMutation::Put { store, key, value, expires_at_unix_ms, version } => {
-        let ver_slot = store_versions.entry(store.clone()).or_insert(0);
-        if version > *ver_slot {
-          *ver_slot = version;
-        }
+        Self::bump_store_version(store_versions, store.clone(), version);
         entries.insert((store.clone(), key.clone()), KvLoadedEntry { store, key, value, expires_at_unix_ms, version });
       }
       KvMutation::Delete { store, key, next_version } => {
         if let Some(v) = next_version {
-          let ver_slot = store_versions.entry(store.clone()).or_insert(0);
-          if v > *ver_slot {
-            *ver_slot = v;
-          }
+          Self::bump_store_version(store_versions, store.clone(), v);
         }
         entries.remove(&(store, key));
       }
@@ -1838,9 +1824,7 @@ impl PostcardWalBackend {
         for op in ops {
           match op {
             KvBatchMutation::Put { key, value, expires_at_unix_ms, version } => {
-              if version > *ver_slot {
-                *ver_slot = version;
-              }
+              *ver_slot = (*ver_slot).max(version);
               entries.insert((store.clone(), key.clone()), KvLoadedEntry { store: store.clone(), key, value, expires_at_unix_ms, version });
             }
             KvBatchMutation::Delete { key } => {
@@ -1875,12 +1859,14 @@ impl KvBackend for PostcardWalBackend {
         state.file.sync_data().map_err(|e| format!("failed to sync KV WAL header {}: {e}", self.path.display()))?;
       }
       state.file_bytes = KV_WAL_MAGIC.len() as u64;
+      state.bytes_since_compact = 0;
       return Ok(KvLoadedState::default());
     }
     if raw.len() < KV_WAL_MAGIC.len() || &raw[..KV_WAL_MAGIC.len()] != KV_WAL_MAGIC {
       return Err(format!("corrupt KV WAL header in {}: invalid magic bytes", self.path.display()));
     }
     let mut offset = KV_WAL_MAGIC.len();
+    let mut bytes_since_compact = 0u64;
     let mut entries: FxHashMap<(String, String), KvLoadedEntry> = FxHashMap::default();
     let mut store_versions: FxHashMap<String, u64> = FxHashMap::default();
     let mut truncated = false;
@@ -1903,41 +1889,25 @@ impl KvBackend for PostcardWalBackend {
         truncated = true;
         break;
       }
+      let frame_bytes = (KV_WAL_FRAME_HDR_LEN + payload_len) as u64;
       match frame_type {
         KV_WAL_FRAME_MUTATION => match postcard::from_bytes::<KvMutation>(payload) {
-          Ok(mutation) => Self::apply_mutation_to_replay(&mut entries, &mut store_versions, mutation),
+          Ok(mutation) => {
+            Self::apply_mutation_to_replay(&mut entries, &mut store_versions, mutation);
+            bytes_since_compact = bytes_since_compact.saturating_add(frame_bytes);
+          }
           Err(_) => {
             truncated = true;
             break;
           }
         },
-        KV_WAL_FRAME_SNAPSHOT => match Self::decode_snapshot_payload(payload) {
+        KV_WAL_FRAME_SNAPSHOT | KV_WAL_FRAME_SNAPSHOT_CHUNK => match Self::decode_snapshot_payload(payload) {
           Ok(snap) => {
-            entries.clear();
-            store_versions.clear();
-            for (s, v) in snap.store_versions {
-              store_versions.insert(s, v);
+            let is_base = frame_type == KV_WAL_FRAME_SNAPSHOT;
+            if is_base {
+              bytes_since_compact = 0;
             }
-            for e in snap.entries {
-              entries.insert((e.store.clone(), e.key.clone()), e);
-            }
-          }
-          Err(_) => {
-            truncated = true;
-            break;
-          }
-        },
-        KV_WAL_FRAME_SNAPSHOT_CHUNK => match Self::decode_snapshot_payload(payload) {
-          Ok(chunk) => {
-            for (s, v) in chunk.store_versions {
-              let slot = store_versions.entry(s).or_insert(0);
-              if v > *slot {
-                *slot = v;
-              }
-            }
-            for e in chunk.entries {
-              entries.insert((e.store.clone(), e.key.clone()), e);
-            }
+            Self::merge_loaded_state(&mut entries, &mut store_versions, snap, is_base);
           }
           Err(_) => {
             truncated = true;
@@ -1958,6 +1928,7 @@ impl KvBackend for PostcardWalBackend {
       state.file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(&self.path).map_err(|e| format!("failed to reopen KV WAL {}: {e}", self.path.display()))?;
     }
     state.file_bytes = offset as u64;
+    state.bytes_since_compact = bytes_since_compact;
     Ok(KvLoadedState { entries: entries.into_values().collect(), store_versions: store_versions.into_iter().collect() })
   }
   fn apply(&self, mutation: &KvMutation) -> Result<(), String> {
@@ -1989,12 +1960,14 @@ impl KvBackend for PostcardWalBackend {
         Err(rb_err) => Err(format!("{err}; WAL rollback to {prev_len} bytes also failed: {rb_err}")),
       };
     }
-    state.file_bytes = state.file_bytes.saturating_add(frame.len() as u64);
+    let frame_len = frame.len() as u64;
+    state.file_bytes = state.file_bytes.saturating_add(frame_len);
+    state.bytes_since_compact = state.bytes_since_compact.saturating_add(frame_len);
     state.ops_since_compact = state.ops_since_compact.saturating_add(1);
     if let Some(deltas) = state.compaction_deltas.as_mut() {
       deltas.push(frame);
     }
-    if state.ops_since_compact >= self.compact_threshold_ops.load(Ordering::Acquire) || state.file_bytes >= self.compact_threshold_bytes.load(Ordering::Acquire) {
+    if state.ops_since_compact >= self.compact_threshold_ops.load(Ordering::Acquire) || state.bytes_since_compact >= self.compact_threshold_bytes.load(Ordering::Acquire) {
       self.needs_compact.store(true, Ordering::Release);
     }
     Ok(())
