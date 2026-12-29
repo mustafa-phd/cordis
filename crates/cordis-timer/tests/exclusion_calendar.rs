@@ -2,9 +2,9 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_core::Context;
-#[cfg(feature = "cron-tz")]
-use cordis_timer::CronTimeZone;
 use cordis_timer::{CronSchedule, ExclusionCalendar, MAX_CALENDAR_CRON_RULES, MAX_CALENDAR_DAILY_WINDOWS, MAX_CALENDAR_HOLIDAYS, MAX_CALENDAR_RANGES, MAX_CALENDAR_SKIP_ITERATIONS};
+#[cfg(feature = "cron-tz")]
+use cordis_timer::{CronTimeZone, DstRule, DstTransition};
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_timer::{JobOptions, MisfirePolicy, TimerSchedule, TimerService};
 #[cfg(not(target_arch = "wasm32"))]
@@ -698,4 +698,141 @@ fn calendar_wire_deserialization_bounds_and_bulk_normalization() {
   assert_eq!(decoded.ranges_ms().len(), MAX_CALENDAR_RANGES);
   assert_eq!(decoded.ranges_ms()[0], (0, 50));
   assert_eq!(decoded.ranges_ms()[MAX_CALENDAR_RANGES - 1], ((MAX_CALENDAR_RANGES as i64 - 1) * 100, (MAX_CALENDAR_RANGES as i64 - 1) * 100 + 50));
+}
+
+#[cfg(feature = "cron-tz")]
+#[test]
+fn calendar_next_exclusion_start_after_dst_fall_back() {
+  // 1. America/New_York 1-hour fall-back: 2026-11-01 02:00 EDT -> 01:00 EST at 06:00:00Z.
+  let ny = CronTimeZone::parse("America/New_York").unwrap();
+  let s1_ny = utc_ms(2026, 11, 1, 6, 0, 0);
+
+  // Repeated daily window [01:15, 01:45): ts_ms = 01:50 EDT (05:50Z) is after first pass, must find second pass at 01:15 EST (06:15Z).
+  let ny_repeat = ExclusionCalendar::new().with_timezone(ny.clone()).unwrap().exclude_daily_window(3600 + 900, 3600 + 2700).unwrap();
+  assert_eq!(ny_repeat.next_exclusion_start_after(utc_ms(2026, 11, 1, 5, 50, 0), utc_ms(2026, 11, 1, 7, 0, 0)), Some(utc_ms(2026, 11, 1, 6, 15, 0)));
+  // Boundary: limit_ms before or equal to s1_ms does not reach 06:15Z.
+  assert_eq!(ny_repeat.next_exclusion_start_after(utc_ms(2026, 11, 1, 5, 50, 0), s1_ny - 1), None);
+  assert_eq!(ny_repeat.next_exclusion_start_after(utc_ms(2026, 11, 1, 5, 50, 0), s1_ny), None);
+
+  // Window straddling transition instant [00:30, 01:30): ts_ms = 01:45 EDT (05:45Z) -> exclusion starts at s1_ny (06:00Z).
+  let ny_straddle = ExclusionCalendar::new().with_timezone(ny.clone()).unwrap().exclude_daily_window(1800, 5400).unwrap();
+  assert_eq!(ny_straddle.next_exclusion_start_after(utc_ms(2026, 11, 1, 5, 45, 0), utc_ms(2026, 11, 1, 7, 0, 0)), Some(s1_ny));
+  assert_eq!(ny_straddle.next_exclusion_start_after(utc_ms(2026, 11, 1, 5, 45, 0), s1_ny), Some(s1_ny));
+  assert_eq!(ny_straddle.next_exclusion_start_after(utc_ms(2026, 11, 1, 5, 45, 0), s1_ny - 1), None);
+
+  // Window starting at exact post_sod_sec [01:00, 01:30): returns s1_ny.
+  let ny_exact = ExclusionCalendar::new().with_timezone(ny.clone()).unwrap().exclude_daily_window(3600, 5400).unwrap();
+  assert_eq!(ny_exact.next_exclusion_start_after(utc_ms(2026, 11, 1, 5, 45, 0), utc_ms(2026, 11, 1, 7, 0, 0)), Some(s1_ny));
+
+  // Pre-transition window earlier than post-transition window: [01:40, 01:50) at 01:30 EDT (05:30Z) returns first pass 05:40Z.
+  let ny_first_wins = ExclusionCalendar::new().with_timezone(ny).unwrap().exclude_daily_window(3600 + 2400, 3600 + 3000).unwrap();
+  assert_eq!(ny_first_wins.next_exclusion_start_after(utc_ms(2026, 11, 1, 5, 30, 0), utc_ms(2026, 11, 1, 7, 0, 0)), Some(utc_ms(2026, 11, 1, 5, 40, 0)));
+
+  // 2. America/Santiago midnight fall-back: 2026-04-04 24:00 -03 -> 23:00 -04 at 2026-04-05 03:00:00Z.
+  let scl = CronTimeZone::parse("America/Santiago").unwrap();
+  let s1_scl = utc_ms(2026, 4, 5, 3, 0, 0);
+  let scl_repeat = ExclusionCalendar::new().with_timezone(scl.clone()).unwrap().exclude_daily_window(23 * 3600 + 900, 23 * 3600 + 2700).unwrap();
+  assert_eq!(scl_repeat.next_exclusion_start_after(utc_ms(2026, 4, 5, 2, 50, 0), utc_ms(2026, 4, 5, 4, 0, 0)), Some(utc_ms(2026, 4, 5, 3, 15, 0)));
+  let scl_straddle = ExclusionCalendar::new().with_timezone(scl).unwrap().exclude_daily_window(22 * 3600 + 1800, 23 * 3600 + 1800).unwrap();
+  assert_eq!(scl_straddle.next_exclusion_start_after(utc_ms(2026, 4, 5, 2, 50, 0), utc_ms(2026, 4, 5, 4, 0, 0)), Some(s1_scl));
+
+  // 3. Midnight-crossing fall-back stepping back to previous calendar day:
+  // Custom DstRule (std=UTC, dst=UTC+1) falling back on first Sunday of Nov at 00:30 +01 -> 23:30 +00 previous Saturday.
+  // For 2026-11-01 (Sun): 00:30 +01 = 2026-10-31 23:30:00Z -> 2026-10-31 23:30:00 +00 (Sat).
+  let midnight_rule =
+    DstRule::new(0, 3600, DstTransition::MonthWeekDay { month: 3, week: 2, weekday: 0, time_secs: 2 * 3600 }, DstTransition::MonthWeekDay { month: 11, week: 1, weekday: 0, time_secs: 1800 }).unwrap();
+  let midnight_tz = CronTimeZone::dst(midnight_rule);
+  let s1_mid = utc_ms(2026, 10, 31, 23, 30, 0);
+  let ts_sun_first_pass = utc_ms(2026, 10, 31, 23, 25, 0); // 2026-11-01 00:25 +01 (Sunday)
+  let limit_mid = utc_ms(2026, 11, 1, 2, 0, 0);
+
+  // Excluded weekday Saturday (6): ts is Sunday (allowed), post_day steps back to Saturday -> excluded at s1_mid.
+  let mid_sat = ExclusionCalendar::new().with_timezone(midnight_tz.clone()).unwrap().exclude_weekday(6).unwrap();
+  assert!(!mid_sat.is_excluded_ms(ts_sun_first_pass));
+  assert_eq!(mid_sat.next_exclusion_start_after(ts_sun_first_pass, limit_mid), Some(s1_mid));
+
+  // Excluded holiday 2026-10-31: ts is 2026-11-01 (allowed), post_day steps back to 2026-10-31 -> excluded at s1_mid.
+  let mid_hol = ExclusionCalendar::new().with_timezone(midnight_tz.clone()).unwrap().exclude_date(2026, 10, 31).unwrap();
+  assert!(!mid_hol.is_excluded_ms(ts_sun_first_pass));
+  assert_eq!(mid_hol.next_exclusion_start_after(ts_sun_first_pass, limit_mid), Some(s1_mid));
+
+  // Daily window [00:10, 00:20): ts is 00:25 +01 (past first pass); at s1_mid post_day is Oct 31 23:30,
+  // so post_day + 1 (Nov 1 00:10 +00 = 2026-11-01 00:10:00Z) is the repeated second pass!
+  let mid_wrap = ExclusionCalendar::new().with_timezone(midnight_tz).unwrap().exclude_daily_window(600, 1200).unwrap();
+  assert!(!mid_wrap.is_excluded_ms(ts_sun_first_pass));
+  assert_eq!(mid_wrap.next_exclusion_start_after(ts_sun_first_pass, limit_mid), Some(utc_ms(2026, 11, 1, 0, 10, 0)));
+
+  // 4. Australia/Lord_Howe 30-minute fall-back: 2026-04-05 02:00 +11:00 -> 01:30 +10:30 at 2026-04-04 15:00:00Z.
+  let lhi = CronTimeZone::parse("Australia/Lord_Howe").unwrap();
+  let s1_lhi = utc_ms(2026, 4, 4, 15, 0, 0);
+  let lhi_repeat = ExclusionCalendar::new().with_timezone(lhi.clone()).unwrap().exclude_daily_window(3600 + 2100, 3600 + 3000).unwrap();
+  assert_eq!(lhi_repeat.next_exclusion_start_after(utc_ms(2026, 4, 4, 14, 55, 0), utc_ms(2026, 4, 4, 16, 0, 0)), Some(utc_ms(2026, 4, 4, 15, 5, 0)));
+  let lhi_straddle = ExclusionCalendar::new().with_timezone(lhi).unwrap().exclude_daily_window(3600 + 900, 3600 + 2700).unwrap();
+  assert_eq!(lhi_straddle.next_exclusion_start_after(utc_ms(2026, 4, 4, 14, 55, 0), utc_ms(2026, 4, 4, 16, 0, 0)), Some(s1_lhi));
+}
+
+#[cfg(all(feature = "cron-tz", not(target_arch = "wasm32")))]
+#[tokio::test(start_paused = true)]
+async fn jitter_clamped_before_dst_fall_back_repeated_window() {
+  let ctx = Context::new();
+  let timer = TimerService;
+  let base_ms = clock_now_ms(&ctx, &timer);
+
+  // Build a DstRule (std=UTC, dst=UTC+1) whose 1-hour fall-back occurs at s1_ms = base_ms + ~10s.
+  let s1_sec = base_ms / 1_000 + 10;
+  let s1_ms = s1_sec * 1_000;
+  let s1_days = s1_sec.div_euclid(86_400);
+  let s1_sod = s1_sec.rem_euclid(86_400) as i32;
+  // Derive civil year from s1_days (Howard Hinnant's algorithm) to get 0-based day-of-year.
+  let z = s1_days + 719_468;
+  let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
+  let doe = (z - era * 146_097) as u64;
+  let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+  let y = yoe as i64 + era * 400;
+  let doy_mar = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  let mp = (5 * doy_mar + 2) / 153;
+  let month = if mp < 10 { mp + 3 } else { mp - 9 };
+  let year = y + i64::from(month <= 2);
+  let year_start = utc_ms(year, 1, 1, 0, 0, 0) / 86_400_000;
+  let doy = (s1_days - year_start) as u16;
+
+  let rule = DstRule::new(0, 3600, DstTransition::Julian0 { day: (doy + 180) % 365, time_secs: 0 }, DstTransition::Julian0 { day: doy, time_secs: s1_sod + 3600 }).unwrap();
+  let tz = CronTimeZone::dst(rule);
+  assert_eq!(tz.offset_at_utc(s1_sec - 1), 3600);
+  assert_eq!(tz.offset_at_utc(s1_sec), 0);
+
+  // Start at s1_ms - 5s (first pass, ~1h after the daily window); repeated window starts at s1_ms + 2s in second pass.
+  let start_ms = s1_ms - 5_000;
+  let excl_start = s1_ms + 2_000;
+  let win_start = (s1_sod as u32 + 2) % 86_400;
+  let win_end = (s1_sod as u32 + 1800) % 86_400;
+  let cal = Arc::new(ExclusionCalendar::new().with_timezone(tz).unwrap().exclude_daily_window(win_start, win_end).unwrap());
+  assert!(!cal.is_excluded_ms(start_ms));
+  assert!(cal.is_excluded_ms(excl_start));
+
+  let fired = Arc::new(AtomicUsize::new(0));
+  let mut handles = Vec::new();
+  for _ in 0..16 {
+    let fired_cb = Arc::clone(&fired);
+    let opts = JobOptions::new().with_start_at_ms(start_ms).with_jitter(Duration::from_secs(60)).with_exclusion_calendar(Arc::clone(&cal));
+    handles.push(
+      timer
+        .schedule_in(&ctx, TimerSchedule::After(Duration::from_millis(100)), opts, move || {
+          let fired_cb = Arc::clone(&fired_cb);
+          async move {
+            fired_cb.fetch_add(1, Ordering::SeqCst);
+          }
+        })
+        .unwrap(),
+    );
+  }
+
+  yield_n(4).await;
+  // Advance to excl_start - 1ms: ALL 16 jobs must have been clamped to fire before the repeated post-transition window!
+  tokio::time::advance(Duration::from_millis((excl_start - 1 - base_ms) as u64)).await;
+  yield_n(8).await;
+  assert_eq!(fired.load(Ordering::SeqCst), 16, "all jittered jobs must fire before repeated DST fall-back exclusion start");
+  for h in handles {
+    h.cancel();
+  }
 }

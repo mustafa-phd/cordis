@@ -522,6 +522,11 @@ impl ExclusionCalendar {
 
     let ts_sec = div_euclid_pos(ts_ms, 1_000);
     if self.excluded_weekdays != 0 || !self.holidays.is_empty() || !self.daily_windows.is_empty() {
+      #[cfg(feature = "cron-tz")]
+      let seg = self.timezone.segment_at_utc(ts_sec);
+      #[cfg(feature = "cron-tz")]
+      let off_secs = seg.map_or_else(|| self.offset_at_utc(ts_sec), |s| s.2);
+      #[cfg(not(feature = "cron-tz"))]
       let off_secs = self.offset_at_utc(ts_sec);
       if let Some(local_ms) = ts_ms.checked_add(i64::from(off_secs) * 1_000) {
         let local_day = div_euclid_pos(local_ms, MS_PER_DAY);
@@ -560,6 +565,41 @@ impl ExclusionCalendar {
             && let Some(utc) = self.local_to_utc_ms(local_target, off_secs, ts_ms)
           {
             consider(utc);
+          }
+        }
+      }
+
+      #[cfg(feature = "cron-tz")]
+      if let Some(seg) = seg
+        && seg.4 < seg.2
+        && let Some(s1_ms) = seg.1.checked_mul(1_000)
+        && s1_ms > ts_ms
+        && s1_ms <= limit_ms
+        && let Some(post_local_ms) = s1_ms.checked_add(i64::from(seg.4) * 1_000)
+      {
+        let post_day = div_euclid_pos(post_local_ms, MS_PER_DAY);
+        let post_sod_sec = ((post_local_ms - post_day * MS_PER_DAY) / 1_000) as u32;
+        let post_day_excluded =
+          (self.excluded_weekdays != 0 && (self.excluded_weekdays & (1u8 << dow_from_days(post_day))) != 0) || (!self.holidays.is_empty() && self.holidays.binary_search(&post_day).is_ok());
+        if post_day_excluded {
+          consider(s1_ms);
+        } else if !self.daily_windows.is_empty() {
+          let idx = self.daily_windows.partition_point(|&(s, _)| s <= post_sod_sec);
+          if idx > 0 && post_sod_sec < self.daily_windows[idx - 1].1 {
+            consider(s1_ms);
+          } else {
+            let min_utc = s1_ms.saturating_sub(1);
+            if let Some(&(s, _)) = self.daily_windows.get(idx)
+              && let Some(local_target) = post_day.checked_mul(MS_PER_DAY).and_then(|d| d.checked_add(i64::from(s) * 1_000))
+              && let Some(utc) = self.local_to_utc_ms(local_target, seg.4, min_utc)
+            {
+              consider(utc);
+            } else if let Some(&(s, _)) = self.daily_windows.first()
+              && let Some(local_target) = post_day.checked_add(1).and_then(|d| d.checked_mul(MS_PER_DAY)).and_then(|d| d.checked_add(i64::from(s) * 1_000))
+              && let Some(utc) = self.local_to_utc_ms(local_target, seg.4, min_utc)
+            {
+              consider(utc);
+            }
           }
         }
       }
