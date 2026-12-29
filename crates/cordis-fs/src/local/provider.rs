@@ -23,26 +23,50 @@ use std::{
   collections::VecDeque,
   io::{Seek, SeekFrom, Write},
   path::{Path, PathBuf},
-  sync::Arc,
+  sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+  },
 };
 use url::Url;
+
+struct WatcherSlotGuard {
+  counter: Option<Arc<AtomicUsize>>,
+}
+impl WatcherSlotGuard {
+  fn disarm(&mut self) -> Option<Arc<AtomicUsize>> {
+    self.counter.take()
+  }
+}
+impl Drop for WatcherSlotGuard {
+  fn drop(&mut self) {
+    if let Some(c) = self.counter.take() {
+      c.fetch_sub(1, Ordering::AcqRel);
+    }
+  }
+}
 
 #[derive(Clone)]
 pub struct LocalFs {
   roots: Arc<RootCache>,
   confined_root: Option<Arc<Path>>,
+  max_watchers: Option<usize>,
+  active_watchers: Arc<AtomicUsize>,
+  max_read_bytes: Option<u64>,
 }
 impl std::fmt::Debug for LocalFs {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     let mut ds = f.debug_struct("LocalFs");
     ds.field("cached_roots", &self.roots.len());
     self.confined_root.as_ref().map(|r| ds.field("confined_root", r));
+    self.max_watchers.as_ref().map(|m| ds.field("max_watchers", m));
+    self.max_read_bytes.as_ref().map(|m| ds.field("max_read_bytes", m));
     ds.finish()
   }
 }
 impl Default for LocalFs {
   fn default() -> Self {
-    Self { roots: Arc::new(RootCache::new()), confined_root: None }
+    Self { roots: Arc::new(RootCache::new()), confined_root: None, max_watchers: None, active_watchers: Arc::new(AtomicUsize::new(0)), max_read_bytes: None }
   }
 }
 impl LocalFs {
@@ -50,7 +74,21 @@ impl LocalFs {
     Self::default()
   }
   pub fn confined(root: impl Into<PathBuf>) -> Self {
-    Self { roots: Arc::new(RootCache::new()), confined_root: Some(Arc::from(root.into().into_boxed_path())) }
+    Self { confined_root: Some(Arc::from(root.into().into_boxed_path())), ..Self::default() }
+  }
+  pub fn with_max_watchers(mut self, max: usize) -> Self {
+    self.max_watchers = Some(max);
+    self
+  }
+  pub fn max_watchers(&self) -> Option<usize> {
+    self.max_watchers
+  }
+  pub fn with_max_read_bytes(mut self, max: u64) -> Self {
+    self.max_read_bytes = Some(max);
+    self
+  }
+  pub fn max_read_bytes(&self) -> Option<u64> {
+    self.max_read_bytes
   }
   fn merge_root(ctx_root: Option<&Arc<Path>>, fixed: &Arc<Path>) -> Arc<Path> {
     match ctx_root {
@@ -135,7 +173,24 @@ impl FsProvider for LocalFs {
     let url = watcher.url();
     let conf_root = self.watch_confinement_root(url, watcher.policy().map(Arc::as_ref))?;
     let path = to_entry_owned(to_path(url)?.0);
-    watch_path_with_root(watcher, path, conf_root.as_deref(), Some(&self.roots))
+    let mut slot = if let Some(max) = self.max_watchers {
+      self
+        .active_watchers
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| (cur < max).then_some(cur + 1))
+        .map_err(|_| fserr(FsErrorCode::Busy, url, format!("local watcher limit of {max} reached")))?;
+      WatcherSlotGuard { counter: Some(Arc::clone(&self.active_watchers)) }
+    } else {
+      WatcherSlotGuard { counter: None }
+    };
+    let disposer = watch_path_with_root(watcher, path, conf_root.as_deref(), Some(&self.roots))?;
+    if let Some(counter) = slot.disarm() {
+      Ok(Box::new(move || {
+        disposer();
+        counter.fetch_sub(1, Ordering::AcqRel);
+      }))
+    } else {
+      Ok(disposer)
+    }
   }
   fn resolve_watch_url_with_policy(&self, url: &Url, policy: Option<&FsPolicy>) -> Option<FsResult<Url>> {
     Some((|| {
@@ -152,11 +207,12 @@ impl FsProvider for LocalFs {
     Box::pin(async move { Some(fut.await) })
   }
   fn read_bytes(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<Vec<u8>>> {
+    let max_read_bytes = self.max_read_bytes;
     self.spawn_with(ctx, move |ctx, roots| {
       let (p, t) = to_path_cow(&url)?;
       assert_file(t, &url)?;
       let (mut sf, meta) = open_local(&to_entry(&p), ctx.primary_root(), Some(&roots), &url, Op::Read, SafeOpenOptions::read_only(), None)?;
-      read_to_eof_std(&mut sf, meta.len(), &url)
+      read_to_eof_std(&mut sf, meta.len(), max_read_bytes, &url)
     })
   }
   fn read(&self, url: Url, opts: ReadOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
@@ -183,7 +239,7 @@ impl FsProvider for LocalFs {
     })
   }
   fn write_bytes(&self, url: Url, data: Vec<u8>, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
-    if let Err(e) = opts.atomic.then(|| validate_write_opts(&opts, &url)).transpose() {
+    if let Err(e) = validate_write_opts(&opts, &url) {
       return ready_fut(Err(e));
     }
     self.spawn_with(ctx, move |ctx, roots| {
@@ -213,11 +269,13 @@ impl FsProvider for LocalFs {
     })
   }
   fn write(&self, url: Url, body: ByteStream, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
+    if let Err(e) = validate_write_opts(&opts, &url) {
+      return ready_fut(Err(e));
+    }
     let (roots, ctx) = (Arc::clone(&self.roots), self.effective_ctx(ctx));
     Box::pin(async move {
       let (p, t) = to_path(&url)?;
       assert_file(t, &url)?;
-      opts.atomic.then(|| validate_write_opts(&opts, &url)).transpose()?;
       let u_arc = Arc::new(url);
       if opts.atomic {
         let (op_u, o_opts) = (Arc::clone(&u_arc), opts.clone());

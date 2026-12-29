@@ -4,7 +4,7 @@ use crate::{
   BoxFuture, ByteStream, Capabilities, CompiledWatchFilter, ConditionalCapabilities, CopyOptions, DirEntry, DirEntryStream, EntryType, FileHandle, FileTimes, FsError, FsErrorCode, FsPolicy,
   FsProvider, FsResult, GlobMatcher, MAX_READ_AT_LEN, OpContext, OpenOptions, RangeCapability, ReadOptions, ReadResult, RealpathResult, Stats, SupportedOps, WalkEntry, WalkOptions, WatchDisposer,
   WatchEvent, WatchEventKind, Watcher, WriteOptions, WriteResult, bytes_stream,
-  entry::{clamp_range, validate_open_opts},
+  entry::{clamp_range, validate_open_opts, validate_write_opts},
   error::{ensure, fserr, inv_path},
   now_millis,
   path::{ensure_trailing_slash, push_encoded_path},
@@ -1142,11 +1142,15 @@ impl FsProvider for MemoryFs {
   }
   fn write_bytes(&self, url: Url, data: Vec<u8>, opts: WriteOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
     ready_fut((|| {
+      validate_write_opts(&opts, &url)?;
       ensure((data.len() as u64) <= self.inner.max_file_bytes, || size_limit_err(data.len() as u64, self.inner.max_file_bytes, &url))?;
       self.apply_write(url, data, opts)
     })())
   }
   fn write(&self, url: Url, body: ByteStream, opts: WriteOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
+    if let Err(e) = validate_write_opts(&opts, &url) {
+      return ready_fut(Err(e));
+    }
     let cap = self.inner.max_file_bytes.min(self.max_total_bytes());
     Box::pin(async move {
       let data = collect_stream_with(body, |total| ensure(total <= cap, || size_limit_err(total, cap, &url))).await?;

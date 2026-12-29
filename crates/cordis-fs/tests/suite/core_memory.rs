@@ -2324,3 +2324,34 @@ async fn memory_file_handle_set_permissions_set_times_and_unlinked_watch() {
   h.close().await.unwrap();
   watcher.dispose();
 }
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn direct_memory_write_validates_options_before_stream_collection() {
+  let mem = MemoryFs::new();
+  let ctx = OpContext::unconfined();
+  let url = Url::parse("memory:///validate/target.txt").unwrap();
+  mem.mkdir(Url::parse("memory:///validate/").unwrap(), true, &ctx).await.unwrap();
+  let wr = mem.write_bytes(url.clone(), b"original".to_vec(), WriteOptions::default(), &ctx).await.unwrap();
+  let ver = wr.version.expect("memory write version");
+
+  // Non-atomic exclusive + if_match must fail with InvalidPath and preserve original content.
+  let bad_excl = WriteOptions { exclusive: true, if_match: Some(ver.clone()), ..Default::default() };
+  assert_err!(mem.write_bytes(url.clone(), b"clobber".to_vec(), bad_excl.clone(), &ctx).await, InvalidPath);
+
+  let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let polled_flag = Arc::clone(&polled);
+  let body: cordis_fs::ByteStream = Box::pin(futures_util::stream::unfold((), move |()| {
+    polled_flag.store(true, Ordering::SeqCst);
+    std::future::ready(Some((Ok(b"clobber".to_vec()), ())))
+  }));
+  assert_err!(mem.write(url.clone(), body, bad_excl, &ctx).await, InvalidPath);
+  assert!(!polled.load(Ordering::SeqCst), "invalid WriteOptions must reject before polling stream");
+
+  // atomic + append must also fail with InvalidPath.
+  let bad_append = WriteOptions { atomic: true, append: true, ..Default::default() };
+  assert_err!(mem.write_bytes(url.clone(), b"extra".to_vec(), bad_append.clone(), &ctx).await, InvalidPath);
+  assert_err!(mem.write(url.clone(), cordis_fs::bytes_stream(b"extra".to_vec()), bad_append, &ctx).await, InvalidPath);
+
+  assert_eq!(mem.read_bytes(url, &ctx).await.unwrap(), b"original");
+}

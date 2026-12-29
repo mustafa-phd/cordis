@@ -2993,3 +2993,114 @@ async fn local_watcher_idle_disposal_debounce_flush_and_overflow() {
     wh.dispose();
   }
 }
+
+#[tokio::test]
+async fn direct_local_write_validates_options_and_preserves_existing_file() {
+  let dir = TestDir::new("direct-write-validate");
+  dir.write("existing.txt", "precious");
+  let local = LocalFs::new();
+  let ctx = OpContext::unconfined();
+  let url = dir.url("existing.txt");
+  let ver = local.stat(url.clone(), true, &ctx).await.unwrap().version.expect("local file version");
+
+  // 1. Direct non-atomic exclusive + if_match rejects with InvalidPath without draining stream or mutating file.
+  let bad_excl = WriteOptions { exclusive: true, if_match: Some(ver.clone()), ..Default::default() };
+  assert_err!(local.write_bytes(url.clone(), b"overwrite".to_vec(), bad_excl.clone(), &ctx).await, InvalidPath);
+
+  let polled = Arc::new(AtomicBool::new(false));
+  let polled_flag = Arc::clone(&polled);
+  let body: cordis_fs::ByteStream = Box::pin(futures_util::stream::unfold((), move |()| {
+    polled_flag.store(true, Ordering::SeqCst);
+    std::future::ready(Some((Ok(b"overwrite".to_vec()), ())))
+  }));
+  assert_err!(local.write(url.clone(), body, bad_excl, &ctx).await, InvalidPath);
+  assert!(!polled.load(Ordering::SeqCst), "invalid WriteOptions must reject before polling stream");
+  assert_eq!(std::fs::read_to_string(dir.join("existing.txt")).unwrap(), "precious");
+
+  // 2. Direct atomic + append rejects with InvalidPath and preserves existing file.
+  let bad_append = WriteOptions { atomic: true, append: true, ..Default::default() };
+  assert_err!(local.write_bytes(url.clone(), b"extra".to_vec(), bad_append.clone(), &ctx).await, InvalidPath);
+  assert_err!(local.write(url.clone(), cordis_fs::bytes_stream(b"extra".to_vec()), bad_append, &ctx).await, InvalidPath);
+  assert_eq!(std::fs::read_to_string(dir.join("existing.txt")).unwrap(), "precious");
+
+  // 3. Valid non-atomic exclusive write on a new file still unlinks the newly created file on stream error.
+  let new_url = dir.url("new-exclusive.txt");
+  let fail_stream =
+    |u: Url| -> cordis_fs::ByteStream { Box::pin(futures_util::stream::iter(vec![Ok(b"partial".to_vec()), Err(cordis_fs::FsError::new(FsErrorCode::Unknown, Some(u), "injected stream failure"))])) };
+  let excl_opts = WriteOptions { exclusive: true, ..Default::default() };
+  assert_err!(local.write(new_url.clone(), fail_stream(new_url.clone()), excl_opts, &ctx).await, Unknown);
+  assert!(!dir.join("new-exclusive.txt").exists(), "newly created exclusive file should be unlinked on write error");
+
+  // 4. Valid non-atomic conditional write (if_match without exclusive) leaves pre-existing file intact on stream error (not unlinked).
+  let cond_opts = WriteOptions { if_match: Some(ver), ..Default::default() };
+  assert_err!(local.write(url.clone(), fail_stream(url.clone()), cond_opts, &ctx).await, Unknown);
+  assert!(dir.join("existing.txt").exists(), "pre-existing file must not be unlinked on conditional write error");
+}
+
+#[tokio::test]
+async fn watcher_quotas_enforce_busy_in_fs_and_local_fs() {
+  let dir = TestDir::new("watcher-quotas");
+  dir.mkdir("a");
+  dir.mkdir("b");
+  dir.mkdir("c");
+
+  // 1. LocalFs::with_max_watchers(0) rejects immediately with Busy.
+  let zero_local = LocalFs::new().with_max_watchers(0);
+  assert_eq!(zero_local.max_watchers(), Some(0));
+  let w0 = Arc::new(Watcher::new(dir.url("a/"), W10));
+  assert_eq!(zero_local.watch(w0).err().expect("quota 0 must fail").code, FsErrorCode::Busy);
+
+  // 2. LocalFs::with_max_watchers(2) allows 2, rejects 3rd with Busy, frees slot on dispose.
+  let capped_local = LocalFs::new().with_max_watchers(2);
+  let w1 = Arc::new(Watcher::new(dir.url("a/"), W10));
+  let w2 = Arc::new(Watcher::new(dir.url("b/"), W10));
+  let w3 = Arc::new(Watcher::new(dir.url("c/"), W10));
+  let d1 = capped_local.watch(Arc::clone(&w1)).unwrap();
+  let d2 = capped_local.watch(Arc::clone(&w2)).unwrap();
+  assert_eq!(capped_local.watch(Arc::clone(&w3)).err().expect("3rd local watch must fail").code, FsErrorCode::Busy);
+  d1();
+  let d3 = capped_local.watch(Arc::clone(&w3)).unwrap();
+  d2();
+  d3();
+
+  // 3. Fs::with_max_watchers(2) enforces Busy and frees capacity on dispose.
+  let fs = Fs::new().with_max_watchers(2);
+  assert_eq!(fs.max_watchers(), Some(2));
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let fw1 = fs.watch_with(dir.url("a/"), W10).unwrap();
+  let fw2 = fs.watch_with(dir.url("b/"), W10).unwrap();
+  assert_eq!(fs.watch_with(dir.url("c/"), W10).err().expect("3rd Fs watch must fail").code, FsErrorCode::Busy);
+  fw1.dispose();
+  let fw3 = fs.watch_with(dir.url("c/"), W10).unwrap();
+  assert_eq!(fs.watch_with(dir.url("a/"), W10).err().expect("4th Fs watch must fail while 2 active").code, FsErrorCode::Busy);
+  fs.set_max_watchers(None);
+  assert_eq!(fs.max_watchers(), None);
+  let fw4 = fs.watch_with(dir.url("a/"), W10).unwrap();
+  fw2.dispose();
+  fw3.dispose();
+  fw4.dispose();
+}
+
+#[tokio::test]
+async fn local_fs_max_read_bytes_enforces_cap() {
+  let dir = TestDir::new("local-max-read-bytes");
+  dir.write("empty.bin", "");
+  dir.write("one.bin", "x");
+  dir.write("exact16.bin", "0123456789abcdef");
+  dir.write("over17.bin", "0123456789abcdef!");
+
+  let ctx = OpContext::unconfined();
+  let capped = LocalFs::new().with_max_read_bytes(16);
+  assert_eq!(capped.max_read_bytes(), Some(16));
+  assert_eq!(capped.read_bytes(dir.url("empty.bin"), &ctx).await.unwrap(), b"");
+  assert_eq!(capped.read_bytes(dir.url("exact16.bin"), &ctx).await.unwrap(), b"0123456789abcdef");
+  assert_err!(capped.read_bytes(dir.url("over17.bin"), &ctx).await, PermissionDenied);
+
+  let zero_cap = LocalFs::new().with_max_read_bytes(0);
+  assert_eq!(zero_cap.read_bytes(dir.url("empty.bin"), &ctx).await.unwrap(), b"");
+  assert_err!(zero_cap.read_bytes(dir.url("one.bin"), &ctx).await, PermissionDenied);
+
+  let confined_capped = LocalFs::confined(dir.path()).with_max_read_bytes(16);
+  assert_eq!(confined_capped.read_bytes(dir.url("exact16.bin"), &ctx).await.unwrap(), b"0123456789abcdef");
+  assert_err!(confined_capped.read_bytes(dir.url("over17.bin"), &ctx).await, PermissionDenied);
+}

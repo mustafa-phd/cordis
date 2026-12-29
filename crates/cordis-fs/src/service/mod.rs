@@ -168,6 +168,7 @@ fn op_ctx(root: Option<Arc<Path>>) -> OpContext {
 struct FsState {
   next_mount_id: u64,
   next_watcher_id: u64,
+  max_watchers: Option<usize>,
   mounts: UrlPrefixTrie<Mount>,
   watchers: HashMap<u64, (Weak<Watcher>, Option<u64>)>,
 }
@@ -290,7 +291,7 @@ async fn check_ver(prov: &dyn FsProvider, pref: &str, dest: &Url, exp: Option<&s
 
 impl Fs {
   fn from_base(base_url: Option<Url>) -> Self {
-    let st = FsState { next_mount_id: 1, next_watcher_id: 1, mounts: UrlPrefixTrie::default(), watchers: HashMap::new() };
+    let st = FsState { next_mount_id: 1, next_watcher_id: 1, max_watchers: None, mounts: UrlPrefixTrie::default(), watchers: HashMap::new() };
     Self { inner: Arc::new(FsInner { base_url, state: RwLock::new(st) }), base_url: None, policy: None }
   }
   pub fn new() -> Self {
@@ -298,6 +299,16 @@ impl Fs {
   }
   pub fn with_base_url(base: impl Into<PathInput>) -> FsResult<Self> {
     Ok(Self::from_base(Some(norm_base(resolve_path(base, None)?)?)))
+  }
+  pub fn with_max_watchers(self, max: usize) -> Self {
+    self.set_max_watchers(Some(max));
+    self
+  }
+  pub fn set_max_watchers(&self, max: Option<usize>) {
+    write(&self.inner.state).max_watchers = max;
+  }
+  pub fn max_watchers(&self) -> Option<usize> {
+    read(&self.inner.state).max_watchers
   }
   pub fn base_url(&self) -> Option<&Url> {
     self.base_url.as_ref().or(self.inner.base_url.as_ref())
@@ -855,15 +866,28 @@ impl Fs {
     let req_url = url.clone();
     let url = Self::resolve_watch_for_mount(mount, &url, self.policy.as_deref())?;
     let w = Arc::new(Watcher::new(url, opts).with_policy(self.policy.clone()));
-    let d = mount.provider.watch(Arc::clone(&w)).map_err(|e| self.redact_err(e, &req_url, FsPermissionSet::WATCH, "watch"))?;
-    if let Some(old) = w.set_disposer(Some(d)) {
-      return (old(), Ok(w)).1;
-    }
     let id = {
       let mut st = write(&self.inner.state);
+      if let Some(max) = st.max_watchers {
+        st.watchers.retain(|_, (weak, _)| weak.upgrade().is_some_and(|w| !w.is_closed()));
+        ensure(st.watchers.len() < max, || fserr(FsErrorCode::Busy, &req_url, format!("watcher limit of {max} reached")))?;
+      }
       let id = st.next_watcher_id;
-      (st.next_watcher_id = id.wrapping_add(1), st.watchers.insert(id, (Arc::downgrade(&w), Some(mount.id))), id).2
+      st.next_watcher_id = id.wrapping_add(1);
+      st.watchers.insert(id, (Arc::downgrade(&w), Some(mount.id)));
+      id
     };
+    let d = match mount.provider.watch(Arc::clone(&w)) {
+      Ok(d) => d,
+      Err(e) => {
+        write(&self.inner.state).watchers.remove(&id);
+        return Err(self.redact_err(e, &req_url, FsPermissionSet::WATCH, "watch"));
+      }
+    };
+    if let Some(old) = w.set_disposer(Some(d)) {
+      write(&self.inner.state).watchers.remove(&id);
+      return (old(), Ok(w)).1;
+    }
     let wi = Arc::downgrade(&self.inner);
     w.set_unregister(Some(Box::new(move || wi.upgrade().into_iter().for_each(|i| _ = write(&i.state).watchers.remove(&id))))).into_iter().for_each(|u| u());
     Ok(w)
