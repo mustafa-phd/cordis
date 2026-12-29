@@ -43,10 +43,10 @@ pub fn scan_tag_open_with(s: &str, brace_hook: Option<fn(&str) -> Option<usize>>
 fn is_attr_stop(b: u8) -> bool {
   matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C | b'=' | b'>' | b'/' | b'"' | b'\'' | b'{' | b'}')
 }
-fn is_foreign_font_breakout_attr(name: &[u8]) -> bool {
+pub(crate) fn is_foreign_font_breakout_attr(name: &[u8]) -> bool {
   matches!(name.len(), 4 | 5) && (name.eq_ignore_ascii_case(b"color") || name.eq_ignore_ascii_case(b"face") || name.eq_ignore_ascii_case(b"size"))
 }
-fn is_html_annotation_encoding(val: &[u8]) -> bool {
+pub(crate) fn is_html_annotation_encoding(val: &[u8]) -> bool {
   val.eq_ignore_ascii_case(b"text/html") || val.eq_ignore_ascii_case(b"application/xhtml+xml")
 }
 pub fn decode_entities(s: &str) -> Cow<'_, str> {
@@ -83,7 +83,7 @@ const FOREIGN_BREAKOUT_TAGS: &[&[u8]] = &[
   b"listing", b"menu", b"meta", b"nobr", b"ol", b"p", b"pre", b"ruby", b"s", b"small", b"span", b"strike", b"strong", b"sub", b"sup", b"table", b"tt", b"u", b"ul", b"var",
 ];
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TagPending {
+pub(crate) enum TagPending {
   None,
   OpenTemplate,
   OpenNs(u8),
@@ -106,7 +106,7 @@ impl TagMatch {
     if self != Self::None { self } else { f() }
   }
 }
-struct NsStack {
+pub(crate) struct NsStack {
   stack: [u8; 64],
   len: u8,
   overflow: usize,
@@ -117,13 +117,19 @@ impl Default for NsStack {
   }
 }
 impl NsStack {
+  #[inline(always)]
+  pub(crate) fn reset(&mut self) {
+    (self.len, self.overflow) = (0, 0);
+  }
   fn top(&self) -> Option<u8> {
     self.len.checked_sub(1).map(|i| self.stack[i as usize])
   }
-  fn in_foreign(&self) -> bool {
+  #[inline(always)]
+  pub(crate) fn in_foreign(&self) -> bool {
     self.overflow > 0 || self.top().is_some_and(|f| f <= 3)
   }
-  fn is_root(&self) -> bool {
+  #[inline(always)]
+  pub(crate) fn is_root(&self) -> bool {
     self.len == 0 && self.overflow == 0
   }
   fn pop_foreign(&mut self) {
@@ -192,10 +198,10 @@ impl NsStack {
       .or_else(|| top.filter(|&t| (5..=9).contains(&t)).map_or(TagMatch::None, |_| first_match(&[(b"mglyph" as &[u8], 2u8), (b"malignmark", 3)], |(t, f)| chk(t, TagPending::OpenNs(f)))))
       .or_else(|| first_match(RAW_TAGS, |rt| chk(rt.as_bytes(), TagPending::OpenRaw(rt))))
   }
-  fn hit(&self, is_open: bool, tag: &[u8]) -> TagPending {
+  pub(crate) fn hit(&self, is_open: bool, tag: &[u8]) -> TagPending {
     if let TagMatch::Hit(p) = self.classify_tag(is_open, tag, true) { p } else { TagPending::None }
   }
-  fn apply_ns_pending(&mut self, pending: TagPending, self_closing: bool, attr_matched: bool) {
+  pub(crate) fn apply_ns_pending(&mut self, pending: TagPending, self_closing: bool, attr_matched: bool) {
     match pending {
       TagPending::OpenNs(frame) if !self_closing => self.push(frame),
       TagPending::CloseNs(frame) => self.pop(frame),
@@ -652,9 +658,15 @@ fn match_foreign_attrs(pending: TagPending, attrs: &str) -> bool {
 }
 fn scan_html_data<const SKIP_TEMPLATE: bool, const VISIT_FOREIGN_AND_NOSCRIPT: bool, T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize, usize, bool) -> Option<T>) -> Option<T> {
   let (b, mut i, mut ns, mut tmpl_ns, mut foreign_tmpl) = (src.as_bytes(), 0usize, NsStack::default(), Vec::<(u8, usize)>::new(), Vec::<(u8, usize)>::new());
+  let mut foreign_raw: Option<(&'static str, u8, usize, usize)> = None;
   let prune_foreign_tmpl = |ft: &mut Vec<(u8, usize)>, ns: &NsStack| {
     while ft.last().is_some_and(|&(l, o)| (l, o) > (ns.len, ns.overflow)) {
       ft.pop();
+    }
+  };
+  let prune_foreign_raw = |fr: &mut Option<(&'static str, u8, usize, usize)>, ns: &NsStack| {
+    if fr.is_some_and(|(_, l, o, _)| (l, o) > (ns.len, ns.overflow) || !ns.in_foreign()) {
+      *fr = None;
     }
   };
   while let Some(rel) = memchr(b'<', &b[i..]) {
@@ -684,6 +696,16 @@ fn scan_html_data<const SKIP_TEMPLATE: bool, const VISIT_FOREIGN_AND_NOSCRIPT: b
         Err(TagOpenError::UnclosedQuote(_)) => attr_start + memchr(b'>', &b[attr_start..])? + 1,
         Err(_) => return None,
       };
+      if let Some((raw_tag, _, _, depth)) = &mut foreign_raw
+        && tag.eq_ignore_ascii_case(raw_tag)
+      {
+        *depth -= 1;
+        if *depth == 0 {
+          foreign_raw = None;
+        }
+        i = after;
+        continue;
+      }
       let pending = ns.hit(false, tag.as_bytes());
       if tag.eq_ignore_ascii_case("template") {
         if ns.in_foreign() && foreign_tmpl.last().is_some_and(|&(l, o)| (l, o) <= (ns.len, ns.overflow)) {
@@ -691,11 +713,14 @@ fn scan_html_data<const SKIP_TEMPLATE: bool, const VISIT_FOREIGN_AND_NOSCRIPT: b
         } else if let Some((len, ov)) = tmpl_ns.pop() {
           (ns.len, ns.overflow) = (ns.len.min(len), ns.overflow.min(ov));
           prune_foreign_tmpl(&mut foreign_tmpl, &ns);
+          prune_foreign_raw(&mut foreign_raw, &ns);
         }
       } else if pending != TagPending::None {
         ns.apply_ns_pending(pending, false, false);
         prune_foreign_tmpl(&mut foreign_tmpl, &ns);
-      } else if !ns.in_foreign()
+        prune_foreign_raw(&mut foreign_raw, &ns);
+      } else if foreign_raw.is_none()
+        && !ns.in_foreign()
         && (!SKIP_TEMPLATE || tmpl_ns.is_empty())
         && let Some(hit) = on_tag(false, tag, pos, attr_start, after - 1, false)
       {
@@ -709,23 +734,42 @@ fn scan_html_data<const SKIP_TEMPLATE: bool, const VISIT_FOREIGN_AND_NOSCRIPT: b
     if ns.in_foreign() {
       let pending = ns.hit(true, tag.as_bytes());
       let attr_hit = match_foreign_attrs(pending, attrs);
-      ns.apply_ns_pending(pending, sc, attr_hit);
-      prune_foreign_tmpl(&mut foreign_tmpl, &ns);
-      if pending != TagPending::BreakoutForeign && !(pending == TagPending::ForeignFont && attr_hit) {
-        if VISIT_FOREIGN_AND_NOSCRIPT
-          && (!SKIP_TEMPLATE || tmpl_ns.is_empty())
-          && let Some(hit) = on_tag(true, tag, pos, attr_start, attr_start + attrs.len(), sc)
-        {
-          return Some(hit);
+      let is_breakout = pending == TagPending::BreakoutForeign || (pending == TagPending::ForeignFont && attr_hit);
+      if let Some((raw_tag, _, _, depth)) = &mut foreign_raw {
+        if is_breakout {
+          ns.apply_ns_pending(pending, sc, attr_hit);
+          prune_foreign_tmpl(&mut foreign_tmpl, &ns);
+          foreign_raw = None;
+        } else {
+          if !sc && tag.eq_ignore_ascii_case(raw_tag) {
+            *depth += 1;
+          }
+          i = after;
+          continue;
         }
-        if !sc && ns.in_foreign() && tag.eq_ignore_ascii_case("template") {
-          foreign_tmpl.push((ns.len, ns.overflow));
+      } else {
+        ns.apply_ns_pending(pending, sc, attr_hit);
+        prune_foreign_tmpl(&mut foreign_tmpl, &ns);
+        if !is_breakout {
+          if VISIT_FOREIGN_AND_NOSCRIPT
+            && (!SKIP_TEMPLATE || tmpl_ns.is_empty())
+            && let Some(hit) = on_tag(true, tag, pos, attr_start, attr_start + attrs.len(), sc)
+          {
+            return Some(hit);
+          }
+          if !sc && ns.in_foreign() && tag.eq_ignore_ascii_case("template") {
+            foreign_tmpl.push((ns.len, ns.overflow));
+          }
+          if VISIT_FOREIGN_AND_NOSCRIPT && !sc {
+            if tag.eq_ignore_ascii_case("script") {
+              foreign_raw = Some(("script", ns.len, ns.overflow, 1));
+            } else if tag.eq_ignore_ascii_case("style") {
+              foreign_raw = Some(("style", ns.len, ns.overflow, 1));
+            }
+          }
+          i = after;
+          continue;
         }
-        i = after;
-        if VISIT_FOREIGN_AND_NOSCRIPT && !sc && (tag.eq_ignore_ascii_case("script") || tag.eq_ignore_ascii_case("style")) {
-          i += find_raw_tag_close(&src[after..], tag)?.1;
-        }
-        continue;
       }
     }
     let pending = ns.hit(true, tag.as_bytes());

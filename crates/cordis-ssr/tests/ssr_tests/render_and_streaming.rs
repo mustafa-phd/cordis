@@ -7462,3 +7462,263 @@ fn find_head_close_preserves_foreign_and_noscript_skipping() {
   let doc_math = "<head><math></head></math></head>";
   assert_eq!(find_head_close(doc_math), Some(doc_math.rfind("</head>").unwrap()));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn rawtext_rcdata_plaintext_and_foreign_nonce_suppression_across_walk_modes() {
+  use cordis_ssr::{ErrorMode, PostponedSlots, PostponedState, RenderOptions, SsrError, StreamingMode, postpone_with_fallback, prerender, resume};
+
+  let nonce = "r4wt3xt_n0nc3_t3st_99";
+  let make_rawtext_body = || {
+    let raw_containers: &[&'static str] = &["textarea", "title", "xmp", "iframe", "noembed", "noframes", "script", "style"];
+    let mut nodes: Vec<Html> = raw_containers.iter().map(|&tag| h(tag).child(h("script").text(format!("in_{tag}_s"))).child(h("style").text(format!("in_{tag}_c")))).collect();
+    // Positive cases: <noscript>, <svg><title>/<desc>/<foreignObject>, <math><mtext>/<annotation-xml encoding="text/html">
+    nodes.push(h("noscript").child(h("style").text(".in-noscript{display:block}")).child(h("script").text("in_noscript_s")));
+    nodes.push(
+      h("svg")
+        .child(h("title").child(h("script").text("in_svg_title")))
+        .child(h("desc").child(h("style").text(".in-svg-desc{}")))
+        .child(h("foreignObject").child(h("script").text("in_svg_fo")).child(h("textarea").child(h("script").text("in_svg_fo_ta"))))
+        .child(h("script").child(h("script").text("in_svg_nested_script")))
+        .child(h("style").child(h("style").text("in_svg_nested_style"))),
+    );
+    nodes.push(
+      h("math")
+        .child(h("mtext").child(h("script").text("in_math_mtext")))
+        .child(h("annotation-xml").attr("encoding", "text/html").child(h("style").text(".in-math-ann{}")))
+        .child(h("script").child(h("script").text("in_math_nested_script")))
+        .child(h("style").child(h("style").text("in_math_nested_style"))),
+    );
+    // Sticky HTML <plaintext>: suppresses both children and all subsequent siblings in the same walk.
+    nodes.push(h("plaintext").child(h("script").text("in_plaintext_child")));
+    nodes.push(h("script").text("after_plaintext_sibling_s"));
+    nodes.push(h("style").text("after_plaintext_sibling_c"));
+    Html::Fragment(nodes)
+  };
+
+  let assert_nonces = |html: &str, mode_label: &str| {
+    // Nested tags inside HTML rawtext/RCDATA/<plaintext> must NEVER receive nonces.
+    for tag in ["textarea", "title", "xmp", "iframe", "noembed", "noframes", "script", "style"] {
+      assert!(!html.contains(&format!(r#"<script nonce="{nonce}">in_{tag}_s</script>"#)), "{mode_label}: script inside <{tag}> leaked nonce:\n{html}");
+      assert!(!html.contains(&format!(r#"<style nonce="{nonce}">in_{tag}_c</style>"#)), "{mode_label}: style inside <{tag}> leaked nonce:\n{html}");
+      assert!(html.contains(&format!("<script>in_{tag}_s</script>")), "{mode_label}: missing un-nonced script inside <{tag}>:\n{html}");
+      assert!(html.contains(&format!("<style>in_{tag}_c</style>")), "{mode_label}: missing un-nonced style inside <{tag}>:\n{html}");
+    }
+    // Outer <script> and <style> containers themselves MUST still receive nonces.
+    assert!(html.contains(&format!(r#"<script nonce="{nonce}"><script>in_script_s</script><style>in_script_c</style></script>"#)), "{mode_label}: outer html script must be nonced:\n{html}");
+    assert!(html.contains(&format!(r#"<style nonce="{nonce}"><script>in_style_s</script><style>in_style_c</style></style>"#)), "{mode_label}: outer html style must be nonced:\n{html}");
+
+    // <noscript> and foreign HTML integration points MUST still receive nonces.
+    assert!(
+      html.contains(&format!(r#"<noscript><style nonce="{nonce}">.in-noscript{{display:block}}</style><script nonce="{nonce}">in_noscript_s</script></noscript>"#)),
+      "{mode_label}: noscript children must be nonced:\n{html}"
+    );
+    assert!(html.contains(&format!(r#"<title><script nonce="{nonce}">in_svg_title</script></title>"#)), "{mode_label}: svg title script must be nonced:\n{html}");
+    assert!(html.contains(&format!(r#"<desc><style nonce="{nonce}">.in-svg-desc{{}}</style></desc>"#)), "{mode_label}: svg desc style must be nonced:\n{html}");
+    assert!(
+      html.contains(&format!(r#"<foreignObject><script nonce="{nonce}">in_svg_fo</script><textarea><script>in_svg_fo_ta</script></textarea></foreignObject>"#)),
+      "{mode_label}: svg foreignObject must nonce direct script but suppress nested textarea:\n{html}"
+    );
+    assert!(html.contains(&format!(r#"<mtext><script nonce="{nonce}">in_math_mtext</script></mtext>"#)), "{mode_label}: math mtext script must be nonced:\n{html}");
+    assert!(
+      html.contains(&format!(r#"<annotation-xml encoding="text/html"><style nonce="{nonce}">.in-math-ann{{}}</style></annotation-xml>"#)),
+      "{mode_label}: math annotation-xml style must be nonced:\n{html}"
+    );
+
+    // Foreign <script>/<style> only nonce the outer tag, never nested children.
+    assert!(html.contains(&format!(r#"<script nonce="{nonce}"><script>in_svg_nested_script</script></script>"#)), "{mode_label}: svg nested script must only nonce outer:\n{html}");
+    assert!(html.contains(&format!(r#"<style nonce="{nonce}"><style>in_svg_nested_style</style></style>"#)), "{mode_label}: svg nested style must only nonce outer:\n{html}");
+    assert!(html.contains(&format!(r#"<script nonce="{nonce}"><script>in_math_nested_script</script></script>"#)), "{mode_label}: math nested script must only nonce outer:\n{html}");
+    assert!(html.contains(&format!(r#"<style nonce="{nonce}"><style>in_math_nested_style</style></style>"#)), "{mode_label}: math nested style must only nonce outer:\n{html}");
+
+    // Sticky HTML <plaintext> suppresses children AND all subsequent siblings.
+    assert!(
+      html.contains("<plaintext><script>in_plaintext_child</script></plaintext><script>after_plaintext_sibling_s</script><style>after_plaintext_sibling_c</style>"),
+      "{mode_label}: sticky plaintext must suppress child and sibling nonces:\n{html}"
+    );
+    assert!(!html.contains(&format!(r#"<script nonce="{nonce}">in_plaintext_child</script>"#)), "{mode_label}: plaintext child leaked nonce:\n{html}");
+    assert!(!html.contains(&format!(r#"<script nonce="{nonce}">after_plaintext_sibling_s</script>"#)), "{mode_label}: sibling after plaintext leaked nonce:\n{html}");
+    assert!(!html.contains(&format!(r#"<style nonce="{nonce}">after_plaintext_sibling_c</style>"#)), "{mode_label}: style sibling after plaintext leaked nonce:\n{html}");
+
+    // Hoisted <head> script must NOT be suppressed by sticky <plaintext> in <body>.
+    assert!(html.contains(&format!(r#"<script nonce="{nonce}">hoisted_head_ok</script>"#)), "{mode_label}: hoisted head script must still be nonced:\n{html}");
+  };
+
+  let make_page = || document("en", h("head").child(title("Rawtext Nonce Test")), h("body").child(head([h("script").text("hoisted_head_ok")])).child(make_rawtext_body()));
+
+  // 1. BufferedWalk (render_to_string_with_options)
+  let buf_html = render_to_string_with_options(make_page(), &RenderOptions::new().with_nonce(nonce)).await.expect("buffered render");
+  assert_nonces(&buf_html, "BufferedWalk(render_to_string)");
+
+  // 2. BufferedWalk (InOrder streaming)
+  let io_html = drain_html_stream(render_stream_with_options(make_page(), RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::InOrder))).await.expect("in-order stream");
+  assert_nonces(&io_html, "BufferedWalk(InOrder)");
+
+  // 3. OooWalk (OutOfOrder streaming shell + <noscript> blocks suspense markers)
+  let ooo_page = document(
+    "en",
+    h("head").child(title("OOO Rawtext Nonce Test")),
+    h("body").child(head([h("script").text("hoisted_head_ok")])).child(h("noscript").child(suspense(h("span").text("ns_fb"), async { h("span").text("ns_resolved") }))).child(make_rawtext_body()),
+  );
+  let ooo_html = drain_html_stream(render_stream_with_options(ooo_page, RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::OutOfOrder))).await.expect("ooo stream");
+  assert_nonces(&ooo_html, "OooWalk(shell)");
+  assert!(ooo_html.contains("<noscript><span>ns_fb</span></noscript>"), "noscript must continue blocking OOO suspense slot markers:\n{ooo_html}");
+  assert!(!ooo_html.contains("cordis-s-"), "no OOO suspense slot marker should be emitted inside noscript:\n{ooo_html}");
+
+  // 4. OooWalk inside resolved OOO slot (WithTmpl)
+  let ooo_slot_page = document(
+    "en",
+    h("head").child(title("OOO Slot Rawtext")),
+    h("body").child(suspense(h("span").text("loading"), async {
+      Html::Fragment(vec![
+        h("textarea").child(h("script").text("slot_ta_s")),
+        h("svg").child(h("title").child(h("script").text("slot_svg_title_s"))).child(h("script").child(h("script").text("slot_svg_inner_s"))),
+        h("noscript").child(h("style").text(".slot-ns{}")),
+      ])
+    })),
+  );
+  let ooo_slot_html =
+    drain_html_stream(render_stream_with_options(ooo_slot_page, RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::OutOfOrder))).await.expect("ooo slot stream");
+  assert!(ooo_slot_html.contains("<textarea><script>slot_ta_s</script></textarea>"), "OOO slot textarea must suppress nonce:\n{ooo_slot_html}");
+  assert!(ooo_slot_html.contains(&format!(r#"<title><script nonce="{nonce}">slot_svg_title_s</script></title>"#)), "OOO slot svg title must nonce:\n{ooo_slot_html}");
+  assert!(ooo_slot_html.contains(&format!(r#"<script nonce="{nonce}"><script>slot_svg_inner_s</script></script>"#)), "OOO slot svg script must only nonce outer:\n{ooo_slot_html}");
+  assert!(ooo_slot_html.contains(&format!(r#"<noscript><style nonce="{nonce}">.slot-ns{{}}</style></noscript>"#)), "OOO slot noscript must nonce:\n{ooo_slot_html}");
+
+  // 5. PrerenderWalk + FallbackWalk: validate(), from_bytes(), and resume() round trips
+  let ppr_page = document(
+    "en",
+    h("head").child(title("PPR Rawtext Nonce Test")),
+    h("body")
+      .child(head([h("script").text("hoisted_head_ok")]))
+      .child(h("noscript").child(postpone("blocked_in_ns", h("span").text("ns_ppr_fb"))))
+      .child(postpone_with_fallback("err_slot", h("span").text("loading"), Some(make_rawtext_body())))
+      .child(make_rawtext_body()),
+  );
+  let state = prerender(ppr_page).await.expect("prerender with nested rawtext and error fallback");
+  state.validate().expect("PostponedState::validate() must succeed");
+  assert_eq!(state.slots().len(), 1, "postpone inside <noscript> must be blocked");
+  let bytes = state.to_bytes().expect("serialize postponed state");
+  let decoded = PostponedState::from_bytes(&bytes).expect("PostponedState::from_bytes() must succeed");
+  assert_eq!(decoded, state);
+
+  let slots = PostponedSlots::new().try_insert("err_slot", async { Err::<Html, SsrError>(SsrError::Deferred("trigger fallback".into())) });
+  let resumed_html = drain_html_stream(resume(&decoded, slots, RenderOptions::new().with_nonce(nonce).with_error_mode(ErrorMode::Fallback))).await.expect("resume with fallback");
+  assert_nonces(&resumed_html, "PrerenderWalk+FallbackWalk");
+  assert!(resumed_html.contains("<noscript><span>ns_ppr_fb</span></noscript>"), "noscript must block postponed slot markers:\n{resumed_html}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn walk_budget_iterative_depth_unwinding_for_rawtext_foreign_and_sticky_plaintext() {
+  use cordis_ssr::{PostponedSlots, PostponedState, RenderOptions, prerender, resume};
+
+  let nonce = "d33p_unw1nd_n0nc3_77";
+  let wrap_deep = |inner: Html| -> Html {
+    let mut node = inner;
+    for _ in 0..72 {
+      node = h("div").child(node);
+    }
+    node
+  };
+
+  let make_deep_doc = || {
+    let deep_payload = Html::Fragment(vec![
+      h("textarea").child(h("script").text("deep_ta_suppressed")),
+      h("script").text("deep_after_ta_nonced"),
+      h("svg").child(h("title").child(h("script").text("deep_svg_title_nonced"))).child(h("script").child(h("script").text("deep_svg_nested_suppressed"))),
+      h("script").text("deep_after_svg_nonced"),
+      h("plaintext").child(h("script").text("deep_pt_child_suppressed")),
+      h("script").text("deep_after_pt_sibling_suppressed"),
+    ]);
+    document("en", h("head").child(title("Deep Unwind")), h("body").child(wrap_deep(deep_payload)))
+  };
+
+  let check = |html: &str, label: &str| {
+    assert!(html.contains("<textarea><script>deep_ta_suppressed</script></textarea>"), "{label}: textarea suppressed:\n{html}");
+    assert!(html.contains(&format!(r#"<script nonce="{nonce}">deep_after_ta_nonced</script>"#)), "{label}: after textarea unwound:\n{html}");
+    assert!(html.contains(&format!(r#"<title><script nonce="{nonce}">deep_svg_title_nonced</script></title>"#)), "{label}: svg title nonced:\n{html}");
+    assert!(html.contains(&format!(r#"<script nonce="{nonce}"><script>deep_svg_nested_suppressed</script></script>"#)), "{label}: svg nested suppressed:\n{html}");
+    assert!(html.contains(&format!(r#"<script nonce="{nonce}">deep_after_svg_nonced</script>"#)), "{label}: after svg unwound:\n{html}");
+    assert!(html.contains("<plaintext><script>deep_pt_child_suppressed</script></plaintext><script>deep_after_pt_sibling_suppressed</script>"), "{label}: sticky plaintext at depth > 64:\n{html}");
+  };
+
+  let buf = render_to_string_with_options(make_deep_doc(), &RenderOptions::new().with_nonce(nonce)).await.expect("buffered deep");
+  check(&buf, "buffered-deep");
+
+  let state = prerender(make_deep_doc()).await.expect("prerender deep");
+  state.validate().expect("validate deep");
+  let decoded = PostponedState::from_bytes(&state.to_bytes().expect("to_bytes")).expect("from_bytes deep");
+  let resumed = drain_html_stream(resume(&decoded, PostponedSlots::new(), RenderOptions::new().with_nonce(nonce))).await.expect("resume deep");
+  check(&resumed, "ppr-deep");
+}
+
+#[test]
+fn ppr_validate_nonce_offsets_rejects_foreign_cdata_comment_decl_and_nested_script() {
+  use cordis_ssr::PostponedState;
+
+  let assert_prelude_ok = |html: &str, offsets: Vec<usize>, label: &str| {
+    let bytes = postcard::to_allocvec(&wire_state_for_html(html, offsets)).expect("encode");
+    PostponedState::from_bytes(&bytes).unwrap_or_else(|e| panic!("{label}: expected Ok, got {e:?}"));
+  };
+  let assert_both_err = |html: &str, offsets: Vec<usize>, label: &str| {
+    let bytes = postcard::to_allocvec(&wire_state_for_html(html, offsets.clone())).expect("encode");
+    let res = PostponedState::from_bytes(&bytes);
+    assert!(matches!(res, Err(SsrError::Codec(_))), "{label} (prelude): expected Codec error, got {res:?}");
+
+    let mut w = wire_state_for_html("<div>slot</div>", Vec::new());
+    w.slots.push(WirePostponedSlot {
+      id: 0,
+      key: "s".into(),
+      is_head: false,
+      prelude_span: (5, 9),
+      error_fallback_html: Some(html.into()),
+      error_fallback_nonce_offsets: offsets,
+      error_fallback_has_island: false,
+    });
+    w.next_id = 1;
+    let res_fb = PostponedState::from_bytes(&postcard::to_allocvec(&w).expect("encode"));
+    assert!(matches!(res_fb, Err(SsrError::Codec(_))), "{label} (fallback): expected Codec error, got {res_fb:?}");
+  };
+
+  // Valid foreign CDATA/comment/integration-point/breakout cases.
+  let svg_cdata_ok = "<svg><script><![CDATA[</script><script>x</script>]]></script><style>.a{}</style></svg>";
+  assert_prelude_ok(svg_cdata_ok, vec![svg_cdata_ok.find("><![CDATA[").unwrap(), svg_cdata_ok.find(">.a").unwrap()], "svg script with CDATA followed by style");
+
+  let svg_style_comment_ok = "<svg><style><!-- </style><script>x</script> --></style><script>1</script></svg>";
+  assert_prelude_ok(svg_style_comment_ok, vec![svg_style_comment_ok.find("><!--").unwrap(), svg_style_comment_ok.find(">1").unwrap()], "svg style with comment followed by script");
+
+  let math_cdata_ok = "<math><script><![CDATA[</script><script>x</script>]]></script><style>.m{}</style></math>";
+  assert_prelude_ok(math_cdata_ok, vec![math_cdata_ok.find("><![CDATA[").unwrap(), math_cdata_ok.find(">.m").unwrap()], "math script with CDATA followed by style");
+
+  let svg_title_ok = "<svg><title><script>1</script></title></svg>";
+  assert_prelude_ok(svg_title_ok, vec![svg_title_ok.find(">1").unwrap()], "script inside svg title integration point");
+
+  let svg_breakout_ok = "<svg><script><br><script>1</script></script></svg>";
+  assert_prelude_ok(svg_breakout_ok, vec![svg_breakout_ok.find("><br>").unwrap(), svg_breakout_ok.find(">1").unwrap()], "script after foreign breakout inside svg script");
+
+  // Forged offsets inside foreign CDATA, comments, markup decls, and nested foreign script/style MUST be rejected.
+  let svg_cdata_forged = "<svg><script><![CDATA[...</script><script>evil</script>]]></script></svg>";
+  let svg_style_comment_forged = "<svg><style><!-- </style><script>evil</script> --></style></svg>";
+  let math_cdata_forged = "<math><script><![CDATA[...</script><script>evil</script>]]></script></math>";
+  let math_style_comment_forged = "<math><style><!-- </style><style>evil</style> --></style></math>";
+  let svg_bogus_decl_forged = "<svg><script><!bogus </script><script>evil</script>></script></svg>";
+  let svg_pi_decl_forged = "<svg><script><?pi </script><script>evil</script>?></script></svg>";
+  let svg_nested_script_forged = "<svg><script><script></script><script>evil</script></script></svg>";
+  let svg_unclosed_cdata_forged = "<svg><script><![CDATA[unclosed <script>evil</script>";
+  let svg_unclosed_comment_forged = "<svg><style><!-- unclosed <script>evil</script>";
+
+  for (html, label) in [
+    (svg_cdata_forged, "forged script inside svg script CDATA"),
+    (svg_style_comment_forged, "forged script inside svg style comment"),
+    (math_cdata_forged, "forged script inside math script CDATA"),
+    (math_style_comment_forged, "forged style inside math style comment"),
+    (svg_bogus_decl_forged, "forged script inside svg script bogus decl"),
+    (svg_pi_decl_forged, "forged script inside svg script PI decl"),
+    (svg_nested_script_forged, "forged script inside nested svg script"),
+    (svg_unclosed_cdata_forged, "forged script inside unclosed svg CDATA"),
+    (svg_unclosed_comment_forged, "forged script inside unclosed svg style comment"),
+  ] {
+    let off = html.find(">evil").expect("forged marker");
+    assert_both_err(html, vec![off], label);
+  }
+}
