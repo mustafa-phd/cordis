@@ -2,7 +2,7 @@ mod engine;
 mod ppr;
 mod walk;
 
-pub use ppr::{PostponedSlot, PostponedSlots, PostponedState, prepare_resume, prerender, prerender_with_options, resume};
+pub use ppr::{PostponedSlot, PostponedSlots, PostponedState, PprKey, PprKeyRing, prepare_resume, prerender, prerender_with_options, resume};
 
 use crate::{
   error::SsrError,

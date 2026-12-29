@@ -650,7 +650,7 @@ fn match_foreign_attrs(pending: TagPending, attrs: &str) -> bool {
     _ => false,
   }
 }
-fn scan_html_data<T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize, usize) -> Option<T>) -> Option<T> {
+fn scan_html_data<const SKIP_TEMPLATE: bool, T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize, usize, bool) -> Option<T>) -> Option<T> {
   let (b, mut i, mut ns, mut tmpl_ns, mut foreign_tmpl) = (src.as_bytes(), 0usize, NsStack::default(), Vec::<(u8, usize)>::new(), Vec::<(u8, usize)>::new());
   let prune_foreign_tmpl = |ft: &mut Vec<(u8, usize)>, ns: &NsStack| {
     while ft.last().is_some_and(|&(l, o)| (l, o) > (ns.len, ns.overflow)) {
@@ -696,8 +696,8 @@ fn scan_html_data<T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize,
         ns.apply_ns_pending(pending, false, false);
         prune_foreign_tmpl(&mut foreign_tmpl, &ns);
       } else if !ns.in_foreign()
-        && tmpl_ns.is_empty()
-        && let Some(hit) = on_tag(false, tag, pos, attr_start, after - 1)
+        && (!SKIP_TEMPLATE || tmpl_ns.is_empty())
+        && let Some(hit) = on_tag(false, tag, pos, attr_start, after - 1, false)
       {
         return Some(hit);
       }
@@ -725,8 +725,8 @@ fn scan_html_data<T>(src: &str, mut on_tag: impl FnMut(bool, &str, usize, usize,
       i = after;
       continue;
     }
-    if tmpl_ns.is_empty()
-      && let Some(hit) = on_tag(true, tag, pos, attr_start, attr_start + attrs.len())
+    if (!SKIP_TEMPLATE || tmpl_ns.is_empty())
+      && let Some(hit) = on_tag(true, tag, pos, attr_start, attr_start + attrs.len(), sc)
     {
       return Some(hit);
     }
@@ -760,7 +760,7 @@ type Span = (usize, usize);
 fn find_doc_markers_inner(s: &str, want_head: bool, want_html: bool, want_body: bool, fallback_doctype: bool) -> (Option<usize>, Option<Span>, Option<Span>) {
   let (mut head_close, mut html_span, mut body_span) = (None, None, None);
   if want_head || want_html || want_body {
-    let _ = scan_html_data(s, |is_open, tag, pos, attr_start, attr_end| {
+    let _ = scan_html_data::<true, _>(s, |is_open, tag, pos, attr_start, attr_end, _| {
       let flags = TagFlags::classify(tag);
       if is_open && flags.has(TagFlags::BODY) {
         body_span = body_span.or_else(|| want_body.then_some((attr_start, attr_end)));
@@ -774,6 +774,39 @@ fn find_doc_markers_inner(s: &str, want_head: bool, want_html: bool, want_body: 
     });
   }
   (if fallback_doctype && want_head { Some(head_close.unwrap_or_else(|| find_doctype_end(s))) } else { head_close }, html_span, body_span)
+}
+pub(crate) fn validate_script_style_nonce_offsets(src: &str, offsets: &[usize]) -> bool {
+  if offsets.is_empty() {
+    return true;
+  }
+  let b = src.as_bytes();
+  let mut prev = 0usize;
+  for (i, &off) in offsets.iter().enumerate() {
+    if off >= b.len() || b[off] != b'>' || (i > 0 && off <= prev) {
+      return false;
+    }
+    prev = off;
+  }
+  let mut idx = 0usize;
+  let _ = scan_html_data::<false, _>(src, |is_open, tag, _pos, attr_start, attr_end, sc| {
+    if !is_open || sc {
+      return None;
+    }
+    if attr_end > offsets[idx] {
+      return Some(false);
+    }
+    if attr_end == offsets[idx] {
+      if !(tag.eq_ignore_ascii_case("script") || tag.eq_ignore_ascii_case("style")) || for_each_html_attr(&src[attr_start..attr_end], |n, _| n.eq_ignore_ascii_case("nonce")) {
+        return Some(false);
+      }
+      idx += 1;
+      if idx == offsets.len() {
+        return Some(true);
+      }
+    }
+    None
+  });
+  idx == offsets.len()
 }
 pub(crate) fn for_each_html_attr<'a>(s: &'a str, mut f: impl FnMut(&'a str, Option<&'a str>) -> bool) -> bool {
   let (b, mut pos) = (s.as_bytes(), 0usize);

@@ -22,6 +22,16 @@ pub(crate) enum HeadKey {
   ModulePreload(Cow<'static, str>),
   Preload(Box<(Option<Cow<'static, str>>, Cow<'static, str>)>),
 }
+impl HeadKey {
+  pub(crate) fn is_normalized(&self) -> bool {
+    let is_lower = |s: &str| !s.bytes().any(|b| b.is_ascii_uppercase());
+    match self {
+      Self::MetaName(s) | Self::MetaProp(s) | Self::MetaHttpEquiv(s) => is_lower(s),
+      Self::Preload(p) => p.0.as_deref().is_none_or(is_lower),
+      Self::Title | Self::Charset | Self::Canonical | Self::Stylesheet(_) | Self::ModulePreload(_) => true,
+    }
+  }
+}
 fn cow_lower(c: Cow<'static, str>) -> Cow<'static, str> {
   if c.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(c.to_ascii_lowercase()) } else { c }
 }

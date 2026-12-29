@@ -15,7 +15,7 @@ runtime = ["serde/std", "dep:base64", "dep:bytes", "dep:futures-util", "dep:memc
 [dependencies]
 base64 = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
-cordis-integrity = { path = "../cordis-integrity", default-features = false }
+cordis-integrity = { path = "../cordis-integrity", default-features = false, features = ["hash"] }
 futures-util = { workspace = true, optional = true }
 memchr = { workspace = true, optional = true }
 postcard = { workspace = true }
