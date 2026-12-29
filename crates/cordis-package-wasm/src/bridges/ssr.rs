@@ -35,6 +35,24 @@ fn in_ssr_render() -> bool {
 #[cfg(feature = "bridge-template")]
 thread_local! {
   static IN_TEMPLATE_HELPER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+  static BLOCKING_RENDER_CTX: std::cell::RefCell<Option<Option<crate::runtime::ActivePluginStack>>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(feature = "bridge-template")]
+struct BlockingRenderGuard {
+  prev: Option<Option<crate::runtime::ActivePluginStack>>,
+}
+#[cfg(feature = "bridge-template")]
+impl BlockingRenderGuard {
+  fn enter(stack: Option<crate::runtime::ActivePluginStack>) -> Self {
+    let prev = BLOCKING_RENDER_CTX.with(|cell| cell.borrow_mut().replace(stack));
+    Self { prev }
+  }
+}
+#[cfg(feature = "bridge-template")]
+impl Drop for BlockingRenderGuard {
+  fn drop(&mut self) {
+    BLOCKING_RENDER_CTX.with(|cell| *cell.borrow_mut() = self.prev.take());
+  }
 }
 #[cfg(feature = "bridge-template")]
 struct HelperReentryGuard;
@@ -175,10 +193,6 @@ struct SsrState {
   head_hook_count: AtomicUsize,
   slot_provider_count: AtomicUsize,
   template_helper_count: AtomicUsize,
-  #[cfg(feature = "bridge-template")]
-  active_render_count: AtomicUsize,
-  #[cfg(feature = "bridge-template")]
-  active_render_stacks: Mutex<Vec<(u64, crate::runtime::ActivePluginStack)>>,
 }
 impl super::table::BridgeLock for SsrState {
   type State = SsrInner;
@@ -316,10 +330,6 @@ impl SsrBridge {
         head_hook_count: AtomicUsize::new(0),
         slot_provider_count: AtomicUsize::new(0),
         template_helper_count: AtomicUsize::new(0),
-        #[cfg(feature = "bridge-template")]
-        active_render_count: AtomicUsize::new(0),
-        #[cfg(feature = "bridge-template")]
-        active_render_stacks: Mutex::new(Vec::new()),
       }),
     }
   }
@@ -574,8 +584,9 @@ fn register_template_helper_entry(bridge: &SsrBridge, caller: &crate::WasmRpcCal
       if g.template_helpers_by_name.contains_key(helper_name.as_ref()) {
         return Err(format!("template helper `{helper_name}` is already registered"));
       }
-      let (rt_handle, ev_call, payload_limit, bridge_state) =
-        (tokio::runtime::Handle::current(), Arc::clone(&event_name), max_bytes.min(cordis_integrity::codec::DEFAULT_MAX_POSTCARD_BYTES), Arc::clone(&bridge.state));
+      let rt_handle = tokio::runtime::Handle::current();
+      let rt_thread_id = (rt_handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread).then(|| std::thread::current().id());
+      let (ev_call, payload_limit) = (Arc::clone(&event_name), max_bytes.min(cordis_integrity::codec::DEFAULT_MAX_POSTCARD_BYTES));
       svc.try_register_postcard_host_fn(helper_name.as_ref(), payload_limit, move |req_bytes| {
         if req_bytes.len() > payload_limit {
           return Err(format!("template helper request payload ({} bytes) exceeds maximum allowed ({payload_limit} bytes)", req_bytes.len()));
@@ -583,10 +594,11 @@ fn register_template_helper_entry(bridge: &SsrBridge, caller: &crate::WasmRpcCal
         let _guard = HelperReentryGuard::enter()?;
         let handle = handle_slot.get().ok_or_else(|| "template helper plugin is no longer loaded".to_owned())?;
         let ev = Arc::clone(&ev_call);
-        let inherited_stack = crate::runtime::current_active_plugin_stack().or_else(|| {
-          let stacks = lock(&bridge_state.active_render_stacks);
-          stacks.iter().rev().find(|(_, s)| s.count(handle.fiber_id()) > 0).or_else(|| stacks.last()).map(|(_, s)| s.clone())
+        let (in_blocking_render, tl_stack) = BLOCKING_RENDER_CTX.with(|cell| match cell.borrow().as_ref() {
+          Some(stack) => (true, stack.clone()),
+          None => (false, None),
         });
+        let inherited_stack = crate::runtime::current_active_plugin_stack().or(tl_stack);
         let run_async = || {
           rt_handle.block_on(tokio::time::timeout(
             HELPER_CALL_TIMEOUT,
@@ -595,8 +607,8 @@ fn register_template_helper_entry(bridge: &SsrBridge, caller: &crate::WasmRpcCal
         };
         let outcome = match tokio::runtime::Handle::try_current() {
           Ok(cur) if cur.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(run_async),
-          Ok(_) => {
-            if bridge_state.active_render_count.load(Ordering::Acquire) > 0 {
+          Ok(cur) => {
+            if in_blocking_render || (cur.id() == rt_handle.id() && Some(std::thread::current().id()) != rt_thread_id) {
               run_async()
             } else {
               return Err("template helper cannot block on a current-thread Tokio runtime".to_owned());
@@ -737,31 +749,18 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
             };
             struct CancelOnDrop(Arc<AtomicBool>);
             impl Drop for CancelOnDrop { fn drop(&mut self) { self.0.store(true, Ordering::Release) } }
-            struct ActiveRenderGuard { state: Arc<SsrState>, token: Option<u64> }
-            impl Drop for ActiveRenderGuard {
-              fn drop(&mut self) {
-                self.state.active_render_count.fetch_sub(1, Ordering::AcqRel);
-                if let Some(tok) = self.token {
-                  let mut stacks = lock(&self.state.active_render_stacks);
-                  if let Some(pos) = stacks.iter().rposition(|(id, _)| *id == tok) {
-                    stacks.swap_remove(pos);
-                  }
-                }
-              }
-            }
             let render_timeout = svc.render_timeout().unwrap_or(std::time::Duration::from_secs(5));
             let permit = svc.acquire_render_permit().await.map_err(|e| e.redacted_message().to_owned())?;
             let cancel = Arc::new(AtomicBool::new(false));
             let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
-            bridge.state.active_render_count.fetch_add(1, Ordering::AcqRel);
-            let token = crate::runtime::current_active_plugin_stack().map(|stack| {
-              let tok = bridge.state.next_id.fetch_add(1, Ordering::Relaxed);
-              lock(&bridge.state.active_render_stacks).push((tok, stack));
-              tok
-            });
-            let _render_guard = ActiveRenderGuard { state: Arc::clone(&bridge.state), token };
+            let caller_stack = crate::runtime::current_active_plugin_stack();
             let tpl_req = cordis_template::TemplateRequest { path: req.template_id, props };
-            let html = tokio::time::timeout(render_timeout, cordis_template::TemplateService::render_scoped_with_permit_and_cancel(&svc, caller.ctx(), tpl_req, permit, Arc::clone(&cancel)))
+            let html = tokio::time::timeout(
+              render_timeout,
+              cordis_template::TemplateService::render_scoped_with_permit_and_cancel_with_scope(&svc, caller.ctx(), tpl_req, permit, Arc::clone(&cancel), move || {
+                BlockingRenderGuard::enter(caller_stack)
+              }),
+            )
               .await
               .map_err(|_| cordis_template::VmErrorKind::Cancelled.redacted_label().to_owned())?
               .map(|r| r.html)

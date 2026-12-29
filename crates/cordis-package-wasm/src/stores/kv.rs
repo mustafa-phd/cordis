@@ -642,15 +642,21 @@ impl KvStore {
     if !self.inner.has_backends.load(Ordering::Acquire) {
       return Ok(());
     }
-    let (default_be, per_store) = {
+    let backends = {
       let g = read(&self.inner.backends);
-      (g.default_backend.clone(), g.per_store.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect::<Vec<_>>())
+      let mut unique: Vec<Arc<dyn KvBackend>> = Vec::new();
+      if let Some(ref be) = g.default_backend {
+        unique.push(Arc::clone(be));
+      }
+      for be in g.per_store.values() {
+        if !unique.iter().any(|existing| Arc::ptr_eq(existing, be)) {
+          unique.push(Arc::clone(be));
+        }
+      }
+      unique
     };
-    if let Some(be) = default_be {
-      self.compact_backend(&be, None)?;
-    }
-    for (store, be) in per_store {
-      self.compact_backend(&be, Some(store.as_str()))?;
+    for be in backends {
+      self.compact_backend(&be)?;
     }
     Ok(())
   }
@@ -693,7 +699,11 @@ impl KvStore {
     Self::check_caller_store(caller, store)?;
     self.list_keys_page(store, prefix, cursor, limit, caller.max_payload_bytes()).map_err(KvOpError::Other)
   }
-  fn maybe_auto_compact(&self, backend: Option<&Arc<dyn KvBackend>>, store: &str) {
+  fn is_backend_registered(&self, backend: &Arc<dyn KvBackend>) -> bool {
+    let g = read(&self.inner.backends);
+    g.default_backend.as_ref().is_some_and(|d| Arc::ptr_eq(d, backend)) || g.per_store.values().any(|be| Arc::ptr_eq(be, backend))
+  }
+  fn maybe_auto_compact(&self, backend: Option<&Arc<dyn KvBackend>>, _store: &str) {
     struct AutoCompactGuard {
       inner: Arc<KvInner>,
       backend: Arc<dyn KvBackend>,
@@ -710,6 +720,9 @@ impl KvStore {
     if !be.needs_compaction() {
       return;
     }
+    if !self.is_backend_registered(be) {
+      return;
+    }
     if !be.try_begin_auto_compact() {
       return;
     }
@@ -718,39 +731,52 @@ impl KvStore {
       return;
     }
     let guard = AutoCompactGuard { inner: Arc::clone(&self.inner), backend: Arc::clone(be) };
-    let is_per_store = read(&self.inner.backends).per_store.get(store).is_some_and(|registered| Arc::ptr_eq(registered, be));
-    let store_filter = is_per_store.then(|| store.to_owned());
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
       let (kv, be) = (self.clone(), Arc::clone(be));
       handle.spawn_blocking(move || {
         let _guard = guard;
-        let _ = kv.compact_backend_if_needed(&be, store_filter.as_deref());
+        let _ = kv.compact_backend_if_needed(&be);
       });
     } else {
       let _guard = guard;
-      let _ = self.compact_backend_if_needed(be, store_filter.as_deref());
+      let _ = self.compact_backend_if_needed(be);
     }
   }
-  fn compact_backend(&self, backend: &Arc<dyn KvBackend>, store_filter: Option<&str>) -> Result<(), String> {
-    backend.compact_live(&mut || self.collect_loaded_state(store_filter))
+  fn compact_backend(&self, backend: &Arc<dyn KvBackend>) -> Result<(), String> {
+    backend.compact_live(&mut || self.collect_loaded_state(backend))
   }
-  fn compact_backend_if_needed(&self, backend: &Arc<dyn KvBackend>, store_filter: Option<&str>) -> Result<(), String> {
-    backend.compact_live_if_needed(&mut || self.collect_loaded_state(store_filter))
+  fn compact_backend_if_needed(&self, backend: &Arc<dyn KvBackend>) -> Result<(), String> {
+    if !self.is_backend_registered(backend) {
+      return Ok(());
+    }
+    backend.compact_live_if_needed(&mut || self.collect_loaded_state(backend))
   }
-  fn collect_loaded_state(&self, store_filter: Option<&str>) -> KvLoadedState {
+  fn collect_loaded_state(&self, backend: &Arc<dyn KvBackend>) -> KvLoadedState {
     let mut now: Option<Instant> = None;
-    let dedicated_stores: BTreeSet<String> = if store_filter.is_none() { read(&self.inner.backends).per_store.keys().cloned().collect() } else { BTreeSet::new() };
+    let (is_default, included_per_store, excluded_per_store) = {
+      let g = read(&self.inner.backends);
+      let is_default = g.default_backend.as_ref().is_some_and(|d| Arc::ptr_eq(d, backend));
+      let mut included = BTreeSet::new();
+      let mut excluded = BTreeSet::new();
+      for (store, be) in &g.per_store {
+        if Arc::ptr_eq(be, backend) {
+          included.insert(store.clone());
+        } else {
+          excluded.insert(store.clone());
+        }
+      }
+      (is_default, included, excluded)
+    };
+    if !is_default && included_per_store.is_empty() {
+      return KvLoadedState::default();
+    }
     let mut named_buckets = read(&self.inner.stores).snapshot_named();
     named_buckets.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
     let sync_writers = self.inner.has_backends.load(Ordering::Acquire);
     let mut entries = Vec::new();
     let mut store_versions = Vec::new();
     for (name, bucket) in named_buckets {
-      if let Some(target) = store_filter {
-        if name != target {
-          continue;
-        }
-      } else if dedicated_stores.contains(&name) {
+      if !(included_per_store.contains(&name) || (is_default && !excluded_per_store.contains(&name))) {
         continue;
       }
       let _wguard = sync_writers.then(|| lock(&bucket.write_mu));
