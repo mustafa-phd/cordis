@@ -1752,9 +1752,9 @@ fn fixed_point_kind_masks_step_budget_and_unified_node_limits() {
   // 1. 3-node cyclic Defs/Ref schema (both Union and AllOf) compiles & evaluates in bounded time
   let cyclic_union =
     SchemaType::ref_def("A").with_defs([("A", SchemaType::union([SchemaType::ref_def("B"), SchemaType::ref_def("C")])), ("B", SchemaType::ref_def("A")), ("C", SchemaType::ref_def("A"))]);
-  assert_err_path_contains(cyclic_union.compile().validate(&cfg_val!(null)), "$", "no union variant matched a null");
-  assert_err_path_contains(cyclic_union.validate(&cfg_val!(null)), "$", "no union variant matched a null");
-  assert_err_path_contains(cyclic_union.resolve(&cfg_val!(null)), "$", "no union variant matched a null");
+  assert_err_path_contains(cyclic_union.compile().validate(&cfg_val!(null)), "$", "schema validation nesting depth exceeded");
+  assert_err_path_contains(cyclic_union.validate(&cfg_val!(null)), "$", "schema validation nesting depth exceeded");
+  assert_err_path_contains(cyclic_union.resolve(&cfg_val!(null)), "$", "schema validation nesting depth exceeded");
 
   let cyclic_allof =
     SchemaType::ref_def("A").with_defs([("A", SchemaType::all_of([SchemaType::ref_def("B"), SchemaType::ref_def("C")])), ("B", SchemaType::ref_def("A")), ("C", SchemaType::ref_def("A"))]);
@@ -2961,4 +2961,183 @@ fn combinator_per_variant_step_budget_and_kind_bucketed_union_dispatch() {
   assert_err_contains(small_oneof.validate(&cfg_val!("x")), "matched more than one oneOf variant for a string");
   assert_err_contains(small_oneof.validate(&cfg_val!(7)), "matched more than one oneOf variant for a number");
   assert_err_contains(small_oneof.validate(&cfg_val!(false)), "no union variant matched a boolean");
+}
+
+#[test]
+fn fatal_mask_propagation_and_unguarded_cycles_in_unions() {
+  // 1. Direct cyclic Ref inside Union and OneOf
+  let cyc_union = SchemaType::defs([("loop", SchemaType::ref_def("loop"))], SchemaType::union([s_str(), SchemaType::ref_def("loop")]));
+  let cyc_oneof = SchemaType::defs([("loop", SchemaType::ref_def("loop"))], SchemaType::from(SchemaKind::OneOf { variants: vec![s_str(), SchemaType::ref_def("loop")] }));
+  for v in [cfg_val!(42), cfg_val!(true), cfg_val!(null)] {
+    assert_err_contains(cyc_union.validate(&v), "nesting depth exceeded");
+    assert_err_contains(cyc_union.resolve(&v), "nesting depth exceeded");
+    assert_compiled_parity(&cyc_union, std::slice::from_ref(&v));
+  }
+  assert!(cyc_union.validate(&cfg_val!("ok")).is_ok());
+  assert_err_contains(cyc_oneof.validate(&cfg_val!("ok")), "nesting depth exceeded");
+  assert_err_contains(cyc_oneof.resolve(&cfg_val!("ok")), "nesting depth exceeded");
+  assert_err_contains(cyc_oneof.validate(&cfg_val!(42)), "nesting depth exceeded");
+  assert_compiled_parity(&cyc_oneof, &[cfg_val!("ok"), cfg_val!(42)]);
+
+  // 2. Optional(Ref) cycle inside Union and OneOf
+  let opt_cyc_union = SchemaType::defs([("opt", SchemaType::ref_def("opt").optional())], SchemaType::union([s_str(), SchemaType::ref_def("opt")]));
+  let opt_cyc_oneof = SchemaType::defs([("opt", SchemaType::ref_def("opt").optional())], SchemaType::from(SchemaKind::OneOf { variants: vec![s_str(), SchemaType::ref_def("opt")] }));
+  assert!(opt_cyc_union.validate(&cfg_val!(null)).is_ok());
+  assert_err_contains(opt_cyc_union.validate(&cfg_val!(42)), "nesting depth exceeded");
+  assert_err_contains(opt_cyc_union.resolve(&cfg_val!(42)), "nesting depth exceeded");
+  assert_compiled_parity(&opt_cyc_union, &[cfg_val!(null), cfg_val!("ok"), cfg_val!(42)]);
+  assert_err_contains(opt_cyc_oneof.validate(&cfg_val!("ok")), "nesting depth exceeded");
+  assert_err_contains(opt_cyc_oneof.validate(&cfg_val!(42)), "nesting depth exceeded");
+  assert_compiled_parity(&opt_cyc_oneof, &[cfg_val!(null), cfg_val!("ok"), cfg_val!(42)]);
+
+  // 3. Long acyclic unguarded Ref chain exceeding MAX_SCHEMA_DEPTH inside Union
+  let mut chain_defs: Vec<(String, SchemaType)> = (0..MAX_SCHEMA_DEPTH).map(|i| (format!("d{i}"), SchemaType::ref_def(format!("d{}", i + 1)))).collect();
+  chain_defs.push((format!("d{MAX_SCHEMA_DEPTH}"), s_int()));
+  let chain_union = SchemaType::defs(chain_defs, SchemaType::union([s_str(), SchemaType::ref_def("d0")]));
+  assert_err_contains(chain_union.validate(&cfg_val!(true)), "nesting depth exceeded");
+  assert_err_contains(chain_union.resolve(&cfg_val!(true)), "nesting depth exceeded");
+  assert_compiled_parity(&chain_union, &[cfg_val!("ok"), cfg_val!(true)]);
+
+  // 4. AllOf with disjoint kinds + fatal subschema (UnresolvedRef / Not(UnresolvedRef)) inside Union and OneOf
+  let allof_fatal = SchemaType::all_of([s_int(), SchemaType::ref_def("missing"), s_str()]);
+  let allof_union = SchemaType::union([SchemaType::boolean(), allof_fatal.clone()]);
+  let allof_oneof = SchemaType::from(SchemaKind::OneOf { variants: vec![SchemaType::boolean(), SchemaType::all_of([SchemaType::ref_def("missing"), s_str(), s_int()])] });
+  assert_err_contains(allof_union.validate(&cfg_val!(42)), "unresolved schema reference \"missing\"");
+  assert_err_contains(allof_union.resolve(&cfg_val!(42)), "unresolved schema reference \"missing\"");
+  assert_compiled_parity(&allof_union, &[cfg_val!(true), cfg_val!(42)]);
+  assert_err_contains(allof_oneof.validate(&cfg_val!(true)), "unresolved schema reference \"missing\"");
+  assert_err_contains(allof_oneof.validate(&cfg_val!(42)), "unresolved schema reference \"missing\"");
+  assert_compiled_parity(&allof_oneof, &[cfg_val!(true), cfg_val!(42)]);
+
+  let allof_not_fatal = SchemaType::union([s_str(), SchemaType::all_of([SchemaType::not(SchemaType::ref_def("missing_not")), s_int()])]);
+  assert_err_contains(allof_not_fatal.validate(&cfg_val!(true)), "unresolved schema reference \"missing_not\"");
+  assert_compiled_parity(&allof_not_fatal, &[cfg_val!("ok"), cfg_val!(true)]);
+
+  // 5. Conditional with fatal subschema in if / then / else inside Union and OneOf
+  let cond_if = SchemaType::union([SchemaType::boolean(), SchemaType::conditional(SchemaType::ref_def("miss_if"), Some(s_int()), Some(s_str()))]);
+  assert_err_contains(cond_if.validate(&cfg_val!(42)), "unresolved schema reference \"miss_if\"");
+  assert_err_contains(cond_if.resolve(&cfg_val!(42)), "unresolved schema reference \"miss_if\"");
+  assert_compiled_parity(&cond_if, &[cfg_val!(true), cfg_val!(42)]);
+
+  let cond_then = SchemaType::union([SchemaType::boolean(), SchemaType::conditional(s_int(), Some(SchemaType::ref_def("miss_then")), Some(s_str()))]);
+  assert_err_contains(cond_then.validate(&cfg_val!(42)), "unresolved schema reference \"miss_then\"");
+  assert_compiled_parity(&cond_then, &[cfg_val!(42), cfg_val!("ok")]);
+
+  let cond_else = SchemaType::from(SchemaKind::OneOf { variants: vec![SchemaType::boolean(), SchemaType::conditional(s_int(), Some(s_int()), Some(SchemaType::ref_def("miss_else")))] });
+  assert_err_contains(cond_else.validate(&cfg_val!(true)), "unresolved schema reference \"miss_else\"");
+  assert_compiled_parity(&cond_else, &[cfg_val!(true), cfg_val!(5)]);
+
+  // 6. PropertyNames (unfused) with fatal names subschema inside Union and OneOf
+  let pn_unres = SchemaType::from(SchemaKind::PropertyNames { inner: Box::new(s_int()), names: Box::new(SchemaType::ref_def("miss_pn")) });
+  let pn_union = SchemaType::union([s_str(), pn_unres.clone()]);
+  let pn_oneof = SchemaType::from(SchemaKind::OneOf { variants: vec![s_str(), pn_unres] });
+  let obj_k = cfg_val!({ "k" => 1 });
+  assert_err_contains(pn_union.validate(&obj_k), "unresolved schema reference \"miss_pn\"");
+  assert_err_contains(pn_union.resolve(&obj_k), "unresolved schema reference \"miss_pn\"");
+  assert_err_contains(pn_oneof.validate(&obj_k), "unresolved schema reference \"miss_pn\"");
+  assert_compiled_parity(&pn_union, &[cfg_val!("ok"), obj_k.clone()]);
+  assert_compiled_parity(&pn_oneof, &[cfg_val!("ok"), obj_k.clone()]);
+
+  let pn_cyc = SchemaType::defs(
+    [("loop", SchemaType::ref_def("loop"))],
+    SchemaType::union([s_str(), SchemaType::from(SchemaKind::PropertyNames { inner: Box::new(s_int()), names: Box::new(SchemaType::ref_def("loop")) })]),
+  );
+  assert_err_contains(pn_cyc.validate(&obj_k), "nesting depth exceeded");
+  assert_compiled_parity(&pn_cyc, &[cfg_val!("ok"), obj_k]);
+
+  // 7. Normal recursive Object and Array unions remain non-fatal and preserve normal dispatch
+  let rec_val = SchemaType::defs(
+    [(
+      "val",
+      SchemaType::union([
+        s_int(),
+        s_str(),
+        SchemaType::array(SchemaType::ref_def("val")).build(),
+        SchemaType::object().optional_field("child", SchemaType::ref_def("val")).field_with_default("tag", s_str(), cfg_val!("ok")).build(),
+      ]),
+    )],
+    SchemaType::ref_def("val"),
+  );
+  let nested = cfg_val!({ "child" => [1, "two", { "child" => 3 }] });
+  assert!(rec_val.validate(&nested).is_ok());
+  let resolved = rec_val.resolve(&nested).unwrap();
+  assert_eq!(resolved.get("tag"), Some(&cfg_val!("ok")));
+  assert_eq!(resolved.get("child").unwrap().as_array().unwrap()[2].get("tag"), Some(&cfg_val!("ok")));
+  assert_err_contains(rec_val.validate(&cfg_val!(true)), "no union variant matched a boolean");
+  assert_compiled_parity(&rec_val, &[nested, cfg_val!(true), cfg_val!(null)]);
+}
+
+#[test]
+fn tagged_union_depth_limit_guard_in_silent_and_non_silent_contexts() {
+  let tagged = SchemaType::union(tagged_variants(4, "kind", |i| format!("v{i}"), |b, _| b.required_field("x", s_int()).field_with_default("d", s_int(), cfg_val!(1))));
+  let cases = [cfg_val!(42), cfg_val!({ "x" => 1 }), cfg_val!({ "kind" => "unknown", "x" => 1 })];
+
+  // Non-silent: tagged union directly at MAX_SCHEMA_DEPTH - 1
+  for input in &cases {
+    let (s, v) = wrap_arr(tagged.clone(), input.clone(), MAX_SCHEMA_DEPTH - 1);
+    assert_err_contains(s.validate(&v), "nesting depth exceeded");
+    assert_err_contains(s.resolve(&v), "nesting depth exceeded");
+    assert_compiled_parity(&s, &[v]);
+  }
+
+  // Silent contexts at MAX_SCHEMA_DEPTH - 2 (so inner tagged union runs at MAX_SCHEMA_DEPTH - 1 in SILENT = true mode)
+  let silent_wrappers = [
+    SchemaType::not(tagged.clone()),
+    SchemaType::conditional(tagged.clone(), Some(s_int()), Some(s_str())),
+    SchemaType::union([tagged.clone(), s_str()]),
+    SchemaType::from(SchemaKind::OneOf { variants: vec![tagged.clone(), s_str()] }),
+  ];
+  for wrapper in &silent_wrappers {
+    for input in &cases {
+      let (s, v) = wrap_arr(wrapper.clone(), input.clone(), MAX_SCHEMA_DEPTH - 2);
+      assert_err_contains(s.validate(&v), "nesting depth exceeded");
+      assert_err_contains(s.resolve(&v), "nesting depth exceeded");
+      assert_compiled_parity(&s, &[v]);
+    }
+  }
+
+  // One level shallower works normally without spurious MaxDepth
+  let (not_ok_s, not_ok_v) = wrap_arr(SchemaType::not(tagged.clone()), cfg_val!(42), MAX_SCHEMA_DEPTH - 3);
+  assert!(not_ok_s.validate(&not_ok_v).is_ok());
+  assert_compiled_parity(&not_ok_s, &[not_ok_v]);
+  let (u_ok_s, u_ok_v) = wrap_arr(SchemaType::union([tagged, s_str()]), cfg_val!("fallback"), MAX_SCHEMA_DEPTH - 3);
+  assert!(u_ok_s.validate(&u_ok_v).is_ok());
+  assert_compiled_parity(&u_ok_s, &[u_ok_v]);
+}
+
+#[test]
+fn open_tuple_resolution_bounded_to_prefix_length() {
+  let def_obj = SchemaType::object().required_field("a", s_int()).field_with_default("b", s_int(), cfg_val!(7)).build();
+
+  // 1. Open tuple with prefix defaults and > 16,384 items passes both validate and resolve in O(prefix)
+  let open_tup = SchemaType::tuple([def_obj.clone(), s_str()]).open().build();
+  let mut items = Vec::with_capacity(20_000);
+  items.push(cfg_val!({ "a" => 1 }));
+  items.push(cfg_val!("head"));
+  for i in 0..19_998_i64 {
+    items.push(ConfigValue::Int(i));
+  }
+  let big_arr = ConfigValue::Array(items);
+  assert!(open_tup.validate(&big_arr).is_ok());
+  let resolved = open_tup.resolve(&big_arr).expect("open tuple resolve must not hit step budget on unchecked tail");
+  let arr = resolved.as_array().unwrap();
+  assert_eq!(arr.len(), 20_000);
+  assert_eq!(arr[0], cfg_val!({ "a" => 1, "b" => 7 }));
+  assert_eq!(arr[1], cfg_val!("head"));
+  assert_eq!(arr[2], cfg_val!(0));
+  assert_eq!(arr[19_999], cfg_val!(19_997));
+  assert_compiled_parity(&open_tup, &[big_arr, cfg_val!([{ "a" => 5 }]), cfg_val!([])]);
+
+  // 2. Tuple with rest schema still resolves defaults in tail elements
+  let rest_tup = SchemaType::tuple([s_str()]).rest(def_obj.clone()).build();
+  let rest_in = cfg_val!(["hdr", { "a" => 1 }, { "a" => 2 }]);
+  assert_eq!(rest_tup.resolve(&rest_in).unwrap(), cfg_val!(["hdr", { "a" => 1, "b" => 7 }, { "a" => 2, "b" => 7 }]));
+  assert_compiled_parity(&rest_tup, &[rest_in, cfg_val!(["hdr"])]);
+
+  // 3. Closed tuple still rejects extra items in both validate and resolve
+  let closed_tup = SchemaType::tuple([def_obj, s_str()]).closed().build();
+  let extra = cfg_val!([{ "a" => 1 }, "ok", "extra"]);
+  assert_err_contains(closed_tup.validate(&extra), "more than 2 items");
+  assert_err_contains(closed_tup.resolve(&extra), "more than 2 items");
+  assert_compiled_parity(&closed_tup, &[extra, cfg_val!([{ "a" => 1 }, "ok"])]);
 }
