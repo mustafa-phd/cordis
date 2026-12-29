@@ -707,6 +707,7 @@ fn collect_dirty_specs(specs: &[ResolvedPluginBuild], items: &[DevWatchEvent], o
 fn plugin_build_eq(a: &ResolvedPluginBuild, b: &ResolvedPluginBuild) -> bool {
   a.world == b.world
     && a.watch == b.watch
+    && a.allowed_crates == b.allowed_crates
     && (&a.id, &a.source_dir, a.toolchain, &a.sign_key_path, &a.watch_ignore, &a.ignore_dirs, &a.watch_extensions, &a.output_path, &a.artifact_path, &a.command_steps, &a.target, a.release)
       == (&b.id, &b.source_dir, b.toolchain, &b.sign_key_path, &b.watch_ignore, &b.ignore_dirs, &b.watch_extensions, &b.output_path, &b.artifact_path, &b.command_steps, &b.target, b.release)
 }

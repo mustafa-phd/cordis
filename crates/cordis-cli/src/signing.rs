@@ -71,6 +71,12 @@ pub struct BuildRunOptions {
   pub sign_key: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowedRustCratePolicy {
+  pub name: String,
+  pub version: String,
+  pub checksum: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginBuildConfig {
   #[serde(default)]
   pub id: Option<String>,
@@ -95,6 +101,8 @@ pub struct PluginBuildConfig {
   pub output: String,
   #[serde(default)]
   pub artifact: Option<String>,
+  #[serde(default)]
+  pub allowed_crates: Vec<AllowedRustCratePolicy>,
 }
 macro_rules! impl_kv_display {
   (@row $f:expr, $w:expr, ? $k:expr => $v:expr) => {
@@ -236,6 +244,8 @@ impl std::fmt::Display for PluginToolchain {
 pub fn validate_wasm_plugin_path(path: &str) -> Result<(), PluginPolicyError> {
   let (t, perr) = (path.trim(), |r: String| PluginPolicyError { path: path.into(), reason: r });
   ensure(!t.is_empty(), || perr("plugin path cannot be empty".into()))?;
+  let clean = t.split(['?', '#']).next().unwrap_or(t);
+  ensure(!cordis_fs::has_traversal_or_abs(Path::new(clean)), || perr("plugin path must be relative without `..` traversal or absolute prefix".into()))?;
   let None = find_forbidden_native_extension(t) else {
     return Err(perr(format!("native plugin/addon ({}) is forbidden; only .wasm plugins are allowed", find_forbidden_native_extension(t).unwrap_or_default())));
   };
@@ -265,7 +275,13 @@ impl PluginBuildConfig {
     self.world.as_deref().map_or(Ok(()), |w| validate_wit_world(w).map(|_| ()).map_err(|r| perr(&r)))?;
     ensure(!self.sign_key.as_deref().is_some_and(|s| s.trim().is_empty()), || perr("plugin build `sign_key` path cannot be empty"))?;
     ensure(!self.watch.iter().any(|p| p.trim().is_empty()), || perr("plugin build `watch` pattern cannot be empty"))?;
-    ensure(!self.build.first().is_some_and(|p| p.trim().is_empty()), || perr("plugin build command program (argv[0]) cannot be empty"))
+    ensure(!self.build.first().is_some_and(|p| p.trim().is_empty()), || perr("plugin build command program (argv[0]) cannot be empty"))?;
+    for entry in &self.allowed_crates {
+      let (n, v, c) = (entry.name.trim(), entry.version.trim(), entry.checksum.trim());
+      ensure(!n.is_empty() && !v.is_empty(), || perr("plugin build `allowed_crates` entry requires non-empty `name` and `version`"))?;
+      ensure(c.len() == 64 && c.bytes().all(|b| b.is_ascii_hexdigit()), || perr("plugin build `allowed_crates` entry requires a 64-character hex `checksum`"))?;
+    }
+    Ok(())
   }
 }
 fn open_secret_key_checked(path: &Path) -> Result<std::fs::File, String> {

@@ -164,8 +164,9 @@ async fn build_sign_key_binds_sidecar_manifest_and_unselected_rejects_renamed_ar
     ignore_dirs: vec![],
     watch_extensions: vec![],
     build: vec!["sh".into(), "-c".into(), format!("cp '{}' '{}'", stub.display(), out_a.display())],
-    output: ps(&out_a),
+    output: "./plug_a.wasm".into(),
     artifact: None,
+    allowed_crates: vec![],
   };
   let resolved = resolve_plugin_builds(dir.path(), &[cfg_a], &BuildRunOptions::default()).unwrap();
   build_single_plugin_with_signing_and_env(&resolved[0], Some(Arc::new(load_secret_key(&sk).unwrap())), None).await.unwrap();

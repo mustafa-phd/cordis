@@ -2,10 +2,15 @@ use crate::cli::{BuildOptions, CliOutputOptions, validate_wasm_build_target};
 use crate::commands::{CheckStatus, DoctorCheck};
 use crate::config::{WorkerConfig, extract_plugin_builds, resolve_config_sync};
 use crate::env::{CliEnvResult, EnvLoadOptions, is_dangerous_env_key, load_cli_env_for_config, resolve_base_process_env};
-use crate::signing::{BuildRunOptions, PluginBuildConfig, PluginPolicyError, PluginToolchain, load_secret_key, load_trust_store_from_paths_with_fallback, validate_wit_world, write_file_atomic};
+use crate::signing::{
+  AllowedRustCratePolicy, BuildRunOptions, PluginBuildConfig, PluginPolicyError, PluginToolchain, load_secret_key, load_trust_store_from_paths_with_fallback, validate_wit_world, write_file_atomic,
+};
 use crate::wasm_host::load_confined_sidecar_manifest;
 use crate::{DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_WASM_BUILD_TARGET, DEFAULT_WIT_WORLD, MAX_CMD_OUTPUT_BYTES, MAX_CONFIG_FILE_BYTES, MAX_WASM_FILE_BYTES, ensure};
-use cordis_fs::{ConfineError, GlobMatcher, WatchFilter, canonicalize_under_canon_root, non_empty_parent, parent_dir_or_dot, resolve_relative_path};
+use cordis_fs::{
+  ConfineError, GlobMatcher, WatchFilter, canonicalize_best_effort, canonicalize_under_canon_root, create_dir_all_nofollow, non_empty_parent, normalize_confined_rel_path, parent_dir_or_dot,
+  resolve_relative_path,
+};
 use cordis_integrity::{Blake3Hash, MlDsa65PublicKey, MlDsa65SecretKey};
 use cordis_package_wasm::{encode_wasm_envelope, sign_wasm_artifact, validate_wasm_component_header, wasm_signature_sidecar_path};
 use cordis_spec::value::ConfigValue;
@@ -42,7 +47,7 @@ pub fn resolve_plugin_toolchain(cfg: Option<PluginToolchain>, dir: &Path) -> Bui
 pub fn preset_build_steps(tc: PluginToolchain, target: &str, release: bool) -> Vec<Vec<String>> {
   match tc {
     PluginToolchain::Auto | PluginToolchain::Rust => {
-      let mut step = vec!["cargo".into(), "build".into(), "--target".into(), target.into()];
+      let mut step = vec!["cargo".into(), "build".into(), "--frozen".into(), "--offline".into(), "--target".into(), target.into()];
       release.then(|| step.push("--release".into()));
       vec![step]
     }
@@ -77,12 +82,29 @@ pub struct CargoMetadata {
   pub workspace_root: String,
   pub target_directory: Option<String>,
   pub packages: Vec<CargoMetadataPackage>,
+  pub resolve: Option<CargoMetadataResolve>,
+}
+#[doc(hidden)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct CargoMetadataResolve {
+  pub nodes: Vec<CargoMetadataResolveNode>,
+}
+#[doc(hidden)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct CargoMetadataResolveNode {
+  pub id: String,
+  pub dependencies: Vec<String>,
 }
 #[doc(hidden)]
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct CargoMetadataPackage {
+  pub id: Option<String>,
   pub name: Option<String>,
+  pub version: Option<String>,
+  pub source: Option<String>,
   pub manifest_path: Option<String>,
   pub targets: Vec<CargoMetadataTarget>,
   pub dependencies: Vec<CargoMetadataDep>,
@@ -112,7 +134,7 @@ pub fn parse_cargo_metadata_json(bytes: &[u8]) -> std::result::Result<CargoMetad
 fn run_cargo_metadata(manifest_path: &Path) -> std::result::Result<CargoMetadata, String> {
   let cargo = std::env::var_os("CARGO").filter(|v| !v.is_empty()).unwrap_or_else(|| "cargo".into());
   let mut cmd = std::process::Command::new(cargo);
-  cmd.env_clear().envs(preset_build_host_env()).args(["metadata", "--no-deps", "--format-version", "1", "--manifest-path"]).arg(manifest_path);
+  cmd.env_clear().envs(preset_build_host_env()).args(["metadata", "--frozen", "--offline", "--format-version", "1", "--manifest-path"]).arg(manifest_path);
   let (status, out_bytes, err_bytes) = run_command_bounded_sync(&mut cmd, "cargo metadata", CARGO_METADATA_TIMEOUT, MAX_CARGO_METADATA_BYTES + 1).map_err(|e| e.to_string())?;
   ensure(status.success(), || format!("cargo metadata failed: {}", String::from_utf8_lossy(&err_bytes).trim()))?;
   parse_cargo_metadata_json(&out_bytes)
@@ -213,6 +235,7 @@ impl From<PluginPolicyError> for BuildError {
 pub struct ResolvedPluginBuild {
   pub id: String,
   pub explicit_id: Option<String>,
+  pub project_root: PathBuf,
   pub source_dir: PathBuf,
   pub toolchain: PluginToolchain,
   pub world: String,
@@ -223,6 +246,7 @@ pub struct ResolvedPluginBuild {
   pub watch_extensions: Vec<String>,
   pub output_path: PathBuf,
   pub artifact_path: Option<PathBuf>,
+  pub allowed_crates: Vec<AllowedRustCratePolicy>,
   pub command_steps: Vec<Vec<String>>,
   pub uses_default_cargo: bool,
   pub uses_preset_build: bool,
@@ -261,7 +285,10 @@ pub fn detect_plugin_toolchain(dir: &Path) -> Option<PluginToolchain> {
   dir.join("Cargo.toml").is_file().then_some(PluginToolchain::Rust)
 }
 pub fn validate_rust_plugin_source(dir: &Path, id: &str) -> BuildResult<()> {
-  validate_rust_plugin_source_with_artifact(dir, id).map(|_| ())
+  validate_rust_plugin_source_with_policy(dir, id, &[])
+}
+pub fn validate_rust_plugin_source_with_policy(dir: &Path, id: &str, allowed_crates: &[AllowedRustCratePolicy]) -> BuildResult<()> {
+  validate_rust_plugin_source_with_artifact(dir, id, allowed_crates).map(|_| ())
 }
 pub fn is_allowed_preset_compiler(program: &str) -> bool {
   matches!(program, "cargo")
@@ -338,15 +365,32 @@ pub fn validate_polyglot_plugin_source(spec: &ResolvedPluginBuild, steps: &[Vec<
       .map(|_| ())
   })
 }
+fn confine_build_wasm_path(canon_base: &Path, raw: &str, label: &str, id: &str) -> BuildResult<PathBuf> {
+  let pol = |reason: String| BuildError::Policy(PluginPolicyError { path: format!("{id} ({raw})"), reason });
+  let rel = normalize_confined_rel_path(Path::new(raw.trim())).filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| pol(format!("{label} `{raw}` escapes project root")))?;
+  let mut cur = canon_base.to_path_buf();
+  for comp in rel.components() {
+    cur.push(comp);
+    if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+      return Err(pol(format!("{label} `{raw}` contains forbidden symlink component")));
+    }
+  }
+  canonicalize_best_effort(&canon_base.join(&rel)).filter(|p| p.starts_with(canon_base) && p != canon_base).ok_or_else(|| pol(format!("{label} `{raw}` escapes project root")))
+}
 pub fn resolve_plugin_builds(base: &Path, cfgs: &[PluginBuildConfig], opts: &BuildRunOptions) -> BuildResult<Vec<ResolvedPluginBuild>> {
   let target = validate_wasm_build_target(&opts.target).map_err(bmsg)?;
+  let canon_base = canonicalize_best_effort(base).ok_or_else(|| bmsg(format!("cannot canonicalize project root `{}`", base.display())))?;
   let join = |p: &str| resolve_relative_path(base, p);
   cfgs
     .iter()
     .enumerate()
     .map(|(i, c)| {
       c.validate()?;
-      let (source_dir, output_path) = (join(&c.source), join(&c.output));
+      let explicit_id = c.id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+      let id = explicit_id.clone().unwrap_or_else(|| format!("plugin-{i}"));
+      let source_dir = join(&c.source);
+      let output_path = confine_build_wasm_path(&canon_base, &c.output, "output", &id)?;
+      let artifact_path = c.artifact.as_deref().map(|a| confine_build_wasm_path(&canon_base, a, "artifact", &id)).transpose()?;
       let world = validate_wit_world(c.world.as_deref().or(opts.world.as_deref()).unwrap_or(DEFAULT_WIT_WORLD)).map_err(bmsg)?.to_owned();
       let (tc, steps, def_cargo, preset) = if c.build.is_empty() {
         let tc = resolve_plugin_toolchain(c.toolchain, &source_dir)?;
@@ -359,16 +403,12 @@ pub fn resolve_plugin_builds(base: &Path, cfgs: &[PluginBuildConfig], opts: &Bui
         };
         (tc, vec![c.build.clone()], false, false)
       };
-      let (explicit_id, sign_key_path, artifact_path) = (
-        c.id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from),
-        c.sign_key.as_deref().map(join).or_else(|| opts.sign_key.as_deref().map(resolve_cli_sign_key_path)),
-        c.artifact.as_deref().map(join),
-      );
-      let (id, watch, watch_ignore, ignore_dirs, watch_extensions) =
-        (explicit_id.clone().unwrap_or_else(|| format!("plugin-{i}")), c.watch.clone(), c.watch_ignore.clone(), c.ignore_dirs.clone(), c.watch_extensions.clone());
+      let sign_key_path = c.sign_key.as_deref().map(join).or_else(|| opts.sign_key.as_deref().map(resolve_cli_sign_key_path));
+      let (watch, watch_ignore, ignore_dirs, watch_extensions, allowed_crates) = (c.watch.clone(), c.watch_ignore.clone(), c.ignore_dirs.clone(), c.watch_extensions.clone(), c.allowed_crates.clone());
       Ok(ResolvedPluginBuild {
         id,
         explicit_id,
+        project_root: canon_base.clone(),
         source_dir,
         toolchain: tc,
         world,
@@ -379,6 +419,7 @@ pub fn resolve_plugin_builds(base: &Path, cfgs: &[PluginBuildConfig], opts: &Bui
         watch_extensions,
         output_path,
         artifact_path,
+        allowed_crates,
         command_steps: steps,
         uses_default_cargo: def_cargo,
         uses_preset_build: preset,
@@ -600,7 +641,90 @@ fn verified_local_cordis_sdk_dep(root: &Path, dep_raw: &Path, home: Option<&Path
     .then(|| (anc.to_path_buf(), canon_dep.clone()))
   })
 }
-fn validate_rust_plugin_source_with_artifact(dir: &Path, id: &str) -> BuildResult<Option<String>> {
+const DEFAULT_CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
+#[derive(Default, Deserialize)]
+struct CargoLockFile {
+  #[serde(default)]
+  package: Vec<CargoLockPackage>,
+}
+#[derive(Deserialize)]
+struct CargoLockPackage {
+  name: String,
+  version: String,
+  #[serde(default)]
+  source: Option<String>,
+  #[serde(default)]
+  checksum: Option<String>,
+}
+type LockChecksums = HashMap<(String, String, Option<String>), String>;
+fn load_cargo_lock_checksums(ws_root: &Path, pol: &impl Fn(String) -> BuildError) -> BuildResult<LockChecksums> {
+  let lock_path = canonicalize_under_canon_root(ws_root, &ws_root.join("Cargo.lock"), true).map_err(|e| map_confine(e, "workspace Cargo.lock", "workspace root", pol))?;
+  let text = cordis_fs::read_bounded_string_nofollow(&lock_path, MAX_CARGO_METADATA_BYTES).map_err(|e| pol(format!("read Cargo.lock: {e}")))?;
+  let parsed: CargoLockFile = toml::from_str(&text).map_err(|e| pol(format!("parse Cargo.lock: {e}")))?;
+  Ok(parsed.package.into_iter().filter_map(|p| p.checksum.filter(|c| !c.trim().is_empty()).map(|c| ((p.name, p.version, p.source), c))).collect())
+}
+fn is_allowed_external_crate(pkg: &CargoMetadataPackage, lock_checksums: &LockChecksums, allowed_crates: &[AllowedRustCratePolicy]) -> bool {
+  let (Some(name), Some(version), Some(src)) = (pkg.name.as_deref(), pkg.version.as_deref(), pkg.source.as_deref()) else { return false };
+  let Some(lock_sum) = lock_checksums.get(&(name.to_owned(), version.to_owned(), Some(src.to_owned()))) else { return false };
+  allowed_crates.iter().any(|e| {
+    let cs = e.checksum.trim();
+    cs.len() == 64 && cs.bytes().all(|b| b.is_ascii_hexdigit()) && e.name.trim() == name && e.version.trim() == version && lock_sum.eq_ignore_ascii_case(cs)
+  })
+}
+fn reachable_package_ids(meta: &CargoMetadata, root_manifest: &Path) -> Option<HashSet<String>> {
+  let resolve = meta.resolve.as_ref()?;
+  let root_id = meta.packages.iter().find_map(|p| {
+    let mp = p.manifest_path.as_deref()?;
+    let canon = std::fs::canonicalize(mp).unwrap_or_else(|_| PathBuf::from(mp));
+    (canon == root_manifest).then(|| p.id.clone()).flatten()
+  })?;
+  let deps_by_id: HashMap<&str, &[String]> = resolve.nodes.iter().map(|n| (n.id.as_str(), n.dependencies.as_slice())).collect();
+  let (mut seen, mut q) = (HashSet::from([root_id.clone()]), VecDeque::from([root_id]));
+  while let Some(cur) = q.pop_front() {
+    for dep in deps_by_id.get(cur.as_str()).copied().unwrap_or_default() {
+      if seen.insert(dep.clone()) {
+        q.push_back(dep.clone());
+      }
+    }
+  }
+  Some(seen)
+}
+fn inspect_metadata_packages(
+  packages: &[CargoMetadataPackage], reachable: Option<&HashSet<String>>, lock_checksums: &LockChecksums, allowed_crates: &[AllowedRustCratePolicy], pol: &impl Fn(String) -> BuildError,
+) -> BuildResult<()> {
+  for pkg in packages {
+    if let Some(ids) = reachable
+      && pkg.id.as_deref().is_some_and(|id| !ids.contains(id))
+    {
+      continue;
+    }
+    let name = pkg.name.as_deref().unwrap_or("<unknown>");
+    let ver = pkg.version.as_deref().unwrap_or("<unknown>");
+    let pkg_lbl = pkg.id.as_deref().map_or_else(|| format!("{name} {ver}"), str::to_owned);
+    if let Some(src) = pkg.source.as_deref() {
+      let allowed = is_allowed_external_crate(pkg, lock_checksums, allowed_crates);
+      if src.starts_with("git+") {
+        ensure(allowed, || pol(format!("git dependency `{pkg_lbl}` ({src}) is forbidden")))?;
+      } else if src != DEFAULT_CRATES_IO_SOURCE {
+        ensure(allowed, || pol(format!("non-default registry dependency `{pkg_lbl}` ({src}) is forbidden")))?;
+      }
+      for kind in pkg.targets.iter().flat_map(|t| &t.kind) {
+        if kind == "custom-build" {
+          ensure(allowed, || pol(format!("custom package.build is forbidden in dependency `{pkg_lbl}`")))?;
+        } else if kind == "proc-macro" {
+          ensure(allowed, || pol(format!("proc-macro crates are forbidden in dependency `{pkg_lbl}`")))?;
+        }
+      }
+    } else {
+      for kind in pkg.targets.iter().flat_map(|t| &t.kind) {
+        ensure(kind != "custom-build", || pol(format!("custom package.build is forbidden in crate `{pkg_lbl}`")))?;
+        ensure(kind != "proc-macro", || pol(format!("proc-macro crates are forbidden in crate `{pkg_lbl}`")))?;
+      }
+    }
+  }
+  Ok(())
+}
+fn validate_rust_plugin_source_with_artifact(dir: &Path, id: &str, allowed_crates: &[AllowedRustCratePolicy]) -> BuildResult<Option<String>> {
   let pol = |reason: String| BuildError::Policy(PluginPolicyError { path: format!("{id} ({})", dir.display()), reason });
   let root = std::fs::canonicalize(dir).map_err(|e| pol(format!("cannot canonicalize source dir: {e}")))?;
   ensure(root.is_dir(), || pol("source path is not a directory".into()))?;
@@ -614,14 +738,20 @@ fn validate_rust_plugin_source_with_artifact(dir: &Path, id: &str) -> BuildResul
   let ws_raw = PathBuf::from(&meta.workspace_root);
   let ws_root = std::fs::canonicalize(&ws_raw).unwrap_or(ws_raw);
   let (enclosing_ws, mut pkg_by_dir) = (ws_root != root, HashMap::<PathBuf, CargoMetadataPackage>::new());
+  let lock_checksums = if allowed_crates.is_empty() { LockChecksums::new() } else { load_cargo_lock_checksums(&ws_root, &pol)? };
+  let reachable = enclosing_ws.then(|| reachable_package_ids(&meta, &root_manifest)).flatten();
+  inspect_metadata_packages(&meta.packages, reachable.as_ref(), &lock_checksums, allowed_crates, &pol)?;
   let (confinement_root, scope_label) = if enclosing_ws { (ws_root.as_path(), "workspace root") } else { (root.as_path(), "plugin root") };
-  let index_pkgs = |pkgs: Vec<CargoMetadataPackage>, map: &mut HashMap<PathBuf, CargoMetadataPackage>| {
+  let index_local_pkgs = |pkgs: Vec<CargoMetadataPackage>, map: &mut HashMap<PathBuf, CargoMetadataPackage>| {
     for pkg in pkgs {
+      if pkg.source.is_some() {
+        continue;
+      }
       let Some(k) = pkg.manifest_path.as_deref().and_then(|s| Path::new(s).parent()).map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())) else { continue };
       map.entry(k).or_insert(pkg);
     }
   };
-  index_pkgs(meta.packages, &mut pkg_by_dir);
+  index_local_pkgs(meta.packages, &mut pkg_by_dir);
   let (mut visited, mut queue, mut allowed_sdk_ws) = (HashSet::new(), VecDeque::from([root.clone()]), None::<PathBuf>);
   if !enclosing_ws {
     queue.extend(pkg_by_dir.keys().filter(|&d| *d != root).cloned());
@@ -647,7 +777,11 @@ fn validate_rust_plugin_source_with_artifact(dir: &Path, id: &str) -> BuildResul
     ensure(cordis_fs::open_dir_nofollow(&cdir).map_err(|e| pol(format!("{lbl} unreadable: {e}")))?.symlink_metadata("build.rs").is_err(), || pol(format!("build.rs is forbidden in {lbl}")))?;
     let mpath = inside(&cdir, &cdir.join("Cargo.toml"), &format!("{lbl} Cargo.toml"), "crate root")?;
     let text = if cdir == root { root_toml.clone() } else { cordis_fs::read_bounded_string_nofollow(&mpath, MAX_CONFIG_FILE_BYTES).map_err(|e| pol(e.to_string()))? };
-    (!pkg_by_dir.contains_key(&cdir)).then(|| run_cargo_metadata(&mpath).map_err(pol).map(|sub| index_pkgs(sub.packages, &mut pkg_by_dir))).transpose()?;
+    if !pkg_by_dir.contains_key(&cdir) {
+      let sub = run_cargo_metadata(&mpath).map_err(pol)?;
+      inspect_metadata_packages(&sub.packages, None, &lock_checksums, allowed_crates, &pol)?;
+      index_local_pkgs(sub.packages, &mut pkg_by_dir);
+    }
     for kind in pkg_by_dir.get(&cdir).into_iter().flat_map(|p| &p.targets).flat_map(|t| &t.kind) {
       ensure(kind != "custom-build", || pol(format!("custom package.build is forbidden in {lbl}")))?;
       ensure(kind != "proc-macro", || pol(format!("proc-macro crates are forbidden in {lbl}")))?;
@@ -677,8 +811,8 @@ async fn build_single_plugin_with_timeout(
   let (cargo_target_root, expected_wasm_name, resolved_steps) = crate::blocking(
     move || -> BuildResult<PreparedBuildPlan> {
       prep_spec.uses_preset_build.then(|| validate_polyglot_plugin_source(&prep_spec, prep_spec.command_steps())).transpose()?;
-      let expected_wasm_name = if prep_spec.uses_default_cargo { validate_rust_plugin_source_with_artifact(&prep_spec.source_dir, &prep_spec.id)? } else { None };
-      non_empty_parent(&prep_spec.output_path).map(|dir| std::fs::create_dir_all(dir).map_err(|e| bctx("create output dir", e))).transpose()?;
+      let expected_wasm_name = if prep_spec.uses_default_cargo { validate_rust_plugin_source_with_artifact(&prep_spec.source_dir, &prep_spec.id, &prep_spec.allowed_crates)? } else { None };
+      non_empty_parent(&prep_spec.output_path).map(|dir| create_dir_all_nofollow(dir, None).map_err(|e| bctx("create output dir", e))).transpose()?;
       let cargo_target_root = prep_spec.uses_default_cargo.then(|| resolve_cargo_target_root(&prep_spec, prep_env.as_ref()));
       let steps = prep_spec.command_steps().iter().filter_map(|s| s.split_first().map(|(p, a)| (PathBuf::from(p), p.clone(), a.to_vec()))).collect();
       Ok((cargo_target_root, expected_wasm_name, steps))
@@ -715,8 +849,13 @@ async fn build_single_plugin_with_timeout(
   let post_spec = spec.clone();
   let (byte_len, signed) = crate::blocking(
     move || -> BuildResult<(usize, bool)> {
-      let src = if post_spec.artifact_path.is_some() {
-        post_spec.artifact_path.clone()
+      let src = if let Some(art) = post_spec.artifact_path.as_deref() {
+        let canon_root = std::fs::canonicalize(&post_spec.project_root).map_err(|e| bctx("canonicalize project root", e))?;
+        let confined = canonicalize_under_canon_root(&canon_root, art, false).map_err(|e| match e {
+          ConfineError::Escapes => BuildError::Policy(PluginPolicyError { path: post_spec.id.clone(), reason: format!("artifact `{}` escapes project root", art.display()) }),
+          ConfineError::BaseIo(err) | ConfineError::TargetIo(err) => bctx("read artifact", err),
+        })?;
+        Some(confined)
       } else if post_spec.uses_default_cargo {
         let dir =
           cargo_target_root.as_deref().ok_or_else(|| bmsg("cargo target root missing for default cargo build"))?.join(&post_spec.target).join(if post_spec.release { "release" } else { "debug" });

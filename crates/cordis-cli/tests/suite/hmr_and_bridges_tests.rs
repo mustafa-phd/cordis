@@ -1270,35 +1270,35 @@ crate::common::mt_test!(cli_wasm_manifest_name_first_partial_duplicate_unmatched
     ..Default::default()
   };
   let penv = BTreeMap::new();
-  let rt = crate::common::boot_runtime_with_env(&mk_cfg(vec![ps(&wasm_a), ps(&wasm_b)], vec![ps(&man_b), ps(&man_a)]), &penv).await;
+  let rt = crate::common::boot_runtime_with_env(&mk_cfg(vec!["./alpha.wasm".into(), "./beta.wasm".into()], vec![ps(&man_b), ps(&man_a)]), &penv).await;
   let loaded = rt.include().wasm_plugins().all();
   let by_name: BTreeMap<_, _> = loaded.iter().map(|p| (p.manifest.name.as_str(), &p.manifest.allowed_events)).collect();
   assert!(by_name["alpha"].contains("ev:alpha") && !by_name["alpha"].contains("ev:beta") && by_name["beta"].contains("ev:beta") && !by_name["beta"].contains("ev:alpha"));
   rt.shutdown().await;
   let man_custom = dir.write_file("custom.manifest.json", r#"{"name":"custom-alpha","allowed_events":["ev:custom-alpha"]}"#);
-  let rt_ooo = crate::common::try_boot_runtime_with_env(&mk_cfg(vec![ps(&wasm_a), ps(&wasm_b)], vec![ps(&man_b), ps(&man_custom)]), Some(&penv)).await.unwrap();
+  let rt_ooo = crate::common::try_boot_runtime_with_env(&mk_cfg(vec!["./alpha.wasm".into(), "./beta.wasm".into()], vec![ps(&man_b), ps(&man_custom)]), Some(&penv)).await.unwrap();
   let loaded_ooo = rt_ooo.include().wasm_plugins().all();
   let (a_ooo, b_ooo) = (loaded_ooo.iter().find(|p| p.path.ends_with("alpha.wasm")).unwrap(), loaded_ooo.iter().find(|p| p.path.ends_with("beta.wasm")).unwrap());
   assert!(a_ooo.manifest.allowed_events.contains("ev:custom-alpha") && !a_ooo.manifest.allowed_events.contains("ev:beta"));
   assert!(b_ooo.manifest.allowed_events.contains("ev:beta") && !b_ooo.manifest.allowed_events.contains("ev:custom-alpha"));
   rt_ooo.shutdown().await;
-  let rt_p = crate::common::try_boot_runtime_with_env(&mk_cfg(vec![ps(&wasm_a), ps(&wasm_b)], vec![ps(&man_b)]), Some(&penv)).await.unwrap();
+  let rt_p = crate::common::try_boot_runtime_with_env(&mk_cfg(vec!["./alpha.wasm".into(), "./beta.wasm".into()], vec![ps(&man_b)]), Some(&penv)).await.unwrap();
   let loaded_p = rt_p.include().wasm_plugins().all();
   assert!(!loaded_p.iter().find(|p| p.path.ends_with("alpha.wasm")).unwrap().manifest.allowed_events.contains("ev:beta"));
   assert!(loaded_p.iter().find(|p| p.path.ends_with("beta.wasm")).unwrap().manifest.allowed_events.contains("ev:beta"));
   rt_p.shutdown().await;
   for (file, json, plugins, expected) in [
-    ("gamma.manifest.json", r#"{"name":"gamma","allowed_events":["ev:gamma"]}"#, vec![&wasm_a, &wasm_b], "unmatched"),
-    ("unnamed.manifest.json", r#"{"name":"","allowed_events":["ev:anon"]}"#, vec![&wasm_a, &wasm_b], "unmatched"),
-    ("alpha_dup.manifest.json", r#"{"name":"alpha","allowed_events":["ev:alpha2"]}"#, vec![&wasm_a], "duplicate"),
+    ("gamma.manifest.json", r#"{"name":"gamma","allowed_events":["ev:gamma"]}"#, vec!["./alpha.wasm", "./beta.wasm"], "unmatched"),
+    ("unnamed.manifest.json", r#"{"name":"","allowed_events":["ev:anon"]}"#, vec!["./alpha.wasm", "./beta.wasm"], "unmatched"),
+    ("alpha_dup.manifest.json", r#"{"name":"alpha","allowed_events":["ev:alpha2"]}"#, vec!["./alpha.wasm"], "duplicate"),
   ] {
     let mp = dir.write_file(file, json);
     let mans = if expected == "duplicate" { vec![ps(&man_a), ps(&mp)] } else { vec![ps(&mp)] };
-    let err = crate::common::try_boot_runtime_with_env(&mk_cfg(plugins.into_iter().map(ps).collect(), mans), Some(&penv)).await.err().unwrap();
+    let err = crate::common::try_boot_runtime_with_env(&mk_cfg(plugins.into_iter().map(str::to_owned).collect(), mans), Some(&penv)).await.err().unwrap();
     assert!(err.to_string().contains(expected), "got: {err}");
   }
-  let wasm_a2 = dir.write_file("sub/alpha.wasm", &wasm_bytes);
-  let rt_same = crate::common::try_boot_runtime_with_env(&mk_cfg(vec![ps(&wasm_a), ps(&wasm_a2)], vec![ps(&man_a)]), Some(&penv)).await.unwrap();
+  let _wasm_a2 = dir.write_file("sub/alpha.wasm", &wasm_bytes);
+  let rt_same = crate::common::try_boot_runtime_with_env(&mk_cfg(vec!["./alpha.wasm".into(), "./sub/alpha.wasm".into()], vec![ps(&man_a)]), Some(&penv)).await.unwrap();
   assert_eq!(rt_same.include().wasm_plugins().all().iter().filter(|p| p.manifest.allowed_events.contains("ev:alpha")).count(), 1);
   rt_same.shutdown().await;
   let kp = MlDsa65Keypair::generate().unwrap();
@@ -1306,7 +1306,7 @@ crate::common::mt_test!(cli_wasm_manifest_name_first_partial_duplicate_unmatched
   signed_man.allowed_events.insert("ev:signed".into());
   signed_man.signature = Some(sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some(signed_man.name.clone()), Some(&signed_man)).unwrap());
   let man_signed = dir.write_file("alpha_signed.manifest.json", serde_json::to_string(&signed_man).unwrap());
-  let rt_s = crate::common::try_boot_runtime_with_trust_keys(&mk_cfg(vec![ps(&wasm_a)], vec![ps(&man_signed)]), Some(&penv), &[kp.public_key().clone()]).await.unwrap();
+  let rt_s = crate::common::try_boot_runtime_with_trust_keys(&mk_cfg(vec!["./alpha.wasm".into()], vec![ps(&man_signed)]), Some(&penv), &[kp.public_key().clone()]).await.unwrap();
   assert!(rt_s.include().wasm_plugins().all()[0].manifest.signature.is_some());
   rt_s.shutdown().await;
 });

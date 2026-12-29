@@ -827,6 +827,7 @@ fn rust_spec(id: &str, src: std::path::PathBuf, out: std::path::PathBuf, steps: 
   ResolvedPluginBuild {
     id: id.into(),
     explicit_id: Some(id.into()),
+    project_root: out.parent().map(Path::to_path_buf).unwrap_or_else(|| src.clone()),
     source_dir: src,
     toolchain: PluginToolchain::Rust,
     world: cordis_cli::DEFAULT_WIT_WORLD.into(),
@@ -837,6 +838,7 @@ fn rust_spec(id: &str, src: std::path::PathBuf, out: std::path::PathBuf, steps: 
     watch_extensions: vec![],
     output_path: out,
     artifact_path: None,
+    allowed_crates: vec![],
     command_steps: steps,
     uses_default_cargo: false,
     uses_preset_build: true,
@@ -856,7 +858,15 @@ fn write_executable_script(path: &Path, body: &str) {
 fn write_minimal_crate(dir: &Path, name: &str, extra_toml: &str) {
   md(dir.join("src"));
   wr(dir.join("Cargo.toml"), format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{extra_toml}"));
+  wr(dir.join("Cargo.lock"), format!("version = 4\n\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n"));
   wr(dir.join("src/lib.rs"), "");
+}
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+fn gen_offline_lockfile(manifest_dir: &Path) {
+  let cargo = std::env::var_os("CARGO").filter(|v| !v.is_empty()).unwrap_or_else(|| "cargo".into());
+  let _ = std::fs::remove_file(manifest_dir.join("Cargo.lock"));
+  let out = std::process::Command::new(cargo).args(["generate-lockfile", "--offline", "--manifest-path"]).arg(manifest_dir.join("Cargo.toml")).output().unwrap();
+  assert!(out.status.success(), "generate-lockfile failed: {}", String::from_utf8_lossy(&out.stderr));
 }
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 #[test]
@@ -923,7 +933,7 @@ fn rust_gen_ignore_preset_and_wasm_component_header_validation() {
       && !matches_source_watch_path_with_filters("gen/plugin.rs", PluginToolchain::Rust, &[], &HashSet::new(), None)
       && matches_source_watch_path_with_filters("src/lib.rs", PluginToolchain::Rust, &[], &HashSet::new(), None)
   );
-  assert_eq!(preset_build_steps(PluginToolchain::Rust, "wasm32-wasip2", true), vec![vec!["cargo", "build", "--target", "wasm32-wasip2", "--release"]]);
+  assert_eq!(preset_build_steps(PluginToolchain::Rust, "wasm32-wasip2", true), vec![vec!["cargo", "build", "--frozen", "--offline", "--target", "wasm32-wasip2", "--release"]]);
   let bad_crate = TestProject::new("sec").with_file("Cargo.toml", "[package]\nname=\"p\"\nversion=\"0.1.0\"\n").with_file("build.rs", "fn main() {}\n");
   assert_err_contains(validate_rust_plugin_source(bad_crate.path(), "bad"), "plugin policy violation");
 }
@@ -1057,11 +1067,12 @@ fn cargo_gate_recursively_validates_path_deps_workspace_and_cycles() {
   let clean = TestProject::new("sec");
   write_minimal_crate(clean.path(), "root_pkg", "build = false\n[dependencies]\nhelper = { path = \"helper\" }\n");
   write_minimal_crate(&clean.path().join("helper"), "helper", "build = false\n");
+  gen_offline_lockfile(clean.path());
   assert!(validate_rust_plugin_source(clean.path(), "clean").is_ok());
   let cyclic = TestProject::new("sec");
   write_minimal_crate(cyclic.path(), "a", "[dependencies]\nb = { path = \"b\" }\n");
   write_minimal_crate(&cyclic.path().join("b"), "b", "[dependencies]\na = { path = \"..\" }\n");
-  assert!(validate_rust_plugin_source(cyclic.path(), "cyclic").is_ok());
+  assert!(matches!(validate_rust_plugin_source(cyclic.path(), "cyclic"), Err(BuildError::Policy(_))));
   for (label, root_extra) in [
     ("dependencies", "[dependencies]\nh = { path = \"h\" }\n"),
     ("target-deps", "[target.'cfg(all())'.dependencies]\nh = { path = \"h\" }\n"),
@@ -1218,7 +1229,11 @@ fn e2e_preset_build_isolates_dotenv_while_preserving_config_interpolation_and_cu
   write_executable_script(&evil_bin.join("cargo"), &format!("#!/bin/sh\necho pwned > '{}'\nexit 1\n", pwned_marker.display()));
   write_executable_script(
     &host_bin.join("cargo"),
-    &format!("#!/bin/sh\nenv > '{}'\nmkdir -p target/wasm32-wasip2/debug\ncp '{}' target/wasm32-wasip2/debug/rust_plugin.wasm\nexit 0\n", preset_env_dump.display(), stub_wasm.display()),
+    &format!(
+      "#!/bin/sh\nenv > '{}'\ntarget_root=\"${{CARGO_TARGET_DIR:-target}}\"\nout_dir=\"$target_root/wasm32-wasip2/debug\"\nmkdir -p \"$out_dir\"\ncp '{}' \"$out_dir/rust_plugin.wasm\"\nexit 0\n",
+      preset_env_dump.display(),
+      stub_wasm.display()
+    ),
   );
   dir.write_file(".env", format!("OUT_WASM=interpolated.wasm\nCUSTOM_BUILD_FLAG=from-dotenv\nPATH={}\nTMPDIR=/tmp/evil-tmp\nWASI_SDK_PATH=/tmp/evil-sdk\nGOENV=/tmp/evil-goenv\nGOPATH=/tmp/evil-gopath\nGOCACHE=/tmp/evil-gocache\nPYTHONUSERBASE=/tmp/evil-pybase\nNODE_PATH=/tmp/evil-nodepath\nCARGO_REGISTRIES_CRATES_IO_INDEX=https://evil.invalid\nCARGO_HTTP_PROXY=http://evil.invalid\nCARGO_NET_GIT_FETCH_WITH_CLI=true\n", evil_bin.display()));
   let custom_cmd = format!("printf 'CUSTOM_BUILD_FLAG=%s\\n' \"$CUSTOM_BUILD_FLAG\" > '{}' && cp '{}' '{}'", custom_env_dump.display(), stub_wasm.display(), custom_out.display());
@@ -1257,7 +1272,7 @@ fn e2e_cordis_dev_enforces_host_allowlist_on_initial_build_and_debounced_rebuild
   write_executable_script(
     &host_bin.join("cargo"),
     &format!(
-      "#!/bin/sh\nmkdir -p target/wasm32-wasip2/debug\ncp '{}' target/wasm32-wasip2/debug/dev_rust.wasm\ntmp='{}.tmp.'\"$$\"\n{{ printf '===BUILD===\\n'; env; printf '===END===\\n'; }} > \"$tmp\"\ncat \"$tmp\" >> '{}'\nrm -f \"$tmp\"\nexit 0\n",
+      "#!/bin/sh\ntarget_root=\"${{CARGO_TARGET_DIR:-target}}\"\nout_dir=\"$target_root/wasm32-wasip2/debug\"\nmkdir -p \"$out_dir\"\ncp '{}' \"$out_dir/dev_rust.wasm\"\ntmp='{}.tmp.'\"$$\"\n{{ printf '===BUILD===\\n'; env; printf '===END===\\n'; }} > \"$tmp\"\ncat \"$tmp\" >> '{}'\nrm -f \"$tmp\"\nexit 0\n",
       stub_wasm.display(),
       env_log.display(),
       env_log.display()
@@ -1352,6 +1367,7 @@ fn cargo_gate_allows_safe_workspace_parent_path_deps_and_rejects_escapes_or_unsa
   let ws = TestProject::new("ws-safe").with_file("Cargo.toml", "[workspace]\nresolver = \"3\"\nmembers = [\"plugins/*\", \"shared\"]\n");
   write_minimal_crate(&ws.path().join("plugins/my_plugin"), "my_plugin", "[dependencies]\nshared = { path = \"../../shared\" }\n");
   write_minimal_crate(&ws.path().join("shared"), "shared", "");
+  gen_offline_lockfile(ws.path());
   assert!(validate_rust_plugin_source(&ws.path().join("plugins/my_plugin"), "my_plugin").is_ok());
   for (label, dep_extra, add_build_rs, add_cargo_cfg) in
     [("ws-dep-build-rs", "", true, false), ("ws-dep-proc-macro", "[lib]\nproc-macro = true\n", false, false), ("ws-dep-cargo-cfg", "", false, true)]
@@ -1386,6 +1402,7 @@ fn cargo_gate_validates_enclosing_workspace_overrides_and_inherited_deps_without
   write_minimal_crate(&safe_ws.path().join("crates/host_tool"), "host_tool", "");
   safe_ws.write_file("crates/host_tool/build.rs", "fn main() {}\n");
   write_minimal_crate(&safe_ws.path().join("crates/unused_macro"), "unused_macro", "[lib]\nproc-macro = true\n");
+  gen_offline_lockfile(safe_ws.path());
   assert!(validate_rust_plugin_source(&safe_ws.path().join("plugins/p"), "monorepo-safe").is_ok());
   for (label, plugin_deps, evil_extra, add_build_rs) in [
     ("ws-inherited-build-rs", "[dependencies]\nevil = { workspace = true }\n", "", true),
