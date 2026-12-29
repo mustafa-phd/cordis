@@ -2,8 +2,14 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, ops::Deref, sync::Arc};
 use zeroize::Zeroizing;
 pub const DEFAULT_TLS_SESSION_CACHE_CAPACITY: usize = 256;
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 pub struct SecretBytes(Arc<Zeroizing<Vec<u8>>>);
+impl PartialEq for SecretBytes {
+  #[inline]
+  fn eq(&self, other: &Self) -> bool {
+    cordis_integrity::constant_time_eq_bytes(self.as_slice(), other.as_slice())
+  }
+}
 impl std::hash::Hash for SecretBytes {
   fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
     self.as_slice().hash(state);

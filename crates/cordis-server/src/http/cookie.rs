@@ -75,8 +75,14 @@ pub fn verify_cookie_value<'a>(name: &str, signed: &'a str, ring: &CookieKeyRing
   bail_if!(cordis_integrity::constant_time_eq_32(&compute_cookie_mac(&ring.primary, name, value), &tag), Some(VerifiedCookie { value, rotated: false }));
   ring.fallbacks.iter().find(|k| cordis_integrity::constant_time_eq_32(&compute_cookie_mac(k, name, value), &tag)).map(|_| VerifiedCookie { value, rotated: true })
 }
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 pub struct CookieKey([u8; 32]);
+impl PartialEq for CookieKey {
+  #[inline]
+  fn eq(&self, other: &Self) -> bool {
+    cordis_integrity::constant_time_eq_32(&self.0, &other.0)
+  }
+}
 impl std::fmt::Debug for CookieKey {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     f.debug_tuple("CookieKey").field(&"[REDACTED]").finish()
