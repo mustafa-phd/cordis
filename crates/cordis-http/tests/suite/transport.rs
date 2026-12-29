@@ -2557,16 +2557,16 @@ http_test!(duration_auth_native_body_final_timeout_retry_budget_classifier_and_p
     .bearer_auth("tok-123");
   assert_eq!((rcfg.config.timeout, rcfg.config.connect_timeout, rcfg.config.headers_timeout, rcfg.config.body_timeout), (Some(4000), Some(300), Some(900), Some(5000)));
 
-  // 2. Native RequestBody constructors (unified around Bytes/Stream variants)
+  // 2. Native RequestBody constructors
   let raw = ntex::util::Bytes::from_static(b"native-payload");
   let b_from = RequestBody::from(raw.clone());
   assert!(
-    matches!(b_from, RequestBody::Bytes { .. })
+    matches!(b_from, RequestBody::NativeBytes { .. })
       && b_from.is_replayable()
       && b_from.as_bytes() == Some(b"native-payload")
       && b_from.content_length() == Some(14)
       && b_from.default_content_type().is_none()
-      && format!("{b_from:?}").contains("RequestBody::Bytes(14B")
+      && format!("{b_from:?}").contains("RequestBody::NativeBytes(14B")
   );
   assert_eq!(RequestBody::native_bytes_with_content_type(raw.clone(), "application/octet-stream").default_content_type(), Some("application/octet-stream"));
   #[cfg(feature = "json")]
@@ -2576,12 +2576,12 @@ http_test!(duration_auth_native_body_final_timeout_retry_budget_classifier_and_p
   assert_eq!(RequestBody::form_pairs([("a", "1"), ("b", "2")]).as_bytes(), Some(b"a=1&b=2".as_slice()));
   let ns = RequestBody::native_stream_with_length(stream::iter([Ok(ntex::util::Bytes::from_static(b"hi"))]), Some("text/plain".into()), Some(2));
   assert!(
-    matches!(ns, RequestBody::Stream { .. })
+    matches!(ns, RequestBody::NativeStream { .. })
       && !ns.is_replayable()
       && ns.as_bytes().is_none()
       && ns.content_length() == Some(2)
       && ns.default_content_type() == Some("text/plain")
-      && format!("{ns:?}").contains("RequestBody::Stream")
+      && format!("{ns:?}").contains("RequestBody::NativeStream")
   );
 
   // 3. Echo auth + native body retries & streaming uploads
@@ -3353,7 +3353,17 @@ http_test!(unix_domain_socket_get_post_keepalive_isolation_validation_ssrf_and_r
             let body = String::from_utf8_lossy(&buf[head_end..head_end + cl]).into_owned();
             buf.drain(..head_end + cl);
             let resp = if let Some(loc) = &redir {
-              format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
+              if req_path == "/same-rel" {
+                b"HTTP/1.1 302 Found\r\nLocation: /landed-uds\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n".to_vec()
+              } else if req_path == "/same-abs" {
+                b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://uds.local/landed-uds\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n".to_vec()
+              } else if req_path == "/landed-uds" {
+                let payload = format!("{tag}:conn={conn_id}:{method}:{req_path}:{body}");
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}", payload.len()).into_bytes()
+              } else {
+                let status = req_path.strip_prefix("/cross/").and_then(|s| s.parse::<u16>().ok()).unwrap_or(302);
+                format!("HTTP/1.1 {status} Redirect\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
+              }
             } else {
               let payload = format!("{tag}:conn={conn_id}:{method}:{req_path}:{body}");
               format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}", payload.len()).into_bytes()
@@ -3361,7 +3371,7 @@ http_test!(unix_domain_socket_get_post_keepalive_isolation_validation_ssrf_and_r
             if stream.write_all(&resp).await.is_err() {
               return;
             }
-            if redir.is_some() {
+            if redir.is_some() && !matches!(req_path.as_str(), "/same-rel" | "/same-abs" | "/landed-uds") {
               return;
             }
           }
@@ -3381,7 +3391,15 @@ http_test!(unix_domain_socket_get_post_keepalive_isolation_validation_ssrf_and_r
   let sock_stall_str = sock_stall.to_str().unwrap().to_owned();
   let sock_redir_str = sock_redir.to_str().unwrap().to_owned();
 
-  let tcp_target = RouteServer::new().fallback(|r| RouteAction::ok_close(format!("tcp:{}", r.path).as_bytes())).spawn().await;
+  let tcp_hits = Arc::new(AtomicUsize::new(0));
+  let tcp_hits_srv = Arc::clone(&tcp_hits);
+  let tcp_target = RouteServer::new()
+    .fallback(move |r| {
+      tcp_hits_srv.fetch_add(1, Ordering::SeqCst);
+      RouteAction::ok_close(format!("tcp:{}", r.path).as_bytes())
+    })
+    .spawn()
+    .await;
   let (conns_a, shut_a, h_a) = spawn_uds_server(sock_a, "sock-a", None, false).await;
   let (conns_b, shut_b, h_b) = spawn_uds_server(sock_b, "sock-b", None, false).await;
   let (_conns_s, shut_s, h_s) = spawn_uds_server(sock_stall, "stall", None, true).await;
@@ -3428,9 +3446,33 @@ http_test!(unix_domain_socket_get_post_keepalive_isolation_validation_ssrf_and_r
   let err_ab = http.get("http://localhost/slow").unix_socket(&sock_stall_str).signal(ac.signal()).send().await.unwrap_err();
   assert_err_code(&err_ab, HttpErrorCode::Aborted);
 
-  // 5. Cross-origin redirect clears unix_socket and follows over TCP
-  let r_redir = http.get("http://uds.local/go").unix_socket(&sock_redir_str).redirect(RedirectMode::Follow).send().await.unwrap();
-  assert_eq!(r_redir.text().await.unwrap(), "tcp:/landed");
+  // 5. Cross-origin redirects from UDS fail closed without dialing TCP (301/302/303/307/308)
+  for status in [301u16, 302, 303, 307, 308] {
+    let err_cross = http.get(format!("http://uds.local/cross/{status}")).unix_socket(&sock_redir_str).redirect(RedirectMode::Follow).send().await.unwrap_err();
+    assert_err_code(&err_cross, HttpErrorCode::RedirectError);
+    assert!(err_cross.message().contains("unix_socket"), "unexpected message: {}", err_cross.message());
+  }
+  assert_eq!(tcp_hits.load(Ordering::SeqCst), 0, "cross-origin UDS redirects must never contact TCP target");
+
+  // 6. Loopback protection under block_private_ips + allow_loopback still blocks cross-origin UDS redirect
+  let err_lb_escape = http.get("http://uds.local/cross/302").unix_socket(&sock_redir_str).block_private_ips(true).allow_loopback(true).redirect(RedirectMode::Follow).send().await.unwrap_err();
+  assert_err_code(&err_lb_escape, HttpErrorCode::RedirectError);
+  assert_eq!(tcp_hits.load(Ordering::SeqCst), 0, "block_private_ips + allow_loopback must not allow UDS-to-loopback TCP escape");
+
+  // 7. Same-origin redirects (relative & absolute) stay confined to the original Unix socket
+  let r_same_rel = http.get("http://uds.local/same-rel").unix_socket(&sock_redir_str).redirect(RedirectMode::Follow).send().await.unwrap();
+  assert_eq!(r_same_rel.status, 200);
+  assert!(r_same_rel.text().await.unwrap().starts_with("redir:conn="));
+  let r_same_abs = http.get("http://uds.local/same-abs").unix_socket(&sock_redir_str).redirect(RedirectMode::Follow).send().await.unwrap();
+  assert_eq!(r_same_abs.status, 200);
+  assert!(r_same_abs.text().await.unwrap().contains(":GET:/landed-uds:"));
+  assert_eq!(tcp_hits.load(Ordering::SeqCst), 0, "same-origin UDS redirects must not dial TCP");
+
+  // 8. RedirectMode::Manual still returns raw 3xx response with Location header intact
+  let r_manual = http.get("http://uds.local/cross/302").unix_socket(&sock_redir_str).redirect(RedirectMode::Manual).send().await.unwrap();
+  assert_eq!(r_manual.status, 302);
+  assert_eq!(r_manual.headers.get("location"), Some(tcp_target.url_for("/landed").as_str()));
+  assert_eq!(tcp_hits.load(Ordering::SeqCst), 0, "manual redirect mode must not follow to TCP");
 
   ctx.fiber().dispose().await.unwrap();
   for (s, h) in [(shut_a, h_a), (shut_b, h_b), (shut_s, h_s), (shut_r, h_r)] {

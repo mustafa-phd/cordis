@@ -412,7 +412,8 @@ async fn resolve_redirect_hop(
   ensure!(!(cur_url.scheme().eq_ignore_ascii_case("https") && next_url.scheme().eq_ignore_ascii_case("http")), (resp.cancel(), rerr("HTTPS to HTTP downgrade redirect blocked".into())).1);
   let same_host = cur_url.host_str().zip(next_url.host_str()).map_or(cur_url.host_str().is_none() && next_url.host_str().is_none(), |(a, b)| a.eq_ignore_ascii_case(b));
   let origin_changed = !same_host || cur_url.port_or_known_default() != next_url.port_or_known_default() || !cur_url.scheme().eq_ignore_ascii_case(next_url.scheme());
-  origin_changed.then(|| (init.pinned_addrs = None, init.unix_socket = None, ["authorization", "proxy-authorization", "cookie", "host"].into_iter().for_each(|h| init.headers.remove_discard(h))));
+  ensure!(!(origin_changed && init.unix_socket.is_some()), (resp.cancel(), rerr("cross-origin redirect from unix_socket is blocked".into())).1);
+  origin_changed.then(|| (init.pinned_addrs = None, ["authorization", "proxy-authorization", "cookie", "host"].into_iter().for_each(|h| init.headers.remove_discard(h))));
   if let Some(hook) = hop_ctx.on_redirect {
     previous.push(cur_url.clone());
     match hook(RedirectHop { status: resp.status, hop: hops + 1, from: cur_url.clone(), to: next_url.clone(), previous: previous.clone(), headers: resp.headers.clone() }).await {

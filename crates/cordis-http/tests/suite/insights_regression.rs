@@ -774,7 +774,7 @@ async fn multipart_form_buffered_streaming_redirect_and_escaping() {
 #[test]
 fn bytes_to_native_handles_unique_sliced_and_shared_bytes() {
   use bytes::Bytes;
-  use cordis_http::{bytes_to_native, native_to_bytes};
+  use cordis_http::{RequestBody, bytes_to_native, native_to_bytes};
 
   let owned = Bytes::from(vec![7u8; 64 * 1024]);
   let native = bytes_to_native(owned);
@@ -784,6 +784,24 @@ fn bytes_to_native_handles_unique_sliced_and_shared_bytes() {
   let native_ptr = native.as_ptr();
   let back = native_to_bytes(native);
   assert_eq!(back.as_ptr(), native_ptr);
+
+  let tail = Bytes::from(vec![5u8; 4096]).slice(..1024);
+  let tail_native = bytes_to_native(tail);
+  assert_eq!(tail_native.len(), 1024);
+  assert!(tail_native.iter().all(|&b| b == 5));
+
+  let nb = ntex::util::Bytes::from(vec![3u8; 2048]);
+  let nb_ptr = nb.as_ptr();
+  match RequestBody::native_bytes(nb) {
+    RequestBody::NativeBytes { data, .. } => assert_eq!(data.as_ptr(), nb_ptr),
+    other => panic!("expected RequestBody::NativeBytes, got {other:?}"),
+  }
+  let replay_vec = RequestBody::from(vec![4u8; 2048]);
+  let replay_ptr = replay_vec.as_bytes().unwrap().as_ptr();
+  match replay_vec.clone() {
+    RequestBody::NativeBytes { data, .. } => assert_eq!(data.as_ptr(), replay_ptr),
+    other => panic!("expected RequestBody::NativeBytes for Vec<u8>, got {other:?}"),
+  }
 
   let shared_a = Bytes::from(vec![9u8; 1024]);
   let shared_b = shared_a.clone();

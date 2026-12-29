@@ -1656,19 +1656,37 @@ fn bytes_to_native_and_tls_config_digest_caching() {
 #[tokio::test]
 async fn bytes_to_native_zero_copy_and_outbound_bodies() {
   use cordis_http::bytes_to_native;
+  use futures_util::StreamExt;
 
   // Empty buffers fast-path to empty ntex::util::Bytes.
   assert!(bytes_to_native(Bytes::new()).is_empty());
   assert!(bytes_to_native(Bytes::from(Vec::new())).is_empty());
   assert!(bytes_to_native(Bytes::from(Vec::with_capacity(64))).is_empty());
 
-  // Uniquely-owned Vec-backed Bytes converts cleanly and preserves exact bytes.
+  // Uniquely-owned Vec-backed Bytes and tail-sliced Bytes convert cleanly via try_into_mut fast path.
   let unique_native = bytes_to_native(Bytes::from(b"uniquely-owned-vec-payload".to_vec()));
   assert_eq!(unique_native.as_ref(), b"uniquely-owned-vec-payload");
-
-  // Tail-sliced uniquely-owned Vec-backed Bytes preserves exact slice contents.
   let tail_sliced = bytes_to_native(Bytes::from(b"prefix-suffix".to_vec()).slice(..6));
   assert_eq!(tail_sliced.as_ref(), b"prefix");
+
+  // Native RequestBody handoffs preserve heap ntex::util::Bytes pointer identity with zero copies.
+  let nb_src = ntex::util::Bytes::from(vec![b'n'; 128]);
+  let nb_ptr = nb_src.as_ptr();
+  match RequestBody::native_bytes(nb_src) {
+    RequestBody::NativeBytes { data, .. } => assert_eq!(data.as_ptr(), nb_ptr),
+    other => panic!("expected RequestBody::NativeBytes, got {other:?}"),
+  }
+  let nb_clone_src = RequestBody::text("r".repeat(128));
+  let nb_clone_ptr = nb_clone_src.as_bytes().unwrap().as_ptr();
+  match nb_clone_src.clone() {
+    RequestBody::NativeBytes { data, .. } => assert_eq!(data.as_ptr(), nb_clone_ptr),
+    other => panic!("expected RequestBody::NativeBytes for text(), got {other:?}"),
+  }
+  let ns_chunk = ntex::util::Bytes::from(vec![b's'; 128]);
+  let ns_ptr = ns_chunk.as_ptr();
+  let ns_body = RequestBody::native_stream(futures_util::stream::iter([Ok(ns_chunk)]), None);
+  let mut ns_taken = ns_body.take_native_stream().expect("native stream");
+  assert_eq!(ns_taken.next().await.unwrap().unwrap().as_ptr(), ns_ptr);
 
   // Shared/cloned Bytes falls back to copying without affecting the other clone.
   let shared_a = Bytes::from(b"shared-payload-data".to_vec());

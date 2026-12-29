@@ -3,8 +3,8 @@ use super::{ActiveGuard, DispatchSnapshot, Res, RouteEntry, RouteNext, RouteOut,
 #[cfg(feature = "compression")]
 use crate::http::compression::{BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, apply_compression_headers, select_compression};
 use crate::request::{MatchedParams, Request};
-use crate::response::{FinalizedBody, HttpResponseData, Response};
-use crate::{Headers, events::*, protocol::*};
+use crate::response::{FinalizedBody, HttpResponseData, NativeBody, Response};
+use crate::{Headers, NativeBytes, events::*, protocol::*};
 use bytes::Bytes;
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Either};
@@ -17,10 +17,15 @@ use tokio::{sync::Notify, time::Instant};
 type ChainCtx = Arc<(Arc<ServerState>, Request, Response, Vec<(u64, Arc<RouteEntry>, Option<Arc<MatchedParams>>)>, RequestDeadline, AtomicBool)>;
 type RouteCandidate<'a> = (u64, &'a Arc<RouteEntry>, Option<Arc<MatchedParams>>);
 
-pub(super) fn early_response(status: u16, body: &'static [u8], close_hdr: bool) -> HttpResponseData {
-  let mut r = HttpResponseData::new(status, Bytes::from_static(body));
+pub(super) fn early_response_native(status: u16, body: &'static [u8], close_hdr: bool) -> (HttpResponseData, Option<NativeBody>) {
+  let mut r = HttpResponseData::new(status, Bytes::new());
   close_hdr.then(|| r.headers.set_ntex_header(header::CONNECTION, HeaderValue::from_static("close")));
   r.force_close = true;
+  (r, (!body.is_empty()).then(|| NativeBody::Bytes(NativeBytes::from_static(body))))
+}
+pub(super) fn early_response(status: u16, body: &'static [u8], close_hdr: bool) -> HttpResponseData {
+  let (mut r, native) = early_response_native(status, body, close_hdr);
+  r.body = native.map_or(r.body, |nb| nb.into_finalized(None));
   r
 }
 fn format_req_id(mut v: u64, buf: &mut [u8; 20]) -> &[u8] {
@@ -30,11 +35,11 @@ fn format_req_id(mut v: u64, buf: &mut [u8; 20]) -> &[u8] {
   }
   buf
 }
-pub(super) fn check_early_reject(state: &ServerState, hbytes: usize) -> Option<HttpResponseData> {
+pub(super) fn check_early_reject_native(state: &ServerState, hbytes: usize) -> Option<(HttpResponseData, Option<NativeBody>)> {
   if state.flags.closing.load(Ordering::Acquire) && state.config.return_503_on_closing {
-    Some(early_response(503, b"Service Unavailable", true))
+    Some(early_response_native(503, b"Service Unavailable", true))
   } else if state.config.max_header_bytes > 0 && hbytes > state.config.max_header_bytes {
-    Some(early_response(431, b"Request Header Fields Too Large", true))
+    Some(early_response_native(431, b"Request Header Fields Too Large", true))
   } else {
     None
   }
@@ -60,13 +65,13 @@ fn apply_route_request_overrides<'a>(req: &'a Request, state: &ServerState, opti
 }
 fn finish_error_response(res: &Response, format: ErrorFormat, status: u16, msg: &str, code: Option<&str>, set_extra: impl FnOnce(&mut Headers)) {
   let (body, ct) = write_error_body(format, status, msg, code);
-  res.finish_with(
+  res.finish_native_with(
     |d| {
       d.set_status(status);
       set_extra(&mut d.headers);
       d.headers.set_ntex_header(header::CONTENT_TYPE, ct);
     },
-    FinalizedBody::from_bytes(body),
+    (!body.is_empty()).then_some(NativeBody::Bytes(body)),
   );
 }
 fn respond_allow(state: &ServerState, res: &Response, is_options: bool, allow_hdr: Cow<'static, str>) -> Res<bool> {
@@ -116,12 +121,17 @@ async fn with_dl<T>(dl: &mut RequestDeadline, fut: impl Future<Output = Res<T>>)
   }
 }
 pub(super) async fn execute_http_pipeline(state: &Arc<ServerState>, req: Request, hbytes: usize) -> HttpResponseData {
-  execute_http_pipeline_with_snap(state, &state.load_dispatch(), req, hbytes).await
+  let (mut data, native) = execute_http_pipeline_native(state, &state.load_dispatch(), req, hbytes).await;
+  if let Some(nb) = native {
+    let cl = matches!(nb, NativeBody::Stream(_)).then(|| single_content_length(&data.headers)).flatten();
+    data.body = nb.into_finalized(cl);
+  }
+  data
 }
-pub(super) async fn execute_http_pipeline_with_snap(state: &Arc<ServerState>, snap: &Arc<DispatchSnapshot>, req: Request, hbytes: usize) -> HttpResponseData {
+pub(super) async fn execute_http_pipeline_native(state: &Arc<ServerState>, snap: &Arc<DispatchSnapshot>, req: Request, hbytes: usize) -> (HttpResponseData, Option<NativeBody>) {
   state.active.fetch_add(1, Ordering::AcqRel);
   let _guard = ActiveGuard(state);
-  if let Some(early) = check_early_reject(state, hbytes) {
+  if let Some(early) = check_early_reject_native(state, hbytes) {
     return early;
   }
   let has_headers = !req.headers().is_empty();
@@ -164,51 +174,63 @@ pub(super) async fn execute_http_pipeline_with_snap(state: &Arc<ServerState>, sn
       .await;
     }
   }
-  let mut data = res.into_data();
+  let (mut data, mut native) = res.into_native();
   (!state.security_headers.is_empty() || (state.request_id_header.is_some() && req_id_val.is_some()))
     .then(|| data.headers.set_ntex_if_absent_batch(state.request_id_header.as_ref().zip(req_id_val.as_ref()), &state.security_headers));
   if is_head {
-    let content_length = match &data.body {
-      FinalizedBody::Bytes(b) => Some(b.len() as u64),
-      FinalizedBody::Stream { content_length, .. } | FinalizedBody::Head { content_length } => content_length.or_else(|| single_content_length(&data.headers)),
-      FinalizedBody::Empty => single_content_length(&data.headers),
+    let content_length = match (native.take(), &data.body) {
+      (Some(NativeBody::Bytes(b)), _) => Some(b.len() as u64),
+      (None, FinalizedBody::Bytes(b)) => Some(b.len() as u64),
+      (None, FinalizedBody::Stream { content_length, .. } | FinalizedBody::Head { content_length }) => content_length.or_else(|| single_content_length(&data.headers)),
+      _ => single_content_length(&data.headers),
     };
     (data.body, data.trailers) = (FinalizedBody::Head { content_length }, None);
   } else {
     #[cfg(feature = "compression")]
-    apply_response_compression(&state.config.compression, ae.as_deref(), &mut data).await;
-    if let FinalizedBody::Stream { content_length, .. } = &mut data.body {
+    apply_response_compression(&state.config.compression, ae.as_deref(), &mut data, &mut native).await;
+    if let (None, FinalizedBody::Stream { content_length, .. }) = (&native, &mut data.body) {
       *content_length = content_length.or_else(|| single_content_length(&data.headers));
     }
   }
-  data
+  (data, native)
 }
 #[cfg(feature = "compression")]
-async fn apply_response_compression(comp: &CompressionConfig, ae: Option<&str>, data: &mut HttpResponseData) {
+async fn apply_response_compression(comp: &CompressionConfig, ae: Option<&str>, data: &mut HttpResponseData, native: &mut Option<NativeBody>) {
   bail_if!(!comp.enabled || ae.is_none());
-  match std::mem::replace(&mut data.body, FinalizedBody::Empty) {
-    FinalizedBody::Bytes(b) => {
-      let out = match select_compression(comp, data.status, ae, &data.headers, Some(b.len() as u64)) {
-        Some(e) => cordis_http::codec::compress_bytes_offload(e, b.clone(), BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD).await.map_or(b, |c| {
-          apply_compression_headers(&mut data.headers, e);
-          c
-        }),
-        None => b,
-      };
-      data.body = FinalizedBody::from_bytes(out);
-    }
-    FinalizedBody::Stream { stream, content_length } => {
-      let len = content_length.or_else(|| single_content_length(&data.headers));
-      data.body = match select_compression(comp, data.status, ae, &data.headers, len) {
-        Some(e) => {
-          apply_compression_headers(&mut data.headers, e);
-          FinalizedBody::Stream { stream: cordis_http::codec::compress_stream(e, stream, BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, |err| ServerError::internal(err.to_string())), content_length: None }
-        }
-        None => FinalizedBody::Stream { stream, content_length: len },
-      };
-    }
-    other => data.body = other,
+  type S<B> = Pin<Box<dyn futures_util::Stream<Item = Res<B>> + Send>>;
+  fn try_comp_s<B: AsRef<[u8]> + Send + 'static>(comp: &CompressionConfig, ae: Option<&str>, data: &mut HttpResponseData, cl: Option<u64>, s: S<B>) -> Result<crate::BoxNativeByteStream, S<B>> {
+    let Some(e) = select_compression(comp, data.status, ae, &data.headers, cl) else { return Err(s) };
+    apply_compression_headers(&mut data.headers, e);
+    Ok(cordis_http::codec::compress_stream_native(e, s, BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, |err| ServerError::internal(err.to_string())))
   }
+  let body_bytes = match native.take() {
+    Some(NativeBody::Bytes(nb)) => nb,
+    Some(NativeBody::Stream(ns)) => {
+      let cl = single_content_length(&data.headers);
+      *native = Some(NativeBody::Stream(try_comp_s(comp, ae, data, cl, ns).unwrap_or_else(|ns| ns)));
+      return;
+    }
+    None => match std::mem::replace(&mut data.body, FinalizedBody::Empty) {
+      FinalizedBody::Bytes(b) => cordis_http::bytes_to_native(b),
+      FinalizedBody::Stream { stream, content_length } => {
+        let len = content_length.or_else(|| single_content_length(&data.headers));
+        match try_comp_s(comp, ae, data, len, stream) {
+          Ok(cs) => *native = Some(NativeBody::Stream(cs)),
+          Err(s) => data.body = FinalizedBody::Stream { stream: s, content_length: len },
+        }
+        return;
+      }
+      other => return data.body = other,
+    },
+  };
+  let out = match select_compression(comp, data.status, ae, &data.headers, Some(body_bytes.len() as u64)) {
+    Some(e) => cordis_http::codec::compress_bytes_offload_native(e, body_bytes.clone(), BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD).await.map_or(body_bytes, |c| {
+      apply_compression_headers(&mut data.headers, e);
+      c
+    }),
+    None => body_bytes,
+  };
+  *native = (!out.is_empty()).then_some(NativeBody::Bytes(out));
 }
 #[derive(Default)]
 struct DeadlineState {
@@ -484,7 +506,7 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
     result
   })
 }
-fn write_error_body(format: ErrorFormat, status: u16, message: &str, code: Option<&str>) -> (Bytes, HeaderValue) {
+fn write_error_body(format: ErrorFormat, status: u16, message: &str, code: Option<&str>) -> (NativeBytes, HeaderValue) {
   #[derive(serde::Serialize)]
   struct LegacyError<'a> {
     status: u16,
@@ -502,11 +524,11 @@ fn write_error_body(format: ErrorFormat, status: u16, message: &str, code: Optio
     #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
     code: Option<&'a str>,
   }
-  fn encode<T: serde::Serialize>(body: &T, #[cfg_attr(not(feature = "json"), allow(unused_variables))] json_ct: &'static str) -> (Bytes, HeaderValue) {
+  fn encode<T: serde::Serialize>(body: &T, #[cfg_attr(not(feature = "json"), allow(unused_variables))] json_ct: &'static str) -> (NativeBytes, HeaderValue) {
     #[cfg(feature = "json")]
-    return (Bytes::from(serde_json::to_vec(body).unwrap_or_default()), HeaderValue::from_static(json_ct));
+    return (NativeBytes::from(serde_json::to_vec(body).unwrap_or_default()), HeaderValue::from_static(json_ct));
     #[cfg(not(feature = "json"))]
-    (Bytes::from(cordis_integrity::codec::encode_postcard(body).unwrap_or_default()), HeaderValue::from_static(POSTCARD_CONTENT_TYPE))
+    (NativeBytes::from(cordis_integrity::codec::encode_postcard(body).unwrap_or_default()), HeaderValue::from_static(POSTCARD_CONTENT_TYPE))
   }
   #[cfg(feature = "json")]
   if format == ErrorFormat::Legacy
@@ -517,7 +539,7 @@ fn write_error_body(format: ErrorFormat, status: u16, message: &str, code: Optio
       _ => None,
     }
   {
-    return (Bytes::from_static(body), HeaderValue::from_static("application/json"));
+    return (NativeBytes::from_static(body), HeaderValue::from_static("application/json"));
   }
   match format {
     ErrorFormat::Legacy => encode(&LegacyError { status, message, code }, "application/json"),
