@@ -5,7 +5,7 @@ mod ops;
 use crate::{
   cache::{ResolvedPlan, ScopedComponents},
   error::{SourceSpan, TemplateError, VmErrorKind},
-  ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, ExecProgram, FastPropArg, HostRegistry, PropSchema, VmLimits},
+  ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, ExecProgram, FastPropArg, HostEntry, HostRegistry, PropSchema, VmLimits},
   render::TemplateSlotResolverService,
 };
 use cordis_ssr::{AbortSignal, RenderOptions, SsrError, TemplateValue};
@@ -371,9 +371,27 @@ impl SegBuf {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct HostLookup<'a> {
+  pub(super) global: &'a HostRegistry,
+  pub(super) scoped: Option<&'a HostRegistry>,
+}
+
+impl<'a> HostLookup<'a> {
+  #[inline(always)]
+  pub(super) fn contains(&self, name: &str) -> bool {
+    self.scoped.is_some_and(|s| s.contains_key(name)) || self.global.contains_key(name)
+  }
+  #[inline(always)]
+  pub(super) fn get(&self, name: &str) -> Option<&'a HostEntry> {
+    self.scoped.and_then(|s| s.get(name)).or_else(|| self.global.get(name))
+  }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct EvalCtx<'a> {
   pub components: &'a ComponentLibrary,
   pub hosts: &'a HostRegistry,
+  pub scoped_hosts: Option<&'a HostRegistry>,
   pub limits: VmLimits,
   pub max_component_depth: usize,
   pub max_output_bytes: Option<usize>,
@@ -384,6 +402,13 @@ pub(crate) struct EvalCtx<'a> {
   pub components_overridden: bool,
   pub cancel: Option<&'a Arc<AtomicBool>>,
   pub abort: Option<&'a AbortSignal>,
+}
+
+impl<'a> EvalCtx<'a> {
+  #[inline(always)]
+  pub(super) fn host_lookup(&self) -> HostLookup<'a> {
+    HostLookup { global: self.hosts, scoped: self.scoped_hosts }
+  }
 }
 
 pub(crate) fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &EvalCtx<'_>, allow_async: bool) -> Result<SegBuf, TemplateError> {

@@ -3654,3 +3654,112 @@ async fn flat_async_timed_out_slots_prefer_inline_fallback_over_error_fallback()
   assert_eq!(buffered_def, format!("<section>{FALLBACK}</section>"));
   assert_eq!(buffered_def, streamed_def);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn scoped_host_fn_dispatch_isolation_precedence_and_cleanup() {
+  use cordis_core::Context;
+  use cordis_integrity::codec::encode_postcard;
+  use cordis_template::{TemplateInterceptMeta, TemplateRequest, VmErrorKind};
+
+  let svc = Arc::new(TemplateService::new());
+  svc.register_host_fn("global_only", |_| Ok(TemplateValue::String("GLOBAL".into())));
+  svc.register_host_fn("fmt", |_| Ok(TemplateValue::String("GLOBAL_FMT".into())));
+
+  let namespaces = ["foo-bar", "foo_bar", "foo/bar", "foo.bar", "_foo_bar_", "42", "a", "a/b", "a-b"];
+  for ns in namespaces {
+    svc.register_template(format!("{ns}/page.cordis"), "<p>{fmt()}|{global_only()}</p>").unwrap();
+    let tag = format!("NS:{ns}");
+    svc.try_register_scoped_postcard_host_fn(ns, "fmt", 1024, move |_| encode_postcard(&TemplateValue::String(tag.clone())).map_err(|e| e.to_string())).unwrap();
+    assert!(svc.has_scoped_host_fn(ns, "fmt"));
+  }
+  assert!(svc.try_register_scoped_postcard_host_fn("./foo/bar", "fmt", 1024, |_| Ok(Vec::new())).is_err(), "duplicate within same normalized namespace must be rejected");
+  svc.try_register_scoped_postcard_host_fn("a", "only_a", 1024, |_| encode_postcard(&TemplateValue::String("ONLY_A".into())).map_err(|e| e.to_string())).unwrap();
+  svc.register_template("b/cross.cordis", "<p>{only_a()}</p>").unwrap();
+
+  let root = Context::new();
+  let _tp = root.provide(Arc::clone(&svc)).unwrap();
+  for ns in namespaces {
+    let scoped_ctx = root.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some(ns.into()) });
+    let scoped_svc = scoped_ctx.get_service::<TemplateService>().unwrap();
+    let resp = TemplateService::call_with_cancel(&scoped_svc, TemplateRequest { path: "page.cordis".into(), props: HashMap::new() }, None).unwrap();
+    assert_eq!(resp.html, format!("<p>NS:{ns}|GLOBAL</p>"), "namespace `{ns}` must dispatch its own scoped helper and fall back to global");
+  }
+
+  // Namespace `b` cannot invoke a helper registered in namespace `a`.
+  let ctx_b = root.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some("b".into()) });
+  let svc_b = ctx_b.get_service::<TemplateService>().unwrap();
+  let cross_err = TemplateService::call_with_cancel(&svc_b, TemplateRequest { path: "cross.cordis".into(), props: HashMap::new() }, None).unwrap_err();
+  assert!(matches!(cross_err, TemplateError::Vm { kind: VmErrorKind::UnknownHostFunction(ref name), .. } if name == "only_a"), "unexpected cross-ns err: {cross_err:?}");
+
+  // Unregistering drops the scoped helper and empty namespace map, falling back to global `fmt`.
+  assert!(svc.unregister_scoped_host_fn("foo/bar", "fmt"));
+  assert!(!svc.has_scoped_host_fn("foo/bar", "fmt"));
+  assert!(!svc.unregister_scoped_host_fn("foo/bar", "fmt"));
+  let ctx_fb = root.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some("foo/bar".into()) });
+  let svc_fb = ctx_fb.get_service::<TemplateService>().unwrap();
+  let fb_resp = TemplateService::call_with_cancel(&svc_fb, TemplateRequest { path: "page.cordis".into(), props: HashMap::new() }, None).unwrap();
+  assert_eq!(fb_resp.html, "<p>GLOBAL_FMT|GLOBAL</p>");
+  root.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn render_scoped_with_permit_and_cancel_aborts_head_collection_and_releases_permit() {
+  use cordis_core::Context;
+  use cordis_ssr::{RenderHead, h};
+  use cordis_template::{TemplateConfig, TemplateRequest, VmErrorKind};
+  use std::sync::atomic::AtomicBool;
+  use tokio::sync::Notify;
+
+  let cfg = TemplateConfig { max_concurrent_renders: 1, render_permit_timeout: Duration::ZERO, ..TemplateConfig::default() };
+  let svc = Arc::new(TemplateService::with_config(cfg));
+  svc.register_template("head_only.cordis", "<!doctype html><html><head><title>{title}</title></head><body><p>ok</p></body></html>").unwrap();
+
+  let started = Arc::new(Notify::new());
+  let release = Arc::new(Notify::new());
+  let (started_h, release_h) = (Arc::clone(&started), Arc::clone(&release));
+  let mut head = RenderHead::new();
+  head.register_async_fn(move |page| {
+    let (s, r) = (Arc::clone(&started_h), Arc::clone(&release_h));
+    let title = page.title.clone();
+    Box::pin(async move {
+      s.notify_one();
+      r.notified().await;
+      vec![h("meta").attr("name", "t").attr("content", title)]
+    })
+  });
+
+  let ctx = Context::new();
+  let _hp = ctx.provide_named("std:ssr", Arc::new(head)).unwrap();
+  let _tp = ctx.provide(Arc::clone(&svc)).unwrap();
+  let scoped = ctx.get_service::<TemplateService>().unwrap();
+  let mk_req = || TemplateRequest { path: "head_only.cordis".into(), props: HashMap::from([("title".into(), TemplateValue::String("CancelTest".into()))]) };
+
+  // 1. Cancel flipped during pending async RenderHead hook (no async slots): aborts with Cancelled and immediately releases permit.
+  let cancel = Arc::new(AtomicBool::new(false));
+  let permit = scoped.try_acquire_render_permit().unwrap();
+  let render_fut = TemplateService::render_scoped_with_permit_and_cancel(&scoped, Some(&ctx), mk_req(), permit, Arc::clone(&cancel));
+  tokio::pin!(render_fut);
+  let res = tokio::select! {
+    r = &mut render_fut => panic!("render finished before head hook started: {r:?}"),
+    () = started.notified() => {
+      cancel.store(true, Ordering::Release);
+      release.notify_one();
+      render_fut.await
+    }
+  };
+  assert!(matches!(res, Err(TemplateError::Vm { kind: VmErrorKind::Cancelled, .. })), "expected Cancelled during head collection, got: {res:?}");
+  let permit_after = scoped.try_acquire_render_permit().expect("render permit must be released immediately on cancellation");
+  drop(permit_after);
+
+  // 2. Pre-cancelled flag before entering render_scoped_with_permit_and_cancel also returns Cancelled and releases permit.
+  let pre_cancel = Arc::new(AtomicBool::new(true));
+  let permit2 = scoped.try_acquire_render_permit().unwrap();
+  let res2 = TemplateService::render_scoped_with_permit_and_cancel(&scoped, Some(&ctx), mk_req(), permit2, pre_cancel).await;
+  assert!(matches!(res2, Err(TemplateError::Vm { kind: VmErrorKind::Cancelled, .. })), "expected Cancelled for pre-cancelled render, got: {res2:?}");
+  let permit_after2 = scoped.try_acquire_render_permit().expect("render permit must be released immediately on pre-cancellation");
+  drop(permit_after2);
+
+  ctx.fiber().dispose().await.unwrap();
+}

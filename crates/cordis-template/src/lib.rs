@@ -30,7 +30,7 @@ pub use render::{
 pub use server::{mount_template_route, mount_template_stream_route};
 pub use service::{
   DEFAULT_MAX_CONCURRENT_RENDERS, DEFAULT_RENDER_PERMIT_TIMEOUT, TEMPLATE_SERVICE_NAME, TemplateConfig, TemplateInterceptMeta, TemplateRequest, TemplateResponse, TemplateService, config_schema,
-  template_component, template_component_with_config,
+  normalize_namespace_str, template_component, template_component_with_config,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use watcher::{InvalidationListener, TemplateWatchEviction, TemplateWatchInvalidation, TemplateWatchOptions, TemplateWatcher, is_template_path};

@@ -1,7 +1,7 @@
-use super::{EvalEnv, InlineSlots, NULL_VALUE, Props, STR_CMP_CHUNK, SlotVal, VmBudget, push_i64_str};
+use super::{EvalEnv, HostLookup, InlineSlots, NULL_VALUE, Props, STR_CMP_CHUNK, SlotVal, VmBudget, push_i64_str};
 use crate::{
   error::{SourceSpan, TemplateError, VmErrorKind},
-  ir::{BinOp, ExecProgram, ExprInstr, HostEntry, HostPostcardFn, HostRegistry, MAX_EXPR_STACK, PropSchema, SimpleRef},
+  ir::{BinOp, ExecProgram, ExprInstr, HostEntry, HostPostcardFn, MAX_EXPR_STACK, PropSchema, SimpleRef},
 };
 use cordis_spec::cmp_i64_f64;
 use cordis_ssr::TemplateValue;
@@ -57,7 +57,7 @@ pub(super) fn fill_slot_table<'s>(dst: &mut [SlotVal<'s>], src: &'s [Option<Cow<
 
 #[inline(never)]
 pub(super) fn run_frontmatter<'a>(
-  prog: &'a ExecProgram, fm_slots: u32, props: Props<'a>, prop_schema: Option<&'a PropSchema>, hosts: &HostRegistry, budget: &mut VmBudget,
+  prog: &'a ExecProgram, fm_slots: u32, props: Props<'a>, prop_schema: Option<&'a PropSchema>, hosts: HostLookup<'_>, budget: &mut VmBudget,
 ) -> Result<InlineSlots<Option<Cow<'a, TemplateValue>>, 4>, TemplateError> {
   let (n, mut slots) = (fm_slots as usize, InlineSlots::new_with(fm_slots as usize, std::mem::size_of::<usize>(), || None, budget, SourceSpan::default())?);
   for &(slot, prog_idx, sp_idx) in &prog.fm_bindings {
@@ -368,7 +368,7 @@ fn drain_owned(slice: &mut [FastVal<'_, '_>], budget: &mut VmBudget, sp: SourceS
 }
 
 pub(super) fn eval_expr_prog<'a, 'e>(
-  prog: &'a ExecProgram, prog_idx: u32, env: &'e EvalEnv<'a, 'e>, hosts: &HostRegistry, budget: &mut VmBudget, sp: SourceSpan, precharged: bool,
+  prog: &'a ExecProgram, prog_idx: u32, env: &'e EvalEnv<'a, 'e>, hosts: HostLookup<'_>, budget: &mut VmBudget, sp: SourceSpan, precharged: bool,
 ) -> Result<FastVal<'a, 'e>, TemplateError>
 where
   'a: 'e,
@@ -387,7 +387,7 @@ where
 }
 
 fn eval_expr_prog_with_stack<'a, 'e>(
-  stack: &mut [FastVal<'a, 'e>], prog: &'a ExecProgram, instrs: &[ExprInstr], env: &'e EvalEnv<'a, 'e>, hosts: &HostRegistry, budget: &mut VmBudget, sp: SourceSpan,
+  stack: &mut [FastVal<'a, 'e>], prog: &'a ExecProgram, instrs: &[ExprInstr], env: &'e EvalEnv<'a, 'e>, hosts: HostLookup<'_>, budget: &mut VmBudget, sp: SourceSpan,
 ) -> Result<FastVal<'a, 'e>, TemplateError>
 where
   'a: 'e,
@@ -494,7 +494,7 @@ where
       ExprInstr::BranchGuard(fuel, max_depth) => _ = (budget.check_depth(max_depth as usize, sp)?, budget.charge_fuel(u64::from(fuel), sp)?),
       ExprInstr::CheckHost(nspan) => {
         let name = (budget.check_cancelled(sp)?, prog.pool_str(nspan)).1;
-        hosts.contains_key(name).then_some(()).ok_or_else(|| vm_err(VmErrorKind::UnknownHostFunction(name.to_owned()), sp))?;
+        hosts.contains(name).then_some(()).ok_or_else(|| vm_err(VmErrorKind::UnknownHostFunction(name.to_owned()), sp))?;
       }
       ExprInstr::Call(nspan, argc) => {
         let (name, n) = (prog.pool_str(nspan), argc as usize);

@@ -211,8 +211,12 @@ fn open_dev_browser(base_url: Option<&str>, open_path: Option<&str>) {
   }
 }
 pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std::future::Future<Output = ()>) -> crate::builder::BuildResult<i32> {
+  let base_dir_bg = opts.config.base_url.as_ref().map_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), PathBuf::from);
+  let cfg_path = resolve_relative_path(&base_dir_bg, &opts.config.path);
+  let cfg_dir_bg = non_empty_parent(&cfg_path).unwrap_or(&base_dir_bg).to_path_buf();
+  let cfg_path_str = cfg_path.to_string_lossy().into_owned();
   let base_process_env = resolve_base_process_env(exec.process_env, exec.cli_env);
-  let mut current_env = if let Some(e) = exec.cli_env { e.clone() } else { crate::builder::load_env_async(&opts.config.path, &opts.env, Some(&base_process_env)).await? };
+  let mut current_env = if let Some(e) = exec.cli_env { e.clone() } else { crate::builder::load_env_async(&cfg_path_str, &opts.env, Some(&base_process_env)).await? };
   let (output, ready) = (exec.output, exec.ready);
   let shortcut_rx =
     exec.shortcut_rx.or_else(|| (exec.enable_tty_shortcuts && should_enable_dev_shortcuts(std::io::IsTerminal::is_terminal(&std::io::stdin()), output.quiet)).then(spawn_tty_shortcut_reader));
@@ -221,9 +225,9 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
     crate::builder::bmsg(format!("`--hmr-port {}` requires the `hmr` feature, which is not enabled in this build; rebuild with `--features hmr` or `--features full-services`", opts.hmr_port))
   })?;
   _ = (opts.config.apply_output_log_level(output), opts.config.mode = opts.config.mode.or_else(|| Some(current_env.mode.clone())));
-  let (mut specs, mut key) = crate::builder::prepare_builds_async(&opts.config.path, &opts.build, &current_env, opts.config.env.env_prefix.as_deref(), &opts.config.config_overrides).await?;
+  let (mut specs, mut key) = crate::builder::prepare_builds_async(&cfg_path_str, &opts.build, &current_env, opts.config.env.env_prefix.as_deref(), &opts.config.config_overrides).await?;
   if !opts.plugins.is_empty() {
-    let selected = crate::builder::select_plugin_ids(&specs, &opts.plugins, &opts.config.path)?;
+    let selected = crate::builder::select_plugin_ids(&specs, &opts.plugins, &cfg_path_str)?;
     if !opts.config.allow_unsigned_wasm {
       let (specs_check, selected_owned, cfg_check) = (specs.clone(), selected.iter().map(|s| (*s).to_owned()).collect::<HashSet<_>>(), opts.config.clone());
       crate::blocking(
@@ -244,9 +248,8 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   }
   let (mut extra_trust_keys, win) = (refresh_dev_trust_keys(opts.config.allow_unsigned_wasm, key.clone(), specs.clone()).await?, Duration::from_millis(opts.debounce_ms.max(10)));
   let max_wait = win.saturating_mul(4);
-  let DevWatchContext { fs, _fs_mount, tx, mut rx, overflow, fs_debounce_ms, mut plugin_ws, config_ws } = start_watch_context(&specs, &opts.config.path, opts.debounce_ms).await?;
-  let reload_spec =
-    Arc::new(WatchReloadSpec::new(opts.config.path.clone(), opts.build.clone(), opts.config.env.clone(), base_process_env.clone(), opts.config.config_overrides.clone(), opts.plugins.clone()));
+  let DevWatchContext { fs, _fs_mount, tx, mut rx, overflow, fs_debounce_ms, mut plugin_ws, config_ws } = start_watch_context(&specs, &cfg_path_str, opts.debounce_ms).await?;
+  let reload_spec = Arc::new(WatchReloadSpec::new(cfg_path_str, opts.build.clone(), opts.config.env.clone(), base_process_env.clone(), opts.config.config_overrides.clone(), opts.plugins.clone()));
   tokio::pin!(shutdown);
   if !opts.skip_build && !specs.is_empty() {
     let sum = build_all_plugins_with_signing_and_env(&specs, opts.build.jobs, key.clone(), Some(current_env.loaded.env.as_map())).await;
@@ -288,9 +291,15 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   let (hmr, hmr_server) = if !opts.no_hmr {
     let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), HmrConfig { debounce: win, max_wait, ..Default::default() });
     #[cfg(feature = "template")]
-    hmr.bind_template_registry(rt.template_services());
-    let cfg_dir = parent_dir_or_dot(Path::new(&opts.config.path)).to_path_buf();
-    sync_hmr_wasm_plugins_async(&hmr, rt.include(), &fs, std::slice::from_ref(&cfg_dir)).await;
+    let extra_dirs = {
+      hmr.bind_template_registry(rt.template_services());
+      let mut dirs = vec![cfg_dir_bg.clone()];
+      dirs.extend(rt.template_services().root_dirs());
+      dirs
+    };
+    #[cfg(not(feature = "template"))]
+    let extra_dirs = vec![cfg_dir_bg.clone()];
+    sync_hmr_wasm_plugins_async(&hmr, rt.include(), &fs, &extra_dirs).await;
     let srv = match HmrHttpControl::try_new(hmr.clone()).map_err(crate::builder::bmsg) {
       Ok(ctrl) => HmrServerHandle::start_with_port_fallback(opts.hmr_port, opts.strict_port, ctrl).await.map_err(crate::builder::bmsg),
       Err(e) => Err(e),
@@ -325,14 +334,19 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   let (has_runtime_env_watch, bg_state) = (rt.env_watch_count() > 0, Arc::new(std::sync::Mutex::new((specs, plugin_ws, Arc::new(current_env.loaded.env.as_map().clone())))));
   let (bg_state_main, kc, jobs, live_env, initial_len, ov_task) = (Arc::clone(&bg_state), key, opts.build.jobs, rt.live_env(), dev_watch_max_pending(lock(&bg_state).0.len()), Arc::clone(&overflow));
   let (wasm_loader_bg, trust_keys_bg, allow_unsigned_bg) = (rt.wasm_loader().clone(), opts.config.trust_keys.clone(), opts.config.allow_unsigned_wasm);
-  let base_dir_bg = opts.config.base_url.as_ref().map_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), PathBuf::from);
-  let cfg_dir_bg = non_empty_parent(&resolve_relative_path(&base_dir_bg, &opts.config.path)).unwrap_or(&base_dir_bg).to_path_buf();
   #[cfg(feature = "hmr")]
   let reload_sync_task = hmr.as_ref().map(|hmr_ref| {
     let (hmr_sub, include_sub, fs_sub, mut reload_rx) = (hmr_ref.clone(), rt.include().clone(), fs.clone(), rt.include().subscribe_reload());
+    #[cfg(feature = "template")]
+    let template_services_sub = rt.template_services().clone();
     tokio::spawn(async move {
       while reload_rx.changed().await.is_ok() {
-        _ = (include_sub.settle().await, sync_hmr_wasm_plugins_async(&hmr_sub, &include_sub, &fs_sub, &[]).await);
+        _ = include_sub.settle().await;
+        #[cfg(feature = "template")]
+        let extra_dirs = template_services_sub.root_dirs();
+        #[cfg(not(feature = "template"))]
+        let extra_dirs: Vec<PathBuf> = Vec::new();
+        sync_hmr_wasm_plugins_async(&hmr_sub, &include_sub, &fs_sub, &extra_dirs).await;
       }
     })
   });
