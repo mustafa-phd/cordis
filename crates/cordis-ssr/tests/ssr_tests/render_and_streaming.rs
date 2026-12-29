@@ -7484,7 +7484,7 @@ async fn rawtext_rcdata_plaintext_and_foreign_nonce_suppression_across_walk_mode
     );
     nodes.push(
       h("math")
-        .child(h("mtext").child(h("script").text("in_math_mtext")))
+        .child(h("mtext").child(h("script").text("in_math_mtext")).child(h("mglyph").child(h("script").child(h("script").text("in_math_mglyph_nested")))))
         .child(h("annotation-xml").attr("encoding", "text/html").child(h("style").text(".in-math-ann{}")))
         .child(h("script").child(h("script").text("in_math_nested_script")))
         .child(h("style").child(h("style").text("in_math_nested_style"))),
@@ -7519,7 +7519,10 @@ async fn rawtext_rcdata_plaintext_and_foreign_nonce_suppression_across_walk_mode
       html.contains(&format!(r#"<foreignObject><script nonce="{nonce}">in_svg_fo</script><textarea><script>in_svg_fo_ta</script></textarea></foreignObject>"#)),
       "{mode_label}: svg foreignObject must nonce direct script but suppress nested textarea:\n{html}"
     );
-    assert!(html.contains(&format!(r#"<mtext><script nonce="{nonce}">in_math_mtext</script></mtext>"#)), "{mode_label}: math mtext script must be nonced:\n{html}");
+    assert!(
+      html.contains(&format!(r#"<mtext><script nonce="{nonce}">in_math_mtext</script><mglyph><script nonce="{nonce}"><script>in_math_mglyph_nested</script></script></mglyph></mtext>"#)),
+      "{mode_label}: math mtext script and mglyph foreign re-entry mismatch:\n{html}"
+    );
     assert!(
       html.contains(&format!(r#"<annotation-xml encoding="text/html"><style nonce="{nonce}">.in-math-ann{{}}</style></annotation-xml>"#)),
       "{mode_label}: math annotation-xml style must be nonced:\n{html}"
@@ -7687,6 +7690,9 @@ fn ppr_validate_nonce_offsets_rejects_foreign_cdata_comment_decl_and_nested_scri
   let svg_style_comment_ok = "<svg><style><!-- </style><script>x</script> --></style><script>1</script></svg>";
   assert_prelude_ok(svg_style_comment_ok, vec![svg_style_comment_ok.find("><!--").unwrap(), svg_style_comment_ok.find(">1").unwrap()], "svg style with comment followed by script");
 
+  let svg_script_comment_ok = "<svg><script><!-- </script><script>x</script> --></script><style>.s{}</style></svg>";
+  assert_prelude_ok(svg_script_comment_ok, vec![svg_script_comment_ok.find("><!--").unwrap(), svg_script_comment_ok.find(">.s").unwrap()], "svg script with comment followed by style");
+
   let math_cdata_ok = "<math><script><![CDATA[</script><script>x</script>]]></script><style>.m{}</style></math>";
   assert_prelude_ok(math_cdata_ok, vec![math_cdata_ok.find("><![CDATA[").unwrap(), math_cdata_ok.find(">.m").unwrap()], "math script with CDATA followed by style");
 
@@ -7699,6 +7705,7 @@ fn ppr_validate_nonce_offsets_rejects_foreign_cdata_comment_decl_and_nested_scri
   // Forged offsets inside foreign CDATA, comments, markup decls, and nested foreign script/style MUST be rejected.
   let svg_cdata_forged = "<svg><script><![CDATA[...</script><script>evil</script>]]></script></svg>";
   let svg_style_comment_forged = "<svg><style><!-- </style><script>evil</script> --></style></svg>";
+  let svg_script_comment_forged = "<svg><script><!-- </script><script>evil</script> --></script></svg>";
   let math_cdata_forged = "<math><script><![CDATA[...</script><script>evil</script>]]></script></math>";
   let math_style_comment_forged = "<math><style><!-- </style><style>evil</style> --></style></math>";
   let svg_bogus_decl_forged = "<svg><script><!bogus </script><script>evil</script>></script></svg>";
@@ -7710,6 +7717,7 @@ fn ppr_validate_nonce_offsets_rejects_foreign_cdata_comment_decl_and_nested_scri
   for (html, label) in [
     (svg_cdata_forged, "forged script inside svg script CDATA"),
     (svg_style_comment_forged, "forged script inside svg style comment"),
+    (svg_script_comment_forged, "forged script inside svg script comment"),
     (math_cdata_forged, "forged script inside math script CDATA"),
     (math_style_comment_forged, "forged style inside math style comment"),
     (svg_bogus_decl_forged, "forged script inside svg script bogus decl"),
