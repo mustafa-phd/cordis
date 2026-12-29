@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cordis_integrity::fs_confinement::{
   BoundedReadError, PathTarget, SafeOpenOptions, create_dir_all_nofollow, create_temp_file, is_eloop, open_ambient_dir, open_dir_step, open_leaf_nofollow_in_dir, open_path_nofollow,
-  read_bounded_file_into, split_anchor_comps, sync_dir, walk_dirs_nofollow,
+  read_bounded_file_into, split_anchor_comps, step_or_create_dir_status, sync_dir, walk_dirs_nofollow,
 };
 
 #[path = "../../../tests/common_temp_dir.rs"]
@@ -178,4 +178,28 @@ fn fifo_is_rejected_with_invalid_data() {
   assert_eq!(leaf_err.kind(), ErrorKind::InvalidInput);
   let path_err = open_path_nofollow(&fifo_path).err().expect("expected InvalidData on FIFO");
   assert_eq!(path_err.kind(), ErrorKind::InvalidData);
+}
+
+#[test]
+fn step_or_create_dir_status_reports_creation_vs_existing() {
+  let tmp = TempDir::new("fs-confinement-step-status");
+  let root = create_dir_all_nofollow(tmp.path(), true).unwrap();
+
+  let missing_err = step_or_create_dir_status(&root, OsStr::new("child"), None).unwrap_err();
+  assert_eq!(missing_err.kind(), ErrorKind::NotFound);
+
+  let (child, created) = step_or_create_dir_status(&root, OsStr::new("child"), Some(None)).unwrap();
+  assert!(created, "creating a missing directory must report created=true");
+  sync_dir(&root).unwrap();
+
+  let (_, created_again) = step_or_create_dir_status(&root, OsStr::new("child"), Some(None)).unwrap();
+  assert!(!created_again, "opening an existing directory must report created=false");
+
+  let (_, opened_no_create) = step_or_create_dir_status(&root, OsStr::new("child"), None).unwrap();
+  assert!(!opened_no_create, "opening an existing directory without create must report created=false");
+
+  let (_, grandchild_created) = step_or_create_dir_status(&child, OsStr::new("grandchild"), Some(None)).unwrap();
+  assert!(grandchild_created, "creating a nested child directory must report created=true");
+  let (_, grandchild_again) = step_or_create_dir_status(&child, OsStr::new("grandchild"), Some(None)).unwrap();
+  assert!(!grandchild_again, "re-opening a nested child directory must report created=false");
 }

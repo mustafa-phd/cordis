@@ -235,10 +235,11 @@ pub fn open_dir_step(dir: &CapDir, name: &OsStr, for_hop: bool) -> io::Result<Ca
   }
 }
 
-/// Steps into child directory `comp`, optionally creating it (with optional Unix mode) if missing.
-pub fn step_or_create_dir(cur: &CapDir, comp: &OsStr, create: Option<Option<u32>>) -> io::Result<CapDir> {
+/// Steps into child directory `comp`, optionally creating it (with optional Unix mode) if missing,
+/// and reports whether the directory was newly created (including concurrent creation races).
+pub fn step_or_create_dir_status(cur: &CapDir, comp: &OsStr, create: Option<Option<u32>>) -> io::Result<(CapDir, bool)> {
   match open_dir_step(cur, comp, false) {
-    Ok(next) => Ok(next),
+    Ok(next) => Ok((next, false)),
     Err(e) if e.kind() == io::ErrorKind::NotFound => {
       let Some(mode_opt) = create else { return Err(e) };
       #[cfg(unix)]
@@ -256,10 +257,15 @@ pub fn step_or_create_dir(cur: &CapDir, comp: &OsStr, create: Option<Option<u32>
         cur.create_dir(comp)
       };
       res.or_else(|ce| if ce.kind() == io::ErrorKind::AlreadyExists { Ok(()) } else { Err(ce) })?;
-      open_dir_step(cur, comp, false)
+      Ok((open_dir_step(cur, comp, false)?, true))
     }
     Err(e) => Err(e),
   }
+}
+
+/// Steps into child directory `comp`, optionally creating it (with optional Unix mode) if missing.
+pub fn step_or_create_dir(cur: &CapDir, comp: &OsStr, create: Option<Option<u32>>) -> io::Result<CapDir> {
+  step_or_create_dir_status(cur, comp, create).map(|(dir, _)| dir)
 }
 
 /// Walks `comps` starting from `cur` without following symlinks, optionally creating missing dirs.

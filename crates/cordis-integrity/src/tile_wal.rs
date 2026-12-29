@@ -595,15 +595,11 @@ impl PosixTileStore {
   fn append_pending_wal<K: Eq + Hash + Copy, V>(
     &self, p: PendingWal<K, V>, map: &mut FxHashMap<K, ActiveTile<V>>, rb_key: WalRollbackKey, wal_rollbacks: &mut Vec<WalRollback>, synced_dirs: &mut HashSet<PathBuf>,
   ) -> Result<DoneWal<K, V>, IntegrityError> {
-    let pdir_existed = if p.created_new { self.root.with_dir(&p.pdir, false, |_| Ok(()))?.is_some() } else { true };
     let mut file_opt = map.get_mut(&p.key).and_then(|e| e.wal_file.take());
     wal_rollbacks.push(WalRollback { key: rb_key, pdir: p.pdir.clone(), wal_rel: p.wal_rel.clone(), prev_len: p.prev_len, created_new: p.created_new, had_legacy_partials: p.had_legacy_partials });
     let new_len = self.write_wal_append(&mut file_opt, &p.wal_rel, p.prev_len, &p.frame)?;
     if p.created_new {
-      synced_dirs.insert(p.pdir.clone());
-      if !pdir_existed && let Some(parent) = p.pdir.parent() {
-        synced_dirs.insert(parent.to_path_buf());
-      }
+      synced_dirs.insert(p.pdir);
     }
     Ok(DoneWal { key: p.key, base_items: p.base_items, delta_items: p.delta_items, wal_file: file_opt, wal_len: new_len })
   }

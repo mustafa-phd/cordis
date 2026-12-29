@@ -2418,3 +2418,93 @@ fn posix_tile_store_wal_hardening_legacy_preservation_max_size_and_active_cache(
   s2.write_tile(0, 0, &hashes[..8]).unwrap();
   assert_eq!(s1.read_tile(0, 0, 8).unwrap().as_deref(), Some(&hashes[..8]));
 }
+
+#[cfg(unix)]
+#[test]
+fn posix_tile_store_syncs_newly_created_ancestor_dirs_on_wal_and_full_tile_commits() {
+  use std::os::unix::fs::PermissionsExt;
+
+  let hashes = tile_hashes();
+  let set_mode = |p: &std::path::Path, mode: u32| fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+
+  // 1. Store root (""): write-only (0o300) fails WAL creation and full-tile commit when a new child dir is created.
+  {
+    let tmp_wal = TempDir::new("ancestor-sync-root-wal");
+    let store_wal = PosixTileStore::with_prefix(tmp_wal.path(), "ns").unwrap();
+    set_mode(tmp_wal.path(), 0o300);
+    let res = store_wal.write_tile(0, 0, &hashes[..2]);
+    set_mode(tmp_wal.path(), 0o700);
+    assert!(matches!(res, Err(IntegrityError::Io { .. })), "WAL creation must fail when store root is 0o300");
+
+    let tmp_full = TempDir::new("ancestor-sync-root-full");
+    let store_full = PosixTileStore::new(tmp_full.path()).unwrap();
+    set_mode(tmp_full.path(), 0o300);
+    let res = store_full.write_tile(0, 0, &hashes);
+    set_mode(tmp_full.path(), 0o700);
+    assert!(matches!(res, Err(IntegrityError::Io { .. })), "full-tile commit must fail when store root is 0o300");
+
+    // Once store root is writable+readable again, creating tile/ succeeds.
+    store_full.write_tile(0, 0, &hashes).unwrap();
+    // Steady state: tile/ already exists, so writing another full tile or WAL under a 0o300 store root
+    // must NOT sync the store root and must succeed.
+    set_mode(tmp_full.path(), 0o300);
+    let steady_full = store_full.write_tile(0, 1, &hashes);
+    let steady_wal = store_full.write_tile(0, 2, &hashes[..3]);
+    set_mode(tmp_full.path(), 0o700);
+    steady_full.unwrap();
+    steady_wal.unwrap();
+  }
+
+  // 2. prefix/ ("ns/"): write-only (0o300) fails WAL creation and full-tile commit when creating tile/.
+  for full in [false, true] {
+    let tmp = TempDir::new(if full { "ancestor-sync-prefix-full" } else { "ancestor-sync-prefix-wal" });
+    let prefix_dir = tmp.path().join("ns");
+    fs::create_dir_all(&prefix_dir).unwrap();
+    let store = PosixTileStore::with_prefix(tmp.path(), "ns").unwrap();
+    set_mode(&prefix_dir, 0o300);
+    let res = if full { store.write_tile(0, 0, &hashes) } else { store.write_tile(0, 0, &hashes[..2]) };
+    set_mode(&prefix_dir, 0o700);
+    assert!(matches!(res, Err(IntegrityError::Io { .. })), "prefix/ 0o300 must fail (full={full})");
+    if full {
+      store.write_tile(0, 0, &hashes).unwrap();
+    } else {
+      store.write_tile(0, 0, &hashes[..2]).unwrap();
+    }
+  }
+
+  // 3. tile/ ("ns/tile/"): write-only (0o300) fails WAL creation and full-tile commit when creating a new level dir.
+  {
+    let tmp = TempDir::new("ancestor-sync-tile-dir");
+    let store = PosixTileStore::with_prefix(tmp.path(), "ns").unwrap();
+    store.write_tile(0, 0, &hashes[..2]).unwrap();
+    let tile_dir = tmp.path().join("ns/tile");
+
+    set_mode(&tile_dir, 0o300);
+    let wal_res = store.write_tile(1, 0, &hashes[..2]);
+    let full_res = store.write_tile(2, 0, &hashes);
+    set_mode(&tile_dir, 0o700);
+    assert!(matches!(wal_res, Err(IntegrityError::Io { .. })), "tile/ 0o300 must fail WAL creation on new level");
+    assert!(matches!(full_res, Err(IntegrityError::Io { .. })), "tile/ 0o300 must fail full-tile commit on new level");
+
+    store.write_tile(1, 0, &hashes[..2]).unwrap();
+    store.write_tile(2, 0, &hashes).unwrap();
+  }
+
+  // 4. Level directory ("ns/tile/0/"): write-only (0o300) fails WAL creation (new 001.p/) and full-tile commit (new x001/ shard).
+  {
+    let tmp = TempDir::new("ancestor-sync-level-dir");
+    let store = PosixTileStore::with_prefix(tmp.path(), "ns").unwrap();
+    store.write_tile(0, 0, &hashes[..2]).unwrap();
+    let level_dir = tmp.path().join("ns/tile/0");
+
+    set_mode(&level_dir, 0o300);
+    let wal_res = store.write_tile(0, 1, &hashes[..2]);
+    let full_res = store.write_tile(0, 1000, &hashes);
+    set_mode(&level_dir, 0o700);
+    assert!(matches!(wal_res, Err(IntegrityError::Io { .. })), "level dir 0o300 must fail WAL creation on new pdir");
+    assert!(matches!(full_res, Err(IntegrityError::Io { .. })), "level dir 0o300 must fail full-tile commit on new shard");
+
+    store.write_tile(0, 1, &hashes[..2]).unwrap();
+    store.write_tile(0, 1000, &hashes).unwrap();
+  }
+}
