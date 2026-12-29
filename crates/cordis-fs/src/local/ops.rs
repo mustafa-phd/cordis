@@ -31,7 +31,10 @@ use std::{
   fs::Metadata,
   io::{self, ErrorKind, Read},
   path::{Component, Path, PathBuf},
-  sync::{Arc, LazyLock, Mutex, RwLock, Weak},
+  sync::{
+    Arc, LazyLock, Mutex, RwLock, Weak,
+    atomic::{AtomicU64, Ordering},
+  },
   task::Poll,
 };
 use url::Url;
@@ -474,15 +477,18 @@ fn read_chunk_with(to_read: usize, f: impl FnOnce(&mut [u8]) -> FsResult<usize>)
   (buf.truncate(filled), Ok(buf)).1
 }
 
+pub(super) fn read_limit_err(len: u64, max: u64, url: &Url) -> FsError {
+  fserr(FsErrorCode::PermissionDenied, url, format!("file size {len} exceeds limit of {max} bytes"))
+}
+
 pub(super) fn read_to_eof_std(sf: &mut std::fs::File, size_hint: u64, max_bytes: Option<u64>, url: &Url) -> FsResult<Vec<u8>> {
-  let limit_err = |len: u64, max: u64| fserr(FsErrorCode::PermissionDenied, url, format!("file size {len} exceeds limit of {max} bytes"));
   if let Some(max) = max_bytes {
-    ensure(size_hint <= max, || limit_err(size_hint, max))?;
+    ensure(size_hint <= max, || read_limit_err(size_hint, max, url))?;
   }
   let read_cap = max_bytes.map_or(usize::MAX, |max| usize::try_from(max).unwrap_or(usize::MAX).saturating_add(1));
   let check_len = |len: usize| -> FsResult<()> {
     if let Some(max) = max_bytes {
-      ensure((len as u64) <= max, || limit_err(len as u64, max))?;
+      ensure((len as u64) <= max, || read_limit_err(len as u64, max, url))?;
     }
     Ok(())
   };
@@ -679,9 +685,11 @@ pub(super) struct LocalFileHandle {
   can_read: bool,
   can_write: bool,
   append: bool,
+  max_read_bytes: Option<u64>,
+  bytes_read: Arc<AtomicU64>,
 }
 impl LocalFileHandle {
-  pub(super) fn new(file: std::fs::File, meta: &Metadata, url: Url, can_read: bool, can_write: bool, append: bool) -> Self {
+  pub(super) fn new(file: std::fs::File, meta: &Metadata, url: Url, can_read: bool, can_write: bool, append: bool, max_read_bytes: Option<u64>) -> Self {
     #[cfg(unix)]
     let key = dev_ino_of(meta);
     #[cfg(not(unix))]
@@ -698,7 +706,7 @@ impl LocalFileHandle {
         arc
       })
     };
-    Self { file: RwLock::new(Some(Arc::new(file))), waiters, url, can_read, can_write, append }
+    Self { file: RwLock::new(Some(Arc::new(file))), waiters, url, can_read, can_write, append, max_read_bytes, bytes_read: Arc::new(AtomicU64::new(0)) }
   }
   fn wake_waiters(&self) {
     WaiterQueue::wake(lock_mutex(&self.waiters.state).take_all());
@@ -826,28 +834,52 @@ impl FileHandle for LocalFileHandle {
     if len == 0 || (cfg!(unix) && offset > i64::MAX as u64) {
       return ready_fut(file_res.map(|_| Vec::new()));
     }
+    let (max_read_bytes, bytes_read) = (self.max_read_bytes, Arc::clone(&self.bytes_read));
     self.run_with(file_res, move |file, url| {
-      let max_len = len.min(MAX_READ_AT_LEN);
-      if max_len <= SMALL_READ_STACK {
-        return read_chunk_with(max_len, |dst| read_at_buf(&file, offset, dst, &url));
+      let mut max_len = len.min(MAX_READ_AT_LEN);
+      if let Some(max) = max_read_bytes {
+        let already = bytes_read.load(Ordering::Acquire);
+        ensure(already <= max, || read_limit_err(already, max, &url))?;
+        let probe = usize::try_from(max - already).unwrap_or(usize::MAX).saturating_add(1);
+        max_len = max_len.min(probe);
       }
-      let meta_hint = file.metadata().ok().map_or(0, |m| m.len()).saturating_sub(offset);
-      let first_cap = if meta_hint == 0 { SMALL_READ_STACK.min(max_len) } else { usize::try_from(meta_hint).unwrap_or(max_len).saturating_add(1).min(max_len) };
-      let mut out = read_chunk_with(first_cap, |dst| read_at_buf(&file, offset, dst, &url))?;
-      if out.len() < first_cap {
-        return Ok(out);
+      let out = if max_len <= SMALL_READ_STACK {
+        read_chunk_with(max_len, |dst| read_at_buf(&file, offset, dst, &url))?
+      } else {
+        let meta_hint = file.metadata().ok().map_or(0, |m| m.len()).saturating_sub(offset);
+        let first_cap = if meta_hint == 0 { SMALL_READ_STACK.min(max_len) } else { usize::try_from(meta_hint).unwrap_or(max_len).saturating_add(1).min(max_len) };
+        let mut out = read_chunk_with(first_cap, |dst| read_at_buf(&file, offset, dst, &url))?;
+        if out.len() == first_cap {
+          let init_chunk = SMALL_READ_STACK.max(CHUNK.min(max_len - out.len()));
+          read_grow(&mut out, max_len, init_chunk, &url, |start, dst| match offset.checked_add(start as u64).filter(|&o| !cfg!(unix) || o <= i64::MAX as u64) {
+            Some(cur_off) => read_at_buf(&file, cur_off, dst, &url).map(Some),
+            None => Ok(None),
+          })?;
+        }
+        out
+      };
+      if let Some(max) = max_read_bytes
+        && !out.is_empty()
+      {
+        let new_total = bytes_read.fetch_add(out.len() as u64, Ordering::AcqRel).saturating_add(out.len() as u64);
+        ensure(new_total <= max, || read_limit_err(new_total, max, &url))?;
       }
-      let init_chunk = SMALL_READ_STACK.max(CHUNK.min(max_len - out.len()));
-      read_grow(&mut out, max_len, init_chunk, &url, |start, dst| match offset.checked_add(start as u64).filter(|&o| !cfg!(unix) || o <= i64::MAX as u64) {
-        Some(cur_off) => read_at_buf(&file, cur_off, dst, &url).map(Some),
-        None => Ok(None),
-      })?;
       Ok(out)
     })
   }
   fn read_vectored_at(&self, offset: u64, lens: Vec<usize>) -> BoxFuture<'_, FsResult<Vec<Vec<u8>>>> {
     let file_res = self.get_file_for(self.can_read, "reading");
-    let (mut rem, mut total) = (MAX_READ_AT_LEN, 0usize);
+    let max_read_bytes = self.max_read_bytes;
+    let total_budget = if let Some(max) = max_read_bytes {
+      let already = self.bytes_read.load(Ordering::Acquire);
+      if already > max {
+        return ready_fut(file_res.and_then(|_| Err(read_limit_err(already, max, &self.url))));
+      }
+      MAX_READ_AT_LEN.min(usize::try_from(max - already).unwrap_or(usize::MAX).saturating_add(1))
+    } else {
+      MAX_READ_AT_LEN
+    };
+    let (mut rem, mut total) = (total_budget, 0usize);
     let mut clamped = Vec::with_capacity(lens.len());
     for len in lens {
       let take = len.min(rem);
@@ -858,6 +890,7 @@ impl FileHandle for LocalFileHandle {
     if total == 0 || (cfg!(unix) && offset > i64::MAX as u64) {
       return ready_fut(file_res.map(|_| vec![Vec::new(); clamped.len()]));
     }
+    let bytes_read = Arc::clone(&self.bytes_read);
     self.run_with(file_res, move |file, url| {
       let mut bufs = Vec::with_capacity(clamped.len());
       for l in clamped {
@@ -868,7 +901,14 @@ impl FileHandle for LocalFileHandle {
         }
         bufs.push(v);
       }
-      let mut rem = preadv_bufs(&file, offset, &mut bufs, &url)?;
+      let read_n = preadv_bufs(&file, offset, &mut bufs, &url)?;
+      if let Some(max) = max_read_bytes
+        && read_n > 0
+      {
+        let new_total = bytes_read.fetch_add(read_n as u64, Ordering::AcqRel).saturating_add(read_n as u64);
+        ensure(new_total <= max, || read_limit_err(new_total, max, &url))?;
+      }
+      let mut rem = read_n;
       for b in &mut bufs {
         let filled = b.len().min(rem);
         b.truncate(filled);
@@ -917,23 +957,32 @@ impl Drop for LocalFileHandle {
   }
 }
 
-pub(super) fn stream_from_file(sf: std::fs::File, initial: Option<Vec<u8>>, rem: Option<u64>, url: Url) -> ByteStream {
+pub(super) fn stream_from_file(sf: std::fs::File, initial: Option<Vec<u8>>, rem: Option<u64>, max_read: Option<(u64, u64)>, url: Url) -> ByteStream {
   let queue = initial.filter(|b| !b.is_empty()).map_or_else(VecDeque::new, |b| VecDeque::from([Ok(b)]));
-  batched_stream((sf, rem), queue, url, |(mut sf, mut rem), u| {
+  batched_stream((sf, rem, max_read), queue, url, |(mut sf, mut rem, mut max_read), u| {
     let mut batch = VecDeque::with_capacity(READ_BATCH_CHUNKS);
     for _ in 0..READ_BATCH_CHUNKS {
-      let to_read = rem.map_or(CHUNK, |r| r.min(CHUNK as u64) as usize);
+      let mut to_read = rem.map_or(CHUNK, |r| r.min(CHUNK as u64) as usize);
+      if let Some((read_so_far, max)) = max_read {
+        ensure(read_so_far <= max, || read_limit_err(read_so_far, max, u))?;
+        let probe = usize::try_from(max - read_so_far).unwrap_or(usize::MAX).saturating_add(1);
+        to_read = to_read.min(probe);
+      }
       if to_read == 0 {
         break;
       }
       let buf = read_chunk_std(&mut sf, to_read, u)?;
       let n = buf.len();
+      if let Some((ref mut read_so_far, max)) = max_read {
+        *read_so_far = read_so_far.saturating_add(n as u64);
+        ensure(*read_so_far <= max, || read_limit_err(*read_so_far, max, u))?;
+      }
       (n > 0).then(|| (rem = rem.map(|r| r.saturating_sub(n as u64)), batch.push_back(Ok(buf))));
       if n < to_read {
         return Ok((batch, None));
       }
     }
-    Ok((batch, (rem != Some(0)).then_some((sf, rem))))
+    Ok((batch, (rem != Some(0)).then_some((sf, rem, max_read))))
   })
 }
 pub(super) type BatchFn<S, T> = fn(S, &Url) -> FsResult<(VecDeque<FsResult<T>>, Option<S>)>;
@@ -1050,27 +1099,39 @@ fn resolve_confined_dir(vd: &ConfinedDir, rel: &Path, fl: bool, t: bool, url: &U
   ensure_dir_stats(&stats, t, &canonical)?;
   Ok((ConfinedTarget::Rel(target_rel), canonical, stats))
 }
-fn read_opened_file(mut file: std::fs::File, canonical: Url, inline_limit: usize, confined: bool) -> FsResult<ResolveAndOpenResult> {
+fn read_opened_file(mut file: std::fs::File, canonical: Url, inline_limit: usize, max_read_bytes: Option<u64>, confined: bool) -> FsResult<ResolveAndOpenResult> {
   let meta = file.metadata().map_err(|e| err_for(confined, e, &canonical, Op::Read))?;
   let stats = std_to_stats(&meta);
   if stats.entry_type != EntryType::File {
     return Ok(ResolveAndOpenResult { url: canonical, stats, body: OpenedBody::None });
   }
-  if meta.len() > inline_limit as u64 {
-    return Ok(ResolveAndOpenResult { url: canonical.clone(), stats, body: OpenedBody::Stream(stream_from_file(file, None, None, canonical)) });
+  if let Some(max) = max_read_bytes {
+    ensure(meta.len() <= max, || read_limit_err(meta.len(), max, &canonical))?;
   }
-  let cap_plus_one = inline_limit.saturating_add(1);
+  if meta.len() > inline_limit as u64 {
+    return Ok(ResolveAndOpenResult { url: canonical.clone(), stats, body: OpenedBody::Stream(stream_from_file(file, None, None, max_read_bytes.map(|m| (0, m)), canonical)) });
+  }
+  let max_probe = max_read_bytes.map_or(usize::MAX, |m| usize::try_from(m).unwrap_or(usize::MAX).saturating_add(1));
+  let cap_plus_one = inline_limit.saturating_add(1).min(max_probe);
   let first_cap = if meta.len() == 0 { cap_plus_one.min(SMALL_READ_STACK) } else { usize::try_from(meta.len()).unwrap_or(inline_limit).saturating_add(1).min(cap_plus_one) };
   let mut buf = read_chunk_std(&mut file, first_cap, &canonical)?;
-  if buf.len() == first_cap && buf.len() <= inline_limit {
+  if buf.len() == first_cap && buf.len() < cap_plus_one {
     buf.extend_from_slice(&read_chunk_std(&mut file, cap_plus_one - buf.len(), &canonical)?);
   }
-  let body = if buf.len() <= inline_limit { OpenedBody::Inline(buf) } else { OpenedBody::Stream(stream_from_file(file, Some(buf), None, canonical.clone())) };
+  if let Some(max) = max_read_bytes {
+    ensure((buf.len() as u64) <= max, || read_limit_err(buf.len() as u64, max, &canonical))?;
+  }
+  let body = if buf.len() <= inline_limit {
+    OpenedBody::Inline(buf)
+  } else {
+    let read_so_far = buf.len() as u64;
+    OpenedBody::Stream(stream_from_file(file, Some(buf), None, max_read_bytes.map(|m| (read_so_far, m)), canonical.clone()))
+  };
   Ok(ResolveAndOpenResult { url: canonical, stats, body })
 }
 
 pub(super) fn resolve_with_root(
-  url: &Url, opened: Option<(&Path, Result<&ConfinedRoot, &FsError>)>, follow: bool, inline_limit: Option<usize>, mut batch_parent: Option<&mut Option<(PathBuf, CapDir)>>,
+  url: &Url, opened: Option<(&Path, Result<&ConfinedRoot, &FsError>)>, follow: bool, inline_limit: Option<usize>, max_read_bytes: Option<u64>, mut batch_parent: Option<&mut Option<(PathBuf, CapDir)>>,
 ) -> FsResult<ResolveAndOpenResult> {
   let none = |url, stats| Ok(ResolveAndOpenResult { url, stats, body: OpenedBody::None });
   let inline = inline_limit.filter(|&l| l > 0);
@@ -1088,7 +1149,7 @@ pub(super) fn resolve_with_root(
     let stats = stat_sync(&to_entry(&cp), None, None, fl, t, &canonical)?;
     let Some(lim) = inline.filter(|_| stats.entry_type == EntryType::File) else { return none(canonical, stats) };
     let (file, _) = open_local(&to_entry(&cp), None, None, &canonical, Op::Read, SafeOpenOptions::read_only(), None)?;
-    return read_opened_file(file, canonical, lim, false);
+    return read_opened_file(file, canonical, lim, max_read_bytes, false);
   };
   let rel = clean_rel_cow(rp, &e, url)?;
   match res {
@@ -1107,7 +1168,7 @@ pub(super) fn resolve_with_root(
         }
       }
       match dir.open_with(name, &SafeOpenOptions::read_only().to_cap_options(!fl)) {
-        Ok(f) => read_opened_file(f.into_std(), canonical, lim, true),
+        Ok(f) => read_opened_file(f.into_std(), canonical, lim, max_read_bytes, true),
         Err(err) => {
           if let Some(st) = (!is_escape_err(&err)).then(|| stat_file(fl).ok()).flatten().filter(|s| s.entry_type != EntryType::File) {
             return none(canonical, st);
@@ -1130,7 +1191,7 @@ pub(super) fn resolve_with_root(
         ConfinedTarget::Rel(target_rel) => open_in_cap_dir(&vd.dir, &target_rel, ro, is_single_comp(&target_rel), true),
       }
       .map_err(|err| err_for(true, err, &canonical, Op::Read))?;
-      read_opened_file(f, canonical, lim, true)
+      read_opened_file(f, canonical, lim, max_read_bytes, true)
     }
   }
 }

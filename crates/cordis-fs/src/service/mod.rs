@@ -1,8 +1,10 @@
 mod copy;
 mod file_ref;
+mod temp;
 mod walk;
 
 pub use file_ref::{FileRef, OpenedFile, WriteSource};
+pub use temp::{TempDir, TempFile};
 #[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
 pub(crate) use walk::{WalkBackend, WalkDriver};
 
@@ -165,12 +167,17 @@ async fn resolve_write_target(
 fn op_ctx(root: Option<Arc<Path>>) -> OpContext {
   OpContext::from_arcs(root, None)
 }
+struct WatchEntry {
+  weak: Weak<Watcher>,
+  mount_id: Option<u64>,
+  active: bool,
+}
 struct FsState {
   next_mount_id: u64,
   next_watcher_id: u64,
   max_watchers: Option<usize>,
   mounts: UrlPrefixTrie<Mount>,
-  watchers: HashMap<u64, (Weak<Watcher>, Option<u64>)>,
+  watchers: HashMap<u64, WatchEntry>,
 }
 struct FsInner {
   base_url: Option<Url>,
@@ -463,8 +470,7 @@ impl Fs {
   pub async fn mkdtemp(&self, prefix: impl Into<PathInput>) -> FsResult<Url> {
     let pu = self.resolve(prefix)?;
     ensure(is_hierarchical(&pu), || inv_path(&pu, format!("non-hierarchical {pu}")))?;
-    let (parent, leaf) =
-      if pu.path().ends_with('/') { (pu, String::new()) } else { split_parent_leaf(&pu).map(|(p, l, _)| (p, l)).ok_or_else(|| inv_path(&pu, format!("missing parent for {pu}")))? };
+    let (parent, leaf) = temp::split_temp_prefix(pu)?;
     let (m, mut rp, _) = self.prep_confined(&parent, FsPermissionSet::WRITE, |o| o.mkdir, "mkdtemp", true).await?;
     ensure_trailing_slash(&mut rp);
     retry_async(
@@ -486,6 +492,71 @@ impl Fs {
       |_| std::future::ready(()),
     )
     .await
+  }
+  pub async fn temp_dir(&self, prefix: impl Into<PathInput>) -> FsResult<TempDir> {
+    let url = self.mkdtemp(prefix).await?;
+    Ok(TempDir::from_created(self.clone(), url))
+  }
+  pub async fn temp_file(&self, prefix: impl Into<PathInput>) -> FsResult<TempFile> {
+    let pu = self.resolve(prefix)?;
+    ensure(is_hierarchical(&pu), || inv_path(&pu, format!("non-hierarchical {pu}")))?;
+    let (parent, leaf) = temp::split_temp_prefix(pu)?;
+    let (m, mut rp, _) = self.prep_confined(&parent, FsPermissionSet::WRITE, |o| o.write, "temp_file", true).await?;
+    ensure(m.provider.capabilities().exclusive, || not_sup(&parent, "exclusive write not supported"))?;
+    ensure_trailing_slash(&mut rp);
+    let url = retry_async(
+      ATOMIC_TEMP_ATTEMPTS,
+      || {
+        let (parent, rp, leaf, m) = (&parent, &rp, &leaf, &m);
+        async move {
+          let seg = format!("{leaf}{}", &next_temp_name("")[8..20]);
+          let cand_req = append_encoded_segments(parent, std::slice::from_ref(&seg), false);
+          self.check_policy(&cand_req, FsPermissionSet::WRITE, "temp_file").map_err(|e| (e, false))?;
+          let cand = append_encoded_segments(rp, std::slice::from_ref(&seg), false);
+          let ctx = op_ctx(conf_root(self.policy.as_deref(), &cand, &cand_req, FsPermissionSet::WRITE, "temp_file").map_err(|e| (e, false))?);
+          m.provider.write_bytes(cand.clone(), Vec::new(), WriteOptions { exclusive: true, ..Default::default() }, &ctx).await.map(|_| cand).map_err(|e| {
+            let r = e.code == FsErrorCode::AlreadyExists;
+            (self.redact_err(e, &cand_req, FsPermissionSet::WRITE, "temp_file"), r)
+          })
+        }
+      },
+      |_| std::future::ready(()),
+    )
+    .await?;
+    Ok(TempFile::from_created(self.clone(), url))
+  }
+  pub(super) fn remove_best_effort_sync(&self, url: &Url, recursive: bool) {
+    if let Ok(m) = self.route_op(url, FsPermissionSet::WRITE, |o| o.remove, "remove") {
+      let fast_ctx = if let Some(pol) = self.policy.as_deref() {
+        if m.provider.capabilities().local_confinement {
+          conf_root(Some(pol), url, url, FsPermissionSet::WRITE, "remove").ok().map(op_ctx)
+        } else if !m.provider.supported_ops().realpath {
+          Some(OpContext::unconfined())
+        } else {
+          None
+        }
+      } else {
+        Some(OpContext::unconfined())
+      };
+      if let Some(ctx) = fast_ctx
+        && m.provider.remove_sync(url, recursive, &ctx).is_some()
+      {
+        return;
+      }
+    }
+    let fs = self.clone();
+    let target = url.clone();
+    let mut fut = Box::pin(async move {
+      let _ = fs.remove_with(&target, RemoveOptions { recursive, force: true }).await;
+    });
+    let waker = futures_util::task::noop_waker();
+    let mut cx = std::task::Context::from_waker(&waker);
+    if fut.as_mut().poll(&mut cx).is_pending() {
+      #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+      if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(fut);
+      }
+    }
   }
   pub async fn remove_with(&self, p: impl Into<PathInput>, opts: RemoveOptions) -> FsResult<()> {
     match self.run_op(p, FsPermissionSet::WRITE, |o| o.remove, "remove", false, |p, c, ctx| p.remove(c, opts.recursive, ctx)).await {
@@ -830,21 +901,26 @@ impl Fs {
     let (mut disp, mut conn) = (Vec::new(), Vec::new());
     {
       let FsState { mounts, watchers, .. } = &mut *write(&self.inner.state);
-      watchers.retain(|_, (weak, mid)| {
-        let Some(w) = weak.upgrade().filter(|w| !w.is_closed()) else { return false };
+      watchers.retain(|&id, entry| {
+        let Some(w) = entry.weak.upgrade().filter(|w| !w.is_closed()) else { return false };
+        if !entry.active {
+          return true;
+        }
         let matched = match_mount_ref(mounts, w.url()).cloned();
-        if matched.as_ref().map(|m| m.id) != *mid {
-          disp.extend(w.set_disposer(None));
-          *mid = matched.as_ref().map(|m| m.id);
+        if matched.as_ref().map(|m| m.id) != entry.mount_id {
+          if let Ok(Some(old)) = w.set_disposer(None) {
+            disp.push(old);
+          }
+          entry.mount_id = matched.as_ref().map(|m| m.id);
           if let Some(m) = matched {
-            conn.push((w, m));
+            conn.push((id, w, m));
           }
         }
         true
       });
     }
     disp.into_iter().for_each(|d| d());
-    for (w, m) in conn.into_iter().filter(|(w, _)| !w.is_closed()) {
+    for (id, w, m) in conn.into_iter().filter(|(_, w, _)| !w.is_closed()) {
       let pol = w.policy().map(AsRef::as_ref);
       let redact = |e| redact_err_any(pol, e, &[(w.url(), FsPermissionSet::WATCH)], "watch");
       let res = Self::resolve_watch_for_mount(&m, w.url(), pol).and_then(|resolved| {
@@ -852,9 +928,37 @@ impl Fs {
         m.provider.watch(Arc::clone(&w)).map_err(redact)
       });
       match res {
-        Ok(d) => w.set_disposer(Some(d)).into_iter().for_each(|old| old()),
-        Err(e) => w.emit_error(e),
+        Ok(d) => {
+          let to_dispose = {
+            let st = read(&self.inner.state);
+            if st.watchers.get(&id).is_some_and(|e| e.active && e.mount_id == Some(m.id)) {
+              match w.set_disposer(Some(d)) {
+                Ok(prev) => prev,
+                Err(rejected) => Some(rejected),
+              }
+            } else {
+              Some(d)
+            }
+          };
+          if let Some(old) = to_dispose {
+            old();
+          }
+        }
+        Err(e) => {
+          if read(&self.inner.state).watchers.get(&id).is_some_and(|e| e.active && e.mount_id == Some(m.id)) {
+            w.emit_error(e);
+          }
+        }
       }
+    }
+  }
+  fn install_watch_unregister(&self, w: &Watcher, id: u64) {
+    let wi = Arc::downgrade(&self.inner);
+    let unreg = Box::new(move || wi.upgrade().into_iter().for_each(|i| _ = write(&i.state).watchers.remove(&id)));
+    match w.set_unregister(Some(unreg)) {
+      Ok(Some(prev)) => prev(),
+      Ok(None) => {}
+      Err(rejected) => rejected(),
     }
   }
   fn prep_watch(&self, p: impl Into<PathInput>) -> FsResult<(Url, Mount)> {
@@ -869,28 +973,96 @@ impl Fs {
     let id = {
       let mut st = write(&self.inner.state);
       if let Some(max) = st.max_watchers {
-        st.watchers.retain(|_, (weak, _)| weak.upgrade().is_some_and(|w| !w.is_closed()));
+        st.watchers.retain(|_, entry| entry.weak.upgrade().is_some_and(|w| !w.is_closed()));
         ensure(st.watchers.len() < max, || fserr(FsErrorCode::Busy, &req_url, format!("watcher limit of {max} reached")))?;
       }
       let id = st.next_watcher_id;
       st.next_watcher_id = id.wrapping_add(1);
-      st.watchers.insert(id, (Arc::downgrade(&w), Some(mount.id)));
+      st.watchers.insert(id, WatchEntry { weak: Arc::downgrade(&w), mount_id: None, active: false });
       id
     };
-    let d = match mount.provider.watch(Arc::clone(&w)) {
-      Ok(d) => d,
-      Err(e) => {
-        write(&self.inner.state).watchers.remove(&id);
-        return Err(self.redact_err(e, &req_url, FsPermissionSet::WATCH, "watch"));
+    let mut cur_mount = Arc::clone(mount);
+    let mut is_remount = false;
+    loop {
+      let d = match cur_mount.provider.watch(Arc::clone(&w)) {
+        Ok(d) => d,
+        Err(e) => {
+          let err = self.redact_err(e, &req_url, FsPermissionSet::WATCH, "watch");
+          if !is_remount {
+            write(&self.inner.state).watchers.remove(&id);
+            return Err(err);
+          }
+          if let Some(entry) = write(&self.inner.state).watchers.get_mut(&id) {
+            entry.mount_id = Some(cur_mount.id);
+            entry.active = true;
+          }
+          w.emit_error(err);
+          self.install_watch_unregister(&w, id);
+          return Ok(w);
+        }
+      };
+      match w.set_disposer(Some(d)) {
+        Ok(Some(prev)) => prev(),
+        Ok(None) => {}
+        Err(rejected) => {
+          write(&self.inner.state).watchers.remove(&id);
+          rejected();
+          return Ok(w);
+        }
       }
-    };
-    if let Some(old) = w.set_disposer(Some(d)) {
-      write(&self.inner.state).watchers.remove(&id);
-      return (old(), Ok(w)).1;
+      let (published, next_mount, stale) = {
+        let mut st = write(&self.inner.state);
+        let matched = match_mount_ref(&st.mounts, w.url()).cloned();
+        if matched.as_ref().map(|m| m.id) == Some(cur_mount.id) {
+          if let Some(entry) = st.watchers.get_mut(&id) {
+            entry.mount_id = Some(cur_mount.id);
+            entry.active = true;
+          }
+          (true, None, None)
+        } else {
+          let stale = w.set_disposer(None).ok().flatten();
+          if matched.is_none()
+            && let Some(entry) = st.watchers.get_mut(&id)
+          {
+            entry.mount_id = None;
+            entry.active = true;
+          }
+          (false, matched, stale)
+        }
+      };
+      if let Some(s) = stale {
+        s();
+      }
+      if published {
+        self.install_watch_unregister(&w, id);
+        return Ok(w);
+      }
+      if w.is_closed() {
+        write(&self.inner.state).watchers.remove(&id);
+        return Ok(w);
+      }
+      let Some(next) = next_mount else {
+        self.install_watch_unregister(&w, id);
+        return Ok(w);
+      };
+      let pol = w.policy().map(AsRef::as_ref);
+      let redact = |e| redact_err_any(pol, e, &[(w.url(), FsPermissionSet::WATCH)], "watch");
+      match Self::resolve_watch_for_mount(&next, w.url(), pol).and_then(|resolved| ensure(resolved == *w.url(), || redact(denied(w.url(), "watch target URL changed on remount")))) {
+        Ok(()) => {
+          cur_mount = next;
+          is_remount = true;
+        }
+        Err(e) => {
+          if let Some(entry) = write(&self.inner.state).watchers.get_mut(&id) {
+            entry.mount_id = Some(next.id);
+            entry.active = true;
+          }
+          w.emit_error(e);
+          self.install_watch_unregister(&w, id);
+          return Ok(w);
+        }
+      }
     }
-    let wi = Arc::downgrade(&self.inner);
-    w.set_unregister(Some(Box::new(move || wi.upgrade().into_iter().for_each(|i| _ = write(&i.state).watchers.remove(&id))))).into_iter().for_each(|u| u());
-    Ok(w)
   }
   pub fn watch(&self, p: impl Into<PathInput>) -> FsResult<Arc<Watcher>> {
     self.watch_with(p, WatchOptions::default())

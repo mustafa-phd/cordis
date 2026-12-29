@@ -1182,7 +1182,7 @@ async fn opened_file_poll_read_vectored_scatters_sequentially_across_pending() {
 
 #[tokio::test]
 async fn opened_file_poll_write_vectored_pending_cancel_and_buffer_change() {
-  use cordis_fs::{BoxFuture, EntryType, FileHandle, FsError, FsErrorCode, FsProvider, FsResult, OpContext, OpenOptions, Stats, SupportedOps};
+  use cordis_fs::{BoxFuture, EntryType, FileHandle, Fs, FsError, FsErrorCode, FsProvider, FsResult, OpContext, OpenOptions, Stats, SupportedOps};
   use futures_util::io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt};
   use std::{
     io::IoSlice,

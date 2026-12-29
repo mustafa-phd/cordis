@@ -4,7 +4,7 @@ use super::{
   ops::stat_sync,
 };
 use crate::{CompiledWatchFilter, EntryType, FsError, FsErrorCode, FsPermissionSet, FsResult, WatchDisposer, WatchEvent, WatchEventKind, Watcher, error::fserr, is_temporary_file};
-use cordis_core::{FastMap as FastHashMap, lock::lock};
+use cordis_core::{FastMap as FastHashMap, FastSet as FastHashSet, lock::lock};
 use notify::{
   Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher,
   event::{ModifyKind as MK, RemoveKind as RK, RenameMode as RM},
@@ -18,7 +18,7 @@ use std::{
   path::{Path, PathBuf},
   sync::{
     Arc, Mutex, Weak,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc::{self, RecvTimeoutError, TryRecvError, TrySendError},
   },
   time::{Duration, Instant},
@@ -29,6 +29,67 @@ const MAX_DEBOUNCE_PENDING: usize = 16_384;
 const MAX_KNOWN_DIRS: usize = 16_384;
 const MAX_SEED_DEPTH: usize = 32;
 const HUB_CHANNEL_CAPACITY: usize = 4_096;
+const MAX_OVERFLOW_PATHS: usize = 4_096;
+const MAX_OVERFLOW_DIRS: usize = 1_024;
+
+pub(super) struct WatcherQuotaSlot {
+  counter: Arc<AtomicUsize>,
+  released: AtomicBool,
+}
+impl WatcherQuotaSlot {
+  pub(super) fn new(counter: Arc<AtomicUsize>) -> Self {
+    Self { counter, released: AtomicBool::new(false) }
+  }
+  pub(super) fn release(&self) {
+    if !self.released.swap(true, Ordering::AcqRel) {
+      self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+  }
+}
+
+#[derive(Default)]
+struct OverflowState {
+  global: bool,
+  paths: FastHashSet<PathBuf>,
+  collapsed_dirs: FastHashSet<PathBuf>,
+}
+impl OverflowState {
+  fn record(&mut self, dropped: notify::Result<Event>) {
+    if self.global {
+      return;
+    }
+    let paths = match dropped {
+      Ok(ev) => ev.paths,
+      Err(e) => e.paths,
+    };
+    if paths.is_empty() {
+      self.global = true;
+      self.paths.clear();
+      self.collapsed_dirs.clear();
+      return;
+    }
+    for p in paths {
+      if self.paths.contains(&p) {
+        continue;
+      }
+      if self.paths.len() < MAX_OVERFLOW_PATHS {
+        self.paths.insert(p);
+      } else {
+        let dir = p.parent().unwrap_or(p.as_path());
+        if !self.collapsed_dirs.contains(dir) {
+          if self.collapsed_dirs.len() < MAX_OVERFLOW_DIRS {
+            self.collapsed_dirs.insert(dir.to_path_buf());
+          } else {
+            self.global = true;
+            self.paths.clear();
+            self.collapsed_dirs.clear();
+            return;
+          }
+        }
+      }
+    }
+  }
+}
 
 fn path_url(p: &Path, is_dir: bool) -> Result<Url, ()> {
   if is_dir { Url::from_directory_path(p) } else { Url::from_file_path(p) }
@@ -193,6 +254,9 @@ impl DebounceQueue {
 
 struct Subscriber {
   id: u64,
+  hub_epoch: u64,
+  hub_released: Arc<AtomicBool>,
+  quota_slot: Option<Arc<WatcherQuotaSlot>>,
   root: PathBuf,
   is_file: bool,
   recursive: bool,
@@ -400,20 +464,98 @@ impl HubWorker {
     self.os_watches.insert(root.to_path_buf(), OsWatchRef { non_recursive: usize::from(!recursive), recursive: usize::from(recursive) });
     Ok(())
   }
+  fn reassert_descendant_watches(&mut self, root: &Path) {
+    let descendants: Vec<(PathBuf, RecursiveMode)> = self
+      .os_watches
+      .iter()
+      .filter(|(p, _)| p.as_path() != root && p.starts_with(root))
+      .map(|(p, rc)| (p.clone(), if rc.recursive > 0 { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive }))
+      .collect();
+    for (p, mode) in descendants {
+      let _ = self.nw.watch(&p, mode);
+    }
+  }
   fn remove_os_watch(&mut self, root: &Path, recursive: bool) {
-    let should_unwatch = if let Some(rc) = self.os_watches.get_mut(root) {
+    enum Action {
+      None,
+      Unwatch,
+      Downgrade,
+    }
+    let action = if let Some(rc) = self.os_watches.get_mut(root) {
       if recursive {
+        let was_rec = rc.recursive > 0;
         rc.recursive = rc.recursive.saturating_sub(1);
+        if rc.recursive == 0 && rc.non_recursive == 0 {
+          Action::Unwatch
+        } else if was_rec && rc.recursive == 0 && rc.non_recursive > 0 {
+          Action::Downgrade
+        } else {
+          Action::None
+        }
       } else {
         rc.non_recursive = rc.non_recursive.saturating_sub(1);
+        if rc.recursive == 0 && rc.non_recursive == 0 { Action::Unwatch } else { Action::None }
       }
-      rc.recursive == 0 && rc.non_recursive == 0
     } else {
-      false
+      Action::None
     };
-    if should_unwatch {
-      self.os_watches.remove(root);
-      let _ = self.nw.unwatch(root);
+    match action {
+      Action::None => {}
+      Action::Unwatch => {
+        self.os_watches.remove(root);
+        let _ = self.nw.unwatch(root);
+        if recursive {
+          self.reassert_descendant_watches(root);
+        }
+      }
+      Action::Downgrade => {
+        #[cfg(target_os = "linux")]
+        let res = {
+          let r = self.nw.watch(root, RecursiveMode::NonRecursive);
+          if r.is_ok()
+            && let Ok(rd) = std::fs::read_dir(root)
+          {
+            for entry in rd.flatten() {
+              if entry.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()) {
+                let child = entry.path();
+                if !self.os_watches.contains_key(&child) {
+                  let _ = self.nw.unwatch(&child);
+                }
+              }
+            }
+          }
+          r
+        };
+        #[cfg(not(target_os = "linux"))]
+        let res = {
+          let _ = self.nw.unwatch(root);
+          self.nw.watch(root, RecursiveMode::NonRecursive)
+        };
+        if let Err(e) = res {
+          self.os_watches.remove(root);
+          let mut dead = Vec::new();
+          if let Some(bucket) = self.by_root.get(root) {
+            let msg = e.to_string();
+            let code = match &e.kind {
+              notify::ErrorKind::PathNotFound => FsErrorCode::NotFound,
+              notify::ErrorKind::MaxFilesWatch => FsErrorCode::Busy,
+              notify::ErrorKind::Io(io) => classify_io(io, Op::Other),
+              _ => FsErrorCode::Unknown,
+            };
+            for sub in bucket.direct.iter().chain(bucket.recursive.iter()) {
+              if let Some(w) = sub.alive() {
+                w.emit_error(fserr(code, w.url(), msg.clone()));
+              } else {
+                dead.push(sub.id);
+              }
+            }
+          }
+          for id in dead {
+            self.remove_subscriber(id);
+          }
+        }
+        self.reassert_descendant_watches(root);
+      }
     }
   }
   fn remove_subscriber(&mut self, id: u64) {
@@ -421,7 +563,10 @@ impl HubWorker {
     if let Some(bucket) = self.by_root.get_mut(&loc.root) {
       let subs = bucket.vec_mut(loc.recursive);
       if loc.idx < subs.len() {
-        subs.swap_remove(loc.idx);
+        let removed = subs.swap_remove(loc.idx);
+        if let Some(q) = removed.quota_slot {
+          q.release();
+        }
         if let Some(moved) = subs.get(loc.idx)
           && let Some(moved_loc) = self.by_id.get_mut(&moved.id)
         {
@@ -438,19 +583,36 @@ impl HubWorker {
     let regs = std::mem::take(&mut *lock(&self.pending_registers));
     for mut sub in regs {
       if self.shutdown.load(Ordering::Acquire) {
+        if let Some(q) = sub.quota_slot.take() {
+          q.release();
+        }
         break;
       }
-      let Some(w) = sub.alive() else { continue };
+      let Some(w) = sub.alive() else {
+        if let Some(q) = sub.quota_slot.take() {
+          q.release();
+        }
+        LocalWatchHub::release_active(sub.hub_epoch, &sub.hub_released);
+        continue;
+      };
       let os_rec = sub.os_recursive();
       if let Err(e) = self.add_os_watch(&sub.root, os_rec) {
+        if let Some(q) = sub.quota_slot.take() {
+          q.release();
+        }
         w.emit_error(notify_err(e, w.url()));
+        LocalWatchHub::release_active(sub.hub_epoch, &sub.hub_released);
         continue;
       }
       if !sub.is_file && sub.conf.as_mut().is_none_or(|cs| cs.refresh(w.url()).is_ok()) {
         sub.seed_from(&w, sub.root.clone(), 0, &self.shutdown);
       }
       if self.shutdown.load(Ordering::Acquire) || w.is_closed() {
+        if let Some(q) = sub.quota_slot.take() {
+          q.release();
+        }
         self.remove_os_watch(&sub.root, os_rec);
+        LocalWatchHub::release_active(sub.hub_epoch, &sub.hub_released);
         continue;
       }
       let (id, root) = (sub.id, sub.root.clone());
@@ -466,7 +628,40 @@ impl HubWorker {
       self.remove_subscriber(id);
     }
   }
-  fn emit_overflow(&mut self) {
+  fn visit_matching_path(&self, p: &Path, start_depth: usize, seen: &mut FastHashSet<u64>, dead: &mut Vec<u64>, mut f: impl FnMut(&Watcher)) {
+    let mut cur: Option<&Path> = Some(p);
+    let mut depth = start_depth;
+    while let Some(anc) = cur {
+      if let Some(bucket) = self.by_root.get(anc) {
+        if depth <= 1 {
+          for sub in &bucket.direct {
+            if sub.is_file && start_depth == 0 && p != sub.root && (p.parent() != Some(sub.root.as_path()) || sub.target_file.as_deref() != p.file_name()) {
+              continue;
+            }
+            if seen.insert(sub.id) {
+              if let Some(w) = sub.alive() {
+                f(&w);
+              } else {
+                dead.push(sub.id);
+              }
+            }
+          }
+        }
+        for sub in &bucket.recursive {
+          if seen.insert(sub.id) {
+            if let Some(w) = sub.alive() {
+              f(&w);
+            } else {
+              dead.push(sub.id);
+            }
+          }
+        }
+      }
+      cur = anc.parent();
+      depth += 1;
+    }
+  }
+  fn emit_any_global(&mut self) {
     let mut dead = Vec::new();
     for bucket in self.by_root.values() {
       for sub in bucket.recursive.iter().chain(bucket.direct.iter()) {
@@ -476,6 +671,39 @@ impl HubWorker {
           dead.push(sub.id);
         }
       }
+    }
+    for id in dead {
+      self.remove_subscriber(id);
+    }
+  }
+  fn emit_any_for_paths(&mut self, paths: &[PathBuf]) {
+    if paths.is_empty() {
+      return self.emit_any_global();
+    }
+    let (mut seen, mut dead) = (FastHashSet::default(), Vec::new());
+    for p in paths {
+      self.visit_matching_path(p, 0, &mut seen, &mut dead, |w| {
+        w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any });
+      });
+    }
+    for id in dead {
+      self.remove_subscriber(id);
+    }
+  }
+  fn emit_overflow(&mut self, state: OverflowState) {
+    if state.global {
+      return self.emit_any_global();
+    }
+    let (mut seen, mut dead) = (FastHashSet::default(), Vec::new());
+    for p in &state.paths {
+      self.visit_matching_path(p, 0, &mut seen, &mut dead, |w| {
+        w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any });
+      });
+    }
+    for d in &state.collapsed_dirs {
+      self.visit_matching_path(d, 1, &mut seen, &mut dead, |w| {
+        w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any });
+      });
     }
     for id in dead {
       self.remove_subscriber(id);
@@ -541,13 +769,22 @@ impl HubWorker {
           notify::ErrorKind::Io(io) => classify_io(io, Op::Other),
           _ => FsErrorCode::Unknown,
         };
-        for bucket in self.by_root.values() {
-          for sub in bucket.recursive.iter().chain(bucket.direct.iter()) {
-            if let Some(w) = sub.alive() {
-              w.emit_error(fserr(code, w.url(), msg.clone()));
-            } else {
-              dead.push(sub.id);
+        if e.paths.is_empty() {
+          for bucket in self.by_root.values() {
+            for sub in bucket.recursive.iter().chain(bucket.direct.iter()) {
+              if let Some(w) = sub.alive() {
+                w.emit_error(fserr(code, w.url(), msg.clone()));
+              } else {
+                dead.push(sub.id);
+              }
             }
+          }
+        } else {
+          let mut seen = FastHashSet::default();
+          for p in &e.paths {
+            self.visit_matching_path(p, 0, &mut seen, &mut dead, |w| {
+              w.emit_error(fserr(code, w.url(), msg.clone()));
+            });
           }
         }
         for id in dead {
@@ -556,6 +793,9 @@ impl HubWorker {
         return;
       }
     };
+    if ev.need_rescan() {
+      self.emit_any_for_paths(&ev.paths);
+    }
     if map_event_kind(&ev.kind).is_none() {
       return;
     }
@@ -602,14 +842,15 @@ impl HubWorker {
       self.remove_subscriber(id);
     }
   }
-  fn run(mut self, rx: mpsc::Receiver<HubMsg>, overflow: Arc<AtomicBool>) {
+  fn run(mut self, rx: mpsc::Receiver<HubMsg>, overflow_flag: Arc<AtomicBool>, overflow_state: Arc<Mutex<OverflowState>>) {
     'outer: while !self.shutdown.load(Ordering::Acquire) {
       self.drain_control();
       if self.shutdown.load(Ordering::Acquire) {
         break;
       }
-      if overflow.swap(false, Ordering::AcqRel) {
-        self.emit_overflow();
+      if overflow_flag.swap(false, Ordering::AcqRel) {
+        let state = std::mem::take(&mut *lock(&overflow_state));
+        self.emit_overflow(state);
       }
       let mut first = match self.next_due() {
         None => match rx.recv() {
@@ -668,19 +909,24 @@ static HUB: Mutex<LocalWatchHub> = Mutex::new(LocalWatchHub { next_epoch: 1, slo
 impl LocalWatchHub {
   fn register(mut sub: Subscriber, url: &Url) -> FsResult<WatchDisposer> {
     let (map_io, map_n) = (|e| io_err(e, url, Op::Other), |e| notify_err(e, url));
+    let hub_released = Arc::clone(&sub.hub_released);
     let (hub_epoch, id, tx) = {
       let mut hub = lock(&HUB);
       if hub.slot.is_none() {
         let (tx, rx) = mpsc::sync_channel::<HubMsg>(HUB_CHANNEL_CAPACITY);
-        let overflow = Arc::new(AtomicBool::new(false));
+        let overflow_flag = Arc::new(AtomicBool::new(false));
+        let overflow_state = Arc::new(Mutex::new(OverflowState::default()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let pending_registers = Arc::new(Mutex::new(Vec::new()));
         let pending_removals = Arc::new(Mutex::new(Vec::new()));
-        let (ctx, cov, csh) = (tx.clone(), Arc::clone(&overflow), Arc::clone(&shutdown));
+        let (ctx, cov_flag, cov_state, csh) = (tx.clone(), Arc::clone(&overflow_flag), Arc::clone(&overflow_state), Arc::clone(&shutdown));
         let nw = RecommendedWatcher::new(
           move |res| {
-            if !csh.load(Ordering::Acquire) && matches!(ctx.try_send(HubMsg::Ev(res)), Err(TrySendError::Full(_))) {
-              cov.store(true, Ordering::Release);
+            if !csh.load(Ordering::Acquire)
+              && let Err(TrySendError::Full(HubMsg::Ev(dropped))) = ctx.try_send(HubMsg::Ev(res))
+            {
+              lock(&cov_state).record(dropped);
+              cov_flag.store(true, Ordering::Release);
               let _ = ctx.try_send(HubMsg::Overflow);
             }
           },
@@ -688,7 +934,7 @@ impl LocalWatchHub {
         )
         .map_err(map_n)?;
         let worker = HubWorker::new(nw, Arc::clone(&shutdown), Arc::clone(&pending_registers), Arc::clone(&pending_removals));
-        std::thread::Builder::new().name("cordis-fs-watcher".into()).spawn(move || worker.run(rx, overflow)).map_err(map_io)?;
+        std::thread::Builder::new().name("cordis-fs-watcher".into()).spawn(move || worker.run(rx, overflow_flag, overflow_state)).map_err(map_io)?;
         let epoch = hub.next_epoch;
         hub.next_epoch = epoch.wrapping_add(1);
         hub.slot = Some(HubState { epoch, active: 0, next_id: 1, tx, shutdown, pending_registers, pending_removals });
@@ -700,13 +946,29 @@ impl LocalWatchHub {
       slot.next_id = id.wrapping_add(1);
       slot.active += 1;
       sub.id = id;
+      sub.hub_epoch = slot.epoch;
       lock(&slot.pending_registers).push(sub);
       (slot.epoch, id, slot.tx.clone())
     };
     let _ = tx.try_send(HubMsg::Wake);
-    Ok(Box::new(move || Self::unregister(hub_epoch, id)))
+    Ok(Box::new(move || Self::unregister(hub_epoch, id, &hub_released)))
   }
-  fn unregister(hub_epoch: u64, id: u64) {
+  fn release_active(hub_epoch: u64, hub_released: &AtomicBool) {
+    if hub_released.swap(true, Ordering::AcqRel) {
+      return;
+    }
+    let mut hub = lock(&HUB);
+    let Some(slot) = hub.slot.as_mut().filter(|s| s.epoch == hub_epoch) else { return };
+    slot.active = slot.active.saturating_sub(1);
+    if slot.active == 0 {
+      slot.shutdown.store(true, Ordering::Release);
+      hub.slot = None;
+    }
+  }
+  fn unregister(hub_epoch: u64, id: u64, hub_released: &AtomicBool) {
+    if hub_released.swap(true, Ordering::AcqRel) {
+      return;
+    }
     let mut hub = lock(&HUB);
     let Some(slot) = hub.slot.as_mut().filter(|s| s.epoch == hub_epoch) else { return };
     slot.active = slot.active.saturating_sub(1);
@@ -724,10 +986,12 @@ impl LocalWatchHub {
 }
 
 pub fn watch_path(watcher: Arc<Watcher>, filename: PathBuf) -> FsResult<WatchDisposer> {
-  watch_path_with_root(watcher, filename, None, None)
+  watch_path_with_root(watcher, filename, None, None, None)
 }
 
-pub(super) fn watch_path_with_root(watcher: Arc<Watcher>, filename: PathBuf, conf_root: Option<&Path>, roots: Option<&RootCache>) -> FsResult<WatchDisposer> {
+pub(super) fn watch_path_with_root(
+  watcher: Arc<Watcher>, filename: PathBuf, conf_root: Option<&Path>, roots: Option<&RootCache>, quota_slot: Option<Arc<WatcherQuotaSlot>>,
+) -> FsResult<WatchDisposer> {
   let (u, map_io) = (watcher.url(), |e| io_err(e, watcher.url(), Op::Other));
   let pol_root = match (conf_root, watcher.policy()) {
     (None, Some(p)) => p.check_and_confinement_path(u, FsPermissionSet::WATCH).map_err(|()| denied(u, format!("policy denied watch() for {u}")))?,
@@ -747,6 +1011,9 @@ pub(super) fn watch_path_with_root(watcher: Arc<Watcher>, filename: PathBuf, con
   let known_dirs = KnownDirs { cap: if is_file { 0 } else { MAX_KNOWN_DIRS }, ..Default::default() };
   let sub = Subscriber {
     id: 0,
+    hub_epoch: 0,
+    hub_released: Arc::new(AtomicBool::new(false)),
+    quota_slot,
     root,
     is_file,
     recursive,

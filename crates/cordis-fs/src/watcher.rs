@@ -112,14 +112,21 @@ impl Watcher {
   pub fn is_closed(&self) -> bool {
     read(&self.state).closed
   }
-  fn replace_slot(&self, d: Option<WatchDisposer>, slot: impl FnOnce(&mut State) -> &mut Option<WatchDisposer>) -> Option<WatchDisposer> {
+  fn replace_slot(&self, d: Option<WatchDisposer>, slot: impl FnOnce(&mut State) -> &mut Option<WatchDisposer>) -> Result<Option<WatchDisposer>, WatchDisposer> {
     let mut s = write(&self.state);
-    if s.closed { d } else { std::mem::replace(slot(&mut s), d) }
+    if s.closed {
+      match d {
+        Some(rejected) => Err(rejected),
+        None => Ok(None),
+      }
+    } else {
+      Ok(std::mem::replace(slot(&mut s), d))
+    }
   }
-  pub(super) fn set_disposer(&self, d: Option<WatchDisposer>) -> Option<WatchDisposer> {
+  pub(super) fn set_disposer(&self, d: Option<WatchDisposer>) -> Result<Option<WatchDisposer>, WatchDisposer> {
     self.replace_slot(d, |s| &mut s.disposer)
   }
-  pub(super) fn set_unregister(&self, u: Option<WatchDisposer>) -> Option<WatchDisposer> {
+  pub(super) fn set_unregister(&self, u: Option<WatchDisposer>) -> Result<Option<WatchDisposer>, WatchDisposer> {
     self.replace_slot(u, |s| &mut s.unregister)
   }
   pub fn on_change(self: &Arc<Self>, l: impl Fn(Url) + Send + Sync + 'static) -> Box<dyn FnOnce() + Send> {

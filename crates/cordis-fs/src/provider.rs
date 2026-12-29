@@ -290,6 +290,9 @@ pub trait FsProvider: Send + Sync {
     fn open(&self, url: Url, _o: OpenOptions, _ctx: &OpContext) -> Box<dyn FileHandle> => url;
     fn statfs(&self, url: Url, _ctx: &OpContext) -> StatFs => url;
   }
+  fn remove_sync(&self, _url: &Url, _recursive: bool, _ctx: &OpContext) -> Option<FsResult<()>> {
+    None
+  }
   fn copy_with(&self, src: Url, dest: Url, opts: CopyOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<u64>> {
     if opts.force { self.copy(src, dest, ctx) } else { unsup(src, "copy_with") }
   }
