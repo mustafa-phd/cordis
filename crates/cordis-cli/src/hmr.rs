@@ -425,7 +425,7 @@ impl WasmHmr {
     let prep_res = tokio::task::spawn_blocking(move || {
       let sidecar_base = prep_rc.as_ref().and_then(|rc| rc.base_dir.as_deref()).or_else(|| non_empty_parent(&prep_key));
       let read_cap = prep_loader.resolve_manifest_limits(&prep_manifest).map_or(crate::MAX_WASM_FILE_BYTES, |l| l.max_wasm_module_bytes).max(crate::MAX_WASM_FILE_BYTES);
-      let bundle = match crate::wasm_host::read_confined_wasm_bundle_with_canon(&prep_key, sidecar_base, prev_canon_base.as_deref(), false, read_cap) {
+      let bundle = match Self::read_reload_bundle(&prep_key, prep_loader.module_root(), prep_rc.as_ref().and_then(|rc| rc.base_dir.as_deref()), sidecar_base, prev_canon_base.as_deref(), read_cap) {
         Ok(b) => b,
         Err(err) => return (None, None, Err(err.to_string())),
       };
@@ -453,14 +453,9 @@ impl WasmHmr {
           .then(|| bundle.sig_bytes.as_deref().map(|b| cordis_package_wasm::decode_wasm_envelope(b).map_err(|e| e.to_string())))
           .flatten()
           .transpose()?;
-        let preread = if prep_loader.module_root().is_none() {
-          let max_bytes = prep_loader.resolve_manifest_limits(&effective).map_or(crate::MAX_WASM_FILE_BYTES, |l| l.max_wasm_module_bytes);
-          ensure(bundle.wasm_bytes.len() <= max_bytes, || WasmHostError::FileTooLarge { path: prep_key.clone(), actual_bytes: bundle.wasm_bytes.len() as u64, max_bytes }.to_string())?;
-          Some(bundle.wasm_bytes)
-        } else {
-          None
-        };
-        Ok((effective, preread, detached_env))
+        let max_bytes = prep_loader.resolve_manifest_limits(&effective).map_or(crate::MAX_WASM_FILE_BYTES, |l| l.max_wasm_module_bytes);
+        ensure(bundle.wasm_bytes.len() <= max_bytes, || WasmHostError::FileTooLarge { path: prep_key.clone(), actual_bytes: bundle.wasm_bytes.len() as u64, max_bytes }.to_string())?;
+        Ok((effective, bundle.wasm_bytes, detached_env))
       })();
       (cur_sig, cur_man, res)
     })
@@ -484,7 +479,7 @@ impl WasmHmr {
     };
     let name = Some(effective_manifest.name.trim()).filter(|n| !n.is_empty()).map_or(fallback_name, str::to_owned);
     let skip = (skip_unchanged && sig_unchanged && manifest_unchanged && e.digest != Blake3Hash::ZERO).then_some(e.digest);
-    let source = preread_wasm.map_or_else(|| WasmSource::File(key.clone()), |bytes| WasmSource::bytes(name.clone(), bytes));
+    let source = WasmSource::bytes(name.clone(), preread_wasm);
     let comp = match loader.compile(source, CompileOptions { envelope: detached_envelope, manifest: Some((*effective_manifest).clone()), skip_if_digest: skip }).await {
       Ok(Some(c)) => c,
       Ok(None) => return ReloadEvent::Skipped { path: pstr, reason: "artifact digest unchanged".into() },
@@ -565,6 +560,39 @@ impl WasmHmr {
       }
     })
     .await;
+  }
+  fn read_reload_bundle(
+    wasm_path: &Path, module_root: Option<&Path>, rc_base_dir: Option<&Path>, sidecar_base: Option<&Path>, prev_canon_base: Option<&Path>, max_wasm_bytes: usize,
+  ) -> Result<cordis_package_wasm::ConfinedWasmBundle, WasmHostError> {
+    let Some(root) = module_root else {
+      return crate::wasm_host::read_confined_wasm_bundle_with_canon(wasm_path, sidecar_base, prev_canon_base, false, max_wasm_bytes);
+    };
+    let canon_root = std::fs::canonicalize(root).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to canonicalize wasm module root {}: {e}", root.display())))?;
+    let raw_rel = if !wasm_path.is_absolute() {
+      wasm_path
+    } else if let Ok(r) = wasm_path.strip_prefix(&canon_root) {
+      r
+    } else if let Ok(r) = wasm_path.strip_prefix(root) {
+      r
+    } else {
+      let matched = wasm_path.ancestors().skip(1).find_map(|anc| (std::fs::canonicalize(anc).ok().as_deref() == Some(canon_root.as_path())).then(|| wasm_path.strip_prefix(anc).ok()).flatten());
+      let Some(r) = matched else {
+        return Err(WasmHostError::CapabilityDenied(format!("wasm module path {} escapes configured module root {}", wasm_path.display(), canon_root.display())));
+      };
+      r
+    };
+    if let Some(rc_base) = rc_base_dir {
+      let canon_rc = match prev_canon_base {
+        Some(c) => std::borrow::Cow::Borrowed(c),
+        None => std::borrow::Cow::Owned(
+          std::fs::canonicalize(rc_base).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to canonicalize wasm sidecar base directory {}: {e}", rc_base.display())))?,
+        ),
+      };
+      if wasm_path.is_absolute() && wasm_path.strip_prefix(canon_rc.as_ref()).is_err() && wasm_path.strip_prefix(rc_base).is_err() {
+        return Err(WasmHostError::CapabilityDenied(format!("wasm module path {} escapes base directory {}", wasm_path.display(), canon_rc.display())));
+      }
+    }
+    cordis_package_wasm::read_confined_wasm_bundle(raw_rel, Some(&canon_root), max_wasm_bytes, MAX_SIGNATURE_FILE_BYTES, MAX_MANIFEST_FILE_BYTES)
   }
   fn hash_bounded_file(path: &Path, max_bytes: usize) -> Option<Blake3Hash> {
     cordis_fs::read_bounded_bytes(path, max_bytes).ok().map(|b| blake3_hash(&b))
@@ -1193,18 +1221,34 @@ impl HmrHttpControl {
   }
   fn encode_sse(env: &HmrEventEnvelope) -> Result<SseEvent, ServerError> {
     #[derive(Serialize)]
+    #[serde(untagged)]
+    enum SseEventBody<'a> {
+      Connected { latest_seq: u64 },
+      FullReload { reason: &'a str },
+      Reloaded { path: &'a str, plugin_name: &'a str, replaced_fibers: usize },
+      Failed { path: &'a str, error: &'a ReloadError },
+      Skipped { path: &'a str, reason: &'a str },
+      Custom { event: &'a str, payload: &'a str },
+      CssUpdated { path: &'a str, href: &'a str, timestamp_ms: u64 },
+    }
+    #[derive(Serialize)]
     struct SsePayload<'a> {
       seq: u64,
       timestamp_ms: u64,
       #[serde(rename = "type")]
       kind: &'static str,
-      event: &'a serde_json::Value,
+      event: SseEventBody<'a>,
     }
-    let event = match serde_json::to_value(&env.event).map_err(|e| ServerError::internal(e.to_string()))? {
-      serde_json::Value::Object(m) => m.into_iter().next().map(|(_, v)| v).unwrap_or(serde_json::Value::Null),
-      other => other,
+    let event = match &env.event {
+      ReloadEvent::Connected { latest_seq } => SseEventBody::Connected { latest_seq: *latest_seq },
+      ReloadEvent::FullReload { reason } => SseEventBody::FullReload { reason },
+      ReloadEvent::Reloaded { path, plugin_name, replaced_fibers } => SseEventBody::Reloaded { path, plugin_name, replaced_fibers: *replaced_fibers },
+      ReloadEvent::Failed { path, error } => SseEventBody::Failed { path, error },
+      ReloadEvent::Skipped { path, reason } => SseEventBody::Skipped { path, reason },
+      ReloadEvent::Custom { event, payload } => SseEventBody::Custom { event, payload },
+      ReloadEvent::CssUpdated { path, href, timestamp_ms } => SseEventBody::CssUpdated { path, href, timestamp_ms: *timestamp_ms },
     };
-    let data = serde_json::to_string(&SsePayload { seq: env.seq, timestamp_ms: env.timestamp_ms, kind: env.event.event_type(), event: &event }).map_err(|e| ServerError::internal(e.to_string()))?;
+    let data = serde_json::to_string(&SsePayload { seq: env.seq, timestamp_ms: env.timestamp_ms, kind: env.event.event_type(), event }).map_err(|e| ServerError::internal(e.to_string()))?;
     Ok(SseEvent::new().id(env.seq.to_string())?.event(env.event.event_type())?.data(data))
   }
 }

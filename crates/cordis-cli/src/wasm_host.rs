@@ -68,7 +68,7 @@ impl WasmManifestRegistry {
   fn is_synthetic_cli_id(&self, id: &str) -> bool {
     self.synthetic_cli_ids.contains(id)
   }
-  pub(crate) fn resolve(&self, decl_id: Option<&str>, name: &str) -> Option<&WasmPluginManifest> {
+  fn resolve(&self, decl_id: Option<&str>, name: &str) -> Option<&WasmPluginManifest> {
     let id = decl_id.map(str::trim).filter(|s| !s.is_empty());
     id.and_then(|k| self.by_decl_id.get(k))
       .or_else(|| id.filter(|k| !self.synthetic_cli_ids.contains(*k)).and_then(|k| self.by_stem.get(k)))
