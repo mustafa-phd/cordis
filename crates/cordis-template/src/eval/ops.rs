@@ -1,5 +1,5 @@
 use super::{
-  EvalCtx, EvalEnv, InlineSlots, MappedProps, NULL_VALUE, PendingSource, Props, Seg, SegBuf, SlotVal, VmBudget,
+  EvalCtx, EvalEnv, HostLookup, InlineSlots, MappedProps, NULL_VALUE, PendingSource, Props, Seg, SegBuf, SlotVal, VmBudget,
   expr::{FastVal, encode_slot_props, eval_expr_prog, eval_simple_ref, fill_slot_table, run_frontmatter, vm_err},
   html::{
     HtmlOut, push_i64_batched, slot_field_truthy_slow, write_escaped_fast, write_fast_val, write_guarded_simple, write_guarded_str, write_i64, write_null, write_raw_charged, write_sanitized_charged,
@@ -9,7 +9,7 @@ use super::{
 use crate::{
   cache::ScopeMap,
   error::{SourceSpan, TemplateError, VmErrorKind},
-  ir::{BlockBatch, CompiledTemplate, ComponentExec, DEFAULT_SLOT, EscapeContext, ExecOp, ExecProgram, FastPropArg, GuardedTarget, HostRegistry, PropSchema, SanitizedAttrKind, SimpleRef},
+  ir::{BlockBatch, CompiledTemplate, ComponentExec, DEFAULT_SLOT, EscapeContext, ExecOp, ExecProgram, FastPropArg, GuardedTarget, PropSchema, SanitizedAttrKind, SimpleRef},
 };
 use cordis_ssr::TemplateValue;
 use std::{borrow::Cow, cell::RefCell, collections::HashMap, path::Path, sync::Arc};
@@ -83,7 +83,7 @@ struct CompMiss<'a> {
 struct LeafCtx<'a, 'e> {
   prog: &'a ExecProgram,
   env: &'e EvalEnv<'a, 'e>,
-  hosts: &'a HostRegistry,
+  hosts: HostLookup<'a>,
   raw_attr: bool,
 }
 
@@ -115,7 +115,7 @@ impl<'b, 'a> Eval<'b, 'a> {
   #[inline]
   fn exec_maybe_batched(&mut self, range: (u32, u32), extra_fuel: u64, batch: BlockBatch, frame: EvalFrame<'_>, out: &mut SegBuf) -> Result<(), TemplateError> {
     if batch.straight_line && !self.raw_attr_mode && self.budget.try_commit_batch(extra_fuel + u64::from(batch.static_fuel), batch.static_bytes as usize, usize::from(batch.max_depth)) {
-      return exec_straight_line(frame.prog.ops_slice(range), frame.prog, frame.env, self.ctx.hosts, self.budget, &mut out.buf);
+      return exec_straight_line(frame.prog.ops_slice(range), frame.prog, frame.env, self.ctx.host_lookup(), self.budget, &mut out.buf);
     }
     (extra_fuel > 0).then(|| self.budget.charge_fuel(extra_fuel, SourceSpan::default())).transpose()?;
     self.exec_ops(frame.prog.ops_slice(range), frame, out)
@@ -159,7 +159,7 @@ impl<'b, 'a> Eval<'b, 'a> {
       && !self.raw_attr_mode
       && self.budget.try_commit_batch(1 + u64::from(prog.root_batch.static_fuel), prog.root_batch.static_bytes as usize, usize::from(prog.root_batch.max_depth))
     {
-      return exec_straight_line(prog.ops_slice(prog.root_range), prog, &EvalEnv { props: call.props, prop_schema, slots: &[] }, self.ctx.hosts, self.budget, &mut out.buf);
+      return exec_straight_line(prog.ops_slice(prog.root_range), prog, &EvalEnv { props: call.props, prop_schema, slots: &[] }, self.ctx.host_lookup(), self.budget, &mut out.buf);
     }
     self.budget.charge_fuel(1, SourceSpan::default())?;
     let scope = FrameScope(cur_path, (plan_node.is_none() && !tpl.imports.is_empty()).then(|| self.ctx.scoped_components.zip(cur_path).and_then(|(sc, p)| sc.scope_map(p))).flatten());
@@ -172,7 +172,7 @@ impl<'b, 'a> Eval<'b, 'a> {
   #[inline(never)]
   fn eval_tpl_with_slots(&mut self, call: TplCall<'_>, scope: FrameScope<'_>, prop_schema: Option<&PropSchema>, out: &mut SegBuf) -> Result<(), TemplateError> {
     let ChildTarget(tpl, prog, _, plan_node) = call.target;
-    let fm = (!prog.fm_bindings.is_empty()).then(|| run_frontmatter(prog, tpl.fm_slots, call.props, prop_schema, self.ctx.hosts, self.budget)).transpose()?;
+    let fm = (!prog.fm_bindings.is_empty()).then(|| run_frontmatter(prog, tpl.fm_slots, call.props, prop_schema, self.ctx.host_lookup(), self.budget)).transpose()?;
     let mut table = InlineSlots::<SlotVal<'_>, 16>::new_with(prog.max_slots as usize, std::mem::size_of::<SlotVal<'_>>(), SlotVal::default, self.budget, SourceSpan::default())?;
     if let Some(f) = fm.as_ref() {
       fill_slot_table(table.as_mut_slice(), f.as_slice());
@@ -205,7 +205,7 @@ impl<'b, 'a> Eval<'b, 'a> {
         if can_batch {
           let chunk = e.budget.charge_loop_batch(slice.len() - i, u64::from(batch.static_fuel), batch.static_bytes as usize, usize::from(batch.max_depth), sp)?;
           if chunk > 0 {
-            let (prog, hosts, buf) = (frame.prog, e.ctx.hosts, &mut out.buf);
+            let (prog, hosts, buf) = (frame.prog, e.ctx.host_lookup(), &mut out.buf);
             for elem in &slice[i..i + chunk] {
               bind_iter(slot_buf, i, elem);
               let iter_env = EvalEnv { props: frame.env.props, prop_schema: frame.env.prop_schema, slots: slot_buf };
@@ -226,7 +226,7 @@ impl<'b, 'a> Eval<'b, 'a> {
   }
   fn exec_ops(&mut self, ops: &[ExecOp], frame: EvalFrame<'_>, out: &mut SegBuf) -> Result<(), TemplateError> {
     let EvalFrame { prog, env, slots, .. } = frame;
-    let hosts = self.ctx.hosts;
+    let hosts = self.ctx.host_lookup();
     for &op in ops {
       match op {
         ExecOp::GuardedAttr(idx) if let (pq_sp, quote, GuardedTarget::Parts(parts), span) = prog.guarded[idx as usize] => {
@@ -463,7 +463,7 @@ impl<'b, 'a> Eval<'b, 'a> {
       }),
       FastPropArg::Expr { prog_idx, span } => {
         let sp = prog.span(*span);
-        eval_expr_prog(prog, *prog_idx, env, self.ctx.hosts, self.budget, sp, false)?.into_cow_budgeted(self.budget, sp)
+        eval_expr_prog(prog, *prog_idx, env, self.ctx.host_lookup(), self.budget, sp, false)?.into_cow_budgeted(self.budget, sp)
       }
     }
   }
@@ -628,6 +628,6 @@ fn exec_leaf_op<const FAST: bool>(op: ExecOp, lctx: LeafCtx<'_, '_>, budget: &mu
   Ok(())
 }
 
-fn exec_straight_line(ops: &[ExecOp], prog: &ExecProgram, env: &EvalEnv<'_, '_>, hosts: &HostRegistry, budget: &mut VmBudget, buf: &mut String) -> Result<(), TemplateError> {
+fn exec_straight_line(ops: &[ExecOp], prog: &ExecProgram, env: &EvalEnv<'_, '_>, hosts: HostLookup<'_>, budget: &mut VmBudget, buf: &mut String) -> Result<(), TemplateError> {
   ops.iter().try_for_each(|&op| exec_leaf_op::<true>(op, LeafCtx { prog, env, hosts, raw_attr: false }, budget, buf))
 }
