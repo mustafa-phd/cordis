@@ -6,7 +6,7 @@ use crate::{
   html::{Attrs, ClientDirective, Html, Island},
   http::is_same_origin_path,
   sanitize::{AttrKind, TagFlags, classify_attr, has_ascii_prefix, is_blocked_fragment_id, sanitize_style_attr, sanitize_url_slice, visit_sanitized_srcset_attr},
-  scan::{TemplateScanState, is_foreign_breakout_tag, is_foreign_font_breakout_attr, is_html_annotation_encoding},
+  scan::{NsStack, TagPending, TemplateScanState, is_foreign_font_breakout_attr, is_html_annotation_encoding},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cordis_integrity::ascii::push_u64;
@@ -111,25 +111,14 @@ fn write_island_open_prefix(n: &str, d: Option<&ClientDirective>, mod_url: Optio
   }
 }
 
-const CLOSE_RAWTEXT: u8 = 1 << 0;
-const CLOSE_NONCE_SUPPRESS: u8 = 1 << 1;
-const CLOSE_NS: u8 = 1 << 2;
-
-const NS_SVG: u8 = 0;
-const NS_MATH: u8 = 1;
-const NS_FOREIGN_LEAF: u8 = 2;
-const NS_HTML_INT: u8 = 4;
-const NS_MATH_TEXT_INT: u8 = 5;
-
-#[derive(Clone, Copy, Default)]
-pub(super) struct WalkCloseState {
-  flags: u8,
-  prev_ns_len: u8,
-}
+const EXIT_RAWTEXT: u8 = 1 << 0;
+const EXIT_NONCE_SUPPRESS: u8 = 1 << 1;
+const EXIT_FOREIGN_RAW: u8 = 1 << 2;
+const EXIT_NS: u8 = 1 << 3;
 
 pub(super) enum Frame {
   Node(Html),
-  Close(&'static str, TagFlags, WalkCloseState),
+  Close(&'static str, TagFlags, u8),
   EndSlot(u64),
 }
 pub(super) enum Seg {
@@ -148,145 +137,127 @@ pub(super) struct WalkBudget {
   pub(super) max_suspense: Option<usize>,
   pub(super) rawtext_depth: usize,
   pub(super) nonce_suppress_depth: usize,
-  pub(super) plaintext: bool,
-  pub(super) ns_stack: [u8; 64],
-  pub(super) ns_len: u8,
-  pub(super) ns_overflow: usize,
+  pub(super) foreign_raw_depth: usize,
+  pub(super) in_plaintext: bool,
+  ns: NsStack,
   pub(super) err: Option<SsrError>,
 }
 impl WalkBudget {
   pub(super) fn new(base: usize, max_bytes: Option<usize>, max_suspense: Option<usize>) -> Self {
     let mut b =
-      Self { base_bytes: 0, max_bytes, limit: usize::MAX, max_suspense, rawtext_depth: 0, nonce_suppress_depth: 0, plaintext: false, ns_stack: [0; 64], ns_len: 0, ns_overflow: 0, err: None };
+      Self { base_bytes: 0, max_bytes, limit: usize::MAX, max_suspense, rawtext_depth: 0, nonce_suppress_depth: 0, foreign_raw_depth: 0, in_plaintext: false, ns: NsStack::default(), err: None };
     b.set_base_bytes(base);
     b
   }
   #[inline(always)]
-  fn ns_top(&self) -> Option<u8> {
-    self.ns_len.checked_sub(1).map(|i| self.ns_stack[i as usize])
-  }
-  #[inline(always)]
-  pub(super) fn in_foreign(&self) -> bool {
-    self.ns_overflow > 0 || self.ns_top().is_some_and(|f| f <= NS_FOREIGN_LEAF)
-  }
-  #[inline(always)]
-  fn push_ns(&mut self, frame: u8) -> u8 {
-    let prev = self.ns_len;
-    if self.ns_overflow == 0 && (self.ns_len as usize) < self.ns_stack.len() {
-      self.ns_stack[self.ns_len as usize] = frame;
-      self.ns_len += 1;
-    } else {
-      self.ns_overflow = self.ns_overflow.saturating_add(1);
-    }
-    prev
-  }
-  #[inline(always)]
-  fn pop_foreign(&mut self) {
-    self.ns_overflow = 0;
-    while self.ns_top().is_some_and(|f| f <= NS_FOREIGN_LEAF) {
-      self.ns_len -= 1;
-    }
-  }
-  #[inline(always)]
-  pub(super) fn reset_nonce_context(&mut self) {
+  pub(super) fn reset_context(&mut self) {
+    self.rawtext_depth = 0;
     self.nonce_suppress_depth = 0;
-    self.plaintext = false;
-    self.ns_len = 0;
-    self.ns_overflow = 0;
+    self.foreign_raw_depth = 0;
+    self.in_plaintext = false;
+    self.ns.reset();
   }
   #[inline(always)]
-  fn maybe_foreign_breakout(&mut self, tag: &str, attrs: &Attrs) -> bool {
-    if !self.in_foreign() || self.nonce_suppress_depth != 0 {
-      return false;
-    }
-    let b = tag.as_bytes();
-    let is_breakout = is_foreign_breakout_tag(b) || (b.eq_ignore_ascii_case(b"font") && attrs.iter().any(|(k, _)| is_foreign_font_breakout_attr(k.as_bytes())));
-    if is_breakout {
-      self.pop_foreign();
-    }
-    is_breakout
+  pub(super) fn in_rawtext(&self) -> bool {
+    self.rawtext_depth != 0 || self.in_plaintext
   }
   #[inline(always)]
-  fn enter_element(&mut self, tag: &str, attrs: &Attrs, flags: TagFlags, track_raw: bool, track_nonce: bool) -> WalkCloseState {
-    let mut close = WalkCloseState::default();
-    if track_raw && flags.has(TagFlags::RAWTEXT_OR_RCDATA | TagFlags::NOSCRIPT) {
-      self.rawtext_depth += 1;
-      close.flags |= CLOSE_RAWTEXT;
+  fn suppresses_nonce(&self) -> bool {
+    self.in_plaintext || self.nonce_suppress_depth > 0 || self.foreign_raw_depth > 0
+  }
+  #[inline(always)]
+  fn match_foreign_elem_attrs(pending: TagPending, attrs: &Attrs) -> bool {
+    match pending {
+      TagPending::ForeignFont => attrs.iter().any(|(k, _)| is_foreign_font_breakout_attr(k.as_bytes())),
+      TagPending::MathAnnotationXml => attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("encoding")).is_some_and(|(_, v)| is_html_annotation_encoding(v.as_bytes())),
+      _ => false,
     }
-    if !track_nonce {
-      return close;
+  }
+  #[inline(always)]
+  fn check_foreign_breakout(&mut self, tag: &str, attrs: &Attrs) {
+    if !self.in_plaintext && self.nonce_suppress_depth == 0 && self.ns.in_foreign() {
+      let pending = self.ns.hit(true, tag.as_bytes());
+      if pending == TagPending::BreakoutForeign || (pending == TagPending::ForeignFont && Self::match_foreign_elem_attrs(pending, attrs)) {
+        self.ns.apply_ns_pending(pending, false, true);
+        self.foreign_raw_depth = 0;
+      }
     }
-    if self.ns_len == 0 && self.ns_overflow == 0 && !flags.has(TagFlags::SPECIAL_TMPL) {
-      return close;
-    }
-    if self.in_foreign() {
-      if flags.has(TagFlags::SCRIPT_OR_STYLE) {
-        self.nonce_suppress_depth += 1;
-        close.flags |= CLOSE_NONCE_SUPPRESS;
-      } else if self.nonce_suppress_depth == 0 {
-        let next = match (self.ns_overflow, self.ns_top()) {
-          (0, Some(NS_SVG)) => {
-            if tag.eq_ignore_ascii_case("title") || tag.eq_ignore_ascii_case("desc") || tag.eq_ignore_ascii_case("foreignobject") {
-              Some(NS_HTML_INT)
-            } else if tag.eq_ignore_ascii_case("svg") {
-              Some(NS_SVG)
-            } else {
-              None
-            }
-          }
-          (0, Some(NS_MATH)) => {
-            if tag.eq_ignore_ascii_case("mi") || tag.eq_ignore_ascii_case("mo") || tag.eq_ignore_ascii_case("mn") || tag.eq_ignore_ascii_case("ms") || tag.eq_ignore_ascii_case("mtext") {
-              Some(NS_MATH_TEXT_INT)
-            } else if tag.eq_ignore_ascii_case("annotation-xml") && attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("encoding")).is_some_and(|(_, v)| is_html_annotation_encoding(v.as_bytes())) {
-              Some(NS_HTML_INT)
-            } else if tag.eq_ignore_ascii_case("math") {
-              Some(NS_MATH)
-            } else {
-              None
-            }
-          }
-          _ => None,
-        };
-        if let Some(frame) = next {
-          close.prev_ns_len = self.push_ns(frame);
-          close.flags |= CLOSE_NS;
+  }
+  #[inline(always)]
+  fn enter_element(&mut self, tag: &str, flags: TagFlags, attrs: &Attrs, track_rawtext: bool, track_ctx: bool, skip_close: bool) -> u8 {
+    if !track_ctx {
+      if track_rawtext {
+        if flags.has(TagFlags::PLAINTEXT) {
+          self.in_plaintext = true;
+        }
+        if !skip_close && flags.has(TagFlags::RAWTEXT_OR_RCDATA | TagFlags::NOSCRIPT) {
+          self.rawtext_depth += 1;
+          return EXIT_RAWTEXT;
         }
       }
-      return close;
+      return 0;
+    }
+    if self.ns.is_root() && !flags.has(TagFlags::SPECIAL_TMPL) {
+      return 0;
+    }
+    let mut close_flags = 0u8;
+    let in_foreign = self.ns.in_foreign();
+    if !skip_close && track_rawtext && (if in_foreign { flags.has(TagFlags::SCRIPT_OR_STYLE) } else { flags.has(TagFlags::RAWTEXT_OR_RCDATA | TagFlags::NOSCRIPT) }) {
+      self.rawtext_depth += 1;
+      close_flags |= EXIT_RAWTEXT;
+    }
+    if self.in_plaintext || self.nonce_suppress_depth > 0 {
+      return close_flags;
+    }
+    if in_foreign {
+      if self.foreign_raw_depth == 0 {
+        let pending = self.ns.hit(true, tag.as_bytes());
+        if matches!(pending, TagPending::OpenNs(_) | TagPending::MathAnnotationXml) {
+          let attr_hit = Self::match_foreign_elem_attrs(pending, attrs);
+          self.ns.apply_ns_pending(pending, false, attr_hit);
+          if pending != TagPending::MathAnnotationXml || attr_hit {
+            close_flags |= EXIT_NS;
+          }
+        }
+      }
+      if flags.has(TagFlags::SCRIPT_OR_STYLE) {
+        self.foreign_raw_depth += 1;
+        close_flags |= EXIT_FOREIGN_RAW;
+      }
+      return close_flags;
     }
     if flags.has(TagFlags::PLAINTEXT) {
-      self.plaintext = true;
-    } else if flags.has(TagFlags::RAWTEXT_OR_RCDATA) {
+      self.in_plaintext = true;
+    } else if !skip_close && flags.has(TagFlags::RAWTEXT_OR_RCDATA) {
       self.nonce_suppress_depth += 1;
-      close.flags |= CLOSE_NONCE_SUPPRESS;
-    } else if tag.eq_ignore_ascii_case("svg") {
-      close.prev_ns_len = self.push_ns(NS_SVG);
-      close.flags |= CLOSE_NS;
-    } else if tag.eq_ignore_ascii_case("math") {
-      close.prev_ns_len = self.push_ns(NS_MATH);
-      close.flags |= CLOSE_NS;
-    } else if self.ns_overflow == 0 && self.ns_top() == Some(NS_MATH_TEXT_INT) && (tag.eq_ignore_ascii_case("mglyph") || tag.eq_ignore_ascii_case("malignmark")) {
-      close.prev_ns_len = self.push_ns(NS_FOREIGN_LEAF);
-      close.flags |= CLOSE_NS;
+      close_flags |= EXIT_NONCE_SUPPRESS;
+    } else if !skip_close && (!self.ns.is_root() || flags.has(TagFlags::SPECIAL_TMPL)) {
+      let pending = self.ns.hit(true, tag.as_bytes());
+      if matches!(pending, TagPending::OpenNs(_)) {
+        self.ns.apply_ns_pending(pending, false, false);
+        close_flags |= EXIT_NS;
+      }
     }
-    close
+    close_flags
   }
   #[inline(always)]
-  fn exit_element(&mut self, close: WalkCloseState) {
-    if close.flags == 0 {
+  fn exit_element(&mut self, tag: &str, close_flags: u8) {
+    if close_flags == 0 {
       return;
     }
-    if (close.flags & CLOSE_RAWTEXT) != 0 {
+    if (close_flags & EXIT_RAWTEXT) != 0 {
       self.rawtext_depth = self.rawtext_depth.saturating_sub(1);
     }
-    if (close.flags & CLOSE_NONCE_SUPPRESS) != 0 {
+    if (close_flags & EXIT_NONCE_SUPPRESS) != 0 {
       self.nonce_suppress_depth = self.nonce_suppress_depth.saturating_sub(1);
     }
-    if (close.flags & CLOSE_NS) != 0 {
-      if self.ns_overflow > 0 {
-        self.ns_overflow -= 1;
-      } else {
-        self.ns_len = self.ns_len.min(close.prev_ns_len);
+    if (close_flags & EXIT_FOREIGN_RAW) != 0 {
+      self.foreign_raw_depth = self.foreign_raw_depth.saturating_sub(1);
+    }
+    if (close_flags & EXIT_NS) != 0 && !self.ns.is_root() {
+      let pending = self.ns.hit(false, tag.as_bytes());
+      if pending != TagPending::None {
+        self.ns.apply_ns_pending(pending, false, false);
       }
     }
   }
@@ -546,7 +517,7 @@ impl WalkMode for OooWalk<'_, '_, '_> {
   fn on_async<T: TmplSink>(
     &mut self, fb_node: Option<Html>, err_fb: Option<Box<Html>>, content: SuspFut, out: &mut String, tmpl: &mut T, budget: &mut WalkBudget,
   ) -> Option<(Option<Html>, Option<u64>)> {
-    let slot_id = match self.pend.as_deref_mut().filter(|_| budget.rawtext_depth == 0) {
+    let slot_id = match self.pend.as_deref_mut().filter(|_| !budget.in_rawtext()) {
       Some((v, nid)) => {
         let id = push_pend(v, nid, err_fb, content, budget)?;
         emit_slot_marker(tmpl, out, self.id_prefix, id);
@@ -571,8 +542,8 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
   #[inline(always)]
   fn emit_frame(&mut self, frame: Frame) {
     match frame {
-      Frame::Close(t, flags, close) => {
-        self.budget.exit_element(close);
+      Frame::Close(t, flags, close_flags) => {
+        self.budget.exit_element(t, close_flags);
         self.tmpl.emit_ok(self.out, Some((t, flags, false)), false, |o| {
           o.reserve(t.len() + 3);
           o.push_str("</");
@@ -660,13 +631,12 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
           self.walk_list(std::mem::take(ch), depth);
           return;
         }
-        let track_nonce = WITH_OPTS || M::TRACK_NONCES;
         let skip_close = T::HAS_TMPL && flags.has(TagFlags::PLAINTEXT) && self.tmpl.state().is_some_and(TemplateScanState::is_html_data);
-        let needs_nonce = track_nonce
-          && !self.budget.plaintext
-          && self.budget.nonce_suppress_depth == 0
-          && flags.has(TagFlags::SCRIPT_OR_STYLE)
-          && (attrs.is_empty() || !attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("nonce")));
+        let track_ctx = WITH_OPTS || M::TRACK_NONCES;
+        if track_ctx {
+          self.budget.check_foreign_breakout(tag, attrs);
+        }
+        let needs_nonce = track_ctx && !self.budget.suppresses_nonce() && flags.has(TagFlags::SCRIPT_OR_STYLE) && (attrs.is_empty() || !attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("nonce")));
         let auto_nonce = if WITH_OPTS && needs_nonce { self.nonce } else { None };
         let record_nonce = M::TRACK_NONCES && needs_nonce;
         let mut nonce_pos = None;
@@ -690,27 +660,21 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
         if let Some(pos) = nonce_pos {
           self.mode.record_nonce_offset(pos);
         }
-        if !ok || self.budget.err.is_some() {
-          return;
-        }
-        if track_nonce && !skip_close {
-          let _ = self.budget.maybe_foreign_breakout(tag, attrs);
-        }
-        if flags.has(TagFlags::VOID) {
+        if !ok || self.budget.err.is_some() || flags.has(TagFlags::VOID) {
           return;
         }
         if !T::HAS_TMPL && flags.has(TagFlags::HEAD) && self.mode.on_head_tag(tag, std::mem::take(ch), self.out, self.budget) {
           return;
         }
-        let close = if skip_close { WalkCloseState::default() } else { self.budget.enter_element(tag, attrs, flags, self.mode.track_rawtext(), track_nonce) };
+        let close_flags = self.budget.enter_element(tag, flags, attrs, self.mode.track_rawtext(), track_ctx, skip_close);
         if depth == 0 && !skip_close {
-          self.stack.push(Frame::Close(tag, flags, close));
+          self.stack.push(Frame::Close(tag, flags, close_flags));
         }
         self.walk_list(std::mem::take(ch), depth);
         if depth > 0 && self.budget.err.is_some() {
-          self.budget.exit_element(close);
+          self.budget.exit_element(tag, close_flags);
         } else if depth > 0 && !skip_close {
-          self.emit_frame(Frame::Close(tag, flags, close));
+          self.emit_frame(Frame::Close(tag, flags, close_flags));
         }
       }
       Html::Island(island) => {
@@ -731,7 +695,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
           return;
         }
         let child = if matches!(island.directive, Some(ClientDirective::Only(_))) { island.fallback.take() } else { Some(std::mem::replace(&mut island.child, Html::Empty)) };
-        self.walk_single_scoped(child, depth, Some(Frame::Close("cordis-island", TagFlags::default(), WalkCloseState::default())));
+        self.walk_single_scoped(child, depth, Some(Frame::Close("cordis-island", TagFlags::default(), 0)));
       }
       Html::Suspense(_, _, _) | Html::Blocking(_, _) => {
         let (fb, e, c) = match &mut node {
@@ -756,9 +720,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
 pub(super) fn walk_with_sink<I: IntoIterator<Item = Html>, M: WalkMode, T: TmplSink, const WITH_OPTS: bool>(
   nodes: I, out: &mut String, has_island: &mut bool, nonce: Option<&str>, budget: &mut WalkBudget, mode: &mut M, tmpl: T,
 ) {
-  if WITH_OPTS || M::TRACK_NONCES {
-    budget.reset_nonce_context();
-  }
+  budget.reset_context();
   let mut ctx = WalkCtx::<M, T, WITH_OPTS> { out, mode, tmpl, has_island, nonce, budget, stack: Vec::new() };
   for node in nodes {
     ctx.walk_node(node, REC_WALK_DEPTH);
