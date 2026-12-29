@@ -1,7 +1,7 @@
 use crate::{
   cache::{ResolvedPlan, ScopedComponents},
   error::{TemplateError, VmErrorKind},
-  eval::{EvalCtx, PendingSource, Seg, SegBuf, check_max_output_with_opts, check_not_cancelled, check_ready, eval_root, eval_to_string, notify_ssr_err},
+  eval::{EvalCtx, PendingSource, Seg, SegBuf, check_max_output_with_opts, check_not_cancelled, check_ready, eval_root, eval_to_string, notify_ssr_err, validated_nonce},
   ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, HostRegistry, VmLimits},
 };
 use cordis_ssr::{
@@ -109,8 +109,24 @@ impl RenderContext {
     let (components, hosts, scoped_hosts, limits, max_component_depth, max_output_bytes) =
       (&*self.components, &*self.hosts, self.scoped_hosts.as_deref(), self.limits, self.max_component_depth, self.options.max_output_bytes);
     let (async_slots, slot_resolver, scoped_components) = (Some(&self.async_slots), self.slot_resolver.as_ref().filter(|r| r.has_providers()), self.scoped_components.as_deref());
-    let (resolved_plan, components_overridden, cancel, abort) = ((!over).then_some(self.resolved_plan.as_deref()).flatten(), over, self.cancel.as_ref(), self.options.abort_signal.as_ref());
-    EvalCtx { components, hosts, scoped_hosts, limits, max_component_depth, max_output_bytes, async_slots, slot_resolver, scoped_components, resolved_plan, components_overridden, cancel, abort }
+    let (resolved_plan, components_overridden, cancel, abort, nonce) =
+      ((!over).then_some(self.resolved_plan.as_deref()).flatten(), over, self.cancel.as_ref(), self.options.abort_signal.as_ref(), validated_nonce(&self.options));
+    EvalCtx {
+      components,
+      hosts,
+      scoped_hosts,
+      limits,
+      max_component_depth,
+      max_output_bytes,
+      async_slots,
+      slot_resolver,
+      scoped_components,
+      resolved_plan,
+      components_overridden,
+      cancel,
+      abort,
+      nonce,
+    }
   }
 }
 fn poll_cancellable<T>(cancel: Option<&Arc<AtomicBool>>, slot_cancelled: Option<&Arc<AtomicBool>>, poll_inner: impl FnOnce() -> Poll<T>) -> Result<Poll<T>, TemplateError> {

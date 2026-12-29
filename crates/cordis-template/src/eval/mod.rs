@@ -52,6 +52,11 @@ pub(crate) fn check_ready(cancel: Option<&Arc<AtomicBool>>, opts: &RenderOptions
   if opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) { Err(notify_ssr_err(opts, SsrError::Aborted)) } else { Ok(()) }
 }
 
+#[inline]
+pub(crate) fn validated_nonce(opts: &RenderOptions) -> Option<&str> {
+  opts.nonce.as_deref().filter(|n| cordis_ssr::is_valid_csp_nonce(n))
+}
+
 #[inline(always)]
 pub(crate) fn check_max_output_with_opts(len: usize, opts: &RenderOptions) -> Result<(), TemplateError> {
   if let Some(max) = opts.max_output_bytes.filter(|&m| len > m) { Err(notify_ssr_err(opts, SsrError::Limit(format!("output exceeded max_output_bytes ({max})")))) } else { Ok(()) }
@@ -275,6 +280,7 @@ pub(super) struct EvalEnv<'a, 'e> {
   pub(super) props: Props<'a>,
   pub(super) prop_schema: Option<&'a PropSchema>,
   pub(super) slots: &'e [SlotVal<'e>],
+  pub(super) nonce: Option<&'a str>,
 }
 
 impl<'a, 'e> EvalEnv<'a, 'e> {
@@ -402,6 +408,7 @@ pub(crate) struct EvalCtx<'a> {
   pub components_overridden: bool,
   pub cancel: Option<&'a Arc<AtomicBool>>,
   pub abort: Option<&'a AbortSignal>,
+  pub nonce: Option<&'a str>,
 }
 
 impl<'a> EvalCtx<'a> {

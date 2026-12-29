@@ -7,7 +7,7 @@ use crate::{
   },
   compiler::TemplateCompiler,
   error::TemplateError,
-  eval::{EvalCtx, check_not_cancelled, eval_to_string},
+  eval::{EvalCtx, check_not_cancelled, eval_to_string, validated_nonce},
   ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_MAX_SOURCE_BYTES, HostEntry, HostRegistry, VmLimits},
   render::{RenderContext, SERVICE_TEMPLATE_SLOT_RESOLVER, TemplateSlotResolverService, TemplateStream, render_raw_via_ssr_sync, render_stream},
 };
@@ -416,12 +416,12 @@ impl TemplateService {
   }
   #[inline]
   fn eval_entry_with_limits(
-    &self, entry: &ResolvedEntry, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>, limits: VmLimits, cancel: Option<&Arc<AtomicBool>>,
+    &self, entry: &ResolvedEntry, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>, limits: VmLimits, cancel: Option<&Arc<AtomicBool>>, opts: &RenderOptions,
   ) -> Result<String, TemplateError> {
     let hosts_guard = entry.has_host_call.then(|| self.hosts.load());
     let scoped_hosts_arc = entry.has_host_call.then(|| self.load_scoped_hosts(namespace)).flatten();
     let (components, hosts, scoped_hosts, max_component_depth, max_output_bytes) =
-      (&*entry.graph.components, hosts_guard.as_deref().map_or(&*EMPTY_HOSTS, |g| g), scoped_hosts_arc.as_deref(), DEFAULT_MAX_COMPONENT_DEPTH, self.cfg.render_options.max_output_bytes);
+      (&*entry.graph.components, hosts_guard.as_deref().map_or(&*EMPTY_HOSTS, |g| g), scoped_hosts_arc.as_deref(), DEFAULT_MAX_COMPONENT_DEPTH, opts.max_output_bytes);
     let (async_slots, slot_resolver, scoped_components, resolved_plan, components_overridden) = (None, None, Some(&*entry.graph.scoped), entry.plan_arc().map(Arc::as_ref), false);
     let ctx = EvalCtx {
       components,
@@ -437,8 +437,9 @@ impl TemplateService {
       components_overridden,
       cancel,
       abort: None,
+      nonce: validated_nonce(opts),
     };
-    eval_to_string(&entry.tpl, props, &ctx, &self.cfg.render_options)
+    eval_to_string(&entry.tpl, props, &ctx, opts)
   }
   #[inline]
   fn render_buffered(
@@ -447,15 +448,16 @@ impl TemplateService {
     check_not_cancelled(cancel)?;
     let _permit = acquire_permit.then(|| self.render_permits.try_acquire()).transpose()?;
     TemplateCache::with_resolved_entry(&self.cache, &self.resolved, path, namespace, |entry| {
-      let mut html = self.eval_entry_with_limits(entry, namespace, props, self.cfg.limits, cancel)?;
-      let (nonce, link_headers) = if self.cfg.render_options.has_bootstrap() {
+      if self.cfg.render_options.has_bootstrap() {
         let opts = self.request_opts()?;
-        html = render_raw_via_ssr_sync(html, &opts)?;
-        (opts.nonce, opts.response.header_values("link"))
+        let html = self.eval_entry_with_limits(entry, namespace, props, self.cfg.limits, cancel, &opts)?;
+        let html = render_raw_via_ssr_sync(html, &opts)?;
+        Ok(TemplateResponse { digest: entry.tpl.hash, html, nonce: opts.nonce, link_headers: opts.response.header_values("link") })
       } else {
-        (None, Vec::new())
-      };
-      Ok(TemplateResponse { digest: entry.tpl.hash, html, nonce, link_headers })
+        let html = self.eval_entry_with_limits(entry, namespace, props, self.cfg.limits, cancel, &self.cfg.render_options)?;
+        let nonce = validated_nonce(&self.cfg.render_options).map(str::to_owned);
+        Ok(TemplateResponse { digest: entry.tpl.hash, html, nonce, link_headers: Vec::new() })
+      }
     })
   }
   pub fn render_context(&self) -> Result<RenderContext, TemplateError> {
@@ -578,8 +580,9 @@ impl TemplateService {
   pub(crate) fn try_render_inline(&self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>) -> Result<Option<(String, RenderOptions)>, TemplateError> {
     let Some(entry) = (!self.cfg.render_options.has_bootstrap()).then(|| self.resolved.get(&normalize_path_cow(path), namespace).filter(|e| e.is_inline_safe())).flatten() else { return Ok(None) };
     let inline_limits = VmLimits { max_fuel: self.cfg.limits.max_fuel.min(1024), max_allocations: self.cfg.limits.max_allocations.min(32 * 1024), ..self.cfg.limits };
-    match self.eval_entry_with_limits(&entry, namespace, props, inline_limits, None) {
-      Ok(html) => Ok(Some((html, self.request_opts()?))),
+    let opts = self.request_opts()?;
+    match self.eval_entry_with_limits(&entry, namespace, props, inline_limits, None, &opts) {
+      Ok(html) => Ok(Some((html, opts))),
       Err(TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit }, .. }) if limit < self.cfg.limits.max_fuel => Ok(None),
       Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit }, .. }) if limit < self.cfg.limits.max_allocations => Ok(None),
       Err(e) => Err(e),

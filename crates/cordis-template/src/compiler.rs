@@ -368,6 +368,8 @@ impl<'a> Scanner<'a, '_> {
     &mut self, ops: &mut Vec<IrOp>, lit: &mut String, mut slot_out: Option<&mut Option<String>>, stop_kws: &[&str], mut stripped: bool, open_tag: Option<(usize, &str)>,
   ) -> Result<bool, TemplateError> {
     let bytes = self.src.as_bytes();
+    let needs_csp_nonce = open_tag.is_some_and(|(_, tag)| tag.eq_ignore_ascii_case("script") || tag.eq_ignore_ascii_case("style"));
+    let mut has_nonce_attr = false;
     while self.i < self.end {
       let ws_start = self.i;
       while self.i < self.end && bytes[self.i].is_ascii_whitespace() {
@@ -381,6 +383,10 @@ impl<'a> Scanner<'a, '_> {
       if is_tag_end(bytes, self.i, self.end) {
         let sc = b == b'/';
         stop_kws.is_empty().then_some(()).ok_or_else(|| TemplateError::parse(if sc { "unexpected `/>` inside start-tag block" } else { "unexpected `>` inside start-tag block" }, self.sp(self.i)))?;
+        if needs_csp_nonce && !has_nonce_attr {
+          Self::flush_lit(ops, lit);
+          ops.push(IrOp::CspNonceAttr);
+        }
         return Ok(((self.i += 1 + usize::from(sc), lit.push_str(&self.src[ws_start..self.i])), sc).1);
       }
       let need_space = stripped && ws_start == self.i && !lit.ends_with(|c: char| c.is_ascii_whitespace());
@@ -418,6 +424,9 @@ impl<'a> Scanner<'a, '_> {
         .then_some(())
         .ok_or_else(|| TemplateError::parse("dynamic interpolation is not allowed inside HTML attribute names", self.sp(attr.after_name)))?;
       self.i = attr.next;
+      if needs_csp_nonce && attr.name.eq_ignore_ascii_case("nonce") {
+        has_nonce_attr = true;
+      }
       if let Some(slot_target) = slot_out.as_deref_mut()
         && attr.name.eq_ignore_ascii_case("slot")
         && let Some((_, _, rs, re)) = attr.val
