@@ -3,7 +3,7 @@
 use crate::codec::{DEFAULT_MAX_POSTCARD_DEPTH, StackOrVecBuf, StackOrVecFlavor, decode_postcard_with_limits, encode_postcard_bounded, postcard_varint_len};
 use crate::error::{IntegrityError, check_bounded_str, check_digest, check_limit, de_bounded_seq, map_decode_err, map_encode_bounded_err, ser_err};
 use crate::fxhash::FxHashMap;
-use crate::hash::{BLAKE3_HASH_LEN, Blake3Hash};
+use crate::hash::{BLAKE3_HASH_LEN, Blake3Hash, Blake3Hasher};
 use crate::inline_map::InlineMap;
 use crate::ledger::{DEFAULT_LEDGER_MAX_KIND_BYTES, LedgerEntry};
 use crate::merkle::{MerkleConsistencyProof, MerkleInclusionProof, largest_power_of_two_less_than, merkle_empty_root, merkle_leaf_hash, merkle_node_hash};
@@ -22,21 +22,23 @@ const HASH_PREFIX_KEY: [u8; BLAKE3_HASH_LEN] = *b"cordis:tile:hash-prefix:v1\0\0
 const DATA_PREFIX_KEY: [u8; BLAKE3_HASH_LEN] = *b"cordis:tile:data-prefix:v1\0\0\0\0\0\0";
 
 #[inline]
-fn advance_prefix_digest_with(key: &[u8; BLAKE3_HASH_LEN], prev: Blake3Hash, item: &Blake3Hash) -> Blake3Hash {
+fn advance_hash_prefix_digest(prev: Blake3Hash, hash: &Blake3Hash) -> Blake3Hash {
   let mut buf = [0u8; BLAKE3_HASH_LEN * 2];
   buf[..BLAKE3_HASH_LEN].copy_from_slice(prev.as_bytes());
-  buf[BLAKE3_HASH_LEN..].copy_from_slice(item.as_bytes());
-  Blake3Hash::from_bytes(*blake3::keyed_hash(key, &buf).as_bytes())
-}
-
-#[inline]
-fn advance_hash_prefix_digest(prev: Blake3Hash, hash: &Blake3Hash) -> Blake3Hash {
-  advance_prefix_digest_with(&HASH_PREFIX_KEY, prev, hash)
+  buf[BLAKE3_HASH_LEN..].copy_from_slice(hash.as_bytes());
+  Blake3Hash::from_bytes(*blake3::keyed_hash(&HASH_PREFIX_KEY, &buf).as_bytes())
 }
 
 #[inline]
 fn advance_data_prefix_digest(prev: Blake3Hash, entry: &LedgerEntry) -> Blake3Hash {
-  advance_prefix_digest_with(&DATA_PREFIX_KEY, prev, &entry.entry_hash)
+  let mut h = Blake3Hasher::new_keyed(&DATA_PREFIX_KEY);
+  h.update(prev.as_bytes())
+    .update(&entry.seq.to_le_bytes())
+    .update(entry.prev_hash.as_bytes())
+    .update(entry.payload_hash.as_bytes())
+    .update(entry.entry_hash.as_bytes())
+    .update_len_prefixed(entry.kind.as_bytes());
+  h.finalize()
 }
 
 fn fold_hash_prefix_digest(mut acc: Blake3Hash, hashes: &[Blake3Hash]) -> Blake3Hash {
@@ -171,13 +173,13 @@ pub struct TileAppend<'a> {
   pub prior_width: usize,
   pub hash: Blake3Hash,
   pub hashes: &'a [Blake3Hash],
-  pub prefix_digest: Option<Blake3Hash>,
+  prefix_digest: Option<Blake3Hash>,
 }
 impl<'a> TileAppend<'a> {
   pub const fn new(level: u8, index: u64, prior_width: usize, hash: Blake3Hash, hashes: &'a [Blake3Hash]) -> Self {
     Self { level, index, prior_width, hash, hashes, prefix_digest: None }
   }
-  pub const fn with_prefix_digest(mut self, prefix_digest: Blake3Hash) -> Self {
+  const fn with_prefix_digest(mut self, prefix_digest: Blake3Hash) -> Self {
     self.prefix_digest = Some(prefix_digest);
     self
   }
@@ -189,14 +191,14 @@ pub struct DataTileAppend<'a> {
   pub entry: &'a LedgerEntry,
   pub entries: &'a [LedgerEntry],
   pub encoded_entry: Option<&'a [u8]>,
-  pub prefix_digest: Option<Blake3Hash>,
+  prefix_digest: Option<Blake3Hash>,
   encoded_tile: Option<&'a [u8]>,
 }
 impl<'a> DataTileAppend<'a> {
   pub const fn new(index: u64, prior_width: usize, entry: &'a LedgerEntry, entries: &'a [LedgerEntry], encoded_entry: Option<&'a [u8]>) -> Self {
     Self { index, prior_width, entry, entries, encoded_entry, prefix_digest: None, encoded_tile: None }
   }
-  pub const fn with_prefix_digest(mut self, prefix_digest: Blake3Hash) -> Self {
+  const fn with_prefix_digest(mut self, prefix_digest: Blake3Hash) -> Self {
     self.prefix_digest = Some(prefix_digest);
     self
   }

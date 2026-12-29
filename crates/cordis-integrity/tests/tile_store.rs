@@ -2596,7 +2596,6 @@ fn posix_active_tile_cache_miss_skips_write_lock_read() {
 fn prefix_digest_forged_or_missing_preserves_exact_prefix_mismatch_errors() {
   let entries = sample_ledger_entries(4);
   let leaves: Vec<Blake3Hash> = entries.iter().map(|e| merkle_leaf_hash(&e.entry_hash)).collect();
-  let forged = blake3_hash(b"forged-prefix-digest");
 
   let check_store = |store: &dyn MerkleTileStore| {
     store.append_tiles_with_data(&[TileAppend::new(0, 0, 0, leaves[0], &leaves[..1])], Some(DataTileAppend::new(0, 0, &entries[0], &entries[..1], None))).unwrap();
@@ -2604,28 +2603,16 @@ fn prefix_digest_forged_or_missing_preserves_exact_prefix_mismatch_errors() {
 
     let mut bad_leaves = leaves[..3].to_vec();
     bad_leaves[0] = blake3_hash(b"tampered-hash-prefix");
+    let err = store.append_tiles_with_data(&[TileAppend::new(0, 0, 2, leaves[2], &bad_leaves)], None).unwrap_err();
+    assert!(matches!(err, IntegrityError::Io { ref message, .. } if message == "cannot overwrite existing Merkle tile prefix with differing content"), "unexpected hash error: {err:?}");
+
     let mut bad_entries = entries[..3].to_vec();
     bad_entries[1].kind = "tampered-data-prefix".into();
+    let err = store.append_tiles_with_data(&[], Some(DataTileAppend::new(0, 2, &entries[2], &bad_entries, None))).unwrap_err();
+    assert!(matches!(err, IntegrityError::Io { ref message, .. } if message == "cannot overwrite existing data tile prefix with differing content"), "unexpected data error: {err:?}");
 
-    for digest in [None, Some(forged)] {
-      let mut hash_append = TileAppend::new(0, 0, 2, leaves[2], &bad_leaves);
-      hash_append.prefix_digest = digest;
-      let err = store.append_tiles_with_data(&[hash_append], None).unwrap_err();
-      assert!(matches!(err, IntegrityError::Io { ref message, .. } if message == "cannot overwrite existing Merkle tile prefix with differing content"), "unexpected hash error: {err:?}");
-
-      let mut data_append = DataTileAppend::new(0, 2, &entries[2], &bad_entries, None);
-      data_append.prefix_digest = digest;
-      let err = store.append_tiles_with_data(&[], Some(data_append)).unwrap_err();
-      assert!(matches!(err, IntegrityError::Io { ref message, .. } if message == "cannot overwrite existing data tile prefix with differing content"), "unexpected data error: {err:?}");
-    }
-
-    // Forged digest with an actually matching prefix falls back to slice verification and succeeds.
-    store
-      .append_tiles_with_data(
-        &[TileAppend::new(0, 0, 2, leaves[2], &leaves[..3]).with_prefix_digest(forged)],
-        Some(DataTileAppend::new(0, 2, &entries[2], &entries[..3], None).with_prefix_digest(forged)),
-      )
-      .unwrap();
+    // Matching prefix succeeds via public constructors without caller-supplied prefix_digest.
+    store.append_tiles_with_data(&[TileAppend::new(0, 0, 2, leaves[2], &leaves[..3])], Some(DataTileAppend::new(0, 2, &entries[2], &entries[..3], None))).unwrap();
     assert_eq!(store.read_tile(0, 0, 3).unwrap().as_deref(), Some(&leaves[..3]));
     assert_eq!(store.read_data_tile(0, 3).unwrap().as_deref(), Some(&entries[..3]));
   };
@@ -2633,6 +2620,114 @@ fn prefix_digest_forged_or_missing_preserves_exact_prefix_mismatch_errors() {
   check_store(&MemoryTileStore::new());
   let tmp = TempDir::new("prefix-digest-posix");
   check_store(&PosixTileStore::new(tmp.path()).unwrap());
+}
+
+#[test]
+fn append_rejects_tampered_prefix_on_partial_and_full_promotion() {
+  let entries = sample_ledger_entries(TILE_WIDTH);
+  let leaves: Vec<Blake3Hash> = entries.iter().map(|e| merkle_leaf_hash(&e.entry_hash)).collect();
+  let mutate_entry_preserving_hash: [fn(&mut LedgerEntry); 4] =
+    [|e| e.kind = "tampered-kind".into(), |e| e.seq = e.seq.wrapping_add(1), |e| e.prev_hash = blake3_hash(b"tampered-prev"), |e| e.payload_hash = blake3_hash(b"tampered-payload")];
+
+  let check_store = |store: &dyn MerkleTileStore| {
+    // Seed 255 entries so the active partial tile is one entry away from full 256-entry promotion.
+    store.write_tiles_with_data(&[TileWrite { level: 0, index: 0, hashes: &leaves[..254] }], Some((0, &entries[..254]))).unwrap();
+    store.append_tiles_with_data(&[TileAppend::new(0, 0, 254, leaves[254], &leaves[..255])], Some(DataTileAppend::new(0, 254, &entries[254], &entries[..255], None))).unwrap();
+
+    // Tampered hash prefix must be rejected on full 256-entry promotion and leave the tile unpromoted.
+    let mut bad_leaves = leaves.clone();
+    bad_leaves[0] = blake3_hash(b"tampered-full-hash-prefix");
+    let err = store.append_tiles_with_data(&[TileAppend::new(0, 0, 255, leaves[255], &bad_leaves)], None).unwrap_err();
+    assert!(matches!(err, IntegrityError::Io { ref message, .. } if message == "cannot overwrite existing Merkle tile prefix with differing content"), "unexpected hash error: {err:?}");
+    assert_eq!(store.read_tile(0, 0, TILE_WIDTH).unwrap(), None);
+
+    // Every LedgerEntry mutation preserving entry_hash must be rejected on full 256-entry promotion.
+    for mutate in mutate_entry_preserving_hash {
+      let mut bad_entries = entries.clone();
+      mutate(&mut bad_entries[0]);
+      assert_eq!(bad_entries[0].entry_hash, entries[0].entry_hash);
+      let err = store.append_tiles_with_data(&[], Some(DataTileAppend::new(0, 255, &entries[255], &bad_entries, None))).unwrap_err();
+      assert!(matches!(err, IntegrityError::Io { ref message, .. } if message == "cannot overwrite existing data tile prefix with differing content"), "unexpected data error: {err:?}");
+      assert_eq!(store.read_data_tile(0, TILE_WIDTH).unwrap(), None);
+    }
+
+    // Untampered 256-entry promotion succeeds and preserves original prefix.
+    store.append_tiles_with_data(&[TileAppend::new(0, 0, 255, leaves[255], &leaves)], Some(DataTileAppend::new(0, 255, &entries[255], &entries, None))).unwrap();
+    assert_eq!(store.read_tile(0, 0, TILE_WIDTH).unwrap().as_deref(), Some(leaves.as_slice()));
+    assert_eq!(store.read_data_tile(0, TILE_WIDTH).unwrap().as_deref(), Some(entries.as_slice()));
+  };
+
+  check_store(&MemoryTileStore::new());
+  let tmp = TempDir::new("tampered-full-promotion-posix");
+  check_store(&PosixTileStore::new(tmp.path()).unwrap());
+}
+
+#[test]
+fn ledger_internal_prefix_digest_rejects_entry_hash_preserving_mutations() {
+  struct TamperingDataReadStore {
+    inner: Arc<dyn MerkleTileStore>,
+    mutate: fn(&mut LedgerEntry),
+  }
+  impl MerkleTileStore for TamperingDataReadStore {
+    fn read_tile(&self, level: u8, index: u64, width: usize) -> Result<Option<Vec<Blake3Hash>>, IntegrityError> {
+      self.inner.read_tile(level, index, width)
+    }
+    fn write_tile(&self, level: u8, index: u64, hashes: &[Blake3Hash]) -> Result<(), IntegrityError> {
+      self.inner.write_tile(level, index, hashes)
+    }
+    fn read_data_tile(&self, index: u64, width: usize) -> Result<Option<Vec<LedgerEntry>>, IntegrityError> {
+      Ok(self.inner.read_data_tile(index, width)?.map(|mut entries| {
+        if let Some(first) = entries.first_mut() {
+          (self.mutate)(first);
+        }
+        entries
+      }))
+    }
+    fn write_data_tile(&self, index: u64, entries: &[LedgerEntry]) -> Result<(), IntegrityError> {
+      self.inner.write_data_tile(index, entries)
+    }
+    fn write_tiles_with_data(&self, batch: &[TileWrite<'_>], data_tile: Option<(u64, &[LedgerEntry])>) -> Result<(), IntegrityError> {
+      self.inner.write_tiles_with_data(batch, data_tile)
+    }
+    fn append_tiles_with_data(&self, batch: &[TileAppend<'_>], data_tile: Option<DataTileAppend<'_>>) -> Result<(), IntegrityError> {
+      self.inner.append_tiles_with_data(batch, data_tile)
+    }
+  }
+
+  let mutations: [fn(&mut LedgerEntry); 4] =
+    [|e| e.kind = "mutated-kind".into(), |e| e.seq = e.seq.wrapping_add(1), |e| e.prev_hash = blake3_hash(b"mutated-prev"), |e| e.payload_hash = blake3_hash(b"mutated-payload")];
+
+  // Exercise both partial append (width 2 -> 3) and full 256-entry promotion (width 255 -> 256).
+  for initial_count in [2usize, TILE_WIDTH - 1] {
+    for &mutate in &mutations {
+      let check_store = |inner: Arc<dyn MerkleTileStore>| {
+        let limits = LedgerLimits::default();
+        let mut ledger = IntegrityLedger::with_tile_store(limits, Arc::clone(&inner));
+        for i in 0..initial_count {
+          ledger.append(format!("ev-{i}"), blake3_hash(&i.to_le_bytes())).unwrap();
+        }
+        let wire = ledger.to_postcard().unwrap();
+        let original = inner.read_data_tile(0, initial_count).unwrap().unwrap();
+
+        // Reloading through a store that returns an entry_hash-preserving mutated prefix forces
+        // ActiveDataTile::from_existing to compute advance_data_prefix_digest over the mutated entry;
+        // the digest must differ from the store's active prefix_digest and be rejected.
+        let wrapper: Arc<dyn MerkleTileStore> = Arc::new(TamperingDataReadStore { inner: Arc::clone(&inner), mutate });
+        let mut reloaded = IntegrityLedger::from_postcard_verified_with_tile_store(&wire, limits, wrapper).unwrap();
+        let err = reloaded.append("next", blake3_hash(b"next")).unwrap_err();
+        assert!(
+          matches!(err, IntegrityError::Io { ref message, .. } if message == "cannot overwrite existing data tile prefix with differing content"),
+          "unexpected error for count={initial_count}: {err:?}"
+        );
+        assert_eq!(inner.read_data_tile(0, initial_count + 1).unwrap(), None);
+        assert_eq!(inner.read_data_tile(0, initial_count).unwrap().as_deref(), Some(original.as_slice()));
+      };
+
+      check_store(Arc::new(MemoryTileStore::new()));
+      let tmp = TempDir::new(&format!("ledger-prefix-digest-{initial_count}"));
+      check_store(Arc::new(PosixTileStore::new(tmp.path()).unwrap()));
+    }
+  }
 }
 
 #[test]
