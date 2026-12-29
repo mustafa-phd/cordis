@@ -472,3 +472,83 @@ fn iso_29119_inline_map_and_headers_spill_boundary_matrix() {
   }
   assert!(headers.is_empty());
 }
+
+#[test]
+fn cookie_key_and_server_tls_config_partial_eq_semantics() {
+  use cordis_server::{ServerTlsConfig, TlsVersion};
+
+  // CookieKey and CookieKeyRing equality across identical keys and single-bit flips.
+  let raw = [0x3Cu8; 32];
+  let k_a = CookieKey::from_bytes(raw);
+  let k_a2 = CookieKey::from_bytes(raw);
+  assert_eq!(k_a, k_a2);
+  for idx in [0usize, 15, 31] {
+    let mut flipped = raw;
+    flipped[idx] ^= 1;
+    assert_ne!(k_a, CookieKey::from_bytes(flipped), "CookieKey flip at byte {idx} must be unequal");
+  }
+  assert_eq!(CookieKey::from_secret(b"session-secret"), CookieKey::from_secret(b"session-secret"));
+  assert_ne!(CookieKey::from_secret(b"session-secret"), CookieKey::from_secret(b"session-secreu"));
+  assert_eq!(CookieKeyRing::new(k_a.clone()).with_fallback(k_a2.clone()), CookieKeyRing::new(k_a.clone()).with_fallback(k_a.clone()));
+  assert_ne!(CookieKeyRing::new(k_a.clone()).with_fallback(CookieKey::from_bytes([0x11u8; 32])), CookieKeyRing::new(k_a).with_fallback(CookieKey::from_bytes([0x12u8; 32])));
+
+  // ServerTlsConfig equality across private_key_pem, private_key_der, and every non-secret field.
+  let mut base = ServerTlsConfig::from_pem(b"cert-pem".to_vec(), b"secret-pem-key".to_vec());
+  base.cert_chain_der = vec![b"cert-der".to_vec()];
+  base.private_key_der = Some(b"secret-der-key".to_vec());
+  base.client_ca_pem = vec![b"ca-pem".to_vec()];
+  base.client_ca_der = vec![b"ca-der".to_vec()];
+  base.require_client_cert = true;
+  base.alpn_protocols = vec![b"h2".to_vec()];
+  base.require_pq_kex = true;
+  base.min_tls_version = Some(TlsVersion::Tls13);
+  base.max_tls_version = Some(TlsVersion::Tls13);
+
+  assert_eq!(base, base.clone());
+  assert_eq!(ServerTlsConfig::default(), ServerTlsConfig::default());
+
+  // Secret key differences: single-bit flip, length mismatch, and Some vs None.
+  let mut diff_pem_bit = base.clone();
+  diff_pem_bit.private_key_pem.as_mut().unwrap()[0] ^= 1;
+  assert_ne!(base, diff_pem_bit);
+
+  let mut diff_pem_len = base.clone();
+  diff_pem_len.private_key_pem.as_mut().unwrap().push(b'x');
+  assert_ne!(base, diff_pem_len);
+
+  let mut diff_pem_none = base.clone();
+  diff_pem_none.private_key_pem = None;
+  assert_ne!(base, diff_pem_none);
+  assert_eq!(diff_pem_none, diff_pem_none.clone());
+
+  let mut diff_der_bit = base.clone();
+  *diff_der_bit.private_key_der.as_mut().unwrap().last_mut().unwrap() ^= 1;
+  assert_ne!(base, diff_der_bit);
+
+  let mut diff_der_len = base.clone();
+  diff_der_len.private_key_der.as_mut().unwrap().pop();
+  assert_ne!(base, diff_der_len);
+
+  let mut diff_der_none = base.clone();
+  diff_der_none.private_key_der = None;
+  assert_ne!(base, diff_der_none);
+  assert_eq!(diff_der_none, diff_der_none.clone());
+
+  // Every non-secret field mutation must also yield inequality.
+  let mutations: [fn(&mut ServerTlsConfig); 9] = [
+    |c| c.cert_chain_pem = Some(b"other-cert".to_vec()),
+    |c| c.cert_chain_der = vec![b"other-der".to_vec()],
+    |c| c.client_ca_pem = vec![b"other-ca-pem".to_vec()],
+    |c| c.client_ca_der = vec![b"other-ca-der".to_vec()],
+    |c| c.require_client_cert = false,
+    |c| c.alpn_protocols = vec![b"http/1.1".to_vec()],
+    |c| c.require_pq_kex = false,
+    |c| c.min_tls_version = Some(TlsVersion::Tls12),
+    |c| c.max_tls_version = None,
+  ];
+  for (idx, mutate) in mutations.iter().enumerate() {
+    let mut mutated = base.clone();
+    mutate(&mut mutated);
+    assert_ne!(base, mutated, "ServerTlsConfig mutation #{idx} must compare unequal");
+  }
+}

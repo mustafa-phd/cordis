@@ -78,7 +78,15 @@ impl Default for SecurityHeadersConfig {
   }
 }
 cfg_disabled!(CompressionConfig, RequestDecompressionConfig, SecurityHeadersConfig);
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[inline]
+fn ct_eq_opt_bytes(a: Option<&[u8]>, b: Option<&[u8]>) -> bool {
+  match (a, b) {
+    (Some(a), Some(b)) => cordis_integrity::constant_time_eq_bytes(a, b),
+    (None, None) => true,
+    _ => false,
+  }
+}
+#[derive(Clone, Default, Eq, Serialize, Deserialize)]
 pub struct ServerTlsConfig {
   #[serde(default)]
   pub cert_chain_pem: Option<Vec<u8>>,
@@ -102,6 +110,23 @@ pub struct ServerTlsConfig {
   pub min_tls_version: Option<TlsVersion>,
   #[serde(default)]
   pub max_tls_version: Option<TlsVersion>,
+}
+impl PartialEq for ServerTlsConfig {
+  fn eq(&self, other: &Self) -> bool {
+    let Self { cert_chain_pem, private_key_pem, cert_chain_der, private_key_der, client_ca_pem, client_ca_der, require_client_cert, alpn_protocols, require_pq_kex, min_tls_version, max_tls_version } =
+      self;
+    *cert_chain_pem == other.cert_chain_pem
+      && ct_eq_opt_bytes(private_key_pem.as_deref(), other.private_key_pem.as_deref())
+      && *cert_chain_der == other.cert_chain_der
+      && ct_eq_opt_bytes(private_key_der.as_deref(), other.private_key_der.as_deref())
+      && *client_ca_pem == other.client_ca_pem
+      && *client_ca_der == other.client_ca_der
+      && *require_client_cert == other.require_client_cert
+      && *alpn_protocols == other.alpn_protocols
+      && *require_pq_kex == other.require_pq_kex
+      && *min_tls_version == other.min_tls_version
+      && *max_tls_version == other.max_tls_version
+  }
 }
 impl std::fmt::Debug for ServerTlsConfig {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -1762,58 +1762,62 @@ async fn rust_build_hardening_enforces_full_graph_policy_pinned_allowlist_and_ro
   validate_rust_plugin_source_with_policy(locked_clean.path(), "locked-clean", &exact_policy).unwrap();
 }
 
-#[cfg(all(unix, feature = "hmr", feature = "template"))]
-crate::common::mt_test!(run_dev_resolves_hmr_config_dir_against_base_url_and_watches_template_roots, async {
-  use cordis_cli::{HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE};
-  use tokio::io::{AsyncReadExt, AsyncWriteExt};
-  use tokio::net::TcpStream;
-
-  let dir = TestProject::new("dev-hmr-base-url-tpl-roots");
-  let _ = dir.create_dir("config");
-  let _ = dir.create_dir("config/templates");
-  let tpl_file = dir.write_file("config/templates/home.cordis", "<h1>v1</h1>\n");
-  let _ = dir.write_file("config/cordis.yaml", "- id: tpl\n  name: \"@cordisjs/template\"\n  config:\n    dir: templates\n");
-
+#[cfg(all(unix, feature = "hmr", feature = "template", feature = "server"))]
+crate::common::mt_test!(run_dev_resolves_hmr_cfg_dir_against_base_url_and_watches_template_roots_on_start_and_reload, async {
   let port = crate::common::free_loopback_port();
-  let dev_opts = DevOptions {
-    config: WorkerConfig { base_url: Some(ps(dir.path())), path: "config/cordis.yaml".into(), allow_unsigned_wasm: true, env: no_env_opts(), ..Default::default() },
-    env: no_env_opts(),
+  let dir = TestProject::new("dev-hmr-base-url-tpl-roots").with_file("config/views/index.cordis", "<p>v1</p>").with_file("config/views2/about.cordis", "<p>about-v1</p>");
+  let cfg_v1 = format!(
+    "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: \"127.0.0.1\"\n    port: {port}\n- id: tpl\n  name: \"@cordisjs/template\"\n  config:\n    dir: views\n    routes:\n      - path: /\n        template: index.cordis\n"
+  );
+  let cfg_path = dir.write_file("config/cordis.yaml", &cfg_v1);
+  let opts = DevOptions {
+    config: WorkerConfig { path: "config/cordis.yaml".into(), base_url: Some(ps(dir.path())), allow_unsigned_wasm: true, watch: true, env: no_env_opts(), ..Default::default() },
     debounce_ms: 40,
-    hmr_port: port,
-    hmr_port_explicit: true,
+    no_hmr: false,
+    hmr_port: 0,
+    strict_port: true,
+    env: no_env_opts(),
     ..Default::default()
   };
-  let (shutdown_tx, dev_handle) = spawn_dev_ready(dev_opts, BTreeMap::new(), 8).await;
+  let ((ready_tx, ready_rx), (sh_tx, sh_rx)) = (tokio::sync::oneshot::channel(), tokio::sync::oneshot::channel::<()>());
+  let handle = tokio::spawn(async move {
+    run_dev(opts, DevExec { output: CliOutputOptions { quiet: true, ..Default::default() }, ready: Some(ready_tx), ..Default::default() }, async move {
+      let _ = sh_rx.await;
+    })
+    .await
+  });
+  if tmo(10, "dev ready timeout", ready_rx).await.is_err() {
+    panic!("run_dev exited before ready: {:?}", handle.await);
+  }
 
-  let js_resp = crate::common::send_raw_http_request(port, &format!("GET {HMR_CLIENT_ROUTE} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")).await;
-  assert!(js_resp.starts_with("HTTP/1.1 200"), "unexpected HMR client response: {js_resp}");
-  let cookie =
-    js_resp.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie")).and_then(|(_, v)| v.trim().split(';').next().map(str::to_owned))).expect("Set-Cookie");
-
-  let mut sse_stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-  sse_stream.write_all(format!("GET {HMR_EVENTS_ROUTE} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n\r\n").as_bytes()).await.unwrap();
-  let mut sse_buf = String::new();
-  let mut wait_sse = async |needle: &str| {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-    let mut chunk = [0u8; 4096];
-    loop {
-      if sse_buf.contains(needle) {
-        return sse_buf.clone();
+  let poll_http = |path: &'static str, expected: &'static str| async move {
+    let mut iv = tokio::time::interval(Duration::from_millis(25));
+    iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tokio::time::timeout(Duration::from_secs(10), async {
+      loop {
+        if crate::common::send_raw_http_get(port, path).await.contains(expected) {
+          return true;
+        }
+        iv.tick().await;
       }
-      let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-      assert!(!rem.is_zero(), "SSE timeout `{needle}`:\n{sse_buf}");
-      let n = tokio::time::timeout(rem, sse_stream.read(&mut chunk)).await.unwrap_or_else(|_| panic!("SSE timeout `{needle}`:\n{sse_buf}")).unwrap();
-      assert!(n > 0, "SSE closed before `{needle}`");
-      sse_buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
-    }
+    })
+    .await
+    .unwrap_or(false)
   };
-  let _ = wait_sse("event: connected").await;
 
-  // Editing a template inside the preloaded template root outside config/ must trigger HMR full-reload.
-  wr(&tpl_file, "<h1>v2</h1>\n");
-  let _ = wait_sse("event: full-reload").await;
+  assert!(poll_http("/", "<p>v1</p>").await, "initial template route must serve v1");
+  wr(dir.join("config/views/index.cordis"), "<p>v2</p>");
+  assert!(poll_http("/", "<p>v2</p>").await, "editing preloaded template root must trigger HMR reload");
 
-  drop(sse_stream);
-  let _ = shutdown_tx.send(());
-  assert_eq!(dev_handle.await.unwrap().unwrap(), 0);
+  let cfg_v2 = format!(
+    "{cfg_v1}- id: tpl2\n  name: \"@cordisjs/template\"\n  isolate:\n    \"std:template\": views2\n  config:\n    dir: views2\n    routes:\n      - path: /about\n        template: about.cordis\n"
+  );
+  wr(&cfg_path, &cfg_v2);
+  assert!(poll_http("/about", "<p>about-v1</p>").await, "reloaded config must mount newly added template root");
+
+  wr(dir.join("config/views2/about.cordis"), "<p>about-v2</p>");
+  assert!(poll_http("/about", "<p>about-v2</p>").await, "editing template root added after config reload must trigger HMR reload");
+
+  let _ = sh_tx.send(());
+  assert_eq!(tmo(10, "run_dev shutdown", handle).await.unwrap().unwrap(), 0);
 });

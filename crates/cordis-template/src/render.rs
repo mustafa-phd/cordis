@@ -71,7 +71,7 @@ impl Default for RenderContext {
 }
 impl RenderContext {
   pub fn new() -> Self {
-    Self::from_resolved(Arc::new(ComponentLibrary::new()), Arc::new(HostRegistry::new()), VmLimits::default(), RenderOptions::default(), None, None)
+    Self::from_resolved(Arc::new(ComponentLibrary::new()), Arc::new(HostRegistry::new()), None, VmLimits::default(), RenderOptions::default(), None, None)
   }
   pub fn with_options(mut self, o: RenderOptions) -> Self {
     (self.options = o, self).1
@@ -95,14 +95,12 @@ impl RenderContext {
   pub fn set_slot_resolver(&mut self, resolver: Option<TemplateSlotResolverService>) {
     self.slot_resolver = resolver;
   }
-  pub(crate) fn set_scoped_hosts(&mut self, scoped_hosts: Option<Arc<HostRegistry>>) {
-    self.scoped_hosts = scoped_hosts;
-  }
   pub(crate) fn from_resolved(
-    components: Arc<ComponentLibrary>, hosts: Arc<HostRegistry>, limits: VmLimits, options: RenderOptions, scoped_components: Option<Arc<ScopedComponents>>, resolved_plan: Option<Arc<ResolvedPlan>>,
+    components: Arc<ComponentLibrary>, hosts: Arc<HostRegistry>, scoped_hosts: Option<Arc<HostRegistry>>, limits: VmLimits, options: RenderOptions, scoped_components: Option<Arc<ScopedComponents>>,
+    resolved_plan: Option<Arc<ResolvedPlan>>,
   ) -> Self {
-    let (base_components, max_component_depth, async_slots, slot_resolver, scoped_hosts, cancel) =
-      ((scoped_components.is_some() || resolved_plan.is_some()).then(|| Arc::clone(&components)), DEFAULT_MAX_COMPONENT_DEPTH, HashMap::new(), None, None, None);
+    let (base_components, max_component_depth, async_slots, slot_resolver, cancel) =
+      ((scoped_components.is_some() || resolved_plan.is_some()).then(|| Arc::clone(&components)), DEFAULT_MAX_COMPONENT_DEPTH, HashMap::new(), None, None);
     Self { components, hosts, limits, options, max_component_depth, async_slots, slot_resolver, scoped_components, scoped_hosts, resolved_plan, base_components, cancel }
   }
   #[inline(always)]

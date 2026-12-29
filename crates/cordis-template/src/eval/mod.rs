@@ -5,7 +5,7 @@ mod ops;
 use crate::{
   cache::{ResolvedPlan, ScopedComponents},
   error::{SourceSpan, TemplateError, VmErrorKind},
-  ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, ExecProgram, FastPropArg, HostRegistry, PropSchema, VmLimits},
+  ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, ExecProgram, FastPropArg, HostEntry, HostRegistry, PropSchema, VmLimits},
   render::TemplateSlotResolverService,
 };
 use cordis_ssr::{AbortSignal, RenderOptions, SsrError, TemplateValue};
@@ -372,8 +372,8 @@ impl SegBuf {
 
 #[derive(Clone, Copy)]
 pub(super) struct HostLookup<'a> {
-  pub(super) global: &'a HostRegistry,
-  pub(super) scoped: Option<&'a HostRegistry>,
+  pub global: &'a HostRegistry,
+  pub scoped: Option<&'a HostRegistry>,
 }
 
 impl<'a> HostLookup<'a> {
@@ -382,7 +382,7 @@ impl<'a> HostLookup<'a> {
     self.scoped.is_some_and(|s| s.contains_key(name)) || self.global.contains_key(name)
   }
   #[inline(always)]
-  pub(super) fn get(self, name: &str) -> Option<&'a crate::ir::HostEntry> {
+  pub(super) fn get(self, name: &str) -> Option<&'a HostEntry> {
     self.scoped.and_then(|s| s.get(name)).or_else(|| self.global.get(name))
   }
 }

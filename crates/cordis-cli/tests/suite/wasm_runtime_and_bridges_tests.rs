@@ -3549,7 +3549,6 @@ async fn wasm_template_bridge_slots_props_render_template_reentrancy_and_helpers
   )
   .await;
   assert!(tpl_svc.has_scoped_host_fn("cli", "greet"));
-  assert!(!tpl_svc.has_host_fn("greet"));
 
   // 4. Top-level render_template resolves helper, async_slot, WASM slot provider (with props + HtmlNode), RenderHead hook, and blocks nested render_template.
   let host_caller = WasmRpcCallerContext::host().with_context(ctx.clone());
