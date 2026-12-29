@@ -1747,3 +1747,84 @@ fn external_subcommand_path_discovery_execution_and_list_e2e() {
     assert!(String::from_utf8_lossy(&out_bad.stderr).contains("unknown command"), "expected unknown command error for {bad}");
   }
 }
+
+#[cfg(all(feature = "builder", unix))]
+#[test]
+fn dynamic_shell_completions_callback_and_scripts_e2e() {
+  use std::os::unix::fs::PermissionsExt;
+
+  // 1. All 4 generated shell scripts invoke the dynamic completion callback hook.
+  for sh in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
+    let script = generate_completions(sh);
+    match sh {
+      Shell::PowerShell => {
+        assert!(script.contains("'__complete', '--'") && script.contains("& cordis @dynArgs"), "completions for PowerShell missing dynamic callback hook");
+      }
+      _ => {
+        assert!(script.contains("cordis __complete --"), "completions for {sh:?} missing dynamic callback hook");
+      }
+    }
+  }
+
+  // 2. Set up a workspace with cordis.yml (server + builds), mode overlays, .env.<mode>, and PATH external subcommands.
+  let ws = TestProject::new("cli-dynamic-completions");
+  let bin_dir = ws.create_dir("bin");
+  for name in ["cordis-deploy", "cordis-migrate"] {
+    let p = bin_dir.join(name);
+    wr(&p, "#!/bin/sh\necho ok\n");
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+  }
+  ws.write_file(
+    "cordis.yml",
+    "- id: api\n  name: \"@cordisjs/server\"\n  config:\n    host: \"127.0.0.1\"\n    port: 8080\n- name: \"@cordisjs/group\"\n  config:\n    builds:\n      - id: auth-plugin\n        source: plugins/auth\n        output: dist/auth.wasm\n      - id: billing-plugin\n        source: plugins/billing\n        output: dist/billing.wasm\n",
+  );
+  ws.write_file("cordis.qa.yml", "[]\n");
+  ws.write_file(".env.canary", "FOO=1\n");
+  ws.write_file(".env.local", "SECRET=1\n");
+
+  let path_env = std::env::join_paths([&bin_dir]).unwrap();
+  let cordis_bin = env!("CARGO_BIN_EXE_cordis");
+
+  // Direct library API assertions.
+  let ext_all = cordis_cli::complete_dynamic_in_env(&sv(&[""]), ws.path(), Some(path_env.as_os_str()));
+  assert_eq!(ext_all, sv(&["deploy", "migrate"]));
+  let ext_help = cordis_cli::complete_dynamic_in_env(&sv(&["help", "mig"]), ws.path(), Some(path_env.as_os_str()));
+  assert_eq!(ext_help, sv(&["migrate"]));
+
+  let plugins_all = cordis_cli::complete_dynamic_in_env(&sv(&["build", "--plugin", ""]), ws.path(), Some(path_env.as_os_str()));
+  assert_eq!(plugins_all, sv(&["auth-plugin", "billing-plugin"]));
+  let plugins_inline = cordis_cli::complete_dynamic_in_env(&sv(&["dev", "--plugin=bi"]), ws.path(), Some(path_env.as_os_str()));
+  assert_eq!(plugins_inline, sv(&["--plugin=billing-plugin"]));
+
+  let cfg_keys = cordis_cli::complete_dynamic_in_env(&sv(&["config", "--key", "server."]), ws.path(), Some(path_env.as_os_str()));
+  assert!(cfg_keys.contains(&"server.host".to_owned()) && cfg_keys.contains(&"server.port".to_owned()), "keys: {cfg_keys:?}");
+  let api_keys = cordis_cli::complete_dynamic_in_env(&sv(&["run", "--config", "api."]), ws.path(), Some(path_env.as_os_str()));
+  assert!(api_keys.contains(&"api.port".to_owned()), "api keys: {api_keys:?}");
+  assert!(cordis_cli::complete_dynamic_in_env(&sv(&["sign-wasm", "--key", ""]), ws.path(), Some(path_env.as_os_str())).is_empty(), "sign-wasm --key is a file path, not a config key");
+
+  let modes = cordis_cli::complete_dynamic_in_env(&sv(&["run", "--mode", ""]), ws.path(), Some(path_env.as_os_str()));
+  for expected in ["development", "production", "staging", "test", "qa", "canary"] {
+    assert!(modes.iter().any(|m| m == expected), "missing mode `{expected}` in {modes:?}");
+  }
+  assert!(!modes.iter().any(|m| m == "local"), "must not suggest `.env.local` as a mode: {modes:?}");
+
+  // 3. Real CLI subprocess invocations via `cordis __complete -- ...`.
+  let run_complete = |args: &[&str]| -> Vec<String> {
+    let mut full = vec![cordis_cli::COMPLETE_FLAG, "--"];
+    full.extend_from_slice(args);
+    let out = Command::new(cordis_bin).current_dir(ws.path()).env("PATH", &path_env).args(&full).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect()
+  };
+  assert_eq!(run_complete(&["dep"]), sv(&["deploy"]));
+  assert_eq!(run_complete(&["build", "-p", "au"]), sv(&["auth-plugin"]));
+  assert_eq!(run_complete(&["config", "--diff", "c"]), sv(&["canary"]));
+  assert_eq!(run_complete(&["run", "--config=server.po"]), sv(&["--config=server.port"]));
+  // Respects `-C <dir>` from a different current directory.
+  let other = TestProject::new("cli-dynamic-completions-other");
+  let out_cwd =
+    Command::new(cordis_bin).current_dir(other.path()).env("PATH", &path_env).args([cordis_cli::COMPLETE_FLAG, "--", "-C", ws.path().to_str().unwrap(), "build", "--plugin", ""]).output().unwrap();
+  assert!(out_cwd.status.success());
+  let cwd_lines: Vec<String> = String::from_utf8_lossy(&out_cwd.stdout).lines().map(str::to_owned).collect();
+  assert_eq!(cwd_lines, sv(&["auth-plugin", "billing-plugin"]));
+}

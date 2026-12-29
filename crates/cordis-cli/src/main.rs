@@ -120,6 +120,11 @@ mod app {
         Err(e) => die_startup("worker", &e, None, c_err),
       }
     }
+    if raw_args.first().map(String::as_str) == Some(COMPLETE_FLAG) {
+      let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+      complete_dynamic_args(&raw_args[1..], &cwd).into_iter().for_each(|c| println!("{c}"));
+      return;
+    }
     let (globals, args) = extract_global_options(&raw_args).unwrap_or_else(|e| fail_cli(e, ColorChoice::Auto.should_color_stderr()));
     let (quiet, out_opts, c_out, c_err) = (globals.quiet, globals.output_options(), globals.color.should_color_stdout(), globals.color.should_color_stderr());
     globals.cwd.as_ref().into_iter().for_each(|d| std::env::set_current_dir(d).unwrap_or_else(|e| die("", format!("failed to change working directory to `{}`: {e}", d.display()), c_err)));

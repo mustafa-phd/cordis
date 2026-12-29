@@ -175,6 +175,10 @@ impl Inner {
     }
     let watches = std::mem::take(&mut *lock(&self.watches));
     watches.into_iter().for_each(|(w, _, u)| _ = (u(), w.dispose()));
+    #[cfg(feature = "template")]
+    {
+      let _ = lock(&self.watch_fs).take();
+    }
     let deb = lock(&self.debounce).take();
     deb.into_iter().for_each(|(_, _, t)| t.abort());
   }
@@ -196,6 +200,8 @@ impl WasmHmr {
         template_caches: Mutex::new(HashMap::new()),
         #[cfg(feature = "template")]
         template_registry_unsubs: Mutex::new(HashMap::new()),
+        #[cfg(feature = "template")]
+        watch_fs: Mutex::new(None),
         debounce: Mutex::new(None),
       }),
     }
@@ -263,7 +269,7 @@ impl WasmHmr {
   pub(crate) fn registered_paths(&self) -> Vec<PathBuf> {
     lock(&self.inner.plugins).keys().cloned().collect()
   }
-  #[cfg(feature = "builder")]
+  #[cfg(any(feature = "builder", feature = "template"))]
   pub(crate) fn is_dir_watched(&self, canon_dir: &Path) -> bool {
     lock(&self.inner.watches).iter().any(|(_, root, _)| root.as_deref().is_some_and(|r| canon_dir.starts_with(r)))
   }
@@ -381,11 +387,15 @@ impl WasmHmr {
     fs.resolve(input.clone()).ok().filter(|u| u.scheme() == "file").and_then(|u| u.to_file_path().ok())
   }
   pub fn watch_dir(&self, fs: &Fs, dir: impl Into<PathInput>) -> Result<Arc<Watcher>, HmrError> {
+    #[cfg(feature = "template")]
+    self.record_watch_fs(fs);
     let input = dir.into();
     let root = Self::resolve_file_root(fs, &input).map(|p| Self::canon(&p));
     Ok(self.finish_watch_dir(fs.watch_with(input, self.watch_dir_options()).map_err(HmrError::Fs)?, root))
   }
   pub async fn watch_dir_async(&self, fs: &Fs, dir: impl Into<PathInput>) -> Result<Arc<Watcher>, HmrError> {
+    #[cfg(feature = "template")]
+    self.record_watch_fs(fs);
     let input = dir.into();
     let root = if let Some(p) = Self::resolve_file_root(fs, &input) { tokio::task::spawn_blocking(move || Self::canon(&p)).await.ok() } else { None };
     Ok(self.finish_watch_dir(fs.watch_async_with(input, self.watch_dir_options()).await.map_err(HmrError::Fs)?, root))
@@ -684,6 +694,36 @@ impl WasmHmr {
     }
     out
   }
+  pub fn active_watchers(&self) -> Vec<Arc<Watcher>> {
+    lock(&self.inner.watches).iter().map(|(w, _, _)| Arc::clone(w)).collect()
+  }
+  fn record_watch_fs(&self, fs: &Fs) {
+    let mut slot = lock(&self.inner.watch_fs);
+    if slot.is_none() {
+      *slot = Some((fs.clone(), None));
+    }
+  }
+  fn ensure_watch_fs(&self) -> Option<Fs> {
+    let mut slot = lock(&self.inner.watch_fs);
+    if let Some((ref fs, _)) = *slot {
+      return Some(fs.clone());
+    }
+    let fs = Fs::new();
+    let guard = fs.mount("file:", Arc::new(cordis_fs::LocalFs::new())).ok()?;
+    *slot = Some((fs.clone(), Some(guard)));
+    Some(fs)
+  }
+  fn ensure_template_root_watched(&self, root_dir: &Path, canon_root: Option<&Path>) {
+    let Some(canon_dir) = canon_root.map(Path::to_path_buf).or_else(|| cordis_fs::canonicalize_best_effort(root_dir)) else { return };
+    if !canon_dir.is_dir() || self.is_dir_watched(&canon_dir) || tokio::runtime::Handle::try_current().is_err() {
+      return;
+    }
+    if let Some(fs) = self.ensure_watch_fs()
+      && let Ok(url) = Url::from_directory_path(&canon_dir)
+    {
+      let _ = self.watch_dir(&fs, url);
+    }
+  }
   fn on_template_cache_added(
     &self, cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>, service: Option<Arc<cordis_template::TemplateService>>, root_dir: Option<PathBuf>, initial_paths: Vec<PathBuf>,
   ) {
@@ -695,29 +735,31 @@ impl WasmHmr {
     } else {
       HashSet::new()
     };
-    let (needs_attach, effective_root) = {
+    let (needs_attach, root_updated, effective_root, effective_canon) = {
       let mut map = lock(&self.inner.template_caches);
       match map.get_mut(&ckey) {
         Some(e) => {
           let root_updated = e.root_dir.is_none() && root_dir.is_some();
-          root_updated.then(|| e.canon_root = canon_root);
+          root_updated.then(|| e.canon_root = canon_root.clone());
           (e.root_dir, e.service) = (e.root_dir.take().or(root_dir), e.service.take().or(service));
           e.known_paths.extend(seeded);
           let z = e.registry_refs == 0 || root_updated;
           e.registry_refs = e.registry_refs.saturating_add(1);
-          (z, e.root_dir.clone())
+          (z, root_updated, e.root_dir.clone(), e.canon_root.clone())
         }
         None => {
-          let r = root_dir.clone();
+          let (r, c) = (root_dir.clone(), canon_root.clone());
           map.insert(ckey, TrackedTemplateCache::new(Arc::clone(&cache), service, root_dir, canon_root, seeded, 1));
-          (true, r)
+          (true, false, r, c)
         }
       }
     };
+    if let Some(ref root) = effective_root {
+      self.ensure_template_root_watched(root, effective_canon.as_deref());
+    }
     let true = needs_attach else { return };
     let existing: HashSet<usize> = lock(&self.inner.template_caches).get(&ckey).map(|e| e.watchers.keys().copied().collect()).unwrap_or_default();
-    let watchers: Vec<Arc<Watcher>> =
-      lock(&self.inner.watches).iter().filter(|(w, _, _)| !existing.contains(&(Arc::as_ptr(w) as usize)) || effective_root.is_some()).map(|(w, _, _)| Arc::clone(w)).collect();
+    let watchers: Vec<Arc<Watcher>> = lock(&self.inner.watches).iter().filter(|(w, _, _)| !existing.contains(&(Arc::as_ptr(w) as usize)) || root_updated).map(|(w, _, _)| Arc::clone(w)).collect();
     self.attach_template_watchers(watchers.into_iter().map(|w| (ckey, w, effective_root.clone(), Arc::clone(&cache))));
   }
   fn prune_template_cache_watchers(inner: &Inner, ckey: usize, remove_fid: Option<u64>, dec_registry: bool) {
@@ -842,21 +884,29 @@ impl WasmHmr {
     }
     false
   }
+  fn recovery_cache_key(cache: &std::sync::RwLock<cordis_template::TemplateCache>, root_dir: Option<&Path>, prev_known: &HashSet<PathBuf>, rel: &Path, full_path: &Path) -> PathBuf {
+    if root_dir.is_none() && !prev_known.contains(rel) && (prev_known.contains(full_path) || cordis_core::lock::read(cache).get_by_path(full_path).is_some()) {
+      full_path.to_path_buf()
+    } else {
+      rel.to_path_buf()
+    }
+  }
   fn restore_evicted_templates(
-    cache: &std::sync::RwLock<cordis_template::TemplateCache>, service: Option<&Arc<cordis_template::TemplateService>>, scan_roots: &[PathBuf], max_source_bytes: usize, known: &mut HashSet<PathBuf>,
-    errors: &mut Vec<ReloadError>,
+    cache: &std::sync::RwLock<cordis_template::TemplateCache>, service: Option<&Arc<cordis_template::TemplateService>>, root_dir: Option<&Path>, scan_roots: &[PathBuf],
+    pre_evict_known: Option<&HashSet<PathBuf>>, known: &mut HashSet<PathBuf>, errors: &mut Vec<ReloadError>,
   ) {
-    let max_art = cordis_core::lock::read(cache).max_artifacts();
+    let (max_art, max_source_bytes) = (cordis_core::lock::read(cache).max_artifacts(), Self::template_max_source_bytes(service));
     let (mut disk_paths, mut any_scanned) = (HashSet::new(), false);
     for root in scan_roots {
       let Ok(canon_root) = std::fs::canonicalize(root) else { continue };
       let Ok(anchor) = cordis_fs::open_dir_nofollow(&canon_root) else { continue };
       any_scanned = true;
       for (rel, full_path) in crate::runtime::collect_template_paths_in_dir(&canon_root, &anchor, max_art) {
+        let key = Self::recovery_cache_key(cache, root_dir, pre_evict_known.unwrap_or(known), &rel, &full_path);
         disk_paths.insert(rel.clone());
         disk_paths.insert(full_path.clone());
         let read_res = cordis_fs::read_bounded_string_in_dir(&anchor, &rel, &full_path, max_source_bytes).map_err(|e| (e.kind(), e.to_string()));
-        let missing = Self::apply_template_read(cache, service, rel.clone(), &full_path, read_res.as_deref().map_err(|(k, s)| (*k, s.as_str())), known, errors);
+        let missing = Self::apply_template_read(cache, service, key, &full_path, read_res.as_deref().map_err(|(k, s)| (*k, s.as_str())), known, errors);
         if missing {
           _ = (disk_paths.remove(&rel), disk_paths.remove(&full_path));
         }
@@ -893,13 +943,16 @@ impl WasmHmr {
       let mut anchor_cache: cordis_integrity::FxHashMap<PathBuf, Result<cordis_fs::CapDir, IoErrInfo>> = Default::default();
       let mut source_cache: cordis_integrity::FxHashMap<(usize, PathBuf, PathBuf, usize), Result<String, IoErrInfo>> = Default::default();
       for (ckey, cache, service, root_dir, canon_root, mut known) in caches {
-        let (mut touched, mut needs_dir_recovery, raw_root, canon_root) =
-          (false, false, root_dir.as_deref().map(Self::normalize_watch_path), canon_root.or_else(|| root_dir.as_deref().and_then(cordis_fs::canonicalize_best_effort)));
+        let (mut touched, mut needs_dir_recovery, mut pre_evict_known, raw_root, canon_root) =
+          (false, false, None::<HashSet<PathBuf>>, root_dir.as_deref().map(Self::normalize_watch_path), canon_root.or_else(|| root_dir.as_deref().and_then(cordis_fs::canonicalize_best_effort)));
         let root_ref = canon_root.as_deref();
         let false = (root_dir.is_some() && root_ref.is_none()) else { continue };
         let max_source_bytes = Self::template_max_source_bytes(service.as_ref());
         for (ev_idx, (path, norm_path, canon_path, kind, is_tpl)) in prepared.iter().enumerate() {
           if Self::is_dir_recovery_kind(*kind) && root_ref.map_or_else(|| canon_path.is_some(), |cr| canon_path.as_deref().is_some_and(|cp| cp.starts_with(cr))) {
+            if root_dir.is_none() && pre_evict_known.is_none() {
+              pre_evict_known = Some(known.clone());
+            }
             Self::evict_removed_dir(&cache, canon_path.as_deref(), root_ref, &roots, &mut known);
             (needs_dir_recovery, touched) = (true, true);
             let true = *is_tpl else { continue };
@@ -918,8 +971,17 @@ impl WasmHmr {
             _ = (cordis_core::lock::write(&cache).remove_path(&key), known.remove(&key));
           }
         }
-        needs_dir_recovery
-          .then(|| Self::restore_evicted_templates(&cache, service.as_ref(), &Self::template_scan_roots(root_dir.as_ref(), &watcher_scan_roots), max_source_bytes, &mut known, &mut errors));
+        needs_dir_recovery.then(|| {
+          Self::restore_evicted_templates(
+            &cache,
+            service.as_ref(),
+            root_dir.as_deref(),
+            &Self::template_scan_roots(root_dir.as_ref(), &watcher_scan_roots),
+            pre_evict_known.as_ref(),
+            &mut known,
+            &mut errors,
+          );
+        });
         touched.then(|| _ = (any_touched = true, out.push((ckey, known))));
       }
       (out, (any_touched, errors))
@@ -953,17 +1015,19 @@ impl WasmHmr {
                 root_failed = true;
               }
               if err.kind() != std::io::ErrorKind::NotFound {
-                all_errors.push(Self::template_compile_error(&rel, &full_path, format!("failed to read template: {err}")));
+                let key = if is_root { rel } else { Self::recovery_cache_key(&cache, root_dir.as_deref(), &prev_known, &rel, &full_path) };
+                all_errors.push(Self::template_compile_error(&key, &full_path, format!("failed to read template: {err}")));
                 if !is_root {
-                  if prev_known.contains(&rel) {
-                    known_ok.insert(rel.clone());
+                  if prev_known.contains(&key) {
+                    known_ok.insert(key.clone());
                   }
-                  disk_set.insert(rel);
+                  disk_set.insert(key);
                 }
               }
             }
             for (rel, full_path, src) in loaded {
-              disk_set.insert(rel.clone()).then(|| disk_files.push((rel, full_path, src)));
+              let key = Self::recovery_cache_key(&cache, root_dir.as_deref(), &prev_known, &rel, &full_path);
+              disk_set.insert(key.clone()).then(|| disk_files.push((key, full_path, src)));
             }
           }
           if !root_failed {
@@ -1025,6 +1089,8 @@ struct Inner {
   template_caches: Mutex<HashMap<usize, TrackedTemplateCache>>,
   #[cfg(feature = "template")]
   template_registry_unsubs: Mutex<HashMap<usize, Box<dyn FnOnce() + Send>>>,
+  #[cfg(feature = "template")]
+  watch_fs: Mutex<Option<(Fs, Option<cordis_fs::MountGuard>)>>,
   debounce: Mutex<Option<DebounceTask>>,
 }
 #[derive(Clone)]

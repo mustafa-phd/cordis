@@ -365,6 +365,23 @@ pub fn validate_polyglot_plugin_source(spec: &ResolvedPluginBuild, steps: &[Vec<
       .map(|_| ())
   })
 }
+fn reconfine_output_path(canon_root: &Path, project_root: &Path, output_path: &Path, id: &str) -> BuildResult<PathBuf> {
+  let pol = |reason: String| BuildError::Policy(PluginPolicyError { path: id.to_owned(), reason });
+  let rel_raw = if output_path.is_absolute() {
+    output_path.strip_prefix(canon_root).or_else(|_| output_path.strip_prefix(project_root)).map_err(|_| pol(format!("output `{}` escapes project root", output_path.display())))?
+  } else {
+    output_path
+  };
+  let rel = normalize_confined_rel_path(rel_raw).filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| pol(format!("output `{}` escapes project root", output_path.display())))?;
+  let mut cur = canon_root.to_path_buf();
+  for comp in rel.components() {
+    cur.push(comp);
+    if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+      return Err(pol(format!("output `{}` contains forbidden symlink component", output_path.display())));
+    }
+  }
+  canonicalize_best_effort(&canon_root.join(&rel)).filter(|p| p.starts_with(canon_root) && p != canon_root).ok_or_else(|| pol(format!("output `{}` escapes project root", output_path.display())))
+}
 fn confine_build_wasm_path(canon_base: &Path, raw: &str, label: &str, id: &str) -> BuildResult<PathBuf> {
   let pol = |reason: String| BuildError::Policy(PluginPolicyError { path: format!("{id} ({raw})"), reason });
   let rel = normalize_confined_rel_path(Path::new(raw.trim())).filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| pol(format!("{label} `{raw}` escapes project root")))?;
@@ -753,53 +770,70 @@ fn validate_rust_plugin_source_with_artifact(dir: &Path, id: &str, allowed_crate
   };
   index_local_pkgs(meta.packages, &mut pkg_by_dir);
   let (mut visited, mut queue, mut allowed_sdk_ws) = (HashSet::new(), VecDeque::from([root.clone()]), None::<PathBuf>);
-  if !enclosing_ws {
-    queue.extend(pkg_by_dir.keys().filter(|&d| *d != root).cloned());
-  } else if let Ok(ws_m) = inside(confinement_root, &ws_root.join("Cargo.toml"), "workspace Cargo.toml", scope_label)
+  if enclosing_ws
+    && let Ok(ws_m) = inside(confinement_root, &ws_root.join("Cargo.toml"), "workspace Cargo.toml", scope_label)
     && let Ok(ws_text) = cordis_fs::read_bounded_string_nofollow(&ws_m, MAX_CONFIG_FILE_BYTES)
   {
     collect_override_paths_from_toml(&ws_text, false)
       .into_iter()
       .try_for_each(|(dlbl, dp)| (queue.push_back(inside(confinement_root, &ws_root.join(&dp), &format!("workspace {dlbl}"), scope_label)?), Ok::<_, BuildError>(())).1)?;
   }
-  while let Some(cdir) = queue.pop_front() {
-    let true = visited.insert(cdir.clone()) else { continue };
-    ensure(visited.len() <= MAX_PLUGIN_MANIFESTS, || pol(format!("exceeds {} manifests", MAX_PLUGIN_MANIFESTS)))?;
-    let lbl = format!("crate `{}`", cdir.display());
-    let Some(active_confinement) = cdir.starts_with(confinement_root).then(|| confinement_root.to_path_buf()).or_else(|| allowed_sdk_ws.as_ref().filter(|s| cdir.starts_with(s)).cloned()) else {
-      return Err(pol(format!("{lbl} escapes {scope_label}")));
-    };
-    check_no_cargo_config(&cdir, &lbl, &pol)?;
-    for anc in cdir.ancestors().skip(1).take_while(|a| a.starts_with(&active_confinement)) {
-      check_no_cargo_config(anc, &format!("ancestor `{}`", anc.display()), &pol)?;
-      let false = anc == active_confinement else { break };
-    }
-    ensure(cordis_fs::open_dir_nofollow(&cdir).map_err(|e| pol(format!("{lbl} unreadable: {e}")))?.symlink_metadata("build.rs").is_err(), || pol(format!("build.rs is forbidden in {lbl}")))?;
-    let mpath = inside(&cdir, &cdir.join("Cargo.toml"), &format!("{lbl} Cargo.toml"), "crate root")?;
-    let text = if cdir == root { root_toml.clone() } else { cordis_fs::read_bounded_string_nofollow(&mpath, MAX_CONFIG_FILE_BYTES).map_err(|e| pol(e.to_string()))? };
-    if !pkg_by_dir.contains_key(&cdir) {
-      let sub = run_cargo_metadata(&mpath).map_err(pol)?;
-      inspect_metadata_packages(&sub.packages, None, &lock_checksums, allowed_crates, &pol)?;
-      index_local_pkgs(sub.packages, &mut pkg_by_dir);
-    }
-    for kind in pkg_by_dir.get(&cdir).into_iter().flat_map(|p| &p.targets).flat_map(|t| &t.kind) {
-      ensure(kind != "custom-build", || pol(format!("custom package.build is forbidden in {lbl}")))?;
-      ensure(kind != "proc-macro", || pol(format!("proc-macro crates are forbidden in {lbl}")))?;
-    }
-    let pkg_deps = pkg_by_dir.get(&cdir).into_iter().flat_map(|p| &p.dependencies).filter_map(|d| Some((format!("dependency `{}`", d.name.as_deref()?), PathBuf::from(d.path.as_deref()?))));
-    let override_deps = collect_override_paths_from_toml(&text, cdir == root).into_iter().map(|(dlbl, dp)| (dlbl, cdir.join(dp)));
-    for (dlbl, dep_raw) in pkg_deps.chain(override_deps) {
-      let c = match canonicalize_under_canon_root(&active_confinement, &dep_raw, true) {
-        Ok(c) => c,
-        Err(ConfineError::Escapes) if pkg_by_dir.contains_key(&cdir) && active_confinement == confinement_root => {
-          let Some((sdk_ws, sdk_dir)) = verified_local_cordis_sdk_dep(&root, &dep_raw, home.as_deref()) else { return Err(pol(format!("{dlbl} escapes {scope_label}"))) };
-          allowed_sdk_ws = Some(sdk_ws);
-          sdk_dir
-        }
-        Err(e) => return Err(map_confine(e, &dlbl, scope_label, &pol)),
+  loop {
+    while let Some(cdir) = queue.pop_front() {
+      let true = visited.insert(cdir.clone()) else { continue };
+      ensure(visited.len() <= MAX_PLUGIN_MANIFESTS, || pol(format!("exceeds {} manifests", MAX_PLUGIN_MANIFESTS)))?;
+      let lbl = format!("crate `{}`", cdir.display());
+      let Some(active_confinement) = cdir.starts_with(confinement_root).then(|| confinement_root.to_path_buf()).or_else(|| allowed_sdk_ws.as_ref().filter(|s| cdir.starts_with(s)).cloned()) else {
+        return Err(pol(format!("{lbl} escapes {scope_label}")));
       };
-      (!visited.contains(&c)).then(|| queue.push_back(c));
+      check_no_cargo_config(&cdir, &lbl, &pol)?;
+      for anc in cdir.ancestors().skip(1).take_while(|a| a.starts_with(&active_confinement)) {
+        check_no_cargo_config(anc, &format!("ancestor `{}`", anc.display()), &pol)?;
+        let false = anc == active_confinement else { break };
+      }
+      ensure(cordis_fs::open_dir_nofollow(&cdir).map_err(|e| pol(format!("{lbl} unreadable: {e}")))?.symlink_metadata("build.rs").is_err(), || pol(format!("build.rs is forbidden in {lbl}")))?;
+      let mpath = inside(&cdir, &cdir.join("Cargo.toml"), &format!("{lbl} Cargo.toml"), "crate root")?;
+      let text = if cdir == root { root_toml.clone() } else { cordis_fs::read_bounded_string_nofollow(&mpath, MAX_CONFIG_FILE_BYTES).map_err(|e| pol(e.to_string()))? };
+      if !pkg_by_dir.contains_key(&cdir) {
+        let sub = run_cargo_metadata(&mpath).map_err(pol)?;
+        inspect_metadata_packages(&sub.packages, None, &lock_checksums, allowed_crates, &pol)?;
+        index_local_pkgs(sub.packages, &mut pkg_by_dir);
+      }
+      for kind in pkg_by_dir.get(&cdir).into_iter().flat_map(|p| &p.targets).flat_map(|t| &t.kind) {
+        ensure(kind != "custom-build", || pol(format!("custom package.build is forbidden in {lbl}")))?;
+        ensure(kind != "proc-macro", || pol(format!("proc-macro crates are forbidden in {lbl}")))?;
+      }
+      let pkg_deps = pkg_by_dir.get(&cdir).into_iter().flat_map(|p| &p.dependencies).filter_map(|d| Some((format!("dependency `{}`", d.name.as_deref()?), PathBuf::from(d.path.as_deref()?))));
+      let override_deps = collect_override_paths_from_toml(&text, cdir == root).into_iter().map(|(dlbl, dp)| (dlbl, cdir.join(dp)));
+      for (dlbl, dep_raw) in pkg_deps.chain(override_deps) {
+        let c = match canonicalize_under_canon_root(&active_confinement, &dep_raw, true) {
+          Ok(c) => c,
+          Err(ConfineError::Escapes) if pkg_by_dir.contains_key(&cdir) && active_confinement == confinement_root => {
+            let Some((sdk_ws, sdk_dir)) = verified_local_cordis_sdk_dep(&root, &dep_raw, home.as_deref()) else { return Err(pol(format!("{dlbl} escapes {scope_label}"))) };
+            allowed_sdk_ws = Some(sdk_ws);
+            sdk_dir
+          }
+          Err(e) => return Err(map_confine(e, &dlbl, scope_label, &pol)),
+        };
+        (!visited.contains(&c)).then(|| queue.push_back(c));
+      }
     }
+    if enclosing_ws {
+      break;
+    }
+    let mut next_local: Vec<PathBuf> = pkg_by_dir.keys().filter(|d| !visited.contains(*d) && d.starts_with(confinement_root)).cloned().collect();
+    if !next_local.is_empty() {
+      next_local.sort();
+      queue.extend(next_local);
+      continue;
+    }
+    let mut next_other: Vec<PathBuf> = pkg_by_dir.keys().filter(|d| !visited.contains(*d)).cloned().collect();
+    if !next_other.is_empty() {
+      next_other.sort();
+      queue.extend(next_other);
+      continue;
+    }
+    break;
   }
   Ok(pkg_by_dir.get(&root).and_then(wasm_filename_from_pkg))
 }
@@ -849,8 +883,9 @@ async fn build_single_plugin_with_timeout(
   let post_spec = spec.clone();
   let (byte_len, signed) = crate::blocking(
     move || -> BuildResult<(usize, bool)> {
+      let canon_root = std::fs::canonicalize(&post_spec.project_root).map_err(|e| bctx("canonicalize project root", e))?;
+      let confined_output = reconfine_output_path(&canon_root, &post_spec.project_root, &post_spec.output_path, &post_spec.id)?;
       let src = if let Some(art) = post_spec.artifact_path.as_deref() {
-        let canon_root = std::fs::canonicalize(&post_spec.project_root).map_err(|e| bctx("canonicalize project root", e))?;
         let confined = canonicalize_under_canon_root(&canon_root, art, false).map_err(|e| match e {
           ConfineError::Escapes => BuildError::Policy(PluginPolicyError { path: post_spec.id.clone(), reason: format!("artifact `{}` escapes project root", art.display()) }),
           ConfineError::BaseIo(err) | ConfineError::TargetIo(err) => bctx("read artifact", err),
@@ -870,20 +905,20 @@ async fn build_single_plugin_with_timeout(
       } else {
         None
       };
-      let bytes =
-        cordis_fs::read_bounded_bytes(src.as_deref().unwrap_or(&post_spec.output_path), MAX_WASM_FILE_BYTES).map_err(|e| bctx(if src.is_some() { "read artifact" } else { "read output" }, e))?;
+      let bytes = cordis_fs::read_bounded_bytes(src.as_deref().unwrap_or(&confined_output), MAX_WASM_FILE_BYTES).map_err(|e| bctx(if src.is_some() { "read artifact" } else { "read output" }, e))?;
       if src.is_some() {
-        atomic_write_wasm(&post_spec.output_path, &bytes)?
+        non_empty_parent(&confined_output).map(|dir| create_dir_all_nofollow(dir, None).map_err(|e| bctx("create output dir", e))).transpose()?;
+        atomic_write_wasm(&confined_output, &bytes)?
       } else {
-        validate_wasm_component_header(Some(&post_spec.output_path), &bytes).map_err(bmsg)?
+        validate_wasm_component_header(Some(&confined_output), &bytes).map_err(bmsg)?
       }
       let sk = post_spec.sign_key_path.as_deref().map(|p| load_secret_key(p).map(Arc::new).map_err(bmsg)).transpose()?.or(cli_key);
       let signed = sk.is_some();
       if let Some(key) = sk {
-        let sidecar = load_confined_sidecar_manifest(&post_spec.output_path, None).map_err(bmsg)?.map(|(_, m)| m);
-        let plugin_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&post_spec.output_path, None, sidecar.as_ref(), post_spec.explicit_id.as_deref());
+        let sidecar = load_confined_sidecar_manifest(&confined_output, Some(&canon_root)).map_err(bmsg)?.map(|(_, m)| m);
+        let plugin_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&confined_output, None, sidecar.as_ref(), post_spec.explicit_id.as_deref());
         let env = sign_wasm_artifact(&key, &bytes, plugin_name, sidecar.as_ref()).map_err(bmsg)?;
-        write_file_atomic(&wasm_signature_sidecar_path(&post_spec.output_path), &encode_wasm_envelope(&env).map_err(bmsg)?, "wasm signature").map_err(bmsg)?;
+        write_file_atomic(&wasm_signature_sidecar_path(&confined_output), &encode_wasm_envelope(&env).map_err(bmsg)?, "wasm signature").map_err(bmsg)?;
       }
       Ok((bytes.len(), signed))
     },
