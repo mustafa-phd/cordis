@@ -48,26 +48,13 @@ pub struct HttpHeaders {
   storage: HttpHeadersStorage,
   len: usize,
 }
-fn inline_eq_indexed(entries: &[(String, String)], map: &BTreeMap<String, Vec<String>>) -> bool {
+fn inline_eq_by<'a>(entries: &'a [(String, String)], mut match_key: impl FnMut(&str, &mut dyn Iterator<Item = &'a str>) -> bool) -> bool {
   for (idx, (k, _)) in entries.iter().enumerate() {
     if entries[..idx].iter().any(|(prev_k, _)| prev_k.eq_ignore_ascii_case(k)) {
       continue;
     }
-    let Some(map_vals) = with_ascii_lower(k, |lower| map.get(lower)) else {
-      return false;
-    };
-    if !entries[idx..].iter().filter(|(ek, _)| ek.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str()).eq(map_vals.iter().map(String::as_str)) {
-      return false;
-    }
-  }
-  true
-}
-fn inline_eq_inline(a: &[(String, String)], b: &[(String, String)]) -> bool {
-  for (idx, (k, _)) in a.iter().enumerate() {
-    if a[..idx].iter().any(|(prev_k, _)| prev_k.eq_ignore_ascii_case(k)) {
-      continue;
-    }
-    if !a[idx..].iter().filter(|(ak, _)| ak.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str()).eq(b.iter().filter(|(bk, _)| bk.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str())) {
+    let mut vals = entries[idx..].iter().filter(|(ek, _)| ek.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str());
+    if !match_key(k, &mut vals) {
       return false;
     }
   }
@@ -83,8 +70,10 @@ impl PartialEq for HttpHeaders {
     }
     match (&self.storage, &other.storage) {
       (HttpHeadersStorage::Indexed(a), HttpHeadersStorage::Indexed(b)) => a == b,
-      (HttpHeadersStorage::Inline(a), HttpHeadersStorage::Indexed(b)) | (HttpHeadersStorage::Indexed(b), HttpHeadersStorage::Inline(a)) => inline_eq_indexed(a, b),
-      (HttpHeadersStorage::Inline(a), HttpHeadersStorage::Inline(b)) => inline_eq_inline(a, b),
+      (HttpHeadersStorage::Inline(a), HttpHeadersStorage::Indexed(b)) | (HttpHeadersStorage::Indexed(b), HttpHeadersStorage::Inline(a)) => {
+        inline_eq_by(a, |k, vals| with_ascii_lower(k, |lower| b.get(lower).is_some_and(|mv| vals.eq(mv.iter().map(String::as_str)))))
+      }
+      (HttpHeadersStorage::Inline(a), HttpHeadersStorage::Inline(b)) => inline_eq_by(a, |k, vals| vals.eq(b.iter().filter(|(bk, _)| bk.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str()))),
     }
   }
 }
@@ -177,12 +166,12 @@ impl HttpHeaders {
       HttpHeadersStorage::Inline(entries) => entries,
       HttpHeadersStorage::Indexed(map) => {
         let mut out = Vec::with_capacity(self.len);
-        for (k, vals) in map {
-          let (mut it, mut key) = (vals.into_iter().peekable(), Some(k));
-          while let Some(v) = it.next() {
-            if let Some(k_owned) = if it.peek().is_some() { key.clone() } else { key.take() } {
-              out.push((k_owned, v));
+        for (k, mut vals) in map {
+          if let Some(last) = vals.pop() {
+            for v in vals {
+              out.push((k.clone(), v));
             }
+            out.push((k, last));
           }
         }
         out

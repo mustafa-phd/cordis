@@ -754,3 +754,120 @@ fn two_store_quota_retry_stress_with_active_ttl_never_deadlocks_or_underflows() 
   assert_eq!(kv.total_bytes(), 10);
   assert_eq!(kv.store_bytes("store_a"), 10);
 }
+
+#[test]
+fn wal_live_data_above_threshold_does_not_compact_on_every_write() {
+  let tmp = TempDir::new("kv-wal-no-storm");
+  let wal_path = tmp.path().join("kv.wal");
+  // Threshold of 2 KiB; live dataset will be ~4 KiB (> threshold).
+  let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("open WAL").with_compact_threshold_bytes(2048).with_compact_threshold_ops(10_000));
+  let kv = KvStore::new().with_backend(wal.clone()).expect("attach WAL");
+
+  kv.set("app".to_owned(), "big".to_owned(), vec![b'A'; 4096], None).expect("seed big value");
+  // Initial big write (> 2 KiB) triggered auto-compaction, leaving a compacted WAL > 4 KiB.
+  let compacted_len = std::fs::metadata(&wal_path).expect("stat compacted wal").len();
+  assert!(compacted_len > 4096, "compacted WAL should exceed compact_threshold_bytes (2048): {compacted_len}");
+  assert!(!wal.needs_compaction(), "needs_compaction must be cleared after compaction");
+
+  // Perform several small writes (< 2 KiB total); WAL file should grow monotonically without re-compacting.
+  let mut prev_len = compacted_len;
+  for i in 0..5 {
+    kv.set("app".to_owned(), format!("k{i}"), b"small".to_vec(), None).expect("small write");
+    let cur_len = std::fs::metadata(&wal_path).expect("stat after small write").len();
+    assert!(cur_len > prev_len, "write {i} should append without triggering compaction (prev={prev_len}, cur={cur_len})");
+    assert!(!wal.needs_compaction(), "write {i} must not trigger compaction");
+    prev_len = cur_len;
+  }
+
+  // Now append > 2 KiB of new mutations; compaction should trigger once threshold is reached.
+  kv.set("app".to_owned(), "trigger".to_owned(), vec![b'B'; 2500], None).expect("trigger write");
+  let post_compact_len = std::fs::metadata(&wal_path).expect("stat post compact").len();
+  // After compaction, the 5 small writes + trigger + big are folded into a single snapshot (smaller than prev_len + 2500 + overhead).
+  assert!(!wal.needs_compaction(), "auto-compaction should have run and cleared needs_compaction");
+  assert!(post_compact_len < prev_len + 2500, "compaction should have rewritten WAL (prev={prev_len}, post={post_compact_len})");
+}
+
+#[test]
+fn wal_reload_preserves_bytes_since_compact_accounting() {
+  let tmp = TempDir::new("kv-wal-reload-bytes");
+  let wal_path = tmp.path().join("kv.wal");
+  // Seed > 4 KiB live data, compact, then append ~1 KiB of mutations.
+  {
+    let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("open WAL").with_compact_threshold_bytes(2048).with_compact_threshold_ops(10_000));
+    let kv = KvStore::new().with_backend(wal).expect("attach WAL");
+    kv.set("app".to_owned(), "big".to_owned(), vec![b'Z'; 4096], None).expect("seed big");
+    kv.set("app".to_owned(), "delta1".to_owned(), vec![b'd'; 1000], None).expect("delta1");
+  }
+  let len_before_reload = std::fs::metadata(&wal_path).expect("stat before reload").len();
+
+  // Reload with the same 2 KiB threshold.
+  let wal2 = Arc::new(PostcardWalBackend::open(&wal_path).expect("reopen WAL").with_compact_threshold_bytes(2048).with_compact_threshold_ops(10_000));
+  let kv2 = KvStore::new().with_backend(wal2.clone()).expect("attach WAL 2");
+  assert_eq!(kv2.get("app", "big").expect("big").len(), 4096);
+  assert_eq!(kv2.get("app", "delta1").expect("delta1").len(), 1000);
+
+  // A small 100-byte write brings bytes_since_compact to ~1.2 KiB (< 2 KiB): must NOT compact yet.
+  kv2.set("app".to_owned(), "delta2".to_owned(), vec![b'e'; 100], None).expect("delta2");
+  let len_after_delta2 = std::fs::metadata(&wal_path).expect("stat after delta2").len();
+  assert!(len_after_delta2 > len_before_reload, "small write after reload must append, not compact");
+  assert!(!wal2.needs_compaction());
+
+  // Another 1100-byte write pushes bytes_since_compact over 2 KiB: MUST compact now.
+  kv2.set("app".to_owned(), "delta3".to_owned(), vec![b'f'; 1100], None).expect("delta3");
+  let len_after_delta3 = std::fs::metadata(&wal_path).expect("stat after delta3").len();
+  assert!(!wal2.needs_compaction(), "compaction should have run after exceeding remaining byte budget");
+  // Verify snapshot was rewritten cleanly by checking that all keys survive a fresh reload.
+  let wal3 = Arc::new(PostcardWalBackend::open(&wal_path).expect("reopen WAL 3"));
+  let kv3 = KvStore::new().with_backend(wal3).expect("attach WAL 3");
+  assert_eq!(kv3.get("app", "delta1").expect("d1").len(), 1000);
+  assert_eq!(kv3.get("app", "delta2").expect("d2").len(), 100);
+  assert_eq!(kv3.get("app", "delta3").expect("d3").len(), 1100);
+  assert!(len_after_delta3 < len_after_delta2 + 1100, "WAL should be compacted (before={len_after_delta2}, after={len_after_delta3})");
+}
+
+#[test]
+fn wal_concurrent_deltas_during_compaction_accounted_in_bytes_since_compact() {
+  let tmp = TempDir::new("kv-wal-concurrent-delta-bytes");
+  let wal_path = tmp.path().join("kv.wal");
+  let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("open WAL").with_compact_threshold_bytes(2048).with_compact_threshold_ops(10_000));
+
+  // Seed initial state > threshold so file_bytes > 2048.
+  let seed = KvMutation::Put { store: "app".to_owned(), key: "base".to_owned(), value: vec![b'X'; 4096], expires_at_unix_ms: None, version: 1 };
+  wal.apply(&seed).expect("apply seed");
+  let initial_state = KvLoadedState {
+    entries: vec![KvLoadedEntry { store: "app".to_owned(), key: "base".to_owned(), value: vec![b'X'; 4096], expires_at_unix_ms: None, version: 1 }],
+    store_versions: vec![("app".to_owned(), 1)],
+  };
+
+  // Case 1: Concurrent delta (~1200 bytes < 2048) applied during compact_live.
+  let wal_ref = Arc::clone(&wal);
+  wal
+    .compact_live(&mut || {
+      let delta = KvMutation::Put { store: "app".to_owned(), key: "d1".to_owned(), value: vec![b'D'; 1200], expires_at_unix_ms: None, version: 2 };
+      wal_ref.apply(&delta).expect("concurrent delta 1");
+      initial_state.clone()
+    })
+    .expect("compact_live case 1");
+  assert!(!wal.needs_compaction(), "1200-byte concurrent delta is below 2048-byte threshold");
+
+  // Applying a small 100-byte mutation keeps bytes_since_compact (~1400) < 2048.
+  let small = KvMutation::Put { store: "app".to_owned(), key: "d2".to_owned(), value: vec![b'S'; 100], expires_at_unix_ms: None, version: 3 };
+  wal.apply(&small).expect("small delta");
+  assert!(!wal.needs_compaction(), "1200 + 100 bytes must remain below 2048-byte threshold");
+
+  // Applying another 900-byte mutation crosses 2048 bytes_since_compact -> triggers needs_compaction.
+  let cross = KvMutation::Put { store: "app".to_owned(), key: "d3".to_owned(), value: vec![b'C'; 900], expires_at_unix_ms: None, version: 4 };
+  wal.apply(&cross).expect("crossing delta");
+  assert!(wal.needs_compaction(), "concurrent delta bytes + subsequent writes must trigger needs_compaction");
+
+  // Case 2: Concurrent delta (>= 2048 bytes) during compact_live sets needs_compaction immediately.
+  let wal_ref2 = Arc::clone(&wal);
+  wal
+    .compact_live(&mut || {
+      let big_delta = KvMutation::Put { store: "app".to_owned(), key: "d4".to_owned(), value: vec![b'M'; 2200], expires_at_unix_ms: None, version: 5 };
+      wal_ref2.apply(&big_delta).expect("concurrent big delta");
+      initial_state.clone()
+    })
+    .expect("compact_live case 2");
+  assert!(wal.needs_compaction(), "concurrent delta exceeding threshold during compaction must set needs_compaction");
+}

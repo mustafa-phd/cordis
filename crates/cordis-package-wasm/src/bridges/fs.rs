@@ -124,7 +124,7 @@ struct FsWriteStreamState {
 struct FsWriteStreamHandle {
   state: tokio::sync::Mutex<FsWriteStreamState>,
   cancel_tx: Mutex<Option<mpsc::Sender<FsResult<Vec<u8>>>>>,
-  abort_handle: tokio::task::AbortHandle,
+  abort_handle: Mutex<Option<tokio::task::AbortHandle>>,
   deadline: tokio::time::Instant,
   timeout_ms: u64,
   finished: Arc<AtomicBool>,
@@ -139,7 +139,9 @@ impl FsWriteStreamHandle {
     if let Ok(mut guard) = self.state.try_lock() {
       drop(guard.tx.take());
     }
-    self.abort_handle.abort();
+    if let Some(abort_handle) = lock(&self.abort_handle).as_ref() {
+      abort_handle.abort();
+    }
   }
   async fn finish_task(&self, mark_finished: bool) -> Option<Result<Result<(), String>, Option<tokio::task::JoinError>>> {
     let task = {
@@ -168,8 +170,10 @@ impl FsWriteStreamHandle {
 impl Drop for FsWriteStreamHandle {
   fn drop(&mut self) {
     drop(lock(&self.cancel_tx).take());
-    if !self.finished.load(Ordering::Acquire) {
-      self.abort_handle.abort();
+    if !self.finished.load(Ordering::Acquire)
+      && let Some(abort_handle) = lock(&self.abort_handle).as_ref()
+    {
+      abort_handle.abort();
     }
   }
 }
@@ -276,6 +280,17 @@ impl WasmFsScope {
   }
   fn is_root_url(&self, url: &Url) -> bool {
     url.as_str().trim_end_matches('/') == self.root_url.as_str().trim_end_matches('/')
+  }
+  fn local_sandbox(&self, vp: &str, uncanon_msg: bool) -> Result<(&LocalFs, Url), String> {
+    let local = self.local_fs.as_ref().ok_or_else(|| if uncanon_msg { format!("access denied: uncanonicalized sandbox root for {vp:?}") } else { escapes_err(vp) })?;
+    Ok((local, self.resolve_sandboxed(vp)?))
+  }
+  fn local_file_target(&self, vp: &str, action: &str, uncanon_msg: bool) -> Result<(&LocalFs, Url), String> {
+    let (local, url) = self.local_sandbox(vp, uncanon_msg)?;
+    if self.is_root_url(&url) || url.as_str().ends_with('/') {
+      return Err(format!("cannot {action} directory {vp:?}"));
+    }
+    Ok((local, url))
   }
   fn is_within_bounds(&self, canon_root: &Url, target: &Url) -> bool {
     url_within(canon_root, target) && self.parent_boundary.as_ref().is_none_or(|b| url_within(b, target))
@@ -494,11 +509,11 @@ pub fn fs_rpc_service(base_scope: WasmFsScope) -> WasmRpcService {
   fs_rpc_service_with_max_dir_entries(base_scope, DEFAULT_MAX_READ_DIR_ENTRIES)
 }
 
-async fn check_local_non_symlink_leaf(local: &LocalFs, url: &Url, vp: &str) -> Result<(), String> {
-  match local.stat(url.clone(), false, &OpContext::unconfined()).await {
+async fn stat_local_non_symlink(local: &LocalFs, url: Url, vp: &str, allow_not_found: bool) -> Result<Option<cordis_fs::Stats>, String> {
+  match local.stat(url, false, &OpContext::unconfined()).await {
     Ok(st) if st.entry_type == EntryType::Symlink => Err(escapes_err(vp)),
-    Ok(_) => Ok(()),
-    Err(e) if e.code == FsErrorCode::NotFound => Ok(()),
+    Ok(st) => Ok(Some(st)),
+    Err(e) if allow_not_found && e.code == FsErrorCode::NotFound => Ok(None),
     Err(e) => Err(map_local_fs_err(e, vp)),
   }
 }
@@ -542,11 +557,7 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
         "fs", method.as_str(), payload, max_bytes;
         "read_file" (req: FsReadFileRequest) => {
           let buf = if is_local {
-            let local = scope.local_fs.as_ref().ok_or_else(|| escapes_err(&req.path))?;
-            let url = scope.resolve_sandboxed(&req.path)?;
-            if scope.is_root_url(&url) || url.as_str().ends_with('/') {
-              return Err(format!("cannot read directory {:?}", req.path));
-            }
+            let (local, url) = scope.local_file_target(&req.path, "read", false)?;
             let stream = local.read(url, ReadOptions::default(), &ctx).await.map_err(|e| map_local_fs_err(e, &req.path))?.stream;
             collect_bounded_stream(stream, max_bytes, |e| map_local_fs_err(e, &req.path)).await?
           } else {
@@ -561,16 +572,9 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
           let start = i64::try_from(req.offset).map_err(|_| "range offset exceeds i64::MAX".to_owned())?;
           let probe_end = req.offset.checked_add(effective_len as u64).and_then(|v| v.checked_add(1)).and_then(|v| i64::try_from(v).ok());
           let resp = if is_local {
-            let local = scope.local_fs.as_ref().ok_or_else(|| escapes_err(&req.path))?;
-            let url = scope.resolve_sandboxed(&req.path)?;
-            if scope.is_root_url(&url) || url.as_str().ends_with('/') {
-              return Err(format!("cannot read directory {:?}", req.path));
-            }
+            let (local, url) = scope.local_file_target(&req.path, "read", false)?;
             if requested == 0 {
-              let st = local.stat(url, false, &ctx).await.map_err(|e| map_local_fs_err(e, &req.path))?;
-              if st.entry_type == EntryType::Symlink {
-                return Err(escapes_err(&req.path));
-              }
+              let st = stat_local_non_symlink(local, url, &req.path, false).await?.ok_or_else(|| escapes_err(&req.path))?;
               FsReadFileRangeResponse { data: Vec::new(), eof: req.offset >= st.size }
             } else {
               let opts = ReadOptions { start: Some(start), end: probe_end, ..Default::default() };
@@ -592,11 +596,7 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
         "write_file" (req: FsWriteFileRequest) -> {
           if req.data.len() > max_bytes { return Err(format!("write payload ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", req.data.len())); }
           if is_local {
-            let local = scope.local_fs.as_ref().ok_or_else(|| format!("access denied: uncanonicalized sandbox root for {:?}", req.path))?;
-            let url = scope.resolve_sandboxed(&req.path)?;
-            if scope.is_root_url(&url) || url.as_str().ends_with('/') {
-              return Err(format!("cannot write directory {:?}", req.path));
-            }
+            let (local, url) = scope.local_file_target(&req.path, "write", true)?;
             local.write_bytes(url, req.data, WriteOptions { atomic: true, ..Default::default() }, &ctx).await.map_err(|e| map_local_fs_err(e, &req.path))
           } else {
             let url = scope.resolve_canonical_for_write(&req.path).await?;
@@ -609,17 +609,11 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
             format!("open fs write stream limit exceeded (max {max_open})")
           })?;
           let url = if is_local {
-            let local = scope.local_fs.as_ref().ok_or_else(|| format!("access denied: uncanonicalized sandbox root for {:?}", req.path))?;
-            let url = scope.resolve_sandboxed(&req.path)?;
-            if scope.is_root_url(&url) || url.as_str().ends_with('/') {
-              return Err(format!("cannot write directory {:?}", req.path));
-            }
-            match local.stat(url.clone(), false, &ctx).await {
-              Ok(st) if st.entry_type == EntryType::Symlink => return Err(escapes_err(&req.path)),
-              Ok(st) if st.entry_type == EntryType::Directory => return Err(format!("is a directory: {:?}", req.path)),
-              Ok(_) => {}
-              Err(e) if e.code == FsErrorCode::NotFound => {}
-              Err(e) => return Err(map_local_fs_err(e, &req.path)),
+            let (local, url) = scope.local_file_target(&req.path, "write", true)?;
+            if let Some(st) = stat_local_non_symlink(local, url.clone(), &req.path, true).await?
+              && st.entry_type == EntryType::Directory
+            {
+              return Err(format!("is a directory: {:?}", req.path));
             }
             url
           } else {
@@ -632,7 +626,7 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
           let encoded = encode_rpc_bounded(&FsWriteStreamOpenResponse { stream_id }, max_bytes)?;
           let timeout_ms = DEFAULT_FS_WRITE_STREAM_TIMEOUT_MS;
           let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-          let (finished_rx, finished_task, err_url) = (Arc::clone(&finished), Arc::clone(&finished), url.clone());
+          let (finished_rx, err_url) = (Arc::clone(&finished), url.clone());
           let byte_stream: ByteStream = Box::pin(futures_util::stream::unfold((rx, false, finished_rx, Some(err_url)), move |(mut rx, done, finished_rx, mut err_url)| async move {
             if done {
               return None;
@@ -644,42 +638,43 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
               Err(_) => Some((Err(FsError::new(FsErrorCode::Unknown, err_url.take(), format!("fs write stream {stream_id} timed out after {timeout_ms}ms"))), (rx, true, finished_rx, None))),
             }
           }));
-          let (write_streams_bg, local_fs_opt, fs_clone, vp_owned) = (Arc::clone(&write_streams), scope.local_fs.clone(), scope.fs().clone(), req.path);
-          let task = tokio::spawn(async move {
-            let write_opts = WriteOptions { atomic: true, ..Default::default() };
-            let res = if let Some(local) = local_fs_opt {
-              local.write(url, byte_stream, write_opts, &OpContext::unconfined()).await.map(|_| ()).map_err(|e| map_local_fs_err(e, &vp_owned))
-            } else {
-              match fs_clone.file(url) {
-                Ok(file) => file.write_with(WriteSource::Stream(byte_stream), write_opts).await.map(|_| ()).map_err(|e| e.to_string()),
-                Err(e) => Err(e.to_string()),
-              }
-            };
-            if !finished_task.load(Ordering::Acquire)
-              && let Some(entry) = write(&write_streams_bg).streams.remove(stream_id)
-            {
-              let h = entry.into_value_and_detach();
-              drop(lock(&h.cancel_tx).take());
-            }
-            res
-          });
-          let abort_handle = task.abort_handle();
           let handle = Arc::new(FsWriteStreamHandle {
-            state: tokio::sync::Mutex::new(FsWriteStreamState { tx: Some(tx.clone()), task: Some(task), bytes_written: 0, max_total_bytes }),
+            state: tokio::sync::Mutex::new(FsWriteStreamState { tx: Some(tx.clone()), task: None, bytes_written: 0, max_total_bytes }),
             cancel_tx: Mutex::new(Some(tx)),
-            abort_handle,
+            abort_handle: Mutex::new(None),
             deadline,
             timeout_ms,
             finished,
           });
-          reservation.commit(stream_id, Arc::clone(&handle));
+          {
+            let mut state = handle.state.lock().await;
+            reservation.commit(stream_id, Arc::clone(&handle));
+            let (local_fs_opt, fs_clone, vp_owned) = (scope.local_fs.clone(), scope.fs().clone(), req.path);
+            let task = tokio::spawn(async move {
+              let write_opts = WriteOptions { atomic: true, ..Default::default() };
+              if let Some(local) = local_fs_opt {
+                local.write(url, byte_stream, write_opts, &OpContext::unconfined()).await.map(|_| ()).map_err(|e| map_local_fs_err(e, &vp_owned))
+              } else {
+                match fs_clone.file(url) {
+                  Ok(file) => file.write_with(WriteSource::Stream(byte_stream), write_opts).await.map(|_| ()).map_err(|e| e.to_string()),
+                  Err(e) => Err(e.to_string()),
+                }
+              }
+            });
+            *lock(&handle.abort_handle) = Some(task.abort_handle());
+            state.task = Some(task);
+          }
           if let Err(err) = super::register_bridge_cleanup(
             super::BridgeCleanupTarget { ctx: caller.ctx(), state: &write_streams, id: stream_id, label: "fs:write-stream", kind: "fs write stream" },
             |g| &mut g.streams,
             |g, id| g.streams.remove(id),
             |h| h.cancel(),
           ) {
-            handle.cancel();
+            if let Some(entry) = write(&write_streams).streams.remove(stream_id) {
+              entry.into_value_and_detach().cancel();
+            } else {
+              handle.cancel();
+            }
             return Err(err);
           }
           Ok(encoded)
@@ -698,7 +693,17 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
               let msg = format!("fs write stream {} exceeds maximum cumulative write size ({limit} bytes)", req.stream_id);
               fail_write_stream(state, &write_streams, &handle, req.stream_id, msg)
             }
-            SharedSendOutcome::Closed => fail_write_stream(state, &write_streams, &handle, req.stream_id, format!("fs write stream {} writer closed unexpectedly", req.stream_id)),
+            SharedSendOutcome::Closed => {
+              drop(state);
+              let removed = write(&write_streams).streams.remove(req.stream_id).map(|entry| entry.into_value_and_detach());
+              let h = removed.as_ref().unwrap_or(&handle);
+              match h.finish_task(false).await {
+                Some(Ok(Err(err))) => Err(err),
+                Some(Err(Some(e))) => Err(format!("fs write stream task failed: {e}")),
+                Some(Err(None)) => Err(format!("fs write stream {} timed out after {}ms", req.stream_id, h.timeout_ms)),
+                _ => Err(format!("fs write stream {} writer closed unexpectedly", req.stream_id)),
+              }
+            }
             SharedSendOutcome::Timeout => {
               let msg = format!("fs write stream {} timed out after {}ms", req.stream_id, handle.timeout_ms);
               fail_write_stream(state, &write_streams, &handle, req.stream_id, msg)
@@ -722,14 +727,8 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
         },
         "stat" (req: FsStatRequest) -> {
           if is_local {
-            let local = scope.local_fs.as_ref().ok_or_else(|| escapes_err(&req.path))?;
-            let url = scope.resolve_sandboxed(&req.path)?;
-            let st = local.stat(url, false, &ctx).await.map_err(|e| map_local_fs_err(e, &req.path))?;
-            if st.entry_type == EntryType::Symlink {
-              Err(escapes_err(&req.path))
-            } else {
-              Ok(st)
-            }
+            let (local, url) = scope.local_sandbox(&req.path, false)?;
+            stat_local_non_symlink(local, url, &req.path, false).await?.ok_or_else(|| escapes_err(&req.path))
           } else {
             let url = scope.resolve_canonical(&req.path).await?;
             scope.fs().stat(url).await.map_err(|e| e.to_string())
@@ -738,8 +737,7 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
         "read_dir" (req: FsReadDirRequest) => {
           let (mut entries, mut used_bytes) = (Vec::new(), 0usize);
           if is_local {
-            let local = scope.local_fs.as_ref().ok_or_else(|| escapes_err(&req.path))?;
-            let url = scope.resolve_sandboxed(&req.path)?;
+            let (local, url) = scope.local_sandbox(&req.path, false)?;
             let mut stream = local.readdir(url, &ctx).await.map_err(|e| map_local_fs_err(e, &req.path))?;
             while let Some(item) = stream.next().await {
               let item = item.map_err(|e| map_local_fs_err(e, &req.path))?;
@@ -758,8 +756,7 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
         },
         "mkdir" (req: FsMkdirRequest) -> {
           if is_local {
-            let local = scope.local_fs.as_ref().ok_or_else(|| format!("access denied: uncanonicalized sandbox root for {:?}", req.path))?;
-            let url = scope.resolve_sandboxed(&req.path)?;
+            let (local, url) = scope.local_sandbox(&req.path, true)?;
             local.mkdir(url, req.recursive, &ctx).await.map_err(|e| map_local_fs_err(e, &req.path))
           } else {
             let url = scope.resolve_canonical_for_write(&req.path).await?;
@@ -768,8 +765,7 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
         },
         "remove" (req: FsRemoveRequest) -> {
           if is_local {
-            let local = scope.local_fs.as_ref().ok_or_else(|| escapes_err(&req.path))?;
-            let url = scope.resolve_sandboxed(&req.path)?;
+            let (local, url) = scope.local_sandbox(&req.path, false)?;
             if scope.is_root_url(&url) {
               return Err("access denied: cannot remove sandbox root".to_owned());
             }
@@ -793,13 +789,13 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
         },
         "rename" (req: FsRenameRequest) -> {
           if is_local {
-            let local = scope.local_fs.as_ref().ok_or_else(|| escapes_err(&req.from))?;
-            let (from_url, to_url) = (scope.resolve_sandboxed(&req.from)?, scope.resolve_sandboxed(&req.to)?);
+            let (local, from_url) = scope.local_sandbox(&req.from, false)?;
+            let to_url = scope.resolve_sandboxed(&req.to)?;
             if scope.is_root_url(&from_url) || scope.is_root_url(&to_url) {
               return Err("access denied: cannot rename sandbox root".to_owned());
             }
-            check_local_non_symlink_leaf(local, &from_url, &req.from).await?;
-            check_local_non_symlink_leaf(local, &to_url, &req.to).await?;
+            stat_local_non_symlink(local, from_url.clone(), &req.from, true).await?;
+            stat_local_non_symlink(local, to_url.clone(), &req.to, true).await?;
             local.rename(from_url, to_url, &ctx).await.map_err(|e| map_local_fs_err(e, &req.to))
           } else {
             let from = scope.resolve_parent_canonical_checked(&req.from, "rename").await.map_err(|(_, e)| e)?;

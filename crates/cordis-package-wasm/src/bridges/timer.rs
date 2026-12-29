@@ -289,6 +289,29 @@ impl TimerBridgeState {
   fn accessible_handle_mut(&mut self, id: u64, caller: &WasmRpcCallerContext) -> Option<&mut TimerEntry> {
     self.handles.get_entry(id).is_some_and(|e| is_owned_by_caller(caller, e.owner)).then(|| self.handles.get_mut(id)).flatten()
   }
+  fn list_handles_for(&self, caller: &WasmRpcCallerContext) -> Vec<TimerInfo> {
+    if caller.is_host() {
+      let mut timers: Vec<TimerInfo> = self.handles.iter().map(|(id, e)| e.value.to_info(id)).collect();
+      timers.sort_by_key(|t| t.timer_id);
+      timers
+    } else {
+      self.handles_by_owner.get(&caller.owner_id()).map_or_else(Vec::new, |ids| ids.iter().filter_map(|&id| self.handles.get(id).map(|e| e.to_info(id))).collect())
+    }
+  }
+  fn active_count_for(&self, caller: &WasmRpcCallerContext) -> u64 {
+    if caller.is_host() {
+      self.handles.iter().filter(|(_, e)| e.value.ctrl.handle.is_active()).count() as u64
+    } else {
+      self.handles_by_owner.get(&caller.owner_id()).map_or(0, |ids| ids.iter().filter(|&&id| self.handles.get(id).is_some_and(|e| e.ctrl.handle.is_active())).count() as u64)
+    }
+  }
+  fn list_named_for(&self, caller: &WasmRpcCallerContext) -> Vec<NamedTimerInfo> {
+    if caller.is_host() {
+      self.named.iter().map(|(name, e)| e.to_info(name)).collect()
+    } else {
+      self.named_by_owner.get(&caller.owner_id()).map_or_else(Vec::new, |names| names.iter().filter_map(|name| self.named.get(name).map(|e| e.to_info(name))).collect())
+    }
+  }
   fn insert_handle(&mut self, id: u64, owner: Option<u64>, entry: TimerEntry) {
     if let Some(ref key) = entry.dedup_key {
       self.anon_dedup.entry(key.clone()).or_insert(id);
@@ -420,46 +443,20 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
         let cancelled = super::remove_owned_entry(&state, req.timer_id, caller, |g| &g.handles, TimerBridgeState::remove_handle, |v| v.ctrl.handle.dispose());
         Ok::<_, String>(CancelTimerResponse { cancelled })
       },
-      "pause" (req: TimerIdRequest) -> {
-        let paused = read(&state).accessible_handle(req.timer_id, caller).is_some_and(|e| e.ctrl.pause());
-        Ok::<_, String>(PauseTimerResponse { paused })
+      "pause" | "resume" | "trigger" | "get" (req: TimerIdRequest) => match method {
+        "pause" => encode_rpc_bounded(&PauseTimerResponse { paused: read(&state).accessible_handle(req.timer_id, caller).is_some_and(|e| e.ctrl.pause()) }, max_bytes),
+        "resume" => encode_rpc_bounded(&ResumeTimerResponse { resumed: read(&state).accessible_handle(req.timer_id, caller).is_some_and(|e| e.ctrl.resume()) }, max_bytes),
+        "trigger" => {
+          let triggered = match write(&state).accessible_handle_mut(req.timer_id, caller) {
+            Some(entry) => entry.trigger_checked(caller)?,
+            None => false,
+          };
+          encode_rpc_bounded(&TriggerTimerResponse { triggered }, max_bytes)
+        }
+        _ => encode_rpc_bounded(&GetTimerResponse { info: read(&state).accessible_handle(req.timer_id, caller).map(|e| e.to_info(req.timer_id)) }, max_bytes),
       },
-      "resume" (req: TimerIdRequest) -> {
-        let resumed = read(&state).accessible_handle(req.timer_id, caller).is_some_and(|e| e.ctrl.resume());
-        Ok::<_, String>(ResumeTimerResponse { resumed })
-      },
-      "trigger" (req: TimerIdRequest) -> {
-        let mut g = write(&state);
-        let triggered = match g.accessible_handle_mut(req.timer_id, caller) {
-          Some(entry) => entry.trigger_checked(caller)?,
-          None => false,
-        };
-        Ok::<_, String>(TriggerTimerResponse { triggered })
-      },
-      "get" (req: TimerIdRequest) -> {
-        let info = read(&state).accessible_handle(req.timer_id, caller).map(|e| e.to_info(req.timer_id));
-        Ok::<_, String>(GetTimerResponse { info })
-      },
-      "list" (_req: ()) -> {
-        let g = read(&state);
-        let timers: Vec<TimerInfo> = if caller.is_host() {
-          let mut timers: Vec<TimerInfo> = g.handles.iter().map(|(id, e)| e.value.to_info(id)).collect();
-          timers.sort_by_key(|t| t.timer_id);
-          timers
-        } else {
-          g.handles_by_owner.get(&caller.owner_id()).map_or_else(Vec::new, |ids| ids.iter().filter_map(|&id| g.handles.get(id).map(|e| e.to_info(id))).collect())
-        };
-        Ok::<_, String>(ListTimersResponse { timers })
-      },
-      "active_count" (_req: ()) -> {
-        let g = read(&state);
-        let count = if caller.is_host() {
-          g.handles.iter().filter(|(_, e)| e.value.ctrl.handle.is_active()).count() as u64
-        } else {
-          g.handles_by_owner.get(&caller.owner_id()).map_or(0, |ids| ids.iter().filter(|&&id| g.handles.get(id).is_some_and(|e| e.ctrl.handle.is_active())).count() as u64)
-        };
-        Ok::<_, String>(ActiveTimerCountResponse { count })
-      },
+      "list" (_req: ()) -> Ok::<_, String>(ListTimersResponse { timers: read(&state).list_handles_for(caller) }),
+      "active_count" (_req: ()) -> Ok::<_, String>(ActiveTimerCountResponse { count: read(&state).active_count_for(caller) }),
       "next_runs" (req: NextRunsRequest) -> {
         let count = usize::try_from(req.count).unwrap_or(MAX_NEXT_RUNS_COUNT).min(MAX_NEXT_RUNS_COUNT);
         let timestamps_utc_ms = read(&state).accessible_handle(req.timer_id, caller).map_or_else(Vec::new, |e| e.next_runs(count));
@@ -558,15 +555,7 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
           _ => encode_rpc_bounded(&GetNamedTimerResponse { info: (!reserved).then(|| read(&state).accessible_named(&req.name, caller).map(|e| e.to_info(&req.name))).flatten() }, max_bytes),
         }
       },
-      "list_named" (_req: ()) => {
-        let g = read(&state);
-        let timers = if caller.is_host() {
-          g.named.iter().map(|(name, e)| e.to_info(name)).collect()
-        } else {
-          g.named_by_owner.get(&caller.owner_id()).map_or_else(Vec::new, |names| names.iter().filter_map(|name| g.named.get(name).map(|e| e.to_info(name))).collect())
-        };
-        encode_rpc_bounded(&ListNamedTimersResponse { timers }, max_bytes)
-      }
+      "list_named" (_req: ()) -> Ok::<_, String>(ListNamedTimersResponse { timers: read(&state).list_named_for(caller) })
     }
   })
 }

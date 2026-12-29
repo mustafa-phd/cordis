@@ -620,6 +620,14 @@ impl WasmPluginHandle {
   pub async fn call_event_bytes(&self, topic: &str, payload: &[u8]) -> Result<(), WasmHostError> {
     self.call_event_with_hops(topic, payload, 0).await
   }
+  fn wrong_plugin_export(bindings: &LiveBindings) -> String {
+    match bindings {
+      #[cfg(feature = "wasi-http")]
+      LiveBindings::WasiHttpProxy(_) => "component exports wasi:http/incoming-handler@0.2.0, not cordis:plugin/guest@1.0.0".to_owned(),
+      LiveBindings::WasiCliCommand(_) => "component exports wasi:cli/run@0.2.x, not cordis:plugin/guest@1.0.0".to_owned(),
+      LiveBindings::CordisPlugin(_) => String::new(),
+    }
+  }
   pub(super) async fn call_event_with_hops(&self, topic: &str, payload: &[u8], hops: u8) -> Result<(), WasmHostError> {
     self.check_payload_size(WasmLifecycleStage::Event, || Cow::Borrowed(topic), payload.len(), self.host.factory.spec.limits.max_payload_bytes)?;
     self
@@ -629,9 +637,7 @@ impl WasmPluginHandle {
         hops,
         async |live| match &live.bindings {
           LiveBindings::CordisPlugin(b) => b.cordis_plugin_guest().call_on_event(&mut live.store, topic, payload).await,
-          #[cfg(feature = "wasi-http")]
-          LiveBindings::WasiHttpProxy(_) => Ok(Err("component exports wasi:http/incoming-handler@0.2.0, not cordis:plugin/guest@1.0.0".to_owned())),
-          LiveBindings::WasiCliCommand(_) => Ok(Err("component exports wasi:cli/run@0.2.x, not cordis:plugin/guest@1.0.0".to_owned())),
+          other => Ok(Err(Self::wrong_plugin_export(other))),
         },
       )
       .await
@@ -645,9 +651,7 @@ impl WasmPluginHandle {
     let bytes = self
       .run_call(WasmLifecycleStage::Call, label, 0, async |live| match &live.bindings {
         LiveBindings::CordisPlugin(b) => b.cordis_plugin_guest().call_on_call(&mut live.store, service, method, payload).await,
-        #[cfg(feature = "wasi-http")]
-        LiveBindings::WasiHttpProxy(_) => Ok(Err("component exports wasi:http/incoming-handler@0.2.0, not cordis:plugin/guest@1.0.0".to_owned())),
-        LiveBindings::WasiCliCommand(_) => Ok(Err("component exports wasi:cli/run@0.2.x, not cordis:plugin/guest@1.0.0".to_owned())),
+        other => Ok(Err(Self::wrong_plugin_export(other))),
       })
       .await?;
     self.check_return_size(label, bytes.len(), max)?;

@@ -1959,10 +1959,10 @@ async fn fs_write_stream_idle_timeout_reaper_evicts_and_releases_quota() {
       tokio::task::yield_now().await;
     }
 
-    // All 16 idle streams must have been actively reaped and evicted from the registry.
+    // All 16 idle streams have timed out; the first chunk surfaces the timeout error and removes the handle.
     for id in &ids {
       let chunk_err = svc.call_with_context(&caller, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: *id, chunk: b"late".to_vec() }).unwrap()).await.unwrap_err();
-      assert!(chunk_err.contains("not found or already closed"), "{label}: stream {id} must be evicted on chunk, got: {chunk_err}");
+      assert!(chunk_err.contains("timed out"), "{label}: stream {id} must surface timeout error on chunk, got: {chunk_err}");
       let fin_err = svc.call_with_context(&caller, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: *id }).unwrap()).await.unwrap_err();
       assert!(fin_err.contains("not found"), "{label}: stream {id} must be evicted on finish, got: {fin_err}");
     }

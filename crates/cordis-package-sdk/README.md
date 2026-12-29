@@ -4,14 +4,38 @@
 
 ## Highlights
 
-- `CordisPlugin` trait and `export_plugin!` / `plugin!` macros with binary `postcard` wire framing (`encode`, `decode`, `decode_bounded`, `decode_bounded_with_depth`, `GuestError`).
-- Ergonomic `prelude` and host primitives (`call`, `call_raw`, `emit`, `emit_raw`, `on`, `on_raw`, `on_dispose`, `provide`, `ServiceRouter`, `log`/`trace`/`debug`/`info`/`warn`/`error`).
-- Typed host service wrappers in `rpc` (`KvStore`, `Logger`, `HttpRequestStream`, `HttpResponseStream`) and service DTO modules (`fs`, `http`, `timer`, `logger`, `env`, `server`, `kv`, `variables`, and optional `ssr` feature).
-- Buffered and streaming WASI HTTP (`wasi:http/proxy@0.2.0`) handler support (`HttpHandler`, `StreamingHttpHandler`, `export_streaming_http_handler!`, `streaming_http_handler!`, `IncomingBodyStream`, `OutgoingBodyWriter`).
+- **Plugin authoring & framing**: `CordisPlugin` trait and `export_plugin!` / `plugin!` macros with binary `postcard` wire framing (`encode`, `decode`, `decode_bounded`, `decode_bounded_with_depth`, `GuestError`).
+- **Ergonomic `prelude` & host primitives**: `call`, `call_raw`, `emit`, `emit_raw`, `on`, `on_raw`, `on_dispose`, `provide`, `ServiceRouter`, and host logging helpers (`log`, `trace`, `debug`, `info`, `warn`, `error`).
+- **Declarative config schemas (`config`)**: `ConfigSchema`, `ConfigFieldSchema`, `ConfigFieldType`, `WireConfigValue`, `decode_wire_config`, and `MAX_CONFIG_DECODE_DEPTH` for typed plugin configuration validation and deserialization.
+- **Typed `rpc` host service bridges (`feature = "runtime"`)**:
+  - `rpc::fs` (sandboxed file read/write/range/streaming, `stat`, `read_dir`, `mkdir`, `remove`, `rename`)
+  - `rpc::timer` (`schedule`, `schedule_cron`, `schedule_named`, `after`/`every`, pause/resume/trigger/cancel/list)
+  - `rpc::env` (`get`, `list`) and `rpc::variables` (`get`, `list`)
+  - `rpc::server` (buffered, streaming, inbound-streaming, and duplex-streaming HTTP route handlers and `on_route` / `register_route_handler` helpers)
+  - `rpc::kv` (`KvStore`, atomic `compare_and_swap`, batch `get_many`/`set_many`/`delete_many`, `postcard` helpers), `rpc::logger` (`Logger`), and `rpc::http` (`HttpRequestStream`, `HttpResponseStream`)
+  - `rpc::ssr` (feature-gated behind `ssr`: head hooks, slot providers, fragment/template rendering, and template helpers)
+- **WASI HTTP (`wasi_http`, `feature = "wasi-http"`)**:
+  - Inbound handlers: `HttpHandler`, `StreamingHttpHandler`, `export_http_handler!`, `http_handler!`, `export_streaming_http_handler!`, `streaming_http_handler!`, `Router`, `StreamingRouter`, `IncomingBodyStream`, and `OutgoingBodyWriter`.
+  - Outbound client: `send`, `send_with_options`, `send_streaming`, and `send_streaming_with_options` with `Request`, `RequestOptions`, `Response`, and `StreamingResponse`.
+- **WASI Cloud (`wasi_cloud`, `feature = "wasi-cloud"`)**:
+  - `wasi_cloud::kv`: `Store` (`open`, `open_default`, `get`/`set`/`delete`/`exists`/`list_keys`, `increment`, `get_many`/`set_many`/`delete_many`, `postcard`/JSON helpers) and optimistic-concurrency `Cas` (`Store::cas`, `current`, `swap`).
+  - `wasi_cloud::config`: runtime config lookup (`get`, `get_all`, `get_or`, `get_required`).
+  - `wasi_cloud::logging`: structured WASI logging (`Level`, `log`, `trace`/`debug`/`info`/`warn`/`error`/`critical`, `LogRecord`).
+
+## Feature Gates
+
+- `default = ["runtime", "std"]`
+- `std`: enables `std` support in `cordis-package-wasm` and optional `serde_json/std`; disable with `--no-default-features` for `#![no_std]` + `alloc` builds.
+- `runtime`: enables `plugin`, `rpc`, `runtime`, `prelude`, and `wit-bindgen` guest bindings for `cordis:plugin@1.0.0` (implies `std`).
+- `ssr`: enables `ssr` DTOs and `rpc::ssr` host service wrappers.
+- `json`: enables `serde_json` body/KV helpers (`Request::json`, `Response::json`, `wasi_cloud::kv` JSON helpers).
+- `wasi-http`: enables `wasi:http/proxy@0.2.0` WIT bindings on `wasm32` targets for inbound handlers and outbound requests.
+- `wasi-cloud`: enables `wasi:keyvalue`, `wasi:config`, and `wasi:logging` WIT bindings on `wasm32` targets.
 
 ## Verification
 
 ```bash
 cargo test --locked -p cordis-package-sdk --all-targets
-cargo clippy --locked -p cordis-package-sdk --target wasm32-wasip2 -- -D warnings
+cargo clippy --locked -p cordis-package-sdk --target wasm32-wasip2 --all-features -- -D warnings
+cargo clippy --locked -p cordis-package-sdk --no-default-features --target wasm32-wasip2 --lib -- -D warnings
 ```
