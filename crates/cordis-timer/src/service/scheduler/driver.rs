@@ -199,15 +199,14 @@ pub(super) async fn driver_loop(mut guard: DriverDropGuard) {
           let end = *started_at.insert(Instant::now());
           let end_ms = sched.2.now_ms_at(end);
           let disposition = eval_repeat_disposition(&ctx, &state, label, run_number, (start, end), || end_ms, ready_outcome);
-          let (ev, dt) = match kind {
+          let (ev, dt, dec) = match kind {
             Ok((None, wcb)) => {
               let prev_active = state.allow_all_active().map_or(0, release_allow_all_counter);
-              sched.dec_running();
               let mut inner = lock(&shard.5);
               let dt = return_repeat_task_locked(&mut inner, state.0, task_fn);
               let _ = apply_allow_all_disposition_locked(shard, &mut inner, &state, (end, end_ms), wcb, disposition);
               let ev = state.allow_all_active().and_then(|counter| post_allow_all_release_locked(shard, &mut inner, &state, counter, prev_active).2);
-              (ev, dt)
+              (ev, dt, true)
             }
             other => {
               let (rg, wcb, fmode, dec) = match other {
@@ -223,12 +222,12 @@ pub(super) async fn driver_loop(mut guard: DriverDropGuard) {
                 Some(task_fn),
                 FinishRepeatCtx { now: end, now_ms: end_ms, resched_gen: rg, was_cron_backoff: wcb, disposition, mode: fmode },
               );
-              dec.then(|| sched.dec_running());
-              (ev, dt)
+              (ev, dt, dec)
             }
           };
           drop(dt);
           drop_one_evicted(&sched, ev);
+          dec.then(|| sched.dec_running());
         }
       }
     }

@@ -451,10 +451,18 @@ impl Scheduler {
       });
     }
     drop_evicted(Some(self), None, all_evicted);
-    self.prune_if_idle();
     match (self.wait_idle_inner(timeout).await, self.4.2[0].load(Ordering::Acquire)) {
-      (true, _) | (false, 0) => DrainOutcome::Idle,
+      (true, _) | (false, 0) => (self.detach_drained(), DrainOutcome::Idle).1,
       (false, remaining) => DrainOutcome::TimedOut { remaining },
+    }
+  }
+  fn detach_drained(self: &Arc<Self>) {
+    self.prune_if_idle();
+    ret_if!(self.4.3[1].load(Ordering::Acquire));
+    let mut map = lock(&SCHEDULERS);
+    if map.get(&self.1).is_some_and(|s| Arc::ptr_eq(s, self)) {
+      map.remove(&self.1);
+      self.4.3[1].store(true, Ordering::Release);
     }
   }
   /// Strict global lock order: `SCHEDULERS` -> `Scheduler::by_name` -> `Scheduler::fiber_meta` -> `Shard::inner[0..SHARD_COUNT]`.
