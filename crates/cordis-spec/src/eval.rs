@@ -938,7 +938,6 @@ impl CompiledSchema {
     let (fields, slice, bytes) = (&self.fields[obj.0.0 as usize..obj.0.1 as usize], entries.as_slice(), self.strings.as_bytes());
     let (mw, lookup) = (fields.len().div_ceil(64).max(1), (obj.5 != NO_IDX).then(|| &self.obj_lookups[obj.5 as usize]));
     check_len::<SILENT>(entries.len(), if M::RESOLVE { 0 } else { obj.3 }, obj.4, "properties")?;
-    (!(SILENT && obj.1 == NO_IDX && entries.len() > fields.len())).then_some(()).ok_or(EvalErr::Mismatch(None))?;
     consume_steps(steps, slice.len())?;
     let (mut s1, mut large) = ([0u64; 1], Vec::new());
     let seen = if mw == 1 { &mut s1[..] } else { (large.resize(mw, 0), &mut large[..]).1 };
@@ -951,7 +950,6 @@ impl CompiledSchema {
         ann.mark(i);
         (cursor = if idx < cursor { usize::MAX } else { idx + 1 }, seen[idx >> 6] |= 1u64 << (idx & 63), fields[idx].1).2
       } else if obj.1 >= ADDL_OPEN {
-        (!SILENT || obj.1 != NO_IDX).then_some(()).ok_or(EvalErr::Mismatch(None))?;
         _ = (obj.1 == NO_IDX).then(|| first_unknown.get_or_insert(k.as_str()));
         continue;
       } else {

@@ -21,7 +21,7 @@ static HASH_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 fn init_hash_seed() -> u64 {
   use std::sync::atomic::Ordering::Relaxed;
   let s = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0x9e37_79b9_7f4a_7c15_u64) | 1;
-  HASH_SEED.compare_exchange(0, s, Relaxed, Relaxed).unwrap_or_else(|e| e)
+  HASH_SEED.compare_exchange(0, s, Relaxed, Relaxed).map_or_else(|e| e, |_| s)
 }
 #[inline(always)]
 pub(super) fn hash_seed() -> u64 {
