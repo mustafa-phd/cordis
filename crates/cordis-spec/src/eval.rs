@@ -251,20 +251,56 @@ impl EvalBitSet {
     None
   }
 }
-trait Annotator {
+trait Annotator: Default {
   const ACTIVE: bool;
+  const TRACK_OBJ: bool;
+  const TRACK_ARR: bool;
   fn mark(&mut self, idx: usize);
+  fn set_prefix(&mut self, len: usize);
+  fn union_with(&mut self, other: &Self);
+  fn as_bitset_mut(&mut self) -> Option<&mut EvalBitSet>;
 }
 impl Annotator for () {
   const ACTIVE: bool = false;
+  const TRACK_OBJ: bool = false;
+  const TRACK_ARR: bool = false;
   #[inline(always)]
   fn mark(&mut self, _: usize) {}
+  #[inline(always)]
+  fn set_prefix(&mut self, _: usize) {}
+  #[inline(always)]
+  fn union_with(&mut self, _: &Self) {}
+  #[inline(always)]
+  fn as_bitset_mut(&mut self) -> Option<&mut EvalBitSet> {
+    None
+  }
 }
-impl Annotator for &mut EvalBitSet {
+struct Tracked<const OBJ: bool>(EvalBitSet);
+impl<const OBJ: bool> Default for Tracked<OBJ> {
+  #[inline(always)]
+  fn default() -> Self {
+    Self(EvalBitSet::new())
+  }
+}
+impl<const OBJ: bool> Annotator for Tracked<OBJ> {
   const ACTIVE: bool = true;
+  const TRACK_OBJ: bool = OBJ;
+  const TRACK_ARR: bool = !OBJ;
   #[inline(always)]
   fn mark(&mut self, idx: usize) {
-    self.set(idx);
+    self.0.set(idx);
+  }
+  #[inline(always)]
+  fn set_prefix(&mut self, len: usize) {
+    self.0.set_prefix(len);
+  }
+  #[inline(always)]
+  fn union_with(&mut self, other: &Self) {
+    self.0.union_with(&other.0);
+  }
+  #[inline(always)]
+  fn as_bitset_mut(&mut self) -> Option<&mut EvalBitSet> {
+    Some(&mut self.0)
   }
 }
 fn check_f64<const SILENT: bool>(val: &ConfigValue, (min, max, flags, mult): (f64, f64, u8, Option<f64>)) -> Result<(), EvalErr> {
@@ -816,7 +852,7 @@ impl CompiledSchema {
       consume_steps(steps, slice.len())?;
       for ((k, v), &cf) in slice.iter().zip(fields) {
         if !eq_span(bytes, cf.0, k.as_bytes()) {
-          return self.eval_object_slow::<SILENT, (), ()>(obj, entries, d, steps, ());
+          return self.eval_object_slow::<SILENT, (), ()>(obj, entries, d, steps, &mut ());
         }
         if !self.validate_leaf(cf.1, v) {
           self.eval_node::<SILENT, ()>(cf.1, v, d + 1, steps).map_err(|e| err_key::<SILENT>(e, k))?;
@@ -824,10 +860,10 @@ impl CompiledSchema {
       }
       return Ok(());
     }
-    self.eval_object_slow::<SILENT, (), ()>(obj, entries, d, steps, ())
+    self.eval_object_slow::<SILENT, (), ()>(obj, entries, d, steps, &mut ())
   }
   #[inline(never)]
-  fn eval_object_slow<const SILENT: bool, M: EvalMode, A: Annotator>(&self, obj: &CompiledObject, entries: &ConfigObject, d: usize, steps: &mut usize, mut ann: A) -> Result<M, EvalErr> {
+  fn eval_object_slow<const SILENT: bool, M: EvalMode, A: Annotator>(&self, obj: &CompiledObject, entries: &ConfigObject, d: usize, steps: &mut usize, ann: &mut A) -> Result<M, EvalErr> {
     let (fields, slice, bytes) = (&self.fields[obj.0.0 as usize..obj.0.1 as usize], entries.as_slice(), self.strings.as_bytes());
     let (mw, lookup) = (fields.len().div_ceil(64).max(1), (obj.5 != NO_IDX).then(|| &self.obj_lookups[obj.5 as usize]));
     check_len::<SILENT>(entries.len(), if M::RESOLVE { 0 } else { obj.3 }, obj.4, "properties")?;
@@ -923,7 +959,7 @@ impl CompiledSchema {
   }
   #[cold]
   #[inline(never)]
-  fn check_contains<const SILENT: bool, A: Annotator>(&self, cidx: u32, arr: &[ConfigValue], d: usize, steps: &mut usize, mut ann: A) -> Result<(), EvalErr> {
+  fn check_contains<const SILENT: bool, A: Annotator>(&self, cidx: u32, arr: &[ConfigValue], d: usize, steps: &mut usize, ann: &mut A) -> Result<(), EvalErr> {
     let (cnode, min, max) = self.tuple_contains[cidx as usize];
     if min > max {
       return Err(err_plain::<SILENT>(|| format!("unsatisfiable contains bounds (minContains {min} > maxContains {max})")));
@@ -985,7 +1021,7 @@ impl CompiledSchema {
       CompiledNode::Integer32(lo, hi) if lo <= hi && all_ints_in_range(arr, i64::from(lo), i64::from(hi)) => Ok(()),
       CompiledNode::Integer(ix) if matches!(self.integers[ix as usize], (lo, hi, None) if lo <= hi && all_ints_in_range(arr, lo, hi)) => Ok(()),
       CompiledNode::Object(oid, false) if self.obj_fast_ok(&self.objects[oid as usize], d + 1) => self.validate_obj_arr::<SILENT>(oid, arr, d, base, steps),
-      CompiledNode::Union(uid) => arr.iter().enumerate().try_for_each(|(i, it)| self.eval_union::<SILENT, ()>(uid, it, d + 1, steps).map_err(|e| err_idx::<SILENT>(e, base + i))),
+      CompiledNode::Union(uid) => arr.iter().enumerate().try_for_each(|(i, it)| self.eval_union::<SILENT, (), ()>(uid, it, d + 1, steps, &mut ()).map_err(|e| err_idx::<SILENT>(e, base + i))),
       _ => arr.iter().enumerate().try_for_each(|(i, it)| self.eval_val::<SILENT>(items, it, d + 1, steps).map_err(|e| err_idx::<SILENT>(e, base + i))),
     }
   }
@@ -1013,11 +1049,12 @@ impl CompiledSchema {
     }
     Err(EvalErr::Mismatch(Some(Box::new((Vec::new(), ErrBody::Union(v.kind(), reasons, vs.len()))))))
   }
-  fn eval_union<const SILENT: bool, M: EvalMode>(&self, uid: u32, v: &ConfigValue, d: usize, steps: &mut usize) -> Result<M, EvalErr> {
+  fn eval_union<const SILENT: bool, M: EvalMode, A: Annotator>(&self, uid: u32, v: &ConfigValue, d: usize, steps: &mut usize, ann: &mut A) -> Result<M, EvalErr> {
     consume_step(steps)?;
     let ((vspan, exclusive, all_mask, unique_by_kind, tag_idx), cd) = (&self.unions[uid as usize], d + 1);
-    let try_m =
-      |var: u32, steps: &mut usize| -> Result<M, EvalErr> { if !M::RESOLVE { self.eval_val::<true>(var, v, cd, steps).map(|()| M::default()) } else { self.eval_node::<true, M>(var, v, cd, steps) } };
+    let try_m = |var: u32, steps: &mut usize, a: &mut A| -> Result<M, EvalErr> {
+      if !A::ACTIVE && !M::RESOLVE { self.eval_val::<true>(var, v, cd, steps).map(|()| M::default()) } else { self.eval_node_ann::<true, M, A>(var, v, cd, steps, a) }
+    };
     if *tag_idx != NO_IDX {
       let ConfigValue::Object(entries) = v else { return self.union_none::<SILENT, M>(*vspan, v, d, steps) };
       let ((field_sp, hash, (sp, l)), slice, bytes) = (&self.union_tags[*tag_idx as usize], entries.as_slice(), self.strings.as_bytes());
@@ -1027,7 +1064,8 @@ impl CompiledSchema {
         && let Some(vi) = find_span(l.as_ref(), bytes, &self.str_spans[sp.0 as usize..sp.1 as usize], |&s| s, tv)
       {
         let var = self.variant_slice(*vspan)[vi].0;
-        if !M::RESOLVE
+        if !A::ACTIVE
+          && !M::RESOLVE
           && slice.len() == 2
           && cd + 1 < MAX_SCHEMA_DEPTH
           && let CompiledNode::Object(oid, false) = self.nodes[var as usize]
@@ -1043,8 +1081,12 @@ impl CompiledSchema {
             }
           }
         }
-        return match try_m(var, steps) {
-          Ok(m) => Ok(m),
+        let mut vb = A::default();
+        return match try_m(var, steps, &mut vb) {
+          Ok(m) => {
+            ann.union_with(&vb);
+            Ok(m)
+          }
           Err(e) if e.is_fatal() => Err(e),
           Err(_) => self.union_none::<SILENT, M>(*vspan, v, d, steps),
         };
@@ -1053,30 +1095,60 @@ impl CompiledSchema {
     }
     let (kidx, at_limit) = (v.kind_idx(), cd >= MAX_SCHEMA_DEPTH);
     if !at_limit && unique_by_kind[kidx] != NO_IDX {
-      return match try_m(unique_by_kind[kidx], steps) {
-        Ok(m) => Ok(m),
+      let mut vb = A::default();
+      return match try_m(unique_by_kind[kidx], steps, &mut vb) {
+        Ok(m) => {
+          ann.union_with(&vb);
+          Ok(m)
+        }
         Err(e) if e.is_fatal() => Err(e),
         Err(_) => self.union_none::<SILENT, M>(*vspan, v, d, steps),
       };
     }
-    let (vbit, mut matched) = (1u8 << kidx, None::<M>);
+    let (vbit, mut matched, mut merged) = (1u8 << kidx, None::<M>, A::default());
     for &(var, _) in self.variant_slice(*vspan).iter().filter(|&&(_, m)| at_limit || ((*all_mask & vbit) != 0 && (m & vbit) != 0)) {
-      match try_m(var, steps) {
-        Ok(m) => {
-          matched.is_none().then_some(()).ok_or_else(|| err_plain::<SILENT>(|| format!("value matched more than one oneOf variant for a {}", v.kind())))?;
-          if *exclusive { matched = Some(m) } else { return Ok(m) }
+      let mut vb = A::default();
+      if matched.is_none() {
+        match try_m(var, steps, &mut vb) {
+          Ok(m) => {
+            if !A::ACTIVE && !*exclusive {
+              return Ok(m);
+            }
+            matched = Some(m);
+            merged.union_with(&vb);
+          }
+          Err(e) if e.is_fatal() => return Err(e),
+          Err(_) => {}
         }
-        Err(e) if e.is_fatal() => return Err(e),
-        Err(_) => {}
+      } else {
+        match try_m(var, steps, &mut vb) {
+          Ok(_) => {
+            if *exclusive {
+              return Err(err_plain::<SILENT>(|| format!("value matched more than one oneOf variant for a {}", v.kind())));
+            }
+            merged.union_with(&vb);
+          }
+          Err(e) if e.is_fatal() => return Err(e),
+          Err(_) => {}
+        }
       }
     }
-    matched.map_or_else(|| self.union_none::<SILENT, M>(*vspan, v, d, steps), Ok)
+    if let Some(m) = matched {
+      ann.union_with(&merged);
+      Ok(m)
+    } else {
+      self.union_none::<SILENT, M>(*vspan, v, d, steps)
+    }
   }
-  fn eval_node<const SILENT: bool, M: EvalMode>(&self, mut node: u32, val: &ConfigValue, mut d: usize, steps: &mut usize) -> Result<M, EvalErr> {
+  #[inline(always)]
+  fn eval_node<const SILENT: bool, M: EvalMode>(&self, node: u32, val: &ConfigValue, d: usize, steps: &mut usize) -> Result<M, EvalErr> {
+    self.eval_node_ann::<SILENT, M, ()>(node, val, d, steps, &mut ())
+  }
+  fn eval_node_ann<const SILENT: bool, M: EvalMode, A: Annotator>(&self, mut node: u32, val: &ConfigValue, mut d: usize, steps: &mut usize, ann: &mut A) -> Result<M, EvalErr> {
     use ConfigValue as V;
     loop {
       if M::RESOLVE && !self.has_defaults[node as usize] {
-        return self.eval_node::<SILENT, ()>(node, val, d, steps).map(|()| M::default());
+        return self.eval_node_ann::<SILENT, (), A>(node, val, d, steps, ann).map(|()| M::default());
       }
       if d >= MAX_SCHEMA_DEPTH {
         return Err(EvalErr::Fatal(FatalKind::MaxDepth));
@@ -1132,17 +1204,36 @@ impl CompiledSchema {
           }
           let cur = out.as_deref().unwrap_or(arr);
           unique.then(|| check_unique::<SILENT>(cur, d, steps)).transpose()?;
-          if cidx != NO_IDX {
-            self.check_contains::<SILENT, ()>(cidx, cur, d, steps, ())?;
+          if A::TRACK_ARR {
+            let mut local = A::default();
+            if rest != NO_IDX {
+              local.set_prefix(cur.len());
+              if cidx != NO_IDX {
+                self.check_contains::<SILENT, ()>(cidx, cur, d, steps, &mut ())?;
+              }
+            } else {
+              local.set_prefix(ps.len().min(cur.len()));
+              if cidx != NO_IDX {
+                self.check_contains::<SILENT, A>(cidx, cur, d, steps, &mut local)?;
+              }
+            }
+            ann.union_with(&local);
+          } else if cidx != NO_IDX {
+            self.check_contains::<SILENT, ()>(cidx, cur, d, steps, &mut ())?;
           }
           Ok(M::from_opt(out.map(V::Array)))
         }
         (CompiledNode::Object(oid, _), V::Object(entries)) => {
           let obj = &self.objects[oid as usize];
-          if !M::RESOLVE && self.obj_fast_ok(obj, d) {
+          if A::TRACK_OBJ {
+            let mut local = A::default();
+            let out = self.eval_object_slow::<SILENT, M, A>(obj, entries, d, steps, &mut local)?;
+            ann.union_with(&local);
+            Ok(out)
+          } else if !M::RESOLVE && self.obj_fast_ok(obj, d) {
             self.eval_object_fast::<SILENT>(obj, &self.fields[obj.0.0 as usize..obj.0.1 as usize], self.strings.as_bytes(), entries, d, steps).map(|()| M::default())
           } else {
-            self.eval_object_slow::<SILENT, M, ()>(obj, entries, d, steps, ())
+            self.eval_object_slow::<SILENT, M, ()>(obj, entries, d, steps, &mut ())
           }
         }
         (CompiledNode::Optional(inner) | CompiledNode::Ref(inner), _) => {
@@ -1150,310 +1241,23 @@ impl CompiledSchema {
           ((node, d) = (inner, d + 1));
           continue;
         }
-        (CompiledNode::Union(uid), v) => self.eval_union::<SILENT, M>(uid, v, d, steps),
+        (CompiledNode::Union(uid), v) => self.eval_union::<SILENT, M, A>(uid, v, d, steps, ann),
         (CompiledNode::AllOf(vspan), v) => {
           consume_step(steps)?;
+          let mut local = A::default();
           if !M::RESOLVE {
-            self.variant_slice(vspan).iter().try_for_each(|&(var, _)| self.eval_val::<SILENT>(var, v, d + 1, steps)).map(|()| M::default())
-          } else {
             self
               .variant_slice(vspan)
               .iter()
-              .try_fold(None::<ConfigValue>, |cur, &(var, _)| self.eval_node::<SILENT, Option<ConfigValue>>(var, cur.as_ref().unwrap_or(v), d + 1, steps).map(|o| o.or(cur)))
-              .map(M::from_opt)
-          }
-        }
-        (CompiledNode::Conditional(ci), v) => {
-          consume_step(steps)?;
-          if d + 1 >= MAX_SCHEMA_DEPTH {
-            return Err(EvalErr::Fatal(FatalKind::MaxDepth));
-          }
-          let (if_n, then_n, else_n) = self.conditionals[ci as usize];
-          let branch = match self.eval_node::<true, ()>(if_n, v, d + 1, steps) {
-            Ok(()) => then_n,
-            Err(e) if e.is_fatal() => return Err(e),
-            Err(_) => else_n,
-          };
-          let Some(b) = (branch != NO_IDX).then_some(branch) else { return Ok(M::default()) };
-          (node, d) = (b, d + 1);
-          continue;
-        }
-        (CompiledNode::PropertyNames(in_n, names_n), v) => {
-          let in_len = if let V::Object(entries) = v {
-            consume_steps(steps, entries.len())?;
-            for (k, _) in entries.as_slice() {
-              self.check_prop_name::<SILENT>(names_n, k, d + 1, steps)?;
-            }
-            entries.len()
-          } else {
-            0
-          };
-          if !M::RESOLVE {
-            (node, d) = (in_n, d + 1);
-            continue;
-          }
-          let out = self.eval_node::<SILENT, Option<ConfigValue>>(in_n, v, d + 1, steps)?;
-          if let Some(V::Object(ref resolved)) = out
-            && let Some(added) = resolved.as_slice().get(in_len..)
-            && !added.is_empty()
-          {
-            consume_steps(steps, added.len())?;
-            for (k, _) in added {
-              self.check_prop_name::<SILENT>(names_n, k, d + 1, steps)?;
-            }
-          }
-          Ok(M::from_opt(out))
-        }
-        (CompiledNode::Not(inner), v) => {
-          consume_step(steps)?;
-          if d + 1 >= MAX_SCHEMA_DEPTH {
-            return Err(EvalErr::Fatal(FatalKind::MaxDepth));
-          }
-          match self.eval_val::<true>(inner, v, d + 1, steps) {
-            Ok(()) => Err(err_plain::<SILENT>(|| "value matched negated schema".to_owned())),
-            Err(e) if e.is_fatal() => Err(e),
-            Err(_) => Ok(M::default()),
-          }
-        }
-        (CompiledNode::UnevaluatedProperties(in_n, pol), V::Object(_)) => self.eval_unevaluated_props::<SILENT, M>(in_n, pol, val, d, steps, None),
-        (CompiledNode::UnevaluatedItems(in_n, pol), V::Array(_)) => self.eval_unevaluated_items::<SILENT, M>(in_n, pol, val, d, steps, None),
-        (CompiledNode::UnevaluatedProperties(in_n, _) | CompiledNode::UnevaluatedItems(in_n, _), _) => {
-          consume_step(steps)?;
-          (node, d) = (in_n, d + 1);
-          continue;
-        }
-        (CompiledNode::UnresolvedRef(sp), _) => Err(EvalErr::Fatal(FatalKind::UnresolvedRef(sp))),
-        (CompiledNode::Limit(node), _) => Err(EvalErr::Fatal(if node { FatalKind::MaxNodes } else { FatalKind::MaxDepth })),
-        (_, got) => Err(err_plain::<SILENT>(|| format!("expected {}, got {}", self.node_name(node), got.kind()))),
-      };
-    }
-  }
-  #[inline(never)]
-  fn eval_unevaluated_props<const SILENT: bool, M: EvalMode>(&self, in_n: u32, pol: u32, val: &ConfigValue, d: usize, steps: &mut usize, parent: Option<&mut EvalBitSet>) -> Result<M, EvalErr> {
-    consume_step(steps)?;
-    if d + 1 >= MAX_SCHEMA_DEPTH {
-      return Err(EvalErr::Fatal(FatalKind::MaxDepth));
-    }
-    let mut local = EvalBitSet::new();
-    let mut out = self.eval_annotated::<SILENT, M, true>(in_n, val, d + 1, steps, &mut local)?.into_opt();
-    let ConfigValue::Object(orig) = val else { unreachable!() };
-    let cur_obj = match &out {
-      Some(ConfigValue::Object(o)) => o,
-      _ => orig,
-    };
-    let slice = cur_obj.as_slice();
-    if pol == NO_IDX {
-      if let Some(i) = local.first_unset(slice.len()) {
-        let k = &slice[i].0;
-        return Err(err_key::<SILENT>(err_plain::<SILENT>(|| format!("unevaluated property \"{k}\" is not allowed")), k));
-      }
-    } else if pol == ADDL_OPEN {
-      if parent.is_some() {
-        local.set_prefix(slice.len());
-      }
-    } else {
-      let mut resolved_entries: Option<Vec<(String, ConfigValue)>> = None;
-      for (i, (k, v)) in slice.iter().enumerate() {
-        if local.get(i) {
-          continue;
-        }
-        consume_step(steps)?;
-        if !M::RESOLVE || !self.has_defaults[pol as usize] {
-          self.eval_val::<SILENT>(pol, v, d + 1, steps).map_err(|e| err_key::<SILENT>(e, k))?;
-        } else if let Some(u) = self.eval_node::<SILENT, Option<ConfigValue>>(pol, v, d + 1, steps).map_err(|e| err_key::<SILENT>(e, k))? {
-          cow_vec(&mut resolved_entries, slice, slice.len())[i].1 = u;
-        }
-        local.set(i);
-      }
-      if let Some(entries) = resolved_entries {
-        out = Some(ConfigValue::Object(ConfigObject::from_deduped(entries, None)));
-      }
-    }
-    if let Some(p) = parent {
-      p.union_with(&local);
-    }
-    Ok(M::from_opt(out))
-  }
-  #[inline(never)]
-  fn eval_unevaluated_items<const SILENT: bool, M: EvalMode>(&self, in_n: u32, pol: u32, val: &ConfigValue, d: usize, steps: &mut usize, parent: Option<&mut EvalBitSet>) -> Result<M, EvalErr> {
-    consume_step(steps)?;
-    if d + 1 >= MAX_SCHEMA_DEPTH {
-      return Err(EvalErr::Fatal(FatalKind::MaxDepth));
-    }
-    let mut local = EvalBitSet::new();
-    let mut out = self.eval_annotated::<SILENT, M, false>(in_n, val, d + 1, steps, &mut local)?.into_opt();
-    let ConfigValue::Array(orig) = val else { unreachable!() };
-    let cur_arr: &[ConfigValue] = match &out {
-      Some(ConfigValue::Array(a)) => a,
-      _ => orig,
-    };
-    if pol == NO_IDX {
-      if let Some(i) = local.first_unset(cur_arr.len()) {
-        return Err(err_idx::<SILENT>(err_plain::<SILENT>(|| format!("unevaluated item at index {i} is not allowed")), i));
-      }
-    } else if pol == ADDL_OPEN {
-      if parent.is_some() {
-        local.set_prefix(cur_arr.len());
-      }
-    } else {
-      let mut resolved_items: Option<Vec<ConfigValue>> = None;
-      for (i, item) in cur_arr.iter().enumerate() {
-        if local.get(i) {
-          continue;
-        }
-        consume_step(steps)?;
-        if !M::RESOLVE || !self.has_defaults[pol as usize] {
-          self.eval_val::<SILENT>(pol, item, d + 1, steps).map_err(|e| err_idx::<SILENT>(e, i))?;
-        } else if let Some(u) = self.eval_node::<SILENT, Option<ConfigValue>>(pol, item, d + 1, steps).map_err(|e| err_idx::<SILENT>(e, i))? {
-          cow_vec(&mut resolved_items, cur_arr, cur_arr.len())[i] = u;
-        }
-        local.set(i);
-      }
-      if let Some(items) = resolved_items {
-        out = Some(ConfigValue::Array(items));
-      }
-    }
-    if let Some(p) = parent {
-      p.union_with(&local);
-    }
-    Ok(M::from_opt(out))
-  }
-  fn eval_union_annotated<const SILENT: bool, M: EvalMode, const TRACK_OBJ: bool>(&self, uid: u32, v: &ConfigValue, d: usize, steps: &mut usize, bits: &mut EvalBitSet) -> Result<M, EvalErr> {
-    consume_step(steps)?;
-    let ((vspan, exclusive, all_mask, unique_by_kind, tag_idx), cd) = (&self.unions[uid as usize], d + 1);
-    if *tag_idx != NO_IDX {
-      let ConfigValue::Object(entries) = v else { return self.union_none::<SILENT, M>(*vspan, v, d, steps) };
-      let ((field_sp, hash, (sp, l)), slice, bytes) = (&self.union_tags[*tag_idx as usize], entries.as_slice(), self.strings.as_bytes());
-      if let Some(pos) = entries.pos(self.str_at(*field_sp), Some(*hash))
-        && let Some(tv) = slice[pos].1.as_str()
-        && let Some(vi) = find_span(l.as_ref(), bytes, &self.str_spans[sp.0 as usize..sp.1 as usize], |&s| s, tv)
-      {
-        let var = self.variant_slice(*vspan)[vi].0;
-        let mut vb = EvalBitSet::new();
-        return match self.eval_annotated::<true, M, TRACK_OBJ>(var, v, cd, steps, &mut vb) {
-          Ok(m) => {
-            bits.union_with(&vb);
-            Ok(m)
-          }
-          Err(e) if e.is_fatal() => Err(e),
-          Err(_) => self.union_none::<SILENT, M>(*vspan, v, d, steps),
-        };
-      }
-      return self.union_none::<SILENT, M>(*vspan, v, d, steps);
-    }
-    let (kidx, at_limit) = (v.kind_idx(), cd >= MAX_SCHEMA_DEPTH);
-    if !at_limit && unique_by_kind[kidx] != NO_IDX {
-      let mut vb = EvalBitSet::new();
-      return match self.eval_annotated::<true, M, TRACK_OBJ>(unique_by_kind[kidx], v, cd, steps, &mut vb) {
-        Ok(m) => {
-          bits.union_with(&vb);
-          Ok(m)
-        }
-        Err(e) if e.is_fatal() => Err(e),
-        Err(_) => self.union_none::<SILENT, M>(*vspan, v, d, steps),
-      };
-    }
-    let (vbit, mut matched, mut merged) = (1u8 << kidx, None::<M>, EvalBitSet::new());
-    for &(var, _) in self.variant_slice(*vspan).iter().filter(|&&(_, m)| at_limit || ((*all_mask & vbit) != 0 && (m & vbit) != 0)) {
-      let mut vb = EvalBitSet::new();
-      if matched.is_none() {
-        match self.eval_annotated::<true, M, TRACK_OBJ>(var, v, cd, steps, &mut vb) {
-          Ok(m) => {
-            matched = Some(m);
-            merged.union_with(&vb);
-          }
-          Err(e) if e.is_fatal() => return Err(e),
-          Err(_) => {}
-        }
-      } else {
-        match self.eval_annotated::<true, (), TRACK_OBJ>(var, v, cd, steps, &mut vb) {
-          Ok(()) => {
-            if *exclusive {
-              return Err(err_plain::<SILENT>(|| format!("value matched more than one oneOf variant for a {}", v.kind())));
-            }
-            merged.union_with(&vb);
-          }
-          Err(e) if e.is_fatal() => return Err(e),
-          Err(_) => {}
-        }
-      }
-    }
-    if let Some(m) = matched {
-      bits.union_with(&merged);
-      Ok(m)
-    } else {
-      self.union_none::<SILENT, M>(*vspan, v, d, steps)
-    }
-  }
-  fn eval_annotated<const SILENT: bool, M: EvalMode, const TRACK_OBJ: bool>(&self, mut node: u32, val: &ConfigValue, mut d: usize, steps: &mut usize, bits: &mut EvalBitSet) -> Result<M, EvalErr> {
-    use ConfigValue as V;
-    loop {
-      if M::RESOLVE && !self.has_defaults[node as usize] {
-        return self.eval_annotated::<SILENT, (), TRACK_OBJ>(node, val, d, steps, bits).map(|()| M::default());
-      }
-      if d >= MAX_SCHEMA_DEPTH {
-        return Err(EvalErr::Fatal(FatalKind::MaxDepth));
-      }
-      return match (self.nodes[node as usize], val) {
-        (CompiledNode::Object(oid, _), V::Object(entries)) if TRACK_OBJ => {
-          let mut local = EvalBitSet::new();
-          let out = self.eval_object_slow::<SILENT, M, _>(&self.objects[oid as usize], entries, d, steps, &mut local)?;
-          bits.union_with(&local);
-          Ok(out)
-        }
-        (CompiledNode::Tuple(tid), V::Array(arr)) if !TRACK_OBJ => {
-          let (prefix, rest, min, max, unique, cidx) = self.tuples[tid as usize];
-          let (_, ps, mut out) = (check_len::<SILENT>(arr.len(), min, max, "items")?, self.variant_slice(prefix), None::<Vec<ConfigValue>>);
-          let head = if M::RESOLVE { arr.len() } else { arr.len().min(ps.len()) };
-          if head > 0 {
-            consume_steps(steps, head)?;
-            for (i, item) in arr[..head].iter().enumerate() {
-              let Some(n) = ps.get(i).map(|&(n, _)| n).or((rest != NO_IDX).then_some(rest)) else { continue };
-              if !M::RESOLVE {
-                self.eval_val::<SILENT>(n, item, d + 1, steps).map_err(|e| err_idx::<SILENT>(e, i))?;
-              } else if let Some(io) = self.eval_node::<SILENT, Option<ConfigValue>>(n, item, d + 1, steps).map_err(|e| err_idx::<SILENT>(e, i))? {
-                cow_vec(&mut out, arr, arr.len())[i] = io;
-              }
-            }
-          }
-          if !M::RESOLVE && rest != NO_IDX && arr.len() > ps.len() {
-            self.validate_array_items::<SILENT>(rest, &arr[ps.len()..], d, ps.len(), steps)?;
-          }
-          let cur = out.as_deref().unwrap_or(arr);
-          unique.then(|| check_unique::<SILENT>(cur, d, steps)).transpose()?;
-          let mut local = EvalBitSet::new();
-          if rest != NO_IDX {
-            local.set_prefix(cur.len());
-            if cidx != NO_IDX {
-              self.check_contains::<SILENT, ()>(cidx, cur, d, steps, ())?;
-            }
-          } else {
-            local.set_prefix(ps.len().min(cur.len()));
-            if cidx != NO_IDX {
-              self.check_contains::<SILENT, _>(cidx, cur, d, steps, &mut local)?;
-            }
-          }
-          bits.union_with(&local);
-          Ok(M::from_opt(out.map(V::Array)))
-        }
-        (CompiledNode::Optional(inner) | CompiledNode::Ref(inner), _) => {
-          matches!(self.nodes[node as usize], CompiledNode::Ref(_)).then(|| consume_step(steps)).transpose()?;
-          ((node, d) = (inner, d + 1));
-          continue;
-        }
-        (CompiledNode::Union(uid), v) => self.eval_union_annotated::<SILENT, M, TRACK_OBJ>(uid, v, d, steps, bits),
-        (CompiledNode::AllOf(vspan), v) => {
-          consume_step(steps)?;
-          let mut local = EvalBitSet::new();
-          if !M::RESOLVE {
-            self.variant_slice(vspan).iter().try_for_each(|&(var, _)| self.eval_annotated::<SILENT, (), TRACK_OBJ>(var, v, d + 1, steps, &mut local))?;
-            bits.union_with(&local);
+              .try_for_each(|&(var, _)| if !A::ACTIVE { self.eval_val::<SILENT>(var, v, d + 1, steps) } else { self.eval_node_ann::<SILENT, (), A>(var, v, d + 1, steps, &mut local) })?;
+            ann.union_with(&local);
             Ok(M::default())
           } else {
-            let res = self.variant_slice(vspan).iter().try_fold(None::<ConfigValue>, |cur, &(var, _)| {
-              self.eval_annotated::<SILENT, Option<ConfigValue>, TRACK_OBJ>(var, cur.as_ref().unwrap_or(v), d + 1, steps, &mut local).map(|o| o.or(cur))
-            })?;
-            bits.union_with(&local);
+            let res = self
+              .variant_slice(vspan)
+              .iter()
+              .try_fold(None::<ConfigValue>, |cur, &(var, _)| self.eval_node_ann::<SILENT, Option<ConfigValue>, A>(var, cur.as_ref().unwrap_or(v), d + 1, steps, &mut local).map(|o| o.or(cur)))?;
+            ann.union_with(&local);
             Ok(M::from_opt(res))
           }
         }
@@ -1463,17 +1267,21 @@ impl CompiledSchema {
             return Err(EvalErr::Fatal(FatalKind::MaxDepth));
           }
           let (if_n, then_n, else_n) = self.conditionals[ci as usize];
-          let mut if_bits = EvalBitSet::new();
-          match self.eval_annotated::<true, (), TRACK_OBJ>(if_n, v, d + 1, steps, &mut if_bits) {
+          let mut if_bits = A::default();
+          match self.eval_node_ann::<true, (), A>(if_n, v, d + 1, steps, &mut if_bits) {
             Ok(()) => {
               if then_n == NO_IDX {
-                bits.union_with(&if_bits);
+                ann.union_with(&if_bits);
                 return Ok(M::default());
               }
-              let mut then_bits = EvalBitSet::new();
-              let out = self.eval_annotated::<SILENT, M, TRACK_OBJ>(then_n, v, d + 1, steps, &mut then_bits)?;
-              bits.union_with(&if_bits);
-              bits.union_with(&then_bits);
+              if !A::ACTIVE {
+                (node, d) = (then_n, d + 1);
+                continue;
+              }
+              let mut then_bits = A::default();
+              let out = self.eval_node_ann::<SILENT, M, A>(then_n, v, d + 1, steps, &mut then_bits)?;
+              ann.union_with(&if_bits);
+              ann.union_with(&then_bits);
               Ok(out)
             }
             Err(e) if e.is_fatal() => Err(e),
@@ -1498,8 +1306,8 @@ impl CompiledSchema {
             (node, d) = (in_n, d + 1);
             continue;
           }
-          let mut local = EvalBitSet::new();
-          let out = self.eval_annotated::<SILENT, Option<ConfigValue>, TRACK_OBJ>(in_n, v, d + 1, steps, &mut local)?;
+          let mut local = A::default();
+          let out = self.eval_node_ann::<SILENT, Option<ConfigValue>, A>(in_n, v, d + 1, steps, &mut local)?;
           if let Some(V::Object(ref resolved)) = out
             && let Some(added) = resolved.as_slice().get(in_len..)
             && !added.is_empty()
@@ -1509,19 +1317,103 @@ impl CompiledSchema {
               self.check_prop_name::<SILENT>(names_n, k, d + 1, steps)?;
             }
           }
-          bits.union_with(&local);
+          ann.union_with(&local);
           Ok(M::from_opt(out))
         }
-        (CompiledNode::UnevaluatedProperties(in_n, pol), V::Object(_)) if TRACK_OBJ => self.eval_unevaluated_props::<SILENT, M>(in_n, pol, val, d, steps, Some(bits)),
-        (CompiledNode::UnevaluatedItems(in_n, pol), V::Array(_)) if !TRACK_OBJ => self.eval_unevaluated_items::<SILENT, M>(in_n, pol, val, d, steps, Some(bits)),
+        (CompiledNode::Not(inner), v) => {
+          consume_step(steps)?;
+          if d + 1 >= MAX_SCHEMA_DEPTH {
+            return Err(EvalErr::Fatal(FatalKind::MaxDepth));
+          }
+          match self.eval_val::<true>(inner, v, d + 1, steps) {
+            Ok(()) => Err(err_plain::<SILENT>(|| "value matched negated schema".to_owned())),
+            Err(e) if e.is_fatal() => Err(e),
+            Err(_) => Ok(M::default()),
+          }
+        }
+        (CompiledNode::UnevaluatedProperties(in_n, pol), V::Object(_)) => self.eval_unevaluated::<SILENT, M, true>(in_n, pol, val, d, steps, if A::TRACK_OBJ { ann.as_bitset_mut() } else { None }),
+        (CompiledNode::UnevaluatedItems(in_n, pol), V::Array(_)) => self.eval_unevaluated::<SILENT, M, false>(in_n, pol, val, d, steps, if A::TRACK_ARR { ann.as_bitset_mut() } else { None }),
         (CompiledNode::UnevaluatedProperties(in_n, _) | CompiledNode::UnevaluatedItems(in_n, _), _) => {
           consume_step(steps)?;
           (node, d) = (in_n, d + 1);
           continue;
         }
-        _ => self.eval_node::<SILENT, M>(node, val, d, steps),
+        (CompiledNode::UnresolvedRef(sp), _) => Err(EvalErr::Fatal(FatalKind::UnresolvedRef(sp))),
+        (CompiledNode::Limit(node), _) => Err(EvalErr::Fatal(if node { FatalKind::MaxNodes } else { FatalKind::MaxDepth })),
+        (_, got) => Err(err_plain::<SILENT>(|| format!("expected {}, got {}", self.node_name(node), got.kind()))),
       };
     }
+  }
+  #[inline(never)]
+  fn eval_unevaluated<const SILENT: bool, M: EvalMode, const IS_OBJ: bool>(
+    &self, in_n: u32, pol: u32, val: &ConfigValue, d: usize, steps: &mut usize, parent: Option<&mut EvalBitSet>,
+  ) -> Result<M, EvalErr> {
+    consume_step(steps)?;
+    if d + 1 >= MAX_SCHEMA_DEPTH {
+      return Err(EvalErr::Fatal(FatalKind::MaxDepth));
+    }
+    let mut local = Tracked::<IS_OBJ>::default();
+    let mut out = self.eval_node_ann::<SILENT, M, Tracked<IS_OBJ>>(in_n, val, d + 1, steps, &mut local)?.into_opt();
+    let local = &mut local.0;
+    let cur = out.as_ref().unwrap_or(val);
+    let len = if IS_OBJ { cur.as_object().unwrap().len() } else { cur.as_array().unwrap().len() };
+    if pol == NO_IDX {
+      if let Some(i) = local.first_unset(len) {
+        return Err(if IS_OBJ {
+          let k = &cur.as_object().unwrap()[i].0;
+          err_key::<SILENT>(err_plain::<SILENT>(|| format!("unevaluated property \"{k}\" is not allowed")), k)
+        } else {
+          err_idx::<SILENT>(err_plain::<SILENT>(|| format!("unevaluated item at index {i} is not allowed")), i)
+        });
+      }
+    } else if pol == ADDL_OPEN {
+      if parent.is_some() {
+        local.set_prefix(len);
+      }
+    } else {
+      let mut eval_one = |i: usize, v: &ConfigValue, key: Option<&str>| -> Result<Option<ConfigValue>, EvalErr> {
+        if local.get(i) {
+          return Ok(None);
+        }
+        consume_step(steps)?;
+        let map_e = |e| if let Some(k) = key { err_key::<SILENT>(e, k) } else { err_idx::<SILENT>(e, i) };
+        let res = if !M::RESOLVE || !self.has_defaults[pol as usize] {
+          self.eval_val::<SILENT>(pol, v, d + 1, steps).map_err(map_e)?;
+          None
+        } else {
+          self.eval_node::<SILENT, Option<ConfigValue>>(pol, v, d + 1, steps).map_err(map_e)?
+        };
+        local.set(i);
+        Ok(res)
+      };
+      if IS_OBJ {
+        let slice = cur.as_object().unwrap();
+        let mut resolved: Option<Vec<(String, ConfigValue)>> = None;
+        for (i, (k, v)) in slice.iter().enumerate() {
+          if let Some(u) = eval_one(i, v, Some(k))? {
+            cow_vec(&mut resolved, slice, slice.len())[i].1 = u;
+          }
+        }
+        if let Some(entries) = resolved {
+          out = Some(ConfigValue::Object(ConfigObject::from_deduped(entries, None)));
+        }
+      } else {
+        let arr = cur.as_array().unwrap();
+        let mut resolved: Option<Vec<ConfigValue>> = None;
+        for (i, item) in arr.iter().enumerate() {
+          if let Some(u) = eval_one(i, item, None)? {
+            cow_vec(&mut resolved, arr, arr.len())[i] = u;
+          }
+        }
+        if let Some(items) = resolved {
+          out = Some(ConfigValue::Array(items));
+        }
+      }
+    }
+    if let Some(p) = parent {
+      p.union_with(local);
+    }
+    Ok(M::from_opt(out))
   }
 }
 impl SchemaType {

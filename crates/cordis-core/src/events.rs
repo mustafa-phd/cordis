@@ -1448,6 +1448,13 @@ struct ShardState {
   has_snap: bool,
 }
 
+fn bump_even_version(atom: &AtomicU64, mask: u64, flag_mask: u64) {
+  _ = atom.try_update(Ordering::Release, Ordering::Relaxed, |v| {
+    let next = (v & mask).wrapping_add(2) & (mask & !1);
+    Some((v & flag_mask) | if next == 0 { 2 } else { next })
+  });
+}
+
 #[repr(align(64))]
 #[repr(C)]
 struct EventShard {
@@ -1482,10 +1489,7 @@ impl EventShard {
     }
   }
   fn bump_version(&self) {
-    _ = self.version.try_update(Ordering::Release, Ordering::Relaxed, |v| {
-      let next = (v & VERSION_MASK).wrapping_add(2) & (VERSION_MASK & !1);
-      Some((v & ALL_FLAG_BITS) | if next == 0 { 2 } else { next })
-    });
+    bump_even_version(&self.version, VERSION_MASK, ALL_FLAG_BITS);
   }
   fn set_version_bit(&self, bit: u64, active: bool) {
     if active {
@@ -1967,10 +1971,7 @@ impl WildcardRegistry {
     }
   }
   fn mark_clean_version(&self) {
-    _ = self.version.try_update(Ordering::Release, Ordering::Relaxed, |v| {
-      let next = v.wrapping_add(2) & !1;
-      Some(if next == 0 { 2 } else { next })
-    });
+    bump_even_version(&self.version, !0, 0);
   }
   fn mark_dirty(&self) {
     if (self.version.load(Ordering::Relaxed) & 1) == 0 {
@@ -2082,6 +2083,10 @@ impl WildcardRegistry {
     self.bump_epochs(is_sync, true);
     warn
   }
+  fn finish_remove(&self, has_sync: bool) {
+    self.bump_epochs(has_sync, true);
+    self.clear_resolve_cache(has_sync, true);
+  }
   fn remove_items(&self, items: &[(&WildcardKey, i32, &HookEntry)]) -> bool {
     let has_sync = items.iter().any(|(_, _, e)| (e.handler.wild_bits() & 1) != 0);
     let (hit, old_snap) = {
@@ -2100,8 +2105,7 @@ impl WildcardRegistry {
     };
     drop(old_snap);
     if hit {
-      self.bump_epochs(has_sync, true);
-      self.clear_resolve_cache(has_sync, true);
+      self.finish_remove(has_sync);
     }
     hit
   }
@@ -2126,9 +2130,7 @@ impl WildcardRegistry {
     };
     drop(old_snap);
     if !removed.is_empty() {
-      let has_sync = removed.iter().any(|e| (e.handler.wild_bits() & 1) != 0);
-      self.bump_epochs(has_sync, true);
-      self.clear_resolve_cache(has_sync, true);
+      self.finish_remove(removed.iter().any(|e| (e.handler.wild_bits() & 1) != 0));
     }
     removed
   }
@@ -2728,6 +2730,18 @@ impl EventBus {
       },
     }
   }
+  #[inline(always)]
+  #[allow(clippy::too_many_arguments)]
+  fn run_fast_auto<const STOPPABLE: bool, F, S>(
+    name: &str, snap: &HookSnap, bus_disp_ep: &AtomicU64, scope: &Scope, fns: &[F], state: &mut S, allows: impl FnMut(&HookEntry, &S) -> bool, call: impl FnMut(&F, &mut S) -> Option<Box<ErrMsg>>,
+    stopped: impl Fn(&S) -> bool,
+  ) -> Result<usize, Box<AggregateError>> {
+    if snap.all_unscoped() {
+      Self::run_fast_many::<false, STOPPABLE, _, _>(name, snap, bus_disp_ep, scope, fns, state, allows, call, stopped)
+    } else {
+      Self::run_fast_many::<true, STOPPABLE, _, _>(name, snap, bus_disp_ep, scope, fns, state, allows, call, stopped)
+    }
+  }
   #[inline(never)]
   #[allow(clippy::too_many_arguments)]
   fn run_fast_many<const SCOPED: bool, const STOPPABLE: bool, F, S>(
@@ -3005,23 +3019,15 @@ impl EventBus {
     mut errors: Option<Box<ErrList>>,
   ) -> Result<Result<(), Box<AggregateError>>, Box<SeqPending<P>>> {
     let (all_unscoped, target_scope, snap_ep, len) = (snap.all_unscoped(), scope.0.as_slice(), snap.dispose_epoch(), fast.len());
-    if start_idx < len {
-      let last = len - 1;
-      for (off, f) in fast[start_idx..last].iter().enumerate() {
-        let i = start_idx + off;
-        if Self::fast_entry_eligible(snap, shard_ep, all_unscoped, target_scope, snap_ep, i, payload.as_ref()) {
-          match f(Arc::clone(&payload), cx) {
-            PollStep::Ready(Ok(())) => {}
-            PollStep::Ready(Err(e)) => Self::push_err(&mut errors, e),
-            PollStep::Pending(fut) => return Err(Box::new((Arc::clone(snap), i + 1, Some(payload), fut, errors))),
-          }
-        }
-      }
-      if Self::fast_entry_eligible(snap, shard_ep, all_unscoped, target_scope, snap_ep, last, payload.as_ref()) {
-        match fast[last](payload, cx) {
+    let mut payload = Some(payload);
+    for (off, f) in fast[start_idx..].iter().enumerate() {
+      let i = start_idx + off;
+      if Self::fast_entry_eligible(snap, shard_ep, all_unscoped, target_scope, snap_ep, i, payload.as_deref().unwrap()) {
+        let p_arg = if i + 1 == len { payload.take().unwrap() } else { Arc::clone(payload.as_ref().unwrap()) };
+        match f(p_arg, cx) {
           PollStep::Ready(Ok(())) => {}
           PollStep::Ready(Err(e)) => Self::push_err(&mut errors, e),
-          PollStep::Pending(fut) => return Err(Box::new((Arc::clone(snap), len, None, fut, errors))),
+          PollStep::Pending(fut) => return Err(Box::new((Arc::clone(snap), i + 1, payload, fut, errors))),
         }
       }
     }
@@ -3902,11 +3908,7 @@ impl<E: EventKey<Mode = SyncMode>> SyncDispatch<E> for SyncModeDispatch {
     }
     let allows = |h: &HookEntry, _: &()| TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() || h.allows_payload(payload);
     let call = |f: &TypedSyncEmit<E::Payload>, _: &mut ()| f(payload);
-    Some(if snap.all_unscoped() {
-      EventBus::run_fast_many::<false, false, _, _>(E::NAME, snap, &shard.dispose_epoch, scope, fast.as_slice(), &mut (), allows, call, |_| false)
-    } else {
-      EventBus::run_fast_many::<true, false, _, _>(E::NAME, snap, &shard.dispose_epoch, scope, fast.as_slice(), &mut (), allows, call, |_| false)
-    })
+    Some(EventBus::run_fast_auto::<false, _, _>(E::NAME, snap, &shard.dispose_epoch, scope, fast.as_slice(), &mut (), allows, call, |_| false))
   }
   #[cold]
   #[inline(never)]
@@ -3976,11 +3978,7 @@ impl<E: EventKey<Mode = MutSyncMode>> SyncDispatch<E> for MutSyncModeDispatch {
     let allows = |h: &HookEntry, s: &(&mut E::Payload, EventControl)| TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() || h.allows_payload(&*s.0);
     let call = |f: &TypedMutSyncEmit<E::Payload>, s: &mut (&mut E::Payload, EventControl)| f(s.0, &mut s.1);
     let stopped = |s: &(&mut E::Payload, EventControl)| s.1.is_propagation_stopped();
-    let res = if snap.all_unscoped() {
-      EventBus::run_fast_many::<false, true, _, _>(E::NAME, snap, &shard.dispose_epoch, scope, fast.as_slice(), &mut state, allows, call, stopped)
-    } else {
-      EventBus::run_fast_many::<true, true, _, _>(E::NAME, snap, &shard.dispose_epoch, scope, fast.as_slice(), &mut state, allows, call, stopped)
-    };
+    let res = EventBus::run_fast_auto::<true, _, _>(E::NAME, snap, &shard.dispose_epoch, scope, fast.as_slice(), &mut state, allows, call, stopped);
     Some(res.map(|_| usize::from(state.1.is_propagation_stopped())))
   }
   #[cold]

@@ -330,45 +330,54 @@ impl InitCoordinator {
   }
 }
 
-struct LazySlot {
-  value: OnceLock<AnyArc>,
-  factory: Box<LazyFactoryFn>,
+struct FactorySlot<F: ?Sized> {
+  factory: Box<F>,
   binding_id: u64,
   name: Arc<str>,
   provider_ctx: Context,
 }
-impl LazySlot {
+impl<F: ?Sized> FactorySlot<F> {
+  fn new(factory: Box<F>, binding_id: u64, name: Arc<str>, provider_ctx: Context) -> Self {
+    Self { factory, binding_id, name, provider_ctx }
+  }
+  fn scope_store<'a>(&self, ctx: &'a Context) -> Result<&'a ScopeStore, CoreError> {
+    ctx.inner.scoped_instances.as_deref().ok_or_else(|| CoreError::custom(format!("scoped service \"{}\" requires a child scope (call Context::with_child_scope)", self.name)))
+  }
+}
+
+struct LazySlot<F: ?Sized> {
+  value: OnceLock<AnyArc>,
+  slot: FactorySlot<F>,
+}
+impl<F: ?Sized> LazySlot<F> {
+  fn new(factory: Box<F>, binding_id: u64, name: Arc<str>, provider_ctx: Context) -> Self {
+    Self { value: OnceLock::new(), slot: FactorySlot::new(factory, binding_id, name, provider_ctx) }
+  }
+}
+impl LazySlot<LazyFactoryFn> {
   fn get_or_init(&self, coord: &InitCoordinator) -> Result<AnyArc, CoreError> {
     coord.run_once(
-      self.binding_id,
-      &self.name,
-      self.provider_ctx.fiber(),
+      self.slot.binding_id,
+      &self.slot.name,
+      self.slot.provider_ctx.fiber(),
       || self.value.get().map(Arc::clone),
-      || crate::utils::catch_sync(&self.name, || (self.factory)(&self.provider_ctx)),
+      || crate::utils::catch_sync(&self.slot.name, || (self.slot.factory)(&self.slot.provider_ctx)),
       |val| _ = self.value.set(Arc::clone(val)),
     )
   }
 }
-
-struct AsyncLazySlot {
-  value: OnceLock<AnyArc>,
-  factory: Box<AsyncFactoryFn>,
-  binding_id: u64,
-  name: Arc<str>,
-  provider_ctx: Context,
-}
-impl AsyncLazySlot {
-  async fn get_or_init(&self, coord: &AsyncInitCoordinator) -> Result<AnyArc, CoreError> {
+impl LazySlot<AsyncFactoryFn> {
+  async fn get_or_init_async(&self, coord: &AsyncInitCoordinator) -> Result<AnyArc, CoreError> {
     if let Some(val) = self.value.get() {
       return Ok(Arc::clone(val));
     }
     coord
       .run_once(
-        (0, self.binding_id),
-        &self.name,
-        self.provider_ctx.fiber(),
+        (0, self.slot.binding_id),
+        &self.slot.name,
+        self.slot.provider_ctx.fiber(),
         || self.value.get().map(Arc::clone),
-        || catch_async_res(&self.name, || (self.factory)(self.provider_ctx.clone())),
+        || catch_async_res(&self.slot.name, || (self.slot.factory)(self.slot.provider_ctx.clone())),
         |val| _ = self.value.set(Arc::clone(val)),
       )
       .await
@@ -379,13 +388,7 @@ thread_local! {
   static TRANSIENT_STACK: RefCell<Vec<(u64, Arc<str>)>> = const { RefCell::new(Vec::new()) };
 }
 
-struct TransientSlot {
-  factory: Box<LazyFactoryFn>,
-  binding_id: u64,
-  name: Arc<str>,
-  provider_ctx: Context,
-}
-impl TransientSlot {
+impl FactorySlot<LazyFactoryFn> {
   fn create(&self) -> Result<AnyArc, CoreError> {
     let pushed = TRANSIENT_STACK.try_with(|stack| {
       let mut s = stack.borrow_mut();
@@ -408,19 +411,19 @@ impl TransientSlot {
     }));
     crate::utils::catch_sync(&self.name, || (self.factory)(&self.provider_ctx))
   }
+  fn get_or_init_scoped(&self, ctx: &Context) -> Result<AnyArc, CoreError> {
+    self.scope_store(ctx)?.get_or_init(ctx, self)
+  }
 }
 
-struct AsyncTransientSlot {
-  factory: Box<AsyncFactoryFn>,
-  binding_id: u64,
-  name: Arc<str>,
-  provider_ctx: Context,
-}
-impl AsyncTransientSlot {
-  async fn create(&self) -> Result<AnyArc, CoreError> {
+impl FactorySlot<AsyncFactoryFn> {
+  async fn create_async(&self) -> Result<AnyArc, CoreError> {
     let caller_chain = ASYNC_RESOLVE_CHAIN.try_with(Clone::clone).unwrap_or_default();
     let chain = next_async_chain_from(&caller_chain, (0, self.binding_id), &self.name, self.provider_ctx.fiber())?;
     ASYNC_RESOLVE_CHAIN.scope(chain, catch_async_res(&self.name, || (self.factory)(self.provider_ctx.clone()))).await
+  }
+  async fn get_or_init_scoped_async(&self, ctx: &Context, coord: &AsyncInitCoordinator) -> Result<AnyArc, CoreError> {
+    self.scope_store(ctx)?.get_or_init_async(ctx, self, coord).await
   }
 }
 
@@ -440,7 +443,7 @@ impl ScopeStore {
   fn inner(&self) -> &ScopeStoreInner {
     self.state.get_or_init(|| Box::new(ScopeStoreInner::default()))
   }
-  fn get_or_init(&self, ctx: &Context, slot: &ScopedSlot) -> Result<AnyArc, CoreError> {
+  fn get_or_init(&self, ctx: &Context, slot: &FactorySlot<LazyFactoryFn>) -> Result<AnyArc, CoreError> {
     let inner = self.inner();
     inner.sync_coord.run_once(
       slot.binding_id,
@@ -454,7 +457,7 @@ impl ScopeStore {
       |val| _ = write(&inner.instances).insert(slot.binding_id, Arc::clone(val)),
     )
   }
-  async fn get_or_init_async(&self, ctx: &Context, slot: &AsyncScopedSlot, coord: &AsyncInitCoordinator) -> Result<AnyArc, CoreError> {
+  async fn get_or_init_async(&self, ctx: &Context, slot: &FactorySlot<AsyncFactoryFn>, coord: &AsyncInitCoordinator) -> Result<AnyArc, CoreError> {
     let inner = self.inner();
     if let Some(val) = read(&inner.instances).get(&slot.binding_id).cloned() {
       return Ok(val);
@@ -472,36 +475,6 @@ impl ScopeStore {
         |val| _ = write(&inner.instances).insert(slot.binding_id, Arc::clone(val)),
       )
       .await
-  }
-}
-
-struct ScopedSlot {
-  factory: Box<LazyFactoryFn>,
-  binding_id: u64,
-  name: Arc<str>,
-  provider_ctx: Context,
-}
-impl ScopedSlot {
-  fn get_or_init(&self, ctx: &Context) -> Result<AnyArc, CoreError> {
-    let Some(store) = ctx.inner.scoped_instances.as_deref() else {
-      return Err(CoreError::custom(format!("scoped service \"{}\" requires a child scope (call Context::with_child_scope)", self.name)));
-    };
-    store.get_or_init(ctx, self)
-  }
-}
-
-struct AsyncScopedSlot {
-  factory: Box<AsyncFactoryFn>,
-  binding_id: u64,
-  name: Arc<str>,
-  provider_ctx: Context,
-}
-impl AsyncScopedSlot {
-  async fn get_or_init(&self, ctx: &Context, coord: &AsyncInitCoordinator) -> Result<AnyArc, CoreError> {
-    let Some(store) = ctx.inner.scoped_instances.as_deref() else {
-      return Err(CoreError::custom(format!("scoped service \"{}\" requires a child scope (call Context::with_child_scope)", self.name)));
-    };
-    store.get_or_init_async(ctx, self, coord).await
   }
 }
 
@@ -542,18 +515,22 @@ impl BindingChain {
 #[derive(Clone)]
 enum SlotData {
   Eager(AnyArc),
-  Lazy(Arc<LazySlot>),
-  Transient(Arc<TransientSlot>),
-  Scoped(Arc<ScopedSlot>),
-  AsyncLazy(Arc<AsyncLazySlot>),
-  AsyncTransient(Arc<AsyncTransientSlot>),
-  AsyncScoped(Arc<AsyncScopedSlot>),
+  Lazy(Arc<LazySlot<LazyFactoryFn>>),
+  Transient(Arc<FactorySlot<LazyFactoryFn>>),
+  Scoped(Arc<FactorySlot<LazyFactoryFn>>),
+  AsyncLazy(Arc<LazySlot<AsyncFactoryFn>>),
+  AsyncTransient(Arc<FactorySlot<AsyncFactoryFn>>),
+  AsyncScoped(Arc<FactorySlot<AsyncFactoryFn>>),
   Alias { target: Arc<str>, target_hash: u64, target_realm: RealmId },
 }
 impl SlotData {
   #[inline(always)]
   fn is_deferred(&self) -> bool {
     matches!(self, Self::Lazy(_) | Self::Transient(_) | Self::Scoped(_) | Self::AsyncLazy(_) | Self::AsyncTransient(_) | Self::AsyncScoped(_))
+  }
+  #[inline(always)]
+  fn defers_check(&self) -> bool {
+    matches!(self, Self::Scoped(_) | Self::AsyncLazy(_) | Self::AsyncTransient(_) | Self::AsyncScoped(_))
   }
 }
 enum SlotSource {
@@ -782,21 +759,17 @@ impl ServiceRegistryInner {
       SlotData::Eager(v) => Ok(Some(v)),
       SlotData::Lazy(lazy) => self.materialize_slot(binding, &lazy).map(Some),
       SlotData::Transient(transient) => transient.create().map(Some),
-      SlotData::Scoped(scoped) => scoped.get_or_init(ctx).map(Some),
+      SlotData::Scoped(scoped) => scoped.get_or_init_scoped(ctx).map(Some),
       SlotData::AsyncLazy(_) | SlotData::AsyncTransient(_) | SlotData::AsyncScoped(_) => Err(CoreError::AsyncResolutionRequired(binding.name.as_ref().to_owned())),
       SlotData::Alias { .. } => Ok(None),
     }
   }
   async fn materialize_data_async(&self, ctx: &Context, binding: &Arc<ServiceBinding>, data: SlotData) -> Result<Option<AnyArc>, CoreError> {
     match data {
-      SlotData::Eager(v) => Ok(Some(v)),
-      SlotData::Lazy(lazy) => self.materialize_slot(binding, &lazy).map(Some),
-      SlotData::Transient(transient) => transient.create().map(Some),
-      SlotData::Scoped(scoped) => scoped.get_or_init(ctx).map(Some),
       SlotData::AsyncLazy(lazy) => self.materialize_async_slot(binding, &lazy).await.map(Some),
-      SlotData::AsyncTransient(transient) => transient.create().await.map(Some),
-      SlotData::AsyncScoped(scoped) => scoped.get_or_init(ctx, &self.async_coord).await.map(Some),
-      SlotData::Alias { .. } => Ok(None),
+      SlotData::AsyncTransient(transient) => transient.create_async().await.map(Some),
+      SlotData::AsyncScoped(scoped) => scoped.get_or_init_scoped_async(ctx, &self.async_coord).await.map(Some),
+      sync => self.materialize_data(ctx, binding, sync),
     }
   }
   pub(super) fn lookup_slot(&self, name: &str, realm: RealmId, check_ctx: &Context, strict: bool) -> Option<BindingChain> {
@@ -1011,24 +984,19 @@ impl ServiceRegistryInner {
     };
     let promoted = old.is_some();
     drop(old);
-    if promoted {
-      let deps = self.collect_dependent_aliases(&binding.name, binding.realm);
-      binding
-        .ctx
-        .fiber()
-        .is_ready()
-        .then(|| deps.iter().filter(|a| a.binding.ctx.fiber().is_ready()).for_each(|a| self.notify_single_service_change(&a.binding.ctx, &a.binding.name, a.binding.realm, None, Vec::new())));
+    if promoted && binding.ctx.fiber().is_ready() {
+      self.notify_service_change(&binding.ctx, &binding.name, binding.realm);
     }
   }
   #[cold]
-  fn materialize_slot(&self, binding: &Arc<ServiceBinding>, lazy: &LazySlot) -> Result<AnyArc, CoreError> {
+  fn materialize_slot(&self, binding: &Arc<ServiceBinding>, lazy: &LazySlot<LazyFactoryFn>) -> Result<AnyArc, CoreError> {
     let val = lazy.get_or_init(&self.lazy_coord)?;
     self.promote_lazy_slot(binding, &val);
     Ok(val)
   }
   #[cold]
-  async fn materialize_async_slot(&self, binding: &Arc<ServiceBinding>, lazy: &AsyncLazySlot) -> Result<AnyArc, CoreError> {
-    let val = lazy.get_or_init(&self.async_coord).await?;
+  async fn materialize_async_slot(&self, binding: &Arc<ServiceBinding>, lazy: &LazySlot<AsyncFactoryFn>) -> Result<AnyArc, CoreError> {
+    let val = lazy.get_or_init_async(&self.async_coord).await?;
     self.promote_lazy_slot(binding, &val);
     Ok(val)
   }
@@ -1133,7 +1101,7 @@ impl ServiceRegistryInner {
       let Some(e) = e_guard.as_deref().filter(|e| is_vis(e)) else { return Ok(None) };
       match &e.data {
         SlotData::Eager(val) => return on_found(&e.binding, None, Some(val), e.check, e.typed_key, None).map(Some),
-        d if d.is_deferred() && allow_unmaterialized_lazy && e.check.is_none() => {
+        d if allow_unmaterialized_lazy && d.is_deferred() && (e.check.is_none() || d.defers_check()) => {
           return on_found(&e.binding, None, None, None, e.typed_key, Some(false)).map(Some);
         }
         _ => (Arc::clone(&e.binding), e.data.clone(), e.check, e.typed_key),
@@ -1146,7 +1114,7 @@ impl ServiceRegistryInner {
         on_found(&binding, None, Some(&val), check, typed_key, None).map(Some)
       }
       SlotData::Scoped(scoped) => {
-        let val = scoped.get_or_init(ctx)?;
+        let val = scoped.get_or_init_scoped(ctx)?;
         on_found(&binding, None, Some(&val), check, typed_key, None).map(Some)
       }
       SlotData::AsyncLazy(_) | SlotData::AsyncTransient(_) | SlotData::AsyncScoped(_) => Err(CoreError::AsyncResolutionRequired(binding.name.as_ref().to_owned())),
@@ -1157,7 +1125,7 @@ impl ServiceRegistryInner {
           Err(Some(cycle)) => return Err(CoreError::CircularDependency { component: Some(ctx.fiber().name()), cycle }),
         };
         let target_b = Arc::clone(chain.terminal());
-        if allow_unmaterialized_lazy && td.is_deferred() && checks.1 == 0 {
+        if allow_unmaterialized_lazy && td.is_deferred() && (checks.1 == 0 || td.defers_check()) {
           return on_found(&target_b, Some(chain), None, None, typed_key, Some(true)).map(Some);
         }
         let Some(val) = self.materialize_data(ctx, &target_b, td)? else { return Ok(None) };
@@ -1169,23 +1137,57 @@ impl ServiceRegistryInner {
       SlotData::Eager(val) => on_found(&binding, None, Some(&val), check, typed_key, None).map(Some),
     }
   }
+  #[inline(always)]
+  fn lookup_typed_and_cache(&self, ctx: &Context, si: usize, l: SlotLookup<'_>) -> Option<Option<(AnyArc, Option<ValueCheckFn>)>> {
+    let tid = l.2?;
+    self.with_typed_entry(si, tid, l.3, |e, ver| {
+      if !provider_visible_to(e.2, &e.6, ctx) {
+        return None;
+      }
+      let fast_weak = (e.2 && e.4.is_none() && self.by_type[si].ver.load(Ordering::Acquire) == ver).then(|| (ver, Arc::downgrade(&e.3)));
+      self.populate_tls_cache(l, tid, si, fast_weak);
+      Some((Arc::clone(&e.3), e.4))
+    })
+  }
+  #[inline]
+  fn cache_slow_typed(&self, si: usize, l: SlotLookup<'_>, typed_key: Option<TypeId>, slow_alias: Option<bool>) {
+    if let Some(via_alias) = slow_alias
+      && let Some(tid) = l.2.filter(|&t| typed_key == Some(t) && (!via_alias || self.by_type[si].map.load().get(&(t, l.3)).is_some_and(|c| c.load().is_some())))
+    {
+      self.populate_tls_cache(l, tid, si, None);
+    }
+  }
+  #[inline(always)]
+  #[allow(clippy::type_complexity)]
+  fn prepare_slot_lookup(&self, ctx: &Context, name: &str, name_hash: u64) -> Result<(RealmId, (u64, u64, u64, bool), Option<Fiber>), CoreError> {
+    if ctx.inner.is_root_fiber {
+      return Ok((if ctx.inner.isolate_id == 0 { RealmId::SHARED } else { ctx.realm_id(name) }, (0, 0, 0, false), None));
+    }
+    let ((realm, iso_ver), (struct_ep, svc_ep)) = (ctx.realm_and_version(name), ctx.inner.root.adm_epochs(name_hash));
+    let adm = resolve_admission(ctx, name, realm, iso_ver);
+    let (af, opt) = adm.as_ref(ctx.fiber()).ok_or_else(|| CoreError::NotInjected(name.to_owned()))?;
+    if af.is_some_and(|f_adm| !opt && !f_adm.is_active_or_unloading()) {
+      return Err(CoreError::InactiveContext(name.to_owned()));
+    }
+    Ok((realm, adm.tls_cache_meta(ctx.fiber().id(), struct_ep, svc_ep), af.cloned()))
+  }
+  fn resolve_bound_dep(af: Option<&Fiber>, name: &str, realm: RealmId) -> Result<(Arc<ServiceBinding>, SlotData, Option<ValueCheckFn>), CoreError> {
+    let miss = || CoreError::NotProvided(name.to_owned());
+    let bound = af.and_then(|af| read(&af.inner.data).dependencies.get(name, realm).map(|c| Arc::clone(c.terminal()))).ok_or_else(miss)?;
+    let (slot, chk) = {
+      let val = read(&bound.val);
+      match &val.0 {
+        SlotData::Alias { .. } => return Err(miss()),
+        other => (other.clone(), val.2),
+      }
+    };
+    Ok((bound, slot, chk))
+  }
   #[inline]
   fn with_slot_and_cache<R>(&self, ctx: &Context, l: SlotLookup<'_>, f: impl FnOnce(&AnyArc, Option<ValueCheckFn>) -> Result<R, CoreError>) -> Result<Option<R>, CoreError> {
     let si = self.shard_idx(l.1, l.3);
-    if let Some(tid) = l.2
-      && let Some(hit) = self.with_typed_entry(si, tid, l.3, |e, ver| {
-        if !provider_visible_to(e.2, &e.6, ctx) {
-          return None;
-        }
-        let fast_weak = (e.2 && e.4.is_none() && self.by_type[si].ver.load(Ordering::Acquire) == ver).then(|| (ver, Arc::downgrade(&e.3)));
-        self.populate_tls_cache(l, tid, si, fast_weak);
-        Some((Arc::clone(&e.3), e.4))
-      })
-    {
-      return match hit {
-        Some((val, chk)) => f(&val, chk).map(Some),
-        None => Ok(None),
-      };
+    if let Some(hit) = self.lookup_typed_and_cache(ctx, si, l) {
+      return hit.map(|(val, chk)| f(&val, chk)).transpose();
     }
     self.resolve_named_slot(
       ctx,
@@ -1195,71 +1197,28 @@ impl ServiceRegistryInner {
       false,
       |e| provider_visible_to(e.provider_is_root, &e.provider, ctx),
       |_, _, val, chk, typed_key, slow_alias| {
-        if let Some(via_alias) = slow_alias
-          && let Some(tid) = l.2.filter(|&t| typed_key == Some(t) && (!via_alias || self.by_type[si].map.load().get(&(t, l.3)).is_some_and(|c| c.load().is_some())))
-        {
-          self.populate_tls_cache(l, tid, si, None);
-        }
+        self.cache_slow_typed(si, l, typed_key, slow_alias);
         f(val.ok_or_else(|| CoreError::NotProvided(l.0.to_owned()))?, chk)
       },
     )
   }
   #[inline]
   fn resolve_slot_hashed<R>(&self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>, f: impl FnOnce(&AnyArc, Option<ValueCheckFn>) -> Result<R, CoreError>) -> Result<R, CoreError> {
-    let (iso_id, miss) = (ctx.inner.isolate_id, || CoreError::NotProvided(name.to_owned()));
-    if ctx.inner.is_root_fiber {
-      return self.with_slot_and_cache(ctx, (name, name_hash, typed, if iso_id == 0 { RealmId::SHARED } else { ctx.realm_id(name) }, iso_id, (0, 0, 0, false)), f)?.ok_or_else(miss);
-    }
-    let ((realm, iso_ver), (struct_ep, svc_ep)) = (ctx.realm_and_version(name), ctx.inner.root.adm_epochs(name_hash));
-    let adm = resolve_admission(ctx, name, realm, iso_ver);
-    let (af, opt) = adm.as_ref(ctx.fiber()).ok_or_else(|| CoreError::NotInjected(name.to_owned()))?;
-    if af.is_some_and(|f_adm| !opt && !f_adm.is_active_or_unloading()) {
-      return Err(CoreError::InactiveContext(name.to_owned()));
-    }
+    let (realm, tls_meta, af) = self.prepare_slot_lookup(ctx, name, name_hash)?;
+    let miss = || CoreError::NotProvided(name.to_owned());
     let mut f = Some(f);
-    if let Some(res) =
-      self.with_slot_and_cache(ctx, (name, name_hash, typed, realm, iso_id, adm.tls_cache_meta(ctx.fiber().id(), struct_ep, svc_ep)), |val, chk| f.take().ok_or_else(miss)?(val, chk))?
-    {
+    if let Some(res) = self.with_slot_and_cache(ctx, (name, name_hash, typed, realm, ctx.inner.isolate_id, tls_meta), |val, chk| f.take().ok_or_else(miss)?(val, chk))? {
       return Ok(res);
     }
-    let bound = af.and_then(|af| read(&af.inner.data).dependencies.get(name, realm).map(|c| Arc::clone(c.terminal()))).ok_or_else(miss)?;
-    let (slot, chk) = {
-      let val = read(&bound.val);
-      match &val.0 {
-        SlotData::Eager(v) => return f.ok_or_else(miss)?(v, val.2),
-        SlotData::Alias { .. } => return Err(miss()),
-        other => (other.clone(), val.2),
-      }
-    };
+    let (bound, slot, chk) = Self::resolve_bound_dep(af.as_ref(), name, realm)?;
     let Some(val) = self.materialize_data(ctx, &bound, slot)? else { return Err(miss()) };
     f.ok_or_else(miss)?(&val, chk)
   }
   async fn resolve_slot_hashed_async<T: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>) -> Result<Scoped<T>, CoreError> {
-    let (iso_id, miss) = (ctx.inner.isolate_id, || CoreError::NotProvided(name.to_owned()));
-    let (realm, tls_meta, af_opt) = if ctx.inner.is_root_fiber {
-      (if iso_id == 0 { RealmId::SHARED } else { ctx.realm_id(name) }, (0, 0, 0, false), None)
-    } else {
-      let ((realm, iso_ver), (struct_ep, svc_ep)) = (ctx.realm_and_version(name), ctx.inner.root.adm_epochs(name_hash));
-      let adm = resolve_admission(ctx, name, realm, iso_ver);
-      let (af, opt) = adm.as_ref(ctx.fiber()).ok_or_else(|| CoreError::NotInjected(name.to_owned()))?;
-      if af.is_some_and(|f_adm| !opt && !f_adm.is_active_or_unloading()) {
-        return Err(CoreError::InactiveContext(name.to_owned()));
-      }
-      (realm, adm.tls_cache_meta(ctx.fiber().id(), struct_ep, svc_ep), af.cloned())
-    };
-    let l: SlotLookup<'_> = (name, name_hash, typed, realm, iso_id, tls_meta);
+    let (realm, tls_meta, af_opt) = self.prepare_slot_lookup(ctx, name, name_hash)?;
+    let (miss, l) = (|| CoreError::NotProvided(name.to_owned()), (name, name_hash, typed, realm, ctx.inner.isolate_id, tls_meta));
     let si = self.shard_idx(name_hash, realm);
-    if let Some(tid) = typed
-      && let Some(hit) = self.with_typed_entry(si, tid, realm, |e, ver| {
-        if !provider_visible_to(e.2, &e.6, ctx) {
-          return None;
-        }
-        let fast_weak = (e.2 && e.4.is_none() && self.by_type[si].ver.load(Ordering::Acquire) == ver).then(|| (ver, Arc::downgrade(&e.3)));
-        self.populate_tls_cache(l, tid, si, fast_weak);
-        Some((Arc::clone(&e.3), e.4))
-      })
-      && let Some((val, chk)) = hit
-    {
+    if let Some(Some((val, chk))) = self.lookup_typed_and_cache(ctx, si, l) {
       return Self::check_and_apply::<T, _>(ctx, name, &val, chk, |v, _| Self::to_scoped::<T>(ctx, name, v))?;
     }
     let loaded = {
@@ -1286,22 +1245,11 @@ impl ServiceRegistryInner {
         other => self.materialize_data_async(ctx, &binding, other).await?.map(|v| (v, check, None)),
       };
       if let Some((val, chk, slow_alias)) = resolved {
-        if let Some(via_alias) = slow_alias
-          && let Some(tid) = typed.filter(|&t| typed_key == Some(t) && (!via_alias || self.by_type[si].map.load().get(&(t, realm)).is_some_and(|c| c.load().is_some())))
-        {
-          self.populate_tls_cache(l, tid, si, None);
-        }
+        self.cache_slow_typed(si, l, typed_key, slow_alias);
         return Self::check_and_apply::<T, _>(ctx, name, &val, chk, |v, _| Self::to_scoped::<T>(ctx, name, v))?;
       }
     }
-    let bound = af_opt.and_then(|af| read(&af.inner.data).dependencies.get(name, realm).map(|c| Arc::clone(c.terminal()))).ok_or_else(miss)?;
-    let (slot, chk) = {
-      let val = read(&bound.val);
-      match &val.0 {
-        SlotData::Alias { .. } => return Err(miss()),
-        other => (other.clone(), val.2),
-      }
-    };
+    let (bound, slot, chk) = Self::resolve_bound_dep(af_opt.as_ref(), name, realm)?;
     let Some(val) = self.materialize_data_async(ctx, &bound, slot).await? else { return Err(miss()) };
     Self::check_and_apply::<T, _>(ctx, name, &val, chk, |v, _| Self::to_scoped::<T>(ctx, name, v))?
   }
@@ -1358,40 +1306,40 @@ impl ServiceRegistryInner {
   }
 }
 
+fn box_sync_factory<T: Any + Send + Sync + 'static, F: Fn(&Context) -> Result<Arc<T>, CoreError> + Send + Sync + 'static>(factory: F) -> Box<LazyFactoryFn> {
+  Box::new(move |ctx| factory(ctx).map(|v| v as AnyArc))
+}
+fn box_async_factory<T: Any + Send + Sync + 'static, F: Fn(Context) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<Arc<T>, CoreError>> + Send + 'static>(
+  factory: F,
+) -> Box<AsyncFactoryFn> {
+  Box::new(move |ctx| {
+    let fut = factory(ctx);
+    Box::pin(async move { fut.await.map(|v| v as AnyArc) })
+  })
+}
+
 macro_rules! impl_provide_factory {
   ($(($typed:ident, $named:ident, $variant:ident)),+ $(,)?) => {
     $(
       pub fn $typed<S: Service, F: Fn(&Context) -> Result<Arc<S>, CoreError> + Send + Sync + 'static>(&self, factory: F) -> Result<Disposable, CoreError> {
-        self.provide_typed::<S>(SlotSource::$variant(Box::new(move |ctx| factory(ctx).map(|v| v as AnyArc))))
+        self.provide_typed::<S>(SlotSource::$variant(box_sync_factory(factory)))
       }
       pub fn $named<T: Any + Send + Sync + 'static, F: Fn(&Context) -> Result<Arc<T>, CoreError> + Send + Sync + 'static>(
         &self, name: impl Into<String>, factory: F,
       ) -> Result<Disposable, CoreError> {
-        self.provide_slot(Arc::from(name.into()), None, SlotSource::$variant(Box::new(move |ctx| factory(ctx).map(|v| v as AnyArc))), None, true)
+        self.provide_slot(Arc::from(name.into()), None, SlotSource::$variant(box_sync_factory(factory)), None, true)
       }
     )+
   };
   (async: $(($typed:ident, $named:ident, $variant:ident)),+ $(,)?) => {
     $(
       pub fn $typed<S: Service, F: Fn(Context) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<Arc<S>, CoreError>> + Send + 'static>(&self, factory: F) -> Result<Disposable, CoreError> {
-        self.provide_typed::<S>(SlotSource::$variant(Box::new(move |ctx| {
-          let fut = factory(ctx);
-          Box::pin(async move { fut.await.map(|v| v as AnyArc) })
-        })))
+        self.provide_typed::<S>(SlotSource::$variant(box_async_factory(factory)))
       }
       pub fn $named<T: Any + Send + Sync + 'static, F: Fn(Context) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<Arc<T>, CoreError>> + Send + 'static>(
         &self, name: impl Into<String>, factory: F,
       ) -> Result<Disposable, CoreError> {
-        self.provide_slot(
-          Arc::from(name.into()),
-          None,
-          SlotSource::$variant(Box::new(move |ctx| {
-            let fut = factory(ctx);
-            Box::pin(async move { fut.await.map(|v| v as AnyArc) })
-          })),
-          None,
-          true,
-        )
+        self.provide_slot(Arc::from(name.into()), None, SlotSource::$variant(box_async_factory(factory)), None, true)
       }
     )+
   };
@@ -1547,12 +1495,12 @@ impl Context {
     let binding_id = NEXT_BINDING_ID.fetch_add(1, Ordering::Relaxed);
     let data = match src {
       SlotSource::Data(d) => d,
-      SlotSource::Lazy(factory) => SlotData::Lazy(Arc::new(LazySlot { value: OnceLock::new(), factory, binding_id, name: Arc::clone(&name), provider_ctx: self.clone() })),
-      SlotSource::Transient(factory) => SlotData::Transient(Arc::new(TransientSlot { factory, binding_id, name: Arc::clone(&name), provider_ctx: self.clone() })),
-      SlotSource::Scoped(factory) => SlotData::Scoped(Arc::new(ScopedSlot { factory, binding_id, name: Arc::clone(&name), provider_ctx: self.clone() })),
-      SlotSource::AsyncLazy(factory) => SlotData::AsyncLazy(Arc::new(AsyncLazySlot { value: OnceLock::new(), factory, binding_id, name: Arc::clone(&name), provider_ctx: self.clone() })),
-      SlotSource::AsyncTransient(factory) => SlotData::AsyncTransient(Arc::new(AsyncTransientSlot { factory, binding_id, name: Arc::clone(&name), provider_ctx: self.clone() })),
-      SlotSource::AsyncScoped(factory) => SlotData::AsyncScoped(Arc::new(AsyncScopedSlot { factory, binding_id, name: Arc::clone(&name), provider_ctx: self.clone() })),
+      SlotSource::Lazy(f) => SlotData::Lazy(Arc::new(LazySlot::new(f, binding_id, Arc::clone(&name), self.clone()))),
+      SlotSource::Transient(f) => SlotData::Transient(Arc::new(FactorySlot::new(f, binding_id, Arc::clone(&name), self.clone()))),
+      SlotSource::Scoped(f) => SlotData::Scoped(Arc::new(FactorySlot::new(f, binding_id, Arc::clone(&name), self.clone()))),
+      SlotSource::AsyncLazy(f) => SlotData::AsyncLazy(Arc::new(LazySlot::new(f, binding_id, Arc::clone(&name), self.clone()))),
+      SlotSource::AsyncTransient(f) => SlotData::AsyncTransient(Arc::new(FactorySlot::new(f, binding_id, Arc::clone(&name), self.clone()))),
+      SlotSource::AsyncScoped(f) => SlotData::AsyncScoped(Arc::new(FactorySlot::new(f, binding_id, Arc::clone(&name), self.clone()))),
     };
     if !fiber.is_root() {
       let (rt, inject) = (read(&fiber.inner.data).runtime.clone(), fiber.inject());
