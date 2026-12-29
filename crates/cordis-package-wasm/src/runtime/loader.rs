@@ -24,9 +24,10 @@ use crate::{
   manifest::{WasmPluginManifest, WasmWasiPolicy, parse_blake3_hex, read_regular_file_bounded_io, read_regular_file_relative_bounded_io},
   safe_open::{CapDir, is_symlink_io_error, open_dir_nofollow},
 };
+use crate::lru::LruCache;
 use cordis_core::{
   lock::{lock, read, write},
-  {Component, CoreError, EffectOutput, Inject, LruCache},
+  {Component, CoreError, EffectOutput, Inject},
 };
 use cordis_integrity::{Blake3Hash, IntegrityError, IntegrityLedger, MlDsa65PublicKey, blake3_hash};
 use std::{

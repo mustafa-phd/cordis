@@ -322,8 +322,6 @@ fn run_perf_benchmarks() {
   b!(ok "compiled_resolve_arr_u32_256_no_defs", 2_000, arr_u32_c.resolve(black_box(&arr_u32_v)));
   b!(ok "uncompiled_resolve_arr_u32_256_no_defs", 500, arr_u32_s.resolve(black_box(&arr_u32_v)));
 
-  b!("schema_to_json_schema_rich", 5_000, rich_schema.to_json_schema(Some("Rich"), Some("Benchmark schema")));
-
   // Large-schema open objects (n = 16, 64, 256, 1024)
   for (n, c_iters, u_iters) in [(16, 100_000, 10_000), (64, 20_000, 2_000), (256, 5_000, 500), (1024, 1_000, 100)] {
     let open_s = make_open_obj_schema(n);

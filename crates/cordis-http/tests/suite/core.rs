@@ -18,7 +18,7 @@ use crate::common::*;
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 use crate::transport::{ServerKexMode, mtls_config_a, mtls_config_b, spawn_tls_server};
 #[cfg(not(target_arch = "wasm32"))]
-use cordis_core::{Context, EventOptions, LruCache, Service};
+use cordis_core::{Context, EventOptions, Service};
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_http::{
   AbortController, ClientIdentity, DEFAULT_MAX_BODY_BYTES, FetchFuture, FetchInit, Http, HttpFetchEvent, HttpTlsConfig, HttpTransport, ProxyConfig, RedirectMode, RequestBody, RequestConfig,
@@ -120,45 +120,6 @@ fn retry_policy_jitter_backoff_and_methods() {
   for m in ["GET", "very-long-other-custom-method", "géT"] {
     assert!(!custom.allows_method(m));
   }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn lru_cache_eviction_update_reuse_and_clear() {
-  let mut c = LruCache::with_capacity(3);
-  assert_eq!((c.is_empty(), c.len()), (true, 0));
-  assert_eq!((c.insert("a", 1), c.insert("b", 2), c.insert("c", 3)), (None, None, None));
-  assert_eq!((c.len(), c.is_empty(), c.get(&"a").copied()), (3, false, Some(1)));
-  assert_eq!((c.insert("d", 4), c.get(&"b").copied(), c.get(&"a").copied(), c.get(&"c").copied()), (Some(2), None, Some(1), Some(3)));
-  assert_eq!((c.insert("e", 5), c.get(&"d").copied(), c.get(&"e").copied(), c.len()), (Some(4), None, Some(5), 3));
-  c.clear();
-  assert_eq!((c.is_empty(), c.len(), c.slab_len(), c.get(&"a").copied()), (true, 0, 0, None));
-  for (k, v) in [("x", 10), ("y", 20), ("z", 30)] {
-    c.insert(k, v);
-  }
-  let mut drained = c.drain_all();
-  drained.sort_unstable();
-  assert_eq!((drained, c.is_empty(), c.len(), c.slab_len()), (vec![10, 20, 30], true, 0, 0));
-  assert_eq!((c.insert("k", 99), c.get(&"k").copied(), c.len()), (None, Some(99), 1));
-  let mut c2 = LruCache::with_capacity(2);
-  assert_eq!((c2.insert("a", 10), c2.insert("b", 20), c2.insert("a", 11)), (None, None, Some(10)));
-  assert_eq!((c2.len(), c2.slab_len(), c2.insert("c", 30), c2.get(&"b").copied(), c2.get(&"a").copied(), c2.get(&"c").copied()), (2, 2, Some(20), None, Some(11), Some(30)));
-  let mut c4 = LruCache::with_capacity(4);
-  for i in 0..500usize {
-    assert_eq!(c4.insert(i, i * 10), (i >= 4).then(|| (i - 4) * 10));
-    assert!(c4.len() <= 4 && c4.slab_len() <= 4);
-  }
-  assert_eq!((c4.len(), c4.slab_len()), (4, 4));
-  for i in 496..500usize {
-    assert_eq!(c4.get(&i), Some(&(i * 10)));
-  }
-  let mut zero = LruCache::with_capacity(0);
-  assert_eq!((zero.insert("a", 1), zero.get(&"a").copied(), zero.is_empty(), zero.slab_len()), (None, None, true, 0));
-  let mut one = LruCache::with_capacity(1);
-  assert_eq!(
-    (one.insert("a", 1), one.get(&"a").copied(), one.insert("b", 2), one.get(&"a").copied(), one.get(&"b").copied(), one.len(), one.slab_len()),
-    (None, Some(1), Some(1), None, Some(2), 1, 1)
-  );
 }
 
 #[test]

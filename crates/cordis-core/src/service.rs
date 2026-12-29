@@ -1,6 +1,6 @@
 use crate::{
-  context::{Context, RootHandle},
-  fiber::{Disposable, Fiber, FiberInner, FiberSnapshot, FiberState},
+  context::Context,
+  fiber::{Disposable, Fiber, FiberInner},
   reflect::{Inject, RealmId, check_admission, declared_provisions, resolve_admission},
   utils::{
     AnyArc, CachePadded, CoreError, DropGuard, EffectLabel, FastMap, FastSet, RealmMap, SingleOrMap, catch_async_res, hash_seed, hash_str_const,
@@ -1209,6 +1209,24 @@ impl ServiceRegistryInner {
     let val = Self::verify_checks_and_return(&checks, self.materialize_data(ctx, &bound, slot)?, ctx, name)?.ok_or_else(miss)?;
     f.ok_or_else(miss)?(&val, None)
   }
+  fn load_async_slot_target(&self, ctx: &Context, si: usize, name: &str, realm: RealmId) -> Result<Option<(Arc<ServiceBinding>, SlotData, HopChecks, Option<ValueCheckFn>, Option<TypeId>, Option<bool>)>, CoreError> {
+    let loaded = {
+      let guard = self.by_name[si].load();
+      guard.get(name, realm).and_then(|c| c.load_full()).filter(|e| provider_visible_to(e.provider_is_root, &e.provider, ctx)).map(|e| (Arc::clone(&e.binding), e.data.clone(), e.check, e.typed_key))
+    };
+    let Some((binding, data, check, typed_key)) = loaded else { return Ok(None) };
+    match data {
+      SlotData::Alias { target, target_hash, target_realm } => Ok(
+        self
+          .resolve_alias_or_err(ctx, &binding, check, (&target, target_hash, target_realm), |e| provider_visible_to(e.provider_is_root, &e.provider, ctx))?
+          .map(|(chain, td, checks)| (Arc::clone(chain.terminal()), td, checks, None, typed_key, Some(true))),
+      ),
+      other => {
+        let slow_alias = matches!(other, SlotData::Lazy(_) | SlotData::AsyncLazy(_)).then_some(false);
+        Ok(Some((binding, other, Vec::new(), check, typed_key, slow_alias)))
+      }
+    }
+  }
   async fn resolve_slot_hashed_async<T: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>) -> Result<Scoped<T>, CoreError> {
     let (realm, tls_meta, af_opt) = self.prepare_slot_lookup(ctx, name, name_hash)?;
     let (miss, l) = (|| CoreError::NotProvided(name.to_owned()), (name, name_hash, typed, realm, ctx.inner.isolate_id, tls_meta));
@@ -1217,29 +1235,11 @@ impl ServiceRegistryInner {
     if let Some(Some((val, chk))) = self.lookup_typed_and_cache(ctx, si, l) {
       return to_scoped(&val, chk);
     }
-    let loaded = {
-      let guard = self.by_name[si].load();
-      guard.get(name, realm).and_then(|c| c.load_full()).filter(|e| provider_visible_to(e.provider_is_root, &e.provider, ctx)).map(|e| (Arc::clone(&e.binding), e.data.clone(), e.check, e.typed_key))
-    };
-    if let Some((binding, data, check, typed_key)) = loaded {
-      let resolved: Option<(AnyArc, Option<ValueCheckFn>, Option<bool>)> = match data {
-        SlotData::Alias { target, target_hash, target_realm } => {
-          if let Some((chain, td, checks)) = self.resolve_alias_or_err(ctx, &binding, check, (&target, target_hash, target_realm), |e| provider_visible_to(e.provider_is_root, &e.provider, ctx))? {
-            let target_b = Arc::clone(chain.terminal());
-            Self::verify_checks_and_return(&checks, self.materialize_data_async(ctx, &target_b, td).await?, ctx, name)?.map(|v| (v, None, Some(true)))
-          } else {
-            None
-          }
-        }
-        other => {
-          let slow_alias = matches!(other, SlotData::Lazy(_) | SlotData::AsyncLazy(_)).then_some(false);
-          self.materialize_data_async(ctx, &binding, other).await?.map(|v| (v, check, slow_alias))
-        }
-      };
-      if let Some((val, chk, slow_alias)) = resolved {
-        self.cache_slow_typed(si, l, typed_key, slow_alias);
-        return to_scoped(&val, chk);
-      }
+    if let Some((bound, data, checks, chk, typed_key, slow_alias)) = self.load_async_slot_target(ctx, si, name, realm)?
+      && let Some(val) = Self::verify_checks_and_return(&checks, self.materialize_data_async(ctx, &bound, data).await?, ctx, name)?
+    {
+      self.cache_slow_typed(si, l, typed_key, slow_alias);
+      return to_scoped(&val, chk);
     }
     let (bound, slot, checks) = Self::resolve_bound_dep(af_opt.as_ref(), name, realm)?;
     let val = Self::verify_checks_and_return(&checks, self.materialize_data_async(ctx, &bound, slot).await?, ctx, name)?.ok_or_else(miss)?;
@@ -1337,35 +1337,10 @@ macro_rules! impl_provide_factory {
   };
 }
 
-#[derive(Clone)]
-pub struct ServiceProvider {
-  fiber: Fiber,
-}
-impl_debug! { ServiceProvider: |s, f| f.debug_struct("ServiceProvider").field("fiber_id", &s.fiber.id()).field("state", &s.fiber.state()).finish(); }
-impl ServiceProvider {
-  pub fn id(&self) -> u64 {
-    self.fiber.id()
-  }
-  pub fn state(&self) -> FiberState {
-    self.fiber.state()
-  }
-  pub fn is_disposed(&self) -> bool {
-    self.fiber.is_disposed()
-  }
-  pub fn is_root(&self) -> bool {
-    self.fiber.is_root()
-  }
-  pub fn parent(&self) -> Option<ServiceProvider> {
-    self.fiber.parent_fiber().map(|fiber| ServiceProvider { fiber })
-  }
-  pub async fn settle(&self) -> FiberSnapshot {
-    self.fiber.settle().await
-  }
-}
-
-impl RootHandle {
+impl Context {
   pub fn service_provider(&self, name: &str) -> Option<Fiber> {
-    self.ctx.service_provider_fiber(name)
+    let r = self.realm_id(name);
+    self.inner.root.services.by_name[self.inner.root.services.shard_idx(hash_str_const(name), r)].load().get(name, r).and_then(|c| c.load_full()).map(|e| e.provider.clone())
   }
 }
 
@@ -1427,13 +1402,6 @@ impl Context {
   }
   pub fn on_service<F: Fn(&ServiceChangePayload) -> Result<(), CoreError> + Send + Sync + 'static>(&self, l: F) -> Result<Disposable, CoreError> {
     self.on_default::<ServiceEvent, _>(l)
-  }
-  pub fn service_provider(&self, name: &str) -> Option<ServiceProvider> {
-    self.service_provider_fiber(name).map(|fiber| ServiceProvider { fiber })
-  }
-  fn service_provider_fiber(&self, name: &str) -> Option<Fiber> {
-    let r = self.realm_id(name);
-    self.inner.root.services.by_name[self.inner.root.services.shard_idx(hash_str_const(name), r)].load().get(name, r).and_then(|c| c.load_full()).map(|e| e.provider.clone())
   }
   fn provide_typed<S: Service>(&self, src: SlotSource) -> Result<Disposable, CoreError> {
     self.provide_slot(Arc::from(S::NAME), Some(TypeId::of::<S>()), src, S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn), true)

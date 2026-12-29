@@ -26,11 +26,10 @@ macro_rules! impl_default_new { ($($ty:ty),+ $(,)?) => { $(impl Default for $ty 
 macro_rules! impl_from { ($($src:ty => $dst:ty: |$v:ident| $body:expr;)+) => { $(impl From<$src> for $dst { fn from($v: $src) -> Self { $body } })+ }; }
 macro_rules! impl_debug { ($($ty:ty: |$s:ident, $f:ident| $body:expr;)+) => { $(impl fmt::Debug for $ty { fn fmt(&self, $f: &mut fmt::Formatter<'_>) -> fmt::Result { let $s = self; $body } })+ }; }
 
-#[doc(hidden)]
-pub mod chain {
+pub(crate) mod chain {
   const NIL: u32 = u32::MAX;
   #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-  pub struct Key(u32, u32);
+  pub(crate) struct Key(u32, u32);
   impl Key {
     pub(crate) const NONE_RAW: u64 = u64::MAX;
     #[inline(always)]
@@ -43,7 +42,7 @@ pub mod chain {
     }
   }
   type Node<T> = (u32, u32, u32, Option<T>);
-  pub struct Chain<T> {
+  pub(crate) struct Chain<T> {
     nodes: Vec<Node<T>>,
     free: u32,
     head: u32,
@@ -63,67 +62,34 @@ pub mod chain {
     }
   }
   impl<T> Chain<T> {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
       Self { nodes: Vec::new(), free: NIL, head: NIL, tail: NIL, len: 0 }
     }
     #[inline]
-    pub fn len(&self) -> usize {
-      self.len
-    }
-    #[inline]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
       self.len == 0
     }
-    pub fn slot_count(&self) -> usize {
-      self.nodes.len()
-    }
-    pub fn iter(&self) -> Iter<'_, T> {
+    pub(crate) fn iter(&self) -> Iter<'_, T> {
       Iter(self, self.head)
     }
     #[inline]
-    pub fn get(&self, key: Key) -> Option<&T> {
+    pub(crate) fn get(&self, key: Key) -> Option<&T> {
       self.nodes.get(key.0 as usize).filter(|n| n.0 == key.1)?.3.as_ref()
     }
-    pub fn get_mut(&mut self, key: Key) -> Option<&mut T> {
-      self.nodes.get_mut(key.0 as usize).filter(|n| n.0 == key.1)?.3.as_mut()
-    }
-    pub fn pop_front(&mut self) -> Option<T> {
-      self.pop_end(false)
+    #[inline]
+    pub(crate) fn pop_back(&mut self) -> Option<T> {
+      let i = self.tail;
+      (i != NIL).then(|| self.remove(Key(i, self.nodes[i as usize].0))).flatten()
     }
     #[inline]
-    pub fn pop_back(&mut self) -> Option<T> {
-      self.pop_end(true)
-    }
-    #[inline]
-    pub fn push_back(&mut self, value: T) -> Key {
+    pub(crate) fn push_back(&mut self, value: T) -> Key {
       self.push_end(value, true)
     }
     #[inline]
-    pub fn push_front(&mut self, value: T) -> Key {
+    pub(crate) fn push_front(&mut self, value: T) -> Key {
       self.push_end(value, false)
     }
-    pub(super) fn clear(&mut self) {
-      self.nodes.clear();
-      self.free = NIL;
-      self.head = NIL;
-      self.tail = NIL;
-      self.len = 0;
-    }
-    fn pop_end(&mut self, back: bool) -> Option<T> {
-      let i = if back { self.tail } else { self.head };
-      (i != NIL).then(|| self.remove(Key(i, self.nodes[i as usize].0))).flatten()
-    }
-    pub fn drain_values(&mut self) -> Vec<T> {
-      (self.free, self.head, self.tail, self.len) = (NIL, NIL, NIL, 0);
-      self.nodes.drain(..).filter_map(|n| n.3).collect()
-    }
-    pub fn move_to_back(&mut self, key: Key) {
-      if self.tail != key.0 && self.nodes.get(key.0 as usize).is_some_and(|n| n.0 == key.1 && n.3.is_some()) {
-        self.unlink(key.0);
-        self.link(key.0, true);
-      }
-    }
-    pub fn push_back_with(&mut self, f: impl FnOnce(Key) -> T) -> Key {
+    pub(crate) fn push_back_with(&mut self, f: impl FnOnce(Key) -> T) -> Key {
       let key = if self.free != NIL { Key(self.free, self.nodes[self.free as usize].0) } else { Key(u32::try_from(self.nodes.len()).unwrap_or(NIL), 0) };
       self.push_end(f(key), true)
     }
@@ -160,7 +126,7 @@ pub mod chain {
       };
       *slot = idx;
     }
-    pub fn remove(&mut self, key: Key) -> Option<T> {
+    pub(crate) fn remove(&mut self, key: Key) -> Option<T> {
       let value = self.nodes.get_mut(key.0 as usize).filter(|n| n.0 == key.1)?.3.take()?;
       self.unlink(key.0);
       let n = &mut self.nodes[key.0 as usize];
@@ -168,7 +134,7 @@ pub mod chain {
       Some(value)
     }
   }
-  pub struct Iter<'a, T>(&'a Chain<T>, u32);
+  pub(crate) struct Iter<'a, T>(&'a Chain<T>, u32);
   impl<'a, T> Iterator for Iter<'a, T> {
     type Item = (Key, &'a T);
     fn next(&mut self) -> Option<Self::Item> {
@@ -203,16 +169,6 @@ pub mod lock {
 #[inline]
 pub fn now_epoch_ms() -> u64 {
   std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-pub const fn civil_from_days(z: i64) -> (i64, u8, u8) {
-  let z = z + 719_468;
-  let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
-  let doe = (z - era * 146_097) as u64;
-  let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-  let mp = (5 * doy + 2) / 153;
-  let (d, m) = ((doy - (153 * mp + 2) / 5 + 1) as u8, (if mp < 10 { mp + 3 } else { mp - 9 }) as u8);
-  (yoe as i64 + era * 400 + if m <= 2 { 1 } else { 0 }, m, d)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,78 +277,6 @@ impl fmt::Display for CoreError {
 impl std::error::Error for CoreError {}
 impl_from! { AggregateError => CoreError: |v| Self::Aggregate(v); String => CoreError: |v| Self::Custom(v); &str => CoreError: |v| Self::Custom(v.to_owned()); }
 
-pub struct LruCache<K, V> {
-  cap: usize,
-  map: FastMap<K, chain::Key>,
-  chain: chain::Chain<(K, V)>,
-}
-impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
-  pub fn with_capacity(cap: usize) -> Self {
-    Self { cap, map: FastMap::with_capacity_and_hasher(cap.min(64), FastBuildHasher::default()), chain: chain::Chain::new() }
-  }
-  pub fn len(&self) -> usize {
-    self.chain.len()
-  }
-  pub fn is_empty(&self) -> bool {
-    self.chain.is_empty()
-  }
-  #[doc(hidden)]
-  pub fn slab_len(&self) -> usize {
-    self.chain.slot_count()
-  }
-  pub fn clear(&mut self) {
-    self.map.clear();
-    self.chain.clear();
-  }
-  pub fn drain_all(&mut self) -> Vec<V> {
-    self.map.clear();
-    self.chain.drain_values().into_iter().map(|(_, v)| v).collect()
-  }
-  #[inline]
-  fn touch<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<chain::Key>
-  where
-    K: Borrow<Q>,
-  {
-    let &key = self.map.get(k)?;
-    self.chain.move_to_back(key);
-    Some(key)
-  }
-  #[inline]
-  pub fn get<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&V>
-  where
-    K: Borrow<Q>,
-  {
-    let key = self.touch(k)?;
-    self.chain.get(key).map(|(_, v)| v)
-  }
-  #[inline]
-  pub fn get_mut<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&mut V>
-  where
-    K: Borrow<Q>,
-  {
-    let key = self.touch(k)?;
-    self.chain.get_mut(key).map(|(_, v)| v)
-  }
-  pub fn remove<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<V>
-  where
-    K: Borrow<Q>,
-  {
-    self.chain.remove(self.map.remove(k)?).map(|(_, v)| v)
-  }
-  pub fn insert(&mut self, k: K, v: V) -> Option<V> {
-    if self.cap == 0 {
-      return None;
-    }
-    if let Some(&key) = self.map.get(&k) {
-      self.chain.move_to_back(key);
-      return self.chain.get_mut(key).map(|(_, old)| std::mem::replace(old, v));
-    }
-    let evicted = (self.chain.len() >= self.cap).then(|| self.chain.pop_front()).flatten().map(|(ok, ov)| (self.map.remove(&ok), ov).1);
-    self.map.insert(k.clone(), self.chain.push_back((k, v)));
-    evicted
-  }
-}
-
 pub(super) type AnyArc = Arc<dyn Any + Send + Sync>;
 pub(super) type Deadline = Option<(Duration, tokio::time::Instant)>;
 type AbortListener = Box<dyn FnOnce(&str) + Send>;
@@ -472,9 +356,6 @@ pub(super) fn into_any_arc<C: Any + Send + Sync + 'static>(config: C) -> AnyArc 
     return arc;
   }
   opt.map_or_else(unit_arc, |c| Arc::new(c))
-}
-pub async fn sleep_ms(ms: u64) {
-  tokio::time::sleep(Duration::from_millis(ms)).await;
 }
 pub(super) async fn run_before<F: Future>(deadline: Deadline, fut: F) -> Result<F::Output, Duration> {
   match deadline {

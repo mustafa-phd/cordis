@@ -743,7 +743,7 @@ impl LocalFileHandle {
           },
           |slot| lock_mutex(&self.waiters.state).unregister(slot),
         );
-        let timer = cordis_core::sleep_ms(backoff_ms);
+        let timer = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms));
         pin_mut!(notified, timer);
         match future::select(notified, timer).await {
           future::Either::Left((res, _)) => return ((res.is_ok() && !exclusive).then(|| self.wake_waiters()), res).1,

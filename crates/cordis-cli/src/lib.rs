@@ -19,6 +19,8 @@ mod hmr;
 mod include;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod ipc;
+#[cfg(all(feature = "runtime", feature = "json", not(target_arch = "wasm32")))]
+mod json_schema;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod runtime;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
@@ -104,6 +106,8 @@ pub use env::*;
 pub use hmr::*;
 #[cfg(all(not(target_arch = "wasm32"), feature = "builder"))]
 pub use {builder::*, dev::*};
+#[cfg(all(feature = "runtime", feature = "json", not(target_arch = "wasm32")))]
+pub use json_schema::to_json_schema;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use {commands::*, config::*, include::*, ipc::*, runtime::*, scaffold::*, signing::*, wasm_host::*, yaml::*};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]

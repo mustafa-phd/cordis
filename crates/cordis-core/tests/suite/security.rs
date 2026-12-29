@@ -1,5 +1,5 @@
 use cordis_core::{
-  Component, Context, CoreError, EffectOutput, EventKey, EventListenerObserver, EventOptions, FiberSnapshot, FiberState, Inject, ListenerEvent, RootHandle, Service, ServiceProvider, SyncMode,
+  Component, Context, CoreError, EffectOutput, EventKey, EventListenerObserver, EventOptions, Fiber, FiberSnapshot, FiberState, Inject, ListenerEvent, RootHandle, Service, SyncMode,
 };
 use std::sync::{
   Arc, Mutex,
@@ -222,7 +222,7 @@ async fn service_provider_on_context_is_read_only_and_root_handle_returns_raw_fi
     .unwrap();
   assert_eq!(provider_fiber.settle().await, FiberSnapshot::Active);
 
-  let observed = Arc::new(Mutex::new(None::<ServiceProvider>));
+  let observed = Arc::new(Mutex::new(None::<Fiber>));
   let obs = Arc::clone(&observed);
   let sibling = root
     .use_component(
@@ -696,7 +696,7 @@ async fn child_context_cannot_replace_components_while_root_handle_can() {
 
 #[tokio::test]
 async fn child_context_cannot_register_global_event_listeners() {
-  use cordis_core::{AsyncMode, EventStreamOptions};
+  use cordis_core::AsyncMode;
   cordis_core::event_key!(SecAsyncEv => "sec:async", AsyncMode, u32);
 
   let root = RootHandle::new();
@@ -710,7 +710,6 @@ async fn child_context_cannot_register_global_event_listeners() {
         errs.push(ctx.once::<SecGlobalEvent, _>(|_| Ok(()), EventOptions::global()).unwrap_err());
         errs.push(ctx.on_async::<SecAsyncEv, _, _>(|_| async { Ok(()) }, EventOptions::global()).unwrap_err());
         errs.push(ctx.on_pattern("sec:*", |_| Ok(()), EventOptions::global()).unwrap_err());
-        errs.push(ctx.stream::<SecGlobalEvent>(EventStreamOptions::default().with_global(true)).unwrap_err());
         *co.lock().unwrap() = errs;
         Ok(EffectOutput::None)
       })
@@ -720,7 +719,7 @@ async fn child_context_cannot_register_global_event_listeners() {
   assert_eq!(child.settle().await, FiberSnapshot::Active);
   {
     let errs = child_outcomes.lock().unwrap();
-    assert_eq!(errs.len(), 5);
+    assert_eq!(errs.len(), 4);
     for err in errs.iter() {
       assert!(matches!(err, CoreError::Custom(msg) if msg.contains("root context")), "expected root context CoreError::Custom, got: {err:?}");
     }
@@ -735,26 +734,20 @@ async fn child_context_cannot_register_global_event_listeners() {
 }
 
 #[tokio::test]
-async fn has_any_hooks_is_scoped_on_context_and_emitter_and_global_on_root_handle() {
+async fn has_any_hooks_is_scoped_on_context_and_global_on_root_handle() {
   let root = RootHandle::new();
   let scope_a = root.with_child_scope();
   let scope_b = root.with_child_scope();
-  let emit_a = scope_a.emitter();
-  let emit_b = scope_b.emitter();
 
   assert!(!root.has_any_hooks());
   assert!(!scope_a.has_any_hooks());
   assert!(!scope_b.has_any_hooks());
-  assert!(!emit_a.has_any_hooks());
-  assert!(!emit_b.has_any_hooks());
 
-  // Listener only on scope_b is invisible to scope_a and emit_a, visible to scope_b, emit_b, and RootHandle.
+  // Listener only on scope_b is invisible to scope_a, visible to scope_b and RootHandle.
   let d_b = scope_b.on_default::<SecOnlyB, _>(|_| Ok(())).unwrap();
   assert!(root.has_any_hooks());
   assert!(!scope_a.has_any_hooks());
-  assert!(!emit_a.has_any_hooks());
   assert!(scope_b.has_any_hooks());
-  assert!(emit_b.has_any_hooks());
   d_b.dispose_sync().unwrap();
   assert!(!root.has_any_hooks());
 
@@ -762,7 +755,6 @@ async fn has_any_hooks_is_scoped_on_context_and_emitter_and_global_on_root_handl
   let d_wb = scope_b.on_pattern_default("sec:*", |_| Ok(())).unwrap();
   assert!(root.has_any_hooks());
   assert!(!scope_a.has_any_hooks());
-  assert!(!emit_a.has_any_hooks());
   assert!(scope_b.has_any_hooks());
   d_wb.dispose_sync().unwrap();
   assert!(!root.has_any_hooks());
@@ -771,7 +763,6 @@ async fn has_any_hooks_is_scoped_on_context_and_emitter_and_global_on_root_handl
   let d_root = root.on_default::<SecEvent, _>(|_| Ok(())).unwrap();
   assert!(root.has_any_hooks());
   assert!(scope_a.has_any_hooks());
-  assert!(emit_a.has_any_hooks());
   assert!(scope_b.has_any_hooks());
   d_root.dispose_sync().unwrap();
   assert!(!root.has_any_hooks());
@@ -912,7 +903,6 @@ async fn error_event_isolates_non_root_listeners_and_exposes_read_only_report_ac
 #[tokio::test]
 async fn wave35a_event_bus_escape_vectors_are_isolated_for_component_children() {
   use cordis_core::{AsyncMode, ErrorEvent, FiberErrorReport};
-  use futures_util::StreamExt;
 
   cordis_core::event_key!(CustomErrorBail => "error", cordis_core::SyncMode, FiberErrorReport, Option<String>);
   cordis_core::event_key!(AsyncErrorEv => "w35a:async-error", AsyncMode, FiberErrorReport);
@@ -1005,10 +995,6 @@ async fn wave35a_event_bus_escape_vectors_are_isolated_for_component_children() 
   let a_sub_ctx = a_sub_ctx_slot.lock().unwrap().clone().unwrap();
   let b_ctx = b_ctx_slot.lock().unwrap().clone().unwrap();
 
-  // Vector 4: stream_any and stream_pattern sync+async isolation
-  let mut a_stream_any = a_ctx.stream_any_default().unwrap();
-  let mut a_stream_pat = a_ctx.stream_pattern_default("w35a:*").unwrap();
-
   // Emit root and sibling B errors via sync report_error, bail, and async emit_async
   root.report_error(CoreError::custom("root-secret"));
   b_ctx.report_error(CoreError::custom("b-secret"));
@@ -1027,17 +1013,6 @@ async fn wave35a_event_bus_escape_vectors_are_isolated_for_component_children() 
   a_sub_ctx.report_error(CoreError::custom("a-sub-err"));
   a_ctx.emit_async::<AsyncErrorEv>(Arc::new(FiberErrorReport::new(&a_ctx, CoreError::custom("a-async-err")))).await.unwrap();
   assert_eq!(*a_bail_seen.lock().unwrap(), vec![a_ctx.fiber().id(), a_sub_ctx.fiber().id()]);
-
-  // Drain A's streams: must only contain A's own / descendant events, never root or B's FiberErrorReport
-  let ev_any_1 = a_stream_any.next().await.unwrap();
-  assert_eq!(ev_any_1.name, ErrorEvent::NAME);
-  let ev_any_2 = a_stream_any.next().await.unwrap();
-  assert_eq!(ev_any_2.name, AsyncErrorEv::NAME);
-  assert_eq!(ev_any_2.downcast_payload::<FiberErrorReport>().unwrap().fiber_id(), a_ctx.fiber().id());
-  let ev_pat_1 = a_stream_pat.next().await.unwrap();
-  assert_eq!(ev_pat_1.name, AsyncErrorEv::NAME);
-  assert_eq!(ev_pat_1.downcast_payload::<FiberErrorReport>().unwrap().fiber_id(), a_ctx.fiber().id());
-  drop((a_stream_any, a_stream_pat));
 
   // Vector 3: event_trace_report() isolation
   root.emit::<SharedPing>(&1).unwrap();
@@ -1306,7 +1281,6 @@ async fn wave39a_traced_dispatch_reports_filter_by_caller_ancestry_on_context_an
   let b_ctx = b_slot.lock().unwrap().clone().unwrap();
   assert!(a_ctx.fiber_context(&fiber_b).is_none());
   assert!(a_ctx.fiber_context(root.fiber()).is_none());
-  let a_emit = a_ctx.emitter();
 
   // Register root global listeners (which fire & stop propagation), sibling B listeners (which are OutOfScope),
   // and A's own listeners (which A IS allowed to see).
@@ -1366,19 +1340,9 @@ async fn wave39a_traced_dispatch_reports_filter_by_caller_ancestry_on_context_an
   assert_only_a("ctx.bail_async_traced", &a_ctx.bail_async_traced::<SecBailAsync, u64>(Arc::new(1)).await.1);
   assert_only_a("ctx.cascade_async_traced", &a_ctx.cascade_async_traced::<SecCascade, _>(Arc::new(1), || Box::pin(async { Ok(0) })).await.1);
 
-  // Check all 8 *_traced methods on EventEmitter:
-  assert_only_a("emitter.emit_traced", &a_emit.emit_traced::<SecSync>(&1));
-  assert_only_a("emitter.emit_mut_traced", &a_emit.emit_mut_traced::<SecMut>(&mut m));
-  assert_only_a("emitter.emit_async_traced", &a_emit.emit_async_traced::<SecAsync>(Arc::new(1)).await);
-  assert_only_a("emitter.emit_async_parallel_traced", &a_emit.emit_async_parallel_traced::<SecAsync>(Arc::new(1), 2).await);
-  assert_only_a("emitter.emit_mut_async_traced", &a_emit.emit_mut_async_traced::<SecMutAsync>(1).await.1);
-  assert_only_a("emitter.bail_traced", &a_emit.bail_traced::<SecBail, u64>(&1).1);
-  assert_only_a("emitter.bail_async_traced", &a_emit.bail_async_traced::<SecBailAsync, u64>(Arc::new(1)).await.1);
-  assert_only_a("emitter.cascade_async_traced", &a_emit.cascade_async_traced::<SecCascade, _>(Arc::new(1), || Box::pin(async { Ok(0) })).await.1);
-
   // RootHandle trace session must still have complete unfiltered traces (including root called, sibling B skipped, and root stopped_by).
   let full = session.finish();
-  assert_eq!(full.dispatches.len(), 16);
+  assert_eq!(full.dispatches.len(), 8);
   assert!(full.called.iter().any(|c| c.fiber_id == root.fiber().id()), "RootHandle session must retain root listener calls");
   assert!(full.skipped.iter().any(|s| s.fiber_id == fiber_b.id()), "RootHandle session must retain sibling B skipped entries");
   assert!(full.dispatches.iter().any(|d| d.stopped_by.is_some()), "RootHandle session must retain stopped_by");

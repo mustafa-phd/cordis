@@ -98,8 +98,18 @@ fn skip_clean(bytes: &[u8], i: &mut usize) {
     *i += 1;
   }
 }
+const fn civil_from_days(z: i64) -> (i64, u8, u8) {
+  let z = z + 719_468;
+  let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
+  let doe = (z - era * 146_097) as u64;
+  let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  let mp = (5 * doy + 2) / 153;
+  let (d, m) = ((doy - (153 * mp + 2) / 5 + 1) as u8, (if mp < 10 { mp + 3 } else { mp - 9 }) as u8);
+  (yoe as i64 + era * 400 + if m <= 2 { 1 } else { 0 }, m, d)
+}
 pub(crate) fn format_ymd(days: i64) -> Option<[u8; 10]> {
-  let (y, m, d) = cordis_core::civil_from_days(days);
+  let (y, m, d) = civil_from_days(days);
   if !(0..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
     return None;
   }

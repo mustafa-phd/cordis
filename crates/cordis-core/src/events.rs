@@ -9,13 +9,13 @@ use crate::{
     chain::{Chain, Key},
     finish_agg, hash_str_const,
     lock::lock,
-    poll_async_map, run_before, start_deadline, unit_arc, wait_with,
+    poll_async_map, wait_with,
   },
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use futures_util::{
-  FutureExt, Stream, StreamExt,
-  future::{BoxFuture, Either, ready},
+  FutureExt, StreamExt,
+  future::{BoxFuture, ready},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -25,12 +25,11 @@ use std::{
   future::Future,
   hash::Hash,
   panic::AssertUnwindSafe,
-  pin::Pin,
   sync::{
     Arc, LazyLock, Mutex, OnceLock, Weak,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
   },
-  task::{Context as TaskContext, Poll, Waker},
+  task::{Context as TaskContext, Poll},
   time::Duration,
 };
 
@@ -52,8 +51,6 @@ const MAX_WILDCARD_MULTI_SEGMENTS: usize = 16;
 const STATE_DEAD: usize = 0;
 const STATE_UNBOUNDED: usize = usize::MAX;
 const DEFAULT_MAX_TRACE_DISPATCHES: usize = 4096;
-const DEFAULT_EVENT_STREAM_CAPACITY: usize = 64;
-const NON_ROOT_BLOCK_ASYNC_TIMEOUT: Duration = Duration::from_millis(100);
 static NEXT_BUS_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
@@ -334,153 +331,6 @@ impl EventOptions {
     (signal, with_signal, signal, AbortSignal, |v| v),
     (label, with_label, label, impl Into<Arc<str>>, Into::into),
   );
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum OverflowPolicy {
-  #[default]
-  DropNewest,
-  DropOldest,
-  BlockAsync,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EventStreamOptions {
-  pub capacity: usize,
-  pub overflow: OverflowPolicy,
-  pub event: EventOptions,
-}
-impl Default for EventStreamOptions {
-  fn default() -> Self {
-    Self { capacity: DEFAULT_EVENT_STREAM_CAPACITY, overflow: OverflowPolicy::default(), event: EventOptions::default() }
-  }
-}
-macro_rules! impl_stream_options {
-  (field: $(($m:ident, $f:ident: $ty:ty)),+ $(,)?) => {
-    $(pub fn $m(mut self, $f: $ty) -> Self { self.$f = $f; self })+
-  };
-  (event: $(($m:ident: $ty:ty)),+ $(,)?) => {
-    $(pub fn $m(mut self, v: $ty) -> Self { self.event = self.event.$m(v); self })+
-  };
-}
-impl EventStreamOptions {
-  impl_stream_options!(field: (with_capacity, capacity: usize), (with_overflow, overflow: OverflowPolicy), (with_event_options, event: EventOptions));
-  impl_stream_options!(event: (with_priority: i32), (with_global: bool), (with_prepend: bool), (with_max_calls: usize), (with_signal: AbortSignal), (with_label: impl Into<Arc<str>>));
-}
-
-type RingQueue<T> = (usize, OverflowPolicy, Option<Duration>, Mutex<(VecDeque<T>, bool, Option<Waker>)>, tokio::sync::Notify, AtomicU64);
-fn ring_close<T>(r: &RingQueue<T>) {
-  let w = {
-    let mut st = lock(&r.3);
-    (st.1 = true, st.2.take()).1
-  };
-  w.into_iter().for_each(Waker::wake);
-  r.4.notify_waiters();
-}
-struct StreamTx<T>(Arc<RingQueue<T>>);
-impl<T> Drop for StreamTx<T> {
-  fn drop(&mut self) {
-    ring_close(&self.0);
-  }
-}
-impl<T: Send + 'static> StreamTx<T> {
-  fn send_sync(&self, item: T) {
-    let w = {
-      let mut st = lock(&self.0.3);
-      (!st.1).then(|| {
-        if st.0.len() >= self.0.0 {
-          self.0.5.fetch_add(1, Ordering::Relaxed);
-          if !matches!(self.0.1, OverflowPolicy::DropOldest) {
-            return None;
-          }
-          st.0.pop_front();
-        }
-        (st.0.push_back(item), st.2.take()).1
-      })
-    };
-    w.flatten().into_iter().for_each(Waker::wake);
-  }
-  fn send_async(&self, item: T) -> impl Future<Output = Result<(), CoreError>> + Send + 'static + use<T> {
-    if !matches!(self.0.1, OverflowPolicy::BlockAsync) {
-      return Either::Right(ready((self.send_sync(item), Ok(())).1));
-    }
-    let deadline = match self.0.2 {
-      Some(timeout) => match start_deadline(Some(timeout)) {
-        Some(dl) => Some(dl),
-        None => return Either::Right(ready((self.send_sync(item), Ok(())).1)),
-      },
-      None => None,
-    };
-    let r = Arc::clone(&self.0);
-    Either::Left(async move {
-      let mut item = Some(item);
-      let wait = async {
-        loop {
-          let notified = r.4.notified();
-          tokio::pin!(notified);
-          notified.as_mut().enable();
-          let done = {
-            let mut st = lock(&r.3);
-            (st.1 || st.0.len() < r.0).then(|| ((!st.1).then(|| item.take().map(|v| st.0.push_back(v))), st.2.take()).1)
-          };
-          if let Some(w) = done {
-            return w.map(Waker::wake);
-          }
-          notified.await;
-        }
-      };
-      if run_before(deadline, wait).await.is_err() {
-        r.5.fetch_add(1, Ordering::Relaxed);
-      }
-      Ok(())
-    })
-  }
-}
-
-pub struct EventStream<T> {
-  rx: Arc<RingQueue<T>>,
-  disposable: Option<Disposable>,
-}
-impl<T> Unpin for EventStream<T> {}
-impl<T: Send + 'static> EventStream<T> {
-  fn build(options: EventStreamOptions, block_timeout: Option<Duration>, register: impl FnOnce(StreamTx<T>, EventOptions) -> Result<Disposable, CoreError>) -> Result<Self, CoreError> {
-    let cap = options.capacity.max(1);
-    let rx = Arc::new((cap, options.overflow, block_timeout, Mutex::new((VecDeque::with_capacity(cap.min(256)), false, None)), tokio::sync::Notify::new(), AtomicU64::new(0)));
-    Ok(Self { disposable: Some(register(StreamTx(Arc::clone(&rx)), options.event)?), rx })
-  }
-}
-impl<T> EventStream<T> {
-  impl_ctx_fwd!(sync:
-    dropped_count() -> u64 => |s| s.rx.5.load(Ordering::Relaxed);
-    is_closed() -> bool => |s| lock(&s.rx.3).1;
-  );
-  pub fn close(&mut self) {
-    self.disposable.take().into_iter().for_each(|d| _ = d.dispose_sync());
-    ring_close(&self.rx);
-  }
-}
-impl<T> Stream for EventStream<T> {
-  type Item = T;
-  fn poll_next(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
-    let mut st = lock(&self.rx.3);
-    if let Some(item) = st.0.pop_front() {
-      (drop(st), matches!(self.rx.1, OverflowPolicy::BlockAsync).then(|| self.rx.4.notify_one()), Poll::Ready(Some(item))).2
-    } else if st.1 {
-      Poll::Ready(None)
-    } else {
-      ((!st.2.as_ref().is_some_and(|w| w.will_wake(cx.waker()))).then(|| st.2 = Some(cx.waker().clone())), Poll::Pending).1
-    }
-  }
-}
-impl<T> Drop for EventStream<T> {
-  fn drop(&mut self) {
-    self.close();
-  }
-}
-impl<T> fmt::Debug for EventStream<T> {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("EventStream").field("dropped", &self.dropped_count()).field("open", &self.disposable.is_some()).finish()
-  }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -925,14 +775,13 @@ enum HookHandler {
   Typed { kind: EventListenerKind, typed: AnyBox, pack: PackFastFn, bail: Option<AnyBox> },
   Wildcard(ArcSwapOption<WildcardFn>),
   AsyncWildcard(ArcSwapOption<AsyncWildcardFn>),
-  StreamWildcard(ArcSwapOption<StreamTx<AsyncWildcardEvent>>),
 }
 impl HookHandler {
   fn kind(&self) -> EventListenerKind {
     match self {
       Self::Typed { kind, .. } => *kind,
       Self::Wildcard(_) => EventListenerKind::Wildcard,
-      Self::AsyncWildcard(_) | Self::StreamWildcard(_) => EventListenerKind::AsyncWildcard,
+      Self::AsyncWildcard(_) => EventListenerKind::AsyncWildcard,
     }
   }
   #[inline(always)]
@@ -941,7 +790,6 @@ impl HookHandler {
       Self::Typed { .. } => 0,
       Self::Wildcard(_) => 1,
       Self::AsyncWildcard(_) => 2,
-      Self::StreamWildcard(_) => 3,
     }
   }
   fn downcast<T: 'static>(&self, expected: EventListenerKind, bail: bool) -> Option<&T> {
@@ -1047,7 +895,6 @@ impl HookEntry {
     match &self.handler {
       HookHandler::Wildcard(x) => x.store(None),
       HookHandler::AsyncWildcard(x) => x.store(None),
-      HookHandler::StreamWildcard(x) => x.store(None),
       HookHandler::Typed { .. } => {}
     }
     if dispose_effect && let Some(entry) = self.disposable.get().and_then(Weak::upgrade) {
@@ -2754,10 +2601,6 @@ impl EventBus {
   fn dispatch_wild_or_err<E: EventKey>(h: &HookEntry, payload: &E::Payload, expected: EventListenerKind) -> Result<(), CoreError> {
     match &h.handler {
       HookHandler::Wildcard(slot) => slot.load().as_deref().map_or(Ok(()), |f| f(&WildcardEvent { name: E::NAME, payload })),
-      HookHandler::StreamWildcard(slot) => {
-        slot.load().as_deref().into_iter().for_each(|tx| tx.send_sync(AsyncWildcardEvent { name: E::NAME, payload: unit_arc() }));
-        Ok(())
-      }
       _ => Err(mismatch_err::<E>(h, expected, "output")),
     }
   }
@@ -2898,10 +2741,6 @@ impl EventBus {
       HookHandler::Wildcard(_) => Self::dispatch_wild_or_err::<E>(h, payload.as_ref(), EventListenerKind::Async),
       HookHandler::AsyncWildcard(slot) => match slot.load_full() {
         Some(f) => f(AsyncWildcardEvent { name: E::NAME, payload: payload_any }).await,
-        None => Ok(()),
-      },
-      HookHandler::StreamWildcard(slot) => match slot.load_full() {
-        Some(tx) => tx.send_async(AsyncWildcardEvent { name: E::NAME, payload: payload_any }).await,
         None => Ok(()),
       },
       _ => match h.handler.downcast::<TypedAsyncEmit<E::Payload>>(EventListenerKind::Async, false) {
@@ -3435,29 +3274,11 @@ macro_rules! impl_ctx_inspect {
   (root: $(($m:ident ($($arg:ident: $ty:ty),*) -> $ret:ty, |$s:ident| $body:expr)),+ $(,)?) => {
     $(pub fn $m(&self, $($arg: $ty),*) -> $ret { let $s = self; $body })+
   };
-  (scoped: $(($all:ident, $scoped:ident, ($($arg:ident: $ty:ty),*) -> $ret:ty, |$s:ident| $body:expr)),+ $(,)?) => {
-    $(
-      pub fn $all(&self, $($arg: $ty),*) -> $ret { let $s = self; $body }
-      pub fn $scoped(&self, $($arg: $ty),*) -> $ret { self.$all($($arg),*) }
-    )+
-  };
   (of_name: $(($m:ident => $target:ident -> $ret:ty)),+ $(,)?) => {
     $(pub fn $m<E: EventKey>(&self) -> $ret { self.$target(E::NAME) })+
   };
   (of_some: $(($m:ident => $target:ident -> $ret:ty)),+ $(,)?) => {
     $(pub fn $m<E: EventKey>(&self) -> $ret { self.$target(Some(E::NAME)) })+
-  };
-  (fwd_scoped: $(($all:ident, $scoped:ident ($($arg:ident: $ty:ty),*) -> $ret:ty)),+ $(,)?) => {
-    $(
-      #[inline] pub fn $all(&self, $($arg: $ty),*) -> $ret { self.ctx.$all($($arg),*) }
-      #[inline] pub fn $scoped(&self, $($arg: $ty),*) -> $ret { self.ctx.$scoped($($arg),*) }
-    )+
-  };
-  (fwd_sync: $($m:ident $([$($gen:tt)*] => [$($tf:ident),*])? ($($arg:ident: $ty:ty),*) -> $ret:ty;)+) => {
-    $(#[inline] pub fn $m $(<$($gen)*>)? (&self, $($arg: $ty),*) -> $ret { self.ctx.$m $(::<$($tf),*>)? ($($arg),*) })+
-  };
-  (fwd_async: $($m:ident $([$($gen:tt)*] => [$($tf:ident),*])? ($($arg:ident: $ty:ty),*) -> $ret:ty;)+) => {
-    $(pub async fn $m $(<$($gen)*>)? (&self, $($arg: $ty),*) -> $ret { self.ctx.$m $(::<$($tf),*>)? ($($arg),*).await })+
   };
 }
 impl RootHandle {
@@ -3491,28 +3312,24 @@ impl RootHandle {
   );
 }
 impl Context {
-  impl_ctx_inspect!(scoped:
-    (has_hooks, has_hooks_in_scope, (name: &str) -> bool, |s| s.inner.root.events.has_any_for_hashed(hash_str_const(name), name, Some(&s.inner.scope), false)),
-    (listener_count, listener_count_in_scope, (name: &str) -> usize, |s| s.inner.root.events.count_hashed(hash_str_const(name), name, Some(&s.inner.scope))),
-    (event_names, event_names_in_scope, () -> Vec<String>, |s| s.inner.root.events.event_names(Some(&s.inner.scope))),
-    (listeners, listeners_in_scope, (name: &str) -> Vec<ListenerInfo>, |s| s.inner.root.events.listeners(name, &s.inner.scope, true)),
-    (all_listeners, all_listeners_in_scope, () -> Vec<ListenerInfo>, |s| s.inner.root.events.all_live_listeners(None, &s.inner.scope, true, true, None)),
-    (remove_all_listeners, remove_all_listeners_in_scope, (name: Option<&str>) -> usize, |s| {
+  impl_ctx_inspect!(root:
+    (has_hooks(name: &str) -> bool, |s| s.inner.root.events.has_any_for_hashed(hash_str_const(name), name, Some(&s.inner.scope), false)),
+    (listener_count(name: &str) -> usize, |s| s.inner.root.events.count_hashed(hash_str_const(name), name, Some(&s.inner.scope))),
+    (event_names() -> Vec<String>, |s| s.inner.root.events.event_names(Some(&s.inner.scope))),
+    (listeners(name: &str) -> Vec<ListenerInfo>, |s| s.inner.root.events.listeners(name, &s.inner.scope, true)),
+    (all_listeners() -> Vec<ListenerInfo>, |s| s.inner.root.events.all_live_listeners(None, &s.inner.scope, true, true, None)),
+    (remove_all_listeners(name: Option<&str>) -> usize, |s| {
       let caller = (!s.inner.is_root_admin).then(|| s.fiber().ancestor_ids());
       s.inner.root.events.remove_all_listeners(name, &s.inner.scope, true, caller)
     }),
   );
   impl_ctx_inspect!(of_name:
     (has_hooks_of => has_hooks -> bool),
-    (has_hooks_in_scope_of => has_hooks_in_scope -> bool),
     (listener_count_of => listener_count -> usize),
-    (listener_count_in_scope_of => listener_count_in_scope -> usize),
     (listeners_of => listeners -> Vec<ListenerInfo>),
-    (listeners_in_scope_of => listeners_in_scope -> Vec<ListenerInfo>),
   );
   impl_ctx_inspect!(of_some:
     (remove_all_listeners_of => remove_all_listeners -> usize),
-    (remove_all_listeners_in_scope_of => remove_all_listeners_in_scope -> usize),
   );
   impl_ctx_fwd!(sync:
     listener_priority(name: &str, handle: &Disposable) -> Option<i32> => |s| s.inner.root.events.listener_priority(name, handle);
@@ -3524,14 +3341,6 @@ impl Context {
     has_event_listener_observer() -> bool => |s| s.inner.root.events.observer_active.load(Ordering::Acquire);
     emit_traced[E: EventKey<Mode = SyncMode>](payload: &E::Payload) -> DispatchReport => |s| { let mut p = payload; s.record_if_tracing(s.inner.root.events.run_traced_sync_with::<E, _>(EventListenerKind::Sync, &s.inner.scope, &mut p, |p| *p, |h, p, _| EventBus::dispatch_sync::<E>(h, *p))) };
     emit_mut_traced[E: EventKey<Mode = MutSyncMode>](payload: &mut E::Payload) -> DispatchReport => |s| s.record_if_tracing(s.inner.root.events.run_traced_sync_with::<E, _>(EventListenerKind::MutSync, &s.inner.scope, payload, |p| p, |h, p, c| EventBus::dispatch_mut_sync::<E>(h, p, c)));
-    stream_pattern(pattern: impl AsRef<str>, options: EventStreamOptions) -> Result<EventStream<AsyncWildcardEvent>, CoreError> => |s| { let wk = parse_wildcard_pattern(pattern.as_ref())?; EventStream::build(options, (!s.inner.is_root_admin).then_some(NON_ROOT_BLOCK_ASYNC_TIMEOUT), |tx, ev| s.reg_wild(wk, "AsyncWildcardEvent", false, HookHandler::StreamWildcard(ArcSwapOption::from_pointee(tx)), ev)) };
-    stream_any(options: EventStreamOptions) -> Result<EventStream<AsyncWildcardEvent>, CoreError> => |s| s.stream_pattern("**", options);
-    stream_any_default() -> Result<EventStream<AsyncWildcardEvent>, CoreError> => |s| s.stream_any(EventStreamOptions::default());
-    stream_pattern_default(pattern: impl AsRef<str>) -> Result<EventStream<AsyncWildcardEvent>, CoreError> => |s| s.stream_pattern(pattern, EventStreamOptions::default());
-    stream[E: EventKey<Mode = SyncMode>](options: EventStreamOptions) -> Result<EventStream<E::Payload>, CoreError> where [E::Payload: Clone, E::Output: Default] => |s| EventStream::build(options, None, |tx, ev| s.on::<E, _>(move |p| Ok((tx.send_sync(p.clone()), E::Output::default()).1), ev));
-    stream_async[E: EventKey<Mode = AsyncMode>](options: EventStreamOptions) -> Result<EventStream<Arc<E::Payload>>, CoreError> where [E::Output: Default] => |s| EventStream::build(options, (!s.inner.is_root_admin).then_some(NON_ROOT_BLOCK_ASYNC_TIMEOUT), |tx, ev| s.on_async::<E, _, _>(move |p| tx.send_async(p).map(|r| r.map(|()| E::Output::default())), ev));
-    stream_default[E: EventKey<Mode = SyncMode>]() -> Result<EventStream<E::Payload>, CoreError> where [E::Payload: Clone, E::Output: Default] => |s| s.stream::<E>(EventStreamOptions::default());
-    stream_async_default[E: EventKey<Mode = AsyncMode>]() -> Result<EventStream<Arc<E::Payload>>, CoreError> where [E::Output: Default] => |s| s.stream_async::<E>(EventStreamOptions::default());
     wait_for[E: EventKey<Mode = SyncMode>](o: EventOptions, signal: Option<AbortSignal>) -> BoxFuture<'static, Result<E::Payload, CoreError>> where [E::Payload: Clone, E::Output: Default] => |s| wait_with(signal, |tx| s.once::<E, _>(move |p| Ok((_ = lock(&tx).take().map(|tx| tx.send(p.clone())), E::Output::default()).1), o));
     wait_for_async[E: EventKey<Mode = AsyncMode>](o: EventOptions, signal: Option<AbortSignal>) -> BoxFuture<'static, Result<Arc<E::Payload>, CoreError>> where [E::Output: Default] => |s| wait_with(signal, |tx| s.once_async::<E, _, _>(move |p| ready(Ok((_ = lock(&tx).take().map(|tx| tx.send(p)), E::Output::default()).1)), o));
     wait_for_when[E: EventKey<Mode = SyncMode>, P: Fn(&E::Payload) -> bool + Send + Sync + 'static](predicate: P, o: EventOptions, signal: Option<AbortSignal>) -> BoxFuture<'static, Result<E::Payload, CoreError>> where [E::Payload: Clone, E::Output: Default] => |s| wait_when(E::NAME, predicate, signal, |st| s.on::<E, _>(move |p| st.handle(p, |p| *p, Clone::clone).map(|()| E::Output::default()), o));
@@ -3540,7 +3349,6 @@ impl Context {
     wait_for_async_default[E: EventKey<Mode = AsyncMode>]() -> BoxFuture<'static, Result<Arc<E::Payload>, CoreError>> where [E::Output: Default] => |s| s.wait_for_async::<E>(EventOptions::default(), None);
     on_error[F: Fn(&FiberErrorReport) -> Result<(), CoreError> + Send + Sync + 'static](l: F) -> Result<Disposable, CoreError> => |s| s.on_default::<ErrorEvent, F>(l);
     bail_traced[E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static](payload: &E::Payload) -> (Result<Option<R>, CoreError>, DispatchReport) => |s| { let (r, rep) = s.bail_inner::<true, E, R>(payload); (r, s.finish_traced_report(E::NAME, rep)) };
-    emitter() -> EventEmitter => |s| EventEmitter { ctx: s.clone() };
     event_trace_limit() -> usize => |s| lock(&s.inner.root.events.trace_state).max_dispatches;
     emit_with[E: EventKey<Mode = SyncMode>](make_payload: impl FnOnce() -> E::Payload) -> Result<(), AggregateError> => |s| if s.has_lazy::<E>(true) { s.emit::<E>(&make_payload()) } else { Ok(()) };
     emit_mut_with[E: EventKey<Mode = MutSyncMode>](make_payload: impl FnOnce() -> E::Payload) -> Result<Option<(E::Payload, bool)>, AggregateError> => |s| if !s.has_lazy::<E>(true) { Ok(None) } else { let mut p = make_payload(); s.emit_mut::<E>(&mut p).map(|st| Some((p, st))) };
@@ -3936,79 +3744,6 @@ impl Context {
     Ok(disp)
   }
   impl_event_registrations!(ctx);
-}
-
-#[derive(Clone)]
-pub struct EventEmitter {
-  ctx: Context,
-}
-impl_debug! { EventEmitter: |s, f| f.debug_struct("EventEmitter").field("fiber_id", &s.ctx.fiber().id()).finish(); }
-impl EventEmitter {
-  pub fn with_child_scope(&self) -> Self {
-    Self { ctx: self.ctx.with_child_scope() }
-  }
-  #[inline(always)]
-  pub fn emit_async<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>) -> impl Future<Output = Result<(), AggregateError>> + Send + '_ {
-    self.ctx.emit_async::<E>(payload)
-  }
-  #[inline(always)]
-  pub fn emit_mut_async<E: EventKey<Mode = MutAsyncMode>>(&self, payload: E::Payload) -> impl Future<Output = Result<(E::Payload, bool), CoreError>> + Send + '_ {
-    self.ctx.emit_mut_async::<E>(payload)
-  }
-  impl_ctx_inspect!(fwd_scoped:
-    (event_names, event_names_in_scope () -> Vec<String>),
-    (all_listeners, all_listeners_in_scope () -> Vec<ListenerInfo>),
-    (has_hooks, has_hooks_in_scope (name: &str) -> bool),
-    (listener_count, listener_count_in_scope (name: &str) -> usize),
-    (listeners, listeners_in_scope (name: &str) -> Vec<ListenerInfo>),
-  );
-  impl_ctx_inspect!(of_name:
-    (has_hooks_of => has_hooks -> bool),
-    (has_hooks_in_scope_of => has_hooks_in_scope -> bool),
-    (listener_count_of => listener_count -> usize),
-    (listener_count_in_scope_of => listener_count_in_scope -> usize),
-    (listeners_of => listeners -> Vec<ListenerInfo>),
-    (listeners_in_scope_of => listeners_in_scope -> Vec<ListenerInfo>),
-  );
-  impl_ctx_inspect!(fwd_sync:
-    has_any_hooks() -> bool;
-    is_event_tracing_enabled() -> bool;
-    event_trace_limit() -> usize;
-    event_trace_report() -> EventTraceReport;
-    has_event_listener_observer() -> bool;
-    max_listeners() -> usize;
-    listener_priority(name: &str, handle: &Disposable) -> Option<i32>;
-    listener_priority_of[E: EventKey] => [E](handle: &Disposable) -> Option<i32>;
-    report_error(err: CoreError) -> ();
-    emit[E: EventKey<Mode = SyncMode>] => [E](payload: &E::Payload) -> Result<(), AggregateError>;
-    emit_collect[E: EventKey<Mode = SyncMode>] => [E](payload: &E::Payload) -> Result<Vec<E::Output>, AggregateError>;
-    emit_with[E: EventKey<Mode = SyncMode>] => [E](make_payload: impl FnOnce() -> E::Payload) -> Result<(), AggregateError>;
-    emit_mut[E: EventKey<Mode = MutSyncMode>] => [E](payload: &mut E::Payload) -> Result<bool, AggregateError>;
-    emit_mut_with[E: EventKey<Mode = MutSyncMode>] => [E](make_payload: impl FnOnce() -> E::Payload) -> Result<Option<(E::Payload, bool)>, AggregateError>;
-    emit_traced[E: EventKey<Mode = SyncMode>] => [E](payload: &E::Payload) -> DispatchReport;
-    emit_mut_traced[E: EventKey<Mode = MutSyncMode>] => [E](payload: &mut E::Payload) -> DispatchReport;
-    bail[E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static] => [E, R](payload: &E::Payload) -> Result<Option<R>, CoreError>;
-    bail_traced[E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static] => [E, R](payload: &E::Payload) -> (Result<Option<R>, CoreError>, DispatchReport);
-  );
-  impl_ctx_inspect!(fwd_async:
-    emit_mut_async_with[E: EventKey<Mode = MutAsyncMode>] => [E](make_payload: impl FnOnce() -> E::Payload) -> Result<Option<(E::Payload, bool)>, CoreError>;
-    emit_async_with[E: EventKey<Mode = AsyncMode>] => [E](make_payload: impl FnOnce() -> E::Payload) -> Result<(), AggregateError>;
-    emit_async_parallel[E: EventKey<Mode = AsyncMode>] => [E](payload: Arc<E::Payload>, concurrency: usize) -> Result<(), AggregateError>;
-    serial_collect[E: EventKey<Mode = AsyncMode>] => [E](payload: Arc<E::Payload>) -> Result<Vec<E::Output>, AggregateError>;
-    parallel_collect[E: EventKey<Mode = AsyncMode>] => [E](payload: Arc<E::Payload>, concurrency: usize) -> Result<Vec<E::Output>, AggregateError>;
-    emit_async_parallel_with[E: EventKey<Mode = AsyncMode>] => [E](make_payload: impl FnOnce() -> E::Payload, concurrency: usize) -> Result<(), AggregateError>;
-    emit_async_traced[E: EventKey<Mode = AsyncMode>] => [E](payload: Arc<E::Payload>) -> DispatchReport;
-    emit_async_parallel_traced[E: EventKey<Mode = AsyncMode>] => [E](payload: Arc<E::Payload>, concurrency: usize) -> DispatchReport;
-    emit_mut_async_traced[E: EventKey<Mode = MutAsyncMode>] => [E](payload: E::Payload) -> (Option<E::Payload>, DispatchReport);
-    bail_async[E: EventKey<Mode = AsyncMode, Output = Option<R>>, R: Send + Sync + 'static] => [E, R](payload: Arc<E::Payload>) -> Result<Option<R>, CoreError>;
-    bail_async_traced[E: EventKey<Mode = AsyncMode, Output = Option<R>>, R: Send + Sync + 'static] => [E, R](payload: Arc<E::Payload>) -> (Result<Option<R>, CoreError>, DispatchReport);
-    cascade_async[E: EventKey<Mode = AsyncCascadeMode>, F: FnOnce() -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + 'static] => [E, F](
-      payload: Arc<E::Payload>, inner: F
-    ) -> Result<E::Output, CoreError>;
-    cascade_async_traced[E: EventKey<Mode = AsyncCascadeMode>, F: FnOnce() -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + 'static] => [E, F](
-      payload: Arc<E::Payload>, inner: F
-    ) -> (Result<E::Output, CoreError>, DispatchReport);
-  );
 }
 
 trait SyncDispatch<E: EventKey> {

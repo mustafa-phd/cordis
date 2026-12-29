@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
-use cordis_spec::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, ObjectAdditional, SchemaError, SchemaKind, SchemaType, StringFormat};
+use cordis_spec::schema::{Field, ObjectAdditional, SchemaError, SchemaKind, SchemaType, StringFormat};
 use cordis_spec::value::ConfigValue;
 
-const DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
+const MAX_SCHEMA_DEPTH: usize = 128;
+const MAX_SCHEMA_NODES: usize = 4_096;
 
 fn s_str() -> SchemaType {
   SchemaType::string()
@@ -127,14 +128,11 @@ fn primitives_strings_arrays_objects_builders_and_composition() {
 
   assert_eq!(Field::new(s_str(), true).with_description("Service host").description.as_deref(), Some("Service host"));
   let mode = SchemaType::one_of(["fast", "balanced", "strict"]);
-  assert_eq!(mode.to_json_schema(None, None).get("enum"), Some(&cfg_val!(["fast", "balanced", "strict"])));
   check_cases(&s_ir(Some(1), Some(10)), &[cfg_val!(1), cfg_val!(10)], &[(cfg_val!(0), "below the minimum"), (cfg_val!(11), "above the maximum")]);
   let int_lower = s_ir(Some(0), None);
   check_cases(&int_lower, &[cfg_val!(i64::MAX)], &[(cfg_val!(-1), "below the minimum")]);
-  assert_eq!((int_lower.to_json_schema(None, None).get("minimum"), int_lower.to_json_schema(None, None).get("maximum")), (Some(&cfg_val!(0)), None));
   let num_upper = SchemaType::number_range(None, Some(1.5));
   check_cases(&num_upper, &[cfg_val!(-100.25), cfg_val!(1.5)], &[(cfg_val!(1.51), "above the maximum")]);
-  assert_eq!((num_upper.to_json_schema(None, None).get("minimum"), num_upper.to_json_schema(None, None).get("maximum")), (None, Some(&cfg_val!(1.5))));
   assert_eq!(SchemaType::optional(SchemaType::boolean()), SchemaType::boolean().optional());
   check_cases(&SchemaType::boolean().optional(), &[cfg_val!(null), cfg_val!(false)], &[(cfg_val!(1), "expected boolean, got number")]);
 
@@ -159,14 +157,6 @@ fn primitives_strings_arrays_objects_builders_and_composition() {
   let r = rich.resolve(&r_in).unwrap();
   assert_eq!((r.get("enabled"), r.get("retries"), r.get("mode")), (Some(&cfg_val!(true)), Some(&cfg_val!(2)), Some(&cfg_val!("balanced"))));
   assert_err_contains(rich.validate(&cfg_val!({})), "missing required field \"name\"");
-  let js = rich.to_json_schema(Some("Demo"), None);
-  let props = js.get("properties").unwrap();
-  assert_eq!((js.get("required"), props.get("name").unwrap().get("description")), (Some(&cfg_val!(["name"])), Some(&cfg_val!("Plugin name"))));
-  assert_eq!((props.get("enabled").unwrap().get("default"), props.get("enabled").unwrap().get("description")), (Some(&cfg_val!(true)), Some(&cfg_val!("Enable plugin"))));
-  assert_eq!(
-    (props.get("target").unwrap().get("anyOf").unwrap().as_array().unwrap().len(), props.get("labels").unwrap().get("additionalProperties").unwrap().get("anyOf").unwrap().as_array().unwrap().len()),
-    (2, 2)
-  );
 
   let base = SchemaType::object().required_field("host", s_str()).optional_field("port", s_int()).with_default(cfg_val!(8080)).optional_field("debug", SchemaType::boolean()).build();
   check_cases(
@@ -197,25 +187,7 @@ fn primitives_strings_arrays_objects_builders_and_composition() {
 }
 
 #[test]
-fn json_schema_emission_and_string_format_scanners() {
-  let doc = SchemaType::boolean().to_json_schema(Some("Flag"), Some("Toggle"));
-  for (k, v) in [("$schema", DRAFT_2020_12), ("title", "Flag"), ("description", "Toggle"), ("type", "boolean")] {
-    assert_eq!(doc.get(k), Some(&cfg_val!(v)));
-  }
-  let obj_s = SchemaType::object()
-    .field("host", SchemaType::from(SchemaKind::String { min_len: Some(1), max_len: Some(255), one_of: None, format: None }), true)
-    .field_with_default("mode", SchemaType::one_of(["a", "b"]), cfg_val!("a"))
-    .with_description("Execution mode")
-    .build();
-  let js = obj_s.to_json_schema(None, None);
-  assert_eq!((js.get("type"), js.get("additionalProperties"), js.get("required")), (Some(&cfg_val!("object")), Some(&cfg_val!(false)), Some(&cfg_val!(["host"]))));
-  let mode = js.get("properties").unwrap().get("mode").unwrap();
-  assert_eq!((mode.get("default"), mode.get("description"), mode.get("enum")), (Some(&cfg_val!("a")), Some(&cfg_val!("Execution mode")), Some(&cfg_val!(["a", "b"]))));
-  assert_eq!(SchemaType::map(s_ir(Some(0), Some(10))).to_json_schema(None, None).get("additionalProperties").unwrap().get("type"), Some(&cfg_val!("integer")));
-  assert_eq!(SchemaType::array(s_str()).max_items(5).build().to_json_schema(None, None).get("maxItems"), Some(&cfg_val!(5)));
-  assert_eq!(SchemaType::from(SchemaKind::Union { variants: vec![s_str(), SchemaType::boolean()] }).to_json_schema(None, None).get("anyOf").unwrap().as_array().unwrap().len(), 2);
-  let deep = (0..(MAX_SCHEMA_DEPTH + 5)).fold(SchemaType::boolean(), |acc, _| acc.optional());
-  assert_eq!(deep.to_json_schema(None, None).get("$schema"), Some(&cfg_val!(DRAFT_2020_12)));
+fn string_format_scanners_and_schema_names() {
   assert_eq!(
     SchemaType::from(SchemaKind::Object {
       fields: BTreeMap::from([("k".into(), Field::new(SchemaType::boolean(), false))]),
@@ -282,7 +254,6 @@ fn json_schema_emission_and_string_format_scanners() {
   ];
   for &(fmt, name, ok_vals, bad_vals) in cases {
     let schema = SchemaType::string_format(fmt);
-    assert_eq!(schema.to_json_schema(None, None).get("format"), Some(&cfg_val!(name)));
     let mut samples: Vec<ConfigValue> = ok_vals.iter().map(|s| cfg_val!(*s)).collect();
     for s in ok_vals {
       assert!(schema.validate(&cfg_val!(*s)).is_ok(), "{name} rejected {s:?}");
@@ -376,7 +347,6 @@ fn numeric_bounds_multiple_of_properties_unique_items_and_all_of() {
   }
 
   let uniq = SchemaType::array(SchemaType::number()).min_items(2).max_items(20).unique_items(true).build();
-  assert_eq!((uniq.to_json_schema(None, None).get("minItems"), uniq.to_json_schema(None, None).get("uniqueItems")), (Some(&cfg_val!(2)), Some(&cfg_val!(true))));
   check_cases(
     &uniq,
     &[cfg_val!([1, 2, 3]), cfg_val!([1.5, 2.5])],
@@ -1438,19 +1408,6 @@ fn dependent_required_and_conditional_draft_2020_12() {
   assert_compiled_parity(&cond_in_union, &[cfg_val!(true), cfg_val!(12), cfg_val!(5), cfg_val!("hi"), cfg_val!(null)]);
   assert!(cond_in_union.validate(&cfg_val!(12)).is_ok() && cond_in_union.validate(&cfg_val!("hi")).is_ok() && cond_in_union.validate(&cfg_val!(5)).is_err());
 
-  // 7. JSON Schema Draft 2020-12 export
-  let dep_js = dep_obj.to_json_schema(Some("Dep"), None);
-  assert_eq!(dep_js.get("$schema"), Some(&cfg_val!(DRAFT_2020_12)));
-  assert_eq!(dep_js.get("dependentRequired").unwrap().get("credit_card"), Some(&cfg_val!(["billing_address", "cvv"])));
-  assert_eq!(SchemaType::object().optional_field("x", s_int()).build().to_json_schema(None, None).get("dependentRequired"), None);
-
-  let cond_js = cond_full.to_json_schema(None, None);
-  assert_eq!(cond_js.get("$schema"), Some(&cfg_val!(DRAFT_2020_12)));
-  assert_eq!(cond_js.get("type"), None);
-  assert!(cond_js.get("if").is_some() && cond_js.get("then").is_some() && cond_js.get("else").is_some());
-  let then_only_js = then_only.to_json_schema(None, None);
-  assert!(then_only_js.get("if").is_some() && then_only_js.get("then").is_some() && then_only_js.get("else").is_none());
-
   // 8. Postcard round-trips & depth guard for Conditional
   for s in [&dep_obj, &open_dep, &cond_full, &then_only, &else_only, &neither] {
     assert_postcard_rt(s);
@@ -1545,27 +1502,7 @@ fn defs_and_ref_recursive_shared_json_schema_limits_and_postcard() {
   assert_eq!(shared_res.get("primary").unwrap().get("port"), Some(&cfg_val!(443)));
   assert_eq!(shared_res.get("secondary").unwrap().get("port"), Some(&cfg_val!(8443)));
 
-  let js = shared.to_json_schema(Some("Cluster"), Some("Shared endpoints"));
-  assert_eq!(js.get("$schema"), Some(&cfg_val!(DRAFT_2020_12)));
-  assert_eq!(js.get("type"), Some(&cfg_val!("object")));
-  let defs_obj = js.get("$defs").unwrap();
-  assert_eq!(defs_obj.as_object_ref().unwrap().len(), 1);
-  assert_eq!(defs_obj.get("Endpoint").unwrap().get("type"), Some(&cfg_val!("object")));
-  let props = js.get("properties").unwrap();
-  for k in ["primary", "secondary", "metrics", "admin", "webhook"] {
-    let field_js = props.get(k).unwrap();
-    assert_eq!(field_js.get("$ref"), Some(&cfg_val!("#/$defs/Endpoint")));
-    assert_eq!(field_js.get("properties"), None, "shared ref should not clone target inline");
-  }
-
-  // RFC 6901 escaping (~ -> ~0, / -> ~1), empty $defs omission, and directly nested Defs merge
-  let escaped = SchemaType::ref_def("ns/type~v1").with_def("ns/type~v1", s_int());
-  let esc_js = escaped.to_json_schema(None, None);
-  assert_eq!(esc_js.get("$ref"), Some(&cfg_val!("#/$defs/ns~1type~0v1")));
-  assert_eq!(esc_js.get("$defs").unwrap().get("ns/type~v1").unwrap().get("type"), Some(&cfg_val!("integer")));
-
   let empty_defs = SchemaType::from(SchemaKind::Defs { defs: BTreeMap::new(), root: Box::new(s_str()) });
-  assert_eq!(empty_defs.to_json_schema(None, None).get("$defs"), None);
   assert!(empty_defs.validate(&cfg_val!("ok")).is_ok());
 
   let nested_defs = SchemaType::from(SchemaKind::Defs {
@@ -1574,11 +1511,6 @@ fn defs_and_ref_recursive_shared_json_schema_limits_and_postcard() {
   });
   assert_compiled_parity(&nested_defs, &[cfg_val!(42), cfg_val!("no")]);
   assert!(nested_defs.validate(&cfg_val!(42)).is_ok() && nested_defs.validate(&cfg_val!("no")).is_err());
-  let nested_js = nested_defs.to_json_schema(None, None);
-  assert_eq!(nested_js.get("$ref"), Some(&cfg_val!("#/$defs/T__1")));
-  assert_eq!(nested_js.get("$defs").unwrap().get("T").unwrap().get("type"), Some(&cfg_val!("string")));
-  assert_eq!(nested_js.get("$defs").unwrap().get("T__1").unwrap().get("type"), Some(&cfg_val!("integer")));
-  assert_eq!(nested_js.get("$defs").unwrap().get("Outer").unwrap().get("type"), Some(&cfg_val!("boolean")));
 
   // Lexical scoping: inner Defs shadows outer Defs without leaking to sibling fields
   let scoped = SchemaType::object()
@@ -1630,7 +1562,7 @@ fn defs_and_ref_recursive_shared_json_schema_limits_and_postcard() {
   assert_err_contains(over_nodes.validate(&cfg_val!({ "f4096" => 1 })), "schema node limit exceeded");
 
   // 5. Postcard round-trip and serde depth guard for Defs
-  for s in [&tree_schema, &list_schema, &mutual, &shared, &escaped, &scoped, &ref_union] {
+  for s in [&tree_schema, &list_schema, &mutual, &shared, &scoped, &ref_union] {
     assert_postcard_rt(s);
   }
   let deep_defs =
@@ -1811,214 +1743,6 @@ fn fixed_point_kind_masks_step_budget_and_unified_node_limits() {
   assert_eq!(postcard::from_bytes::<SchemaType>(&over_bytes), Err(postcard::Error::SerdeDeCustom));
   let small = SchemaType::object().required_field("ok", SchemaType::boolean()).build();
   assert_postcard_rt(&small);
-
-  // 5. JSON Schema export caps total emitted nodes at MAX_SCHEMA_NODES on wide schemas
-  fn count_json_nodes(v: &ConfigValue) -> usize {
-    match v {
-      ConfigValue::Object(obj) => {
-        let mut n = 1usize;
-        if let Some(ConfigValue::Object(props)) = obj.get("properties") {
-          n += props.iter().map(|(_, pv)| count_json_nodes(pv)).sum::<usize>();
-        }
-        for kw in ["anyOf", "oneOf", "allOf", "prefixItems"] {
-          if let Some(ConfigValue::Array(arr)) = obj.get(kw) {
-            n += arr.iter().map(count_json_nodes).sum::<usize>();
-          }
-        }
-        if let Some(ConfigValue::Object(defs)) = obj.get("$defs") {
-          n += defs.iter().map(|(_, dv)| count_json_nodes(dv)).sum::<usize>();
-        }
-        n
-      }
-      _ => 0,
-    }
-  }
-  let mut wide_obj = SchemaType::object();
-  for i in 0..(MAX_SCHEMA_NODES + 500) {
-    wide_obj = wide_obj.optional_field(&format!("f{i:05}"), s_int());
-  }
-  let wide_obj_js = wide_obj.build().to_json_schema(None, None);
-  assert_eq!(count_json_nodes(&wide_obj_js), MAX_SCHEMA_NODES);
-
-  let wide_union = SchemaType::union((0..(MAX_SCHEMA_NODES + 500)).map(|_| s_int()).collect::<Vec<_>>());
-  let wide_union_js = wide_union.to_json_schema(None, None);
-  assert_eq!(count_json_nodes(&wide_union_js), MAX_SCHEMA_NODES);
-}
-
-#[test]
-fn json_schema_hoists_nested_and_shadowed_defs_with_lexical_refs() {
-  fn unescape_rfc6901(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-      if c == '~' {
-        match chars.next() {
-          Some('0') => out.push('~'),
-          Some('1') => out.push('/'),
-          Some(other) => {
-            out.push('~');
-            out.push(other);
-          }
-          None => out.push('~'),
-        }
-      } else {
-        out.push(c);
-      }
-    }
-    out
-  }
-
-  fn walk_and_check(v: &ConfigValue, is_root: bool, root_defs: Option<&cordis_spec::value::ConfigObject>) {
-    match v {
-      ConfigValue::Object(obj) => {
-        for (k, child) in obj.iter() {
-          if k == "$defs" {
-            assert!(is_root, "found nested $defs outside root schema");
-            if let ConfigValue::Object(defs_obj) = child {
-              for (_, def_val) in defs_obj.iter() {
-                walk_and_check(def_val, false, root_defs);
-              }
-            }
-          } else if k == "$ref" {
-            let ptr = child.as_str().expect("$ref must be a string");
-            let encoded = ptr.strip_prefix("#/$defs/").expect("$ref must start with #/$defs/");
-            let key = unescape_rfc6901(encoded);
-            let defs = root_defs.expect("document with $ref must have root $defs");
-            assert!(defs.get(&key).is_some(), "$ref {ptr:?} resolved to missing root $defs key {key:?}");
-          } else {
-            walk_and_check(child, false, root_defs);
-          }
-        }
-      }
-      ConfigValue::Array(arr) => {
-        for item in arr {
-          walk_and_check(item, false, root_defs);
-        }
-      }
-      _ => {}
-    }
-  }
-
-  fn assert_valid_hoisted_doc(doc: &ConfigValue) {
-    assert_eq!(doc.get("$schema"), Some(&cfg_val!(DRAFT_2020_12)));
-    let root_defs = doc.get("$defs").and_then(ConfigValue::as_object_ref);
-    walk_and_check(doc, true, root_defs);
-  }
-
-  // 1. Flat top-level SchemaType::Defs with unique names keeps identical $defs keys and #/$defs/<name> pointers
-  let flat = SchemaType::object().required_field("a", SchemaType::ref_def("Alpha")).required_field("b", SchemaType::ref_def("Beta")).build().with_defs([("Alpha", s_str()), ("Beta", s_int())]);
-  let flat_js = flat.to_json_schema(Some("Flat"), None);
-  assert_valid_hoisted_doc(&flat_js);
-  let flat_defs = flat_js.get("$defs").unwrap();
-  assert_eq!(flat_defs.as_object_ref().unwrap().len(), 2);
-  assert_eq!(flat_defs.get("Alpha").unwrap().get("type"), Some(&cfg_val!("string")));
-  assert_eq!(flat_defs.get("Beta").unwrap().get("type"), Some(&cfg_val!("integer")));
-  assert_eq!(flat_js.get("properties").unwrap().get("a").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/Alpha")));
-  assert_eq!(flat_js.get("properties").unwrap().get("b").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/Beta")));
-
-  // 2. Nested Defs inside Object, Array, Union, AllOf, and Conditional
-  let in_obj = SchemaType::object().required_field("wrapped", SchemaType::ref_def("ObjDef").with_def("ObjDef", s_int())).with_description("Nested def field").with_default(cfg_val!(7)).build();
-  let in_arr = SchemaType::array(SchemaType::ref_def("ArrDef").with_def("ArrDef", s_str())).build();
-  let in_union = SchemaType::union([SchemaType::boolean(), SchemaType::ref_def("UnionDef").with_def("UnionDef", s_ir(Some(0), Some(10)))]);
-  let in_allof = SchemaType::all_of([SchemaType::ref_def("AllDef").with_def("AllDef", s_ir(Some(1), None)), s_ir(None, Some(99))]);
-  let in_cond = SchemaType::conditional(
-    SchemaType::ref_def("IfDef").with_def("IfDef", s_int()),
-    Some(SchemaType::ref_def("ThenDef").with_def("ThenDef", s_ir(Some(10), None))),
-    Some(SchemaType::ref_def("ElseDef").with_def("ElseDef", s_str())),
-  );
-  let containers =
-    SchemaType::object().required_field("obj", in_obj).required_field("arr", in_arr).required_field("uni", in_union).required_field("all", in_allof).required_field("cond", in_cond).build();
-  let containers_js = containers.to_json_schema(None, None);
-  assert_valid_hoisted_doc(&containers_js);
-  let c_defs = containers_js.get("$defs").unwrap();
-  for k in ["ObjDef", "ArrDef", "UnionDef", "AllDef", "IfDef", "ThenDef", "ElseDef"] {
-    assert!(c_defs.get(k).is_some(), "missing hoisted def {k}");
-  }
-  let obj_wrapped = containers_js.get("properties").unwrap().get("obj").unwrap().get("properties").unwrap().get("wrapped").unwrap();
-  assert_eq!(obj_wrapped.get("$ref"), Some(&cfg_val!("#/$defs/ObjDef")));
-  assert_eq!(obj_wrapped.get("description"), Some(&cfg_val!("Nested def field")));
-  assert_eq!(obj_wrapped.get("default"), Some(&cfg_val!(7)));
-
-  // 3. Shadowed inner definitions + sibling reuse + pre-existing __1 collision
-  let shadowed = SchemaType::object()
-    .required_field("outer_before", SchemaType::ref_def("T"))
-    .required_field("inner_one", SchemaType::ref_def("T").with_def("T", s_int()))
-    .required_field("outer_mid", SchemaType::ref_def("T"))
-    .required_field("inner_two", SchemaType::ref_def("T").with_def("T", SchemaType::boolean()))
-    .required_field("outer_after", SchemaType::ref_def("T"))
-    .required_field("pre_existing", SchemaType::ref_def("T__1"))
-    .build()
-    .with_defs([("T", s_str()), ("T__1", SchemaType::number())]);
-  assert_compiled_parity(
-    &shadowed,
-    &[
-      cfg_val!({ "outer_before" => "a", "inner_one" => 1, "outer_mid" => "b", "inner_two" => true, "outer_after" => "c", "pre_existing" => 1.5 }),
-      cfg_val!({ "outer_before" => "a", "inner_one" => "wrong", "outer_mid" => "b", "inner_two" => true, "outer_after" => "c", "pre_existing" => 1.5 }),
-    ],
-  );
-  let shadowed_js = shadowed.to_json_schema(None, None);
-  assert_valid_hoisted_doc(&shadowed_js);
-  let s_defs = shadowed_js.get("$defs").unwrap();
-  assert_eq!(s_defs.as_object_ref().unwrap().len(), 4);
-  assert_eq!(s_defs.get("T").unwrap().get("type"), Some(&cfg_val!("string")));
-  assert_eq!(s_defs.get("T__1").unwrap().get("type"), Some(&cfg_val!("number")));
-  assert_eq!(s_defs.get("T__2").unwrap().get("type"), Some(&cfg_val!("integer")));
-  assert_eq!(s_defs.get("T__3").unwrap().get("type"), Some(&cfg_val!("boolean")));
-  let s_props = shadowed_js.get("properties").unwrap();
-  assert_eq!(s_props.get("outer_before").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/T")));
-  assert_eq!(s_props.get("inner_one").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/T__2")));
-  assert_eq!(s_props.get("outer_mid").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/T")));
-  assert_eq!(s_props.get("inner_two").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/T__3")));
-  assert_eq!(s_props.get("outer_after").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/T")));
-  assert_eq!(s_props.get("pre_existing").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/T__1")));
-
-  // 4. Self-recursive and mutually recursive definitions in nested/shadowed frames
-  let outer_node = SchemaType::object().required_field("label", s_str()).optional_field("next", SchemaType::ref_def("Node").optional()).build();
-  let inner_mutual = SchemaType::ref_def("Node").with_defs([
-    ("Node", SchemaType::object().required_field("id", s_int()).optional_field("peer", SchemaType::ref_def("Peer")).build()),
-    ("Peer", SchemaType::object().required_field("flag", SchemaType::boolean()).optional_field("back", SchemaType::ref_def("Node")).build()),
-  ]);
-  let recursive_shadow = SchemaType::object()
-    .required_field("outer_tree", SchemaType::ref_def("Node"))
-    .required_field("inner_graph", inner_mutual)
-    .required_field("outer_tail", SchemaType::ref_def("Node"))
-    .build()
-    .with_def("Node", outer_node);
-  let rec_ok = cfg_val!({
-    "outer_tree" => { "label" => "root", "next" => { "label" => "child", "next" => null } },
-    "inner_graph" => { "id" => 1, "peer" => { "flag" => true, "back" => { "id" => 2 } } },
-    "outer_tail" => { "label" => "tail" }
-  });
-  assert!(recursive_shadow.validate(&rec_ok).is_ok());
-  assert_compiled_parity(&recursive_shadow, &[rec_ok]);
-  let rec_js = recursive_shadow.to_json_schema(None, None);
-  assert_valid_hoisted_doc(&rec_js);
-  let rec_defs = rec_js.get("$defs").unwrap();
-  assert_eq!(rec_defs.as_object_ref().unwrap().len(), 3);
-  // Outer Node self-ref points to #/$defs/Node
-  let outer_next_anyof = rec_defs.get("Node").unwrap().get("properties").unwrap().get("next").unwrap().get("anyOf").unwrap().as_array().unwrap();
-  assert_eq!(outer_next_anyof[0].get("$ref"), Some(&cfg_val!("#/$defs/Node")));
-  // Shadowed inner Node -> Node__1 references Peer, and Peer references Node__1
-  assert_eq!(rec_defs.get("Node__1").unwrap().get("properties").unwrap().get("peer").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/Peer")));
-  assert_eq!(rec_defs.get("Peer").unwrap().get("properties").unwrap().get("back").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/Node__1")));
-  let rec_props = rec_js.get("properties").unwrap();
-  assert_eq!(rec_props.get("outer_tree").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/Node")));
-  assert_eq!(rec_props.get("inner_graph").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/Node__1")));
-  assert_eq!(rec_props.get("outer_tail").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/Node")));
-
-  // 5. RFC 6901 escaping (~ and /) on original and disambiguated keys
-  let rfc_shadow = SchemaType::object()
-    .required_field("outer", SchemaType::ref_def("ns/type~v1"))
-    .required_field("inner", SchemaType::ref_def("ns/type~v1").with_def("ns/type~v1", s_int()))
-    .build()
-    .with_def("ns/type~v1", s_str());
-  let rfc_js = rfc_shadow.to_json_schema(None, None);
-  assert_valid_hoisted_doc(&rfc_js);
-  let rfc_defs = rfc_js.get("$defs").unwrap();
-  assert_eq!(rfc_defs.get("ns/type~v1").unwrap().get("type"), Some(&cfg_val!("string")));
-  assert_eq!(rfc_defs.get("ns/type~v1__1").unwrap().get("type"), Some(&cfg_val!("integer")));
-  assert_eq!(rfc_js.get("properties").unwrap().get("outer").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/ns~1type~0v1")));
-  assert_eq!(rfc_js.get("properties").unwrap().get("inner").unwrap().get("$ref"), Some(&cfg_val!("#/$defs/ns~1type~0v1__1")));
 }
 
 #[test]
@@ -2087,126 +1811,7 @@ fn tagged_union_enforces_discriminator_length_and_format_constraints() {
 }
 
 #[test]
-fn property_names_validation_resolution_composition_and_json_schema() {
-  // 1. Map with length-constrained keys (including UTF-8 char length)
-  let len_map = SchemaType::map(s_int()).property_names(SchemaType::from(SchemaKind::String { min_len: Some(2), max_len: Some(5), one_of: None, format: None }));
-  let map_cases = [cfg_val!({}), cfg_val!({ "ab" => 1, "héllo" => 2 }), cfg_val!({ "x" => 1 }), cfg_val!({ "toolong" => 1 }), cfg_val!({ "ab" => "not_int" })];
-  assert_compiled_parity(&len_map, &map_cases);
-  assert!(len_map.validate(&cfg_val!({ "ab" => 1, "héllo" => 2 })).is_ok());
-  assert_err_path_contains(len_map.validate(&cfg_val!({ "x" => 1 })), "$", "invalid property name \"x\"");
-  assert_err_path_contains(len_map.validate(&cfg_val!({ "toolong" => 1 })), "$", "longer than 5 chars");
-  assert_postcard_rt(&len_map);
-
-  // 2. Map with format-constrained keys (hostname) & min/max_properties chained after property_names
-  let host_map = SchemaType::map(s_str()).property_names(SchemaType::string_format(StringFormat::Hostname)).min_properties(1).max_properties(2);
-  let host_cases = [cfg_val!({ "api.example.com" => "ok" }), cfg_val!({ "bad host!" => "no" }), cfg_val!({}), cfg_val!({ "a.com" => "1", "b.com" => "2", "c.com" => "3" })];
-  assert_compiled_parity(&host_map, &host_cases);
-  assert!(host_map.validate(&cfg_val!({ "api.example.com" => "ok" })).is_ok());
-  assert_err_contains(host_map.validate(&cfg_val!({ "bad host!" => "no" })), "invalid property name \"bad host!\"");
-  assert_err_contains(host_map.validate(&cfg_val!({})), "fewer than 1 properties");
-  assert_err_contains(host_map.validate(&cfg_val!({ "a.com" => "1", "b.com" => "2", "c.com" => "3" })), "more than 2 properties");
-
-  // 3. ObjectBuilder::property_names with one_of and defaults (both valid and invalid default key)
-  let obj_pn =
-    SchemaType::object().required_field("env", s_str()).field_with_default("tier", s_str(), cfg_val!("prod")).lenient().property_names(SchemaType::one_of(["env", "tier", "region"])).build();
-  let obj_cases = [cfg_val!({ "env" => "us" }), cfg_val!({ "env" => "us", "region" => "east" }), cfg_val!({ "env" => "us", "bad" => "x" })];
-  assert_compiled_parity(&obj_pn, &obj_cases);
-  let resolved = obj_pn.resolve(&cfg_val!({ "env" => "us" })).unwrap();
-  assert_eq!(resolved.get("tier"), Some(&cfg_val!("prod")));
-  assert_err_path_contains(obj_pn.validate(&cfg_val!({ "env" => "us", "bad" => "x" })), "$", "invalid property name \"bad\"");
-  assert_postcard_rt(&obj_pn);
-
-  // Default-injected key violating propertyNames must fail during resolve()
-  let bad_def_key =
-    SchemaType::object().field_with_default("x", s_int(), cfg_val!(1)).property_names(SchemaType::from(SchemaKind::String { min_len: Some(3), max_len: None, one_of: None, format: None })).build();
-  assert!(bad_def_key.validate(&cfg_val!({})).is_ok());
-  assert_err_contains(bad_def_key.resolve(&cfg_val!({})), "invalid property name \"x\"");
-
-  // 4. Nested object path + non-string/union key schema + composition helpers (partial, extend, merge)
-  let nested =
-    SchemaType::object().required_field("cfg", SchemaType::map(s_int()).property_names(SchemaType::union([SchemaType::one_of(["a"]), SchemaType::string_format(StringFormat::Email)]))).build();
-  assert_compiled_parity(&nested, &[cfg_val!({ "cfg" => { "a" => 1, "u@example.com" => 2 } }), cfg_val!({ "cfg" => { "bad" => 1 } })]);
-  assert!(nested.validate(&cfg_val!({ "cfg" => { "a" => 1, "u@example.com" => 2 } })).is_ok());
-  assert_err_path_contains(nested.validate(&cfg_val!({ "cfg" => { "bad" => 1 } })), "$.cfg", "invalid property name \"bad\"");
-
-  let composed = obj_pn.clone().partial().extend([("region", Field::new(s_str(), false))]);
-  assert!(composed.validate(&cfg_val!({})).is_ok());
-  assert!(composed.validate(&cfg_val!({ "bad" => "x" })).is_err());
-  let merged = SchemaType::object().required_field("a", s_int()).build().merge(SchemaType::object().optional_field("b", s_int()).lenient().property_names(SchemaType::one_of(["a", "b"])).build());
-  assert!(merged.validate(&cfg_val!({ "a" => 1, "b" => 2 })).is_ok());
-  assert!(merged.validate(&cfg_val!({ "a" => 1, "c" => 3 })).is_err());
-
-  // 5. JSON Schema 2020-12 export emits "propertyNames" inline on both Object and Map, and omits when unset
-  let obj_js = obj_pn.to_json_schema(Some("ObjPN"), None);
-  assert_eq!(obj_js.get("$schema"), Some(&cfg_val!(DRAFT_2020_12)));
-  assert_eq!(obj_js.get("type"), Some(&cfg_val!("object")));
-  assert!(obj_js.get("properties").is_some());
-  assert_eq!(obj_js.get("propertyNames").and_then(|p| p.get("enum")), Some(&cfg_val!(["env", "tier", "region"])));
-
-  let map_js = host_map.to_json_schema(None, None);
-  assert_eq!(map_js.get("type"), Some(&cfg_val!("object")));
-  assert_eq!(map_js.get("additionalProperties").and_then(|a| a.get("type")), Some(&cfg_val!("string")));
-  assert_eq!(map_js.get("propertyNames").and_then(|p| p.get("format")), Some(&cfg_val!("hostname")));
-  assert_eq!(map_js.get("minProperties"), Some(&cfg_val!(1)));
-  assert_eq!(map_js.get("maxProperties"), Some(&cfg_val!(2)));
-
-  let plain_js = SchemaType::map(s_int()).to_json_schema(None, None);
-  assert_eq!(plain_js.get("propertyNames"), None);
-}
-
-#[test]
-fn wrapped_property_names_validates_inserted_default_keys() {
-  let wrap_pn = |inner: SchemaType, names: SchemaType| SchemaType::from(SchemaKind::PropertyNames { inner: Box::new(inner), names: Box::new(names) });
-  let min3 = SchemaType::from(SchemaKind::String { min_len: Some(3), max_len: None, one_of: None, format: None });
-  let bad_obj = SchemaType::object().field_with_default("x", s_int(), cfg_val!(1)).lenient().build();
-  let good_obj = SchemaType::object().field_with_default("good_key", s_int(), cfg_val!(1)).lenient().build();
-  let ok_in_obj = SchemaType::object().optional_field("ok_in", s_int()).lenient().build();
-
-  let build_wrapped = |obj: &SchemaType| -> Vec<(&'static str, SchemaType)> {
-    vec![
-      ("defs", wrap_pn(SchemaType::defs([("inner", obj.clone())], SchemaType::ref_def("inner")), min3.clone())),
-      ("ref", SchemaType::defs([("inner", obj.clone())], wrap_pn(SchemaType::ref_def("inner"), min3.clone()))),
-      ("all_of", wrap_pn(SchemaType::all_of([ok_in_obj.clone(), obj.clone()]), min3.clone())),
-      ("conditional", wrap_pn(SchemaType::conditional(ok_in_obj.clone(), Some(obj.clone()), None), min3.clone())),
-      ("union", wrap_pn(SchemaType::union([s_str(), obj.clone()]), min3.clone())),
-      ("optional", wrap_pn(obj.clone().optional(), min3.clone())),
-      ("nested_property_names", wrap_pn(obj.clone().property_names(s_str()), min3.clone())),
-    ]
-  };
-
-  for (label, schema) in build_wrapped(&bad_obj) {
-    let cases = [cfg_val!({}), cfg_val!({ "ok_in" => 1 }), cfg_val!({ "k" => 2 })];
-    assert!(schema.validate(&cfg_val!({})).is_ok(), "{label}: empty input should validate");
-    assert_err_contains(schema.resolve(&cfg_val!({})), "invalid property name \"x\"");
-    assert_err_contains(schema.resolve(&cfg_val!({ "ok_in" => 1 })), "invalid property name \"x\"");
-    assert_err_contains(schema.validate(&cfg_val!({ "k" => 2 })), "invalid property name \"k\"");
-    assert_compiled_parity(&schema, &cases);
-  }
-
-  for (label, schema) in build_wrapped(&good_obj) {
-    let cases = [cfg_val!({}), cfg_val!({ "ok_in" => 1 }), cfg_val!({ "k" => 2 })];
-    let resolved = schema.resolve(&cfg_val!({})).unwrap_or_else(|e| panic!("{label}: unexpected resolve error {e}"));
-    assert_eq!(resolved.get("good_key"), Some(&cfg_val!(1)), "{label}: missing default key");
-    assert!(schema.validate(&resolved).is_ok(), "{label}: resolved value must pass validate()");
-    assert_err_contains(schema.validate(&cfg_val!({ "k" => 2 })), "invalid property name \"k\"");
-    assert_compiled_parity(&schema, &cases);
-  }
-
-  // Optional wrapped PropertyNames still accepts null without error
-  let opt_good = wrap_pn(good_obj.optional(), min3.clone());
-  assert_eq!(opt_good.resolve(&cfg_val!(null)).unwrap(), cfg_val!(null));
-  assert!(opt_good.validate(&cfg_val!(null)).is_ok());
-  assert_compiled_parity(&opt_good, &[cfg_val!(null), cfg_val!({})]);
-
-  // Wrapped PropertyNames with invalid default key used inside an outer default must not be cached as valid
-  let outer = SchemaType::object().field_with_default("cfg", wrap_pn(SchemaType::all_of([ok_in_obj, bad_obj]), min3), cfg_val!({})).build();
-  assert!(outer.validate(&cfg_val!({})).is_ok());
-  assert_err_path_contains(outer.resolve(&cfg_val!({})), "$.cfg", "invalid property name \"x\"");
-  assert_compiled_parity(&outer, &[cfg_val!({})]);
-}
-
-#[test]
-fn bulk_step_budget_enforced_across_collections_uniqueness_and_property_names() {
+fn bulk_step_budget_enforced_across_collections_and_uniqueness() {
   // 1. Oversized integer array (hits all_ints_in_range fast path in validate_array_items)
   let int_arr = SchemaType::array(s_ir(Some(0), Some(100_000))).build();
   let big_ints = ConfigValue::Array((0..16_385_i64).map(ConfigValue::Int).collect());
@@ -2239,19 +1844,6 @@ fn bulk_step_budget_enforced_across_collections_uniqueness_and_property_names() 
   let uniq_open_tuple = SchemaType::tuple([s_int()]).open().unique_items(true).build();
   assert_err_contains(uniq_open_tuple.validate(&big_ints), "step budget exceeded");
   assert_err_contains(uniq_open_tuple.resolve(&big_ints), "step budget exceeded");
-
-  // 5. PropertyNames step exhaustion (both fused Map/Object and non-fused AllOf wrapper)
-  let pn_map = SchemaType::map(s_int()).property_names(SchemaType::from(SchemaKind::String { min_len: Some(1), max_len: Some(32), one_of: None, format: None }));
-  let medium_map = ConfigValue::object((0..9_000).map(|i| (format!("k{i}"), ConfigValue::Int(i as i64))).collect::<Vec<_>>());
-  assert_err_contains(pn_map.validate(&medium_map), "step budget exceeded");
-  assert_err_contains(pn_map.compile().validate(&medium_map), "step budget exceeded");
-
-  let pn_non_fused = SchemaType::from(SchemaKind::PropertyNames {
-    inner: Box::new(SchemaType::all_of([SchemaType::object().lenient().build()])),
-    names: Box::new(SchemaType::from(SchemaKind::String { min_len: Some(1), max_len: Some(32), one_of: None, format: None })),
-  });
-  assert_err_contains(pn_non_fused.validate(&big_map_val), "step budget exceeded");
-  assert_err_contains(pn_non_fused.compile().validate(&big_map_val), "step budget exceeded");
 
   // 6. Step exhaustion inside a Union variant must propagate step-budget error (not "no union variant matched")
   let union_arr = SchemaType::union([SchemaType::array(s_int()).build(), SchemaType::boolean()]);
@@ -2471,12 +2063,6 @@ fn not_schema_applicator_validation_export_serde_and_limits() {
   assert!(ref_not.validate(&cfg_val!("allowed")).is_ok());
   assert!(ref_not.validate(&cfg_val!("blocked")).is_err());
   assert_compiled_parity(&ref_not, &[cfg_val!("allowed"), cfg_val!("blocked")]);
-
-  // 5. JSON Schema Draft 2020-12 "not" export
-  let js = SchemaType::not(s_str()).to_json_schema(None, None);
-  assert_eq!(js.get("$schema"), Some(&cfg_val!("https://json-schema.org/draft/2020-12/schema")));
-  assert_eq!(js.get("type"), None);
-  assert_eq!(js.get("not").and_then(|v| v.get("type")), Some(&cfg_val!("string")));
 
   // 6. Serde round-trip
   let bytes = postcard::to_allocvec(&allof_not).unwrap();
@@ -2708,20 +2294,6 @@ fn draft_2020_12_contains_min_max_bounds_defaults_export_serde_and_fatal() {
   assert_eq!(tup_res.resolve(&raw_input).unwrap(), cfg_val!([{ "name" => "alice", "role" => "admin" }]));
   assert_compiled_parity(&tup_res, std::slice::from_ref(&raw_input));
 
-  // 9. to_json_schema() emits contains, minContains, maxContains
-  let js_arr = two_to_three.to_json_schema(None, None);
-  assert_eq!(js_arr.get("contains").and_then(|v| v.get("minimum")), Some(&cfg_val!(10)));
-  assert_eq!(js_arr.get("minContains"), Some(&cfg_val!(2)));
-  assert_eq!(js_arr.get("maxContains"), Some(&cfg_val!(3)));
-  let js_plain = SchemaType::array(s_int()).build().to_json_schema(None, None);
-  assert_eq!(js_plain.get("contains"), None);
-  assert_eq!(js_plain.get("minContains"), None);
-  assert_eq!(js_plain.get("maxContains"), None);
-  let js_tup = tup_contains.to_json_schema(None, None);
-  assert_eq!(js_tup.get("contains").and_then(|v| v.get("minimum")), Some(&cfg_val!(50)));
-  assert_eq!(js_tup.get("minContains"), Some(&cfg_val!(1)));
-  assert_eq!(js_tup.get("maxContains"), Some(&cfg_val!(2)));
-
   // 10. Postcard serde round-trip
   for s in [&two_to_three, &tup_contains] {
     let bytes = postcard::to_allocvec(s).unwrap();
@@ -2824,69 +2396,6 @@ fn const_and_enum_budget_and_kind_mask_hardening() {
   let (nested_idx_s, nested_idx_v) = wrap_obj(indexed_comp, deep_arr(half), half);
   assert_err_contains(nested_idx_s.validate(&nested_idx_v), "nesting depth exceeded");
   assert_err_contains(nested_idx_s.resolve(&nested_idx_v), "nesting depth exceeded");
-}
-
-#[test]
-fn property_names_json_schema_collision_wrapping() {
-  fn assert_unique_keys(v: &ConfigValue) {
-    match v {
-      ConfigValue::Object(o) => {
-        let mut seen = std::collections::HashSet::new();
-        for (k, val) in o.as_slice() {
-          assert!(seen.insert(k.as_str()), "duplicate JSON Schema key {k:?} in {o:?}");
-          assert_unique_keys(val);
-        }
-      }
-      ConfigValue::Array(arr) => arr.iter().for_each(assert_unique_keys),
-      _ => {}
-    }
-  }
-  let wrap_pn = |inner: SchemaType, names: SchemaType| SchemaType::from(SchemaKind::PropertyNames { inner: Box::new(inner), names: Box::new(names) });
-  let min2 = SchemaType::from(SchemaKind::String { min_len: Some(2), max_len: None, one_of: None, format: None });
-  let max8 = SchemaType::from(SchemaKind::String { min_len: None, max_len: Some(8), one_of: None, format: None });
-  let email = SchemaType::string_format(StringFormat::Email);
-
-  // 1. Chained PropertyNames wraps inner in allOf and preserves root metadata outside allOf
-  let chained = wrap_pn(SchemaType::map(s_int()).property_names(min2.clone()), max8.clone());
-  let js = chained.to_json_schema(Some("ChainedPN"), Some("Two key constraints"));
-  assert_unique_keys(&js);
-  assert_eq!(js.get("$schema"), Some(&cfg_val!(DRAFT_2020_12)));
-  assert_eq!(js.get("title"), Some(&cfg_val!("ChainedPN")));
-  assert_eq!(js.get("description"), Some(&cfg_val!("Two key constraints")));
-  assert_eq!(js.get("propertyNames").and_then(|v| v.get("maxLength")), Some(&cfg_val!(8)));
-  let inner_arr = js.get("allOf").and_then(ConfigValue::as_array).expect("chained propertyNames must wrap in allOf");
-  assert_eq!(inner_arr.len(), 1);
-  assert_eq!(inner_arr[0].get("$schema"), None);
-  assert_eq!(inner_arr[0].get("title"), None);
-  assert_eq!(inner_arr[0].get("type"), Some(&cfg_val!("object")));
-  assert_eq!(inner_arr[0].get("propertyNames").and_then(|v| v.get("minLength")), Some(&cfg_val!(2)));
-
-  // 2. Indirect nesting through Defs and sibling UnevaluatedProperties
-  let via_defs =
-    wrap_pn(SchemaType::defs([("keyRule", min2.clone())], SchemaType::object().optional_field("ab", s_int()).lenient().property_names(SchemaType::ref_def("keyRule")).build()), max8.clone());
-  let js_defs = via_defs.to_json_schema(Some("ViaDefs"), None);
-  assert_unique_keys(&js_defs);
-  assert!(js_defs.get("$defs").is_some());
-  assert_eq!(js_defs.get("propertyNames").and_then(|v| v.get("maxLength")), Some(&cfg_val!(8)));
-  assert_eq!(js_defs.get("allOf").and_then(ConfigValue::as_array).map(<[_]>::len), Some(1));
-
-  let via_uneval = wrap_pn(SchemaType::object().optional_field("ab", s_int()).lenient().property_names(min2.clone()).build().unevaluated_properties(ObjectAdditional::Closed), max8.clone());
-  let js_uneval = via_uneval.to_json_schema(None, None);
-  assert_unique_keys(&js_uneval);
-  assert_eq!(js_uneval.get("propertyNames").and_then(|v| v.get("maxLength")), Some(&cfg_val!(8)));
-  let u_inner = &js_uneval.get("allOf").and_then(ConfigValue::as_array).expect("wrapped in allOf")[0];
-  assert_eq!(u_inner.get("unevaluatedProperties"), Some(&cfg_val!(false)));
-  assert_eq!(u_inner.get("propertyNames").and_then(|v| v.get("minLength")), Some(&cfg_val!(2)));
-
-  // 3. Triple-nested PropertyNames preserves all three constraints with unique keys
-  let triple = wrap_pn(wrap_pn(SchemaType::map(s_int()).property_names(min2), max8), email);
-  let js_triple = triple.to_json_schema(None, None);
-  assert_unique_keys(&js_triple);
-  assert_eq!(js_triple.get("propertyNames").and_then(|v| v.get("format")), Some(&cfg_val!("email")));
-  let mid = &js_triple.get("allOf").and_then(ConfigValue::as_array).expect("outer allOf")[0];
-  assert_eq!(mid.get("propertyNames").and_then(|v| v.get("maxLength")), Some(&cfg_val!(8)));
-  let leaf = &mid.get("allOf").and_then(ConfigValue::as_array).expect("mid allOf")[0];
-  assert_eq!(leaf.get("propertyNames").and_then(|v| v.get("minLength")), Some(&cfg_val!(2)));
 }
 
 #[test]
@@ -3026,24 +2535,6 @@ fn fatal_mask_propagation_and_unguarded_cycles_in_unions() {
   let cond_else = SchemaType::from(SchemaKind::OneOf { variants: vec![SchemaType::boolean(), SchemaType::conditional(s_int(), Some(s_int()), Some(SchemaType::ref_def("miss_else")))] });
   assert_err_contains(cond_else.validate(&cfg_val!(true)), "unresolved schema reference \"miss_else\"");
   assert_compiled_parity(&cond_else, &[cfg_val!(true), cfg_val!(5)]);
-
-  // 6. PropertyNames (unfused) with fatal names subschema inside Union and OneOf
-  let pn_unres = SchemaType::from(SchemaKind::PropertyNames { inner: Box::new(s_int()), names: Box::new(SchemaType::ref_def("miss_pn")) });
-  let pn_union = SchemaType::union([s_str(), pn_unres.clone()]);
-  let pn_oneof = SchemaType::from(SchemaKind::OneOf { variants: vec![s_str(), pn_unres] });
-  let obj_k = cfg_val!({ "k" => 1 });
-  assert_err_contains(pn_union.validate(&obj_k), "unresolved schema reference \"miss_pn\"");
-  assert_err_contains(pn_union.resolve(&obj_k), "unresolved schema reference \"miss_pn\"");
-  assert_err_contains(pn_oneof.validate(&obj_k), "unresolved schema reference \"miss_pn\"");
-  assert_compiled_parity(&pn_union, &[cfg_val!("ok"), obj_k.clone()]);
-  assert_compiled_parity(&pn_oneof, &[cfg_val!("ok"), obj_k.clone()]);
-
-  let pn_cyc = SchemaType::defs(
-    [("loop", SchemaType::ref_def("loop"))],
-    SchemaType::union([s_str(), SchemaType::from(SchemaKind::PropertyNames { inner: Box::new(s_int()), names: Box::new(SchemaType::ref_def("loop")) })]),
-  );
-  assert_err_contains(pn_cyc.validate(&obj_k), "nesting depth exceeded");
-  assert_compiled_parity(&pn_cyc, &[cfg_val!("ok"), obj_k]);
 
   // 7. Normal recursive Object and Array unions remain non-fatal and preserve normal dispatch
   let rec_val = SchemaType::defs(

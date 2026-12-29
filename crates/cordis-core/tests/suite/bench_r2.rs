@@ -7,7 +7,7 @@ use std::{
   time::Instant,
 };
 
-use cordis_core::{AsyncCascadeMode, AsyncMode, Component, Context, CoreError, EffectOutput, EventOptions, Inject, LruCache, MutAsyncMode, MutSyncMode, Plugin, RealmId, Service, SyncMode};
+use cordis_core::{AsyncCascadeMode, AsyncMode, Component, Context, CoreError, EffectOutput, EventOptions, Inject, MutAsyncMode, MutSyncMode, Plugin, RealmId, Service, SyncMode};
 
 cordis_core::event_key!(BenchSyncEv => "r2/sync", u64);
 cordis_core::event_key!(BenchBailEv => "r2/bail", SyncMode, u64, Option<u64>);
@@ -417,16 +417,6 @@ fn bench_r2_comprehensive() {
   }
   rec!("reflect_inject_builder", 50_000, || for _ in 0..50_000u32 {
     black_box(Inject::empty().require::<BenchSvc>().optional::<BenchDepSvc>().with_name("extra-a").optional_name("extra-b").contains("extra-a"));
-  });
-  rec!("utils_lru_cache_ops", 100_000, || {
-    let mut lru = LruCache::with_capacity(64);
-    for i in 0..100_000u64 {
-      let k = i & 127;
-      if lru.get(&k).is_none() {
-        lru.insert(k, i);
-      }
-    }
-    black_box(lru.len());
   });
 
   eprintln!("\n=== R2 COMPREHENSIVE BENCHMARK MEDIANS (ns/op) ===");

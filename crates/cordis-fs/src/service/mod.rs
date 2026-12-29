@@ -875,7 +875,7 @@ impl Fs {
           p.rename(temp.clone(), dest.clone(), rename_ctx).await.map(|()| WriteResult::default()).map_err(|e| (e.code == FsErrorCode::Busy, e)).map_err(|(b, e)| (e, b))
         }
       },
-      |r| cordis_core::sleep_ms(busy_retry_backoff_ms(r)),
+      |r| tokio::time::sleep(std::time::Duration::from_millis(busy_retry_backoff_ms(r))),
     )
     .await;
     if commit.is_err() {

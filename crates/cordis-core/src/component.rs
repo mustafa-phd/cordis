@@ -1,5 +1,5 @@
 use crate::{
-  context::{Context, RootHandle},
+  context::Context,
   fiber::{EffectOutput, Fiber, FiberInner, FiberOptions},
   reflect::{Inject, RealmId, declared_provisions, downcast_cfg, empty_inject},
   service::Service,
@@ -275,15 +275,6 @@ impl ComponentRegistryInner {
       old
     });
     drop((rts, old_comp, old_rt));
-  }
-}
-
-impl RootHandle {
-  pub fn replace(&self, old: &Component, new_comp: Component) -> Vec<Fiber> {
-    self.ctx.replace(old, new_comp)
-  }
-  pub fn try_replace(&self, old: &Component, new_comp: Component) -> Result<Vec<Fiber>, CoreError> {
-    self.ctx.try_replace(old, new_comp)
   }
 }
 
