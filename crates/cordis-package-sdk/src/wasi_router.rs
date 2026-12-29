@@ -49,6 +49,17 @@ impl RouteParams {
   pub fn get(&self, name: &str) -> Option<&str> {
     self.values.get(self.names.as_deref()?.iter().position(|k| &**k == name)?)
   }
+  #[inline]
+  pub fn get_index(&self, idx: usize) -> Option<&str> {
+    (idx < self.len()).then(|| self.values.get(idx)).flatten()
+  }
+  #[inline]
+  pub(super) fn get_pair(&self, idx: usize) -> Option<(&str, &str)> {
+    let names = self.names.as_deref()?;
+    let name = names.get(idx)?;
+    let value = self.values.get(idx)?;
+    Some((name, value))
+  }
   pub fn len(&self) -> usize {
     let vlen = match &self.values {
       ParamValues::Empty => 0,
@@ -682,6 +693,38 @@ define_router!(
     finish(resp) => super::finalize_response(resp, is_head)
   }
 );
+macro_rules! impl_typed_verbs {
+  ($($fn_name:ident => $method:ident),+ $(,)?) => {
+    $(
+      pub fn $fn_name<T, H: super::Handler<T, S>>(&mut self, path: &str, handler: H) -> &mut Self {
+        self.route_typed(Method::$method, path, handler)
+      }
+    )+
+  };
+}
+impl<S: 'static> Router<S> {
+  pub fn route_typed<T, H: super::Handler<T, S>>(&mut self, method: Method, path: &str, handler: H) -> &mut Self {
+    self.root.insert(strip_query(path), Some(method), Box::new(move |req, params, state: &S| handler.call(req, params, state)));
+    self
+  }
+  pub fn any_typed<T, H: super::Handler<T, S>>(&mut self, path: &str, handler: H) -> &mut Self {
+    self.root.insert(strip_query(path), None, Box::new(move |req, params, state: &S| handler.call(req, params, state)));
+    self
+  }
+  pub fn fallback_typed<T, H: super::Handler<T, S>>(&mut self, handler: H) -> &mut Self {
+    self.root.fallback = Some(Box::new(RouteEntry { handler: Box::new(move |req, params, state: &S| handler.call(req, params, state)), param_names: None }));
+    self
+  }
+  impl_typed_verbs!(
+    get_typed => Get,
+    post_typed => Post,
+    put_typed => Put,
+    patch_typed => Patch,
+    delete_typed => Delete,
+    head_typed => Head,
+    options_typed => Options,
+  );
+}
 define_router!(
   StreamingRouter, StatefulStreamingRouteHandler, StatefulStreamingRouteMiddleware, StreamingRouteNext, StatefulStreamingRouteNext,
     (req: StreamingRequest, params: RouteParams, writer: ResponseWriter), [], Result<(), HttpError>, Result<(), HttpError>;

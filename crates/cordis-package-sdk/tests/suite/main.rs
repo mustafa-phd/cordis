@@ -108,5 +108,7 @@ pub(crate) mod common {
 #[cfg(all(feature = "runtime", feature = "std", not(target_arch = "wasm32")))]
 mod runtime_and_rpc;
 #[cfg(not(target_arch = "wasm32"))]
+mod wasi_extractors;
+#[cfg(not(target_arch = "wasm32"))]
 mod wasi_wrappers;
 mod wire_and_config;
