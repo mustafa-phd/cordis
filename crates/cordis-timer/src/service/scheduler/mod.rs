@@ -29,6 +29,8 @@ pub(super) type EvictedJob = (JobRecord, Option<Arc<FiberMeta>>);
 pub(super) const LIST_ACTIVE: usize = 0;
 pub(super) const LIST_FIBER: usize = 1;
 pub(super) const LIST_GROUP: usize = 2;
+pub(super) const REC_FLAG_SAVED_REM: u8 = 1;
+pub(super) const REC_FLAG_WC_ANCHORED: u8 = 2;
 const MAX_SLEEP_CHUNK: Duration = Duration::from_secs(30 * 86_400);
 pub(super) const MIN_INTERVAL: Duration = Duration::from_millis(1);
 const NONE_SLOT: u32 = u32::MAX;
@@ -111,7 +113,7 @@ pub(super) enum RunOutcome {
   Panicked(Box<dyn std::any::Any + Send>),
   TimedOut(Duration),
 }
-struct RepeatPlan(Option<Instant>, Duration, Option<Instant>, Option<i64>);
+struct RepeatPlan(Option<Instant>, Duration, Option<Instant>, Option<i64>, bool);
 type NextSchedule = Option<Result<(Duration, Option<Instant>), i64>>;
 fn split_sleep_chunk(now: Instant, delay: Duration) -> (Option<Instant>, Duration) {
   if delay <= MAX_SLEEP_CHUNK {
@@ -170,7 +172,7 @@ impl RepeatSpec {
         let target_ms = next?;
         let base_delay = Duration::from_millis(target_ms.saturating_sub(now_ms).max(0) as u64);
         let (chunk, rem) = split_sleep_chunk(now, base_delay.saturating_add(compute_bounded_jitter(state, now_ms, Some(target_ms))));
-        Some(RepeatPlan(chunk, rem, None, Some(target_ms)))
+        Some(RepeatPlan(chunk, rem, None, Some(target_ms), false))
       }
       None => None,
     }
@@ -300,7 +302,32 @@ pub(super) fn validate_options(mut options: JobOptions) -> Result<Option<Box<Job
   }))
 }
 #[derive(Default)]
-pub(super) struct SchedSync(pub(super) Notify, Notify, pub(super) [AtomicUsize; 2], [AtomicBool; 2], Mutex<FastMap<Arc<str>, u64>>, pub(super) Mutex<FastMap<FiberKey, Arc<FiberMeta>>>);
+pub(super) struct SchedSync(pub(super) Notify, Notify, pub(super) [AtomicUsize; 2], pub(super) [AtomicBool; 3], Mutex<FastMap<Arc<str>, u64>>, pub(super) Mutex<FastMap<FiberKey, Arc<FiberMeta>>>);
+pub(super) fn standby_current() -> bool {
+  let Ok(handle) = RuntimeHandle::try_current() else { return false };
+  loop {
+    let s = get_or_create_scheduler_for(&handle);
+    ret_if!(s.4.3[0].load(Ordering::Acquire), false);
+    let changed = !s.4.3[2].swap(true, Ordering::AcqRel);
+    if s.4.3[1].load(Ordering::Acquire) {
+      s.4.3[2].store(false, Ordering::Release);
+      continue;
+    }
+    if s.4.3[0].load(Ordering::Acquire) {
+      s.4.3[2].store(false, Ordering::Release);
+      return false;
+    }
+    if changed {
+      let used = s.3.load(Ordering::Acquire);
+      s.for_each_shard_in_mask(used, |_, shard| {
+        if shard.4.3[1].load(Ordering::Acquire) {
+          shard.4.0.notify_one();
+        }
+      });
+    }
+    return changed;
+  }
+}
 pub(super) struct Scheduler(RuntimeHandle, RuntimeId, pub(super) Arc<VirtualClock>, pub(super) Arc<AtomicU32>, pub(super) SchedSync, [Arc<Shard>; SHARD_COUNT]);
 impl Scheduler {
   pub(super) fn shard_for_id(&self, id: u64) -> &Arc<Shard> {
@@ -417,12 +444,33 @@ impl Scheduler {
     drop_evicted(Some(self), None, all_evicted);
     total
   }
+  pub(super) fn is_standby(&self) -> bool {
+    self.4.3[2].load(Ordering::Acquire) && !self.4.3[0].load(Ordering::Acquire)
+  }
+  pub(super) fn resume_all_inner(self: &Arc<Self>) -> bool {
+    ret_if!(!self.4.3[2].swap(false, Ordering::AcqRel), false);
+    let used = self.3.load(Ordering::Acquire);
+    self.for_each_shard_in_mask(used, |_, shard| {
+      let (dg, notify) = {
+        let mut inner = lock(&shard.5);
+        if inner.needs_driver() {
+          inner.ensure_driver_gen(shard).map_or_else(|| (None, inner.take_notify_token()), |dg| (Some(dg), false))
+        } else {
+          (None, inner.10.0.is_some() && inner.take_notify_token())
+        }
+      };
+      shard.maybe_wake(Some(self), dg, notify);
+    });
+    self.prune_if_idle();
+    true
+  }
   pub(super) async fn wait_idle_inner(&self, timeout: Option<Duration>) -> bool {
     let wait_fut = wait_until(&self.4.0, || self.4.2[0].load(Ordering::Acquire) == 0);
     if let Some(dur) = timeout { tokio::time::timeout(dur, wait_fut).await.is_ok() } else { (wait_fut.await, true).1 }
   }
   pub(super) async fn drain_inner(self: &Arc<Self>, timeout: Option<Duration>) -> DrainOutcome {
     self.4.3[0].store(true, Ordering::Release);
+    self.4.3[2].store(false, Ordering::Release);
     self.5.iter().for_each(|s| s.4.3[0].store(true, Ordering::SeqCst));
     self.4.1.notify_waiters();
     let mut all_evicted = Vec::new();
@@ -467,7 +515,12 @@ impl Scheduler {
   }
   /// Strict global lock order: `SCHEDULERS` -> `Scheduler::by_name` -> `Scheduler::fiber_meta` -> `Shard::inner[0..SHARD_COUNT]`.
   fn prune_if_idle(self: &Arc<Self>) {
-    let is_busy = || self.4.3[1].load(Ordering::Acquire) || self.4.2[1].load(Ordering::Acquire) != 0 || self.sum_shards(|s| s.4.2[1].load(Ordering::Acquire)) != 0;
+    let is_busy = || {
+      self.4.3[1].load(Ordering::Acquire)
+        || (self.4.3[2].load(Ordering::Acquire) && !self.4.3[0].load(Ordering::Acquire))
+        || self.4.2[1].load(Ordering::Acquire) != 0
+        || self.sum_shards(|s| s.4.2[1].load(Ordering::Acquire)) != 0
+    };
     ret_if!(is_busy());
     let mut map = lock(&SCHEDULERS);
     ret_if!(is_busy());

@@ -144,9 +144,12 @@ impl DstRule {
     Self::new(self.std_offset_secs, self.dst_offset_secs, self.start, self.end)
   }
 }
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_TZIF_BYTES: usize = 65_536;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_CACHED_TZIF_ZONES: usize = 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_NEGATIVE_TZIF_ZONES: usize = 1024;
 struct TzifZone {
   name: Box<str>,
   transitions: Box<[i64]>,
@@ -251,12 +254,14 @@ fn validate_iana_name(name: &str) -> bool {
   }
   parts >= 2
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn take<'a>(bytes: &'a [u8], pos: &mut usize, n: usize, msg: &str) -> Result<&'a [u8], CronError> {
   let end = pos.checked_add(n).filter(|&e| e <= bytes.len()).ok_or_else(|| cron_err(msg.into()))?;
   let slice = &bytes[*pos..end];
   *pos = end;
   Ok(slice)
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn read_tzif_header(slice: &[u8]) -> Result<(u8, [usize; 6]), CronError> {
   ensure!(slice.len() >= 44 && &slice[0..4] == b"TZif", cron_err("malformed TZif header".into()));
   let ver = slice[4];
@@ -268,6 +273,7 @@ fn read_tzif_header(slice: &[u8]) -> Result<(u8, [usize; 6]), CronError> {
   ensure!(isut == 0 || isut == typ, cron_err("invalid TZif isut count".into()));
   Ok((ver, counts))
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_tzif_bytes(name: &str, bytes: &[u8]) -> Result<TzifZone, CronError> {
   ensure!(bytes.len() <= MAX_TZIF_BYTES, cron_err(format!("TZif payload exceeds maximum of {MAX_TZIF_BYTES} bytes")));
   let (v1, [isut1, isstd1, leap1, time1, typ1, ch1]) = read_tzif_header(bytes)?;
@@ -533,25 +539,45 @@ fn load_tzif_from_disk(name: &str) -> Result<Option<TzifZone>, CronError> {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct TzifCache {
-  entries: cordis_core::FastMap<Box<str>, Option<Arc<TzifZone>>>,
-  order: VecDeque<Box<str>>,
+  positive: cordis_core::FastMap<Box<str>, Arc<TzifZone>>,
+  positive_order: VecDeque<Box<str>>,
+  negative: cordis_core::FastMap<Box<str>, ()>,
+  negative_order: VecDeque<Box<str>>,
 }
 #[cfg(not(target_arch = "wasm32"))]
 static TZIF_CACHE: std::sync::LazyLock<std::sync::Mutex<TzifCache>> = std::sync::LazyLock::new(|| std::sync::Mutex::new(TzifCache::default()));
 #[cfg(not(target_arch = "wasm32"))]
 fn lookup_cached_iana(name: &str) -> Option<Option<CronTimeZone>> {
-  cordis_core::lock::lock(&TZIF_CACHE).entries.get(name).map(|entry| entry.as_ref().map(|tz| CronTimeZone::Iana(IanaZone(Arc::clone(tz)))))
+  let cache = cordis_core::lock::lock(&TZIF_CACHE);
+  if let Some(tz) = cache.positive.get(name) {
+    return Some(Some(CronTimeZone::Iana(IanaZone(Arc::clone(tz)))));
+  }
+  cache.negative.contains_key(name).then_some(None)
 }
 #[cfg(not(target_arch = "wasm32"))]
 fn insert_cached_iana(name: &str, val: Option<Arc<TzifZone>>) {
   let mut cache = cordis_core::lock::lock(&TZIF_CACHE);
-  if !cache.entries.contains_key(name) {
-    while cache.entries.len() >= MAX_CACHED_TZIF_ZONES {
-      let Some(old) = cache.order.pop_front() else { break };
-      cache.entries.remove(&old);
+  match val {
+    Some(tz) => {
+      if !cache.positive.contains_key(name) {
+        while cache.positive.len() >= MAX_CACHED_TZIF_ZONES {
+          let Some(old) = cache.positive_order.pop_front() else { break };
+          cache.positive.remove(&old);
+        }
+        cache.positive_order.push_back(Box::from(name));
+        cache.positive.insert(Box::from(name), tz);
+      }
     }
-    cache.order.push_back(Box::from(name));
-    cache.entries.insert(Box::from(name), val);
+    None => {
+      if !cache.positive.contains_key(name) && !cache.negative.contains_key(name) {
+        while cache.negative.len() >= MAX_NEGATIVE_TZIF_ZONES {
+          let Some(old) = cache.negative_order.pop_front() else { break };
+          cache.negative.remove(&old);
+        }
+        cache.negative_order.push_back(Box::from(name));
+        cache.negative.insert(Box::from(name), ());
+      }
+    }
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -598,7 +624,7 @@ impl<'de> Deserialize<'de> for CronTimeZone {
       WireTimeZone::Utc => Ok(Self::Utc),
       WireTimeZone::FixedOffset(off) => Self::fixed_offset(off).map_err(serde::de::Error::custom),
       WireTimeZone::Dst(rule) => rule.validate().map(Self::Dst).map_err(serde::de::Error::custom),
-      WireTimeZone::Iana(name) => Self::resolve_iana(&name, false).map_err(serde::de::Error::custom),
+      WireTimeZone::Iana(name) => Self::resolve_iana(&name, true).map_err(serde::de::Error::custom),
     }
   }
 }
