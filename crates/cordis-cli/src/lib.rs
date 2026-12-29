@@ -104,10 +104,10 @@ pub use cordis_fs::{read_bounded_bytes, read_bounded_string, read_bounded_string
 pub use env::*;
 #[cfg(all(not(target_arch = "wasm32"), feature = "hmr"))]
 pub use hmr::*;
-#[cfg(all(not(target_arch = "wasm32"), feature = "builder"))]
-pub use {builder::*, dev::*};
 #[cfg(all(feature = "runtime", feature = "json", not(target_arch = "wasm32")))]
 pub use json_schema::to_json_schema;
+#[cfg(all(not(target_arch = "wasm32"), feature = "builder"))]
+pub use {builder::*, dev::*};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use {commands::*, config::*, include::*, ipc::*, runtime::*, scaffold::*, signing::*, wasm_host::*, yaml::*};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]

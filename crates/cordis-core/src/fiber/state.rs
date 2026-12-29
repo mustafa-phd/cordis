@@ -1,0 +1,306 @@
+use super::disposable::{DEFAULT_TIMEOUT, Disposable, DisposerFn, EffectEntry, EffectOutput, InternalDisposer, NEXT_FIBER_ID, ROOT_NAME, UpdateHookFn, timeout_err_for};
+use crate::{
+  component::ComponentRuntime,
+  context::{Context, RootState},
+  events::{EventBus, HookEntry},
+  reflect::{Inject, RealmId},
+  service::{BindingChain, BindingChainIds, ServiceBinding},
+  utils::{AbortSignal, AnyArc, CoreError, Deadline, EffectLabel, IdPath, RealmMap, catch_sync, chain::Chain, lock::read, start_deadline, unit_arc},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+  fmt,
+  sync::{
+    Arc, RwLock,
+    atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+  },
+  time::Duration,
+};
+use tokio::sync::{Notify, oneshot};
+
+#[derive(Clone, Default)]
+pub struct FiberOptions {
+  pub apply_timeout: Option<Duration>,
+  pub dispose_timeout: Option<Duration>,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FiberState {
+  #[default]
+  Pending = 0,
+  Loading = 1,
+  Active = 2,
+  Failed = 3,
+  Disposed = 4,
+  Unloading = 5,
+  Updating = 6,
+}
+impl FiberState {
+  pub(super) const STATE_MASK: u8 = 0x0f;
+  pub(super) const DISPOSED_BIT: u8 = 0x10;
+  pub(super) const BUSY_BIT: u8 = 0x20;
+  const READY_MASK: u8 = 0x0b | Self::DISPOSED_BIT;
+  #[inline(always)]
+  fn encode(self, disposed: bool, busy: bool) -> u8 {
+    (self as u8) | (u8::from(disposed) << 4) | (u8::from(busy) << 5)
+  }
+  #[inline(always)]
+  fn decode(bits: u8) -> Self {
+    const STATES: [FiberState; 7] = [FiberState::Pending, FiberState::Loading, FiberState::Active, FiberState::Failed, FiberState::Disposed, FiberState::Unloading, FiberState::Updating];
+    STATES.get((bits & Self::STATE_MASK) as usize).copied().unwrap_or(FiberState::Pending)
+  }
+  #[inline(always)]
+  fn is_ready_bits(bits: u8) -> bool {
+    (bits & Self::READY_MASK) == Self::Active as u8
+  }
+  #[inline(always)]
+  pub(super) fn is_disposed_bits(bits: u8) -> bool {
+    (bits & Self::DISPOSED_BIT) != 0
+  }
+  #[inline(always)]
+  pub(super) fn is_running_bits(bits: u8) -> bool {
+    !Self::is_disposed_bits(bits) && matches!(bits & Self::STATE_MASK, 1 | 2 | 6)
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FiberSnapshot {
+  Pending { missing: Vec<String> },
+  Loading,
+  Active,
+  Failed { reason: String },
+  Disposed,
+  Unloading,
+  Updating,
+}
+impl FiberSnapshot {
+  pub fn state(&self) -> FiberState {
+    match self {
+      Self::Pending { .. } => FiberState::Pending,
+      Self::Loading => FiberState::Loading,
+      Self::Active => FiberState::Active,
+      Self::Failed { .. } => FiberState::Failed,
+      Self::Disposed => FiberState::Disposed,
+      Self::Unloading => FiberState::Unloading,
+      Self::Updating => FiberState::Updating,
+    }
+  }
+}
+
+pub(super) type UpdateHookEntry = (AtomicBool, UpdateHookFn);
+pub(super) type PendingUpdate = (AnyArc, oneshot::Sender<Result<(), CoreError>>);
+pub(super) type ApplyOutcome = Option<Result<Arc<EffectEntry>, (CoreError, bool)>>;
+pub(super) type DisposedCleanup = (Option<Context>, Vec<String>, Option<u64>, Option<Arc<Inject>>, Option<PendingUpdate>, bool, Vec<(Arc<str>, RealmId)>, Vec<(Arc<str>, RealmId)>);
+pub(super) type CleanupParts = (Option<AbortSignal>, Option<AbortSignal>, Chain<Arc<EffectEntry>>, RealmMap<Arc<ServiceBinding>>, RealmMap<BindingChain>);
+
+#[derive(Default)]
+pub(crate) struct FiberData {
+  pub(super) state: FiberState,
+  pub(super) generation: u64,
+  pub(super) requested: u64,
+  pub(super) observed: u64,
+  pub(crate) disposed: bool,
+  pub(super) driver_active: bool,
+  pub(super) live: bool,
+  pub(super) needs_restart: bool,
+  pub(super) needs_reeval: bool,
+  pub(super) contender_retry: bool,
+  pub(super) has_provider_entry: bool,
+  pub(super) config: Option<AnyArc>,
+  pub(crate) inject: Option<Arc<Inject>>,
+  pub(crate) runtime: Option<Arc<ComponentRuntime>>,
+  pub(crate) parent_disposer: Option<Disposable>,
+  pub(crate) ctx: Option<Context>,
+  pub(super) signal: Option<AbortSignal>,
+  pub(super) tasks_cancel: Option<AbortSignal>,
+  pub(super) failure: Option<CoreError>,
+  pub(super) disposables: Chain<Arc<EffectEntry>>,
+  pub(super) update_hooks: Chain<Arc<UpdateHookEntry>>,
+  pub(crate) provisions: RealmMap<Arc<ServiceBinding>>,
+  pub(crate) dependencies: RealmMap<BindingChain>,
+  pub(super) optional_ids: Vec<(String, Option<BindingChainIds>)>,
+  pub(crate) contender_keys: Vec<(Arc<str>, RealmId)>,
+  pub(super) withheld_contender_keys: Vec<(Arc<str>, RealmId)>,
+  pub(super) pending_update: Option<PendingUpdate>,
+}
+impl FiberData {
+  pub(super) fn is_running(&self) -> bool {
+    !self.disposed && matches!(self.state, FiberState::Loading | FiberState::Active | FiberState::Updating)
+  }
+  pub(super) fn is_busy(&self) -> bool {
+    self.driver_active || self.needs_restart || self.needs_reeval || self.pending_update.is_some()
+  }
+  pub(super) fn take_cleanup_parts(&mut self) -> CleanupParts {
+    self.live = false;
+    self.optional_ids.clear();
+    (self.signal.take(), self.tasks_cancel.take(), std::mem::take(&mut self.disposables), std::mem::take(&mut self.provisions), std::mem::take(&mut self.dependencies))
+  }
+}
+impl Drop for FiberInner {
+  fn drop(&mut self) {
+    let keys = std::mem::take(&mut self.data.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).contender_keys);
+    (!keys.is_empty()).then(|| self.root.services.remove_contender(self.id, &keys));
+  }
+}
+impl PartialEq for Fiber {
+  fn eq(&self, other: &Self) -> bool {
+    self.inner.id == other.inner.id
+  }
+}
+impl Eq for Fiber {}
+
+pub(crate) struct FiberInner {
+  pub(super) id: u64,
+  pub(super) is_root: bool,
+  pub(super) root: Arc<RootState>,
+  pub(crate) parent: Option<Context>,
+  pub(super) ancestor_ids: IdPath,
+  pub(super) options: FiberOptions,
+  pub(super) state_bits: AtomicU8,
+  pub(super) generation: AtomicU64,
+  pub(super) active_tasks: AtomicUsize,
+  pub(super) settle_waiters: AtomicUsize,
+  pub(super) tasks_notify: Notify,
+  pub(super) settle_notify: Notify,
+  pub(crate) data: RwLock<FiberData>,
+}
+
+#[derive(Clone)]
+pub struct Fiber {
+  pub(crate) inner: Arc<FiberInner>,
+}
+impl_debug! {
+  Disposable: |s, f| f.debug_struct("Disposable").field("id", &s.entry.id).field("label", &s.entry.label).finish();
+  Fiber: |s, f| f.debug_struct("Fiber").field("id", &s.id()).field("name", &s.name()).field("state", &s.state()).finish();
+}
+
+impl Fiber {
+  fn build(id: u64, is_root: bool, root: Arc<RootState>, parent: Option<Context>, ancestor_ids: IdPath, options: FiberOptions, data: FiberData) -> Self {
+    let (state_bits, generation, active_tasks, settle_waiters) =
+      (AtomicU8::new(data.state.encode(data.disposed, data.is_busy())), AtomicU64::new(data.generation), AtomicUsize::new(0), AtomicUsize::new(0));
+    let (tasks_notify, settle_notify, data) = (Notify::new(), Notify::new(), RwLock::new(data));
+    Self { inner: Arc::new(FiberInner { id, is_root, root, parent, ancestor_ids, options, state_bits, generation, active_tasks, settle_waiters, tasks_notify, settle_notify, data }) }
+  }
+  pub(crate) fn new_root(root: Arc<RootState>) -> Self {
+    Self::build(0, true, root, None, IdPath::single(0), FiberOptions::default(), FiberData { state: FiberState::Active, generation: 1, config: Some(unit_arc()), ..Default::default() })
+  }
+  pub(crate) fn new_derived_root(root: Arc<RootState>) -> Self {
+    let id = NEXT_FIBER_ID.fetch_add(1, Ordering::Relaxed);
+    Self::build(id, false, root, None, IdPath::single(0).push(id), FiberOptions::default(), FiberData { state: FiberState::Active, generation: 1, config: Some(unit_arc()), ..Default::default() })
+  }
+  pub(crate) fn new_child(root: Arc<RootState>, parent: Context, options: FiberOptions, config: AnyArc, inject: Arc<Inject>, runtime: Arc<ComponentRuntime>) -> Self {
+    let id = NEXT_FIBER_ID.fetch_add(1, Ordering::Relaxed);
+    let ancestor_ids = parent.fiber().inner.ancestor_ids.push(id);
+    Self::build(
+      id,
+      false,
+      root,
+      Some(parent),
+      ancestor_ids,
+      options,
+      FiberData { state: FiberState::Pending, config: Some(config), inject: (!inject.is_empty()).then_some(inject), runtime: Some(runtime), ..Default::default() },
+    )
+  }
+  pub fn id(&self) -> u64 {
+    self.inner.id
+  }
+  pub fn is_root(&self) -> bool {
+    self.inner.is_root
+  }
+  pub fn is_ready(&self) -> bool {
+    FiberState::is_ready_bits(self.inner.state_bits.load(Ordering::Acquire))
+  }
+  pub fn is_disposed(&self) -> bool {
+    FiberState::is_disposed_bits(self.inner.state_bits.load(Ordering::Acquire))
+  }
+  #[inline(always)]
+  pub(crate) fn ancestor_ids(&self) -> &IdPath {
+    &self.inner.ancestor_ids
+  }
+  pub fn name(&self) -> String {
+    self.name_arc().to_string()
+  }
+  pub(crate) fn name_arc(&self) -> Arc<str> {
+    if self.inner.is_root { Arc::clone(&ROOT_NAME) } else { read(&self.inner.data).runtime.as_deref().and_then(|r| r.name.clone()).unwrap_or_else(|| Arc::from(format!("fiber#{}", self.inner.id))) }
+  }
+  pub fn parent(&self) -> Option<Fiber> {
+    self.inner.parent.as_ref().map(|p| p.fiber().clone())
+  }
+  pub fn config(&self) -> AnyArc {
+    read(&self.inner.data).config.clone().unwrap_or_else(unit_arc)
+  }
+  pub fn inject(&self) -> Inject {
+    read(&self.inner.data).inject.as_deref().cloned().unwrap_or_default()
+  }
+  pub fn generation(&self) -> u64 {
+    self.inner.generation.load(Ordering::Acquire)
+  }
+  pub fn effect<F: FnOnce() -> Result<EffectOutput, CoreError>>(&self, setup: F, label: Option<&str>) -> Result<Disposable, CoreError> {
+    self.effect_in_context(&self.ctx(), setup, label)
+  }
+  pub(crate) fn effect_in_context<F: FnOnce() -> Result<EffectOutput, CoreError>>(&self, ctx: &Context, setup: F, label: Option<&str>) -> Result<Disposable, CoreError> {
+    self.effect_with_entry(ctx, || Ok(EffectEntry::from_output(catch_sync(label.unwrap_or("effect"), setup)?, label.map(|l| EffectLabel::Shared(Arc::from(l))), Some(Arc::downgrade(&self.inner)))))
+  }
+  #[inline]
+  pub(crate) fn attach_event_hook(&self, ctx: &Context, bus: Arc<EventBus>, entry: Arc<HookEntry>, label: EffectLabel) -> Result<Disposable, CoreError> {
+    self.attach_running_disposable(ctx, InternalDisposer::EventHook { bus, entry }, label, true)
+  }
+  pub(crate) fn attach_child_fiber(&self, ctx: &Context, child: Fiber) -> Result<Disposable, CoreError> {
+    self.attach_running_disposable(ctx, InternalDisposer::ChildFiber(child), EffectLabel::Borrowed("fiber"), false)
+  }
+  pub(crate) fn effect_sync_dispose<F: FnOnce() -> Result<(), CoreError> + Send + 'static>(&self, ctx: &Context, f: F) -> Result<Disposable, CoreError> {
+    self.attach_running_disposable(ctx, InternalDisposer::User(DisposerFn::Sync(Box::new(f))), EffectLabel::Borrowed("dispose"), true)
+  }
+  pub(crate) fn trigger_reevaluate(&self) {
+    if !self.inner.is_root {
+      self.poke_and_notify(|d| {
+        if d.disposed {
+          return false;
+        }
+        d.needs_reeval = true;
+        true
+      });
+    }
+  }
+  pub(super) fn notify_settle(&self) {
+    if self.inner.settle_waiters.load(Ordering::Acquire) > 0 {
+      self.inner.settle_notify.notify_waiters();
+    }
+  }
+  #[inline]
+  pub(super) fn sync_bits(&self, d: &FiberData) {
+    self.inner.state_bits.store(d.state.encode(d.disposed, d.is_busy()), Ordering::Release);
+  }
+  pub(super) fn deadline(&self, apply: bool) -> Deadline {
+    start_deadline(if apply { self.inner.options.apply_timeout } else { self.inner.options.dispose_timeout }.or(Some(DEFAULT_TIMEOUT)))
+  }
+  pub(super) fn report_if_err(&self, r: Result<(), CoreError>) {
+    if let Err(e) = r {
+      self.ctx().report_error(e);
+    }
+  }
+  pub(super) fn make_ctx(&self, g: u64) -> Context {
+    self.inner.parent.as_ref().map_or_else(|| Context::root_with_fiber(Arc::clone(&self.inner.root), self.clone(), false), |p| p.set_child_fiber(self.clone(), g))
+  }
+  pub(super) fn timeout_err(&self, phase: &str, d: Duration) -> CoreError {
+    timeout_err_for(Some(self), phase, d)
+  }
+  pub fn state(&self) -> FiberState {
+    FiberState::decode(self.inner.state_bits.load(Ordering::Acquire))
+  }
+  pub(crate) fn ctx(&self) -> Context {
+    let d = read(&self.inner.data);
+    d.ctx.clone().unwrap_or_else(|| self.make_ctx(d.generation))
+  }
+  pub(crate) fn same_runtime(&self, root: &Arc<RootState>) -> bool {
+    Arc::ptr_eq(&self.inner.root, root)
+  }
+  pub(crate) fn is_ancestor_of(&self, other: &Fiber) -> bool {
+    Arc::ptr_eq(&self.inner.root, &other.inner.root) && self.inner.ancestor_ids.is_ancestor_of(&other.inner.ancestor_ids)
+  }
+  pub(crate) fn is_active_or_unloading(&self) -> bool {
+    let b = self.inner.state_bits.load(Ordering::Acquire);
+    FiberState::is_running_bits(b) || (b & FiberState::STATE_MASK) == FiberState::Unloading as u8
+  }
+}

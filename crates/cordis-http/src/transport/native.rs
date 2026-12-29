@@ -1,11 +1,11 @@
 use super::proxy_wire::{HttpProxyConnector, ProxyBase, ProxyConnectConnector, TlsArg, WireTypedError, conn_err, typed_conn_err};
 use super::{FetchFuture, FetchInit, HttpTransport};
 use crate::body::{HttpResponse, HttpVersion, RequestBody, ResponseBody, bytes_to_native, native_to_bytes};
+use crate::lru::LruCache;
 use crate::security::{DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, SsrfError, is_blocked_ip};
 #[cfg(feature = "tls")]
 use crate::security::{cached_http_rustls_client_config, cached_http_rustls_client_config_for_version, validated_tls_cache_builds, validated_tls_cache_hits, validated_tls_cache_len};
 use crate::settings::{DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, HttpVersionPolicy, duration_to_ms};
-use crate::lru::LruCache;
 use crate::{AsciiStr, error::HttpError, error::HttpErrorCode, headers::HttpHeaders, url::sanitize_parsed_url, url::sanitize_parsed_url_owned};
 use cordis_core::AbortSignal;
 use futures_util::{FutureExt, StreamExt, future, stream, stream::FuturesUnordered};

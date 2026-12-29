@@ -144,9 +144,7 @@ fn write_json_schema<'a>(schema: &'a SchemaType, depth: usize, em: &mut JsonSche
     SchemaKind::Union { variants: vs } | SchemaKind::OneOf { variants: vs } | SchemaKind::AllOf { variants: vs } => {
       out.push((if matches!(schema.kind(), SchemaKind::Union { .. }) { "anyOf" } else { schema.name() }.into(), em.build_seq(vs, depth + 1)))
     }
-    SchemaKind::Optional { inner } => {
-      out.push(("anyOf".into(), V::Array(vec![em.node(inner, depth + 1), V::Object(obj([("type".into(), V::String("null".into()))]))])))
-    }
+    SchemaKind::Optional { inner } => out.push(("anyOf".into(), V::Array(vec![em.node(inner, depth + 1), V::Object(obj([("type".into(), V::String("null".into()))]))]))),
     SchemaKind::Map { values: vs, min_properties: mn, max_properties: mx } => {
       push_opts(out, [("additionalProperties", Some(em.node(vs, depth + 1))), ("minProperties", mn.map(il)), ("maxProperties", mx.map(il))])
     }

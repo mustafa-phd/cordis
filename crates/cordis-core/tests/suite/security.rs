@@ -1,6 +1,4 @@
-use cordis_core::{
-  Component, Context, CoreError, EffectOutput, EventKey, EventListenerObserver, EventOptions, Fiber, FiberSnapshot, FiberState, Inject, ListenerEvent, RootHandle, Service, SyncMode,
-};
+use cordis_core::{Component, Context, CoreError, EffectOutput, EventKey, EventListenerObserver, EventOptions, Fiber, FiberSnapshot, FiberState, Inject, ListenerEvent, RootHandle, Service, SyncMode};
 use std::sync::{
   Arc, Mutex,
   atomic::{AtomicUsize, Ordering},

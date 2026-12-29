@@ -1,0 +1,139 @@
+use futures_util::{
+  FutureExt,
+  future::{BoxFuture, ready},
+};
+use std::{
+  any::Any,
+  collections::hash_map::RandomState,
+  future::Future,
+  hash::BuildHasher,
+  panic::AssertUnwindSafe,
+  sync::{Arc, LazyLock},
+  time::Duration,
+};
+
+macro_rules! impl_default_new { ($($ty:ty),+ $(,)?) => { $(impl Default for $ty { fn default() -> Self { Self::new() } })+ }; }
+macro_rules! impl_from { ($($src:ty => $dst:ty: |$v:ident| $body:expr;)+) => { $(impl From<$src> for $dst { fn from($v: $src) -> Self { $body } })+ }; }
+macro_rules! impl_debug { ($($ty:ty: |$s:ident, $f:ident| $body:expr;)+) => { $(impl fmt::Debug for $ty { fn fmt(&self, $f: &mut fmt::Formatter<'_>) -> fmt::Result { let $s = self; $body } })+ }; }
+
+mod abort;
+pub(crate) mod chain;
+mod collections;
+mod error;
+
+pub use abort::{AbortController, AbortSignal, AbortSubscription};
+pub(crate) use abort::{AbortInner, wait_with};
+pub(crate) use collections::{CachePadded, DirtyKeys, EffectLabel, IdPath, RealmMap, SingleOrMap, SmallArcMap, hash_str_const};
+pub use collections::{FastBuildHasher, FastHasher, FastMap, FastSet};
+pub use error::{AggregateError, CoreError};
+
+pub mod lock {
+  use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+  #[inline]
+  pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+  }
+  #[inline]
+  pub fn into_inner<T>(m: Mutex<T>) -> T {
+    m.into_inner().unwrap_or_else(PoisonError::into_inner)
+  }
+  #[inline]
+  pub fn read<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(PoisonError::into_inner)
+  }
+  #[inline]
+  pub fn write<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(PoisonError::into_inner)
+  }
+}
+
+#[inline]
+pub fn now_epoch_ms() -> u64 {
+  std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+pub(crate) type AnyArc = Arc<dyn Any + Send + Sync>;
+pub(crate) type Deadline = Option<(Duration, tokio::time::Instant)>;
+
+static UNIT_ARC: LazyLock<AnyArc> = LazyLock::new(|| Arc::new(()));
+static HASH_SEED: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15_u64));
+pub(crate) struct DropGuard<F: FnOnce()>(pub(crate) Option<F>);
+impl<F: FnOnce()> Drop for DropGuard<F> {
+  fn drop(&mut self) {
+    self.0.take().into_iter().for_each(|f| f());
+  }
+}
+pub(crate) enum PollStep<T> {
+  Ready(T),
+  Pending(BoxFuture<'static, T>),
+}
+
+pub(crate) async fn catch_future_panic<T>(ctx: &str, fut: impl Future<Output = Result<T, CoreError>>) -> Result<T, CoreError> {
+  AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, ctx)))
+}
+#[inline]
+pub(crate) fn poll_async_map<O: Send + 'static, R: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static>(
+  name: &'static str, cx: &mut std::task::Context<'_>, f: impl FnOnce() -> Fut, map: impl FnOnce(O) -> R + Send + 'static,
+) -> PollStep<Result<R, CoreError>> {
+  std::panic::catch_unwind(AssertUnwindSafe(|| {
+    let mut fut = Box::pin(f());
+    match fut.as_mut().poll(cx) {
+      std::task::Poll::Ready(res) => PollStep::Ready(res.map(map)),
+      std::task::Poll::Pending => PollStep::Pending(Box::pin(async move { catch_future_panic(name, fut).await.map(map) })),
+    }
+  }))
+  .unwrap_or_else(|p| PollStep::Ready(Err(CoreError::from_panic(p, name))))
+}
+#[inline]
+pub(crate) fn await_poll_step<T>(f: impl FnOnce(&mut std::task::Context<'_>) -> PollStep<T>) -> impl Future<Output = T> {
+  let mut st: Result<Option<_>, BoxFuture<'static, T>> = Ok(Some(f));
+  std::future::poll_fn(move |cx| match &mut st {
+    Err(fut) => fut.as_mut().poll(cx),
+    Ok(init) => match init.take().map(|f| f(cx)) {
+      Some(PollStep::Ready(v)) => std::task::Poll::Ready(v),
+      Some(PollStep::Pending(fut)) => (st = Err(fut), std::task::Poll::Pending).1,
+      None => std::task::Poll::Pending,
+    },
+  })
+}
+#[inline]
+pub(crate) fn unit_arc() -> AnyArc {
+  Arc::clone(&UNIT_ARC)
+}
+#[inline]
+pub(crate) fn hash_seed() -> u64 {
+  *HASH_SEED
+}
+pub(crate) fn catch_sync<T>(ctx: &str, f: impl FnOnce() -> Result<T, CoreError>) -> Result<T, CoreError> {
+  std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|p| Err(CoreError::from_panic(p, ctx)))
+}
+pub(crate) fn catch_async_call<O: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static>(
+  name: &'static str, f: impl FnOnce() -> Fut,
+) -> BoxFuture<'static, Result<O, CoreError>> {
+  match catch_sync(name, || Ok(f())) {
+    Ok(fut) => Box::pin(catch_future_panic(name, fut)),
+    Err(e) => Box::pin(ready(Err(e))),
+  }
+}
+pub(crate) async fn catch_async_res<T, Fut: Future<Output = Result<T, CoreError>>>(ctx: &str, f: impl FnOnce() -> Fut) -> Result<T, CoreError> {
+  catch_future_panic(ctx, catch_sync(ctx, || Ok(f()))?).await
+}
+pub(crate) fn start_deadline(d: Option<Duration>) -> Deadline {
+  d.filter(|d| !d.is_zero()).and_then(|d| tokio::runtime::Handle::try_current().ok().map(|_| (d, tokio::time::Instant::now() + d)))
+}
+pub(crate) fn finish_agg<T>(event: &str, ok: T, errors: Vec<String>) -> Result<T, AggregateError> {
+  if errors.is_empty() { Ok(ok) } else { Err(AggregateError::new(event, errors)) }
+}
+pub(crate) fn into_any_arc<C: Any + Send + Sync + 'static>(config: C) -> AnyArc {
+  let mut opt = Some(config);
+  if let Some(arc) = (&mut opt as &mut dyn Any).downcast_mut::<Option<AnyArc>>().and_then(Option::take) {
+    return arc;
+  }
+  opt.map_or_else(unit_arc, |c| Arc::new(c))
+}
+pub(crate) async fn run_before<F: Future>(deadline: Deadline, fut: F) -> Result<F::Output, Duration> {
+  match deadline {
+    Some((total, at)) => tokio::time::timeout_at(at, fut).await.map_err(|_| total),
+    None => Ok(fut.await),
+  }
+}

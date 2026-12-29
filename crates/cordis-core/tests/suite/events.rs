@@ -1442,10 +1442,7 @@ fn wildcard_introspection_event_names_listeners_count_has_hooks_and_priority() {
   assert_eq!(up.iter().map(|l| l.label.as_deref()).collect::<Vec<_>>(), vec![Some("child-wild"), Some("user-wild")]);
   assert!(up.iter().all(|l| l.event == "user.*" && l.kind == EventListenerKind::Wildcard));
   assert_eq!((root.listener_count("user.*"), root.listener_count("user.**"), root.has_hooks("user.*"), root.has_hooks("user.**")), (2, 0, true, false));
-  assert_eq!(
-    (root.context().listeners("user.*").len(), child.listeners("user.*").len(), root.listener_priority("user.*", &d_user), root.listener_priority("user.*", &d_any)),
-    (1, 2, Some(-10), None)
-  );
+  assert_eq!((root.context().listeners("user.*").len(), child.listeners("user.*").len(), root.listener_priority("user.*", &d_user), root.listener_priority("user.*", &d_any)), (1, 2, Some(-10), None));
 
   let concrete = root.listeners_of::<UserCreated>();
   assert_eq!(

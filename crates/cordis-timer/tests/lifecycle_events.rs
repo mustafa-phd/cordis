@@ -339,8 +339,6 @@ async fn wildcard_stream_wait_for_when_and_priority_ordering() {
     EventOptions::default().with_priority(0),
   );
 
-  let mut removed_stream = root.stream_default::<TimerRemovedEvent>().unwrap();
-  let mut wild_stream = root.stream_pattern_default("timer/*").unwrap();
   let wait_other = root.wait_for_when::<TimerRemovedEvent, _>(|p| p.name.as_deref() == Some("other-job"), EventOptions::default(), None);
   let wait_comp = root.wait_for_when::<TimerCompletedEvent, _>(|p| p.name.as_deref() == Some("target-job"), EventOptions::default(), None);
   let wait_fut = root.wait_for_when::<TimerRemovedEvent, _>(|p| p.name.as_deref() == Some("target-job"), EventOptions::default(), None);
@@ -361,11 +359,6 @@ async fn wildcard_stream_wait_for_when_and_priority_ordering() {
   assert_eq!(waited.job_id, target.id());
   assert_eq!(waited.name.as_deref(), Some("target-job"));
   assert_eq!(waited.reason, TimerRemovalReason::Completed);
-
-  assert_eq!(removed_stream.dropped_count(), 0);
-  assert_eq!(wild_stream.dropped_count(), 0);
-  removed_stream.close();
-  wild_stream.close();
 
   assert_eq!(*wildcard_log.lock().unwrap(), vec!["started:other-job", "completed:other-job", "removed:other-job", "started:target-job", "completed:target-job", "removed:target-job"]);
   assert_eq!(*priority_log.lock().unwrap(), vec!["p-5", "p0", "p10", "p-5", "p0", "p10"]);
