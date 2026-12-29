@@ -2,7 +2,7 @@ use super::{Pend, PendItem, REC_WALK_DEPTH, SuspFut, limit_err, write_tpl_open};
 use crate::{
   error::SsrError,
   escape::{write_attr, write_escaped_attr, write_escaped_text},
-  head::HeadCollector,
+  head::{AttrCollector, HeadCollector, HeadKeySet},
   html::{Attrs, ClientDirective, Html, Island},
   http::is_same_origin_path,
   sanitize::{AttrKind, TagFlags, classify_attr, has_ascii_prefix, is_blocked_fragment_id, sanitize_style_attr, sanitize_url_slice, visit_sanitized_srcset_attr},
@@ -58,7 +58,7 @@ pub(super) fn push_seg(segs: &mut Vec<Seg>, out: &mut String, seg: Seg, budget: 
   }
   segs.push(seg);
 }
-pub(super) fn push_pend(v: &mut Vec<PendItem>, nid: &mut u64, err_fb: Option<Box<Html>>, content: SuspFut, budget: &mut WalkBudget) -> Option<u64> {
+pub(super) fn alloc_slot_id(nid: &mut u64, budget: &mut WalkBudget) -> Option<u64> {
   if !budget.check_suspense(*nid) {
     return None;
   }
@@ -68,6 +68,14 @@ pub(super) fn push_pend(v: &mut Vec<PendItem>, nid: &mut u64, err_fb: Option<Box
     return None;
   };
   *nid = next;
+  Some(id)
+}
+pub(super) fn emit_slot_marker<T: TmplSink>(tmpl: &mut T, out: &mut String, prefix: &str, id: u64) {
+  let suffix = if tmpl.state().is_some_and(TemplateScanState::in_foreign) { "\"/>" } else { "\"></template>" };
+  tmpl.emit_ok(out, None, false, |o| write_tpl_open(o, "cordis-s-", prefix, id, Some("data-cordis-s"), suffix));
+}
+pub(super) fn push_pend(v: &mut Vec<PendItem>, nid: &mut u64, err_fb: Option<Box<Html>>, content: SuspFut, budget: &mut WalkBudget) -> Option<u64> {
+  let id = alloc_slot_id(nid, budget)?;
   v.push((id, err_fb.map(|b| *b), content));
   Some(id)
 }
@@ -187,14 +195,6 @@ fn island_open_min_bytes(island: &Island, mod_url: Option<&str>) -> usize {
     .saturating_add(mod_url.map_or(0, |u| 19usize.saturating_add(u.len())))
 }
 #[inline(always)]
-fn write_attr_unreserved(o: &mut String, name: &str, val: &str) {
-  o.push(' ');
-  o.push_str(name);
-  o.push_str("=\"");
-  write_escaped_attr(val, o);
-  o.push('"');
-}
-#[inline(always)]
 pub(super) fn write_one_elem_attr<const RESERVED: bool>(n: &str, v: &str, out: &mut String, prefix_len: usize, budget: &mut WalkBudget) -> bool {
   let val = match classify_attr(n) {
     AttrKind::Blocked => return true,
@@ -232,11 +232,7 @@ pub(super) fn write_one_elem_attr<const RESERVED: bool>(n: &str, v: &str, out: &
   if min_end > budget.limit && !budget.check_bytes(min_end) {
     return false;
   }
-  if RESERVED {
-    write_attr_unreserved(out, n, val);
-  } else {
-    write_attr(out, n, val);
-  }
+  write_attr(out, n, val);
   prefix_len.saturating_add(out.len()) <= budget.limit || budget.check_bytes(prefix_len.saturating_add(out.len()))
 }
 
@@ -402,9 +398,7 @@ impl WalkMode for OooWalk<'_, '_, '_> {
     let slot_id = match self.pend.as_deref_mut().filter(|_| budget.rawtext_depth == 0) {
       Some((v, nid)) => {
         let id = push_pend(v, nid, err_fb, content, budget)?;
-        let suffix = if tmpl.state().is_some_and(TemplateScanState::in_foreign) { "\"/>" } else { "\"></template>" };
-        let prefix = self.id_prefix;
-        tmpl.emit_ok(out, None, false, |o| write_tpl_open(o, "cordis-s-", prefix, id, Some("data-cordis-s"), suffix));
+        emit_slot_marker(tmpl, out, self.id_prefix, id);
         Some(id)
       }
       None => None,
@@ -523,37 +517,21 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
         let record_nonce = M::TRACK_NONCES && needs_nonce;
         let mut nonce_pos = None;
         let ok = self.tmpl.emit(self.out, Some((tag, flags, true)), false, |o, prefix_len| {
-          let base_need = tag.len() + 2 + auto_nonce.map_or(0, |n| n.len() + 9);
-          if attrs.is_empty() {
-            if o.capacity() - o.len() < base_need {
-              o.reserve(base_need);
-            }
-            o.push('<');
-            o.push_str(tag);
-            auto_nonce.is_none_or(|n| write_one_elem_attr::<true>("nonce", n, o, prefix_len, self.budget)) && {
+          let need = tag.len() + 2 + auto_nonce.map_or(0, |n| n.len() + 9) + if attrs.is_empty() { 0 } else { attrs.iter().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>() };
+          if o.capacity() - o.len() < need {
+            o.reserve(need);
+          }
+          o.push('<');
+          o.push_str(tag);
+          attrs.iter().all(|(n, v)| write_one_elem_attr::<true>(n, v, o, prefix_len, self.budget))
+            && auto_nonce.is_none_or(|n| write_one_elem_attr::<true>("nonce", n, o, prefix_len, self.budget))
+            && {
               if record_nonce {
                 nonce_pos = Some(o.len());
               }
               o.push('>');
               true
             }
-          } else {
-            let need = base_need + attrs.iter().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>();
-            if o.capacity() - o.len() < need {
-              o.reserve(need);
-            }
-            o.push('<');
-            o.push_str(tag);
-            attrs.iter().all(|(n, v)| write_one_elem_attr::<true>(n, v, o, prefix_len, self.budget))
-              && auto_nonce.is_none_or(|n| write_one_elem_attr::<true>("nonce", n, o, prefix_len, self.budget))
-              && {
-                if record_nonce {
-                  nonce_pos = Some(o.len());
-                }
-                o.push('>');
-                true
-              }
-          }
         });
         if let Some(pos) = nonce_pos {
           self.mode.record_nonce_offset(pos);
@@ -627,4 +605,24 @@ pub(super) fn walk_with_sink<I: IntoIterator<Item = Html>, M: WalkMode, T: TmplS
     }
   }
   ctx.budget.check_bytes(ctx.out.len());
+}
+
+pub(super) fn walk_body_then_head<S>(
+  html: Html, nonce: Option<&str>, (budget, has_island, head_keys): (&mut WalkBudget, &mut bool, &mut HeadKeySet), state: &mut S,
+  (walk_body, on_hoisted, walk_head): (
+    impl FnOnce(&mut S, Html, &mut HeadState, &mut String, &mut bool, Option<&str>, &mut WalkBudget),
+    impl FnOnce(&mut S, &[Html]) -> Result<(), SsrError>,
+    impl FnOnce(&mut S, Vec<Html>, &mut String, &mut bool, Option<&str>, &mut WalkBudget),
+  ),
+) -> Result<(HeadShell, String, String, [AttrCollector; 2]), SsrError> {
+  let (mut body, mut hs) = (String::with_capacity(initial_capacity(&html)), HeadState::default());
+  walk_body(state, html, &mut hs, &mut body, has_island, nonce, budget);
+  budget.check_err()?;
+  let (pre_len, (hoisted_nodes, root_attrs)) = (shell_bytes(&hs.shell), hs.hoisted.finish(Some(head_keys)));
+  on_hoisted(state, &hoisted_nodes)?;
+  let mut head_html = String::with_capacity(if hoisted_nodes.is_empty() { 0 } else { 256 });
+  budget.set_base_bytes(pre_len.saturating_add(body.len()));
+  walk_head(state, hoisted_nodes, &mut head_html, has_island, nonce, budget);
+  budget.check_err()?;
+  Ok((hs.shell, head_html, body, root_attrs))
 }

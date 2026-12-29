@@ -58,16 +58,8 @@ async fn render_mounted<T: Send + 'static>(
   t: Scoped<TemplateService>, resolved: Arc<(PathBuf, Option<PathBuf>)>, permit: OwnedSemaphorePermit, (deadline, abort): (Instant, &AbortController),
   slot_resolver: Option<TemplateSlotResolverService>, opts: RenderOptions, render: impl FnOnce(&CompiledTemplate, &RenderContext) -> Result<T, TemplateError> + Send + 'static,
 ) -> Result<(T, RenderContext, OwnedSemaphorePermit), ServerError> {
-  run_until_deadline(deadline, abort, async {
-    tokio::task::spawn_blocking(move || {
-      let (tpl, mut rc) = t.resolve_with_context(&resolved.0, resolved.1.as_deref(), opts)?;
-      rc.set_slot_resolver(slot_resolver);
-      Ok((render(&tpl, &rc)?, rc, permit))
-    })
-    .await
-    .map_err(|_| TemplateError::Render("template render task failed".into()))?
-  })
-  .await
+  let (out, rc) = run_until_deadline(deadline, abort, TemplateService::spawn_resolve_and_eval(t, resolved.0.clone(), resolved.1.clone(), opts, slot_resolver, None, render)).await?;
+  Ok((out, rc, permit))
 }
 async fn write_error_response(ctx: &CordisContext, req: &Request, res: &Response, err: ServerError) {
   if ctx.has_hooks_of::<ServerErrorEvent>() {
@@ -96,8 +88,8 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
     Box::pin(async move {
       let result: Result<(), ServerError> = async {
         let permit = t.acquire_render_permit().await.map_err(|err| HttpError::new(503, Some("Service Unavailable")).with_code(err.redacted_message()).with_header("retry-after", "1"))?;
-        let (props, head, resolver) = (f(&req), t.resolve_render_head(Some(&req_ctx)), t.resolve_slot_resolver(Some(&req_ctx)));
-        let (slots_active, head_active) = (t.has_async_slots() || resolver.as_ref().is_some_and(TemplateSlotResolverService::has_providers), head.as_deref().is_some_and(RenderHead::has_active_hooks));
+        let props = f(&req);
+        let (head, resolver, slots_active, head_active) = t.resolve_async_hooks(Some(&req_ctx));
         if !stream
           && !slots_active
           && !head_active

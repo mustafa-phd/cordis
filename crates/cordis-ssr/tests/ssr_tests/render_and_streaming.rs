@@ -7022,3 +7022,73 @@ async fn wave35a_ppr_validate_head_slots_script_free_prepare_resume_prefix_and_i
   .await;
   assert!(matches!(timeout_io, Err(SsrError::Timeout(_))), "InOrder Strict timeout must fail with Timeout, got: {timeout_io:?}");
 }
+
+#[tokio::test]
+async fn ppr_rejects_duplicate_postponed_slot_keys() {
+  use cordis_ssr::{PostponedSlots, PostponedState, RenderOptions, SsrError, postpone, prerender, prerender_with_options, resume};
+
+  // 1. Duplicate keys in body rejected by prerender and prerender_with_options.
+  let dup_body = document("en", h("head").child(title("Dup")), h("body").child(postpone("dup", h("span").text("a"))).child(postpone("dup", h("span").text("b"))));
+  let err_body = prerender(dup_body).await.expect_err("duplicate body keys must fail");
+  assert!(matches!(err_body, SsrError::Codec(ref m) if m.contains("dup")), "expected Codec error for dup body key, got: {err_body:?}");
+
+  let dup_body_opts = document("en", h("head").child(title("Dup")), h("body").child(postpone("dup", h("span").text("a"))).child(postpone("dup", h("span").text("b"))));
+  let err_opts = prerender_with_options(dup_body_opts, &RenderOptions::new().with_identifier_prefix("p_")).await.expect_err("duplicate body keys with options must fail");
+  assert!(matches!(err_opts, SsrError::Codec(ref m) if m.contains("dup")), "expected Codec error for dup body key with options, got: {err_opts:?}");
+
+  // 2. Duplicate keys in <head> rejected.
+  let dup_head = document(
+    "en",
+    h("head").child(title("DupHead")).child(postpone("hk", h("meta").attr("name", "a").attr("content", "1"))).child(postpone("hk", h("meta").attr("name", "b").attr("content", "2"))),
+    h("body").child(h("p").text("body")),
+  );
+  let err_head = prerender(dup_head).await.expect_err("duplicate head keys must fail");
+  assert!(matches!(err_head, SsrError::Codec(ref m) if m.contains("hk")), "expected Codec error for dup head key, got: {err_head:?}");
+
+  // 3. Duplicate key spanning body and hoisted <head> rejected.
+  let dup_cross =
+    document("en", h("head").child(title("Cross")).child(postpone("shared", h("meta").attr("name", "x").attr("content", "1"))), h("body").child(postpone("shared", h("div").text("loading"))));
+  let err_cross = prerender(dup_cross).await.expect_err("duplicate body+head key must fail");
+  assert!(matches!(err_cross, SsrError::Codec(ref m) if m.contains("shared")), "expected Codec error for cross body/head key, got: {err_cross:?}");
+
+  // 4. Nested postponed slots inside fallback or rawtext flatten without registering a duplicate key.
+  let nested_ok = document(
+    "en",
+    h("head").child(title("Nested")),
+    h("body").child(postpone("outer", h("div").child(postpone("outer", h("span").text("inner-fb"))))).child(h("textarea").child(postpone("outer", h("span").text("raw-fb")))),
+  );
+  let nested_state = prerender(nested_ok).await.expect("nested/rawtext postponed slots must flatten without duplicating keys");
+  assert_eq!(nested_state.slots().len(), 1);
+  assert_eq!(nested_state.slots()[0].key(), "outer");
+
+  // 5. PostponedState::from_bytes rejects serialized states containing duplicate keys.
+  let valid_two = document("en", h("head").child(title("Two")), h("body").child(postpone("key1", h("span").text("1"))).child(postpone("key2", h("span").text("2"))));
+  let state_two = prerender(valid_two).await.expect("unique two-slot prerender must succeed");
+  let mut bytes = state_two.to_bytes().expect("serialize");
+  // Patch the second key "key2" in-place to "key1" (same byte length, preserving postcard framing).
+  let needle = b"key2";
+  let pos = bytes.windows(needle.len()).position(|w| w == needle).expect("key2 must appear in serialized bytes");
+  bytes[pos..pos + needle.len()].copy_from_slice(b"key1");
+  let err_decode = PostponedState::from_bytes(&bytes).expect_err("from_bytes must reject duplicate slot keys");
+  assert!(matches!(err_decode, SsrError::Codec(ref m) if m.contains("key1")), "expected Codec error on decode, got: {err_decode:?}");
+
+  // 6. Unique multi-slot prerender & resume (body + head) continues to work end-to-end.
+  let unique_multi = document(
+    "en",
+    h("head").child(title("Multi")).child(postpone("head_slot", h("meta").attr("name", "h").attr("content", "0"))),
+    h("body").child(postpone("body_a", h("span").text("la"))).child(postpone("body_b", h("span").text("lb"))),
+  );
+  let multi_state = prerender(unique_multi).await.expect("unique multi-slot prerender");
+  assert_eq!(multi_state.slots().len(), 3);
+  let html = drain_html_stream(resume(
+    &multi_state,
+    PostponedSlots::new()
+      .insert("head_slot", async { h("meta").attr("name", "h").attr("content", "ready") })
+      .insert("body_a", async { h("p").text("ALPHA") })
+      .insert("body_b", async { h("p").text("BETA") }),
+    RenderOptions::new().with_nonce("n1234567890abcdef"),
+  ))
+  .await
+  .expect("unique multi-slot resume");
+  assert!(html.contains(r#"<meta name="h" content="ready">"#) && html.contains("<p>ALPHA</p>") && html.contains("<p>BETA</p>"), "unexpected multi-slot output: {html}");
+}
