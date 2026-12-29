@@ -75,7 +75,7 @@ mod native {
   use crate::http::{format_http_date_buf, if_range_matches, is_fresh, sanitized_header_value};
   use crate::response::FinalizedBody;
   use crate::server::router::prefix_from_path;
-  use crate::{BoxByteStream, HttpResponseData, HttpRoute, Request, Response, RouteNext, RouteOptions, Server, ServerError};
+  use crate::{BoxByteStream, HttpResponseData, HttpRoute, NativeBytes, Request, Response, RouteNext, RouteOptions, Server, ServerError};
   use bytes::Bytes;
   use cordis_core::Context;
   use cordis_fs::{EntryType, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, OpenedBody, ResolveAndOpenResult, StatOptions, Stats, glob::GlobMatcher};
@@ -160,7 +160,7 @@ mod native {
   }
   enum OpenedStatic {
     Empty,
-    Inline(Bytes),
+    Inline(NativeBytes),
     Stream(Bytes, cordis_fs::ByteStream),
   }
   pub fn register(ctx: &Context, cfg: StaticConfig) -> Result<Arc<HttpRoute>, ServerError> {
@@ -225,7 +225,7 @@ mod native {
     let mut rem = expected_len.checked_sub(first.len() as u64).ok_or_else(|| ver_err("static file grew during read"))?;
     if rem == 0 {
       drain_empty(&mut strm).await?;
-      return Ok(OpenedStatic::Inline(Bytes::from(first)));
+      return Ok(OpenedStatic::Inline(NativeBytes::from(first)));
     }
     bail_if!(expected_len > INLINE_STATIC_LIMIT, Ok(OpenedStatic::Stream(Bytes::from(first), strm)));
     let mut buf = Vec::with_capacity(expected_len as usize);
@@ -234,7 +234,7 @@ mod native {
       rem = rem.checked_sub(chunk.len() as u64).ok_or_else(|| ver_err("static file grew during read"))?;
       buf.extend_from_slice(&chunk);
     }
-    (rem == 0).then(|| OpenedStatic::Inline(Bytes::from(buf))).ok_or_else(|| ver_err("static file shrank during read"))
+    (rem == 0).then(|| OpenedStatic::Inline(NativeBytes::from(buf))).ok_or_else(|| ver_err("static file shrank during read"))
   }
   async fn finalize_opened_body(fs: &Fs, url: Url, body: OpenedBody, s: &mut Stats, range: Option<(u64, u64)>, is_head: bool) -> Result<OpenedStatic, FsError> {
     let expected_len = if is_head { return Ok(OpenedStatic::Empty) } else { range.map_or(s.size, |(a, b)| b - a + 1) };
@@ -245,7 +245,7 @@ mod native {
           FsError::new(FsErrorCode::VersionMismatch, None, if buf.len() as u64 > s.size { "static file grew during read" } else { "static file shrank during read" })
         );
         bail_if!(expected_len == 0, Ok(OpenedStatic::Empty));
-        let nb = Bytes::from(buf);
+        let nb = NativeBytes::from(buf);
         match range {
           None => Ok(OpenedStatic::Inline(nb)),
           Some((a, b)) => {
@@ -376,7 +376,7 @@ mod native {
     let cl_hv = HeaderValue::from_bytes(cordis_integrity::ascii::fmt_u64(expected_len, &mut cl_buf)).unwrap_or_else(|_| HeaderValue::from_static("0"));
     let body = match opened {
       OpenedStatic::Empty => FinalizedBody::Empty,
-      OpenedStatic::Inline(b) => FinalizedBody::from_bytes(b),
+      OpenedStatic::Inline(b) => FinalizedBody::from_native_bytes(b),
       OpenedStatic::Stream(first, rest) => FinalizedBody::Stream { stream: exact_length_stream(first, rest, expected_len), content_length: Some(expected_len) },
     };
     res.finish_with(

@@ -223,14 +223,6 @@ impl ResolvedRetryPolicy {
     }
     bail_if!(!self.has_custom_methods, false);
     bail_if!(!m.bytes().any(|b| b.is_ascii_lowercase()), self.methods.contains(m));
-    let bytes = m.as_bytes();
-    if bytes.len() <= 16 && m.is_ascii() {
-      let mut buf = [0u8; 16];
-      buf.iter_mut().zip(bytes).for_each(|(dst, &b)| *dst = b.to_ascii_uppercase());
-      if let Ok(upper) = std::str::from_utf8(&buf[..bytes.len()]) {
-        return self.methods.contains(upper);
-      }
-    }
     self.methods.iter().any(|a| a.eq_ignore_ascii_case(m))
   }
   #[inline]

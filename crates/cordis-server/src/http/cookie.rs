@@ -1,7 +1,6 @@
 use crate::Res;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use zeroize::{Zeroize, ZeroizeOnDrop};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SameSite {
@@ -101,18 +100,7 @@ impl CookieKey {
     Self(*cordis_integrity::blake3_hash(secret).as_bytes())
   }
 }
-impl Zeroize for CookieKey {
-  fn zeroize(&mut self) {
-    self.0.zeroize();
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-  }
-}
-impl ZeroizeOnDrop for CookieKey {}
-impl Drop for CookieKey {
-  fn drop(&mut self) {
-    self.zeroize();
-  }
-}
+impl_zeroize_on_drop!(CookieKey, |s| s.0.zeroize());
 #[derive(Clone, PartialEq, Eq)]
 pub struct CookieKeyRing {
   primary: CookieKey,

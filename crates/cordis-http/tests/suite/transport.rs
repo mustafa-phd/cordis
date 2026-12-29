@@ -3698,3 +3698,157 @@ http_test!(http_version_policy_h1_only_strict_h2_h2c_tcp_uds_overrides_and_pool_
     drop(srv_no_alpn);
   }
 });
+
+http_test!(worker_backpressure_bounds_in_flight_and_honors_abort_and_timeout, {
+  let active = Arc::new(AtomicUsize::new(0));
+  let peak = Arc::new(AtomicUsize::new(0));
+  let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+  let release = Arc::new(Notify::new());
+  let (a_s, p_s, rel_s) = (Arc::clone(&active), Arc::clone(&peak), Arc::clone(&release));
+  let srv = spawn_raw_server(move |mut tcp| {
+    let (active, peak, tx, rel) = (Arc::clone(&a_s), Arc::clone(&p_s), entered_tx.clone(), Arc::clone(&rel_s));
+    async move {
+      let mut buf = [0u8; 1024];
+      if tokio::io::AsyncReadExt::read(&mut tcp, &mut buf).await.unwrap_or(0) == 0 {
+        return;
+      }
+      let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+      peak.fetch_max(cur, Ordering::SeqCst);
+      let _ = tx.send(());
+      let n = rel.notified();
+      tokio::pin!(n);
+      n.as_mut().enable();
+      n.await;
+      active.fetch_sub(1, Ordering::SeqCst);
+      let _ = tokio::io::AsyncWriteExt::write_all(&mut tcp, &http_ok_response(b"ok", false)).await;
+    }
+  })
+  .await;
+  let (ctx, http) = http_with_ntex(HttpConfig::new().keep_alive(false), NtexTransportConfig::new().workers(1).worker_queue_capacity(2).max_in_flight_per_worker(2));
+  let url = format!("http://127.0.0.1:{}/bp", srv.port());
+
+  // Saturate max_in_flight_per_worker = 2
+  let mut in_flight_futs = Vec::new();
+  for _ in 0..2 {
+    let h = http.clone();
+    let u = url.clone();
+    in_flight_futs.push(tokio::spawn(async move { h.get(&u).send().await }));
+  }
+  for _ in 0..2 {
+    timed(entered_rx.recv(), "in-flight reach server").await.unwrap();
+  }
+  assert_eq!(peak.load(Ordering::SeqCst), 2);
+
+  // Fill worker_queue_capacity = 2 (one normal, one with AbortSignal)
+  let h_q1 = http.clone();
+  let u_q1 = url.clone();
+  let q1 = tokio::spawn(async move { h_q1.get(&u_q1).send().await });
+  let queued_ac = AbortController::new();
+  let h_q2 = http.clone();
+  let u_q2 = url.clone();
+  let q2_sig = queued_ac.signal();
+  let q2 = tokio::spawn(async move { h_q2.get(&u_q2).signal(q2_sig).send().await });
+
+  // Yield until queued requests enter the bounded channel
+  for _ in 0..8 {
+    tokio::task::yield_now().await;
+  }
+
+  // Backpressured callers: one cancelled by AbortSignal, one cancelled by headers_timeout
+  let bp_ac = AbortController::new();
+  let bp_sig = bp_ac.signal();
+  let h_bp1 = http.clone();
+  let u_bp1 = url.clone();
+  let bp1 = tokio::spawn(async move { h_bp1.get(&u_bp1).signal(bp_sig).send().await });
+  let bp2_err = timed(http.get(&url).headers_timeout(60).send(), "backpressure timeout").await.unwrap_err();
+  assert_err_code(&bp2_err, HttpErrorCode::Timeout);
+
+  bp_ac.abort_with_reason("bp-cancelled");
+  let bp1_err = timed(bp1, "bp1 abort").await.unwrap().unwrap_err();
+  assert_err_code(&bp1_err, HttpErrorCode::Aborted);
+
+  queued_ac.abort_with_reason("queued-cancelled");
+  let q2_err = timed(q2, "q2 abort").await.unwrap().unwrap_err();
+  assert_err_code(&q2_err, HttpErrorCode::Aborted);
+
+  assert!(peak.load(Ordering::SeqCst) <= 2, "in-flight exceeded max_in_flight_per_worker: {}", peak.load(Ordering::SeqCst));
+
+  // Release blocked requests; in-flight + remaining queued request all complete cleanly
+  release.notify_waiters();
+  for f in in_flight_futs {
+    assert_eq!(timed(f, "in-flight done").await.unwrap().unwrap().text().await.unwrap(), "ok");
+  }
+  // q1 starts now; wait for it to reach server and release it
+  timed(entered_rx.recv(), "q1 reach server").await.unwrap();
+  release.notify_waiters();
+  assert_eq!(timed(q1, "q1 done").await.unwrap().unwrap().text().await.unwrap(), "ok");
+  assert!(peak.load(Ordering::SeqCst) <= 2, "peak in-flight must stay <= 2, got {}", peak.load(Ordering::SeqCst));
+  ctx.fiber().dispose().await.unwrap();
+});
+
+http_test!(replayable_bytes_body_normalized_once_across_failover_and_stale_retry, {
+  // O(1) pointer reuse on NativeBytes replayable clone
+  let nb = RequestBody::native_bytes(ntex::util::Bytes::from(vec![b'z'; 4096]));
+  let nb_clone = nb.try_clone_replayable().expect("replayable");
+  assert_eq!(nb.as_bytes().unwrap().as_ptr(), nb_clone.as_bytes().unwrap().as_ptr());
+
+  // Failover + stale-connection retry with RequestBody::Bytes payload
+  let payload = Bytes::from(vec![b'A'; 16 * 1024]);
+  let conn_seq = Arc::new(AtomicUsize::new(0));
+  let cs = Arc::clone(&conn_seq);
+  let live = spawn_raw_server(move |mut tcp| {
+    let idx = cs.fetch_add(1, Ordering::SeqCst);
+    async move {
+      use tokio::io::{AsyncReadExt, AsyncWriteExt};
+      let mut buf = Vec::new();
+      let mut tmp = [0u8; 4096];
+      let mut req_idx = 0usize;
+      loop {
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+          let n = tcp.read(&mut tmp).await.unwrap_or(0);
+          if n == 0 {
+            return;
+          }
+          buf.extend_from_slice(&tmp[..n]);
+        }
+        let head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let head_str = String::from_utf8_lossy(&buf[..head_end]);
+        let cl = head_str.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse::<usize>().ok())).unwrap_or(0);
+        while buf.len() < head_end + cl {
+          let n = tcp.read(&mut tmp).await.unwrap_or(0);
+          if n == 0 {
+            return;
+          }
+          buf.extend_from_slice(&tmp[..n]);
+        }
+        let body = buf[head_end..head_end + cl].to_vec();
+        buf.drain(..head_end + cl);
+        // On first connection's second request, drop connection to force stale-connection retry
+        if idx == 0 && req_idx == 1 {
+          return;
+        }
+        req_idx += 1;
+        if tcp.write_all(&http_ok_response(&body, true)).await.is_err() {
+          return;
+        }
+      }
+    }
+  })
+  .await;
+
+  // Bind and immediately drop a TCP listener to get an unreachable port for failover
+  let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let dead_addr = dead_listener.local_addr().unwrap();
+  drop(dead_listener);
+
+  let (ctx, http) = single_worker_http(HttpConfig::new().keep_alive(true));
+  // 1) Failover from dead_addr -> live.addr() with RequestBody::Bytes
+  let r1 = timed(http.put("http://replay.test/echo").pinned_addrs(vec![dead_addr, live.addr()]).body(RequestBody::bytes(payload.clone())).send(), "failover put").await.unwrap();
+  assert_eq!((r1.status, r1.bytes().await.unwrap()), (200, payload.clone()));
+
+  // 2) Stale-connection retry on live.addr() with RequestBody::Bytes
+  let r2 = timed(http.put("http://replay.test/echo").pinned_addrs(vec![live.addr()]).body(RequestBody::bytes(payload.clone())).send(), "stale retry put").await.unwrap();
+  assert_eq!((r2.status, r2.bytes().await.unwrap()), (200, payload));
+  assert!(conn_seq.load(Ordering::SeqCst) >= 2, "expected stale retry to open a fresh connection");
+  ctx.fiber().dispose().await.unwrap();
+});

@@ -710,6 +710,121 @@ async fn native_bytes_and_native_stream_over_loopback_and_inject() {
   dispose(&ctx).await;
 }
 
+#[tokio::test]
+async fn native_body_overwrites_cloned_response_and_explicit_stream_content_length() {
+  use cordis_server::{Response, ResponseTrailers};
+  use std::sync::Mutex;
+
+  let (ctx, server) = start_with(|c| {
+    c.compression = CompressionConfig::disabled();
+    c.error_format = ErrorFormat::ProblemDetails;
+  })
+  .await;
+  let retained_bytes: Arc<Mutex<Option<Response>>> = Arc::new(Mutex::new(None));
+  let retained_stream: Arc<Mutex<Option<Response>>> = Arc::new(Mutex::new(None));
+
+  // Overwrite native_bytes / native_stream with bytes(), no_content(), stream(), stream_with_trailers(), and Err(ServerError)
+  get_sync(&server, &ctx, "/ow-bytes", |_, res| {
+    res.native_bytes(NativeBytes::from_static(b"stale-native"));
+    res.set_header("content-type", "text/plain; charset=utf-8").bytes(Bytes::from_static(b"fresh-bytes"));
+    Ok(())
+  });
+  get_sync(&server, &ctx, "/ow-nocontent", |_, res| {
+    res.native_stream(Box::pin(stream::iter([Ok(NativeBytes::from_static(b"stale-stream"))])));
+    res.no_content();
+    Ok(())
+  });
+  get_sync(&server, &ctx, "/ow-stream", |_, res| {
+    res.native_bytes(NativeBytes::from_static(b"stale-native"));
+    res.set_header("content-type", "text/plain; charset=utf-8").stream(Box::pin(stream::iter([Ok(Bytes::from_static(b"fresh-")), Ok(Bytes::from_static(b"stream"))])));
+    Ok(())
+  });
+  get_sync(&server, &ctx, "/ow-trailers", |_, res| {
+    res.native_bytes(NativeBytes::from_static(b"stale-native"));
+    let trailers = ResponseTrailers::new();
+    let mut th = Headers::new();
+    th.set_str("x-checksum", "ok-123");
+    trailers.set(th);
+    res.set_header("content-type", "text/plain; charset=utf-8").set_header("trailer", "x-checksum").stream_with_trailers(Box::pin(stream::iter([Ok(Bytes::from_static(b"trailer-body"))])), trailers);
+    Ok(())
+  });
+  get_sync(&server, &ctx, "/ow-err", |_, res| {
+    res.native_bytes(NativeBytes::from_static(b"stale-secret"));
+    Err(ServerError::bad_request("fresh-error"))
+  });
+
+  // Retain cloned Response past handler return for native_bytes and native_stream
+  let rb = Arc::clone(&retained_bytes);
+  get_sync(&server, &ctx, "/clone-nb", move |_, res| {
+    *rb.lock().unwrap() = Some(res.clone());
+    res.set_header("content-type", "text/plain; charset=utf-8").native_bytes(NativeBytes::from_static(b"cloned-native-bytes"));
+    Ok(())
+  });
+  let rs = Arc::clone(&retained_stream);
+  get_sync(&server, &ctx, "/clone-ns", move |_, res| {
+    *rs.lock().unwrap() = Some(res.clone());
+    let s: BoxNativeByteStream = Box::pin(stream::iter([Ok(NativeBytes::from_static(b"cloned-")), Ok(NativeBytes::from_static(b"native-stream"))]));
+    res.set_header("content-type", "text/plain; charset=utf-8").native_stream(s);
+    Ok(())
+  });
+
+  // Explicit Content-Length on native_stream with multi-chunk NativeBytes
+  get_sync(&server, &ctx, "/ns-cl", |_, res| {
+    let s: BoxNativeByteStream = Box::pin(stream::iter([Ok(NativeBytes::from_static(b"hello-")), Ok(NativeBytes::from_static(b"sized-")), Ok(NativeBytes::from_static(b"stream"))]));
+    res.set_header("content-type", "text/plain; charset=utf-8").set_header("content-length", "18").native_stream(s);
+    Ok(())
+  });
+
+  // 1) Verify overwrites over loopback HTTP/1.1 and inject_raw()
+  for (path, status, expected) in [("/ow-bytes", 200, "fresh-bytes"), ("/ow-nocontent", 204, ""), ("/ow-stream", 200, "fresh-stream"), ("/ow-trailers", 200, "trailer-body")] {
+    let r = send_get(&server, path).await;
+    assert_eq!((r.status, r.text().as_str()), (status, expected), "loopback {path}");
+    let inj = inject_raw(&server, "GET", path, &[]).await;
+    assert_eq!(inj.status, status, "inject status {path}");
+    let inj_body = inj.into_text().await.unwrap();
+    assert_eq!(inj_body, expected, "inject body {path}");
+  }
+  let err_lb = send_get(&server, "/ow-err").await;
+  assert!(err_lb.status == 400 && err_lb.text().contains("fresh-error") && !err_lb.text().contains("stale-secret"));
+  let err_inj = inject_raw(&server, "GET", "/ow-err", &[]).await;
+  assert_eq!(err_inj.status, 400);
+  let err_inj_bytes = err_inj.bytes().await.unwrap();
+  let err_inj_text = String::from_utf8_lossy(&err_inj_bytes);
+  assert!(err_inj_text.contains("fresh-error") && !err_inj_text.contains("stale-secret"));
+
+  // 2) Verify retained cloned Response for native_bytes and native_stream
+  for (path, expected, slot) in [("/clone-nb", "cloned-native-bytes", &retained_bytes), ("/clone-ns", "cloned-native-stream", &retained_stream)] {
+    let lb = send_get(&server, path).await;
+    assert_eq!((lb.status, lb.text().as_str()), (200, expected), "loopback {path}");
+    assert!(slot.lock().unwrap().as_ref().expect("retained clone").is_finalized());
+    *slot.lock().unwrap() = None;
+
+    let inj = inject_raw(&server, "GET", path, &[]).await;
+    assert_eq!((inj.status, inj.into_text().await.unwrap().as_str()), (200, expected), "inject {path}");
+    assert!(slot.lock().unwrap().as_ref().expect("retained clone").is_finalized());
+    *slot.lock().unwrap() = None;
+  }
+
+  // 3) Verify explicit Content-Length on native_stream for GET & HEAD across loopback and inject_raw()
+  let lb_get = send_get(&server, "/ns-cl").await;
+  assert_eq!((lb_get.status, lb_get.header("content-length").as_deref(), lb_get.text().as_str()), (200, Some("18"), "hello-sized-stream"));
+
+  let inj_get = inject_raw(&server, "GET", "/ns-cl", &[]).await;
+  assert_eq!(inj_get.status, 200);
+  let FinalizedBody::Stream { stream, content_length } = inj_get.body else { panic!("expected stream") };
+  assert_eq!(content_length, Some(18));
+  assert_eq!(collect_stream(stream).await, b"hello-sized-stream");
+
+  let lb_head = send(&server, TestRequest::head("/ns-cl")).await;
+  assert_eq!((lb_head.status, lb_head.header("content-length").as_deref(), lb_head.body.len()), (200, Some("18"), 0));
+
+  let inj_head = inject_raw(&server, "HEAD", "/ns-cl", &[]).await;
+  assert_eq!(inj_head.status, 200);
+  assert!(matches!(inj_head.body, FinalizedBody::Head { content_length: Some(18) }));
+
+  dispose(&ctx).await;
+}
+
 #[cfg(feature = "tls")]
 struct StreamDropGuard {
   dropped: Arc<AtomicBool>,

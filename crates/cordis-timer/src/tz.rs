@@ -502,22 +502,20 @@ fn open_confined_tzif_file(canon_base: &std::path::Path, final_path: &std::path:
   {
     use std::os::unix::fs::MetadataExt;
     ensure!(meta.dev() == expected_meta.dev() && meta.ino() == expected_meta.ino(), cron_err(format!("timezone file changed during open: '{name}'")));
-    let Ok(post_canon) = std::fs::canonicalize(final_path) else {
-      return Err(cron_err(format!("timezone file changed during open: '{name}'")));
-    };
-    ensure!(post_canon.starts_with(canon_base), cron_err(format!("timezone path escapes zoneinfo directory: '{name}'")));
+  }
+  #[cfg(not(unix))]
+  let _ = expected_meta;
+  let Ok(post_canon) = std::fs::canonicalize(final_path) else {
+    return Err(cron_err(format!("timezone file changed during open: '{name}'")));
+  };
+  ensure!(post_canon.starts_with(canon_base), cron_err(format!("timezone path escapes zoneinfo directory: '{name}'")));
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::MetadataExt;
     let Ok(post_meta) = std::fs::symlink_metadata(&post_canon) else {
       return Err(cron_err(format!("timezone file changed during open: '{name}'")));
     };
     ensure!(post_meta.dev() == meta.dev() && post_meta.ino() == meta.ino(), cron_err(format!("timezone file changed during open: '{name}'")));
-  }
-  #[cfg(not(unix))]
-  {
-    let _ = expected_meta;
-    let Ok(post_canon) = std::fs::canonicalize(final_path) else {
-      return Err(cron_err(format!("timezone file changed during open: '{name}'")));
-    };
-    ensure!(post_canon.starts_with(canon_base), cron_err(format!("timezone path escapes zoneinfo directory: '{name}'")));
   }
   Ok(Some((file, meta)))
 }

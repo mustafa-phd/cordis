@@ -33,6 +33,19 @@ macro_rules! default_new {
     }
   };
 }
+macro_rules! http_version_setters {
+  () => {
+    pub fn http1_only(self) -> Self {
+      self.http_version(HttpVersionPolicy::Http1Only)
+    }
+    pub fn http2_only(self) -> Self {
+      self.http_version(HttpVersionPolicy::Http2Only)
+    }
+    pub fn http2_prior_knowledge(self) -> Self {
+      self.http_version(HttpVersionPolicy::Http2PriorKnowledge)
+    }
+  };
+}
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn select_either<A, B>(a: impl std::future::Future<Output = A>, b: impl std::future::Future<Output = B>) -> Result<A, B> {
   futures_util::pin_mut!(a, b);

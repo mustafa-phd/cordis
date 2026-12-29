@@ -614,3 +614,144 @@ async fn allow_all_concurrent_completions_race_drain_cleanly() {
     tokio::task::yield_now().await;
   }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn allow_all_inline_ready_completion_orders_drop_and_removal_before_idle() {
+  struct DropCounter(Arc<AtomicUsize>);
+  impl Drop for DropCounter {
+    fn drop(&mut self) {
+      self.0.fetch_add(1, Ordering::Release);
+    }
+  }
+
+  for round in 0..48 {
+    let root = Context::new();
+    let timer = TimerService;
+    let drops = Arc::new(AtomicUsize::new(0));
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (rem_tx, mut rem_rx) = mpsc::unbounded_channel::<(u64, TimerRemovalReason)>();
+    let _rem_sub = root.on_default::<TimerRemovedEvent, _>(move |ev| {
+      let _ = rem_tx.send((ev.job_id, ev.reason));
+      Ok(())
+    });
+
+    let drops_cb = Arc::clone(&drops);
+    let runs_cb = Arc::clone(&runs);
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
+    let handle = timer
+      .schedule_in(
+        &root,
+        TimerSchedule::Every(Duration::from_secs(3600)),
+        JobOptions::new().with_overlap(OverlapPolicy::AllowAll).with_max_concurrent_runs(4).with_max_pending_triggers(8),
+        move || {
+          let _guard = DropCounter(Arc::clone(&drops_cb));
+          runs_cb.fetch_add(1, Ordering::AcqRel);
+          let _ = done_tx.send(());
+          std::future::ready(())
+        },
+      )
+      .unwrap();
+
+    // Race trigger() against wait_idle() across inline Poll::Ready completions
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let b1 = Arc::clone(&barrier);
+    let h1 = handle.clone();
+    let trig_task = tokio::spawn(async move {
+      b1.wait().await;
+      let mut n = 0usize;
+      for _ in 0..4 {
+        if h1.trigger() {
+          n += 1;
+        }
+      }
+      n
+    });
+    barrier.wait().await;
+    let idle = timer.wait_idle(Some(Duration::from_secs(5))).await;
+    let triggered = trig_task.await.unwrap();
+    assert!(idle, "round {round}: wait_idle failed");
+    for _ in 0..triggered {
+      recv_msg(&mut done_rx, "inline Poll::Ready run completion").await;
+    }
+    assert!(timer.wait_idle(Some(Duration::from_secs(5))).await, "round {round}: second wait_idle failed");
+    assert!(!handle.is_running(), "round {round}: handle still running after wait_idle");
+    assert_eq!(drops.load(Ordering::Acquire), runs.load(Ordering::Acquire), "round {round}: inline future drop guard not dropped before wait_idle returned");
+
+    // Race trigger() against drain() and verify drop + TimerRemovedEvent ordering
+    let b_drain = Arc::new(tokio::sync::Barrier::new(2));
+    let bd1 = Arc::clone(&b_drain);
+    let h2 = handle.clone();
+    let trig_drain = tokio::spawn(async move {
+      bd1.wait().await;
+      let _ = h2.trigger();
+    });
+    b_drain.wait().await;
+    let outcome = timer.drain(Some(Duration::from_secs(5))).await;
+    trig_drain.await.unwrap();
+
+    assert_eq!(outcome, DrainOutcome::Idle, "round {round}: drain must return Idle");
+    assert!(!handle.is_running(), "round {round}: is_running must be false immediately after drain");
+    assert_eq!(timer.active_count(), 0, "round {round}: active_count must be 0 immediately after drain");
+    assert_eq!(drops.load(Ordering::Acquire), runs.load(Ordering::Acquire), "round {round}: drop guard not dropped before drain returned");
+    let (removed_id, reason) = recv_msg(&mut rem_rx, "expected TimerRemovedEvent after drain").await;
+    assert_eq!((removed_id, reason), (handle.id(), TimerRemovalReason::Drained));
+
+    root.fiber().dispose().await.unwrap();
+  }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn immediate_schedule_in_after_drain_never_returns_draining() {
+  for round in 0..48 {
+    let root = Context::new();
+    let timer = TimerService;
+    let release = Arc::new(Notify::new());
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel::<()>();
+
+    let rel_cb = Arc::clone(&release);
+    let handle = timer
+      .schedule_in(&root, TimerSchedule::Every(Duration::from_secs(3600)), JobOptions::new().with_overlap(OverlapPolicy::AllowAll), move || {
+        let rel = Arc::clone(&rel_cb);
+        let stx = started_tx.clone();
+        async move {
+          let n = rel.notified();
+          tokio::pin!(n);
+          n.as_mut().enable();
+          let _ = stx.send(());
+          n.await;
+        }
+      })
+      .unwrap();
+
+    assert!(handle.trigger(), "round {round}: initial trigger failed");
+    recv_msg(&mut started_rx, "initial job start").await;
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let b1 = Arc::clone(&barrier);
+    let rel = Arc::clone(&release);
+    let rel_task = tokio::spawn(async move {
+      b1.wait().await;
+      rel.notify_waiters();
+    });
+
+    barrier.wait().await;
+    let outcome = timer.drain(Some(Duration::from_secs(5))).await;
+    assert_eq!(outcome, DrainOutcome::Idle, "round {round}: drain must return Idle");
+
+    // Immediately reschedule without waiting for driver tasks to exit
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
+    let h_new = timer
+      .schedule_in(&root, TimerSchedule::After(Duration::ZERO), JobOptions::new(), move || {
+        let tx = done_tx.clone();
+        async move {
+          let _ = tx.send(());
+        }
+      })
+      .unwrap_or_else(|err| panic!("round {round}: immediate post-drain schedule_in failed with {err:?}"));
+
+    recv_msg(&mut done_rx, "newly scheduled post-drain job completion").await;
+    rel_task.await.unwrap();
+    h_new.cancel();
+    root.fiber().dispose().await.unwrap();
+  }
+}

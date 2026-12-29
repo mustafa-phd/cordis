@@ -24,10 +24,12 @@ use std::{
   net::SocketAddr, net::ToSocketAddrs, pin::Pin, rc::Rc, sync::Arc, sync::Mutex, sync::OnceLock, sync::atomic::AtomicBool, sync::atomic::AtomicUsize, sync::atomic::Ordering, thread::JoinHandle,
   time::Duration, time::Instant,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use url::Url;
 const INLINE_BODY_LIMIT: usize = 64 * 1024;
 const AUTHORITY_TARGET_CAP: usize = 4096;
+pub const DEFAULT_WORKER_QUEUE_CAPACITY: usize = 1024;
+pub const DEFAULT_MAX_IN_FLIGHT_PER_WORKER: usize = 256;
 pub const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 pub fn interleave_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
   bail_if!(addrs.len() <= 1, addrs);
@@ -396,6 +398,8 @@ enum WorkerCmd {
 #[derive(Clone)]
 pub struct NtexTransportConfig {
   pub workers: usize,
+  pub worker_queue_capacity: usize,
+  pub max_in_flight_per_worker: usize,
   pub pool_limit: usize,
   pub pool_idle_timeout: Duration,
   pub pool_max_idle_per_host: usize,
@@ -406,22 +410,33 @@ pub struct NtexTransportConfig {
 impl Default for NtexTransportConfig {
   fn default() -> Self {
     let (pool_idle_timeout, pin_ttl) = (Duration::from_millis(DEFAULT_POOL_IDLE_TIMEOUT_MS), Duration::from_millis(DEFAULT_DNS_CACHE_TTL_MS));
-    Self { workers: 2, pool_limit: 64, pool_idle_timeout, pool_max_idle_per_host: DEFAULT_POOL_MAX_IDLE_PER_HOST, tls: None, dns_cache: None, pin_ttl }
+    Self {
+      workers: 2,
+      worker_queue_capacity: DEFAULT_WORKER_QUEUE_CAPACITY,
+      max_in_flight_per_worker: DEFAULT_MAX_IN_FLIGHT_PER_WORKER,
+      pool_limit: 64,
+      pool_idle_timeout,
+      pool_max_idle_per_host: DEFAULT_POOL_MAX_IDLE_PER_HOST,
+      tls: None,
+      dns_cache: None,
+      pin_ttl,
+    }
   }
 }
 impl NtexTransportConfig {
   default_new!();
-  value_setters!(workers: usize, pool_limit: usize, pool_idle_timeout: Duration, pool_max_idle_per_host: usize, pin_ttl: Duration);
+  value_setters!(workers: usize, worker_queue_capacity: usize, max_in_flight_per_worker: usize, pool_limit: usize, pool_idle_timeout: Duration, pool_max_idle_per_host: usize, pin_ttl: Duration);
   option_setters!(tls: HttpTlsConfig, dns_cache: SsrfDnsCache);
 }
 pub struct NtexHttpTransport {
   cfg: NtexTransportConfig,
   worker_count: usize,
-  workers: OnceLock<Vec<mpsc::UnboundedSender<WorkerCmd>>>,
+  workers: OnceLock<Vec<mpsc::Sender<WorkerCmd>>>,
   handles: Mutex<Vec<JoinHandle<()>>>,
   next_worker: AtomicUsize,
   worker_hasher: RandomState,
   closed: Arc<AtomicBool>,
+  shutdown_notify: Arc<Notify>,
   dns: SsrfDnsCache,
   pin_ttl: Duration,
   #[cfg(feature = "tls")]
@@ -452,11 +467,12 @@ impl NtexHttpTransport {
   fn make(cfg: NtexTransportConfig, worker_count: usize, closed: bool, dns: SsrfDnsCache, pin_ttl: Duration, default_tls: Option<TlsArg>) -> Self {
     #[cfg(not(feature = "tls"))]
     let _ = default_tls;
-    let (workers, handles, next_worker, worker_hasher, closed) = (OnceLock::new(), Mutex::new(Vec::new()), AtomicUsize::new(0), RandomState::new(), Arc::new(AtomicBool::new(closed)));
+    let (workers, handles, next_worker, worker_hasher, closed, shutdown_notify) =
+      (OnceLock::new(), Mutex::new(Vec::new()), AtomicUsize::new(0), RandomState::new(), Arc::new(AtomicBool::new(closed)), Arc::new(Notify::new()));
     #[cfg(feature = "tls")]
-    return Self { cfg, worker_count, workers, handles, next_worker, worker_hasher, closed, dns, pin_ttl, default_tls };
+    return Self { cfg, worker_count, workers, handles, next_worker, worker_hasher, closed, shutdown_notify, dns, pin_ttl, default_tls };
     #[cfg(not(feature = "tls"))]
-    Self { cfg, worker_count, workers, handles, next_worker, worker_hasher, closed, dns, pin_ttl }
+    Self { cfg, worker_count, workers, handles, next_worker, worker_hasher, closed, shutdown_notify, dns, pin_ttl }
   }
   pub fn with_config(cfg: NtexTransportConfig) -> Result<Self, HttpError> {
     #[cfg(not(feature = "tls"))]
@@ -470,7 +486,7 @@ impl NtexHttpTransport {
     let wc = cfg.workers.max(1);
     Ok(Self::make(cfg, wc, false, dns, pin_ttl, default_tls))
   }
-  fn ensure_workers(&self) -> Result<&[mpsc::UnboundedSender<WorkerCmd>], String> {
+  fn ensure_workers(&self) -> Result<&[mpsc::Sender<WorkerCmd>], String> {
     if let Some(ws) = self.workers.get() {
       return Ok(ws);
     }
@@ -479,10 +495,12 @@ impl NtexHttpTransport {
       return Ok(ws);
     }
     ensure!(!self.is_closed() && self.worker_count > 0, "transport closed".to_owned());
+    let (queue_cap, max_in_flight) = (self.cfg.worker_queue_capacity.max(1), self.cfg.max_in_flight_per_worker.max(1));
     let mut senders = Vec::with_capacity(self.worker_count);
     for i in 0..self.worker_count {
-      let (tx, mut rx) = mpsc::unbounded_channel();
+      let (tx, mut rx) = mpsc::channel::<WorkerCmd>(queue_cap);
       let (dns, max_pool, pin_ttl, pool_idle_timeout, pool_max_idle_per_host) = (self.dns.clone(), self.cfg.pool_limit, self.pin_ttl, self.cfg.pool_idle_timeout, self.cfg.pool_max_idle_per_host);
+      let (closed, shutdown_notify) = (Arc::clone(&self.closed), Arc::clone(&self.shutdown_notify));
       let h = std::thread::Builder::new()
         .name(format!("cordis-http-{i}"))
         .spawn(move || {
@@ -491,16 +509,56 @@ impl NtexHttpTransport {
             let (preconnected, next_ticket) = (Rc::new(RefCell::new(HashMap::new())), Rc::new(Cell::new(0u64)));
             let race_io_cfg = SharedCfg::new("cordis-http-race").add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build();
             let env = WorkerEnv { pool, authority_targets, preconnected, next_ticket, race_io_cfg, dns, pin_ttl, pool_idle_timeout, pool_max_idle_per_host };
-            while let Some(cmd) = rx.recv().await {
+            let sem = Arc::new(Semaphore::new(max_in_flight));
+            loop {
+              let shut = shutdown_notify.notified();
+              tokio::pin!(shut);
+              shut.as_mut().enable();
+              if closed.load(Ordering::Acquire) {
+                break;
+              }
+              let permit = match crate::select_either(Arc::clone(&sem).acquire_owned(), shut.as_mut()).await {
+                Ok(Ok(p)) => p,
+                _ => break,
+              };
+              let shut2 = shutdown_notify.notified();
+              tokio::pin!(shut2);
+              shut2.as_mut().enable();
+              if closed.load(Ordering::Acquire) {
+                drop(permit);
+                break;
+              }
+              let cmd = match crate::select_either(rx.recv(), shut2.as_mut()).await {
+                Ok(Some(cmd)) => cmd,
+                _ => {
+                  drop(permit);
+                  break;
+                }
+              };
               match cmd {
-                WorkerCmd::Fetch { url, init, tls, tls_digest, reply } => drop(ntex::rt::spawn(execute_fetch(env.clone(), url, init, tls, tls_digest, reply))),
-                WorkerCmd::Shutdown => return (env.pool.borrow_mut().drain_all(), *env.authority_targets.borrow_mut() = AuthorityTargets::default(), env.preconnected.borrow_mut().clear()).1,
+                WorkerCmd::Fetch { url, init, tls, tls_digest, reply } => {
+                  if !reply.is_closed() {
+                    let env_cl = env.clone();
+                    drop(ntex::rt::spawn(async move {
+                      let _permit = permit;
+                      execute_fetch(env_cl, url, init, tls, tls_digest, reply).await;
+                    }));
+                  }
+                }
+                WorkerCmd::Shutdown => break,
               }
             }
+            env.pool.borrow_mut().drain_all();
+            *env.authority_targets.borrow_mut() = AuthorityTargets::default();
+            env.preconnected.borrow_mut().clear();
           });
         })
         .map_err(|e| {
-          (senders.iter().for_each(|s: &mpsc::UnboundedSender<WorkerCmd>| drop(s.send(WorkerCmd::Shutdown))), join_handles(std::mem::take(&mut *handles)), format!("spawn worker: {e}")).2
+          self.closed.store(true, Ordering::Release);
+          self.shutdown_notify.notify_waiters();
+          senders.iter().for_each(|s: &mpsc::Sender<WorkerCmd>| drop(s.try_send(WorkerCmd::Shutdown)));
+          join_handles(std::mem::take(&mut *handles));
+          format!("spawn worker: {e}")
         })?;
       handles.push(h);
       senders.push(tx);
@@ -510,7 +568,12 @@ impl NtexHttpTransport {
   }
   fn initiate_shutdown(&self) -> Vec<JoinHandle<()>> {
     let mut handles = self.handles.lock().ok();
-    (!self.closed.swap(true, Ordering::AcqRel)).then(|| self.workers.get().map(|ws| ws.iter().for_each(|tx| drop(tx.send(WorkerCmd::Shutdown)))));
+    if !self.closed.swap(true, Ordering::AcqRel) {
+      self.shutdown_notify.notify_waiters();
+      if let Some(ws) = self.workers.get() {
+        ws.iter().for_each(|tx| drop(tx.try_send(WorkerCmd::Shutdown)));
+      }
+    }
     handles.as_mut().map_or_default(|g| std::mem::take(&mut **g))
   }
 }
@@ -523,7 +586,7 @@ impl Drop for NtexHttpTransport {
 }
 impl HttpTransport for NtexHttpTransport {
   fn fetch(&self, url: Url, init: FetchInit) -> FetchFuture {
-    type PrepOk<'a> = (&'a [mpsc::UnboundedSender<WorkerCmd>], TlsArg, Option<[u8; 32]>);
+    type PrepOk<'a> = (&'a [mpsc::Sender<WorkerCmd>], TlsArg, Option<[u8; 32]>);
     let prep = (|| -> Result<PrepOk<'_>, HttpError> {
       ensure!(!self.is_closed() && self.worker_count > 0, net_err(&init.method, url.as_str(), "transport closed"));
       crate::client::check_abort(init.signal.as_ref())?;
@@ -565,10 +628,51 @@ impl HttpTransport for NtexHttpTransport {
       url.port_or_known_default().unwrap_or(0).hash(&mut h);
       (h.finish() as usize) % n
     };
-    if let Err(mpsc::error::SendError(WorkerCmd::Fetch { url, init, .. })) = workers[slot].send(WorkerCmd::Fetch { url, init, tls, tls_digest, reply: tx }) {
-      return Box::pin(async move { Err(net_err(&init.method, url.as_str(), "worker unavailable")) });
+    let signal = init.signal.clone();
+    let req_timeout = init.headers_timeout.filter(|&ms| ms > 0);
+    let method_for_err = (signal.is_some() || req_timeout.is_some()).then(|| init.method.clone());
+    let url_for_err = req_timeout.map(|_| sanitize_parsed_url(&url));
+    let worker_tx = workers[slot].clone();
+    async fn race_caller<F: Future<Output = T>, T>(fut: F, to_spec: Option<(Duration, u64)>, sig: Option<&AbortSignal>, m: &str, u: &str) -> Result<T, HttpError> {
+      let timed = async { if let Some((dur, ms)) = to_spec { tokio::time::timeout(dur, fut).await.map_err(|_| HttpError::timeout(m, u, ms)) } else { Ok(fut.await) } };
+      let Some(s) = sig else { return timed.await };
+      crate::select_either(timed, s.aborted_with_reason()).await.unwrap_or_else(|r| Err(HttpError::aborted(r)))
     }
-    Box::pin(async move { rx.await.unwrap_or_else(|_| Err(net_err("GET", "", "worker dropped reply"))) })
+    match worker_tx.try_send(WorkerCmd::Fetch { url, init, tls, tls_digest, reply: tx }) {
+      Ok(()) => {
+        if signal.is_none() && req_timeout.is_none() {
+          Box::pin(async move { rx.await.unwrap_or_else(|_| Err(net_err("GET", "", "worker dropped reply"))) })
+        } else {
+          let to_spec = req_timeout.map(|ms| (Duration::from_millis(ms), ms));
+          Box::pin(async move {
+            let m = method_for_err.as_deref().unwrap_or("GET");
+            let u = url_for_err.as_deref().unwrap_or("");
+            race_caller(rx, to_spec, signal.as_ref(), m, u).await?.unwrap_or_else(|_| Err(net_err(m, u, "worker dropped reply")))
+          })
+        }
+      }
+      Err(mpsc::error::TrySendError::Closed(WorkerCmd::Fetch { url, init, .. })) => Box::pin(async move { Err(net_err(&init.method, url.as_str(), "worker unavailable")) }),
+      Err(mpsc::error::TrySendError::Full(cmd)) => {
+        let headers_dl = req_timeout.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
+        let m_owned = method_for_err.unwrap_or_else(|| match &cmd {
+          WorkerCmd::Fetch { init, .. } => init.method.clone(),
+          WorkerCmd::Shutdown => std::borrow::Cow::Borrowed("GET"),
+        });
+        let u_owned = url_for_err.unwrap_or_else(|| match &cmd {
+          WorkerCmd::Fetch { url, .. } => sanitize_parsed_url(url),
+          WorkerCmd::Shutdown => String::new(),
+        });
+        Box::pin(async move {
+          let rem_to = || -> Result<Option<(Duration, u64)>, HttpError> {
+            let Some((dl, ms)) = headers_dl.zip(req_timeout) else { return Ok(None) };
+            dl.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).map(|rem| Some((rem, ms))).ok_or_else(|| HttpError::timeout(m_owned.as_ref(), &u_owned, ms))
+          };
+          race_caller(worker_tx.send(cmd), rem_to()?, signal.as_ref(), &m_owned, &u_owned).await?.map_err(|_| net_err(&m_owned, &u_owned, "worker unavailable"))?;
+          race_caller(rx, rem_to()?, signal.as_ref(), &m_owned, &u_owned).await?.unwrap_or_else(|_| Err(net_err(&m_owned, &u_owned, "worker dropped reply")))
+        })
+      }
+      Err(mpsc::error::TrySendError::Closed(WorkerCmd::Shutdown)) => Box::pin(async move { Err(net_err("GET", "", "worker unavailable")) }),
+    }
   }
   fn close(&self) {
     join_handles(self.initiate_shutdown())
@@ -619,10 +723,10 @@ impl<'a> std::borrow::Borrow<dyn AuthorityLookup + 'a> for SharedAuthorityKey {
     &*self.0
   }
 }
-struct ExpiryEntry(Instant, u64, SharedAuthorityKey);
+struct ExpiryEntry(std::cmp::Reverse<(Instant, u64)>, SharedAuthorityKey);
 impl PartialEq for ExpiryEntry {
   fn eq(&self, other: &Self) -> bool {
-    (self.0, self.1) == (other.0, other.1)
+    self.0 == other.0
   }
 }
 impl Eq for ExpiryEntry {}
@@ -633,7 +737,7 @@ impl PartialOrd for ExpiryEntry {
 }
 impl Ord for ExpiryEntry {
   fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-    (other.0, other.1).cmp(&(self.0, self.1))
+    self.0.cmp(&other.0)
   }
 }
 struct AuthorityTargets {
@@ -653,7 +757,7 @@ impl AuthorityTargets {
   }
   fn compact_if_needed(&mut self) {
     if self.expiries.len() > self.cap.saturating_mul(2) {
-      self.expiries.retain(|e| self.entries.get(&e.2).is_some_and(|cur| cur.2 == e.1));
+      self.expiries.retain(|e| self.entries.get(&e.1).is_some_and(|cur| cur.2 == (e.0).0.1));
     }
   }
   fn warm_addr(&self, key: AuthorityKeyRef<'_>, candidates: &[SocketAddr]) -> Option<SocketAddr> {
@@ -671,14 +775,14 @@ impl AuthorityTargets {
       let seq = self.seq;
       (*e_addr, *exp, *entry_seq) = (addr, new_exp, seq);
       let cloned = shared.clone();
-      self.expiries.push(ExpiryEntry(new_exp, seq, cloned));
+      self.expiries.push(ExpiryEntry(std::cmp::Reverse((new_exp, seq)), cloned));
       self.compact_if_needed();
       return None;
     }
     if self.entries.len() >= self.cap {
       while let Some(top) = self.expiries.peek() {
-        match self.entries.get(&top.2) {
-          Some(cur) if cur.2 != top.1 => {
+        match self.entries.get(&top.1) {
+          Some(cur) if cur.2 != (top.0).0.1 => {
             self.expiries.pop();
           }
           None => {
@@ -686,7 +790,7 @@ impl AuthorityTargets {
           }
           Some(cur) if cur.1 <= now => {
             if let Some(evicted) = self.expiries.pop() {
-              self.entries.remove(&evicted.2);
+              self.entries.remove(&evicted.1);
             }
             if self.entries.len() < self.cap {
               break;
@@ -700,7 +804,7 @@ impl AuthorityTargets {
     self.seq = self.seq.wrapping_add(1);
     let seq = self.seq;
     let shared = SharedAuthorityKey(Arc::new(key.to_owned()));
-    self.expiries.push(ExpiryEntry(new_exp, seq, shared.clone()));
+    self.expiries.push(ExpiryEntry(std::cmp::Reverse((new_exp, seq)), shared.clone()));
     self.entries.insert(shared.clone(), (addr, new_exp, seq, shared));
     self.compact_if_needed();
     None
@@ -788,11 +892,7 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       HttpError::config_error("http2_prior_knowledge is not supported through non-CONNECT HTTP proxies")
     );
     if let Some(uds) = &init.unix_socket {
-      ensure!(!uds.is_empty(), HttpError::config_error("unix_socket path must not be empty"));
-      ensure!(memchr::memchr(0, uds.as_bytes()).is_none(), HttpError::config_error("unix_socket path must not contain NUL bytes"));
-      ensure!(init.proxy.is_none(), HttpError::config_error("unix_socket cannot be combined with proxy"));
-      #[cfg(not(unix))]
-      return Err(HttpError::config_error("unix_socket is only supported on Unix platforms"));
+      crate::settings::validate_unix_socket_path(uds, init.proxy.is_some()).map_err(HttpError::config_error)?;
       ensure!(
         !(init.block_private_ips && !init.allow_loopback),
         HttpError::policy_denied(format!("{SSRF_BLOCKED_PREFIX} unix_socket is blocked when block_private_ips is enabled without allow_loopback"))
@@ -949,6 +1049,11 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
         _preconnect_guard = Some(PreconnectGuard(Rc::clone(&env.preconnected), win_addr, ticket));
         resolved_pinned = Some(vec![win_addr]);
       }
+    }
+    if matches!(init.body, RequestBody::Bytes { .. })
+      && let RequestBody::Bytes { data, content_type } = std::mem::take(&mut init.body)
+    {
+      init.body = RequestBody::NativeBytes { data: bytes_to_native(data), content_type };
     }
     let addr_count = resolved_pinned.as_ref().map_or(1, Vec::len);
     let (mut last_res, mut winning_addr) = (None, None);

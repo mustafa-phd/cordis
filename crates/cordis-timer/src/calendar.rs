@@ -1,5 +1,5 @@
 //! Compact, zero-dependency, WASM-compatible exclusion calendars for `cordis-timer`.
-use crate::cron::{CUM_DAYS, CronSchedule, SECS_PER_DAY, check_utc_offset, days_from_year_start_checked, days_in_month_leap, de_bounded_string, div_euclid_pos, dow_from_days, is_leap_year};
+use crate::cron::{CUM_DAYS, CronSchedule, SECS_PER_DAY, check_utc_offset, days_from_year_start_checked, days_in_month_leap, div_euclid_pos, dow_from_days, is_leap_year};
 #[cfg(feature = "cron-tz")]
 use crate::tz::CronTimeZone;
 use serde::de::{SeqAccess, Visitor};
@@ -20,20 +20,10 @@ pub const MAX_CALENDAR_CRON_RULES: usize = 16;
 /// Hard cap on skip-jump iterations when searching for the next non-excluded fire timestamp.
 pub const MAX_CALENDAR_SKIP_ITERATIONS: usize = 512;
 
-/// Error returned when constructing, validating, or deserializing an [`ExclusionCalendar`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CalendarError(String);
-impl<'de> Deserialize<'de> for CalendarError {
-  fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    de_bounded_string::<4096, D>(d).map(Self)
-  }
-}
-impl fmt::Display for CalendarError {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str(&self.0)
-  }
-}
-impl std::error::Error for CalendarError {}
+define_string_error!(
+  /// Error returned when constructing, validating, or deserializing an [`ExclusionCalendar`].
+  pub struct CalendarError;
+);
 
 /// Immutable exclusion calendar supporting O(1) weekday bitmasks, O(log N) holiday lists,
 /// daily second-of-day blackout windows, millisecond maintenance ranges, and exclusion cron rules.
@@ -502,6 +492,16 @@ impl ExclusionCalendar {
     self.skip_excluded_loop(end_at_ms, first, |_, excl_end| schedule.next_utc_millis_after(excl_end.saturating_sub(1)))
   }
 
+  #[inline]
+  fn next_daily_window_utc_ms(&self, day: i64, idx: usize, off_secs: i32, min_utc_ms: i64) -> Option<i64> {
+    let (target_day, start_sec) = match self.daily_windows.get(idx) {
+      Some(&(s, _)) => (day, s),
+      None => (day.checked_add(1)?, self.daily_windows.first()?.0),
+    };
+    let local_target = target_day.checked_mul(MS_PER_DAY)?.checked_add(i64::from(start_sec) * 1_000)?;
+    self.local_to_utc_ms(local_target, off_secs, min_utc_ms)
+  }
+
   /// Returns the earliest timestamp in `(ts_ms, limit_ms]` at which an exclusion begins,
   /// used to clamp jitter so a valid fire time is never pushed into an excluded window.
   pub fn next_exclusion_start_after(&self, ts_ms: i64, limit_ms: i64) -> Option<i64> {
@@ -534,15 +534,7 @@ impl ExclusionCalendar {
 
         if !self.daily_windows.is_empty() {
           let idx = self.daily_windows.partition_point(|&(s, _)| s <= local_sod_sec);
-          if let Some(&(s, _)) = self.daily_windows.get(idx)
-            && let Some(local_target) = local_day.checked_mul(MS_PER_DAY).and_then(|d| d.checked_add(i64::from(s) * 1_000))
-            && let Some(utc) = self.local_to_utc_ms(local_target, off_secs, ts_ms)
-          {
-            consider(utc);
-          } else if let Some(&(s, _)) = self.daily_windows.first()
-            && let Some(local_target) = local_day.checked_add(1).and_then(|d| d.checked_mul(MS_PER_DAY)).and_then(|d| d.checked_add(i64::from(s) * 1_000))
-            && let Some(utc) = self.local_to_utc_ms(local_target, off_secs, ts_ms)
-          {
+          if let Some(utc) = self.next_daily_window_utc_ms(local_day, idx, off_secs, ts_ms) {
             consider(utc);
           }
         }
@@ -587,19 +579,8 @@ impl ExclusionCalendar {
           let idx = self.daily_windows.partition_point(|&(s, _)| s <= post_sod_sec);
           if idx > 0 && post_sod_sec < self.daily_windows[idx - 1].1 {
             consider(s1_ms);
-          } else {
-            let min_utc = s1_ms.saturating_sub(1);
-            if let Some(&(s, _)) = self.daily_windows.get(idx)
-              && let Some(local_target) = post_day.checked_mul(MS_PER_DAY).and_then(|d| d.checked_add(i64::from(s) * 1_000))
-              && let Some(utc) = self.local_to_utc_ms(local_target, seg.4, min_utc)
-            {
-              consider(utc);
-            } else if let Some(&(s, _)) = self.daily_windows.first()
-              && let Some(local_target) = post_day.checked_add(1).and_then(|d| d.checked_mul(MS_PER_DAY)).and_then(|d| d.checked_add(i64::from(s) * 1_000))
-              && let Some(utc) = self.local_to_utc_ms(local_target, seg.4, min_utc)
-            {
-              consider(utc);
-            }
+          } else if let Some(utc) = self.next_daily_window_utc_ms(post_day, idx, seg.4, s1_ms.saturating_sub(1)) {
+            consider(utc);
           }
         }
       }

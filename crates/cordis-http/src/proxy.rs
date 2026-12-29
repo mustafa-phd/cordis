@@ -14,19 +14,11 @@ fn encode_basic_auth_bytes(raw: &[u8]) -> String {
   (out.push_str("Basic "), BASE64_STANDARD.encode_string(raw, &mut out), out).2
 }
 pub(crate) fn encode_basic_auth(user: &str, pass: &str) -> String {
-  let raw_len = user.len() + 1 + pass.len();
-  if raw_len > 256 {
-    let mut raw = Zeroizing::new(Vec::with_capacity(raw_len));
-    raw.extend_from_slice(user.as_bytes());
-    raw.push(b':');
-    raw.extend_from_slice(pass.as_bytes());
-    return encode_basic_auth_bytes(&raw);
-  }
-  let mut stack = Zeroizing::new([0u8; 256]);
-  stack[..user.len()].copy_from_slice(user.as_bytes());
-  stack[user.len()] = b':';
-  stack[user.len() + 1..raw_len].copy_from_slice(pass.as_bytes());
-  encode_basic_auth_bytes(&stack[..raw_len])
+  let mut raw = Zeroizing::new(Vec::with_capacity(user.len() + 1 + pass.len()));
+  raw.extend_from_slice(user.as_bytes());
+  raw.push(b':');
+  raw.extend_from_slice(pass.as_bytes());
+  encode_basic_auth_bytes(&raw)
 }
 #[inline]
 fn decode_proxy_auth(raw_u: &str, raw_p: Option<&str>) -> Result<String, HttpError> {
