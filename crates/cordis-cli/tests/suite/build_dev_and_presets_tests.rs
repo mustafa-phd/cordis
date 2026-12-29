@@ -1821,3 +1821,131 @@ crate::common::mt_test!(run_dev_resolves_hmr_cfg_dir_against_base_url_and_watche
   let _ = sh_tx.send(());
   assert_eq!(tmo(10, "run_dev shutdown", handle).await.unwrap().unwrap(), 0);
 });
+
+#[cfg(unix)]
+#[tokio::test]
+async fn build_single_plugin_rejects_post_build_output_parent_symlink_swap() {
+  use std::os::unix::fs::symlink;
+
+  let root = TestProject::new("post-build-output-symlink-swap");
+  let outside = TestProject::new("post-build-output-outside");
+  let wasm_bytes = wat::parse_str("(component)").unwrap();
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let sk = Arc::new(kp.secret_key().clone());
+
+  // Case 1: direct output_path (artifact: None) where build command swaps output parent dir to an external symlink.
+  let src_direct = root.create_dir("plugins/direct");
+  let out_wasm = outside.path().join("evil.wasm");
+  wr(&out_wasm, &wasm_bytes);
+  let direct_script = format!("rm -rf ../../dist && ln -s '{}' ../../dist", outside.path().display());
+  let direct_cfg = PluginBuildConfig {
+    id: Some("direct-swap".into()),
+    source: "plugins/direct".into(),
+    toolchain: None,
+    world: None,
+    sign_key: None,
+    watch: vec![],
+    watch_ignore: vec![],
+    ignore_dirs: vec![],
+    watch_extensions: vec![],
+    build: vec!["sh".into(), "-c".into(), direct_script],
+    output: "dist/evil.wasm".into(),
+    artifact: None,
+    allowed_crates: vec![],
+  };
+  assert!(src_direct.is_dir());
+  let direct_spec = resolve_plugin_builds(root.path(), &[direct_cfg], &BuildRunOptions::default()).unwrap().pop().unwrap();
+  let err1 = build_single_plugin_with_signing_and_env(&direct_spec, Some(Arc::clone(&sk)), None).await.unwrap_err().to_string();
+  assert!(err1.contains("symlink"), "expected symlink policy error for direct output swap, got: {err1}");
+  assert!(!outside.path().join("evil.wasm.sig").exists(), "must not write signature into escaped symlink target");
+
+  // Case 2: artifact copy (artifact: Some(...)) where build command swaps output parent dir to an external symlink.
+  let _src_art = root.create_dir("plugins/art");
+  let _art_dir = root.create_dir("artifacts");
+  let built_art = root.path().join("artifacts/built.wasm");
+  wr(&built_art, &wasm_bytes);
+  let art_script = format!("rm -rf ../../out_dir && ln -s '{}' ../../out_dir", outside.path().display());
+  let art_cfg = PluginBuildConfig {
+    id: Some("art-swap".into()),
+    source: "plugins/art".into(),
+    toolchain: None,
+    world: None,
+    sign_key: None,
+    watch: vec![],
+    watch_ignore: vec![],
+    ignore_dirs: vec![],
+    watch_extensions: vec![],
+    build: vec!["sh".into(), "-c".into(), art_script],
+    output: "out_dir/app.wasm".into(),
+    artifact: Some("artifacts/built.wasm".into()),
+    allowed_crates: vec![],
+  };
+  let art_spec = resolve_plugin_builds(root.path(), &[art_cfg], &BuildRunOptions::default()).unwrap().pop().unwrap();
+  let err2 = build_single_plugin_with_signing_and_env(&art_spec, Some(sk), None).await.unwrap_err().to_string();
+  assert!(err2.contains("symlink"), "expected symlink policy error for artifact output swap, got: {err2}");
+  assert!(!outside.path().join("app.wasm").exists(), "must not write WASM into escaped symlink target");
+  assert!(!outside.path().join("app.wasm.sig").exists(), "must not write signature into escaped symlink target");
+
+  // Silence unused import if symlink is only used via sh above; also verify direct leaf symlink rejection.
+  let _src_leaf = root.create_dir("plugins/leaf");
+  let leaf_dir = root.create_dir("leaf_out");
+  let leaf_cfg = PluginBuildConfig {
+    id: Some("leaf-swap".into()),
+    source: "plugins/leaf".into(),
+    toolchain: None,
+    world: None,
+    sign_key: None,
+    watch: vec![],
+    watch_ignore: vec![],
+    ignore_dirs: vec![],
+    watch_extensions: vec![],
+    build: vec!["true".into()],
+    output: "leaf_out/plugin.wasm".into(),
+    artifact: Some("artifacts/built.wasm".into()),
+    allowed_crates: vec![],
+  };
+  let leaf_spec = resolve_plugin_builds(root.path(), &[leaf_cfg], &BuildRunOptions::default()).unwrap().pop().unwrap();
+  symlink(&out_wasm, leaf_dir.join("plugin.wasm")).unwrap();
+  let err3 = build_single_plugin_with_signing_and_env(&leaf_spec, None, None).await.unwrap_err().to_string();
+  assert!(err3.contains("symlink"), "expected symlink policy error for leaf swap, got: {err3}");
+}
+
+#[test]
+fn validate_rust_plugin_source_standalone_helper_crate_sdk_dep_is_deterministic() {
+  let ws = TestProject::new("standalone-helper-sdk-deterministic")
+    .with_file("Cargo.toml", "[workspace]\nmembers = [\"crates/cordis-package-sdk\"]\nresolver = \"2\"\n")
+    .with_file("crates/cordis-package-sdk/Cargo.toml", "[package]\nname = \"cordis-package-sdk\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
+    .with_file("crates/cordis-package-sdk/src/lib.rs", "pub fn sdk_ready() -> bool { true }\n")
+    .with_file(
+      "examples/my-plugin/Cargo.toml",
+      "[package]\nname = \"my-plugin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nplugin-helper = { path = \"helper\" }\n",
+    )
+    .with_file("examples/my-plugin/src/lib.rs", "pub fn run() -> bool { plugin_helper::helper_ready() }\n")
+    .with_file(
+      "examples/my-plugin/helper/Cargo.toml",
+      "[package]\nname = \"plugin-helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ncordis-package-sdk = { path = \"../../../crates/cordis-package-sdk\" }\n",
+    )
+    .with_file("examples/my-plugin/helper/src/lib.rs", "pub fn helper_ready() -> bool { cordis_package_sdk::sdk_ready() }\n")
+    .with_file(
+      "examples/my-plugin/Cargo.lock",
+      "version = 4\n\n[[package]]\nname = \"cordis-package-sdk\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"my-plugin\"\nversion = \"0.1.0\"\ndependencies = [\n \"plugin-helper\",\n]\n\n[[package]]\nname = \"plugin-helper\"\nversion = \"0.1.0\"\ndependencies = [\n \"cordis-package-sdk\",\n]\n",
+    );
+
+  let plugin_dir = ws.join("examples/my-plugin");
+  for run in 0..20 {
+    validate_rust_plugin_source(&plugin_dir, "my-plugin").unwrap_or_else(|e| panic!("run {run} failed nondeterministically: {e}"));
+  }
+
+  // Unauthorized non-SDK external crate referenced by a local helper must still be rejected deterministically.
+  ws.write_file("crates/other-crate/Cargo.toml", "[package]\nname = \"other-crate\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+  ws.write_file("crates/other-crate/src/lib.rs", "");
+  ws.write_file(
+    "examples/my-plugin/helper/Cargo.toml",
+    "[package]\nname = \"plugin-helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nother-crate = { path = \"../../../crates/other-crate\" }\n",
+  );
+  ws.write_file(
+    "examples/my-plugin/Cargo.lock",
+    "version = 4\n\n[[package]]\nname = \"my-plugin\"\nversion = \"0.1.0\"\ndependencies = [\n \"plugin-helper\",\n]\n\n[[package]]\nname = \"other-crate\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"plugin-helper\"\nversion = \"0.1.0\"\ndependencies = [\n \"other-crate\",\n]\n",
+  );
+  assert_err_contains(validate_rust_plugin_source(&plugin_dir, "my-plugin"), "escapes plugin root");
+}

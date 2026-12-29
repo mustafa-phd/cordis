@@ -78,6 +78,7 @@ pub const CORDIS_PLUGIN_WIT_V1_0_0: &str = CANONICAL_CORDIS_PLUGIN_WIT;
 pub const DEFAULT_MAX_FRAME_SIZE: usize = 1024 * 1024;
 pub const FRAME_HEADER_LEN: usize = 4;
 pub const WORKER_IPC_FLAG: &str = "--worker-ipc";
+pub const COMPLETE_FLAG: &str = "__complete";
 pub const DEFAULT_WATCH_MAX_PENDING: usize = 256;
 pub const DEFAULT_WASM_BUILD_TARGET: &str = "wasm32-wasip2";
 pub const DEFAULT_WIT_WORLD: &str = "plugin";

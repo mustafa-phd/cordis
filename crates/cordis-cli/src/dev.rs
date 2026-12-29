@@ -292,10 +292,11 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
     let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), HmrConfig { debounce: win, max_wait, ..Default::default() });
     #[cfg(feature = "template")]
     hmr.bind_template_registry(rt.template_services());
-    #[cfg(feature = "template")]
-    let hmr_dirs: Vec<PathBuf> = std::iter::once(cfg_dir.clone()).chain(rt.template_services().root_dirs()).collect();
-    #[cfg(not(feature = "template"))]
-    let hmr_dirs = [cfg_dir.clone()];
+    let hmr_dirs = collect_hmr_extra_dirs(
+      &cfg_dir,
+      #[cfg(feature = "template")]
+      rt.template_services(),
+    );
     sync_hmr_wasm_plugins_async(&hmr, rt.include(), &fs, &hmr_dirs).await;
     let srv = match HmrHttpControl::try_new(hmr.clone()).map_err(crate::builder::bmsg) {
       Ok(ctrl) => HmrServerHandle::start_with_port_fallback(opts.hmr_port, opts.strict_port, ctrl).await.map_err(crate::builder::bmsg),
@@ -340,16 +341,20 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
     tokio::spawn(async move {
       while reload_rx.changed().await.is_ok() {
         _ = include_sub.settle().await;
-        #[cfg(feature = "template")]
-        let extra: Vec<PathBuf> = std::iter::once(cfg_dir_sub.clone()).chain(tpl_sub.root_dirs()).collect();
-        #[cfg(not(feature = "template"))]
-        let extra = [cfg_dir_sub.clone()];
+        let extra = collect_hmr_extra_dirs(
+          &cfg_dir_sub, #[cfg(feature = "template")]
+          &tpl_sub,
+        );
         sync_hmr_wasm_plugins_async(&hmr_sub, &include_sub, &fs_sub, &extra).await;
       }
     })
   });
   #[cfg(feature = "hmr")]
   let (hmr_bg, include_bg) = (hmr.clone(), rt.include().clone());
+  #[cfg(all(feature = "hmr", feature = "template"))]
+  let tpl_bg = rt.template_services().clone();
+  #[cfg(feature = "hmr")]
+  let cfg_dir_main = cfg_dir_bg.clone();
   #[cfg(not(feature = "hmr"))]
   let no_hmr_bg = opts.no_hmr;
   let (clear_screen_bg, fs_bg, tx_bg, ov_bg) = (opts.clear_screen, fs.clone(), tx.clone(), Arc::clone(&overflow));
@@ -361,6 +366,8 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
       let (wasm_loader_bg, trust_keys_bg, base_dir_bg, cfg_dir_bg) = (wasm_loader_bg.clone(), trust_keys_bg.clone(), base_dir_bg.clone(), cfg_dir_bg.clone());
       #[cfg(feature = "hmr")]
       let (hmr_bg, include_bg) = (hmr_bg.clone(), include_bg.clone());
+      #[cfg(all(feature = "hmr", feature = "template"))]
+      let tpl_bg = tpl_bg.clone();
       async move {
         let cur_specs = lock(&bg_state).0.clone();
         let mut reloaded = reload_watch_batch(&reload_spec, &batch, &cur_specs, (&fs_bg, fs_debounce_ms, &tx_bg, &ov_bg), "cordis dev").await;
@@ -412,7 +419,11 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
               }
             }
             if !rebuilt.is_empty() {
-              sync_and_reload_hmr(hmr_bg, &include_bg, &fs_bg, &rebuilt, output).await;
+              let extra = collect_hmr_extra_dirs(
+                &cfg_dir_bg, #[cfg(feature = "template")]
+                &tpl_bg,
+              );
+              sync_and_reload_hmr(hmr_bg, &include_bg, &fs_bg, &extra, &rebuilt, output).await;
             }
           }
           #[cfg(not(feature = "hmr"))]
@@ -444,7 +455,12 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
               if let Some(ref hmr) = hmr {
                 let paths: Vec<_> = rt.include().wasm_plugins().all().into_iter().map(|p| p.path.to_string_lossy().into_owned()).collect();
                 if !paths.is_empty() {
-                  sync_and_reload_hmr(hmr, rt.include(), &fs, &paths, output).await;
+                  let extra = collect_hmr_extra_dirs(
+                    &cfg_dir_main,
+                    #[cfg(feature = "template")]
+                    rt.template_services(),
+                  );
+                  sync_and_reload_hmr(hmr, rt.include(), &fs, &extra, &paths, output).await;
                 }
               }
             }
@@ -473,8 +489,19 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
   Ok(0)
 }
 #[cfg(feature = "hmr")]
-async fn sync_and_reload_hmr(hmr: &WasmHmr, include: &Include, fs: &Fs, paths: &[String], output: CliOutputOptions) {
-  _ = (sync_hmr_wasm_plugins_async(hmr, include, fs, &[]).await, log_hmr_reload_events(&hmr.reload_paths(paths).await, output));
+fn collect_hmr_extra_dirs(cfg_dir: &Path, #[cfg(feature = "template")] tpl_services: &crate::runtime::TemplateServiceRegistry) -> Vec<PathBuf> {
+  #[cfg(feature = "template")]
+  {
+    std::iter::once(cfg_dir.to_path_buf()).chain(tpl_services.root_dirs()).collect()
+  }
+  #[cfg(not(feature = "template"))]
+  {
+    vec![cfg_dir.to_path_buf()]
+  }
+}
+#[cfg(feature = "hmr")]
+async fn sync_and_reload_hmr(hmr: &WasmHmr, include: &Include, fs: &Fs, extra_dirs: &[PathBuf], paths: &[String], output: CliOutputOptions) {
+  _ = (sync_hmr_wasm_plugins_async(hmr, include, fs, extra_dirs).await, log_hmr_reload_events(&hmr.reload_paths(paths).await, output));
 }
 #[cfg(feature = "hmr")]
 fn log_hmr_reload_events(events: &[ReloadEvent], output: CliOutputOptions) {

@@ -2804,3 +2804,94 @@ crate::common::mt_test!(hmr_sse_single_pass_encodes_all_reload_event_variants, a
   }
   client.close().await;
 });
+
+#[cfg(all(feature = "hmr", feature = "template"))]
+crate::common::mt_test!(hmr_dynamically_registered_external_template_root_starts_watcher_and_invalidates, async {
+  let cfg_dir = TestProject::new("hmr-dyn-tpl-cfg");
+  let ext_dir = TestProject::new("hmr-dyn-tpl-ext");
+  let page = ext_dir.write_file("page.cordis", "<p>ext-v1</p>");
+
+  let fs = setup_local_fs();
+  let hmr = WasmHmr::new(Context::new(), test_loader(), HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
+  let cfg_watcher = hmr.watch_dir(&fs, Url::from_directory_path(cfg_dir.path()).unwrap()).unwrap();
+  wait_watcher_ready(&cfg_watcher).await;
+  let registry = cordis_cli::TemplateServiceRegistry::new();
+  hmr.bind_template_registry(&registry);
+
+  let svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig::default()));
+  svc.register_template("page.cordis", "<p>ext-v1</p>").unwrap();
+  let _reg_id = registry.register_with_root(Arc::clone(&svc), Some(ext_dir.path().to_path_buf()));
+
+  let watchers = hmr.active_watchers();
+  assert!(watchers.len() >= 2, "expected WasmHmr to start a dedicated watcher for external template root, got {}", watchers.len());
+  for w in &watchers {
+    wait_watcher_ready(w).await;
+  }
+
+  let mut rx = hmr.subscribe();
+  wr(&page, "<p>ext-v2</p>");
+
+  let reloaded = tokio::time::timeout(Duration::from_secs(10), async {
+    loop {
+      match rx.recv().await {
+        Ok(env) if matches!(env.event, ReloadEvent::FullReload { .. }) => return true,
+        Ok(_) => continue,
+        Err(_) => return false,
+      }
+    }
+  })
+  .await
+  .unwrap_or(false);
+  assert!(reloaded, "editing dynamically registered external template root must trigger HMR reload");
+  assert_eq!(tpl_html(&svc, "page.cordis"), "<p>ext-v2</p>");
+
+  cfg_watcher.dispose();
+  hmr.dispose();
+});
+
+#[cfg(all(feature = "hmr", feature = "template"))]
+#[tokio::test]
+async fn template_hmr_rescan_and_dir_recovery_preserve_canonical_absolute_keys_without_root_dir() {
+  let dir = TestProject::new("tpl-hmr-abs-keys-recovery");
+  let views_dir = dir.create_dir("views");
+  let sub_dir = dir.create_dir("views/sub");
+  let page_path = dir.write_file("views/page.cordis", "<p>page-v1</p>");
+  let card_path = dir.write_file("views/sub/card.cordis", "<p>card-v1</p>");
+  let abs_page = std::fs::canonicalize(&page_path).unwrap();
+  let abs_card = std::fs::canonicalize(&card_path).unwrap();
+
+  let svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig::default()));
+  svc.register_template(&abs_page, "<p>page-v1</p>").unwrap();
+  svc.register_template(&abs_card, "<p>card-v1</p>").unwrap();
+  let reg = cordis_cli::TemplateServiceRegistry::new();
+  let _reg_id = reg.register(Arc::clone(&svc));
+
+  let fs = setup_local_fs();
+  let hmr = WasmHmr::new(Context::new(), test_loader(), HmrConfig { debounce: Duration::from_secs(60), ..Default::default() });
+  let watcher = hmr.watch_dir(&fs, Url::from_directory_path(&views_dir).unwrap()).unwrap();
+  hmr.bind_template_registry(&reg);
+
+  // Overflow rescan must update and preserve canonical absolute keys without evicting them or inserting relative duplicates.
+  wr(&page_path, "<p>page-v2</p>");
+  let rescan_errs = hmr.rescan_all_template_caches().await;
+  assert!(rescan_errs.is_empty(), "unexpected rescan errors: {rescan_errs:?}");
+  assert_eq!(tpl_html(&svc, abs_page.to_str().unwrap()), "<p>page-v2</p>");
+  assert!(svc.get_by_path("page.cordis").is_none(), "rescan must not insert relative key when canonical absolute key is tracked");
+  let known_after_rescan = hmr.tracked_template_known_paths(&svc.cache()).unwrap();
+  assert!(known_after_rescan.contains(&abs_page), "missing abs_page in known_paths: {known_after_rescan:?}");
+  assert!(known_after_rescan.contains(&abs_card), "missing abs_card in known_paths: {known_after_rescan:?}");
+  assert!(!known_after_rescan.contains(&std::path::PathBuf::from("page.cordis")));
+
+  // Directory recovery (evict + restore_evicted_templates) must also restore canonical absolute keys.
+  wr(&card_path, "<p>card-v2</p>");
+  let (_, rec_errs) = hmr.reload_template_paths(&[(sub_dir.clone(), cordis_fs::WatchEventKind::CreateDir)]).await;
+  assert!(rec_errs.is_empty(), "unexpected recovery errors: {rec_errs:?}");
+  assert_eq!(tpl_html(&svc, abs_card.to_str().unwrap()), "<p>card-v2</p>");
+  assert!(svc.get_by_path("sub/card.cordis").is_none(), "dir recovery must not insert relative key when canonical absolute key is tracked");
+  let known_after_rec = hmr.tracked_template_known_paths(&svc.cache()).unwrap();
+  assert!(known_after_rec.contains(&abs_card), "missing abs_card after dir recovery: {known_after_rec:?}");
+  assert!(!known_after_rec.contains(&std::path::PathBuf::from("sub/card.cordis")));
+
+  watcher.dispose();
+  hmr.dispose();
+}
