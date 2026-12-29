@@ -2662,3 +2662,145 @@ async fn template_hmr_dir_replacement_refreshes_modified_and_evicts_deleted_temp
   watcher.dispose();
   hmr.dispose();
 }
+
+#[cfg(feature = "hmr")]
+crate::common::mt_test!(hmr_reload_with_module_root_enforces_confinement_and_compiles_from_single_confined_read, async {
+  let root_dir = TestProject::new("hmr-mod-root-in");
+  let outside_dir = TestProject::new("hmr-mod-root-out");
+  let inside_path = root_dir.path().join("inside.wasm");
+  let outside_path = outside_dir.path().join("outside.wasm");
+  let (wasm_v1, wasm_v2) = (v_bytes("v1", 1, b"e1"), v_bytes("v2", 2, b"e2"));
+  wr(&inside_path, &wasm_v1);
+  wr(&outside_path, &wasm_v1);
+
+  let kp = MlDsa65Keypair::generate().unwrap();
+  write_signed_wasm(&kp, &inside_path, &wasm_v1, Some("inside"));
+
+  let loader = strict_wasm_loader(&[kp.public_key()]).with_module_root(root_dir.path());
+  assert!(loader.module_root().is_some());
+
+  let ctx = Context::new();
+  let hmr = WasmHmr::new(ctx.clone(), loader.clone(), HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
+
+  // 1. Register inside.wasm and mount its active fiber.
+  let (in_man, in_obs) = (WasmPluginManifest::new("inside"), WasmPluginObserver::new());
+  let in_comp = load_comp(&loader, &inside_path, &in_man, Some(in_obs.clone())).await;
+  hmr.register(&inside_path, in_comp.clone(), in_man, Some(in_obs)).unwrap();
+  mount_comp(&ctx, in_comp).await;
+
+  // 2. Register an out-of-root plugin (compiled via an unconfined loader) and verify reload_one rejects it.
+  let unconfined_loader = test_loader();
+  let out_man = WasmPluginManifest::new("outside");
+  let out_comp = load_comp(&unconfined_loader, &outside_path, &out_man, None).await;
+  hmr.register(&outside_path, out_comp, out_man, None).unwrap();
+  let out_ev = hmr.reload_path(&outside_path).await;
+  assert!(
+    matches!(out_ev, ReloadEvent::Failed { error: ReloadError { phase: ReloadErrorPhase::Compile, ref message, .. }, .. } if message.contains("escapes configured module root")),
+    "expected module-root escape rejection, got: {out_ev:?}"
+  );
+
+  // 3. Valid in-root signed reload succeeds from the single confined read and updates active fiber.
+  let gen1 = hmr.component_generation(&inside_path).unwrap();
+  write_signed_wasm(&kp, &inside_path, &wasm_v2, Some("inside"));
+  let ok_ev = hmr.reload_path(&inside_path).await;
+  assert!(matches!(ok_ev, ReloadEvent::Reloaded { replaced_fibers: 1, .. }), "expected Reloaded, got: {ok_ev:?}");
+  assert_eq!(hmr.component_generation(&inside_path).unwrap(), gen1 + 1);
+  assert_eq!(hmr.latest_observer(&inside_path).unwrap().latest_handle().unwrap().call_service_typed::<(), PluginVersion>("meta", "version", &()).await.unwrap().build, 2);
+
+  // 4. Symlink swapped in-place under module_root pointing outside must be rejected.
+  #[cfg(unix)]
+  {
+    let swap_path = root_dir.path().join("swap.wasm");
+    write_signed_wasm(&kp, &swap_path, &wasm_v1, Some("swap"));
+    let swap_man = WasmPluginManifest::new("swap");
+    let swap_comp = load_comp(&loader, &swap_path, &swap_man, None).await;
+    hmr.register(&swap_path, swap_comp, swap_man, None).unwrap();
+    std::fs::remove_file(&swap_path).unwrap();
+    std::os::unix::fs::symlink(&outside_path, &swap_path).unwrap();
+    let sym_ev = hmr.reload_path(&swap_path).await;
+    assert!(
+      matches!(sym_ev, ReloadEvent::Failed { error: ReloadError { phase: ReloadErrorPhase::Compile, ref message, .. }, .. } if message.contains("symlink rejected")),
+      "expected symlink rejection under module_root, got: {sym_ev:?}"
+    );
+  }
+
+  // 5. Enforces max_wasm_module_bytes on the single confined read with module_root set.
+  let small_path = root_dir.path().join("small.wasm");
+  let small_loader = WasmPluginLoader::new(cordis_package_wasm::WasmResourceLimits { max_wasm_module_bytes: wasm_v1.len(), ..Default::default() })
+    .unwrap()
+    .with_trust_policy(cordis_package_wasm::WasmTrustPolicy::AllowUnsigned)
+    .with_module_root(root_dir.path());
+  wr(&small_path, &wasm_v1);
+  let small_man = WasmPluginManifest::new("small");
+  let small_comp = load_comp(&small_loader, &small_path, &small_man, None).await;
+  let small_hmr = WasmHmr::new(Context::new(), small_loader.clone(), HmrConfig::default());
+  small_hmr.register(&small_path, small_comp, small_man, None).unwrap();
+  wr(&small_path, vec![0u8; wasm_v1.len() + 64]);
+  let big_ev = small_hmr.reload_path(&small_path).await;
+  assert!(
+    matches!(big_ev, ReloadEvent::Failed { error: ReloadError { phase: ReloadErrorPhase::Compile, ref message, .. }, .. } if message.contains("exceeds maximum") || message.contains("too large")),
+    "expected FileTooLarge failure, got: {big_ev:?}"
+  );
+  small_hmr.dispose();
+
+  // 6. Live TrustStore revocation is enforced under module_root too.
+  let mut revoked_store = TrustStore::new();
+  let key_id = revoked_store.insert(kp.public_key().clone()).unwrap();
+  revoked_store.revoke(key_id);
+  loader.replace_trust_store(revoked_store);
+  let rev_ev = hmr.reload_path(&inside_path).await;
+  assert!(matches!(rev_ev, ReloadEvent::Failed { error: ReloadError { phase: ReloadErrorPhase::Compile, .. }, .. }), "expected Failed on revoked key with module_root, got: {rev_ev:?}");
+  hmr.dispose();
+});
+
+#[cfg(feature = "hmr")]
+crate::common::mt_test!(hmr_sse_single_pass_encodes_all_reload_event_variants, async {
+  let (_ctx, _loader, hmr) = crate::common::hmr_unsigned_harness();
+  let ctrl = HmrHttpControl::new(hmr.clone());
+  let bearer = format!("Bearer {}", ctrl.auth_token());
+  let client = HmrTestClient::new(&ctrl);
+  let mut resp = client.send("GET", HMR_EVENTS_ROUTE, &[("host", "127.0.0.1:3000"), ("authorization", &bearer)], &[]).await;
+  assert_eq!(resp.status, 200);
+  let mut sse = SseBodyStream::from_response(&mut resp);
+
+  let parse_frame = |frame: &str| -> serde_json::Value {
+    let data = frame.lines().find_map(|l| l.strip_prefix("data: ")).expect("SSE data line");
+    serde_json::from_str(data).expect("valid SSE JSON")
+  };
+
+  let connected = parse_frame(&sse.next_chunk().await);
+  assert_eq!(connected["type"], "connected");
+  assert_eq!(connected["event"], serde_json::json!({ "latest_seq": 0 }));
+
+  let cases: Vec<(ReloadEvent, &str, serde_json::Value)> = vec![
+    (ReloadEvent::FullReload { reason: "config changed".into() }, "full-reload", serde_json::json!({ "reason": "config changed" })),
+    (ReloadEvent::Reloaded { path: "/p.wasm".into(), plugin_name: "p".into(), replaced_fibers: 2 }, "reloaded", serde_json::json!({ "path": "/p.wasm", "plugin_name": "p", "replaced_fibers": 2 })),
+    (
+      ReloadEvent::Failed {
+        path: "/bad.wasm".into(),
+        error: ReloadError { phase: ReloadErrorPhase::SettleRollback, plugin_name: "bad".into(), path: "/bad.wasm".into(), message: "boom".into(), fiber_ids: vec![7] },
+      },
+      "failed",
+      serde_json::json!({
+        "path": "/bad.wasm",
+        "error": { "phase": "settle_rollback", "plugin_name": "bad", "path": "/bad.wasm", "message": "boom", "fiber_ids": [7] }
+      }),
+    ),
+    (ReloadEvent::Skipped { path: "/s.wasm".into(), reason: "duplicate".into() }, "skipped", serde_json::json!({ "path": "/s.wasm", "reason": "duplicate" })),
+    (ReloadEvent::Custom { event: "app:ping".into(), payload: "ok".into() }, "custom", serde_json::json!({ "event": "app:ping", "payload": "ok" })),
+    (ReloadEvent::CssUpdated { path: "/a.css".into(), href: "/a.css".into(), timestamp_ms: 42 }, "css-update", serde_json::json!({ "path": "/a.css", "href": "/a.css", "timestamp_ms": 42 })),
+  ];
+
+  for (ev, expected_type, expected_body) in cases {
+    let env = hmr.publish_event(ev);
+    let frame = sse.next_chunk().await;
+    assert!(frame.contains(&format!("id: {}\n", env.seq)));
+    assert!(frame.contains(&format!("event: {expected_type}\n")));
+    let v = parse_frame(&frame);
+    assert_eq!(v["seq"], env.seq);
+    assert_eq!(v["timestamp_ms"], env.timestamp_ms);
+    assert_eq!(v["type"], expected_type);
+    assert_eq!(v["event"], expected_body);
+  }
+  client.close().await;
+});
