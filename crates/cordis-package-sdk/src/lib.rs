@@ -56,6 +56,9 @@ pub use services::{SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LO
 pub mod prelude {
   #[cfg(feature = "ssr")]
   pub use crate::ssr;
+  #[cfg(feature = "json")]
+  pub use crate::wasi_http::Json;
+  pub use crate::wasi_http::{Extension, ExtractionRejection, Form, FromRequest, FromRequestParts, Handler, Headers, Path, Postcard, Query, RequestParts, State, typed};
   pub use crate::{
     ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin, DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HostLogLevel, HttpRequestEnvelope,
     HttpRequestStream, HttpResponseEnvelope, HttpResponseStream, HttpStreamingRequestEnvelope, KvStore, Logger, MAX_CONFIG_DECODE_DEPTH, SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV,

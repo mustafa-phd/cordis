@@ -1,4 +1,6 @@
 //! Ergonomic WASI HTTP (`wasi:http@0.2.0`) guest request/response wrappers, streaming bodies, traits, and macros.
+#[path = "wasi_extract.rs"]
+mod wasi_extract;
 #[path = "wasi_router.rs"]
 mod wasi_router;
 use alloc::{borrow::Cow, boxed::Box, collections::BTreeMap, format, rc::Rc, string::String, string::ToString, vec::Vec};
@@ -14,6 +16,9 @@ use core::{
   str::Utf8Error,
 };
 use serde::{Serialize, de::DeserializeOwned};
+pub use wasi_extract::{Extension, ExtractionRejection, FromRequest, FromRequestParts, Handler, Headers, Path, Postcard, RequestParts, State, typed};
+#[cfg(feature = "std")]
+pub use wasi_extract::{Form, Query};
 pub use wasi_router::{
   RouteHandler, RouteMiddleware, RouteNext, RouteParams, Router, StatefulRouteHandler, StatefulRouteMiddleware, StatefulRouteNext, StatefulStreamingRouteHandler, StatefulStreamingRouteMiddleware,
   StatefulStreamingRouteNext, StreamingRouteHandler, StreamingRouteMiddleware, StreamingRouteNext, StreamingRouter,
@@ -809,7 +814,7 @@ impl Response {
 }
 impl_response_builders!(
   raw ok => 200, created => 201;
-  status bad_request => 400, unauthorized => 401, forbidden => 403, not_found => 404, method_not_allowed => 405, payload_too_large => 413, internal_error => 500, bad_gateway => 502, gateway_timeout => 504;
+  status bad_request => 400, unauthorized => 401, forbidden => 403, not_found => 404, method_not_allowed => 405, payload_too_large => 413, unsupported_media_type => 415, unprocessable_entity => 422, internal_error => 500, bad_gateway => 502, gateway_timeout => 504;
   str text => TEXT_CONTENT_TYPE, html => HTML_CONTENT_TYPE, json => JSON_CONTENT_TYPE;
   bytes json_bytes => JSON_CONTENT_TYPE, bytes => BYTES_CONTENT_TYPE
 );
