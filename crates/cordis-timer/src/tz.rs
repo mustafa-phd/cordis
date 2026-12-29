@@ -345,15 +345,185 @@ fn parse_tzif_bytes(name: &str, bytes: &[u8]) -> Result<TzifZone, CronError> {
   })
 }
 #[cfg(not(target_arch = "wasm32"))]
-fn load_tzif_from_disk(name: &str) -> Result<Option<TzifZone>, CronError> {
-  use std::{io::Read, path::PathBuf};
-  let base = std::env::var_os("TZDIR").filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/usr/share/zoneinfo"));
-  let Ok(canon_base) = std::fs::canonicalize(&base) else { return Ok(None) };
-  let Ok(canon_target) = std::fs::canonicalize(base.join(name)) else { return Ok(None) };
-  ensure!(canon_target.starts_with(&canon_base), cron_err(format!("timezone path escapes zoneinfo directory: '{name}'")));
-  let Ok(file) = std::fs::File::open(&canon_target) else { return Ok(None) };
+const MAX_TZIF_SYMLINK_HOPS: usize = 8;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_TZIF_PENDING_COMPONENTS: usize = 64;
+
+#[cfg(all(unix, target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64", target_arch = "riscv32", target_arch = "s390x", target_arch = "loongarch64")))]
+const UNIX_O_NOFOLLOW: i32 = 0o400_000;
+#[cfg(all(unix, target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const UNIX_O_NOFOLLOW: i32 = 0o100_000;
+#[cfg(all(unix, any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(
+  unix,
+  not(any(
+    all(
+      target_os = "linux",
+      any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+        target_arch = "aarch64",
+        target_arch = "arm"
+      )
+    ),
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+  ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0;
+
+#[cfg(all(unix, target_os = "linux"))]
+const UNIX_ELOOP: i32 = 40;
+#[cfg(all(unix, any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
+const UNIX_ELOOP: i32 = 62;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))))]
+const UNIX_ELOOP: i32 = 0;
+
+#[cfg(not(target_arch = "wasm32"))]
+enum TzifPathComp {
+  Normal(std::ffi::OsString),
+  ParentDir,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn validate_tzif_rel_components(name: &str) -> Result<VecDeque<TzifPathComp>, CronError> {
+  use std::path::{Component, Path};
+  ensure!(
+    !name.is_empty() && !name.contains('\0') && !name.starts_with('/') && !name.starts_with('\\') && !name.contains('\\'),
+    cron_err(format!("timezone path escapes zoneinfo directory: '{name}'"))
+  );
+  let mut pending = VecDeque::new();
+  for comp in Path::new(name).components() {
+    match comp {
+      Component::Normal(c) => pending.push_back(TzifPathComp::Normal(c.to_os_string())),
+      Component::Prefix(_) | Component::RootDir | Component::CurDir | Component::ParentDir => {
+        return Err(cron_err(format!("timezone path escapes zoneinfo directory: '{name}'")));
+      }
+    }
+  }
+  ensure!(!pending.is_empty(), cron_err(format!("timezone path escapes zoneinfo directory: '{name}'")));
+  Ok(pending)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_confined_tzif_path(canon_base: &std::path::Path, name: &str, mut pending: VecDeque<TzifPathComp>) -> Result<Option<(std::path::PathBuf, std::fs::Metadata)>, CronError> {
+  use std::path::Component;
+  let mut resolved: Vec<std::ffi::OsString> = Vec::new();
+  let mut hops = 0usize;
+  while let Some(step) = pending.pop_front() {
+    let comp = match step {
+      TzifPathComp::ParentDir => {
+        ensure!(resolved.pop().is_some(), cron_err(format!("timezone path escapes zoneinfo directory: '{name}'")));
+        continue;
+      }
+      TzifPathComp::Normal(c) => c,
+    };
+    let mut candidate = canon_base.to_path_buf();
+    for seg in &resolved {
+      candidate.push(seg);
+    }
+    candidate.push(&comp);
+    let Ok(meta) = std::fs::symlink_metadata(&candidate) else { return Ok(None) };
+    if meta.file_type().is_symlink() {
+      hops += 1;
+      ensure!(hops <= MAX_TZIF_SYMLINK_HOPS, cron_err(format!("timezone symlink loop or too many symlink hops: '{name}'")));
+      let Ok(target) = std::fs::read_link(&candidate) else { return Ok(None) };
+      ensure!(!target.is_absolute(), cron_err(format!("timezone path escapes zoneinfo directory: '{name}'")));
+      let mut link_comps = Vec::new();
+      for c in target.components() {
+        match c {
+          Component::Prefix(_) | Component::RootDir => {
+            return Err(cron_err(format!("timezone path escapes zoneinfo directory: '{name}'")));
+          }
+          Component::CurDir => {}
+          Component::ParentDir => link_comps.push(TzifPathComp::ParentDir),
+          Component::Normal(seg) => link_comps.push(TzifPathComp::Normal(seg.to_os_string())),
+        }
+      }
+      ensure!(pending.len().saturating_add(link_comps.len()) <= MAX_TZIF_PENDING_COMPONENTS, cron_err(format!("timezone symlink path too deep: '{name}'")));
+      for c in link_comps.into_iter().rev() {
+        pending.push_front(c);
+      }
+      continue;
+    }
+    if !pending.is_empty() {
+      ret_if!(!meta.is_dir(), Ok(None));
+      resolved.push(comp);
+      continue;
+    }
+    ret_if!(!meta.is_file(), Ok(None));
+    return Ok(Some((candidate, meta)));
+  }
+  Ok(None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn open_confined_tzif_file(canon_base: &std::path::Path, final_path: &std::path::Path, expected_meta: &std::fs::Metadata, name: &str) -> Result<Option<(std::fs::File, std::fs::Metadata)>, CronError> {
+  let mut opts = std::fs::OpenOptions::new();
+  opts.read(true);
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::OpenOptionsExt;
+    opts.custom_flags(UNIX_O_NOFOLLOW);
+  }
+  let file = match opts.open(final_path) {
+    Ok(f) => f,
+    Err(e) => {
+      #[cfg(unix)]
+      {
+        let is_eloop = UNIX_ELOOP != 0 && e.raw_os_error() == Some(UNIX_ELOOP);
+        if is_eloop || std::fs::symlink_metadata(final_path).is_ok_and(|m| m.file_type().is_symlink()) {
+          return Err(cron_err(format!("timezone path changed during open: '{name}'")));
+        }
+      }
+      #[cfg(not(unix))]
+      let _ = e;
+      return Ok(None);
+    }
+  };
   let Ok(meta) = file.metadata() else { return Ok(None) };
   ret_if!(!meta.is_file(), Ok(None));
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::MetadataExt;
+    ensure!(meta.dev() == expected_meta.dev() && meta.ino() == expected_meta.ino(), cron_err(format!("timezone file changed during open: '{name}'")));
+    let Ok(post_canon) = std::fs::canonicalize(final_path) else {
+      return Err(cron_err(format!("timezone file changed during open: '{name}'")));
+    };
+    ensure!(post_canon.starts_with(canon_base), cron_err(format!("timezone path escapes zoneinfo directory: '{name}'")));
+    let Ok(post_meta) = std::fs::symlink_metadata(&post_canon) else {
+      return Err(cron_err(format!("timezone file changed during open: '{name}'")));
+    };
+    ensure!(post_meta.dev() == meta.dev() && post_meta.ino() == meta.ino(), cron_err(format!("timezone file changed during open: '{name}'")));
+  }
+  #[cfg(not(unix))]
+  {
+    let _ = expected_meta;
+    let Ok(post_canon) = std::fs::canonicalize(final_path) else {
+      return Err(cron_err(format!("timezone file changed during open: '{name}'")));
+    };
+    ensure!(post_canon.starts_with(canon_base), cron_err(format!("timezone path escapes zoneinfo directory: '{name}'")));
+  }
+  Ok(Some((file, meta)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_tzif_from_disk(name: &str) -> Result<Option<TzifZone>, CronError> {
+  use std::{io::Read, path::PathBuf};
+  let pending = validate_tzif_rel_components(name)?;
+  let base = std::env::var_os("TZDIR").filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/usr/share/zoneinfo"));
+  let Ok(canon_base) = std::fs::canonicalize(&base) else { return Ok(None) };
+  let Some((final_path, expected_meta)) = resolve_confined_tzif_path(&canon_base, name, pending)? else { return Ok(None) };
+  let Some((file, meta)) = open_confined_tzif_file(&canon_base, &final_path, &expected_meta, name)? else { return Ok(None) };
   ensure!(meta.len() <= MAX_TZIF_BYTES as u64, cron_err(format!("timezone file '{name}' exceeds maximum of {MAX_TZIF_BYTES} bytes")));
   let mut buf = Vec::with_capacity(meta.len() as usize);
   ret_if!(file.take(MAX_TZIF_BYTES as u64 + 1).read_to_end(&mut buf).is_err(), Ok(None));

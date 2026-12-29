@@ -287,6 +287,84 @@ mod tzif_tests {
     let ny_wire = postcard::to_allocvec(&FakeWireTz::Iana("America/New_York")).unwrap();
     assert_eq!(postcard::from_bytes::<CronTimeZone>(&ny_wire).unwrap().offset_at_utc(utc(2026, 7, 15, 12, 0, 0)), -4 * 3600);
   }
+
+  #[cfg(unix)]
+  #[test]
+  fn tzif_symlink_confinement_internal_escape_and_loop() {
+    use std::os::unix::fs::symlink;
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+      fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+      }
+    }
+    static SYMLINK_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SYMLINK_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root_guard = TempDirGuard(std::env::temp_dir().join(format!("cordis-tzif-symlink-{}-{seq}", std::process::id())));
+    let root = &root_guard.0;
+    let _ = std::fs::remove_dir_all(root);
+    let tzdir = root.join("tzdir");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(tzdir.join("Test/Sub")).unwrap();
+    std::fs::create_dir_all(tzdir.join("Other")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    // Valid TZif inside TZDIR (+3600s) and another valid TZif outside TZDIR (+7200s).
+    let internal_tzif = build_minimal_tzif(b'2', &[], &[], &[(3600, 0, 0)], b"\n<+01>-1\n");
+    let external_tzif = build_minimal_tzif(b'2', &[], &[], &[(7200, 0, 0)], b"\n<+02>-2\n");
+    std::fs::write(tzdir.join("Test/Sub/Zone"), &internal_tzif).unwrap();
+    std::fs::write(outside.join("Secret"), &external_tzif).unwrap();
+
+    // Legitimate internal relative symlinks (sibling/subdir and parent-relative like US/Eastern -> ../America/New_York).
+    symlink("Sub/Zone", tzdir.join("Test/Alias")).unwrap();
+    symlink("../Test/Sub/Zone", tzdir.join("Other/ParentAlias")).unwrap();
+
+    // Symlinks escaping TZDIR (relative, absolute, and via an intermediate directory symlink).
+    symlink("../../outside/Secret", tzdir.join("Test/EscapeRel")).unwrap();
+    symlink(outside.join("Secret"), tzdir.join("Test/EscapeAbs")).unwrap();
+    symlink("../../outside", tzdir.join("Test/EscapeDir")).unwrap();
+
+    // Symlink loops inside TZDIR (mutual 2-cycle and self-loop).
+    symlink("LoopB", tzdir.join("Test/LoopA")).unwrap();
+    symlink("LoopA", tzdir.join("Test/LoopB")).unwrap();
+    symlink("SelfLoop", tzdir.join("Test/SelfLoop")).unwrap();
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+      .args(["--exact", "tzif_tests::tzif_symlink_confinement_child", "--nocapture"])
+      .env("TZDIR", &tzdir)
+      .env("CORDIS_TZIF_SYMLINK_CHILD", "1")
+      .output()
+      .unwrap();
+    drop(root_guard);
+    assert!(output.status.success(), "TZif symlink confinement child failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn tzif_symlink_confinement_child() {
+    if std::env::var_os("CORDIS_TZIF_SYMLINK_CHILD").is_none() {
+      return;
+    }
+    let sample_utc = utc(2026, 7, 15, 12, 0, 0);
+
+    // Legitimate internal relative symlinks load cleanly.
+    let alias = CronTimeZone::parse("Test/Alias").expect("internal relative symlink should load");
+    assert_eq!(alias.offset_at_utc(sample_utc), 3600);
+    let parent_alias = CronTimeZone::parse("Other/ParentAlias").expect("internal parent-relative symlink should load");
+    assert_eq!(parent_alias.offset_at_utc(sample_utc), 3600);
+
+    // Escaping symlinks (relative, absolute, intermediate directory) are rejected.
+    for escaping in ["Test/EscapeRel", "Test/EscapeAbs", "Test/EscapeDir/Secret"] {
+      let err = CronTimeZone::parse(escaping).expect_err(&format!("escaping symlink {escaping} must be rejected"));
+      assert!(err.to_string().contains("escapes zoneinfo directory"), "unexpected error for {escaping}: {err}");
+    }
+
+    // Symlink loops are rejected without hanging.
+    for looping in ["Test/LoopA", "Test/SelfLoop"] {
+      let err = CronTimeZone::parse(looping).expect_err(&format!("symlink loop {looping} must be rejected"));
+      assert!(err.to_string().contains("symlink loop"), "unexpected error for {looping}: {err}");
+    }
+  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
