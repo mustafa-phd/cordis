@@ -9,8 +9,12 @@ use std::{
     Arc, Mutex, Weak,
     atomic::{AtomicBool, AtomicU64, Ordering},
   },
+  time::Duration,
 };
-use tokio::sync::{oneshot, watch};
+use tokio::{
+  sync::{oneshot, watch},
+  task::AbortHandle,
+};
 
 type AbortListener = Box<dyn FnOnce(&str) + Send>;
 static NEXT_ABORT_ID: AtomicU64 = AtomicU64::new(1);
@@ -42,14 +46,43 @@ pub(crate) fn wait_with<T: Send + 'static>(
   })
 }
 
+#[derive(Default)]
+struct AbortCleanup {
+  timer: Option<AbortHandle>,
+  subs: Vec<AbortSubscription>,
+  sources: Vec<AbortSignal>,
+}
+impl AbortCleanup {
+  fn clear(self) {
+    if let Some(timer) = self.timer {
+      timer.abort();
+    }
+    drop(self.subs);
+    drop(self.sources);
+  }
+}
+
 pub(crate) struct AbortInner {
   aborted: AtomicBool,
   tx: watch::Sender<Option<Option<String>>>,
   listeners: Mutex<FastMap<u64, AbortListener>>,
+  cleanup: Mutex<AbortCleanup>,
 }
 impl AbortInner {
   pub(crate) fn new(aborted: bool) -> Arc<Self> {
-    Arc::new(Self { aborted: AtomicBool::new(aborted), tx: watch::channel(aborted.then_some(None)).0, listeners: Mutex::new(FastMap::default()) })
+    if aborted {
+      Self::new_aborted(None)
+    } else {
+      Arc::new(Self { aborted: AtomicBool::new(false), tx: watch::channel(None).0, listeners: Mutex::new(FastMap::default()), cleanup: Mutex::new(AbortCleanup::default()) })
+    }
+  }
+  pub(crate) fn new_aborted(reason: Option<String>) -> Arc<Self> {
+    Arc::new(Self { aborted: AtomicBool::new(true), tx: watch::channel(Some(reason)).0, listeners: Mutex::new(FastMap::default()), cleanup: Mutex::new(AbortCleanup::default()) })
+  }
+}
+impl Drop for AbortInner {
+  fn drop(&mut self) {
+    std::mem::take(&mut *lock(&self.cleanup)).clear();
   }
 }
 
@@ -74,6 +107,69 @@ pub struct AbortSignal {
   pub(crate) inner: Arc<AbortInner>,
 }
 impl AbortSignal {
+  pub fn abort() -> Self {
+    Self { inner: AbortInner::new_aborted(None) }
+  }
+  pub fn abort_with_reason(reason: impl Into<String>) -> Self {
+    Self { inner: AbortInner::new_aborted(Some(reason.into())) }
+  }
+  pub fn timeout(duration: Duration) -> Self {
+    if duration.is_zero() {
+      return Self::abort_with_reason("timeout");
+    }
+    let inner = AbortInner::new(false);
+    let weak = Arc::downgrade(&inner);
+    let handle = tokio::spawn(async move {
+      tokio::time::sleep(duration).await;
+      if let Some(inner) = weak.upgrade() {
+        Self { inner }.trigger(Some("timeout".to_owned()));
+      }
+    })
+    .abort_handle();
+    let mut cleanup = lock(&inner.cleanup);
+    if !inner.aborted.load(Ordering::SeqCst) {
+      cleanup.timer = Some(handle);
+    }
+    drop(cleanup);
+    Self { inner }
+  }
+  pub fn any(signals: impl IntoIterator<Item = Self>) -> Self {
+    let mut unique: Vec<Self> = Vec::new();
+    for sig in signals {
+      if sig.is_aborted() {
+        return sig;
+      }
+      if !unique.iter().any(|u| u.ptr_eq(&sig)) {
+        unique.push(sig);
+      }
+    }
+    if unique.len() <= 1 {
+      return unique.pop().unwrap_or_else(|| Self { inner: AbortInner::new(false) });
+    }
+    let inner = AbortInner::new(false);
+    let mut subs = Vec::with_capacity(unique.len());
+    for sig in &unique {
+      if inner.aborted.load(Ordering::SeqCst) {
+        break;
+      }
+      let (src, dst) = (Arc::downgrade(&sig.inner), Arc::downgrade(&inner));
+      subs.push(sig.on_abort_with_reason_scoped(move |r| {
+        if let Some(target) = dst.upgrade() {
+          let reason = src.upgrade().map_or_else(|| Some(r.to_owned()), |s| Self { inner: s }.reason());
+          Self { inner: target }.trigger(reason);
+        }
+      }));
+    }
+    if !inner.aborted.load(Ordering::SeqCst) {
+      let mut cleanup = lock(&inner.cleanup);
+      if !inner.aborted.load(Ordering::SeqCst) {
+        (cleanup.subs, cleanup.sources) = (subs, unique);
+        drop(cleanup);
+        return Self { inner };
+      }
+    }
+    Self { inner }
+  }
   pub fn is_aborted(&self) -> bool {
     self.inner.aborted.load(Ordering::SeqCst)
   }
@@ -129,6 +225,7 @@ impl AbortSignal {
       }
     });
     if let Some(r) = resolved {
+      std::mem::take(&mut *lock(&self.inner.cleanup)).clear();
       let ls: Vec<_> = lock(&self.inner.listeners).drain().collect();
       ls.into_iter().for_each(|(_, l)| _ = std::panic::catch_unwind(AssertUnwindSafe(|| l(&r))));
     }
