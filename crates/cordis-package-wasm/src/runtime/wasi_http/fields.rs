@@ -160,7 +160,7 @@ impl FieldsInner {
     Self::check_header_limits(nc, nt)?;
     budget.try_reserve(nt.saturating_sub(self.total_bytes)).ok_or_else(|| wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR))
   }
-  pub(super) fn set_validated_lower(&mut self, lower: String, values: Vec<Vec<u8>>, added_bytes: usize, delta_res: HostHeapReservation) -> wasmtime::Result<Result<(), HeaderError>> {
+  pub(super) fn set_validated_lower(&mut self, lower: String, values: Vec<Vec<u8>>, added_bytes: usize, delta_res: HostHeapReservation) {
     let (rc, rb) = self.buckets.get(&lower).map_or((0, 0), |b| (b.values.len(), b.bytes));
     let (nc, nt) = (self.entry_count.saturating_sub(rc).saturating_add(values.len()), self.total_bytes.saturating_sub(rb).saturating_add(added_bytes));
     self.reservation.absorb(delta_res);
@@ -173,7 +173,6 @@ impl FieldsInner {
       self.buckets.insert(lower, FieldBucket { values, bytes: added_bytes });
     }
     (self.entry_count, self.total_bytes) = (nc, nt);
-    Ok(Ok(()))
   }
   fn clone_sanitized(&self, budget: &HostHeapBudget) -> wasmtime::Result<Self> {
     let mut out = Self::with_capacity(self.buckets.len().min(MAX_HTTP_HEADERS), budget);

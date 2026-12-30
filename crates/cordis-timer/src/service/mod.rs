@@ -268,8 +268,8 @@ impl TimerService {
   pub fn pause_group(&self, group: &str) -> usize {
     current_scheduler().map_or(0, |s| {
       let now = s.now_on_runtime();
-      s.mutate_group(group, |shard, inner, slot| {
-        let (p, top) = shard.pause_slot_locked(inner, slot, now);
+      s.mutate_group(group, |_shard, inner, slot| {
+        let (p, top) = Shard::pause_slot_locked(inner, slot, now);
         (p, None, p && top && inner.take_notify_token(), None)
       })
     })

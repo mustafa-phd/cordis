@@ -41,9 +41,9 @@ pub(crate) fn sanitize_status_text(raw: String) -> Option<String> {
   (!val.is_empty()).then_some(val)
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) type BodyBytes = NativeBytes;
+type BodyBytes = NativeBytes;
 #[cfg(target_arch = "wasm32")]
-pub(crate) type BodyBytes = Bytes;
+type BodyBytes = Bytes;
 pub enum FinalizedBody {
   Empty,
   Head {
@@ -92,7 +92,7 @@ impl FinalizedBody {
   pub(crate) fn from_native_bytes(b: NativeBytes) -> Self {
     if b.is_empty() { Self::Empty } else { Self::Bytes(b) }
   }
-  pub(crate) fn from_vec(b: Vec<u8>) -> Self {
+  fn from_vec(b: Vec<u8>) -> Self {
     if b.is_empty() { Self::Empty } else { Self::Bytes(BodyBytes::from(b)) }
   }
   pub(crate) fn from_static(b: &'static [u8]) -> Self {

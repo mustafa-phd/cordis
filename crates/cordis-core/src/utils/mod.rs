@@ -55,8 +55,16 @@ pub fn now_epoch_ms() -> u64 {
 pub(crate) type AnyArc = Arc<dyn Any + Send + Sync>;
 pub(crate) type Deadline = Option<(Duration, tokio::time::Instant)>;
 
+pub(crate) const HASH_GOLDEN_RATIO: u64 = 0x9e37_79b9_7f4a_7c15;
+pub(crate) const FAST_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
+
+#[inline]
+pub(crate) fn random_hash_seed() -> u64 {
+  RandomState::new().hash_one(HASH_GOLDEN_RATIO)
+}
+
 static UNIT_ARC: LazyLock<AnyArc> = LazyLock::new(|| Arc::new(()));
-static HASH_SEED: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15_u64));
+static HASH_SEED: LazyLock<u64> = LazyLock::new(random_hash_seed);
 pub(crate) struct DropGuard<F: FnOnce()>(pub(crate) Option<F>);
 impl<F: FnOnce()> Drop for DropGuard<F> {
   fn drop(&mut self) {

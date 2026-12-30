@@ -45,8 +45,8 @@ fn depth_err(limit: usize) -> TemplateError {
 }
 pub type PropSchema = BTreeMap<String, Option<TemplateValue>>;
 pub type ComponentLibrary = HashMap<String, Arc<CompiledTemplate>>;
-pub(crate) type HostSliceFn = Arc<dyn Fn(&[TemplateValue]) -> Result<TemplateValue, String> + Send + Sync>;
-pub(crate) type HostRefFn = Arc<dyn Fn(&[&TemplateValue]) -> Result<TemplateValue, String> + Send + Sync>;
+type HostSliceFn = Arc<dyn Fn(&[TemplateValue]) -> Result<TemplateValue, String> + Send + Sync>;
+type HostRefFn = Arc<dyn Fn(&[&TemplateValue]) -> Result<TemplateValue, String> + Send + Sync>;
 pub type HostPostcardFn = Arc<dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync>;
 #[derive(Clone)]
 pub enum HostEntry {

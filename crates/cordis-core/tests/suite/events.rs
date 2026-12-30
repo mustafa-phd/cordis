@@ -3210,7 +3210,7 @@ fn wildcard_backtracking_dos_protection() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "latency benchmark for wildcard backtracking DoS protection"]
 fn wildcard_backtracking_dos_protection_latency_bench() {
   let (root, hits) = (Context::new(), cnt_new());
   let h = Arc::clone(&hits);

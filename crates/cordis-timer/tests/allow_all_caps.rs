@@ -11,16 +11,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
 
+#[path = "../../../tests/common_async.rs"]
+mod common_async;
+
 fn ms(v: u64) -> Duration {
   Duration::from_millis(v)
 }
 
 async fn recv_msg<T>(rx: &mut mpsc::UnboundedReceiver<T>, msg: &str) -> T {
-  tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap_or_else(|_| panic!("timed out: {msg}")).unwrap_or_else(|| panic!("channel closed: {msg}"))
+  common_async::timed(rx.recv(), &format!("timed out: {msg}")).await.unwrap_or_else(|| panic!("channel closed: {msg}"))
 }
 
 async fn wait_notified(notify: &Notify, msg: &str) {
-  tokio::time::timeout(Duration::from_secs(5), notify.notified()).await.unwrap_or_else(|_| panic!("timed out: {msg}"));
+  common_async::timed(notify.notified(), &format!("timed out: {msg}")).await;
 }
 
 #[tokio::test(start_paused = true)]

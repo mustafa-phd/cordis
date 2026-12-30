@@ -9,12 +9,14 @@ use cordis_integrity::{Blake3Hash, IntegrityLedger};
 use resolved::{DirIndex, EMPTY_COMPONENTS, FifoMap, map_remove_if_empty, path_shard_idx, push_inline_unique};
 pub(crate) use resolved::{ResolvedCache, ResolvedEntry, ResolvedGraph, ResolvedPlan, ScopeMap, ScopedComponents};
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::OnceLock;
 use std::{
   borrow::Cow,
   collections::{HashMap, HashSet, VecDeque},
   path::{Component as PathComp, Path, PathBuf},
   sync::{
-    Arc, OnceLock, RwLock,
+    Arc, RwLock,
     atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
   },
 };

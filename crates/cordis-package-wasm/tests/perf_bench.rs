@@ -8,7 +8,7 @@ pub(crate) mod common_cfg_val;
 #[path = "suite/common.rs"]
 mod common;
 
-use common::{PluginSpec, WasiHttpWatSpec, compile_plugin, compile_wasi_http_component, default_loader, escape_wat_bytes};
+use common::{PluginSpec, WasiHttpWatSpec, build_wasi_http_responder_wasm, compile_plugin, compile_wasi_http_component, default_loader, escape_wat_bytes};
 use cordis_core::Context;
 #[cfg(feature = "bridges")]
 use cordis_core::Inject;
@@ -119,38 +119,7 @@ fn build_host_emit_plugin_wasm(topic: &str, payload: &[u8]) -> Vec<u8> {
 
 #[cfg(feature = "wasi-http")]
 fn build_wasi_http_bench_wasm() -> Vec<u8> {
-  let data = r#"
-    (data (i32.const 1024) "content-type") (data (i32.const 1040) "application/octet-stream")
-    (data (i32.const 1080) "x-bench-header") (data (i32.const 1100) "cordis-wasm-r2")
-    (data (i32.const 1120) "x-request-id") (data (i32.const 1140) "req-0123456789")
-    (data (i32.const 1200) "ok-response-payload-0123456789abcdef")
-  "#;
-  let body = r#"
-    (local $hdrs i32) (local $resp i32) (local $body i32) (local $stream i32)
-    (local.set $hdrs (call $fields-new))
-    (call $fields-append (local.get $hdrs) (i32.const 1024) (i32.const 12) (i32.const 1040) (i32.const 24) (i32.const 2048))
-    (call $fields-append (local.get $hdrs) (i32.const 1080) (i32.const 14) (i32.const 1100) (i32.const 14) (i32.const 2048))
-    (call $fields-append (local.get $hdrs) (i32.const 1120) (i32.const 12) (i32.const 1140) (i32.const 14) (i32.const 2048))
-    (local.set $resp (call $resp-new (local.get $hdrs)))
-    (drop (call $resp-set-status (local.get $resp) (i32.const 200)))
-    (call $resp-body (local.get $resp) (i32.const 2048))
-    (local.set $body (i32.load (i32.const 2052)))
-    (call $body-write (local.get $body) (i32.const 2048))
-    (local.set $stream (i32.load (i32.const 2052)))
-    (call $stream-write (local.get $stream) (i32.const 1200) (i32.const 36) (i32.const 2048))
-    (call $stream-drop (local.get $stream))
-    (call $body-finish (local.get $body) (i32.const 0) (i32.const 0) (i32.const 2048))
-    (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
-  "#;
-  compile_wasi_http_component(
-    "bench-wasi-http",
-    WasiHttpWatSpec {
-      data,
-      imports: &["fields-new", "fields-append", "resp-new", "resp-set-status", "resp-body", "body-write", "body-finish", "outparam-set", "stream-write", "stream-drop"],
-      body,
-      ..Default::default()
-    },
-  )
+  build_wasi_http_responder_wasm(200, "ok-response-payload-0123456789abcdef", &[("content-type", "application/octet-stream"), ("x-bench-header", "cordis-wasm-r2"), ("x-request-id", "req-0123456789")])
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

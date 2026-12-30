@@ -3,7 +3,7 @@ use super::exec::{
   finish_repeat_locked, invoke_repeat_fn, poll_once_caught, post_allow_all_release_locked, prepare_after_dispatch_slot, prepare_repeat_dispatch_slot, return_repeat_task_locked,
   spawn_cancel_other_task, spawn_pending_oneshot, spawn_pending_repeat, start_and_invoke,
 };
-use super::{AfterTask, DriverDropGuard, EvictedJob, JobBody, PENDING_EVICT_WAKE_THRESHOLD, RunOutcome, Slot, drop_evicted, drop_one_evicted, is_context_live, note_fiber_disposed};
+use super::{AfterTask, DriverDropGuard, EvictedJob, JobBody, PENDING_EVICT_WAKE_THRESHOLD, RunOutcome, Shard, ShardInner, Slot, drop_evicted, drop_one_evicted, is_context_live, note_fiber_disposed};
 use crate::service::box_unit;
 use crate::service::handle::{ActiveCancelHandle, FLAG_CANCELLED, FLAG_FINISHED, FLAG_PAUSED, FLAG_RUNNING, release_allow_all_counter};
 use crate::service::types::emit_removed;
@@ -15,6 +15,25 @@ use tokio::time::Instant;
 
 fn cap_wall_clock_deadline(now: Instant, dl: Instant, is_wall_clock: bool) -> Instant {
   if is_wall_clock { now.checked_add(Duration::from_secs(60)).map_or(dl, |cap| dl.min(cap)) } else { dl }
+}
+
+fn evict_inactive_heap_top(inner: &mut ShardInner, shard: &Shard, mut on_evict: impl FnMut(Option<EvictedJob>)) {
+  while let Some(&top_slot) = inner.8.1.first() {
+    let slot = top_slot as usize;
+    let Some(Slot::Occupied(job)) = inner.0.get(slot) else {
+      let _ = inner.heap_remove_at(0);
+      continue;
+    };
+    let flags = job.0.3[1].load(Ordering::Acquire);
+    if (flags & FLAG_CANCELLED != 0) || (flags & FLAG_FINISHED == 0 && job.0.7.is_aborted()) || !is_context_live(&job.1) {
+      note_fiber_disposed(&job.0, &job.1);
+      on_evict(inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED));
+    } else if flags & FLAG_PAUSED != 0 {
+      let _ = inner.heap_remove_at(0);
+    } else {
+      break;
+    }
+  }
 }
 
 pub(super) async fn driver_loop(mut guard: DriverDropGuard) {
@@ -46,22 +65,7 @@ pub(super) async fn driver_loop(mut guard: DriverDropGuard) {
         inner.9.clear();
         false
       } else if sched.4.3[2].load(Ordering::Acquire) {
-        while let Some(&top_slot) = inner.8.1.first() {
-          let slot = top_slot as usize;
-          let Some(Slot::Occupied(job)) = inner.0.get(slot) else {
-            let _ = inner.heap_remove_at(0);
-            continue;
-          };
-          let flags = job.0.3[1].load(Ordering::Acquire);
-          if (flags & FLAG_CANCELLED != 0) || (flags & FLAG_FINISHED == 0 && job.0.7.is_aborted()) || !is_context_live(&job.1) {
-            note_fiber_disposed(&job.0, &job.1);
-            push_item(None, 0, inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED));
-          } else if flags & FLAG_PAUSED != 0 {
-            let _ = inner.heap_remove_at(0);
-          } else {
-            break;
-          }
-        }
+        evict_inactive_heap_top(&mut inner, shard, |ev| push_item(None, 0, ev));
         inner.needs_driver()
       } else {
         while let Some(job_id) = inner.9.pop_front() {
@@ -85,31 +89,28 @@ pub(super) async fn driver_loop(mut guard: DriverDropGuard) {
           }
         }
         inner.9.extend(requeue_triggers.drain(..));
-        while let Some((top_deadline, top_slot)) = inner.8.0.first().copied().zip(inner.8.1.first().copied()) {
+        loop {
+          evict_inactive_heap_top(&mut inner, shard, |ev| push_item(None, 0, ev));
+          let Some((top_deadline, top_slot)) = inner.8.0.first().copied().zip(inner.8.1.first().copied()) else {
+            break;
+          };
           let slot = top_slot as usize;
           let Some(Slot::Occupied(job)) = inner.0.get(slot) else {
-            let _ = inner.heap_remove_at(0);
             continue;
           };
           let flags = job.0.3[1].load(Ordering::Acquire);
-          if (flags & FLAG_CANCELLED != 0) || (flags & FLAG_FINISHED == 0 && job.0.7.is_aborted()) || !is_context_live(&job.1) {
-            note_fiber_disposed(&job.0, &job.1);
-            push_item(None, 0, inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED));
-          } else if flags & FLAG_PAUSED != 0 {
-            let _ = inner.heap_remove_at(0);
-          } else if top_deadline > now || matches!(&job.2, JobBody::Repeat(rb) if !rb.can_dispatch(job.0.overlap_policy())) {
+          if top_deadline > now || matches!(&job.2, JobBody::Repeat(rb) if !rb.can_dispatch(job.0.overlap_policy())) {
             next = Some(top_deadline);
             break;
-          } else {
-            let is_after = matches!(job.2, JobBody::After(..));
-            inner.heap_remove_at(0);
-            if is_after && flags & FLAG_RUNNING == 0 {
-              let (d, nr, ev) = prepare_after_dispatch_slot(&mut inner, shard, slot, now, now_ms, false);
-              push_item(d.map(DispatchItem::After), usize::from(nr), ev);
-            } else if !is_after {
-              let (d, nr, ev) = prepare_repeat_dispatch_slot(&mut inner, shard, slot, now, now_ms, false, Some(top_deadline));
-              push_item(d.map(|rd| DispatchItem::Repeat(Box::new(rd))), nr, ev);
-            }
+          }
+          let is_after = matches!(job.2, JobBody::After(..));
+          inner.heap_remove_at(0);
+          if is_after && flags & FLAG_RUNNING == 0 {
+            let (d, nr, ev) = prepare_after_dispatch_slot(&mut inner, shard, slot, now, now_ms, false);
+            push_item(d.map(DispatchItem::After), usize::from(nr), ev);
+          } else if !is_after {
+            let (d, nr, ev) = prepare_repeat_dispatch_slot(&mut inner, shard, slot, now, now_ms, false, Some(top_deadline));
+            push_item(d.map(|rd| DispatchItem::Repeat(Box::new(rd))), nr, ev);
           }
         }
         false

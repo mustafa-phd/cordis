@@ -241,19 +241,19 @@ impl WasmHttpBridge {
   }
 }
 #[cfg(feature = "wasi-http")]
-fn resolve_wasi_incoming_scheme(req: &cordis_server::Request, trust_forwarded_proto: bool) -> Option<String> {
+fn resolve_wasi_incoming_scheme(req: &cordis_server::Request, trust_forwarded_proto: bool) -> String {
   if trust_forwarded_proto
     && let Some(raw) = req.header_first("x-forwarded-proto")
     && let Some(first) = raw.split(',').next().map(str::trim)
   {
     if first.eq_ignore_ascii_case("https") {
-      return Some("https".to_owned());
+      return "https".to_owned();
     }
     if first.eq_ignore_ascii_case("http") {
-      return Some("http".to_owned());
+      return "http".to_owned();
     }
   }
-  Some("http".to_owned())
+  "http".to_owned()
 }
 #[cfg(feature = "wasi-http")]
 pub async fn handle_wasi_http_server_request(handle: &WasmPluginHandle, req: &cordis_server::Request, res: &cordis_server::Response, max_body_bytes: usize) -> Result<(), ServerError> {
@@ -293,7 +293,7 @@ async fn handle_wasi_http_server_request_inner(
   }));
   let incoming = crate::WasiHttpStreamingIncomingRequest {
     method: req.method().to_owned(),
-    scheme: resolve_wasi_incoming_scheme(req, trust_forwarded_proto),
+    scheme: Some(resolve_wasi_incoming_scheme(req, trust_forwarded_proto)),
     authority: req.header_first("host").map(str::to_owned),
     path_with_query: Some(req.url().to_owned()),
     headers: req.headers().iter().map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec())).collect(),

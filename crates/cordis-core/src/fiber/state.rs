@@ -137,6 +137,9 @@ impl FiberData {
   pub(super) fn take_cleanup_parts(&mut self) -> CleanupParts {
     (self.signal.take(), self.tasks_cancel.take(), std::mem::take(&mut self.disposables), std::mem::take(&mut self.provisions))
   }
+  fn provision_keys(&self) -> Vec<(String, RealmId)> {
+    self.provisions.values().map(|p| (p.name.as_ref().to_owned(), p.realm)).collect()
+  }
 }
 impl Drop for FiberInner {
   fn drop(&mut self) {
@@ -372,7 +375,7 @@ impl Fiber {
     read(&self.inner.data).inject.clone().unwrap_or_else(empty_inject)
   }
   pub(crate) fn live_provisions(&self) -> Vec<(String, RealmId)> {
-    read(&self.inner.data).provisions.values().map(|p| (p.name.as_ref().to_owned(), p.realm)).collect()
+    read(&self.inner.data).provision_keys()
   }
   pub(crate) fn validate_provide_snapshot(&self, name: &str, realm: RealmId) -> Result<Option<ProvideValidationSnapshot>, CoreError> {
     let d = read(&self.inner.data);
@@ -384,7 +387,7 @@ impl Fiber {
       return Ok(None);
     };
     let ctx = d.ctx.clone().unwrap_or_else(|| self.make_ctx(d.generation));
-    let mut provs: Vec<_> = d.provisions.values().map(|p| (p.name.as_ref().to_owned(), p.realm)).collect();
+    let mut provs = d.provision_keys();
     if let Some(rt) = &d.runtime {
       provs.extend(declared_provisions(&ctx, &rt.provide));
     }

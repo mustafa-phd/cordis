@@ -90,8 +90,8 @@ pub(super) fn emit_log(logger: &Logger, target: &str, level: u8, message: String
   (!target.trim().is_empty()).then(|| ch.name = target.trim().to_owned());
   [Logger::error, Logger::warn, Logger::info, Logger::debug, Logger::trace][usize::from(level.min(4))](&ch, vec![message.into()]);
 }
-pub(super) fn sync_disposer<R>(f: impl FnOnce() -> R + Send + 'static) -> Result<EffectOutput, CoreError> {
-  Ok(EffectOutput::sync(move || (_ = f(), Ok(())).1))
+pub(super) fn sync_disposer<R>(f: impl FnOnce() -> R + Send + 'static) -> EffectOutput {
+  EffectOutput::sync(move || (_ = f(), Ok(())).1)
 }
 pub(super) fn resolve_kv_store_path(kv_store: Option<&str>, base_dir: &Path, cfg_dir: &Path) -> Option<PathBuf> {
   match kv_store.map(str::trim).filter(|s| !s.is_empty()) {

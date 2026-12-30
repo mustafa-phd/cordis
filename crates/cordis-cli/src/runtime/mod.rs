@@ -129,7 +129,7 @@ fn pn<T: Send + Sync + 'static>(ctx: &Context, k: &str, v: T) -> Result<(), Core
   ctx.provide_named(k, Arc::new(v)).map(|_| ())
 }
 pub(crate) fn decode_cv<T: Default + serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, String> {
-  if matches!(v, ConfigValue::Null) { Ok(T::default()) } else { crate::config::extract_config::<T>(v).map_err(|e| e.to_string()) }
+  if matches!(v, ConfigValue::Null) { Ok(T::default()) } else { crate::config::extract_config::<T>(v) }
 }
 fn emit_wasm_log<L: PartialEq>(logger: &Logger, levels: &[L; 5], level: L, target: &str, msg: String, fields: Vec<(String, String)>) {
   emit_log(logger, target, levels.iter().position(|x| *x == level).unwrap_or(2) as u8, msg, fields);
@@ -396,7 +396,7 @@ fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinCompone
     (deps.fs, deps.logger, deps.base_dir, deps.env_map, deps.route_registry, deps.allow_loopback_http, deps.wasm_loader, deps.env_reload);
   #[cfg(feature = "template")]
   let template_registry = deps.template_registry;
-  let (bd, em) = (base_dir.clone(), env_map.clone());
+  let (bd, em) = (base_dir.clone(), env_map);
   reg_async(map, "@cordisjs/env", move |ctx, decl| {
     let (bd, em, env_reload) = (bd.clone(), em.clone(), env_reload.clone());
     async move {
@@ -407,7 +407,7 @@ fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinCompone
       let _ = ctx.provide_named("std:env", Arc::new(loaded))?;
       env_reload.as_ref().map_or(Ok(EffectOutput::None), |reg| {
         let (id, reg_c) = (reg.register_arc(ctx.clone(), cfg, reader_dir, penv), reg.clone());
-        sync_disposer(move || reg_c.unregister(id))
+        Ok(sync_disposer(move || reg_c.unregister(id)))
       })
     }
   });
@@ -439,7 +439,7 @@ fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinCompone
         let br = Arc::new(wasm_bridges::WasmHttpBridge::new(server));
         ctx.provide_named(WASM_HTTP_BRIDGE_SERVICE, Arc::clone(&br))?;
         let id = rr.attach_http_bridge((*br).clone()).map_err(|e| ce("@cordisjs/server attach", e))?;
-        sync_disposer(move || rr.detach_http_bridge_if(id))
+        Ok(sync_disposer(move || rr.detach_http_bridge_if(id)))
       }
     });
   }
@@ -456,7 +456,7 @@ fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinCompone
   let hmr_tpl_reg = template_registry.clone();
   #[cfg(feature = "template")]
   {
-    let tpl_logger = logger.clone();
+    let tpl_logger = logger;
     reg_async(map, "@cordisjs/template", move |ctx, decl| {
       let (template_registry, tpl_base_dir, tpl_logger) = (template_registry.clone(), base_dir.clone(), tpl_logger.clone());
       async move {
@@ -516,7 +516,7 @@ fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinCompone
         ensure(parsed_routes.is_empty(), || ce("@cordisjs/template route", "template routes require the `server` feature"))?;
         template_registry.as_ref().map_or(Ok(EffectOutput::None), |reg| {
           let (id, reg_c) = (reg.register_with_root_and_paths(svc, preload_dir, preloaded_paths), reg.clone());
-          sync_disposer(move || reg_c.unregister(id))
+          Ok(sync_disposer(move || reg_c.unregister(id)))
         })
       }
     });
@@ -529,7 +529,7 @@ fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinCompone
     hmr_tpl_reg.as_ref().into_iter().for_each(|reg| hmr.bind_template_registry(reg));
     let h = hmr.clone();
     pn(&ctx, "std:hmr", hmr)?;
-    sync_disposer(move || h.dispose())
+    Ok(sync_disposer(move || h.dispose()))
   });
   #[cfg(not(feature = "hmr"))]
   let _ = wasm_loader;

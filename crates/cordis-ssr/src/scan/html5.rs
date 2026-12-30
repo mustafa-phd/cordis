@@ -363,7 +363,7 @@ impl Html5Scanner {
   }
   #[cold]
   #[inline(never)]
-  pub(crate) fn resolve_pending_before_lt(&mut self) {
+  fn resolve_pending_before_lt(&mut self) {
     if self.buf_len == 0 {
       return;
     }

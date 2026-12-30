@@ -145,7 +145,7 @@ impl<'a> WasmIoAnchor<'a> {
     Ok(ConfinedWasmSidecars { wasm_path: self.display_for(self.target_path()), sig_path, sig_bytes, manifest_path, manifest_bytes })
   }
   #[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
-  fn into_bundle(self, s: ConfinedWasmSidecars, wasm_bytes: Vec<u8>) -> ConfinedWasmBundle {
+  fn into_bundle(s: ConfinedWasmSidecars, wasm_bytes: Vec<u8>) -> ConfinedWasmBundle {
     ConfinedWasmBundle { wasm_path: s.wasm_path, wasm_bytes, sig_path: s.sig_path, sig_bytes: s.sig_bytes, manifest_path: s.manifest_path, manifest_bytes: s.manifest_bytes }
   }
 }
@@ -164,7 +164,7 @@ pub fn read_confined_wasm_bundle(wasm_path: &Path, base_dir: Option<&Path>, max_
   let io = WasmIoAnchor::open(wasm_path, base_dir, "module", "wasm base directory")?;
   let (_, wasm_bytes) = io.read_file(io.target_path(), max_wasm_bytes, "module")?;
   let sidecars = io.read_sidecars_struct(max_sig_bytes, max_manifest_bytes)?;
-  Ok(io.into_bundle(sidecars, wasm_bytes))
+  Ok(WasmIoAnchor::into_bundle(sidecars, wasm_bytes))
 }
 /// Checks for a detached `.wasm.sig`, an embedded signature in a sidecar manifest, or a
 /// caller-supplied preloaded signature under a single `CapDir` anchor before opening `.wasm`.
@@ -183,7 +183,7 @@ pub fn read_confined_wasm_bundle_if_signed(
     return Ok(None);
   }
   let (_, wasm_bytes) = io.read_file(io.target_path(), max_wasm_bytes, "module")?;
-  Ok(Some(io.into_bundle(sidecars, wasm_bytes)))
+  Ok(Some(WasmIoAnchor::into_bundle(sidecars, wasm_bytes)))
 }
 pub fn load_wasm_sidecar_manifest_confined(wasm_path: &Path, base_dir: Option<&Path>, max_bytes: usize) -> Result<Option<(PathBuf, WasmPluginManifest)>, WasmHostError> {
   WasmIoAnchor::open(wasm_path, base_dir, "sidecar", "wasm sidecar base directory")?.read_first_sidecar(max_bytes)?.map(|(d, b)| Ok((d.clone(), decode_and_validate_sidecar(&b, &d)?))).transpose()

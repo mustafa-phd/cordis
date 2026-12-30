@@ -32,8 +32,8 @@ use std::{
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use url::Url;
 const INLINE_BODY_LIMIT: usize = 64 * 1024;
-pub(crate) const DEFAULT_WORKER_QUEUE_CAPACITY: usize = 1024;
-pub(crate) const DEFAULT_MAX_IN_FLIGHT_PER_WORKER: usize = 256;
+const DEFAULT_WORKER_QUEUE_CAPACITY: usize = 1024;
+const DEFAULT_MAX_IN_FLIGHT_PER_WORKER: usize = 256;
 fn join_handles(hs: Vec<JoinHandle<()>>) {
   hs.into_iter().for_each(|h| drop(h.join()))
 }

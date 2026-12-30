@@ -18,8 +18,8 @@ enum WalkTask<D> {
   Leave(WalkEntry),
 }
 
-pub(crate) type WalkInit<P> = (P, Option<u64>, Option<Url>);
-pub(crate) type WalkSymTarget<P> = (Url, EntryType, P, Option<Stats>);
+type WalkInit<P> = (P, Option<u64>, Option<Url>);
+type WalkSymTarget<P> = (Url, EntryType, P, Option<Stats>);
 
 pub(crate) trait WalkBackend {
   type Dir;
@@ -101,7 +101,7 @@ impl<P> WalkDriver<P> {
     let (push_entry, ret) = if self.opts.contents_first && entry.is_some() { (entry, None) } else { (None, entry) };
     (self.frame_dirs.push((WalkFrame { dir, canon, rel, depth: depth + 1 }, push_entry)), ret).1
   }
-  pub(crate) async fn next_entry<B: WalkBackend<Dir = P>>(&mut self, backend: &mut B) -> FsResult<Option<WalkEntry>> {
+  async fn next_entry<B: WalkBackend<Dir = P>>(&mut self, backend: &mut B) -> FsResult<Option<WalkEntry>> {
     if self.s.done || self.opts.max_entries.is_some_and(|m| self.s.yielded >= m) {
       return Ok((self.s.done = true, None).1);
     }

@@ -497,10 +497,10 @@ const fn try_parse_small_uint(bytes: &[u8]) -> Option<u32> {
 fn lookup_abbr(bytes: &[u8], is_dow: bool) -> Option<u32> {
   let &[a, b, c] = bytes else { return None };
   ret_if!(!(a.is_ascii_alphabetic() && b.is_ascii_alphabetic() && c.is_ascii_alphabetic()), None);
-  let k = pack3(&[a | 0x20, b | 0x20, c | 0x20]);
-  const DOW: [u32; 7] = [pack3(b"sun"), pack3(b"mon"), pack3(b"tue"), pack3(b"wed"), pack3(b"thu"), pack3(b"fri"), pack3(b"sat")];
+  let k = pack3([a | 0x20, b | 0x20, c | 0x20]);
+  const DOW: [u32; 7] = [pack3(*b"sun"), pack3(*b"mon"), pack3(*b"tue"), pack3(*b"wed"), pack3(*b"thu"), pack3(*b"fri"), pack3(*b"sat")];
   const MON: [u32; 12] =
-    [pack3(b"jan"), pack3(b"feb"), pack3(b"mar"), pack3(b"apr"), pack3(b"may"), pack3(b"jun"), pack3(b"jul"), pack3(b"aug"), pack3(b"sep"), pack3(b"oct"), pack3(b"nov"), pack3(b"dec")];
+    [pack3(*b"jan"), pack3(*b"feb"), pack3(*b"mar"), pack3(*b"apr"), pack3(*b"may"), pack3(*b"jun"), pack3(*b"jul"), pack3(*b"aug"), pack3(*b"sep"), pack3(*b"oct"), pack3(*b"nov"), pack3(*b"dec")];
   let (tbl, base): (&[u32], u32) = if is_dow { (&DOW, 0) } else { (&MON, 1) };
   tbl.iter().position(|&x| x == k).map(|i| i as u32 + base)
 }
@@ -730,6 +730,6 @@ pub(crate) const fn days_in_month_leap(leap: bool, m: u8) -> u8 {
 const fn fastmod_u32(n: u32, d: u32, recip: u64) -> u32 {
   (((recip.wrapping_mul(n as u64) as u128) * (d as u128)) >> 64) as u32
 }
-const fn pack3(b: &[u8; 3]) -> u32 {
+const fn pack3(b: [u8; 3]) -> u32 {
   u32::from_le_bytes([b[0], b[1], b[2], 0])
 }

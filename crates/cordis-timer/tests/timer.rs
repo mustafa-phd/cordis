@@ -4,6 +4,10 @@ use cordis_timer::{CronError, CronSchedule, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_
 #[cfg(feature = "cron-tz")]
 use cordis_timer::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, DstRule, DstTransition, MAX_TIMEZONE_BYTES};
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "../../../tests/common_async.rs"]
+mod common_async;
+
 fn utc(year: i64, month: u8, day: u8, hour: u8, min: u8, sec: u8) -> i64 {
   let y = year - i64::from(month <= 2);
   let era = (if y >= 0 { y } else { y - 399 }) / 400;
@@ -452,11 +456,11 @@ mod native {
   use tokio::sync::{mpsc, oneshot};
 
   async fn recv_tick<T>(rx: &mut mpsc::UnboundedReceiver<T>, what: &str) -> T {
-    tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap_or_else(|_| panic!("timed out waiting for {what}")).unwrap_or_else(|| panic!("{what} channel closed"))
+    common_async::timed(rx.recv(), &format!("timed out waiting for {what}")).await.unwrap_or_else(|| panic!("{what} channel closed"))
   }
 
   async fn wait_notified(notify: &tokio::sync::Notify, what: &str) {
-    tokio::time::timeout(Duration::from_secs(5), notify.notified()).await.unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    common_async::timed(notify.notified(), &format!("timed out waiting for {what}")).await;
   }
 
   async fn wait_notified_wall(notify: &tokio::sync::Notify, what: &str) {

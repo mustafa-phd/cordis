@@ -42,7 +42,7 @@ impl WasmPluginLoader {
     let display = anchor.canonical_root.join(&rel);
     Ok(ResolvedModuleTarget::Confined { anchor, rel, display })
   }
-  pub(super) fn read_resolved_file_bounded(&self, target: &ResolvedModuleTarget<'_>, max_bytes: usize, is_sig: bool) -> Result<Vec<u8>, WasmHostError> {
+  pub(super) fn read_resolved_file_bounded(target: &ResolvedModuleTarget<'_>, max_bytes: usize, is_sig: bool) -> Result<Vec<u8>, WasmHostError> {
     let kind = if is_sig { "signature" } else { "module" };
     match target {
       ResolvedModuleTarget::Unconfined(path) => read_regular_file_bounded_io(path, max_bytes).map_err(|err| match err {

@@ -267,12 +267,12 @@ impl PortRange {
   }
   #[cfg(not(target_arch = "wasm32"))]
   #[inline]
-  fn exact_port(&self) -> Option<u16> {
+  fn exact_port(self) -> Option<u16> {
     (self.start == self.end).then_some(self.start)
   }
   #[cfg(not(target_arch = "wasm32"))]
   #[inline]
-  pub(crate) fn contains(&self, port: u16) -> bool {
+  pub(crate) fn contains(self, port: u16) -> bool {
     port >= self.start && port <= self.end
   }
   fn intersect(self, other: Self) -> Option<Self> {

@@ -4,7 +4,7 @@ use super::{
   types::{EVENT_SHARDS, MAX_WILD_CACHE_PER_SHARD, MAX_WILDCARD_MULTI_SEGMENTS, MAX_WILDCARD_PATTERN_BYTES, MAX_WILDCARD_SEGMENTS, WILD_PREFIX_SHARDS},
 };
 use crate::utils::{
-  CachePadded, CoreError, DirtyKeys, EffectLabel, FastMap, SingleOrMap, hash_str_const,
+  CachePadded, CoreError, DirtyKeys, EffectLabel, FAST_HASH_K, FastMap, HASH_GOLDEN_RATIO, SingleOrMap, hash_str_const,
   lock::{lock, read, write},
 };
 use arc_swap::ArcSwapOption;
@@ -138,7 +138,7 @@ pub(super) const fn delim_idx(delim: u8) -> usize {
   }
 }
 pub(super) const fn wild_seg_shard(delim: u8, h: u64) -> usize {
-  let mixed = (h ^ (delim as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)).wrapping_mul(0x517c_c1b7_2722_0a95);
+  let mixed = (h ^ (delim as u64).wrapping_mul(HASH_GOLDEN_RATIO)).wrapping_mul(FAST_HASH_K);
   ((mixed ^ (mixed >> 32)) as usize) & (WILD_PREFIX_SHARDS - 1)
 }
 

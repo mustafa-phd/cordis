@@ -154,7 +154,7 @@ enum TimerScheduleParams {
   Cron { expression: String, utc_offset_secs: i32 },
 }
 fn schedule_oneshot_timeout(
-  svc: &TimerService, owner_ctx: &Context, delay: Duration, state: &Arc<RwLock<TimerBridgeState>>, id: u64, event: TimerEvent, gate: Option<Arc<OneshotPauseGate>>,
+  svc: TimerService, owner_ctx: &Context, delay: Duration, state: &Arc<RwLock<TimerBridgeState>>, id: u64, event: TimerEvent, gate: Option<Arc<OneshotPauseGate>>,
 ) -> (TimerHandle, Option<Arc<AtomicU8>>) {
   let phase = Arc::new(AtomicU8::new(PHASE_REGISTERING));
   let cleanup = TimeoutCleanupGuard { state: Arc::clone(state), id, phase: Arc::clone(&phase) };
@@ -435,7 +435,7 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
           if req.repeat {
             (svc.every_in(owner_ctx, delay, make_event_emitter(root, req.event_name, data, hops, trigger_hops)), None)
           } else {
-            schedule_oneshot_timeout(&svc, owner_ctx, delay, &state, id, TimerEvent { root, ev: req.event_name, data, hops, trigger_hops }, None)
+            schedule_oneshot_timeout(svc, owner_ctx, delay, &state, id, TimerEvent { root, ev: req.event_name, data, hops, trigger_hops }, None)
           }
         })
       },
@@ -510,7 +510,7 @@ pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
           ValidatedKind::Timeout(delay) => {
             let gate = Arc::new(OneshotPauseGate::default());
             let (h, phase) =
-              schedule_oneshot_timeout(&svc, owner_ctx, delay, &state, id, TimerEvent { root, ev, data, hops, trigger_hops: Arc::clone(&trigger_hops) }, Some(Arc::clone(&gate)));
+              schedule_oneshot_timeout(svc, owner_ctx, delay, &state, id, TimerEvent { root, ev, data, hops, trigger_hops: Arc::clone(&trigger_hops) }, Some(Arc::clone(&gate)));
             (WireTimerKind::After, h, phase, Some(gate))
           }
           ValidatedKind::Interval(delay) => (WireTimerKind::Every, svc.every_in(owner_ctx, delay, make_event_emitter(root, ev, data, hops, Arc::clone(&trigger_hops))), None, None),

@@ -194,7 +194,7 @@ impl CompiledSchema {
     Ok(())
   }
   #[inline(always)]
-  fn obj_fast_ok(&self, obj: &CompiledObject, d: usize) -> bool {
+  fn obj_fast_ok(obj: &CompiledObject, d: usize) -> bool {
     obj.2.0 == obj.2.1 && d + 1 < MAX_SCHEMA_DEPTH && (obj.3..=obj.4).contains(&((obj.0.1 - obj.0.0) as usize))
   }
   #[inline(never)]
@@ -214,7 +214,7 @@ impl CompiledSchema {
     match self.nodes[items as usize] {
       CompiledNode::Integer32(lo, hi) if lo <= hi && all_ints_in_range(arr, i64::from(lo), i64::from(hi)) => Ok(()),
       CompiledNode::Integer(ix) if matches!(self.integers[ix as usize], (lo, hi, None) if lo <= hi && all_ints_in_range(arr, lo, hi)) => Ok(()),
-      CompiledNode::Object(oid, false) if self.obj_fast_ok(&self.objects[oid as usize], d + 1) => self.validate_obj_arr::<SILENT>(oid, arr, d, base, steps),
+      CompiledNode::Object(oid, false) if Self::obj_fast_ok(&self.objects[oid as usize], d + 1) => self.validate_obj_arr::<SILENT>(oid, arr, d, base, steps),
       CompiledNode::Union(uid) => arr.iter().enumerate().try_for_each(|(i, it)| self.eval_union::<SILENT, ()>(uid, it, d + 1, steps).map_err(|e| err_idx::<SILENT>(e, base + i))),
       _ => arr.iter().enumerate().try_for_each(|(i, it)| self.eval_val::<SILENT>(items, it, d + 1, steps).map_err(|e| err_idx::<SILENT>(e, base + i))),
     }
@@ -389,7 +389,7 @@ impl CompiledSchema {
         }
         (CompiledNode::Object(oid, _), V::Object(entries)) => {
           let obj = &self.objects[oid as usize];
-          if !M::RESOLVE && self.obj_fast_ok(obj, d) {
+          if !M::RESOLVE && Self::obj_fast_ok(obj, d) {
             self.eval_object_fast::<SILENT>(obj, &self.fields[obj.0.0 as usize..obj.0.1 as usize], self.strings.as_bytes(), entries, d, steps).map(|()| M::default())
           } else {
             self.eval_object_slow::<SILENT, M>(obj, entries, d, steps)
