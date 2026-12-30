@@ -449,7 +449,7 @@ impl OsWatchTable {
   pub(super) fn sync_linux_event(&mut self, ev: &Event) {
     #[cfg(target_os = "linux")]
     match ev.kind {
-      EventKind::Create(notify::event::CreateKind::Folder | notify::event::CreateKind::Any) | EventKind::Modify(MK::Name(RM::To | RM::Any)) => {
+      EventKind::Create(CreateKind::Folder | CreateKind::Any) | EventKind::Modify(MK::Name(RM::To | RM::Any)) => {
         for p in &ev.paths {
           if self.is_covered_recursive(p) && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) {
             let _ = self.watch_tree_linux(p);

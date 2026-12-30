@@ -19,10 +19,10 @@ pub(super) fn mark_watch_detached(state: &AtomicU64) {
 pub(super) fn mark_watch_evicted(state: &AtomicU64) {
   let _ = state.try_update(Ordering::AcqRel, Ordering::Acquire, |s| Some((s.wrapping_add(WATCH_GEN_STEP) & !WATCH_ACTIVE) | WATCH_DIRTY | WATCH_DETACHED | WATCH_EVICTED));
 }
-fn is_detaching_event(kind: &EventKind) -> bool {
+fn is_detaching_event(kind: EventKind) -> bool {
   matches!(kind, EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_) | ModifyKind::Any) | EventKind::Any | EventKind::Other)
 }
-fn is_invalidating_event(kind: &EventKind) -> bool {
+fn is_invalidating_event(kind: EventKind) -> bool {
   matches!(kind, EventKind::Create(_)) || is_detaching_event(kind)
 }
 fn mark_weak_list(list: &mut Vec<Weak<AtomicU64>>, mark: fn(&AtomicU64)) {
@@ -124,8 +124,8 @@ impl RootWatchHub {
   fn handle_event(registry: &Mutex<WatchRegistry>, res: notify::Result<Event>) {
     match res {
       Err(_) => lock(registry).detach_all(),
-      Ok(ev) if ev.need_rescan() || (is_detaching_event(&ev.kind) && ev.paths.is_empty()) => lock(registry).detach_all(),
-      Ok(ev) if is_detaching_event(&ev.kind) => {
+      Ok(ev) if ev.need_rescan() || (is_detaching_event(ev.kind) && ev.paths.is_empty()) => lock(registry).detach_all(),
+      Ok(ev) if is_detaching_event(ev.kind) => {
         let mut reg = lock(registry);
         let desc: Vec<PathBuf> = reg.live_watches.iter().filter(|cand| ev.paths.iter().any(|p| *cand != p && cand.starts_with(p))).cloned().collect();
         reg.detach_paths(&ev.paths);
@@ -133,8 +133,8 @@ impl RootWatchHub {
           reg.detach_paths(&desc);
         }
       }
-      Ok(ev) if is_invalidating_event(&ev.kind) && ev.paths.is_empty() => lock(registry).mark_all(),
-      Ok(ev) if is_invalidating_event(&ev.kind) => lock(registry).mark_paths(&ev.paths),
+      Ok(ev) if is_invalidating_event(ev.kind) && ev.paths.is_empty() => lock(registry).mark_all(),
+      Ok(ev) if is_invalidating_event(ev.kind) => lock(registry).mark_paths(&ev.paths),
       Ok(_) => {}
     }
   }
