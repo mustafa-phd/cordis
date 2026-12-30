@@ -11,5 +11,3 @@
   name: yakumo-tsc
 - id: yakumo-esbuild
   name: yakumo-esbuild
-- id: yakumo-vitest
-  name: yakumo-vitest
