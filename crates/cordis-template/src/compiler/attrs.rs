@@ -15,13 +15,15 @@ impl<'a> Scanner<'a, '_> {
     let tag_name = &self.src[open + 1..after_name];
     lit.push_str(&self.src[open..after_name]);
     self.i = after_name;
-    Ok((tag_name, self.scan_html_attrs(ops, lit, slot_out, &[], false, Some((open, tag_name)))?.0))
+    let track_nonce = !self.suppresses_nonce() && (tag_name.eq_ignore_ascii_case("script") || tag_name.eq_ignore_ascii_case("style"));
+    Ok((tag_name, self.scan_html_attrs(ops, lit, slot_out, &[], (false, track_nonce), Some((open, tag_name)))?.0))
   }
   pub(super) fn scan_html_attrs(
-    &mut self, ops: &mut Vec<IrOp>, lit: &mut String, mut slot_out: Option<&mut Option<String>>, stop_kws: &[&str], mut stripped: bool, open_tag: Option<(usize, &str)>,
+    &mut self, ops: &mut Vec<IrOp>, lit: &mut String, mut slot_out: Option<&mut Option<String>>, stop_kws: &[&str], (mut stripped, track_nonce): (bool, bool), open_tag: Option<(usize, &str)>,
   ) -> Result<(bool, NoncePlan), TemplateError> {
     let bytes = self.src.as_bytes();
-    let needs_csp_nonce = open_tag.is_some_and(|(_, tag)| !self.suppresses_nonce() && (tag.eq_ignore_ascii_case("script") || tag.eq_ignore_ascii_case("style")));
+    let needs_csp_nonce = open_tag.is_some() && track_nonce;
+    let tag_op_start = ops.len();
     let mut nonce_plan = NoncePlan::None;
     while self.i < self.end {
       let ws_start = self.i;
@@ -44,10 +46,11 @@ impl<'a> Scanner<'a, '_> {
               ops.push(IrOp::CspNonceAttr);
             }
             NoncePlan::Fallback => {
+              ops.insert(tag_op_start, IrOp::CspNonceMark(false));
               Self::flush_lit(ops, lit);
               ops.push(IrOp::CspNonceAttrIfMissing);
             }
-            plan @ NoncePlan::Single { .. } => inject_missing_csp_nonce(ops, plan),
+            plan @ NoncePlan::Single { .. } => inject_missing_csp_nonce(ops, plan, tag_op_start),
           }
         }
         return Ok((((self.i += 1 + usize::from(sc), lit.push_str(&self.src[ws_start..self.i])), sc).1, NoncePlan::None));
@@ -61,7 +64,7 @@ impl<'a> Scanner<'a, '_> {
         (!self.rest().starts_with("{{")).then_some(()).ok_or_else(|| TemplateError::parse("unexpected `{{` in HTML start-tag attribute position", self.sp(self.i)))?;
         Self::flush_lit(ops, lit);
         let op_idx = ops.len();
-        let (op, op_plan) = self.scan_brace_op(BlockMode::HtmlAttrs(need_space))?;
+        let (op, op_plan) = self.scan_brace_op(BlockMode::HtmlAttrs(need_space, track_nonce))?;
         ops.push(op);
         nonce_plan.merge_op(op_idx, op_plan);
         (self.i >= self.end || bytes[self.i].is_ascii_whitespace() || is_tag_end(bytes, self.i, self.end) || is_stop_kw(self.rest(), stop_kws))
@@ -90,7 +93,8 @@ impl<'a> Scanner<'a, '_> {
         .then_some(())
         .ok_or_else(|| TemplateError::parse("dynamic interpolation is not allowed inside HTML attribute names", self.sp(attr.after_name)))?;
       self.i = attr.next;
-      if attr.name.eq_ignore_ascii_case("nonce") {
+      let is_nonce = track_nonce && attr.name.eq_ignore_ascii_case("nonce");
+      if is_nonce {
         nonce_plan = NoncePlan::Always;
       }
       if let Some(slot_target) = slot_out.as_deref_mut()
@@ -104,6 +108,10 @@ impl<'a> Scanner<'a, '_> {
         continue;
       }
       stripped = self.emit_html_attr(ops, lit, ws_start, need_space, &attr)?;
+      if is_nonce && open_tag.is_none() {
+        Self::flush_lit(ops, lit);
+        ops.push(IrOp::CspNonceMark(true));
+      }
     }
     open_tag.map_or(Ok((false, nonce_plan)), |(open, tag)| Err(TemplateError::parse(format!("unclosed `<{tag}>` start tag"), self.sp(open))))
   }
@@ -256,20 +264,26 @@ impl NoncePlan {
   }
 }
 
-fn inject_missing_csp_nonce(ops: &mut Vec<IrOp>, plan: NoncePlan) {
+fn inject_missing_csp_nonce(ops: &mut Vec<IrOp>, plan: NoncePlan, fallback_start: usize) {
   match plan {
     NoncePlan::Always => {}
     NoncePlan::None => ops.push(IrOp::CspNonceAttr),
-    NoncePlan::Fallback => ops.push(IrOp::CspNonceAttrIfMissing),
+    NoncePlan::Fallback => {
+      ops.insert(fallback_start, IrOp::CspNonceMark(false));
+      ops.push(IrOp::CspNonceAttrIfMissing);
+    }
     NoncePlan::Single { op_idx, kind } => match (&mut ops[op_idx], *kind) {
       (IrOp::Conditional { branches, else_ops }, NonceBranch::Cond { branches: bplans, else_plan }) => {
         for ((_, _, bops), bplan) in branches.iter_mut().zip(bplans) {
-          inject_missing_csp_nonce(bops, bplan);
+          inject_missing_csp_nonce(bops, bplan, 0);
         }
-        inject_missing_csp_nonce(else_ops, else_plan);
+        inject_missing_csp_nonce(else_ops, else_plan, 0);
       }
-      (IrOp::Loop { else_ops, .. }, NonceBranch::Loop { else_plan }) => inject_missing_csp_nonce(else_ops, else_plan),
-      _ => ops.push(IrOp::CspNonceAttrIfMissing),
+      (IrOp::Loop { else_ops, .. }, NonceBranch::Loop { else_plan }) => inject_missing_csp_nonce(else_ops, else_plan, 0),
+      _ => {
+        ops.insert(fallback_start, IrOp::CspNonceMark(false));
+        ops.push(IrOp::CspNonceAttrIfMissing);
+      }
     },
   }
 }

@@ -78,13 +78,14 @@ pub(super) struct Eval<'b, 'a> {
   pub(super) op_depth: usize,
   pub(super) allow_async: bool,
   pub(super) raw_attr_mode: bool,
+  pub(super) tag_has_nonce: bool,
   pub(super) scratch: SegBuf,
   comp_cache: Option<Box<[Option<CachedCall<'a>>; COMP_CACHE_SIZE]>>,
 }
 
 impl<'b, 'a> Eval<'b, 'a> {
   pub(super) fn new(budget: &'b mut VmBudget, ctx: &'b EvalCtx<'a>, root_path: Option<&'a Path>, allow_async: bool) -> Self {
-    Self { budget, ctx, root_path, depth: 0, op_depth: 0, allow_async, raw_attr_mode: false, scratch: SegBuf::default(), comp_cache: None }
+    Self { budget, ctx, root_path, depth: 0, op_depth: 0, allow_async, raw_attr_mode: false, tag_has_nonce: false, scratch: SegBuf::default(), comp_cache: None }
   }
   #[inline(always)]
   pub(super) fn with_op_depth<T>(&mut self, sp: SourceSpan, f: impl FnOnce(&mut Self) -> Result<T, TemplateError>) -> Result<T, TemplateError> {
@@ -98,7 +99,7 @@ impl<'b, 'a> Eval<'b, 'a> {
   #[inline]
   pub(super) fn exec_maybe_batched(&mut self, range: (u32, u32), extra_fuel: u64, batch: BlockBatch, frame: EvalFrame<'_>, out: &mut SegBuf) -> Result<(), TemplateError> {
     if batch.straight_line && !self.raw_attr_mode && self.budget.try_commit_batch(extra_fuel + u64::from(batch.static_fuel), batch.static_bytes as usize, usize::from(batch.max_depth)) {
-      return exec_straight_line(frame.prog.ops_slice(range), frame.prog, frame.env, self.ctx.host_lookup(), self.budget, &mut out.buf);
+      return exec_straight_line(frame.prog.ops_slice(range), frame.prog, frame.env, self.ctx.host_lookup(), self.budget, &mut out.buf, &mut self.tag_has_nonce);
     }
     (extra_fuel > 0).then(|| self.budget.charge_fuel(extra_fuel, SourceSpan::default())).transpose()?;
     self.exec_ops(frame.prog.ops_slice(range), frame, out)
@@ -152,6 +153,7 @@ impl<'b, 'a> Eval<'b, 'a> {
         self.ctx.host_lookup(),
         self.budget,
         &mut out.buf,
+        &mut self.tag_has_nonce,
       );
     }
     self.budget.charge_fuel(1, SourceSpan::default())?;
@@ -205,7 +207,7 @@ impl<'b, 'a> Eval<'b, 'a> {
             for elem in &slice[i..i + chunk] {
               bind_iter(slot_buf, i, elem);
               let iter_env = EvalEnv { props: frame.env.props, prop_schema: frame.env.prop_schema, slots: slot_buf, nonce: frame.env.nonce, require_nonce: frame.env.require_nonce };
-              exec_straight_line(body_ops, prog, &iter_env, hosts, e.budget, buf)?;
+              exec_straight_line(body_ops, prog, &iter_env, hosts, e.budget, buf, &mut e.tag_has_nonce)?;
               i += 1;
             }
             continue;
@@ -235,12 +237,13 @@ impl<'b, 'a> Eval<'b, 'a> {
         ExecOp::StaticHtml(_)
         | ExecOp::CspNonceAttr
         | ExecOp::CspNonceAttrIfMissing
+        | ExecOp::CspNonceMark(_)
         | ExecOp::WriteLocalField { .. }
         | ExecOp::WriteRef { .. }
         | ExecOp::WriteLocalAddInt { .. }
         | ExecOp::WriteLocalFieldTernary(_)
         | ExecOp::WriteExpr { .. }
-        | ExecOp::GuardedAttr(_) => exec_leaf_op::<false>(op, LeafCtx { prog, env, hosts, raw_attr: self.raw_attr_mode }, self.budget, &mut out.buf)?,
+        | ExecOp::GuardedAttr(_) => exec_leaf_op::<false>(op, LeafCtx { prog, env, hosts, raw_attr: self.raw_attr_mode }, self.budget, &mut out.buf, &mut self.tag_has_nonce)?,
         ExecOp::BatchRun(idx) => {
           let (r, b) = prog.batches[idx as usize];
           self.exec_maybe_batched(r, 0, b, frame, out)?;
@@ -287,7 +290,7 @@ impl<'b, 'a> Eval<'b, 'a> {
                 && self.op_depth < self.ctx.limits.max_depth
                 && self.budget.try_commit_batch(1 + u64::from(slot_info.2.static_fuel), slot_info.2.static_bytes as usize, usize::from(slot_info.2.max_depth))
               {
-                exec_straight_line(slot_scope.parent.prog.ops_slice(slot_info.1), slot_scope.parent.prog, slot_scope.parent.env, hosts, self.budget, &mut out.buf)?;
+                exec_straight_line(slot_scope.parent.prog.ops_slice(slot_info.1), slot_scope.parent.prog, slot_scope.parent.env, hosts, self.budget, &mut out.buf, &mut self.tag_has_nonce)?;
               } else {
                 self.budget.charge_fuel(1, SourceSpan::default())?;
                 self.with_op_depth(SourceSpan::default(), |e| e.exec_maybe_batched(slot_info.1, 0, slot_info.2, slot_scope.parent, out))?;
