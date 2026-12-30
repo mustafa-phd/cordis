@@ -1,14 +1,13 @@
 #[cfg(any(feature = "memory", feature = "local"))]
-use cordis_fs::{Fs, OpenOptions};
-use cordis_fs::{FsError, FsErrorCode};
+use cordis_fs::OpenOptions;
+use cordis_fs::{Fs, FsError, FsErrorCode};
+use futures_util::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 #[cfg(any(feature = "memory", feature = "local"))]
 use futures_util::{
   StreamExt,
-  io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter, copy},
+  io::{AsyncBufReadExt, BufReader, BufWriter, copy},
 };
-use std::io::ErrorKind;
-#[cfg(any(feature = "memory", feature = "local"))]
-use std::io::SeekFrom;
+use std::io::{ErrorKind, SeekFrom};
 #[cfg(feature = "memory")]
 use std::sync::Arc;
 

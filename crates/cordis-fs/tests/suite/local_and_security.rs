@@ -3240,11 +3240,14 @@ async fn confined_raii_temp_dir_and_temp_file_local() {
 #[tokio::test]
 async fn watcher_wait_ready_resolves_for_memory_local_error_and_dispose() {
   // 1. MemoryFs watcher is immediately ready.
-  let mem = Fs::new();
-  let _mm = mem.mount("mem:", Arc::new(cordis_fs::MemoryFs::new())).unwrap();
-  let mw = mem.watch_async_with(Url::parse("mem:///").unwrap(), WatchOptions::default()).await.unwrap();
-  mw.wait_ready().await.unwrap();
-  mw.dispose();
+  #[cfg(feature = "memory")]
+  {
+    let mem = Fs::new();
+    let _mm = mem.mount("mem:", Arc::new(cordis_fs::MemoryFs::new())).unwrap();
+    let mw = mem.watch_async_with(Url::parse("mem:///").unwrap(), WatchOptions::default()).await.unwrap();
+    mw.wait_ready().await.unwrap();
+    mw.dispose();
+  }
 
   // 2. LocalFs watcher becomes ready and observes an immediate subsequent write.
   let dir = TestDir::new("wait-ready-local");
@@ -3537,8 +3540,12 @@ async fn temp_file_persist_and_noclobber_local() {
   let outside = TestDir::new("temp-persist-outside");
   let fs = Fs::new();
   let _local = fs.mount("file:///", Arc::new(LocalFs::confined(root.path()))).unwrap();
-  let _mem = fs.mount("memory:", Arc::new(cordis_fs::MemoryFs::new())).unwrap();
-  fs.mkdir_all("memory:///dest/").await.unwrap();
+  #[cfg(feature = "memory")]
+  let _mem = {
+    let g = fs.mount("memory:", Arc::new(cordis_fs::MemoryFs::new())).unwrap();
+    fs.mkdir_all("memory:///dest/").await.unwrap();
+    g
+  };
 
   // 1. persist() creates destination and overwrites existing file atomically.
   let tf1 = fs.temp_file(root.url("stage-")).await.unwrap();
@@ -3588,24 +3595,27 @@ async fn temp_file_persist_and_noclobber_local() {
   assert_eq!(fs.read_text(&fresh).await.unwrap(), "atomic-nc");
 
   // 4. Cross-mount (LocalFs -> MemoryFs) persist() stages and commits; persist_noclobber() fails closed with NotSupported.
-  let tf_xm = fs.temp_file(root.url("xm-")).await.unwrap();
-  let xm_tmp_url = tf_xm.url().clone();
-  tf_xm.write("local-to-mem-1").await.unwrap();
-  let xm_dest = fs.resolve("memory:///dest/file.txt").unwrap();
-  assert_eq!(tf_xm.persist(&xm_dest).await.unwrap(), xm_dest);
-  assert!(!fs.exists(&xm_tmp_url).await.unwrap());
-  assert_eq!(fs.read_text(&xm_dest).await.unwrap(), "local-to-mem-1");
+  #[cfg(feature = "memory")]
+  {
+    let tf_xm = fs.temp_file(root.url("xm-")).await.unwrap();
+    let xm_tmp_url = tf_xm.url().clone();
+    tf_xm.write("local-to-mem-1").await.unwrap();
+    let xm_dest = fs.resolve("memory:///dest/file.txt").unwrap();
+    assert_eq!(tf_xm.persist(&xm_dest).await.unwrap(), xm_dest);
+    assert!(!fs.exists(&xm_tmp_url).await.unwrap());
+    assert_eq!(fs.read_text(&xm_dest).await.unwrap(), "local-to-mem-1");
 
-  let tf_xm_nc = fs.temp_file(root.url("xm-nc-")).await.unwrap();
-  let xm_nc_tmp_url = tf_xm_nc.url().clone();
-  tf_xm_nc.write("local-to-mem-2").await.unwrap();
-  let xm_dest2 = fs.resolve("memory:///dest/file-2.txt").unwrap();
-  let xm_err = tf_xm_nc.persist_noclobber(&xm_dest2).await.unwrap_err();
-  assert_eq!(xm_err.error.code, FsErrorCode::NotSupported);
-  assert!(!fs.exists(&xm_dest2).await.unwrap());
-  assert!(fs.exists(&xm_nc_tmp_url).await.unwrap());
-  drop(xm_err);
-  wait_removed(&fs, &xm_nc_tmp_url).await;
+    let tf_xm_nc = fs.temp_file(root.url("xm-nc-")).await.unwrap();
+    let xm_nc_tmp_url = tf_xm_nc.url().clone();
+    tf_xm_nc.write("local-to-mem-2").await.unwrap();
+    let xm_dest2 = fs.resolve("memory:///dest/file-2.txt").unwrap();
+    let xm_err = tf_xm_nc.persist_noclobber(&xm_dest2).await.unwrap_err();
+    assert_eq!(xm_err.error.code, FsErrorCode::NotSupported);
+    assert!(!fs.exists(&xm_dest2).await.unwrap());
+    assert!(fs.exists(&xm_nc_tmp_url).await.unwrap());
+    drop(xm_err);
+    wait_removed(&fs, &xm_nc_tmp_url).await;
+  }
 
   // 5. Confinement boundary rejection and automatic cleanup when PersistError is converted/dropped.
   let tf_escape = fs.temp_file(root.url("escape-")).await.unwrap();
@@ -3670,14 +3680,17 @@ async fn temp_file_and_mkdtemp_enforce_private_unix_modes() {
     fs.remove(&td_url).await.unwrap();
   }
 
-  let mem_fs = Fs::new();
-  let _mg = mem_fs.mount("memory:", Arc::new(cordis_fs::MemoryFs::new())).unwrap();
-  mem_fs.mkdir_all("memory:///tmp/").await.unwrap();
-  let mtf = mem_fs.temp_file("memory:///tmp/f-").await.unwrap();
-  assert_eq!(mem_fs.stat(mtf.url()).await.unwrap().mode, Some(0o600));
-  mtf.close().await.unwrap();
-  let mtd = mem_fs.mkdtemp("memory:///tmp/d-").await.unwrap();
-  assert_eq!(mem_fs.stat(&mtd).await.unwrap().mode, Some(0o700));
+  #[cfg(feature = "memory")]
+  {
+    let mem_fs = Fs::new();
+    let _mg = mem_fs.mount("memory:", Arc::new(cordis_fs::MemoryFs::new())).unwrap();
+    mem_fs.mkdir_all("memory:///tmp/").await.unwrap();
+    let mtf = mem_fs.temp_file("memory:///tmp/f-").await.unwrap();
+    assert_eq!(mem_fs.stat(mtf.url()).await.unwrap().mode, Some(0o600));
+    mtf.close().await.unwrap();
+    let mtd = mem_fs.mkdtemp("memory:///tmp/d-").await.unwrap();
+    assert_eq!(mem_fs.stat(&mtd).await.unwrap().mode, Some(0o700));
+  }
 }
 
 #[tokio::test]

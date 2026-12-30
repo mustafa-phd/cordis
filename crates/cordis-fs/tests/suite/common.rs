@@ -10,7 +10,6 @@ use cordis_fs::{WatchEventKind, WatchOptions};
 #[cfg(feature = "local")]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(feature = "local")]
 use std::time::Duration;
 use tokio::sync::mpsc;
 #[cfg(any(feature = "memory", feature = "local"))]

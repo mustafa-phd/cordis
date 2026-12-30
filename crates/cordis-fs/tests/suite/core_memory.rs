@@ -2,11 +2,11 @@ use crate::common::{assert_err, recv_timeout, watch_rx};
 #[cfg(feature = "memory")]
 use crate::common::{mkdirs, pos_lt, set_mtime, writes};
 use cordis_fs::{
-  CompiledWatchFilter, CopyOptions, Fs, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, GlobMatcher, WalkOptions, WatchEvent, WatchEventKind, WatchFilter, WatchOptions, Watcher, assert_location,
-  is_temporary_file, is_url, resolve_path,
+  CompiledWatchFilter, CopyOptions, Fs, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, FsProvider, GlobMatcher, OpenOptions, WalkOptions, WatchEvent, WatchEventKind, WatchFilter, WatchOptions,
+  Watcher, assert_location, is_temporary_file, is_url, resolve_path,
 };
 #[cfg(feature = "memory")]
-use cordis_fs::{EntryType, FileTimes, FsProvider, MemoryFs, MemoryTree, OpContext, OpenOptions, RemoveOptions, StatOptions, WriteOptions};
+use cordis_fs::{EntryType, FileTimes, MemoryFs, MemoryTree, OpContext, RemoveOptions, StatOptions, WriteOptions};
 #[cfg(feature = "memory")]
 use futures_util::{StreamExt, TryStreamExt};
 #[cfg(feature = "memory")]
@@ -2441,6 +2441,245 @@ async fn concurrent_remount_during_start_watcher_preserves_new_mount_and_quota()
   w2.dispose();
 }
 
+#[tokio::test]
+async fn remount_error_during_start_watcher_reconciles_active_mount() {
+  use cordis_fs::{FsError, FsResult, SupportedOps};
+  use std::sync::Mutex;
+
+  struct BlockingWatchProvider {
+    entered_tx: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+    release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    fail_watch: bool,
+    fail_resolve: bool,
+    disposed: Arc<AtomicUsize>,
+  }
+  impl FsProvider for BlockingWatchProvider {
+    fn is_confined(&self) -> bool {
+      self.fail_resolve
+    }
+    fn supported_ops(&self) -> SupportedOps {
+      SupportedOps { watch: true, realpath: self.fail_resolve, ..SupportedOps::default() }
+    }
+    fn resolve_watch_url(&self, url: &Url) -> Option<FsResult<Url>> {
+      if !self.fail_resolve {
+        return None;
+      }
+      if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+        let _ = tx.send(());
+      }
+      if let Some(rx) = self.release_rx.lock().unwrap().take() {
+        let _ = rx.recv();
+      }
+      Some(Err(FsError::new(FsErrorCode::PermissionDenied, Some(url.clone()), "resolve failed")))
+    }
+    fn watch(&self, watcher: Arc<Watcher>) -> FsResult<cordis_fs::WatchDisposer> {
+      if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+        let _ = tx.send(());
+      }
+      if let Some(rx) = self.release_rx.lock().unwrap().take() {
+        let _ = rx.recv();
+      }
+      if self.fail_watch {
+        return Err(FsError::new(FsErrorCode::Unknown, Some(watcher.url().clone()), "remount watch failed"));
+      }
+      let disposed = Arc::clone(&self.disposed);
+      Ok(Box::new(move || {
+        disposed.fetch_add(1, Ordering::SeqCst);
+      }))
+    }
+  }
+
+  struct HealthyWatchProvider {
+    watch_calls: Arc<AtomicUsize>,
+    disposed: Arc<AtomicUsize>,
+  }
+  impl FsProvider for HealthyWatchProvider {
+    fn supported_ops(&self) -> SupportedOps {
+      SupportedOps { watch: true, ..SupportedOps::default() }
+    }
+    fn watch(&self, _watcher: Arc<Watcher>) -> FsResult<cordis_fs::WatchDisposer> {
+      self.watch_calls.fetch_add(1, Ordering::SeqCst);
+      let disposed = Arc::clone(&self.disposed);
+      Ok(Box::new(move || {
+        disposed.fetch_add(1, Ordering::SeqCst);
+      }))
+    }
+  }
+
+  // 1. Failing remount (provider.watch error) superseded by a healthy mount retries immediately.
+  {
+    let (m1_in_tx, m1_in_rx) = std::sync::mpsc::sync_channel(1);
+    let (m1_go_tx, m1_go_rx) = std::sync::mpsc::sync_channel(1);
+    let (m2_in_tx, m2_in_rx) = std::sync::mpsc::sync_channel(1);
+    let (m2_go_tx, m2_go_rx) = std::sync::mpsc::sync_channel(1);
+    let (m1_disp, m2_disp, m3_calls, m3_disp) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+
+    let fs = Fs::new().with_max_watchers(1);
+    let m1 = fs
+      .mount(
+        "rerr1:",
+        Arc::new(BlockingWatchProvider { entered_tx: Mutex::new(Some(m1_in_tx)), release_rx: Mutex::new(Some(m1_go_rx)), fail_watch: false, fail_resolve: false, disposed: Arc::clone(&m1_disp) }),
+      )
+      .unwrap();
+    let fs_bg = fs.clone();
+    let handle = std::thread::spawn(move || fs_bg.watch("rerr1:///dir/"));
+
+    m1_in_rx.recv().unwrap();
+    drop(m1);
+    let m2 = fs
+      .mount(
+        "rerr1:",
+        Arc::new(BlockingWatchProvider { entered_tx: Mutex::new(Some(m2_in_tx)), release_rx: Mutex::new(Some(m2_go_rx)), fail_watch: true, fail_resolve: false, disposed: Arc::clone(&m2_disp) }),
+      )
+      .unwrap();
+    m1_go_tx.send(()).unwrap();
+
+    // Wait until start_watcher enters the failing remount's provider.watch().
+    m2_in_rx.recv().unwrap();
+    drop(m2);
+    let _m3 = fs.mount("rerr1:", Arc::new(HealthyWatchProvider { watch_calls: Arc::clone(&m3_calls), disposed: Arc::clone(&m3_disp) })).unwrap();
+    m2_go_tx.send(()).unwrap();
+
+    let w = handle.join().unwrap().expect("start_watcher should recover onto healthy mount");
+    assert_eq!(m1_disp.load(Ordering::SeqCst), 1);
+    assert_eq!(m3_calls.load(Ordering::SeqCst), 1, "watcher must attach to healthy mount");
+    assert_eq!(m3_disp.load(Ordering::SeqCst), 0);
+    assert_eq!(fs.watch("rerr1:///other/").err().unwrap().code, FsErrorCode::Busy);
+    w.dispose();
+    assert_eq!(m3_disp.load(Ordering::SeqCst), 1);
+    fs.watch("rerr1:///other/").unwrap().dispose();
+  }
+
+  // 2. Failing remount (resolve_watch_for_mount error) superseded by a healthy mount retries immediately.
+  {
+    let (m1_in_tx, m1_in_rx) = std::sync::mpsc::sync_channel(1);
+    let (m1_go_tx, m1_go_rx) = std::sync::mpsc::sync_channel(1);
+    let (m2_in_tx, m2_in_rx) = std::sync::mpsc::sync_channel(1);
+    let (m2_go_tx, m2_go_rx) = std::sync::mpsc::sync_channel(1);
+    let (m1_disp, m2_disp, m3_calls, m3_disp) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+
+    let fs = Fs::new().with_max_watchers(1);
+    let m1 = fs
+      .mount(
+        "rerr2:",
+        Arc::new(BlockingWatchProvider { entered_tx: Mutex::new(Some(m1_in_tx)), release_rx: Mutex::new(Some(m1_go_rx)), fail_watch: false, fail_resolve: false, disposed: Arc::clone(&m1_disp) }),
+      )
+      .unwrap();
+    let fs_bg = fs.clone();
+    let handle = std::thread::spawn(move || fs_bg.watch("rerr2:///dir/"));
+
+    m1_in_rx.recv().unwrap();
+    drop(m1);
+    let m2 = fs
+      .mount(
+        "rerr2:",
+        Arc::new(BlockingWatchProvider { entered_tx: Mutex::new(Some(m2_in_tx)), release_rx: Mutex::new(Some(m2_go_rx)), fail_watch: false, fail_resolve: true, disposed: Arc::clone(&m2_disp) }),
+      )
+      .unwrap();
+    m1_go_tx.send(()).unwrap();
+
+    // Wait until start_watcher enters the failing remount's resolve_watch_url().
+    m2_in_rx.recv().unwrap();
+    drop(m2);
+    let _m3 = fs.mount("rerr2:", Arc::new(HealthyWatchProvider { watch_calls: Arc::clone(&m3_calls), disposed: Arc::clone(&m3_disp) })).unwrap();
+    m2_go_tx.send(()).unwrap();
+
+    let w = handle.join().unwrap().expect("start_watcher should recover from resolve error onto healthy mount");
+    assert_eq!(m3_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(m3_disp.load(Ordering::SeqCst), 0);
+    w.dispose();
+    assert_eq!(m3_disp.load(Ordering::SeqCst), 1);
+  }
+
+  // 3. Failing remount superseded by an unmount detaches cleanly and later reroutes on a new mount.
+  {
+    let (m1_in_tx, m1_in_rx) = std::sync::mpsc::sync_channel(1);
+    let (m1_go_tx, m1_go_rx) = std::sync::mpsc::sync_channel(1);
+    let (m2_in_tx, m2_in_rx) = std::sync::mpsc::sync_channel(1);
+    let (m2_go_tx, m2_go_rx) = std::sync::mpsc::sync_channel(1);
+    let (m1_disp, m2_disp, m3_calls, m3_disp) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+
+    let fs = Fs::new();
+    let m1 = fs
+      .mount(
+        "rerr3:",
+        Arc::new(BlockingWatchProvider { entered_tx: Mutex::new(Some(m1_in_tx)), release_rx: Mutex::new(Some(m1_go_rx)), fail_watch: false, fail_resolve: false, disposed: Arc::clone(&m1_disp) }),
+      )
+      .unwrap();
+    let fs_bg = fs.clone();
+    let handle = std::thread::spawn(move || fs_bg.watch("rerr3:///dir/"));
+
+    m1_in_rx.recv().unwrap();
+    drop(m1);
+    let m2 = fs
+      .mount(
+        "rerr3:",
+        Arc::new(BlockingWatchProvider { entered_tx: Mutex::new(Some(m2_in_tx)), release_rx: Mutex::new(Some(m2_go_rx)), fail_watch: true, fail_resolve: false, disposed: Arc::clone(&m2_disp) }),
+      )
+      .unwrap();
+    m1_go_tx.send(()).unwrap();
+
+    m2_in_rx.recv().unwrap();
+    drop(m2);
+    m2_go_tx.send(()).unwrap();
+
+    let w = handle.join().unwrap().expect("start_watcher should detach cleanly on unmount");
+    let _m3 = fs.mount("rerr3:", Arc::new(HealthyWatchProvider { watch_calls: Arc::clone(&m3_calls), disposed: Arc::clone(&m3_disp) })).unwrap();
+    assert_eq!(m3_calls.load(Ordering::SeqCst), 1, "detached watcher must reroute when a new mount arrives");
+    w.dispose();
+    assert_eq!(m3_disp.load(Ordering::SeqCst), 1);
+  }
+
+  // 4. Failing remount that remains active activates on the failed mount and emits its error.
+  {
+    let (m1_in_tx, m1_in_rx) = std::sync::mpsc::sync_channel(1);
+    let (m1_go_tx, m1_go_rx) = std::sync::mpsc::sync_channel(1);
+    let (m1_disp, m2_disp) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let errors = Arc::new(AtomicUsize::new(0));
+
+    struct RecordingFailWatchProvider {
+      errors: Arc<AtomicUsize>,
+    }
+    impl FsProvider for RecordingFailWatchProvider {
+      fn supported_ops(&self) -> SupportedOps {
+        SupportedOps { watch: true, ..SupportedOps::default() }
+      }
+      fn watch(&self, watcher: Arc<Watcher>) -> FsResult<cordis_fs::WatchDisposer> {
+        let errs = Arc::clone(&self.errors);
+        let _unsub = watcher.on_error(move |_| {
+          errs.fetch_add(1, Ordering::SeqCst);
+        });
+        std::mem::forget(_unsub);
+        Err(FsError::new(FsErrorCode::Unknown, Some(watcher.url().clone()), "active remount failed"))
+      }
+    }
+
+    let fs = Fs::new().with_max_watchers(1);
+    let m1 = fs
+      .mount(
+        "rerr4:",
+        Arc::new(BlockingWatchProvider { entered_tx: Mutex::new(Some(m1_in_tx)), release_rx: Mutex::new(Some(m1_go_rx)), fail_watch: false, fail_resolve: false, disposed: Arc::clone(&m1_disp) }),
+      )
+      .unwrap();
+    let fs_bg = fs.clone();
+    let handle = std::thread::spawn(move || fs_bg.watch("rerr4:///dir/"));
+
+    m1_in_rx.recv().unwrap();
+    drop(m1);
+    let m2 = fs.mount("rerr4:", Arc::new(RecordingFailWatchProvider { errors: Arc::clone(&errors) })).unwrap();
+    m1_go_tx.send(()).unwrap();
+
+    let w = handle.join().unwrap().expect("active failing remount returns watcher");
+    assert_eq!(errors.load(Ordering::SeqCst), 1, "active failing remount must emit its error");
+    assert_eq!(m2_disp.load(Ordering::SeqCst), 0);
+    assert_eq!(fs.watch("rerr4:///other/").err().unwrap().code, FsErrorCode::Busy);
+    w.dispose();
+    drop(m2);
+    let _m3 = fs.mount("rerr4:", Arc::new(HealthyWatchProvider { watch_calls: Arc::new(AtomicUsize::new(0)), disposed: Arc::new(AtomicUsize::new(0)) })).unwrap();
+    fs.watch("rerr4:///other/").unwrap().dispose();
+  }
+}
+
 #[cfg(feature = "memory")]
 #[tokio::test]
 async fn confined_raii_temp_dir_and_temp_file_memory() {
@@ -2505,6 +2744,7 @@ async fn confined_raii_temp_dir_and_temp_file_memory() {
   assert_err!(scoped.temp_file("memory:///outside/bad-").await, InterceptDenied);
 }
 
+#[cfg(feature = "memory")]
 #[tokio::test]
 async fn temp_file_persist_and_noclobber_memory() {
   use cordis_fs::PersistError;
