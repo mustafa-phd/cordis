@@ -103,11 +103,11 @@ impl WasmHmr {
   pub fn manifest(&self, path: impl AsRef<Path>) -> Option<Arc<WasmPluginManifest>> {
     self.with_entry(path.as_ref(), |e| Arc::clone(&e.manifest))
   }
-  pub(super) fn with_entry<R>(&self, p: &Path, f: impl FnOnce(&Entry) -> R) -> Option<R> {
+  fn with_entry<R>(&self, p: &Path, f: impl FnOnce(&Entry) -> R) -> Option<R> {
     let map = lock(&self.inner.plugins);
     map.get(p).or_else(|| map.get(&Self::canon(p))).map(f)
   }
-  pub(super) async fn find_async(&self, p: &Path) -> Option<(PathBuf, Entry)> {
+  async fn find_async(&self, p: &Path) -> Option<(PathBuf, Entry)> {
     if let Some((k, v)) = lock(&self.inner.plugins).get_key_value(p) {
       return Some((k.clone(), v.clone()));
     }
@@ -141,7 +141,7 @@ impl WasmHmr {
       }
     }
   }
-  pub(super) fn watch_dir_options(&self) -> WatchOptions {
+  fn watch_dir_options(&self) -> WatchOptions {
     let filter = WatchFilter::Predicate(Arc::new(|rel: &str, is_dir: bool| {
       let norm: std::borrow::Cow<'_, str> = if rel.contains('\\') { std::borrow::Cow::Owned(rel.replace('\\', "/")) } else { std::borrow::Cow::Borrowed(rel) };
       let t = norm.trim_start_matches("./").trim_start_matches('/');
@@ -161,7 +161,7 @@ impl WasmHmr {
     let d_ms = u64::try_from(self.inner.config.debounce.as_millis()).unwrap_or(u64::MAX);
     WatchOptions { filter: Some(filter), debounce_ms: Some((d_ms / 4).clamp(10, 40).min(d_ms.max(1))), recursive: true }
   }
-  pub(super) fn finish_watch_dir(&self, watcher: Arc<Watcher>, root: Option<PathBuf>) -> Arc<Watcher> {
+  fn finish_watch_dir(&self, watcher: Arc<Watcher>, root: Option<PathBuf>) -> Arc<Watcher> {
     let (tx, overflow) = self.ensure_debounce_sender();
     let weak = Arc::downgrade(&self.inner);
     let closure_root = root.clone();
@@ -200,7 +200,7 @@ impl WasmHmr {
     }
     watcher
   }
-  pub(super) fn resolve_file_root(fs: &Fs, input: &PathInput) -> Option<PathBuf> {
+  fn resolve_file_root(fs: &Fs, input: &PathInput) -> Option<PathBuf> {
     fs.resolve(input.clone()).ok().filter(|u| u.scheme() == "file").and_then(|u| u.to_file_path().ok())
   }
   /// Starts watching `dir` synchronously; OS watch registration completes asynchronously in the
@@ -256,7 +256,7 @@ impl WasmHmr {
     }
     out
   }
-  pub(super) async fn reload_one(&self, raw: &Path, skip_unchanged: bool) -> ReloadEvent {
+  async fn reload_one(&self, raw: &Path, skip_unchanged: bool) -> ReloadEvent {
     let s = raw.to_string_lossy().into_owned();
     let false = (is_forbidden_native_extension(&s) || !is_wasm_path(&s)) else { return ReloadEvent::Skipped { path: s, reason: "non-.wasm or forbidden ext".into() } };
     let Some((key, e)) = self.find_async(raw).await else { return ReloadEvent::Skipped { path: s, reason: "not registered".into() } };
@@ -361,7 +361,7 @@ impl WasmHmr {
     });
     ReloadEvent::Reloaded { path: pstr, plugin_name: name, replaced_fibers: fibers.len() }
   }
-  pub(super) async fn debounce_loop(hmr: Weak<Inner>, rx: mpsc::Receiver<Change>, overflow: Arc<AtomicBool>, cfg: HmrConfig) {
+  async fn debounce_loop(hmr: Weak<Inner>, rx: mpsc::Receiver<Change>, overflow: Arc<AtomicBool>, cfg: HmrConfig) {
     let deb = WatchDebouncer::with_limits(cfg.debounce, cfg.max_wait, cfg.max_pending);
     run_debounced_channel_loop(rx, overflow, deb, move |batch| {
       let hmr = hmr.clone();
@@ -406,7 +406,7 @@ impl WasmHmr {
     })
     .await;
   }
-  pub(super) fn read_reload_bundle(
+  fn read_reload_bundle(
     wasm_path: &Path, module_root: Option<&Path>, rc_base_dir: Option<&Path>, sidecar_base: Option<&Path>, prev_canon_base: Option<&Path>, max_wasm_bytes: usize,
   ) -> Result<cordis_package_wasm::ConfinedWasmBundle, WasmHostError> {
     let Some(root) = module_root else {
@@ -437,13 +437,13 @@ impl WasmHmr {
     }
     cordis_package_wasm::read_confined_wasm_bundle(raw_rel, Some(&canon_root), max_wasm_bytes, MAX_SIGNATURE_FILE_BYTES, MAX_MANIFEST_FILE_BYTES)
   }
-  pub(super) fn hash_bounded_file(path: &Path, max_bytes: usize) -> Option<Blake3Hash> {
+  fn hash_bounded_file(path: &Path, max_bytes: usize) -> Option<Blake3Hash> {
     cordis_fs::read_bounded_bytes(path, max_bytes).ok().map(|b| blake3_hash(&b))
   }
   pub(super) fn canon(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
   }
-  pub(super) fn sidecar_manifest_wasm_name(file_name: &str) -> Option<String> {
+  fn sidecar_manifest_wasm_name(file_name: &str) -> Option<String> {
     let stem = file_name.len().checked_sub(9).filter(|&i| file_name[i..].eq_ignore_ascii_case(".postcard")).map(|i| &file_name[..i])?;
     let false = is_wasm_path(stem) else { return Some(stem.to_owned()) };
     stem.len().checked_sub(9).filter(|&i| i > 0 && stem[i..].eq_ignore_ascii_case(".manifest")).map(|i| format!("{}.wasm", &stem[..i]))

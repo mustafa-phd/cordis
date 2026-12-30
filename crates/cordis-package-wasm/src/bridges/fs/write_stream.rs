@@ -40,7 +40,7 @@ pub(super) struct FsWriteStreamRegistry {
 }
 
 impl FsWriteStreamRegistry {
-  pub(super) fn record_expired_error(&mut self, id: u64, owner: Option<u64>, timeout_ms: u64) {
+  fn record_expired_error(&mut self, id: u64, owner: Option<u64>, timeout_ms: u64) {
     let msg = format!("fs write stream {id} timed out after {timeout_ms}ms");
     if self.expired_errors.insert(id, (owner, msg)).is_none() {
       self.expired_order.push_back(id);
@@ -53,12 +53,12 @@ impl FsWriteStreamRegistry {
     }
   }
 
-  pub(super) fn take_expired_error(&mut self, id: u64, caller: &crate::WasmRpcCallerContext) -> Option<String> {
+  fn take_expired_error(&mut self, id: u64, caller: &crate::WasmRpcCallerContext) -> Option<String> {
     let belongs = self.expired_errors.get(&id).is_some_and(|(owner, _)| caller.is_host() || *owner == caller.owner_id());
     if belongs { self.expired_errors.remove(&id).map(|(_, msg)| msg) } else { None }
   }
 
-  pub(super) fn clear_expired_error(&mut self, id: u64, caller: &crate::WasmRpcCallerContext) {
+  fn clear_expired_error(&mut self, id: u64, caller: &crate::WasmRpcCallerContext) {
     let _ = self.take_expired_error(id, caller);
   }
 }
@@ -74,7 +74,7 @@ impl FsWriteStreamHandle {
     }
   }
 
-  pub(super) async fn finish_task(&self, mark_finished: bool) -> Option<Result<Result<(), String>, Option<tokio::task::JoinError>>> {
+  async fn finish_task(&self, mark_finished: bool) -> Option<Result<Result<(), String>, Option<tokio::task::JoinError>>> {
     let task = {
       let mut state = self.state.lock().await;
       if mark_finished {

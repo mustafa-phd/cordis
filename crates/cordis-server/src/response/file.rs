@@ -266,7 +266,7 @@ pub(crate) mod native {
     }
   }
 
-  pub(crate) fn exact_length_stream(first: NativeBytes, rest: cordis_fs::ByteStream, expected_len: u64) -> BoxNativeByteStream {
+  fn exact_length_stream(first: NativeBytes, rest: cordis_fs::ByteStream, expected_len: u64) -> BoxNativeByteStream {
     let rem = expected_len.saturating_sub(first.len() as u64);
     Box::pin(StaticNativeStream { first: Some(first), rest: (rem > 0).then_some(rest), rem })
   }
@@ -332,7 +332,7 @@ pub(crate) mod native {
     Ok(())
   }
 
-  pub(crate) async fn consume_or_stream_body(mut strm: cordis_fs::ByteStream, expected_len: u64) -> Result<OpenedStatic, FsError> {
+  async fn consume_or_stream_body(mut strm: cordis_fs::ByteStream, expected_len: u64) -> Result<OpenedStatic, FsError> {
     let ver_err = |msg| FsError::new(FsErrorCode::VersionMismatch, None, msg);
     if expected_len == 0 {
       drain_empty(&mut strm).await?;
@@ -406,7 +406,7 @@ pub(crate) mod native {
     precompressed_enabled.then(|| append_vary_accept_encoding(h));
   }
 
-  pub(crate) fn fs_err_to_server_error(e: FsError) -> ServerError {
+  fn fs_err_to_server_error(e: FsError) -> ServerError {
     let status = match e.code {
       FsErrorCode::NotFound => 404,
       FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported | FsErrorCode::CrossesDevices => 403,

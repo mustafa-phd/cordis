@@ -42,7 +42,7 @@ impl CursorBuf {
   }
 }
 
-pub(super) fn parse_content_length(value: &[u8]) -> Option<u64> {
+fn parse_content_length(value: &[u8]) -> Option<u64> {
   cordis_integrity::parse_ascii_u64(std::str::from_utf8(value).ok()?.trim().as_bytes())
 }
 

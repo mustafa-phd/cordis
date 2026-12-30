@@ -310,7 +310,7 @@ pub(super) fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &Sp
   .with_name(format!("spec:{spec_name}"));
   parent_ctx.use_component_with(controller, Arc::new(decl), FiberOptions::default())
 }
-pub(super) async fn dispose_opt(f: Option<Fiber>) {
+async fn dispose_opt(f: Option<Fiber>) {
   if let Some(f) = f {
     _ = f.dispose().await;
   }

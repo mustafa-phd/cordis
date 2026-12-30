@@ -21,7 +21,7 @@ impl ShardInner {
     !self.heap_keys.is_empty() || !self.manual_triggers.is_empty()
   }
   #[inline]
-  pub(super) fn slot_for_id(id: u64) -> Option<usize> {
+  fn slot_for_id(id: u64) -> Option<usize> {
     (id != 0).then_some((id & SLOT_MASK) as usize)
   }
   #[inline]

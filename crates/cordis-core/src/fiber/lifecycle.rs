@@ -64,7 +64,7 @@ impl Fiber {
     }
   }
   #[inline]
-  pub(super) fn ensure_derived_root_attached(&self) -> Result<(), CoreError> {
+  fn ensure_derived_root_attached(&self) -> Result<(), CoreError> {
     if self.inner.derived_attached.load(Ordering::Acquire) {
       return Ok(());
     }

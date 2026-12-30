@@ -323,7 +323,7 @@ impl TypedEntry {
     Box::new(boxed) as Box<dyn Any + Send + Sync>
   }
   #[inline]
-  pub(super) fn combined_lease_for<S: Service>(&self, shard: usize) -> Option<&Arc<PaddedLease<CombinedLease<S>>>> {
+  fn combined_lease_for<S: Service>(&self, shard: usize) -> Option<&Arc<PaddedLease<CombinedLease<S>>>> {
     let table = self.combined_leases.get_or_init(|| self.build_combined_table::<S>(&self.provider_ctx));
     table.downcast_ref::<CombinedLeaseTable<S>>()?.as_deref().map(|arr| &arr[shard])
   }
@@ -350,8 +350,8 @@ pub(super) type TypedCell = Arc<ArcSwapOption<TypedEntry>>;
 pub(super) type TypedShard = SingleOrMap<(TypeId, RealmId), TypedCell>;
 pub(super) type OldTypedSlot = (Option<Arc<TypedShard>>, Option<Arc<TypedEntry>>, Option<Arc<TypedEntry>>);
 pub(super) type RemovedTypedSlot = (Option<Arc<TypedEntry>>, Option<Arc<TypedEntry>>);
-pub(super) static EMPTY_NAMED_SHARD: LazyLock<Arc<NamedShard>> = LazyLock::new(|| Arc::new(NamedShard::default()));
-pub(super) static EMPTY_TYPED_SHARD: LazyLock<Arc<TypedShard>> = LazyLock::new(|| Arc::new(TypedShard::Empty));
+static EMPTY_NAMED_SHARD: LazyLock<Arc<NamedShard>> = LazyLock::new(|| Arc::new(NamedShard::default()));
+static EMPTY_TYPED_SHARD: LazyLock<Arc<TypedShard>> = LazyLock::new(|| Arc::new(TypedShard::Empty));
 pub(super) type TlsCacheMeta = (u64, u64, u64, bool);
 pub(super) type PreparedSlotLookup = (RealmId, TlsCacheMeta, Option<Fiber>);
 pub(super) type SlotLookup<'a> = (&'a str, u64, Option<TypeId>, Option<MakeWeakFn>, RealmId, u64, TlsCacheMeta);

@@ -11,7 +11,7 @@ const fn is_key_char(b: u8) -> bool {
   b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'*' | b'/')
 }
 
-pub(crate) fn is_valid_key(key: &str) -> bool {
+fn is_valid_key(key: &str) -> bool {
   let bytes = key.as_bytes();
   if bytes.is_empty() || bytes.len() > 256 {
     return false;
@@ -32,7 +32,7 @@ pub(crate) fn is_valid_key(key: &str) -> bool {
   }
 }
 
-pub(crate) fn is_valid_value(value: &str) -> bool {
+fn is_valid_value(value: &str) -> bool {
   let bytes = value.as_bytes();
   !bytes.is_empty() && bytes.len() <= 256 && bytes[bytes.len() - 1] != b' ' && bytes.iter().all(|&b| (0x20..=0x7E).contains(&b) && b != b',' && b != b'=')
 }

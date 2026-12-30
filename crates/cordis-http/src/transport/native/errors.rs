@@ -9,7 +9,7 @@ use std::io;
 pub(super) fn net_err(m: &str, u: &str, r: impl Into<String>) -> HttpError {
   HttpError::network(m, u, r, None)
 }
-pub(super) fn coded_err(code: HttpErrorCode, m: &str, u: &str, r: impl Into<String>) -> HttpError {
+fn coded_err(code: HttpErrorCode, m: &str, u: &str, r: impl Into<String>) -> HttpError {
   HttpError::with_code(code, m, u, r, None)
 }
 #[cfg(feature = "tls")]

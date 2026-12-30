@@ -132,7 +132,7 @@ impl Context {
       has
     };
   );
-  pub(super) fn record_if_tracing(&self, trace: TraceOutput) -> DispatchReport {
+  fn record_if_tracing(&self, trace: TraceOutput) -> DispatchReport {
     let tracing = self.inner.root.events.trace_active.load(Ordering::Acquire);
     let ret = if !self.inner.is_root_admin {
       EventBus::filter_dispatch_report(&trace.0, &trace.1, &trace.2, self.fiber().ancestor_ids())
@@ -209,7 +209,7 @@ impl Context {
   }
   #[cold]
   #[inline(never)]
-  pub(super) fn box_err_msg(e: CoreError) -> Box<ErrMsg> {
+  fn box_err_msg(e: CoreError) -> Box<ErrMsg> {
     Box::new(e.to_string())
   }
   #[inline(always)]
@@ -220,7 +220,7 @@ impl Context {
     }
   }
   #[inline(always)]
-  pub(super) fn reg_with_bail<E: EventKey, T: Clone + Send + Sync + 'static, F: Send + Sync + 'static>(
+  fn reg_with_bail<E: EventKey, T: Clone + Send + Sync + 'static, F: Send + Sync + 'static>(
     &self, kind: EventListenerKind, l: F, once: bool, o: EventOptions, mk_unit: impl FnOnce(F) -> T, mk_shared: impl FnOnce(Arc<F>) -> (T, AnyBox),
   ) -> Result<Disposable, CoreError> {
     let (typed, bail) = if TypeId::of::<E::Output>() == TypeId::of::<()>() {
@@ -272,7 +272,7 @@ impl Context {
       },
     )
   }
-  pub(super) fn register_entry(&self, spec: RegisterEntrySpec) -> Result<Disposable, CoreError> {
+  fn register_entry(&self, spec: RegisterEntrySpec) -> Result<Disposable, CoreError> {
     let RegisterEntrySpec { effect_label, target, payload_ty, payload_name, output_name, once, handler, options } = spec;
     if options.global && !self.inner.is_root_admin {
       return Err(CoreError::custom("global event listener registration requires a root context"));
@@ -344,7 +344,7 @@ impl Context {
   impl_event_registrations!(ctx);
 }
 
-pub(super) struct RegisterEntrySpec {
+struct RegisterEntrySpec {
   pub(super) effect_label: EffectLabel,
   pub(super) target: Result<(u64, &'static str), WildcardKey>,
   pub(super) payload_ty: TypeId,

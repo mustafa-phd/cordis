@@ -1,6 +1,6 @@
 use super::*;
 impl WasmPluginLoader {
-  pub(super) fn module_root_anchor_sync(&self) -> Result<Option<&ModuleRootAnchor>, WasmHostError> {
+  fn module_root_anchor_sync(&self) -> Result<Option<&ModuleRootAnchor>, WasmHostError> {
     let Some(ref root) = self.module_root else {
       return Ok(None);
     };
@@ -70,7 +70,7 @@ impl WasmPluginLoader {
       }),
     }
   }
-  pub(super) fn prepare_input(&self, source: WasmSource, options: CompileOptions) -> Result<Option<PreparedWasmModule>, WasmHostError> {
+  fn prepare_input(&self, source: WasmSource, options: CompileOptions) -> Result<Option<PreparedWasmModule>, WasmHostError> {
     let CompileOptions { envelope, mut manifest, skip_if_digest } = options;
     let (bytes, digest, path, source_name) = match source {
       WasmSource::Bytes { name, bytes } => {
@@ -145,7 +145,7 @@ impl WasmPluginLoader {
     }
     Ok(Some(PreparedWasmModule { bytes, meta: PreparedWasmMeta { name, digest, signer, verified_manifest_digest, verified_manifest_envelope, trust_store_gen, verified_validity_window } }))
   }
-  pub(super) async fn compile_verified_bytes_async_inner(&self, prepared: PreparedWasmModule) -> Result<CompiledWasmPlugin, WasmHostError> {
+  async fn compile_verified_bytes_async_inner(&self, prepared: PreparedWasmModule) -> Result<CompiledWasmPlugin, WasmHostError> {
     let PreparedWasmModule { bytes, meta } = prepared;
     let digest = meta.digest;
     if let Some(c) = self.lookup_cached_component(&digest) {
@@ -251,7 +251,7 @@ impl WasmPluginLoader {
     };
     self.compile_verified_bytes_async_inner(prepared).await.map(Some)
   }
-  pub(super) async fn load_source(&self, source: WasmSource, options: ComponentOptions) -> Result<Component, WasmHostError> {
+  async fn load_source(&self, source: WasmSource, options: ComponentOptions) -> Result<Component, WasmHostError> {
     let compile_opts = CompileOptions { manifest: options.manifest.clone(), ..Default::default() };
     let compiled = self.compile(source, compile_opts).await?.ok_or_else(|| WasmHostError::InvalidArtifact { message: "compile returned None without skip_if_digest".into() })?;
     let precomputed_md = compiled.verified_manifest_digest;

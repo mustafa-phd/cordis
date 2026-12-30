@@ -32,7 +32,7 @@ struct WatchRegistry {
   by_id: FastHashMap<u64, WatchLoc>,
 }
 impl WatchRegistry {
-  pub(super) fn remove_in_root(re: &mut RootWatchers, by_id: &mut FastHashMap<u64, WatchLoc>, loc: &WatchLoc) {
+  fn remove_in_root(re: &mut RootWatchers, by_id: &mut FastHashMap<u64, WatchLoc>, loc: &WatchLoc) {
     if let Some(bucket) = re.by_prefix.get_mut(&loc.prefix) {
       bucket.subs.swap_remove(loc.recursive, loc.idx, |moved, new_idx| {
         if let Some(moved_loc) = by_id.get_mut(&moved.id) {
@@ -44,7 +44,7 @@ impl WatchRegistry {
       }
     }
   }
-  pub(super) fn remove_by_id(&mut self, id: u64) -> bool {
+  fn remove_by_id(&mut self, id: u64) -> bool {
     let Some(loc) = self.by_id.remove(&id) else { return false };
     if let Some(re) = self.roots.get_mut(&loc.root) {
       Self::remove_in_root(re, &mut self.by_id, &loc);
@@ -54,7 +54,7 @@ impl WatchRegistry {
     }
     true
   }
-  pub(super) fn prune_root_ids(&mut self, root: &str, ids: &[u64]) -> usize {
+  fn prune_root_ids(&mut self, root: &str, ids: &[u64]) -> usize {
     let mut removed = 0usize;
     if let Some(re) = self.roots.get_mut(root) {
       for &id in ids {

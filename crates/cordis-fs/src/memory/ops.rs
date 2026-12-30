@@ -158,7 +158,7 @@ impl MemoryFs {
     f(store, &key, entry, loc.trail, &loc.url)
   }
   #[inline]
-  pub(super) fn write_in_store(
+  fn write_in_store(
     &self, store: &mut RootStore, (root, key, url): (&str, &str, &Url), incoming: &mut Option<Vec<u8>>, opts: &WriteOptions, (now, hw): (i64, bool),
   ) -> FsResult<(WriteResult, Option<PendingBatch>)> {
     let inc_len = incoming.as_deref().map_or(0, <[u8]>::len) as u64;
@@ -208,7 +208,7 @@ impl MemoryFs {
     };
     Ok((WriteResult { version: Some(format_version(ver)) }, pending_one(hw, root, key, false, kind)))
   }
-  pub(super) fn remove_in_store(&self, store: &mut RootStore, (root, key): (&str, &str), (trail, recursive, hw): (bool, bool, bool), url: &Url) -> FsResult<Option<PendingBatch>> {
+  fn remove_in_store(&self, store: &mut RootStore, (root, key): (&str, &str), (trail, recursive, hw): (bool, bool, bool), url: &Url) -> FsResult<Option<PendingBatch>> {
     let is_dir = store.entries.get(key).ok_or_else(|| err(FsErrorCode::NotFound, url))?.is_dir();
     check_trail_dir(trail, is_dir, url)?;
     ensure(!(is_dir && !recursive && store.children.get(key).is_some_and(|s| !s.is_empty())), || fserr(FsErrorCode::DirectoryNotEmpty, url, "dir not empty"))?;

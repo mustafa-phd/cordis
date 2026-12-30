@@ -138,7 +138,7 @@ fn resolve_dev_server_urls_inner(tree: &[ConfigValue], port: u16, probe_lan: boo
 pub fn resolve_dev_server_urls_from_tree(tree: &[ConfigValue], port: u16) -> DevServerUrls {
   resolve_dev_server_urls_inner(tree, port, true)
 }
-pub(super) fn active_dev_server_urls_inner(rt: &NativeRuntime, probe_lan: bool) -> Option<DevServerUrls> {
+fn active_dev_server_urls_inner(rt: &NativeRuntime, probe_lan: bool) -> Option<DevServerUrls> {
   #[cfg(feature = "server")]
   {
     let srv = rt.ctx().get_named::<cordis_server::Server>("std:server")?;
@@ -241,9 +241,7 @@ pub(super) async fn rebuild_dev_plugins(
   _ = (maybe_clear_dev_screen(clear_screen, output), crate::builder::print_build_summary_with_output(&sum, output));
   sum
 }
-pub(super) fn collect_dirty_specs(
-  specs: &[ResolvedPluginBuild], items: &[DevWatchEvent], overflowed: bool, force_all: bool, extra_ids: Option<&HashSet<String>>, dirty: &mut Vec<ResolvedPluginBuild>,
-) {
+fn collect_dirty_specs(specs: &[ResolvedPluginBuild], items: &[DevWatchEvent], overflowed: bool, force_all: bool, extra_ids: Option<&HashSet<String>>, dirty: &mut Vec<ResolvedPluginBuild>) {
   let mut seen: HashSet<String> = dirty.iter().map(|d| d.id.clone()).collect();
   let mut push_unique = |sp: &ResolvedPluginBuild| _ = seen.insert(sp.id.clone()).then(|| dirty.push(sp.clone()));
   if force_all || overflowed || items.contains(&DevWatchEvent::RebuildAll) {
@@ -269,7 +267,7 @@ impl WatchReloadSpec {
   ) -> Self {
     Self { config_path, build, env, base_process_env, config_overrides, plugins }
   }
-  pub(super) async fn reload_on_batch(
+  async fn reload_on_batch(
     &self, (batch_items, overflowed): (&[DevWatchEvent], bool), current_specs: &[ResolvedPluginBuild], (fs, fs_debounce_ms, tx, ov): (&Fs, u64, &mpsc::Sender<DevWatchEvent>, &Arc<AtomicBool>),
     log_prefix: &'static str,
   ) -> Option<ReloadedWatchSpecs> {

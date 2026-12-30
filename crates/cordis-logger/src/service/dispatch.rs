@@ -41,7 +41,7 @@ pub(super) const fn level_allows(limit: u8, level: u8) -> bool {
 }
 
 #[inline(always)]
-pub(super) const fn max_non_off(a: u8, b: u8) -> u8 {
+const fn max_non_off(a: u8, b: u8) -> u8 {
   if a == u8::MAX {
     b
   } else if b == u8::MAX || a >= b {

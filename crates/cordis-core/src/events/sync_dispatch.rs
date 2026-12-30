@@ -218,15 +218,15 @@ pub(super) trait SyncDispatch<E: EventKey> {
   fn run_traced(bus: &EventBus, scope: &Scope, emitter: &IdPath, arg: &mut Self::Arg<'_>) -> Result<usize, Box<AggregateError>>;
 }
 
-pub(super) struct SyncModeDispatch;
+struct SyncModeDispatch;
 impl SyncModeDispatch {
   #[cold]
   #[inline(never)]
-  pub(super) fn fast_one_err(name: &'static str, err: Result<Box<ErrMsg>, Box<dyn Any + Send>>) -> Box<AggregateError> {
+  fn fast_one_err(name: &'static str, err: Result<Box<ErrMsg>, Box<dyn Any + Send>>) -> Box<AggregateError> {
     EventBus::make_agg_err(name, vec![err.map_or_else(|p| CoreError::from_panic(p, name).to_string(), |e| *e)])
   }
   #[inline(always)]
-  pub(super) fn run_fast_one(name: &'static str, f: impl FnOnce() -> Option<Box<ErrMsg>>) -> Result<(), Box<AggregateError>> {
+  fn run_fast_one(name: &'static str, f: impl FnOnce() -> Option<Box<ErrMsg>>) -> Result<(), Box<AggregateError>> {
     match std::panic::catch_unwind(AssertUnwindSafe(f)) {
       Ok(None) => Ok(()),
       Ok(Some(err)) => Err(Self::fast_one_err(name, Ok(err))),
@@ -357,7 +357,7 @@ impl EventBus {
   }
   #[inline(always)]
   #[allow(clippy::too_many_arguments)]
-  pub(super) fn run_fast_two<const STOPPABLE: bool, F, S>(
+  fn run_fast_two<const STOPPABLE: bool, F, S>(
     name: &'static str, snap_disp_ep: u64, entries: &[Arc<HookEntry>], disp_ep: &AtomicU64, [f0, f1]: &[F; 2], state: &mut S, mut call: impl FnMut(&F, &mut S) -> Option<Box<ErrMsg>>,
     stopped: impl Fn(&S) -> bool,
   ) -> Result<usize, Box<AggregateError>> {
@@ -388,7 +388,7 @@ impl EventBus {
     errs.map_or(Ok(ran), |e| Err(Self::make_agg_err(name, *e)))
   }
   #[inline(always)]
-  pub(super) fn run_fast_auto<const STOPPABLE: bool, P: 'static, F, S>(
+  fn run_fast_auto<const STOPPABLE: bool, P: 'static, F, S>(
     ctx: FastDispatchCtx<'_>, fns: &[F], state: &mut S, allows: impl FnMut(&HookEntry, &S) -> bool, call: impl FnMut(&F, &mut S) -> Option<Box<ErrMsg>>, stopped: impl Fn(&S) -> bool,
   ) -> Result<usize, Box<AggregateError>> {
     if ctx.snap.all_unscoped() {
@@ -398,13 +398,13 @@ impl EventBus {
     }
   }
   #[inline(always)]
-  pub(super) fn run_fast_sync_unscoped<P: 'static>(
+  fn run_fast_sync_unscoped<P: 'static>(
     name: &'static str, snap_disp_ep: u64, entries: &[Arc<HookEntry>], disp_ep: &AtomicU64, fns: &[TypedSyncEmit<P>], payload: &P,
   ) -> Result<usize, Box<AggregateError>> {
     run_unscoped_sync_loop::<false, _, _>(name, snap_disp_ep, entries, disp_ep, fns, |f| f.call(payload))
   }
   #[inline(never)]
-  pub(super) fn run_fast_many<const SCOPED: bool, const STOPPABLE: bool, P: 'static, F, S>(
+  fn run_fast_many<const SCOPED: bool, const STOPPABLE: bool, P: 'static, F, S>(
     ctx: FastDispatchCtx<'_>, fns: &[F], state: &mut S, mut allows: impl FnMut(&HookEntry, &S) -> bool, mut call: impl FnMut(&F, &mut S) -> Option<Box<ErrMsg>>, stopped: impl Fn(&S) -> bool,
   ) -> Result<usize, Box<AggregateError>> {
     let FastDispatchCtx { name, snap, dispose_epoch: bus_disp_ep, scope } = ctx;
@@ -463,13 +463,11 @@ impl EventBus {
     errs.map_or(Ok(len.wrapping_sub(skipped)), |e| Err(Self::make_agg_err(name, *e)))
   }
   #[inline]
-  pub(super) fn run_packed_wild_sync<E: EventKey<Mode = SyncMode>>(entries: &[Arc<HookEntry>], fast: &WildSyncFast, scope: &Scope, payload: &E::Payload) -> Result<usize, Box<AggregateError>> {
+  fn run_packed_wild_sync<E: EventKey<Mode = SyncMode>>(entries: &[Arc<HookEntry>], fast: &WildSyncFast, scope: &Scope, payload: &E::Payload) -> Result<usize, Box<AggregateError>> {
     run_packed_sync_loop::<E>(entries, &fast.scopes, fast.all_unscoped, entries.len(), scope, payload, |_, h, ev, errs| dispatch_wild_slot(h, ev, errs))
   }
   #[inline]
-  pub(super) fn run_packed_merged_sync<E: EventKey<Mode = SyncMode>>(
-    entries: &[Arc<HookEntry>], fast: &MergedSyncFast<E::Payload>, scope: &Scope, payload: &E::Payload,
-  ) -> Result<usize, Box<AggregateError>> {
+  fn run_packed_merged_sync<E: EventKey<Mode = SyncMode>>(entries: &[Arc<HookEntry>], fast: &MergedSyncFast<E::Payload>, scope: &Scope, payload: &E::Payload) -> Result<usize, Box<AggregateError>> {
     run_packed_sync_loop::<E>(entries, &fast.scopes, fast.all_unscoped, fast.steps.len().min(entries.len()), scope, payload, |idx, h, ev, errs| match &fast.steps[idx] {
       MergedSyncStep::Exact(f) => {
         if let Some(err) = f.call(payload) {
@@ -516,7 +514,7 @@ impl EventBus {
   }
   #[cold]
   #[inline(never)]
-  pub(super) fn emit_sync_miss<E: EventKey, D: SyncDispatch<E>>(&self, shard: &EventShard, ctx: &Context, arg: &mut D::Arg<'_>) -> Result<usize, Box<AggregateError>> {
+  fn emit_sync_miss<E: EventKey, D: SyncDispatch<E>>(&self, shard: &EventShard, ctx: &Context, arg: &mut D::Arg<'_>) -> Result<usize, Box<AggregateError>> {
     let scope = &ctx.inner.scope;
     if self.is_traced() {
       return D::run_traced(self, scope, ctx.fiber().ancestor_ids(), arg);
@@ -624,7 +622,7 @@ impl EventBus {
     })
   }
   #[allow(clippy::too_many_arguments)]
-  pub(super) fn run_sync_entries<const TRACED: bool, E: EventKey, A>(
+  fn run_sync_entries<const TRACED: bool, E: EventKey, A>(
     &self, entries: Option<&[Arc<HookEntry>]>, expected: EventListenerKind, scope: &Scope, arg: &mut A, payload_ref: impl Fn(&A) -> &E::Payload, extra_compat: impl Fn(&HookEntry) -> bool,
     mut dispatch: impl FnMut(&HookEntry, &mut A, &mut EventControl) -> Result<(), CoreError>,
   ) -> (Result<EventControl, AggregateError>, Option<TraceOutput>) {

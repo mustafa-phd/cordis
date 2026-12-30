@@ -13,11 +13,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub(super) const WAL_FILE_NAME: &str = "wal";
-pub(super) const WAL_HEADER_LEN: usize = 8;
+const WAL_HEADER_LEN: usize = 8;
 const WAL_WIDTH_PREFIX_MAX_BYTES: usize = 2;
-pub(super) const MAX_HASH_WAL_BYTES: usize = FULL_TILE_BYTES * 2;
-pub(super) const MAX_DATA_WAL_RECORD_BYTES: usize = MAX_DATA_TILE_BYTES + WAL_WIDTH_PREFIX_MAX_BYTES;
-pub(super) const MAX_DATA_WAL_BYTES: usize = MAX_DATA_TILE_BYTES + 64 * 1024;
+const MAX_HASH_WAL_BYTES: usize = FULL_TILE_BYTES * 2;
+const MAX_DATA_WAL_RECORD_BYTES: usize = MAX_DATA_TILE_BYTES + WAL_WIDTH_PREFIX_MAX_BYTES;
+const MAX_DATA_WAL_BYTES: usize = MAX_DATA_TILE_BYTES + 64 * 1024;
 
 #[derive(Deserialize)]
 struct WalRecord<T> {
@@ -64,7 +64,7 @@ pub(super) fn replay_wal<T: DeserializeOwned>(bytes: &[u8], max_rec_bytes: usize
   (out, off)
 }
 
-pub(super) fn validate_data_wal_items(items: &[LedgerEntry]) -> bool {
+fn validate_data_wal_items(items: &[LedgerEntry]) -> bool {
   items.iter().all(|e| e.kind.len() <= DEFAULT_LEDGER_MAX_KIND_BYTES)
 }
 
@@ -239,7 +239,7 @@ pub(super) const DATA_CODEC: TileCodec<LedgerEntry> = TileCodec {
   fold_prefix_digest: fold_data_prefix_digest,
 };
 
-pub(super) fn encode_hash_tile_bytes(hashes: &[Blake3Hash]) -> Vec<u8> {
+fn encode_hash_tile_bytes(hashes: &[Blake3Hash]) -> Vec<u8> {
   let mut bytes = Vec::with_capacity(hashes.len() * TILE_HASH_LEN);
   hashes.iter().for_each(|h| bytes.extend_from_slice(h.as_bytes()));
   bytes
@@ -259,7 +259,7 @@ pub(super) fn wal_rel_for_pdir(pdir: &Path) -> PathBuf {
   pdir.join(WAL_FILE_NAME)
 }
 
-pub(super) fn apply_done_wal<K: Eq + Hash, V: Clone>(map: &mut FxHashMap<K, ActiveTile<V>>, done: DoneWal<K, V>, codec: &TileCodec<V>) {
+fn apply_done_wal<K: Eq + Hash, V: Clone>(map: &mut FxHashMap<K, ActiveTile<V>>, done: DoneWal<K, V>, codec: &TileCodec<V>) {
   if let Some(active) = map.get_mut(&done.key) {
     active.prefix_digest = (codec.fold_prefix_digest)(active.prefix_digest, &done.delta_items);
     let mut next = Vec::with_capacity(active.items.len() + done.delta_items.len());

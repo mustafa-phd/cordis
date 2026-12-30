@@ -83,7 +83,7 @@ impl ExprText {
     buf[..s.len()].copy_from_slice(s.as_bytes());
     Self::Inline(s.len() as u8, buf)
   }
-  pub(super) fn as_str(&self) -> &str {
+  fn as_str(&self) -> &str {
     match self {
       Self::Inline(len, buf) => std::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or(""),
       Self::Heap(s) => s,

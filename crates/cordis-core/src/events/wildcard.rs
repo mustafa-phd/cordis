@@ -38,7 +38,7 @@ impl WildcardKey {
 }
 
 #[inline]
-pub(super) fn next_delim_seg(bytes: &[u8], delim: u8, pos: usize) -> Option<(&[u8], usize)> {
+fn next_delim_seg(bytes: &[u8], delim: u8, pos: usize) -> Option<(&[u8], usize)> {
   if pos == usize::MAX {
     return None;
   }
@@ -50,7 +50,7 @@ pub(super) fn next_delim_seg(bytes: &[u8], delim: u8, pos: usize) -> Option<(&[u
   Some((&bytes[pos..end], next))
 }
 
-pub(super) fn matches_delimited(delim: u8, segments: &[WildcardSeg], name: &str) -> bool {
+fn matches_delimited(delim: u8, segments: &[WildcardSeg], name: &str) -> bool {
   let bytes = name.as_bytes();
   if bytes.is_empty() || (!bytes.contains(&delim) && bytes.iter().any(|b| matches!(b, b'.' | b'/' | b':'))) {
     return false;
@@ -129,15 +129,15 @@ pub(super) fn parse_wildcard_pattern(pattern: &str) -> Result<WildcardKey, CoreE
   Ok(WildcardKey::Delimited { delim: d, segments: Arc::from(segments), pattern: canonical })
 }
 
-pub(super) const DELIMS: [u8; 3] = *b"./:";
-pub(super) const fn delim_idx(delim: u8) -> usize {
+const DELIMS: [u8; 3] = *b"./:";
+const fn delim_idx(delim: u8) -> usize {
   match delim {
     b'.' => 0,
     b'/' => 1,
     _ => 2,
   }
 }
-pub(super) const fn wild_seg_shard(delim: u8, h: u64) -> usize {
+const fn wild_seg_shard(delim: u8, h: u64) -> usize {
   let mixed = (h ^ (delim as u64).wrapping_mul(HASH_GOLDEN_RATIO)).wrapping_mul(FAST_HASH_K);
   ((mixed ^ (mixed >> 32)) as usize) & (WILD_PREFIX_SHARDS - 1)
 }
@@ -150,26 +150,24 @@ pub(super) enum WildIndexKind {
   Prefix(usize, Arc<str>),
   Other(usize),
 }
-pub(super) fn classify_wild(delim: u8, segments: &[WildcardSeg]) -> WildIndexKind {
+fn classify_wild(delim: u8, segments: &[WildcardSeg]) -> WildIndexKind {
   if let Some(WildcardSeg::Literal(l)) = segments.first() { WildIndexKind::Prefix(wild_seg_shard(delim, hash_str_const(l)), Arc::clone(l)) } else { WildIndexKind::Other(delim_idx(delim)) }
 }
 
 #[inline]
-pub(super) fn visit_wild_pats(pats: &[WildPat], delim: u8, name: &str, f: &mut impl FnMut(usize, &Arc<str>, &Arc<[Arc<HookEntry>]>) -> bool) -> bool {
+fn visit_wild_pats(pats: &[WildPat], delim: u8, name: &str, f: &mut impl FnMut(usize, &Arc<str>, &Arc<[Arc<HookEntry>]>) -> bool) -> bool {
   pats.iter().any(|p| p.0 == delim && !p.3.is_empty() && matches_delimited(p.0, &p.1, name) && f(p.1.len(), &p.2, &p.3))
 }
-pub(super) fn upsert_wild_pat(vec: &mut Vec<WildPat>, delim: u8, segments: &Arc<[WildcardSeg]>, pattern: &Arc<str>, entries: Arc<[Arc<HookEntry>]>) -> bool {
+fn upsert_wild_pat(vec: &mut Vec<WildPat>, delim: u8, segments: &Arc<[WildcardSeg]>, pattern: &Arc<str>, entries: Arc<[Arc<HookEntry>]>) -> bool {
   match vec.iter_mut().find(|p| p.0 == delim && p.1.as_ref() == segments.as_ref()) {
     Some(p) => (p.3 = entries, false).1,
     None => (vec.push((delim, Arc::clone(segments), Arc::clone(pattern), entries)), true).1,
   }
 }
-pub(super) fn remove_wild_pat(vec: &mut Vec<WildPat>, delim: u8, segments: &[WildcardSeg]) -> bool {
+fn remove_wild_pat(vec: &mut Vec<WildPat>, delim: u8, segments: &[WildcardSeg]) -> bool {
   vec.iter().position(|p| p.0 == delim && p.1.as_ref() == segments).is_some_and(|pos| (vec.swap_remove(pos), true).1)
 }
-pub(super) fn update_seg_map<K: Eq + Hash>(
-  map: &mut FastMap<K, Arc<[WildPat]>>, key: K, delim: u8, segments: &Arc<[WildcardSeg]>, pattern: &Arc<str>, entries: Option<Arc<[Arc<HookEntry>]>>,
-) -> isize {
+fn update_seg_map<K: Eq + Hash>(map: &mut FastMap<K, Arc<[WildPat]>>, key: K, delim: u8, segments: &Arc<[WildcardSeg]>, pattern: &Arc<str>, entries: Option<Arc<[Arc<HookEntry>]>>) -> isize {
   match entries {
     Some(es) => {
       let mut vec = map.get(&key).map_or_else(|| Vec::with_capacity(1), |s| s.to_vec());
@@ -375,7 +373,7 @@ impl WildcardRegistry {
       None => first.map(|f| f.2),
     }
   }
-  pub(super) fn resolve_for(&self, name: &str, sync_only: bool) -> Option<Arc<[Arc<HookEntry>]>> {
+  fn resolve_for(&self, name: &str, sync_only: bool) -> Option<Arc<[Arc<HookEntry>]>> {
     let matched = self.matching_entries(name)?;
     if !sync_only || matched.iter().all(|h| (h.handler.wild_bits() & 1) != 0) {
       return Some(matched);
@@ -385,7 +383,7 @@ impl WildcardRegistry {
   }
   #[cold]
   #[inline(never)]
-  pub(super) fn flush_dirty(&self) {
+  fn flush_dirty(&self) {
     let mut drops = WildDrops::default();
     {
       let mut st = lock(&self.state);
@@ -435,7 +433,7 @@ impl WildcardRegistry {
     }
     drop(drops);
   }
-  pub(super) fn invalidate_after_remove(&self, st: &mut WildcardState, drops: &mut WildDrops) {
+  fn invalidate_after_remove(&self, st: &mut WildcardState, drops: &mut WildDrops) {
     if !st.buckets.is_empty() {
       return self.mark_dirty();
     }
@@ -472,7 +470,7 @@ impl WildcardRegistry {
   }
   #[cold]
   #[inline(never)]
-  pub(super) fn populate_resolved(&self, cache: &WildCacheShard, ep: u64, name: &str, sync_only: bool) -> Option<Arc<WildCachedEntry>> {
+  fn populate_resolved(&self, cache: &WildCacheShard, ep: u64, name: &str, sync_only: bool) -> Option<Arc<WildCachedEntry>> {
     let resolved = self.resolve_for(name, sync_only).map(|es| Arc::new(WildCachedEntry::new(es, sync_only)));
     if self.epoch_for(sync_only) != ep {
       return resolved;
