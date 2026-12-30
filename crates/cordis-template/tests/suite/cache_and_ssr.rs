@@ -3977,16 +3977,31 @@ fn wave43b_csp_nonce_compile_ops_dollar_nonce_and_service_render() {
   assert!(out.contains(r#"<meta data-n="abc123XYZ_-" data-fm="abc123XYZ_-" data-has="yes">"#), "$nonce binding failed: {out}");
   assert!(out.contains("<script>untrusted()</script><style>.x{}</style>"), "@html must never receive auto-nonce: {out}");
 
-  // 2. Absent, disabled, or invalid nonce emits no nonce attrs and evaluates $nonce to null.
+  // 2. Disabled without nonce emits no nonce attrs and evaluates $nonce to null;
+  //    explicit valid nonce under Disabled is honored; missing/invalid nonces fail closed.
+  let out_disabled = render_to_string(&rt, &p, &RenderContext::new().with_options(RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled))).unwrap();
+  assert!(out_disabled.contains("<style>.a{color:red}</style><script>boot()</script>"), "unexpected nonce emitted: {out_disabled}");
+  assert!(out_disabled.contains(r#"<meta data-n="" data-fm="" data-has="no">"#), "$nonce should be null: {out_disabled}");
+
+  let out_explicit_disabled =
+    render_to_string(&rt, &p, &RenderContext::new().with_options(RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled).with_nonce("explicit_valid_nonce"))).unwrap();
+  assert!(
+    out_explicit_disabled.contains(r#"<style nonce="explicit_valid_nonce">.a{color:red}</style><script nonce="explicit_valid_nonce">boot()</script>"#),
+    "explicit nonce under Disabled must be honored: {out_explicit_disabled}"
+  );
+  assert!(
+    out_explicit_disabled.contains(r#"<meta data-n="explicit_valid_nonce" data-fm="explicit_valid_nonce" data-has="yes">"#),
+    "$nonce should evaluate explicit valid nonce: {out_explicit_disabled}"
+  );
+
   for bad_opts in [
-    RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled),
-    RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled).with_nonce("static_should_be_ignored"),
+    RenderOptions::default(),
     RenderOptions::default().with_nonce("\" onclick=\"alert(1)"),
     RenderOptions::default().with_nonce(""),
+    RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled).with_nonce("\" onclick=\"alert(1)"),
+    RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled).with_nonce(""),
   ] {
-    let out_none = render_to_string(&rt, &p, &RenderContext::new().with_options(bad_opts)).unwrap();
-    assert!(out_none.contains("<style>.a{color:red}</style><script>boot()</script>"), "unexpected nonce emitted: {out_none}");
-    assert!(out_none.contains(r#"<meta data-n="" data-fm="" data-has="no">"#), "$nonce should be null: {out_none}");
+    assert!(render_to_string(&rt, &p, &RenderContext::new().with_options(bad_opts)).is_err(), "missing or invalid CSP nonce must fail closed");
   }
 
   // 3. $nonce is read-only and cannot be bound in frontmatter or #each.
@@ -4139,4 +4154,96 @@ async fn wave43b_csp_nonce_http_buffered_inline_and_streaming_routes() {
     assert_eq!(body, "<script>ok()</script><p>no</p>", "route {path}");
   }
   dctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn unified_csp_nonce_cancellation_and_typed_template_chunks() {
+  use cordis_ssr::{NoncePolicy, RenderOptions, StreamingMode};
+  use futures_util::StreamExt;
+  use std::sync::atomic::AtomicBool;
+
+  // 1. Fail-closed missing & invalid nonces across render_to_string, render_to_string_async, render_stream, and TemplateService.
+  let script_tpl = compile(r#"<script>a()</script><p>{$nonce}</p>"#);
+  let missing_ctx = RenderContext::new().with_options(RenderOptions::new()); // PerRequest, nonce: None
+  assert!(cordis_template::render_to_string(&script_tpl, &HashMap::new(), &missing_ctx).is_err());
+  assert!(cordis_template::render_to_string_async(&script_tpl, &HashMap::new(), &missing_ctx).await.is_err());
+  assert!(cordis_template::render_stream(&script_tpl, &HashMap::new(), &missing_ctx).is_err());
+
+  let invalid_per_req = RenderContext::new().with_options(RenderOptions::new().with_nonce("bad nonce!"));
+  let invalid_disabled = RenderContext::new().with_options(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_nonce("bad nonce!"));
+  for ctx in [&invalid_per_req, &invalid_disabled] {
+    assert!(cordis_template::render_to_string(&script_tpl, &HashMap::new(), ctx).is_err());
+    assert!(cordis_template::render_to_string_async(&script_tpl, &HashMap::new(), ctx).await.is_err());
+    assert!(cordis_template::render_stream(&script_tpl, &HashMap::new(), ctx).is_err());
+  }
+
+  // Explicit valid nonce under NoncePolicy::Disabled is honored consistently.
+  let explicit_disabled = RenderContext::new().with_options(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_nonce("exp-123"));
+  let exp_sync = cordis_template::render_to_string(&script_tpl, &HashMap::new(), &explicit_disabled).unwrap();
+  assert_eq!(exp_sync, r#"<script nonce="exp-123">a()</script><p>exp-123</p>"#);
+  let mut exp_stream = cordis_template::render_stream(&script_tpl, &HashMap::new(), &explicit_disabled).unwrap();
+  let mut exp_stream_out = String::new();
+  while let Some(c) = exp_stream.next().await {
+    exp_stream_out.push_str(&c.unwrap());
+  }
+  assert_eq!(exp_stream_out, exp_sync);
+
+  // TemplateService::render rejects invalid generated nonce in both bootstrap and non-bootstrap paths.
+  for with_boot in [false, true] {
+    let mut ro = RenderOptions::new().with_nonce_generator(|| Ok("bad nonce!".into()));
+    if with_boot {
+      ro = ro.with_bootstrap_modules(["/boot.js"]);
+    }
+    let svc = TemplateService::with_config(TemplateConfig { render_options: ro, ..Default::default() });
+    svc.register_template("p.cordis", "<script>x()</script>").unwrap();
+    assert!(svc.render("p.cordis", &HashMap::new()).is_err(), "bootstrap={with_boot} must fail closed on invalid nonce");
+  }
+
+  // 2. Conditional nonce attribute in scan_html_attrs produces no duplicate nonce; rawtext/noscript suppress nonce while <svg><script> and <template><script> receive nonce.
+  let cond_tpl =
+    compile(r#"<script {#if props.c}nonce="custom"{/if}>go()</script><textarea><script>ta()</script></textarea><noscript><script>ns()</script></noscript><svg><script>svg()</script></svg>"#);
+  let valid_ctx = RenderContext::new().with_options(RenderOptions::new().with_nonce("req-n"));
+  let mut props_true = HashMap::new();
+  props_true.insert("c".into(), TemplateValue::Bool(true));
+  let out_true = cordis_template::render_to_string(&cond_tpl, &props_true, &valid_ctx).unwrap();
+  assert_eq!(out_true, r#"<script nonce="custom">go()</script><textarea><script>ta()</script></textarea><noscript><script>ns()</script></noscript><svg><script nonce="req-n">svg()</script></svg>"#);
+  assert_eq!(out_true.matches("nonce=").count(), 2, "no duplicate nonce: {out_true}");
+
+  // 3. Pre-cancelled flag fails immediately in render_to_string and render_stream with VmErrorKind::Cancelled.
+  let cancelled = Arc::new(AtomicBool::new(true));
+  let cancel_ctx = RenderContext::new().with_cancel_flag(Arc::clone(&cancelled));
+  let simple_tpl = compile("<div>hello</div>");
+  assert!(matches!(cordis_template::render_to_string(&simple_tpl, &HashMap::new(), &cancel_ctx), Err(TemplateError::Vm { kind: cordis_template::VmErrorKind::Cancelled, .. })));
+  assert!(matches!(cordis_template::render_stream(&simple_tpl, &HashMap::new(), &cancel_ctx), Err(TemplateError::Vm { kind: cordis_template::VmErrorKind::Cancelled, .. })));
+
+  // 4. Typed template chunks: clean template renders identically across sync/bootstrap/OOO/InOrder; dirty {@html} with </template> is escaped in streaming suspense.
+  let clean_tpl = compile(r#"<main><div {#if props.on}class="on"{/if}><h1>{props.title}</h1><slot name="feed"><em>loading</em></slot></div></main>"#);
+  let mut props = HashMap::new();
+  props.insert("on".into(), TemplateValue::Bool(true));
+  props.insert("title".into(), TemplateValue::String("Hello <World>".into()));
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let rc =
+      RenderContext::new().with_options(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(mode)).with_async_slot("feed", || async { Ok("<p>async-ok</p>".into()) });
+    let mut s = cordis_template::render_stream(&clean_tpl, &props, &rc).unwrap();
+    let mut out = String::new();
+    while let Some(c) = s.next().await {
+      out.push_str(&c.unwrap());
+    }
+    assert!(out.contains(r#"<div class="on"><h1>Hello &lt;World&gt;</h1>"#), "{mode:?}: {out}");
+    assert!(out.contains("<p>async-ok</p>"), "{mode:?}: {out}");
+  }
+
+  // Dirty template with {@html} containing </template> inside a slot fallback is safely escaped in OOO streaming.
+  let dirty_tpl = compile(r#"<section><slot name="s">{@html props.raw}</slot></section>"#);
+  let mut dirty_props = HashMap::new();
+  dirty_props.insert("raw".into(), TemplateValue::String("<span>ok</template><script>bad()</script></span>".into()));
+  let dirty_rc = RenderContext::new().with_options(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled)).with_async_slot("s", || async { Ok("<b>resolved</template></b>".into()) });
+  let mut ds = cordis_template::render_stream(&dirty_tpl, &dirty_props, &dirty_rc).unwrap();
+  let mut dout = String::new();
+  while let Some(c) = ds.next().await {
+    dout.push_str(&c.unwrap());
+  }
+  let (_, after_c0) = dout.split_once(r#"<template id="cordis-c-0" data-cordis-c="0">"#).expect("c0 open");
+  let (c0_body, _) = after_c0.split_once("</template>").expect("c0 close");
+  assert!(!c0_body.contains("</template>"), "resolved slot broke out of template: {c0_body}");
 }

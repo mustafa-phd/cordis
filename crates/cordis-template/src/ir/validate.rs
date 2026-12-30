@@ -3,7 +3,7 @@ use super::{
   check_max, depth_err,
 };
 use crate::error::TemplateError;
-use cordis_ssr::TemplateValue;
+use cordis_ssr::{TemplateChunkFlags, TemplateValue, scan_clean_html_chunk};
 use std::collections::HashSet;
 
 impl ExecProgram {
@@ -52,7 +52,7 @@ impl ExecProgram {
       SimpleRef::PropField(pid, _) => self.check_prop(pid),
     }
   }
-  pub(super) fn validate_decoded(&self, fm_slots: u32, max_depth: Option<usize>) -> Result<(InlineSummary, usize), TemplateError> {
+  pub(super) fn validate_decoded(&self, fm_slots: u32, max_depth: Option<usize>) -> Result<(InlineSummary, usize, TemplateChunkFlags), TemplateError> {
     let depth_limit = max_depth.unwrap_or(usize::MAX);
     check_max(self.expr_instrs.len() <= MAX_EXPR_INSTRS, || format!("compiled expression bytecode length {} exceeds maximum of {MAX_EXPR_INSTRS}", self.expr_instrs.len()))?;
     check_max(self.expr_progs.len() <= MAX_EXPR_NODES, || format!("expression program count {} exceeds maximum of {MAX_EXPR_NODES}", self.expr_progs.len()))?;
@@ -166,9 +166,12 @@ impl ExecProgram {
       visited_ops: usize,
       summary: InlineSummary,
       est: usize,
+      chunk_clean: bool,
+      in_tag: bool,
+      quote: u8,
     }
     impl WalkState<'_> {
-      fn walk_range(&mut self, range: OpRange, depth: usize, in_batch: bool) -> Result<(), TemplateError> {
+      fn walk_range(&mut self, range: OpRange, depth: usize, in_batch: bool, track_html: bool) -> Result<(), TemplateError> {
         if depth > self.max_depth {
           return Err(depth_err(self.max_depth));
         }
@@ -183,28 +186,40 @@ impl ExecProgram {
             ExecOp::StaticHtml(sp) => {
               self.prog.check_str_span(sp)?;
               self.est = self.est.saturating_add(sp.1 as usize);
+              if track_html && self.chunk_clean && !scan_clean_html_chunk(self.prog.pool_str(sp), &mut self.in_tag, &mut self.quote) {
+                self.chunk_clean = false;
+              }
             }
             ExecOp::CspNonceAttr => self.est = self.est.saturating_add(40),
-            ExecOp::WriteLocalField { slot, field, span, .. } => {
+            ExecOp::WriteLocalField { slot, field, ctx, span } => {
               check_max(slot < self.prog.max_slots, || format!("local slot {slot} out of bounds ({})", self.prog.max_slots))?;
               self.prog.check_str_span(field)?;
               self.prog.check_span(span)?;
               self.est = self.est.saturating_add(32);
+              if track_html && ctx.is_none() {
+                self.chunk_clean = false;
+              }
             }
-            ExecOp::WriteRef { target, span, .. } => {
+            ExecOp::WriteRef { target, ctx, span } => {
               self.prog.check_sref(target)?;
               self.prog.check_span(span)?;
               self.est = self.est.saturating_add(32);
+              if track_html && ctx.is_none() {
+                self.chunk_clean = false;
+              }
             }
-            ExecOp::WriteLocalAddInt { slot, fallback_prog, span, .. } => {
+            ExecOp::WriteLocalAddInt { slot, fallback_prog, ctx, span, .. } => {
               check_max(slot < self.prog.max_slots, || format!("local slot {slot} out of bounds ({})", self.prog.max_slots))?;
               self.prog.check_expr(fallback_prog)?;
               self.prog.check_span(span)?;
               self.est = self.est.saturating_add(32);
+              if track_html && ctx.is_none() {
+                self.chunk_clean = false;
+              }
             }
             ExecOp::WriteLocalFieldTernary(idx) => {
               check_max((idx as usize) < self.prog.ternaries.len(), || format!("ternary index {idx} out of bounds (len {})", self.prog.ternaries.len()))?;
-              let (slot, field, then_prog, else_prog, then_str, else_str, _, _, span) = self.prog.ternaries[idx as usize];
+              let (slot, field, then_prog, else_prog, then_str, else_str, _, ctx, span) = self.prog.ternaries[idx as usize];
               check_max(slot < self.prog.max_slots, || format!("local slot {slot} out of bounds ({})", self.prog.max_slots))?;
               self.prog.check_str_span(field)?;
               self.prog.check_expr(then_prog)?;
@@ -213,30 +228,46 @@ impl ExecProgram {
               self.prog.check_str_span(else_str)?;
               self.prog.check_span(span)?;
               self.est = self.est.saturating_add(32);
+              if track_html && ctx.is_none() {
+                self.chunk_clean = false;
+              }
             }
-            ExecOp::WriteExpr { prog_idx, span, .. } => {
+            ExecOp::WriteExpr { prog_idx, ctx, span } => {
               self.prog.check_expr(prog_idx)?;
               self.prog.check_span(span)?;
               self.est = self.est.saturating_add(32);
+              if track_html && ctx.is_none() {
+                self.chunk_clean = false;
+              }
             }
             ExecOp::BatchRun(idx) => {
               check_max(!in_batch, || "nested BatchRun op is not allowed".into())?;
               check_max((idx as usize) < self.prog.batches.len(), || format!("batch index {idx} out of bounds (len {})", self.prog.batches.len()))?;
               let (br, batch) = self.prog.batches[idx as usize];
               check_max(batch.straight_line, || "BatchRun must be marked straight-line".into())?;
-              self.walk_range(br, depth, true)?;
+              self.walk_range(br, depth, true, track_html)?;
               self.prog.verify_batch(br, batch)?;
             }
             ExecOp::Cond(idx) => {
               check_max((idx as usize) < self.prog.conds.len(), || format!("cond index {idx} out of bounds (len {})", self.prog.conds.len()))?;
               let (branches, else_range, default_span) = &self.prog.conds[idx as usize];
               self.prog.check_span(*default_span)?;
+              let saved = (self.in_tag, self.quote);
               for &(cprog, sp, brange) in branches {
                 self.prog.check_expr(cprog)?;
                 self.prog.check_span(sp)?;
-                self.walk_range(brange, depth + 1, false)?;
+                (self.in_tag, self.quote) = saved;
+                self.walk_range(brange, depth + 1, false, track_html)?;
+                if track_html && (self.in_tag, self.quote) != saved {
+                  self.chunk_clean = false;
+                }
               }
-              self.walk_range(*else_range, depth + 1, false)?;
+              (self.in_tag, self.quote) = saved;
+              self.walk_range(*else_range, depth + 1, false, track_html)?;
+              if track_html && (self.in_tag, self.quote) != saved {
+                self.chunk_clean = false;
+              }
+              (self.in_tag, self.quote) = saved;
             }
             ExecOp::Loop(idx) => {
               self.summary.1 = true;
@@ -249,16 +280,25 @@ impl ExecProgram {
               if let Some(is) = index_slot {
                 check_max(is < max_slot && is < self.prog.max_slots, || format!("loop index_slot {is} out of bounds (max {max_slot})"))?;
               }
-              self.walk_range(body, depth + 1, false)?;
+              let saved = (self.in_tag, self.quote);
+              self.walk_range(body, depth + 1, false, track_html)?;
+              if track_html && (self.in_tag, self.quote) != saved {
+                self.chunk_clean = false;
+              }
               self.prog.verify_batch(body, batch)?;
-              self.walk_range(else_range, depth + 1, false)?;
+              (self.in_tag, self.quote) = saved;
+              self.walk_range(else_range, depth + 1, false, track_html)?;
+              if track_html && (self.in_tag, self.quote) != saved {
+                self.chunk_clean = false;
+              }
+              (self.in_tag, self.quote) = saved;
             }
             ExecOp::SanitizedAttr(idx) => {
               check_max((idx as usize) < self.prog.sanitized.len(), || format!("sanitized index {idx} out of bounds (len {})", self.prog.sanitized.len()))?;
               let (_, parts, span) = self.prog.sanitized[idx as usize];
               self.prog.check_span(span)?;
               self.est = self.est.saturating_add(32);
-              self.walk_range(parts, depth + 1, false)?;
+              self.walk_range(parts, depth + 1, false, false)?;
             }
             ExecOp::GuardedAttr(idx) => {
               check_max((idx as usize) < self.prog.guarded.len(), || format!("guarded index {idx} out of bounds (len {})", self.prog.guarded.len()))?;
@@ -268,7 +308,7 @@ impl ExecProgram {
               self.est = self.est.saturating_add((pq.1 as usize).saturating_add(1));
               match target {
                 GuardedTarget::Ref(r) => self.prog.check_sref(r)?,
-                GuardedTarget::Parts(parts) => self.walk_range(parts, depth + 1, false)?,
+                GuardedTarget::Parts(parts) => self.walk_range(parts, depth + 1, false, false)?,
               }
             }
             ExecOp::SlotOutlet(idx) => {
@@ -277,7 +317,16 @@ impl ExecProgram {
               if let Some(n) = name {
                 self.prog.check_str_span(n)?;
               }
-              self.walk_range(fallback, depth + 1, false)?;
+              let saved = (self.in_tag, self.quote);
+              if track_html && (self.in_tag || self.quote != 0) {
+                self.chunk_clean = false;
+              }
+              (self.in_tag, self.quote) = (false, 0);
+              self.walk_range(fallback, depth + 1, false, track_html)?;
+              if track_html && (self.in_tag || self.quote != 0) {
+                self.chunk_clean = false;
+              }
+              (self.in_tag, self.quote) = saved;
             }
             ExecOp::ComponentCall(idx) => {
               self.summary.2 = true;
@@ -305,11 +354,20 @@ impl ExecProgram {
                   check_max((i as usize) < comp.props.len(), || format!("component prop_order index {i} out of bounds (len {})", comp.props.len()))?;
                 }
               }
+              let saved = (self.in_tag, self.quote);
+              if track_html && (self.in_tag || self.quote != 0) {
+                self.chunk_clean = false;
+              }
               for &(sname, srange, sbatch) in &comp.slots {
                 self.prog.check_str_span(sname)?;
-                self.walk_range(srange, depth + 1, false)?;
+                (self.in_tag, self.quote) = (false, 0);
+                self.walk_range(srange, depth + 1, false, track_html)?;
+                if track_html && (self.in_tag || self.quote != 0) {
+                  self.chunk_clean = false;
+                }
                 self.prog.verify_batch(srange, sbatch)?;
               }
+              (self.in_tag, self.quote) = saved;
             }
           }
         }
@@ -323,8 +381,11 @@ impl ExecProgram {
       visited_ops: 0,
       summary: (has_host_call, false, false, self.fm_bindings.len().saturating_add(self.expr_progs.len())),
       est: expr_lit_bytes,
+      chunk_clean: true,
+      in_tag: false,
+      quote: 0,
     };
-    ws.walk_range(self.root_range, 0, false)?;
+    ws.walk_range(self.root_range, 0, false, true)?;
     self.verify_batch(self.root_range, self.root_batch)?;
     if self.single_use_slots {
       check_max(self.loops.is_empty(), || "single_use_slots cannot be true when loops are present".into())?;
@@ -338,6 +399,7 @@ impl ExecProgram {
         }
       }
     }
-    Ok((ws.summary, ws.est.max(64)))
+    let chunk_flags = if ws.chunk_clean && !ws.in_tag && ws.quote == 0 { TemplateChunkFlags::CLEAN } else { TemplateChunkFlags::EMPTY };
+    Ok((ws.summary, ws.est.max(64), chunk_flags))
   }
 }

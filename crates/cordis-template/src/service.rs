@@ -7,14 +7,14 @@ use crate::{
   },
   compiler::TemplateCompiler,
   error::TemplateError,
-  eval::{EvalCtx, check_not_cancelled, eval_to_string, validated_nonce},
+  eval::{EvalCtx, check_not_cancelled, eval_to_chunk, notify_ssr_err},
   ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_MAX_SOURCE_BYTES, HostEntry, HostRegistry, VmLimits},
   render::{RenderContext, SERVICE_TEMPLATE_SLOT_RESOLVER, TemplateSlotResolverService, TemplateStream, render_raw_via_ssr_sync, render_stream},
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use cordis_core::{CallableService, Component, Context as CordisContext, CoreError, EffectOutput, Scoped, Service, lock};
 use cordis_integrity::Blake3Hash;
-use cordis_ssr::{RenderHead, RenderOptions, TemplateValue};
+use cordis_ssr::{RenderHead, RenderOptions, TemplateChunkFlags, TemplateValue};
 use serde::{Deserialize, Serialize};
 use std::{
   collections::HashMap,
@@ -411,7 +411,7 @@ impl TemplateService {
   #[inline]
   fn eval_entry_with_limits(
     &self, (entry, namespace): (&ResolvedEntry, Option<&Path>), props: &HashMap<String, TemplateValue>, limits: VmLimits, cancel: Option<&Arc<AtomicBool>>, opts: &RenderOptions, nonce: Option<&str>,
-  ) -> Result<String, TemplateError> {
+  ) -> Result<(String, TemplateChunkFlags), TemplateError> {
     let hosts_guard = entry.has_host_call.then(|| self.hosts.load());
     let scoped_hosts_arc = entry.has_host_call.then(|| self.load_scoped_hosts(namespace)).flatten();
     let (components, hosts, scoped_hosts, max_component_depth, max_output_bytes) =
@@ -432,8 +432,9 @@ impl TemplateService {
       cancel,
       abort: None,
       nonce,
+      require_nonce: false,
     };
-    eval_to_string(&entry.tpl, props, &ctx, opts)
+    eval_to_chunk(&entry.tpl, props, &ctx, opts)
   }
   #[inline]
   fn render_buffered(
@@ -444,13 +445,14 @@ impl TemplateService {
     TemplateCache::with_resolved_entry(&self.cache, &self.resolved, path, namespace, |entry| {
       if self.cfg.render_options.has_bootstrap() {
         let opts = self.request_opts()?;
-        let html = self.eval_entry_with_limits((entry, namespace), props, self.cfg.limits, cancel, &opts, validated_nonce(&opts))?;
-        let html = render_raw_via_ssr_sync(html, &opts)?;
+        let nonce = opts.validate_nonce().map_err(|e| notify_ssr_err(&opts, e))?;
+        let (html, flags) = self.eval_entry_with_limits((entry, namespace), props, self.cfg.limits, cancel, &opts, nonce)?;
+        let html = render_raw_via_ssr_sync(html, flags, &opts)?;
         let link_headers = opts.response.header_values("link");
         return Ok(TemplateResponse { digest: entry.tpl.hash, html, nonce: opts.nonce, link_headers });
       }
       let nonce = self.cfg.render_options.try_resolve_nonce().map_err(|e| TemplateError::Render(e.to_string()))?;
-      let html = self.eval_entry_with_limits((entry, namespace), props, self.cfg.limits, cancel, &self.cfg.render_options, nonce.as_deref())?;
+      let (html, _) = self.eval_entry_with_limits((entry, namespace), props, self.cfg.limits, cancel, &self.cfg.render_options, nonce.as_deref())?;
       Ok(TemplateResponse { digest: entry.tpl.hash, html, nonce, link_headers: Vec::new() })
     })
   }
@@ -537,13 +539,13 @@ impl TemplateService {
     let props = input.props;
     let ((digest, seg_buf), rc) =
       Self::spawn_resolve_and_eval_with_scope(scope.clone(), (path, ns), opts.clone(), slots_active.then_some(resolver).flatten(), Some(Arc::clone(&cancel)), enter_blocking, move |tpl, rc| {
-        Ok((tpl.hash, eval_root(tpl, &props, &rc.eval_ctx(), slots_active)?))
+        Ok((tpl.hash, eval_root(tpl, &props, &rc.eval_ctx()?, slots_active)?))
       })
       .await?;
     let head_fut = collect_head_nodes(&input.path, head.as_ref(), page_title, &opts, Some(&cancel));
-    let (body_html, nodes) = futures_util::future::try_join(resolve_async_segments_body(seg_buf, &rc), head_fut).await?;
+    let ((body_html, body_flags), nodes) = futures_util::future::try_join(resolve_async_segments_body(seg_buf, &rc), head_fut).await?;
     let final_opts = rc.options;
-    let html = finish_html_with_head(body_html, nodes, &final_opts, Some(&cancel)).await?;
+    let html = finish_html_with_head(body_html, body_flags, nodes, &final_opts, Some(&cancel)).await?;
     drop(permit);
     let link_headers = final_opts.response.header_values("link");
     Ok(TemplateResponse { digest, html, nonce: final_opts.nonce, link_headers })
@@ -562,8 +564,9 @@ impl TemplateService {
     let Some(entry) = (!self.cfg.render_options.has_bootstrap()).then(|| self.resolved.get(&normalize_path_cow(path), namespace).filter(|e| e.is_inline_safe())).flatten() else { return Ok(None) };
     let inline_limits = VmLimits { max_fuel: self.cfg.limits.max_fuel.min(1024), max_allocations: self.cfg.limits.max_allocations.min(32 * 1024), ..self.cfg.limits };
     let opts = self.request_opts()?;
-    match self.eval_entry_with_limits((&entry, namespace), props, inline_limits, None, &opts, validated_nonce(&opts)) {
-      Ok(html) => Ok(Some((html, opts))),
+    let nonce = opts.validate_nonce().map_err(|e| notify_ssr_err(&opts, e))?;
+    match self.eval_entry_with_limits((&entry, namespace), props, inline_limits, None, &opts, nonce) {
+      Ok((html, _)) => Ok(Some((html, opts))),
       Err(TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit }, .. }) if limit < self.cfg.limits.max_fuel => Ok(None),
       Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit }, .. }) if limit < self.cfg.limits.max_allocations => Ok(None),
       Err(e) => Err(e),

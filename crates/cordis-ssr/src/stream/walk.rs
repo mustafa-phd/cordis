@@ -3,7 +3,7 @@ use crate::{
   error::SsrError,
   escape::{write_attr, write_escaped_attr, write_escaped_text},
   head::{AttrCollector, HeadCollector, HeadKeySet},
-  html::{Attrs, ClientDirective, Html, Island},
+  html::{Attrs, ClientDirective, Html, Island, TemplateChunkFlags},
   http::is_same_origin_path,
   sanitize::{AttrKind, TagFlags, classify_attr, has_ascii_prefix, is_blocked_fragment_id, sanitize_style_attr, sanitize_url_slice, visit_sanitized_srcset_attr},
   scan::{Html5Scanner, TemplateScanState},
@@ -40,7 +40,7 @@ pub(super) fn shell_bytes(s: &HeadShell) -> usize {
   s.0.as_ref().map_or(0, String::len).saturating_add(s.1.map_or(0, |t| t.len() + 3))
 }
 pub(super) fn segs_bytes(segs: &[Seg]) -> usize {
-  segs.iter().map(|s| if let Seg::Html(h) = s { h.len() } else { 0 }).fold(0usize, usize::saturating_add)
+  segs.iter().map(|s| if let Seg::Html(h) | Seg::CleanHtml(h) = s { h.len() } else { 0 }).fold(0usize, usize::saturating_add)
 }
 fn take_prefix_keeping_cap(out: &mut String) -> String {
   if out.capacity() >= 512 && out.len().saturating_mul(4) <= out.capacity() {
@@ -51,10 +51,11 @@ fn take_prefix_keeping_cap(out: &mut String) -> String {
     std::mem::take(out)
   }
 }
-fn push_seg(segs: &mut Vec<Seg>, out: &mut String, seg: Seg, budget: &mut WalkBudget) {
+fn push_seg(segs: &mut Vec<Seg>, out: &mut String, seg: Seg, budget: &mut WalkBudget, clean: bool) {
   if !out.is_empty() {
     budget.set_base_bytes(budget.base_bytes.saturating_add(out.len()));
-    segs.push(Seg::Html(take_prefix_keeping_cap(out)));
+    let prefix = take_prefix_keeping_cap(out);
+    segs.push(if clean { Seg::CleanHtml(prefix) } else { Seg::Html(prefix) });
   }
   segs.push(seg);
 }
@@ -84,9 +85,10 @@ fn push_defer(v: &mut Vec<PendItem>, nid: &mut u64, key: Cow<'static, str>, fut:
   v.push((id, PendKind::Deferred(key, fut)));
   Some(id)
 }
-pub(super) fn take_single_html(mut segs: Vec<Seg>) -> Result<String, Vec<Seg>> {
+pub(super) fn take_single_html_tagged(mut segs: Vec<Seg>) -> Result<(String, bool), Vec<Seg>> {
   match segs.as_slice() {
-    [Seg::Html(_)] => Ok(if let Some(Seg::Html(h)) = segs.pop() { h } else { String::new() }),
+    [Seg::Html(_)] => Ok((if let Some(Seg::Html(h)) = segs.pop() { h } else { String::new() }, false)),
+    [Seg::CleanHtml(_)] => Ok((if let Some(Seg::CleanHtml(h)) = segs.pop() { h } else { String::new() }, true)),
     _ => Err(segs),
   }
 }
@@ -123,6 +125,7 @@ enum Frame {
 }
 pub(super) enum Seg {
   Html(String),
+  CleanHtml(String),
   Head(Vec<Html>),
   HeadTag(&'static str, Vec<Html>),
   RootAttrs(bool, Attrs),
@@ -151,6 +154,10 @@ impl WalkBudget {
   #[inline(always)]
   pub(super) fn in_rawtext(&self) -> bool {
     self.html5.blocks_slot_markers()
+  }
+  #[inline(always)]
+  pub(super) fn in_template(&self) -> bool {
+    self.html5.in_template()
   }
   #[inline(always)]
   fn suppresses_nonce(&self) -> bool {
@@ -186,10 +193,10 @@ impl WalkBudget {
 
 pub(super) fn initial_capacity(html: &Html) -> usize {
   match html {
-    Html::Text(s) | Html::Raw(s) => s.len(),
+    Html::Text(s) | Html::Raw(s) | Html::TypedChunk(s, _) => s.len(),
     Html::Fragment(v) => {
-      let sum = v.iter().take(16).map(|x| if let Html::Raw(s) | Html::Text(s) = x { s.len() } else { 0 }).fold(0usize, usize::saturating_add);
-      sum.saturating_add(if matches!(v.first(), Some(Html::Raw(r)) if has_ascii_prefix(r, b"<!doctype html>")) { 4096 } else { 0 })
+      let sum = v.iter().take(16).map(|x| if let Html::Raw(s) | Html::Text(s) | Html::TypedChunk(s, _) = x { s.len() } else { 0 }).fold(0usize, usize::saturating_add);
+      sum.saturating_add(if matches!(v.first(), Some(Html::Raw(r) | Html::TypedChunk(r, _)) if has_ascii_prefix(r, b"<!doctype html>")) { 4096 } else { 0 })
     }
     Html::Element(tag, _, _) if tag.eq_ignore_ascii_case("html") => 4096,
     _ => 0,
@@ -264,7 +271,11 @@ pub(super) trait TmplSink {
   fn blocks_slot_markers(&self) -> bool {
     false
   }
+  fn in_template(&self) -> bool {
+    false
+  }
   fn push_raw(&mut self, r: &str, out: &mut String);
+  fn push_typed_chunk(&mut self, s: Cow<'static, str>, flags: TemplateChunkFlags, out: &mut String);
   fn emit(&mut self, out: &mut String, elem: Option<(&str, TagFlags, bool)>, plain_text: bool, write_fn: impl FnOnce(&mut String, usize) -> bool) -> bool;
   #[inline(always)]
   fn emit_ok(&mut self, out: &mut String, elem: Option<(&str, TagFlags, bool)>, plain_text: bool, write_fn: impl FnOnce(&mut String)) {
@@ -279,6 +290,13 @@ impl TmplSink for () {
   #[inline(always)]
   fn push_raw(&mut self, r: &str, out: &mut String) {
     out.push_str(r);
+  }
+  #[inline(always)]
+  fn push_typed_chunk(&mut self, s: Cow<'static, str>, _flags: TemplateChunkFlags, out: &mut String) {
+    match s {
+      Cow::Owned(owned) if out.is_empty() => *out = owned,
+      other => out.push_str(&other),
+    }
   }
   #[inline(always)]
   fn emit(&mut self, out: &mut String, _: Option<(&str, TagFlags, bool)>, _: bool, write_fn: impl FnOnce(&mut String, usize) -> bool) -> bool {
@@ -301,8 +319,16 @@ impl TmplSink for WithTmpl<'_> {
     self.0.blocks_slot_markers()
   }
   #[inline(always)]
+  fn in_template(&self) -> bool {
+    self.0.in_template()
+  }
+  #[inline(always)]
   fn push_raw(&mut self, r: &str, out: &mut String) {
     self.0.push_raw(r, out);
+  }
+  #[inline(always)]
+  fn push_typed_chunk(&mut self, s: Cow<'static, str>, flags: TemplateChunkFlags, out: &mut String) {
+    self.0.push_typed_chunk(s, flags, out);
   }
   #[inline(always)]
   fn emit(&mut self, out: &mut String, elem: Option<(&str, TagFlags, bool)>, plain_text: bool, write_fn: impl FnOnce(&mut String, usize) -> bool) -> bool {
@@ -318,10 +344,13 @@ pub(super) trait WalkMode {
   fn id_prefix(&self) -> &str {
     ""
   }
-  fn on_head(&mut self, v: Vec<Html>, _out: &mut String, _budget: &mut WalkBudget) -> Option<Vec<Html>> {
+  fn on_head<T: TmplSink>(&mut self, v: Vec<Html>, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) -> Option<Vec<Html>> {
     hoist_or_flatten_head(None, v)
   }
-  fn on_root_attrs(&mut self, _is_body: bool, _attrs: Attrs, _out: &mut String, _budget: &mut WalkBudget) {}
+  fn on_root_attrs<T: TmplSink>(&mut self, _is_body: bool, _attrs: Attrs, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) {}
+  fn on_island_preload<T: TmplSink>(&mut self, _preload: Html, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) {}
+  fn seed_raw_context(&mut self, _out: &str, _budget: &mut WalkBudget) {}
+  fn mark_dirty_tail(&mut self) {}
   fn on_head_tag(&mut self, _tag: &'static str, _ch: Vec<Html>, _out: &mut String, _budget: &mut WalkBudget) -> bool {
     false
   }
@@ -359,9 +388,12 @@ pub(super) struct BufferedWalk {
   pub(super) segs: Vec<Seg>,
   pub(super) pend: Pend,
   pub(super) in_order: bool,
+  pub(super) is_head: bool,
   pub(super) hoist_head: bool,
+  pub(super) hoist_island_preload: bool,
   pub(super) track_rawtext: bool,
   pub(super) blocked_defer: bool,
+  pub(super) dirty_tail: bool,
   pub(super) blocked_slots: Vec<u64>,
 }
 impl BufferedWalk {
@@ -373,11 +405,18 @@ impl BufferedWalk {
       budget.html5.feed_raw(pre);
     }
     for seg in &self.segs {
-      if let Seg::Html(h) = seg {
+      if let Seg::Html(h) | Seg::CleanHtml(h) = seg {
         budget.html5.feed_raw(h);
       }
     }
     budget.html5.feed_raw(out);
+  }
+  fn push_seg_clean(&mut self, out: &mut String, seg: Seg, budget: &mut WalkBudget) {
+    let clean = !std::mem::take(&mut self.dirty_tail);
+    push_seg(&mut self.segs, out, seg, budget, clean);
+  }
+  fn is_blocked<T: TmplSink>(&mut self, _out: &str, tmpl: &T, budget: &mut WalkBudget, scanning: bool) -> bool {
+    self.blocked_defer || if T::HAS_TMPL { tmpl.blocks_slot_markers() } else { (scanning || self.track_rawtext) && budget.in_rawtext() }
   }
 }
 impl WalkMode for BufferedWalk {
@@ -385,22 +424,38 @@ impl WalkMode for BufferedWalk {
   fn track_rawtext(&self) -> bool {
     self.track_rawtext
   }
-  fn on_head(&mut self, v: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> Option<Vec<Html>> {
+  fn seed_raw_context(&mut self, out: &str, budget: &mut WalkBudget) {
+    if !self.track_rawtext {
+      self.seed_html5_from_prefix(out, budget);
+    }
+  }
+  #[inline(always)]
+  fn mark_dirty_tail(&mut self) {
+    self.dirty_tail = true;
+  }
+  fn on_head<T: TmplSink>(&mut self, v: Vec<Html>, out: &mut String, tmpl: &T, budget: &mut WalkBudget, scanning: bool) -> Option<Vec<Html>> {
     if !self.in_order && self.hoist_head {
       self.hs.hoisted.extend(v);
       return None;
     }
     if self.in_order {
-      push_seg(&mut self.segs, out, Seg::Head(v), budget);
+      if !self.is_blocked(out, tmpl, budget, scanning) {
+        self.push_seg_clean(out, Seg::Head(v), budget);
+      }
       return None;
     }
     hoist_or_flatten_head(None, v)
   }
-  fn on_root_attrs(&mut self, is_body: bool, attrs: Attrs, out: &mut String, budget: &mut WalkBudget) {
+  fn on_root_attrs<T: TmplSink>(&mut self, is_body: bool, attrs: Attrs, out: &mut String, tmpl: &T, budget: &mut WalkBudget, scanning: bool) {
     if !self.in_order && self.hoist_head {
       self.hs.hoisted.extend([if is_body { Html::BodyAttrs(attrs) } else { Html::HtmlAttrs(attrs) }]);
-    } else if self.in_order {
-      push_seg(&mut self.segs, out, Seg::RootAttrs(is_body, attrs), budget);
+    } else if self.in_order && (self.is_head || !self.is_blocked(out, tmpl, budget, scanning)) {
+      self.push_seg_clean(out, Seg::RootAttrs(is_body, attrs), budget);
+    }
+  }
+  fn on_island_preload<T: TmplSink>(&mut self, preload: Html, out: &mut String, tmpl: &T, budget: &mut WalkBudget, scanning: bool) {
+    if (self.hoist_head || self.hoist_island_preload) && (!self.in_order || !self.is_blocked(out, tmpl, budget, scanning)) {
+      self.hs.hoisted.extend([preload]);
     }
   }
   fn on_head_tag(&mut self, tag: &'static str, ch: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
@@ -408,7 +463,7 @@ impl WalkMode for BufferedWalk {
       self.hs.capture_head_tag(tag, ch, out, Some(budget), true);
       true
     } else if self.in_order {
-      push_seg(&mut self.segs, out, Seg::HeadTag(tag, ch), budget);
+      self.push_seg_clean(out, Seg::HeadTag(tag, ch), budget);
       true
     } else {
       false
@@ -417,33 +472,22 @@ impl WalkMode for BufferedWalk {
   fn on_async<T: TmplSink>(
     &mut self, (_fb_node, err_fb): (Option<Html>, Option<Box<Html>>), content: SuspFut, out: &mut String, tmpl: &mut T, budget: &mut WalkBudget, scanning: bool,
   ) -> Option<(Option<Html>, Option<u64>)> {
-    let blocked = self.blocked_defer || {
-      if !T::HAS_TMPL && !scanning && !self.track_rawtext {
-        self.seed_html5_from_prefix(out, budget);
-      }
-      if T::HAS_TMPL { tmpl.blocks_slot_markers() } else { budget.in_rawtext() }
-    };
+    let blocked = self.is_blocked(out, tmpl, budget, scanning);
     self.in_order = true;
     let id = push_pend(&mut self.pend.0, &mut self.pend.1, err_fb, content, budget)?;
     if blocked {
       self.blocked_slots.push(id);
     }
-    push_seg(&mut self.segs, out, Seg::Slot(id), budget);
+    self.push_seg_clean(out, Seg::Slot(id), budget);
     None
   }
   fn on_deferred<T: TmplSink>(&mut self, key: Cow<'static, str>, fut: DeferFut, out: &mut String, tmpl: &T, budget: &mut WalkBudget, scanning: bool) {
-    if self.blocked_defer {
-      return;
-    }
-    if !T::HAS_TMPL && !scanning && !self.track_rawtext {
-      self.seed_html5_from_prefix(out, budget);
-    }
-    if if T::HAS_TMPL { tmpl.blocks_slot_markers() } else { budget.in_rawtext() } {
+    if self.is_blocked(out, tmpl, budget, scanning) {
       return;
     }
     self.in_order = true;
     if let Some(id) = push_defer(&mut self.pend.0, &mut self.pend.1, key, fut, budget) {
-      push_seg(&mut self.segs, out, Seg::Slot(id), budget);
+      self.push_seg_clean(out, Seg::Slot(id), budget);
     }
   }
 }
@@ -452,6 +496,7 @@ pub(super) struct OooWalk<'a, 'b, 'p> {
   pub(super) head: Option<&'a mut HeadState>,
   pub(super) pend: Option<&'b mut Pend>,
   pub(super) id_prefix: &'p str,
+  pub(super) hoist_island_preload: bool,
 }
 impl WalkMode for OooWalk<'_, '_, '_> {
   #[inline(always)]
@@ -461,12 +506,21 @@ impl WalkMode for OooWalk<'_, '_, '_> {
   fn id_prefix(&self) -> &str {
     self.id_prefix
   }
-  fn on_head(&mut self, v: Vec<Html>, _out: &mut String, _budget: &mut WalkBudget) -> Option<Vec<Html>> {
+  fn on_head<T: TmplSink>(&mut self, v: Vec<Html>, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) -> Option<Vec<Html>> {
     hoist_or_flatten_head(self.head.as_deref_mut(), v)
   }
-  fn on_root_attrs(&mut self, is_body: bool, attrs: Attrs, _out: &mut String, _budget: &mut WalkBudget) {
+  fn on_root_attrs<T: TmplSink>(&mut self, is_body: bool, attrs: Attrs, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) {
     if let Some(hs) = self.head.as_deref_mut() {
       hs.hoisted.extend([if is_body { Html::BodyAttrs(attrs) } else { Html::HtmlAttrs(attrs) }]);
+    }
+  }
+  fn on_island_preload<T: TmplSink>(&mut self, preload: Html, _out: &mut String, tmpl: &T, budget: &mut WalkBudget, _scanning: bool) {
+    let blocked = if T::HAS_TMPL { tmpl.blocks_slot_markers() } else { budget.in_rawtext() };
+    if self.hoist_island_preload
+      && !blocked
+      && let Some(hs) = self.head.as_deref_mut()
+    {
+      hs.hoisted.extend([preload]);
     }
   }
   fn on_head_tag(&mut self, tag: &'static str, ch: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
@@ -507,12 +561,31 @@ struct WalkCtx<'a, M, T, const WITH_OPTS: bool> {
   nonce: Option<&'a str>,
   budget: &'a mut WalkBudget,
   stack: Vec<Frame>,
+  tmpl_depth: usize,
+  ctx_elem_depth: usize,
+  saw_raw: bool,
 }
+const CTX_ELEM_MASK: u16 = TagFlags::RAWTEXT_OR_RCDATA | TagFlags::SPECIAL_TMPL | TagFlags::PLAINTEXT | TagFlags::TEMPLATE | TagFlags::NOSCRIPT;
 impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPTS> {
+  #[inline(always)]
+  fn sync_raw_ctx(&mut self, track_ctx: bool) {
+    if self.ctx_elem_depth > 0 {
+      self.mode.mark_dirty_tail();
+    }
+    if !T::HAS_TMPL && !track_ctx && (self.saw_raw || self.ctx_elem_depth > 0) {
+      self.mode.seed_raw_context(self.out, self.budget);
+    }
+  }
   #[inline(always)]
   fn emit_frame(&mut self, frame: Frame) {
     match frame {
       Frame::Close(t, flags, track_ctx) => {
+        if flags.has(TagFlags::TEMPLATE) {
+          self.tmpl_depth = self.tmpl_depth.saturating_sub(1);
+        }
+        if flags.has(CTX_ELEM_MASK) {
+          self.ctx_elem_depth = self.ctx_elem_depth.saturating_sub(1);
+        }
         if track_ctx || (!T::HAS_TMPL && self.mode.track_rawtext()) {
           self.budget.html5.on_close_element(t, flags);
         }
@@ -587,8 +660,14 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
     }
     let track_ctx = !T::HAS_TMPL && ((WITH_OPTS && self.nonce.is_some()) || M::TRACK_NONCES || self.mode.track_rawtext());
     match &mut node {
-      Html::HtmlAttrs(a) => self.mode.on_root_attrs(false, std::mem::take(a), self.out, self.budget),
-      Html::BodyAttrs(a) => self.mode.on_root_attrs(true, std::mem::take(a), self.out, self.budget),
+      Html::HtmlAttrs(a) => {
+        self.sync_raw_ctx(track_ctx);
+        self.mode.on_root_attrs(false, std::mem::take(a), self.out, &self.tmpl, self.budget, track_ctx);
+      }
+      Html::BodyAttrs(a) => {
+        self.sync_raw_ctx(track_ctx);
+        self.mode.on_root_attrs(true, std::mem::take(a), self.out, &self.tmpl, self.budget, track_ctx);
+      }
       Html::Text(t) if self.budget.check_bytes(self.out.len().saturating_add(t.len())) => {
         if track_ctx && self.budget.html5.has_pending_buf() {
           let start = self.out.len();
@@ -599,15 +678,32 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
         }
       }
       Html::Raw(r) if self.budget.check_bytes(self.out.len().saturating_add(r.len())) => {
+        self.saw_raw = true;
+        self.mode.mark_dirty_tail();
         if track_ctx {
           self.budget.html5.feed_raw(r);
         }
         self.tmpl.push_raw(r, self.out);
       }
-      Html::Empty | Html::Text(_) | Html::Raw(_) => {}
+      Html::TypedChunk(r, flags) if self.budget.check_bytes(self.out.len().saturating_add(r.len())) => {
+        let flags = *flags;
+        let chunk = std::mem::replace(r, Cow::Borrowed(""));
+        if flags.is_clean() && (T::HAS_TMPL || !track_ctx || self.budget.html5.is_root_data()) {
+          self.tmpl.push_typed_chunk(chunk, flags, self.out);
+        } else {
+          self.saw_raw = true;
+          self.mode.mark_dirty_tail();
+          if track_ctx {
+            self.budget.html5.feed_raw(&chunk);
+          }
+          self.tmpl.push_raw(&chunk, self.out);
+        }
+      }
+      Html::Empty | Html::Text(_) | Html::Raw(_) | Html::TypedChunk(_, _) => {}
       Html::Fragment(v) => self.walk_list(std::mem::take(v), depth),
       Html::Head(v) => {
-        if let Some(nodes) = self.mode.on_head(std::mem::take(v), self.out, self.budget) {
+        self.sync_raw_ctx(track_ctx);
+        if let Some(nodes) = self.mode.on_head(std::mem::take(v), self.out, &self.tmpl, self.budget, track_ctx) {
           self.walk_list(nodes, depth);
         }
       }
@@ -659,11 +755,31 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
         if track_ctx {
           self.budget.html5.on_open_element(tag, flags, attrs, skip_close);
         }
+        let is_tmpl = flags.has(TagFlags::TEMPLATE) && !skip_close;
+        let is_ctx_elem = flags.has(CTX_ELEM_MASK) && !skip_close;
+        if flags.has(TagFlags::PLAINTEXT) {
+          self.saw_raw = true;
+        }
+        if is_tmpl || is_ctx_elem || flags.has(TagFlags::PLAINTEXT) {
+          self.mode.mark_dirty_tail();
+        }
+        if is_tmpl {
+          self.tmpl_depth += 1;
+        }
+        if is_ctx_elem {
+          self.ctx_elem_depth += 1;
+        }
         if depth == 0 && !skip_close {
           self.stack.push(Frame::Close(tag, flags, track_ctx));
         }
         self.walk_list(std::mem::take(ch), depth);
         if depth > 0 && self.budget.err.is_some() {
+          if is_tmpl {
+            self.tmpl_depth = self.tmpl_depth.saturating_sub(1);
+          }
+          if is_ctx_elem {
+            self.ctx_elem_depth = self.ctx_elem_depth.saturating_sub(1);
+          }
           if track_ctx || (!T::HAS_TMPL && self.mode.track_rawtext()) {
             self.budget.html5.on_close_element(tag, flags);
           }
@@ -681,12 +797,24 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
         if let Some(u) = mod_url
           && !matches!(island.directive, Some(ClientDirective::Visible(_) | ClientDirective::Media(_)))
         {
-          let href = match &island.module_url {
-            Some(Cow::Borrowed(raw)) if raw.len() == u.len() => Cow::Borrowed(*raw),
-            _ => Cow::Owned(u.to_owned()),
-          };
-          let preload = Html::Element("link", vec![(Cow::Borrowed("rel"), Cow::Borrowed("modulepreload")), (Cow::Borrowed("href"), href)], Vec::new());
-          let _ = self.mode.on_head(vec![preload], self.out, self.budget);
+          let in_tmpl = self.tmpl_depth > 0
+            || if T::HAS_TMPL {
+              self.tmpl.in_template()
+            } else {
+              if !track_ctx && self.saw_raw {
+                self.mode.seed_raw_context(self.out, self.budget);
+              }
+              (track_ctx || self.saw_raw) && self.budget.in_template()
+            };
+          if !in_tmpl {
+            let href = match &island.module_url {
+              Some(Cow::Borrowed(raw)) if raw.len() == u.len() => Cow::Borrowed(*raw),
+              _ => Cow::Owned(u.to_owned()),
+            };
+            let preload = Html::Element("link", vec![(Cow::Borrowed("rel"), Cow::Borrowed("modulepreload")), (Cow::Borrowed("href"), href)], Vec::new());
+            self.sync_raw_ctx(track_ctx);
+            self.mode.on_island_preload(preload, self.out, &self.tmpl, self.budget, track_ctx || self.mode.track_rawtext());
+          }
         }
         self.tmpl.emit_ok(self.out, None, false, |o| {
           o.reserve(min_bytes);
@@ -707,6 +835,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
           Html::Blocking(e, c) => (None, e.take(), std::mem::replace(c, Box::pin(std::future::pending()))),
           _ => return,
         };
+        self.sync_raw_ctx(track_ctx);
         if let Some((fb_node, slot_id)) = self.mode.on_async((fb, e), c, self.out, &mut self.tmpl, self.budget, track_ctx) {
           self.walk_single_scoped(fb_node, depth, slot_id.map(Frame::EndSlot));
         }
@@ -719,6 +848,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
       }
       Html::DeferredData(key, fut) => {
         let (key, fut) = (std::mem::take(key), std::mem::replace(fut, Box::pin(std::future::pending())));
+        self.sync_raw_ctx(track_ctx);
         self.mode.on_deferred(key, fut, self.out, &self.tmpl, self.budget, track_ctx);
       }
     }
@@ -729,7 +859,7 @@ pub(super) fn walk_with_sink<I: IntoIterator<Item = Html>, M: WalkMode, T: TmplS
   nodes: I, out: &mut String, has_island: &mut bool, nonce: Option<&str>, budget: &mut WalkBudget, mode: &mut M, tmpl: T,
 ) {
   budget.reset_context();
-  let mut ctx = WalkCtx::<M, T, WITH_OPTS> { out, mode, tmpl, has_island, nonce, budget, stack: Vec::new() };
+  let mut ctx = WalkCtx::<M, T, WITH_OPTS> { out, mode, tmpl, has_island, nonce, budget, stack: Vec::new(), tmpl_depth: 0, ctx_elem_depth: 0, saw_raw: false };
   for node in nodes {
     ctx.walk_node(node, REC_WALK_DEPTH);
     if ctx.budget.err.is_some() {

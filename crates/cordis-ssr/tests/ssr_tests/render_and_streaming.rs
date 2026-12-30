@@ -8724,3 +8724,153 @@ async fn eager_island_modulepreload_link_headers_streaming_and_ppr() {
     assert!(!prelude_head.contains(omitted), "PPR prelude <head> must omit {omitted}:\n{prelude_head}");
   }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn in_order_rawtext_isolation_suppresses_head_root_attrs_deferred_and_islands() {
+  // 1. InOrder Suspense inside rawtext/RCDATA/noscript elements must not hoist head, splice root attrs, or preload islands.
+  for tag in ["script", "textarea", "style", "title", "noscript"] {
+    let page = doc(
+      [h("title").text("Base")],
+      [h(tag).child(suspense("loading", async {
+        fragment([
+          Html::Head(vec![meta("leaked", "yes")]),
+          html_attrs().attr("data-leaked-html", "1"),
+          body_attrs().attr("data-leaked-body", "1"),
+          island("RawIsland", vec![1], Some(ClientDirective::Load), h("span").text("x")).module_url("/islands/raw.js"),
+        ])
+      }))],
+    );
+    let o = in_order_opts(ErrorMode::Fallback).with_emit_link_headers(true);
+    let resp = o.response.clone();
+    let out = collect_stream_str(page, Some(o)).await;
+    assert!(!out.contains("$cordisRC(") && !out.contains("$cordisRA(") && !out.contains(r#"<template id="cordis-head-"#), "{tag} emitted swap markup: {out}");
+    let (head_part, _) = out.split_once("</head>").expect("head close");
+    assert!(!head_part.contains("leaked"), "{tag} leaked meta into head: {head_part}");
+    assert!(!head_part.contains("/islands/raw.js"), "{tag} leaked preload into head: {head_part}");
+    assert!(!out.contains("data-leaked-html") && !out.contains("data-leaked-body"), "{tag} leaked root attrs: {out}");
+    assert!(resp.headers().is_empty(), "{tag} leaked Link headers: {:?}", resp.headers());
+  }
+
+  // 2. Unclosed rawtext <script> emitted by an earlier InOrder slot must block inline swap/root-attr/deferred scripts in sibling slots.
+  let unclosed_page = doc(
+    [h("title").text("Unclosed")],
+    [
+      suspense("a", async { raw("<script>var a = 1;") }),
+      suspense("b", async { fragment([Html::Head(vec![meta("after-raw", "1")]), body_attrs().attr("data-after-raw", "1"), Html::from("var b = 2;</script>")]) }),
+      defer_bytes("k", async { b"secret".to_vec() }),
+    ],
+  );
+  let out = collect_stream_str(unclosed_page, Some(in_order_opts(ErrorMode::Fallback))).await;
+  assert!(!out.contains("$cordisRC(") && !out.contains("$cordisRA(") && !out.contains("cordis-ha-"), "unclosed rawtext must block inline scripts:\n{out}");
+  assert!(!out.contains("cordis-data-k"), "unclosed rawtext must block deferred data script:\n{out}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn island_modulepreload_scoping_in_order_suspense_and_inert_template() {
+  // 1. InOrder and Googlebot/2.1 streams hoist shell islands declared AFTER a Suspense boundary into <head> and Link headers in document order, swap-free.
+  let make_shell_after_suspense = || {
+    doc(
+      [h("title").text("ShellOrder"), stylesheet("/css/base.css")],
+      [
+        island("First", vec![1], Some(ClientDirective::Load), h("span").text("1")).module_url("/islands/first.js"),
+        suspense("loading", async { h("p").text("done") }),
+        island("Second", vec![2], Some(ClientDirective::Idle(None)), h("span").text("2")).module_url("/islands/second.js"),
+      ],
+    )
+  };
+  let expected_links = vec![
+    ("link".to_owned(), "</css/base.css>; rel=preload; as=style".to_owned()),
+    ("link".to_owned(), "</islands/first.js>; rel=modulepreload".to_owned()),
+    ("link".to_owned(), "</islands/second.js>; rel=modulepreload".to_owned()),
+  ];
+  for (label, o) in [
+    ("in-order", in_order_opts(ErrorMode::Fallback).with_emit_link_headers(true)),
+    ("googlebot", no_nonce_opts().with_user_agent(Some("Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)")).with_emit_link_headers(true)),
+  ] {
+    let resp = o.response.clone();
+    let out = collect_stream_str(make_shell_after_suspense(), Some(o)).await;
+    assert_eq!(resp.headers(), expected_links, "{label}");
+    let (head_part, _) = out.split_once("</head>").expect("head close");
+    let pos_first = head_part.find(r#"<link rel="modulepreload" href="/islands/first.js">"#).expect("first preload");
+    let pos_second = head_part.find(r#"<link rel="modulepreload" href="/islands/second.js">"#).expect("second preload");
+    assert!(pos_first < pos_second, "{label} document order broken:\n{head_part}");
+    assert!(!out.contains("cordis-head") && !out.contains("$cordisRC("), "{label} must stay swap-free:\n{out}");
+  }
+
+  // 2. Resolved Suspense islands in both OutOfOrder and InOrder must not emit cordis-head templates or hoist preloads.
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let page =
+      doc([h("title").text("AsyncIsland")], [suspense("loading", async { island("AsyncOnly", vec![1], Some(ClientDirective::Load), h("span").text("ok")).module_url("/islands/async-only.js") })]);
+    let o = opts(mode, ErrorMode::Fallback, None, None).with_emit_link_headers(true);
+    let resp = o.response.clone();
+    let out = collect_stream_str(page, Some(o)).await;
+    let (head_part, _) = out.split_once("</head>").expect("head close");
+    assert!(!head_part.contains("/islands/async-only.js"), "{mode:?} hoisted suspense island:\n{head_part}");
+    assert!(!out.contains(r#"<template id="cordis-head-"#), "{mode:?} emitted redundant cordis-head template:\n{out}");
+    assert!(resp.headers().is_empty(), "{mode:?} emitted Link header for suspense island: {:?}", resp.headers());
+  }
+
+  // 3. Eager islands inside structured or raw <template> must not hoist preloads, while island runtime is still emitted.
+  let make_tmpl_page = || {
+    doc(
+      [h("title").text("InertTmpl")],
+      [
+        h("template").child(island("InertStruct", vec![1], Some(ClientDirective::Load), h("span").text("s")).module_url("/islands/inert-struct.js")),
+        raw("<template>"),
+        island("InertRaw", vec![2], Some(ClientDirective::Load), h("span").text("r")).module_url("/islands/inert-raw.js"),
+        raw("</template>"),
+        island("Live", vec![3], Some(ClientDirective::Load), h("span").text("l")).module_url("/islands/live.js"),
+      ],
+    )
+  };
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let o = opts(mode, ErrorMode::Fallback, None, None).with_emit_link_headers(true);
+    let resp = o.response.clone();
+    let out = collect_stream_str(make_tmpl_page(), Some(o)).await;
+    let (head_part, _) = out.split_once("</head>").expect("head close");
+    assert!(head_part.contains(r#"<link rel="modulepreload" href="/islands/live.js">"#), "{mode:?} missing live preload");
+    assert!(!head_part.contains("/islands/inert-struct.js"), "{mode:?} hoisted structured template island");
+    assert!(!head_part.contains("/islands/inert-raw.js"), "{mode:?} hoisted raw template island");
+    assert_eq!(resp.headers(), vec![("link".to_owned(), "</islands/live.js>; rel=modulepreload".to_owned())], "{mode:?}");
+    assert!(out.contains("cordis-island"), "{mode:?} missing island runtime");
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn render_options_validate_nonce_and_typed_chunk_fast_path_and_fallback() {
+  // 1. RenderOptions::validate_nonce fail-closed contract.
+  assert!(RenderOptions::new().validate_nonce().is_err());
+  assert!(RenderOptions::new().with_nonce("bad nonce!").validate_nonce().is_err());
+  assert_eq!(RenderOptions::new().with_nonce("valid_Nonce-123").validate_nonce().unwrap(), Some("valid_Nonce-123"));
+  assert_eq!(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).validate_nonce().unwrap(), None);
+  assert!(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_nonce("bad nonce!").validate_nonce().is_err());
+  assert_eq!(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_nonce("explicit-ok").validate_nonce().unwrap(), Some("explicit-ok"));
+
+  // 2. Html::TypedChunk CLEAN parity across sync, OOO, and InOrder + safe fallback inside <svg>/<script> and dirty </template> escaping.
+  let clean_html = r#"<section class="card"><h1>Title</h1><p>Hello &amp; world</p></section>"#;
+  let make_page = |use_typed: bool| {
+    let chunk = if use_typed { typed_chunk(clean_html, TemplateChunkFlags::CLEAN) } else { raw(clean_html) };
+    doc([h("title").text("Typed")], [chunk, suspense("loading", async { typed_chunk("<p>resolved</p>", TemplateChunkFlags::CLEAN) })])
+  };
+  assert_eq!(render_to_string(make_page(true)).await, render_to_string(make_page(false)).await);
+  assert_eq!(collect_stream_str(make_page(true), Some(no_nonce_opts())).await, collect_stream_str(make_page(false), Some(no_nonce_opts())).await,);
+  assert_eq!(collect_stream_str(make_page(true), Some(in_order_opts(ErrorMode::Fallback))).await, collect_stream_str(make_page(false), Some(in_order_opts(ErrorMode::Fallback))).await,);
+
+  // Dirty TypedChunk containing </template> inside OOO suspense must be safely escaped.
+  let dirty_susp = doc([h("title").text("Dirty")], [suspense("loading", async { typed_chunk("<div>ok</template><script>xss()</script></div>", TemplateChunkFlags::EMPTY) })]);
+  let out = collect_stream_str(dirty_susp, Some(no_nonce_opts())).await;
+  let (_, after_open) = out.split_once(r#"<template id="cordis-c-0" data-cordis-c="0">"#).expect("slot open");
+  let (tpl_body, _) = after_open.split_once("</template>").expect("slot close");
+  assert!(!tpl_body.contains("</template>"), "dirty chunk broke out of template: {tpl_body}");
+
+  // Clean TypedChunk inside raw <svg> preserves foreign context so subsequent <script> is not nonced.
+  let svg_page = doc(
+    [h("title").text("Svg")],
+    [raw("<svg>"), typed_chunk("<g><title>t</title></g>", TemplateChunkFlags::EMPTY), typed_chunk("<g></g>", TemplateChunkFlags::CLEAN), raw("<script>inSvg()</script></svg>")],
+  );
+  let svg_out = render_to_string_with_options(svg_page, &RenderOptions::new().with_nonce("n123")).await.unwrap();
+  assert!(svg_out.contains("<script>inSvg()</script>"), "svg foreign context lost: {svg_out}");
+}

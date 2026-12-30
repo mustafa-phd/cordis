@@ -134,7 +134,7 @@ impl OooMode {
     let state = self.tmpl_state.get_or_insert_with(Box::default);
     write_open(out);
     self.tmpl_scratch.clear();
-    walk_with_sink::<_, _, _, true>(nodes, out, has_island, nonce, budget, &mut OooWalk { head, pend: p, id_prefix }, WithTmpl(state, &mut self.tmpl_scratch));
+    walk_with_sink::<_, _, _, true>(nodes, out, has_island, nonce, budget, &mut OooWalk { head, pend: p, id_prefix, hoist_island_preload: false }, WithTmpl(state, &mut self.tmpl_scratch));
     if self.tmpl_scratch.capacity() > 8192 {
       self.tmpl_scratch = String::new();
     }
@@ -276,8 +276,8 @@ impl StreamEngine {
       StreamingMode::InOrder => {
         let (cap, mut io) = (initial_capacity(&html), Box::<InOrderMode>::default());
         validate_bootstrap(&core.opts)?;
-        let segs = io.walk_segs(&mut core, html, 0, false, false, cap)?;
-        core.synthesize_links_from_segs(&segs);
+        let segs = io.walk_segs(&mut core, html, 0, (false, false, true), cap)?;
+        core.synthesize_links_from_segs(&segs, &io.shell_island_preloads);
         io.buffered_bytes = io.buffered_bytes.saturating_add(segs_bytes(&segs));
         io.q = VecDeque::from(segs);
         Ok(Self { core, mode: EngineMode::InOrder(io) })
@@ -296,7 +296,9 @@ impl StreamEngine {
       (&mut budget, has_island, head_keys),
       &mut pend,
       (
-        |pend, html, hs, body, hi, n, b| walk_with_sink::<_, _, _, true>([html], body, hi, n, b, &mut OooWalk { head: Some(hs), pend: Some(pend), id_prefix: &id_prefix }, ()),
+        |pend, html, hs, body, hi, n, b| {
+          walk_with_sink::<_, _, _, true>([html], body, hi, n, b, &mut OooWalk { head: Some(hs), pend: Some(pend), id_prefix: &id_prefix, hoist_island_preload: true }, ())
+        },
         |pend, hoisted| {
           validate_bootstrap(opts_ref)?;
           if opts_ref.emit_link_headers {
@@ -310,7 +312,7 @@ impl StreamEngine {
           head_pend_start = pend.0.len();
           Ok(())
         },
-        |pend, hoisted, hh, hi, n, b| walk_with_sink::<_, _, _, true>(hoisted, hh, hi, n, b, &mut OooWalk { head: None, pend: Some(pend), id_prefix: &id_prefix }, ()),
+        |pend, hoisted, hh, hi, n, b| walk_with_sink::<_, _, _, true>(hoisted, hh, hi, n, b, &mut OooWalk { head: None, pend: Some(pend), id_prefix: &id_prefix, hoist_island_preload: false }, ()),
       ),
     )?;
     core.mark_head_slots(&pend.0[head_pend_start..]);

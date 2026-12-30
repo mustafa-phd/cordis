@@ -84,7 +84,7 @@ impl<'a> BlockScan<'a> {
         self.targets.push((node, in_fb));
         true
       }
-      Html::Text(s) | Html::Raw(s) if !in_fb => {
+      Html::Text(s) | Html::Raw(s) | Html::TypedChunk(s, _) if !in_fb => {
         self.bytes = self.bytes.saturating_add(s.len());
         self.bytes <= self.max_bytes || self.fail("output bytes", self.max_bytes)
       }
@@ -193,7 +193,7 @@ async fn render_to_string_async_tail(outcome: AsyncRender, opts: Option<&RenderO
       let (hs, segs, pend, blocked, has_island) = *state;
       core.nid = pend.1;
       core.synthesize_links_with(Some(hs.hoisted.nodes()));
-      core.synthesize_links_from_segs(&segs);
+      core.synthesize_links_from_segs(&segs, &[]);
       core.mark_blocked_defer_slots(&blocked);
       core.spawn(pend.0, None);
       let mut io = InOrderMode::from_blocking(hs, has_island, segs_bytes(&segs));

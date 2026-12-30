@@ -489,11 +489,14 @@ impl StreamCore {
       }
     });
   }
-  fn synthesize_links_from_segs(&mut self, segs: &[Seg]) {
+  fn synthesize_links_from_segs(&mut self, segs: &[Seg], island_preloads: &[Html]) {
     for s in segs {
       if let Seg::Head(v) | Seg::HeadTag(_, v) = s {
         self.synthesize_links_with(Some(v));
       }
+    }
+    if !island_preloads.is_empty() {
+      self.synthesize_links_with(Some(island_preloads));
     }
     self.synthesize_links_with(None);
   }

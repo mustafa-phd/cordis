@@ -66,12 +66,17 @@ impl WalkMode for PrerenderWalk<'_> {
   fn id_prefix(&self) -> &str {
     self.id_prefix
   }
-  fn on_head(&mut self, v: Vec<Html>, _out: &mut String, _budget: &mut WalkBudget) -> Option<Vec<Html>> {
+  fn on_head<T: TmplSink>(&mut self, v: Vec<Html>, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) -> Option<Vec<Html>> {
     hoist_or_flatten_head(self.head.as_deref_mut(), v)
   }
-  fn on_root_attrs(&mut self, is_body: bool, attrs: Attrs, _out: &mut String, _budget: &mut WalkBudget) {
+  fn on_root_attrs<T: TmplSink>(&mut self, is_body: bool, attrs: Attrs, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) {
     if let Some(hs) = self.head.as_deref_mut() {
       hs.hoisted.extend([if is_body { Html::BodyAttrs(attrs) } else { Html::HtmlAttrs(attrs) }]);
+    }
+  }
+  fn on_island_preload<T: TmplSink>(&mut self, preload: Html, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) {
+    if let Some(hs) = self.head.as_deref_mut() {
+      hs.hoisted.extend([preload]);
     }
   }
   fn on_head_tag(&mut self, tag: &'static str, ch: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {

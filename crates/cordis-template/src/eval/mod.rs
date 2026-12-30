@@ -8,7 +8,7 @@ use crate::{
   ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, ExecProgram, FastPropArg, HostEntry, HostRegistry, PropSchema, VmLimits},
   render::TemplateSlotResolverService,
 };
-use cordis_ssr::{AbortSignal, RenderOptions, SsrError, TemplateValue};
+use cordis_ssr::{AbortSignal, RenderOptions, SsrError, TemplateChunkFlags, TemplateValue};
 use std::{
   borrow::Cow,
   collections::HashMap,
@@ -53,8 +53,12 @@ pub(crate) fn check_ready(cancel: Option<&Arc<AtomicBool>>, opts: &RenderOptions
 }
 
 #[inline]
-pub(crate) fn validated_nonce(opts: &RenderOptions) -> Option<&str> {
-  (opts.nonce_policy != cordis_ssr::NoncePolicy::Disabled).then_some(opts.nonce.as_deref()).flatten().filter(|n| cordis_ssr::is_valid_csp_nonce(n))
+pub(crate) fn resolve_eval_nonce(opts: &RenderOptions) -> Result<(Option<&str>, bool), TemplateError> {
+  match opts.validate_nonce() {
+    Ok(nonce) => Ok((nonce, false)),
+    Err(err) if opts.nonce.is_some() => Err(notify_ssr_err(opts, err)),
+    Err(_) => Ok((None, true)),
+  }
 }
 
 #[inline(always)]
@@ -281,6 +285,7 @@ pub(super) struct EvalEnv<'a, 'e> {
   pub(super) prop_schema: Option<&'a PropSchema>,
   pub(super) slots: &'e [SlotVal<'e>],
   pub(super) nonce: Option<&'a str>,
+  pub(super) require_nonce: bool,
 }
 
 impl<'a, 'e> EvalEnv<'a, 'e> {
@@ -322,26 +327,33 @@ pub(crate) enum PendingSource {
 
 #[derive(Clone)]
 pub(crate) enum Seg {
-  Ready(String),
+  Ready(String, TemplateChunkFlags),
   Pending(Option<Arc<SegBuf>>, PendingSource),
 }
 
 impl Seg {
   pub(crate) fn as_str(&self) -> Option<&str> {
-    if let Self::Ready(s) = self { Some(s) } else { None }
+    if let Self::Ready(s, _) = self { Some(s) } else { None }
   }
   pub(super) fn approx_len(&self) -> usize {
     match self {
-      Self::Ready(t) => t.len(),
+      Self::Ready(t, _) => t.len(),
       Self::Pending(fb, _) => 1usize.saturating_add(fb.as_deref().map_or(0, SegBuf::approx_len)),
     }
   }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct SegBuf {
   pub buf: String,
+  pub buf_flags: TemplateChunkFlags,
   pub segs: Vec<Seg>,
+}
+
+impl Default for SegBuf {
+  fn default() -> Self {
+    Self { buf: String::new(), buf_flags: TemplateChunkFlags::CLEAN, segs: Vec::new() }
+  }
 }
 
 impl SegBuf {
@@ -351,25 +363,35 @@ impl SegBuf {
   pub(super) fn approx_len(&self) -> usize {
     self.segs.iter().fold(self.buf.len(), |a, s| a.saturating_add(s.approx_len()))
   }
-  pub(crate) fn push_loading_text(&self, out: &mut String) {
+  pub(crate) fn push_loading_text(&self, out: &mut String) -> TemplateChunkFlags {
+    let mut flags = self.buf_flags;
     self.segs.iter().for_each(|s| match s {
-      Seg::Ready(t) => out.push_str(t),
-      Seg::Pending(Some(fb), _) => fb.push_loading_text(out),
+      Seg::Ready(t, f) => {
+        flags = flags.intersect(*f);
+        out.push_str(t);
+      }
+      Seg::Pending(Some(fb), _) => flags = flags.intersect(fb.push_loading_text(out)),
       Seg::Pending(None, _) => {}
     });
     out.push_str(&self.buf);
+    flags
   }
   pub(super) fn push_pending(&mut self, budget: &mut VmBudget, allow_async: bool, fb: Option<Arc<Self>>, source: PendingSource) -> Result<(), TemplateError> {
     allow_async.then_some(()).ok_or_else(|| TemplateError::Render("template contains async slots; use render_to_string_async or render_stream".into()))?;
     budget.charge_alloc(1usize.saturating_add(fb.as_deref().map_or(0, Self::approx_len)), SourceSpan::default())?;
-    ((!self.buf.is_empty()).then(|| self.segs.push(Seg::Ready(std::mem::take(&mut self.buf)))), self.segs.push(Seg::Pending(fb, source)), Ok(())).2
+    ((!self.buf.is_empty()).then(|| self.segs.push(Seg::Ready(std::mem::take(&mut self.buf), self.buf_flags))), self.segs.push(Seg::Pending(fb, source)), Ok(())).2
   }
   pub(super) fn append_from(&mut self, src: &Self, budget: &mut VmBudget, allow_async: bool) -> Result<(), TemplateError> {
+    self.buf_flags = self.buf_flags.intersect(src.buf_flags);
     for seg in &src.segs {
       match seg {
-        Seg::Ready(s) if !s.is_empty() => (budget.charge_alloc(s.len(), SourceSpan::default())?, self.buf.push_str(s)).1,
+        Seg::Ready(s, flags) if !s.is_empty() => {
+          self.buf_flags = self.buf_flags.intersect(*flags);
+          budget.charge_alloc(s.len(), SourceSpan::default())?;
+          self.buf.push_str(s);
+        }
         Seg::Pending(fb, p) => self.push_pending(budget, allow_async, fb.clone(), p.clone())?,
-        Seg::Ready(_) => {}
+        Seg::Ready(_, flags) => self.buf_flags = self.buf_flags.intersect(*flags),
       }
     }
     (!src.buf.is_empty()).then(|| budget.charge_alloc(src.buf.len(), SourceSpan::default()).map(|()| self.buf.push_str(&src.buf))).transpose().map(|_| ())
@@ -409,6 +431,7 @@ pub(crate) struct EvalCtx<'a> {
   pub cancel: Option<&'a Arc<AtomicBool>>,
   pub abort: Option<&'a AbortSignal>,
   pub nonce: Option<&'a str>,
+  pub require_nonce: bool,
 }
 
 impl<'a> EvalCtx<'a> {
@@ -419,8 +442,9 @@ impl<'a> EvalCtx<'a> {
 }
 
 pub(crate) fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &EvalCtx<'_>, allow_async: bool) -> Result<SegBuf, TemplateError> {
+  check_not_cancelled(ctx.cancel)?;
   let cap = tpl.estimated_size.min(ctx.limits.max_allocations).min(ctx.max_output_bytes.unwrap_or(usize::MAX));
-  let (mut seg_buf, mut budget) = (SegBuf { buf: String::with_capacity(cap), segs: Vec::new() }, VmBudget::new(ctx.limits));
+  let (mut seg_buf, mut budget) = (SegBuf { buf: String::with_capacity(cap), buf_flags: TemplateChunkFlags::CLEAN, segs: Vec::new() }, VmBudget::new(ctx.limits));
   ctx.cancel.into_iter().for_each(|c| budget.set_cancel_flag(Some(Arc::clone(c))));
   ctx.abort.into_iter().for_each(|a| budget.set_abort_signal(Some(a.clone())));
   let (root_plan, root_prog, root_path) = match ctx.resolved_plan.and_then(|p| p.root_prog(tpl)) {
@@ -432,12 +456,10 @@ pub(crate) fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, Template
 }
 
 #[inline]
-pub(crate) fn eval_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &EvalCtx<'_>, opts: &RenderOptions) -> Result<String, TemplateError> {
-  check_ready(None, opts)?;
-  let html = eval_root(tpl, props, ctx, false)
-    .map_err(|e| {
-      if matches!(e, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }) && opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) { notify_ssr_err(opts, SsrError::Aborted) } else { e }
-    })?
-    .buf;
-  (check_ready(None, opts)?, check_max_output_with_opts(html.len(), opts)?, Ok(html)).2
+pub(crate) fn eval_to_chunk(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &EvalCtx<'_>, opts: &RenderOptions) -> Result<(String, TemplateChunkFlags), TemplateError> {
+  check_ready(ctx.cancel, opts)?;
+  let seg_buf = eval_root(tpl, props, ctx, false).map_err(|e| {
+    if matches!(e, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }) && opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) { notify_ssr_err(opts, SsrError::Aborted) } else { e }
+  })?;
+  (check_ready(ctx.cancel, opts)?, check_max_output_with_opts(seg_buf.buf.len(), opts)?, Ok((seg_buf.buf, seg_buf.buf_flags))).2
 }

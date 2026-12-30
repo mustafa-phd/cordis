@@ -4,7 +4,7 @@ use super::{
   check_max_bytes,
   engine::{BoundaryOutcome, DrainStop, resolve_boundary_outcome},
   maybe_append_tail_scripts, merge_attrs, slot_index, slot_set, slot_take, tail_scripts_extra, valid_nonce,
-  walk::{BufferedWalk, HeadShell, HeadState, Seg, push_segs_front, segs_bytes, shell_bytes, take_single_html},
+  walk::{BufferedWalk, HeadShell, HeadState, Seg, push_segs_front, segs_bytes, shell_bytes, take_single_html_tagged},
   write_root_attr_tpls, write_tpl_open,
 };
 use crate::{
@@ -12,7 +12,7 @@ use crate::{
   head::{AttrCollector, DEFAULT_MAX_HEAD_ELEMENTS, HeadCollector},
   html::{DeferredPayload, Html},
   response::{ErrorMode, require_script_nonce},
-  scan::TemplateScanState,
+  scan::{Html5Scanner, TemplateScanState},
 };
 use std::{
   borrow::Cow,
@@ -24,7 +24,7 @@ use std::{
 type HeadFlushPrep = (HeadShell, [AttrCollector; 2], Result<String, VecDeque<Seg>>);
 type HeadFlushPending = (VecDeque<Seg>, String, HeadShell, [AttrCollector; 2], bool, Option<(u64, SsrError)>);
 enum ReadySlot {
-  Html(String),
+  Html(String, bool),
   Segs(Vec<Seg>),
   Deferred(Cow<'static, str>, Result<DeferredPayload, SsrError>),
   Err(SsrError),
@@ -37,9 +37,12 @@ pub(super) struct InOrderMode {
   pub(super) out: String,
   hs: HeadState,
   flushed: bool,
+  pre_flush_dirty: bool,
   next_head_id: u64,
   pub(super) has_island: bool,
   head_tmpl: Option<TemplateScanState>,
+  out_scan: Html5Scanner,
+  pub(super) shell_island_preloads: Vec<Html>,
   pending_late_attrs: [AttrCollector; 2],
   unspliced_attrs: [AttrCollector; 2],
   ready: Vec<Option<ReadySlot>>,
@@ -63,40 +66,62 @@ impl InOrderMode {
     self.q.push_front(Seg::Slot(id));
     Ok(())
   }
-  pub(super) fn walk_segs(&mut self, core: &mut StreamCore, html: Html, extra_base: usize, is_head: bool, blocked_defer: bool, cap: usize) -> Result<Vec<Seg>, SsrError> {
+  #[inline]
+  fn blocks_inline_swap(&self) -> bool {
+    self.head_tmpl.as_ref().is_some_and(TemplateScanState::blocks_slot_markers) || (self.flushed && self.out_scan.blocks_slot_markers())
+  }
+  pub(super) fn walk_segs(&mut self, core: &mut StreamCore, html: Html, extra_base: usize, flags: (bool, bool, bool), cap: usize) -> Result<Vec<Seg>, SsrError> {
     let mut tail = String::with_capacity(cap);
-    let mut segs = self.walk_into(core, html, &mut tail, extra_base, is_head, blocked_defer)?;
-    segs.extend((!tail.is_empty()).then_some(Seg::Html(tail)));
+    let (mut segs, clean) = self.walk_into(core, html, &mut tail, extra_base, flags)?;
+    segs.extend((!tail.is_empty()).then_some(if clean { Seg::CleanHtml(tail) } else { Seg::Html(tail) }));
     Ok(segs)
   }
   fn enqueue_walk(&mut self, core: &mut StreamCore, q: &mut VecDeque<Seg>, nodes: Vec<Html>, out_len: usize, (is_head, blocked_defer): (bool, bool), extra: Option<Seg>) -> Result<(), SsrError> {
-    let mut segs = self.walk_segs(core, Html::Fragment(nodes), out_len, is_head, blocked_defer, 0)?;
+    let mut segs = self.walk_segs(core, Html::Fragment(nodes), out_len, (is_head, blocked_defer, false), 0)?;
     segs.extend(extra);
     push_segs_front(q, &mut self.buffered_bytes, segs);
     Ok(())
   }
-  fn append_buffered_html(&mut self, h: String, out: &mut String) {
+  fn append_buffered_html(&mut self, h: String, clean: bool, out: &mut String) {
     self.buffered_bytes = self.buffered_bytes.saturating_sub(h.len());
     if let Some(tmpl) = self.head_tmpl.as_mut() {
-      tmpl.push_raw(&h, out)
-    } else if out.is_empty() {
-      *out = h
+      if clean && tmpl.is_root_data() {
+        if out.is_empty() {
+          *out = h;
+        } else {
+          out.push_str(&h);
+        }
+      } else {
+        tmpl.push_raw(&h, out);
+      }
     } else {
-      out.push_str(&h)
+      if self.flushed {
+        if !(clean && self.out_scan.is_root_data()) {
+          self.out_scan.feed_raw(&h);
+        }
+      } else if !clean {
+        self.pre_flush_dirty = true;
+      }
+      if out.is_empty() { *out = h } else { out.push_str(&h) }
     }
   }
-  fn walk_into(&mut self, core: &mut StreamCore, html: Html, out: &mut String, extra_base: usize, is_head: bool, blocked_defer: bool) -> Result<Vec<Seg>, SsrError> {
+  fn walk_into(
+    &mut self, core: &mut StreamCore, html: Html, out: &mut String, extra_base: usize, (is_head, blocked_defer, hoist_island_preload): (bool, bool, bool),
+  ) -> Result<(Vec<Seg>, bool), SsrError> {
     let mut budget = core.budget(self.pending_bytes().saturating_add(extra_base));
-    let mut bw = BufferedWalk { pend: (Vec::new(), core.nid), in_order: true, blocked_defer, ..BufferedWalk::default() };
+    let mut bw = BufferedWalk { pend: (Vec::new(), core.nid), in_order: true, is_head, blocked_defer, hoist_island_preload, ..BufferedWalk::default() };
     walk_sync([html], out, &mut self.has_island, valid_nonce(core.opts.nonce.as_deref()), &mut budget, &mut bw);
     budget.check_err()?;
+    if hoist_island_preload {
+      self.shell_island_preloads.extend(bw.hs.hoisted.finish(None).0);
+    }
     if is_head {
       core.mark_head_slots(&bw.pend.0);
     }
     core.mark_blocked_defer_slots(&bw.blocked_slots);
     core.nid = bw.pend.1;
     core.spawn(bw.pend.0, None);
-    Ok(bw.segs)
+    Ok((bw.segs, !bw.dirty_tail))
   }
   fn push_root_attrs(&mut self, core: &mut StreamCore, out: &mut String, hoist_head: bool, root_attrs: &mut Option<&mut [AttrCollector; 2]>, mut attrs: [AttrCollector; 2]) -> Result<(), SsrError> {
     if attrs_empty(&attrs) {
@@ -125,6 +150,9 @@ impl InOrderMode {
       merge_attrs(&mut self.pending_late_attrs, attrs);
       return Ok(());
     }
+    if self.blocks_inline_swap() {
+      return Ok(());
+    }
     require_script_nonce(core.opts.nonce.as_deref(), core.opts.nonce_policy)?;
     let (hid, mut budget, before) = (self.next_head_id, core.budget(self.pending_bytes()), out.len());
     self.next_head_id += 1;
@@ -150,7 +178,8 @@ impl InOrderMode {
     while let Some(seg) = q.pop_front() {
       check_max_bytes(core.emitted_bytes.saturating_add(out.len()).saturating_add(self.pending_bytes()), core.opts.max_output_bytes)?;
       match seg {
-        Seg::Html(h) => self.append_buffered_html(h, out),
+        Seg::Html(h) => self.append_buffered_html(h, false, out),
+        Seg::CleanHtml(h) => self.append_buffered_html(h, true, out),
         Seg::RootAttrs(is_body, a) => {
           let mut pair = [AttrCollector::default(), AttrCollector::default()];
           pair[usize::from(is_body)].extend_capped(a, DEFAULT_MAX_HEAD_ELEMENTS);
@@ -158,6 +187,9 @@ impl InOrderMode {
         }
         Seg::Head(v) if hoist_head && !self.flushed => self.hs.hoisted.extend(v),
         Seg::Head(v) => {
+          if hoist_head && self.blocks_inline_swap() {
+            continue;
+          }
           let mut hc = HeadCollector::default();
           hc.extend(v);
           let (nodes, attrs) = hc.finish(hoist_head.then_some(&mut core.head_keys));
@@ -177,6 +209,11 @@ impl InOrderMode {
           }
         }
         Seg::CloseHeadTemplate(hid) => {
+          if self.flushed && self.out_scan.blocks_slot_markers() {
+            self.head_tmpl = None;
+            self.pending_late_attrs = [AttrCollector::default(), AttrCollector::default()];
+            continue;
+          }
           if let Some(mut tmpl) = self.head_tmpl.take() {
             tmpl.finish(out);
           }
@@ -215,6 +252,14 @@ impl InOrderMode {
                     tmpl.push_raw(fb, out);
                   }
                 }
+                BoundaryOutcome::Node(Html::TypedChunk(ref mut fb, flags)) if self.head_tmpl.is_some() => {
+                  self.has_island |= fb_island;
+                  slot_take(&mut core.head_slots, idx);
+                  core.take_blocked_defer_slot(id);
+                  if let Some(tmpl) = self.head_tmpl.as_mut() {
+                    tmpl.push_typed_chunk(std::mem::take(fb), flags, out);
+                  }
+                }
                 BoundaryOutcome::Node(node) => {
                   self.has_island |= fb_island;
                   let (node, is_head) = core.filter_head_slot(id, node);
@@ -224,7 +269,7 @@ impl InOrderMode {
               }
             }
             ReadySlot::Deferred(key, res) => {
-              if self.head_tmpl.as_ref().is_some_and(TemplateScanState::blocks_slot_markers) {
+              if self.blocks_inline_swap() {
                 continue;
               }
               match res {
@@ -238,10 +283,10 @@ impl InOrderMode {
                 }
               }
             }
-            ReadySlot::Html(h) => {
+            ReadySlot::Html(h, clean) => {
               slot_take(&mut core.err_fbs, idx);
               slot_take(&mut core.err_fb_islands, idx);
-              self.append_buffered_html(h, out);
+              self.append_buffered_html(h, clean, out);
             }
             ReadySlot::Segs(segs) => {
               slot_take(&mut core.err_fbs, idx);
@@ -269,10 +314,10 @@ impl InOrderMode {
         Ok(PendingOutcome::Slot(node)) => {
           let (node, is_head) = core.filter_head_slot(id, node);
           let blocked = core.take_blocked_defer_slot(id);
-          match self.walk_segs(core, node, self.out.len(), is_head, blocked, 256) {
+          match self.walk_segs(core, node, self.out.len(), (is_head, blocked, false), 256) {
             Ok(segs) => {
               self.buffered_bytes = self.buffered_bytes.saturating_add(segs_bytes(&segs));
-              take_single_html(segs).map_or_else(ReadySlot::Segs, ReadySlot::Html)
+              take_single_html_tagged(segs).map_or_else(ReadySlot::Segs, |(h, clean)| ReadySlot::Html(h, clean))
             }
             Err(e @ (SsrError::Limit(_) | SsrError::Aborted)) => return Err(e),
             Err(e) => ReadySlot::Err(e),
@@ -326,8 +371,11 @@ impl InOrderMode {
     }
     if !is_final {
       self.retain_unspliced(ok, attrs);
-      if chunk.is_some() {
+      if let Some(ref c) = chunk {
         self.flushed = true;
+        if self.pre_flush_dirty {
+          self.out_scan.feed_raw(c);
+        }
         if let Some((id, e)) = ds {
           self.defer_strict_err(core, id, e)?;
         }
@@ -338,15 +386,26 @@ impl InOrderMode {
     Ok(chunk)
   }
   pub(super) fn prepare_head_flush(&mut self, core: &mut StreamCore) -> Result<HeadFlushPrep, SsrError> {
+    if !self.shell_island_preloads.is_empty() {
+      self.hs.hoisted.extend(std::mem::take(&mut self.shell_island_preloads));
+    }
     let ((nodes, attrs), shell) = (std::mem::take(&mut self.hs.hoisted).finish(Some(&mut core.head_keys)), std::mem::take(&mut self.hs.shell));
     core.synthesize_links_with(Some(&nodes));
     if nodes.is_empty() {
       return Ok((shell, attrs, Ok(String::new())));
     }
-    let head = take_single_html(self.walk_segs(core, Html::Fragment(nodes), shell_bytes(&shell).saturating_add(self.out.len()), true, false, 256)?).map_err(|segs| {
-      self.buffered_bytes = self.buffered_bytes.saturating_add(segs_bytes(&segs));
-      VecDeque::from(segs)
-    });
+    let head = match take_single_html_tagged(self.walk_segs(core, Html::Fragment(nodes), shell_bytes(&shell).saturating_add(self.out.len()), (true, false, false), 256)?) {
+      Ok((h, clean)) => {
+        if !clean {
+          self.pre_flush_dirty = true;
+        }
+        Ok(h)
+      }
+      Err(segs) => {
+        self.buffered_bytes = self.buffered_bytes.saturating_add(segs_bytes(&segs));
+        Err(VecDeque::from(segs))
+      }
+    };
     Ok((shell, attrs, head))
   }
   fn begin_head_flush(&mut self, core: &mut StreamCore, is_final: bool, ds: Option<(u64, SsrError)>) -> Result<Option<String>, SsrError> {
@@ -418,13 +477,30 @@ impl InOrderMode {
             slot_take(&mut core.err_fb_islands, idx);
             let (node, is_head) = core.filter_head_slot(id, node);
             let blocked = core.take_blocked_defer_slot(id);
-            let mut out = std::mem::take(&mut self.out);
-            let mut segs = self.walk_into(core, node, &mut out, 0, is_head, blocked)?;
-            if segs.is_empty() {
-              self.out = out;
+            if self.flushed && !self.out.is_empty() {
+              let mut slot_out = String::new();
+              let (mut segs, clean) = self.walk_into(core, node, &mut slot_out, self.out.len(), (is_head, blocked, false))?;
+              if segs.is_empty() {
+                if !(clean && self.out_scan.is_root_data()) {
+                  self.out_scan.feed_raw(&slot_out);
+                }
+                self.out.push_str(&slot_out);
+              } else {
+                segs.extend((!slot_out.is_empty()).then_some(if clean { Seg::CleanHtml(slot_out) } else { Seg::Html(slot_out) }));
+                push_segs_front(&mut self.q, &mut self.buffered_bytes, segs);
+              }
             } else {
-              segs.extend((!out.is_empty()).then_some(Seg::Html(out)));
-              push_segs_front(&mut self.q, &mut self.buffered_bytes, segs);
+              let mut out = std::mem::take(&mut self.out);
+              let (mut segs, clean) = self.walk_into(core, node, &mut out, 0, (is_head, blocked, false))?;
+              if segs.is_empty() {
+                if self.flushed && !(clean && self.out_scan.is_root_data()) {
+                  self.out_scan.feed_raw(&out);
+                }
+                self.out = out;
+              } else {
+                segs.extend((!out.is_empty()).then_some(if clean { Seg::CleanHtml(out) } else { Seg::Html(out) }));
+                push_segs_front(&mut self.q, &mut self.buffered_bytes, segs);
+              }
             }
             continue;
           }
