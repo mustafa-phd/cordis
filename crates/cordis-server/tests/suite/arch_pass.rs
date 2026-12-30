@@ -490,7 +490,14 @@ fn cookie_key_and_server_tls_config_partial_eq_semantics() {
   assert_eq!(CookieKey::from_secret(b"session-secret"), CookieKey::from_secret(b"session-secret"));
   assert_ne!(CookieKey::from_secret(b"session-secret"), CookieKey::from_secret(b"session-secreu"));
   assert_eq!(CookieKeyRing::new(k_a.clone()).with_fallback(k_a2.clone()), CookieKeyRing::new(k_a.clone()).with_fallback(k_a.clone()));
-  assert_ne!(CookieKeyRing::new(k_a.clone()).with_fallback(CookieKey::from_bytes([0x11u8; 32])), CookieKeyRing::new(k_a).with_fallback(CookieKey::from_bytes([0x12u8; 32])));
+  assert_ne!(CookieKeyRing::new(k_a.clone()).with_fallback(CookieKey::from_bytes([0x11u8; 32])), CookieKeyRing::new(k_a.clone()).with_fallback(CookieKey::from_bytes([0x12u8; 32])));
+  // CookieKey / CookieKeyRing delegate directly to cordis_integrity's shared SymmetricKey / SymmetricKeyRing.
+  let shared_key = cordis_integrity::SymmetricKey::from_bytes(raw);
+  let shared_ring = cordis_integrity::SymmetricKeyRing::new(shared_key.clone()).with_fallbacks([CookieKey::from_bytes([0x11u8; 32]), CookieKey::from_bytes([0x22u8; 32])]);
+  assert_eq!(shared_ring.primary(), &k_a);
+  assert_eq!(shared_ring.fallbacks().len(), 2);
+  let signed_shared = cordis_server::http::cookie::sign_cookie_value("sid", "shared", &shared_ring);
+  assert_eq!(cordis_server::http::cookie::verify_cookie_value("sid", &signed_shared, &shared_ring), Some(VerifiedCookie { value: "shared", rotated: false }));
 
   // ServerTlsConfig equality across private_key_pem, private_key_der, and every non-secret field.
   let mut base = ServerTlsConfig::from_pem(b"cert-pem".to_vec(), b"secret-pem-key".to_vec());
