@@ -261,7 +261,8 @@ async fn isolates_epoch_abort_between_concurrent_plugins_and_runs_dispose() {
       })),
     )
     .unwrap();
-  let loader = permissive_loader(WasmResourceLimits { initial_fuel: None, epoch_deadline: Some(1), epoch_tick_interval: None, ..Default::default() });
+  let loader =
+    permissive_loader(WasmResourceLimits { initial_fuel: None, epoch_deadline: Some(1), epoch_tick_interval: None, ..Default::default() }).with_allowed_inject(["ready", "gate", "dispose_tracker"]);
   let (spin_fiber, spin_handle, _) =
     mount_active(&ctx, &loader, "spinner", common::build_spin_and_dispose_tracker_plugin_wasm("ready", "dispose_tracker"), Inject::from(["ready", "dispose_tracker"]), None, None).await;
   let (sib_fiber, sib_handle, _) = mount_active(
@@ -339,11 +340,13 @@ async fn enforces_event_hop_payload_subscription_caps_queue_overflow_and_trap_re
     .unwrap();
   let hop_warn_n = Arc::new(Notify::new());
   let hop_warn_c = Arc::clone(&hop_warn_n);
-  let hop_loader = permissive_loader(WasmResourceLimits { max_event_hops: 3, ..Default::default() }).with_allowed_events(["topic:bounce"]).with_log_sink(Arc::new(move |_plugin, level, msg| {
-    if level == WasmLogLevel::Warn && msg.contains("event hop limit exceeded") {
-      hop_warn_c.notify_waiters();
-    }
-  }));
+  let hop_loader = permissive_loader(WasmResourceLimits { max_event_hops: 3, ..Default::default() }).with_allowed_inject(["recorder"]).with_allowed_events(["topic:bounce"]).with_log_sink(Arc::new(
+    move |_plugin, level, msg| {
+      if level == WasmLogLevel::Warn && msg.contains("event hop limit exceeded") {
+        hop_warn_c.notify_waiters();
+      }
+    },
+  ));
   let (f_hop, _, _) = mount_active(&ctx, &hop_loader, "bouncer", common::build_event_bounce_plugin_wasm("topic:bounce", "recorder"), Inject::from(["recorder"]), None, None).await;
   let hop_warned = hop_warn_n.notified();
   tokio::pin!(hop_warned);
@@ -355,7 +358,8 @@ async fn enforces_event_hop_payload_subscription_caps_queue_overflow_and_trap_re
   f_hop.dispose().await.unwrap();
   ctx.provide_named("echo", Arc::new(WasmRpcService::new_sync("echo", |_, p| Ok(p)))).unwrap();
   let warn_sink = TestLogSink::default();
-  let pay_loader = permissive_loader(WasmResourceLimits { max_payload_bytes: 64, ..Default::default() }).with_allowed_events(["topic:payload"]).with_log_sink(warn_sink.sink());
+  let pay_loader =
+    permissive_loader(WasmResourceLimits { max_payload_bytes: 64, ..Default::default() }).with_allowed_inject(["echo"]).with_allowed_events(["topic:payload"]).with_log_sink(warn_sink.sink());
   let (f_ok, _, _) = mount_active(&ctx, &pay_loader, "svc-ok", common::build_service_calling_plugin_wasm_with_payload("echo", "echo", &[b'a'; 64], None), Inject::from(["echo"]), None, None).await;
   f_ok.dispose().await.unwrap();
   let (_, s_bad) =
@@ -409,7 +413,7 @@ async fn enforces_event_hop_payload_subscription_caps_queue_overflow_and_trap_re
   let dropped: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
   let dc = Arc::clone(&dropped);
   let q_obs = WasmPluginObserver::new().with_on_event_dropped(move |t| dc.lock().unwrap().push(t.to_owned()));
-  let q_loader = permissive_loader(WasmResourceLimits { event_queue_capacity: 2, ..Default::default() }).with_allowed_events(["topic:burst"]);
+  let q_loader = permissive_loader(WasmResourceLimits { event_queue_capacity: 2, ..Default::default() }).with_allowed_inject(["blocker"]).with_allowed_events(["topic:burst"]);
   let (f_q, _, _) = mount_active(&ctx, &q_loader, "burst-sub", common::build_event_pubsub_plugin_wasm("topic:burst", "blocker"), Inject::from(["blocker"]), None, Some(q_obs.clone())).await;
   ctx.emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:burst".into(), payload: Arc::from([0u8]), hops: 0 }).unwrap();
   tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.unwrap();
@@ -444,7 +448,7 @@ async fn enforces_event_hop_payload_subscription_caps_queue_overflow_and_trap_re
     oe.lock().unwrap().push((e.to_string(), e.trap_kind().cloned()));
     dn2.notify_waiters();
   });
-  let d_loader = permissive_loader(WasmResourceLimits { initial_fuel: Some(50_000), ..Default::default() }).with_allowed_events(["topic:test"]);
+  let d_loader = permissive_loader(WasmResourceLimits { initial_fuel: Some(50_000), ..Default::default() }).with_allowed_inject(["delivery_rec"]).with_allowed_events(["topic:test"]);
   let (f_del, _, _) =
     mount_active(&ctx, &d_loader, "faulty-delivery", common::build_subscribed_conditional_trap_plugin_wasm("topic:test", "delivery_rec"), Inject::from(["delivery_rec"]), None, Some(d_obs.clone()))
       .await;
@@ -475,7 +479,8 @@ async fn enforces_event_hop_payload_subscription_caps_queue_overflow_and_trap_re
       })),
     )
     .unwrap();
-  let p_loader = permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(2), max_subscriptions: 1, ..Default::default() }).with_allowed_events(["topic:resilient"]);
+  let p_loader =
+    permissive_loader(WasmResourceLimits { max_concurrent_instances: Some(2), max_subscriptions: 1, ..Default::default() }).with_allowed_inject(["pool_rec"]).with_allowed_events(["topic:resilient"]);
   let (f_pool, h_pool, _) =
     mount_active(&ctx, &p_loader, "resilient-pool", common::build_subscribed_conditional_trap_plugin_wasm("topic:resilient", "pool_rec"), Inject::from_names(["pool_rec"]), None, None).await;
   assert!(h_pool.call_event_bytes("topic:resilient", &[1]).await.unwrap_err().is_wasmtime());
@@ -1177,7 +1182,8 @@ async fn runtime_payload_string_config_schema_dispose_and_wire_hardening() {
     },
   );
   let def_l = default_loader();
-  let (f_h, h_h, _) = mount_active(&ctx, &def_l, "dispose-health", disp_wasm, Inject::from_names(["dispose_gate"]), None, None).await;
+  let disp_l = default_loader().with_allowed_inject(["dispose_gate"]);
+  let (f_h, h_h, _) = mount_active(&ctx, &disp_l, "dispose-health", disp_wasm, Inject::from_names(["dispose_gate"]), None, None).await;
   assert_eq!(h_h.health(), WasmPluginHealth::Healthy);
   let dt = tokio::spawn(async move { f_h.dispose().await });
   tokio::time::timeout(Duration::from_secs(5), ent.notified()).await.unwrap();
@@ -2488,4 +2494,65 @@ async fn wasm_fs_scope_new_async_rejects_root_symlinks_and_handles_symlinked_hos
   assert_eq!(rd.data, b"legit");
   let esc_err = svc3.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "../escape.txt".into(), data: b"no".to_vec() }).unwrap()).await.unwrap_err();
   assert!(esc_err.contains("outside") || esc_err.contains("denied") || esc_err.contains("traversal"), "expected escape denial, got: {esc_err}");
+}
+
+#[tokio::test]
+async fn loader_mode_and_manifest_mode_enforce_allowed_inject_ceiling_and_per_plugin_policy() {
+  use cordis_package_wasm::{WasmCapabilityCeilingPolicy, WasmCapabilitySet};
+
+  let ctx = Context::new();
+  ctx.provide_named("allowed_svc", Arc::new(WasmRpcService::new_sync("allowed_svc", |_, _| Ok(b"ok".to_vec())))).unwrap();
+  ctx.provide_named("denied_svc", Arc::new(WasmRpcService::new_sync("denied_svc", |_, _| Ok(b"secret".to_vec())))).unwrap();
+
+  let call_allowed_wasm = common::build_service_calling_plugin_wasm("allowed_svc", "ping", None);
+  let call_denied_wasm = common::build_service_calling_plugin_wasm("denied_svc", "steal", None);
+
+  // 1. Loader mode default deny: disallowed service in ComponentOptions.inject is clamped from
+  //    inject_deps() and denied at runtime with `with_allowed_inject` hint.
+  let default_l = default_loader();
+  let c_denied = compile_bytes(&default_l, "manifestless-denied", call_denied_wasm.clone(), CompileOptions::default()).await.unwrap();
+  let comp_denied = default_l.into_component(c_denied, ComponentOptions { inject: Inject::from(["denied_svc"]), manifest: None, observer: None }).unwrap();
+  assert!(!comp_denied.inject_deps().contains("denied_svc"), "disallowed service must be clamped from inject_deps()");
+  let f_denied = ctx.use_component_with(comp_denied, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_failed_contains(f_denied.settle().await, &["capability denied", "denied_svc", "WasmPluginLoader::with_allowed_inject"]);
+
+  // 2. Loader mode partial allowlist: permitted service succeeds; disallowed service is clamped & blocked.
+  let partial_l = default_loader().with_allowed_inject(["allowed_svc"]);
+  let c_ok = compile_bytes(&partial_l, "manifestless-ok", call_allowed_wasm.clone(), CompileOptions::default()).await.unwrap();
+  let comp_ok = partial_l.into_component(c_ok, ComponentOptions { inject: Inject::from(["allowed_svc", "denied_svc"]), manifest: None, observer: None }).unwrap();
+  assert!(comp_ok.inject_deps().contains("allowed_svc"));
+  assert!(!comp_ok.inject_deps().contains("denied_svc"), "unpermitted service must be clamped from inject_deps()");
+  let f_ok = ctx.use_component_with(comp_ok, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(f_ok.settle().await, FiberSnapshot::Active);
+  f_ok.dispose().await.unwrap();
+
+  let (_, snap_blocked) = mount_settle(&ctx, &partial_l, "manifestless-blocked", call_denied_wasm.clone(), Inject::from(["allowed_svc", "denied_svc"]), None, WasmPluginConfig::empty()).await;
+  assert_failed_contains(snap_blocked, &["capability denied", "denied_svc", "WasmPluginLoader::with_allowed_inject"]);
+
+  // 3. Manifest mode with non-empty ComponentOptions.inject: options.inject is clamped to caps.allowed_inject().
+  let manifest = WasmPluginManifest::new("manifest-clamped").with_inject(["allowed_svc", "denied_svc"]);
+  let c_m = compile_bytes(&partial_l, "manifest-clamped", call_denied_wasm.clone(), CompileOptions::default().with_manifest(manifest.clone())).await.unwrap();
+  let comp_m = partial_l.into_component(c_m, ComponentOptions { inject: Inject::from(["allowed_svc", "denied_svc"]), manifest: Some(manifest), observer: None }).unwrap();
+  assert!(comp_m.inject_deps().contains("allowed_svc"));
+  assert!(!comp_m.inject_deps().contains("denied_svc"), "manifest mode must clamp non-empty options.inject");
+  let f_m = ctx.use_component_with(comp_m, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_failed_contains(f_m.settle().await, &["capability denied", "denied_svc"]);
+
+  // 4. PerPlugin ceiling policy enforces allowed_inject per plugin in both Loader and Manifest modes.
+  let ceilings = std::collections::HashMap::from([("trusted-a".to_owned(), WasmCapabilitySet::default().with_allowed_inject(["allowed_svc"]))]);
+  let per_plugin_l = default_loader().with_capability_ceiling(WasmCapabilityCeilingPolicy::PerPlugin { default: WasmCapabilitySet::default(), ceilings: Arc::new(ceilings) });
+
+  // Loader mode: trusted-a allowed, other-b denied.
+  let (f_pa, _, _) = mount_active(&ctx, &per_plugin_l, "trusted-a", call_allowed_wasm.clone(), Inject::from(["allowed_svc"]), None, None).await;
+  f_pa.dispose().await.unwrap();
+  let (_, snap_pb) = mount_settle(&ctx, &per_plugin_l, "other-b", call_allowed_wasm.clone(), Inject::from(["allowed_svc"]), None, WasmPluginConfig::empty()).await;
+  assert_failed_contains(snap_pb, &["capability denied", "allowed_svc", "WasmPluginLoader::with_allowed_inject"]);
+
+  // Manifest mode: trusted-a allowed, other-b denied.
+  let m_a = WasmPluginManifest::new("trusted-a").with_inject(["allowed_svc"]);
+  let (f_ma, _, _) = mount_active(&ctx, &per_plugin_l, "trusted-a", call_allowed_wasm.clone(), Inject::empty(), Some(m_a), None).await;
+  f_ma.dispose().await.unwrap();
+  let m_b = WasmPluginManifest::new("other-b").with_inject(["allowed_svc"]);
+  let (_, snap_mb) = mount_settle(&ctx, &per_plugin_l, "other-b", call_allowed_wasm, Inject::empty(), Some(m_b), WasmPluginConfig::empty()).await;
+  assert_failed_contains(snap_mb, &["capability denied", "allowed_svc"]);
 }

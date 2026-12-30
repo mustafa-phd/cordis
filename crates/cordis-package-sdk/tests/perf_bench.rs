@@ -220,7 +220,7 @@ fn cordis_package_sdk_perf_suite() {
   // 15. wasi_http::Request::query_param
   let wasi_req = Request::get("/api/v1/search?sort=desc&filter=active&page=3&limit=25&cursor=tok_9981");
   bench("wasi_http_query_param", 200_000, || {
-    let v = wasi_req.query_param(black_box("cursor"));
+    let v = wasi_req.query_param(black_box("cursor")).expect("query_param");
     black_box(v);
   });
 

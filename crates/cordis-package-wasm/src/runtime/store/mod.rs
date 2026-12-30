@@ -332,11 +332,13 @@ impl WasmStoreState {
     self.caller_context.check_event_capability(topic)
   }
   fn check_service_capability(&self, service: &str) -> Result<(), String> {
+    let field = match self.caller_context.capability_source() {
+      CapabilitySource::Manifest => "inject",
+      CapabilitySource::Loader => "allowed_inject",
+    };
+    self.caller_context.check_set("service", service, field, |c| &c.allowed_inject)?;
     if !self.inject.contains(service) {
       return Err(self.caller_context.deny("service", service, "inject"));
-    }
-    if self.caller_context.capability_source() == CapabilitySource::Manifest {
-      self.caller_context.check_set("service", service, "inject", |c| &c.allowed_inject)?;
     }
     Ok(())
   }

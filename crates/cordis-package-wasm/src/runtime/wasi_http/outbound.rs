@@ -2,12 +2,12 @@ use super::{
   ACTIVE_HTTP_CHAIN_DEPTH, ErrorCode, HOST_HEAP_BUDGET_ERR, MAX_HTTP_HEADERS, MAX_HTTP_TOTAL_HEADER_BYTES, Method, Scheme, WASI_HTTP_REQ_BODY_CHANNEL_CAPACITY, WasiHttpHostState,
   WasiHttpOutboundHook, WasiHttpOutboundHookOutcome, WasiHttpOutboundHookRequest, WasiHttpStreamingIncomingRequest, WasiHttpTrailersReceiver,
   body::{BodyChannel, BodyChannelKind, BudgetedChunk, StreamingBodyInner, body_channel_stream, body_size_err_msg, body_size_error},
-  fields::{WasiHttpFields, is_valid_header_value_within_limit, sanitize_inbound_trailers, validate_header_name},
+  fields::{WasiHttpFields, is_valid_header_value_within_limit, sanitize_inbound_http_headers_trailers, sanitize_inbound_trailers, validate_header_name},
   lift::{map_http_error, map_policy_error},
   linker::{CollectedResponseHeaders, collect_response_headers},
   parse_local_service_host,
   resources::{
-    IncomingBodySource, IncomingResponseData, OneShotFuture, TrailersOutcome, WasiHttpFutureIncomingResponse, WasiHttpFutureTrailers, WasiHttpIncomingBody, WasiHttpIncomingResponse,
+    IncomingBodySource, IncomingResponseData, IncomingTrailers, OneShotFuture, ReadyTrailers, WasiHttpFutureIncomingResponse, WasiHttpFutureTrailers, WasiHttpIncomingBody, WasiHttpIncomingResponse,
     WasiHttpOutgoingBody, WasiHttpOutgoingRequest, WasiHttpRequestOptions, method_from_str, method_to_string,
   },
 };
@@ -20,7 +20,6 @@ use crate::runtime::{
 use crate::wire::services::http::is_forbidden_http_trailer;
 use cordis_core::lock::lock;
 use cordis_http::{BoxByteStream, Bytes, HttpError, HttpHeaders, RequestBody, ResponseBody, TrailersFuture, is_valid_http_field_value, ready_trailers};
-use futures_util::FutureExt;
 use std::{
   pin::Pin,
   sync::{Arc, Mutex},
@@ -95,24 +94,6 @@ fn map_request_trailers(rx: WasiHttpTrailersReceiver) -> TrailersFuture {
       Err(_) => Ok(None),
     }
   })
-}
-fn convert_response_trailers_outcome(res: Result<Option<HttpHeaders>, HttpError>) -> TrailersOutcome {
-  match res {
-    Ok(Some(hdrs)) if !hdrs.is_empty() => Ok(Some(hdrs.iter().map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec())).collect())),
-    Ok(_) => Ok(None),
-    Err(e) => Err(map_http_error(&e)),
-  }
-}
-fn map_response_trailers(mut fut: TrailersFuture) -> WasiHttpTrailersReceiver {
-  let (tx, rx) = oneshot::channel();
-  if let Some(ready) = (&mut fut).now_or_never() {
-    let _ = tx.send(convert_response_trailers_outcome(ready));
-  } else {
-    tokio::spawn(async move {
-      let _ = tx.send(convert_response_trailers_outcome(fut.await));
-    });
-  }
-  rx
 }
 fn resolve_outbound_target(
   parsed: &Url, caller_context: &WasmRpcCallerContext, policy: &WasmHttpPolicy, wasi_http: &WasiHttpHostState, current_chain_depth: u8, lookup_local: bool,
@@ -214,7 +195,13 @@ async fn execute_outbound_request(mut t: OutboundDispatchTask) -> Result<Incomin
       Ok(WasiHttpOutboundHookOutcome::Handled(Err(code))) => return Err(code),
       Ok(WasiHttpOutboundHookOutcome::Handled(Ok(resp))) => {
         t.request_reservation = None;
-        return make_resp(resp.status, collect_response_headers(resp.headers.iter().map(|(k, v)| (k.as_str(), v.as_slice())), &t.budget), resp.body, None, resp.trailers);
+        return make_resp(
+          resp.status,
+          collect_response_headers(resp.headers.iter().map(|(k, v)| (k.as_str(), v.as_slice())), &t.budget),
+          resp.body,
+          None,
+          resp.trailers.map(IncomingTrailers::Receiver),
+        );
       }
       Ok(WasiHttpOutboundHookOutcome::Passthrough(mut ret)) => {
         ret.method = method_to_string(&method_from_str(&ret.method))?;
@@ -255,7 +242,13 @@ async fn execute_outbound_request(mut t: OutboundDispatchTask) -> Result<Incomin
       Err(_) => return Err(ErrorCode::HttpResponseTimeout),
     };
     let resp_trailers_rx = resp.take_trailers_receiver();
-    return make_resp(resp.status, collect_response_headers(resp.headers.iter().map(|(k, v)| (k.as_str(), v.as_slice())), &t.budget), resp.body, None, Some(resp_trailers_rx));
+    return make_resp(
+      resp.status,
+      collect_response_headers(resp.headers.iter().map(|(k, v)| (k.as_str(), v.as_slice())), &t.budget),
+      resp.body,
+      None,
+      Some(IncomingTrailers::Receiver(resp_trailers_rx)),
+    );
   }
   let req_trailers: Option<TrailersFuture> = match t.req.trailers {
     None => None,
@@ -290,7 +283,7 @@ async fn execute_outbound_request(mut t: OutboundDispatchTask) -> Result<Incomin
     return Err(ErrorCode::HttpResponseBodySize(Some(cap as u64)));
   }
   let hdrs = collect_response_headers(resp.headers.iter().map(|(k, v)| (k, v.as_bytes())), &t.budget);
-  let resp_trailers = resp.take_trailers_receiver().map(map_response_trailers);
+  let resp_trailers = resp.take_trailers_receiver().map(IncomingTrailers::External);
   let (status, cancel_body) = (resp.status, resp.body.clone());
   make_resp(status, hdrs, resp.stream(), Some(cancel_body), resp_trailers)
 }
@@ -327,7 +320,7 @@ impl WasmStoreState {
   pub(super) fn http_future_trailers_get(&mut self, self_: Resource<WasiHttpFutureTrailers>) -> FutureTrailersGetResult {
     let (res, budget) = {
       let fut = self.wasi_table.get_mut(&self_)?;
-      let Some(taken) = fut.state.try_take(|| Ok(None)) else {
+      let Some(taken) = fut.state.try_take() else {
         return Ok(None);
       };
       let Ok(res) = taken else {
@@ -335,11 +328,14 @@ impl WasmStoreState {
       };
       (res, fut.budget.clone())
     };
-    match res {
-      Ok(Some(raw)) => Ok(Some(Ok(Ok(sanitize_inbound_trailers(raw, &budget)?.map(|f| self.push_http(f)).transpose()?)))),
-      Ok(None) => Ok(Some(Ok(Ok(None)))),
-      Err(code) => Ok(Some(Ok(Err(code)))),
-    }
+    let fields = match res {
+      ReadyTrailers::Receiver(Ok(Some(raw))) => sanitize_inbound_trailers(raw, &budget)?,
+      ReadyTrailers::Receiver(Ok(None)) | ReadyTrailers::External(Ok(None)) => None,
+      ReadyTrailers::Receiver(Err(code)) => return Ok(Some(Ok(Err(code)))),
+      ReadyTrailers::External(Ok(Some(hdrs))) => sanitize_inbound_http_headers_trailers(&hdrs, &budget)?,
+      ReadyTrailers::External(Err(err)) => return Ok(Some(Ok(Err(map_http_error(&err))))),
+    };
+    Ok(Some(Ok(Ok(fields.map(|f| self.push_http(f)).transpose()?))))
   }
   pub(super) fn http_outgoing_body_finish(&mut self, this: Resource<WasiHttpOutgoingBody>, trailers: Option<Resource<WasiHttpFields>>) -> wasmtime::Result<Result<(), ErrorCode>> {
     let mut body = self.delete_http(this)?;

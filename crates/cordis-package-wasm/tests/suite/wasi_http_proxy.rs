@@ -4507,3 +4507,86 @@ async fn wasi_http_outbound_times_out_at_wasm_http_policy_cap() {
   assert!(err.contains("HttpResponseTimeout"), "expected HttpResponseTimeout at policy cap, got: {err}");
   fiber.dispose().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_external_streaming_unpolled_trailers_drops_upstream_connection_immediately() {
+  let closed = Arc::new(Notify::new());
+  let closed_srv = Arc::clone(&closed);
+  let (authority, server_task) = spawn_tcp_server(1, move |_, mut sock| {
+    let closed_srv = Arc::clone(&closed_srv);
+    async move {
+      let _ = read_http_headers(&mut sock).await;
+      // Send a chunked response whose body is unfinished and trailers never arrive.
+      let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npart\r\n").await;
+      let mut buf = [0u8; 64];
+      loop {
+        match sock.read(&mut buf).await {
+          Ok(0) | Err(_) => break,
+          Ok(_) => {}
+        }
+      }
+      closed_srv.notify_one();
+    }
+  })
+  .await;
+
+  // Guest issues outbound request, waits for response head, reads one chunk, and returns 200 OK
+  // without ever finishing the body or polling future-trailers.
+  let data = format!(r#"(data (i32.const 1024) "{authority}") (data (i32.const 1280) "/unpolled-trailers") (data (i32.const 1320) "ok")"#);
+  let body = format!(
+    r#"(local $oreq i32) (local $fut i32) (local $poll i32) (local $iresp i32) (local $ibody i32) (local $istream i32) (local $resp i32) (local $obody i32) (local $ostream i32)
+       (local.set $oreq (call $out-req-new (call $fields-new)))
+       (drop (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+       (drop (call $out-req-set-authority (local.get $oreq) (i32.const 1) (i32.const 1024) (i32.const {auth_len})))
+       (drop (call $out-req-set-path (local.get $oreq) (i32.const 1) (i32.const 1280) (i32.const 18)))
+       (call $oh-handle (local.get $oreq) (i32.const 0) (i32.const 0) (i32.const 2048))
+       (local.set $fut (i32.load (i32.const 2056)))
+       (local.set $poll (call $fut-sub (local.get $fut)))
+       (call $poll-block (local.get $poll))
+       (call $poll-drop (local.get $poll))
+       (call $fut-get (local.get $fut) (i32.const 2304))
+       (local.set $iresp (i32.load (i32.const 2328)))
+       (call $in-resp-consume (local.get $iresp) (i32.const 2560))
+       (local.set $ibody (i32.load (i32.const 2564)))
+       (call $in-body-stream (local.get $ibody) (i32.const 2600))
+       (local.set $istream (i32.load (i32.const 2604)))
+       (call $in-stream-read (local.get $istream) (i64.const 4) (i32.const 2700))
+       (call $in-stream-drop (local.get $istream))
+       (local.set $resp (call $resp-new (call $fields-new)))
+       (drop (call $resp-set-status (local.get $resp) (i32.const 200)))
+       (call $resp-body (local.get $resp) (i32.const 3100))
+       (local.set $obody (i32.load (i32.const 3104)))
+       (call $body-write (local.get $obody) (i32.const 3100))
+       (local.set $ostream (i32.load (i32.const 3104)))
+       (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+       (call $stream-write (local.get $ostream) (i32.const 1320) (i32.const 2) (i32.const 3200))
+       (call $stream-drop (local.get $ostream))
+       (call $body-finish (local.get $obody) (i32.const 0) (i32.const 0) (i32.const 3200))"#,
+    auth_len = authority.len()
+  );
+  let wasm = compile_wasi_http_component(
+    "unpolled-ext-trailers",
+    WasiHttpWatSpec {
+      pages: 2,
+      bump_start: 8192,
+      outgoing_handler: true,
+      data: &data,
+      imports: &[
+        "fields-new", "out-req-new", "out-req-set-scheme", "out-req-set-authority", "out-req-set-path", "oh-handle", "fut-sub", "poll-block", "poll-drop", "fut-get", "in-resp-consume",
+        "in-body-stream", "in-stream-read", "in-stream-drop", "resp-new", "resp-set-status", "resp-body", "body-write", "body-finish", "outparam-set", "stream-write", "stream-drop",
+      ],
+      body: &body,
+      ..Default::default()
+    },
+  );
+  let ctx = Context::new();
+  let loader = outbound_loader(WasmResourceLimits::default(), [format!("http://{authority}")]);
+  let (fiber, handle) = mount_loaded(&ctx, &loader, "unpolled-ext-trailers", wasm).await.expect("mount");
+  let resp = tokio::time::timeout(Duration::from_secs(5), handle.handle_wasi_http_request(wasi_get_request("localhost", "/"))).await.expect("request must complete").expect("200 ok");
+  assert_eq!((resp.status, resp.body.as_slice()), (200, b"ok".as_slice()));
+  // Because TrailersFuture is polled directly without tokio::spawn, dropping the response/body on
+  // store reset must drop the upstream connection immediately instead of leaking a background task.
+  tokio::time::timeout(Duration::from_secs(2), closed.notified()).await.expect("upstream connection must close immediately when unpolled external TrailersFuture is dropped");
+  server_task.await.expect("server done");
+  fiber.dispose().await.expect("dispose");
+}

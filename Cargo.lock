@@ -548,6 +548,7 @@ version = "0.1.0"
 dependencies = [
  "cordis-integrity",
  "cordis-package-wasm",
+ "form_urlencoded",
  "postcard",
  "serde",
  "serde_json",

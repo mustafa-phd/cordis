@@ -6,6 +6,7 @@ use crate::runtime::store::{HostHeapBudget, HostHeapReservation};
 use crate::wire::services::http::{
   HeaderValidationError, check_http_header_section_limits, is_forbidden_http_trailer, is_valid_http_token, validate_http_header_name, validate_http_header_value_bytes, with_ascii_lower,
 };
+use cordis_http::HttpHeaders;
 use cordis_integrity::fxhash::{FxBuildHasher, FxHashMap};
 use std::sync::Arc;
 
@@ -343,12 +344,15 @@ impl WasiHttpFields {
   }
 }
 
-pub(super) fn sanitize_inbound_trailers(raw: Vec<(String, Vec<u8>)>, budget: &HostHeapBudget) -> wasmtime::Result<Option<WasiHttpFields>> {
+fn sanitize_inbound_trailers_iter<T>(
+  iter: impl IntoIterator<Item = T>, cap_hint: usize, budget: &HostHeapBudget, as_pair: impl Fn(&T) -> (&str, &[u8]), into_owned: impl Fn(T) -> (String, Vec<u8>),
+) -> wasmtime::Result<Option<WasiHttpFields>> {
   let mut reservation = budget.empty_reservation();
-  let mut kept = Vec::with_capacity(raw.len().min(MAX_HTTP_HEADERS));
+  let mut kept = Vec::with_capacity(cap_hint.min(MAX_HTTP_HEADERS));
   let mut total_bytes = 0usize;
-  for (k, v) in raw {
-    if validate_header_name(&k).is_err() || is_forbidden_http_trailer(&k) || !is_valid_header_value_within_limit(&v) {
+  for item in iter {
+    let (k, v) = as_pair(&item);
+    if validate_header_name(k).is_err() || is_forbidden_http_trailer(k) || !is_valid_header_value_within_limit(v) {
       continue;
     }
     let add = k.len().saturating_add(v.len());
@@ -360,10 +364,22 @@ pub(super) fn sanitize_inbound_trailers(raw: Vec<(String, Vec<u8>)>, budget: &Ho
       return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
     }
     total_bytes = next_total;
-    kept.push((k, v));
+    kept.push(into_owned(item));
   }
   if kept.is_empty() {
     return Ok(None);
   }
   Ok(Some(WasiHttpFields::from_reserved_immutable_entries(kept, reservation)))
+}
+
+pub(super) fn sanitize_inbound_trailers(raw: Vec<(String, Vec<u8>)>, budget: &HostHeapBudget) -> wasmtime::Result<Option<WasiHttpFields>> {
+  let cap = raw.len();
+  sanitize_inbound_trailers_iter(raw, cap, budget, |(k, v)| (k.as_str(), v.as_slice()), |p| p)
+}
+
+pub(super) fn sanitize_inbound_http_headers_trailers(hdrs: &HttpHeaders, budget: &HostHeapBudget) -> wasmtime::Result<Option<WasiHttpFields>> {
+  if hdrs.is_empty() {
+    return Ok(None);
+  }
+  sanitize_inbound_trailers_iter(hdrs.iter(), hdrs.len(), budget, |(k, v)| (k, v.as_bytes()), |(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
 }
