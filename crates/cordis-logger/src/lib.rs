@@ -18,7 +18,7 @@ pub use message::{
 };
 pub use sampler::SamplingPolicy;
 pub use service::{DEFAULT_BUFFER_CAPACITY, DEFAULT_BUFFER_MAX_BYTES, Logger, LoggerIntercept, LoggerService, logger_component, logger_component_with_buffer_capacity};
-pub use sink::{BackpressureMode, ConsoleExporter, ConsoleStream, DEFAULT_QUEUE_CAPACITY, DEFAULT_QUEUE_MAX_BYTES, Exporter, ExporterConfig, RotationPolicy};
+pub use sink::{BackpressureMode, ConsoleExporter, ConsoleStream, DEFAULT_QUEUE_CAPACITY, DEFAULT_QUEUE_MAX_BYTES, Exporter, ExporterConfig, RotationPolicy, WriterExporter};
 #[cfg(not(target_arch = "wasm32"))]
 pub use sink::{FileExporter, FileExporterConfig};
 pub use trace::{

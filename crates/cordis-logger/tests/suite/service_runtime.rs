@@ -265,3 +265,43 @@ fn ring_buffer_capacity_zero_disables_retention_and_keeps_tls_recycling_active()
   .join()
   .unwrap();
 }
+
+#[test]
+fn default_service_and_component_disable_ring_buffer_and_respect_overrides() {
+  assert_eq!(DEFAULT_BUFFER_CAPACITY, 0);
+
+  let svc = LoggerService::new();
+  strip_console(&svc);
+  assert_eq!(svc.buffer_capacity(), 0);
+
+  let cap = Arc::new(RecordingExporter::new(ExporterConfig::default()));
+  svc.register_exporter(cap.clone());
+
+  let base = svc.logger("fast:base");
+  assert!(base.is_enabled(LoggerLevel::Info.as_u8()));
+  assert!(!base.is_enabled(LoggerLevel::Debug.as_u8()));
+  base.info(vec!["info-ok".into()]);
+  base.debug(vec!["debug-filtered".into()]);
+
+  let mut verbose = svc.logger("fast:verbose");
+  verbose.level = Some(LoggerLevel::Debug.as_u8());
+  assert!(verbose.is_enabled(LoggerLevel::Debug.as_u8()));
+  assert!(!verbose.is_enabled(LoggerLevel::Trace.as_u8()));
+  verbose.debug(vec!["debug-ok".into()]);
+  verbose.trace(vec!["trace-filtered".into()]);
+
+  let mut silent = svc.logger("fast:silent");
+  silent.level = Some(LoggerLevel::Off.as_u8());
+  assert!(!silent.is_enabled(LoggerLevel::Error.as_u8()));
+  silent.error(vec!["silent-filtered".into()]);
+
+  let texts: Vec<String> = cap.snapshot().iter().filter_map(|m| m.args.first().and_then(LogValue::as_str).map(str::to_owned)).collect();
+  assert_eq!(texts, vec!["info-ok", "debug-ok"]);
+  assert!(svc.history().is_empty(), "default LoggerService::new() must not retain ring-buffer history");
+
+  // Default logger_component() also uses DEFAULT_BUFFER_CAPACITY (0).
+  let ctx = Context::new();
+  let _fiber = ctx.use_component(logger_component()).unwrap();
+  let comp_svc = ctx.service::<LoggerService>().expect("logger service provided");
+  assert_eq!(comp_svc.buffer_capacity(), 0);
+}

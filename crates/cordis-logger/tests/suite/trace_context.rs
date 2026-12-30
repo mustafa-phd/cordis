@@ -304,3 +304,64 @@ async fn async_instrumented_child_span_preserves_parent_span_id_and_tracestate()
   assert_eq!(msgs[0].parent_span_id, Some(expected_parent_id));
   assert_eq!(msgs[0].tracestate.as_deref().map(TraceState::as_str), Some("vendor=abc"));
 }
+
+#[test]
+fn span_with_tracestate_syncs_lifecycle_metadata_and_recorded_fields() {
+  let (svc, exp) = new_service();
+  svc.set_span_events(SpanEvents::FULL);
+  svc.set_span_event_level(LoggerLevel::Info);
+  let log = svc.logger("trace:lifecycle");
+
+  // 1. Named logger-backed span: record before & after with_tracestate.
+  let span = log.span("http:req");
+  span.record("before", 1u64);
+  let ts = TraceState::parse("vendor=updated,k=v").unwrap();
+  let span = span.with_tracestate(ts);
+  span.record("after", 2u64);
+  span.in_scope(|| {
+    log.info(vec![LogValue::from("inside")]);
+  });
+  drop(span);
+
+  let msgs = exp.take_messages();
+  let events: Vec<&str> = msgs.iter().filter_map(|m| m.args.first().and_then(LogValue::as_str)).collect();
+  // Exact lifecycle sequence: no spurious `close` event from `with_tracestate`.
+  assert_eq!(events, vec!["new", "enter", "inside", "exit", "close"]);
+  assert_eq!(msgs[0].tracestate, None);
+  for m in &msgs[1..] {
+    assert_eq!(m.span_name.as_deref(), Some("http:req"));
+    assert_eq!(m.tracestate.as_deref().map(TraceState::as_str), Some("vendor=updated,k=v"));
+    assert_eq!(m.bindings.get("before"), Some(&LogValue::Uint(1)));
+    assert_eq!(m.bindings.get("after"), Some(&LogValue::Uint(2)));
+  }
+  assert!(msgs[4].bindings.get("time.busy").is_some());
+  assert!(msgs[4].bindings.get("time.idle").is_some());
+
+  // 2. Unnamed logger-backed span: with_tracestate creates meta, syncs lifecycle, and enables record().
+  let anon = Span::root().with_logger(&log).with_tracestate(TraceState::parse("anon=1").unwrap());
+  anon.record("dyn_key", "dyn_val");
+  anon.in_scope(|| {});
+  drop(anon);
+
+  let anon_msgs = exp.take_messages();
+  let anon_events: Vec<&str> = anon_msgs.iter().filter_map(|m| m.args.first().and_then(LogValue::as_str)).collect();
+  assert_eq!(anon_events, vec!["new", "enter", "exit", "close"]);
+  for m in &anon_msgs[1..] {
+    assert_eq!(m.tracestate.as_deref().map(TraceState::as_str), Some("anon=1"));
+    assert_eq!(m.bindings.get("dyn_key"), Some(&LogValue::from("dyn_val")));
+  }
+
+  // 3. Clearing tracestate on a logger-backed span clears it on subsequent lifecycle events while keeping recorded fields.
+  let cleared = log.span("http:clear").with_tracestate(TraceState::parse("tmp=1").unwrap()).with_tracestate(TraceState::empty());
+  cleared.record("kept", true);
+  cleared.in_scope(|| {});
+  drop(cleared);
+
+  let cleared_msgs = exp.take_messages();
+  let cleared_events: Vec<&str> = cleared_msgs.iter().filter_map(|m| m.args.first().and_then(LogValue::as_str)).collect();
+  assert_eq!(cleared_events, vec!["new", "enter", "exit", "close"]);
+  for m in &cleared_msgs[1..] {
+    assert_eq!(m.tracestate, None);
+    assert_eq!(m.bindings.get("kept"), Some(&LogValue::Bool(true)));
+  }
+}

@@ -121,6 +121,7 @@ impl SendCtx<'_> {
 pub(super) enum Sink {
   Console { io: (BufWriter<io::Stdout>, BufWriter<io::Stderr>), cur_slot: Option<Arc<ErrorSlot>>, pending: [Vec<Arc<ErrorSlot>>; 2], dedicated: bool },
   File(Box<FileState>),
+  Writer { io: BufWriter<Box<dyn Write + Send>>, last_error: Arc<ErrorSlot> },
 }
 impl Sink {
   fn console(cur_slot: Option<Arc<ErrorSlot>>, dedicated: bool) -> Self {
@@ -157,6 +158,10 @@ impl Sink {
         Ok(()) => fs.last_error.clear_if_epoch(err_gen),
         Err(e) => fs.last_error.set_err(e.to_string()),
       },
+      Self::Writer { io, last_error } => match io.write_all(buf) {
+        Ok(()) => last_error.clear_if_epoch(err_gen),
+        Err(e) => last_error.set_err(e.to_string()),
+      },
     }
   }
   fn flush(&mut self, explicit: bool) {
@@ -182,11 +187,14 @@ impl Sink {
       Self::File(fs) => {
         let _ = fs.flush_buf().map_err(|e| fs.last_error.set_err(e.to_string()));
       }
+      Self::Writer { io, last_error } => {
+        let _ = io.flush().map_err(|e| last_error.set_err(e.to_string()));
+      }
     }
   }
   fn reopen(&mut self) -> io::Result<()> {
     match self {
-      Self::Console { .. } => Ok(()),
+      Self::Console { .. } | Self::Writer { .. } => Ok(()),
       Self::File(fs) => fs.reopen(),
     }
   }
@@ -459,6 +467,9 @@ impl ConsoleBackend {
     } else {
       Self::lazy("cordis-console", 0, cap, max_bytes, Sink::console(Some(Arc::clone(last_error)), true))
     }
+  }
+  pub(super) fn writer(cap: usize, max_bytes: usize, writer: Box<dyn Write + Send>, last_error: &Arc<ErrorSlot>) -> Self {
+    Self::lazy("cordis-writer", 4, cap, max_bytes, Sink::Writer { io: BufWriter::with_capacity(64 * 1024, writer), last_error: Arc::clone(last_error) })
   }
   pub(super) fn send(&self, msg: &Arc<Message>, opts: FormatOptions, mode: BackpressureMode, is_stderr: bool, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
     let (res, ctx) = match self {

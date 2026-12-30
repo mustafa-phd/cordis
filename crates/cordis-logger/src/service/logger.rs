@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, atomic::Ordering};
 
-use super::dispatch::{GATE_HAS_TARGETS, GATE_SINGLE_STATIC};
+use super::dispatch::{GATE_HAS_TARGETS, GATE_SINGLE_FALLBACK, GATE_SINGLE_STATIC, level_allows};
 use super::{LoggerService, SPAN_LEVELS};
 use crate::level::LoggerType;
-use crate::message::{Bindings, FlatBindings, LogValue, MAX_LOG_BINDINGS, MAX_LOG_TOTAL_BYTES, clamp_entries_into};
+use crate::message::{Bindings, FlatBindings, LogValue, MAX_LOG_BINDINGS, MAX_LOG_TOTAL_BYTES, clamp_entries_into_sorted};
 use crate::trace::{Span, SpanContext, SpanFieldsArc, SpanMeta};
 
 #[derive(Clone)]
@@ -54,10 +54,9 @@ impl Logger {
       return false;
     }
     let g = self.service.inner.gate.0.1.load(Ordering::Relaxed);
-    if (g & GATE_HAS_TARGETS) != 0 {
-      self.check_enabled_with_gate(g, level).is_some()
-    } else {
-      ((g & GATE_SINGLE_STATIC) != 0 && level < (g as u8)) || self.service.is_enabled(level, &self.name, self.level)
+    match self.check_enabled_with_gate(g, level) {
+      Some(0) => self.service.is_enabled(level, &self.name, self.level),
+      res => res.is_some(),
     }
   }
 
@@ -98,10 +97,7 @@ impl Logger {
     } else {
       let mut entries: Vec<(String, LogValue)> = self.bindings.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
       let mut budget = MAX_LOG_TOTAL_BYTES.saturating_sub(self.flat_bindings.as_deref().map_or(0, FlatBindings::approx_bytes));
-      clamp_entries_into(&mut entries, iter, MAX_LOG_BINDINGS, &mut budget);
-      if entries.len() >= 2 {
-        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-      }
+      clamp_entries_into_sorted(&mut entries, iter, MAX_LOG_BINDINGS, &mut budget, None);
       let bindings = Arc::new(entries.iter().cloned().collect::<BTreeMap<_, _>>());
       let flat_bindings = (!entries.is_empty()).then(|| Arc::new(FlatBindings::new(entries)));
       (bindings, flat_bindings)
@@ -112,7 +108,13 @@ impl Logger {
   fn check_enabled_with_gate(&self, gate: u64, level: u8) -> Option<u64> {
     let epoch = gate >> 16;
     if (gate & GATE_HAS_TARGETS) == 0 {
-      return Some(if (gate & GATE_SINGLE_STATIC) != 0 && level < (gate as u8) { epoch } else { 0 });
+      if (gate & GATE_SINGLE_STATIC) != 0 {
+        return (level < (gate as u8)).then_some(epoch);
+      }
+      if (gate & GATE_SINGLE_FALLBACK) != 0 {
+        return self.level.map_or(level < (gate as u8), |ov| level_allows(ov, level)).then_some(epoch);
+      }
+      return Some(0);
     }
     let snap = self.service.inner.snapshot.0.load();
     (level < snap.effective_max_p1(&self.name, self.level)).then_some(snap.epoch)
@@ -135,7 +137,7 @@ impl Logger {
   #[inline(never)]
   fn dispatch_enabled<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(&self, kind: LoggerType, level: u8, args: Vec<LogValue>, fill: F) {
     if let Some(known_epoch) = self.check_enabled_with_gate(self.service.inner.gate.0.1.load(Ordering::Relaxed), level) {
-      self.service.dispatch_checked((kind, level, false, known_epoch), &self.name, &self.shared_name, self.level, args, fill);
+      self.service.dispatch_with_span((kind, level, false, known_epoch), (&self.name, &self.shared_name, self.level), args, None, fill);
     }
   }
 

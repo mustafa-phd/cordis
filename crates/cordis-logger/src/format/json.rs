@@ -33,11 +33,7 @@ impl io::Write for BoundedVecWriter<'_> {
   }
   #[inline(always)]
   fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
-    if self.buf.len().saturating_add(data.len()) > self.max_bytes {
-      return Err(self.fail_overflow());
-    }
-    self.buf.extend_from_slice(data);
-    Ok(())
+    self.write(data).map(|_| ())
   }
   #[inline(always)]
   fn flush(&mut self) -> io::Result<()> {

@@ -37,8 +37,9 @@ pub(super) const SPAN_LEVELS: [(LoggerLevel, LoggerType); 5] = [
   (LoggerLevel::Trace, LoggerType::Trace),
 ];
 
-pub const DEFAULT_BUFFER_CAPACITY: usize = 1000;
+pub const DEFAULT_BUFFER_CAPACITY: usize = 0;
 pub const DEFAULT_BUFFER_MAX_BYTES: usize = 4 * 1024 * 1024;
+const MAX_INITIAL_BUFFER_PREALLOC: usize = 1000;
 
 thread_local! {
   static IN_ERROR_LOG: Cell<bool> = const { Cell::new(false) };
@@ -136,7 +137,7 @@ impl LoggerService {
         #[cfg(not(target_arch = "wasm32"))]
         native: (CachePadded(AtomicU64::new(0)), service_id),
         reg: Mutex::new((1, Some(1))),
-        ring: Mutex::new(RingBuffer { max_records: capacity, max_bytes: DEFAULT_BUFFER_MAX_BYTES, used_bytes: 0, entries: VecDeque::with_capacity(capacity.min(DEFAULT_BUFFER_CAPACITY)) }),
+        ring: Mutex::new(RingBuffer { max_records: capacity, max_bytes: DEFAULT_BUFFER_MAX_BYTES, used_bytes: 0, entries: VecDeque::with_capacity(capacity.min(MAX_INITIAL_BUFFER_PREALLOC)) }),
         empty_bindings: Arc::default(),
         span_events: AtomicU8::new(SpanEvents::NONE.bits()),
         span_event_level: AtomicU8::new(LoggerLevel::Debug.as_u8()),
@@ -395,12 +396,6 @@ impl LoggerService {
     Logger { name, level, bindings: Arc::clone(&self.inner.empty_bindings), flat_bindings: None, shared_name, service: self.clone() }
   }
 
-  pub(super) fn dispatch_checked<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
-    &self, meta: (LoggerType, u8, bool, u64), name: &str, shared_name: &Arc<str>, ov: Option<u8>, args: Vec<LogValue>, fill_bindings: F,
-  ) {
-    self.dispatch_with_span(meta, (name, shared_name, ov), args, None, fill_bindings);
-  }
-
   pub(super) fn dispatch_with_span<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
     &self, (kind, level, is_report, known_epoch): (LoggerType, u8, bool, u64), (name, shared_name, ov): (&str, &Arc<str>, Option<u8>), args: Vec<LogValue>,
     explicit_span: Option<(SpanContext, Option<&SpanMeta>)>, fill_bindings: F,
@@ -463,7 +458,7 @@ impl LoggerService {
         b.set_or_clear_flat_parents(None, None);
       }
       let name: Arc<str> = Arc::from("logger");
-      failures.into_iter().for_each(|err| self.dispatch_checked((LoggerType::Error, 0, true, 0), &name, &name, None, vec![LogValue::String(err)], clear));
+      failures.into_iter().for_each(|err| self.dispatch_with_span((LoggerType::Error, 0, true, 0), (&name, &name, None), vec![LogValue::String(err)], None, clear));
     }
   }
 }

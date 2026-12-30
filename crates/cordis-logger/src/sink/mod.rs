@@ -209,7 +209,10 @@ pub trait Exporter: Send + Sync {
     0
   }
 }
-const STATIC_ERRS: [&str; 4] = ["console exporter queue full; record dropped", "console exporter worker disconnected", "file exporter queue full; record dropped", "file exporter worker disconnected"];
+const STATIC_ERRS: [&str; 6] = [
+  "console exporter queue full; record dropped", "console exporter worker disconnected", "file exporter queue full; record dropped", "file exporter worker disconnected",
+  "writer exporter queue full; record dropped", "writer exporter worker disconnected",
+];
 #[derive(Default)]
 struct ErrorSlot {
   state: CachePadded<AtomicU64>,
@@ -264,22 +267,54 @@ impl ErrorSlot {
 mod backend {
   use super::*;
   use std::io::{self, Write};
-  pub(super) struct ConsoleBackend(Mutex<EncodeScratch>);
+  pub(super) enum ConsoleBackend {
+    Stdio(Mutex<EncodeScratch>),
+    Writer(Mutex<(EncodeScratch, Option<Box<dyn Write + Send>>)>),
+  }
   impl ConsoleBackend {
     pub(super) fn stdio(_: usize, _: usize, _: &Arc<ErrorSlot>) -> Self {
-      Self(Mutex::new(EncodeScratch::new(256)))
+      Self::Stdio(Mutex::new(EncodeScratch::new(256)))
+    }
+    pub(super) fn writer(_: usize, _: usize, writer: Box<dyn Write + Send>, _: &Arc<ErrorSlot>) -> Self {
+      Self::Writer(Mutex::new((EncodeScratch::new(256), Some(writer))))
     }
     pub(super) fn send(&self, msg: &Arc<Message>, opts: FormatOptions, _: BackpressureMode, is_stderr: bool, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
-      let mut s = lock(&self.0);
-      let res = encode_record_into(opts, msg, &mut s).and_then(|()| (if is_stderr { io::stderr().write_all(s.as_bytes()) } else { io::stdout().write_all(s.as_bytes()) }).map_err(|e| e.to_string()));
+      let res = match self {
+        Self::Stdio(m) => {
+          let mut s = lock(m);
+          encode_record_into(opts, msg, &mut s).and_then(|()| (if is_stderr { io::stderr().write_all(s.as_bytes()) } else { io::stdout().write_all(s.as_bytes()) }).map_err(|e| e.to_string()))
+        }
+        Self::Writer(m) => {
+          let mut g = lock(m);
+          let (s, w) = &mut *g;
+          let Some(w) = w.as_mut() else {
+            last_error.bump_odd(6);
+            return Err(STATIC_ERRS[5].to_owned());
+          };
+          encode_record_into(opts, msg, s).and_then(|()| w.write_all(s.as_bytes()).map_err(|e| e.to_string()))
+        }
+      };
       last_error.set(res.as_ref().err().cloned());
       res
     }
     pub(super) fn dropped_count(&self) -> u64 {
       0
     }
-    pub(super) fn sync(&self, _: bool) {
-      let _ = (io::stdout().flush(), io::stderr().flush());
+    pub(super) fn sync(&self, close: bool) {
+      match self {
+        Self::Stdio(_) => {
+          let _ = (io::stdout().flush(), io::stderr().flush());
+        }
+        Self::Writer(m) => {
+          let mut g = lock(m);
+          if let Some(w) = g.1.as_mut() {
+            let _ = w.flush();
+          }
+          if close {
+            g.1 = None;
+          }
+        }
+      }
     }
   }
 }
@@ -291,6 +326,11 @@ mod native;
 pub use file::{FileExporter, FileExporterConfig};
 #[cfg(not(target_arch = "wasm32"))]
 use native as backend;
+fn normalize_queue_config(mut config: ExporterConfig) -> ExporterConfig {
+  config.queue_capacity = if config.queue_capacity == 0 { DEFAULT_QUEUE_CAPACITY } else { config.queue_capacity };
+  config.queue_max_bytes = if config.queue_max_bytes == 0 { DEFAULT_QUEUE_MAX_BYTES } else { config.queue_max_bytes };
+  config
+}
 pub struct ConsoleExporter {
   config: ExporterConfig,
   backend: backend::ConsoleBackend,
@@ -305,9 +345,8 @@ impl ConsoleExporter {
   pub fn new() -> Self {
     Self::default()
   }
-  pub fn with_config(mut config: ExporterConfig) -> Self {
-    config.queue_capacity = if config.queue_capacity == 0 { DEFAULT_QUEUE_CAPACITY } else { config.queue_capacity };
-    config.queue_max_bytes = if config.queue_max_bytes == 0 { DEFAULT_QUEUE_MAX_BYTES } else { config.queue_max_bytes };
+  pub fn with_config(config: ExporterConfig) -> Self {
+    let config = normalize_queue_config(config);
     let last_error = Arc::default();
     let backend = backend::ConsoleBackend::stdio(config.queue_capacity, config.queue_max_bytes, &last_error);
     Self { config, backend, last_error }
@@ -318,3 +357,25 @@ impl ConsoleExporter {
   }
 }
 impl_exporter_boilerplate!(ConsoleExporter);
+
+/// Exporter that routes formatted log records to any custom `std::io::Write + Send + 'static` sink.
+pub struct WriterExporter {
+  config: ExporterConfig,
+  backend: backend::ConsoleBackend,
+  last_error: Arc<ErrorSlot>,
+}
+impl WriterExporter {
+  pub fn new<W: std::io::Write + Send + 'static>(writer: W) -> Self {
+    Self::with_config(writer, ExporterConfig::default())
+  }
+  pub fn with_config<W: std::io::Write + Send + 'static>(writer: W, config: ExporterConfig) -> Self {
+    let config = normalize_queue_config(config);
+    let last_error = Arc::default();
+    let backend = backend::ConsoleBackend::writer(config.queue_capacity, config.queue_max_bytes, Box::new(writer), &last_error);
+    Self { config, backend, last_error }
+  }
+  fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions) -> Result<(), String> {
+    self.backend.send(msg, opts, self.config.backpressure, false, &self.last_error)
+  }
+}
+impl_exporter_boilerplate!(WriterExporter);

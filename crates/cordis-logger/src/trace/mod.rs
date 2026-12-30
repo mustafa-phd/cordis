@@ -14,6 +14,7 @@ use std::sync::{
 };
 use std::task::{Context, Poll};
 
+use arc_swap::ArcSwapOption;
 pub use context::{SpanContext, TRACE_FLAG_SAMPLED};
 pub use fields::{SpanFields, SpanFieldsIter};
 pub(crate) use fields::{SpanFieldsArc, SpanMeta};
@@ -141,7 +142,8 @@ impl Span {
       self.lifecycle = None;
       return self;
     }
-    let lc = Arc::new(SpanLifecycle { logger: logger.clone(), context: self.context, meta: self.meta.clone(), events, created_at: MonotonicTime::now(), busy_ns: AtomicU64::new(0) });
+    let lc =
+      Arc::new(SpanLifecycle { logger: logger.clone(), context: self.context, meta: ArcSwapOption::new(self.meta.clone()), events, created_at: MonotonicTime::now(), busy_ns: AtomicU64::new(0) });
     if events.contains(SpanEvents::NEW) {
       lc.emit("new", None);
     }
@@ -241,6 +243,9 @@ impl Span {
       Some(_) => None,
       None => ts.map(|tracestate| Arc::new(SpanMeta { name: None, names: Arc::from([]), fields: None, tracestate: Some(tracestate), dynamic: OnceLock::new() })),
     };
+    if let Some(lc) = &self.lifecycle {
+      lc.meta.store(self.meta.clone());
+    }
     self
   }
 

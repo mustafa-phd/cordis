@@ -14,3 +14,4 @@ mod logger;
 mod sampling;
 mod service_runtime;
 mod trace_context;
+mod writer_exporter;
