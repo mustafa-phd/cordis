@@ -443,7 +443,7 @@ async fn byte_bus_kv_rpc_concurrent_pool_and_payload_overflow() {
   kv_store.lock().unwrap().insert(("default".into(), "oversized".into()), vec![0xABu8; max_payload + 1]);
   let mut ovf_limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
   ovf_limits.max_payload_bytes = max_payload;
-  let ovf_loader = permissive_loader(ovf_limits).with_allowed_provides(["overflow"]).with_allowed_events(["bound:ev"]);
+  let ovf_loader = permissive_loader(ovf_limits).with_allowed_inject([SERVICE_KV]).with_allowed_provides(["overflow"]).with_allowed_events(["bound:ev"]);
   let (f_ovf, h_ovf, obs_ovf) = mount_e2e(
     &ctx,
     &ovf_loader,
@@ -493,7 +493,7 @@ async fn byte_bus_service_ownership_reserved_names_caps_and_wire_cache() {
   }
   let mut cap_limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
   cap_limits.max_provided_services = 2;
-  let active_loader = permissive_loader(cap_limits).with_allowed_provides(["probe_svc", "svc_2", "svc_3", SERVICE_KV, "__cordis_internal"]);
+  let active_loader = permissive_loader(cap_limits).with_allowed_inject([SERVICE_KV]).with_allowed_provides(["probe_svc", "svc_2", "svc_3", SERVICE_KV, "__cordis_internal"]);
   let (f_probe, h_probe, _) = mount_e2e(
     &ctx,
     &active_loader,
@@ -518,7 +518,7 @@ async fn byte_bus_service_ownership_reserved_names_caps_and_wire_cache() {
   let l1 = standard_loader().with_allowed_provides(["shared_svc"]);
   let (f1, _, _) =
     mount_e2e(&ctx, &l1, "owner-1", CompileOptions::default(), Inject::empty(), None, E2eConfig { service_name: "shared_svc".into(), subscribe_topic: String::new(), greeting: "owner1".into() }).await;
-  let l2 = standard_loader().with_allowed_provides(["plugin2_svc", "shared_svc"]);
+  let l2 = standard_loader().with_allowed_inject(["shared_svc"]).with_allowed_provides(["plugin2_svc", "shared_svc"]);
   let (f2, h2, _) = mount_e2e(
     &ctx,
     &l2,
@@ -534,7 +534,7 @@ async fn byte_bus_service_ownership_reserved_names_caps_and_wire_cache() {
   f2.dispose().await.unwrap();
   let wire = Wire::for_context(&ctx).unwrap();
   wire.try_serve(777, "wire_dyn", Arc::new(WasmRpcService::new_sync("wire_dyn", |_, _| rpc_ok(&EchoResponse { message: "v1".into(), count: 1 })))).unwrap();
-  let l3 = standard_loader().with_allowed_provides(["caller3"]);
+  let l3 = standard_loader().with_allowed_inject(["shared_svc", "wire_dyn"]).with_allowed_provides(["caller3"]);
   let (f3, h3, _) = mount_e2e(
     &ctx,
     &l3,
@@ -574,7 +574,7 @@ async fn byte_bus_reentrancy_dispose_cancellation_and_emit_fail_closed() {
       })),
     )
     .unwrap();
-  let lb = standard_loader().with_allowed_provides(["cycle_b"]);
+  let lb = standard_loader().with_allowed_inject(["bridge_a"]).with_allowed_provides(["cycle_b"]);
   let (fb, _, _) = mount_e2e(
     &ctx,
     &lb,
@@ -585,7 +585,7 @@ async fn byte_bus_reentrancy_dispose_cancellation_and_emit_fail_closed() {
     E2eConfig { service_name: "cycle_b".into(), subscribe_topic: String::new(), greeting: "b".into() },
   )
   .await;
-  let la = standard_loader().with_allowed_provides(["cycle_a"]);
+  let la = standard_loader().with_allowed_inject(["bridge_a", "cycle_b"]).with_allowed_provides(["cycle_a"]);
   let comp_a = la
     .into_component(
       compile_bytes(&la, "cycle-a", guest_wasm_bytes().to_vec(), CompileOptions::default()).await.unwrap(),
@@ -627,7 +627,7 @@ async fn byte_bus_reentrancy_dispose_cancellation_and_emit_fail_closed() {
   let mut lim = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
   lim.max_concurrent_instances = Some(1);
   lim.max_call_duration = None;
-  let l_disp = permissive_loader(lim).with_allowed_provides(["dispose_svc"]);
+  let l_disp = permissive_loader(lim).with_allowed_inject(["blocking_host"]).with_allowed_provides(["dispose_svc"]);
   let (f_disp, h_disp, _) = mount_e2e(
     &ctx,
     &l_disp,
@@ -675,7 +675,7 @@ async fn wall_clock_call_timeout_drops_stalled_instance_releases_permit_and_reco
   let _svc_disp = ctx.provide_named("stalled_host", Arc::new(WasmRpcService::new("stalled_host", |_, _| Box::pin(std::future::pending())))).unwrap();
   let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
   limits.max_call_duration = Some(Duration::from_millis(60));
-  let loader = permissive_loader(limits).with_allowed_provides(["timeout_svc"]);
+  let loader = permissive_loader(limits).with_allowed_inject(["stalled_host"]).with_allowed_provides(["timeout_svc"]);
   let (fiber, handle, _) = mount_e2e(
     &ctx,
     &loader,
@@ -1002,7 +1002,10 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
       EventOptions::default(),
     )
     .unwrap();
-  let loader = standard_loader().with_allowed_provides(["sdk_rpc"]).with_allowed_events(["raw:topic", "e2e:disposed"]);
+  let loader = standard_loader()
+    .with_allowed_inject([SERVICE_FS, SERVICE_HTTP, SERVICE_TIMER, SERVICE_LOGGER, SERVICE_ENV, SERVICE_KV, SERVICE_VARIABLES, SERVICE_SERVER, SERVICE_SSR])
+    .with_allowed_provides(["sdk_rpc"])
+    .with_allowed_events(["raw:topic", "e2e:disposed"]);
   let inject = Inject::from_names([SERVICE_FS, SERVICE_HTTP, SERVICE_TIMER, SERVICE_LOGGER, SERVICE_ENV, SERVICE_KV, SERVICE_VARIABLES, SERVICE_SERVER, SERVICE_SSR]);
   let (fiber, handle, _) =
     mount_e2e(&ctx, &loader, "sdk-rpc-e2e", CompileOptions::default(), inject, None, E2eConfig { service_name: "sdk_rpc".into(), subscribe_topic: String::new(), greeting: "sdk".into() }).await;
@@ -1678,13 +1681,14 @@ async fn timer_bridge_hop_limit_trigger_throttle_and_cron_min_interval() {
     )
     .unwrap();
   let hop_rej_c = Arc::clone(&hop_rejected);
-  let loop_loader = permissive_loader(WasmResourceLimits { max_event_hops: 2, min_timer_interval_ms: 10, ..Default::default() }).with_allowed_events(["timer:loop"]).with_log_sink(Arc::new(
-    move |_plugin, level, msg| {
+  let loop_loader = permissive_loader(WasmResourceLimits { max_event_hops: 2, min_timer_interval_ms: 10, ..Default::default() })
+    .with_allowed_inject([SERVICE_TIMER, "recorder"])
+    .with_allowed_events(["timer:loop"])
+    .with_log_sink(Arc::new(move |_plugin, level, msg| {
       if level == WasmLogLevel::Warn && msg.contains("event hop limit exceeded") {
         hop_rej_c.notify_waiters();
       }
-    },
-  ));
+    }));
   let sched_bytes = encode_postcard(&ScheduleTimerRequest { delay_ms: 20, event_name: "timer:loop".into(), payload: b"x".to_vec(), repeat: false }).unwrap();
   let loop_wasm = common::build_timer_loop_plugin_wasm("timer:loop", "recorder", &sched_bytes);
   let comp = loop_loader.load_bytes("timer-loop", loop_wasm, ComponentOptions::new().with_inject(Inject::from([SERVICE_TIMER, "recorder"]))).await.unwrap();
@@ -1927,7 +1931,7 @@ async fn inbound_streaming_large_body_reject_ownership_duplex_and_limit_e2e() {
     .unwrap();
   let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
   limits.initial_fuel = None;
-  let loader = permissive_loader(limits).with_allowed_provides(["stream_e2e", SERVICE_SERVER]).with_allowed_events(["e2e:disposed"]);
+  let loader = permissive_loader(limits).with_allowed_inject([SERVICE_SERVER, "stream_gate"]).with_allowed_provides(["stream_e2e", SERVICE_SERVER]).with_allowed_events(["e2e:disposed"]);
   let (fiber, handle, _) = mount_e2e(
     &ctx,
     &loader,
@@ -1991,7 +1995,7 @@ async fn inbound_streaming_large_body_reject_ownership_duplex_and_limit_e2e() {
   let _d2 = ctx2.provide_named(SERVICE_SERVER, Arc::new(server_rpc_service(reg2.clone()))).unwrap();
   let mut lim2 = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
   lim2.max_inbound_stream_bytes = 64 * 1024;
-  let loader2 = permissive_loader(lim2).with_allowed_provides(["limit_e2e", SERVICE_SERVER]).with_allowed_events(["e2e:disposed"]);
+  let loader2 = permissive_loader(lim2).with_allowed_inject([SERVICE_SERVER]).with_allowed_provides(["limit_e2e", SERVICE_SERVER]).with_allowed_events(["e2e:disposed"]);
   let (f2, h2, _) = mount_e2e(
     &ctx2,
     &loader2,
@@ -2060,7 +2064,10 @@ async fn wasm_reapply_deduplicates_stateful_bridges_across_pool_lifecycle() {
     reg.attach_http_bridge(WasmHttpBridge::new(server)).unwrap();
     let (ssr, timer_svc, _ds) = (SsrBridge::new(), Arc::new(timer_rpc_service(ctx.clone())), ctx.provide_named(SERVICE_SERVER, Arc::new(server_rpc_service(reg.clone()))).unwrap());
     let (_dr, _dt) = (ctx.provide_named(SERVICE_SSR, Arc::new(ssr_rpc_service(ssr.clone()))).unwrap(), ctx.provide_named(SERVICE_TIMER, Arc::clone(&timer_svc)).unwrap());
-    let loader = permissive_loader(limits).with_allowed_provides(["reapply_e2e", SERVICE_SERVER, SERVICE_SSR]).with_allowed_events(["e2e:disposed", "reapply:anon", "reapply:cron", "reapply:named"]);
+    let loader = permissive_loader(limits)
+      .with_allowed_inject([SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, "reapply_gate"])
+      .with_allowed_provides(["reapply_e2e", SERVICE_SERVER, SERVICE_SSR])
+      .with_allowed_events(["e2e:disposed", "reapply:anon", "reapply:cron", "reapply:named"]);
     let (fiber, handle, _) = mount_e2e(
       ctx,
       &loader,

@@ -42,7 +42,7 @@ fn wasi_http_request_and_response_builders_headers_and_body_helpers() {
     .expect("encode postcard request");
   assert_eq!((req.method(), req.path_with_query(), req.path(), req.query()), (&Method::Post, "/api/items?page=2&tag=rust&flag", "/api/items", Some("page=2&tag=rust&flag")));
   for (k, exp) in [("page", Some("2")), ("tag", Some("rust")), ("flag", Some("")), ("missing", None)] {
-    assert_eq!(req.query_param(k), exp);
+    assert_eq!(req.query_param(k).expect("query_param").as_deref(), exp);
   }
   assert_eq!((req.scheme_ref(), req.authority_str()), (Some(&Scheme::Https), Some("api.cordis.test")));
   assert_eq!((req.header_value("AUTHORIZATION"), req.header_value("x-temp"), req.header_value("content-type")), (Some("Bearer updated"), None, Some(POSTCARD_CONTENT_TYPE)));
@@ -1824,25 +1824,34 @@ fn wasi_http_query_decoded_repeated_keys_and_query_as() {
   use std::borrow::Cow;
   use std::collections::BTreeMap;
 
-  // 1. Percent-decoding, '+' spaces, UTF-8, malformed escapes, keys without '=', repeated keys, and raw query_param preservation
+  // 1. Percent-decoding, '+' spaces, UTF-8, malformed escapes, keys without '=', repeated keys, and unified decoded query_param
   let req = Request::get("/search?q=hello+world%21&lang=%E4%B8%AD%E6%96%87&emoji=%F0%9F%A6%80&tag=rust&tag=wasm+32&tag=a%2Fb%3Dc%26d&flag&&bad=%ZZ%2%2g%&raw_utf8=%FF&expr=x=y=z");
-  assert_eq!(req.query_param("q"), Some("hello+world%21"));
-  assert_eq!(req.query_param("tag"), Some("rust"));
-  assert_eq!(req.query_param_decoded("q"), Some(Cow::Owned(String::from("hello world!"))));
-  assert_eq!(req.query_param_decoded("lang"), Some(Cow::Owned(String::from("中文"))));
-  assert_eq!(req.query_param_decoded("emoji"), Some(Cow::Owned(String::from("🦀"))));
-  assert_eq!(req.query_param_decoded("flag"), Some(Cow::Borrowed("")));
-  assert_eq!(req.query_param_decoded("bad"), Some(Cow::Owned(String::from("%ZZ%2%2g%"))));
-  assert_eq!(req.query_param_decoded("raw_utf8"), Some(Cow::Owned(String::from("\u{FFFD}"))));
-  assert_eq!(req.query_param_decoded("expr"), Some(Cow::Borrowed("x=y=z")));
-  assert_eq!(req.query_param_decoded("missing"), None);
-  assert!(matches!(req.query_param_decoded("tag"), Some(Cow::Borrowed("rust"))));
+  assert_eq!(req.query_param("q").expect("q"), Some(Cow::Owned(String::from("hello world!"))));
+  assert_eq!(req.query_param("lang").expect("lang"), Some(Cow::Owned(String::from("中文"))));
+  assert_eq!(req.query_param("emoji").expect("emoji"), Some(Cow::Owned(String::from("🦀"))));
+  assert_eq!(req.query_param("flag").expect("flag"), Some(Cow::Borrowed("")));
+  assert_eq!(req.query_param("bad").expect("bad"), Some(Cow::Owned(String::from("%ZZ%2%2g%"))));
+  assert_eq!(req.query_param("raw_utf8").expect("raw_utf8"), Some(Cow::Owned(String::from("\u{FFFD}"))));
+  assert_eq!(req.query_param("expr").expect("expr"), Some(Cow::Borrowed("x=y=z")));
+  assert_eq!(req.query_param("missing").expect("missing"), None);
+  assert!(matches!(req.query_param("tag").expect("tag"), Some(Cow::Borrowed("rust"))));
 
-  let tags: Vec<String> = req.query_params("tag").map(Cow::into_owned).collect();
+  // Percent-encoded keys decode identically across query_param, query_pairs, query_params, and query_as (prevents middleware/handler smuggling).
+  #[derive(Debug, PartialEq, Eq, Deserialize)]
+  struct RoleQuery {
+    role: String,
+  }
+  let smuggled = Request::get("/admin?r%6fle=admin&r%6fle=auditor");
+  assert_eq!(smuggled.query_param("role").expect("decoded key"), Some(Cow::Borrowed("admin")));
+  assert_eq!(smuggled.query_params("role").expect("decoded params").collect::<Vec<_>>(), vec![Cow::Borrowed("admin"), Cow::Borrowed("auditor")]);
+  assert_eq!(smuggled.query_pairs().expect("decoded pairs").collect::<Vec<_>>(), vec![(Cow::Owned("role".into()), Cow::Borrowed("admin")), (Cow::Owned("role".into()), Cow::Borrowed("auditor"))]);
+  assert_eq!(Request::get("/admin?r%6fle=admin").query_as::<RoleQuery>().expect("decoded query_as"), RoleQuery { role: "admin".into() });
+
+  let tags: Vec<String> = req.query_params("tag").expect("tags").map(Cow::into_owned).collect();
   assert_eq!(tags, vec!["rust", "wasm 32", "a/b=c&d"]);
-  assert_eq!(req.query_params("missing").count(), 0);
+  assert_eq!(req.query_params("missing").expect("missing params").count(), 0);
 
-  let pairs: Vec<(String, String)> = req.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+  let pairs: Vec<(String, String)> = req.query_pairs().expect("pairs").map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
   assert_eq!(
     pairs,
     vec![
@@ -1862,9 +1871,9 @@ fn wasi_http_query_decoded_repeated_keys_and_query_as() {
   // 2. Empty and absent query strings
   for path in ["/items", "/items?", "/items?&&"] {
     let r = Request::get(path);
-    assert_eq!(r.query_pairs().count(), 0);
-    assert_eq!(r.query_param_decoded("a"), None);
-    assert_eq!(r.query_params("a").count(), 0);
+    assert_eq!(r.query_pairs().expect("empty pairs").count(), 0);
+    assert_eq!(r.query_param("a").expect("empty param"), None);
+    assert_eq!(r.query_params("a").expect("empty params").count(), 0);
   }
 
   // 3. Typed query_as: optional/defaulted fields, numbers, bool, char, enum, newtype
@@ -1902,7 +1911,7 @@ fn wasi_http_query_decoded_repeated_keys_and_query_as() {
     parsed,
     SearchQuery { q: "hello rust".into(), page: 3, offset: Some(-10), ratio: Some(2.5), active: Some(true), grade: Some('A'), sort: Some(SortOrder::Desc), tenant: Some(TenantId(99)) }
   );
-  let tags: Vec<String> = typed_req.query_params("tag").map(|v| v.into_owned()).collect();
+  let tags: Vec<String> = typed_req.query_params("tag").expect("typed tags").map(|v| v.into_owned()).collect();
   assert_eq!(tags, vec!["a".to_owned(), "b c".to_owned()]);
 
   // Map (last-wins for duplicate scalar key) and Vec<(String, String)>
@@ -1989,19 +1998,19 @@ fn wasi_http_form_codecs_content_type_and_urlencoded_error_response() {
   assert_eq!(FORM_CONTENT_TYPE, "application/x-www-form-urlencoded");
 
   // 1. body_form_pairs & form_pairs
-  let req = Request::post("/submit").body_form_pairs([("name", "Jane Doe"), ("note", "a+b=c&d/e"), ("lang", "中文"), ("tag", "r1"), ("tag", "r2")]);
+  let req = Request::post("/submit").body_form_pairs([("name", "Jane Doe"), ("note", "a+b=c&d/e"), ("lang", "中文"), ("tag", "r1"), ("tag", "r2")]).expect("encode form pairs");
   assert_eq!(req.header_value("content-type"), Some(FORM_CONTENT_TYPE));
   assert_eq!(req.text().expect("utf8"), "name=Jane+Doe&note=a%2Bb%3Dc%26d%2Fe&lang=%E4%B8%AD%E6%96%87&tag=r1&tag=r2");
-  let decoded_pairs: Vec<(String, String)> = req.form_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+  let decoded_pairs: Vec<(String, String)> = req.form_pairs().expect("form pairs").map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
   assert_eq!(decoded_pairs, vec![("name".into(), "Jane Doe".into()), ("note".into(), "a+b=c&d/e".into()), ("lang".into(), "中文".into()), ("tag".into(), "r1".into()), ("tag".into(), "r2".into())]);
 
   // form_pairs on borrowed &[u8] body
   let slice_req = Request::with_body(Method::Post, "/raw", b"k=hello+world&flag".as_slice());
-  let slice_pairs: Vec<(Cow<'_, str>, Cow<'_, str>)> = slice_req.form_pairs().collect();
+  let slice_pairs: Vec<(Cow<'_, str>, Cow<'_, str>)> = slice_req.form_pairs().expect("slice form pairs").collect();
   assert_eq!(slice_pairs, vec![(Cow::Borrowed("k"), Cow::Owned(String::from("hello world"))), (Cow::Borrowed("flag"), Cow::Borrowed(""))]);
 
   // Custom Content-Type preserved if set before body_form_pairs / body_form
-  let custom_pairs = Request::post("/submit").header("Content-Type", "application/x-www-form-urlencoded; charset=utf-8").body_form_pairs([("a", "1")]);
+  let custom_pairs = Request::post("/submit").header("Content-Type", "application/x-www-form-urlencoded; charset=utf-8").body_form_pairs([("a", "1")]).expect("custom ct form pairs");
   assert_eq!(custom_pairs.header_value("content-type"), Some("application/x-www-form-urlencoded; charset=utf-8"));
 
   // 2. body_form & form typed round-trip
@@ -2061,21 +2070,31 @@ fn wasi_http_form_codecs_content_type_and_urlencoded_error_response() {
 fn wasi_http_urlencoded_enforces_byte_and_pair_bounds() {
   use cordis_package_sdk::wasi_http::{HttpError, MAX_URLENCODED_BYTES, MAX_URLENCODED_PAIRS, Request};
 
-  // Oversized byte payload is rejected by query_as and form, and truncated by pair iterators.
+  // Oversized byte payload fails closed across query_param, query_pairs, query_params, query_as, form_pairs, form, body_form_pairs, and body_form.
   let oversized_val = "a".repeat(MAX_URLENCODED_BYTES + 16);
-  let oversized_query = format!("/items?k={oversized_val}");
-  assert!(matches!(Request::get(oversized_query.clone()).query_as::<Vec<(String, String)>>(), Err(HttpError::UrlEncoded(_))));
+  let oversized_req = Request::get(format!("/items?k={oversized_val}"));
+  assert!(matches!(oversized_req.query_param("k"), Err(HttpError::UrlEncoded(_))));
+  assert!(matches!(oversized_req.query_pairs(), Err(HttpError::UrlEncoded(_))));
+  assert!(matches!(oversized_req.query_params("k"), Err(HttpError::UrlEncoded(_))));
+  assert!(matches!(oversized_req.query_as::<Vec<(String, String)>>(), Err(HttpError::UrlEncoded(_))));
   let oversized_body = format!("k={oversized_val}").into_bytes();
-  assert!(matches!(Request::post("/submit").body(oversized_body.clone()).form::<Vec<(String, String)>>(), Err(HttpError::UrlEncoded(_))));
+  let oversized_form = Request::post("/submit").body(oversized_body);
+  assert!(matches!(oversized_form.form_pairs(), Err(HttpError::UrlEncoded(_))));
+  assert!(matches!(oversized_form.form::<Vec<(String, String)>>(), Err(HttpError::UrlEncoded(_))));
+  assert!(matches!(Request::post("/submit").body_form_pairs([("k", oversized_val.as_str())]), Err(HttpError::UrlEncoded(_))));
   assert!(matches!(Request::post("/submit").body_form(&[("k", oversized_val.as_str())]), Err(HttpError::UrlEncoded(_))));
 
-  // Excess pair count is rejected by query_as, form, and body_form, and capped in pair iterators.
+  // Excess pair count fails closed across query_param, query_pairs, query_params, query_as, form_pairs, form, and body_form_pairs.
   let many_pairs: String = (0..=MAX_URLENCODED_PAIRS).map(|i| format!("k{i}=1")).collect::<Vec<_>>().join("&");
   let many_req = Request::get(format!("/items?{many_pairs}"));
-  assert_eq!(many_req.query_pairs().count(), MAX_URLENCODED_PAIRS);
+  assert!(matches!(many_req.query_param("k0"), Err(HttpError::UrlEncoded(_))));
+  assert!(matches!(many_req.query_pairs(), Err(HttpError::UrlEncoded(_))));
+  assert!(matches!(many_req.query_params("k0"), Err(HttpError::UrlEncoded(_))));
   assert!(matches!(many_req.query_as::<Vec<(String, String)>>(), Err(HttpError::UrlEncoded(_))));
 
   let many_form = Request::post("/submit").body(many_pairs.into_bytes());
-  assert_eq!(many_form.form_pairs().count(), MAX_URLENCODED_PAIRS);
+  assert!(matches!(many_form.form_pairs(), Err(HttpError::UrlEncoded(_))));
   assert!(matches!(many_form.form::<Vec<(String, String)>>(), Err(HttpError::UrlEncoded(_))));
+  let many_vec: Vec<(String, &'static str)> = (0..=MAX_URLENCODED_PAIRS).map(|i| (format!("k{i}"), "1")).collect();
+  assert!(matches!(Request::post("/submit").body_form_pairs(many_vec.iter().map(|(k, v)| (k.as_str(), *v))), Err(HttpError::UrlEncoded(_))));
 }
