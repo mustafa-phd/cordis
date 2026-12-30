@@ -1,0 +1,320 @@
+use std::collections::HashMap;
+use std::fmt;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, AtomicU8};
+use std::sync::{
+  Arc, Mutex,
+  atomic::{AtomicU64, Ordering},
+};
+
+#[cfg(target_arch = "wasm32")]
+use crate::format::{EncodeScratch, encode_record_into};
+use crate::format::{FormatOptions, OutputFormat, TimestampFormat};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::format::{format_ymd, with_encoded_record};
+use crate::level::{LogLevelFilter, LoggerLevel, LoggerType, lookup_prefix_with_default};
+use crate::message::Message;
+use cordis_core::lock::lock;
+use serde::{Deserialize, Serialize};
+pub const DEFAULT_QUEUE_CAPACITY: usize = 4_096;
+pub const DEFAULT_QUEUE_MAX_BYTES: usize = 4 * 1024 * 1024;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum BackpressureMode {
+  #[default]
+  Lossy,
+  Block,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ConsoleStream {
+  #[default]
+  Split,
+  Stderr,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RotationPolicy {
+  #[default]
+  None,
+  Daily,
+  Hourly,
+  Minutely,
+  Size(u64),
+  DailyOrSize(u64),
+  HourlyOrSize(u64),
+  MinutelyOrSize(u64),
+}
+impl RotationPolicy {
+  const UNITS: [(&str, u64); 3] = [("gb", 1024 * 1024 * 1024), ("mb", 1024 * 1024), ("kb", 1024)];
+  const PLAIN: [Self; 4] = [Self::None, Self::Daily, Self::Hourly, Self::Minutely];
+  const SIZED: [fn(u64) -> Self; 4] = [Self::Size, Self::DailyOrSize, Self::HourlyOrSize, Self::MinutelyOrSize];
+  const fn parts(self) -> (&'static str, u64, Option<u64>) {
+    match self {
+      Self::None => ("none", 0, None),
+      Self::Daily => ("daily", 86_400_000, None),
+      Self::Hourly => ("hourly", 3_600_000, None),
+      Self::Minutely => ("minutely", 60_000, None),
+      Self::Size(n) => ("size", 0, Some(n)),
+      Self::DailyOrSize(n) => ("daily-or-size", 86_400_000, Some(n)),
+      Self::HourlyOrSize(n) => ("hourly-or-size", 3_600_000, Some(n)),
+      Self::MinutelyOrSize(n) => ("minutely-or-size", 60_000, Some(n)),
+    }
+  }
+  pub fn parse(raw: &str) -> Result<Self, String> {
+    let (err, t) = (|| format!("invalid log rotation policy \"{raw}\""), raw.trim());
+    if let Some(p) = Self::PLAIN.into_iter().find(|p| t.eq_ignore_ascii_case(p.parts().0)) {
+      return Ok(p);
+    }
+    let (pfx, s) = t.split_once(':').map(|(a, b)| (a, b.trim())).ok_or_else(err)?;
+    let split = s.bytes().position(|b| !b.is_ascii_digit()).unwrap_or(s.len());
+    let (n, u) = (s[..split].parse::<u64>().map_err(|_| err())?, s[split..].trim());
+    let mult = if u.is_empty() || u.eq_ignore_ascii_case("b") { 1 } else { Self::UNITS.iter().find_map(|&(k, m)| u.eq_ignore_ascii_case(k).then_some(m)).ok_or_else(err)? };
+    let b = n.checked_mul(mult).filter(|&b| b > 0).ok_or_else(err)?;
+    Self::SIZED.into_iter().map(|ctor| ctor(b)).find(|p| pfx.eq_ignore_ascii_case(p.parts().0)).ok_or_else(err)
+  }
+}
+impl std::str::FromStr for RotationPolicy {
+  type Err = String;
+  fn from_str(s: &str) -> Result<Self, Self::Err> {
+    Self::parse(s)
+  }
+}
+impl fmt::Display for RotationPolicy {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let (pfx, _, Some(n)) = self.parts() else { return f.write_str(self.parts().0) };
+    if let Some((u, d)) = Self::UNITS.into_iter().find(|&(_, d)| n > 0 && n.is_multiple_of(d)) { write!(f, "{pfx}:{}{u}", n / d) } else { write!(f, "{pfx}:{n}b") }
+  }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExporterConfig {
+  pub levels: Option<HashMap<String, u8>>,
+  pub format: OutputFormat,
+  pub timestamps: bool,
+  pub timestamp_format: TimestampFormat,
+  pub ansi: bool,
+  pub span_list: bool,
+  pub stream: ConsoleStream,
+  pub queue_capacity: usize,
+  pub queue_max_bytes: usize,
+  pub backpressure: BackpressureMode,
+}
+impl Default for ExporterConfig {
+  fn default() -> Self {
+    Self {
+      levels: None,
+      format: OutputFormat::Pretty,
+      timestamps: true,
+      timestamp_format: TimestampFormat::Iso8601,
+      ansi: false,
+      span_list: true,
+      stream: ConsoleStream::Split,
+      queue_capacity: DEFAULT_QUEUE_CAPACITY,
+      queue_max_bytes: DEFAULT_QUEUE_MAX_BYTES,
+      backpressure: BackpressureMode::Lossy,
+    }
+  }
+}
+macro_rules! builder_setters {
+  ($($fn_name:ident($field:ident: $ty:ty)),+ $(,)?) => {
+    $(
+      pub fn $fn_name(mut self, $field: $ty) -> Self {
+        self.$field = $field;
+        self
+      }
+    )+
+  };
+}
+macro_rules! impl_exporter_boilerplate {
+  ($ty:ty) => {
+    impl $ty {
+      pub fn last_error(&self) -> Option<String> {
+        self.last_error.get()
+      }
+      pub fn dropped_count(&self) -> u64 {
+        self.backend.dropped_count()
+      }
+      pub fn shutdown(&self) {
+        self.backend.sync(true);
+      }
+    }
+    impl Exporter for $ty {
+      fn config(&self) -> ExporterConfig {
+        self.config.clone()
+      }
+      fn export(&self, msg: &Message) -> Result<(), String> {
+        self.write_record(&Arc::new(msg.clone()), FormatOptions::from_config(&self.config))
+      }
+      fn export_shared(&self, msg: &Arc<Message>) -> Result<(), String> {
+        self.write_record(msg, FormatOptions::from_config(&self.config))
+      }
+      fn export_with_config(&self, msg: &Arc<Message>, cfg: &ExporterConfig) -> Result<(), String> {
+        self.write_record(msg, FormatOptions::from_config(cfg))
+      }
+      fn flush(&self) {
+        self.backend.sync(false);
+      }
+      fn dropped_count(&self) -> u64 {
+        self.backend.dropped_count()
+      }
+    }
+    impl Drop for $ty {
+      fn drop(&mut self) {
+        self.backend.sync(true);
+      }
+    }
+  };
+}
+#[derive(Default)]
+#[repr(align(128))]
+pub(crate) struct CachePadded<T>(pub(crate) T);
+impl ExporterConfig {
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn with_default_level(mut self, level: u8) -> Self {
+    self.levels.get_or_insert_default().insert("default".into(), level);
+    self
+  }
+  pub fn set_level_filter(&mut self, filter: &LogLevelFilter) {
+    let map: HashMap<String, u8> = filter.default_level().map(|d| ("default".into(), d)).into_iter().chain(filter.targets().map(|(t, l)| (t.to_owned(), l))).collect();
+    self.levels = (!map.is_empty()).then_some(map);
+  }
+  builder_setters!(
+    with_format(format: OutputFormat),
+    with_timestamps(timestamps: bool),
+    with_timestamp_format(timestamp_format: TimestampFormat),
+    with_ansi(ansi: bool),
+    with_span_list(span_list: bool),
+    with_stream(stream: ConsoleStream),
+    with_queue_capacity(queue_capacity: usize),
+    with_queue_max_bytes(queue_max_bytes: usize),
+    with_backpressure(backpressure: BackpressureMode),
+  );
+  #[inline]
+  pub fn effective_level(&self, name: &str, fallback: Option<u8>) -> u8 {
+    self.levels.as_ref().filter(|m| !m.is_empty()).and_then(|m| lookup_prefix_with_default(m, name)).or(fallback).unwrap_or(LoggerLevel::Info.as_u8())
+  }
+}
+pub trait Exporter: Send + Sync {
+  fn config(&self) -> ExporterConfig {
+    ExporterConfig::default()
+  }
+  fn export(&self, message: &Message) -> Result<(), String>;
+  fn export_shared(&self, message: &Arc<Message>) -> Result<(), String> {
+    self.export(message)
+  }
+  fn export_with_config(&self, message: &Arc<Message>, _config: &ExporterConfig) -> Result<(), String> {
+    self.export_shared(message)
+  }
+  fn flush(&self) {}
+  fn dropped_count(&self) -> u64 {
+    0
+  }
+}
+const STATIC_ERRS: [&str; 4] = ["console exporter queue full; record dropped", "console exporter worker disconnected", "file exporter queue full; record dropped", "file exporter worker disconnected"];
+#[derive(Default)]
+struct ErrorSlot {
+  state: CachePadded<AtomicU64>,
+  err: Mutex<Option<String>>,
+}
+impl ErrorSlot {
+  #[cold]
+  fn bump_odd(&self, kind: u8) {
+    let _ = self.state.0.try_update(Ordering::AcqRel, Ordering::Acquire, |st| {
+      let ep = (st >> 32) as u32;
+      Some((u64::from(ep.wrapping_add(1 + (ep & 1))) << 32) | u64::from(kind))
+    });
+  }
+  fn get(&self) -> Option<String> {
+    let dec = |st: u64| (((st >> 32) & 1) != 0).then(|| (st as u8 as usize).checked_sub(1).and_then(|i| STATIC_ERRS.get(i)).map(|&s| s.to_owned()));
+    dec(self.state.0.load(Ordering::Acquire))?.or_else(|| {
+      let g = lock(&self.err);
+      dec(self.state.0.load(Ordering::Acquire))?.or_else(|| g.clone())
+    })
+  }
+  #[cold]
+  fn set_err(&self, err: String) {
+    *lock(&self.err) = Some(err);
+    self.bump_odd(0);
+  }
+  #[cold]
+  fn clear_locked(&self, expected: Option<u32>) {
+    let (mut g, cur) = (lock(&self.err), self.state.0.load(Ordering::Acquire));
+    let ep = (cur >> 32) as u32;
+    if expected.map_or((ep & 1) != 0, |e| ep == e) && self.state.0.compare_exchange(cur, u64::from(ep.wrapping_add(1)) << 32, Ordering::AcqRel, Ordering::Relaxed).is_ok() && (cur as u8) == 0 {
+      *g = None;
+    }
+  }
+  #[inline]
+  #[cfg(not(target_arch = "wasm32"))]
+  fn clear_if_epoch(&self, expected: u32) {
+    if (expected & 1) != 0 && (self.state.0.load(Ordering::Relaxed) >> 32) as u32 == expected {
+      self.clear_locked(Some(expected));
+    }
+  }
+  #[cfg(target_arch = "wasm32")]
+  fn set(&self, err: Option<String>) {
+    if let Some(e) = err {
+      self.set_err(e)
+    } else if ((self.state.0.load(Ordering::Relaxed) >> 32) & 1) != 0 {
+      self.clear_locked(None)
+    }
+  }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod backend {
+  use super::*;
+  use std::io::{self, Write};
+  pub(super) struct ConsoleBackend(Mutex<EncodeScratch>);
+  impl ConsoleBackend {
+    pub(super) fn stdio(_: usize, _: usize, _: &Arc<ErrorSlot>) -> Self {
+      Self(Mutex::new(EncodeScratch::new(256)))
+    }
+    pub(super) fn send(&self, msg: &Arc<Message>, opts: FormatOptions, _: BackpressureMode, is_stderr: bool, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
+      let mut s = lock(&self.0);
+      let res = encode_record_into(opts, msg, &mut s).and_then(|()| (if is_stderr { io::stderr().write_all(s.as_bytes()) } else { io::stdout().write_all(s.as_bytes()) }).map_err(|e| e.to_string()));
+      last_error.set(res.as_ref().err().cloned());
+      res
+    }
+    pub(super) fn dropped_count(&self) -> u64 {
+      0
+    }
+    pub(super) fn sync(&self, _: bool) {
+      let _ = (io::stdout().flush(), io::stderr().flush());
+    }
+  }
+}
+#[cfg(not(target_arch = "wasm32"))]
+mod file;
+#[cfg(not(target_arch = "wasm32"))]
+mod native;
+#[cfg(not(target_arch = "wasm32"))]
+pub use file::{FileExporter, FileExporterConfig};
+#[cfg(not(target_arch = "wasm32"))]
+use native as backend;
+pub struct ConsoleExporter {
+  config: ExporterConfig,
+  backend: backend::ConsoleBackend,
+  last_error: Arc<ErrorSlot>,
+}
+impl Default for ConsoleExporter {
+  fn default() -> Self {
+    Self::with_config(ExporterConfig::default())
+  }
+}
+impl ConsoleExporter {
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn with_config(mut config: ExporterConfig) -> Self {
+    config.queue_capacity = if config.queue_capacity == 0 { DEFAULT_QUEUE_CAPACITY } else { config.queue_capacity };
+    config.queue_max_bytes = if config.queue_max_bytes == 0 { DEFAULT_QUEUE_MAX_BYTES } else { config.queue_max_bytes };
+    let last_error = Arc::default();
+    let backend = backend::ConsoleBackend::stdio(config.queue_capacity, config.queue_max_bytes, &last_error);
+    Self { config, backend, last_error }
+  }
+  fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions) -> Result<(), String> {
+    let is_stderr = matches!(self.config.stream, ConsoleStream::Stderr) || matches!(msg.kind, LoggerType::Error | LoggerType::Warn);
+    self.backend.send(msg, opts, self.config.backpressure, is_stderr, &self.last_error)
+  }
+}
+impl_exporter_boilerplate!(ConsoleExporter);

@@ -1,0 +1,466 @@
+use super::file::FileState;
+use std::cell::Cell;
+use std::io::{self, BufWriter, Write};
+use std::sync::{Condvar, LazyLock, OnceLock, atomic::AtomicUsize, mpsc as std_mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use super::*;
+const INLINE_ENCODE_THRESHOLD: usize = 4 * 1024;
+pub(super) const FILE_WRITE_BUF_CAP: usize = 128 * 1024;
+const WORKER_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+const QUEUE_SHARDS: usize = 16;
+const ITEMS_SHIFT: u32 = 40;
+const BYTES_MASK: u64 = (1u64 << ITEMS_SHIFT) - 1;
+const STATE_WROTE: u8 = 1;
+const STATE_CLOSED: u8 = 2;
+thread_local! {
+  static PRODUCER_SHARD: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+fn producer_shard_idx() -> usize {
+  static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+  PRODUCER_SHARD
+    .try_with(|c| match c.get() {
+      usize::MAX => {
+        let next = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) & (QUEUE_SHARDS - 1);
+        c.set(next);
+        next
+      }
+      idx => idx,
+    })
+    .unwrap_or(0)
+}
+enum Payload {
+  Inline(usize, usize),
+  Owned(Box<[u8]>),
+}
+struct QueuedRecord(Payload, u64, bool, u32, Option<Arc<ErrorSlot>>);
+#[derive(Default)]
+struct ShardState {
+  queue: Vec<QueuedRecord>,
+  encoded_bytes: Vec<u8>,
+  queued_bytes: u64,
+  last_tag: usize,
+}
+#[derive(Default)]
+struct SharedQueue {
+  cap: u64,
+  max_bytes: u64,
+  shard_arena_cap: usize,
+  used: CachePadded<AtomicU64>,
+  non_empty_mask: CachePadded<AtomicU64>,
+  worker_sleeping: CachePadded<AtomicBool>,
+  waiters_full: CachePadded<AtomicUsize>,
+  closed: AtomicBool,
+  urgent: AtomicBool,
+  shards: [CachePadded<Mutex<ShardState>>; QUEUE_SHARDS],
+  park: Mutex<Vec<std_mpsc::SyncSender<()>>>,
+  not_empty: Condvar,
+  not_full: Condvar,
+}
+impl SharedQueue {
+  fn can_fit(&self, cur: u64, charged: u64) -> bool {
+    charged <= self.max_bytes && (cur >> ITEMS_SHIFT) < self.cap && (cur & BYTES_MASK) + charged <= self.max_bytes
+  }
+  fn release_budget(&self, items: u64, bytes: u64) {
+    self.used.0.fetch_sub((items << ITEMS_SHIFT) | bytes, Ordering::SeqCst);
+    if self.waiters_full.0.load(Ordering::SeqCst) > 0 {
+      let _g = lock(&self.park);
+      self.not_full.notify_all();
+    }
+  }
+}
+struct SendCtx<'a>(BackpressureMode, &'a AtomicU64, &'a Arc<ErrorSlot>, u8, Option<&'a AtomicU8>, bool);
+impl SendCtx<'_> {
+  fn is_closed(&self, q: &SharedQueue) -> bool {
+    q.closed.load(Ordering::Acquire) || self.4.is_some_and(|c| (c.load(Ordering::Acquire) & STATE_CLOSED) != 0)
+  }
+  #[cold]
+  fn fail(&self, disc: bool) -> Result<(), String> {
+    let idx = usize::from(self.3) + usize::from(disc);
+    self.2.bump_odd((idx + 1) as u8);
+    Err(STATIC_ERRS[idx].to_owned())
+  }
+  #[cold]
+  fn drop_lossy(&self) -> Result<(), String> {
+    self.1.fetch_add(1, Ordering::Relaxed);
+    self.fail(false)
+  }
+}
+pub(super) enum Sink {
+  Console { io: (BufWriter<io::Stdout>, BufWriter<io::Stderr>), cur_slot: Option<Arc<ErrorSlot>>, pending: [Vec<Arc<ErrorSlot>>; 2], dedicated: bool },
+  File(Box<FileState>),
+}
+impl Sink {
+  fn console(cur_slot: Option<Arc<ErrorSlot>>, dedicated: bool) -> Self {
+    Self::Console { io: (BufWriter::with_capacity(64 * 1024, io::stdout()), BufWriter::with_capacity(64 * 1024, io::stderr())), cur_slot, pending: [Vec::new(), Vec::new()], dedicated }
+  }
+  fn coalesce_budget(&self, ts: u64, len: usize) -> (u64, u64, u64) {
+    let Self::File(fs) = self else { return (0, u64::MAX, u64::MAX) };
+    let (_, b0, b1, crossed) = fs.bucket_for(ts);
+    let max_b = fs.policy.1;
+    let head = if max_b == u64::MAX {
+      u64::MAX
+    } else {
+      let (cur, first) = (fs.size, len as u64);
+      max_b.saturating_sub(if crossed || (cur > 0 && cur.saturating_add(first) > max_b) { first } else { cur.saturating_add(first) })
+    };
+    (b0, b1, head)
+  }
+  fn write(&mut self, ts: u64, stderr: bool, buf: &[u8], err_gen: u32, slot: Option<Arc<ErrorSlot>>) {
+    match self {
+      Self::Console { io, cur_slot, pending, .. } => {
+        let res = if stderr { io.1.write_all(buf) } else { io.0.write_all(buf) };
+        slot.into_iter().for_each(|s| *cur_slot = Some(s));
+        let Some(s) = cur_slot.as_ref() else { return };
+        if let Err(e) = res {
+          return s.set_err(e.to_string());
+        }
+        s.clear_if_epoch(err_gen);
+        let p = &mut pending[usize::from(stderr)];
+        if !p.iter().any(|x| Arc::ptr_eq(x, s)) {
+          p.push(Arc::clone(s));
+        }
+      }
+      Self::File(fs) => match fs.write_batch(ts, buf) {
+        Ok(()) => fs.last_error.clear_if_epoch(err_gen),
+        Err(e) => fs.last_error.set_err(e.to_string()),
+      },
+    }
+  }
+  fn flush(&mut self, explicit: bool) {
+    match self {
+      Self::Console { io, cur_slot, pending: [p0, p1], dedicated } => {
+        for (w, p) in [(&mut io.0 as &mut dyn Write, p0), (&mut io.1 as &mut dyn Write, p1)] {
+          if (!p.is_empty() || (explicit && *dedicated))
+            && let Err(e) = w.flush()
+          {
+            let msg = e.to_string();
+            if p.is_empty()
+              && let Some(s) = cur_slot.as_ref()
+            {
+              s.set_err(msg.clone());
+            }
+            p.drain(..).for_each(|s| s.set_err(msg.clone()));
+          } else {
+            p.clear();
+          }
+        }
+        cur_slot.take_if(|_| explicit && !*dedicated);
+      }
+      Self::File(fs) => {
+        let _ = fs.flush_buf().map_err(|e| fs.last_error.set_err(e.to_string()));
+      }
+    }
+  }
+}
+struct WorkerHandle {
+  q: Arc<SharedQueue>,
+  join: Mutex<Option<thread::JoinHandle<()>>>,
+}
+impl WorkerHandle {
+  fn spawn(name: &str, cap: usize, max_bytes: usize, mut sink: Sink) -> Result<Self, String> {
+    let (cap, max_bytes) = ((cap.max(1) as u64).min((1u64 << 24) - 1), (max_bytes.max(1) as u64).min(BYTES_MASK));
+    let shard_arena_cap = (max_bytes as usize).min(256 * 1024);
+    let q = Arc::new(SharedQueue { cap, max_bytes, shard_arena_cap, ..SharedQueue::default() });
+    let wq = Arc::clone(&q);
+    let handle = thread::Builder::new()
+      .name(name.to_owned())
+      .spawn(move || {
+        let (mut local, mut local_bytes, mut flushes) = (Vec::with_capacity((cap as usize).min(1024)), Vec::with_capacity(shard_arena_cap), Vec::new());
+        let (mut dirty_since, mut writes_since_check) = (None::<Instant>, 0u32);
+        loop {
+          let mut closed = false;
+          let mut mask = if wq.urgent.load(Ordering::Acquire) { 0 } else { wq.non_empty_mask.0.swap(0, Ordering::AcqRel) };
+          if mask == 0 {
+            let mut p = lock(&wq.park);
+            loop {
+              closed = wq.closed.load(Ordering::Acquire);
+              flushes.append(&mut p);
+              wq.urgent.store(closed, Ordering::Relaxed);
+              if closed || !flushes.is_empty() {
+                mask = (1u64 << QUEUE_SHARDS) - 1;
+                break;
+              }
+              wq.worker_sleeping.0.store(true, Ordering::SeqCst);
+              mask = wq.non_empty_mask.0.swap(0, Ordering::SeqCst);
+              if mask != 0 {
+                wq.worker_sleeping.0.store(false, Ordering::Relaxed);
+                break;
+              }
+              let timed_out = if let Some(rem) = dirty_since.map(|s| WORKER_FLUSH_INTERVAL.saturating_sub(s.elapsed())) {
+                rem.is_zero() || {
+                  let (np, res) = wq.not_empty.wait_timeout(p, rem).unwrap_or_else(|e| e.into_inner());
+                  p = np;
+                  res.timed_out() && !wq.closed.load(Ordering::Acquire) && p.is_empty() && wq.non_empty_mask.0.load(Ordering::SeqCst) == 0
+                }
+              } else {
+                p = wq.not_empty.wait(p).unwrap_or_else(|e| e.into_inner());
+                false
+              };
+              wq.worker_sleeping.0.store(false, Ordering::Relaxed);
+              if timed_out {
+                drop(p);
+                sink.flush(false);
+                (dirty_since, writes_since_check) = (None, 0);
+                break;
+              }
+            }
+          }
+          while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let (batch_items, batch_bytes) = {
+              let mut s = lock(&wq.shards[idx].0);
+              if s.queue.is_empty() {
+                continue;
+              }
+              std::mem::swap(&mut s.queue, &mut local);
+              std::mem::swap(&mut s.encoded_bytes, &mut local_bytes);
+              (local.len() as u64, std::mem::take(&mut s.queued_bytes))
+            };
+            let mut drain = local.drain(..);
+            while let Some(QueuedRecord(mut payload, ts, is_stderr, mut err_gen, slot)) = drain.next() {
+              let mut merged = 1u32;
+              if let Payload::Inline(start, ref mut end) = payload {
+                let (b0, b1, mut head) = sink.coalesce_budget(ts, *end - start);
+                while head > 0
+                  && let Some(QueuedRecord(Payload::Inline(ns, ne), nts, nerr, ng, nslot)) = drain.as_slice().first()
+                  && *ns == *end
+                  && *nerr == is_stderr
+                  && (nslot.is_none() || matches!((nslot, &slot), (Some(a), Some(b)) if Arc::ptr_eq(a, b)))
+                  && (*ne - *ns) as u64 <= head
+                  && *nts >= b0
+                  && *nts <= b1
+                {
+                  (*end, head, err_gen, merged) = (*ne, head - (*ne - *ns) as u64, *ng, merged.wrapping_add(1));
+                  let _ = drain.next();
+                }
+              }
+              let buf = match &payload {
+                Payload::Inline(s, e) => &local_bytes[*s..*e],
+                Payload::Owned(b) => b,
+              };
+              sink.write(ts, is_stderr, buf, err_gen, slot);
+              writes_since_check = writes_since_check.wrapping_add(merged);
+              if writes_since_check >= 256 {
+                writes_since_check = 0;
+                let now = Instant::now();
+                if now.saturating_duration_since(*dirty_since.get_or_insert(now)) >= WORKER_FLUSH_INTERVAL {
+                  sink.flush(false);
+                  dirty_since = None;
+                }
+              }
+            }
+            drop(drain);
+            local_bytes.clear();
+            wq.release_budget(batch_items, batch_bytes);
+          }
+          if !flushes.is_empty() {
+            sink.flush(true);
+            (dirty_since, writes_since_check) = (None, 0);
+            flushes.drain(..).for_each(|ack| _ = ack.send(()));
+          }
+          if closed {
+            break;
+          }
+          if writes_since_check > 0 {
+            dirty_since.get_or_insert_with(Instant::now);
+          }
+          (0..256).take_while(|_| !wq.urgent.load(Ordering::Acquire)).for_each(|_| std::hint::spin_loop());
+        }
+        sink.flush(true);
+        let mut p = lock(&wq.park);
+        wq.closed.store(true, Ordering::SeqCst);
+        p.drain(..).for_each(|ack| _ = ack.send(()));
+        wq.not_full.notify_all();
+      })
+      .map_err(|e| format!("failed to spawn {name} worker: {e}"))?;
+    Ok(Self { q, join: Mutex::new(Some(handle)) })
+  }
+  fn enqueue(&self, msg: &Arc<Message>, opts: FormatOptions, is_stderr: bool, ctx: &SendCtx<'_>) -> Result<(), String> {
+    if ctx.is_closed(&self.q) {
+      return ctx.fail(true);
+    }
+    if ctx.0 == BackpressureMode::Lossy {
+      let cur = self.q.used.0.load(Ordering::Relaxed);
+      if (cur >> ITEMS_SHIFT) >= self.q.cap || (cur & BYTES_MASK) >= self.q.max_bytes {
+        return ctx.drop_lossy();
+      }
+    }
+    with_encoded_record(opts, msg, |bytes| {
+      let (err_gen, len, ts) = ((ctx.2.state.0.load(Ordering::Relaxed) >> 32) as u32, bytes.len(), msg.ts);
+      let (charged, block) = ((len as u64).min(BYTES_MASK), ctx.0 == BackpressureMode::Block);
+      if charged > self.q.max_bytes {
+        return ctx.drop_lossy();
+      }
+      while self.q.used.0.try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| self.q.can_fit(cur, charged).then_some(cur + ((1u64 << ITEMS_SHIFT) | charged))).is_err() {
+        if ctx.is_closed(&self.q) {
+          return ctx.fail(true);
+        }
+        if !block {
+          return ctx.drop_lossy();
+        }
+        let mut p = lock(&self.q.park);
+        self.q.waiters_full.0.fetch_add(1, Ordering::SeqCst);
+        while !ctx.is_closed(&self.q) && !self.q.can_fit(self.q.used.0.load(Ordering::SeqCst), charged) {
+          self.q.urgent.store(true, Ordering::Release);
+          self.q.not_empty.notify_one();
+          p = self.q.not_full.wait(p).unwrap_or_else(|e| e.into_inner());
+        }
+        self.q.waiters_full.0.fetch_sub(1, Ordering::SeqCst);
+      }
+      let shard_idx = producer_shard_idx();
+      let wake = {
+        let mut s = lock(&self.q.shards[shard_idx].0);
+        if ctx.is_closed(&self.q) {
+          drop(s);
+          self.q.release_budget(1, charged);
+          return ctx.fail(true);
+        }
+        let (was_empty, s) = (s.queue.is_empty(), &mut *s);
+        if s.encoded_bytes.capacity() == 0 && len <= INLINE_ENCODE_THRESHOLD {
+          s.encoded_bytes.reserve(self.q.shard_arena_cap);
+        }
+        let payload = if len <= INLINE_ENCODE_THRESHOLD && len <= s.encoded_bytes.capacity().saturating_sub(s.encoded_bytes.len()) {
+          let start = s.encoded_bytes.len();
+          s.encoded_bytes.extend_from_slice(bytes);
+          Payload::Inline(start, s.encoded_bytes.len())
+        } else {
+          Payload::Owned(Box::from(bytes))
+        };
+        let tag = Arc::as_ptr(ctx.2) as usize;
+        let slot = (ctx.5 && (was_empty || s.last_tag != tag)).then(|| {
+          s.last_tag = tag;
+          Arc::clone(ctx.2)
+        });
+        s.queue.push(QueuedRecord(payload, ts, is_stderr, err_gen, slot));
+        s.queued_bytes = s.queued_bytes.saturating_add(charged);
+        if was_empty {
+          self.q.non_empty_mask.0.fetch_or(1u64 << shard_idx, Ordering::SeqCst);
+        }
+        was_empty && self.q.worker_sleeping.0.load(Ordering::SeqCst)
+      };
+      if wake {
+        let _g = lock(&self.q.park);
+        self.q.not_empty.notify_one();
+      }
+      Ok(())
+    })
+    .inspect_err(|err| ctx.2.set_err(err.clone()))?
+  }
+  fn sync(&self, close: bool) {
+    let rx = {
+      let mut p = lock(&self.q.park);
+      if close {
+        if !self.q.closed.swap(true, Ordering::SeqCst) {
+          self.q.urgent.store(true, Ordering::SeqCst);
+          self.q.not_empty.notify_one();
+          self.q.not_full.notify_all();
+        }
+        None
+      } else if !self.q.closed.load(Ordering::Acquire) {
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        p.push(tx);
+        self.q.urgent.store(true, Ordering::SeqCst);
+        self.q.not_empty.notify_one();
+        Some(rx)
+      } else {
+        None
+      }
+    };
+    if let Some(rx) = rx {
+      let _ = rx.recv();
+    } else if close && let Some(h) = lock(&self.join).take() {
+      let _ = h.join();
+    }
+  }
+}
+
+static STDIO_WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+static STDIO_WORKER: LazyLock<Result<WorkerHandle, String>> = LazyLock::new(|| {
+  STDIO_WORKER_STARTED.store(true, Ordering::Release);
+  WorkerHandle::spawn("cordis-console-0", DEFAULT_QUEUE_CAPACITY, DEFAULT_QUEUE_MAX_BYTES, Sink::console(None, false))
+});
+pub(super) struct LazyState {
+  err_base: u8,
+  dropped: AtomicU64,
+  init: Mutex<Option<(&'static str, usize, usize, Sink)>>,
+  worker: OnceLock<Result<WorkerHandle, String>>,
+}
+pub(super) enum ConsoleBackend {
+  Shared { state: AtomicU8, dropped: CachePadded<AtomicU64> },
+  Lazy(Box<LazyState>),
+}
+impl ConsoleBackend {
+  pub(super) fn lazy(name: &'static str, err_base: u8, cap: usize, max_bytes: usize, sink: Sink) -> Self {
+    Self::Lazy(Box::new(LazyState { err_base, dropped: AtomicU64::new(0), init: Mutex::new(Some((name, cap, max_bytes, sink))), worker: OnceLock::new() }))
+  }
+  pub(super) fn stdio(cap: usize, max_bytes: usize, last_error: &Arc<ErrorSlot>) -> Self {
+    if cap == DEFAULT_QUEUE_CAPACITY && max_bytes == DEFAULT_QUEUE_MAX_BYTES {
+      Self::Shared { state: AtomicU8::new(0), dropped: CachePadded::default() }
+    } else {
+      Self::lazy("cordis-console", 0, cap, max_bytes, Sink::console(Some(Arc::clone(last_error)), true))
+    }
+  }
+  pub(super) fn send(&self, msg: &Arc<Message>, opts: FormatOptions, mode: BackpressureMode, is_stderr: bool, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
+    let (res, ctx) = match self {
+      Self::Shared { state, dropped } => {
+        let ctx = SendCtx(mode, &dropped.0, last_error, 0, Some(state), true);
+        let st = state.load(Ordering::Acquire);
+        if (st & STATE_CLOSED) != 0 || (st != STATE_WROTE && (state.fetch_or(STATE_WROTE, Ordering::AcqRel) & STATE_CLOSED) != 0) {
+          return ctx.fail(true);
+        }
+        (&*STDIO_WORKER, ctx)
+      }
+      Self::Lazy(w) => {
+        let ctx = SendCtx(mode, &w.dropped, last_error, w.err_base, None, false);
+        let res = w.worker.get_or_init(|| {
+          let (name, cap, max_bytes, sink) = lock(&w.init).take().ok_or_else(|| STATIC_ERRS[usize::from(w.err_base) + 1].to_owned())?;
+          WorkerHandle::spawn(name, cap, max_bytes, sink)
+        });
+        (res, ctx)
+      }
+    };
+    res
+      .as_ref()
+      .map_err(|err| {
+        ctx.2.set_err(err.clone());
+        err.clone()
+      })?
+      .enqueue(msg, opts, is_stderr, &ctx)
+  }
+  pub(super) fn dropped_count(&self) -> u64 {
+    match self {
+      Self::Shared { dropped, .. } => dropped.0.load(Ordering::Relaxed),
+      Self::Lazy(w) => w.dropped.load(Ordering::Relaxed),
+    }
+  }
+  pub(super) fn sync(&self, close: bool) {
+    match self {
+      Self::Shared { state, .. } => {
+        let wrote = ((if close { state.fetch_or(STATE_CLOSED, Ordering::SeqCst) } else { state.load(Ordering::Acquire) }) & STATE_WROTE) != 0;
+        if (close || wrote)
+          && let Some(w) = STDIO_WORKER_STARTED.load(Ordering::Acquire).then(|| STDIO_WORKER.as_ref().ok()).flatten()
+        {
+          if close {
+            let _g = lock(&w.q.park);
+            w.q.not_full.notify_all();
+          }
+          if wrote {
+            w.sync(false);
+          }
+        }
+      }
+      Self::Lazy(w) => {
+        let handle = if close {
+          lock(&w.init).take();
+          w.worker.get_or_init(|| Err(STATIC_ERRS[usize::from(w.err_base) + 1].to_owned())).as_ref().ok()
+        } else {
+          w.worker.get().and_then(|r| r.as_ref().ok())
+        };
+        handle.into_iter().for_each(|h| h.sync(close));
+      }
+    }
+  }
+}
