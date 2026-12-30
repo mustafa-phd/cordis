@@ -47,11 +47,30 @@ impl UnixSocketCleanup {
   }
 }
 
+struct SpawnedSocketCleanup(Option<BoundUnixSocket>);
+
+impl SpawnedSocketCleanup {
+  fn run(mut self) {
+    if let Some(sock) = self.0.take() {
+      remove_unix_socket_if_owned(&sock);
+    }
+  }
+}
+
+impl Drop for SpawnedSocketCleanup {
+  fn drop(&mut self) {
+    if let Some(sock) = self.0.take() {
+      remove_unix_socket_if_owned(&sock);
+    }
+  }
+}
+
 impl Drop for UnixSocketCleanup {
   fn drop(&mut self) {
     if let Some(sock) = self.0.take() {
       if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        drop(handle.spawn_blocking(move || remove_unix_socket_if_owned(&sock)));
+        let cleanup = SpawnedSocketCleanup(Some(sock));
+        drop(handle.spawn_blocking(move || cleanup.run()));
       } else {
         remove_unix_socket_if_owned(&sock);
       }
@@ -100,7 +119,7 @@ fn create_unix_stage_dir(parent: Option<&Path>, path: &str) -> Res<PathBuf> {
     };
     match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
       Ok(()) => return Ok(dir),
-      Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+      Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
       Err(e) => return Err(ServerError::internal(format!("create unix socket staging directory for {path}: {e}"))),
     }
   }

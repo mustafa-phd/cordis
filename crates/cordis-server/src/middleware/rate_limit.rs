@@ -279,7 +279,8 @@ mod native {
     HeaderValue::from_bytes(cordis_integrity::ascii::fmt_u64(n, &mut [0u8; 20])).unwrap_or_else(|_| HeaderValue::from_static("0"))
   }
   pub fn register(ctx: &cordis_core::Context, cfg: RateLimitConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
-    register_with(ctx, cfg.clone(), ClientIpKeyExtractor::new(&cfg.trust_proxy), |_| false)
+    let extractor = ClientIpKeyExtractor::new(&cfg.trust_proxy);
+    register_with(ctx, cfg, extractor, |_| false)
   }
   pub fn register_with<E: KeyExtractor, S: Fn(&crate::Request) -> bool + Send + Sync + 'static>(
     ctx: &cordis_core::Context, cfg: RateLimitConfig, extractor: E, skip: S,

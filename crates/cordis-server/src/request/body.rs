@@ -70,8 +70,8 @@ impl Request {
   }
 
   #[cfg(not(target_arch = "wasm32"))]
-  fn take_shared_slab(s: Arc<Mutex<Option<NtexPayloadHandle>>>) -> Res<NtexPayloadHandle> {
-    lock(&s).take().ok_or_else(|| ServerError::internal("request body already consumed"))
+  fn take_shared_slab(s: &Mutex<Option<NtexPayloadHandle>>) -> Res<NtexPayloadHandle> {
+    lock(s).take().ok_or_else(|| ServerError::internal("request body already consumed"))
   }
 
   pub async fn raw_stream(&self) -> Res<BoxByteStream> {
@@ -83,7 +83,7 @@ impl Request {
       #[cfg(not(target_arch = "wasm32"))]
       IncomingBody::NtexSlabUnique(h) => Ok(Box::pin(h.into_stream(lim))),
       #[cfg(not(target_arch = "wasm32"))]
-      IncomingBody::NtexSlabShared(s) => Ok(Box::pin(Self::take_shared_slab(s)?.into_stream(lim))),
+      IncomingBody::NtexSlabShared(s) => Ok(Box::pin(Self::take_shared_slab(&s)?.into_stream(lim))),
       #[cfg(not(target_arch = "wasm32"))]
       IncomingBody::PayloadError(e) => {
         let (pre, err) = *e;
@@ -105,7 +105,7 @@ impl Request {
       #[cfg(not(target_arch = "wasm32"))]
       IncomingBody::NtexSlabUnique(h) => h.read_all(lim).await,
       #[cfg(not(target_arch = "wasm32"))]
-      IncomingBody::NtexSlabShared(s) => Self::take_shared_slab(s)?.read_all(lim).await,
+      IncomingBody::NtexSlabShared(s) => Self::take_shared_slab(&s)?.read_all(lim).await,
       #[cfg(not(target_arch = "wasm32"))]
       IncomingBody::PayloadError(e) => {
         let (pre, err) = *e;

@@ -220,7 +220,7 @@ mod native {
   impl Drop for BackgroundWriter {
     fn drop(&mut self) {
       drop(self.tx.take());
-      if let Some(th) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take()
+      if let Some(th) = self.thread.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
         && th.thread().id() != std::thread::current().id()
       {
         let _ = th.join();

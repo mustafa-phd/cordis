@@ -280,7 +280,16 @@ impl Server {
       {
         let path = raw_path.clone();
         let mode = cfg.unix_socket_mode;
-        let (listener, cleanup) = tokio::task::spawn_blocking(move || bind_unix_listener(&path, mode)).await.map_err(|e| ServerError::internal(format!("bind unix socket task failed: {e}")))??;
+        let (tx, rx) = oneshot::channel();
+        drop(tokio::task::spawn_blocking(move || {
+          let res = bind_unix_listener(&path, mode);
+          if let Err(Ok((_, cleanup))) = tx.send(res)
+            && let Some(sock) = cleanup.into_bound()
+          {
+            remove_unix_socket_if_owned(&sock);
+          }
+        }));
+        let (listener, cleanup) = rx.await.map_err(|_| ServerError::internal("bind unix socket task failed"))??;
         bound_unix_socket_id = cleanup.id();
         sock_cleanup = cleanup;
         (0, Some(raw_path.clone()), ntex::ServerListener::Unix(listener))
@@ -434,7 +443,7 @@ impl Server {
     &self, ctx: &Context, prefix: impl Into<RoutePath>, h: F,
   ) -> Res<Arc<ServerHookHandle>> {
     let id = self.state.ids.hook.fetch_add(1, Ordering::Relaxed) + 1;
-    let full_prefix = join_prefix(&self.resolve_intercept(ctx).path.map(prefix_from_path).unwrap_or_default(), prefix.into().as_str());
+    let full_prefix = join_prefix(&self.resolve_intercept(ctx).path.map_or_default(prefix_from_path), prefix.into().as_str());
     let handle = ServerHookHandle::register(ctx, "server.prefix_on_error", id, &self.state)?;
     self.write_dirty(false, |dm| {
       dm.error_hooks.insert(id, &full_prefix, Arc::new(move |err, req, res| Box::pin(h(err, req, res))));
@@ -481,7 +490,7 @@ impl Server {
   }
 
   fn make_descriptor(&self, ctx: &Context, id: u64, method: String, p: impl Into<RoutePath>, options: RouteOptions) -> (String, Arc<RouteDescriptor>) {
-    let (prefix, pattern) = (self.resolve_intercept(ctx).path.map(prefix_from_path).unwrap_or_default(), p.into().0);
+    let (prefix, pattern) = (self.resolve_intercept(ctx).path.map_or_default(prefix_from_path), p.into().0);
     let full = join_prefix(&prefix, &pattern);
     (full.clone(), Arc::new(RouteDescriptor { id, kind: RouteKind::Http { method }, options, pattern: RoutePatternDescriptor::Pattern { prefix, pattern, full_pattern: full } }))
   }

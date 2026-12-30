@@ -10,9 +10,9 @@ use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) type BodyBytes = NativeBytes;
+type BodyBytes = NativeBytes;
 #[cfg(target_arch = "wasm32")]
-pub(super) type BodyBytes = Bytes;
+type BodyBytes = Bytes;
 
 pub enum FinalizedBody {
   Empty,

@@ -164,7 +164,7 @@ fn param_err(msg: impl Display) -> de::value::Error {
 
 #[derive(Clone, Copy)]
 struct ParamValueDeserializer<'de>(&'de str);
-impl<'de> de::IntoDeserializer<'de, de::value::Error> for ParamValueDeserializer<'de> {
+impl<'de> IntoDeserializer<'de, de::value::Error> for ParamValueDeserializer<'de> {
   type Deserializer = Self;
   #[inline(always)]
   fn into_deserializer(self) -> Self::Deserializer {

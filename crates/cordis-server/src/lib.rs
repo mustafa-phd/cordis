@@ -137,7 +137,7 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       ("error_format", SchemaType::one_of(["Legacy", "ProblemDetails"]), None),
       ("expose_internal_errors", SchemaType::boolean(), Some("Include internal error details in HTTP 500 responses")),
     ] {
-      b = desc.into_iter().fold(b.field(k, ty, false), |b, d| b.with_description(d));
+      b = desc.into_iter().fold(b.field(k, ty, false), cordis_spec::ObjectBuilder::with_description);
     }
     ["keep_alive_ms", "client_request_timeout_ms", "request_timeout_ms", "max_connections", "max_header_bytes"].into_iter().fold(b, |b, k| b.field(k, u0(), false)).build()
   });

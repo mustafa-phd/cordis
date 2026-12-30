@@ -54,7 +54,6 @@ impl TrustProxyMatcher {
     let mut client = if peer_ip.is_ipv6() { normalize_ip(peer_ip) } else { peer_ip };
     let Some(xff) = xff else { return client };
     match &self.0 {
-      CompiledTrustProxy::None => {}
       CompiledTrustProxy::Hops(n) => {
         for part in xff.rsplit(',').take(*n) {
           let Some(ip) = parse_ip(part) else { break };
@@ -70,7 +69,7 @@ impl TrustProxyMatcher {
           }
         }
       }
-      CompiledTrustProxy::Ranges(_) => {}
+      CompiledTrustProxy::None | CompiledTrustProxy::Ranges(_) => {}
     }
     client
   }
