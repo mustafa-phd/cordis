@@ -110,6 +110,10 @@ impl HubWorker {
   }
 
   fn drain_control(&mut self) {
+    let rems = std::mem::take(&mut *lock(&self.pending_removals));
+    for id in rems {
+      self.remove_subscriber(id);
+    }
     let regs = std::mem::take(&mut *lock(&self.pending_registers));
     for mut sub in regs {
       if self.shutdown.load(Ordering::Acquire) {
@@ -141,10 +145,6 @@ impl HubWorker {
         self.seeding_ids.push_back(id);
       }
       w.emit_ready();
-    }
-    let rems = std::mem::take(&mut *lock(&self.pending_removals));
-    for id in rems {
-      self.remove_subscriber(id);
     }
   }
 

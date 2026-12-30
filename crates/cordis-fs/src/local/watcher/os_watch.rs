@@ -1,4 +1,4 @@
-//! Reference-counted OS watch table with O(log N + K) descendant reassertion.
+//! Reference-counted OS watch table with O(1) exact lookups and O(depth + D) trie descendant reassertion.
 
 use super::*;
 
@@ -7,14 +7,105 @@ struct OsWatchRef {
   recursive: usize,
 }
 
+#[derive(Default)]
+struct TrieNode {
+  children: FastHashMap<OsString, usize>,
+  watch: Option<PathBuf>,
+}
+
+struct PathTrie {
+  nodes: Vec<TrieNode>,
+  free: Vec<usize>,
+}
+
+impl PathTrie {
+  fn new() -> Self {
+    Self { nodes: vec![TrieNode::default()], free: Vec::new() }
+  }
+
+  fn alloc(&mut self) -> usize {
+    if let Some(idx) = self.free.pop() {
+      self.nodes[idx].children.clear();
+      self.nodes[idx].watch = None;
+      idx
+    } else {
+      let idx = self.nodes.len();
+      self.nodes.push(TrieNode::default());
+      idx
+    }
+  }
+
+  fn insert(&mut self, path: &Path) {
+    let mut cur = 0usize;
+    for comp in path.components() {
+      let key = comp.as_os_str();
+      if let Some(&next) = self.nodes[cur].children.get(key) {
+        cur = next;
+      } else {
+        let next = self.alloc();
+        self.nodes[cur].children.insert(key.to_os_string(), next);
+        cur = next;
+      }
+    }
+    self.nodes[cur].watch = Some(path.to_path_buf());
+  }
+
+  fn remove(&mut self, path: &Path) {
+    let mut cur = 0usize;
+    let mut trail = Vec::new();
+    for comp in path.components() {
+      let key = comp.as_os_str();
+      let Some(&next) = self.nodes[cur].children.get(key) else { return };
+      trail.push((cur, key.to_os_string(), next));
+      cur = next;
+    }
+    self.nodes[cur].watch = None;
+    while let Some((parent, key, child)) = trail.pop() {
+      if self.nodes[child].watch.is_none() && self.nodes[child].children.is_empty() {
+        self.nodes[parent].children.remove(&key);
+        self.free.push(child);
+      } else {
+        break;
+      }
+    }
+    if self.nodes[0].watch.is_none() && self.nodes[0].children.is_empty() {
+      self.nodes.truncate(1);
+      self.free.clear();
+    }
+  }
+
+  fn descendants(&self, root: &Path, out: &mut Vec<PathBuf>) {
+    let mut cur = 0usize;
+    for comp in root.components() {
+      let Some(&next) = self.nodes[cur].children.get(comp.as_os_str()) else { return };
+      cur = next;
+    }
+    let mut stack: Vec<usize> = self.nodes[cur].children.values().copied().collect();
+    while let Some(idx) = stack.pop() {
+      let node = &self.nodes[idx];
+      if let Some(p) = &node.watch {
+        out.push(p.clone());
+      }
+      stack.extend(node.children.values().copied());
+    }
+  }
+}
+
 pub(super) struct OsWatchTable {
   nw: RecommendedWatcher,
-  watches: BTreeMap<PathBuf, OsWatchRef>,
+  watches: FastHashMap<PathBuf, OsWatchRef>,
+  trie: PathTrie,
 }
 
 impl OsWatchTable {
   pub(super) fn new(nw: RecommendedWatcher) -> Self {
-    Self { nw, watches: BTreeMap::new() }
+    Self { nw, watches: FastHashMap::default(), trie: PathTrie::new() }
+  }
+
+  fn remove_entry(&mut self, root: &Path) {
+    if self.watches.remove(root).is_some() {
+      self.trie.remove(root);
+    }
   }
 
   pub(super) fn add(&mut self, root: &Path, recursive: bool) -> notify::Result<()> {
@@ -31,18 +122,18 @@ impl OsWatchTable {
     }
     self.nw.watch(root, if recursive { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive })?;
     self.watches.insert(root.to_path_buf(), OsWatchRef { non_recursive: usize::from(!recursive), recursive: usize::from(recursive) });
+    self.trie.insert(root);
     Ok(())
   }
 
   fn reassert_descendants(&mut self, root: &Path) {
-    let descendants: Vec<(PathBuf, RecursiveMode)> = self
-      .watches
-      .range::<Path, _>((Bound::Excluded(root), Bound::Unbounded))
-      .take_while(|(p, _)| p.starts_with(root))
-      .map(|(p, rc)| (p.clone(), if rc.recursive > 0 { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive }))
-      .collect();
-    for (p, mode) in descendants {
-      let _ = self.nw.watch(&p, mode);
+    let mut descendants = Vec::new();
+    self.trie.descendants(root, &mut descendants);
+    for p in descendants {
+      if let Some(rc) = self.watches.get(&p) {
+        let mode = if rc.recursive > 0 { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
+        let _ = self.nw.watch(&p, mode);
+      }
     }
   }
 
@@ -73,7 +164,7 @@ impl OsWatchTable {
     match action {
       Action::None => Ok(()),
       Action::Unwatch => {
-        self.watches.remove(root);
+        self.remove_entry(root);
         let _ = self.nw.unwatch(root);
         if recursive {
           self.reassert_descendants(root);
@@ -81,30 +172,10 @@ impl OsWatchTable {
         Ok(())
       }
       Action::Downgrade => {
-        #[cfg(target_os = "linux")]
-        let res = {
-          let r = self.nw.watch(root, RecursiveMode::NonRecursive);
-          if r.is_ok()
-            && let Ok(rd) = std::fs::read_dir(root)
-          {
-            for entry in rd.flatten() {
-              if entry.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()) {
-                let child = entry.path();
-                if !self.watches.contains_key(&child) {
-                  let _ = self.nw.unwatch(&child);
-                }
-              }
-            }
-          }
-          r
-        };
-        #[cfg(not(target_os = "linux"))]
-        let res = {
-          let _ = self.nw.unwatch(root);
-          self.nw.watch(root, RecursiveMode::NonRecursive)
-        };
+        let _ = self.nw.unwatch(root);
+        let res = self.nw.watch(root, RecursiveMode::NonRecursive);
         if res.is_err() {
-          self.watches.remove(root);
+          self.remove_entry(root);
         }
         self.reassert_descendants(root);
         res

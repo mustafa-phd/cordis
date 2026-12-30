@@ -328,3 +328,72 @@ fn bench_confined_root_depth_and_small_read() {
 
   let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+#[ignore = "performance benchmark; run with cargo test --release -p cordis-fs --bench fs_perf bench_watch_hub_recursive_downgrade_and_unwatch -- --ignored --nocapture --test-threads=1"]
+fn bench_watch_hub_recursive_downgrade_and_unwatch() {
+  use cordis_fs::WatchOptions;
+  use std::time::Duration;
+  use tokio::sync::oneshot;
+
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+  let base = PathBuf::from(format!("/tmp/cordis-fs-watch-bench-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&base);
+  let target = base.join("target");
+  for i in 0..8 {
+    for j in 0..4 {
+      std::fs::create_dir_all(target.join(format!("a{i:02}/b{j:02}/c"))).expect("mkdir target");
+    }
+  }
+  let mut unrelated = Vec::with_capacity(200);
+  for i in 0..200 {
+    let d = base.join(format!("unrelated_{i:03}"));
+    std::fs::create_dir_all(&d).expect("mkdir unrelated");
+    unrelated.push(d);
+  }
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).expect("mount");
+
+  let start_ready = |url: &Url, recursive: bool| {
+    let w = fs.watch_with(url, WatchOptions { debounce_ms: Some(10), filter: None, recursive }).expect("watch");
+    rt.block_on(async {
+      if !w.is_ready() {
+        let (tx, rx) = oneshot::channel();
+        let tx = std::sync::Mutex::new(Some(tx));
+        let _u = w.on_ready(move || {
+          if let Some(t) = tx.lock().unwrap().take() {
+            let _ = t.send(());
+          }
+        });
+        if !w.is_ready() {
+          tokio::time::timeout(Duration::from_secs(5), rx).await.expect("ready timeout").unwrap();
+        }
+      }
+    });
+    w
+  };
+
+  let unrelated_watchers: Vec<_> = unrelated.iter().map(|d| start_ready(&Url::from_directory_path(d).unwrap(), false)).collect();
+  let target_url = Url::from_directory_path(&target).unwrap();
+  let desc_url = Url::from_directory_path(target.join("a00/b00/c")).unwrap();
+  let desc_watcher = start_ready(&desc_url, false);
+  let non_rec = start_ready(&target_url, false);
+
+  let downgrade_ms = bench_ms(15, || {
+    let rec = start_ready(&target_url, true);
+    rec.dispose();
+    // Synchronize on worker draining the downgrade removal by starting+awaiting a lightweight watch.
+    let sync_w = start_ready(&desc_url, false);
+    sync_w.dispose();
+  });
+
+  non_rec.dispose();
+  desc_watcher.dispose();
+  for w in unrelated_watchers {
+    w.dispose();
+  }
+
+  println!("watch_recursive_downgrade_with_200_unrelated: {downgrade_ms:.3} ms");
+  let _ = std::fs::remove_dir_all(&base);
+}
