@@ -2121,3 +2121,67 @@ fn wasi_http_urlencoded_enforces_byte_and_pair_bounds() {
   assert!(matches!(Request::post("/submit").body_form_pairs(many_vec.iter().map(|(k, v)| (k.as_str(), *v))), Err(HttpError::UrlEncoded(_))));
   assert!(matches!(Request::post("/submit").body_form(&many_vec), Err(HttpError::UrlEncoded(_))));
 }
+
+#[test]
+fn wasi_http_router_large_static_heap_table_nest_merge_and_into_stateless() {
+  use cordis_package_sdk::wasi_http::Router;
+
+  // Stateful router with > 8 static siblings (spills StaticChildren::Small -> StaticChildren::Map(HeapTable)),
+  // plus route_layer, middleware, and fallback, converted via into_stateless().
+  let mut stateful = Router::with_state(String::from("tenant-a"));
+  stateful
+    .middleware_with_state(|req, p, state, next| next(req, p, state).header("x-mw", state.as_str()))
+    .route_layer_with_state(|req, p, state, next| next(req, p, state).header("x-route-layer", "1"))
+    .fallback_with_state(|req, _, state| Response::not_found(format!("fb:{state}:{}", req.path())));
+  for i in 0..32usize {
+    stateful.get_with_state(&format!("/svc/ep_{i:02}"), move |_, _, state| Response::text(format!("{state}:ep_{i:02}")));
+  }
+  let mut stateless = stateful.into_stateless();
+
+  // Merge another large static router (> 8 siblings) with overlapping and distinct routes.
+  let mut merged_in = Router::new();
+  merged_in.middleware(|req, p, next| next(req, p).header("x-merged", "yes"));
+  for i in 16..48usize {
+    merged_in.get(&format!("/svc/ep_{i:02}"), move |_, _| Response::text(format!("merged:ep_{i:02}")));
+  }
+  stateless.merge(merged_in);
+
+  // Nest a third large static router under /nested.
+  let mut nested_in = Router::new();
+  nested_in.route_layer(|req, p, next| next(req, p).header("x-nested-layer", "ok"));
+  for i in 0..24usize {
+    nested_in.get(&format!("/n_{i:02}"), move |_, _| Response::text(format!("nested:n_{i:02}")));
+  }
+  stateless.nest("/nested", nested_in);
+
+  // Verify non-overwritten stateful->stateless routes keep middleware & route_layer.
+  for i in 0..16usize {
+    let resp = stateless.handle(Request::get(format!("/svc/ep_{i:02}")));
+    assert_eq!(
+      (resp.status_code(), resp.body_text().unwrap(), resp.header_value("x-mw"), resp.header_value("x-route-layer"), resp.header_value("x-merged")),
+      (200, format!("tenant-a:ep_{i:02}").as_str(), Some("tenant-a"), Some("1"), None)
+    );
+  }
+  // Verify merged routes override 16..32 and add 32..48 with both outer & merged middleware.
+  for i in 16..48usize {
+    let resp = stateless.handle(Request::get(format!("/svc/ep_{i:02}")));
+    assert_eq!(
+      (resp.status_code(), resp.body_text().unwrap(), resp.header_value("x-mw"), resp.header_value("x-route-layer"), resp.header_value("x-merged")),
+      (200, format!("merged:ep_{i:02}").as_str(), Some("tenant-a"), Some("1"), Some("yes"))
+    );
+  }
+  // Verify nested routes, HEAD-to-GET dispatch, 405 Allow, and fallback (no route_layer on fallback).
+  for i in 0..24usize {
+    let resp = stateless.handle(Request::get(format!("/nested/n_{i:02}")));
+    assert_eq!(
+      (resp.status_code(), resp.body_text().unwrap(), resp.header_value("x-nested-layer"), resp.header_value("x-mw")),
+      (200, format!("nested:n_{i:02}").as_str(), Some("ok"), Some("tenant-a"))
+    );
+  }
+  let head_resp = stateless.handle(Request::head("/svc/ep_00"));
+  assert_eq!((head_resp.status_code(), head_resp.body_bytes().is_empty(), head_resp.header_value("x-mw")), (200, true, Some("tenant-a")));
+  let mna = stateless.handle(Request::post("/svc/ep_00"));
+  assert_eq!((mna.status_code(), mna.header_value("allow")), (405, Some("GET, HEAD")));
+  let fb = stateless.handle(Request::get("/svc/missing"));
+  assert_eq!((fb.status_code(), fb.body_text().unwrap(), fb.header_value("x-mw"), fb.header_value("x-route-layer")), (404, "fb:tenant-a:/svc/missing", Some("tenant-a"), None));
+}

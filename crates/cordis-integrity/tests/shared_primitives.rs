@@ -150,6 +150,60 @@ fn heap_table_crud_hash_directed_ops_and_traits() {
 }
 
 #[test]
+fn heap_table_into_iter_get_or_insert_with_and_map_values() {
+  // Empty table into_iter and map_values.
+  let empty: HeapTable<String, u32> = HeapTable::new();
+  let empty_seed = empty.seed();
+  let mapped_empty = empty.map_values(|v| u64::from(v) + 1);
+  assert!(mapped_empty.is_empty() && mapped_empty.seed() == empty_seed);
+  let mut empty_it = mapped_empty.into_iter();
+  assert_eq!((empty_it.len(), empty_it.size_hint(), empty_it.next(), empty_it.next()), (0, (0, Some(0)), None, None));
+
+  // Single-probe get_or_insert_with and get_or_insert_with_key across empty, hit, non-growing, and growing inserts.
+  let mut t: HeapTable<Box<str>, usize> = HeapTable::with_seed(0xBEEF);
+  for i in 0..64usize {
+    let key = format!("seg_{i:02}");
+    let v = t.get_or_insert_with_key(key.as_str(), || Box::from(key.as_str()), || i * 10);
+    assert_eq!(*v, i * 10);
+    *v += 1;
+    let existing = t.get_or_insert_with_key(key.as_str(), || unreachable!("key closure must not run on hit"), || unreachable!("val closure must not run on hit"));
+    assert_eq!(*existing, i * 10 + 1);
+  }
+  assert_eq!(t.len(), 64);
+
+  // Owned get_or_insert_with on existing and new keys.
+  let hit = t.get_or_insert_with(Box::from("seg_10"), || unreachable!("val closure must not run on hit"));
+  assert_eq!(*hit, 101);
+  let inserted = t.get_or_insert_with(Box::from("seg_extra"), || 777);
+  assert_eq!(*inserted, 777);
+  assert_eq!(t.len(), 65);
+
+  // map_values transforms value type without re-hashing and preserves seed/entries.
+  let mapped: HeapTable<Box<str>, String> = t.map_values(|v| format!("v={v}"));
+  assert_eq!((mapped.len(), mapped.seed(), mapped.get("seg_10").map(String::as_str), mapped.get("seg_extra").map(String::as_str)), (65, 0xBEEF, Some("v=101"), Some("v=777")));
+
+  // Owned IntoIterator after removals (backward-shift) with ExactSizeIterator checks.
+  let mut after_rm = mapped;
+  for i in (0..64usize).step_by(2) {
+    assert!(after_rm.remove(format!("seg_{i:02}").as_str()).is_some());
+  }
+  assert_eq!(after_rm.len(), 33);
+  let mut it = after_rm.into_iter();
+  assert_eq!((it.len(), it.size_hint()), (33, (33, Some(33))));
+  let mut drained = BTreeMap::new();
+  for (k, v) in &mut it {
+    assert!(drained.insert(k, v).is_none());
+  }
+  assert_eq!((it.len(), it.next(), drained.len()), (0, None, 33));
+  assert_eq!(drained.get("seg_extra").map(String::as_str), Some("v=777"));
+  for i in 0..64usize {
+    let key = format!("seg_{i:02}");
+    let exp = (i % 2 == 1).then(|| format!("v={}", i * 10 + 1));
+    assert_eq!(drained.get(key.as_str()).cloned(), exp);
+  }
+}
+
+#[test]
 fn inline_map_inline_operations_and_spill_boundary() {
   let mut map: InlineMap<String, u32, 4> = InlineMap::new();
   assert!(map.is_empty() && !map.is_spilled());
