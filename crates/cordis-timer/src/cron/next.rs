@@ -200,7 +200,7 @@ impl CronSchedule {
 
   #[cfg(feature = "cron-tz")]
   #[inline]
-  pub(crate) fn next_utc_secs_after_cached(&self, after_unix_secs: i64, seg_cache: &mut Option<crate::tz::OffsetSegment>) -> Option<i64> {
+  fn next_utc_secs_after_cached(&self, after_unix_secs: i64, seg_cache: &mut Option<crate::tz::OffsetSegment>) -> Option<i64> {
     let next = after_unix_secs.checked_add(1)?;
     match &self.timezone {
       CronTimeZone::Utc => self.next_local_secs_at_or_after(next),

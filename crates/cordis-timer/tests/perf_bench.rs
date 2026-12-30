@@ -609,3 +609,153 @@ fn bench_dst_timezone_lookup() {
     black_box(cal_fixed.next_allowed_cron_ms(&cf_m5, black_box(excl_24_ms), None));
   });
 }
+
+#[test]
+#[ignore = "performance benchmark; run with cargo test --release -p cordis-timer --all-features --test perf_bench bench_serial_repeat_dispatch -- --ignored --nocapture --test-threads=1"]
+fn bench_serial_repeat_dispatch() {
+  let timer = TimerService;
+
+  // 1. High-frequency Every(1ms) serial dispatch: zero-arg vs context-aware (200 jobs x 50 ticks = 10,000 firings)
+  for (label, with_ctx) in [("serial_every_1ms_zero_arg_10k", false), ("serial_every_1ms_ctx_10k", true)] {
+    let burst_rt = tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().unwrap();
+    const JOBS: usize = 200;
+    const TICKS_PER_JOB: usize = 50;
+    const TOTAL: usize = JOBS * TICKS_PER_JOB;
+    const SAMPLES: usize = 7;
+    let mut times = Vec::with_capacity(SAMPLES);
+    burst_rt.block_on(async {
+      let root = Context::new();
+      for s in 0..=SAMPLES {
+        let fired = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(Notify::new());
+        let mut handles = Vec::with_capacity(JOBS);
+        let start = Instant::now();
+        for _ in 0..JOBS {
+          let f = Arc::clone(&fired);
+          let d = Arc::clone(&done);
+          let h = if with_ctx {
+            timer
+              .schedule_in_with_context(&root, TimerSchedule::Every(Duration::from_millis(1)), JobOptions::new().with_max_runs(TICKS_PER_JOB as u64), move |jctx| {
+                let f = Arc::clone(&f);
+                let d = Arc::clone(&d);
+                black_box(jctx.next_fire_time_ms());
+                async move {
+                  if f.fetch_add(1, Ordering::Relaxed) + 1 == TOTAL {
+                    d.notify_one();
+                  }
+                }
+              })
+              .unwrap()
+          } else {
+            timer
+              .schedule_in(&root, TimerSchedule::Every(Duration::from_millis(1)), JobOptions::new().with_max_runs(TICKS_PER_JOB as u64), move || {
+                let f = Arc::clone(&f);
+                let d = Arc::clone(&d);
+                async move {
+                  if f.fetch_add(1, Ordering::Relaxed) + 1 == TOTAL {
+                    d.notify_one();
+                  }
+                }
+              })
+              .unwrap()
+          };
+          handles.push(h);
+        }
+        for _ in 0..TICKS_PER_JOB {
+          tokio::time::advance(Duration::from_millis(1)).await;
+          tokio::task::yield_now().await;
+        }
+        tokio::time::timeout(Duration::from_secs(30), done.notified()).await.expect("timed out waiting for serial every burst");
+        let elapsed = start.elapsed();
+        for h in handles {
+          h.cancel();
+        }
+        if s > 0 {
+          times.push(elapsed);
+        }
+      }
+      root.fiber().dispose().await.unwrap();
+    });
+    times.sort_unstable();
+    let med = times[SAMPLES / 2];
+    let fps = TOTAL as f64 / med.as_secs_f64();
+    println!("{label:<42} {:>10.2} ms     ({:.0} firings/s, median of {SAMPLES})", med.as_secs_f64() * 1_000.0, fps);
+  }
+
+  // 2. Cron + DST timezone + ExclusionCalendar serial dispatch (zero-arg vs context-aware)
+  #[cfg(feature = "cron-tz")]
+  {
+    let tz_ny = CronTimeZone::parse("America/New_York").unwrap();
+    let cron = CronSchedule::parse_with_timezone("*/15 * * * *", tz_ny.clone()).unwrap();
+    let cal = Arc::new(ExclusionCalendar::new().with_timezone(tz_ny).unwrap().exclude_weekends().exclude_daily_window(22 * 3600, 6 * 3600).unwrap());
+
+    for (label, with_ctx) in [("serial_cron_dst_cal_zero_arg_1k", false), ("serial_cron_dst_cal_ctx_1k", true)] {
+      let rt = tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().unwrap();
+      const JOBS: usize = 50;
+      const TICKS_PER_JOB: usize = 20;
+      const TOTAL: usize = JOBS * TICKS_PER_JOB;
+      const SAMPLES: usize = 7;
+      let mut times = Vec::with_capacity(SAMPLES);
+      rt.block_on(async {
+        let root = Context::new();
+        for s in 0..=SAMPLES {
+          let fired = Arc::new(AtomicUsize::new(0));
+          let done = Arc::new(Notify::new());
+          let mut handles = Vec::with_capacity(JOBS);
+          let start = Instant::now();
+          for _ in 0..JOBS {
+            let f = Arc::clone(&fired);
+            let d = Arc::clone(&done);
+            let opts = JobOptions::new().with_max_runs(TICKS_PER_JOB as u64).with_exclusion_calendar(Arc::clone(&cal));
+            let h = if with_ctx {
+              timer
+                .schedule_in_with_context(&root, TimerSchedule::Cron(cron.clone()), opts, move |jctx| {
+                  let f = Arc::clone(&f);
+                  let d = Arc::clone(&d);
+                  black_box(jctx.next_fire_time_ms());
+                  async move {
+                    if f.fetch_add(1, Ordering::Relaxed) + 1 == TOTAL {
+                      d.notify_one();
+                    }
+                  }
+                })
+                .unwrap()
+            } else {
+              timer
+                .schedule_in(&root, TimerSchedule::Cron(cron.clone()), opts, move || {
+                  let f = Arc::clone(&f);
+                  let d = Arc::clone(&d);
+                  async move {
+                    if f.fetch_add(1, Ordering::Relaxed) + 1 == TOTAL {
+                      d.notify_one();
+                    }
+                  }
+                })
+                .unwrap()
+            };
+            handles.push(h);
+          }
+          let mut steps = 0usize;
+          while fired.load(Ordering::Relaxed) < TOTAL {
+            assert!(steps < 500, "too many advance steps waiting for cron+DST+cal burst");
+            tokio::time::advance(Duration::from_secs(15 * 60)).await;
+            tokio::task::yield_now().await;
+            steps += 1;
+          }
+          let elapsed = start.elapsed();
+          for h in handles {
+            h.cancel();
+          }
+          if s > 0 {
+            times.push(elapsed);
+          }
+        }
+        root.fiber().dispose().await.unwrap();
+      });
+      times.sort_unstable();
+      let med = times[SAMPLES / 2];
+      let fps = TOTAL as f64 / med.as_secs_f64();
+      println!("{label:<42} {:>10.2} ms     ({:.0} firings/s, median of {SAMPLES})", med.as_secs_f64() * 1_000.0, fps);
+    }
+  }
+}
