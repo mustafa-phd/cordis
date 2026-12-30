@@ -7,6 +7,7 @@ use serde::ser::{Error as _, SerializeMap as _};
 use super::{EncErr, EncodeScratch, FormatOptions, TimestampFormat, check_msg_depth, enc_err_msg, encode_hex_stack, hex4, match_utf8_control, utf8_width};
 use crate::level::LoggerType;
 use crate::message::{Bindings, LogValue, Message};
+use crate::trace::TraceState;
 
 struct BoundedVecWriter<'a> {
   buf: &'a mut Vec<u8>,
@@ -143,7 +144,11 @@ struct JsonEnvelope<'a> {
   #[serde(skip_serializing_if = "Option::is_none")]
   span_id: Option<&'a str>,
   #[serde(skip_serializing_if = "Option::is_none")]
+  parent_span_id: Option<&'a str>,
+  #[serde(skip_serializing_if = "Option::is_none")]
   trace_flags: Option<u8>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  tracestate: Option<&'a str>,
 }
 
 pub(super) fn encode_json_into(opts: FormatOptions, msg: &Message, scratch: &mut EncodeScratch) -> Result<(), String> {
@@ -158,17 +163,40 @@ pub(super) fn encode_json_into(opts: FormatOptions, msg: &Message, scratch: &mut
       JsonTs::Ascii(std::str::from_utf8(slice).unwrap_or(""))
     }
   });
-  let (tid_buf, sid_buf);
-  let (span_name, spans, trace_id, span_id, trace_flags) = match msg.valid_span_context() {
+  let (tid_buf, sid_buf, pid_buf);
+  let (span_name, spans, trace_id, span_id, parent_span_id, trace_flags, tracestate) = match msg.valid_span_context() {
     Some(ctx) => {
       tid_buf = encode_hex_stack::<16, 32>(&ctx.trace_id());
       sid_buf = encode_hex_stack::<8, 16>(&ctx.span_id());
+      let parent_span_id = match ctx.parent_span_id() {
+        Some(pid) => {
+          pid_buf = encode_hex_stack::<8, 16>(&pid);
+          std::str::from_utf8(&pid_buf).ok()
+        }
+        None => None,
+      };
       let spans = opts.span_list.then(|| msg.span_names()).filter(|s| !s.is_empty());
-      (msg.span_name.as_deref(), spans, std::str::from_utf8(&tid_buf).ok(), std::str::from_utf8(&sid_buf).ok(), (ctx.trace_flags() != 0).then_some(ctx.trace_flags()))
+      let tracestate = msg.tracestate.as_deref().filter(|ts| !ts.is_empty()).map(TraceState::as_str);
+      (msg.span_name.as_deref(), spans, std::str::from_utf8(&tid_buf).ok(), std::str::from_utf8(&sid_buf).ok(), parent_span_id, (ctx.trace_flags() != 0).then_some(ctx.trace_flags()), tracestate)
     }
-    None => (None, None, None, None, None),
+    None => (None, None, None, None, None, None, None),
   };
-  let env = JsonEnvelope { sn: msg.sn, ts, name: &msg.name, kind: msg.kind, level: msg.level, args: &msg.args, bindings: &msg.bindings, span_name, spans, trace_id, span_id, trace_flags };
+  let env = JsonEnvelope {
+    sn: msg.sn,
+    ts,
+    name: &msg.name,
+    kind: msg.kind,
+    level: msg.level,
+    args: &msg.args,
+    bindings: &msg.bindings,
+    span_name,
+    spans,
+    trace_id,
+    span_id,
+    parent_span_id,
+    trace_flags,
+    tracestate,
+  };
   scratch.buf.reserve(256.min(max_bytes));
   let mut writer = BoundedVecWriter { buf: &mut scratch.buf, max_bytes, overflow: false };
   let mut ser = serde_json::Serializer::with_formatter(&mut writer, SafeJsonFormatter);

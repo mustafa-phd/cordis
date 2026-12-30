@@ -239,6 +239,11 @@ fn write_text_body(out: &mut Vec<u8>, msg: &Message, span_list: bool, max_bytes:
       out.extend_from_slice(&tid);
       out.extend_from_slice(b" span_id=");
       out.extend_from_slice(&sid);
+      if let Some(pid) = ctx.parent_span_id() {
+        let phex = encode_hex_stack::<8, 16>(&pid);
+        out.extend_from_slice(b" parent_span_id=");
+        out.extend_from_slice(&phex);
+      }
       if span_list {
         let spans = msg.span_names();
         if !spans.is_empty() {

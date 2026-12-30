@@ -225,12 +225,12 @@ impl WasmHmr {
         }
       }
     }
-    #[cfg(feature = "template")]
-    self.record_watch_fs(fs);
     let input = dir.into();
     let root = if let Some(p) = Self::resolve_file_root(fs, &input) { tokio::task::spawn_blocking(move || Self::canon(&p)).await.ok() } else { None };
     let mut pending = PendingWatcherGuard { watcher: fs.watch_async_with(input, self.watch_dir_options()).await.map_err(HmrError::Fs)?, disarmed: false };
     pending.watcher.wait_ready().await.map_err(HmrError::Fs)?;
+    #[cfg(feature = "template")]
+    self.record_watch_fs(fs);
     let watcher = self.finish_watch_dir(Arc::clone(&pending.watcher), root);
     pending.disarmed = true;
     Ok(watcher)

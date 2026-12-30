@@ -3,9 +3,10 @@ mod path_de;
 
 #[cfg(feature = "json")]
 use super::Json;
-use super::{Extensions, HttpHeaders, IntoErrorResponse, IntoResponse, Method, Request, Response, RouteParams, Scheme};
-#[cfg(feature = "std")]
-use super::{FORM_CONTENT_TYPE, urlencoded::validate_urlencoded_input};
+use super::{
+  Extensions, FORM_CONTENT_TYPE, HttpError, HttpHeaders, IntoErrorResponse, IntoResponse, Method, Request, Response, ResponseWriter, RouteParams, Scheme, StatefulRouteNext, StreamingRequest,
+  urlencoded::{from_urlencoded_bytes, from_urlencoded_bytes_unchecked, validate_urlencoded_input},
+};
 use alloc::{string::String, vec::Vec};
 use cordis_package_wasm::wire::{codec::decode, services::server::POSTCARD_CONTENT_TYPE};
 use core::{convert::Infallible, fmt, ops::Deref};
@@ -25,16 +26,22 @@ pub struct RequestParts {
 }
 
 impl RequestParts {
-  /// Splits a [`Request`] and its matched [`RouteParams`] into `(RequestParts, Vec<u8>)` without copying.
+  /// Splits a [`Request`] and its matched [`RouteParams`] into `(RequestParts, B)` without copying.
   #[inline]
-  pub fn from_request(req: Request, params: RouteParams) -> (Self, Vec<u8>) {
+  pub fn from_request<B>(req: Request<B>, params: RouteParams) -> (Self, B) {
     (Self { method: req.method, path_with_query: req.path_with_query, scheme: req.scheme, authority: req.authority, headers: req.headers, extensions: req.extensions, params }, req.body)
   }
 
   /// Reassembles a [`Request`] from these parts and the unconsumed body without copying.
   #[inline]
-  pub fn into_request(self, body: Vec<u8>) -> Request {
+  pub fn into_request<B>(self, body: B) -> Request<B> {
     Request { method: self.method, path_with_query: self.path_with_query, scheme: self.scheme, authority: self.authority, headers: self.headers, body, extensions: self.extensions }
+  }
+
+  /// Reassembles a [`Request`] and its [`RouteParams`] from these parts without copying.
+  #[inline]
+  fn into_request_and_params<B>(self, body: B) -> (Request<B>, RouteParams) {
+    (Request { method: self.method, path_with_query: self.path_with_query, scheme: self.scheme, authority: self.authority, headers: self.headers, body, extensions: self.extensions }, self.params)
   }
 
   #[inline]
@@ -218,13 +225,11 @@ impl<S> FromRequest<S> for String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Path<T>(pub T);
 
-/// Extracts typed URL query parameters using `serde_urlencoded`.
-#[cfg(feature = "std")]
+/// Extracts typed URL query parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Query<T>(pub T);
 
-/// Extracts typed `application/x-www-form-urlencoded` request bodies using `serde_urlencoded`.
-#[cfg(feature = "std")]
+/// Extracts typed `application/x-www-form-urlencoded` request bodies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Form<T>(pub T);
 
@@ -236,7 +241,19 @@ pub struct Postcard<T>(pub T);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Headers(pub HttpHeaders);
 
-/// Extracts cloned router state `S`.
+/// Extracts a sub-state value from a reference to an outer router state `T`.
+pub trait FromRef<T> {
+  fn from_ref(input: &T) -> Self;
+}
+
+impl<T: Clone> FromRef<T> for T {
+  #[inline]
+  fn from_ref(input: &T) -> Self {
+    input.clone()
+  }
+}
+
+/// Extracts router state `S` (or a sub-state via [`FromRef`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct State<S>(pub S);
 
@@ -281,11 +298,14 @@ impl<S> FromRequestParts<S> for Headers {
   }
 }
 
-impl<S: Clone> FromRequestParts<S> for State<S> {
+impl<Outer, Inner> FromRequestParts<Outer> for State<Inner>
+where
+  Inner: FromRef<Outer>,
+{
   type Rejection = Infallible;
   #[inline]
-  fn from_request_parts(_parts: &mut RequestParts, state: &S) -> Result<Self, Self::Rejection> {
-    Ok(Self(state.clone()))
+  fn from_request_parts(_parts: &mut RequestParts, state: &Outer) -> Result<Self, Self::Rejection> {
+    Ok(Self(Inner::from_ref(state)))
   }
 }
 
@@ -297,18 +317,15 @@ impl<S, T: Clone + Send + Sync + 'static> FromRequestParts<S> for Extension<T> {
   }
 }
 
-#[cfg(feature = "std")]
 impl<S, T: DeserializeOwned> FromRequestParts<S> for Query<T> {
   type Rejection = ExtractionRejection;
   #[inline]
   fn from_request_parts(parts: &mut RequestParts, _state: &S) -> Result<Self, Self::Rejection> {
     let raw = parts.query().unwrap_or("");
-    validate_urlencoded_input(raw.as_bytes()).map_err(|_| ExtractionRejection::InvalidQuery)?;
-    serde_urlencoded::from_str(raw).map(Self).map_err(|_| ExtractionRejection::InvalidQuery)
+    from_urlencoded_bytes(raw.as_bytes()).map(Self).map_err(|_| ExtractionRejection::InvalidQuery)
   }
 }
 
-#[cfg(feature = "std")]
 impl<S, T: DeserializeOwned> FromRequest<S> for Form<T> {
   type Rejection = ExtractionRejection;
   #[inline]
@@ -317,7 +334,7 @@ impl<S, T: DeserializeOwned> FromRequest<S> for Form<T> {
       return Err(ExtractionRejection::UnsupportedMediaType);
     }
     validate_urlencoded_input(&req.body).map_err(|_| ExtractionRejection::InvalidForm)?;
-    serde_urlencoded::from_bytes(&req.body).map(Self).map_err(|_| ExtractionRejection::UnprocessableForm)
+    from_urlencoded_bytes_unchecked(&req.body).map(Self).map_err(|_| ExtractionRejection::UnprocessableForm)
   }
 }
 
@@ -460,4 +477,114 @@ where
   H: Handler<T, S>,
 {
   move |req, params, state| handler.call(req, params, state)
+}
+
+/// Typed streaming HTTP handler erased in O(1) into a [`StreamingRouter`](super::StreamingRouter) route slot.
+///
+/// Supports plain functions and closures with 0 to 8 [`FromRequestParts`] extractors followed by
+/// `(StreamingRequest, ResponseWriter)` without buffering the request body.
+pub trait StreamingHandler<T, S>: Sized + 'static {
+  fn call(&self, req: StreamingRequest, params: RouteParams, writer: ResponseWriter, state: &S) -> Result<(), HttpError>;
+}
+
+impl<F, S> StreamingHandler<(), S> for F
+where
+  F: Fn(StreamingRequest, ResponseWriter) -> Result<(), HttpError> + 'static,
+{
+  #[inline]
+  fn call(&self, req: StreamingRequest, _params: RouteParams, writer: ResponseWriter, _state: &S) -> Result<(), HttpError> {
+    (self)(req, writer)
+  }
+}
+
+macro_rules! impl_streaming_handler {
+  ($($p:ident : $P:ident),+) => {
+    impl<F, S, $($P),+> StreamingHandler<($($P,)+), S> for F
+    where
+      F: Fn($($P,)+ StreamingRequest, ResponseWriter) -> Result<(), HttpError> + 'static,
+      $($P: FromRequestParts<S>,)+
+    {
+      #[inline]
+      fn call(&self, req: StreamingRequest, params: RouteParams, writer: ResponseWriter, state: &S) -> Result<(), HttpError> {
+        let (mut parts, body) = RequestParts::from_request(req, params);
+        $(
+          let $p = match $P::from_request_parts(&mut parts, state) {
+            Ok(v) => v,
+            Err(rej) => return writer.send(rej.into_response()),
+          };
+        )+
+        let req = parts.into_request(body);
+        (self)($($p,)+ req, writer)
+      }
+    }
+  };
+}
+
+impl_streaming_handler!(t1: T1);
+impl_streaming_handler!(t1: T1, t2: T2);
+impl_streaming_handler!(t1: T1, t2: T2, t3: T3);
+impl_streaming_handler!(t1: T1, t2: T2, t3: T3, t4: T4);
+impl_streaming_handler!(t1: T1, t2: T2, t3: T3, t4: T4, t5: T5);
+impl_streaming_handler!(t1: T1, t2: T2, t3: T3, t4: T4, t5: T5, t6: T6);
+impl_streaming_handler!(t1: T1, t2: T2, t3: T3, t4: T4, t5: T5, t6: T6, t7: T7);
+impl_streaming_handler!(t1: T1, t2: T2, t3: T3, t4: T4, t5: T5, t6: T6, t7: T7, t8: T8);
+
+/// Typed middleware function supporting 0 to 8 [`FromRequestParts`] extractors before `(Request, next)`.
+pub trait MiddlewareFn<T, S>: Sized + 'static {
+  fn call(&self, req: Request, params: RouteParams, state: &S, next: StatefulRouteNext<'_, S>) -> Response;
+}
+
+impl<F, R, S> MiddlewareFn<(), S> for F
+where
+  F: Fn(Request, &dyn Fn(Request) -> Response) -> R + 'static,
+  R: IntoResponse,
+{
+  #[inline]
+  fn call(&self, req: Request, params: RouteParams, state: &S, next: StatefulRouteNext<'_, S>) -> Response {
+    (self)(req, &|req| next(req, params.clone(), state)).into_response()
+  }
+}
+
+macro_rules! impl_middleware_fn {
+  ($($p:ident : $P:ident),+) => {
+    impl<F, R, S, $($P),+> MiddlewareFn<($($P,)+), S> for F
+    where
+      F: Fn($($P,)+ Request, &dyn Fn(Request) -> Response) -> R + 'static,
+      R: IntoResponse,
+      $($P: FromRequestParts<S>,)+
+    {
+      #[inline]
+      fn call(&self, req: Request, params: RouteParams, state: &S, next: StatefulRouteNext<'_, S>) -> Response {
+        let (mut parts, body) = RequestParts::from_request(req, params);
+        $(
+          let $p = match $P::from_request_parts(&mut parts, state) {
+            Ok(v) => v,
+            Err(rej) => return rej.into_response(),
+          };
+        )+
+        let (req, params) = parts.into_request_and_params(body);
+        (self)($($p,)+ req, &|req| next(req, params.clone(), state)).into_response()
+      }
+    }
+  };
+}
+
+impl_middleware_fn!(t1: T1);
+impl_middleware_fn!(t1: T1, t2: T2);
+impl_middleware_fn!(t1: T1, t2: T2, t3: T3);
+impl_middleware_fn!(t1: T1, t2: T2, t3: T3, t4: T4);
+impl_middleware_fn!(t1: T1, t2: T2, t3: T3, t4: T4, t5: T5);
+impl_middleware_fn!(t1: T1, t2: T2, t3: T3, t4: T4, t5: T5, t6: T6);
+impl_middleware_fn!(t1: T1, t2: T2, t3: T3, t4: T4, t5: T5, t6: T6, t7: T7);
+impl_middleware_fn!(t1: T1, t2: T2, t3: T3, t4: T4, t5: T5, t6: T6, t7: T7, t8: T8);
+
+/// Adapts a typed [`MiddlewareFn<T, S>`] accepting [`FromRequestParts`] extractors into a stateful
+/// middleware closure compatible with [`Router::route_layer_with_state`](super::Router::route_layer_with_state),
+/// [`Router::layer_with_state`](super::Router::layer_with_state), and [`Router::middleware_with_state`](super::Router::middleware_with_state).
+#[inline]
+pub fn from_fn_with_state<T, S, M>(mw: M) -> impl Fn(Request, RouteParams, &S, StatefulRouteNext<'_, S>) -> Response + 'static
+where
+  M: MiddlewareFn<T, S>,
+{
+  move |req, params, state, next| mw.call(req, params, state, next)
 }

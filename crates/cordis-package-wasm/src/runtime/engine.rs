@@ -17,8 +17,8 @@ use super::{
 };
 use crate::{
   abi::{WasmLogSink, WasmPluginConfig, decode_postcard},
-  error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind},
-  limits::{DEFAULT_FUEL_ASYNC_YIELD_INTERVAL, WasmResourceLimits},
+  error::{WasmBacktraceFrame, WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind},
+  limits::{DEFAULT_FUEL_ASYNC_YIELD_INTERVAL, WasmBacktraceMode, WasmResourceLimits},
   manifest::{WasmConfigSchema, WasmPluginManifest},
   wasm_policy::FORBIDDEN_NATIVE_EXTENSIONS,
 };
@@ -32,6 +32,7 @@ use std::{
   any::Any,
   cmp::Reverse,
   collections::{BinaryHeap, HashMap},
+  num::NonZeroUsize,
   path::Path,
   sync::atomic::{AtomicBool, AtomicU64, Ordering},
   sync::{Arc, Condvar, LazyLock, Mutex},
@@ -46,6 +47,7 @@ const WASM_MAGIC: &[u8] = b"\0asm";
 const WASM_CORE_MODULE_VERSION: &[u8] = b"\x01\x00\x00\x00";
 const WASM_COMPONENT_MODEL_VERSION: &[u8] = b"\x0d\x00\x01\x00";
 const WASM_LEDGER_PAYLOAD_DOMAIN: &[u8] = b"cordis:wasm:ledger:v1\0";
+const MAX_BACKTRACE_SYMBOL_BYTES: usize = 256;
 pub(super) fn validate_wasm_file_path(path: &Path) -> Result<(), WasmHostError> {
   if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
     if FORBIDDEN_NATIVE_EXTENSIONS.iter().any(|f| f.strip_prefix('.').is_some_and(|stem| ext.eq_ignore_ascii_case(stem))) {
@@ -127,13 +129,58 @@ fn report_delivery_error(ctx: &Context, err: &WasmHostError) {
 fn call_timeout_err(plugin: &str, stage: WasmLifecycleStage, timeout: Duration) -> WasmHostError {
   WasmHostError::CallTimedOut { timeout }.with_context(WasmErrorContext::new(plugin, stage).with_trap(WasmTrapKind::CallTimedOut { timeout }))
 }
+fn truncate_symbol(s: &str) -> String {
+  if s.len() <= MAX_BACKTRACE_SYMBOL_BYTES {
+    return s.to_owned();
+  }
+  let mut end = MAX_BACKTRACE_SYMBOL_BYTES;
+  while end > 0 && !s.is_char_boundary(end) {
+    end -= 1;
+  }
+  let mut out = String::with_capacity(end + 3);
+  out.push_str(&s[..end]);
+  out.push_str("...");
+  out
+}
+fn extract_wasm_backtrace(err: &wasmtime::Error, limits: &WasmResourceLimits) -> Vec<WasmBacktraceFrame> {
+  if matches!(limits.backtrace_mode, WasmBacktraceMode::Disable) {
+    return Vec::new();
+  }
+  let max_frames = limits.effective_backtrace_max_frames();
+  if max_frames == 0 {
+    return Vec::new();
+  }
+  let Some(bt) = err.downcast_ref::<wasmtime::WasmBacktrace>() else {
+    return Vec::new();
+  };
+  bt.frames()
+    .iter()
+    .take(max_frames)
+    .map(|frame| {
+      let sym = frame.symbols().first();
+      let func_name = sym.and_then(|s| s.name()).or_else(|| frame.func_name()).map(truncate_symbol);
+      WasmBacktraceFrame {
+        module_name: frame.module().name().map(truncate_symbol),
+        func_name,
+        func_index: frame.func_index(),
+        module_offset: frame.module_offset(),
+        source_file: sym.and_then(|s| s.file()).map(truncate_symbol),
+        source_line: sym.and_then(|s| s.line()),
+      }
+    })
+    .collect()
+}
 pub(super) fn contextualize_wasmtime_error(plugin: &str, stage: WasmLifecycleStage, event: Option<&str>, limits: &WasmResourceLimits, err: wasmtime::Error, stderr: Option<String>) -> WasmHostError {
+  let backtrace = extract_wasm_backtrace(&err, limits);
   let mut ctx = WasmErrorContext::new(plugin, stage).with_trap(classify_wasmtime_error(&err, limits, stage));
   if let Some(ev) = event {
     ctx = ctx.with_event(ev);
   }
   if let Some(ex) = stderr {
     ctx = ctx.with_stderr_excerpt(ex);
+  }
+  if !backtrace.is_empty() {
+    ctx = ctx.with_backtrace(backtrace);
   }
   WasmHostError::Wasmtime(err).with_context(ctx)
 }
@@ -331,13 +378,31 @@ pub(super) fn instantiate_plugin_pre(linker: &Linker<WasmStoreState>, component:
 pub(super) fn build_engine_components(limits: &WasmResourceLimits) -> Result<BuiltEngineComponents, WasmHostError> {
   limits.validate()?;
   let mut cfg = Config::new();
+  let (bt_details, bt_max_frames) = match limits.backtrace_mode {
+    WasmBacktraceMode::Disable => (wasmtime::WasmBacktraceDetails::Disable, None),
+    WasmBacktraceMode::Environment => {
+      let enabled = std::env::var("WASMTIME_BACKTRACE_DETAILS").is_ok_and(|v| v == "1");
+      (wasmtime::WasmBacktraceDetails::Environment, enabled.then(|| limits.effective_backtrace_max_frames()).and_then(NonZeroUsize::new))
+    }
+    WasmBacktraceMode::Enable => (wasmtime::WasmBacktraceDetails::Enable, NonZeroUsize::new(limits.effective_backtrace_max_frames())),
+  };
   cfg
     .wasm_component_model(true)
     .consume_fuel(true)
     .epoch_interruption(true)
-    .wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Disable)
+    .wasm_backtrace_details(bt_details)
+    .wasm_backtrace_max_frames(bt_max_frames)
     .max_wasm_stack(limits.max_wasm_stack_bytes)
     .async_stack_size(limits.max_wasm_stack_bytes.saturating_add(1024 * 1024).max(2 * 1024 * 1024));
+  #[cfg(feature = "debug-symbols")]
+  {
+    if limits.debug_info {
+      cfg.debug_info(true);
+    }
+    if limits.coredump_on_trap {
+      cfg.coredump_on_trap(true);
+    }
+  }
   let compilation_cache = configure_compilation_cache(&mut cfg, limits)?;
   if limits.enable_pooling_allocator {
     let mut p = PoolingAllocationConfig::default();

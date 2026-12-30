@@ -4,8 +4,9 @@ mod types;
 
 pub use handle::{JobContext, TimerHandle};
 pub use types::{
-  DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DrainOutcome, FailurePolicy, JobOptions, MisfirePolicy, OverlapPolicy, ScheduleError, TimerCompletedEvent, TimerCompletedPayload,
-  TimerFailedEvent, TimerFailedPayload, TimerFailureReason, TimerKind, TimerRemovalReason, TimerRemovedEvent, TimerRemovedPayload, TimerSchedule, TimerStartedEvent, TimerStartedPayload,
+  DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DEFAULT_MISFIRE_THRESHOLD, DEFAULT_PRIORITY, DrainOutcome, FailurePolicy, JobOptions, MisfirePolicy, OverlapPolicy, ScheduleError,
+  TimerCompletedEvent, TimerCompletedPayload, TimerFailedEvent, TimerFailedPayload, TimerFailureReason, TimerKind, TimerRemovalReason, TimerRemovedEvent, TimerRemovedPayload, TimerSchedule,
+  TimerStartedEvent, TimerStartedPayload,
 };
 
 use crate::CronSchedule;

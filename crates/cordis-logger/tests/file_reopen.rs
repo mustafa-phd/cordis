@@ -25,8 +25,10 @@ fn make_msg(sn: u64, ts: u64, text: &str) -> Message {
     bindings: Bindings::default(),
     trace_id: None,
     span_id: None,
+    parent_span_id: None,
     trace_flags: 0,
     span_name: None,
+    tracestate: None,
   }
 }
 

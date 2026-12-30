@@ -226,17 +226,25 @@ impl Context {
   pub(super) fn reg_sync<E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static>(
     &self, l: F, once: bool, o: EventOptions,
   ) -> Result<Disposable, CoreError> {
-    self.reg_with_bail::<E, TypedSyncEmit<E::Payload>, _>(
-      EventListenerKind::Sync,
-      l,
+    let listener = Arc::new(SyncListener::<F, E::Output>(l, std::marker::PhantomData));
+    let bail = if TypeId::of::<E::Output>() == TypeId::of::<()>() {
+      None
+    } else {
+      let b = Arc::clone(&listener);
+      Some(Box::new(Arc::new(move |p: &E::Payload| (b.0)(p)) as TypedSync<E::Payload, E::Output>) as AnyBox)
+    };
+    let typed: TypedSyncEmit<E::Payload> = listener;
+    let handler = HookHandler::Typed { kind: EventListenerKind::Sync, typed: Box::new(typed), pack: pack_fast_sync::<E::Payload, E::Output, F>, bail };
+    self.register_entry(RegisterEntrySpec {
+      effect_label: EffectLabel::Borrowed(E::NAME),
+      target: Ok((const { hash_str_const(E::NAME) }, E::NAME)),
+      payload_ty: TypeId::of::<E::Payload>(),
+      payload_name: type_name::<E::Payload>(),
+      output_name: type_name::<E::Output>(),
       once,
-      o,
-      |l| Arc::new(move |p: &E::Payload| Context::err_to_msg(l(p))),
-      |l| {
-        let b = Arc::clone(&l);
-        (Arc::new(move |p: &E::Payload| Context::err_to_msg(l(p))), Box::new(Arc::new(move |p: &E::Payload| b(p)) as TypedSync<E::Payload, E::Output>))
-      },
-    )
+      handler,
+      options: o,
+    })
   }
   pub(super) fn reg_async<E: EventKey<Mode = AsyncMode>, F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static>(
     &self, l: F, once: bool, o: EventOptions,

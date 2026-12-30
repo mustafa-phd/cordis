@@ -133,7 +133,7 @@ async fn routing_params_wildcards_chaining_disposal_intercept_and_tcp_roundtrip(
       "/users/:id",
       async_middleware(|_, res, next| async move {
         res.set_header("x-mw", "passed");
-        next().await
+        next.run().await
       }),
       RouteOptions::new(),
     )
@@ -383,7 +383,7 @@ async fn per_route_timeout_ms_overrides_server_default_and_middleware() {
 #[tokio::test]
 async fn prefix_scoped_fallbacks_cascading_hooks_disposal_and_wasm() {
   let (ctx, server) = start_default().await;
-  server.get(&ctx, "/fallthrough", Arc::new(|_, _, next| Box::pin(async move { next().await })), RouteOptions::new()).unwrap();
+  server.get(&ctx, "/fallthrough", Arc::new(|_, _, next| Box::pin(async move { next.run().await })), RouteOptions::new()).unwrap();
   text_route(&server, &ctx, "GET", "/api/only-get", "ok");
 
   let _root_fb = server
@@ -555,7 +555,7 @@ async fn dynamic_route_and_prefix_unregistration_preserves_order() {
         res.text(label);
         Ok(None)
       } else {
-        next().await
+        next.run().await
       }
     })
   };
@@ -797,7 +797,7 @@ async fn radix_colliding_params_wildcards_middleware_wasm_and_pruning() {
       "/chain/:first/:second",
       async_middleware(|req, res, next| async move {
         res.set_header("x-mw-params", format!("{}:{}", req.param("first").unwrap_or_default(), req.param("second").unwrap_or_default()));
-        next().await
+        next.run().await
       }),
       RouteOptions::new(),
     )
@@ -820,7 +820,7 @@ async fn radix_colliding_params_wildcards_middleware_wasm_and_pruning() {
             assert!(req.param(f).is_none());
           }
           res.set_header(hdr, req.param(key).unwrap_or_default());
-          next().await
+          next.run().await
         }),
         RouteOptions::new(),
       )
@@ -948,7 +948,7 @@ async fn request_extensions_unit_and_propagation() {
       "/api/*rest",
       async_middleware(|req, _, next| async move {
         req.insert_ext(TraceTag("mw-trace"));
-        next().await
+        next.run().await
       }),
       RouteOptions::new(),
     )
@@ -983,7 +983,7 @@ async fn request_extensions_unit_and_propagation() {
       "/live",
       async_middleware(|req, _, next| async move {
         req.insert_ext(NonCloneToken("tcp-token".into()));
-        next().await
+        next.run().await
       }),
       RouteOptions::new(),
     )
@@ -1596,7 +1596,7 @@ async fn ergonomic_async_handlers_on_server_and_route_group() {
       "/chain",
       async_middleware(|_, res, next| async move {
         res.set_header("x-mw", "ran");
-        next().await
+        next.run().await
       }),
       RouteOptions::new(),
     )
@@ -3131,7 +3131,7 @@ async fn route_group_hooks_wrapping_indexed_dispatch_and_errors() {
           t.push("outer:short");
           return Ok(Some(HttpResponseData::text(401, "short-circuited")));
         }
-        let out = match next().await {
+        let out = match next.run().await {
           Ok(v) => v,
           Err(e) if req.header("x-recover").as_deref() == Some("1") => {
             t.push("outer:recovered");
@@ -3221,9 +3221,9 @@ async fn route_group_hooks_wrapping_indexed_dispatch_and_errors() {
       async move {
         t.push(format!("m{idx}:in"));
         if idx == 1 && req.header("x-double-next").as_deref() == Some("1") {
-          let _ = next().await?;
+          let _ = next.run().await?;
         }
-        let out = next().await?;
+        let out = next.run().await?;
         res.set_header(format!("x-m{idx}"), "1");
         t.push(format!("m{idx}:out"));
         Ok(out)
@@ -3279,7 +3279,7 @@ async fn route_group_hooks_wrapping_indexed_dispatch_and_errors() {
         if req.header("x-mw-err").as_deref() == Some("1") {
           return Err(HttpError::new(502, Some("mw-err")).into());
         }
-        next().await
+        next.run().await
       }
     })
     .on_send(move |req, res| {
@@ -3374,7 +3374,7 @@ async fn server_global_hooks_and_on_error_lifecycle() {
           if req.path() == "/short-mw" {
             return Ok(Some(HttpResponseData::new(403, Bytes::from_static(b"blocked-by-mw"))));
           }
-          let out = next().await;
+          let out = next.run().await;
           t.push("mw1:after");
           out
         }
@@ -3387,7 +3387,7 @@ async fn server_global_hooks_and_on_error_lifecycle() {
       let t = t.clone();
       async move {
         t.push("wrap2:before");
-        let out = next().await;
+        let out = next.run().await;
         t.push("wrap2:after");
         out
       }
@@ -3982,7 +3982,7 @@ async fn global_hooks_enforce_shared_request_deadline_and_preserve_route_overrid
   srv4
     .wrap(&ctx4, |_, res, next| async move {
       res.set_header("x-global-mw", "1");
-      next().await
+      next.run().await
     })
     .unwrap();
   srv4
@@ -4220,7 +4220,7 @@ async fn nested_route_timeout_overrides_and_bounded_error_hooks() {
   srv
     .wrap(&ctx, |_, res, next| async move {
       res.set_header("x-global-mw", "1");
-      next().await
+      next.run().await
     })
     .unwrap();
   srv
@@ -4240,7 +4240,7 @@ async fn nested_route_timeout_overrides_and_bounded_error_hooks() {
       "/nested-a",
       async_middleware(|_, res, next| async move {
         res.set_header("x-outer", "a");
-        next().await
+        next.run().await
       }),
       RouteOptions::new(),
     )
@@ -4255,7 +4255,7 @@ async fn nested_route_timeout_overrides_and_bounded_error_hooks() {
       async_middleware(move |_, res, next| {
         let (e, n) = (Arc::clone(&ebo), Arc::clone(&rbo));
         async move {
-          let out = next().await?;
+          let out = next.run().await?;
           e.notify_one();
           timed(n.notified(), "release /nested-b outer").await;
           res.set_header("x-outer-after", "1");
@@ -4267,7 +4267,7 @@ async fn nested_route_timeout_overrides_and_bounded_error_hooks() {
     .unwrap();
   gated_route(&srv, &ctx, "/nested-b", RouteOptions::new().with_timeout_ms(2_000), Arc::clone(&in_bi), Arc::clone(&rel_bi), "b-ok");
 
-  srv.get(&ctx, "/nested-c", async_middleware(|_, _, next| async move { next().await }), RouteOptions::new().with_timeout_ms(2_000)).unwrap();
+  srv.get(&ctx, "/nested-c", async_middleware(|_, _, next| async move { next.run().await }), RouteOptions::new().with_timeout_ms(2_000)).unwrap();
   gated_route(&srv, &ctx, "/nested-c", RouteOptions::new(), Arc::clone(&in_c), Arc::clone(&rel_c), "c-ok");
 
   let (sa, sb, sc) = (srv.clone(), srv.clone(), srv.clone());

@@ -347,7 +347,7 @@ impl WildSnapCache {
   }
 }
 
-pub(super) struct TypedFastSync<P> {
+pub(super) struct TypedFastSync<P: 'static> {
   pub(super) dispose_epoch: u64,
   pub(super) entries: Arc<[Arc<HookEntry>]>,
   pub(super) fast: FastSync<P>,

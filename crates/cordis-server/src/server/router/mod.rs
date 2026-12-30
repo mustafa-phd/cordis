@@ -247,7 +247,10 @@ impl<E> CompiledRouteTable<E> {
       return Some(hit);
     }
     let b = path.as_bytes();
-    bail_if!(b.len() > 1 && b[0] == b'/' && b[b.len() - 1] > b' ' && b[b.len() - 1] != b'/' && !path.contains("//"), None);
+    if b.len() > 1 && b[0] == b'/' && b[b.len() - 1] > b' ' && b[b.len() - 1] != b'/' {
+      bail_if!(b.len() < 64 && (self.exact_len_mask & ((1u64 << b.len()) - 1)) == 0, None);
+      bail_if!(!path.contains("//"), None);
+    }
     let norm = normalize_trimmed(trim_path_slashes(path));
     bail_if!(norm.is_empty(), self.exact.get("/"));
     let key = format!("/{norm}");
@@ -298,15 +301,33 @@ impl<E> CompiledRouteTable<E> {
       }
       return Self::lookup_other_methods(ex.mask & !M_ALL, has_route_check, || Self::exact_other_methods(ex, req_mask, method));
     }
-    let (trimmed, mut cap, mut acc) = (trim_path_slashes(path), CapBuf::new(), HitAcc::Empty);
-    self.visit_matching(exact_hit, (path, trimmed), req_mask, &mut cap, |r| method_matches(r.method_mask, &r.method, req_mask, method), |id, e, p| acc.push(id, e, p));
+    let (trimmed, mut cap, mut acc, mut other_mask, mut has_hit) = (trim_path_slashes(path), CapBuf::new(), HitAcc::Empty, 0u16, false);
+    if let Some(ex) = exact_hit {
+      if (ex.mask & req_mask) != 0 {
+        for r in &ex.routes {
+          if method_matches(r.method_mask, &r.method, req_mask, method) {
+            acc.push(r.id, &r.entry, None);
+            has_hit = true;
+          } else {
+            other_mask |= r.method_mask & !M_ALL;
+          }
+        }
+      } else {
+        other_mask |= ex.mask & !M_ALL;
+      }
+    }
+    if self.dyn_count > 0 {
+      self.dyn_root.visit_lookup(trimmed, req_mask, &mut cap, &mut other_mask, &mut has_hit, &mut |r, cap_s, wc| {
+        if method_matches(r.method_mask, &r.method, req_mask, method) {
+          acc.push(r.id, &r.entry, r.schema.as_ref().map(|s| MatchedParams::build(path, s, cap_s, wc.map(decode_wildcard))));
+          true
+        } else {
+          false
+        }
+      });
+    }
     if let Some(hit) = acc.into_lookup(true) {
       return hit;
-    }
-    let mut other_mask = exact_hit.map_or(0, |ex| ex.mask & !M_ALL);
-    if self.dyn_count > 0 && (self.dyn_root.meta.mask & !M_ALL) != 0 {
-      cap.clear();
-      self.dyn_root.visit(trimmed, !M_ALL, &mut cap, &mut |r, _, _| other_mask |= r.method_mask & !M_ALL);
     }
     Self::lookup_other_methods(other_mask, has_route_check, || self.collect_other_methods(exact_hit, path, trimmed, req_mask, method, &mut cap))
   }

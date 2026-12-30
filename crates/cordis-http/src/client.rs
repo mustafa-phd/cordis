@@ -4,7 +4,7 @@ use crate::settings::{
   DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DECOMPRESSION_RATIO, HttpConfig, HttpVersionPolicy, RedirectHook, RedirectHop, RedirectMode, RequestConfig, TcpKeepaliveConfig, validate_http_config_full,
 };
 use crate::url::{resolve_url_with_base, sanitize_parsed_url, sanitize_parsed_url_owned, sanitize_url};
-use crate::{error::ConfigValidationError, error::HttpError, error::HttpErrorCode, headers::HeaderPatch, headers::HttpHeaders, headers::is_valid_http_field_value};
+use crate::{error::ConfigValidationError, error::HttpError, error::HttpErrorCode, headers::HeaderPatch, headers::HeaderReplay, headers::HttpHeaders, headers::is_valid_http_field_value};
 use crate::{
   proxy::CompiledProxy, proxy::ProxyConfig, proxy::encode_basic_auth, security::HttpTlsConfig, security::SSRF_BLOCKED_PREFIX, transport::FetchInit, transport::HttpTransport,
   transport::default_transport,
@@ -255,7 +255,7 @@ impl Http {
     req_cfg.https_only.map(|v| c.https_only.get_or_insert(v));
     let has_fetch_hooks = self.ctx.has_hooks_of::<HttpFetchEvent>();
     let fast_res = match (!has_fetch_hooks).then_some(self.compiled.as_ref().ok()).flatten() {
-      Some(base) if c.is_empty() => Some((None, base.headers_auto_dec.clone(), base.auto_dec, true)),
+      Some(base) if c.is_empty() => Some((None, base.headers_auto_dec.clone(), base.auto_dec, true, base.headers_auto_dec.clone(), HeaderPatch::default(), None)),
       Some(base)
         if c.base_url.is_none()
           && c.proxy.is_none()
@@ -269,26 +269,33 @@ impl Http {
         let touches = c.headers.validate_for_overlay().map_err(|(name, msg)| HttpError::config_error(format!("headers.{name}: {msg}")))?;
         let eff_auto_dec = c.auto_decompress.unwrap_or_else(|| base.config.effective_auto_decompress());
         let ov_headers = std::mem::take(&mut c.headers);
-        let (h, ad, shared_base) = if eff_auto_dec == base.config.effective_auto_decompress() && (ov_headers.is_empty() || !touches) {
+        let (h, ad, shared_base, r_base, r_auto_ae) = if eff_auto_dec == base.config.effective_auto_decompress() && (ov_headers.is_empty() || !touches) {
           let mut hdrs = base.headers_auto_dec.clone();
           let empty_ov = ov_headers.is_empty();
           if !empty_ov {
-            ov_headers.apply_owned_to(&mut hdrs);
+            ov_headers.apply_to_unique(&mut hdrs);
           }
-          (hdrs, base.auto_dec, empty_ov)
+          (hdrs, base.auto_dec, empty_ov, base.headers_auto_dec.clone(), None)
         } else {
           let mut hdrs = base.headers_raw.clone();
-          ov_headers.apply_owned_to(&mut hdrs);
+          ov_headers.apply_to_unique(&mut hdrs);
           let ad = hdrs.apply_auto_accept_encoding(eff_auto_dec);
-          (hdrs, ad, false)
+          (hdrs, ad, false, base.headers_raw.clone(), Some(eff_auto_dec))
         };
-        Some(((!c.is_empty()).then(|| std::mem::take(c)), h, ad, shared_base))
+        Some(((!c.is_empty()).then(|| std::mem::take(c)), h, ad, shared_base, r_base, ov_headers, r_auto_ae))
       }
       _ => None,
     };
     let cfg_err = |e: ConfigValidationError| HttpError::config_error(e.to_string());
-    let (owned_compiled, ov_cfg, mut base_headers, auto_dec, shared_base_headers) = match fast_res {
-      Some((ov, h, ad, sb)) => (None, ov, h, ad, sb),
+    let (owned_compiled, ov_cfg, mut base_headers, auto_dec, shared_base_headers, mut header_replay) = match fast_res {
+      Some((ov, h, ad, sb, r_base, r_ov, r_ae)) => (
+        None,
+        ov,
+        h,
+        ad,
+        sb,
+        Some(HeaderReplay { base: r_base, overlay: r_ov, auto_ae: r_ae, default_ct: None, content_len: None, removed_cross_origin: false, removed_body_headers: false, removed_content_length: false }),
+      ),
       None => {
         let o = if req_cfg.config.is_empty() {
           self.compiled.as_ref().map(Arc::clone).map_err(|e| cfg_err(e.clone()))?
@@ -297,7 +304,17 @@ impl Http {
           CompiledConfig::compile(base.merge(&req_cfg.config)).map_err(cfg_err)?
         };
         let (h, ad) = (o.headers_auto_dec.clone(), o.auto_dec);
-        (Some(o), None, h, ad, true)
+        let replay = (!has_fetch_hooks).then(|| HeaderReplay {
+          base: o.headers_auto_dec.clone(),
+          overlay: HeaderPatch::default(),
+          auto_ae: None,
+          default_ct: None,
+          content_len: None,
+          removed_cross_origin: false,
+          removed_body_headers: false,
+          removed_content_length: false,
+        });
+        (Some(o), None, h, ad, true, replay)
       }
     };
     let base_compiled = owned_compiled.as_deref().map_or_else(|| self.compiled.as_deref().map_err(|e| cfg_err(e.clone())), Ok)?;
@@ -306,6 +323,9 @@ impl Http {
     if let Some(ct) = body.default_content_type()
       && !base_headers.contains("content-type")
     {
+      if let Some(r) = &mut header_replay {
+        r.default_ct = Some(ct.to_owned());
+      }
       if let Some(cached) = shared_base_headers.then(|| base_compiled.headers_with_default_ct(ct)).flatten() {
         base_headers = cached;
       } else {
@@ -316,6 +336,9 @@ impl Http {
       && !base_headers.contains("transfer-encoding")
       && let Some(l) = body.content_length()
     {
+      if let Some(r) = &mut header_replay {
+        r.content_len = Some(l);
+      }
       base_headers.set_if_absent("content-length", &l.to_string());
     }
     let hop_ctx = HopCtx { base: base_compiled, ov: ov_cfg.as_ref(), on_redirect: req_cfg.on_redirect.as_ref(), auto_dec };
@@ -331,7 +354,7 @@ impl Http {
     let fast_single = max_retries == 0 && !has_fetch_hooks;
     if fast_single {
       let init = hop_ctx.build_init(method, base_headers, body, active_sig.cloned(), pinned_addrs);
-      return self.run_fetch_hops(Cow::Owned(target), init, hop_ctx).await;
+      return self.run_fetch_hops(Cow::Owned(target), init, hop_ctx, header_replay).await;
     }
     #[cfg(not(target_arch = "wasm32"))]
     let deadline_meta = deadline.map(|(dl, ms)| (dl, ms, method.as_ref().to_owned(), sanitize_parsed_url(&target)));
@@ -340,7 +363,13 @@ impl Http {
         check_abort(active_sig)?;
         let is_last = attempt >= max_retries;
         let attempt_body = if is_last { std::mem::take(&mut body) } else { body.try_clone_replayable().ok_or_else(|| HttpError::config_error("cannot replay non-buffered body on retry"))? };
-        let h = if is_last { std::mem::take(&mut base_headers) } else { base_headers.clone() };
+        let h = if is_last {
+          std::mem::take(&mut base_headers)
+        } else if let Some(r) = &header_replay {
+          if attempt == 0 { std::mem::take(&mut base_headers) } else { r.rebuild() }
+        } else {
+          base_headers.clone()
+        };
         let p = if is_last { pinned_addrs.take() } else { pinned_addrs.clone() };
         let res = if has_fetch_hooks {
           let compiled_arc = owned_compiled.as_ref().or(self.compiled.as_ref().ok()).cloned().ok_or_else(|| HttpError::config_error("compiled config missing"))?;
@@ -350,13 +379,14 @@ impl Http {
           let run = move || {
             Box::pin(async move {
               let hc = HopCtx { base: &compiled_arc, ov: None, on_redirect: on_redirect.as_ref(), auto_dec };
-              Ok(http.run_fetch_hops(Cow::Owned(p_in.url.clone()), p_in.take_init(), hc).await)
+              Ok(http.run_fetch_hops(Cow::Owned(p_in.url.clone()), p_in.take_init(), hc, None).await)
             }) as _
           };
           self.ctx.cascade_async::<HttpFetchEvent, _>(payload, run).await.map_err(|e| HttpError::new(e.to_string(), Some(HttpErrorCode::NetworkError), None, None, None, None, None))?
         } else {
           let init = hop_ctx.build_init(method.clone(), h, attempt_body, active_sig.cloned(), p);
-          self.run_fetch_hops(Cow::Borrowed(&target), init, hop_ctx).await
+          let attempt_replay = if is_last { header_replay.take() } else { header_replay.clone() };
+          self.run_fetch_hops(Cow::Borrowed(&target), init, hop_ctx, attempt_replay).await
         };
         let Some(p) = base_compiled.retry_policy.as_ref().filter(|_| !is_last) else { return res };
         bail_if!(!p.should_retry(&res), res);
@@ -384,7 +414,7 @@ impl Http {
     }
     run_attempts.await
   }
-  async fn run_fetch_hops(&self, mut cur_url: Cow<'_, Url>, mut init: FetchInit, hop_ctx: HopCtx<'_>) -> Result<HttpResponse, HttpError> {
+  async fn run_fetch_hops(&self, mut cur_url: Cow<'_, Url>, mut init: FetchInit, hop_ctx: HopCtx<'_>, mut header_replay: Option<HeaderReplay>) -> Result<HttpResponse, HttpError> {
     let (hop_sig, mut custom_proxy, mut hops, mut previous) = (init.signal.take(), init.proxy.take(), 0usize, Vec::new());
     let (cfg_max_body, cfg_is_default) = hop_ctx.max_body_spec();
     let (redirect_mode, max_redirects, max_body) = (init.redirect, init.max_redirects.unwrap_or_else(|| hop_ctx.eff(|c| c.max_redirects).unwrap_or(DEFAULT_MAX_REDIRECTS)), init.max_body_bytes);
@@ -395,7 +425,9 @@ impl Http {
       hop_ctx.check_scheme(cur_url.as_ref(), init.block_private_ips)?;
       let body_backup = can_follow.then(|| init.body.try_clone_replayable()).flatten();
       let req_body = std::mem::take(&mut init.body);
-      let mut hop_init = if can_follow {
+      let lazy_hop = can_follow && header_replay.is_some();
+      let saved_pinned = lazy_hop.then(|| init.pinned_addrs.clone()).flatten();
+      let mut hop_init = if can_follow && !lazy_hop {
         FetchInit { body: req_body, ..init.clone() }
       } else {
         let (m, mut t) = (init.method.clone(), std::mem::take(&mut init));
@@ -405,13 +437,23 @@ impl Http {
       hop_ctx.apply_hop_routing(cur_url.as_ref(), &mut hop_init, custom_proxy.as_ref());
       let move_url = self.shared.sets_response_url && matches!(&cur_url, Cow::Owned(u) if u.username().is_empty() && u.password().is_none());
       let (req_url, saved_url) = if move_url { (cur_url.into_owned(), None) } else { (cur_url.as_ref().clone(), Some(cur_url)) };
+      #[cfg(not(target_arch = "wasm32"))]
+      let resp = if let Some(ntex_t) = self.shared.transport.as_any().and_then(|a| a.downcast_ref::<crate::transport::NtexHttpTransport>()) {
+        ntex_t.fetch_with_replay(req_url, hop_init, header_replay.clone()).await?
+      } else {
+        self.shared.transport.fetch(req_url, hop_init).await?
+      };
+      #[cfg(target_arch = "wasm32")]
       let resp = self.shared.transport.fetch(req_url, hop_init).await?;
       if matches!(resp.status, 301 | 302 | 303 | 307 | 308) && resp.headers.contains("location") {
         let redir_url = match saved_url {
           Some(u) => u,
           None => Cow::Owned(Url::parse(&resp.url).map_err(|e| HttpError::redirect_error(init.method.as_ref(), &resp.url, format!("invalid redirect base URL: {e}")))?),
         };
-        match Box::pin(resolve_redirect_hop(redir_url.as_ref(), &mut init, (redirect_mode, max_redirects, hops), body_backup, resp, hop_ctx, &mut previous)).await? {
+        if lazy_hop && let Some(r) = &header_replay {
+          init = hop_ctx.build_init(init.method, r.rebuild(), RequestBody::Empty, None, saved_pinned);
+        }
+        match Box::pin(resolve_redirect_hop(redir_url.as_ref(), (&mut init, header_replay.as_mut()), (redirect_mode, max_redirects, hops), body_backup, resp, hop_ctx, &mut previous)).await? {
           RedirectStep::Follow(next_url, origin_changed) => {
             origin_changed.then(|| custom_proxy = None);
             (cur_url, hops) = (Cow::Owned(next_url), hops + 1);
@@ -434,8 +476,8 @@ pub(crate) fn check_abort(sig: Option<&AbortSignal>) -> Result<(), HttpError> {
 }
 #[cold]
 async fn resolve_redirect_hop(
-  cur_url: &Url, init: &mut FetchInit, (redirect_mode, max_redirects, hops): (RedirectMode, usize, usize), body_backup: Option<RequestBody>, resp: HttpResponse, hop_ctx: HopCtx<'_>,
-  previous: &mut Vec<Url>,
+  cur_url: &Url, (init, mut header_replay): (&mut FetchInit, Option<&mut HeaderReplay>), (redirect_mode, max_redirects, hops): (RedirectMode, usize, usize), body_backup: Option<RequestBody>,
+  resp: HttpResponse, hop_ctx: HopCtx<'_>, previous: &mut Vec<Url>,
 ) -> Result<RedirectStep, HttpError> {
   let rerr = |m: String| HttpError::redirect_error(init.method.as_ref(), cur_url.as_str(), m);
   let raw_loc = resp.headers.get("location").unwrap_or_default();
@@ -448,7 +490,13 @@ async fn resolve_redirect_hop(
   let same_host = cur_url.host_str().zip(next_url.host_str()).map_or(cur_url.host_str().is_none() && next_url.host_str().is_none(), |(a, b)| a.eq_ignore_ascii_case(b));
   let origin_changed = !same_host || cur_url.port_or_known_default() != next_url.port_or_known_default() || !cur_url.scheme().eq_ignore_ascii_case(next_url.scheme());
   ensure!(!(origin_changed && init.unix_socket.is_some()), (resp.cancel(), rerr("cross-origin redirect from unix_socket is blocked".into())).1);
-  origin_changed.then(|| (init.pinned_addrs = None, ["authorization", "proxy-authorization", "cookie", "host"].into_iter().for_each(|h| init.headers.remove_discard(h))));
+  if origin_changed {
+    init.pinned_addrs = None;
+    ["authorization", "proxy-authorization", "cookie", "host"].into_iter().for_each(|h| init.headers.remove_discard(h));
+    if let Some(r) = header_replay.as_deref_mut() {
+      r.removed_cross_origin = true;
+    }
+  }
   if let Some(hook) = hop_ctx.on_redirect {
     previous.push(cur_url.clone());
     match hook(RedirectHop { status: resp.status, hop: hops + 1, from: cur_url.clone(), to: next_url.clone(), previous: previous.clone(), headers: resp.headers.clone() }).await {
@@ -465,6 +513,9 @@ async fn resolve_redirect_hop(
     downgrade.then(|| init.method = "GET".into());
     init.body = RequestBody::Empty;
     ["content-length", "content-type", "transfer-encoding"].into_iter().for_each(|h| init.headers.remove_discard(h));
+    if let Some(r) = header_replay {
+      r.removed_body_headers = true;
+    }
   } else {
     init.body = body_backup.ok_or_else(|| rerr("cannot replay streaming body across redirect".into()))?;
   }

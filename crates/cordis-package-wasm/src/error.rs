@@ -48,21 +48,51 @@ impl fmt::Display for WasmTrapKind {
   }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmBacktraceFrame {
+  pub module_name: Option<String>,
+  pub func_name: Option<String>,
+  pub func_index: u32,
+  pub module_offset: Option<usize>,
+  pub source_file: Option<String>,
+  pub source_line: Option<u32>,
+}
+impl fmt::Display for WasmBacktraceFrame {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    if let Some(off) = self.module_offset {
+      write!(f, "{off:#x} - ")?;
+    }
+    let module = self.module_name.as_deref().unwrap_or("<module>");
+    match &self.func_name {
+      Some(name) => write!(f, "{module}!{name}")?,
+      None => write!(f, "{module}!wasm-function[{}]", self.func_index)?,
+    }
+    if let Some(file) = &self.source_file {
+      write!(f, " at {file}")?;
+      if let Some(line) = self.source_line {
+        write!(f, ":{line}")?;
+      }
+    }
+    Ok(())
+  }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WasmErrorContext {
   pub plugin_name: String,
   pub stage: WasmLifecycleStage,
   pub event_name: Option<String>,
   pub trap: Option<WasmTrapKind>,
   pub stderr_excerpt: Option<String>,
+  pub backtrace: Vec<WasmBacktraceFrame>,
 }
 impl WasmErrorContext {
   pub fn new(plugin_name: impl Into<String>, stage: WasmLifecycleStage) -> Self {
-    Self { plugin_name: plugin_name.into(), stage, event_name: None, trap: None, stderr_excerpt: None }
+    Self { plugin_name: plugin_name.into(), stage, event_name: None, trap: None, stderr_excerpt: None, backtrace: Vec::new() }
   }
   opt_builders! {
     with_event(e: impl Into<String>) => event_name = Some(e.into());
     with_trap(t: WasmTrapKind) => trap = Some(t);
     with_stderr_excerpt(s: impl Into<String>) => stderr_excerpt = Some(s.into());
+    with_backtrace(b: Vec<WasmBacktraceFrame>) => backtrace = b;
   }
 }
 macro_rules! define_wasm_host_error {
@@ -126,21 +156,27 @@ define_wasm_host_error! {
   UnsignedPluginRejected { plugin_name: String } => Self::UnsignedPluginRejected { plugin_name } => write!(f, "unsigned WASM plugin \"{plugin_name}\" rejected under strict trust policy");
   TaskJoin(String) => Self::TaskJoin(m) => write!(f, "wasm host task join error: {m}");
   Core(CoreError) => Self::Core(e) => write!(f, "cordis core error: {e}");
-  Plugin { context: WasmErrorContext, source: Box<WasmHostError> } => Self::Plugin { context: c, source } => {
+  Plugin { context: Box<WasmErrorContext>, source: Box<WasmHostError> } => Self::Plugin { context: c, source } => {
     write!(f, "plugin \"{}\" failed during {}", c.plugin_name, c.stage)?;
     if let Some(ev) = &c.event_name { write!(f, " (event \"{ev}\")")?; }
     match &c.trap { Some(t) => write!(f, ": {t}")?, None => write!(f, ": {source}")? }
     if let Some(s) = &c.stderr_excerpt { write!(f, " (stderr: {s})")?; }
+    if !c.backtrace.is_empty() {
+      f.write_str("\nwasm backtrace:")?;
+      for (i, frame) in c.backtrace.iter().enumerate() {
+        write!(f, "\n  #{i}: {frame}")?;
+      }
+    }
     Ok(())
   };
 }
 impl WasmHostError {
   pub fn with_context(self, context: WasmErrorContext) -> Self {
-    Self::Plugin { context, source: Box::new(self) }
+    Self::Plugin { context: Box::new(context), source: Box::new(self) }
   }
   pub fn context(&self) -> Option<&WasmErrorContext> {
     match self {
-      Self::Plugin { context, .. } => Some(context),
+      Self::Plugin { context, .. } => Some(context.as_ref()),
       _ => None,
     }
   }
@@ -155,6 +191,9 @@ impl WasmHostError {
   }
   pub fn stderr_excerpt(&self) -> Option<&str> {
     self.context().and_then(|c| c.stderr_excerpt.as_deref())
+  }
+  pub fn backtrace(&self) -> &[WasmBacktraceFrame] {
+    self.context().map_or(&[], |c| c.backtrace.as_slice())
   }
   fn root_cause(&self) -> &Self {
     let mut cur = self;

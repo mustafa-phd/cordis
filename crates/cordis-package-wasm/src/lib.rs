@@ -68,13 +68,13 @@ pub mod loader {
 #[cfg(feature = "host")]
 pub use abi::*;
 #[cfg(feature = "host")]
-pub use error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
+pub use error::{WasmBacktraceFrame, WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 pub use host::*;
-#[cfg(feature = "host")]
-pub use limits::WasmResourceProfile;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 pub use limits::*;
+#[cfg(feature = "host")]
+pub use limits::{WasmBacktraceMode, WasmResourceProfile};
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 pub use loader::*;
 #[cfg(feature = "host")]

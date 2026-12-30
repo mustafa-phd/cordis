@@ -388,57 +388,44 @@ impl HeaderPatch {
     #[cfg(target_arch = "wasm32")]
     Self::validate_ops(self.entries())
   }
-  pub(crate) fn apply_owned_to(self, target: &mut HttpHeaders) {
+  pub(crate) fn apply_to_unique(&self, target: &mut HttpHeaders) {
     #[cfg(not(target_arch = "wasm32"))]
-    {
-      let Some(arc) = self.inner else { return };
-      if arc.compiled.get().is_none() {
-        match Arc::try_unwrap(arc) {
-          Ok(inner) => {
-            let ops_len = inner.ops.len();
-            let mut reserved = false;
-            for (k, op) in inner.ops {
-              if check_patch_op(&k, &op).0.is_some() {
-                continue;
-              }
-              let Ok(n) = HeaderName::from_bytes(k.as_bytes()) else { continue };
-              match op {
-                HeaderPatchOp::Omit => {
-                  if target.map.contains_key(&n) {
-                    Arc::make_mut(&mut target.map).remove(n);
-                  }
-                }
-                HeaderPatchOp::Set(v) => {
-                  if let Ok(hv) = HeaderValue::from_shared(v) {
-                    let m = Arc::make_mut(&mut target.map);
-                    if !reserved {
-                      m.reserve(ops_len);
-                      reserved = true;
-                    }
-                    m.insert(n, hv);
-                  }
-                }
-                HeaderPatchOp::Append(v) => {
-                  if let Ok(hv) = HeaderValue::from_shared(v) {
-                    let m = Arc::make_mut(&mut target.map);
-                    if !reserved {
-                      m.reserve(ops_len);
-                      reserved = true;
-                    }
-                    m.append(n, hv);
-                  }
-                }
-              }
+    if let Some(inner) = &self.inner {
+      let ops_len = inner.ops.len();
+      let mut reserved = false;
+      for (k, op) in &inner.ops {
+        if check_patch_op(k, op).0.is_some() {
+          continue;
+        }
+        let Ok(n) = HeaderName::from_bytes(k.as_bytes()) else { continue };
+        match op {
+          HeaderPatchOp::Omit => {
+            if target.map.contains_key(&n) {
+              Arc::make_mut(&mut target.map).remove(n);
             }
-            return;
           }
-          Err(arc) => {
-            Self { inner: Some(arc) }.apply_to(target);
-            return;
+          HeaderPatchOp::Set(v) => {
+            if let Ok(hv) = HeaderValue::from_bytes(v.as_bytes()) {
+              let m = Arc::make_mut(&mut target.map);
+              if !reserved {
+                m.reserve(ops_len);
+                reserved = true;
+              }
+              m.insert(n, hv);
+            }
+          }
+          HeaderPatchOp::Append(v) => {
+            if let Ok(hv) = HeaderValue::from_bytes(v.as_bytes()) {
+              let m = Arc::make_mut(&mut target.map);
+              if !reserved {
+                m.reserve(ops_len);
+                reserved = true;
+              }
+              m.append(n, hv);
+            }
           }
         }
       }
-      Self { inner: Some(arc) }.apply_to(target);
     }
     #[cfg(target_arch = "wasm32")]
     self.apply_to(target);
@@ -505,5 +492,46 @@ impl HeaderPatch {
       HeaderPatchOp::Append(v) => target.append_str(k, v),
       HeaderPatchOp::Omit => target.remove_discard(k),
     });
+  }
+}
+
+#[derive(Clone)]
+pub(crate) struct HeaderReplay {
+  pub(crate) base: HttpHeaders,
+  pub(crate) overlay: HeaderPatch,
+  pub(crate) auto_ae: Option<bool>,
+  pub(crate) default_ct: Option<String>,
+  pub(crate) content_len: Option<u64>,
+  pub(crate) removed_cross_origin: bool,
+  pub(crate) removed_body_headers: bool,
+  pub(crate) removed_content_length: bool,
+}
+
+impl HeaderReplay {
+  pub(crate) fn rebuild(&self) -> HttpHeaders {
+    let mut h = self.base.clone();
+    if !self.overlay.is_empty() {
+      self.overlay.apply_to_unique(&mut h);
+    }
+    if let Some(eff) = self.auto_ae {
+      h.apply_auto_accept_encoding(eff);
+    }
+    if let Some(ct) = &self.default_ct {
+      h.set_if_absent("content-type", ct);
+    }
+    if let Some(len) = self.content_len
+      && !h.contains("transfer-encoding")
+    {
+      h.set_if_absent("content-length", &len.to_string());
+    }
+    if self.removed_cross_origin {
+      ["authorization", "proxy-authorization", "cookie", "host"].into_iter().for_each(|k| h.remove_discard(k));
+    }
+    if self.removed_body_headers {
+      ["content-length", "content-type", "transfer-encoding"].into_iter().for_each(|k| h.remove_discard(k));
+    } else if self.removed_content_length {
+      h.remove_discard("content-length");
+    }
+    h
   }
 }

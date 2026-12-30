@@ -1,7 +1,28 @@
 use crate::Res;
 use crate::protocol::ServerError;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use std::time::Duration;
+
+#[cfg(not(target_arch = "wasm32"))]
+type SseBuf = ntex::util::BytesMut;
+#[cfg(target_arch = "wasm32")]
+type SseBuf = bytes::BytesMut;
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+struct SseBufWriter<'a>(&'a mut ntex::util::BytesMut);
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+impl std::io::Write for SseBufWriter<'_> {
+  #[inline]
+  fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+    self.0.extend_from_slice(buf);
+    Ok(buf.len())
+  }
+  #[inline]
+  fn flush(&mut self) -> std::io::Result<()> {
+    Ok(())
+  }
+}
 
 use cordis_integrity::ascii::{fmt_u128, has_zero_byte};
 const CR_MASK: u64 = u64::from_ne_bytes([b'\r'; 8]);
@@ -9,7 +30,7 @@ const LF_MASK: u64 = u64::from_ne_bytes([b'\n'; 8]);
 pub const SSE_CONTENT_TYPE: &str = "text/event-stream";
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SseEvent {
-  buf: BytesMut,
+  buf: SseBuf,
 }
 impl SseEvent {
   #[inline]
@@ -30,6 +51,7 @@ impl SseEvent {
     self.push_line(pfx, val.as_bytes());
     Ok(self)
   }
+  #[cfg(target_arch = "wasm32")]
   #[inline]
   fn into_frame(mut self) -> Bytes {
     self.buf.extend_from_slice(b"\n");
@@ -39,11 +61,11 @@ impl SseEvent {
   #[inline]
   fn into_native_frame(mut self) -> crate::NativeBytes {
     self.buf.extend_from_slice(b"\n");
-    crate::NativeBytes::from(Vec::from(self.buf))
+    self.buf.freeze()
   }
   #[inline]
   pub fn new() -> Self {
-    Self { buf: BytesMut::with_capacity(256) }
+    Self { buf: SseBuf::with_capacity(256) }
   }
   #[inline]
   pub fn event(self, name: impl AsRef<str>) -> Res<Self> {
@@ -64,6 +86,9 @@ impl SseEvent {
   }
   #[inline]
   pub fn into_bytes(self) -> Bytes {
+    #[cfg(not(target_arch = "wasm32"))]
+    return cordis_http::native_to_bytes(self.into_native_frame());
+    #[cfg(target_arch = "wasm32")]
     self.into_frame()
   }
   #[inline]
@@ -84,10 +109,15 @@ impl SseEvent {
   }
   #[cfg(feature = "json")]
   pub fn json_data<T: serde::Serialize>(mut self, data: T) -> Res<Self> {
-    use bytes::BufMut;
     self.buf.reserve(72);
     self.buf.extend_from_slice(b"data: ");
-    serde_json::to_writer((&mut self.buf).writer(), &data).map_err(|e| ServerError::internal(format!("SSE JSON error: {e}")))?;
+    #[cfg(not(target_arch = "wasm32"))]
+    serde_json::to_writer(&mut SseBufWriter(&mut self.buf), &data).map_err(|e| ServerError::internal(format!("SSE JSON error: {e}")))?;
+    #[cfg(target_arch = "wasm32")]
+    {
+      use bytes::BufMut;
+      serde_json::to_writer((&mut self.buf).writer(), &data).map_err(|e| ServerError::internal(format!("SSE JSON error: {e}")))?;
+    }
     self.buf.extend_from_slice(b"\n");
     Ok(self)
   }
@@ -114,17 +144,8 @@ impl SseKeepAlive {
     self.interval = interval;
     self
   }
-  pub fn text(mut self, text: impl AsRef<str>) -> Res<Self> {
-    let ev = SseEvent::new().comment(text)?;
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      self.frame = ev.into_native_frame();
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-      self.frame = ev.into_frame();
-    }
-    Ok(self)
+  pub fn text(self, text: impl AsRef<str>) -> Res<Self> {
+    Ok(self.event(SseEvent::new().comment(text)?))
   }
   pub fn event(mut self, event: SseEvent) -> Self {
     #[cfg(not(target_arch = "wasm32"))]

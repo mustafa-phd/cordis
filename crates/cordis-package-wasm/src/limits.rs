@@ -41,9 +41,49 @@ impl FromStr for WasmResourceProfile {
     Self::parse(s).ok_or_else(|| WasmHostError::InvalidManifest(format!("unknown wasm resource profile {:?} (expected one of: minimal, standard, polyglot)", s.trim())))
   }
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WasmBacktraceMode {
+  Disable,
+  #[default]
+  Environment,
+  Enable,
+}
+impl WasmBacktraceMode {
+  pub fn parse(raw: &str) -> Option<Self> {
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("disable") {
+      Some(Self::Disable)
+    } else if t.eq_ignore_ascii_case("environment") {
+      Some(Self::Environment)
+    } else if t.eq_ignore_ascii_case("enable") {
+      Some(Self::Enable)
+    } else {
+      None
+    }
+  }
+  pub const fn as_str(self) -> &'static str {
+    match self {
+      Self::Disable => "disable",
+      Self::Environment => "environment",
+      Self::Enable => "enable",
+    }
+  }
+}
+impl std::fmt::Display for WasmBacktraceMode {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(self.as_str())
+  }
+}
+impl FromStr for WasmBacktraceMode {
+  type Err = WasmHostError;
+  fn from_str(s: &str) -> Result<Self, Self::Err> {
+    Self::parse(s).ok_or_else(|| WasmHostError::InvalidManifest(format!("unknown wasm backtrace mode {:?} (expected one of: disable, environment, enable)", s.trim())))
+  }
+}
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-  use super::WasmResourceProfile;
+  use super::{WasmBacktraceMode, WasmResourceProfile};
   use crate::error::WasmHostError;
   use std::time::Duration;
   use wasmtime::{StoreLimits, StoreLimitsBuilder};
@@ -62,7 +102,7 @@ mod native {
     DEFAULT_EPOCH_TICK_INTERVAL: Duration = Duration::from_millis(50); DEFAULT_EPOCH_DEADLINE: u64 = 100; DEFAULT_MAX_CALL_DURATION: Duration = Duration::from_secs(30);
     DEFAULT_FUEL_ASYNC_YIELD_INTERVAL: u64 = 20_000; DEFAULT_MINIMAL_MAX_WASI_HTTP_HOST_BYTES: usize = 4 * 1024 * 1024; DEFAULT_STANDARD_MAX_WASI_HTTP_HOST_BYTES: usize = 16 * 1024 * 1024;
     DEFAULT_POLYGLOT_MAX_WASI_HTTP_HOST_BYTES: usize = 32 * 1024 * 1024; DEFAULT_MINIMAL_MAX_HOST_CALLS: u32 = 256; DEFAULT_STANDARD_MAX_HOST_CALLS: u32 = 1_024;
-    DEFAULT_POLYGLOT_MAX_HOST_CALLS: u32 = 4_096; DEFAULT_HOST_CALL_FUEL_COST: u64 = 1_000;
+    DEFAULT_POLYGLOT_MAX_HOST_CALLS: u32 = 4_096; DEFAULT_HOST_CALL_FUEL_COST: u64 = 1_000; DEFAULT_BACKTRACE_MAX_FRAMES: usize = 32;
   }
   struct ProfileTier {
     max_memory_bytes: usize,
@@ -183,6 +223,12 @@ mod native {
     pub idle_ttl: Option<Duration>,
     pub enable_compilation_cache: bool,
     pub compilation_cache_dir: Option<std::path::PathBuf>,
+    pub backtrace_mode: WasmBacktraceMode,
+    pub backtrace_max_frames: Option<usize>,
+    #[cfg(feature = "debug-symbols")]
+    pub debug_info: bool,
+    #[cfg(feature = "debug-symbols")]
+    pub coredump_on_trap: bool,
   }
   impl Default for WasmResourceLimits {
     fn default() -> Self {
@@ -268,6 +314,18 @@ mod native {
         idle_ttl: None,
         enable_compilation_cache: true,
         compilation_cache_dir: None,
+        backtrace_mode: WasmBacktraceMode::Environment,
+        backtrace_max_frames: Some(DEFAULT_BACKTRACE_MAX_FRAMES),
+        #[cfg(feature = "debug-symbols")]
+        debug_info: false,
+        #[cfg(feature = "debug-symbols")]
+        coredump_on_trap: false,
+      }
+    }
+    pub const fn effective_backtrace_max_frames(&self) -> usize {
+      match self.backtrace_max_frames {
+        Some(n) => n,
+        None => DEFAULT_BACKTRACE_MAX_FRAMES,
       }
     }
     pub const fn effective_init_fuel(&self) -> Option<u64> {
@@ -338,6 +396,13 @@ mod native {
         idle_ttl
       );
       o.host_call_fuel_cost = clamp_opt(self.host_call_fuel_cost, c.host_call_fuel_cost, Ord::max);
+      o.backtrace_mode = self.backtrace_mode.min(c.backtrace_mode);
+      o.backtrace_max_frames = match (self.backtrace_max_frames, c.backtrace_max_frames) {
+        (None, None) => None,
+        _ => Some(self.effective_backtrace_max_frames().min(c.effective_backtrace_max_frames())),
+      };
+      #[cfg(feature = "debug-symbols")]
+      cf!(and debug_info, coredump_on_trap);
       o
     }
     pub fn apply_manifest_profile_and_limits(&self, profile: Option<WasmResourceProfile>, overrides: Option<&crate::manifest::WasmManifestLimits>) -> Result<Self, WasmHostError> {

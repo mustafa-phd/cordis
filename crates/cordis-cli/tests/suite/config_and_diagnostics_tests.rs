@@ -1444,7 +1444,7 @@ fn json_schema_export_cli_custom_depth_bounds_and_runtime_validate_parity() {
       && manifest["properties"]["signature"]["anyOf"][0]["required"] == serde_json::json!(["body", "key_id", "signature", "version"])
   );
   let plugin_schema = SchemaType::object()
-    .field("api_key", SchemaType::from(cordis_spec::SchemaKind::String { min_len: Some(8), max_len: Some(64), one_of: None, format: None, starts_with: None, ends_with: None, contains: None }), true)
+    .field("api_key", SchemaType::string().min_len(8).max_len(64), true)
     .with_description("API authentication token")
     .field_with_default("mode", SchemaType::one_of(["fast", "safe"]), cfg_val!("safe"))
     .with_description("Execution mode")
@@ -1490,10 +1490,7 @@ fn json_schema_export_cli_custom_depth_bounds_and_runtime_validate_parity() {
   assert!(run_schema(Some("wasm-manifest"), Some(manifest_out.to_str().unwrap())).unwrap().contains("Wrote JSON Schema"));
   let mj: serde_json::Value = serde_json::from_str(&rd(&manifest_out)).unwrap();
   assert!(mj["title"] == "wasm-manifest" && mj["additionalProperties"] == false);
-  let custom = SchemaType::object()
-    .field("endpoint", SchemaType::from(cordis_spec::SchemaKind::String { min_len: Some(1), max_len: None, one_of: None, format: None, starts_with: None, ends_with: None, contains: None }), true)
-    .field("retries", SchemaType::integer_range(Some(0), Some(5)), false)
-    .build();
+  let custom = SchemaType::object().field("endpoint", SchemaType::string().non_empty(), true).field("retries", SchemaType::integer_range(Some(0), Some(5)), false).build();
   run_schema_for_type(&custom, Some("custom-direct"), Some("Direct export"), Some(direct_out.to_str().unwrap())).unwrap();
   let dj: serde_json::Value = serde_json::from_str(&rd(&direct_out)).unwrap();
   assert!(dj["title"] == "custom-direct" && dj["required"] == serde_json::json!(["endpoint"]));
@@ -1653,7 +1650,7 @@ fn cli_parses_ledger_flags_and_enforces_trust_store_windows_and_revocation() {
     std::fs::set_permissions(&sk_path, std::fs::Permissions::from_mode(0o600)).unwrap();
   }
   dir.write_file("signer.pk", kp.public_key().to_bytes());
-  let signed = run_sign_ledger(&SignLedgerOptions { ledger_path: ps(&ledger_path), secret_key_path: ps(&sk_path), out_path: None, json: false }).unwrap();
+  let signed = run_sign_ledger(&SignLedgerOptions { ledger_path: ps(&ledger_path), secret_key_path: ps(&sk_path), key_env: None, password_stdin: false, out_path: None, json: false }).unwrap();
   let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
   let verify_store = |name: &str, store: &TrustStore| {
     let p = dir.write_file(name, postcard::to_allocvec(store).unwrap());
@@ -1692,7 +1689,7 @@ crate::common::mt_test!(native_runtime_persists_unified_ledger_verify_tampering_
   let (sk_path, pk_path) = (dir.join("audit.sk"), dir.join("audit.pk"));
   let kg = keygen(&sk_path, &pk_path, true).unwrap();
   assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: None, trust_keys: vec![ps(&pk_path)], json: false }).unwrap_err().contains("read checkpoint"));
-  let signed = run_sign_ledger(&SignLedgerOptions { ledger_path: ls.clone(), secret_key_path: ps(&sk_path), out_path: None, json: false }).unwrap();
+  let signed = run_sign_ledger(&SignLedgerOptions { ledger_path: ls.clone(), secret_key_path: ps(&sk_path), key_env: None, password_stdin: false, out_path: None, json: false }).unwrap();
   let v = run_verify_ledger(&VerifyLedgerOptions { ledger_path: ls.clone(), sig_path: None, trust_keys: vec![ps(&pk_path)], json: false }).unwrap();
   assert!(
     signed.signature_path.is_file()
@@ -1978,6 +1975,8 @@ fn doctor_synthetic_plugin_ids_corrupt_sidecar_resign_and_dotenv_propagation() {
   cordis_cli::run_sign_wasm(&cordis_cli::SignWasmOptions {
     wasm_path: ps(&stale_wasm),
     secret_key_path: ps(&sk_path),
+    key_env: None,
+    password_stdin: false,
     out_path: None,
     plugin_name: Some("stale-plug".into()),
     manifest_path: None,
@@ -2231,6 +2230,8 @@ fn check_and_doctor_unify_wasm_specifiers_matched_build_abs_sidecars_and_travers
   cordis_cli::run_sign_wasm(&cordis_cli::SignWasmOptions {
     wasm_path: ps(&ext_wasm),
     secret_key_path: ps(&sk),
+    key_env: None,
+    password_stdin: false,
     out_path: None,
     plugin_name: Some("ext-plugin".into()),
     manifest_path: None,

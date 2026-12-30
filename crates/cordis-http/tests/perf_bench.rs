@@ -523,4 +523,111 @@ fn perf_bench_h1_wire() {
     assert_eq!(body, "ok");
     black_box(body);
   });
+
+  // 32-header RedirectMode::Follow keep-alive request
+  let mut req_32_cfg = HttpConfig::new();
+  for i in 0..16 {
+    req_32_cfg = req_32_cfg.header(format!("x-base-{i:02}"), format!("base-value-{i:02}"));
+  }
+  let ctx_32 = Context::new();
+  let t32 = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
+  let http_32 = Http::register_with_transport(&ctx_32, req_32_cfg, t32).unwrap();
+  rt.block_on(async {
+    assert_eq!(http_32.get(&fixed_url).send().await.unwrap().bytes().await.unwrap().len(), 64 * 1024);
+  });
+  bench("client_request_32_headers_follow", 300, || {
+    let body = rt.block_on(async {
+      let mut rb = http_32.get(&fixed_url).redirect(cordis_http::RedirectMode::Follow);
+      for i in 0..16 {
+        rb = rb.header(format!("x-req-{i:02}"), format!("req-value-{i:02}"));
+      }
+      rb.send().await.unwrap().bytes().await.unwrap()
+    });
+    black_box(body);
+  });
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+#[test]
+#[ignore = "release performance benchmark harness"]
+fn perf_bench_decompress_multi_chunk() {
+  use bytes::Bytes;
+  use cordis_http::{CompressionEncoding, HttpError, codec};
+  use futures_util::{StreamExt, stream};
+
+  println!("=== cordis-http Multi-Chunk & Multi-Layer Decompression Benchmarks ===");
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+  let pattern = b"{\"event\":\"telemetry\",\"region\":\"us-west-2\",\"status\":\"ok\",\"seq\":123456,\"payload\":\"abcdefghijklmnopqrstuvwxyz0123456789\"}\n";
+  for &(label, size, iters) in &[("256kib", 256 * 1024usize, 50u32), ("1mib", 1024 * 1024usize, 15u32)] {
+    let mut raw = Vec::with_capacity(size);
+    while raw.len() < size {
+      let take = (size - raw.len()).min(pattern.len());
+      raw.extend_from_slice(&pattern[..take]);
+    }
+    for (enc_name, enc) in [("gzip", CompressionEncoding::Gzip), ("zstd", CompressionEncoding::Zstd), ("brotli", CompressionEncoding::Br)] {
+      let comp = codec::compress_bytes(enc, &raw).unwrap();
+      let chunks: Vec<Bytes> = comp.chunks(4096).map(Bytes::copy_from_slice).collect();
+      bench(&format!("decompress_stream_{enc_name}_{label}_4k_chunks"), iters, || {
+        let iter_chunks = chunks.clone();
+        let total = rt.block_on(async move {
+          let s = stream::iter(iter_chunks.into_iter().map(Ok::<_, HttpError>));
+          let mut ds = codec::decompress_stream(s, &[enc], None, None, std::convert::identity).unwrap();
+          let mut n = 0usize;
+          while let Some(item) = ds.next().await {
+            n += item.unwrap().len();
+          }
+          n
+        });
+        assert_eq!(total, raw.len());
+        black_box(total);
+      });
+    }
+  }
+
+  // Tiny 512 B two-layer (gzip, zstd) inline decompression
+  let tiny: Vec<u8> = pattern.iter().copied().cycle().take(512).collect();
+  let gz = codec::compress_bytes(CompressionEncoding::Gzip, &tiny).unwrap();
+  let gz_zstd = Bytes::from(codec::compress_bytes(CompressionEncoding::Zstd, &gz).unwrap());
+  let layers = vec![CompressionEncoding::Gzip, CompressionEncoding::Zstd];
+  bench("decompress_bytes_layers_512b_gzip_zstd", 5_000, || {
+    let out = rt.block_on(codec::decompress_bytes_layers(gz_zstd.clone(), layers.clone(), None, None)).unwrap();
+    assert_eq!(out.len(), 512);
+    black_box(out);
+  });
+}
+
+#[test]
+#[ignore = "release performance benchmark harness"]
+fn perf_bench_sse() {
+  use bytes::Bytes;
+  use cordis_http::{HttpError, SseStream};
+  use futures_util::stream;
+
+  println!("=== cordis-http SSE Framing Benchmarks ===");
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+  let single_line = Bytes::from("data: {\"token\":\"hello\"}\n\n".repeat(1000));
+  let four_line_id = Bytes::from(format!("id: persist-12345678\n{}", "data: line1\ndata: line2\ndata: line3\ndata: line4\n\n".repeat(500)));
+  let comment_custom = Bytes::from(": heartbeat keepalive comment\nevent: delta\ndata: chunk-payload\n\n".repeat(1000));
+
+  for (name, buf, expected) in
+    [("sse_1000_single_line_default", single_line, 1000usize), ("sse_500_4line_persistent_id", four_line_id, 500usize), ("sse_1000_comment_custom_event", comment_custom, 1000usize)]
+  {
+    let chunks: Vec<Bytes> = buf.chunks(1024).map(Bytes::copy_from_slice).collect();
+    bench(name, 200, || {
+      let iter_chunks = chunks.clone();
+      let count = rt.block_on(async move {
+        let mut sse = SseStream::new(Box::pin(stream::iter(iter_chunks.into_iter().map(Ok::<_, HttpError>))));
+        let mut n = 0usize;
+        while let Some(ev) = sse.next_event().await {
+          black_box(ev.unwrap());
+          n += 1;
+        }
+        n
+      });
+      assert_eq!(count, expected);
+      black_box(count);
+    });
+  }
 }

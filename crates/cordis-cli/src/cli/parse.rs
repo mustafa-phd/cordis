@@ -244,6 +244,20 @@ pub fn show_command_list() -> String {
 pub(crate) const SUBCMD_GLOBAL_O: &[OptSpec] = &[ROOT_O[1], ROOT_O[2], ROOT_O[3], ROOT_O[4]];
 fn resolve_subcommand_help(spec: &CmdSpec, sub: &str) -> Option<(&'static str, String)> {
   match (spec.name, sub) {
+    ("trust", "inspect") => Some(("Inspect active keys, roles, validity windows, and revocations in a trust store", "cordis trust inspect <store> [--json]".into())),
+    ("trust", "init") => Some(("Initialize a new ML-DSA-65 postcard trust store", "cordis trust init <store> [--public-key <pk>] [--role <role>] [--force] [--json]".into())),
+    ("trust", "add") => {
+      Some(("Add a public key to a trust store (directly on v0 or via signed root update)", "cordis trust add <store> --public-key <pk> [--role <role>] [--root-key <sk>] [--out <update>]".into()))
+    }
+    ("trust", "revoke") => Some((
+      "Permanently revoke a key ID via a signed monotonic trust store update",
+      "cordis trust revoke <store> --key-id <hex> (--root-key <sk> | --key-env [var]) [--expires-at <ts>] [--out <update>]".into(),
+    )),
+    ("trust", "rotate") => Some((
+      "Rotate a root key with a proof-of-possession counter-signature",
+      "cordis trust rotate <store> (--root-key <old-sk> | --key-env [var]) --new-root-key <new-sk> [--expires-at <ts>] [--out <update>]".into(),
+    )),
+    ("trust", "apply") => Some(("Verify and atomically apply a signed trust store update", "cordis trust apply <store> <update> [--now <ts>] [--json]".into())),
     ("manifest", "compile") => Some(("Compile a JSON, YAML, or compiled postcard WASM manifest into postcard binary format", "cordis manifest compile <path> [--out <path>]".into())),
     ("manifest", "inspect") => Some(("Inspect a JSON, YAML, or compiled postcard WASM manifest", "cordis manifest inspect <path> [--json]".into())),
     ("manifest", "validate") => Some(("Validate a JSON, YAML, or compiled postcard WASM manifest", "cordis manifest validate <path> [--json]".into())),

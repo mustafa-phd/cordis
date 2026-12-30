@@ -48,7 +48,7 @@ async fn typed_extractors_on_server_and_route_group() {
       if let Some(u) = req.header("x-user") {
         req.insert_ext(ReqUser(u.into_owned()));
       }
-      next().await
+      next.run().await
     })
     .unwrap();
   srv.handle(&ctx, "GET", "/zero", || async { "zero-ok" }).unwrap();
@@ -303,7 +303,7 @@ async fn matched_route_and_matched_path_extractor_across_dispatch_lifecycle() {
         let l = Arc::clone(&mw_log);
         async move {
           l.lock().unwrap().push(format!("mw-before:{:?}", req.matched_route()));
-          let out = next().await;
+          let out = next.run().await;
           l.lock().unwrap().push(format!("mw-after:{:?}", req.matched_route()));
           out
         }
@@ -366,7 +366,7 @@ async fn matched_route_and_matched_path_extractor_across_dispatch_lifecycle() {
         let l = Arc::clone(&chain_log);
         async move {
           l.lock().unwrap().push(format!("chain-outer-before:{:?}", req.matched_route()));
-          let out = next().await;
+          let out = next.run().await;
           l.lock().unwrap().push(format!("chain-outer-after:{:?}", req.matched_route()));
           out
         }

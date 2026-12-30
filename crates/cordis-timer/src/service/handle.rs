@@ -1,5 +1,8 @@
 use super::scheduler::{FiberKey, JobBody, RepeatSpec, Scheduler, Shard};
-use super::types::{DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, FailurePolicy, JobOptions, MisfirePolicy, OverlapPolicy, ScheduleError, TimerKind, TimerRemovalReason, TimerSchedule};
+use super::types::{
+  DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DEFAULT_MISFIRE_THRESHOLD, DEFAULT_PRIORITY, FailurePolicy, JobOptions, MisfirePolicy, OverlapPolicy, ScheduleError, TimerKind,
+  TimerRemovalReason, TimerSchedule,
+};
 use crate::ExclusionCalendar;
 #[cfg(feature = "cron-tz")]
 use crate::{CronTimeZone, DstPolicy};
@@ -174,6 +177,8 @@ impl JobState {
     pub(super) cancel_grace_period -> Option<Duration>: |s| s.opts().and_then(|o| o.cancel_grace_period),
     pub(super) max_concurrent_runs -> usize: |s| s.opts().and_then(|o| o.max_concurrent_runs).unwrap_or(DEFAULT_MAX_CONCURRENT_RUNS),
     pub(super) max_pending_triggers -> u32: |s| s.opts().and_then(|o| o.max_pending_triggers).unwrap_or(DEFAULT_MAX_PENDING_TRIGGERS),
+    pub(super) misfire_threshold -> Duration: |s| s.opts().and_then(|o| o.misfire_threshold).unwrap_or(DEFAULT_MISFIRE_THRESHOLD),
+    pub(super) priority -> i32: |s| s.opts().and_then(|o| o.priority).unwrap_or(DEFAULT_PRIORITY),
   );
   #[inline]
   pub(super) fn is_within_end_at(&self, ts_ms: i64) -> bool {
@@ -252,6 +257,8 @@ impl TimerHandle {
     start_at => start_at_ms: i64,
     end_at => end_at_ms: i64,
     misfire => misfire: MisfirePolicy,
+    misfire_threshold => misfire_threshold: Duration,
+    priority => priority: i32,
     run_timeout => run_timeout: Duration,
     jitter => jitter: Duration,
     failure_policy => failure_policy: FailurePolicy,

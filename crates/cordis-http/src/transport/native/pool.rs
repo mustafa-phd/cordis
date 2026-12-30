@@ -1,17 +1,18 @@
 use super::super::FetchInit;
-use super::super::proxy_wire::{HttpProxyConnector, ProxyBase, ProxyConnectConnector, TlsArg};
+use super::super::proxy_wire::{HttpProxyConnector, ProxyBase, ProxyConnectConnector, SocksProxyConnector, TlsArg};
 use super::super::trailer_wire::{PendingReqTrailers, TrailerRegistry};
 #[cfg(unix)]
 use super::connect::UnixSocketConnector;
 use super::connect::{HappyEyeballsConnector, PreconnectMap, build_ntex_client};
 use crate::AsciiStr;
 use crate::lru::LruCache;
+use crate::proxy::ProxyScheme;
 use crate::security::SsrfDnsCache;
 use crate::settings::{HttpVersionPolicy, TcpKeepaliveConfig};
 use ntex::client::{Client, ClientConfig};
 use ntex::io::IoConfig;
 use ntex::{SharedCfg, time::Millis, time::Seconds};
-use std::{cell::Cell, cell::RefCell, collections::BinaryHeap, collections::HashMap, net::IpAddr, net::SocketAddr, rc::Rc, sync::Arc, time::Duration, time::Instant};
+use std::{cell::Cell, cell::RefCell, collections::HashMap, net::IpAddr, net::SocketAddr, rc::Rc, sync::Arc, time::Duration, time::Instant};
 
 const AUTHORITY_TARGET_CAP: usize = 4096;
 
@@ -41,7 +42,7 @@ pub(super) struct PoolKeyBase(
   pub(super) u64,
   pub(super) TcpSocketOptions,
 );
-pub(super) type PoolTarget<S, A> = Option<(bool, bool, S, u16, Option<A>, Option<[u8; 32]>)>;
+pub(super) type PoolTarget<S, A> = Option<(bool, ProxyScheme, S, u16, Option<A>, Option<[u8; 32]>)>;
 pub(super) type PoolIsolation = Option<Option<SocketAddr>>;
 #[derive(Debug, Clone)]
 pub(super) struct ClientPoolKey(PoolKeyBase, PoolTarget<String, Box<[SocketAddr]>>, PoolIsolation, Option<String>);
@@ -80,28 +81,17 @@ impl<'a> std::borrow::Borrow<dyn AuthorityLookup + 'a> for SharedAuthorityKey {
     &*self.0
   }
 }
-struct ExpiryEntry(std::cmp::Reverse<(Instant, u64)>, SharedAuthorityKey);
-impl PartialEq for ExpiryEntry {
-  fn eq(&self, other: &Self) -> bool {
-    self.0 == other.0
-  }
-}
-impl Eq for ExpiryEntry {}
-impl PartialOrd for ExpiryEntry {
-  fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-    Some(self.cmp(other))
-  }
-}
-impl Ord for ExpiryEntry {
-  fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-    self.0.cmp(&other.0)
-  }
+struct AuthoritySlot {
+  key: SharedAuthorityKey,
+  addr: Option<SocketAddr>,
+  exp: Instant,
+  heap_pos: u32,
 }
 pub(super) struct AuthorityTargets {
   cap: usize,
-  seq: u64,
-  entries: HashMap<SharedAuthorityKey, (Option<SocketAddr>, Instant, u64, SharedAuthorityKey)>,
-  expiries: BinaryHeap<ExpiryEntry>,
+  index: HashMap<SharedAuthorityKey, u32>,
+  slots: Vec<AuthoritySlot>,
+  heap: Vec<u32>,
 }
 impl Default for AuthorityTargets {
   fn default() -> Self {
@@ -110,60 +100,113 @@ impl Default for AuthorityTargets {
 }
 impl AuthorityTargets {
   fn with_capacity(cap: usize) -> Self {
-    Self { cap: cap.max(1), seq: 0, entries: HashMap::new(), expiries: BinaryHeap::new() }
+    Self { cap: cap.max(1), index: HashMap::new(), slots: Vec::new(), heap: Vec::new() }
   }
-  fn compact_if_needed(&mut self) {
-    if self.expiries.len() > self.cap.saturating_mul(2) {
-      self.expiries.retain(|e| self.entries.get(&e.1).is_some_and(|cur| cur.2 == (e.0).0.1));
+  #[inline]
+  fn swap_heap(&mut self, a: usize, b: usize) {
+    self.heap.swap(a, b);
+    let sa = self.heap[a] as usize;
+    let sb = self.heap[b] as usize;
+    self.slots[sa].heap_pos = a as u32;
+    self.slots[sb].heap_pos = b as u32;
+  }
+  fn sift_up(&mut self, mut pos: usize) {
+    while pos > 0 {
+      let parent = (pos - 1) >> 1;
+      if self.slots[self.heap[pos] as usize].exp < self.slots[self.heap[parent] as usize].exp {
+        self.swap_heap(pos, parent);
+        pos = parent;
+      } else {
+        break;
+      }
+    }
+  }
+  fn sift_down(&mut self, mut pos: usize) {
+    let len = self.heap.len();
+    loop {
+      let left = (pos << 1) + 1;
+      if left >= len {
+        break;
+      }
+      let right = left + 1;
+      let smallest = if right < len && self.slots[self.heap[right] as usize].exp < self.slots[self.heap[left] as usize].exp { right } else { left };
+      if self.slots[self.heap[smallest] as usize].exp < self.slots[self.heap[pos] as usize].exp {
+        self.swap_heap(pos, smallest);
+        pos = smallest;
+      } else {
+        break;
+      }
+    }
+  }
+  fn evict_min(&mut self) {
+    let slot_idx = self.heap[0] as usize;
+    let last_heap = self.heap.len() - 1;
+    if last_heap > 0 {
+      self.swap_heap(0, last_heap);
+      self.heap.pop();
+      self.sift_down(0);
+    } else {
+      self.heap.pop();
+    }
+    let removed = self.slots.swap_remove(slot_idx);
+    self.index.remove(&removed.key);
+    if slot_idx < self.slots.len() {
+      let moved_pos = self.slots[slot_idx].heap_pos as usize;
+      self.heap[moved_pos] = slot_idx as u32;
+      if let Some(idx_ref) = self.index.get_mut(&self.slots[slot_idx].key) {
+        *idx_ref = slot_idx as u32;
+      }
     }
   }
   pub(super) fn warm_addr(&self, key: AuthorityKeyRef<'_>, candidates: &[SocketAddr]) -> Option<SocketAddr> {
     let now = Instant::now();
-    self.entries.get(&key as &dyn AuthorityLookup).and_then(|(e_addr, exp, _, _)| (*exp > now).then_some(*e_addr).flatten()).filter(|a| candidates.contains(a))
+    self
+      .index
+      .get(&key as &dyn AuthorityLookup)
+      .and_then(|&idx| {
+        let s = &self.slots[idx as usize];
+        (s.exp > now).then_some(s.addr).flatten()
+      })
+      .filter(|a| candidates.contains(a))
   }
   pub(super) fn resolve(&mut self, key: AuthorityKeyRef<'_>, addr: Option<SocketAddr>, lifetime: Duration) -> PoolIsolation {
     self.resolve_at(key, addr, lifetime, Instant::now())
   }
   fn resolve_at(&mut self, key: AuthorityKeyRef<'_>, addr: Option<SocketAddr>, lifetime: Duration, now: Instant) -> PoolIsolation {
     let new_exp = now + lifetime;
-    if let Some((e_addr, exp, entry_seq, shared)) = self.entries.get_mut(&key as &dyn AuthorityLookup) {
-      bail_if!(*e_addr != addr && *exp > now, Some(addr));
-      self.seq = self.seq.wrapping_add(1);
-      let seq = self.seq;
-      (*e_addr, *exp, *entry_seq) = (addr, new_exp, seq);
-      let cloned = shared.clone();
-      self.expiries.push(ExpiryEntry(std::cmp::Reverse((new_exp, seq)), cloned));
-      self.compact_if_needed();
+    if let Some(&slot_idx) = self.index.get(&key as &dyn AuthorityLookup) {
+      let slot = &mut self.slots[slot_idx as usize];
+      bail_if!(slot.addr != addr && slot.exp > now, Some(addr));
+      let (old_exp, pos) = (slot.exp, slot.heap_pos as usize);
+      slot.addr = addr;
+      slot.exp = new_exp;
+      if new_exp > old_exp {
+        self.sift_down(pos);
+      } else if new_exp < old_exp {
+        self.sift_up(pos);
+      }
       return None;
     }
-    if self.entries.len() >= self.cap {
-      while let Some(top) = self.expiries.peek() {
-        match self.entries.get(&top.1) {
-          Some(cur) if cur.2 != (top.0).0.1 => {
-            self.expiries.pop();
+    if self.slots.len() >= self.cap {
+      while let Some(&top) = self.heap.first() {
+        if self.slots[top as usize].exp <= now {
+          self.evict_min();
+          if self.slots.len() < self.cap {
+            break;
           }
-          None => {
-            self.expiries.pop();
-          }
-          Some(cur) if cur.1 <= now => {
-            if let Some(evicted) = self.expiries.pop() {
-              self.entries.remove(&evicted.1);
-            }
-            if self.entries.len() < self.cap {
-              break;
-            }
-          }
-          Some(_) => break,
+        } else {
+          break;
         }
       }
-      bail_if!(self.entries.len() >= self.cap, Some(addr));
+      bail_if!(self.slots.len() >= self.cap, Some(addr));
     }
-    self.seq = self.seq.wrapping_add(1);
-    let seq = self.seq;
     let shared = SharedAuthorityKey(Arc::new(key.to_owned()));
-    self.expiries.push(ExpiryEntry(std::cmp::Reverse((new_exp, seq)), shared.clone()));
-    self.entries.insert(shared.clone(), (addr, new_exp, seq, shared));
-    self.compact_if_needed();
+    let slot_idx = self.slots.len() as u32;
+    let heap_pos = self.heap.len();
+    self.slots.push(AuthoritySlot { key: shared.clone(), addr, exp: new_exp, heap_pos: heap_pos as u32 });
+    self.heap.push(slot_idx);
+    self.index.insert(shared, slot_idx);
+    self.sift_up(heap_pos);
     None
   }
 }
@@ -197,12 +240,16 @@ fn build_client_for_key(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef
   match (key.3, key.1, &init.proxy) {
     #[cfg(unix)]
     (Some(uds_path), _, _) => build_ntex_client(UnixSocketConnector { path: uds_path.to_owned() }, tls, cfg("cordis-http-uds-noka", "cordis-http-uds"), connect_to, true, http_version, trailers),
-    (_, Some((true, ph, _, _, pa, _)), Some(p)) => {
-      let conn = ProxyConnectConnector { base: pbase(p, ph, pa), auth: p.authorization.clone().map(zeroize::Zeroizing::new), sanitized: p.sanitized_url.clone() };
+    (_, Some((_, scheme, _, _, pa, _)), Some(p)) if scheme.is_socks() => {
+      let conn = SocksProxyConnector { base: pbase(p, false, pa), scheme, auth: p.socks_auth_zeroizing(), sanitized: p.sanitized_url.clone(), allow_loopback: lb };
+      build_ntex_client(conn, tls, cfg("cordis-http-proxy-socks-noka", "cordis-http-proxy-socks"), connect_to, true, http_version, trailers)
+    }
+    (_, Some((true, scheme, _, _, pa, _)), Some(p)) => {
+      let conn = ProxyConnectConnector { base: pbase(p, scheme.is_https(), pa), auth: p.authorization.clone().map(zeroize::Zeroizing::new), sanitized: p.sanitized_url.clone() };
       build_ntex_client(conn, tls, cfg("cordis-http-proxy-connect-noka", "cordis-http-proxy-connect"), connect_to, true, http_version, trailers)
     }
-    (_, Some((false, ph, _, _, pa, _)), Some(p)) => {
-      build_ntex_client(HttpProxyConnector(pbase(p, ph, pa)), tls, cfg("cordis-http-proxy-http-noka", "cordis-http-proxy-http"), connect_to, false, http_version, trailers)
+    (_, Some((false, scheme, _, _, pa, _)), Some(p)) => {
+      build_ntex_client(HttpProxyConnector(pbase(p, scheme.is_https(), pa)), tls, cfg("cordis-http-proxy-http-noka", "cordis-http-proxy-http"), connect_to, false, http_version, trailers)
     }
     _ => build_ntex_client(
       HappyEyeballsConnector { block_private_ips: bp, allow_loopback: lb, preconnected: Rc::clone(&env.preconnected), tcp_opts },

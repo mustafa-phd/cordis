@@ -25,9 +25,13 @@ enum BodyInner {
   ReadyStream(BoxByteStream),
 }
 
+struct ResponseBodyInner {
+  slot: Option<BodyInner>,
+  trailers: Option<Box<TrailersFuture>>,
+}
+
 struct ResponseBodyState {
-  slot: Mutex<Option<BodyInner>>,
-  trailers: Mutex<Option<TrailersFuture>>,
+  inner: Mutex<ResponseBodyInner>,
   cancelled: AtomicBool,
 }
 
@@ -104,18 +108,18 @@ impl ResponseBody {
   }
 
   pub fn set_trailers(&self, trailers: TrailersFuture) {
-    if let Ok(mut g) = self.state.trailers.lock() {
-      *g = Some(trailers);
+    if let Ok(mut g) = self.state.inner.lock() {
+      g.trailers = Some(Box::new(trailers));
     }
   }
 
   pub fn take_trailers_receiver(&self) -> Option<TrailersFuture> {
-    self.state.trailers.lock().ok().and_then(|mut g| g.take())
+    self.state.inner.lock().ok().and_then(|mut g| g.trailers.take().map(|b| *b))
   }
 
   pub fn cancel(&self) {
     self.state.cancelled.store(true, Ordering::Release);
-    drop(self.state.slot.lock().ok().and_then(|mut s| s.take()));
+    drop(self.state.inner.lock().ok().and_then(|mut s| s.slot.take()));
   }
 
   fn check_declared_len_with(&self, max: Option<usize>) -> Result<(), HttpError> {
@@ -133,7 +137,7 @@ impl ResponseBody {
   fn wrap(inner: BodyInner) -> Self {
     #[cfg(not(target_arch = "wasm32"))]
     let is_streaming = matches!(inner, BodyInner::Stream(_) | BodyInner::ReadyStream(_));
-    let state = Arc::new(ResponseBodyState { slot: Mutex::new(Some(inner)), trailers: Mutex::new(None), cancelled: AtomicBool::new(false) });
+    let state = Arc::new(ResponseBodyState { inner: Mutex::new(ResponseBodyInner { slot: Some(inner), trailers: None }), cancelled: AtomicBool::new(false) });
     #[cfg(not(target_arch = "wasm32"))]
     return Self { state, max_body_bytes: None, max_body_is_default: false, declared_len: None, is_streaming };
     #[cfg(target_arch = "wasm32")]
@@ -143,12 +147,12 @@ impl ResponseBody {
   #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
   pub(crate) fn take_buffered(&self) -> Option<Bytes> {
     bail_if!(self.is_streaming || self.is_cancelled(), None);
-    let mut slot = self.state.slot.lock().ok()?;
-    match slot.take() {
+    let mut g = self.state.inner.lock().ok()?;
+    match g.slot.take() {
       Some(BodyInner::Buffered(b)) => Some(b),
       Some(BodyInner::Empty) => Some(Bytes::new()),
       other => {
-        *slot = other;
+        g.slot = other;
         None
       }
     }
@@ -173,7 +177,7 @@ impl ResponseBody {
       Err(e)
     };
     let limit_err = || HttpError::response_body_too_large("response body exceeded max_body_bytes");
-    match self.state.slot.lock().ok().and_then(|mut s| s.take()) {
+    match self.state.inner.lock().ok().and_then(|mut g| g.slot.take()) {
       None | Some(BodyInner::Empty) => Box::pin(stream::empty()),
       Some(BodyInner::ReadyStream(s)) => s,
       Some(BodyInner::Buffered(c)) => Box::pin(stream::once(async move { if max.is_some_and(|m| c.len() > m) { cancel_err(&state, limit_err()) } else { Ok(c) } })),
@@ -198,9 +202,9 @@ impl ResponseBody {
     let res = stream.next().await.transpose()?;
     if res.is_some()
       && !self.is_cancelled()
-      && let Ok(mut s) = self.state.slot.lock()
+      && let Ok(mut g) = self.state.inner.lock()
     {
-      *s = Some(BodyInner::ReadyStream(stream));
+      g.slot = Some(BodyInner::ReadyStream(stream));
     }
     Ok(res)
   }
@@ -208,11 +212,11 @@ impl ResponseBody {
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn wrap_deadline(&self, dl: tokio::time::Instant, ms: u64, method: String, url: String) {
     bail_if!(!self.is_streaming);
-    let Ok(mut slot) = self.state.slot.lock() else { return };
-    let (s, ready) = match slot.take() {
+    let Ok(mut g) = self.state.inner.lock() else { return };
+    let (s, ready) = match g.slot.take() {
       Some(BodyInner::Stream(s)) => (s, false),
       Some(BodyInner::ReadyStream(s)) => (s, true),
-      other => return *slot = other,
+      other => return g.slot = other,
     };
     let timed: BoxByteStream = Box::pin(stream::unfold(Some((s, Box::pin(tokio::time::sleep_until(dl)), method, url)), move |state| async move {
       let (mut s, mut sleep, m, u) = state?;
@@ -222,18 +226,18 @@ impl ResponseBody {
         Err(_) => Some((Err(HttpError::timeout(&m, &u, ms)), None)),
       }
     }));
-    *slot = Some(if ready { BodyInner::ReadyStream(timed) } else { BodyInner::Stream(timed) });
+    g.slot = Some(if ready { BodyInner::ReadyStream(timed) } else { BodyInner::Stream(timed) });
   }
 
   pub async fn bytes(&self) -> Result<Bytes, HttpError> {
     self.check_declared_len()?;
-    if let Ok(mut slot) = self.state.slot.lock() {
-      match slot.take() {
+    if let Ok(mut g) = self.state.inner.lock() {
+      match g.slot.take() {
         None | Some(BodyInner::Empty) => return Ok(Bytes::new()),
         Some(BodyInner::Buffered(c)) => {
           return if self.max_body_bytes.is_some_and(|m| c.len() > m) { Err(HttpError::response_body_too_large("response body exceeded max_body_bytes")) } else { Ok(c) };
         }
-        other => *slot = other,
+        other => g.slot = other,
       }
     }
     let mut s = self.into_stream();
@@ -329,6 +333,11 @@ impl HttpResponse {
 
   pub async fn bytes(&self) -> Result<Bytes, HttpError> {
     self.body.bytes().await
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn from_parts(status: u16, status_text: &'static str, headers: HttpHeaders, url: String, body: ResponseBody, version: Option<HttpVersion>, remote_addr: Option<SocketAddr>) -> Self {
+    Self { status, status_text: Cow::Borrowed(status_text), headers, url, body, meta: None, version, remote_addr }
   }
 
   fn with_body(status: u16, status_text: impl Into<Cow<'static, str>>, body: ResponseBody) -> Self {

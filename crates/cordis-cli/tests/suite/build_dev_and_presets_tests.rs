@@ -158,13 +158,23 @@ fn doctor_graph_verify_toolchain_cli_banners_and_security_boundaries() {
   {
     let sdir = TestProject::new("sign-hardening");
     let (sk, pk, wp, lp) = (sdir.join("dev.sk"), sdir.join("dev.pk"), sdir.write_file("plug.wasm", VALID_COMPONENT_WASM), sdir.join("ledger.bin"));
-    run_keygen(&KeygenOptions { out_secret: ps(&sk), out_public: ps(&pk), role: Default::default(), out_trust_store: None, force: true, json: false }).unwrap();
+    run_keygen(&KeygenOptions { out_secret: ps(&sk), out_public: ps(&pk), role: Default::default(), out_trust_store: None, encrypt: false, password_stdin: false, force: true, json: false }).unwrap();
     let mut ledger = IntegrityLedger::new();
     ledger.append("plugin:init", blake3_hash(b"hello")).unwrap();
     wr(&lp, ledger.to_postcard().unwrap());
-    let sw =
-      |out: Option<&Path>| run_sign_wasm(&SignWasmOptions { wasm_path: ps(&wp), secret_key_path: ps(&sk), out_path: out.map(ps), plugin_name: Some("plug".into()), manifest_path: None, json: false });
-    let sl = |out: Option<&Path>| run_sign_ledger(&SignLedgerOptions { ledger_path: ps(&lp), secret_key_path: ps(&sk), out_path: out.map(ps), json: false });
+    let sw = |out: Option<&Path>| {
+      run_sign_wasm(&SignWasmOptions {
+        wasm_path: ps(&wp),
+        secret_key_path: ps(&sk),
+        key_env: None,
+        password_stdin: false,
+        out_path: out.map(ps),
+        plugin_name: Some("plug".into()),
+        manifest_path: None,
+        json: false,
+      })
+    };
+    let sl = |out: Option<&Path>| run_sign_ledger(&SignLedgerOptions { ledger_path: ps(&lp), secret_key_path: ps(&sk), key_env: None, password_stdin: false, out_path: out.map(ps), json: false });
     std::fs::set_permissions(&sk, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(sw(None).unwrap_err().contains("0644") && sl(None).unwrap_err().contains("0644"));
     std::fs::set_permissions(&sk, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -774,6 +784,34 @@ bool exports_cordis_plugin_guest_on_call(plugin_string_t *service, plugin_string
   let driver = r#"#include <assert.h>
 #include <stdio.h>
 #include "plugin.h"
+static bool drv_utf8(const uint8_t *b, size_t n) {
+  for (size_t i = 0; i < n;) {
+    uint8_t c = b[i];
+    if (c <= 0x7Fu) { i += 1; }
+    else if (c >= 0xC2u && c <= 0xDFu) { if (i + 1 >= n || (b[i + 1] & 0xC0u) != 0x80u) return false; i += 2; }
+    else if (c >= 0xE0u && c <= 0xEFu) { if (i + 2 >= n || (b[i + 1] & 0xC0u) != 0x80u || (b[i + 2] & 0xC0u) != 0x80u) return false; i += 3; }
+    else if (c >= 0xF0u && c <= 0xF4u) { if (i + 3 >= n || (b[i + 1] & 0xC0u) != 0x80u || (b[i + 2] & 0xC0u) != 0x80u || (b[i + 3] & 0xC0u) != 0x80u) return false; i += 4; }
+    else return false;
+  }
+  return true;
+}
+static void check_wire_obj_greeting(plugin_string_t *svc, plugin_string_t *req_m, size_t pad_a, const uint8_t *tail, size_t tail_len) {
+  uint8_t buf[300]; size_t o = 0;
+  buf[o++] = 6; buf[o++] = 1; buf[o++] = 8; memcpy(buf + o, "greeting", 8); o += 8; buf[o++] = 4;
+  size_t slen = pad_a + tail_len;
+  assert(slen >= 128 && slen < 16384);
+  buf[o++] = (uint8_t)((slen & 0x7Fu) | 0x80u); buf[o++] = (uint8_t)(slen >> 7);
+  memset(buf + o, 'a', pad_a); o += pad_a; memcpy(buf + o, tail, tail_len); o += tail_len;
+  plugin_list_u8_t wcfg = { buf, o }; plugin_string_t err = {NULL, 0};
+  assert(exports_cordis_plugin_guest_apply(&wcfg, &err));
+  uint8_t req[] = { 1, 'x', 1 }; plugin_list_u8_t p = { req, sizeof(req) }, ret = {NULL, 0};
+  assert(exports_cordis_plugin_guest_on_call(svc, req_m, &p, &ret, &err));
+  size_t ro = 0, rlen = 0, shift = 0;
+  while (ro < ret.len) { uint8_t byte = ret.ptr[ro++]; rlen |= (size_t)(byte & 0x7Fu) << shift; if ((byte & 0x80u) == 0) break; shift += 7; }
+  assert(ro + rlen <= ret.len && rlen >= 4 && memcmp(ret.ptr + ro + rlen - 4, ", x!", 4) == 0);
+  assert(drv_utf8(ret.ptr + ro, rlen));
+  free(ret.ptr);
+}
 int main(void) {
   plugin_string_t err = {NULL, 0}, svc, req_m; plugin_string_set(&svc, "example"); plugin_string_set(&req_m, "request");
   uint8_t cfg_nul[] = { 8, 'H', 'i', 0, 'T', 'h', 'e', 'r', 'e' }; plugin_list_u8_t cfg = { cfg_nul, sizeof(cfg_nul) };
@@ -791,6 +829,10 @@ int main(void) {
   const uint8_t b1[] = {1, 0x80}, b2[] = {2, 0xC0, 0xAF}, b3[] = {3, 0xE0, 0x80, 0xAF}, b4[] = {3, 0xED, 0xA0, 0x80}, b5[] = {4, 0xF4, 0x90, 0x80, 0x80}, b6[] = {2, 0xE2, 0x82}, b7[] = {1, 0xFF};
   const uint8_t *bads[] = {b1, b2, b3, b4, b5, b6, b7}; const size_t lens[] = {sizeof(b1), sizeof(b2), sizeof(b3), sizeof(b4), sizeof(b5), sizeof(b6), sizeof(b7)};
   for (size_t i = 0; i < 7; ++i) { plugin_list_u8_t bc = {(uint8_t *)bads[i], lens[i]}; assert(!exports_cordis_plugin_guest_apply(&bc, &err)); plugin_string_free(&err); }
+  const uint8_t euro[] = {0xE2, 0x82, 0xAC}, rocket[] = {0xF0, 0x9F, 0x9A, 0x80}, euro_z[] = {0xE2, 0x82, 0xAC, 'z'};
+  check_wire_obj_greeting(&svc, &req_m, 254, euro, sizeof(euro));
+  check_wire_obj_greeting(&svc, &req_m, 254, rocket, sizeof(rocket));
+  check_wire_obj_greeting(&svc, &req_m, 253, euro_z, sizeof(euro_z));
   puts("OK"); return 0;
 }
 "#;
@@ -1145,7 +1187,7 @@ async fn hardening_target_validation_key_loader_env_scrubbing_and_build_trust_fl
   #[cfg(unix)]
   {
     let (sk, pk, link) = (dir.join("k.sk"), dir.join("k.pk"), dir.join("k-link.sk"));
-    run_keygen(&KeygenOptions { out_secret: ps(&sk), out_public: ps(&pk), role: Default::default(), out_trust_store: None, force: true, json: false }).unwrap();
+    run_keygen(&KeygenOptions { out_secret: ps(&sk), out_public: ps(&pk), role: Default::default(), out_trust_store: None, encrypt: false, password_stdin: false, force: true, json: false }).unwrap();
     std::os::unix::fs::symlink(&sk, &link).unwrap();
     assert_err_contains(validate_secret_key_permissions(&link), "symbolic link");
     assert_err_contains(load_secret_key(&link), "symbolic link");
@@ -1196,7 +1238,7 @@ async fn hardening_target_validation_key_loader_env_scrubbing_and_build_trust_fl
 async fn dev_auto_trusts_explicit_sign_key_under_strict_policy() {
   let dir = TestProject::new("dev-sign-key-autotrust").with_dir("plug-src").with_wasm("stub.wasm", &build_static_plugin_wasm(&[], &[]));
   let (sk, pk, src_dir, stub, out_wasm) = (dir.join("dev.sk"), dir.join("dev.pk"), dir.join("plug-src"), dir.join("stub.wasm"), dir.join("plug.wasm"));
-  run_keygen(&KeygenOptions { out_secret: ps(&sk), out_public: ps(&pk), role: Default::default(), out_trust_store: None, force: true, json: false }).unwrap();
+  run_keygen(&KeygenOptions { out_secret: ps(&sk), out_public: ps(&pk), role: Default::default(), out_trust_store: None, encrypt: false, password_stdin: false, force: true, json: false }).unwrap();
   let cfg_path =
     dir.write_config(format!("- id: signed-dev-plug\n  name: \"./plug.wasm\"\n  source: \"{}\"\n  build: [sh, -c, \"cp '{}' '{}'\"]\n", src_dir.display(), stub.display(), out_wasm.display()));
   let cfg = WorkerConfig { path: ps(&cfg_path), env: no_env_opts(), allow_unsigned_wasm: false, trust_keys: vec![], ..Default::default() };
@@ -1264,7 +1306,17 @@ async fn dev_config_reload_refreshes_live_wasm_trust_store_on_sign_key_rotation(
   let dir = TestProject::new("dev-trust-rotate").with_dir("plug-src").with_wasm("fixture.wasm", &build_static_plugin_wasm(&[], &[]));
   let (sk_a, pk_a, sk_b, pk_b) = (dir.join("key_a.sk"), dir.join("key_a.pk"), dir.join("key_b.sk"), dir.join("key_b.pk"));
   for (sk, pk) in [(&sk_a, &pk_a), (&sk_b, &pk_b)] {
-    run_keygen(&KeygenOptions { out_secret: ps(sk), out_public: ps(pk), role: cordis_cli::KeygenRole::WasmPlugin, out_trust_store: None, force: true, json: false }).unwrap();
+    run_keygen(&KeygenOptions {
+      out_secret: ps(sk),
+      out_public: ps(pk),
+      role: cordis_cli::KeygenRole::WasmPlugin,
+      out_trust_store: None,
+      encrypt: false,
+      password_stdin: false,
+      force: true,
+      json: false,
+    })
+    .unwrap();
   }
   write_exec(&dir.join("plug-src/build.sh"), &format!("#!/bin/sh\nset -e\ncp '{}' '{}'\n", dir.join("fixture.wasm").display(), dir.join("plug.wasm").display()));
   let mk_cfg = |sk_rel: &str| format!("- id: plug\n  name: \"./plug.wasm\"\n  source: \"./plug-src\"\n  sign_key: \"{sk_rel}\"\n  build: [./build.sh]\n");

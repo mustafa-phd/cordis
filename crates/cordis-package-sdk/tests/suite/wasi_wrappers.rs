@@ -1817,7 +1817,6 @@ fn wasi_http_structured_error_code_predicates_display_and_sanitized_responses() 
   assert_eq!((gt.status_code(), gt.body_text().unwrap()), (504, "timed out"));
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn wasi_http_query_decoded_repeated_keys_and_query_as() {
   use cordis_package_sdk::wasi_http::{HttpError, Request};
@@ -1944,9 +1943,15 @@ fn wasi_http_query_decoded_repeated_keys_and_query_as() {
   assert!(matches!(Request::get("/s?inner=1").query_as::<NestedOuter>(), Err(HttpError::UrlEncoded(_))));
   assert!(Request::get("/empty").query_as::<()>().is_ok());
   assert!(matches!(Request::get("/nonempty?a=1").query_as::<()>(), Err(HttpError::UrlEncoded(_))));
+  assert!(matches!(Request::get("/scalar?a=1").query_as::<u32>(), Err(HttpError::UrlEncoded(_))));
+
+  #[derive(Debug, PartialEq, Eq, Deserialize)]
+  struct QueryWrapper(StrictQuery);
+  assert_eq!(Request::get("/w?page=11").query_as::<QueryWrapper>().expect("newtype struct query"), QueryWrapper(StrictQuery { page: 11 }));
+  assert_eq!(Request::get("/opt").query_as::<Option<StrictQuery>>().expect("empty option query"), None);
+  assert_eq!(Request::get("/opt?page=12").query_as::<Option<StrictQuery>>().expect("some option query"), Some(StrictQuery { page: 12 }));
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn wasi_http_urlencoded_ignores_repeated_unknown_keys_and_preserves_strict_errors() {
   use cordis_package_sdk::wasi_http::{HttpError, Request};
@@ -1989,7 +1994,6 @@ fn wasi_http_urlencoded_ignores_repeated_unknown_keys_and_preserves_strict_error
   }
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn wasi_http_form_codecs_content_type_and_urlencoded_error_response() {
   use cordis_package_sdk::wasi_http::{FORM_CONTENT_TYPE, HttpError, IntoErrorResponse, IntoResponse, Method, Request};
@@ -2039,6 +2043,23 @@ fn wasi_http_form_codecs_content_type_and_urlencoded_error_response() {
   let custom_form = Request::post("/signup").header("Content-Type", "application/vnd.custom+form").body_form(&payload).expect("encode custom ct form");
   assert_eq!(custom_form.header_value("content-type"), Some("application/vnd.custom+form"));
 
+  // Map, pair-sequence, unit, and newtype struct serialization via body_form
+  let map_payload = std::collections::BTreeMap::from([("a", "1"), ("b", "hello world")]);
+  let map_req = Request::post("/map").body_form(&map_payload).expect("encode map form");
+  assert_eq!(map_req.text().expect("utf8"), "a=1&b=hello+world");
+
+  let seq_payload = vec![("k", "v1"), ("k", "v 2")];
+  let seq_req = Request::post("/seq").body_form(&seq_payload).expect("encode seq form");
+  assert_eq!(seq_req.text().expect("utf8"), "k=v1&k=v+2");
+
+  let unit_req = Request::post("/unit").body_form(&()).expect("encode unit form");
+  assert_eq!(unit_req.text().expect("utf8"), "");
+
+  #[derive(Serialize)]
+  struct FormWrap<'a>(&'a SignupForm);
+  let wrap_req = Request::post("/wrap").body_form(&FormWrap(&payload)).expect("encode newtype form");
+  assert_eq!(wrap_req.form::<SignupForm>().expect("decode wrapped form"), payload);
+
   // 3. body_form & form error cases
   #[derive(Serialize)]
   struct Inner {
@@ -2050,6 +2071,8 @@ fn wasi_http_form_codecs_content_type_and_urlencoded_error_response() {
   }
   assert!(matches!(Request::post("/bad").body_form(&UnsupportedNested { inner: Inner { a: 1 } }), Err(HttpError::UrlEncoded(_))));
   assert!(matches!(Request::post("/bad").body_form(&42u32), Err(HttpError::UrlEncoded(_))));
+  assert!(matches!(Request::post("/bad").body_form(&vec!["not-a-pair"]), Err(HttpError::UrlEncoded(_))));
+  assert!(matches!(Request::post("/bad").body_form(&vec![("a", "b", "c")]), Err(HttpError::UrlEncoded(_))));
   let invalid_form_req = Request::post("/signup").body(b"username=alice&age=abc&accepted=true&role=admin".to_vec());
   assert!(matches!(invalid_form_req.form::<SignupForm>(), Err(HttpError::UrlEncoded(_))));
 
@@ -2065,7 +2088,6 @@ fn wasi_http_form_codecs_content_type_and_urlencoded_error_response() {
   assert_eq!((via_result.status_code(), via_result.body_text().unwrap()), (400, "invalid URL-encoded request data"));
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn wasi_http_urlencoded_enforces_byte_and_pair_bounds() {
   use cordis_package_sdk::wasi_http::{HttpError, MAX_URLENCODED_BYTES, MAX_URLENCODED_PAIRS, Request};
@@ -2097,4 +2119,69 @@ fn wasi_http_urlencoded_enforces_byte_and_pair_bounds() {
   assert!(matches!(many_form.form::<Vec<(String, String)>>(), Err(HttpError::UrlEncoded(_))));
   let many_vec: Vec<(String, &'static str)> = (0..=MAX_URLENCODED_PAIRS).map(|i| (format!("k{i}"), "1")).collect();
   assert!(matches!(Request::post("/submit").body_form_pairs(many_vec.iter().map(|(k, v)| (k.as_str(), *v))), Err(HttpError::UrlEncoded(_))));
+  assert!(matches!(Request::post("/submit").body_form(&many_vec), Err(HttpError::UrlEncoded(_))));
+}
+
+#[test]
+fn wasi_http_router_large_static_heap_table_nest_merge_and_into_stateless() {
+  use cordis_package_sdk::wasi_http::Router;
+
+  // Stateful router with > 8 static siblings (spills StaticChildren::Small -> StaticChildren::Map(HeapTable)),
+  // plus route_layer, middleware, and fallback, converted via into_stateless().
+  let mut stateful = Router::with_state(String::from("tenant-a"));
+  stateful
+    .middleware_with_state(|req, p, state, next| next(req, p, state).header("x-mw", state.as_str()))
+    .route_layer_with_state(|req, p, state, next| next(req, p, state).header("x-route-layer", "1"))
+    .fallback_with_state(|req, _, state| Response::not_found(format!("fb:{state}:{}", req.path())));
+  for i in 0..32usize {
+    stateful.get_with_state(&format!("/svc/ep_{i:02}"), move |_, _, state| Response::text(format!("{state}:ep_{i:02}")));
+  }
+  let mut stateless = stateful.into_stateless();
+
+  // Merge another large static router (> 8 siblings) with overlapping and distinct routes.
+  let mut merged_in = Router::new();
+  merged_in.middleware(|req, p, next| next(req, p).header("x-merged", "yes"));
+  for i in 16..48usize {
+    merged_in.get(&format!("/svc/ep_{i:02}"), move |_, _| Response::text(format!("merged:ep_{i:02}")));
+  }
+  stateless.merge(merged_in);
+
+  // Nest a third large static router under /nested.
+  let mut nested_in = Router::new();
+  nested_in.route_layer(|req, p, next| next(req, p).header("x-nested-layer", "ok"));
+  for i in 0..24usize {
+    nested_in.get(&format!("/n_{i:02}"), move |_, _| Response::text(format!("nested:n_{i:02}")));
+  }
+  stateless.nest("/nested", nested_in);
+
+  // Verify non-overwritten stateful->stateless routes keep middleware & route_layer.
+  for i in 0..16usize {
+    let resp = stateless.handle(Request::get(format!("/svc/ep_{i:02}")));
+    assert_eq!(
+      (resp.status_code(), resp.body_text().unwrap(), resp.header_value("x-mw"), resp.header_value("x-route-layer"), resp.header_value("x-merged")),
+      (200, format!("tenant-a:ep_{i:02}").as_str(), Some("tenant-a"), Some("1"), None)
+    );
+  }
+  // Verify merged routes override 16..32 and add 32..48 with both outer & merged middleware.
+  for i in 16..48usize {
+    let resp = stateless.handle(Request::get(format!("/svc/ep_{i:02}")));
+    assert_eq!(
+      (resp.status_code(), resp.body_text().unwrap(), resp.header_value("x-mw"), resp.header_value("x-route-layer"), resp.header_value("x-merged")),
+      (200, format!("merged:ep_{i:02}").as_str(), Some("tenant-a"), Some("1"), Some("yes"))
+    );
+  }
+  // Verify nested routes, HEAD-to-GET dispatch, 405 Allow, and fallback (no route_layer on fallback).
+  for i in 0..24usize {
+    let resp = stateless.handle(Request::get(format!("/nested/n_{i:02}")));
+    assert_eq!(
+      (resp.status_code(), resp.body_text().unwrap(), resp.header_value("x-nested-layer"), resp.header_value("x-mw")),
+      (200, format!("nested:n_{i:02}").as_str(), Some("ok"), Some("tenant-a"))
+    );
+  }
+  let head_resp = stateless.handle(Request::head("/svc/ep_00"));
+  assert_eq!((head_resp.status_code(), head_resp.body_bytes().is_empty(), head_resp.header_value("x-mw")), (200, true, Some("tenant-a")));
+  let mna = stateless.handle(Request::post("/svc/ep_00"));
+  assert_eq!((mna.status_code(), mna.header_value("allow")), (405, Some("GET, HEAD")));
+  let fb = stateless.handle(Request::get("/svc/missing"));
+  assert_eq!((fb.status_code(), fb.body_text().unwrap(), fb.header_value("x-mw"), fb.header_value("x-route-layer")), (404, "fb:tenant-a:/svc/missing", Some("tenant-a"), None));
 }

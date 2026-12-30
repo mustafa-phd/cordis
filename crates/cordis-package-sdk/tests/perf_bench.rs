@@ -240,5 +240,30 @@ fn cordis_package_sdk_perf_suite() {
     black_box(resp);
   });
 
+  // 17. wasi_http::Router static route dispatch (4 vs 256 sibling routes)
+  let mut static_router_4 = Router::new();
+  for i in 0..4usize {
+    static_router_4.get(&format!("/api/v1/resource_{i:03}"), |_, _| Response::no_content());
+  }
+  let static_paths_4: Vec<String> = (0..4usize).map(|i| format!("/api/v1/resource_{i:03}")).collect();
+  let mut idx4 = 0usize;
+  bench("wasi_http_router_static_4", 200_000, || {
+    let req = Request::get(black_box(static_paths_4[idx4 & 3].as_str()));
+    idx4 = idx4.wrapping_add(1);
+    black_box(static_router_4.handle(black_box(req)));
+  });
+
+  let mut static_router_256 = Router::new();
+  for i in 0..256usize {
+    static_router_256.get(&format!("/api/v1/resource_{i:03}"), |_, _| Response::no_content());
+  }
+  let static_paths_256: Vec<String> = (0..256usize).map(|i| format!("/api/v1/resource_{i:03}")).collect();
+  let mut idx256 = 0usize;
+  bench("wasi_http_router_static_256", 200_000, || {
+    let req = Request::get(black_box(static_paths_256[idx256 & 255].as_str()));
+    idx256 = idx256.wrapping_add(1);
+    black_box(static_router_256.handle(black_box(req)));
+  });
+
   run_disposers();
 }

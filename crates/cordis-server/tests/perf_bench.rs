@@ -118,7 +118,7 @@ fn run_perf_benchmarks() {
   let mw_ctx = Context::new();
   let mw_srv = Server::new_in_memory(&mw_ctx, ServerConfig::default()).unwrap();
   for _ in 0..4 {
-    mw_srv.wrap(&mw_ctx, |_req, _res, next| async move { next().await }).unwrap();
+    mw_srv.wrap(&mw_ctx, |_req, _res, next| async move { next.run().await }).unwrap();
   }
   mw_srv
     .get_async(&mw_ctx, "/api/v1/health", |_req, res| async move {

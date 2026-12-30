@@ -39,7 +39,42 @@ type OnSendHook = Arc<dyn Fn(Request, Response) -> OnSendOut + Send + Sync + 'st
 type OnErrorHook = Arc<dyn Fn(ServerError, Request, Response) -> OnSendOut + Send + Sync + 'static>;
 type OnResponseHook = Arc<dyn Fn(Request, ResponseInfo) -> OnResponseOut + Send + Sync + 'static>;
 type OnResponseSyncHook = Arc<dyn Fn(&Request, &ResponseRef<'_>) + Send + Sync + 'static>;
-pub type RouteNext = Arc<dyn Fn() -> RouteOut + Send + Sync + 'static>;
+#[derive(Clone)]
+enum RouteNextState {
+  Noop,
+  Global(Arc<dispatch::GlobalMwChain>),
+  Hooks(Arc<group::HookMwChain>),
+  Routes(Arc<dispatch::RouteChainCtx>),
+}
+
+#[derive(Clone)]
+pub struct RouteNext {
+  state: RouteNextState,
+  idx: usize,
+}
+
+impl RouteNext {
+  #[inline]
+  pub fn noop() -> Self {
+    Self { state: RouteNextState::Noop, idx: 0 }
+  }
+
+  #[inline]
+  fn new(state: RouteNextState, idx: usize) -> Self {
+    Self { state, idx }
+  }
+
+  #[inline]
+  pub fn run(&self) -> BoxFuture<'static, Res<Option<HttpResponseData>>> {
+    match &self.state {
+      RouteNextState::Noop => Box::pin(std::future::ready(Ok(None))),
+      RouteNextState::Global(c) => dispatch::step_global_mw(Arc::clone(c), self.idx),
+      RouteNextState::Hooks(c) => group::step_hook_mw(Arc::clone(c), self.idx),
+      RouteNextState::Routes(c) => dispatch::step_route_chain(Arc::clone(c), self.idx),
+    }
+  }
+}
+
 pub type HttpMiddleware = Arc<dyn Fn(Request, Response, RouteNext) -> RouteOut + Send + Sync + 'static>;
 
 pub fn async_handler<F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static>(f: F) -> HttpMiddleware {
@@ -56,30 +91,6 @@ pub fn typed_handler<H: Handler<T>, T>(h: H) -> HttpMiddleware {
 
 pub fn async_middleware<F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static>(f: F) -> HttpMiddleware {
   Arc::new(move |req, res, next| Box::pin(f(req, res, next)))
-}
-
-pub(super) struct MwInner<C> {
-  pub(super) req: Request,
-  pub(super) res: Response,
-  pub(super) extra: C,
-}
-
-#[inline]
-pub(super) fn run_mw_chain<C: Send + Sync + 'static, G: Fn(&C) -> &[HttpMiddleware] + Copy + Send + Sync + 'static, F: Fn(Arc<MwInner<C>>) -> RouteOut + Copy + Send + Sync + 'static>(
-  req: Request, res: Response, extra: C, get_mws: G, finish: F,
-) -> RouteOut {
-  #[inline]
-  fn step<C: Send + Sync + 'static, G: Fn(&C) -> &[HttpMiddleware] + Copy + Send + Sync + 'static, F: Fn(Arc<MwInner<C>>) -> RouteOut + Copy + Send + Sync + 'static>(
-    ctx: Arc<MwInner<C>>, idx: usize, get_mws: G, finish: F,
-  ) -> RouteOut {
-    if let Some(mw) = get_mws(&ctx.extra).get(idx) {
-      let next_ctx = Arc::clone(&ctx);
-      mw(ctx.req.clone(), ctx.res.clone(), Arc::new(move || step(Arc::clone(&next_ctx), idx + 1, get_mws, finish)))
-    } else {
-      finish(ctx)
-    }
-  }
-  step(Arc::new(MwInner { req, res, extra }), 0, get_mws, finish)
 }
 
 macro_rules! impl_route_methods {

@@ -7,7 +7,7 @@ use crate::settings::{HttpVersionPolicy, duration_to_ms, validate_tcp_keepalive}
 use crate::transport::FetchInit;
 use crate::transport::proxy_wire::TlsArg;
 use crate::transport::trailer_wire::{INTERNAL_TRAILER_ID_HEADER, PendingReqTrailers, TrailersRx, TrailersTx, parse_trailer_id};
-use crate::{AsciiStr, error::HttpError, error::HttpErrorCode, headers::HttpHeaders, url::sanitize_parsed_url, url::sanitize_parsed_url_owned};
+use crate::{AsciiStr, error::HttpError, error::HttpErrorCode, headers::HeaderReplay, headers::HttpHeaders, url::sanitize_parsed_url, url::sanitize_parsed_url_owned};
 use cordis_core::AbortSignal;
 use futures_util::{FutureExt, StreamExt, future, stream};
 use ntex::client::{Client, error::ClientError};
@@ -37,7 +37,9 @@ async fn run_with_timeout_and_abort<F: Future<Output = T>, T>(fut: F, to_spec: O
   crate::select_either(timed, s.aborted_with_reason()).await.unwrap_or_else(|r| Err(HttpError::aborted(r)))
 }
 
-pub(super) async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsArg, tls_digest: Option<[u8; 32]>, mut reply: oneshot::Sender<Result<HttpResponse, HttpError>>) {
+pub(super) async fn execute_fetch(
+  env: WorkerEnv, url: Url, mut init: FetchInit, mut header_replay: Option<HeaderReplay>, tls: TlsArg, tls_digest: Option<[u8; 32]>, mut reply: oneshot::Sender<Result<HttpResponse, HttpError>>,
+) {
   let head_fut = async {
     crate::client::check_abort(init.signal.as_ref())?;
     ensure!(
@@ -51,7 +53,7 @@ pub(super) async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit,
     let is_https = url.scheme().eq_ignore_ascii_case("https");
     ensure!(!(init.http_version == HttpVersionPolicy::Http2Only && !is_https), HttpError::config_error("http2_only requires an https:// URL; use http2_prior_knowledge for cleartext h2c"));
     ensure!(
-      !(init.http_version == HttpVersionPolicy::Http2PriorKnowledge && init.proxy.is_some() && !is_https),
+      !(init.http_version == HttpVersionPolicy::Http2PriorKnowledge && init.proxy.as_ref().is_some_and(|p| !p.is_socks()) && !is_https),
       HttpError::config_error("http2_prior_knowledge is not supported through non-CONNECT HTTP proxies")
     );
     let tcp_opts = TcpSocketOptions {
@@ -114,15 +116,18 @@ pub(super) async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit,
     let has_req_trailers = init.body.has_trailers();
     if has_req_trailers {
       init.headers.remove_ntex(&CONTENT_LENGTH);
+      if let Some(r) = &mut header_replay {
+        r.removed_content_length = true;
+      }
     }
     let pending_req_trailers: Option<PendingReqTrailers> = has_req_trailers.then(|| Rc::new(RefCell::new(None)));
     let wants_close = init.keep_alive == Some(false) || init.headers.get_all_iter("connection").any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")));
     let (eff_idle_ms, eff_max_idle) = (init.pool_idle_timeout.unwrap_or_else(|| duration_to_ms(env.pool_idle_timeout)), init.pool_max_idle_per_host.unwrap_or(env.pool_max_idle_per_host));
     let force_close = has_req_trailers || (init.block_private_ips && env.pin_ttl.is_zero()) || eff_idle_ms == 0 || eff_max_idle == 0;
-    let no_ka = has_req_trailers || wants_close || force_close || (init.proxy.is_some() && !is_https && !init.body.is_replayable());
+    let no_ka = has_req_trailers || wants_close || force_close || (init.proxy.as_ref().is_some_and(|p| !p.is_socks()) && !is_https && !init.body.is_replayable());
     let (idle_secs, max_idle_per_host) = if no_ka { (0, 0) } else { (eff_idle_ms.div_ceil(1000).clamp(1, u16::MAX as u64) as u16, eff_max_idle) };
     let connect_timeout = init.connect_timeout.filter(|&ms| ms > 0).or_else(|| init.headers_timeout.filter(|&ms| ms > 0));
-    let key_tls = if init.proxy.as_ref().is_some_and(|p| !is_https && !p.is_https) { None } else { tls_digest };
+    let key_tls = if init.proxy.as_ref().is_some_and(|p| !is_https && !p.is_https()) { None } else { tls_digest };
     let base = PoolKeyBase(
       key_tls,
       init.http_version,
@@ -135,9 +140,9 @@ pub(super) async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit,
       if init.block_private_ips { env.dns.generation() } else { 0 },
       tcp_opts,
     );
-    let key_target = init.proxy.as_ref().map(|p| (is_https, p.is_https, AsciiStr(p.host.as_str()), p.port, resolved_proxy_addrs.as_deref(), p.auth_digest()));
+    let key_target = init.proxy.as_ref().map(|p| (is_https, p.scheme, AsciiStr(p.host.as_str()), p.port, resolved_proxy_addrs.as_deref(), p.auth_digest()));
     let shared_pool_key = ClientPoolKeyRef(base, key_target, None, init.unix_socket.as_deref());
-    let proxy_auth = init.proxy.as_ref().filter(|_| !is_https && !init.headers.as_ntex().contains_key(&PROXY_AUTHORIZATION)).and_then(|p| p.authorization.as_deref());
+    let proxy_auth = init.proxy.as_ref().filter(|p| !is_https && !p.is_socks() && !init.headers.as_ntex().contains_key(&PROXY_AUTHORIZATION)).and_then(|p| p.authorization.as_deref());
     let req_timeout = init.headers_timeout.filter(|&ms| ms > 0);
     let can_retry_stale = matches!(method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS | Method::TRACE) && init.body.is_replayable() && !wants_close && !is_https;
     let (target_host, target_port) = (url.host_str().unwrap_or(""), url.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 }));
@@ -286,8 +291,11 @@ pub(super) async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit,
         None => get_or_build_client(&env, &init, pool_key, &tls),
       };
       let take_body = |b: &mut RequestBody, clone: bool| if clone { b.try_clone_replayable().unwrap_or_else(|| std::mem::take(b)) } else { std::mem::take(b) };
-      let move_hdrs = is_last && !can_retry_stale;
-      let owned_hdrs = move_hdrs.then(|| std::mem::take(&mut init.headers));
+      let owned_hdrs = if let Some(replay) = &header_replay {
+        Some(if idx == 0 { std::mem::take(&mut init.headers) } else { replay.rebuild() })
+      } else {
+        (is_last && !can_retry_stale).then(|| std::mem::take(&mut init.headers))
+      };
       let send_fut = send_once(&client, take_body(&mut init.body, !is_last || can_retry_stale), addr, owned_hdrs, &init.headers);
       let is_stale_err = |e: &ClientError| {
         matches!(e, ClientError::Connect(ntex::client::error::ConnectError::Disconnected(None)))
@@ -299,7 +307,7 @@ pub(super) async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit,
       };
       let res = match run_with_timeout_and_abort(send_fut, attempt_to, init.signal.as_ref(), &init.method, url.as_str()).await {
         Ok(Err(e)) if can_retry_stale && is_stale_err(&e) => {
-          let retry_hdrs = is_last.then(|| std::mem::take(&mut init.headers));
+          let retry_hdrs = if let Some(replay) = &header_replay { Some(replay.rebuild()) } else { is_last.then(|| std::mem::take(&mut init.headers)) };
           let retry_fut = send_once(&client, take_body(&mut init.body, !is_last), addr, retry_hdrs, &init.headers);
           run_with_timeout_and_abort(retry_fut, remaining_to()?, init.signal.as_ref(), &init.method, url.as_str()).await
         }
@@ -344,22 +352,22 @@ pub(super) async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit,
     let h1_trailers_rx: Option<TrailersRx> = (http_version == Some(HttpVersion::Http11) && has_te && !is_empty)
       .then(|| raw_trailer_id.and_then(|vals| vals.first().and_then(|s| parse_trailer_id(s))).and_then(|id| env.trailer_registry.take(id)))
       .flatten();
-    let mut out = remote_addr.into_iter().fold(
-      http_version.into_iter().fold(HttpResponse::empty(status, status_text).with_url(sanitize_parsed_url_owned(url)).with_headers(resp_headers), HttpResponse::with_version),
-      HttpResponse::with_remote_addr,
-    );
-    out.body.set_declared_content_length(decl_len);
+    let sanitized_url = sanitize_parsed_url_owned(url);
     let payload = resp.take_payload();
-    Ok((payload, out, is_empty, is_upgrade, decl_len, h1_trailers_rx))
+    Ok((payload, status, status_text, sanitized_url, resp_headers, http_version, remote_addr, is_empty, is_upgrade, decl_len, h1_trailers_rx))
   };
   let Ok(head_res) = crate::select_either(head_fut, reply.closed()).await else { return };
-  let (mut payload, mut out, is_empty, is_upgrade, decl_len, h1_trailers_rx) = match head_res {
+  let (mut payload, status, status_text, sanitized_url, resp_headers, http_version, remote_addr, is_empty, is_upgrade, decl_len, h1_trailers_rx) = match head_res {
     Ok(v) => v,
     Err(e) => return drop(reply.send(Err(e))),
   };
   let rx_to_trailers_fut =
     |rx: TrailersRx, method: std::borrow::Cow<'static, str>, url: String| -> TrailersFuture { Box::pin(async move { rx.await.unwrap_or_else(|_| Err(net_err(&method, &url, "transport closed"))) }) };
-  bail_if!(is_empty, drop(reply.send(Ok(out))));
+  let finish_resp = |mut body: ResponseBody, url: String| {
+    body.set_declared_content_length(decl_len);
+    HttpResponse::from_parts(status, status_text, resp_headers, url, body, http_version, remote_addr)
+  };
+  bail_if!(is_empty, drop(reply.send(Ok(finish_resp(ResponseBody::empty(), sanitized_url)))));
   let upgrade_done = |len: u64| is_upgrade && decl_len.is_some_and(|n| len >= n);
   let inline_cap = init.max_body_bytes.map_or(INLINE_BODY_LIMIT, |m| m.min(INLINE_BODY_LIMIT));
   let (mut chunks, mut buffered_len, mut eof, mut immediate_err) = (Vec::<NtexBytes>::new(), 0usize, false, None);
@@ -376,27 +384,26 @@ pub(super) async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit,
         }
       }
       Some(Some(Ok(_))) => {}
-      Some(Some(Err(e))) => break immediate_err = Some(classify_payload_error(&e, &init.method, &out.url, init.body_timeout)),
+      Some(Some(Err(e))) => break immediate_err = Some(classify_payload_error(&e, &init.method, &sanitized_url, init.body_timeout)),
     }
   }
-  let set_body = |out: &mut HttpResponse, mut b: ResponseBody| (b.set_declared_content_length(decl_len), out.body = b).1;
   if eof && immediate_err.is_none() {
-    match chunks.len() {
-      0 => {}
-      1 => set_body(&mut out, ResponseBody::from_bytes(native_to_bytes(chunks.pop().unwrap_or_default()))),
-      _ => set_body(&mut out, ResponseBody::from_bytes(chunks.into_iter().fold(bytes::BytesMut::with_capacity(buffered_len), |mut f, c| (f.extend_from_slice(&c), f).1).freeze())),
-    }
+    let body = match chunks.len() {
+      0 => ResponseBody::empty(),
+      1 => ResponseBody::from_bytes(native_to_bytes(chunks.pop().unwrap_or_default())),
+      _ => ResponseBody::from_bytes(chunks.into_iter().fold(bytes::BytesMut::with_capacity(buffered_len), |mut f, c| (f.extend_from_slice(&c), f).1).freeze()),
+    };
     if let Some(rx) = h1_trailers_rx {
-      let url_tr = out.url.clone();
-      out.body.set_trailers(rx_to_trailers_fut(rx, init.method.clone(), url_tr));
+      body.set_trailers(rx_to_trailers_fut(rx, init.method.clone(), sanitized_url.clone()));
     } else if let Some(h2_tr) = payload.take_trailers().filter(|m| !m.is_empty()) {
-      out.body.set_trailers(ready_trailers(Some(HttpHeaders::from_ntex_owned(h2_tr))));
+      body.set_trailers(ready_trailers(Some(HttpHeaders::from_ntex_owned(h2_tr))));
     }
-    return drop(reply.send(Ok(out)));
+    return drop(reply.send(Ok(finish_resp(body, sanitized_url))));
   }
   let buf_stream = |cs: Vec<NtexBytes>| stream::iter(cs.into_iter().map(|b| Ok(native_to_bytes(b))));
   if let Some(err) = immediate_err {
-    return (set_body(&mut out, ResponseBody::from_stream(buf_stream(chunks).chain(stream::once(async move { Err(err) })))), drop(reply.send(Ok(out)))).1;
+    let body = ResponseBody::from_stream(buf_stream(chunks).chain(stream::once(async move { Err(err) })));
+    return drop(reply.send(Ok(finish_resp(body, sanitized_url))));
   }
   let (tx, rx) = mpsc::channel::<Result<NtexBytes, HttpError>>(16);
   let terminal_err: Arc<Mutex<Option<HttpError>>> = Arc::new(Mutex::new(None));
@@ -406,18 +413,17 @@ pub(super) async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit,
       None => err_slot.and_then(|s| s.lock().ok().and_then(|mut g| g.take())).map(|e| (Err(e), (rx, None))),
     }
   });
-  set_body(&mut out, if chunks.is_empty() { ResponseBody::from_stream(rx_stream) } else { ResponseBody::from_stream(buf_stream(chunks).chain(rx_stream)) });
+  let body = if chunks.is_empty() { ResponseBody::from_stream(rx_stream) } else { ResponseBody::from_stream(buf_stream(chunks).chain(rx_stream)) };
   let mut h2_trailers_tx = None;
   if let Some(rx) = h1_trailers_rx {
-    let url_tr = out.url.clone();
-    out.body.set_trailers(rx_to_trailers_fut(rx, init.method.clone(), url_tr));
+    body.set_trailers(rx_to_trailers_fut(rx, init.method.clone(), sanitized_url.clone()));
   } else if matches!(payload, ntex::http::Payload::H2(_)) {
     let (ttx, trx) = oneshot::channel();
-    let url_tr = out.url.clone();
-    out.body.set_trailers(rx_to_trailers_fut(trx, init.method.clone(), url_tr));
+    body.set_trailers(rx_to_trailers_fut(trx, init.method.clone(), sanitized_url.clone()));
     h2_trailers_tx = Some(ttx);
   }
-  let url_str = out.url.clone();
+  let url_str = sanitized_url.clone();
+  let out = finish_resp(body, sanitized_url);
   bail_if!(reply.send(Ok(out)).is_err());
   struct StreamFinishGuard {
     terminal_err: Arc<Mutex<Option<HttpError>>>,

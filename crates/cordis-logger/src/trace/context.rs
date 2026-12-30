@@ -42,14 +42,24 @@ fn next_nonzero_u64() -> u64 {
 pub struct SpanContext {
   pub(super) trace_id: [u8; 16],
   pub(super) span_id: [u8; 8],
+  pub(super) parent_span_id: [u8; 8],
   pub(super) trace_flags: u8,
 }
+const _: () = assert!(!std::mem::needs_drop::<SpanContext>());
 
 impl SpanContext {
-  pub(super) const EMPTY: Self = Self { trace_id: [0; 16], span_id: [0; 8], trace_flags: 0 };
+  pub(super) const EMPTY: Self = Self { trace_id: [0; 16], span_id: [0; 8], parent_span_id: [0; 8], trace_flags: 0 };
 
   pub const fn new(trace_id: [u8; 16], span_id: [u8; 8], trace_flags: u8) -> Self {
-    Self { trace_id, span_id, trace_flags }
+    Self { trace_id, span_id, parent_span_id: [0; 8], trace_flags }
+  }
+
+  pub const fn with_parent_span_id(mut self, parent_span_id: Option<[u8; 8]>) -> Self {
+    self.parent_span_id = match parent_span_id {
+      Some(pid) => pid,
+      None => [0; 8],
+    };
+    self
   }
 
   pub fn generate() -> Self {
@@ -58,7 +68,7 @@ impl SpanContext {
     let hi = mix_nonzero_u64(seed, seq);
     let lo = mix_nonzero_u64(seed, seq.wrapping_add(1));
     let sid = mix_nonzero_u64(seed, seq.wrapping_add(2));
-    Self { trace_id: ((u128::from(hi) << 64) | u128::from(lo)).to_be_bytes(), span_id: sid.to_be_bytes(), trace_flags: TRACE_FLAG_SAMPLED }
+    Self { trace_id: ((u128::from(hi) << 64) | u128::from(lo)).to_be_bytes(), span_id: sid.to_be_bytes(), parent_span_id: [0; 8], trace_flags: TRACE_FLAG_SAMPLED }
   }
 
   pub fn current() -> Option<Self> {
@@ -85,7 +95,7 @@ impl SpanContext {
     let trace_id = decode_hex_array::<16>(&trimmed[3..35]).ok()?;
     let span_id = decode_hex_array::<8>(&trimmed[36..52]).ok()?;
     let [trace_flags] = decode_hex_array::<1>(&trimmed[53..55]).ok()?;
-    let ctx = Self { trace_id, span_id, trace_flags };
+    let ctx = Self { trace_id, span_id, parent_span_id: [0; 8], trace_flags };
     ctx.is_valid().then_some(ctx)
   }
 
@@ -98,7 +108,7 @@ impl SpanContext {
       return Self::generate();
     }
     let sid = next_nonzero_u64().to_be_bytes();
-    Self { trace_id: self.trace_id, span_id: if sid == self.span_id { next_nonzero_u64().to_be_bytes() } else { sid }, trace_flags: self.trace_flags }
+    Self { trace_id: self.trace_id, span_id: if sid == self.span_id { next_nonzero_u64().to_be_bytes() } else { sid }, parent_span_id: self.span_id, trace_flags: self.trace_flags }
   }
 
   pub const fn trace_id(&self) -> [u8; 16] {
@@ -107,6 +117,10 @@ impl SpanContext {
 
   pub const fn span_id(&self) -> [u8; 8] {
     self.span_id
+  }
+
+  pub const fn parent_span_id(&self) -> Option<[u8; 8]> {
+    if u64::from_ne_bytes(self.parent_span_id) == 0 { None } else { Some(self.parent_span_id) }
   }
 
   pub const fn trace_flags(&self) -> u8 {
