@@ -1,5 +1,6 @@
 use super::super::*;
 use crate::hash::blake3_hash;
+use crate::posix::PosixRoot;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::borrow::Cow;
@@ -9,6 +10,7 @@ use std::fs::File;
 use std::hash::Hash;
 use std::io::{Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub(super) const WAL_FILE_NAME: &str = "wal";
 pub(super) const WAL_HEADER_LEN: usize = 8;
@@ -66,11 +68,11 @@ pub(super) fn validate_data_wal_items(items: &[LedgerEntry]) -> bool {
   items.iter().all(|e| e.kind.len() <= DEFAULT_LEDGER_MAX_KIND_BYTES)
 }
 
-pub(super) fn read_lock_gen(lock_file: &mut File) -> u64 {
+pub(super) fn read_lock_gen(lock_file: &File) -> u64 {
   read_lock_gen_opt(lock_file).unwrap_or(0)
 }
 
-pub(super) fn read_lock_gen_opt(lock_file: &mut File) -> Option<u64> {
+pub(super) fn read_lock_gen_opt(lock_file: &File) -> Option<u64> {
   let mut buf = [0u8; 8];
   #[cfg(unix)]
   {
@@ -80,7 +82,21 @@ pub(super) fn read_lock_gen_opt(lock_file: &mut File) -> Option<u64> {
   #[cfg(not(unix))]
   {
     use std::io::Read as _;
-    (lock_file.seek(SeekFrom::Start(0)).is_ok() && lock_file.read_exact(&mut buf).is_ok()).then(|| u64::from_le_bytes(buf))
+    let mut f = lock_file;
+    (f.seek(SeekFrom::Start(0)).is_ok() && f.read_exact(&mut buf).is_ok()).then(|| u64::from_le_bytes(buf))
+  }
+}
+
+pub(super) fn lock_file_is_linked(f: &File) -> bool {
+  let Ok(meta) = f.metadata() else { return false };
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_file() && meta.nlink() > 0
+  }
+  #[cfg(not(unix))]
+  {
+    meta.is_file()
   }
 }
 
@@ -97,22 +113,28 @@ pub(super) fn wal_file_matches_len(f: &File, expected_len: u64) -> bool {
   }
 }
 
-pub(super) fn write_lock_gen(lock_file: &mut File, generation: u64) {
-  if lock_file.seek(SeekFrom::Start(0)).is_ok() {
-    let _ = lock_file.write_all(&generation.to_le_bytes());
-  }
+pub(super) fn write_lock_gen(root: &PosixRoot, lock_rel: &Path, lock_file: &mut File, generation: u64) -> Result<(), IntegrityError> {
+  lock_file.seek(SeekFrom::Start(0)).and_then(|_| lock_file.write_all(&generation.to_le_bytes())).map_err(|e| root.rel_err(lock_rel, e))
+}
+
+pub(super) type ActiveSlice<V> = (Arc<[V]>, usize);
+
+pub(super) struct DiskGenRead {
+  pub(super) disk_gen: Option<u64>,
+  pub(super) new_reader: Option<Arc<File>>,
+  pub(super) unlinked: bool,
 }
 
 pub(super) struct ActiveTile<V> {
-  pub(super) items: Vec<V>,
-  pub(super) wal_file: Option<File>,
+  pub(super) items: Arc<[V]>,
+  pub(super) wal_file: Option<Arc<File>>,
   pub(super) wal_len: u64,
   pub(super) prefix_digest: Blake3Hash,
 }
 #[derive(Default)]
 pub(super) struct ActiveIndex {
   pub(super) local_gen: u64,
-  pub(super) lock_reader: Option<File>,
+  pub(super) lock_reader: Option<Arc<File>>,
   pub(super) hash_tiles: FxHashMap<(u8, u64), ActiveTile<Blake3Hash>>,
   pub(super) data_tiles: FxHashMap<u64, ActiveTile<LedgerEntry>>,
 }
@@ -151,7 +173,7 @@ pub(super) struct DoneWal<K, V> {
   pub(super) wal_rel: PathBuf,
   pub(super) base_items: Option<Vec<V>>,
   pub(super) delta_items: Vec<V>,
-  pub(super) wal_file: Option<File>,
+  pub(super) wal_file: Option<Arc<File>>,
   pub(super) wal_len: u64,
 }
 
@@ -237,17 +259,20 @@ pub(super) fn wal_rel_for_pdir(pdir: &Path) -> PathBuf {
   pdir.join(WAL_FILE_NAME)
 }
 
-pub(super) fn apply_done_wal<K: Eq + Hash, V>(map: &mut FxHashMap<K, ActiveTile<V>>, done: DoneWal<K, V>, codec: &TileCodec<V>) {
+pub(super) fn apply_done_wal<K: Eq + Hash, V: Clone>(map: &mut FxHashMap<K, ActiveTile<V>>, done: DoneWal<K, V>, codec: &TileCodec<V>) {
   if let Some(active) = map.get_mut(&done.key) {
     active.prefix_digest = (codec.fold_prefix_digest)(active.prefix_digest, &done.delta_items);
-    active.items.extend(done.delta_items);
+    let mut next = Vec::with_capacity(active.items.len() + done.delta_items.len());
+    next.extend_from_slice(&active.items);
+    next.extend(done.delta_items);
+    active.items = Arc::from(next);
     active.wal_file = done.wal_file;
     active.wal_len = done.wal_len;
   } else {
     let mut items = done.base_items.unwrap_or_default();
     items.extend(done.delta_items);
     let prefix_digest = (codec.fold_prefix_digest)(Blake3Hash::ZERO, &items);
-    map.insert(done.key, ActiveTile { items, wal_file: done.wal_file, wal_len: done.wal_len, prefix_digest });
+    map.insert(done.key, ActiveTile { items: Arc::from(items), wal_file: done.wal_file, wal_len: done.wal_len, prefix_digest });
   }
 }
 
@@ -261,7 +286,7 @@ impl<K, V> Default for DomainBatch<K, V> {
     Self { promoted: Vec::new(), pending: Vec::new(), done: Vec::new() }
   }
 }
-impl<K: Eq + Hash + Copy, V> DomainBatch<K, V> {
+impl<K: Eq + Hash + Copy, V: Clone> DomainBatch<K, V> {
   pub(super) fn stage(
     &mut self, store: &PosixTileStore, action: TileAction<'_, K, V>, staged: &mut Vec<(crate::fs_confinement::TempFileGuard, PathBuf)>, prunes: &mut Vec<(PathBuf, usize)>,
   ) -> Result<(), IntegrityError> {

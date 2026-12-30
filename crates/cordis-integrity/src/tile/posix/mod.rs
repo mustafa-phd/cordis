@@ -13,7 +13,7 @@ use std::fs::File;
 use std::hash::Hash;
 use std::io::{ErrorKind, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, RwLock};
 use wal::*;
 
 /// Durable POSIX filesystem C2SP `tlog-tiles` store with `cap-std` confinement,
@@ -24,7 +24,7 @@ pub struct PosixTileStore {
   root: PosixRoot,
   prefix: String,
   write_lock_rel: PathBuf,
-  active: Mutex<ActiveIndex>,
+  active: RwLock<ActiveIndex>,
 }
 impl std::fmt::Debug for PosixTileStore {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -40,7 +40,7 @@ impl PosixTileStore {
     format_tile_path(&prefix, 0, 0, TILE_WIDTH)?;
     let prefix = prefix.trim_end_matches('/').to_owned();
     let write_lock_rel = if prefix.is_empty() { PathBuf::from(".write.lock") } else { PathBuf::from(format!("{prefix}/.write.lock")) };
-    let store = Self { root: PosixRoot::open(root.into(), "tile")?, prefix, write_lock_rel, active: Mutex::new(ActiveIndex::default()) };
+    let store = Self { root: PosixRoot::open(root.into(), "tile")?, prefix, write_lock_rel, active: RwLock::new(ActiveIndex::default()) };
     store.recover_wals()?;
     Ok(store)
   }
@@ -79,6 +79,7 @@ impl PosixTileStore {
     for (key, pdir, wal_rel) in found {
       let Some(raw) = self.root.read_file(&wal_rel, codec.max_wal_bytes, codec.limit_kind)? else { continue };
       let (items, valid_len) = replay_wal::<V>(&raw, codec.max_rec_bytes, codec.validate_wal);
+      let mut wal_file = None;
       if valid_len < raw.len() {
         if valid_len == 0 {
           let _ = self.root.remove_file(&wal_rel);
@@ -87,11 +88,15 @@ impl PosixTileStore {
         }
         if let Some(f) = self.root.open_wal_file(&wal_rel, false)? {
           f.set_len(valid_len as u64).and_then(|()| f.sync_data()).map_err(|e| self.root.rel_err(&wal_rel, e))?;
+          wal_file = Some(Arc::new(f));
         }
       }
       if !items.is_empty() {
+        if wal_file.is_none() {
+          wal_file = self.root.open_wal_file(&wal_rel, false)?.map(Arc::new);
+        }
         let prefix_digest = (codec.fold_prefix_digest)(Blake3Hash::ZERO, &items);
-        map.insert(key, ActiveTile { items, wal_file: None, wal_len: valid_len as u64, prefix_digest });
+        map.insert(key, ActiveTile { items: Arc::from(items), wal_file, wal_len: valid_len as u64, prefix_digest });
       }
     }
     Ok(())
@@ -101,7 +106,7 @@ impl PosixTileStore {
     if self.root.with_dir(&base, false, |_| Ok(()))?.is_none() {
       return Ok(());
     }
-    let (_guard, mut lock_file) = (self.root.lock_stripe(fx_hash_str(&self.prefix)), self.root.lock_exclusive(&self.write_lock_rel)?);
+    let (_guard, lock_file) = (self.root.lock_stripe(fx_hash_str(&self.prefix)), self.root.lock_exclusive(&self.write_lock_rel)?);
     let mut found_hash: Vec<((u8, u64), PathBuf, PathBuf)> = Vec::new();
     let mut found_data: Vec<(u64, PathBuf, PathBuf)> = Vec::new();
     let mut superseded_pdirs: Vec<PathBuf> = Vec::new();
@@ -119,8 +124,8 @@ impl PosixTileStore {
       scan("data", &mut |idx, pdir, wal_rel| found_data.push((idx, pdir, wal_rel)));
       Ok(())
     });
-    let mut index = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-    index.local_gen = read_lock_gen(&mut lock_file);
+    let mut index = self.active.write().unwrap_or_else(PoisonError::into_inner);
+    index.local_gen = read_lock_gen(&lock_file);
     for pdir in superseded_pdirs {
       self.prune_superseded_partials_in(&pdir, TILE_WIDTH);
     }
@@ -156,47 +161,66 @@ impl PosixTileStore {
       }
     }
   }
-  fn read_disk_gen_cached(&self, lock_reader: &mut Option<File>) -> Result<Option<u64>, IntegrityError> {
-    if lock_reader.is_none() {
-      *lock_reader = self.root.open_read_only(&self.write_lock_rel)?;
+  fn read_disk_gen_cached(&self, lock_reader: Option<&File>) -> Result<DiskGenRead, IntegrityError> {
+    if let Some(f) = lock_reader {
+      if lock_file_is_linked(f) {
+        return Ok(DiskGenRead { disk_gen: read_lock_gen_opt(f), new_reader: None, unlinked: false });
+      }
+      let reopened = self.root.open_read_only(&self.write_lock_rel)?.map(Arc::new);
+      let disk_gen = reopened.as_deref().and_then(read_lock_gen_opt);
+      return Ok(DiskGenRead { disk_gen, new_reader: reopened, unlinked: true });
     }
-    let Some(f) = lock_reader.as_mut() else { return Ok(None) };
-    Ok(read_lock_gen_opt(f))
+    let opened = self.root.open_read_only(&self.write_lock_rel)?.map(Arc::new);
+    let disk_gen = opened.as_deref().and_then(read_lock_gen_opt);
+    Ok(DiskGenRead { disk_gen, new_reader: opened, unlinked: false })
   }
-  fn read_active_tile<K: Eq + Hash, V: Clone>(
+  fn read_active_tile<K: Eq + Hash, V>(
     &self, width: usize, select: impl Fn(&ActiveIndex) -> &FxHashMap<K, ActiveTile<V>>, key: &K, pdir_fn: impl FnOnce() -> Result<PathBuf, IntegrityError>,
-  ) -> Result<Option<Vec<V>>, IntegrityError> {
+  ) -> Result<Option<ActiveSlice<V>>, IntegrityError> {
     if width >= TILE_WIDTH {
       return Ok(None);
     }
-    let (local_gen, expected_wal_len) = {
-      let mut index = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-      let Some(wal_len) = select(&index).get(key).filter(|t| t.items.len() >= width).map(|t| t.wal_len) else { return Ok(None) };
-      let local_gen = index.local_gen;
-      let disk_gen = self.read_disk_gen_cached(&mut index.lock_reader)?;
-      if disk_gen != Some(local_gen) {
+    let (items, wal_file, wal_len, local_gen, lock_reader) = {
+      let index = self.active.read().unwrap_or_else(PoisonError::into_inner);
+      let Some(t) = select(&index).get(key).filter(|t| t.items.len() >= width) else { return Ok(None) };
+      (Arc::clone(&t.items), t.wal_file.clone(), t.wal_len, index.local_gen, index.lock_reader.clone())
+    };
+    let DiskGenRead { disk_gen, new_reader, unlinked } = self.read_disk_gen_cached(lock_reader.as_deref())?;
+    if unlinked || disk_gen != Some(local_gen) {
+      let mut index = self.active.write().unwrap_or_else(PoisonError::into_inner);
+      if unlinked {
+        if lock_reader.as_ref().is_some_and(|old| index.lock_reader.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, old))) {
+          index.lock_reader = new_reader;
+        }
+      } else if index.lock_reader.is_none() && new_reader.is_some() {
+        index.lock_reader = new_reader;
+      }
+      if index.local_gen == local_gen {
         index.hash_tiles.clear();
         index.data_tiles.clear();
         index.local_gen = disk_gen.unwrap_or(0);
-        return Ok(None);
       }
-      if let Some(t) = select(&index).get(key)
-        && let Some(ref f) = t.wal_file
-      {
-        return Ok(wal_file_matches_len(f, wal_len).then(|| t.items[..width].to_vec()));
-      }
-      (local_gen, wal_len)
-    };
-    let pdir = pdir_fn()?;
-    let disk_wal_len = self.root.with_dir(&pdir, false, |d| Ok(d.symlink_metadata(Path::new(WAL_FILE_NAME)).ok().filter(|m| m.is_file()).map(|m| m.len())))?.flatten();
-    if disk_wal_len != Some(expected_wal_len) {
       return Ok(None);
     }
-    let index = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+    if new_reader.is_some() {
+      let mut index = self.active.write().unwrap_or_else(PoisonError::into_inner);
+      if index.lock_reader.is_none() {
+        index.lock_reader = new_reader;
+      }
+    }
+    if let Some(ref f) = wal_file {
+      return Ok(wal_file_matches_len(f, wal_len).then_some((items, width)));
+    }
+    let pdir = pdir_fn()?;
+    let disk_wal_len = self.root.with_dir(&pdir, false, |d| Ok(d.symlink_metadata(Path::new(WAL_FILE_NAME)).ok().filter(|m| m.is_file()).map(|m| m.len())))?.flatten();
+    if disk_wal_len != Some(wal_len) {
+      return Ok(None);
+    }
+    let index = self.active.read().unwrap_or_else(PoisonError::into_inner);
     if index.local_gen != local_gen {
       return Ok(None);
     }
-    Ok(select(&index).get(key).filter(|t| t.wal_len == expected_wal_len && t.items.len() >= width).map(|t| t.items[..width].to_vec()))
+    Ok(select(&index).get(key).filter(|t| t.wal_len == wal_len && t.items.len() >= width).map(|t| (Arc::clone(&t.items), width)))
   }
   fn read_tile_file_with<V>(&self, rel: &Path, expected: usize, truncate_to: usize, codec: &TileCodec<V>) -> Result<Option<Vec<V>>, IntegrityError> {
     let Some(bytes) = self.root.read_file(rel, (codec.max_tile_bytes)(expected), codec.limit_kind)? else { return Ok(None) };
@@ -367,19 +391,20 @@ impl PosixTileStore {
       prune_legacy_below: had_legacy.then_some(tile.items.len()),
     })
   }
-  fn write_wal_append(&self, file_opt: &mut Option<File>, wal_rel: &Path, prev_len: u64, frame: &[u8]) -> Result<u64, IntegrityError> {
+  fn write_wal_append(&self, file_opt: &mut Option<Arc<File>>, wal_rel: &Path, prev_len: u64, frame: &[u8]) -> Result<u64, IntegrityError> {
     let reused = file_opt.is_some();
     if !reused {
-      *file_opt = self.root.open_wal_file(wal_rel, true)?;
+      *file_opt = self.root.open_wal_file(wal_rel, true)?.map(Arc::new);
     }
-    let f = file_opt.as_mut().ok_or_else(|| self.root.rel_err(wal_rel, std::io::Error::new(ErrorKind::NotFound, "failed to open WAL file")))?;
+    let f = file_opt.as_ref().ok_or_else(|| self.root.rel_err(wal_rel, std::io::Error::new(ErrorKind::NotFound, "failed to open WAL file")))?;
+    let mut writer: &File = f.as_ref();
     if !reused {
-      let cur_len = f.metadata().map_err(|e| self.root.rel_err(wal_rel, e))?.len();
+      let cur_len = writer.metadata().map_err(|e| self.root.rel_err(wal_rel, e))?.len();
       if cur_len != prev_len {
-        f.set_len(prev_len).map_err(|e| self.root.rel_err(wal_rel, e))?;
+        writer.set_len(prev_len).map_err(|e| self.root.rel_err(wal_rel, e))?;
       }
     }
-    f.seek(SeekFrom::Start(prev_len)).and_then(|_| f.write_all(frame)).map_err(|e| self.root.rel_err(wal_rel, e))?;
+    writer.seek(SeekFrom::Start(prev_len)).and_then(|_| writer.write_all(frame)).map_err(|e| self.root.rel_err(wal_rel, e))?;
     Ok(prev_len + frame.len() as u64)
   }
   fn append_pending_wal<K: Eq + Hash + Copy, V>(
@@ -395,8 +420,8 @@ impl PosixTileStore {
   }
   fn commit_tiles(&self, incoming_data: Vec<IncomingTile<'_, u64, LedgerEntry>>, incoming_hashes: Vec<IncomingTile<'_, (u8, u64), Blake3Hash>>) -> Result<(), IntegrityError> {
     let (_guard, mut lock_file) = (self.root.lock_stripe(fx_hash_str(&self.prefix)), self.root.lock_exclusive(&self.write_lock_rel)?);
-    let mut index = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-    let disk_gen = read_lock_gen(&mut lock_file);
+    let mut index = self.active.write().unwrap_or_else(PoisonError::into_inner);
+    let disk_gen = read_lock_gen(&lock_file);
     if disk_gen != index.local_gen {
       index.hash_tiles.clear();
       index.data_tiles.clear();
@@ -453,8 +478,13 @@ impl PosixTileStore {
     data_batch.finish(&mut index.data_tiles, &DATA_CODEC);
     hash_batch.finish(&mut index.hash_tiles, &HASH_CODEC);
     prunes.into_iter().for_each(|(pdir, w)| self.prune_superseded_partials_in(&pdir, w));
-    index.local_gen = index.local_gen.wrapping_add(1);
-    write_lock_gen(&mut lock_file, index.local_gen);
+    let next_gen = index.local_gen.wrapping_add(1);
+    if let Err(err) = write_lock_gen(&self.root, &self.write_lock_rel, &mut lock_file, next_gen) {
+      index.hash_tiles.clear();
+      index.data_tiles.clear();
+      return Err(err);
+    }
+    index.local_gen = next_gen;
     Ok(())
   }
   fn stage_tile_action<K, V>(
@@ -492,8 +522,8 @@ impl PosixTileStore {
   fn read_tile_or_active<K: Eq + Hash, V: Clone + DeserializeOwned>(
     &self, width: usize, select: impl Fn(&ActiveIndex) -> &FxHashMap<K, ActiveTile<V>>, key: &K, full_rel_fn: impl Fn() -> Result<PathBuf, IntegrityError>, codec: &TileCodec<V>,
   ) -> Result<Option<Vec<V>>, IntegrityError> {
-    if let Some(cached) = self.read_active_tile(width, select, key, || full_rel_fn().map(partial_rel_dir_for))? {
-      return Ok(Some(cached));
+    if let Some((cached, len)) = self.read_active_tile(width, select, key, || full_rel_fn().map(partial_rel_dir_for))? {
+      return Ok(Some(cached[..len].to_vec()));
     }
     let full_rel = full_rel_fn()?;
     let pdir = partial_rel_dir_for(full_rel.clone());
