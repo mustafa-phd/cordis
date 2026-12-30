@@ -435,6 +435,7 @@ struct StreamCore {
   defer_keys: Vec<Option<Cow<'static, str>>>,
   head_keys: HeadKeySet,
   head_slots: Vec<Option<()>>,
+  blocked_defer_slots: Vec<Option<()>>,
   emitted_links: LinkHeaderSet,
   link_headers: Vec<String>,
   island_emitted: bool,
@@ -466,6 +467,16 @@ impl StreamCore {
         slot_set(&mut self.head_slots, idx, ());
       }
     }
+  }
+  fn mark_blocked_defer_slots(&mut self, ids: &[u64]) {
+    for &id in ids {
+      if let Ok(idx) = slot_index(id, self.base_id) {
+        slot_set(&mut self.blocked_defer_slots, idx, ());
+      }
+    }
+  }
+  fn take_blocked_defer_slot(&mut self, id: u64) -> bool {
+    slot_index(id, self.base_id).ok().and_then(|idx| slot_take(&mut self.blocked_defer_slots, idx)).is_some()
   }
   fn synthesize_links_with(&mut self, nodes: Option<&[Html]>) {
     if !self.opts.emit_link_headers {
@@ -519,7 +530,7 @@ impl StreamCore {
         out.push_str("window.$cordisD(");
         write_js_escaped_string(key, out);
         out.push(',');
-        out.push_str(&crate::escape::escape_script_json(json));
+        write_js_escaped_string(json, out);
         out.push_str(")</script>");
       }
       Ok(DeferredPayload::Bytes(bytes)) => {

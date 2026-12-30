@@ -8037,7 +8037,7 @@ async fn wave43a_ppr_in_order_script_free_resume_does_not_require_nonce() {
   assert!(scripted_err.to_string().contains("nonce"), "unexpected scripted error: {scripted_err:?}");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
 #[tokio::test]
 async fn wave43a_deferred_island_data_streaming_and_client_runtime() {
   use cordis_ssr::{ErrorMode, RenderOptions, StreamingMode, defer_bytes, defer_json, defer_postcard, island, try_defer_json};
@@ -8128,7 +8128,7 @@ async fn wave43a_deferred_island_data_streaming_and_client_runtime() {
   let str_html = render_to_string_with_options(make_standalone(), &RenderOptions::new().with_nonce(nonce)).await.expect("render_to_string defer");
   for (label, html) in [("in_order", &io_html), ("render_to_string", &str_html)] {
     assert_eq!(html.matches("if (!window.$cordisData)").count(), 1, "{label}: DEFER_RUNTIME_BODY must be emitted exactly once:\n{html}");
-    assert!(html.contains(&format!(r#"<script nonce="{nonce}">window.$cordisD("a",123)</script>"#)), "{label}: missing json defer:\n{html}");
+    assert!(html.contains(&format!(r#"<script nonce="{nonce}">window.$cordisD("a","123")</script>"#)), "{label}: missing json defer:\n{html}");
     assert!(html.contains(&format!(r#"<script nonce="{nonce}">window.$cordisD("b","Bwg=",1)</script>"#)), "{label}: missing bytes defer:\n{html}");
   }
 
@@ -8202,11 +8202,11 @@ async fn wave43a_deferred_island_data_streaming_and_client_runtime() {
   }});
   const clobberedDoc = Object.create(FakeDoc.prototype);
   clobberedDoc.currentScript = {{ remove() {{ throw new Error('clobbered currentScript called'); }} }};
-  const deferSandbox = {{ Document: FakeDoc, document: clobberedDoc, Object, Promise, Error, Uint8Array, atob: strictAtob }};
+  const deferSandbox = {{ Document: FakeDoc, document: clobberedDoc, Object, Promise, Error, SyntaxError, JSON, Uint8Array, atob: strictAtob }};
   deferSandbox.window = deferSandbox;
   vm.createContext(deferSandbox);
   vm.runInContext(process.env.CORDIS_DEFER_JS, deferSandbox);
-  vm.runInContext('window.$cordisD("ok",{{v:1}})', deferSandbox);
+  vm.runInContext('window.$cordisD("ok","{{\\"v\\":1}}")', deferSandbox);
   assert.equal(protoCsRemoved, 2);
   assert.deepEqual(plain(await deferSandbox.window.$cordisData('ok')), {{ v: 1 }});
 }})().catch((e) => {{ console.error(e); process.exit(1); }});
@@ -8219,7 +8219,7 @@ async fn wave43a_deferred_island_data_streaming_and_client_runtime() {
   run_node_vm(&vm_test, &[("CORDIS_RUNTIME_JS", runtime_js), ("CORDIS_DEFER_JS", defer_rt_js)]);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
 #[tokio::test]
 async fn ooo_template_unified_scan_nonce_suppression_and_nested_suspense_blocking() {
   use cordis_ssr::{NoncePolicy, RenderOptions, StreamingMode, defer_json};
@@ -8298,6 +8298,214 @@ async fn ooo_template_unified_scan_nonce_suppression_and_nested_suspense_blockin
   let io_page = document("en", h("head").child(title("IO")), h("body").child(suspense(h("span").text("fb"), async { raw("<p>streamed</p>") })));
   let io_html = drain_html_stream(render_stream_with_options(io_page, io_opts)).await.expect("io no nonce");
   assert!(io_html.contains("<p>streamed</p>") && !io_html.contains("nonce="), "unexpected in-order output:\n{io_html}");
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+#[tokio::test]
+async fn deferred_json_xss_is_quoted_and_malformed_json_rejects_cleanly_in_node_vm() {
+  use cordis_ssr::{DeferredPayload, RenderOptions, StreamingMode, defer_payload};
+
+  let nonce = "x55_d3f3r_n0nc3_42";
+  let make_page = |with_island: bool| {
+    let mut body = h("body");
+    if with_island {
+      body = body.child(island("GuardIsland", vec![], None, h("div").text("ok")));
+    }
+    body = body
+      .child(defer_payload("xss1", async { DeferredPayload::Json("1);globalThis.pwned=1;//".into()) }))
+      .child(defer_payload("xss2", async { DeferredPayload::Json("alert(1)".into()) }))
+      .child(defer_payload("valid_special", async { DeferredPayload::Json(r#"{"html":"</script><!--&-->","q":"a\"b\\c","sep":"x\u2028y\u2029z"}"#.into()) }));
+    document("en", h("head").child(title("XSS Defer")), body)
+  };
+
+  let extract_scripts = |html: &str| -> Vec<String> {
+    let prefix = format!(r#"<script nonce="{nonce}">"#);
+    let mut out = Vec::new();
+    let mut scan = html;
+    while let Some(s) = scan.find(&prefix) {
+      let body_start = s + prefix.len();
+      let end = scan[body_start..].find("</script>").expect("closing script");
+      out.push(scan[body_start..body_start + end].to_owned());
+      scan = &scan[body_start + end + "</script>".len()..];
+    }
+    out
+  };
+
+  let island_html =
+    drain_html_stream(render_stream_with_options(make_page(true), RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::OutOfOrder))).await.expect("island defer xss render");
+  let standalone_html = render_to_string_with_options(make_page(false), &RenderOptions::new().with_nonce(nonce)).await.expect("standalone defer xss render");
+
+  let island_scripts = extract_scripts(&island_html);
+  let standalone_scripts = extract_scripts(&standalone_html);
+  assert_eq!(island_scripts.len(), 4, "expected island runtime + 3 payloads");
+  assert_eq!(standalone_scripts.len(), 4, "expected defer runtime + 3 payloads");
+
+  let island_payloads_json = serde_json::to_string(&island_scripts[1..]).expect("island payloads json");
+  let standalone_payloads_json = serde_json::to_string(&standalone_scripts[1..]).expect("standalone payloads json");
+
+  let vm_test = format!(
+    r#"
+(async () => {{
+  // 1. Test island_runtime.js with pre-arrival and post-arrival subscriptions.
+  let islandPreXss1 = null;
+  let islandPreValid = null;
+  let islandCsRemoved = 0;
+  const env = createIslandEnv({{
+    readyState: 'complete',
+    preIslands: {{
+      GuardIsland(el, props, meta) {{
+        islandPreXss1 = meta.deferred('xss1');
+        islandPreValid = meta.deferred('valid_special');
+      }},
+    }},
+  }});
+  env.sandbox.pwned = 0;
+  env.sandbox.globalThis = env.sandbox;
+  env.sandbox.alert = () => {{ env.sandbox.pwned = 2; }};
+  env.sandbox.document.currentScript = {{ remove() {{ islandCsRemoved++; }} }};
+  env.mount({{ 'data-cordis-island': 'GuardIsland', 'data-cordis-props': '' }});
+
+  const islandPayloads = {island_payloads_json};
+  for (const src of islandPayloads) vm.runInContext(src, env.sandbox);
+
+  assert.equal(env.sandbox.pwned, 0, 'XSS payload must not execute in island_runtime');
+  assert.equal(islandCsRemoved, 3, 'all 3 payload scripts must remove themselves in island_runtime');
+  await assert.rejects(islandPreXss1, (e) => e && e.name === 'SyntaxError');
+  await assert.rejects(env.sandbox.window.$cordisData('xss2'), (e) => e && e.name === 'SyntaxError');
+  assert.deepEqual(plain(await islandPreValid), {{
+    html: '</script><!--&-->',
+    q: 'a"b\\c',
+    sep: 'x\u2028y\u2029z',
+  }});
+
+  // 2. Test standalone defer_runtime.js with pre-arrival and post-arrival subscriptions.
+  let deferCsRemoved = 0;
+  const doc = {{ currentScript: {{ remove() {{ deferCsRemoved++; }} }} }};
+  const deferSandbox = {{
+    document: doc,
+    Object,
+    Promise,
+    Error,
+    SyntaxError,
+    JSON,
+    Uint8Array,
+    atob: strictAtob,
+    alert() {{ deferSandbox.pwned = 2; }},
+    pwned: 0,
+  }};
+  deferSandbox.window = deferSandbox;
+  deferSandbox.globalThis = deferSandbox;
+  vm.createContext(deferSandbox);
+  vm.runInContext(process.env.CORDIS_DEFER_JS, deferSandbox);
+  const deferPreXss1 = deferSandbox.window.$cordisData('xss1');
+  const deferPreValid = deferSandbox.window.$cordisData('valid_special');
+
+  const standalonePayloads = {standalone_payloads_json};
+  for (const src of standalonePayloads) vm.runInContext(src, deferSandbox);
+
+  assert.equal(deferSandbox.pwned, 0, 'XSS payload must not execute in defer_runtime');
+  assert.equal(deferCsRemoved, 4, 'runtime + 3 payload scripts must remove themselves in defer_runtime');
+  await assert.rejects(deferPreXss1, (e) => e && e.name === 'SyntaxError');
+  await assert.rejects(deferSandbox.window.$cordisData('xss2'), (e) => e && e.name === 'SyntaxError');
+  assert.deepEqual(plain(await deferPreValid), {{
+    html: '</script><!--&-->',
+    q: 'a"b\\c',
+    sep: 'x\u2028y\u2029z',
+  }});
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"#
+  );
+  run_node_vm(&vm_test, &[("CORDIS_RUNTIME_JS", &island_scripts[0]), ("CORDIS_DEFER_JS", &standalone_scripts[0])]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn buffered_and_in_order_suppress_blocked_deferred_slots_across_rawtext_and_nested_suspense() {
+  use cordis_ssr::{DeferredPayload, Html, NoncePolicy, RenderOptions, StreamingMode, defer_payload, render_to_string};
+
+  let defer_num = |k: &'static str, n: u32| defer_payload(k, async move { DeferredPayload::Json(n.to_string()) });
+  let nonce = "rawt3xt_d3f3r_n0nc3_7";
+
+  // 1. Direct deferred data inside all blocked HTML5 contexts, followed by a valid deferred slot after closing.
+  let make_direct_page = || {
+    document(
+      "en",
+      h("head").child(title("Blocked Defer Direct")).child(h("title").child(defer_num("blocked_title", 1))),
+      h("body")
+        .child(h("script").text("const ok = 1;").child(defer_num("blocked_script", 2)))
+        .child(h("style").text(".a{color:red}").child(defer_num("blocked_style", 3)))
+        .child(h("textarea").text("hello").child(defer_num("blocked_textarea", 4)))
+        .child(h("xmp").child(defer_num("blocked_xmp", 5)))
+        .child(h("iframe").child(defer_num("blocked_iframe", 6)))
+        .child(h("noembed").child(defer_num("blocked_noembed", 7)))
+        .child(h("noframes").child(defer_num("blocked_noframes", 8)))
+        .child(h("noscript").child(defer_num("blocked_noscript", 9)))
+        .child(h("svg").child(h("script").child(defer_num("blocked_svg_script", 10))))
+        .child(raw("<!-- comment "))
+        .child(defer_num("blocked_comment", 11))
+        .child(raw(" -->"))
+        .child(defer_num("allowed_after", 99))
+        .child(h("plaintext").child(defer_num("blocked_plaintext", 12))),
+    )
+  };
+
+  for (label, with_nonce) in [("with_nonce", true), ("no_nonce", false)] {
+    let base_opts = if with_nonce { RenderOptions::new().with_nonce(nonce) } else { RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled) };
+    let buf_html = render_to_string_with_options(make_direct_page(), &base_opts).await.expect("buffered direct");
+    let io_html = drain_html_stream(render_stream_with_options(make_direct_page(), base_opts.clone().with_streaming_mode(StreamingMode::InOrder))).await.expect("in_order direct");
+    let ooo_html = drain_html_stream(render_stream_with_options(make_direct_page(), base_opts.with_streaming_mode(StreamingMode::OutOfOrder))).await.expect("ooo direct");
+
+    for (mode, html) in [("buffered", &buf_html), ("in_order", &io_html), ("ooo", &ooo_html)] {
+      for blocked in [
+        "blocked_title", "blocked_script", "blocked_style", "blocked_textarea", "blocked_xmp", "blocked_iframe", "blocked_noembed", "blocked_noframes", "blocked_noscript", "blocked_svg_script",
+        "blocked_comment", "blocked_plaintext",
+      ] {
+        assert!(!html.contains(blocked), "{label}/{mode}: blocked deferred slot leaked ({blocked}):\n{html}");
+      }
+      assert!(html.contains(r#"window.$cordisD("allowed_after","99")"#), "{label}/{mode}: allowed deferred slot after closed rawtext/comment missing:\n{html}");
+    }
+  }
+
+  // 2. Document with ONLY blocked deferred slots stays synchronous (even with PerRequest + no nonce, because no script is emitted).
+  let make_only_blocked = || document("en", h("head").child(title("Only Blocked")), h("body").child(h("script").text("var x=1;").child(defer_num("never_emitted", 1))));
+  let sync_html = render_to_string(make_only_blocked()).await;
+  let sync_per_req = render_to_string_with_options(make_only_blocked(), &RenderOptions::default()).await.expect("only-blocked PerRequest without nonce must stay sync");
+  for html in [&sync_html, &sync_per_req] {
+    assert!(!html.contains("$cordisD"), "blocked deferred must emit zero scripts:\n{html}");
+    assert!(html.contains("<script>var x=1;</script>"), "script body corrupted:\n{html}");
+  }
+
+  // 3. Async Html::Suspense inside <script>, <textarea>, <noscript>, and raw comment resolving to Html::DeferredData in InOrder and buffered modes.
+  let make_nested_suspense = || {
+    document(
+      "en",
+      h("head").child(title("Nested Suspense Defer")),
+      h("body")
+        .child(h("script").child(suspense(h("span").text("fb_s"), async move { fragment([Html::Text("const s = 1;".into()), defer_num("nested_script_defer", 1)]) })))
+        .child(h("textarea").child(suspense(h("span").text("fb_t"), async move { fragment([Html::Text("ta_text".into()), defer_num("nested_ta_defer", 2)]) })))
+        .child(h("noscript").child(suspense(h("span").text("fb_n"), async move { fragment([h("p").text("ns_text"), defer_num("nested_ns_defer", 3)]) })))
+        .child(raw("<!-- "))
+        .child(suspense(h("span").text("fb_c"), async move { fragment([Html::Text("comment_text".into()), defer_num("nested_comment_defer", 4)]) }))
+        .child(raw(" -->"))
+        .child(suspense(h("span").text("fb_ok"), async move { fragment([h("p").text("ok_body"), defer_num("nested_allowed_defer", 55)]) })),
+    )
+  };
+
+  for (label, with_nonce) in [("with_nonce", true), ("no_nonce", false)] {
+    let opts = if with_nonce { RenderOptions::new().with_nonce(nonce) } else { RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled) };
+    let io_html = drain_html_stream(render_stream_with_options(make_nested_suspense(), opts.clone().with_streaming_mode(StreamingMode::InOrder))).await.expect("in_order nested suspense");
+    let buf_html = render_to_string_with_options(make_nested_suspense(), &opts).await.expect("buffered nested suspense");
+    for (mode, html) in [("in_order", &io_html), ("buffered", &buf_html)] {
+      assert!(html.contains("const s = 1;"), "{label}/{mode}: missing resolved script suspense text:\n{html}");
+      assert!(html.contains("ta_text"), "{label}/{mode}: missing resolved textarea suspense text:\n{html}");
+      assert!(html.contains("ns_text"), "{label}/{mode}: missing resolved noscript suspense text:\n{html}");
+      assert!(html.contains("comment_text"), "{label}/{mode}: missing resolved comment suspense text:\n{html}");
+      for blocked in ["nested_script_defer", "nested_ta_defer", "nested_ns_defer", "nested_comment_defer"] {
+        assert!(!html.contains(blocked), "{label}/{mode}: nested suspense deferred leaked ({blocked}):\n{html}");
+      }
+      assert!(html.contains(r#"window.$cordisD("nested_allowed_defer","55")"#), "{label}/{mode}: allowed nested suspense deferred missing:\n{html}");
+    }
+  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

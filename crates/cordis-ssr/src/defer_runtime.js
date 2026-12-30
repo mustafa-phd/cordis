@@ -15,7 +15,19 @@ if (!window.$cordisData) {
       return b
     }
     window.$cordisD = function (k, v, bin) {
-      const val = bin ? dec(v) : v
+      let val
+      try {
+        val = bin ? dec(v) : JSON.parse(v)
+      } catch (err) {
+        d[k] = { s: 2, e: err }
+        const e = p[k]
+        if (e) {
+          delete p[k]
+          e.j(err)
+        }
+        rm()
+        return
+      }
       d[k] = { s: 1, v: val }
       const e = p[k]
       if (e) {
@@ -40,11 +52,11 @@ if (!window.$cordisData) {
       const wait = p[k]
       if (wait) return wait.p
       let r, j
-      const pr = new Promise(function (res, rej) {
-        r = res
-        j = rej
+      const pr = new Promise(function (resolve, reject) {
+        r = resolve
+        j = reject
       })
-      p[k] = { p: pr, r: r, j: j }
+      p[k] = { p: pr, r, j }
       return pr
     }
     rm()

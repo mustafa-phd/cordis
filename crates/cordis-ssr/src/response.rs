@@ -613,14 +613,20 @@ impl RenderOptions {
       .filter(|(k, _)| !has_header(k))
       .for_each(|(k, v)| set_header(k, v));
   }
-  pub fn try_for_request_with<F: FnOnce() -> Result<String, SsrError>>(&self, gen_nonce: F) -> Result<Self, SsrError> {
-    let nonce = match self.nonce_policy {
-      NoncePolicy::Disabled => None,
+  pub fn try_resolve_nonce(&self) -> Result<Option<String>, SsrError> {
+    if let Some(g) = &self.nonce_generator { self.try_resolve_nonce_with(&***g) } else { self.try_resolve_nonce_with(try_generate_csp_nonce) }
+  }
+  pub fn try_resolve_nonce_with<F: FnOnce() -> Result<String, SsrError>>(&self, gen_nonce: F) -> Result<Option<String>, SsrError> {
+    match self.nonce_policy {
+      NoncePolicy::Disabled => Ok(None),
       NoncePolicy::PerRequest => match gen_nonce()? {
-        n if is_valid_csp_nonce(&n) => Some(n),
-        n => return Err(SsrError::from(if n.is_empty() { "CSP nonce generator returned empty nonce" } else { "CSP nonce generator returned invalid nonce" })),
+        n if is_valid_csp_nonce(&n) => Ok(Some(n)),
+        n => Err(SsrError::from(if n.is_empty() { "CSP nonce generator returned empty nonce" } else { "CSP nonce generator returned invalid nonce" })),
       },
-    };
+    }
+  }
+  pub fn try_for_request_with<F: FnOnce() -> Result<String, SsrError>>(&self, gen_nonce: F) -> Result<Self, SsrError> {
+    let nonce = self.try_resolve_nonce_with(gen_nonce)?;
     Ok(Self { response: ResponseMeta::new(), nonce, ..self.clone() })
   }
 }
