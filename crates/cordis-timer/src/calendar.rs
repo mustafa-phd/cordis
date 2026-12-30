@@ -369,7 +369,20 @@ impl ExclusionCalendar {
 
     let ts_sec = div_euclid_pos(ts_ms, 1_000);
     if self.excluded_weekdays != 0 || !self.holidays.is_empty() || !self.daily_windows.is_empty() {
+      #[cfg(feature = "cron-tz")]
+      let seg = self.timezone.segment_at_utc(ts_sec);
+      #[cfg(feature = "cron-tz")]
+      let off_secs = seg.map_or_else(|| self.offset_at_utc(ts_sec), |s| s.2);
+      #[cfg(not(feature = "cron-tz"))]
       let off_secs = self.offset_at_utc(ts_sec);
+      #[cfg(feature = "cron-tz")]
+      let fallback_end_ms = seg.filter(|s| s.4 < s.2).and_then(|s| s.1.checked_mul(1_000)).filter(|&s1_ms| s1_ms > ts_ms);
+      let clamp_end = |target_local_ms: i64| -> Option<i64> {
+        let end_ms = self.local_to_utc_ms(target_local_ms, off_secs, ts_ms)?;
+        #[cfg(feature = "cron-tz")]
+        let end_ms = fallback_end_ms.map_or(end_ms, |s1_ms| end_ms.min(s1_ms));
+        Some(end_ms)
+      };
       let local_ms = ts_ms.checked_add(i64::from(off_secs) * 1_000)?;
       let local_day = div_euclid_pos(local_ms, MS_PER_DAY);
 
@@ -380,7 +393,7 @@ impl ExclusionCalendar {
           ret_if!(allowed == 0, Some(i64::MAX));
           let delta_days = i64::from(((u32::from(allowed) | (u32::from(allowed) << 7)) >> (dow + 1)).trailing_zeros()) + 1;
           let target_local_ms = local_day.checked_add(delta_days)?.checked_mul(MS_PER_DAY)?;
-          return self.local_to_utc_ms(target_local_ms, off_secs, ts_ms);
+          return clamp_end(target_local_ms);
         }
       }
 
@@ -400,7 +413,7 @@ impl ExclusionCalendar {
         }
         let end_day = self.holidays[lo - 1].checked_add(1)?;
         let target_local_ms = end_day.checked_mul(MS_PER_DAY)?;
-        return self.local_to_utc_ms(target_local_ms, off_secs, ts_ms);
+        return clamp_end(target_local_ms);
       }
 
       if !self.daily_windows.is_empty() {
@@ -410,7 +423,7 @@ impl ExclusionCalendar {
           let win_end = self.daily_windows[idx - 1].1;
           ret_if!(win_end == SECS_PER_DAY_U32 && self.daily_windows[0] == (0, SECS_PER_DAY_U32), Some(i64::MAX));
           let target_local_ms = local_day.checked_mul(MS_PER_DAY)?.checked_add(i64::from(win_end) * 1_000)?;
-          return self.local_to_utc_ms(target_local_ms, off_secs, ts_ms);
+          return clamp_end(target_local_ms);
         }
       }
     }
