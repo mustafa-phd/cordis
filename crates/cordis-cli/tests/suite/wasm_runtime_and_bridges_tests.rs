@@ -811,7 +811,7 @@ crate::common::mt_test!(server_bridge_streams_over_1mib_inbound_response_from_wa
   let registry = ServerRouteRegistry::new();
   registry.attach_http_bridge(WasmHttpBridge::new(server.clone())).unwrap();
   let _svc_guard = ctx.provide_named(SERVICE_SERVER, Arc::new(server_rpc_service(registry.clone()))).unwrap();
-  let loader = crate::common::allow_unsigned_loader_with_limits(WasmResourceLimits { max_payload_bytes: MAX_PAYLOAD, ..Default::default() });
+  let loader = crate::common::allow_unsigned_loader_with_limits(WasmResourceLimits { max_payload_bytes: MAX_PAYLOAD, ..Default::default() }).with_allowed_inject([SERVICE_SERVER]);
   let fiber = crate::common::mount_wasm_bytes(&ctx, &loader, "streaming-route-plugin", wasm, &[SERVICE_SERVER]).await;
   let http = Http::register(&ctx, HttpConfig::default()).unwrap();
   let resp = http.get(format!("{}/stream-large", server.public_url())).allow_loopback(true).block_private_ips(false).send().await.unwrap();
@@ -1511,7 +1511,7 @@ crate::common::mt_test!(server_bridge_enforces_quotas_fiber_disposal_and_inbound
   let live_reg = ServerRouteRegistry::new();
   live_reg.attach_http_bridge(WasmHttpBridge::new(server.clone())).unwrap();
   let _guard = ctx.provide_named(SERVICE_SERVER, Arc::new(server_rpc_service(live_reg.clone()))).unwrap();
-  let loader = crate::common::allow_unsigned_loader_with_limits(WasmResourceLimits { max_payload_bytes: 256, ..Default::default() });
+  let loader = crate::common::allow_unsigned_loader_with_limits(WasmResourceLimits { max_payload_bytes: 256, ..Default::default() }).with_allowed_inject([SERVICE_SERVER]);
   let fiber = crate::common::mount_wasm_bytes(&ctx, &loader, "echo-plugin", wasm, &[SERVICE_SERVER]).await;
   assert_eq!(live_reg.route_count(), 1);
   let http = Http::register(&ctx, HttpConfig::default()).unwrap();
@@ -1799,7 +1799,7 @@ async fn ssr_bridge_rejects_reentrant_render_fragment_immediately() {
   let ctx = Context::new();
   let (bridge, rpc) = crate::common::ssr_rpc_pair();
   let _prov = ctx.provide_named(SERVICE_SSR, Arc::new(rpc.clone())).unwrap();
-  let loader = crate::common::allow_unsigned_loader_with_limits(WasmResourceLimits::default());
+  let loader = crate::common::allow_unsigned_loader_with_limits(WasmResourceLimits::default()).with_allowed_inject([SERVICE_SSR]);
   let leaf_obs = cordis_package_wasm::WasmPluginObserver::new();
   let reg_outer = encode_postcard(&RegisterSlotProviderRequest { slot_name: "slot_outer".into(), priority: 0, source: SlotProviderSource::Event("render".into()) }).unwrap();
   let reg_leaf = encode_postcard(&RegisterSlotProviderRequest { slot_name: "slot_leaf".into(), priority: 0, source: SlotProviderSource::Event("render".into()) }).unwrap();
@@ -3172,7 +3172,7 @@ async fn ssr_template_routes_wire_real_wasm_head_hooks_slot_providers_and_restor
   }
 
   // Phase 2: Mount real WASM head-hook & slot-provider plugins via std:ssr RPC bridge.
-  let loader = crate::common::allow_unsigned_loader_with_limits(WasmResourceLimits::default());
+  let loader = crate::common::allow_unsigned_loader_with_limits(WasmResourceLimits::default()).with_allowed_inject([SERVICE_SSR]);
   let reg_head = encode_postcard(&RegisterHeadHookRequest { priority: 0, event_name: "head".into() }).unwrap();
   let head_resp = encode_postcard(&vec![
     SsrHeadElement::Meta { name: "description".into(), content: "wasm-head & <ok>".into() },
