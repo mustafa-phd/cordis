@@ -27,13 +27,10 @@ pub(super) const LEASE_SHARDS: usize = 16;
 pub(super) struct PaddedLease<T>(pub(super) T);
 
 static NEXT_LEASE_SHARD: AtomicUsize = AtomicUsize::new(0);
-thread_local! {
-  static LEASE_SHARD: usize = NEXT_LEASE_SHARD.fetch_add(1, Ordering::Relaxed) & (LEASE_SHARDS - 1);
-}
 
 #[inline(always)]
-pub(super) fn tls_lease_shard() -> usize {
-  LEASE_SHARD.try_with(|&s| s).unwrap_or(0)
+pub(super) fn next_lease_shard() -> usize {
+  NEXT_LEASE_SHARD.fetch_add(1, Ordering::Relaxed) & (LEASE_SHARDS - 1)
 }
 
 type ContextLeaseTable = OnceLock<Box<[Arc<PaddedLease<Context>>; LEASE_SHARDS]>>;
@@ -150,17 +147,24 @@ impl Context {
       leases: Some(Arc::new(OnceLock::new())),
     }
   }
+  #[cold]
+  #[inline(never)]
+  fn clone_leased_init(&self, table: &ContextLeaseTable, shard: usize) -> crate::service::ScopedContext {
+    let shards = table.get_or_init(|| {
+      let base = Context { inner: Arc::clone(&self.inner), leases: None };
+      Box::new(std::array::from_fn(|_| Arc::new(PaddedLease(base.clone()))))
+    });
+    crate::service::ScopedContext::Leased(Arc::clone(&shards[shard]))
+  }
   #[inline(always)]
-  pub(super) fn clone_leased(&self) -> crate::service::ScopedContext {
+  pub(super) fn clone_leased_with_shard(&self, shard: usize) -> crate::service::ScopedContext {
     if let Some(table) = &self.leases {
-      let shards = table.get_or_init(|| {
-        let base = Context { inner: Arc::clone(&self.inner), leases: None };
-        Box::new(std::array::from_fn(|_| Arc::new(PaddedLease(base.clone()))))
-      });
-      crate::service::ScopedContext::Leased(Arc::clone(&shards[tls_lease_shard()]))
-    } else {
-      crate::service::ScopedContext::Direct(self.clone())
+      if let Some(shards) = table.get() {
+        return crate::service::ScopedContext::Leased(Arc::clone(&shards[shard]));
+      }
+      return self.clone_leased_init(table, shard);
     }
+    crate::service::ScopedContext::Direct(self.clone())
   }
   pub fn fiber_context(&self, fiber: &Fiber) -> Option<Context> {
     (self.inner.is_root_admin && fiber.same_runtime(&self.inner.root)).then(|| fiber.ctx())
@@ -221,6 +225,14 @@ impl Context {
       i.scope = i.scope.child();
       i.scoped_instances = Some(Arc::new(ScopeStore::new()));
     })
+  }
+  #[inline(always)]
+  pub(super) fn without_leases(&self) -> Self {
+    Self { inner: Arc::clone(&self.inner), leases: None }
+  }
+  #[inline(always)]
+  pub(super) fn inner_ptr(&self) -> usize {
+    Arc::as_ptr(&self.inner) as usize
   }
   pub fn ptr_eq(&self, other: &Context) -> bool {
     Arc::ptr_eq(&self.inner, &other.inner)

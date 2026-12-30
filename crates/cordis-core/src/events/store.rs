@@ -6,13 +6,12 @@ use super::{
 use crate::{
   fiber::{Disposable, EffectEntry},
   utils::{
-    AbortSubscription, CachePadded, CoreError, DirtyKeys, FastBuildHasher, FastMap, IdPath, SingleOrMap, catch_sync,
+    AbortSubscription, CachePadded, CoreError, DirtyKeys, FastBuildHasher, FastMap, IdPath, SingleOrMap,
     chain::{Chain, Key},
     lock::lock,
   },
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
-use futures_util::future::{BoxFuture, ready};
 use std::{
   any::{Any, TypeId, type_name},
   collections::BTreeMap,
@@ -55,7 +54,7 @@ pub(crate) struct HookEntry {
   pub(super) priority: i32,
   pub(super) id: u64,
   pub(super) fiber_id: u64,
-  pub(super) slot: OnceLock<HookSlot>,
+  pub(super) slot: HookSlot,
   pub(super) disposable: OnceLock<Weak<EffectEntry>>,
   pub(super) abort_sub: OnceLock<Box<Mutex<Option<AbortSubscription>>>>,
   pub(super) scope: Scope,
@@ -97,7 +96,7 @@ impl HookEntry {
     is_alive() -> bool => |s| s.state.load(Ordering::Acquire) != STATE_DEAD;
     to_skipped(event: &str, reason: SkipReason) -> SkippedListener => |s| hook_meta!(s, event => SkippedListener { reason });
     to_trace(event: &str, duration: Duration, stopped_propagation: bool, error: Option<String>) -> ListenerTrace => |s| hook_meta!(s, event => ListenerTrace { duration, stopped_propagation, error });
-    to_info(fallback_name: &str, matches_scope: bool) -> ListenerInfo => |s| { let ev = match s.slot.get() { Some(HookSlot::Wildcard(wk, _)) => wk.as_str(), _ => fallback_name }; hook_meta!(s, ev => ListenerInfo { global: s.global, once: s.once, remaining_calls: s.capped.then(|| s.state.load(Ordering::Acquire)), matches_scope, payload_type: s.payload_name.to_owned(), output_type: s.output_name.to_owned() }) };
+    to_info(fallback_name: &str, matches_scope: bool) -> ListenerInfo => |s| { let ev = match &s.slot { HookSlot::Wildcard(wk, _) => wk.as_str(), _ => fallback_name }; hook_meta!(s, ev => ListenerInfo { global: s.global, once: s.once, remaining_calls: s.capped.then(|| s.state.load(Ordering::Acquire)), matches_scope, payload_type: s.payload_name.to_owned(), output_type: s.output_name.to_owned() }) };
   );
   #[inline(always)]
   pub(super) fn allows_payload<P: 'static>(&self, payload: &P) -> bool {
@@ -173,121 +172,6 @@ pub(super) fn merge_by_priority_filtered(exact: &[Arc<HookEntry>], wild: &[Arc<H
   merged.extend(exact[i..].iter().cloned());
   Some(Arc::from(merged))
 }
-pub(super) type CascadeCalled = Result<AtomicU64, Box<[AtomicBool]>>;
-#[inline]
-pub(super) fn new_cascade_called(len: usize) -> CascadeCalled {
-  if len <= 64 { Ok(AtomicU64::new(0)) } else { Err((0..len).map(|_| AtomicBool::new(false)).collect()) }
-}
-#[inline]
-pub(super) fn cascade_mark_dup<O: Send + 'static>(called: &CascadeCalled, idx: usize, name: &'static str) -> Option<BoxFuture<'static, Result<O, CoreError>>> {
-  let dup = idx > 0
-    && match called {
-      Ok(b) => (b.fetch_or(1u64 << (idx - 1), Ordering::AcqRel) & (1u64 << (idx - 1))) != 0,
-      Err(a) => a[idx - 1].swap(true, Ordering::AcqRel),
-    };
-  dup.then(|| Box::pin(ready(Err(CoreError::custom(format!("{name} next() called multiple times"))))) as BoxFuture<'static, _>)
-}
-#[inline]
-pub(super) fn cascade_invoke_inner<O: Send + 'static, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static>(
-  name: &'static str, inner_fn: Option<F>,
-) -> BoxFuture<'static, Result<O, CoreError>> {
-  inner_fn.map_or_else(
-    || Box::pin(ready(Err(CoreError::custom(format!("{name} inner already consumed"))))) as BoxFuture<'static, _>,
-    |f| catch_sync(name, || Ok(f())).unwrap_or_else(|e| Box::pin(ready(Err(e)))),
-  )
-}
-pub(super) struct CascadeState<L, O, R, F>(
-  pub(super) Arc<[L]>,
-  pub(super) &'static str,
-  pub(super) R,
-  pub(super) Mutex<Option<F>>,
-  pub(super) CascadeCalled,
-  pub(super) std::marker::PhantomData<fn() -> O>,
-);
-pub(super) fn cascade_step<
-  L: Send + Sync + 'static,
-  O: Send + 'static,
-  R: Fn(&L, &dyn Fn() -> AsyncNext<O>) -> Option<BoxFuture<'static, Result<O, CoreError>>> + Send + Sync + 'static,
-  F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static,
->(
-  state: Arc<CascadeState<L, O, R, F>>, idx: usize,
-) -> BoxFuture<'static, Result<O, CoreError>> {
-  if let Some(err) = cascade_mark_dup(&state.4, idx, state.1) {
-    return err;
-  }
-  for (off, layer) in state.0[idx..].iter().enumerate() {
-    let next_idx = idx + off + 1;
-    let make_next = || -> AsyncNext<O> {
-      let st = Arc::clone(&state);
-      Arc::new(move || cascade_step(Arc::clone(&st), next_idx))
-    };
-    if let Some(fut) = (state.2)(layer, &make_next) {
-      return fut;
-    }
-  }
-  let name = state.1;
-  let inner_fn = Arc::try_unwrap(state).map_or_else(|s| lock(&s.3).take(), |o| crate::utils::lock::into_inner(o.3));
-  cascade_invoke_inner(name, inner_fn)
-}
-pub(crate) fn run_cascade<
-  L: Send + Sync + 'static,
-  O: Send + 'static,
-  R: Fn(&L, &dyn Fn() -> AsyncNext<O>) -> Option<BoxFuture<'static, Result<O, CoreError>>> + Send + Sync + 'static,
-  F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static,
->(
-  layers: Arc<[L]>, name: &'static str, run: R, inner: F,
-) -> BoxFuture<'static, Result<O, CoreError>> {
-  let called = new_cascade_called(layers.len());
-  cascade_step(Arc::new(CascadeState(layers, name, run, Mutex::new(Some(inner)), called, std::marker::PhantomData)), 0)
-}
-pub(super) struct FastCascadeState<P, O, F> {
-  pub(super) snap: Arc<HookSnap>,
-  pub(super) payload: Arc<P>,
-  pub(super) scope: Option<Scope>,
-  pub(super) name: &'static str,
-  pub(super) inner: Mutex<Option<F>>,
-  pub(super) called: CascadeCalled,
-  pub(super) _out: std::marker::PhantomData<fn() -> O>,
-}
-fn fast_cascade_step_inner<P: Send + Sync + 'static, O: Send + 'static, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static>(
-  state: &Arc<FastCascadeState<P, O, F>>, idx: usize,
-) -> Option<BoxFuture<'static, Result<O, CoreError>>> {
-  if let Some(err) = cascade_mark_dup(&state.called, idx, state.name) {
-    return Some(err);
-  }
-  let entries = &state.snap.entries;
-  if idx >= entries.len() {
-    return None;
-  }
-  let slice = state.snap.fast.as_ref()?.downcast_ref::<FastCascade<P, O>>()?.as_slice();
-  let target_scope = state.scope.as_ref().map(|sc| sc.0.as_slice());
-  let check_err_report = TypeId::of::<P>() == TypeId::of::<FiberErrorReport>();
-  for (off, f) in slice[idx..].iter().enumerate() {
-    let cur_idx = idx + off;
-    if let Some(sc) = target_scope
-      && !scope_tag_matches(state.snap.cold.scopes[cur_idx], sc)
-    {
-      continue;
-    }
-    if (check_err_report && !entries[cur_idx].allows_payload(&*state.payload)) || !entries[cur_idx].is_alive() {
-      continue;
-    }
-    let next_idx = cur_idx + 1;
-    let st = Arc::clone(state);
-    let next: AsyncNext<O> = Arc::new(move || fast_cascade_step_inner(&st, next_idx).unwrap_or_else(|| cascade_invoke_inner(st.name, lock(&st.inner).take())));
-    return Some(f(Arc::clone(&state.payload), next));
-  }
-  None
-}
-pub(super) fn fast_cascade_step<P: Send + Sync + 'static, O: Send + 'static, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static>(
-  state: Arc<FastCascadeState<P, O, F>>, idx: usize,
-) -> BoxFuture<'static, Result<O, CoreError>> {
-  fast_cascade_step_inner(&state, idx).unwrap_or_else(|| {
-    let name = state.name;
-    let inner_fn = Arc::try_unwrap(state).map_or_else(|s| lock(&s.inner).take(), |o| crate::utils::lock::into_inner(o.inner));
-    cascade_invoke_inner(name, inner_fn)
-  })
-}
 
 #[derive(Default)]
 pub(super) enum TopicBuckets {
@@ -318,16 +202,21 @@ impl TopicBuckets {
       Self::One(..) => {
         if let Self::One(p0, e0) = std::mem::take(self) {
           let mut m = BTreeMap::<i32, Chain<Arc<HookEntry>>>::new();
-          let k0 = m.entry(p0).or_default().push_back(Arc::clone(&e0));
-          e0.chain_key.store(k0.to_raw(), Ordering::Release);
+          let c0 = m.entry(p0).or_default();
+          let k0 = c0.push_back(e0);
+          if let Some(e) = c0.get(k0) {
+            e.chain_key.store(k0.to_raw(), Ordering::Release);
+          }
           *self = Self::Multi(1, m);
           self.insert(priority, entry, prepend);
         }
       }
       Self::Multi(n, m) => {
-        let (c, e_ref) = (m.entry(priority).or_default(), Arc::clone(&entry));
+        let c = m.entry(priority).or_default();
         let key = if prepend { c.push_front(entry) } else { c.push_back(entry) };
-        e_ref.chain_key.store(key.to_raw(), Ordering::Release);
+        if let Some(e) = c.get(key) {
+          e.chain_key.store(key.to_raw(), Ordering::Release);
+        }
         *n += 1;
       }
     }
@@ -586,9 +475,12 @@ impl EventShard {
         let cur = self.snap.load_full();
         let (next, next_fast) = match &*cur {
           ShardSnap::Empty | ShardSnap::Dirty | ShardSnap::Single(..) if pending.len() == 1 && buckets.len() == 1 => {
-            let b = buckets.get_mut(pending[0]).unwrap();
-            let single = Arc::new(build_hook_snap(pending[0], &b.buckets, &self.dispose_epoch));
-            (b.in_snap = true, b.slot = None, (Arc::new(ShardSnap::Single(Arc::clone(&single))), Some(single))).2
+            if let Some(b) = buckets.get_mut(pending[0]) {
+              let single = Arc::new(build_hook_snap(pending[0], &b.buckets, &self.dispose_epoch));
+              (b.in_snap = true, b.slot = None, (Arc::new(ShardSnap::Single(Arc::clone(&single))), Some(single))).2
+            } else {
+              (Arc::clone(&EMPTY_SHARD_SNAP), None)
+            }
           }
           _ => {
             let mut map = match &*cur {
@@ -677,10 +569,12 @@ impl EventShard {
       }),
     }
   }
-  pub(super) fn insert(&self, nh: u64, name: &'static str, priority: i32, entry: Arc<HookEntry>, prepend: bool, max_guard: Option<(usize, u64)>) -> Option<usize> {
-    _ = entry.slot.set(HookSlot::Exact(nh, name, priority));
+  pub(super) fn insert(&self, name: &'static str, priority: i32, entry: Arc<HookEntry>, prepend: bool, max_guard: Option<(usize, u64)>) -> Option<usize> {
     let (warn, old_fast) = {
       let mut st = lock(&self.state);
+      if !entry.is_alive() {
+        return None;
+      }
       if let Some(b) = st.buckets.get_mut(name) {
         b.buckets.insert(priority, entry, prepend);
         let warn = max_guard.and_then(|(max, gen_id)| {
@@ -738,6 +632,7 @@ impl EventShard {
         rem.push(name);
       } else {
         b.in_snap = false;
+        *has_snap = false;
         _ = pending_keys.insert(name, ());
         self.pending_inserts.store(true, Ordering::Release);
         drops.0.extend(self.fast_single.swap(None));

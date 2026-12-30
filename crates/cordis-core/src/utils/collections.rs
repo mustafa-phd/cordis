@@ -231,20 +231,20 @@ impl<K: Eq + Hash, V, M: MapStore<K, V>> SingleOrMap<K, V, M> {
       Self::Map(m) => m.map_ref().get(key),
     }
   }
-  fn promote_to_map(&mut self) -> &mut FastMap<K, V> {
+  fn insert_promoted(&mut self, key: K, val: V) -> Option<V> {
+    let mut m = FastMap::with_capacity_and_hasher(4, FastBuildHasher::default());
     if let Self::Single(k0, v0) = std::mem::replace(self, Self::Empty) {
-      let mut m = FastMap::with_capacity_and_hasher(4, FastBuildHasher::default());
       m.insert(k0, v0);
-      *self = Self::Map(M::from_map(m));
     }
-    let Self::Map(m) = self else { unreachable!() };
-    m.map_mut()
+    let prev = m.insert(key, val);
+    *self = Self::Map(M::from_map(m));
+    prev
   }
   pub(crate) fn insert(&mut self, key: K, val: V) -> Option<V> {
     match self {
       Self::Empty => (*self = Self::Single(key, val), None).1,
       Self::Single(k, v) if *k == key => Some(std::mem::replace(v, val)),
-      Self::Single(..) => self.promote_to_map().insert(key, val),
+      Self::Single(..) => self.insert_promoted(key, val),
       Self::Map(m) => m.map_mut().insert(key, val),
     }
   }
@@ -271,19 +271,28 @@ impl<K: Eq + Hash, V> SingleOrMap<K, V> {
       Self::Map(m) => m.get_mut(key),
     }
   }
-  pub(crate) fn entry_or_default(&mut self, key: K) -> &mut V
+  pub(crate) fn with_entry_or_default<R>(&mut self, key: K, f: impl FnOnce(&mut V) -> R) -> R
   where
     V: Default,
   {
     match self {
       Self::Empty => {
-        *self = Self::Single(key, V::default());
-        let Self::Single(_, v) = self else { unreachable!() };
-        v
+        let mut v = V::default();
+        let r = f(&mut v);
+        *self = Self::Single(key, v);
+        r
       }
-      Self::Single(k, _) if *k != key => self.promote_to_map().entry(key).or_default(),
-      Self::Single(_, v) => v,
-      Self::Map(m) => m.entry(key).or_default(),
+      Self::Single(k, v) if *k == key => f(v),
+      Self::Single(..) => {
+        let mut m = FastMap::with_capacity_and_hasher(4, FastBuildHasher::default());
+        if let Self::Single(k0, v0) = std::mem::replace(self, Self::Empty) {
+          m.insert(k0, v0);
+        }
+        let r = f(m.entry(key).or_default());
+        *self = Self::Map(m);
+        r
+      }
+      Self::Map(m) => f(m.entry(key).or_default()),
     }
   }
   pub(crate) fn remove<Q: ?Sized + Eq + Hash>(&mut self, key: &Q) -> Option<V>
@@ -363,7 +372,7 @@ impl<V> RealmMap<V> {
     self.0 = SingleOrMap::Empty;
   }
   pub(crate) fn insert(&mut self, name: Arc<str>, realm: RealmId, value: V) -> Option<V> {
-    self.0.entry_or_default(name).insert(realm, value)
+    self.0.with_entry_or_default(name, |sl| sl.insert(realm, value))
   }
   pub(crate) fn retain(&mut self, mut f: impl FnMut(&V) -> bool) {
     self.0.retain_kv_mut(|_, sl| sl.retain_kv_mut(|_, v| f(v)));
@@ -376,11 +385,11 @@ impl<V> RealmMap<V> {
     }
     v
   }
-  pub(crate) fn entry_or_default(&mut self, name: Arc<str>, realm: RealmId) -> &mut V
+  pub(crate) fn with_entry_or_default<R>(&mut self, name: Arc<str>, realm: RealmId, f: impl FnOnce(&mut V) -> R) -> R
   where
     V: Default,
   {
-    self.0.entry_or_default(name).entry_or_default(realm)
+    self.0.with_entry_or_default(name, |sl| sl.with_entry_or_default(realm, f))
   }
   pub(crate) fn into_values(self) -> impl Iterator<Item = V> {
     self.0.into_values().flat_map(SingleOrMap::into_values)

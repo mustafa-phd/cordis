@@ -1,4 +1,5 @@
 mod disposable;
+mod driver;
 mod lifecycle;
 mod state;
 

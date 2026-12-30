@@ -1,3 +1,4 @@
+mod alias;
 mod init;
 mod registry;
 mod resolve;
@@ -100,19 +101,29 @@ impl ScopedContext {
   }
 }
 
-pub struct Scoped<T: ?Sized> {
-  service: ScopedService<T>,
-  use_site: ScopedContext,
-  caller: Option<Context>,
+pub(super) struct CombinedLease<T: ?Sized> {
+  pub(super) service: Arc<T>,
+  pub(super) use_site: Context,
 }
+
+enum ScopedRepr<T: ?Sized> {
+  Combined(Arc<PaddedLease<CombinedLease<T>>>),
+  Split { service: ScopedService<T>, use_site: ScopedContext },
+}
+
+pub struct Scoped<T: ?Sized>(ScopedRepr<T>);
 impl<T: ?Sized> Clone for Scoped<T> {
+  #[inline]
   fn clone(&self) -> Self {
-    Self { service: self.service.clone(), use_site: self.use_site.clone(), caller: self.caller.clone() }
+    Self(match &self.0 {
+      ScopedRepr::Combined(c) => ScopedRepr::Combined(Arc::clone(c)),
+      ScopedRepr::Split { service, use_site } => ScopedRepr::Split { service: service.clone(), use_site: use_site.clone() },
+    })
   }
 }
 impl<T: Service> Scoped<T> {
   pub fn resolve_intercept(&self) -> T::Metadata {
-    self.inner().resolve_intercept_with_caller(self.use_site.as_context(), Some(self.caller()))
+    self.inner().resolve_intercept_with_caller(self.use_site(), Some(self.caller()))
   }
 }
 impl<T: CallableService> Scoped<T> {
@@ -129,36 +140,52 @@ impl<T: ?Sized> Deref for Scoped<T> {
 }
 impl<T: ?Sized> fmt::Debug for Scoped<T> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("Scoped").field("service", &type_name::<T>()).field("use_site", self.use_site.as_context()).field("caller", self.caller()).finish()
+    f.debug_struct("Scoped").field("service", &type_name::<T>()).field("use_site", self.use_site()).field("caller", self.caller()).finish()
   }
 }
 impl<T: ?Sized> Scoped<T> {
   #[inline(always)]
   pub(super) fn from_direct(service: Arc<T>, use_site: Context) -> Self {
-    Self { service: ScopedService::Direct(service), use_site: ScopedContext::Direct(use_site), caller: None }
+    Self(ScopedRepr::Split { service: ScopedService::Direct(service), use_site: ScopedContext::Direct(use_site) })
   }
   #[inline(always)]
   pub(super) fn from_leased(service: Arc<PaddedLease<Arc<T>>>, use_site: ScopedContext) -> Self {
-    Self { service: ScopedService::Leased(service), use_site, caller: None }
+    Self(ScopedRepr::Split { service: ScopedService::Leased(service), use_site })
+  }
+  #[inline(always)]
+  pub(super) fn from_combined(combined: Arc<PaddedLease<CombinedLease<T>>>) -> Self {
+    Self(ScopedRepr::Combined(combined))
+  }
+  #[inline(always)]
+  fn use_site(&self) -> &Context {
+    match &self.0 {
+      ScopedRepr::Combined(c) => &c.0.use_site,
+      ScopedRepr::Split { use_site, .. } => use_site.as_context(),
+    }
   }
   pub fn into_inner(self) -> Arc<T> {
-    match self.service {
-      ScopedService::Direct(a) => a,
-      ScopedService::Leased(l) => Arc::clone(&l.0),
+    match self.0 {
+      ScopedRepr::Combined(c) => Arc::clone(&c.0.service),
+      ScopedRepr::Split { service: ScopedService::Direct(a), .. } => a,
+      ScopedRepr::Split { service: ScopedService::Leased(l), .. } => Arc::clone(&l.0),
     }
   }
   #[inline(always)]
   pub fn inner(&self) -> &Arc<T> {
-    match &self.service {
-      ScopedService::Direct(a) => a,
-      ScopedService::Leased(l) => &l.0,
+    match &self.0 {
+      ScopedRepr::Combined(c) => &c.0.service,
+      ScopedRepr::Split { service: ScopedService::Direct(a), .. } => a,
+      ScopedRepr::Split { service: ScopedService::Leased(l), .. } => &l.0,
     }
   }
   pub fn caller(&self) -> &Context {
-    self.caller.as_ref().unwrap_or_else(|| self.use_site.as_context())
+    self.use_site()
   }
   pub fn extend<U: ?Sized>(&self, derived: Arc<U>) -> Scoped<U> {
-    Scoped { service: ScopedService::Direct(derived), use_site: self.use_site.clone(), caller: self.caller.clone() }
+    match &self.0 {
+      ScopedRepr::Combined(c) => Scoped(ScopedRepr::Split { service: ScopedService::Direct(derived), use_site: ScopedContext::Direct(c.0.use_site.clone()) }),
+      ScopedRepr::Split { use_site, .. } => Scoped(ScopedRepr::Split { service: ScopedService::Direct(derived), use_site: use_site.clone() }),
+    }
   }
 }
 
