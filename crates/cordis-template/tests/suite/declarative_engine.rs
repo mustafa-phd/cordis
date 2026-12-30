@@ -2207,3 +2207,27 @@ fn sanitized_url_and_srcset_enforce_vm_allocation_limits() {
   check_limit(r#"<img srcset="{s}">"#, &props([("s", TemplateValue::String(":, :".into()))]), r#"<img srcset="about:blank, about:blank">"#);
   check_limit(r#"<img srcset="{a}, {b}">"#, &props([("a", TemplateValue::String(":".into())), ("b", TemplateValue::String(":".into()))]), r#"<img srcset="about:blank, about:blank">"#);
 }
+
+#[test]
+fn compiled_and_decoded_metadata_parity() {
+  let cases = [
+    r#"<div class="plain">hello</div>"#,
+    r#"---
+import Card from "./card.cordis"
+const msg = greet("cordis")
+const n = props.x + 1
+---
+<main id={rootId} data-k="{k}"><script>ok()</script>{#if ok}<Card a="1" b="2" c="3" d="4" e="5" f="6" g="7" h="8" i={n}><span slot="head">{msg}</span><p>{n}</p></Card>{:else if alt}<a href={url}>x</a>{:else}<img srcset={ss} style={st} />{/if}{#each items as it, idx}<tr class={it.ok ? "on" : "off"} id="row-{idx}"><td>{idx + 1}</td><td>{it.name}</td></tr>{:else}<p>none</p>{/each}<slot name="s">fb</slot><slot /></main>"#,
+    r#"<div>{@html raw}</div>"#,
+    r#"<div><slot name="dup" /><slot name="dup" /></div>"#,
+    r#"<div {#if ok}class="a"{/if}>x</div>"#,
+    r#"<template><p>{x}</p></template>"#,
+    r#"<div id='{a}-{b}'>guarded parts</div>"#,
+    r#"<div>{#if a}<!-- comment -->{/if}</div>"#,
+  ];
+  for src in cases {
+    let compiled = compile(src);
+    let decoded = CompiledTemplate::from_postcard(&compiled.to_postcard().unwrap()).unwrap();
+    assert_eq!(compiled, decoded, "compiled vs decoded metadata mismatch for: {src}");
+  }
+}
