@@ -2909,14 +2909,14 @@ async fn watch_dir_async_failure_leaves_no_stale_state_and_allows_retry() {
   assert!(!retry_watcher.is_closed());
   hmr.dispose();
 
-  // 2. Failed watch_dir_async keeps is_dir_watched false so ensure_template_root_watched
-  //    (via TemplateServiceRegistry) can still start watching the directory using recorded watch_fs.
+  // 2. Failed watch_dir_async keeps is_dir_watched false and leaves watch_fs unset so
+  //    ensure_template_root_watched falls back to LocalFs without reusing the failed provider.
   let provider2 = Arc::new(FailOnceWatchFs { calls: AtomicUsize::new(0), watchers: StdMutex::new(Vec::new()) });
   let fs2 = Fs::new();
   let _mount2 = fs2.mount("file:", Arc::clone(&provider2) as Arc<dyn FsProvider>).unwrap();
   let hmr2 = WasmHmr::with_defaults(Context::new(), test_loader());
 
-  assert!(hmr2.watch_dir_async(&fs2, url).await.is_err());
+  assert!(hmr2.watch_dir_async(&fs2, url.clone()).await.is_err());
   assert!(hmr2.active_watchers().is_empty());
 
   let registry = TemplateServiceRegistry::new();
@@ -2925,8 +2925,29 @@ async fn watch_dir_async_failure_leaves_no_stale_state_and_allows_retry() {
   let _reg_id = registry.register_with_root(Arc::clone(&svc2), Some(dir.path().to_path_buf()));
 
   assert_eq!(hmr2.active_watchers().len(), 1, "ensure_template_root_watched must not be blocked by failed watch_dir_async");
-  assert_eq!(provider2.calls.load(Ordering::SeqCst), 2, "expected recorded watch_fs to be reused for retry");
+  assert_eq!(provider2.calls.load(Ordering::SeqCst), 1, "failed watch_dir_async must not persist failing watch_fs");
   hmr2.dispose();
+
+  // 3. Failed watch_dir_async on a parent dir does not block retrying on a subdirectory
+  //    and delivering live reload events once a subsequent watch_dir_async succeeds.
+  let sub_dir = dir.create_dir("sub");
+  let css_path = sub_dir.join("retry.css");
+  wr(&css_path, "body { color: black; }");
+  let provider3 = Arc::new(FailOnceWatchFs { calls: AtomicUsize::new(0), watchers: StdMutex::new(Vec::new()) });
+  let fail_fs = Fs::new();
+  let _fail_mount = fail_fs.mount("file:", Arc::clone(&provider3) as Arc<dyn FsProvider>).unwrap();
+  let hmr3 = WasmHmr::new(Context::new(), test_loader(), HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
+
+  assert!(matches!(hmr3.watch_dir_async(&fail_fs, url).await, Err(HmrError::Fs(_))));
+  assert!(hmr3.active_watchers().is_empty());
+
+  let mut rx = hmr3.subscribe();
+  let (_local_fs, _live_watcher) = watch_ready(&hmr3, &sub_dir).await;
+  assert_eq!(hmr3.active_watchers().len(), 1);
+  wr(&css_path, "body { color: blue; }");
+  let ev = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::CssUpdated { .. })).await;
+  assert!(matches!(ev, ReloadEvent::CssUpdated { ref href, .. } if href == "/retry.css"), "got: {ev:?}");
+  hmr3.dispose();
 }
 
 #[cfg(feature = "hmr")]

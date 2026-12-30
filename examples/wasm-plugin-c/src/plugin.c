@@ -172,13 +172,16 @@ static size_t trim_ascii_slice(
         len--;
     }
     size_t trimmed_len = len - start;
+    if (trimmed_len > dst_cap) {
+        trimmed_len = dst_cap;
+        while (trimmed_len > 0 && (src[start + trimmed_len] & 0xC0u) == 0x80u) {
+            trimmed_len--;
+        }
+    }
     if (trimmed_len == 0) {
         size_t copy_len = fallback_len < dst_cap ? fallback_len : dst_cap;
         memcpy(dst, fallback, copy_len);
         return copy_len;
-    }
-    if (trimmed_len > dst_cap) {
-        trimmed_len = dst_cap;
     }
     memcpy(dst, src + start, trimmed_len);
     return trimmed_len;

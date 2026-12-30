@@ -646,7 +646,7 @@ pub(crate) mod wasm_helpers {
     .await
   }
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) async fn wait_dir_change_until(dir: &Path, timeout: std::time::Duration, mut pred: impl FnMut() -> bool) -> bool {
   if pred() {
     return true;
