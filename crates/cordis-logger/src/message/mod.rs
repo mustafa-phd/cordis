@@ -211,6 +211,16 @@ pub(crate) fn clamp_entries_into_sorted<K: Into<String>>(
     if key.len() > MAX_LOG_KEY_BYTES {
       continue;
     }
+    if dst.last().is_none_or(|(ek, _)| ek.as_str() < key.as_str()) {
+      if dst.len() < max_entries && *budget >= LOG_ENTRY_BASE_BYTES.saturating_add(key.len()) {
+        *budget = budget.saturating_sub(size_of::<String>().saturating_add(key.len()));
+        let entry = (key, clamp_log_value(v, 0, budget));
+        *approx_bytes = approx_bytes.saturating_add(approx_entry_bytes(&entry));
+        dst.push(entry);
+        changed = true;
+      }
+      continue;
+    }
     match dst.binary_search_by(|(ek, _)| ek.as_str().cmp(key.as_str())) {
       Ok(idx) => {
         let old_val_bytes = approx_log_value_bytes(&dst[idx].1, 0);

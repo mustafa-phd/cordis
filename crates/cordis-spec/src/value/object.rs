@@ -134,15 +134,14 @@ impl SlotTable {
     res.map(|(_, i)| i)
   }
   #[inline(always)]
-  pub(crate) fn try_lookup_or_empty<E>(&self, hash: u64, steps: &mut usize, step_err: impl FnOnce() -> E, eq: impl FnMut(usize, &mut usize) -> Result<bool, E>) -> Result<Result<usize, usize>, E> {
-    let mut step_err = Some(step_err);
+  pub(crate) fn try_lookup_or_empty<E>(&self, hash: u64, steps: &mut usize, mut step_err: impl FnMut() -> E, eq: impl FnMut(usize, &mut usize) -> Result<bool, E>) -> Result<Result<usize, usize>, E> {
     self
       .probe(
         hash,
         steps,
         |s| {
           if *s == 0 {
-            return Err(step_err.take().unwrap()());
+            return Err(step_err());
           }
           *s -= 1;
           Ok(())

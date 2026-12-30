@@ -130,7 +130,10 @@ fn read_tzif_header(slice: &[u8]) -> Result<(u8, [usize; 6]), CronError> {
   ensure!(slice.len() >= 44 && &slice[0..4] == b"TZif", cron_err("malformed TZif header".into()));
   let ver = slice[4];
   ensure!(matches!(ver, b'2' | b'3'), cron_err("unsupported TZif version (expected v2 or v3)".into()));
-  let counts = std::array::from_fn(|i| u32::from_be_bytes(slice[20 + i * 4..24 + i * 4].try_into().unwrap()) as usize);
+  let counts = std::array::from_fn(|i| {
+    let o = 20 + i * 4;
+    u32::from_be_bytes([slice[o], slice[o + 1], slice[o + 2], slice[o + 3]]) as usize
+  });
   let [isut, isstd, _, _, typ, _] = counts;
   ensure!((1..=256).contains(&typ), cron_err("invalid TZif local time type count".into()));
   ensure!(isstd == 0 || isstd == typ, cron_err("invalid TZif isstd count".into()));

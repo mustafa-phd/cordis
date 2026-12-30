@@ -127,7 +127,9 @@ pub(super) async fn driver_loop(mut guard: DriverDropGuard) {
             AfterTask::Unit(fut) => (None, None, Ok(fut)),
             AfterTask::Outcome(fut) => (None, None, Err(fut)),
             AfterTask::WithContext(factory) => {
-              let jctx = job_ctx.expect("job_ctx");
+              let Some(jctx) = job_ctx else {
+                return (None, None, Err(Box::pin(std::future::ready(RunOutcome::Cancelled)) as cordis_core::BoxFuture<'static, RunOutcome>));
+              };
               sched.4.3[0].load(Ordering::Acquire).then(|| jctx.cancel());
               (state.opts().and_then(|o| o.run_timeout).and_then(|d| jctx.deadline().map(|dl| (d, dl))), Some(jctx.clone()), Err(factory(jctx)))
             }
@@ -229,21 +231,27 @@ pub(super) async fn driver_loop(mut guard: DriverDropGuard) {
               let ev = state.allow_all_active().and_then(|counter| post_allow_all_release_locked(shard, &mut inner, &state, counter, prev_active).2);
               (ev, dt, true)
             }
-            other => {
-              let (rg, wcb, fmode, dec) = match other {
-                Ok((Some((dd, ct, rg)), wcb)) => (rg, wcb, Ok((dd, ct)), false),
-                Err((run_gen, rg, wcb)) => (rg, wcb, Err(run_gen), true),
-                _ => unreachable!(),
-              };
+            Ok((Some((dd, ct, rg)), wcb)) => {
               let (_, _, ev, dt) = finish_repeat_locked(
                 &sched,
                 shard,
                 &mut lock(&shard.5),
                 &state,
                 Some(task_fn),
-                FinishRepeatCtx { now: end, now_ms: end_ms, resched_gen: rg, was_cron_backoff: wcb, disposition, mode: fmode },
+                FinishRepeatCtx { now: end, now_ms: end_ms, resched_gen: rg, was_cron_backoff: wcb, disposition, mode: Ok((dd, ct)) },
               );
-              (ev, dt, dec)
+              (ev, dt, false)
+            }
+            Err((run_gen, rg, wcb)) => {
+              let (_, _, ev, dt) = finish_repeat_locked(
+                &sched,
+                shard,
+                &mut lock(&shard.5),
+                &state,
+                Some(task_fn),
+                FinishRepeatCtx { now: end, now_ms: end_ms, resched_gen: rg, was_cron_backoff: wcb, disposition, mode: Err(run_gen) },
+              );
+              (ev, dt, true)
             }
           };
           drop(dt);

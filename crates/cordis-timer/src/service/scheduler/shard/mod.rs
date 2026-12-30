@@ -81,6 +81,7 @@ pub(in crate::service) struct ShardInner(
   pub(super) VecDeque<u64>,
   pub(super) (Option<u64>, u64, bool),
   pub(super) [bool; 2],
+  pub(super) Option<Box<FastMap<u32, ()>>>,
 );
 #[derive(Default)]
 pub(in crate::service) struct ShardSync(
@@ -275,7 +276,7 @@ impl Shard {
         (rb.2, rb.3) = (None, None);
       }
     }
-    (was_wc != is_now_wc).then(|| inner.adjust_wall_clock_flag(self, is_now_wc));
+    (was_wc != is_now_wc).then(|| inner.set_slot_wall_clock(self, slot, is_now_wc));
     ret_if!(deferred, Ok((None, false, None)));
     Ok(if is_after {
       let target = match next_sched {
