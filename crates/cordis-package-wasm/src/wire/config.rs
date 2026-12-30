@@ -14,6 +14,18 @@ pub enum WireConfigValue {
   Array(Vec<WireConfigValue>),
   Object(Vec<(String, WireConfigValue)>),
 }
+#[doc = "Zero-copy borrowed counterpart to [`WireConfigValue`] for `serde`-driven `postcard` decoding."]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename = "WireConfigValue")]
+pub enum WireConfigValueRef<'a> {
+  Null,
+  Bool(bool),
+  Int(i64),
+  Float(f64),
+  String(&'a str),
+  Array(Vec<WireConfigValueRef<'a>>),
+  Object(Vec<(&'a str, WireConfigValueRef<'a>)>),
+}
 impl PartialEq for WireConfigValue {
   fn eq(&self, other: &Self) -> bool {
     match (self, other) {

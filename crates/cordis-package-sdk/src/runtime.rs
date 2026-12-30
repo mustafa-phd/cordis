@@ -59,7 +59,7 @@ fn encode_str<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, String> {
 }
 #[inline]
 pub(crate) fn with_encoded<T: Serialize + ?Sized, R>(value: &T, f: impl FnOnce(&[u8]) -> R) -> Result<R, GuestError> {
-  cordis_integrity::codec::with_encoded_postcard_bounded(value, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, f).map_err(GuestError::from)
+  crate::codec::with_encoded_bounded(value, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, f)
 }
 struct RuntimeState {
   event_handlers: StrTable<Vec<Rc<RefCell<EventHandler>>>>,

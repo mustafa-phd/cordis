@@ -2267,19 +2267,28 @@ async fn wasm_fs_scope_enforces_intercept_policies_and_custom_file_mounts() {
   .await;
   assert_rpc_denied(stream_ro_res, "read-only policy must deny write_stream");
 
-  // 3. Narrow prefix allowlist (workspace root with allow only on sandbox/) allows sandbox/ and denies sibling files.
+  // 3. Narrow prefix allowlist: a scope rooted at a denied parent (ws_url) must fail closed (never populating
+  //    canonical_root), while a scope rooted at the allowed sandbox/ directory succeeds and denies sibling paths.
   let narrow_fs = Fs::new();
   let _m3 = narrow_fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
-  let narrow_scope = WasmFsScope::new(narrow_fs.with_intercept(FsIntercept::allow(sandbox_url.as_str(), FsPermissionSet::ALL)).unwrap(), ws_url.clone()).unwrap();
-  assert!(narrow_scope.sub_scope_async("sandbox").await.is_ok(), "narrow allowlist must allow sub_scope_async inside sandbox");
-  assert_sub_scope_denied(narrow_scope.sub_scope_async("outside").await, "narrow allowlist must deny sub_scope_async outside sandbox");
+  let narrow_intercept_fs = narrow_fs.with_intercept(FsIntercept::allow(sandbox_url.as_str(), FsPermissionSet::ALL)).unwrap();
+  let denied_root_scope = WasmFsScope::new(narrow_intercept_fs.clone(), ws_url.clone()).unwrap();
+  assert_sub_scope_denied(denied_root_scope.sub_scope_async("sandbox").await, "scope rooted at denied parent must fail closed on sub_scope_async");
+  assert!(!denied_root_scope.is_canonicalized(), "failed root canonicalization must not populate canonical_root OnceCell");
+  let denied_root_svc = fs_rpc_service(denied_root_scope);
+  assert_rpc_denied(
+    denied_root_svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "sandbox/allowed.txt".into() }).unwrap()).await,
+    "scope rooted at denied parent must fail closed on read_file",
+  );
+  let narrow_scope = WasmFsScope::new_async(narrow_intercept_fs, sandbox_url.clone()).await.expect("new_async on allowed sandbox root must succeed");
+  assert!(narrow_scope.is_canonicalized(), "new_async must eagerly canonicalize the root");
   let narrow_svc = fs_rpc_service(narrow_scope);
-  let ok_raw = narrow_svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "sandbox/allowed.txt".into() }).unwrap()).await.unwrap();
+  let ok_raw = narrow_svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "allowed.txt".into() }).unwrap()).await.unwrap();
   let ok_rd: ReadFileResponse = cordis_package_wasm::decode_postcard(&ok_raw).unwrap();
   assert_eq!(ok_rd.data, b"inside-sandbox");
-  assert_rpc_denied(narrow_svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "sibling.txt".into() }).unwrap()).await, "narrow read_file sibling");
+  assert_rpc_denied(narrow_svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "../sibling.txt".into() }).unwrap()).await, "narrow read_file sibling");
   assert_rpc_denied(
-    narrow_svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "sibling.txt".into(), data: b"pwn".to_vec() }).unwrap()).await,
+    narrow_svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "../sibling.txt".into(), data: b"pwn".to_vec() }).unwrap()).await,
     "narrow write_file sibling",
   );
   assert_eq!(std::fs::read(ws.join("sibling.txt")).unwrap(), b"outside-sandbox");
@@ -2416,4 +2425,66 @@ async fn fs_nested_uncreated_fs_root_allows_writes_and_blocks_escapes() {
     assert!(sym_err.contains("symlink") || sym_err.contains("denied") || sym_err.contains("outside"), "expected symlink denial, got: {sym_err}");
     assert!(!outside.path().join("deep/pwn.txt").exists());
   }
+}
+
+#[cfg(all(feature = "bridges", unix))]
+#[tokio::test]
+async fn wasm_fs_scope_new_async_rejects_root_symlinks_and_handles_symlinked_host_parent() {
+  use cordis_fs::{Fs, FsIntercept, LocalFs};
+  use cordis_package_wasm::bridges::{WasmFsScope, fs_rpc_service};
+  use cordis_package_wasm::wire::fs::{ReadFileRequest, ReadFileResponse, WriteFileRequest};
+
+  let outside = TempDir::new("wasm-fs-new-async-outside");
+  std::fs::write(outside.path().join("secret.txt"), b"top-secret").unwrap();
+  let host_real = TempDir::new("wasm-fs-new-async-real");
+  std::fs::create_dir_all(host_real.path().join("workspace/sandbox")).unwrap();
+  std::fs::write(host_real.path().join("workspace/sandbox/ok.txt"), b"legit").unwrap();
+
+  // 1. WasmFsScope::new_async must reject a root URL that is itself a symlink.
+  let sym_root = host_real.path().join("workspace/sym_root");
+  std::os::unix::fs::symlink(outside.path(), &sym_root).unwrap();
+  let fs1 = Fs::new();
+  let _m1 = fs1.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let sym_root_url = url::Url::from_directory_path(&sym_root).unwrap();
+  let err = match WasmFsScope::new_async(fs1, sym_root_url).await {
+    Ok(_) => panic!("new_async must reject symlink root"),
+    Err(err) => err,
+  };
+  assert!(err.to_string().contains("symlink"), "new_async must reject symlink root, got: {err}");
+
+  // 2. WasmFsScope::new with InterceptDenied on root must fail closed and never populate canonical_root.
+  let fs2 = Fs::new();
+  let _m2 = fs2.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let real_ws_url = url::Url::from_directory_path(host_real.path().join("workspace")).unwrap();
+  let denied_fs = fs2.with_intercept(FsIntercept::deny_all()).unwrap();
+  let denied_scope = WasmFsScope::new(denied_fs.clone(), real_ws_url.clone()).unwrap();
+  let denied_err = match denied_scope.sub_scope_async("sandbox").await {
+    Ok(_) => panic!("InterceptDenied root must fail closed"),
+    Err(err) => err,
+  };
+  assert!(denied_err.to_string().contains("access denied"), "InterceptDenied root must fail closed, got: {denied_err}");
+  assert!(!denied_scope.is_canonicalized(), "InterceptDenied root must not populate canonical_root");
+  let new_async_denied = match WasmFsScope::new_async(denied_fs, real_ws_url).await {
+    Ok(_) => panic!("new_async on denied root must fail closed"),
+    Err(err) => err,
+  };
+  assert!(new_async_denied.to_string().contains("access denied"), "new_async on denied root must fail closed, got: {new_async_denied}");
+
+  // 3. WasmFsScope::new_async succeeds cleanly when a host parent directory is a symlink,
+  //    canonicalizing the root before attaching FsIntercept confinement.
+  let alias_parent = TempDir::new("wasm-fs-new-async-alias");
+  let alias_link = alias_parent.path().join("link_to_real");
+  std::os::unix::fs::symlink(host_real.path(), &alias_link).unwrap();
+  let aliased_sandbox_url = url::Url::from_directory_path(alias_link.join("workspace/sandbox")).unwrap();
+  let fs3 = Fs::new();
+  let _m3 = fs3.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let scope3 = WasmFsScope::new_async(fs3, aliased_sandbox_url).await.expect("new_async under symlinked host parent must succeed");
+  assert!(scope3.is_canonicalized());
+  let svc3 = fs_rpc_service(scope3);
+  let caller = WasmRpcCallerContext::host();
+  let rd_raw = svc3.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "ok.txt".into() }).unwrap()).await.unwrap();
+  let rd: ReadFileResponse = cordis_package_wasm::decode_postcard(&rd_raw).unwrap();
+  assert_eq!(rd.data, b"legit");
+  let esc_err = svc3.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "../escape.txt".into(), data: b"no".to_vec() }).unwrap()).await.unwrap_err();
+  assert!(esc_err.contains("outside") || esc_err.contains("denied") || esc_err.contains("traversal"), "expected escape denial, got: {esc_err}");
 }

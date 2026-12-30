@@ -96,9 +96,12 @@ impl WasiSocketPolicy {
   #[inline]
   pub(super) fn check(&self, addr: SocketAddr, reason: SocketAddrUse) -> bool {
     let (proto_ok, outbound_only, bind_only) = match reason {
+      SocketAddrUse::TcpAccept => {
+        return self.allow_tcp && !self.allowed_bind_addrs.is_empty() && !is_blocked_ip_for_wasi_policy(addr.ip(), self.allow_loopback, self.block_private_ips);
+      }
       SocketAddrUse::TcpConnect => (self.allow_tcp, true, false),
       SocketAddrUse::TcpBind => (self.allow_tcp, false, false),
-      SocketAddrUse::TcpListen | SocketAddrUse::TcpAccept => (self.allow_tcp, false, true),
+      SocketAddrUse::TcpListen => (self.allow_tcp, false, true),
       SocketAddrUse::UdpSend | SocketAddrUse::UdpReceive => (self.allow_udp, true, false),
       SocketAddrUse::UdpBind => (self.allow_udp, false, false),
     };

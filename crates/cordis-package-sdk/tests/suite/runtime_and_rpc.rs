@@ -623,3 +623,111 @@ fn on_route_http_response_encoding_matches_postcard_and_enforces_limit() {
   assert!(err.contains("exceeds limit") && err.contains(&DEFAULT_MAX_WIRE_PAYLOAD_BYTES.to_string()), "unexpected oversized response error: {err}");
   assert!(rpc::server::off_route("route:resp_oversized"));
 }
+
+#[test]
+fn server_routes_validate_http_headers_and_status_text_across_all_modes() {
+  use cordis_package_wasm::wire::services::server::{HttpStreamRouteResponse, HttpStreamingRequestEnvelope};
+  let _guard = ResetGuard::new();
+
+  let make_req_with_headers = |headers: Vec<(String, String)>| {
+    let mut r = make_http_request("GET", "/p");
+    r.headers = headers;
+    r
+  };
+  let valid_req = encode(&make_http_request("GET", "/validate")).unwrap();
+  let valid_stream_req = encode(&HttpStreamingRequestEnvelope {
+    method: "POST".into(),
+    url: "http://localhost/stream".into(),
+    path: "/stream".into(),
+    query: Vec::new(),
+    params: std::collections::BTreeMap::new(),
+    headers: vec![("x-ok".into(), "1".into())],
+    body_stream_id: 2,
+  })
+  .unwrap();
+
+  // 1. Inbound request validation in on_route: invalid header name/value with CR, LF, NUL, DEL, or bad token chars.
+  rpc::server::on_route("route:val_in", |_| Ok(HttpResponseEnvelope::ok(b"ok".to_vec())));
+  let bad_inbound_reqs = [
+    make_req_with_headers(vec![("bad name".into(), "v".into())]),
+    make_req_with_headers(vec![("x-cr".into(), "a\rb".into())]),
+    make_req_with_headers(vec![("x-lf".into(), "a\nb".into())]),
+    make_req_with_headers(vec![("x-nul".into(), "a\0b".into())]),
+    make_req_with_headers(vec![("x-del".into(), "a\x7fb".into())]),
+  ];
+  for bad_req in &bad_inbound_reqs {
+    let raw = postcard::to_allocvec(bad_req).unwrap();
+    assert!(dispatch_call(SERVICE_SERVER, "route:val_in", &raw).is_err(), "on_route must reject invalid inbound request: {bad_req:?}");
+  }
+  assert!(rpc::server::off_route("route:val_in"));
+
+  // 2. Outbound response validation in on_route: invalid header name/value or status_text (CR, LF, NUL, DEL).
+  let bad_responses = [
+    HttpResponseEnvelope { status: 200, status_text: "OK".into(), headers: vec![("bad header".into(), "v".into())], body: Vec::new() },
+    HttpResponseEnvelope { status: 200, status_text: "OK".into(), headers: vec![("x-hdr".into(), "v\r\nInjected: 1".into())], body: Vec::new() },
+    HttpResponseEnvelope { status: 200, status_text: "OK".into(), headers: vec![("x-hdr".into(), "v\0nul".into())], body: Vec::new() },
+    HttpResponseEnvelope { status: 200, status_text: "OK".into(), headers: vec![("x-hdr".into(), "v\x7fdel".into())], body: Vec::new() },
+    HttpResponseEnvelope { status: 200, status_text: "OK\r\nBad".into(), headers: Vec::new(), body: Vec::new() },
+    HttpResponseEnvelope { status: 200, status_text: "OK\0".into(), headers: Vec::new(), body: Vec::new() },
+    HttpResponseEnvelope { status: 200, status_text: "OK\x7f".into(), headers: Vec::new(), body: Vec::new() },
+  ];
+  for (i, bad_resp) in bad_responses.iter().enumerate() {
+    let route = format!("route:val_out_{i}");
+    let r = bad_resp.clone();
+    rpc::server::on_route(&route, move |_| Ok(r.clone()));
+    assert!(dispatch_call(SERVICE_SERVER, &route, &valid_req).is_err(), "on_route must reject invalid outbound response: {bad_resp:?}");
+    assert!(rpc::server::off_route(&route));
+  }
+
+  // 3. Streaming route callbacks (on_streaming_route, on_inbound_streaming_route, on_duplex_streaming_route):
+  //    reject invalid inbound headers and invalid outbound response headers/status_text.
+  let bad_req_wire = postcard::to_allocvec(&make_req_with_headers(vec![("x-bad".into(), "val\r\nEvil: 1".into())])).unwrap();
+  let bad_stream_in = postcard::to_allocvec(&HttpStreamingRequestEnvelope {
+    method: "POST".into(),
+    url: "http://localhost/stream".into(),
+    path: "/stream".into(),
+    query: Vec::new(),
+    params: std::collections::BTreeMap::new(),
+    headers: vec![("x-bad".into(), "val\r\nEvil: 1".into())],
+    body_stream_id: 2,
+  })
+  .unwrap();
+  let ok_stream_resp = HttpStreamRouteResponse::ok(1);
+  let mut bad_stream_resp = HttpStreamRouteResponse::ok(1);
+  bad_stream_resp.headers = vec![("x-bad".into(), "val\nEvil: 1".into())];
+  let mut bad_stream_status = HttpStreamRouteResponse::ok(1);
+  bad_stream_status.status_text = "OK\r\nBad".into();
+
+  let ok1 = ok_stream_resp.clone();
+  rpc::server::on_streaming_route("route:s_in", move |_| Ok(ok1.clone()));
+  assert!(dispatch_call(SERVICE_SERVER, "route:s_in", &bad_req_wire).is_err(), "on_streaming_route must reject invalid inbound headers");
+  assert!(rpc::server::off_route("route:s_in"));
+
+  let r1 = bad_stream_resp.clone();
+  rpc::server::on_streaming_route("route:s_out", move |_| Ok(r1.clone()));
+  assert!(dispatch_call(SERVICE_SERVER, "route:s_out", &valid_req).is_err(), "on_streaming_route must reject invalid outbound headers");
+  assert!(rpc::server::off_route("route:s_out"));
+
+  let r1s = bad_stream_status.clone();
+  rpc::server::on_streaming_route("route:s_out_status", move |_| Ok(r1s.clone()));
+  assert!(dispatch_call(SERVICE_SERVER, "route:s_out_status", &valid_req).is_err(), "on_streaming_route must reject invalid outbound status_text");
+  assert!(rpc::server::off_route("route:s_out_status"));
+
+  rpc::server::on_inbound_streaming_route("route:is_in", |_| Ok(HttpResponseEnvelope::ok(b"ok".to_vec())));
+  assert!(dispatch_call(SERVICE_SERVER, "route:is_in", &bad_stream_in).is_err(), "on_inbound_streaming_route must reject invalid inbound headers");
+  assert!(rpc::server::off_route("route:is_in"));
+
+  rpc::server::on_inbound_streaming_route("route:is_out", |_| Ok(HttpResponseEnvelope { status: 200, status_text: "OK\r".into(), headers: Vec::new(), body: Vec::new() }));
+  assert!(dispatch_call(SERVICE_SERVER, "route:is_out", &valid_stream_req).is_err(), "on_inbound_streaming_route must reject invalid outbound status_text");
+  assert!(rpc::server::off_route("route:is_out"));
+
+  let ok2 = ok_stream_resp;
+  rpc::server::on_duplex_streaming_route("route:ds_in", move |_| Ok(ok2.clone()));
+  assert!(dispatch_call(SERVICE_SERVER, "route:ds_in", &bad_stream_in).is_err(), "on_duplex_streaming_route must reject invalid inbound headers");
+  assert!(rpc::server::off_route("route:ds_in"));
+
+  let r2 = bad_stream_resp;
+  rpc::server::on_duplex_streaming_route("route:ds_out", move |_| Ok(r2.clone()));
+  assert!(dispatch_call(SERVICE_SERVER, "route:ds_out", &valid_stream_req).is_err(), "on_duplex_streaming_route must reject invalid outbound headers");
+  assert!(rpc::server::off_route("route:ds_out"));
+}

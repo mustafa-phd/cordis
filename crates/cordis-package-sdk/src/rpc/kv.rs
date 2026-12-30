@@ -1,49 +1,27 @@
 //! Isolated key-value storage RPC client (`service = "kv"`).
 use super::*;
+use crate::codec::BorrowedStrSlice;
 use crate::services::{SERVICE_KV, kv::*};
-struct BorrowedStrSlice<'a, K: AsRef<str>>(&'a [K]);
-impl<K: AsRef<str>> Serialize for BorrowedStrSlice<'_, K> {
-  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(self.0.iter().map(AsRef::as_ref))
-  }
-}
-#[inline]
-fn kv_set_frame(method: &str, store: &str, key: &str, value: &[u8], ttl_ms: Option<u64>) -> Result<(), String> {
-  let total = lp_len(store.len()).saturating_add(lp_len(key.len())).saturating_add(lp_len(value.len())).saturating_add(ttl_ms.map_or(0, varint_u64_len));
-  with_slice_frame!(
-    total,
-    |out| {
-      out.write_lp(store.as_bytes());
-      out.write_lp(key.as_bytes());
-      out.write_lp(value);
-      if let Some(ttl) = ttl_ms {
-        out.write_varint(ttl);
-      }
-    },
-    |b| call_raw(SERVICE_KV, method, b).map(|_| ())
-  )
-}
-pub fn set(store: impl AsRef<str>, key: impl AsRef<str>, value: impl AsRef<[u8]>) -> Result<(), String> {
-  kv_set_frame("set", store.as_ref(), key.as_ref(), value.as_ref(), None)
-}
-pub fn set_with_ttl(store: impl AsRef<str>, key: impl AsRef<str>, value: impl AsRef<[u8]>, ttl_ms: u64) -> Result<(), String> {
-  kv_set_frame("set_with_ttl", store.as_ref(), key.as_ref(), value.as_ref(), Some(ttl_ms))
-}
 rpc_fns! { SERVICE_KV;
-  get(store: impl AsRef<str>, key: impl AsRef<str>) => "get", &(store.as_ref(), key.as_ref()) => KvGetResponse : value -> Option<Vec<u8>>;
-  delete(store: impl AsRef<str>, key: impl AsRef<str>) => "delete", &(store.as_ref(), key.as_ref()) => KvDeleteResponse : deleted -> bool;
-  exists(store: impl AsRef<str>, key: impl AsRef<str>) => "exists", &(store.as_ref(), key.as_ref()) => KvExistsResponse : exists -> bool;
-  list_keys(store: impl AsRef<str>) => "list_keys", &(store.as_ref(),) => KvListKeysResponse : keys -> Vec<String>;
-  list_keys_prefix(store: impl AsRef<str>, prefix: impl AsRef<str>) => "list_keys_prefix", &(store.as_ref(), prefix.as_ref()) => KvListKeysResponse : keys -> Vec<String>;
-  list_keys_page(store: impl AsRef<str>, prefix: Option<&str>, cursor: Option<&str>, limit: Option<u32>) => "list_keys_page", &(store.as_ref(), prefix, cursor, limit) => KvListKeysPageResponse;
-  increment(store: impl AsRef<str>, key: impl AsRef<str>, delta: i64, ttl_ms: Option<u64>) => "increment", &(store.as_ref(), key.as_ref(), delta, ttl_ms) => KvIncrementResponse : value -> i64;
-  get_versioned(store: impl AsRef<str>, key: impl AsRef<str>) => "get_versioned", &(store.as_ref(), key.as_ref()) => KvGetVersionedResponse : entry -> Option<KvVersionedValue>;
+  set(store: impl AsRef<str>, key: impl AsRef<str>, value: impl AsRef<[u8]>) => "set", &KvSetRequestRef { store: store.as_ref(), key: key.as_ref(), value: BorrowedBytes(value.as_ref()) } => ();
+  set_with_ttl(store: impl AsRef<str>, key: impl AsRef<str>, value: impl AsRef<[u8]>, ttl_ms: u64)
+    => "set_with_ttl", &KvSetWithTtlRequestRef { store: store.as_ref(), key: key.as_ref(), value: BorrowedBytes(value.as_ref()), ttl_ms } => ();
+  get(store: impl AsRef<str>, key: impl AsRef<str>) => "get", &KvGetRequestRef { store: store.as_ref(), key: key.as_ref() } => KvGetResponse : value -> Option<Vec<u8>>;
+  delete(store: impl AsRef<str>, key: impl AsRef<str>) => "delete", &KvDeleteRequestRef { store: store.as_ref(), key: key.as_ref() } => KvDeleteResponse : deleted -> bool;
+  exists(store: impl AsRef<str>, key: impl AsRef<str>) => "exists", &KvExistsRequestRef { store: store.as_ref(), key: key.as_ref() } => KvExistsResponse : exists -> bool;
+  list_keys(store: impl AsRef<str>) => "list_keys", &KvListKeysRequestRef { store: store.as_ref() } => KvListKeysResponse : keys -> Vec<String>;
+  list_keys_prefix(store: impl AsRef<str>, prefix: impl AsRef<str>) => "list_keys_prefix", &KvListKeysPrefixRequestRef { store: store.as_ref(), prefix: prefix.as_ref() } => KvListKeysResponse : keys -> Vec<String>;
+  list_keys_page(store: impl AsRef<str>, prefix: Option<&str>, cursor: Option<&str>, limit: Option<u32>)
+    => "list_keys_page", &KvListKeysPageRequestRef { store: store.as_ref(), prefix, cursor, limit } => KvListKeysPageResponse;
+  increment(store: impl AsRef<str>, key: impl AsRef<str>, delta: i64, ttl_ms: Option<u64>)
+    => "increment", &KvIncrementRequestRef { store: store.as_ref(), key: key.as_ref(), delta, ttl_ms } => KvIncrementResponse : value -> i64;
+  get_versioned(store: impl AsRef<str>, key: impl AsRef<str>) => "get_versioned", &KvGetVersionedRequestRef { store: store.as_ref(), key: key.as_ref() } => KvGetVersionedResponse : entry -> Option<KvVersionedValue>;
   compare_and_swap(store: impl AsRef<str>, key: impl AsRef<str>, expected_version: Option<u64>, value: impl AsRef<[u8]>, ttl_ms: Option<u64>)
-    => "compare_and_swap", &(store.as_ref(), key.as_ref(), expected_version, BorrowedBytes(value.as_ref()), ttl_ms)
+    => "compare_and_swap", &KvCompareAndSwapRequestRef { store: store.as_ref(), key: key.as_ref(), expected_version, value: BorrowedBytes(value.as_ref()), ttl_ms }
     => KvCompareAndSwapResponse : result -> KvCasResult;
-  get_many(store: impl AsRef<str>, keys: &[impl AsRef<str>]) => "get_many", &(store.as_ref(), BorrowedStrSlice(keys)) => KvGetManyResponse : values -> Vec<Option<Vec<u8>>>;
-  set_many(store: impl AsRef<str>, entries: &[KvSetEntry]) => "set_many", &(store.as_ref(), entries) => ();
-  delete_many(store: impl AsRef<str>, keys: &[impl AsRef<str>]) => "delete_many", &(store.as_ref(), BorrowedStrSlice(keys)) => KvDeleteManyResponse : deleted -> u32;
+  get_many(store: impl AsRef<str>, keys: &[impl AsRef<str>]) => "get_many", &KvGetManyRequestRef { store: store.as_ref(), keys: BorrowedStrSlice(keys) } => KvGetManyResponse : values -> Vec<Option<Vec<u8>>>;
+  set_many(store: impl AsRef<str>, entries: &[KvSetEntry]) => "set_many", &KvSetManyRequestRef { store: store.as_ref(), entries } => ();
+  delete_many(store: impl AsRef<str>, keys: &[impl AsRef<str>]) => "delete_many", &KvDeleteManyRequestRef { store: store.as_ref(), keys: BorrowedStrSlice(keys) } => KvDeleteManyResponse : deleted -> u32;
 }
 macro_rules! kv_forward {
   ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => { $(pub fn $name(&self, $($arg: $ty),*) -> Result<$ret, String> { $name(&self.store, $($arg),*) })* };

@@ -589,7 +589,6 @@ fn register_template_helper_entry(bridge: &SsrBridge, caller: &crate::WasmRpcCal
         return Err(format!("template helper `{helper_name}` is already registered"));
       }
       let rt_handle = tokio::runtime::Handle::current();
-      let rt_thread_id = (rt_handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread).then(|| std::thread::current().id());
       let (ev_call, payload_limit) = (Arc::clone(&event_name), max_bytes.min(cordis_integrity::codec::DEFAULT_MAX_POSTCARD_BYTES));
       let handler = move |req_bytes: &[u8]| {
         if req_bytes.len() > payload_limit {
@@ -597,31 +596,27 @@ fn register_template_helper_entry(bridge: &SsrBridge, caller: &crate::WasmRpcCal
         }
         let _guard = HelperReentryGuard::enter()?;
         let handle = handle_slot.get().ok_or_else(|| "template helper plugin is no longer loaded".to_owned())?;
-        let ev = Arc::clone(&ev_call);
-        let tl_stack = BLOCKING_RENDER_CTX.with(|cell| cell.borrow().as_ref().and_then(Clone::clone));
+        let (in_blocking_render, tl_stack) = BLOCKING_RENDER_CTX.with(|cell| {
+          let b = cell.borrow();
+          (b.is_some(), b.as_ref().and_then(Clone::clone))
+        });
         let inherited_stack = crate::runtime::current_active_plugin_stack().or(tl_stack);
-        let outcome = match tokio::runtime::Handle::try_current() {
-          Ok(cur) => {
-            if rt_handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread && Some(std::thread::current().id()) == rt_thread_id {
-              return Err("template helper cannot block on a current-thread Tokio runtime".to_owned());
-            }
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            let req_owned = req_bytes.to_vec();
-            drop(rt_handle.spawn(async move {
-              let res = tokio::time::timeout(
-                HELPER_CALL_TIMEOUT,
-                crate::runtime::with_inherited_plugin_stack(inherited_stack, IN_SSR_RENDER.scope(true, handle.call_service_bytes(SERVICE_SSR, &ev, &req_owned))),
-              )
-              .await;
-              let _ = tx.send(res);
-            }));
-            let recv_res = if cur.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread { tokio::task::block_in_place(|| rx.recv()) } else { rx.recv() };
-            recv_res.map_err(|_| "template helper execution task cancelled".to_owned())?
-          }
-          Err(_) => rt_handle.block_on(tokio::time::timeout(
-            HELPER_CALL_TIMEOUT,
-            crate::runtime::with_inherited_plugin_stack(inherited_stack, IN_SSR_RENDER.scope(true, handle.call_service_bytes(SERVICE_SSR, &ev, req_bytes))),
-          )),
+        let run_direct = || {
+          rt_handle.block_on(async {
+            tokio::time::timeout(
+              HELPER_CALL_TIMEOUT,
+              crate::runtime::with_inherited_plugin_stack(inherited_stack, IN_SSR_RENDER.scope(true, handle.call_service_bytes(SERVICE_SSR, &ev_call, req_bytes))),
+            )
+            .await
+          })
+        };
+        let outcome = if in_blocking_render || tokio::runtime::Handle::try_current().is_err() {
+          run_direct()
+        } else {
+          // External `tokio::task::spawn_blocking` threads (such as `cordis-template`'s `mount_template_route`)
+          // have `Handle::try_current().is_ok()` without `BlockingRenderGuard`, yet Tokio permits direct
+          // `Handle::block_on` on them. Tokio async worker threads panic immediately inside `enter_runtime`.
+          std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_direct)).map_err(|_| "WASM template helper cannot block a Tokio async worker thread".to_owned())?
         };
         let resp = outcome.map_err(|_| "template helper call timed out".to_owned())?.map_err(|e| e.to_string())?;
         if resp.len() > payload_limit {

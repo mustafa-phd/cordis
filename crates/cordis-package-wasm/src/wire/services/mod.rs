@@ -103,8 +103,21 @@ pub mod env {
     EnvGetResponse { value: Option<String> };
     EnvListResponse { keys: Vec<String> };
   }
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct EnvGetRequestRef<'a> {
+    pub key: &'a str,
+  }
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct EnvGetResponseRef<'a> {
+    pub value: Option<&'a str>,
+  }
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+  pub struct EnvListResponseRef<'a> {
+    pub keys: &'a [&'a str],
+  }
 }
 pub mod kv {
+  use crate::wire::codec::{BorrowedBytes, BorrowedOptBytes, BorrowedOptBytesSlice, BorrowedStrSlice};
   use alloc::string::String;
   use alloc::vec::Vec;
   use serde::{Deserialize, Serialize};
@@ -143,6 +156,93 @@ pub mod kv {
   pub type KvExistsRequest = KvGetRequest;
   pub type KvGetVersionedRequest = KvGetRequest;
   pub type KvListKeysResponse = super::env::EnvListResponse;
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct KvGetRequestRef<'a> {
+    pub store: &'a str,
+    pub key: &'a str,
+  }
+  pub type KvDeleteRequestRef<'a> = KvGetRequestRef<'a>;
+  pub type KvExistsRequestRef<'a> = KvGetRequestRef<'a>;
+  pub type KvGetVersionedRequestRef<'a> = KvGetRequestRef<'a>;
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct KvListKeysRequestRef<'a> {
+    pub store: &'a str,
+  }
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct KvListKeysPrefixRequestRef<'a> {
+    pub store: &'a str,
+    pub prefix: &'a str,
+  }
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+  pub struct KvSetRequestRef<'a> {
+    pub store: &'a str,
+    pub key: &'a str,
+    pub value: BorrowedBytes<'a>,
+  }
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+  pub struct KvSetWithTtlRequestRef<'a> {
+    pub store: &'a str,
+    pub key: &'a str,
+    pub value: BorrowedBytes<'a>,
+    pub ttl_ms: u64,
+  }
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+  pub struct KvGetResponseRef<'a> {
+    pub value: BorrowedOptBytes<'a>,
+  }
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+  pub struct KvVersionedValueRef<'a> {
+    pub value: BorrowedBytes<'a>,
+    pub version: u64,
+  }
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+  pub struct KvGetVersionedResponseRef<'a> {
+    pub entry: Option<KvVersionedValueRef<'a>>,
+  }
+  #[derive(Debug, Clone, Copy, Serialize)]
+  #[serde(bound(serialize = ""))]
+  pub struct KvGetManyResponseRef<'a, T: AsRef<[u8]>> {
+    pub values: BorrowedOptBytesSlice<'a, T>,
+  }
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct KvListKeysPageRequestRef<'a> {
+    pub store: &'a str,
+    pub prefix: Option<&'a str>,
+    pub cursor: Option<&'a str>,
+    pub limit: Option<u32>,
+  }
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct KvIncrementRequestRef<'a> {
+    pub store: &'a str,
+    pub key: &'a str,
+    pub delta: i64,
+    pub ttl_ms: Option<u64>,
+  }
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+  pub struct KvCompareAndSwapRequestRef<'a> {
+    pub store: &'a str,
+    pub key: &'a str,
+    pub expected_version: Option<u64>,
+    pub value: BorrowedBytes<'a>,
+    pub ttl_ms: Option<u64>,
+  }
+  #[derive(Debug, Clone, Copy, Serialize)]
+  #[serde(bound(serialize = ""))]
+  pub struct KvGetManyRequestRef<'a, K: AsRef<str>> {
+    pub store: &'a str,
+    pub keys: BorrowedStrSlice<'a, K>,
+  }
+  #[derive(Debug, Clone, Copy, Serialize)]
+  #[serde(bound(serialize = ""))]
+  pub struct KvDeleteManyRequestRef<'a, K: AsRef<str>> {
+    pub store: &'a str,
+    pub keys: BorrowedStrSlice<'a, K>,
+  }
+  #[derive(Debug, Clone, Copy, Serialize)]
+  pub struct KvSetManyRequestRef<'a> {
+    pub store: &'a str,
+    pub entries: &'a [KvSetEntry],
+  }
 }
 pub mod logger {
   pub use crate::wire::HostLogLevel;
@@ -160,6 +260,13 @@ pub mod logger {
   }
   wire_dto! {
     LogEntry { level: LogLevel, target: String, message: String, fields: Vec<(String, String)> };
+  }
+  #[derive(Debug, Clone, Copy, Serialize)]
+  pub struct LogEntryRef<'a, F: Serialize> {
+    pub level: LogLevel,
+    pub target: &'a str,
+    pub message: &'a str,
+    pub fields: F,
   }
   macro_rules! log_entry_levels {
     ($($fn_name:ident => $lvl:ident),+ $(,)?) => {
@@ -185,4 +292,7 @@ pub mod variables {
   pub type VariableGetRequest = super::env::EnvGetRequest;
   pub type VariableGetResponse = super::env::EnvGetResponse;
   pub type VariableListKeysResponse = super::env::EnvListResponse;
+  pub type VariableGetRequestRef<'a> = super::env::EnvGetRequestRef<'a>;
+  pub type VariableGetResponseRef<'a> = super::env::EnvGetResponseRef<'a>;
+  pub type VariableListKeysResponseRef<'a> = super::env::EnvListResponseRef<'a>;
 }

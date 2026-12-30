@@ -79,6 +79,12 @@ impl HttpStreamRouteResponse {
     }
     super::http::validate_http_headers(&self.headers)
   }
+  pub fn to_postcard_bounded(&self) -> Result<Vec<u8>, GuestError> {
+    encode_validated(self, self.validate_headers())
+  }
+  pub fn from_postcard_bounded(bytes: &[u8]) -> Result<Self, GuestError> {
+    decode_validated(bytes, Self::validate_headers)
+  }
   pub fn initial_chunk(mut self, chunk: impl Into<Vec<u8>>) -> Self {
     self.initial_chunk = chunk.into();
     self
