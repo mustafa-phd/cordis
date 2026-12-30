@@ -268,10 +268,10 @@ impl EnvLookup for HashMap<String, String> {
     self.get(key).map(String::as_str)
   }
 }
+pub(crate) const PLUGIN_BUILD_KEYS: &[&str] = &["plugins", "wasm_plugins", "wasmPlugins", "builds", "plugin_builds", "pluginBuilds"];
 pub fn extract_plugin_builds(value: &ConfigValue) -> Result<Vec<PluginBuildConfig>, PluginPolicyError> {
-  const KEYS: &[&str] = &["plugins", "wasm_plugins", "wasmPlugins", "builds", "plugin_builds", "pluginBuilds"];
   let mut out = Vec::new();
-  crate::wasm_host::walk_config_objects(value, KEYS, &mut |v, es, _| {
+  crate::wasm_host::walk_config_objects(value, PLUGIN_BUILD_KEYS, &mut |v, es, _| {
     let Some(_) = es.get("source") else { return Ok(()) };
     let path = es.get("id").and_then(ConfigValue::as_str).or_else(|| es.get("name").and_then(ConfigValue::as_str)).unwrap_or("<plugin>").to_string();
     let cfg = extract_config::<PluginBuildConfig>(v).map_err(|e| PluginPolicyError { path, reason: e.to_string() })?;

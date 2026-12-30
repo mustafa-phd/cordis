@@ -14,8 +14,8 @@ pub use manifest::{
 pub(crate) use manifest::{walk_config_objects, walk_wasm_decls};
 #[cfg(feature = "hmr")]
 pub(crate) use policy::resolve_wasm_manifest_from_preread;
+pub use policy::resolve_worker_wasm_capabilities;
 pub(crate) use policy::{BootWasmPolicy, ManifestCheckMode, build_cli_wasm_inserts, prepare_boot_wasm_policy, prepare_wasm_decl_with_verified, validate_manifest_policy, verify_wasm_bundle_envelope};
-pub use policy::{resolve_wasm_manifest_for_path, resolve_worker_wasm_capabilities};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

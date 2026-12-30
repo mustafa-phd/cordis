@@ -486,23 +486,26 @@ impl PosixTileStore {
     let Some(raw) = self.root.read_leaf(pdir_cap, rel, leaf, (codec.max_tile_bytes)(expected), codec.limit_kind)? else { return Ok(None) };
     (codec.decode_tile)(&raw, expected, truncate_to).map(Some)
   }
-  fn for_each_partial_entry(&self, pdir: &Path, mut f: impl FnMut(usize, &CapDir, &OsStr, PathBuf) -> Result<(), IntegrityError>) -> Result<(), IntegrityError> {
-    self.root.with_dir(pdir, false, |pdir_cap| {
-      let entries = match pdir_cap.entries() {
-        Ok(it) => it,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+  fn for_each_partial_in_dir(&self, pdir_cap: &CapDir, pdir: &Path, mut f: impl FnMut(usize, std::ffi::OsString) -> Result<(), IntegrityError>) -> Result<(), IntegrityError> {
+    let entries = match pdir_cap.entries() {
+      Ok(it) => it,
+      Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+      Err(e) => return Err(self.root.rel_err(pdir, e)),
+    };
+    for entry in entries {
+      let name = match entry {
+        Ok(e) => e.file_name(),
+        Err(e) if e.kind() == ErrorKind::NotFound => continue,
         Err(e) => return Err(self.root.rel_err(pdir, e)),
       };
-      for entry in entries {
-        let name = match entry {
-          Ok(e) => e.file_name(),
-          Err(e) if e.kind() == ErrorKind::NotFound => continue,
-          Err(e) => return Err(self.root.rel_err(pdir, e)),
-        };
-        parse_partial_width(&name).map(|w| f(w, pdir_cap, &name, pdir.join(&name))).transpose()?;
+      if let Some(w) = parse_partial_width(&name) {
+        f(w, name)?;
       }
-      Ok(())
-    })?;
+    }
+    Ok(())
+  }
+  fn for_each_partial_entry(&self, pdir: &Path, mut f: impl FnMut(usize, &CapDir, &OsStr, PathBuf) -> Result<(), IntegrityError>) -> Result<(), IntegrityError> {
+    self.root.with_dir(pdir, false, |pdir_cap| self.for_each_partial_in_dir(pdir_cap, pdir, |w, name| f(w, pdir_cap, &name, pdir.join(&name))))?;
     Ok(())
   }
   fn read_tile_with<V: DeserializeOwned>(&self, full_rel: &Path, pdir: &Path, width: usize, codec: &TileCodec<V>) -> Result<Option<Vec<V>>, IntegrityError> {
@@ -533,25 +536,13 @@ impl PosixTileStore {
           if let Some(v) = self.read_tile_leaf_with(pdir_cap, &pdir.join(exact_leaf), exact_leaf, width, width, codec)? {
             return Ok(PartialProbe::Found(v));
           }
-          let entries = match pdir_cap.entries() {
-            Ok(it) => it,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(PartialProbe::Empty),
-            Err(e) => return Err(self.root.rel_err(pdir, e)),
-          };
           let mut widest: Option<(usize, std::ffi::OsString)> = None;
-          for entry in entries {
-            let name = match entry {
-              Ok(e) => e.file_name(),
-              Err(e) if e.kind() == ErrorKind::NotFound => continue,
-              Err(e) => return Err(self.root.rel_err(pdir, e)),
-            };
-            if let Some(w) = parse_partial_width(&name)
-              && w > width
-              && widest.as_ref().is_none_or(|(b, _)| w > *b)
-            {
+          self.for_each_partial_in_dir(pdir_cap, pdir, |w, name| {
+            if w > width && widest.as_ref().is_none_or(|(b, _)| w > *b) {
               widest = Some((w, name));
             }
-          }
+            Ok(())
+          })?;
           let Some((w, wider_leaf)) = widest else { return Ok(PartialProbe::Empty) };
           Ok(match self.read_tile_leaf_with(pdir_cap, &pdir.join(&wider_leaf), &wider_leaf, w, width, codec)? {
             Some(v) => PartialProbe::Found(v),

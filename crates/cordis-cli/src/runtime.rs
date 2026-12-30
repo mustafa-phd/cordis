@@ -650,9 +650,7 @@ impl NativeRuntime {
     let (intercept, wasm_confined_root) = match validated_wasm_fs_root.as_deref() {
       Some(root) => {
         let mut u = cordis_fs::resolve_path(root, Some(&base_url)).map_err(StartupError::boot)?;
-        if !u.path().ends_with('/') {
-          u.set_path(&format!("{}/", u.path()));
-        }
+        crate::ensure_url_trailing_slash(&mut u);
         let confined_path = u.to_file_path().map_or_else(
           |()| base_dir_canon.clone(),
           |p| {

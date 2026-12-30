@@ -414,14 +414,10 @@ impl Default for IncludeConfig {
 type PrevalidatedWasmMap = HashMap<(Vec<String>, Option<String>, String), (std::path::PathBuf, cordis_package_wasm::WasmPluginManifest)>;
 impl Include {
   pub async fn start(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap) -> Result<Self, IncludeError> {
-    Self::start_internal(ctx, fs, config, components, (None, None), None, (None, HashMap::new())).await
+    Self::start_internal(ctx, fs, config, components, None, None, (None, HashMap::new())).await
   }
   pub async fn start_with_wasm_loader(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader) -> Result<Self, IncludeError> {
-    Self::start_internal(ctx, fs, config, components, (Some(wasm_loader), None), None, (None, HashMap::new())).await
-  }
-  #[doc(hidden)]
-  pub async fn start_with_spawner(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, spawner: SpecSpawner) -> Result<Self, IncludeError> {
-    Self::start_internal(ctx, fs, config, components, (None, Some(spawner)), None, (None, HashMap::new())).await
+    Self::start_internal(ctx, fs, config, components, Some(wasm_loader), None, (None, HashMap::new())).await
   }
   fn parse_config_sources(url: &str, content: &str, ov_texts: Vec<(usize, String, String)>) -> Result<(Vec<ConfigValue>, Vec<Vec<ConfigValue>>), IncludeError> {
     let base = crate::yaml::parse_top_level_array(url, content).map_err(LoadReconcileError::Yaml)?;
@@ -432,7 +428,7 @@ impl Include {
     ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader, preloaded: PreloadedInclude,
     (manifest_registry, verified_boot): (WasmManifestRegistry, HashMap<std::path::PathBuf, cordis_package_wasm::VerifiedWasmBundle>),
   ) -> Result<Self, IncludeError> {
-    Self::start_internal(ctx, fs, config, components, (Some(wasm_loader), None), Some(preloaded), (Some(manifest_registry), verified_boot)).await
+    Self::start_internal(ctx, fs, config, components, Some(wasm_loader), Some(preloaded), (Some(manifest_registry), verified_boot)).await
   }
   pub(crate) async fn preload_config(fs: &Fs, config: &IncludeConfig) -> Result<PreloadedInclude, IncludeError> {
     let (url, overlay_urls) = Self::resolve_config_urls(fs, config.path.as_str(), config.mode.as_deref())?;
@@ -488,8 +484,8 @@ impl Include {
     Ok((content, ov_texts, digest))
   }
   async fn start_internal(
-    ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, (wasm_loader, custom_spawner): (Option<cordis_package_wasm::WasmPluginLoader>, Option<SpecSpawner>),
-    preloaded: Option<PreloadedInclude>, (manifest_registry, verified_boot): (Option<WasmManifestRegistry>, HashMap<std::path::PathBuf, cordis_package_wasm::VerifiedWasmBundle>),
+    ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: Option<cordis_package_wasm::WasmPluginLoader>, preloaded: Option<PreloadedInclude>,
+    (manifest_registry, verified_boot): (Option<WasmManifestRegistry>, HashMap<std::path::PathBuf, cordis_package_wasm::VerifiedWasmBundle>),
   ) -> Result<Self, IncludeError> {
     let (url, overlay_urls) = Self::resolve_config_urls(&fs, config.path.as_str(), config.mode.as_deref())?;
     let global_realms: GlobalRealmMap = Arc::new(Mutex::new(HashMap::new()));
@@ -502,7 +498,7 @@ impl Include {
       let registry = Arc::new(manifest_registry.unwrap_or_else(|| WasmManifestRegistry::from_map(config.wasm_manifests)));
       let wasm = WasmSpawnerState::with_registry(loader, base_dir, registry).with_boot_state(config.wasm_inject, verified_boot);
       let env = SpecRuntimeEnv { components: components.clone(), global_realms, wasm: wasm.clone(), group_path: Vec::new() };
-      let spawner = custom_spawner.unwrap_or_else(|| Arc::new(move |parent_ctx: &Context, decl: ConfigValue| spawn_decl_fiber(parent_ctx, decl, &env)) as SpecSpawner);
+      let spawner: SpecSpawner = Arc::new(move |parent_ctx: &Context, decl: ConfigValue| spawn_decl_fiber(parent_ctx, decl, &env));
       (wasm, spawner)
     };
     let env = config.env.unwrap_or_else(|| Arc::new(std::env::vars().collect()));

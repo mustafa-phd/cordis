@@ -1285,12 +1285,15 @@ mod rt {
           .map_err(|e| syn(cmd, format!("invalid JSON in `--variable` file `{trimmed}`: {e}")))?
           .into_iter()
           .try_for_each(|(k, v)| {
-            let s = match v {
-              serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_) => None,
-              serde_json::Value::String(s) => Some(s),
-              o => Some(o.to_string()),
-            };
-            emit_kv("JSON", k, s)
+            emit_kv(
+              "JSON",
+              k,
+              match v {
+                serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_) => None,
+                serde_json::Value::String(s) => Some(s),
+                o => Some(o.to_string()),
+              },
+            )
           });
         #[cfg(not(feature = "json"))]
         Err(syn(cmd, format!("`--variable` JSON file `{trimmed}` requires the `json` feature")))
@@ -1298,12 +1301,15 @@ mod rt {
       "toml" => {
         #[cfg(feature = "builder")]
         return toml::from_str::<toml::Table>(&text).map_err(|e| syn(cmd, format!("invalid TOML in `--variable` file `{trimmed}`: {e}")))?.into_iter().try_for_each(|(k, v)| {
-          let s = match v {
-            toml::Value::Array(_) | toml::Value::Table(_) => None,
-            toml::Value::String(s) => Some(s),
-            o => Some(o.to_string()),
-          };
-          emit_kv("TOML", k, s)
+          emit_kv(
+            "TOML",
+            k,
+            match v {
+              toml::Value::Array(_) | toml::Value::Table(_) => None,
+              toml::Value::String(s) => Some(s),
+              o => Some(o.to_string()),
+            },
+          )
         });
         #[cfg(not(feature = "builder"))]
         Err(syn(cmd, format!("`--variable` TOML file `{trimmed}` requires the `builder` feature")))

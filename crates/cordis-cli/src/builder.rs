@@ -365,34 +365,31 @@ pub fn validate_polyglot_plugin_source(spec: &ResolvedPluginBuild, steps: &[Vec<
       .map(|_| ())
   })
 }
-fn reconfine_output_path(canon_root: &Path, project_root: &Path, output_path: &Path, id: &str) -> BuildResult<PathBuf> {
-  let pol = |reason: String| BuildError::Policy(PluginPolicyError { path: id.to_owned(), reason });
-  let rel_raw = if output_path.is_absolute() {
-    output_path.strip_prefix(canon_root).or_else(|_| output_path.strip_prefix(project_root)).map_err(|_| pol(format!("output `{}` escapes project root", output_path.display())))?
-  } else {
-    output_path
-  };
-  let rel = normalize_confined_rel_path(rel_raw).filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| pol(format!("output `{}` escapes project root", output_path.display())))?;
-  let mut cur = canon_root.to_path_buf();
-  for comp in rel.components() {
-    cur.push(comp);
-    if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
-      return Err(pol(format!("output `{}` contains forbidden symlink component", output_path.display())));
-    }
-  }
-  canonicalize_best_effort(&canon_root.join(&rel)).filter(|p| p.starts_with(canon_root) && p != canon_root).ok_or_else(|| pol(format!("output `{}` escapes project root", output_path.display())))
-}
-fn confine_build_wasm_path(canon_base: &Path, raw: &str, label: &str, id: &str) -> BuildResult<PathBuf> {
-  let pol = |reason: String| BuildError::Policy(PluginPolicyError { path: format!("{id} ({raw})"), reason });
-  let rel = normalize_confined_rel_path(Path::new(raw.trim())).filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| pol(format!("{label} `{raw}` escapes project root")))?;
+fn confine_rel_path(canon_base: &Path, rel_raw: &Path, display: &dyn std::fmt::Display, label: &str, err_path: String) -> BuildResult<PathBuf> {
+  let pol = |reason: String| BuildError::Policy(PluginPolicyError { path: err_path.clone(), reason });
+  let rel = normalize_confined_rel_path(rel_raw).filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| pol(format!("{label} `{display}` escapes project root")))?;
   let mut cur = canon_base.to_path_buf();
   for comp in rel.components() {
     cur.push(comp);
     if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
-      return Err(pol(format!("{label} `{raw}` contains forbidden symlink component")));
+      return Err(pol(format!("{label} `{display}` contains forbidden symlink component")));
     }
   }
-  canonicalize_best_effort(&canon_base.join(&rel)).filter(|p| p.starts_with(canon_base) && p != canon_base).ok_or_else(|| pol(format!("{label} `{raw}` escapes project root")))
+  canonicalize_best_effort(&canon_base.join(&rel)).filter(|p| p.starts_with(canon_base) && p != canon_base).ok_or_else(|| pol(format!("{label} `{display}` escapes project root")))
+}
+fn reconfine_output_path(canon_root: &Path, project_root: &Path, output_path: &Path, id: &str) -> BuildResult<PathBuf> {
+  let rel_raw = if output_path.is_absolute() {
+    output_path
+      .strip_prefix(canon_root)
+      .or_else(|_| output_path.strip_prefix(project_root))
+      .map_err(|_| BuildError::Policy(PluginPolicyError { path: id.to_owned(), reason: format!("output `{}` escapes project root", output_path.display()) }))?
+  } else {
+    output_path
+  };
+  confine_rel_path(canon_root, rel_raw, &output_path.display(), "output", id.to_owned())
+}
+fn confine_build_wasm_path(canon_base: &Path, raw: &str, label: &str, id: &str) -> BuildResult<PathBuf> {
+  confine_rel_path(canon_base, Path::new(raw.trim()), &raw, label, format!("{id} ({raw})"))
 }
 pub fn resolve_plugin_builds(base: &Path, cfgs: &[PluginBuildConfig], opts: &BuildRunOptions) -> BuildResult<Vec<ResolvedPluginBuild>> {
   let target = validate_wasm_build_target(&opts.target).map_err(bmsg)?;
@@ -821,19 +818,15 @@ fn validate_rust_plugin_source_with_artifact(dir: &Path, id: &str, allowed_crate
     if enclosing_ws {
       break;
     }
-    let mut next_local: Vec<PathBuf> = pkg_by_dir.keys().filter(|d| !visited.contains(*d) && d.starts_with(confinement_root)).cloned().collect();
-    if !next_local.is_empty() {
-      next_local.sort();
-      queue.extend(next_local);
-      continue;
+    let mut next: Vec<PathBuf> = pkg_by_dir.keys().filter(|d| !visited.contains(*d) && d.starts_with(confinement_root)).cloned().collect();
+    if next.is_empty() {
+      next = pkg_by_dir.keys().filter(|d| !visited.contains(*d)).cloned().collect();
     }
-    let mut next_other: Vec<PathBuf> = pkg_by_dir.keys().filter(|d| !visited.contains(*d)).cloned().collect();
-    if !next_other.is_empty() {
-      next_other.sort();
-      queue.extend(next_other);
-      continue;
+    if next.is_empty() {
+      break;
     }
-    break;
+    next.sort();
+    queue.extend(next);
   }
   Ok(pkg_by_dir.get(&root).and_then(wasm_filename_from_pkg))
 }

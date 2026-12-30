@@ -125,6 +125,22 @@ pub use {
 fn ensure<E>(ok: bool, err: impl FnOnce() -> E) -> Result<(), E> {
   ok.then_some(()).ok_or_else(err)
 }
+pub(crate) fn check_mode_name(mode: &str) -> Result<&str, &'static str> {
+  let t = mode.trim();
+  let bad = [
+    (mode.contains('\0'), "mode name cannot contain null bytes"),
+    (mode.contains(['/', '\\']), "mode name cannot contain path separators"),
+    (t.is_empty(), "mode name cannot be empty"),
+    (t == "." || t == ".." || t.contains(".."), "mode name cannot contain '..' segments"),
+  ];
+  bad.into_iter().find_map(|(c, r)| c.then_some(Err(r))).unwrap_or(Ok(t))
+}
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) fn ensure_url_trailing_slash(url: &mut url::Url) {
+  if !url.path().ends_with('/') {
+    url.set_path(&format!("{}/", url.path()));
+  }
+}
 #[cfg(all(any(feature = "runtime", feature = "builder", feature = "hmr"), not(target_arch = "wasm32")))]
 async fn blocking<T: Send + 'static, E: Send + 'static>(f: impl FnOnce() -> Result<T, E> + Send + 'static, on_join: impl FnOnce(tokio::task::JoinError) -> E) -> Result<T, E> {
   tokio::task::spawn_blocking(f).await.map_err(on_join)?

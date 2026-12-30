@@ -1,11 +1,11 @@
 use super::{
   atomic::{commit_atomic_temp, flush_file, open_atomic_temp},
   confinement::{ConfinedRoot, RootCache, Target, fast_confined_root, resolve_realpath_sync},
-  io_util::{Op, assert_file, denied, err_for, io_err, is_escape_err, ms_to_system_time, not_dir, to_entry, to_entry_owned, to_path, to_path_cow, to_version},
+  io_util::{Op, assert_file, denied, err_for, io_err, is_escape_err, not_dir, to_entry, to_entry_owned, to_path, to_path_cow, to_version},
   ops::{
-    LocalFileHandle, LocalWalkState, READDIR_BATCH, batched_stream, copy_sync, ensure_dir_stats, hard_link_sync, initial_read_len, mkdir_sync, open_for_write, open_local, read_chunk_std,
-    read_dir_batch, read_limit_err, read_link_sync, read_to_eof_std, rename_sync, resolve_with_root, spawn_fs, stat_sync, statfs_sync, stream_from_file, stream_write_chunks, symlink_sync,
-    unlink_if_inode, walk_next_batch,
+    LocalFileHandle, LocalWalkState, READDIR_BATCH, batched_stream, check_read_limit, copy_sync, ensure_dir_stats, hard_link_sync, initial_read_len, max_probe_for, mkdir_sync, open_for_write,
+    open_local, read_chunk_std, read_dir_batch, read_link_sync, read_to_eof_std, rename_sync, resolve_with_root, spawn_fs, stat_sync, statfs_sync, stream_from_file, stream_write_chunks, symlink_sync,
+    to_std_file_times, unlink_if_inode, walk_next_batch,
   },
   safe_open::{CapDir, SafeOpenOptions},
   watcher::{WatcherQuotaSlot, watch_path_with_root},
@@ -237,18 +237,12 @@ impl FsProvider for LocalFs {
         if rem == Some(0) {
           return Ok((ver, Vec::new(), None, url));
         }
-        if let Some(max) = max_read_bytes {
-          let avail = meta.len().saturating_sub(start);
-          let expected = rem.map_or(avail, |r| r.min(avail));
-          ensure(expected <= max, || read_limit_err(expected, max, &url))?;
-        }
+        let avail = meta.len().saturating_sub(start);
+        check_read_limit(rem.map_or(avail, |r| r.min(avail)), max_read_bytes, &url)?;
         (start > 0).then(|| sf.seek(SeekFrom::Start(start))).transpose().map_err(|e| io_err(e, &url, Op::Read))?;
-        let max_probe = max_read_bytes.map_or(usize::MAX, |m| usize::try_from(m).unwrap_or(usize::MAX).saturating_add(1));
-        let to_read = initial_read_len(meta.len(), start, rem).min(max_probe);
+        let to_read = initial_read_len(meta.len(), start, rem).min(max_probe_for(max_read_bytes));
         let buf = read_chunk_std(&mut sf, to_read, &url)?;
-        if let Some(max) = max_read_bytes {
-          ensure((buf.len() as u64) <= max, || read_limit_err(buf.len() as u64, max, &url))?;
-        }
+        check_read_limit(buf.len() as u64, max_read_bytes, &url)?;
         let (n, rem_after) = (buf.len(), rem.map(|r| r.saturating_sub(buf.len() as u64)));
         Ok((ver, buf, (n == to_read && rem_after != Some(0)).then_some((sf, rem_after)), url))
       })
@@ -335,9 +329,7 @@ impl FsProvider for LocalFs {
   }
   fn set_times(&self, url: Url, times: FileTimes, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
     self.run(url, ctx, false, move |e, t, ctx, r, u| {
-      let mut st = std::fs::FileTimes::new();
-      st = times.accessed_ms.map(|a| ms_to_system_time(a, &u)).transpose()?.map_or(st, |a| st.set_accessed(a));
-      st = times.modified_ms.map(|m| ms_to_system_time(m, &u)).transpose()?.map_or(st, |m| st.set_modified(m));
+      let st = to_std_file_times(times, &u)?;
       let mut target = Target::open(&e, ctx.primary_root(), Some(&r), &u, Op::Mut, false, false)?;
       let spec = if cfg!(windows) { SafeOpenOptions::for_set_times() } else { SafeOpenOptions::read_only() };
       let file = target.run_io(true, t, &u, Op::Mut, false, |tg| tg.handle.open_with(&tg.rel, &spec.to_cap_options(false)).map(cap_std::fs::File::into_std))?;

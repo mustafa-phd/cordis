@@ -273,6 +273,13 @@ struct Subscriber {
   last_refresh_gen: u64,
   last_refresh_ok: bool,
 }
+impl Drop for Subscriber {
+  fn drop(&mut self) {
+    if let Some(q) = self.quota_slot.take() {
+      q.release();
+    }
+  }
+}
 struct DispatchCtx<'a> {
   kind: EventKind,
   both_dst: Option<&'a Path>,
@@ -561,14 +568,11 @@ impl HubWorker {
   fn remove_subscriber(&mut self, id: u64) {
     let Some(loc) = self.by_id.remove(&id) else { return };
     if let Some(bucket) = self.by_root.get_mut(&loc.root) {
-      if let Some(removed) = bucket.swap_remove(loc.recursive, loc.idx, |moved, new_idx| {
+      bucket.swap_remove(loc.recursive, loc.idx, |moved, new_idx| {
         if let Some(moved_loc) = self.by_id.get_mut(&moved.id) {
           moved_loc.idx = new_idx;
         }
-      }) && let Some(q) = removed.quota_slot
-      {
-        q.release();
-      }
+      });
       if bucket.is_empty() {
         self.by_root.remove(&loc.root);
       }
@@ -579,23 +583,14 @@ impl HubWorker {
     let regs = std::mem::take(&mut *lock(&self.pending_registers));
     for mut sub in regs {
       if self.shutdown.load(Ordering::Acquire) {
-        if let Some(q) = sub.quota_slot.take() {
-          q.release();
-        }
         break;
       }
       let Some(w) = sub.alive() else {
-        if let Some(q) = sub.quota_slot.take() {
-          q.release();
-        }
         LocalWatchHub::release_active(sub.hub_epoch, &sub.hub_released);
         continue;
       };
       let os_rec = sub.os_recursive();
       if let Err(e) = self.add_os_watch(&sub.root, os_rec) {
-        if let Some(q) = sub.quota_slot.take() {
-          q.release();
-        }
         w.emit_error(notify_err(e, w.url()));
         LocalWatchHub::release_active(sub.hub_epoch, &sub.hub_released);
         continue;
@@ -604,9 +599,6 @@ impl HubWorker {
         sub.seed_from(&w, sub.root.clone(), 0, &self.shutdown);
       }
       if self.shutdown.load(Ordering::Acquire) || w.is_closed() {
-        if let Some(q) = sub.quota_slot.take() {
-          q.release();
-        }
         self.remove_os_watch(&sub.root, os_rec);
         LocalWatchHub::release_active(sub.hub_epoch, &sub.hub_released);
         continue;
@@ -622,33 +614,26 @@ impl HubWorker {
     }
   }
   fn visit_matching_path(&self, p: &Path, start_depth: usize, seen: &mut FastHashSet<u64>, dead: &mut Vec<u64>, mut f: impl FnMut(&Watcher)) {
-    let mut cur: Option<&Path> = Some(p);
-    let mut depth = start_depth;
+    let mut visit = |sub: &Subscriber| {
+      if seen.insert(sub.id) {
+        if let Some(w) = sub.alive() {
+          f(&w);
+        } else {
+          dead.push(sub.id);
+        }
+      }
+    };
+    let (mut cur, mut depth) = (Some(p), start_depth);
     while let Some(anc) = cur {
       if let Some(bucket) = self.by_root.get(anc) {
         if depth <= 1 {
           for sub in &bucket.direct {
-            if sub.is_file && start_depth == 0 && p != sub.root && (p.parent() != Some(sub.root.as_path()) || sub.target_file.as_deref() != p.file_name()) {
-              continue;
-            }
-            if seen.insert(sub.id) {
-              if let Some(w) = sub.alive() {
-                f(&w);
-              } else {
-                dead.push(sub.id);
-              }
+            if !(sub.is_file && start_depth == 0 && p != sub.root && (p.parent() != Some(sub.root.as_path()) || sub.target_file.as_deref() != p.file_name())) {
+              visit(sub);
             }
           }
         }
-        for sub in &bucket.recursive {
-          if seen.insert(sub.id) {
-            if let Some(w) = sub.alive() {
-              f(&w);
-            } else {
-              dead.push(sub.id);
-            }
-          }
-        }
+        bucket.recursive.iter().for_each(&mut visit);
       }
       cur = anc.parent();
       depth += 1;
@@ -657,34 +642,24 @@ impl HubWorker {
   fn emit_any_global(&mut self) {
     self.broadcast_all(|w| w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any }));
   }
+  fn emit_any_paths<'a>(&mut self, items: impl IntoIterator<Item = (&'a Path, usize)>) {
+    let (mut seen, mut dead) = (FastHashSet::default(), Vec::new());
+    for (p, depth) in items {
+      self.visit_matching_path(p, depth, &mut seen, &mut dead, |w| w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any }));
+    }
+    self.prune_dead(dead);
+  }
   fn emit_any_for_paths(&mut self, paths: &[PathBuf]) {
     if paths.is_empty() {
       return self.emit_any_global();
     }
-    let (mut seen, mut dead) = (FastHashSet::default(), Vec::new());
-    for p in paths {
-      self.visit_matching_path(p, 0, &mut seen, &mut dead, |w| {
-        w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any });
-      });
-    }
-    self.prune_dead(dead);
+    self.emit_any_paths(paths.iter().map(|p| (p.as_path(), 0)));
   }
   fn emit_overflow(&mut self, state: OverflowState) {
     if state.global {
       return self.emit_any_global();
     }
-    let (mut seen, mut dead) = (FastHashSet::default(), Vec::new());
-    for p in &state.paths {
-      self.visit_matching_path(p, 0, &mut seen, &mut dead, |w| {
-        w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any });
-      });
-    }
-    for d in &state.collapsed_dirs {
-      self.visit_matching_path(d, 1, &mut seen, &mut dead, |w| {
-        w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any });
-      });
-    }
-    self.prune_dead(dead);
+    self.emit_any_paths(state.paths.iter().map(|p| (p.as_path(), 0)).chain(state.collapsed_dirs.iter().map(|d| (d.as_path(), 1))));
   }
   fn next_due(&mut self) -> Option<Instant> {
     while let Some(&Reverse((due, id))) = self.due_heap.peek() {
@@ -911,35 +886,34 @@ impl LocalWatchHub {
     let _ = tx.try_send(HubMsg::Wake);
     Ok(Box::new(move || Self::unregister(hub_epoch, id, &hub_released)))
   }
-  fn release_active(hub_epoch: u64, hub_released: &AtomicBool) {
+  fn detach_active(hub_epoch: u64, remove_id: Option<u64>, hub_released: &AtomicBool) {
     if hub_released.swap(true, Ordering::AcqRel) {
       return;
     }
     let mut hub = lock(&HUB);
     let Some(slot) = hub.slot.as_mut().filter(|s| s.epoch == hub_epoch) else { return };
     slot.active = slot.active.saturating_sub(1);
-    if slot.active == 0 {
+    let tx = if slot.active == 0 {
       slot.shutdown.store(true, Ordering::Release);
+      let tx = remove_id.map(|_| slot.tx.clone());
       hub.slot = None;
+      tx
+    } else if let Some(id) = remove_id {
+      lock(&slot.pending_removals).push(id);
+      Some(slot.tx.clone())
+    } else {
+      None
+    };
+    drop(hub);
+    if let Some(tx) = tx {
+      let _ = tx.try_send(HubMsg::Wake);
     }
   }
+  fn release_active(hub_epoch: u64, hub_released: &AtomicBool) {
+    Self::detach_active(hub_epoch, None, hub_released);
+  }
   fn unregister(hub_epoch: u64, id: u64, hub_released: &AtomicBool) {
-    if hub_released.swap(true, Ordering::AcqRel) {
-      return;
-    }
-    let mut hub = lock(&HUB);
-    let Some(slot) = hub.slot.as_mut().filter(|s| s.epoch == hub_epoch) else { return };
-    slot.active = slot.active.saturating_sub(1);
-    let last = slot.active == 0;
-    let tx = slot.tx.clone();
-    if last {
-      slot.shutdown.store(true, Ordering::Release);
-      hub.slot = None;
-    } else {
-      lock(&slot.pending_removals).push(id);
-    }
-    drop(hub);
-    let _ = tx.try_send(HubMsg::Wake);
+    Self::detach_active(hub_epoch, Some(id), hub_released);
   }
 }
 

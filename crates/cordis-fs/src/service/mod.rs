@@ -474,31 +474,40 @@ impl Fs {
     let u = self.resolve(p)?;
     self.run_op_resolved(u, req, chk, op, fl, f).await
   }
-  pub async fn mkdtemp(&self, prefix: impl Into<PathInput>) -> FsResult<Url> {
+  async fn create_temp_entry(
+    &self, prefix: impl Into<PathInput>, op: &str, chk: fn(SupportedOps) -> bool, trailing_slash: bool, require_exclusive: bool,
+    create: impl for<'a> Fn(&'a dyn FsProvider, Url, &'a OpContext) -> BoxFuture<'a, FsResult<()>>,
+  ) -> FsResult<Url> {
     let pu = self.resolve(prefix)?;
     ensure(is_hierarchical(&pu), || inv_path(&pu, format!("non-hierarchical {pu}")))?;
     let (parent, leaf) = temp::split_temp_prefix(pu)?;
-    let (m, mut rp, _) = self.prep_confined(&parent, FsPermissionSet::WRITE, |o| o.mkdir, "mkdtemp", true).await?;
+    let (m, mut rp, _) = self.prep_confined(&parent, FsPermissionSet::WRITE, chk, op, true).await?;
+    if require_exclusive {
+      ensure(m.provider.capabilities().exclusive, || not_sup(&parent, "exclusive write not supported"))?;
+    }
     ensure_trailing_slash(&mut rp);
     retry_async(
       ATOMIC_TEMP_ATTEMPTS,
       || {
-        let (parent, rp, leaf, m) = (&parent, &rp, &leaf, &m);
+        let (parent, rp, leaf, m, create) = (&parent, &rp, &leaf, &m, &create);
         async move {
           let seg = format!("{leaf}{}", &next_temp_name("")[8..20]);
-          let cand_req = append_encoded_segments(parent, std::slice::from_ref(&seg), true);
-          self.check_policy(&cand_req, FsPermissionSet::WRITE, "mkdtemp").map_err(|e| (e, false))?;
-          let cand = append_encoded_segments(rp, std::slice::from_ref(&seg), true);
-          let ctx = op_ctx(conf_root(self.policy.as_deref(), &cand, &cand_req, FsPermissionSet::WRITE, "mkdtemp").map_err(|e| (e, false))?);
-          m.provider.mkdir(cand.clone(), false, &ctx).await.map(|()| cand).map_err(|e| {
+          let cand_req = append_encoded_segments(parent, std::slice::from_ref(&seg), trailing_slash);
+          self.check_policy(&cand_req, FsPermissionSet::WRITE, op).map_err(|e| (e, false))?;
+          let cand = append_encoded_segments(rp, std::slice::from_ref(&seg), trailing_slash);
+          let ctx = op_ctx(conf_root(self.policy.as_deref(), &cand, &cand_req, FsPermissionSet::WRITE, op).map_err(|e| (e, false))?);
+          create(m.provider.as_ref(), cand.clone(), &ctx).await.map(|()| cand).map_err(|e| {
             let r = e.code == FsErrorCode::AlreadyExists;
-            (self.redact_err(e, &cand_req, FsPermissionSet::WRITE, "mkdtemp"), r)
+            (self.redact_err(e, &cand_req, FsPermissionSet::WRITE, op), r)
           })
         }
       },
       |_| std::future::ready(()),
     )
     .await
+  }
+  pub async fn mkdtemp(&self, prefix: impl Into<PathInput>) -> FsResult<Url> {
+    self.create_temp_entry(prefix, "mkdtemp", |o| o.mkdir, true, false, |p, u, c| p.mkdir(u, false, c)).await
   }
   pub async fn temp_dir(&self, prefix: impl Into<PathInput>) -> FsResult<TempDir> {
     let url = self.mkdtemp(prefix).await?;
@@ -511,31 +520,16 @@ impl Fs {
     }
   }
   pub async fn temp_file(&self, prefix: impl Into<PathInput>) -> FsResult<TempFile> {
-    let pu = self.resolve(prefix)?;
-    ensure(is_hierarchical(&pu), || inv_path(&pu, format!("non-hierarchical {pu}")))?;
-    let (parent, leaf) = temp::split_temp_prefix(pu)?;
-    let (m, mut rp, _) = self.prep_confined(&parent, FsPermissionSet::WRITE, |o| o.write, "temp_file", true).await?;
-    ensure(m.provider.capabilities().exclusive, || not_sup(&parent, "exclusive write not supported"))?;
-    ensure_trailing_slash(&mut rp);
-    let url = retry_async(
-      ATOMIC_TEMP_ATTEMPTS,
-      || {
-        let (parent, rp, leaf, m) = (&parent, &rp, &leaf, &m);
-        async move {
-          let seg = format!("{leaf}{}", &next_temp_name("")[8..20]);
-          let cand_req = append_encoded_segments(parent, std::slice::from_ref(&seg), false);
-          self.check_policy(&cand_req, FsPermissionSet::WRITE, "temp_file").map_err(|e| (e, false))?;
-          let cand = append_encoded_segments(rp, std::slice::from_ref(&seg), false);
-          let ctx = op_ctx(conf_root(self.policy.as_deref(), &cand, &cand_req, FsPermissionSet::WRITE, "temp_file").map_err(|e| (e, false))?);
-          m.provider.write_bytes(cand.clone(), Vec::new(), WriteOptions { exclusive: true, ..Default::default() }, &ctx).await.map(|_| cand).map_err(|e| {
-            let r = e.code == FsErrorCode::AlreadyExists;
-            (self.redact_err(e, &cand_req, FsPermissionSet::WRITE, "temp_file"), r)
-          })
-        }
-      },
-      |_| std::future::ready(()),
-    )
-    .await?;
+    let url = self
+      .create_temp_entry(
+        prefix,
+        "temp_file",
+        |o| o.write,
+        false,
+        true,
+        |p, u, c| Box::pin(async move { p.write_bytes(u, Vec::new(), WriteOptions { exclusive: true, ..Default::default() }, c).await.map(|_| ()) }),
+      )
+      .await?;
     Ok(TempFile::from_created(self.clone(), url))
   }
   pub(super) fn remove_best_effort_sync(&self, url: &Url, recursive: bool) {
@@ -999,6 +993,15 @@ impl Fs {
     let mount = self.route_op(&url, FsPermissionSet::WATCH, |o| o.watch, "watch")?;
     Ok((url, mount))
   }
+  fn finish_remount_err(&self, w: Arc<Watcher>, id: u64, mount_id: u64, err: FsError) -> FsResult<Arc<Watcher>> {
+    if let Some(entry) = write(&self.inner.state).watchers.get_mut(&id) {
+      entry.mount_id = Some(mount_id);
+      entry.active = true;
+    }
+    w.emit_error(err);
+    self.install_watch_unregister(&w, id);
+    Ok(w)
+  }
   fn start_watcher(&self, mount: &Mount, url: Url, opts: WatchOptions) -> FsResult<Arc<Watcher>> {
     let req_url = url.clone();
     let url = Self::resolve_watch_for_mount(mount, &url, self.policy.as_deref())?;
@@ -1025,13 +1028,7 @@ impl Fs {
             write(&self.inner.state).watchers.remove(&id);
             return Err(err);
           }
-          if let Some(entry) = write(&self.inner.state).watchers.get_mut(&id) {
-            entry.mount_id = Some(cur_mount.id);
-            entry.active = true;
-          }
-          w.emit_error(err);
-          self.install_watch_unregister(&w, id);
-          return Ok(w);
+          return self.finish_remount_err(w, id, cur_mount.id, err);
         }
       };
       match w.set_disposer(Some(d)) {
@@ -1085,15 +1082,7 @@ impl Fs {
           cur_mount = next;
           is_remount = true;
         }
-        Err(e) => {
-          if let Some(entry) = write(&self.inner.state).watchers.get_mut(&id) {
-            entry.mount_id = Some(next.id);
-            entry.active = true;
-          }
-          w.emit_error(e);
-          self.install_watch_unregister(&w, id);
-          return Ok(w);
-        }
+        Err(e) => return self.finish_remount_err(w, id, next.id, e),
       }
     }
   }
