@@ -2800,7 +2800,7 @@ async fn in_order_and_ooo_head_assembly_large_body_suspense_and_limits() {
   // 4. max_output_bytes accounts for deferred </head> closing tag in InOrder
   let small_doc = || doc([title("A")], [h("p").text("body")]);
   let exact = render_to_string_with_options(small_doc(), &base_opts).await.unwrap();
-  assert!(render_to_string_with_options(small_doc(), &base_opts.clone().with_max_output_bytes(Some(exact.len()))).await.is_ok());
+  assert_eq!(render_to_string_with_options(small_doc(), &base_opts.clone().with_max_output_bytes(Some(exact.len()))).await.expect("exact max_output_bytes budget"), exact);
   assert!(matches!(render_to_string_with_options(small_doc(), &base_opts.clone().with_max_output_bytes(Some(exact.len() - 1))).await, Err(SsrError::Limit(_))));
 }
 
@@ -3587,7 +3587,7 @@ async fn strict_csp3_base64_value_nonce_validation() {
     let html = render_to_string_with_options(doc([h("title").text("Ok")], [make_island("App", Some(ClientDirective::Load))]), &opts)
       .await
       .unwrap_or_else(|e| panic!("render rejected valid nonce {valid:?}: {e}"));
-    assert!(html.contains(&format!(r#"nonce="{valid}""#)), "rendered HTML missing valid nonce {valid:?}: {html}");
+    assert!(html.contains(&format!(r#"<script nonce="{valid}">"#)), "rendered HTML missing <script nonce=\"{valid}\">: {html}");
   }
   for bad in [
     "", "=", "==", "===", "abc===", "a=b", "a==b", "=abc", "abc,def", "abc,script-src", "abc;def", "abc'def", "abc\"def", "abc def", "abc\tdef", "abc\ndef", "abc\rdef", "abc\0def", "abc\x7fdef",
@@ -7258,7 +7258,7 @@ fn ppr_signed_envelope_mac_verification_and_key_rotation() {
 
   // Explicit size limit enforcement.
   let payload_len = signed_k1.len() - 33;
-  assert!(PostponedState::from_signed_bytes_with_limit(&signed_k1, &ring_k1, payload_len).is_ok());
+  assert_eq!(PostponedState::from_signed_bytes_with_limit(&signed_k1, &ring_k1, payload_len).expect("verify at exact limit"), state);
   assert!(matches!(PostponedState::from_signed_bytes_with_limit(&signed_k1, &ring_k1, payload_len - 1), Err(SsrError::Codec(_))));
 }
 
@@ -7395,7 +7395,8 @@ fn ppr_validate_enforces_emitted_bytes_and_head_keys_invariants() {
   // 2. head_keys.len() == DEFAULT_MAX_HEAD_ELEMENTS is accepted; +1 is rejected.
   let mut w_max = wire_state_for_html("<div>x</div>", Vec::new());
   w_max.head_keys = (0..DEFAULT_MAX_HEAD_ELEMENTS).map(|i| WireHeadKey::MetaName(format!("k{i}"))).collect();
-  assert!(PostponedState::from_bytes(&postcard::to_allocvec(&w_max).expect("encode")).is_ok());
+  let decoded_max = PostponedState::from_bytes(&postcard::to_allocvec(&w_max).expect("encode")).expect("max head_keys accepted");
+  assert_eq!(decoded_max.prelude(), "<div>x</div>");
 
   w_max.head_keys.push(WireHeadKey::MetaName("overflow".into()));
   let res = PostponedState::from_bytes(&postcard::to_allocvec(&w_max).expect("encode"));
@@ -7437,7 +7438,8 @@ fn ppr_validate_enforces_emitted_bytes_and_head_keys_invariants() {
     WireHeadKey::Preload((Some("style".into()), "/App/Font.WOFF2".into())),
     WireHeadKey::Preload((None, "/Data/File.JSON".into())),
   ];
-  assert!(PostponedState::from_bytes(&postcard::to_allocvec(&w_ok).expect("encode")).is_ok());
+  let decoded_ok = PostponedState::from_bytes(&postcard::to_allocvec(&w_ok).expect("encode")).expect("valid head_keys accepted");
+  assert_eq!(decoded_ok.prelude(), "<div>x</div>");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -9500,7 +9502,7 @@ async fn ppr_loading_fallback_nonce_offsets_ooo_inorder_and_roundtrip() {
       .child(h("script").text("window.__STATIC_AFTER__=1;")),
   );
   let state = prerender(shell).await.expect("prerender with fallback inline tags");
-  assert!(state.validate().is_ok());
+  state.validate().expect("prerendered fallback-nonce state must validate");
 
   // Wire round-trip via unsigned and signed bytes preserves fallback nonce offsets.
   let raw_bytes = state.to_bytes().expect("to_bytes");
@@ -10233,12 +10235,14 @@ async fn ssr_resource_hints_hoisting_dedup_ppr_early_hints_and_swap_runtime() {
   // 3. PostponedState::from_bytes rejects non-normalized Preconnect HeadKey and malformed/injected preconnect Link headers.
   let mut bad_key_wire = wire_state_for_html("<p>ok</p>", vec![]);
   bad_key_wire.head_keys = vec![WireHeadKey::Preconnect((Some("ANONYMOUS".into()), "https://cdn.example.com".into()))];
-  assert!(PostponedState::from_bytes(&postcard::to_allocvec(&bad_key_wire).unwrap()).is_err());
+  let bad_key_res = PostponedState::from_bytes(&postcard::to_allocvec(&bad_key_wire).unwrap());
+  assert!(matches!(bad_key_res, Err(SsrError::Codec(_))), "non-normalized Preconnect HeadKey must fail with Codec error, got {bad_key_res:?}");
 
   let mut good_key_wire = wire_state_for_html("<p>ok</p>", vec![]);
   good_key_wire.head_keys = vec![WireHeadKey::Preconnect((Some("anonymous".into()), "https://cdn.example.com".into())), WireHeadKey::DnsPrefetch("https://cdn.example.com".into())];
   good_key_wire.link_headers = vec!["<https://cdn.example.com>; rel=preconnect; crossorigin=anonymous".into(), "<https://cdn.example.com>; rel=dns-prefetch".into()];
-  assert!(PostponedState::from_bytes(&postcard::to_allocvec(&good_key_wire).unwrap()).is_ok());
+  let decoded_good = PostponedState::from_bytes(&postcard::to_allocvec(&good_key_wire).unwrap()).expect("normalized Preconnect/DnsPrefetch wire state");
+  assert_eq!(decoded_good.link_headers(), good_key_wire.link_headers.as_slice());
 
   for bad_hdr in [
     "<http://cdn.example.com>; rel=preconnect", "<//cdn.example.com>; rel=preconnect", "<https://user@cdn.example.com>; rel=preconnect", "<https://cdn.example.com/path>; rel=preconnect",
@@ -10246,7 +10250,8 @@ async fn ssr_resource_hints_hoisting_dedup_ppr_early_hints_and_swap_runtime() {
   ] {
     let mut bad_hdr_wire = wire_state_for_html("<p>ok</p>", vec![]);
     bad_hdr_wire.link_headers = vec![bad_hdr.into()];
-    assert!(PostponedState::from_bytes(&postcard::to_allocvec(&bad_hdr_wire).unwrap()).is_err(), "must reject {bad_hdr:?}");
+    let bad_hdr_res = PostponedState::from_bytes(&postcard::to_allocvec(&bad_hdr_wire).unwrap());
+    assert!(matches!(bad_hdr_res, Err(SsrError::Codec(_))), "must reject {bad_hdr:?} with Codec error, got {bad_hdr_res:?}");
   }
 
   // 4. Client swap_runtime.js deduplicates preconnect (href + lowercased crossorigin) and dns-prefetch in Node VM.

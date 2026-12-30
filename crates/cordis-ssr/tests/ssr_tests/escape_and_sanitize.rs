@@ -1718,7 +1718,7 @@ fn srcset_sanitization_coalesces_clean_slices_and_handles_edge_cases() {
       segs.push(seg.to_owned());
       Ok(())
     });
-    assert!(res.is_ok());
+    res.expect("visit_sanitized_srcset_attr must succeed");
     segs
   };
 
