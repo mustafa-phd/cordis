@@ -485,3 +485,153 @@ fn bench_http_upload_streaming() {
     ctx.fiber().dispose().await.unwrap();
   });
 }
+
+#[cfg(feature = "static-files")]
+#[test]
+#[ignore]
+fn bench_streaming_trailers_and_static() {
+  use bytes::Bytes;
+  use cordis_fs::{Fs, LocalFs};
+  use cordis_server::static_files::{self, StaticConfig};
+  use cordis_server::{ResponseTrailers, ServerError};
+  use futures_util::stream;
+  use std::sync::Arc;
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpStream;
+
+  let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+  rt.block_on(async {
+    let dir = common_temp_dir::TempDir::new("static-stream-bench");
+    dir.write_file("256k.bin", vec![b's'; 256 * 1024]);
+    dir.write_file("512k.bin", vec![b't'; 512 * 1024]);
+
+    let ctx = Context::new();
+    let fs = Fs::new();
+    let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+    ctx.provide(Arc::new(fs)).unwrap();
+    let cfg = ServerConfig {
+      host: "127.0.0.1".into(),
+      port: 0,
+      max_port: None,
+      workers: Some(1),
+      compression: CompressionConfig::disabled(),
+      request_timeout_ms: 0,
+      keep_alive_ms: 60_000,
+      ..ServerConfig::default()
+    };
+    let srv = Server::start(&ctx, cfg).await.unwrap();
+    let addr = srv.public_url().strip_prefix("http://").unwrap().to_owned();
+    let small_chunk = Bytes::from_static(&[b'c'; 64]);
+    srv
+      .get_async(&ctx, "/chunked-trailers", move |_req, res| {
+        let chunk = small_chunk.clone();
+        async move {
+          let trailers = ResponseTrailers::new();
+          let mut hdrs = Headers::new();
+          hdrs.append("x-checksum", "sha256=ok");
+          trailers.set(hdrs);
+          let body = Box::pin(stream::iter((0..4096).map(move |_| Ok::<_, ServerError>(chunk.clone()))));
+          res.status(200).stream_with_trailers(body, trailers);
+          Ok(())
+        }
+      })
+      .unwrap();
+    static_files::register(&ctx, StaticConfig { root: dir.path().to_string_lossy().into_owned(), fallthrough: true, ..StaticConfig::default() }).unwrap();
+
+    async fn read_cl_response(stream: &mut TcpStream, buf: &mut Vec<u8>) -> usize {
+      buf.clear();
+      let mut tmp = [0u8; 16 * 1024];
+      let hdr_end = loop {
+        let n = stream.read(&mut tmp).await.unwrap();
+        assert!(n > 0, "unexpected EOF reading headers");
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+          break pos + 4;
+        }
+      };
+      let hdrs = std::str::from_utf8(&buf[..hdr_end]).unwrap();
+      let cl = hdrs.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse::<usize>().ok())).unwrap();
+      while buf.len() < hdr_end + cl {
+        let n = stream.read(&mut tmp).await.unwrap();
+        assert!(n > 0, "unexpected EOF reading body");
+        buf.extend_from_slice(&tmp[..n]);
+      }
+      cl
+    }
+
+    async fn fetch_chunked_trailer(addr: &str, req: &[u8], buf: &mut Vec<u8>) -> usize {
+      buf.clear();
+      let mut stream = TcpStream::connect(addr).await.unwrap();
+      stream.set_nodelay(true).unwrap();
+      stream.write_all(req).await.unwrap();
+      stream.read_to_end(buf).await.unwrap();
+      assert!(buf.ends_with(b"0\r\nx-checksum: sha256=ok\r\n\r\n"), "missing trailer terminator");
+      buf.len()
+    }
+
+    let mut buf = Vec::with_capacity(512 * 1024 + 512);
+    let trailer_req = b"GET /chunked-trailers HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    for _ in 0..10 {
+      black_box(fetch_chunked_trailer(&addr, trailer_req, &mut buf).await);
+    }
+    let trailer_iters = 200usize;
+    let t0 = Instant::now();
+    for _ in 0..trailer_iters {
+      black_box(fetch_chunked_trailer(&addr, trailer_req, &mut buf).await);
+    }
+    let elapsed = t0.elapsed();
+    let chunks_per_sec = (trailer_iters * 4096) as f64 / elapsed.as_secs_f64();
+    println!(
+      "chunked_trailers_4096x64b    {:>9.1} req/s  {:>8.0} chunks/s  avg={:>7.1}us",
+      trailer_iters as f64 / elapsed.as_secs_f64(),
+      chunks_per_sec,
+      elapsed.as_secs_f64() * 1e6 / trailer_iters as f64
+    );
+
+    let mut conn = TcpStream::connect(&addr).await.unwrap();
+    conn.set_nodelay(true).unwrap();
+    for (label, path, expected_len, iters) in [("static_stream_256k_http", "/256k.bin", 256 * 1024usize, 600usize), ("static_stream_512k_http", "/512k.bin", 512 * 1024usize, 400usize)] {
+      let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+      for _ in 0..20 {
+        conn.write_all(req.as_bytes()).await.unwrap();
+        assert_eq!(read_cl_response(&mut conn, &mut buf).await, expected_len);
+      }
+      let t0 = Instant::now();
+      for _ in 0..iters {
+        conn.write_all(req.as_bytes()).await.unwrap();
+        black_box(read_cl_response(&mut conn, &mut buf).await);
+      }
+      let elapsed = t0.elapsed();
+      let mb_s = (iters * expected_len) as f64 / (1024.0 * 1024.0) / elapsed.as_secs_f64();
+      println!("{label:<28} {:>9.1} req/s  {:>7.1} MB/s  avg={:>7.1}us", iters as f64 / elapsed.as_secs_f64(), mb_s, elapsed.as_secs_f64() * 1e6 / iters as f64);
+    }
+
+    drop(conn);
+
+    // Direct in-memory native stream consumption (measures FinalizedBody::NativeStream vs Stream+bytes_to_native)
+    let inject_req = Request::get("/512k.bin");
+    for _ in 0..20 {
+      let mut s = srv.inject(inject_req.clone()).await.body.into_native_stream().unwrap();
+      let mut n = 0usize;
+      while let Some(c) = futures_util::StreamExt::next(&mut s).await {
+        n += c.unwrap().len();
+      }
+      assert_eq!(n, 512 * 1024);
+    }
+    let inject_iters = 400usize;
+    let t0 = Instant::now();
+    for _ in 0..inject_iters {
+      let mut s = srv.inject(black_box(inject_req.clone())).await.body.into_native_stream().unwrap();
+      let mut n = 0usize;
+      while let Some(c) = futures_util::StreamExt::next(&mut s).await {
+        n += c.unwrap().len();
+      }
+      black_box(n);
+    }
+    let elapsed = t0.elapsed();
+    let mb_s = (inject_iters * 512 * 1024) as f64 / (1024.0 * 1024.0) / elapsed.as_secs_f64();
+    println!("static_stream_512k_inject    {:>9.1} req/s  {:>7.1} MB/s  avg={:>7.1}us", inject_iters as f64 / elapsed.as_secs_f64(), mb_s, elapsed.as_secs_f64() * 1e6 / inject_iters as f64);
+
+    ctx.fiber().dispose().await.unwrap();
+  });
+}
