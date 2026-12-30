@@ -19,7 +19,7 @@ use std::{
   future::Future,
   sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU8, Ordering},
   },
 };
 
@@ -566,8 +566,8 @@ impl Fiber {
       return restart(self.clone(), to_commit).await;
     }
     self.set_state_locked(&mut write(&self.inner.data), FiberState::Updating);
-    let (f_in, cfg_in, restarted, cfg_run) = (self.clone(), Arc::clone(&to_commit), Arc::new(AtomicBool::new(false)), Arc::clone(&to_commit));
-    let r_in = Arc::clone(&restarted);
+    let (f_in, cfg_in, restart_state, cfg_run) = (self.clone(), Arc::clone(&to_commit), Arc::new(AtomicU8::new(0)), Arc::clone(&to_commit));
+    let r_in = Arc::clone(&restart_state);
     let cascade = run_cascade(
       Arc::from(hooks),
       "update",
@@ -579,14 +579,36 @@ impl Fiber {
       },
       move || {
         let (f_in, cfg_in, r_in) = (f_in.clone(), Arc::clone(&cfg_in), Arc::clone(&r_in));
-        Box::pin(async move { (r_in.store(true, Ordering::SeqCst), restart(f_in, cfg_in).await).1 }) as BoxFuture<'static, Result<(), CoreError>>
+        Box::pin(async move {
+          let res = restart(f_in, cfg_in).await;
+          r_in.store(if res.is_ok() { 1 } else { 2 }, Ordering::SeqCst);
+          res
+        }) as BoxFuture<'static, Result<(), CoreError>>
       },
     );
     let res = scope_active_apply(self, cascade).await;
-    if !restarted.load(Ordering::SeqCst) {
-      let mut d = write(&self.inner.data);
-      res.is_ok().then(|| d.config = Some(to_commit));
-      (!d.disposed && d.state == FiberState::Updating).then(|| self.set_state_locked(&mut d, FiberState::Active));
+    match (restart_state.load(Ordering::SeqCst), &res) {
+      (0, Ok(())) => {
+        let mut d = write(&self.inner.data);
+        d.config = Some(to_commit);
+        (!d.disposed && d.state == FiberState::Updating).then(|| self.set_state_locked(&mut d, FiberState::Active));
+      }
+      (0, Err(err)) => {
+        if self.inner.is_root {
+          {
+            let mut d = write(&self.inner.data);
+            (d.state == FiberState::Updating).then(|| self.set_state_locked(&mut d, FiberState::Active));
+          }
+          self.ctx().report_error(err.clone());
+        } else if read(&self.inner.data).disposed {
+          self.ctx().report_error(err.clone());
+        } else {
+          self.report_if_err(self.unload_cleanup().await);
+          self.record_failure(err.clone());
+        }
+      }
+      (1, Err(err)) => self.ctx().report_error(err.clone()),
+      _ => {}
     }
     res
   }
