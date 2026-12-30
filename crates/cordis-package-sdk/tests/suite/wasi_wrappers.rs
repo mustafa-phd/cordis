@@ -2336,3 +2336,66 @@ fn wasi_http_wait_all_batch_drain_ordering_empty_and_errors() {
     assert!(matches!(item, Err(HttpError::Transport(ref m)) if m.contains("no ready responses")));
   }
 }
+
+#[test]
+fn wasi_cloud_tracing_wrappers_builders_and_guard_lifecycle() {
+  use cordis_package_sdk::wasi_cloud::tracing::{
+    Datetime, InstrumentationScope, KeyValue, SpanContext, SpanData, SpanEvent, SpanGuard, SpanKind, SpanStatus, child_span, on_end, on_start, outer_span_context, start_child_span,
+  };
+
+  let dt = Datetime::from_unix_nanos(1_700_000_000_123_456_789);
+  assert_eq!(dt, Datetime::new(1_700_000_000, 123_456_789));
+  assert_eq!(dt.to_unix_nanos(), 1_700_000_000_123_456_789);
+
+  let empty = outer_span_context();
+  assert!(!empty.is_valid());
+  let zero_ctx = SpanContext { trace_id: "00000000000000000000000000000000".into(), span_id: "0000000000000000".into(), ..SpanContext::default() };
+  assert!(!zero_ctx.is_valid());
+  let valid_ctx =
+    SpanContext { trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".into(), span_id: "1122334455667788".into(), sampled: true, is_remote: false, trace_state: vec![("vendor".into(), "abc".into())] };
+  assert!(valid_ctx.is_valid());
+
+  for (kind, expected) in [(SpanKind::Client, "client"), (SpanKind::Server, "server"), (SpanKind::Producer, "producer"), (SpanKind::Consumer, "consumer"), (SpanKind::Internal, "internal")] {
+    assert_eq!(kind.as_str(), expected);
+    assert_eq!(kind.to_string(), expected);
+  }
+
+  let data = SpanData::new("cache.lookup", valid_ctx.clone())
+    .with_parent_span_id("00f067aa0ba902b7")
+    .with_kind(SpanKind::Client)
+    .with_start_time(Datetime::new(10, 0))
+    .with_end_time(Datetime::new(10, 5_000))
+    .with_attribute("cache.key", "user:42")
+    .with_event(SpanEvent::new("miss", Datetime::new(10, 2_000)).with_attribute("tier", "l1"))
+    .with_status(SpanStatus::Ok)
+    .with_scope(InstrumentationScope::new("demo-plugin"));
+  assert_eq!(data.name, "cache.lookup");
+  assert_eq!(data.parent_span_id, "00f067aa0ba902b7");
+  assert_eq!(data.attributes, vec![KeyValue::new("cache.key", "user:42")]);
+  assert_eq!(data.events.len(), 1);
+  assert_eq!(data.events[0].attributes, vec![KeyValue::new("tier", "l1")]);
+  assert_eq!(data.instrumentation_scope.name, "demo-plugin");
+
+  // Native no-op paths must not panic.
+  on_start(&valid_ctx);
+  on_end(&data);
+
+  let child = child_span("child.op", "abcdef0123456789");
+  assert_eq!(child.name, "child.op");
+  assert_eq!(child.span_context.span_id, "abcdef0123456789");
+
+  let mut guard = start_child_span("guarded.op", "fedcba9876543210");
+  guard
+    .set_kind(SpanKind::Server)
+    .set_start_time(Datetime::new(1, 0))
+    .set_end_time(Datetime::new(1, 1_000))
+    .set_attribute("k", "v")
+    .add_event(SpanEvent::new("ev", Datetime::new(1, 500)))
+    .set_status(SpanStatus::Error("err".into()));
+  assert_eq!(guard.data().name, "guarded.op");
+  assert_eq!(guard.data().span_kind, SpanKind::Server);
+  guard.end();
+
+  // Drop path also ends cleanly without panicking.
+  let _drop_guard = SpanGuard::start(data);
+}

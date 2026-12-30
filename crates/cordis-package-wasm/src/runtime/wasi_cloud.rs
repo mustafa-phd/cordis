@@ -1,4 +1,7 @@
-use super::store::{HostHeapReservation, WasmStoreState, charge_host_call};
+use super::{
+  store::{HostHeapReservation, WasmStoreState, charge_host_call},
+  trace::{WasmSpanEvent, WasmSpanKind, WasmSpanRecord, WasmSpanStatus, current_trace_context},
+};
 use crate::{
   abi::WasmLogLevel,
   stores::{KvOpError, KvStore},
@@ -465,6 +468,94 @@ macro_rules! link_keyvalue_pkg {
     }
   }};
 }
+const EMPTY_TRACE_ID: &str = "00000000000000000000000000000000";
+const EMPTY_SPAN_ID: &str = "0000000000000000";
+#[inline]
+fn trunc_str(s: &str, max_bytes: usize) -> String {
+  s[..s.floor_char_boundary(max_bytes)].to_owned()
+}
+#[inline]
+fn is_blank_or_zero_id(id: &str) -> bool {
+  id.is_empty() || id.bytes().all(|b| b == b'0')
+}
+#[inline]
+fn datetime_to_unix_nanos(dt: wasi::clocks::wall_clock::Datetime) -> u64 {
+  dt.seconds.saturating_mul(1_000_000_000).saturating_add(u64::from(dt.nanoseconds))
+}
+fn empty_otel_span_context() -> wasi::otel::tracing::SpanContext {
+  wasi::otel::tracing::SpanContext {
+    trace_id: EMPTY_TRACE_ID.to_owned(),
+    span_id: EMPTY_SPAN_ID.to_owned(),
+    trace_flags: wasi::otel::tracing::TraceFlags::empty(),
+    is_remote: false,
+    trace_state: Vec::new(),
+  }
+}
+fn active_otel_span_context(state: &WasmStoreState) -> wasi::otel::tracing::SpanContext {
+  let Some(ctx) = current_trace_context() else {
+    return empty_otel_span_context();
+  };
+  let trace_flags = if (ctx.trace_flags & 0x01) != 0 { wasi::otel::tracing::TraceFlags::SAMPLED } else { wasi::otel::tracing::TraceFlags::empty() };
+  wasi::otel::tracing::SpanContext {
+    trace_id: ctx.trace_id_hex(),
+    span_id: ctx.span_id_hex(),
+    trace_flags,
+    is_remote: true,
+    trace_state: ctx.tracestate_entries(state.max_span_attributes, state.max_span_string_bytes),
+  }
+}
+fn build_bounded_guest_span_record(state: &WasmStoreState, data: wasi::otel::tracing::SpanData) -> WasmSpanRecord {
+  use wasi::otel::tracing::{SpanKind as K, Status as S};
+  let (max_attrs, max_events, max_str) = (state.max_span_attributes, state.max_span_events, state.max_span_string_bytes);
+  let active = current_trace_context();
+  let trace_id = if is_blank_or_zero_id(&data.span_context.trace_id) {
+    active.as_ref().map_or_else(|| trunc_str(&data.span_context.trace_id, max_str), |c| c.trace_id_hex())
+  } else {
+    trunc_str(&data.span_context.trace_id, max_str)
+  };
+  let span_id = trunc_str(&data.span_context.span_id, max_str);
+  let parent_span_id = if is_blank_or_zero_id(&data.parent_span_id) { active.as_ref().map(|c| c.span_id_hex()) } else { Some(trunc_str(&data.parent_span_id, max_str)) };
+  let start_ns = datetime_to_unix_nanos(data.start_time);
+  let end_ns = datetime_to_unix_nanos(data.end_time);
+  let duration_us = end_ns.saturating_sub(start_ns) / 1_000;
+  let kind = match data.span_kind {
+    K::Client => WasmSpanKind::Client,
+    K::Server => WasmSpanKind::Server,
+    K::Producer => WasmSpanKind::Producer,
+    K::Consumer => WasmSpanKind::Consumer,
+    K::Internal => WasmSpanKind::Internal,
+  };
+  let (is_error, status) = match data.status {
+    S::Unset => (false, WasmSpanStatus::Unset),
+    S::Ok => (false, WasmSpanStatus::Ok),
+    S::Error(msg) => (true, WasmSpanStatus::Error(trunc_str(&msg, max_str))),
+  };
+  let attributes = data.attributes.into_iter().take(max_attrs).map(|kv| (trunc_str(&kv.key, max_str), trunc_str(&kv.value, max_str))).collect();
+  let events = data
+    .events
+    .into_iter()
+    .take(max_events)
+    .map(|ev| WasmSpanEvent {
+      name: trunc_str(&ev.name, max_str),
+      time_unix_nanos: datetime_to_unix_nanos(ev.time),
+      attributes: ev.attributes.into_iter().take(max_attrs).map(|kv| (trunc_str(&kv.key, max_str), trunc_str(&kv.value, max_str))).collect(),
+    })
+    .collect();
+  WasmSpanRecord {
+    trace_id,
+    span_id,
+    parent_span_id,
+    name: trunc_str(&data.name, max_str),
+    duration_us,
+    is_error,
+    start_time_unix_nanos: Some(start_ns),
+    end_time_unix_nanos: Some(end_ns),
+    kind,
+    status,
+    attributes,
+    events,
+  }
+}
 pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<()> {
   link_config_store!(linker, "wasi:config/store@0.2.0-draft-2024-09-27", config0_2_0_draft_2024_09_27);
   link_config_store!(linker, "wasi:config/store@0.2.0-rc.1", config0_2_0_rc_1);
@@ -477,6 +568,39 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
       if charge_host_call(&mut store, "wasi:logging/logging@0.1.0-draft.log")?.is_ok() && store.data().log_sink.is_some() {
         let (ctx_str, msg_str) = (context.to_str(&store)?, message.to_str(&store)?);
         wasi_log_str(store.data(), level, &ctx_str, &msg_str);
+      }
+      Ok(())
+    })?;
+  }
+  {
+    use wasi::otel::tracing::{SpanContext, SpanData};
+    let mut inst = linker.instance("wasi:otel/tracing@0.2.0-rc.2")?;
+    inst.func_wrap("outer-span-context", |mut store, (): ()| {
+      if charge_host_call(&mut store, "wasi:otel/tracing@0.2.0-rc.2.outer-span-context")?.is_err() {
+        return Ok((empty_otel_span_context(),));
+      }
+      Ok((active_otel_span_context(store.data()),))
+    })?;
+    inst.func_wrap("on-start", |mut store, (_context,): (SpanContext,)| {
+      let _ = charge_host_call(&mut store, "wasi:otel/tracing@0.2.0-rc.2.on-start")?;
+      Ok(())
+    })?;
+    inst.func_wrap("on-end", |mut store, (span_data,): (SpanData,)| {
+      if charge_host_call(&mut store, "wasi:otel/tracing@0.2.0-rc.2.on-end")?.is_err() {
+        return Ok(());
+      }
+      let has_hook = store.data().observer.as_ref().is_some_and(|o| o.has_span_hook());
+      if !has_hook {
+        return Ok(());
+      }
+      let data = store.data_mut();
+      if data.guest_spans_emitted >= data.max_guest_spans_per_invocation {
+        return Ok(());
+      }
+      data.guest_spans_emitted = data.guest_spans_emitted.saturating_add(1);
+      let record = build_bounded_guest_span_record(data, span_data);
+      if let Some(obs) = data.observer.as_ref() {
+        obs.record_span(&record);
       }
       Ok(())
     })?;

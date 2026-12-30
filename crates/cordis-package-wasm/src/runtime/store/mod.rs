@@ -72,6 +72,16 @@ pub struct WasmStoreState {
   pub(super) kv_store: Option<crate::stores::KvStore>,
   #[cfg(feature = "wasi-cloud")]
   pub(super) variables_store: Option<crate::stores::VariablesStore>,
+  #[cfg(feature = "wasi-cloud")]
+  pub(super) guest_spans_emitted: u32,
+  #[cfg(feature = "wasi-cloud")]
+  pub(super) max_guest_spans_per_invocation: u32,
+  #[cfg(feature = "wasi-cloud")]
+  pub(super) max_span_attributes: usize,
+  #[cfg(feature = "wasi-cloud")]
+  pub(super) max_span_events: usize,
+  #[cfg(feature = "wasi-cloud")]
+  pub(super) max_span_string_bytes: usize,
   pub(super) stdout_stream: BoundedStdioStream,
   pub(super) stderr_stream: BoundedStdioStream,
   pub(super) stdio_enabled: bool,
@@ -230,6 +240,16 @@ impl WasmStoreState {
       kv_store: spec.kv_store.clone(),
       #[cfg(feature = "wasi-cloud")]
       variables_store: spec.variables_store.clone(),
+      #[cfg(feature = "wasi-cloud")]
+      guest_spans_emitted: 0,
+      #[cfg(feature = "wasi-cloud")]
+      max_guest_spans_per_invocation: limits.max_guest_spans_per_invocation,
+      #[cfg(feature = "wasi-cloud")]
+      max_span_attributes: limits.max_span_attributes,
+      #[cfg(feature = "wasi-cloud")]
+      max_span_events: limits.max_span_events,
+      #[cfg(feature = "wasi-cloud")]
+      max_span_string_bytes: limits.max_span_string_bytes,
       stdout_stream,
       stderr_stream,
       stdio_enabled,
@@ -272,6 +292,10 @@ impl WasmStoreState {
     self.host_calls_used.store(0, Ordering::Relaxed);
     self.pending_wasi_fuel.store(0, Ordering::Relaxed);
     self.invocation_fuel_budget = fuel_budget;
+    #[cfg(feature = "wasi-cloud")]
+    {
+      self.guest_spans_emitted = 0;
+    }
   }
   #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
   #[inline]

@@ -134,11 +134,9 @@ impl WasmPluginObserver {
     self.inner.has_drop_hook.store(true, Ordering::Release);
     self
   }
-  #[cfg(feature = "wasi-http")]
   pub(in crate::runtime) fn has_span_hook(&self) -> bool {
     self.inner.has_span_hook.load(Ordering::Acquire)
   }
-  #[cfg(feature = "wasi-http")]
   pub(in crate::runtime) fn record_span(&self, span: &crate::runtime::trace::WasmSpanRecord) {
     if self.has_span_hook()
       && let Some(h) = lock(&self.inner.on_span).clone()

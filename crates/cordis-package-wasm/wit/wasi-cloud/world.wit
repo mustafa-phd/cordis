@@ -13,6 +13,7 @@ world wasi-cloud {
     import wasi:keyvalue/batch@0.2.0-draft2;
 
     import wasi:logging/logging@0.1.0-draft;
+    import wasi:otel/tracing@0.2.0-rc.2;
 }
 
 world wasi-cloud-sdk {
@@ -23,4 +24,5 @@ world wasi-cloud-sdk {
     import wasi:keyvalue/batch@0.2.0-draft2;
 
     import wasi:logging/logging@0.1.0-draft;
+    import wasi:otel/tracing@0.2.0-rc.2;
 }

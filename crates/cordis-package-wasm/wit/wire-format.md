@@ -235,10 +235,10 @@ Host-to-guest callbacks (`guest.on-call("server", method, payload)`):
 
 Server-side rendering head hooks, layout slot providers, fragment rendering, and host template rendering (subject to `max_head_hooks_per_plugin`, default `64`, and `max_payload_bytes`). All guest slot output is HTML-escaped on the host.
 
-| Method                     | Request Struct                                                                                 | Response Struct                                                         |
-| -------------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| `register_head_hook`       | `RegisterHeadHookRequest { event_name: String, priority: i32 }`                                | `RegisterHeadHookResponse { hook_id: u64 }`                             |
-| `unregister_head_hook`     | `UnregisterHeadHookRequest { hook_id: u64 }`                                                   | `UnregisterHeadHookResponse { removed: bool }`                          |
+| Method                       | Request Struct                                                                                 | Response Struct                                                         |
+| ---------------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `register_head_hook`         | `RegisterHeadHookRequest { event_name: String, priority: i32 }`                                | `RegisterHeadHookResponse { hook_id: u64 }`                             |
+| `unregister_head_hook`       | `UnregisterHeadHookRequest { hook_id: u64 }`                                                   | `UnregisterHeadHookResponse { removed: bool }`                          |
 | `register_slot_provider`     | `RegisterSlotProviderRequest { slot_name: String, source: SlotProviderSource, priority: i32 }` | `RegisterSlotProviderResponse { slot_id: u64 }`                         |
 | `unregister_slot_provider`   | `UnregisterSlotProviderRequest { slot_id: u64 }`                                               | `UnregisterSlotProviderResponse { removed: bool }`                      |
 | `register_template_helper`   | `RegisterTemplateHelperRequest { helper_name: String, event_name: String }`                    | `RegisterTemplateHelperResponse { helper_id: u64 }`                     |

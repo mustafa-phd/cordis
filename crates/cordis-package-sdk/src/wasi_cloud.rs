@@ -248,3 +248,310 @@ pub mod logging {
     pub message: String,
   }
 }
+/// WASI OpenTelemetry tracing (`wasi:otel/tracing@0.2.0-rc.2`) wrapper.
+pub mod tracing {
+  use super::*;
+  #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+  pub struct Datetime {
+    pub seconds: u64,
+    pub nanoseconds: u32,
+  }
+  impl Datetime {
+    pub const fn new(seconds: u64, nanoseconds: u32) -> Self {
+      Self { seconds, nanoseconds }
+    }
+    pub const fn from_unix_nanos(nanos: u64) -> Self {
+      Self { seconds: nanos / 1_000_000_000, nanoseconds: (nanos % 1_000_000_000) as u32 }
+    }
+    pub const fn to_unix_nanos(self) -> u64 {
+      self.seconds.saturating_mul(1_000_000_000).saturating_add(self.nanoseconds as u64)
+    }
+  }
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct KeyValue {
+    pub key: String,
+    pub value: String,
+  }
+  impl KeyValue {
+    pub fn new(key: impl Into<String>, value: impl Into<String>) -> Self {
+      Self { key: key.into(), value: value.into() }
+    }
+  }
+  #[derive(Debug, Clone, Default, PartialEq, Eq)]
+  pub struct InstrumentationScope {
+    pub name: String,
+    pub version: Option<String>,
+    pub schema_url: Option<String>,
+    pub attributes: Vec<KeyValue>,
+  }
+  impl InstrumentationScope {
+    pub fn new(name: impl Into<String>) -> Self {
+      Self { name: name.into(), ..Self::default() }
+    }
+  }
+  #[derive(Debug, Clone, Default, PartialEq, Eq)]
+  pub struct SpanContext {
+    pub trace_id: String,
+    pub span_id: String,
+    pub sampled: bool,
+    pub is_remote: bool,
+    pub trace_state: Vec<(String, String)>,
+  }
+  impl SpanContext {
+    pub fn is_valid(&self) -> bool {
+      !self.trace_id.is_empty() && !self.span_id.is_empty() && self.trace_id.bytes().any(|b| b != b'0') && self.span_id.bytes().any(|b| b != b'0')
+    }
+  }
+  #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+  pub enum SpanKind {
+    Client,
+    Server,
+    Producer,
+    Consumer,
+    #[default]
+    Internal,
+  }
+  impl SpanKind {
+    pub const fn as_str(self) -> &'static str {
+      match self {
+        Self::Client => "client",
+        Self::Server => "server",
+        Self::Producer => "producer",
+        Self::Consumer => "consumer",
+        Self::Internal => "internal",
+      }
+    }
+  }
+  impl fmt::Display for SpanKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.write_str(self.as_str())
+    }
+  }
+  #[derive(Debug, Clone, Default, PartialEq, Eq)]
+  pub enum SpanStatus {
+    #[default]
+    Unset,
+    Ok,
+    Error(String),
+  }
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct SpanEvent {
+    pub name: String,
+    pub time: Datetime,
+    pub attributes: Vec<KeyValue>,
+  }
+  impl SpanEvent {
+    pub fn new(name: impl Into<String>, time: Datetime) -> Self {
+      Self { name: name.into(), time, attributes: Vec::new() }
+    }
+    pub fn with_attribute(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+      self.attributes.push(KeyValue::new(key, value));
+      self
+    }
+  }
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct SpanLink {
+    pub span_context: SpanContext,
+    pub attributes: Vec<KeyValue>,
+  }
+  #[derive(Debug, Clone, Default, PartialEq, Eq)]
+  pub struct SpanData {
+    pub name: String,
+    pub span_context: SpanContext,
+    pub parent_span_id: String,
+    pub span_kind: SpanKind,
+    pub start_time: Datetime,
+    pub end_time: Datetime,
+    pub attributes: Vec<KeyValue>,
+    pub events: Vec<SpanEvent>,
+    pub links: Vec<SpanLink>,
+    pub status: SpanStatus,
+    pub instrumentation_scope: InstrumentationScope,
+    pub dropped_attributes: u32,
+    pub dropped_events: u32,
+    pub dropped_links: u32,
+  }
+  impl SpanData {
+    pub fn new(name: impl Into<String>, span_context: SpanContext) -> Self {
+      Self { name: name.into(), span_context, ..Self::default() }
+    }
+    pub fn with_parent_span_id(mut self, parent_span_id: impl Into<String>) -> Self {
+      self.parent_span_id = parent_span_id.into();
+      self
+    }
+    pub fn with_kind(mut self, kind: SpanKind) -> Self {
+      self.span_kind = kind;
+      self
+    }
+    pub fn with_start_time(mut self, start_time: Datetime) -> Self {
+      self.start_time = start_time;
+      self
+    }
+    pub fn with_end_time(mut self, end_time: Datetime) -> Self {
+      self.end_time = end_time;
+      self
+    }
+    pub fn with_attribute(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+      self.attributes.push(KeyValue::new(key, value));
+      self
+    }
+    pub fn with_event(mut self, event: SpanEvent) -> Self {
+      self.events.push(event);
+      self
+    }
+    pub fn with_status(mut self, status: SpanStatus) -> Self {
+      self.status = status;
+      self
+    }
+    pub fn with_scope(mut self, scope: InstrumentationScope) -> Self {
+      self.instrumentation_scope = scope;
+      self
+    }
+  }
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  mod wit_conv {
+    use super::{
+      super::wit::wasi::{clocks::wall_clock as wit_clock, otel::tracing as wit_tr, otel::types as wit_ty},
+      *,
+    };
+    pub(super) fn to_wit_dt(dt: Datetime) -> wit_clock::Datetime {
+      wit_clock::Datetime { seconds: dt.seconds, nanoseconds: dt.nanoseconds }
+    }
+    pub(super) fn to_wit_kv(kv: &KeyValue) -> wit_ty::KeyValue {
+      wit_ty::KeyValue { key: kv.key.clone(), value: kv.value.clone() }
+    }
+    pub(super) fn to_wit_ctx(ctx: &SpanContext) -> wit_tr::SpanContext {
+      wit_tr::SpanContext {
+        trace_id: ctx.trace_id.clone(),
+        span_id: ctx.span_id.clone(),
+        trace_flags: if ctx.sampled { wit_tr::TraceFlags::SAMPLED } else { wit_tr::TraceFlags::empty() },
+        is_remote: ctx.is_remote,
+        trace_state: ctx.trace_state.clone(),
+      }
+    }
+    pub(super) fn from_wit_ctx(ctx: wit_tr::SpanContext) -> SpanContext {
+      SpanContext {
+        trace_id: ctx.trace_id,
+        span_id: ctx.span_id,
+        sampled: (ctx.trace_flags & wit_tr::TraceFlags::SAMPLED) == wit_tr::TraceFlags::SAMPLED,
+        is_remote: ctx.is_remote,
+        trace_state: ctx.trace_state,
+      }
+    }
+    pub(super) fn to_wit_span_data(d: &SpanData) -> wit_tr::SpanData {
+      wit_tr::SpanData {
+        name: d.name.clone(),
+        span_context: to_wit_ctx(&d.span_context),
+        parent_span_id: d.parent_span_id.clone(),
+        span_kind: match d.span_kind {
+          SpanKind::Client => wit_tr::SpanKind::Client,
+          SpanKind::Server => wit_tr::SpanKind::Server,
+          SpanKind::Producer => wit_tr::SpanKind::Producer,
+          SpanKind::Consumer => wit_tr::SpanKind::Consumer,
+          SpanKind::Internal => wit_tr::SpanKind::Internal,
+        },
+        start_time: to_wit_dt(d.start_time),
+        end_time: to_wit_dt(d.end_time),
+        attributes: d.attributes.iter().map(to_wit_kv).collect(),
+        events: d.events.iter().map(|e| wit_tr::Event { name: e.name.clone(), time: to_wit_dt(e.time), attributes: e.attributes.iter().map(to_wit_kv).collect() }).collect(),
+        links: d.links.iter().map(|l| wit_tr::Link { span_context: to_wit_ctx(&l.span_context), attributes: l.attributes.iter().map(to_wit_kv).collect() }).collect(),
+        status: match &d.status {
+          SpanStatus::Unset => wit_tr::Status::Unset,
+          SpanStatus::Ok => wit_tr::Status::Ok,
+          SpanStatus::Error(msg) => wit_tr::Status::Error(msg.clone()),
+        },
+        instrumentation_scope: wit_ty::InstrumentationScope {
+          name: d.instrumentation_scope.name.clone(),
+          version: d.instrumentation_scope.version.clone(),
+          schema_url: d.instrumentation_scope.schema_url.clone(),
+          attributes: d.instrumentation_scope.attributes.iter().map(to_wit_kv).collect(),
+        },
+        dropped_attributes: d.dropped_attributes,
+        dropped_events: d.dropped_events,
+        dropped_links: d.dropped_links,
+      }
+    }
+  }
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  pub fn outer_span_context() -> SpanContext {
+    wit_conv::from_wit_ctx(super::wit::wasi::otel::tracing::outer_span_context())
+  }
+  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+  pub fn outer_span_context() -> SpanContext {
+    SpanContext::default()
+  }
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  pub fn on_start(context: &SpanContext) {
+    super::wit::wasi::otel::tracing::on_start(&wit_conv::to_wit_ctx(context));
+  }
+  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+  pub fn on_start(_context: &SpanContext) {}
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  pub fn on_end(span_data: &SpanData) {
+    super::wit::wasi::otel::tracing::on_end(&wit_conv::to_wit_span_data(span_data));
+  }
+  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+  pub fn on_end(_span_data: &SpanData) {}
+  /// Creates a child [`SpanData`] correlated with the active host [`outer_span_context`].
+  pub fn child_span(name: impl Into<String>, span_id: impl Into<String>) -> SpanData {
+    let outer = outer_span_context();
+    let ctx = SpanContext { trace_id: outer.trace_id, span_id: span_id.into(), sampled: outer.sampled, is_remote: false, trace_state: outer.trace_state };
+    SpanData::new(name, ctx).with_parent_span_id(outer.span_id)
+  }
+  /// RAII guard that emits [`on_start`] on creation and [`on_end`] when dropped or ended.
+  #[derive(Debug)]
+  pub struct SpanGuard {
+    data: SpanData,
+    ended: bool,
+  }
+  impl SpanGuard {
+    pub fn start(data: SpanData) -> Self {
+      on_start(&data.span_context);
+      Self { data, ended: false }
+    }
+    pub fn data(&self) -> &SpanData {
+      &self.data
+    }
+    pub fn set_attribute(&mut self, key: impl Into<String>, value: impl Into<String>) -> &mut Self {
+      self.data.attributes.push(KeyValue::new(key, value));
+      self
+    }
+    pub fn add_event(&mut self, event: SpanEvent) -> &mut Self {
+      self.data.events.push(event);
+      self
+    }
+    pub fn set_status(&mut self, status: SpanStatus) -> &mut Self {
+      self.data.status = status;
+      self
+    }
+    pub fn set_kind(&mut self, kind: SpanKind) -> &mut Self {
+      self.data.span_kind = kind;
+      self
+    }
+    pub fn set_start_time(&mut self, start_time: Datetime) -> &mut Self {
+      self.data.start_time = start_time;
+      self
+    }
+    pub fn set_end_time(&mut self, end_time: Datetime) -> &mut Self {
+      self.data.end_time = end_time;
+      self
+    }
+    pub fn end(mut self) {
+      if !self.ended {
+        self.ended = true;
+        on_end(&self.data);
+      }
+    }
+  }
+  impl Drop for SpanGuard {
+    fn drop(&mut self) {
+      if !self.ended {
+        self.ended = true;
+        on_end(&self.data);
+      }
+    }
+  }
+  pub fn start_child_span(name: impl Into<String>, span_id: impl Into<String>) -> SpanGuard {
+    SpanGuard::start(child_span(name, span_id))
+  }
+}

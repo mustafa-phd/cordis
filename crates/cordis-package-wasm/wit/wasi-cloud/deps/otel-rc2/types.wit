@@ -1,0 +1,24 @@
+package wasi:otel@0.2.0-rc.2;
+
+interface types {
+    /// A key-value pair describing an attribute.
+    record key-value {
+        key: string,
+        /// The value serialized as a JSON string.
+        value: string,
+    }
+
+    /// A resource describing the entity producing telemetry.
+    record %resource {
+        attributes: list<key-value>,
+        schema-url: option<string>,
+    }
+
+    /// An instrumentation scope describing the library emitting telemetry.
+    record instrumentation-scope {
+        name: string,
+        version: option<string>,
+        schema-url: option<string>,
+        attributes: list<key-value>,
+    }
+}

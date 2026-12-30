@@ -819,9 +819,9 @@ async fn confinement_symlinks_trust_store_and_fs_root_validation() {
     std::fs::write(&sidecar_path, encode_postcard(&WasmPluginManifest::new("sidecar-plugin")).unwrap()).unwrap();
     let (via_sym, via_dotdot) = (sym_root.join("plugins/good.wasm"), sym_root.join("plugins").join("..").join("plugins/good.wasm"));
     compile_file(&unconf, via_sym.clone(), CompileOptions::default()).await.unwrap();
-    compile_file(&unconf, via_dotdot.clone(), CompileOptions::default()).await.unwrap();
+    assert!(matches!(compile_file(&unconf, via_dotdot.clone(), CompileOptions::default()).await, Err(WasmHostError::Io { .. })));
     assert_eq!(load_wasm_sidecar_manifest(&via_sym).unwrap().unwrap().1.name, "sidecar-plugin");
-    assert_eq!(load_wasm_sidecar_manifest(&via_dotdot).unwrap().unwrap().1.name, "sidecar-plugin");
+    assert!(matches!(load_wasm_sidecar_manifest(&via_dotdot), Err(WasmHostError::InvalidManifest(_))));
     assert!(matches!(compile_file(&unconf, in_link, CompileOptions::default()).await, Err(WasmHostError::Io { .. } | WasmHostError::CapabilityDenied(_))));
     let sym_sc_wasm = real_sub.join("sym-sc.wasm");
     std::fs::write(&sym_sc_wasm, &wasm).unwrap();
