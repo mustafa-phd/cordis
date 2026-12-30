@@ -79,11 +79,7 @@ pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
     }
     crate::message::assign_arc(&mut m.span_name, span_meta.and_then(|sm| sm.name.as_ref()));
     crate::message::assign_arc(&mut m.bindings.span_names, span_meta.filter(|sm| !sm.names.is_empty()).map(|sm| &sm.names));
-    if let Some(sm) = span_meta {
-      sm.assign_tracestate(&mut m.tracestate);
-    } else {
-      m.tracestate = None;
-    }
+    crate::message::assign_arc(&mut m.tracestate, span_meta.and_then(|sm| sm.tracestate.as_ref()));
     fill(&mut m.bindings, span_fields);
     return pooled;
   }
@@ -104,7 +100,7 @@ pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
     parent_span_id,
     trace_flags,
     span_name: span_meta.and_then(|sm| sm.name.clone()),
-    tracestate: span_meta.and_then(SpanMeta::current_tracestate),
+    tracestate: span_meta.and_then(|sm| sm.tracestate.clone()),
   })
 }
 

@@ -5,8 +5,6 @@ use std::sync::{
   atomic::{AtomicU64, Ordering},
 };
 
-use arc_swap::ArcSwapOption;
-
 use super::context::SpanContext;
 use super::fields::SpanMeta;
 use crate::service::Logger;
@@ -87,7 +85,7 @@ thread_local! {
 pub(super) struct SpanLifecycle {
   pub(super) logger: Logger,
   pub(super) context: SpanContext,
-  pub(super) meta: ArcSwapOption<SpanMeta>,
+  pub(super) meta: Option<Arc<SpanMeta>>,
   pub(super) events: SpanEvents,
   pub(super) created_at: MonotonicTime,
   pub(super) busy_ns: AtomicU64,
@@ -98,7 +96,7 @@ impl fmt::Debug for SpanLifecycle {
   }
 }
 impl SpanLifecycle {
-  pub(super) fn emit(&self, event: &'static str, timing: Option<(u64, u64)>) {
+  pub(super) fn emit(&self, meta: Option<&SpanMeta>, event: &'static str, timing: Option<(u64, u64)>) {
     struct Reset;
     impl Drop for Reset {
       fn drop(&mut self) {
@@ -109,8 +107,7 @@ impl SpanLifecycle {
       return;
     }
     let _reset = Reset;
-    let meta = self.meta.load();
-    self.logger.emit_span_event(self.context, meta.as_deref(), event, timing);
+    self.logger.emit_span_event(self.context, meta, event, timing);
   }
 }
 impl Drop for SpanLifecycle {
@@ -119,29 +116,32 @@ impl Drop for SpanLifecycle {
       let total_ns = self.created_at.elapsed_ns();
       let busy_ns = self.busy_ns.load(Ordering::Relaxed);
       let idle_ns = total_ns.saturating_sub(busy_ns);
-      self.emit("close", Some((busy_ns, idle_ns)));
+      self.emit(self.meta.as_deref(), "close", Some((busy_ns, idle_ns)));
     }
   }
 }
 
 #[cold]
 #[inline(never)]
-pub(super) fn enter_span_lifecycle(lc: &Arc<SpanLifecycle>) -> (Option<Arc<SpanLifecycle>>, Option<MonotonicTime>) {
+pub(super) fn enter_span_lifecycle(lc: &Arc<SpanLifecycle>, meta: Option<&Arc<SpanMeta>>) -> (Option<Arc<SpanLifecycle>>, Option<Arc<SpanMeta>>, Option<MonotonicTime>) {
   if lc.events.contains(SpanEvents::ENTER) {
-    lc.emit("enter", None);
+    lc.emit(meta.map(Arc::as_ref), "enter", None);
   }
-  let need_drop = lc.events.contains(SpanEvents::EXIT) || lc.events.contains(SpanEvents::CLOSE);
-  let entered_at = lc.events.contains(SpanEvents::CLOSE).then(MonotonicTime::now);
-  (need_drop.then(|| Arc::clone(lc)), entered_at)
+  let need_exit = lc.events.contains(SpanEvents::EXIT);
+  let need_close = lc.events.contains(SpanEvents::CLOSE);
+  let need_drop = need_exit || need_close;
+  let exit_meta = need_exit.then(|| meta.cloned()).flatten();
+  let entered_at = need_close.then(MonotonicTime::now);
+  (need_drop.then(|| Arc::clone(lc)), exit_meta, entered_at)
 }
 
 #[cold]
 #[inline(never)]
-pub(super) fn drop_span_lifecycle(lc: Arc<SpanLifecycle>, elapsed_ns: Option<u64>) {
+pub(super) fn drop_span_lifecycle(lc: Arc<SpanLifecycle>, exit_meta: Option<&SpanMeta>, elapsed_ns: Option<u64>) {
   if let Some(ns) = elapsed_ns {
     lc.busy_ns.fetch_add(ns, Ordering::Relaxed);
   }
   if lc.events.contains(SpanEvents::EXIT) {
-    lc.emit("exit", None);
+    lc.emit(exit_meta, "exit", None);
   }
 }

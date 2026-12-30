@@ -14,14 +14,13 @@ use std::sync::{
 };
 use std::task::{Context, Poll};
 
-use arc_swap::ArcSwapOption;
 pub use context::{SpanContext, TRACE_FLAG_SAMPLED};
 pub use fields::{SpanFields, SpanFieldsIter};
 pub(crate) use fields::{SpanFieldsArc, SpanMeta};
 pub use lifecycle::SpanEvents;
 pub use tracestate::{MAX_TRACESTATE_BYTES, MAX_TRACESTATE_ENTRIES, TraceState, TraceStateIter};
 
-use fields::{DynamicSpanFields, build_span_fields};
+use fields::build_span_fields;
 use lifecycle::{MonotonicTime, SpanLifecycle, drop_span_lifecycle, enter_span_lifecycle};
 
 use crate::message::{LogValue, MAX_LOG_BINDINGS, MAX_LOG_KEY_BYTES, MAX_LOG_VALUE_DEPTH};
@@ -64,6 +63,7 @@ pub struct SpanGuard {
   prev_state: u8,
   cur_state: u8,
   lifecycle: Option<Arc<SpanLifecycle>>,
+  exit_meta: Option<Arc<SpanMeta>>,
   entered_at: Option<MonotonicTime>,
   _not_send_sync: PhantomData<Rc<()>>,
 }
@@ -84,7 +84,8 @@ impl Drop for SpanGuard {
       let _ = CURRENT_SPAN_META.try_with(|m| m.set(self.prev_meta.take()));
     }
     if let Some(lc) = self.lifecycle.take() {
-      drop_span_lifecycle(lc, elapsed_ns);
+      let exit_meta = self.exit_meta.take();
+      drop_span_lifecycle(lc, exit_meta.as_deref(), elapsed_ns);
     }
   }
 }
@@ -97,11 +98,7 @@ pub struct Span {
 }
 impl PartialEq for Span {
   fn eq(&self, other: &Self) -> bool {
-    self.context == other.context
-      && match (self.meta.as_deref(), other.meta.as_deref()) {
-        (Some(a), Some(b)) => a == b,
-        _ => self.with_meta_ref(|a| other.with_meta_ref(|b| a == b).unwrap_or(false)).unwrap_or_else(|| other.with_meta_ref(|_| false).unwrap_or(true)),
-      }
+    self.context == other.context && self.meta == other.meta
   }
 }
 
@@ -117,24 +114,18 @@ impl Span {
     Self { context, meta: Some(Arc::new(SpanMeta { name: Some(name), names, fields, tracestate, dynamic: OnceLock::new() })), lifecycle: None }
   }
 
-  #[inline]
-  fn with_meta_ref<R>(&self, f: impl FnOnce(&SpanMeta) -> R) -> Option<R> {
-    if let Some(m) = self.meta.as_deref() { Some(f(m)) } else { self.lifecycle.as_ref().and_then(|lc| lc.meta.load_full()).map(|m| f(&m)) }
-  }
-
   fn with_current_fields<R>(&self, f: impl FnOnce(&SpanFieldsArc) -> R) -> Option<R> {
-    self.with_meta_ref(|meta| {
-      if let Some(d) = meta.dynamic.get() {
-        if d.dirty.load(Ordering::Acquire) {
-          let _ = meta.materialize_dynamic(d);
-        }
-        let guard = d.snapshot.load();
-        if let Some(arc) = guard.as_ref() {
-          return Some(f(arc));
-        }
+    let meta = self.meta.as_deref()?;
+    if let Some(d) = meta.dynamic.get() {
+      if d.dirty.load(Ordering::Acquire) {
+        let _ = meta.materialize_dynamic(d);
       }
-      meta.fields.as_ref().map(f)
-    })?
+      let guard = d.snapshot.load();
+      if let Some(arc) = guard.as_ref() {
+        return Some(f(arc));
+      }
+    }
+    meta.fields.as_ref().map(f)
   }
 
   pub const fn from_context(context: SpanContext) -> Self {
@@ -152,10 +143,9 @@ impl Span {
       self.lifecycle = None;
       return self;
     }
-    let lc =
-      Arc::new(SpanLifecycle { logger: logger.clone(), context: self.context, meta: ArcSwapOption::new(self.meta.clone()), events, created_at: MonotonicTime::now(), busy_ns: AtomicU64::new(0) });
+    let lc = Arc::new(SpanLifecycle { logger: logger.clone(), context: self.context, meta: self.meta.clone(), events, created_at: MonotonicTime::now(), busy_ns: AtomicU64::new(0) });
     if events.contains(SpanEvents::NEW) {
-      lc.emit("new", None);
+      lc.emit(lc.meta.as_deref(), "new", None);
     }
     self.lifecycle = Some(lc);
     self
@@ -204,9 +194,10 @@ impl Span {
     if let Some(s) = Self::current() { s.child_named_with_fields(name, fields) } else { Self::named_with_fields(name, fields) }
   }
   pub fn child_named_with_fields<K: Into<String>>(&self, name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Self {
-    let (parent_names, parent_fields, parent_ts) =
-      if self.context.is_valid() { self.with_meta_ref(|m| (Some(Arc::clone(&m.names)), m.current_fields_arc(), m.current_tracestate())).unwrap_or((None, None, None)) } else { (None, None, None) };
-    Self::with_meta(self.context.child(), parent_names.as_ref(), name, build_span_fields(parent_fields.as_ref(), fields), parent_ts)
+    let parent_meta = self.context.is_valid().then_some(self.meta.as_deref()).flatten();
+    let parent_fields = parent_meta.and_then(SpanMeta::current_fields_arc);
+    let parent_ts = parent_meta.and_then(|m| m.tracestate.as_ref()).map(Arc::clone);
+    Self::with_meta(self.context.child(), parent_meta.map(|m| &m.names), name, build_span_fields(parent_fields.as_ref(), fields), parent_ts)
   }
   pub fn child_named(&self, name: impl Into<Arc<str>>) -> Self {
     self.child_named_with_fields(name, std::iter::empty::<(&str, LogValue)>())
@@ -221,18 +212,23 @@ impl Span {
   }
   /// Dynamically attaches or updates multiple structured fields on this span in a single update.
   pub fn record_fields<K: Into<String>>(&self, fields: impl IntoIterator<Item = (K, LogValue)>) -> &Self {
-    self.with_meta_ref(|meta| meta.record_fields(fields));
+    if let Some(meta) = self.meta.as_deref() {
+      meta.record_fields(fields);
+    }
     self
   }
   pub fn field(&self, key: &str) -> Option<LogValue> {
-    self.with_meta_ref(|m| m.current_fields_arc().and_then(|n| n.get(key).cloned())).flatten()
+    self.meta.as_deref().and_then(SpanMeta::current_fields_arc).and_then(|n| n.get(key).cloned())
   }
   pub fn child(&self) -> Self {
     let meta = self
       .context
       .is_valid()
       .then(|| {
-        self.with_meta_ref(|m| Arc::new(SpanMeta { name: m.name.clone(), names: Arc::clone(&m.names), fields: m.current_fields_arc(), tracestate: m.current_tracestate(), dynamic: OnceLock::new() }))
+        self
+          .meta
+          .as_deref()
+          .map(|m| Arc::new(SpanMeta { name: m.name.clone(), names: Arc::clone(&m.names), fields: m.current_fields_arc(), tracestate: m.tracestate.clone(), dynamic: OnceLock::new() }))
       })
       .flatten();
     Self { context: self.context.child(), meta, lifecycle: None }
@@ -240,38 +236,16 @@ impl Span {
 
   pub fn with_tracestate(mut self, tracestate: TraceState) -> Self {
     let ts = (!tracestate.is_empty()).then(|| Arc::new(tracestate));
-    let mut existing = self.meta.take();
-    if existing.is_none()
-      && let Some(lc) = &self.lifecycle
-    {
-      existing = lc.meta.load_full();
-    }
-    self.meta = match existing {
-      Some(mut arc) => {
-        if let Some(m) = Arc::get_mut(&mut arc) {
-          let shared_dyn = m.dynamic.get().is_some_and(|d| Arc::strong_count(d) > 1);
-          let keep = m.name.is_some() || !m.names.is_empty() || m.current_fields_arc().is_some() || ts.is_some() || shared_dyn;
-          if let Some(d) = m.dynamic.get()
-            && (shared_dyn || d.tracestate_overridden.load(Ordering::Relaxed))
-          {
-            d.set_tracestate(ts.clone());
-          }
-          if keep {
-            m.tracestate = ts;
-            Some(arc)
-          } else {
-            None
-          }
-        } else {
-          let d = Arc::clone(arc.dynamic.get_or_init(DynamicSpanFields::new));
-          d.set_tracestate(ts.clone());
-          Some(Arc::new(SpanMeta { name: arc.name.clone(), names: Arc::clone(&arc.names), fields: arc.fields.clone(), tracestate: ts, dynamic: OnceLock::from(d) }))
-        }
+    self.meta = match self.meta.as_deref() {
+      Some(m) => {
+        let fields = m.current_fields_arc();
+        (m.name.is_some() || !m.names.is_empty() || fields.is_some() || ts.is_some())
+          .then(|| Arc::new(SpanMeta { name: m.name.clone(), names: Arc::clone(&m.names), fields, tracestate: ts, dynamic: OnceLock::new() }))
       }
       None => ts.map(|tracestate| Arc::new(SpanMeta { name: None, names: Arc::from([]), fields: None, tracestate: Some(tracestate), dynamic: OnceLock::new() })),
     };
-    if let Some(lc) = &self.lifecycle {
-      lc.meta.store(self.meta.clone());
+    if let Some(lc) = self.lifecycle.as_mut().and_then(Arc::get_mut) {
+      lc.meta = self.meta.clone();
     }
     self
   }
@@ -298,7 +272,7 @@ impl Span {
     self.meta.as_deref().and_then(|m| m.tracestate.as_deref())
   }
   pub fn to_tracestate(&self) -> Option<String> {
-    self.with_meta_ref(SpanMeta::current_tracestate).flatten().filter(|ts| !ts.is_empty()).map(|ts| ts.as_str().to_owned())
+    self.tracestate().filter(|ts| !ts.is_empty()).map(|ts| ts.as_str().to_owned())
   }
   pub fn to_trace_headers(&self) -> Option<(String, Option<String>)> {
     self.to_traceparent().map(|tp| (tp, self.to_tracestate()))
@@ -310,7 +284,7 @@ impl Span {
     self.meta.as_deref().map_or(&[], |m| &m.names)
   }
   pub fn fields(&self) -> SpanFields {
-    SpanFields { node: self.with_meta_ref(SpanMeta::current_fields_arc).flatten() }
+    SpanFields { node: self.meta.as_deref().and_then(SpanMeta::current_fields_arc) }
   }
   pub fn fields_strong_count(&self) -> usize {
     self.with_current_fields(Arc::strong_count).unwrap_or(0)
@@ -322,16 +296,16 @@ impl Span {
   #[inline(always)]
   pub fn enter(&self) -> SpanGuard {
     if !self.context.is_valid() {
-      return SpanGuard { prev: SpanContext::EMPTY, prev_meta: None, prev_state: 0, cur_state: 0, lifecycle: None, entered_at: None, _not_send_sync: PhantomData };
+      return SpanGuard { prev: SpanContext::EMPTY, prev_meta: None, prev_state: 0, cur_state: 0, lifecycle: None, exit_meta: None, entered_at: None, _not_send_sync: PhantomData };
     }
-    let meta = self.meta.clone().or_else(|| self.lifecycle.as_ref().and_then(|lc| lc.meta.load_full()));
-    let cur_state = 1 + u8::from(meta.is_some());
+    let cur_state = 1 + u8::from(self.meta.is_some());
     let (prev, prev_state) = CURRENT_SPAN.try_with(|s| (s.ctx.replace(self.context), s.state.replace(cur_state))).unwrap_or((SpanContext::EMPTY, 0));
-    let prev_meta = if ((cur_state | prev_state) & 2) != 0 { CURRENT_SPAN_META.try_with(|m| m.replace(meta)).ok().flatten() } else { None };
-    let mut guard = SpanGuard { prev, prev_meta, prev_state, cur_state, lifecycle: None, entered_at: None, _not_send_sync: PhantomData };
+    let prev_meta = if ((cur_state | prev_state) & 2) != 0 { CURRENT_SPAN_META.try_with(|m| m.replace(self.meta.clone())).ok().flatten() } else { None };
+    let mut guard = SpanGuard { prev, prev_meta, prev_state, cur_state, lifecycle: None, exit_meta: None, entered_at: None, _not_send_sync: PhantomData };
     if let Some(lc) = &self.lifecycle {
-      let (lifecycle, entered_at) = enter_span_lifecycle(lc);
+      let (lifecycle, exit_meta, entered_at) = enter_span_lifecycle(lc, self.meta.as_ref());
       guard.lifecycle = lifecycle;
+      guard.exit_meta = exit_meta;
       guard.entered_at = entered_at;
     }
     guard

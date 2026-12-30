@@ -130,6 +130,13 @@ fn inv_io(msg: impl Into<String>) -> io::Error {
   io::Error::new(ErrorKind::InvalidInput, msg.into())
 }
 
+fn reject_parent_dir(path: &Path) -> io::Result<()> {
+  if path.components().any(|c| matches!(c, Component::ParentDir)) {
+    return Err(inv_io(format!("parent traversal ('..') disallowed: {}", path.display())));
+  }
+  Ok(())
+}
+
 fn require_file_path(path: &Path, rel_only: bool) -> io::Result<()> {
   if rel_only && path.is_absolute() {
     return Err(inv_io(format!("relative path required, got {}", path.display())));
@@ -170,6 +177,7 @@ pub fn open_file_nofollow_in_dir(anchor: &CapDir, rel_path: &Path, opts: SafeOpe
 }
 
 pub fn open_file_leaf_nofollow(path: &Path, opts: SafeOpenOptions) -> io::Result<File> {
+  reject_parent_dir(path)?;
   require_file_path(path, false)?;
   let leaf = path.file_name().ok_or_else(|| inv_io(format!("path {} has no file name", path.display())))?;
   open_leaf_nofollow_in_dir(&open_ambient_dir(parent_dir_or_dot(path))?, leaf, opts)
@@ -179,6 +187,7 @@ pub fn open_dir_leaf_nofollow(path: &Path) -> io::Result<CapDir> {
   if path.as_os_str().is_empty() {
     return Err(inv_io("directory path cannot be empty"));
   }
+  reject_parent_dir(path)?;
   let Some(leaf) = path.file_name() else { return open_dir_nofollow(path) };
   open_dir_step(&open_ambient_dir(parent_dir_or_dot(path))?, leaf, false)
 }
@@ -200,6 +209,7 @@ pub fn create_dir_all_leaf_nofollow(path: &Path, mode: Option<u32>) -> io::Resul
   if path.as_os_str().is_empty() {
     return Err(inv_io("directory path cannot be empty"));
   }
+  reject_parent_dir(path)?;
   let norm: PathBuf = path.components().collect();
   if !matches!(norm.components().next_back(), Some(Component::Normal(_))) {
     return open_ambient_dir(&norm);
