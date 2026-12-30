@@ -22,7 +22,6 @@ use std::{
 
 type AsyncSlotTarget = (Arc<ServiceBinding>, SlotData, HopChecks, Option<ValueCheckFn>, Option<TypeId>, Option<bool>);
 enum FastOwnedHit<S: ?Sized> {
-  Combined(Arc<PaddedLease<CombinedLease<S>>>),
   Leased(Arc<PaddedLease<Arc<S>>>, usize),
   Bucket(usize, RealmId, usize),
 }
@@ -212,33 +211,17 @@ impl ServiceRegistryInner {
     }
     FastOwnedHit::Bucket(si, sl.realm.get(), lease_shard)
   }
-  #[inline(always)]
-  fn try_resolve_typed_fast<S: Service>(&self, ctx: &Context) -> Option<Scoped<S>> {
-    let (name_hash, tid, iso_id, ctx_ptr) = (const { hash_str_const(S::NAME) }, TypeId::of::<S>(), ctx.inner.isolate_id, ctx.inner_ptr());
-    let tls_idx = svc_tls_idx(self.id, name_hash, iso_id);
+  #[cold]
+  #[inline(never)]
+  fn try_resolve_typed_non_combined<S: Service>(&self, ctx: &Context, name_hash: u64, tid: TypeId, iso_id: u64, tls_idx: usize) -> Option<Scoped<S>> {
     let hit = SVC_TLS_CACHE
       .try_with(|c| {
         let sl = &c.slots[tls_idx];
         let sf = sl.shard_and_flags.get();
+        if (sf & SVC_TLS_COMBINED) != 0 || sl.iso_id.get() != iso_id || sl.reg_id.get() != self.id || sl.tid.get() != tid {
+          return None;
+        }
         let si = (sf as usize) & (SVC_SHARDS - 1);
-        if !S::HAS_CHECK && (sf & SVC_TLS_COMBINED) != 0 && sl.tid.get() == tid {
-          if sl.ctx_ptr.get() != ctx_ptr {
-            return None;
-          }
-          let ok = if (sf & SVC_TLS_SKIP_ADM) != 0 {
-            ((sf >> 31) == 0 || ctx.fiber().is_active_or_unloading()) && self.by_type[si].ver.load(Ordering::Acquire) == sl.shard_ver.get()
-          } else {
-            let (se, ve) = ctx.inner.root.adm_epochs(name_hash);
-            sl.adm_ep_tag.get() == (se ^ ve.rotate_left(32)) && ((sf >> 31) == 0 || ctx.fiber().is_active_or_unloading()) && self.by_type[si].ver.load(Ordering::Acquire) == sl.shard_ver.get()
-          };
-          if ok && let Some(Ok(comb)) = Self::upgrade_slot_weak(sl).map(|a| a.downcast::<PaddedLease<CombinedLease<S>>>()) {
-            return Some(FastOwnedHit::Combined(comb));
-          }
-          return None;
-        }
-        if sl.iso_id.get() != iso_id || sl.reg_id.get() != self.id || sl.tid.get() != tid {
-          return None;
-        }
         if ctx.inner.is_root_fiber {
           return Some(self.try_tls_leased_or_bucket::<S>(sl, si, sf, c.lease_shard()));
         }
@@ -257,13 +240,45 @@ impl ServiceRegistryInner {
       .ok()
       .flatten();
     match hit {
-      Some(FastOwnedHit::Combined(comb)) => Some(Scoped::from_combined(comb)),
       Some(FastOwnedHit::Leased(lease, lease_shard)) => Some(Scoped::from_leased(lease, ctx.clone_leased_with_shard(lease_shard))),
       Some(FastOwnedHit::Bucket(si, realm, lease_shard)) => {
         self.lookup_typed_bucket_leased::<S>(ctx, si, realm, lease_shard).map(|lease| Scoped::from_leased(lease, ctx.clone_leased_with_shard(lease_shard)))
       }
-      None => None,
+      _ => None,
     }
+  }
+  #[inline(always)]
+  fn try_resolve_typed_fast<S: Service>(&self, ctx: &Context) -> Option<Scoped<S>> {
+    let (name_hash, tid, iso_id, ctx_ptr) = (const { hash_str_const(S::NAME) }, TypeId::of::<S>(), ctx.inner.isolate_id, ctx.inner_ptr());
+    let tls_idx = svc_tls_idx(self.id, name_hash, iso_id);
+    if !S::HAS_CHECK {
+      let combined = SVC_TLS_CACHE
+        .try_with(|c| {
+          let sl = &c.slots[tls_idx];
+          let sf = sl.shard_and_flags.get();
+          if (sf & SVC_TLS_COMBINED) != 0 && sl.ctx_ptr.get() == ctx_ptr && sl.tid.get() == tid {
+            let si = (sf as usize) & (SVC_SHARDS - 1);
+            let ok = if (sf & SVC_TLS_SKIP_ADM) != 0 {
+              ((sf >> 31) == 0 || ctx.fiber().is_active_or_unloading()) && self.by_type[si & (SVC_SHARDS - 1)].ver.load(Ordering::Acquire) == sl.shard_ver.get()
+            } else {
+              let (se, ve) = ctx.inner.root.adm_epochs(name_hash);
+              sl.adm_ep_tag.get() == (se ^ ve.rotate_left(32))
+                && ((sf >> 31) == 0 || ctx.fiber().is_active_or_unloading())
+                && self.by_type[si & (SVC_SHARDS - 1)].ver.load(Ordering::Acquire) == sl.shard_ver.get()
+            };
+            if ok && let Some(Ok(comb)) = Self::upgrade_slot_weak(sl).map(|a| a.downcast::<PaddedLease<CombinedLease<S>>>()) {
+              return Some(Scoped::from_combined(comb));
+            }
+          }
+          None
+        })
+        .ok()
+        .flatten();
+      if combined.is_some() {
+        return combined;
+      }
+    }
+    self.try_resolve_typed_non_combined::<S>(ctx, name_hash, tid, iso_id, tls_idx)
   }
   #[inline(always)]
   pub(super) fn resolve_typed<S: Service>(&self, ctx: &Context) -> Result<Scoped<S>, CoreError> {

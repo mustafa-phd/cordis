@@ -169,7 +169,7 @@ impl EventBus {
   }
   #[inline(always)]
   pub(super) fn emit_mut_async_in_scope<'a, E: EventKey<Mode = MutAsyncMode>>(ctx: &'a Context, payload: E::Payload) -> impl Future<Output = Result<(E::Payload, bool), CoreError>> + 'a {
-    Self::drive_fast_fut::<TRACE_ACTIVE_BIT, true, E, _, _, _, _>(
+    Self::drive_fast_fut::<SYNC_FLAG_BITS, true, E, _, _, _, _>(
       ctx,
       payload,
       |inp| inp.map_or_else(|| Err(CoreError::custom(format!("event \"{}\" payload missing", E::NAME))), |p| Ok((p, false))),
@@ -250,7 +250,7 @@ impl EventBus {
   }
   #[inline(always)]
   pub(super) fn emit_async_seq<'a, E: EventKey<Mode = AsyncMode>>(ctx: &'a Context, payload: Arc<E::Payload>) -> impl Future<Output = Result<(), AggregateError>> + 'a {
-    Self::drive_fast_fut::<TRACE_ACTIVE_BIT, false, E, _, _, _, _>(
+    Self::drive_fast_fut::<ALL_FLAG_BITS, false, E, _, _, _, _>(
       ctx,
       payload,
       |_| Ok(()),

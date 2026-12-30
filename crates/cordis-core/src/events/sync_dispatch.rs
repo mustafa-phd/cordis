@@ -491,7 +491,7 @@ impl EventBus {
       }
       tls.depth.set(prev.wrapping_add(1));
       let _reset = ResetDepth(&tls.depth, prev);
-      match self.try_fast_snap_tls(tls, shard_idx, nh, E::NAME, TRACE_ACTIVE_BIT, Some(true), (), |snap, ()| {
+      match self.try_fast_snap_tls(tls, shard_idx, nh, E::NAME, SYNC_FLAG_BITS, Some(true), (), |snap, ()| {
         Ok(D::run_fast(shard, snap, scope, arg).unwrap_or_else(|| D::run_entries(self, &snap.entries, scope, arg)))
       }) {
         Ok(Some(res)) => res,
@@ -594,29 +594,25 @@ impl EventBus {
     SyncDepthGuard::with_depth(E::NAME, |c| {
       let nh = const { hash_str_const(E::NAME) };
       let shard = self.shard_hashed(nh);
+      let ver = shard.version.load(Ordering::Acquire);
       let sl = &c.sync_slots[evt_tls_idx(self.id, nh)];
-      let wild_ok = self.wildcards.counts[0].load(Ordering::Acquire) == 0 || sl.wild_ep.get() == self.wildcards.epoch_for(true);
-      let upgraded = if wild_ok && sl.bus_id.get() == self.id && sl.tid.get() == TypeId::of::<E>() && shard.version.load(Ordering::Acquire) == sl.ver.get() {
+      if sl.ver.get() == ver && sl.bus_id.get() == self.id && sl.tid.get() == TypeId::of::<E>() && ((ver & WILD_ACTIVE_BIT) == 0 || sl.wild_ep.get() == self.wildcards.epoch_for(true)) {
         let w = sl.weak.take();
         if let Some(up) = w.as_ref().and_then(Weak::upgrade) {
           sl.weak.set(w);
-          Some(up)
+          if let Some(lease) = up.downcast_ref::<crate::context::PaddedLease<TypedFastSync<E::Payload>>>()
+            && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == lease.0.dispose_epoch
+          {
+            return match &lease.0.fast {
+              FastSync::One(f) => SyncModeDispatch::run_fast_one(E::NAME, || f.call(payload)).map(|()| 1),
+              FastSync::Two(pair) => Self::run_fast_two::<false, _, _>(E::NAME, lease.0.dispose_epoch, &lease.0.entries, &shard.dispose_epoch, pair, &mut (), |f, _| f.call(payload), |_| false),
+              FastSync::Many(slice) => Self::run_fast_sync_unscoped(E::NAME, lease.0.dispose_epoch, &lease.0.entries, &shard.dispose_epoch, slice, payload),
+              FastSync::Mono(batch) => batch.run_unscoped(E::NAME, lease.0.dispose_epoch, &lease.0.entries, &shard.dispose_epoch, payload),
+            };
+          }
         } else {
           sl.bus_id.set(0);
-          None
         }
-      } else {
-        None
-      };
-      if let Some(Ok(lease)) = upgraded.map(|a| a.downcast::<crate::context::PaddedLease<TypedFastSync<E::Payload>>>())
-        && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == lease.0.dispose_epoch
-      {
-        return match &lease.0.fast {
-          FastSync::One(f) => SyncModeDispatch::run_fast_one(E::NAME, || f.call(payload)).map(|()| 1),
-          FastSync::Two(pair) => Self::run_fast_two::<false, _, _>(E::NAME, lease.0.dispose_epoch, &lease.0.entries, &shard.dispose_epoch, pair, &mut (), |f, _| f.call(payload), |_| false),
-          FastSync::Many(slice) => Self::run_fast_sync_unscoped(E::NAME, lease.0.dispose_epoch, &lease.0.entries, &shard.dispose_epoch, slice, payload),
-          FastSync::Mono(batch) => batch.run_unscoped(E::NAME, lease.0.dispose_epoch, &lease.0.entries, &shard.dispose_epoch, payload),
-        };
       }
       self.emit_sync_tls_miss::<E>(c, shard, ctx, payload)
     })

@@ -559,9 +559,9 @@ fn bump_shard_version(atom: &AtomicU64, set_nonempty: Option<bool>) {
   _ = atom.try_update(Ordering::Release, Ordering::Relaxed, |v| {
     let next = (v & VERSION_MASK).wrapping_add(2) & VERSION_MASK;
     let flags = match set_nonempty {
-      Some(true) => (v & TRACE_ACTIVE_BIT) | SHARD_NONEMPTY_BIT,
-      Some(false) => v & TRACE_ACTIVE_BIT,
-      None => v & (TRACE_ACTIVE_BIT | SHARD_NONEMPTY_BIT),
+      Some(true) => (v & ALL_FLAG_BITS) | SHARD_NONEMPTY_BIT,
+      Some(false) => v & ALL_FLAG_BITS,
+      None => v & (ALL_FLAG_BITS | SHARD_NONEMPTY_BIT),
     };
     Some(flags | if next == 0 { 2 } else { next })
   });
@@ -643,7 +643,7 @@ impl EventShard {
   }
   impl_ctx_fwd!(priv:
     bump_version() -> () => |s| bump_shard_version(&s.version, None);
-    set_version_bit(bit: u64, active: bool) -> () => |s| if active { s.version.fetch_or(bit, Ordering::SeqCst); drop(s.fast_snap.swap(None)); } else { s.version.fetch_and(!bit, Ordering::SeqCst); };
+    set_version_bit(bit: u64, active: bool) -> () => |s| if active { s.version.fetch_or(bit, Ordering::SeqCst); if bit == TRACE_ACTIVE_BIT { drop(s.fast_snap.swap(None)); } } else { s.version.fetch_and(!bit, Ordering::SeqCst); };
   );
   #[cold]
   #[inline(never)]

@@ -238,6 +238,7 @@ pub(super) struct WildDrops(pub(super) Vec<Arc<WildSlice>>, pub(super) Vec<Arc<A
 #[repr(align(64))]
 pub(super) struct WildcardRegistry {
   pub(super) counts: [CachePadded<AtomicUsize>; 2],
+  pub(super) locks: [Mutex<()>; 2],
   pub(super) epochs: [CachePadded<AtomicU64>; 2],
   pub(super) version: AtomicU64,
   pub(super) pattern_count: AtomicUsize,
@@ -254,6 +255,7 @@ impl Default for WildcardRegistry {
   fn default() -> Self {
     Self {
       counts: [CachePadded(AtomicUsize::new(0)), CachePadded(AtomicUsize::new(0))],
+      locks: [Mutex::new(()), Mutex::new(())],
       epochs: [CachePadded(AtomicU64::new(1)), CachePadded(AtomicU64::new(1))],
       version: AtomicU64::new(0),
       pattern_count: AtomicUsize::new(0),

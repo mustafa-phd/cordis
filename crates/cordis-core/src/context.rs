@@ -310,7 +310,7 @@ impl Context {
   pub async fn flush(&self) {
     self.inner.root.runtime.wait_idle().await;
   }
-  #[inline]
+  #[inline(always)]
   pub(super) fn with_intercepts<M: Clone + Send + Sync + 'static, R>(&self, name: &str, leading: Option<M>, f: impl FnOnce(&[M]) -> R) -> R {
     let Some(head) = self.inner.intercepts.get(name) else { return f(leading.as_slice()) };
     if head.parent.is_none() {
