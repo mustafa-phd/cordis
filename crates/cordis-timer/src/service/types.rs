@@ -14,6 +14,10 @@ use std::{fmt, time::Duration};
 pub const DEFAULT_MAX_CONCURRENT_RUNS: usize = 64;
 /// Default fail-closed maximum queued manual triggers for [`OverlapPolicy::AllowAll`] jobs.
 pub const DEFAULT_MAX_PENDING_TRIGGERS: u32 = 64;
+/// Default misfire grace window (`0 ms`, meaning any overrun triggers [`MisfirePolicy`]).
+pub const DEFAULT_MISFIRE_THRESHOLD: Duration = Duration::ZERO;
+/// Default job dispatch priority (`0`, where lower numeric values dispatch first).
+pub const DEFAULT_PRIORITY: i32 = 0;
 
 /// Kind of scheduled timer job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +66,10 @@ pub struct JobOptions {
   pub start_at_ms: Option<i64>,
   pub end_at_ms: Option<i64>,
   pub misfire: Option<MisfirePolicy>,
+  /// Optional grace window within which a delayed tick fires immediately instead of triggering [`MisfirePolicy`] (defaults to [`DEFAULT_MISFIRE_THRESHOLD`]).
+  pub misfire_threshold: Option<Duration>,
+  /// Optional dispatch priority for simultaneous expirations sharing a deadline; lower numeric values dispatch first (defaults to [`DEFAULT_PRIORITY`]).
+  pub priority: Option<i32>,
   pub run_timeout: Option<Duration>,
   pub jitter: Option<Duration>,
   #[cfg(feature = "cron-tz")]
@@ -98,6 +106,8 @@ impl JobOptions {
     with_start_at_ms => start_at_ms: i64,
     with_end_at_ms => end_at_ms: i64,
     with_misfire => misfire: MisfirePolicy,
+    with_misfire_threshold => misfire_threshold: Duration,
+    with_priority => priority: i32,
     with_run_timeout => run_timeout: Duration,
     with_jitter => jitter: Duration,
     with_failure_policy => failure_policy: FailurePolicy,

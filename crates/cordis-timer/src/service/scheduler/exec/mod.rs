@@ -71,7 +71,10 @@ pub(super) fn compute_at_plan(state: &JobState, now: Instant, now_ms: i64, times
   let opts = state.opts();
   ret_if!(opts.is_some_and(|o| o.max_runs.is_some_and(|max| state.runs() >= max)), (state.set_removal_reason(TimerRemovalReason::MaxRuns), None).1);
   let mut target_ms = opts.and_then(|o| o.start_at_ms).map_or(timestamp_ms, |s| timestamp_ms.max(s));
-  ret_if!(target_ms < now_ms && opts.and_then(|o| o.misfire) == Some(MisfirePolicy::Skip), (state.set_next_run_ms(None), None).1);
+  ret_if!(
+    target_ms < now_ms && opts.and_then(|o| o.misfire) == Some(MisfirePolicy::Skip) && Duration::from_millis(now_ms.saturating_sub(target_ms) as u64) > state.misfire_threshold(),
+    (state.set_next_run_ms(None), None).1
+  );
   let end_at_ms = opts.and_then(|o| o.end_at_ms);
   if let Some(cal) = opts.and_then(|o| o.exclusion_calendar.as_deref()) {
     let mut allowed = cal.next_allowed_ms(target_ms, end_at_ms);
@@ -272,7 +275,7 @@ fn register_job(ctx: &Context, kind: Result<(AfterTask, Result<Duration, i64>), 
 pub(super) fn compute_next_repeat_schedule(
   spec: &mut RepeatSpec, state: &JobState, now: Instant, now_ms: i64, was_rescheduled: bool, due_deadline: Option<Instant>, cron_target_ms: Option<i64>,
 ) -> NextSchedule {
-  let (misfire, buffer_one) = (state.opts().and_then(|o| o.misfire), state.overlap_policy() == OverlapPolicy::BufferOne);
+  let (misfire, threshold, buffer_one) = (state.opts().and_then(|o| o.misfire), state.misfire_threshold(), state.overlap_policy() == OverlapPolicy::BufferOne);
   match spec {
     RepeatSpec::Every(p) => {
       let period = *p;
@@ -281,6 +284,7 @@ pub(super) fn compute_next_repeat_schedule(
         Some(due) => match due.checked_add(period) {
           Some(next) if next > now => (next.saturating_duration_since(now), Some(next)),
           _ if buffer_one => (Duration::ZERO, Some(now)),
+          Some(next) if !threshold.is_zero() && now.saturating_duration_since(next) <= threshold => (Duration::ZERO, Some(next)),
           next_opt => match misfire.unwrap_or(MisfirePolicy::Delay) {
             MisfirePolicy::Delay => (period, now.checked_add(period)),
             MisfirePolicy::Skip => {
@@ -319,10 +323,12 @@ pub(super) fn compute_next_repeat_schedule(
           Some(_) => Some(Err(target)),
         };
       }
+      let threshold_ms = i64::try_from(threshold.as_millis()).unwrap_or(i64::MAX);
+      let cutoff_ms = if threshold_ms > 0 { now_ms.saturating_sub(threshold_ms).saturating_sub(1) } else { now_ms };
       Some(Err(match (was_rescheduled, policy) {
         (true, _) => now_ms,
         (false, MisfirePolicy::Burst) => cron_target_ms.unwrap_or(now_ms),
-        (false, _) => cron_target_ms.map_or(now_ms, |t| t.max(now_ms)),
+        (false, _) => cron_target_ms.map_or(now_ms, |t| t.max(cutoff_ms)),
       }))
     }
   }

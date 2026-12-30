@@ -77,7 +77,7 @@ pub(in crate::service) struct ShardInner(
   pub(in crate::service) FastMap<FiberKey, (u32, usize, Arc<FiberMeta>)>,
   pub(super) Option<(FiberKey, Arc<FiberMeta>)>,
   pub(in crate::service) FastMap<Arc<str>, (u32, usize)>,
-  pub(super) (Vec<Instant>, Vec<u32>),
+  pub(super) (Vec<(Instant, i32)>, Vec<u32>),
   pub(super) VecDeque<u64>,
   pub(super) (Option<u64>, u64, bool),
   pub(super) [bool; 2],
@@ -203,13 +203,13 @@ impl Shard {
     match &mut job.2 {
       JobBody::After(_, target) => {
         (job.5, job.6) = (!defers && target.is_none())
-          .then(|| (if h_idx != NONE_SLOT { inner.8.0[h_idx as usize].saturating_duration_since(now) } else { Duration::ZERO }).saturating_add(job.5))
+          .then(|| (if h_idx != NONE_SLOT { inner.8.0[h_idx as usize].0.saturating_duration_since(now) } else { Duration::ZERO }).saturating_add(job.5))
           .map_or((Duration::ZERO, 0), |r| (r, REC_FLAG_SAVED_REM));
       }
       JobBody::Repeat(rb) => {
         let keep_rem = (!is_running || job.0.overlap_policy() == OverlapPolicy::AllowAll) && (matches!(&rb.0, RepeatSpec::Every(_)) || matches!(&rb.0, RepeatSpec::Cron(s) if s.1 == NONE_TS));
         (job.5, job.6) =
-          (keep_rem && h_idx != NONE_SLOT).then(|| inner.8.0[h_idx as usize].saturating_duration_since(now).saturating_add(job.5)).map_or((Duration::ZERO, 0), |r| (r, REC_FLAG_SAVED_REM));
+          (keep_rem && h_idx != NONE_SLOT).then(|| inner.8.0[h_idx as usize].0.saturating_duration_since(now).saturating_add(job.5)).map_or((Duration::ZERO, 0), |r| (r, REC_FLAG_SAVED_REM));
         (rb.2, rb.3, rb.4[0]) = (None, None, rb.4[0].wrapping_add(1));
       }
     }
