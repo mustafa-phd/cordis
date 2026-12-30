@@ -3177,3 +3177,154 @@ fn dependent_schemas_draft_2020_12() {
   }
   assert_err_contains(mut_ds.validate(&cfg_val!({ "a" => 1 })), "missing required field \"b\"");
 }
+
+#[test]
+fn precompiled_multiple_of_boundaries_and_parity() {
+  // 1. Common and tiny decimal steps across zero, negatives, i64 extremes, and floats
+  for (step, ok_f, bad_f) in [
+    (0.01, &[0.0, -0.0, 0.01, -0.01, 1.25, -99.99][..], &[0.005, -0.005, 1.234][..]),
+    (0.1, &[0.0, -0.0, 0.1, -0.3, 12.7], &[0.05, -0.15, 0.30001]),
+    (0.05, &[0.0, -0.0, 0.05, -1.05, 5.0], &[0.02, -0.03, 1.01]),
+    (0.0001, &[0.0, -0.0, 0.0001, -0.0003, 1.2345], &[0.00005, -0.00015]),
+    (1e-10, &[0.0, -0.0, 1e-10, -5e-10, 1.0], &[5e-11, -1.5e-10]),
+    (1e-15, &[0.0, -0.0, 1e-15, -3e-15], &[5e-16]),
+  ] {
+    let s = SchemaType::number().multiple_of_f64(step);
+    let mut ok: Vec<ConfigValue> = [0_i64, 1, -1, 42, -42, i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX].into_iter().map(ConfigValue::Int).collect();
+    ok.extend(ok_f.iter().copied().map(ConfigValue::Float));
+    let bad: Vec<(ConfigValue, String)> = bad_f.iter().copied().map(|f| (ConfigValue::Float(f), format!("{f} is not a multiple of {step}"))).collect();
+    let bad_refs: Vec<(ConfigValue, &str)> = bad.iter().map(|(v, m)| (v.clone(), m.as_str())).collect();
+    check_cases(&s, &ok, &bad_refs);
+    let all: Vec<ConfigValue> = ok.into_iter().chain(bad.into_iter().map(|(v, _)| v)).collect();
+    assert_compiled_parity(&s, &all);
+  }
+
+  // 2. Integer, power-of-two, and large steps (including > 2^63 -> ZeroOnly)
+  let step_1 = SchemaType::number().multiple_of_f64(1.0);
+  check_cases(&step_1, &[cfg_val!(0), cfg_val!(1), cfg_val!(-1), cfg_val!(i64::MIN), cfg_val!(i64::MAX), cfg_val!(3.0), cfg_val!(-0.0)], &[(cfg_val!(0.5), "is not a multiple of 1")]);
+  assert_compiled_parity(&step_1, &[cfg_val!(0), cfg_val!(i64::MIN), cfg_val!(i64::MAX), cfg_val!(0.5)]);
+
+  let step_4 = SchemaType::number().multiple_of_f64(4.0);
+  check_cases(
+    &step_4,
+    &[cfg_val!(0), cfg_val!(4), cfg_val!(-4), cfg_val!(i64::MIN), cfg_val!(i64::MAX - 3), cfg_val!(8.0)],
+    &[(cfg_val!(2), "2 is not a multiple of 4"), (cfg_val!(-2), "-2 is not a multiple of 4"), (cfg_val!(i64::MAX), "is not a multiple of 4"), (cfg_val!(i64::MIN + 1), "is not a multiple of 4")],
+  );
+  assert_compiled_parity(&step_4, &[cfg_val!(i64::MIN), cfg_val!(i64::MIN + 1), cfg_val!(i64::MAX - 3), cfg_val!(i64::MAX)]);
+
+  let step_1e18 = SchemaType::number().multiple_of_f64(1e18);
+  check_cases(
+    &step_1e18,
+    &[cfg_val!(0), cfg_val!(1_000_000_000_000_000_000_i64), cfg_val!(-9_000_000_000_000_000_000_i64)],
+    &[(cfg_val!(1), "is not a multiple of"), (cfg_val!(i64::MIN), "is not a multiple of"), (cfg_val!(i64::MAX), "is not a multiple of")],
+  );
+  assert_compiled_parity(&step_1e18, &[cfg_val!(0), cfg_val!(1_000_000_000_000_000_000_i64), cfg_val!(i64::MIN), cfg_val!(i64::MAX)]);
+
+  // 3 * 2^62 = 1.5 * 2^63 > 2^63 (e_adj = 62 < 64, but m_odd << e_adj overflows i64::MIN.unsigned_abs())
+  for big_step in [3.0 * (1u64 << 62) as f64, 1e20, f64::MAX] {
+    let s = SchemaType::number().multiple_of_f64(big_step);
+    check_cases(
+      &s,
+      &[cfg_val!(0), cfg_val!(0.0), cfg_val!(-0.0), cfg_val!(big_step)],
+      &[(cfg_val!(1), "is not a multiple of"), (cfg_val!(-1), "is not a multiple of"), (cfg_val!(i64::MIN), "is not a multiple of"), (cfg_val!(i64::MAX), "is not a multiple of")],
+    );
+    assert_compiled_parity(&s, &[cfg_val!(0), cfg_val!(1), cfg_val!(i64::MIN), cfg_val!(i64::MAX), cfg_val!(big_step)]);
+  }
+
+  // 3. Non-terminating, scientific-notation, and DivOr steps (exact parity with binary + decimal divisors)
+  let step_0_3 = SchemaType::number().multiple_of_f64(0.3);
+  // 0.3 binary significand m_odd = 5_404_319_552_844_595 (not divisible by 3)
+  let m_0_3 = (1u64 << 52) | (0.3_f64.to_bits() & ((1u64 << 52) - 1));
+  let m_odd_0_3 = (m_0_3 >> m_0_3.trailing_zeros()) as i64;
+  assert_ne!(m_odd_0_3 % 3, 0);
+  check_cases(
+    &step_0_3,
+    &[cfg_val!(0), cfg_val!(3), cfg_val!(-3), cfg_val!(m_odd_0_3), cfg_val!(-m_odd_0_3), cfg_val!(0.9), cfg_val!(-0.9)],
+    &[
+      (cfg_val!(1), "1 is not a multiple of 0.3"),
+      (cfg_val!(m_odd_0_3 + 1), "is not a multiple of 0.3"),
+      (cfg_val!(i64::MIN), "is not a multiple of 0.3"),
+      (cfg_val!(i64::MAX), "is not a multiple of 0.3"),
+    ],
+  );
+  assert_compiled_parity(&step_0_3, &[cfg_val!(0), cfg_val!(3), cfg_val!(m_odd_0_3), cfg_val!(m_odd_0_3 + 1), cfg_val!(i64::MIN), cfg_val!(i64::MAX)]);
+
+  for (step, ok_ints, bad_ints) in [
+    (0.7, &[0_i64, 7, -7, 14][..], &[1_i64, -1, 3, 10][..]),
+    (0.15, &[0, 3, -3, 6], &[1, -1, 2, 5]),
+    (0.75, &[0, 3, -3, 9], &[1, -1, 2, 4]),
+    (1.0 / 3.0, &[0], &[1, -1, 3]),
+    (std::f64::consts::PI, &[0], &[1, -1, 3]),
+    (1.234_567_890_123_456e-5, &[0], &[1, -1, 2]),
+  ] {
+    let s = SchemaType::number().multiple_of_f64(step);
+    let ok: Vec<ConfigValue> = ok_ints.iter().copied().map(ConfigValue::Int).collect();
+    let bad: Vec<(ConfigValue, String)> = bad_ints.iter().copied().map(|n| (ConfigValue::Int(n), format!("{n} is not a multiple of {step}"))).collect();
+    let bad_refs: Vec<(ConfigValue, &str)> = bad.iter().map(|(v, m)| (v.clone(), m.as_str())).collect();
+    check_cases(&s, &ok, &bad_refs);
+    let all: Vec<ConfigValue> = ok.into_iter().chain(bad.into_iter().map(|(v, _)| v)).collect();
+    assert_compiled_parity(&s, &all);
+  }
+
+  // 4. Subnormal steps and overflow of f / step -> infinity
+  let sub1 = SchemaType::number().multiple_of_f64(f64::from_bits(1));
+  check_cases(&sub1, &[cfg_val!(0), cfg_val!(1), cfg_val!(i64::MIN), cfg_val!(i64::MAX), cfg_val!(f64::MAX), cfg_val!(-f64::MAX)], &[]);
+  assert_compiled_parity(&sub1, &[cfg_val!(0), cfg_val!(i64::MIN), cfg_val!(f64::MAX)]);
+
+  // f64::from_bits(3) = 1.5e-323: m_odd = 3, p_dec = 3 -> Div(3)
+  let sub3 = SchemaType::number().multiple_of_f64(f64::from_bits(3));
+  check_cases(
+    &sub3,
+    &[cfg_val!(0), cfg_val!(3), cfg_val!(-3), cfg_val!(9), cfg_val!(f64::from_bits(6))],
+    &[(cfg_val!(1), "is not a multiple of"), (cfg_val!(-2), "is not a multiple of"), (cfg_val!(i64::MAX), "is not a multiple of")],
+  );
+  assert_compiled_parity(&sub3, &[cfg_val!(0), cfg_val!(3), cfg_val!(1), cfg_val!(i64::MAX), cfg_val!(f64::from_bits(6))]);
+
+  let half_min_pos = SchemaType::number().multiple_of_f64(f64::MIN_POSITIVE / 2.0);
+  check_cases(&half_min_pos, &[cfg_val!(0), cfg_val!(1), cfg_val!(i64::MIN), cfg_val!(i64::MAX), cfg_val!(f64::MIN_POSITIVE)], &[]);
+  assert_compiled_parity(&half_min_pos, &[cfg_val!(0), cfg_val!(i64::MIN), cfg_val!(f64::MIN_POSITIVE)]);
+
+  // 5. Bounds + multiple_of + Number { integer: true } + > 2^53 precision
+  let bounded = SchemaType::number_exclusive_range(Some(-10.0), Some(10.0)).multiple_of_f64(0.05);
+  check_cases(
+    &bounded,
+    &[cfg_val!(0), cfg_val!(5), cfg_val!(-5), cfg_val!(0.05), cfg_val!(-9.95)],
+    &[(cfg_val!(-10), "must be greater than -10"), (cfg_val!(10), "must be less than 10"), (cfg_val!(0.02), "not a multiple of 0.05")],
+  );
+  assert_compiled_parity(&bounded, &[cfg_val!(-10), cfg_val!(-9.95), cfg_val!(0), cfg_val!(0.02), cfg_val!(10)]);
+
+  let big_bound = SchemaType::number_range(Some(0.0), Some(9_007_199_254_740_994.0)).multiple_of_f64(1.5);
+  check_cases(
+    &big_bound,
+    &[cfg_val!(0), cfg_val!(9_007_199_254_740_993_i64)],
+    &[(cfg_val!(9_007_199_254_740_994_i64), "not a multiple of 1.5"), (cfg_val!(9_007_199_254_740_995_i64), "above the maximum")],
+  );
+  assert_compiled_parity(&big_bound, &[cfg_val!(9_007_199_254_740_993_i64), cfg_val!(9_007_199_254_740_994_i64), cfg_val!(9_007_199_254_740_995_i64)]);
+
+  let int_num = SchemaType::from(SchemaKind::Number { min: None, max: None, integer: true, exclusive_min: None, exclusive_max: None, multiple_of: Some(0.1) });
+  check_cases(&int_num, &[cfg_val!(0), cfg_val!(5), cfg_val!(5.0)], &[(cfg_val!(0.5), "expected integer, got 0.5")]);
+  assert_compiled_parity(&int_num, &[cfg_val!(0), cfg_val!(5), cfg_val!(5.0), cfg_val!(0.5)]);
+
+  // 6. Invalid multiple_of steps and error precedence (bounds checked before invalid multipleOf)
+  for bad_step in [0.0, -0.0, -0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+    let s = SchemaType::number_range(Some(0.0), Some(10.0)).multiple_of_f64(bad_step);
+    assert_err_contains(s.validate(&cfg_val!(5)), "invalid multipleOf");
+    assert_err_contains(s.validate(&cfg_val!(5.0)), "invalid multipleOf");
+    assert_err_contains(s.validate(&cfg_val!(-1)), "below the minimum");
+    assert_err_contains(s.validate(&cfg_val!(f64::NAN)), "expected finite number");
+    assert_compiled_parity(&s, &[cfg_val!(5), cfg_val!(5.0), cfg_val!(-1), cfg_val!(f64::NAN)]);
+  }
+
+  // 7. 4-field object with 0.01, 0.1, 0.05
+  let obj = SchemaType::object()
+    .required_field("a", SchemaType::number().multiple_of_f64(0.01))
+    .required_field("b", SchemaType::number().multiple_of_f64(0.1))
+    .required_field("c", SchemaType::number().multiple_of_f64(0.05))
+    .required_field("d", SchemaType::number().multiple_of_f64(0.3))
+    .build();
+  let ok_int = cfg_val!({ "a" => 100, "b" => -20, "c" => 50, "d" => -9 });
+  let ok_flt = cfg_val!({ "a" => 1.25, "b" => -2.3, "c" => 0.75, "d" => 0.9 });
+  let bad_d = cfg_val!({ "a" => 100, "b" => 20, "c" => 50, "d" => 1 });
+  check_cases(&obj, &[ok_int.clone(), ok_flt.clone()], &[(bad_d.clone(), "1 is not a multiple of 0.3")]);
+  assert_compiled_parity(&obj, &[ok_int, ok_flt, bad_d]);
+}
