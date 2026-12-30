@@ -20,11 +20,21 @@ window.$cordisRC = (() => {
     rk = (p) => ((p = po.indexOf(p)) < 0 ? 7 : p),
     cp = (a, b) => rk(a) - rk(b) || (a < b ? -1 : a > b ? 1 : 0),
     nx = (e) => (e.nextSibling !== undefined ? e.nextSibling : e.nextElementSibling || null),
-    ib = (hd, n, ref) => (ref && hd.insertBefore ? hd.insertBefore(n, ref) : hd.appendChild(n)),
-    pr = (e) =>
-      e.tagName === 'STYLE' || (e.tagName === 'LINK' && lc(ga(e, 'rel') || '') === 'stylesheet')
-        ? lc(ga(e, 'data-cordis-p') || ga(e, 'precedence') || '')
-        : ''
+    ib = (hd, n, r) =>
+      r && r.parentNode === hd && hd.insertBefore ? hd.insertBefore(n, r) : hd.appendChild(n),
+    pr = (e) => {
+      const s =
+        e.tagName === 'STYLE' || (e.tagName === 'LINK' && lc(ga(e, 'rel') || '') === 'stylesheet')
+          ? (ga(e, 'data-cordis-p') ?? ga(e, 'precedence') ?? '').trim()
+          : ''
+      if (!s || s.length > 64) return ''
+      for (let i = s.length, c, d; i--; ) {
+        c = s.charCodeAt(i)
+        d = c | 32
+        if (!((c > 47 && c < 58) || (d > 96 && d < 123) || c === 45 || c === 95)) return ''
+      }
+      return lc(s)
+    }
   let hk, bk
   function k(e) {
     const n = e.tagName
@@ -53,13 +63,19 @@ window.$cordisRC = (() => {
     const hd = gH()
     let c, y, n, p, q, r, b, e
     if (!hd) return
+    const ok = (x) => x[0].parentNode === hd && x[1].parentNode === hd,
+      sb = () => {
+        bk = Object.create(null)
+        for (c = hd.firstElementChild; c; c = c.nextElementSibling) {
+          if ((e = pr(c))) bk[e] ? (bk[e][1] = c) : (bk[e] = [c, c])
+        }
+      }
     if (!hk) {
       hk = Object.create(null)
-      bk = Object.create(null)
       for (c = hd.firstElementChild; c; c = c.nextElementSibling) {
         if ((y = k(c))) hk[y] = c
-        if ((p = pr(c))) bk[p] ? (bk[p][1] = c) : (bk[p] = [c, c])
       }
+      sb()
     }
     while ((n = h.content.firstChild)) {
       if (n.nodeType === 1) {
@@ -71,14 +87,25 @@ window.$cordisRC = (() => {
           hk[y] = n
         }
         if ((p = pr(n))) {
-          if ((e = bk[p]) && e[1].parentNode === hd) {
+          if ((e = bk[p]) && !ok(e)) {
+            sb()
+            e = bk[p]
+          }
+          if (e) {
             ib(hd, n, nx(e[1]))
             e[1] = n
           } else {
-            q = r = ''
-            for (b in bk) {
-              if (bk[b][1].parentNode !== hd) continue
-              cp(b, p) < 0 ? (!q || cp(b, q) > 0) && (q = b) : (!r || cp(b, r) < 0) && (r = b)
+            for (let t = 2; t--; ) {
+              q = r = ''
+              for (b in bk) {
+                if (!ok(bk[b])) {
+                  sb()
+                  q = 0
+                  break
+                }
+                cp(b, p) < 0 ? (!q || cp(b, q) > 0) && (q = b) : (!r || cp(b, r) < 0) && (r = b)
+              }
+              if (q !== 0) break
             }
             ib(hd, n, q ? nx(bk[q][1]) : r ? bk[r][0] : null)
             bk[p] = [n, n]
