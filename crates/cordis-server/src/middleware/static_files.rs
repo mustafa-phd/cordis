@@ -478,16 +478,19 @@ mod native {
     async fn resolve_phase(&self, segs: &[&str], ends_with_slash: bool, allow_redirect: bool, probe_index: bool, probe_extensions: bool) -> Result<ResolveOutcome, FsError> {
       let (fs, root, cfg, not_found) = (&self.cached.confined_fs, &self.cached.root, &self.st.cfg, || FsError::new(FsErrorCode::NotFound, None, "not found"));
       let t = push_segments(root, segs)?;
-      let mut cands = Vec::with_capacity(self.pre_encs.len() + 1);
-      if !self.pre_encs.is_empty() && !segs.is_empty() && !ends_with_slash {
+      let (cands, results, direct_res) = if !self.pre_encs.is_empty() && !segs.is_empty() && !ends_with_slash {
+        let mut cands = Vec::with_capacity(self.pre_encs.len() + 1);
         push_file_variants(&mut cands, t.clone(), self.pre_encs);
+        let batch: Vec<Url> = cands.iter().map(|c| c.0.clone()).collect();
+        let mut results = fs.resolve_and_open_batch(&batch, StatOptions::default(), self.inline_limit).await?;
+        let direct_res = if results.len() >= cands.len() { results.swap_remove(cands.len() - 1) } else { Err(not_found()) };
+        cands.pop();
+        (cands, results, direct_res)
       } else {
-        cands.push((t.clone(), t.clone(), None));
-      }
-      let batch: Vec<Url> = cands.iter().map(|c| c.0.clone()).collect();
-      let mut results = fs.resolve_and_open_batch(&batch, StatOptions::default(), self.inline_limit).await?;
-      let direct_res = if results.len() >= cands.len() { results.swap_remove(cands.len() - 1) } else { Err(not_found()) };
-      cands.pop();
+        let mut results = fs.resolve_and_open_batch(std::slice::from_ref(&t), StatOptions::default(), self.inline_limit).await?;
+        let direct_res = results.pop().unwrap_or_else(|| Err(not_found()));
+        (Vec::new(), results, direct_res)
+      };
       match direct_res {
         Ok(r) if r.stats.entry_type == EntryType::File => {
           self.check_url_access(&t, &r.url)?;

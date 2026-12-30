@@ -388,6 +388,61 @@ impl HeaderPatch {
     #[cfg(target_arch = "wasm32")]
     Self::validate_ops(self.entries())
   }
+  pub(crate) fn apply_owned_to(self, target: &mut HttpHeaders) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      let Some(arc) = self.inner else { return };
+      if arc.compiled.get().is_none() {
+        match Arc::try_unwrap(arc) {
+          Ok(inner) => {
+            let ops_len = inner.ops.len();
+            let mut reserved = false;
+            for (k, op) in inner.ops {
+              if check_patch_op(&k, &op).0.is_some() {
+                continue;
+              }
+              let Ok(n) = HeaderName::from_bytes(k.as_bytes()) else { continue };
+              match op {
+                HeaderPatchOp::Omit => {
+                  if target.map.contains_key(&n) {
+                    Arc::make_mut(&mut target.map).remove(n);
+                  }
+                }
+                HeaderPatchOp::Set(v) => {
+                  if let Ok(hv) = HeaderValue::from_shared(v) {
+                    let m = Arc::make_mut(&mut target.map);
+                    if !reserved {
+                      m.reserve(ops_len);
+                      reserved = true;
+                    }
+                    m.insert(n, hv);
+                  }
+                }
+                HeaderPatchOp::Append(v) => {
+                  if let Ok(hv) = HeaderValue::from_shared(v) {
+                    let m = Arc::make_mut(&mut target.map);
+                    if !reserved {
+                      m.reserve(ops_len);
+                      reserved = true;
+                    }
+                    m.append(n, hv);
+                  }
+                }
+              }
+            }
+            return;
+          }
+          Err(arc) => {
+            Self { inner: Some(arc) }.apply_to(target);
+            return;
+          }
+        }
+      }
+      Self { inner: Some(arc) }.apply_to(target);
+    }
+    #[cfg(target_arch = "wasm32")]
+    self.apply_to(target);
+  }
   pub fn apply_to(&self, target: &mut HttpHeaders) {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(inner) = &self.inner {

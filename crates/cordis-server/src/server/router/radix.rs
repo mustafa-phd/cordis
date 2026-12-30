@@ -5,8 +5,69 @@ use std::collections::HashMap;
 use std::{borrow::Cow, sync::Arc};
 
 pub(super) type RouteMap<K, V> = HashMap<K, V, FastBuildHasher>;
-pub(super) type MatchedEntry<'a, E> = (u64, &'a E, Option<Arc<MatchedParams>>);
+pub(super) type MatchedEntry<'a, E> = (u64, &'a E, Option<MatchedParams>);
 pub(super) const MAX_OPTIONAL_PARAMS: usize = 4;
+
+pub(super) enum CapBuf<'a> {
+  Inline([&'a str; 4], usize),
+  Heap(Vec<&'a str>),
+}
+
+impl<'a> CapBuf<'a> {
+  #[inline]
+  pub(super) fn new() -> Self {
+    Self::Inline([""; 4], 0)
+  }
+
+  #[inline]
+  pub(super) fn len(&self) -> usize {
+    match self {
+      Self::Inline(_, n) => *n,
+      Self::Heap(v) => v.len(),
+    }
+  }
+
+  #[inline]
+  pub(super) fn clear(&mut self) {
+    match self {
+      Self::Inline(_, n) => *n = 0,
+      Self::Heap(v) => v.clear(),
+    }
+  }
+
+  #[inline]
+  pub(super) fn truncate(&mut self, len: usize) {
+    match self {
+      Self::Inline(_, n) => *n = (*n).min(len),
+      Self::Heap(v) => v.truncate(len),
+    }
+  }
+
+  #[inline]
+  pub(super) fn push(&mut self, s: &'a str) {
+    match self {
+      Self::Inline(arr, n) if *n < arr.len() => {
+        arr[*n] = s;
+        *n += 1;
+      }
+      Self::Inline(arr, n) => {
+        let mut v = Vec::with_capacity(arr.len() * 2);
+        v.extend_from_slice(&arr[..*n]);
+        v.push(s);
+        *self = Self::Heap(v);
+      }
+      Self::Heap(v) => v.push(s),
+    }
+  }
+
+  #[inline]
+  pub(super) fn as_slice(&self) -> &[&'a str] {
+    match self {
+      Self::Inline(arr, n) => &arr[..*n],
+      Self::Heap(v) => v.as_slice(),
+    }
+  }
+}
 pub(super) const M_GET: u16 = 1 << 0;
 pub(super) const M_HEAD: u16 = 1 << 1;
 pub(super) const M_POST: u16 = 1 << 2;
@@ -152,7 +213,7 @@ impl InlineMatcher {
     Self { min_len: prefix.len() + suffix.len() + seps.iter().map(|s| s.len()).sum::<usize>() + seps.len() + 1, prefix, seps, suffix }
   }
   #[inline]
-  fn match_seg<'a>(&self, seg: &'a str, cap: &mut Vec<&'a str>) -> bool {
+  fn match_seg<'a>(&self, seg: &'a str, cap: &mut CapBuf<'a>) -> bool {
     let Some(mut rest) = (seg.len() >= self.min_len).then(|| seg.strip_prefix(self.prefix.as_ref()).and_then(|r| r.strip_suffix(self.suffix.as_ref()))).flatten() else { return false };
     let saved = cap.len();
     for sep in &self.seps {
@@ -275,8 +336,9 @@ impl<E: Clone> DynamicRadixNode<E> {
         if let Some((_, c)) = self.inline.iter_mut().find(|(m, _)| m == matcher) {
           c.insert(rest, route);
         } else {
-          self.inline.push((matcher.clone(), Self::default()));
-          self.inline.last_mut().unwrap().1.insert(rest, route);
+          let mut child = Self::default();
+          child.insert(rest, route);
+          self.inline.push((matcher.clone(), child));
         }
       }
       Some((CompiledSeg::Static(h), rest)) => self.stat.entry(h.clone()).or_default().insert(rest, route),
@@ -305,7 +367,7 @@ impl<E: Clone> DynamicRadixNode<E> {
     };
     removed.inspect(|&bit| self.meta.update(bit, false))
   }
-  pub(super) fn visit_exact_path<'a>(&self, path: &'a str, cap: &mut Vec<&'a str>) -> bool {
+  pub(super) fn visit_exact_path<'a>(&self, path: &'a str, cap: &mut CapBuf<'a>) -> bool {
     let Some((h, rest)) = next_seg(path) else { return !self.ids.is_empty() || !self.wc.is_empty() };
     !self.wc.is_empty()
       || self.stat.get(h).is_some_and(|c| c.visit_exact_path(rest, cap))
@@ -329,8 +391,10 @@ impl<E: Clone> CompiledNode<E> {
   pub(super) fn from_dynamic(mut node: &DynamicRadixNode<E>) -> Self {
     let mut prefix = String::new();
     while node.ids.is_empty() && node.wc.is_empty() && node.inline.is_empty() && node.param.is_none() && node.stat.len() == 1 {
-      let (seg, child) = node.stat.iter().next().unwrap();
-      (!prefix.is_empty()).then(|| prefix.push('/'));
+      let Some((seg, child)) = node.stat.iter().next() else { break };
+      if !prefix.is_empty() {
+        prefix.push('/');
+      }
       prefix.push_str(seg);
       node = child;
     }
@@ -346,7 +410,7 @@ impl<E: Clone> CompiledNode<E> {
 }
 impl<E> CompiledNode<E> {
   #[inline]
-  pub(super) fn visit<'a, 's>(&'s self, mut path: &'a str, mask: u16, cap: &mut Vec<&'a str>, on_route: &mut impl FnMut(&'s CompiledRoute<E>, &[&'a str], Option<&'a str>)) {
+  pub(super) fn visit<'a, 's>(&'s self, mut path: &'a str, mask: u16, cap: &mut CapBuf<'a>, on_route: &mut impl FnMut(&'s CompiledRoute<E>, &[&'a str], Option<&'a str>)) {
     let saved_len = cap.len();
     let mut node = self;
     loop {
@@ -452,7 +516,7 @@ fn render_route_template(segs: &[ParsedSeg], route_name: &str, pairs: &[(&str, &
       }
       ParsedSeg::Param(name) => push_seg(&mut out, req_param(name)?),
       ParsedSeg::OptParam(name) => match find(name).filter(|v| !v.is_empty()) {
-        Some(_) if omitted_opt.is_some() => return Err(bad(name, &format!("cannot provide optional parameter while earlier optional parameter '{}' is omitted", omitted_opt.unwrap()))),
+        Some(_) if let Some(prev) = omitted_opt => return Err(bad(name, &format!("cannot provide optional parameter while earlier optional parameter '{prev}' is omitted"))),
         Some(val) => push_seg(&mut out, val),
         None => _ = omitted_opt.get_or_insert(name.as_ref()),
       },

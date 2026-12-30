@@ -159,13 +159,13 @@ impl SseStream {
     Ok(())
   }
 
-  fn process_line(&mut self) -> Result<Option<SseEvent>, HttpError> {
-    if self.line_buf.is_empty() {
+  fn process_line_bytes(&mut self, raw: &[u8]) -> Result<Option<SseEvent>, HttpError> {
+    if raw.is_empty() {
       return Ok(self.dispatch_event());
     }
-    let line = match std::str::from_utf8(&self.line_buf) {
+    let line = match std::str::from_utf8(raw) {
       Ok(s) => std::borrow::Cow::Borrowed(s),
-      Err(_) => String::from_utf8_lossy(&self.line_buf),
+      Err(_) => String::from_utf8_lossy(raw),
     };
     if !line.starts_with(':') {
       let (field, raw_val) = line.split_once(':').unwrap_or((&line, ""));
@@ -204,8 +204,17 @@ impl SseStream {
         _ => {}
       }
     }
-    self.line_buf.clear();
     Ok(None)
+  }
+
+  fn process_buffered_line(&mut self) -> Result<Option<SseEvent>, HttpError> {
+    let buf = std::mem::take(&mut self.line_buf);
+    let res = self.process_line_bytes(&buf);
+    if res.is_ok() {
+      self.line_buf = buf;
+      self.line_buf.clear();
+    }
+    res
   }
 
   fn dispatch_event(&mut self) -> Option<SseEvent> {
@@ -254,16 +263,42 @@ impl SseStream {
       }
       if let Some(pos) = memchr::memchr2(b'\n', b'\r', &self.cur_chunk) {
         let delim = self.cur_chunk[pos];
-        let seg = self.cur_chunk.split_to(pos);
-        self.cur_chunk.advance(1);
+        let mut consume = pos + 1;
         if delim == b'\r' {
-          self.pending_lf = true;
+          if self.cur_chunk.get(pos + 1) == Some(&b'\n') {
+            consume += 1;
+          } else {
+            self.pending_lf = true;
+          }
         }
-        if !seg.is_empty() {
-          self.push_line_bytes(&seg)?;
-        }
-        if let Some(ev) = self.process_line()? {
-          return Ok(Some(ev));
+        if self.line_buf.is_empty() {
+          if pos > self.config.max_line_bytes {
+            return Err(self.fail(HttpError::response_body_too_large(format!("SSE line exceeded max_line_bytes ({})", self.config.max_line_bytes))));
+          }
+          let chunk = std::mem::take(&mut self.cur_chunk);
+          let res = self.process_line_bytes(&chunk[..pos]);
+          if res.is_ok() {
+            self.cur_chunk = chunk;
+            self.cur_chunk.advance(consume);
+          }
+          if let Some(ev) = res? {
+            return Ok(Some(ev));
+          }
+        } else {
+          if pos > 0 {
+            let chunk = std::mem::take(&mut self.cur_chunk);
+            let res = self.push_line_bytes(&chunk[..pos]);
+            if res.is_ok() {
+              self.cur_chunk = chunk;
+              self.cur_chunk.advance(consume);
+            }
+            res?;
+          } else {
+            self.cur_chunk.advance(consume);
+          }
+          if let Some(ev) = self.process_buffered_line()? {
+            return Ok(Some(ev));
+          }
         }
       } else {
         let seg = std::mem::take(&mut self.cur_chunk);

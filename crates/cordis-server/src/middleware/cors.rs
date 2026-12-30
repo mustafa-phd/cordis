@@ -46,11 +46,43 @@ mod native {
     MapList(std::collections::HashMap<Box<str>, HeaderValue, cordis_core::FastBuildHasher>),
     Predicate(OriginPredicate),
   }
+  #[inline]
+  fn is_simple_ascii_origin_authority(auth: &str) -> bool {
+    let host = match auth.split_once(':') {
+      Some((h, port)) => {
+        if port.is_empty() || cordis_http::parse_port_bytes(port.as_bytes()).is_none() {
+          return false;
+        }
+        h
+      }
+      None => auth,
+    };
+    if host.is_empty() || host.len() > 253 {
+      return false;
+    }
+    let mut last_label = "";
+    for label in host.split('.') {
+      let lb = label.as_bytes();
+      if lb.is_empty()
+        || lb.len() > 63
+        || !lb[0].is_ascii_alphanumeric()
+        || !lb[lb.len() - 1].is_ascii_alphanumeric()
+        || !lb.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        || (lb.len() >= 4 && lb[..4].eq_ignore_ascii_case(b"xn--"))
+      {
+        return false;
+      }
+      last_label = label;
+    }
+    last_label.bytes().any(|b| b.is_ascii_alphabetic())
+  }
   fn validate_origin_hv(origin: &str) -> Option<HeaderValue> {
-    let ok = !origin.is_empty()
-      && !origin.bytes().any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b',' | b'\\' | b'@' | b'?' | b'#'))
-      && origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://")).is_some_and(|a| !a.is_empty() && !a.contains('/'))
-      && url::Url::parse(origin)
+    let auth = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://"))?;
+    if auth.is_empty() || auth.contains('/') || origin.bytes().any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b',' | b'\\' | b'@' | b'?' | b'#')) {
+      return None;
+    }
+    let ok = is_simple_ascii_origin_authority(auth)
+      || url::Url::parse(origin)
         .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host() && u.username().is_empty() && u.password().is_none() && u.path() == "/" && u.query().is_none() && u.fragment().is_none());
     ok.then(|| HeaderValue::from_bytes(origin.as_bytes()).ok()).flatten()
   }

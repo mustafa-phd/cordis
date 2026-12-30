@@ -137,7 +137,7 @@ impl<E: Clone> RouteTable<E> {
     self.descriptors.values().map(|d| (**d).clone()).collect()
   }
   pub(super) fn compile_snapshot(&self) -> CompiledRouteTable<E> {
-    let (mut exact, mut exact_len_mask, mut cap) = (RouteMap::with_capacity_and_hasher(self.exact.len(), FastBuildHasher::default()), 0u64, Vec::new());
+    let (mut exact, mut exact_len_mask, mut cap) = (RouteMap::with_capacity_and_hasher(self.exact.len(), FastBuildHasher::default()), 0u64, CapBuf::new());
     for (k, slot) in &self.exact {
       let full_key: Box<str> = if k.is_empty() { Box::from("/") } else { format!("/{k}").into_boxed_str() };
       exact_len_mask |= 1u64 << full_key.len().min(63);
@@ -156,17 +156,43 @@ struct CompiledExactEntry<E> {
   has_dynamic_overlap: bool,
   routes: Box<[CompiledRoute<E>]>,
 }
-fn hits_into_lookup<'s, E>(mut hits: Vec<(u64, &'s E, Option<MatchedParams>)>, sort_dedup: bool) -> Option<RouteLookup<'s, E>> {
-  bail_if!(hits.is_empty(), None);
-  if sort_dedup && hits.len() > 1 {
-    hits.sort_by_key(|x| x.0);
-    hits.dedup_by_key(|x| x.0);
+enum HitAcc<'s, E> {
+  Empty,
+  One(u64, &'s E, Option<MatchedParams>),
+  Many(Vec<MatchedEntry<'s, E>>),
+}
+
+impl<'s, E> HitAcc<'s, E> {
+  #[inline]
+  fn push(&mut self, id: u64, entry: &'s E, params: Option<MatchedParams>) {
+    match self {
+      Self::Empty => *self = Self::One(id, entry, params),
+      Self::One(..) => {
+        let Self::One(first_id, first_e, first_p) = std::mem::replace(self, Self::Empty) else { return };
+        *self = Self::Many(vec![(first_id, first_e, first_p), (id, entry, params)]);
+      }
+      Self::Many(v) => v.push((id, entry, params)),
+    }
   }
-  if hits.len() == 1 {
-    let (_, e, p) = hits.pop()?;
-    Some(RouteLookup::Single(e, p))
-  } else {
-    Some(RouteLookup::Matched(hits.into_iter().map(|(id, e, p)| (id, e, p.map(Arc::new))).collect()))
+
+  #[inline]
+  fn into_lookup(self, sort_dedup: bool) -> Option<RouteLookup<'s, E>> {
+    match self {
+      Self::Empty => None,
+      Self::One(_, e, p) => Some(RouteLookup::Single(e, p)),
+      Self::Many(mut hits) => {
+        if sort_dedup && hits.len() > 1 {
+          hits.sort_by_key(|x| x.0);
+          hits.dedup_by_key(|x| x.0);
+        }
+        if hits.len() == 1 {
+          let (_, e, p) = hits.pop()?;
+          Some(RouteLookup::Single(e, p))
+        } else {
+          Some(RouteLookup::Matched(hits))
+        }
+      }
+    }
   }
 }
 #[derive(Clone)]
@@ -211,7 +237,7 @@ impl<E> CompiledRouteTable<E> {
     let (req_mask, exact_hit) = (request_match_mask(method), self.lookup_exact(path));
     match exact_hit {
       Some(ex) if !ex.has_dynamic_overlap => Self::exact_other_methods(ex, req_mask, method),
-      _ => self.collect_other_methods(exact_hit, path, trim_path_slashes(path), req_mask, method, &mut Vec::new()),
+      _ => self.collect_other_methods(exact_hit, path, trim_path_slashes(path), req_mask, method, &mut CapBuf::new()),
     }
   }
   #[inline]
@@ -229,7 +255,7 @@ impl<E> CompiledRouteTable<E> {
   }
   #[inline]
   fn visit_matching<'a, 's>(
-    &'s self, exact_hit: Option<&'s CompiledExactEntry<E>>, paths: (&'a str, &'a str), mask: u16, cap: &mut Vec<&'a str>, pred: impl Fn(&CompiledRoute<E>) -> bool,
+    &'s self, exact_hit: Option<&'s CompiledExactEntry<E>>, paths: (&'a str, &'a str), mask: u16, cap: &mut CapBuf<'a>, pred: impl Fn(&CompiledRoute<E>) -> bool,
     mut on_hit: impl FnMut(u64, &'s E, Option<MatchedParams>),
   ) {
     if let Some(ex) = exact_hit.filter(|ex| (ex.mask & mask) != 0) {
@@ -238,26 +264,21 @@ impl<E> CompiledRouteTable<E> {
     if self.dyn_count > 0 && (self.dyn_root.meta.mask & mask) != 0 {
       cap.clear();
       self.dyn_root.visit(paths.1, mask, cap, &mut |r, cap, wc| {
-        pred(r).then(|| on_hit(r.id, &r.entry, r.schema.as_ref().map(|s| MatchedParams::build(paths.0, s, cap, wc.map(decode_wildcard)))));
+        if pred(r) {
+          on_hit(r.id, &r.entry, r.schema.as_ref().map(|s| MatchedParams::build(paths.0, s, cap, wc.map(decode_wildcard))));
+        }
       });
     }
   }
   fn collect_other_methods<'a, 's>(
-    &'s self, exact_hit: Option<&'s CompiledExactEntry<E>>, path: &'a str, trimmed: &'a str, req_mask: u16, method: &str, cap: &mut Vec<&'a str>,
+    &'s self, exact_hit: Option<&'s CompiledExactEntry<E>>, path: &'a str, trimmed: &'a str, req_mask: u16, method: &str, cap: &mut CapBuf<'a>,
   ) -> Vec<MatchedEntry<'s, E>> {
     let mut list = Vec::new();
-    self.visit_matching(
-      exact_hit,
-      (path, trimmed),
-      !M_ALL,
-      cap,
-      |r| r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, method),
-      |id, e, p| list.push((id, e, p.map(Arc::new))),
-    );
-    (list.len() > 1).then(|| {
+    self.visit_matching(exact_hit, (path, trimmed), !M_ALL, cap, |r| r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, method), |id, e, p| list.push((id, e, p)));
+    if list.len() > 1 {
       list.sort_by_key(|x| x.0);
       list.dedup_by_key(|x| x.0);
-    });
+    }
     list
   }
   #[inline]
@@ -268,18 +289,18 @@ impl<E> CompiledRouteTable<E> {
         if let [r] = ex.routes.as_ref() {
           bail_if!(method_matches(r.method_mask, &r.method, req_mask, method), RouteLookup::Single(&r.entry, None));
         } else {
-          let mut acc = Vec::new();
-          ex.routes.iter().filter(|r| method_matches(r.method_mask, &r.method, req_mask, method)).for_each(|r| acc.push((r.id, &r.entry, None)));
-          if let Some(hit) = hits_into_lookup(acc, false) {
+          let mut acc = HitAcc::Empty;
+          ex.routes.iter().filter(|r| method_matches(r.method_mask, &r.method, req_mask, method)).for_each(|r| acc.push(r.id, &r.entry, None));
+          if let Some(hit) = acc.into_lookup(false) {
             return hit;
           }
         }
       }
       return Self::lookup_other_methods(ex.mask & !M_ALL, has_route_check, || Self::exact_other_methods(ex, req_mask, method));
     }
-    let (trimmed, mut cap, mut acc) = (trim_path_slashes(path), Vec::new(), Vec::new());
-    self.visit_matching(exact_hit, (path, trimmed), req_mask, &mut cap, |r| method_matches(r.method_mask, &r.method, req_mask, method), |id, e, p| acc.push((id, e, p)));
-    if let Some(hit) = hits_into_lookup(acc, true) {
+    let (trimmed, mut cap, mut acc) = (trim_path_slashes(path), CapBuf::new(), HitAcc::Empty);
+    self.visit_matching(exact_hit, (path, trimmed), req_mask, &mut cap, |r| method_matches(r.method_mask, &r.method, req_mask, method), |id, e, p| acc.push(id, e, p));
+    if let Some(hit) = acc.into_lookup(true) {
       return hit;
     }
     let mut other_mask = exact_hit.map_or(0, |ex| ex.mask & !M_ALL);
