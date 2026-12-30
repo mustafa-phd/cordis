@@ -127,13 +127,13 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
           let render_opts = opts.clone();
           let render_fut = async {
             let (seg_buf, mut rc, permit) =
-              render_mounted(t, resolved, permit, (deadline, &abort), active_resolver, render_opts, move |tpl, rc| eval_root(tpl, &props, &rc.eval_ctx(), slots_active)).await?;
+              render_mounted(t, resolved, permit, (deadline, &abort), active_resolver, render_opts, move |tpl, rc| eval_root(tpl, &props, &rc.eval_ctx()?, slots_active)).await?;
             rc.options.render_timeout = rem();
             Ok::<_, ServerError>((run_ssr_until(deadline, rc.options.error_mode, &abort, resolve_async_segments_body(seg_buf, &rc)).await?, permit))
           };
-          let ((body_html, _permit), nodes) = try_join(render_fut, maybe_collect_head(&req, head.as_ref(), page_title, &opts, deadline, &abort)).await?;
+          let (((body_html, body_flags), _permit), nodes) = try_join(render_fut, maybe_collect_head(&req, head.as_ref(), page_title, &opts, deadline, &abort)).await?;
           opts.render_timeout = rem();
-          let html = run_ssr_until(deadline, opts.error_mode, &abort, finish_html_with_head(body_html, nodes, &opts, None)).await?;
+          let html = run_ssr_until(deadline, opts.error_mode, &abort, finish_html_with_head(body_html, body_flags, nodes, &opts, None)).await?;
           guard.1 = false;
           res.set_html_with_options(html, &opts);
         }

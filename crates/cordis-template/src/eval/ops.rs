@@ -11,7 +11,7 @@ use crate::{
   error::{SourceSpan, TemplateError, VmErrorKind},
   ir::{BlockBatch, CompiledTemplate, ComponentExec, DEFAULT_SLOT, EscapeContext, ExecOp, ExecProgram, FastPropArg, GuardedTarget, PropSchema, SimpleRef},
 };
-use cordis_ssr::TemplateValue;
+use cordis_ssr::{TemplateChunkFlags, TemplateValue};
 use std::{borrow::Cow, cell::RefCell, collections::HashMap, path::Path, sync::Arc};
 
 const COMP_CACHE_SIZE: usize = 32;
@@ -28,6 +28,7 @@ struct FrameScope<'a>(Option<&'a Path>, Option<&'a ScopeMap>);
 #[derive(Clone, Copy)]
 struct EvalFrame<'a> {
   prog: &'a ExecProgram,
+  chunk_flags: TemplateChunkFlags,
   scope: FrameScope<'a>,
   plan_node: Option<u32>,
   env: &'a EvalEnv<'a, 'a>,
@@ -123,6 +124,7 @@ impl<'b, 'a> Eval<'b, 'a> {
   fn eval_buffered(&mut self, range: (u32, u32), frame: EvalFrame<'_>, sp: SourceSpan, raw_attr: bool, allow_async: bool, bump_depth: bool) -> Result<SegBuf, TemplateError> {
     let mut tmp = std::mem::take(&mut self.scratch);
     tmp.buf.clear();
+    tmp.buf_flags = frame.chunk_flags;
     tmp.segs.clear();
     let (prev_async, prev_raw) = (std::mem::replace(&mut self.allow_async, allow_async), std::mem::replace(&mut self.raw_attr_mode, raw_attr));
     self.depth += usize::from(bump_depth);
@@ -152,6 +154,8 @@ impl<'b, 'a> Eval<'b, 'a> {
     if self.depth > self.ctx.max_component_depth {
       return Err(TemplateError::Render(format!("maximum component nesting depth ({}) exceeded", self.ctx.max_component_depth)));
     }
+    let chunk_flags = tpl.chunk_flags();
+    out.buf_flags = out.buf_flags.intersect(chunk_flags);
     let prop_schema = (!tpl.prop_schema.is_empty()).then_some(&tpl.prop_schema);
     if prog.max_slots == 0
       && prog.fm_bindings.is_empty()
@@ -162,7 +166,7 @@ impl<'b, 'a> Eval<'b, 'a> {
       return exec_straight_line(
         prog.ops_slice(prog.root_range),
         prog,
-        &EvalEnv { props: call.props, prop_schema, slots: &[], nonce: self.ctx.nonce },
+        &EvalEnv { props: call.props, prop_schema, slots: &[], nonce: self.ctx.nonce, require_nonce: self.ctx.require_nonce },
         self.ctx.host_lookup(),
         self.budget,
         &mut out.buf,
@@ -171,21 +175,23 @@ impl<'b, 'a> Eval<'b, 'a> {
     self.budget.charge_fuel(1, SourceSpan::default())?;
     let scope = FrameScope(cur_path, (plan_node.is_none() && !tpl.imports.is_empty()).then(|| self.ctx.scoped_components.zip(cur_path).and_then(|(sc, p)| sc.scope_map(p))).flatten());
     if prog.max_slots == 0 && prog.fm_bindings.is_empty() {
-      let env = EvalEnv { props: call.props, prop_schema, slots: &[], nonce: self.ctx.nonce };
-      return self.exec_ops(prog.ops_slice(prog.root_range), EvalFrame { prog, scope, plan_node, env: &env, slots: call.slots }, out);
+      let env = EvalEnv { props: call.props, prop_schema, slots: &[], nonce: self.ctx.nonce, require_nonce: self.ctx.require_nonce };
+      return self.exec_ops(prog.ops_slice(prog.root_range), EvalFrame { prog, chunk_flags, scope, plan_node, env: &env, slots: call.slots }, out);
     }
-    self.eval_tpl_with_slots(call, scope, prop_schema, out)
+    self.eval_tpl_with_slots(call, chunk_flags, scope, prop_schema, out)
   }
   #[inline(never)]
-  fn eval_tpl_with_slots(&mut self, call: TplCall<'_>, scope: FrameScope<'_>, prop_schema: Option<&PropSchema>, out: &mut SegBuf) -> Result<(), TemplateError> {
+  fn eval_tpl_with_slots(&mut self, call: TplCall<'_>, chunk_flags: TemplateChunkFlags, scope: FrameScope<'_>, prop_schema: Option<&PropSchema>, out: &mut SegBuf) -> Result<(), TemplateError> {
     let ChildTarget(tpl, prog, _, plan_node) = call.target;
-    let fm = (!prog.fm_bindings.is_empty()).then(|| run_frontmatter(prog, tpl.fm_slots, call.props, prop_schema, self.ctx.nonce, self.ctx.host_lookup(), self.budget)).transpose()?;
+    let fm = (!prog.fm_bindings.is_empty())
+      .then(|| run_frontmatter(prog, tpl.fm_slots, call.props, prop_schema, (self.ctx.nonce, self.ctx.require_nonce), self.ctx.host_lookup(), self.budget))
+      .transpose()?;
     let mut table = InlineSlots::<SlotVal<'_>, 16>::new_with(prog.max_slots as usize, size_of::<SlotVal<'_>>(), SlotVal::default, self.budget, SourceSpan::default())?;
     if let Some(f) = fm.as_ref() {
       fill_slot_table(table.as_mut_slice(), f.as_slice());
     }
-    let env = EvalEnv { props: call.props, prop_schema, slots: table.as_slice(), nonce: self.ctx.nonce };
-    self.exec_maybe_batched(prog.root_range, 0, prog.root_batch, EvalFrame { prog, scope, plan_node, env: &env, slots: call.slots }, out)
+    let env = EvalEnv { props: call.props, prop_schema, slots: table.as_slice(), nonce: self.ctx.nonce, require_nonce: self.ctx.require_nonce };
+    self.exec_maybe_batched(prog.root_range, 0, prog.root_batch, EvalFrame { prog, chunk_flags, scope, plan_node, env: &env, slots: call.slots }, out)
   }
   fn run_loop_slice<'s>(&mut self, lp_idx: u32, sp: SourceSpan, slice: &'s [TemplateValue], frame: EvalFrame<'s>, out: &mut SegBuf) -> Result<(), TemplateError> {
     let (_, item_slot, index_slot, _, body, _, est_body_bytes, batch) = frame.prog.loops[lp_idx as usize];
@@ -215,7 +221,7 @@ impl<'b, 'a> Eval<'b, 'a> {
             let (prog, hosts, buf) = (frame.prog, e.ctx.host_lookup(), &mut out.buf);
             for elem in &slice[i..i + chunk] {
               bind_iter(slot_buf, i, elem);
-              let iter_env = EvalEnv { props: frame.env.props, prop_schema: frame.env.prop_schema, slots: slot_buf, nonce: frame.env.nonce };
+              let iter_env = EvalEnv { props: frame.env.props, prop_schema: frame.env.prop_schema, slots: slot_buf, nonce: frame.env.nonce, require_nonce: frame.env.require_nonce };
               exec_straight_line(body_ops, prog, &iter_env, hosts, e.budget, buf)?;
               i += 1;
             }
@@ -224,7 +230,7 @@ impl<'b, 'a> Eval<'b, 'a> {
         }
         e.budget.charge_loop_iteration(sp)?;
         bind_iter(slot_buf, i, &slice[i]);
-        let iter_env = EvalEnv { props: frame.env.props, prop_schema: frame.env.prop_schema, slots: slot_buf, nonce: frame.env.nonce };
+        let iter_env = EvalEnv { props: frame.env.props, prop_schema: frame.env.prop_schema, slots: slot_buf, nonce: frame.env.nonce, require_nonce: frame.env.require_nonce };
         e.exec_ops(body_ops, EvalFrame { env: &iter_env, ..frame }, out)?;
         i += 1;
       }
@@ -333,20 +339,20 @@ impl<'b, 'a> Eval<'b, 'a> {
           SlotState::Empty
         } else if out.segs.len() == seg_idx {
           self.budget.charge_alloc(out.buf.len() - start_pos, SourceSpan::default())?;
-          SlotState::Buffered(Box::new(SegBuf { buf: out.buf[start_pos..].to_owned(), segs: Vec::new() }))
+          SlotState::Buffered(Box::new(SegBuf { buf: out.buf[start_pos..].to_owned(), buf_flags: out.buf_flags, segs: Vec::new() }))
         } else {
           let first_cost = match &out.segs[seg_idx] {
-            Seg::Ready(s) => s.len().saturating_sub(start_pos),
+            Seg::Ready(s, _) => s.len().saturating_sub(start_pos),
             pending @ Seg::Pending(..) => pending.approx_len(),
           };
           let tail_cost = out.segs[seg_idx + 1..].iter().fold(0usize, |acc, seg| acc.saturating_add(seg.approx_len().max(1)));
           let total_cost = out.buf.len().saturating_add(first_cost).saturating_add(tail_cost).max(1);
           self.budget.charge_alloc(total_cost, SourceSpan::default())?;
           let first = match &out.segs[seg_idx] {
-            Seg::Ready(s) => (s.len() > start_pos).then(|| Seg::Ready(s[start_pos..].to_owned())),
+            Seg::Ready(s, flags) => (s.len() > start_pos).then(|| Seg::Ready(s[start_pos..].to_owned(), *flags)),
             pending @ Seg::Pending(..) => Some(pending.clone()),
           };
-          SlotState::Buffered(Box::new(SegBuf { buf: out.buf.clone(), segs: first.into_iter().chain(out.segs[seg_idx + 1..].iter().cloned()).collect() }))
+          SlotState::Buffered(Box::new(SegBuf { buf: out.buf.clone(), buf_flags: out.buf_flags, segs: first.into_iter().chain(out.segs[seg_idx + 1..].iter().cloned()).collect() }))
         };
         produced
       }
@@ -371,7 +377,11 @@ impl<'b, 'a> Eval<'b, 'a> {
         None
       } else if let [ExecOp::StaticHtml(sp)] = frame.prog.ops_slice(fallback) {
         self.budget.charge_fuel(1, SourceSpan::default())?;
-        (sp.1 > 0).then(|| self.budget.charge_alloc(sp.1 as usize, SourceSpan::default()).map(|()| Arc::new(SegBuf { buf: frame.prog.pool_str(*sp).to_owned(), segs: Vec::new() }))).transpose()?
+        (sp.1 > 0)
+          .then(|| {
+            self.budget.charge_alloc(sp.1 as usize, SourceSpan::default()).map(|()| Arc::new(SegBuf { buf: frame.prog.pool_str(*sp).to_owned(), buf_flags: frame.chunk_flags, segs: Vec::new() }))
+          })
+          .transpose()?
       } else {
         let tmp = self.eval_buffered(fallback, frame, SourceSpan::default(), false, true, true)?;
         (!tmp.is_empty()).then(|| Arc::new(tmp))
@@ -535,6 +545,8 @@ fn exec_leaf_op<const FAST: bool>(op: ExecOp, lctx: LeafCtx<'_, '_>, budget: &mu
         buf.push_str(" nonce=\"");
         buf.push_str(nonce);
         buf.push('"');
+      } else if env.require_nonce {
+        return Err(TemplateError::Render("missing CSP nonce for NoncePolicy::PerRequest".into()));
       }
     }
     ExecOp::WriteLocalField { slot, field, ctx, span } => {

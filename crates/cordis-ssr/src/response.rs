@@ -542,6 +542,10 @@ impl RenderOptions {
   pub fn has_bootstrap(&self) -> bool {
     self.bootstrap_script_content.as_deref().is_some_and(|s| !s.is_empty()) || !self.bootstrap_scripts.is_empty() || !self.bootstrap_modules.is_empty()
   }
+  #[inline]
+  pub fn validate_nonce(&self) -> Result<Option<&str>, SsrError> {
+    require_script_nonce(self.nonce.as_deref(), self.nonce_policy)
+  }
   opt_builders!(set
     with_nonce_policy: nonce_policy: NoncePolicy,
     with_error_mode: error_mode: ErrorMode,

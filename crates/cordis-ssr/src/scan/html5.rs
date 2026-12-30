@@ -2,9 +2,78 @@ use super::{
   NsStack, TagMatch, TagPending, TagScanStop, decode_entities, gt_script_esc_u8, is_boundary_byte, is_foreign_font_breakout_attr, is_html_annotation_encoding, scan_tag_unquoted_kernel, step_comment,
   step_script_esc_u8, step_tag_attr_state, tail_window,
 };
-use crate::sanitize::TagFlags;
-use memchr::{memchr, memchr2};
+use crate::{html::TemplateChunkFlags, sanitize::TagFlags};
+use memchr::{memchr, memchr2, memchr3};
 use std::{borrow::Cow, prelude::v1::*};
+
+pub fn scan_clean_html_chunk(s: &str, in_tag: &mut bool, quote: &mut u8) -> bool {
+  let b = s.as_bytes();
+  let mut i = 0usize;
+  while i < b.len() {
+    if !*in_tag {
+      let Some(rel) = memchr(b'<', &b[i..]) else { return true };
+      i += rel + 1;
+      if i >= b.len() {
+        return false;
+      }
+      match b[i] {
+        b'!' => {
+          if b[i..].len() >= 14 && b[i..i + 14].eq_ignore_ascii_case(b"!doctype html>") {
+            i += 14;
+            continue;
+          }
+          return false;
+        }
+        b'?' => return false,
+        b'/' => {
+          i += 1;
+          let start = i;
+          while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'-') {
+            i += 1;
+          }
+          if i == start || b[start..i].eq_ignore_ascii_case(b"template") {
+            return false;
+          }
+          *in_tag = true;
+          *quote = 0;
+        }
+        c if c.is_ascii_alphabetic() => {
+          let start = i;
+          i += 1;
+          while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'-') {
+            i += 1;
+          }
+          let Ok(name) = std::str::from_utf8(&b[start..i]) else { return false };
+          if TagFlags::classify(name).has(TagFlags::SPECIAL_TMPL) {
+            return false;
+          }
+          *in_tag = true;
+          *quote = 0;
+        }
+        _ => {}
+      }
+    } else if *quote != 0 {
+      let Some(rel) = memchr(*quote, &b[i..]) else { return true };
+      i += rel + 1;
+      *quote = 0;
+    } else {
+      let Some(rel) = memchr3(b'>', b'"', b'\'', &b[i..]) else {
+        return memchr(b'<', &b[i..]).is_none();
+      };
+      if memchr(b'<', &b[i..i + rel]).is_some() {
+        return false;
+      }
+      let c = b[i + rel];
+      i += rel + 1;
+      if c == b'>' {
+        *in_tag = false;
+      } else {
+        *quote = c;
+      }
+    }
+  }
+  true
+}
 
 const SCAN_BUF_CAP: usize = 16;
 const SCAN_LOOKAHEAD: usize = SCAN_BUF_CAP + 1;
@@ -205,6 +274,10 @@ impl Html5Scanner {
   #[inline(always)]
   pub(crate) fn blocks_slot_markers(&self) -> bool {
     self.suppresses_nonce() || self.noscript_depth > 0
+  }
+  #[inline(always)]
+  pub(crate) fn in_template(&self) -> bool {
+    !self.tmpl_ns.is_empty() || !self.foreign_tmpl.is_empty()
   }
   #[inline]
   fn prune_foreign(&mut self) {
@@ -845,12 +918,20 @@ impl TemplateScanState {
     self.0.is_html_data()
   }
   #[inline]
+  pub(crate) fn is_root_data(&self) -> bool {
+    self.0.is_root_data()
+  }
+  #[inline]
   pub(crate) fn suppresses_nonce(&self) -> bool {
     self.0.suppresses_nonce()
   }
   #[inline]
   pub(crate) fn blocks_slot_markers(&self) -> bool {
     self.0.blocks_slot_markers()
+  }
+  #[inline]
+  pub(crate) fn in_template(&self) -> bool {
+    self.0.in_template()
   }
   #[inline(always)]
   pub(crate) fn emit_direct(&mut self, out: &mut String, scratch: &mut String, elem: Option<(&str, TagFlags, bool)>, plain_text: bool, write_fn: impl FnOnce(&mut String, usize) -> bool) -> bool {
@@ -914,5 +995,16 @@ impl TemplateScanState {
   }
   pub(crate) fn push_raw(&mut self, s: &str, out: &mut String) {
     self.0.feed_str::<true>(s, Some(out));
+  }
+  #[inline(always)]
+  pub(crate) fn push_typed_chunk(&mut self, s: Cow<'static, str>, flags: TemplateChunkFlags, out: &mut String) {
+    if flags.is_clean() && self.0.is_root_data() {
+      match s {
+        Cow::Owned(owned) if out.is_empty() => *out = owned,
+        other => out.push_str(&other),
+      }
+      return;
+    }
+    self.push_raw(&s, out);
   }
 }

@@ -35,10 +35,45 @@ pub enum DeferredPayload {
   Json(String),
   Bytes(Vec<u8>),
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TemplateChunkFlags(u8);
+impl TemplateChunkFlags {
+  pub const EMPTY: Self = Self(0);
+  pub const BALANCED_HTML_DATA: Self = Self(1 << 0);
+  pub const NO_CLOSE_TEMPLATE: Self = Self(1 << 1);
+  pub const NO_RAWTEXT_OR_FOREIGN: Self = Self(1 << 2);
+  pub const NONCES_APPLIED: Self = Self(1 << 3);
+  pub const CLEAN: Self = Self(Self::BALANCED_HTML_DATA.0 | Self::NO_CLOSE_TEMPLATE.0 | Self::NO_RAWTEXT_OR_FOREIGN.0 | Self::NONCES_APPLIED.0);
+  #[inline(always)]
+  pub const fn bits(self) -> u8 {
+    self.0
+  }
+  #[inline(always)]
+  pub const fn from_bits(bits: u8) -> Self {
+    Self(bits & Self::CLEAN.0)
+  }
+  #[inline(always)]
+  pub const fn has(self, flag: Self) -> bool {
+    (self.0 & flag.0) == flag.0
+  }
+  #[inline(always)]
+  pub const fn union(self, other: Self) -> Self {
+    Self(self.0 | other.0)
+  }
+  #[inline(always)]
+  pub const fn intersect(self, other: Self) -> Self {
+    Self(self.0 & other.0)
+  }
+  #[inline(always)]
+  pub const fn is_clean(self) -> bool {
+    (self.0 & Self::CLEAN.0) == Self::CLEAN.0
+  }
+}
 pub enum Html {
   Element(&'static str, Attrs, Vec<Html>),
   Text(Cow<'static, str>),
   Raw(Cow<'static, str>),
+  TypedChunk(Cow<'static, str>, TemplateChunkFlags),
   Fragment(Vec<Html>),
   Head(Vec<Html>),
   Suspense(Box<Html>, Option<Box<Html>>, BoxFuture<'static, Result<Html, SsrError>>),
@@ -107,6 +142,10 @@ pub fn h(tag: &'static str) -> Html {
 #[inline]
 pub fn raw(s: impl Into<Cow<'static, str>>) -> Html {
   Html::Raw(s.into())
+}
+#[inline]
+pub fn typed_chunk(s: impl Into<Cow<'static, str>>, flags: TemplateChunkFlags) -> Html {
+  Html::TypedChunk(s.into(), flags)
 }
 pub fn fragment(items: impl IntoIterator<Item = impl Into<Html>>) -> Html {
   Html::Fragment(items.into_iter().map(Into::into).collect())

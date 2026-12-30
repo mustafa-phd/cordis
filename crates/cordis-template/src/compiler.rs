@@ -74,7 +74,23 @@ impl TemplateCompiler {
       .transpose()?;
     let (fm_slots, imports) = (lower.next_slot, frontmatter.as_ref().map_or_else(Vec::new, |fm| fm.imports.clone()));
     let (src, last_line, i, end, depth, max_depth, limits, eof_no_gt) = (source, Cell::new(0), body_offset, source.len(), 0, self.limits.max_depth.min(MAX_EXEC_BUILD_DEPTH), &self.limits, false);
-    let mut sc = Scanner { src, line_starts, last_line, i, end, depth, max_depth, limits, eof_no_gt, lower: &mut lower };
+    let mut sc = Scanner {
+      src,
+      line_starts,
+      last_line,
+      i,
+      end,
+      depth,
+      max_depth,
+      limits,
+      eof_no_gt,
+      foreign_depth: 0,
+      tmpl_depth: 0,
+      foreign_raw_depth: 0,
+      raw_depth: 0,
+      attr_has_nonce: false,
+      lower: &mut lower,
+    };
     let ops = sc.scan_body(None, &[], EscapeContext::Text, SlotTarget::None)?;
     CompiledTemplate::from_compiled(hash, frontmatter.as_ref(), prop_schema, imports, &lower.exprs, fm_slots, &ops)
   }
@@ -102,9 +118,44 @@ struct Scanner<'a, 'b> {
   max_depth: usize,
   limits: &'a VmLimits,
   eof_no_gt: bool,
+  foreign_depth: u32,
+  tmpl_depth: u32,
+  foreign_raw_depth: u32,
+  raw_depth: u32,
+  attr_has_nonce: bool,
   lower: &'b mut LowerState<'a>,
 }
 impl<'a> Scanner<'a, '_> {
+  #[inline(always)]
+  fn suppresses_nonce(&self) -> bool {
+    self.raw_depth > 0 || self.foreign_raw_depth > 0
+  }
+  #[inline]
+  fn on_html_open(&mut self, tag: &str, self_closing: bool) {
+    if self_closing {
+      return;
+    }
+    if tag.eq_ignore_ascii_case("template") {
+      self.tmpl_depth = self.tmpl_depth.saturating_add(1);
+    } else if tag.eq_ignore_ascii_case("svg") || tag.eq_ignore_ascii_case("math") {
+      self.foreign_depth = self.foreign_depth.saturating_add(1);
+    } else if self.foreign_depth > 0 && (tag.eq_ignore_ascii_case("script") || tag.eq_ignore_ascii_case("style")) {
+      self.foreign_raw_depth = self.foreign_raw_depth.saturating_add(1);
+    }
+  }
+  #[inline]
+  fn on_html_close(&mut self, tag: &str) {
+    if tag.eq_ignore_ascii_case("template") {
+      self.tmpl_depth = self.tmpl_depth.saturating_sub(1);
+    } else if tag.eq_ignore_ascii_case("svg") || tag.eq_ignore_ascii_case("math") {
+      self.foreign_depth = self.foreign_depth.saturating_sub(1);
+      if self.foreign_depth == 0 {
+        self.foreign_raw_depth = 0;
+      }
+    } else if self.foreign_raw_depth > 0 && (tag.eq_ignore_ascii_case("script") || tag.eq_ignore_ascii_case("style")) {
+      self.foreign_raw_depth = self.foreign_raw_depth.saturating_sub(1);
+    }
+  }
   fn compile_lower(&mut self, src: &str, sp: SourceSpan) -> Result<ExprId, TemplateError> {
     let scopes = &self.lower.scopes;
     compile_expr_into(src, sp, self.limits, &mut self.lower.exprs, &|name| scopes.get(name))
@@ -209,6 +260,13 @@ impl<'a> Scanner<'a, '_> {
                 continue;
               }
               Some(b'{' | b'/') if let Some(off) = dynamic_tag_brace_offset(rest) => return Err(TemplateError::parse("dynamic interpolation is not allowed in HTML tag names", self.sp(self.i + off))),
+              Some(b'/') if (self.foreign_depth > 0 || self.tmpl_depth > 0 || self.foreign_raw_depth > 0) && rest.as_bytes().get(2).is_some_and(u8::is_ascii_alphabetic) => {
+                let after = &rest[2..];
+                let nlen = after.bytes().take_while(|c| c.is_ascii_alphanumeric() || *c == b'-').count();
+                if nlen > 0 && tag_delim(after.as_bytes().get(nlen)) {
+                  self.on_html_close(&after[..nlen]);
+                }
+              }
               Some(b) if b.is_ascii_alphabetic() => {
                 let (after_lt, ab) = (&rest[1..], &rest.as_bytes()[1..]);
                 let fast_len = 1 + ab[1..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'-').count();
@@ -243,6 +301,7 @@ impl<'a> Scanner<'a, '_> {
                     Self::route_slotted(&mut ops, &mut lit, detected_slot.is_some().then(|| named_slots.route_mut()).flatten(), detected_slot, ro, rl);
                   } else {
                     let (tag_name, sc) = self.scan_html_start_tag_known(nlen, &mut ops, &mut lit, None)?;
+                    self.on_html_open(tag_name, sc);
                     same_tag_depth += usize::from(!sc && close_tag.is_some_and(|ct| ct.eq_ignore_ascii_case(tag_name)) && !is_void_tag(tag_name));
                   }
                   continue;
@@ -363,8 +422,8 @@ impl<'a> Scanner<'a, '_> {
     &mut self, ops: &mut Vec<IrOp>, lit: &mut String, mut slot_out: Option<&mut Option<String>>, stop_kws: &[&str], mut stripped: bool, open_tag: Option<(usize, &str)>,
   ) -> Result<bool, TemplateError> {
     let bytes = self.src.as_bytes();
-    let needs_csp_nonce = open_tag.is_some_and(|(_, tag)| tag.eq_ignore_ascii_case("script") || tag.eq_ignore_ascii_case("style"));
-    let mut has_nonce_attr = false;
+    let needs_csp_nonce = open_tag.is_some_and(|(_, tag)| !self.suppresses_nonce() && (tag.eq_ignore_ascii_case("script") || tag.eq_ignore_ascii_case("style")));
+    let prev_has_nonce = open_tag.map(|_| std::mem::replace(&mut self.attr_has_nonce, false));
     while self.i < self.end {
       let ws_start = self.i;
       while self.i < self.end && bytes[self.i].is_ascii_whitespace() {
@@ -378,9 +437,12 @@ impl<'a> Scanner<'a, '_> {
       if is_tag_end(bytes, self.i, self.end) {
         let sc = b == b'/';
         stop_kws.is_empty().then_some(()).ok_or_else(|| TemplateError::parse(if sc { "unexpected `/>` inside start-tag block" } else { "unexpected `>` inside start-tag block" }, self.sp(self.i)))?;
-        if needs_csp_nonce && !has_nonce_attr {
+        if needs_csp_nonce && !self.attr_has_nonce {
           Self::flush_lit(ops, lit);
           ops.push(IrOp::CspNonceAttr);
+        }
+        if let Some(prev) = prev_has_nonce {
+          self.attr_has_nonce = prev;
         }
         return Ok(((self.i += 1 + usize::from(sc), lit.push_str(&self.src[ws_start..self.i])), sc).1);
       }
@@ -419,8 +481,8 @@ impl<'a> Scanner<'a, '_> {
         .then_some(())
         .ok_or_else(|| TemplateError::parse("dynamic interpolation is not allowed inside HTML attribute names", self.sp(attr.after_name)))?;
       self.i = attr.next;
-      if needs_csp_nonce && attr.name.eq_ignore_ascii_case("nonce") {
-        has_nonce_attr = true;
+      if attr.name.eq_ignore_ascii_case("nonce") {
+        self.attr_has_nonce = true;
       }
       if let Some(slot_target) = slot_out.as_deref_mut()
         && attr.name.eq_ignore_ascii_case("slot")
@@ -433,6 +495,9 @@ impl<'a> Scanner<'a, '_> {
         continue;
       }
       stripped = self.emit_html_attr(ops, lit, ws_start, need_space, &attr)?;
+    }
+    if let Some(prev) = prev_has_nonce {
+      self.attr_has_nonce = prev;
     }
     open_tag.map_or(Ok(false), |(open, tag)| Err(TemplateError::parse(format!("unclosed `<{tag}>` start tag"), self.sp(open))))
   }
