@@ -281,14 +281,8 @@ async fn resolve_async_segments(seg_buf: SegBuf, ctx: &RenderContext) -> Result<
   resolve_async_segments_inner(seg_buf, ctx, true).await.map(|(html, _)| html)
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn render_segments_with_head(seg_buf: SegBuf, nodes: Vec<Html>, ctx: &RenderContext) -> Result<String, TemplateError> {
-  check_not_cancelled(ctx.cancel.as_ref())?;
-  if nodes.is_empty() {
-    return resolve_async_segments(seg_buf, ctx).await;
-  }
-  let slot_cancelled = Arc::new(AtomicBool::new(false));
-  let body = seg_buf_to_ssr_html(seg_buf, ctx.cancel.as_ref(), false, Some(&slot_cancelled));
-  await_cancellable(render_to_string_with_options(fragment([Html::Head(nodes), body]), &ctx.options), ctx.cancel.as_ref(), Some(&slot_cancelled)).await
+pub(crate) async fn resolve_async_segments_body(seg_buf: SegBuf, ctx: &RenderContext) -> Result<(String, TemplateChunkFlags), TemplateError> {
+  resolve_async_segments_inner(seg_buf, ctx, false).await
 }
 fn assemble_flat_segs(seg_buf: SegBuf, total: usize) -> String {
   let mut out = String::with_capacity(total);
@@ -360,14 +354,24 @@ async fn resolve_async_segments_inner(mut seg_buf: SegBuf, ctx: &RenderContext, 
   }
   let slot_cancelled = Arc::new(AtomicBool::new(false));
   let html = seg_buf_to_ssr_html(seg_buf, ctx.cancel.as_ref(), false, Some(&slot_cancelled));
-  let rendered = if emit_bootstrap || !opts.has_bootstrap() {
+  let rendered = if emit_bootstrap || (!opts.has_bootstrap() && opts.on_shell_ready.is_none() && opts.on_all_ready.is_none()) {
     await_cancellable(render_to_string_with_options(html, opts), ctx.cancel.as_ref(), Some(&slot_cancelled)).await?
   } else {
     let mut body_opts = opts.clone();
-    (body_opts.bootstrap_scripts, body_opts.bootstrap_modules, body_opts.bootstrap_script_content) = (Vec::new(), Vec::new(), None);
+    (body_opts.bootstrap_scripts, body_opts.bootstrap_modules, body_opts.bootstrap_script_content, body_opts.on_shell_ready, body_opts.on_all_ready) = (Vec::new(), Vec::new(), None, None, None);
     await_cancellable(render_to_string_with_options(html, &body_opts), ctx.cancel.as_ref(), Some(&slot_cancelled)).await?
   };
   Ok((rendered, TemplateChunkFlags::EMPTY))
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn finish_html_with_head(html: String, flags: TemplateChunkFlags, nodes: Vec<Html>, opts: &RenderOptions, cancel: Option<&Arc<AtomicBool>>) -> Result<String, TemplateError> {
+  check_not_cancelled(cancel)?;
+  if nodes.is_empty() && can_bypass_ssr(opts, true) {
+    return Ok(html);
+  }
+  let body = if html.is_empty() { Html::Empty } else { typed_chunk(html, flags) };
+  let node = if nodes.is_empty() { body } else { fragment([Html::Head(nodes), body]) };
+  await_cancellable(render_to_string_with_options(node, opts), cancel, None).await
 }
 pub async fn render_to_string_async(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
   check_ready(ctx.cancel.as_ref(), &ctx.options)?;

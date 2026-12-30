@@ -4867,3 +4867,46 @@ async fn slot_resolver_distinguishes_unregistered_none_from_provider_error() {
   assert!(saw_err.as_ref().is_some_and(|e| e.to_string().contains("wasm slot crashed")), "expected stream strict error, got {saw_err:?}");
   assert_eq!(errs.load(Ordering::SeqCst), 1);
 }
+
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn concurrent_slot_and_head_invoke_ready_lifecycle_hooks_once() {
+  use crate::{inject_bytes, start_server_with_templates};
+  use cordis_ssr::{RenderHead, RenderOptions, h};
+  use cordis_template::{TemplateConfig, mount_template_route};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let (shell_calls, all_calls) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let (sh, al) = (Arc::clone(&shell_calls), Arc::clone(&all_calls));
+  let cfg = TemplateConfig {
+    render_options: RenderOptions::default().with_on_shell_ready(move || _ = sh.fetch_add(1, Ordering::SeqCst)).with_on_all_ready(move || _ = al.fetch_add(1, Ordering::SeqCst)),
+    ..Default::default()
+  };
+  let (ctx, server, svc) = start_server_with_templates(Some(cfg)).await;
+  let barrier = Arc::new(tokio::sync::Barrier::new(2));
+  let (b_slot, b_head) = (Arc::clone(&barrier), Arc::clone(&barrier));
+  svc.register_async_slot("slot", move || {
+    let b = Arc::clone(&b_slot);
+    async move {
+      b.wait().await;
+      Ok("<main>ok</main>".into())
+    }
+  });
+  let mut head = RenderHead::new();
+  head.register_async_fn(move |_| {
+    let b = Arc::clone(&b_head);
+    async move {
+      b.wait().await;
+      vec![h("meta").attr("name", "lifecycle").attr("content", "once")]
+    }
+  });
+  let _hp = ctx.provide_named("std:ssr", Arc::new(head)).unwrap();
+  svc.register_template("lifecycle.cordis", r#"<!doctype html><html><head></head><body><slot name="slot">fb</slot></body></html>"#).unwrap();
+  mount_template_route(&ctx, "/lifecycle", "lifecycle.cordis", |_| HashMap::new()).unwrap();
+
+  let (st, _, body) = tokio::time::timeout(Duration::from_secs(5), inject_bytes(&server, "/lifecycle")).await.expect("concurrent slot and head must not deadlock");
+  assert_eq!(st, 200);
+  assert!(body.contains("<main>ok</main>") && body.contains(r#"<meta name="lifecycle" content="once">"#), "unexpected body: {body}");
+  assert_eq!((shell_calls.load(Ordering::SeqCst), all_calls.load(Ordering::SeqCst)), (1, 1), "on_shell_ready and on_all_ready must fire exactly once");
+  ctx.fiber().dispose().await.unwrap();
+}
