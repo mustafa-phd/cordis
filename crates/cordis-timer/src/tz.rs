@@ -395,70 +395,35 @@ const UNIX_ELOOP: i32 = 62;
 const UNIX_ELOOP: i32 = 0;
 
 #[cfg(not(target_arch = "wasm32"))]
-enum TzifPathComp {
-  Normal(std::ffi::OsString),
-  ParentDir,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn validate_tzif_rel_components(name: &str) -> Result<VecDeque<TzifPathComp>, CronError> {
-  use std::path::{Component, Path};
-  ensure!(
-    !name.is_empty() && !name.contains('\0') && !name.starts_with('/') && !name.starts_with('\\') && !name.contains('\\'),
-    cron_err(format!("timezone path escapes zoneinfo directory: '{name}'"))
-  );
-  let mut pending = VecDeque::new();
-  for comp in Path::new(name).components() {
-    match comp {
-      Component::Normal(c) => pending.push_back(TzifPathComp::Normal(c.to_os_string())),
-      Component::Prefix(_) | Component::RootDir | Component::CurDir | Component::ParentDir => {
-        return Err(cron_err(format!("timezone path escapes zoneinfo directory: '{name}'")));
-      }
-    }
-  }
-  ensure!(!pending.is_empty(), cron_err(format!("timezone path escapes zoneinfo directory: '{name}'")));
-  Ok(pending)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn resolve_confined_tzif_path(canon_base: &std::path::Path, name: &str, mut pending: VecDeque<TzifPathComp>) -> Result<Option<(std::path::PathBuf, std::fs::Metadata)>, CronError> {
+fn resolve_confined_tzif_path(canon_base: &std::path::Path, name: &str, mut pending: VecDeque<Option<std::ffi::OsString>>) -> Result<Option<(std::path::PathBuf, std::fs::Metadata)>, CronError> {
   use std::path::Component;
-  let mut resolved: Vec<std::ffi::OsString> = Vec::new();
-  let mut hops = 0usize;
+  let esc = || cron_err(format!("timezone path escapes zoneinfo directory: '{name}'"));
+  let (mut resolved, mut hops) = (Vec::<std::ffi::OsString>::new(), 0usize);
   while let Some(step) = pending.pop_front() {
-    let comp = match step {
-      TzifPathComp::ParentDir => {
-        ensure!(resolved.pop().is_some(), cron_err(format!("timezone path escapes zoneinfo directory: '{name}'")));
-        continue;
-      }
-      TzifPathComp::Normal(c) => c,
+    let Some(comp) = step else {
+      ensure!(resolved.pop().is_some(), esc());
+      continue;
     };
     let mut candidate = canon_base.to_path_buf();
-    for seg in &resolved {
-      candidate.push(seg);
-    }
+    resolved.iter().for_each(|seg| candidate.push(seg));
     candidate.push(&comp);
     let Ok(meta) = std::fs::symlink_metadata(&candidate) else { return Ok(None) };
     if meta.file_type().is_symlink() {
       hops += 1;
       ensure!(hops <= MAX_TZIF_SYMLINK_HOPS, cron_err(format!("timezone symlink loop or too many symlink hops: '{name}'")));
       let Ok(target) = std::fs::read_link(&candidate) else { return Ok(None) };
-      ensure!(!target.is_absolute(), cron_err(format!("timezone path escapes zoneinfo directory: '{name}'")));
+      ensure!(!target.is_absolute(), esc());
       let mut link_comps = Vec::new();
       for c in target.components() {
         match c {
-          Component::Prefix(_) | Component::RootDir => {
-            return Err(cron_err(format!("timezone path escapes zoneinfo directory: '{name}'")));
-          }
+          Component::Prefix(_) | Component::RootDir => return Err(esc()),
           Component::CurDir => {}
-          Component::ParentDir => link_comps.push(TzifPathComp::ParentDir),
-          Component::Normal(seg) => link_comps.push(TzifPathComp::Normal(seg.to_os_string())),
+          Component::ParentDir => link_comps.push(None),
+          Component::Normal(seg) => link_comps.push(Some(seg.to_os_string())),
         }
       }
       ensure!(pending.len().saturating_add(link_comps.len()) <= MAX_TZIF_PENDING_COMPONENTS, cron_err(format!("timezone symlink path too deep: '{name}'")));
-      for c in link_comps.into_iter().rev() {
-        pending.push_front(c);
-      }
+      link_comps.into_iter().rev().for_each(|c| pending.push_front(c));
       continue;
     }
     if !pending.is_empty() {
@@ -522,8 +487,20 @@ fn open_confined_tzif_file(canon_base: &std::path::Path, final_path: &std::path:
 
 #[cfg(not(target_arch = "wasm32"))]
 fn load_tzif_from_disk(name: &str) -> Result<Option<TzifZone>, CronError> {
-  use std::{io::Read, path::PathBuf};
-  let pending = validate_tzif_rel_components(name)?;
+  use std::{
+    io::Read,
+    path::{Component, Path, PathBuf},
+  };
+  let esc = || cron_err(format!("timezone path escapes zoneinfo directory: '{name}'"));
+  ensure!(!name.is_empty() && !name.contains(['\0', '\\']) && !name.starts_with('/'), esc());
+  let pending: VecDeque<Option<std::ffi::OsString>> = Path::new(name)
+    .components()
+    .map(|c| match c {
+      Component::Normal(s) => Ok(Some(s.to_os_string())),
+      _ => Err(esc()),
+    })
+    .collect::<Result<_, _>>()?;
+  ensure!(!pending.is_empty(), esc());
   let base = std::env::var_os("TZDIR").filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/usr/share/zoneinfo"));
   let Ok(canon_base) = std::fs::canonicalize(&base) else { return Ok(None) };
   let Some((final_path, expected_meta)) = resolve_confined_tzif_path(&canon_base, name, pending)? else { return Ok(None) };
@@ -595,15 +572,12 @@ pub enum CronTimeZone {
   Dst(DstRule),
   Iana(IanaZone),
 }
-fn de_bounded_tz_cow<'de, 'a, D: Deserializer<'de>>(d: D) -> Result<Cow<'a, str>, D::Error> {
-  de_bounded_string::<MAX_TIMEZONE_BYTES, D>(d).map(Cow::Owned)
-}
 #[derive(Serialize, Deserialize)]
 enum WireTimeZone<'a> {
   Utc,
   FixedOffset(i32),
   Dst(DstRule),
-  Iana(#[serde(deserialize_with = "de_bounded_tz_cow")] Cow<'a, str>),
+  Iana(#[serde(deserialize_with = "de_bounded_string::<MAX_TIMEZONE_BYTES, _, _>")] Cow<'a, str>),
 }
 impl Serialize for CronTimeZone {
   fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {

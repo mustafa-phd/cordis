@@ -1,8 +1,25 @@
 #![forbid(unsafe_code)]
 //! `std:server` HTTP service for Cordis.
 
-#[macro_use]
-extern crate cordis_http;
+macro_rules! ensure {
+  ($cond:expr, $err:expr) => {
+    if !($cond) {
+      return Err($err);
+    }
+  };
+}
+macro_rules! bail_if {
+  ($cond:expr) => {
+    if $cond {
+      return;
+    }
+  };
+  ($cond:expr, $ret:expr) => {
+    if $cond {
+      return $ret;
+    }
+  };
+}
 use bytes::Bytes;
 use cordis_http::HttpHeaders;
 use futures_util::Stream;

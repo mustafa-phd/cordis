@@ -3,7 +3,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError};
-use serde::de::{self, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 use crate::level::LoggerType;
@@ -119,326 +119,174 @@ pub const MAX_LOG_TOTAL_BYTES: usize = 64 * 1024;
 
 const LOG_VALUE_BASE_BYTES: usize = size_of::<LogValue>();
 const LOG_ENTRY_BASE_BYTES: usize = size_of::<(String, LogValue)>();
-const LOG_VALUE_VARIANTS: &[&str] = &["String", "Int", "Uint", "Float", "Bool", "Null", "Array", "Object"];
 const MESSAGE_FIELDS: &[&str] = &["sn", "ts", "name", "type", "level", "args", "bindings", "trace_id", "span_id", "trace_flags", "span_name", "span_names"];
 
-struct DecodeBudget {
-  remaining: usize,
+thread_local! {
+  static DECODE_STATE: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
 }
-
-impl DecodeBudget {
+struct BudgetGuard(bool);
+impl BudgetGuard {
   #[inline]
-  const fn new() -> Self {
-    Self { remaining: MAX_LOG_TOTAL_BYTES }
-  }
-
-  #[inline]
-  fn charge<E: de::Error>(&mut self, bytes: usize) -> Result<(), E> {
-    self.remaining = self.remaining.checked_sub(bytes).ok_or_else(|| E::custom("log payload exceeds maximum total byte budget"))?;
-    Ok(())
-  }
-
-  #[inline]
-  fn cap_hint(&self, hint: Option<usize>, max_len: usize, elem_bytes: usize) -> usize {
-    let budget_cap = self.remaining.checked_div(elem_bytes).unwrap_or(max_len);
-    hint.unwrap_or(0).min(max_len).min(budget_cap)
-  }
-}
-
-struct RejectExcessSeed(&'static str);
-
-impl<'de> DeserializeSeed<'de> for RejectExcessSeed {
-  type Value = ();
-
-  fn deserialize<D: serde::Deserializer<'de>>(self, _deserializer: D) -> Result<Self::Value, D::Error> {
-    Err(de::Error::custom(self.0))
-  }
-}
-
-struct BoundedStrSeed<'a, T> {
-  budget: &'a mut DecodeBudget,
-  max_bytes: usize,
-  base_bytes: usize,
-  err_msg: &'static str,
-  _marker: std::marker::PhantomData<T>,
-}
-impl<'a, T> BoundedStrSeed<'a, T> {
-  fn new(budget: &'a mut DecodeBudget, max_bytes: usize, base_bytes: usize, err_msg: &'static str) -> Self {
-    Self { budget, max_bytes, base_bytes, err_msg, _marker: std::marker::PhantomData }
-  }
-}
-impl<'de, T: From<String> + for<'s> From<&'s str>> DeserializeSeed<'de> for BoundedStrSeed<'_, T> {
-  type Value = T;
-  fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-    deserializer.deserialize_str(self)
-  }
-}
-impl<T: From<String> + for<'s> From<&'s str>> Visitor<'_> for BoundedStrSeed<'_, T> {
-  type Value = T;
-  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str("a bounded string")
-  }
-  fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-    if v.len() > self.max_bytes {
-      return Err(E::custom(self.err_msg));
+  fn enter() -> Self {
+    let owned = DECODE_STATE.get().is_none();
+    if owned {
+      DECODE_STATE.set(Some((MAX_LOG_TOTAL_BYTES, 0)));
     }
-    self.budget.charge(self.base_bytes.saturating_add(v.len()))?;
-    Ok(T::from(v))
+    Self(owned)
   }
-  fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-    if v.len() > self.max_bytes {
-      return Err(E::custom(self.err_msg));
+}
+impl Drop for BudgetGuard {
+  fn drop(&mut self) {
+    if self.0 {
+      DECODE_STATE.set(None);
     }
-    self.budget.charge(self.base_bytes.saturating_add(v.len()))?;
-    Ok(T::from(v))
   }
 }
-
-struct OptionSeed<S>(S);
-
-impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for OptionSeed<S> {
-  type Value = Option<S::Value>;
-
-  fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-    deserializer.deserialize_option(self)
+struct DepthGuard(usize);
+impl DepthGuard {
+  #[inline]
+  fn enter<E: de::Error>(msg: &str) -> Result<Self, E> {
+    let (rem, depth) = DECODE_STATE.get().unwrap_or((MAX_LOG_TOTAL_BYTES, 0));
+    if depth >= MAX_LOG_VALUE_DEPTH {
+      return Err(E::custom(msg));
+    }
+    DECODE_STATE.set(Some((rem, depth + 1)));
+    Ok(Self(depth))
   }
 }
-
-impl<'de, S: DeserializeSeed<'de>> Visitor<'de> for OptionSeed<S> {
-  type Value = Option<S::Value>;
-
-  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str("an optional value")
-  }
-
-  fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-    Ok(None)
-  }
-
-  fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-    Ok(None)
-  }
-
-  fn visit_some<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-    self.0.deserialize(deserializer).map(Some)
+impl Drop for DepthGuard {
+  fn drop(&mut self) {
+    if let Some((rem, _)) = DECODE_STATE.get() {
+      DECODE_STATE.set(Some((rem, self.0)));
+    }
   }
 }
-
+#[inline]
+fn charge_budget<E: de::Error>(bytes: usize) -> Result<(), E> {
+  let (rem, depth) = DECODE_STATE.get().unwrap_or((MAX_LOG_TOTAL_BYTES, 0));
+  let next = rem.checked_sub(bytes).ok_or_else(|| E::custom("log payload exceeds maximum total byte budget"))?;
+  DECODE_STATE.set(Some((next, depth)));
+  Ok(())
+}
+#[inline]
+fn cap_budget_hint(hint: Option<usize>, max_len: usize, elem_bytes: usize) -> usize {
+  let rem = DECODE_STATE.get().map_or(MAX_LOG_TOTAL_BYTES, |(r, _)| r);
+  hint.unwrap_or(0).min(max_len).min(rem.checked_div(elem_bytes).unwrap_or(max_len))
+}
+struct RejectExcess;
+impl<'de> Deserialize<'de> for RejectExcess {
+  fn deserialize<D: serde::Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+    Err(de::Error::custom("log collection exceeds maximum length"))
+  }
+}
+struct BoundedStr<T, const MAX: usize, const BASE: usize>(T);
+impl<'de, T: From<String> + for<'s> From<&'s str>, const MAX: usize, const BASE: usize> Deserialize<'de> for BoundedStr<T, MAX, BASE> {
+  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    struct V<T, const MAX: usize, const BASE: usize>(std::marker::PhantomData<T>);
+    impl<T: From<String> + for<'s> From<&'s str>, const MAX: usize, const BASE: usize> Visitor<'_> for V<T, MAX, BASE> {
+      type Value = BoundedStr<T, MAX, BASE>;
+      fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a bounded string")
+      }
+      fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        if v.len() > MAX {
+          return Err(E::custom("log string exceeds maximum byte length"));
+        }
+        charge_budget(BASE.saturating_add(v.len()))?;
+        Ok(BoundedStr(T::from(v)))
+      }
+      fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        if v.len() > MAX {
+          return Err(E::custom("log string exceeds maximum byte length"));
+        }
+        charge_budget(BASE.saturating_add(v.len()))?;
+        Ok(BoundedStr(T::from(v)))
+      }
+    }
+    d.deserialize_str(V(std::marker::PhantomData))
+  }
+}
+type BoundedKey = BoundedStr<String, MAX_LOG_KEY_BYTES, { size_of::<String>() }>;
+type BoundedSpanItem = BoundedStr<Arc<str>, MAX_SPAN_NAME_BYTES, { size_of::<Arc<str>>() }>;
+struct BoundedVec<T, const MAX: usize, const ITEM_BASE: usize>(Vec<T>);
+impl<'de, T: Deserialize<'de>, const MAX: usize, const ITEM_BASE: usize> Deserialize<'de> for BoundedVec<T, MAX, ITEM_BASE> {
+  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    struct V<T, const MAX: usize, const ITEM_BASE: usize>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>, const MAX: usize, const ITEM_BASE: usize> Visitor<'de> for V<T, MAX, ITEM_BASE> {
+      type Value = BoundedVec<T, MAX, ITEM_BASE>;
+      fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a bounded sequence")
+      }
+      fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::with_capacity(cap_budget_hint(seq.size_hint(), MAX, ITEM_BASE));
+        while items.len() < MAX {
+          let Some(item) = seq.next_element()? else { return Ok(BoundedVec(items)) };
+          items.push(item);
+        }
+        let _ = seq.next_element::<RejectExcess>()?;
+        Ok(BoundedVec(items))
+      }
+    }
+    d.deserialize_seq(V(std::marker::PhantomData))
+  }
+}
+struct BoundedLogArray(Vec<LogValue>);
+impl<'de> Deserialize<'de> for BoundedLogArray {
+  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    let _depth = DepthGuard::enter("log value exceeds maximum nesting depth")?;
+    BoundedVec::<LogValue, MAX_LOG_ARRAY_LEN, LOG_VALUE_BASE_BYTES>::deserialize(d).map(|v| Self(v.0))
+  }
+}
+struct BoundedLogObject(BTreeMap<String, LogValue>);
+impl<'de> Deserialize<'de> for BoundedLogObject {
+  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    let _depth = DepthGuard::enter("log value exceeds maximum nesting depth")?;
+    struct V;
+    impl<'de> Visitor<'de> for V {
+      type Value = BoundedLogObject;
+      fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a bounded map of log object entries")
+      }
+      fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut out = BTreeMap::new();
+        for _ in 0..MAX_LOG_OBJECT_ENTRIES {
+          let Some((k, v)) = map.next_entry::<BoundedKey, LogValue>()? else { return Ok(BoundedLogObject(out)) };
+          out.insert(k.0, v);
+        }
+        let _ = map.next_key::<RejectExcess>()?;
+        Ok(BoundedLogObject(out))
+      }
+    }
+    d.deserialize_map(V)
+  }
+}
 #[derive(Deserialize)]
-#[serde(variant_identifier)]
-enum LogValueVariant {
-  String,
-  Int,
-  Uint,
-  Float,
-  Bool,
+#[serde(rename = "LogValue")]
+enum LogValueWire {
+  String(BoundedStr<String, MAX_LOG_STRING_BYTES, 0>),
+  Int(i64),
+  Uint(u64),
+  Float(f64),
+  Bool(bool),
   Null,
-  Array,
-  Object,
+  Array(BoundedLogArray),
+  Object(BoundedLogObject),
 }
-
-struct LogValueSeed<'a> {
-  budget: &'a mut DecodeBudget,
-  depth: usize,
-}
-
-impl<'de> DeserializeSeed<'de> for LogValueSeed<'_> {
-  type Value = LogValue;
-
-  fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-    deserializer.deserialize_enum("LogValue", LOG_VALUE_VARIANTS, self)
-  }
-}
-
-impl<'de> Visitor<'de> for LogValueSeed<'_> {
-  type Value = LogValue;
-
-  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str("enum LogValue")
-  }
-
-  fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
-    let (variant, access) = data.variant::<LogValueVariant>()?;
-    if matches!(variant, LogValueVariant::Array | LogValueVariant::Object) && self.depth >= MAX_LOG_VALUE_DEPTH {
-      return Err(de::Error::custom("log value exceeds maximum nesting depth"));
-    }
-    self.budget.charge(LOG_VALUE_BASE_BYTES)?;
-    match variant {
-      LogValueVariant::String => access.newtype_variant_seed(BoundedStrSeed::<String>::new(self.budget, MAX_LOG_STRING_BYTES, 0, "log string exceeds maximum byte length")).map(LogValue::String),
-      LogValueVariant::Int => access.newtype_variant().map(LogValue::Int),
-      LogValueVariant::Uint => access.newtype_variant().map(LogValue::Uint),
-      LogValueVariant::Float => access.newtype_variant().map(LogValue::Float),
-      LogValueVariant::Bool => access.newtype_variant().map(LogValue::Bool),
-      LogValueVariant::Null => access.unit_variant().map(|()| LogValue::Null),
-      LogValueVariant::Array => access
-        .newtype_variant_seed(BoundedSeqSeed::new(self.budget, MAX_LOG_ARRAY_LEN, LOG_VALUE_BASE_BYTES, "log array exceeds maximum length", LogValueItemFactory { depth: self.depth + 1 }))
-        .map(LogValue::Array),
-      LogValueVariant::Object => access.newtype_variant_seed(LogObjectSeed { budget: self.budget, depth: self.depth + 1 }).map(LogValue::Object),
-    }
-  }
-}
-
-trait SeqItemFactory<'de> {
-  type Item;
-  type Seed<'a>: DeserializeSeed<'de, Value = Self::Item>;
-  fn make_seed<'a>(&self, budget: &'a mut DecodeBudget) -> Self::Seed<'a>;
-}
-struct LogValueItemFactory {
-  depth: usize,
-}
-impl<'de> SeqItemFactory<'de> for LogValueItemFactory {
-  type Item = LogValue;
-  type Seed<'a> = LogValueSeed<'a>;
-  fn make_seed<'a>(&self, budget: &'a mut DecodeBudget) -> Self::Seed<'a> {
-    LogValueSeed { budget, depth: self.depth }
-  }
-}
-struct SpanNameItemFactory;
-impl<'de> SeqItemFactory<'de> for SpanNameItemFactory {
-  type Item = Arc<str>;
-  type Seed<'a> = BoundedStrSeed<'a, Arc<str>>;
-  fn make_seed<'a>(&self, budget: &'a mut DecodeBudget) -> Self::Seed<'a> {
-    BoundedStrSeed::new(budget, MAX_SPAN_NAME_BYTES, size_of::<Arc<str>>(), "span name exceeds maximum byte length")
-  }
-}
-struct BoundedSeqSeed<'a, F> {
-  budget: &'a mut DecodeBudget,
-  max_len: usize,
-  item_base: usize,
-  err_msg: &'static str,
-  factory: F,
-}
-impl<'a, F> BoundedSeqSeed<'a, F> {
-  fn new(budget: &'a mut DecodeBudget, max_len: usize, item_base: usize, err_msg: &'static str, factory: F) -> Self {
-    Self { budget, max_len, item_base, err_msg, factory }
-  }
-}
-impl<'de, F: SeqItemFactory<'de>> DeserializeSeed<'de> for BoundedSeqSeed<'_, F> {
-  type Value = Vec<F::Item>;
-  fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-    deserializer.deserialize_seq(self)
-  }
-}
-impl<'de, F: SeqItemFactory<'de>> Visitor<'de> for BoundedSeqSeed<'_, F> {
-  type Value = Vec<F::Item>;
-  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str("a bounded sequence")
-  }
-  fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-    let mut items = Vec::with_capacity(self.budget.cap_hint(seq.size_hint(), self.max_len, self.item_base));
-    loop {
-      if items.len() >= self.max_len {
-        let _ = seq.next_element_seed(RejectExcessSeed(self.err_msg))?;
-        break;
-      }
-      let Some(item) = seq.next_element_seed(self.factory.make_seed(self.budget))? else {
-        break;
-      };
-      items.push(item);
-    }
-    Ok(items)
-  }
-}
-
-struct LogObjectSeed<'a> {
-  budget: &'a mut DecodeBudget,
-  depth: usize,
-}
-
-impl<'de> DeserializeSeed<'de> for LogObjectSeed<'_> {
-  type Value = BTreeMap<String, LogValue>;
-
-  fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-    deserializer.deserialize_map(self)
-  }
-}
-
-impl<'de> Visitor<'de> for LogObjectSeed<'_> {
-  type Value = BTreeMap<String, LogValue>;
-
-  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str("a bounded map of log object entries")
-  }
-
-  fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-    let mut out = BTreeMap::new();
-    let mut seen = 0usize;
-    loop {
-      if seen >= MAX_LOG_OBJECT_ENTRIES {
-        let _ = map.next_key_seed(RejectExcessSeed("log object exceeds maximum entries"))?;
-        break;
-      }
-      let Some(k) = map.next_key_seed(BoundedStrSeed::<String>::new(self.budget, MAX_LOG_KEY_BYTES, size_of::<String>(), "log key exceeds maximum byte length"))? else {
-        break;
-      };
-      let v = map.next_value_seed(LogValueSeed { budget: self.budget, depth: self.depth })?;
-      out.insert(k, v);
-      seen += 1;
-    }
-    Ok(out)
-  }
-}
-
 impl<'de> Deserialize<'de> for LogValue {
   fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-    let mut budget = DecodeBudget::new();
-    LogValueSeed { budget: &mut budget, depth: 0 }.deserialize(deserializer)
+    let _guard = BudgetGuard::enter();
+    charge_budget(LOG_VALUE_BASE_BYTES)?;
+    Ok(match LogValueWire::deserialize(deserializer)? {
+      LogValueWire::String(s) => Self::String(s.0),
+      LogValueWire::Int(v) => Self::Int(v),
+      LogValueWire::Uint(v) => Self::Uint(v),
+      LogValueWire::Float(v) => Self::Float(v),
+      LogValueWire::Bool(v) => Self::Bool(v),
+      LogValueWire::Null => Self::Null,
+      LogValueWire::Array(a) => Self::Array(a.0),
+      LogValueWire::Object(o) => Self::Object(o.0),
+    })
   }
-}
-
-struct BindingsSeed<'a> {
-  budget: &'a mut DecodeBudget,
-}
-
-impl<'de> DeserializeSeed<'de> for BindingsSeed<'_> {
-  type Value = Bindings;
-
-  fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-    deserializer.deserialize_map(self)
-  }
-}
-
-impl<'de> Visitor<'de> for BindingsSeed<'_> {
-  type Value = Bindings;
-
-  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str("a bounded bindings map")
-  }
-
-  fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-    let mut entries = Vec::with_capacity(self.budget.cap_hint(map.size_hint(), MAX_LOG_BINDINGS, LOG_ENTRY_BASE_BYTES));
-    loop {
-      if entries.len() >= MAX_LOG_BINDINGS {
-        let _ = map.next_key_seed(RejectExcessSeed("log bindings exceed maximum entries"))?;
-        break;
-      }
-      let Some(k) = map.next_key_seed(BoundedStrSeed::<String>::new(self.budget, MAX_LOG_KEY_BYTES, size_of::<String>(), "log key exceeds maximum byte length"))? else {
-        break;
-      };
-      let v = map.next_value_seed(LogValueSeed { budget: self.budget, depth: 0 })?;
-      entries.push((k, v));
-    }
-    if entries.len() >= 2 {
-      entries.sort_by(|a, b| a.0.cmp(&b.0));
-      let mut write = 0usize;
-      for read in 0..entries.len() {
-        if write > 0 && entries[write - 1].0 == entries[read].0 {
-          entries[write - 1].1 = std::mem::replace(&mut entries[read].1, LogValue::Null);
-        } else {
-          if write != read {
-            entries.swap(write, read);
-          }
-          write += 1;
-        }
-      }
-      entries.truncate(write);
-    }
-    Ok(Bindings::from_flat(entries))
-  }
-}
-
-fn span_names_seed(budget: &mut DecodeBudget) -> BoundedSeqSeed<'_, SpanNameItemFactory> {
-  BoundedSeqSeed::new(budget, MAX_SPAN_CHAIN_DEPTH, size_of::<Arc<str>>(), "span_names exceeds maximum chain depth", SpanNameItemFactory)
 }
 
 #[inline]
@@ -730,8 +578,41 @@ impl<K: Into<String>> FromIterator<(K, LogValue)> for Bindings {
 
 impl<'de> Deserialize<'de> for Bindings {
   fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    let mut budget = DecodeBudget::new();
-    BindingsSeed { budget: &mut budget }.deserialize(d)
+    let _guard = BudgetGuard::enter();
+    struct V;
+    impl<'de> Visitor<'de> for V {
+      type Value = Bindings;
+      fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a bounded bindings map")
+      }
+      fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut entries = Vec::with_capacity(cap_budget_hint(map.size_hint(), MAX_LOG_BINDINGS, LOG_ENTRY_BASE_BYTES));
+        while entries.len() < MAX_LOG_BINDINGS {
+          let Some((k, v)) = map.next_entry::<BoundedKey, LogValue>()? else { break };
+          entries.push((k.0, v));
+        }
+        if entries.len() >= MAX_LOG_BINDINGS {
+          let _ = map.next_key::<RejectExcess>()?;
+        }
+        if entries.len() >= 2 {
+          entries.sort_by(|a, b| a.0.cmp(&b.0));
+          let mut w = 0usize;
+          for r in 0..entries.len() {
+            if w > 0 && entries[w - 1].0 == entries[r].0 {
+              entries[w - 1].1 = std::mem::replace(&mut entries[r].1, LogValue::Null);
+            } else {
+              if w != r {
+                entries.swap(w, r);
+              }
+              w += 1;
+            }
+          }
+          entries.truncate(w);
+        }
+        Ok(Bindings::from_flat(entries))
+      }
+    }
+    d.deserialize_map(V)
   }
 }
 
@@ -809,252 +690,151 @@ impl Serialize for Message {
     .serialize(serializer)
   }
 }
+type BoundedName = BoundedStr<Arc<str>, MAX_SPAN_NAME_BYTES, 0>;
+type BoundedArgs = BoundedVec<LogValue, MAX_LOG_ARGS, LOG_VALUE_BASE_BYTES>;
+type BoundedSpanNames = BoundedVec<BoundedSpanItem, MAX_SPAN_CHAIN_DEPTH, { size_of::<Arc<str>>() }>;
+
+#[derive(Deserialize)]
+#[serde(rename = "MessageWire")]
+struct MessageWireDe {
+  sn: u64,
+  ts: u64,
+  name: BoundedName,
+  #[serde(rename = "type")]
+  kind: LoggerType,
+  level: u8,
+  args: BoundedArgs,
+  #[serde(default)]
+  bindings: Bindings,
+  #[serde(default)]
+  trace_id: Option<[u8; 16]>,
+  #[serde(default)]
+  span_id: Option<[u8; 8]>,
+  #[serde(default)]
+  trace_flags: u8,
+  #[serde(default)]
+  span_name: Option<BoundedName>,
+  #[serde(default)]
+  span_names: Option<BoundedSpanNames>,
+}
+impl From<MessageWireDe> for Message {
+  fn from(mut w: MessageWireDe) -> Self {
+    w.bindings.span_names = w.span_names.map(|v| v.0.into_iter().map(|s| s.0).collect::<Vec<_>>().into());
+    Self {
+      sn: w.sn,
+      ts: w.ts,
+      name: w.name.0,
+      kind: w.kind,
+      level: w.level,
+      args: w.args.0,
+      bindings: w.bindings,
+      trace_id: w.trace_id,
+      span_id: w.span_id,
+      trace_flags: w.trace_flags,
+      span_name: w.span_name.map(|s| s.0),
+    }
+  }
+}
+struct BoundedIgnored;
+macro_rules! ignore_scalars { ($($m:ident($($t:ty)?));* $(;)?) => { $(fn $m<E: de::Error>(self $(, _: $t)?) -> Result<Self::Value, E> { charge_budget(LOG_VALUE_BASE_BYTES).map(|()| BoundedIgnored) })* }; }
+impl<'de> Deserialize<'de> for BoundedIgnored {
+  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    struct V;
+    impl<'de> Visitor<'de> for V {
+      type Value = BoundedIgnored;
+      fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a bounded ignored value")
+      }
+      ignore_scalars!(visit_bool(bool); visit_i64(i64); visit_i128(i128); visit_u64(u64); visit_u128(u128); visit_f64(f64); visit_none(); visit_unit());
+      fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        charge_budget(LOG_VALUE_BASE_BYTES.saturating_add(v.len())).map(|()| BoundedIgnored)
+      }
+      fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+        charge_budget(LOG_VALUE_BASE_BYTES.saturating_add(v.len())).map(|()| BoundedIgnored)
+      }
+      fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        let _d = DepthGuard::enter("ignored field exceeds maximum nesting depth")?;
+        BoundedIgnored::deserialize(d)
+      }
+      fn visit_newtype_struct<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        let _d = DepthGuard::enter("ignored field exceeds maximum nesting depth")?;
+        BoundedIgnored::deserialize(d)
+      }
+      fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let _d = DepthGuard::enter("ignored field exceeds maximum nesting depth")?;
+        charge_budget(LOG_VALUE_BASE_BYTES)?;
+        while seq.next_element::<BoundedIgnored>()?.is_some() {}
+        Ok(BoundedIgnored)
+      }
+      fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let _d = DepthGuard::enter("ignored field exceeds maximum nesting depth")?;
+        charge_budget(LOG_VALUE_BASE_BYTES)?;
+        while map.next_entry::<BoundedIgnored, BoundedIgnored>()?.is_some() {}
+        Ok(BoundedIgnored)
+      }
+    }
+    d.deserialize_any(V)
+  }
+}
+struct FieldKey(Option<&'static str>);
+impl<'de> Deserialize<'de> for FieldKey {
+  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    struct V;
+    impl Visitor<'_> for V {
+      type Value = FieldKey;
+      fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a Message field identifier")
+      }
+      fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        if let Some(&known) = MESSAGE_FIELDS.iter().find(|&&f| f == v) {
+          return Ok(FieldKey(Some(known)));
+        }
+        charge_budget(size_of::<String>().saturating_add(v.len())).map(|()| FieldKey(None))
+      }
+      fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+        std::str::from_utf8(v).map_or_else(|_| charge_budget(size_of::<String>().saturating_add(v.len())).map(|()| FieldKey(None)), |s| self.visit_str(s))
+      }
+      fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        charge_budget(LOG_VALUE_BASE_BYTES).map(|()| FieldKey(None))
+      }
+    }
+    d.deserialize_identifier(V)
+  }
+}
 impl<'de> Deserialize<'de> for Message {
   fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-    struct MessageVisitor;
-    impl<'de> Visitor<'de> for MessageVisitor {
+    let _guard = BudgetGuard::enter();
+    struct V;
+    impl<'de> Visitor<'de> for V {
       type Value = Message;
-
       fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("struct MessageWire")
       }
-
-      fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut budget = DecodeBudget::new();
-        let sn = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))?;
-        let ts = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &self))?;
-        let name =
-          seq.next_element_seed(BoundedStrSeed::<Arc<str>>::new(&mut budget, MAX_SPAN_NAME_BYTES, 0, "logger name exceeds maximum byte length"))?.ok_or_else(|| de::Error::invalid_length(2, &self))?;
-        let kind = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(3, &self))?;
-        let level = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(4, &self))?;
-        let args = seq
-          .next_element_seed(BoundedSeqSeed::new(&mut budget, MAX_LOG_ARGS, LOG_VALUE_BASE_BYTES, "log args exceed maximum length", LogValueItemFactory { depth: 0 }))?
-          .ok_or_else(|| de::Error::invalid_length(5, &self))?;
-        let mut bindings = seq.next_element_seed(BindingsSeed { budget: &mut budget })?.unwrap_or_default();
-        let trace_id = seq.next_element()?.unwrap_or(None);
-        let span_id = seq.next_element()?.unwrap_or(None);
-        let trace_flags = seq.next_element()?.unwrap_or(0);
-        let span_name = seq.next_element_seed(OptionSeed(BoundedStrSeed::<Arc<str>>::new(&mut budget, MAX_SPAN_NAME_BYTES, 0, "span name exceeds maximum byte length")))?.unwrap_or(None);
-        bindings.span_names = seq.next_element_seed(OptionSeed(span_names_seed(&mut budget)))?.flatten().map(Arc::from);
-        Ok(Message { sn, ts, name, kind, level, args, bindings, trace_id, span_id, trace_flags, span_name })
+      fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        MessageWireDe::deserialize(de::value::SeqAccessDeserializer::new(seq)).map(Into::into)
       }
-
-      fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        enum Field {
-          Sn,
-          Ts,
-          Name,
-          Kind,
-          Level,
-          Args,
-          Bindings,
-          TraceId,
-          SpanId,
-          TraceFlags,
-          SpanName,
-          SpanNames,
-          Ignore,
-        }
-        struct MessageFieldSeed<'a> {
-          budget: &'a mut DecodeBudget,
-        }
-        impl<'de> DeserializeSeed<'de> for MessageFieldSeed<'_> {
-          type Value = Field;
-
-          fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-            deserializer.deserialize_identifier(self)
+      fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        struct BudgetMap<A>(A, bool);
+        impl<'de, A: MapAccess<'de>> MapAccess<'de> for BudgetMap<A> {
+          type Error = A::Error;
+          fn next_key_seed<K: de::DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
+            let Some(FieldKey(known)) = self.0.next_key::<FieldKey>()? else { return Ok(None) };
+            self.1 = known.is_none();
+            seed.deserialize(de::IntoDeserializer::into_deserializer(known.unwrap_or(""))).map(Some)
           }
-        }
-        impl Visitor<'_> for MessageFieldSeed<'_> {
-          type Value = Field;
-
-          fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a Message field identifier")
-          }
-
-          fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-            Ok(match v {
-              "sn" => Field::Sn,
-              "ts" => Field::Ts,
-              "name" => Field::Name,
-              "type" => Field::Kind,
-              "level" => Field::Level,
-              "args" => Field::Args,
-              "bindings" => Field::Bindings,
-              "trace_id" => Field::TraceId,
-              "span_id" => Field::SpanId,
-              "trace_flags" => Field::TraceFlags,
-              "span_name" => Field::SpanName,
-              "span_names" => Field::SpanNames,
-              _ => {
-                self.budget.charge(size_of::<String>().saturating_add(v.len()))?;
-                Field::Ignore
-              }
-            })
-          }
-
-          fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
-            if let Ok(s) = std::str::from_utf8(v) {
-              self.visit_str(s)
+          fn next_value_seed<Val: de::DeserializeSeed<'de>>(&mut self, seed: Val) -> Result<Val::Value, Self::Error> {
+            if self.1 {
+              let _ = self.0.next_value::<BoundedIgnored>()?;
+              seed.deserialize(de::value::UnitDeserializer::new())
             } else {
-              self.budget.charge(size_of::<String>().saturating_add(v.len()))?;
-              Ok(Field::Ignore)
-            }
-          }
-
-          fn visit_u64<E: de::Error>(self, _v: u64) -> Result<Self::Value, E> {
-            self.budget.charge(LOG_VALUE_BASE_BYTES)?;
-            Ok(Field::Ignore)
-          }
-        }
-        struct BoundedIgnoredSeed<'a> {
-          budget: &'a mut DecodeBudget,
-          depth: usize,
-        }
-        impl<'de> DeserializeSeed<'de> for BoundedIgnoredSeed<'_> {
-          type Value = ();
-
-          fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-            deserializer.deserialize_any(self)
-          }
-        }
-        impl<'de> Visitor<'de> for BoundedIgnoredSeed<'_> {
-          type Value = ();
-
-          fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a bounded ignored value")
-          }
-
-          fn visit_bool<E: de::Error>(self, _v: bool) -> Result<Self::Value, E> {
-            self.budget.charge(LOG_VALUE_BASE_BYTES)
-          }
-
-          fn visit_i64<E: de::Error>(self, _v: i64) -> Result<Self::Value, E> {
-            self.budget.charge(LOG_VALUE_BASE_BYTES)
-          }
-
-          fn visit_i128<E: de::Error>(self, _v: i128) -> Result<Self::Value, E> {
-            self.budget.charge(LOG_VALUE_BASE_BYTES)
-          }
-
-          fn visit_u64<E: de::Error>(self, _v: u64) -> Result<Self::Value, E> {
-            self.budget.charge(LOG_VALUE_BASE_BYTES)
-          }
-
-          fn visit_u128<E: de::Error>(self, _v: u128) -> Result<Self::Value, E> {
-            self.budget.charge(LOG_VALUE_BASE_BYTES)
-          }
-
-          fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
-            self.budget.charge(LOG_VALUE_BASE_BYTES)
-          }
-
-          fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-            self.budget.charge(LOG_VALUE_BASE_BYTES.saturating_add(v.len()))
-          }
-
-          fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
-            self.budget.charge(LOG_VALUE_BASE_BYTES.saturating_add(v.len()))
-          }
-
-          fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-            self.budget.charge(LOG_VALUE_BASE_BYTES)
-          }
-
-          fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-            self.budget.charge(LOG_VALUE_BASE_BYTES)
-          }
-
-          fn visit_some<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-            if self.depth >= MAX_LOG_VALUE_DEPTH {
-              return Err(de::Error::custom("ignored field exceeds maximum nesting depth"));
-            }
-            BoundedIgnoredSeed { budget: self.budget, depth: self.depth + 1 }.deserialize(deserializer)
-          }
-
-          fn visit_newtype_struct<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-            if self.depth >= MAX_LOG_VALUE_DEPTH {
-              return Err(de::Error::custom("ignored field exceeds maximum nesting depth"));
-            }
-            BoundedIgnoredSeed { budget: self.budget, depth: self.depth + 1 }.deserialize(deserializer)
-          }
-
-          fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-            if self.depth >= MAX_LOG_VALUE_DEPTH {
-              return Err(de::Error::custom("ignored field exceeds maximum nesting depth"));
-            }
-            self.budget.charge(LOG_VALUE_BASE_BYTES)?;
-            while seq.next_element_seed(BoundedIgnoredSeed { budget: self.budget, depth: self.depth + 1 })?.is_some() {}
-            Ok(())
-          }
-
-          fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            if self.depth >= MAX_LOG_VALUE_DEPTH {
-              return Err(de::Error::custom("ignored field exceeds maximum nesting depth"));
-            }
-            self.budget.charge(LOG_VALUE_BASE_BYTES)?;
-            while map.next_key_seed(BoundedIgnoredSeed { budget: self.budget, depth: self.depth + 1 })?.is_some() {
-              map.next_value_seed(BoundedIgnoredSeed { budget: self.budget, depth: self.depth + 1 })?;
-            }
-            Ok(())
-          }
-        }
-
-        let mut budget = DecodeBudget::new();
-        let (mut sn, mut ts, mut name, mut kind, mut level, mut args) = (None, None, None, None, None, None);
-        let (mut bindings, mut trace_id, mut span_id, mut trace_flags, mut span_name, mut span_names) = (None, None, None, None, None, None);
-
-        macro_rules! set_field {
-          ($slot:ident, $name:literal, $val:expr) => {{
-            if $slot.is_some() {
-              return Err(de::Error::duplicate_field($name));
-            }
-            $slot = Some($val);
-          }};
-        }
-
-        while let Some(field) = map.next_key_seed(MessageFieldSeed { budget: &mut budget })? {
-          match field {
-            Field::Sn => set_field!(sn, "sn", map.next_value()?),
-            Field::Ts => set_field!(ts, "ts", map.next_value()?),
-            Field::Name => set_field!(name, "name", map.next_value_seed(BoundedStrSeed::<Arc<str>>::new(&mut budget, MAX_SPAN_NAME_BYTES, 0, "logger name exceeds maximum byte length"))?),
-            Field::Kind => set_field!(kind, "type", map.next_value()?),
-            Field::Level => set_field!(level, "level", map.next_value()?),
-            Field::Args => {
-              set_field!(args, "args", map.next_value_seed(BoundedSeqSeed::new(&mut budget, MAX_LOG_ARGS, LOG_VALUE_BASE_BYTES, "log args exceed maximum length", LogValueItemFactory { depth: 0 }))?)
-            }
-            Field::Bindings => set_field!(bindings, "bindings", map.next_value_seed(BindingsSeed { budget: &mut budget })?),
-            Field::TraceId => set_field!(trace_id, "trace_id", map.next_value()?),
-            Field::SpanId => set_field!(span_id, "span_id", map.next_value()?),
-            Field::TraceFlags => set_field!(trace_flags, "trace_flags", map.next_value()?),
-            Field::SpanName => {
-              set_field!(span_name, "span_name", map.next_value_seed(OptionSeed(BoundedStrSeed::<Arc<str>>::new(&mut budget, MAX_SPAN_NAME_BYTES, 0, "span name exceeds maximum byte length")))?)
-            }
-            Field::SpanNames => set_field!(span_names, "span_names", map.next_value_seed(OptionSeed(span_names_seed(&mut budget)))?.map(Arc::from)),
-            Field::Ignore => {
-              map.next_value_seed(BoundedIgnoredSeed { budget: &mut budget, depth: 0 })?;
+              self.0.next_value_seed(seed)
             }
           }
         }
-
-        let mut bindings = bindings.unwrap_or_default();
-        bindings.span_names = span_names.unwrap_or(None);
-        Ok(Message {
-          sn: sn.ok_or_else(|| de::Error::missing_field("sn"))?,
-          ts: ts.ok_or_else(|| de::Error::missing_field("ts"))?,
-          name: name.ok_or_else(|| de::Error::missing_field("name"))?,
-          kind: kind.ok_or_else(|| de::Error::missing_field("type"))?,
-          level: level.ok_or_else(|| de::Error::missing_field("level"))?,
-          args: args.ok_or_else(|| de::Error::missing_field("args"))?,
-          bindings,
-          trace_id: trace_id.unwrap_or(None),
-          span_id: span_id.unwrap_or(None),
-          trace_flags: trace_flags.unwrap_or(0),
-          span_name: span_name.unwrap_or(None),
-        })
+        MessageWireDe::deserialize(de::value::MapAccessDeserializer::new(BudgetMap(map, false))).map(Into::into)
       }
     }
-    deserializer.deserialize_struct("MessageWire", MESSAGE_FIELDS, MessageVisitor)
+    deserializer.deserialize_struct("MessageWire", MESSAGE_FIELDS, V)
   }
 }
 impl Message {

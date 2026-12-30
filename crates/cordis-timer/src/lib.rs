@@ -27,7 +27,7 @@ macro_rules! define_string_error {
     $vis struct $name(String);
     impl<'de> serde::Deserialize<'de> for $name {
       fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        crate::cron::de_bounded_string::<4096, D>(d).map(Self)
+        crate::cron::de_bounded_string::<4096, String, D>(d).map(Self)
       }
     }
     impl std::fmt::Display for $name {

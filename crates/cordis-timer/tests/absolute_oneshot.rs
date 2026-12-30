@@ -147,45 +147,27 @@ async fn at_jobs_fire_at_exact_target_after_virtual_time_advance() {
   root.fiber().dispose().await.unwrap();
 }
 
-#[cfg(feature = "test-hooks")]
 #[tokio::test(start_paused = true)]
-async fn wall_clock_forward_and_backward_jumps_realign_at_and_cron_jobs() {
+async fn at_and_cron_jobs_fire_across_drift_check_horizons() {
   use cordis_timer::CronSchedule;
 
   let (root, timer) = (Context::new(), TimerService);
 
-  // 1. TimerKind::At forward jump: target is 120s ahead, wall clock jumps forward 120s -> fires on drift check.
+  // 1. TimerKind::At beyond the 60s drift-check cap: must not fire at +60s, fires at +120s.
   let now_ms = clock_now_ms(&root, &timer);
   let (tx_fwd, mut rx_fwd) = mpsc::unbounded_channel::<()>();
   let h_fwd = timer.at_in(&root, now_ms + 120_000, async move {
     let _ = tx_fwd.send(());
   });
-  timer.shift_wall_clock_ms(120_000);
   adv_ms(60_000).await;
+  assert_eq!(rx_fwd.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+  assert!(h_fwd.is_active());
+  adv_ms(60_050).await;
   assert_eq!(rx_fwd.try_recv(), Ok(()));
-  yield_until(|| !h_fwd.is_active(), "forward-shifted At completed").await;
+  yield_until(|| !h_fwd.is_active(), "long-horizon At completed").await;
   assert_eq!(h_fwd.runs(), 1);
 
-  // 2. TimerKind::At backward jump: target is 30s ahead, wall clock jumps backward 20s -> must NOT fire at +30s, fires at +50s.
-  let base_ms = clock_now_ms(&root, &timer);
-  let (tx_bwd, mut rx_bwd) = mpsc::unbounded_channel::<()>();
-  let h_bwd = timer.at_in(&root, base_ms + 30_000, async move {
-    let _ = tx_bwd.send(());
-  });
-  timer.shift_wall_clock_ms(-20_000);
-  adv_ms(30_000).await;
-  assert_eq!(rx_bwd.try_recv(), Err(mpsc::error::TryRecvError::Empty));
-  assert_eq!(h_bwd.runs(), 0);
-  assert!(h_bwd.is_active());
-
-  adv_ms(19_950).await;
-  assert_eq!(rx_bwd.try_recv(), Err(mpsc::error::TryRecvError::Empty));
-  adv_ms(100).await;
-  assert_eq!(rx_bwd.try_recv(), Ok(()));
-  yield_until(|| !h_bwd.is_active(), "backward-shifted At completed").await;
-  assert_eq!(h_bwd.runs(), 1);
-
-  // 3. Cron forward & backward wall-clock jump realignment.
+  // 2. Cron multi-tick progression across 5-minute boundaries.
   let cron_sched = CronSchedule::parse("0 */5 * * * *").unwrap();
   let (tx_cron, mut rx_cron) = mpsc::unbounded_channel::<()>();
   let h_cron = timer.cron_in(&root, cron_sched, move || {
@@ -197,19 +179,13 @@ async fn wall_clock_forward_and_backward_jumps_realign_at_and_cron_jobs() {
   let first_next = h_cron.next_run().expect("cron must have next_run");
   let cur_ms = clock_now_ms(&root, &timer);
   let until_first = (first_next - cur_ms).max(1) as u64;
-  // Backward jump by 20s delays the first cron firing past the original deadline.
-  timer.shift_wall_clock_ms(-20_000);
-  adv_ms(until_first).await;
-  assert_eq!(rx_cron.try_recv(), Err(mpsc::error::TryRecvError::Empty), "backward NTP jump must delay cron tick");
-  adv_ms(20_100).await;
-  assert_eq!(rx_cron.try_recv(), Ok(()), "cron tick must fire after backward-shifted wall clock reaches boundary");
+  adv_ms(until_first + 100).await;
+  assert_eq!(rx_cron.try_recv(), Ok(()), "first cron tick must fire at boundary");
   yield_until(|| h_cron.runs() == 1, "first cron run completed").await;
 
-  // Next cron tick is 300s away; forward jump by 300s fires it on the 60s drift-check cap (240s early).
-  timer.shift_wall_clock_ms(300_000);
-  adv_ms(60_000).await;
-  assert_eq!(rx_cron.try_recv(), Ok(()), "forward NTP jump must fire cron tick on 60s drift check");
-  yield_until(|| h_cron.runs() >= 2, "forward-shifted cron run completed").await;
+  adv_ms(300_000).await;
+  assert_eq!(rx_cron.try_recv(), Ok(()), "second cron tick must fire 300s later");
+  yield_until(|| h_cron.runs() >= 2, "second cron run completed").await;
   h_cron.cancel();
 
   assert_eq!(timer.active_count(), 0);

@@ -14,7 +14,7 @@ use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, d
 use futures_util::stream;
 #[cfg(feature = "json")]
 use serde::Serialize;
-use serde::de::{self, DeserializeOwned, IntoDeserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeOwned, IntoDeserializer, Visitor};
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
@@ -796,15 +796,17 @@ fn param_err(msg: impl Display) -> de::value::Error {
 
 #[derive(Clone, Copy)]
 struct ParamValueDeserializer<'de>(&'de str);
+impl<'de> de::IntoDeserializer<'de, de::value::Error> for ParamValueDeserializer<'de> {
+  type Deserializer = Self;
+  #[inline(always)]
+  fn into_deserializer(self) -> Self::Deserializer {
+    self
+  }
+}
 macro_rules! impl_param_de {
   (parse: $($fn_name:ident => $ty:ty, $visit:ident);* $(;)?) => {
     $(fn $fn_name<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
       v.$visit(self.0.parse::<$ty>().map_err(|e| param_err(format!("invalid route parameter '{}': {e}", self.0)))?)
-    })*
-  };
-  (unsupported: $($fn_name:ident($($arg:ident: $ty:ty),*) => $msg:literal);* $(;)?) => {
-    $(fn $fn_name<V: Visitor<'de>>(self, $($arg: $ty,)* _: V) -> Result<V::Value, Self::Error> {
-      Err(param_err($msg))
     })*
   };
   (forward: $($fn_name:ident);* $(;)?) => {
@@ -815,7 +817,7 @@ macro_rules! impl_param_de {
 }
 impl<'de> de::Deserializer<'de> for ParamValueDeserializer<'de> {
   type Error = de::value::Error;
-  serde::forward_to_deserialize_any! { str string identifier }
+  serde::forward_to_deserialize_any! { str string identifier seq tuple tuple_struct map struct }
   #[inline]
   fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
     v.visit_borrowed_str(self.0)
@@ -846,28 +848,10 @@ impl<'de> de::Deserializer<'de> for ParamValueDeserializer<'de> {
   }
   impl_param_de!(
     parse:
-      deserialize_bool => bool, visit_bool;
-      deserialize_char => char, visit_char;
-      deserialize_i8 => i8, visit_i8;
-      deserialize_i16 => i16, visit_i16;
-      deserialize_i32 => i32, visit_i32;
-      deserialize_i64 => i64, visit_i64;
-      deserialize_i128 => i128, visit_i128;
-      deserialize_u8 => u8, visit_u8;
-      deserialize_u16 => u16, visit_u16;
-      deserialize_u32 => u32, visit_u32;
-      deserialize_u64 => u64, visit_u64;
-      deserialize_u128 => u128, visit_u128;
-      deserialize_f32 => f32, visit_f32;
-      deserialize_f64 => f64, visit_f64
-  );
-  impl_param_de!(
-    unsupported:
-      deserialize_seq() => "unsupported sequence inside single route parameter";
-      deserialize_tuple(_len: usize) => "unsupported tuple inside single route parameter";
-      deserialize_tuple_struct(_name: &'static str, _len: usize) => "unsupported tuple struct inside single route parameter";
-      deserialize_map() => "unsupported map inside single route parameter";
-      deserialize_struct(_name: &'static str, _fields: &'static [&'static str]) => "unsupported struct inside single route parameter"
+      deserialize_bool => bool, visit_bool; deserialize_char => char, visit_char;
+      deserialize_i8 => i8, visit_i8; deserialize_i16 => i16, visit_i16; deserialize_i32 => i32, visit_i32; deserialize_i64 => i64, visit_i64; deserialize_i128 => i128, visit_i128;
+      deserialize_u8 => u8, visit_u8; deserialize_u16 => u16, visit_u16; deserialize_u32 => u32, visit_u32; deserialize_u64 => u64, visit_u64; deserialize_u128 => u128, visit_u128;
+      deserialize_f32 => f32, visit_f32; deserialize_f64 => f64, visit_f64
   );
 }
 #[derive(Clone, Copy)]
@@ -889,64 +873,9 @@ impl<'de> ParamsDeserializer<'de> {
     bail_if!(n > 1, Err(param_err(format!("expected 1 route parameter, found {n}"))));
     self.seq_get(0).ok_or_else(|| param_err("missing route parameter"))
   }
-}
-struct ParamsSeqAccess<'de>(ParamsDeserializer<'de>, usize, usize);
-impl<'de> SeqAccess<'de> for ParamsSeqAccess<'de> {
-  type Error = de::value::Error;
-  fn next_element_seed<T: de::DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error> {
-    bail_if!(self.1 >= self.2, Ok(None));
-    let val = self.0.seq_get(self.1).ok_or_else(|| param_err("missing route parameter"))?;
-    self.1 += 1;
-    seed.deserialize(ParamValueDeserializer(val)).map(Some)
-  }
-  fn size_hint(&self) -> Option<usize> {
-    Some(self.2.saturating_sub(self.1))
-  }
-}
-struct ParamsMapAccess<'de> {
-  de: ParamsDeserializer<'de>,
-  idx: usize,
-  wildcard_done: bool,
-  pending_val: Option<&'de str>,
-}
-impl<'de> MapAccess<'de> for ParamsMapAccess<'de> {
-  type Error = de::value::Error;
-  #[inline(always)]
-  fn next_key_seed<K: de::DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
-    let Some(p) = self.de.params else { return Ok(None) };
-    let (n, wn) = (p.named_len(), p.schema.wildcard_name.as_deref());
-    if wn.is_none() && !p.schema.has_dup_names {
-      let i = self.idx;
-      bail_if!(i >= n, Ok(None));
-      self.idx = i + 1;
-      let Some(v) = p.vals.get_val(i, self.de.path) else { return Ok(None) };
-      self.pending_val = Some(v);
-      return seed.deserialize(p.schema.names[i].as_ref().into_deserializer()).map(Some);
-    }
-    let wc = wn.and_then(|_| p.vals.wildcard(self.de.path));
-    while self.idx < n {
-      let i = self.idx;
-      self.idx += 1;
-      let k = p.schema.names[i].as_ref();
-      if (wn == Some(k) && wc.is_some()) || (p.schema.has_dup_names && (i + 1..n).any(|j| p.schema.names[j].as_ref() == k)) {
-        continue;
-      }
-      if let Some(v) = p.vals.get_val(i, self.de.path) {
-        self.pending_val = Some(v);
-        return seed.deserialize(k.into_deserializer()).map(Some);
-      }
-    }
-    if !std::mem::replace(&mut self.wildcard_done, true)
-      && let (Some(k), Some(w)) = (wn, wc)
-    {
-      self.pending_val = Some(w);
-      return seed.deserialize(k.into_deserializer()).map(Some);
-    }
-    Ok(None)
-  }
-  #[inline(always)]
-  fn next_value_seed<V: de::DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
-    seed.deserialize(ParamValueDeserializer(self.pending_val.take().ok_or_else(|| param_err("missing route parameter value"))?))
+  #[inline]
+  fn seq_de(self, count: usize) -> de::value::SeqDeserializer<impl Iterator<Item = ParamValueDeserializer<'de>>, de::value::Error> {
+    de::value::SeqDeserializer::new((0..count).filter_map(move |i| self.seq_get(i).map(ParamValueDeserializer)))
   }
 }
 impl<'de> de::Deserializer<'de> for ParamsDeserializer<'de> {
@@ -954,10 +883,22 @@ impl<'de> de::Deserializer<'de> for ParamsDeserializer<'de> {
   serde::forward_to_deserialize_any! { map struct }
   #[inline]
   fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-    v.visit_map(ParamsMapAccess { de: self, idx: 0, wildcard_done: false, pending_val: None })
+    let Some(p) = self.params else { return v.visit_map(de::value::MapDeserializer::new(std::iter::empty::<(&'de str, ParamValueDeserializer<'de>)>())) };
+    let (n, wn, path) = (p.named_len(), p.schema.wildcard_name.as_deref(), self.path);
+    if wn.is_none() && !p.schema.has_dup_names {
+      return v.visit_map(de::value::MapDeserializer::new((0..n).filter_map(move |i| p.vals.get_val(i, path).map(|val| (p.schema.names[i].as_ref(), ParamValueDeserializer(val))))));
+    }
+    let wc = wn.and_then(|_| p.vals.wildcard(path));
+    let named = (0..n).filter_map(move |i| {
+      let k = p.schema.names[i].as_ref();
+      (!(wn == Some(k) && wc.is_some()) && !(p.schema.has_dup_names && (i + 1..n).any(|j| p.schema.names[j].as_ref() == k)))
+        .then(|| p.vals.get_val(i, path).map(|val| (k, ParamValueDeserializer(val))))
+        .flatten()
+    });
+    v.visit_map(de::value::MapDeserializer::new(named.chain(wn.zip(wc).map(|(k, w)| (k, ParamValueDeserializer(w))))))
   }
   fn deserialize_seq<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-    v.visit_seq(ParamsSeqAccess(self, 0, self.seq_len()))
+    v.visit_seq(self.seq_de(self.seq_len()))
   }
   fn deserialize_tuple_struct<V: Visitor<'de>>(self, _: &'static str, len: usize, v: V) -> Result<V::Value, Self::Error> {
     self.deserialize_tuple(len, v)
@@ -994,6 +935,6 @@ impl<'de> de::Deserializer<'de> for ParamsDeserializer<'de> {
   }
   fn deserialize_tuple<V: Visitor<'de>>(self, len: usize, v: V) -> Result<V::Value, Self::Error> {
     let count = self.seq_len();
-    if count != len { Err(param_err(format!("expected {len} route parameters, found {count}"))) } else { v.visit_seq(ParamsSeqAccess(self, 0, count)) }
+    if count != len { Err(param_err(format!("expected {len} route parameters, found {count}"))) } else { v.visit_seq(self.seq_de(count)) }
   }
 }

@@ -64,7 +64,7 @@ impl JobContext {
     wait_until(&self.0.8, || self.is_cancelled()).await;
   }
 }
-pub(super) struct VirtualClock(pub(super) Instant, pub(super) std::time::Instant, pub(super) i64, pub(super) AtomicI64, pub(super) AtomicU64, pub(super) AtomicI64);
+pub(super) struct VirtualClock(pub(super) Instant, pub(super) std::time::Instant, pub(super) i64, pub(super) AtomicI64, pub(super) AtomicU64);
 impl VirtualClock {
   #[inline]
   pub(super) fn now_ms_at(&self, now: Instant) -> i64 {
@@ -79,7 +79,7 @@ impl VirtualClock {
       tokio_ms.saturating_sub(last) >= 1_000 && self.4.compare_exchange(last, tokio_ms, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     } {
       force.then(|| self.4.store(tokio_ms, Ordering::Relaxed));
-      let sys_ms = (cordis_core::now_epoch_ms() as i64).saturating_add(self.5.load(Ordering::Acquire));
+      let sys_ms = cordis_core::now_epoch_ms() as i64;
       let measured = sys_ms.saturating_sub(self.2).saturating_sub(i64::try_from(self.1.elapsed().as_millis()).unwrap_or(i64::MAX));
       if measured.saturating_sub(prev).abs() >= 50 {
         self.3.store(measured, Ordering::Release);

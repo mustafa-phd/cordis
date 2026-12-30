@@ -1,10 +1,8 @@
 //! Compact, zero-dependency, WASM-compatible exclusion calendars for `cordis-timer`.
-use crate::cron::{CUM_DAYS, CronSchedule, SECS_PER_DAY, check_utc_offset, days_from_year_start_checked, days_in_month_leap, div_euclid_pos, dow_from_days, is_leap_year};
+use crate::cron::{CUM_DAYS, CronSchedule, SECS_PER_DAY, check_utc_offset, days_from_year_start_checked, days_in_month_leap, de_bounded_vec, div_euclid_pos, dow_from_days, is_leap_year};
 #[cfg(feature = "cron-tz")]
 use crate::tz::CronTimeZone;
-use serde::de::{SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::{fmt, marker::PhantomData};
 
 const MS_PER_DAY: i64 = SECS_PER_DAY * 1_000;
 const SECS_PER_DAY_U32: u32 = SECS_PER_DAY as u32;
@@ -38,31 +36,6 @@ pub struct ExclusionCalendar {
   utc_offset_secs: i32,
   #[cfg(feature = "cron-tz")]
   timezone: CronTimeZone,
-}
-
-fn de_bounded_vec<'de, T: Deserialize<'de>, const MAX: usize, D: Deserializer<'de>>(d: D) -> Result<Vec<T>, D::Error> {
-  struct BoundedVecVisitor<T, const MAX: usize>(PhantomData<T>);
-  impl<'de, T: Deserialize<'de>, const MAX: usize> Visitor<'de> for BoundedVecVisitor<T, MAX> {
-    type Value = Vec<T>;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      write!(f, "a sequence of at most {MAX} elements")
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-      let hint = seq.size_hint().unwrap_or(0);
-      if hint > MAX {
-        return Err(serde::de::Error::custom(format!("sequence length {hint} exceeds maximum of {MAX}")));
-      }
-      let mut out = Vec::with_capacity(hint.min(MAX).min(64));
-      while let Some(item) = seq.next_element()? {
-        if out.len() >= MAX {
-          return Err(serde::de::Error::custom(format!("sequence length exceeds maximum of {MAX}")));
-        }
-        out.push(item);
-      }
-      Ok(out)
-    }
-  }
-  d.deserialize_seq(BoundedVecVisitor::<T, MAX>(PhantomData))
 }
 
 #[derive(Deserialize)]
