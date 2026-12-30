@@ -112,18 +112,7 @@ impl std::ops::Deref for EffectLabel {
     self.as_str()
   }
 }
-impl AsRef<str> for EffectLabel {
-  #[inline(always)]
-  fn as_ref(&self) -> &str {
-    self.as_str()
-  }
-}
 impl_debug! { EffectLabel: |s, f| fmt::Debug::fmt(s.as_str(), f); }
-impl fmt::Display for EffectLabel {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str(self.as_str())
-  }
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub(crate) struct IdPath(Option<Arc<[u64]>>);

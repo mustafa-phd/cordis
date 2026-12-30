@@ -9048,3 +9048,174 @@ async fn collect_mismatch_errors_when_traced_and_preserves_once_and_max_calls_bu
   assert_eq!(root.serial_collect::<AsyncCollectI32>(Arc::new(7)).await.unwrap(), Vec::<i32>::new());
   assert_eq!((async_once_calls.load(Ordering::SeqCst), async_max_calls.load(Ordering::SeqCst)), (1, 2));
 }
+
+#[test]
+fn event_tls_zero_parked_worker_retention() {
+  use std::sync::{Weak, mpsc};
+
+  let (done_tx, done_rx) = mpsc::channel();
+  let (release_tx, release_rx) = mpsc::channel();
+  let captured = Arc::new(String::from("listener-capture"));
+  let weak_capture: Weak<String> = Arc::downgrade(&captured);
+
+  let root = Context::new();
+  let cap_move = captured;
+  let _d = root
+    .on_default::<Ping, _>(move |_| {
+      let _ = cap_move.len();
+      Ok(())
+    })
+    .unwrap();
+
+  let worker_ctx = root.clone();
+  let worker = std::thread::spawn(move || {
+    // Emit multiple times to populate EventTlsState on this worker thread.
+    for i in 0..4 {
+      worker_ctx.emit::<Ping>(&i).unwrap();
+    }
+    drop(worker_ctx);
+    done_tx.send(()).unwrap();
+    // Stay parked while main thread drops Context and checks Weak::upgrade().
+    release_rx.recv().unwrap();
+  });
+
+  done_rx.recv().unwrap();
+  drop(_d);
+  drop(root);
+
+  assert!(weak_capture.upgrade().is_none(), "parked worker TLS must not retain strong references to listener captures");
+  release_tx.send(()).unwrap();
+  worker.join().unwrap();
+}
+
+#[test]
+fn event_concurrent_register_and_dispose_leaks_zero_dead_hooks() {
+  let root = Context::new();
+  let rounds = 200;
+  let barrier = Arc::new(std::sync::Barrier::new(4));
+  let mut handles = Vec::new();
+  for t in 0..4usize {
+    let (ctx, bar) = (root.clone(), Arc::clone(&barrier));
+    handles.push(std::thread::spawn(move || {
+      bar.wait();
+      for i in 0..rounds {
+        let d_exact = ctx.on_default::<Ping, _>(|_| Ok(())).unwrap();
+        let d_wild = ctx.on_pattern_default("test/*", |_| Ok(())).unwrap();
+        if (i + t) % 2 == 0 {
+          let _ = ctx.emit::<Ping>(&(i as i32));
+        }
+        d_exact.dispose_sync().unwrap();
+        d_wild.dispose_sync().unwrap();
+      }
+    }));
+  }
+  for h in handles {
+    h.join().unwrap();
+  }
+  assert!(!root.has_any_hooks());
+  assert_eq!(root.listener_count_of::<Ping>(), 0);
+  assert!(root.all_listeners().is_empty());
+}
+
+#[test]
+fn event_tls_sync_depth_limit_and_panic_unwind_reset() {
+  let root = Context::new();
+  let r_rec = root.clone();
+  let _d_rec = root.on_default::<Ping, _>(move |n| r_rec.emit::<Ping>(&(n + 1)).map_err(|e| CoreError::custom(e.to_string()))).unwrap();
+  let err = root.emit::<Ping>(&0).unwrap_err();
+  assert!(err.errors.iter().any(|e| e.contains("depth") || e.contains("recursion")), "expected depth error, got {err:?}");
+  _d_rec.dispose_sync().unwrap();
+
+  // Depth counter must be cleanly reset even after hitting limit and after listener panics.
+  let hits = cnt_new();
+  let h1 = Arc::clone(&hits);
+  let _d_panic = root.on_default::<Ping, _>(|_| panic!("tls-depth-panic")).unwrap();
+  assert!(root.emit::<Ping>(&1).is_err());
+  _d_panic.dispose_sync().unwrap();
+  let _d_ok = on_cnt!(root, Ping, h1, EventOptions::default());
+  root.emit::<Ping>(&2).unwrap();
+  assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn event_fast_slice_one_two_many_scoped_error_and_cascade_ordering() {
+  use cordis_core::{ErrorEvent, FiberErrorReport};
+
+  let root = Context::new();
+  let child = root.with_child_scope();
+  let sibling = root.with_child_scope();
+
+  // FastSlice::One -> Two -> Many ordering with scoped listeners
+  let log = Arc::new(Mutex::new(Vec::<usize>::new()));
+  let mut disps = Vec::new();
+  for i in 1..=4usize {
+    let l = Arc::clone(&log);
+    let ctx = if i == 3 { &sibling } else { &child };
+    disps.push(
+      ctx
+        .on::<Ping, _>(
+          move |_| {
+            l.lock().unwrap().push(i);
+            Ok(())
+          },
+          EventOptions::priority(i as i32),
+        )
+        .unwrap(),
+    );
+    if i <= 2 {
+      log.lock().unwrap().clear();
+      child.emit::<Ping>(&0).unwrap();
+      assert_eq!(*log.lock().unwrap(), (1..=i).collect::<Vec<_>>());
+    }
+  }
+  log.lock().unwrap().clear();
+  child.emit::<Ping>(&0).unwrap();
+  assert_eq!(*log.lock().unwrap(), vec![1, 2, 4]);
+  for d in disps {
+    d.dispose_sync().unwrap();
+  }
+
+  // FiberErrorReport isolation on fast path
+  let err_hits = cnt_new();
+  let eh = Arc::clone(&err_hits);
+  let _d_err = root
+    .on_default::<ErrorEvent, _>(move |_| {
+      eh.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  root.emit::<ErrorEvent>(&FiberErrorReport::new(&root, CoreError::custom("e1"))).unwrap();
+  assert_eq!(err_hits.load(Ordering::SeqCst), 1);
+
+  // Multi-layer cascade_async ordering
+  struct OrderCascade;
+  impl EventKey for OrderCascade {
+    const NAME: &'static str = "test/order-cascade";
+    type Mode = AsyncCascadeMode;
+    type Payload = ();
+    type Output = Vec<usize>;
+  }
+  let mut c_disps = Vec::new();
+  for layer in 1..=3usize {
+    c_disps.push(
+      root
+        .on_cascade_async::<OrderCascade, _>(
+          move |_, next| {
+            Box::pin(async move {
+              let mut out = vec![layer];
+              out.extend(next().await?);
+              out.push(layer * 10);
+              Ok(out)
+            })
+          },
+          EventOptions::priority(layer as i32),
+        )
+        .unwrap(),
+    );
+  }
+  let res = root.cascade_async::<OrderCascade, _>(Arc::new(()), || Box::pin(async { Ok(vec![99]) })).await.unwrap();
+  assert_eq!(res, vec![1, 2, 3, 99, 30, 20, 10]);
+  for d in c_disps {
+    d.dispose().await.unwrap();
+  }
+}

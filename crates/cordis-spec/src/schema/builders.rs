@@ -6,19 +6,14 @@ fn merge_dep_reqs(map: &mut BTreeMap<String, Vec<String>>, trigger: String, reqs
   let deps = map.entry(trigger).or_default();
   reqs.into_iter().for_each(|r| _ = (!deps.contains(&r)).then(|| deps.push(r)));
 }
-#[derive(Debug, Clone)]
-struct SeqBounds<C = Box<SchemaType>> {
+#[derive(Debug, Clone, Default)]
+struct SeqBounds {
   min_items: Option<usize>,
   max_items: Option<usize>,
   unique_items: bool,
-  contains: Option<C>,
+  contains: Option<Box<SchemaType>>,
   min_contains: Option<usize>,
   max_contains: Option<usize>,
-}
-impl<C> Default for SeqBounds<C> {
-  fn default() -> Self {
-    Self { min_items: None, max_items: None, unique_items: false, contains: None, min_contains: None, max_contains: None }
-  }
 }
 macro_rules! seq_builder_setters {
   () => {
@@ -211,6 +206,9 @@ impl SchemaType {
   }
   schema_mutators! {
     with_format(StringFormat) => String { format };
+    starts_with(impl Into<String>) => String { starts_with };
+    ends_with(impl Into<String>) => String { ends_with };
+    contains(impl Into<String>) => String { contains };
     exclusive_min_f64(f64) => Number { exclusive_min };
     exclusive_max_f64(f64) => Number { exclusive_max };
     multiple_of_f64(f64) => Number { multiple_of };
@@ -219,24 +217,6 @@ impl SchemaType {
     multiple_of_i64(i64) => Integer { multiple_of };
     min_properties(usize) => Object | Map { min_properties };
     max_properties(usize) => Object | Map { max_properties };
-  }
-  pub fn starts_with(mut self, prefix: impl Into<String>) -> Self {
-    if let SchemaKind::String { starts_with, .. } = self.kind_mut() {
-      *starts_with = Some(prefix.into());
-    }
-    self
-  }
-  pub fn ends_with(mut self, suffix: impl Into<String>) -> Self {
-    if let SchemaKind::String { ends_with, .. } = self.kind_mut() {
-      *ends_with = Some(suffix.into());
-    }
-    self
-  }
-  pub fn contains(mut self, needle: impl Into<String>) -> Self {
-    if let SchemaKind::String { contains, .. } = self.kind_mut() {
-      *contains = Some(needle.into());
-    }
-    self
   }
   pub fn extend(mut self, extra: impl IntoIterator<Item = (impl Into<String>, Field)>) -> Self {
     if let SchemaKind::Object { fields, .. } = self.kind_mut() {

@@ -380,11 +380,6 @@ impl CompiledSchema {
 impl SchemaType {
   #[inline]
   fn compiled(&self) -> &CompiledSchema {
-    if let Some(c) = self.compiled.get() { c } else { self.compiled_slow() }
-  }
-  #[cold]
-  #[inline(never)]
-  fn compiled_slow(&self) -> &CompiledSchema {
     self.compiled.get_or_init(|| Box::new(CompiledSchema::compile_from(self)))
   }
   pub fn compile(&self) -> CompiledSchema {

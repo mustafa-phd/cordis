@@ -314,3 +314,49 @@ fn lock_poison_recovery_time_helpers_and_errors() {
   assert!(CoreError::aborted().to_string().to_lowercase().contains("abort"));
   assert_eq!(CoreError::custom("hi").to_string(), "hi");
 }
+
+#[test]
+fn abort_signal_timeout_outside_tokio_runtime() {
+  use std::sync::mpsc;
+
+  // Non-zero timeout fires with "timeout" outside Tokio runtime.
+  let (tx, rx) = mpsc::channel();
+  let sig = AbortSignal::timeout(Duration::from_millis(15));
+  sig.on_abort(move || {
+    let _ = tx.send(());
+  });
+  rx.recv_timeout(Duration::from_secs(2)).expect("sync timeout must fire");
+  assert!(sig.is_aborted());
+  assert_eq!(sig.reason().as_deref(), Some("timeout"));
+
+  // Early drop cancels fallback thread without firing on_abort.
+  let fired = Arc::new(AtomicUsize::new(0));
+  let f2 = Arc::clone(&fired);
+  {
+    let sig_drop = AbortSignal::timeout(Duration::from_millis(30));
+    sig_drop.on_abort(move || {
+      f2.fetch_add(1, Ordering::SeqCst);
+    });
+    drop(sig_drop);
+  }
+  let (_never_tx, never_rx) = mpsc::channel::<()>();
+  assert!(never_rx.recv_timeout(Duration::from_millis(60)).is_err());
+  assert_eq!(fired.load(Ordering::SeqCst), 0);
+
+  // Duration::MAX does not panic outside Tokio runtime.
+  let sig_max = AbortSignal::timeout(Duration::MAX);
+  assert!(!sig_max.is_aborted());
+  drop(sig_max);
+
+  // AbortSignal::any combines sync timeout with AbortController.
+  let ctrl = AbortController::new();
+  let (tx_any, rx_any) = mpsc::channel();
+  let combined = AbortSignal::any([ctrl.signal(), AbortSignal::timeout(Duration::from_millis(15))]);
+  combined.on_abort(move || {
+    let _ = tx_any.send(());
+  });
+  rx_any.recv_timeout(Duration::from_secs(2)).expect("combined timeout must fire");
+  assert!(combined.is_aborted());
+  assert_eq!(combined.reason().as_deref(), Some("timeout"));
+  assert!(!ctrl.signal().is_aborted());
+}
