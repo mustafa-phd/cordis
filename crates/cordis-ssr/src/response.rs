@@ -442,28 +442,11 @@ pub enum NoncePolicy {
 mod csprng {
   use super::{SsrError, URL_SAFE_NO_PAD};
   use base64::Engine as _;
-  use core::{
-    hint::black_box,
-    sync::atomic::{Ordering, compiler_fence},
-  };
   use std::{cell::RefCell, fmt, format, prelude::v1::*, thread_local};
+  use zeroize::Zeroize as _;
 
   const NONCE_BYTES: usize = 16;
   const BUF_LEN: usize = 30 * NONCE_BYTES; // 32 key bytes + 480 output bytes = 8 ChaCha20 blocks
-
-  #[inline]
-  fn scrub(bytes: &mut [u8]) {
-    bytes.fill(0);
-    black_box(bytes);
-    compiler_fence(Ordering::SeqCst);
-  }
-
-  #[inline]
-  fn scrub_words(words: &mut [u32]) {
-    words.fill(0);
-    black_box(words);
-    compiler_fence(Ordering::SeqCst);
-  }
 
   #[inline]
   fn current_pid() -> u32 {
@@ -485,7 +468,7 @@ mod csprng {
   /// Fork-safe, zeroize-on-drop ChaCha20 CSP nonce generator.
   ///
   /// Tracks the process ID alongside its 256-bit key and buffered keystream so that
-  /// after a `fork()` (or any PID change), buffered bytes are immediately scrubbed
+  /// after a `fork()` (or any PID change), buffered bytes are immediately zeroized
   /// and fresh entropy is drawn before emitting the next nonce.
   pub struct CspNonceGenerator {
     seeded: bool,
@@ -507,13 +490,21 @@ mod csprng {
     }
   }
 
-  impl Drop for CspNonceGenerator {
-    fn drop(&mut self) {
-      scrub(&mut self.key);
-      scrub(&mut self.buf);
+  impl zeroize::Zeroize for CspNonceGenerator {
+    fn zeroize(&mut self) {
+      self.key.zeroize();
+      self.buf.zeroize();
       self.pos = BUF_LEN;
       self.pid = 0;
       self.seeded = false;
+    }
+  }
+
+  impl zeroize::ZeroizeOnDrop for CspNonceGenerator {}
+
+  impl Drop for CspNonceGenerator {
+    fn drop(&mut self) {
+      self.zeroize();
     }
   }
 
@@ -563,8 +554,8 @@ mod csprng {
     for (i, (&a, &b)) in st.iter().zip(&orig).enumerate() {
       out[i * 4..i * 4 + 4].copy_from_slice(&a.wrapping_add(b).to_le_bytes());
     }
-    scrub_words(&mut st);
-    scrub_words(&mut orig);
+    st.zeroize();
+    orig.zeroize();
     out
   }
 
@@ -583,10 +574,7 @@ mod csprng {
     #[cold]
     fn refill(&mut self, pid: u32, mut fill_seed: impl FnMut(&mut [u8; 32]) -> Result<(), SsrError>) -> Result<(), SsrError> {
       if !self.seeded || self.pid != pid {
-        scrub(&mut self.key);
-        scrub(&mut self.buf);
-        self.pos = BUF_LEN;
-        self.seeded = false;
+        self.zeroize();
         fill_seed(&mut self.key)?;
         self.pid = pid;
         self.seeded = true;
@@ -595,15 +583,15 @@ mod csprng {
       let mut next_key = [0u8; 32];
       next_key.copy_from_slice(&b0[..32]);
       self.buf[..32].copy_from_slice(&b0[32..]);
-      scrub(&mut b0);
+      b0.zeroize();
       for i in 1u32..8 {
         let mut blk = chacha20_block(&self.key, i);
         let off = 32 + (i as usize - 1) * 64;
         self.buf[off..off + 64].copy_from_slice(&blk);
-        scrub(&mut blk);
+        blk.zeroize();
       }
       self.key = next_key;
-      scrub(&mut next_key);
+      next_key.zeroize();
       self.pos = 0;
       Ok(())
     }
@@ -625,7 +613,7 @@ mod csprng {
       self.pos = start + NONCE_BYTES;
       let mut out = String::with_capacity(22);
       URL_SAFE_NO_PAD.encode_string(&self.buf[start..self.pos], &mut out);
-      scrub(&mut self.buf[start..self.pos]);
+      self.buf[start..self.pos].zeroize();
       Ok(out)
     }
   }
