@@ -6,7 +6,7 @@ use crate::settings::{
 use crate::url::{resolve_url_with_base, sanitize_parsed_url, sanitize_parsed_url_owned, sanitize_url};
 use crate::{error::ConfigValidationError, error::HttpError, error::HttpErrorCode, headers::HeaderPatch, headers::HeaderReplay, headers::HttpHeaders, headers::is_valid_http_field_value};
 use crate::{
-  proxy::CompiledProxy, proxy::ProxyConfig, proxy::encode_basic_auth, security::HttpTlsConfig, security::SSRF_BLOCKED_PREFIX, transport::FetchInit, transport::HttpTransport,
+  proxy::CompiledProxy, proxy::ProxyConfig, proxy::encode_basic_auth, security::DnsResolver, security::HttpTlsConfig, security::SSRF_BLOCKED_PREFIX, transport::FetchInit, transport::HttpTransport,
   transport::default_transport,
 };
 use cordis_core::{AbortSignal, AsyncCascadeMode, Context, CoreError, EffectOutput, EventKey};
@@ -141,6 +141,7 @@ impl<'a> HopCtx<'a> {
     (init.block_private_ips, init.allow_loopback, init.http_version) =
       (self.eff(|c| c.block_private_ips).unwrap_or(false), self.eff(|c| c.allow_loopback).unwrap_or(false), self.eff(|c| c.http_version).unwrap_or_default());
     (init.local_address, init.tcp_nodelay, init.tcp_keepalive) = (self.eff(|c| c.local_address), self.eff(|c| c.tcp_nodelay), self.eff(|c| c.tcp_keepalive));
+    init.dns_resolver = self.ov.and_then(|c| c.dns_resolver.clone()).or_else(|| self.base.config.dns_resolver.clone());
     init
   }
   #[inline]
@@ -545,7 +546,7 @@ impl RequestBuilder<'_> {
       redirect: RedirectMode, max_redirects: usize, max_body_bytes: usize, auto_decompress: bool,
       max_decompression_ratio: usize, retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig,
       block_private_ips: bool, allow_loopback: bool, https_only: bool, http_version: HttpVersionPolicy, unix_socket: impl Into<String>,
-      local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig,
+      local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig, dns_resolver: Arc<dyn DnsResolver>,
       signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook, multipart: crate::multipart::Form
     ];
     two: [header, append_header, param];

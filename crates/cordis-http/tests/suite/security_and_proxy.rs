@@ -2193,3 +2193,199 @@ http_test!(h1_framing_trims_only_ascii_ows_and_rejects_unicode_and_ctl_whitespac
     c.fiber().dispose().await.unwrap();
   }
 });
+
+struct MapAsyncDnsResolver {
+  map: HashMap<String, Vec<SocketAddr>>,
+  calls: Arc<AtomicUsize>,
+}
+
+impl MapAsyncDnsResolver {
+  fn new(entries: impl IntoIterator<Item = (&'static str, Vec<SocketAddr>)>) -> (Arc<Self>, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let map = entries.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect();
+    (Arc::new(Self { map, calls: Arc::clone(&calls) }), calls)
+  }
+}
+
+impl cordis_http::DnsResolver for MapAsyncDnsResolver {
+  fn resolve(&self, host: &str, _port: u16) -> cordis_http::DnsResolveFuture {
+    self.calls.fetch_add(1, Ordering::SeqCst);
+    let key = host.to_ascii_lowercase();
+    let res = self.map.get(&key).cloned().ok_or_else(|| HttpError::with_code(HttpErrorCode::DnsError, "DNS", host, format!("unknown test host {host}"), None));
+    Box::pin(async move { res })
+  }
+}
+
+http_test!(async_dns_resolver_http_https_proxy_port0_and_static_override_precedence, {
+  let srv_a = RouteServer::new().fallback(|_| RouteAction::ok_close(b"backend-a")).spawn().await;
+  let srv_b = RouteServer::new().fallback(|_| RouteAction::ok_close(b"backend-b")).spawn().await;
+  let fwd_proxy = spawn_forward_proxy(false).await;
+
+  // Custom async resolver maps:
+  // - direct-port0.cordis.test -> 127.0.0.1:0 (port 0 substitutes URL port)
+  // - direct-custom.cordis.test -> srv_a.addr() (explicit non-zero port overrides URL default port 80)
+  // - proxy.cordis.test -> 127.0.0.1:0 (port 0 substitutes proxy URL port)
+  // - localhost -> 127.0.0.1:0 (for HTTPS cert SAN match)
+  // - overridden.cordis.test -> srv_a.addr() (should be shadowed by static resolve_overrides -> srv_b)
+  let (resolver, calls) = MapAsyncDnsResolver::new([
+    ("direct-port0.cordis.test", vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)]),
+    ("direct-custom.cordis.test", vec![srv_a.addr()]),
+    ("proxy.cordis.test", vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)]),
+    ("localhost", vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)]),
+    ("overridden.cordis.test", vec![srv_a.addr()]),
+  ]);
+
+  let (ctx, http) = single_worker_http(HttpConfig::new().dns_resolver(resolver.clone()).resolve("overridden.cordis.test", srv_b.addr()));
+
+  // 1. Direct HTTP with port 0 substitution
+  assert_eq!(timed(get_text(&http, &format!("http://direct-port0.cordis.test:{}/p0", srv_a.port())), "direct port0").await, "backend-a");
+
+  // 2. Direct HTTP with custom non-zero port returned by resolver (URL uses default port 80)
+  assert_eq!(timed(get_text(&http, "http://direct-custom.cordis.test/custom"), "direct custom port").await, "backend-a");
+
+  // 3. Static resolve_overrides takes precedence over custom async DnsResolver
+  let calls_before_override = calls.load(Ordering::SeqCst);
+  assert_eq!(timed(get_text(&http, "http://overridden.cordis.test/ov"), "static override").await, "backend-b");
+  assert_eq!(calls.load(Ordering::SeqCst), calls_before_override, "static resolve_overrides must bypass async DnsResolver");
+
+  // 4. Explicit pinned_addrs takes precedence over custom async DnsResolver
+  let calls_before_pin = calls.load(Ordering::SeqCst);
+  assert_eq!(timed(req_text(&http, "http://unmapped.cordis.test/pin", req().pinned_addrs(vec![srv_b.addr()])), "pinned_addrs precedence").await, "backend-b");
+  assert_eq!(calls.load(Ordering::SeqCst), calls_before_pin, "pinned_addrs must bypass async DnsResolver");
+
+  // 5. Forward HTTP proxy hostname resolved through custom async DnsResolver (with block_private_ips=false)
+  let http_proxied = http.extend(HttpConfig::new().proxy(ProxyConfig::http(format!("http://proxy.cordis.test:{}", fwd_proxy.server.port()))));
+  assert_eq!(timed(get_text(&http_proxied, &srv_a.url_for("/via-proxy")), "forward proxy via async dns").await, "backend-a");
+  assert_eq!(fwd_proxy.hits.load(Ordering::SeqCst), 1);
+
+  // 6. Direct HTTPS and CONNECT HTTPS proxy via custom async DnsResolver
+  #[cfg(feature = "tls")]
+  {
+    let tls_srv = crate::common::tls_pki::spawn_tls_keep_alive_server("tls-async-dns").await;
+    let http_tls = http.extend(HttpConfig::new().with_tls(crate::common::tls_pki::test_tls_config()));
+    assert_eq!(timed(get_text(&http_tls, &format!("https://localhost:{}/direct-tls", tls_srv.port())), "direct https via async dns").await, "tls-async-dns");
+
+    let (connect_proxy, seen) = spawn_connect_proxy(None).await;
+    let (proxy_res, proxy_calls) = MapAsyncDnsResolver::new([("connect-proxy.cordis.test", vec![connect_proxy.addr()])]);
+    let http_connect = http_tls.extend(HttpConfig::new().dns_resolver(proxy_res).proxy(ProxyConfig::https("http://connect-proxy.cordis.test:8080")));
+    assert_eq!(timed(get_text(&http_connect, &format!("https://localhost:{}/connect-tls", tls_srv.port())), "connect proxy via async dns").await, "tls-async-dns");
+    assert_eq!(proxy_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+  }
+
+  ctx.fiber().dispose().await.unwrap();
+});
+
+http_test!(async_dns_resolver_transport_default_override_cache_and_pool_isolation, {
+  let srv_default = RouteServer::new().fallback(|_| RouteAction::ok(b"from-transport-default")).spawn().await;
+  let srv_custom = RouteServer::new().fallback(|_| RouteAction::ok(b"from-client-custom")).spawn().await;
+
+  let (default_res, default_calls) = MapAsyncDnsResolver::new([("shared-svc.cordis.test", vec![srv_default.addr()])]);
+  let (custom_res, custom_calls) = MapAsyncDnsResolver::new([("shared-svc.cordis.test", vec![srv_custom.addr()])]);
+
+  let tcfg = NtexTransportConfig::new().workers(1).dns_resolver(default_res);
+  let (ctx, root_http) = http_with_ntex(HttpConfig::new(), tcfg);
+
+  // 1. Transport default resolver handles requests when HttpConfig sets no resolver.
+  assert_eq!(timed(get_text(&root_http, "http://shared-svc.cordis.test/1"), "default transport dns 1").await, "from-transport-default");
+  assert_eq!(timed(get_text(&root_http, "http://shared-svc.cordis.test/2"), "default transport dns 2").await, "from-transport-default");
+  assert_eq!(default_calls.load(Ordering::SeqCst), 1, "second request should hit transport DNS cache");
+  assert_eq!(srv_default.accepted_conns(), 1, "default client should reuse keep-alive connection");
+
+  // 2. Scoped client with custom HttpConfig::dns_resolver overrides transport default and isolates cache + pool.
+  let custom_http = root_http.extend(HttpConfig::new().dns_resolver(custom_res.clone()));
+  assert_eq!(timed(get_text(&custom_http, "http://shared-svc.cordis.test/1"), "custom client dns 1").await, "from-client-custom");
+  assert_eq!(timed(get_text(&custom_http, "http://shared-svc.cordis.test/2"), "custom client dns 2").await, "from-client-custom");
+  assert_eq!(custom_calls.load(Ordering::SeqCst), 1, "second custom client request should hit custom DNS cache");
+  assert_eq!(srv_custom.accepted_conns(), 1, "custom client should reuse its own isolated keep-alive connection");
+
+  // 3. Default client still resolves to srv_default (custom resolver never leaked into default cache or pool).
+  assert_eq!(timed(get_text(&root_http, "http://shared-svc.cordis.test/3"), "default unaffected").await, "from-transport-default");
+  assert_eq!(default_calls.load(Ordering::SeqCst), 1, "default cache entry remained intact");
+  assert_eq!(srv_default.accepted_conns(), 1, "default connection pool remained isolated");
+
+  // 4. Per-request RequestBuilder::dns_resolver override also uses the custom resolver cache.
+  assert_eq!(timed(root_http.get("http://shared-svc.cordis.test/per-req").dns_resolver(custom_res).send(), "per-req custom dns").await.unwrap().text().await.unwrap(), "from-client-custom");
+  assert_eq!(custom_calls.load(Ordering::SeqCst), 1, "per-request override with same Arc<dyn DnsResolver> reuses custom cache");
+
+  ctx.fiber().dispose().await.unwrap();
+});
+
+http_test!(async_dns_resolver_singleflight_coalescing_cache_hits_and_ssrf_enforcement, {
+  struct GatedAsyncResolver {
+    target: SocketAddr,
+    calls: Arc<AtomicUsize>,
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+  }
+  impl cordis_http::DnsResolver for GatedAsyncResolver {
+    fn resolve(&self, _host: &str, _port: u16) -> cordis_http::DnsResolveFuture {
+      let (target, calls, started, release) = (self.target, Arc::clone(&self.calls), Arc::clone(&self.started), Arc::clone(&self.release));
+      Box::pin(async move {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+          started.notify_one();
+          release.notified().await;
+        }
+        Ok(vec![target])
+      })
+    }
+  }
+
+  let srv = RouteServer::new().fallback(|_| RouteAction::ok(b"coalesced-ok")).spawn().await;
+  let (calls, started, release) = (Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()), Arc::new(Notify::new()));
+  let gated = Arc::new(GatedAsyncResolver { target: srv.addr(), calls: Arc::clone(&calls), started: Arc::clone(&started), release: Arc::clone(&release) });
+
+  // 1. Direct SsrfDnsCache::resolve_host_port singleflight coalescing + O(1) cache hit
+  let cache = SsrfDnsCache::with_config_and_async_resolver(DnsCacheConfig { capacity: 16, ttl: Duration::from_secs(60) }, gated.clone());
+  let mut handles = Vec::new();
+  let c0 = cache.clone();
+  handles.push(tokio::spawn(async move { c0.resolve_host_port("coalesce.cordis.test", 80).await }));
+  timed(started.notified(), "async leader start").await;
+  let (jtx, mut jrx) = mpsc::unbounded_channel::<bool>();
+  for _ in 0..7 {
+    let (ci, tx) = (cache.clone(), jtx.clone());
+    handles.push(tokio::spawn(async move {
+      let mut fut = std::pin::pin!(ci.resolve_host_port("coalesce.cordis.test", 80));
+      if let Some(res) = poll_until_pending(fut.as_mut()).await {
+        let _ = tx.send(false);
+        return res;
+      }
+      let _ = tx.send(true);
+      fut.await
+    }));
+  }
+  drop(jtx);
+  for _ in 0..7 {
+    assert!(timed(jrx.recv(), "async follower join").await.unwrap());
+  }
+  release.notify_waiters();
+  for h in handles {
+    assert_eq!(h.await.unwrap().unwrap(), vec![srv.addr()]);
+  }
+  assert_eq!(calls.load(Ordering::SeqCst), 1, "concurrent misses must coalesce into one async DnsResolver call");
+  // Subsequent lookup hits O(1) cache without invoking resolver again.
+  assert_eq!(cache.resolve_host_port("coalesce.cordis.test", 80).await.unwrap(), vec![srv.addr()]);
+  assert_eq!(calls.load(Ordering::SeqCst), 1, "subsequent lookup within TTL must hit cache");
+
+  // 2. SSRF enforcement with custom async DnsResolver on HttpConfig
+  let (ssrf_res, ssrf_calls) = MapAsyncDnsResolver::new([("private.cordis.test", vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 42)), 80)]), ("loopback-svc.cordis.test", vec![srv.addr()])]);
+  let (ctx, http) = single_worker_http(HttpConfig::new().block_private_ips(true).dns_resolver(ssrf_res));
+
+  // Private IP and loopback (with allow_loopback=false) are blocked with PolicyDenied.
+  let err_priv = timed(http.get("http://private.cordis.test/x").send(), "ssrf private blocked").await.unwrap_err();
+  assert_ssrf_blocked(&err_priv);
+  let err_lb = timed(http.get("http://loopback-svc.cordis.test/x").send(), "ssrf loopback blocked").await.unwrap_err();
+  assert_ssrf_blocked(&err_lb);
+  assert_eq!(ssrf_calls.load(Ordering::SeqCst), 2);
+
+  // Blocked IPs were not cached: a second call to private.cordis.test invokes the resolver again and still blocks.
+  let err_priv2 = timed(http.get("http://private.cordis.test/y").send(), "ssrf private not cached").await.unwrap_err();
+  assert_ssrf_blocked(&err_priv2);
+  assert_eq!(ssrf_calls.load(Ordering::SeqCst), 3);
+
+  // With allow_loopback(true), loopback resolved by the custom async DnsResolver succeeds.
+  let http_lb = http.extend(HttpConfig::new().allow_loopback(true));
+  assert_eq!(timed(get_text(&http_lb, "http://loopback-svc.cordis.test/ok"), "ssrf allow_loopback").await, "coalesced-ok");
+
+  ctx.fiber().dispose().await.unwrap();
+});

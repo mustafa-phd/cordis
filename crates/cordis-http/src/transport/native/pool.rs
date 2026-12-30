@@ -6,13 +6,15 @@ use super::connect::UnixSocketConnector;
 use super::connect::{HappyEyeballsConnector, PreconnectMap, build_ntex_client};
 use crate::AsciiStr;
 use crate::proxy::ProxyScheme;
-use crate::security::SsrfDnsCache;
+use crate::security::{DnsCacheConfig, SharedDnsResolver, SsrfDnsCache};
 use crate::settings::{HttpVersionPolicy, TcpKeepaliveConfig};
 use cordis_core::LruCache;
 use ntex::client::{Client, ClientConfig};
 use ntex::io::IoConfig;
 use ntex::{SharedCfg, time::Millis, time::Seconds};
-use std::{cell::Cell, cell::RefCell, collections::HashMap, net::IpAddr, net::SocketAddr, rc::Rc, sync::Arc, time::Duration, time::Instant};
+use std::{
+  cell::Cell, cell::RefCell, collections::HashMap, net::IpAddr, net::SocketAddr, rc::Rc, sync::Arc, sync::Mutex, sync::atomic::AtomicU64, sync::atomic::Ordering, time::Duration, time::Instant,
+};
 
 const AUTHORITY_TARGET_CAP: usize = 4096;
 
@@ -39,6 +41,7 @@ pub(super) struct PoolKeyBase(
   pub(super) bool,
   pub(super) bool,
   pub(super) Option<u64>,
+  pub(super) u64,
   pub(super) u64,
   pub(super) TcpSocketOptions,
 );
@@ -210,6 +213,7 @@ impl AuthorityTargets {
     None
   }
 }
+pub(super) type CustomDnsCacheMap = Arc<Mutex<LruCache<usize, (u64, SsrfDnsCache)>>>;
 #[derive(Clone)]
 pub(super) struct WorkerEnv {
   pub(super) pool: Rc<RefCell<LruCache<ClientPoolKey, Client>>>,
@@ -218,14 +222,35 @@ pub(super) struct WorkerEnv {
   pub(super) next_ticket: Rc<Cell<u64>>,
   pub(super) race_io_cfg: SharedCfg,
   pub(super) dns: SsrfDnsCache,
+  pub(super) custom_dns_caches: CustomDnsCacheMap,
+  pub(super) next_custom_dns_id: Arc<AtomicU64>,
   pub(super) pin_ttl: Duration,
   pub(super) pool_idle_timeout: Duration,
   pub(super) pool_max_idle_per_host: usize,
   pub(super) tcp_opts: TcpSocketOptions,
   pub(super) trailer_registry: TrailerRegistry,
 }
+impl WorkerEnv {
+  pub(super) fn active_dns(&self, custom: Option<&SharedDnsResolver>) -> (u64, SsrfDnsCache) {
+    let Some(resolver) = custom else { return (0, self.dns.clone()) };
+    let key = resolver.ptr_id();
+    if let Ok(mut guard) = self.custom_dns_caches.lock() {
+      if let Some((id, cache)) = guard.get(&key)
+        && cache.uses_resolver(resolver.as_arc())
+      {
+        return (*id, cache.clone());
+      }
+      let id = self.next_custom_dns_id.fetch_add(1, Ordering::Relaxed);
+      let cache = SsrfDnsCache::with_config_and_async_resolver(DnsCacheConfig { ttl: self.pin_ttl, ..DnsCacheConfig::default() }, Arc::clone(resolver.as_arc()));
+      guard.insert(key, (id, cache.clone()));
+      return (id, cache);
+    }
+    let id = self.next_custom_dns_id.fetch_add(1, Ordering::Relaxed);
+    (id, SsrfDnsCache::with_config_and_async_resolver(DnsCacheConfig { ttl: self.pin_ttl, ..DnsCacheConfig::default() }, Arc::clone(resolver.as_arc())))
+  }
+}
 fn build_client_for_key(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: Option<PendingReqTrailers>) -> Client {
-  let PoolKeyBase(_, http_version, no_ka, idle_secs, max_idle_per_host, bp, lb, connect_to, _, tcp_opts) = key.0;
+  let PoolKeyBase(_, http_version, no_ka, idle_secs, max_idle_per_host, bp, lb, connect_to, _, _, tcp_opts) = key.0;
   let lt = (bp && !no_ka && !env.pin_ttl.is_zero()).then(|| env.pin_ttl.as_secs().clamp(1, u16::MAX as u64) as u16);
   let cfg = |a, b| {
     let ka = if no_ka { 0 } else { lt.map_or(idle_secs, |l| idle_secs.min(l)) };
@@ -235,7 +260,7 @@ fn build_client_for_key(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef
     }
     SharedCfg::new(if no_ka { a } else { b }).add(c).add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build()
   };
-  let pbase = |p: &crate::proxy::ResolvedProxy, ph, pa: Option<&[SocketAddr]>| ProxyBase::new(p.host.clone(), p.port, pa.map(Arc::from), bp, ph, tls, tcp_opts);
+  let pbase = |p: &crate::proxy::ResolvedProxy, ph, pa: Option<&[SocketAddr]>| ProxyBase::new(p.host.clone(), pa.map(Arc::from), bp, ph, tls, tcp_opts);
   let trailers = (env.trailer_registry.clone(), req_trailers);
   match (key.3, key.1, &init.proxy) {
     #[cfg(unix)]

@@ -3,7 +3,7 @@ use crate::{
   error::HttpError,
   headers::HttpHeaders,
   proxy::ResolvedProxy,
-  security::HttpTlsConfig,
+  security::{HttpTlsConfig, SharedDnsResolver},
   settings::{HttpVersionPolicy, RedirectMode, TcpKeepaliveConfig},
 };
 use cordis_core::AbortSignal;
@@ -45,6 +45,7 @@ pub struct FetchInit {
   pub local_address: Option<IpAddr>,
   pub tcp_nodelay: Option<bool>,
   pub tcp_keepalive: Option<TcpKeepaliveConfig>,
+  pub dns_resolver: Option<SharedDnsResolver>,
 }
 pub type FetchFuture = Pin<Box<dyn Future<Output = Result<HttpResponse, HttpError>> + Send>>;
 pub trait HttpTransport: Send + Sync + 'static {
@@ -72,6 +73,9 @@ impl HttpTransport for WasmStubTransport {
     }
     if init.tcp_keepalive.is_some() {
       return Box::pin(async { Err(HttpError::config_error("tcp_keepalive is not supported on wasm32")) });
+    }
+    if init.dns_resolver.is_some() {
+      return Box::pin(async { Err(HttpError::config_error("dns_resolver is not supported on wasm32")) });
     }
     Box::pin(async move { Err(HttpError::network(init.method, url.as_str(), "unavailable on wasm32", None)) })
   }
