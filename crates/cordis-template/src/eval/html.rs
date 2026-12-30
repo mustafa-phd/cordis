@@ -96,7 +96,7 @@ pub(super) fn write_sanitized_charged(s: &str, kind: SanitizedAttrKind, precharg
   write_optimistic_charged(s.len().saturating_mul(6), precharged, out, |buf| kind.write_escaped(s, buf), |out| write_sanitized_slow(s, kind, precharged, out))
 }
 
-#[inline]
+#[inline(always)]
 pub(super) fn write_str_ctx(s: &str, out: &mut HtmlOut<'_>, ctx: Option<EscapeContext>, precharged: usize) -> Result<(), TemplateError> {
   match ctx {
     Some(EscapeContext::Text) => write_escaped_fast::<false, false>(s, precharged, out),

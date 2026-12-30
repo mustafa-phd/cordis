@@ -376,8 +376,7 @@ where
     budget.charge_fuel(u64::from(static_fuel), sp)?;
   }
   match max_stack as usize {
-    0..=4 => eval_expr_prog_with_stack(&mut [const { FastVal::Null }; 4], prog, instrs, env, hosts, budget, sp),
-    5..=16 => eval_expr_prog_with_stack(&mut [const { FastVal::Null }; 16], prog, instrs, env, hosts, budget, sp),
+    0..=16 => eval_expr_prog_with_stack(&mut [const { FastVal::Null }; 16], prog, instrs, env, hosts, budget, sp),
     n if n <= MAX_EXPR_STACK => (budget.charge_alloc(n, sp)?, eval_expr_prog_with_stack(&mut (0..n).map(|_| FastVal::Null).collect::<Vec<_>>(), prog, instrs, env, hosts, budget, sp)).1,
     _ => Err(vm_err(VmErrorKind::DepthExceeded { limit: MAX_EXPR_STACK }, sp)),
   }

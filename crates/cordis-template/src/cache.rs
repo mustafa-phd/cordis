@@ -101,7 +101,6 @@ pub(crate) struct ScopedComponents {
   root_hash: Option<Blake3Hash>,
   by_path: Arc<ScopedByPath>,
   hash_to_path: Arc<HashPathTable>,
-  hash_delta: Vec<(Blake3Hash, Option<Option<Arc<Path>>>)>,
   flat_paths: Arc<FlatPaths>,
 }
 fn arc_or_empty<K, V>(map: HashMap<K, V>, empty: &LazyLock<Arc<HashMap<K, V>>>) -> Arc<HashMap<K, V>> {
@@ -113,12 +112,9 @@ impl ScopedComponents {
   }
   fn from_parts(root: Option<Arc<Path>>, root_hash: Option<Blake3Hash>, by_path: ScopedByPath, hash_to_path: HashPathTable, flat_paths: FlatPaths) -> Self {
     let (by_path, hash_to_path, flat_paths) = (arc_or_empty(by_path, &EMPTY_BY_PATH), arc_or_empty(hash_to_path, &EMPTY_HASH_PATH), arc_or_empty(flat_paths, &EMPTY_FLAT_PATHS));
-    Self { root, root_hash, by_path, hash_to_path, hash_delta: Vec::new(), flat_paths }
+    Self { root, root_hash, by_path, hash_to_path, flat_paths }
   }
   fn hash_path(&self, hash: &Blake3Hash) -> Option<&Arc<Path>> {
-    if let Some((_, v)) = self.hash_delta.iter().find(|(h, _)| h == hash) {
-      return v.as_ref().and_then(Option::as_ref);
-    }
     self.hash_to_path.get(hash).and_then(Option::as_ref)
   }
   pub(crate) fn root_path_for(&self, tpl: &CompiledTemplate) -> Option<&Path> {
@@ -641,7 +637,7 @@ impl TemplateCache {
     while self.entries.len().saturating_sub(self.bound_paths) > target {
       let Some((seq, tid)) = self.unbound_order.pop_front() else { break };
       let Some((dep_path, rdeps)) = self.entries.get_mut(&tid).filter(|e| e.hash.is_none() && e.order_seq == seq).map(|e| (Arc::clone(&e.path), std::mem::take(&mut e.rdeps))) else { continue };
-      (!rdeps.is_empty()).then(|| self.invalidate_resolved_patched(&self.reverse_dependents_many(rdeps.iter().copied()), &[]));
+      (!rdeps.is_empty()).then(|| self.invalidate_resolved_ids(&self.reverse_dependents_many(rdeps.iter().copied())));
       for parent in rdeps {
         self.entries.get_mut(&parent).is_some_and(|p| (p.deps.remove(&tid), p.hash.is_some()).1).then(|| self.waiting_deps.add(parent, Arc::clone(&dep_path), wait_cap));
       }
@@ -729,7 +725,7 @@ impl TemplateCache {
   pub fn add_dependency(&mut self, parent: TemplateId, dep: TemplateId) {
     if parent != dep && self.entries.contains_key(&parent) && self.entries.contains_key(&dep) {
       self.add_dep_edge(parent, dep);
-      self.invalidate_resolved_patched(&self.reverse_dependents_many([parent]), &[]);
+      self.invalidate_resolved_ids(&self.reverse_dependents_many([parent]));
     }
   }
   fn set_dependencies_inner(&mut self, parent: TemplateId, mut deps: HashSet<TemplateId>) {
@@ -754,7 +750,7 @@ impl TemplateCache {
   pub fn set_dependencies(&mut self, parent: TemplateId, deps: HashSet<TemplateId>) {
     if self.entries.contains_key(&parent) {
       self.set_dependencies_inner(parent, deps);
-      self.invalidate_resolved_patched(&self.reverse_dependents_many([parent]), &[]);
+      self.invalidate_resolved_ids(&self.reverse_dependents_many([parent]));
     }
   }
   fn bind(&mut self, id: TemplateId, path: &Path, hash: Blake3Hash, tpl: &Arc<CompiledTemplate>, detached_prev_hash: Option<Blake3Hash>) {
@@ -842,60 +838,14 @@ impl TemplateCache {
         self.waiting_deps.overflowed_parents.remove(&pid);
       }
     }
-    let old_hashes = [detached_prev_hash, prev];
     if self.entries.get(&id).is_some_and(|e| !e.rdeps.is_empty()) {
-      self.invalidate_resolved_patched(&self.reverse_dependents_many([id]), &old_hashes);
+      self.invalidate_resolved_ids(&self.reverse_dependents_many([id]));
     } else if prev.is_some() || detached_prev_hash.is_some() || self.resolved.all.load().is_some() {
-      self.invalidate_resolved_patched(&[id], &old_hashes);
+      self.invalidate_resolved_ids(&[id]);
     }
   }
-  fn invalidate_resolved_patched(&self, ids: &[TemplateId], old_hashes: &[Option<Blake3Hash>]) {
-    if !self.resolved.invalidate_paths(ids.iter().filter_map(|id| self.entries.get(id).map(|e| e.path.as_ref())), false) || self.resolved.all.load().is_none() {
-      return;
-    }
-    let _g = lock::lock(&self.resolved.all_write_lock);
-    let next = self.resolved.all.load_full().and_then(|prev| {
-      let ok = ids.len() <= 16
-        && self.waiting_deps.overflowed_parents.is_empty()
-        && ids
-          .iter()
-          .all(|id| self.entries.get(id).is_some_and(|e| !prev.scoped.by_path.contains_key(&e.path) && e.hash.and_then(|h| self.artifacts.get(&h)).is_none_or(|a| a.tpl.imports.is_empty())));
-      ok.then(|| {
-        let mut hash_delta = prev.scoped.hash_delta.clone();
-        for h in old_hashes.iter().copied().flatten().chain(ids.iter().filter_map(|id| self.entries.get(id)?.hash)) {
-          let v = match self.artifacts.get(&h) {
-            Some(a) if a.ids.len() == 1 => a.ids.iter().next().and_then(|id| self.entries.get(id)).map(|e| Some(Arc::clone(&e.path))),
-            Some(a) if !a.ids.is_empty() => Some(None),
-            _ => None,
-          };
-          if prev.scoped.hash_to_path.get(&h) == v.as_ref() {
-            if let Some(pos) = hash_delta.iter().position(|(eh, _)| *eh == h) {
-              hash_delta.swap_remove(pos);
-            }
-          } else if let Some(slot) = hash_delta.iter_mut().find(|(eh, _)| *eh == h) {
-            slot.1 = v;
-          } else {
-            hash_delta.push((h, v));
-          }
-        }
-        let hash_to_path = if hash_delta.len() > 64 {
-          let mut base = (*prev.scoped.hash_to_path).clone();
-          for (h, v) in hash_delta.drain(..) {
-            if let Some(p) = v {
-              base.insert(h, p);
-            } else {
-              base.remove(&h);
-            }
-          }
-          Arc::new(base)
-        } else {
-          Arc::clone(&prev.scoped.hash_to_path)
-        };
-        let scoped = Arc::new(ScopedComponents { root: None, root_hash: None, by_path: Arc::clone(&prev.scoped.by_path), hash_to_path, hash_delta, flat_paths: Arc::clone(&prev.scoped.flat_paths) });
-        Arc::new(ResolvedGraph { components: Arc::clone(&prev.components), scoped, ctx_components: OnceLock::new() })
-      })
-    });
-    self.resolved.all.store(next);
+  fn invalidate_resolved_ids(&self, ids: &[TemplateId]) {
+    self.resolved.invalidate_paths(ids.iter().filter_map(|id| self.entries.get(id).map(|e| e.path.as_ref())), true);
   }
   fn reverse_dependents_many(&self, roots: impl IntoIterator<Item = TemplateId>) -> Vec<TemplateId> {
     let (mut out, mut seen, mut head) = (Vec::with_capacity(4), None::<HashSet<TemplateId>>, 0usize);
@@ -912,16 +862,13 @@ impl TemplateCache {
     if affected.is_empty() {
       return affected;
     }
-    let old_hashes: Vec<_> = targets
-      .iter()
-      .filter_map(|&id| {
-        self.detach_and_release(id, None, true).inspect(|&h| _ = self.ledger.append("template.invalidate", h)).or_else(|| (_ = self.ledger.append("template.invalidate", Blake3Hash::ZERO), None).1)
-      })
-      .map(Some)
-      .collect();
+    for &id in &targets {
+      let h = self.detach_and_release(id, None, true).unwrap_or(Blake3Hash::ZERO);
+      self.ledger.append("template.invalidate", h);
+    }
     (
       self.compact_evict_order(),
-      self.invalidate_resolved_patched(&affected, &old_hashes),
+      self.invalidate_resolved_ids(&affected),
       targets.iter().for_each(|&id| self.set_dependencies_inner(id, HashSet::new())),
       self.finish_unbound_many(targets),
       affected,
