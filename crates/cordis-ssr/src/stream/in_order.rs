@@ -493,8 +493,12 @@ impl InOrderMode {
               let mut out = std::mem::take(&mut self.out);
               let (mut segs, clean) = self.walk_into(core, node, &mut out, 0, (is_head, blocked, false))?;
               if segs.is_empty() {
-                if self.flushed && !(clean && self.out_scan.is_root_data()) {
-                  self.out_scan.feed_raw(&out);
+                if self.flushed {
+                  if !(clean && self.out_scan.is_root_data()) {
+                    self.out_scan.feed_raw(&out);
+                  }
+                } else if !clean {
+                  self.pre_flush_dirty = true;
                 }
                 self.out = out;
               } else {

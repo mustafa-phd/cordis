@@ -8874,3 +8874,127 @@ async fn render_options_validate_nonce_and_typed_chunk_fast_path_and_fallback() 
   let svg_out = render_to_string_with_options(svg_page, &RenderOptions::new().with_nonce("n123")).await.unwrap();
   assert!(svg_out.contains("<script>inSvg()</script>"), "svg foreign context lost: {svg_out}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn island_preload_suppressed_in_rawtext_and_comments_across_blocking_in_order_and_ppr() {
+  let make_page = || {
+    doc(
+      [h("title").text("PreloadGuard")],
+      [
+        raw("<!--"),
+        island("InComment", vec![1], Some(ClientDirective::Load), h("span").text("c")).module_url("/islands/in-comment.js"),
+        raw("-->"),
+        h("textarea").child(island("InTextarea", vec![2], Some(ClientDirective::Load), h("span").text("t")).module_url("/islands/in-textarea.js")),
+        h("script").child(island("InScript", vec![3], Some(ClientDirective::Load), h("span").text("s")).module_url("/islands/in-script.js")),
+        h("noscript").child(island("InNoscript", vec![4], Some(ClientDirective::Load), h("span").text("n")).module_url("/islands/in-noscript.js")),
+        island("Live", vec![5], Some(ClientDirective::Load), h("span").text("ok")).module_url("/islands/live.js"),
+      ],
+    )
+  };
+  let blocked_urls = ["/islands/in-comment.js", "/islands/in-textarea.js", "/islands/in-script.js", "/islands/in-noscript.js"];
+
+  // 1. Blocking render_to_string_with_options (no async boundary).
+  let blocking_opts = no_nonce_opts().with_emit_link_headers(true);
+  let blocking_resp = blocking_opts.response.clone();
+  let blocking_out = render_to_string_with_options(make_page(), &blocking_opts).await.unwrap();
+  let (blocking_head, _) = blocking_out.split_once("</head>").expect("blocking head");
+  assert!(blocking_head.contains(r#"<link rel="modulepreload" href="/islands/live.js">"#), "blocking missing live preload:\n{blocking_head}");
+  for url in blocked_urls {
+    assert!(!blocking_head.contains(url), "blocking leaked preload {url}:\n{blocking_head}");
+  }
+  assert_eq!(blocking_resp.headers(), vec![("link".to_owned(), "</islands/live.js>; rel=modulepreload".to_owned())]);
+
+  // 2. Pre-async InOrder stream (islands appear before the first Suspense boundary).
+  let in_order_page = doc(
+    [h("title").text("PreloadGuardInOrder")],
+    [
+      raw("<!--"),
+      island("InComment", vec![1], Some(ClientDirective::Load), h("span").text("c")).module_url("/islands/in-comment.js"),
+      raw("-->"),
+      h("textarea").child(island("InTextarea", vec![2], Some(ClientDirective::Load), h("span").text("t")).module_url("/islands/in-textarea.js")),
+      h("script").child(island("InScript", vec![3], Some(ClientDirective::Load), h("span").text("s")).module_url("/islands/in-script.js")),
+      h("noscript").child(island("InNoscript", vec![4], Some(ClientDirective::Load), h("span").text("n")).module_url("/islands/in-noscript.js")),
+      island("Live", vec![5], Some(ClientDirective::Load), h("span").text("ok")).module_url("/islands/live.js"),
+      suspense("loading", async { h("p").text("done") }),
+    ],
+  );
+  let io_opts = in_order_opts(ErrorMode::Fallback).with_emit_link_headers(true);
+  let io_resp = io_opts.response.clone();
+  let io_out = collect_stream_str(in_order_page, Some(io_opts)).await;
+  let (io_head, _) = io_out.split_once("</head>").expect("in-order head");
+  assert!(io_head.contains(r#"<link rel="modulepreload" href="/islands/live.js">"#), "in-order missing live preload:\n{io_head}");
+  for url in blocked_urls {
+    assert!(!io_head.contains(url), "in-order leaked preload {url}:\n{io_head}");
+  }
+  assert_eq!(io_resp.headers(), vec![("link".to_owned(), "</islands/live.js>; rel=modulepreload".to_owned())]);
+
+  // 3. PPR prerender + prepare_resume.
+  let ppr_shell = document(
+    "en",
+    h("head").child(title("PreloadGuardPpr")),
+    h("body").children([
+      raw("<!--"),
+      island("InComment", vec![1], Some(ClientDirective::Load), h("span").text("c")).module_url("/islands/in-comment.js"),
+      raw("-->"),
+      h("textarea").child(island("InTextarea", vec![2], Some(ClientDirective::Load), h("span").text("t")).module_url("/islands/in-textarea.js")),
+      h("script").child(island("InScript", vec![3], Some(ClientDirective::Load), h("span").text("s")).module_url("/islands/in-script.js")),
+      h("noscript").child(island("InNoscript", vec![4], Some(ClientDirective::Load), h("span").text("n")).module_url("/islands/in-noscript.js")),
+      island("Live", vec![5], Some(ClientDirective::Load), h("span").text("ok")).module_url("/islands/live.js"),
+      postpone("main", h("span").text("loading")),
+    ]),
+  );
+  let ppr_state = prerender(ppr_shell).await.expect("prerender ok");
+  let prepared = prepare_resume(&ppr_state, PostponedSlots::new().insert("main", async { h("div").text("resumed") }), RenderOptions::new().with_nonce("ppr-n").with_emit_link_headers(true))
+    .expect("prepare_resume");
+  assert!(prepared.link_headers().iter().any(|l| l.contains("/islands/live.js")), "ppr missing live Link header: {:?}", prepared.link_headers());
+  for url in blocked_urls {
+    assert!(!prepared.link_headers().iter().any(|l| l.contains(url)), "ppr leaked Link header {url}: {:?}", prepared.link_headers());
+  }
+  let mut ppr_stream = prepared.into_stream();
+  let mut ppr_out = String::new();
+  while let Some(c) = ppr_stream.next().await {
+    ppr_out.push_str(&c.unwrap());
+  }
+  let (ppr_head, _) = ppr_out.split_once("</head>").expect("ppr head");
+  assert!(ppr_head.contains(r#"<link rel="modulepreload" href="/islands/live.js">"#), "ppr missing live preload:\n{ppr_head}");
+  for url in blocked_urls {
+    assert!(!ppr_head.contains(url), "ppr leaked preload {url}:\n{ppr_head}");
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn in_order_pre_flush_fast_slot_preserves_rawtext_and_comment_scanner_state() {
+  for (label, opener, closer) in [("textarea", "<textarea>open", "</textarea>"), ("script", "<script>const x = 1;", "</script>"), ("comment", "<!-- open comment", "-->")] {
+    let (r1, g1) = make_gate();
+    let (r2, g2) = make_gate();
+    let open_str = opener.to_owned();
+    let close_str = closer.to_owned();
+    // No static prefix or <head> shell: first poll's begin_head_flush returns None, leaving self.flushed == false
+    // when front Seg::Slot resolves on the fast path in InOrderMode::poll_step.
+    let page = fragment([
+      suspense("fb1", async move {
+        g1.await;
+        raw(open_str)
+      }),
+      suspense("fb2", async move {
+        g2.await;
+        fragment([head([meta("x-late", "1")]), defer_json("k", async { serde_json::json!({"v": 1}) }), raw(close_str)])
+      }),
+    ]);
+    let mut stream = render_stream_with_options(page, in_order_opts(ErrorMode::Fallback));
+    r1();
+    let first = next_ok(&mut stream).await;
+    assert_eq!(first, opener, "{label}: first flushed chunk must be the fast-slot opener");
+    r2();
+    let mut rest = String::new();
+    while let Some(c) = stream.next().await {
+      rest.push_str(&c.unwrap());
+    }
+    let full = format!("{first}{rest}");
+    let (_, after_open) = full.split_once(opener).expect("opener present");
+    let (inside, _) = after_open.split_once(closer).expect("closer present");
+    assert!(!inside.contains("<script") && !inside.contains("$cordis") && !inside.contains("cordis-head"), "{label}: swap/defer script leaked inside rawtext/comment:\n{inside}");
+  }
+}

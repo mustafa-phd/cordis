@@ -74,8 +74,9 @@ impl WalkMode for PrerenderWalk<'_> {
       hs.hoisted.extend([if is_body { Html::BodyAttrs(attrs) } else { Html::HtmlAttrs(attrs) }]);
     }
   }
-  fn on_island_preload<T: TmplSink>(&mut self, preload: Html, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) {
-    if let Some(hs) = self.head.as_deref_mut() {
+  fn on_island_preload<T: TmplSink>(&mut self, preload: Html, _out: &mut String, tmpl: &T, budget: &mut WalkBudget, _scanning: bool) {
+    let blocked = if T::HAS_TMPL { tmpl.blocks_slot_markers() } else { budget.in_rawtext() };
+    if !blocked && let Some(hs) = self.head.as_deref_mut() {
       hs.hoisted.extend([preload]);
     }
   }

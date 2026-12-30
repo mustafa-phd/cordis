@@ -3,14 +3,30 @@ use super::{
   step_script_esc_u8, step_tag_attr_state, tail_window,
 };
 use crate::{html::TemplateChunkFlags, sanitize::TagFlags};
-use memchr::{memchr, memchr2, memchr3};
+use memchr::{memchr, memchr2};
 use std::{borrow::Cow, prelude::v1::*};
 
-pub fn scan_clean_html_chunk(s: &str, in_tag: &mut bool, quote: &mut u8) -> bool {
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CleanHtmlScanState {
+  tag_state: u8,
+  quote: u8,
+}
+impl CleanHtmlScanState {
+  #[inline(always)]
+  pub const fn is_root_data(self) -> bool {
+    self.tag_state == 0 && self.quote == 0
+  }
+  #[inline(always)]
+  pub const fn in_unquoted_tag(self) -> bool {
+    self.tag_state != 0 && self.quote == 0
+  }
+}
+
+pub fn scan_clean_html_chunk(s: &str, state: &mut CleanHtmlScanState) -> bool {
   let b = s.as_bytes();
   let mut i = 0usize;
-  while i < b.len() {
-    if !*in_tag {
+  'outer: while i < b.len() {
+    if state.tag_state == 0 {
       let Some(rel) = memchr(b'<', &b[i..]) else { return true };
       i += rel + 1;
       if i >= b.len() {
@@ -34,8 +50,8 @@ pub fn scan_clean_html_chunk(s: &str, in_tag: &mut bool, quote: &mut u8) -> bool
           if i == start || b[start..i].eq_ignore_ascii_case(b"template") {
             return false;
           }
-          *in_tag = true;
-          *quote = 0;
+          state.tag_state = 8;
+          state.quote = 0;
         }
         c if c.is_ascii_alphabetic() => {
           let start = i;
@@ -47,29 +63,61 @@ pub fn scan_clean_html_chunk(s: &str, in_tag: &mut bool, quote: &mut u8) -> bool
           if TagFlags::classify(name).has(TagFlags::SPECIAL_TMPL) {
             return false;
           }
-          *in_tag = true;
-          *quote = 0;
+          state.tag_state = 1;
+          state.quote = 0;
         }
         _ => {}
       }
-    } else if *quote != 0 {
-      let Some(rel) = memchr(*quote, &b[i..]) else { return true };
+    } else if state.tag_state == 8 {
+      while i < b.len() {
+        let c = b[i];
+        i += 1;
+        if c == b'>' {
+          state.tag_state = 0;
+          continue 'outer;
+        }
+        if !c.is_ascii_whitespace() {
+          return false;
+        }
+      }
+    } else if state.quote != 0 {
+      let Some(rel) = memchr(state.quote, &b[i..]) else { return true };
       i += rel + 1;
-      *quote = 0;
+      state.quote = 0;
+      state.tag_state = 2;
     } else {
-      let Some(rel) = memchr3(b'>', b'"', b'\'', &b[i..]) else {
-        return memchr(b'<', &b[i..]).is_none();
-      };
-      if memchr(b'<', &b[i..i + rel]).is_some() {
-        return false;
+      let mut st = state.tag_state - 1;
+      while i < b.len() {
+        let c = b[i];
+        i += 1;
+        match c {
+          b'>' => {
+            state.tag_state = 0;
+            continue 'outer;
+          }
+          b'<' => return false,
+          b'"' | b'\'' => {
+            if st != 4 {
+              return false;
+            }
+            state.quote = c;
+            state.tag_state = 2;
+            continue 'outer;
+          }
+          _ if st == 0 => {
+            if c.is_ascii_whitespace() {
+              st = 1;
+            } else if c == b'/' {
+              st = 6;
+            } else {
+              return false;
+            }
+          }
+          b'/' if !matches!(st, 4 | 5) => st = 6,
+          _ => st = step_tag_attr_state(st, c),
+        }
       }
-      let c = b[i + rel];
-      i += rel + 1;
-      if c == b'>' {
-        *in_tag = false;
-      } else {
-        *quote = c;
-      }
+      state.tag_state = st + 1;
     }
   }
   true

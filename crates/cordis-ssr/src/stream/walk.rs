@@ -454,7 +454,7 @@ impl WalkMode for BufferedWalk {
     }
   }
   fn on_island_preload<T: TmplSink>(&mut self, preload: Html, out: &mut String, tmpl: &T, budget: &mut WalkBudget, scanning: bool) {
-    if (self.hoist_head || self.hoist_island_preload) && (!self.in_order || !self.is_blocked(out, tmpl, budget, scanning)) {
+    if (self.hoist_head || self.hoist_island_preload) && !self.is_blocked(out, tmpl, budget, scanning) {
       self.hs.hoisted.extend([preload]);
     }
   }
