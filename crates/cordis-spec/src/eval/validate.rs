@@ -448,13 +448,22 @@ impl CompiledSchema {
         (CompiledNode::Union(uid), v) => self.eval_union::<SILENT, M>(uid, v, d, steps),
         (CompiledNode::AllOf(vspan), v) => {
           consume_step(steps)?;
-          let mut cur = None::<ConfigValue>;
-          for &(var, _) in self.variant_slice(vspan) {
+          let (variants, mut cur, mut last_changed) = (self.variant_slice(vspan), None::<ConfigValue>, 0usize);
+          for (i, &(var, _)) in variants.iter().enumerate() {
             consume_step(steps)?;
             if !M::RESOLVE {
               self.eval_val::<SILENT>(var, v, d + 1, steps)?;
             } else if let Some(next) = self.eval_node::<SILENT, Option<ConfigValue>>(var, cur.as_ref().unwrap_or(v), d + 1, steps)? {
-              cur = Some(next);
+              (cur, last_changed) = (Some(next), i);
+            }
+          }
+          if M::RESOLVE
+            && let Some(ref resolved) = cur
+            && last_changed > 0
+          {
+            for &(var, _) in &variants[..last_changed] {
+              consume_step(steps)?;
+              self.eval_val::<SILENT>(var, resolved, d + 1, steps)?;
             }
           }
           Ok(M::from_opt(cur))

@@ -173,6 +173,18 @@ impl EvalMode for Option<ConfigValue> {
     o
   }
 }
+fn is_i64_mult_f64(i: i64, step: f64) -> bool {
+  let a = i.unsigned_abs();
+  if a == 0 {
+    return true;
+  }
+  let bits = step.to_bits();
+  let (exp, frac) = (((bits >> 52) & 0x7ff) as i32, bits & ((1u64 << 52) - 1));
+  let (m, e) = if exp == 0 { (frac, -1074) } else { ((1u64 << 52) | frac, exp - 1075) };
+  let tz = m.trailing_zeros();
+  let (m_odd, e_adj) = (m >> tz, e + tz as i32);
+  if e_adj >= 0 { e_adj < 64 && a.trailing_zeros() >= e_adj as u32 && (a >> e_adj).is_multiple_of(m_odd) } else { a.is_multiple_of(m_odd) }
+}
 fn check_f64<const SILENT: bool>(val: &ConfigValue, (min, max, flags, mult): (f64, f64, u8, Option<f64>)) -> Result<(), EvalErr> {
   let (o_min, o_max) = match *val {
     ConfigValue::Float(f) => float_int_err(f, (flags & NUM_INT) != 0).map_or(Ok((f.partial_cmp(&min), f.partial_cmp(&max))), |m| Err(err_plain::<SILENT>(|| m)))?,
@@ -198,7 +210,7 @@ fn check_f64<const SILENT: bool>(val: &ConfigValue, (min, max, flags, mult): (f6
   (step.is_finite() && step > 0.0).then_some(()).ok_or_else(|| err_plain::<SILENT>(|| format!("invalid multipleOf {step}: expected positive finite number")))?;
   let is_mult = |f: f64| f == 0.0 || if !(f / step).is_finite() { (f % step) == 0.0 } else { (f - (f / step).round() * step).abs() <= (8.0 * f64::EPSILON * f.abs().max(step)).min(step * 0.25) };
   match *val {
-    ConfigValue::Int(i) => f64_as_exact_i64(step).map_or_else(|| (!is_mult(i as f64)).then(|| (i as f64).to_string()), |si| (i % si != 0).then(|| i.to_string())),
+    ConfigValue::Int(i) if !is_i64_mult_f64(i, step) => Some(i.to_string()),
     ConfigValue::Float(f) if f.is_finite() && !is_mult(f) => Some(f.to_string()),
     _ => None,
   }
