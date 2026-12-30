@@ -116,8 +116,16 @@ impl<'a> HopCtx<'a> {
     self.ov.and_then(&f).or_else(|| f(&self.base.config))
   }
   #[inline(always)]
+  fn max_body_spec(&self) -> (Option<usize>, bool) {
+    match self.eff(|c| c.max_body_bytes) {
+      None => (Some(DEFAULT_MAX_BODY_BYTES), true),
+      Some(0) => (None, false),
+      Some(n) => (Some(n), false),
+    }
+  }
+  #[inline(always)]
   fn max_body(&self) -> Option<usize> {
-    self.eff(|c| c.max_body_bytes).map_or(Some(DEFAULT_MAX_BODY_BYTES), |n| (n > 0).then_some(n))
+    self.max_body_spec().0
   }
   #[inline]
   fn build_init(&self, method: Cow<'static, str>, headers: HttpHeaders, body: RequestBody, signal: Option<AbortSignal>, pinned_addrs: Option<Vec<SocketAddr>>) -> FetchInit {
@@ -153,7 +161,7 @@ impl<'a> HopCtx<'a> {
     (ensure!(!self.eff(|c| c.https_only).unwrap_or(false) || s.eq_ignore_ascii_case("https"), HttpError::policy_denied(format!("HTTPS required by https_only policy (got scheme '{s}')"))), Ok(())).1
   }
   #[inline]
-  fn finalize(self, resp: HttpResponse, method: Cow<'static, str>, url: Option<Cow<'_, Url>>, max_body: Option<usize>) -> Result<HttpResponse, HttpError> {
+  fn finalize(self, resp: HttpResponse, method: Cow<'static, str>, url: Option<Cow<'_, Url>>, max_body: Option<usize>, max_body_is_default: bool) -> Result<HttpResponse, HttpError> {
     let url = if !resp.url.is_empty() {
       String::new()
     } else {
@@ -164,9 +172,19 @@ impl<'a> HopCtx<'a> {
       }
     };
     let mut resp = resp.with_meta(HttpRequestMeta { method, url });
-    resp.body.set_max_body_bytes(max_body);
-    if self.auto_dec { maybe_decompress_response(resp, max_body, self.eff(|c| c.max_decompression_ratio).map_or(Some(DEFAULT_MAX_DECOMPRESSION_RATIO), |n| (n > 0).then_some(n))) } else { Ok(resp) }
+    let dec_max_body = if self.auto_dec && max_body_is_default && is_event_stream_content_type(&resp.headers) { None } else { max_body };
+    resp.body.set_max_body_bytes_with_source(dec_max_body, max_body_is_default && dec_max_body.is_some());
+    if self.auto_dec {
+      let mut resp = maybe_decompress_response(resp, dec_max_body, self.eff(|c| c.max_decompression_ratio).map_or(Some(DEFAULT_MAX_DECOMPRESSION_RATIO), |n| (n > 0).then_some(n)))?;
+      resp.body.set_max_body_bytes_with_source(max_body, max_body_is_default);
+      Ok(resp)
+    } else {
+      Ok(resp)
+    }
   }
+}
+fn is_event_stream_content_type(headers: &HttpHeaders) -> bool {
+  headers.get("content-type").and_then(|v| v.split(';').next()).is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 macro_rules! http_verbs {
   ($($f:ident => $m:literal),*) => {
@@ -353,7 +371,9 @@ impl Http {
   }
   async fn run_fetch_hops(&self, mut cur_url: Cow<'_, Url>, mut init: FetchInit, hop_ctx: HopCtx<'_>) -> Result<HttpResponse, HttpError> {
     let (hop_sig, mut custom_proxy, mut hops, mut previous) = (init.signal.take(), init.proxy.take(), 0usize, Vec::new());
+    let (cfg_max_body, cfg_is_default) = hop_ctx.max_body_spec();
     let (redirect_mode, max_redirects, max_body) = (init.redirect, init.max_redirects.unwrap_or_else(|| hop_ctx.eff(|c| c.max_redirects).unwrap_or(DEFAULT_MAX_REDIRECTS)), init.max_body_bytes);
+    let max_body_is_default = cfg_is_default && max_body == cfg_max_body;
     loop {
       check_abort(hop_sig.as_ref())?;
       let can_follow = redirect_mode == RedirectMode::Follow && hops < max_redirects;
@@ -382,10 +402,10 @@ impl Http {
             (cur_url, hops) = (Cow::Owned(next_url), hops + 1);
             continue;
           }
-          RedirectStep::Return(resp) => return hop_ctx.finalize(resp, init.method, Some(redir_url), max_body),
+          RedirectStep::Return(resp) => return hop_ctx.finalize(resp, init.method, Some(redir_url), max_body, max_body_is_default),
         }
       }
-      return hop_ctx.finalize(resp, init.method, saved_url, max_body);
+      return hop_ctx.finalize(resp, init.method, saved_url, max_body, max_body_is_default);
     }
   }
   http_verbs!(get => "GET", delete => "DELETE", post => "POST", put => "PUT", patch => "PATCH", head => "HEAD", options => "OPTIONS");

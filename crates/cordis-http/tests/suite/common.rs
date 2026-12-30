@@ -198,12 +198,12 @@ pub(crate) async fn tls_cache_write_guard() -> tokio::sync::RwLockWriteGuard<'st
 }
 
 #[cfg(not(feature = "tls"))]
-pub async fn tls_cache_read_guard() -> TlsCacheGuard {
+pub(crate) async fn tls_cache_read_guard() -> TlsCacheGuard {
   TlsCacheGuard
 }
 
 #[cfg(not(feature = "tls"))]
-pub fn tls_cache_read_guard_blocking() -> TlsCacheGuard {
+pub(crate) fn tls_cache_read_guard_blocking() -> TlsCacheGuard {
   TlsCacheGuard
 }
 
@@ -1157,4 +1157,4 @@ static HIGH_FD_TEST_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> = std::syn
 #[cfg(feature = "tls")]
 static TLS_CACHE_LOCK: std::sync::LazyLock<tokio::sync::RwLock<()>> = std::sync::LazyLock::new(|| tokio::sync::RwLock::new(()));
 #[cfg(not(feature = "tls"))]
-pub struct TlsCacheGuard;
+pub(crate) struct TlsCacheGuard;

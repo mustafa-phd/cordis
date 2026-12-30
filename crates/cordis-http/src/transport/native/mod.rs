@@ -639,33 +639,64 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
   set_body(&mut out, if chunks.is_empty() { ResponseBody::from_stream(rx_stream) } else { ResponseBody::from_stream(buf_stream(chunks).chain(rx_stream)) });
   let url_str = out.url.clone();
   bail_if!(reply.send(Ok(out)).is_err());
+  struct StreamFinishGuard {
+    terminal_err: Arc<Mutex<Option<HttpError>>>,
+    method: std::borrow::Cow<'static, str>,
+    url: String,
+    finished: bool,
+  }
+  impl Drop for StreamFinishGuard {
+    fn drop(&mut self) {
+      if !self.finished
+        && let Ok(mut g) = self.terminal_err.lock()
+        && g.is_none()
+      {
+        *g = Some(net_err(&self.method, &self.url, "transport closed"));
+      }
+    }
+  }
+  let mut finish_guard = StreamFinishGuard { terminal_err: Arc::clone(&terminal_err), method: init.method, url: url_str, finished: false };
   let bt = init.body_timeout.filter(|&ms| ms > 0);
   let mut body_sleep = bt.map(|ms| Box::pin(tokio::time::sleep(Duration::from_millis(ms))));
   let mut abort_fut = init.signal.map(|s| Box::pin(async move { s.aborted_with_reason().await }) as Pin<Box<dyn Future<Output = String> + Send>>);
   let mut sent_len = buffered_len as u64;
   loop {
-    let permit = match race_body_cancel(tx.reserve(), &mut abort_fut, &mut body_sleep, bt, &init.method, &url_str).await {
+    let permit = match race_body_cancel(tx.reserve(), &mut abort_fut, &mut body_sleep, bt, &finish_guard.method, &finish_guard.url).await {
       Ok(Ok(p)) => p,
-      Ok(Err(_)) => break,
+      Ok(Err(_)) => {
+        finish_guard.finished = true;
+        break;
+      }
       Err(err) => {
+        finish_guard.finished = true;
         if let Err(mpsc::error::TrySendError::Full(Err(e))) = tx.try_send(Err(err)) {
           let _ = terminal_err.lock().map(|mut g| *g = Some(e));
         }
         return;
       }
     };
-    match race_body_cancel(async { crate::select_either(resp.next(), tx.closed()).await.ok() }, &mut abort_fut, &mut body_sleep, bt, &init.method, &url_str).await {
-      Ok(None | Some(None)) => break,
+    match race_body_cancel(async { crate::select_either(resp.next(), tx.closed()).await.ok() }, &mut abort_fut, &mut body_sleep, bt, &finish_guard.method, &finish_guard.url).await {
+      Ok(None | Some(None)) => {
+        finish_guard.finished = true;
+        break;
+      }
       Ok(Some(Some(Ok(b)))) if !b.is_empty() => {
         sent_len = sent_len.saturating_add(b.len() as u64);
         permit.send(Ok(b));
         if upgrade_done(sent_len) {
+          finish_guard.finished = true;
           break;
         }
       }
       Ok(Some(Some(Ok(_)))) => {}
-      Ok(Some(Some(Err(e)))) => return permit.send(Err(classify_payload_error(&e, &init.method, &url_str, bt))),
-      Err(e) => return permit.send(Err(e)),
+      Ok(Some(Some(Err(e)))) => {
+        finish_guard.finished = true;
+        return permit.send(Err(classify_payload_error(&e, &finish_guard.method, &finish_guard.url, bt)));
+      }
+      Err(e) => {
+        finish_guard.finished = true;
+        return permit.send(Err(e));
+      }
     }
   }
 }

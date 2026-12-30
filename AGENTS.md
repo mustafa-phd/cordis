@@ -42,6 +42,7 @@ yarn rust:test:no-sleep
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+cargo clippy --locked -p cordis-http --no-default-features --all-targets -- -D warnings
 cargo clippy --locked --workspace --target wasm32-unknown-unknown -- -D warnings
 cargo check --locked --workspace --all-targets
 cargo check --locked --workspace --all-features --all-targets

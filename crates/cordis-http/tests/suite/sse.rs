@@ -184,3 +184,209 @@ async fn sse_real_http_streaming_over_tcp() {
   srv.await.unwrap();
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn sse_exempts_implicit_default_max_body_bytes_and_honors_explicit_limit() {
+  use cordis_http::{DEFAULT_MAX_BODY_BYTES, HttpConfig};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpListener;
+
+  // Build one 64 KiB SSE chunk (64 events x 1024 bytes = 65536 bytes).
+  let mut unit_event = Vec::with_capacity(1024);
+  unit_event.extend_from_slice(b"data: ");
+  unit_event.resize(1022, b'a');
+  unit_event.extend_from_slice(b"\n\n");
+  let mut chunk_64k = Vec::with_capacity(64 * 1024);
+  for _ in 0..64 {
+    chunk_64k.extend_from_slice(&unit_event);
+  }
+  let chunk_count = (DEFAULT_MAX_BODY_BYTES / chunk_64k.len()) + 2; // 64 MiB + 128 KiB
+  let expected_events = chunk_count * 64;
+  let frame_64k = {
+    let mut f = format!("{:x}\r\n", chunk_64k.len()).into_bytes();
+    f.extend_from_slice(&chunk_64k);
+    f.extend_from_slice(b"\r\n");
+    std::sync::Arc::new(f)
+  };
+
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  let frame_srv = std::sync::Arc::clone(&frame_64k);
+  let srv = tokio::spawn(async move {
+    // Serve 4 sequential connections:
+    // 1) default SSE (>64 MiB)
+    // 2) sse_with_config (>64 MiB)
+    // 3) explicit max_body_bytes on SSE (aborts early)
+    // 4) non-SSE stream() with default settings (aborts at 64 MiB)
+    for _ in 0..4 {
+      let (mut sock, _) = listener.accept().await.unwrap();
+      let mut req_buf = [0u8; 1024];
+      let _ = sock.read(&mut req_buf).await.unwrap();
+      let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+      if sock.write_all(head).await.is_err() {
+        continue;
+      }
+      let mut ok = true;
+      for _ in 0..chunk_count {
+        if sock.write_all(&frame_srv).await.is_err() {
+          ok = false;
+          break;
+        }
+      }
+      if ok {
+        let _ = sock.write_all(b"0\r\n\r\n").await;
+        let _ = sock.flush().await;
+      }
+    }
+  });
+
+  let (ctx, http) = crate::common::single_worker_http(HttpConfig::new().block_private_ips(false));
+  let url = format!("http://{addr}/events");
+
+  // 1) Default client + HttpResponse::sse streams past DEFAULT_MAX_BODY_BYTES (64 MiB).
+  let resp = http.get(&url).send().await.unwrap();
+  let mut sse = resp.sse();
+  let mut count = 0usize;
+  while let Some(ev) = sse.next_event().await {
+    assert_eq!(ev.unwrap().data.len(), 1016);
+    count += 1;
+  }
+  assert_eq!(count, expected_events);
+
+  // 2) Default client + HttpResponse::sse_with_config also streams past 64 MiB.
+  let resp2 = http.get(&url).send().await.unwrap();
+  let mut sse2 = resp2.sse_with_config(SseConfig::new());
+  let mut count2 = 0usize;
+  while let Some(ev) = sse2.next_event().await {
+    let _ = ev.unwrap();
+    count2 += 1;
+  }
+  assert_eq!(count2, expected_events);
+
+  // 3) Explicit caller max_body_bytes is still enforced on SSE streams.
+  let resp3 = http.get(&url).max_body_bytes(4096).send().await.unwrap();
+  let mut sse3 = resp3.sse();
+  let mut hit_too_large = false;
+  while let Some(item) = sse3.next_event().await {
+    if let Err(e) = item {
+      assert_eq!(e.code(), Some(HttpErrorCode::ResponseBodyTooLarge));
+      hit_too_large = true;
+      break;
+    }
+  }
+  assert!(hit_too_large, "expected explicit max_body_bytes to terminate SSE stream");
+
+  // 4) Non-SSE reader (stream()) on default client still enforces DEFAULT_MAX_BODY_BYTES.
+  let resp4 = http.get(&url).send().await.unwrap();
+  let mut raw_stream = resp4.stream();
+  let mut raw_hit_too_large = false;
+  while let Some(item) = raw_stream.next().await {
+    if let Err(e) = item {
+      assert_eq!(e.code(), Some(HttpErrorCode::ResponseBodyTooLarge));
+      raw_hit_too_large = true;
+      break;
+    }
+  }
+  assert!(raw_hit_too_large, "expected non-SSE stream() to enforce default 64 MiB cap");
+
+  srv.await.unwrap();
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+#[tokio::test]
+async fn sse_compressed_event_stream_exempts_default_limit_and_enforces_ratio() {
+  use cordis_http::{CompressionEncoding, DEFAULT_MAX_BODY_BYTES, HttpConfig, codec::compress_stream};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpListener;
+
+  // Generate 64 KiB of pseudo-random hex SSE events so gzip compression ratio stays well under 100x.
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+  let mut make_chunk = move || -> Bytes {
+    let mut out = Vec::with_capacity(64 * 1024);
+    for _ in 0..64 {
+      out.extend_from_slice(b"data: ");
+      for _ in 0..1016 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.push(HEX[(state as usize) & 0x0f]);
+      }
+      out.extend_from_slice(b"\n\n");
+    }
+    Bytes::from(out)
+  };
+  let chunk_count = (DEFAULT_MAX_BODY_BYTES / (64 * 1024)) + 2; // 64 MiB + 128 KiB
+  let expected_events = chunk_count * 64;
+  // Pre-build 8 distinct incompressible 64 KiB chunks to cycle through cheaply.
+  let pool: std::sync::Arc<Vec<Bytes>> = std::sync::Arc::new((0..8).map(|_| make_chunk()).collect());
+
+  // Highly compressible SSE bomb (~2 MiB of zeros in a single gzip stream -> ratio > 500x > 100x).
+  let bomb_raw = {
+    let mut b = Vec::with_capacity(2 * 1024 * 1024);
+    b.extend_from_slice(b"data: ");
+    b.resize(2 * 1024 * 1024 - 2, b'0');
+    b.extend_from_slice(b"\n\n");
+    cordis_http::codec::compress_bytes(CompressionEncoding::Gzip, &b).unwrap()
+  };
+
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  let pool_srv = std::sync::Arc::clone(&pool);
+  let srv = tokio::spawn(async move {
+    // Connection 1: >64 MiB gzipped text/event-stream (low ratio)
+    {
+      let (mut sock, _) = listener.accept().await.unwrap();
+      let mut req_buf = [0u8; 1024];
+      let _ = sock.read(&mut req_buf).await.unwrap();
+      let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+      sock.write_all(head).await.unwrap();
+      let raw_chunks = stream::iter((0..chunk_count).map(move |i| Ok::<Bytes, std::io::Error>(pool_srv[i % pool_srv.len()].clone())));
+      let mut gz_stream = compress_stream(CompressionEncoding::Gzip, raw_chunks, 16 * 1024, std::convert::identity);
+      while let Some(Ok(part)) = gz_stream.next().await {
+        if part.is_empty() {
+          continue;
+        }
+        if sock.write_all(format!("{:x}\r\n", part.len()).as_bytes()).await.is_err() || sock.write_all(&part).await.is_err() || sock.write_all(b"\r\n").await.is_err() {
+          break;
+        }
+      }
+      let _ = sock.write_all(b"0\r\n\r\n").await;
+      let _ = sock.flush().await;
+    }
+    // Connection 2: gzipped text/event-stream decompression bomb (exceeds max_decompression_ratio)
+    {
+      let (mut sock, _) = listener.accept().await.unwrap();
+      let mut req_buf = [0u8; 1024];
+      let _ = sock.read(&mut req_buf).await.unwrap();
+      let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bomb_raw.len());
+      let _ = sock.write_all(head.as_bytes()).await;
+      let _ = sock.write_all(&bomb_raw).await;
+      let _ = sock.flush().await;
+    }
+  });
+
+  let (ctx, http) = crate::common::single_worker_http(HttpConfig::new().block_private_ips(false));
+  let url = format!("http://{addr}/gz-events");
+
+  // 1) Compressed text/event-stream with default settings streams past 64 MiB.
+  let resp = http.get(&url).send().await.unwrap();
+  let mut sse = resp.sse();
+  let mut count = 0usize;
+  while let Some(ev) = sse.next_event().await {
+    assert_eq!(ev.unwrap().data.len(), 1016);
+    count += 1;
+  }
+  assert_eq!(count, expected_events);
+
+  // 2) Decompression-ratio bomb on text/event-stream is still rejected with DecodeError.
+  let bomb_resp = http.get(&url).send().await.unwrap();
+  let mut bomb_sse = bomb_resp.sse();
+  let err = bomb_sse.next_event().await.expect("expected ratio error").unwrap_err();
+  assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+
+  srv.await.unwrap();
+  ctx.fiber().dispose().await.unwrap();
+}
