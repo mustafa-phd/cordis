@@ -30,11 +30,11 @@ type WasmPluginErrorHook = Arc<dyn Fn(&WasmHostError) + Send + Sync + 'static>;
 pub(super) const MAX_GUEST_ERROR_BYTES: usize = 4 * 1024;
 const FALLBACK_CHECKIN_DISPOSE_TIMEOUT: Duration = Duration::from_secs(5);
 pub use observer::{WasmPluginHandleSlot, WasmPluginHealth, WasmPluginMetricsSnapshot, WasmPluginObserver};
-use support::{ACTIVE_PLUGIN_STACK, CallRaceState, CheckedOutInstance, race_disposed_inner, try_push_active_plugin_fiber};
+use support::{ACTIVE_PLUGIN_STACK, CallRaceState, CheckedOutInstance, ReentrantSlot, race_disposed_inner, record_active_reentrant_call, try_push_active_plugin_fiber};
 pub(crate) use support::{ActivePluginStack, current_active_plugin_stack, with_inherited_plugin_stack};
 pub(super) use support::{
-  CachedCompiledPlugin, InFlightCompileGuard, InFlightCompileMap, InFlightCompileOutcome, InFlightCompileSender, LiveBindings, PluginPre, active_plugin_fiber_depth, run_with_timeout,
-  truncate_guest_error, with_active_plugin_fiber,
+  CachedCompiledPlugin, InFlightCompileGuard, InFlightCompileMap, InFlightCompileOutcome, InFlightCompileSender, LiveBindings, PluginPre, active_plugin_fiber_depth, clear_active_reentrant_call,
+  run_with_timeout, truncate_guest_error, with_active_plugin_fiber,
 };
 pub use support::{CompiledWasmPlugin, WasiCommandInput, WasiCommandOutput};
 #[derive(Clone)]
@@ -68,6 +68,7 @@ impl WasmPluginHandle {
     WasmHostError::CallTimedOut { timeout }.with_context(self.call_err_ctx(stage, label).with_trap(WasmTrapKind::CallTimedOut { timeout }))
   }
   fn reentrant_err(&self, stage: WasmLifecycleStage, label: &str, fiber_id: u64, active_depth: usize) -> WasmHostError {
+    record_active_reentrant_call(self.plugin_name.to_string(), fiber_id, active_depth);
     WasmHostError::ReentrantCall { plugin_name: self.plugin_name.to_string(), fiber_id, active_depth }.with_context(self.call_err_ctx(stage, label))
   }
   fn map_race_err<'a, T, L>(&self, stage: WasmLifecycleStage, label: &L, outcome: Option<Result<T, Duration>>) -> Result<T, WasmHostError>
@@ -264,7 +265,7 @@ impl WasmPluginHandle {
   where
     L: Fn() -> Cow<'a, str>,
     F: AsyncFnOnce(&mut LivePluginInstance) -> Result<T, wasmtime::Error>,
-    Post: FnOnce(&mut LivePluginInstance, T) -> Result<R, WasmHostError>,
+    Post: FnOnce(&mut LivePluginInstance, T, &ReentrantSlot) -> Result<R, WasmHostError>,
   {
     self.run_invocation_with_overrides(stage, label, hops, None, f, post).await
   }
@@ -274,7 +275,7 @@ impl WasmPluginHandle {
   where
     L: Fn() -> Cow<'a, str>,
     F: AsyncFnOnce(&mut LivePluginInstance) -> Result<T, wasmtime::Error>,
-    Post: FnOnce(&mut LivePluginInstance, T) -> Result<R, WasmHostError>,
+    Post: FnOnce(&mut LivePluginInstance, T, &ReentrantSlot) -> Result<R, WasmHostError>,
   {
     let timeout = self.host.factory.spec.limits.max_call_duration;
     let CheckedOutInstance { mut live, permit, next_stack, mut deadline, mut dispose_rx } = if wasi_overrides.is_none() {
@@ -288,6 +289,7 @@ impl WasmPluginHandle {
     let initial_fuel =
       live.arm_invocation(live.limits.initial_fuel, hops).map_err(|err| contextualize_wasmtime_error(&self.plugin_name, stage, Some(label().as_ref()), &self.host.factory.spec.limits, err, None))?;
     let started = self.host.factory.spec.observer.as_ref().map(|_| Instant::now());
+    let reentrant_slot = next_stack.reentrant_slot();
     let call_outcome =
       race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), ACTIVE_PLUGIN_STACK.scope(next_stack, f(&mut live))).await;
     let result = match call_outcome {
@@ -302,7 +304,7 @@ impl WasmPluginHandle {
     let fuel_res = reconcile_wasi_fuel(&mut live.store.as_context_mut());
     match result.and_then(|val| fuel_res.map(|()| val)) {
       Ok(val) => {
-        let out = post(&mut live, val);
+        let out = post(&mut live, val, &reentrant_slot);
         Self::checkin_and_dispose(&self.host, &self.plugin_name, live, permit, (hops, started, initial_fuel, timeout), &mut deadline, &mut dispose_rx).await;
         out
       }
@@ -318,7 +320,15 @@ impl WasmPluginHandle {
     F: AsyncFnOnce(&mut LivePluginInstance) -> Result<Result<T, String>, wasmtime::Error>,
   {
     self
-      .run_invocation(stage, &label, hops, f, |_, guest_res| guest_res.map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(self.call_err_ctx(stage, label().as_ref()))))
+      .run_invocation(stage, &label, hops, f, |_, guest_res, reentrant| {
+        guest_res.map_err(|msg| {
+          if let Some(info) = reentrant.get() {
+            WasmHostError::ReentrantCall { plugin_name: info.plugin_name, fiber_id: info.fiber_id, active_depth: info.active_depth }.with_context(self.call_err_ctx(stage, label().as_ref()))
+          } else {
+            WasmHostError::GuestError(truncate_guest_error(msg)).with_context(self.call_err_ctx(stage, label().as_ref()))
+          }
+        })
+      })
       .await
   }
   async fn dispose_checked_in(
@@ -490,7 +500,7 @@ impl WasmPluginHandle {
             },
           }
         },
-        |live, exit_code| {
+        |live, exit_code, _| {
           let Some(exit_code) = exit_code else {
             return Err(WasmHostError::GuestError("component does not export wasi:cli/run@0.2.x".to_owned()).with_context(self.call_err_ctx(stage, label_str)));
           };
@@ -505,18 +515,24 @@ impl WasmPluginHandle {
     let (label, max) = (|| Cow::Borrowed("wasi:http/incoming-handler.handle"), self.host.factory.spec.limits.max_payload_bytes);
     self.check_payload_size(WasmLifecycleStage::Call, label, req.body.len(), max)?;
     let resp = self
-      .run_call(WasmLifecycleStage::Call, label, 0, async |live| {
-        let LiveBindings::WasiHttpProxy(proxy) = &live.bindings else {
-          return Ok(Err("component exports cordis:plugin/guest@1.0.0, not wasi:http/incoming-handler@0.2.0".to_owned()));
-        };
-        let (req_res, out_res) = wasi_http::push_incoming_request_and_outparam(live.store.data_mut(), req)?;
-        proxy.call_handle(&mut live.store, req_res, out_res).await?;
-        match live.store.data_mut().wasi_http_tasks.take_buffered_response() {
-          Some(Ok(captured)) => Ok(wasi_http::finalize_captured_response(captured)),
-          Some(Err(err)) => Ok(Err(err.into_message())),
-          None => Ok(Err("wasi:http response-outparam dropped without setting response (http-response-incomplete)".to_owned())),
-        }
-      })
+      .run_invocation(
+        WasmLifecycleStage::Call,
+        label,
+        0,
+        async |live| {
+          let LiveBindings::WasiHttpProxy(proxy) = &live.bindings else {
+            return Ok(Err("component exports cordis:plugin/guest@1.0.0, not wasi:http/incoming-handler@0.2.0".to_owned()));
+          };
+          let (req_res, out_res) = wasi_http::push_incoming_request_and_outparam(live.store.data_mut(), req)?;
+          proxy.call_handle(&mut live.store, req_res, out_res).await?;
+          match live.store.data_mut().wasi_http_tasks.take_buffered_response() {
+            Some(Ok(captured)) => Ok(wasi_http::finalize_captured_response(captured)),
+            Some(Err(err)) => Ok(Err(err.into_message())),
+            None => Ok(Err("wasi:http response-outparam dropped without setting response (http-response-incomplete)".to_owned())),
+          }
+        },
+        |_, guest_res, _| guest_res.map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(self.call_err_ctx(WasmLifecycleStage::Call, label().as_ref()))),
+      )
       .await?;
     self.check_return_size(label, resp.body.len(), max)?;
     Ok(resp)

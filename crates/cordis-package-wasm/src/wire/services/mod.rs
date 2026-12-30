@@ -20,7 +20,7 @@ pub mod ssr {
     RenderFragmentRequest { fragment: String, path: String, props: Vec<u8> };
     RenderFragmentResponse { head: Vec<HeadElement>, body: FragmentBody };
     RegisterHeadHookRequest { event_name: String, priority: i32 };
-    RenderTemplateResponse { html: String };
+    RenderTemplateResponse { html: String, nonce: Option<String> };
   }
   wire_dto! {
     copy RegisterHeadHookResponse { hook_id: u64 };

@@ -1480,3 +1480,89 @@ fn kv_zero_ttl_cas_on_uninitialized_bucket_advances_version_monotonically_across
   let stale = reloaded.compare_and_swap("fresh".to_owned(), "k".to_owned(), Some(1), b"stale".to_vec(), None).unwrap();
   assert_eq!(stale, KvCasResult::Conflict { current_version: Some(3) });
 }
+
+#[test]
+fn wal_group_commit_multi_thread_durable_writes_survive_reopen() {
+  let tmp = TempDir::new("kv-wal-group-commit");
+  let wal_path = tmp.path().join("group_commit.wal");
+  {
+    let wal = Arc::new(PostcardWalBackend::open(&wal_path).unwrap().with_sync_on_write(true).with_compact_threshold_ops(10_000));
+    let kv = Arc::new(KvStore::new().with_backend(wal).unwrap());
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::with_capacity(8);
+    for t in 0..8usize {
+      let kv = Arc::clone(&kv);
+      let barrier = Arc::clone(&barrier);
+      handles.push(std::thread::spawn(move || {
+        barrier.wait();
+        for i in 0..20usize {
+          kv.set("gc".to_owned(), format!("t{t}-k{i}"), format!("val-{t}-{i}").into_bytes(), None).unwrap();
+        }
+      }));
+    }
+    for h in handles {
+      h.join().unwrap();
+    }
+  }
+  let reloaded = KvStore::new().with_backend(Arc::new(PostcardWalBackend::open(&wal_path).unwrap())).unwrap();
+  assert_eq!(reloaded.total_keys(), 160);
+  for t in 0..8usize {
+    for i in 0..20usize {
+      assert_eq!(reloaded.get("gc", &format!("t{t}-k{i}")).as_deref(), Some(format!("val-{t}-{i}").as_bytes()));
+    }
+  }
+}
+
+#[test]
+fn wal_concurrent_durable_compaction_and_writes_preserve_all_keys() {
+  let tmp = TempDir::new("kv-wal-durable-compact");
+  let wal_path = tmp.path().join("durable_compact.wal");
+  {
+    let wal = Arc::new(PostcardWalBackend::open(&wal_path).unwrap().with_sync_on_write(true).with_compact_threshold_ops(10_000));
+    let kv = Arc::new(KvStore::new().with_backend(wal).unwrap());
+    for i in 0..16usize {
+      kv.set("app".to_owned(), format!("seed-{i}"), b"seed".to_vec(), None).unwrap();
+    }
+    let done = Arc::new(AtomicBool::new(false));
+    let kv_w = Arc::clone(&kv);
+    let done_w = Arc::clone(&done);
+    let writer = std::thread::spawn(move || {
+      for i in 0..64usize {
+        kv_w.set("app".to_owned(), format!("w-{i}"), format!("payload-{i}").into_bytes(), None).unwrap();
+      }
+      done_w.store(true, Ordering::Release);
+    });
+    while !done.load(Ordering::Acquire) {
+      kv.compact().unwrap();
+    }
+    writer.join().unwrap();
+    kv.compact().unwrap();
+  }
+  let reloaded = KvStore::new().with_backend(Arc::new(PostcardWalBackend::open(&wal_path).unwrap())).unwrap();
+  assert_eq!(reloaded.total_keys(), 80);
+  for i in 0..16usize {
+    assert_eq!(reloaded.get("app", &format!("seed-{i}")).as_deref(), Some(&b"seed"[..]));
+  }
+  for i in 0..64usize {
+    assert_eq!(reloaded.get("app", &format!("w-{i}")).as_deref(), Some(format!("payload-{i}").as_bytes()));
+  }
+}
+
+#[test]
+fn wal_kv_mutation_ref_single_buffer_wire_compatibility() {
+  use cordis_package_wasm::{KvBatchMutation, KvMutationRef};
+  let tmp = TempDir::new("kv-wal-mutation-ref");
+  let wal_path = tmp.path().join("mutation_ref.wal");
+  {
+    let wal = PostcardWalBackend::open(&wal_path).unwrap();
+    wal.apply_ref(KvMutationRef::Put { store: "s", key: "k1", value: b"v1", expires_at_unix_ms: None, version: 1 }).unwrap();
+    wal.apply_ref(KvMutationRef::Put { store: "s", key: "k2", value: b"v2", expires_at_unix_ms: None, version: 2 }).unwrap();
+    wal.apply_ref(KvMutationRef::Delete { store: "s", key: "k2", next_version: Some(3) }).unwrap();
+    wal.apply_ref(KvMutationRef::Batch { store: "s", ops: &[KvBatchMutation::Put { key: "k3".into(), value: b"v3".to_vec(), expires_at_unix_ms: None, version: 8 }] }).unwrap();
+  }
+  let loaded = PostcardWalBackend::open(&wal_path).unwrap().load().unwrap();
+  assert_eq!(loaded.entries.len(), 2);
+  assert!(loaded.entries.iter().any(|e| e.store == "s" && e.key == "k1" && e.value == b"v1" && e.version == 1));
+  assert!(loaded.entries.iter().any(|e| e.store == "s" && e.key == "k3" && e.value == b"v3" && e.version == 8));
+  assert!(loaded.store_versions.iter().any(|(s, v)| s == "s" && *v == 8));
+}

@@ -1,6 +1,6 @@
 pub use crate::stores::{
   DEFAULT_MAX_BATCH_ITEMS, DEFAULT_MAX_BYTES_PER_STORE, DEFAULT_MAX_KEYS_PER_STORE, DEFAULT_MAX_TOTAL_BYTES, DEFAULT_MAX_TOTAL_KEYS, KvBackend, KvBatchMutation, KvLoadedEntry, KvLoadedState,
-  KvMutation, KvStore, PostcardWalBackend,
+  KvMutation, KvMutationRef, KvStore, PostcardWalBackend,
 };
 use crate::wire::services::SERVICE_KV;
 use crate::wire::services::kv::{

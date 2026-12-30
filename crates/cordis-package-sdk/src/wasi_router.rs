@@ -146,29 +146,38 @@ impl<'p> MatchValues<'p> {
     if self.heap.is_empty() { self.len = self.len.min(mark) } else { self.heap.truncate(mark) }
   }
   #[inline]
-  fn into_param_values(self, count: usize) -> ParamValues {
+  fn into_param_values(self, count: usize) -> Result<ParamValues, &'static str> {
     let vals: &[&str] = if self.heap.is_empty() { &self.inline[..self.len] } else { &self.heap };
     let n = count.min(vals.len());
     if n == 0 {
-      return ParamValues::Empty;
+      return Ok(ParamValues::Empty);
     }
     if n <= INLINE_PARAM_SLOTS {
       let (mut buf, mut ends, mut pos, mut fits) = ([0u8; INLINE_PARAM_BYTES], [0u8; INLINE_PARAM_SLOTS], 0usize, true);
       for (i, &raw) in vals[..n].iter().enumerate() {
         let norm = normalize_wildcard(raw);
-        if pos.saturating_add(norm.len()) > INLINE_PARAM_BYTES {
-          fits = false;
-          break;
+        match cordis_integrity::http::decode_percent_strict_into(&norm, &mut buf[pos..]) {
+          Ok(written) => {
+            pos += written;
+            ends[i] = pos as u8;
+          }
+          Err("destination buffer too small") => {
+            fits = false;
+            break;
+          }
+          Err(err) => return Err(err),
         }
-        buf[pos..pos + norm.len()].copy_from_slice(norm.as_bytes());
-        pos += norm.len();
-        ends[i] = pos as u8;
       }
       if fits {
-        return ParamValues::Inline(buf, ends, n as u8);
+        return Ok(ParamValues::Inline(buf, ends, n as u8));
       }
     }
-    ParamValues::Heap(vals[..n].iter().map(|&s| normalize_wildcard(s).into_owned()).collect())
+    let mut out = Vec::with_capacity(n);
+    for &s in &vals[..n] {
+      let norm = normalize_wildcard(s);
+      out.push(cordis_integrity::http::decode_percent_strict_cow(&norm)?.into_owned());
+    }
+    Ok(ParamValues::Heap(out))
   }
 }
 const STANDARD_METHOD_NAMES: [&str; 9] = ["CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "TRACE"];
@@ -392,8 +401,11 @@ impl<H> TrieNode<H> {
     }
   }
 }
-fn build_route_params(names: &Option<Arc<[Box<str>]>>, values: MatchValues<'_>) -> RouteParams {
-  names.as_ref().map_or_else(RouteParams::default, |n| RouteParams { names: Some(Arc::clone(n)), values: values.into_param_values(n.len()) })
+fn build_route_params(names: &Option<Arc<[Box<str>]>>, values: MatchValues<'_>) -> Result<RouteParams, &'static str> {
+  match names.as_ref() {
+    Some(n) => Ok(RouteParams { names: Some(Arc::clone(n)), values: values.into_param_values(n.len())? }),
+    None => Ok(RouteParams::default()),
+  }
 }
 #[cold]
 fn method_not_allowed_response(allowed: &AllowedMethods<'_>) -> Response {
@@ -564,14 +576,27 @@ macro_rules! define_router {
         $($init)?
         let mut ctx = MatchCtx { method: &$req.method, values: MatchValues::default(), allowed: AllowedMethods::default(), fallback: None, failed_probes: None };
         let $out = if let Some($e) = $self.root.resolve($req.path(), &mut ctx) {
-          let $p = build_route_params(&$e.param_names, ctx.values);
-          $found
+          match build_route_params(&$e.param_names, ctx.values) {
+            Ok($p) => $found,
+            Err(_) => {
+              let $r = Response::bad_request("invalid path parameters");
+              $err
+            }
+          }
         } else if ctx.allowed.mask != 0 || !ctx.allowed.custom.is_empty() {
           let $r = method_not_allowed_response(&ctx.allowed);
           $err
         } else if let Some(fb_match) = ctx.fallback {
-          let ($fb, $fb_p) = (&fb_match.0.handler, build_route_params(&fb_match.0.param_names, fb_match.1));
-          $fb_expr
+          match build_route_params(&fb_match.0.param_names, fb_match.1) {
+            Ok($fb_p) => {
+              let $fb = &fb_match.0.handler;
+              $fb_expr
+            }
+            Err(_) => {
+              let $r = Response::bad_request("invalid path parameters");
+              $err
+            }
+          }
         } else {
           let $r = Response::not_found("Not Found");
           $err

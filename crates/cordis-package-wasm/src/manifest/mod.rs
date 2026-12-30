@@ -2,9 +2,11 @@ use crate::{abi::is_reserved_service_name, error::WasmHostError, limits::WasmRes
 pub use cordis_integrity::constant_time_eq_32;
 use cordis_spec::ConfigValue;
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_arch = "wasm32"))]
+use std::net::{IpAddr, SocketAddr};
 use std::{
   collections::{BTreeMap, BTreeSet, HashSet},
-  net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+  net::{Ipv4Addr, Ipv6Addr},
 };
 pub const WASM_MANIFEST_SIDECAR_EXT: &str = "postcard";
 pub const DEFAULT_MAX_SIDECAR_MANIFEST_BYTES: usize = 64 * 1024;

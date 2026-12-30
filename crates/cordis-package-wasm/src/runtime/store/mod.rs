@@ -8,7 +8,7 @@ use super::wire::Wire;
 use super::{
   bindings,
   capability::{CapabilitySource, MAX_HOST_IDENT_BYTES},
-  handle::{WasmPluginHandleSlot, WasmPluginObserver, active_plugin_fiber_depth, with_active_plugin_fiber},
+  handle::{WasmPluginHandleSlot, WasmPluginObserver, active_plugin_fiber_depth, clear_active_reentrant_call, with_active_plugin_fiber},
   rpc::{PluginResourceRegistry, UNCACHED_SERVICE_EPOCH, WasmRpcCallerContext, WasmRpcOutput, WasmRpcService},
 };
 use crate::{
@@ -517,6 +517,7 @@ impl WasmStoreState {
     self.resources.provide(&self.ctx, service, rpc)
   }
   async fn host_call_future(&mut self, fut: futures_util::future::BoxFuture<'static, Result<Vec<u8>, String>>, service: &str, method: &str) -> Result<Vec<u8>, String> {
+    clear_active_reentrant_call();
     let fiber_id = self.resources.fiber_id();
     let in_active_call = active_plugin_fiber_depth(fiber_id) > 0;
     let call_fut = async { if in_active_call { fut.await } else { with_active_plugin_fiber(fiber_id, fut).await } };
