@@ -189,6 +189,47 @@ pub struct KeygenOptions {
   pub json: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyInspectOptions {
+  pub secret_key_path: String,
+  pub key_env: Option<String>,
+  pub password_stdin: bool,
+  pub json: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyPublicKeyOptions {
+  pub secret_key_path: String,
+  pub key_env: Option<String>,
+  pub password_stdin: bool,
+  pub out_path: Option<String>,
+  pub force: bool,
+  pub json: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyPasswdOptions {
+  pub secret_key_path: String,
+  pub key_env: Option<String>,
+  pub password_stdin: bool,
+  pub new_password_stdin: bool,
+  pub out_path: Option<String>,
+  pub force: bool,
+  pub json: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyAction {
+  Inspect(KeyInspectOptions),
+  PublicKey(KeyPublicKeyOptions),
+  Passwd(KeyPasswdOptions),
+}
+impl KeyAction {
+  pub const fn json(&self) -> bool {
+    match self {
+      Self::Inspect(o) => o.json,
+      Self::PublicKey(o) => o.json,
+      Self::Passwd(o) => o.json,
+    }
+  }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignWasmOptions {
   pub wasm_path: String,
   pub secret_key_path: String,
@@ -382,6 +423,7 @@ pub enum CliAction {
   Config(ConfigOptions),
   Doctor(DoctorOptions),
   Keygen(KeygenOptions),
+  Key(KeyAction),
   SignWasm(SignWasmOptions),
   SignLedger(SignLedgerOptions),
   VerifyLedger(VerifyLedgerOptions),
@@ -438,7 +480,7 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
   let max_p = match c {
     "keygen" | "schema" => 0,
     "trust" => 3,
-    "manifest" | "help" => 2,
+    "manifest" | "help" | "key" => 2,
     _ => 1,
   };
   ensure(p.pos.len() <= max_p, || syn(c, format!("unexpected argument `{}`", p.pos[max_p])))?;
@@ -536,6 +578,38 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
         password_stdin,
         force: p.fl("force"),
         json: p.fl("json"),
+      }))
+    }
+    "key" => {
+      let sub = p.req(c, 0, "missing subcommand (`inspect`, `public-key`, or `passwd`)")?;
+      let pos_key = p.pos.get(1).copied().map(str::to_owned);
+      let opt_key = p.sopt("key");
+      let key_env = key_env_opt()?;
+      let (secret_key_path, key_env) = match (pos_key, opt_key, key_env) {
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) => return Err(syn(c, "cannot specify both positional <path> and `--key`/`--key-env`")),
+        (None, Some(_), Some(_)) => return Err(syn(c, "cannot use `--key` and `--key-env` together")),
+        (Some(k), None, None) | (None, Some(k), None) => (k, None),
+        (None, None, Some(ev)) => (String::new(), Some(ev)),
+        (None, None, None) => return Err(syn(c, "missing required secret key (pass <path>, `--key <path>`, or `--key-env [var]`)")),
+      };
+      let (password_stdin, new_password_stdin, out_path, force, json) = (p.fl("password-stdin"), p.fl("new-password-stdin"), p.sopt("out"), p.fl("force"), p.fl("json"));
+      ensure(!(secret_key_path == "-" && password_stdin), || syn(c, "cannot use `--key -` and `--password-stdin` together"))?;
+      ensure(!(secret_key_path == "-" && new_password_stdin), || syn(c, "cannot use `--key -` and `--new-password-stdin` together"))?;
+      ensure(!(password_stdin && new_password_stdin), || syn(c, "cannot use `--password-stdin` and `--new-password-stdin` together"))?;
+      Ok(CliAction::Key(match sub.as_str() {
+        "inspect" => {
+          ensure(!new_password_stdin, || syn(c, "`--new-password-stdin` is only valid with `cordis key passwd`"))?;
+          KeyAction::Inspect(KeyInspectOptions { secret_key_path, key_env, password_stdin, json })
+        }
+        "public-key" => {
+          ensure(!new_password_stdin, || syn(c, "`--new-password-stdin` is only valid with `cordis key passwd`"))?;
+          KeyAction::PublicKey(KeyPublicKeyOptions { secret_key_path, key_env, password_stdin, out_path, force, json })
+        }
+        "passwd" => {
+          ensure(out_path.is_some() || (key_env.is_none() && secret_key_path != "-"), || syn(c, "`key passwd` requires `--out <path>` when reading key from stdin or `--key-env`"))?;
+          KeyAction::Passwd(KeyPasswdOptions { secret_key_path, key_env, password_stdin, new_password_stdin, out_path, force, json })
+        }
+        other => return Err(syn(c, format_invalid_choice("unknown key subcommand", other, spec.subcommands, ""))),
       }))
     }
     "sign-wasm" => {

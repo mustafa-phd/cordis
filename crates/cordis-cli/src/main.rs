@@ -179,6 +179,11 @@ mod app {
         vdiag(out_opts, "keygen", format!("role={:?} public={} secret={}", o.role, o.out_public, o.out_secret));
         emit_res("keygen", o.json, run_keygen(&o), quiet, c_out, c_err)
       }
+      CliAction::Key(a) => {
+        let json = a.json();
+        reject_json("key", json, c_err);
+        emit_res("key", json, run_key(&a), quiet, c_out, c_err)
+      }
       CliAction::SignWasm(o) => {
         reject_json("sign-wasm", o.json, c_err);
         vdiag(out_opts, "sign-wasm", format!("wasm={} key={}", o.wasm_path, o.secret_key_path));

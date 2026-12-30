@@ -2830,14 +2830,14 @@ fn to_json_schema_exports_dependent_schemas() {
 #[tokio::test]
 async fn declarative_server_middlewares_validate_schema_and_runtime_wiring() {
   // 1. Validation rejects invalid CORS credentials + wildcard origin and empty static_files.root
-  let bad_cors = cordis_cli::parse_yaml("cors:\n  origin: any\n  credentials: true\n").value;
+  let bad_cors = parse_yaml("cors:\n  origin: any\n  credentials: true\n").value;
   assert!(validate_builtin_service_config("@cordisjs/server", &bad_cors).unwrap_err().contains("credentials"));
 
-  let bad_static = cordis_cli::parse_yaml("static_files:\n  root: \"\"\n").value;
+  let bad_static = parse_yaml("static_files:\n  root: \"\"\n").value;
   assert!(validate_builtin_service_config("@cordisjs/server", &bad_static).unwrap_err().contains("root"));
 
   // 2. Schema export exposes all built-in server middleware sections
-  let (schema, _, _) = cordis_cli::builtin_config_schema(Some("server")).unwrap();
+  let (schema, _, _) = builtin_config_schema(Some("server")).unwrap();
   #[cfg(feature = "json")]
   {
     let js = cordis_cli::to_json_schema(schema, Some("@cordisjs/server"), None);

@@ -1,8 +1,8 @@
-use crate::cli::{KeygenOptions, KeygenRole, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions, VerifyWasmOptions};
+use crate::cli::{KeyAction, KeyInspectOptions, KeyPasswdOptions, KeyPublicKeyOptions, KeygenOptions, KeygenRole, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions, VerifyWasmOptions};
 use crate::wasm_host::{load_confined_sidecar_manifest, load_wasm_manifest_file};
 use crate::{
-  DEFAULT_KEY_PASSWORD_ENV, DEFAULT_WASM_BUILD_TARGET, MAX_KEY_FILE_BYTES, MAX_LEDGER_FILE_BYTES, MAX_MANIFEST_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, SECRET_KEY_FILE_VERSION,
-  SECRET_KEY_FILE_VERSION_V2, SUPPORTED_WIT_WORLDS, decode_postcard, encode_postcard, ensure, read_bounded_bytes,
+  DEFAULT_KEY_PASSWORD_ENV, DEFAULT_WASM_BUILD_TARGET, MAX_KEY_FILE_BYTES, MAX_LEDGER_FILE_BYTES, MAX_MANIFEST_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, NEW_KEY_PASSWORD_ENV,
+  SECRET_KEY_FILE_VERSION, SECRET_KEY_FILE_VERSION_V2, SUPPORTED_WIT_WORLDS, decode_postcard, encode_postcard, ensure, read_bounded_bytes,
 };
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine as _;
@@ -27,10 +27,10 @@ const ARGON2_MAX_MEM_KIB: u32 = 262_144;
 const ARGON2_MAX_TIME_COST: u32 = 16;
 const ARGON2_MAX_PARALLELISM: u32 = 16;
 const MAX_PASSPHRASE_BYTES: usize = 4096;
-fn ser_blake3_hex<S: serde::Serializer>(hash: &Blake3Hash, s: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn ser_blake3_hex<S: serde::Serializer>(hash: &Blake3Hash, s: S) -> Result<S::Ok, S::Error> {
   s.serialize_str(&hash.to_hex())
 }
-fn ser_opt_blake3_hex<S: serde::Serializer>(hash: &Option<Blake3Hash>, s: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn ser_opt_blake3_hex<S: serde::Serializer>(hash: &Option<Blake3Hash>, s: S) -> Result<S::Ok, S::Error> {
   match hash {
     Some(h) => s.serialize_str(&h.to_hex()),
     None => s.serialize_none(),
@@ -45,6 +45,53 @@ pub struct KeygenOutput {
   #[serde(serialize_with = "ser_blake3_hex")]
   pub key_id: Blake3Hash,
   pub encrypted: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KeyInspectOutput {
+  pub source: String,
+  pub format: String,
+  pub version: Option<u16>,
+  pub encrypted: bool,
+  #[serde(serialize_with = "ser_opt_blake3_hex")]
+  pub key_id: Option<Blake3Hash>,
+  pub kdf_mem_kib: Option<u32>,
+  pub kdf_time_cost: Option<u32>,
+  pub kdf_parallelism: Option<u32>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KeyPublicKeyOutput {
+  pub source: String,
+  pub out_path: Option<PathBuf>,
+  #[serde(serialize_with = "ser_blake3_hex")]
+  pub key_id: Blake3Hash,
+  pub public_key_base64: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KeyPasswdOutput {
+  pub source: String,
+  pub out_path: PathBuf,
+  pub in_place: bool,
+  #[serde(serialize_with = "ser_blake3_hex")]
+  pub key_id: Blake3Hash,
+  pub previous_version: Option<u16>,
+  pub version: u16,
+  pub encrypted: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum KeyCommandOutput {
+  Inspect(KeyInspectOutput),
+  PublicKey(KeyPublicKeyOutput),
+  Passwd(KeyPasswdOutput),
+}
+impl std::fmt::Display for KeyCommandOutput {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::Inspect(v) => std::fmt::Display::fmt(v, f),
+      Self::PublicKey(v) => std::fmt::Display::fmt(v, f),
+      Self::Passwd(v) => std::fmt::Display::fmt(v, f),
+    }
+  }
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct SignWasmOutput {
@@ -189,11 +236,32 @@ impl_kv_display!(
   ];
   VerifyLedgerOutput, 10, |self| if self.signature_path.is_some() && self.signer_key_id.is_some() { "Verified integrity ledger and checkpoint" } else { "Verified integrity ledger" } => [
     ("Ledger" => self.ledger_path.display()), (? "Signature" => self.signature_path.as_ref().filter(|_| self.signer_key_id.is_some()).map(|p| p.display())),
-    ("Entries" => self.entry_count), ("Head Hash" => self.head_hash.to_hex()), (? "Signer ID" => self.signer_key_id.as_ref().filter(|_| self.signature_path.is_some()).map(|k| k.to_hex())),
+    ("Entries" => self.entry_count), ("Head Hash" => self.head_hash.to_hex()), (? "Signer ID" => self.signer_key_id.as_ref().filter(|_| self.signature_path.is_some()).map(Blake3Hash::to_hex)),
   ];
   VerifyWasmOutput, 10, |self| "Verified WASM signature" => [
     ("WASM" => self.wasm_path.display()), ("Signature" => self.signature_path.display()),
     ("Plugin" => self.plugin_name.as_deref().unwrap_or("<unspecified>")), ("Digest" => self.digest.to_hex()), ("Signer ID" => self.signer_key_id.to_hex()),
+  ];
+  KeyInspectOutput, 11, |self| "ML-DSA-65 secret key" => [
+    ("Source" => self.source), ("Format" => self.format),
+    (? "Version" => self.version),
+    ("Encrypted" => if self.encrypted { "yes (v2 argon2id+chacha20poly1305)" } else { "no" }),
+    (? "Key ID" => self.key_id.as_ref().map(Blake3Hash::to_hex)),
+    (? "KDF mem" => self.kdf_mem_kib.map(|m| format!("{m} KiB"))),
+    (? "KDF time" => self.kdf_time_cost),
+    (? "KDF par" => self.kdf_parallelism),
+  ];
+  KeyPublicKeyOutput, 11, |self| "Derived ML-DSA-65 public key" => [
+    ("Source" => self.source),
+    (? "Public key" => self.out_path.as_ref().map(|p| p.display())),
+    ("Key ID" => self.key_id.to_hex()),
+    (? "Base64" => self.out_path.is_none().then_some(self.public_key_base64.as_str())),
+  ];
+  KeyPasswdOutput, 11, |self| if self.in_place { "Updated ML-DSA-65 secret key passphrase" } else { "Wrote encrypted ML-DSA-65 secret key" } => [
+    ("Source" => self.source), ("Secret key" => self.out_path.display()),
+    ("Key ID" => self.key_id.to_hex()),
+    ("Version" => format!("{} -> v{}", self.previous_version.map_or_else(|| "raw".to_owned(), |v| format!("v{v}")), self.version)),
+    ("Encrypted" => "yes (v2 argon2id+chacha20poly1305)"),
   ];
 );
 pub const DEFAULT_IGNORED_WATCH_DIRS: &[&str] =
@@ -362,11 +430,14 @@ fn prompt_passphrase_tty_line(prompt: &str) -> Result<Zeroizing<Vec<u8>>, String
     Err(format!("interactive hidden passphrase prompt is unsupported on this platform; provide passphrase via {DEFAULT_KEY_PASSWORD_ENV} or `--password-stdin`"))
   }
 }
-fn prompt_passphrase_tty_confirmed() -> Result<Zeroizing<Vec<u8>>, String> {
-  let first = prompt_passphrase_tty_line("Enter key passphrase: ")?;
-  let second = prompt_passphrase_tty_line("Confirm key passphrase: ")?;
+fn prompt_passphrase_tty_confirmed_with(enter_prompt: &str, confirm_prompt: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+  let first = prompt_passphrase_tty_line(enter_prompt)?;
+  let second = prompt_passphrase_tty_line(confirm_prompt)?;
   ensure(first.as_slice() == second.as_slice(), || "key passphrases do not match".to_owned())?;
   Ok(first)
+}
+fn prompt_passphrase_tty_confirmed() -> Result<Zeroizing<Vec<u8>>, String> {
+  prompt_passphrase_tty_confirmed_with("Enter key passphrase: ", "Confirm key passphrase: ")
 }
 fn read_passphrase_from_reader(reader: impl std::io::Read) -> Result<Zeroizing<Vec<u8>>, String> {
   let mut buf = Zeroizing::new(Vec::new());
@@ -405,26 +476,12 @@ fn decode_base64_secret_key(raw: &str) -> Option<Zeroizing<Vec<u8>>> {
   }
   None
 }
-fn peek_postcard_u16(buf: &[u8]) -> Result<u16, String> {
-  let (mut val, mut shift) = (0u16, 0u32);
-  for &b in buf.iter().take(3) {
-    if shift == 14 && b > 0x03 {
-      return Err("varint overflow".to_owned());
-    }
-    val |= u16::from(b & 0x7f) << shift;
-    if (b & 0x80) == 0 {
-      return Ok(val);
-    }
-    shift += 7;
-  }
-  Err("unexpected end of input".to_owned())
-}
 fn decode_secret_key_bytes_inner(buf: &[u8], source: &str, passphrase: Option<&[u8]>) -> Result<MlDsa65SecretKey, String> {
   ensure(buf.len() <= MAX_KEY_FILE_BYTES, || format!("secret key {source} exceeds maximum allowed size ({MAX_KEY_FILE_BYTES} bytes)"))?;
   if buf.len() == ML_DSA_65_SECRET_KEY_LEN {
     return MlDsa65SecretKey::try_from_slice(buf).map_err(|e| format!("invalid raw secret key: {e}"));
   }
-  let version = peek_postcard_u16(buf).map_err(|e| format!("invalid secret key envelope: {e}"))?;
+  let (version, _) = cordis_integrity::codec::decode_postcard_prefix_with_limits::<u16>(buf, 1).map_err(|e| format!("invalid secret key envelope: {e}"))?;
   match version {
     SECRET_KEY_FILE_VERSION => {
       let env: SecretKeyFileEnvelope = decode_postcard(buf).map_err(|e| format!("invalid secret key envelope: {e}"))?;
@@ -437,6 +494,95 @@ fn decode_secret_key_bytes_inner(buf: &[u8], source: &str, passphrase: Option<&[
       MlDsa65SecretKey::try_from_slice(&pt).map_err(|e| format!("invalid decrypted secret key: {e}"))
     }
     other => Err(format!("unsupported secret key version {other} in {source}")),
+  }
+}
+fn inspect_secret_key_bytes_inner(buf: &[u8], source: &str, passphrase: Option<&[u8]>) -> Result<KeyInspectOutput, String> {
+  ensure(buf.len() <= MAX_KEY_FILE_BYTES, || format!("secret key {source} exceeds maximum allowed size ({MAX_KEY_FILE_BYTES} bytes)"))?;
+  if buf.len() == ML_DSA_65_SECRET_KEY_LEN {
+    let sk = MlDsa65SecretKey::try_from_slice(buf).map_err(|e| format!("invalid raw secret key: {e}"))?;
+    return Ok(KeyInspectOutput {
+      source: source.to_owned(),
+      format: "raw".into(),
+      version: None,
+      encrypted: false,
+      key_id: Some(sk.key_id()),
+      kdf_mem_kib: None,
+      kdf_time_cost: None,
+      kdf_parallelism: None,
+    });
+  }
+  let (version, _) = cordis_integrity::codec::decode_postcard_prefix_with_limits::<u16>(buf, 1).map_err(|e| format!("invalid secret key envelope: {e}"))?;
+  match version {
+    SECRET_KEY_FILE_VERSION => {
+      let env: SecretKeyFileEnvelope = decode_postcard(buf).map_err(|e| format!("invalid secret key envelope: {e}"))?;
+      let sk = MlDsa65SecretKey::try_from_slice(&env.secret_key_bytes).map_err(|e| format!("invalid secret key: {e}"))?;
+      Ok(KeyInspectOutput {
+        source: source.to_owned(),
+        format: "v1".into(),
+        version: Some(SECRET_KEY_FILE_VERSION),
+        encrypted: false,
+        key_id: Some(sk.key_id()),
+        kdf_mem_kib: None,
+        kdf_time_cost: None,
+        kdf_parallelism: None,
+      })
+    }
+    SECRET_KEY_FILE_VERSION_V2 => {
+      let env: EncryptedSecretKeyFileEnvelope = decode_postcard(buf).map_err(|e| format!("invalid encrypted secret key envelope: {e}"))?;
+      let key_id = passphrase
+        .map(|pw| {
+          let pt = decrypt_secret_key_envelope(&env, pw)?;
+          MlDsa65SecretKey::try_from_slice(&pt).map(|sk| sk.key_id()).map_err(|e| format!("invalid decrypted secret key: {e}"))
+        })
+        .transpose()?;
+      Ok(KeyInspectOutput {
+        source: source.to_owned(),
+        format: "v2".into(),
+        version: Some(SECRET_KEY_FILE_VERSION_V2),
+        encrypted: true,
+        key_id,
+        kdf_mem_kib: Some(env.kdf_mem_kib),
+        kdf_time_cost: Some(env.kdf_time_cost),
+        kdf_parallelism: Some(env.kdf_parallelism),
+      })
+    }
+    other => Err(format!("unsupported secret key version {other} in {source}")),
+  }
+}
+fn inspect_secret_key_bytes(buf: &[u8], source: &str, passphrase: Option<&[u8]>, try_base64: bool) -> Result<KeyInspectOutput, String> {
+  match inspect_secret_key_bytes_inner(buf, source, passphrase) {
+    Ok(out) => Ok(out),
+    Err(primary_err) if try_base64 => {
+      if let Ok(text) = std::str::from_utf8(buf)
+        && let Some(decoded) = decode_base64_secret_key(text)
+      {
+        return inspect_secret_key_bytes_inner(&decoded, source, passphrase);
+      }
+      Err(primary_err)
+    }
+    Err(primary_err) => Err(primary_err),
+  }
+}
+fn read_secret_key_source_bytes(source: &SecretKeySource) -> Result<(Zeroizing<Vec<u8>>, String, bool), String> {
+  match source {
+    SecretKeySource::File(p) => {
+      let mut buf = Zeroizing::new(Vec::new());
+      open_secret_key_checked(p)?.take((MAX_KEY_FILE_BYTES + 1) as u64).read_to_end(&mut buf).map_err(|e| format!("read secret key {}: {e}", p.display()))?;
+      ensure(buf.len() <= MAX_KEY_FILE_BYTES, || format!("secret key {} exceeds maximum allowed size ({MAX_KEY_FILE_BYTES} bytes)", p.display()))?;
+      Ok((buf, p.display().to_string(), false))
+    }
+    SecretKeySource::Env(var) => {
+      let raw = Zeroizing::new(std::env::var(var).map_err(|_| format!("signing key environment variable `{var}` is not set"))?);
+      ensure(!raw.trim().is_empty(), || format!("signing key environment variable `{var}` is empty"))?;
+      let bytes = decode_base64_secret_key(&raw).unwrap_or_else(|| Zeroizing::new(raw.as_bytes().to_vec()));
+      Ok((bytes, format!("env:{var}"), false))
+    }
+    SecretKeySource::Stdin => {
+      let mut buf = Zeroizing::new(Vec::new());
+      std::io::stdin().lock().take((MAX_KEY_FILE_BYTES + 1) as u64).read_to_end(&mut buf).map_err(|e| format!("read secret key from stdin: {e}"))?;
+      ensure(!buf.is_empty(), || "stdin did not provide a secret key".to_owned())?;
+      Ok((buf, "stdin".to_owned(), true))
+    }
   }
 }
 pub fn load_secret_key_from_bytes(buf: &[u8], source: &str, passphrase: Option<&[u8]>) -> Result<MlDsa65SecretKey, String> {
@@ -732,4 +878,103 @@ pub fn run_verify_wasm(o: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String
   let mode = if o.manifest_path.is_some() { crate::wasm_host::ManifestCheckMode::Explicit } else { crate::wasm_host::ManifestCheckMode::Strict };
   crate::wasm_host::verify_wasm_bundle_envelope(&store, &wp, &bytes, &env, manifest.as_ref(), expected_name.as_deref(), mode).map_err(|e| format!("verify failed: {e}"))?;
   Ok(VerifyWasmOutput { wasm_path: wp, signature_path: sp, digest: env.body.artifact_digest, signer_key_id: env.key_id, plugin_name: env.body.plugin_name })
+}
+fn secret_key_source_label(source: &SecretKeySource) -> String {
+  match source {
+    SecretKeySource::File(p) => p.display().to_string(),
+    SecretKeySource::Env(var) => format!("env:{var}"),
+    SecretKeySource::Stdin => "stdin".to_owned(),
+  }
+}
+pub fn run_key_inspect_with_passphrase(o: &KeyInspectOptions, passphrase: Option<&[u8]>) -> Result<KeyInspectOutput, String> {
+  let src = resolve_secret_key_source(Some(o.secret_key_path.as_str()), o.key_env.as_deref())?;
+  let (bytes, label, try_b64) = read_secret_key_source_bytes(&src)?;
+  inspect_secret_key_bytes(&bytes, &label, passphrase, try_b64)
+}
+pub fn run_key_inspect(o: &KeyInspectOptions) -> Result<KeyInspectOutput, String> {
+  let src = resolve_secret_key_source(Some(o.secret_key_path.as_str()), o.key_env.as_deref())?;
+  ensure(!(matches!(src, SecretKeySource::Stdin) && o.password_stdin), || "cannot read both secret key (`--key -`) and passphrase (`--password-stdin`) from stdin".to_owned())?;
+  let pw = resolve_passphrase(o.password_stdin, None)?;
+  let (bytes, label, try_b64) = read_secret_key_source_bytes(&src)?;
+  inspect_secret_key_bytes(&bytes, &label, pw.as_deref().map(Vec::as_slice), try_b64)
+}
+fn export_public_key_output(source: String, sk: &MlDsa65SecretKey, out_path: Option<&str>, force: bool) -> Result<KeyPublicKeyOutput, String> {
+  let pk = sk.public_key();
+  let pk_b = pk.to_postcard().map_err(|e| format!("encode public key: {e}"))?;
+  let out = out_path.map(PathBuf::from);
+  if let Some(ref path) = out {
+    cordis_fs::write_file_atomic_nofollow(path, &pk_b, 0o644, "public key", force)?;
+  }
+  Ok(KeyPublicKeyOutput { source, out_path: out, key_id: pk.key_id(), public_key_base64: base64::engine::general_purpose::STANDARD.encode(&pk_b) })
+}
+pub fn run_key_public_key_with_passphrase(o: &KeyPublicKeyOptions, passphrase: Option<&[u8]>) -> Result<KeyPublicKeyOutput, String> {
+  let src = resolve_secret_key_source(Some(o.secret_key_path.as_str()), o.key_env.as_deref())?;
+  let sk = load_secret_key_from_source(&src, passphrase)?;
+  export_public_key_output(secret_key_source_label(&src), &sk, o.out_path.as_deref(), o.force)
+}
+pub fn run_key_public_key(o: &KeyPublicKeyOptions) -> Result<KeyPublicKeyOutput, String> {
+  let src = resolve_secret_key_source(Some(o.secret_key_path.as_str()), o.key_env.as_deref())?;
+  let sk = load_secret_key_with_password_stdin(&src, o.password_stdin)?;
+  export_public_key_output(secret_key_source_label(&src), &sk, o.out_path.as_deref(), o.force)
+}
+fn resolve_key_passwd_target(o: &KeyPasswdOptions, src: &SecretKeySource) -> Result<(PathBuf, bool), String> {
+  match (o.out_path.as_deref(), src) {
+    (Some(out), SecretKeySource::File(p)) => {
+      let out_p = PathBuf::from(out);
+      let in_place = out_p == *p;
+      Ok((out_p, in_place))
+    }
+    (Some(out), _) => Ok((PathBuf::from(out), false)),
+    (None, SecretKeySource::File(p)) => Ok((p.clone(), true)),
+    (None, _) => Err("`key passwd` requires `--out <path>` when reading key from stdin or `--key-env`".to_owned()),
+  }
+}
+fn rewrite_secret_key_v2(
+  bytes: &[u8], label: String, try_b64: bool, current_passphrase: Option<&[u8]>, new_passphrase: &[u8], (out_path, in_place): (PathBuf, bool), force: bool,
+) -> Result<KeyPasswdOutput, String> {
+  ensure(!new_passphrase.is_empty(), || "secret key passphrase cannot be empty".to_owned())?;
+  let meta = inspect_secret_key_bytes(bytes, &label, None, try_b64)?;
+  let sk = if try_b64 { load_secret_key_from_bytes(bytes, &label, current_passphrase)? } else { decode_secret_key_bytes_inner(bytes, &label, current_passphrase)? };
+  let raw_sk = Zeroizing::new(sk.try_to_bytes().map_err(|e| format!("encode secret key: {e}"))?.to_vec());
+  let env = encrypt_secret_key_envelope(&raw_sk, new_passphrase)?;
+  let encoded = Zeroizing::new(encode_postcard(&env).map_err(|e| format!("encode encrypted secret key: {e}"))?);
+  cordis_fs::write_file_atomic_nofollow(&out_path, &encoded, 0o600, "secret key", force || in_place)?;
+  Ok(KeyPasswdOutput { source: label, out_path, in_place, key_id: sk.key_id(), previous_version: meta.version, version: SECRET_KEY_FILE_VERSION_V2, encrypted: true })
+}
+pub fn run_key_passwd_with_passphrases(o: &KeyPasswdOptions, current_passphrase: Option<&[u8]>, new_passphrase: &[u8]) -> Result<KeyPasswdOutput, String> {
+  ensure(!(o.password_stdin && o.new_password_stdin), || "cannot use `--password-stdin` and `--new-password-stdin` together".to_owned())?;
+  let src = resolve_secret_key_source(Some(o.secret_key_path.as_str()), o.key_env.as_deref())?;
+  ensure(!(matches!(src, SecretKeySource::Stdin) && (o.password_stdin || o.new_password_stdin)), || "cannot read both secret key (`--key -`) and passphrase from stdin".to_owned())?;
+  let target = resolve_key_passwd_target(o, &src)?;
+  let (bytes, label, try_b64) = read_secret_key_source_bytes(&src)?;
+  rewrite_secret_key_v2(&bytes, label, try_b64, current_passphrase, new_passphrase, target, o.force)
+}
+pub fn run_key_passwd(o: &KeyPasswdOptions) -> Result<KeyPasswdOutput, String> {
+  ensure(!(o.password_stdin && o.new_password_stdin), || "cannot use `--password-stdin` and `--new-password-stdin` together".to_owned())?;
+  let src = resolve_secret_key_source(Some(o.secret_key_path.as_str()), o.key_env.as_deref())?;
+  ensure(!(matches!(src, SecretKeySource::Stdin) && (o.password_stdin || o.new_password_stdin)), || "cannot read both secret key (`--key -`) and passphrase from stdin".to_owned())?;
+  let target = resolve_key_passwd_target(o, &src)?;
+  let (bytes, label, try_b64) = read_secret_key_source_bytes(&src)?;
+  let meta = inspect_secret_key_bytes(&bytes, &label, None, try_b64)?;
+  let mut current_pw = resolve_passphrase(o.password_stdin, None)?;
+  if meta.encrypted && current_pw.is_none() && !o.password_stdin && !o.new_password_stdin && !matches!(src, SecretKeySource::Stdin) && is_interactive_tty() {
+    current_pw = Some(prompt_passphrase_tty_line("Enter current key passphrase: ")?);
+  }
+  let new_pw = if o.new_password_stdin {
+    read_passphrase_stdin()?
+  } else if let Some(env_pw) = std::env::var(NEW_KEY_PASSWORD_ENV).ok().filter(|s| !s.is_empty()) {
+    Zeroizing::new(env_pw.into_bytes())
+  } else if !o.password_stdin && !matches!(src, SecretKeySource::Stdin) && is_interactive_tty() {
+    prompt_passphrase_tty_confirmed_with("Enter new key passphrase: ", "Confirm new key passphrase: ")?
+  } else {
+    return Err(format!("`key passwd` requires a new passphrase via {NEW_KEY_PASSWORD_ENV} or `--new-password-stdin`"));
+  };
+  rewrite_secret_key_v2(&bytes, label, try_b64, current_pw.as_deref().map(Vec::as_slice), new_pw.as_slice(), target, o.force)
+}
+pub fn run_key(action: &KeyAction) -> Result<KeyCommandOutput, String> {
+  match action {
+    KeyAction::Inspect(o) => run_key_inspect(o).map(KeyCommandOutput::Inspect),
+    KeyAction::PublicKey(o) => run_key_public_key(o).map(KeyCommandOutput::PublicKey),
+    KeyAction::Passwd(o) => run_key_passwd(o).map(KeyCommandOutput::Passwd),
+  }
 }

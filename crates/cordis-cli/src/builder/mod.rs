@@ -366,7 +366,7 @@ pub fn validate_polyglot_plugin_source(spec: &ResolvedPluginBuild, steps: &[Vec<
       .map(|_| ())
   })
 }
-fn confine_rel_path(canon_base: &Path, rel_raw: &Path, display: &dyn std::fmt::Display, label: &str, err_path: &str) -> BuildResult<PathBuf> {
+fn confine_rel_path(canon_base: &Path, rel_raw: &Path, display: &dyn fmt::Display, label: &str, err_path: &str) -> BuildResult<PathBuf> {
   let pol = |reason: String| BuildError::Policy(PluginPolicyError { path: err_path.to_owned(), reason });
   let rel = normalize_confined_rel_path(rel_raw).filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| pol(format!("{label} `{display}` escapes project root")))?;
   let mut cur = canon_base.to_path_buf();
@@ -449,7 +449,7 @@ type PreparedBuildPlan = (Option<PathBuf>, Option<String>, Vec<ResolvedBuildStep
 pub async fn build_all_plugins_with_signing_and_env(
   specs: &[ResolvedPluginBuild], jobs: Option<usize>, cli_key: Option<Arc<MlDsa65SecretKey>>, env_map: Option<&BTreeMap<String, String>>,
 ) -> BuildSummary {
-  let sem = Arc::new(Semaphore::new(jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get())).max(1)));
+  let sem = Arc::new(Semaphore::new(jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, std::num::NonZero::get)).max(1)));
   let shared_env = env_map.map(|m| Arc::new(m.clone()));
   let hs: Vec<_> = specs
     .iter()

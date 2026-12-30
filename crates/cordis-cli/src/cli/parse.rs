@@ -244,6 +244,14 @@ pub fn show_command_list() -> String {
 pub(crate) const SUBCMD_GLOBAL_O: &[OptSpec] = &[ROOT_O[1], ROOT_O[2], ROOT_O[3], ROOT_O[4]];
 fn resolve_subcommand_help(spec: &CmdSpec, sub: &str) -> Option<(&'static str, String)> {
   match (spec.name, sub) {
+    ("key", "inspect") => Some(("Inspect a secret key envelope version, encryption status, and key ID", "cordis key inspect [path] [--key <sk> | --key-env [var]] [--password-stdin] [--json]".into())),
+    ("key", "public-key") => {
+      Some(("Derive and export the ML-DSA-65 public key from a secret key", "cordis key public-key [path] [--key <sk> | --key-env [var]] [--password-stdin] [--out <pk>] [--force] [--json]".into()))
+    }
+    ("key", "passwd") => Some((
+      "Encrypt a v1 secret key or rotate the passphrase of a v2 secret key",
+      "cordis key passwd [path] [--key <sk> | --key-env [var]] [--password-stdin | --new-password-stdin] [--out <sk>] [--force] [--json]".into(),
+    )),
     ("trust", "inspect") => Some(("Inspect active keys, roles, validity windows, and revocations in a trust store", "cordis trust inspect <store> [--json]".into())),
     ("trust", "init") => Some(("Initialize a new ML-DSA-65 postcard trust store", "cordis trust init <store> [--public-key <pk>] [--role <role>] [--force] [--json]".into())),
     ("trust", "add") => {

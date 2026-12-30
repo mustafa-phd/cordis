@@ -1,10 +1,11 @@
 use crate::common::{TestProject, VALID_COMPONENT_WASM, assert_err_contains, ps, sv};
 use cordis_cli::{
-  CliAction, DEFAULT_SIGNING_KEY_ENV, EncryptedSecretKeyFileEnvelope, KeygenOptions, KeygenRole, SECRET_KEY_FILE_VERSION, SECRET_KEY_FILE_VERSION_V2, SecretKeyFileEnvelope, SecretKeySource,
-  SignWasmOptions, TrustAction, TrustAddOptions, TrustApplyOptions, TrustInitOptions, TrustInspectOptions, TrustRevokeOptions, TrustRotateOptions, VerifyLedgerOptions, VerifyWasmOptions,
-  WorkerConfig, decode_postcard, decrypt_secret_key_envelope, encode_postcard, encrypt_secret_key_envelope, load_secret_key, load_secret_key_from_bytes, load_secret_key_from_source, parse_args,
-  parse_key_roles, run_keygen, run_keygen_with_passphrase, run_sign_ledger_with_key, run_sign_wasm_with_key, run_trust, run_trust_add, run_trust_apply, run_trust_init, run_trust_inspect,
-  run_trust_revoke, run_trust_rotate, run_verify_ledger, run_verify_wasm, show_command_help,
+  CliAction, DEFAULT_SIGNING_KEY_ENV, EncryptedSecretKeyFileEnvelope, KeyAction, KeyInspectOptions, KeyPasswdOptions, KeyPublicKeyOptions, KeygenOptions, KeygenRole, NEW_KEY_PASSWORD_ENV,
+  SECRET_KEY_FILE_VERSION, SECRET_KEY_FILE_VERSION_V2, SecretKeyFileEnvelope, SecretKeySource, Shell, SignWasmOptions, TrustAction, TrustAddOptions, TrustApplyOptions, TrustInitOptions,
+  TrustInspectOptions, TrustRevokeOptions, TrustRotateOptions, VerifyLedgerOptions, VerifyWasmOptions, WorkerConfig, decode_postcard, decrypt_secret_key_envelope, encode_postcard,
+  encrypt_secret_key_envelope, generate_completions, load_secret_key, load_secret_key_from_bytes, load_secret_key_from_source, parse_args, parse_key_roles, run_key_inspect_with_passphrase,
+  run_key_passwd_with_passphrases, run_key_public_key_with_passphrase, run_keygen, run_keygen_with_passphrase, run_sign_ledger_with_key, run_sign_wasm_with_key, run_trust, run_trust_add,
+  run_trust_apply, run_trust_init, run_trust_inspect, run_trust_revoke, run_trust_rotate, run_verify_ledger, run_verify_wasm, show_command_help,
 };
 use cordis_integrity::{IntegrityLedger, KeyRoles, MlDsa65Keypair, TrustStore, blake3_hash};
 #[cfg(feature = "builder")]
@@ -733,4 +734,283 @@ fn trust_rotate_rejects_password_stdin_with_stdin_secret_key() {
 
   // Both --root-key - and --new-root-key - without --password-stdin
   assert_err_contains(run_trust_rotate(&make_opts("-", "-", false)), "cannot read both `--root-key` and `--new-root-key` from stdin");
+}
+
+#[test]
+fn cli_parses_key_subcommands_help_completions_and_rejects_invalid_flags() {
+  let parse = |xs: &[&str]| parse_args(&sv(xs), WorkerConfig::default());
+
+  // key inspect (positional, --key, --key-env, --password-stdin, --json)
+  assert!(matches!(
+    parse(&["key", "inspect", "my.sk", "--json"]).unwrap(),
+    CliAction::Key(KeyAction::Inspect(o)) if o.secret_key_path == "my.sk" && o.key_env.is_none() && o.json
+  ));
+  assert!(matches!(
+    parse(&["key", "inspect", "--key", "my.sk", "--password-stdin"]).unwrap(),
+    CliAction::Key(KeyAction::Inspect(o)) if o.secret_key_path == "my.sk" && o.password_stdin
+  ));
+  assert!(matches!(
+    parse(&["key", "inspect", "--key-env"]).unwrap(),
+    CliAction::Key(KeyAction::Inspect(o)) if o.secret_key_path.is_empty() && o.key_env.as_deref() == Some(DEFAULT_SIGNING_KEY_ENV)
+  ));
+
+  // key public-key
+  assert!(matches!(
+    parse(&["key", "public-key", "my.sk", "--out", "my.pk", "--force", "--json"]).unwrap(),
+    CliAction::Key(KeyAction::PublicKey(o)) if o.secret_key_path == "my.sk" && o.out_path.as_deref() == Some("my.pk") && o.force && o.json
+  ));
+
+  // key passwd
+  assert!(matches!(
+    parse(&["key", "passwd", "my.sk", "--new-password-stdin"]).unwrap(),
+    CliAction::Key(KeyAction::Passwd(o)) if o.secret_key_path == "my.sk" && o.new_password_stdin && !o.password_stdin && o.out_path.is_none()
+  ));
+  assert!(matches!(
+    parse(&["key", "passwd", "--key-env", "CI_SK", "--out", "rot.sk", "--force"]).unwrap(),
+    CliAction::Key(KeyAction::Passwd(o)) if o.key_env.as_deref() == Some("CI_SK") && o.out_path.as_deref() == Some("rot.sk") && o.force
+  ));
+  assert!(matches!(
+    parse(&["key", "passwd", "--key", "-", "--out", "rot.sk"]).unwrap(),
+    CliAction::Key(KeyAction::Passwd(o)) if o.secret_key_path == "-" && o.out_path.as_deref() == Some("rot.sk")
+  ));
+
+  // Invalid flag combinations
+  assert_err_contains(parse(&["key", "inspect", "a.sk", "--key", "b.sk"]), "cannot specify both positional <path> and `--key`/`--key-env`");
+  assert_err_contains(parse(&["key", "inspect", "--key", "a.sk", "--key-env"]), "cannot use `--key` and `--key-env` together");
+  assert_err_contains(parse(&["key", "inspect"]), "missing required secret key");
+  assert_err_contains(parse(&["key", "inspect", "--key", "-", "--password-stdin"]), "cannot use `--key -` and `--password-stdin` together");
+  assert_err_contains(parse(&["key", "passwd", "--key", "-", "--new-password-stdin", "--out", "o.sk"]), "cannot use `--key -` and `--new-password-stdin` together");
+  assert_err_contains(parse(&["key", "passwd", "a.sk", "--password-stdin", "--new-password-stdin"]), "cannot use `--password-stdin` and `--new-password-stdin` together");
+  assert_err_contains(parse(&["key", "inspect", "a.sk", "--new-password-stdin"]), "`--new-password-stdin` is only valid with `cordis key passwd`");
+  assert_err_contains(parse(&["key", "public-key", "a.sk", "--new-password-stdin"]), "`--new-password-stdin` is only valid with `cordis key passwd`");
+  assert_err_contains(parse(&["key", "passwd", "--key", "-"]), "`key passwd` requires `--out <path>` when reading key from stdin or `--key-env`");
+  assert_err_contains(parse(&["key", "passwd", "--key-env"]), "`key passwd` requires `--out <path>` when reading key from stdin or `--key-env`");
+  assert_err_contains(parse(&["key", "bogus", "a.sk"]), "unknown key subcommand");
+
+  // Help & shell completions
+  let key_help = show_command_help("key").expect("key help");
+  assert!(key_help.contains("inspect") && key_help.contains("public-key") && key_help.contains("passwd"), "{key_help}");
+  for sub in ["inspect", "public-key", "passwd"] {
+    let sub_help = show_command_help(&format!("key {sub}")).expect("key subcommand help");
+    assert!(sub_help.contains(&format!("cordis key {sub}")), "{sub_help}");
+  }
+  for sh in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
+    let script = generate_completions(sh);
+    assert!(script.contains("key") && script.contains("public-key") && script.contains("passwd"), "missing key completion for {sh}");
+  }
+}
+
+#[test]
+fn key_inspect_public_key_and_passwd_v1_upgrade_and_v2_rotation() {
+  let dir = TestProject::new("key-lifecycle");
+  let (sk_path, pk_path) = (dir.path().join("op.sk"), dir.path().join("op.pk"));
+
+  // 1. Generate plaintext v1 keypair
+  let kg = run_keygen(&KeygenOptions {
+    out_secret: ps(&sk_path),
+    out_public: ps(&pk_path),
+    role: KeygenRole::Operational,
+    out_trust_store: None,
+    encrypt: false,
+    password_stdin: false,
+    force: true,
+    json: false,
+  })
+  .unwrap();
+  assert!(!kg.encrypted);
+
+  // 2. Inspect v1 secret key
+  let insp_v1 = run_key_inspect_with_passphrase(&KeyInspectOptions { secret_key_path: ps(&sk_path), key_env: None, password_stdin: false, json: false }, None).unwrap();
+  assert_eq!((insp_v1.format.as_str(), insp_v1.version, insp_v1.encrypted, insp_v1.key_id), ("v1", Some(SECRET_KEY_FILE_VERSION), false, Some(kg.key_id)));
+  assert!(insp_v1.to_string().contains("Encrypted  : no") && insp_v1.to_string().contains(&kg.key_id.to_hex()));
+
+  // 3. Export public key (stdout base64 + --out file) and verify WASM signature
+  let pub_stdout =
+    run_key_public_key_with_passphrase(&KeyPublicKeyOptions { secret_key_path: ps(&sk_path), key_env: None, password_stdin: false, out_path: None, force: false, json: false }, None).unwrap();
+  assert_eq!(pub_stdout.key_id, kg.key_id);
+  assert!(!pub_stdout.public_key_base64.is_empty());
+  assert!(pub_stdout.to_string().contains(&pub_stdout.public_key_base64));
+
+  let exported_pk = dir.path().join("derived.pk");
+  let pub_out =
+    run_key_public_key_with_passphrase(&KeyPublicKeyOptions { secret_key_path: ps(&sk_path), key_env: None, password_stdin: false, out_path: Some(ps(&exported_pk)), force: false, json: false }, None)
+      .unwrap();
+  assert_eq!(pub_out.key_id, kg.key_id);
+  assert_eq!(std::fs::read(&exported_pk).unwrap(), std::fs::read(&pk_path).unwrap());
+  // Refuses overwrite without --force
+  assert_err_contains(
+    run_key_public_key_with_passphrase(&KeyPublicKeyOptions { secret_key_path: ps(&sk_path), key_env: None, password_stdin: false, out_path: Some(ps(&exported_pk)), force: false, json: false }, None),
+    "refusing to overwrite",
+  );
+
+  // Sign WASM and verify with derived public key
+  let wasm_path = dir.write_file("plug.wasm", VALID_COMPONENT_WASM);
+  let sk_loaded = load_secret_key(&sk_path).unwrap();
+  let sw = run_sign_wasm_with_key(
+    &SignWasmOptions {
+      wasm_path: ps(&wasm_path),
+      secret_key_path: String::new(),
+      key_env: None,
+      password_stdin: false,
+      out_path: None,
+      plugin_name: Some("plug".into()),
+      manifest_path: None,
+      json: false,
+    },
+    &sk_loaded,
+  )
+  .unwrap();
+  run_verify_wasm(&VerifyWasmOptions {
+    wasm_path: ps(&wasm_path),
+    sig_path: Some(ps(&sw.signature_path)),
+    trust_keys: vec![ps(&exported_pk)],
+    plugin_name: Some("plug".into()),
+    manifest_path: None,
+    json: false,
+  })
+  .unwrap();
+
+  // 4. Upgrade v1 -> v2 in place with `key passwd`
+  let pw1 = b"first-passphrase-2026!";
+  let upg = run_key_passwd_with_passphrases(
+    &KeyPasswdOptions { secret_key_path: ps(&sk_path), key_env: None, password_stdin: false, new_password_stdin: false, out_path: None, force: false, json: false },
+    None,
+    pw1,
+  )
+  .unwrap();
+  assert_eq!((upg.in_place, upg.key_id, upg.previous_version, upg.version, upg.encrypted), (true, kg.key_id, Some(SECRET_KEY_FILE_VERSION), SECRET_KEY_FILE_VERSION_V2, true));
+  assert!(upg.to_string().contains("v1 -> v2"));
+
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&sk_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "secret key must retain mode 0600 after v1->v2 upgrade");
+  }
+
+  let env1: EncryptedSecretKeyFileEnvelope = decode_postcard(&std::fs::read(&sk_path).unwrap()).unwrap();
+  assert_eq!(env1.version, SECRET_KEY_FILE_VERSION_V2);
+
+  // 5. Inspect v2 without passphrase (metadata only) and with passphrase (verifies key_id)
+  let insp_v2_locked = run_key_inspect_with_passphrase(&KeyInspectOptions { secret_key_path: ps(&sk_path), key_env: None, password_stdin: false, json: false }, None).unwrap();
+  assert_eq!((insp_v2_locked.format.as_str(), insp_v2_locked.version, insp_v2_locked.encrypted, insp_v2_locked.key_id), ("v2", Some(SECRET_KEY_FILE_VERSION_V2), true, None));
+  assert!(insp_v2_locked.kdf_mem_kib.is_some() && insp_v2_locked.kdf_time_cost.is_some() && insp_v2_locked.kdf_parallelism.is_some());
+
+  let insp_v2_unlocked = run_key_inspect_with_passphrase(&KeyInspectOptions { secret_key_path: ps(&sk_path), key_env: None, password_stdin: false, json: false }, Some(pw1)).unwrap();
+  assert_eq!(insp_v2_unlocked.key_id, Some(kg.key_id));
+
+  assert_err_contains(run_key_inspect_with_passphrase(&KeyInspectOptions { secret_key_path: ps(&sk_path), key_env: None, password_stdin: false, json: false }, Some(b"wrong-pw")), "failed to decrypt");
+
+  // 6. Rotate v2 passphrase in place (wrong current passphrase fails without corrupting file)
+  let before_rot = std::fs::read(&sk_path).unwrap();
+  assert_err_contains(
+    run_key_passwd_with_passphrases(
+      &KeyPasswdOptions { secret_key_path: ps(&sk_path), key_env: None, password_stdin: false, new_password_stdin: false, out_path: None, force: false, json: false },
+      Some(b"wrong-current-pw"),
+      b"second-passphrase-2026!",
+    ),
+    "failed to decrypt",
+  );
+  assert_eq!(std::fs::read(&sk_path).unwrap(), before_rot, "failed rotation must not corrupt key file");
+
+  let pw2 = b"second-passphrase-2026!";
+  let rot = run_key_passwd_with_passphrases(
+    &KeyPasswdOptions { secret_key_path: ps(&sk_path), key_env: None, password_stdin: false, new_password_stdin: false, out_path: None, force: false, json: false },
+    Some(pw1),
+    pw2,
+  )
+  .unwrap();
+  assert_eq!((rot.in_place, rot.key_id, rot.previous_version, rot.version, rot.encrypted), (true, kg.key_id, Some(SECRET_KEY_FILE_VERSION_V2), SECRET_KEY_FILE_VERSION_V2, true));
+
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&sk_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "secret key must retain mode 0600 after v2 rotation");
+  }
+
+  let env2: EncryptedSecretKeyFileEnvelope = decode_postcard(&std::fs::read(&sk_path).unwrap()).unwrap();
+  assert_ne!(env1.salt, env2.salt, "rotation must generate fresh salt");
+  assert_ne!(env1.nonce, env2.nonce, "rotation must generate fresh nonce");
+  assert_err_contains(load_secret_key_from_source(&SecretKeySource::File(sk_path.clone()), Some(pw1)), "failed to decrypt");
+  assert_eq!(load_secret_key_from_source(&SecretKeySource::File(sk_path.clone()), Some(pw2)).unwrap().key_id(), kg.key_id);
+
+  // 7. `key passwd --out` writes to a separate file and refuses overwrite without --force
+  let out_sk = dir.path().join("rotated-copy.sk");
+  let pw3 = b"third-passphrase-2026!";
+  let copy_res = run_key_passwd_with_passphrases(
+    &KeyPasswdOptions { secret_key_path: ps(&sk_path), key_env: None, password_stdin: false, new_password_stdin: false, out_path: Some(ps(&out_sk)), force: false, json: false },
+    Some(pw2),
+    pw3,
+  )
+  .unwrap();
+  assert!(!copy_res.in_place && copy_res.key_id == kg.key_id);
+  assert_eq!(load_secret_key_from_source(&SecretKeySource::File(out_sk.clone()), Some(pw3)).unwrap().key_id(), kg.key_id);
+  assert_err_contains(
+    run_key_passwd_with_passphrases(
+      &KeyPasswdOptions { secret_key_path: ps(&sk_path), key_env: None, password_stdin: false, new_password_stdin: false, out_path: Some(ps(&out_sk)), force: false, json: false },
+      Some(pw2),
+      pw3,
+    ),
+    "refusing to overwrite",
+  );
+  // Rejects --key - without --out at runtime too
+  assert_err_contains(
+    run_key_passwd_with_passphrases(
+      &KeyPasswdOptions { secret_key_path: "-".into(), key_env: None, password_stdin: false, new_password_stdin: false, out_path: None, force: false, json: false },
+      None,
+      pw3,
+    ),
+    "`key passwd` requires `--out <path>`",
+  );
+}
+
+#[cfg(feature = "builder")]
+#[test]
+fn cli_binary_key_inspect_public_key_and_passwd_e2e() {
+  use std::io::Write as _;
+  use std::process::{Command, Stdio};
+
+  let bin = env!("CARGO_BIN_EXE_cordis");
+  let dir = TestProject::new("cli-key-e2e");
+  let (sk_path, pk_path, derived_pk) = (dir.path().join("e2e.sk"), dir.path().join("e2e.pk"), dir.path().join("e2e-derived.pk"));
+
+  let kg = Command::new(bin).args(["keygen", "--out-secret", &ps(&sk_path), "--out-public", &ps(&pk_path), "--force"]).output().unwrap();
+  assert!(kg.status.success(), "keygen failed: {}", String::from_utf8_lossy(&kg.stderr));
+
+  // Upgrade v1 -> v2 via `--new-password-stdin`
+  let mut p_child = Command::new(bin).args(["key", "passwd", &ps(&sk_path), "--new-password-stdin", "--json"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+  p_child.stdin.take().unwrap().write_all(b"e2e-pw-one\n").unwrap();
+  let p_out = p_child.wait_with_output().unwrap();
+  assert!(p_out.status.success(), "key passwd failed: {}", String::from_utf8_lossy(&p_out.stderr));
+  let p_stdout = String::from_utf8(p_out.stdout).unwrap();
+  assert!(p_stdout.contains("\"version\": 2") && p_stdout.contains("\"encrypted\": true"), "{p_stdout}");
+
+  // Inspect v2 via CLI binary without passphrase, then with CORDIS_KEY_PASSWORD
+  let insp_locked = Command::new(bin).args(["key", "inspect", &ps(&sk_path), "--json"]).output().unwrap();
+  assert!(insp_locked.status.success(), "key inspect failed: {}", String::from_utf8_lossy(&insp_locked.stderr));
+  let insp_locked_s = String::from_utf8(insp_locked.stdout).unwrap();
+  assert!(insp_locked_s.contains("\"encrypted\": true") && insp_locked_s.contains("\"key_id\": null"), "{insp_locked_s}");
+
+  // Rotate passphrase via CORDIS_KEY_PASSWORD + CORDIS_NEW_KEY_PASSWORD
+  let rot_out = Command::new(bin).args(["key", "passwd", &ps(&sk_path), "--json"]).env("CORDIS_KEY_PASSWORD", "e2e-pw-one").env(NEW_KEY_PASSWORD_ENV, "e2e-pw-two").output().unwrap();
+  assert!(rot_out.status.success(), "key passwd rotate failed: {}", String::from_utf8_lossy(&rot_out.stderr));
+
+  // Derive public key using rotated passphrase
+  let pub_out = Command::new(bin).args(["key", "public-key", &ps(&sk_path), "--out", &ps(&derived_pk), "--json"]).env("CORDIS_KEY_PASSWORD", "e2e-pw-two").output().unwrap();
+  assert!(pub_out.status.success(), "key public-key failed: {}", String::from_utf8_lossy(&pub_out.stderr));
+  assert_eq!(std::fs::read(&derived_pk).unwrap(), std::fs::read(&pk_path).unwrap());
+}
+
+#[test]
+fn secret_key_envelope_rejects_malformed_varint_prefixes() {
+  // Empty input
+  assert_err_contains(load_secret_key_from_bytes(&[], "empty", None), "invalid secret key envelope:");
+  // Truncated varints (high continuation bit set without terminating byte)
+  assert_err_contains(load_secret_key_from_bytes(&[0x80], "trunc-1", None), "invalid secret key envelope:");
+  assert_err_contains(load_secret_key_from_bytes(&[0x80, 0x80], "trunc-2", None), "invalid secret key envelope:");
+  // Overflowing u16 varints (> 65535)
+  assert_err_contains(load_secret_key_from_bytes(&[0x80, 0x80, 0x04], "overflow-3", None), "invalid secret key envelope:");
+  assert_err_contains(load_secret_key_from_bytes(&[0xff, 0xff, 0x04], "overflow-3b", None), "invalid secret key envelope:");
+  assert_err_contains(load_secret_key_from_bytes(&[0x80, 0x80, 0x80, 0x01], "overflow-4", None), "invalid secret key envelope:");
 }

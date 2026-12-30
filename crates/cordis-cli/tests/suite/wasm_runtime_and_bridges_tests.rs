@@ -3730,9 +3730,9 @@ crate::common::mt_test!(unnamed_cli_wasm_manifest_preserves_capabilities_under_f
 #[tokio::test]
 async fn template_config_zero_render_timeout_maps_to_none_and_slot_resolver_propagates_errors() {
   // 1. render_options.render_timeout_ms = 0 maps to None (unlimited); positive value preserved.
-  let cfg_zero = cordis_cli::parse_template_config_value(&cfg_val!({ "render_options": { "render_timeout_ms": 0 } })).unwrap();
+  let cfg_zero = parse_template_config_value(&cfg_val!({ "render_options": { "render_timeout_ms": 0 } })).unwrap();
   assert_eq!(cfg_zero.render_options.render_timeout, None);
-  let cfg_pos = cordis_cli::parse_template_config_value(&cfg_val!({ "render_options": { "render_timeout_ms": 250 } })).unwrap();
+  let cfg_pos = parse_template_config_value(&cfg_val!({ "render_options": { "render_timeout_ms": 250 } })).unwrap();
   assert_eq!(cfg_pos.render_options.render_timeout, Some(Duration::from_millis(250)));
 
   // 2. SsrBridgeSlotResolver in NativeRuntime propagates failing WASM slot provider as Err (not Ok(None)).
@@ -3747,7 +3747,7 @@ async fn template_config_zero_render_timeout_maps_to_none_and_slot_resolver_prop
 
   // Register a slot provider backed by an event with no listener / failing handler so render_slot returns None.
   let caller = pcaller(99, &WasmResourceLimits::default());
-  let _reg: cordis_package_wasm::wire::services::ssr::RegisterSlotProviderResponse =
+  let _reg: RegisterSlotProviderResponse =
     rpc_ok(&ssr_rpc, &caller, "register_slot_provider", &RegisterSlotProviderRequest { slot_name: "broken_slot".into(), priority: 0, source: SlotProviderSource::Event("nonexistent:slot_ev".into()) })
       .await;
   assert!(resolver.has_provider_for("broken_slot"));

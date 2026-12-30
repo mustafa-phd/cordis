@@ -4,7 +4,7 @@ fn cmd_names(sp: &CmdSpec) -> impl Iterator<Item = &'static str> + '_ {
   std::iter::once(sp.name).chain(sp.aliases.iter().copied())
 }
 fn push_iter<'a>(out: &mut String, items: impl IntoIterator<Item = &'a str>, sep: &str) {
-  push_sep(out, items, sep, |o, s| o.push_str(s));
+  push_sep(out, items, sep, String::push_str);
 }
 fn push_no_squote(out: &mut String, s: &str) {
   s.split('\'').for_each(|p| out.push_str(p));

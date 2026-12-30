@@ -348,11 +348,11 @@ impl WasmHmr {
       Ok(v) => v,
       Err(msg) => return compile_err(&name, msg),
     };
-    let snaps = join_all(fibers.iter().map(|f| f.settle())).await;
+    let snaps = join_all(fibers.iter().map(cordis_core::Fiber::settle)).await;
     let (ids, msgs): (Vec<_>, Vec<_>) = fibers.iter().zip(snaps).filter(|(_, s)| !matches!(s, FiberSnapshot::Active)).map(|(f, s)| (f.id(), format!("fiber #{}: {s:?}", f.id()))).unzip();
     if !ids.is_empty() {
       let rest = comps.replace(&new_comp, e.component);
-      let _ = join_all(rest.iter().map(|f| f.settle())).await;
+      let _ = join_all(rest.iter().map(cordis_core::Fiber::settle)).await;
       return mk_err(&name, ReloadErrorPhase::SettleRollback, msgs.join("; "), ids);
     }
     _ = lock(&self.inner.plugins).get_mut(&key).map(|slot| {
