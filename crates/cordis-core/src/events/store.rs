@@ -1,5 +1,5 @@
 use super::{
-  dispatch::EventBus,
+  bus::EventBus,
   types::*,
   wildcard::{WildcardKey, WildcardRegistry},
 };
@@ -301,6 +301,16 @@ impl TopicBuckets {
 }
 pub(super) type TopicBucket = (u64, TopicBuckets);
 
+pub(super) fn pack_scope_tags(entries: &[Arc<HookEntry>]) -> (bool, Box<[ScopeTag]>) {
+  let all_unscoped = entries.iter().all(|h| h.global || h.scope.0.is_empty());
+  let scopes: Box<[ScopeTag]> = if all_unscoped {
+    Box::from([])
+  } else {
+    entries.iter().map(|h| if h.global || h.scope.0.is_empty() { (0, 0) } else { (h.scope.0.as_slice().len() as u32, *h.scope.0.as_slice().last().unwrap_or(&0)) }).collect()
+  };
+  (all_unscoped, scopes)
+}
+
 pub(super) enum MergedSyncStep<P> {
   Exact(TypedSyncEmit<P>),
   Wild,
@@ -332,12 +342,7 @@ impl WildSnapCache {
               _ => None,
             })
             .collect::<Option<Box<[_]>>>()?;
-          let all_unscoped = entries.iter().all(|h| h.global || h.scope.0.is_empty());
-          let scopes: Box<[ScopeTag]> = if all_unscoped {
-            Box::from([])
-          } else {
-            entries.iter().map(|h| if h.global || h.scope.0.is_empty() { (0, 0) } else { (h.scope.0.as_slice().len() as u32, *h.scope.0.as_slice().last().unwrap_or(&0)) }).collect()
-          };
+          let (all_unscoped, scopes) = pack_scope_tags(entries);
           Some(MergedSyncFast { steps, scopes, all_unscoped })
         })
         .flatten();
@@ -388,27 +393,8 @@ impl HookSnap {
     });
     table.downcast_ref::<SyncLeaseTable<P>>()?.as_deref().map(|arr| Arc::downgrade(&arr[shard]) as Weak<dyn Any + Send + Sync>)
   }
-  #[inline]
-  pub(super) fn with_wild_merged_sync<R>(&self, name: &str, wildcards: &WildcardRegistry, f: impl FnOnce(Option<&WildSnapCache>) -> R) -> R {
-    if !wildcards.has_any_for(true) {
-      return f(None);
-    }
-    let ep = wildcards.epoch_for(true);
-    if self.cold.clean_ep[0].load(Ordering::Acquire) == ep {
-      return f(None);
-    }
-    let wc_guard = self.cold.wild_cache.load();
-    if let Some(wc) = wc_guard.as_deref()
-      && wc.sync_ep == ep
-    {
-      return f(wc.sync_entries.is_some().then_some(wc));
-    }
-    drop(wc_guard);
-    let cached = self.compute_and_cache_wild_merged_snap(name, wildcards, true, 0, ep);
-    f(cached.as_deref().filter(|w| w.sync_entries.is_some()))
-  }
-  #[inline]
-  pub(super) fn with_wild_merged<R>(&self, name: &str, wildcards: &WildcardRegistry, sync_only: bool, f: impl FnOnce(Option<&Arc<[Arc<HookEntry>]>>) -> R) -> R {
+  #[inline(always)]
+  fn with_wild_cache<R>(&self, name: &str, wildcards: &WildcardRegistry, sync_only: bool, f: impl FnOnce(Option<&WildSnapCache>) -> R) -> R {
     if !wildcards.has_any_for(sync_only) {
       return f(None);
     }
@@ -417,15 +403,22 @@ impl HookSnap {
       return f(None);
     }
     let wc_guard = self.cold.wild_cache.load();
-    if let Some(wc) = wc_guard.as_deref() {
-      let (cached_ep, cached_entries) = if sync_only { (wc.sync_ep, &wc.sync_entries) } else { (wc.all_ep, &wc.all_entries) };
-      if cached_ep == ep {
-        return f(cached_entries.as_ref());
-      }
+    if let Some(wc) = wc_guard.as_deref()
+      && (if sync_only { wc.sync_ep } else { wc.all_ep }) == ep
+    {
+      return f(Some(wc));
     }
     drop(wc_guard);
     let cached = self.compute_and_cache_wild_merged_snap(name, wildcards, sync_only, mode, ep);
-    f(cached.as_deref().and_then(|w| if sync_only { w.sync_entries.as_ref() } else { w.all_entries.as_ref() }))
+    f(cached.as_deref())
+  }
+  #[inline]
+  pub(super) fn with_wild_merged_sync<R>(&self, name: &str, wildcards: &WildcardRegistry, f: impl FnOnce(Option<&WildSnapCache>) -> R) -> R {
+    self.with_wild_cache(name, wildcards, true, |wc| f(wc.filter(|w| w.sync_entries.is_some())))
+  }
+  #[inline]
+  pub(super) fn with_wild_merged<R>(&self, name: &str, wildcards: &WildcardRegistry, sync_only: bool, f: impl FnOnce(Option<&Arc<[Arc<HookEntry>]>>) -> R) -> R {
+    self.with_wild_cache(name, wildcards, sync_only, |wc| f(wc.and_then(|w| if sync_only { w.sync_entries.as_ref() } else { w.all_entries.as_ref() })))
   }
   #[cold]
   #[inline(never)]
@@ -457,12 +450,8 @@ pub(super) static EMPTY_HOOK_SLICE: LazyLock<Arc<[Arc<HookEntry>]>> = LazyLock::
 
 pub(super) fn build_hook_snap(topic: &'static str, by_prio: &TopicBuckets, shard_dispose_epoch: &AtomicU64) -> HookSnap {
   let (disp_ep, v) = (shard_dispose_epoch.load(Ordering::Acquire) & DISPOSE_EPOCH_MASK, by_prio.flatten());
-  let (ep, has_capped, all_unscoped) = (if v.iter().all(|h| h.is_alive()) { disp_ep } else { DISPOSE_EPOCH_MASK }, v.iter().any(|h| h.capped), v.iter().all(|h| h.global || h.scope.0.is_empty()));
-  let scopes: Box<[ScopeTag]> = if all_unscoped {
-    Box::from([])
-  } else {
-    v.iter().map(|h| if h.global || h.scope.0.is_empty() { (0, 0) } else { (h.scope.0.as_slice().len() as u32, *h.scope.0.as_slice().last().unwrap_or(&0)) }).collect()
-  };
+  let (ep, has_capped) = (if v.iter().all(|h| h.is_alive()) { disp_ep } else { DISPOSE_EPOCH_MASK }, v.iter().any(|h| h.capped));
+  let (all_unscoped, scopes) = pack_scope_tags(&v);
   let fast = (!v.is_empty() && !has_capped)
     .then(|| match &v[0].handler {
       HookHandler::Typed { pack, kind, .. } if v.iter().all(|h| h.payload_ty == v[0].payload_ty && h.handler.kind() == *kind) => pack(&v),
@@ -570,9 +559,9 @@ pub(super) fn bump_shard_version(atom: &AtomicU64, set_nonempty: Option<bool>) {
   _ = atom.try_update(Ordering::Release, Ordering::Relaxed, |v| {
     let next = (v & VERSION_MASK).wrapping_add(2) & VERSION_MASK;
     let flags = match set_nonempty {
-      Some(true) => (v & ALL_FLAG_BITS) | SHARD_NONEMPTY_BIT,
-      Some(false) => v & ALL_FLAG_BITS,
-      None => v & (ALL_FLAG_BITS | SHARD_NONEMPTY_BIT),
+      Some(true) => (v & TRACE_ACTIVE_BIT) | SHARD_NONEMPTY_BIT,
+      Some(false) => v & TRACE_ACTIVE_BIT,
+      None => v & (TRACE_ACTIVE_BIT | SHARD_NONEMPTY_BIT),
     };
     Some(flags | if next == 0 { 2 } else { next })
   });
@@ -601,9 +590,9 @@ impl EventShard {
   }
   pub(super) fn publish_fast_snap(&self, fast: Option<Arc<FastShard>>) -> Option<Arc<FastShard>> {
     match fast {
-      Some(fs) if (self.version.load(Ordering::SeqCst) & ALL_FLAG_BITS) == 0 => {
+      Some(fs) if (self.version.load(Ordering::SeqCst) & TRACE_ACTIVE_BIT) == 0 => {
         let old = self.fast_snap.swap(Some(fs));
-        if (self.version.load(Ordering::SeqCst) & ALL_FLAG_BITS) != 0 {
+        if (self.version.load(Ordering::SeqCst) & TRACE_ACTIVE_BIT) != 0 {
           drop(self.fast_snap.swap(None));
         }
         old
@@ -619,7 +608,7 @@ impl EventShard {
   pub(super) fn repopulate_fast_snap(&self) {
     let (old_fast, old_hooks) = {
       let st = lock(&self.state);
-      if self.fast_snap.load().is_some() || self.pending_inserts.load(Ordering::Acquire) || (self.version.load(Ordering::Acquire) & ALL_FLAG_BITS) != 0 {
+      if self.fast_snap.load().is_some() || self.pending_inserts.load(Ordering::Acquire) || (self.version.load(Ordering::Acquire) & TRACE_ACTIVE_BIT) != 0 {
         return;
       }
       let cur = self.snap.load();

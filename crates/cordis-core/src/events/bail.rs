@@ -1,5 +1,5 @@
 use super::{
-  dispatch::OnceGuard,
+  bus::OnceGuard,
   store::HookEntry,
   trace::{TraceAcc, TraceOutput},
   types::*,

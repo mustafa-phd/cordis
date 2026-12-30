@@ -9219,3 +9219,85 @@ async fn event_fast_slice_one_two_many_scoped_error_and_cascade_ordering() {
     d.dispose().await.unwrap();
   }
 }
+
+#[test]
+fn evt_tls_slot_clears_dropped_bus_weak_lease_on_drop_gen_sweep() {
+  cordis_core::event_key!(TlsDropEvA => "tls/drop_gen/a", SyncMode, u64);
+  cordis_core::event_key!(TlsDropEvB => "tls/drop_gen/b", SyncMode, u64);
+
+  // Keep a live bus warmed in EvtTlsSlot alongside a bus that will be dropped.
+  let live_bus = Context::new();
+  let live_hits = Arc::new(AtomicUsize::new(0));
+  let lh = Arc::clone(&live_hits);
+  let _d_live = live_bus
+    .on_default::<TlsDropEvA, _>(move |v| {
+      lh.fetch_add(*v as usize, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  // First emit materializes fast_snap; second populates EvtTlsSlot; third hits EvtTlsSlot.
+  live_bus.emit::<TlsDropEvA>(&1).unwrap();
+  live_bus.emit::<TlsDropEvA>(&2).unwrap();
+  live_bus.emit::<TlsDropEvA>(&3).unwrap();
+  assert_eq!(live_hits.load(Ordering::SeqCst), 6);
+
+  // Populate EvtTlsSlot with a short-lived bus, then drop it.
+  let sentinel_weak = {
+    let temp_bus = Context::new();
+    let sentinel = Arc::new(AtomicUsize::new(0));
+    let weak = Arc::downgrade(&sentinel);
+    let _d = temp_bus
+      .on_default::<TlsDropEvA, _>(move |v| {
+        sentinel.fetch_add(*v as usize, Ordering::SeqCst);
+        Ok(())
+      })
+      .unwrap();
+    for i in 1..=3u64 {
+      temp_bus.emit::<TlsDropEvA>(&i).unwrap();
+    }
+    weak
+  };
+  assert!(sentinel_weak.upgrade().is_none(), "dropped EventBus listener must release immediately");
+
+  // Emit a different event on a fresh bus to trigger emit_sync_tls_miss and sweep_dropped_sync_slots
+  // without colliding on the dropped bus's EvtTlsSlot hash bucket.
+  let sweep_bus = Context::new();
+  let sweep_hits = Arc::new(AtomicUsize::new(0));
+  let sh = Arc::clone(&sweep_hits);
+  let _d_sweep = sweep_bus
+    .on_default::<TlsDropEvB, _>(move |v| {
+      sh.fetch_add(*v as usize, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  sweep_bus.emit::<TlsDropEvB>(&10).unwrap();
+  sweep_bus.emit::<TlsDropEvB>(&20).unwrap();
+  assert_eq!(sweep_hits.load(Ordering::SeqCst), 30);
+
+  // Live bus's EvtTlsSlot entry must remain intact and dispatch accurately after the sweep.
+  live_bus.emit::<TlsDropEvA>(&4).unwrap();
+  assert_eq!(live_hits.load(Ordering::SeqCst), 10);
+
+  // Repeated create/populate/drop cycles across > EVT_TLS_SLOTS buses must never retain listeners
+  // or dispatch to stale buses.
+  let dropped_total = cnt_new();
+  for round in 0..96u64 {
+    {
+      let bus = Context::new();
+      let guard = DropCounter(Arc::clone(&dropped_total));
+      let seen = Arc::new(AtomicUsize::new(0));
+      let seen_c = Arc::clone(&seen);
+      let _d = bus
+        .on_default::<TlsDropEvA, _>(move |v| {
+          let _ = &guard;
+          seen_c.fetch_add(*v as usize, Ordering::SeqCst);
+          Ok(())
+        })
+        .unwrap();
+      bus.emit::<TlsDropEvA>(&1).unwrap();
+      bus.emit::<TlsDropEvA>(&2).unwrap();
+      assert_eq!(seen.load(Ordering::SeqCst), 3);
+    }
+    assert_eq!(dropped_total.load(Ordering::SeqCst), (round + 1) as usize);
+  }
+}

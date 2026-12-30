@@ -1,4 +1,4 @@
-use super::{dispatch::EventBus, store::*, types::*};
+use super::{bus::EventBus, store::*, types::*};
 use crate::{
   fiber::{Disposable, Fiber},
   utils::{FastSet, IdPath, hash_str_const, lock::lock},
