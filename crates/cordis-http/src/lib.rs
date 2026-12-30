@@ -197,7 +197,7 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       ("redirect", SchemaType::one_of(["follow", "error", "manual"]).optional(), None),
     ]
     .into_iter()
-    .fold(SchemaType::object(), |b, (k, ty, desc)| desc.into_iter().fold(b.field(k, ty, false), |b, d| b.with_description(d)));
+    .fold(SchemaType::object(), |b, (k, ty, desc)| desc.into_iter().fold(b.field(k, ty, false), cordis_spec::ObjectBuilder::with_description));
     let b = ["auto_decompress", "keep_alive"].into_iter().fold(b, |b, k| b.field(k, SchemaType::boolean().optional(), false));
     ["headers_timeout", "body_timeout", "max_redirects", "max_body_bytes", "max_decompression_ratio", "pool_idle_timeout", "pool_max_idle_per_host"]
       .into_iter()

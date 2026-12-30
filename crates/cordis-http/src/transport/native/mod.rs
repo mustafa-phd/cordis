@@ -215,9 +215,8 @@ impl NtexHttpTransport {
               if closed.load(Ordering::Acquire) {
                 break;
               }
-              let permit = match crate::select_either(Arc::clone(&sem).acquire_owned(), shut.as_mut()).await {
-                Ok(Ok(p)) => p,
-                _ => break,
+              let Ok(Ok(permit)) = crate::select_either(Arc::clone(&sem).acquire_owned(), shut.as_mut()).await else {
+                break;
               };
               let shut2 = shutdown_notify.notified();
               tokio::pin!(shut2);
@@ -226,12 +225,9 @@ impl NtexHttpTransport {
                 drop(permit);
                 break;
               }
-              let cmd = match crate::select_either(rx.recv(), shut2.as_mut()).await {
-                Ok(Some(cmd)) => cmd,
-                _ => {
-                  drop(permit);
-                  break;
-                }
+              let Ok(Some(cmd)) = crate::select_either(rx.recv(), shut2.as_mut()).await else {
+                drop(permit);
+                break;
               };
               match cmd {
                 WorkerCmd::Fetch { url, init, header_replay, tls, tls_digest, reply } => {

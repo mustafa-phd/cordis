@@ -27,7 +27,7 @@ percent-encoding = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["std"], optional = true }
 serde_urlencoded = { workspace = true }
-url = { workspace = true, features = ["serde"] }
+url = { workspace = true }
 zeroize = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

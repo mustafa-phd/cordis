@@ -108,10 +108,15 @@ mod native {
     cache: LruCache<DnsKey, (Arc<[SocketAddr]>, Instant)>,
     in_flight: HashMap<DnsKey, watch::Receiver<Option<DnsResult>>>,
   }
-  struct CleanupGuard(Arc<[Mutex<DnsState>; DNS_SHARDS]>, usize, DnsKey, bool);
+  struct CleanupGuard {
+    shards: Arc<[Mutex<DnsState>; DNS_SHARDS]>,
+    shard_idx: usize,
+    key: DnsKey,
+    armed: bool,
+  }
   impl Drop for CleanupGuard {
     fn drop(&mut self) {
-      self.3.then(|| self.0[self.1].lock().ok().and_then(|mut g| g.in_flight.remove(&self.2.as_ref() as &dyn DnsKeyLookup)));
+      self.armed.then(|| self.shards[self.shard_idx].lock().ok().and_then(|mut g| g.in_flight.remove(&self.key.as_ref() as &dyn DnsKeyLookup)));
     }
   }
 
@@ -222,7 +227,7 @@ mod native {
       if let Some((key, tx)) = lead {
         let (shards, backend, clock, ttl, sem, lookup_to) = (Arc::clone(&self.shards), self.backend.clone(), self.clock.clone(), self.ttl, Arc::clone(&self.semaphore), self.lookup_timeout);
         drop(tokio::spawn(async move {
-          let mut guard = CleanupGuard(Arc::clone(&shards), sidx, key.clone(), true);
+          let mut guard = CleanupGuard { shards: Arc::clone(&shards), shard_idx: sidx, key: key.clone(), armed: true };
           let deadline = tokio::time::Instant::now() + lookup_to;
           let permit = match tokio::time::timeout_at(deadline, sem.acquire_owned()).await {
             Ok(Ok(p)) => p,
@@ -272,7 +277,7 @@ mod native {
           };
           if let Ok(mut g) = shards[sidx].lock() {
             g.in_flight.remove(&key.as_ref() as &dyn DnsKeyLookup);
-            guard.3 = false;
+            guard.armed = false;
             if let Ok(a) = result.as_ref()
               && ssrf_lb.is_none_or(|lb| !a.iter().any(|sa| is_blocked_ip(sa.ip(), lb)))
             {

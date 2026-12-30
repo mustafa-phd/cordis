@@ -1,6 +1,6 @@
 use super::connect::{HAPPY_EYEBALLS_DELAY, PreconnectGuard, connect_tcp_with_options, filter_addrs_for_local_address, happy_eyeballs_race, interleave_addrs};
 use super::errors::{classify_client_error, classify_dns_error, classify_io_error, classify_payload_error, classify_ssrf_error, net_err};
-use super::pool::{AuthorityKeyRef, ClientPoolKeyRef, PoolKeyBase, TcpSocketOptions, WorkerEnv, build_dedicated_client, get_or_build_client};
+use super::pool::{AuthorityKeyRef, ClientPoolKeyRef, PoolKeyBase, PoolTarget, TcpSocketOptions, WorkerEnv, build_dedicated_client, get_or_build_client};
 use crate::body::{HttpResponse, HttpVersion, RequestBody, ResponseBody, TrailersFuture, bytes_to_native, native_to_bytes, ready_trailers};
 use crate::proxy::ProxyScheme;
 use crate::security::{SSRF_BLOCKED_PREFIX, is_blocked_ip};
@@ -119,7 +119,7 @@ pub(super) async fn execute_fetch(
     };
     if !init.headers.is_empty() {
       let map = init.headers.as_ntex();
-      cordis_integrity::validate_authority_and_host(None, map.get_all(&HOST).map(|v| v.as_bytes())).map_err(|msg| HttpError::config_error(format!("invalid HTTP header 'host': {msg}")))?;
+      cordis_integrity::validate_authority_and_host(None, map.get_all(&HOST).map(HeaderValue::as_bytes)).map_err(|msg| HttpError::config_error(format!("invalid HTTP header 'host': {msg}")))?;
       let te = map.get_all(&TRANSFER_ENCODING).try_fold(0usize, |n, v| {
         ensure!(v.as_bytes().is_ascii(), HttpError::config_error("invalid Transfer-Encoding request header"));
         (ensure!(n == 0 && trim_ows(v.as_bytes()).eq_ignore_ascii_case(b"chunked"), HttpError::config_error("unsupported Transfer-Encoding request header")), Ok(n + 1)).1
@@ -146,21 +146,22 @@ pub(super) async fn execute_fetch(
     let (idle_secs, max_idle_per_host) = if no_ka { (0, 0) } else { (eff_idle_ms.div_ceil(1000).clamp(1, u16::MAX as u64) as u16, eff_max_idle) };
     let connect_timeout = init.connect_timeout.filter(|&ms| ms > 0).or_else(|| init.headers_timeout.filter(|&ms| ms > 0));
     let key_tls = if init.proxy.as_ref().is_some_and(|p| !is_https && !p.is_https()) { None } else { tls_digest };
-    let base = PoolKeyBase(
-      key_tls,
-      init.http_version,
-      no_ka,
+    let base = PoolKeyBase {
+      tls_digest: key_tls,
+      http_version: init.http_version,
+      no_keep_alive: no_ka,
       idle_secs,
       max_idle_per_host,
-      init.block_private_ips,
-      init.allow_loopback,
+      block_private_ips: init.block_private_ips,
+      allow_loopback: init.allow_loopback,
       connect_timeout,
-      if init.block_private_ips { active_dns.generation() } else { 0 },
+      dns_generation: if init.block_private_ips { active_dns.generation() } else { 0 },
       dns_resolver_id,
       tcp_opts,
-    );
-    let key_target = init.proxy.as_ref().map(|p| (is_https, p.scheme, AsciiStr(p.host.as_str()), p.port, resolved_proxy_addrs.as_deref(), p.auth_digest()));
-    let shared_pool_key = ClientPoolKeyRef(base, key_target, None, init.unix_socket.as_deref());
+    };
+    let key_target =
+      init.proxy.as_ref().map(|p| PoolTarget { is_https, scheme: p.scheme, host: AsciiStr(p.host.as_str()), port: p.port, addrs: resolved_proxy_addrs.as_deref(), auth_digest: p.auth_digest() });
+    let shared_pool_key = ClientPoolKeyRef { base, target: key_target, isolation: None, unix_socket: init.unix_socket.as_deref() };
     let proxy_auth = init.proxy.as_ref().filter(|p| !is_https && !p.is_socks() && !init.headers.as_ntex().contains_key(&PROXY_AUTHORIZATION)).and_then(|p| p.authorization.as_deref());
     let req_timeout = init.headers_timeout.filter(|&ms| ms > 0);
     let can_retry_stale = matches!(method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS | Method::TRACE) && init.body.is_replayable() && !wants_close && !is_https;
@@ -262,7 +263,7 @@ pub(super) async fn execute_fetch(
       dl.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).map(|rem| Some((rem, ms))).ok_or_else(|| HttpError::timeout(init.method.as_ref(), &sanitize_parsed_url(&url), ms))
     };
     let mut _preconnect_guard = None;
-    let auth_key = AuthorityKeyRef(shared_pool_key, is_https, AsciiStr(target_host), target_port);
+    let auth_key = AuthorityKeyRef { pool: shared_pool_key, is_https, host: AsciiStr(target_host), port: target_port };
     if init.proxy.is_none()
       && let Some(addrs) = resolved_pinned.as_ref().filter(|v| v.len() > 1)
     {
@@ -309,8 +310,8 @@ pub(super) async fn execute_fetch(
     for idx in 0..addr_count {
       let (attempt_to, addr, is_last) = (remaining_to()?, resolved_pinned.as_ref().map(|v| v[idx]), idx + 1 == addr_count);
       winning_addr = addr;
-      let isolation = if no_ka { None } else { env.authority_targets.borrow_mut().resolve(AuthorityKeyRef(shared_pool_key, is_https, AsciiStr(target_host), target_port), addr, ka_lifetime) };
-      let pool_key = ClientPoolKeyRef(shared_pool_key.0, shared_pool_key.1, isolation, shared_pool_key.3);
+      let isolation = if no_ka { None } else { env.authority_targets.borrow_mut().resolve(auth_key, addr, ka_lifetime) };
+      let pool_key = ClientPoolKeyRef { isolation, ..shared_pool_key };
       let client = match &pending_req_trailers {
         Some(slot) => build_dedicated_client(&env, &init, pool_key, &tls, Rc::clone(slot)),
         None => get_or_build_client(&env, &init, pool_key, &tls),
@@ -341,7 +342,7 @@ pub(super) async fn execute_fetch(
       let is_fallback_connect_err = |e: &ClientError| match e {
         ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io_e))) => {
           #[cfg(feature = "tls")]
-          if io_e.get_ref().is_some_and(|inner| inner.is::<rustls::Error>()) {
+          if io_e.get_ref().is_some_and(<dyn std::error::Error + Send + Sync + 'static>::is::<rustls::Error>) {
             return false;
           }
           !io_e.get_ref().is_some_and(|inner| inner.is::<crate::transport::proxy_wire::WireTypedError>() || inner.is::<HttpError>())

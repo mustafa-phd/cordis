@@ -32,48 +32,93 @@ impl TcpSocketOptions {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct PoolKeyBase(
-  pub(super) Option<[u8; 32]>,
-  pub(super) HttpVersionPolicy,
-  pub(super) bool,
-  pub(super) u16,
-  pub(super) usize,
-  pub(super) bool,
-  pub(super) bool,
-  pub(super) Option<u64>,
-  pub(super) u64,
-  pub(super) u64,
-  pub(super) TcpSocketOptions,
-);
-pub(super) type PoolTarget<S, A> = Option<(bool, ProxyScheme, S, u16, Option<A>, Option<[u8; 32]>)>;
+pub(super) struct PoolKeyBase {
+  pub(super) tls_digest: Option<[u8; 32]>,
+  pub(super) http_version: HttpVersionPolicy,
+  pub(super) no_keep_alive: bool,
+  pub(super) idle_secs: u16,
+  pub(super) max_idle_per_host: usize,
+  pub(super) block_private_ips: bool,
+  pub(super) allow_loopback: bool,
+  pub(super) connect_timeout: Option<u64>,
+  pub(super) dns_generation: u64,
+  pub(super) dns_resolver_id: u64,
+  pub(super) tcp_opts: TcpSocketOptions,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct PoolTarget<S, A> {
+  pub(super) is_https: bool,
+  pub(super) scheme: ProxyScheme,
+  pub(super) host: S,
+  pub(super) port: u16,
+  pub(super) addrs: Option<A>,
+  pub(super) auth_digest: Option<[u8; 32]>,
+}
 pub(super) type PoolIsolation = Option<Option<SocketAddr>>;
 #[derive(Debug, Clone)]
-pub(super) struct ClientPoolKey(PoolKeyBase, PoolTarget<String, Box<[SocketAddr]>>, PoolIsolation, Option<String>);
+pub(super) struct ClientPoolKey {
+  base: PoolKeyBase,
+  target: Option<PoolTarget<String, Box<[SocketAddr]>>>,
+  isolation: PoolIsolation,
+  unix_socket: Option<String>,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct ClientPoolKeyRef<'a>(pub(super) PoolKeyBase, pub(super) PoolTarget<AsciiStr<'a>, &'a [SocketAddr]>, pub(super) PoolIsolation, pub(super) Option<&'a str>);
+pub(super) struct ClientPoolKeyRef<'a> {
+  pub(super) base: PoolKeyBase,
+  pub(super) target: Option<PoolTarget<AsciiStr<'a>, &'a [SocketAddr]>>,
+  pub(super) isolation: PoolIsolation,
+  pub(super) unix_socket: Option<&'a str>,
+}
 impl ClientPoolKeyRef<'_> {
   fn to_owned(self) -> ClientPoolKey {
-    ClientPoolKey(self.0, self.1.map(|(a, b, h, p, pa, au)| (a, b, h.0.to_ascii_lowercase(), p, pa.map(|s| s.to_vec().into_boxed_slice()), au)), self.2, self.3.map(str::to_owned))
+    ClientPoolKey {
+      base: self.base,
+      target: self.target.map(|t| PoolTarget {
+        is_https: t.is_https,
+        scheme: t.scheme,
+        host: t.host.0.to_ascii_lowercase(),
+        port: t.port,
+        addrs: t.addrs.map(|s| s.to_vec().into_boxed_slice()),
+        auth_digest: t.auth_digest,
+      }),
+      isolation: self.isolation,
+      unix_socket: self.unix_socket.map(str::to_owned),
+    }
   }
 }
 impl ClientPoolKey {
   fn as_ref(&self) -> ClientPoolKeyRef<'_> {
-    ClientPoolKeyRef(self.0, self.1.as_ref().map(|(a, b, h, p, pa, au)| (*a, *b, AsciiStr(h.as_str()), *p, pa.as_deref(), *au)), self.2, self.3.as_deref())
+    ClientPoolKeyRef {
+      base: self.base,
+      target: self.target.as_ref().map(|t| PoolTarget { is_https: t.is_https, scheme: t.scheme, host: AsciiStr(t.host.as_str()), port: t.port, addrs: t.addrs.as_deref(), auth_digest: t.auth_digest }),
+      isolation: self.isolation,
+      unix_socket: self.unix_socket.as_deref(),
+    }
   }
 }
 impl_key_lookup!(ClientPoolLookup, as_pool_ref, ClientPoolKey, ClientPoolKeyRef<'_>);
 #[derive(Debug, Clone)]
-struct AuthorityKey(ClientPoolKey, bool, String, u16);
+struct AuthorityKey {
+  pool: ClientPoolKey,
+  is_https: bool,
+  host: String,
+  port: u16,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct AuthorityKeyRef<'a>(pub(super) ClientPoolKeyRef<'a>, pub(super) bool, pub(super) AsciiStr<'a>, pub(super) u16);
+pub(super) struct AuthorityKeyRef<'a> {
+  pub(super) pool: ClientPoolKeyRef<'a>,
+  pub(super) is_https: bool,
+  pub(super) host: AsciiStr<'a>,
+  pub(super) port: u16,
+}
 impl AuthorityKeyRef<'_> {
   fn to_owned(self) -> AuthorityKey {
-    AuthorityKey(self.0.to_owned(), self.1, self.2.0.to_ascii_lowercase(), self.3)
+    AuthorityKey { pool: self.pool.to_owned(), is_https: self.is_https, host: self.host.0.to_ascii_lowercase(), port: self.port }
   }
 }
 impl AuthorityKey {
   fn as_ref(&self) -> AuthorityKeyRef<'_> {
-    AuthorityKeyRef(self.0.as_ref(), self.1, AsciiStr(self.2.as_str()), self.3)
+    AuthorityKeyRef { pool: self.pool.as_ref(), is_https: self.is_https, host: AsciiStr(self.host.as_str()), port: self.port }
   }
 }
 impl_key_lookup!(AuthorityLookup, as_auth_ref, AuthorityKey, AuthorityKeyRef<'_>);
@@ -250,7 +295,7 @@ impl WorkerEnv {
   }
 }
 fn build_client_for_key(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: Option<PendingReqTrailers>) -> Client {
-  let PoolKeyBase(_, http_version, no_ka, idle_secs, max_idle_per_host, bp, lb, connect_to, _, _, tcp_opts) = key.0;
+  let PoolKeyBase { http_version, no_keep_alive: no_ka, idle_secs, max_idle_per_host, block_private_ips: bp, allow_loopback: lb, connect_timeout: connect_to, tcp_opts, .. } = key.base;
   let lt = (bp && !no_ka && !env.pin_ttl.is_zero()).then(|| env.pin_ttl.as_secs().clamp(1, u16::MAX as u64) as u16);
   let cfg = |a, b| {
     let ka = if no_ka { 0 } else { lt.map_or(idle_secs, |l| idle_secs.min(l)) };
@@ -262,18 +307,18 @@ fn build_client_for_key(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef
   };
   let pbase = |p: &crate::proxy::ResolvedProxy, ph, pa: Option<&[SocketAddr]>| ProxyBase::new(p.host.clone(), pa.map(Arc::from), bp, ph, tls, tcp_opts);
   let trailers = (env.trailer_registry.clone(), req_trailers);
-  match (key.3, key.1, &init.proxy) {
+  match (key.unix_socket, key.target, &init.proxy) {
     #[cfg(unix)]
     (Some(uds_path), _, _) => build_ntex_client(UnixSocketConnector { path: uds_path.to_owned() }, tls, cfg("cordis-http-uds-noka", "cordis-http-uds"), connect_to, true, http_version, trailers),
-    (_, Some((_, scheme, _, _, pa, _)), Some(p)) if scheme.is_socks() => {
+    (_, Some(PoolTarget { scheme, addrs: pa, .. }), Some(p)) if scheme.is_socks() => {
       let conn = SocksProxyConnector { base: pbase(p, false, pa), scheme, auth: p.socks_auth_zeroizing(), sanitized: p.sanitized_url.clone(), allow_loopback: lb };
       build_ntex_client(conn, tls, cfg("cordis-http-proxy-socks-noka", "cordis-http-proxy-socks"), connect_to, true, http_version, trailers)
     }
-    (_, Some((true, scheme, _, _, pa, _)), Some(p)) => {
+    (_, Some(PoolTarget { is_https: true, scheme, addrs: pa, .. }), Some(p)) => {
       let conn = ProxyConnectConnector { base: pbase(p, scheme.is_https(), pa), auth: p.authorization.clone().map(zeroize::Zeroizing::new), sanitized: p.sanitized_url.clone() };
       build_ntex_client(conn, tls, cfg("cordis-http-proxy-connect-noka", "cordis-http-proxy-connect"), connect_to, true, http_version, trailers)
     }
-    (_, Some((false, scheme, _, _, pa, _)), Some(p)) => {
+    (_, Some(PoolTarget { is_https: false, scheme, addrs: pa, .. }), Some(p)) => {
       build_ntex_client(HttpProxyConnector(pbase(p, scheme.is_https(), pa)), tls, cfg("cordis-http-proxy-http-noka", "cordis-http-proxy-http"), connect_to, false, http_version, trailers)
     }
     _ => build_ntex_client(
