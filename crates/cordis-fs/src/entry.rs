@@ -161,6 +161,7 @@ pub struct WalkOptions {
   pub include_dirs: bool,
   pub contents_first: bool,
   pub max_entries: Option<usize>,
+  pub max_open: usize,
   pub exclude: Vec<String>,
   pub sort: bool,
   pub same_file_system: bool,
@@ -179,6 +180,7 @@ impl Default for WalkOptions {
       include_dirs: true,
       contents_first: false,
       max_entries: None,
+      max_open: 10,
       exclude: Vec::new(),
       sort: true,
       same_file_system: false,
@@ -189,6 +191,10 @@ impl Default for WalkOptions {
   }
 }
 impl WalkOptions {
+  pub fn max_open(mut self, max_open: usize) -> Self {
+    self.max_open = max_open.max(1);
+    self
+  }
   pub fn filter_entry<F>(mut self, f: F) -> Self
   where
     F: Fn(&WalkFilterEntry<'_>) -> bool + Send + Sync + 'static,
@@ -213,6 +219,7 @@ impl fmt::Debug for WalkOptions {
       .field("include_dirs", &self.include_dirs)
       .field("contents_first", &self.contents_first)
       .field("max_entries", &self.max_entries)
+      .field("max_open", &self.max_open)
       .field("exclude", &self.exclude)
       .field("sort", &self.sort)
       .field("same_file_system", &self.same_file_system)
@@ -237,6 +244,7 @@ impl PartialEq for WalkOptions {
       && self.include_dirs == other.include_dirs
       && self.contents_first == other.contents_first
       && self.max_entries == other.max_entries
+      && self.max_open == other.max_open
       && self.exclude == other.exclude
       && self.sort == other.sort
       && self.same_file_system == other.same_file_system
