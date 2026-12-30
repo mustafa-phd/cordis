@@ -91,6 +91,7 @@ pub const SECRET_KEY_FILE_VERSION: u16 = 1;
 pub const SECRET_KEY_FILE_VERSION_V2: u16 = 2;
 pub const DEFAULT_SIGNING_KEY_ENV: &str = "CORDIS_SIGNING_KEY";
 pub const DEFAULT_KEY_PASSWORD_ENV: &str = "CORDIS_KEY_PASSWORD";
+pub const NEW_KEY_PASSWORD_ENV: &str = "CORDIS_NEW_KEY_PASSWORD";
 pub const DEFAULT_MAX_PENDING: usize = 256;
 pub const DEFAULT_CHANNEL_CAPACITY: usize = 256;
 pub const HMR_RELOAD_ROUTE: &str = "/hmr/reload";

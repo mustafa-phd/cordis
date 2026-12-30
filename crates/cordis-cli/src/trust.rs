@@ -1,6 +1,6 @@
 use crate::cli::{TrustAction, TrustAddOptions, TrustApplyOptions, TrustInitOptions, TrustInspectOptions, TrustRevokeOptions, TrustRotateOptions};
-use crate::signing::{SecretKeySource, load_secret_key_with_password_stdin, resolve_secret_key_source};
-use crate::{DEFAULT_KEY_PASSWORD_ENV, ensure, read_bounded_bytes};
+use crate::signing::{SecretKeySource, load_secret_key_with_password_stdin, resolve_secret_key_source, ser_blake3_hex, ser_opt_blake3_hex};
+use crate::{DEFAULT_KEY_PASSWORD_ENV, NEW_KEY_PASSWORD_ENV, ensure, read_bounded_bytes};
 use cordis_integrity::{Blake3Hash, KeyRoles, ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, PostcardCodec as _, TrustStore, TrustStoreUpdate, Zeroizing};
 use cordis_package_wasm::parse_blake3_hex;
 use serde::Serialize;
@@ -9,17 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_UPDATE_TTL_SECS: u64 = 30 * 24 * 60 * 60;
-const NEW_KEY_PASSWORD_ENV: &str = "CORDIS_NEW_KEY_PASSWORD";
 
-fn ser_blake3_hex<S: serde::Serializer>(hash: &Blake3Hash, s: S) -> Result<S::Ok, S::Error> {
-  s.serialize_str(&hash.to_hex())
-}
-fn ser_opt_blake3_hex<S: serde::Serializer>(hash: &Option<Blake3Hash>, s: S) -> Result<S::Ok, S::Error> {
-  match hash {
-    Some(h) => s.serialize_str(&h.to_hex()),
-    None => s.serialize_none(),
-  }
-}
 fn ser_blake3_hex_vec<S: serde::Serializer>(hashes: &[Blake3Hash], s: S) -> Result<S::Ok, S::Error> {
   use serde::ser::SerializeSeq;
   let mut seq = s.serialize_seq(Some(hashes.len()))?;
@@ -299,6 +289,47 @@ fn next_store_version(store: &TrustStore) -> Result<u64, String> {
   store.version().checked_add(1).ok_or_else(|| format!("trust store version {} overflow", store.version()))
 }
 
+fn finalize_signed_trust_update(
+  (action, err_label): (&str, &str), store_path: PathBuf, store: &mut TrustStore, target_key_id: Blake3Hash, out_path: Option<&str>, explicit_expires_at: Option<u64>,
+  sign: impl FnOnce(u64, u64) -> Result<cordis_integrity::SignedTrustStoreUpdate, cordis_integrity::IntegrityError>,
+) -> Result<TrustUpdateOutput, String> {
+  let now = now_unix_secs()?;
+  let next_version = next_store_version(store)?;
+  let expires_at = resolve_expires_at(explicit_expires_at, now)?;
+  let update = sign(next_version, expires_at).map_err(|e| format!("sign {err_label}: {e}"))?;
+  let signer_key_id = Some(update.key_id);
+  let counter_signer_key_id = update.body.counter_signature.as_ref().map(|c| c.key_id);
+  store.apply_signed_update_at(&update, now).map_err(|e| format!("apply {err_label}: {e}"))?;
+  if let Some(out) = out_path {
+    let out_path = PathBuf::from(out);
+    write_signed_update_atomic(&out_path, &update)?;
+    Ok(TrustUpdateOutput {
+      action: action.into(),
+      store_path,
+      out_path: Some(out_path),
+      applied: false,
+      version: next_version,
+      expires_at: Some(expires_at),
+      target_key_id: Some(target_key_id),
+      signer_key_id,
+      counter_signer_key_id,
+    })
+  } else {
+    write_trust_store_atomic(&store_path, store, true)?;
+    Ok(TrustUpdateOutput {
+      action: action.into(),
+      store_path,
+      out_path: None,
+      applied: true,
+      version: store.version(),
+      expires_at: Some(expires_at),
+      target_key_id: Some(target_key_id),
+      signer_key_id,
+      counter_signer_key_id,
+    })
+  }
+}
+
 pub fn run_trust_add(o: &TrustAddOptions) -> Result<TrustUpdateOutput, String> {
   let store_path = PathBuf::from(&o.store_path);
   let mut store = load_store_file(&store_path)?;
@@ -331,40 +362,7 @@ pub fn run_trust_add(o: &TrustAddOptions) -> Result<TrustUpdateOutput, String> {
 
   let src = resolve_secret_key_source(o.root_key_path.as_deref(), o.key_env.as_deref())?;
   let root_sk = load_secret_key_with_password_stdin(&src, o.password_stdin)?;
-  let now = now_unix_secs()?;
-  let next_version = next_store_version(&store)?;
-  let expires_at = resolve_expires_at(o.expires_at, now)?;
-  let update = TrustStoreUpdate::sign(&root_sk, next_version, expires_at, next_store).map_err(|e| format!("sign trust store update: {e}"))?;
-  let signer_key_id = Some(update.key_id);
-  store.apply_signed_update_at(&update, now).map_err(|e| format!("apply trust store update: {e}"))?;
-  if let Some(out) = o.out_path.as_deref() {
-    let out_path = PathBuf::from(out);
-    write_signed_update_atomic(&out_path, &update)?;
-    Ok(TrustUpdateOutput {
-      action: "add".into(),
-      store_path,
-      out_path: Some(out_path),
-      applied: false,
-      version: next_version,
-      expires_at: Some(expires_at),
-      target_key_id: Some(key_id),
-      signer_key_id,
-      counter_signer_key_id: None,
-    })
-  } else {
-    write_trust_store_atomic(&store_path, &store, true)?;
-    Ok(TrustUpdateOutput {
-      action: "add".into(),
-      store_path,
-      out_path: None,
-      applied: true,
-      version: store.version(),
-      expires_at: Some(expires_at),
-      target_key_id: Some(key_id),
-      signer_key_id,
-      counter_signer_key_id: None,
-    })
-  }
+  finalize_signed_trust_update(("add", "trust store update"), store_path, &mut store, key_id, o.out_path.as_deref(), o.expires_at, |v, exp| TrustStoreUpdate::sign(&root_sk, v, exp, next_store))
 }
 
 pub fn run_trust_revoke(o: &TrustRevokeOptions) -> Result<TrustUpdateOutput, String> {
@@ -375,40 +373,9 @@ pub fn run_trust_revoke(o: &TrustRevokeOptions) -> Result<TrustUpdateOutput, Str
   let root_sk = load_secret_key_with_password_stdin(&src, o.password_stdin)?;
   let mut next_store = store.clone();
   next_store.revoke(target_id);
-  let now = now_unix_secs()?;
-  let next_version = next_store_version(&store)?;
-  let expires_at = resolve_expires_at(o.expires_at, now)?;
-  let update = TrustStoreUpdate::sign(&root_sk, next_version, expires_at, next_store).map_err(|e| format!("sign trust store revocation: {e}"))?;
-  let signer_key_id = Some(update.key_id);
-  store.apply_signed_update_at(&update, now).map_err(|e| format!("apply trust store revocation: {e}"))?;
-  if let Some(out) = o.out_path.as_deref() {
-    let out_path = PathBuf::from(out);
-    write_signed_update_atomic(&out_path, &update)?;
-    Ok(TrustUpdateOutput {
-      action: "revoke".into(),
-      store_path,
-      out_path: Some(out_path),
-      applied: false,
-      version: next_version,
-      expires_at: Some(expires_at),
-      target_key_id: Some(target_id),
-      signer_key_id,
-      counter_signer_key_id: None,
-    })
-  } else {
-    write_trust_store_atomic(&store_path, &store, true)?;
-    Ok(TrustUpdateOutput {
-      action: "revoke".into(),
-      store_path,
-      out_path: None,
-      applied: true,
-      version: store.version(),
-      expires_at: Some(expires_at),
-      target_key_id: Some(target_id),
-      signer_key_id,
-      counter_signer_key_id: None,
-    })
-  }
+  finalize_signed_trust_update(("revoke", "trust store revocation"), store_path, &mut store, target_id, o.out_path.as_deref(), o.expires_at, |v, exp| {
+    TrustStoreUpdate::sign(&root_sk, v, exp, next_store)
+  })
 }
 
 pub fn run_trust_rotate(o: &TrustRotateOptions) -> Result<TrustUpdateOutput, String> {
@@ -442,41 +409,9 @@ pub fn run_trust_rotate(o: &TrustRotateOptions) -> Result<TrustUpdateOutput, Str
     next_store.remove(&old_id);
   }
 
-  let now = now_unix_secs()?;
-  let next_version = next_store_version(&store)?;
-  let expires_at = resolve_expires_at(o.expires_at, now)?;
-  let update = TrustStoreUpdate::sign_rotation(&old_sk, &new_sk, next_version, expires_at, next_store).map_err(|e| format!("sign root rotation update: {e}"))?;
-  let signer_key_id = Some(update.key_id);
-  let counter_signer_key_id = update.body.counter_signature.as_ref().map(|c| c.key_id);
-  store.apply_signed_update_at(&update, now).map_err(|e| format!("apply root rotation update: {e}"))?;
-  if let Some(out) = o.out_path.as_deref() {
-    let out_path = PathBuf::from(out);
-    write_signed_update_atomic(&out_path, &update)?;
-    Ok(TrustUpdateOutput {
-      action: "rotate".into(),
-      store_path,
-      out_path: Some(out_path),
-      applied: false,
-      version: next_version,
-      expires_at: Some(expires_at),
-      target_key_id: Some(new_id),
-      signer_key_id,
-      counter_signer_key_id,
-    })
-  } else {
-    write_trust_store_atomic(&store_path, &store, true)?;
-    Ok(TrustUpdateOutput {
-      action: "rotate".into(),
-      store_path,
-      out_path: None,
-      applied: true,
-      version: store.version(),
-      expires_at: Some(expires_at),
-      target_key_id: Some(new_id),
-      signer_key_id,
-      counter_signer_key_id,
-    })
-  }
+  finalize_signed_trust_update(("rotate", "root rotation update"), store_path, &mut store, new_id, o.out_path.as_deref(), o.expires_at, |v, exp| {
+    TrustStoreUpdate::sign_rotation(&old_sk, &new_sk, v, exp, next_store)
+  })
 }
 
 pub fn run_trust_apply(o: &TrustApplyOptions) -> Result<TrustApplyOutput, String> {

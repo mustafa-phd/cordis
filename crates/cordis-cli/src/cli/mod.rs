@@ -100,15 +100,16 @@ const fn cmd_index(name: &str) -> Option<usize> {
     b"config" => Some(9),
     b"doctor" => Some(10),
     b"keygen" => Some(11),
-    b"sign-wasm" => Some(12),
-    b"sign-ledger" => Some(13),
-    b"verify-ledger" => Some(14),
-    b"verify-wasm" => Some(15),
-    b"trust" => Some(16),
-    b"wit" => Some(17),
-    b"schema" => Some(18),
-    b"manifest" => Some(19),
-    b"completions" | b"completion" => Some(20),
+    b"key" => Some(12),
+    b"sign-wasm" => Some(13),
+    b"sign-ledger" => Some(14),
+    b"verify-ledger" => Some(15),
+    b"verify-wasm" => Some(16),
+    b"trust" => Some(17),
+    b"wit" => Some(18),
+    b"schema" => Some(19),
+    b"manifest" => Some(20),
+    b"completions" | b"completion" => Some(21),
     _ => None,
   }
 }
@@ -257,6 +258,7 @@ const OUT: OptSpec = OptSpec::vl("out", Some('o'), "path", "Output file path");
 const KEY: OptSpec = OptSpec::vl("key", Some('k'), "path", "ML-DSA-65 secret key file (mode 0600) or `-` for stdin");
 const KEY_ENV: OptSpec = OptSpec::new("key-env", None, OptKind::OptionalValue("var"), "Load signing key from env var (default: CORDIS_SIGNING_KEY)");
 const PW_STDIN: OptSpec = OptSpec::fl("password-stdin", None, "Read secret key passphrase from stdin");
+const NEW_PW_STDIN: OptSpec = OptSpec::fl("new-password-stdin", None, "Read new secret key passphrase from stdin");
 const LO: OptSpec = OptSpec::vl("ledger-out", None, "path", "Write integrity ledger on shutdown");
 const PT: OptSpec = OptSpec::vl("port", None, "port", "Override server bind port");
 const HS: OptSpec = OptSpec::new("host", None, OptKind::OptionalValue("host"), "Override server bind host (bare --host binds 0.0.0.0)");
@@ -322,6 +324,7 @@ const KEYGEN_O: &[OptSpec] = &[
   JS,
   H,
 ];
+const KEY_O: &[OptSpec] = &[KEY, KEY_ENV, PW_STDIN, NEW_PW_STDIN, OUT, OptSpec::fl("force", Some('f'), "Overwrite existing output file"), JS, H];
 const TRUST_O: &[OptSpec] = &[
   OptSpec::vl("public-key", Some('p'), "path", "ML-DSA-65 public key or single-key trust store path"),
   OptSpec::vl("role", None, "role", "Authorized key roles (root, checkpoint, wasm-plugin, witness, operational, all)"),
@@ -364,6 +367,7 @@ pub const CMD_SPECS: &[CmdSpec] = &[
   cmd("config", &[], &[], "cordis config [config] [options]", "Inspect resolved configuration", &[FMT, KY, OR, DF, RV, MD, EF, NE, EP, NEP, CF, H]),
   cmd("doctor", &[], &[], "cordis doctor [config] [options]", "Run env & integrity diagnostics", &[FX, DR, TG, WS, TK, TS, UW, MD, EF, NE, EP, NEP, CF, JS, H]),
   cmd("keygen", &[], &[], "cordis keygen [options]", "Generate ML-DSA-65 signing keypair", KEYGEN_O),
+  cmd("key", &[], &["inspect", "public-key", "passwd"], "cordis key <inspect|public-key|passwd> [path] [options]", "Inspect and manage ML-DSA-65 secret keys", KEY_O),
   cmd("sign-wasm", &[], &[], "cordis sign-wasm <wasm> (--key <sk> | --key-env [var])", "Sign a WASM component", &[KEY, KEY_ENV, PW_STDIN, OUT, PNO, MNF, JS, H]),
   cmd("sign-ledger", &[], &[], "cordis sign-ledger <ledger> (--key <sk> | --key-env [var])", "Sign an integrity ledger", &[KEY, KEY_ENV, PW_STDIN, OUT, JS, H]),
   cmd("verify-ledger", &[], &[], "cordis verify-ledger <ledger> [options]", "Verify integrity ledger & checkpoint", &[VL_SIG, TK, TS, JS, H]),
