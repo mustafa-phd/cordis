@@ -52,6 +52,7 @@ pub use services::server::{
 #[cfg(feature = "ssr")]
 pub use services::ssr;
 pub use services::{SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, env, http, kv, logger, server, timer, variables};
+pub use wasi_http::MatchedPath;
 #[cfg(feature = "runtime")]
 pub mod prelude {
   #[cfg(feature = "ssr")]
@@ -59,7 +60,7 @@ pub mod prelude {
   #[cfg(feature = "json")]
   pub use crate::wasi_http::Json;
   pub use crate::wasi_http::{
-    Extension, ExtractionRejection, Form, FromRef, FromRequest, FromRequestParts, Handler, Headers, Html, IntoResponse, IntoResponseParts, Path, Postcard, Query, Redirect, RequestParts,
+    Extension, ExtractionRejection, Form, FromRef, FromRequest, FromRequestParts, Handler, Headers, Html, IntoResponse, IntoResponseParts, MatchedPath, Path, Postcard, Query, Redirect, RequestParts,
     ResponseParts, State, StreamingHandler, from_fn_with_state, typed,
   };
   pub use crate::{

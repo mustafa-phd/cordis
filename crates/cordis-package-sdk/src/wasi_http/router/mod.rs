@@ -4,7 +4,7 @@ mod trie;
 use super::{HttpError, IntoResponse, Method, Request, Response, ResponseWriter, StreamingRequest};
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 pub use trie::RouteParams;
-use trie::{AllowedMethods, MatchCtx, MatchValues, RouteEntry, TrieNode, build_route_params, method_not_allowed_response, strip_query};
+use trie::{AllowedMethods, MatchCtx, MatchValues, RouteEntry, TrieNode, build_route_params, method_not_allowed_response, normalize_route_path, strip_query};
 
 pub type RouteHandler = Box<dyn Fn(Request, RouteParams) -> Response>;
 pub type RouteNext<'a> = &'a dyn Fn(Request, RouteParams) -> Response;
@@ -119,11 +119,11 @@ macro_rules! define_router {
         self
       }
       pub fn fallback<$($r_gen: $r_bound + 'static,)* F: Fn($($aty),+) -> $ret_ty + 'static>(&mut self, $bh: F) -> &mut Self {
-        self.root.fallback = Some(Box::new(RouteEntry { handler: $box_expr, param_names: None }));
+        self.root.fallback = Some(Box::new(RouteEntry { handler: $box_expr, param_names: None, matched_path: None }));
         self
       }
       pub fn fallback_with_state<$($r_gen: $r_bound + 'static,)* F: Fn($($aty),+, &S) -> $ret_ty + 'static>(&mut self, $bs: F) -> &mut Self {
-        self.root.fallback = Some(Box::new(RouteEntry { handler: $box_stateful_expr, param_names: None }));
+        self.root.fallback = Some(Box::new(RouteEntry { handler: $box_stateful_expr, param_names: None, matched_path: None }));
         self
       }
       pub fn middleware<$($r_gen: $r_bound + 'static,)* M: Fn($($aty),+, $next_ty<'_>) -> $ret_ty + 'static>(&mut self, $amw: M) -> &mut Self {
@@ -150,8 +150,10 @@ macro_rules! define_router {
       }
       pub fn nest(&mut self, prefix: &str, sub: Self) -> &mut Self {
         let sub_root = Self::into_wrapped_root_parts(sub.root, sub.middlewares, sub.route_middlewares);
+        let clean_prefix = strip_query(prefix);
+        let path_prefix = normalize_route_path(clean_prefix);
         let mut params = Vec::new();
-        self.root.walk_mut(strip_query(prefix), &mut params).merge_from(sub_root, &params);
+        self.root.walk_mut(clean_prefix, &mut params).merge_from(sub_root, &params, &path_prefix);
         self
       }
       pub fn nest_with_state<S2: 'static>(&mut self, prefix: &str, sub: $name<S2>) -> &mut Self {
@@ -160,8 +162,10 @@ macro_rules! define_router {
           let state = Arc::clone(&state);
           Box::new(move |$($arg),+, _: &S| h($($arg),+, &state)) as $handler_ty<S>
         });
+        let clean_prefix = strip_query(prefix);
+        let path_prefix = normalize_route_path(clean_prefix);
         let mut params = Vec::new();
-        self.root.walk_mut(strip_query(prefix), &mut params).merge_from(bound_root, &params);
+        self.root.walk_mut(clean_prefix, &mut params).merge_from(bound_root, &params, &path_prefix);
         self
       }
       pub fn into_stateless(self) -> $name<()> {
@@ -193,7 +197,7 @@ macro_rules! define_router {
         $($init)?
         let mut ctx = MatchCtx { method: &$req.method, values: MatchValues::default(), allowed: AllowedMethods::default(), fallback: None, failed_probes: None };
         let $out = if let Some($e) = $self.root.resolve($req.path(), &mut ctx) {
-          match build_route_params(&$e.param_names, ctx.values) {
+          match build_route_params(&$e.param_names, &$e.matched_path, ctx.values) {
             Ok($p) => $found,
             Err(_) => {
               let $r = Response::bad_request("invalid path parameters");
@@ -204,7 +208,7 @@ macro_rules! define_router {
           let $r = method_not_allowed_response(&ctx.allowed);
           $err
         } else if let Some(fb_match) = ctx.fallback {
-          match build_route_params(&fb_match.0.param_names, fb_match.1) {
+          match build_route_params(&fb_match.0.param_names, &fb_match.0.matched_path, fb_match.1) {
             Ok($fb_p) => {
               let $fb = &fb_match.0.handler;
               $fb_expr
@@ -261,7 +265,7 @@ macro_rules! impl_typed_router_methods {
         self
       }
       pub fn fallback_typed<T, H: $trait_path>(&mut self, $h: H) -> &mut Self {
-        self.root.fallback = Some(Box::new(RouteEntry { handler: Box::new($wrap), param_names: None }));
+        self.root.fallback = Some(Box::new(RouteEntry { handler: Box::new($wrap), param_names: None, matched_path: None }));
         self
       }
       impl_typed_router_methods!(@verbs $trait_path; get_typed => Get, post_typed => Post, put_typed => Put, patch_typed => Patch, delete_typed => Delete, head_typed => Head, options_typed => Options);

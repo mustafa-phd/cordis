@@ -7,7 +7,7 @@ use super::{
   Extensions, FORM_CONTENT_TYPE, HttpError, HttpHeaders, IntoErrorResponse, IntoResponse, Method, Request, Response, ResponseWriter, RouteParams, Scheme, StatefulRouteNext, StreamingRequest,
   urlencoded::{from_urlencoded_bytes, from_urlencoded_bytes_unchecked, validate_urlencoded_input},
 };
-use alloc::{string::String, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use cordis_package_wasm::wire::{codec::decode, services::server::POSTCARD_CONTENT_TYPE};
 use core::{convert::Infallible, fmt, ops::Deref};
 use path_de::PathDeserializer;
@@ -58,6 +58,11 @@ impl RequestParts {
   pub fn header_value(&self, name: &str) -> Option<&str> {
     self.headers.get(name)
   }
+
+  #[inline]
+  pub fn matched_path(&self) -> Option<&str> {
+    self.params.matched_path()
+  }
 }
 
 /// Sanitized HTTP rejection returned when a built-in request extractor fails.
@@ -75,6 +80,7 @@ pub enum ExtractionRejection {
   InvalidUtf8Body,
   UnsupportedMediaType,
   MissingExtension,
+  MissingMatchedPath,
 }
 
 impl ExtractionRejection {
@@ -84,7 +90,7 @@ impl ExtractionRejection {
       Self::InvalidPathParams | Self::InvalidQuery | Self::InvalidForm | Self::InvalidJsonSyntax | Self::InvalidPostcard | Self::InvalidUtf8Body => 400,
       Self::UnsupportedMediaType => 415,
       Self::UnprocessableForm | Self::UnprocessableJson => 422,
-      Self::MissingExtension => 500,
+      Self::MissingExtension | Self::MissingMatchedPath => 500,
     }
   }
 
@@ -101,6 +107,7 @@ impl ExtractionRejection {
       Self::InvalidUtf8Body => "invalid UTF-8 request body",
       Self::UnsupportedMediaType => "unsupported media type",
       Self::MissingExtension => "missing request extension",
+      Self::MissingMatchedPath => "missing matched path",
     }
   }
 }
@@ -218,6 +225,46 @@ impl<S> FromRequest<S> for String {
   #[inline]
   fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
     String::from_utf8(req.body).map_err(|_| ExtractionRejection::InvalidUtf8Body)
+  }
+}
+
+/// Extracts the normalized matched route template (e.g. `"/users/:id"`) from [`RouteParams`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MatchedPath(Arc<str>);
+
+impl MatchedPath {
+  #[inline]
+  pub fn as_str(&self) -> &str {
+    &self.0
+  }
+}
+
+impl Deref for MatchedPath {
+  type Target = str;
+  #[inline]
+  fn deref(&self) -> &Self::Target {
+    &self.0
+  }
+}
+
+impl AsRef<str> for MatchedPath {
+  #[inline]
+  fn as_ref(&self) -> &str {
+    &self.0
+  }
+}
+
+impl fmt::Display for MatchedPath {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(&self.0)
+  }
+}
+
+impl<S> FromRequestParts<S> for MatchedPath {
+  type Rejection = ExtractionRejection;
+  #[inline]
+  fn from_request_parts(parts: &mut RequestParts, _state: &S) -> Result<Self, Self::Rejection> {
+    parts.params.matched_path_arc().map(Self).ok_or(ExtractionRejection::MissingMatchedPath)
   }
 }
 
