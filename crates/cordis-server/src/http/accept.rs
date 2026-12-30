@@ -285,7 +285,7 @@ mod enc {
   }
   #[cfg(feature = "compression")]
   #[inline]
-  pub(crate) fn negotiate_compression_encoding(header: Option<&str>, offered: &[crate::protocol::CompressionEncoding]) -> Option<crate::protocol::CompressionEncoding> {
+  pub(in crate::http) fn negotiate_compression_encoding(header: Option<&str>, offered: &[crate::protocol::CompressionEncoding]) -> Option<crate::protocol::CompressionEncoding> {
     use crate::protocol::CompressionEncoding::*;
     let idx = |enc| match enc {
       Zstd => 0,

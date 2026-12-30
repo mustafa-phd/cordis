@@ -8,7 +8,60 @@ pub(super) type RouteMap<K, V> = HashMap<K, V, FastBuildHasher>;
 pub(super) type MatchedEntry<'a, E> = (u64, &'a E, Option<MatchedParams>);
 pub(super) const MAX_OPTIONAL_PARAMS: usize = 4;
 
-pub(super) type CapBuf<'a> = Vec<&'a str>;
+pub(super) enum CapBuf<'a> {
+  Inline([&'a str; 4], usize),
+  Heap(Vec<&'a str>),
+}
+impl<'a> CapBuf<'a> {
+  #[inline]
+  pub(super) const fn new() -> Self {
+    Self::Inline([""; 4], 0)
+  }
+  #[inline]
+  pub(super) fn len(&self) -> usize {
+    match self {
+      Self::Inline(_, n) => *n,
+      Self::Heap(v) => v.len(),
+    }
+  }
+  #[inline]
+  pub(super) fn push(&mut self, s: &'a str) {
+    match self {
+      Self::Inline(buf, n) if *n < buf.len() => {
+        buf[*n] = s;
+        *n += 1;
+      }
+      Self::Inline(buf, n) => {
+        let mut v = Vec::with_capacity(12);
+        v.extend_from_slice(&buf[..*n]);
+        v.push(s);
+        *self = Self::Heap(v);
+      }
+      Self::Heap(v) => v.push(s),
+    }
+  }
+  #[inline]
+  pub(super) fn truncate(&mut self, n: usize) {
+    match self {
+      Self::Inline(_, len) => *len = n.min(*len),
+      Self::Heap(v) => v.truncate(n),
+    }
+  }
+  #[inline]
+  pub(super) fn clear(&mut self) {
+    match self {
+      Self::Inline(_, len) => *len = 0,
+      Self::Heap(v) => v.clear(),
+    }
+  }
+  #[inline]
+  pub(super) fn as_slice(&self) -> &[&'a str] {
+    match self {
+      Self::Inline(buf, n) => &buf[..*n],
+      Self::Heap(v) => v,
+    }
+  }
+}
 pub(super) const M_GET: u16 = 1 << 0;
 pub(super) const M_HEAD: u16 = 1 << 1;
 pub(super) const M_POST: u16 = 1 << 2;
@@ -564,7 +617,15 @@ impl<K: AsRef<str>, V: AsRef<str>> UrlParam for &(K, V) {
   }
 }
 const RFC3986_UNRESERVED: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
+#[inline]
+fn is_rfc3986_unreserved(b: u8) -> bool {
+  b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
 fn push_encoded(out: &mut String, val: &str, extra: Option<u8>) {
+  if extra.is_none() && val.bytes().all(is_rfc3986_unreserved) {
+    out.push_str(val);
+    return;
+  }
   match extra.filter(u8::is_ascii) {
     Some(b) => val.split(b as char).enumerate().for_each(|(i, part)| {
       (i > 0).then(|| out.push_str(percent_encoding::percent_encode_byte(b)));
@@ -573,8 +634,7 @@ fn push_encoded(out: &mut String, val: &str, extra: Option<u8>) {
     None => out.extend(percent_encoding::utf8_percent_encode(val, RFC3986_UNRESERVED)),
   }
 }
-fn render_route_template(segs: &[ParsedSeg], route_name: &str, pairs: &[(&str, &str)]) -> Res<String> {
-  let find = |key: &str| pairs.iter().rev().find_map(|&(k, v)| (k == key).then_some(v));
+fn render_route_template<'a>(segs: &[ParsedSeg], route_name: &str, find: impl Fn(&str) -> Option<&'a str>) -> Res<String> {
   let missing = |p: &str| ServerError::bad_request(format!("missing route parameter '{p}' for route '{route_name}'")).with_code("MISSING_ROUTE_PARAM");
   let bad = |p: &str, r: &str| ServerError::bad_request(format!("invalid route parameter '{p}' for route '{route_name}': {r}")).with_code("INVALID_ROUTE_PARAM");
   let req_param = |p: &str| {
@@ -654,8 +714,35 @@ impl NamedRouteIndex {
   }
   pub(crate) fn url_for<I: IntoIterator<Item = P>, P: UrlParam>(&self, name: &str, params: I) -> Res<String> {
     let tmpl = self.by_name.get(name).ok_or_else(|| Self::unknown_route_err(name))?;
-    let owned: Vec<P> = params.into_iter().collect();
-    let pairs: Vec<(&str, &str)> = owned.iter().map(UrlParam::as_pair).collect();
-    render_route_template(tmpl, name, &pairs)
+    let mut inline: [Option<P>; 8] = [const { None }; 8];
+    let mut len = 0usize;
+    let mut spill = Vec::new();
+    for p in params {
+      if spill.is_empty() && len < inline.len() {
+        inline[len] = Some(p);
+        len += 1;
+      } else {
+        if spill.is_empty() {
+          spill.reserve(12);
+          spill.extend(inline.iter_mut().take(len).filter_map(Option::take));
+        }
+        spill.push(p);
+      }
+    }
+    if spill.is_empty() {
+      render_route_template(tmpl, name, |key| {
+        inline[..len].iter().rev().find_map(|slot| {
+          let (k, v) = slot.as_ref()?.as_pair();
+          (k == key).then_some(v)
+        })
+      })
+    } else {
+      render_route_template(tmpl, name, |key| {
+        spill.iter().rev().find_map(|p| {
+          let (k, v) = p.as_pair();
+          (k == key).then_some(v)
+        })
+      })
+    }
   }
 }

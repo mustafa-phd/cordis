@@ -55,6 +55,22 @@ pub(crate) fn format_http_date_buf(s: u64) -> Option<[u8; 29]> {
     Some(arr)
   })
 }
+#[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
+pub(crate) fn format_http_date_hv(s: u64) -> Option<ntex::http::header::HeaderValue> {
+  use ntex::http::header::HeaderValue;
+  (s <= 253_402_300_799).then_some(())?;
+  thread_local! { static DATE_HV_CACHE: std::cell::RefCell<(u64, HeaderValue)> = const { std::cell::RefCell::new((u64::MAX, HeaderValue::from_static(""))) }; }
+  DATE_HV_CACHE.with(|c| {
+    let mut g = c.borrow_mut();
+    if g.0 == s {
+      return Some(g.1.clone());
+    }
+    let buf = format_http_date_buf(s)?;
+    let hv = HeaderValue::from_bytes(&buf).ok()?;
+    *g = (s, hv.clone());
+    Some(hv)
+  })
+}
 pub use cordis_http::decode_percent_lenient;
 macro_rules! get_hdr {
   ($h:expr, $ntex:ident, $str:literal) => {{

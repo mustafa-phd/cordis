@@ -476,7 +476,7 @@ pub(super) fn step_global_mw(c: Arc<GlobalMwChain>, idx: usize) -> RouteOut {
 async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnapshot>, req: &Request, res: &Response, on_send_ran: &mut bool, has_global: bool, dl: &mut RequestDeadline) -> Res {
   if state.ctx.has_hooks_of::<ServerRequestEvent>() {
     let payload = Arc::new(ServerRequestPayload { req: req.clone(), res: res.clone() });
-    with_dl(dl, async { state.ctx.cascade_async::<ServerRequestEvent, _>(payload, || Box::pin(async { Ok(Ok(())) })).await.map_err(ServerError::from)? }).await?;
+    with_dl(dl, async { state.ctx.cascade_async::<ServerRequestEvent, _>(payload, || Box::pin(std::future::ready(Ok(Ok(()))))).await.map_err(ServerError::from)? }).await?;
   }
   if !has_global {
     if !res.is_finalized()
