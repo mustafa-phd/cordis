@@ -197,7 +197,7 @@ mod server_helpers {
     (resp.status, resp.headers, String::from_utf8(bytes.to_vec()).unwrap())
   }
   pub async fn drain_finalized_body(body: cordis_server::FinalizedBody, label: &str) -> String {
-    let cordis_server::FinalizedBody::Stream { stream, .. } = body else { panic!("expected streaming body for `{label}`") };
+    let stream = body.into_stream().unwrap_or_else(|| panic!("expected streaming body for `{label}`"));
     let chunks: Vec<_> = stream.map(|c| c.expect("stream chunk ok")).collect().await;
     String::from_utf8(chunks.concat()).unwrap()
   }

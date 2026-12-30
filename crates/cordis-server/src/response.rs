@@ -46,9 +46,36 @@ pub(crate) type BodyBytes = NativeBytes;
 pub(crate) type BodyBytes = Bytes;
 pub enum FinalizedBody {
   Empty,
-  Head { content_length: Option<u64> },
+  Head {
+    content_length: Option<u64>,
+  },
   Bytes(BodyBytes),
-  Stream { stream: BoxByteStream, content_length: Option<u64> },
+  Stream {
+    stream: BoxByteStream,
+    content_length: Option<u64>,
+  },
+  #[cfg(not(target_arch = "wasm32"))]
+  NativeStream {
+    stream: BoxNativeByteStream,
+    content_length: Option<u64>,
+  },
+}
+async fn collect_limited_stream<B: AsRef<[u8]>>(
+  mut s: std::pin::Pin<Box<dyn futures_util::Stream<Item = Res<B>> + Send>>, content_length: Option<u64>, max: Option<usize>, too_large: impl Fn(usize) -> ServerError,
+) -> Res<Bytes> {
+  if let Some(m) = max {
+    ensure!(content_length.is_none_or(|cl| cl <= m as u64), too_large(m));
+  }
+  let mut out = bytes::BytesMut::new();
+  while let Some(chunk) = s.next().await.transpose()? {
+    let chunk = chunk.as_ref();
+    let total = out.len().checked_add(chunk.len()).ok_or_else(|| ServerError::payload_too_large("response body size overflow").with_code("PAYLOAD_TOO_LARGE"))?;
+    if let Some(m) = max {
+      ensure!(total <= m, too_large(m));
+    }
+    out.extend_from_slice(chunk);
+  }
+  Ok(out.freeze())
 }
 impl FinalizedBody {
   pub(crate) fn from_bytes(b: Bytes) -> Self {
@@ -76,6 +103,24 @@ impl FinalizedBody {
       Self::Empty | Self::Head { .. } => Some(&[]),
       Self::Bytes(b) => Some(b.as_ref()),
       Self::Stream { .. } => None,
+      #[cfg(not(target_arch = "wasm32"))]
+      Self::NativeStream { .. } => None,
+    }
+  }
+  pub fn into_stream(self) -> Option<BoxByteStream> {
+    match self {
+      Self::Stream { stream, .. } => Some(stream),
+      #[cfg(not(target_arch = "wasm32"))]
+      Self::NativeStream { stream, .. } => Some(Box::pin(stream.map(|r| r.map(cordis_http::native_to_bytes)))),
+      _ => None,
+    }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn into_native_stream(self) -> Option<BoxNativeByteStream> {
+    match self {
+      Self::NativeStream { stream, .. } => Some(stream),
+      Self::Stream { stream, .. } => Some(Box::pin(stream.map(|r| r.map(cordis_http::bytes_to_native)))),
+      _ => None,
     }
   }
 
@@ -111,16 +156,9 @@ impl FinalizedBody {
         },
         |m| Err(too_large(m)),
       ),
-      Self::Stream { stream, content_length } => {
-        ensure!(max.is_none_or(|m| content_length.is_none_or(|cl| cl <= m as u64)), too_large(max.unwrap()));
-        let (mut s, mut out) = (stream, bytes::BytesMut::new());
-        while let Some(chunk) = s.next().await.transpose()? {
-          let total = out.len().checked_add(chunk.len()).ok_or_else(|| ServerError::payload_too_large("response body size overflow").with_code("PAYLOAD_TOO_LARGE"))?;
-          ensure!(max.is_none_or(|m| total <= m), too_large(max.unwrap()));
-          out.extend_from_slice(&chunk);
-        }
-        Ok(out.freeze())
-      }
+      Self::Stream { stream, content_length } => collect_limited_stream(stream, content_length, max, too_large).await,
+      #[cfg(not(target_arch = "wasm32"))]
+      Self::NativeStream { stream, content_length } => collect_limited_stream(stream, content_length, max, too_large).await,
     }
   }
 }
@@ -554,7 +592,7 @@ impl Response {
     self
   }
   pub fn native_stream(&self, s: BoxNativeByteStream) -> &Self {
-    lock(&self.slot.inner).set_body(FinalizedBody::Stream { stream: Box::pin(s.map(|r| r.map(cordis_http::native_to_bytes))), content_length: None });
+    lock(&self.slot.inner).set_body(FinalizedBody::NativeStream { stream: s, content_length: None });
     self.slot.finalized.store(true, Ordering::Release);
     self
   }

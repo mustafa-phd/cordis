@@ -3144,6 +3144,13 @@ async fn ssr_template_routes_wire_real_wasm_head_hooks_slot_providers_and_restor
         }
         String::from_utf8(out).unwrap()
       }
+      FinalizedBody::NativeStream { stream: mut s, .. } => {
+        let mut out = Vec::new();
+        while let Some(chunk) = s.next().await {
+          out.extend_from_slice(&chunk.unwrap());
+        }
+        String::from_utf8(out).unwrap()
+      }
     };
     (status, body)
   }

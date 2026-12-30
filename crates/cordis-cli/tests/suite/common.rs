@@ -407,14 +407,12 @@ pub(crate) async fn wait_watcher_ready(watcher: &Arc<cordis_fs::Watcher>) {
   common_async::wait_ready(std::time::Duration::from_secs(4), rx, "watcher").await;
 }
 #[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
-pub(crate) struct SseBodyStream(cordis_server::BoxByteStream);
+pub(crate) struct SseBodyStream(cordis_server::BoxNativeByteStream);
 #[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
 impl SseBodyStream {
   pub(crate) fn from_response(resp: &mut cordis_server::HttpResponseData) -> Self {
-    match std::mem::replace(&mut resp.body, cordis_server::FinalizedBody::Empty) {
-      cordis_server::FinalizedBody::Stream { stream, .. } => Self(stream),
-      _ => panic!("expected streaming SSE body"),
-    }
+    let stream = std::mem::replace(&mut resp.body, cordis_server::FinalizedBody::Empty).into_native_stream().expect("expected streaming SSE body");
+    Self(stream)
   }
   pub(crate) async fn next_chunk_raw(&mut self) -> Option<Result<Vec<u8>, cordis_server::ServerError>> {
     futures_util::StreamExt::next(&mut self.0).await.map(|r| r.map(|b| b.to_vec()))

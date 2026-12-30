@@ -705,7 +705,7 @@ async fn native_bytes_and_native_stream_over_loopback_and_inject() {
     let r = inject_raw(&server, "GET", path, &[]).await;
     assert!(r.status == status && matches!(r.body, FinalizedBody::Empty));
   }
-  let FinalizedBody::Stream { stream, .. } = inject_raw(&server, "GET", "/native-stream", &[]).await.body else { panic!("expected stream") };
+  let FinalizedBody::NativeStream { stream, .. } = inject_raw(&server, "GET", "/native-stream", &[]).await.body else { panic!("expected native stream") };
   assert_eq!(collect_stream(stream).await, b"native-chunk-1-native-chunk-2");
   dispose(&ctx).await;
 }
@@ -811,7 +811,7 @@ async fn native_body_overwrites_cloned_response_and_explicit_stream_content_leng
 
   let inj_get = inject_raw(&server, "GET", "/ns-cl", &[]).await;
   assert_eq!(inj_get.status, 200);
-  let FinalizedBody::Stream { stream, content_length } = inj_get.body else { panic!("expected stream") };
+  let FinalizedBody::NativeStream { stream, content_length } = inj_get.body else { panic!("expected native stream") };
   assert_eq!(content_length, Some(18));
   assert_eq!(collect_stream(stream).await, b"hello-sized-stream");
 
@@ -3189,5 +3189,100 @@ async fn live_http2_trailers_head_bodyless_and_body_replacement_succeed_without_
     assert_eq!(got_status, exp_status, "HTTP/2 {method} {path} unexpected status");
     assert_eq!(got_body.as_slice(), exp_body, "HTTP/2 {method} {path} unexpected body");
   }
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
+async fn native_stream_zero_copy_pointer_identity_and_body_methods() {
+  use futures_util::StreamExt as _;
+  let (ctx, server) = start_no_comp().await;
+  let c1 = NativeBytes::from(vec![b'a'; 4096]);
+  let c2 = NativeBytes::from(vec![b'b'; 8192]);
+  let (p1, p2) = (c1.as_ptr() as usize, c2.as_ptr() as usize);
+  let (c1h, c2h) = (c1.clone(), c2.clone());
+  get_sync(&server, &ctx, "/zc", move |_, res| {
+    res.set_header("content-length", (c1h.len() + c2h.len()).to_string());
+    res.native_stream(Box::pin(stream::iter([Ok(c1h.clone()), Ok(c2h.clone())])));
+    Ok(())
+  });
+
+  // Pointer-identity zero-copy pass-through
+  let resp = inject_raw(&server, "GET", "/zc", &[]).await;
+  assert_eq!(resp.status, 200);
+  assert!(resp.body.as_bytes().is_none());
+  let FinalizedBody::NativeStream { mut stream, content_length } = resp.body else { panic!("expected FinalizedBody::NativeStream") };
+  assert_eq!(content_length, Some(12_288));
+  let got1 = stream.next().await.unwrap().unwrap();
+  let got2 = stream.next().await.unwrap().unwrap();
+  assert!(stream.next().await.is_none());
+  assert_eq!((got1.as_ptr() as usize, got2.as_ptr() as usize), (p1, p2));
+
+  // into_bytes_with_limit succeeds within limit and rejects over limit
+  let ok_bytes = inject_raw(&server, "GET", "/zc", &[]).await.body.into_bytes_with_limit(cordis_server::BodyLimit::from_bytes(12_288)).await.unwrap();
+  assert_eq!(ok_bytes.len(), 12_288);
+  let err = inject_raw(&server, "GET", "/zc", &[]).await.body.into_bytes_with_limit(cordis_server::BodyLimit::from_bytes(1024)).await.unwrap_err();
+  assert!(err.to_string().contains("exceeds limit"), "unexpected err: {err}");
+
+  // into_native_stream and into_stream helpers
+  let ns = inject_raw(&server, "GET", "/zc", &[]).await.body.into_native_stream().expect("native stream");
+  assert_eq!(collect_stream(ns).await.len(), 12_288);
+  let bs = inject_raw(&server, "GET", "/zc", &[]).await.body.into_stream().expect("byte stream");
+  assert_eq!(collect_stream(bs).await.len(), 12_288);
+
+  // HEAD propagates Content-Length from NativeStream
+  let head = inject_raw(&server, "HEAD", "/zc", &[]).await;
+  assert!(matches!(head.body, FinalizedBody::Head { content_length: Some(12_288) }));
+  dispose(&ctx).await;
+}
+
+#[cfg(feature = "compression")]
+#[tokio::test]
+async fn compressed_native_and_portable_streams_emit_native_stream() {
+  let payload = b"compressible streaming body payload ".repeat(256);
+  for enc in [CompressionEncoding::Zstd, CompressionEncoding::Gzip] {
+    let (ctx, srv) = crate::common::comp_in_mem(enc);
+    let p_native = NativeBytes::from(payload.clone());
+    let p_portable = Bytes::from(payload.clone());
+    get_sync(&srv, &ctx, "/native", move |_, res| {
+      res.set_header("content-type", "text/plain; charset=utf-8").native_stream(Box::pin(stream::iter([Ok(p_native.clone())])));
+      Ok(())
+    });
+    get_sync(&srv, &ctx, "/portable", move |_, res| {
+      res.set_header("content-type", "text/plain; charset=utf-8").stream(Box::pin(stream::iter([Ok(p_portable.clone())])));
+      Ok(())
+    });
+    for path in ["/native", "/portable"] {
+      let resp = inject_raw(&srv, "GET", path, &[("accept-encoding", enc.as_str())]).await;
+      assert_eq!(resp.headers.get_joined("content-encoding").as_deref(), Some(enc.as_str()));
+      let FinalizedBody::NativeStream { stream, content_length } = resp.body else { panic!("expected FinalizedBody::NativeStream for {path} ({enc:?})") };
+      assert_eq!(content_length, None);
+      let compressed = collect_stream(stream).await;
+      assert_eq!(decompress_all(enc, &compressed), payload);
+    }
+    dispose(&ctx).await;
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sse_keepalive_emits_native_stream_without_copying() {
+  use cordis_server::sse::{SseEvent, SseKeepAlive};
+  use futures_util::StreamExt as _;
+  let (ctx, srv) = crate::common::in_mem(ServerConfig { request_timeout_ms: 0, compression: CompressionConfig::disabled(), ..ServerConfig::default() });
+  let long_comment = "k".repeat(128);
+  let ka = SseKeepAlive::new().interval(Duration::from_secs(5)).text(&long_comment).unwrap();
+  get_sync(&srv, &ctx, "/sse-ka", move |_, res| {
+    res.sse_with_keepalive(stream::pending::<Result<SseEvent, ServerError>>(), ka.clone());
+    Ok(())
+  });
+  let resp = inject_raw(&srv, "GET", "/sse-ka", &[]).await;
+  let FinalizedBody::NativeStream { mut stream, content_length } = resp.body else { panic!("expected FinalizedBody::NativeStream for SSE keepalive") };
+  assert_eq!(content_length, None);
+
+  tokio::time::advance(Duration::from_secs(5)).await;
+  let tick1 = stream.next().await.unwrap().unwrap();
+  tokio::time::advance(Duration::from_secs(5)).await;
+  let tick2 = stream.next().await.unwrap().unwrap();
+  assert_eq!(tick1.as_ref(), format!(":{long_comment}\n\n").as_bytes());
+  assert_eq!(tick1.as_ptr(), tick2.as_ptr(), "SSE keepalive clones must share the exact same heap buffer without copying");
   dispose(&ctx).await;
 }

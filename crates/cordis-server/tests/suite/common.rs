@@ -20,14 +20,16 @@ use cordis_fs::{
 #[cfg(feature = "tls")]
 use cordis_http::{HttpTlsConfig, build_rustls_client_config};
 #[cfg(feature = "compression")]
+use cordis_server::BoxByteStream;
+#[cfg(feature = "compression")]
 use cordis_server::CompressionEncoding;
 #[cfg(feature = "tls")]
 use cordis_server::ServerTlsConfig;
 #[cfg(feature = "static-files")]
 use cordis_server::static_files::{self, StaticConfig};
 use cordis_server::{
-  BodyLimit, BoxByteStream, CompressionConfig, FallbackHandle, FinalizedBody, Headers, HttpMiddleware, HttpRequestEnvelope, HttpResponseData, HttpResponseEnvelope, HttpRoute, IntoResponse, Request,
-  Response, RouteOptions, RoutePath, Server, ServerConfig, ServerError, ServerErrorEvent, ServerRouteCheckEvent, ServerRouteCheckPayload, async_middleware, typed_handler,
+  BodyLimit, CompressionConfig, FallbackHandle, FinalizedBody, Headers, HttpMiddleware, HttpRequestEnvelope, HttpResponseData, HttpResponseEnvelope, HttpRoute, IntoResponse, Request, Response,
+  RouteOptions, RoutePath, Server, ServerConfig, ServerError, ServerErrorEvent, ServerRouteCheckEvent, ServerRouteCheckPayload, async_middleware, typed_handler,
 };
 use futures_util::StreamExt;
 #[cfg(feature = "compression")]
@@ -356,7 +358,7 @@ pub(crate) async fn inject_compressed_bytes(enc: CompressionEncoding, input: Byt
 }
 
 #[cfg(feature = "compression")]
-pub(crate) async fn inject_compressed_stream(enc: CompressionEncoding, input: BoxByteStream) -> BoxByteStream {
+pub(crate) async fn inject_compressed_stream(enc: CompressionEncoding, input: cordis_server::BoxByteStream) -> cordis_server::BoxNativeByteStream {
   let (ctx, srv) = comp_in_mem(enc);
   let slot = Arc::new(Mutex::new(Some(input)));
   get_sync(&srv, &ctx, "/s", move |_, res| {
@@ -364,8 +366,8 @@ pub(crate) async fn inject_compressed_stream(enc: CompressionEncoding, input: Bo
     Ok(())
   });
   match srv.inject(Request::new("GET", "/s", hdrs(&[("accept-encoding", enc.as_str())]), None, BodyLimit::default())).await.body {
-    FinalizedBody::Stream { stream, .. } => stream,
-    _ => panic!("expected compressed FinalizedBody::Stream"),
+    FinalizedBody::NativeStream { stream, .. } => stream,
+    _ => panic!("expected compressed FinalizedBody::NativeStream"),
   }
 }
 
@@ -597,6 +599,7 @@ async fn body_bytes(body: FinalizedBody) -> Vec<u8> {
     FinalizedBody::Empty | FinalizedBody::Head { .. } => Vec::new(),
     FinalizedBody::Bytes(b) => b.to_vec(),
     FinalizedBody::Stream { stream, .. } => collect_stream(stream).await,
+    FinalizedBody::NativeStream { stream, .. } => collect_stream(stream).await,
   }
 }
 
@@ -647,16 +650,16 @@ pub(crate) fn echo_stream_route(srv: &Server, ctx: &Context, path: &str) {
     .unwrap();
 }
 
-pub(crate) async fn collect_stream(mut stream: BoxByteStream) -> Vec<u8> {
+pub(crate) async fn collect_stream<B: AsRef<[u8]>>(mut stream: impl futures_util::Stream<Item = Result<B, ServerError>> + Unpin) -> Vec<u8> {
   let mut out = Vec::new();
   while let Some(item) = stream.next().await {
-    out.extend_from_slice(&item.expect("stream chunk"));
+    out.extend_from_slice(item.expect("stream chunk").as_ref());
   }
   out
 }
 
 #[cfg(any(feature = "compression", feature = "ssr"))]
-pub(crate) async fn assert_stream_err(mut stream: BoxByteStream, needle: &str) {
+pub(crate) async fn assert_stream_err<B: AsRef<[u8]>>(mut stream: impl futures_util::Stream<Item = Result<B, ServerError>> + Unpin, needle: &str) {
   let mut saw_err = false;
   while let Some(item) = stream.next().await {
     if let Err(e) = item {

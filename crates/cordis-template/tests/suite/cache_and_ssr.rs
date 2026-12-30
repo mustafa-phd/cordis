@@ -1201,7 +1201,7 @@ mod server {
     let (st_buf, _, body_buf) = inject_bytes(&server, "/buf").await;
     assert_eq!((st_buf, body_buf.as_str()), (200, "<p>buffered-ok</p>"));
     let resp2 = server.inject(get_req("/stream")).await;
-    let FinalizedBody::Stream { stream: stream2, .. } = resp2.body else { panic!("expected streaming body for second /stream") };
+    let stream2 = resp2.body.into_native_stream().expect("expected streaming body for second /stream");
     assert_eq!((resp2.status, inject_bytes(&server, "/buf").await.0), (200, 503));
     drop(stream2);
     assert_eq!((inject_bytes(&server, "/buf").await.0, server.inject(get_req("/stream")).await.status), (200, 200));
@@ -1750,6 +1750,16 @@ async fn ssr_head_and_slot_resolver_enforce_timeouts_error_modes_output_limit_an
         }
         String::from_utf8(out).unwrap()
       }
+      cordis_server::FinalizedBody::NativeStream { mut stream, .. } => {
+        let mut out = Vec::new();
+        while let Some(chunk) = stream.next().await {
+          match chunk {
+            Ok(b) => out.extend_from_slice(&b),
+            Err(err) => stream_errors.push(err.to_string()),
+          }
+        }
+        String::from_utf8(out).unwrap()
+      }
     };
     ctx.fiber().dispose().await.unwrap();
     (resp.status, body, stream_errors)
@@ -2223,7 +2233,7 @@ async fn mounted_routes_share_single_unified_render_timeout_deadline_across_phas
     use futures_util::StreamExt as _;
     let resp = server_s.inject(crate::get_req("/two-phase-stream")).await;
     let mut stream_err = false;
-    if let cordis_server::FinalizedBody::Stream { mut stream, .. } = resp.body {
+    if let Some(mut stream) = resp.body.into_native_stream() {
       while let Some(chunk) = stream.next().await {
         if chunk.is_err() {
           stream_err = true;
