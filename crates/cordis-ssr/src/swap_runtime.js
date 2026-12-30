@@ -40,23 +40,21 @@ window.$cordisRC = (() => {
     const n = e.tagName
     let a, r, u, t
     if (n === 'TITLE') return 't'
-    if (n === 'STYLE') {
-      a = ga(e, 'data-cordis-sk') || ga(e, 'href')
-      return a ? 's:' + a : ''
-    }
+    if (n === 'STYLE') return (a = ga(e, 'data-cordis-sk') || ga(e, 'href')) ? 's:' + a : ''
     if (n === 'META') {
       if (e.hasAttribute('charset')) return 'mc'
-      if ((a = ga(e, 'name')) != null) return 'mn:' + lc(a)
-      if ((a = ga(e, 'property')) != null) return 'mp:' + lc(a)
-      if ((a = ga(e, 'http-equiv')) != null) return 'mh:' + lc(a)
+      for (t of ['name', 'property', 'http-equiv'])
+        if ((a = ga(e, t)) != null) return 'm' + t[0] + ':' + lc(a)
     }
     if (n === 'LINK') {
       r = lc(ga(e, 'rel') || '')
       if (r === 'canonical') return 'lc'
       if ((u = ga(e, 'href')) != null) {
-        if (r === 'stylesheet' || r === 'modulepreload') return 'e:' + r[0] + ':' + u
-        if (r === 'preload') {
-          return 'e:p:' + ((t = ga(e, 'as')) == null ? '0' : '1' + lc(t)) + '\x00' + u
+        if (r === 'stylesheet' || r === 'modulepreload' || r === 'dns-prefetch')
+          return 'e:' + r[0] + ':' + u
+        if (r === 'preload' || r === 'preconnect') {
+          t = ga(e, r[3] === 'l' ? 'as' : 'crossorigin')
+          return 'e:' + r[3] + ':' + (t == null ? '0' : '1' + lc(t)) + '\x00' + u
         }
       }
     }
