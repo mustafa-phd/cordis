@@ -3016,7 +3016,7 @@ async fn live_http2_stream_with_trailers_delivers_trailers() {
     while let Some(chunk) = pl1.next().await {
       body1.extend_from_slice(&chunk.expect("read h2 chunk"));
     }
-    let trailers1: Vec<(String, String)> = pl1.trailers().map(|m| m.iter().map(|(k, v)| (k.as_str().to_owned(), v.to_str().unwrap_or("").to_owned())).collect()).unwrap_or_default();
+    let trailers1: Vec<(String, String)> = pl1.trailers().map_or_default(|m| m.iter().map(|(k, v)| (k.as_str().to_owned(), v.to_str().unwrap_or("").to_owned())).collect());
 
     let url2 = format!("https://127.0.0.1:{port}/trailers-h2-empty");
     let resp2 = client.get(&url2).send().await.expect("send h2 empty-trailers request");

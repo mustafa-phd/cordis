@@ -24,8 +24,8 @@ impl RouteEntry {
   }
 }
 
-pub(super) type FallbackEntry = (Arc<RouteDescriptor>, HttpMiddleware, Option<Arc<AppStateMap>>);
-pub(super) type NtexRuntime = (::ntex::server::Server, ::ntex::rt::System, Option<std::thread::JoinHandle<()>>);
+type FallbackEntry = (Arc<RouteDescriptor>, HttpMiddleware, Option<Arc<AppStateMap>>);
+type NtexRuntime = (ntex::server::Server, ntex::rt::System, Option<std::thread::JoinHandle<()>>);
 
 #[derive(Clone)]
 pub(super) struct PrefixTable<T> {

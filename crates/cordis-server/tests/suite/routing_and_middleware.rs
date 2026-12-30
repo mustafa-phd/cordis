@@ -141,7 +141,7 @@ async fn routing_params_wildcards_chaining_disposal_intercept_and_tcp_roundtrip(
   let route = get_sync(&server, &ctx, "/users/:id", |req, res| {
     let id = req.params().get("id").unwrap_or_default().to_owned();
     assert!(req.params().get("missing").is_none());
-    let q = req.query().iter().find(|(k, _)| k == "tab").map(|(_, v)| v.as_str()).unwrap_or("none");
+    let q = req.query().iter().find(|(k, _)| k == "tab").map_or("none", |(_, v)| v.as_str());
     res.text(format!("user={id};tab={q}"));
     Ok(())
   });
@@ -2616,7 +2616,7 @@ async fn rate_limit_zero_max_is_consistently_fail_closed() {
 async fn rate_limit_custom_key_extractor_and_skip_predicate() {
   let (ctx, server) = start_default().await;
   let cfg = RateLimitConfig { max: 2, window_ms: 60_000, add_headers: true, ..RateLimitConfig::default() };
-  rate_limit::register_with(&ctx, cfg, |req: &Request| req.header("x-api-key").map(|v| v.into_owned()), |req: &Request| req.path() == "/health").unwrap();
+  rate_limit::register_with(&ctx, cfg, |req: &Request| req.header("x-api-key").map(Cow::into_owned), |req: &Request| req.path() == "/health").unwrap();
   ok_route(&server, &ctx, "/api");
   ok_route(&server, &ctx, "/health");
 
@@ -3773,9 +3773,9 @@ async fn deferred_ntex_body_skips_payload_pump_and_typed_app_state() {
   get_sync(&server, &ctx, "/state", |req, res| {
     let had_ext = req.has_ext::<AppTag>();
     req.insert_ext(AppTag("per-req".into()));
-    let st = req.state::<AppTag>().map(|t| t.0.clone()).unwrap_or_default();
-    let ex = req.ext::<AppTag>().map(|t| t.0.clone()).unwrap_or_default();
-    let hits = req.state::<HitCounter>().map(|c| c.0.fetch_add(1, Ordering::SeqCst) + 1).unwrap_or(0);
+    let st = req.state::<AppTag>().map_or_default(|t| t.0.clone());
+    let ex = req.ext::<AppTag>().map_or_default(|t| t.0.clone());
+    let hits = req.state::<HitCounter>().map_or(0, |c| c.0.fetch_add(1, Ordering::SeqCst) + 1);
     res.text(format!("state={st};ext={ex};had_ext={had_ext};has_state={};hits={hits}", req.has_state::<AppTag>()));
     Ok(())
   });
@@ -4141,7 +4141,7 @@ async fn overflow_route_params_and_live_worker_snapshot_updates() {
   // Live multi-worker DispatchSnapshot invalidation: route + app_state + global hook added after initial requests.
   srv.set_state(1u32);
   get_sync(&srv, &ctx, "/snap", |req, res| {
-    res.text(format!("v={}", req.state::<u32>().map(|x| *x).unwrap_or(0)));
+    res.text(format!("v={}", req.state::<u32>().map_or(0, |x| *x)));
     Ok(())
   });
   for _ in 0..8 {

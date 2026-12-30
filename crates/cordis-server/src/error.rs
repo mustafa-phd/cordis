@@ -40,7 +40,7 @@ pub struct HttpError {
 }
 impl HttpError {
   pub fn new(status: u16, msg: Option<impl Into<String>>) -> Self {
-    Self { status, message: msg.map(Into::into).unwrap_or_else(|| default_status_message(status).to_owned()), code: None, headers: Vec::new() }
+    Self { status, message: msg.map_or_else(|| default_status_message(status).to_owned(), Into::into), code: None, headers: Vec::new() }
   }
   pub fn with_code(mut self, code: impl Into<String>) -> Self {
     self.code = Some(code.into());

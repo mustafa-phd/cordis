@@ -316,7 +316,7 @@ fn poll_ntex_body_eager(mut payload: ntex::http::Payload) -> IncomingBody {
     match Pin::new(&mut payload).poll_next(&mut cx) {
       Poll::Ready(None) => return IncomingBody::Empty,
       Poll::Ready(Some(Err(e))) => return IncomingBody::PayloadError(Box::new((None, ServerError::internal(format!("payload read: {e}"))))),
-      Poll::Ready(Some(Ok(c))) if c.is_empty() => continue,
+      Poll::Ready(Some(Ok(c))) if c.is_empty() => {}
       Poll::Ready(Some(Ok(c))) => break c,
       Poll::Pending => return insert_slab_body([None, None], payload),
     }
@@ -325,7 +325,7 @@ fn poll_ntex_body_eager(mut payload: ntex::http::Payload) -> IncomingBody {
     match Pin::new(&mut payload).poll_next(&mut cx) {
       Poll::Ready(None) => return IncomingBody::Buffered(first),
       Poll::Ready(Some(Err(e))) => return IncomingBody::PayloadError(Box::new((Some(first), ServerError::internal(format!("payload read: {e}"))))),
-      Poll::Ready(Some(Ok(c))) if c.is_empty() => continue,
+      Poll::Ready(Some(Ok(c))) if c.is_empty() => {}
       Poll::Ready(Some(Ok(second))) => return insert_slab_body([Some(first), Some(second)], payload),
       Poll::Pending => return insert_slab_body([Some(first), None], payload),
     }
@@ -343,7 +343,7 @@ async fn handle_ntex_request(state: Arc<ServerState>, snap: Arc<DispatchSnapshot
     (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b) => return bad_req(),
     (a, b) => a.or(b),
   };
-  let insert_host = match cordis_integrity::validate_authority_and_host(authority, nreq.headers().get_all(&header::HOST).map(|v| v.as_bytes())) {
+  let insert_host = match cordis_integrity::validate_authority_and_host(authority, nreq.headers().get_all(&header::HOST).map(HeaderValue::as_bytes)) {
     Ok(Some(auth)) if !nreq.headers().contains_key(&header::HOST) => HeaderValue::from_str(auth).ok(),
     Ok(_) => None,
     Err(_) => return bad_req(),
@@ -396,7 +396,7 @@ impl<S: Stream<Item = Res<NativeBytes>> + Unpin> Stream for ChunkedTrailerStream
     loop {
       match Pin::new(&mut this.stream).poll_next(cx) {
         Poll::Pending => return Poll::Pending,
-        Poll::Ready(Some(Ok(chunk))) if chunk.is_empty() => continue,
+        Poll::Ready(Some(Ok(chunk))) if chunk.is_empty() => {}
         Poll::Ready(Some(Ok(chunk))) => {
           let mut hdr_buf = [0u8; 18];
           let hdr = crate::fmt_stack(format_args!("{:x}\r\n", chunk.len()), &mut hdr_buf);
@@ -441,7 +441,7 @@ where
     let mut stream = strm?;
     loop {
       match stream.next().await {
-        Some(Ok(chunk)) if chunk.is_empty() => continue,
+        Some(Ok(chunk)) if chunk.is_empty() => {}
         Some(Ok(chunk)) => return Some((Ok(chunk), (Some(stream), trailers, send_trailers))),
         Some(Err(e)) => return Some((Err(std::io::Error::other(e.to_string())), (None, trailers, None))),
         None => {
@@ -477,7 +477,7 @@ impl<S: Stream<Item = Res<NativeBytes>> + Unpin> Stream for ExactLengthStream<S>
     loop {
       match Pin::new(&mut *strm).poll_next(cx) {
         Poll::Pending => return Poll::Pending,
-        Poll::Ready(Some(Ok(c))) if c.is_empty() => continue,
+        Poll::Ready(Some(Ok(c))) if c.is_empty() => {}
         Poll::Ready(Some(Ok(c))) if c.len() as u64 > this.rem => {
           (this.stream, this.rem) = (None, 0);
           return Poll::Ready(Some(Err(Rc::new(std::io::Error::other("response stream exceeded content-length")) as NtexBoxErr)));

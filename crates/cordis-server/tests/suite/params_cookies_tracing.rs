@@ -276,7 +276,7 @@ async fn rfc6265_cookie_quote_parsing_unit_and_over_http() {
       let keys = ["balanced", "repeated", "leading", "trailing", "empty", "single", "triple", "plain", "ows"];
       let direct: Vec<String> = keys.iter().map(|k| format!("{k}={}", req.cookie(k).unwrap_or("<none>"))).collect();
       let map = req.cookies();
-      let mapped: Vec<String> = keys.iter().map(|k| format!("{k}={}", map.get(*k).map(String::as_str).unwrap_or("<none>"))).collect();
+      let mapped: Vec<String> = keys.iter().map(|k| format!("{k}={}", map.get(*k).map_or("<none>", String::as_str))).collect();
       assert_eq!(direct, mapped, "req.cookie() and req.cookies() must agree");
       res.text(direct.join("|"));
       Ok(())
@@ -335,8 +335,8 @@ async fn on_response_hook_fires_after_headers_and_compression_across_all_paths_a
           path: info.path().to_owned(),
           item_param: req.param("item").map(str::to_owned),
           #[cfg(feature = "compression")]
-          content_encoding: info.header("content-encoding").map(|v| v.into_owned()),
-          content_type_options: info.header("x-content-type-options").map(|v| v.into_owned()),
+          content_encoding: info.header("content-encoding").map(std::borrow::Cow::into_owned),
+          content_type_options: info.header("x-content-type-options").map(std::borrow::Cow::into_owned),
         });
       }
     })
@@ -699,7 +699,7 @@ async fn on_response_sync_provides_borrowed_view_isolates_panics_and_coexists_wi
         info.path().to_owned(),
         info.matched_route().map(str::to_owned),
         info.request_id().map(str::to_owned),
-        info.header("x-custom").map(|v| v.into_owned()),
+        info.header("x-custom").map(std::borrow::Cow::into_owned),
         req.param("id").map(str::to_owned),
       ));
     })

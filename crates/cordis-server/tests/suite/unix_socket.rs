@@ -171,7 +171,7 @@ async fn unix_socket_validation_and_schema() {
 
 #[cfg(unix)]
 fn assert_no_staging_dirs(dir: &std::path::Path) {
-  let leftovers: Vec<String> = std::fs::read_dir(dir).expect("read parent dir").filter_map(|e| e.ok()).filter_map(|e| e.file_name().into_string().ok()).filter(|name| name.starts_with(".c")).collect();
+  let leftovers: Vec<String> = std::fs::read_dir(dir).expect("read parent dir").filter_map(Result::ok).filter_map(|e| e.file_name().into_string().ok()).filter(|name| name.starts_with(".c")).collect();
   assert!(leftovers.is_empty(), "unexpected leftover staging directories in {}: {leftovers:?}", dir.display());
 }
 
@@ -308,7 +308,13 @@ fn unix_socket_cleanup_drop_offloads_and_removes_socket_on_startup_failure() {
     let child = root.with_child_scope();
     dispose(&child).await;
     let res = Server::start(&child, ServerConfig::default().with_unix_socket(&sock_disposed_str).with_unix_socket_mode(0o600)).await;
-    assert!(res.is_err(), "Server::start on a disposed child Context must fail after bind");
+    match res {
+      Err(cordis_server::ServerError::Core(err)) => {
+        assert!(err.to_string().contains("disposed"), "unexpected error for disposed child Context: {err}");
+      }
+      Ok(_) => panic!("Server::start on a disposed child Context must fail after bind"),
+      Err(other) => panic!("expected ServerError::Core for disposed child Context, got {other:?}"),
+    }
 
     // 2. Startup future is cancelled immediately after spawning the blocking bind task.
     let cancel_ctx = Context::new();

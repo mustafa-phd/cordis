@@ -132,12 +132,12 @@ impl HttpResponseData {
   );
 }
 
-pub(super) struct ResponseInner {
-  pub(super) data: HttpResponseData,
+struct ResponseInner {
+  data: HttpResponseData,
 }
 
 impl ResponseInner {
-  pub(super) fn set_body(&mut self, body: FinalizedBody) {
+  fn set_body(&mut self, body: FinalizedBody) {
     (self.data.body, self.data.trailers) = (body, None);
   }
 
@@ -147,9 +147,9 @@ impl ResponseInner {
   }
 }
 
-pub(super) struct ResponseSlot {
-  pub(super) finalized: AtomicBool,
-  pub(super) inner: Mutex<ResponseInner>,
+struct ResponseSlot {
+  finalized: AtomicBool,
+  inner: Mutex<ResponseInner>,
 }
 
 impl ResponseSlot {
@@ -235,7 +235,7 @@ impl ResponseBatch<'_> {
 
 #[derive(Clone)]
 pub struct Response {
-  pub(super) slot: Arc<ResponseSlot>,
+  slot: Arc<ResponseSlot>,
 }
 
 impl Default for Response {

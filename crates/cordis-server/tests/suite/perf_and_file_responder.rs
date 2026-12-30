@@ -279,11 +279,15 @@ fn content_disposition_rfc6266_rfc5987_and_injection_rejection() {
   assert!(non_ascii_only.to_header_value().starts_with("attachment; filename=\"download\"; filename*=UTF-8''"));
 
   // Control characters, CRLF, NUL, DEL, and empty filenames must be rejected
-  assert!(ContentDisposition::attachment_filename("").is_err());
-  assert!(ContentDisposition::attachment_filename("bad\r\nX-Injected: 1").is_err());
-  assert!(ContentDisposition::attachment_filename("bad\nfile").is_err());
-  assert!(ContentDisposition::attachment_filename("bad\0file").is_err());
-  assert!(ContentDisposition::attachment_filename("bad\x7ffile").is_err());
+  for bad in ["", "bad\r\nX-Injected: 1", "bad\nfile", "bad\0file", "bad\x7ffile"] {
+    match ContentDisposition::attachment_filename(bad) {
+      Err(ServerError::Http(e)) => {
+        assert_eq!(e.status, 400, "expected 400 for {bad:?}");
+        assert!(e.message.contains("invalid Content-Disposition filename"), "unexpected message for {bad:?}: {}", e.message);
+      }
+      other => panic!("expected Http(400) error for {bad:?}, got {other:?}"),
+    }
+  }
 }
 
 #[cfg(feature = "static-files")]

@@ -114,7 +114,7 @@ mod native {
     let fs = ctx.get_named::<Fs>("std:fs").ok_or_else(|| ServerError::internal("std:fs not registered"))?;
     let fs = fs.with_intercept(fs.resolve_intercept()).map_err(|e| ServerError::internal(e.to_string()))?;
     let root = resolve_root_url(&cfg.root)?;
-    let prefix = srv.resolve_intercept().path.map(prefix_from_path).unwrap_or_default();
+    let prefix = srv.resolve_intercept().path.map_or_default(prefix_from_path);
     let has_excludes = !cfg.exclude.is_empty();
     let cache_control_hv = cfg.cache_control.then(|| HeaderValue::from_str(&format!("public, max-age={}{}", cfg.max_age, if cfg.immutable { ", immutable" } else { "" })).ok()).flatten();
     let custom_headers =

@@ -188,10 +188,10 @@ pub(crate) mod native {
   use std::task::{Context, Poll};
   use url::Url;
 
-  pub(crate) const INLINE_STATIC_LIMIT: u64 = 64 * 1024;
+  const INLINE_STATIC_LIMIT: u64 = 64 * 1024;
   pub(crate) type FileCandidate = (Url, Url, Option<&'static str>);
 
-  pub(crate) enum OpenedStatic {
+  enum OpenedStatic {
     Empty,
     Inline(NativeBytes),
     Stream(NativeBytes, cordis_fs::ByteStream),
@@ -215,7 +215,7 @@ pub(crate) mod native {
       loop {
         match Pin::new(&mut *strm).poll_next(cx) {
           Poll::Pending => return Poll::Pending,
-          Poll::Ready(Some(Ok(chunk))) if chunk.is_empty() => continue,
+          Poll::Ready(Some(Ok(chunk))) if chunk.is_empty() => {}
           Poll::Ready(Some(Ok(chunk))) => {
             return match this.rem.checked_sub(chunk.len() as u64) {
               Some(next_rem) => {
@@ -290,7 +290,7 @@ pub(crate) mod native {
     out.push((logical.clone(), logical, None));
   }
 
-  pub(crate) fn negotiate_precompressed(header: &str) -> ([(&'static str, &'static str); 3], usize) {
+  fn negotiate_precompressed(header: &str) -> ([(&'static str, &'static str); 3], usize) {
     let (zstd, br, gz) = crate::http::accept::encoding_q_triple(header);
     let mut items = [(zstd, 0u8, ("zstd", ".zst")), (br, 1u8, ("br", ".br")), (gz, 2u8, ("gzip", ".gz"))];
     items.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -299,7 +299,7 @@ pub(crate) mod native {
     (out, len)
   }
 
-  pub(crate) fn format_etag<'a>(size: u64, mtime_ms: i64, pre: Option<&'static str>, buf: &'a mut [u8; 64]) -> &'a [u8] {
+  fn format_etag<'a>(size: u64, mtime_ms: i64, pre: Option<&'static str>, buf: &'a mut [u8; 64]) -> &'a [u8] {
     let m = mtime_ms.max(0) as u64;
     crate::fmt_stack(format_args!("W/\"{:x}-{m:x}{}{}\"", size, if pre.is_some() { "-" } else { "" }, pre.unwrap_or("")), buf)
   }
@@ -333,7 +333,7 @@ pub(crate) mod native {
     (rem == 0).then(|| OpenedStatic::Inline(NativeBytes::from(buf))).ok_or_else(|| ver_err("static file shrank during read"))
   }
 
-  pub(crate) async fn finalize_opened_body(fs: &Fs, url: Url, body: OpenedBody, s: &mut Stats, range: Option<(u64, u64)>, is_head: bool) -> Result<OpenedStatic, FsError> {
+  async fn finalize_opened_body(fs: &Fs, url: Url, body: OpenedBody, s: &mut Stats, range: Option<(u64, u64)>, is_head: bool) -> Result<OpenedStatic, FsError> {
     let expected_len = if is_head { return Ok(OpenedStatic::Empty) } else { range.map_or(s.size, |(a, b)| b - a + 1) };
     match body {
       OpenedBody::Inline(buf) => {
@@ -360,7 +360,7 @@ pub(crate) mod native {
     }
   }
 
-  pub(crate) fn opened_to_body(opened: OpenedStatic, expected_len: u64) -> FinalizedBody {
+  fn opened_to_body(opened: OpenedStatic, expected_len: u64) -> FinalizedBody {
     match opened {
       OpenedStatic::Empty => FinalizedBody::Empty,
       OpenedStatic::Inline(b) => FinalizedBody::from_native_bytes(b),
@@ -368,7 +368,7 @@ pub(crate) mod native {
     }
   }
 
-  pub(crate) fn apply_file_common_headers(
+  fn apply_file_common_headers(
     h: &mut Headers, etag: Option<&[u8]>, last_mod: Option<&[u8; 29]>, cache_control: Option<&HeaderValue>, pre: Option<&'static str>, precompressed_enabled: bool,
     custom_headers: &[(HeaderName, HeaderValue)],
   ) {
@@ -452,7 +452,7 @@ pub(crate) mod native {
     Ok(confined)
   }
 
-  pub(crate) type RequestFileParams<'a> = (Option<&'a Headers>, bool, [(&'static str, &'static str); 3], usize, usize);
+  type RequestFileParams<'a> = (Option<&'a Headers>, bool, [(&'static str, &'static str); 3], usize, usize);
 
   pub(crate) fn request_file_params(req: Option<&Request>, precompressed: bool) -> RequestFileParams<'_> {
     let (req_hdrs, is_head) = req.map_or((None, false), |r| ((!r.headers().is_empty()).then_some(r.headers()), r.method() == "HEAD"));
@@ -461,7 +461,7 @@ pub(crate) mod native {
     (req_hdrs, is_head, pre_buf, pre_len, inline_limit)
   }
 
-  pub(crate) async fn retry_fs_transient<T, Fut: std::future::Future<Output = Result<T, FsError>>>(mut f: impl FnMut() -> Fut) -> Result<T, FsError> {
+  pub(crate) async fn retry_fs_transient<T, Fut: Future<Output = Result<T, FsError>>>(mut f: impl FnMut() -> Fut) -> Result<T, FsError> {
     let mut attempt = 0u8;
     loop {
       match f().await {

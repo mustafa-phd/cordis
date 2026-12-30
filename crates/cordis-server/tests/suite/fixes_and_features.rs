@@ -889,13 +889,13 @@ async fn route_group_layered_scoped_state_and_from_ref_derivation() {
 
   v1.handle("GET", "/info", |State(t): State<Tenant>, State(g): State<GlobalTag>, State(a): State<AuthConfig>| async move { format!("{}:{}:{}", t.0, g.0, a.0) }).unwrap();
   v1.fallback_async(|req, res| async move {
-    let t = req.state::<Tenant>().map(|v| v.0).unwrap_or("none");
+    let t = req.state::<Tenant>().map_or("none", |v| v.0);
     res.status(404).text(format!("fb:{t}"));
     Ok(())
   })
   .unwrap();
   v1.on_error(|_err, req, res| async move {
-    let t = req.state::<Tenant>().map(|v| v.0).unwrap_or("none");
+    let t = req.state::<Tenant>().map_or("none", |v| v.0);
     res.status(418).text(format!("err:{t}"));
     Ok(())
   })
@@ -937,7 +937,7 @@ async fn route_group_layered_scoped_state_and_from_ref_derivation() {
     .get(
       "/step",
       async_middleware(|req, res, next| async move {
-        res.set_header("x-first", req.state::<Tenant>().map(|t| t.0).unwrap_or("none"));
+        res.set_header("x-first", req.state::<Tenant>().map_or("none", |t| t.0));
         next.run().await
       }),
       RouteOptions::new(),
@@ -947,7 +947,7 @@ async fn route_group_layered_scoped_state_and_from_ref_derivation() {
     .get(
       "/step",
       async_middleware(|req, res, next| async move {
-        res.set_header("x-second", req.state::<Tenant>().map(|t| t.0).unwrap_or("none"));
+        res.set_header("x-second", req.state::<Tenant>().map_or("none", |t| t.0));
         next.run().await
       }),
       RouteOptions::new(),
@@ -958,7 +958,7 @@ async fn route_group_layered_scoped_state_and_from_ref_derivation() {
       &ctx,
       "/chain/step",
       async_middleware(|req, res, _next| async move {
-        let seen = req.state::<Tenant>().map(|t| t.0).unwrap_or("none");
+        let seen = req.state::<Tenant>().map_or("none", |t| t.0);
         res.text(format!("third={seen}"));
         Ok(None)
       }),
@@ -1055,7 +1055,7 @@ async fn derive_state_fails_fast_and_scoped_error_hooks_preserve_params_and_isol
     .on_error(&ctx, move |_err, req, res| {
       let t = t_global.clone();
       async move {
-        let leaked = req.state::<ScopeTag>().map(|s| s.0).unwrap_or("none");
+        let leaked = req.state::<ScopeTag>().map_or("none", |s| s.0);
         let id = req.param("id").unwrap_or("none");
         t.push(format!("global:tag={leaked}:id={id}"));
         res.status(502).text(format!("global:tag={leaked}:id={id}"));
@@ -1071,7 +1071,7 @@ async fn derive_state_fails_fast_and_scoped_error_hooks_preserve_params_and_isol
     .on_error(move |_err, req, res| {
       let t = t_items.clone();
       async move {
-        let tag = req.state::<ScopeTag>().map(|s| s.0).unwrap_or("none");
+        let tag = req.state::<ScopeTag>().map_or("none", |s| s.0);
         let id = req.param("id").unwrap_or("none");
         t.push(format!("scoped:tag={tag}:id={id}"));
         res.status(418).text(format!("scoped:tag={tag}:id={id}"));
@@ -1088,7 +1088,7 @@ async fn derive_state_fails_fast_and_scoped_error_hooks_preserve_params_and_isol
     .on_error(move |_err, req, _res| {
       let t = t_bubble.clone();
       async move {
-        let tag = req.state::<ScopeTag>().map(|s| s.0).unwrap_or("none");
+        let tag = req.state::<ScopeTag>().map_or("none", |s| s.0);
         let id = req.param("id").unwrap_or("none");
         t.push(format!("bubble-scoped:tag={tag}:id={id}"));
         Ok(())
@@ -1128,7 +1128,7 @@ async fn server_route_check_event_sees_scoped_state_across_dispatch_paths() {
   let s = seen.clone();
   let _hook = ctx
     .on_default::<ServerRouteCheckEvent, _>(move |p| {
-      let tag = p.req.state::<CheckScope>().map(|v| v.0).unwrap_or("none");
+      let tag = p.req.state::<CheckScope>().map_or("none", |v| v.0);
       let id = p.req.param("id").unwrap_or("-");
       s.push(format!("{tag}:{}:{id}", p.req.path()));
       Ok(Some(tag == "blocked"))
@@ -1155,7 +1155,7 @@ async fn server_route_check_event_sees_scoped_state_across_dispatch_paths() {
   let fb_grp = srv.group(&ctx, "/deny").with_state(CheckScope("fb-allowed"));
   fb_grp
     .fallback_async(|req, res| async move {
-      res.status(404).text(format!("fb:{}", req.state::<CheckScope>().map(|v| v.0).unwrap_or("none")));
+      res.status(404).text(format!("fb:{}", req.state::<CheckScope>().map_or("none", |v| v.0)));
       Ok(())
     })
     .unwrap();
@@ -1370,7 +1370,7 @@ async fn server_start_failure_does_not_leak_service_registration() {
   let ctx = Context::new();
   let cfg = ServerConfig { host: "127.0.0.1".into(), port, ..ServerConfig::default() };
   let err = Server::start(&ctx, cfg).await;
-  assert!(err.is_err());
+  assert_internal_err(err, "no port");
   assert!(ctx.get_named::<Server>("std:server").is_none(), "failed Server::start must not leave std:server registered");
   drop(occupied);
   dispose(&ctx).await;

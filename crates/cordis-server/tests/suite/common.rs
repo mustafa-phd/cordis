@@ -948,7 +948,7 @@ pub(crate) async fn read_keep_alive_response(stream: &mut TcpStream) -> (u16, Ve
   .expect("keep-alive response head timed out");
   let head = std::str::from_utf8(&raw[..head_end]).expect("UTF-8 head");
   let status: u16 = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
-  let cl: usize = head.lines().skip(1).filter_map(|l| l.split_once(':')).find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length")).map(|(_, v)| v.trim().parse().unwrap()).unwrap_or(0);
+  let cl: usize = head.lines().skip(1).filter_map(|l| l.split_once(':')).find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length")).map_or(0, |(_, v)| v.trim().parse().unwrap());
   let total = head_end + 4 + cl;
   tokio::time::timeout(Duration::from_secs(3), async {
     while raw.len() < total {
