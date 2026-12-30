@@ -733,7 +733,7 @@ http_test!(ssrf_allow_loopback_schemes_redirects_and_hostnames, {
   te.close();
 });
 
-async fn poll_until_pending<F: std::future::Future>(mut fut: std::pin::Pin<&mut F>) -> Option<F::Output> {
+async fn poll_until_pending<F: Future>(mut fut: std::pin::Pin<&mut F>) -> Option<F::Output> {
   let mut done = false;
   std::future::poll_fn(|cx| {
     if done {
@@ -1752,7 +1752,7 @@ http_test!(https_connect_tunnel_errors_lf_wire_limits_and_https_egress_proxy, {
     let Some((rl, hdrs)) = read_sync_http_head(stream, &mut Vec::new()) else { return };
     asrv.lock().unwrap().push(stream.conn.alpn_protocol().map(<[u8]>::to_vec));
     assert!(hdrs.get("proxy-authorization").is_some_and(|v| v.starts_with("Basic ")));
-    let _ = (stream.write_all(&crate::common::tls_pki::forward_sync_http_get(&rl)), stream.flush());
+    let _ = (stream.write_all(&tls_pki::forward_sync_http_get(&rl)), stream.flush());
   })
   .await;
   let fwd_url = format!("https://alice:secret@localhost:{}", tls_fwd.port());

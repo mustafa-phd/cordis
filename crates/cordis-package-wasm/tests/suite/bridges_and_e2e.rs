@@ -338,10 +338,8 @@ async fn byte_bus_rpc_pubsub_capability_denial_and_resource_traps() {
     frag_resp,
     cordis_package_sdk::services::ssr::FragmentResponse {
       slot_id: 7,
-      head: vec![cordis_package_sdk::services::ssr::HeadElement::Meta { name: "x-plugin".into(), content: "plugin-a".into() }],
-      body: cordis_package_sdk::services::ssr::FragmentBody::Nodes(vec![
-        cordis_package_sdk::services::ssr::HtmlNode::element("section").attr("class", "card").child(cordis_package_sdk::services::ssr::HtmlNode::element("p").child("from-a:/docs")),
-      ]),
+      head: vec![HeadElement::Meta { name: "x-plugin".into(), content: "plugin-a".into() }],
+      body: cordis_package_sdk::services::ssr::FragmentBody::Nodes(vec![HtmlNode::element("section").attr("class", "card").child(HtmlNode::element("p").child("from-a:/docs")),]),
     }
   );
   let r2: EchoResponse = handle_a.call_service_typed("svc_a", "typed_host_call", &EchoRequest { text: "ping".into(), count: 5 }).await.unwrap();
@@ -1893,7 +1891,7 @@ async fn server_bridge_route_validation_and_pooled_streaming_affinity() {
   let FinalizedBody::Stream { stream: mut stream3, .. } = res3.body else { panic!() };
   assert_eq!(&stream3.next().await.unwrap().unwrap()[..], b"init1-");
   drop(stream3);
-  crate::common::wait_until(&close_notify, Duration::from_secs(2), "stream_close on drop", || !closed_ids.lock().unwrap().is_empty()).await;
+  common::wait_until(&close_notify, Duration::from_secs(2), "stream_close on drop", || !closed_ids.lock().unwrap().is_empty()).await;
   assert_eq!(*closed_ids.lock().unwrap(), vec![1u8]);
   fiber.dispose().await.unwrap();
 }
@@ -2018,7 +2016,7 @@ async fn ssr_rpc_service_shares_template_service_render_permit_pool_with_http() 
   let (server, cfg) = (Server::new_in_memory(&ctx, ServerConfig::default()).unwrap(), TemplateConfig { max_concurrent_renders: 1, render_permit_timeout: Duration::ZERO, ..Default::default() });
   let tpl_fiber = ctx.use_component(template_component_with_config(cfg)).unwrap();
   tpl_fiber.await_active().await.unwrap();
-  let (templates, entered, release) = (ctx.get_service::<TemplateService>().unwrap(), Arc::new(tokio::sync::Notify::new()), Arc::new(std::sync::Barrier::new(2)));
+  let (templates, entered, release) = (ctx.get_service::<TemplateService>().unwrap(), Arc::new(Notify::new()), Arc::new(std::sync::Barrier::new(2)));
   let (e_cl, r_cl) = (Arc::clone(&entered), Arc::clone(&release));
   templates.register_host_fn("hold", move |_| {
     e_cl.notify_one();
@@ -2057,7 +2055,7 @@ async fn ssr_rpc_service_shares_template_service_render_permit_pool_with_http() 
 async fn wasm_reapply_deduplicates_stateful_bridges_across_pool_lifecycle() {
   use cordis_package_wasm::wire::services::timer::ActiveTimerCountResponse;
   use cordis_package_wasm::wire::services::{SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER};
-  async fn mount_stateful_plugin(ctx: &Context, limits: WasmResourceLimits) -> (cordis_core::Fiber, WasmPluginHandle, ServerRouteRegistry, SsrBridge, Arc<WasmRpcService>) {
+  async fn mount_stateful_plugin(ctx: &Context, limits: WasmResourceLimits) -> (Fiber, WasmPluginHandle, ServerRouteRegistry, SsrBridge, Arc<WasmRpcService>) {
     let (server, reg) = (Server::new_in_memory(ctx, ServerConfig::default()).unwrap(), ServerRouteRegistry::new());
     reg.attach_http_bridge(WasmHttpBridge::new(server)).unwrap();
     let (ssr, timer_svc, _ds) = (SsrBridge::new(), Arc::new(timer_rpc_service(ctx.clone())), ctx.provide_named(SERVICE_SERVER, Arc::new(server_rpc_service(reg.clone()))).unwrap());
@@ -2573,7 +2571,7 @@ async fn server_bridge_reserved_prefix_shadow_bypass_regression() {
       .call_with_context(&caller, "register_route", encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: ok_path.into(), event_name: "ev".into() }).unwrap())
       .await
       .unwrap_or_else(|e| panic!("legitimate route {ok_path:?} must be allowed, got: {e}"));
-    let resp: RegisterRouteResponse = cordis_package_wasm::decode_postcard(&raw).unwrap();
+    let resp: RegisterRouteResponse = decode_postcard(&raw).unwrap();
     assert!(resp.route_id > 0);
   }
 }
@@ -2612,7 +2610,7 @@ async fn http_bridge_quota_releases_owner_entries_across_reloads() {
       .call_with_context(&caller, "request", encode_postcard(&HttpRequest { method: "GET".into(), url: url.clone(), headers: Vec::new(), body: Vec::new(), timeout_ms: Some(2_000) }).unwrap())
       .await
       .expect("buffered request must succeed");
-    let resp: HttpResponse = cordis_package_wasm::decode_postcard(&raw).unwrap();
+    let resp: HttpResponse = decode_postcard(&raw).unwrap();
     assert_eq!((resp.status, resp.body.as_slice()), (200, b"ok".as_slice()));
 
     let open_raw = svc
@@ -2623,7 +2621,7 @@ async fn http_bridge_quota_releases_owner_entries_across_reloads() {
       )
       .await
       .expect("stream_open must succeed after buffered quota released");
-    let open_resp: HttpStreamOpenResponse = cordis_package_wasm::decode_postcard(&open_raw).unwrap();
+    let open_resp: HttpStreamOpenResponse = decode_postcard(&open_raw).unwrap();
     // While stream is open, a second concurrent buffered request for the same owner must hit max_open_http_streams = 1.
     let quota_err = svc
       .call_with_context(&caller, "request", encode_postcard(&HttpRequest { method: "GET".into(), url: url.clone(), headers: Vec::new(), body: Vec::new(), timeout_ms: Some(2_000) }).unwrap())
@@ -2655,7 +2653,7 @@ async fn ssr_bridge_has_slot_provider_tracks_per_slot_registration() {
     )
     .await
     .expect("register_slot_provider must succeed");
-  let resp: RegisterSlotProviderResponse = cordis_package_wasm::decode_postcard(&raw).unwrap();
+  let resp: RegisterSlotProviderResponse = decode_postcard(&raw).unwrap();
   assert!(bridge.has_slot_provider("header"));
   assert!(!bridge.has_slot_provider("footer"));
 
@@ -2663,7 +2661,7 @@ async fn ssr_bridge_has_slot_provider_tracks_per_slot_registration() {
     .call_with_context(&caller, "unregister_slot_provider", encode_postcard(&UnregisterSlotProviderRequest { slot_id: resp.slot_id }).unwrap())
     .await
     .expect("unregister_slot_provider must succeed");
-  let unreg: UnregisterSlotProviderResponse = cordis_package_wasm::decode_postcard(&unreg_raw).unwrap();
+  let unreg: UnregisterSlotProviderResponse = decode_postcard(&unreg_raw).unwrap();
   assert!(unreg.removed);
   assert!(!bridge.has_slot_provider("header"));
 }
@@ -2698,14 +2696,14 @@ async fn server_bridge_rejects_unicode_whitespace_control_chars_and_canonicalize
   }
 
   // Registering /api//items/ canonicalizes to /api/items when stored and mounted.
-  let server = cordis_server::Server::new_in_memory(&ctx, cordis_server::ServerConfig::default()).unwrap();
-  let bridge = cordis_package_wasm::bridges::WasmHttpBridge::new(server.clone());
+  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  let bridge = WasmHttpBridge::new(server.clone());
   let _ = registry.attach_http_bridge(bridge);
   let r1_raw = svc
     .call_with_context(&caller, "register_route", encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: "/api//items/".into(), event_name: "ev".into() }).unwrap())
     .await
     .expect("canonicalizable route must succeed");
-  let r1: RegisterRouteResponse = cordis_package_wasm::decode_postcard(&r1_raw).unwrap();
+  let r1: RegisterRouteResponse = decode_postcard(&r1_raw).unwrap();
   assert!(r1.route_id > 0);
   assert_eq!(registry.route_count(), 1);
 }
@@ -2756,7 +2754,7 @@ async fn server_bridge_adversarial_route_patterns_bounded_and_high_count_registr
       .call_with_context(&caller, "register_route", encode_postcard(&RegisterRouteRequest { method: "GET".into(), path, event_name: format!("ev_{i}") }).unwrap())
       .await
       .unwrap_or_else(|e| panic!("route {i} failed: {e}"));
-    let resp: RegisterRouteResponse = cordis_package_wasm::decode_postcard(&raw).unwrap();
+    let resp: RegisterRouteResponse = decode_postcard(&raw).unwrap();
     assert!(resp.route_id > 0);
   }
   assert_eq!(registry.route_count(), 150);
@@ -2907,7 +2905,7 @@ async fn ssr_independent_slot_quota_structured_html_validation_and_wasm_helper_l
   assert!(tpl_svc.has_scoped_host_fn("acme", "badge"), "non-host plugin helper must be namespace-scoped");
 
   let host_caller = WasmRpcCallerContext::host().with_context(ctx.clone());
-  let props = encode_postcard(&std::collections::HashMap::from([("name".to_owned(), TemplateValue::String("ada".into()))])).unwrap();
+  let props = encode_postcard(&HashMap::from([("name".to_owned(), TemplateValue::String("ada".into()))])).unwrap();
   let resp: RenderTemplateResponse = rpc_call(&rpc2, &host_caller, "render_template", &RenderTemplateRequest { template_id: "helper.cordis".into(), props }).await.unwrap();
   assert_eq!(resp.html, "<p>[WASM_BADGE]</p>");
 
@@ -2975,14 +2973,14 @@ async fn ssr_template_helper_capability_scoping_async_handoff_reentrancy_and_slo
 
   // Render via render_template RPC (which runs on spawn_blocking with BlockingRenderGuard) succeeds on multi-thread runtime.
   let host_caller = WasmRpcCallerContext::host().with_context(ctx.clone());
-  let rpc_props = encode_postcard(&std::collections::HashMap::from([("name".to_owned(), TemplateValue::String("world".into()))])).unwrap();
+  let rpc_props = encode_postcard(&HashMap::from([("name".to_owned(), TemplateValue::String("world".into()))])).unwrap();
   let rpc_rendered: RenderTemplateResponse =
     rpc_call(&rpc, &host_caller, "render_template", &RenderTemplateRequest { template_id: "page.cordis".into(), props: rpc_props }).await.expect("render_template RPC with WASM helper must succeed");
   assert_eq!(rpc_rendered.html, "<p>HELLO_ASYNC</p>");
 
   // Direct sync scoped TemplateService render on an async Tokio worker without BlockingRenderGuard must fail fast without panicking.
   let scoped_tpl = ctx.get_service::<TemplateService>().unwrap();
-  let props = std::collections::HashMap::from([("name".to_owned(), TemplateValue::String("world".into()))]);
+  let props = HashMap::from([("name".to_owned(), TemplateValue::String("world".into()))]);
   let sync_err = TemplateService::call_with_cancel(&scoped_tpl, cordis_template::TemplateRequest { path: "page.cordis".into(), props }, None)
     .expect_err("direct sync render on Tokio async worker without BlockingRenderGuard must fail fast");
   assert!(sync_err.to_string().contains("Tokio async worker"), "expected Tokio async worker error, got: {sync_err}");
@@ -2995,9 +2993,9 @@ async fn ssr_template_helper_capability_scoping_async_handoff_reentrancy_and_slo
   let loop_wasm = {
     let defs = format!(
       r#"(data (i32.const 1024) "{svc}") (data (i32.const 1040) "register_template_helper") (data (i32.const 1080) "render_template") (data (i32.const 2048) "{reg}") (data (i32.const 3072) "{ren}")"#,
-      svc = common::escape_wat_bytes(SERVICE_SSR.as_bytes()),
-      reg = common::escape_wat_bytes(&reg_loop),
-      ren = common::escape_wat_bytes(&render_req),
+      svc = escape_wat_bytes(SERVICE_SSR.as_bytes()),
+      reg = escape_wat_bytes(&reg_loop),
+      ren = escape_wat_bytes(&render_req),
     );
     let apply = format!(
       "(call $host_call (i32.const 1024) (i32.const {svc_len}) (i32.const 1040) (i32.const 24) (i32.const 2048) (i32.const {reg_len}) (i32.const 512)) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)",
@@ -3009,9 +3007,9 @@ async fn ssr_template_helper_capability_scoping_async_handoff_reentrancy_and_slo
       svc_len = SERVICE_SSR.len(),
       ren_len = render_req.len(),
     );
-    common::compile_plugin("self_reentrant_loop", common::PluginSpec { pages: 2, bump_start: 8192, host_call: true, defs: &defs, apply: &apply, on_call: &on_call, ..Default::default() })
+    compile_plugin("self_reentrant_loop", PluginSpec { pages: 2, bump_start: 8192, host_call: true, defs: &defs, apply: &apply, on_call: &on_call, ..Default::default() })
   };
-  let obs = cordis_package_wasm::WasmPluginObserver::new();
+  let obs = WasmPluginObserver::new();
   let compiled_loop = loader.compile(cordis_package_wasm::WasmSource::Bytes { name: "loop.wasm".into(), bytes: loop_wasm }, CompileOptions::default()).await.unwrap().unwrap();
   let comp_loop = loader
     .into_component(compiled_loop, ComponentOptions { inject: Inject::from_names([SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME]), observer: Some(obs.clone()), ..Default::default() })
@@ -3023,7 +3021,7 @@ async fn ssr_template_helper_capability_scoping_async_handoff_reentrancy_and_slo
   let reentrant_err = loop_handle.call_service_bytes("s", "trigger", &[]).await.expect_err("self-reentrant template helper call must fail");
   let elapsed = t0.elapsed();
   assert!(reentrant_err.is_reentrant(), "expected WasmHostError::ReentrantCall from self-reentrant template helper, got: {reentrant_err:?}");
-  assert!(elapsed < std::time::Duration::from_secs(2), "self-reentrant call must fail immediately, not deadlock for 5s timeout (took {elapsed:?}, err: {reentrant_err})");
+  assert!(elapsed < Duration::from_secs(2), "self-reentrant call must fail immediately, not deadlock for 5s timeout (took {elapsed:?}, err: {reentrant_err})");
   fiber_loop.dispose().await.unwrap();
 
   // 4. render_slot_raw / render_slot / render_fragment: strings "\x01X" and "\0" render verbatim, and FragmentEvent handles Error explicitly.
@@ -3131,7 +3129,7 @@ async fn fs_write_stream_preserves_timeout_error_and_releases_quota_on_finish_or
   // Case A: stream times out before finish -> write_stream_finish surfaces timeout error (not "not found") and frees quota.
   let caller = WasmRpcCallerContext::for_plugin(202, Arc::new(HashSet::new()), &limits).with_fs_root(Some("sub".into()));
   let opened: WriteStreamOpenResponse = rpc_call(&fs_svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: "timeout1.txt".into() }).await.unwrap();
-  tokio::time::advance(std::time::Duration::from_millis(31_000)).await;
+  tokio::time::advance(Duration::from_millis(31_000)).await;
   for _ in 0..8 {
     tokio::task::yield_now().await;
   }
@@ -3142,7 +3140,7 @@ async fn fs_write_stream_preserves_timeout_error_and_releases_quota_on_finish_or
   // Case B: stream times out and caller calls write_stream_chunk -> surfaces timeout error and frees quota.
   let opened2: WriteStreamOpenResponse =
     rpc_call(&fs_svc, &caller, "write_stream_open", &WriteStreamOpenRequest { path: "timeout2.txt".into() }).await.expect("quota must be freed after timeout finish");
-  tokio::time::advance(std::time::Duration::from_millis(31_000)).await;
+  tokio::time::advance(Duration::from_millis(31_000)).await;
   for _ in 0..8 {
     tokio::task::yield_now().await;
   }
@@ -3156,7 +3154,7 @@ async fn fs_write_stream_preserves_timeout_error_and_releases_quota_on_finish_or
   let fiber_caller = WasmRpcCallerContext::for_plugin(202, Arc::new(HashSet::new()), &limits).with_fs_root(Some("sub".into())).with_context(child.clone());
   let _opened3: WriteStreamOpenResponse =
     rpc_call(&fs_svc, &fiber_caller, "write_stream_open", &WriteStreamOpenRequest { path: "timeout3.txt".into() }).await.expect("quota must be freed after timeout chunk");
-  tokio::time::advance(std::time::Duration::from_millis(31_000)).await;
+  tokio::time::advance(Duration::from_millis(31_000)).await;
   for _ in 0..8 {
     tokio::task::yield_now().await;
   }
@@ -3218,7 +3216,7 @@ async fn ssr_template_helper_current_thread_blocking_context_and_stack_isolation
   let scoped_bg = scoped_tpl.clone();
   let (tx, rx) = tokio::sync::oneshot::channel();
   std::thread::spawn(move || {
-    let res = TemplateService::call_with_cancel(&scoped_bg, cordis_template::TemplateRequest { path: "page.cordis".into(), props: std::collections::HashMap::new() }, None);
+    let res = TemplateService::call_with_cancel(&scoped_bg, cordis_template::TemplateRequest { path: "page.cordis".into(), props: HashMap::new() }, None);
     let _ = tx.send(res);
   });
   let bg_res = rx.await.unwrap().expect("non-Tokio OS thread render must succeed");
@@ -3238,7 +3236,7 @@ async fn ssr_template_helper_current_thread_blocking_context_and_stack_isolation
   });
   entered_wait.await.unwrap();
 
-  let sync_err = TemplateService::call_with_cancel(&scoped_tpl, cordis_template::TemplateRequest { path: "page.cordis".into(), props: std::collections::HashMap::new() }, None)
+  let sync_err = TemplateService::call_with_cancel(&scoped_tpl, cordis_template::TemplateRequest { path: "page.cordis".into(), props: HashMap::new() }, None)
     .expect_err("sync render on current_thread runtime thread must return clean error, not panic");
   assert!(sync_err.to_string().contains("Tokio async worker"), "expected Tokio async worker error, got: {sync_err}");
 
@@ -3256,9 +3254,9 @@ async fn ssr_template_helper_current_thread_blocking_context_and_stack_isolation
   let loop_wasm = {
     let defs = format!(
       r#"(data (i32.const 1024) "{svc}") (data (i32.const 1040) "register_template_helper") (data (i32.const 1080) "render_template") (data (i32.const 2048) "{reg}") (data (i32.const 3072) "{ren}")"#,
-      svc = common::escape_wat_bytes(SERVICE_SSR.as_bytes()),
-      reg = common::escape_wat_bytes(&reg_loop),
-      ren = common::escape_wat_bytes(&render_req),
+      svc = escape_wat_bytes(SERVICE_SSR.as_bytes()),
+      reg = escape_wat_bytes(&reg_loop),
+      ren = escape_wat_bytes(&render_req),
     );
     let apply = format!(
       "(call $host_call (i32.const 1024) (i32.const {svc_len}) (i32.const 1040) (i32.const 24) (i32.const 2048) (i32.const {reg_len}) (i32.const 512)) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)",
@@ -3270,9 +3268,9 @@ async fn ssr_template_helper_current_thread_blocking_context_and_stack_isolation
       svc_len = SERVICE_SSR.len(),
       ren_len = render_req.len(),
     );
-    common::compile_plugin("ct_self_reentrant_loop", common::PluginSpec { pages: 2, bump_start: 8192, host_call: true, defs: &defs, apply: &apply, on_call: &on_call, ..Default::default() })
+    compile_plugin("ct_self_reentrant_loop", PluginSpec { pages: 2, bump_start: 8192, host_call: true, defs: &defs, apply: &apply, on_call: &on_call, ..Default::default() })
   };
-  let obs = cordis_package_wasm::WasmPluginObserver::new();
+  let obs = WasmPluginObserver::new();
   let compiled_loop = loader.compile(cordis_package_wasm::WasmSource::Bytes { name: "ct-loop.wasm".into(), bytes: loop_wasm }, CompileOptions::default()).await.unwrap().unwrap();
   let comp_loop = loader
     .into_component(compiled_loop, ComponentOptions { inject: Inject::from_names([SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME]), observer: Some(obs.clone()), ..Default::default() })

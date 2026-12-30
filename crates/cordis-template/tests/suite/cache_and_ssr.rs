@@ -997,7 +997,7 @@ mod native {
     assert_eq!(evs.len(), expected.len());
     for (ev, (_, exp_path)) in evs.iter().zip(expected.iter()) {
       assert_eq!(ev.kind, WatchEventKind::CreateDir);
-      assert_eq!(ev.path, std::path::Path::new(exp_path));
+      assert_eq!(ev.path, Path::new(exp_path));
       assert!(ev.invalidated.is_empty());
     }
     assert_paths(&cache, &["comp/nav.cordis", "pages/index.cordis"], &[]);
@@ -1020,7 +1020,7 @@ mod native {
     assert_eq!(evs.len(), expected.len());
     for (ev, (_, exp_path)) in evs.iter().zip(expected.iter()) {
       assert_eq!(ev.kind, WatchEventKind::Any);
-      assert_eq!(ev.path, std::path::Path::new(exp_path));
+      assert_eq!(ev.path, Path::new(exp_path));
       assert!(ev.invalidated.is_empty());
     }
     assert_paths(&cache, &["comp/nav.cordis", "pages/index.cordis"], &[]);
@@ -1786,7 +1786,7 @@ async fn ssr_head_and_slot_resolver_enforce_timeouts_error_modes_output_limit_an
     let mut fut = std::pin::pin!(run_case(cfg, resolver, head, stream));
     let counter = Arc::new(WakeCounter { wakes: AtomicUsize::new(0), notify: tokio::sync::Notify::new() });
     let waker = Waker::from(Arc::clone(&counter));
-    fn poll_once<F: std::future::Future>(f: &mut std::pin::Pin<&mut F>, waker: &Waker) -> Option<F::Output> {
+    fn poll_once<F: Future>(f: &mut std::pin::Pin<&mut F>, waker: &Waker) -> Option<F::Output> {
       let mut cx = TaskContext::from_waker(waker);
       match f.as_mut().poll(&mut cx) {
         Poll::Ready(res) => Some(res),
@@ -2620,7 +2620,7 @@ async fn buffered_template_response_preserves_nonce_link_headers_and_serde_compa
   let n3 = verify_resp("call_with_cancel", &r_call);
   let n4 = verify_resp("call_with_permit_and_cancel", &r_permit);
   let n5 = verify_resp("CallableService::invoke", &r_invoke);
-  let unique: std::collections::HashSet<&str> = [n1.as_str(), n2.as_str(), n3.as_str(), n4.as_str(), n5.as_str()].into_iter().collect();
+  let unique: HashSet<&str> = [n1.as_str(), n2.as_str(), n3.as_str(), n4.as_str(), n5.as_str()].into_iter().collect();
   assert_eq!(unique.len(), 5, "per-request nonces must rotate across buffered entry points");
 
   // 2. serde_json round-trip, legacy JSON (without nonce/link_headers) deserialization, and postcard round-trip.
@@ -3496,7 +3496,7 @@ async fn wave35a_postcard_host_faults_slot_props_typed_errors_past_64_and_single
   assert_eq!(r1.html, "<span>EMPTY</span>");
   let schema = BTreeMap::from([("theme".into(), Some(TemplateValue::String("dark".into())))]);
   let default_tpl = cordis_template::TemplateCompiler::new().compile_with_props(r#"<slot name="default_slot">fb</slot>"#, schema).unwrap();
-  let r2 = cordis_template::render_to_string_async(&default_tpl, &HashMap::new(), &RenderContext::new().with_slot_resolver((*resolver).clone())).await.unwrap();
+  let r2 = render_to_string_async(&default_tpl, &HashMap::new(), &RenderContext::new().with_slot_resolver((*resolver).clone())).await.unwrap();
   assert_eq!(r2, "<span>dark</span>");
 
   // Pre-cancelled render_scoped_with_permit_and_cancel returns Cancelled and releases permit.
@@ -3522,7 +3522,7 @@ async fn wave35a_postcard_host_faults_slot_props_typed_errors_past_64_and_single
   }
   let tpl70 = svc_err.cache().read().unwrap().get_by_path("many_err.cordis").unwrap();
   let ctx70 = svc_err.render_context_for("many_err.cordis").unwrap();
-  let err70 = cordis_template::render_to_string_async(&tpl70, &HashMap::new(), &ctx70).await.unwrap_err();
+  let err70 = render_to_string_async(&tpl70, &HashMap::new(), &ctx70).await.unwrap_err();
   assert!(matches!(err70, TemplateError::Cache(_)), "expected typed TemplateError::Cache preserved past 64 slots, got: {err70:?}");
 
   // 4. Single-pass RenderHead + bootstrap: template evaluates once, bootstrap script emitted once, head merged cleanly.
@@ -3913,18 +3913,18 @@ async fn wave43a_vm_budget_enforced_on_postcard_host_and_slot_props() {
   let mut tight_ctx = RenderContext::new().with_slot_resolver(resolver.clone());
   tight_ctx.limits = VmLimits { max_allocations: 64, ..VmLimits::default() };
   let big_props = props([("blob", TemplateValue::String("x".repeat(512)))]);
-  let slot_err = cordis_template::render_to_string_async(&slot_tpl, &big_props, &tight_ctx).await.unwrap_err();
+  let slot_err = render_to_string_async(&slot_tpl, &big_props, &tight_ctx).await.unwrap_err();
   assert!(matches!(slot_err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 64 }, .. }), "got {slot_err:?}");
 
   // Many small props should also trip budget while collecting before postcard serialization.
   let many_props: HashMap<String, TemplateValue> = (0..20).map(|i| (format!("k{i}"), TemplateValue::Int(i))).collect();
-  let slot_err2 = cordis_template::render_to_string_async(&slot_tpl, &many_props, &tight_ctx).await.unwrap_err();
+  let slot_err2 = render_to_string_async(&slot_tpl, &many_props, &tight_ctx).await.unwrap_err();
   assert!(matches!(slot_err2, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 64 }, .. }), "got {slot_err2:?}");
 
   // Small props within budget succeed (encoded on stack via with_encoded_postcard_bounded).
   let small_props = props([("a", TemplateValue::Int(1))]);
   let ok_ctx = RenderContext::new().with_slot_resolver(resolver);
-  assert_eq!(cordis_template::render_to_string_async(&slot_tpl, &small_props, &ok_ctx).await.unwrap(), "<span>OK</span>");
+  assert_eq!(render_to_string_async(&slot_tpl, &small_props, &ok_ctx).await.unwrap(), "<span>OK</span>");
 
   // 2. Postcard host calls: tight VmLimits::max_allocations returns AllocationLimitExceeded for both request and response,
   // while tighter max_payload_bytes preserves HostCallFailed.
@@ -4166,22 +4166,22 @@ async fn unified_csp_nonce_cancellation_and_typed_template_chunks() {
   let script_tpl = compile(r#"<script>a()</script><p>{$nonce}</p>"#);
   let missing_ctx = RenderContext::new().with_options(RenderOptions::new()); // PerRequest, nonce: None
   assert!(cordis_template::render_to_string(&script_tpl, &HashMap::new(), &missing_ctx).is_err());
-  assert!(cordis_template::render_to_string_async(&script_tpl, &HashMap::new(), &missing_ctx).await.is_err());
-  assert!(cordis_template::render_stream(&script_tpl, &HashMap::new(), &missing_ctx).is_err());
+  assert!(render_to_string_async(&script_tpl, &HashMap::new(), &missing_ctx).await.is_err());
+  assert!(render_stream(&script_tpl, &HashMap::new(), &missing_ctx).is_err());
 
   let invalid_per_req = RenderContext::new().with_options(RenderOptions::new().with_nonce("bad nonce!"));
   let invalid_disabled = RenderContext::new().with_options(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_nonce("bad nonce!"));
   for ctx in [&invalid_per_req, &invalid_disabled] {
     assert!(cordis_template::render_to_string(&script_tpl, &HashMap::new(), ctx).is_err());
-    assert!(cordis_template::render_to_string_async(&script_tpl, &HashMap::new(), ctx).await.is_err());
-    assert!(cordis_template::render_stream(&script_tpl, &HashMap::new(), ctx).is_err());
+    assert!(render_to_string_async(&script_tpl, &HashMap::new(), ctx).await.is_err());
+    assert!(render_stream(&script_tpl, &HashMap::new(), ctx).is_err());
   }
 
   // Explicit valid nonce under NoncePolicy::Disabled is honored consistently.
   let explicit_disabled = RenderContext::new().with_options(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_nonce("exp-123"));
   let exp_sync = cordis_template::render_to_string(&script_tpl, &HashMap::new(), &explicit_disabled).unwrap();
   assert_eq!(exp_sync, r#"<script nonce="exp-123">a()</script><p>exp-123</p>"#);
-  let mut exp_stream = cordis_template::render_stream(&script_tpl, &HashMap::new(), &explicit_disabled).unwrap();
+  let mut exp_stream = render_stream(&script_tpl, &HashMap::new(), &explicit_disabled).unwrap();
   let mut exp_stream_out = String::new();
   while let Some(c) = exp_stream.next().await {
     exp_stream_out.push_str(&c.unwrap());
@@ -4214,7 +4214,7 @@ async fn unified_csp_nonce_cancellation_and_typed_template_chunks() {
   let cancel_ctx = RenderContext::new().with_cancel_flag(Arc::clone(&cancelled));
   let simple_tpl = compile("<div>hello</div>");
   assert!(matches!(cordis_template::render_to_string(&simple_tpl, &HashMap::new(), &cancel_ctx), Err(TemplateError::Vm { kind: cordis_template::VmErrorKind::Cancelled, .. })));
-  assert!(matches!(cordis_template::render_stream(&simple_tpl, &HashMap::new(), &cancel_ctx), Err(TemplateError::Vm { kind: cordis_template::VmErrorKind::Cancelled, .. })));
+  assert!(matches!(render_stream(&simple_tpl, &HashMap::new(), &cancel_ctx), Err(TemplateError::Vm { kind: cordis_template::VmErrorKind::Cancelled, .. })));
 
   // 4. Typed template chunks: clean template renders identically across sync/bootstrap/OOO/InOrder; dirty {@html} with </template> is escaped in streaming suspense.
   let clean_tpl = compile(r#"<main><div {#if props.on}class="on"{/if}><h1>{props.title}</h1><slot name="feed"><em>loading</em></slot></div></main>"#);
@@ -4224,7 +4224,7 @@ async fn unified_csp_nonce_cancellation_and_typed_template_chunks() {
   for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
     let rc =
       RenderContext::new().with_options(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(mode)).with_async_slot("feed", || async { Ok("<p>async-ok</p>".into()) });
-    let mut s = cordis_template::render_stream(&clean_tpl, &props, &rc).unwrap();
+    let mut s = render_stream(&clean_tpl, &props, &rc).unwrap();
     let mut out = String::new();
     while let Some(c) = s.next().await {
       out.push_str(&c.unwrap());
@@ -4238,7 +4238,7 @@ async fn unified_csp_nonce_cancellation_and_typed_template_chunks() {
   let mut dirty_props = HashMap::new();
   dirty_props.insert("raw".into(), TemplateValue::String("<span>ok</template><script>bad()</script></span>".into()));
   let dirty_rc = RenderContext::new().with_options(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled)).with_async_slot("s", || async { Ok("<b>resolved</template></b>".into()) });
-  let mut ds = cordis_template::render_stream(&dirty_tpl, &dirty_props, &dirty_rc).unwrap();
+  let mut ds = render_stream(&dirty_tpl, &dirty_props, &dirty_rc).unwrap();
   let mut dout = String::new();
   while let Some(c) = ds.next().await {
     dout.push_str(&c.unwrap());
@@ -4323,7 +4323,7 @@ async fn conditional_csp_nonce_injection_and_clean_chunk_template_escaping() {
       let h = bad_html.clone();
       async move { Ok(h) }
     });
-    let mut ooo_stream = cordis_template::render_stream(&outer_tpl, &HashMap::new(), &outer_rc).unwrap();
+    let mut ooo_stream = render_stream(&outer_tpl, &HashMap::new(), &outer_rc).unwrap();
     let mut oout = String::new();
     while let Some(c) = ooo_stream.next().await {
       oout.push_str(&c.unwrap());

@@ -527,7 +527,7 @@ fn wal_fault_hardening_corrupt_header_max_bytes_torn_rollback_delete_errors_and_
   // 2. Externally truncated 0-byte WAL re-initializes header cleanly on load.
   let zero_path = tmp.path().join("zero.wal");
   let zero_wal = Arc::new(PostcardWalBackend::open(&zero_path).expect("open zero"));
-  std::fs::OpenOptions::new().write(true).truncate(true).open(&zero_path).expect("truncate to 0");
+  OpenOptions::new().write(true).truncate(true).open(&zero_path).expect("truncate to 0");
   let zero_kv = KvStore::new().with_backend(zero_wal).expect("load 0-byte WAL");
   zero_kv.set("s".to_owned(), "k".to_owned(), b"v".to_vec(), None).expect("set after 0-byte init");
   drop(zero_kv);
@@ -553,7 +553,7 @@ fn wal_fault_hardening_corrupt_header_max_bytes_torn_rollback_delete_errors_and_
   let len_before = std::fs::metadata(&torn_path).expect("len before").len();
   {
     use std::io::Write;
-    let mut f = std::fs::OpenOptions::new().append(true).open(&torn_path).expect("open torn for append");
+    let mut f = OpenOptions::new().append(true).open(&torn_path).expect("open torn for append");
     f.write_all(&[1u8; 17]).expect("append torn tail");
   }
   {

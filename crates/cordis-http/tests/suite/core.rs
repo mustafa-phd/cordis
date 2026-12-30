@@ -1525,7 +1525,7 @@ fn compress_stream_inline_after_threshold_and_coalescing() {
       let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
       let pending = Arc::new(AtomicBool::new(false));
       let p_s = Arc::clone(&pending);
-      let inp = futures_util::stream::poll_fn(move |cx| match rx.poll_recv(cx) {
+      let inp = stream::poll_fn(move |cx| match rx.poll_recv(cx) {
         Poll::Ready(Some(i)) => {
           p_s.store(false, Ordering::Release);
           Poll::Ready(Some(i))
@@ -1646,7 +1646,7 @@ async fn bytes_to_native_zero_copy_and_outbound_bodies() {
   }
   let ns_chunk = ntex::util::Bytes::from(vec![b's'; 128]);
   let ns_ptr = ns_chunk.as_ptr();
-  let ns_body = RequestBody::native_stream(futures_util::stream::iter([Ok(ns_chunk)]), None);
+  let ns_body = RequestBody::native_stream(stream::iter([Ok(ns_chunk)]), None);
   let mut ns_taken = ns_body.take_native_stream().expect("native stream");
   assert_eq!(ns_taken.next().await.unwrap().unwrap().as_ptr(), ns_ptr);
 
@@ -2034,7 +2034,7 @@ async fn unified_redirect_state_machine_first_hop_and_multi_hop() {
     );
     let hops = Arc::new(Mutex::new(Vec::new()));
     let hc = Arc::clone(&hops);
-    type HopFut = std::pin::Pin<Box<dyn std::future::Future<Output = Result<RedirectAction, HttpError>> + Send>>;
+    type HopFut = std::pin::Pin<Box<dyn Future<Output = Result<RedirectAction, HttpError>> + Send>>;
     assert_eq!(
       http
         .get(origin_a.url_for("/cred-start"))
@@ -2110,7 +2110,7 @@ fn config_schema_roundtrip_default_populated_and_rejects_phantoms() {
   #[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
   {
     let dj = serde_json::to_value(HttpConfig::default()).unwrap();
-    assert!(schema.validate(&crate::common::json_to_cv(&dj)).is_ok());
+    assert!(schema.validate(&json_to_cv(&dj)).is_ok());
     let _: HttpConfig = serde_json::from_value(dj).unwrap();
     let full = HttpConfig {
       proxy: Some(ProxyConfig::http("http://127.0.0.1:8080").with_no_proxy("localhost,127.0.0.1")),
@@ -2122,7 +2122,7 @@ fn config_schema_roundtrip_default_populated_and_rejects_phantoms() {
       ..Default::default()
     };
     let fj = serde_json::to_value(&full).unwrap();
-    assert!(schema.validate(&crate::common::json_to_cv(&fj)).is_ok());
+    assert!(schema.validate(&json_to_cv(&fj)).is_ok());
     let rt: HttpConfig = serde_json::from_value(fj).unwrap();
     let rp = rt.proxy.unwrap();
     assert_eq!(
@@ -2502,7 +2502,7 @@ fn http_config_resolve_overrides_validation_merge_and_serialization() {
   #[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
   {
     let jv = serde_json::to_value(&merged).unwrap();
-    assert!(cordis_http::config_schema().validate(&crate::common::json_to_cv(&jv)).is_ok());
+    assert!(cordis_http::config_schema().validate(&json_to_cv(&jv)).is_ok());
     let json_rt: HttpConfig = serde_json::from_value(jv).unwrap();
     assert_eq!(json_rt, merged);
   }
@@ -2739,7 +2739,7 @@ fn http_version_policy_config_serde_schema_merge_and_builders() {
 
   #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
   {
-    let _tls_guard = crate::common::tls_cache_read_guard_blocking();
+    let _tls_guard = tls_cache_read_guard_blocking();
     use cordis_http::{cached_http_rustls_client_config_for_version, cached_http_rustls_client_config_with_digest};
     let tls = HttpTlsConfig::new().with_session_cache_capacity(73);
     let (c_auto, d_auto) = cached_http_rustls_client_config_for_version(&tls, HttpVersionPolicy::Auto).unwrap();
@@ -2823,7 +2823,7 @@ fn tcp_socket_options_config_merge_validation_and_wasm_stub() {
   #[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
   {
     let jv = serde_json::to_value(&base).unwrap();
-    assert!(cordis_http::config_schema().validate(&crate::common::json_to_cv(&jv)).is_ok());
+    assert!(cordis_http::config_schema().validate(&json_to_cv(&jv)).is_ok());
     let rt: HttpConfig = serde_json::from_value(jv).unwrap();
     assert_eq!(rt, base);
   }

@@ -15,7 +15,6 @@ use bytes::Bytes;
 use cordis_core::Context;
 #[cfg(feature = "static-files")]
 use cordis_fs::{Fs, FsIntercept, FsPermissionSet, FsProvider, LocalFs};
-#[cfg(feature = "tls")]
 use cordis_server::BodyLimit;
 #[cfg(any(feature = "compression", feature = "tls"))]
 use cordis_server::RouteOptions;
@@ -49,8 +48,9 @@ use futures_util::future::join_all;
 use futures_util::stream;
 #[cfg(feature = "tls")]
 use ntex::http::{Method, Version};
+use tokio::io::AsyncReadExt;
 #[cfg(feature = "static-files")]
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 #[cfg(feature = "tls")]
 use tokio::sync::Barrier;
 use tokio::sync::{Notify, mpsc};
@@ -59,6 +59,8 @@ use url::Url;
 
 #[cfg(feature = "json")]
 use crate::common::FailingSerialize;
+#[cfg(feature = "ssr")]
+use crate::common::TestResponse;
 #[cfg(any(feature = "compression", feature = "ssr"))]
 use crate::common::assert_stream_err;
 #[cfg(any(feature = "ssr", feature = "static-files"))]
@@ -73,9 +75,9 @@ use crate::common::{ALL_ENCS, assert_compressed_get, assert_stream_roundtrip, de
 use crate::common::{
   HookedLocalFs, ReadAction, StaticApp, TempDir, connect_loopback, mount_static, mount_static_no_comp, read_keep_alive_response, root_text_fallback, send_get_hdr, start_server, write_files,
 };
-use crate::common::{TestRequest, assert_internal_err, collect_stream, dispose, get_sync, hdrs, inject_raw, read_stream_until_eof_paced, send, send_ae, send_get, start_no_comp, start_with, timed};
-#[cfg(feature = "ssr")]
-use crate::common::{TestResponse, in_mem};
+use crate::common::{
+  TestRequest, assert_internal_err, collect_stream, dispose, get_sync, hdrs, in_mem, inject_raw, read_stream_until_eof_paced, send, send_ae, send_get, start_no_comp, start_with, timed,
+};
 #[cfg(feature = "tls")]
 use crate::common::{run_h2_client, start_h2_server};
 
@@ -313,7 +315,7 @@ async fn buffered_and_streaming_compression_single_worker_roundtrip_and_responsi
   let fb_in = Bytes::from(large_payload.clone());
   let fb_out = std::thread::spawn(move || {
     let mut fut = std::pin::pin!(inject_compressed_bytes(CompressionEncoding::Gzip, fb_in));
-    match std::future::Future::poll(fut.as_mut(), &mut std::task::Context::from_waker(std::task::Waker::noop())) {
+    match Future::poll(fut.as_mut(), &mut std::task::Context::from_waker(std::task::Waker::noop())) {
       Poll::Ready(res) => res,
       Poll::Pending => panic!("inline fallback should resolve immediately"),
     }
@@ -475,7 +477,7 @@ async fn streaming_compression_roundtrip_parity_errors_drop_and_sync_fallback() 
   let sync_out = std::thread::spawn(move || {
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     let mut init = std::pin::pin!(inject_compressed_stream(CompressionEncoding::Gzip, Box::pin(stream::iter(sync_chunks.into_iter().map(Ok)))));
-    let Poll::Ready(mut s) = std::future::Future::poll(init.as_mut(), &mut cx) else { panic!("sync init Pending") };
+    let Poll::Ready(mut s) = Future::poll(init.as_mut(), &mut cx) else { panic!("sync init Pending") };
     let mut out = Vec::new();
     loop {
       match Pin::new(&mut s).poll_next(&mut cx) {
@@ -497,7 +499,7 @@ fn single_thread_reactor_offloads_4kib_batches_and_32kib_eof_flush() {
   tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).enable_all().build().unwrap().block_on(async {
     let (chunk_data, expected) = make_repeated_chunks(64, 4096, |i| format!("{{\"seq\":{i},\"msg\":\"cordis-stream-offload-check\"}}\n"));
     let done = Arc::new(AtomicBool::new(false));
-    let done_notify = Arc::new(tokio::sync::Notify::new());
+    let done_notify = Arc::new(Notify::new());
     let (done_c, notify_c) = (Arc::clone(&done), Arc::clone(&done_notify));
     let coop = tokio::spawn(async move {
       let mut ticks = 0usize;
@@ -2643,7 +2645,7 @@ async fn streaming_request_decompression_five_layers_ratio_and_verbatim_upstream
   // 1. 5-layer compressed stream with max_layers: 6 succeeds within ratio limit.
   let (ctx, server) = start_with(|c| {
     c.compression = CompressionConfig::disabled();
-    c.body_limit = cordis_server::BodyLimit::Unlimited;
+    c.body_limit = BodyLimit::Unlimited;
     c.request_decompression = RequestDecompressionConfig { enabled: true, max_layers: 6, max_decompression_ratio: 100, ..RequestDecompressionConfig::default() };
   })
   .await;
@@ -2675,7 +2677,7 @@ async fn streaming_request_decompression_five_layers_ratio_and_verbatim_upstream
   // 2. 5-layer zip-bomb stream exceeds wire-anchored ratio limit -> 413 Payload Too Large.
   let (ctx, server) = start_with(|c| {
     c.compression = CompressionConfig::disabled();
-    c.body_limit = cordis_server::BodyLimit::Unlimited;
+    c.body_limit = BodyLimit::Unlimited;
     c.request_decompression = RequestDecompressionConfig { enabled: true, max_layers: 6, max_decompression_ratio: 2, ..RequestDecompressionConfig::default() };
   })
   .await;
@@ -2744,8 +2746,8 @@ async fn streaming_request_decompression_five_layers_ratio_and_verbatim_upstream
   body.extend_from_slice(format!("{:x}\r\n", 6).as_bytes());
   body.extend_from_slice(&gz_prefix[..6]);
   body.extend_from_slice(b"\r\n10\r\nabc");
-  tokio::io::AsyncWriteExt::write_all(&mut sock, &body).await.unwrap();
-  tokio::io::AsyncWriteExt::flush(&mut sock).await.unwrap();
+  AsyncWriteExt::write_all(&mut sock, &body).await.unwrap();
+  AsyncWriteExt::flush(&mut sock).await.unwrap();
   drop(sock);
   timed(err_ready.notified(), "upstream stream error observed").await;
   let captured = seen_err.lock().unwrap().take().expect("expected upstream ServerError");
@@ -2789,7 +2791,7 @@ async fn response_stream_with_trailers_populates_finalized_trailers() {
 async fn read_raw_response_eof(server: &Server, wire_req: &[u8]) -> (String, Vec<u8>) {
   let mut sock = crate::common::open_raw(server, wire_req).await;
   let mut raw = Vec::new();
-  tokio::time::timeout(Duration::from_secs(5), tokio::io::AsyncReadExt::read_to_end(&mut sock, &mut raw)).await.expect("live TCP response timed out").expect("read live TCP response");
+  tokio::time::timeout(Duration::from_secs(5), AsyncReadExt::read_to_end(&mut sock, &mut raw)).await.expect("live TCP response timed out").expect("read live TCP response");
   let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("HTTP header separator");
   let head = String::from_utf8(raw[..sep].to_vec()).expect("UTF-8 HTTP response head");
   let body = raw[sep + 4..].to_vec();
@@ -3218,9 +3220,9 @@ async fn native_stream_zero_copy_pointer_identity_and_body_methods() {
   assert_eq!((got1.as_ptr() as usize, got2.as_ptr() as usize), (p1, p2));
 
   // into_bytes_with_limit succeeds within limit and rejects over limit
-  let ok_bytes = inject_raw(&server, "GET", "/zc", &[]).await.body.into_bytes_with_limit(cordis_server::BodyLimit::from_bytes(12_288)).await.unwrap();
+  let ok_bytes = inject_raw(&server, "GET", "/zc", &[]).await.body.into_bytes_with_limit(BodyLimit::from_bytes(12_288)).await.unwrap();
   assert_eq!(ok_bytes.len(), 12_288);
-  let err = inject_raw(&server, "GET", "/zc", &[]).await.body.into_bytes_with_limit(cordis_server::BodyLimit::from_bytes(1024)).await.unwrap_err();
+  let err = inject_raw(&server, "GET", "/zc", &[]).await.body.into_bytes_with_limit(BodyLimit::from_bytes(1024)).await.unwrap_err();
   assert!(err.to_string().contains("exceeds limit"), "unexpected err: {err}");
 
   // into_native_stream and into_stream helpers
@@ -3267,7 +3269,7 @@ async fn compressed_native_and_portable_streams_emit_native_stream() {
 async fn sse_keepalive_emits_native_stream_without_copying() {
   use cordis_server::sse::{SseEvent, SseKeepAlive};
   use futures_util::StreamExt as _;
-  let (ctx, srv) = crate::common::in_mem(ServerConfig { request_timeout_ms: 0, compression: CompressionConfig::disabled(), ..ServerConfig::default() });
+  let (ctx, srv) = in_mem(ServerConfig { request_timeout_ms: 0, compression: CompressionConfig::disabled(), ..ServerConfig::default() });
   let long_comment = "k".repeat(128);
   let ka = SseKeepAlive::new().interval(Duration::from_secs(5)).text(&long_comment).unwrap();
   get_sync(&srv, &ctx, "/sse-ka", move |_, res| {

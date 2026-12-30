@@ -516,7 +516,7 @@ async fn plugin_rpc_events_capability_scoping_and_bidirectional_bridge() {
 async fn subscribed_event_delivery_concurrency_serialization_errors_and_panics() {
   let ctx = Context::new();
   let (active, peak, done_cnt) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-  let barrier = Arc::new(tokio::sync::Barrier::new(4));
+  let barrier = Arc::new(Barrier::new(4));
   let (a, p, d, b) = (Arc::clone(&active), Arc::clone(&peak), Arc::clone(&done_cnt), Arc::clone(&barrier));
   ctx
     .provide_named(
@@ -880,7 +880,7 @@ async fn fuel_host_call_caps_emit_limits_timeouts_and_dispose_deadlines() {
     }
     ff.dispose().await.unwrap();
   }
-  let slow_entered = Arc::new(tokio::sync::Notify::new());
+  let slow_entered = Arc::new(Notify::new());
   let se = Arc::clone(&slow_entered);
   ctx
     .provide_named(
@@ -1564,7 +1564,7 @@ r#"(component {wasi_fs_imports} {mem_mod} (alias export $fp "get-directories" (f
   let outside_secret = tmp.path().join("outside-secret.txt");
   std::fs::write(&outside_secret, b"top-secret-outside").unwrap();
   #[cfg(unix)]
-  std::os::unix::fs::symlink(&outside_secret, preopen_dir.join("escape-link")).unwrap();
+  symlink(&outside_secret, preopen_dir.join("escape-link")).unwrap();
   let (ctx, wl) = (Context::new(), default_loader().with_wasi_policy(WasmWasiPolicy::new().with_read_only_dir(preopen_dir.to_string_lossy().into_owned(), "/data")));
   let (fw, hw, _) = mount_active(&ctx, &wl, "wasi-fs", wasi_fs_w.clone(), Inject::default(), None, None).await;
   assert_eq!(hw.call_service_bytes("fs", "read", b"hello.txt").await.unwrap(), b"wasi-readonly-ok");
@@ -2107,7 +2107,7 @@ async fn reentrant_call_during_dispose_fails_fast_without_deadlock() {
 #[tokio::test(start_paused = true)]
 async fn lifo_idle_pool_evicts_expired_cold_instances_while_reusing_hot_instance() {
   let (ctx, inits, disposes) = (Context::new(), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-  let gate: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>> = Arc::new(Mutex::new(Some(Arc::new(tokio::sync::Barrier::new(2)))));
+  let gate: Arc<Mutex<Option<Arc<Barrier>>>> = Arc::new(Mutex::new(Some(Arc::new(Barrier::new(2)))));
   let (in_c, di_c, g_c) = (Arc::clone(&inits), Arc::clone(&disposes), Arc::clone(&gate));
   ctx
     .provide_named(
@@ -2512,7 +2512,7 @@ async fn wire_rehomes_shared_listener_across_distinct_live_subscribers() {
   };
 
   let ctx = Context::new();
-  let (rec_tx, mut rec_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+  let (rec_tx, mut rec_rx) = mpsc::unbounded_channel::<Vec<u8>>();
   let rec_svc = Arc::new(WasmRpcService::new("sink", move |_method, payload| {
     let tx = rec_tx.clone();
     Box::pin(async move {
@@ -2551,7 +2551,7 @@ async fn wire_rehomes_shared_listener_across_distinct_live_subscribers() {
 async fn wire_created_from_non_root_anchors_on_first_root_lookup() {
   let root_ctx = Context::new();
   let loader = permissive_loader(WasmResourceLimits::default());
-  let ok_wasm = crate::common::build_plugin(1);
+  let ok_wasm = common::build_plugin(1);
 
   // 1. Mount plugin 1 (non-root child fiber) BEFORE root has ever touched Wire::for_context.
   let (f1, _, _) = mount_active(&root_ctx, &loader, "first-non-root", ok_wasm.clone(), Inject::default(), None, None).await;
@@ -2606,7 +2606,7 @@ async fn fs_rpc_zero_length_read_file_range_rejects_non_files() {
     let root = tmp.path().join("sandbox");
     std::fs::create_dir_all(root.join("subdir")).unwrap();
     std::fs::write(root.join("target.txt"), b"data").unwrap();
-    std::os::unix::fs::symlink(root.join("target.txt"), root.join("link.txt")).unwrap();
+    symlink(root.join("target.txt"), root.join("link.txt")).unwrap();
     let local_fs = Fs::new();
     let root_url = Url::from_directory_path(&root).unwrap();
     let _lm = local_fs.mount(root_url.as_str(), Arc::new(cordis_fs::LocalFs::new())).unwrap();

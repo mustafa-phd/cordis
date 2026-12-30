@@ -903,7 +903,7 @@ async fn error_event_isolates_non_root_listeners_and_exposes_read_only_report_ac
 async fn wave35a_event_bus_escape_vectors_are_isolated_for_component_children() {
   use cordis_core::{AsyncMode, ErrorEvent, FiberErrorReport};
 
-  cordis_core::event_key!(CustomErrorBail => "error", cordis_core::SyncMode, FiberErrorReport, Option<String>);
+  cordis_core::event_key!(CustomErrorBail => "error", SyncMode, FiberErrorReport, Option<String>);
   cordis_core::event_key!(AsyncErrorEv => "w35a:async-error", AsyncMode, FiberErrorReport);
   cordis_core::event_key!(SharedPing => "w35a:shared-ping", u32);
 

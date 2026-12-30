@@ -613,19 +613,19 @@ async fn named_routes_url_for_encoding_errors_and_disposal() {
 
   // Error cases: unknown route, missing param, empty required param, standalone Request.
   let err_unknown = srv.url_for("does_not_exist", no_params).unwrap_err();
-  assert!(matches!(err_unknown, cordis_server::ServerError::Http(ref e) if e.code.as_deref() == Some("UNKNOWN_ROUTE")));
+  assert!(matches!(err_unknown, ServerError::Http(ref e) if e.code.as_deref() == Some("UNKNOWN_ROUTE")));
   let err_missing = srv.url_for("user_post", [("id", "42")]).unwrap_err();
-  assert!(matches!(err_missing, cordis_server::ServerError::Http(ref e) if e.code.as_deref() == Some("MISSING_ROUTE_PARAM")));
+  assert!(matches!(err_missing, ServerError::Http(ref e) if e.code.as_deref() == Some("MISSING_ROUTE_PARAM")));
   let err_empty = srv.url_for("user_post", [("id", ""), ("post_id", "1")]).unwrap_err();
-  assert!(matches!(err_empty, cordis_server::ServerError::Http(ref e) if e.code.as_deref() == Some("INVALID_ROUTE_PARAM")));
+  assert!(matches!(err_empty, ServerError::Http(ref e) if e.code.as_deref() == Some("INVALID_ROUTE_PARAM")));
   let err_wild_missing = srv.url_for("files", no_params).unwrap_err();
-  assert!(matches!(err_wild_missing, cordis_server::ServerError::Http(ref e) if e.code.as_deref() == Some("MISSING_ROUTE_PARAM")));
-  let standalone = cordis_server::Request::get("/");
-  assert!(matches!(standalone.url_for("home", no_params), Err(cordis_server::ServerError::Http(ref e)) if e.code.as_deref() == Some("UNKNOWN_ROUTE")));
+  assert!(matches!(err_wild_missing, ServerError::Http(ref e) if e.code.as_deref() == Some("MISSING_ROUTE_PARAM")));
+  let standalone = Request::get("/");
+  assert!(matches!(standalone.url_for("home", no_params), Err(ServerError::Http(ref e)) if e.code.as_deref() == Some("UNKNOWN_ROUTE")));
 
   // Disposal cleanup & duplicate-name shadowing restoration.
   h_root.dispose();
-  assert!(matches!(srv.url_for("home", no_params), Err(cordis_server::ServerError::Http(ref e)) if e.code.as_deref() == Some("UNKNOWN_ROUTE")));
+  assert!(matches!(srv.url_for("home", no_params), Err(ServerError::Http(ref e)) if e.code.as_deref() == Some("UNKNOWN_ROUTE")));
 
   let h_shadow = srv
     .on_with_options(&ctx, "GET", "/v2/users/:id/posts/:post_id", RouteOptions::new().name("user_post"), |_, res| async move {
@@ -637,7 +637,7 @@ async fn named_routes_url_for_encoding_errors_and_disposal() {
   h_shadow.dispose();
   assert_eq!(srv.url_for("user_post", [("id", "7"), ("post_id", "9")]).unwrap(), "/users/7/posts/9");
   h_user.dispose();
-  assert!(matches!(srv.url_for("user_post", [("id", "7"), ("post_id", "9")]), Err(cordis_server::ServerError::Http(ref e)) if e.code.as_deref() == Some("UNKNOWN_ROUTE")));
+  assert!(matches!(srv.url_for("user_post", [("id", "7"), ("post_id", "9")]), Err(ServerError::Http(ref e)) if e.code.as_deref() == Some("UNKNOWN_ROUTE")));
 
   dispose(&ctx).await;
 }
@@ -646,9 +646,9 @@ async fn named_routes_url_for_encoding_errors_and_disposal() {
 async fn url_for_security_multi_optional_inline_separators_and_group_naming() {
   let (ctx, srv) = start_no_comp().await;
   let no_params: [(&str, &str); 0] = [];
-  let assert_invalid = |res: Result<String, cordis_server::ServerError>| {
+  let assert_invalid = |res: Result<String, ServerError>| {
     let err = res.unwrap_err();
-    assert!(matches!(err, cordis_server::ServerError::Http(ref e) if e.code.as_deref() == Some("INVALID_ROUTE_PARAM")), "expected INVALID_ROUTE_PARAM, got {err:?}");
+    assert!(matches!(err, ServerError::Http(ref e) if e.code.as_deref() == Some("INVALID_ROUTE_PARAM")), "expected INVALID_ROUTE_PARAM, got {err:?}");
   };
 
   // 1. Dot-segment encoding for :param, :opt?, and inline .:id / :id. routes + HTTP round-trip.
@@ -858,9 +858,9 @@ async fn url_for_security_multi_optional_inline_separators_and_group_naming() {
     .unwrap();
 
   let err_grp = srv.url_for("api_group", no_params).unwrap_err();
-  assert!(matches!(err_grp, cordis_server::ServerError::Http(ref e) if e.code.as_deref() == Some("UNKNOWN_ROUTE")));
+  assert!(matches!(err_grp, ServerError::Http(ref e) if e.code.as_deref() == Some("UNKNOWN_ROUTE")));
   let err_v2 = srv.url_for("v2_group", no_params).unwrap_err();
-  assert!(matches!(err_v2, cordis_server::ServerError::Http(ref e) if e.code.as_deref() == Some("UNKNOWN_ROUTE")));
+  assert!(matches!(err_v2, ServerError::Http(ref e) if e.code.as_deref() == Some("UNKNOWN_ROUTE")));
   assert_eq!(srv.url_for("api_post", [("id", "9")]).unwrap(), "/api/posts/9");
   assert_eq!(srv.url_for("v2_item", [("id", "42")]).unwrap(), "/api/v2/items/42");
 

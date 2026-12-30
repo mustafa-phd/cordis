@@ -3677,7 +3677,7 @@ mod native {
     assert!(h_inflight.is_running());
     assert!(h_pending.trigger()); // queued trigger must be dropped by drain
     let mut drain_fut = std::pin::pin!(timer.drain(Some(secs(5))));
-    assert!(std::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(drain_fut.as_mut(), cx).is_pending())).await, "drain must wait while h_inflight is running");
+    assert!(std::future::poll_fn(|cx| std::task::Poll::Ready(Future::poll(drain_fut.as_mut(), cx).is_pending())).await, "drain must wait while h_inflight is running");
     let err = timer.schedule_in(&root, TimerSchedule::After(ms(10)), opts(), || async {}).unwrap_err();
     assert_eq!(err, ScheduleError::Draining);
     assert!(!err.to_string().is_empty() && !h_rep.trigger() && h_pending.is_cancelled());
@@ -4207,7 +4207,7 @@ mod native {
     root.fiber().dispose().await.unwrap();
   }
 
-  fn futures_poll_once<F: std::future::Future + Unpin>(fut: &mut F) -> std::task::Poll<F::Output> {
+  fn futures_poll_once<F: Future + Unpin>(fut: &mut F) -> std::task::Poll<F::Output> {
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
     std::pin::Pin::new(fut).poll(&mut cx)
@@ -5099,7 +5099,7 @@ mod native {
     // 2. Re-entrant trigger from inside callback preserves newly scheduled timer.
     {
       let (tx, mut rx) = mpsc::unbounded_channel::<usize>();
-      let slot: Arc<std::sync::Mutex<Option<ScheduledHandle<usize>>>> = Arc::new(std::sync::Mutex::new(None));
+      let slot: Arc<Mutex<Option<ScheduledHandle<usize>>>> = Arc::new(Mutex::new(None));
       let slot_c = Arc::clone(&slot);
       let h = timer.debounce_in(&root, ms(50), move |v: usize| {
         let _ = tx.send(v);
@@ -5232,7 +5232,7 @@ mod native {
     // 3. Re-entrant trigger from inside both leading and trailing callbacks preserves newly scheduled timer.
     {
       let (tx, mut rx) = mpsc::unbounded_channel::<usize>();
-      let slot: Arc<std::sync::Mutex<Option<ScheduledHandle<usize>>>> = Arc::new(std::sync::Mutex::new(None));
+      let slot: Arc<Mutex<Option<ScheduledHandle<usize>>>> = Arc::new(Mutex::new(None));
       let slot_c = Arc::clone(&slot);
       let h = timer.throttle_in(&root, ms(50), true, move |v: usize| {
         let _ = tx.send(v);

@@ -23,9 +23,11 @@ use cordis_integrity::{Blake3Hash, IntegrityError};
 #[cfg(any(feature = "hash", feature = "ledger"))]
 use cordis_integrity::{Blake3Hasher, blake3_hash};
 #[cfg(feature = "ledger")]
-use cordis_integrity::{DEFAULT_LEDGER_MAX_ENTRIES, IntegrityLedger, LedgerEntry, LedgerLimits, MerkleFrontier, merkle_empty_root, merkle_leaf_hash, merkle_node_hash, verify_inclusion};
+use cordis_integrity::{
+  DEFAULT_LEDGER_MAX_ENTRIES, IntegrityLedger, LedgerEntry, LedgerLimits, MerkleConsistencyProof, MerkleFrontier, merkle_empty_root, merkle_leaf_hash, merkle_node_hash, verify_inclusion,
+};
 #[cfg(all(feature = "ledger", feature = "pqc"))]
-use cordis_integrity::{DEFAULT_LEDGER_ORIGIN, LedgerCheckpoint, MAX_LEDGER_ORIGIN_BYTES, MerkleConsistencyProof, VerifyPolicy, verify_consistency};
+use cordis_integrity::{DEFAULT_LEDGER_ORIGIN, LedgerCheckpoint, MAX_LEDGER_ORIGIN_BYTES, VerifyPolicy, verify_consistency};
 #[cfg(feature = "pqc")]
 use cordis_integrity::{
   KeyRoles, ML_DSA_65_MAX_CONTEXT_LEN, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SECRET_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, ML_KEM_768_CIPHERTEXT_LEN, ML_KEM_768_PUBLIC_KEY_LEN, ML_KEM_768_SECRET_KEY_LEN,
@@ -84,7 +86,7 @@ fn padded(prefix: &[u8], extra: usize) -> Vec<u8> {
 
 #[cfg(feature = "pqc")]
 fn simple_digest(v: u16, k: &Blake3Hash, body: &String) -> Blake3Hash {
-  let mut h = cordis_integrity::Blake3Hasher::new();
+  let mut h = Blake3Hasher::new();
   h.update(&v.to_le_bytes()).update(k.as_bytes()).update(body.as_bytes());
   h.finalize()
 }
@@ -619,7 +621,7 @@ fn signed_envelope_negative_security_cases() {
   let (kp_valid, kp_other, kp_revoked, kp_untrusted) = (kp(61), kp(62), kp(63), kp(64));
   let (id_valid, id_other, id_revoked, id_untrusted) = (kp_valid.public_key().key_id(), kp_other.public_key().key_id(), kp_revoked.public_key().key_id(), kp_untrusted.public_key().key_id());
   let digest_fn = |v: u16, k: &Blake3Hash, body: &String| {
-    let mut h = cordis_integrity::Blake3Hasher::new();
+    let mut h = Blake3Hasher::new();
     h.update(b"cordis:test:envelope:v1\0").update(&v.to_le_bytes()).update(k.as_bytes()).update(body.as_bytes());
     h.finalize()
   };
@@ -910,7 +912,7 @@ fn trust_store_extend_from_propagates_capacity_and_window_errors_without_mutatin
   let mut rev_base = TrustStore::new();
   rev_base.insert(kp1.public_key().clone()).unwrap();
   for i in 0..TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED {
-    rev_base.revoke(cordis_integrity::blake3_hash(&i.to_le_bytes()));
+    rev_base.revoke(blake3_hash(&i.to_le_bytes()));
   }
   let mut rev_extra = TrustStore::new();
   rev_extra.revoke(id2);
@@ -971,7 +973,7 @@ fn trust_store_remove_and_window_merge_conflicts() {
   let mut rev_conflict = TrustStore::new();
   rev_conflict.insert_with_window(kp1.public_key().clone(), Some(50), Some(199)).unwrap();
   rev_conflict.insert(kp2.public_key().clone()).unwrap();
-  rev_conflict.revoke(cordis_integrity::blake3_hash(b"extra-rev"));
+  rev_conflict.revoke(blake3_hash(b"extra-rev"));
   assert!(matches!(store.try_extend_from(rev_conflict), Err(IntegrityError::InvalidKey(_))));
   assert_eq!((store.validity_window(&id1), store.contains(&id2), store.revoked_len()), (Some((Some(200), Some(300))), false, 1));
 
@@ -1888,7 +1890,7 @@ fn signed_envelope_rejects_non_canonical_overlong_varints_and_trailing_bytes() {
     1,
     vec![0xA5u8; DEFAULT_MAX_POSTCARD_BYTES],
     |v, key, b| {
-      let mut h = cordis_integrity::Blake3Hasher::new();
+      let mut h = Blake3Hasher::new();
       h.update(&v.to_le_bytes()).update(key.as_bytes()).update(&(b.len() as u64).to_le_bytes());
       h.finalize()
     },
@@ -2101,7 +2103,7 @@ fn ledger_rejects_mismatched_evicted_peaks_and_oversized_proof_hashes() {
   assert_eq!(IntegrityLedger::from_postcard_verified(&over_peaks), Err(IntegrityError::LimitExceeded { kind: "ledger evicted frontier peaks", limit: 64, actual: 65 }));
   assert_eq!(decode_postcard::<IntegrityLedger>(&over_peaks), Err(PostcardError::SerdeDeCustom));
   assert_eq!(decode_postcard::<cordis_integrity::MerkleInclusionProof>(&encode_postcard(&(0u64, 100u64, &too_many)).unwrap()), Err(PostcardError::SerdeDeCustom));
-  assert_eq!(decode_postcard::<cordis_integrity::MerkleConsistencyProof>(&encode_postcard(&(10u64, 100u64, &too_many)).unwrap()), Err(PostcardError::SerdeDeCustom));
+  assert_eq!(decode_postcard::<MerkleConsistencyProof>(&encode_postcard(&(10u64, 100u64, &too_many)).unwrap()), Err(PostcardError::SerdeDeCustom));
 }
 
 #[cfg(all(feature = "ledger", feature = "pqc"))]

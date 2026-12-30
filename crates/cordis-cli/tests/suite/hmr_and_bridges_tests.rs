@@ -117,7 +117,7 @@ fn v_bytes(version: &str, build: u32, ev: &[u8]) -> Vec<u8> {
   build_static_plugin_wasm(&encode_postcard(&PluginVersion { version: version.into(), build }).unwrap(), ev)
 }
 #[cfg(feature = "hmr")]
-async fn watch_ready(hmr: &WasmHmr, dir: &Path) -> (cordis_fs::Fs, Arc<cordis_fs::Watcher>) {
+async fn watch_ready(hmr: &WasmHmr, dir: &Path) -> (Fs, Arc<cordis_fs::Watcher>) {
   let fs = setup_local_fs();
   let watcher = hmr.watch_dir_async(&fs, Url::from_directory_path(dir).expect("dir file:// URL")).await.expect("watch_dir_async");
   (fs, watcher)
@@ -1799,9 +1799,9 @@ async fn template_startup_rejects_symlinked_dir_and_intermediate_dir_escapes() {
   let dir = TestProject::new("template-symlink-escape");
   dir.write_file("pages/ok.cordis", "<p>OK</p>");
   dir.write_file("pages/real/child.cordis", "<p>CHILD</p>");
-  std::os::unix::fs::symlink(outside.path(), dir.path().join("ext_link")).unwrap();
-  std::os::unix::fs::symlink(outside.path(), dir.path().join("pages/linked_parent")).unwrap();
-  std::os::unix::fs::symlink(outside.path().join("secret.cordis"), dir.path().join("pages/linked_leaf.cordis")).unwrap();
+  symlink(outside.path(), dir.path().join("ext_link")).unwrap();
+  symlink(outside.path(), dir.path().join("pages/linked_parent")).unwrap();
+  symlink(outside.path().join("secret.cordis"), dir.path().join("pages/linked_leaf.cordis")).unwrap();
   for escape_dir in ["ext_link", "ext_link/sub"] {
     dir.write_file("cordis.yml", format!("- id: tpl\n  name: \"@cordisjs/template\"\n  config:\n    dir: \"{escape_dir}\"\n"));
     let err = crate::common::try_boot_runtime_with_env(&dir.worker_config_no_env(), None).await.err().unwrap().to_string();
@@ -2367,12 +2367,12 @@ async fn template_preload_logs_syntax_and_size_limit_errors_while_loading_valid_
   dir.write_file("views/broken.cordis", "{% if unclosed %}");
   dir.write_file("views/huge.cordis", format!("<p>{}</p>", "x".repeat(512)));
   let cfg_path = dir.write_file("cordis.yml", "- id: tpl\n  name: \"@cordisjs/template\"\n  config:\n    dir: views\n    max_source_bytes: 128\n");
-  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), base_url: Some(dir.path().to_string_lossy().into()), env: crate::common::no_env_opts(), ..Default::default() };
+  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), base_url: Some(dir.path().to_string_lossy().into()), env: no_env_opts(), ..Default::default() };
   let log_svc = cordis_cli::build_logger(&cfg).unwrap();
   let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
   log_svc.register_exporter(Arc::new(VecExporter(Arc::clone(&captured))));
   let rt = cordis_cli::NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() }).await.unwrap();
-  let svc = rt.ctx().get_service::<cordis_template::TemplateService>().expect("template service");
+  let svc = rt.ctx().get_service::<TemplateService>().expect("template service");
   assert_eq!(tpl_html(&svc, "good.cordis"), "<p>hello</p>");
   assert!(svc.get_by_path("broken.cordis").is_none());
   assert!(svc.get_by_path("huge.cordis").is_none());
@@ -2390,8 +2390,8 @@ async fn template_hmr_dir_recovery_and_overflow_rescan_emit_failed_events() {
   dir.write_file("views/good.cordis", "<p>good</p>");
   dir.write_file("views/bad.cordis", "{% if unclosed %}");
   dir.write_file("views/huge.cordis", format!("<p>{}</p>", "z".repeat(512)));
-  let svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig { max_source_bytes: 128, ..Default::default() }));
-  let reg = cordis_cli::TemplateServiceRegistry::new();
+  let svc = Arc::new(TemplateService::with_config(TemplateConfig { max_source_bytes: 128, ..Default::default() }));
+  let reg = TemplateServiceRegistry::new();
   let _id = reg.register_with_root(Arc::clone(&svc), Some(tpl_root.clone()));
   let ctx = Context::new();
   let hmr = WasmHmr::new(ctx, test_loader(), HmrConfig { debounce: Duration::from_millis(20), ..Default::default() });
@@ -2436,9 +2436,9 @@ async fn template_hmr_overlapping_roots_isolate_source_cache_across_order() {
 
   // Run multiple iterations to exercise both HashMap iteration orders between parent_svc and child_svc.
   for iter in 0..8 {
-    let parent_svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig { max_source_bytes: 1024, ..Default::default() }));
-    let child_svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig { max_source_bytes: 1024, ..Default::default() }));
-    let reg = cordis_cli::TemplateServiceRegistry::new();
+    let parent_svc = Arc::new(TemplateService::with_config(TemplateConfig { max_source_bytes: 1024, ..Default::default() }));
+    let child_svc = Arc::new(TemplateService::with_config(TemplateConfig { max_source_bytes: 1024, ..Default::default() }));
+    let reg = TemplateServiceRegistry::new();
     if iter % 2 == 0 {
       let _ = reg.register_with_root(Arc::clone(&parent_svc), Some(parent_root.clone()));
       let _ = reg.register_with_root(Arc::clone(&child_svc), Some(real_child.clone()));
@@ -2465,8 +2465,8 @@ async fn template_hmr_rescan_preserves_compile_failed_tracked_templates_until_de
   let dir = TestProject::new("tpl-hmr-rescan-compile-fail");
   let tpl_root = dir.create_dir("views");
   let page = dir.write_file("views/page.cordis", "<p>v1</p>");
-  let svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig::default()));
-  let reg = cordis_cli::TemplateServiceRegistry::new();
+  let svc = Arc::new(TemplateService::with_config(TemplateConfig::default()));
+  let reg = TemplateServiceRegistry::new();
   let _id = reg.register_with_root(Arc::clone(&svc), Some(tpl_root));
   let hmr = WasmHmr::new(Context::new(), test_loader(), HmrConfig::default());
   hmr.bind_template_registry(&reg);
@@ -2498,8 +2498,8 @@ async fn template_hmr_rescan_preserves_tracked_templates_on_non_not_found_read_e
   let dir = TestProject::new("tpl-hmr-rescan-read-err");
   let tpl_root = dir.create_dir("views");
   let page = dir.write_file("views/page.cordis", "<p>v1</p>");
-  let svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig { max_source_bytes: 128, ..Default::default() }));
-  let reg = cordis_cli::TemplateServiceRegistry::new();
+  let svc = Arc::new(TemplateService::with_config(TemplateConfig { max_source_bytes: 128, ..Default::default() }));
+  let reg = TemplateServiceRegistry::new();
   let _id = reg.register_with_root(Arc::clone(&svc), Some(tpl_root));
   let hmr = WasmHmr::new(Context::new(), test_loader(), HmrConfig::default());
   hmr.bind_template_registry(&reg);
@@ -2531,8 +2531,8 @@ async fn template_hmr_rescan_preserves_cache_on_root_failure_and_reloads_healthy
   let dir = TestProject::new("tpl-hmr-rescan-root-fail");
   let tpl_root = dir.create_dir("views");
   dir.write_file("views/home.cordis", "<p>home</p>");
-  let svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig::default()));
-  let reg = cordis_cli::TemplateServiceRegistry::new();
+  let svc = Arc::new(TemplateService::with_config(TemplateConfig::default()));
+  let reg = TemplateServiceRegistry::new();
   let _id = reg.register_with_root(Arc::clone(&svc), Some(tpl_root.clone()));
   let hmr = WasmHmr::new(Context::new(), test_loader(), HmrConfig::default());
   hmr.bind_template_registry(&reg);
@@ -2559,8 +2559,8 @@ async fn template_hmr_rescan_preserves_cache_on_root_failure_and_reloads_healthy
   multi_dir.write_file("root_a/a.cordis", "<p>a-v1</p>");
   let b_file = multi_dir.write_file("root_b/b.cordis", "<p>b-v1</p>");
   let fs = setup_local_fs();
-  let multi_svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig::default()));
-  let multi_reg = cordis_cli::TemplateServiceRegistry::new();
+  let multi_svc = Arc::new(TemplateService::with_config(TemplateConfig::default()));
+  let multi_reg = TemplateServiceRegistry::new();
   let _multi_id = multi_reg.register(Arc::clone(&multi_svc));
   let multi_hmr = WasmHmr::new(Context::new(), test_loader(), HmrConfig { debounce: Duration::from_secs(60), ..Default::default() });
   let watch_a = multi_hmr.watch_dir_async(&fs, Url::from_directory_path(&root_a).unwrap()).await.unwrap();
@@ -2593,10 +2593,10 @@ async fn template_hmr_dir_replacement_refreshes_modified_and_evicts_deleted_temp
   let keep = dir.write_file("views/sub/keep.cordis", "<p>v1</p>");
   let drop_tpl = dir.write_file("views/sub/drop.cordis", "<p>drop-v1</p>");
 
-  let svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig::default()));
+  let svc = Arc::new(TemplateService::with_config(TemplateConfig::default()));
   svc.register_template("sub/keep.cordis", "<p>v1</p>").unwrap();
   svc.register_template("sub/drop.cordis", "<p>drop-v1</p>").unwrap();
-  let reg = cordis_cli::TemplateServiceRegistry::new();
+  let reg = TemplateServiceRegistry::new();
   let _reg_id = reg.register_with_root(Arc::clone(&svc), Some(tpl_root.clone()));
 
   let fs = setup_local_fs();
@@ -2673,7 +2673,7 @@ crate::common::mt_test!(hmr_reload_with_module_root_enforces_confinement_and_com
     let swap_comp = load_comp(&loader, &swap_path, &swap_man, None).await;
     hmr.register(&swap_path, swap_comp, swap_man, None).unwrap();
     std::fs::remove_file(&swap_path).unwrap();
-    std::os::unix::fs::symlink(&outside_path, &swap_path).unwrap();
+    symlink(&outside_path, &swap_path).unwrap();
     let sym_ev = hmr.reload_path(&swap_path).await;
     assert!(
       matches!(sym_ev, ReloadEvent::Failed { error: ReloadError { phase: ReloadErrorPhase::Compile, ref message, .. }, .. } if message.contains("symlink rejected")),
@@ -2683,7 +2683,7 @@ crate::common::mt_test!(hmr_reload_with_module_root_enforces_confinement_and_com
 
   // 5. Enforces max_wasm_module_bytes on the single confined read with module_root set.
   let small_path = root_dir.path().join("small.wasm");
-  let small_loader = WasmPluginLoader::new(cordis_package_wasm::WasmResourceLimits { max_wasm_module_bytes: wasm_v1.len(), ..Default::default() })
+  let small_loader = WasmPluginLoader::new(WasmResourceLimits { max_wasm_module_bytes: wasm_v1.len(), ..Default::default() })
     .unwrap()
     .with_trust_policy(cordis_package_wasm::WasmTrustPolicy::AllowUnsigned)
     .with_module_root(root_dir.path());
@@ -2775,10 +2775,10 @@ crate::common::mt_test!(hmr_dynamically_registered_external_template_root_starts
   let fs = setup_local_fs();
   let hmr = WasmHmr::new(Context::new(), test_loader(), HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
   let cfg_watcher = hmr.watch_dir_async(&fs, Url::from_directory_path(cfg_dir.path()).unwrap()).await.unwrap();
-  let registry = cordis_cli::TemplateServiceRegistry::new();
+  let registry = TemplateServiceRegistry::new();
   hmr.bind_template_registry(&registry);
 
-  let svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig::default()));
+  let svc = Arc::new(TemplateService::with_config(TemplateConfig::default()));
   svc.register_template("page.cordis", "<p>ext-v1</p>").unwrap();
   let _reg_id = registry.register_with_root(Arc::clone(&svc), Some(ext_dir.path().to_path_buf()));
 
@@ -2820,10 +2820,10 @@ async fn template_hmr_rescan_and_dir_recovery_preserve_canonical_absolute_keys_w
   let abs_page = std::fs::canonicalize(&page_path).unwrap();
   let abs_card = std::fs::canonicalize(&card_path).unwrap();
 
-  let svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig::default()));
+  let svc = Arc::new(TemplateService::with_config(TemplateConfig::default()));
   svc.register_template(&abs_page, "<p>page-v1</p>").unwrap();
   svc.register_template(&abs_card, "<p>card-v1</p>").unwrap();
-  let reg = cordis_cli::TemplateServiceRegistry::new();
+  let reg = TemplateServiceRegistry::new();
   let _reg_id = reg.register(Arc::clone(&svc));
 
   let fs = setup_local_fs();

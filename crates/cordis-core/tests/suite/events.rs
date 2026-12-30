@@ -247,11 +247,11 @@ cordis_core::event_key!(MacroSync => "test/macro-sync", i32);
 cordis_core::event_key!(MacroSyncBail => "test/macro-sync-bail", SyncMode, i32, Option<String>);
 cordis_core::event_key!(MacroAsync => "test/macro-async", AsyncMode, i32);
 cordis_core::event_key!(MacroCascade => "test/macro-cascade", AsyncCascadeMode, String, String);
-cordis_core::event_key!(MutSyncEv => "test/mut-sync", cordis_core::MutSyncMode, Vec<String>);
-cordis_core::event_key!(MutSyncMismatch => "test/mut-sync", cordis_core::MutSyncMode, i32);
+cordis_core::event_key!(MutSyncEv => "test/mut-sync", MutSyncMode, Vec<String>);
+cordis_core::event_key!(MutSyncMismatch => "test/mut-sync", MutSyncMode, i32);
 cordis_core::event_key!(MutSyncWrongMode => "test/mut-sync", SyncMode, Vec<String>);
-cordis_core::event_key!(MutAsyncEv => "test/mut-async", cordis_core::MutAsyncMode, Vec<String>);
-cordis_core::event_key!(MutAsyncMismatch => "test/mut-async", cordis_core::MutAsyncMode, i32);
+cordis_core::event_key!(MutAsyncEv => "test/mut-async", MutAsyncMode, Vec<String>);
+cordis_core::event_key!(MutAsyncMismatch => "test/mut-async", MutAsyncMode, i32);
 cordis_core::event_key!(MutAsyncWrongMode => "test/mut-async", AsyncMode, Vec<String>);
 cordis_core::event_key!(UserCreated => "user.created", i32);
 cordis_core::event_key!(UserProfileUpdated => "user.profile.updated", i32);
@@ -6270,7 +6270,7 @@ async fn introspection_parity_wildcard_postcard_mismatch_observer_and_ergonomics
   let se = Arc::clone(&sub_err);
   let root_id = root.fiber().id();
   let sub_disp = root
-    .subscribe(move |subs: &mut cordis_core::EventSubscriptions<'_>| {
+    .subscribe(move |subs: &mut EventSubscriptions<'_>| {
       assert_eq!(subs.ctx().fiber().id(), root_id);
       subs.with_defaults(EventOptions::priority(50).with_label("def-lbl"));
       subs.on::<ParSyncEv, _>(|_| Ok(()), EventOptions::default())?;
@@ -6343,7 +6343,7 @@ fn parked_worker_emitting_via_ref_does_not_leak_context_or_bus() {
   let dropped2 = Arc::new(AtomicUsize::new(0));
   let (tx_done2, rx_done2) = std::sync::mpsc::channel::<()>();
   let (tx_release2, rx_release2) = std::sync::mpsc::channel::<()>();
-  let root_box = Arc::new(std::sync::Mutex::new(Some(Context::new())));
+  let root_box = Arc::new(Mutex::new(Some(Context::new())));
   let flag2 = DropFlag(Arc::clone(&dropped2));
   {
     let guard = root_box.lock().unwrap();
@@ -7129,7 +7129,7 @@ async fn wave29_once_cascade_async_mut_panic_shard_empty_and_wildcard_zero_reten
   // 6. Concurrent wildcard flush + readers (zero sleep)
   let conc_root = Context::new();
   let _ce = conc_root.on_default::<WildExactEv, _>(|_| Ok(())).unwrap();
-  let bar = Arc::new(std::sync::Barrier::new(4));
+  let bar = Arc::new(Barrier::new(4));
   let done = Arc::new(AtomicBool::new(false));
   let mut threads = Vec::new();
   for _ in 0..3 {
@@ -8103,9 +8103,9 @@ fn single_topic_dirty_insert_promoted_to_map_flushes_both_listeners() {
     "promo/64",
   ];
   struct PromoEv<const N: usize>;
-  impl<const N: usize> cordis_core::EventKey for PromoEv<N> {
+  impl<const N: usize> EventKey for PromoEv<N> {
     const NAME: &'static str = PROMO_NAMES[N];
-    type Mode = cordis_core::SyncMode;
+    type Mode = SyncMode;
     type Payload = ();
     type Output = ();
   }

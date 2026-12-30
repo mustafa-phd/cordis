@@ -896,10 +896,10 @@ async fn run_dev_defers_runtime_boot_until_failing_initial_build_recovers() {
     })
     .await
   });
-  assert!(crate::common::wait_dir_change_until(dir.path(), Duration::from_secs(4), || failed_marker.is_file()).await, "failure marker");
+  assert!(common::wait_dir_change_until(dir.path(), Duration::from_secs(4), || failed_marker.is_file()).await, "failure marker");
   assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
   wr(&trigger, "fixed");
-  assert!(crate::common::wait_dir_change_until(dir.path(), Duration::from_secs(5), || out_wasm.is_file()).await, "pre-boot recovery wasm");
+  assert!(common::wait_dir_change_until(dir.path(), Duration::from_secs(5), || out_wasm.is_file()).await, "pre-boot recovery wasm");
   tokio::time::timeout(Duration::from_secs(5), async {
     while TcpStream::connect(("127.0.0.1", port)).await.is_err() {
       tokio::task::yield_now().await;
@@ -1144,7 +1144,7 @@ async fn supervised_worker_sends_exit_ipc_on_sigterm_and_supervisor_cleans_sock_
   let tmp_dir = dir.create_dir("tmp");
   let mut sup_child = tokio::process::Command::new(env!("CARGO_BIN_EXE_cordis")).env("TMPDIR", &tmp_dir).args(["run", "--no-env", cfg_path.to_str().unwrap()]).spawn().unwrap();
   let has_ipc = || std::fs::read_dir(&tmp_dir).is_ok_and(|rd| rd.filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().starts_with("cordis-ipc-")));
-  assert!(crate::common::wait_dir_change_until(&tmp_dir, Duration::from_secs(5), has_ipc).await);
+  assert!(common::wait_dir_change_until(&tmp_dir, Duration::from_secs(5), has_ipc).await);
   assert!(std::process::Command::new("kill").args(["-TERM", &sup_child.id().unwrap().to_string()]).status().unwrap().success());
   assert!(tokio::time::timeout(Duration::from_secs(5), sup_child.wait()).await.unwrap().unwrap().code().is_some() && !has_ipc());
 }
@@ -1197,7 +1197,7 @@ async fn supervisor_handles_sigterm_sigint_sighup_during_startup_and_restart_bac
         .spawn()
         .unwrap();
       let ready = if phase == "startup" {
-        crate::common::wait_dir_change_until(dir.path(), Duration::from_secs(5), || dir.join("startup.ready").is_file()).await
+        common::wait_dir_change_until(dir.path(), Duration::from_secs(5), || dir.join("startup.ready").is_file()).await
       } else {
         let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
         tokio::time::timeout(Duration::from_secs(5), async move {
@@ -1998,7 +1998,7 @@ async fn template_dir_confinement_errors_use_plain_language() {
     let mut cfg = base_worker_config(cfg_path);
     cfg.base_url = Some(ps(dir.path()));
     let log_svc = build_logger(&cfg).unwrap();
-    let err = NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() })
+    let err = NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() })
       .await
       .err()
       .expect("invalid template dir must fail boot")

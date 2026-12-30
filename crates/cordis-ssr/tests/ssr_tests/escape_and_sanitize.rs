@@ -1960,7 +1960,7 @@ fn scan_strict_entity_decoding_and_find_head_close() {
   assert_eq!(decode_entities_strict("plain").as_deref(), Some("plain"));
   assert_eq!(decode_entities_strict("a&amp;b&dash;c&#65;&#x42;").as_deref(), Some("a&b-cAB"));
   assert_eq!(decode_entities_strict("a&unknown;b"), None);
-  assert_eq!(decode_entities_strict("a&notsemi"), Some(std::borrow::Cow::Owned("a&notsemi".into())));
+  assert_eq!(decode_entities_strict("a&notsemi"), Some(Cow::Owned("a&notsemi".into())));
 
   let doc_str = "<!doctype html><html><head><!--</head>--><script>'</head>'</script><template></head></template></head><body></body></html>";
   let pos = find_head_close(doc_str).expect("real </head>");
@@ -2057,8 +2057,8 @@ fn css_sanitizer_blocks_images_level_4_external_fetch_functions() {
     "div { content: \"/*\"; background: image(\"https://evil.example/a.png\"); content: \"*/\"; }",
     "div { content: \"/*\"; background: cross-fade(\"https://evil.example/a.png\", red); content: \"*/\"; }",
   ] {
-    assert!(!cordis_ssr::is_safe_css(dangerous), "is_safe_css must reject: {dangerous:?}");
-    assert_eq!(cordis_ssr::sanitize_style_attr(dangerous), None, "sanitize_style_attr must reject: {dangerous:?}");
+    assert!(!is_safe_css(dangerous), "is_safe_css must reject: {dangerous:?}");
+    assert_eq!(sanitize_style_attr(dangerous), None, "sanitize_style_attr must reject: {dangerous:?}");
     assert!(!is_safe_head_element(&HeadElement::Style(dangerous.to_owned())), "HeadElement::Style must reject: {dangerous:?}");
   }
 
@@ -2067,8 +2067,8 @@ fn css_sanitizer_blocks_images_level_4_external_fetch_functions() {
     "image-rendering: pixelated; background-image: none; color: red;", "background-image: linear-gradient(to right, #111, #333); width: calc(100% - 2px);",
     "img { image-orientation: from-image; object-fit: cover; }", "@font-face { font-family: 'Inter'; src: local('Inter'); }", "div { --my-image: none; --src-color: #fff; color: var(--src-color); }",
   ] {
-    assert!(cordis_ssr::is_safe_css(benign), "is_safe_css must allow benign CSS: {benign:?}");
-    assert_eq!(cordis_ssr::sanitize_style_attr(benign), Some(benign), "sanitize_style_attr must preserve benign CSS: {benign:?}");
+    assert!(is_safe_css(benign), "is_safe_css must allow benign CSS: {benign:?}");
+    assert_eq!(sanitize_style_attr(benign), Some(benign), "sanitize_style_attr must preserve benign CSS: {benign:?}");
     assert!(is_safe_head_element(&HeadElement::Style(benign.to_owned())), "HeadElement::Style must allow benign CSS: {benign:?}");
   }
 }

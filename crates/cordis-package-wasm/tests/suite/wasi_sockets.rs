@@ -1302,7 +1302,7 @@ async fn wasi_transient_handle_reclamation_and_high_water_recycling() {
   fc.dispose().await.unwrap();
 
   // 4. Preopened directory leaking open-at, read-directory, read-via-stream, write-via-stream across pooled invocations.
-  let tmp = crate::common::TempDir::new("wasi-fs-leak");
+  let tmp = common::TempDir::new("wasi-fs-leak");
   tmp.write_file("f.txt", b"hi");
   let fs_leak_wat = r#"
     (component

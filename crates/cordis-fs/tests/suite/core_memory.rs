@@ -1469,10 +1469,10 @@ async fn memory_file_handle_conformance_quota_and_watcher() {
 #[tokio::test]
 async fn custom_provider_without_open_returns_not_supported() {
   struct NoOpenProvider;
-  impl cordis_fs::FsProvider for NoOpenProvider {}
+  impl FsProvider for NoOpenProvider {}
   let fs = Fs::new();
   let _g = fs.mount("noop:", Arc::new(NoOpenProvider)).unwrap();
-  assert_err!(fs.open("noop:///a.txt", cordis_fs::OpenOptions::new().read(true)).await, NotSupported);
+  assert_err!(fs.open("noop:///a.txt", OpenOptions::new().read(true)).await, NotSupported);
 }
 
 #[test]
