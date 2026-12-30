@@ -6,7 +6,7 @@ mod walk;
 mod watch;
 
 pub use file_ref::{FileRef, OpenedFile, WriteSource};
-pub use temp::{TempDir, TempFile};
+pub use temp::{PersistError, TempDir, TempFile};
 #[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
 pub(crate) use walk::{WalkBackend, WalkDriver};
 

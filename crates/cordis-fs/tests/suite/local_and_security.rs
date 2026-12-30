@@ -3529,3 +3529,120 @@ async fn local_temp_drop_offloads_on_current_thread_runtime_and_cleans_sync_on_n
   });
   tokio::task::spawn_blocking(move || join.join().unwrap()).await.unwrap();
 }
+
+#[tokio::test]
+async fn temp_file_persist_and_noclobber_local() {
+  use cordis_fs::PersistError;
+
+  let root = TestDir::new("temp-persist-local");
+  let outside = TestDir::new("temp-persist-outside");
+  let fs = Fs::new();
+  let _local = fs.mount("file:///", Arc::new(LocalFs::confined(root.path()))).unwrap();
+  let _mem = fs.mount("memory:", Arc::new(cordis_fs::MemoryFs::new())).unwrap();
+  fs.mkdir_all("memory:///dest/").await.unwrap();
+
+  // 1. persist() creates destination and overwrites existing file atomically.
+  let tf1 = fs.temp_file(root.url("stage-")).await.unwrap();
+  let tf1_url = tf1.url().clone();
+  tf1.write("v1").await.unwrap();
+  let dest = root.url("target.txt");
+  assert_eq!(tf1.persist(&dest).await.unwrap(), dest);
+  assert!(!fs.exists(&tf1_url).await.unwrap());
+  assert_eq!(fs.read_text(&dest).await.unwrap(), "v1");
+
+  let tf2 = fs.temp_file(root.url("stage-")).await.unwrap();
+  let tf2_url = tf2.url().clone();
+  tf2.write("v2").await.unwrap();
+  assert_eq!(tf2.persist(&dest).await.unwrap(), dest);
+  assert!(!fs.exists(&tf2_url).await.unwrap());
+  assert_eq!(fs.read_text(&dest).await.unwrap(), "v2");
+
+  // 2. persist() and persist_noclobber() to self URL disarm without deleting.
+  let tf_self = fs.temp_file(root.url("self-")).await.unwrap();
+  let self_url = tf_self.url().clone();
+  tf_self.write("keep-self").await.unwrap();
+  assert_eq!(tf_self.persist(&self_url).await.unwrap(), self_url);
+  assert_eq!(fs.read_text(&self_url).await.unwrap(), "keep-self");
+  fs.remove(&self_url).await.unwrap();
+
+  let tf_self_nc = fs.temp_file(root.url("self-nc-")).await.unwrap();
+  let self_nc_url = tf_self_nc.url().clone();
+  tf_self_nc.write("keep-self-nc").await.unwrap();
+  assert_eq!(tf_self_nc.persist_noclobber(&self_nc_url).await.unwrap(), self_nc_url);
+  assert_eq!(fs.read_text(&self_nc_url).await.unwrap(), "keep-self-nc");
+  fs.remove(&self_nc_url).await.unwrap();
+
+  // 3. persist_noclobber() fails with AlreadyExists on existing destination without clobbering,
+  //    retains armed TempFile in PersistError, and succeeds on retry to a new destination.
+  let tf_nc = fs.temp_file(root.url("nc-")).await.unwrap();
+  let nc_tmp_url = tf_nc.url().clone();
+  tf_nc.write("atomic-nc").await.unwrap();
+  let err: PersistError = tf_nc.persist_noclobber(&dest).await.unwrap_err();
+  assert_eq!(err.error.code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.read_text(&dest).await.unwrap(), "v2", "existing destination must remain intact");
+  assert!(fs.exists(&nc_tmp_url).await.unwrap(), "temp file must remain intact on AlreadyExists");
+  assert_eq!(err.file.read_text().await.unwrap(), "atomic-nc");
+
+  let fresh = root.url("fresh.txt");
+  assert_eq!(err.file.persist_noclobber(&fresh).await.unwrap(), fresh);
+  assert!(!fs.exists(&nc_tmp_url).await.unwrap());
+  assert_eq!(fs.read_text(&fresh).await.unwrap(), "atomic-nc");
+
+  // 4. Cross-mount (LocalFs -> MemoryFs) persist() and persist_noclobber().
+  let tf_xm = fs.temp_file(root.url("xm-")).await.unwrap();
+  let xm_tmp_url = tf_xm.url().clone();
+  tf_xm.write("local-to-mem-1").await.unwrap();
+  let xm_dest = fs.resolve("memory:///dest/file.txt").unwrap();
+  assert_eq!(tf_xm.persist(&xm_dest).await.unwrap(), xm_dest);
+  assert!(!fs.exists(&xm_tmp_url).await.unwrap());
+  assert_eq!(fs.read_text(&xm_dest).await.unwrap(), "local-to-mem-1");
+
+  let tf_xm_nc = fs.temp_file(root.url("xm-nc-")).await.unwrap();
+  let xm_nc_tmp_url = tf_xm_nc.url().clone();
+  tf_xm_nc.write("local-to-mem-2").await.unwrap();
+  let xm_err = tf_xm_nc.persist_noclobber(&xm_dest).await.unwrap_err();
+  assert_eq!(xm_err.error.code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.read_text(&xm_dest).await.unwrap(), "local-to-mem-1");
+  let xm_dest2 = fs.resolve("memory:///dest/file-2.txt").unwrap();
+  assert_eq!(xm_err.file.persist_noclobber(&xm_dest2).await.unwrap(), xm_dest2);
+  assert!(!fs.exists(&xm_nc_tmp_url).await.unwrap());
+  assert_eq!(fs.read_text(&xm_dest2).await.unwrap(), "local-to-mem-2");
+
+  // 5. Confinement boundary rejection and automatic cleanup when PersistError is converted/dropped.
+  let tf_escape = fs.temp_file(root.url("escape-")).await.unwrap();
+  let escape_tmp_url = tf_escape.url().clone();
+  tf_escape.write("blocked").await.unwrap();
+  let esc_err = tf_escape.persist(outside.url("pwn.txt")).await.unwrap_err();
+  assert_eq!(esc_err.error.code, FsErrorCode::InterceptDenied);
+  assert!(!outside.path().join("pwn.txt").exists());
+  let fs_err: cordis_fs::FsError = esc_err.into();
+  assert_eq!(fs_err.code, FsErrorCode::InterceptDenied);
+  wait_removed(&fs, &escape_tmp_url).await;
+
+  let tf_escape_nc = fs.temp_file(root.url("escape-nc-")).await.unwrap();
+  let escape_nc_url = tf_escape_nc.url().clone();
+  tf_escape_nc.write("blocked").await.unwrap();
+  {
+    let err = tf_escape_nc.persist_noclobber(outside.url("pwn-nc.txt")).await.unwrap_err();
+    assert_eq!(err.error.code, FsErrorCode::InterceptDenied);
+    assert!(!outside.path().join("pwn-nc.txt").exists());
+  }
+  wait_removed(&fs, &escape_nc_url).await;
+
+  // 6. Symlink escape inside confined root is rejected for both persist() and persist_noclobber().
+  #[cfg(unix)]
+  {
+    std::os::unix::fs::symlink(outside.path(), root.path().join("escape_link")).unwrap();
+    let tf_sym = fs.temp_file(root.url("sym-")).await.unwrap();
+    let sym_tmp_url = tf_sym.url().clone();
+    tf_sym.write("no-escape").await.unwrap();
+    let err = tf_sym.persist(root.url("escape_link/out.txt")).await.unwrap_err();
+    assert_eq!(err.error.code, FsErrorCode::InterceptDenied);
+    assert!(!outside.path().join("out.txt").exists());
+    let err2 = err.file.persist_noclobber(root.url("escape_link/out-nc.txt")).await.unwrap_err();
+    assert_eq!(err2.error.code, FsErrorCode::InterceptDenied);
+    assert!(!outside.path().join("out-nc.txt").exists());
+    drop(err2);
+    wait_removed(&fs, &sym_tmp_url).await;
+  }
+}

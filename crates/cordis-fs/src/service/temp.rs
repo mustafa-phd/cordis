@@ -1,9 +1,10 @@
 use super::{FileRef, Fs, OpenedFile, WriteSource};
 use crate::{
-  FsErrorCode, FsIntercept, FsPermissionSet, FsResult, OpenOptions, PathInput, RemoveOptions, WriteResult,
+  FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsResult, OpenOptions, PathInput, RemoveOptions, WriteResult,
   error::{ensure, fserr, inv_path},
   path::{assert_location, resolve_path},
 };
+use futures_util::StreamExt;
 use std::fmt;
 use url::Url;
 
@@ -43,11 +44,11 @@ impl Drop for TempHandle {
 ///
 /// Automatically removes the directory recursively when dropped unless
 /// [`keep`](Self::keep) or [`close`](Self::close) is called.
-pub struct TempDir(TempHandle);
+pub struct TempDir(Box<TempHandle>);
 impl TempDir {
   pub(super) fn from_created(parent_fs: Fs, url: Url) -> FsResult<Self> {
     let fs = parent_fs.with_intercept(FsIntercept::allow(url.as_str(), FsPermissionSet::ALL).with_base_url(url.clone()))?;
-    Ok(Self(TempHandle { cleanup_fs: Some(parent_fs), fs, url, armed: true, recursive: true }))
+    Ok(Self(Box::new(TempHandle { cleanup_fs: Some(parent_fs), fs, url, armed: true, recursive: true })))
   }
   pub async fn new(fs: &Fs, prefix: impl Into<PathInput>) -> FsResult<Self> {
     fs.temp_dir(prefix).await
@@ -91,14 +92,38 @@ impl fmt::Debug for TempDir {
   }
 }
 
+/// Error returned when persisting a [`TempFile`] fails, preserving ownership of
+/// the temporary file so callers can inspect, retry, or let it clean up on drop.
+#[derive(Debug)]
+pub struct PersistError {
+  pub error: FsError,
+  pub file: TempFile,
+}
+impl fmt::Display for PersistError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "failed to persist temporary file {}: {}", self.file.url(), self.error)
+  }
+}
+impl std::error::Error for PersistError {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    Some(&self.error)
+  }
+}
+impl From<PersistError> for FsError {
+  fn from(err: PersistError) -> Self {
+    err.error
+  }
+}
+
 /// Confined RAII temporary file handle backed by [`Fs`].
 ///
-/// Automatically removes the file when dropped unless [`keep`](Self::keep) or
-/// [`close`](Self::close) is called.
-pub struct TempFile(TempHandle);
+/// Automatically removes the file when dropped unless [`keep`](Self::keep),
+/// [`close`](Self::close), [`persist`](Self::persist), or
+/// [`persist_noclobber`](Self::persist_noclobber) is called.
+pub struct TempFile(Box<TempHandle>);
 impl TempFile {
   pub(super) fn from_created(fs: Fs, url: Url) -> Self {
-    Self(TempHandle { cleanup_fs: None, fs, url, armed: true, recursive: false })
+    Self(Box::new(TempHandle { cleanup_fs: None, fs, url, armed: true, recursive: false }))
   }
   pub async fn new(fs: &Fs, prefix: impl Into<PathInput>) -> FsResult<Self> {
     fs.temp_file(prefix).await
@@ -131,6 +156,79 @@ impl TempFile {
   /// Explicitly removes the temporary file.
   pub async fn close(self) -> FsResult<()> {
     self.0.close().await
+  }
+  /// Atomically persists the temporary file to `dest`, replacing an existing file.
+  ///
+  /// On failure, returns [`PersistError`] containing the error and the armed
+  /// [`TempFile`] so the caller can retry or drop it for automatic cleanup.
+  pub async fn persist(mut self, dest: impl Into<PathInput>) -> Result<Url, PersistError> {
+    let target = match self.0.fs.resolve(dest) {
+      Ok(u) => u,
+      Err(error) => return Err(PersistError { error, file: self }),
+    };
+    if target == self.0.url {
+      self.0.armed = false;
+      return Ok(target);
+    }
+    match self.0.fs.rename(&self.0.url, &target).await {
+      Ok(()) => {
+        self.0.armed = false;
+        Ok(target)
+      }
+      Err(error) => Err(PersistError { error, file: self }),
+    }
+  }
+  /// Atomically persists the temporary file to `dest` without overwriting an existing entry.
+  ///
+  /// Fails with [`FsErrorCode::AlreadyExists`] if `dest` already exists. On
+  /// failure, returns [`PersistError`] containing the error and the armed
+  /// [`TempFile`].
+  pub async fn persist_noclobber(mut self, dest: impl Into<PathInput>) -> Result<Url, PersistError> {
+    let target = match self.0.fs.resolve(dest) {
+      Ok(u) => u,
+      Err(error) => return Err(PersistError { error, file: self }),
+    };
+    if target == self.0.url {
+      self.0.armed = false;
+      return Ok(target);
+    }
+    match self.0.fs.hard_link(&self.0.url, &target).await {
+      Ok(()) => {
+        self.0.armed = false;
+        let _ = self.0.fs.remove_with(&self.0.url, RemoveOptions { recursive: false, force: true }).await;
+        Ok(target)
+      }
+      Err(err) if matches!(err.code, FsErrorCode::NotSupported | FsErrorCode::CrossesDevices) => self.persist_noclobber_fallback(target).await,
+      Err(error) => Err(PersistError { error, file: self }),
+    }
+  }
+  async fn persist_noclobber_fallback(mut self, target: Url) -> Result<Url, PersistError> {
+    let dst = match self.0.fs.open(&target, OpenOptions { write: true, create_new: true, ..Default::default() }).await {
+      Ok(file) => file,
+      Err(error) => return Err(PersistError { error, file: self }),
+    };
+    if let Err(error) = self.copy_staged_to(&dst, &target).await {
+      let _ = dst.close().await;
+      let _ = self.0.fs.remove_with(&target, RemoveOptions { recursive: false, force: true }).await;
+      return Err(PersistError { error, file: self });
+    }
+    self.0.armed = false;
+    let _ = self.0.fs.remove_with(&self.0.url, RemoveOptions { recursive: false, force: true }).await;
+    Ok(target)
+  }
+  async fn copy_staged_to(&self, dst: &OpenedFile, target: &Url) -> FsResult<()> {
+    let mut rd = self.0.fs.open_read(&self.0.url, None, None)?.await?;
+    let mut offset = 0u64;
+    while let Some(chunk) = rd.stream.next().await.transpose()? {
+      let mut pos = 0usize;
+      while pos < chunk.len() {
+        let n = dst.write_at(offset, &chunk[pos..]).await?;
+        ensure(n > 0, || fserr(FsErrorCode::Unknown, target, "short write while persisting temporary file"))?;
+        pos += n;
+        offset += n as u64;
+      }
+    }
+    dst.close().await
   }
 }
 impl fmt::Debug for TempFile {
