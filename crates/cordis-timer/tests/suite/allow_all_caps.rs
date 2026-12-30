@@ -89,7 +89,7 @@ async fn stalled_1ms_allow_all_respects_custom_and_default_concurrency_caps() {
     for _ in 0..17 {
       tokio::time::advance(ms(1)).await;
     }
-    assert!(started_rx.try_recv().is_err(), "no 4th concurrent run may start while saturated");
+    assert!(matches!(started_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)), "no 4th concurrent run may start while saturated");
     assert_eq!(active.load(Ordering::SeqCst), 3);
     assert_eq!(peak.load(Ordering::SeqCst), 3);
     assert_eq!(handle.runs(), 3, "skipped saturated ticks must not increment runs()");
@@ -152,7 +152,7 @@ async fn stalled_1ms_allow_all_respects_custom_and_default_concurrency_caps() {
     for _ in 0..20 {
       tokio::time::advance(ms(1)).await;
     }
-    assert!(started_rx.try_recv().is_err(), "no run past DEFAULT_MAX_CONCURRENT_RUNS may start");
+    assert_eq!(started_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "no run past DEFAULT_MAX_CONCURRENT_RUNS may start");
 
     assert_eq!(active.load(Ordering::SeqCst), DEFAULT_MAX_CONCURRENT_RUNS);
     assert_eq!(peak.load(Ordering::SeqCst), DEFAULT_MAX_CONCURRENT_RUNS);
@@ -224,7 +224,7 @@ async fn trigger_job_enforces_pending_trigger_cap_and_drains_on_slot_release() {
       assert!(!handle.trigger(), "excess trigger {i} past pending cap must return false");
     }
     tokio::task::yield_now().await;
-    assert!(started_rx.try_recv().is_err(), "queued triggers must wait while saturated");
+    assert!(matches!(started_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)), "queued triggers must wait while saturated");
     assert_eq!(handle.runs(), 2);
 
     // Release g1 WITHOUT advancing time: AllowAllRunGuard::drop must wake RepeatControl.0 immediately.
@@ -449,7 +449,7 @@ async fn releases_slot_on_panic_error_timeout_cancel_and_drain() {
     let outcome = drain_fut.await;
     assert_eq!(outcome, DrainOutcome::Idle);
     assert_eq!(completed.load(Ordering::SeqCst), 2, "only the 2 in-flight runs should complete during drain");
-    assert!(started_rx.try_recv().is_err(), "queued triggers must not start once draining");
+    assert!(matches!(started_rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)), "queued triggers must not start once draining");
   }
 
   root.fiber().dispose().await.unwrap();

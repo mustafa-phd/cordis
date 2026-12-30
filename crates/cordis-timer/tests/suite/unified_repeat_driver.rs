@@ -194,7 +194,7 @@ async fn unified_driver_overlap_pause_resume_reschedule_and_grace_period() {
   assert!(handle.pause());
   assert!(handle.is_paused());
   tokio::time::advance(Duration::from_millis(200)).await;
-  assert!(tick_rx.try_recv().is_err(), "paused timer must not fire");
+  assert_eq!(tick_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "paused timer must not fire");
   assert_eq!(ticks.load(Ordering::SeqCst), 1);
 
   assert!(handle.resume());
@@ -205,7 +205,7 @@ async fn unified_driver_overlap_pause_resume_reschedule_and_grace_period() {
 
   handle.reschedule(TimerSchedule::Every(Duration::from_millis(100))).expect("reschedule Every");
   tokio::time::advance(Duration::from_millis(50)).await;
-  assert!(tick_rx.try_recv().is_err(), "rescheduled 100ms timer must not fire at 50ms");
+  assert_eq!(tick_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "rescheduled 100ms timer must not fire at 50ms");
   assert_eq!(ticks.load(Ordering::SeqCst), 2);
   tokio::time::advance(Duration::from_millis(50)).await;
   assert_eq!(recv_signal(&mut tick_rx, "every_in tick 3 after reschedule").await, 3);
