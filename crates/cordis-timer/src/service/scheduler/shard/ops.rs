@@ -5,7 +5,7 @@ use crate::service::scheduler::{
   EvictedJob, FiberKey, FiberMeta, JobBody, LIST_ACTIVE, LIST_FIBER, LIST_GROUP, MAX_SLEEP_CHUNK, NEXT_JOB_SEQ, NONE_SLOT, NextSchedule, REC_FLAG_SAVED_REM, REC_FLAG_WC_ANCHORED, RepeatSpec,
   SEQ_SHIFT, SHARD_MASK_U64, SHARD_SLOTS_SHRINK_THRESHOLD, SLOT_BITS, SLOT_MASK, Shard, ShardInner, delay_to_ms, split_sleep_chunk,
 };
-use crate::service::types::{OverlapPolicy, TimerKind, TimerRemovalReason};
+use crate::service::types::{DEFAULT_PRIORITY, OverlapPolicy, TimerKind, TimerRemovalReason};
 use cordis_core::{AbortSignal, Context};
 use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, Ordering};
@@ -54,8 +54,8 @@ impl ShardInner {
     idx != NONE_SLOT && self.heap_remove_at(idx as usize)
   }
   #[inline(always)]
-  fn heap_write(&mut self, idx: usize, deadline: Instant, slot: u32) {
-    (self.8.0[idx], self.8.1[idx]) = (deadline, slot);
+  fn heap_write(&mut self, idx: usize, key: (Instant, i32), slot: u32) {
+    (self.8.0[idx], self.8.1[idx]) = (key, slot);
     if let Some(Slot::Occupied(r)) = self.0.get_mut(slot as usize) {
       r.3 = idx as u32;
     }
@@ -150,7 +150,7 @@ impl ShardInner {
   pub(in crate::service::scheduler) fn schedule_repeat_or_evict(
     &mut self, shard: &Shard, slot: usize, now: Instant, now_ms: i64, next: NextSchedule, evict_if_none: bool,
   ) -> (Option<u64>, bool, Option<EvictedJob>) {
-    let prev_top = self.8.0.first().copied();
+    let prev_top = self.8.0.first().map(|&(d, _)| d);
     let Some((h_idx, dl)) = self.get_slot_mut(slot).and_then(|j| j.plan_repeat_body(now, now_ms, next).map(|p| (j.3, p.0))) else {
       let (defer_evict, on_heap) = self.get_slot_mut(slot).map_or((!evict_if_none, false), |j| {
         j.0.set_next_run_ms(None);
@@ -178,13 +178,13 @@ impl ShardInner {
     })
   }
   #[inline]
-  fn heap_sift_up(&mut self, mut idx: usize, deadline: Instant, slot: u32) {
-    while idx > 0 && self.8.0[(idx - 1) >> 2] > deadline {
+  fn heap_sift_up(&mut self, mut idx: usize, key: (Instant, i32), slot: u32) {
+    while idx > 0 && self.8.0[(idx - 1) >> 2] > key {
       let p = (idx - 1) >> 2;
       self.heap_write(idx, self.8.0[p], self.8.1[p]);
       idx = p;
     }
-    self.heap_write(idx, deadline, slot);
+    self.heap_write(idx, key, slot);
   }
   #[inline]
   pub(in crate::service::scheduler) fn heap_remove_at(&mut self, idx: usize) -> bool {
@@ -193,9 +193,9 @@ impl ShardInner {
     {
       r.3 = NONE_SLOT;
     }
-    let (Some(last_d), Some(last_s)) = (self.8.0.pop(), self.8.1.pop()) else { return false };
+    let (Some(last_k), Some(last_s)) = (self.8.0.pop(), self.8.1.pop()) else { return false };
     if idx < self.8.0.len() {
-      if idx > 0 && last_d < self.8.0[(idx - 1) >> 2] { self.heap_sift_up(idx, last_d, last_s) } else { self.heap_sift_down(idx, last_d, last_s) }
+      if idx > 0 && last_k < self.8.0[(idx - 1) >> 2] { self.heap_sift_up(idx, last_k, last_s) } else { self.heap_sift_down(idx, last_k, last_s) }
     }
     idx == 0
   }
@@ -206,38 +206,43 @@ impl ShardInner {
     (self.2 != before).then(|| shard.4.2[1].store(self.2, Ordering::Release));
   }
   #[inline]
-  fn heap_sift_down(&mut self, mut idx: usize, deadline: Instant, slot: u32) {
+  fn heap_sift_down(&mut self, mut idx: usize, key: (Instant, i32), slot: u32) {
     let len = self.8.0.len();
     while (idx << 2) + 1 < len {
       let first = (idx << 2) + 1;
-      let (mut min_i, mut min_d) = (first, self.8.0[first]);
-      for (off, &d) in self.8.0[(first + 1)..(first + 4).min(len)].iter().enumerate() {
-        (d < min_d).then(|| (min_i, min_d) = (first + 1 + off, d));
+      let (mut min_i, mut min_k) = (first, self.8.0[first]);
+      for (off, &k) in self.8.0[(first + 1)..(first + 4).min(len)].iter().enumerate() {
+        (k < min_k).then(|| (min_i, min_k) = (first + 1 + off, k));
       }
-      if deadline <= min_d {
+      if key <= min_k {
         break;
       }
-      self.heap_write(idx, min_d, self.8.1[min_i]);
+      self.heap_write(idx, min_k, self.8.1[min_i]);
       idx = min_i;
     }
-    self.heap_write(idx, deadline, slot);
+    self.heap_write(idx, key, slot);
   }
   #[inline]
   fn heap_upsert_at(&mut self, slot: usize, existing_idx: u32, deadline: Instant) {
+    let priority = match self.0.get(slot) {
+      Some(Slot::Occupied(r)) => r.0.priority(),
+      _ => DEFAULT_PRIORITY,
+    };
+    let key = (deadline, priority);
     if (existing_idx as usize) < self.8.0.len() {
       let (idx, old) = (existing_idx as usize, self.8.0[existing_idx as usize]);
-      if deadline < old {
-        self.heap_sift_up(idx, deadline, slot as u32)
-      } else if deadline > old {
-        self.heap_sift_down(idx, deadline, slot as u32)
+      if key < old {
+        self.heap_sift_up(idx, key, slot as u32)
+      } else if key > old {
+        self.heap_sift_down(idx, key, slot as u32)
       }
       return;
     }
     let idx = self.8.0.len();
-    self.8.0.push(deadline);
+    self.8.0.push(key);
     self.8.1.push(slot as u32);
-    if idx > 0 && self.8.0[(idx - 1) >> 2] > deadline {
-      self.heap_sift_up(idx, deadline, slot as u32);
+    if idx > 0 && self.8.0[(idx - 1) >> 2] > key {
+      self.heap_sift_up(idx, key, slot as u32);
     } else if let Some(Slot::Occupied(r)) = self.0.get_mut(slot) {
       r.3 = idx as u32;
     }
@@ -386,7 +391,7 @@ impl ShardInner {
       let slot = slot_u32 as usize;
       let Some(Slot::Occupied(j)) = self.0.get_mut(slot) else { continue };
       if j.0.is_active() && !j.0.is_paused() && j.3 != NONE_SLOT {
-        let rem = j.5.saturating_add(self.8.0[j.3 as usize].saturating_duration_since(now));
+        let rem = j.5.saturating_add(self.8.0[j.3 as usize].0.saturating_duration_since(now));
         let wc_anchored = j.6 & REC_FLAG_WC_ANCHORED != 0;
         let (action, set_logical) = match &j.2 {
           JobBody::After(_, Some(target_ms)) => {
@@ -487,7 +492,7 @@ impl ShardInner {
   pub(in crate::service::scheduler) fn schedule_after_or_evict(
     &mut self, shard: &Shard, slot: usize, now: Instant, now_ms: i64, target: Result<Duration, i64>,
   ) -> (Option<u64>, bool, Option<EvictedJob>) {
-    let prev_top = self.8.0.first().copied();
+    let prev_top = self.8.0.first().map(|&(d, _)| d);
     let Some((h_idx, dl)) = self.get_slot_mut(slot).and_then(|j| {
       let plan = match target {
         Ok(delay) => compute_delay_plan(&j.0, now, now_ms, delay, None, None),

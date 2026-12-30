@@ -91,7 +91,7 @@ pub(super) async fn driver_loop(mut guard: DriverDropGuard) {
         inner.9.extend(requeue_triggers.drain(..));
         loop {
           evict_inactive_heap_top(&mut inner, shard, |ev| push_item(None, 0, ev));
-          let Some((top_deadline, top_slot)) = inner.8.0.first().copied().zip(inner.8.1.first().copied()) else {
+          let Some(((top_deadline, _), top_slot)) = inner.8.0.first().copied().zip(inner.8.1.first().copied()) else {
             break;
           };
           let slot = top_slot as usize;
