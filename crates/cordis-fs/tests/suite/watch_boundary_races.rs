@@ -1,0 +1,344 @@
+use crate::common::{WatchHarness, temp_url as dir_url, watch_hub_lock};
+#[cfg(target_os = "linux")]
+use crate::common::{wait_ready, wait_until, watch_rx};
+use crate::common_temp_dir::TempDir;
+#[cfg(target_os = "linux")]
+use cordis_fs::WatchFilter;
+use cordis_fs::{Fs, FsIntercept, FsPermissionSet, LocalFs, WatchEventKind, WatchOptions};
+use std::{
+  sync::{Arc, Barrier},
+  time::Duration,
+};
+#[cfg(target_os = "linux")]
+use tokio::sync::oneshot;
+
+#[cfg(target_os = "linux")]
+fn count_inotify_watches() -> usize {
+  let Ok(rd) = std::fs::read_dir("/proc/self/fdinfo") else { return 0 };
+  rd.flatten().filter_map(|e| std::fs::read_to_string(e.path()).ok()).map(|content| content.lines().filter(|l| l.starts_with("inotify wd:")).count()).sum()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_inotify_rewatch_during_pending_unwatch_pruning_keeps_emitting_events() {
+  struct DropNotify(Option<oneshot::Sender<()>>);
+  impl Drop for DropNotify {
+    fn drop(&mut self) {
+      if let Some(tx) = self.0.take() {
+        let _ = tx.send(());
+      }
+    }
+  }
+
+  let _test_guard = watch_hub_lock().write().await;
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-rewatch-pending-prune");
+  dir.create_dir("unrelated");
+  dir.create_dir("tree");
+  // >4x PRUNE_SLICE_DIRS (256) so incremental pending_unwatch spans multiple worker slices.
+  for i in 0..1_200usize {
+    dir.create_dir(format!("tree/d{i:04}"));
+  }
+  dir.create_dir("tree/d1100/nested");
+
+  let unrelated_url = dir_url(&dir, "unrelated/");
+  let tree_url = dir_url(&dir, "tree/");
+  let d0900_url = dir_url(&dir, "tree/d0900/");
+  let d1100_url = dir_url(&dir, "tree/d1100/");
+  let d1150_url = dir_url(&dir, "tree/d1150/");
+  let d1199_url = dir_url(&dir, "tree/d1199/");
+
+  let unrelated = WatchHarness::start_exclusive(&fs, &unrelated_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+  let mut non_rec = WatchHarness::start_exclusive(&fs, &tree_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+  let baseline_wd = count_inotify_watches();
+
+  // 1. Downgrade path: dispose recursive watch and immediately re-watch tail directories
+  //    while pending_unwatch is still draining in 256-dir slices.
+  let (drop_tx, drop_rx) = oneshot::channel();
+  let drop_guard = Arc::new(DropNotify(Some(drop_tx)));
+  let rec = WatchHarness::start_exclusive(
+    &fs,
+    &tree_url,
+    WatchOptions {
+      debounce_ms: Some(0),
+      filter: Some(WatchFilter::Predicate(Arc::new(move |_, _| {
+        let _keep = &drop_guard;
+        true
+      }))),
+      recursive: true,
+    },
+  )
+  .await;
+  assert!(count_inotify_watches() >= baseline_wd + 1_190, "expected recursive watch to register >=1,190 inotify watches");
+
+  rec.dispose();
+  tokio::time::timeout(Duration::from_secs(5), drop_rx).await.expect("timed out waiting for recursive subscriber drop").unwrap();
+
+  // Queue all three re-watches immediately after remove_subscriber triggers queue_prune_linux.
+  let w_mid = fs.watch_with(&d0900_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).unwrap();
+  let (mut rx_mid, _u_mid) = watch_rx(&w_mid);
+  let w_rec = fs.watch_with(&d1100_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).unwrap();
+  let (mut rx_rec, _u_rec) = watch_rx(&w_rec);
+  let w_tail = fs.watch_with(&d1199_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).unwrap();
+  let (mut rx_tail, _u_tail) = watch_rx(&w_tail);
+
+  wait_ready(&w_mid).await;
+  wait_ready(&w_rec).await;
+  wait_ready(&w_tail).await;
+
+  // Wait for incremental pending_unwatch to drain all non-rewatched directories.
+  wait_until("downgrade pending_unwatch drain", || async { count_inotify_watches() <= baseline_wd + 8 }).await;
+
+  // Every re-watched directory and the kept root must still emit real filesystem events.
+  dir.write_file("tree/d0900/live_mid.txt", "mid");
+  dir.write_file("tree/d1100/nested/live_rec.txt", "rec");
+  dir.write_file("tree/d1199/live_tail.txt", "tail");
+  dir.write_file("tree/root_live.txt", "root");
+
+  assert!(
+    crate::common::next_matching_event(&mut rx_mid, Duration::from_secs(5), |_| {}, |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/tree/d0900/live_mid.txt")).await.is_some(),
+    "re-watched d0900 stopped emitting events after pending_unwatch drain"
+  );
+  assert!(
+    crate::common::next_matching_event(&mut rx_rec, Duration::from_secs(5), |_| {}, |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/tree/d1100/nested/live_rec.txt"))
+      .await
+      .is_some(),
+    "re-watched recursive d1100 stopped emitting events after pending_unwatch drain"
+  );
+  assert!(
+    crate::common::next_matching_event(&mut rx_tail, Duration::from_secs(5), |_| {}, |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/tree/d1199/live_tail.txt")).await.is_some(),
+    "re-watched d1199 stopped emitting events after pending_unwatch drain"
+  );
+  non_rec.expect(WatchEventKind::Create, "/tree/root_live.txt").await;
+
+  w_mid.dispose();
+  w_rec.dispose();
+  w_tail.dispose();
+  non_rec.dispose();
+
+  // 2. Full unwatch path: recursive watch on tree/ with no remaining root subscriber.
+  let (drop2_tx, drop2_rx) = oneshot::channel();
+  let drop2_guard = Arc::new(DropNotify(Some(drop2_tx)));
+  let rec2 = WatchHarness::start_exclusive(
+    &fs,
+    &tree_url,
+    WatchOptions {
+      debounce_ms: Some(0),
+      filter: Some(WatchFilter::Predicate(Arc::new(move |_, _| {
+        let _keep = &drop2_guard;
+        true
+      }))),
+      recursive: true,
+    },
+  )
+  .await;
+  assert!(count_inotify_watches() >= baseline_wd + 1_190, "expected second recursive watch to register >=1,190 inotify watches");
+
+  rec2.dispose();
+  tokio::time::timeout(Duration::from_secs(5), drop2_rx).await.expect("timed out waiting for second recursive subscriber drop").unwrap();
+
+  let w_unwatch_re = fs.watch_with(&d1150_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).unwrap();
+  let (mut rx_unwatch_re, _u_unwatch_re) = watch_rx(&w_unwatch_re);
+  wait_ready(&w_unwatch_re).await;
+
+  wait_until("unwatch pending_unwatch drain", || async { count_inotify_watches() <= baseline_wd + 4 }).await;
+
+  dir.write_file("tree/d1150/after_unwatch.txt", "ok");
+  assert!(
+    crate::common::next_matching_event(&mut rx_unwatch_re, Duration::from_secs(5), |_| {}, |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/tree/d1150/after_unwatch.txt"))
+      .await
+      .is_some(),
+    "re-watched d1150 stopped emitting events after unwatch pending_unwatch drain"
+  );
+
+  w_unwatch_re.dispose();
+  unrelated.dispose();
+}
+
+#[tokio::test]
+async fn interleaved_multi_cookie_renames_preserve_watch_maps_and_event_delivery() {
+  let _test_guard = watch_hub_lock().write().await;
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-interleaved-renames");
+  dir.create_dir("root/alpha_0/nested");
+  dir.create_dir("root/beta_0/nested");
+
+  let root_url = dir_url(&dir, "root/");
+  let mut wh = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+
+  #[cfg(target_os = "linux")]
+  let baseline_wd = count_inotify_watches();
+
+  const ROUNDS: usize = 12;
+  for r in 0..ROUNDS {
+    let a_from = dir.join(format!("root/alpha_{r}"));
+    let a_to = dir.join(format!("root/alpha_{}", r + 1));
+    let b_from = dir.join(format!("root/beta_{r}"));
+    let b_to = dir.join(format!("root/beta_{}", r + 1));
+
+    let barrier = Arc::new(Barrier::new(2));
+    let b1 = Arc::clone(&barrier);
+    let t1 = std::thread::spawn(move || {
+      b1.wait();
+      std::fs::rename(&a_from, &a_to).expect("rename alpha");
+    });
+    let b2 = Arc::clone(&barrier);
+    let t2 = std::thread::spawn(move || {
+      b2.wait();
+      std::fs::rename(&b_from, &b_to).expect("rename beta");
+    });
+    t1.join().unwrap();
+    t2.join().unwrap();
+
+    // Wait for both rename pairs' RemoveDir and CreateDir events in any interleaved order.
+    let a_rm_sfx = format!("/root/alpha_{r}/");
+    let a_mk_sfx = format!("/root/alpha_{}/", r + 1);
+    let b_rm_sfx = format!("/root/beta_{r}/");
+    let b_mk_sfx = format!("/root/beta_{}/", r + 1);
+    let (mut a_rm, mut a_mk, mut b_rm, mut b_mk) = (false, false, false, false);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(a_rm && a_mk && b_rm && b_mk) {
+      let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+      let ev = tokio::time::timeout(rem, wh.rx.recv())
+        .await
+        .unwrap_or_else(|_| panic!("round {r}: timed out waiting for rename events (a_rm={a_rm}, a_mk={a_mk}, b_rm={b_rm}, b_mk={b_mk})"))
+        .expect("watcher closed");
+      let u = ev.url.as_str();
+      if ev.kind == WatchEventKind::RemoveDir && u.ends_with(&a_rm_sfx) {
+        a_rm = true;
+      }
+      if ev.kind == WatchEventKind::CreateDir && u.ends_with(&a_mk_sfx) {
+        a_mk = true;
+      }
+      if ev.kind == WatchEventKind::RemoveDir && u.ends_with(&b_rm_sfx) {
+        b_rm = true;
+      }
+      if ev.kind == WatchEventKind::CreateDir && u.ends_with(&b_mk_sfx) {
+        b_mk = true;
+      }
+    }
+
+    // Subsequent nested writes under BOTH renamed subtrees must deliver events at their new paths.
+    dir.write_file(format!("root/alpha_{}/nested/probe_{r}.txt", r + 1), format!("a{r}"));
+    dir.write_file(format!("root/beta_{}/nested/probe_{r}.txt", r + 1), format!("b{r}"));
+
+    let want_a = format!("/root/alpha_{}/nested/probe_{r}.txt", r + 1);
+    let want_b = format!("/root/beta_{}/nested/probe_{r}.txt", r + 1);
+    let (mut saw_a, mut saw_b) = (false, false);
+    let probe_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(saw_a && saw_b) {
+      let rem = probe_deadline.saturating_duration_since(tokio::time::Instant::now());
+      let ev =
+        tokio::time::timeout(rem, wh.rx.recv()).await.unwrap_or_else(|_| panic!("round {r}: timed out waiting for post-rename nested writes (saw_a={saw_a}, saw_b={saw_b})")).expect("watcher closed");
+      if ev.kind == WatchEventKind::Create {
+        if ev.url.as_str().ends_with(&want_a) {
+          saw_a = true;
+        }
+        if ev.url.as_str().ends_with(&want_b) {
+          saw_b = true;
+        }
+      }
+    }
+  }
+
+  // Verify known_dirs consistency by removing the final nested directories and expecting RemoveDir.
+  std::fs::remove_dir_all(dir.join(format!("root/alpha_{ROUNDS}/nested"))).unwrap();
+  std::fs::remove_dir_all(dir.join(format!("root/beta_{ROUNDS}/nested"))).unwrap();
+  let rm_a_sfx = format!("/root/alpha_{ROUNDS}/nested/");
+  let rm_b_sfx = format!("/root/beta_{ROUNDS}/nested/");
+  let (mut saw_rm_a, mut saw_rm_b) = (false, false);
+  let rm_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+  while !(saw_rm_a && saw_rm_b) {
+    let rem = rm_deadline.saturating_duration_since(tokio::time::Instant::now());
+    let ev = tokio::time::timeout(rem, wh.rx.recv()).await.unwrap_or_else(|_| panic!("timed out waiting for RemoveDir on renamed nested dirs (a={saw_rm_a}, b={saw_rm_b})")).expect("watcher closed");
+    if ev.kind == WatchEventKind::RemoveDir {
+      if ev.url.as_str().ends_with(&rm_a_sfx) {
+        saw_rm_a = true;
+      }
+      if ev.url.as_str().ends_with(&rm_b_sfx) {
+        saw_rm_b = true;
+      }
+    }
+  }
+
+  #[cfg(target_os = "linux")]
+  {
+    let after_wd = count_inotify_watches();
+    assert!(after_wd <= baseline_wd + 2, "interleaved multi-cookie renames leaked inotify watches (baseline={baseline_wd}, after={after_wd})");
+  }
+
+  wh.dispose();
+}
+
+#[tokio::test]
+async fn canon_dir_cache_eviction_past_4096_dirs_stays_bounded_and_delivers_events() {
+  let _test_guard = watch_hub_lock().write().await;
+
+  let dir = TempDir::new_canonical("fs-canon-cache-evict");
+  let base_fs = Fs::new();
+  let _mount = base_fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  // Unconfined scheme-level policy watcher exercises CanonDirCache::resolve_unconfined.
+  let pol_fs = base_fs.with_intercept(FsIntercept::deny_all().with_scheme("file", FsPermissionSet::ALL)).unwrap();
+
+  let root_url = dir_url(&dir, "");
+  let mut wh = WatchHarness::start_exclusive(&pol_fs, &root_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+
+  #[cfg(target_os = "linux")]
+  let baseline_wd = count_inotify_watches();
+
+  // Create 4,352 (> MAX_CANON_CACHE = 4,096) directories in batches of 256 so the hub
+  // channel never overflows and CanonDirCache genuinely fills past 4,096 and evicts.
+  const BATCH: usize = 256;
+  const TOTAL_DIRS: usize = BATCH * 17;
+  for start in (0..TOTAL_DIRS).step_by(BATCH) {
+    for i in start..(start + BATCH) {
+      dir.create_dir(format!("d{i:04}"));
+    }
+    let mut seen = [false; BATCH];
+    let mut remaining = BATCH;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while remaining > 0 {
+      let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+      let ev = tokio::time::timeout(rem, wh.rx.recv()).await.unwrap_or_else(|_| panic!("batch {start}: timed out with {remaining} CreateDir events remaining")).expect("watcher closed");
+      assert_ne!(ev.kind, WatchEventKind::Any, "unexpected overflow cleared CanonDirCache at batch {start}");
+      if ev.kind == WatchEventKind::CreateDir
+        && let Some(idx) = ev.url.as_str().trim_end_matches('/').rsplit('/').next().and_then(|s| s.strip_prefix('d')).and_then(|s| s.parse::<usize>().ok())
+        && idx >= start
+        && idx < start + BATCH
+        && !seen[idx - start]
+      {
+        seen[idx - start] = true;
+        remaining -= 1;
+      }
+    }
+  }
+
+  // Exercise both an evicted early directory (d0000) and a still-cached recent directory (d4351).
+  std::fs::rename(dir.join("d0000"), dir.join("d0000_renamed")).unwrap();
+  wh.expect_dir_rename("/d0000/", "/d0000_renamed/").await;
+
+  let last_name = format!("d{:04}", TOTAL_DIRS - 1);
+  let last_renamed = format!("{last_name}_renamed");
+  std::fs::rename(dir.join(&last_name), dir.join(&last_renamed)).unwrap();
+  wh.expect_dir_rename(&format!("/{last_name}/"), &format!("/{last_renamed}/")).await;
+
+  // Verify subsequent directory/file creates and removals continue delivering cleanly.
+  dir.create_dir("d_after");
+  wh.expect(WatchEventKind::CreateDir, "/d_after/").await;
+  dir.write_file("after.txt", "ok");
+  wh.expect(WatchEventKind::Create, "/after.txt").await;
+  std::fs::remove_dir(dir.join("d_after")).unwrap();
+  wh.expect(WatchEventKind::RemoveDir, "/d_after/").await;
+
+  #[cfg(target_os = "linux")]
+  {
+    let after_wd = count_inotify_watches();
+    assert!(after_wd <= baseline_wd + 2, "CanonDirCache eviction test leaked inotify watches (baseline={baseline_wd}, after={after_wd})");
+  }
+
+  wh.dispose();
+}
