@@ -125,6 +125,8 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       ("request_decompression", any(), Some("Incoming request decompression settings")),
       ("security_headers", any(), Some("HTTP security response header policy")),
       ("tls", any().optional(), Some("TLS certificate and key configuration")),
+      ("unix_socket", s().optional(), Some("Bind Unix domain socket path")),
+      ("unix_socket_mode", SchemaType::integer_range(Some(0), Some(0o7777)).optional(), Some("Unix domain socket file permission mode")),
       ("request_id_header", s().optional(), None),
       ("error_format", SchemaType::one_of(["Legacy", "ProblemDetails"]), None),
       ("expose_internal_errors", SchemaType::boolean(), Some("Include internal error details in HTTP 500 responses")),

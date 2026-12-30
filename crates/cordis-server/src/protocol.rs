@@ -196,6 +196,10 @@ pub struct ServerConfig {
   pub error_format: ErrorFormat,
   pub expose_internal_errors: bool,
   pub tls: Option<ServerTlsConfig>,
+  #[serde(default)]
+  pub unix_socket: Option<String>,
+  #[serde(default)]
+  pub unix_socket_mode: Option<u32>,
 }
 impl Default for ServerConfig {
   fn default() -> Self {
@@ -221,6 +225,8 @@ impl Default for ServerConfig {
       error_format: Default::default(),
       expose_internal_errors: false,
       tls: None,
+      unix_socket: None,
+      unix_socket_mode: None,
     }
   }
 }
@@ -230,6 +236,14 @@ impl ServerConfig {
   }
   pub fn with_tls(mut self, tls: ServerTlsConfig) -> Self {
     self.tls = Some(tls);
+    self
+  }
+  pub fn with_unix_socket(mut self, path: impl Into<String>) -> Self {
+    self.unix_socket = Some(path.into());
+    self
+  }
+  pub fn with_unix_socket_mode(mut self, mode: u32) -> Self {
+    self.unix_socket_mode = Some(mode);
     self
   }
 }

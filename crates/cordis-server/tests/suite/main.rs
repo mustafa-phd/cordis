@@ -3,7 +3,7 @@
 #[cfg(feature = "json")]
 #[path = "../../../../tests/common_cfg_val.rs"]
 pub(crate) mod common_cfg_val;
-#[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "../../../../tests/common_temp_dir.rs"]
 mod common_temp_dir;
 
@@ -26,3 +26,5 @@ mod payload_slab;
 mod routing_and_middleware;
 #[cfg(not(target_arch = "wasm32"))]
 mod scoped_error_hooks;
+#[cfg(not(target_arch = "wasm32"))]
+mod unix_socket;

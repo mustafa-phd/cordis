@@ -20,8 +20,13 @@ use std::{pin::Pin, rc::Rc};
 use tokio::sync::{mpsc, oneshot};
 
 type NtexBoxErr = Rc<dyn std::error::Error>;
+pub(super) enum ServerListener {
+  Tcp(std::net::TcpListener),
+  #[cfg(unix)]
+  Unix(std::os::unix::net::UnixListener),
+}
 pub(super) fn run_ntex(
-  st: Arc<ServerState>, listener: std::net::TcpListener, #[cfg(feature = "tls")] tls: Option<ntex::tls::server::TlsServerConfig>, workers: usize,
+  st: Arc<ServerState>, listener: ServerListener, #[cfg(feature = "tls")] tls: Option<ntex::tls::server::TlsServerConfig>, workers: usize,
   rtx: oneshot::Sender<Result<(ntex::server::Server, ntex::rt::System), String>>,
 ) {
   ntex::rt::System::new("cordis-server", ntex::rt::DefaultRuntime).block_on(async move {
@@ -40,10 +45,20 @@ pub(super) fn run_ntex(
     .workers(workers)
     .disable_signals();
     b = if st.config.max_connections > 0 { b.max_connections(st.config.max_connections) } else { b };
-    #[cfg(feature = "tls")]
-    let res = if let Some(t) = tls.as_ref() { b.listen_tls(listener, t, ntex::tls::Rustls, scfg) } else { b.listen(listener, scfg) };
-    #[cfg(not(feature = "tls"))]
-    let res = b.listen(listener, scfg);
+    let res = match listener {
+      ServerListener::Tcp(l) => {
+        #[cfg(feature = "tls")]
+        if let Some(t) = tls.as_ref() {
+          b.listen_tls(l, t, ntex::tls::Rustls, scfg)
+        } else {
+          b.listen(l, scfg)
+        }
+        #[cfg(not(feature = "tls"))]
+        b.listen(l, scfg)
+      }
+      #[cfg(unix)]
+      ServerListener::Unix(l) => b.listen_uds(l, scfg),
+    };
     match res {
       Ok(b) => {
         let srv = b.run();
