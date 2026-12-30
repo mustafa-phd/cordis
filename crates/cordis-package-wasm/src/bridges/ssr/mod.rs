@@ -521,7 +521,7 @@ impl SsrBridge {
       match source {
         StoredSlotSource::Text(text) => return Ok(Some((SlotRawBody::Text(truncate_utf8(text, max_slot_bytes).to_owned()), max_slot_bytes))),
         StoredSlotSource::Event(event_name) | StoredSlotSource::FragmentEvent(event_name) => {
-          let Some(handle) = slot.as_ref().and_then(|s| s.get()) else {
+          let Some(handle) = slot.as_ref().and_then(crate::WasmPluginHandleSlot::get) else {
             continue;
           };
           let bytes = IN_SSR_RENDER.scope(true, handle.call_service_bytes(SERVICE_SSR, event_name, &req_payload)).await.map_err(|e| SlotRenderError::Invocation(e.to_string()))?;

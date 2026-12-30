@@ -72,7 +72,7 @@ fn is_implicit_ephemeral_bind(addr: sockets::network::IpSocketAddress) -> bool {
   }
 }
 #[inline]
-fn lift_fs_path(store: &StoreContextMut<'_, WasmStoreState>, path: WasmStr) -> wasmtime::Result<Result<String, filesystem::types::ErrorCode>> {
+fn lift_fs_path(store: &StoreContextMut<'_, WasmStoreState>, path: &WasmStr) -> wasmtime::Result<Result<String, filesystem::types::ErrorCode>> {
   let s = path.to_str(store)?;
   if s.len() > MAX_WASI_FS_PATH_BYTES.min(store.data().max_payload_bytes) {
     return Ok(Err(filesystem::types::ErrorCode::NameTooLong));
@@ -536,7 +536,7 @@ fn add_borrowed_filesystem_types(linker: &mut Linker<WasmStoreState>) -> wasmtim
   );
   macro_rules! lift_path_or_ret {
     ($store:expr, $p:expr) => {
-      match lift_fs_path(&$store, $p) {
+      match lift_fs_path(&$store, &$p) {
         Ok(Ok(s)) => s,
         Ok(Err(code)) => ready_ret!(Ok((Err(code),))),
         Err(err) => ready_ret!(Err(err)),

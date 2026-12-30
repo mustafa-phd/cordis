@@ -4443,7 +4443,7 @@ async fn wasi_http_outbound_enforces_wasm_http_policy_timeout_limits() {
   let loader = permissive_loader(WasmResourceLimits { max_outbound_http_timeout_ms: 60_000, ..Default::default() })
     .with_allowed_outbound_hosts(["http://timeout.example"])
     .unwrap()
-    .with_http_policy(policy)
+    .with_http_policy(&policy)
     .with_outbound_http_hook(Arc::clone(&hook));
 
   // Guest without request-options receives policy.default_timeout_ms (1500ms).
@@ -4462,7 +4462,7 @@ async fn wasi_http_outbound_enforces_wasm_http_policy_timeout_limits() {
   let tight_loader = permissive_loader(WasmResourceLimits { max_outbound_http_timeout_ms: 1_200, ..Default::default() })
     .with_allowed_outbound_hosts(["http://timeout.example"])
     .unwrap()
-    .with_http_policy(tight_policy)
+    .with_http_policy(&tight_policy)
     .with_outbound_http_hook(hook);
   let (f_tight, h_tight) = mount_loaded(&ctx, &tight_loader, "to-tight", build_wasi_http_outbound_with_options_wasm("timeout.example", "/tight", 30_000_000_000, 30_000_000_000)).await.unwrap();
   let r_tight = h_tight.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.unwrap();
@@ -4489,7 +4489,7 @@ async fn wasi_http_outbound_times_out_at_wasm_http_policy_cap() {
   let loader = permissive_loader(WasmResourceLimits { max_outbound_http_timeout_ms: 60_000, ..Default::default() })
     .with_allowed_outbound_hosts(["http://stall.example"])
     .unwrap()
-    .with_http_policy(policy)
+    .with_http_policy(&policy)
     .with_outbound_http_hook(hook);
 
   // Guest asks for 30s, but WasmHttpPolicy caps it at 400ms.

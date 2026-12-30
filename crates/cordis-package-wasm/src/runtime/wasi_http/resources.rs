@@ -405,15 +405,15 @@ impl WasmStoreState {
       _ => Ok(Err(HeaderError::Immutable)),
     }
   }
-  pub(super) fn share_headers_of<T: Send + 'static>(&mut self, self_: Resource<T>, fields: fn(&mut T) -> &mut WasiHttpFields) -> wasmtime::Result<Resource<WasiHttpFields>> {
+  pub(super) fn share_headers_of<T: Send + 'static>(&mut self, self_: &Resource<T>, fields: fn(&mut T) -> &mut WasiHttpFields) -> wasmtime::Result<Resource<WasiHttpFields>> {
     let budget = self.wasi_http_tasks.budget().clone();
-    let h = fields(self.wasi_table.get_mut(&self_)?).share_immutable(&budget);
+    let h = fields(self.wasi_table.get_mut(self_)?).share_immutable(&budget);
     self.push_http(h)
   }
   pub(super) fn consume_body_of<T: Send + 'static>(
-    &mut self, self_: Resource<T>, body: fn(&mut T) -> &mut Option<WasiHttpIncomingBody>,
+    &mut self, self_: &Resource<T>, body: fn(&mut T) -> &mut Option<WasiHttpIncomingBody>,
   ) -> wasmtime::Result<Result<Resource<WasiHttpIncomingBody>, ()>> {
-    let Some(b) = body(self.wasi_table.get_mut(&self_)?).take() else {
+    let Some(b) = body(self.wasi_table.get_mut(self_)?).take() else {
       return Ok(Err(()));
     };
     Ok(Ok(self.push_http(b)?))
@@ -437,15 +437,15 @@ impl WasmStoreState {
     };
     self.push_http(WasiHttpOutgoingResponse { status_code: 200, headers, channel, body_taken: false })
   }
-  pub(super) fn http_outgoing_response_set_status_code(&mut self, self_: Resource<WasiHttpOutgoingResponse>, status_code: u16) -> wasmtime::Result<Result<(), ()>> {
+  pub(super) fn http_outgoing_response_set_status_code(&mut self, self_: &Resource<WasiHttpOutgoingResponse>, status_code: u16) -> wasmtime::Result<Result<(), ()>> {
     if !(100..=599).contains(&status_code) {
       return Ok(Err(()));
     }
-    self.wasi_table.get_mut(&self_)?.status_code = status_code;
+    self.wasi_table.get_mut(self_)?.status_code = status_code;
     Ok(Ok(()))
   }
-  pub(super) fn http_outgoing_response_body(&mut self, self_: Resource<WasiHttpOutgoingResponse>) -> wasmtime::Result<Result<Resource<WasiHttpOutgoingBody>, ()>> {
-    let resp = self.wasi_table.get_mut(&self_)?;
+  pub(super) fn http_outgoing_response_body(&mut self, self_: &Resource<WasiHttpOutgoingResponse>) -> wasmtime::Result<Result<Resource<WasiHttpOutgoingBody>, ()>> {
+    let resp = self.wasi_table.get_mut(self_)?;
     if resp.body_taken {
       return Ok(Err(()));
     }
@@ -453,15 +453,15 @@ impl WasmStoreState {
     let channel = Arc::clone(&resp.channel);
     Ok(Ok(self.push_http(WasiHttpOutgoingBody { channel, stream_taken: false, finished: false })?))
   }
-  pub(super) fn http_outgoing_body_write(&mut self, self_: Resource<WasiHttpOutgoingBody>) -> wasmtime::Result<Result<Resource<DynOutputStream>, ()>> {
-    let body = self.wasi_table.get_mut(&self_)?;
+  pub(super) fn http_outgoing_body_write(&mut self, self_: &Resource<WasiHttpOutgoingBody>) -> wasmtime::Result<Result<Resource<DynOutputStream>, ()>> {
+    let body = self.wasi_table.get_mut(self_)?;
     if body.stream_taken {
       return Ok(Err(()));
     }
     body.stream_taken = true;
     let (channel, token) = (Arc::clone(&body.channel), Arc::new(()));
     let stream: DynOutputStream = Box::new(BoundedWasiOutputStream { channel, _token: Arc::clone(&token) });
-    let res = self.wasi_table.push_child(stream, &self_)?;
+    let res = self.wasi_table.push_child(stream, self_)?;
     self.wasi_http_tasks.track_stream(&mut self.wasi_table, res.rep(), &token, true)?;
     Ok(Ok(res))
   }
@@ -480,8 +480,8 @@ impl WasmStoreState {
     };
     Ok(CapturedOutgoingResponse { status: resp.status_code, headers, _headers_reservation, channel: resp.channel, body_taken: resp.body_taken, streaming })
   }
-  pub(super) fn http_incoming_body_stream(&mut self, self_: Resource<WasiHttpIncomingBody>) -> wasmtime::Result<Result<Resource<DynInputStream>, ()>> {
-    let Some(source) = self.wasi_table.get_mut(&self_)?.source.take() else {
+  pub(super) fn http_incoming_body_stream(&mut self, self_: &Resource<WasiHttpIncomingBody>) -> wasmtime::Result<Result<Resource<DynInputStream>, ()>> {
+    let Some(source) = self.wasi_table.get_mut(self_)?.source.take() else {
       return Ok(Err(()));
     };
     let token = Arc::new(());
@@ -489,7 +489,7 @@ impl WasmStoreState {
       IncomingBodySource::Buffered(data) => Box::new(BoundedWasiInputStream { data, offset: 0, _token: Arc::clone(&token) }),
       IncomingBodySource::Streaming(inner) => Box::new(StreamingWasiInputStream { inner, pending: Bytes::new(), bytes_read: 0, eof: false, error: None, _token: Arc::clone(&token) }),
     };
-    let res = self.wasi_table.push_child(stream, &self_)?;
+    let res = self.wasi_table.push_child(stream, self_)?;
     self.wasi_http_tasks.track_stream(&mut self.wasi_table, res.rep(), &token, false)?;
     Ok(Ok(res))
   }

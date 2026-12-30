@@ -76,15 +76,19 @@ macro_rules! wasi_http_field_ops {
     wasi_http_field_ops!(@items $inst, $res, $rty; $($rest)*);
   };
   (@items $inst:expr, $res:literal, $rty:ty; headers; $($rest:tt)*) => {
-    wasi_http_fn!(method $inst, $res, "headers" => |s, this: Resource<$rty>| s.share_headers_of(this, |r| &mut r.headers));
+    wasi_http_fn!(method $inst, $res, "headers" => |s, this: Resource<$rty>| s.share_headers_of(&this, |r| &mut r.headers));
     wasi_http_field_ops!(@items $inst, $res, $rty; $($rest)*);
   };
   (@items $inst:expr, $res:literal, $rty:ty; consume; $($rest:tt)*) => {
-    wasi_http_fn!(method $inst, $res, "consume" => |s, this: Resource<$rty>| s.consume_body_of(this, |r| &mut r.body));
+    wasi_http_fn!(method $inst, $res, "consume" => |s, this: Resource<$rty>| s.consume_body_of(&this, |r| &mut r.body));
     wasi_http_field_ops!(@items $inst, $res, $rty; $($rest)*);
   };
   (@items $inst:expr, $res:literal, $rty:ty; call $wit:literal => $meth:ident ($($a:ident : $t:ty),*); $($rest:tt)*) => {
     wasi_http_fn!(method $inst, $res, $wit => |s, this: Resource<$rty> $(, $a : $t)*| s.$meth(this $(, $a)*));
+    wasi_http_field_ops!(@items $inst, $res, $rty; $($rest)*);
+  };
+  (@items $inst:expr, $res:literal, $rty:ty; call_ref $wit:literal => $meth:ident ($($a:ident : $t:ty),*); $($rest:tt)*) => {
+    wasi_http_fn!(method $inst, $res, $wit => |s, this: Resource<$rty> $(, $a : $t)*| s.$meth(&this $(, $a)*));
     wasi_http_field_ops!(@items $inst, $res, $rty; $($rest)*);
   };
 }
@@ -392,7 +396,7 @@ pub(in super::super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wa
       WasiHttpOutgoingRequest::apply_scheme,
     )?;
     wasi_http_field_ops!(inst, "outgoing-request", WasiHttpOutgoingRequest;
-      call "body" => http_outgoing_request_body(); clone "method" => method; clone "path-with-query" => path_with_query; clone "scheme" => scheme; clone "authority" => authority; headers;
+      call_ref "body" => http_outgoing_request_body(); clone "method" => method; clone "path-with-query" => path_with_query; clone "scheme" => scheme; clone "authority" => authority; headers;
     );
     wasi_http_field_ops!(inst, "request-options", WasiHttpRequestOptions;
       copy "connect-timeout" => connect_timeout; set "set-connect-timeout" => connect_timeout: Option<u64>;
@@ -400,13 +404,13 @@ pub(in super::super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wa
       copy "between-bytes-timeout" => between_bytes_timeout; set "set-between-bytes-timeout" => between_bytes_timeout: Option<u64>;
     );
     wasi_http_field_ops!(inst, "incoming-response", WasiHttpIncomingResponse; copy "status" => status; headers; consume;);
-    wasi_http_field_ops!(inst, "incoming-body", WasiHttpIncomingBody; call "stream" => http_incoming_body_stream(););
-    wasi_http_field_ops!(inst, "future-trailers", WasiHttpFutureTrailers; call "subscribe" => subscribe_http(); call "get" => http_future_trailers_get(););
+    wasi_http_field_ops!(inst, "incoming-body", WasiHttpIncomingBody; call_ref "stream" => http_incoming_body_stream(););
+    wasi_http_field_ops!(inst, "future-trailers", WasiHttpFutureTrailers; call "subscribe" => subscribe_http(); call_ref "get" => http_future_trailers_get(););
     wasi_http_field_ops!(inst, "outgoing-response", WasiHttpOutgoingResponse;
-      copy "status-code" => status_code; call "set-status-code" => http_outgoing_response_set_status_code(s: u16); headers; call "body" => http_outgoing_response_body();
+      copy "status-code" => status_code; call_ref "set-status-code" => http_outgoing_response_set_status_code(s: u16); headers; call_ref "body" => http_outgoing_response_body();
     );
-    wasi_http_field_ops!(inst, "outgoing-body", WasiHttpOutgoingBody; call "write" => http_outgoing_body_write(););
-    wasi_http_field_ops!(inst, "future-incoming-response", WasiHttpFutureIncomingResponse; call "subscribe" => subscribe_http(); call "get" => http_future_incoming_response_get(););
+    wasi_http_field_ops!(inst, "outgoing-body", WasiHttpOutgoingBody; call_ref "write" => http_outgoing_body_write(););
+    wasi_http_field_ops!(inst, "future-incoming-response", WasiHttpFutureIncomingResponse; call "subscribe" => subscribe_http(); call_ref "get" => http_future_incoming_response_get(););
   }
   {
     let mut inst = linker.instance("wasi:http/outgoing-handler@0.2.12")?;

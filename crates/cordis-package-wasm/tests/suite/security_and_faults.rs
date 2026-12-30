@@ -1934,7 +1934,7 @@ async fn local_fs_scope_non_write_symlinks_enforce_confinement() {
 
   // remove on a leaf symlink unlinks only the symlink itself without deleting the outside target.
   svc.call_with_context(&caller, "remove", encode_postcard(&RemoveRequest { path: "leaf-link.txt".into(), recursive: false, force: false }).unwrap()).await.unwrap();
-  assert!(sandbox.join("leaf-link.txt").symlink_metadata().is_err(), "leaf symlink must be unlinked");
+  assert_eq!(sandbox.join("leaf-link.txt").symlink_metadata().unwrap_err().kind(), std::io::ErrorKind::NotFound, "leaf symlink must be unlinked");
   assert_eq!(std::fs::read(&outside_file).unwrap(), b"OUTSIDE_SECRET", "outside target file must remain intact");
 }
 
@@ -2453,9 +2453,8 @@ async fn wasm_fs_scope_new_async_rejects_root_symlinks_and_handles_symlinked_hos
   let fs1 = Fs::new();
   let _m1 = fs1.mount("file:///", Arc::new(LocalFs::new())).unwrap();
   let sym_root_url = Url::from_directory_path(&sym_root).unwrap();
-  let err = match WasmFsScope::new_async(fs1, sym_root_url).await {
-    Ok(_) => panic!("new_async must reject symlink root"),
-    Err(err) => err,
+  let Err(err) = WasmFsScope::new_async(fs1, sym_root_url).await else {
+    panic!("new_async must reject symlink root");
   };
   assert!(err.to_string().contains("symlink"), "new_async must reject symlink root, got: {err}");
 
@@ -2465,15 +2464,13 @@ async fn wasm_fs_scope_new_async_rejects_root_symlinks_and_handles_symlinked_hos
   let real_ws_url = Url::from_directory_path(host_real.path().join("workspace")).unwrap();
   let denied_fs = fs2.with_intercept(FsIntercept::deny_all()).unwrap();
   let denied_scope = WasmFsScope::new(denied_fs.clone(), real_ws_url.clone()).unwrap();
-  let denied_err = match denied_scope.sub_scope_async("sandbox").await {
-    Ok(_) => panic!("InterceptDenied root must fail closed"),
-    Err(err) => err,
+  let Err(denied_err) = denied_scope.sub_scope_async("sandbox").await else {
+    panic!("InterceptDenied root must fail closed");
   };
   assert!(denied_err.to_string().contains("access denied"), "InterceptDenied root must fail closed, got: {denied_err}");
   assert!(!denied_scope.is_canonicalized(), "InterceptDenied root must not populate canonical_root");
-  let new_async_denied = match WasmFsScope::new_async(denied_fs, real_ws_url).await {
-    Ok(_) => panic!("new_async on denied root must fail closed"),
-    Err(err) => err,
+  let Err(new_async_denied) = WasmFsScope::new_async(denied_fs, real_ws_url).await else {
+    panic!("new_async on denied root must fail closed");
   };
   assert!(new_async_denied.to_string().contains("access denied"), "new_async on denied root must fail closed, got: {new_async_denied}");
 

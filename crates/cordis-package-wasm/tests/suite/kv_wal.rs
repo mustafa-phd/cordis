@@ -1011,7 +1011,7 @@ async fn kv_rpc_backed_write_offloads_off_tokio_worker_and_respects_timeout() {
   // 3) A second backed write wrapped in a short timeout times out cleanly while backend is blocked.
   let stalled_payload = encode_postcard(&SetRequest { store: "backed".into(), key: "k2".into(), value: b"v2".to_vec() }).unwrap();
   let timed_out = tokio::time::timeout(Duration::from_millis(20), svc.call_with_context(&caller, "set", stalled_payload)).await;
-  assert!(timed_out.is_err(), "stalled backed KV RPC write must respect caller timeout");
+  let _: tokio::time::error::Elapsed = timed_out.expect_err("stalled backed KV RPC write must respect caller timeout");
 
   // Release backend and verify the first write finishes cleanly.
   backend.release_all();
@@ -1307,7 +1307,8 @@ fn wal_open_rejects_symlink_leaf_and_symlink_parent_dir() {
   // 4. Existing directory at WAL path must be rejected as non-regular file.
   let dir_as_wal = tmp.path().join("dir.wal");
   std::fs::create_dir(&dir_as_wal).expect("create dir at wal path");
-  assert!(PostcardWalBackend::open(&dir_as_wal).is_err(), "open must reject directory at WAL path");
+  let dir_err = PostcardWalBackend::open(&dir_as_wal).err().expect("open must reject directory at WAL path");
+  assert!(dir_err.contains("failed to open KV WAL") || dir_err.contains("path is not a regular file"), "unexpected directory WAL err: {dir_err}");
 }
 
 #[test]

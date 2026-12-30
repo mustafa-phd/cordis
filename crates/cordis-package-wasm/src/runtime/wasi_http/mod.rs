@@ -237,7 +237,7 @@ impl WasiHttpHostState {
       ..Self::default()
     }
   }
-  pub(super) fn apply_policy(&mut self, policy: WasmHttpPolicy) {
+  pub(super) fn apply_policy(&mut self, policy: &WasmHttpPolicy) {
     self.allow_loopback = policy.allow_loopback;
     self.block_private_ips = policy.block_private_ips;
     self.max_redirects = policy.max_redirects;

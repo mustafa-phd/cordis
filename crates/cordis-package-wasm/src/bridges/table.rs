@@ -151,6 +151,12 @@ pub(super) struct BridgeCleanupTarget<'a, L: BridgeLock> {
   pub(super) label: &'static str,
   pub(super) kind: &'static str,
 }
+impl<L: BridgeLock> Clone for BridgeCleanupTarget<'_, L> {
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+impl<L: BridgeLock> Copy for BridgeCleanupTarget<'_, L> {}
 pub(super) fn register_bridge_cleanup<L, T, A, R, D>(target: BridgeCleanupTarget<'_, L>, mut access: A, remove_entry: R, on_remove: D) -> Result<(), String>
 where
   L: BridgeLock,

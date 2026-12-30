@@ -179,8 +179,8 @@ impl IpNet {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct PortRange {
-  pub(crate) start: u16,
-  pub(crate) end: u16,
+  start: u16,
+  end: u16,
 }
 
 impl PortRange {

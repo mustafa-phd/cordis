@@ -276,6 +276,7 @@ impl WasmPluginLoader {
   pub fn with_wasi_policy(mut self, policy: WasmWasiPolicy) -> Self {
     self.wasi_policy_error = policy.validate().err().map(|e| e.to_string());
     self.wasi_policy = Arc::new(CompiledWasiPolicy::new(clamp_wasi_with_limits(&policy, &policy, &self.limits), &self.limits));
+    drop(policy);
     self
   }
   pub fn with_module_root(mut self, root: impl Into<PathBuf>) -> Self {
@@ -284,7 +285,7 @@ impl WasmPluginLoader {
     self
   }
   #[cfg(feature = "wasi-http")]
-  pub fn with_http_policy(mut self, policy: super::http_policy::WasmHttpPolicy) -> Self {
+  pub fn with_http_policy(mut self, policy: &super::http_policy::WasmHttpPolicy) -> Self {
     self.wasi_http.apply_policy(policy);
     self
   }
@@ -491,20 +492,17 @@ impl WasmPluginLoader {
   fn resolve_manifest_wasi_policy_with_limits(&self, m: &WasmPluginManifest, l: &WasmResourceLimits) -> Result<WasmWasiPolicy, WasmHostError> {
     self.validate_loader_wasi_policy()?;
     let ceiling = &self.wasi_policy.policy;
-    match &m.wasi {
-      Some(p) => {
-        p.validate()?;
-        Ok(clamp_wasi_with_limits(p, ceiling, l))
-      }
-      None => {
-        let mut req = ceiling.clone();
-        req.preopened_dirs.clear();
-        (req.allow_tcp, req.allow_udp, req.allow_ip_name_lookup, req.block_private_ips, req.allow_loopback) = (false, false, false, true, false);
-        req.allowed_socket_addrs.clear();
-        req.allowed_bind_addrs.clear();
-        req.allowed_dns_hosts.clear();
-        Ok(clamp_wasi_with_limits(&req, ceiling, l))
-      }
+    if let Some(p) = &m.wasi {
+      p.validate()?;
+      Ok(clamp_wasi_with_limits(p, ceiling, l))
+    } else {
+      let mut req = ceiling.clone();
+      req.preopened_dirs.clear();
+      (req.allow_tcp, req.allow_udp, req.allow_ip_name_lookup, req.block_private_ips, req.allow_loopback) = (false, false, false, true, false);
+      req.allowed_socket_addrs.clear();
+      req.allowed_bind_addrs.clear();
+      req.allowed_dns_hosts.clear();
+      Ok(clamp_wasi_with_limits(&req, ceiling, l))
     }
   }
   pub fn resolve_manifest_fs_root(&self, m: &WasmPluginManifest) -> Result<Option<String>, WasmHostError> {

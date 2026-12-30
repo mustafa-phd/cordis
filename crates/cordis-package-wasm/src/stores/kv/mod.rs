@@ -191,6 +191,7 @@ impl Default for KvInner {
     }
   }
 }
+#[derive(Clone, Copy)]
 enum GlobalReserveErr {
   KeysOverflow,
   KeysLimit(usize),
@@ -231,6 +232,7 @@ impl Default for KvStore {
   }
 }
 macro_rules! kv_limit_setters { ($($fn:ident => $field:ident),+ $(,)?) => { $(pub fn $fn(self, max: usize) -> Self { self.inner.$field.store(max, Ordering::Release); self })+ }; }
+#[derive(Clone, Copy)]
 struct KeyScanQuery<'a> {
   prefix: Option<&'a str>,
   cursor: Option<&'a str>,
@@ -584,27 +586,32 @@ impl KvStore {
     self.with_entry(store, key, |e| f(e.map(|e| e.value.as_ref())))
   }
   pub fn set(&self, store: String, key: String, value: Vec<u8>, ttl_ms: Option<u64>) -> Result<(), String> {
+    let res = self.set_ref(&store, &key, value, ttl_ms);
+    drop((store, key));
+    res
+  }
+  fn set_ref(&self, store: &str, key: &str, value: Vec<u8>, ttl_ms: Option<u64>) -> Result<(), String> {
     if ttl_ms == Some(0) {
-      self.try_delete(&store, &key)?;
+      self.try_delete(store, key)?;
       return Ok(());
     }
-    let backend = self.inner.backend_for(&store);
+    let backend = self.inner.backend_for(store);
     let mut now = None;
     let expires_at = self.inner.resolve_expires_at_lazy(&mut now, ttl_ms)?;
     if let Some(ref be) = backend {
-      let bucket = self.inner.get_or_create_bucket(&store);
-      let (old, _) = self.inner.put_with_backend((&store, &key), &bucket, value, expires_at, be.as_ref(), &mut now)?;
+      let bucket = self.inner.get_or_create_bucket(store);
+      let (old, _) = self.inner.put_with_backend((store, key), &bucket, value, expires_at, be.as_ref(), &mut now)?;
       drop(old);
-      self.maybe_auto_compact(backend.as_ref(), &store);
+      self.maybe_auto_compact(backend.as_ref(), store);
       return Ok(());
     }
     let mut slot = Some(value);
     {
       let dir = read(&self.inner.stores);
-      if let Some(bucket) = dir.get(&store) {
+      if let Some(bucket) = dir.get(store) {
         let mut g = write(&bucket.data);
         self.inner.purge_bucket_lazy(&mut g, &mut now);
-        match self.inner.put_into_bucket_in_mem((&store, &key), &mut g, slot.take().unwrap_or_default(), expires_at) {
+        match self.inner.put_into_bucket_in_mem((store, key), &mut g, slot.take().unwrap_or_default(), expires_at) {
           Ok(old) => {
             drop(g);
             drop(dir);
@@ -616,9 +623,9 @@ impl KvStore {
         }
       }
     }
-    let bucket = self.inner.get_or_create_bucket(&store);
+    let bucket = self.inner.get_or_create_bucket(store);
     let old = self.inner.retry_in_bucket_lazy(&bucket, &mut now, |g| {
-      self.inner.put_into_bucket_in_mem((&store, &key), g, slot.take().unwrap_or_default(), expires_at).map_err(|e| {
+      self.inner.put_into_bucket_in_mem((store, key), g, slot.take().unwrap_or_default(), expires_at).map_err(|e| {
         e.map(|(ge, r)| {
           slot = Some(r);
           ge
@@ -662,42 +669,47 @@ impl KvStore {
     Ok(self.finish_write(store, backend, outcome, compact))
   }
   pub fn increment(&self, store: String, key: String, delta: i64, ttl_ms: Option<u64>) -> Result<i64, String> {
-    let backend = self.inner.backend_for(&store);
+    let res = self.increment_ref(&store, &key, delta, ttl_ms);
+    drop((store, key));
+    res
+  }
+  fn increment_ref(&self, store: &str, key: &str, delta: i64, ttl_ms: Option<u64>) -> Result<i64, String> {
+    let backend = self.inner.backend_for(store);
     let (mut now, zero_ttl) = (None, ttl_ms == Some(0));
     let explicit_exp = if zero_ttl { None } else { self.inner.resolve_expires_at_lazy(&mut now, ttl_ms)? };
     let bucket = if zero_ttl {
-      let Some(b) = self.inner.get_bucket(&store) else {
+      let Some(b) = self.inner.get_bucket(store) else {
         return 0i64.checked_add(delta).ok_or_else(|| "kv increment overflow".to_owned());
       };
       b
     } else {
-      self.inner.get_or_create_bucket(&store)
+      self.inner.get_or_create_bucket(store)
     };
     let next_val = std::cell::Cell::new(0i64);
     self.execute_atomic_op(
-      (&store, &key, &bucket, backend.as_ref()),
+      (store, key, &bucket, backend.as_ref()),
       &mut now,
       |g| {
         let mut inner_now = None;
-        let (next, existing_exp) = self.inner.compute_increment(g, &key, delta, &mut inner_now).map_err(Err)?;
+        let (next, existing_exp) = self.inner.compute_increment(g, key, delta, &mut inner_now).map_err(Err)?;
         next_val.set(next);
         if zero_ttl {
           return Ok(if backend.is_some() {
-            AtomicOpPlan::BackendDelete { apply_delete: g.entries.contains_key(key.as_str()), next_version: None, state: (next, g.entries.contains_key(key.as_str())) }
+            AtomicOpPlan::BackendDelete { apply_delete: g.entries.contains_key(key), next_version: None, state: (next, g.entries.contains_key(key)) }
           } else {
-            AtomicOpPlan::Done((next, None, g.remove_entry(&key, true)))
+            AtomicOpPlan::Done((next, None, g.remove_entry(key, true)))
           });
         }
         let (exp, bytes) = (explicit_exp.or(existing_exp), next.to_string().into_bytes());
         if backend.is_some() {
           let cur = *inner_now.get_or_insert_with(|| self.inner.now());
-          self.inner.prepare_put_mutation(&store, &key, g, bytes, cur, exp).map(|prep| AtomicOpPlan::BackendPut { exp, prep })
+          self.inner.prepare_put_mutation(store, key, g, bytes, cur, exp).map(|prep| AtomicOpPlan::BackendPut { exp, prep })
         } else {
-          self.inner.put_into_bucket_in_mem((&store, &key), g, bytes, exp).map(|old| AtomicOpPlan::Done((next, old, None)))
+          self.inner.put_into_bucket_in_mem((store, key), g, bytes, exp).map(|old| AtomicOpPlan::Done((next, old, None)))
         }
         .map_err(|e| e.map(|(ge, _)| ge))
       },
-      |g, (next, delete)| (next, None, delete.then(|| g.remove_entry(&key, true)).flatten()),
+      |g, (next, delete)| (next, None, delete.then(|| g.remove_entry(key, true)).flatten()),
       |_| next_val.get(),
       |_| true,
     )
@@ -709,38 +721,43 @@ impl KvStore {
     self.with_entry(store, key, |e| e.map(|e| KvVersionedValue { value: e.value.to_vec(), version: e.version }))
   }
   pub fn compare_and_swap(&self, store: String, key: String, expected_version: Option<u64>, value: Vec<u8>, ttl_ms: Option<u64>) -> Result<KvCasResult, String> {
-    let backend = self.inner.backend_for(&store);
+    let res = self.compare_and_swap_ref(&store, &key, expected_version, value, ttl_ms);
+    drop((store, key));
+    res
+  }
+  fn compare_and_swap_ref(&self, store: &str, key: &str, expected_version: Option<u64>, value: Vec<u8>, ttl_ms: Option<u64>) -> Result<KvCasResult, String> {
+    let backend = self.inner.backend_for(store);
     let (mut now, zero_ttl) = (None, ttl_ms == Some(0));
     let expires_at = if zero_ttl { None } else { self.inner.resolve_expires_at_lazy(&mut now, ttl_ms)? };
     let bucket = if expected_version.is_some() {
-      let Some(existing) = self.inner.get_bucket(&store) else {
+      let Some(existing) = self.inner.get_bucket(store) else {
         return Ok(KvCasResult::Conflict { current_version: None });
       };
       existing
     } else {
-      self.inner.get_or_create_bucket(&store)
+      self.inner.get_or_create_bucket(store)
     };
     let mut slot = Some(value);
     self.execute_atomic_op(
-      (&store, &key, &bucket, backend.as_ref()),
+      (store, key, &bucket, backend.as_ref()),
       &mut now,
       |g| {
         let mut inner_now = None;
-        match self.inner.check_cas(g, &key, expected_version, zero_ttl, &mut inner_now) {
+        match self.inner.check_cas(g, key, expected_version, zero_ttl, &mut inner_now) {
           CasCheck::Conflict(current_version) => Ok(AtomicOpPlan::Done((KvCasResult::Conflict { current_version }, None, None))),
           CasCheck::ZeroTtl { next_ver, had_current } => Ok(if backend.is_some() {
             AtomicOpPlan::BackendDelete { apply_delete: true, next_version: Some(next_ver), state: (next_ver, had_current) }
           } else {
-            let (res, removed) = g.apply_cas_zero_ttl(&key, next_ver, had_current);
+            let (res, removed) = g.apply_cas_zero_ttl(key, next_ver, had_current);
             AtomicOpPlan::Done((res, None, removed))
           }),
           CasCheck::Proceed => {
             let v = slot.take().unwrap_or_default();
             if backend.is_some() {
               let cur = *inner_now.get_or_insert_with(|| self.inner.now());
-              self.inner.prepare_put_mutation(&store, &key, g, v, cur, expires_at).map(|prep| AtomicOpPlan::BackendPut { exp: expires_at, prep })
+              self.inner.prepare_put_mutation(store, key, g, v, cur, expires_at).map(|prep| AtomicOpPlan::BackendPut { exp: expires_at, prep })
             } else {
-              self.inner.put_into_bucket_in_mem((&store, &key), g, v, expires_at).map(|old| AtomicOpPlan::Done((KvCasResult::Swapped { version: g.next_version }, old, None)))
+              self.inner.put_into_bucket_in_mem((store, key), g, v, expires_at).map(|old| AtomicOpPlan::Done((KvCasResult::Swapped { version: g.next_version }, old, None)))
             }
             .map_err(|e| {
               e.map(|(ge, r)| {
@@ -752,7 +769,7 @@ impl KvStore {
         }
       },
       |g, (next_ver, had_current)| {
-        let (res, removed) = g.apply_cas_zero_ttl(&key, next_ver, had_current);
+        let (res, removed) = g.apply_cas_zero_ttl(key, next_ver, had_current);
         (res, None, removed)
       },
       |version| KvCasResult::Swapped { version },

@@ -271,7 +271,8 @@ async fn wire_direct_hybrid_recursive_and_concurrent_event_routing() {
     assert_eq!(tokio::time::timeout(Duration::from_secs(2), rx_b.recv()).await.unwrap().unwrap(), ("t:direct".into(), payload));
   }
   tokio::task::yield_now().await;
-  assert!(rx_a.try_recv().is_err() && rx_b.try_recv().is_err());
+  assert_eq!(rx_a.try_recv().unwrap_err(), mpsc::error::TryRecvError::Empty);
+  assert_eq!(rx_b.try_recv().unwrap_err(), mpsc::error::TryRecvError::Empty);
   let (tx_in, mut rx_in) = mpsc::unbounded_channel::<Vec<u8>>();
   ctx
     .provide_named(
@@ -315,7 +316,7 @@ async fn wire_direct_hybrid_recursive_and_concurrent_event_routing() {
   assert_eq!(tokio::time::timeout(Duration::from_secs(2), rx_b.recv()).await.unwrap().unwrap().1, b"hybrid");
   assert_eq!(tokio::time::timeout(Duration::from_secs(2), rx_in.recv()).await.unwrap().unwrap(), b"inner");
   tokio::task::yield_now().await;
-  assert!(rx_a.try_recv().is_err());
+  assert_eq!(rx_a.try_recv().unwrap_err(), mpsc::error::TryRecvError::Empty);
   ctx.emit::<WasmEvent>(&WasmEventEnvelope { event_name: "t:inner".into(), payload: Arc::from(b"host".as_slice()), hops: 0 }).unwrap();
   assert_eq!(tokio::time::timeout(Duration::from_secs(2), rx_in.recv()).await.unwrap().unwrap(), b"host");
   d1.dispose_sync().unwrap();

@@ -298,7 +298,7 @@ impl PostcardWalBackend {
       let batch = {
         let mut state = lock(&self.inner);
         Self::check_compaction_not_aborted(&mut state)?;
-        state.compaction_deltas.as_mut().map(std::mem::take).unwrap_or_default()
+        state.compaction_deltas.as_mut().map_or_default(std::mem::take)
       };
       if batch.is_empty() {
         break;
@@ -440,16 +440,13 @@ impl KvBackend for PostcardWalBackend {
           if staged_snapshot.is_some() {
             return Err(format!("corrupt KV WAL {}: incomplete multi-chunk snapshot interrupted at offset {offset}", self.path.display()));
           }
-          match postcard::from_bytes::<KvMutation>(payload) {
-            Ok(mutation) => {
-              replay.apply_mutation(mutation);
-              bytes_since_compact = bytes_since_compact.saturating_add(frame_bytes);
-              ops_since_compact = ops_since_compact.saturating_add(1);
-            }
-            Err(_) => {
-              truncated = true;
-              break;
-            }
+          if let Ok(mutation) = postcard::from_bytes::<KvMutation>(payload) {
+            replay.apply_mutation(mutation);
+            bytes_since_compact = bytes_since_compact.saturating_add(frame_bytes);
+            ops_since_compact = ops_since_compact.saturating_add(1);
+          } else {
+            truncated = true;
+            break;
           }
         }
         KV_WAL_FRAME_SNAPSHOT => {
@@ -588,7 +585,7 @@ impl PostcardWalBackend {
           let frames = std::mem::take(&mut q.pending);
           break (batch_id, frames);
         }
-        q = self.group_commit_cv.wait(q).unwrap_or_else(|e| e.into_inner());
+        q = self.group_commit_cv.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
       }
     };
     let follower_count = frames.len().saturating_sub(1);

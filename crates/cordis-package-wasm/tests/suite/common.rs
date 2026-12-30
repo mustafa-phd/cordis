@@ -13,6 +13,7 @@ pub(crate) struct RevTag {
 pub(crate) fn build_plugin(rev: u32) -> Vec<u8> {
   build_static_plugin_wasm(&encode_postcard(&RevTag { rev }).unwrap(), &[])
 }
+#[allow(clippy::needless_pass_by_value)]
 #[path = "../../../../tests/common_wat.rs"]
 mod common_wat;
 pub(crate) use common_wat::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, PluginSpec, build_static_plugin_wasm, compile_plugin, escape_wat_bytes, mem_mod_wat};
@@ -437,7 +438,7 @@ pub(crate) async fn mount_active(
   ctx: &cordis_core::Context, loader: &cordis_package_wasm::WasmPluginLoader, name: &str, wasm: Vec<u8>, inject: cordis_core::Inject, manifest: Option<cordis_package_wasm::WasmPluginManifest>,
   observer: Option<cordis_package_wasm::WasmPluginObserver>,
 ) -> (cordis_core::Fiber, cordis_package_wasm::WasmPluginHandle, cordis_package_wasm::WasmPluginObserver) {
-  let c_opts = manifest.clone().map(opts_manifest).unwrap_or_default();
+  let c_opts = manifest.clone().map_or_default(opts_manifest);
   let compiled = compile_bytes(loader, name, wasm, c_opts).await.unwrap();
   mount_compiled(ctx, loader, compiled, inject, manifest, cordis_package_wasm::WasmPluginConfig::empty(), observer).await
 }
@@ -445,7 +446,7 @@ pub(crate) async fn mount_settle(
   ctx: &cordis_core::Context, loader: &cordis_package_wasm::WasmPluginLoader, name: &str, wasm: Vec<u8>, inject: cordis_core::Inject, manifest: Option<cordis_package_wasm::WasmPluginManifest>,
   cfg: cordis_package_wasm::WasmPluginConfig,
 ) -> (cordis_core::Fiber, cordis_core::FiberSnapshot) {
-  let c_opts = manifest.clone().map(opts_manifest).unwrap_or_default();
+  let c_opts = manifest.clone().map_or_default(opts_manifest);
   let compiled = compile_bytes(loader, name, wasm, c_opts).await.unwrap();
   let comp = loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject, manifest, observer: None }).unwrap();
   let fiber = ctx.use_component_with(comp, std::sync::Arc::new(cfg), cordis_core::FiberOptions::default()).unwrap();

@@ -182,3 +182,131 @@ async fn wasi_http_incoming_headers_fail_closed_on_limit_and_propagate_tracepare
 
   fiber.dispose().await.unwrap();
 }
+
+#[test]
+fn validate_wasm_component_header_boundary_cases() {
+  use cordis_package_wasm::{WasmHostError, validate_wasm_component_header};
+  use std::path::{Path, PathBuf};
+
+  let p = Path::new("/plugins/demo.wasm");
+
+  // Valid Component Model header (exact 8 bytes and with trailing payload), with None and Some(path).
+  validate_wasm_component_header(None, b"\0asm\x0d\x00\x01\x00").unwrap();
+  validate_wasm_component_header(Some(p), b"\0asm\x0d\x00\x01\x00\x01\x02\x03").unwrap();
+
+  // Empty, partial magic, and wrong magic bytes.
+  for (path, bytes, expected_label) in [
+    (None, b"".as_slice(), "binary"),
+    (Some(p), b"".as_slice(), "file /plugins/demo.wasm"),
+    (None, b"\0as".as_slice(), "binary"),
+    (Some(p), b"\x7fELF\x0d\x00\x01\x00".as_slice(), "file /plugins/demo.wasm"),
+    (None, b"\0asX\x0d\x00\x01\x00".as_slice(), "binary"),
+  ] {
+    let err = validate_wasm_component_header(path, bytes).unwrap_err();
+    assert!(
+      matches!(err, WasmHostError::InvalidArtifact { ref message } if message.contains(expected_label) && message.contains("does not start with WebAssembly magic header")),
+      "expected InvalidArtifact magic error for {bytes:?}, got: {err:?}"
+    );
+  }
+
+  // Truncated headers after valid 4-byte magic (4, 5, 7 bytes).
+  for (path, bytes, expected_len, expected_label) in
+    [(None, b"\0asm".as_slice(), "4 bytes", "binary"), (Some(p), b"\0asm\x0d".as_slice(), "5 bytes", "file /plugins/demo.wasm"), (None, b"\0asm\x0d\x00\x01".as_slice(), "7 bytes", "binary")]
+  {
+    let err = validate_wasm_component_header(path, bytes).unwrap_err();
+    assert!(
+      matches!(err, WasmHostError::InvalidArtifact { ref message } if message.contains(expected_label) && message.contains("is truncated") && message.contains(expected_len)),
+      "expected InvalidArtifact truncation error for {bytes:?}, got: {err:?}"
+    );
+  }
+
+  // Core WebAssembly module (version 1.0.0.0) -> UnsupportedCoreModule preserving path.
+  let core_none = validate_wasm_component_header(None, b"\0asm\x01\x00\x00\x00").unwrap_err();
+  assert!(matches!(core_none, WasmHostError::UnsupportedCoreModule { path: None }), "expected UnsupportedCoreModule(None), got: {core_none:?}");
+  let core_some = validate_wasm_component_header(Some(p), b"\0asm\x01\x00\x00\x00\x00").unwrap_err();
+  assert!(matches!(core_some, WasmHostError::UnsupportedCoreModule { path: Some(ref pb) } if pb == &PathBuf::from(p)), "expected UnsupportedCoreModule(Some(p)), got: {core_some:?}");
+
+  // Unsupported / unknown header versions.
+  for (path, bytes, expected_ver) in [
+    (None, b"\0asm\x02\x00\x00\x00".as_slice(), "[02, 00, 00, 00]"),
+    (Some(p), b"\0asm\x0d\x00\x02\x00".as_slice(), "[0d, 00, 02, 00]"),
+    (None, b"\0asm\xff\xff\xff\xff".as_slice(), "[ff, ff, ff, ff]"),
+  ] {
+    let err = validate_wasm_component_header(path, bytes).unwrap_err();
+    assert!(
+      matches!(err, WasmHostError::InvalidArtifact { ref message } if message.contains("unsupported WebAssembly header version") && message.contains(expected_ver) && message.contains("[0d, 00, 01, 00]")),
+      "expected InvalidArtifact version error for {bytes:?}, got: {err:?}"
+    );
+  }
+}
+
+#[test]
+fn validate_confined_wasm_specifier_with_canon_boundary_cases() {
+  use crate::common::TempDir;
+  use cordis_package_wasm::manifest::sidecar_io::validate_confined_wasm_specifier_with_canon;
+  use std::path::PathBuf;
+
+  let tmp = TempDir::new("confined-wasm-specifier");
+  let base = tmp.path().join("workspace");
+  let outside = tmp.path().join("outside");
+  std::fs::create_dir_all(&base).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+  let canon_base = std::fs::canonicalize(&base).unwrap();
+
+  // 1. Valid relative specifiers (plain, nested, dot-prefixed, trimmed with query/fragment).
+  assert_eq!(validate_confined_wasm_specifier_with_canon(&base, Some(&canon_base), "plugin.wasm").unwrap(), ("plugin.wasm", PathBuf::from("plugin.wasm")));
+  assert_eq!(validate_confined_wasm_specifier_with_canon(&base, None, "nested/sub/plugin.wasm").unwrap(), ("nested/sub/plugin.wasm", PathBuf::from("nested/sub/plugin.wasm")));
+  assert_eq!(validate_confined_wasm_specifier_with_canon(&base, Some(&canon_base), "  ./nested/plugin.wasm?v=1#frag  ").unwrap(), ("./nested/plugin.wasm", PathBuf::from("nested/plugin.wasm")));
+
+  // 2. Valid absolute specifiers under base and under canon_base (with explicit canon_base and None fallback).
+  let abs_under_base = base.join("mods/alpha.wasm");
+  let abs_spec = format!("{}?rev=2#main", abs_under_base.display());
+  let (clean, rel) = validate_confined_wasm_specifier_with_canon(&base, Some(&canon_base), &abs_spec).unwrap();
+  assert_eq!(clean, abs_under_base.to_string_lossy());
+  assert_eq!(rel, PathBuf::from("mods/alpha.wasm"));
+
+  #[cfg(unix)]
+  {
+    let link_base = tmp.path().join("ws-link");
+    std::os::unix::fs::symlink(&base, &link_base).unwrap();
+    let abs_via_canon = canon_base.join("via_canon.wasm");
+    let abs_via_canon_str = abs_via_canon.to_string_lossy().into_owned();
+    // Explicit canon_base match when raw base is a symlink.
+    let (_, rel_explicit) = validate_confined_wasm_specifier_with_canon(&link_base, Some(&canon_base), &abs_via_canon_str).unwrap();
+    assert_eq!(rel_explicit, PathBuf::from("via_canon.wasm"));
+    // Fallback canonicalization when canon_base is None.
+    let (_, rel_fallback) = validate_confined_wasm_specifier_with_canon(&link_base, None, &abs_via_canon_str).unwrap();
+    assert_eq!(rel_fallback, PathBuf::from("via_canon.wasm"));
+  }
+
+  // 3. Rejections: empty, whitespace, query/fragment-only, NUL byte, and file: schemes (case-insensitive).
+  for bad in ["", "   ", "?v=1", "#frag", "plugin\0.wasm", "\0", "file:///tmp/a.wasm", "FILE://a.wasm", "File:a.wasm"] {
+    let err = validate_confined_wasm_specifier_with_canon(&base, Some(&canon_base), bad).unwrap_err();
+    assert!(err.contains("must be relative to"), "expected relative error for {bad:?}, got: {err}");
+  }
+
+  // 4. Rejections: parent traversal, absolute outside base, base itself / dot-only, and escaping absolute path.
+  let outside_spec = outside.join("evil.wasm").to_string_lossy().into_owned();
+  let base_itself = base.to_string_lossy().into_owned();
+  let abs_escape = format!("{}/a/../../evil.wasm", base.display());
+  for bad in ["../outside.wasm", "a/../../outside.wasm", "..", ".", "./", outside_spec.as_str(), base_itself.as_str(), abs_escape.as_str()] {
+    let err = validate_confined_wasm_specifier_with_canon(&base, Some(&canon_base), bad).unwrap_err();
+    assert!(err.contains("escapes"), "expected escape error for {bad:?}, got: {err}");
+  }
+}
+
+#[tokio::test]
+async fn forbidden_native_extensions_rejected_by_wasm_plugin_loader() {
+  use cordis_package_wasm::{FORBIDDEN_NATIVE_EXTENSIONS, WasmHostError, WasmSource};
+  use std::path::PathBuf;
+
+  let loader = default_loader();
+  for ext in FORBIDDEN_NATIVE_EXTENSIONS {
+    for candidate in [PathBuf::from(format!("/plugins/bad{ext}")), PathBuf::from(format!("/plugins/bad{}", ext.to_ascii_uppercase()))] {
+      let Err(err) = loader.compile(WasmSource::file(candidate.clone()), CompileOptions::default()).await else {
+        panic!("expected NativeAddonForbidden for {}", candidate.display());
+      };
+      assert!(matches!(err, WasmHostError::NativeAddonForbidden { ref path } if path == &candidate), "expected NativeAddonForbidden for {}, got: {err:?}", candidate.display());
+    }
+  }
+}

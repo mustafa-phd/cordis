@@ -126,7 +126,7 @@ impl<'a> WasmIoAnchor<'a> {
     for cand in std::iter::once(direct).chain(alt) {
       match self.read_optional_file(&cand, max_bytes, "sidecar manifest") {
         Ok(Some(found)) => return Ok(Some(found)),
-        Ok(None) => continue,
+        Ok(None) => {}
         Err(WasmHostError::Io { path, source }) => return Err(inv(format!("failed to read wasm sidecar manifest {}: {source}", path.display()))),
         Err(other) => return Err(other),
       }

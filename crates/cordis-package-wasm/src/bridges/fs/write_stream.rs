@@ -16,7 +16,7 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-pub(super) struct FsWriteStreamState {
+struct FsWriteStreamState {
   tx: Option<mpsc::Sender<FsResult<Vec<u8>>>>,
   task: Option<tokio::task::JoinHandle<Result<(), String>>>,
   bytes_written: usize,
@@ -180,7 +180,7 @@ pub(super) async fn handle_write_stream_open(
     let (fs_clone, vp_owned) = (scope.fs().clone(), req.path);
     let task = tokio::spawn(async move {
       let write_opts = WriteOptions { atomic: true, ..Default::default() };
-      fs_clone.write_file_with(url, WriteSource::Stream(byte_stream), write_opts).await.map(|_| ()).map_err(|e| map_fs_err(e, &vp_owned))
+      fs_clone.write_file_with(url, WriteSource::Stream(byte_stream), write_opts).await.map(|_| ()).map_err(|e| map_fs_err(&e, &vp_owned))
     });
     *lock(&handle.abort_handle) = Some(task.abort_handle());
     state.task = Some(task);
@@ -234,7 +234,7 @@ pub(super) async fn handle_write_stream_chunk(
     SharedSendOutcome::Closed => {
       drop(state);
       let removed_entry = write(write_streams).streams.remove(req.stream_id);
-      let removed = removed_entry.map(|entry| entry.into_value_and_detach());
+      let removed = removed_entry.map(crate::bridges::OwnedBridgeEntry::into_value_and_detach);
       let h = removed.as_ref().unwrap_or(&handle);
       match h.finish_task(false).await {
         Some(Ok(Err(err))) => Err(err),
