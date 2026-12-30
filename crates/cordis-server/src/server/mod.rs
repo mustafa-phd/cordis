@@ -155,6 +155,7 @@ struct ServerState {
   request_id_header: Option<HeaderName>,
   security_headers: Vec<(HeaderName, HeaderValue)>,
   bound_port: u16,
+  bound_unix_socket: Option<String>,
   active: AtomicUsize,
   drain: Notify,
   flags: ServerFlags,
@@ -392,7 +393,7 @@ impl Service for Server {
   }
 }
 impl Server {
-  fn create(ctx: &Context, config: ServerConfig, bound_port: u16) -> Res<Self> {
+  fn create(ctx: &Context, config: ServerConfig, bound_port: u16, bound_unix_socket: Option<String>) -> Res<Self> {
     let request_id_header = config.request_id_header.as_deref().filter(|k| cordis_http::is_valid_http_token(k)).and_then(|k| HeaderName::from_bytes(k.as_bytes()).ok());
     let security_headers = if config.security_headers.enabled {
       let sh = &config.security_headers;
@@ -416,6 +417,7 @@ impl Server {
       request_id_header,
       security_headers,
       bound_port,
+      bound_unix_socket,
       active: AtomicUsize::new(0),
       drain: Notify::new(),
       flags: ServerFlags::default(),
@@ -443,18 +445,38 @@ impl Server {
     Ok(server)
   }
   pub async fn start(ctx: &Context, cfg: ServerConfig) -> Res<Self> {
+    let (port, bound_unix_socket, listener) = if let Some(ref raw_path) = cfg.unix_socket {
+      ensure!(!raw_path.is_empty(), ServerError::internal("unix_socket path must not be empty"));
+      ensure!(!raw_path.contains('\0'), ServerError::internal("unix_socket path must not contain NUL bytes"));
+      ensure!(cfg.tls.is_none(), ServerError::internal("unix_socket listener does not support TLS"));
+      #[cfg(unix)]
+      {
+        if let Some(mode) = cfg.unix_socket_mode {
+          ensure!(mode <= 0o7777, ServerError::internal("unix_socket_mode must be <= 0o7777"));
+        }
+        let listener = bind_unix_listener(raw_path, cfg.unix_socket_mode)?;
+        (0, Some(raw_path.clone()), ntex::ServerListener::Unix(listener))
+      }
+      #[cfg(not(unix))]
+      return Err(ServerError::internal("unix_socket listener is only supported on Unix targets"));
+    } else {
+      let (port, listener) = (cfg.port..=cfg.max_port.unwrap_or(cfg.port))
+        .find_map(|p| std::net::TcpListener::bind((cfg.host.as_str(), p)).ok().map(|l| (l.local_addr().map_or(p, |a| a.port()), l)))
+        .ok_or_else(|| ServerError::internal(format!("bind {}:{}-{}: no port", cfg.host, cfg.port, cfg.max_port.unwrap_or(cfg.port))))?;
+      (port, None, ntex::ServerListener::Tcp(listener))
+    };
+    #[cfg(unix)]
+    let mut sock_cleanup = UnixSocketCleanup(bound_unix_socket.clone());
     #[cfg(feature = "tls")]
     let tls = cfg.tls.as_ref().map(build_ntex_tls_server_config).transpose()?;
     #[cfg(not(feature = "tls"))]
     ensure!(cfg.tls.is_none(), ServerError::internal("TLS support requires the `tls` feature"));
-    let (port, listener) = (cfg.port..=cfg.max_port.unwrap_or(cfg.port))
-      .find_map(|p| std::net::TcpListener::bind((cfg.host.as_str(), p)).ok().map(|l| (l.local_addr().map_or(p, |a| a.port()), l)))
-      .ok_or_else(|| ServerError::internal(format!("bind {}:{}-{}: no port", cfg.host, cfg.port, cfg.max_port.unwrap_or(cfg.port))))?;
     let workers = cfg.workers.unwrap_or(1).max(1);
-    let server = Self::create(ctx, cfg, port)?;
+    let thread_name = if bound_unix_socket.is_some() { "cordis-server-unix".to_owned() } else { format!("cordis-server-{port}") };
+    let server = Self::create(ctx, cfg, port, bound_unix_socket)?;
     let (st, (rtx, rrx)) = (Arc::clone(&server.state), oneshot::channel());
     let th = std::thread::Builder::new()
-      .name(format!("cordis-server-{port}"))
+      .name(thread_name)
       .spawn(move || {
         ntex::run_ntex(
           st, listener, #[cfg(feature = "tls")]
@@ -464,15 +486,22 @@ impl Server {
       .map_err(|e| ServerError::internal(format!("spawn server thread: {e}")))?;
     let (srv, sys) = rrx.await.map_err(|_| ServerError::internal("server thread stopped"))?.map_err(ServerError::internal)?;
     *lock(&server.state.runtime) = Some((srv, sys, Some(th)));
+    #[cfg(unix)]
+    {
+      sock_cleanup.0 = None;
+    }
     Ok(server)
   }
 
   pub fn new_in_memory(ctx: &Context, cfg: ServerConfig) -> Res<Self> {
     let p = cfg.port;
-    Self::create(ctx, cfg, p)
+    Self::create(ctx, cfg, p, None)
   }
   pub fn port(&self) -> u16 {
     self.state.bound_port
+  }
+  pub fn unix_socket(&self) -> Option<&str> {
+    self.state.bound_unix_socket.as_deref()
   }
   pub fn url_for<I: IntoIterator<Item = P>, P: UrlParam>(&self, name: &str, params: I) -> Res<String> {
     self.state.load_dispatch().routes.url_for(name, params)
@@ -566,6 +595,9 @@ impl Server {
     if let Some(ref u) = self.state.config.public_url {
       return u.trim_end_matches('/').to_owned();
     }
+    if let Some(ref sock) = self.state.bound_unix_socket {
+      return format!("unix://{sock}");
+    }
     let sch = if self.state.config.tls.is_some() { "https" } else { "http" };
     let host = if matches!(self.state.config.host.as_str(), "0.0.0.0" | "::") { "127.0.0.1" } else { &self.state.config.host };
     if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) { format!("{sch}://[{host}]:{}", self.state.bound_port) } else { format!("{sch}://{host}:{}", self.state.bound_port) }
@@ -629,6 +661,10 @@ impl Server {
         let _ = tokio::task::spawn_blocking(move || h.join()).await;
       }
     }
+    #[cfg(unix)]
+    if let Some(ref path) = self.state.bound_unix_socket {
+      let _ = std::fs::remove_file(path);
+    }
     drop({
       let mut m = lock(&self.state.dispatch_write);
       let pair = (std::mem::take(&mut *m), std::mem::replace(&mut *write(&self.state.dispatch_pub), Arc::new(DispatchSnapshot::default())));
@@ -639,6 +675,49 @@ impl Server {
     });
   }
   impl_route_methods!(server);
+}
+#[cfg(unix)]
+struct UnixSocketCleanup(Option<String>);
+#[cfg(unix)]
+impl Drop for UnixSocketCleanup {
+  fn drop(&mut self) {
+    if let Some(path) = self.0.take() {
+      let _ = std::fs::remove_file(path);
+    }
+  }
+}
+#[cfg(unix)]
+fn bind_unix_listener(path: &str, mode: Option<u32>) -> Res<std::os::unix::net::UnixListener> {
+  use std::io::ErrorKind;
+  use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+  use std::os::unix::net::{UnixListener, UnixStream};
+  match std::fs::symlink_metadata(path) {
+    Ok(meta) => {
+      ensure!(meta.file_type().is_socket(), ServerError::internal(format!("bind unix socket {path}: path already exists and is not a socket")));
+      match UnixStream::connect(path) {
+        Ok(_) => return Err(ServerError::internal(format!("bind unix socket {path}: socket is already in use"))),
+        Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {
+          if let Err(rm_err) = std::fs::remove_file(path)
+            && rm_err.kind() != ErrorKind::NotFound
+          {
+            return Err(ServerError::internal(format!("remove stale unix socket {path}: {rm_err}")));
+          }
+        }
+        Err(e) => return Err(ServerError::internal(format!("probe unix socket {path}: {e}"))),
+      }
+    }
+    Err(e) if e.kind() == ErrorKind::NotFound => {}
+    Err(e) => return Err(ServerError::internal(format!("stat unix socket {path}: {e}"))),
+  }
+  let listener = UnixListener::bind(path).map_err(|e| ServerError::internal(format!("bind unix socket {path}: {e}")))?;
+  if let Some(mode) = mode
+    && let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+  {
+    drop(listener);
+    let _ = std::fs::remove_file(path);
+    return Err(ServerError::internal(format!("set unix socket permissions {path}: {e}")));
+  }
+  Ok(listener)
 }
 fn join_prefix(prefix: &str, path: &str) -> String {
   match (prefix.is_empty(), RoutePath::new(path).as_str()) {

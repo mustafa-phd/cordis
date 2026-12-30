@@ -382,7 +382,6 @@ pub(crate) async fn assert_stream_roundtrip(enc: CompressionEncoding, input: Box
   assert_eq!(decompress_all(enc, &collect_stream(inject_compressed_stream(enc, input).await).await), expected, "{enc:?}");
 }
 
-#[cfg(feature = "static-files")]
 pub(crate) use crate::common_temp_dir::TempDir;
 
 #[path = "../../../../tests/common_async.rs"]
