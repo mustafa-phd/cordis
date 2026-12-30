@@ -1,5 +1,5 @@
 use super::{
-  dispatch::EventBus,
+  dispatch::{EventBus, FastDispatchCtx},
   store::{HookEntry, HookSnap},
   wildcard::{WildcardKey, parse_wildcard_pattern},
 };
@@ -70,11 +70,11 @@ pub(super) struct EvtTlsSlot {
   pub(super) bus_id: Cell<u64>,
   pub(super) ver: Cell<u64>,
   pub(super) tid: Cell<std::any::TypeId>,
-  pub(super) weak: std::cell::RefCell<Option<Weak<dyn Any + Send + Sync>>>,
+  pub(super) weak: Cell<Option<Weak<dyn Any + Send + Sync>>>,
 }
 impl EvtTlsSlot {
   const fn empty() -> Self {
-    Self { bus_id: Cell::new(0), ver: Cell::new(0), tid: Cell::new(std::any::TypeId::of::<()>()), weak: std::cell::RefCell::new(None) }
+    Self { bus_id: Cell::new(0), ver: Cell::new(0), tid: Cell::new(std::any::TypeId::of::<()>()), weak: Cell::new(None) }
   }
 }
 #[inline(always)]
@@ -162,7 +162,21 @@ pub(super) type ErrList = Vec<String>;
 
 pub type AsyncNext<O> = Arc<dyn Fn() -> BoxFuture<'static, Result<O, CoreError>> + Send + Sync>;
 pub(super) type TypedSync<P, O> = Arc<dyn Fn(&P) -> Result<O, CoreError> + Send + Sync>;
-pub(super) type TypedSyncEmit<P> = Arc<dyn Fn(&P) -> Option<Box<ErrMsg>> + Send + Sync>;
+pub(super) trait SyncEmitFn<P>: Any + Send + Sync {
+  fn call_emit(&self, payload: &P) -> Option<Box<ErrMsg>>;
+}
+pub(super) struct SyncListener<O, F>(pub(super) F, pub(super) std::marker::PhantomData<fn() -> O>);
+impl<P: 'static, O: 'static, F: Fn(&P) -> Result<O, CoreError> + Send + Sync + 'static> SyncEmitFn<P> for SyncListener<O, F> {
+  #[inline]
+  fn call_emit(&self, payload: &P) -> Option<Box<ErrMsg>> {
+    Context::err_to_msg((self.0)(payload))
+  }
+}
+pub(super) type TypedSyncEmit<P> = Arc<dyn SyncEmitFn<P>>;
+pub(super) trait FastSyncRunner<P>: Send + Sync {
+  fn run_unscoped(&self, name: &'static str, snap_disp_ep: u64, entries: &[Arc<HookEntry>], disp_ep: &AtomicU64, payload: &P) -> Result<usize, Box<AggregateError>>;
+  fn run_scoped(&self, ctx: FastDispatchCtx<'_>, payload: &P) -> Result<usize, Box<AggregateError>>;
+}
 pub(super) type TypedAsync<P, O> = Arc<dyn Fn(Arc<P>) -> BoxFuture<'static, Result<O, CoreError>> + Send + Sync>;
 pub(super) type TypedAsyncEmit<P> = Arc<dyn Fn(Arc<P>, &mut TaskContext<'_>) -> PollStep<Option<Box<str>>> + Send + Sync>;
 pub(super) type TypedAsyncCascade<P, O> = Arc<dyn Fn(Arc<P>, AsyncNext<O>) -> BoxFuture<'static, Result<O, CoreError>> + Send + Sync>;
@@ -184,7 +198,19 @@ pub(super) enum FastSlice<F> {
 impl<F> FastSlice<F> {
   impl_ctx_fwd!(priv_inline: as_slice() -> &[F] => |s| match s { Self::One(f) => std::slice::from_ref(f), Self::Two(pair) => pair.as_slice(), Self::Many(s) => s };);
 }
-pub(super) type FastSync<P> = FastSlice<TypedSyncEmit<P>>;
+pub(super) enum FastSync<P> {
+  Slice(FastSlice<TypedSyncEmit<P>>),
+  Homogeneous(Arc<dyn FastSyncRunner<P>>),
+}
+impl<P> Clone for FastSync<P> {
+  #[inline]
+  fn clone(&self) -> Self {
+    match self {
+      Self::Slice(s) => Self::Slice(s.clone()),
+      Self::Homogeneous(r) => Self::Homogeneous(Arc::clone(r)),
+    }
+  }
+}
 pub(super) type FastMutSync<P> = FastSlice<TypedMutSyncEmit<P>>;
 pub(super) type FastAsync<P> = FastSlice<TypedAsyncEmit<P>>;
 pub(super) type FastMutAsync<P> = FastSlice<TypedAsyncMut<P>>;

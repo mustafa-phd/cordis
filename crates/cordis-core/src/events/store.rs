@@ -1,12 +1,13 @@
 use super::{
-  dispatch::EventBus,
+  dispatch::{EventBus, FastDispatchCtx},
   types::*,
   wildcard::{WildcardKey, WildcardRegistry},
 };
 use crate::{
+  context::Context,
   fiber::{Disposable, EffectEntry},
   utils::{
-    AbortSubscription, CachePadded, CoreError, DirtyKeys, FastBuildHasher, FastMap, IdPath, SingleOrMap,
+    AbortSubscription, AggregateError, CachePadded, CoreError, DirtyKeys, FastBuildHasher, FastMap, IdPath, SingleOrMap,
     chain::{Chain, Key},
     lock::lock,
   },
@@ -15,6 +16,7 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use std::{
   any::{Any, TypeId, type_name},
   collections::BTreeMap,
+  panic::AssertUnwindSafe,
   sync::{
     Arc, LazyLock, Mutex, OnceLock, Weak,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -130,6 +132,120 @@ impl HookEntry {
       (prev == 1).then(|| (bus.delta_live(self.handler.wild_bits(), false), once_list.push(Arc::clone(self))));
     }
     Ok(())
+  }
+}
+
+struct HomogeneousSyncRunner<O, F> {
+  fns: Box<[Arc<SyncListener<O, F>>]>,
+}
+impl<O, F> HomogeneousSyncRunner<O, F> {
+  #[cold]
+  #[inline(never)]
+  #[allow(clippy::too_many_arguments)]
+  fn run_unscoped_resume<P: 'static>(
+    &self, name: &'static str, snap_ep: u64, entries: &[Arc<HookEntry>], disp_ep: &AtomicU64, payload: &P, mut next_i: usize, mut skipped: usize, mut errs: Option<Box<ErrList>>,
+    first_panic: Box<dyn Any + Send>,
+  ) -> Result<usize, Box<AggregateError>>
+  where
+    F: Fn(&P) -> Result<O, CoreError> + Send + Sync + 'static,
+  {
+    EventBus::push_err(&mut errs, CoreError::from_panic(first_panic, name));
+    while next_i < self.fns.len() {
+      let start = next_i;
+      let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        for (off, f) in self.fns[start..].iter().enumerate() {
+          let idx = start.wrapping_add(off);
+          next_i = idx.wrapping_add(1);
+          if disp_ep.load(Ordering::Relaxed) != snap_ep && !EventBus::check_entry_alive_cold(entries, idx) {
+            skipped = skipped.wrapping_add(1);
+          } else if let Err(err) = (f.0)(payload) {
+            EventBus::push_err(&mut errs, err);
+          }
+        }
+      }));
+      if let Err(p) = res {
+        EventBus::push_err(&mut errs, CoreError::from_panic(p, name));
+      }
+    }
+    errs.map_or(Ok(self.fns.len().wrapping_sub(skipped)), |e| Err(EventBus::make_agg_err(name, *e)))
+  }
+}
+impl<P: 'static, O: Send + Sync + 'static, F: Fn(&P) -> Result<O, CoreError> + Send + Sync + 'static> FastSyncRunner<P> for HomogeneousSyncRunner<O, F> {
+  fn run_unscoped(&self, name: &'static str, snap_disp_ep: u64, entries: &[Arc<HookEntry>], disp_ep: &AtomicU64, payload: &P) -> Result<usize, Box<AggregateError>> {
+    struct Progress<'a> {
+      out: &'a mut usize,
+      next: usize,
+    }
+    impl Drop for Progress<'_> {
+      #[inline(always)]
+      fn drop(&mut self) {
+        *self.out = self.next;
+      }
+    }
+    let fns = &self.fns;
+    let (snap_ep, mut next_i, mut skipped, mut errs): (u64, usize, usize, Option<Box<ErrList>>) = (snap_disp_ep & DISPOSE_EPOCH_MASK, 0, 0, None);
+    let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+      let ep = snap_ep;
+      let mut progress = Progress { out: &mut next_i, next: 0 };
+      if let Some((first, rest)) = fns.split_first() {
+        progress.next = 1;
+        if let Err(err) = (first.0)(payload) {
+          EventBus::push_err(&mut errs, err);
+        }
+        let mut idx = 1usize;
+        let (chunks, rem) = rest.as_chunks::<8>();
+        for chunk in chunks {
+          for (off, f) in chunk.iter().enumerate() {
+            let cur = idx.wrapping_add(off);
+            progress.next = cur.wrapping_add(1);
+            if disp_ep.load(Ordering::Relaxed) != ep && !EventBus::check_entry_alive_cold(entries, cur) {
+              skipped = skipped.wrapping_add(1);
+            } else if let Err(err) = (f.0)(payload) {
+              EventBus::push_err(&mut errs, err);
+            }
+          }
+          idx = idx.wrapping_add(8);
+        }
+        for f in rem {
+          progress.next = idx.wrapping_add(1);
+          if disp_ep.load(Ordering::Relaxed) != ep && !EventBus::check_entry_alive_cold(entries, idx) {
+            skipped = skipped.wrapping_add(1);
+          } else if let Err(err) = (f.0)(payload) {
+            EventBus::push_err(&mut errs, err);
+          }
+          idx = idx.wrapping_add(1);
+        }
+      }
+    }));
+    if let Err(p) = res {
+      return self.run_unscoped_resume(name, snap_ep, entries, disp_ep, payload, next_i, skipped, errs, p);
+    }
+    errs.map_or(Ok(fns.len().wrapping_sub(skipped)), |e| Err(EventBus::make_agg_err(name, *e)))
+  }
+  fn run_scoped(&self, ctx: FastDispatchCtx<'_>, payload: &P) -> Result<usize, Box<AggregateError>> {
+    EventBus::run_fast_auto::<false, P, _, _>(ctx, &self.fns, &mut (), |h, _| h.allows_payload(payload), |f, _| Context::err_to_msg((f.0)(payload)), |_| false)
+  }
+}
+
+pub(super) fn pack_fast_sync<P: Send + Sync + 'static, O: Send + Sync + 'static, F: Fn(&P) -> Result<O, CoreError> + Send + Sync + 'static>(entries: &[Arc<HookEntry>]) -> Option<AnyBox> {
+  let get = |h: &Arc<HookEntry>| if let HookHandler::Typed { typed, .. } = &h.handler { typed.downcast_ref::<TypedSyncEmit<P>>().cloned() } else { None };
+  match entries {
+    [h] => get(h).map(|f| Box::new(FastSync::Slice(FastSlice::One(f))) as AnyBox),
+    [h0, h1] => get(h0).zip(get(h1)).map(|(f0, f1)| Box::new(FastSync::Slice(FastSlice::Two([f0, f1]))) as AnyBox),
+    _ => {
+      let homo = entries
+        .iter()
+        .map(|h| {
+          let any: Arc<dyn Any + Send + Sync> = get(h)?;
+          any.downcast::<SyncListener<O, F>>().ok()
+        })
+        .collect::<Option<Box<[_]>>>();
+      if let Some(fns) = homo {
+        let runner: Arc<dyn FastSyncRunner<P>> = Arc::new(HomogeneousSyncRunner { fns });
+        return Some(Box::new(FastSync::Homogeneous(runner)) as AnyBox);
+      }
+      entries.iter().map(get).collect::<Option<Arc<[_]>>>().map(|b| Box::new(FastSync::Slice(FastSlice::Many(b))) as AnyBox)
+    }
   }
 }
 
