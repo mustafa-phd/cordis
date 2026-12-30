@@ -10,7 +10,7 @@ repository.workspace = true
 [features]
 default = ["std", "hash"]
 std = []
-hash = ["dep:blake3"]
+hash = ["dep:blake3", "dep:zeroize"]
 pqc = ["std", "hash", "dep:fips203", "dep:fips204", "dep:zeroize"]
 fs-confinement = ["std", "dep:cap-std", "dep:rustix"]
 ledger = ["std", "hash", "fs-confinement"]

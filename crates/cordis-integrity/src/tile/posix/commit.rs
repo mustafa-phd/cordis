@@ -99,15 +99,15 @@ impl PosixTileStore {
     if !reused {
       *file_opt = self.root.open_wal_file(wal_rel, true)?.map(Arc::new);
     }
-    let f = file_opt.as_ref().ok_or_else(|| self.root.rel_err(wal_rel, std::io::Error::new(ErrorKind::NotFound, "failed to open WAL file")))?;
+    let f = file_opt.as_ref().ok_or_else(|| self.root.rel_err(wal_rel, &std::io::Error::new(ErrorKind::NotFound, "failed to open WAL file")))?;
     let mut writer: &File = f.as_ref();
     if !reused {
-      let cur_len = writer.metadata().map_err(|e| self.root.rel_err(wal_rel, e))?.len();
+      let cur_len = writer.metadata().map_err(|e| self.root.rel_err(wal_rel, &e))?.len();
       if cur_len != prev_len {
-        writer.set_len(prev_len).map_err(|e| self.root.rel_err(wal_rel, e))?;
+        writer.set_len(prev_len).map_err(|e| self.root.rel_err(wal_rel, &e))?;
       }
     }
-    writer.seek(SeekFrom::Start(prev_len)).and_then(|_| writer.write_all(frame)).map_err(|e| self.root.rel_err(wal_rel, e))?;
+    writer.seek(SeekFrom::Start(prev_len)).and_then(|_| writer.write_all(frame)).map_err(|e| self.root.rel_err(wal_rel, &e))?;
     Ok(prev_len + frame.len() as u64)
   }
   pub(super) fn append_pending_wal<K: Eq + Hash + Copy, V>(
@@ -148,7 +148,7 @@ impl PosixTileStore {
       data_batch.sync_wals(self)?;
       hash_batch.sync_wals(self)?;
       for (staged, target) in staged_full {
-        let parent_rel = self.root.publish_temp(staged, &target)?;
+        let parent_rel = self.root.publish_temp(&staged, &target)?;
         synced_dirs.insert(parent_rel.to_path_buf());
         published_full.push(target);
       }

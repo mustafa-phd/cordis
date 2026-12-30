@@ -114,7 +114,7 @@ pub(super) fn wal_file_matches_len(f: &File, expected_len: u64) -> bool {
 }
 
 pub(super) fn write_lock_gen(root: &PosixRoot, lock_rel: &Path, lock_file: &mut File, generation: u64) -> Result<(), IntegrityError> {
-  lock_file.seek(SeekFrom::Start(0)).and_then(|_| lock_file.write_all(&generation.to_le_bytes())).map_err(|e| root.rel_err(lock_rel, e))
+  lock_file.seek(SeekFrom::Start(0)).and_then(|_| lock_file.write_all(&generation.to_le_bytes())).map_err(|e| root.rel_err(lock_rel, &e))
 }
 
 pub(super) type ActiveSlice<V> = (Arc<[V]>, usize);
@@ -305,7 +305,7 @@ impl<K: Eq + Hash + Copy, V: Clone> DomainBatch<K, V> {
   pub(super) fn sync_wals(&self, store: &PosixTileStore) -> Result<(), IntegrityError> {
     for d in &self.done {
       if let Some(ref f) = d.wal_file {
-        f.sync_data().map_err(|e| store.root.rel_err(&d.wal_rel, e))?;
+        f.sync_data().map_err(|e| store.root.rel_err(&d.wal_rel, &e))?;
       }
     }
     Ok(())

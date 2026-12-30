@@ -1,6 +1,3 @@
-#![forbid(unsafe_code)]
-#![cfg(feature = "ledger")]
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -10,18 +7,8 @@ use cordis_integrity::{
   blake3_hash, decode_data_tile, format_data_tile_path, format_tile_index, format_tile_path, parse_tile_index, parse_tile_path,
 };
 
-#[path = "../../../tests/common_temp_dir.rs"]
-mod common_temp_dir;
-use common_temp_dir::TempDir;
-
-fn sample_hashes(count: usize, tag: u8) -> Vec<Blake3Hash> {
-  (0..count as u64).map(|i| blake3_hash(&[&[tag], &i.to_le_bytes()[..]].concat())).collect()
-}
-
-fn sample_entries(count: usize) -> Vec<LedgerEntry> {
-  let mut ledger = IntegrityLedger::new();
-  (0..count).map(|i| ledger.append(format!("evt-{i}"), blake3_hash(&i.to_le_bytes())).unwrap().clone()).collect()
-}
+use crate::common::{sample_hashes, sample_ledger_entries as sample_entries};
+use crate::common_temp_dir::TempDir;
 
 fn assert_hash_tile_bytes(body: &[u8], expected: &[Blake3Hash]) {
   let (chunks, rem) = body.as_chunks::<TILE_HASH_LEN>();
@@ -44,7 +31,7 @@ fn parse_tile_index_roundtrips_canonical_and_rejects_non_canonical() {
     "", "0", "00", "0000", "abc", "+01", "-01", "x000/000", "x000/001", "x000/x001/000", "x1/000", "x01/000", "x0001/000", "x001/0", "x001/00", "x001/0000", "x001", "x001/", "x001000", "x001//000",
     "X001/000", "000/", "000.p/1", "x018/x446/x744/x073/x709/x551/616", "x001/x000/x000/x000/x000/x000/x000/000",
   ] {
-    assert!(parse_tile_index(bad).is_err(), "expected parse_tile_index to reject {bad:?}");
+    assert!(matches!(parse_tile_index(bad), Err(IntegrityError::Serialization(_))), "expected Serialization error from parse_tile_index for {bad:?}");
   }
 }
 
@@ -108,7 +95,7 @@ fn parse_tile_path_rejects_non_canonical_and_unsafe_inputs() {
 
   let reader = TlogTileReader::new(MemoryTileStore::new(), || Ok(Some("origin\n0\nroot\n\n".to_owned())));
   for bad in bad_paths {
-    assert!(parse_tile_path("", bad).is_err(), "parse_tile_path should reject {bad:?}");
+    assert!(matches!(parse_tile_path("", bad), Err(IntegrityError::Serialization(_))), "expected Serialization error from parse_tile_path for {bad:?}");
     let resp = reader.handle_request(bad).unwrap();
     assert_eq!(resp.status_code(), 400, "expected 400 for {bad:?}, got {resp:?}");
     assert_eq!(resp.content_type(), TILE_CHECKPOINT_CONTENT_TYPE);
@@ -118,8 +105,11 @@ fn parse_tile_path_rejects_non_canonical_and_unsafe_inputs() {
 
   // Prefix validation matches format_tile_path_with safety rules.
   for bad_prefix in ["/leading", "a//b", "a/./b", "a/../b", "..", ".", "a\\b", "a:b", "a\0b"] {
-    assert!(parse_tile_path(bad_prefix, "/checkpoint").is_err(), "expected invalid prefix error for {bad_prefix:?}");
-    assert!(TlogTileReader::with_prefix(MemoryTileStore::new(), || Ok(None), bad_prefix).is_err(), "expected with_prefix error for {bad_prefix:?}");
+    assert!(matches!(parse_tile_path(bad_prefix, "/checkpoint"), Err(IntegrityError::Serialization(_))), "expected invalid prefix Serialization error for {bad_prefix:?}");
+    assert!(
+      matches!(TlogTileReader::with_prefix(MemoryTileStore::new(), || Ok(None), bad_prefix), Err(IntegrityError::Serialization(_))),
+      "expected with_prefix Serialization error for {bad_prefix:?}"
+    );
   }
 
   // Prefix mismatch returns 400.

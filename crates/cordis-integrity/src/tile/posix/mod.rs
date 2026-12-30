@@ -125,7 +125,7 @@ impl PosixTileStore {
       return Ok(wal_file_matches_len(f, wal_len).then_some((items, width)));
     }
     let pdir = pdir_fn()?;
-    let disk_wal_len = self.root.with_dir(&pdir, false, |d| Ok(d.symlink_metadata(Path::new(WAL_FILE_NAME)).ok().filter(|m| m.is_file()).map(|m| m.len())))?.flatten();
+    let disk_wal_len = self.root.with_dir(&pdir, false, |d| Ok(d.symlink_metadata(Path::new(WAL_FILE_NAME)).ok().filter(cap_std::fs::Metadata::is_file).map(|m| m.len())))?.flatten();
     if disk_wal_len != Some(wal_len) {
       return Ok(None);
     }

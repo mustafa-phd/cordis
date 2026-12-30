@@ -73,6 +73,9 @@ mod mldsa65_verify;
 mod posix;
 #[cfg(feature = "pqc")]
 pub mod pqc;
+pub mod ssrf;
+#[cfg(feature = "hash")]
+pub mod symmetric_key;
 #[cfg(feature = "ledger")]
 pub mod tile;
 #[cfg(feature = "pqc")]
@@ -109,6 +112,11 @@ pub use merkle::{MerkleConsistencyProof, MerkleFrontier, MerkleInclusionProof, m
 pub use postcard::Error as PostcardError;
 #[cfg(feature = "pqc")]
 pub use pqc::*;
+pub use ssrf::{
+  IpClass, SsrfIpPolicy, classify_ip, classify_ipv4, classify_ipv6, is_blocked_ip, is_blocked_ip_for_policy, is_loopback_ip, is_private_ip, is_private_ipv4, is_private_ipv6, normalize_ip,
+};
+#[cfg(feature = "hash")]
+pub use symmetric_key::{SYMMETRIC_KEY_LEN, SymmetricKey, SymmetricKeyRing};
 #[cfg(feature = "ledger")]
 pub use tile::*;
 pub use wire::{DEFAULT_MAX_ENVELOPE_BYTES, DirEntry, EntryType, HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE, Stats};
