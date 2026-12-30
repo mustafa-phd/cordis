@@ -201,6 +201,14 @@ fn borrowed_rpc_request_tuples_match_owned_wire_structs() {
   #[cfg(feature = "ssr")]
   {
     assert_parity(&("head.seo", 10i32), &ssr::RegisterHeadHookRequest { event_name: "head.seo".into(), priority: 10 });
+    assert_parity(
+      &("main", &ssr::SlotProviderSource::Event("slot:text".into()), 5i32),
+      &ssr::RegisterSlotProviderRequest { slot_name: "main".into(), source: ssr::SlotProviderSource::Event("slot:text".into()), priority: 5 },
+    );
+    assert_parity(
+      &("main", &ssr::SlotProviderSource::FragmentEvent("slot:frag".into()), 5i32),
+      &ssr::RegisterSlotProviderRequest { slot_name: "main".into(), source: ssr::SlotProviderSource::FragmentEvent("slot:frag".into()), priority: 5 },
+    );
     assert_parity(&("shout", "ev.shout"), &ssr::RegisterTemplateHelperRequest { helper_name: "shout".into(), event_name: "ev.shout".into() });
   }
 }
@@ -730,4 +738,33 @@ fn server_routes_validate_http_headers_and_status_text_across_all_modes() {
   rpc::server::on_duplex_streaming_route("route:ds_out", move |_| Ok(r2.clone()));
   assert!(dispatch_call(SERVICE_SERVER, "route:ds_out", &valid_stream_req).is_err(), "on_duplex_streaming_route must reject invalid outbound headers");
   assert!(rpc::server::off_route("route:ds_out"));
+}
+#[cfg(feature = "ssr")]
+#[test]
+fn ssr_fragment_slot_source_and_ambiguous_fragment_body_wire_encoding() {
+  let _guard = ResetGuard::new();
+  let event_wire = encode(&ssr::SlotProviderSource::Event("slot:ev".into())).unwrap();
+  let frag_wire = encode(&ssr::SlotProviderSource::FragmentEvent("slot:ev".into())).unwrap();
+  assert_eq!((event_wire[0], frag_wire[0]), (1, 2));
+  assert_ne!(event_wire, frag_wire);
+  let empty_nodes = ssr::FragmentBody::Nodes(Vec::new());
+  let html_nodes = ssr::FragmentBody::Nodes(vec![ssr::HtmlNode::element("div").attr("class", "card").child("ok")]);
+  let err_body = ssr::FragmentBody::Error("x".into());
+  rpc::ssr::on_slot_provider_fragment("slot:empty", |_, _| Ok(ssr::FragmentBody::Nodes(Vec::new())));
+  rpc::ssr::on_slot_provider_fragment("slot:html", |_, _| Ok(ssr::FragmentBody::Nodes(vec![ssr::HtmlNode::element("div").attr("class", "card").child("ok")])));
+  rpc::ssr::on_slot_provider_fragment("slot:err", |_, _| Ok(ssr::FragmentBody::Error("x".into())));
+  let req = encode(&("main", b"".as_slice())).unwrap();
+  let empty_wire = dispatch_call(SERVICE_SSR, "slot:empty", &req).unwrap();
+  let html_wire = dispatch_call(SERVICE_SSR, "slot:html", &req).unwrap();
+  let err_wire = dispatch_call(SERVICE_SSR, "slot:err", &req).unwrap();
+  // Empty Nodes ([0x01, 0x00]) and Error("x") ([0x02, 0x01, 0x78]) are valid postcard Strings,
+  // which is why fragment handlers must register SlotProviderSource::FragmentEvent.
+  assert_eq!(empty_wire, [0x01, 0x00]);
+  assert_eq!(decode::<String>(&empty_wire).unwrap(), "\0");
+  assert_eq!(decode::<ssr::FragmentBody>(&empty_wire).unwrap(), empty_nodes);
+  assert_eq!(decode::<ssr::FragmentBody>(&html_wire).unwrap(), html_nodes);
+  assert_eq!(err_wire, [0x02, 0x01, 0x78]);
+  assert_eq!(decode::<String>(&err_wire).unwrap(), "\x01x");
+  assert_eq!(decode::<ssr::FragmentBody>(&err_wire).unwrap(), err_body);
+  assert!(rpc::ssr::off_slot_provider("slot:empty") && rpc::ssr::off_slot_provider("slot:html") && rpc::ssr::off_slot_provider("slot:err"));
 }

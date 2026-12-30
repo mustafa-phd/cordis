@@ -764,3 +764,36 @@ fn wire_cursor_and_config_reject_oversized_varint_lengths() {
   let arr_err = apply_and_capture::<Vec<i64>>(&[4u8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]).unwrap_err();
   assert!(arr_err.contains("config decode failed"), "unexpected oversized array varint error: {arr_err}");
 }
+#[cfg(all(feature = "runtime", feature = "std"))]
+#[test]
+fn flat_wire_arena_bounds_untrusted_lengths_and_decodes_large_valid_configs() {
+  // 4-byte malformed array and object payloads claiming 1,048,576 elements (varint [0x80, 0x80, 0x40]).
+  for bad in [&[0x05u8, 0x80, 0x80, 0x40][..], &[0x06u8, 0x80, 0x80, 0x40][..]] {
+    let err = apply_and_capture::<serde::de::IgnoredAny>(bad).unwrap_err();
+    assert!(err.contains("config decode failed"), "expected budget rejection for {bad:?}, got: {err}");
+  }
+  // Nested length-amplification: outer array(2) -> inner array(10) of nulls -> inner array(10) truncated.
+  let mut nested_amp = vec![0x05u8, 0x02, 0x05, 0x0a];
+  nested_amp.extend(core::iter::repeat_n(0x00u8, 10));
+  nested_amp.extend_from_slice(&[0x05, 0x0a]);
+  assert!(apply_and_capture::<serde::de::IgnoredAny>(&nested_amp).unwrap_err().contains("config decode failed"));
+  // Object length-amplification: 6-byte payload claiming 4 entries (requires >= 8 bytes).
+  assert!(apply_and_capture::<serde::de::IgnoredAny>(&[0x06u8, 0x04, 0x00, 0x00, 0x00, 0x00]).unwrap_err().contains("config decode failed"));
+  // Large truncated/corrupt payloads (> 64 bytes) declaring > 64 elements fail incrementally without huge prealloc.
+  let mut large_bad_arr = vec![0x05u8, 0xd0, 0x0f]; // Array(2000)
+  large_bad_arr.extend_from_slice(&[0x00, 0x00, 0x7f]); // 2 nulls then invalid WireConfigTag
+  large_bad_arr.resize(4096, 0x00);
+  assert!(apply_and_capture::<Vec<Option<i64>>>(&large_bad_arr).unwrap_err().contains("config decode failed"));
+  let mut large_bad_obj = vec![0x06u8, 0xe8, 0x07]; // Object(1000)
+  large_bad_obj.extend_from_slice(&[0x01, b'a', 0x00, 0x01, b'b', 0x7f]); // 1 valid entry then invalid value tag
+  large_bad_obj.resize(4096, 0x00);
+  assert!(apply_and_capture::<BTreeMap<String, Option<i64>>>(&large_bad_obj).unwrap_err().contains("config decode failed"));
+  // Valid empty, inline (<= 16), and large (> 64) arrays/objects with nesting match decode_wire_config.
+  assert_eq!(apply_and_capture::<Vec<i64>>(&encode(&WireConfigValue::Array(Vec::new())).unwrap()).unwrap(), Vec::<i64>::new());
+  assert_eq!(apply_and_capture::<BTreeMap<String, i64>>(&encode(&WireConfigValue::Object(Vec::new())).unwrap()).unwrap(), BTreeMap::new());
+  let large_arr = WireConfigValue::Array((0..100i64).map(WireConfigValue::Int).collect());
+  assert_eq!(apply_and_capture::<Vec<i64>>(&encode(&large_arr).unwrap()).unwrap(), (0..100i64).collect::<Vec<_>>());
+  let large_obj = WireConfigValue::Object((0..100i64).map(|i| (format!("k{i:03}"), WireConfigValue::Array(vec![WireConfigValue::Int(i), WireConfigValue::Bool(i % 2 == 0)]))).collect());
+  let expected_map: BTreeMap<String, (i64, bool)> = decode_wire_config(&large_obj).unwrap();
+  assert_eq!(apply_and_capture::<BTreeMap<String, (i64, bool)>>(&encode(&large_obj).unwrap()).unwrap(), expected_map);
+}

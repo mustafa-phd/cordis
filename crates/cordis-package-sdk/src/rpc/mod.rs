@@ -219,7 +219,7 @@ pub mod ssr {
     bind register_slot_provider_handler(slot_name: impl AsRef<str>; event_name: impl AsRef<str>, priority: i32):
       (String, Vec<u8>) -> String => register_slot_provider(slot_name, SlotProviderSource::Event(event_name.to_string()), priority), on_slot_provider;
     bind register_slot_provider_fragment_handler(slot_name: impl AsRef<str>; event_name: impl AsRef<str>, priority: i32):
-      (String, Vec<u8>) -> FragmentBody => register_slot_provider(slot_name, SlotProviderSource::Event(event_name.to_string()), priority), on_slot_provider_fragment;
+      (String, Vec<u8>) -> FragmentBody => register_slot_provider(slot_name, SlotProviderSource::FragmentEvent(event_name.to_string()), priority), on_slot_provider_fragment;
     bind register_template_helper_handler(helper_name: impl AsRef<str>; event_name: impl AsRef<str>):
       (Vec<TemplateValue>) -> TemplateValue => register_template_helper(helper_name, event_name), on_template_helper;
     unbind unregister_head_hook_handler(hook_id) => unregister_head_hook;
