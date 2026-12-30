@@ -455,8 +455,9 @@ fn add_borrowed_io_streams(linker: &mut Linker<WasmStoreState>) -> wasmtime::Res
     if let Err(err) = charge_wasi_store(&mut store, "wasi:io/streams.output-stream.blocking-write-and-flush") {
       ready_ret!(Err(err));
     }
-    if contents.len() > MAX_WASI_BLOCKING_WRITE_BYTES {
-      ready_ret!(Err(wasmtime::Error::msg("Buffer too large for blocking-write-and-flush (expected at most 4096)")));
+    let max = MAX_WASI_BLOCKING_WRITE_BYTES.min(store.data().max_payload_bytes);
+    if contents.len() > max {
+      ready_ret!(Err(wasmtime::Error::msg(format!("Buffer too large for blocking-write-and-flush (expected at most {max})"))));
     }
     let bytes = contents.as_le_slice(&store).to_vec();
     Box::new(async move {

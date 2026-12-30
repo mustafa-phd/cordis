@@ -2556,3 +2556,80 @@ async fn loader_mode_and_manifest_mode_enforce_allowed_inject_ceiling_and_per_pl
   let (_, snap_mb) = mount_settle(&ctx, &per_plugin_l, "other-b", call_allowed_wasm, Inject::empty(), Some(m_b), WasmPluginConfig::empty()).await;
   assert_failed_contains(snap_mb, &["capability denied", "allowed_svc"]);
 }
+
+#[tokio::test]
+async fn wasi_blocking_write_and_flush_enforces_max_payload_bytes_and_hard_cap() {
+  let mem_mod = mem_mod_wat(4, 65536, "");
+  let wat = format!(
+    r#"(component
+      (import "wasi:io/error@0.2.0" (instance $io_err (export "error" (type $err (sub resource)))))
+      (alias export $io_err "error" (type $err_t))
+      (import "wasi:io/streams@0.2.0" (instance $streams
+        (export "error" (type $se_err (eq $err_t)))
+        (type $se_def (variant (case "last-operation-failed" (own $se_err)) (case "closed")))
+        (export "stream-error" (type $stream_err (eq $se_def)))
+        (export "output-stream" (type $out_s (sub resource)))
+        (export "[method]output-stream.blocking-write-and-flush" (func (param "self" (borrow $out_s)) (param "contents" (list u8)) (result (result (error $stream_err)))))
+      ))
+      (alias export $streams "output-stream" (type $out_s_t))
+      (import "wasi:cli/stdout@0.2.0" (instance $stdout
+        (export "output-stream" (type $so (eq $out_s_t)))
+        (export "get-stdout" (func (result (own $so))))
+      ))
+      {mem_mod}
+      (alias export $stdout "get-stdout" (func $get_stdout))
+      (alias export $streams "[method]output-stream.blocking-write-and-flush" (func $out_bwf))
+      (core func $c_stdout (canon lower (func $get_stdout)))
+      (core func $c_bwf (canon lower (func $out_bwf) (memory $memory)))
+      (core module $impl_mod
+        (import "env" "memory" (memory 4))
+        (import "env" "get_stdout" (func $get_stdout (result i32)))
+        (import "env" "out_bwf" (func $out_bwf (param i32 i32 i32 i32)))
+        (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+        (func (export "on-call") (param i32 i32 i32 i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
+          (local $len i32) (local $out i32)
+          (local.set $len (i32.load (local.get $payload_ptr)))
+          (local.set $out (call $get_stdout))
+          (call $out_bwf (local.get $out) (i32.const 4096) (local.get $len) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          (i32.store (i32.const 256) (i32.const 0))
+          (i32.store (i32.const 260) (i32.const 0))
+          (i32.store (i32.const 264) (i32.const 0))
+          (i32.const 256)
+        )
+        (func (export "dispose"))
+      )
+      (core instance $impl_inst (instantiate $impl_mod (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "get_stdout" (func $c_stdout))
+        (export "out_bwf" (func $c_bwf))
+      ))))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  let wasm = wat::parse_str(&wat).expect("parse blocking-write-and-flush WAT");
+  let ctx = Context::new();
+
+  // 1. max_payload_bytes = 256: 256-byte write succeeds; 257-byte and 4096-byte writes trap with 256.
+  let small_limits = WasmResourceLimits { max_payload_bytes: 256, ..Default::default() };
+  let small_loader = permissive_loader(small_limits).with_wasi_policy(WasmWasiPolicy::bounded_logger());
+  let (f1, h1) = common::mount_loaded(&ctx, &small_loader, "bwf-256", wasm.clone()).await.expect("mount bwf-256");
+
+  h1.call_service("probe", "write", 256u32.to_le_bytes().to_vec()).await.expect("256-byte blocking-write-and-flush must succeed when max_payload_bytes=256");
+  for len in [257u32, 4096u32] {
+    let err = h1.call_service("probe", "write", len.to_le_bytes().to_vec()).await.expect_err("oversized blocking-write-and-flush must trap").to_string();
+    assert!(err.contains("blocking-write-and-flush") && err.contains("256"), "expected blocking-write-and-flush trap citing 256 for len={len}, got: {err}");
+  }
+  f1.dispose().await.expect("dispose bwf-256");
+
+  // 2. max_payload_bytes = 8192 (> 4096): 4096-byte write succeeds; 4097-byte write traps with 4096.
+  let large_limits = WasmResourceLimits { max_payload_bytes: 8192, ..Default::default() };
+  let large_loader = permissive_loader(large_limits).with_wasi_policy(WasmWasiPolicy::bounded_logger());
+  let (f2, h2) = common::mount_loaded(&ctx, &large_loader, "bwf-8192", wasm).await.expect("mount bwf-8192");
+
+  h2.call_service("probe", "write", 4096u32.to_le_bytes().to_vec()).await.expect("4096-byte blocking-write-and-flush must succeed when max_payload_bytes=8192");
+  let err = h2.call_service("probe", "write", 4097u32.to_le_bytes().to_vec()).await.expect_err("4097-byte blocking-write-and-flush must trap at hard 4096 cap").to_string();
+  assert!(err.contains("blocking-write-and-flush") && err.contains("4096"), "expected blocking-write-and-flush trap citing 4096, got: {err}");
+  f2.dispose().await.expect("dispose bwf-8192");
+}

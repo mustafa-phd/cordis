@@ -3130,3 +3130,361 @@ async fn wasi_sockets_tcp_accept_enforces_bind_and_peer_ip_policy() {
   f2.dispose().await.unwrap();
   ctx2.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn wasi_socket_and_dns_ssrf_policy_blocks_transition_reserved_and_gates_private_classes() {
+  use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+  // Self-contained WAT component that probes:
+  //   - method "tcp": payload = [a,b,c,d,p0,p1] (IPv4) or [s0..s7 (16 LE bytes), p0, p1] (IPv6)
+  //                   calls create-tcp-socket + start-connect, returns [tag, err_code]
+  //   - method "dns": payload = UTF-8 IP/host string
+  //                   calls resolve-addresses + poll + resolve-next-address,
+  //                   returns [0, has_ip] on Ok, [1, err_code] on resolve-addresses Err, [2, err_code] on resolve-next-address Err.
+  let probe_wat = r#"
+    (component
+      (import "wasi:io/poll@0.2.0" (instance $poll
+        (export "pollable" (type $p (sub resource)))
+        (export "[method]pollable.block" (func (param "self" (borrow $p))))
+      ))
+      (alias export $poll "pollable" (type $pollable))
+      (import "wasi:sockets/network@0.2.0" (instance $net
+        (export "network" (type $n (sub resource)))
+        (type $ec_def (enum "unknown" "access-denied" "not-supported" "invalid-argument" "out-of-memory" "timeout" "concurrency-conflict" "not-in-progress" "would-block" "invalid-state" "new-socket-limit" "address-not-bindable" "address-in-use" "remote-unreachable" "connection-refused" "connection-reset" "connection-aborted" "datagram-too-large" "name-unresolvable" "temporary-resolver-failure" "permanent-resolver-failure"))
+        (export "error-code" (type $ec (eq $ec_def)))
+        (type $af_def (enum "ipv4" "ipv6"))
+        (export "ip-address-family" (type (eq $af_def)))
+        (type $v4_def (tuple u8 u8 u8 u8))
+        (type $v6_def (tuple u16 u16 u16 u16 u16 u16 u16 u16))
+        (type $ip_def (variant (case "ipv4" $v4_def) (case "ipv6" $v6_def)))
+        (export "ip-address" (type (eq $ip_def)))
+        (type $v4sa_def (record (field "port" u16) (field "address" $v4_def)))
+        (export "ipv4-socket-address" (type $v4sa (eq $v4sa_def)))
+        (type $v6sa_def (record (field "port" u16) (field "flow-info" u32) (field "address" $v6_def) (field "scope-id" u32)))
+        (export "ipv6-socket-address" (type $v6sa (eq $v6sa_def)))
+        (type $ipsa_def (variant (case "ipv4" $v4sa) (case "ipv6" $v6sa)))
+        (export "ip-socket-address" (type (eq $ipsa_def)))
+      ))
+      (alias export $net "network" (type $network))
+      (alias export $net "error-code" (type $net_err))
+      (alias export $net "ip-address-family" (type $af))
+      (alias export $net "ip-address" (type $ip_addr))
+      (alias export $net "ip-socket-address" (type $ipsa))
+      (import "wasi:sockets/instance-network@0.2.0" (instance $inet
+        (alias outer 1 $network (type $nw))
+        (export "instance-network" (func (result (own $nw))))
+      ))
+      (import "wasi:io/streams@0.2.0" (instance $streams
+        (export "input-stream" (type $is (sub resource)))
+        (export "output-stream" (type $os (sub resource)))
+      ))
+      (alias export $streams "input-stream" (type $in_stream))
+      (alias export $streams "output-stream" (type $out_stream))
+      (import "wasi:sockets/tcp@0.2.0" (instance $tcp
+        (alias outer 1 $pollable (type $tp))
+        (alias outer 1 $in_stream (type $tis))
+        (alias outer 1 $out_stream (type $tos))
+        (alias outer 1 $network (type $tnw))
+        (alias outer 1 $net_err (type $terr))
+        (alias outer 1 $ipsa (type $tipsa))
+        (export "tcp-socket" (type $ts (sub resource)))
+        (export "[method]tcp-socket.start-connect" (func (param "self" (borrow $ts)) (param "network" (borrow $tnw)) (param "remote-address" $tipsa) (result (result (error $terr)))))
+        (export "[method]tcp-socket.finish-connect" (func (param "self" (borrow $ts)) (result (result (tuple (own $tis) (own $tos)) (error $terr)))))
+        (export "[method]tcp-socket.subscribe" (func (param "self" (borrow $ts)) (result (own $tp))))
+      ))
+      (alias export $tcp "tcp-socket" (type $tcp_sock))
+      (import "wasi:sockets/tcp-create-socket@0.2.0" (instance $tc
+        (alias outer 1 $af (type $taf))
+        (alias outer 1 $tcp_sock (type $tcs))
+        (alias outer 1 $net_err (type $tcerr))
+        (export "create-tcp-socket" (func (param "address-family" $taf) (result (result (own $tcs) (error $tcerr)))))
+      ))
+      (import "wasi:sockets/ip-name-lookup@0.2.0" (instance $dns
+        (alias outer 1 $network (type $dnw))
+        (alias outer 1 $net_err (type $derr))
+        (alias outer 1 $ip_addr (type $dip))
+        (alias outer 1 $pollable (type $dp))
+        (export "resolve-address-stream" (type $ras (sub resource)))
+        (export "resolve-addresses" (func (param "network" (borrow $dnw)) (param "name" string) (result (result (own $ras) (error $derr)))))
+        (export "[method]resolve-address-stream.resolve-next-address" (func (param "self" (borrow $ras)) (result (result (option $dip) (error $derr)))))
+        (export "[method]resolve-address-stream.subscribe" (func (param "self" (borrow $ras)) (result (own $dp))))
+      ))
+      (core module $mem_mod
+        (memory (export "memory") 2)
+        (global $bump (mut i32) (i32.const 8192))
+        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+          (local $p i32) (local.set $p (global.get $bump))
+          (global.set $bump (i32.add (local.get $p) (local.get 3)))
+          (local.get $p))
+      )
+      (core instance $mem_inst (instantiate $mem_mod))
+      (alias core export $mem_inst "memory" (core memory $mem))
+      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      (alias export $poll "[method]pollable.block" (func $pblock_fn))
+      (alias export $inet "instance-network" (func $inet_fn))
+      (alias export $tc "create-tcp-socket" (func $tc_fn))
+      (alias export $tcp "[method]tcp-socket.start-connect" (func $tsc_fn))
+      (alias export $tcp "[method]tcp-socket.finish-connect" (func $tfc_fn))
+      (alias export $tcp "[method]tcp-socket.subscribe" (func $tsub_fn))
+      (alias export $dns "resolve-addresses" (func $res_fn))
+      (alias export $dns "[method]resolve-address-stream.resolve-next-address" (func $next_fn))
+      (alias export $dns "[method]resolve-address-stream.subscribe" (func $sub_fn))
+      (core func $f_pblock (canon lower (func $pblock_fn)))
+      (core func $f_inet (canon lower (func $inet_fn)))
+      (core func $f_tc (canon lower (func $tc_fn) (memory $mem)))
+      (core func $f_tsc (canon lower (func $tsc_fn) (memory $mem)))
+      (core func $f_tfc (canon lower (func $tfc_fn) (memory $mem)))
+      (core func $f_tsub (canon lower (func $tsub_fn)))
+      (core func $f_res (canon lower (func $res_fn) (memory $mem)))
+      (core func $f_next (canon lower (func $next_fn) (memory $mem)))
+      (core func $f_sub (canon lower (func $sub_fn)))
+      (core module $m
+        (import "env" "memory" (memory 2))
+        (import "s" "pblock" (func $pblock (param i32)))
+        (import "s" "inet" (func $inet (result i32)))
+        (import "s" "tc" (func $tc (param i32 i32)))
+        (import "s" "tsc" (func $tsc (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+        (import "s" "tfc" (func $tfc (param i32 i32)))
+        (import "s" "tsub" (func $tsub (param i32) (result i32)))
+        (import "s" "res" (func $res (param i32 i32 i32 i32)))
+        (import "s" "next" (func $next (param i32 i32)))
+        (import "s" "sub" (func $sub (param i32) (result i32)))
+        (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+        (func (export "dispose"))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+        (func (export "on-call") (param i32 i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32)
+          (local $net i32) (local $sock i32) (local $ras i32)
+          (local.set $net (call $inet))
+          ;; Method "dns" starts with 'd' (100), "tcp" starts with 't' (116)
+          (if (i32.eq (i32.load8_u (local.get $mp)) (i32.const 100))
+            (then
+              (call $res (local.get $net) (local.get $pp) (local.get $pl) (i32.const 1024))
+              (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0))
+                (then
+                  (i32.store8 (i32.const 2048) (i32.const 1))
+                  (i32.store8 (i32.const 2049) (i32.load8_u (i32.const 1028)))
+                )
+                (else
+                  (local.set $ras (i32.load (i32.const 1028)))
+                  (call $pblock (call $sub (local.get $ras)))
+                  (call $next (local.get $ras) (i32.const 1056))
+                  (if (i32.ne (i32.load8_u (i32.const 1056)) (i32.const 0))
+                    (then
+                      (i32.store8 (i32.const 2048) (i32.const 2))
+                      (i32.store8 (i32.const 2049) (i32.load8_u (i32.const 1058)))
+                    )
+                    (else
+                      (i32.store8 (i32.const 2048) (i32.const 0))
+                      (i32.store8 (i32.const 2049) (i32.load8_u (i32.const 1058)))
+                    )
+                  )
+                )
+              )
+            )
+            (else
+              (if (i32.eq (local.get $pl) (i32.const 6))
+                (then
+                  (call $tc (i32.const 0) (i32.const 1024))
+                  (local.set $sock (i32.load (i32.const 1028)))
+                  (call $tsc (local.get $sock) (local.get $net) (i32.const 0)
+                    (i32.load16_u (i32.add (local.get $pp) (i32.const 4)))
+                    (i32.load8_u (local.get $pp))
+                    (i32.load8_u (i32.add (local.get $pp) (i32.const 1)))
+                    (i32.load8_u (i32.add (local.get $pp) (i32.const 2)))
+                    (i32.load8_u (i32.add (local.get $pp) (i32.const 3)))
+                    (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)
+                    (i32.const 1024))
+                )
+                (else
+                  (call $tc (i32.const 1) (i32.const 1024))
+                  (local.set $sock (i32.load (i32.const 1028)))
+                  (call $tsc (local.get $sock) (local.get $net) (i32.const 1)
+                    (i32.load16_u (i32.add (local.get $pp) (i32.const 16)))
+                    (i32.const 0)
+                    (i32.load16_u (local.get $pp))
+                    (i32.load16_u (i32.add (local.get $pp) (i32.const 2)))
+                    (i32.load16_u (i32.add (local.get $pp) (i32.const 4)))
+                    (i32.load16_u (i32.add (local.get $pp) (i32.const 6)))
+                    (i32.load16_u (i32.add (local.get $pp) (i32.const 8)))
+                    (i32.load16_u (i32.add (local.get $pp) (i32.const 10)))
+                    (i32.load16_u (i32.add (local.get $pp) (i32.const 12)))
+                    (i32.load16_u (i32.add (local.get $pp) (i32.const 14)))
+                    (i32.const 0)
+                    (i32.const 1024))
+                )
+              )
+              (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0))
+                (then
+                  (i32.store8 (i32.const 2048) (i32.const 1))
+                  (i32.store8 (i32.const 2049) (i32.load8_u (i32.const 1025)))
+                )
+                (else
+                  (call $pblock (call $tsub (local.get $sock)))
+                  (call $tfc (local.get $sock) (i32.const 1056))
+                  (if (i32.ne (i32.load8_u (i32.const 1056)) (i32.const 0))
+                    (then
+                      (i32.store8 (i32.const 2048) (i32.const 2))
+                      (i32.store8 (i32.const 2049) (i32.load8_u (i32.const 1060)))
+                    )
+                    (else
+                      (i32.store8 (i32.const 2048) (i32.const 0))
+                      (i32.store8 (i32.const 2049) (i32.const 0))
+                    )
+                  )
+                )
+              )
+            )
+          )
+          (i32.store (i32.const 256) (i32.const 0))
+          (i32.store (i32.const 260) (i32.const 2048))
+          (i32.store (i32.const 264) (i32.const 2))
+          (i32.const 256)
+        )
+      )
+      (core instance $i (instantiate $m
+        (with "env" (instance (export "memory" (memory $mem))))
+        (with "s" (instance
+          (export "pblock" (func $f_pblock))
+          (export "inet" (func $f_inet))
+          (export "tc" (func $f_tc))
+          (export "tsc" (func $f_tsc))
+          (export "tfc" (func $f_tfc))
+          (export "tsub" (func $f_tsub))
+          (export "res" (func $f_res))
+          (export "next" (func $f_next))
+          (export "sub" (func $f_sub))
+        ))
+      ))
+      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
+      (func $dispose (canon lift (core func $i "dispose")))
+      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
+      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
+      (instance $guest (export "apply" (func $apply)) (export "dispose" (func $dispose)) (export "on-event" (func $on_event)) (export "on-call" (func $on_call)))
+      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+    )
+  "#;
+  let probe_wasm = wat::parse_str(probe_wat).expect("parse ssrf probe_wat");
+
+  let encode_ip = |ip: IpAddr, port: u16| -> Vec<u8> {
+    match ip {
+      IpAddr::V4(v4) => {
+        let [a, b, c, d] = v4.octets();
+        let [p0, p1] = port.to_le_bytes();
+        vec![a, b, c, d, p0, p1]
+      }
+      IpAddr::V6(v6) => {
+        let mut out = Vec::with_capacity(18);
+        for seg in v6.segments() {
+          out.extend_from_slice(&seg.to_le_bytes());
+        }
+        out.extend_from_slice(&port.to_le_bytes());
+        out
+      }
+    }
+  };
+
+  let ctx = Context::new();
+  let limits = WasmResourceLimits { wasi_allow_tcp: true, wasi_allow_ip_name_lookup: true, max_wasi_socket_addrs: 64, ..Default::default() };
+
+  // 1. All 8 SSRF counterexamples plus additional transition/reserved/private ranges are blocked
+  //    when allow_loopback = false and block_private_ips = true (even when allowlisted).
+  let tcp_policy_blocked: [&str; 17] = [
+    "64:ff9b::127.0.0.1", "64:ff9b::169.254.169.254", "2002:7f00:0001::", "2001:0::ffff:80ff:fffe", "fec0::1", "240.0.0.1", "::ffff:0:127.0.0.1", "100::1", "64:ff9b:1::1", "2001:db8::1", "192.0.0.1",
+    "192.0.2.1", "198.18.0.1", "198.51.100.1", "203.0.113.1", "255.0.0.1", "fe80::1",
+  ];
+  let ipv4_compat_counterexamples: [&str; 2] = ["::127.0.0.1", "::169.254.169.254"];
+  let tcp_policy_ips: Vec<IpAddr> = tcp_policy_blocked.iter().map(|s| s.parse::<IpAddr>().unwrap()).collect();
+  let compat_ips: Vec<IpAddr> = ipv4_compat_counterexamples.iter().map(|s| s.parse::<IpAddr>().unwrap()).collect();
+  let allowed_addrs: Vec<String> = tcp_policy_ips
+    .iter()
+    .chain(compat_ips.iter())
+    .map(|ip| match ip {
+      IpAddr::V4(v4) => format!("{v4}:80"),
+      IpAddr::V6(v6) => format!("[{v6}]:80"),
+    })
+    .collect();
+  let dns_ipv4_targets = ["169.254.169.254", "224.0.0.1", "255.255.255.255", "240.0.0.1"];
+  let strict_policy = WasmWasiPolicy::new()
+    .with_tcp(true)
+    .with_ip_name_lookup(true)
+    .with_allow_loopback(false)
+    .with_block_private_ips(true)
+    .with_allowed_socket_addrs(allowed_addrs)
+    .with_allowed_dns_hosts(dns_ipv4_targets);
+  let loader1 = permissive_loader(limits.clone()).with_wasi_policy(strict_policy.clone());
+  let manifest1 = WasmPluginManifest::new("ssrf-strict").with_wasi(strict_policy);
+  let compiled1 = compile_bytes(&loader1, "ssrf-strict", probe_wasm.clone(), CompileOptions::default()).await.unwrap();
+  let (f1, h1, _) = common::mount_compiled(&ctx, &loader1, compiled1, Inject::default(), Some(manifest1), WasmPluginConfig::default(), None).await;
+
+  for ip in &tcp_policy_ips {
+    let res = h1.call_service("probe", "tcp", encode_ip(*ip, 80)).await.unwrap();
+    assert_eq!(res, vec![2, 1], "expected finish-connect AccessDenied (2, 1) for blocked IP {ip}, got: {res:?}");
+  }
+  for (raw, ip) in ipv4_compat_counterexamples.iter().zip(compat_ips.iter()) {
+    let tcp_res = h1.call_service("probe", "tcp", encode_ip(*ip, 80)).await.unwrap();
+    assert!(matches!(tcp_res.as_slice(), [1, 1] | [2, 1] | [1, 3]), "expected IPv4-compatible {raw} to be rejected on TCP connect, got: {tcp_res:?}");
+    let dns_res = h1.call_service("probe", "dns", raw.as_bytes().to_vec()).await.unwrap();
+    assert_eq!(dns_res, vec![1, 1], "expected DNS AccessDenied (1, 1) for {raw}, got: {dns_res:?}");
+  }
+  for host in dns_ipv4_targets {
+    let res = h1.call_service("probe", "dns", host.as_bytes().to_vec()).await.unwrap();
+    assert_eq!(res, vec![1, 1], "expected DNS AccessDenied (1, 1) for {host} with block_private_ips=true, got: {res:?}");
+  }
+  f1.dispose().await.unwrap();
+
+  // 2. With allow_loopback = true and block_private_ips = true:
+  //    native 127.0.0.1 connects, while transition-embedded loopback (NAT64/6to4/Teredo) remains blocked.
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let loop_port = listener.local_addr().unwrap().port();
+  let embedded_loopbacks: [IpAddr; 3] = ["64:ff9b::127.0.0.1".parse().unwrap(), "2002:7f00:0001::".parse().unwrap(), "2001:0::ffff:80ff:fffe".parse().unwrap()];
+  let mut loopback_addrs = vec![format!("127.0.0.1:{loop_port}")];
+  loopback_addrs.extend(embedded_loopbacks.iter().map(|ip| format!("[{ip}]:{loop_port}")));
+  let loopback_policy = WasmWasiPolicy::new().with_tcp(true).with_allow_loopback(true).with_block_private_ips(true).with_allowed_socket_addrs(loopback_addrs);
+  let loader2 = permissive_loader(limits.clone()).with_wasi_policy(loopback_policy.clone());
+  let manifest2 = WasmPluginManifest::new("ssrf-loopback").with_wasi(loopback_policy);
+  let compiled2 = compile_bytes(&loader2, "ssrf-loopback", probe_wasm.clone(), CompileOptions::default()).await.unwrap();
+  let (f2, h2, _) = common::mount_compiled(&ctx, &loader2, compiled2, Inject::default(), Some(manifest2), WasmPluginConfig::default(), None).await;
+
+  let native_res = h2.call_service("probe", "tcp", encode_ip(IpAddr::V4(Ipv4Addr::LOCALHOST), loop_port)).await.unwrap();
+  assert_eq!(native_res, vec![0, 0], "native 127.0.0.1 must succeed when allow_loopback=true, got: {native_res:?}");
+  for ip in embedded_loopbacks {
+    let res = h2.call_service("probe", "tcp", encode_ip(ip, loop_port)).await.unwrap();
+    assert_eq!(res, vec![2, 1], "embedded loopback {ip} must stay blocked when block_private_ips=true, got: {res:?}");
+  }
+  f2.dispose().await.unwrap();
+  drop(listener);
+
+  // 3. With block_private_ips = false and allow_loopback = false:
+  //    - Link-local (169.254.169.254, fe80::1), multicast (224.0.0.1), and broadcast (255.255.255.255) are allowed.
+  //    - Unspecified (0.0.0.0, ::) and loopback (127.0.0.1) remain blocked.
+  let permissive_policy = WasmWasiPolicy::new()
+    .with_tcp(true)
+    .with_ip_name_lookup(true)
+    .with_allow_loopback(false)
+    .with_block_private_ips(false)
+    .with_allowed_socket_addrs(["[fe80::1]:80", "0.0.0.0:80", "[::]:80", "127.0.0.1:80"])
+    .with_allowed_dns_hosts(["169.254.169.254", "224.0.0.1", "255.255.255.255", "0.0.0.0", "127.0.0.1"]);
+  let loader3 = permissive_loader(limits).with_wasi_policy(permissive_policy.clone());
+  let manifest3 = WasmPluginManifest::new("ssrf-non-private").with_wasi(permissive_policy);
+  let compiled3 = compile_bytes(&loader3, "ssrf-non-private", probe_wasm, CompileOptions::default()).await.unwrap();
+  let (f3, h3, _) = common::mount_compiled(&ctx, &loader3, compiled3, Inject::default(), Some(manifest3), WasmPluginConfig::default(), None).await;
+
+  for host in ["169.254.169.254", "224.0.0.1", "255.255.255.255"] {
+    let res = h3.call_service("probe", "dns", host.as_bytes().to_vec()).await.unwrap();
+    assert_eq!(res, vec![0, 1], "expected DNS resolution to allow {host} when block_private_ips=false, got: {res:?}");
+  }
+  let fe80_res = h3.call_service("probe", "tcp", encode_ip("fe80::1".parse().unwrap(), 80)).await.unwrap();
+  assert!(fe80_res != vec![1, 1] && fe80_res != vec![2, 1], "expected fe80::1 not to be blocked by policy when block_private_ips=false, got: {fe80_res:?}");
+  for host in ["0.0.0.0", "127.0.0.1"] {
+    let res = h3.call_service("probe", "dns", host.as_bytes().to_vec()).await.unwrap();
+    assert_eq!(res, vec![1, 1], "expected {host} to remain blocked when allow_loopback=false, got: {res:?}");
+  }
+  for ip in [IpAddr::V4(Ipv4Addr::UNSPECIFIED), IpAddr::V6(Ipv6Addr::UNSPECIFIED)] {
+    let res = h3.call_service("probe", "tcp", encode_ip(ip, 80)).await.unwrap();
+    assert!(matches!(res.as_slice(), [1, 1] | [2, 1] | [1, 3]), "expected unspecified {ip} to remain blocked, got: {res:?}");
+  }
+  let v4_loop_res = h3.call_service("probe", "tcp", encode_ip(IpAddr::V4(Ipv4Addr::LOCALHOST), 80)).await.unwrap();
+  assert_eq!(v4_loop_res, vec![2, 1], "expected 127.0.0.1 to remain blocked when allow_loopback=false, got: {v4_loop_res:?}");
+  f3.dispose().await.unwrap();
+  ctx.fiber().dispose().await.unwrap();
+}
