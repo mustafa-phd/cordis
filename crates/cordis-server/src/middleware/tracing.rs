@@ -92,15 +92,66 @@ struct TraceFields<'a> {
   latency: Duration,
   request_id: Option<&'a str>,
 }
+const LOGFMT_SAFE: [bool; 256] = {
+  let mut t = [false; 256];
+  let mut b = 0x21usize;
+  while b <= 0x7e {
+    t[b] = !matches!(b as u8, b'=' | b'"' | b'\\');
+    b += 1;
+  }
+  t
+};
+
+fn write_logfmt_value(f: &mut impl fmt::Write, val: &str) -> fmt::Result {
+  let bytes = val.as_bytes();
+  if !bytes.is_empty() && bytes.iter().all(|&b| LOGFMT_SAFE[b as usize]) {
+    return f.write_str(val);
+  }
+  f.write_char('"')?;
+  let mut start = 0;
+  for (i, &b) in bytes.iter().enumerate() {
+    let esc = match b {
+      b'"' => "\\\"",
+      b'\\' => "\\\\",
+      b'\n' => "\\n",
+      b'\r' => "\\r",
+      b'\t' => "\\t",
+      0x00..=0x1f | 0x7f => {
+        if start < i {
+          f.write_str(&val[start..i])?;
+        }
+        write!(f, "\\u{b:04x}")?;
+        start = i + 1;
+        continue;
+      }
+      _ => continue,
+    };
+    if start < i {
+      f.write_str(&val[start..i])?;
+    }
+    f.write_str(esc)?;
+    start = i + 1;
+  }
+  if start < bytes.len() {
+    f.write_str(&val[start..])?;
+  }
+  f.write_char('"')
+}
+
 impl TraceFields<'_> {
   fn write_to(&self, f: &mut impl fmt::Write) -> fmt::Result {
-    write!(f, "level={} method={} path={}", self.level.as_str(), self.method, self.path)?;
+    write!(f, "level={} method=", self.level.as_str())?;
+    write_logfmt_value(f, self.method)?;
+    f.write_str(" path=")?;
+    write_logfmt_value(f, self.path)?;
     if let Some(route) = self.matched_route {
-      write!(f, " route={route}")?;
+      f.write_str(" route=")?;
+      write_logfmt_value(f, route)?;
     }
     write!(f, " status={} latency_ms={:.3}", self.status, self.latency.as_secs_f64() * 1000.0)?;
     if let Some(req_id) = self.request_id {
-      write!(f, " request_id={req_id}")?;
+      f.write_str(" request_id=")?;
+      write_logfmt_value(f, req_id)?;
     }
     Ok(())
   }
@@ -196,7 +247,7 @@ mod native {
     let handle = srv.on_response_sync(ctx, move |req, info| {
       let level = TraceLevel::from_status(info.status());
       if level >= min_level && !(has_skips && skip_paths.contains(req.path())) {
-        let cap = 64 + req.method().len() + req.path().len() + info.matched_route().map_or(0, |r| 7 + r.len()) + info.request_id().map_or(0, |id| 12 + id.len());
+        let cap = 72 + req.method().len() + req.path().len() + info.matched_route().map_or(0, |r| 7 + r.len()) + info.request_id().map_or(0, |id| 12 + id.len());
         let mut line = String::with_capacity(cap);
         let _ = TraceFields { level, method: req.method(), path: req.path(), matched_route: info.matched_route(), status: info.status(), latency: info.latency(), request_id: info.request_id() }
           .write_to(&mut line);
