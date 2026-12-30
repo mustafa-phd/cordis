@@ -2072,3 +2072,47 @@ fn css_sanitizer_blocks_images_level_4_external_fetch_functions() {
     assert!(is_safe_head_element(&HeadElement::Style(benign.to_owned())), "HeadElement::Style must allow benign CSS: {benign:?}");
   }
 }
+
+#[test]
+fn scan_clean_html_chunk_enforces_html5_tag_and_attr_state() {
+  // Malformed end tags and unquoted quote bytes must be rejected so callers fall back to Html5Scanner.
+  for bad in [r#"</div "></template>""#, r#"<div "></template>""#, r#"<div a=b"></template>""#, r#"<div =""#, r#"<div a<b="x">"#, r#"<div /="x">"#, r#"</div '>"#] {
+    let mut st = CleanHtmlScanState::default();
+    assert!(!scan_clean_html_chunk(bad, &mut st), "must reject malformed chunk: {bad:?}");
+  }
+
+  // Split end tag across chunks: valid whitespace before `>` succeeds; non-whitespace fails.
+  let mut end_ok = CleanHtmlScanState::default();
+  assert!(scan_clean_html_chunk("</div", &mut end_ok));
+  assert!(end_ok.in_unquoted_tag());
+  assert!(scan_clean_html_chunk(" >", &mut end_ok));
+  assert!(end_ok.is_root_data());
+
+  let mut end_bad = CleanHtmlScanState::default();
+  assert!(scan_clean_html_chunk("</div", &mut end_bad));
+  assert!(!scan_clean_html_chunk(r#" "></template>""#, &mut end_bad));
+
+  let mut split_tmpl = CleanHtmlScanState::default();
+  assert!(scan_clean_html_chunk("</tem", &mut split_tmpl));
+  assert!(!scan_clean_html_chunk("plate>", &mut split_tmpl));
+
+  // Split static chunks around `=` preserve BeforeAttrValue so a following quoted value succeeds.
+  let mut split_eq = CleanHtmlScanState::default();
+  assert!(scan_clean_html_chunk("<div a=", &mut split_eq));
+  assert!(split_eq.in_unquoted_tag());
+  assert!(scan_clean_html_chunk(r#""val">"#, &mut split_eq));
+  assert!(split_eq.is_root_data());
+
+  // Inside a quoted attribute value, in_unquoted_tag() is false.
+  let mut in_quote = CleanHtmlScanState::default();
+  assert!(scan_clean_html_chunk(r#"<div class=""#, &mut in_quote));
+  assert!(!in_quote.in_unquoted_tag());
+  assert!(!in_quote.is_root_data());
+  assert!(scan_clean_html_chunk(r#"foo">ok</div>"#, &mut in_quote));
+  assert!(in_quote.is_root_data());
+
+  // Valid static HTML with quoted attributes, self-closing tags, and doctype remains clean.
+  let mut ok = CleanHtmlScanState::default();
+  assert!(scan_clean_html_chunk(r#"<!doctype html><div class="a" data-x='b'><img src="/x.png"/><span>hi</span></div>"#, &mut ok));
+  assert!(ok.is_root_data());
+}

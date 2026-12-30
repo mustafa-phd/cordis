@@ -7,7 +7,7 @@ use crate::{
   sanitize::{TagFlags, has_ascii_prefix},
 };
 pub use entities::{decode_entities, decode_entities_strict, decode_named_entity};
-pub use html5::scan_clean_html_chunk;
+pub use html5::{CleanHtmlScanState, scan_clean_html_chunk};
 pub(crate) use html5::{Html5Scanner, TemplateScanState};
 use memchr::{memchr, memchr2, memchr3};
 use ns::{NsStack, TagMatch, TagPending};

@@ -74,23 +74,7 @@ impl TemplateCompiler {
       .transpose()?;
     let (fm_slots, imports) = (lower.next_slot, frontmatter.as_ref().map_or_else(Vec::new, |fm| fm.imports.clone()));
     let (src, last_line, i, end, depth, max_depth, limits, eof_no_gt) = (source, Cell::new(0), body_offset, source.len(), 0, self.limits.max_depth.min(MAX_EXEC_BUILD_DEPTH), &self.limits, false);
-    let mut sc = Scanner {
-      src,
-      line_starts,
-      last_line,
-      i,
-      end,
-      depth,
-      max_depth,
-      limits,
-      eof_no_gt,
-      foreign_depth: 0,
-      tmpl_depth: 0,
-      foreign_raw_depth: 0,
-      raw_depth: 0,
-      attr_has_nonce: false,
-      lower: &mut lower,
-    };
+    let mut sc = Scanner { src, line_starts, last_line, i, end, depth, max_depth, limits, eof_no_gt, foreign_depth: 0, tmpl_depth: 0, foreign_raw_depth: 0, raw_depth: 0, lower: &mut lower };
     let ops = sc.scan_body(None, &[], EscapeContext::Text, SlotTarget::None)?;
     CompiledTemplate::from_compiled(hash, frontmatter.as_ref(), prop_schema, imports, &lower.exprs, fm_slots, &ops)
   }
@@ -122,7 +106,6 @@ struct Scanner<'a, 'b> {
   tmpl_depth: u32,
   foreign_raw_depth: u32,
   raw_depth: u32,
-  attr_has_nonce: bool,
   lower: &'b mut LowerState<'a>,
 }
 impl<'a> Scanner<'a, '_> {
@@ -204,20 +187,20 @@ impl<'a> Scanner<'a, '_> {
     self.i = open + 2 + end;
     Ok((&self.src[open + 1..open + 1 + end], self.sp(open + 1)))
   }
-  fn scan_block_body(&mut self, mode: BlockMode, stop_kws: &[&str]) -> Result<Vec<IrOp>, TemplateError> {
+  fn scan_block_body(&mut self, mode: BlockMode, stop_kws: &[&str]) -> Result<(Vec<IrOp>, NoncePlan), TemplateError> {
     match mode {
-      BlockMode::Content(ctx, forbid_slots) => self.scan_body(None, stop_kws, ctx, if forbid_slots { SlotTarget::ForbidInBlock } else { SlotTarget::None }),
+      BlockMode::Content(ctx, forbid_slots) => Ok((self.scan_body(None, stop_kws, ctx, if forbid_slots { SlotTarget::ForbidInBlock } else { SlotTarget::None })?, NoncePlan::None)),
       BlockMode::HtmlAttrs(need_space) => {
         let (mut ops, mut lit) = (Vec::new(), String::new());
-        let _ = self.scan_html_attrs(&mut ops, &mut lit, None, stop_kws, need_space, None)?;
+        let (_, nonce) = self.scan_html_attrs(&mut ops, &mut lit, None, stop_kws, need_space, None)?;
         Self::flush_lit(&mut ops, &mut lit);
-        Ok(ops)
+        Ok((ops, nonce))
       }
     }
   }
-  fn scan_else(&mut self, close_kw: &str, open: usize, mode: BlockMode) -> Result<Vec<IrOp>, TemplateError> {
-    let ops = self.scan_block_body(mode, &[close_kw])?;
-    (self.i < self.end && self.read_braced()?.0.trim() == close_kw).then_some(ops).ok_or_else(|| TemplateError::parse(format!("expected `{{{close_kw}}}` after `{{:else}}`"), self.sp(open)))
+  fn scan_else(&mut self, close_kw: &str, open: usize, mode: BlockMode) -> Result<(Vec<IrOp>, NoncePlan), TemplateError> {
+    let res = self.scan_block_body(mode, &[close_kw])?;
+    (self.i < self.end && self.read_braced()?.0.trim() == close_kw).then_some(res).ok_or_else(|| TemplateError::parse(format!("expected `{{{close_kw}}}` after `{{:else}}`"), self.sp(open)))
   }
   fn scan_body(&mut self, close_tag: Option<&str>, stop_kws: &[&str], text_ctx: EscapeContext, mut named_slots: SlotTarget<'_>) -> Result<Vec<IrOp>, TemplateError> {
     let rem = if self.depth == 0 { self.end.saturating_sub(self.i) } else { 0 };
@@ -237,7 +220,7 @@ impl<'a> Scanner<'a, '_> {
       match rest.as_bytes()[0] {
         b'{' if is_stop_kw(rest, stop_kws) => break,
         b @ (b'{' | b'}') if rest.as_bytes().get(1) == Some(&b) => (lit.push(b as char), self.i += 2).1,
-        b'{' => (Self::flush_lit(&mut ops, &mut lit), ops.push(self.scan_brace_op(BlockMode::Content(text_ctx, !matches!(named_slots, SlotTarget::None)))?)).1,
+        b'{' => (Self::flush_lit(&mut ops, &mut lit), ops.push(self.scan_brace_op(BlockMode::Content(text_ctx, !matches!(named_slots, SlotTarget::None)))?.0)).1,
         b'}' => return Err(TemplateError::parse("unbalanced `}` brace", self.sp(self.i))),
         b'<' => {
           let close_scan = close_tag
@@ -349,7 +332,7 @@ impl<'a> Scanner<'a, '_> {
     }
     Ok(elem_ops)
   }
-  fn scan_brace_op(&mut self, mode: BlockMode) -> Result<IrOp, TemplateError> {
+  fn scan_brace_op(&mut self, mode: BlockMode) -> Result<(IrOp, NoncePlan), TemplateError> {
     let (open, (raw, sp)) = (self.i, self.read_braced()?);
     let (t, lead) = trim_with_lead(raw);
     let t_off = sp.offset + lead;
@@ -361,7 +344,7 @@ impl<'a> Scanner<'a, '_> {
       match mode {
         BlockMode::Content(EscapeContext::Text, _) => {
           let esp = self.sp(t_off + rel);
-          Ok(IrOp::RawExpr { expr: self.compile_lower(e, esp)?, span: esp })
+          Ok((IrOp::RawExpr { expr: self.compile_lower(e, esp)?, span: esp }, NoncePlan::None))
         }
         BlockMode::Content(_, _) => Err(TemplateError::parse("raw `{@html ...}` expression is not allowed inside HTML attribute values; use `{expr}` instead", sp)),
         BlockMode::HtmlAttrs(_) => Err(TemplateError::parse("raw `{@html ...}` expression is not allowed in HTML start-tag attribute position", sp)),
@@ -370,7 +353,7 @@ impl<'a> Scanner<'a, '_> {
       Err(TemplateError::parse(format!("unexpected block directive `{{{t}}}`"), if matches!(mode, BlockMode::HtmlAttrs(_)) { sp } else { self.sp(t_off) }))
     } else if let BlockMode::Content(context, _) = mode {
       let esp = self.sp(t_off);
-      Ok(IrOp::TextExpr { expr: self.compile_lower(t, esp)?, span: esp, context })
+      Ok((IrOp::TextExpr { expr: self.compile_lower(t, esp)?, span: esp, context }, NoncePlan::None))
     } else {
       Err(TemplateError::parse("bare `{...}` expression is not allowed in HTML start-tag attribute position", sp))
     }
@@ -416,14 +399,14 @@ impl<'a> Scanner<'a, '_> {
     let tag_name = &self.src[open + 1..after_name];
     lit.push_str(&self.src[open..after_name]);
     self.i = after_name;
-    Ok((tag_name, self.scan_html_attrs(ops, lit, slot_out, &[], false, Some((open, tag_name)))?))
+    Ok((tag_name, self.scan_html_attrs(ops, lit, slot_out, &[], false, Some((open, tag_name)))?.0))
   }
   fn scan_html_attrs(
     &mut self, ops: &mut Vec<IrOp>, lit: &mut String, mut slot_out: Option<&mut Option<String>>, stop_kws: &[&str], mut stripped: bool, open_tag: Option<(usize, &str)>,
-  ) -> Result<bool, TemplateError> {
+  ) -> Result<(bool, NoncePlan), TemplateError> {
     let bytes = self.src.as_bytes();
     let needs_csp_nonce = open_tag.is_some_and(|(_, tag)| !self.suppresses_nonce() && (tag.eq_ignore_ascii_case("script") || tag.eq_ignore_ascii_case("style")));
-    let prev_has_nonce = open_tag.map(|_| std::mem::replace(&mut self.attr_has_nonce, false));
+    let mut nonce_plan = NoncePlan::None;
     while self.i < self.end {
       let ws_start = self.i;
       while self.i < self.end && bytes[self.i].is_ascii_whitespace() {
@@ -437,24 +420,30 @@ impl<'a> Scanner<'a, '_> {
       if is_tag_end(bytes, self.i, self.end) {
         let sc = b == b'/';
         stop_kws.is_empty().then_some(()).ok_or_else(|| TemplateError::parse(if sc { "unexpected `/>` inside start-tag block" } else { "unexpected `>` inside start-tag block" }, self.sp(self.i)))?;
-        if needs_csp_nonce && !self.attr_has_nonce {
-          Self::flush_lit(ops, lit);
-          ops.push(IrOp::CspNonceAttr);
+        if needs_csp_nonce {
+          match nonce_plan {
+            NoncePlan::Always => {}
+            NoncePlan::None | NoncePlan::Fallback => {
+              Self::flush_lit(ops, lit);
+              ops.push(IrOp::CspNonceAttr);
+            }
+            plan @ NoncePlan::Single { .. } => inject_missing_csp_nonce(ops, plan),
+          }
         }
-        if let Some(prev) = prev_has_nonce {
-          self.attr_has_nonce = prev;
-        }
-        return Ok(((self.i += 1 + usize::from(sc), lit.push_str(&self.src[ws_start..self.i])), sc).1);
+        return Ok((((self.i += 1 + usize::from(sc), lit.push_str(&self.src[ws_start..self.i])), sc).1, NoncePlan::None));
       }
       let need_space = stripped && ws_start == self.i && !lit.ends_with(|c: char| c.is_ascii_whitespace());
       if b == b'{' {
         lit.push_str(&self.src[ws_start..self.i]);
         if is_stop_kw(self.rest(), stop_kws) {
-          return Ok(false);
+          return Ok((false, nonce_plan));
         }
         (!self.rest().starts_with("{{")).then_some(()).ok_or_else(|| TemplateError::parse("unexpected `{{` in HTML start-tag attribute position", self.sp(self.i)))?;
         Self::flush_lit(ops, lit);
-        ops.push(self.scan_brace_op(BlockMode::HtmlAttrs(need_space))?);
+        let op_idx = ops.len();
+        let (op, op_plan) = self.scan_brace_op(BlockMode::HtmlAttrs(need_space))?;
+        ops.push(op);
+        nonce_plan.merge_op(op_idx, op_plan);
         (self.i >= self.end || bytes[self.i].is_ascii_whitespace() || is_tag_end(bytes, self.i, self.end) || is_stop_kw(self.rest(), stop_kws))
           .then_some(())
           .ok_or_else(|| TemplateError::parse("start-tag control block must be followed by whitespace or tag end", self.sp(self.i)))?;
@@ -482,7 +471,7 @@ impl<'a> Scanner<'a, '_> {
         .ok_or_else(|| TemplateError::parse("dynamic interpolation is not allowed inside HTML attribute names", self.sp(attr.after_name)))?;
       self.i = attr.next;
       if attr.name.eq_ignore_ascii_case("nonce") {
-        self.attr_has_nonce = true;
+        nonce_plan = NoncePlan::Always;
       }
       if let Some(slot_target) = slot_out.as_deref_mut()
         && attr.name.eq_ignore_ascii_case("slot")
@@ -496,10 +485,7 @@ impl<'a> Scanner<'a, '_> {
       }
       stripped = self.emit_html_attr(ops, lit, ws_start, need_space, &attr)?;
     }
-    if let Some(prev) = prev_has_nonce {
-      self.attr_has_nonce = prev;
-    }
-    open_tag.map_or(Ok(false), |(open, tag)| Err(TemplateError::parse(format!("unclosed `<{tag}>` start tag"), self.sp(open))))
+    open_tag.map_or(Ok((false, nonce_plan)), |(open, tag)| Err(TemplateError::parse(format!("unclosed `<{tag}>` start tag"), self.sp(open))))
   }
   fn try_single_attr_expr(&mut self, rs: usize, re: usize) -> Result<Option<(ExprId, SourceSpan)>, TemplateError> {
     let bytes = self.src.as_bytes();
@@ -603,24 +589,32 @@ impl<'a> Scanner<'a, '_> {
       }
     }
   }
-  fn scan_if(&mut self, cond_src: &str, sp: SourceSpan, open: usize, mode: BlockMode) -> Result<IrOp, TemplateError> {
-    let mut branches = vec![(self.compile_lower(cond_src, sp)?, sp, self.scan_block_body(mode, &[":else if", ":else", "/if"])?)];
+  fn scan_if(&mut self, cond_src: &str, sp: SourceSpan, open: usize, mode: BlockMode) -> Result<(IrOp, NoncePlan), TemplateError> {
+    let cond = self.compile_lower(cond_src, sp)?;
+    let (first_ops, first_plan) = self.scan_block_body(mode, &[":else if", ":else", "/if"])?;
+    let (mut branches, mut bplans) = (vec![(cond, sp, first_ops)], vec![first_plan]);
     while self.i < self.end {
       let (tag, tsp) = self.read_braced()?;
       let (trimmed, lead) = trim_with_lead(tag);
       match trimmed {
-        "/if" => return Ok(IrOp::Conditional { branches, else_ops: Vec::new() }),
-        ":else" => return Ok(IrOp::Conditional { branches, else_ops: self.scan_else("/if", open, mode)? }),
+        "/if" => return Ok((IrOp::Conditional { branches, else_ops: Vec::new() }, NoncePlan::from_cond(bplans, NoncePlan::None))),
+        ":else" => {
+          let (else_ops, else_plan) = self.scan_else("/if", open, mode)?;
+          return Ok((IrOp::Conditional { branches, else_ops }, NoncePlan::from_cond(bplans, else_plan)));
+        }
         t => {
           let (nc, rel) = strip_kw_rel(t, ":else if").ok_or_else(|| TemplateError::parse(format!("expected `{{/if}}`, got `{{{t}}}`"), tsp))?;
           let nc_sp = self.sp(tsp.offset + lead + rel);
-          branches.push((self.compile_lower(nc, nc_sp)?, nc_sp, self.scan_block_body(mode, &[":else if", ":else", "/if"])?));
+          let ncond = self.compile_lower(nc, nc_sp)?;
+          let (bops, bplan) = self.scan_block_body(mode, &[":else if", ":else", "/if"])?;
+          branches.push((ncond, nc_sp, bops));
+          bplans.push(bplan);
         }
       }
     }
     Err(TemplateError::parse("unclosed `{#if}` block", self.sp(open)))
   }
-  fn scan_each(&mut self, header: &'a str, sp: SourceSpan, open: usize, mode: BlockMode) -> Result<IrOp, TemplateError> {
+  fn scan_each(&mut self, header: &'a str, sp: SourceSpan, open: usize, mode: BlockMode) -> Result<(IrOp, NoncePlan), TemplateError> {
     let (iter_src, binding) = split_each_header(header).ok_or_else(|| TemplateError::parse("expected `{#each iterable as item[, index]}`", sp))?;
     let check_ident = |s: &'a str, role: &str| {
       let b = s.as_bytes();
@@ -642,7 +636,7 @@ impl<'a> Scanner<'a, '_> {
     self.lower.scopes.pop_scoped(item_undo);
     idx_undo.into_iter().for_each(|(_, u)| self.lower.scopes.pop_scoped(u));
     self.lower.next_slot = saved_slot;
-    let mut body = body_res?;
+    let (mut body, body_plan) = body_res?;
     if matches!(mode, BlockMode::HtmlAttrs(_))
       && !body.is_empty()
       && !matches!(body.first(), Some(IrOp::StaticHtml(s)) if s.starts_with(|c: char| c.is_ascii_whitespace()))
@@ -652,12 +646,12 @@ impl<'a> Scanner<'a, '_> {
     }
     (self.i < self.end).then_some(()).ok_or_else(|| TemplateError::parse("unclosed `{#each}` block", self.sp(open)))?;
     let (tag, tsp) = self.read_braced()?;
-    let else_ops = match tag.trim() {
-      "/each" => Vec::new(),
+    let (else_ops, else_plan) = match tag.trim() {
+      "/each" => (Vec::new(), NoncePlan::None),
       ":else" => self.scan_else("/each", open, mode)?,
       other => return Err(TemplateError::parse(format!("expected `{{/each}}`, got `{{{other}}}`"), tsp)),
     };
-    Ok(IrOp::Loop { iterable, item_slot, index_slot: idx_undo.map(|(s, _)| s), span: iter_sp, body, else_ops })
+    Ok((IrOp::Loop { iterable, item_slot, index_slot: idx_undo.map(|(s, _)| s), span: iter_sp, body, else_ops }, NoncePlan::from_loop(body_plan, else_plan)))
   }
   fn try_scan_tag(&mut self, extract_slot_prop: bool) -> Result<Option<(IrOp, Option<String>)>, TemplateError> {
     let rest = self.rest();
@@ -719,6 +713,66 @@ impl<'a> Scanner<'a, '_> {
     }
     let op = if is_slot { IrOp::SlotOutlet { name: slot_name, fallback } } else { IrOp::ComponentCall { name: name.to_owned(), props, slots } };
     Ok(Some((op, routed_slot)))
+  }
+}
+enum NoncePlan {
+  None,
+  Always,
+  Single { op_idx: usize, kind: Box<NonceBranch> },
+  Fallback,
+}
+enum NonceBranch {
+  Cond { branches: Vec<NoncePlan>, else_plan: NoncePlan },
+  Loop { else_plan: NoncePlan },
+}
+impl NoncePlan {
+  fn merge_op(&mut self, op_idx: usize, op_plan: Self) {
+    if matches!(self, Self::Always) || matches!(op_plan, Self::None) {
+      return;
+    }
+    if matches!(op_plan, Self::Always) {
+      *self = Self::Always;
+    } else if matches!(self, Self::None) {
+      *self = match op_plan {
+        Self::Single { kind, .. } => Self::Single { op_idx, kind },
+        _ => Self::Fallback,
+      };
+    } else {
+      *self = Self::Fallback;
+    }
+  }
+  fn from_cond(branches: Vec<Self>, else_plan: Self) -> Self {
+    if matches!(else_plan, Self::Always) && branches.iter().all(|p| matches!(p, Self::Always)) {
+      Self::Always
+    } else if matches!(else_plan, Self::None) && branches.iter().all(|p| matches!(p, Self::None)) {
+      Self::None
+    } else {
+      Self::Single { op_idx: 0, kind: Box::new(NonceBranch::Cond { branches, else_plan }) }
+    }
+  }
+  fn from_loop(body_plan: Self, else_plan: Self) -> Self {
+    match (body_plan, else_plan) {
+      (Self::Always, Self::Always) => Self::Always,
+      (Self::None, Self::None) => Self::None,
+      (Self::Always, else_plan) => Self::Single { op_idx: 0, kind: Box::new(NonceBranch::Loop { else_plan }) },
+      _ => Self::Fallback,
+    }
+  }
+}
+fn inject_missing_csp_nonce(ops: &mut Vec<IrOp>, plan: NoncePlan) {
+  match plan {
+    NoncePlan::Always => {}
+    NoncePlan::None | NoncePlan::Fallback => ops.push(IrOp::CspNonceAttr),
+    NoncePlan::Single { op_idx, kind } => match (&mut ops[op_idx], *kind) {
+      (IrOp::Conditional { branches, else_ops }, NonceBranch::Cond { branches: bplans, else_plan }) => {
+        for ((_, _, bops), bplan) in branches.iter_mut().zip(bplans) {
+          inject_missing_csp_nonce(bops, bplan);
+        }
+        inject_missing_csp_nonce(else_ops, else_plan);
+      }
+      (IrOp::Loop { else_ops, .. }, NonceBranch::Loop { else_plan }) => inject_missing_csp_nonce(else_ops, else_plan),
+      _ => ops.push(IrOp::CspNonceAttr),
+    },
   }
 }
 enum AttrDyn {

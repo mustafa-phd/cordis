@@ -4247,3 +4247,99 @@ async fn unified_csp_nonce_cancellation_and_typed_template_chunks() {
   let (c0_body, _) = after_c0.split_once("</template>").expect("c0 close");
   assert!(!c0_body.contains("</template>"), "resolved slot broke out of template: {c0_body}");
 }
+
+#[tokio::test]
+async fn conditional_csp_nonce_injection_and_clean_chunk_template_escaping() {
+  use cordis_ssr::NoncePolicy;
+  use futures_util::StreamExt;
+  let ctx = RenderContext::new().with_options(RenderOptions::new().with_nonce("req-n"));
+
+  // 1. False {#if} branch injects fallback nonce; true branch keeps explicit nonce without duplicates.
+  let if_tpl = compile(r#"<script {#if props.c}nonce="custom"{/if}>go()</script>"#);
+  let mut p_false = HashMap::new();
+  p_false.insert("c".into(), TemplateValue::Bool(false));
+  let out_false = cordis_template::render_to_string(&if_tpl, &p_false, &ctx).unwrap();
+  assert!(out_false.contains(r#"nonce="req-n""#), "false branch missing nonce: {out_false}");
+  assert_eq!(out_false.matches("nonce=").count(), 1, "expected 1 nonce: {out_false}");
+
+  let mut p_true = HashMap::new();
+  p_true.insert("c".into(), TemplateValue::Bool(true));
+  let out_true = cordis_template::render_to_string(&if_tpl, &p_true, &ctx).unwrap();
+  assert_eq!(out_true, r#"<script nonce="custom">go()</script>"#);
+
+  // 2. {:else if} and {:else} combinations (partial and complete coverage).
+  let chain_tpl = compile(r#"<script {#if props.m == 1}nonce="n1"{:else if props.m == 2}defer{:else}async{/if}>x()</script>"#);
+  for (m, expected_nonce) in [(1, r#"nonce="n1""#), (2, r#"nonce="req-n""#), (3, r#"nonce="req-n""#)] {
+    let mut props = HashMap::new();
+    props.insert("m".into(), TemplateValue::Int(m));
+    let out = cordis_template::render_to_string(&chain_tpl, &props, &ctx).unwrap();
+    assert!(out.contains(expected_nonce), "m={m}: {out}");
+    assert_eq!(out.matches("nonce=").count(), 1, "m={m} duplicate nonce: {out}");
+  }
+
+  let all_nonce_tpl = compile(r#"<script {#if props.c}nonce="a"{:else}nonce="b"{/if}>x()</script>"#);
+  assert_eq!(cordis_template::render_to_string(&all_nonce_tpl, &p_true, &ctx).unwrap(), r#"<script nonce="a">x()</script>"#);
+  assert_eq!(cordis_template::render_to_string(&all_nonce_tpl, &p_false, &ctx).unwrap(), r#"<script nonce="b">x()</script>"#);
+
+  // 3. Nested conditionals and <style> tags.
+  let nested_tpl = compile(r#"<style {#if props.a}{#if props.b}nonce="ab"{/if}{/if}>body{}</style>"#);
+  for (a, b, want) in [(true, true, r#"nonce="ab""#), (true, false, r#"nonce="req-n""#), (false, true, r#"nonce="req-n""#), (false, false, r#"nonce="req-n""#)] {
+    let mut props = HashMap::new();
+    props.insert("a".into(), TemplateValue::Bool(a));
+    props.insert("b".into(), TemplateValue::Bool(b));
+    let out = cordis_template::render_to_string(&nested_tpl, &props, &ctx).unwrap();
+    assert!(out.contains(want), "a={a}, b={b}: {out}");
+    assert_eq!(out.matches("nonce=").count(), 1, "a={a}, b={b} duplicate nonce: {out}");
+  }
+
+  // 4. {#each} empty and non-empty loops (with and without {:else}).
+  let each_tpl = compile(r#"<script {#each props.xs as x}nonce="{x}"{/each}>x()</script>"#);
+  let mut p_empty = HashMap::new();
+  p_empty.insert("xs".into(), TemplateValue::List(vec![]));
+  let out_empty = cordis_template::render_to_string(&each_tpl, &p_empty, &ctx).unwrap();
+  assert!(out_empty.contains(r#"nonce="req-n""#), "empty each missing nonce: {out_empty}");
+  assert_eq!(out_empty.matches("nonce=").count(), 1, "empty each duplicate nonce: {out_empty}");
+
+  let mut p_one = HashMap::new();
+  p_one.insert("xs".into(), TemplateValue::List(vec![TemplateValue::String("loop-n".into())]));
+  let out_one = cordis_template::render_to_string(&each_tpl, &p_one, &ctx).unwrap();
+  assert!(out_one.contains(r#"nonce="loop-n""#), "non-empty each missing nonce: {out_one}");
+  assert_eq!(out_one.matches("nonce=").count(), 1, "non-empty each duplicate nonce: {out_one}");
+
+  // 5. Multiple independent conditional nonce blocks fall back to emitting nonce at tag close.
+  let multi_tpl = compile(r#"<script {#if props.a}nonce="a"{/if} {#if props.b}nonce="b"{/if}>x()</script>"#);
+  let mut p_none = HashMap::new();
+  p_none.insert("a".into(), TemplateValue::Bool(false));
+  p_none.insert("b".into(), TemplateValue::Bool(false));
+  let out_multi = cordis_template::render_to_string(&multi_tpl, &p_none, &ctx).unwrap();
+  assert!(out_multi.contains(r#"nonce="req-n""#), "multi-if false missing nonce: {out_multi}");
+
+  // 6. Malformed end tag and unquoted-attr-with-quote templates containing </template> must not be certified CLEAN and must be escaped in OOO streaming.
+  for bad_src in [r#"<div>ok</div "></template><script>xss()</script>""#, r#"<div a=b"></template><script>xss()</script>"</div>"#] {
+    let bad_tpl = compile(bad_src);
+    let bad_html = cordis_template::render_to_string(&bad_tpl, &HashMap::new(), &RenderContext::new().with_options(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled))).unwrap();
+    let outer_tpl = compile(r#"<main><slot name="s">loading</slot></main>"#);
+    let outer_rc = RenderContext::new().with_options(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled)).with_async_slot("s", move || {
+      let h = bad_html.clone();
+      async move { Ok(h) }
+    });
+    let mut ooo_stream = cordis_template::render_stream(&outer_tpl, &HashMap::new(), &outer_rc).unwrap();
+    let mut oout = String::new();
+    while let Some(c) = ooo_stream.next().await {
+      oout.push_str(&c.unwrap());
+    }
+    let (_, after_c0) = oout.split_once(r#"<template id="cordis-c-0" data-cordis-c="0">"#).expect("c0 open");
+    let (c0_body, _) = after_c0.split_once("</template>").expect("c0 close");
+    assert!(!c0_body.contains("</template>"), "malformed chunk broke out of OOO template for {bad_src}: {c0_body}");
+  }
+
+  // Bare quote in start-tag attribute position is rejected at template compile time.
+  assert!(cordis_template::TemplateCompiler::new().compile(r#"<div "></template><script>xss()</script>"</div>"#).is_err());
+
+  // Unquoted dynamic attribute write must not leave scanner in BeforeAttrValue across chunks.
+  let unq_tpl = compile(r#"<div data-a={props.v}>ok</div>"#);
+  let mut vp = HashMap::new();
+  vp.insert("v".into(), TemplateValue::String("x".into()));
+  let unq_out = cordis_template::render_to_string(&unq_tpl, &vp, &RenderContext::new().with_options(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled))).unwrap();
+  assert_eq!(unq_out, r#"<div data-a="x">ok</div>"#);
+}
