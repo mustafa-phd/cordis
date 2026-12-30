@@ -1764,6 +1764,9 @@ async fn fluent_config_builders_timeout_drop_and_connect_codec() {
       tls: None,
       unix_socket: None,
       resolve_overrides: Default::default(),
+      local_address: None,
+      tcp_nodelay: None,
+      tcp_keepalive: None,
     }
   );
   assert_eq!(HttpConfig::new().with_proxy(proxy.clone()), HttpConfig::new().proxy(proxy));
@@ -2761,4 +2764,88 @@ fn http_version_policy_config_serde_schema_merge_and_builders() {
     assert!(Arc::ptr_eq(&c_h1, &c_h1_again));
     assert!(validated_tls_cache_hits() > hits_before);
   }
+}
+
+#[test]
+fn tcp_socket_options_config_merge_validation_and_wasm_stub() {
+  use cordis_http::{FetchInit, HttpTransport, TcpKeepaliveConfig, WasmStubTransport};
+  use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+  use std::time::Duration;
+
+  let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+  let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+  let ka1 = TcpKeepaliveConfig::new(Duration::from_secs(30)).interval(Duration::from_secs(10)).retries(3);
+  let ka2 = TcpKeepaliveConfig::new(Duration::from_secs(60));
+
+  // is_empty detects each field
+  assert!(HttpConfig::default().is_empty());
+  assert!(!HttpConfig::new().local_address(v4).is_empty());
+  assert!(!HttpConfig::new().tcp_nodelay(true).is_empty());
+  assert!(!HttpConfig::new().tcp_keepalive(ka1).is_empty());
+
+  // merge and merge_all propagate and override all three fields
+  let base = HttpConfig::new().local_address(v4).tcp_nodelay(true).tcp_keepalive(ka1);
+  let empty = HttpConfig::default();
+  let merged_keep = base.merge(&empty);
+  assert_eq!((merged_keep.local_address, merged_keep.tcp_nodelay, merged_keep.tcp_keepalive), (Some(v4), Some(true), Some(ka1)));
+
+  let ov = HttpConfig::new().local_address(v6).tcp_nodelay(false).tcp_keepalive(ka2);
+  let merged = HttpConfig::merge_all([&base, &ov]);
+  assert_eq!((merged.local_address, merged.tcp_nodelay, merged.tcp_keepalive), (Some(v6), Some(false), Some(ka2)));
+
+  // RequestConfig builders and try_clone
+  let req_cfg = RequestConfig::new().local_address(v4).tcp_nodelay(true).tcp_keepalive(ka1);
+  assert_eq!((req_cfg.config.local_address, req_cfg.config.tcp_nodelay, req_cfg.config.tcp_keepalive), (Some(v4), Some(true), Some(ka1)));
+  let cloned = req_cfg.try_clone().unwrap();
+  assert_eq!((cloned.config.local_address, cloned.config.tcp_nodelay, cloned.config.tcp_keepalive), (Some(v4), Some(true), Some(ka1)));
+
+  // Valid configs pass validation
+  validate_http_config(&base).unwrap();
+  validate_http_config(&ov).unwrap();
+
+  // Invalid tcp_keepalive durations / retries fail validation
+  let err_idle = validate_http_config(&HttpConfig::new().tcp_keepalive(TcpKeepaliveConfig::new(Duration::ZERO))).unwrap_err();
+  assert_eq!(err_idle.path, "tcp_keepalive.idle");
+  let err_interval = validate_http_config(&HttpConfig::new().tcp_keepalive(TcpKeepaliveConfig::new(Duration::from_secs(10)).interval(Duration::ZERO))).unwrap_err();
+  assert_eq!(err_interval.path, "tcp_keepalive.interval");
+  let err_retries = validate_http_config(&HttpConfig::new().tcp_keepalive(TcpKeepaliveConfig::new(Duration::from_secs(10)).retries(0))).unwrap_err();
+  assert_eq!(err_retries.path, "tcp_keepalive.retries");
+
+  // Incompatible unix_socket + local_address fails validation
+  let err_uds = validate_http_config(&HttpConfig::new().unix_socket("/tmp/test.sock").local_address(v4)).unwrap_err();
+  assert_eq!(err_uds.path, "unix_socket");
+  assert!(err_uds.message.contains("local_address"), "unexpected message: {}", err_uds.message);
+
+  // Postcard roundtrip
+  assert_eq!(from_postcard_bytes::<HttpConfig>(&to_postcard_bytes(&base).unwrap()).unwrap(), base);
+
+  // JSON + config_schema roundtrip
+  #[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+  {
+    let jv = serde_json::to_value(&base).unwrap();
+    assert!(cordis_http::config_schema().validate(&crate::common::json_to_cv(&jv)).is_ok());
+    let rt: HttpConfig = serde_json::from_value(jv).unwrap();
+    assert_eq!(rt, base);
+  }
+
+  // WasmStubTransport rejects unsupported TCP socket options clearly
+  use futures_util::FutureExt;
+  let url = Url::parse("https://example.test/").unwrap();
+  let mut i1 = FetchInit { method: "GET".into(), ..FetchInit::default() };
+  i1.local_address = Some(v4);
+  let e1 = WasmStubTransport.fetch(url.clone(), i1).now_or_never().unwrap().unwrap_err();
+  assert_eq!(e1.code(), Some(HttpErrorCode::ConfigError));
+  assert!(e1.message().contains("local_address"), "unexpected wasm error: {}", e1.message());
+
+  let mut i2 = FetchInit { method: "GET".into(), ..FetchInit::default() };
+  i2.tcp_nodelay = Some(true);
+  let e2 = WasmStubTransport.fetch(url.clone(), i2).now_or_never().unwrap().unwrap_err();
+  assert_eq!(e2.code(), Some(HttpErrorCode::ConfigError));
+  assert!(e2.message().contains("tcp_nodelay"), "unexpected wasm error: {}", e2.message());
+
+  let mut i3 = FetchInit { method: "GET".into(), ..FetchInit::default() };
+  i3.tcp_keepalive = Some(ka1);
+  let e3 = WasmStubTransport.fetch(url, i3).now_or_never().unwrap().unwrap_err();
+  assert_eq!(e3.code(), Some(HttpErrorCode::ConfigError));
+  assert!(e3.message().contains("tcp_keepalive"), "unexpected wasm error: {}", e3.message());
 }

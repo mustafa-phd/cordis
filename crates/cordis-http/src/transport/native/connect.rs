@@ -1,7 +1,8 @@
 use super::super::proxy_wire::{TlsArg, conn_err, typed_conn_err};
+use super::pool::TcpSocketOptions;
 use crate::error::HttpErrorCode;
 use crate::security::{SSRF_BLOCKED_PREFIX, is_blocked_ip};
-use crate::settings::HttpVersionPolicy;
+use crate::settings::{HttpVersionPolicy, TcpKeepaliveConfig};
 use futures_util::{StreamExt, future, stream::FuturesUnordered};
 use ntex::client::Client;
 use ntex::connect::{Connect, ConnectError};
@@ -102,8 +103,8 @@ where
     }
   }
 }
-pub(super) type PreconnectMap = Rc<RefCell<HashMap<SocketAddr, Vec<(u64, Io<Base>)>>>>;
-pub(super) struct PreconnectGuard(pub(super) PreconnectMap, pub(super) SocketAddr, pub(super) u64);
+pub(super) type PreconnectMap = Rc<RefCell<HashMap<(SocketAddr, TcpSocketOptions), Vec<(u64, Io<Base>)>>>>;
+pub(super) struct PreconnectGuard(pub(super) PreconnectMap, pub(super) (SocketAddr, TcpSocketOptions), pub(super) u64);
 impl Drop for PreconnectGuard {
   fn drop(&mut self) {
     let mut map = self.0.borrow_mut();
@@ -116,6 +117,73 @@ impl Drop for PreconnectGuard {
       }
     }
   }
+}
+pub(super) fn filter_addrs_for_local_address(addrs: &mut Vec<SocketAddr>, local_address: Option<IpAddr>) -> Result<(), String> {
+  if let Some(local_ip) = local_address {
+    addrs.retain(|a| a.is_ipv4() == local_ip.is_ipv4());
+    ensure!(!addrs.is_empty(), format!("no target addresses match local_address {local_ip} address family"));
+  }
+  Ok(())
+}
+fn build_socket2_keepalive(ka: TcpKeepaliveConfig) -> socket2::TcpKeepalive {
+  #[allow(unused_mut)]
+  let mut keepalive = socket2::TcpKeepalive::new().with_time(ka.idle);
+  #[cfg(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "emscripten",
+    target_os = "freebsd",
+    target_os = "fuchsia",
+    target_os = "illumos",
+    target_os = "ios",
+    target_os = "visionos",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "netbsd",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "windows",
+    target_os = "cygwin",
+    target_os = "nuttx",
+    all(target_os = "wasi", not(target_env = "p1")),
+  ))]
+  {
+    if let Some(interval) = ka.interval {
+      keepalive = keepalive.with_interval(interval);
+    }
+    if let Some(retries) = ka.retries {
+      keepalive = keepalive.with_retries(retries);
+    }
+  }
+  keepalive
+}
+pub(super) async fn connect_tcp_with_options(addr: SocketAddr, cfg: SharedCfg, opts: TcpSocketOptions) -> io::Result<Io<Base>> {
+  if opts.is_default() {
+    return ntex::rt::tcp_connect(addr, cfg).await;
+  }
+  if let Some(local_ip) = opts.local_address {
+    ensure!(local_ip.is_ipv4() == addr.is_ipv4(), io::Error::new(io::ErrorKind::InvalidInput, format!("local_address {local_ip} address family does not match target {addr}")));
+  }
+  let domain = match addr {
+    SocketAddr::V4(_) => socket2::Domain::IPV4,
+    SocketAddr::V6(_) => socket2::Domain::IPV6,
+  };
+  let raw = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+  raw.set_nonblocking(true)?;
+  if let Some(local_ip) = opts.local_address {
+    raw.bind(&socket2::SockAddr::from(SocketAddr::new(local_ip, 0)))?;
+  }
+  if let Some(nodelay) = opts.tcp_nodelay {
+    raw.set_tcp_nodelay(nodelay)?;
+  }
+  if let Some(ka) = opts.tcp_keepalive {
+    raw.set_tcp_keepalive(&build_socket2_keepalive(ka))?;
+  }
+  let std_stream: std::net::TcpStream = raw.into();
+  let socket = tokio::net::TcpSocket::from_std_stream(std_stream);
+  let stream = socket.connect(addr).await?;
+  let std_stream = stream.into_std()?;
+  ntex::rt::from_tcp_stream(std_stream, cfg)
 }
 #[derive(Clone)]
 struct TimeoutConnector<S>(S, Option<u64>);
@@ -134,6 +202,7 @@ pub(super) struct HappyEyeballsConnector {
   pub(super) block_private_ips: bool,
   pub(super) allow_loopback: bool,
   pub(super) preconnected: PreconnectMap,
+  pub(super) tcp_opts: TcpSocketOptions,
 }
 impl Service<SharedCfg, Connect<ntex::url::Url>> for HappyEyeballsConnector {
   type Res = Io<Base>;
@@ -163,24 +232,26 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for HappyEyeballsConnector {
         addrs = resolved;
       }
     }
+    filter_addrs_for_local_address(&mut addrs, self.tcp_opts.local_address).map_err(|msg| conn_err(io::ErrorKind::InvalidInput, msg))?;
     if addrs.len() == 1 {
       let addr = addrs[0];
+      let pre_key = (addr, self.tcp_opts);
       let pre = {
         let mut map = self.preconnected.borrow_mut();
-        let item = map.get_mut(&addr).and_then(Vec::pop);
-        if map.get(&addr).is_some_and(Vec::is_empty) {
-          map.remove(&addr);
+        let item = map.get_mut(&pre_key).and_then(Vec::pop);
+        if map.get(&pre_key).is_some_and(Vec::is_empty) {
+          map.remove(&pre_key);
         }
         item
       };
       if let Some((_, io)) = pre {
         return Ok(io);
       }
-      return ntex::rt::tcp_connect(addr, ctx.st().clone()).await.map_err(|e| NtexError::from(ConnectError::Io(e)));
+      return connect_tcp_with_options(addr, ctx.st().clone(), self.tcp_opts).await.map_err(|e| NtexError::from(ConnectError::Io(e)));
     }
     let ordered = interleave_addrs(addrs);
-    let cfg = ctx.st().clone();
-    happy_eyeballs_race(&ordered, HAPPY_EYEBALLS_DELAY, |a| ntex::rt::tcp_connect(a, cfg.clone()), || io::Error::other("no addresses"))
+    let (cfg, tcp_opts) = (ctx.st().clone(), self.tcp_opts);
+    happy_eyeballs_race(&ordered, HAPPY_EYEBALLS_DELAY, |a| connect_tcp_with_options(a, cfg.clone(), tcp_opts), || io::Error::other("no addresses"))
       .await
       .map(|(_, io)| io)
       .map_err(|e| NtexError::from(ConnectError::Io(e)))

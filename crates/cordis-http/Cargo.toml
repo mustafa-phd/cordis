@@ -37,7 +37,8 @@ getrandom = { workspace = true }
 httparse = { workspace = true }
 ntex = { workspace = true, features = ["tokio"] }
 rustls = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
+socket2 = { version = "0.6.7", features = ["all"] }
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
 webpki-roots = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
 

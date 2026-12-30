@@ -162,7 +162,7 @@ pub use security as ssrf;
 pub use security::*;
 pub use settings::{
   DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DECOMPRESSION_RATIO, DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, HttpConfig, HttpVersionPolicy, RedirectAction, RedirectHook, RedirectHop,
-  RedirectMode, RequestConfig, validate_http_config,
+  RedirectMode, RequestConfig, TcpKeepaliveConfig, validate_http_config,
 };
 pub use sse::{DEFAULT_SSE_MAX_EVENT_BYTES, DEFAULT_SSE_MAX_LINE_BYTES, SseConfig, SseEvent, SseStream};
 pub use transport::{FetchFuture, FetchInit, HttpTransport, WasmStubTransport, default_transport};
@@ -192,6 +192,9 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       ("http_version", SchemaType::one_of(["auto", "http1_only", "http2_only", "http2_prior_knowledge"]).optional(), Some("HTTP protocol version selection policy")),
       ("unix_socket", s().optional(), Some("Unix domain socket path for outbound requests")),
       ("resolve_overrides", SchemaType::map(SchemaType::array(s()).build()).optional(), Some("Static hostname-to-SocketAddr DNS overrides")),
+      ("local_address", s().optional(), Some("Local IP address to bind outbound TCP sockets to")),
+      ("tcp_nodelay", SchemaType::boolean().optional(), Some("Enable or disable TCP_NODELAY on outbound TCP sockets")),
+      ("tcp_keepalive", any().optional(), Some("OS-level TCP keepalive probe configuration")),
       ("redirect", SchemaType::one_of(["follow", "error", "manual"]).optional(), None),
     ]
     .into_iter()

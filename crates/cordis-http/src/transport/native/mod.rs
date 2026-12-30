@@ -2,10 +2,10 @@ mod connect;
 mod errors;
 mod pool;
 
-use connect::PreconnectGuard;
 pub use connect::{HAPPY_EYEBALLS_DELAY, happy_eyeballs_race, interleave_addrs};
+use connect::{PreconnectGuard, connect_tcp_with_options, filter_addrs_for_local_address};
 use errors::{classify_client_error, classify_io_error, classify_payload_error, classify_ssrf_error, net_err};
-use pool::{AuthorityKeyRef, AuthorityTargets, ClientPoolKeyRef, PoolKeyBase, WorkerEnv, get_or_build_client};
+use pool::{AuthorityKeyRef, AuthorityTargets, ClientPoolKeyRef, PoolKeyBase, TcpSocketOptions, WorkerEnv, get_or_build_client};
 
 use super::proxy_wire::TlsArg;
 use super::{FetchFuture, FetchInit, HttpTransport};
@@ -14,7 +14,7 @@ use crate::lru::LruCache;
 use crate::security::{DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_blocked_ip};
 #[cfg(feature = "tls")]
 use crate::security::{cached_http_rustls_client_config, cached_http_rustls_client_config_for_version, validated_tls_cache_builds, validated_tls_cache_hits, validated_tls_cache_len};
-use crate::settings::{DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, HttpVersionPolicy, duration_to_ms};
+use crate::settings::{DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, HttpVersionPolicy, TcpKeepaliveConfig, duration_to_ms, validate_tcp_keepalive};
 use crate::{AsciiStr, error::HttpError, error::HttpErrorCode, headers::HttpHeaders, url::sanitize_parsed_url, url::sanitize_parsed_url_owned};
 use cordis_core::AbortSignal;
 use futures_util::{FutureExt, StreamExt, future, stream};
@@ -25,8 +25,8 @@ use ntex::{SharedCfg, time::Millis, time::timeout, util::Bytes as NtexBytes};
 #[cfg(feature = "tls")]
 use rustls::ClientConfig as RustlsClientConfig;
 use std::{
-  cell::Cell, cell::RefCell, collections::HashMap, collections::hash_map::RandomState, future::Future, hash::BuildHasher, hash::Hash, hash::Hasher, io, net::SocketAddr, pin::Pin, rc::Rc, sync::Arc,
-  sync::Mutex, sync::OnceLock, sync::atomic::AtomicBool, sync::atomic::AtomicUsize, sync::atomic::Ordering, thread::JoinHandle, time::Duration, time::Instant,
+  cell::Cell, cell::RefCell, collections::HashMap, collections::hash_map::RandomState, future::Future, hash::BuildHasher, hash::Hash, hash::Hasher, io, net::IpAddr, net::SocketAddr, pin::Pin, rc::Rc,
+  sync::Arc, sync::Mutex, sync::OnceLock, sync::atomic::AtomicBool, sync::atomic::AtomicUsize, sync::atomic::Ordering, thread::JoinHandle, time::Duration, time::Instant,
 };
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use url::Url;
@@ -52,6 +52,9 @@ pub struct NtexTransportConfig {
   pub tls: Option<HttpTlsConfig>,
   pub dns_cache: Option<SsrfDnsCache>,
   pub pin_ttl: Duration,
+  pub local_address: Option<IpAddr>,
+  pub tcp_nodelay: Option<bool>,
+  pub tcp_keepalive: Option<TcpKeepaliveConfig>,
 }
 impl Default for NtexTransportConfig {
   fn default() -> Self {
@@ -66,13 +69,16 @@ impl Default for NtexTransportConfig {
       tls: None,
       dns_cache: None,
       pin_ttl,
+      local_address: None,
+      tcp_nodelay: None,
+      tcp_keepalive: None,
     }
   }
 }
 impl NtexTransportConfig {
   default_new!();
   value_setters!(workers: usize, worker_queue_capacity: usize, max_in_flight_per_worker: usize, pool_limit: usize, pool_idle_timeout: Duration, pool_max_idle_per_host: usize, pin_ttl: Duration);
-  option_setters!(tls: HttpTlsConfig, dns_cache: SsrfDnsCache);
+  option_setters!(tls: HttpTlsConfig, dns_cache: SsrfDnsCache, local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig);
 }
 pub struct NtexHttpTransport {
   cfg: NtexTransportConfig,
@@ -121,6 +127,9 @@ impl NtexHttpTransport {
     Self { cfg, worker_count, workers, handles, next_worker, worker_hasher, closed, shutdown_notify, dns, pin_ttl }
   }
   pub fn with_config(cfg: NtexTransportConfig) -> Result<Self, HttpError> {
+    if let Some(ka) = &cfg.tcp_keepalive {
+      validate_tcp_keepalive(ka).map_err(|(_, msg)| HttpError::config_error(msg))?;
+    }
     #[cfg(not(feature = "tls"))]
     let default_tls = (ensure!(cfg.tls.is_none(), HttpError::config_error("TLS support is disabled; enable the `tls` feature")), None).1;
     #[cfg(feature = "tls")]
@@ -146,6 +155,7 @@ impl NtexHttpTransport {
     for i in 0..self.worker_count {
       let (tx, mut rx) = mpsc::channel::<WorkerCmd>(queue_cap);
       let (dns, max_pool, pin_ttl, pool_idle_timeout, pool_max_idle_per_host) = (self.dns.clone(), self.cfg.pool_limit, self.pin_ttl, self.cfg.pool_idle_timeout, self.cfg.pool_max_idle_per_host);
+      let tcp_opts = TcpSocketOptions { local_address: self.cfg.local_address, tcp_nodelay: self.cfg.tcp_nodelay, tcp_keepalive: self.cfg.tcp_keepalive };
       let (closed, shutdown_notify) = (Arc::clone(&self.closed), Arc::clone(&self.shutdown_notify));
       let h = std::thread::Builder::new()
         .name(format!("cordis-http-{i}"))
@@ -154,7 +164,7 @@ impl NtexHttpTransport {
             let (pool, authority_targets) = (Rc::new(RefCell::new(LruCache::with_capacity(max_pool.max(1)))), Rc::new(RefCell::new(AuthorityTargets::default())));
             let (preconnected, next_ticket) = (Rc::new(RefCell::new(HashMap::new())), Rc::new(Cell::new(0u64)));
             let race_io_cfg = SharedCfg::new("cordis-http-race").add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build();
-            let env = WorkerEnv { pool, authority_targets, preconnected, next_ticket, race_io_cfg, dns, pin_ttl, pool_idle_timeout, pool_max_idle_per_host };
+            let env = WorkerEnv { pool, authority_targets, preconnected, next_ticket, race_io_cfg, dns, pin_ttl, pool_idle_timeout, pool_max_idle_per_host, tcp_opts };
             let sem = Arc::new(Semaphore::new(max_in_flight));
             loop {
               let shut = shutdown_notify.notified();
@@ -361,8 +371,16 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       !(init.http_version == HttpVersionPolicy::Http2PriorKnowledge && init.proxy.is_some() && !is_https),
       HttpError::config_error("http2_prior_knowledge is not supported through non-CONNECT HTTP proxies")
     );
+    let tcp_opts = TcpSocketOptions {
+      local_address: init.local_address.or(env.tcp_opts.local_address),
+      tcp_nodelay: init.tcp_nodelay.or(env.tcp_opts.tcp_nodelay),
+      tcp_keepalive: init.tcp_keepalive.or(env.tcp_opts.tcp_keepalive),
+    };
+    if let Some(ka) = &tcp_opts.tcp_keepalive {
+      validate_tcp_keepalive(ka).map_err(|(_, msg)| HttpError::config_error(msg))?;
+    }
     if let Some(uds) = &init.unix_socket {
-      crate::settings::validate_unix_socket_path(uds, init.proxy.is_some()).map_err(HttpError::config_error)?;
+      crate::settings::validate_unix_socket_path(uds, init.proxy.is_some(), tcp_opts.local_address.is_some()).map_err(HttpError::config_error)?;
       ensure!(
         !(init.block_private_ips && !init.allow_loopback),
         HttpError::policy_denied(format!("{SSRF_BLOCKED_PREFIX} unix_socket is blocked when block_private_ips is enabled without allow_loopback"))
@@ -424,6 +442,7 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       init.allow_loopback,
       connect_timeout,
       if init.block_private_ips { env.dns.generation() } else { 0 },
+      tcp_opts,
     );
     let key_target = init.proxy.as_ref().map(|p| (is_https, p.is_https, AsciiStr(p.host.as_str()), p.port, resolved_proxy_addr, p.auth_digest()));
     let shared_pool_key = ClientPoolKeyRef(base, key_target, None, init.unix_socket.as_deref());
@@ -478,6 +497,11 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       }
     };
     let mut resolved_pinned = resolved_pinned.map(interleave_addrs);
+    if init.proxy.is_none()
+      && let Some(addrs) = resolved_pinned.as_mut()
+    {
+      filter_addrs_for_local_address(addrs, tcp_opts.local_address).map_err(|msg| net_err(&init.method, &sanitize_parsed_url(&url), msg))?;
+    }
     let headers_dl = req_timeout.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
     let remaining_to = || {
       let Some((dl, ms)) = headers_dl.zip(req_timeout) else { return Ok(None) };
@@ -505,7 +529,7 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
         };
         let io_cfg = env.race_io_cfg.clone();
         let (win_addr, io) = run_with_timeout_and_abort(
-          happy_eyeballs_race(addrs, HAPPY_EYEBALLS_DELAY, |a| ntex::rt::tcp_connect(a, io_cfg.clone()), || io::Error::other("no addresses")),
+          happy_eyeballs_race(addrs, HAPPY_EYEBALLS_DELAY, |a| connect_tcp_with_options(a, io_cfg.clone(), tcp_opts), || io::Error::other("no addresses")),
           race_to,
           init.signal.as_ref(),
           &init.method,
@@ -515,8 +539,9 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
         .map_err(|e| classify_io_error(&e, &init.method, &sanitize_parsed_url(&url), connect_timeout))?;
         let ticket = env.next_ticket.get().wrapping_add(1);
         env.next_ticket.set(ticket);
-        env.preconnected.borrow_mut().entry(win_addr).or_default().push((ticket, io));
-        _preconnect_guard = Some(PreconnectGuard(Rc::clone(&env.preconnected), win_addr, ticket));
+        let pre_key = (win_addr, tcp_opts);
+        env.preconnected.borrow_mut().entry(pre_key).or_default().push((ticket, io));
+        _preconnect_guard = Some(PreconnectGuard(Rc::clone(&env.preconnected), pre_key, ticket));
         resolved_pinned = Some(vec![win_addr]);
       }
     }

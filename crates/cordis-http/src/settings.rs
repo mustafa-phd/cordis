@@ -4,7 +4,7 @@ use crate::{body::RequestBody, error::ConfigValidationError, error::HttpError, h
 use crate::{retry::RetryConfig, retry::validate_retry_config, security::ClientIdentity, security::HttpTlsConfig};
 use cordis_core::AbortSignal;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fmt, future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
+use std::{collections::HashMap, fmt, future::Future, net::IpAddr, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 use url::Url;
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_DECOMPRESSION_RATIO: usize = 100;
@@ -29,6 +29,27 @@ pub enum HttpVersionPolicy {
   Http1Only,
   Http2Only,
   Http2PriorKnowledge,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TcpKeepaliveConfig {
+  pub idle: Duration,
+  #[serde(default)]
+  pub interval: Option<Duration>,
+  #[serde(default)]
+  pub retries: Option<u32>,
+}
+impl TcpKeepaliveConfig {
+  pub fn new(idle: Duration) -> Self {
+    Self { idle, interval: None, retries: None }
+  }
+  pub fn interval(mut self, interval: Duration) -> Self {
+    self.interval = Some(interval);
+    self
+  }
+  pub fn retries(mut self, retries: u32) -> Self {
+    self.retries = Some(retries);
+    self
+  }
 }
 #[derive(Debug, Clone)]
 pub struct RedirectHop {
@@ -106,6 +127,12 @@ pub struct HttpConfig {
   pub unix_socket: Option<String>,
   #[serde(default)]
   pub resolve_overrides: HashMap<String, Vec<SocketAddr>>,
+  #[serde(default)]
+  pub local_address: Option<IpAddr>,
+  #[serde(default)]
+  pub tcp_nodelay: Option<bool>,
+  #[serde(default)]
+  pub tcp_keepalive: Option<TcpKeepaliveConfig>,
 }
 impl fmt::Debug for HttpConfig {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -116,6 +143,9 @@ impl fmt::Debug for HttpConfig {
       .field("proxy", &self.proxy)
       .field("http_version", &self.http_version)
       .field("unix_socket", &self.unix_socket)
+      .field("local_address", &self.local_address)
+      .field("tcp_nodelay", &self.tcp_nodelay)
+      .field("tcp_keepalive", &self.tcp_keepalive)
       .finish()
   }
 }
@@ -123,7 +153,7 @@ macro_rules! for_copy_cfg_fields {
   ($m:ident) => {
     $m!(
       timeout, connect_timeout, headers_timeout, body_timeout, redirect, max_redirects, max_body_bytes, auto_decompress, max_decompression_ratio, keep_alive, pool_idle_timeout,
-      pool_max_idle_per_host, block_private_ips, allow_loopback, https_only, http_version
+      pool_max_idle_per_host, block_private_ips, allow_loopback, https_only, http_version, local_address, tcp_nodelay, tcp_keepalive
     )
   };
 }
@@ -141,6 +171,7 @@ impl HttpConfig {
     max_redirects: usize, max_body_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize,
     keep_alive: bool, pool_idle_timeout: u64, pool_max_idle_per_host: usize, retry: RetryConfig, tls: HttpTlsConfig,
     proxy: ProxyConfig, block_private_ips: bool, allow_loopback: bool, https_only: bool, http_version: HttpVersionPolicy,
+    local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig,
   );
   header_patch_builders!(headers);
   effective_getters!(
@@ -240,7 +271,8 @@ impl RequestConfig {
     cfg: [
       timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, max_redirects: usize, max_body_bytes: usize,
       auto_decompress: bool, max_decompression_ratio: usize, pool_idle_timeout: u64, pool_max_idle_per_host: usize,
-      retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig, http_version: HttpVersionPolicy
+      retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig, http_version: HttpVersionPolicy,
+      local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig
     ];
     own: [signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook];
     dual: [redirect: RedirectMode, block_private_ips: bool, allow_loopback: bool];
@@ -287,10 +319,17 @@ impl RequestConfig {
     (self.params.extend(url::form_urlencoded::parse(qs.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned()))), Ok(self)).1
   }
 }
-pub(crate) fn validate_unix_socket_path(uds: &str, has_proxy: bool) -> Result<(), &'static str> {
+pub(crate) fn validate_tcp_keepalive(ka: &TcpKeepaliveConfig) -> Result<(), (&'static str, &'static str)> {
+  ensure!(!ka.idle.is_zero(), ("tcp_keepalive.idle", "tcp_keepalive idle duration must be greater than zero"));
+  ensure!(ka.interval.is_none_or(|d| !d.is_zero()), ("tcp_keepalive.interval", "tcp_keepalive interval duration must be greater than zero"));
+  ensure!(ka.retries != Some(0), ("tcp_keepalive.retries", "tcp_keepalive retries must be greater than zero"));
+  Ok(())
+}
+pub(crate) fn validate_unix_socket_path(uds: &str, has_proxy: bool, has_local_address: bool) -> Result<(), &'static str> {
   ensure!(!uds.is_empty(), "unix_socket path must not be empty");
   ensure!(memchr::memchr(0, uds.as_bytes()).is_none(), "unix_socket path must not contain NUL bytes");
   ensure!(!has_proxy, "unix_socket cannot be combined with proxy");
+  ensure!(!has_local_address, "unix_socket cannot be combined with local_address");
   #[cfg(not(unix))]
   return Err("unix_socket is only supported on Unix platforms");
   #[cfg(unix)]
@@ -302,13 +341,16 @@ pub(crate) fn validate_http_config_full(config: &HttpConfig) -> Result<(Option<U
     config.base_url.as_deref().map(|b| Url::parse(b).ok().filter(|u| matches!(u.scheme(), "http" | "https")).ok_or_else(|| ve("base_url".into(), "must be a valid http/https URL"))).transpose()?;
   config.headers.validate_for_overlay().map_err(|(name, msg)| ve(format!("headers.{name}"), msg))?;
   config.retry.as_ref().map_or(Ok(()), validate_retry_config)?;
+  if let Some(ka) = &config.tcp_keepalive {
+    validate_tcp_keepalive(ka).map_err(|(path, msg)| ve(path.into(), msg))?;
+  }
   config.resolve_overrides.iter().try_for_each(|(host, addrs)| {
     ensure!(!host.trim().is_empty(), ve("resolve_overrides".into(), "resolve override hostname must not be empty"));
     (ensure!(!addrs.is_empty(), ve(format!("resolve_overrides.{host}"), "resolve override address list must not be empty")), Ok(())).1
   })?;
   let compiled_proxy = config.proxy.as_ref().map(CompiledProxy::compile).transpose()?;
   if let Some(uds) = &config.unix_socket {
-    validate_unix_socket_path(uds, config.proxy.is_some()).map_err(|msg| ve("unix_socket".into(), msg))?;
+    validate_unix_socket_path(uds, config.proxy.is_some(), config.local_address.is_some()).map_err(|msg| ve("unix_socket".into(), msg))?;
   }
   if let Some(tls) = &config.tls {
     tls.validate_version_bounds().map_err(|m| ve("tls".into(), m))?;
