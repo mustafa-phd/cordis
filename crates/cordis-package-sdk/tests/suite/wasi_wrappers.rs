@@ -207,14 +207,11 @@ fn wasi_http_router_empty_segment_resolution_and_empty_wildcard_tail() {
   }
 }
 #[test]
-fn wire_encode_into_bounded_reuses_caller_buffer() {
-  use cordis_package_sdk::codec::{DEFAULT_MAX_WIRE_PAYLOAD_BYTES, decode, encode_into_bounded};
-  let mut buf = Vec::with_capacity(256);
-  let (initial_ptr, initial_cap) = (buf.as_ptr(), buf.capacity());
+fn wire_encode_bounded_roundtrips_items() {
+  use cordis_package_sdk::codec::{DEFAULT_MAX_WIRE_PAYLOAD_BYTES, decode, encode_bounded};
   for i in 0..16u64 {
     let item = ItemDto { id: i, label: format!("item-{i}") };
-    encode_into_bounded(&item, &mut buf, DEFAULT_MAX_WIRE_PAYLOAD_BYTES).expect("encode_into_bounded");
-    assert_eq!((buf.as_ptr(), buf.capacity()), (initial_ptr, initial_cap));
+    let buf = encode_bounded(&item, DEFAULT_MAX_WIRE_PAYLOAD_BYTES).expect("encode_bounded");
     assert_eq!(decode::<ItemDto>(&buf).expect("decode"), item);
   }
 }

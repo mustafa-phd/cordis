@@ -38,16 +38,6 @@ impl RequestParts {
   }
 
   #[inline]
-  pub fn method(&self) -> &Method {
-    &self.method
-  }
-
-  #[inline]
-  pub fn path_with_query(&self) -> &str {
-    &self.path_with_query
-  }
-
-  #[inline]
   pub fn path(&self) -> &str {
     self.path_with_query.split_once('?').map_or(self.path_with_query.as_str(), |(p, _)| p)
   }
@@ -58,38 +48,8 @@ impl RequestParts {
   }
 
   #[inline]
-  pub fn scheme(&self) -> Option<&Scheme> {
-    self.scheme.as_ref()
-  }
-
-  #[inline]
-  pub fn authority(&self) -> Option<&str> {
-    self.authority.as_deref()
-  }
-
-  #[inline]
-  pub fn headers(&self) -> &HttpHeaders {
-    &self.headers
-  }
-
-  #[inline]
   pub fn header_value(&self, name: &str) -> Option<&str> {
     self.headers.get(name)
-  }
-
-  #[inline]
-  pub fn extensions(&self) -> &Extensions {
-    &self.extensions
-  }
-
-  #[inline]
-  pub fn extensions_mut(&mut self) -> &mut Extensions {
-    &mut self.extensions
-  }
-
-  #[inline]
-  pub fn params(&self) -> &RouteParams {
-    &self.params
   }
 }
 
@@ -481,37 +441,23 @@ impl<'a> PathDeserializer<'a> {
   }
 }
 
+macro_rules! path_delegate_single {
+  ($($de_fn:ident),+ $(,)?) => {
+    $(
+      fn $de_fn<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        PathValueDeserializer(self.single()?).$de_fn(visitor)
+      }
+    )+
+  };
+}
+
 impl<'de> de::Deserializer<'de> for PathDeserializer<'de> {
   type Error = PathDeError;
 
-  fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-    visitor.visit_borrowed_str(self.single()?)
-  }
-
-  path_parse_primitives!(self, self.single();
-    deserialize_bool => visit_bool(bool),
-    deserialize_i8 => visit_i8(i8),
-    deserialize_i16 => visit_i16(i16),
-    deserialize_i32 => visit_i32(i32),
-    deserialize_i64 => visit_i64(i64),
-    deserialize_i128 => visit_i128(i128),
-    deserialize_u8 => visit_u8(u8),
-    deserialize_u16 => visit_u16(u16),
-    deserialize_u32 => visit_u32(u32),
-    deserialize_u64 => visit_u64(u64),
-    deserialize_u128 => visit_u128(u128),
-    deserialize_f32 => visit_f32(f32),
-    deserialize_f64 => visit_f64(f64),
-    deserialize_char => visit_char(char),
+  path_delegate_single!(
+    deserialize_any, deserialize_bool, deserialize_i8, deserialize_i16, deserialize_i32, deserialize_i64, deserialize_i128, deserialize_u8, deserialize_u16, deserialize_u32, deserialize_u64,
+    deserialize_u128, deserialize_f32, deserialize_f64, deserialize_char, deserialize_str, deserialize_string
   );
-
-  fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-    visitor.visit_borrowed_str(self.single()?)
-  }
-
-  fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-    visitor.visit_borrowed_str(self.single()?)
-  }
 
   fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
     match self.params.len() {

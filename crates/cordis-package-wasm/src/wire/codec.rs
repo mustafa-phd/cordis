@@ -5,8 +5,6 @@ pub use postcard::Error as PostcardError;
 use serde::{Serialize, de::DeserializeOwned};
 pub const DEFAULT_MAX_WIRE_PAYLOAD_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_MAX_WIRE_DEPTH: usize = 128;
-#[doc(hidden)]
-pub const INITIAL_ENCODE_CAPACITY: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuestError {
   Postcard(postcard::Error),
@@ -56,18 +54,6 @@ impl From<GuestError> for String {
     format!("{err}")
   }
 }
-#[doc(hidden)]
-#[inline]
-pub fn encode_into_bounded<T: Serialize + ?Sized>(value: &T, buf: &mut Vec<u8>, max_bytes: usize) -> Result<(), GuestError> {
-  buf.clear();
-  if buf.capacity() == 0 {
-    let initial = INITIAL_ENCODE_CAPACITY.min(max_bytes);
-    if initial > 0 {
-      buf.reserve_exact(initial);
-    }
-  }
-  cordis_integrity::codec::encode_postcard_into_bounded(value, buf, max_bytes).map_err(GuestError::from)
-}
 /// Encodes `value` into a `postcard` binary frame bounded by `max_bytes`.
 ///
 /// ```
@@ -83,8 +69,8 @@ pub fn encode_into_bounded<T: Serialize + ?Sized>(value: &T, buf: &mut Vec<u8>, 
 /// ```
 #[inline]
 pub fn encode_bounded<T: Serialize + ?Sized>(value: &T, max_bytes: usize) -> Result<Vec<u8>, GuestError> {
-  let mut buf = Vec::new();
-  encode_into_bounded(value, &mut buf, max_bytes)?;
+  let mut buf = Vec::with_capacity(64usize.min(max_bytes));
+  cordis_integrity::codec::encode_postcard_into_bounded(value, &mut buf, max_bytes).map_err(GuestError::from)?;
   Ok(buf)
 }
 /// Zero-copy bounded decoder for borrowed postcard structs.

@@ -707,7 +707,7 @@ async fn strict_manifest_trust_revocation_blake3_and_oversized_compile_bounds() 
   let allow_loader = default_loader();
   let c_fresh = compile_bytes(&allow_loader, "blake3-plugin", wasm.clone(), CompileOptions::default()).await.unwrap();
   let c_cached = compile_bytes(&allow_loader, "blake3-plugin", wasm.clone(), CompileOptions::default()).await.unwrap();
-  assert!(allow_loader.compile_count() == 1 && c_cached.digest() == c_fresh.digest());
+  assert!(allow_loader.cached_component_count() == 1 && c_cached.digest() == c_fresh.digest());
   let hex = digest.to_hex();
   for c in [c_fresh, c_cached] {
     assert!(matches!(
@@ -737,7 +737,7 @@ async fn strict_manifest_trust_revocation_blake3_and_oversized_compile_bounds() 
     assert_eq!((err.stage(), err.plugin_name()), (Some(WasmLifecycleStage::Compile), Some(name)));
     assert!(matches!(err, WasmHostError::Plugin { source, .. } if matches!(*source, WasmHostError::PayloadTooLarge { actual_bytes, max_bytes } if actual_bytes == big.len() && max_bytes == max_b)));
   }
-  assert_eq!((tiny_loader.compile_count(), tiny_loader.ledger_len()), (0, 0));
+  assert_eq!((tiny_loader.cached_component_count(), tiny_loader.ledger_len()), (0, 0));
   let fit_loader = permissive_loader(WasmResourceLimits { max_wasm_module_bytes: wasm.len(), ..Default::default() });
   assert!(compile_bytes(&fit_loader, "exact-fit", wasm, CompileOptions::default()).await.is_ok());
 }
