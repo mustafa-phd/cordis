@@ -17,10 +17,8 @@ use error::transport_err;
 pub use error::{DnsErrorPayload, ErrorCode, FieldSizePayload, HttpError, TlsAlertReceivedPayload};
 pub use extensions::Extensions;
 pub use extract::{
-  Extension, ExtractionRejection, FromRef, FromRequest, FromRequestParts, Handler, Headers, MiddlewareFn, Path, Postcard, RequestParts, State, StreamingHandler, from_fn_with_state, typed,
+  Extension, ExtractionRejection, Form, FromRef, FromRequest, FromRequestParts, Handler, Headers, MiddlewareFn, Path, Postcard, Query, RequestParts, State, StreamingHandler, from_fn_with_state, typed,
 };
-#[cfg(feature = "std")]
-pub use extract::{Form, Query};
 pub use router::{
   RouteHandler, RouteMiddleware, RouteNext, RouteParams, Router, StatefulRouteHandler, StatefulRouteMiddleware, StatefulRouteNext, StatefulStreamingRouteHandler, StatefulStreamingRouteMiddleware,
   StatefulStreamingRouteNext, StreamingRouteHandler, StreamingRouteMiddleware, StreamingRouteNext, StreamingRouter,
@@ -38,10 +36,8 @@ pub use transport::{
   start_request, start_request_with_options, start_streaming_request, wait_all, wait_any,
 };
 use transport::{validate_head, validate_headers};
-#[cfg(feature = "std")]
-use urlencoded::validate_urlencoded_input;
 pub use urlencoded::{MAX_URLENCODED_BYTES, MAX_URLENCODED_PAIRS};
-use urlencoded::{encode_urlencoded_pairs, parse_urlencoded_pairs};
+use urlencoded::{encode_urlencoded_pairs, from_urlencoded_bytes, parse_urlencoded_pairs, to_urlencoded_string};
 pub const DEFAULT_MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const TEXT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 pub const HTML_CONTENT_TYPE: &str = "text/html; charset=utf-8";
@@ -260,22 +256,16 @@ impl<B> Request<B> {
   pub fn query_params<'a>(&'a self, key: &'a str) -> Result<impl Iterator<Item = Cow<'a, str>>, HttpError> {
     Ok(self.query_pairs()?.filter_map(move |(k, v)| (k == key).then_some(v)))
   }
-  #[cfg(feature = "std")]
   pub fn query_as<T: DeserializeOwned>(&self) -> Result<T, HttpError> {
-    let raw = self.query().unwrap_or("");
-    validate_urlencoded_input(raw.as_bytes())?;
-    serde_urlencoded::from_str(raw).map_err(|e| HttpError::UrlEncoded(e.to_string()))
+    from_urlencoded_bytes(self.query().unwrap_or("").as_bytes())
   }
 }
 impl<B: AsRef<[u8]>> Request<B> {
   pub fn form_pairs(&self) -> Result<impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)>, HttpError> {
     parse_urlencoded_pairs(self.body.as_ref())
   }
-  #[cfg(feature = "std")]
   pub fn form<T: DeserializeOwned>(&self) -> Result<T, HttpError> {
-    let raw = self.body.as_ref();
-    validate_urlencoded_input(raw)?;
-    serde_urlencoded::from_bytes(raw).map_err(|e| HttpError::UrlEncoded(e.to_string()))
+    from_urlencoded_bytes(self.body.as_ref())
   }
 }
 macro_rules! impl_method_constructors {
@@ -314,11 +304,8 @@ impl Request {
   {
     Ok(self.body_with_ct(FORM_CONTENT_TYPE, encode_urlencoded_pairs(pairs)?.into_bytes()))
   }
-  #[cfg(feature = "std")]
   pub fn body_form<T: Serialize + ?Sized>(self, value: &T) -> Result<Self, HttpError> {
-    let encoded = serde_urlencoded::to_string(value).map_err(|e| HttpError::UrlEncoded(e.to_string()))?;
-    validate_urlencoded_input(encoded.as_bytes())?;
-    Ok(self.body_with_ct(FORM_CONTENT_TYPE, encoded.into_bytes()))
+    Ok(self.body_with_ct(FORM_CONTENT_TYPE, to_urlencoded_string(value)?.into_bytes()))
   }
   impl_method_constructors!(get => Get, head => Head, post => Post, put => Put, patch => Patch, delete => Delete, options => Options);
   impl_http_body_methods!(text, postcard, json);
