@@ -1,7 +1,7 @@
 import { defineConfig } from 'oxlint'
 
 export default defineConfig({
-  ignorePatterns: ['packages/**'],
+  ignorePatterns: ['packages/**', 'rusts/**'],
   plugins: ['typescript', 'import', 'node', 'promise'],
   categories: {
     correctness: 'error',
