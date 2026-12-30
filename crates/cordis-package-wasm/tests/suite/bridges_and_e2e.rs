@@ -2936,7 +2936,7 @@ async fn ssr_template_helper_capability_scoping_async_handoff_reentrancy_and_slo
   use cordis_package_wasm::wire::services::SERVICE_SSR;
   use cordis_package_wasm::wire::services::ssr::{
     FragmentBody, HtmlNode, RegisterSlotProviderRequest, RegisterTemplateHelperRequest, RegisterTemplateHelperResponse, RenderFragmentRequest, RenderFragmentResponse, RenderTemplateRequest,
-    SlotProviderSource, TemplateValue, UnregisterTemplateHelperRequest, UnregisterTemplateHelperResponse,
+    RenderTemplateResponse, SlotProviderSource, TemplateValue, UnregisterTemplateHelperRequest, UnregisterTemplateHelperResponse,
   };
   use cordis_template::TemplateService;
 
@@ -2977,12 +2977,19 @@ async fn ssr_template_helper_capability_scoping_async_handoff_reentrancy_and_slo
   assert!(tpl_svc.has_scoped_host_fn("tenant_a", "greet"));
   assert!(!tpl_svc.has_host_fn("greet"));
 
-  // Direct sync scoped TemplateService render on an async multi-threaded Tokio worker must NOT panic!
+  // Render via render_template RPC (which runs on spawn_blocking with BlockingRenderGuard) succeeds on multi-thread runtime.
+  let host_caller = WasmRpcCallerContext::host().with_context(ctx.clone());
+  let rpc_props = encode_postcard(&std::collections::HashMap::from([("name".to_owned(), TemplateValue::String("world".into()))])).unwrap();
+  let rpc_rendered: RenderTemplateResponse =
+    rpc_call(&rpc, &host_caller, "render_template", &RenderTemplateRequest { template_id: "page.cordis".into(), props: rpc_props }).await.expect("render_template RPC with WASM helper must succeed");
+  assert_eq!(rpc_rendered.html, "<p>HELLO_ASYNC</p>");
+
+  // Direct sync scoped TemplateService render on an async Tokio worker without BlockingRenderGuard must fail fast without panicking.
   let scoped_tpl = ctx.get_service::<TemplateService>().unwrap();
   let props = std::collections::HashMap::from([("name".to_owned(), TemplateValue::String("world".into()))]);
-  let rendered =
-    TemplateService::call_with_cancel(&scoped_tpl, cordis_template::TemplateRequest { path: "page.cordis".into(), props }, None).expect("async worker render with WASM helper must succeed");
-  assert_eq!(rendered.html, "<p>HELLO_ASYNC</p>");
+  let sync_err = TemplateService::call_with_cancel(&scoped_tpl, cordis_template::TemplateRequest { path: "page.cordis".into(), props }, None)
+    .expect_err("direct sync render on Tokio async worker without BlockingRenderGuard must fail fast");
+  assert!(sync_err.to_string().contains("Tokio async worker"), "expected Tokio async worker error, got: {sync_err}");
   fiber_greet.dispose().await.unwrap();
   assert!(!tpl_svc.has_scoped_host_fn("tenant_a", "greet"));
 
@@ -3205,19 +3212,24 @@ async fn ssr_template_helper_current_thread_blocking_context_and_stack_isolation
   let fiber_greet = ctx.use_component_with(comp_greet, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(fiber_greet.settle().await, FiberSnapshot::Active);
 
-  // 1. Host spawn_blocking render with zero active RPC renders must succeed on current_thread runtime.
+  // 1. render_template RPC and non-Tokio OS thread render with zero active RPC renders must succeed on current_thread runtime.
   let scoped_tpl = ctx.get_service::<TemplateService>().unwrap();
+  let host_caller = WasmRpcCallerContext::host().with_context(ctx.clone());
+  let rpc_res: RenderTemplateResponse = rpc_call(&rpc, &host_caller, "render_template", &RenderTemplateRequest { template_id: "page.cordis".into(), props: Vec::new() })
+    .await
+    .expect("render_template RPC on current_thread runtime must succeed");
+  assert_eq!(rpc_res.html, "<p>HELLO_CT</p>");
   let scoped_bg = scoped_tpl.clone();
-  let bg_res =
-    tokio::task::spawn_blocking(move || TemplateService::call_with_cancel(&scoped_bg, cordis_template::TemplateRequest { path: "page.cordis".into(), props: std::collections::HashMap::new() }, None))
-      .await
-      .unwrap()
-      .expect("host spawn_blocking render must succeed");
+  let (tx, rx) = tokio::sync::oneshot::channel();
+  std::thread::spawn(move || {
+    let res = TemplateService::call_with_cancel(&scoped_bg, cordis_template::TemplateRequest { path: "page.cordis".into(), props: std::collections::HashMap::new() }, None);
+    let _ = tx.send(res);
+  });
+  let bg_res = rx.await.unwrap().expect("non-Tokio OS thread render must succeed");
   assert_eq!(bg_res.html, "<p>HELLO_CT</p>");
 
   // 2. While a render_template RPC is actively running on a blocking thread, a direct synchronous
   //    scoped TemplateService render on the current_thread runtime thread must return a clean error without panicking.
-  let host_caller = WasmRpcCallerContext::host().with_context(ctx.clone());
   let rpc_slow = Arc::clone(&rpc);
   let slow_task =
     tokio::spawn(
@@ -3232,7 +3244,7 @@ async fn ssr_template_helper_current_thread_blocking_context_and_stack_isolation
 
   let sync_err = TemplateService::call_with_cancel(&scoped_tpl, cordis_template::TemplateRequest { path: "page.cordis".into(), props: std::collections::HashMap::new() }, None)
     .expect_err("sync render on current_thread runtime thread must return clean error, not panic");
-  assert!(sync_err.to_string().contains("current-thread"), "expected current-thread error, got: {sync_err}");
+  assert!(sync_err.to_string().contains("Tokio async worker"), "expected Tokio async worker error, got: {sync_err}");
 
   let release_wait = tokio::task::spawn_blocking({
     let release = Arc::clone(&release);

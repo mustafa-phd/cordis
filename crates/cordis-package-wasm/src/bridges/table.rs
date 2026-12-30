@@ -299,7 +299,6 @@ impl<T> DeadlineBridgeTable<T> {
 }
 #[cfg(feature = "bridge-timer")]
 pub(super) use crate::stores::MAX_DURATION_MS;
-pub(super) use cordis_integrity::postcard_varint_len;
 pub(super) struct BridgeQuotaReservation<S, T, A: Fn(&mut S) -> &mut DeadlineBridgeTable<T>, L: BridgeLock<State = S> = RwLock<S>> {
   registry: Arc<L>,
   owner: Option<u64>,

@@ -2816,3 +2816,317 @@ async fn wasi_sockets_runtime_enforces_cidr_port_range_wildcard_port_and_wildcar
   dh.call_event("go", vec![]).await.expect("wildcard DNS policy must allow subdomains and deny apex/other");
   df.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn wasi_sockets_tcp_accept_enforces_bind_and_peer_ip_policy() {
+  use cordis_package_wasm::WasmRpcService;
+  use std::sync::{Arc, Mutex};
+  use tokio::net::TcpStream;
+
+  // Real WASI 0.2 component that:
+  // - topic 'l': binds 127.0.0.1:0, listens, notifies host of bound port via cordis host RPC,
+  //   waits for a connection, calls tcp-socket.accept, reads 4 bytes ("ping"), writes 4 bytes ("pong").
+  // - topic 'w': binds 0.0.0.0:0, listens, notifies host of bound port via cordis host RPC,
+  //   waits for a loopback connection, calls tcp-socket.accept and asserts Err(AccessDenied = 1).
+  let tcp_accept_wat = r#"
+    (component
+      (import "cordis:plugin/host@1.0.0" (instance $host
+        (export "call" (func (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+      ))
+      (import "wasi:io/error@0.2.0" (instance $ioerr
+        (export "error" (type (sub resource)))
+      ))
+      (alias export $ioerr "error" (type $io_error))
+      (import "wasi:io/poll@0.2.0" (instance $poll
+        (export "pollable" (type $p (sub resource)))
+        (export "[method]pollable.block" (func (param "self" (borrow $p))))
+      ))
+      (alias export $poll "pollable" (type $pollable))
+      (import "wasi:io/streams@0.2.0" (instance $streams
+        (alias outer 1 $io_error (type $se_err))
+        (type $serr_def (variant (case "last-operation-failed" (own $se_err)) (case "closed")))
+        (export "stream-error" (type $serr (eq $serr_def)))
+        (export "input-stream" (type $in (sub resource)))
+        (export "output-stream" (type $out (sub resource)))
+        (export "[method]input-stream.blocking-read" (func (param "self" (borrow $in)) (param "len" u64) (result (result (list u8) (error $serr)))))
+        (export "[method]output-stream.blocking-write-and-flush" (func (param "self" (borrow $out)) (param "contents" (list u8)) (result (result (error $serr)))))
+      ))
+      (alias export $streams "input-stream" (type $in_stream))
+      (alias export $streams "output-stream" (type $out_stream))
+      (import "wasi:sockets/network@0.2.0" (instance $net
+        (export "network" (type (sub resource)))
+        (type $net_err_def (enum "unknown" "access-denied" "not-supported" "invalid-argument" "out-of-memory" "timeout" "concurrency-conflict" "not-in-progress" "would-block" "invalid-state" "new-socket-limit" "address-not-bindable" "address-in-use" "remote-unreachable" "connection-refused" "connection-reset" "connection-aborted" "datagram-too-large" "name-unresolvable" "temporary-resolver-failure" "permanent-resolver-failure"))
+        (export "error-code" (type (eq $net_err_def)))
+        (type $af_def (enum "ipv4" "ipv6"))
+        (export "ip-address-family" (type (eq $af_def)))
+        (type $v4sa_def (record (field "port" u16) (field "address" (tuple u8 u8 u8 u8))))
+        (export "ipv4-socket-address" (type $v4sa (eq $v4sa_def)))
+        (type $v6sa_def (record (field "port" u16) (field "flow-info" u32) (field "address" (tuple u16 u16 u16 u16 u16 u16 u16 u16)) (field "scope-id" u32)))
+        (export "ipv6-socket-address" (type $v6sa (eq $v6sa_def)))
+        (type $ipsa_def (variant (case "ipv4" $v4sa) (case "ipv6" $v6sa)))
+        (export "ip-socket-address" (type (eq $ipsa_def)))
+      ))
+      (alias export $net "network" (type $network))
+      (alias export $net "error-code" (type $net_err))
+      (alias export $net "ip-address-family" (type $af))
+      (alias export $net "ip-socket-address" (type $ipsa))
+      (import "wasi:sockets/instance-network@0.2.0" (instance $inet
+        (alias outer 1 $network (type $nw))
+        (export "instance-network" (func (result (own $nw))))
+      ))
+      (import "wasi:sockets/tcp@0.2.0" (instance $tcp
+        (alias outer 1 $pollable (type $tp))
+        (alias outer 1 $in_stream (type $tin))
+        (alias outer 1 $out_stream (type $tout))
+        (alias outer 1 $network (type $tnw))
+        (alias outer 1 $net_err (type $terr))
+        (alias outer 1 $ipsa (type $tipsa))
+        (export "tcp-socket" (type $ts (sub resource)))
+        (export "[method]tcp-socket.start-bind" (func (param "self" (borrow $ts)) (param "network" (borrow $tnw)) (param "local-address" $tipsa) (result (result (error $terr)))))
+        (export "[method]tcp-socket.finish-bind" (func (param "self" (borrow $ts)) (result (result (error $terr)))))
+        (export "[method]tcp-socket.start-listen" (func (param "self" (borrow $ts)) (result (result (error $terr)))))
+        (export "[method]tcp-socket.finish-listen" (func (param "self" (borrow $ts)) (result (result (error $terr)))))
+        (export "[method]tcp-socket.accept" (func (param "self" (borrow $ts)) (result (result (tuple (own $ts) (own $tin) (own $tout)) (error $terr)))))
+        (export "[method]tcp-socket.local-address" (func (param "self" (borrow $ts)) (result (result $tipsa (error $terr)))))
+        (export "[method]tcp-socket.subscribe" (func (param "self" (borrow $ts)) (result (own $tp))))
+      ))
+      (alias export $tcp "tcp-socket" (type $tcp_sock))
+      (import "wasi:sockets/tcp-create-socket@0.2.0" (instance $tc
+        (alias outer 1 $af (type $taf))
+        (alias outer 1 $tcp_sock (type $tcs))
+        (alias outer 1 $net_err (type $tcerr))
+        (export "create-tcp-socket" (func (param "address-family" $taf) (result (result (own $tcs) (error $tcerr)))))
+      ))
+      (core module $mem_mod
+        (memory (export "memory") 2)
+        (global $bump (mut i32) (i32.const 8192))
+        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+          (local $p i32) (local.set $p (global.get $bump))
+          (global.set $bump (i32.add (local.get $p) (local.get 3)))
+          (local.get $p))
+        (data (i32.const 512) "tcp_notify")
+        (data (i32.const 544) "ready")
+        (data (i32.const 576) "pong")
+      )
+      (core instance $mem_inst (instantiate $mem_mod))
+      (alias core export $mem_inst "memory" (core memory $mem))
+      (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+      (alias export $host "call" (func $hc_fn))
+      (alias export $poll "[method]pollable.block" (func $pblock_fn))
+      (alias export $streams "[method]input-stream.blocking-read" (func $read_fn))
+      (alias export $streams "[method]output-stream.blocking-write-and-flush" (func $write_fn))
+      (alias export $inet "instance-network" (func $inet_fn))
+      (alias export $tc "create-tcp-socket" (func $tc_fn))
+      (alias export $tcp "[method]tcp-socket.start-bind" (func $sb_fn))
+      (alias export $tcp "[method]tcp-socket.finish-bind" (func $fb_fn))
+      (alias export $tcp "[method]tcp-socket.start-listen" (func $sl_fn))
+      (alias export $tcp "[method]tcp-socket.finish-listen" (func $fl_fn))
+      (alias export $tcp "[method]tcp-socket.accept" (func $acc_fn))
+      (alias export $tcp "[method]tcp-socket.local-address" (func $la_fn))
+      (alias export $tcp "[method]tcp-socket.subscribe" (func $sub_fn))
+      (core func $f_hc (canon lower (func $hc_fn) (memory $mem) (realloc $realloc)))
+      (core func $f_pblock (canon lower (func $pblock_fn)))
+      (core func $f_read (canon lower (func $read_fn) (memory $mem) (realloc $realloc)))
+      (core func $f_write (canon lower (func $write_fn) (memory $mem) (realloc $realloc)))
+      (core func $f_inet (canon lower (func $inet_fn)))
+      (core func $f_tc (canon lower (func $tc_fn) (memory $mem)))
+      (core func $f_sb (canon lower (func $sb_fn) (memory $mem)))
+      (core func $f_fb (canon lower (func $fb_fn) (memory $mem)))
+      (core func $f_sl (canon lower (func $sl_fn) (memory $mem)))
+      (core func $f_fl (canon lower (func $fl_fn) (memory $mem)))
+      (core func $f_acc (canon lower (func $acc_fn) (memory $mem)))
+      (core func $f_la (canon lower (func $la_fn) (memory $mem)))
+      (core func $f_sub (canon lower (func $sub_fn)))
+      (core module $m
+        (import "env" "memory" (memory 2))
+        (import "h" "hc" (func $hc (param i32 i32 i32 i32 i32 i32 i32)))
+        (import "s" "pblock" (func $pblock (param i32)))
+        (import "s" "read" (func $read (param i32 i64 i32)))
+        (import "s" "write" (func $write (param i32 i32 i32 i32)))
+        (import "s" "inet" (func $inet (result i32)))
+        (import "s" "tc" (func $tc (param i32 i32)))
+        (import "s" "sb" (func $sb (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+        (import "s" "fb" (func $fb (param i32 i32)))
+        (import "s" "sl" (func $sl (param i32 i32)))
+        (import "s" "fl" (func $fl (param i32 i32)))
+        (import "s" "acc" (func $acc (param i32 i32)))
+        (import "s" "la" (func $la (param i32 i32)))
+        (import "s" "sub" (func $sub (param i32) (result i32)))
+        (func (export "apply") (param i32 i32) (result i32) (i32.const 0))
+        (func (export "dispose"))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+          (local $mode i32) (local $net i32) (local $sock i32) (local $port i32)
+          (local $in_s i32) (local $out_s i32) (local $buf_ptr i32) (local $buf_len i32)
+          (local.set $mode (i32.load8_u (local.get 0)))
+          (local.set $net (call $inet))
+          ;; Create IPv4 TCP socket
+          (call $tc (i32.const 0) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          (local.set $sock (i32.load (i32.const 1028)))
+          ;; Bind: 'l' (108) -> 127.0.0.1:0, 'w' (119) -> 0.0.0.0:0
+          (if (i32.eq (local.get $mode) (i32.const 108))
+            (then
+              (call $sb (local.get $sock) (local.get $net) (i32.const 0) (i32.const 0) (i32.const 127) (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1024))
+            )
+            (else
+              (call $sb (local.get $sock) (local.get $net) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1024))
+            )
+          )
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          (call $pblock (call $sub (local.get $sock)))
+          (call $fb (local.get $sock) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          ;; Listen
+          (call $sl (local.get $sock) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          (call $pblock (call $sub (local.get $sock)))
+          (call $fl (local.get $sock) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          ;; Query local-address to obtain OS-assigned port (offset 1032 in result<ip-socket-address, error-code>)
+          (call $la (local.get $sock) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          (local.set $port (i32.load16_u (i32.const 1032)))
+          (if (i32.eq (local.get $port) (i32.const 0)) (then (unreachable)))
+          ;; Notify host via RPC with 2-byte little-endian port
+          (i32.store16 (i32.const 2048) (local.get $port))
+          (call $hc (i32.const 512) (i32.const 10) (i32.const 544) (i32.const 5) (i32.const 2048) (i32.const 2) (i32.const 2064))
+          (if (i32.ne (i32.load8_u (i32.const 2064)) (i32.const 0)) (then (unreachable)))
+          ;; Mode 'w' (119): host already connected (or was reset) before ready RPC returned;
+          ;; call accept directly (non-blocking) and assert it does NOT succeed (tag == 1: WouldBlock or AccessDenied).
+          (if (i32.eq (local.get $mode) (i32.const 119))
+            (then
+              (call $acc (local.get $sock) (i32.const 1024))
+              (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 1)) (then (unreachable)))
+              (return (i32.const 0))
+            )
+          )
+          ;; Mode 'l' (108): Poll + accept loop (retrying on WouldBlock = 8)
+          (block $done
+            (loop $wait
+              (call $pblock (call $sub (local.get $sock)))
+              (call $acc (local.get $sock) (i32.const 1024))
+              (if (i32.eq (i32.load8_u (i32.const 1024)) (i32.const 0))
+                (then (br $done))
+              )
+              ;; Err: if WouldBlock (8), retry; otherwise exit loop
+              (if (i32.eq (i32.load8_u (i32.const 1028)) (i32.const 8))
+                (then (br $wait))
+              )
+              (br $done)
+            )
+          )
+          ;; Mode 'l' (108): expect Ok((client_sock, in_stream, out_stream)) at 1028, 1032, 1036
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          (local.set $in_s (i32.load (i32.const 1032)))
+          (local.set $out_s (i32.load (i32.const 1036)))
+          ;; Read "ping" (4 bytes)
+          (call $read (local.get $in_s) (i64.const 4) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          (local.set $buf_ptr (i32.load (i32.const 1028)))
+          (local.set $buf_len (i32.load (i32.const 1032)))
+          (if (i32.ne (local.get $buf_len) (i32.const 4)) (then (unreachable)))
+          (if (i32.ne (i32.load8_u (local.get $buf_ptr)) (i32.const 112)) (then (unreachable))) ;; 'p'
+          ;; Write "pong" (4 bytes)
+          (call $write (local.get $out_s) (i32.const 576) (i32.const 4) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0)) (then (unreachable)))
+          (i32.const 0))
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
+      )
+      (core instance $i (instantiate $m
+        (with "env" (instance (export "memory" (memory $mem))))
+        (with "h" (instance (export "hc" (func $f_hc))))
+        (with "s" (instance
+          (export "pblock" (func $f_pblock))
+          (export "read" (func $f_read))
+          (export "write" (func $f_write))
+          (export "inet" (func $f_inet))
+          (export "tc" (func $f_tc))
+          (export "sb" (func $f_sb))
+          (export "fb" (func $f_fb))
+          (export "sl" (func $f_sl))
+          (export "fl" (func $f_fl))
+          (export "acc" (func $f_acc))
+          (export "la" (func $f_la))
+          (export "sub" (func $f_sub))
+        ))
+      ))
+      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
+      (func $dispose (canon lift (core func $i "dispose")))
+      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
+      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
+      (instance $guest (export "apply" (func $apply)) (export "dispose" (func $dispose)) (export "on-event" (func $on_event)) (export "on-call" (func $on_call)))
+      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+    )
+  "#;
+  let accept_wasm = wat::parse_str(tcp_accept_wat).expect("parse tcp_accept_wat");
+
+  // Case 1: Concrete 127.0.0.1:0 bind + listen + accept with allow_loopback = true exchanges payload bytes.
+  let ctx1 = Context::new();
+  let (port_tx1, port_rx1) = tokio::sync::oneshot::channel::<u16>();
+  let tx1_cell = Arc::new(Mutex::new(Some(port_tx1)));
+  let notify_svc1 = WasmRpcService::new("tcp_notify", move |_method: &str, payload: Vec<u8>| {
+    let tx_cell = Arc::clone(&tx1_cell);
+    Box::pin(async move {
+      let port = u16::from_le_bytes([payload[0], payload[1]]);
+      if let Some(tx) = tx_cell.lock().unwrap().take() {
+        let _ = tx.send(port);
+      }
+      Ok(Vec::new())
+    })
+  });
+  let _p1 = ctx1.provide_named("tcp_notify", Arc::new(notify_svc1)).unwrap();
+
+  let limits = WasmResourceLimits { wasi_allow_tcp: true, ..Default::default() };
+  let policy1 = WasmWasiPolicy::new().with_tcp(true).with_allow_loopback(true).with_allowed_bind_addr("127.0.0.1:0");
+  let loader1 = permissive_loader(limits.clone()).with_wasi_policy(policy1.clone()).with_allowed_inject(["tcp_notify"]);
+  let manifest1 = WasmPluginManifest::new("tcp-accept-ok").with_wasi(policy1).with_inject(["tcp_notify"]);
+  let compiled1 = compile_bytes(&loader1, "tcp-accept-ok", accept_wasm.clone(), CompileOptions::default()).await.unwrap();
+  let (f1, h1, _) = common::mount_compiled(&ctx1, &loader1, compiled1, Inject::from_names(["tcp_notify"]), Some(manifest1), WasmPluginConfig::default(), None).await;
+
+  let client_task1 = tokio::spawn(async move {
+    let port = port_rx1.await.expect("guest must report bound port");
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.expect("host connect to guest listener must succeed");
+    stream.write_all(b"ping").await.unwrap();
+    let mut reply = [0u8; 4];
+    stream.read_exact(&mut reply).await.expect("host must read pong reply from accepted guest socket");
+    assert_eq!(&reply, b"pong");
+  });
+  h1.call_event("l", Vec::new()).await.expect("concrete loopback TCP bind+listen+accept must succeed and echo bytes");
+  client_task1.await.unwrap();
+  f1.dispose().await.unwrap();
+  ctx1.fiber().dispose().await.unwrap();
+
+  // Case 2: Wildcard 0.0.0.0:0 bind + listen with allow_loopback = false rejects loopback peer on TcpAccept.
+  let ctx2 = Context::new();
+  let client_stream2: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
+  let cs2_for_rpc = Arc::clone(&client_stream2);
+  let notify_svc2 = WasmRpcService::new("tcp_notify", move |_method: &str, payload: Vec<u8>| {
+    let cs = Arc::clone(&cs2_for_rpc);
+    Box::pin(async move {
+      let port = u16::from_le_bytes([payload[0], payload[1]]);
+      // Connect while guest is paused inside `ready` RPC so the loopback peer is queued in the listener backlog
+      // (or already reset by wasmtime-wasi) before the guest invokes `tcp-socket.accept`.
+      if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await {
+        *cs.lock().unwrap() = Some(stream);
+      }
+      Ok(Vec::new())
+    })
+  });
+  let _p2 = ctx2.provide_named("tcp_notify", Arc::new(notify_svc2)).unwrap();
+
+  let policy2 = WasmWasiPolicy::new().with_tcp(true).with_allow_loopback(false).with_allowed_bind_addr("0.0.0.0:0");
+  let loader2 = permissive_loader(limits).with_wasi_policy(policy2.clone()).with_allowed_inject(["tcp_notify"]);
+  let manifest2 = WasmPluginManifest::new("tcp-accept-deny").with_wasi(policy2).with_inject(["tcp_notify"]);
+  let compiled2 = compile_bytes(&loader2, "tcp-accept-deny", accept_wasm, CompileOptions::default()).await.unwrap();
+  let (f2, h2, _) = common::mount_compiled(&ctx2, &loader2, compiled2, Inject::from_names(["tcp_notify"]), Some(manifest2), WasmPluginConfig::default(), None).await;
+
+  h2.call_event("w", Vec::new()).await.expect("wildcard listener with allow_loopback=false must deny loopback peer on TcpAccept");
+  let maybe_stream = client_stream2.lock().unwrap().take();
+  if let Some(mut stream) = maybe_stream {
+    let mut buf = [0u8; 4];
+    let res = stream.read(&mut buf).await;
+    assert!(matches!(res, Ok(0) | Err(_)), "rejected loopback peer must be closed/reset, got: {res:?}");
+  }
+  f2.dispose().await.unwrap();
+  ctx2.fiber().dispose().await.unwrap();
+}

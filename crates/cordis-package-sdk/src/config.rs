@@ -41,77 +41,279 @@ impl<'de> ConfigNode<'de> for WireConfigNode<'de> {
 #[cfg(feature = "runtime")]
 mod flat_wire {
   use super::*;
-  use cordis_integrity::WireCursor;
-  const FLAT_OPTS: ConfigDecodeOptions = ConfigDecodeOptions { check_ignored_depth: false, ..WIRE_OPTS };
+  use alloc::vec::Vec;
+  use cordis_package_wasm::wire::codec::{DEFAULT_MAX_WIRE_DEPTH, decode_bounded_seed};
+  use core::fmt;
+  use serde::Deserialize;
+  use serde::de::{DeserializeSeed, Deserializer, EnumAccess, Error as DeError, SeqAccess, VariantAccess, Visitor};
+
+  const INLINE_CAP: usize = 16;
+  const VARIANTS: &[&str] = &["Null", "Bool", "Int", "Float", "String", "Array", "Object"];
+
+  #[derive(Deserialize)]
+  enum WireConfigTag {
+    Null,
+    Bool,
+    Int,
+    Float,
+    String,
+    Array,
+    Object,
+  }
+
   #[derive(Clone, Copy)]
-  enum Node<'de> {
+  enum FlatNode<'de> {
     Null,
     Bool(bool),
     Int(i64),
     Float(f64),
     String(&'de str),
-    Array { start: u8, len: u8 },
-    Object { start: u8, len: u8 },
+    Array { start: u32, len: u32 },
+    Object { start: u32, len: u32 },
   }
-  struct InlineArena<'de> {
-    arr: [Node<'de>; 4],
-    obj: [(&'de str, Node<'de>); 8],
-    arr_len: usize,
-    obj_len: usize,
+
+  enum SmallBuf<T: Copy> {
+    Inline { buf: [T; INLINE_CAP], len: usize },
+    Heap(Vec<T>),
   }
+
+  impl<T: Copy> SmallBuf<T> {
+    #[inline]
+    fn new(default: T) -> Self {
+      Self::Inline { buf: [default; INLINE_CAP], len: 0 }
+    }
+    #[inline]
+    fn reserve_slots(&mut self, count: usize, default: T) -> Option<usize> {
+      match self {
+        Self::Inline { buf, len } => {
+          let start = *len;
+          let end = start.checked_add(count)?;
+          if end <= INLINE_CAP {
+            *len = end;
+            Some(start)
+          } else {
+            let mut v = Vec::with_capacity(end);
+            v.extend_from_slice(&buf[..start]);
+            v.resize(end, default);
+            *self = Self::Heap(v);
+            Some(start)
+          }
+        }
+        Self::Heap(v) => {
+          let start = v.len();
+          let end = start.checked_add(count)?;
+          v.resize(end, default);
+          Some(start)
+        }
+      }
+    }
+    #[inline]
+    fn set(&mut self, idx: usize, val: T) {
+      match self {
+        Self::Inline { buf, .. } => buf[idx] = val,
+        Self::Heap(v) => v[idx] = val,
+      }
+    }
+    #[inline]
+    fn get(&self, idx: usize) -> Option<T> {
+      match self {
+        Self::Inline { buf, len } => (idx < *len).then(|| buf[idx]),
+        Self::Heap(v) => v.get(idx).copied(),
+      }
+    }
+  }
+
+  struct FlatArena<'de> {
+    nodes: SmallBuf<FlatNode<'de>>,
+    entries: SmallBuf<(&'de str, FlatNode<'de>)>,
+    wire_depth_exceeded: bool,
+    max_config_depth: usize,
+  }
+
+  impl<'de> FlatArena<'de> {
+    #[inline]
+    fn new() -> Self {
+      Self { nodes: SmallBuf::new(FlatNode::Null), entries: SmallBuf::new(("", FlatNode::Null)), wire_depth_exceeded: false, max_config_depth: 0 }
+    }
+  }
+
+  struct NodeSeed<'a, 'de> {
+    arena: &'a mut FlatArena<'de>,
+    config_depth: usize,
+    wire_depth: usize,
+  }
+
+  impl<'de> DeserializeSeed<'de> for NodeSeed<'_, 'de> {
+    type Value = FlatNode<'de>;
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+      if self.wire_depth > DEFAULT_MAX_WIRE_DEPTH {
+        self.arena.wire_depth_exceeded = true;
+        return Err(D::Error::custom("depth exceeded"));
+      }
+      if self.config_depth > self.arena.max_config_depth {
+        self.arena.max_config_depth = self.config_depth;
+      }
+      deserializer.deserialize_enum("WireConfigValue", VARIANTS, NodeVisitor { arena: self.arena, config_depth: self.config_depth, wire_depth: self.wire_depth })
+    }
+  }
+
+  struct NodeVisitor<'a, 'de> {
+    arena: &'a mut FlatArena<'de>,
+    config_depth: usize,
+    wire_depth: usize,
+  }
+
+  impl<'de> Visitor<'de> for NodeVisitor<'_, 'de> {
+    type Value = FlatNode<'de>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.write_str("WireConfigValue")
+    }
+    #[inline]
+    fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+      let (tag, variant) = data.variant::<WireConfigTag>()?;
+      match tag {
+        WireConfigTag::Null => {
+          variant.unit_variant()?;
+          Ok(FlatNode::Null)
+        }
+        WireConfigTag::Bool => Ok(FlatNode::Bool(variant.newtype_variant()?)),
+        WireConfigTag::Int => Ok(FlatNode::Int(variant.newtype_variant()?)),
+        WireConfigTag::Float => Ok(FlatNode::Float(variant.newtype_variant()?)),
+        WireConfigTag::String => Ok(FlatNode::String(variant.newtype_variant()?)),
+        WireConfigTag::Array => variant.newtype_variant_seed(ArraySeed { arena: self.arena, config_depth: self.config_depth + 1, wire_depth: self.wire_depth + 2 }),
+        WireConfigTag::Object => variant.newtype_variant_seed(ObjectSeed { arena: self.arena, config_depth: self.config_depth + 1, wire_depth: self.wire_depth + 3 }),
+      }
+    }
+  }
+
+  struct ArraySeed<'a, 'de> {
+    arena: &'a mut FlatArena<'de>,
+    config_depth: usize,
+    wire_depth: usize,
+  }
+
+  impl<'de> DeserializeSeed<'de> for ArraySeed<'_, 'de> {
+    type Value = FlatNode<'de>;
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+      deserializer.deserialize_seq(self)
+    }
+  }
+
+  impl<'de> Visitor<'de> for ArraySeed<'_, 'de> {
+    type Value = FlatNode<'de>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.write_str("WireConfigValue::Array sequence")
+    }
+    #[inline]
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+      let len = seq.size_hint().ok_or_else(|| A::Error::custom("missing sequence length"))?;
+      if len > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
+        return Err(A::Error::custom("array length exceeds payload limit"));
+      }
+      let start = self.arena.nodes.reserve_slots(len, FlatNode::Null).ok_or_else(|| A::Error::custom("arena overflow"))?;
+      for i in 0..len {
+        let item = seq.next_element_seed(NodeSeed { arena: self.arena, config_depth: self.config_depth, wire_depth: self.wire_depth })?.ok_or_else(|| A::Error::custom("unexpected end of array"))?;
+        self.arena.nodes.set(start + i, item);
+      }
+      Ok(FlatNode::Array { start: start as u32, len: len as u32 })
+    }
+  }
+
+  struct EntrySeed<'a, 'de> {
+    arena: &'a mut FlatArena<'de>,
+    config_depth: usize,
+    wire_depth: usize,
+  }
+
+  impl<'de> DeserializeSeed<'de> for EntrySeed<'_, 'de> {
+    type Value = (&'de str, FlatNode<'de>);
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+      deserializer.deserialize_tuple(2, self)
+    }
+  }
+
+  impl<'de> Visitor<'de> for EntrySeed<'_, 'de> {
+    type Value = (&'de str, FlatNode<'de>);
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.write_str("WireConfigValue::Object entry")
+    }
+    #[inline]
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+      let key: &'de str = seq.next_element()?.ok_or_else(|| A::Error::custom("missing object key"))?;
+      let val = seq.next_element_seed(NodeSeed { arena: self.arena, config_depth: self.config_depth, wire_depth: self.wire_depth })?.ok_or_else(|| A::Error::custom("missing object value"))?;
+      Ok((key, val))
+    }
+  }
+
+  struct ObjectSeed<'a, 'de> {
+    arena: &'a mut FlatArena<'de>,
+    config_depth: usize,
+    wire_depth: usize,
+  }
+
+  impl<'de> DeserializeSeed<'de> for ObjectSeed<'_, 'de> {
+    type Value = FlatNode<'de>;
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+      deserializer.deserialize_seq(self)
+    }
+  }
+
+  impl<'de> Visitor<'de> for ObjectSeed<'_, 'de> {
+    type Value = FlatNode<'de>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.write_str("WireConfigValue::Object sequence")
+    }
+    #[inline]
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+      let len = seq.size_hint().ok_or_else(|| A::Error::custom("missing object length"))?;
+      if len > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
+        return Err(A::Error::custom("object length exceeds payload limit"));
+      }
+      let start = self.arena.entries.reserve_slots(len, ("", FlatNode::Null)).ok_or_else(|| A::Error::custom("arena overflow"))?;
+      for i in 0..len {
+        let entry =
+          seq.next_element_seed(EntrySeed { arena: self.arena, config_depth: self.config_depth, wire_depth: self.wire_depth })?.ok_or_else(|| A::Error::custom("unexpected end of object"))?;
+        self.arena.entries.set(start + i, entry);
+      }
+      Ok(FlatNode::Object { start: start as u32, len: len as u32 })
+    }
+  }
+
   #[derive(Clone, Copy)]
-  struct ArenaNode<'a, 'de>(&'a InlineArena<'de>, Node<'de>);
-  impl<'de> ConfigNode<'de> for ArenaNode<'_, 'de> {
+  struct ArenaConfigNode<'a, 'de> {
+    arena: &'a FlatArena<'de>,
+    node: FlatNode<'de>,
+  }
+
+  impl<'de> ConfigNode<'de> for ArenaConfigNode<'_, 'de> {
     #[inline(always)]
     fn kind(self) -> ConfigNodeKind<'de> {
-      match self.1 {
-        Node::Null => ConfigNodeKind::Null,
-        Node::Bool(b) => ConfigNodeKind::Bool(b),
-        Node::Int(i) => ConfigNodeKind::Int(i),
-        Node::Float(f) => ConfigNodeKind::Float(f),
-        Node::String(s) => ConfigNodeKind::String(s),
-        Node::Array { len, .. } => ConfigNodeKind::Array(usize::from(len)),
-        Node::Object { len, .. } => ConfigNodeKind::Object(usize::from(len)),
+      match self.node {
+        FlatNode::Null => ConfigNodeKind::Null,
+        FlatNode::Bool(b) => ConfigNodeKind::Bool(b),
+        FlatNode::Int(i) => ConfigNodeKind::Int(i),
+        FlatNode::Float(f) => ConfigNodeKind::Float(f),
+        FlatNode::String(s) => ConfigNodeKind::String(s),
+        FlatNode::Array { len, .. } => ConfigNodeKind::Array(len as usize),
+        FlatNode::Object { len, .. } => ConfigNodeKind::Object(len as usize),
       }
     }
     #[inline(always)]
     fn array_get(self, index: usize) -> Option<Self> {
-      let Node::Array { start, len } = self.1 else { return None };
-      (index < usize::from(len)).then(|| self.0.arr.get(usize::from(start) + index).map(|&n| Self(self.0, n))).flatten()
+      let FlatNode::Array { start, len } = self.node else { return None };
+      (index < len as usize).then(|| self.arena.nodes.get(start as usize + index).map(|node| Self { arena: self.arena, node }))?
     }
     #[inline(always)]
     fn object_get(self, index: usize) -> Option<(&'de str, Self)> {
-      let Node::Object { start, len } = self.1 else { return None };
-      (index < usize::from(len)).then(|| self.0.obj.get(usize::from(start) + index).map(|&(k, n)| (k, Self(self.0, n)))).flatten()
+      let FlatNode::Object { start, len } = self.node else { return None };
+      (index < len as usize).then(|| self.arena.entries.get(start as usize + index).map(|(k, node)| (k, Self { arena: self.arena, node })))?
     }
   }
-  #[inline(always)]
-  fn parse_node<'de>(cursor: &mut WireCursor<'de>, arena: &mut InlineArena<'de>, cfg_depth: usize) -> Option<Node<'de>> {
-    match cursor.read_u8().ok()? {
-      4 => Some(Node::String(cursor.read_str().ok()?)),
-      2 => cursor.read_varint_u64().ok().map(|zz| Node::Int(((zz >> 1) as i64) ^ (-((zz & 1) as i64)))),
-      5 => parse_container::<false>(cursor, arena, cfg_depth),
-      6 => parse_container::<true>(cursor, arena, cfg_depth),
-      0 => Some(Node::Null),
-      1 => cursor.read_u8().ok().and_then(|b| (b <= 1).then_some(Node::Bool(b == 1))),
-      3 => Some(Node::Float(f64::from_le_bytes(cursor.read_bytes(8).ok()?.try_into().ok()?))),
-      _ => None,
-    }
-  }
-  #[inline]
-  fn parse_container<'de, const IS_OBJ: bool>(cursor: &mut WireCursor<'de>, arena: &mut InlineArena<'de>, cfg_depth: usize) -> Option<Node<'de>> {
-    let (next_cfg, len) = (cfg_depth + 1, cursor.read_varint_usize().ok()?);
-    let (cur, cap) = if IS_OBJ { (&mut arena.obj_len, 8) } else { (&mut arena.arr_len, 4) };
-    let (start, end) = (*cur, cur.checked_add(len)?);
-    if next_cfg > MAX_CONFIG_DECODE_DEPTH || end > cap || len > cursor.remaining_len() / if IS_OBJ { 2 } else { 1 } {
-      return None;
-    }
-    *cur = end;
-    for i in start..end {
-      if IS_OBJ { arena.obj[i] = (cursor.read_str().ok()?, parse_node(cursor, arena, next_cfg)?) } else { arena.arr[i] = parse_node(cursor, arena, next_cfg)? }
-    }
-    Some(if IS_OBJ { Node::Object { start: start as u8, len: len as u8 } } else { Node::Array { start: start as u8, len: len as u8 } })
-  }
+
   #[derive(Clone, Copy)]
   struct EmptyObj;
   impl<'de> ConfigNode<'de> for EmptyObj {
@@ -127,34 +329,19 @@ mod flat_wire {
   }
   #[inline]
   pub(crate) fn decode_empty_object<T: DeserializeOwned>() -> Result<T, GuestError> {
-    deserialize_config_node(EmptyObj, FLAT_OPTS).map_err(map_cfg_err)
-  }
-  fn check_wire_depth(val: &WireConfigValue, depth: usize) -> Result<(), GuestError> {
-    if depth > MAX_CONFIG_DECODE_DEPTH {
-      return Err(GuestError::DepthExceeded { max: MAX_CONFIG_DECODE_DEPTH });
-    }
-    match val {
-      WireConfigValue::Array(items) => items.iter().try_for_each(|v| check_wire_depth(v, depth + 1)),
-      WireConfigValue::Object(entries) => entries.iter().try_for_each(|(_, v)| check_wire_depth(v, depth + 1)),
-      _ => Ok(()),
-    }
-  }
-  #[cold]
-  fn decode_wire_heap<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GuestError> {
-    let val = crate::runtime::decode_raw::<WireConfigValue>(bytes)?;
-    check_wire_depth(&val, 0)?;
-    decode_wire_config(&val)
+    deserialize_config_node(EmptyObj, WIRE_OPTS).map_err(map_cfg_err)
   }
   pub(crate) fn decode_wire_config_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GuestError> {
-    if bytes.len() > DEFAULT_MAX_WIRE_PAYLOAD_BYTES {
-      return Err(GuestError::PayloadTooLarge { size: bytes.len(), limit: DEFAULT_MAX_WIRE_PAYLOAD_BYTES });
+    let mut arena = FlatArena::new();
+    let root = match decode_bounded_seed(NodeSeed { arena: &mut arena, config_depth: 0, wire_depth: 0 }, bytes, DEFAULT_MAX_WIRE_PAYLOAD_BYTES) {
+      Ok(root) => root,
+      Err(_) if arena.wire_depth_exceeded => return Err(GuestError::DepthExceeded { max: DEFAULT_MAX_WIRE_DEPTH }),
+      Err(err) => return Err(err),
+    };
+    if arena.max_config_depth > MAX_CONFIG_DECODE_DEPTH {
+      return Err(GuestError::DepthExceeded { max: MAX_CONFIG_DECODE_DEPTH });
     }
-    if bytes.first().is_some_and(|&b| b > 6) {
-      return Err(GuestError::Postcard(cordis_package_wasm::wire::codec::PostcardError::DeserializeBadEnum));
-    }
-    let (mut cursor, mut arena) = (WireCursor::new(bytes), InlineArena { arr: [Node::Null; 4], obj: [("", Node::Null); 8], arr_len: 0, obj_len: 0 });
-    let Some(root) = parse_node(&mut cursor, &mut arena, 0) else { return decode_wire_heap(bytes) };
-    if !cursor.is_empty() { Err(GuestError::TrailingBytes { remaining: cursor.remaining_len() }) } else { deserialize_config_node(ArenaNode(&arena, root), FLAT_OPTS).map_err(map_cfg_err) }
+    deserialize_config_node(ArenaConfigNode { arena: &arena, node: root }, WIRE_OPTS).map_err(map_cfg_err)
   }
 }
 #[cfg(feature = "runtime")]

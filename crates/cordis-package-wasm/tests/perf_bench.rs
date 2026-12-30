@@ -727,3 +727,63 @@ cordis_package_sdk::export_http_handler!(PayloadHandler);
 
   f_pay.dispose().await.expect("dispose payload");
 }
+
+#[cfg(all(feature = "bridge-ssr", feature = "bridge-template"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "performance benchmark harness; run with --release -- --ignored --nocapture"]
+async fn bench_ssr_template_helper() {
+  use cordis_package_wasm::bridges::ssr::{SsrBridge, ssr_rpc_service};
+  use cordis_package_wasm::wire::services::SERVICE_SSR;
+  use cordis_package_wasm::wire::services::ssr::{RegisterTemplateHelperRequest, RenderTemplateRequest, RenderTemplateResponse, TemplateValue};
+  use cordis_template::TemplateService;
+
+  let ctx = Context::new();
+  let tpl_svc = Arc::new(TemplateService::new());
+  tpl_svc.register_template("bench/page.cordis", "<p>{greet(\"world\")}</p>").expect("register template");
+  let _tp = ctx.provide(Arc::clone(&tpl_svc)).expect("provide template");
+  let ctx = ctx.intercept::<TemplateService>(cordis_template::TemplateInterceptMeta { namespace: Some("bench".into()) });
+  let bridge = SsrBridge::new();
+  let rpc = Arc::new(ssr_rpc_service(bridge));
+  let _sp = ctx.provide_named(SERVICE_SSR, Arc::clone(&rpc)).expect("provide ssr");
+
+  let loader = default_loader().with_allowed_inject([SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME]);
+  let reg_greet = encode_postcard(&RegisterTemplateHelperRequest { helper_name: "greet".into(), event_name: "on_greet".into() }).expect("enc reg");
+  let greet_reply = encode_postcard(&TemplateValue::String("HELLO_BENCH".into())).expect("enc reply");
+  let defs = format!(
+    r#"(data (i32.const 1024) "{svc}") (data (i32.const 1056) "register_template_helper") (data (i32.const 1280) "{reg}") (data (i32.const 2048) "{rep}")"#,
+    svc = escape_wat_bytes(SERVICE_SSR.as_bytes()),
+    reg = escape_wat_bytes(&reg_greet),
+    rep = escape_wat_bytes(&greet_reply),
+  );
+  let apply = format!(
+    "(call $host_call (i32.const 1024) (i32.const {svc_len}) (i32.const 1056) (i32.const 24) (i32.const 1280) (i32.const {reg_len}) (i32.const 512)) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)",
+    svc_len = SERVICE_SSR.len(),
+    reg_len = reg_greet.len(),
+  );
+  let on_call = format!("(i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 2048)) (i32.store (i32.const 264) (i32.const {})) (i32.const 256)", greet_reply.len(),);
+  let greet_wasm = compile_plugin("bench-ssr-helper", PluginSpec { pages: 64, bump_start: 4096, host_call: true, defs: &defs, apply: &apply, on_call: &on_call, ..Default::default() });
+  let comp =
+    loader.load_bytes("bench-ssr-helper", greet_wasm, ComponentOptions::new().with_inject(Inject::from_names([SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME]))).await.expect("load helper");
+  let fiber = ctx.use_component(comp).expect("mount helper");
+  fiber.await_active().await.expect("active helper");
+
+  let host_caller = WasmRpcCallerContext::host().with_context(ctx.clone());
+  let req_bytes = encode_postcard(&RenderTemplateRequest { template_id: "page.cordis".into(), props: Vec::new() }).expect("enc render");
+  // Warm up
+  let warm = rpc.call_with_context(&host_caller, "render_template", req_bytes.clone()).await.expect("warm render");
+  let warm_resp: RenderTemplateResponse = cordis_package_wasm::decode_postcard(&warm).expect("dec warm");
+  assert_eq!(warm_resp.html, "<p>HELLO_BENCH</p>");
+
+  bench_async("ssr_template_helper_render", 2_000, || {
+    let rpc = &rpc;
+    let caller = &host_caller;
+    let payload = req_bytes.clone();
+    async move {
+      let out = rpc.call_with_context(caller, "render_template", payload).await.expect("render");
+      black_box(out);
+    }
+  })
+  .await;
+
+  fiber.dispose().await.expect("dispose helper");
+}

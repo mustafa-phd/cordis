@@ -35,7 +35,7 @@ fn max_range_data_bytes(max_bytes: usize) -> usize {
     return 0;
   }
   let mut cap = max_bytes - 2;
-  while super::postcard_varint_len(cap).saturating_add(cap).saturating_add(1) > max_bytes {
+  while cordis_integrity::postcard_varint_len(cap).saturating_add(cap).saturating_add(1) > max_bytes {
     cap = cap.saturating_sub(1);
   }
   cap
@@ -267,6 +267,32 @@ impl WasmFsScope {
   pub fn new(fs: Fs, root_url: Url) -> Result<Self, WasmHostError> {
     Self::new_confined(fs, root_url, None, None)
   }
+  pub async fn new_async(fs: Fs, root_url: Url) -> Result<Self, WasmHostError> {
+    Self::new_confined_async(fs, root_url, None).await
+  }
+  async fn new_confined_async(fs: Fs, root_url: Url, parent_boundary: Option<Arc<Url>>) -> Result<Self, WasmHostError> {
+    let deny = WasmHostError::CapabilityDenied;
+    let root_url = ensure_dir_url(root_url)?;
+    match fs.lstat(strip_trailing_slash(&root_url)).await {
+      Ok(st) if st.entry_type == EntryType::Symlink => return Err(deny("access denied: symlink in sandbox root".to_owned())),
+      Ok(_) => {}
+      Err(e) if e.code == FsErrorCode::NotFound => return Self::new_confined(fs, root_url, None, parent_boundary),
+      Err(e) if is_local_escape(&e) => return Err(deny("access denied: sandbox root escapes workspace boundary".to_owned())),
+      Err(e) => return Err(deny(format!("access denied: failed to inspect sandbox root: {}", e.code))),
+    }
+    match fs.realpath(root_url.clone()).await {
+      Ok(canon) => {
+        let canon_url = ensure_dir_url(canon)?;
+        if parent_boundary.as_ref().is_some_and(|b| !url_within(b, &canon_url)) {
+          return Err(deny("access denied: sandbox root escapes parent workspace boundary".to_owned()));
+        }
+        Self::new_confined(fs, canon_url.clone(), Some(canon_url), parent_boundary)
+      }
+      Err(e) if e.code == FsErrorCode::NotFound => Self::new_confined(fs, root_url, None, parent_boundary),
+      Err(e) if is_local_escape(&e) => Err(deny("access denied: sandbox root escapes workspace boundary".to_owned())),
+      Err(e) => Err(deny(format!("access denied: failed to resolve sandbox root: {}", e.code))),
+    }
+  }
   fn new_confined(fs: Fs, root_url: Url, pre_canon: Option<Url>, parent_boundary: Option<Arc<Url>>) -> Result<Self, WasmHostError> {
     let root_url = ensure_dir_url(root_url)?;
     let mut parent_confined = fs;
@@ -314,12 +340,12 @@ impl WasmFsScope {
           Ok(st) if st.entry_type == EntryType::Symlink => return Err("access denied: symlink in sandbox root".to_owned()),
           Ok(_) => {}
           Err(e) if e.code == FsErrorCode::NotFound => return Err("not found: sandbox root does not exist".to_owned()),
-          Err(e) if e.code == FsErrorCode::InterceptDenied => return Ok(self.root_url.clone()),
+          Err(e) if is_local_escape(&e) => return Err("access denied: sandbox root escapes workspace boundary".to_owned()),
           Err(_) => return Err("access denied: failed to resolve sandbox root".to_owned()),
         }
         let resolved = match self.fs.realpath(self.root_url.clone()).await {
           Ok(u) => u,
-          Err(e) if e.code == FsErrorCode::InterceptDenied => self.root_url.clone(),
+          Err(e) if is_local_escape(&e) => return Err("access denied: sandbox root escapes workspace boundary".to_owned()),
           Err(_) => return Err("access denied: failed to resolve sandbox root".to_owned()),
         };
         if self.parent_boundary.as_ref().is_some_and(|b| !url_within(b, &resolved)) {

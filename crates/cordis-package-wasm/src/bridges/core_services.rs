@@ -1,9 +1,10 @@
-use super::{decode_postcard_single_str_bounded, decode_rpc_borrowed, encode_rpc_bounded, encode_rpc_opt_bytes_bounded};
+use super::{check_canonical_str_frame, decode_rpc_borrowed, encode_rpc_bounded};
 use crate::WasmRpcService;
 pub use crate::stores::VariablesStore;
 use crate::{
+  wire::services::env::{EnvGetRequestRef, EnvGetResponseRef, EnvListResponseRef},
   wire::services::logger::LogEntry as LogRpcRequest,
-  wire::services::variables::VariableListKeysResponse,
+  wire::services::variables::{VariableGetRequestRef, VariableGetResponseRef, VariableListKeysResponse},
   wire::services::{SERVICE_ENV, SERVICE_LOGGER, SERVICE_VARIABLES},
 };
 use std::{collections::HashSet, sync::Arc};
@@ -27,10 +28,6 @@ pub fn env_rpc_service_with_keys<F>(allow: HashSet<String>, reader: F) -> WasmRp
 where
   F: Fn(&str) -> Option<String> + Send + Sync + 'static,
 {
-  #[derive(serde::Serialize)]
-  struct BorrowedEnvListResponse<'a> {
-    keys: Vec<&'a str>,
-  }
   let mut sorted: Vec<String> = allow.iter().cloned().collect();
   sorted.sort();
   let sorted_keys: Arc<[String]> = sorted.into();
@@ -39,18 +36,19 @@ where
     let max_bytes = caller.max_payload_bytes();
     match method {
       "get" => {
-        let key = decode_postcard_single_str_bounded(payload, max_bytes)?;
-        caller.check_env_key(key)?;
-        if !allow.contains(key) {
-          return Err(format!("env key {key:?} is not in host allowlist"));
+        let req: EnvGetRequestRef<'_> = decode_rpc_borrowed(payload, max_bytes)?;
+        check_canonical_str_frame(payload.len(), &[req.key])?;
+        caller.check_env_key(req.key)?;
+        if !allow.contains(req.key) {
+          return Err(format!("env key {:?} is not in host allowlist", req.key));
         }
-        let value = reader(key);
-        encode_rpc_opt_bytes_bounded(value.as_deref().map(str::as_bytes), max_bytes)
+        let value = reader(req.key);
+        encode_rpc_bounded(&EnvGetResponseRef { value: value.as_deref() }, max_bytes)
       }
       "list_keys" => {
         let (): () = decode_rpc_borrowed(payload, max_bytes)?;
         let keys: Vec<&str> = sorted_keys.iter().filter(|k| caller.is_env_key_allowed(k)).map(String::as_str).collect();
-        encode_rpc_bounded(&BorrowedEnvListResponse { keys }, max_bytes)
+        encode_rpc_bounded(&EnvListResponseRef { keys: &keys }, max_bytes)
       }
       other => Err(format!("unknown env method \"{other}\"")),
     }
@@ -61,10 +59,11 @@ pub fn variables_rpc_service(store: VariablesStore) -> WasmRpcService {
     let max_bytes = caller.max_payload_bytes();
     match method {
       "get" => {
-        let key = decode_postcard_single_str_bounded(payload, max_bytes)?;
-        caller.check_variable(key)?;
-        let value = store.get(caller, key);
-        encode_rpc_opt_bytes_bounded(value.as_deref().map(str::as_bytes), max_bytes)
+        let req: VariableGetRequestRef<'_> = decode_rpc_borrowed(payload, max_bytes)?;
+        check_canonical_str_frame(payload.len(), &[req.key])?;
+        caller.check_variable(req.key)?;
+        let value = store.get(caller, req.key);
+        encode_rpc_bounded(&VariableGetResponseRef { value: value.as_deref() }, max_bytes)
       }
       "list_keys" => {
         let (): () = decode_rpc_borrowed(payload, max_bytes)?;
