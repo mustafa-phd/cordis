@@ -127,11 +127,16 @@ impl RootWatchHub {
   pub(super) fn poll_pending(&self) {
     let mut st = lock(&self.state);
     let Some(fd) = st.fd.as_ref() else { return };
-    let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
-    let (mut dirty_all, mut dirty_paths) = (false, Vec::new());
+    let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 1024];
     let mut reader = inotify::Reader::new(fd, &mut buf);
-    loop {
-      match reader.next() {
+    let first = match reader.next() {
+      Err(Errno::AGAIN) => return,
+      other => other,
+    };
+    let (mut dirty_all, mut dirty_paths) = (false, Vec::new());
+    let mut cur = Some(first);
+    while let Some(next) = cur {
+      match next {
         Err(Errno::AGAIN) => break,
         Err(_) => {
           dirty_all = true;
@@ -151,8 +156,13 @@ impl RootWatchHub {
           }
         }
       }
+      cur = Some(reader.next());
     }
-    if dirty_all { st.reg.mark_all() } else { st.reg.mark_paths(&dirty_paths) }
+    if dirty_all {
+      st.reg.mark_all();
+    } else if !dirty_paths.is_empty() {
+      st.reg.mark_paths(&dirty_paths);
+    }
   }
   pub(super) fn register(self: &Arc<Self>, paths: Vec<PathBuf>, state: &Arc<AtomicU64>) -> Option<RootWatchGuard> {
     if paths.is_empty() {

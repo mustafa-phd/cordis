@@ -28,6 +28,7 @@ use url::Url;
 const MAX_DEBOUNCE_PENDING: usize = 16_384;
 const MAX_KNOWN_DIRS: usize = 16_384;
 const MAX_SEED_DEPTH: usize = 32;
+const SEED_SLICE_DIRS: usize = 32;
 const HUB_CHANNEL_CAPACITY: usize = 4_096;
 const MAX_OVERFLOW_PATHS: usize = 4_096;
 const MAX_OVERFLOW_DIRS: usize = 1_024;
@@ -269,6 +270,7 @@ struct Subscriber {
   deb: DebounceQueue,
   scheduled_due: Option<Instant>,
   known_dirs: KnownDirs,
+  pending_seed: VecDeque<(PathBuf, usize)>,
   weak: Weak<Watcher>,
   last_refresh_gen: u64,
   last_refresh_ok: bool,
@@ -303,16 +305,32 @@ impl Subscriber {
         })
       })
   }
-  fn seed_dir(&mut self, w: &Watcher, dir: &Path, shutdown: &AtomicBool) {
-    self.seed_from(w, dir.to_path_buf(), dir.strip_prefix(&self.root).map_or(0, |r| r.components().count()), shutdown);
+  fn queue_seed(&mut self, start: PathBuf, start_depth: usize) {
+    if !self.is_file {
+      self.pending_seed.push_back((start, start_depth));
+    }
   }
-  fn seed_from(&mut self, w: &Watcher, start: PathBuf, start_depth: usize, shutdown: &AtomicBool) {
+  fn has_pending_seed(&self) -> bool {
+    !self.pending_seed.is_empty()
+  }
+  fn seed_dir(&mut self, w: &Watcher, dir: &Path, shutdown: &AtomicBool) -> bool {
+    let depth = dir.strip_prefix(&self.root).map_or(0, |r| r.components().count());
+    self.queue_seed(dir.to_path_buf(), depth);
+    self.seed_slice(w, shutdown, SEED_SLICE_DIRS)
+  }
+  fn seed_slice(&mut self, w: &Watcher, shutdown: &AtomicBool, budget: usize) -> bool {
     let max_depth = if self.recursive { MAX_SEED_DEPTH } else { 1 };
-    let mut queue = VecDeque::from([(start, start_depth)]);
-    while let Some((dir, depth)) = queue.pop_front() {
-      if shutdown.load(Ordering::Acquire) || w.is_closed() || self.known_dirs.entries.len() >= MAX_KNOWN_DIRS || depth >= max_depth {
+    let mut visited = 0usize;
+    while visited < budget {
+      let Some((dir, depth)) = self.pending_seed.pop_front() else { break };
+      if shutdown.load(Ordering::Acquire) || w.is_closed() || self.known_dirs.entries.len() >= MAX_KNOWN_DIRS {
+        self.pending_seed.clear();
         break;
       }
+      if depth >= max_depth {
+        continue;
+      }
+      visited += 1;
       let subdirs: Vec<PathBuf> = if let Some(cs) = self.conf.as_ref() {
         match cs.read_dir(&dir, w.url()) {
           Ok(it) => it.collect(),
@@ -328,13 +346,15 @@ impl Subscriber {
       };
       for p in subdirs {
         if shutdown.load(Ordering::Acquire) || w.is_closed() || self.known_dirs.entries.len() >= MAX_KNOWN_DIRS {
+          self.pending_seed.clear();
           break;
         }
-        (self.filter_ok(&p, None) && self.known_dirs.insert(p.clone()) && depth + 1 < max_depth).then(|| queue.push_back((p, depth + 1)));
+        (self.filter_ok(&p, None) && self.known_dirs.insert(p.clone()) && depth + 1 < max_depth).then(|| self.pending_seed.push_back((p, depth + 1)));
       }
     }
+    !self.pending_seed.is_empty()
   }
-  fn handle_path(&mut self, p: &Path, idx: usize, ctx: &DispatchCtx<'_>) -> Result<Option<Instant>, ()> {
+  fn handle_path(&mut self, p: &Path, idx: usize, ctx: &DispatchCtx<'_>) -> Result<(Option<Instant>, bool), ()> {
     let Some(w) = self.alive() else { return Err(()) };
     if if self.is_file {
       p.parent() != Some(self.root.as_path()) || self.target_file.as_deref() != p.file_name()
@@ -344,7 +364,7 @@ impl Subscriber {
         || (!self.recursive && p != self.root && p.parent() != Some(self.root.as_path()))
         || !self.filter_ok(p, None)
     } {
-      return Ok(None);
+      return Ok((None, false));
     }
     if let Some(cs) = self.conf.as_mut() {
       if self.last_refresh_gen != ctx.batch_gen {
@@ -352,12 +372,12 @@ impl Subscriber {
         self.last_refresh_ok = cs.refresh(w.url()).is_ok();
       }
       if !self.last_refresh_ok {
-        return Ok(None);
+        return Ok((None, false));
       }
     }
     let (meta, is_dir) = stat_path(self.conf.as_ref(), p, w.url());
     if meta.is_some_and(|(f, d, s)| !f && !d && !s) {
-      return Ok(None);
+      return Ok((None, false));
     }
     let pol = w.policy().map(Arc::as_ref);
     let is_both_src = idx == 0 && matches!(ctx.kind, EventKind::Modify(MK::Name(RM::Both)));
@@ -373,8 +393,9 @@ impl Subscriber {
     };
     let perm_ok = pol.is_none_or(|po| path_url(cp.as_deref().unwrap_or(p), is_dir || classified == Some(WatchEventKind::RemoveDir)).is_ok_and(|u| po.permits(&u, FsPermissionSet::WATCH)));
     if (self.conf.is_some() && cp.is_none()) || !perm_ok {
-      return Ok(None);
+      return Ok((None, false));
     }
+    let mut needs_seed = false;
     if !self.is_file {
       match (is_both_src && both_dst_is_dir, is_dir) {
         (true, _) => {
@@ -387,25 +408,32 @@ impl Subscriber {
                   self.known_dirs.insert(np);
                 }
               }
-              is_new.then(|| self.seed_dir(&w, dst, ctx.shutdown));
+              if is_new && self.seed_dir(&w, dst, ctx.shutdown) {
+                needs_seed = true;
+              }
             }
           }
         }
-        (false, true) => _ = (self.known_dirs.insert(p.to_path_buf()) && self.recursive).then(|| self.seed_dir(&w, p, ctx.shutdown)),
+        (false, true) => {
+          if self.known_dirs.insert(p.to_path_buf()) && self.recursive && self.seed_dir(&w, p, ctx.shutdown) {
+            needs_seed = true;
+          }
+        }
         (false, false) if classified == Some(WatchEventKind::RemoveDir) || meta.is_some() => _ = self.known_dirs.remove_subtree(p),
         _ => {}
       }
     }
+    let mut next_due = None;
     if let Some(k) = classified.filter(|k| self.filter_ok(p, Some(is_dir || k.is_dir()))) {
       self.deb.push(&w, p.to_path_buf(), k, ctx.now, self.debounce);
       if let Some(d) = self.deb.next_due()
         && self.scheduled_due.is_none_or(|cur| d < cur)
       {
         self.scheduled_due = Some(d);
-        return Ok(Some(d));
+        next_due = Some(d);
       }
     }
-    Ok(None)
+    Ok((next_due, needs_seed))
   }
 }
 
@@ -448,6 +476,7 @@ pub(in crate::local) fn watch_path_with_root(
     deb: DebounceQueue::default(),
     scheduled_due: None,
     known_dirs,
+    pending_seed: VecDeque::new(),
     weak: Arc::downgrade(&watcher),
     last_refresh_gen: 0,
     last_refresh_ok: true,
@@ -456,4 +485,5 @@ pub(in crate::local) fn watch_path_with_root(
 }
 
 mod hub;
+mod os_watch;
 use hub::LocalWatchHub;

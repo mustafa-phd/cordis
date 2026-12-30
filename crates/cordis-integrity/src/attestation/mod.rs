@@ -1,0 +1,103 @@
+//! DSSE (Dead Simple Signing Envelope), in-toto Attestation Statement v1, and
+//! SLSA Provenance v1.0 supply-chain attestation primitives backed by ML-DSA-65
+//! and [`TrustStore`].
+
+mod dsse;
+mod in_toto;
+mod slsa;
+
+pub use dsse::{DsseEnvelope, DsseSignature, dsse_pae};
+pub use in_toto::{InTotoPredicate, InTotoStatement, ResourceDescriptor};
+pub use slsa::{SlsaBuildDefinition, SlsaBuildMetadata, SlsaBuilder, SlsaProvenancePolicy, SlsaProvenanceV1, SlsaRunDetails};
+
+use crate::codec::is_lowercase_hex;
+use crate::error::IntegrityError;
+use crate::hash::Blake3Hash;
+use crate::pqc::{ML_DSA_65_SIGNATURE_LEN, current_unix_secs};
+use crate::trust_store::{KeyRoles, TrustStore};
+
+pub const DSSE_PAE_PREFIX: &str = "DSSEv1";
+pub const IN_TOTO_STATEMENT_V1_TYPE: &str = "https://in-toto.io/Statement/v1";
+pub const IN_TOTO_PAYLOAD_TYPE: &str = "application/vnd.in-toto+json";
+pub const SLSA_PROVENANCE_V1_PREDICATE_TYPE: &str = "https://slsa.dev/provenance/v1";
+pub const DSSE_ATTESTATION_LEDGER_KIND: &str = "dsse_attestation";
+pub const MAX_DSSE_ENVELOPE_BYTES: usize = 512 * 1024;
+pub const MAX_DSSE_PAYLOAD_TYPE_BYTES: usize = 256;
+pub const MAX_DSSE_PAYLOAD_BYTES: usize = 256 * 1024;
+pub const MAX_DSSE_SIGNATURES: usize = 16;
+pub const MAX_DSSE_KEYID_BYTES: usize = 64;
+pub const MAX_IN_TOTO_SUBJECTS: usize = 64;
+pub const MAX_IN_TOTO_DIGESTS_PER_SUBJECT: usize = 8;
+pub const MAX_IN_TOTO_DESCRIPTOR_URI_BYTES: usize = 2048;
+pub const MAX_IN_TOTO_DESCRIPTOR_CONTENT_BYTES: usize = 64 * 1024;
+pub const MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS: usize = 32;
+pub const MAX_IN_TOTO_DESCRIPTOR_ANNOTATION_KEY_BYTES: usize = 128;
+pub const MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS_BYTES: usize = 16 * 1024;
+pub const MAX_SLSA_BUILDER_VERSIONS: usize = 32;
+pub const MAX_SLSA_BUILDER_VERSION_KEY_BYTES: usize = 128;
+pub const MAX_SLSA_BUILDER_VERSION_VALUE_BYTES: usize = 256;
+pub const MAX_SLSA_INVOCATION_ID_BYTES: usize = 256;
+pub const MAX_SLSA_TIMESTAMP_BYTES: usize = 64;
+
+const MAX_DSSE_SIG_B64_BYTES: usize = ML_DSA_65_SIGNATURE_LEN.div_ceil(3) * 4;
+const MAX_DSSE_PAYLOAD_B64_BYTES: usize = MAX_DSSE_PAYLOAD_BYTES.div_ceil(3) * 4;
+const MAX_IN_TOTO_DESCRIPTOR_CONTENT_B64_BYTES: usize = MAX_IN_TOTO_DESCRIPTOR_CONTENT_BYTES.div_ceil(3) * 4;
+const MAX_IN_TOTO_DIGEST_ALG_BYTES: usize = 32;
+const MAX_IN_TOTO_DIGEST_HEX_BYTES: usize = 128;
+const DSSE_ML_DSA_65_CONTEXT: &[u8] = b"cordis:integrity:dsse:v1";
+const DSSE_ENVELOPE_DIGEST_DOMAIN: &[u8] = b"cordis:integrity:dsse-envelope:v1\0";
+
+fn is_valid_lowercase_hex(hex: &str) -> bool {
+  !hex.is_empty() && hex.len().is_multiple_of(2) && is_lowercase_hex(hex)
+}
+
+fn verify_slsa_provenance_v1_with_payload(
+  envelope: &DsseEnvelope, store: &TrustStore, required_role: KeyRoles, now_unix_secs: u64, subject_name: Option<&str>, artifact_bytes: &[u8], policy: &SlsaProvenancePolicy,
+) -> Result<(Blake3Hash, Vec<u8>, InTotoStatement<SlsaProvenanceV1>), IntegrityError> {
+  let (signer_id, payload) = envelope.verify_with_trust_store_for_role_at(store, required_role, now_unix_secs)?;
+  let stmt = DsseEnvelope::decode_typed_statement_bytes::<SlsaProvenanceV1>(&envelope.payload_type, &payload)?;
+  stmt.verify_subject_blake3_validated(subject_name, artifact_bytes)?;
+  policy.verify_validated(&stmt.predicate)?;
+  Ok((signer_id, payload, stmt))
+}
+
+/// Verifies a DSSE-wrapped SLSA Provenance v1.0 attestation against `store`, `artifact_bytes`, and `policy` at `now_unix_secs`.
+pub fn verify_slsa_provenance_v1_at(
+  envelope: &DsseEnvelope, store: &TrustStore, required_role: KeyRoles, now_unix_secs: u64, subject_name: Option<&str>, artifact_bytes: &[u8], policy: &SlsaProvenancePolicy,
+) -> Result<(Blake3Hash, InTotoStatement<SlsaProvenanceV1>), IntegrityError> {
+  let (signer_id, _, stmt) = verify_slsa_provenance_v1_with_payload(envelope, store, required_role, now_unix_secs, subject_name, artifact_bytes, policy)?;
+  Ok((signer_id, stmt))
+}
+
+/// Verifies a DSSE-wrapped SLSA Provenance v1.0 attestation at the current system wall clock.
+pub fn verify_slsa_provenance_v1(
+  envelope: &DsseEnvelope, store: &TrustStore, required_role: KeyRoles, subject_name: Option<&str>, artifact_bytes: &[u8], policy: &SlsaProvenancePolicy,
+) -> Result<(Blake3Hash, InTotoStatement<SlsaProvenanceV1>), IntegrityError> {
+  verify_slsa_provenance_v1_at(envelope, store, required_role, current_unix_secs("verify_slsa_provenance_v1_at")?, subject_name, artifact_bytes, policy)
+}
+
+/// Verifies a [`DsseEnvelope`] against `store` for `required_role` at `now_unix_secs`
+/// and anchors its canonical BLAKE3 digest into `ledger` under [`DSSE_ATTESTATION_LEDGER_KIND`].
+#[cfg(feature = "ledger")]
+pub fn anchor_verified_dsse_envelope<'a>(
+  ledger: &'a mut crate::ledger::IntegrityLedger, envelope: &DsseEnvelope, store: &TrustStore, required_role: KeyRoles, now_unix_secs: u64,
+) -> Result<(Blake3Hash, &'a crate::ledger::LedgerEntry), IntegrityError> {
+  let (signer_id, payload) = envelope.verify_with_trust_store_for_role_at(store, required_role, now_unix_secs)?;
+  let digest = DsseEnvelope::digest_parts(&envelope.payload_type, &payload);
+  let entry = ledger.append(DSSE_ATTESTATION_LEDGER_KIND, digest)?;
+  Ok((signer_id, entry))
+}
+
+/// Verifies a DSSE-wrapped SLSA Provenance v1.0 attestation against `store`, `artifact_bytes`, and `policy`,
+/// and anchors its canonical envelope digest into `ledger` under [`DSSE_ATTESTATION_LEDGER_KIND`].
+#[cfg(feature = "ledger")]
+#[allow(clippy::too_many_arguments)]
+pub fn anchor_verified_slsa_provenance<'a>(
+  ledger: &'a mut crate::ledger::IntegrityLedger, envelope: &DsseEnvelope, store: &TrustStore, required_role: KeyRoles, now_unix_secs: u64, subject_name: Option<&str>, artifact_bytes: &[u8],
+  policy: &SlsaProvenancePolicy,
+) -> Result<(Blake3Hash, InTotoStatement<SlsaProvenanceV1>, &'a crate::ledger::LedgerEntry), IntegrityError> {
+  let (signer_id, payload, stmt) = verify_slsa_provenance_v1_with_payload(envelope, store, required_role, now_unix_secs, subject_name, artifact_bytes, policy)?;
+  let digest = DsseEnvelope::digest_parts(&envelope.payload_type, &payload);
+  let entry = ledger.append(DSSE_ATTESTATION_LEDGER_KIND, digest)?;
+  Ok((signer_id, stmt, entry))
+}

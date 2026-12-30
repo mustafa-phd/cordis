@@ -1,0 +1,204 @@
+use super::{
+  DSSE_ENVELOPE_DIGEST_DOMAIN, DSSE_ML_DSA_65_CONTEXT, DSSE_PAE_PREFIX, IN_TOTO_PAYLOAD_TYPE, InTotoPredicate, InTotoStatement, MAX_DSSE_ENVELOPE_BYTES, MAX_DSSE_KEYID_BYTES,
+  MAX_DSSE_PAYLOAD_B64_BYTES, MAX_DSSE_PAYLOAD_BYTES, MAX_DSSE_PAYLOAD_TYPE_BYTES, MAX_DSSE_SIG_B64_BYTES, MAX_DSSE_SIGNATURES,
+};
+use crate::error::{IntegrityError, check_bounded_str, check_limit, ser_err};
+use crate::hash::{Blake3Hash, StackBlake3Hasher};
+use crate::pqc::{MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, current_unix_secs, sign_bytes};
+use crate::trust_store::{KeyRoles, TrustStore};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
+
+/// Computes canonical DSSE Pre-Authentication Encoding:
+/// `DSSEv1 <typeLen> <type> <payloadLen> <payload>` using exact ASCII byte lengths.
+pub fn dsse_pae(payload_type: &str, payload: &[u8]) -> Vec<u8> {
+  let type_bytes = payload_type.as_bytes();
+  let mut header = String::with_capacity(DSSE_PAE_PREFIX.len() + type_bytes.len() + 48);
+  let _ = write!(header, "{DSSE_PAE_PREFIX} {} {payload_type} {} ", type_bytes.len(), payload.len());
+  let mut out = Vec::with_capacity(header.len() + payload.len());
+  out.extend_from_slice(header.as_bytes());
+  out.extend_from_slice(payload);
+  out
+}
+
+/// Single DSSE signature entry binding a hex `Blake3Hash` key ID and base64 ML-DSA-65 signature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DsseSignature {
+  pub keyid: String,
+  pub sig: String,
+}
+
+/// Dead Simple Signing Envelope (DSSE) with `payloadType`, base64 `payload`, and ML-DSA-65 `signatures`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DsseEnvelope {
+  pub payload_type: String,
+  pub payload: String,
+  pub signatures: Vec<DsseSignature>,
+}
+
+impl DsseEnvelope {
+  fn sign_with(sk: &MlDsa65SecretKey, payload_type: String, payload: &[u8], deterministic: bool) -> Result<Self, IntegrityError> {
+    check_bounded_str(payload_type.len(), MAX_DSSE_PAYLOAD_TYPE_BYTES, "DSSE payloadType bytes", Some("DSSE payloadType cannot be empty"))?;
+    check_limit(payload.len(), MAX_DSSE_PAYLOAD_BYTES, "DSSE payload bytes")?;
+    let pae = dsse_pae(&payload_type, payload);
+    let sig = sign_bytes(sk, &pae, DSSE_ML_DSA_65_CONTEXT, deterministic)?;
+    let entry = DsseSignature { keyid: sk.key_id().to_hex(), sig: BASE64_STANDARD.encode(sig.as_slice()) };
+    Ok(Self { payload_type, payload: BASE64_STANDARD.encode(payload), signatures: vec![entry] })
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn sign(sk: &MlDsa65SecretKey, payload_type: impl Into<String>, payload: &[u8]) -> Result<Self, IntegrityError> {
+    Self::sign_with(sk, payload_type.into(), payload, false)
+  }
+
+  pub fn sign_deterministic(sk: &MlDsa65SecretKey, payload_type: impl Into<String>, payload: &[u8]) -> Result<Self, IntegrityError> {
+    Self::sign_with(sk, payload_type.into(), payload, true)
+  }
+
+  fn sign_statement_with<P: Serialize>(sk: &MlDsa65SecretKey, statement: &InTotoStatement<P>, deterministic: bool) -> Result<Self, IntegrityError> {
+    statement.validate()?;
+    let payload = serde_json::to_vec(statement).map_err(ser_err)?;
+    Self::sign_with(sk, IN_TOTO_PAYLOAD_TYPE.to_owned(), &payload, deterministic)
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn sign_statement<P: Serialize>(sk: &MlDsa65SecretKey, statement: &InTotoStatement<P>) -> Result<Self, IntegrityError> {
+    Self::sign_statement_with(sk, statement, false)
+  }
+
+  pub fn sign_statement_deterministic<P: Serialize>(sk: &MlDsa65SecretKey, statement: &InTotoStatement<P>) -> Result<Self, IntegrityError> {
+    Self::sign_statement_with(sk, statement, true)
+  }
+
+  fn validate_bounds(&self) -> Result<(), IntegrityError> {
+    check_bounded_str(self.payload_type.len(), MAX_DSSE_PAYLOAD_TYPE_BYTES, "DSSE payloadType bytes", Some("DSSE payloadType cannot be empty"))?;
+    check_limit(self.signatures.len(), MAX_DSSE_SIGNATURES, "DSSE signatures")?;
+    check_limit(self.payload.len(), MAX_DSSE_PAYLOAD_B64_BYTES, "DSSE payload bytes")?;
+    for s in &self.signatures {
+      check_limit(s.keyid.len(), MAX_DSSE_KEYID_BYTES, "DSSE keyid bytes")?;
+      if !s.keyid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(IntegrityError::InvalidHex("DSSE signature keyid must be ASCII hex".into()));
+      }
+      check_limit(s.sig.len(), MAX_DSSE_SIG_B64_BYTES, "DSSE signature bytes")?;
+    }
+    Ok(())
+  }
+
+  pub fn to_json(&self) -> Result<String, IntegrityError> {
+    self.validate_bounds()?;
+    let json = serde_json::to_string(self).map_err(ser_err)?;
+    check_limit(json.len(), MAX_DSSE_ENVELOPE_BYTES, "DSSE envelope bytes")?;
+    Ok(json)
+  }
+
+  pub fn from_json(json: &str) -> Result<Self, IntegrityError> {
+    check_limit(json.len(), MAX_DSSE_ENVELOPE_BYTES, "DSSE envelope bytes")?;
+    let env: Self = serde_json::from_str(json).map_err(ser_err)?;
+    env.validate_bounds()?;
+    let _ = env.decode_payload()?;
+    Ok(env)
+  }
+
+  pub fn decode_payload(&self) -> Result<Vec<u8>, IntegrityError> {
+    check_limit(self.payload.len(), MAX_DSSE_PAYLOAD_B64_BYTES, "DSSE payload bytes")?;
+    let decoded = BASE64_STANDARD.decode(&self.payload).map_err(|e| ser_err(format!("invalid DSSE payload base64: {e}")))?;
+    check_limit(decoded.len(), MAX_DSSE_PAYLOAD_BYTES, "DSSE payload bytes")?;
+    Ok(decoded)
+  }
+
+  pub(super) fn decode_statement_bytes<P: DeserializeOwned>(payload_type: &str, payload: &[u8]) -> Result<InTotoStatement<P>, IntegrityError> {
+    if payload_type != IN_TOTO_PAYLOAD_TYPE {
+      return Err(ser_err(format!("unexpected DSSE payloadType {payload_type:?} (expected {IN_TOTO_PAYLOAD_TYPE:?})")));
+    }
+    let stmt: InTotoStatement<P> = serde_json::from_slice(payload).map_err(ser_err)?;
+    stmt.validate()?;
+    Ok(stmt)
+  }
+
+  pub(super) fn decode_typed_statement_bytes<P: InTotoPredicate + DeserializeOwned>(payload_type: &str, payload: &[u8]) -> Result<InTotoStatement<P>, IntegrityError> {
+    let stmt: InTotoStatement<P> = Self::decode_statement_bytes(payload_type, payload)?;
+    if stmt.predicate_type != P::PREDICATE_TYPE {
+      return Err(ser_err(format!("unexpected in-toto predicateType {:?} (expected {:?})", stmt.predicate_type, P::PREDICATE_TYPE)));
+    }
+    stmt.predicate.validate()?;
+    Ok(stmt)
+  }
+
+  pub fn decode_statement<P: DeserializeOwned>(&self) -> Result<InTotoStatement<P>, IntegrityError> {
+    if self.payload_type != IN_TOTO_PAYLOAD_TYPE {
+      return Err(ser_err(format!("unexpected DSSE payloadType {:?} (expected {IN_TOTO_PAYLOAD_TYPE:?})", self.payload_type)));
+    }
+    Self::decode_statement_bytes(&self.payload_type, &self.decode_payload()?)
+  }
+
+  pub fn decode_typed_statement<P: InTotoPredicate + DeserializeOwned>(&self) -> Result<InTotoStatement<P>, IntegrityError> {
+    if self.payload_type != IN_TOTO_PAYLOAD_TYPE {
+      return Err(ser_err(format!("unexpected DSSE payloadType {:?} (expected {IN_TOTO_PAYLOAD_TYPE:?})", self.payload_type)));
+    }
+    Self::decode_typed_statement_bytes(&self.payload_type, &self.decode_payload()?)
+  }
+
+  pub(super) fn digest_parts(payload_type: &str, payload: &[u8]) -> Blake3Hash {
+    let mut h = StackBlake3Hasher::<512>::new();
+    h.update(DSSE_ENVELOPE_DIGEST_DOMAIN);
+    h.update_len_prefixed(payload_type.as_bytes());
+    h.update_len_prefixed(payload);
+    h.finalize()
+  }
+
+  /// Computes a canonical domain-separated BLAKE3 digest over `payloadType` and decoded `payload` bytes.
+  /// Unverified `signatures` are excluded so signature list mutations cannot cause digest malleability.
+  pub fn digest(&self) -> Result<Blake3Hash, IntegrityError> {
+    self.validate_bounds()?;
+    Ok(Self::digest_parts(&self.payload_type, &self.decode_payload()?))
+  }
+
+  fn decode_signature(sig_b64: &str) -> Result<MlDsa65Signature, IntegrityError> {
+    check_limit(sig_b64.len(), MAX_DSSE_SIG_B64_BYTES, "DSSE signature bytes")?;
+    let raw = BASE64_STANDARD.decode(sig_b64).map_err(|e| ser_err(format!("invalid DSSE signature base64: {e}")))?;
+    MlDsa65Signature::try_from_slice(&raw)
+  }
+
+  fn verify_signatures<'a>(&self, mut resolve: impl FnMut(&Blake3Hash) -> Result<&'a MlDsa65PublicKey, IntegrityError>, collapse_err: bool) -> Result<(Blake3Hash, Vec<u8>), IntegrityError> {
+    self.validate_bounds()?;
+    if self.signatures.is_empty() {
+      return Err(IntegrityError::VerificationFailed);
+    }
+    let payload = self.decode_payload()?;
+    let pae = dsse_pae(&self.payload_type, &payload);
+    let mut first_err: Option<IntegrityError> = None;
+    for s in &self.signatures {
+      let mut step = || -> Result<Blake3Hash, IntegrityError> {
+        let kid = Blake3Hash::from_hex(&s.keyid)?;
+        let pk = resolve(&kid)?;
+        let sig = Self::decode_signature(&s.sig)?;
+        pk.verify_strict(&pae, &sig, DSSE_ML_DSA_65_CONTEXT)?;
+        Ok(kid)
+      };
+      match step() {
+        Ok(kid) => return Ok((kid, payload)),
+        Err(e) => {
+          let _ = first_err.get_or_insert(e);
+        }
+      }
+    }
+    Err(if collapse_err { IntegrityError::VerificationFailed } else { first_err.unwrap_or(IntegrityError::VerificationFailed) })
+  }
+
+  pub fn verify_with_key(&self, pk: &MlDsa65PublicKey) -> Result<Vec<u8>, IntegrityError> {
+    let target_id = pk.key_id();
+    self.verify_signatures(|kid| (*kid == target_id).then_some(pk).ok_or(IntegrityError::VerificationFailed), true).map(|(_, payload)| payload)
+  }
+
+  pub fn verify_with_trust_store_for_role(&self, store: &TrustStore, required_role: KeyRoles) -> Result<(Blake3Hash, Vec<u8>), IntegrityError> {
+    self.verify_with_trust_store_for_role_at(store, required_role, current_unix_secs("verify_with_trust_store_for_role_at")?)
+  }
+
+  pub fn verify_with_trust_store_for_role_at(&self, store: &TrustStore, required_role: KeyRoles, now_unix_secs: u64) -> Result<(Blake3Hash, Vec<u8>), IntegrityError> {
+    self.verify_signatures(|kid| store.resolve_key_for_role_at(kid, required_role, now_unix_secs), false)
+  }
+}

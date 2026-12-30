@@ -154,6 +154,9 @@ struct LocalWalkBackend {
   root: WalkRoot,
   root_url: Url,
   follow_symlinks: bool,
+  leaf_matcher: Option<GlobMatcher>,
+  min_depth: usize,
+  rel_buf: String,
   dir_stack: Vec<CapDir>,
   path_stack: Vec<PathBuf>,
   #[cfg(unix)]
@@ -169,14 +172,14 @@ fn open_rel_walk_dir(root_dir: &CapDir, rel: &Path) -> io::Result<CapDir> {
   reopen_rel_dir(root_dir, rel, false)
 }
 impl LocalWalkBackend {
-  fn read_dir_entries(&mut self, is_conf: bool) -> FsResult<Option<Vec<DirEntry>>> {
+  fn read_dir_entries(&mut self, is_conf: bool, depth: usize, rel_prefix: &str) -> FsResult<Option<Vec<DirEntry>>> {
     let Some(dir) = self.dir_stack.last() else { return Ok(None) };
-    let (mut entries, map_e) = (Vec::new(), |e| err_for(is_conf, e, &self.root_url, Op::Other));
+    let (mut entries, map_e) = (Vec::with_capacity(32), |e| err_for(is_conf, e, &self.root_url, Op::Other));
     #[cfg(unix)]
     {
       use rustix::fs::{FileType, RawDir};
       use std::os::fd::AsFd as _;
-      self.dir_buf.is_empty().then(|| self.dir_buf.resize(16 * 1024, std::mem::MaybeUninit::uninit()));
+      self.dir_buf.is_empty().then(|| self.dir_buf.resize(32 * 1024, std::mem::MaybeUninit::uninit()));
       let mut rd = RawDir::new(dir.as_fd(), self.dir_buf.as_mut_slice());
       while let Some(raw) = rd.next() {
         let ent = raw.map_err(|e| map_e(io::Error::from(e)))?;
@@ -184,27 +187,98 @@ impl LocalWalkBackend {
         if name_bytes == b"." || name_bytes == b".." {
           continue;
         }
-        let name = std::str::from_utf8(name_bytes).map_err(|_| inv(&self.root_url, "non-UTF-8 path"))?.to_owned();
+        let name_str = std::str::from_utf8(name_bytes).map_err(|_| inv(&self.root_url, "non-UTF-8 path"))?;
         let entry_type = match ent.file_type() {
           FileType::RegularFile => EntryType::File,
           FileType::Directory => EntryType::Directory,
           FileType::Symlink => EntryType::Symlink,
           FileType::Unknown => {
-            let ft = dir.symlink_metadata(&name).map_err(map_e)?.file_type();
+            let ft = dir.symlink_metadata(name_str).map_err(map_e)?.file_type();
             entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink())
           }
           _ => EntryType::Other,
         };
-        entries.push(DirEntry { name, entry_type });
+        if entry_type == EntryType::File
+          && let Some(ref matcher) = self.leaf_matcher
+        {
+          if depth < self.min_depth {
+            continue;
+          }
+          let matched = if rel_prefix.is_empty() {
+            matcher.is_match(name_str)
+          } else {
+            self.rel_buf.clear();
+            self.rel_buf.reserve(rel_prefix.len() + 1 + name_str.len());
+            self.rel_buf.push_str(rel_prefix);
+            self.rel_buf.push('/');
+            self.rel_buf.push_str(name_str);
+            matcher.is_match(&self.rel_buf)
+          };
+          if !matched {
+            continue;
+          }
+        }
+        entries.push(DirEntry { name: name_str.to_owned(), entry_type });
       }
     }
     #[cfg(not(unix))]
     for raw in dir.entries().map_err(map_e)? {
       let ent = raw.map_err(map_e)?;
       let ft = ent.file_type().map_err(map_e)?;
-      entries.push(DirEntry { name: decode_os(&ent.file_name(), &self.root_url)?, entry_type: entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink()) });
+      let name = decode_os(&ent.file_name(), &self.root_url)?;
+      let entry_type = entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink());
+      if entry_type == EntryType::File
+        && let Some(ref matcher) = self.leaf_matcher
+      {
+        if depth < self.min_depth {
+          continue;
+        }
+        let matched = if rel_prefix.is_empty() {
+          matcher.is_match(&name)
+        } else {
+          self.rel_buf.clear();
+          self.rel_buf.reserve(rel_prefix.len() + 1 + name.len());
+          self.rel_buf.push_str(rel_prefix);
+          self.rel_buf.push('/');
+          self.rel_buf.push_str(&name);
+          matcher.is_match(&self.rel_buf)
+        };
+        if !matched {
+          continue;
+        }
+      }
+      entries.push(DirEntry { name, entry_type });
     }
     Ok(Some(entries))
+  }
+  fn read_dir_inner(&mut self, dir: &LocalWalkDir, depth: usize, rel_prefix: &str) -> FsResult<Option<Vec<DirEntry>>> {
+    let is_conf = matches!(self.root, WalkRoot::Confined { .. });
+    if !matches!(dir, LocalWalkDir::Root) {
+      let target_len = depth.saturating_sub(1);
+      self.dir_stack.truncate(target_len);
+      self.follow_symlinks.then(|| self.path_stack.truncate(target_len));
+      let open_res = match dir {
+        LocalWalkDir::Child(leaf) => {
+          let Some(parent) = self.dir_stack.last() else { return Ok(None) };
+          open_walk_dir(Some(parent), Path::new(leaf)).map(|d| (d, self.follow_symlinks.then(|| self.path_stack.last().map(|p| p.join(leaf))).flatten()))
+        }
+        LocalWalkDir::Jump(tp) => match &self.root {
+          WalkRoot::Confined { vd } => open_rel_walk_dir(&vd.dir, tp),
+          WalkRoot::Unconfined => open_walk_dir(None, tp),
+          WalkRoot::Uninit { .. } => return Ok(None),
+        }
+        .map(|d| (d, self.follow_symlinks.then(|| tp.clone()))),
+        LocalWalkDir::Root => return Ok(None),
+      };
+      match open_res {
+        Ok((opened, next_path)) => (self.dir_stack.push(opened), next_path.map(|p| self.path_stack.push(p))).0,
+        Err(e) => {
+          let fe = err_for(is_conf, e, &self.root_url, Op::Other);
+          return if is_conf && fe.code == FsErrorCode::InterceptDenied { Ok(None) } else { Err(fe) };
+        }
+      }
+    }
+    self.read_dir_entries(is_conf, depth, rel_prefix)
   }
 }
 
@@ -238,35 +312,10 @@ impl WalkBackend for LocalWalkBackend {
     })())
   }
   fn read_dir(&mut self, dir: &LocalWalkDir, _dir_url: &Url, depth: usize) -> impl Future<Output = FsResult<Option<Vec<DirEntry>>>> {
-    std::future::ready((|| {
-      let is_conf = matches!(self.root, WalkRoot::Confined { .. });
-      if !matches!(dir, LocalWalkDir::Root) {
-        let target_len = depth.saturating_sub(1);
-        self.dir_stack.truncate(target_len);
-        self.follow_symlinks.then(|| self.path_stack.truncate(target_len));
-        let open_res = match dir {
-          LocalWalkDir::Child(leaf) => {
-            let Some(parent) = self.dir_stack.last() else { return Ok(None) };
-            open_walk_dir(Some(parent), Path::new(leaf)).map(|d| (d, self.follow_symlinks.then(|| self.path_stack.last().map(|p| p.join(leaf))).flatten()))
-          }
-          LocalWalkDir::Jump(tp) => match &self.root {
-            WalkRoot::Confined { vd } => open_rel_walk_dir(&vd.dir, tp),
-            WalkRoot::Unconfined => open_walk_dir(None, tp),
-            WalkRoot::Uninit { .. } => return Ok(None),
-          }
-          .map(|d| (d, self.follow_symlinks.then(|| tp.clone()))),
-          LocalWalkDir::Root => unreachable!(),
-        };
-        match open_res {
-          Ok((opened, next_path)) => (self.dir_stack.push(opened), next_path.map(|p| self.path_stack.push(p))).0,
-          Err(e) => {
-            let fe = err_for(is_conf, e, &self.root_url, Op::Other);
-            return if is_conf && fe.code == FsErrorCode::InterceptDenied { Ok(None) } else { Err(fe) };
-          }
-        }
-      }
-      self.read_dir_entries(is_conf)
-    })())
+    std::future::ready(self.read_dir_inner(dir, depth, ""))
+  }
+  fn read_dir_with_rel(&mut self, dir: &LocalWalkDir, _dir_url: &Url, depth: usize, rel: &str) -> impl Future<Output = FsResult<Option<Vec<DirEntry>>>> {
+    std::future::ready(self.read_dir_inner(dir, depth, rel))
   }
   fn stat_child(&self, _parent: &LocalWalkDir, name: &str, _url: &Url) -> impl Future<Output = FsResult<Option<Stats>>> {
     std::future::ready((|| {
@@ -308,11 +357,16 @@ impl LocalWalkState {
   pub(in crate::local) fn new(
     root_url: Url, root_path: Option<PathBuf>, roots: Arc<RootCache>, opts: WalkOptions, exclude: Option<GlobMatcher>, matcher: Option<GlobMatcher>, policy: Option<Arc<FsPolicy>>,
   ) -> Self {
+    let leaf_matcher = (!opts.follow_symlinks && opts.filter_entry.is_none()).then(|| matcher.clone()).flatten();
+    let min_depth = opts.min_depth;
     let driver = WalkDriver::new(root_url.clone(), opts, exclude, matcher, policy);
     let backend = LocalWalkBackend {
       root: WalkRoot::Uninit { root_path, roots },
       root_url,
       follow_symlinks: false,
+      leaf_matcher,
+      min_depth,
+      rel_buf: String::new(),
       dir_stack: Vec::new(),
       path_stack: Vec::new(),
       #[cfg(unix)]
@@ -322,7 +376,7 @@ impl LocalWalkState {
   }
 }
 pub(in crate::local) fn walk_next_batch(mut state: LocalWalkState, _url: &Url) -> FsResult<(VecDeque<FsResult<WalkEntry>>, Option<LocalWalkState>)> {
-  let mut batch = VecDeque::with_capacity(WALK_BATCH.min(64));
+  let mut batch = VecDeque::with_capacity(WALK_BATCH.min(1024));
   while batch.len() < WALK_BATCH {
     match state.driver.next_entry_sync(&mut state.backend).transpose() {
       Some(Ok(entry)) => batch.push_back(Ok(entry)),
