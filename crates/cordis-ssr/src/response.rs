@@ -442,46 +442,72 @@ pub enum NoncePolicy {
 mod csprng {
   use super::{SsrError, URL_SAFE_NO_PAD};
   use base64::Engine as _;
-  use std::{cell::RefCell, format, prelude::v1::*, thread_local};
+  use std::{cell::RefCell, fmt, format, prelude::v1::*, thread_local};
   use zeroize::Zeroize as _;
 
   const NONCE_BYTES: usize = 16;
   const BUF_LEN: usize = 30 * NONCE_BYTES; // 32 key bytes + 480 output bytes = 8 ChaCha20 blocks
 
-  struct State {
-    seeded: bool,
+  #[inline]
+  fn current_pid() -> u32 {
     #[cfg(not(target_arch = "wasm32"))]
+    {
+      std::process::id()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      0
+    }
+  }
+
+  #[inline]
+  fn os_seed(key: &mut [u8; 32]) -> Result<(), SsrError> {
+    getrandom::fill(key).map_err(|e| SsrError::from(format!("OS CSPRNG failed: {e}")))
+  }
+
+  /// Fork-safe, zeroize-on-drop ChaCha20 CSP nonce generator.
+  ///
+  /// Tracks the process ID alongside its 256-bit key and buffered keystream so that
+  /// after a `fork()` (or any PID change), buffered bytes are immediately zeroized
+  /// and fresh entropy is drawn before emitting the next nonce.
+  pub struct CspNonceGenerator {
+    seeded: bool,
     pid: u32,
     key: [u8; 32],
     buf: [u8; BUF_LEN],
     pos: usize,
   }
-  impl Default for State {
+
+  impl Default for CspNonceGenerator {
     fn default() -> Self {
-      Self {
-        seeded: false,
-        #[cfg(not(target_arch = "wasm32"))]
-        pid: 0,
-        key: [0; 32],
-        buf: [0; BUF_LEN],
-        pos: BUF_LEN,
-      }
+      Self::new()
     }
   }
-  impl zeroize::Zeroize for State {
+
+  impl fmt::Debug for CspNonceGenerator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.debug_struct("CspNonceGenerator").field("seeded", &self.seeded).field("pid", &self.cached_pid()).field("key", &"[REDACTED]").field("buf", &"[REDACTED]").finish()
+    }
+  }
+
+  impl zeroize::Zeroize for CspNonceGenerator {
     fn zeroize(&mut self) {
       self.key.zeroize();
       self.buf.zeroize();
-      self.seeded = false;
       self.pos = BUF_LEN;
+      self.pid = 0;
+      self.seeded = false;
     }
   }
-  impl zeroize::ZeroizeOnDrop for State {}
-  impl Drop for State {
+
+  impl zeroize::ZeroizeOnDrop for CspNonceGenerator {}
+
+  impl Drop for CspNonceGenerator {
     fn drop(&mut self) {
       self.zeroize();
     }
   }
+
   #[inline(always)]
   fn qr(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
     s[a] = s[a].wrapping_add(s[b]);
@@ -493,6 +519,7 @@ mod csprng {
     s[c] = s[c].wrapping_add(s[d]);
     s[b] = (s[b] ^ s[c]).rotate_left(7);
   }
+
   fn chacha20_block(key: &[u8; 32], ctr: u32) -> [u8; 64] {
     let mut st = [
       0x6170_7865,
@@ -531,23 +558,26 @@ mod csprng {
     orig.zeroize();
     out
   }
-  impl State {
+
+  impl CspNonceGenerator {
+    /// Creates an unseeded generator that will draw entropy on first use.
+    pub const fn new() -> Self {
+      Self { seeded: false, pid: 0, key: [0; 32], buf: [0; BUF_LEN], pos: BUF_LEN }
+    }
+
+    /// Returns the cached process ID if this generator has been seeded.
+    #[inline]
+    pub const fn cached_pid(&self) -> Option<u32> {
+      if self.seeded { Some(self.pid) } else { None }
+    }
+
     #[cold]
-    fn refill(&mut self, #[cfg(not(target_arch = "wasm32"))] current_pid: u32) -> Result<(), SsrError> {
-      #[cfg(not(target_arch = "wasm32"))]
-      if current_pid != self.pid {
-        self.seeded = false;
-        self.pos = BUF_LEN;
-        self.key.zeroize();
-        self.buf.zeroize();
-      }
-      if !self.seeded {
-        getrandom::fill(&mut self.key).map_err(|e| SsrError::from(format!("OS CSPRNG failed: {e}")))?;
+    fn refill(&mut self, pid: u32, mut fill_seed: impl FnMut(&mut [u8; 32]) -> Result<(), SsrError>) -> Result<(), SsrError> {
+      if !self.seeded || self.pid != pid {
+        self.zeroize();
+        fill_seed(&mut self.key)?;
+        self.pid = pid;
         self.seeded = true;
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-          self.pid = current_pid;
-        }
       }
       let mut b0 = chacha20_block(&self.key, 0);
       let mut next_key = [0u8; 32];
@@ -565,17 +595,19 @@ mod csprng {
       self.pos = 0;
       Ok(())
     }
+
+    /// Generates a 128-bit URL-safe base64 CSP nonce using the current process ID and OS CSPRNG.
     #[inline]
-    fn next_nonce_for_pid(&mut self, #[cfg(not(target_arch = "wasm32"))] current_pid: u32) -> Result<String, SsrError> {
-      #[cfg(not(target_arch = "wasm32"))]
-      let needs_refill = self.pos >= BUF_LEN || current_pid != self.pid;
-      #[cfg(target_arch = "wasm32")]
-      let needs_refill = self.pos >= BUF_LEN;
-      if needs_refill {
-        self.refill(
-          #[cfg(not(target_arch = "wasm32"))]
-          current_pid,
-        )?;
+    pub fn try_generate(&mut self) -> Result<String, SsrError> {
+      self.try_generate_with(current_pid(), os_seed)
+    }
+
+    /// Generates a 128-bit URL-safe base64 CSP nonce for `pid`, invoking `fill_seed` on initial
+    /// seeding or whenever `pid` differs from the cached PID.
+    #[inline]
+    pub fn try_generate_with(&mut self, pid: u32, fill_seed: impl FnMut(&mut [u8; 32]) -> Result<(), SsrError>) -> Result<String, SsrError> {
+      if self.pid != pid || self.pos >= BUF_LEN {
+        self.refill(pid, fill_seed)?;
       }
       let start = self.pos;
       self.pos = start + NONCE_BYTES;
@@ -584,72 +616,18 @@ mod csprng {
       self.buf[start..self.pos].zeroize();
       Ok(out)
     }
-    #[inline]
-    fn next_nonce(&mut self) -> Result<String, SsrError> {
-      self.next_nonce_for_pid(
-        #[cfg(not(target_arch = "wasm32"))]
-        std::process::id(),
-      )
-    }
   }
+
   thread_local! {
-    static RNG: RefCell<State> = RefCell::new(State::default());
+    static RNG: RefCell<CspNonceGenerator> = const { RefCell::new(CspNonceGenerator::new()) };
   }
+
   pub(super) fn try_generate() -> Result<String, SsrError> {
-    RNG.with(|cell| cell.borrow_mut().next_nonce())
-  }
-
-  #[cfg(test)]
-  mod tests {
-    use super::*;
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn pid_change_discards_cached_buffer_and_reseeds() {
-      // Seed a parent state and consume one nonce so pos < BUF_LEN with 29 cached nonces remaining.
-      let mut parent = State::default();
-      let _first = parent.next_nonce_for_pid(1001).expect("initial seed");
-      assert!(parent.seeded);
-      assert_eq!(parent.pid, 1001);
-      assert_eq!(parent.pos, NONCE_BYTES);
-
-      // Simulate a forked child inheriting the exact pre-fork State (key, buf, pos, pid).
-      let mut child = State { seeded: parent.seeded, pid: parent.pid, key: parent.key, buf: parent.buf, pos: parent.pos };
-      let cached_next = URL_SAFE_NO_PAD.encode(&parent.buf[parent.pos..parent.pos + NONCE_BYTES]);
-
-      // Parent with unchanged PID consumes the cached slot deterministically.
-      let parent_next = parent.next_nonce_for_pid(1001).expect("parent next");
-      assert_eq!(parent_next, cached_next);
-      assert_eq!(parent.pos, 2 * NONCE_BYTES);
-
-      // Child with new PID must immediately discard the cached buffer, reseed from OS CSPRNG,
-      // reset pos to 0 -> NONCE_BYTES, update pid, and emit a distinct nonce.
-      let child_next = child.next_nonce_for_pid(1002).expect("child reseed");
-      assert_eq!(child.pid, 1002);
-      assert_eq!(child.pos, NONCE_BYTES);
-      assert_ne!(child_next, parent_next, "forked child must not emit parent's cached nonce");
-      assert_ne!(child.key, parent.key, "forked child must reseed ChaCha20 key");
-    }
-
-    #[test]
-    fn drop_zeroizes_key_and_buf() {
-      const fn assert_zeroize_on_drop<T: zeroize::Zeroize + zeroize::ZeroizeOnDrop>() {}
-      assert_zeroize_on_drop::<State>();
-      assert!(std::mem::needs_drop::<State>());
-
-      let mut state = State::default();
-      let _ = state.next_nonce().expect("seed");
-      assert!(state.key.iter().any(|&b| b != 0));
-      assert!(state.buf[state.pos..].iter().any(|&b| b != 0));
-
-      state.zeroize();
-      assert!(state.key.iter().all(|&b| b == 0));
-      assert!(state.buf.iter().all(|&b| b == 0));
-      assert!(!state.seeded);
-      assert_eq!(state.pos, BUF_LEN);
-    }
+    RNG.with(|cell| cell.borrow_mut().try_generate())
   }
 }
+#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+pub use csprng::CspNonceGenerator;
 #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
   csprng::try_generate()

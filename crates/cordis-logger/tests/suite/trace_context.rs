@@ -365,3 +365,118 @@ fn span_with_tracestate_syncs_lifecycle_metadata_and_recorded_fields() {
     assert_eq!(m.bindings.get("kept"), Some(&LogValue::Bool(true)));
   }
 }
+
+#[test]
+fn span_with_tracestate_on_clone_preserves_original_lifecycle_metadata_and_single_close() {
+  let (svc, exp) = new_service();
+  svc.set_span_events(SpanEvents::FULL);
+  svc.set_span_event_level(LoggerLevel::Info);
+  let log = svc.logger("trace:clone");
+
+  // 1. Cloning a span and calling with_tracestate on the clone must not corrupt the original span's
+  //    tracestate, recorded fields, or lifecycle events, and must close exactly once.
+  let ts_orig = TraceState::parse("vendor=orig").unwrap();
+  let ts_clone = TraceState::parse("vendor=clone,hop=2").unwrap();
+  let orig = log.span("http:shared").with_tracestate(ts_orig.clone());
+  orig.record("shared_before", 1u64);
+
+  let derived = orig.clone().with_tracestate(ts_clone.clone());
+  orig.record("orig_after", 2u64);
+  derived.record("clone_after", 3u64);
+
+  orig.in_scope(|| {
+    log.info(vec![LogValue::from("in-orig")]);
+  });
+  derived.in_scope(|| {
+    log.info(vec![LogValue::from("in-clone")]);
+  });
+
+  // Dropping derived while orig is still alive must NOT emit `close`.
+  drop(derived);
+  let before_orig_drop = exp.take_messages();
+  let events_before_close: Vec<&str> = before_orig_drop.iter().filter_map(|m| m.args.first().and_then(LogValue::as_str)).collect();
+  assert_eq!(events_before_close, vec!["new", "enter", "in-orig", "exit", "enter", "in-clone", "exit"]);
+
+  // Original enter / in-orig / exit must see orig tracestate and orig_after, NOT clone's metadata.
+  for m in &before_orig_drop[1..4] {
+    assert_eq!(m.span_name.as_deref(), Some("http:shared"));
+    assert_eq!(m.tracestate.as_deref(), Some(&ts_orig));
+    assert_eq!(m.bindings.get("shared_before"), Some(&LogValue::Uint(1)));
+    assert_eq!(m.bindings.get("orig_after"), Some(&LogValue::Uint(2)));
+    assert_eq!(m.bindings.get("clone_after"), None);
+  }
+  // Clone enter / in-clone / exit must see clone tracestate and clone_after, NOT orig_after.
+  for m in &before_orig_drop[4..7] {
+    assert_eq!(m.span_name.as_deref(), Some("http:shared"));
+    assert_eq!(m.tracestate.as_deref(), Some(&ts_clone));
+    assert_eq!(m.bindings.get("shared_before"), Some(&LogValue::Uint(1)));
+    assert_eq!(m.bindings.get("clone_after"), Some(&LogValue::Uint(3)));
+    assert_eq!(m.bindings.get("orig_after"), None);
+  }
+
+  // Dropping original now emits the single `close` event with original metadata intact.
+  drop(orig);
+  let close_msgs = exp.take_messages();
+  assert_eq!(close_msgs.len(), 1);
+  assert_eq!(close_msgs[0].args.first().and_then(LogValue::as_str), Some("close"));
+  assert_eq!(close_msgs[0].span_name.as_deref(), Some("http:shared"));
+  assert_eq!(close_msgs[0].tracestate.as_deref(), Some(&ts_orig));
+  assert_eq!(close_msgs[0].bindings.get("shared_before"), Some(&LogValue::Uint(1)));
+  assert_eq!(close_msgs[0].bindings.get("orig_after"), Some(&LogValue::Uint(2)));
+  assert_eq!(close_msgs[0].bindings.get("clone_after"), None);
+  assert!(close_msgs[0].bindings.get("time.busy").is_some());
+  assert!(close_msgs[0].bindings.get("time.idle").is_some());
+
+  // 2. Dropping original before the with_tracestate clone still emits `close` exactly once
+  //    (when the last handle drops) with the original lifecycle metadata uncorrupted.
+  let orig2 = log.span("http:reverse-drop").with_tracestate(ts_orig.clone());
+  orig2.record("orig_tag", "kept");
+  let cleared_clone = orig2.clone().with_tracestate(TraceState::empty());
+  drop(orig2);
+  let mid_msgs = exp.take_messages();
+  assert_eq!(mid_msgs.iter().filter_map(|m| m.args.first().and_then(LogValue::as_str)).collect::<Vec<_>>(), vec!["new"]);
+
+  cleared_clone.in_scope(|| {});
+  drop(cleared_clone);
+  let tail_msgs = exp.take_messages();
+  let tail_events: Vec<&str> = tail_msgs.iter().filter_map(|m| m.args.first().and_then(LogValue::as_str)).collect();
+  assert_eq!(tail_events, vec!["enter", "exit", "close"]);
+  assert_eq!(tail_msgs[0].tracestate, None);
+  assert_eq!(tail_msgs[1].tracestate, None);
+  assert_eq!(tail_msgs[2].tracestate.as_deref(), Some(&ts_orig));
+  assert_eq!(tail_msgs[2].bindings.get("orig_tag"), Some(&LogValue::from("kept")));
+
+  // 3. Cloning and calling with_tracestate while original is actively entered keeps exit & close intact.
+  let active = log.span("http:active").with_tracestate(ts_orig.clone());
+  let guard = active.enter();
+  let forked = active.clone().with_tracestate(ts_clone.clone());
+  active.record("while_entered", true);
+  drop(forked);
+  drop(guard);
+  drop(active);
+
+  let active_msgs = exp.take_messages();
+  let active_events: Vec<&str> = active_msgs.iter().filter_map(|m| m.args.first().and_then(LogValue::as_str)).collect();
+  assert_eq!(active_events, vec!["new", "enter", "exit", "close"]);
+  for m in &active_msgs[2..] {
+    assert_eq!(m.tracestate.as_deref(), Some(&ts_orig));
+    assert_eq!(m.bindings.get("while_entered"), Some(&LogValue::Bool(true)));
+  }
+
+  // 4. Unnamed logger-backed span cloned and given tracestate does not attach tracestate to original.
+  let anon_orig = Span::root().with_logger(&log);
+  let anon_clone = anon_orig.clone().with_tracestate(ts_clone.clone());
+  anon_orig.in_scope(|| {});
+  anon_clone.in_scope(|| {});
+  drop(anon_clone);
+  drop(anon_orig);
+
+  let anon_msgs = exp.take_messages();
+  let anon_events: Vec<&str> = anon_msgs.iter().filter_map(|m| m.args.first().and_then(LogValue::as_str)).collect();
+  assert_eq!(anon_events, vec!["new", "enter", "exit", "enter", "exit", "close"]);
+  assert_eq!(anon_msgs[1].tracestate, None);
+  assert_eq!(anon_msgs[2].tracestate, None);
+  assert_eq!(anon_msgs[3].tracestate.as_deref(), Some(&ts_clone));
+  assert_eq!(anon_msgs[4].tracestate.as_deref(), Some(&ts_clone));
+  assert_eq!(anon_msgs[5].tracestate, None);
+}

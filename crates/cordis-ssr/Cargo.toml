@@ -32,6 +32,9 @@ tokio = { workspace = true, features = ["rt", "time"], optional = true }
 [dev-dependencies]
 serde_json = { workspace = true }
 
+[target.'cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))'.dev-dependencies]
+zeroize = { workspace = true }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
 

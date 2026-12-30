@@ -14,7 +14,6 @@ use std::sync::{
 };
 use std::task::{Context, Poll};
 
-use arc_swap::ArcSwapOption;
 pub use context::{SpanContext, TRACE_FLAG_SAMPLED};
 pub use fields::{SpanFields, SpanFieldsIter};
 pub(crate) use fields::{SpanFieldsArc, SpanMeta};
@@ -64,6 +63,7 @@ pub struct SpanGuard {
   prev_state: u8,
   cur_state: u8,
   lifecycle: Option<Arc<SpanLifecycle>>,
+  exit_meta: Option<Arc<SpanMeta>>,
   entered_at: Option<MonotonicTime>,
   _not_send_sync: PhantomData<Rc<()>>,
 }
@@ -84,7 +84,8 @@ impl Drop for SpanGuard {
       let _ = CURRENT_SPAN_META.try_with(|m| m.set(self.prev_meta.take()));
     }
     if let Some(lc) = self.lifecycle.take() {
-      drop_span_lifecycle(lc, elapsed_ns);
+      let exit_meta = self.exit_meta.take();
+      drop_span_lifecycle(lc, exit_meta.as_deref(), elapsed_ns);
     }
   }
 }
@@ -142,10 +143,9 @@ impl Span {
       self.lifecycle = None;
       return self;
     }
-    let lc =
-      Arc::new(SpanLifecycle { logger: logger.clone(), context: self.context, meta: ArcSwapOption::new(self.meta.clone()), events, created_at: MonotonicTime::now(), busy_ns: AtomicU64::new(0) });
+    let lc = Arc::new(SpanLifecycle { logger: logger.clone(), context: self.context, meta: self.meta.clone(), events, created_at: MonotonicTime::now(), busy_ns: AtomicU64::new(0) });
     if events.contains(SpanEvents::NEW) {
-      lc.emit("new", None);
+      lc.emit(lc.meta.as_deref(), "new", None);
     }
     self.lifecycle = Some(lc);
     self
@@ -237,14 +237,15 @@ impl Span {
   pub fn with_tracestate(mut self, tracestate: TraceState) -> Self {
     let ts = (!tracestate.is_empty()).then(|| Arc::new(tracestate));
     self.meta = match self.meta.as_deref() {
-      Some(m) if m.name.is_some() || !m.names.is_empty() || m.current_fields_arc().is_some() || ts.is_some() => {
-        Some(Arc::new(SpanMeta { name: m.name.clone(), names: Arc::clone(&m.names), fields: m.current_fields_arc(), tracestate: ts, dynamic: OnceLock::new() }))
+      Some(m) => {
+        let fields = m.current_fields_arc();
+        (m.name.is_some() || !m.names.is_empty() || fields.is_some() || ts.is_some())
+          .then(|| Arc::new(SpanMeta { name: m.name.clone(), names: Arc::clone(&m.names), fields, tracestate: ts, dynamic: OnceLock::new() }))
       }
-      Some(_) => None,
       None => ts.map(|tracestate| Arc::new(SpanMeta { name: None, names: Arc::from([]), fields: None, tracestate: Some(tracestate), dynamic: OnceLock::new() })),
     };
-    if let Some(lc) = &self.lifecycle {
-      lc.meta.store(self.meta.clone());
+    if let Some(lc) = self.lifecycle.as_mut().and_then(Arc::get_mut) {
+      lc.meta = self.meta.clone();
     }
     self
   }
@@ -295,15 +296,16 @@ impl Span {
   #[inline(always)]
   pub fn enter(&self) -> SpanGuard {
     if !self.context.is_valid() {
-      return SpanGuard { prev: SpanContext::EMPTY, prev_meta: None, prev_state: 0, cur_state: 0, lifecycle: None, entered_at: None, _not_send_sync: PhantomData };
+      return SpanGuard { prev: SpanContext::EMPTY, prev_meta: None, prev_state: 0, cur_state: 0, lifecycle: None, exit_meta: None, entered_at: None, _not_send_sync: PhantomData };
     }
     let cur_state = 1 + u8::from(self.meta.is_some());
     let (prev, prev_state) = CURRENT_SPAN.try_with(|s| (s.ctx.replace(self.context), s.state.replace(cur_state))).unwrap_or((SpanContext::EMPTY, 0));
     let prev_meta = if ((cur_state | prev_state) & 2) != 0 { CURRENT_SPAN_META.try_with(|m| m.replace(self.meta.clone())).ok().flatten() } else { None };
-    let mut guard = SpanGuard { prev, prev_meta, prev_state, cur_state, lifecycle: None, entered_at: None, _not_send_sync: PhantomData };
+    let mut guard = SpanGuard { prev, prev_meta, prev_state, cur_state, lifecycle: None, exit_meta: None, entered_at: None, _not_send_sync: PhantomData };
     if let Some(lc) = &self.lifecycle {
-      let (lifecycle, entered_at) = enter_span_lifecycle(lc);
+      let (lifecycle, exit_meta, entered_at) = enter_span_lifecycle(lc, self.meta.as_ref());
       guard.lifecycle = lifecycle;
+      guard.exit_meta = exit_meta;
       guard.entered_at = entered_at;
     }
     guard

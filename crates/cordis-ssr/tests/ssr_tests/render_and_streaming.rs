@@ -10040,43 +10040,167 @@ async fn ppr_in_order_indexed_spans_overlapping_adjacent_out_of_order_empty_and_
 
 #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 #[test]
-fn csp_nonce_csprng_refill_uniqueness_and_thread_exit_drop() {
+fn csp_nonce_generator_fork_safe_pid_reseed_zeroize_and_uniqueness() {
+  use cordis_ssr::{CspNonceGenerator, SsrError, is_valid_csp_nonce, try_generate_csp_nonce};
   use std::collections::HashSet;
+  use zeroize::{Zeroize as _, ZeroizeOnDrop};
 
-  // Cross multiple ChaCha20 30-nonce refill boundaries on the current thread.
-  let mut seen = HashSet::with_capacity(128 + 4 * 64);
-  for _ in 0..128 {
-    let nonce = try_generate_csp_nonce().expect("generate CSP nonce");
-    assert_eq!(nonce.len(), 22);
-    assert!(is_valid_csp_nonce(&nonce));
-    assert_eq!(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&nonce).expect("valid base64url").len(), 16);
-    assert!(seen.insert(nonce), "duplicate CSP nonce across refill cycles");
+  const fn assert_zeroize_on_drop<T: zeroize::Zeroize + ZeroizeOnDrop>() {}
+  assert_zeroize_on_drop::<CspNonceGenerator>();
+  assert!(std::mem::needs_drop::<CspNonceGenerator>());
+
+  // 1. Initial unseeded state, single seed across >60 nonces (multiple 30-nonce ChaCha20 refills) for same PID.
+  let mut rng = CspNonceGenerator::new();
+  assert_eq!(rng.cached_pid(), None);
+  let mut seed_calls = 0usize;
+  let mut seen = HashSet::new();
+  for _ in 0..65 {
+    let n = rng
+      .try_generate_with(1000, |key| {
+        seed_calls += 1;
+        key.fill(0xA5);
+        Ok(())
+      })
+      .expect("nonce");
+    assert_eq!(n.len(), 22, "nonce must be 22-char base64url");
+    assert!(is_valid_csp_nonce(&n), "nonce must be valid CSP nonce: {n}");
+    assert_eq!(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&n).expect("valid base64url").len(), 16);
+    assert!(seen.insert(n), "nonces must be unique across refills");
   }
+  assert_eq!(seed_calls, 1, "same PID must not re-invoke OS seed across refills");
+  assert_eq!(rng.cached_pid(), Some(1000));
+  let dbg = format!("{rng:?}");
+  assert!(dbg.contains("[REDACTED]"), "Debug output must redact key/buffer: {dbg}");
 
-  // Spawn worker threads that each cross multiple refill cycles and exit,
-  // exercising thread-local CSPRNG Drop zeroization and cross-thread uniqueness.
+  // Explicit Zeroize wipes state and forces fresh reseed even on the same PID.
+  rng.zeroize();
+  assert_eq!(rng.cached_pid(), None, "zeroize must clear cached_pid");
+  let _ = rng
+    .try_generate_with(1000, |key| {
+      seed_calls += 1;
+      key.fill(0x5A);
+      Ok(())
+    })
+    .expect("reseed after zeroize");
+  assert_eq!(seed_calls, 2, "zeroize must force fresh seed even for previous PID");
+  assert_eq!(rng.cached_pid(), Some(1000));
+
+  // 2. Mid-buffer fork simulation: identical pre-fork state diverges immediately on child PID change.
+  let mut parent = CspNonceGenerator::new();
+  let mut child = CspNonceGenerator::new();
+  let mut parent_seeds = 0usize;
+  let mut child_seeds = 0usize;
+  let pre_p = parent
+    .try_generate_with(42, |k| {
+      parent_seeds += 1;
+      k.fill(0x11);
+      Ok(())
+    })
+    .expect("parent pre-fork");
+  let pre_c = child
+    .try_generate_with(42, |k| {
+      child_seeds += 1;
+      k.fill(0x11);
+      Ok(())
+    })
+    .expect("child pre-fork");
+  assert_eq!(pre_p, pre_c, "identical pre-fork seed & PID produce identical initial state");
+  assert_eq!((parent_seeds, child_seeds), (1, 1));
+
+  // Parent continues on PID 42 from buffered keystream; child switches to PID 43 mid-buffer and must reseed immediately.
+  let post_p = parent
+    .try_generate_with(42, |k| {
+      parent_seeds += 1;
+      k.fill(0x99);
+      Ok(())
+    })
+    .expect("parent post-fork");
+  let post_c = child
+    .try_generate_with(43, |k| {
+      child_seeds += 1;
+      k.fill(0x22);
+      Ok(())
+    })
+    .expect("child post-fork");
+  assert_eq!(parent_seeds, 1, "parent must stay on O(1) buffered fast path");
+  assert_eq!(child_seeds, 2, "child must immediately reseed on PID change even mid-buffer");
+  assert_eq!(parent.cached_pid(), Some(42));
+  assert_eq!(child.cached_pid(), Some(43));
+  assert_ne!(post_p, post_c, "child after fork must never emit parent's buffered nonce");
+  assert!(post_c.len() == 22 && is_valid_csp_nonce(&post_c));
+
+  // 3. PID 0 edge case (e.g. WASI) seeds cleanly on first call and reseeds on PID change.
+  let mut zero_pid = CspNonceGenerator::new();
+  let mut zero_seeds = 0usize;
+  let n0 = zero_pid
+    .try_generate_with(0, |k| {
+      zero_seeds += 1;
+      k.fill(0x33);
+      Ok(())
+    })
+    .expect("pid 0 first");
+  let n1 = zero_pid
+    .try_generate_with(0, |k| {
+      zero_seeds += 1;
+      k.fill(0x44);
+      Ok(())
+    })
+    .expect("pid 0 second");
+  assert_eq!(zero_seeds, 1);
+  assert_eq!(zero_pid.cached_pid(), Some(0));
+  assert_ne!(n0, n1);
+  let _ = zero_pid
+    .try_generate_with(1, |k| {
+      zero_seeds += 1;
+      k.fill(0x55);
+      Ok(())
+    })
+    .expect("pid 1 reseed");
+  assert_eq!(zero_seeds, 2);
+  assert_eq!(zero_pid.cached_pid(), Some(1));
+
+  // 4. Fail-closed on fork reseed failure: scrubs state so even returning to old PID cannot reuse stale buffer.
+  let err = parent.try_generate_with(99, |_| Err(SsrError::from("simulated csprng failure"))).expect_err("reseed failure must error");
+  assert!(err.to_string().contains("simulated csprng failure"));
+  assert_eq!(parent.cached_pid(), None, "failed reseed must leave generator unseeded/scrubbed");
+  let mut recovered_seeds = 0usize;
+  let recovered = parent
+    .try_generate_with(42, |k| {
+      recovered_seeds += 1;
+      k.fill(0x77);
+      Ok(())
+    })
+    .expect("reseed after failure");
+  assert_eq!(recovered_seeds, 1, "must reseed even when returning to previous PID after failed fork reseed");
+  assert_eq!(parent.cached_pid(), Some(42));
+  assert!(recovered.len() == 22 && is_valid_csp_nonce(&recovered));
+  drop(parent);
+  drop(child);
+  drop(zero_pid);
+  drop(rng);
+
+  // 5. Thread-local OS-seeded generator: uniqueness & format across threads (exercising Drop on thread exit).
   #[cfg(not(target_arch = "wasm32"))]
   {
+    let mut all_nonces = HashSet::new();
     let handles: Vec<_> = (0..4)
       .map(|_| {
         std::thread::spawn(|| {
-          let mut local = Vec::with_capacity(64);
+          let mut batch = Vec::with_capacity(64);
           for _ in 0..64 {
-            let n = try_generate_csp_nonce().expect("thread CSP nonce");
-            assert_eq!(n.len(), 22);
-            assert!(is_valid_csp_nonce(&n));
-            local.push(n);
+            batch.push(try_generate_csp_nonce().expect("tls nonce"));
           }
-          local
+          batch
         })
       })
       .collect();
-
     for h in handles {
-      for nonce in h.join().expect("worker thread join") {
-        assert!(seen.insert(nonce), "duplicate CSP nonce across threads");
+      for n in h.join().expect("thread join") {
+        assert_eq!(n.len(), 22);
+        assert!(is_valid_csp_nonce(&n));
+        assert!(all_nonces.insert(n), "thread-local nonces must be globally unique");
       }
     }
-    assert_eq!(seen.len(), 128 + 4 * 64);
+    assert_eq!(all_nonces.len(), 256);
   }
 }
