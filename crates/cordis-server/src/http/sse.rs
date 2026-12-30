@@ -35,6 +35,12 @@ impl SseEvent {
     self.buf.extend_from_slice(b"\n");
     self.buf.freeze()
   }
+  #[cfg(not(target_arch = "wasm32"))]
+  #[inline]
+  fn into_native_frame(mut self) -> crate::NativeBytes {
+    self.buf.extend_from_slice(b"\n");
+    crate::NativeBytes::from(Vec::from(self.buf))
+  }
   #[inline]
   pub fn new() -> Self {
     Self { buf: BytesMut::with_capacity(256) }
@@ -86,14 +92,18 @@ impl SseEvent {
     Ok(self)
   }
 }
+#[cfg(not(target_arch = "wasm32"))]
+type KeepAliveFrame = crate::NativeBytes;
+#[cfg(target_arch = "wasm32")]
+type KeepAliveFrame = Bytes;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseKeepAlive {
   interval: Duration,
-  frame: Bytes,
+  frame: KeepAliveFrame,
 }
 impl Default for SseKeepAlive {
   fn default() -> Self {
-    Self { interval: Duration::from_secs(15), frame: Bytes::from_static(b":\n\n") }
+    Self { interval: Duration::from_secs(15), frame: KeepAliveFrame::from_static(b":\n\n") }
   }
 }
 impl SseKeepAlive {
@@ -105,30 +115,44 @@ impl SseKeepAlive {
     self
   }
   pub fn text(mut self, text: impl AsRef<str>) -> Res<Self> {
-    self.frame = SseEvent::new().comment(text)?.into_frame();
+    let ev = SseEvent::new().comment(text)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      self.frame = ev.into_native_frame();
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      self.frame = ev.into_frame();
+    }
     Ok(self)
   }
   pub fn event(mut self, event: SseEvent) -> Self {
-    self.frame = event.into_frame();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      self.frame = event.into_native_frame();
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      self.frame = event.into_frame();
+    }
     self
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
   use super::{SSE_CONTENT_TYPE, SseEvent, SseKeepAlive};
-  use crate::{BoxByteStream, Res, ServerError, response::FinalizedBody};
-  use bytes::Bytes;
+  use crate::{BoxNativeByteStream, NativeBytes, Res, ServerError, response::FinalizedBody};
   impl crate::Response {
-    fn sse_stream(&self, s: BoxByteStream) -> &Self {
+    fn sse_stream(&self, s: BoxNativeByteStream) -> &Self {
       use ntex::http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
       self.finish_with(
         |d| [(CONTENT_TYPE, SSE_CONTENT_TYPE), (CACHE_CONTROL, "no-cache")].into_iter().for_each(|(k, v)| d.headers.set_ntex_header(k, HeaderValue::from_static(v))),
-        FinalizedBody::Stream { stream: s, content_length: None },
+        FinalizedBody::NativeStream { stream: s, content_length: None },
       )
     }
     pub fn sse<S: futures_util::Stream<Item = Result<SseEvent, E>> + Send + 'static, E: Into<ServerError> + 'static>(&self, events: S) -> &Self {
       use futures_util::StreamExt;
-      self.sse_stream(Box::pin(events.map(|r| r.map(SseEvent::into_frame).map_err(Into::into))))
+      self.sse_stream(Box::pin(events.map(|r| r.map(SseEvent::into_native_frame).map_err(Into::into))))
     }
     pub fn sse_with_keepalive<S: futures_util::Stream<Item = Result<SseEvent, E>> + Send + 'static, E: Into<ServerError> + 'static>(&self, events: S, keep_alive: SseKeepAlive) -> &Self {
       use std::task::Poll;
@@ -140,10 +164,10 @@ mod native {
       self.sse_stream(Box::pin(futures_util::stream::poll_fn(move |cx| match events.as_mut().poll_next(cx) {
         Poll::Ready(Some(item)) => {
           ticker.reset();
-          Poll::Ready(Some(item.map(SseEvent::into_frame).map_err(Into::into)))
+          Poll::Ready(Some(item.map(SseEvent::into_native_frame).map_err(Into::into)))
         }
         Poll::Ready(None) => Poll::Ready(None),
-        Poll::Pending => ticker.poll_tick(cx).map(|_| Some(Ok(Bytes::clone(&frame)))),
+        Poll::Pending => ticker.poll_tick(cx).map(|_| Some(Ok(NativeBytes::clone(&frame)))),
       })))
     }
   }

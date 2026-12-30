@@ -452,6 +452,7 @@ fn encode_ntex_response(mut resp: HttpResponseData, version: Version) -> HttpRes
     resp.headers.set_ntex_header(header::TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
     let mut r = match resp.body {
       FinalizedBody::Stream { stream, .. } => b.streaming(frame_chunked_stream(stream.map(|x| x.map(bytes_to_native)), trailers)),
+      FinalizedBody::NativeStream { stream, .. } => b.streaming(frame_chunked_stream(stream, trailers)),
       FinalizedBody::Bytes(nb) => b.streaming(frame_chunked_stream(futures_util::stream::iter([Ok(nb)]), trailers)),
       FinalizedBody::Empty | FinalizedBody::Head { .. } => b.streaming(frame_chunked_stream(futures_util::stream::empty::<Res<NativeBytes>>(), trailers)),
     };
@@ -466,6 +467,7 @@ fn encode_ntex_response(mut resp: HttpResponseData, version: Version) -> HttpRes
       (false, FinalizedBody::Head { content_length: Some(len) }) => b.body(Body::from_message(SizedStream::new(len, futures_util::stream::empty::<Result<NativeBytes, NtexBoxErr>>()))),
       (false, FinalizedBody::Bytes(nb)) => b.body(nb),
       (false, FinalizedBody::Stream { stream, content_length }) => encode_ntex_stream(b, stream.map(|x| x.map(bytes_to_native)), content_length),
+      (false, FinalizedBody::NativeStream { stream, content_length }) => encode_ntex_stream(b, stream, content_length),
     }
   };
   if r.headers().is_empty() {

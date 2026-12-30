@@ -173,15 +173,20 @@ pub(super) async fn execute_http_pipeline_with_snap(state: &Arc<ServerState>, sn
   if is_head {
     let content_length = match &data.body {
       FinalizedBody::Bytes(b) => Some(b.len() as u64),
-      FinalizedBody::Stream { content_length, .. } | FinalizedBody::Head { content_length } => content_length.or_else(|| single_content_length(&data.headers)),
+      FinalizedBody::Stream { content_length, .. } | FinalizedBody::NativeStream { content_length, .. } | FinalizedBody::Head { content_length } => {
+        content_length.or_else(|| single_content_length(&data.headers))
+      }
       FinalizedBody::Empty => single_content_length(&data.headers),
     };
     (data.body, data.trailers) = (FinalizedBody::Head { content_length }, None);
   } else {
     #[cfg(feature = "compression")]
     apply_response_compression(&state.config.compression, ae.as_deref(), &mut data).await;
-    if let FinalizedBody::Stream { content_length, .. } = &mut data.body {
-      *content_length = content_length.or_else(|| single_content_length(&data.headers));
+    match &mut data.body {
+      FinalizedBody::Stream { content_length, .. } | FinalizedBody::NativeStream { content_length, .. } => {
+        *content_length = content_length.or_else(|| single_content_length(&data.headers));
+      }
+      _ => {}
     }
   }
   if has_on_response && (!snap.global_hooks.on_response_sync.is_empty() || !snap.global_hooks.on_response.is_empty()) {
@@ -212,9 +217,20 @@ async fn apply_response_compression(comp: &CompressionConfig, ae: Option<&str>, 
       data.body = if let Some(e) = select_compression(comp, data.status, ae, &data.headers, len) {
         apply_compression_headers(&mut data.headers, e);
         let cs = cordis_http::codec::compress_stream_native(e, stream, BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, |err| ServerError::internal(err.to_string()));
-        FinalizedBody::Stream { stream: Box::pin(futures_util::StreamExt::map(cs, |r| r.map(cordis_http::native_to_bytes))), content_length: None }
+        FinalizedBody::NativeStream { stream: cs, content_length: None }
       } else {
         FinalizedBody::Stream { stream, content_length: len }
+      };
+      return;
+    }
+    FinalizedBody::NativeStream { stream, content_length } => {
+      let len = content_length.or_else(|| single_content_length(&data.headers));
+      data.body = if let Some(e) = select_compression(comp, data.status, ae, &data.headers, len) {
+        apply_compression_headers(&mut data.headers, e);
+        let cs = cordis_http::codec::compress_stream_native(e, stream, BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, |err| ServerError::internal(err.to_string()));
+        FinalizedBody::NativeStream { stream: cs, content_length: None }
+      } else {
+        FinalizedBody::NativeStream { stream, content_length: len }
       };
       return;
     }
