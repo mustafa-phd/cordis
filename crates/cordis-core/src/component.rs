@@ -474,7 +474,7 @@ impl Context {
     let (has_inject, inject) = (!comp_inject.is_empty(), if !comp_inject.is_empty() { Arc::new(comp_inject) } else { empty_inject() });
     let fast_loading = !has_inject;
     let fast_args = fast_loading.then(|| (Arc::clone(&config), Arc::clone(&runtime)));
-    let fiber = Fiber::new_child(Arc::clone(&self.inner.root), self.without_leases(), options, config, Arc::clone(&inject), Arc::clone(&runtime), fast_loading);
+    let fiber = Fiber::new_child(Arc::clone(&self.inner.root), self.clone(), options, config, Arc::clone(&inject), Arc::clone(&runtime), fast_loading);
     let fiber_ctx = self.set_child_fiber(fiber.clone(), 1);
     runtime.add_fiber(fiber.clone());
     let parent_disp = self.fiber().attach_child_fiber(self, fiber.clone()).inspect_err(|_| {

@@ -228,6 +228,7 @@ const SVC_TLS_SIZE: usize = 16;
 pub(super) const SVC_TLS_FAST_WEAK: u32 = 1 << 30;
 pub(super) const SVC_TLS_COMBINED: u32 = 1 << 29;
 pub(super) const SVC_TLS_SKIP_ADM: u32 = 1 << 28;
+pub(super) const SVC_TLS_ANCESTOR_ADM: u32 = 1 << 27;
 pub(super) struct SvcTlsSlot {
   pub(super) reg_id: Cell<u64>,
   pub(super) iso_id: Cell<u64>,
@@ -239,6 +240,7 @@ pub(super) struct SvcTlsSlot {
   pub(super) shard_and_flags: Cell<u32>,
   pub(super) shard_ver: Cell<u64>,
   pub(super) weak: RefCell<Option<Weak<dyn Any + Send + Sync>>>,
+  pub(super) adm_ancestor: RefCell<Option<WeakFiber>>,
 }
 impl SvcTlsSlot {
   const fn empty() -> Self {
@@ -254,6 +256,7 @@ impl SvcTlsSlot {
       shard_and_flags: Cell::new(0),
       shard_ver: Cell::new(0),
       weak: RefCell::new(None),
+      adm_ancestor: RefCell::new(None),
     }
   }
 }
@@ -318,8 +321,7 @@ impl TypedEntry {
   #[inline]
   fn build_combined_table<S: Service>(&self, use_site: &Context) -> Box<dyn Any + Send + Sync> {
     let svc = Arc::clone(&self.value).downcast::<S>().ok();
-    let base = use_site.without_leases();
-    let boxed: CombinedLeaseTable<S> = svc.map(|s| Box::new(std::array::from_fn(|_| Arc::new(PaddedLease(CombinedLease { service: Arc::clone(&s), use_site: base.clone() })))));
+    let boxed: CombinedLeaseTable<S> = svc.map(|s| Box::new(std::array::from_fn(|_| Arc::new(PaddedLease(CombinedLease { service: Arc::clone(&s), use_site: use_site.clone() })))));
     Box::new(boxed) as Box<dyn Any + Send + Sync>
   }
   #[inline]
@@ -352,7 +354,7 @@ pub(super) type OldTypedSlot = (Option<Arc<TypedShard>>, Option<Arc<TypedEntry>>
 pub(super) type RemovedTypedSlot = (Option<Arc<TypedEntry>>, Option<Arc<TypedEntry>>);
 static EMPTY_NAMED_SHARD: LazyLock<Arc<NamedShard>> = LazyLock::new(|| Arc::new(NamedShard::default()));
 static EMPTY_TYPED_SHARD: LazyLock<Arc<TypedShard>> = LazyLock::new(|| Arc::new(TypedShard::Empty));
-pub(super) type TlsCacheMeta = (u64, u64, u64, bool);
+pub(super) type TlsCacheMeta = (u64, u64, u64, bool, Option<WeakFiber>);
 pub(super) type PreparedSlotLookup = (RealmId, TlsCacheMeta, Option<Fiber>);
 pub(super) type SlotLookup<'a> = (&'a str, u64, Option<TypeId>, Option<MakeWeakFn>, RealmId, u64, TlsCacheMeta);
 

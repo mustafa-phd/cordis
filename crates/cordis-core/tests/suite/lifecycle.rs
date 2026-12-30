@@ -1779,3 +1779,39 @@ async fn root_fiber_on_update_error_before_next_stays_active_and_reports_once() 
   assert_eq!(reported.len(), 1, "expected exactly 1 on_error report, got: {reported:?}");
   assert!(reported[0].contains("root update hook failed"));
 }
+
+#[tokio::test]
+async fn start_deadline_overflow_apply_and_dispose_timeout_duration_max() {
+  let root = Context::new();
+  let (applied, disposed) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+  let (a, d) = (Arc::clone(&applied), Arc::clone(&disposed));
+
+  let comp = Component::new_async(move |_| {
+    let (a, d) = (Arc::clone(&a), Arc::clone(&d));
+    async move {
+      tokio::task::yield_now().await;
+      a.fetch_add(1, Ordering::SeqCst);
+      Ok(EffectOutput::async_fn(move || async move {
+        tokio::task::yield_now().await;
+        d.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      }))
+    }
+  })
+  .with_name("duration-max-timeout");
+
+  let opts = FiberOptions { apply_timeout: Some(Duration::MAX), dispose_timeout: Some(Duration::MAX) };
+  let fiber = root.use_component_with(comp, Arc::new(()), opts).unwrap();
+
+  let snap = tokio::time::timeout(Duration::from_secs(5), fiber.settle()).await.expect("fiber.settle() must not hang on Duration::MAX apply_timeout");
+  assert_eq!(snap, FiberSnapshot::Active);
+  fiber.await_active().await.unwrap();
+  tokio::time::timeout(Duration::from_secs(5), root.flush()).await.expect("root.flush() must not hang after Duration::MAX apply");
+  assert_eq!(applied.load(Ordering::SeqCst), 1);
+
+  tokio::time::timeout(Duration::from_secs(5), fiber.dispose()).await.expect("fiber.dispose() must not hang on Duration::MAX dispose_timeout").unwrap();
+  let snap = tokio::time::timeout(Duration::from_secs(5), fiber.settle()).await.expect("fiber.settle() must not hang after dispose");
+  assert_eq!(snap, FiberSnapshot::Disposed);
+  tokio::time::timeout(Duration::from_secs(5), root.flush()).await.expect("root.flush() must not hang after Duration::MAX dispose");
+  assert_eq!(disposed.load(Ordering::SeqCst), 1);
+}

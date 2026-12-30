@@ -100,7 +100,7 @@ impl ServiceRegistryInner {
         shard_idx,
         tid,
         realm,
-        Arc::new(TypedEntry::new(tid, realm, entry.provider_is_root, Arc::clone(val), entry.check, entry.binding.id, entry.provider.clone(), entry.binding.ctx.without_leases())),
+        Arc::new(TypedEntry::new(tid, realm, entry.provider_is_root, Arc::clone(val), entry.check, entry.binding.id, entry.provider.clone(), entry.binding.ctx.clone())),
       )),
       _ => None,
     });

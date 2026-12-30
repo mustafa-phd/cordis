@@ -1,6 +1,6 @@
 use crate::{
   context::Context,
-  fiber::Fiber,
+  fiber::{Fiber, WeakFiber},
   service::Service,
   utils::{AnyArc, CoreError},
 };
@@ -156,11 +156,12 @@ impl AdmResolution {
       Self::Ancestor(f, o) => Some((Some(f), *o)),
     }
   }
-  pub(super) fn tls_cache_meta(&self, fiber_id: u64, struct_ep: u64, svc_ep: u64) -> (u64, u64, u64, bool) {
+  pub(super) fn tls_cache_meta(&self, fiber_id: u64, struct_ep: u64, svc_ep: u64) -> (u64, u64, u64, bool, Option<WeakFiber>) {
     match self {
-      Self::None(_) => (fiber_id, struct_ep, svc_ep, false),
-      Self::SelfFiber(opt) => (fiber_id, struct_ep, svc_ep, !*opt),
-      _ => (u64::MAX, 0, 0, false),
+      Self::None(_) => (fiber_id, struct_ep, svc_ep, false, None),
+      Self::SelfFiber(opt) => (fiber_id, struct_ep, svc_ep, !*opt, None),
+      Self::Ancestor(f_adm, opt) => (fiber_id, struct_ep, svc_ep, !*opt, Some(f_adm.downgrade())),
+      Self::Denied => (u64::MAX, 0, 0, false, None),
     }
   }
 }
