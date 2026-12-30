@@ -110,6 +110,27 @@ fn run_perf_benchmarks() {
     black_box(scratch.as_bytes().len());
   });
 
+  let mut large_msg = (*msg_ascii).clone();
+  large_msg.args.push(LogValue::String("x".repeat(8 * 1024)));
+  let mut large_scratch = EncodeScratch::new(16 * 1024);
+  bench("encode_postcard_record_8k", 20_000, || {
+    encode_record_into(opts_pc, &large_msg, &mut large_scratch).unwrap();
+    black_box(large_scratch.as_bytes().len());
+  });
+
+  let msg_pc_bytes = msg_ascii.to_postcard().unwrap();
+  bench("decode_postcard_message", 20_000, || {
+    black_box(Message::from_postcard(&msg_pc_bytes).unwrap());
+  });
+
+  #[cfg(feature = "json")]
+  {
+    let msg_json_str = serde_json::to_string(&*msg_ascii).unwrap();
+    bench("decode_json_message", 20_000, || {
+      black_box(serde_json::from_str::<Message>(&msg_json_str).unwrap());
+    });
+  }
+
   let mut filter = LogLevelFilter::default();
   filter.set_default_level(Some(LoggerLevel::Info.as_u8()));
   for i in 0..32u32 {

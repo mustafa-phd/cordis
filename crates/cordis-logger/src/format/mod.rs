@@ -4,7 +4,7 @@ mod pretty;
 
 use cordis_integrity::HEX_LOWER;
 use cordis_integrity::ascii::DEC_DIGITS_LUT;
-use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, encode_postcard_into_bounded};
+use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, encode_postcard_framed_into_bounded};
 use serde::{Deserialize, Serialize};
 
 use crate::message::{LogValue, Message};
@@ -275,19 +275,10 @@ pub fn encode_record_into(opts: FormatOptions, msg: &Message, scratch: &mut Enco
       check_msg_depth(msg).map_err(|e| enc_err_msg(e, max_bytes))?;
       let out = &mut scratch.buf;
       out.reserve(132.min(max_bytes));
-      encode_postcard_into_bounded(msg, out, max_bytes - 4).map_err(|e| match e {
+      encode_postcard_framed_into_bounded(msg, out, max_bytes).map_err(|e| match e {
         PostcardDecodeError::PayloadTooLarge { .. } => enc_err_msg(EncErr::MaxBytes, max_bytes),
         other => other.to_string(),
-      })?;
-      let payload_len = out.len();
-      let frame_len = u32::try_from(payload_len).map_err(|_| {
-        out.clear();
-        "postcard frame > u32".to_owned()
-      })?;
-      out.resize(payload_len + 4, 0);
-      out.copy_within(..payload_len, 4);
-      out[..4].copy_from_slice(&frame_len.to_be_bytes());
-      Ok(())
+      })
     }
   }
 }

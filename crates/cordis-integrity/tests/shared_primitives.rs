@@ -377,6 +377,21 @@ fn bounded_postcard_encode_into_and_stack_to_heap_helpers() {
   postcard::serialize_with_flavor(&large, StackOrVecFlavor::new(&mut big_buf, 1024, &mut big_ovf)).unwrap();
   assert!(big_buf.is_spilled() && big_buf.as_slice() == expected_large.as_slice());
   assert_eq!(big_buf.into_vec(), expected_large);
+
+  // Zero-copy 4-byte length-prefixed framed encoder tests.
+  use cordis_integrity::codec::encode_postcard_framed_into_bounded;
+  let mut framed = vec![0xFF; 8];
+  encode_postcard_framed_into_bounded(&small, &mut framed, expected_small.len() + 4).unwrap();
+  assert_eq!(u32::from_be_bytes([framed[0], framed[1], framed[2], framed[3]]) as usize, expected_small.len());
+  assert_eq!(&framed[4..], expected_small.as_slice());
+
+  // Payload exceeding max_bytes - 4 fails and clears buffer.
+  assert!(matches!(encode_postcard_framed_into_bounded(&small, &mut framed, expected_small.len() + 3), Err(PostcardDecodeError::PayloadTooLarge { .. })));
+  assert!(framed.is_empty());
+
+  // max_bytes < 4 fails immediately.
+  assert_eq!(encode_postcard_framed_into_bounded(&small, &mut framed, 3), Err(PostcardDecodeError::PayloadTooLarge { actual: 4, max: 3 }));
+  assert!(framed.is_empty());
 }
 
 #[test]

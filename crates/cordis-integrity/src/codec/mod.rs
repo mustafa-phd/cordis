@@ -12,7 +12,7 @@ use serde::de::{Deserialize, DeserializeOwned};
 pub(crate) use self::depth::decode_postcard_canonical_seed_prefix;
 #[cfg(any(feature = "ledger", feature = "pqc"))]
 pub(crate) use self::depth::decode_postcard_canonical_seed_with_limits;
-pub use self::depth::{DepthState, DepthWrap};
+pub use self::depth::{DepthGuard, DepthState, DepthWrap, WrapState};
 pub use self::varint::{VarintError, WireCursor, WireCursorError, postcard_varint_len, read_varint_u64, varint_u64_len, write_len_prefixed_bytes, write_varint_u64};
 
 pub const DEFAULT_MAX_POSTCARD_BYTES: usize = 4 * 1024 * 1024;
@@ -82,13 +82,73 @@ pub fn encode_postcard<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, post
   postcard::to_allocvec(value)
 }
 
+struct BoundedVecFlavor<'a> {
+  buf: &'a mut Vec<u8>,
+  limit: usize,
+  overflow_size: &'a mut Option<usize>,
+}
+
+impl postcard::ser_flavors::Flavor for BoundedVecFlavor<'_> {
+  type Output = ();
+  #[inline(always)]
+  fn try_push(&mut self, data: u8) -> Result<(), postcard::Error> {
+    let next_len = self.buf.len().saturating_add(1);
+    if next_len > self.limit {
+      *self.overflow_size = Some(next_len);
+      return Err(postcard::Error::SerializeBufferFull);
+    }
+    self.buf.push(data);
+    Ok(())
+  }
+  #[inline(always)]
+  fn try_extend(&mut self, data: &[u8]) -> Result<(), postcard::Error> {
+    let next_len = self.buf.len().saturating_add(data.len());
+    if next_len > self.limit {
+      *self.overflow_size = Some(next_len);
+      return Err(postcard::Error::SerializeBufferFull);
+    }
+    self.buf.extend_from_slice(data);
+    Ok(())
+  }
+  #[inline(always)]
+  fn finalize(self) -> Result<(), postcard::Error> {
+    Ok(())
+  }
+}
+
 pub fn encode_postcard_into_bounded<T: Serialize + ?Sized>(value: &T, buf: &mut Vec<u8>, max_bytes: usize) -> Result<(), PostcardDecodeError> {
   buf.clear();
-  let (mut tmp, mut overflow) = (StackOrVecBuf::<0>::Heap(core::mem::take(buf)), None);
-  let res = postcard::serialize_with_flavor(value, StackOrVecFlavor::new(&mut tmp, max_bytes, &mut overflow)).map_err(|err| map_bounded_ser_err(err, overflow, max_bytes));
-  *buf = tmp.into_vec();
-  res.is_err().then(|| buf.clear());
+  let mut overflow = None;
+  let res = postcard::serialize_with_flavor(value, BoundedVecFlavor { buf, limit: max_bytes, overflow_size: &mut overflow }).map_err(|err| map_bounded_ser_err(err, overflow, max_bytes));
+  if res.is_err() {
+    buf.clear();
+  }
   res
+}
+
+/// Encodes `value` directly after a 4-byte big-endian payload length prefix in `buf`,
+/// writing the frame in a single pass with zero buffer shifting.
+#[inline]
+pub fn encode_postcard_framed_into_bounded<T: Serialize + ?Sized>(value: &T, buf: &mut Vec<u8>, max_bytes: usize) -> Result<(), PostcardDecodeError> {
+  buf.clear();
+  if max_bytes < 4 {
+    return Err(PostcardDecodeError::PayloadTooLarge { actual: 4, max: max_bytes });
+  }
+  let max_frame = max_bytes.min((u32::MAX as usize).saturating_add(4));
+  buf.extend_from_slice(&[0u8; 4]);
+  let mut overflow = None;
+  let res = postcard::serialize_with_flavor(value, BoundedVecFlavor { buf, limit: max_frame, overflow_size: &mut overflow }).map_err(|err| map_bounded_ser_err(err, overflow, max_frame));
+  if res.is_err() {
+    buf.clear();
+    return res;
+  }
+  let payload_len = buf.len() - 4;
+  let Ok(frame_len) = u32::try_from(payload_len) else {
+    buf.clear();
+    return Err(PostcardDecodeError::PayloadTooLarge { actual: buf.len(), max: max_frame });
+  };
+  buf[..4].copy_from_slice(&frame_len.to_be_bytes());
+  Ok(())
 }
 
 pub fn encode_postcard_bounded<T: Serialize + ?Sized>(value: &T, max_bytes: usize) -> Result<Vec<u8>, PostcardDecodeError> {

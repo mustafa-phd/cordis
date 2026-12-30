@@ -265,45 +265,45 @@ impl Span {
 }
 
 pub struct Instrumented<F> {
-  inner: F,
+  inner: Pin<Box<F>>,
   span: Span,
 }
 impl<F> Instrumented<F> {
   #[inline]
   pub fn new(inner: F, span: Span) -> Self {
-    Self { inner, span }
+    Self { inner: Box::pin(inner), span }
   }
   pub fn span(&self) -> Span {
     self.span.clone()
   }
   pub fn inner(&self) -> &F {
-    &self.inner
+    self.inner.as_ref().get_ref()
   }
-  pub fn into_inner(self) -> F {
+  pub fn into_inner_pinned(self) -> Pin<Box<F>> {
     self.inner
   }
 }
-impl<F: Future + Unpin> Future for Instrumented<F> {
+impl<F: Unpin> Instrumented<F> {
+  pub fn into_inner(self) -> F {
+    *Pin::into_inner(self.inner)
+  }
+}
+impl<F: Future> Future for Instrumented<F> {
   type Output = F::Output;
   #[inline]
   fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = &mut *self;
     let _guard = this.span.enter();
-    Pin::new(&mut this.inner).poll(cx)
+    this.inner.as_mut().poll(cx)
   }
 }
 
 pub trait Instrument: Future + Sized {
-  fn instrument(self, span: Span) -> impl Future<Output = Self::Output>;
+  fn instrument(self, span: Span) -> Instrumented<Self>;
 }
 impl<F: Future> Instrument for F {
   #[inline]
-  async fn instrument(self, span: Span) -> Self::Output {
-    let mut fut = std::pin::pin!(self);
-    std::future::poll_fn(|cx| {
-      let _guard = span.enter();
-      fut.as_mut().poll(cx)
-    })
-    .await
+  fn instrument(self, span: Span) -> Instrumented<Self> {
+    Instrumented::new(self, span)
   }
 }
