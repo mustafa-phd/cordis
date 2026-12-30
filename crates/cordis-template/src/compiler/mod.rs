@@ -219,6 +219,7 @@ impl<'a> Scanner<'a, '_> {
       let rest = self.rest();
       match rest.as_bytes()[0] {
         b'{' if is_stop_kw(rest, stop_kws) => break,
+        b @ (b'{' | b'}') if text_ctx == EscapeContext::Text && self.suppresses_nonce() => (lit.push(b as char), self.i += 1).1,
         b @ (b'{' | b'}') if rest.as_bytes().get(1) == Some(&b) => (lit.push(b as char), self.i += 2).1,
         b'{' => (Self::flush_lit(&mut ops, &mut lit), ops.push(self.scan_brace_op(BlockMode::Content(text_ctx, !matches!(named_slots, SlotTarget::None)))?.0)).1,
         b'}' => return Err(TemplateError::parse("unbalanced `}` brace", self.sp(self.i))),
@@ -245,7 +246,12 @@ impl<'a> Scanner<'a, '_> {
                 self.scan_markup_or_comment(&mut lit)?;
                 continue;
               }
-              Some(b'{' | b'/') if let Some(off) = dynamic_tag_brace_offset(rest) => return Err(TemplateError::parse("dynamic interpolation is not allowed in HTML tag names", self.sp(self.i + off))),
+              Some(b'{' | b'/')
+                if !self.suppresses_nonce()
+                  && let Some(off) = dynamic_tag_brace_offset(rest) =>
+              {
+                return Err(TemplateError::parse("dynamic interpolation is not allowed in HTML tag names", self.sp(self.i + off)));
+              }
               Some(b'/') if !self.foreign_ns.is_root() && rest.as_bytes().get(2).is_some_and(u8::is_ascii_alphabetic) => {
                 let after = &rest[2..];
                 let nlen = after.bytes().take_while(|c| c.is_ascii_alphanumeric() || *c == b'-').count();
@@ -259,12 +265,15 @@ impl<'a> Scanner<'a, '_> {
                 let is_delim = tag_delim(ab.get(fast_len));
                 let nlen = if is_delim {
                   fast_len
-                } else if let Some(off) = dynamic_tag_brace_offset(rest) {
+                } else if !self.suppresses_nonce()
+                  && let Some(off) = dynamic_tag_brace_offset(rest)
+                {
                   return Err(TemplateError::parse("dynamic interpolation is not allowed in HTML tag names", self.sp(self.i + off)));
                 } else {
                   html_tag_name_len(after_lt)
                 };
-                if (b.is_ascii_uppercase() || (b == b's' && nlen == 4 && after_lt.starts_with("slot")))
+                if !self.suppresses_nonce()
+                  && (b.is_ascii_uppercase() || (b == b's' && nlen == 4 && after_lt.starts_with("slot")))
                   && let open = self.i
                   && let Some((op, routed)) = self.try_scan_tag(!matches!(named_slots, SlotTarget::None), is_delim.then_some(fast_len))?
                 {

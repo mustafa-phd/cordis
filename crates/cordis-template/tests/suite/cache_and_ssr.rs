@@ -1439,7 +1439,7 @@ mod server {
   }
 
   #[tokio::test]
-  async fn streaming_route_enforces_fallback_timeout_when_render_timeout_is_none() {
+  async fn streaming_route_respects_disabled_timeout_when_render_timeout_is_none() {
     let cfg = TemplateConfig { render_options: RenderOptions::default().with_render_timeout(None).with_streaming_mode(cordis_ssr::StreamingMode::InOrder), ..Default::default() };
     let (ctx, server, svc) = start_server_with_templates(Some(cfg)).await;
     assert_eq!(svc.render_timeout(), None);
@@ -1447,22 +1447,23 @@ mod server {
     let rx = Arc::new(Mutex::new(rx));
     svc.register_host_fn("block_none_timeout", move |_| {
       let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
-      Ok(TemplateValue::String("never".into()))
+      Ok(TemplateValue::String("after-5s".into()))
     });
     svc.register_template("hang.cordis", "<p>{block_none_timeout()}</p>").unwrap();
     mount_stream_empty(&ctx, &["/hang-stream", "hang.cordis"]);
     tokio::time::pause();
-    let mut fut = Box::pin(inject_bytes(&server, "/hang-stream"));
-    for step in [Duration::ZERO, Duration::from_millis(4900)] {
+    let mut fut = Box::pin(inject_stream(&server, "/hang-stream"));
+    for step in [Duration::ZERO, Duration::from_millis(5100)] {
       if !step.is_zero() {
         tokio::time::advance(step).await;
       }
-      tokio::select! { biased; _ = &mut fut => panic!("expected /hang-stream pending before 5s fallback"), _ = tokio::task::yield_now() => {} }
+      tokio::select! { biased; _ = &mut fut => panic!("expected /hang-stream to remain pending past 5s when render_timeout is None"), _ = tokio::task::yield_now() => {} }
     }
-    tokio::time::advance(Duration::from_millis(200)).await;
-    assert_eq!(tokio::time::timeout(Duration::from_secs(5), fut).await.unwrap().0, 500);
+    let _ = tx.send(());
+    let (status, _, body) = tokio::time::timeout(Duration::from_secs(5), fut).await.unwrap();
+    assert_eq!(status, 200);
+    assert!(body.contains("<p>after-5s</p>"), "expected rendered stream body after release: {body}");
     tokio::time::resume();
-    drop(tx);
     ctx.fiber().dispose().await.unwrap();
   }
 
@@ -4663,4 +4664,196 @@ fn cdata_outside_foreign_namespaces_closes_as_bogus_comment_and_sanitizes_html()
   assert_eq!(cordis_ssr::scan_markup_decl_in("<![CDATA[></head>]]>", true), Some(20));
   let head_out = cordis_template::render_to_string(&compile("<head><![CDATA[><script>alert(1)</script></head>]]>"), &empty, &ctx).unwrap();
   assert!(head_out.contains(r#"<script nonce="req-nonce-123">alert(1)</script>"#), "head CDATA diverged from find_head_close: {head_out}");
+}
+
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn render_timeout_ms_zero_disables_mounted_route_timeout_while_default_preserves_5s() {
+  use crate::get_req;
+  use cordis_server::{Server, ServerConfig};
+  use cordis_template::{TemplateConfig, TemplateService, mount_template_route, mount_template_stream_route};
+  use futures_util::StreamExt as _;
+  use std::time::Duration;
+
+  struct ResumeTimeOnDrop;
+  impl Drop for ResumeTimeOnDrop {
+    fn drop(&mut self) {
+      tokio::time::resume();
+    }
+  }
+
+  let disabled_cfg: TemplateConfig = serde_json::from_str(r#"{"render_options":{"render_timeout_ms":0,"boundary_timeout_ms":0,"error_mode":"strict"}}"#).unwrap();
+  assert_eq!(disabled_cfg.render_options.render_timeout, None);
+  assert_eq!(TemplateService::with_config(disabled_cfg.clone()).render_timeout(), None);
+
+  let default_cfg: TemplateConfig = serde_json::from_str(r#"{"render_options":{"boundary_timeout_ms":0,"error_mode":"strict"}}"#).unwrap();
+  assert_eq!(default_cfg.render_options.render_timeout, Some(cordis_ssr::DEFAULT_RENDER_TIMEOUT));
+
+  tokio::time::pause();
+  let _resume = ResumeTimeOnDrop;
+
+  // 1. With render_timeout_ms = 0, both buffered and streaming mounted routes survive past the old 5s fallback (10s virtual time).
+  for stream in [false, true] {
+    let ctx = cordis_core::Context::new();
+    let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+    let svc = Arc::new(TemplateService::with_config(disabled_cfg.clone()));
+    svc.register_template("slow.cordis", "<div><slot name=\"s\">FB</slot></div>").unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (e_cb, r_cb) = (Arc::clone(&entered), Arc::clone(&release));
+    svc.register_async_slot("s", move || {
+      let (e, r) = (Arc::clone(&e_cb), Arc::clone(&r_cb));
+      async move {
+        e.notify_one();
+        r.notified().await;
+        Ok("<span>READY_AFTER_10S</span>".to_owned())
+      }
+    });
+    let _tp = ctx.provide(Arc::clone(&svc)).unwrap();
+    if stream {
+      mount_template_stream_route(&ctx, "/slow", "slow.cordis", |_| HashMap::new()).unwrap();
+    } else {
+      mount_template_route(&ctx, "/slow", "slow.cordis", |_| HashMap::new()).unwrap();
+    }
+    let req_fut = async {
+      let resp = server.inject(get_req("/slow")).await;
+      let status = resp.status;
+      let body = match resp.body {
+        cordis_server::FinalizedBody::Bytes(b) => crate::decode_body_str(resp.headers.get("content-type"), b.to_vec()),
+        cordis_server::FinalizedBody::NativeStream { mut stream, .. } => {
+          let mut out = Vec::new();
+          while let Some(chunk) = stream.next().await {
+            out.extend_from_slice(&chunk.unwrap());
+          }
+          String::from_utf8(out).unwrap()
+        }
+        _ => panic!("unexpected FinalizedBody variant for stream={stream}"),
+      };
+      (status, body)
+    };
+    let ((status, body), ()) = tokio::join!(req_fut, async {
+      entered.notified().await;
+      tokio::time::advance(Duration::from_secs(10)).await;
+      tokio::task::yield_now().await;
+      release.notify_one();
+    });
+    assert_eq!(status, 200, "render_timeout_ms=0 must not time out at 5s (stream={stream})");
+    assert!(body.contains("READY_AFTER_10S"), "expected resolved slot after 10s (stream={stream}): {body}");
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  // 2. With render_timeout_ms set (or omitted -> DEFAULT_RENDER_TIMEOUT), timeout is enforced on mounted routes.
+  let timed_cfg: TemplateConfig = serde_json::from_str(r#"{"render_options":{"render_timeout_ms":5000,"boundary_timeout_ms":0,"error_mode":"strict"}}"#).unwrap();
+  assert_eq!(timed_cfg.render_options.render_timeout, Some(Duration::from_secs(5)));
+  let ctx = cordis_core::Context::new();
+  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  let svc = Arc::new(TemplateService::with_config(timed_cfg));
+  svc.register_template("slow.cordis", "<div><slot name=\"s\">FB</slot></div>").unwrap();
+  let entered = Arc::new(tokio::sync::Notify::new());
+  let e_cb = Arc::clone(&entered);
+  svc.register_async_slot("s", move || {
+    let e = Arc::clone(&e_cb);
+    async move {
+      e.notify_one();
+      futures_util::future::pending::<Result<String, TemplateError>>().await
+    }
+  });
+  let _tp = ctx.provide(Arc::clone(&svc)).unwrap();
+  mount_template_route(&ctx, "/slow", "slow.cordis", |_| HashMap::new()).unwrap();
+  let (resp, ()) = tokio::join!(server.inject(get_req("/slow")), async {
+    entered.notified().await;
+    tokio::time::advance(Duration::from_secs(6)).await;
+  });
+  assert_eq!(resp.status, 500, "configured render_timeout_ms must still enforce timeout");
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn slot_resolver_distinguishes_unregistered_none_from_provider_error() {
+  use cordis_ssr::{ErrorMode, NoncePolicy, RenderOptions};
+  use cordis_template::{SlotFuture, TemplateSlotResolver, TemplateSlotResolverService, render_stream, render_to_string_async};
+  use futures_util::StreamExt as _;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  struct TestResolver;
+  impl TemplateSlotResolver for TestResolver {
+    fn has_providers(&self) -> bool {
+      true
+    }
+    fn resolve_slot(&self, slot_name: &str, _props: &[u8]) -> SlotFuture {
+      match slot_name {
+        "ok" => Box::pin(async { Ok(Some("<b>OK</b>".to_owned())) }),
+        "missing" => Box::pin(async { Ok(None) }),
+        "boom" => Box::pin(async { Err(TemplateError::Render("wasm slot crashed".to_owned())) }),
+        other => panic!("unexpected slot `{other}`"),
+      }
+    }
+  }
+
+  let resolver = TemplateSlotResolverService::new(Arc::new(TestResolver));
+  let empty = HashMap::new();
+  let tpl_missing_fb = compile(r#"<div><slot name="missing">DEFAULT_FB</slot></div>"#);
+  let tpl_missing_empty = compile(r#"<div><slot name="missing" /></div>"#);
+  let tpl_boom_fb = compile(r#"<div><slot name="boom">ERR_FB</slot></div>"#);
+  let tpl_boom_empty = compile(r#"<div><slot name="boom" /></div>"#);
+
+  let make_ctx = |mode: ErrorMode, errs: &Arc<AtomicUsize>, force_ssr: bool| {
+    let ec = Arc::clone(errs);
+    let mut opts = RenderOptions::new()
+      .with_nonce_policy(NoncePolicy::Disabled)
+      .with_error_mode(mode)
+      .with_on_error(move |_| _ = ec.fetch_add(1, Ordering::SeqCst))
+      .with_error_fallback(|_| "CUSTOM_ERR".to_owned());
+    if force_ssr {
+      opts = opts.with_on_all_ready(|| {});
+    }
+    RenderContext::new().with_options(opts).with_slot_resolver(resolver.clone())
+  };
+
+  for force_ssr in [false, true] {
+    // 1. Unregistered slot Ok(None) renders fallback silently in Strict mode without calling on_error.
+    let errs = Arc::new(AtomicUsize::new(0));
+    let ctx = make_ctx(ErrorMode::Strict, &errs, force_ssr);
+    assert_eq!(render_to_string_async(&tpl_missing_fb, &empty, &ctx).await.unwrap(), "<div>DEFAULT_FB</div>");
+    assert_eq!(render_to_string_async(&tpl_missing_empty, &empty, &ctx).await.unwrap(), "<div></div>");
+    assert_eq!(errs.load(Ordering::SeqCst), 0, "Ok(None) must not trigger on_error (force_ssr={force_ssr})");
+
+    // 2. Provider failure Err(...) fails Strict mode and triggers on_error.
+    let errs = Arc::new(AtomicUsize::new(0));
+    let ctx = make_ctx(ErrorMode::Strict, &errs, force_ssr);
+    let err = render_to_string_async(&tpl_boom_fb, &empty, &ctx).await.unwrap_err();
+    assert!(err.to_string().contains("wasm slot crashed"), "unexpected strict error: {err:?}");
+    assert_eq!(errs.load(Ordering::SeqCst), 1, "Err(...) must trigger on_error in Strict mode (force_ssr={force_ssr})");
+
+    // 3. Provider failure Err(...) in Fallback mode triggers on_error and renders slot fallback or error_fallback.
+    let errs = Arc::new(AtomicUsize::new(0));
+    let ctx = make_ctx(ErrorMode::Fallback, &errs, force_ssr);
+    assert_eq!(render_to_string_async(&tpl_boom_fb, &empty, &ctx).await.unwrap(), "<div>ERR_FB</div>");
+    assert_eq!(render_to_string_async(&tpl_boom_empty, &empty, &ctx).await.unwrap(), "<div>CUSTOM_ERR</div>");
+    assert_eq!(errs.load(Ordering::SeqCst), 2, "Err(...) must trigger on_error in Fallback mode (force_ssr={force_ssr})");
+  }
+
+  // 4. Streaming path preserves Ok(None) vs Err(...) distinction in Strict and Fallback modes.
+  let errs = Arc::new(AtomicUsize::new(0));
+  let strict_ctx = make_ctx(ErrorMode::Strict, &errs, false);
+  let mut ok_stream = render_stream(&tpl_missing_fb, &empty, &strict_ctx).unwrap();
+  let mut out = String::new();
+  while let Some(chunk) = ok_stream.next().await {
+    out.push_str(&chunk.unwrap());
+  }
+  assert!(out.contains("DEFAULT_FB"), "stream Ok(None) missing fallback: {out}");
+  assert_eq!(errs.load(Ordering::SeqCst), 0);
+
+  let errs = Arc::new(AtomicUsize::new(0));
+  let strict_ctx = make_ctx(ErrorMode::Strict, &errs, false);
+  let mut boom_stream = render_stream(&tpl_boom_fb, &empty, &strict_ctx).unwrap();
+  let mut saw_err = None;
+  while let Some(chunk) = boom_stream.next().await {
+    if let Err(e) = chunk {
+      saw_err = Some(e);
+      break;
+    }
+  }
+  assert!(saw_err.as_ref().is_some_and(|e| e.to_string().contains("wasm slot crashed")), "expected stream strict error, got {saw_err:?}");
+  assert_eq!(errs.load(Ordering::SeqCst), 1);
 }

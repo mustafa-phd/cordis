@@ -15,24 +15,25 @@ use std::{
   pin::Pin,
   sync::{Arc, atomic::AtomicBool},
   task::{Context, Poll},
-  time::Duration,
 };
 use tokio::{sync::OwnedSemaphorePermit, time::Instant};
-const TEMPLATE_RENDER_TIMEOUT: Duration = Duration::from_secs(5);
 fn map_tpl_err(e: TemplateError) -> ServerError {
   match e {
     TemplateError::Cache(_) => HttpError::new(404, Some("Not Found")).with_code("TEMPLATE_NOT_FOUND").into(),
     other => ServerError::internal(other.redacted_message()),
   }
 }
-async fn run_until_deadline<T>(deadline: Instant, abort: &AbortController, fut: impl Future<Output = Result<T, TemplateError>>) -> Result<T, ServerError> {
-  tokio::time::timeout_at(deadline, fut).await.map_err(|_| (abort.abort(), ServerError::internal(VmErrorKind::Cancelled.redacted_label())).1)?.map_err(map_tpl_err)
+async fn run_until_deadline<T>(deadline: Option<Instant>, abort: &AbortController, fut: impl Future<Output = Result<T, TemplateError>>) -> Result<T, ServerError> {
+  match deadline {
+    Some(d) => tokio::time::timeout_at(d, fut).await.map_err(|_| (abort.abort(), ServerError::internal(VmErrorKind::Cancelled.redacted_label())).1)?.map_err(map_tpl_err),
+    None => fut.await.map_err(map_tpl_err),
+  }
 }
-async fn run_ssr_until<T>(deadline: Instant, error_mode: ErrorMode, abort: &AbortController, fut: impl Future<Output = Result<T, TemplateError>>) -> Result<T, ServerError> {
+async fn run_ssr_until<T>(deadline: Option<Instant>, error_mode: ErrorMode, abort: &AbortController, fut: impl Future<Output = Result<T, TemplateError>>) -> Result<T, ServerError> {
   if error_mode == ErrorMode::Fallback { fut.await.map_err(map_tpl_err) } else { run_until_deadline(deadline, abort, fut).await }
 }
 async fn maybe_collect_head(
-  req: &Request, head: Option<&Scoped<RenderHead>>, page_title: Option<String>, opts: &RenderOptions, deadline: Instant, abort: &AbortController,
+  req: &Request, head: Option<&Scoped<RenderHead>>, page_title: Option<String>, opts: &RenderOptions, deadline: Option<Instant>, abort: &AbortController,
 ) -> Result<Vec<Html>, ServerError> {
   run_ssr_until(deadline, opts.error_mode, abort, collect_head_nodes(req.path(), head, page_title, opts, None)).await
 }
@@ -55,7 +56,7 @@ impl Stream for GuardedTemplateStream {
   }
 }
 async fn render_mounted<T: Send + 'static>(
-  t: Scoped<TemplateService>, resolved: Arc<(PathBuf, Option<PathBuf>)>, permit: OwnedSemaphorePermit, (deadline, abort): (Instant, &AbortController),
+  t: Scoped<TemplateService>, resolved: Arc<(PathBuf, Option<PathBuf>)>, permit: OwnedSemaphorePermit, (deadline, abort): (Option<Instant>, &AbortController),
   slot_resolver: Option<TemplateSlotResolverService>, opts: RenderOptions, render: impl FnOnce(&CompiledTemplate, &RenderContext) -> Result<T, TemplateError> + Send + 'static,
 ) -> Result<(T, RenderContext, OwnedSemaphorePermit), ServerError> {
   let (out, rc) =
@@ -84,8 +85,8 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
           res.set_html_with_options(html, &opts);
           return Ok(());
         }
-        let (deadline, abort) = (Instant::now() + t.render_timeout().unwrap_or(TEMPLATE_RENDER_TIMEOUT), AbortController::new());
-        let rem = || Some(deadline.saturating_duration_since(Instant::now()));
+        let (deadline, abort) = (t.render_timeout().and_then(|d| Instant::now().checked_add(d)), AbortController::new());
+        let rem = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
         let (mut guard, active_resolver) = (AbortOnDrop(abort.clone(), true), slots_active.then_some(resolver).flatten());
         let page_title = extract_page_title(&props, head_active);
         let mut opts = t.request_opts().map_err(map_tpl_err)?;

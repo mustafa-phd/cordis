@@ -2044,17 +2044,17 @@ fn foreign_svg_math_hooks_and_scope_isolation_across_components_and_slots() {
   let r1 = render_to_string(&compile("<Card><svg><script /></svg></Card>"), &p, &ctx).unwrap();
   assert!(r1.contains("<svg><script"), "expected self-closing foreign script inside component body: {r1}");
 
-  // 2. <math><script>{x}</script></math> inside control block in component body.
-  let r2 = render_to_string(&compile("<Card>{#if ok}<math><script>{x}</script></math>{/if}</Card>"), &p, &ctx).unwrap();
-  assert!(r2.contains(r#"<math><script nonce="n456">42</script></math>"#), "expected evaluated expr inside foreign math script in block: {r2}");
+  // 2. <math><script>{x}</script></math> inside control block in component body stays literal raw text (no XSS interpolation) while self-closing <script /> proves foreign mode.
+  let r2 = render_to_string(&compile("<Card>{#if ok}<math><script>{x}</script><script /></math>{/if}</Card>"), &p, &ctx).unwrap();
+  assert!(r2.contains(r#"<math><script nonce="n456">{x}</script><script nonce="n456" /></math>"#), "expected literal foreign math script in block: {r2}");
 
-  // 3. Slotted <svg slot="icon"> enters foreign mode and evaluates {x}.
-  let r3 = render_to_string(&compile(r#"<Card><svg slot="icon"><script>{x}</script></svg></Card>"#), &p, &ctx).unwrap();
-  assert!(r3.contains(r#"<svg><script nonce="n456">42</script></svg>"#), "expected evaluated expr inside slotted svg: {r3}");
+  // 3. Slotted <svg slot="icon"> enters foreign mode (<svg><title> is HTML integration point evaluating {x}, while foreign <script> stays literal).
+  let r3 = render_to_string(&compile(r#"<Card><svg slot="icon"><title>{x}</title><script>{x}</script></svg></Card>"#), &p, &ctx).unwrap();
+  assert!(r3.contains(r#"<svg><title>42</title><script nonce="n456">{x}</script></svg>"#), "expected foreign mode in slotted svg: {r3}");
 
   // 4. Nested same-tag <svg> inside slotted <svg> decrements foreign_depth accurately.
-  let r4 = render_to_string(&compile(r#"<Card><svg slot="icon"><svg></svg><script>{x}</script></svg></Card>"#), &p, &ctx).unwrap();
-  assert!(r4.contains(r#"<svg><svg></svg><script nonce="n456">42</script></svg>"#), "nested svg inside slotted svg failed: {r4}");
+  let r4 = render_to_string(&compile(r#"<Card><svg slot="icon"><svg></svg><title>{x}</title><script>{x}</script></svg></Card>"#), &p, &ctx).unwrap();
+  assert!(r4.contains(r#"<svg><svg></svg><title>42</title><script nonce="n456">{x}</script></svg>"#), "nested svg inside slotted svg failed: {r4}");
 
   // 5. Unclosed <svg> inside named slot does not leak foreign_depth to sibling <script>.
   let r5 = render_to_string(&compile(r#"<Card><div slot="a"><svg></div><script>let a = 1</script></Card>"#), &p, &ctx).unwrap();
@@ -2069,8 +2069,8 @@ fn foreign_svg_math_hooks_and_scope_isolation_across_components_and_slots() {
   assert!(r7.contains(r#"<script nonce="n456">let fb = 1</script>"#), "unclosed svg in slot fallback leaked past </slot>: {r7}");
 
   // 8. Inherited foreign_depth on entry for component default body inside outer <svg>.
-  let r8 = render_to_string(&compile("<svg><Card><script>{x}</script></Card></svg>"), &p, &ctx).unwrap();
-  assert!(r8.contains(r#"<script nonce="n456">42</script>"#), "component body inside outer svg should inherit foreign_depth: {r8}");
+  let r8 = render_to_string(&compile("<svg><Card><title>{x}</title><script>{x}</script></Card></svg>"), &p, &ctx).unwrap();
+  assert!(r8.contains(r#"<title>42</title><script nonce="n456">{x}</script>"#), "component body inside outer svg should inherit foreign_depth: {r8}");
 }
 
 #[tokio::test]
@@ -2137,4 +2137,72 @@ async fn insights_control_flow_foreign_ns_nonce_fallback_and_async_lifecycle() {
   let rendered = render_to_string_async(&async_tpl, &HashMap::new(), &async_ctx).await.unwrap();
   assert_eq!(rendered, "<div><span>slot</span></div>");
   assert_eq!((sh.load(Ordering::SeqCst), al.load(Ordering::SeqCst)), (1, 1), "render_to_string_async must invoke on_shell_ready and on_all_ready once");
+}
+
+#[test]
+fn svg_and_math_script_style_forbid_interpolation_and_allow_literal_braces() {
+  use cordis_ssr::RenderOptions;
+  let ctx = ctx_with_components([("Card", "<p>CARD</p>")]).with_options(RenderOptions::new().with_nonce("n-xss"));
+  let attacker = props([("user", TemplateValue::String("\"; alert(1); //".into()))]);
+
+  // 1. SVG <script> never interpolates attacker-controlled props and preserves CSP nonce.
+  let svg_xss = render_to_string(&compile(r#"<svg><script>const x = "{user}";</script></svg>"#), &attacker, &ctx).unwrap();
+  assert_eq!(svg_xss, r#"<svg><script nonce="n-xss">const x = "{user}";</script></svg>"#);
+  assert!(!svg_xss.contains("alert(1)"), "attacker prop must not interpolate inside SVG script: {svg_xss}");
+
+  // 2. Valid inline JS/CSS braces inside SVG <script> and <style> compile and render cleanly.
+  let svg_js = render_to_string(&compile("<svg><script>function f() { return { a: 1 }; }</script></svg>"), &attacker, &ctx).unwrap();
+  assert_eq!(svg_js, r#"<svg><script nonce="n-xss">function f() { return { a: 1 }; }</script></svg>"#);
+
+  let svg_css = render_to_string(&compile(r#"<svg><style>.a { fill: red; } .b { content: "{user}"; }</style></svg>"#), &attacker, &ctx).unwrap();
+  assert_eq!(svg_css, r#"<svg><style nonce="n-xss">.a { fill: red; } .b { content: "{user}"; }</style></svg>"#);
+
+  // 3. CDATA inside SVG <script> stays literal and nonced.
+  let svg_cdata = render_to_string(&compile(r#"<svg><script><![CDATA[ if (a < b) { const x = "{user}"; } ]]></script></svg>"#), &attacker, &ctx).unwrap();
+  assert_eq!(svg_cdata, r#"<svg><script nonce="n-xss"><![CDATA[ if (a < b) { const x = "{user}"; } ]]></script></svg>"#);
+
+  // 4. MathML <script> and <style> behave identically.
+  let math_js = render_to_string(&compile(r#"<math><script>const y = "{user}"; function g() { return 1; }</script></math>"#), &attacker, &ctx).unwrap();
+  assert_eq!(math_js, r#"<math><script nonce="n-xss">const y = "{user}"; function g() { return 1; }</script></math>"#);
+  let math_css = render_to_string(&compile("<math><style>.m { color: blue; }</style></math>"), &attacker, &ctx).unwrap();
+  assert_eq!(math_css, r#"<math><style nonce="n-xss">.m { color: blue; }</style></math>"#);
+
+  // 5. Components and slots inside SVG <script> are not expanded.
+  let svg_comp = render_to_string(&compile("<svg><script><Card /><slot /></script></svg>"), &attacker, &ctx).unwrap();
+  assert!(!svg_comp.contains("<p>CARD</p>"), "component must not expand inside SVG script: {svg_comp}");
+}
+
+#[test]
+fn sanitized_url_and_srcset_enforce_vm_allocation_limits() {
+  let check_limit = |tpl_src: &str, p: &HashMap<String, TemplateValue>, expected: &str| {
+    let tpl = compile(tpl_src);
+    let mut ctx = RenderContext::new();
+    let full = render_to_string(&tpl, p, &ctx).unwrap();
+    assert_eq!(full, expected);
+    // Find the exact minimum max_allocations that succeeds and verify every smaller limit errors.
+    let mut min_ok = None;
+    for limit in 1..=expected.len() + 32 {
+      ctx.limits = VmLimits { max_allocations: limit, ..VmLimits::default() };
+      match render_to_string(&tpl, p, &ctx) {
+        Ok(out) => {
+          assert_eq!(out, expected);
+          assert!(limit >= expected.len(), "output ({} bytes) bypassed max_allocations={limit} for {tpl_src}", expected.len());
+          min_ok = Some(limit);
+          break;
+        }
+        Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: got }, .. }) => assert_eq!(got, limit),
+        Err(other) => panic!("unexpected error for {tpl_src} at limit={limit}: {other:?}"),
+      }
+    }
+    assert!(min_ok.is_some(), "expected {tpl_src} to succeed within budget");
+  };
+
+  // 1-byte blocked URL `:` expands to 11-byte `about:blank` (previously bypassed 6*1=6 fast-path check).
+  check_limit(r#"<a href="{u}"></a>"#, &props([("u", TemplateValue::String(":".into()))]), r#"<a href="about:blank"></a>"#);
+  check_limit(r#"<a href="{a}{b}"></a>"#, &props([("a", TemplateValue::String(":".into())), ("b", TemplateValue::String(String::new()))]), r#"<a href="about:blank"></a>"#);
+
+  // 1-byte blocked srcset `:` -> 11 bytes (previously bypassed 6*1=6), and multi-candidate `:, :` -> 24 bytes (`about:blank, about:blank`).
+  check_limit(r#"<img srcset="{s}">"#, &props([("s", TemplateValue::String(":".into()))]), r#"<img srcset="about:blank">"#);
+  check_limit(r#"<img srcset="{s}">"#, &props([("s", TemplateValue::String(":, :".into()))]), r#"<img srcset="about:blank, about:blank">"#);
+  check_limit(r#"<img srcset="{a}, {b}">"#, &props([("a", TemplateValue::String(":".into())), ("b", TemplateValue::String(":".into()))]), r#"<img srcset="about:blank, about:blank">"#);
 }
