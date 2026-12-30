@@ -1,4 +1,6 @@
 use ntex::util::{BytePages, BytesMut as NtexBytesMut};
+use ntex_httparse::{self as httparse, HeadersStatus, Status};
+use std::mem::MaybeUninit;
 
 #[derive(Debug, Default)]
 pub(super) struct CursorBuf {
@@ -57,21 +59,7 @@ fn parse_content_length(value: &[u8]) -> Option<u64> {
   cordis_integrity::parse_ascii_u64(trim_ows(value))
 }
 
-pub(super) fn parse_headers_grow<'a, T>(
-  max_cap: usize, mut run: impl for<'b> FnMut(&'b mut [httparse::Header<'a>]) -> Result<httparse::Status<T>, httparse::Error>,
-) -> Result<httparse::Status<T>, httparse::Error> {
-  let mut stack = [httparse::EMPTY_HEADER; 64];
-  let res = run(&mut stack);
-  bail_if!(!matches!(res, Err(httparse::Error::TooManyHeaders)), res);
-  let mut cap = 128usize;
-  loop {
-    let mut heap = vec![httparse::EMPTY_HEADER; cap];
-    match run(&mut heap) {
-      Err(httparse::Error::TooManyHeaders) if cap < max_cap => cap = (cap * 2).min(max_cap),
-      res => return res,
-    }
-  }
-}
+const HEADER_BATCH_SIZE: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct H1Framing {
@@ -91,29 +79,90 @@ pub(super) enum FramingError {
   ConflictingTransferEncoding,
 }
 
-pub(super) fn scan_h1_framing(headers: &[httparse::Header<'_>], forbid_body: bool, check_te: bool, check_spoof: Option<&str>) -> Result<H1Framing, FramingError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HeadParseError {
+  Syntax,
+  Framing(FramingError),
+}
+
+pub(super) struct ParsedRequestHead {
+  pub(super) head_len: usize,
+  pub(super) is_head: bool,
+  pub(super) framing: H1Framing,
+}
+
+pub(super) struct ParsedResponseHead<'a> {
+  pub(super) head_len: usize,
+  pub(super) version: u8,
+  pub(super) code: u16,
+  pub(super) reason: &'a [u8],
+  pub(super) framing: H1Framing,
+}
+
+fn scan_headers_framing(buf: &[u8], start: usize, max_headers: usize, forbid_body: bool, check_te: bool, check_spoof: Option<&[u8]>) -> Result<Status<(usize, H1Framing)>, HeadParseError> {
+  let mut batch = [MaybeUninit::<httparse::Header>::uninit(); HEADER_BATCH_SIZE];
+  let (mut pos, mut count) = (start, 0usize);
   let (mut content_length, mut chunked, mut has_spoof_header) = (None::<u64>, false, false);
-  for h in headers {
-    if h.name.eq_ignore_ascii_case("content-length") {
-      ensure!(!forbid_body, FramingError::ForbiddenContentLength);
-      let n = parse_content_length(h.value).ok_or(FramingError::InvalidContentLength)?;
-      ensure!(content_length.replace(n).is_none() && !chunked, FramingError::ConflictingContentLength);
-    } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
-      ensure!(!forbid_body, FramingError::ForbiddenTransferEncoding);
-      if check_te {
-        ensure!(h.value.is_ascii(), FramingError::InvalidTransferEncoding);
-        ensure!(!chunked && trim_ows(h.value).eq_ignore_ascii_case(b"chunked"), FramingError::UnsupportedTransferEncoding);
-        ensure!(content_length.is_none(), FramingError::ConflictingTransferEncoding);
-        chunked = true;
+  loop {
+    let slice = &buf[pos..];
+    let parsed = httparse::parse_headers(slice, &mut batch).map_err(|_| HeadParseError::Syntax)?;
+    count += parsed.headers.len();
+    ensure!(count <= max_headers, HeadParseError::Syntax);
+    for h in parsed.headers {
+      let name = &slice[h.name.start..h.name.end];
+      let value = &slice[h.value.start..h.value.end];
+      if name.eq_ignore_ascii_case(b"content-length") {
+        ensure!(!forbid_body, HeadParseError::Framing(FramingError::ForbiddenContentLength));
+        let n = parse_content_length(value).ok_or(HeadParseError::Framing(FramingError::InvalidContentLength))?;
+        ensure!(content_length.replace(n).is_none() && !chunked, HeadParseError::Framing(FramingError::ConflictingContentLength));
+      } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+        ensure!(!forbid_body, HeadParseError::Framing(FramingError::ForbiddenTransferEncoding));
+        if check_te {
+          ensure!(value.is_ascii(), HeadParseError::Framing(FramingError::InvalidTransferEncoding));
+          ensure!(!chunked && trim_ows(value).eq_ignore_ascii_case(b"chunked"), HeadParseError::Framing(FramingError::UnsupportedTransferEncoding));
+          ensure!(content_length.is_none(), HeadParseError::Framing(FramingError::ConflictingTransferEncoding));
+          chunked = true;
+        }
+      } else if let Some(spoof) = check_spoof
+        && !has_spoof_header
+        && name.eq_ignore_ascii_case(spoof)
+      {
+        has_spoof_header = true;
       }
-    } else if let Some(spoof) = check_spoof
-      && !has_spoof_header
-      && h.name.eq_ignore_ascii_case(spoof)
-    {
-      has_spoof_header = true;
+    }
+    pos += parsed.consumed;
+    match parsed.status {
+      HeadersStatus::Complete => return Ok(Status::Complete((pos, H1Framing { content_length, chunked, has_spoof_header }))),
+      HeadersStatus::Partial => return Ok(Status::Partial),
+      HeadersStatus::Full => {}
     }
   }
-  Ok(H1Framing { content_length, chunked, has_spoof_header })
+}
+
+pub(super) fn parse_h1_request_head(buf: &[u8], max_headers: usize) -> Result<Status<ParsedRequestHead>, HeadParseError> {
+  let mut req = httparse::Request::default();
+  let Status::Complete(start) = req.parse(buf).map_err(|_| HeadParseError::Syntax)? else {
+    return Ok(Status::Partial);
+  };
+  let is_head = buf[req.method.start..req.method.end].eq_ignore_ascii_case(b"HEAD");
+  match scan_headers_framing(buf, start, max_headers, false, true, None)? {
+    Status::Complete((head_len, framing)) => Ok(Status::Complete(ParsedRequestHead { head_len, is_head, framing })),
+    Status::Partial => Ok(Status::Partial),
+  }
+}
+
+pub(super) fn parse_h1_response_head<'a>(
+  buf: &'a [u8], max_headers: usize, forbid_body_on_2xx: bool, check_te: bool, check_spoof: Option<&str>,
+) -> Result<Status<ParsedResponseHead<'a>>, HeadParseError> {
+  let mut resp = httparse::Response::default();
+  let Status::Complete(start) = resp.parse(buf).map_err(|_| HeadParseError::Syntax)? else {
+    return Ok(Status::Partial);
+  };
+  let forbid_body = forbid_body_on_2xx && (200..=299).contains(&resp.code);
+  match scan_headers_framing(buf, start, max_headers, forbid_body, check_te, check_spoof.map(str::as_bytes))? {
+    Status::Complete((head_len, framing)) => Ok(Status::Complete(ParsedResponseHead { head_len, version: resp.version, code: resp.code, reason: &buf[resp.reason.start..resp.reason.end], framing })),
+    Status::Partial => Ok(Status::Partial),
+  }
 }
 
 pub(super) fn move_read_bytes(src: NtexBytesMut, dst: &mut NtexBytesMut) {

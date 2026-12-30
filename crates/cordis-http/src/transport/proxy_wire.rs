@@ -1,4 +1,6 @@
-use super::h1_wire::{CursorBuf, FramingError, H1FramingError, H1FramingHooks, H1Phase, HeadStep, WriteBufs, drive_h1_framing, move_read_bytes, parse_headers_grow, scan_h1_framing};
+use super::h1_wire::{
+  CursorBuf, FramingError, H1FramingError, H1FramingHooks, H1Phase, HeadParseError, HeadStep, WriteBufs, drive_h1_framing, move_read_bytes, parse_h1_request_head, parse_h1_response_head,
+};
 use super::native::{HAPPY_EYEBALLS_DELAY, TcpSocketOptions, connect_tcp_with_options, filter_addrs_for_local_address, happy_eyeballs_race, interleave_addrs};
 use crate::{error::HttpErrorCode, headers::is_valid_http_field_value, proxy::ProxyScheme, security::SSRF_BLOCKED_PREFIX, security::is_blocked_ip};
 use ntex::{Error as NtexError, SharedCfg, codec::Decoder, connect::Connect, connect::ConnectError, http::StatusCode, util::BytesMut as NtexBytesMut};
@@ -66,30 +68,24 @@ impl H1FramingHooks<(), WriteBufs<'_>, io::Error> for ProxyWriteHooks<'_> {
   const REQUIRE_TRAILER_CRLF: bool = true;
 
   fn on_head(&mut self, buf: &[u8], io: &mut WriteBufs<'_>) -> io::Result<HeadStep<()>> {
-    let parsed = match parse_headers_grow(MAX_HEAD_BYTES, |hdrs| {
-      let mut req = httparse::Request::new(hdrs);
-      Ok(match req.parse(buf)? {
-        httparse::Status::Partial => httparse::Status::Partial,
-        httparse::Status::Complete(head_len) => httparse::Status::Complete((head_len, scan_h1_framing(req.headers, false, true, None))),
-      })
-    }) {
-      Ok(httparse::Status::Complete((head_len, r))) if head_len <= MAX_HEAD_BYTES => r.map_err(framing_err_to_io).map(|f| Some((head_len, f)))?,
-      Ok(httparse::Status::Partial) if buf.len() <= MAX_HEAD_BYTES => None,
+    let parsed = match parse_h1_request_head(buf, MAX_HEAD_BYTES) {
+      Ok(ntex_httparse::Status::Complete(p)) if p.head_len <= MAX_HEAD_BYTES => p,
+      Ok(ntex_httparse::Status::Partial) if buf.len() <= MAX_HEAD_BYTES => return Ok(HeadStep::NeedMore),
+      Err(HeadParseError::Framing(fe)) => return Err(framing_err_to_io(fe)),
       _ => return Err(inv("invalid proxy request head")),
     };
-    let Some((head_len, framing)) = parsed else { return Ok(HeadStep::NeedMore) };
-    let head = &buf[..head_len];
+    let head = &buf[..parsed.head_len];
     if let Some(sp) = memchr::memchr(b' ', head).filter(|&sp| head.get(sp + 1) == Some(&b'/')) {
       io.1.put_slices(&[&head[..=sp], self.origin.as_bytes(), &head[sp + 1..]]);
     } else {
       io.1.extend_from_slice(head);
     }
-    let next = match (framing.chunked, framing.content_length.filter(|&n| n > 0)) {
+    let next = match (parsed.framing.chunked, parsed.framing.content_length.filter(|&n| n > 0)) {
       (true, _) => H1Phase::ChunkSize(()),
       (false, Some(rem)) => H1Phase::Body { rem, chunked: None },
       (false, None) => H1Phase::Head,
     };
-    Ok(HeadStep::Advance { consumed: head_len, next })
+    Ok(HeadStep::Advance { consumed: parsed.head_len, next })
   }
 
   fn on_framing_error(&mut self, err: H1FramingError, _tr: Option<()>, _io: &mut WriteBufs<'_>) -> io::Result<bool> {
@@ -132,23 +128,16 @@ impl Decoder for ConnectCodec {
       return if src.len() > MAX_HEAD_BYTES { Err(wire_io_err(io::ErrorKind::InvalidData, HttpErrorCode::HeaderSectionTooLarge, "proxy CONNECT response header too large")) } else { Ok(None) };
     };
     let head_bytes = &scan[..end + 4];
-    let (head_len, code, reason) = match parse_headers_grow(MAX_HEAD_BYTES, |hdrs| {
-      let mut resp = httparse::Response::new(hdrs);
-      Ok(match resp.parse(head_bytes)? {
-        httparse::Status::Partial => httparse::Status::Partial,
-        httparse::Status::Complete(n) => httparse::Status::Complete((|| -> io::Result<_> {
-          let code = resp.code.and_then(|c| StatusCode::from_u16(c).ok()).ok_or_else(|| inv("invalid HTTP status code in proxy CONNECT response"))?;
-          let reason = resp.reason.filter(|s| is_valid_http_field_value(s)).ok_or_else(|| inv("malformed proxy CONNECT response"))?.trim().to_owned();
-          scan_h1_framing(resp.headers, code.is_success(), false, None).map_err(framing_err_to_io)?;
-          Ok((n, code.as_u16(), reason))
-        })()),
-      })
-    }) {
-      Ok(httparse::Status::Complete(res)) => res?,
+    let parsed = match parse_h1_response_head(head_bytes, MAX_HEAD_BYTES, true, false, None) {
+      Ok(ntex_httparse::Status::Complete(resp)) => resp,
+      Err(HeadParseError::Framing(fe)) => return Err(framing_err_to_io(fe)),
       _ => return Err(inv("malformed proxy CONNECT response")),
     };
+    let code = StatusCode::from_u16(parsed.code).map_err(|_| inv("invalid HTTP status code in proxy CONNECT response"))?;
+    let reason = std::str::from_utf8(parsed.reason).ok().filter(|s| is_valid_http_field_value(s)).ok_or_else(|| inv("malformed proxy CONNECT response"))?.trim().to_owned();
+    let head_len = parsed.head_len;
     let _ = src.split_to(head_len);
-    Ok(Some((code, reason)))
+    Ok(Some((code.as_u16(), reason)))
   }
 }
 #[derive(Clone)]

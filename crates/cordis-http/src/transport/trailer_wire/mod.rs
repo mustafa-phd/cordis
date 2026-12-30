@@ -1,6 +1,6 @@
 mod framing;
 
-use super::h1_wire::{CursorBuf, H1FramingError, H1FramingHooks, H1Phase, HeadStep, ReadBufs, WireBufs, WriteBufs, drive_h1_framing, move_read_bytes, parse_headers_grow, scan_h1_framing};
+use super::h1_wire::{CursorBuf, H1FramingError, H1FramingHooks, H1Phase, HeadStep, ReadBufs, WireBufs, WriteBufs, drive_h1_framing, move_read_bytes, parse_h1_request_head, parse_h1_response_head};
 use framing::{H2_PREFACE, MAX_HEAD_BYTES, MAX_TRAILER_HEADERS, MAX_TRAILER_SECTION_BYTES, encode_h2_trailers_block, write_h1_trailers, write_h2_trailer_frames, write_head_with_trailer_id};
 pub(super) use framing::{INTERNAL_TRAILER_ID_HEADER, parse_trailer_id};
 
@@ -157,25 +157,18 @@ impl H1FramingHooks<(), WriteBufs<'_>, Infallible> for H1WriteHooks<'_> {
   const MAX_TRAILER_BYTES: usize = MAX_TRAILER_SECTION_BYTES;
   const REQUIRE_TRAILER_CRLF: bool = false;
   fn on_head(&mut self, buf: &[u8], io: &mut WriteBufs<'_>) -> Result<HeadStep<()>, Infallible> {
-    let parsed = parse_headers_grow(MAX_HEADER_SLOTS, |hdrs| {
-      let mut req = httparse::Request::new(hdrs);
-      Ok(match req.parse(buf)? {
-        httparse::Status::Partial => httparse::Status::Partial,
-        httparse::Status::Complete(n) => httparse::Status::Complete((n, req.method.is_some_and(|m| m.eq_ignore_ascii_case("HEAD")), scan_h1_framing(req.headers, false, true, None))),
-      })
-    });
-    Ok(match parsed {
-      Ok(httparse::Status::Complete((n, is_head, Ok(f)))) if n <= MAX_HEAD_BYTES => {
-        self.0.push_back(is_head);
-        io.emit_slice(&buf[..n]);
-        let next = match (f.chunked, f.content_length.filter(|&c| c > 0)) {
+    Ok(match parse_h1_request_head(buf, MAX_HEADER_SLOTS) {
+      Ok(ntex_httparse::Status::Complete(p)) if p.head_len <= MAX_HEAD_BYTES => {
+        self.0.push_back(p.is_head);
+        io.emit_slice(&buf[..p.head_len]);
+        let next = match (p.framing.chunked, p.framing.content_length.filter(|&c| c > 0)) {
           (true, _) => H1Phase::ChunkSize(()),
           (false, Some(rem)) => H1Phase::Body { rem, chunked: None },
           (false, None) => H1Phase::Head,
         };
-        HeadStep::Advance { consumed: n, next }
+        HeadStep::Advance { consumed: p.head_len, next }
       }
-      Ok(httparse::Status::Partial) if buf.len() <= MAX_HEAD_BYTES => HeadStep::NeedMore,
+      Ok(ntex_httparse::Status::Partial) if buf.len() <= MAX_HEAD_BYTES => HeadStep::NeedMore,
       _ => HeadStep::Passthrough,
     })
   }
@@ -203,21 +196,15 @@ impl H1FramingHooks<ChunkedReadTrailers, ReadBufs<'_>, Infallible> for H1ReadHoo
   const MAX_TRAILER_BYTES: usize = MAX_TRAILER_SECTION_BYTES;
   const REQUIRE_TRAILER_CRLF: bool = true;
   fn on_head(&mut self, buf: &[u8], io: &mut ReadBufs<'_>) -> Result<HeadStep<ChunkedReadTrailers>, Infallible> {
-    let parsed = parse_headers_grow(MAX_HEADER_SLOTS, |hdrs| {
-      let mut resp = httparse::Response::new(hdrs);
-      Ok(match resp.parse(buf)? {
-        httparse::Status::Partial => httparse::Status::Partial,
-        httparse::Status::Complete(n) => httparse::Status::Complete((n, resp.version, resp.code.unwrap_or(0), scan_h1_framing(resp.headers, false, true, Some(INTERNAL_TRAILER_ID_HEADER)))),
-      })
-    });
-    Ok(match parsed {
-      Ok(httparse::Status::Complete((n, version, status, Ok(f)))) if n <= MAX_HEAD_BYTES => {
+    Ok(match parse_h1_response_head(buf, MAX_HEADER_SLOTS, false, true, Some(INTERNAL_TRAILER_ID_HEADER)) {
+      Ok(ntex_httparse::Status::Complete(p)) if p.head_len <= MAX_HEAD_BYTES => {
+        let (n, version, status, f) = (p.head_len, p.version, p.code, p.framing);
         if (100..=199).contains(&status) {
           io.emit_slice(&buf[..n]);
           return Ok(if status == 101 { (self.clear_pending(), HeadStep::Passthrough).1 } else { HeadStep::Advance { consumed: n, next: H1Phase::Head } });
         }
         let no_body = self.1.pop_front().unwrap_or(false) || status == 204 || status == 304;
-        if version == Some(1) && f.chunked && !no_body {
+        if version == 1 && f.chunked && !no_body {
           if let Some((id, tx)) = self.0.register() {
             if let Some(prev) = self.2.replace(id) {
               self.0.remove(prev);
@@ -239,7 +226,7 @@ impl H1FramingHooks<ChunkedReadTrailers, ReadBufs<'_>, Infallible> for H1ReadHoo
           }
         }
       }
-      Ok(httparse::Status::Partial) if buf.len() <= MAX_HEAD_BYTES => HeadStep::NeedMore,
+      Ok(ntex_httparse::Status::Partial) if buf.len() <= MAX_HEAD_BYTES => HeadStep::NeedMore,
       _ => (self.clear_pending(), HeadStep::Passthrough).1,
     })
   }
@@ -349,17 +336,9 @@ impl FilterLayer for TrailerWireFilter {
           }
           WriteState::H1 { phase, buf: wbuf } => {
             if self.req_trailers.is_none() && matches!(phase, H1Phase::Head) && wbuf.is_empty() {
-              let fast = src.iter().next().filter(|f| f.len() == src.len()).and_then(|first| {
-                match parse_headers_grow(MAX_HEADER_SLOTS, |hdrs| {
-                  let mut req = httparse::Request::new(hdrs);
-                  Ok(match req.parse(first)? {
-                    httparse::Status::Partial => httparse::Status::Partial,
-                    httparse::Status::Complete(n) => httparse::Status::Complete((n, req.method.is_some_and(|m| m.eq_ignore_ascii_case("HEAD")), scan_h1_framing(req.headers, false, true, None))),
-                  })
-                }) {
-                  Ok(httparse::Status::Complete((n, is_head, Ok(f)))) if n <= MAX_HEAD_BYTES && !f.chunked => Some((n, is_head, f.content_length.unwrap_or(0))),
-                  _ => None,
-                }
+              let fast = src.iter().next().filter(|f| f.len() == src.len()).and_then(|first| match parse_h1_request_head(first, MAX_HEADER_SLOTS) {
+                Ok(ntex_httparse::Status::Complete(p)) if p.head_len <= MAX_HEAD_BYTES && !p.framing.chunked => Some((p.head_len, p.is_head, p.framing.content_length.unwrap_or(0))),
+                _ => None,
               });
               if let Some((n, is_head, body_len)) = fast {
                 let total = n.saturating_add(usize::try_from(body_len).unwrap_or(usize::MAX));
@@ -395,18 +374,13 @@ impl FilterLayer for TrailerWireFilter {
       let Some(mut src) = src_opt.take().filter(|b| !b.is_empty()) else { return };
       if matches!(inner.read.mode, ReadMode::Framing(H1Phase::Head))
         && inner.read.buf.is_empty()
-        && let Ok(httparse::Status::Complete((n, version, status, Ok(f)))) = parse_headers_grow(MAX_HEADER_SLOTS, |hdrs| {
-          let mut resp = httparse::Response::new(hdrs);
-          Ok(match resp.parse(&src)? {
-            httparse::Status::Partial => httparse::Status::Partial,
-            httparse::Status::Complete(n) => httparse::Status::Complete((n, resp.version, resp.code.unwrap_or(0), scan_h1_framing(resp.headers, false, true, Some(INTERNAL_TRAILER_ID_HEADER)))),
-          })
-        })
-        && n <= MAX_HEAD_BYTES
-        && status >= 200
+        && let Ok(ntex_httparse::Status::Complete(p)) = parse_h1_response_head(&src, MAX_HEADER_SLOTS, false, true, Some(INTERNAL_TRAILER_ID_HEADER))
+        && p.head_len <= MAX_HEAD_BYTES
+        && p.code >= 200
       {
+        let (n, version, status, f) = (p.head_len, p.version, p.code, p.framing);
         let no_body = inner.head_queue.pop_front().unwrap_or(false) || status == 204 || status == 304;
-        if version == Some(1) && f.chunked && !no_body {
+        if version == 1 && f.chunked && !no_body {
           if let Some((id, tx)) = self.registry.register() {
             if let Some(prev) = inner.read.pending_trailer_id.replace(id) {
               self.registry.remove(prev);
