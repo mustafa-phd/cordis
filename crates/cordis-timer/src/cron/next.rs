@@ -73,8 +73,9 @@ impl CronSchedule {
         CronTimeZone::Utc => 0i64,
         CronTimeZone::FixedOffset(o) => i64::from(*o),
         CronTimeZone::Dst(_) | CronTimeZone::Iana(_) => {
-          ret_if!(self.next_utc_secs_after(utc_secs.checked_sub(1)?) != Some(utc_secs), None);
-          let Some(seg) = self.timezone.segment_at_utc(utc_secs) else {
+          let mut seg_cache = None;
+          ret_if!(self.next_utc_secs_after_cached(utc_secs.checked_sub(1)?, &mut seg_cache) != Some(utc_secs), None);
+          let Some(seg) = self.timezone.segment_at_utc_cached(utc_secs, &mut seg_cache) else {
             return utc_secs.checked_add(1);
           };
           let (off, next_off) = (i64::from(seg.2), i64::from(seg.4));
@@ -185,8 +186,8 @@ impl CronSchedule {
     match &self.timezone {
       CronTimeZone::Utc => self.next_local_secs_at_or_after(next),
       CronTimeZone::FixedOffset(off) => self.next_local_secs_at_or_after(next.checked_add(i64::from(*off))?)?.checked_sub(i64::from(*off)),
-      CronTimeZone::Dst(rule) => self.next_utc_secs_segmented(next, i64::from(rule.max_offset_secs()), |u| rule.segment_at_utc(u)),
-      CronTimeZone::Iana(tz) => self.next_utc_secs_segmented(next, i64::from(tz.max_offset_secs()), |u| tz.segment_at_utc(u)),
+      CronTimeZone::Dst(rule) => self.next_utc_secs_segmented(next, i64::from(rule.max_offset_secs()), None, |u| rule.segment_at_utc(u)),
+      CronTimeZone::Iana(tz) => self.next_utc_secs_segmented(next, i64::from(tz.max_offset_secs()), None, |u| tz.segment_at_utc(u)),
     }
     #[cfg(not(feature = "cron-tz"))]
     if self.utc_offset_secs == 0 {
@@ -198,9 +199,38 @@ impl CronSchedule {
   }
 
   #[cfg(feature = "cron-tz")]
-  fn next_utc_secs_segmented(&self, mut cur_utc: i64, max_off: i64, segment_at: impl Fn(i64) -> Option<crate::tz::OffsetSegment>) -> Option<i64> {
+  #[inline]
+  pub(crate) fn next_utc_secs_after_cached(&self, after_unix_secs: i64, seg_cache: &mut Option<crate::tz::OffsetSegment>) -> Option<i64> {
+    let next = after_unix_secs.checked_add(1)?;
+    match &self.timezone {
+      CronTimeZone::Utc => self.next_local_secs_at_or_after(next),
+      CronTimeZone::FixedOffset(off) => self.next_local_secs_at_or_after(next.checked_add(i64::from(*off))?)?.checked_sub(i64::from(*off)),
+      CronTimeZone::Dst(rule) => self.next_utc_secs_segmented(next, i64::from(rule.max_offset_secs()), Some(seg_cache), |u| rule.segment_at_utc(u)),
+      CronTimeZone::Iana(tz) => self.next_utc_secs_segmented(next, i64::from(tz.max_offset_secs()), Some(seg_cache), |u| tz.segment_at_utc(u)),
+    }
+  }
+
+  #[cfg(feature = "cron-tz")]
+  #[inline]
+  pub(crate) fn next_utc_millis_after_cached(&self, after_unix_millis: i64, seg_cache: &mut Option<crate::tz::OffsetSegment>) -> Option<i64> {
+    self.next_utc_secs_after_cached(div_euclid_pos(after_unix_millis, 1_000), seg_cache)?.checked_mul(1_000)
+  }
+
+  #[cfg(feature = "cron-tz")]
+  fn next_utc_secs_segmented(
+    &self, mut cur_utc: i64, max_off: i64, mut seg_cache: Option<&mut Option<crate::tz::OffsetSegment>>, segment_at: impl Fn(i64) -> Option<crate::tz::OffsetSegment>,
+  ) -> Option<i64> {
     for _ in 0..128 {
-      let seg = segment_at(cur_utc)?;
+      let seg = match seg_cache.as_deref().and_then(|c| *c) {
+        Some(s) if cur_utc >= s.0 && cur_utc < s.1 => s,
+        _ => {
+          let s = segment_at(cur_utc)?;
+          if let Some(c) = seg_cache.as_deref_mut() {
+            *c = Some(s);
+          }
+          s
+        }
+      };
       let (off, prev_off, next_off) = (i64::from(seg.2), i64::from(seg.3), i64::from(seg.4));
       if cur_utc == seg.0 && off > prev_off && self.dst_policy.gap == DstGapPolicy::ShiftForward {
         ret_if!(self.next_local_secs_at_or_after(seg.0.checked_add(prev_off)?)?.lt(&seg.0.checked_add(off)?), Some(seg.0));

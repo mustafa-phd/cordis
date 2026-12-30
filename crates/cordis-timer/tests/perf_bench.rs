@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 
 use common_bench::bench_median_auto as bench_median;
 use cordis_core::Context;
-#[cfg(feature = "cron-tz")]
-use cordis_timer::CronTimeZone;
 use cordis_timer::{CronSchedule, JobOptions, TimerSchedule, TimerService};
+#[cfg(feature = "cron-tz")]
+use cordis_timer::{CronTimeZone, ExclusionCalendar};
 use tokio::sync::Notify;
 
 fn bench(name: &str, iters: u32, f: impl FnMut()) {
@@ -488,4 +488,124 @@ fn bench_contention_and_dispatch() {
       root.fiber().dispose().await.unwrap();
     });
   }
+}
+
+#[cfg(feature = "cron-tz")]
+#[test]
+#[ignore = "performance benchmark; run with cargo test --release -p cordis-timer --features cron-tz --test perf_bench bench_dst_timezone_lookup -- --ignored --nocapture --test-threads=1"]
+fn bench_dst_timezone_lookup() {
+  let posix_ny = CronTimeZone::parse("EST5EDT,M3.2.0,M11.1.0").unwrap();
+  let posix_berlin = CronTimeZone::parse("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
+  let posix_sydney = CronTimeZone::parse("AEST-10AEDT,M10.1.0,M4.1.0/3").unwrap();
+  let iana_ny = CronTimeZone::parse("America/New_York").unwrap();
+  let iana_berlin = CronTimeZone::parse("Europe/Berlin").unwrap();
+  let iana_sydney = CronTimeZone::parse("Australia/Sydney").unwrap();
+  let fixed_m5 = CronTimeZone::fixed_offset(-5 * 3600).unwrap();
+  let fixed_p1 = CronTimeZone::fixed_offset(3600).unwrap();
+  let fixed_p10 = CronTimeZone::fixed_offset(10 * 3600).unwrap();
+
+  let ts24_win = 1_705_300_000i64; // 2024-01-15
+  let ts24_sum = 1_720_000_000i64; // 2024-07-03
+  let ts24_nov = 1_731_500_000i64; // 2024-11-13
+  let ts50_win = 2_525_800_000i64; // 2050-01-15
+  let ts50_sum = 2_540_500_000i64; // 2050-07-04
+  let ts50_nov = 2_552_000_000i64; // 2050-11-14
+
+  // 1. Direct DstRule::offset_at_utc across northern/southern winter/summer
+  bench("dst_rule_offset_at_utc_4", 500_000, || {
+    black_box(posix_ny.offset_at_utc(black_box(ts24_win)));
+    black_box(posix_ny.offset_at_utc(black_box(ts24_sum)));
+    black_box(posix_sydney.offset_at_utc(black_box(ts24_win)));
+    black_box(posix_sydney.offset_at_utc(black_box(ts24_sum)));
+  });
+
+  // 2. CronSchedule stepping on POSIX DST rules
+  let cp_ny = CronSchedule::parse_with_timezone("0 9 * * *", posix_ny.clone()).unwrap();
+  let cp_be = CronSchedule::parse_with_timezone("*/15 * * * *", posix_berlin.clone()).unwrap();
+  let cp_sy = CronSchedule::parse_with_timezone("0 9 * * 1-5", posix_sydney.clone()).unwrap();
+  bench("cron_posix_dst_3x3", 100_000, || {
+    black_box(cp_ny.next_utc_secs_after(black_box(ts24_win)));
+    black_box(cp_ny.next_utc_secs_after(black_box(ts24_sum)));
+    black_box(cp_ny.next_utc_secs_after(black_box(ts24_nov)));
+    black_box(cp_be.next_utc_secs_after(black_box(ts24_win)));
+    black_box(cp_be.next_utc_secs_after(black_box(ts24_sum)));
+    black_box(cp_be.next_utc_secs_after(black_box(ts24_nov)));
+    black_box(cp_sy.next_utc_secs_after(black_box(ts24_win)));
+    black_box(cp_sy.next_utc_secs_after(black_box(ts24_sum)));
+    black_box(cp_sy.next_utc_secs_after(black_box(ts24_nov)));
+  });
+
+  // 3. CronSchedule stepping on post-2038 IANA TZif zones (POSIX footer fast path)
+  let ci_ny = CronSchedule::parse_with_timezone("0 9 * * *", iana_ny.clone()).unwrap();
+  let ci_be = CronSchedule::parse_with_timezone("*/15 * * * *", iana_berlin.clone()).unwrap();
+  let ci_sy = CronSchedule::parse_with_timezone("0 9 * * 1-5", iana_sydney.clone()).unwrap();
+  bench("cron_post2038_iana_3x3", 100_000, || {
+    black_box(ci_ny.next_utc_secs_after(black_box(ts50_win)));
+    black_box(ci_ny.next_utc_secs_after(black_box(ts50_sum)));
+    black_box(ci_ny.next_utc_secs_after(black_box(ts50_nov)));
+    black_box(ci_be.next_utc_secs_after(black_box(ts50_win)));
+    black_box(ci_be.next_utc_secs_after(black_box(ts50_sum)));
+    black_box(ci_be.next_utc_secs_after(black_box(ts50_nov)));
+    black_box(ci_sy.next_utc_secs_after(black_box(ts50_win)));
+    black_box(ci_sy.next_utc_secs_after(black_box(ts50_sum)));
+    black_box(ci_sy.next_utc_secs_after(black_box(ts50_nov)));
+  });
+
+  // 4. CronSchedule stepping on in-table IANA zones (2024, regression guard)
+  bench("cron_intable_iana_3x3", 100_000, || {
+    black_box(ci_ny.next_utc_secs_after(black_box(ts24_win)));
+    black_box(ci_ny.next_utc_secs_after(black_box(ts24_sum)));
+    black_box(ci_ny.next_utc_secs_after(black_box(ts24_nov)));
+    black_box(ci_be.next_utc_secs_after(black_box(ts24_win)));
+    black_box(ci_be.next_utc_secs_after(black_box(ts24_sum)));
+    black_box(ci_be.next_utc_secs_after(black_box(ts24_nov)));
+    black_box(ci_sy.next_utc_secs_after(black_box(ts24_win)));
+    black_box(ci_sy.next_utc_secs_after(black_box(ts24_sum)));
+    black_box(ci_sy.next_utc_secs_after(black_box(ts24_nov)));
+  });
+
+  // 5. CronSchedule stepping on fixed-offset zones (regression guard)
+  let cf_m5 = CronSchedule::parse_with_timezone("0 9 * * *", fixed_m5.clone()).unwrap();
+  let cf_p1 = CronSchedule::parse_with_timezone("*/15 * * * *", fixed_p1).unwrap();
+  let cf_p10 = CronSchedule::parse_with_timezone("0 9 * * 1-5", fixed_p10).unwrap();
+  bench("cron_fixed_offset_3x3", 200_000, || {
+    black_box(cf_m5.next_utc_secs_after(black_box(ts24_win)));
+    black_box(cf_m5.next_utc_secs_after(black_box(ts24_sum)));
+    black_box(cf_m5.next_utc_secs_after(black_box(ts24_nov)));
+    black_box(cf_p1.next_utc_secs_after(black_box(ts24_win)));
+    black_box(cf_p1.next_utc_secs_after(black_box(ts24_sum)));
+    black_box(cf_p1.next_utc_secs_after(black_box(ts24_nov)));
+    black_box(cf_p10.next_utc_secs_after(black_box(ts24_win)));
+    black_box(cf_p10.next_utc_secs_after(black_box(ts24_sum)));
+    black_box(cf_p10.next_utc_secs_after(black_box(ts24_nov)));
+  });
+
+  // 6. ExclusionCalendar evaluations on POSIX DST, post-2038 IANA, and fixed-offset
+  let cal_posix = ExclusionCalendar::new().with_timezone(posix_ny.clone()).unwrap().exclude_weekends().exclude_date(2024, 7, 4).unwrap().exclude_daily_window(22 * 3600, 6 * 3600).unwrap();
+  let cal_iana50 = ExclusionCalendar::new().with_timezone(iana_ny).unwrap().exclude_weekends().exclude_date(2050, 7, 4).unwrap().exclude_daily_window(22 * 3600, 6 * 3600).unwrap();
+  let cal_fixed = ExclusionCalendar::new().with_timezone(fixed_m5).unwrap().exclude_weekends().exclude_date(2024, 7, 4).unwrap().exclude_daily_window(22 * 3600, 6 * 3600).unwrap();
+
+  // 2024-07-03 14:00:00 EDT = 2024-07-03 18:00:00 UTC (allowed, weekday Wed)
+  let allowed_24_ms = 1_720_029_600_000i64;
+  // 2024-07-05 23:00:00 EDT = 2024-07-06 03:00:00 UTC (in overnight window -> skips Fri night + Sat + Sun + Mon morning)
+  let excl_24_ms = 1_720_234_800_000i64;
+  // 2050-07-01 23:00:00 EDT = 2050-07-02 03:00:00 UTC (Fri night -> skips Sat + Sun + Mon Jul 4 holiday + Tue morning)
+  let excl_50_ms = 2_540_343_600_000i64;
+  let limit_24_ms = allowed_24_ms + 7 * 86_400_000;
+
+  bench("cal_exclusion_end_posix_dst", 200_000, || {
+    black_box(cal_posix.exclusion_end_ms(black_box(excl_24_ms)));
+  });
+  bench("cal_next_excl_start_posix_dst", 200_000, || {
+    black_box(cal_posix.next_exclusion_start_after(black_box(allowed_24_ms), black_box(limit_24_ms)));
+  });
+  bench("cal_next_allowed_cron_posix_dst", 100_000, || {
+    black_box(cal_posix.next_allowed_cron_ms(&cp_ny, black_box(excl_24_ms), None));
+  });
+  bench("cal_next_allowed_cron_post2038_iana", 100_000, || {
+    black_box(cal_iana50.next_allowed_cron_ms(&ci_ny, black_box(excl_50_ms), None));
+  });
+  bench("cal_next_allowed_cron_fixed_offset", 200_000, || {
+    black_box(cal_fixed.next_allowed_cron_ms(&cf_m5, black_box(excl_24_ms), None));
+  });
 }

@@ -38,7 +38,31 @@ impl TzifZone {
     }
   }
   pub(super) fn offset_at_utc(&self, utc_secs: i64) -> i32 {
-    self.segment_at_utc(utc_secs).map_or(self.std_offset_secs, |seg| seg.2)
+    let n = self.transitions.len();
+    if n == 0 {
+      return match &self.footer {
+        Some(CronTimeZone::Dst(rule)) => rule.offset_at_utc(utc_secs),
+        _ => self.footer_fixed_offset(self.initial_offset),
+      };
+    }
+    if utc_secs < self.transitions[0] {
+      return self.initial_offset;
+    }
+    let last_t = self.transitions[n - 1];
+    if utc_secs >= last_t {
+      return match &self.footer {
+        Some(CronTimeZone::Dst(rule)) => {
+          if utc_secs.saturating_sub(last_t) > 800 * 86_400 {
+            rule.offset_at_utc(utc_secs)
+          } else {
+            self.segment_at_utc(utc_secs).map_or(self.std_offset_secs, |seg| seg.2)
+          }
+        }
+        _ => self.footer_fixed_offset(self.offset_at_index(n - 1)),
+      };
+    }
+    let idx = self.transitions.partition_point(|&t| t <= utc_secs) - 1;
+    self.offset_at_index(idx)
   }
   pub(crate) fn segment_at_utc(&self, utc_secs: i64) -> Option<OffsetSegment> {
     const MIN_BOUND: i64 = i64::MIN / 2;

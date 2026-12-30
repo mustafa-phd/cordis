@@ -713,6 +713,139 @@ mod tzif_tests {
       assert!(cur >= utc(2027, 1, 10, 0, 0, 0));
     }
   }
+
+  #[test]
+  fn dst_fast_path_parity_year_boundaries_gaps_folds_southern_and_post2038() {
+    // 1. Post-2038 IANA TZif footers must match their equivalent POSIX DstRules 100% across years 2040, 2050, and 2100,
+    //    covering year boundaries (Dec 31 / Jan 1), leap years, spring-forward gaps, fall-back folds, and southern hemisphere.
+    let pairs = [
+      ("America/New_York", "EST5EDT,M3.2.0,M11.1.0"),
+      ("Europe/Berlin", "CET-1CEST,M3.5.0,M10.5.0/3"),
+      ("Australia/Sydney", "AEST-10AEDT,M10.1.0,M4.1.0/3"),
+      ("Pacific/Auckland", "NZST-12NZDT,M9.5.0,M4.1.0/3"),
+      ("Europe/Dublin", "IST-1GMT0,M10.5.0,M3.5.0/1"),
+    ];
+    let sample_years = [2040, 2050, 2100];
+    for (iana_name, posix_spec) in pairs {
+      let iana = CronTimeZone::parse(iana_name).unwrap();
+      let posix = CronTimeZone::parse(posix_spec).unwrap();
+      for &y in &sample_years {
+        // Year boundaries (Dec 31 of y-1, Jan 1 of y, leap day Feb 29 if leap, mid-season months, Dec 31 of y).
+        let probes = [
+          utc(y - 1, 12, 31, 23, 30, 0),
+          utc(y, 1, 1, 0, 0, 0),
+          utc(y, 1, 1, 5, 30, 0),
+          utc(y, 2, 28, 12, 0, 0),
+          utc(y, 3, 15, 12, 0, 0),
+          utc(y, 4, 10, 12, 0, 0),
+          utc(y, 7, 15, 12, 0, 0),
+          utc(y, 10, 10, 12, 0, 0),
+          utc(y, 11, 10, 12, 0, 0),
+          utc(y, 12, 31, 23, 59, 59),
+        ];
+        for ts in probes {
+          assert_eq!(iana.offset_at_utc(ts), posix.offset_at_utc(ts), "offset mismatch for {iana_name} vs {posix_spec} at {ts}");
+        }
+        // Leap year Feb 29 check for 2040.
+        if y == 2040 {
+          let feb29 = utc(2040, 2, 29, 12, 0, 0);
+          assert_eq!(iana.offset_at_utc(feb29), posix.offset_at_utc(feb29));
+        }
+      }
+    }
+
+    // 2. Post-2038 America/New_York spring-forward (2050-03-13 07:00Z) & fall-back (2050-11-06 06:00Z)
+    //    verified against POSIX EST5EDT,M3.2.0,M11.1.0 across all DstGapPolicy x DstFoldPolicy combinations.
+    let iana_ny = CronTimeZone::parse("America/New_York").unwrap();
+    let posix_ny = CronTimeZone::parse("EST5EDT,M3.2.0,M11.1.0").unwrap();
+    for gap in [DstGapPolicy::ShiftForward, DstGapPolicy::Skip] {
+      for fold in [DstFoldPolicy::First, DstFoldPolicy::Second, DstFoldPolicy::Both] {
+        let policy = DstPolicy::new(gap, fold);
+        let s_iana_gap = CronSchedule::parse_with_timezone("30 2 * * *", iana_ny.clone()).unwrap().with_dst_policy(policy);
+        let s_posix_gap = CronSchedule::parse_with_timezone("30 2 * * *", posix_ny.clone()).unwrap().with_dst_policy(policy);
+        let before_gap = utc(2050, 3, 13, 5, 0, 0);
+        let next_gap = s_iana_gap.next_utc_secs_after(before_gap);
+        assert_eq!(next_gap, s_posix_gap.next_utc_secs_after(before_gap));
+        let expected_gap = match gap {
+          DstGapPolicy::ShiftForward => Some(utc(2050, 3, 13, 7, 0, 0)),
+          DstGapPolicy::Skip => Some(utc(2050, 3, 14, 6, 30, 0)),
+        };
+        assert_eq!(next_gap, expected_gap, "post-2038 NY gap mismatch for {policy:?}");
+
+        let s_iana_fold = CronSchedule::parse_with_timezone("30 1 * * *", iana_ny.clone()).unwrap().with_dst_policy(policy);
+        let s_posix_fold = CronSchedule::parse_with_timezone("30 1 * * *", posix_ny.clone()).unwrap().with_dst_policy(policy);
+        let before_fold = utc(2050, 11, 6, 4, 0, 0);
+        let mut cur_i = before_fold;
+        let mut cur_p = before_fold;
+        for _ in 0..3 {
+          cur_i = s_iana_fold.next_utc_secs_after(cur_i).unwrap();
+          cur_p = s_posix_fold.next_utc_secs_after(cur_p).unwrap();
+          assert_eq!(cur_i, cur_p, "post-2038 NY fold step mismatch for {policy:?}");
+        }
+      }
+    }
+
+    // 3. Southern hemisphere post-2038 Australia/Sydney fall-back (2050-04-02 16:00Z: 03:00 AEDT -> 02:00 AEST)
+    //    and spring-forward (2050-10-01 16:00Z: 02:00 AEST -> 03:00 AEDT).
+    let iana_syd = CronTimeZone::parse("Australia/Sydney").unwrap();
+    let posix_syd = CronTimeZone::parse("AEST-10AEDT,M10.1.0,M4.1.0/3").unwrap();
+    let syd_fold_i = CronSchedule::parse_with_timezone("30 2 * * *", iana_syd.clone()).unwrap().with_dst_policy(DstPolicy::new(DstGapPolicy::ShiftForward, DstFoldPolicy::Both));
+    let syd_fold_p = CronSchedule::parse_with_timezone("30 2 * * *", posix_syd.clone()).unwrap().with_dst_policy(DstPolicy::new(DstGapPolicy::ShiftForward, DstFoldPolicy::Both));
+    let f1 = syd_fold_i.next_utc_secs_after(utc(2050, 4, 2, 14, 0, 0)).unwrap();
+    let f2 = syd_fold_i.next_utc_secs_after(f1).unwrap();
+    assert_eq!([f1, f2], [utc(2050, 4, 2, 15, 30, 0), utc(2050, 4, 2, 16, 30, 0)]);
+    assert_eq!(syd_fold_p.next_utc_secs_after(utc(2050, 4, 2, 14, 0, 0)), Some(f1));
+    assert_eq!(syd_fold_p.next_utc_secs_after(f1), Some(f2));
+
+    let syd_gap_i = CronSchedule::parse_with_timezone("30 2 * * *", iana_syd).unwrap().with_dst_policy(DstPolicy::new(DstGapPolicy::Skip, DstFoldPolicy::First));
+    let syd_gap_p = CronSchedule::parse_with_timezone("30 2 * * *", posix_syd).unwrap().with_dst_policy(DstPolicy::new(DstGapPolicy::Skip, DstFoldPolicy::First));
+    assert_eq!(syd_gap_i.next_utc_secs_after(utc(2050, 10, 1, 15, 0, 0)), Some(utc(2050, 10, 2, 15, 30, 0)));
+    assert_eq!(syd_gap_p.next_utc_secs_after(utc(2050, 10, 1, 15, 0, 0)), Some(utc(2050, 10, 2, 15, 30, 0)));
+
+    // 4. Narrow-gap POSIX rule (5 days <= 15 days) exercises slow-path fallback accurately.
+    let narrow = CronTimeZone::parse("TST5TDT4,J100/2,J105/2").unwrap();
+    assert_eq!(narrow.offset_at_utc(utc(2026, 4, 9, 12, 0, 0)), -18_000);
+    assert_eq!(narrow.offset_at_utc(utc(2026, 4, 12, 12, 0, 0)), -14_400);
+    assert_eq!(narrow.offset_at_utc(utc(2026, 4, 16, 12, 0, 0)), -18_000);
+  }
+
+  #[test]
+  fn segment_cache_crossing_dst_boundaries_in_calendar_and_cron_match_end() {
+    use cordis_timer::ExclusionCalendar;
+
+    // 1. ExclusionCalendar skip-loop + CronSchedule stepping crossing spring-forward (2050-03-13 07:00Z)
+    //    and fall-back (2050-11-06 06:00Z) for both POSIX DST and post-2038 IANA.
+    for tz in [CronTimeZone::parse("EST5EDT,M3.2.0,M11.1.0").unwrap(), CronTimeZone::parse("America/New_York").unwrap()] {
+      let cal = ExclusionCalendar::new().with_timezone(tz.clone()).unwrap().exclude_weekends().exclude_date(2050, 7, 4).unwrap().exclude_daily_window(22 * 3600, 6 * 3600).unwrap();
+      let sched = CronSchedule::parse_with_timezone("0 9 * * *", tz.clone()).unwrap();
+
+      // Friday 2050-03-11 23:00 EST (2050-03-12 04:00Z) -> skips Fri night + Sat + Sun (spring-forward!) + Mon morning -> Mon 2050-03-14 09:00 EDT (13:00Z).
+      let fri_before_spring = utc(2050, 3, 12, 4, 0, 0) * 1_000;
+      assert_eq!(cal.next_allowed_ms(fri_before_spring, None), Some(utc(2050, 3, 14, 10, 0, 0) * 1_000));
+      assert_eq!(cal.next_allowed_cron_ms(&sched, fri_before_spring, None), Some(utc(2050, 3, 14, 13, 0, 0) * 1_000));
+
+      // Friday 2050-11-04 23:00 EDT (2050-11-05 03:00Z) -> skips Fri night + Sat + Sun (fall-back!) + Mon morning -> Mon 2050-11-07 09:00 EST (14:00Z).
+      let fri_before_fall = utc(2050, 11, 5, 3, 0, 0) * 1_000;
+      assert_eq!(cal.next_allowed_ms(fri_before_fall, None), Some(utc(2050, 11, 7, 11, 0, 0) * 1_000));
+      assert_eq!(cal.next_allowed_cron_ms(&sched, fri_before_fall, None), Some(utc(2050, 11, 7, 14, 0, 0) * 1_000));
+
+      // next_exclusion_start_after with holiday in a different DST segment (summer) while ts_ms is in winter:
+      // 2050-03-10 12:00 EST (17:00Z, Thu) -> earliest exclusion is daily window at 22:00 EST (2050-03-11 03:00Z).
+      let thu_winter = utc(2050, 3, 10, 17, 0, 0) * 1_000;
+      assert_eq!(cal.next_exclusion_start_after(thu_winter, thu_winter + 200 * 86_400_000), Some(utc(2050, 3, 11, 3, 0, 0) * 1_000));
+
+      // Holiday-only calendar crossing spring-forward: ts_ms in winter (Mar 10), holiday on Jul 4 (EDT -> 04:00Z).
+      let hol_only = ExclusionCalendar::new().with_timezone(tz.clone()).unwrap().exclude_date(2050, 7, 4).unwrap();
+      assert_eq!(hol_only.next_exclusion_start_after(thu_winter, utc(2050, 12, 31, 0, 0, 0) * 1_000), Some(utc(2050, 7, 4, 4, 0, 0) * 1_000));
+
+      // Cron exclusion rule (exercises CronSchedule::match_end_utc_secs segment reuse) across DST fold with DstFoldPolicy::Second.
+      let fold_cron = CronSchedule::parse_with_timezone("* * 1 * * *", tz).unwrap().with_dst_policy(DstPolicy::new(DstGapPolicy::ShiftForward, DstFoldPolicy::Second));
+      let cron_cal = ExclusionCalendar::new().exclude_cron(fold_cron).unwrap();
+      // First 01:30 EDT (2050-11-06 05:30Z) is NOT excluded under Fold::Second; second 01:30 EST (06:30Z) IS excluded until 02:00 EST (07:00Z).
+      assert!(!cron_cal.is_excluded_ms(utc(2050, 11, 6, 5, 30, 0) * 1_000));
+      assert_eq!(cron_cal.exclusion_end_ms(utc(2050, 11, 6, 6, 30, 0) * 1_000), Some(utc(2050, 11, 6, 7, 0, 0) * 1_000));
+    }
+  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
