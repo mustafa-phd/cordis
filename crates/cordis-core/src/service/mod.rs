@@ -1,5 +1,6 @@
 mod alias;
 mod init;
+mod multi;
 mod registry;
 mod resolve;
 

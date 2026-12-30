@@ -176,6 +176,10 @@ fn update_seg_map<K: Eq + Hash>(map: &mut FastMap<K, Arc<[WildPat]>>, key: K, de
     }
     None => {
       let Some(cur) = map.get(&key) else { return 0 };
+      if cur.len() == 1 && cur[0].0 == delim && cur[0].1.as_ref() == segments.as_ref() {
+        map.remove(&key);
+        return -1;
+      }
       let mut vec = cur.to_vec();
       if !remove_wild_pat(&mut vec, delim, segments) {
         return 0;

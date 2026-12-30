@@ -383,6 +383,13 @@ pub(crate) struct ServiceRegistryInner {
   pub(super) reverse_aliases: RwLock<RealmMap<FastMap<u64, Arc<SlotEntry>>>>,
   pub(super) lazy_coord: InitCoordinator,
   pub(super) async_coord: AsyncInitCoordinator,
+  pub(super) multi: OnceLock<Box<super::multi::MultiRegistry>>,
+}
+impl ServiceRegistryInner {
+  #[inline]
+  pub(super) fn multi_registry(&self) -> &super::multi::MultiRegistry {
+    self.multi.get_or_init(|| Box::new(super::multi::MultiRegistry::default()))
+  }
 }
 impl Default for ServiceRegistryInner {
   fn default() -> Self {
@@ -391,7 +398,7 @@ impl Default for ServiceRegistryInner {
     let by_type = std::array::from_fn(|_| CachePadded(TypedBucket { single: ArcSwapOption::empty(), map: ArcSwap::new(Arc::clone(&EMPTY_TYPED_SHARD)), ver: AtomicU64::new(0) }));
     let (watcher_count, watchers, contender_count, contenders) = (CachePadded(AtomicUsize::new(0)), RwLock::default(), AtomicUsize::new(0), Mutex::default());
     let (alias_count, reverse_aliases, lazy_coord, async_coord) = (CachePadded(AtomicUsize::new(0)), RwLock::default(), InitCoordinator::default(), AsyncInitCoordinator::default());
-    Self { id, seed, shard_locks, by_name, by_type, watcher_count, watchers, contender_count, contenders, alias_count, reverse_aliases, lazy_coord, async_coord }
+    Self { id, seed, shard_locks, by_name, by_type, watcher_count, watchers, contender_count, contenders, alias_count, reverse_aliases, lazy_coord, async_coord, multi: OnceLock::new() }
   }
 }
 fn box_sync_factory<T: Any + Send + Sync + 'static, F: Fn(&Context) -> Result<Arc<T>, CoreError> + Send + Sync + 'static>(factory: F) -> Box<LazyFactoryFn> {

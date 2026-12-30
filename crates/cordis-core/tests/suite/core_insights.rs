@@ -1,0 +1,367 @@
+use cordis_core::{
+  AsyncCascadeMode, AsyncMode, Component, Context, CoreError, EffectOutput, EventKey, EventListenerObserver, Inject, ListenerEvent, MutAsyncMode, MutSyncMode, RootHandle, Service, SyncMode,
+};
+use std::{
+  sync::{
+    Arc, Barrier,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+  },
+  thread,
+};
+
+struct SyncEv;
+impl EventKey for SyncEv {
+  const NAME: &'static str = "ci/sync-ev";
+  type Mode = SyncMode;
+  type Payload = u64;
+  type Output = u64;
+}
+
+struct MutSyncEv;
+impl EventKey for MutSyncEv {
+  const NAME: &'static str = "ci/mut-sync-ev";
+  type Mode = MutSyncMode;
+  type Payload = u64;
+  type Output = ();
+}
+
+struct AsyncEv;
+impl EventKey for AsyncEv {
+  const NAME: &'static str = "ci/async-ev";
+  type Mode = AsyncMode;
+  type Payload = u64;
+  type Output = u64;
+}
+
+struct MutAsyncEv;
+impl EventKey for MutAsyncEv {
+  const NAME: &'static str = "ci/mut-async-ev";
+  type Mode = MutAsyncMode;
+  type Payload = u64;
+  type Output = ();
+}
+
+struct CascadeEv;
+impl EventKey for CascadeEv {
+  const NAME: &'static str = "ci/cascade-ev";
+  type Mode = AsyncCascadeMode;
+  type Payload = u64;
+  type Output = u64;
+}
+
+struct BailSyncEv;
+impl EventKey for BailSyncEv {
+  const NAME: &'static str = "ci/bail-zero-sync";
+  type Mode = SyncMode;
+  type Payload = u64;
+  type Output = Option<u64>;
+}
+
+struct BailAsyncEv;
+impl EventKey for BailAsyncEv {
+  const NAME: &'static str = "ci/bail-zero-async";
+  type Mode = AsyncMode;
+  type Payload = u64;
+  type Output = Option<u64>;
+}
+
+struct AdmSvc(u64);
+impl Service for AdmSvc {
+  const NAME: &'static str = "ci/adm-svc";
+  type Metadata = ();
+}
+
+struct HandlerPlugin {
+  tag: &'static str,
+  allow_all: bool,
+}
+impl Service for HandlerPlugin {
+  const NAME: &'static str = "ci/handler-plugin";
+  const HAS_CHECK: bool = true;
+  type Metadata = ();
+  fn check(&self, dependent_ctx: &Context) -> bool {
+    self.allow_all || dependent_ctx.fiber().is_root()
+  }
+}
+
+struct CountingObserver(Arc<AtomicUsize>);
+impl EventListenerObserver for CountingObserver {
+  fn on_enter(&self, _listener: &ListenerEvent<'_>) {
+    self.0.fetch_add(1, Ordering::AcqRel);
+  }
+}
+
+#[test]
+fn eventbus_tls_concurrent_on_never_poisons_stale_snapshot() {
+  let root = Context::new();
+  let base_hits = Arc::new(AtomicUsize::new(0));
+  let b_hits = Arc::clone(&base_hits);
+  let _d0 = root
+    .on_default::<SyncEv, _>(move |_| {
+      b_hits.fetch_add(1, Ordering::Relaxed);
+      Ok(1)
+    })
+    .unwrap();
+  // Prime TLS on main thread.
+  root.emit::<SyncEv>(&1).unwrap();
+
+  let rounds = 64;
+  let stop = Arc::new(AtomicBool::new(false));
+  let barrier = Arc::new(Barrier::new(3));
+  let mut workers = Vec::new();
+  for _ in 0..2 {
+    let r = root.clone();
+    let st = Arc::clone(&stop);
+    let b = Arc::clone(&barrier);
+    workers.push(thread::spawn(move || {
+      b.wait();
+      let mut i = 0u64;
+      while !st.load(Ordering::Acquire) {
+        r.emit::<SyncEv>(&i).unwrap();
+        i = i.wrapping_add(1);
+      }
+    }));
+  }
+  barrier.wait();
+  for r in 0..rounds {
+    let new_hits = Arc::new(AtomicUsize::new(0));
+    let nh = Arc::clone(&new_hits);
+    let d = root
+      .on_default::<SyncEv, _>(move |_| {
+        nh.fetch_add(1, Ordering::Relaxed);
+        Ok(r as u64)
+      })
+      .unwrap();
+    // Immediately after on() returns, emitting on main thread MUST observe the newly registered listener.
+    root.emit::<SyncEv>(&(r as u64)).unwrap();
+    assert!(new_hits.load(Ordering::Acquire) >= 1, "round {r}: newly registered listener was missed due to stale TLS");
+    d.dispose_sync().unwrap();
+  }
+  stop.store(true, Ordering::Release);
+  for w in workers {
+    w.join().unwrap();
+  }
+}
+
+#[tokio::test]
+async fn eventbus_tracing_and_observer_never_bypassed_on_fast_path_miss() {
+  let root = RootHandle::new();
+  let _d1 = root.on_default::<SyncEv, _>(|_| Ok(1)).unwrap();
+  let _d2 = root
+    .on_mut_default::<MutSyncEv, _>(|v, _| {
+      *v += 1;
+      Ok(())
+    })
+    .unwrap();
+  let _d3 = root.on_async_default::<AsyncEv, _, _>(|_| async { Ok(1) }).unwrap();
+  let _d4 = root.on_mut_async_default::<MutAsyncEv, _, _>(|v, c| async move { Ok((v + 1, c)) }).unwrap();
+  let _d5 = root.on_cascade_async_default::<CascadeEv, _>(|v, next| Box::pin(async move { Ok(next().await? + *v) })).unwrap();
+
+  // Warm up all TLS fast paths before enabling tracing.
+  root.emit::<SyncEv>(&1).unwrap();
+  let mut m = 0u64;
+  root.emit_mut::<MutSyncEv>(&mut m).unwrap();
+  root.emit_async::<AsyncEv>(Arc::new(1)).await.unwrap();
+  let _ = root.emit_mut_async::<MutAsyncEv>(0).await.unwrap();
+  let _ = root.cascade_async::<CascadeEv, _>(Arc::new(1), || Box::pin(async { Ok(10) })).await.unwrap();
+
+  // Enable tracing and verify every mode is traced.
+  root.set_event_tracing(true);
+  root.emit::<SyncEv>(&2).unwrap();
+  root.emit_mut::<MutSyncEv>(&mut m).unwrap();
+  root.emit_async::<AsyncEv>(Arc::new(2)).await.unwrap();
+  let _ = root.emit_mut_async::<MutAsyncEv>(1).await.unwrap();
+  let _ = root.cascade_async::<CascadeEv, _>(Arc::new(2), || Box::pin(async { Ok(20) })).await.unwrap();
+
+  let rep = root.event_trace_report();
+  assert_eq!(rep.dispatches.len(), 5, "all 5 dispatches must be traced, got {:?}", rep.dispatches.iter().map(|d| &d.event).collect::<Vec<_>>());
+  assert!(rep.dispatches.iter().all(|d| d.called.len() == 1));
+  root.set_event_tracing(false);
+  root.clear_event_trace();
+
+  // Re-warm TLS fast path, then enable listener observer without manual tracing.
+  root.emit::<SyncEv>(&3).unwrap();
+  let obs_calls = Arc::new(AtomicUsize::new(0));
+  root.set_event_listener_observer(CountingObserver(Arc::clone(&obs_calls)));
+  root.emit::<SyncEv>(&4).unwrap();
+  root.emit_mut::<MutSyncEv>(&mut m).unwrap();
+  root.emit_async::<AsyncEv>(Arc::new(4)).await.unwrap();
+  let _ = root.emit_mut_async::<MutAsyncEv>(2).await.unwrap();
+  let _ = root.cascade_async::<CascadeEv, _>(Arc::new(4), || Box::pin(async { Ok(30) })).await.unwrap();
+  assert_eq!(obs_calls.load(Ordering::Acquire), 5, "listener observer must fire for every dispatch");
+  root.clear_event_listener_observer();
+}
+
+#[tokio::test]
+async fn zero_listener_bail_and_bail_async_record_trace_and_orphaned_events() {
+  let root = RootHandle::new();
+  root.set_event_tracing(true);
+
+  let sync_res = root.bail::<BailSyncEv, u64>(&42).unwrap();
+  assert_eq!(sync_res, None);
+  let async_res = root.bail_async::<BailAsyncEv, u64>(Arc::new(99)).await.unwrap();
+  assert_eq!(async_res, None);
+
+  let rep = root.event_trace_report();
+  assert_eq!(rep.dispatches.len(), 2, "zero-listener bail and bail_async must record trace dispatches");
+  assert!(rep.orphaned_events.contains(&BailSyncEv::NAME.to_owned()), "orphaned_events missing sync bail: {:?}", rep.orphaned_events);
+  assert!(rep.orphaned_events.contains(&BailAsyncEv::NAME.to_owned()), "orphaned_events missing async bail: {:?}", rep.orphaned_events);
+}
+
+#[tokio::test]
+async fn combined_service_tls_denies_lookup_when_admitting_ancestor_is_disposed() {
+  let root = Context::new();
+  let _d_svc = root.provide(Arc::new(AdmSvc(77))).unwrap();
+
+  let captured_child: Arc<std::sync::Mutex<Option<Context>>> = Arc::new(std::sync::Mutex::new(None));
+  let cap = Arc::clone(&captured_child);
+  let ancestor_comp = Component::new(move |ctx: Context| {
+    // Child component without its own inject inherits admission from ancestor.
+    let cap2 = Arc::clone(&cap);
+    let _child = ctx.use_component(
+      Component::new(move |cctx: Context| {
+        *cap2.lock().unwrap() = Some(cctx);
+        Ok(EffectOutput::None)
+      })
+      .with_name("child-inheriting-adm"),
+    )?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("admitting-ancestor")
+  .with_inject(Inject::of::<AdmSvc>());
+
+  let ancestor_fiber = root.use_component(ancestor_comp).unwrap();
+  ancestor_fiber.await_active().await.unwrap();
+
+  let child_ctx = captured_child.lock().unwrap().clone().expect("child context captured");
+  // Warm combined TLS cache on child_ctx.
+  assert_eq!(child_ctx.service::<AdmSvc>().unwrap().0, 77);
+  assert_eq!(child_ctx.service::<AdmSvc>().unwrap().0, 77);
+
+  // Dispose the admitting ancestor fiber (which disposes the subtree).
+  ancestor_fiber.dispose().await.unwrap();
+
+  // Subsequent lookup on child_ctx MUST fail (InactiveContext or NotInjected), never returning a cached handle.
+  let res_owned = child_ctx.service::<AdmSvc>();
+  assert!(matches!(res_owned, Err(CoreError::InactiveContext(_) | CoreError::NotInjected(_))), "expected InactiveContext/NotInjected, got {:?}", res_owned.map(|s| s.0));
+  let res_borr = child_ctx.with_service::<AdmSvc, _>(|s| s.0);
+  assert!(matches!(res_borr, Err(CoreError::InactiveContext(_) | CoreError::NotInjected(_))), "expected InactiveContext/NotInjected, got {res_borr:?}");
+}
+
+#[tokio::test]
+async fn combined_service_tls_denies_lookup_when_admitting_ancestor_becomes_pending() {
+  struct GateSvc;
+  impl Service for GateSvc {
+    const NAME: &'static str = "ci/gate-svc";
+    type Metadata = ();
+  }
+  let root = Context::new();
+  let _d_adm = root.provide(Arc::new(AdmSvc(88))).unwrap();
+  let d_gate = root.provide(Arc::new(GateSvc)).unwrap();
+
+  let captured_child: Arc<std::sync::Mutex<Option<Context>>> = Arc::new(std::sync::Mutex::new(None));
+  let cap = Arc::clone(&captured_child);
+  let ancestor_comp = Component::new(move |ctx: Context| {
+    // Capture a child context on a child fiber that does not inject AdmSvc itself.
+    let cap2 = Arc::clone(&cap);
+    let _child = ctx.use_component(
+      Component::new(move |cctx: Context| {
+        *cap2.lock().unwrap() = Some(cctx);
+        Ok(EffectOutput::None)
+      })
+      .with_name("child-under-gated-ancestor"),
+    )?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("gated-ancestor")
+  .with_inject(Inject::from_names([AdmSvc::NAME, GateSvc::NAME]));
+
+  let ancestor_fiber = root.use_component(ancestor_comp).unwrap();
+  ancestor_fiber.await_active().await.unwrap();
+
+  let child_ctx = captured_child.lock().unwrap().clone().expect("child context captured");
+  // Warm combined TLS cache on child_ctx.
+  assert_eq!(child_ctx.service::<AdmSvc>().unwrap().0, 88);
+  assert_eq!(child_ctx.service::<AdmSvc>().unwrap().0, 88);
+
+  // Dispose GateSvc -> admitting ancestor transitions to Pending (not Active).
+  d_gate.dispose().await.unwrap();
+
+  let res = child_ctx.service::<AdmSvc>();
+  assert!(matches!(res, Err(CoreError::InactiveContext(_) | CoreError::NotInjected(_))), "expected error while ancestor is pending, got {:?}", res.map(|s| s.0));
+}
+
+#[tokio::test]
+async fn multi_binding_services_priority_isolation_lifecycle_and_single_slot_compat() {
+  let root = Context::new();
+
+  // Single-slot provide still rejects duplicates with AlreadyRegistered.
+  let _single = root.provide(Arc::new(AdmSvc(1))).unwrap();
+  assert!(matches!(root.provide(Arc::new(AdmSvc(2))), Err(CoreError::AlreadyRegistered { .. })));
+
+  // Empty multi-binding queries return empty collections / 0 count.
+  assert_eq!(root.multi_service_count::<HandlerPlugin>().unwrap(), 0);
+  assert!(root.multi_services::<HandlerPlugin>().unwrap().is_empty());
+  assert_eq!(root.multi_service_count_named("ci/tags").unwrap(), 0);
+
+  // Priority ordering (lower first) + FIFO tie-breaking.
+  let d_late = root.provide_multi_priority(Arc::new(HandlerPlugin { tag: "late", allow_all: true }), 10).unwrap();
+  let _d_mid1 = root.provide_multi(Arc::new(HandlerPlugin { tag: "mid-1", allow_all: true })).unwrap();
+  let _d_mid2 = root.provide_multi(Arc::new(HandlerPlugin { tag: "mid-2", allow_all: false })).unwrap();
+  let _d_early = root.provide_multi_priority(Arc::new(HandlerPlugin { tag: "early", allow_all: true }), -5).unwrap();
+
+  let tags: Vec<&str> = root.with_multi_services::<HandlerPlugin, _>(|list| list.iter().map(|p| p.tag).collect()).unwrap();
+  assert_eq!(tags, vec!["early", "mid-1", "mid-2", "late"]);
+  assert_eq!(root.multi_services::<HandlerPlugin>().unwrap().len(), 4);
+
+  // Disposable removes individual binding immediately and idempotently.
+  d_late.dispose_sync().unwrap();
+  d_late.dispose_sync().unwrap();
+  let tags_after: Vec<&str> = root.with_multi_services::<HandlerPlugin, _>(|list| list.iter().map(|p| p.tag).collect()).unwrap();
+  assert_eq!(tags_after, vec!["early", "mid-1", "mid-2"]);
+
+  // Component fiber contribution + check() gating + automatic disposal on fiber unload.
+  let child_ctx_holder: Arc<std::sync::Mutex<Option<Context>>> = Arc::new(std::sync::Mutex::new(None));
+  let holder = Arc::clone(&child_ctx_holder);
+  let fiber = root
+    .use_component(
+      Component::new(move |ctx: Context| {
+        ctx.provide_multi_priority(Arc::new(HandlerPlugin { tag: "plugin-a", allow_all: true }), -1)?;
+        ctx.provide_multi_named_priority("ci/tags", Arc::new(String::from("tag-from-plugin")), 1)?;
+        *holder.lock().unwrap() = Some(ctx);
+        Ok(EffectOutput::None)
+      })
+      .with_name("multi-contributor"),
+    )
+    .unwrap();
+  fiber.await_active().await.unwrap();
+
+  // Root sees all 4 (including mid-2 whose check allows root).
+  let root_tags: Vec<&str> = root.with_multi_services::<HandlerPlugin, _>(|list| list.iter().map(|p| p.tag).collect()).unwrap();
+  assert_eq!(root_tags, vec!["early", "plugin-a", "mid-1", "mid-2"]);
+
+  // Non-root child fiber does NOT see mid-2 (filtered out by S::check).
+  let cctx = child_ctx_holder.lock().unwrap().clone().unwrap();
+  let child_tags: Vec<&str> = cctx.with_multi_services::<HandlerPlugin, _>(|list| list.iter().map(|p| p.tag).collect()).unwrap();
+  assert_eq!(child_tags, vec!["early", "plugin-a", "mid-1"]);
+  assert_eq!(root.multi_services_named::<String>("ci/tags").unwrap().iter().map(|s| s.as_str()).collect::<Vec<_>>(), vec!["tag-from-plugin"]);
+
+  // Realm isolation: isolated context has its own multi-binding bucket.
+  let iso = root.isolate::<HandlerPlugin>(None);
+  assert_eq!(iso.multi_service_count::<HandlerPlugin>().unwrap(), 0);
+  let _d_iso = iso.provide_multi(Arc::new(HandlerPlugin { tag: "iso-only", allow_all: true })).unwrap();
+  let iso_tags: Vec<&str> = iso.with_multi_services::<HandlerPlugin, _>(|list| list.iter().map(|p| p.tag).collect()).unwrap();
+  assert_eq!(iso_tags, vec!["iso-only"]);
+  assert_eq!(root.multi_service_count::<HandlerPlugin>().unwrap(), 4);
+
+  // Disposing the child fiber automatically removes its multi-bindings.
+  fiber.dispose().await.unwrap();
+  let root_tags_after_dispose: Vec<&str> = root.with_multi_services::<HandlerPlugin, _>(|list| list.iter().map(|p| p.tag).collect()).unwrap();
+  assert_eq!(root_tags_after_dispose, vec!["early", "mid-1", "mid-2"]);
+  assert_eq!(root.multi_service_count_named("ci/tags").unwrap(), 0);
+
+  // Disposed context is rejected on both multi-binding registration and lookup.
+  assert!(cctx.provide_multi(Arc::new(HandlerPlugin { tag: "dead", allow_all: true })).is_err());
+  assert!(matches!(cctx.multi_services::<HandlerPlugin>(), Err(CoreError::InactiveContext(_))));
+  assert!(matches!(cctx.multi_services_named::<String>("ci/tags"), Err(CoreError::InactiveContext(_))));
+}

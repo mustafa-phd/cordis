@@ -97,13 +97,15 @@ impl Context {
     if !TRACED && let Ok(opt) = bus.try_fast_snap(shard, nh, E::NAME, TRACE_ACTIVE_BIT, None, (), |snap, ()| Ok(self.run_bail_sync_entries::<false, E, R>(&snap.entries, payload).0)) {
       return (opt.unwrap_or(Ok(None)), None);
     }
-    shard.load_topic_snap(E::NAME).map_or((Ok(None), None), |s| self.run_bail_sync_entries::<TRACED, E, R>(&s.entries, payload))
+    shard
+      .load_topic_snap(E::NAME)
+      .map_or_else(|| (Ok(None), TRACED.then(|| (DispatchReport::empty(E::NAME), Vec::new(), Vec::new()))), |s| self.run_bail_sync_entries::<TRACED, E, R>(&s.entries, payload))
   }
   pub(super) async fn bail_async_inner<const TRACED: bool, E: EventKey<Mode = AsyncMode, Output = Option<R>>, R: Send + Sync + 'static>(
     &self, payload: Arc<E::Payload>,
   ) -> (Result<Option<R>, CoreError>, Option<TraceOutput>) {
     let Some(s) = self.inner.root.events.shard_hashed(const { hash_str_const(E::NAME) }).load_topic_snap(E::NAME) else {
-      return (Ok(None), None);
+      return (Ok(None), TRACED.then(|| (DispatchReport::empty(E::NAME), Vec::new(), Vec::new())));
     };
     run_bail_loop!(self, TRACED, E, R, &s.entries, EventListenerKind::Async, TypedAsync<E::Payload, Option<R>>, payload.as_ref(), |f, _idx| f(Arc::clone(&payload)).await)
   }
