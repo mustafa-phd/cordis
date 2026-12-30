@@ -54,11 +54,18 @@ impl MemoryLevels {
     self.data_tiles.get(&index)?.entries.get(..width)
   }
   pub(super) fn complete_subtree_hash(&self, level: u8, tile_idx: u64, off: usize, rem_h: u32, width: usize) -> Option<Blake3Hash> {
+    if width > TILE_WIDTH || rem_h > u32::from(TILE_HEIGHT) {
+      return None;
+    }
+    let span = 1usize << rem_h;
+    if (off & (span - 1)) != 0 || !off.checked_add(span).is_some_and(|end| end <= width) {
+      return None;
+    }
     let tile = self.levels.get(usize::from(level))?.get(&tile_idx).filter(|t| t.hashes.len() >= width)?;
     match (rem_h, tile.internal.is_empty()) {
       (0, _) => tile.hashes.get(off).copied(),
       (_, false) => tile.internal.get((TILE_WIDTH >> rem_h) + (off >> rem_h)).copied(),
-      (_, true) => tile.hashes.get(off..off + (1usize << rem_h)).map(merkle_complete_root),
+      (_, true) => tile.hashes.get(off..off + span).map(merkle_complete_root),
     }
   }
   fn is_tile_cached(&self, level: u8, index: u64) -> bool {
