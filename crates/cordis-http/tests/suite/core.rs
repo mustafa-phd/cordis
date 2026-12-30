@@ -244,6 +244,114 @@ fn ssrf_ip_blocklists_hostnames_and_network_helpers() {
   }
 }
 
+#[test]
+fn ssrf_reexports_interoperate_with_cordis_integrity() {
+  use cordis_integrity::ssrf as integrity_ssrf;
+
+  fn accept_integrity_class(c: integrity_ssrf::IpClass) -> &'static str {
+    c.reason()
+  }
+  fn accept_integrity_policy(p: integrity_ssrf::SsrfIpPolicy, ip: IpAddr) -> bool {
+    p.is_blocked(ip)
+  }
+
+  let policy_default: cordis_http::SsrfIpPolicy = cordis_http::security::SsrfIpPolicy::DEFAULT;
+  let policy_loopback: cordis_http::ssrf::SsrfIpPolicy = cordis_http::SsrfIpPolicy::ALLOW_LOOPBACK;
+  let policy_all: cordis_http::SsrfIpPolicy = cordis_http::SsrfIpPolicy::ALLOW_ALL;
+  assert_eq!(policy_default, integrity_ssrf::SsrfIpPolicy::default());
+  assert_eq!(policy_loopback, integrity_ssrf::SsrfIpPolicy::new(true, true));
+  assert_eq!(policy_all, integrity_ssrf::SsrfIpPolicy::new(true, false));
+
+  let cases: &[(&str, cordis_http::IpClass, &str, bool)] = &[
+    // IPv4-mapped IPv6
+    ("::ffff:127.0.0.1", cordis_http::IpClass::Loopback, "loopback", true),
+    ("::ffff:10.0.0.1", cordis_http::IpClass::Private, "private", false),
+    ("::ffff:169.254.169.254", cordis_http::IpClass::LinkLocal, "link-local", false),
+    ("::ffff:100.64.0.1", cordis_http::IpClass::CarrierGradeNat, "cgnat", false),
+    ("::ffff:0.0.0.0", cordis_http::IpClass::Unspecified, "unspecified", false),
+    ("::ffff:93.184.216.34", cordis_http::IpClass::Public, "public", false),
+    // Loopback
+    ("127.0.0.1", cordis_http::IpClass::Loopback, "loopback", true),
+    ("127.255.255.254", cordis_http::IpClass::Loopback, "loopback", true),
+    ("::1", cordis_http::IpClass::Loopback, "loopback", true),
+    // Link-local
+    ("169.254.169.254", cordis_http::IpClass::LinkLocal, "link-local", false),
+    ("fe80::1", cordis_http::IpClass::LinkLocal, "link-local", false),
+    // CGNAT & boundaries
+    ("100.64.0.1", cordis_http::IpClass::CarrierGradeNat, "cgnat", false),
+    ("100.127.255.254", cordis_http::IpClass::CarrierGradeNat, "cgnat", false),
+    ("100.63.255.255", cordis_http::IpClass::Public, "public", false),
+    ("100.128.0.0", cordis_http::IpClass::Public, "public", false),
+    // Documentation & benchmarking
+    ("192.0.2.1", cordis_http::IpClass::Documentation, "documentation", false),
+    ("198.51.100.1", cordis_http::IpClass::Documentation, "documentation", false),
+    ("203.0.113.1", cordis_http::IpClass::Documentation, "documentation", false),
+    ("2001:db8::1", cordis_http::IpClass::Documentation, "documentation", false),
+    ("3fff::1", cordis_http::IpClass::Documentation, "documentation", false),
+    ("3fff:1000::1", cordis_http::IpClass::Public, "public", false),
+    ("198.18.0.1", cordis_http::IpClass::Benchmarking, "benchmarking", false),
+    ("198.19.255.254", cordis_http::IpClass::Benchmarking, "benchmarking", false),
+    ("2001:2::1", cordis_http::IpClass::Benchmarking, "benchmarking", false),
+    ("2001:2:1::1", cordis_http::IpClass::Public, "public", false),
+    // Multicast, unspecified, broadcast, discard, reserved, private
+    ("224.0.0.1", cordis_http::IpClass::Multicast, "multicast", false),
+    ("ff02::1", cordis_http::IpClass::Multicast, "multicast", false),
+    ("0.0.0.0", cordis_http::IpClass::Unspecified, "unspecified", false),
+    ("::", cordis_http::IpClass::Unspecified, "unspecified", false),
+    ("255.255.255.255", cordis_http::IpClass::Broadcast, "broadcast", false),
+    ("100::1", cordis_http::IpClass::Discard, "discard", false),
+    ("240.0.0.1", cordis_http::IpClass::Reserved, "reserved", false),
+    ("fe00::1", cordis_http::IpClass::Reserved, "reserved", false),
+    ("10.0.0.1", cordis_http::IpClass::Private, "private", false),
+    ("fc00::1", cordis_http::IpClass::Private, "private", false),
+    // Public
+    ("1.1.1.1", cordis_http::IpClass::Public, "public", false),
+    ("93.184.216.34", cordis_http::IpClass::Public, "public", false),
+    ("2001:4860:4860::8888", cordis_http::IpClass::Public, "public", false),
+    ("2606:2800:220:1:248:1893:25c8:1946", cordis_http::IpClass::Public, "public", false),
+  ];
+
+  for &(raw, expected_class, expected_reason, expected_loopback) in cases {
+    let ip: IpAddr = raw.parse().unwrap();
+    let http_class = cordis_http::classify_ip(ip);
+    let integrity_class = integrity_ssrf::classify_ip(ip);
+    assert_eq!(http_class, expected_class, "classify_ip({raw})");
+    assert_eq!(http_class, integrity_class, "parity classify_ip({raw})");
+    assert_eq!(accept_integrity_class(http_class), expected_reason, "reason({raw})");
+    assert_eq!(http_class.is_public(), expected_class == cordis_http::IpClass::Public, "is_public({raw})");
+    assert_eq!(cordis_http::normalize_ip(ip), integrity_ssrf::normalize_ip(ip), "normalize_ip({raw})");
+    assert_eq!(cordis_http::is_private_ip(ip), integrity_ssrf::is_private_ip(ip), "is_private_ip({raw})");
+    assert_eq!(cordis_http::is_loopback_ip(ip), expected_loopback, "is_loopback_ip({raw})");
+    assert_eq!(cordis_http::is_loopback_ip(ip), integrity_ssrf::is_loopback_ip(ip), "parity is_loopback_ip({raw})");
+    match ip {
+      IpAddr::V4(v4) => {
+        assert_eq!(cordis_http::classify_ipv4(v4), integrity_ssrf::classify_ipv4(v4));
+        assert_eq!(cordis_http::is_private_ipv4(v4), integrity_ssrf::is_private_ipv4(v4));
+      }
+      IpAddr::V6(v6) => {
+        assert_eq!(cordis_http::classify_ipv6(v6), integrity_ssrf::classify_ipv6(v6));
+        assert_eq!(cordis_http::is_private_ipv6(v6), integrity_ssrf::is_private_ipv6(v6));
+      }
+    }
+    for allow_lb in [false, true] {
+      assert_eq!(cordis_http::is_blocked_ip(ip, allow_lb), integrity_ssrf::is_blocked_ip(ip, allow_lb), "is_blocked_ip({raw}, {allow_lb})");
+      for block_priv in [false, true] {
+        let p = cordis_http::SsrfIpPolicy::new(allow_lb, block_priv);
+        let blocked = cordis_http::is_blocked_ip_for_policy(ip, allow_lb, block_priv);
+        assert_eq!(blocked, integrity_ssrf::is_blocked_ip_for_policy(ip, allow_lb, block_priv));
+        assert_eq!(blocked, accept_integrity_policy(p, ip));
+      }
+    }
+    assert_eq!(policy_default.is_blocked(ip), cordis_http::is_blocked_ip_for_policy(ip, false, true));
+    assert_eq!(policy_loopback.is_blocked(ip), cordis_http::is_blocked_ip_for_policy(ip, true, true));
+    assert_eq!(policy_all.is_blocked(ip), cordis_http::is_blocked_ip_for_policy(ip, true, false));
+  }
+
+  assert_eq!(cordis_http::normalize_ip("::ffff:127.0.0.1".parse().unwrap()), IpAddr::V4(Ipv4Addr::LOCALHOST));
+  assert_eq!(cordis_http::normalize_ip("::ffff:93.184.216.34".parse().unwrap()), IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)));
+  assert_eq!(cordis_http::normalize_ip("::1".parse().unwrap()), IpAddr::V6(Ipv6Addr::LOCALHOST));
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn cache_blocks_private_ips_and_allows_loopback_when_configured() {
