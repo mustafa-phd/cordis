@@ -87,21 +87,6 @@ impl<T: ?Sized> Clone for ScopedService<T> {
   }
 }
 
-#[derive(Clone)]
-pub(crate) enum ScopedContext {
-  Direct(Context),
-  Leased(Arc<PaddedLease<Context>>),
-}
-impl ScopedContext {
-  #[inline(always)]
-  fn as_context(&self) -> &Context {
-    match self {
-      Self::Direct(c) => c,
-      Self::Leased(l) => &l.0,
-    }
-  }
-}
-
 pub(super) struct CombinedLease<T: ?Sized> {
   pub(super) service: Arc<T>,
   pub(super) use_site: Context,
@@ -109,7 +94,7 @@ pub(super) struct CombinedLease<T: ?Sized> {
 
 enum ScopedRepr<T: ?Sized> {
   Combined(Arc<PaddedLease<CombinedLease<T>>>),
-  Split(Box<(ScopedService<T>, ScopedContext)>),
+  Split(Box<(ScopedService<T>, Context)>),
 }
 
 pub struct Scoped<T: ?Sized>(ScopedRepr<T>);
@@ -148,10 +133,10 @@ impl<T: ?Sized> fmt::Debug for Scoped<T> {
 impl<T: ?Sized> Scoped<T> {
   #[inline(always)]
   pub(super) fn from_direct(service: Arc<T>, use_site: Context) -> Self {
-    Self(ScopedRepr::Split(Box::new((ScopedService::Direct(service), ScopedContext::Direct(use_site)))))
+    Self(ScopedRepr::Split(Box::new((ScopedService::Direct(service), use_site))))
   }
   #[inline(always)]
-  pub(super) fn from_leased(service: Arc<PaddedLease<Arc<T>>>, use_site: ScopedContext) -> Self {
+  pub(super) fn from_leased(service: Arc<PaddedLease<Arc<T>>>, use_site: Context) -> Self {
     Self(ScopedRepr::Split(Box::new((ScopedService::Leased(service), use_site))))
   }
   #[inline(always)]
@@ -162,7 +147,7 @@ impl<T: ?Sized> Scoped<T> {
   fn use_site(&self) -> &Context {
     match &self.0 {
       ScopedRepr::Combined(c) => &c.0.use_site,
-      ScopedRepr::Split(b) => b.1.as_context(),
+      ScopedRepr::Split(b) => &b.1,
     }
   }
   pub fn into_inner(self) -> Arc<T> {
@@ -189,7 +174,7 @@ impl<T: ?Sized> Scoped<T> {
   }
   pub fn extend<U: ?Sized>(&self, derived: Arc<U>) -> Scoped<U> {
     match &self.0 {
-      ScopedRepr::Combined(c) => Scoped(ScopedRepr::Split(Box::new((ScopedService::Direct(derived), ScopedContext::Direct(c.0.use_site.clone()))))),
+      ScopedRepr::Combined(c) => Scoped(ScopedRepr::Split(Box::new((ScopedService::Direct(derived), c.0.use_site.clone())))),
       ScopedRepr::Split(b) => Scoped(ScopedRepr::Split(Box::new((ScopedService::Direct(derived), b.1.clone())))),
     }
   }

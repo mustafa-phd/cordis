@@ -836,3 +836,125 @@ async fn concurrent_replace_provide_dispose_and_cycle_detection_no_deadlock() {
   fb.dispose().await.unwrap();
   fa.dispose().await.unwrap();
 }
+
+#[test]
+fn context_size_equals_arc_size() {
+  assert_eq!(std::mem::size_of::<Context>(), std::mem::size_of::<Arc<()>>());
+}
+
+#[tokio::test]
+async fn ancestor_admission_tls_cache_required_optional_and_invalidation() {
+  struct AuxSvc;
+  cordis_core::impl_service!(AuxSvc => "reg-aux-svc");
+
+  // 1. Required ancestor admission: warm TLS on grandchild, then test descendant disposal (without own inject/provisions)
+  //    and ancestor suspension/disposal.
+  {
+    let root = Context::new();
+    let _p_reg = root.provide(Arc::new(RegSvc { val: 77, dropped: None })).unwrap();
+    let p_aux = root.provide(Arc::new(AuxSvc)).unwrap();
+
+    let anc_comp = Component::new(|_| Ok(EffectOutput::None)).with_name("anc-req").with_inject(cordis_core::Inject::empty().require::<RegSvc>().require::<AuxSvc>());
+    let anc = root.use_component(anc_comp).unwrap();
+    anc.await_active().await.unwrap();
+    let anc_ctx = root.fiber_context(&anc).unwrap();
+
+    let mid = anc_ctx.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name("mid-req")).unwrap();
+    mid.await_active().await.unwrap();
+    let mid_ctx = root.fiber_context(&mid).unwrap();
+
+    // Descendant A: dispose descendant without own inject or provisions.
+    let leaf_a = mid_ctx.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name("leaf-a")).unwrap();
+    leaf_a.await_active().await.unwrap();
+    let leaf_a_ctx = root.fiber_context(&leaf_a).unwrap();
+
+    for _ in 0..4 {
+      assert_eq!(leaf_a_ctx.service::<RegSvc>().unwrap().val, 77);
+      assert_eq!(leaf_a_ctx.with_service::<RegSvc, _>(|s| s.val).unwrap(), 77);
+    }
+    leaf_a.dispose().await.unwrap();
+    assert!(matches!(leaf_a_ctx.service::<RegSvc>(), Err(CoreError::InactiveContext(_))));
+    assert!(matches!(leaf_a_ctx.with_service::<RegSvc, _>(|s| s.val), Err(CoreError::InactiveContext(_))));
+
+    // Descendant B: suspend admitting ancestor by removing AuxSvc, then dispose ancestor.
+    let leaf_b = mid_ctx.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name("leaf-b")).unwrap();
+    leaf_b.await_active().await.unwrap();
+    let leaf_b_ctx = root.fiber_context(&leaf_b).unwrap();
+
+    for _ in 0..4 {
+      assert_eq!(leaf_b_ctx.service::<RegSvc>().unwrap().val, 77);
+      assert_eq!(leaf_b_ctx.with_service::<RegSvc, _>(|s| s.val).unwrap(), 77);
+    }
+
+    p_aux.dispose().await.unwrap();
+    root.flush().await;
+    assert_eq!(anc.state(), FiberState::Pending);
+    assert!(matches!(leaf_b_ctx.service::<RegSvc>(), Err(CoreError::InactiveContext(_))));
+    assert!(matches!(leaf_b_ctx.with_service::<RegSvc, _>(|s| s.val), Err(CoreError::InactiveContext(_))));
+
+    anc.dispose().await.unwrap();
+    assert!(matches!(leaf_b_ctx.service::<RegSvc>(), Err(CoreError::InactiveContext(_) | CoreError::NotInjected(_))));
+    assert!(matches!(leaf_b_ctx.with_service::<RegSvc, _>(|s| s.val), Err(CoreError::InactiveContext(_) | CoreError::NotInjected(_))));
+  }
+
+  // 2. Optional ancestor admission: descendant disposal and ancestor disposal invalidate TLS.
+  {
+    let root = Context::new();
+    let _p_reg = root.provide(Arc::new(RegSvc { val: 88, dropped: None })).unwrap();
+
+    let anc = root.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name("anc-opt").with_inject(cordis_core::Inject::empty().optional::<RegSvc>())).unwrap();
+    anc.await_active().await.unwrap();
+    let anc_ctx = root.fiber_context(&anc).unwrap();
+
+    let leaf_a = anc_ctx.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name("leaf-opt-a")).unwrap();
+    leaf_a.await_active().await.unwrap();
+    let leaf_a_ctx = root.fiber_context(&leaf_a).unwrap();
+
+    for _ in 0..4 {
+      assert_eq!(leaf_a_ctx.service::<RegSvc>().unwrap().val, 88);
+      assert_eq!(leaf_a_ctx.with_service::<RegSvc, _>(|s| s.val).unwrap(), 88);
+    }
+    leaf_a.dispose().await.unwrap();
+    assert!(matches!(leaf_a_ctx.service::<RegSvc>(), Err(CoreError::InactiveContext(_))));
+    assert!(matches!(leaf_a_ctx.with_service::<RegSvc, _>(|s| s.val), Err(CoreError::InactiveContext(_))));
+
+    let leaf_b = anc_ctx.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name("leaf-opt-b")).unwrap();
+    leaf_b.await_active().await.unwrap();
+    let leaf_b_ctx = root.fiber_context(&leaf_b).unwrap();
+    for _ in 0..4 {
+      assert_eq!(leaf_b_ctx.service::<RegSvc>().unwrap().val, 88);
+      assert_eq!(leaf_b_ctx.with_service::<RegSvc, _>(|s| s.val).unwrap(), 88);
+    }
+    anc.dispose().await.unwrap();
+    assert!(matches!(leaf_b_ctx.service::<RegSvc>(), Err(CoreError::InactiveContext(_) | CoreError::NotInjected(_))));
+    assert!(matches!(leaf_b_ctx.with_service::<RegSvc, _>(|s| s.val), Err(CoreError::InactiveContext(_) | CoreError::NotInjected(_))));
+  }
+
+  // 3. Runtime replace_runtime invalidates cached ancestor admission.
+  {
+    let root = Context::new();
+    let _p_reg = root.provide(Arc::new(RegSvc { val: 99, dropped: None })).unwrap();
+
+    let anc_v1 = Component::new(|_| Ok(EffectOutput::None)).with_name("anc-replace").with_inject(cordis_core::Inject::empty().require::<RegSvc>());
+    let anc = root.use_component(anc_v1.clone()).unwrap();
+    anc.await_active().await.unwrap();
+    let anc_ctx = root.fiber_context(&anc).unwrap();
+
+    let leaf = anc_ctx.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name("leaf-replace")).unwrap();
+    leaf.await_active().await.unwrap();
+    let leaf_ctx = root.fiber_context(&leaf).unwrap();
+
+    for _ in 0..4 {
+      assert_eq!(leaf_ctx.service::<RegSvc>().unwrap().val, 99);
+      assert_eq!(leaf_ctx.with_service::<RegSvc, _>(|s| s.val).unwrap(), 99);
+    }
+
+    let anc_v2 = Component::new(|_| Ok(EffectOutput::None)).with_name("anc-replace-v2");
+    root.try_replace(&anc_v1, anc_v2).unwrap();
+    root.flush().await;
+
+    assert!(matches!(leaf_ctx.service::<RegSvc>(), Err(CoreError::NotInjected(_) | CoreError::InactiveContext(_))));
+    assert!(matches!(leaf_ctx.with_service::<RegSvc, _>(|s| s.val), Err(CoreError::NotInjected(_) | CoreError::InactiveContext(_))));
+    anc.dispose().await.unwrap();
+  }
+}

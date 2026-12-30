@@ -159,7 +159,7 @@ pub(crate) async fn catch_async_res<T, Fut: Future<Output = Result<T, CoreError>
   catch_future_panic(ctx, catch_sync(ctx, || Ok(f()))?).await
 }
 pub(crate) fn start_deadline(d: Option<Duration>) -> Deadline {
-  d.filter(|d| !d.is_zero()).and_then(|d| tokio::runtime::Handle::try_current().ok().map(|_| (d, tokio::time::Instant::now() + d)))
+  d.filter(|d| !d.is_zero()).and_then(|d| tokio::runtime::Handle::try_current().ok().and_then(|_| tokio::time::Instant::now().checked_add(d).map(|at| (d, at))))
 }
 pub(crate) fn finish_agg<T>(event: &str, ok: T, errors: Vec<String>) -> Result<T, AggregateError> {
   if errors.is_empty() { Ok(ok) } else { Err(AggregateError::new(event, errors)) }

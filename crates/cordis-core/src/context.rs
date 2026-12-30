@@ -13,7 +13,7 @@ use std::{
   fmt,
   ops::Deref,
   sync::{
-    Arc, OnceLock,
+    Arc,
     atomic::{AtomicU64, AtomicUsize, Ordering},
   },
 };
@@ -32,8 +32,6 @@ static NEXT_LEASE_SHARD: AtomicUsize = AtomicUsize::new(0);
 pub(super) fn next_lease_shard() -> usize {
   NEXT_LEASE_SHARD.fetch_add(1, Ordering::Relaxed) & (LEASE_SHARDS - 1)
 }
-
-type ContextLeaseTable = OnceLock<Box<[Arc<PaddedLease<Context>>; LEASE_SHARDS]>>;
 
 pub(super) struct RootState {
   runtime_id: u64,
@@ -142,7 +140,6 @@ impl RootHandle {
 #[derive(Clone)]
 pub struct Context {
   pub(super) inner: Arc<ContextInner>,
-  pub(super) leases: Option<Arc<ContextLeaseTable>>,
 }
 impl_default_new!(Context);
 impl_debug! { Context: |s, f| f.debug_struct("Context").field("fiber_id", &s.inner.fiber.id()).field("generation", &s.inner.generation).finish(); }
@@ -154,29 +151,7 @@ impl Context {
   pub(super) fn root_with_fiber(root: Arc<RootState>, fiber: Fiber, is_root_admin: bool) -> Self {
     let (is_root, is_derived_root) = (fiber.is_root(), fiber.is_derived_root());
     let (generation, scope, scoped_instances, isolate_id, isolate_named, intercepts, meta) = (1, Scope::default(), None, 0, SmallArcMap::Empty, SmallArcMap::Empty, SmallArcMap::Empty);
-    Self {
-      inner: Arc::new(ContextInner { root, fiber, is_root_fiber: is_root, is_derived_root, is_root_admin, generation, scope, scoped_instances, isolate_id, isolate_named, intercepts, meta }),
-      leases: Some(Arc::new(OnceLock::new())),
-    }
-  }
-  #[cold]
-  #[inline(never)]
-  fn clone_leased_init(&self, table: &ContextLeaseTable, shard: usize) -> crate::service::ScopedContext {
-    let shards = table.get_or_init(|| {
-      let base = Context { inner: Arc::clone(&self.inner), leases: None };
-      Box::new(std::array::from_fn(|_| Arc::new(PaddedLease(base.clone()))))
-    });
-    crate::service::ScopedContext::Leased(Arc::clone(&shards[shard]))
-  }
-  #[inline(always)]
-  pub(super) fn clone_leased_with_shard(&self, shard: usize) -> crate::service::ScopedContext {
-    if let Some(table) = &self.leases {
-      if let Some(shards) = table.get() {
-        return crate::service::ScopedContext::Leased(Arc::clone(&shards[shard]));
-      }
-      return self.clone_leased_init(table, shard);
-    }
-    crate::service::ScopedContext::Direct(self.clone())
+    Self { inner: Arc::new(ContextInner { root, fiber, is_root_fiber: is_root, is_derived_root, is_root_admin, generation, scope, scoped_instances, isolate_id, isolate_named, intercepts, meta }) }
   }
   pub fn fiber_context(&self, fiber: &Fiber) -> Option<Context> {
     (self.inner.is_root_admin && fiber.same_runtime(&self.inner.root)).then(|| fiber.ctx())
@@ -185,13 +160,7 @@ impl Context {
   fn map_inner(&self, f: impl FnOnce(&mut ContextInner)) -> Self {
     let mut i = (*self.inner).clone();
     f(&mut i);
-    Self { inner: Arc::new(i), leases: None }
-  }
-  #[inline]
-  fn map_inner_leased(&self, f: impl FnOnce(&mut ContextInner)) -> Self {
-    let mut i = (*self.inner).clone();
-    f(&mut i);
-    Self { inner: Arc::new(i), leases: Some(Arc::new(OnceLock::new())) }
+    Self { inner: Arc::new(i) }
   }
   #[inline]
   pub(super) fn set_child_fiber(&self, fiber: Fiber, generation: u64) -> Self {
@@ -211,7 +180,6 @@ impl Context {
         intercepts: s.intercepts.clone(),
         meta: s.meta.clone(),
       }),
-      leases: None,
     }
   }
   #[inline]
@@ -244,15 +212,11 @@ impl Context {
     self.inner.generation
   }
   pub fn with_child_scope(&self) -> Context {
-    self.map_inner_leased(|i| {
+    self.map_inner(|i| {
       i.drop_root_admin();
       i.scope = i.scope.child();
       i.scoped_instances = Some(Arc::new(ScopeStore::new()));
     })
-  }
-  #[inline(always)]
-  pub(super) fn without_leases(&self) -> Self {
-    Self { inner: Arc::clone(&self.inner), leases: None }
   }
   #[inline(always)]
   pub(super) fn inner_ptr(&self) -> usize {
@@ -273,10 +237,10 @@ impl Context {
     })
   }
   pub fn isolate<S: Service>(&self, realm: Option<RealmId>) -> Context {
-    self.map_inner_leased(|i| i.push_isolate(Cow::Borrowed(S::NAME), realm))
+    self.map_inner(|i| i.push_isolate(Cow::Borrowed(S::NAME), realm))
   }
   pub fn isolate_named(&self, name: impl Into<String>, realm: Option<RealmId>) -> Context {
-    self.map_inner_leased(|i| i.push_isolate(Cow::Owned(name.into()), realm))
+    self.map_inner(|i| i.push_isolate(Cow::Owned(name.into()), realm))
   }
   pub fn intercept<S: Service>(&self, metadata: S::Metadata) -> Context {
     self.map_inner(|i| i.push_intercept(Cow::Borrowed(S::NAME), Arc::new(metadata)))
@@ -295,7 +259,7 @@ impl Context {
     if it.peek().is_none() && !self.inner.is_root_admin && !self.inner.fiber.is_root() {
       return self.clone();
     }
-    self.map_inner_leased(|i| {
+    self.map_inner(|i| {
       i.drop_root_admin();
       it.for_each(|(n, r)| i.push_isolate(Cow::Owned(n.into()), r));
     })
