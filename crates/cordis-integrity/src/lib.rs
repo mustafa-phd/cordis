@@ -80,6 +80,8 @@ pub mod symmetric_key;
 pub mod tile;
 #[cfg(feature = "pqc")]
 mod trust_store;
+#[cfg(all(unix, feature = "std"))]
+pub mod unix_socket;
 pub mod wire;
 #[cfg(feature = "c2sp")]
 pub mod witness;
@@ -90,7 +92,7 @@ pub use codec::{
   DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, DepthGuard, DepthState, DepthWrap, HEX_LOWER, HEX_NIBBLE_LUT, PostcardCodec, PostcardDecodeError, StackOrVecBuf, StackOrVecFlavor,
   VarintError, WireCursor, WireCursorError, WrapState, decode_hex_array, decode_hex_bytes, decode_postcard, decode_postcard_borrowed_with_limits, decode_postcard_bounded,
   decode_postcard_prefix_with_limits, decode_postcard_with_limits, encode_hex_lower, encode_postcard, encode_postcard_bounded, encode_postcard_framed_into_bounded, encode_postcard_into_bounded,
-  hex_nibble, postcard_varint_len, read_varint_u64, varint_u64_len, with_encoded_postcard_bounded, write_len_prefixed_bytes, write_varint_u64,
+  format_traceparent, hex_nibble, parse_traceparent, postcard_varint_len, read_varint_u64, varint_u64_len, with_encoded_postcard_bounded, write_len_prefixed_bytes, write_varint_u64,
 };
 pub use config_de::{ConfigDecodeError, ConfigDecodeOptions, ConfigNode, ConfigNodeDeserializer, ConfigNodeKind, deserialize_config_node, normalize_config_key};
 #[cfg(feature = "hash")]
@@ -119,6 +121,8 @@ pub use ssrf::{
 pub use symmetric_key::{SYMMETRIC_KEY_LEN, SymmetricKey, SymmetricKeyRing};
 #[cfg(feature = "ledger")]
 pub use tile::*;
+#[cfg(all(unix, feature = "std"))]
+pub use unix_socket::{BoundUnixSocket, UnixSocketCleanup, bind_unix_listener, remove_unix_socket_if_owned};
 pub use wire::{DEFAULT_MAX_ENVELOPE_BYTES, DirEntry, EntryType, HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE, Stats};
 pub const fn civil_from_days(z: i64) -> (i64, u8, u8) {
   let z = z + 719_468;

@@ -800,3 +800,52 @@ fn push_u64_and_push_u64_bytes_edge_values_and_append() {
   push_u64_bytes(&mut b, u64::MAX);
   assert_eq!(b, format!("len=0,9,10,{}", u64::MAX).into_bytes());
 }
+
+#[test]
+fn w3c_traceparent_parse_and_format_vectors() {
+  use cordis_integrity::{format_traceparent, parse_traceparent};
+
+  let valid_v00 = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+  let expected_trace_id = [0x4b, 0xf9, 0x2f, 0x35, 0x77, 0xb3, 0x4d, 0xa6, 0xa3, 0xce, 0x92, 0x9d, 0x0e, 0x0e, 0x47, 0x36];
+  let expected_span_id = [0x00, 0xf0, 0x67, 0xaa, 0x0b, 0xa9, 0x02, 0xb7];
+
+  let parsed = parse_traceparent(valid_v00).expect("valid v00 traceparent");
+  assert_eq!(parsed, (expected_trace_id, expected_span_id, 0x01));
+  assert_eq!(format_traceparent(&parsed.0, &parsed.1, parsed.2).as_deref(), Some(valid_v00));
+
+  // ASCII space and tab trimming, plus unsampled / high trace_flags round-trip.
+  let unsampled = parse_traceparent(" \t00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00\t ").expect("trimmed traceparent");
+  assert_eq!(unsampled, (expected_trace_id, expected_span_id, 0x00));
+  assert_eq!(format_traceparent(&unsampled.0, &unsampled.1, unsampled.2).as_deref(), Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"));
+
+  let custom_flags = parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-fe").expect("custom flags");
+  assert_eq!(custom_flags, (expected_trace_id, expected_span_id, 0xfe));
+  assert_eq!(format_traceparent(&custom_flags.0, &custom_flags.1, custom_flags.2).as_deref(), Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-fe"));
+
+  // Future versions 01..=fe: exact 55 bytes and non-empty `-<ext>` tail both accepted; emitted as v00.
+  for hdr in
+    ["01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext", "fe-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra-fields"]
+  {
+    let ctx = parse_traceparent(hdr).expect("valid future version");
+    assert_eq!(ctx, parsed);
+    assert_eq!(format_traceparent(&ctx.0, &ctx.1, ctx.2).as_deref(), Some(valid_v00));
+  }
+
+  // Invalid inputs rejected per W3C Trace Context Level 1.
+  for bad in [
+    "", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext",
+    "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext", "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-",
+    "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01x", "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01extra", "0A-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    "00-4BF92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "00-4bf92f3577b34da6a3ce929d0e0e4736-00F067aa0ba902b7-01", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0F",
+    "00-00000000000000000000000000000000-00f067aa0ba902b7-01", "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01", "00_4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    "00-4bf92f3577b34da6a3ce929d0e0e4736_00f067aa0ba902b7-01", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7_01", "\n00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n", "00-4bf92f3577b34da6a3ce929d0e0e473\u{00e9}-00f067aa0ba902b7-01",
+  ] {
+    assert_eq!(parse_traceparent(bad), None, "expected rejection for {bad:?}");
+  }
+
+  // Zero trace_id or span_id cannot be formatted.
+  assert_eq!(format_traceparent(&[0; 16], &[1; 8], 0x01), None);
+  assert_eq!(format_traceparent(&[1; 16], &[0; 8], 0x01), None);
+  assert_eq!(format_traceparent(&[0; 16], &[0; 8], 0x00), None);
+}

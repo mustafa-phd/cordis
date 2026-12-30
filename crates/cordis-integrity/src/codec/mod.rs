@@ -310,6 +310,56 @@ pub fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
   Ok(out)
 }
 
+/// Parses a W3C Trace Context Level 1 `traceparent` header into `(trace_id, span_id, trace_flags)`.
+///
+/// Trims leading/trailing ASCII spaces and tabs, enforces lowercase hex and `-` delimiters,
+/// requires exact 55-byte length for version `00`, allows optional `-<ext>` suffix for future
+/// versions `01..=fe`, rejects version `ff`, and rejects all-zero `trace_id` or `span_id`.
+pub fn parse_traceparent(header: &str) -> Option<([u8; 16], [u8; 8], u8)> {
+  let trimmed = header.trim_matches([' ', '\t']);
+  let bytes = trimmed.as_bytes();
+  if bytes.len() < 55 || bytes[2] != b'-' || bytes[35] != b'-' || bytes[52] != b'-' || bytes[..55].iter().any(|b| !b.is_ascii() || b.is_ascii_uppercase()) {
+    return None;
+  }
+  let [version] = decode_hex_array::<1>(&trimmed[..2]).ok()?;
+  if version == 0xff {
+    return None;
+  }
+  if version == 0x00 {
+    if bytes.len() != 55 {
+      return None;
+    }
+  } else if bytes.len() != 55 && (bytes.len() <= 56 || bytes[55] != b'-') {
+    return None;
+  }
+  let trace_id = decode_hex_array::<16>(&trimmed[3..35]).ok()?;
+  let span_id = decode_hex_array::<8>(&trimmed[36..52]).ok()?;
+  let [trace_flags] = decode_hex_array::<1>(&trimmed[53..55]).ok()?;
+  if u128::from_ne_bytes(trace_id) == 0 || u64::from_ne_bytes(span_id) == 0 {
+    return None;
+  }
+  Some((trace_id, span_id, trace_flags))
+}
+
+/// Formats `(trace_id, span_id, trace_flags)` as a W3C Trace Context version `00` `traceparent` header.
+///
+/// Returns `None` if `trace_id` or `span_id` is all zeros.
+pub fn format_traceparent(trace_id: &[u8; 16], span_id: &[u8; 8], trace_flags: u8) -> Option<String> {
+  if u128::from_ne_bytes(*trace_id) == 0 || u64::from_ne_bytes(*span_id) == 0 {
+    return None;
+  }
+  let mut out = [0u8; 55];
+  out[0] = b'0';
+  out[1] = b'0';
+  out[2] = b'-';
+  write_hex_lower(trace_id, &mut out[3..35]);
+  out[35] = b'-';
+  write_hex_lower(span_id, &mut out[36..52]);
+  out[52] = b'-';
+  write_hex_lower(&[trace_flags], &mut out[53..55]);
+  String::from_utf8(out.to_vec()).ok()
+}
+
 pub trait PostcardCodec: Serialize + DeserializeOwned {
   fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
     encode_postcard(self)
