@@ -183,6 +183,7 @@ impl CompiledSchema {
         }
       }
     }
+    self.propagate_ancestors::<true, _>(&mut masks, |&m| (m & MASK_FATAL) != 0, |m| *m |= MASK_FATAL);
     for u in self.unions.iter_mut().filter(|u| u.4 == NO_IDX) {
       let (s, e, mut all, mut twice) = (u.0.0 as usize, u.0.1 as usize, 0u8, 0u8);
       self.variants[s..e].iter_mut().for_each(|(v, vm)| {
@@ -194,7 +195,7 @@ impl CompiledSchema {
       u.3 = std::array::from_fn(|k| (((all & !twice) & (1u8 << k)) != 0).then(|| self.variants[s..e].iter().find_map(|&(v, m)| ((m & (1u8 << k)) != 0).then_some(v))).flatten().unwrap_or(NO_IDX));
     }
   }
-  fn for_each_default_child(&self, i: usize, mut f: impl FnMut(u32)) {
+  fn for_each_child<const ALL: bool>(&self, i: usize, mut f: impl FnMut(u32)) {
     let mut emit = |n: u32| {
       if n < ADDL_OPEN {
         f(n);
@@ -202,6 +203,7 @@ impl CompiledSchema {
     };
     match self.nodes[i] {
       CompiledNode::Ref(t) | CompiledNode::Optional(t) => emit(t),
+      CompiledNode::Not(t) if ALL => emit(t),
       CompiledNode::Object(oid, _) => {
         let obj = self.objects[oid as usize];
         self.fields[obj.0.0 as usize..obj.0.1 as usize].iter().for_each(|cf| emit(cf.1));
@@ -210,48 +212,59 @@ impl CompiledSchema {
       CompiledNode::Union(uid) => self.variant_slice(self.unions[uid as usize].0).iter().for_each(|&(v, _)| emit(v)),
       CompiledNode::AllOf(vspan) => self.variant_slice(vspan).iter().for_each(|&(v, _)| emit(v)),
       CompiledNode::Tuple(tid) => {
-        let (prefix, rest, ..) = self.tuples[tid as usize];
+        let (prefix, rest, _, _, _, cidx) = self.tuples[tid as usize];
         self.variant_slice(prefix).iter().for_each(|&(v, _)| emit(v));
         emit(rest);
+        if ALL && cidx != NO_IDX {
+          emit(self.tuple_contains[cidx as usize].0);
+        }
       }
       CompiledNode::Conditional(ci) => {
-        let (_, tc, ec) = self.conditionals[ci as usize];
+        let (ic, tc, ec) = self.conditionals[ci as usize];
+        if ALL {
+          emit(ic);
+        }
         emit(tc);
         emit(ec);
       }
       _ => {}
     }
   }
-  fn propagate_has_defaults(&mut self) {
-    if !self.has_defaults.iter().any(|&b| b) {
+  fn propagate_ancestors<const ALL: bool, T>(&self, state: &mut [T], is_set: fn(&T) -> bool, set: fn(&mut T)) {
+    if !state.iter().any(is_set) {
       return;
     }
     let n = self.nodes.len();
     let mut offsets = vec![0u32; n + 1];
     for i in 0..n {
-      self.for_each_default_child(i, |v| offsets[v as usize + 1] += 1);
+      self.for_each_child::<ALL>(i, |v| offsets[v as usize + 1] += 1);
     }
     for i in 1..=n {
       offsets[i] += offsets[i - 1];
     }
     let (mut cursor, mut rev) = (offsets[..n].to_vec(), vec![0u32; offsets[n] as usize]);
     for i in 0..n {
-      self.for_each_default_child(i, |v| {
+      self.for_each_child::<ALL>(i, |v| {
         let pos = cursor[v as usize] as usize;
         rev[pos] = i as u32;
         cursor[v as usize] += 1;
       });
     }
-    let mut worklist: Vec<u32> = (0..n).filter(|&i| self.has_defaults[i]).map(|i| i as u32).collect();
+    let mut worklist: Vec<u32> = (0..n).filter(|&i| is_set(&state[i])).map(|i| i as u32).collect();
     while let Some(v) = worklist.pop() {
       let (s, e) = (offsets[v as usize] as usize, offsets[v as usize + 1] as usize);
       for &u in &rev[s..e] {
-        if !self.has_defaults[u as usize] {
-          self.has_defaults[u as usize] = true;
+        if !is_set(&state[u as usize]) {
+          set(&mut state[u as usize]);
           worklist.push(u);
         }
       }
     }
+  }
+  fn propagate_has_defaults(&mut self) {
+    let mut hd = std::mem::take(&mut self.has_defaults);
+    self.propagate_ancestors::<false, _>(&mut hd, |&b| b, |b| *b = true);
+    self.has_defaults = hd;
   }
   fn compile_node<'a>(&mut self, s: &'a SchemaType, d: usize, defs: &mut HashMap<&'a str, u32>, hr: &mut bool) -> Option<(u32, bool)> {
     let idx = (self.nodes.len() < MAX_SCHEMA_NODES).then(|| (self.node_names.push("schema"), self.has_defaults.push(false), push_idx(&mut self.nodes, CompiledNode::Boolean)).2)?;

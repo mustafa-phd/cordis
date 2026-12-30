@@ -2869,3 +2869,66 @@ fn shared_compile_budget_across_2000_defaults() {
   assert_eq!(resolved.get("f1999"), Some(&cfg_val!(15)));
   assert_compiled_parity(&mixed_schema, &[input]);
 }
+
+#[test]
+fn union_kind_masks_propagate_nested_object_and_tuple_fatals() {
+  let missing = || SchemaType::ref_def("missing");
+  let assert_fatal = |schema: &SchemaType, val: &ConfigValue, ok_val: &ConfigValue, needle: &str| {
+    assert_err_contains(schema.validate(val), needle);
+    assert_err_contains(schema.resolve(val), needle);
+    assert!(schema.validate(ok_val).is_ok());
+    assert_compiled_parity(schema, &[val.clone(), ok_val.clone()]);
+  };
+
+  // 1. AllOf wrapping Object (field + additional) with UnresolvedRef inside Union
+  let obj_field = SchemaType::object().required_field("a", missing()).build();
+  let obj_addl = SchemaType::object().catchall(missing()).build();
+  assert_fatal(&SchemaType::union([SchemaType::all_of([obj_field.clone(), s_str()]), s_int()]), &cfg_val!({ "a" => 1 }), &cfg_val!(7), "unresolved schema reference \"missing\"");
+  assert_fatal(&SchemaType::union([SchemaType::all_of([obj_addl.clone(), s_str()]), s_int()]), &cfg_val!({ "extra" => 1 }), &cfg_val!(7), "unresolved schema reference \"missing\"");
+
+  // 2. Conditional wrapping Object (field + additional) with UnresolvedRef inside Union
+  let cond_obj_field = SchemaType::union([SchemaType::conditional(obj_field, Some(s_str()), Some(s_int())), SchemaType::boolean()]);
+  let cond_obj_addl = SchemaType::union([SchemaType::conditional(obj_addl, Some(s_str()), Some(s_int())), SchemaType::boolean()]);
+  assert_fatal(&cond_obj_field, &cfg_val!({ "a" => 1 }), &cfg_val!(true), "unresolved schema reference \"missing\"");
+  assert_fatal(&cond_obj_addl, &cfg_val!({ "extra" => 1 }), &cfg_val!(true), "unresolved schema reference \"missing\"");
+
+  // 3. AllOf and Conditional wrapping Tuple (prefix_items, rest, contains) with UnresolvedRef inside Union
+  let tup_prefix = SchemaType::tuple([missing()]).build();
+  let tup_rest = SchemaType::tuple([s_int()]).rest(missing()).build();
+  let tup_contains = SchemaType::tuple([s_int()]).contains(missing()).build();
+  for (tup, val) in [(&tup_prefix, cfg_val!([1])), (&tup_rest, cfg_val!([1, 2])), (&tup_contains, cfg_val!([1]))] {
+    assert_fatal(&SchemaType::union([SchemaType::all_of([tup.clone(), s_str()]), SchemaType::boolean()]), &val, &cfg_val!(true), "unresolved schema reference \"missing\"");
+    assert_fatal(&SchemaType::union([SchemaType::conditional(tup.clone(), Some(s_str()), Some(s_int())), SchemaType::boolean()]), &val, &cfg_val!(true), "unresolved schema reference \"missing\"");
+  }
+
+  // 4. Not wrapping Object with UnresolvedRef inside AllOf + Union
+  let not_obj = SchemaType::union([SchemaType::all_of([SchemaType::not(SchemaType::object().required_field("a", missing()).build()), s_str()]), s_int()]);
+  assert_fatal(&not_obj, &cfg_val!({ "a" => 1 }), &cfg_val!(7), "unresolved schema reference \"missing\"");
+
+  // 5. Compile-time depth Limit inside Object and Tuple wrapped by AllOf and Conditional inside Union
+  let (deep_obj, deep_obj_val) = wrap_obj(s_int(), cfg_val!(1), MAX_SCHEMA_DEPTH);
+  assert_fatal(&SchemaType::union([SchemaType::all_of([deep_obj.clone(), s_str()]), s_int()]), &deep_obj_val, &cfg_val!(7), "nesting depth exceeded");
+  assert_fatal(&SchemaType::union([SchemaType::conditional(deep_obj, Some(s_str()), Some(s_int())), SchemaType::boolean()]), &deep_obj_val, &cfg_val!(true), "nesting depth exceeded");
+
+  let (deep_arr, deep_arr_val) = wrap_arr(s_int(), cfg_val!(1), MAX_SCHEMA_DEPTH);
+  assert_fatal(&SchemaType::union([SchemaType::all_of([deep_arr.clone(), s_str()]), s_int()]), &deep_arr_val, &cfg_val!(7), "nesting depth exceeded");
+  assert_fatal(&SchemaType::union([SchemaType::conditional(deep_arr, Some(s_str()), Some(s_int())), SchemaType::boolean()]), &deep_arr_val, &cfg_val!(true), "nesting depth exceeded");
+
+  // 6. Valid recursive Object and Tuple unions keep O(1) kind dispatch without false fatal errors
+  let rec_obj_union = SchemaType::defs(
+    [("node", SchemaType::object().required_field("v", s_int()).optional_field("next", SchemaType::ref_def("node").optional()).build())],
+    SchemaType::union([SchemaType::ref_def("node"), s_str()]),
+  );
+  let rec_obj_val = cfg_val!({ "v" => 1, "next" => { "v" => 2, "next" => null } });
+  assert!(rec_obj_union.validate(&rec_obj_val).is_ok());
+  assert!(rec_obj_union.validate(&cfg_val!("ok")).is_ok());
+  assert_err_contains(rec_obj_union.validate(&cfg_val!(true)), "no union variant matched a boolean");
+  assert_compiled_parity(&rec_obj_union, &[rec_obj_val, cfg_val!("ok"), cfg_val!(true)]);
+
+  let rec_tup_union = SchemaType::defs([("list", SchemaType::tuple([s_int()]).rest(SchemaType::ref_def("list")).build())], SchemaType::union([SchemaType::ref_def("list"), s_str()]));
+  let rec_tup_val = cfg_val!([1, [2, [3]]]);
+  assert!(rec_tup_union.validate(&rec_tup_val).is_ok());
+  assert!(rec_tup_union.validate(&cfg_val!("ok")).is_ok());
+  assert_err_contains(rec_tup_union.validate(&cfg_val!(true)), "no union variant matched a boolean");
+  assert_compiled_parity(&rec_tup_union, &[rec_tup_val, cfg_val!("ok"), cfg_val!(true)]);
+}
