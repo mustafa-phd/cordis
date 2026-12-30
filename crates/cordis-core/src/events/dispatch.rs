@@ -551,14 +551,36 @@ impl EventBus {
     ctx: FastDispatchCtx<'_>, fns: &[F], state: &mut S, mut allows: impl FnMut(&HookEntry, &S) -> bool, mut call: impl FnMut(&F, &mut S) -> Option<Box<ErrMsg>>, stopped: impl Fn(&S) -> bool,
   ) -> Result<usize, Box<AggregateError>> {
     let FastDispatchCtx { name, snap, dispose_epoch: bus_disp_ep, scope } = ctx;
-    let (scopes, snap_disp_ep, target_scope) = if SCOPED { (&snap.cold.scopes[..], snap.dispose_epoch(), scope.0.as_slice()) } else { (&[][..], snap.dispose_epoch(), &[][..]) };
-    let len = if SCOPED {
-      fns.len().min(scopes.len())
-    } else if TypeId::of::<P>() == TypeId::of::<FiberErrorReport>() {
-      fns.len().min(snap.entries.len())
-    } else {
-      fns.len()
-    };
+    let snap_disp_ep = snap.dispose_epoch();
+    if !SCOPED && TypeId::of::<P>() != TypeId::of::<FiberErrorReport>() {
+      let len = fns.len();
+      let (mut next_i, mut skipped, mut errs): (usize, usize, Option<Box<ErrList>>) = (0, 0, None);
+      while next_i < len && (!STOPPABLE || !stopped(state)) {
+        let start = next_i;
+        let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+          for (off, f) in fns[start..len].iter().enumerate() {
+            let idx = start + off;
+            next_i = idx + 1;
+            if bus_disp_ep.load(Ordering::Relaxed) != snap_disp_ep && !Self::check_entry_alive_cold(&snap.entries, idx) {
+              skipped += 1;
+              continue;
+            }
+            if let Some(err) = call(f, state) {
+              Self::push_err(&mut errs, err);
+            }
+            if STOPPABLE && stopped(state) {
+              return;
+            }
+          }
+        }));
+        if let Err(p) = res {
+          Self::push_err(&mut errs, CoreError::from_panic(p, name));
+        }
+      }
+      return errs.map_or(Ok(len - skipped), |e| Err(Self::make_agg_err(name, *e)));
+    }
+    let (scopes, target_scope) = if SCOPED { (&snap.cold.scopes[..], scope.0.as_slice()) } else { (&[][..], &[][..]) };
+    let len = if SCOPED { fns.len().min(scopes.len()) } else { fns.len().min(snap.entries.len()) };
     let (mut next_i, mut skipped, mut errs): (usize, usize, Option<Box<ErrList>>) = (0, 0, None);
     while next_i < len && (!STOPPABLE || !stopped(state)) {
       let start = next_i;

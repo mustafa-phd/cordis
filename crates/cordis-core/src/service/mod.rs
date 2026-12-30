@@ -5,7 +5,11 @@ mod resolve;
 pub(crate) use init::ScopeStore;
 pub(crate) use registry::{BindingChain, BindingChainIds, ServiceBinding, ServiceRegistryInner};
 
-use crate::{context::Context, reflect::RealmId, reflect::check_admission, utils::lock::read};
+use crate::{
+  context::{Context, PaddedLease},
+  reflect::{RealmId, check_admission},
+  utils::lock::read,
+};
 use serde::{Deserialize, Serialize};
 use std::{
   any::{Any, type_name},
@@ -65,50 +69,94 @@ pub trait CallableService: Service {
   fn invoke(&self, scope: &Scoped<Self>, input: Self::Input) -> Self::Output;
 }
 
+enum ScopedService<T: ?Sized> {
+  Direct(Arc<T>),
+  Leased(Arc<PaddedLease<Arc<T>>>),
+}
+impl<T: ?Sized> Clone for ScopedService<T> {
+  #[inline]
+  fn clone(&self) -> Self {
+    match self {
+      Self::Direct(a) => Self::Direct(Arc::clone(a)),
+      Self::Leased(l) => Self::Leased(Arc::clone(l)),
+    }
+  }
+}
+
+#[derive(Clone)]
+pub(crate) enum ScopedContext {
+  Direct(Context),
+  Leased(Arc<PaddedLease<Context>>),
+}
+impl ScopedContext {
+  #[inline(always)]
+  fn as_context(&self) -> &Context {
+    match self {
+      Self::Direct(c) => c,
+      Self::Leased(l) => &l.0,
+    }
+  }
+}
+
 pub struct Scoped<T: ?Sized> {
-  service: Arc<T>,
-  use_site: Context,
+  service: ScopedService<T>,
+  use_site: ScopedContext,
   caller: Option<Context>,
 }
 impl<T: ?Sized> Clone for Scoped<T> {
   fn clone(&self) -> Self {
-    self.extend(Arc::clone(&self.service))
+    Self { service: self.service.clone(), use_site: self.use_site.clone(), caller: self.caller.clone() }
   }
 }
 impl<T: Service> Scoped<T> {
   pub fn resolve_intercept(&self) -> T::Metadata {
-    self.service.resolve_intercept_with_caller(&self.use_site, Some(self.caller()))
+    self.inner().resolve_intercept_with_caller(self.use_site.as_context(), Some(self.caller()))
   }
 }
 impl<T: CallableService> Scoped<T> {
   pub fn call(&self, input: T::Input) -> T::Output {
-    self.service.invoke(self, input)
+    self.inner().invoke(self, input)
   }
 }
 impl<T: ?Sized> Deref for Scoped<T> {
   type Target = T;
   #[inline(always)]
   fn deref(&self) -> &Self::Target {
-    &self.service
+    self.inner()
   }
 }
 impl<T: ?Sized> fmt::Debug for Scoped<T> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("Scoped").field("service", &type_name::<T>()).field("use_site", &self.use_site).field("caller", self.caller()).finish()
+    f.debug_struct("Scoped").field("service", &type_name::<T>()).field("use_site", self.use_site.as_context()).field("caller", self.caller()).finish()
   }
 }
 impl<T: ?Sized> Scoped<T> {
-  pub fn into_inner(self) -> Arc<T> {
-    self.service
+  #[inline(always)]
+  pub(super) fn from_direct(service: Arc<T>, use_site: Context) -> Self {
+    Self { service: ScopedService::Direct(service), use_site: ScopedContext::Direct(use_site), caller: None }
   }
+  #[inline(always)]
+  pub(super) fn from_leased(service: Arc<PaddedLease<Arc<T>>>, use_site: ScopedContext) -> Self {
+    Self { service: ScopedService::Leased(service), use_site, caller: None }
+  }
+  pub fn into_inner(self) -> Arc<T> {
+    match self.service {
+      ScopedService::Direct(a) => a,
+      ScopedService::Leased(l) => Arc::clone(&l.0),
+    }
+  }
+  #[inline(always)]
   pub fn inner(&self) -> &Arc<T> {
-    &self.service
+    match &self.service {
+      ScopedService::Direct(a) => a,
+      ScopedService::Leased(l) => &l.0,
+    }
   }
   pub fn caller(&self) -> &Context {
-    self.caller.as_ref().unwrap_or(&self.use_site)
+    self.caller.as_ref().unwrap_or_else(|| self.use_site.as_context())
   }
   pub fn extend<U: ?Sized>(&self, derived: Arc<U>) -> Scoped<U> {
-    Scoped { service: derived, use_site: self.use_site.clone(), caller: self.caller.clone() }
+    Scoped { service: ScopedService::Direct(derived), use_site: self.use_site.clone(), caller: self.caller.clone() }
   }
 }
 

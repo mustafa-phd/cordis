@@ -173,10 +173,11 @@ impl HookEntry {
 
 pub(super) fn pack_fast_slice<T: Clone + Send + Sync + 'static>(entries: &[Arc<HookEntry>]) -> Option<AnyBox> {
   let get = |h: &Arc<HookEntry>| if let HookHandler::Typed { typed, .. } = &h.handler { typed.downcast_ref::<T>().cloned() } else { None };
-  if let [h] = entries {
-    return get(h).map(|f| Box::new(FastSlice::One(f)) as AnyBox);
+  match entries {
+    [h] => get(h).map(|f| Box::new(FastSlice::One(f)) as AnyBox),
+    [h0, h1] => get(h0).zip(get(h1)).map(|(f0, f1)| Box::new(FastSlice::Two([f0, f1])) as AnyBox),
+    _ => entries.iter().map(get).collect::<Option<Arc<[_]>>>().map(|b| Box::new(FastSlice::Many(b)) as AnyBox),
   }
-  entries.iter().map(get).collect::<Option<Arc<[_]>>>().map(|b| Box::new(FastSlice::Many(b)) as AnyBox)
 }
 pub(super) fn mismatch_err<E: EventKey>(h: &HookEntry, expected: EventListenerKind, role: &str) -> CoreError {
   let a = h.handler.kind();
@@ -285,28 +286,40 @@ pub(super) struct FastCascadeState<P, O, F> {
   pub(crate) inner: Mutex<Option<F>>,
   pub(crate) called: CascadeCalled,
 }
-pub(super) fn fast_cascade_step<P: Send + Sync + 'static, O: Send + 'static, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static>(
+fn fast_cascade_step_inner<P: Send + Sync + 'static, O: Send + 'static, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static>(
   state: &Arc<FastCascadeState<P, O, F>>, idx: usize,
-) -> BoxFuture<'static, Result<O, CoreError>> {
+) -> Option<BoxFuture<'static, Result<O, CoreError>>> {
   if let Some(err) = cascade_mark_dup(&state.called, idx, state.name) {
-    return err;
+    return Some(err);
   }
+  let target_scope = state.scope.as_ref().map(|sc| sc.0.as_slice());
+  let check_err_report = TypeId::of::<P>() == TypeId::of::<FiberErrorReport>();
+  let entries = &state.snap.entries;
   for (off, f) in state.slice[idx..].iter().enumerate() {
     let cur_idx = idx + off;
-    if let Some(sc) = &state.scope
-      && !scope_tag_matches(state.snap.cold.scopes[cur_idx], sc.0.as_slice())
+    if let Some(sc) = target_scope
+      && !scope_tag_matches(state.snap.cold.scopes[cur_idx], sc)
     {
       continue;
     }
-    if !state.snap.entries[cur_idx].allows_payload(&*state.payload) || !state.snap.entries[cur_idx].is_alive() {
+    if (check_err_report && !entries[cur_idx].allows_payload(&*state.payload)) || !entries[cur_idx].is_alive() {
       continue;
     }
     let next_idx = cur_idx + 1;
     let st = Arc::clone(state);
-    let next: AsyncNext<O> = Arc::new(move || fast_cascade_step(&st, next_idx));
-    return f(Arc::clone(&state.payload), next);
+    let next: AsyncNext<O> = Arc::new(move || fast_cascade_step_inner(&st, next_idx).unwrap_or_else(|| cascade_invoke_inner(st.name, lock(&st.inner).take())));
+    return Some(f(Arc::clone(&state.payload), next));
   }
-  cascade_invoke_inner(state.name, lock(&state.inner).take())
+  None
+}
+pub(super) fn fast_cascade_step<P: Send + Sync + 'static, O: Send + 'static, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static>(
+  state: Arc<FastCascadeState<P, O, F>>, idx: usize,
+) -> BoxFuture<'static, Result<O, CoreError>> {
+  fast_cascade_step_inner(&state, idx).unwrap_or_else(|| {
+    let name = state.name;
+    let inner_fn = Arc::try_unwrap(state).map_or_else(|s| lock(&s.inner).take(), |o| crate::utils::lock::into_inner(o.inner));
+    cascade_invoke_inner(name, inner_fn)
+  })
 }
 
 #[derive(Default)]

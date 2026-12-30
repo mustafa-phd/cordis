@@ -13,14 +13,30 @@ use std::{
   fmt,
   ops::Deref,
   sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+    Arc, OnceLock,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
   },
 };
 
 static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
 
 const ADM_SVC_STRIPES: usize = 64;
+pub(crate) const LEASE_SHARDS: usize = 16;
+
+#[repr(align(64))]
+pub(crate) struct PaddedLease<T>(pub(crate) T);
+
+static NEXT_LEASE_SHARD: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+  static LEASE_SHARD: usize = NEXT_LEASE_SHARD.fetch_add(1, Ordering::Relaxed) & (LEASE_SHARDS - 1);
+}
+
+#[inline(always)]
+pub(crate) fn tls_lease_shard() -> usize {
+  LEASE_SHARD.try_with(|&s| s).unwrap_or(0)
+}
+
+pub(crate) type ContextLeaseTable = OnceLock<Box<[Arc<PaddedLease<Context>>; LEASE_SHARDS]>>;
 
 pub(super) struct RootState {
   pub(super) runtime_id: u64,
@@ -68,7 +84,7 @@ impl ContextInner {
   fn drop_root_admin(&mut self) {
     self.is_root_admin = false;
     if self.fiber.is_root() {
-      self.fiber = Fiber::new_derived_root(Arc::clone(&self.root));
+      self.fiber = Fiber::new_derived_root(Arc::clone(&self.root), &self.fiber);
       self.generation = 1;
     }
   }
@@ -116,6 +132,7 @@ impl RootHandle {
 #[derive(Clone)]
 pub struct Context {
   pub(super) inner: Arc<ContextInner>,
+  pub(super) leases: Option<Arc<ContextLeaseTable>>,
 }
 impl_default_new!(Context);
 impl_debug! { Context: |s, f| f.debug_struct("Context").field("fiber_id", &s.inner.fiber.id()).field("generation", &s.inner.generation).finish(); }
@@ -127,7 +144,22 @@ impl Context {
   pub(super) fn root_with_fiber(root: Arc<RootState>, fiber: Fiber, is_root_admin: bool) -> Self {
     let is_root = fiber.is_root();
     let (generation, scope, scoped_instances, isolate_id, isolate_named, intercepts, meta) = (1, Scope::default(), None, 0, SmallArcMap::Empty, SmallArcMap::Empty, SmallArcMap::Empty);
-    Self { inner: Arc::new(ContextInner { root, fiber, is_root_fiber: is_root, is_root_admin, generation, scope, scoped_instances, isolate_id, isolate_named, intercepts, meta }) }
+    Self {
+      inner: Arc::new(ContextInner { root, fiber, is_root_fiber: is_root, is_root_admin, generation, scope, scoped_instances, isolate_id, isolate_named, intercepts, meta }),
+      leases: Some(Arc::new(OnceLock::new())),
+    }
+  }
+  #[inline(always)]
+  pub(crate) fn clone_leased(&self) -> crate::service::ScopedContext {
+    if let Some(table) = &self.leases {
+      let shards = table.get_or_init(|| {
+        let base = Context { inner: Arc::clone(&self.inner), leases: None };
+        Box::new(std::array::from_fn(|_| Arc::new(PaddedLease(base.clone()))))
+      });
+      crate::service::ScopedContext::Leased(Arc::clone(&shards[tls_lease_shard()]))
+    } else {
+      crate::service::ScopedContext::Direct(self.clone())
+    }
   }
   pub fn fiber_context(&self, fiber: &Fiber) -> Option<Context> {
     (self.inner.is_root_admin && fiber.same_runtime(&self.inner.root)).then(|| fiber.ctx())
@@ -136,7 +168,7 @@ impl Context {
   fn map_inner(&self, f: impl FnOnce(&mut ContextInner)) -> Self {
     let mut i = (*self.inner).clone();
     f(&mut i);
-    Self { inner: Arc::new(i) }
+    Self { inner: Arc::new(i), leases: None }
   }
   fn batch_map<T>(&self, entries: impl IntoIterator<Item = T>, mut f: impl FnMut(&mut ContextInner, T)) -> Self {
     let mut it = entries.into_iter().peekable();
@@ -144,12 +176,14 @@ impl Context {
   }
   #[inline]
   pub(super) fn set_child_fiber(&self, fiber: Fiber, generation: u64) -> Self {
-    self.map_inner(|i| {
+    let mut ctx = self.map_inner(|i| {
       i.fiber = fiber;
       i.generation = generation;
       i.is_root_fiber = false;
       i.is_root_admin = false;
-    })
+    });
+    ctx.leases = Some(Arc::new(OnceLock::new()));
+    ctx
   }
   #[inline]
   pub(super) fn scoped_exec_ctx(&self, caller: &Context) -> Context {
