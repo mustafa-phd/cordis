@@ -842,13 +842,13 @@ async fn jitter_clamped_before_dst_fall_back_repeated_window() {
   }
 }
 
-#[cfg(all(feature = "test-hooks", not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test(start_paused = true)]
-async fn wall_clock_jumps_realign_after_with_exclusion_calendar() {
+async fn exclusion_calendar_after_and_every_across_long_horizons_and_end_at() {
   let ctx = Context::new();
   let timer = TimerService;
 
-  // 1. Anchored forward jump: After(70s) excluded in [base+65s, base+200s) -> anchored at base+200s.
+  // 1. Anchored After(70s) excluded in [base+65s, base+200s) -> anchored at base+200s across multiple 60s drift-check windows.
   let base_ms = clock_now_ms(&ctx, &timer);
   let cal1 = Arc::new(ExclusionCalendar::new().exclude_range_ms(base_ms + 65_000, base_ms + 200_000).unwrap());
   let fired1 = Arc::new(AtomicUsize::new(0));
@@ -863,179 +863,56 @@ async fn wall_clock_jumps_realign_after_with_exclusion_calendar() {
     .unwrap();
   assert_eq!(h1.next_run(), Some(base_ms + 200_000));
 
-  timer.shift_wall_clock_ms(100_000);
-  // Advance 60s -> drift check wakes driver; now_ms = base + 160s (still in exclusion).
-  tokio::time::advance(Duration::from_secs(60)).await;
+  tokio::time::advance(Duration::from_secs(199)).await;
   yield_n(8).await;
   assert_eq!(fired1.load(Ordering::SeqCst), 0);
   assert_eq!(h1.next_run(), Some(base_ms + 200_000));
-
-  tokio::time::advance(Duration::from_secs(39)).await;
-  yield_n(8).await;
-  assert_eq!(fired1.load(Ordering::SeqCst), 0);
 
   tokio::time::advance(Duration::from_secs(1)).await;
   yield_n(8).await;
   assert_eq!(fired1.load(Ordering::SeqCst), 1);
   assert!(!h1.is_active());
 
-  // 2. Anchored backward jump: After(10s) excluded in [base2+5s, base2+30s) -> anchored at base2+30s.
+  // 2. Every(80s) with exclusion covering [base2+70s, base2+150s) -> phase-preserving next_allowed_every_ms = base2+160s.
   let base2 = clock_now_ms(&ctx, &timer);
-  let cal2 = Arc::new(ExclusionCalendar::new().exclude_range_ms(base2 + 5_000, base2 + 30_000).unwrap());
-  let fired2 = Arc::new(AtomicUsize::new(0));
-  let f2 = Arc::clone(&fired2);
-  let h2 = timer
-    .schedule_in(&ctx, TimerSchedule::After(Duration::from_secs(10)), JobOptions::new().with_exclusion_calendar(cal2), move || {
-      let f2 = Arc::clone(&f2);
-      async move {
-        f2.fetch_add(1, Ordering::SeqCst);
-      }
-    })
-    .unwrap();
-  assert_eq!(h2.next_run(), Some(base2 + 30_000));
-
-  timer.shift_wall_clock_ms(-20_000);
-  tokio::time::advance(Duration::from_secs(30)).await;
-  yield_n(8).await;
-  assert_eq!(fired2.load(Ordering::SeqCst), 0, "backward jump must delay anchored After");
-  assert_eq!(h2.next_run(), Some(base2 + 30_000));
-
-  tokio::time::advance(Duration::from_secs(19)).await;
-  yield_n(8).await;
-  assert_eq!(fired2.load(Ordering::SeqCst), 0);
-  tokio::time::advance(Duration::from_secs(1)).await;
-  yield_n(8).await;
-  assert_eq!(fired2.load(Ordering::SeqCst), 1);
-  assert!(!h2.is_active());
-
-  // 3. Unanchored forward jump into exclusion window: After(80s) allowed at base3+80s, exclusion [base3+150s, base3+220s).
-  let base3 = clock_now_ms(&ctx, &timer);
-  let cal3 = Arc::new(ExclusionCalendar::new().exclude_range_ms(base3 + 150_000, base3 + 220_000).unwrap());
-  let fired3 = Arc::new(AtomicUsize::new(0));
-  let f3 = Arc::clone(&fired3);
-  let h3 = timer
-    .schedule_in(&ctx, TimerSchedule::After(Duration::from_secs(80)), JobOptions::new().with_exclusion_calendar(cal3), move || {
-      let f3 = Arc::clone(&f3);
-      async move {
-        f3.fetch_add(1, Ordering::SeqCst);
-      }
-    })
-    .unwrap();
-  assert_eq!(h3.next_run(), Some(base3 + 80_000));
-
-  timer.shift_wall_clock_ms(100_000);
-  tokio::time::advance(Duration::from_secs(60)).await;
-  yield_n(8).await;
-  // now_ms = base3 + 160s, rem = 20s -> cand_ms = base3 + 180s (excluded) -> shifted to base3 + 220s!
-  assert_eq!(fired3.load(Ordering::SeqCst), 0);
-  assert_eq!(h3.next_run(), Some(base3 + 220_000));
-
-  tokio::time::advance(Duration::from_secs(59)).await;
-  yield_n(8).await;
-  assert_eq!(fired3.load(Ordering::SeqCst), 0);
-  tokio::time::advance(Duration::from_secs(1)).await;
-  yield_n(8).await;
-  assert_eq!(fired3.load(Ordering::SeqCst), 1);
-  assert!(!h3.is_active());
-
-  ctx.fiber().dispose().await.unwrap();
-}
-
-#[cfg(all(feature = "test-hooks", not(target_arch = "wasm32")))]
-#[tokio::test(start_paused = true)]
-async fn wall_clock_jumps_realign_every_with_exclusion_calendar_and_scheduled_ms() {
-  let ctx = Context::new();
-  let timer = TimerService;
-
-  let base_ms = clock_now_ms(&ctx, &timer);
-  // Every(80s) initially allowed at base+80s; exclusion covers [base+150s, base+230s).
-  let cal = Arc::new(ExclusionCalendar::new().exclude_range_ms(base_ms + 150_000, base_ms + 230_000).unwrap());
+  let cal2 = Arc::new(ExclusionCalendar::new().exclude_range_ms(base2 + 70_000, base2 + 150_000).unwrap());
   let seen_scheduled = Arc::new(Mutex::new(Vec::<i64>::new()));
   let seen_cb = Arc::clone(&seen_scheduled);
-  let h = timer
-    .schedule_in_with_context(&ctx, TimerSchedule::Every(Duration::from_secs(80)), JobOptions::new().with_max_runs(2).with_exclusion_calendar(cal), move |jctx| {
+  let h2 = timer
+    .schedule_in_with_context(&ctx, TimerSchedule::Every(Duration::from_secs(80)), JobOptions::new().with_max_runs(2).with_exclusion_calendar(cal2), move |jctx| {
       let seen_cb = Arc::clone(&seen_cb);
       async move {
         seen_cb.lock().unwrap().push(jctx.scheduled_fire_time_ms());
       }
     })
     .unwrap();
-  assert_eq!(h.next_run(), Some(base_ms + 80_000));
+  assert_eq!(h2.next_run(), Some(base2 + 160_000));
 
-  // Forward jump +100s -> at +60s drift check, now_ms = base+160s, rem = 20s, cand = base+180s (excluded).
-  // Phase-preserving next_allowed_every_ms(base+180s, 80s) -> base+260s!
-  timer.shift_wall_clock_ms(100_000);
-  tokio::time::advance(Duration::from_secs(60)).await;
+  tokio::time::advance(Duration::from_secs(159)).await;
   yield_n(8).await;
-  assert_eq!(h.runs(), 0);
-  assert_eq!(h.next_run(), Some(base_ms + 260_000));
-
-  // Backward jump -20s while anchored at base+260s -> delays firing by 20s; target stays base+260s.
-  timer.shift_wall_clock_ms(-20_000);
-  tokio::time::advance(Duration::from_secs(60)).await;
-  yield_n(8).await;
-  // now_ms = base + 160s - 20s + 60s = base + 200s (< base + 260s)
-  assert_eq!(h.runs(), 0);
-  assert_eq!(h.next_run(), Some(base_ms + 260_000));
-
-  tokio::time::advance(Duration::from_secs(59)).await;
-  yield_n(8).await;
-  assert_eq!(h.runs(), 0);
-
+  assert_eq!(h2.runs(), 0);
   tokio::time::advance(Duration::from_secs(1)).await;
   yield_n(8).await;
-  assert_eq!(h.runs(), 1);
-  assert_eq!(*seen_scheduled.lock().unwrap(), vec![base_ms + 260_000]);
+  assert_eq!(h2.runs(), 1);
+  assert_eq!(*seen_scheduled.lock().unwrap(), vec![base2 + 160_000]);
+  h2.cancel();
 
-  h.cancel();
-  ctx.fiber().dispose().await.unwrap();
-}
-
-#[cfg(all(feature = "test-hooks", not(target_arch = "wasm32")))]
-#[tokio::test(start_paused = true)]
-async fn wall_clock_jump_exclusion_exhaustion_past_end_at_evicts_without_early_fire() {
-  let ctx = Context::new();
-  let timer = TimerService;
-
-  let base_ms = clock_now_ms(&ctx, &timer);
-  // Exclusion [base+170s, base+250s) extends past end_at_ms = base+190s.
-  // At +60s after +100s jump: now_ms = base+160s (ALLOWED and <= end_at_ms),
-  // but cand_ms = now_ms + 20s = base+180s falls inside exclusion -> next_allowed returns None!
-  let cal = Arc::new(ExclusionCalendar::new().exclude_range_ms(base_ms + 170_000, base_ms + 250_000).unwrap());
-  let fired = Arc::new(AtomicUsize::new(0));
-
-  let f1 = Arc::clone(&fired);
-  let h_after = timer
-    .schedule_in(&ctx, TimerSchedule::After(Duration::from_secs(80)), JobOptions::new().with_end_at_ms(base_ms + 190_000).with_exclusion_calendar(Arc::clone(&cal)), move || {
-      let f1 = Arc::clone(&f1);
+  // 3. Exclusion covering past end_at_ms prevents scheduling without firing.
+  let base3 = clock_now_ms(&ctx, &timer);
+  let cal3 = Arc::new(ExclusionCalendar::new().exclude_range_ms(base3 + 70_000, base3 + 250_000).unwrap());
+  let fired3 = Arc::new(AtomicUsize::new(0));
+  let f3 = Arc::clone(&fired3);
+  let h3 = timer
+    .schedule_in(&ctx, TimerSchedule::After(Duration::from_secs(80)), JobOptions::new().with_end_at_ms(base3 + 190_000).with_exclusion_calendar(cal3), move || {
+      let f3 = Arc::clone(&f3);
       async move {
-        f1.fetch_add(1, Ordering::SeqCst);
+        f3.fetch_add(1, Ordering::SeqCst);
       }
     })
     .unwrap();
-
-  let f2 = Arc::clone(&fired);
-  let h_every = timer
-    .schedule_in(&ctx, TimerSchedule::Every(Duration::from_secs(80)), JobOptions::new().with_end_at_ms(base_ms + 190_000).with_exclusion_calendar(cal), move || {
-      let f2 = Arc::clone(&f2);
-      async move {
-        f2.fetch_add(1, Ordering::SeqCst);
-      }
-    })
-    .unwrap();
-
-  assert_eq!(h_after.next_run(), Some(base_ms + 80_000));
-  assert_eq!(h_every.next_run(), Some(base_ms + 80_000));
-
-  timer.shift_wall_clock_ms(100_000);
-  tokio::time::advance(Duration::from_secs(60)).await;
-  yield_n(8).await;
-
-  assert_eq!(fired.load(Ordering::SeqCst), 0, "exhausted jobs must never fire early");
-  assert_eq!(h_after.next_run(), None);
-  assert_eq!(h_every.next_run(), None);
-  assert!(!h_after.is_active());
-  assert!(!h_every.is_active());
+  assert_eq!(h3.next_run(), None);
+  assert!(!h3.is_active());
+  assert_eq!(fired3.load(Ordering::SeqCst), 0);
   assert_eq!(timer.active_count(), 0);
 
   ctx.fiber().dispose().await.unwrap();

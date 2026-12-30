@@ -388,33 +388,6 @@ impl HeaderPatch {
     #[cfg(target_arch = "wasm32")]
     Self::validate_ops(self.entries())
   }
-  pub(crate) fn apply_one_shot_owned(self, target: &mut HttpHeaders) {
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(arc) = self.inner {
-      bail_if!(arc.compiled.get().is_some(), Self { inner: Some(arc) }.apply_to(target));
-      let inner = match Arc::try_unwrap(arc) {
-        Ok(i) => i,
-        Err(a) => return Self { inner: Some(a) }.apply_to(target),
-      };
-      let map = Arc::make_mut(&mut target.map);
-      (inner.ops.len() > 1).then(|| map.reserve(inner.ops.len()));
-      for (k, op) in inner.ops {
-        let (v, append) = match op {
-          HeaderPatchOp::Set(v) => (v, false),
-          HeaderPatchOp::Append(v) => (v, true),
-          HeaderPatchOp::Omit => {
-            map.remove(k.as_str());
-            continue;
-          }
-        };
-        if let (Ok(n), Ok(hv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_shared(v)) {
-          if append { map.append(n, hv) } else { map.insert(n, hv) }
-        }
-      }
-    }
-    #[cfg(target_arch = "wasm32")]
-    self.apply_to(target);
-  }
   pub fn apply_to(&self, target: &mut HttpHeaders) {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(inner) = &self.inner {

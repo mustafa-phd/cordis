@@ -242,10 +242,10 @@ impl Http {
         let (h, ad, shared_base) = if eff_auto_dec == base.config.effective_auto_decompress() && (ov_headers.is_empty() || !touches) {
           let mut hdrs = base.headers_auto_dec.clone();
           let empty_ov = ov_headers.is_empty();
-          ((!empty_ov).then(|| ov_headers.apply_one_shot_owned(&mut hdrs)), (hdrs, base.auto_dec, empty_ov)).1
+          ((!empty_ov).then(|| ov_headers.apply_to(&mut hdrs)), (hdrs, base.auto_dec, empty_ov)).1
         } else {
           let mut hdrs = base.headers_raw.clone();
-          ov_headers.apply_one_shot_owned(&mut hdrs);
+          ov_headers.apply_to(&mut hdrs);
           let ad = hdrs.apply_auto_accept_encoding(eff_auto_dec);
           (hdrs, ad, false)
         };

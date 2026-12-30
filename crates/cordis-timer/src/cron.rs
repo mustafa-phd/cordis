@@ -30,9 +30,29 @@ const FIELD_NAMES: [&str; 7] = ["second", "minute", "hour", "day-of-month", "mon
 pub const MAX_TIMEZONE_BYTES: usize = 128;
 const MAX_D: [u8; 12] = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 pub(crate) const CUM_DAYS: [[u16; 12]; 2] = [[0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334], [0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335]];
-pub(crate) fn de_bounded_string<'de, const MAX: usize, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+pub(crate) fn de_bounded_string<'de, const MAX: usize, T: From<String>, D: Deserializer<'de>>(d: D) -> Result<T, D::Error> {
   let s = String::deserialize(d)?;
-  (s.len() <= MAX).then_some(s).ok_or_else(|| serde::de::Error::custom(format!("string length exceeds maximum of {MAX} bytes")))
+  (s.len() <= MAX).then(|| T::from(s)).ok_or_else(|| serde::de::Error::custom(format!("string length exceeds maximum of {MAX} bytes")))
+}
+pub(crate) fn de_bounded_vec<'de, T: Deserialize<'de>, const MAX: usize, D: Deserializer<'de>>(d: D) -> Result<Vec<T>, D::Error> {
+  struct V<T, const MAX: usize>(std::marker::PhantomData<T>);
+  impl<'de, T: Deserialize<'de>, const MAX: usize> serde::de::Visitor<'de> for V<T, MAX> {
+    type Value = Vec<T>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      write!(f, "a sequence of at most {MAX} elements")
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+      let hint = seq.size_hint().unwrap_or(0);
+      ensure!(hint <= MAX, serde::de::Error::custom(format!("sequence length {hint} exceeds maximum of {MAX}")));
+      let mut out = Vec::with_capacity(hint.min(64));
+      while let Some(item) = seq.next_element()? {
+        ensure!(out.len() < MAX, serde::de::Error::custom(format!("sequence length exceeds maximum of {MAX}")));
+        out.push(item);
+      }
+      Ok(out)
+    }
+  }
+  d.deserialize_seq(V::<T, MAX>(std::marker::PhantomData))
 }
 pub(crate) fn check_utc_offset(off: i32) -> Result<i32, CronError> {
   (MIN_UTC_OFFSET_SECS..=MAX_UTC_OFFSET_SECS).contains(&off).then_some(off).ok_or_else(|| CronError(format!("UTC offset {off}s out of range ({MIN_UTC_OFFSET_SECS}..={MAX_UTC_OFFSET_SECS})")))
@@ -429,12 +449,9 @@ impl fmt::Display for CronSchedule {
     f.write_str(self.expression.as_str())
   }
 }
-fn de_bounded_cow<'de, 'a, D: Deserializer<'de>>(d: D) -> Result<Cow<'a, str>, D::Error> {
-  de_bounded_string::<MAX_CRON_EXPR_BYTES, D>(d).map(Cow::Owned)
-}
 #[derive(Serialize, Deserialize)]
 struct Wire<'a, #[cfg(feature = "cron-tz")] T> {
-  #[serde(deserialize_with = "de_bounded_cow")]
+  #[serde(deserialize_with = "de_bounded_string::<MAX_CRON_EXPR_BYTES, _, _>")]
   expression: Cow<'a, str>,
   #[cfg(feature = "cron-tz")]
   timezone: T,

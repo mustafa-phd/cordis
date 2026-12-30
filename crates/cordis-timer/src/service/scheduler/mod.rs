@@ -242,7 +242,7 @@ fn get_or_create_scheduler_for(handle: &RuntimeHandle) -> Arc<Scheduler> {
       .entry(id)
       .or_insert_with(|| {
         let (clock, used_shards) =
-          (Arc::new(VirtualClock(Instant::now(), std::time::Instant::now(), cordis_core::now_epoch_ms() as i64, AtomicI64::new(0), AtomicU64::new(0), AtomicI64::new(0))), Arc::new(AtomicU32::new(0)));
+          (Arc::new(VirtualClock(Instant::now(), std::time::Instant::now(), cordis_core::now_epoch_ms() as i64, AtomicI64::new(0), AtomicU64::new(0))), Arc::new(AtomicU32::new(0)));
         let shards = std::array::from_fn(|index| Arc::new(Shard(index, id, Arc::clone(&clock), Arc::clone(&used_shards), ShardSync::default(), Mutex::new(ShardInner::new()))));
         let s = Arc::new(Scheduler(handle.clone(), id, clock, used_shards, SchedSync::default(), shards));
         s.5.iter().for_each(|sh| drop(sh.4.1.set(Arc::downgrade(&s))));
