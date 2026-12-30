@@ -1,5 +1,5 @@
 use super::{
-  dispatch::EventBus,
+  bus::EventBus,
   store::{HookEntry, HookSnap},
   wildcard::{WildcardKey, parse_wildcard_pattern},
 };
@@ -29,10 +29,8 @@ use std::{
 
 pub(super) const EVENT_SHARDS: usize = 64;
 pub(super) const TRACE_ACTIVE_BIT: u64 = 1 << 62;
-pub(super) const FLAG_BITS: u64 = TRACE_ACTIVE_BIT;
-pub(super) const ALL_FLAG_BITS: u64 = TRACE_ACTIVE_BIT;
 pub(super) const SHARD_NONEMPTY_BIT: u64 = 1;
-pub(super) const VERSION_MASK: u64 = !(ALL_FLAG_BITS | SHARD_NONEMPTY_BIT);
+pub(super) const VERSION_MASK: u64 = !(TRACE_ACTIVE_BIT | SHARD_NONEMPTY_BIT);
 pub(super) const UNSCOPED_BIT: u64 = 1 << 63;
 pub(super) const DISPOSE_EPOCH_MASK: u64 = !UNSCOPED_BIT;
 pub(super) const WILD_PREFIX_SHARDS: usize = 64;
@@ -66,6 +64,7 @@ impl EventTlsSlot {
 pub(super) const EVT_TLS_SLOTS: usize = 64;
 pub(super) struct EvtTlsSlot {
   pub(super) bus_id: Cell<u64>,
+  pub(super) drop_gen: Cell<u64>,
   pub(super) ver: Cell<u64>,
   pub(super) wild_ep: Cell<u64>,
   pub(super) tid: Cell<std::any::TypeId>,
@@ -73,7 +72,7 @@ pub(super) struct EvtTlsSlot {
 }
 impl EvtTlsSlot {
   const fn empty() -> Self {
-    Self { bus_id: Cell::new(0), ver: Cell::new(0), wild_ep: Cell::new(0), tid: Cell::new(std::any::TypeId::of::<()>()), weak: Cell::new(None) }
+    Self { bus_id: Cell::new(0), drop_gen: Cell::new(0), ver: Cell::new(0), wild_ep: Cell::new(0), tid: Cell::new(std::any::TypeId::of::<()>()), weak: Cell::new(None) }
   }
 }
 #[inline(always)]
@@ -83,12 +82,35 @@ pub(super) const fn evt_tls_idx(bus_id: u64, name_hash: u64) -> usize {
 pub(super) struct EventTlsState {
   pub(super) depth: Cell<u16>,
   lease_shard: Cell<u8>,
+  pub(super) sync_drop_gen: Cell<u64>,
   pub(super) slots: [EventTlsSlot; EVENT_TLS_SIZE],
   pub(super) sync_slots: [EvtTlsSlot; EVT_TLS_SLOTS],
 }
 impl EventTlsState {
   const fn empty() -> Self {
-    Self { depth: Cell::new(0), lease_shard: Cell::new(u8::MAX), slots: [const { EventTlsSlot::empty() }; EVENT_TLS_SIZE], sync_slots: [const { EvtTlsSlot::empty() }; EVT_TLS_SLOTS] }
+    Self {
+      depth: Cell::new(0),
+      lease_shard: Cell::new(u8::MAX),
+      sync_drop_gen: Cell::new(0),
+      slots: [const { EventTlsSlot::empty() }; EVENT_TLS_SIZE],
+      sync_slots: [const { EvtTlsSlot::empty() }; EVT_TLS_SLOTS],
+    }
+  }
+  #[cold]
+  #[inline(never)]
+  pub(super) fn sweep_dropped_sync_slots(&self, cur_gen: u64) {
+    for sl in &self.sync_slots {
+      if sl.bus_id.get() != 0 && sl.drop_gen.get() != cur_gen {
+        let w = sl.weak.take();
+        if w.as_ref().is_some_and(|weak| weak.strong_count() > 0) {
+          sl.weak.set(w);
+        } else {
+          sl.bus_id.set(0);
+        }
+        sl.drop_gen.set(cur_gen);
+      }
+    }
+    self.sync_drop_gen.set(cur_gen);
   }
   #[inline(always)]
   pub(super) fn lease_shard(&self) -> usize {
@@ -177,7 +199,7 @@ impl<P: 'static, O: 'static, F: Fn(&P) -> Result<O, CoreError> + Send + Sync + '
 }
 pub(super) trait SyncBatch<P: 'static>: Send + Sync {
   fn run_unscoped(&self, name: &'static str, snap_disp_ep: u64, entries: &[Arc<HookEntry>], disp_ep: &AtomicU64, payload: &P) -> Result<usize, Box<AggregateError>>;
-  fn run_auto(&self, ctx: super::dispatch::FastDispatchCtx<'_>, payload: &P) -> Result<usize, Box<AggregateError>>;
+  fn run_auto(&self, ctx: super::sync_dispatch::FastDispatchCtx<'_>, payload: &P) -> Result<usize, Box<AggregateError>>;
 }
 pub(super) type TypedSync<P, O> = Arc<dyn Fn(&P) -> Result<O, CoreError> + Send + Sync>;
 pub(super) type TypedSyncEmit<P> = Arc<dyn SyncEmitFn<P>>;

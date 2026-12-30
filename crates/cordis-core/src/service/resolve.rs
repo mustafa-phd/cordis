@@ -139,24 +139,27 @@ impl ServiceRegistryInner {
       .flatten()
   }
   #[inline(always)]
-  fn with_typed_entry<const LOAD_VER: bool, R>(&self, si: usize, tid: TypeId, realm: RealmId, f: impl FnOnce(&TypedEntry, u64) -> R) -> Option<R> {
+  fn with_typed_entry<const LOAD_VER: bool, Ctx, R>(&self, si: usize, tid: TypeId, realm: RealmId, ctx: Ctx, f: impl FnOnce(&TypedEntry, u64, Ctx) -> Result<R, Ctx>) -> Result<R, Ctx> {
     let slot = &self.by_type[si & (SVC_SHARDS - 1)];
     let ver = if LOAD_VER { slot.ver.load(Ordering::Acquire) } else { 0 };
     let sguard = slot.single.load();
     if let Some(e) = sguard.as_deref().filter(|e| e.tid == tid && e.realm == realm) {
-      return Some(f(e, ver));
+      return f(e, ver, ctx);
     }
     drop(sguard);
     let guard = slot.map.load();
-    let cell = guard.get(&(tid, realm))?;
+    let Some(cell) = guard.get(&(tid, realm)) else {
+      return Err(ctx);
+    };
     let eguard = cell.load();
-    eguard.as_deref().map(|e| f(e, ver))
+    match eguard.as_deref() {
+      Some(e) => f(e, ver, ctx),
+      None => Err(ctx),
+    }
   }
   #[inline(always)]
   fn lookup_typed_bucket<S: Service, R, F: FnOnce(&AnyArc, &S) -> R>(&self, ctx: &Context, si: usize, realm: RealmId, f: F) -> Result<R, F> {
-    let tid = TypeId::of::<S>();
-    let slot = &self.by_type[si & (SVC_SHARDS - 1)];
-    let run = |e: &TypedEntry, f: F| -> Result<R, F> {
+    self.with_typed_entry::<false, _, _>(si, TypeId::of::<S>(), realm, f, |e, _, f| {
       if provider_visible_to(e.provider_is_root, &e.provider, ctx)
         && (!S::HAS_CHECK || e.check.is_none() || e.value.downcast_ref::<S>().is_some_and(|s| s.check(ctx)))
         && let Some(svc) = e.value.downcast_ref::<S>()
@@ -164,30 +167,19 @@ impl ServiceRegistryInner {
         return Ok(f(&e.value, svc));
       }
       Err(f)
-    };
-    let sguard = slot.single.load();
-    if let Some(e) = sguard.as_deref().filter(|e| e.tid == tid && e.realm == realm) {
-      return run(e, f);
-    }
-    drop(sguard);
-    let guard = slot.map.load();
-    let Some(cell) = guard.get(&(tid, realm)) else {
-      return Err(f);
-    };
-    let eguard = cell.load();
-    match eguard.as_deref() {
-      Some(e) => run(e, f),
-      None => Err(f),
-    }
+    })
   }
   #[inline(always)]
   fn lookup_typed_bucket_leased<S: Service>(&self, ctx: &Context, si: usize, realm: RealmId, shard: usize) -> Option<Arc<PaddedLease<Arc<S>>>> {
     self
-      .with_typed_entry::<false, _>(si, TypeId::of::<S>(), realm, |e, _| {
-        (provider_visible_to(e.provider_is_root, &e.provider, ctx) && (!S::HAS_CHECK || e.check.is_none() || e.value.downcast_ref::<S>().is_some_and(|s| s.check(ctx))))
-          .then(|| e.lease_for::<S>(shard).map(Arc::clone))
-          .flatten()
+      .with_typed_entry::<false, _, _>(si, TypeId::of::<S>(), realm, (), |e, _, ()| {
+        Ok(
+          (provider_visible_to(e.provider_is_root, &e.provider, ctx) && (!S::HAS_CHECK || e.check.is_none() || e.value.downcast_ref::<S>().is_some_and(|s| s.check(ctx))))
+            .then(|| e.lease_for::<S>(shard).map(Arc::clone))
+            .flatten(),
+        )
       })
+      .ok()
       .flatten()
   }
   #[inline(always)]
@@ -207,6 +199,18 @@ impl ServiceRegistryInner {
   #[inline(always)]
   fn upgrade_slot_weak(sl: &SvcTlsSlot) -> Option<AnyArc> {
     sl.weak.borrow().as_ref().and_then(Weak::upgrade)
+  }
+  #[inline(always)]
+  fn try_tls_leased_or_bucket<S: Service>(&self, sl: &SvcTlsSlot, si: usize, sf: u32, lease_shard: usize) -> FastOwnedHit<S> {
+    if !S::HAS_CHECK
+      && (sf & SVC_TLS_FAST_WEAK) != 0
+      && (sf & SVC_TLS_COMBINED) == 0
+      && self.by_type[si].ver.load(Ordering::Acquire) == sl.shard_ver.get()
+      && let Some(Ok(lease)) = Self::upgrade_slot_weak(sl).map(|a| a.downcast::<PaddedLease<Arc<S>>>())
+    {
+      return FastOwnedHit::Leased(lease, lease_shard);
+    }
+    FastOwnedHit::Bucket(si, sl.realm.get(), lease_shard)
   }
   #[inline(always)]
   fn try_resolve_typed_fast<S: Service>(&self, ctx: &Context) -> Option<Scoped<S>> {
@@ -236,15 +240,7 @@ impl ServiceRegistryInner {
           return None;
         }
         if ctx.inner.is_root_fiber {
-          if !S::HAS_CHECK
-            && (sf & SVC_TLS_FAST_WEAK) != 0
-            && (sf & SVC_TLS_COMBINED) == 0
-            && self.by_type[si].ver.load(Ordering::Acquire) == sl.shard_ver.get()
-            && let Some(Ok(lease)) = Self::upgrade_slot_weak(sl).map(|a| a.downcast::<PaddedLease<Arc<S>>>())
-          {
-            return Some(FastOwnedHit::Leased(lease, c.lease_shard()));
-          }
-          return Some(FastOwnedHit::Bucket(si, sl.realm.get(), c.lease_shard()));
+          return Some(self.try_tls_leased_or_bucket::<S>(sl, si, sf, c.lease_shard()));
         }
         let fiber = ctx.fiber();
         if sl.adm_fiber_id.get() != fiber.id() {
@@ -256,18 +252,7 @@ impl ServiceRegistryInner {
           let (se, ve) = ctx.inner.root.adm_epochs(name_hash);
           sl.adm_ep_tag.get() == (se ^ ve.rotate_left(32)) && ((sf >> 31) == 0 || fiber.is_active_or_unloading())
         };
-        if adm_ok {
-          if !S::HAS_CHECK
-            && (sf & SVC_TLS_FAST_WEAK) != 0
-            && (sf & SVC_TLS_COMBINED) == 0
-            && self.by_type[si].ver.load(Ordering::Acquire) == sl.shard_ver.get()
-            && let Some(Ok(lease)) = Self::upgrade_slot_weak(sl).map(|a| a.downcast::<PaddedLease<Arc<S>>>())
-          {
-            return Some(FastOwnedHit::Leased(lease, c.lease_shard()));
-          }
-          return Some(FastOwnedHit::Bucket(si, sl.realm.get(), c.lease_shard()));
-        }
-        None
+        adm_ok.then(|| self.try_tls_leased_or_bucket::<S>(sl, si, sf, c.lease_shard()))
       })
       .ok()
       .flatten();
@@ -396,21 +381,23 @@ impl ServiceRegistryInner {
   #[inline(always)]
   fn lookup_typed_and_cache(&self, ctx: &Context, si: usize, l: SlotLookup<'_>) -> Option<Option<(AnyArc, Option<ValueCheckFn>)>> {
     let tid = l.2?;
-    self.with_typed_entry::<true, _>(si, tid, l.4, |e, ver| {
-      if !provider_visible_to(e.provider_is_root, &e.provider, ctx) {
-        return None;
-      }
-      let always_vis = e.provider_is_root || (e.provider.is_derived_root() && e.provider.is_ready()) || e.provider.is_ancestor_of(ctx.fiber());
-      let fast_weak = (always_vis && e.check.is_none() && self.by_type[si].ver.load(Ordering::Acquire) == ver)
-        .then(|| {
-          let shard = SVC_TLS_CACHE.try_with(super::registry::SvcTlsCache::lease_shard).unwrap_or(0);
-          let skip_adm = ctx.inner.is_root_fiber || ctx.inner.is_derived_root || ctx.ptr_eq(&e.provider_ctx);
-          l.3.and_then(|mk| mk(e, shard, ctx)).map(|(w, combined)| (ver, w, if combined { ctx.inner_ptr() } else { 0 }, skip_adm))
-        })
-        .flatten();
-      self.populate_tls_cache(l, tid, si, fast_weak);
-      Some((Arc::clone(&e.value), e.check))
-    })
+    self
+      .with_typed_entry::<true, _, _>(si, tid, l.4, (), |e, ver, ()| {
+        if !provider_visible_to(e.provider_is_root, &e.provider, ctx) {
+          return Ok(None);
+        }
+        let always_vis = e.provider_is_root || (e.provider.is_derived_root() && e.provider.is_ready()) || e.provider.is_ancestor_of(ctx.fiber());
+        let fast_weak = (always_vis && e.check.is_none() && self.by_type[si].ver.load(Ordering::Acquire) == ver)
+          .then(|| {
+            let shard = SVC_TLS_CACHE.try_with(super::registry::SvcTlsCache::lease_shard).unwrap_or(0);
+            let skip_adm = ctx.inner.is_root_fiber || ctx.inner.is_derived_root || ctx.ptr_eq(&e.provider_ctx);
+            l.3.and_then(|mk| mk(e, shard, ctx)).map(|(w, combined)| (ver, w, if combined { ctx.inner_ptr() } else { 0 }, skip_adm))
+          })
+          .flatten();
+        self.populate_tls_cache(l, tid, si, fast_weak);
+        Ok(Some((Arc::clone(&e.value), e.check)))
+      })
+      .ok()
   }
   #[inline]
   fn cache_slow_typed(&self, si: usize, l: SlotLookup<'_>, typed_key: Option<TypeId>, slow_alias: Option<bool>) {

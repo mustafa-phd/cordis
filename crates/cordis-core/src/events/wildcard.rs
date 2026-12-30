@@ -1,6 +1,6 @@
 use super::{
-  dispatch::EventBus,
-  store::{HookEntry, HookHandler, TopicBucket, TopicBuckets, bump_even_version},
+  bus::EventBus,
+  store::{HookEntry, HookHandler, TopicBucket, TopicBuckets, bump_even_version, pack_scope_tags},
   types::{EVENT_SHARDS, MAX_WILD_CACHE_PER_SHARD, MAX_WILDCARD_MULTI_SEGMENTS, MAX_WILDCARD_PATTERN_BYTES, MAX_WILDCARD_SEGMENTS, ScopeTag, WILD_PREFIX_SHARDS},
 };
 use crate::utils::{
@@ -204,12 +204,7 @@ pub(super) struct WildCachedEntry {
 impl WildCachedEntry {
   pub(super) fn new(entries: WildHooks, sync_only: bool) -> Self {
     let sync_fast = (sync_only && !entries.is_empty() && entries.iter().all(|h| !h.capped && matches!(&h.handler, HookHandler::Wildcard(_)))).then(|| {
-      let all_unscoped = entries.iter().all(|h| h.global || h.scope.0.is_empty());
-      let scopes: Box<[ScopeTag]> = if all_unscoped {
-        Box::from([])
-      } else {
-        entries.iter().map(|h| if h.global || h.scope.0.is_empty() { (0, 0) } else { (h.scope.0.as_slice().len() as u32, *h.scope.0.as_slice().last().unwrap_or(&0)) }).collect()
-      };
+      let (all_unscoped, scopes) = pack_scope_tags(&entries);
       WildSyncFast { scopes, all_unscoped }
     });
     Self { entries, sync_fast }

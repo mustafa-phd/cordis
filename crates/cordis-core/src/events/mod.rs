@@ -94,17 +94,19 @@ macro_rules! impl_event_registrations {
   };
 }
 
+mod async_dispatch;
 mod bail;
+mod bus;
 mod cascade;
 mod context_api;
-mod dispatch;
 mod store;
+mod sync_dispatch;
 mod trace;
 mod types;
 mod wildcard;
 
+pub(crate) use bus::EventBus;
 pub(crate) use cascade::run_cascade;
-pub(crate) use dispatch::EventBus;
 pub(crate) use store::HookEntry;
 pub(crate) use types::Scope;
 pub use types::{

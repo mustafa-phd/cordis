@@ -1,4 +1,12 @@
-use super::{bail::wait_when, dispatch::*, store::*, trace::TraceOutput, types::*, wildcard::*};
+use super::{
+  bail::wait_when,
+  bus::EventBus,
+  store::*,
+  sync_dispatch::{MutSyncModeDispatch, pack_fast_sync},
+  trace::TraceOutput,
+  types::*,
+  wildcard::*,
+};
 use crate::{
   context::{Context, RootHandle},
   fiber::{Disposable, EffectOutput},
