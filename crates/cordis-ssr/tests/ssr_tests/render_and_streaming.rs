@@ -3584,7 +3584,10 @@ async fn strict_csp3_base64_value_nonce_validation() {
     let opts = RenderOptions::new().with_nonce(valid);
     assert_eq!(collect_csp(&opts).as_deref(), Some(format!("script-src 'nonce-{valid}' 'strict-dynamic'; object-src 'none'; base-uri 'none'").as_str()), "valid nonce rejected: {valid:?}");
     assert_eq!(RenderOptions::new().try_for_request_with(|| Ok(valid.to_owned())).expect("valid custom nonce").nonce.as_deref(), Some(valid));
-    assert!(render_to_string_with_options(doc([h("title").text("Ok")], [make_island("App", Some(ClientDirective::Load))]), &opts).await.is_ok(), "render rejected valid nonce {valid:?}");
+    let html = render_to_string_with_options(doc([h("title").text("Ok")], [make_island("App", Some(ClientDirective::Load))]), &opts)
+      .await
+      .unwrap_or_else(|e| panic!("render rejected valid nonce {valid:?}: {e}"));
+    assert!(html.contains(&format!(r#"nonce="{valid}""#)), "rendered HTML missing valid nonce {valid:?}: {html}");
   }
   for bad in [
     "", "=", "==", "===", "abc===", "a=b", "a==b", "=abc", "abc,def", "abc,script-src", "abc;def", "abc'def", "abc\"def", "abc def", "abc\tdef", "abc\ndef", "abc\rdef", "abc\0def", "abc\x7fdef",
@@ -9987,7 +9990,7 @@ async fn ppr_in_order_indexed_spans_overlapping_adjacent_out_of_order_empty_and_
   assert!(empty_with_nonce.slots().is_empty());
   for mode in [StreamingMode::InOrder, StreamingMode::OutOfOrder] {
     let err = prepare_resume(&empty_with_nonce, PostponedSlots::new(), RenderOptions::new().with_nonce_policy(NoncePolicy::PerRequest).with_streaming_mode(mode));
-    assert!(err.is_err(), "{mode:?}: empty-slots state with static style must require nonce");
+    assert_eq!(err.err(), Some(SsrError::Deferred("missing CSP nonce for NoncePolicy::PerRequest".into())), "{mode:?}: empty-slots state with static style must require nonce");
     let ok = drain_html_stream(resume(&empty_with_nonce, PostponedSlots::new(), RenderOptions::new().with_nonce(nonce).with_streaming_mode(mode))).await.expect("empty resume");
     assert!(ok.contains(&format!(r#"nonce="{nonce}">.only-static{{}}</style>"#)));
   }
