@@ -4,7 +4,7 @@ mod fetch;
 mod pool;
 
 pub use connect::{HAPPY_EYEBALLS_DELAY, happy_eyeballs_race, interleave_addrs};
-pub(super) use connect::{connect_tcp_with_options, filter_addrs_for_local_address};
+pub(super) use connect::{connect_tcp_with_options, filter_addrs_for_local_address, resolve_host_addrs};
 use errors::net_err;
 use fetch::execute_fetch;
 pub(super) use pool::TcpSocketOptions;

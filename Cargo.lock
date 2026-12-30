@@ -576,6 +576,7 @@ dependencies = [
  "ntex-httparse",
  "percent-encoding",
  "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "serde_urlencoded",

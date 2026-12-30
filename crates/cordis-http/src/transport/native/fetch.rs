@@ -2,9 +2,11 @@ use super::connect::{HAPPY_EYEBALLS_DELAY, PreconnectGuard, connect_tcp_with_opt
 use super::errors::{classify_client_error, classify_io_error, classify_payload_error, classify_ssrf_error, net_err};
 use super::pool::{AuthorityKeyRef, ClientPoolKeyRef, PoolKeyBase, TcpSocketOptions, WorkerEnv, build_dedicated_client, get_or_build_client};
 use crate::body::{HttpResponse, HttpVersion, RequestBody, ResponseBody, TrailersFuture, bytes_to_native, native_to_bytes, ready_trailers};
+use crate::proxy::ProxyScheme;
 use crate::security::{SSRF_BLOCKED_PREFIX, is_blocked_ip};
 use crate::settings::{HttpVersionPolicy, duration_to_ms, validate_tcp_keepalive};
 use crate::transport::FetchInit;
+use crate::transport::h1_wire::{parse_content_length, trim_ows};
 use crate::transport::proxy_wire::TlsArg;
 use crate::transport::trailer_wire::{INTERNAL_TRAILER_ID_HEADER, PendingReqTrailers, TrailersRx, TrailersTx, parse_trailer_id};
 use crate::{AsciiStr, error::HttpError, error::HttpErrorCode, headers::HeaderReplay, headers::HttpHeaders, url::sanitize_parsed_url, url::sanitize_parsed_url_owned};
@@ -103,11 +105,11 @@ pub(super) async fn execute_fetch(
       let map = init.headers.as_ntex();
       cordis_integrity::validate_authority_and_host(None, map.get_all(&HOST).map(|v| v.as_bytes())).map_err(|msg| HttpError::config_error(format!("invalid HTTP header 'host': {msg}")))?;
       let te = map.get_all(&TRANSFER_ENCODING).try_fold(0usize, |n, v| {
-        let s = v.to_str().map_err(|_| HttpError::config_error("invalid Transfer-Encoding request header"))?;
-        (ensure!(n == 0 && s.trim().eq_ignore_ascii_case("chunked"), HttpError::config_error("unsupported Transfer-Encoding request header")), Ok(n + 1)).1
+        ensure!(v.as_bytes().is_ascii(), HttpError::config_error("invalid Transfer-Encoding request header"));
+        (ensure!(n == 0 && trim_ows(v.as_bytes()).eq_ignore_ascii_case(b"chunked"), HttpError::config_error("unsupported Transfer-Encoding request header")), Ok(n + 1)).1
       })?;
       let cl = map.get_all(&CONTENT_LENGTH).try_fold(0usize, |n, v| {
-        let ok = v.to_str().is_ok_and(|s| cordis_integrity::parse_ascii_u64(s.as_bytes()).is_some());
+        let ok = cordis_integrity::parse_ascii_u64(v.as_bytes()).is_some();
         (ensure!(n == 0 && ok, HttpError::config_error(if n > 0 { "duplicate Content-Length request header" } else { "invalid Content-Length request header" })), Ok(n + 1)).1
       })?;
       ensure!(!(te > 0 && cl > 0), HttpError::config_error("conflicting Transfer-Encoding and Content-Length request headers"));
@@ -226,6 +228,12 @@ pub(super) async fn execute_fetch(
       }
     };
     let mut resolved_pinned = resolved_pinned.map(interleave_addrs);
+    if init.proxy.as_ref().is_some_and(|p| matches!(p.scheme, ProxyScheme::Socks4 | ProxyScheme::Socks4a))
+      && let Some(addrs) = resolved_pinned.as_mut()
+    {
+      addrs.retain(SocketAddr::is_ipv4);
+      ensure!(!addrs.is_empty(), HttpError::config_error("SOCKS4 does not support IPv6 targets; use socks5"));
+    }
     if init.proxy.is_none()
       && let Some(addrs) = resolved_pinned.as_mut()
     {
@@ -323,8 +331,12 @@ pub(super) async fn execute_fetch(
       .ok_or_else(|| net_err(&init.method, &sanitize_parsed_url(&url), "no target addresses attempted"))??
       .map_err(|e| classify_client_error(&e, &init.method, &sanitize_parsed_url(&url), req_timeout, connect_timeout))?;
     ensure!(
-      !resp.headers().get_all(&TRANSFER_ENCODING).any(|v| !v.to_str().is_ok_and(|s| s.trim().eq_ignore_ascii_case("chunked"))),
+      !resp.headers().get_all(&TRANSFER_ENCODING).any(|v| !trim_ows(v.as_bytes()).eq_ignore_ascii_case(b"chunked")),
       HttpError::with_code(HttpErrorCode::ProtocolError, init.method.as_ref(), &sanitize_parsed_url(&url), "unsupported Transfer-Encoding header", None)
+    );
+    ensure!(
+      !resp.headers().get_all(&CONTENT_LENGTH).any(|v| parse_content_length(v.as_bytes()).is_none()),
+      HttpError::with_code(HttpErrorCode::ProtocolError, init.method.as_ref(), &sanitize_parsed_url(&url), "invalid Content-Length header", None)
     );
     use ntex::http::Version as V;
     let http_version = [(V::HTTP_09, HttpVersion::Http09), (V::HTTP_10, HttpVersion::Http10), (V::HTTP_11, HttpVersion::Http11), (V::HTTP_2, HttpVersion::Http2), (V::HTTP_3, HttpVersion::Http3)]
@@ -345,7 +357,7 @@ pub(super) async fn execute_fetch(
     let (status, status_text) = (resp.status().as_u16(), resp.status().canonical_reason().unwrap_or(""));
     let mut resp_headers = HttpHeaders::from_ntex_owned(std::mem::take(resp.headers_mut()));
     let is_upgrade = status == 101 || resp_headers.as_ntex().get_all(&CONNECTION).any(|v| v.to_str().is_ok_and(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))));
-    let decl_len = resp_headers.get_ntex_first(&CONTENT_LENGTH).and_then(|v| v.trim().parse::<u64>().ok());
+    let decl_len = resp_headers.get_ntex_first(&CONTENT_LENGTH).and_then(|v| parse_content_length(v.as_bytes()));
     let has_te = resp_headers.contains_ntex(&TRANSFER_ENCODING);
     let is_empty = method == Method::HEAD || matches!(status, 204 | 304) || (decl_len == Some(0) && !has_te);
     let raw_trailer_id = resp_headers.remove(INTERNAL_TRAILER_ID_HEADER);

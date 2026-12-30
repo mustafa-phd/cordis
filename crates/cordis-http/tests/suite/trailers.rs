@@ -830,3 +830,87 @@ async fn h1_wire_64kib_one_byte_chunks_and_1xx_head_and_proxy_origin_rewrite() {
   proxy_srv.await.expect("proxy srv");
   srv.abort();
 }
+
+#[tokio::test]
+async fn h2_streaming_request_trailers_and_h1_passthrough_sync() {
+  // 1. HTTP/2 streaming request with trailers: DATA frames must never carry END_STREAM before trailer HEADERS.
+  let h2_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind h2 stream trailer server");
+  let h2_port = h2_listener.local_addr().unwrap().port();
+  let (cap_tx, cap_rx) = oneshot::channel::<(Vec<u8>, Vec<(String, String)>)>();
+  let h2_srv = tokio::spawn(async move {
+    let (mut sock, _) = h2_listener.accept().await.expect("accept h2");
+    let mut preface = [0u8; 24];
+    sock.read_exact(&mut preface).await.unwrap();
+    write_h2_frame(&mut sock, 0x04, 0x00, 0, &[]).await;
+    let (mut req_sid, mut seen_hdr, mut body, mut tr_block) = (0u32, false, Vec::new(), Vec::new());
+    loop {
+      let (ftype, flags, sid, payload) = read_h2_frame(&mut sock).await;
+      match ftype {
+        0x04 if (flags & 0x01) == 0 => write_h2_frame(&mut sock, 0x04, 0x01, 0, &[]).await,
+        0x01 => {
+          req_sid = sid;
+          if !seen_hdr {
+            seen_hdr = true;
+          } else {
+            tr_block.extend_from_slice(&payload);
+            if (flags & 0x01) != 0 {
+              break;
+            }
+          }
+        }
+        0x09 => {
+          tr_block.extend_from_slice(&payload);
+          if (flags & 0x04) != 0 {
+            break;
+          }
+        }
+        0x00 => {
+          body.extend_from_slice(&payload);
+          assert_eq!(flags & 0x01, 0, "DATA frame must not set END_STREAM when trailers follow");
+        }
+        _ => {}
+      }
+    }
+    let _ = cap_tx.send((body, h2_decode_literal_block(&tr_block)));
+    write_h2_frame(&mut sock, 0x01, 0x04, req_sid, &[0x88]).await;
+    write_h2_frame(&mut sock, 0x00, 0x01, req_sid, b"ok").await;
+    let mut drain = [0u8; 32];
+    let _ = sock.read(&mut drain).await;
+  });
+
+  let (_ctx_h2, http_h2) = single_worker_http(HttpConfig::new().http2_prior_knowledge());
+  let mut tr = HttpHeaders::new();
+  tr.append("x-stream-tr", "preserved");
+  let body_stream = stream::iter(vec![Ok::<Bytes, HttpError>(Bytes::from_static(b"part-1-")), Ok(Bytes::from_static(b"part-2"))]);
+  let resp = http_h2
+    .post(format!("http://127.0.0.1:{h2_port}/stream"))
+    .body(RequestBody::stream_with_trailers(Box::pin(body_stream), None, ready_trailers(Some(tr))))
+    .send()
+    .await
+    .expect("h2 streaming trailer request");
+  assert_eq!(resp.text().await.unwrap(), "ok");
+  let (cap_body, cap_tr) = cap_rx.await.unwrap();
+  assert_eq!(cap_body, b"part-1-part-2");
+  assert_eq!(cap_tr, vec![("x-stream-tr".into(), "preserved".into())]);
+  h2_srv.abort();
+
+  // 2. HTTP/1.1 keep-alive fixed Content-Length requests (no trailers) work cleanly across multiple hops.
+  let h1_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind h1 ka server");
+  let h1_port = h1_listener.local_addr().unwrap().port();
+  let h1_srv = tokio::spawn(async move {
+    let (mut sock, _) = h1_listener.accept().await.expect("accept h1");
+    for i in 0..3usize {
+      let _ = read_h1_request_with_trailers(&mut sock).await;
+      let body = format!("fixed-{i}");
+      let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+      sock.write_all(resp.as_bytes()).await.unwrap();
+    }
+  });
+  let (_ctx_h1, http_h1) = single_worker_http(HttpConfig::default());
+  for i in 0..3usize {
+    let r = http_h1.get(format!("http://127.0.0.1:{h1_port}/f/{i}")).send().await.unwrap();
+    assert!(r.take_trailers_receiver().is_none());
+    assert_eq!(r.text().await.unwrap(), format!("fixed-{i}"));
+  }
+  h1_srv.await.unwrap();
+}
