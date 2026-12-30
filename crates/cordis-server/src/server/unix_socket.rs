@@ -6,13 +6,23 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub(super) struct BoundUnixSocket {
-  pub(super) path: String,
-  pub(super) dev: u64,
-  pub(super) ino: u64,
+pub struct BoundUnixSocket {
+  pub path: String,
+  pub dev: u64,
+  pub ino: u64,
 }
 
-pub(super) fn remove_unix_socket_if_owned(sock: &BoundUnixSocket) {
+impl BoundUnixSocket {
+  pub fn new(path: String, dev: u64, ino: u64) -> Self {
+    Self { path, dev, ino }
+  }
+
+  pub fn id(&self) -> (u64, u64) {
+    (self.dev, self.ino)
+  }
+}
+
+pub fn remove_unix_socket_if_owned(sock: &BoundUnixSocket) {
   if let Ok(meta) = std::fs::symlink_metadata(&sock.path)
     && meta.dev() == sock.dev
     && meta.ino() == sock.ino
@@ -21,15 +31,19 @@ pub(super) fn remove_unix_socket_if_owned(sock: &BoundUnixSocket) {
   }
 }
 
-pub(super) struct UnixSocketCleanup(pub(super) Option<BoundUnixSocket>);
+pub struct UnixSocketCleanup(pub(super) Option<BoundUnixSocket>);
 
 impl UnixSocketCleanup {
-  pub(super) fn id(&self) -> Option<(u64, u64)> {
-    self.0.as_ref().map(|s| (s.dev, s.ino))
+  pub fn id(&self) -> Option<(u64, u64)> {
+    self.0.as_ref().map(BoundUnixSocket::id)
   }
 
-  pub(super) fn disarm(&mut self) {
+  pub fn disarm(&mut self) {
     self.0 = None;
+  }
+
+  pub fn into_bound(mut self) -> Option<BoundUnixSocket> {
+    self.0.take()
   }
 }
 
@@ -93,7 +107,7 @@ fn create_unix_stage_dir(parent: Option<&Path>, path: &str) -> Res<PathBuf> {
   Err(ServerError::internal(format!("create unix socket staging directory for {path}: too many name collisions")))
 }
 
-pub(super) fn bind_unix_listener(path: &str, mode: Option<u32>) -> Res<(UnixListener, UnixSocketCleanup)> {
+pub fn bind_unix_listener(path: &str, mode: Option<u32>) -> Res<(UnixListener, UnixSocketCleanup)> {
   let target = Path::new(path);
   ensure!(target.file_name().is_some(), ServerError::internal(format!("bind unix socket {path}: invalid socket path")));
   verify_unix_socket_target(path)?;

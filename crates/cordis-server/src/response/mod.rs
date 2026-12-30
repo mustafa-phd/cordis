@@ -483,10 +483,9 @@ impl Response {
     self
   }
 
-  fn resolve_ssr_nonce(#[cfg_attr(target_arch = "wasm32", allow(unused_variables))] opts: &mut cordis_ssr::RenderOptions) -> Res<()> {
-    #[cfg(not(target_arch = "wasm32"))]
-    if opts.nonce.is_none() && opts.nonce_policy == cordis_ssr::NoncePolicy::PerRequest {
-      opts.nonce = Some(cordis_ssr::try_generate_csp_nonce().map_err(|e| ServerError::internal(format!("SSR nonce generation failed: {e}")))?);
+  fn resolve_ssr_nonce(opts: &mut cordis_ssr::RenderOptions) -> Res<()> {
+    if opts.nonce.is_none() {
+      opts.nonce = opts.try_resolve_nonce().map_err(|e| ServerError::internal(format!("SSR nonce generation failed: {e}")))?;
     }
     Ok(())
   }
@@ -509,17 +508,21 @@ impl Response {
   }
 
   pub fn set_html_stream_with_options(&self, html: cordis_ssr::Html, mut opts: cordis_ssr::RenderOptions) -> &Self {
-    if let Err(e) = Self::resolve_ssr_nonce(&mut opts) {
+    if opts.nonce.as_deref().is_some_and(|n| !cordis_ssr::is_valid_csp_nonce(n)) {
+      opts.nonce = None;
+    } else if Self::resolve_ssr_nonce(&mut opts).is_err() {
       opts.response.seal();
       return self.finish_with(
         |d| {
           d.set_status(500);
           set_static_ct(&mut d.headers, CT_TEXT_PLAIN, true);
+          d.headers.set_str("x-content-type-options", "nosniff");
         },
-        FinalizedBody::from_bytes(Bytes::from(e.to_string().into_bytes())),
+        FinalizedBody::from_static(b"Internal Server Error"),
       );
     }
     let opts_ref = opts.clone();
-    self.finish_ssr_stream(&opts_ref, cordis_ssr::into_box_byte_stream(html, opts, |e| ServerError::internal(e.to_string())))
+    let stream = cordis_ssr::into_box_byte_stream(html, opts, |e| ServerError::internal(e.to_string()));
+    self.finish_ssr_stream(&opts_ref, stream)
   }
 }

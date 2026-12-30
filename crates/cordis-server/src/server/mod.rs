@@ -4,11 +4,13 @@ mod ntex;
 pub(crate) mod router;
 mod state;
 #[cfg(unix)]
-mod unix_socket;
+pub mod unix_socket;
 
 pub use group::{RouteGroup, RouteHooks};
 pub(crate) use ntex::NtexPayloadHandle;
 pub use state::{FallbackHandle, HttpRoute, ServerHookHandle};
+#[cfg(unix)]
+pub use unix_socket::{BoundUnixSocket, UnixSocketCleanup, bind_unix_listener, remove_unix_socket_if_owned};
 
 use crate::request::{AppStateMap, Request, RoutePath};
 use crate::response::{HttpResponseData, Response, ResponseInfo, ResponseRef};
@@ -26,8 +28,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::{any::TypeId, future::Future, time::Duration};
 use tokio::sync::{Notify, oneshot};
-#[cfg(unix)]
-use unix_socket::{BoundUnixSocket, UnixSocketCleanup, bind_unix_listener, remove_unix_socket_if_owned};
 
 type Res<T = ()> = Result<T, ServerError>;
 type RouteRes = Res<Arc<HttpRoute>>;
@@ -115,10 +115,13 @@ macro_rules! impl_route_methods {
     pub fn handle_with_options<H, T: 'static>(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, o: RouteOptions, h: H) -> RouteRes where H: Handler<T> {
       self.$reg($($cp,)? m, p, typed_handler(h), o)
     }
+    pub fn handle_with_hooks<H, T: 'static>(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, o: RouteOptions, hooks: RouteHooks, h: H) -> RouteRes where H: Handler<T> {
+      self.$regh($($cp,)? m, p, typed_handler(h), o, hooks)
+    }
     impl_route_methods!(
       @verbs ($($ca: $ct,)?) ($($cp,)?) $reg:
-      get/get_async=>"GET", post/post_async=>"POST", put/put_async=>"PUT", patch/patch_async=>"PATCH",
-      delete/delete_async=>"DELETE", head/head_async=>"HEAD", options/options_async=>"OPTIONS", all/all_async=>"ALL"
+      get/get_async/get_handler=>"GET", post/post_async/post_handler=>"POST", put/put_async/put_handler=>"PUT", patch/patch_async/patch_handler=>"PATCH",
+      delete/delete_async/delete_handler=>"DELETE", head/head_async/head_handler=>"HEAD", options/options_async/options_handler=>"OPTIONS", all/all_async/all_handler=>"ALL"
     );
     pub fn register_wasm_route(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, h: WasmPluginHandler, o: RouteOptions) -> RouteRes {
       self.register_typed_wasm_route($($cp,)? m, p, Arc::new(move |env| {
@@ -137,12 +140,15 @@ macro_rules! impl_route_methods {
       self.$fb($($cp,)? typed_wasm_middleware(h))
     }
   };
-  (@verbs $ca:tt $cp:tt $reg:ident: $($f:ident/$fa:ident=>$m:literal),*) => { $(impl_route_methods!(@v $ca $cp $reg $f/$fa=>$m);)* };
-  (@v ($($ca:ident: $ct:ty,)?) ($($cp:ident,)?) $reg:ident $f:ident/$fa:ident=>$m:literal) => {
+  (@verbs $ca:tt $cp:tt $reg:ident: $($f:ident/$fa:ident/$fh:ident=>$m:literal),*) => { $(impl_route_methods!(@v $ca $cp $reg $f/$fa/$fh=>$m);)* };
+  (@v ($($ca:ident: $ct:ty,)?) ($($cp:ident,)?) $reg:ident $f:ident/$fa:ident/$fh:ident=>$m:literal) => {
     pub fn $f(&self, $($ca: $ct,)? p: impl Into<RoutePath>, h: HttpMiddleware, o: RouteOptions) -> RouteRes { self.$reg($($cp,)? $m, p, h, o) }
     pub fn $fa<F, Fut>(&self, $($ca: $ct,)? p: impl Into<RoutePath>, h: F) -> RouteRes
     where F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static {
       self.on($($cp,)? $m, p, h)
+    }
+    pub fn $fh<H, T: 'static>(&self, $($ca: $ct,)? p: impl Into<RoutePath>, h: H) -> RouteRes where H: Handler<T> {
+      self.handle($($cp,)? $m, p, h)
     }
   };
 }
@@ -203,7 +209,7 @@ impl Service for Server {
 }
 
 impl Server {
-  fn create(ctx: &Context, config: ServerConfig, bound_port: u16, bound_unix_socket: Option<String>, #[cfg(unix)] bound_unix_socket_id: Option<(u64, u64)>) -> Res<Self> {
+  fn build_state(ctx: &Context, config: ServerConfig, bound_port: u16, bound_unix_socket: Option<String>, #[cfg(unix)] bound_unix_socket_id: Option<(u64, u64)>) -> Self {
     let request_id_header = config.request_id_header.as_deref().filter(|k| cordis_http::is_valid_http_token(k)).and_then(|k| HeaderName::from_bytes(k.as_bytes()).ok());
     let security_headers = if config.security_headers.enabled {
       let sh = &config.security_headers;
@@ -238,9 +244,12 @@ impl Server {
       dispatch_write: Mutex::new(DispatchMutable::default()),
       runtime: Mutex::new(None),
     });
-    let server = Self { state };
-    ctx.provide_named("std:server", Arc::new(server.clone()))?;
-    let srv = server.clone();
+    Self { state }
+  }
+
+  fn register_in_ctx(&self, ctx: &Context) -> Res<()> {
+    ctx.provide_named("std:server", Arc::new(self.clone()))?;
+    let srv = self.clone();
     ctx.effect(
       move || {
         Ok(EffectOutput::async_disposer(move || {
@@ -252,7 +261,7 @@ impl Server {
       },
       Some("server.close"),
     )?;
-    Ok(server)
+    Ok(())
   }
 
   pub async fn start(ctx: &Context, cfg: ServerConfig) -> Res<Self> {
@@ -280,9 +289,14 @@ impl Server {
       return Err(ServerError::internal("unix_socket listener is only supported on Unix targets"));
     } else {
       ensure!(cfg.unix_socket_mode.is_none(), ServerError::internal("unix_socket_mode requires unix_socket"));
-      let (port, listener) = (cfg.port..=cfg.max_port.unwrap_or(cfg.port))
-        .find_map(|p| std::net::TcpListener::bind((cfg.host.as_str(), p)).ok().map(|l| (l.local_addr().map_or(p, |a| a.port()), l)))
-        .ok_or_else(|| ServerError::internal(format!("bind {}:{}-{}: no port", cfg.host, cfg.port, cfg.max_port.unwrap_or(cfg.port))))?;
+      let (host, start_port, end_port) = (cfg.host.clone(), cfg.port, cfg.max_port.unwrap_or(cfg.port));
+      let (port, listener) = tokio::task::spawn_blocking(move || {
+        (start_port..=end_port)
+          .find_map(|p| std::net::TcpListener::bind((host.as_str(), p)).ok().map(|l| (l.local_addr().map_or(p, |a| a.port()), l)))
+          .ok_or_else(|| ServerError::internal(format!("bind {host}:{start_port}-{end_port}: no port")))
+      })
+      .await
+      .map_err(|e| ServerError::internal(format!("bind tcp listener task failed: {e}")))??;
       (port, None, ntex::ServerListener::Tcp(listener))
     };
     #[cfg(feature = "tls")]
@@ -291,10 +305,10 @@ impl Server {
     ensure!(cfg.tls.is_none(), ServerError::internal("TLS support requires the `tls` feature"));
     let workers = cfg.workers.unwrap_or(1).max(1);
     let thread_name = if bound_unix_socket.is_some() { "cordis-server-unix".to_owned() } else { format!("cordis-server-{port}") };
-    let server = Self::create(
+    let server = Self::build_state(
       ctx, cfg, port, bound_unix_socket, #[cfg(unix)]
       bound_unix_socket_id,
-    )?;
+    );
     let (st, (rtx, rrx)) = (Arc::clone(&server.state), oneshot::channel());
     let th = std::thread::Builder::new()
       .name(thread_name)
@@ -305,19 +319,35 @@ impl Server {
         )
       })
       .map_err(|e| ServerError::internal(format!("spawn server thread: {e}")))?;
-    let (srv, sys) = rrx.await.map_err(|_| ServerError::internal("server thread stopped"))?.map_err(ServerError::internal)?;
+    let (srv, sys) = match rrx.await {
+      Ok(Ok(pair)) => pair,
+      Ok(Err(e)) => {
+        let _ = tokio::task::spawn_blocking(move || th.join()).await;
+        return Err(ServerError::internal(e));
+      }
+      Err(_) => {
+        let _ = tokio::task::spawn_blocking(move || th.join()).await;
+        return Err(ServerError::internal("server thread stopped"));
+      }
+    };
     *lock(&server.state.runtime) = Some((srv, sys, Some(th)));
     #[cfg(unix)]
     sock_cleanup.disarm();
+    if let Err(e) = server.register_in_ctx(ctx) {
+      server.close().await;
+      return Err(e);
+    }
     Ok(server)
   }
 
   pub fn new_in_memory(ctx: &Context, cfg: ServerConfig) -> Res<Self> {
     let p = cfg.port;
-    Self::create(
+    let server = Self::build_state(
       ctx, cfg, p, None, #[cfg(unix)]
       None,
-    )
+    );
+    server.register_in_ctx(ctx)?;
+    Ok(server)
   }
 
   pub fn port(&self) -> u16 {

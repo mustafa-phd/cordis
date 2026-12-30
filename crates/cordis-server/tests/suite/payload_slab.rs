@@ -895,7 +895,7 @@ async fn payload_slab_bounded_promote_backpressure_and_overflow_drop_reclaim() {
     conns
   }
 
-  // 1. Bounded Promote backpressure (> 64 off-thread promotes while worker is stalled)
+  // 1. Burst off-thread promotes (> 64 concurrent promotes while worker is stalled) must not emit spurious 503s.
   let conns_promote = open_pending_streams(&addr, 80, &captured, &captured_notify).await;
   let mut streams_promote: Vec<_> = captured.lock().unwrap().drain(..).collect();
 
@@ -917,7 +917,7 @@ async fn payload_slab_bounded_promote_backpressure_and_overflow_drop_reclaim() {
       backpressure_503 += 1;
     }
   }
-  assert!(backpressure_503 >= 16, "expected at least 16 bounded-bridge 503 backpressure errors, got {backpressure_503}");
+  assert_eq!(backpressure_503, 0, "burst off-thread promotes must not emit spurious 503s, got {backpressure_503}");
 
   drop(streams_promote);
   let _ = unpark_tx.send(());

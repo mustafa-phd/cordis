@@ -4,6 +4,7 @@ use crate::request::{IncomingBody, Request, payload_too_large};
 use crate::response::{FinalizedBody, HttpResponseData, ResponseTrailers};
 use crate::{Headers, NativeBytes, ServerError};
 use bytes::Bytes;
+use cordis_core::FastBuildHasher;
 use cordis_http::bytes_to_native;
 use futures_util::{Stream, StreamExt, future::Either};
 use ntex::http::body::{Body, SizedStream};
@@ -12,13 +13,13 @@ use ntex::http::{ConnectionType, HttpServiceConfig, KeepAlive, StatusCode, Versi
 use ntex::web::{self, HttpResponse};
 use ntex::{SharedCfg, time::Seconds};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 use std::thread::ThreadId;
 use std::{pin::Pin, rc::Rc};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
 type NtexBoxErr = Rc<dyn std::error::Error>;
 pub(super) enum ServerListener {
@@ -70,28 +71,13 @@ pub(super) fn run_ntex(
     }
   });
 }
-const PROMOTE_QUEUE_CAP: usize = 64;
-const DROP_QUEUE_CAP: usize = 256;
-struct PromoteCmd {
-  idx: u32,
-  generation: u64,
-  tx: mpsc::Sender<Res<NativeBytes>>,
+const SLAB_SHRINK_THRESHOLD: usize = 256;
+enum SlabCmd {
+  Promote { id: u64, tx: mpsc::Sender<Res<NativeBytes>> },
+  Drop(u64),
 }
 struct PayloadBridge {
-  promote_tx: mpsc::Sender<PromoteCmd>,
-  drop_tx: mpsc::Sender<(u32, u64)>,
-  drop_overflow: Arc<AtomicBool>,
-  drop_notify: Arc<Notify>,
-}
-impl PayloadBridge {
-  #[inline]
-  fn schedule_drop(&self, idx: u32, generation: u64, dropped_gen: &AtomicU64) {
-    dropped_gen.store(generation, Ordering::Release);
-    if let Err(mpsc::error::TrySendError::Full(_)) = self.drop_tx.try_send((idx, generation)) {
-      self.drop_overflow.store(true, Ordering::Release);
-      self.drop_notify.notify_one();
-    }
-  }
+  cmd_tx: mpsc::UnboundedSender<SlabCmd>,
 }
 struct PayloadEntry {
   pre: [Option<NativeBytes>; 2],
@@ -103,86 +89,53 @@ impl PayloadEntry {
     self.pre[0].take().or_else(|| self.pre[1].take())
   }
 }
-struct SlabSlot {
-  generation: u64,
-  dropped_gen: Arc<AtomicU64>,
-  entry: Option<PayloadEntry>,
-}
 struct PayloadSlab {
-  slots: Vec<SlabSlot>,
-  free: Vec<u32>,
-  next_gen: u64,
+  entries: HashMap<u64, PayloadEntry, FastBuildHasher>,
+  next_id: u64,
   bridge: Option<Arc<PayloadBridge>>,
 }
 impl PayloadSlab {
   fn new() -> Self {
-    Self { slots: Vec::new(), free: Vec::new(), next_gen: 1, bridge: None }
+    Self { entries: HashMap::with_hasher(FastBuildHasher::default()), next_id: 1, bridge: None }
   }
   #[inline]
   fn ensure_bridge(&mut self) -> Arc<PayloadBridge> {
-    if let Some(bridge) = self.bridge.as_ref().filter(|b| !b.promote_tx.is_closed()) {
+    if let Some(bridge) = self.bridge.as_ref().filter(|b| !b.cmd_tx.is_closed()) {
       return Arc::clone(bridge);
     }
-    let (promote_tx, mut promote_rx) = mpsc::channel::<PromoteCmd>(PROMOTE_QUEUE_CAP);
-    let (drop_tx, mut drop_rx) = mpsc::channel::<(u32, u64)>(DROP_QUEUE_CAP);
-    let (drop_overflow, drop_notify) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
-    let (ovf, ntf) = (Arc::clone(&drop_overflow), Arc::clone(&drop_notify));
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SlabCmd>();
     ntex::rt::spawn(async move {
-      loop {
-        if ovf.swap(false, Ordering::AcqRel) {
-          slab_sweep_dropped();
-        }
-        tokio::select! {
-          biased;
-          maybe_drop = drop_rx.recv() => match maybe_drop {
-            Some((idx, generation)) => slab_remove(idx, generation),
-            None => break,
+      while let Some(cmd) = cmd_rx.recv().await {
+        match cmd {
+          SlabCmd::Drop(id) => slab_remove(id),
+          SlabCmd::Promote { id, tx } => match slab_take(id) {
+            Some(entry) => {
+              ntex::rt::spawn(drain_promoted_payload(entry.pre, entry.payload, tx));
+            }
+            None => {
+              let _ = tx.try_send(Err(ServerError::internal("payload slab slot missing")));
+            }
           },
-          maybe_promote = promote_rx.recv() => match maybe_promote {
-            Some(PromoteCmd { idx, generation, tx }) => match slab_take(idx, generation) {
-              Some(entry) => {
-                ntex::rt::spawn(drain_promoted_payload(entry.pre, entry.payload, tx));
-              }
-              None => {
-                let _ = tx.try_send(Err(ServerError::internal("payload slab slot missing")));
-              }
-            },
-            None => break,
-          },
-          _ = ntf.notified() => {}
         }
       }
     });
-    let bridge = Arc::new(PayloadBridge { promote_tx, drop_tx, drop_overflow, drop_notify });
+    let bridge = Arc::new(PayloadBridge { cmd_tx });
     self.bridge = Some(Arc::clone(&bridge));
     bridge
   }
-  fn insert(&mut self, pre: [Option<NativeBytes>; 2], payload: ntex::http::Payload) -> (u32, u64, Arc<AtomicU64>, Arc<PayloadBridge>) {
+  fn insert(&mut self, pre: [Option<NativeBytes>; 2], payload: ntex::http::Payload) -> (u64, Arc<PayloadBridge>) {
     let bridge = self.ensure_bridge();
-    let generation = self.next_gen;
-    self.next_gen = self.next_gen.wrapping_add(1).max(1);
-    let entry = Some(PayloadEntry { pre, payload });
-    let (idx, dropped_gen) = if let Some(idx) = self.free.pop() {
-      let slot = &mut self.slots[idx as usize];
-      slot.generation = generation;
-      slot.dropped_gen.store(0, Ordering::Relaxed);
-      slot.entry = entry;
-      (idx, Arc::clone(&slot.dropped_gen))
-    } else {
-      let idx = u32::try_from(self.slots.len()).expect("payload slab capacity exceeded u32::MAX");
-      let dropped_gen = Arc::new(AtomicU64::new(0));
-      self.slots.push(SlabSlot { generation, dropped_gen: Arc::clone(&dropped_gen), entry });
-      (idx, dropped_gen)
-    };
-    (idx, generation, dropped_gen, bridge)
+    let id = self.next_id;
+    self.next_id = self.next_id.wrapping_add(1).max(1);
+    self.entries.insert(id, PayloadEntry { pre, payload });
+    (id, bridge)
   }
   #[inline]
-  fn release(&mut self, idx: u32) -> Option<PayloadEntry> {
-    let slot = &mut self.slots[idx as usize];
-    slot.generation = 0;
-    slot.dropped_gen.store(0, Ordering::Relaxed);
-    let old = slot.entry.take();
-    self.free.push(idx);
+  fn release(&mut self, id: u64) -> Option<PayloadEntry> {
+    let old = self.entries.remove(&id);
+    if self.entries.capacity() > SLAB_SHRINK_THRESHOLD && self.entries.len().saturating_mul(4) < self.entries.capacity() {
+      self.entries.shrink_to(self.entries.len().saturating_mul(2).max(64));
+    }
     old
   }
 }
@@ -194,30 +147,11 @@ thread_local! {
 fn current_thread_id() -> ThreadId {
   THIS_THREAD_ID.with(|&id| id)
 }
-fn slab_take(idx: u32, generation: u64) -> Option<PayloadEntry> {
-  PAYLOAD_SLAB.with(|cell| {
-    let mut slab = cell.borrow_mut();
-    slab.slots.get(idx as usize).is_some_and(|s| s.generation == generation).then(|| slab.release(idx)).flatten()
-  })
+fn slab_take(id: u64) -> Option<PayloadEntry> {
+  PAYLOAD_SLAB.with(|cell| cell.borrow_mut().release(id))
 }
-fn slab_remove(idx: u32, generation: u64) {
-  drop(slab_take(idx, generation));
-}
-fn slab_sweep_dropped() {
-  let mut dropped = Vec::new();
-  PAYLOAD_SLAB.with(|cell| {
-    let mut slab = cell.borrow_mut();
-    for idx in 0..slab.slots.len() {
-      let generation = slab.slots[idx].generation;
-      if generation != 0
-        && slab.slots[idx].dropped_gen.load(Ordering::Acquire) == generation
-        && let Some(entry) = slab.release(idx as u32)
-      {
-        dropped.push(entry);
-      }
-    }
-  });
-  drop(dropped);
+fn slab_remove(id: u64) {
+  drop(slab_take(id));
 }
 async fn drain_promoted_payload(pre: [Option<NativeBytes>; 2], mut payload: ntex::http::Payload, tx: mpsc::Sender<Res<NativeBytes>>) {
   for chunk in pre.into_iter().flatten() {
@@ -234,39 +168,30 @@ async fn drain_promoted_payload(pre: [Option<NativeBytes>; 2], mut payload: ntex
 }
 pub(crate) struct NtexPayloadHandle {
   owner: ThreadId,
-  idx: u32,
-  generation: u64,
-  dropped_gen: Arc<AtomicU64>,
+  id: u64,
   bridge: Arc<PayloadBridge>,
 }
 impl Drop for NtexPayloadHandle {
   fn drop(&mut self) {
-    let generation = std::mem::replace(&mut self.generation, 0);
-    if generation == 0 {
+    let id = std::mem::replace(&mut self.id, 0);
+    if id == 0 {
       return;
     }
     if current_thread_id() == self.owner {
-      slab_remove(self.idx, generation);
+      slab_remove(id);
     } else {
-      self.bridge.schedule_drop(self.idx, generation, &self.dropped_gen);
+      let _ = self.bridge.cmd_tx.send(SlabCmd::Drop(id));
     }
   }
 }
 impl NtexPayloadHandle {
   fn promote(&mut self) -> mpsc::Receiver<Res<NativeBytes>> {
-    let generation = std::mem::replace(&mut self.generation, 0);
+    let id = std::mem::replace(&mut self.id, 0);
     let (tx, rx) = mpsc::channel::<Res<NativeBytes>>(4);
-    if generation != 0 {
-      match self.bridge.promote_tx.try_send(PromoteCmd { idx: self.idx, generation, tx }) {
-        Ok(()) => {}
-        Err(mpsc::error::TrySendError::Full(PromoteCmd { tx, .. })) => {
-          self.bridge.schedule_drop(self.idx, generation, &self.dropped_gen);
-          let _ = tx.try_send(Err(ServerError::service_unavailable("payload worker command queue full")));
-        }
-        Err(mpsc::error::TrySendError::Closed(PromoteCmd { tx, .. })) => {
-          let _ = tx.try_send(Err(ServerError::internal("payload worker unavailable")));
-        }
-      }
+    if id != 0
+      && let Err(mpsc::error::SendError(SlabCmd::Promote { tx, .. })) = self.bridge.cmd_tx.send(SlabCmd::Promote { id, tx })
+    {
+      let _ = tx.try_send(Err(ServerError::internal("payload worker unavailable")));
     }
     rx
   }
@@ -296,10 +221,10 @@ impl SlabStreamState {
             *self = Self::Promoted(rx);
             continue;
           }
-          let (idx, generation) = (handle.idx, handle.generation);
+          let id = handle.id;
           let (poll_res, dropped) = PAYLOAD_SLAB.with(|cell| {
             let mut slab = cell.borrow_mut();
-            let Some(entry) = slab.slots.get_mut(idx as usize).filter(|s| s.generation == generation).and_then(|s| s.entry.as_mut()) else {
+            let Some(entry) = slab.entries.get_mut(&id) else {
               return (Poll::Ready(Some(Err(ServerError::internal("payload slab slot missing")))), None);
             };
             if let Some(chunk) = entry.take_pre() {
@@ -308,13 +233,13 @@ impl SlabStreamState {
             match Pin::new(&mut entry.payload).poll_next(cx) {
               Poll::Pending => (Poll::Pending, None),
               Poll::Ready(Some(Ok(chunk))) => (Poll::Ready(Some(Ok(chunk))), None),
-              Poll::Ready(Some(Err(e))) => (Poll::Ready(Some(Err(ServerError::internal(format!("payload read: {e}"))))), slab.release(idx)),
-              Poll::Ready(None) => (Poll::Ready(None), slab.release(idx)),
+              Poll::Ready(Some(Err(e))) => (Poll::Ready(Some(Err(ServerError::internal(format!("payload read: {e}"))))), slab.release(id)),
+              Poll::Ready(None) => (Poll::Ready(None), slab.release(id)),
             }
           });
           drop(dropped);
           if matches!(poll_res, Poll::Ready(None | Some(Err(_)))) {
-            handle.generation = 0;
+            handle.id = 0;
             *self = Self::Done;
           }
           return poll_res;
@@ -381,15 +306,8 @@ impl Future for SlabReadAll {
 }
 fn insert_slab_body(pre: [Option<NativeBytes>; 2], payload: ntex::http::Payload) -> IncomingBody {
   let owner = current_thread_id();
-  let need_sweep = PAYLOAD_SLAB.with(|cell| {
-    let slab = cell.borrow();
-    slab.free.is_empty() && slab.bridge.as_ref().is_some_and(|b| b.drop_overflow.swap(false, Ordering::AcqRel))
-  });
-  if need_sweep {
-    slab_sweep_dropped();
-  }
-  let (idx, generation, dropped_gen, bridge) = PAYLOAD_SLAB.with(|cell| cell.borrow_mut().insert(pre, payload));
-  IncomingBody::NtexSlabUnique(NtexPayloadHandle { owner, idx, generation, dropped_gen, bridge })
+  let (id, bridge) = PAYLOAD_SLAB.with(|cell| cell.borrow_mut().insert(pre, payload));
+  IncomingBody::NtexSlabUnique(NtexPayloadHandle { owner, id, bridge })
 }
 fn poll_ntex_body_eager(mut payload: ntex::http::Payload) -> IncomingBody {
   bail_if!(matches!(payload, ntex::http::Payload::None), IncomingBody::Empty);
@@ -417,7 +335,7 @@ async fn handle_ntex_request(state: Arc<ServerState>, snap: Arc<DispatchSnapshot
   type NoH2Trailers = fn(ntex::http::HeaderMap) -> Result<(), std::io::Error>;
   let version = nreq.version();
   let hbytes = if state.config.max_header_bytes > 0 { nreq.headers().iter().fold(0usize, |acc, (k, v)| acc.saturating_add(k.as_str().len() + v.as_bytes().len() + 4)) } else { 0 };
-  if let Some(early) = check_early_reject(&state, hbytes) {
+  if let Some(early) = check_early_reject(&state, hbytes, version != Version::HTTP_2) {
     return encode_ntex_response(early, version, None::<NoH2Trailers>);
   }
   let bad_req = || encode_ntex_response(early_response(400, b"Bad Request", version != Version::HTTP_2), version, None::<NoH2Trailers>);
@@ -605,6 +523,17 @@ where
   let mut b = HttpResponse::builder(status_code);
   resp.status_text.as_deref().filter(|&t| status_code.canonical_reason() != Some(t)).and_then(|t| REASONS.get(t)).map(|&reason| b.reason(reason));
   let close = resp.force_close || (resp.headers.contains_ntex(&header::CONNECTION) && resp.headers.get_all_iter("connection").any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close"))));
+  if version == Version::HTTP_2 {
+    if resp.headers.contains_ntex(&header::CONNECTION) {
+      let nominated: Vec<String> = resp.headers.get_all_iter("connection").flat_map(|v| v.split(',')).map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned).collect();
+      nominated.iter().for_each(|name| resp.headers.delete(name));
+      resp.headers.remove_ntex(&header::CONNECTION);
+    }
+    resp.headers.remove_ntex(&header::TRANSFER_ENCODING);
+    resp.headers.remove_ntex(&header::UPGRADE);
+    resp.headers.delete("keep-alive");
+    resp.headers.delete("proxy-connection");
+  }
   let mut r = if let Some(trailers) = trailers {
     resp.headers.remove_ntex(&header::CONTENT_LENGTH);
     if let Some(send) = h2_send {
