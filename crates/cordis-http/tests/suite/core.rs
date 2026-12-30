@@ -1233,7 +1233,7 @@ http_test!(invalid_per_request_overrides_match_full_validation_errors_exactly, {
     HttpConfig::new().retry(RetryConfig::new().delay(500).max_delay(100)),
     HttpConfig::new().retry(RetryConfig::new().delay(500)),
     HttpConfig::new().retry(RetryConfig::new().max_delay(5)),
-    HttpConfig::new().proxy(ProxyConfig::http("socks5://127.0.0.1:1080")),
+    HttpConfig::new().proxy(ProxyConfig::http("ftp://127.0.0.1:21")),
     HttpConfig::new().with_tls(HttpTlsConfig::new().with_client_identity(ClientIdentity::from_pem(Vec::new(), b"key".to_vec()))),
     HttpConfig::new().with_tls(HttpTlsConfig::new().with_custom_ca_pem(b"not-a-cert".to_vec())),
   ] {

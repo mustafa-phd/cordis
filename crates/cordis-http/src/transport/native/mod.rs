@@ -21,7 +21,7 @@ use crate::security::{cached_http_rustls_client_config, cached_http_rustls_clien
 #[cfg(feature = "tls")]
 use crate::settings::HttpVersionPolicy;
 use crate::settings::{DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, TcpKeepaliveConfig, validate_tcp_keepalive};
-use crate::{error::HttpError, url::sanitize_parsed_url};
+use crate::{error::HttpError, headers::HeaderReplay, url::sanitize_parsed_url};
 use cordis_core::AbortSignal;
 use ntex::io::IoConfig;
 use ntex::{SharedCfg, time::Millis};
@@ -43,7 +43,7 @@ fn join_handles(hs: Vec<JoinHandle<()>>) {
 
 #[allow(clippy::large_enum_variant)]
 enum WorkerCmd {
-  Fetch { url: Url, init: FetchInit, tls: TlsArg, tls_digest: Option<[u8; 32]>, reply: oneshot::Sender<Result<HttpResponse, HttpError>> },
+  Fetch { url: Url, init: FetchInit, header_replay: Option<HeaderReplay>, tls: TlsArg, tls_digest: Option<[u8; 32]>, reply: oneshot::Sender<Result<HttpResponse, HttpError>> },
   Shutdown,
 }
 
@@ -209,12 +209,12 @@ impl NtexHttpTransport {
                 }
               };
               match cmd {
-                WorkerCmd::Fetch { url, init, tls, tls_digest, reply } => {
+                WorkerCmd::Fetch { url, init, header_replay, tls, tls_digest, reply } => {
                   if !reply.is_closed() {
                     let env_cl = env.clone();
                     drop(ntex::rt::spawn(async move {
                       let _permit = permit;
-                      execute_fetch(env_cl, url, init, tls, tls_digest, reply).await;
+                      execute_fetch(env_cl, url, init, header_replay, tls, tls_digest, reply).await;
                     }));
                   }
                 }
@@ -259,8 +259,8 @@ impl Drop for NtexHttpTransport {
   }
 }
 
-impl HttpTransport for NtexHttpTransport {
-  fn fetch(&self, url: Url, init: FetchInit) -> FetchFuture {
+impl NtexHttpTransport {
+  pub(crate) fn fetch_with_replay(&self, url: Url, init: FetchInit, header_replay: Option<HeaderReplay>) -> FetchFuture {
     type PrepOk<'a> = (&'a [mpsc::Sender<WorkerCmd>], TlsArg, Option<[u8; 32]>);
     let prep = (|| -> Result<PrepOk<'_>, HttpError> {
       ensure!(!self.is_closed() && self.worker_count > 0, net_err(&init.method, url.as_str(), "transport closed"));
@@ -278,7 +278,7 @@ impl HttpTransport for NtexHttpTransport {
       #[cfg(not(feature = "tls"))]
       let (tls, tls_digest) = {
         ensure!(!url.scheme().eq_ignore_ascii_case("https"), HttpError::config_error("HTTPS requests require the `tls` feature"));
-        ensure!(!init.proxy.as_ref().is_some_and(|p| p.is_https), HttpError::config_error("HTTPS proxies require the `tls` feature"));
+        ensure!(!init.proxy.as_ref().is_some_and(|p| p.is_https()), HttpError::config_error("HTTPS proxies require the `tls` feature"));
         ensure!(init.tls.is_none(), HttpError::config_error("custom TLS configuration requires the `tls` feature"));
         ((), None)
       };
@@ -297,7 +297,7 @@ impl HttpTransport for NtexHttpTransport {
     } else {
       let mut h = self.worker_hasher.build_hasher();
       init.unix_socket.as_deref().into_iter().for_each(|p| p.hash(&mut h));
-      init.proxy.as_ref().into_iter().for_each(|p| ((p.is_https, p.port).hash(&mut h), crate::hash_ascii_lower(&p.host, &mut h)).1);
+      init.proxy.as_ref().into_iter().for_each(|p| ((p.scheme, p.port).hash(&mut h), crate::hash_ascii_lower(&p.host, &mut h)).1);
       crate::hash_ascii_lower(url.scheme(), &mut h);
       url.host_str().into_iter().for_each(|host| crate::hash_ascii_lower(host, &mut h));
       url.port_or_known_default().unwrap_or(0).hash(&mut h);
@@ -313,7 +313,7 @@ impl HttpTransport for NtexHttpTransport {
       let Some(s) = sig else { return timed.await };
       crate::select_either(timed, s.aborted_with_reason()).await.unwrap_or_else(|r| Err(HttpError::aborted(r)))
     }
-    match worker_tx.try_send(WorkerCmd::Fetch { url, init, tls, tls_digest, reply: tx }) {
+    match worker_tx.try_send(WorkerCmd::Fetch { url, init, header_replay, tls, tls_digest, reply: tx }) {
       Ok(()) => {
         if signal.is_none() && req_timeout.is_none() {
           Box::pin(async move { rx.await.unwrap_or_else(|_| Err(net_err("GET", "", "worker dropped reply"))) })
@@ -349,11 +349,20 @@ impl HttpTransport for NtexHttpTransport {
       Err(mpsc::error::TrySendError::Closed(WorkerCmd::Shutdown)) => Box::pin(async move { Err(net_err("GET", "", "worker unavailable")) }),
     }
   }
+}
+
+impl HttpTransport for NtexHttpTransport {
+  fn fetch(&self, url: Url, init: FetchInit) -> FetchFuture {
+    self.fetch_with_replay(url, init, None)
+  }
   fn close(&self) {
     join_handles(self.initiate_shutdown())
   }
   fn close_async(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
     let hs = self.initiate_shutdown();
     Box::pin(async move { drop(tokio::task::spawn_blocking(move || join_handles(hs)).await) })
+  }
+  fn as_any(&self) -> Option<&dyn std::any::Any> {
+    Some(self)
   }
 }

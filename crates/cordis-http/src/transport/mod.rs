@@ -53,6 +53,9 @@ pub trait HttpTransport: Send + Sync + 'static {
   fn close_async(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
     (self.close(), Box::pin(std::future::ready(()))).1
   }
+  fn as_any(&self) -> Option<&dyn std::any::Any> {
+    None
+  }
 }
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WasmStubTransport;

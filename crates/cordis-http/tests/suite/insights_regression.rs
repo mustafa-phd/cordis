@@ -65,7 +65,7 @@ fn proxy_url_fast_path_matches_url_parse_strictly() {
         let exp_host = cordis_http::normalize_hostname(u.host_str().expect("host"));
         let exp_port = u.port_or_known_default().unwrap_or(if exp_https { 443 } else { 80 });
         let exp_sanitized = cordis_http::sanitize_parsed_url(&u);
-        assert_eq!(rp.is_https, exp_https, "scheme mismatch for {raw:?}");
+        assert_eq!(rp.is_https(), exp_https, "scheme mismatch for {raw:?}");
         assert_eq!(rp.host, exp_host, "host mismatch for {raw:?}");
         assert_eq!(rp.port, exp_port, "port mismatch for {raw:?}");
         assert_eq!(rp.sanitized_url, exp_sanitized, "sanitized_url mismatch for {raw:?}");

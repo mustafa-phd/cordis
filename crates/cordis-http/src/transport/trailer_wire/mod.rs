@@ -32,6 +32,8 @@ const MAX_HEADER_SLOTS: usize = 1024;
 struct TrailerRegistryInner {
   pending: HashMap<u128, TrailersRx>,
   counter: Option<Arc<AtomicUsize>>,
+  seed: Option<[u8; 32]>,
+  seq: u64,
 }
 impl Drop for TrailerRegistryInner {
   fn drop(&mut self) {
@@ -47,14 +49,21 @@ impl Drop for TrailerRegistryInner {
 pub(super) struct TrailerRegistry(Rc<RefCell<TrailerRegistryInner>>);
 impl TrailerRegistry {
   pub(super) fn with_counter(counter: Arc<AtomicUsize>) -> Self {
-    Self(Rc::new(RefCell::new(TrailerRegistryInner { pending: HashMap::new(), counter: Some(counter) })))
+    let mut seed = [0u8; 32];
+    let seed = getrandom::fill(&mut seed).ok().map(|()| seed);
+    Self(Rc::new(RefCell::new(TrailerRegistryInner { pending: HashMap::new(), counter: Some(counter), seed, seq: 0 })))
   }
   pub(super) fn register(&self) -> Option<(u128, TrailersTx)> {
     let mut inner = self.0.borrow_mut();
-    let mut bytes = [0u8; 16];
+    let seed = inner.seed?;
+    let mut input = [0u8; 40];
+    input[..32].copy_from_slice(&seed);
     let id = loop {
-      getrandom::fill(&mut bytes).ok()?;
-      let c = u128::from_ne_bytes(bytes);
+      inner.seq = inner.seq.wrapping_add(1);
+      input[32..].copy_from_slice(&inner.seq.to_le_bytes());
+      let hash = cordis_integrity::blake3_hash(&input);
+      let b = hash.as_bytes();
+      let c = u128::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
       if c != 0 && !inner.pending.contains_key(&c) {
         break c;
       }
@@ -386,39 +395,57 @@ impl FilterLayer for TrailerWireFilter {
       let Some(mut src) = src_opt.take().filter(|b| !b.is_empty()) else { return };
       if matches!(inner.read.mode, ReadMode::Framing(H1Phase::Head))
         && inner.read.buf.is_empty()
-        && let Ok(httparse::Status::Complete((n, status, Ok(f)))) = parse_headers_grow(MAX_HEADER_SLOTS, |hdrs| {
+        && let Ok(httparse::Status::Complete((n, version, status, Ok(f)))) = parse_headers_grow(MAX_HEADER_SLOTS, |hdrs| {
           let mut resp = httparse::Response::new(hdrs);
           Ok(match resp.parse(&src)? {
             httparse::Status::Partial => httparse::Status::Partial,
-            httparse::Status::Complete(n) => httparse::Status::Complete((n, resp.code.unwrap_or(0), scan_h1_framing(resp.headers, false, true, None))),
+            httparse::Status::Complete(n) => httparse::Status::Complete((n, resp.version, resp.code.unwrap_or(0), scan_h1_framing(resp.headers, false, true, Some(INTERNAL_TRAILER_ID_HEADER)))),
           })
         })
-        && !f.chunked
+        && n <= MAX_HEAD_BYTES
         && status >= 200
-        && status != 101
       {
-        inner.read.clear_pending_trailer(&self.registry);
         let no_body = inner.head_queue.pop_front().unwrap_or(false) || status == 204 || status == 304;
-        if no_body || f.content_length == Some(0) {
-          if src.len() == n {
-            return move_read_bytes(src, dst);
-          }
-          dst.extend_from_slice(&src.split_to(n));
-        } else if let Some(body_len) = f.content_length {
-          let total = n.saturating_add(usize::try_from(body_len).unwrap_or(usize::MAX));
-          if src.len() <= total {
-            let rem = body_len - (src.len() - n) as u64;
-            move_read_bytes(src, dst);
-            if rem > 0 {
-              inner.read.mode = ReadMode::Framing(H1Phase::Body { rem, chunked: None });
+        if version == Some(1) && f.chunked && !no_body {
+          if let Some((id, tx)) = self.registry.register() {
+            if let Some(prev) = inner.read.pending_trailer_id.replace(id) {
+              self.registry.remove(prev);
             }
+            write_head_with_trailer_id(dst, &src[..n], id, f.has_spoof_header);
+            let _ = src.split_to(n);
+            inner.read.mode = ReadMode::Framing(H1Phase::ChunkSize(ChunkedReadTrailers { tx: Some(tx), headers: HttpHeaders::new(), count: 0, bytes: 0 }));
+            if src.is_empty() {
+              return;
+            }
+          } else {
+            inner.read.clear_pending_trailer(&self.registry);
+            move_read_bytes(src, dst);
+            inner.read.mode = ReadMode::Passthrough;
             return;
           }
-          dst.extend_from_slice(&src.split_to(total));
         } else {
-          move_read_bytes(src, dst);
-          inner.read.mode = ReadMode::Passthrough;
-          return;
+          inner.read.clear_pending_trailer(&self.registry);
+          if no_body || f.content_length == Some(0) {
+            if src.len() == n {
+              return move_read_bytes(src, dst);
+            }
+            dst.extend_from_slice(&src.split_to(n));
+          } else if let Some(body_len) = f.content_length {
+            let total = n.saturating_add(usize::try_from(body_len).unwrap_or(usize::MAX));
+            if src.len() <= total {
+              let rem = body_len - (src.len() - n) as u64;
+              move_read_bytes(src, dst);
+              if rem > 0 {
+                inner.read.mode = ReadMode::Framing(H1Phase::Body { rem, chunked: None });
+              }
+              return;
+            }
+            dst.extend_from_slice(&src.split_to(total));
+          } else {
+            move_read_bytes(src, dst);
+            inner.read.mode = ReadMode::Passthrough;
+            return;
+          }
         }
       }
       if let ReadMode::Framing(phase) = &mut inner.read.mode {

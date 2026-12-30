@@ -112,6 +112,7 @@ pub(super) fn move_read_bytes(src: NtexBytesMut, dst: &mut NtexBytesMut) {
 
 pub(super) trait WireBufs {
   fn src_is_empty(&self) -> bool;
+  fn src_front_slice(&self) -> Option<&[u8]>;
   fn refill_cursor(&mut self, cursor: &mut CursorBuf, max_len: usize) -> bool;
   fn emit_slice(&mut self, s: &[u8]);
   fn forward_src(&mut self, max_bytes: usize) -> usize;
@@ -122,6 +123,9 @@ pub(super) struct WriteBufs<'a>(pub(super) &'a mut BytePages, pub(super) &'a mut
 impl WireBufs for WriteBufs<'_> {
   fn src_is_empty(&self) -> bool {
     self.0.is_empty()
+  }
+  fn src_front_slice(&self) -> Option<&[u8]> {
+    self.0.iter().next().filter(|s| !s.is_empty())
   }
   fn refill_cursor(&mut self, cursor: &mut CursorBuf, max_len: usize) -> bool {
     let take = self.0.len().min(max_len.saturating_sub(cursor.len()));
@@ -153,6 +157,9 @@ pub(super) struct ReadBufs<'a>(pub(super) &'a mut NtexBytesMut, pub(super) &'a m
 impl WireBufs for ReadBufs<'_> {
   fn src_is_empty(&self) -> bool {
     self.0.is_empty()
+  }
+  fn src_front_slice(&self) -> Option<&[u8]> {
+    (!self.0.is_empty()).then_some(&self.0[..])
   }
   fn refill_cursor(&mut self, cursor: &mut CursorBuf, max_len: usize) -> bool {
     let take = self.0.len().min(max_len.saturating_sub(cursor.len()));
@@ -226,10 +233,85 @@ pub(super) trait H1FramingHooks<T, B: WireBufs, E> {
   fn on_framing_error(&mut self, err: H1FramingError, tr: Option<T>, io: &mut B) -> Result<bool, E>;
 }
 
+fn scan_chunked_run<T>(phase: &mut H1Phase<T>, data: &[u8], max_head: usize) -> (usize, Option<H1FramingError>) {
+  let mut pos = 0usize;
+  while pos < data.len() {
+    match phase {
+      H1Phase::ChunkSize(_) => match httparse::parse_chunk_size(&data[pos..]) {
+        Ok(httparse::Status::Complete((n, sz))) => {
+          pos += n;
+          if let Some(tr) = phase.take_chunked() {
+            *phase = if sz == 0 { H1Phase::ChunkTrailers(tr) } else { H1Phase::Body { rem: sz, chunked: Some(tr) } };
+          }
+          if sz == 0 {
+            break;
+          }
+        }
+        Ok(httparse::Status::Partial) if data.len() - pos <= max_head => break,
+        _ => return (pos, Some(H1FramingError::InvalidChunkSize)),
+      },
+      H1Phase::Body { rem, chunked: Some(_) } => {
+        let take = usize::try_from(*rem).unwrap_or(usize::MAX).min(data.len() - pos);
+        pos += take;
+        *rem -= take as u64;
+        if *rem == 0
+          && let Some(tr) = phase.take_chunked()
+        {
+          *phase = H1Phase::ChunkCrLf(tr);
+        }
+      }
+      H1Phase::ChunkCrLf(_) => {
+        if data.len() - pos < 2 {
+          break;
+        }
+        if &data[pos..pos + 2] != b"\r\n" {
+          return (pos, Some(H1FramingError::InvalidChunkCrLf));
+        }
+        pos += 2;
+        if let Some(tr) = phase.take_chunked() {
+          *phase = H1Phase::ChunkSize(tr);
+        }
+      }
+      _ => break,
+    }
+  }
+  (pos, None)
+}
+
 pub(super) fn drive_h1_framing<T, B: WireBufs, E, H: H1FramingHooks<T, B, E>>(phase: &mut H1Phase<T>, cursor: &mut CursorBuf, io: &mut B, hooks: &mut H) -> Result<bool, E> {
   let refill_cap = H::MAX_HEAD_BYTES.max(H::MAX_TRAILER_BYTES) + 1;
   loop {
     bail_if!(io.src_is_empty() && cursor.is_empty(), Ok(false));
+    if matches!(phase, H1Phase::ChunkSize(_) | H1Phase::ChunkCrLf(_) | H1Phase::Body { chunked: Some(_), .. }) {
+      let (consumed, err_kind) = if cursor.is_empty() {
+        if let Some(front) = io.src_front_slice() {
+          let (c, e) = scan_chunked_run(phase, front, H::MAX_HEAD_BYTES);
+          if c > 0 {
+            let _ = io.forward_src(c);
+          }
+          (c, e)
+        } else {
+          (0, None)
+        }
+      } else {
+        let (c, e) = scan_chunked_run(phase, cursor.as_slice(), H::MAX_HEAD_BYTES);
+        if c > 0 {
+          io.emit_slice(&cursor.as_slice()[..c]);
+          cursor.consume(c);
+        }
+        (c, e)
+      };
+      if let Some(err) = err_kind {
+        let tr = phase.take_chunked();
+        if hooks.on_framing_error(err, tr, io)? {
+          return (io.flush_all(cursor), Ok(true)).1;
+        }
+        continue;
+      }
+      if consumed > 0 {
+        continue;
+      }
+    }
     if let H1Phase::Body { rem, .. } = phase {
       let cap = usize::try_from(*rem).unwrap_or(usize::MAX);
       let take = if !cursor.is_empty() {
