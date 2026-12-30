@@ -28,16 +28,25 @@ impl BudgetKey {
   }
 }
 impl_key_lookup!(BudgetLookup, as_budget_ref, BudgetKey, BudgetKeyRef<'_>);
-pub(crate) struct RetryBudgetMap(Mutex<cordis_core::LruCache<BudgetKey, RetryBudget>>);
+const RETRY_BUDGET_SHARDS: usize = 16;
+const RETRY_BUDGET_CAPACITY: usize = 256;
+#[repr(align(64))]
+struct BudgetShard(Mutex<cordis_core::LruCache<BudgetKey, RetryBudget>>);
+pub(crate) struct RetryBudgetMap {
+  shards: [BudgetShard; RETRY_BUDGET_SHARDS],
+  hasher: std::collections::hash_map::RandomState,
+}
 impl Default for RetryBudgetMap {
   fn default() -> Self {
-    Self(Mutex::new(cordis_core::LruCache::with_capacity(256)))
+    let per_shard = (RETRY_BUDGET_CAPACITY / RETRY_BUDGET_SHARDS).max(1);
+    Self { shards: std::array::from_fn(|_| BudgetShard(Mutex::new(cordis_core::LruCache::with_capacity(per_shard)))), hasher: std::collections::hash_map::RandomState::new() }
   }
 }
 impl RetryBudgetMap {
   pub(crate) fn record(&self, host: &str, port: Option<u16>, cfg: RetryBudgetConfig, withdraw: bool) -> bool {
     let key_ref = BudgetKeyRef(crate::AsciiStr(host), port);
-    let Ok(mut guard) = self.0.lock() else { return true };
+    let idx = (std::hash::BuildHasher::hash_one(&self.hasher, key_ref) as usize) & (RETRY_BUDGET_SHARDS - 1);
+    let Ok(mut guard) = self.shards[idx].0.lock() else { return true };
     let apply = |b: &mut RetryBudget| if withdraw { b.withdraw() } else { (b.advance(), b.cur.0 = b.cur.0.saturating_add(b.deposit_tokens), true).2 };
     if let Some(b) = guard.get_mut(&key_ref as &dyn BudgetLookup).filter(|b| b.config == cfg) {
       return apply(b);

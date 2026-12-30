@@ -1420,3 +1420,152 @@ async fn ipv6_special_purpose_ranges_blocked_in_outbound_requests_dns_and_redire
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+#[test]
+fn tls_cache_concurrent_lock_free_hits_and_cached_native_roots() {
+  use cordis_http::{
+    HttpTlsConfig, HttpVersionPolicy, build_rustls_client_config, cached_http_rustls_client_config_for_version, validated_tls_cache_builds, validated_tls_cache_hits, validated_tls_cache_len,
+  };
+  use std::sync::{Arc, Barrier};
+  use std::thread;
+
+  let _tls_guard = crate::common::tls_cache_read_guard_blocking();
+
+  // 1. 8-thread concurrent hits on shared and distinct configs preserve Arc::ptr_eq and exact hit accounting.
+  let shared_cfg = HttpTlsConfig::new().with_session_cache_capacity(9_100);
+  let (expected_shared, shared_dig) = cached_http_rustls_client_config_for_version(&shared_cfg, HttpVersionPolicy::Auto).unwrap();
+  let distinct_cfgs: Vec<_> = (0..8usize).map(|i| HttpTlsConfig::new().with_session_cache_capacity(9_101 + i)).collect();
+  let expected_distinct: Vec<_> = distinct_cfgs.iter().map(|c| cached_http_rustls_client_config_for_version(c, HttpVersionPolicy::Http1Only).unwrap()).collect();
+
+  let builds_before = validated_tls_cache_builds();
+  let hits_before = validated_tls_cache_hits();
+  let per_thread = 512u64;
+  let barrier = Arc::new(Barrier::new(8));
+  thread::scope(|s| {
+    for tid in 0..8usize {
+      let b = Arc::clone(&barrier);
+      let sc = shared_cfg.clone();
+      let dc = distinct_cfgs[tid].clone();
+      let exp_s = Arc::clone(&expected_shared);
+      let (exp_d, exp_d_dig) = (Arc::clone(&expected_distinct[tid].0), expected_distinct[tid].1);
+      s.spawn(move || {
+        b.wait();
+        for _ in 0..per_thread {
+          let (got_s, got_s_dig) = cached_http_rustls_client_config_for_version(&sc, HttpVersionPolicy::Auto).unwrap();
+          assert_eq!(got_s_dig, shared_dig);
+          assert!(Arc::ptr_eq(&got_s, &exp_s));
+
+          let (got_d, got_d_dig) = cached_http_rustls_client_config_for_version(&dc, HttpVersionPolicy::Http1Only).unwrap();
+          assert_eq!(got_d_dig, exp_d_dig);
+          assert!(Arc::ptr_eq(&got_d, &exp_d));
+        }
+      });
+    }
+  });
+  assert_eq!(validated_tls_cache_builds(), builds_before, "warm concurrent lookups must not trigger rebuilds");
+  assert!(validated_tls_cache_hits() >= hits_before + 8 * per_thread * 2, "striped hit counter must record every concurrent hit");
+  assert!(validated_tls_cache_len() >= 9);
+
+  // 2. Native OS root certificates are cached across repeated non-default TLS config misses and combinations.
+  let native_and_webpki = HttpTlsConfig::new().with_native_roots(true).with_webpki_roots(true).with_session_cache_capacity(9_200);
+  let native_and_webpki_2 = HttpTlsConfig::new().with_native_roots(true).with_webpki_roots(true).with_session_cache_capacity(9_201);
+  let (c1, d1) = cached_http_rustls_client_config_for_version(&native_and_webpki, HttpVersionPolicy::Auto).unwrap();
+  let (c2, d2) = cached_http_rustls_client_config_for_version(&native_and_webpki_2, HttpVersionPolicy::Auto).unwrap();
+  assert_ne!(d1, d2);
+  assert!(!Arc::ptr_eq(&c1, &c2));
+  assert_eq!(c1.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+  assert_eq!(c2.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+
+  // Native roots combined with custom CA PEM cert succeeds without re-loading OS roots.
+  let native_with_custom = HttpTlsConfig::new().with_native_roots(true).with_webpki_roots(false).with_custom_ca_pem(crate::common::tls_pki::TEST_CA_CERT_PEM.as_bytes().to_vec());
+  let custom_cfg = build_rustls_client_config(&native_with_custom, vec![b"http/1.1".to_vec()]).unwrap();
+  assert_eq!(custom_cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn retry_budget_sharded_concurrent_hosts_isolation_and_case_folding() {
+  use cordis_core::Context;
+  use cordis_http::{FetchFuture, FetchInit, Http, HttpConfig, HttpResponse, HttpTransport, RetryBudgetConfig, RetryConfig};
+  use std::sync::{
+    Arc, Barrier,
+    atomic::{AtomicUsize, Ordering},
+  };
+  use std::thread;
+
+  struct StatusByPathTransport {
+    calls: Arc<AtomicUsize>,
+  }
+  impl HttpTransport for StatusByPathTransport {
+    fn fetch(&self, url: Url, _init: FetchInit) -> FetchFuture {
+      self.calls.fetch_add(1, Ordering::Relaxed);
+      let status = if url.path().starts_with("/fail") { 503 } else { 200 };
+      Box::pin(async move { Ok(HttpResponse::new(status, if status == 200 { "OK" } else { "Service Unavailable" }, "")) })
+    }
+  }
+
+  let calls = Arc::new(AtomicUsize::new(0));
+  let ctx = Context::new();
+  // Reserve = min_retries_per_sec(1) * ttl_ms(1_000) / 1000 = 1 retry token per host, zero deposit ratio.
+  let budget = RetryBudgetConfig::new().ttl_ms(1_000).min_retries_per_sec(1).retry_ratio(0.0);
+  let retry = RetryConfig::new().max_retries(2).delay(0).max_delay(0).jitter(false).budget(budget);
+  let http = Http::register_with_transport(&ctx, HttpConfig::new().retry(retry), Arc::new(StatusByPathTransport { calls: Arc::clone(&calls) })).unwrap();
+
+  // 1. Case-insensitive host folding: uppercase and lowercase hostnames must share the exact same shard and bucket.
+  let c0 = calls.load(Ordering::Relaxed);
+  let r1 = http.get("https://BUDGET-CASE.example.com/fail").send().await.unwrap();
+  assert_eq!(r1.status, 503);
+  // 1 initial attempt + 1 allowed retry (budget reserve = 1) = 2 calls.
+  assert_eq!(calls.load(Ordering::Relaxed) - c0, 2);
+
+  let c1 = calls.load(Ordering::Relaxed);
+  let r2 = http.get("https://budget-case.example.com/fail").send().await.unwrap();
+  assert_eq!(r2.status, 503);
+  // Same host (lowercase) sees the exhausted budget -> 1 initial attempt + 0 retries = 1 call.
+  assert_eq!(calls.load(Ordering::Relaxed) - c1, 1);
+
+  // 2. Host isolation: a distinct host still has its own full reserve budget.
+  let c2 = calls.load(Ordering::Relaxed);
+  let r3 = http.get("https://other-host.example.com/fail").send().await.unwrap();
+  assert_eq!(r3.status, 503);
+  assert_eq!(calls.load(Ordering::Relaxed) - c2, 2);
+
+  // 3. 8-thread concurrent access across 24 distinct hosts (exceeding 16 shards).
+  let conc_calls = Arc::new(AtomicUsize::new(0));
+  let ctx_c = Context::new();
+  let http_c = Http::register_with_transport(
+    &ctx_c,
+    HttpConfig::new().retry(RetryConfig::new().max_retries(1).delay(0).max_delay(0).jitter(false).budget(RetryBudgetConfig::new().ttl_ms(10_000).min_retries_per_sec(1).retry_ratio(0.2))),
+    Arc::new(StatusByPathTransport { calls: Arc::clone(&conc_calls) }),
+  )
+  .unwrap();
+
+  let barrier = Arc::new(Barrier::new(8));
+  thread::scope(|s| {
+    for tid in 0..8usize {
+      let b = Arc::clone(&barrier);
+      let client = http_c.clone();
+      s.spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        b.wait();
+        rt.block_on(async {
+          for h in 0..3usize {
+            let host_id = tid * 3 + h;
+            let ok_url = format!("https://shard-host-{host_id}.example.com/ok");
+            let fail_url = format!("https://shard-host-{host_id}.example.com/fail");
+            for _ in 0..10 {
+              assert_eq!(client.get(&ok_url).send().await.unwrap().status, 200);
+            }
+            assert_eq!(client.get(&fail_url).send().await.unwrap().status, 503);
+          }
+        });
+      });
+    }
+  });
+  // 24 hosts * (10 ok calls + 2 fail calls with 1 retry each) = 288 calls total.
+  assert_eq!(conc_calls.load(Ordering::Relaxed), 24 * 12);
+
+  ctx.fiber().dispose().await.unwrap();
+  ctx_c.fiber().dispose().await.unwrap();
+}
