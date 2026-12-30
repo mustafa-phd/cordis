@@ -1,7 +1,7 @@
 mod outbound;
 
+pub(super) use crate::dot_suffixes;
 pub use outbound::OutboundHostMatcher;
-pub(super) use outbound::dot_suffixes;
 
 use crate::{error::WasmHostError, manifest::WasmPluginManifest};
 use std::{

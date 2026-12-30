@@ -130,7 +130,6 @@ mod client;
 pub mod codec;
 mod error;
 mod headers;
-mod lru;
 pub mod multipart;
 mod proxy;
 mod retry;

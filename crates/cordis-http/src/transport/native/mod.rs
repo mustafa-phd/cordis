@@ -14,7 +14,6 @@ use super::proxy_wire::TlsArg;
 use super::trailer_wire::TrailerRegistry;
 use super::{FetchFuture, FetchInit, HttpTransport};
 use crate::body::HttpResponse;
-use crate::lru::LruCache;
 use crate::security::{DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, HttpTlsConfig, SsrfDnsCache};
 #[cfg(feature = "tls")]
 use crate::security::{cached_http_rustls_client_config, cached_http_rustls_client_config_for_version, validated_tls_cache_builds, validated_tls_cache_hits, validated_tls_cache_len};
@@ -23,6 +22,7 @@ use crate::settings::HttpVersionPolicy;
 use crate::settings::{DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, TcpKeepaliveConfig, validate_tcp_keepalive};
 use crate::{error::HttpError, headers::HeaderReplay, url::sanitize_parsed_url};
 use cordis_core::AbortSignal;
+use cordis_core::LruCache;
 use ntex::io::IoConfig;
 use ntex::{SharedCfg, time::Millis};
 #[cfg(feature = "tls")]

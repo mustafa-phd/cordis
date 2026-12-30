@@ -226,7 +226,8 @@ pub use native::*;
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 mod native {
   use super::{ClientIdentity, HttpTlsConfig, TlsVersion};
-  use crate::{error::HttpError, lru::LruCache, settings::HttpVersionPolicy};
+  use crate::{error::HttpError, settings::HttpVersionPolicy};
+  use cordis_core::LruCache;
   use rustls::{
     ClientConfig, NamedGroup, RootCertStore, client::ClientConfig as RustlsClientConfig, client::ClientSessionMemoryCache, crypto::CryptoProvider, pki_types::CertificateDer, pki_types::PrivateKeyDer,
     pki_types::pem::PemObject,

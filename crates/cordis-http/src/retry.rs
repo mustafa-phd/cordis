@@ -28,10 +28,10 @@ impl BudgetKey {
   }
 }
 impl_key_lookup!(BudgetLookup, as_budget_ref, BudgetKey, BudgetKeyRef<'_>);
-pub(crate) struct RetryBudgetMap(Mutex<crate::lru::LruCache<BudgetKey, RetryBudget>>);
+pub(crate) struct RetryBudgetMap(Mutex<cordis_core::LruCache<BudgetKey, RetryBudget>>);
 impl Default for RetryBudgetMap {
   fn default() -> Self {
-    Self(Mutex::new(crate::lru::LruCache::with_capacity(256)))
+    Self(Mutex::new(cordis_core::LruCache::with_capacity(256)))
   }
 }
 impl RetryBudgetMap {

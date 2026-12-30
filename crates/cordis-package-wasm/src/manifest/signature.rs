@@ -234,7 +234,7 @@ pub(crate) fn verified_sig_cache_key(env: &WasmSignedEnvelope) -> VerifiedSigCac
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn verify_wasm_envelope_cached_with_precomputed_digest(
   store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest_name: Option<&str>, expected_manifest_digest: Option<Blake3Hash>,
-  sig_cache: &std::sync::Mutex<crate::lru::LruCache<VerifiedSigCacheKey, ()>>,
+  sig_cache: &std::sync::Mutex<cordis_core::LruCache<VerifiedSigCacheKey, ()>>,
 ) -> Result<VerifiedWasmArtifact, WasmHostError> {
   verify_wasm_envelope_with_precomputed_digest_at(
     store,
@@ -276,7 +276,7 @@ struct ExpectedWasmArtifact<'a> {
 }
 fn verify_wasm_envelope_with_precomputed_digest_at(
   store: &TrustStore, env: &WasmSignedEnvelope, expected: ExpectedWasmArtifact<'_>, now_unix_secs: u64,
-  #[cfg(not(target_arch = "wasm32"))] sig_cache: Option<&std::sync::Mutex<crate::lru::LruCache<VerifiedSigCacheKey, ()>>>, #[cfg(target_arch = "wasm32")] _sig_cache: Option<&()>,
+  #[cfg(not(target_arch = "wasm32"))] sig_cache: Option<&std::sync::Mutex<cordis_core::LruCache<VerifiedSigCacheKey, ()>>>, #[cfg(target_arch = "wasm32")] _sig_cache: Option<&()>,
 ) -> Result<VerifiedWasmArtifact, WasmHostError> {
   if env.version != WASM_SIGNATURE_ENVELOPE_VERSION {
     return Err(sig_err(format!("unsupported signature envelope version {} (expected {WASM_SIGNATURE_ENVELOPE_VERSION})", env.version)));

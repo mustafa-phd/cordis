@@ -350,6 +350,16 @@ impl PostcardWalBackend {
   }
 }
 
+macro_rules! est_mutation_bytes {
+  ($ty:ident, $m:expr) => {
+    match $m {
+      $ty::Put { store, key, value, .. } => store.len().saturating_add(key.len()).saturating_add(value.len()).saturating_add(32),
+      $ty::Delete { store, key, .. } => store.len().saturating_add(key.len()).saturating_add(24),
+      $ty::Batch { store, ops } => store.len().saturating_add(ops.len().saturating_mul(64)).saturating_add(32),
+    }
+  };
+}
+
 impl KvBackend for PostcardWalBackend {
   fn load(&self) -> Result<KvLoadedState, String> {
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -521,20 +531,10 @@ impl KvBackend for PostcardWalBackend {
     Ok(replay.into_loaded_state())
   }
   fn apply(&self, mutation: &KvMutation) -> Result<(), String> {
-    let est = match mutation {
-      KvMutation::Put { store, key, value, .. } => store.len().saturating_add(key.len()).saturating_add(value.len()).saturating_add(32),
-      KvMutation::Delete { store, key, .. } => store.len().saturating_add(key.len()).saturating_add(24),
-      KvMutation::Batch { store, ops } => store.len().saturating_add(ops.len().saturating_mul(64)).saturating_add(32),
-    };
-    self.apply_serializable(mutation, est)
+    self.apply_serializable(mutation, est_mutation_bytes!(KvMutation, mutation))
   }
   fn apply_ref(&self, mutation: KvMutationRef<'_>) -> Result<(), String> {
-    let est = match mutation {
-      KvMutationRef::Put { store, key, value, .. } => store.len().saturating_add(key.len()).saturating_add(value.len()).saturating_add(32),
-      KvMutationRef::Delete { store, key, .. } => store.len().saturating_add(key.len()).saturating_add(24),
-      KvMutationRef::Batch { store, ops } => store.len().saturating_add(ops.len().saturating_mul(64)).saturating_add(32),
-    };
-    self.apply_serializable(&mutation, est)
+    self.apply_serializable(&mutation, est_mutation_bytes!(KvMutationRef, mutation))
   }
   fn needs_compaction(&self) -> bool {
     if !self.needs_compact.load(Ordering::Acquire) || self.compacting.load(Ordering::Acquire) {

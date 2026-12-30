@@ -20,12 +20,14 @@ mod abort;
 pub(crate) mod chain;
 mod collections;
 mod error;
+mod lru;
 
 pub(crate) use abort::wait_with;
 pub use abort::{AbortController, AbortSignal, AbortSubscription};
 pub(crate) use collections::{CachePadded, DirtyKeys, EffectLabel, IdPath, RealmMap, SingleOrMap, SmallArcMap, hash_str_const};
 pub use collections::{FastBuildHasher, FastHasher, FastMap, FastSet};
 pub use error::{AggregateError, CoreError};
+pub use lru::LruCache;
 
 pub mod lock {
   use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};

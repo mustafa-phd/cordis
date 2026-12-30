@@ -304,10 +304,6 @@ pub(crate) fn normalize_dns_host_entry(host: &str) -> Option<String> {
   Some(trimmed.to_ascii_lowercase())
 }
 
-fn dns_dot_suffixes(host: &str) -> impl Iterator<Item = &str> {
-  host.match_indices('.').map(|(i, _)| &host[i + 1..]).filter(|s| !s.is_empty())
-}
-
 fn clamp_socket_addr_rules(req: &BTreeSet<String>, ceiling: &BTreeSet<String>, max: usize) -> BTreeSet<String> {
   let mut out = BTreeSet::new();
   if max == 0 || req.is_empty() || ceiling.is_empty() {
@@ -357,14 +353,14 @@ fn clamp_dns_hosts(req: &BTreeSet<String>, ceiling: &BTreeSet<String>, max: usiz
       continue;
     };
     if let Some(req_suffix) = norm.strip_prefix("*.") {
-      if ceiling_wild.contains(req_suffix) || dns_dot_suffixes(req_suffix).any(|s| ceiling_wild.contains(s)) {
+      if ceiling_wild.contains(req_suffix) || crate::dot_suffixes(req_suffix).any(|s| ceiling_wild.contains(s)) {
         out.insert(norm);
       } else {
         for c_wild in &ceiling_wild {
           if out.len() >= max {
             break;
           }
-          if dns_dot_suffixes(c_wild).any(|s| s == req_suffix) {
+          if crate::dot_suffixes(c_wild).any(|s| s == req_suffix) {
             out.insert(format!("*.{c_wild}"));
           }
         }
@@ -372,12 +368,12 @@ fn clamp_dns_hosts(req: &BTreeSet<String>, ceiling: &BTreeSet<String>, max: usiz
           if out.len() >= max {
             break;
           }
-          if dns_dot_suffixes(c_exact).any(|s| s == req_suffix) {
+          if crate::dot_suffixes(c_exact).any(|s| s == req_suffix) {
             out.insert(c_exact.clone());
           }
         }
       }
-    } else if ceiling_exact.contains(&norm) || dns_dot_suffixes(&norm).any(|s| ceiling_wild.contains(s)) {
+    } else if ceiling_exact.contains(&norm) || crate::dot_suffixes(&norm).any(|s| ceiling_wild.contains(s)) {
       out.insert(norm);
     }
   }

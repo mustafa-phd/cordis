@@ -17,8 +17,6 @@ pub mod bridges;
 pub mod error;
 #[cfg(feature = "host")]
 pub mod limits;
-#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
-pub(crate) mod lru;
 #[cfg(feature = "host")]
 pub mod manifest;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
@@ -34,6 +32,10 @@ pub use cordis_fs::safe_open;
 pub use wire::HostLogLevel;
 pub use wire::config::WireConfigValue;
 pub use wire::services::server::{HttpRequestBodyCloseRequest, HttpRequestBodyCloseResponse, HttpRequestBodyReadRequest, HttpRequestBodyReadResponse, HttpStreamingRequestEnvelope};
+#[cfg(feature = "host")]
+pub(crate) fn dot_suffixes(host: &str) -> impl Iterator<Item = &str> {
+  host.match_indices('.').map(|(i, _)| &host[i + 1..]).filter(|s| !s.is_empty())
+}
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 pub(crate) fn normalize_confined_rel(raw_rel: &std::path::Path, path: &std::path::Path, root: &std::path::Path, kind: &str, root_label: &str) -> Result<std::path::PathBuf, WasmHostError> {
   let rel = cordis_fs::normalize_confined_rel_path(raw_rel).ok_or_else(|| WasmHostError::CapabilityDenied(format!("wasm {kind} path {} escapes {root_label} {}", path.display(), root.display())))?;
