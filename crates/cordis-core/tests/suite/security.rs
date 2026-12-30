@@ -1274,7 +1274,10 @@ async fn wave39a_traced_dispatch_reports_filter_by_caller_ancestry_on_context_an
   assert!(other_root.fiber_context(&fiber_a).is_none());
   assert!(root.with_child_scope().fiber_context(&fiber_a).is_none());
   assert!(root.isolate_named("sec-iso", Some(cordis_core::RealmId::new())).fiber_context(&fiber_a).is_none());
-  assert!(root.with_child_scope().on::<SecSync, _>(|_| Ok(()), EventOptions::default().with_global(true)).is_err());
+  assert!(matches!(
+    root.with_child_scope().on::<SecSync, _>(|_| Ok(()), EventOptions::default().with_global(true)),
+    Err(CoreError::Custom(ref msg)) if msg.contains("global event listener")
+  ));
 
   let a_ctx = a_slot.lock().unwrap().clone().unwrap();
   let b_ctx = b_slot.lock().unwrap().clone().unwrap();

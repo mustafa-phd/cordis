@@ -2384,7 +2384,8 @@ async fn fs_nested_uncreated_fs_root_allows_writes_and_blocks_escapes() {
   let rd_raw = mem_svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "sub/dir/hello.txt".into() }).unwrap()).await.unwrap();
   let rd: ReadFileResponse = cordis_package_wasm::decode_postcard(&rd_raw).unwrap();
   assert_eq!(rd.data, b"nested-mem");
-  assert!(mem_svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "../../../escape.txt".into(), data: b"no".to_vec() }).unwrap()).await.is_err());
+  let mem_err = mem_svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "../../../escape.txt".into(), data: b"no".to_vec() }).unwrap()).await.unwrap_err();
+  assert!(mem_err.contains("escapes") || mem_err.contains("denied"), "expected MemoryFs escape denial, got: {mem_err}");
 
   // 2. LocalFs with multi-segment uncreated fs_root (write_file + write_stream + escape denial).
   let tmp = TempDir::new("wasm-fs-nested-uncreated-root");
@@ -2409,7 +2410,8 @@ async fn fs_nested_uncreated_fs_root_allows_writes_and_blocks_escapes() {
   let lrd: ReadFileResponse = cordis_package_wasm::decode_postcard(&lrd_raw).unwrap();
   assert_eq!(lrd.data, b"stream-ok");
   assert_eq!(std::fs::read(tmp.path().join("plugins/nested/deep/data/a.txt")).unwrap(), b"nested-local");
-  assert!(local_svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "../sibling.txt".into(), data: b"no".to_vec() }).unwrap()).await.is_err());
+  let local_err = local_svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "../sibling.txt".into(), data: b"no".to_vec() }).unwrap()).await.unwrap_err();
+  assert!(local_err.contains("escapes") || local_err.contains("denied"), "expected LocalFs escape denial, got: {local_err}");
 
   // 3. On Unix, a symlink at an intermediate segment of fs_root pointing outside the base root must still be denied.
   #[cfg(unix)]

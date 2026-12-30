@@ -159,7 +159,10 @@ async fn unix_socket_validation_and_schema() {
   }
   for bad_mode in [-1, 0o1000, 0o4600, 0o10000] {
     let bad = ConfigValue::object(vec![("unix_socket_mode".into(), ConfigValue::Int(bad_mode))]);
-    assert!(schema.validate(&bad).is_err(), "mode {bad_mode:o} should fail schema validation");
+    let err = schema.validate(&bad).expect_err(&format!("mode {bad_mode:o} should fail schema validation"));
+    assert_eq!(err.path, "$.unix_socket_mode", "mode {bad_mode:o} unexpected error path: {err}");
+    let bound = if bad_mode < 0 { "below the minimum" } else { "above the maximum" };
+    assert!(err.message.contains(bound), "mode {bad_mode:o} unexpected error message: {err}");
   }
 
   let cfg = ServerConfig::default().with_unix_socket("/tmp/app.sock").with_unix_socket_mode(0o660);

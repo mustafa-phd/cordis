@@ -10,7 +10,7 @@ use cordis_template::{
 };
 
 use crate::{
-  assert_cache_err, assert_cancelled, call_path, collect_stream, compile, insert_templates, no_nonce_opts, props, register_templates, scoped_service, start_template_service,
+  assert_cache_err, assert_cancelled, assert_parse_err, call_path, collect_stream, compile, insert_templates, no_nonce_opts, props, register_templates, scoped_service, start_template_service,
   start_template_service_with_config,
 };
 
@@ -3787,10 +3787,12 @@ async fn scoped_postcard_host_fns_isolate_namespaces_shadow_global_and_cleanup_o
   svc.register_template("a/cross.cordis", "<p>{only_b()}</p>").unwrap();
 
   // Duplicate within same canonical namespace (including non-canonical spelling) is rejected; invalid namespaces are rejected.
-  assert!(svc.try_register_scoped_postcard_host_fn("foo/./bar", "fmt", 1024, |_| Ok(Vec::new())).is_err());
-  assert!(svc.try_register_scoped_postcard_host_fn("", "fmt", 1024, |_| Ok(Vec::new())).is_err());
-  assert!(svc.try_register_scoped_postcard_host_fn("../escape", "fmt", 1024, |_| Ok(Vec::new())).is_err());
-  assert!(svc.try_register_scoped_postcard_host_fn("/abs", "fmt", 1024, |_| Ok(Vec::new())).is_err());
+  let dup_err = svc.try_register_scoped_postcard_host_fn("foo/./bar", "fmt", 1024, |_| Ok(Vec::new())).unwrap_err();
+  assert!(dup_err.contains("already registered"), "unexpected duplicate namespace error: {dup_err}");
+  for bad_ns in ["", "../escape", "/abs"] {
+    let err = svc.try_register_scoped_postcard_host_fn(bad_ns, "fmt", 1024, |_| Ok(Vec::new())).unwrap_err();
+    assert!(err.contains("invalid template namespace"), "unexpected error for `{bad_ns}`: {err}");
+  }
 
   // Each namespace invokes its own `fmt()` (shadowing global `fmt`) and falls back to `global_only()`.
   for ns in namespaces {
@@ -3952,7 +3954,7 @@ async fn wave43a_vm_budget_enforced_on_postcard_host_and_slot_props() {
 #[test]
 fn wave43b_csp_nonce_compile_ops_dollar_nonce_and_service_render() {
   use cordis_ssr::{NoncePolicy, RenderOptions};
-  use cordis_template::{CompiledTemplate, TemplateCompiler, render_to_string};
+  use cordis_template::{CompiledTemplate, render_to_string};
 
   let src = concat!(
     "---\nconst fm_n = $nonce\n---\n", "<style>.a{color:red}</style>", "<script>boot()</script>", "<script type=\"module\">mod()</script>", "<script nonce=\"custom\">keep()</script>",
@@ -4005,8 +4007,8 @@ fn wave43b_csp_nonce_compile_ops_dollar_nonce_and_service_render() {
   }
 
   // 3. $nonce is read-only and cannot be bound in frontmatter or #each.
-  assert!(TemplateCompiler::new().compile("---\nconst $nonce = \"x\"\n---\n<p>{$nonce}</p>").is_err());
-  assert!(TemplateCompiler::new().compile("{#each items as $nonce}<p>{$nonce}</p>{/each}").is_err());
+  assert_parse_err("---\nconst $nonce = \"x\"\n---\n<p>{$nonce}</p>", "expected `const name = expr`");
+  assert_parse_err("{#each items as $nonce}<p>{$nonce}</p>{/each}", "invalid loop item variable `$nonce`");
 
   // 4. Plain TemplateService::render() without bootstrap mints a fresh per-request nonce on every call.
   let plain = TemplateService::new();
