@@ -203,9 +203,12 @@ pub(crate) fn map_ssr_err(e: SsrError) -> TemplateError {
 }
 pub(crate) fn render_raw_via_ssr_sync(html: String, flags: TemplateChunkFlags, opts: &RenderOptions) -> Result<String, TemplateError> {
   let node = if html.is_empty() { Html::Empty } else { typed_chunk(html, flags) };
-  futures_util::FutureExt::now_or_never(render_to_string_with_options(node, opts))
+  let rendered = futures_util::FutureExt::now_or_never(render_to_string_with_options(node, opts))
     .ok_or_else(|| TemplateError::Render("synchronous SSR render unexpectedly yielded pending".into()))?
-    .map_err(map_ssr_err)
+    .map_err(map_ssr_err)?;
+  opts.notify_shell_ready();
+  opts.notify_all_ready();
+  Ok(rendered)
 }
 #[inline(always)]
 pub(crate) fn can_bypass_ssr(opts: &RenderOptions, emit_bootstrap: bool) -> bool {
@@ -371,7 +374,10 @@ pub(crate) async fn finish_html_with_head(html: String, flags: TemplateChunkFlag
   }
   let body = if html.is_empty() { Html::Empty } else { typed_chunk(html, flags) };
   let node = if nodes.is_empty() { body } else { fragment([Html::Head(nodes), body]) };
-  await_cancellable(render_to_string_with_options(node, opts), cancel, None).await
+  let rendered = await_cancellable(render_to_string_with_options(node, opts), cancel, None).await?;
+  opts.notify_shell_ready();
+  opts.notify_all_ready();
+  Ok(rendered)
 }
 pub async fn render_to_string_async(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
   check_ready(ctx.cancel.as_ref(), &ctx.options)?;

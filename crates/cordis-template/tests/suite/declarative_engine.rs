@@ -723,7 +723,8 @@ fn compound_list_and_map_render_compactly_and_enforce_budgets() {
     let body: String = (1..n).map(|i| format!("const v{i} = v{} + 1;\n", i - 1)).collect();
     format!("---\nconst v0 = 1;\n{body}---\n<p>{{v{}}}</p>", n - 1)
   };
-  assert_eq!(render_to_string(&compile(&mk_fm(80)), &HashMap::new(), &ctx_with_limits(|l| l.max_allocations = 2048)).unwrap(), "<p>80</p>");
+  assert_alloc_err(render_to_string(&compile(&mk_fm(80)), &HashMap::new(), &ctx_with_limits(|l| l.max_allocations = 2048)), Some(2048));
+  assert_eq!(render_to_string(&compile(&mk_fm(80)), &HashMap::new(), &ctx_with_limits(|l| l.max_allocations = 8192)).unwrap(), "<p>80</p>");
   let decoded_fm = CompiledTemplate::from_postcard(&compile(&mk_fm(500)).to_postcard().unwrap()).unwrap();
   assert_eq!(render_to_string(&decoded_fm, &HashMap::new(), &RenderContext::new()).unwrap(), "<p>500</p>");
 }
@@ -1986,4 +1987,88 @@ fn foreign_svg_and_math_raw_text_nonce_injection_and_suppression() {
 
   // 4. HTML5 <script/> outside foreign namespace is forbidden at compile time.
   assert!(cordis_template::TemplateCompiler::new().compile("<script/>").is_err(), "HTML5 self-closing <script/> must be rejected");
+}
+
+#[test]
+fn frontmatter_direct_slots_scaling_shadowing_and_budgets() {
+  // 1. >16 frontmatter bindings reading earlier bindings, props, and map fields.
+  let mut src = String::from("---\nconst base = props.cfg;\nconst v0 = base.start;\n");
+  for i in 1..40 {
+    src.push_str(&format!("const v{i} = v{} + 1;\n", i - 1));
+  }
+  src.push_str("const v0 = v39 + base.bonus;\n---\n<p>{v0}:{v39}</p>");
+  let tpl = compile(&src);
+  let p = props([("cfg", TemplateValue::Map(map([("start", TemplateValue::Int(10)), ("bonus", TemplateValue::Int(5))])))]);
+  assert_eq!(render_to_string(&tpl, &p, &RenderContext::new()).unwrap(), "<p>54:49</p>");
+
+  // 2. Fail-fast render slot table budgeting before run_frontmatter executes host functions.
+  let calls = Arc::new(AtomicUsize::new(0));
+  let calls_cb = Arc::clone(&calls);
+  let mut ctx = RenderContext::new();
+  ctx.hosts = Arc::new(HostRegistry::from([(
+    "touch".into(),
+    HostEntry::Slice(Arc::new(move |_| {
+      calls_cb.fetch_add(1, Ordering::SeqCst);
+      Ok(TemplateValue::Int(1))
+    })),
+  )]));
+  let mut big_src = String::from("---\nconst first = touch();\n");
+  for i in 1..30 {
+    big_src.push_str(&format!("const x{i} = {i};\n"));
+  }
+  big_src.push_str("---\n<span>{first}:{x29}</span>");
+  let big_tpl = compile(&big_src);
+  ctx.limits = VmLimits { max_allocations: 128, ..VmLimits::default() };
+  let err = render_to_string(&big_tpl, &HashMap::new(), &ctx).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 128 }, .. }), "expected fail-fast AllocationLimitExceeded, got {err:?}");
+  assert_eq!(calls.load(Ordering::SeqCst), 0, "run_frontmatter must not execute when render slot table exceeds max_allocations");
+
+  // 3. Per-binding fuel charging rejects tight fuel budgets.
+  let mut fuel_ctx = RenderContext::new();
+  fuel_ctx.limits = VmLimits { max_fuel: 20, ..VmLimits::default() };
+  let fuel_err = render_to_string(&tpl, &p, &fuel_ctx).unwrap_err();
+  assert!(matches!(fuel_err, TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit: 20 }, .. }), "expected FuelExhausted, got {fuel_err:?}");
+}
+
+#[test]
+fn foreign_svg_math_hooks_and_scope_isolation_across_components_and_slots() {
+  use cordis_ssr::RenderOptions;
+  let ctx = ctx_with_components([
+    ("Card", r#"<article><header><slot name="icon" /><slot name="a" /></header><main><slot /></main></article>"#),
+    ("SlotFallback", r#"<div><slot><svg></slot><script>let fb = 1</script></div>"#),
+  ])
+  .with_options(RenderOptions::new().with_nonce("n456"));
+  let p = props([("ok", TemplateValue::Bool(true)), ("x", TemplateValue::Int(42))]);
+
+  // 1. Self-closing <script /> inside <svg> in component body.
+  let r1 = render_to_string(&compile("<Card><svg><script /></svg></Card>"), &p, &ctx).unwrap();
+  assert!(r1.contains("<svg><script"), "expected self-closing foreign script inside component body: {r1}");
+
+  // 2. <math><script>{x}</script></math> inside control block in component body.
+  let r2 = render_to_string(&compile("<Card>{#if ok}<math><script>{x}</script></math>{/if}</Card>"), &p, &ctx).unwrap();
+  assert!(r2.contains(r#"<math><script nonce="n456">42</script></math>"#), "expected evaluated expr inside foreign math script in block: {r2}");
+
+  // 3. Slotted <svg slot="icon"> enters foreign mode and evaluates {x}.
+  let r3 = render_to_string(&compile(r#"<Card><svg slot="icon"><script>{x}</script></svg></Card>"#), &p, &ctx).unwrap();
+  assert!(r3.contains(r#"<svg><script nonce="n456">42</script></svg>"#), "expected evaluated expr inside slotted svg: {r3}");
+
+  // 4. Nested same-tag <svg> inside slotted <svg> decrements foreign_depth accurately.
+  let r4 = render_to_string(&compile(r#"<Card><svg slot="icon"><svg></svg><script>{x}</script></svg></Card>"#), &p, &ctx).unwrap();
+  assert!(r4.contains(r#"<svg><svg></svg><script nonce="n456">42</script></svg>"#), "nested svg inside slotted svg failed: {r4}");
+
+  // 5. Unclosed <svg> inside named slot does not leak foreign_depth to sibling <script>.
+  let r5 = render_to_string(&compile(r#"<Card><div slot="a"><svg></div><script>let a = 1</script></Card>"#), &p, &ctx).unwrap();
+  assert!(r5.contains(r#"<script nonce="n456">let a = 1</script>"#), "unclosed svg in named slot leaked to sibling script: {r5}");
+
+  // 6. Unclosed <svg> inside component body does not leak foreign_depth past </Card>.
+  let r6 = render_to_string(&compile("<Card><svg></Card><script>let a = {x}</script>"), &p, &ctx).unwrap();
+  assert!(r6.contains(r#"<script nonce="n456">let a = {x}</script>"#), "unclosed svg in component leaked past </Card> (expected raw text + nonce): {r6}");
+
+  // 7. Unclosed <svg> inside <slot> fallback does not leak past </slot>.
+  let r7 = render_to_string(&compile("<SlotFallback />"), &p, &ctx).unwrap();
+  assert!(r7.contains(r#"<script nonce="n456">let fb = 1</script>"#), "unclosed svg in slot fallback leaked past </slot>: {r7}");
+
+  // 8. Inherited foreign_depth on entry for component default body inside outer <svg>.
+  let r8 = render_to_string(&compile("<svg><Card><script>{x}</script></Card></svg>"), &p, &ctx).unwrap();
+  assert!(r8.contains(r#"<script nonce="n456">42</script>"#), "component body inside outer svg should inherit foreign_depth: {r8}");
 }

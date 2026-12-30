@@ -191,10 +191,18 @@ mod server_helpers {
   pub fn get_req(path: &str) -> cordis_server::Request {
     cordis_server::Request::new("GET", path, cordis_server::Headers::new(), None, cordis_server::BodyLimit::default())
   }
-  pub async fn inject_bytes(server: &cordis_server::Server, path: &str) -> (u16, cordis_server::Headers, String) {
+  pub fn decode_body_str(content_type: Option<&str>, bytes: Vec<u8>) -> String {
+    if content_type.is_some_and(|ct| ct.eq_ignore_ascii_case(cordis_server::POSTCARD_CONTENT_TYPE)) { String::from_utf8_lossy(&bytes).into_owned() } else { String::from_utf8(bytes).unwrap() }
+  }
+  pub async fn inject_raw(server: &cordis_server::Server, path: &str) -> (u16, cordis_server::Headers, Vec<u8>) {
     let resp = server.inject(get_req(path)).await;
     let cordis_server::FinalizedBody::Bytes(bytes) = resp.body else { panic!("expected buffered bytes body for `{path}`") };
-    (resp.status, resp.headers, String::from_utf8(bytes.to_vec()).unwrap())
+    (resp.status, resp.headers, bytes.to_vec())
+  }
+  pub async fn inject_bytes(server: &cordis_server::Server, path: &str) -> (u16, cordis_server::Headers, String) {
+    let (status, headers, bytes) = inject_raw(server, path).await;
+    let body = decode_body_str(headers.get("content-type"), bytes);
+    (status, headers, body)
   }
   pub async fn drain_finalized_body(body: cordis_server::FinalizedBody, label: &str) -> String {
     let stream = body.into_stream().unwrap_or_else(|| panic!("expected streaming body for `{label}`"));
@@ -262,7 +270,8 @@ mod server_helpers {
     let head = std::str::from_utf8(&raw[..split]).unwrap().to_owned();
     let status = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
     let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") { decode_chunked_strict(&raw[split + 4..]).unwrap() } else { raw[split + 4..].to_vec() };
-    (status, head, String::from_utf8(body).unwrap())
+    let ct = head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.trim()));
+    (status, head.clone(), decode_body_str(ct, body))
   }
   pub fn decode_chunked_strict(mut raw: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
