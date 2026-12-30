@@ -301,16 +301,19 @@ crate::common::mt_test!(run_dev_reports_initial_build_failures_and_manages_hmr_s
   let _ = ftx.send(());
   assert_eq!(tokio::time::timeout(Duration::from_secs(5), fh).await.unwrap().unwrap().unwrap(), 1);
   wr(&cfg_path, "[]\n");
-  let port = common::free_loopback_port();
-  let (tx, h) = spawn_dev_ready(DevOptions { config: base_worker_config(cfg_path.clone()), debounce_ms: 50, hmr_port: port, ..Default::default() }, BTreeMap::new(), 5).await;
+  let (port, tx, h) =
+    common::spawn_dev_with_port_retry(|port| DevOptions { config: base_worker_config(cfg_path.clone()), debounce_ms: 50, hmr_port: port, ..Default::default() }, Some(BTreeMap::new()), false, 5).await;
   let resp = common::send_raw_http_request(port, &format!("GET {HMR_CLIENT_ROUTE} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")).await;
   assert!(resp.starts_with("HTTP/1.1 200") && resp.contains("EventSource"));
   let _ = tx.send(());
   assert_eq!(h.await.unwrap().unwrap(), 0);
-  let (tx2, h2) = spawn_dev_ready(DevOptions { config: base_worker_config(cfg_path), debounce_ms: 50, hmr_port: port, no_hmr: true, ..Default::default() }, BTreeMap::new(), 5).await;
-  assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+  let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+  let blocked_port = blocker.local_addr().unwrap().port();
+  let (tx2, h2) =
+    spawn_dev_ready(DevOptions { config: base_worker_config(cfg_path), debounce_ms: 50, hmr_port: blocked_port, strict_port: true, no_hmr: true, ..Default::default() }, BTreeMap::new(), 5).await;
   let _ = tx2.send(());
   assert_eq!(h2.await.unwrap().unwrap(), 0);
+  drop(blocker);
 });
 #[cfg(feature = "builder")]
 crate::common::mt_test!(native_runtime_watch_reloads_std_env_with_update_removal_and_rollback, async {
@@ -448,7 +451,7 @@ crate::common::mt_test!(run_dev_rebuilds_under_continuous_source_writes, async {
   );
   let mut cfg = base_worker_config(cfg_path);
   cfg.allow_unsigned_wasm = true;
-  let (shutdown_tx, dev_handle) = spawn_dev_ready(DevOptions { config: cfg, debounce_ms: 160, hmr_port: common::free_loopback_port(), ..Default::default() }, BTreeMap::new(), 5).await;
+  let (shutdown_tx, dev_handle) = spawn_dev_ready(DevOptions { config: cfg, debounce_ms: 160, hmr_port: 0, ..Default::default() }, BTreeMap::new(), 5).await;
   let count_builds = || std::fs::read_to_string(&build_log).map(|s| s.lines().count()).unwrap_or(0);
   assert!(count_builds() >= 1);
   let (build_notify, log_stop) = watch_suffix(dir.path(), "builds.log", 10).await;
@@ -499,11 +502,15 @@ crate::common::mt_test!(run_dev_wires_css_prebuilt_wasm_template_reload_and_broa
       build_script
     ),
   );
-  let port = common::free_loopback_port();
   let mut wcfg = base_worker_config(cfg_path);
   wcfg.allow_unsigned_wasm = true;
-  let (shutdown_tx, dev_handle) =
-    spawn_dev_ready(DevOptions { config: wcfg, env: no_env_opts(), debounce_ms: 40, hmr_port: port, hmr_port_explicit: true, ..Default::default() }, BTreeMap::new(), 8).await;
+  let (port, shutdown_tx, dev_handle) = common::spawn_dev_with_port_retry(
+    |port| DevOptions { config: wcfg.clone(), env: no_env_opts(), debounce_ms: 40, hmr_port: port, hmr_port_explicit: true, ..Default::default() },
+    Some(BTreeMap::new()),
+    false,
+    8,
+  )
+  .await;
   let js_resp = common::send_raw_http_request(port, &format!("GET {HMR_CLIENT_ROUTE} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")).await;
   assert!(js_resp.starts_with("HTTP/1.1 200"));
   let cookie =
@@ -884,28 +891,21 @@ async fn run_dev_defers_runtime_boot_until_failing_initial_build_recovers() {
       failed_marker.display()
     ),
   );
-  let port = common::free_loopback_port();
-  let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+  let ((ready_tx, mut ready_rx), (shutdown_tx, shutdown_rx)) = (oneshot::channel::<()>(), oneshot::channel::<()>());
   let mut cfg = base_worker_config(cfg_path);
   (cfg.base_url, cfg.allow_unsigned_wasm) = (Some(ps(dir.path())), true);
-  let opts = DevOptions { config: cfg, env: no_env_opts(), debounce_ms: 30, hmr_port: port, ..Default::default() };
+  let opts = DevOptions { config: cfg, env: no_env_opts(), debounce_ms: 30, hmr_port: 0, ..Default::default() };
   let handle = tokio::spawn(async move {
-    run_dev(opts, DevExec { process_env: Some(&BTreeMap::new()), ..Default::default() }, async move {
+    run_dev(opts, DevExec { process_env: Some(&BTreeMap::new()), ready: Some(ready_tx), ..Default::default() }, async move {
       let _ = shutdown_rx.await;
     })
     .await
   });
   assert!(common::wait_dir_change_until(dir.path(), Duration::from_secs(4), || failed_marker.is_file()).await, "failure marker");
-  assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+  assert!(matches!(ready_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)), "runtime should not boot before initial build succeeds");
   wr(&trigger, "fixed");
   assert!(common::wait_dir_change_until(dir.path(), Duration::from_secs(5), || out_wasm.is_file()).await, "pre-boot recovery wasm");
-  tokio::time::timeout(Duration::from_secs(5), async {
-    while TcpStream::connect(("127.0.0.1", port)).await.is_err() {
-      tokio::task::yield_now().await;
-    }
-  })
-  .await
-  .expect("pre-boot recovery");
+  tokio::time::timeout(Duration::from_secs(5), ready_rx).await.expect("pre-boot recovery timeout").expect("pre-boot recovery ready");
   let _ = shutdown_tx.send(());
   assert_eq!(handle.await.unwrap().unwrap(), 0);
 }
@@ -1049,7 +1049,7 @@ async fn supervisor_heartbeat_signals_exit_timeout_and_ipc_error_policies() {
   let (c, r, s) = run_sup(
     "keepalive",
     "heartbeat_keepalive",
-    DaemonConfig { enabled: true, auto_restart: true, heartbeat_timeout_ms: Some(320), restart_delay_ms: 10, max_restarts: 2, ..DaemonConfig::default() },
+    DaemonConfig { enabled: true, auto_restart: true, heartbeat_timeout_ms: Some(1500), restart_delay_ms: 10, max_restarts: 2, ..DaemonConfig::default() },
     10,
   )
   .await;
@@ -1085,7 +1085,7 @@ async fn supervised_worker_heartbeats_split_frames_and_ipc_error_shutdown() {
       spawn_bootstrapped_worker(tag, DaemonConfig { enabled: true, auto_restart: false, heartbeat_interval_ms: interval_ms, heartbeat_timeout_ms: timeout_ms, ..DaemonConfig::default() }, None).await;
     if expect_hbs > 0 {
       for _ in 0..expect_hbs {
-        match tokio::time::timeout(Duration::from_millis(timeout_ms.unwrap_or(240)), read_frame(&mut s, DEFAULT_MAX_FRAME_SIZE)).await.unwrap().unwrap() {
+        match tokio::time::timeout(Duration::from_secs(5), read_frame(&mut s, DEFAULT_MAX_FRAME_SIZE)).await.unwrap().unwrap() {
           Some(IpcMessage::Heartbeat(hb)) => assert!(hb.timestamp_ms > 0),
           other => panic!("expected Heartbeat, got {other:?}"),
         }

@@ -1,6 +1,8 @@
 use crate::{
   DEFAULT_MAX_FRAME_SIZE, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, FRAME_HEADER_LEN, WORKER_IPC_FLAG, config::WorkerConfig, decode_postcard, encode_postcard, ensure, env::is_dangerous_env_key, now_epoch_ms,
 };
+#[cfg(unix)]
+use cordis_integrity::unix_socket::{BoundUnixSocket, UnixSocketCleanup};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -188,113 +190,8 @@ fn check_len(len: usize, max: usize) -> Result<(), IpcError> {
   ensure(len <= max, || IpcError::FrameTooLarge { len, max })
 }
 #[cfg(unix)]
-struct IpcSocketCleanup {
-  #[cfg(any(feature = "server", feature = "hmr"))]
-  inner: cordis_server::server::unix_socket::UnixSocketCleanup,
-  #[cfg(not(any(feature = "server", feature = "hmr")))]
-  inner: Option<(PathBuf, u64, u64)>,
-}
-#[cfg(unix)]
-impl IpcSocketCleanup {
-  fn disarm(&mut self) {
-    #[cfg(any(feature = "server", feature = "hmr"))]
-    self.inner.disarm();
-    #[cfg(not(any(feature = "server", feature = "hmr")))]
-    {
-      self.inner = None;
-    }
-  }
-}
-#[cfg(all(unix, not(any(feature = "server", feature = "hmr"))))]
-impl Drop for IpcSocketCleanup {
-  fn drop(&mut self) {
-    use std::os::unix::fs::MetadataExt;
-    if let Some((path, dev, ino)) = self.inner.take()
-      && let Ok(meta) = std::fs::symlink_metadata(&path)
-      && meta.dev() == dev
-      && meta.ino() == ino
-    {
-      let _ = std::fs::remove_file(&path);
-    }
-  }
-}
-#[cfg(all(unix, not(any(feature = "server", feature = "hmr"))))]
-fn bind_unix_listener_fallback(socket_path: &Path) -> std::io::Result<(std::os::unix::net::UnixListener, IpcSocketCleanup)> {
-  use std::io::ErrorKind;
-  use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
-  use std::sync::atomic::{AtomicU64, Ordering};
-  fn verify_target(path: &Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-      Ok(meta) => {
-        if !meta.file_type().is_socket() {
-          return Err(std::io::Error::new(ErrorKind::AlreadyExists, format!("bind unix socket {}: path already exists and is not a socket", path.display())));
-        }
-        match std::os::unix::net::UnixStream::connect(path) {
-          Ok(_) => Err(std::io::Error::new(ErrorKind::AddrInUse, format!("bind unix socket {}: socket is already in use", path.display()))),
-          Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => Ok(()),
-          Err(e) => Err(e),
-        }
-      }
-      Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-      Err(e) => Err(e),
-    }
-  }
-  struct StageGuard {
-    dir: PathBuf,
-    sock: Option<PathBuf>,
-  }
-  impl Drop for StageGuard {
-    fn drop(&mut self) {
-      if let Some(s) = self.sock.take() {
-        let _ = std::fs::remove_file(s);
-      }
-      let _ = std::fs::remove_dir(&self.dir);
-    }
-  }
-  static NEXT_STAGE_ID: AtomicU64 = AtomicU64::new(0);
-  if socket_path.file_name().is_none() {
-    return Err(std::io::Error::new(ErrorKind::InvalidInput, format!("bind unix socket {}: invalid socket path", socket_path.display())));
-  }
-  verify_target(socket_path)?;
-  let parent = socket_path.parent().filter(|p| !p.as_os_str().is_empty());
-  let pid = std::process::id();
-  let mut stage_dir = None;
-  for _ in 0..64 {
-    let seq = NEXT_STAGE_ID.fetch_add(1, Ordering::Relaxed);
-    let name = format!(".c{pid:x}-{seq:x}");
-    let dir = parent.map_or_else(|| PathBuf::from(&name), |p| p.join(&name));
-    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-      Ok(()) => {
-        stage_dir = Some(dir);
-        break;
-      }
-      Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-      Err(e) => return Err(e),
-    }
-  }
-  let stage_dir = stage_dir.ok_or_else(|| std::io::Error::new(ErrorKind::AlreadyExists, "failed to create unix socket staging directory"))?;
-  let staged_sock = stage_dir.join("s");
-  let mut guard = StageGuard { dir: stage_dir, sock: Some(staged_sock.clone()) };
-  let listener = std::os::unix::net::UnixListener::bind(&staged_sock)?;
-  let meta = std::fs::symlink_metadata(&staged_sock)?;
-  let (dev, ino) = (meta.dev(), meta.ino());
-  std::fs::set_permissions(&staged_sock, std::fs::Permissions::from_mode(0o600))?;
-  verify_target(socket_path)?;
-  std::fs::rename(&staged_sock, socket_path)?;
-  guard.sock = None;
-  drop(guard);
-  Ok((listener, IpcSocketCleanup { inner: Some((socket_path.to_path_buf(), dev, ino)) }))
-}
-#[cfg(unix)]
-fn bind_unix_listener_guarded(socket_path: &Path) -> std::io::Result<(UnixListener, IpcSocketCleanup)> {
-  #[cfg(any(feature = "server", feature = "hmr"))]
-  let (std_listener, cleanup) = {
-    let path_str = socket_path.to_str().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "unix socket path must be valid UTF-8"))?;
-    let (l, c) = cordis_server::server::unix_socket::bind_unix_listener(path_str, Some(0o600)).map_err(|e| std::io::Error::other(e.to_string()))?;
-    (l, IpcSocketCleanup { inner: c })
-  };
-  #[cfg(not(any(feature = "server", feature = "hmr")))]
-  let (std_listener, cleanup) = bind_unix_listener_fallback(socket_path)?;
+fn bind_unix_listener_guarded(socket_path: &Path) -> std::io::Result<(UnixListener, UnixSocketCleanup)> {
+  let BoundUnixSocket { listener: std_listener, cleanup } = cordis_integrity::unix_socket::bind_unix_listener(socket_path, Some(0o600))?;
   std_listener.set_nonblocking(true)?;
   let listener = UnixListener::from_std(std_listener)?;
   Ok((listener, cleanup))

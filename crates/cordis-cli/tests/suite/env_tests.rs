@@ -630,6 +630,17 @@ fn cli_loader_enforces_no_env_nul_oversized_and_symlink_confinement() {
     symlink(&outside_secret, base.join("escape_leaf.env")).unwrap();
     let sym_res = load_cli_env_for_config(&cfg_str, &EnvLoadOptions { env_files: vec!["escape_leaf.env".into()], ..Default::default() }, Some(&BTreeMap::new()));
     assert!(matches!(sym_res, Err(EnvError::PermissionDenied(_))) || matches!(sym_res, Err(EnvError::Io(ref m)) if m.contains("symbolic link") || m.contains("symlink")));
+    symlink(&outside_secret, dir.join("outside/parent_leaf.env")).unwrap();
+    let rel_sym_res = load_cli_env_for_config(&cfg_str, &EnvLoadOptions { env_files: vec!["../outside/parent_leaf.env".into()], ..Default::default() }, Some(&BTreeMap::new()));
+    assert!(matches!(rel_sym_res, Err(EnvError::PermissionDenied(_))) || matches!(rel_sym_res, Err(EnvError::Io(ref m)) if m.contains("symbolic link") || m.contains("symlink")));
+  }
+  assert_eq!(
+    load_cli_env_for_config(&cfg_str, &EnvLoadOptions { env_files: vec!["../outside/secret.env".into()], ..Default::default() }, Some(&BTreeMap::new())).unwrap().loaded.env.get("OUTSIDE_SECRET"),
+    Some("leaked")
+  );
+  for bad_dot in [".", "..", "../outside/.", "../outside/.."] {
+    let dot_res = load_cli_env_for_config(&cfg_str, &EnvLoadOptions { env_files: vec![bad_dot.into()], ..Default::default() }, Some(&BTreeMap::new()));
+    assert!(matches!(dot_res, Err(EnvError::Io(ref m)) if m.contains("no file name")), "expected no-file-name error for {bad_dot:?}, got: {dot_res:?}");
   }
 }
 #[cfg(feature = "runtime")]

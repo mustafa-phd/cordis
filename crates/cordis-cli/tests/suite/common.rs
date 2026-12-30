@@ -142,8 +142,36 @@ pub(crate) fn hmr_unsigned_harness() -> (cordis_core::Context, cordis_package_wa
   (ctx.clone(), loader.clone(), cordis_cli::WasmHmr::with_defaults(ctx, loader))
 }
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
-pub(crate) fn free_loopback_port() -> u16 {
-  std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback port").local_addr().expect("loopback local_addr").port()
+fn is_addr_in_use_msg(msg: &str) -> bool {
+  let lower = msg.to_ascii_lowercase();
+  lower.contains("address already in use") || lower.contains("addrinuse") || lower.contains("in use") || lower.contains("no port")
+}
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+pub(crate) async fn spawn_dev_with_port_retry(
+  mut make_opts: impl FnMut(u16) -> cordis_cli::DevOptions, penv: Option<BTreeMap<String, String>>, quiet: bool, secs: u64,
+) -> (u16, tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<Result<i32, cordis_cli::BuildError>>) {
+  for attempt in 0..8 {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback port").local_addr().expect("loopback local_addr").port();
+    let mut opts = make_opts(port);
+    opts.strict_port = true;
+    let penv_c = penv.clone();
+    let ((rtx, rrx), (stx, srx)) = (tokio::sync::oneshot::channel::<()>(), tokio::sync::oneshot::channel::<()>());
+    let h = tokio::spawn(async move {
+      let exec = cordis_cli::DevExec { process_env: penv_c.as_ref(), output: cordis_cli::CliOutputOptions { quiet, ..Default::default() }, ready: Some(rtx), ..Default::default() };
+      cordis_cli::run_dev(opts, exec, async move {
+        let _ = srx.await;
+      })
+      .await
+    });
+    match tmo(secs, "dev startup timed out", rrx).await {
+      Ok(()) => return (port, stx, h),
+      Err(_) => match h.await {
+        Ok(Err(err)) if attempt + 1 < 8 && is_addr_in_use_msg(&err.to_string()) => continue,
+        other => panic!("dev exited early on port {port}: {other:?}"),
+      },
+    }
+  }
+  unreachable!("port retry loop exhausted")
 }
 #[cfg(feature = "runtime")]
 pub(crate) use crate::common_cfg_val::cfg_val;

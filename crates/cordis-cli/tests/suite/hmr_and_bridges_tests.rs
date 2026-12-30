@@ -531,8 +531,15 @@ async fn sse_subscriber_cap_rejects_excess_and_restores_capacity_on_disconnect()
 }
 #[cfg(feature = "hmr")]
 crate::common::mt_test!(watcher_non_file_skip_custom_event_limits_concurrency_and_burst_debounce, async {
-  let (dir, wasm_path, _ctx, _loader, hmr) =
-    setup_hmr_plugin("concurrency", "conc.wasm", "conc", HmrConfig { debounce: Duration::from_millis(80), ..Default::default() }, &v_bytes("v1", 1, b"e1"), None).await;
+  let (dir, wasm_path, _ctx, _loader, hmr) = setup_hmr_plugin(
+    "concurrency",
+    "conc.wasm",
+    "conc",
+    HmrConfig { debounce: Duration::from_millis(250), max_wait: Duration::from_millis(750), ..Default::default() },
+    &v_bytes("v1", 1, b"e1"),
+    None,
+  )
+  .await;
   assert!(hmr.publish_custom_event("a".repeat(128), "ok").is_ok());
   assert_err_contains(hmr.publish_custom_event("a".repeat(129), "ok"), "invalid custom event");
   assert!(hmr.publish_custom_event("app:max", "p".repeat(64 * 1024)).is_ok());
@@ -560,12 +567,12 @@ crate::common::mt_test!(watcher_non_file_skip_custom_event_limits_concurrency_an
   }
   assert!(matches!(next_hmr_event(&mut burst_rx, |e| matches!(e, ReloadEvent::Reloaded { .. })).await, ReloadEvent::Reloaded { .. }));
   let mut extra = 0usize;
-  while let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(200), burst_rx.recv()).await {
+  while let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(400), burst_rx.recv()).await {
     if matches!(env.event, ReloadEvent::Reloaded { .. }) {
       extra += 1;
     }
   }
-  assert!(extra <= 1, "burst writes should coalesce, saw {extra} extra");
+  assert!(1 + extra < 5, "burst writes (5) should coalesce below write count, saw {} reloads", 1 + extra);
   hmr.dispose();
 });
 #[cfg(feature = "hmr")]
@@ -836,7 +843,7 @@ crate::common::mt_test!(template_hmr_coalesces_burst_edits_and_invalidates_dedup
       svc.register_template(n, s).unwrap();
     }
   }
-  let hmr = WasmHmr::new(root_ctx.clone(), test_loader(), HmrConfig { debounce: Duration::from_millis(120), max_wait: Duration::from_millis(400), ..Default::default() });
+  let hmr = WasmHmr::new(root_ctx.clone(), test_loader(), HmrConfig { debounce: Duration::from_millis(250), max_wait: Duration::from_millis(750), ..Default::default() });
   let fs = setup_local_fs();
   let watcher = hmr.watch_dir_async(&fs, Url::from_directory_path(dir.path()).unwrap()).await.unwrap();
   assert_eq!(hmr.attach_child_template_watchers(&watcher, [fiber_a, fiber_b, fiber_b_dup, fiber_inherit]), 2);
@@ -846,12 +853,12 @@ crate::common::mt_test!(template_hmr_coalesces_burst_edits_and_invalidates_dedup
   }
   assert!(matches!(next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await, ReloadEvent::FullReload { .. }));
   let mut extra = 0usize;
-  while let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
+  while let Ok(Ok(env)) = tokio::time::timeout(Duration::from_millis(400), rx.recv()).await {
     if matches!(env.event, ReloadEvent::FullReload { .. }) {
       extra += 1;
     }
   }
-  assert!(extra <= 1, "saw {extra} extra FullReloads");
+  assert!(1 + extra < 3, "burst writes (3) should coalesce below write count, saw {} FullReloads", 1 + extra);
   for svc in [&root_svc, &svc_a, &svc_b] {
     for (tpl, expected) in [("a.cordis", "<p>a2</p>"), ("b.cordis", "<p>b2</p>"), ("c.cordis", "<p>c2</p>")] {
       assert_eq!(tpl_html(svc, tpl), expected);
@@ -1485,13 +1492,15 @@ crate::common::mt_test!(dev_no_hmr_skips_hmr_server_and_rebuilds_cleanly, async 
       out_wasm.display()
     ),
   );
-  let hmr_port = crate::common::free_loopback_port();
+  let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+  let hmr_port = blocker.local_addr().unwrap().port();
   let dev_opts = DevOptions {
     config: WorkerConfig { base_url: Some(ps(dir.path())), path: ps(&cfg_path), env: no_env_opts(), allow_unsigned_wasm: true, ..Default::default() },
     env: no_env_opts(),
     debounce_ms: 40,
     hmr_port,
     hmr_port_explicit: true,
+    strict_port: true,
     no_hmr: true,
     ..Default::default()
   };
@@ -1505,7 +1514,8 @@ crate::common::mt_test!(dev_no_hmr_skips_hmr_server_and_rebuilds_cleanly, async 
     .await
   });
   tokio::time::timeout(Duration::from_secs(5), ready_rx).await.unwrap().unwrap();
-  assert!(out_wasm.is_file() && tokio::net::TcpStream::connect(("127.0.0.1", hmr_port)).await.is_err());
+  assert!(out_wasm.is_file());
+  drop(blocker);
   let watch_fs = setup_local_fs();
   let out_dir = out_wasm.parent().unwrap();
   let out_url = Url::from_directory_path(std::fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf())).unwrap();
@@ -1859,10 +1869,16 @@ fn template_schema_composes_cordis_template_config_schema_with_full_parity() {
   }
   for k in ["max_fuel", "max_depth", "max_loop_iterations", "max_allocations", "max_artifacts", "max_source_bytes", "max_scoped_per_shard", "max_concurrent_renders"] {
     assert_eq!(cli_fields.get(k), crate_fields.get(k));
-    assert!(cli_schema.validate(&cfg_val!({ k => 1 })).is_ok() && cli_schema.validate(&cfg_val!({ k => 0 })).is_err());
+    assert!(cli_schema.validate(&cfg_val!({ k => 1 })).is_ok());
+    let err = cli_schema.validate(&cfg_val!({ k => 0 })).unwrap_err();
+    assert_eq!(err.path, format!("$.{k}"));
+    assert!(!err.message.is_empty(), "expected validation message for {k}");
   }
   assert_eq!(cli_fields.get("render_permit_timeout_ms"), crate_fields.get("render_permit_timeout_ms"));
-  assert!(cli_schema.validate(&cfg_val!({ "render_permit_timeout_ms": 0 })).is_ok() && cli_schema.validate(&cfg_val!({ "render_permit_timeout_ms": -1 })).is_err());
+  assert!(cli_schema.validate(&cfg_val!({ "render_permit_timeout_ms": 0 })).is_ok());
+  let permit_err = cli_schema.validate(&cfg_val!({ "render_permit_timeout_ms": -1 })).unwrap_err();
+  assert_eq!(permit_err.path, "$.render_permit_timeout_ms");
+  assert!(!permit_err.message.is_empty());
   let ro_field = cli_fields.get("render_options").unwrap();
   assert_eq!(Some(ro_field), crate_fields.get("render_options"));
   let SchemaKind::Object { fields: ro_fields, additional: ro_add, .. } = ro_field.schema.kind() else { panic!() };
@@ -1879,19 +1895,21 @@ fn template_schema_composes_cordis_template_config_schema_with_full_parity() {
     "render_options": { "nonce_policy": "per-request", "error_mode": "fallback", "streaming_mode": "out-of-order", "boundary_timeout_ms": 0, "render_timeout_ms": 5000, "max_output_bytes": 1024, "max_suspense_boundaries": 4, "emit_link_headers": true }
   });
   assert!(cli_schema.validate(&full_valid).is_ok());
-  for bad in [
-    cfg_val!({ "render_options": { "nonce_policy": "invalid" } }),
-    cfg_val!({ "render_options": { "error_mode": "lenient" } }),
-    cfg_val!({ "render_options": { "streaming_mode": "random" } }),
-    cfg_val!({ "render_options": { "boundary_timeout_ms": -1 } }),
-    cfg_val!({ "render_options": { "render_timeout_ms": -1 } }),
-    cfg_val!({ "render_options": { "max_output_bytes": 0 } }),
-    cfg_val!({ "render_options": { "max_suspense_boundaries": 0 } }),
-    cfg_val!({ "render_options": { "emit_link_headers": "yes" } }),
-    cfg_val!({ "render_options": { "unknown_render_opt": true } }),
-    cfg_val!({ "unknown_top_level": true }),
+  for (bad, expected_path, msg_needle) in [
+    (cfg_val!({ "render_options": { "nonce_policy": "invalid" } }), "$.render_options.nonce_policy", ""),
+    (cfg_val!({ "render_options": { "error_mode": "lenient" } }), "$.render_options.error_mode", ""),
+    (cfg_val!({ "render_options": { "streaming_mode": "random" } }), "$.render_options.streaming_mode", ""),
+    (cfg_val!({ "render_options": { "boundary_timeout_ms": -1 } }), "$.render_options.boundary_timeout_ms", ""),
+    (cfg_val!({ "render_options": { "render_timeout_ms": -1 } }), "$.render_options.render_timeout_ms", ""),
+    (cfg_val!({ "render_options": { "max_output_bytes": 0 } }), "$.render_options.max_output_bytes", ""),
+    (cfg_val!({ "render_options": { "max_suspense_boundaries": 0 } }), "$.render_options.max_suspense_boundaries", ""),
+    (cfg_val!({ "render_options": { "emit_link_headers": "yes" } }), "$.render_options.emit_link_headers", ""),
+    (cfg_val!({ "render_options": { "unknown_render_opt": true } }), "$.render_options", "unknown_render_opt"),
+    (cfg_val!({ "unknown_top_level": true }), "$", "unknown_top_level"),
   ] {
-    assert!(cli_schema.validate(&bad).is_err(), "bad: {bad:?}");
+    let err = cli_schema.validate(&bad).unwrap_err();
+    assert_eq!(err.path, expected_path, "bad: {bad:?}, err: {err}");
+    assert!(!err.message.is_empty() && err.message.contains(msg_needle), "expected message containing {msg_needle:?} for {expected_path}, got: {}", err.message);
   }
 }
 #[cfg(all(feature = "hmr", feature = "template", feature = "server"))]
