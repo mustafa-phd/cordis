@@ -5,11 +5,11 @@ use super::{
 };
 use crate::{
   context::{Context, LEASE_SHARDS, PaddedLease},
-  fiber::{Disposable, Fiber, FiberInner},
-  reflect::{RealmId, declared_provisions},
+  fiber::{Disposable, Fiber, WeakFiber},
+  reflect::RealmId,
   utils::{
     AnyArc, CachePadded, CoreError, EffectLabel, FastMap, RealmMap, SingleOrMap, hash_seed, hash_str_const,
-    lock::{lock, read, write},
+    lock::{lock, write},
   },
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -33,19 +33,19 @@ pub(crate) struct CopyInlineVec<T: Copy, const N: usize> {
 }
 impl<T: Copy, const N: usize> CopyInlineVec<T, N> {
   #[inline(always)]
-  pub(crate) const fn new(fill: T) -> Self {
+  pub(super) const fn new(fill: T) -> Self {
     Self { len: 0, buf: [fill; N] }
   }
   #[inline(always)]
-  pub(crate) fn as_slice(&self) -> &[T] {
+  pub(super) fn as_slice(&self) -> &[T] {
     &self.buf[..self.len as usize]
   }
   #[inline(always)]
-  pub(crate) fn is_empty(&self) -> bool {
+  pub(super) fn is_empty(&self) -> bool {
     self.len == 0
   }
   #[inline(always)]
-  pub(crate) fn push(&mut self, val: T) {
+  pub(super) fn push(&mut self, val: T) {
     let i = self.len as usize;
     if i < N {
       self.buf[i] = val;
@@ -53,7 +53,7 @@ impl<T: Copy, const N: usize> CopyInlineVec<T, N> {
     }
   }
   #[inline(always)]
-  pub(crate) fn iter(&self) -> std::slice::Iter<'_, T> {
+  pub(super) fn iter(&self) -> std::slice::Iter<'_, T> {
     self.as_slice().iter()
   }
 }
@@ -145,8 +145,8 @@ pub(crate) struct ServiceBinding {
   pub(crate) ctx: Context,
   pub(crate) realm: RealmId,
   pub(super) val: RwLock<SlotValue>,
-  pub(crate) dependents: Mutex<ServiceDependents>,
-  pub(crate) release_notify: Notify,
+  pub(super) dependents: Mutex<ServiceDependents>,
+  release_notify: Notify,
 }
 impl ServiceBinding {
   pub(crate) fn try_add_dependent(&self, fiber: &Fiber, svcs: &ServiceRegistryInner) -> bool {
@@ -183,8 +183,8 @@ pub(super) fn prune_realm_map<V>(map: &mut RealmMap<FastMap<u64, V>>, name: &str
     map.remove(name, realm);
   }
 }
-pub(super) fn weak_alive(w: &Weak<FiberInner>) -> bool {
-  w.strong_count() > 0
+pub(super) fn weak_alive(w: &WeakFiber) -> bool {
+  w.is_alive()
 }
 #[inline(always)]
 pub(super) fn svc_tls_idx(reg_id: u64, name_hash: u64, iso_id: u64) -> usize {
@@ -201,7 +201,7 @@ pub(super) struct SlotEntry {
   pub(super) binding: Arc<ServiceBinding>,
   pub(super) provider: Fiber,
 }
-pub(super) type WeakFiberBuckets = RealmMap<FastMap<u64, Weak<FiberInner>>>;
+pub(super) type WeakFiberBuckets = RealmMap<FastMap<u64, WeakFiber>>;
 
 pub(super) const SVC_SHARDS: usize = 128;
 pub(super) const SVC_TLS_SIZE: usize = 16;
@@ -469,17 +469,10 @@ impl Context {
       SlotSource::AsyncTransient(f) => SlotData::AsyncTransient(Arc::new(FactorySlot::new(f, binding_id, Arc::clone(&name), self.clone()))),
       SlotSource::AsyncScoped(f) => SlotData::AsyncScoped(Arc::new(FactorySlot::new(f, binding_id, Arc::clone(&name), self.clone()))),
     };
-    if !fiber.is_root() {
-      let (rt, inject) = (read(&fiber.inner.data).runtime.clone(), fiber.inject());
-      if rt.as_ref().is_some_and(|rt| !rt.provide.is_empty() && !rt.provide.iter().any(|p| p == name.as_ref())) {
-        return Err(CoreError::custom(format!("component `{}` attempted to provide undeclared service `{name}`", fiber.name())));
-      }
-      if inject.has_required() {
-        let mut provs: Vec<_> = read(&fiber.inner.data).provisions.values().map(|p| (p.name.as_ref().to_owned(), p.realm)).collect();
-        rt.iter().for_each(|rt| provs.extend(declared_provisions(&fiber.ctx(), &rt.provide)));
-        provs.push((name.as_ref().to_owned(), realm));
-        self.inner.root.components.detect_cycle_for(fiber.id(), &fiber.name(), &fiber.ctx(), &inject, &provs)?;
-      }
+    if !fiber.is_root()
+      && let Some((fctx, inject, provs)) = fiber.validate_provide_snapshot(&name, realm)?
+    {
+      self.inner.root.components.detect_cycle_for(fiber.id(), &fiber.name(), &fctx, &inject, &provs)?;
     }
     let name_hash = hash_str_const(&name);
     let (si, binding) = (
@@ -507,7 +500,7 @@ impl Context {
         let registered = register_contender && !fiber.is_root() && ex.ctx.fiber().id() != fiber.id() && {
           let mut cs = lock(&inner.contenders);
           prune_realm_map(&mut cs, &name, realm, None, Some(weak_alive));
-          cs.entry_or_default(Arc::clone(&name), realm).insert(fiber.id(), Arc::downgrade(&fiber.inner));
+          cs.entry_or_default(Arc::clone(&name), realm).insert(fiber.id(), fiber.downgrade());
           inner.contender_count.store(cs.len(), Ordering::Release);
           true
         };
@@ -518,12 +511,8 @@ impl Context {
     };
     drop(old_slot);
     if let Some((owner_name, registered)) = conflict {
-      if registered {
-        let disposed = {
-          let mut d = write(&fiber.inner.data);
-          d.disposed || ((!d.contender_keys.iter().any(|(n, r)| *r == realm && n.as_ref() == name.as_ref())).then(|| d.contender_keys.push((Arc::clone(&name), realm))), false).1
-        };
-        disposed.then(|| inner.remove_contender(fiber.id(), &[(Arc::clone(&name), realm)]));
+      if registered && !fiber.record_contender_key(&name, realm) {
+        inner.remove_contender(fiber.id(), &[(Arc::clone(&name), realm)]);
       }
       return Err(CoreError::AlreadyRegistered { service: name.as_ref().to_owned(), owner: owner_name });
     }

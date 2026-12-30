@@ -3784,3 +3784,144 @@ async fn wave43a_unloading_fiber_enforces_service_check_along_alias_chain() -> R
   assert_eq!(*async_multi.lock().unwrap(), Some(false), "unloading fiber must not bypass intermediate Service::check on multi-hop alias (async)");
   Ok(())
 }
+
+#[tokio::test]
+async fn async_init_coordinator_per_key_wakeup_has_zero_cross_service_wakeups() -> Result<(), CoreError> {
+  struct SlowSvc(u32);
+  cordis_core::impl_service!(SlowSvc => "init.perkey.slow");
+
+  struct CountingFuture<F> {
+    inner: std::pin::Pin<Box<F>>,
+    polls: Arc<AtomicUsize>,
+  }
+  impl<F: std::future::Future> std::future::Future for CountingFuture<F> {
+    type Output = F::Output;
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+      self.polls.fetch_add(1, Ordering::SeqCst);
+      self.inner.as_mut().poll(cx)
+    }
+  }
+
+  let root = Context::new();
+  let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+  let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+  let etx = Arc::new(Mutex::new(Some(entered_tx)));
+  let rrx = Arc::new(Mutex::new(Some(release_rx)));
+  let _d_slow = root.provide_lazy_async::<SlowSvc, _, _>(move |_| {
+    let tx = etx.lock().unwrap().take();
+    let rx = rrx.lock().unwrap().take();
+    async move {
+      if let Some(tx) = tx {
+        let _ = tx.send(());
+      }
+      if let Some(rx) = rx {
+        let _ = rx.await;
+      }
+      Ok(Arc::new(SlowSvc(77)))
+    }
+  })?;
+
+  let mut unrelated_disps = Vec::new();
+  for i in 0..32u32 {
+    unrelated_disps.push(root.provide_named_lazy_async::<u32, _, _>(format!("init.perkey.indep.{i}"), move |_| async move {
+      tokio::task::yield_now().await;
+      Ok(Arc::new(i))
+    })?);
+  }
+
+  let first = tokio::spawn({
+    let r = root.clone();
+    async move { r.service_async::<SlowSvc>().await.map(|s| s.0) }
+  });
+  entered_rx.await.unwrap();
+
+  let waiter_polls = Arc::new(AtomicUsize::new(0));
+  let waiter = tokio::spawn({
+    let r = root.clone();
+    let polls = Arc::clone(&waiter_polls);
+    CountingFuture { inner: Box::pin(async move { r.service_async::<SlowSvc>().await.map(|s| s.0) }), polls }
+  });
+  tokio::task::yield_now().await;
+  let polls_before = waiter_polls.load(Ordering::SeqCst);
+  assert_eq!(polls_before, 1, "waiter should poll once to park on SlowSvc");
+
+  // Complete 32 unrelated async lazy services with concurrent waiters; SlowSvc waiter must see 0 wakeups.
+  let mut tasks = Vec::new();
+  for i in 0..32u32 {
+    for _ in 0..4 {
+      let r = root.clone();
+      tasks.push(tokio::spawn(async move { *r.service_named_async::<u32>(&format!("init.perkey.indep.{i}")).await.unwrap() }));
+    }
+  }
+  for t in tasks {
+    let _ = t.await.unwrap();
+  }
+  assert_eq!(waiter_polls.load(Ordering::SeqCst), polls_before, "completing unrelated services must trigger zero wakeups on SlowSvc waiter");
+
+  let _ = release_tx.send(());
+  assert_eq!(first.await.unwrap()?, 77);
+  assert_eq!(waiter.await.unwrap()?, 77);
+  Ok(())
+}
+
+#[tokio::test]
+async fn sync_init_coordinator_current_thread_runtime_returns_error_instead_of_deadlocking() -> Result<(), CoreError> {
+  struct ContendedCurrentThread(u32);
+  cordis_core::impl_service!(ContendedCurrentThread => "init.sync.ct");
+
+  let root = Context::new();
+  let entered = Arc::new(Barrier::new(2));
+  let release = Arc::new(Barrier::new(2));
+  let (e_in, r_in) = (Arc::clone(&entered), Arc::clone(&release));
+  let _d = root.provide_lazy::<ContendedCurrentThread, _>(move |_| {
+    e_in.wait();
+    r_in.wait();
+    Ok(Arc::new(ContendedCurrentThread(99)))
+  })?;
+
+  let r_bg = root.clone();
+  let bg = std::thread::spawn(move || r_bg.service::<ContendedCurrentThread>().map(|s| s.0));
+  entered.wait();
+
+  let err = root.service::<ContendedCurrentThread>().expect_err("contended sync init on current-thread Tokio runtime must return CoreError");
+  assert!(matches!(err, CoreError::Custom(ref msg) if msg.contains("current-thread")), "unexpected error: {err:?}");
+
+  release.wait();
+  assert_eq!(bg.join().unwrap()?, 99);
+  assert_eq!(root.service::<ContendedCurrentThread>()?.0, 99);
+  Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_init_coordinator_multi_thread_runtime_uses_block_in_place_without_starving() -> Result<(), CoreError> {
+  struct ContendedMultiThread(u32);
+  cordis_core::impl_service!(ContendedMultiThread => "init.sync.mt");
+
+  let root = Context::new();
+  let entered = Arc::new(Barrier::new(2));
+  let release = Arc::new(Barrier::new(2));
+  let (e_in, r_in) = (Arc::clone(&entered), Arc::clone(&release));
+  let _d = root.provide_lazy::<ContendedMultiThread, _>(move |_| {
+    e_in.wait();
+    r_in.wait();
+    Ok(Arc::new(ContendedMultiThread(123)))
+  })?;
+
+  let r_bg = root.clone();
+  let bg = std::thread::spawn(move || r_bg.service::<ContendedMultiThread>().map(|s| s.0));
+  entered.wait();
+
+  let waiter = tokio::spawn({
+    let r = root.clone();
+    async move { r.service::<ContendedMultiThread>().map(|s| s.0) }
+  });
+
+  // Verify other async tasks still execute on the multi-thread runtime while waiter is blocked in place.
+  let progress = tokio::spawn(async { 7u32 + 5u32 }).await.unwrap();
+  assert_eq!(progress, 12);
+
+  release.wait();
+  assert_eq!(bg.join().unwrap()?, 123);
+  assert_eq!(waiter.await.unwrap()?, 123);
+  Ok(())
+}

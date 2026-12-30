@@ -9,7 +9,7 @@ use std::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FastBuildHasher(pub(crate) u64);
+pub struct FastBuildHasher(u64);
 impl FastBuildHasher {
   #[inline]
   pub fn new() -> Self {
@@ -99,7 +99,7 @@ pub(crate) enum EffectLabel {
 }
 impl EffectLabel {
   #[inline(always)]
-  pub(crate) fn as_str(&self) -> &str {
+  fn as_str(&self) -> &str {
     match self {
       Self::Borrowed(s) => s,
       Self::Shared(s) => s,

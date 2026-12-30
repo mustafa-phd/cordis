@@ -9,7 +9,7 @@ use crate::{
   reflect::{Inject, RealmId, empty_inject},
   service::{ServiceBinding, ServiceRegistryInner},
   utils::{
-    AbortInner, AbortSignal, AnyArc, CoreError, Deadline, DropGuard, EffectLabel, FastSet, RealmMap, catch_async_call, catch_async_res, catch_sync,
+    AbortSignal, AnyArc, CoreError, Deadline, DropGuard, EffectLabel, FastSet, RealmMap, catch_async_call, catch_async_res, catch_sync,
     chain::{Chain, Key},
     lock::{lock, read, write},
     run_before, unit_arc,
@@ -187,10 +187,18 @@ impl Fiber {
     if !provisions.is_empty() {
       provisions.values().for_each(|b| self.inner.root.bump_adm_service_hashed(b.name_hash));
       if !self.inner.is_root {
-        let mut idx = write(&self.inner.root.components.providers);
-        provisions.values().for_each(|b| idx.remove(self.id(), &b.name));
+        self.inner.root.components.detach_provisions(self.id(), provisions);
       }
     }
+  }
+  fn detach_dependencies(&self) {
+    let deps = {
+      let mut d = write(&self.inner.data);
+      d.live = false;
+      d.optional_ids.clear();
+      std::mem::take(&mut d.dependencies)
+    };
+    deps.into_values().for_each(|dep| dep.remove_dependent(self.id()));
   }
   fn enter_task(&self) -> DropGuard<impl FnOnce() + 'static> {
     self.inner.active_tasks.fetch_add(1, Ordering::AcqRel);
@@ -254,7 +262,7 @@ impl Fiber {
     if removed {
       self.inner.root.bump_adm_service_hashed(b.name_hash);
       if !self.inner.is_root {
-        write(&self.inner.root.components.providers).remove(self.id(), &b.name);
+        self.inner.root.components.remove_provider(self.id(), &b.name);
       }
     }
   }
@@ -264,9 +272,7 @@ impl Fiber {
         self.inner.root.services.update_watchers(self, b, i, &Inject::empty());
       }
       if rm || !declared.is_empty() {
-        let mut idx = write(&self.inner.root.components.providers);
-        declared.iter().for_each(|svc| idx.remove(self.id(), svc));
-        idx.fibers.remove(&self.id());
+        self.inner.root.components.unregister_fiber_providers(self.id(), declared);
       }
     }
   }
@@ -314,21 +320,21 @@ impl Fiber {
   }
   pub fn signal(&self) -> AbortSignal {
     if self.ensure_derived_root_attached().is_err() {
-      return AbortSignal { inner: AbortInner::new(true) };
+      return AbortSignal::new(true);
     }
     let existing = {
       let d = read(&self.inner.data);
-      if !d.is_running() { Some(AbortSignal { inner: AbortInner::new(true) }) } else { d.signal.clone() }
+      if !d.is_running() { Some(AbortSignal::new(true)) } else { d.signal.clone() }
     };
     if let Some(sig) = existing {
       return sig;
     }
     let mut d = write(&self.inner.data);
-    if !d.is_running() { AbortSignal { inner: AbortInner::new(true) } } else { d.signal.get_or_insert_with(|| AbortSignal { inner: AbortInner::new(false) }).clone() }
+    if !d.is_running() { AbortSignal::new(true) } else { d.signal.get_or_insert_with(|| AbortSignal::new(false)).clone() }
   }
   #[inline]
   fn finish_disposed_cleanup(&self, c: DisposedCleanup) {
-    let (base, declared, rt_id, old_inject, pending_update, has_prov, contender_keys, withheld_contender_keys) = c;
+    let (base, declared, rt_id, old_inject, pending_update, has_prov, contender_keys, withheld_contender_keys, deps) = c;
     if old_inject.is_some() || has_prov {
       self.inner.root.bump_adm_structural();
     }
@@ -341,6 +347,7 @@ impl Fiber {
     }
     self.unregister_providers_and_watchers(&declared, has_prov, base.as_ref(), old_inject.as_deref());
     self.wake_withheld_contenders(withheld_contender_keys);
+    deps.into_values().for_each(|dep| dep.remove_dependent(self.id()));
     self.notify_settle();
   }
   fn spawn_then_drive<F: Future<Output = ()> + Send + 'static>(&self, make: impl FnOnce(Fiber) -> F) -> bool {
@@ -363,16 +370,19 @@ impl Fiber {
       });
     }
   }
-  fn run_sync_fallback_cleanup(&self, (signal, tasks_cancel, mut disposables, provisions, deps): CleanupParts, complete: bool) {
+  fn run_sync_fallback_cleanup(&self, (signal, tasks_cancel, mut disposables, provisions): CleanupParts, complete: bool) {
     if !provisions.is_empty() {
       self.detach_provisions_from_providers(&provisions);
       provisions.values().for_each(|b| _ = self.inner.root.services.unregister_binding(b, false));
     }
     signal.into_iter().chain(tasks_cancel).for_each(|sig| sig.trigger(None));
     self.drain_disposables_sync(&mut disposables, &mut SyncMode::Fallback);
-    deps.into_values().for_each(|dep| dep.remove_dependent(self.id()));
     provisions.values().for_each(|b| self.inner.root.services.wake_contenders(&b.name, b.realm));
-    complete.then(|| self.complete_disposed(true));
+    if complete {
+      self.complete_disposed(true);
+    } else {
+      self.detach_dependencies();
+    }
   }
   pub(super) fn dispose_sync_fallback(&self) {
     let parts = {
@@ -433,7 +443,7 @@ impl Fiber {
       if !d.is_running() {
         return;
       }
-      (d.tasks_cancel.get_or_insert_with(|| AbortSignal { inner: AbortInner::new(false) }).clone(), self.enter_task())
+      (d.tasks_cancel.get_or_insert_with(|| AbortSignal::new(false)).clone(), self.enter_task())
     };
     self.inner.root.runtime.spawn(Box::pin(async move {
       let _g = guard;
@@ -541,9 +551,10 @@ impl Fiber {
   }
   fn extract_disposed_locked(&self, d: &mut FiberData, clear_driver: bool) -> DisposedCleanup {
     (d.live, d.needs_reeval, d.needs_restart, d.observed) = (false, false, false, d.requested);
+    d.optional_ids.clear();
     clear_driver.then(|| d.driver_active = false);
-    let (has_prov, pending_update, contender_keys, withheld_contender_keys) =
-      (std::mem::take(&mut d.has_provider_entry), d.pending_update.take(), std::mem::take(&mut d.contender_keys), std::mem::take(&mut d.withheld_contender_keys));
+    let (has_prov, pending_update, contender_keys, withheld_contender_keys, deps) =
+      (std::mem::take(&mut d.has_provider_entry), d.pending_update.take(), std::mem::take(&mut d.contender_keys), std::mem::take(&mut d.withheld_contender_keys), std::mem::take(&mut d.dependencies));
     self.set_state_locked(d, FiberState::Disposed);
     let (base, declared, rt_id, old_inject) = if self.inner.is_root {
       (None, Vec::new(), None, None)
@@ -554,7 +565,7 @@ impl Fiber {
       let rt_id = d.runtime.take().and_then(|r| r.remove_fiber(self.id()).then_some(r.id));
       (base, decl, rt_id, old_inj)
     };
-    (base, declared, rt_id, old_inject, pending_update, has_prov, contender_keys, withheld_contender_keys)
+    (base, declared, rt_id, old_inject, pending_update, has_prov, contender_keys, withheld_contender_keys, deps)
   }
   fn take_inline_driver(&self) -> Option<BoxFuture<'_, ()>> {
     let bits = self.inner.state_bits.load(Ordering::Acquire);
@@ -755,7 +766,7 @@ impl Fiber {
       (inserted, self.push_internal_disposable(&mut d, InternalDisposer::Provider { svcs, binding }, Some(label)))
     };
     if inserted {
-      (!self.inner.is_root).then(|| write(&self.inner.root.components.providers).add(self, &n));
+      (!self.inner.is_root).then(|| self.inner.root.components.add_provider(self, &n));
       self.inner.root.bump_adm_service_hashed(h);
     }
     Ok(disp)
@@ -791,7 +802,7 @@ impl Fiber {
     })
   }
   pub(super) fn try_dispose_sync_into(&self, detach_parent: bool, prechecked: bool) -> bool {
-    let (parent_disp, signal, tasks_cancel, mut disposables, deps, fast_cleanup) = {
+    let (parent_disp, signal, tasks_cancel, mut disposables, fast_cleanup) = {
       let mut d = write(&self.inner.data);
       if d.state == FiberState::Disposed {
         return true;
@@ -799,20 +810,18 @@ impl Fiber {
       if !self.can_dispose_sync_locked(&d, (!prechecked).then_some(0)) {
         return false;
       }
-      (d.disposed, d.needs_restart, d.needs_reeval, d.live, d.requested) = (true, false, false, false, d.requested + 1);
-      d.optional_ids.clear();
+      (d.disposed, d.needs_restart, d.needs_reeval, d.requested) = (true, false, false, d.requested + 1);
       let parent_disp = detach_parent.then(|| d.parent_disposer.take()).flatten();
-      let (signal, tasks_cancel, disposables, deps) = (d.signal.take(), d.tasks_cancel.take(), std::mem::take(&mut d.disposables), std::mem::take(&mut d.dependencies));
+      let (signal, tasks_cancel, disposables) = (d.signal.take(), d.tasks_cancel.take(), std::mem::take(&mut d.disposables));
       let fast = if disposables.is_empty() && signal.is_none() {
         Some(self.extract_disposed_locked(&mut d, true))
       } else {
         (d.driver_active = true, self.set_state_locked(&mut d, FiberState::Unloading), None).2
       };
-      (parent_disp, signal, tasks_cancel, disposables, deps, fast)
+      (parent_disp, signal, tasks_cancel, disposables, fast)
     };
     parent_disp.into_iter().for_each(|pd| pd.entry.detach_from_owner());
     drop(tasks_cancel);
-    deps.into_values().for_each(|dep| dep.remove_dependent(self.id()));
     if let Some(cleanup) = fast_cleanup {
       return (self.finish_disposed_cleanup(cleanup), true).1;
     }
@@ -855,9 +864,7 @@ impl Fiber {
     if !self.inner.is_root {
       let old_provs = old_rt.as_ref().map_or(&[][..], |r| r.provide.as_slice());
       if old_provs != runtime.provide.as_slice() {
-        let mut idx = write(&self.inner.root.components.providers);
-        old_provs.iter().for_each(|svc| idx.remove(self.id(), svc));
-        runtime.provide.iter().for_each(|svc| idx.add(self, svc));
+        self.inner.root.components.replace_declared_providers(self, old_provs, &runtime.provide);
       }
       let empty = empty_inject();
       self.inner.root.services.update_watchers(self, &base, old_inject.as_deref().unwrap_or(&empty), &new_inject);
@@ -939,11 +946,7 @@ impl Fiber {
     while let Some(entry) = disposables.pop_back() {
       self.dispose_effect_entry(entry, &mut get_deadline).await.map(|err| timeout_err.get_or_insert(err));
     }
-    let deps = {
-      let mut d = write(&self.inner.data);
-      ((d.live, d.optional_ids) = (false, Vec::new()), std::mem::take(&mut d.dependencies)).1
-    };
-    deps.into_values().for_each(|dep| dep.remove_dependent(self.id()));
+    self.detach_dependencies();
     if !provisions.is_empty() {
       let wake_now = FiberState::is_disposed_bits(self.inner.state_bits.load(Ordering::Acquire)) || {
         let mut d = write(&self.inner.data);

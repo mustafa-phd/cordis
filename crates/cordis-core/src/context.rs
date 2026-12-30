@@ -21,10 +21,10 @@ use std::{
 static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
 
 const ADM_SVC_STRIPES: usize = 64;
-pub(crate) const LEASE_SHARDS: usize = 16;
+pub(super) const LEASE_SHARDS: usize = 16;
 
 #[repr(align(64))]
-pub(crate) struct PaddedLease<T>(pub(crate) T);
+pub(super) struct PaddedLease<T>(pub(super) T);
 
 static NEXT_LEASE_SHARD: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
@@ -32,11 +32,11 @@ thread_local! {
 }
 
 #[inline(always)]
-pub(crate) fn tls_lease_shard() -> usize {
+pub(super) fn tls_lease_shard() -> usize {
   LEASE_SHARD.try_with(|&s| s).unwrap_or(0)
 }
 
-pub(crate) type ContextLeaseTable = OnceLock<Box<[Arc<PaddedLease<Context>>; LEASE_SHARDS]>>;
+type ContextLeaseTable = OnceLock<Box<[Arc<PaddedLease<Context>>; LEASE_SHARDS]>>;
 
 pub(super) struct RootState {
   pub(super) runtime_id: u64,
@@ -151,7 +151,7 @@ impl Context {
     }
   }
   #[inline(always)]
-  pub(crate) fn clone_leased(&self) -> crate::service::ScopedContext {
+  pub(super) fn clone_leased(&self) -> crate::service::ScopedContext {
     if let Some(table) = &self.leases {
       let shards = table.get_or_init(|| {
         let base = Context { inner: Arc::clone(&self.inner), leases: None };
@@ -271,8 +271,7 @@ impl Context {
     self.inner.root.runtime.tick().await;
   }
   pub async fn flush(&self) {
-    let rt = &self.inner.root.runtime;
-    rt.wait_until(&rt.idle, || rt.active.load(Ordering::Acquire) == 0).await;
+    self.inner.root.runtime.wait_idle().await;
   }
   #[inline]
   pub(super) fn with_intercepts<M: Clone + Send + Sync + 'static, R>(&self, name: &str, leading: Option<M>, f: impl FnOnce(&[M]) -> R) -> R {

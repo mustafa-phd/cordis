@@ -2,7 +2,7 @@ use crate::{
   context::Context,
   fiber::Fiber,
   service::Service,
-  utils::{AnyArc, CoreError, lock::read},
+  utils::{AnyArc, CoreError},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -118,7 +118,7 @@ impl Inject {
   pub(super) fn has_required(&self) -> bool {
     self.required_count > 0
   }
-  fn requirement(&self, name: &str) -> Option<bool> {
+  pub(super) fn requirement(&self, name: &str) -> Option<bool> {
     self.find(name).map(|(r, _)| r)
   }
   pub(super) fn keys(&self) -> impl Iterator<Item = &str> {
@@ -184,21 +184,11 @@ pub(super) fn resolve_admission(ctx: &Context, name: &str, realm: RealmId, iso_v
   let (prefix, mut cur) = (name.split_once('.').map(|(p, _)| p), Some(ctx));
   while let Some(cur_ctx) = cur.filter(|c| c.realm_and_version(name).1 == iso_ver) {
     let f = cur_ctx.fiber();
-    let check_inject = !f.is_root() && f.inner.parent.as_ref().map_or(0, |p| p.realm_and_version(name).1) == iso_ver;
-    let adm = {
-      let d = read(&f.inner.data);
-      if d.provisions.contains(name, realm) {
-        Some(false)
-      } else if check_inject {
-        d.inject.as_deref().and_then(|i| i.requirement(name).or_else(|| prefix.and_then(|p| i.requirement(p)))).map(|req| !req)
-      } else {
-        None
-      }
-    };
+    let (adm, next) = f.check_admission_step(name, prefix, realm, iso_ver);
     if let Some(opt) = adm {
       return if f.id() == fiber.id() { AdmResolution::SelfFiber(opt) } else { AdmResolution::Ancestor(f.clone(), opt) };
     }
-    cur = (!f.is_root() && check_inject).then(|| f.inner.parent.as_ref()).flatten();
+    cur = next;
   }
   AdmResolution::Denied
 }

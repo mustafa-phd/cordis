@@ -121,7 +121,7 @@ impl EffectEntry {
     }
   }
   #[inline]
-  pub(crate) fn with_event_hook<R>(&self, f: impl FnOnce(&EventBus, &HookEntry) -> R) -> Option<R> {
+  pub(super) fn with_event_hook<R>(&self, f: impl FnOnce(&EventBus, &HookEntry) -> R) -> Option<R> {
     if self.disposed.load(Ordering::Acquire) {
       return None;
     }
@@ -293,6 +293,10 @@ pub struct Disposable {
   pub(crate) entry: Arc<EffectEntry>,
 }
 impl Disposable {
+  #[inline]
+  pub(crate) fn with_event_hook<R>(&self, f: impl FnOnce(&EventBus, &HookEntry) -> R) -> Option<R> {
+    self.entry.with_event_hook(f)
+  }
   pub fn id(&self) -> u64 {
     self.entry.id
   }
@@ -347,10 +351,13 @@ impl Disposable {
 
 #[derive(Default)]
 pub(crate) struct RuntimeTracker {
-  pub(crate) active: AtomicUsize,
-  pub(crate) idle: Notify,
+  pub(super) active: AtomicUsize,
+  idle: Notify,
 }
 impl RuntimeTracker {
+  pub(crate) async fn wait_idle(&self) {
+    self.wait_until(&self.idle, || self.active.load(Ordering::Acquire) == 0).await;
+  }
   pub(super) fn exit_work(&self) {
     (self.active.fetch_sub(1, Ordering::AcqRel) == 1).then(|| self.idle.notify_waiters());
   }

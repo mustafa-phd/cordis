@@ -1244,3 +1244,237 @@ async fn wave43a_try_replace_unmounted_and_disposed_component_redirects_future_m
   assert_eq!(f3.name(), "chain-g");
   f3.dispose().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_dispose_defers_dependency_detachment_until_on_dispose_finishes() {
+  use cordis_core::Service;
+  use std::sync::atomic::AtomicBool;
+  struct SyncOrderDb {
+    closed: Arc<AtomicBool>,
+  }
+  cordis_core::impl_service!(SyncOrderDb => "sync.order.db");
+
+  let root = Context::new();
+  let db_closed = Arc::new(AtomicBool::new(false));
+  let closed_in_prov = Arc::clone(&db_closed);
+  let provider = root
+    .use_component(Component::new(move |ctx| {
+      let c = Arc::clone(&closed_in_prov);
+      ctx.provide(Arc::new(SyncOrderDb { closed: Arc::clone(&c) }))?;
+      ctx.on_dispose(move || {
+        c.store(true, Ordering::SeqCst);
+        Ok(())
+      })?;
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
+  provider.await_active().await.unwrap();
+
+  let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+  let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+  let entered_slot = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+  let release_slot = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+  let observed_in_dispose = Arc::new(std::sync::Mutex::new(None::<Result<bool, CoreError>>));
+  let obs_in = Arc::clone(&observed_in_dispose);
+
+  let consumer = root
+    .use_component(
+      Component::new(move |ctx| {
+        assert!(!ctx.service::<SyncOrderDb>()?.closed.load(Ordering::SeqCst));
+        let (c2, etx, rrx, obs) = (ctx.clone(), Arc::clone(&entered_slot), Arc::clone(&release_slot), Arc::clone(&obs_in));
+        ctx.on_dispose(move || {
+          if let Some(tx) = etx.lock().unwrap().take() {
+            let _ = tx.send(());
+          }
+          if let Some(rx) = rrx.lock().unwrap().take() {
+            let _ = rx.recv();
+          }
+          let res = c2.service::<SyncOrderDb>().map(|db| db.closed.load(Ordering::SeqCst));
+          *obs.lock().unwrap() = Some(res);
+          Ok(())
+        })?;
+        Ok(EffectOutput::None)
+      })
+      .with_inject([SyncOrderDb::NAME]),
+    )
+    .unwrap();
+  consumer.await_active().await.unwrap();
+
+  let c_handle = tokio::task::spawn_blocking({
+    let c = consumer.clone();
+    let handle = tokio::runtime::Handle::current();
+    move || handle.block_on(c.dispose())
+  });
+  entered_rx.await.unwrap();
+
+  let p_task = tokio::spawn({
+    let p = provider.clone();
+    async move { p.dispose().await }
+  });
+  while root.get_service::<SyncOrderDb>().is_some() {
+    tokio::task::yield_now().await;
+  }
+  assert!(!db_closed.load(Ordering::SeqCst), "provider must not run teardown while consumer sync on_dispose is active");
+
+  release_tx.send(()).unwrap();
+  c_handle.await.unwrap().unwrap();
+  p_task.await.unwrap().unwrap();
+
+  assert_eq!(*observed_in_dispose.lock().unwrap(), Some(Ok(false)), "consumer sync on_dispose must still resolve bound dependency before provider closes it");
+  assert!(db_closed.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn sync_dispose_deferred_async_child_keeps_parent_dependency_attached() {
+  use cordis_core::Service;
+  use std::sync::atomic::AtomicBool;
+  struct DeferredChildDb;
+  cordis_core::impl_service!(DeferredChildDb => "sync.deferred.child.db");
+
+  let root = Context::new();
+  let db_closed = Arc::new(AtomicBool::new(false));
+  let c_prov = Arc::clone(&db_closed);
+  let provider = root
+    .use_component(Component::new(move |ctx| {
+      ctx.provide(Arc::new(DeferredChildDb))?;
+      let c = Arc::clone(&c_prov);
+      ctx.on_dispose(move || {
+        c.store(true, Ordering::SeqCst);
+        Ok(())
+      })?;
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
+  provider.await_active().await.unwrap();
+
+  let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+  let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+  let etx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+  let rrx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+  let parent = root
+    .use_component(
+      Component::new(move |ctx| {
+        let _ = ctx.service::<DeferredChildDb>()?;
+        let (etx, rrx) = (Arc::clone(&etx), Arc::clone(&rrx));
+        ctx.use_component(Component::new(move |_| {
+          let (etx, rrx) = (Arc::clone(&etx), Arc::clone(&rrx));
+          Ok(EffectOutput::async_disposer(move || {
+            let tx = etx.lock().unwrap().take();
+            let rx = rrx.lock().unwrap().take();
+            Box::pin(async move {
+              if let Some(tx) = tx {
+                let _ = tx.send(());
+              }
+              if let Some(rx) = rx {
+                let _ = rx.await;
+              }
+              Ok(())
+            })
+          }))
+        }))?;
+        Ok(EffectOutput::None)
+      })
+      .with_inject([DeferredChildDb::NAME]),
+    )
+    .unwrap();
+  parent.await_active().await.unwrap();
+
+  let parent_disp = tokio::spawn({
+    let p = parent.clone();
+    async move { p.dispose().await }
+  });
+  entered_rx.await.unwrap();
+
+  let prov_disp = tokio::spawn({
+    let p = provider.clone();
+    async move { p.dispose().await }
+  });
+  while root.get_service::<DeferredChildDb>().is_some() {
+    tokio::task::yield_now().await;
+  }
+  assert!(!db_closed.load(Ordering::SeqCst), "provider must wait for deferred async child disposal to finish");
+
+  let _ = release_tx.send(());
+  parent_disp.await.unwrap().unwrap();
+  prov_disp.await.unwrap().unwrap();
+  assert!(db_closed.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn sync_dispose_empty_disposables_fast_path_detaches_dependencies() {
+  use cordis_core::Service;
+  struct FastPathDb;
+  cordis_core::impl_service!(FastPathDb => "sync.fast.path.db");
+
+  let root = Context::new();
+  let provider = root
+    .use_component(Component::new(|ctx| {
+      ctx.provide(Arc::new(FastPathDb))?;
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
+  provider.await_active().await.unwrap();
+
+  let consumer = root
+    .use_component(
+      Component::new(|ctx| {
+        let _ = ctx.service::<FastPathDb>()?;
+        Ok(EffectOutput::None)
+      })
+      .with_inject([FastPathDb::NAME]),
+    )
+    .unwrap();
+  consumer.await_active().await.unwrap();
+
+  consumer.dispose().await.unwrap();
+  assert!(consumer.is_disposed());
+  provider.dispose().await.unwrap();
+  assert!(provider.is_disposed());
+}
+
+#[test]
+fn sync_fallback_dispose_preserves_bound_dep_during_on_dispose() {
+  use cordis_core::Service;
+  struct FallbackDb(u32);
+  cordis_core::impl_service!(FallbackDb => "sync.fallback.db");
+
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+  let (root, provider, consumer, observed) = rt.block_on(async {
+    let root = Context::new();
+    let provider = root
+      .use_component(Component::new(|ctx| {
+        ctx.provide(Arc::new(FallbackDb(42)))?;
+        Ok(EffectOutput::None)
+      }))
+      .unwrap();
+    provider.await_active().await.unwrap();
+
+    let observed = Arc::new(std::sync::Mutex::new(None::<Result<u32, CoreError>>));
+    let obs = Arc::clone(&observed);
+    let consumer = root
+      .use_component(
+        Component::new(move |ctx| {
+          let _ = ctx.service::<FallbackDb>()?;
+          let (c2, obs) = (ctx.clone(), Arc::clone(&obs));
+          ctx.on_dispose(move || {
+            *obs.lock().unwrap() = Some(c2.service::<FallbackDb>().map(|d| d.0));
+            Ok(())
+          })?;
+          Ok(EffectOutput::None)
+        })
+        .with_inject([FallbackDb::NAME]),
+      )
+      .unwrap();
+    consumer.await_active().await.unwrap();
+    (root, provider, consumer, observed)
+  });
+
+  // Dispose outside any Tokio runtime to exercise the sync non-Tokio path.
+  let mut fut = std::pin::pin!(consumer.dispose());
+  let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+  assert!(matches!(fut.as_mut().poll(&mut cx), std::task::Poll::Ready(Ok(()))));
+  assert_eq!(*observed.lock().unwrap(), Some(Ok(42)));
+  assert!(consumer.is_disposed());
+  rt.block_on(provider.dispose()).unwrap();
+  drop(root);
+}

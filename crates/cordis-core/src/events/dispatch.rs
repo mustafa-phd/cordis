@@ -200,7 +200,7 @@ impl EventBus {
     }
   }
   pub(super) fn listener_priority(&self, name: &str, handle: &Disposable) -> Option<i32> {
-    handle.entry.with_event_hook(|bus, h| {
+    handle.with_event_hook(|bus, h| {
       (bus.id == self.id && h.is_alive())
         .then(|| match h.slot.get()? {
           HookSlot::Exact(_, en, prio) => (*en == name).then_some(*prio),
