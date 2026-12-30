@@ -165,24 +165,8 @@ impl TempFile {
   ///
   /// On failure, returns [`PersistError`] containing the error and the armed
   /// [`TempFile`] so the caller can retry or drop it for automatic cleanup.
-  pub async fn persist(mut self, dest: impl Into<PathInput>) -> Result<Url, PersistError> {
-    let target = match self.0.fs.resolve(dest) {
-      Ok(u) => u,
-      Err(error) => return Err(PersistError { error, file: self }),
-    };
-    if target == self.0.url {
-      self.0.armed = false;
-      return Ok(target);
-    }
-    match self.0.fs.rename_same_mount(&self.0.url, &target).await {
-      Ok(()) => {
-        self.0.armed = false;
-        self.0.fs.sync_parent_dir_best_effort(&target).await;
-        Ok(target)
-      }
-      Err(err) if err.code == FsErrorCode::CrossesDevices => self.persist_cross_device(target, false).await,
-      Err(error) => Err(PersistError { error, file: self }),
-    }
+  pub async fn persist(self, dest: impl Into<PathInput>) -> Result<Url, PersistError> {
+    self.persist_inner(dest, false).await
   }
   /// Atomically persists the temporary file to `dest` without overwriting an existing entry.
   ///
@@ -195,7 +179,10 @@ impl TempFile {
   /// Fails with [`FsErrorCode::AlreadyExists`] if `dest` already exists. On
   /// failure, returns [`PersistError`] containing the error and the armed
   /// [`TempFile`].
-  pub async fn persist_noclobber(mut self, dest: impl Into<PathInput>) -> Result<Url, PersistError> {
+  pub async fn persist_noclobber(self, dest: impl Into<PathInput>) -> Result<Url, PersistError> {
+    self.persist_inner(dest, true).await
+  }
+  async fn persist_inner(mut self, dest: impl Into<PathInput>, noclobber: bool) -> Result<Url, PersistError> {
     let target = match self.0.fs.resolve(dest) {
       Ok(u) => u,
       Err(error) => return Err(PersistError { error, file: self }),
@@ -204,14 +191,17 @@ impl TempFile {
       self.0.armed = false;
       return Ok(target);
     }
-    match self.0.fs.hard_link(&self.0.url, &target).await {
+    let res = if noclobber { self.0.fs.hard_link(&self.0.url, &target).await } else { self.0.fs.rename_same_mount(&self.0.url, &target).await };
+    match res {
       Ok(()) => {
         self.0.armed = false;
-        let _ = self.0.fs.remove_with(&self.0.url, RemoveOptions { recursive: false, force: true }).await;
+        if noclobber {
+          let _ = self.0.fs.remove_with(&self.0.url, RemoveOptions { recursive: false, force: true }).await;
+        }
         self.0.fs.sync_parent_dir_best_effort(&target).await;
         Ok(target)
       }
-      Err(err) if err.code == FsErrorCode::CrossesDevices => self.persist_cross_device(target, true).await,
+      Err(err) if err.code == FsErrorCode::CrossesDevices => self.persist_cross_device(target, noclobber).await,
       Err(error) => Err(PersistError { error, file: self }),
     }
   }

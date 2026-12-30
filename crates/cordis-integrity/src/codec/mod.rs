@@ -236,9 +236,8 @@ impl<const N: usize> postcard::ser_flavors::Flavor for StackOrVecFlavor<'_, N> {
 }
 
 pub fn with_encoded_postcard_bounded<T: Serialize + ?Sized, R>(value: &T, max_bytes: usize, f: impl FnOnce(&[u8]) -> R) -> Result<R, PostcardDecodeError> {
-  let (mut buf, mut overflow_size) = (StackOrVecBuf::<128>::new(), None);
-  postcard::serialize_with_flavor(value, StackOrVecFlavor::new(&mut buf, max_bytes, &mut overflow_size)).map_err(|err| map_bounded_ser_err(err, overflow_size, max_bytes))?;
-  Ok(f(buf.as_slice()))
+  let buf = encode_postcard_bounded(value, max_bytes)?;
+  Ok(f(&buf))
 }
 
 pub fn decode_postcard<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error> {
