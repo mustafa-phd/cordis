@@ -119,8 +119,8 @@ impl ServiceRegistryInner {
     match data {
       SlotData::Eager(v) => Ok(Some(v)),
       SlotData::Lazy(lazy) => self.materialize_slot(binding, &lazy).map(Some),
-      SlotData::Transient(transient) => transient.create().map(Some),
-      SlotData::Scoped(scoped) => scoped.get_or_init_scoped(ctx, &self.lazy_coord).map(Some),
+      SlotData::Transient(transient) => self.decorate_if_present(&binding.name, binding.realm, transient.create()?, None).map(Some),
+      SlotData::Scoped(scoped) => self.decorate_if_present(&binding.name, binding.realm, scoped.get_or_init_scoped(ctx, &self.lazy_coord)?, Some(ctx)).map(Some),
       SlotData::AsyncLazy(_) | SlotData::AsyncTransient(_) | SlotData::AsyncScoped(_) => Err(CoreError::AsyncResolutionRequired(binding.name.as_ref().to_owned())),
       SlotData::Alias { .. } => Ok(None),
     }
@@ -128,8 +128,8 @@ impl ServiceRegistryInner {
   async fn materialize_data_async(&self, ctx: &Context, binding: &Arc<ServiceBinding>, data: SlotData) -> Result<Option<AnyArc>, CoreError> {
     match data {
       SlotData::AsyncLazy(lazy) => self.materialize_async_slot(binding, &lazy).await.map(Some),
-      SlotData::AsyncTransient(transient) => transient.create_async().await.map(Some),
-      SlotData::AsyncScoped(scoped) => scoped.get_or_init_scoped_async(ctx, &self.async_coord).await.map(Some),
+      SlotData::AsyncTransient(transient) => self.decorate_if_present(&binding.name, binding.realm, transient.create_async().await?, None).map(Some),
+      SlotData::AsyncScoped(scoped) => self.decorate_if_present(&binding.name, binding.realm, scoped.get_or_init_scoped_async(ctx, &self.async_coord).await?, Some(ctx)).map(Some),
       sync => self.materialize_data(ctx, binding, sync),
     }
   }
@@ -301,35 +301,51 @@ impl ServiceRegistryInner {
     self.resolve_slot_hashed_async::<S>(ctx, name, name_hash, None, None).await
   }
   #[cold]
-  fn promote_lazy_slot(&self, binding: &Arc<ServiceBinding>, val: &AnyArc) {
+  fn promote_lazy_slot(&self, binding: &Arc<ServiceBinding>, base_val: &AnyArc) -> Result<AnyArc, CoreError> {
     let si = self.shard_idx(binding.name_hash, binding.realm);
-    let old = {
+    let (dec_ver, published) = self.compose_initial(&binding.name, binding.realm, base_val)?;
+    let (old, promoted, existing, needs_recompose) = {
       let (_w, cur) = (lock(&self.shard_locks[si]), self.by_name[si].load());
-      cur.get(&binding.name, binding.realm).and_then(|c| c.load_full()).filter(|e| e.binding.id == binding.id && matches!(e.data, SlotData::Lazy(_) | SlotData::AsyncLazy(_))).map(|e| {
-        let old_val = {
-          let mut bv = write(&binding.val);
-          matches!(bv.0, SlotData::Lazy(_) | SlotData::AsyncLazy(_)).then(|| std::mem::replace(&mut bv.0, SlotData::Eager(Arc::clone(val))))
-        };
-        (old_val, self.write_slot(si, &cur, &binding.name, binding.realm, e.typed_key, Arc::new(SlotEntry { data: SlotData::Eager(Arc::clone(val)), ..(*e).clone() })))
-      })
+      match cur.get(&binding.name, binding.realm).and_then(|c| c.load_full()).filter(|e| e.binding.id == binding.id) {
+        Some(e) if matches!(e.data, SlotData::Lazy(_) | SlotData::AsyncLazy(_)) => {
+          let old_val = {
+            let mut bv = write(&binding.val);
+            matches!(bv.0, SlotData::Lazy(_) | SlotData::AsyncLazy(_)).then(|| std::mem::replace(&mut bv.0, SlotData::Eager(Arc::clone(base_val))))
+          };
+          let old_slot = self.write_slot(si, &cur, &binding.name, binding.realm, e.typed_key, Arc::new(SlotEntry { data: SlotData::Eager(Arc::clone(&published)), ..(*e).clone() }));
+          (Some((old_val, old_slot)), true, None, self.decorator_version(&binding.name, binding.realm) != dec_ver)
+        }
+        Some(e) => {
+          let ex = match &e.data {
+            SlotData::Eager(v) => Some(Arc::clone(v)),
+            _ => None,
+          };
+          (None, false, ex, false)
+        }
+        None => (None, false, None, false),
+      }
     };
-    let promoted = old.is_some();
     drop(old);
+    if needs_recompose {
+      self.recompose_slot(&binding.name, binding.realm)?;
+    }
     if promoted && binding.ctx.fiber().is_ready() {
       self.notify_service_change(&binding.ctx, &binding.name, binding.realm);
     }
+    if needs_recompose && let Some(SlotData::Eager(v)) = self.by_name[si].load().get(&binding.name, binding.realm).and_then(|c| c.load_full()).map(|e| e.data.clone()) {
+      return Ok(v);
+    }
+    Ok(existing.unwrap_or(published))
   }
   #[cold]
   fn materialize_slot(&self, binding: &Arc<ServiceBinding>, lazy: &LazySlot<LazyFactoryFn>) -> Result<AnyArc, CoreError> {
     let val = lazy.get_or_init(&self.lazy_coord)?;
-    self.promote_lazy_slot(binding, &val);
-    Ok(val)
+    self.promote_lazy_slot(binding, &val)
   }
   #[cold]
   async fn materialize_async_slot(&self, binding: &Arc<ServiceBinding>, lazy: &LazySlot<AsyncFactoryFn>) -> Result<AnyArc, CoreError> {
     let val = lazy.get_or_init_async(&self.async_coord).await?;
-    self.promote_lazy_slot(binding, &val);
-    Ok(val)
+    self.promote_lazy_slot(binding, &val)
   }
   #[inline]
   fn populate_tls_cache(&self, ctx: &Context, l: &SlotLookup<'_>, tid: TypeId, shard_idx: usize, fast_weak: Option<(u64, Weak<dyn Any + Send + Sync>, usize, bool)>) {
@@ -457,7 +473,7 @@ impl ServiceRegistryInner {
     }
     Ok((realm, adm.tls_cache_meta(ctx.fiber().id(), struct_ep, svc_ep), af.cloned()))
   }
-  fn resolve_bound_dep(af: Option<&Fiber>, name: &str, realm: RealmId) -> Result<(Arc<ServiceBinding>, SlotData, HopChecks), CoreError> {
+  fn resolve_bound_dep(&self, af: Option<&Fiber>, name: &str, realm: RealmId) -> Result<(Arc<ServiceBinding>, SlotData, HopChecks), CoreError> {
     let miss = || CoreError::NotProvided(name.to_owned());
     let chain = af.and_then(|af| af.bound_dependency_chain(name, realm)).ok_or_else(miss)?;
     let bound = Arc::clone(chain.terminal());
@@ -469,6 +485,7 @@ impl ServiceRegistryInner {
     }
     let slot = match &read(&bound.val).0 {
       SlotData::Alias { .. } => return Err(miss()),
+      SlotData::Eager(v) => SlotData::Eager(self.decorate_if_present(&bound.name, bound.realm, Arc::clone(v), None)?),
       other => other.clone(),
     };
     Ok((bound, slot, checks))
@@ -499,7 +516,7 @@ impl ServiceRegistryInner {
     if let Some(res) = self.with_slot_and_cache(ctx, (name, name_hash, typed, make_weak, realm, ctx.inner.isolate_id, tls_meta), |val, chk| f.take().ok_or_else(miss)?(val, chk))? {
       return Ok(res);
     }
-    let (bound, slot, checks) = Self::resolve_bound_dep(af.as_ref(), name, realm)?;
+    let (bound, slot, checks) = self.resolve_bound_dep(af.as_ref(), name, realm)?;
     let val = Self::verify_checks_and_return(&checks, self.materialize_data(ctx, &bound, slot)?, ctx, name)?.ok_or_else(miss)?;
     f.ok_or_else(miss)?(&val, None)
   }
@@ -537,7 +554,7 @@ impl ServiceRegistryInner {
       self.cache_slow_typed(ctx, si, &l, typed_key, slow_alias);
       return to_scoped(&val, chk);
     }
-    let (bound, slot, checks) = Self::resolve_bound_dep(af_opt.as_ref(), name, realm)?;
+    let (bound, slot, checks) = self.resolve_bound_dep(af_opt.as_ref(), name, realm)?;
     let val = Self::verify_checks_and_return(&checks, self.materialize_data_async(ctx, &bound, slot).await?, ctx, name)?.ok_or_else(miss)?;
     to_scoped(&val, None)
   }

@@ -6,7 +6,7 @@ use super::{
 use crate::{
   context::{Context, LEASE_SHARDS, PaddedLease},
   fiber::{Disposable, Fiber, WeakFiber},
-  inspect::{ServiceInfo, ServiceKind, ServiceTarget},
+  inspect::{DecoratorInfo, ServiceInfo, ServiceKind, ServiceTarget},
   reflect::RealmId,
   utils::{
     AnyArc, CachePadded, CoreError, EffectLabel, FAST_HASH_K, FastMap, HASH_GOLDEN_RATIO, RealmMap, SingleOrMap, hash_seed, hash_str_const,
@@ -386,6 +386,7 @@ pub(crate) struct ServiceRegistryInner {
   pub(super) lazy_coord: InitCoordinator,
   pub(super) async_coord: AsyncInitCoordinator,
   pub(super) multi: OnceLock<Box<super::multi::MultiRegistry>>,
+  pub(super) decorators: OnceLock<Box<super::decorator::DecoratorRegistry>>,
 }
 impl ServiceRegistryInner {
   #[inline]
@@ -400,7 +401,23 @@ impl Default for ServiceRegistryInner {
     let by_type = std::array::from_fn(|_| CachePadded(TypedBucket { single: ArcSwapOption::empty(), map: ArcSwap::new(Arc::clone(&EMPTY_TYPED_SHARD)), ver: AtomicU64::new(0) }));
     let (watcher_count, watchers, contender_count, contenders) = (CachePadded(AtomicUsize::new(0)), RwLock::default(), AtomicUsize::new(0), Mutex::default());
     let (alias_count, reverse_aliases, lazy_coord, async_coord) = (CachePadded(AtomicUsize::new(0)), RwLock::default(), InitCoordinator::default(), AsyncInitCoordinator::default());
-    Self { id, seed, shard_locks, by_name, by_type, watcher_count, watchers, contender_count, contenders, alias_count, reverse_aliases, lazy_coord, async_coord, multi: OnceLock::new() }
+    Self {
+      id,
+      seed,
+      shard_locks,
+      by_name,
+      by_type,
+      watcher_count,
+      watchers,
+      contender_count,
+      contenders,
+      alias_count,
+      reverse_aliases,
+      lazy_coord,
+      async_coord,
+      multi: OnceLock::new(),
+      decorators: OnceLock::new(),
+    }
   }
 }
 fn box_sync_factory<T: Any + Send + Sync + 'static, F: Fn(&Context) -> Result<Arc<T>, CoreError> + Send + Sync + 'static>(factory: F) -> Box<LazyFactoryFn> {
@@ -527,7 +544,9 @@ impl Context {
     self.fiber().assert_running_generation(self.generation()).map_err(|_| CoreError::InactiveContext(name.to_owned()))?;
     let (inner, realm) = (&self.inner.root.services, self.realm_id(name));
     let si = inner.shard_idx(hash_str_const(name), realm);
-    let old = {
+    let can_compose = inner.decorators.get().is_some() && inner.by_name[si].load().get(name, realm).and_then(|c| c.load_full()).is_some_and(|e| e.binding.ctx.fiber().id() == self.fiber().id());
+    let (dec_ver, published) = if can_compose { inner.compose_initial(name, realm, value)? } else { (0, Arc::clone(value)) };
+    let (old, needs_recompose) = {
       let (_w, guard) = (lock(&inner.shard_locks[si]), inner.by_name[si].load());
       let Some(entry) = guard.get(name, realm).and_then(|c| c.load_full()) else { return Err(CoreError::CannotSetWithoutProvide(name.to_owned())) };
       let binding = &entry.binding;
@@ -538,13 +557,17 @@ impl Context {
       }
       let old_val = std::mem::replace(&mut *write(&binding.val), (SlotData::Eager(Arc::clone(value)), typed_key, check));
       let removed_old = (old_val.1 != typed_key).then(|| old_val.1.and_then(|t| inner.remove_type_slot(si, t, realm, binding.id))).flatten();
-      let new_entry = Arc::new(SlotEntry { data: SlotData::Eager(Arc::clone(value)), typed_key, check, ..(*entry).clone() });
-      (binding.id, old_val, removed_old, inner.write_slot(si, &guard, &binding.name, realm, typed_key, new_entry))
+      let new_entry = Arc::new(SlotEntry { data: SlotData::Eager(published), typed_key, check, ..(*entry).clone() });
+      let old = (binding.id, old_val, removed_old, inner.write_slot(si, &guard, &binding.name, realm, typed_key, new_entry));
+      (old, inner.decorator_version(name, realm) != dec_ver)
     };
     if let SlotData::Alias { target, target_realm, .. } = &old.1.0 {
       inner.remove_reverse_alias(target, *target_realm, old.0);
     }
     drop(old);
+    if needs_recompose {
+      inner.recompose_slot(name, realm)?;
+    }
     self.fiber().is_ready().then(|| inner.notify_service_change(self, name, realm));
     Ok(())
   }
@@ -570,25 +593,31 @@ impl Context {
       self.inner.root.components.detect_cycle_for(fiber.id(), &fiber.name(), &fctx, &inject, &provs)?;
     }
     let name_hash = hash_str_const(&name);
-    let (si, binding) = (
-      inner.shard_idx(name_hash, realm),
-      Arc::new(ServiceBinding {
-        id: binding_id,
-        name_hash,
-        name: Arc::clone(&name),
-        ctx: self.clone(),
-        realm,
-        val: RwLock::new((data.clone(), typed_key, check)),
-        dependents: Mutex::new((false, SingleOrMap::Empty)),
-        release_notify: Notify::new(),
-      }),
-    );
-    let alias_info = match &data {
+    let si = inner.shard_idx(name_hash, realm);
+    let (is_eager, dec_ver, published_data) = match &data {
+      SlotData::Eager(base_val) => {
+        let should_compose = inner.decorators.get().is_some() && inner.by_name[si].load().get(&name, realm).is_none_or(|c| c.load().is_none());
+        let (ver, pub_val) = if should_compose { inner.compose_initial(&name, realm, base_val)? } else { (0, Arc::clone(base_val)) };
+        (true, ver, SlotData::Eager(pub_val))
+      }
+      _ => (false, 0, data.clone()),
+    };
+    let binding = Arc::new(ServiceBinding {
+      id: binding_id,
+      name_hash,
+      name: Arc::clone(&name),
+      ctx: self.clone(),
+      realm,
+      val: RwLock::new((data, typed_key, check)),
+      dependents: Mutex::new((false, SingleOrMap::Empty)),
+      release_notify: Notify::new(),
+    });
+    let alias_info = match &published_data {
       SlotData::Alias { target, target_hash, target_realm } => Some((Arc::clone(target), *target_hash, *target_realm)),
       _ => None,
     };
-    let slot_entry = Arc::new(SlotEntry { provider_is_root: fiber.is_root(), data, typed_key, check, binding: Arc::clone(&binding), provider: fiber.clone() });
-    let (conflict, old_slot) = {
+    let slot_entry = Arc::new(SlotEntry { provider_is_root: fiber.is_root(), data: published_data, typed_key, check, binding: Arc::clone(&binding), provider: fiber.clone() });
+    let (conflict, old_slot, needs_recompose) = {
       let (_w, guard) = (lock(&inner.shard_locks[si]), inner.by_name[si].load());
       if let Some(ex) = guard.get(&name, realm).and_then(|c| c.load_full()) {
         let ex = &ex.binding;
@@ -599,9 +628,10 @@ impl Context {
           inner.contender_count.store(cs.len(), Ordering::Release);
           true
         };
-        (Some((ex.ctx.fiber().name(), registered)), None)
+        (Some((ex.ctx.fiber().name(), registered)), None, false)
       } else {
-        (None, Some(inner.write_slot(si, &guard, &name, realm, typed_key, Arc::clone(&slot_entry))))
+        let old = inner.write_slot(si, &guard, &name, realm, typed_key, Arc::clone(&slot_entry));
+        (None, Some(old), is_eager && inner.decorator_version(&name, realm) != dec_ver)
       }
     };
     drop(old_slot);
@@ -612,6 +642,9 @@ impl Context {
       return Err(CoreError::AlreadyRegistered { service: name.as_ref().to_owned(), owner: owner_name });
     }
     let rollback = || (_ = inner.unregister_binding(&binding, false), inner.wake_contenders(&binding.name, binding.realm)).0;
+    if needs_recompose && let Err(err) = inner.recompose_slot(&name, realm) {
+      return Err((rollback(), err).1);
+    }
     if let Some((target, target_hash, target_realm)) = alias_info {
       let mut rev = write(&inner.reverse_aliases);
       rev.with_entry_or_default(Arc::clone(&target), target_realm, |m| m.insert(slot_entry.binding.id, slot_entry));
@@ -649,6 +682,7 @@ impl ServiceRegistryInner {
         alias_target: e.data.alias_target(),
         aliases: Vec::new(),
         contenders: Vec::new(),
+        decorators: Vec::new(),
       })
       .collect();
     if self.alias_count.load(Ordering::Acquire) > 0 {
@@ -668,6 +702,14 @@ impl ServiceRegistryInner {
           info.contenders = bucket.iter().filter(|(_, w)| w.is_alive()).map(|(&id, _)| id).collect();
           info.contenders.sort_unstable();
           info.contenders.dedup();
+        }
+      }
+    }
+    if let Some(decs) = self.decorators.get() {
+      let map = decs.snapshot_map();
+      for info in &mut out {
+        if let Some(bucket) = map.get(&info.name, info.realm) {
+          info.decorators = bucket.entries.iter().map(|d| DecoratorInfo { id: d.id, fiber_id: d.fiber_id, priority: d.priority }).collect();
         }
       }
     }
