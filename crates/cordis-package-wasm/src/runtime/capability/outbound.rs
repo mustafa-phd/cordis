@@ -465,7 +465,10 @@ impl OutboundHostMatcher {
       (url, port)
     } else {
       let url = Url::parse(&format!("http://{trimmed}")).map_err(|e| bad_host_pattern(raw, &format!("invalid host/port: {e}")))?;
-      let port = url.port().or_else(|| if trimmed.contains(":80") { Url::parse(&format!("https://{trimmed}")).ok().and_then(|u| u.port()).filter(|&p| p == 80) } else { None });
+      let port = url.port().or_else(|| {
+        let authority = trimmed.strip_suffix(['/', '\\']).unwrap_or(trimmed);
+        authority.rsplit_once(':').filter(|&(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())).map(|_| 80)
+      });
       (url, port)
     };
     let scheme = if has_scheme {
