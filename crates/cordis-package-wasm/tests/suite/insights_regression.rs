@@ -355,3 +355,39 @@ async fn forbidden_native_extensions_rejected_by_wasm_plugin_loader() {
     }
   }
 }
+
+#[test]
+fn outbound_host_matcher_preserves_leading_zero_port_80_in_fallback_patterns() {
+  use cordis_package_wasm::{OutboundHostMatcher, WasmHostError};
+  use url::Url;
+
+  for (pattern, canonical_host) in [
+    ("127.0.0.1:0080", "127.0.0.1"),
+    ("127.0.0.1:080/", "127.0.0.1"),
+    ("127.0.0.1:080\\", "127.0.0.1"),
+    ("[::1]:0080", "[::1]"),
+    ("xn--bcher-kva.example:0080", "xn--bcher-kva.example"),
+    ("bücher.example:0080", "xn--bcher-kva.example"),
+    ("0x7f.0.0.1:080", "127.0.0.1"),
+  ] {
+    let matcher = OutboundHostMatcher::compile([pattern]).unwrap_or_else(|e| panic!("pattern {pattern:?} should compile: {e}"));
+    for allowed in [format!("http://{canonical_host}/"), format!("http://{canonical_host}:80/"), format!("https://{canonical_host}:80/")] {
+      assert!(matcher.is_allowed(&Url::parse(&allowed).unwrap()), "pattern {pattern:?} must allow {allowed}");
+    }
+    for denied in [format!("http://{canonical_host}:9999/"), format!("https://{canonical_host}/"), format!("https://{canonical_host}:443/")] {
+      assert!(!matcher.is_allowed(&Url::parse(&denied).unwrap()), "pattern {pattern:?} must deny {denied}");
+    }
+  }
+
+  for (pattern, canonical_host) in [("[::80]", "[::80]"), ("[::1]", "[::1]")] {
+    let matcher = OutboundHostMatcher::compile([pattern]).unwrap_or_else(|e| panic!("pattern {pattern:?} should compile: {e}"));
+    for allowed in [format!("http://{canonical_host}/"), format!("https://{canonical_host}/"), format!("http://{canonical_host}:9999/")] {
+      assert!(matcher.is_allowed(&Url::parse(&allowed).unwrap()), "unported pattern {pattern:?} must keep wildcard-port behavior for {allowed}");
+    }
+  }
+
+  for invalid in ["[::1]:", "127.0.0.1:"] {
+    let err = OutboundHostMatcher::compile([invalid]).expect_err(&format!("invalid pattern {invalid:?} must fail"));
+    assert!(matches!(err, WasmHostError::InvalidManifest(_)), "expected InvalidManifest for {invalid:?}, got: {err:?}");
+  }
+}
