@@ -24,7 +24,7 @@ use crate::{
 };
 use cordis_core::{
   lock::lock,
-  {Context, CoreError, ErrorEvent, EventKey, FiberErrorReport, Inject},
+  {Context, CoreError, Inject},
 };
 use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityLedger};
 use cordis_spec::ConfigValue;
@@ -122,12 +122,7 @@ pub(super) fn record_wasm_ledger_event(ledger: &Mutex<IntegrityLedger>, kind: &s
   let _ = lock(ledger).append(kind, h.finalize());
 }
 fn report_delivery_error(ctx: &Context, err: &WasmHostError) {
-  let report = FiberErrorReport::new(ctx, CoreError::custom(err.to_string()));
-  if !ctx.has_hooks(ErrorEvent::NAME) {
-    eprintln!("[cordis-package-wasm] unhandled event delivery error on fiber #{}: {err}", ctx.fiber().id());
-  } else if let Err(le) = ctx.emit::<ErrorEvent>(&report) {
-    eprintln!("[cordis-package-wasm] error listener failed while reporting fiber #{} error ({err}): {le}", ctx.fiber().id());
-  }
+  ctx.report_error(CoreError::custom(err.to_string()));
 }
 fn call_timeout_err(plugin: &str, stage: WasmLifecycleStage, timeout: Duration) -> WasmHostError {
   WasmHostError::CallTimedOut { timeout }.with_context(WasmErrorContext::new(plugin, stage).with_trap(WasmTrapKind::CallTimedOut { timeout }))

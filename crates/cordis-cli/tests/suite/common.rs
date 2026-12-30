@@ -360,6 +360,7 @@ pub(crate) fn register_latest_int_recorder(comps: &cordis_cli::ComponentMap, nam
     cordis_core::Component::with_config::<cordis_spec::ConfigValue, _>(move |ctx, cfg| {
       if let Some(cordis_spec::ConfigValue::Int(n)) = cfg.get(field) {
         *latest_c.lock().unwrap() = *n;
+        updated_c.notify_waiters();
       }
       let (lc, notify) = (Arc::clone(&latest_c), Arc::clone(&updated_c));
       let _ = ctx.fiber().on_update(move |next, _| {
@@ -635,6 +636,25 @@ pub(crate) mod wasm_helpers {
     })
     .await
   }
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn wait_dir_change_until(dir: &Path, timeout: std::time::Duration, mut pred: impl FnMut() -> bool) -> bool {
+  if pred() {
+    return true;
+  }
+  let fs = cordis_fs::Fs::new();
+  let _mount = fs.mount("file:", Arc::new(cordis_fs::LocalFs::new())).unwrap();
+  let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+  let url = url::Url::from_directory_path(&canon).unwrap();
+  let notify = Arc::new(tokio::sync::Notify::new());
+  let n = Arc::clone(&notify);
+  let w = fs.watch_async_with(url, cordis_fs::WatchOptions { debounce_ms: Some(10), recursive: true, ..Default::default() }).await.unwrap();
+  let unsub = w.on_event(move |_| n.notify_one());
+  let _ = w.wait_ready().await;
+  let ok = wait_notified(&notify, timeout, pred).await;
+  unsub();
+  w.dispose();
+  ok
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) use wasm_helpers::*;

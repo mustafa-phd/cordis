@@ -119,8 +119,7 @@ fn v_bytes(version: &str, build: u32, ev: &[u8]) -> Vec<u8> {
 #[cfg(feature = "hmr")]
 async fn watch_ready(hmr: &WasmHmr, dir: &Path) -> (cordis_fs::Fs, Arc<cordis_fs::Watcher>) {
   let fs = setup_local_fs();
-  let watcher = hmr.watch_dir(&fs, Url::from_directory_path(dir).expect("dir file:// URL")).expect("watch_dir");
-  wait_watcher_ready(&watcher).await;
+  let watcher = hmr.watch_dir_async(&fs, Url::from_directory_path(dir).expect("dir file:// URL")).await.expect("watch_dir_async");
   (fs, watcher)
 }
 #[cfg(feature = "hmr")]
@@ -539,8 +538,7 @@ crate::common::mt_test!(watcher_non_file_skip_custom_event_limits_concurrency_an
   let mem_fs = Fs::new();
   let _guard = mem_fs.mount("mem:", Arc::new(MemoryFs::new()) as Arc<dyn FsProvider>);
   let mut rx = hmr.subscribe();
-  let mem_watcher = hmr.watch_dir(&mem_fs, Url::parse("mem:///").unwrap()).unwrap();
-  wait_watcher_ready(&mem_watcher).await;
+  let _mem_watcher = hmr.watch_dir_async(&mem_fs, Url::parse("mem:///").unwrap()).await.unwrap();
   mem_fs.write_file(Url::parse("mem:///plug.wasm").unwrap(), b"wasm".as_slice()).await.unwrap();
   assert!(matches!(next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::Skipped { reason, .. } if reason == "non-file:// URL")).await, ReloadEvent::Skipped { .. }));
   wr(&wasm_path, v_bytes("v2", 2, b"e2"));
@@ -838,9 +836,8 @@ crate::common::mt_test!(template_hmr_coalesces_burst_edits_and_invalidates_dedup
   }
   let hmr = WasmHmr::new(root_ctx.clone(), test_loader(), HmrConfig { debounce: Duration::from_millis(120), max_wait: Duration::from_millis(400), ..Default::default() });
   let fs = setup_local_fs();
-  let watcher = hmr.watch_dir(&fs, Url::from_directory_path(dir.path()).unwrap()).unwrap();
+  let watcher = hmr.watch_dir_async(&fs, Url::from_directory_path(dir.path()).unwrap()).await.unwrap();
   assert_eq!(hmr.attach_child_template_watchers(&watcher, [fiber_a, fiber_b, fiber_b_dup, fiber_inherit]), 2);
-  wait_watcher_ready(&watcher).await;
   let mut rx = hmr.subscribe();
   for (p, s) in [(&page_a, "<p>a2</p>"), (&page_b, "<p>b2</p>"), (&page_c, "<p>c2</p>")] {
     wr(p, s);
@@ -1083,7 +1080,7 @@ async fn declarative_hmr_binds_template_registry_and_deduplicates_registry_refs_
   let hmr_fiber = ctx.use_component_with(comps.get("@cordisjs/hmr").unwrap(), Arc::new(cfg_val!(null)), FiberOptions::default()).unwrap();
   hmr_fiber.settle().await;
   let hmr = ctx.get_named::<WasmHmr>("std:hmr").unwrap();
-  let watcher = hmr.watch_dir(&fs, Url::from_directory_path(dir.path()).unwrap()).unwrap();
+  let watcher = hmr.watch_dir_async(&fs, Url::from_directory_path(dir.path()).unwrap()).await.unwrap();
   let mut rx = hmr.subscribe();
   let tpl_fiber = ctx.use_component_with(comps.get("@cordisjs/template").unwrap(), Arc::new(cfg_val!(null)), FiberOptions::default()).unwrap();
   tpl_fiber.settle().await;
@@ -2272,9 +2269,8 @@ crate::common::mt_test!(watch_dir_and_child_template_watchers_retain_template_se
   assert_eq!(child_fiber.settle().await, FiberSnapshot::Active);
   let hmr = WasmHmr::new(root_ctx, test_loader(), HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
   let fs = setup_local_fs();
-  let watcher = hmr.watch_dir(&fs, Url::from_directory_path(dir.path()).unwrap()).unwrap();
+  let watcher = hmr.watch_dir_async(&fs, Url::from_directory_path(dir.path()).unwrap()).await.unwrap();
   assert_eq!(hmr.attach_child_template_watchers(&watcher, [child_fiber]), 1);
-  wait_watcher_ready(&watcher).await;
   // 1. Both root (via watch_dir) and child (via attach_child_template_watchers) enforce their custom max_source_bytes (32 B).
   wr(&page, "<p>this template source is longer than thirty-two bytes</p>");
   assert!(hmr.reload_template_paths(&[(page.clone(), cordis_fs::WatchEventKind::Modify)]).await.0);
@@ -2330,9 +2326,8 @@ async fn attach_child_template_watchers_evicts_disposed_fibers_and_preserves_sha
   }
   let hmr = WasmHmr::new(root_ctx, test_loader(), HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
   let fs = setup_local_fs();
-  let watcher = hmr.watch_dir(&fs, Url::from_directory_path(dir.path()).unwrap()).unwrap();
+  let watcher = hmr.watch_dir_async(&fs, Url::from_directory_path(dir.path()).unwrap()).await.unwrap();
   assert_eq!(hmr.attach_child_template_watchers(&watcher, [fiber_solo.clone(), fiber_shared_a.clone(), fiber_shared_b.clone()]), 2);
-  wait_watcher_ready(&watcher).await;
 
   // Disposing solo fiber evicts svc_solo immediately while svc_shared continues receiving reloads.
   fiber_solo.dispose().await.unwrap();
@@ -2568,8 +2563,8 @@ async fn template_hmr_rescan_preserves_cache_on_root_failure_and_reloads_healthy
   let multi_reg = cordis_cli::TemplateServiceRegistry::new();
   let _multi_id = multi_reg.register(Arc::clone(&multi_svc));
   let multi_hmr = WasmHmr::new(Context::new(), test_loader(), HmrConfig { debounce: Duration::from_secs(60), ..Default::default() });
-  let watch_a = multi_hmr.watch_dir(&fs, Url::from_directory_path(&root_a).unwrap()).unwrap();
-  let watch_b = multi_hmr.watch_dir(&fs, Url::from_directory_path(&root_b).unwrap()).unwrap();
+  let watch_a = multi_hmr.watch_dir_async(&fs, Url::from_directory_path(&root_a).unwrap()).await.unwrap();
+  let watch_b = multi_hmr.watch_dir_async(&fs, Url::from_directory_path(&root_b).unwrap()).await.unwrap();
   multi_hmr.bind_template_registry(&multi_reg);
 
   assert!(multi_hmr.rescan_all_template_caches().await.is_empty());
@@ -2606,7 +2601,7 @@ async fn template_hmr_dir_replacement_refreshes_modified_and_evicts_deleted_temp
 
   let fs = setup_local_fs();
   let hmr = WasmHmr::new(Context::new(), test_loader(), HmrConfig { debounce: Duration::from_secs(60), ..Default::default() });
-  let watcher = hmr.watch_dir(&fs, Url::from_directory_path(&tpl_root).unwrap()).unwrap();
+  let watcher = hmr.watch_dir_async(&fs, Url::from_directory_path(&tpl_root).unwrap()).await.unwrap();
   hmr.bind_template_registry(&reg);
 
   // Replace directory contents and trigger CreateDir, Any, and RemoveDir recovery events.
@@ -2779,8 +2774,7 @@ crate::common::mt_test!(hmr_dynamically_registered_external_template_root_starts
 
   let fs = setup_local_fs();
   let hmr = WasmHmr::new(Context::new(), test_loader(), HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
-  let cfg_watcher = hmr.watch_dir(&fs, Url::from_directory_path(cfg_dir.path()).unwrap()).unwrap();
-  wait_watcher_ready(&cfg_watcher).await;
+  let cfg_watcher = hmr.watch_dir_async(&fs, Url::from_directory_path(cfg_dir.path()).unwrap()).await.unwrap();
   let registry = cordis_cli::TemplateServiceRegistry::new();
   hmr.bind_template_registry(&registry);
 
@@ -2834,7 +2828,7 @@ async fn template_hmr_rescan_and_dir_recovery_preserve_canonical_absolute_keys_w
 
   let fs = setup_local_fs();
   let hmr = WasmHmr::new(Context::new(), test_loader(), HmrConfig { debounce: Duration::from_secs(60), ..Default::default() });
-  let watcher = hmr.watch_dir(&fs, Url::from_directory_path(&views_dir).unwrap()).unwrap();
+  let watcher = hmr.watch_dir_async(&fs, Url::from_directory_path(&views_dir).unwrap()).await.unwrap();
   hmr.bind_template_registry(&reg);
 
   // Overflow rescan must update and preserve canonical absolute keys without evicting them or inserting relative duplicates.

@@ -270,6 +270,7 @@ pub struct BuildExec<'a> {
   pub cli_env: Option<&'a CliEnvResult>,
   pub process_env: Option<&'a BTreeMap<String, String>>,
   pub output: CliOutputOptions,
+  pub ready: Option<tokio::sync::oneshot::Sender<()>>,
 }
 impl ResolvedPluginBuild {
   pub fn command_steps(&self) -> &[Vec<String>] {
@@ -514,7 +515,7 @@ pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl 
   emit(&sum)?;
   let true = opts.watch else { return Ok(i32::from(!sum.all_succeeded())) };
   let spec = crate::dev::WatchReloadSpec::new(opts.path.clone(), opts.build.clone(), opts.env.clone(), base_process_env, config_overrides.to_vec(), opts.plugins.clone());
-  crate::dev::run_build_watch_loop(&mut specs, &mut current_env, spec, DEFAULT_DEV_DEBOUNCE_MS, shutdown, |dirty, env_map| {
+  crate::dev::run_build_watch_loop(&mut specs, &mut current_env, spec, DEFAULT_DEV_DEBOUNCE_MS, exec.ready, shutdown, |dirty, env_map| {
     let (key, jobs) = (key.clone(), opts.build.jobs);
     async move { emit(&build_all_plugins_with_signing_and_env(&dirty, jobs, key, Some(&env_map)).await) }
   })

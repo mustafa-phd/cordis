@@ -22,10 +22,8 @@ async fn recv_signal<T>(rx: &mut mpsc::UnboundedReceiver<T>, what: &str) -> T {
 
 async fn wait_for_alive_tasks(metrics: &RuntimeMetrics, expected: usize, what: &str) {
   tokio::time::timeout(Duration::from_secs(5), async {
-    let mut tick = tokio::time::interval(Duration::from_millis(1));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     while metrics.num_alive_tasks() != expected {
-      tick.tick().await;
+      tokio::task::yield_now().await;
     }
   })
   .await

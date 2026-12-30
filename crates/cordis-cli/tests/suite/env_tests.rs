@@ -1313,9 +1313,15 @@ fn e2e_cordis_dev_enforces_host_allowlist_on_initial_build_and_debounced_rebuild
       cordis_fs::WatchOptions { debounce_ms: Some(10), filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(&log_name)))), recursive: true },
     )
     .unwrap();
+  let (log_ready_tx, log_ready_rx) = std::sync::mpsc::channel::<()>();
+  let log_ready_unsub = log_watcher.on_ready(move || {
+    let _ = log_ready_tx.send(());
+  });
   let log_unsub = log_watcher.on_change(move |_| {
     let _ = log_tx.send(());
   });
+  log_ready_rx.recv_timeout(Duration::from_secs(5)).expect("env_log watcher ready");
+  log_ready_unsub();
   let wait_for_builds = |child: &mut std::process::Child, min_builds: usize, touch_src: bool| -> Vec<String> {
     let (deadline, mut seq) = (Instant::now() + Duration::from_secs(10), 2u32);
     if touch_src {

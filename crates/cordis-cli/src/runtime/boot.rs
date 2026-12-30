@@ -82,7 +82,7 @@ impl NativeRuntime {
     };
     let wasm_fs = Fs::with_base_url(base_url.clone()).map_err(StartupError::boot)?;
     let _wasm_fs_mount = wasm_fs.mount("file:", Arc::new(LocalFs::confined(wasm_confined_root))).map_err(StartupError::boot)?;
-    let fs_scope = wasm_bridges::WasmFsScope::new(wasm_fs.with_intercept(intercept).map_err(StartupError::boot)?, base_url).map_err(StartupError::boot)?;
+    let fs_scope = wasm_bridges::WasmFsScope::new_canonical(wasm_fs.with_intercept(intercept).map_err(StartupError::boot)?, base_url).map_err(StartupError::boot)?;
     ctx.provide_named(cordis_package_wasm::wire::services::SERVICE_FS, Arc::new(wasm_bridges::fs_rpc_service(fs_scope))).map_err(StartupError::boot)?;
     let (icfg_env, icfg_pfx) =
       (Some(Arc::new(env_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())), config.env.env_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned));

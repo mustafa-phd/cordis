@@ -286,9 +286,9 @@ impl Wire {
   pub(super) fn publish_slice(&self, root: &Context, topic: &str, payload: &[u8], hops: u8) -> Result<u32, String> {
     self.publish_shared(root, topic, || Arc::from(payload), hops)
   }
-  fn emit_external(root: &Context, topic: &str, payload: Arc<[u8]>, hops: u8) -> Result<(), String> {
-    let (_hops_guard, env) = (TlsGuard::enter(&ACTIVE_WASM_EMIT_HOPS, Some(hops)), WasmEventEnvelope { event_name: topic.to_owned(), payload, hops });
-    root.emit::<WasmEvent>(&env).map_err(|e| e.to_string())
+  fn emit_external(root: &Context, topic: &str, make_payload: impl FnOnce() -> Arc<[u8]>, hops: u8) -> Result<(), String> {
+    let _hops_guard = TlsGuard::enter(&ACTIVE_WASM_EMIT_HOPS, Some(hops));
+    root.emit_with::<WasmEvent>(|| WasmEventEnvelope { event_name: topic.to_owned(), payload: make_payload(), hops }).map_err(|e| e.to_string())
   }
   pub fn service_epoch(&self) -> u64 {
     self.service_epoch.load(Ordering::Acquire)
@@ -325,26 +325,20 @@ impl Wire {
   }
   fn publish_shared(&self, root: &Context, topic: &str, into_shared: impl FnOnce() -> Arc<[u8]>, hops: u8) -> Result<u32, String> {
     if self.topic_count.load(Ordering::Acquire) == 0 {
-      if !root.has_any_hooks() {
-        return Ok(0);
-      }
-      Self::emit_external(root, topic, into_shared(), hops)?;
+      Self::emit_external(root, topic, into_shared, hops)?;
       return Ok(0);
     }
+    let mut into_shared = Some(into_shared);
     let (reached, dropped_info, ext_shared) = {
       let topics = read(&self.topics);
       let entry = topics.map.get_key_value(topic);
-      let (has_local_subs, ext_wasm) = (entry.is_some_and(|(_, bucket)| !bucket.subscribers.is_empty()), root.has_any_hooks());
-      if !has_local_subs && !ext_wasm {
-        return Ok(0);
-      }
-      let shared = into_shared();
       if let Some((k, bucket)) = entry.filter(|(_, b)| !b.subscribers.is_empty()) {
-        let ext_payload = ext_wasm.then(|| Arc::clone(&shared));
+        let shared = into_shared.take().map_or_else(|| Arc::from(&[][..]), |f| f());
+        let ext_payload = Arc::clone(&shared);
         let (reached, dropped) = Self::dispatch_bucket(k, bucket, shared, hops);
-        (reached, (!dropped.is_empty()).then(|| (Arc::clone(k), dropped)), ext_payload)
+        (reached, (!dropped.is_empty()).then(|| (Arc::clone(k), dropped)), Some(ext_payload))
       } else {
-        (0, None, Some(shared))
+        (0, None, None)
       }
     };
     if let Some((topic_key, dropped)) = dropped_info {
@@ -353,7 +347,9 @@ impl Wire {
       }
     }
     if let Some(shared) = ext_shared {
-      Self::emit_external(root, topic, shared, hops)?;
+      Self::emit_external(root, topic, || shared, hops)?;
+    } else if let Some(make_payload) = into_shared {
+      Self::emit_external(root, topic, make_payload, hops)?;
     }
     Ok(reached)
   }

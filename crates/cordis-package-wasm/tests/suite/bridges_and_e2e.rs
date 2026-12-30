@@ -352,14 +352,12 @@ async fn byte_bus_rpc_pubsub_capability_denial_and_resource_traps() {
   let delivered: u32 = handle_b.call_service_typed("svc_b", "emit_topic", &EmitRequest { topic: "bus:ping".into(), payload: encode_postcard(&b"hello-bus".to_vec()).unwrap() }).await.unwrap();
   assert_eq!(delivered, 1);
   let received: Vec<(String, Vec<u8>)> = tokio::time::timeout(Duration::from_secs(5), async {
-    let mut tick = tokio::time::interval(Duration::from_millis(2));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
       let batch: Vec<(String, Vec<u8>)> = handle_a.call_service_typed("svc_a", "take_events", &()).await.unwrap();
       if !batch.is_empty() {
         break batch;
       }
-      tick.tick().await;
+      tokio::task::yield_now().await;
     }
   })
   .await
@@ -1032,14 +1030,12 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
   handle.call_service_bytes("sdk_rpc", "subscribe_raw", &encode_postcard("raw:topic").unwrap()).await.unwrap();
   assert_eq!(handle.call_service_typed::<_, u32>("sdk_rpc", "emit_typed", &EmitRequest { topic: "raw:topic".into(), payload: b"raw-hello".to_vec() }).await.unwrap(), 1);
   let received: Vec<(String, Vec<u8>)> = tokio::time::timeout(Duration::from_secs(5), async {
-    let mut tick = tokio::time::interval(Duration::from_millis(2));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
       let batch: Vec<(String, Vec<u8>)> = handle.call_service_typed("sdk_rpc", "take_events", &()).await.unwrap();
       if !batch.is_empty() {
         break batch;
       }
-      tick.tick().await;
+      tokio::task::yield_now().await;
     }
   })
   .await

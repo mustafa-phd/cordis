@@ -455,11 +455,11 @@ impl Server {
       ensure!(!raw_path.is_empty(), ServerError::internal("unix_socket path must not be empty"));
       ensure!(!raw_path.contains('\0'), ServerError::internal("unix_socket path must not contain NUL bytes"));
       ensure!(cfg.tls.is_none(), ServerError::internal("unix_socket listener does not support TLS"));
+      if let Some(mode) = cfg.unix_socket_mode {
+        ensure!(mode <= 0o777, ServerError::internal("unix_socket_mode must be <= 0o777"));
+      }
       #[cfg(unix)]
       {
-        if let Some(mode) = cfg.unix_socket_mode {
-          ensure!(mode <= 0o7777, ServerError::internal("unix_socket_mode must be <= 0o7777"));
-        }
         let path = raw_path.clone();
         let mode = cfg.unix_socket_mode;
         let (listener, cleanup) = tokio::task::spawn_blocking(move || bind_unix_listener(&path, mode)).await.map_err(|e| ServerError::internal(format!("bind unix socket task failed: {e}")))??;
@@ -470,6 +470,7 @@ impl Server {
       #[cfg(not(unix))]
       return Err(ServerError::internal("unix_socket listener is only supported on Unix targets"));
     } else {
+      ensure!(cfg.unix_socket_mode.is_none(), ServerError::internal("unix_socket_mode requires unix_socket"));
       let (port, listener) = (cfg.port..=cfg.max_port.unwrap_or(cfg.port))
         .find_map(|p| std::net::TcpListener::bind((cfg.host.as_str(), p)).ok().map(|l| (l.local_addr().map_or(p, |a| a.port()), l)))
         .ok_or_else(|| ServerError::internal(format!("bind {}:{}-{}: no port", cfg.host, cfg.port, cfg.max_port.unwrap_or(cfg.port))))?;

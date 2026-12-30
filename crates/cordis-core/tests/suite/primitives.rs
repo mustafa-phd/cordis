@@ -172,6 +172,69 @@ async fn abort_signal_any_with_fiber_signal_and_timeout_in_wait_for() {
   assert_eq!(child_sig.listener_count(), 0);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn abort_signal_any_multithreaded_construction_race_and_nested_cleanup() {
+  // 1. Multi-threaded construction race: sources abort concurrently with AbortSignal::any setup.
+  for round in 0..120usize {
+    let ctrls: Vec<_> = (0..4).map(|_| AbortController::new()).collect();
+    let sigs: Vec<_> = ctrls.iter().map(AbortController::signal).collect();
+    let barrier = Arc::new(tokio::sync::Barrier::new(5));
+    let mut aborters = Vec::with_capacity(4);
+    for (idx, ctrl) in ctrls.into_iter().enumerate() {
+      let b = Arc::clone(&barrier);
+      aborters.push(tokio::spawn(async move {
+        b.wait().await;
+        if (round + idx) % 2 == 0 {
+          ctrl.abort_with_reason(format!("r{round}-s{idx}"));
+        } else {
+          ctrl.abort();
+        }
+      }));
+    }
+    let b = Arc::clone(&barrier);
+    let builder_sigs = sigs.clone();
+    let combined = tokio::spawn(async move {
+      b.wait().await;
+      AbortSignal::any(builder_sigs)
+    })
+    .await
+    .unwrap();
+    for h in aborters {
+      h.await.unwrap();
+    }
+    assert!(combined.is_aborted(), "combined signal must be aborted in round {round}");
+    for (idx, sig) in sigs.iter().enumerate() {
+      assert_eq!(sig.listener_count(), 0, "leaked listener on source {idx} in round {round}");
+    }
+  }
+
+  // 2. Nested AbortSignal::any drop cleanup leaves zero listeners on every leaf and intermediate signal.
+  let (c1, c2, c3, c4, c5) = (AbortController::new(), AbortController::new(), AbortController::new(), AbortController::new(), AbortController::new());
+  let (s1, s2, s3, s4, s5) = (c1.signal(), c2.signal(), c3.signal(), c4.signal(), c5.signal());
+  let inner_a = AbortSignal::any([s1.clone(), s2.clone()]);
+  let inner_b = AbortSignal::any([s3.clone(), s4.clone()]);
+  let outer_drop = AbortSignal::any([inner_a.clone(), inner_b.clone(), s5.clone()]);
+  assert_eq!((s1.listener_count(), s2.listener_count(), s3.listener_count(), s4.listener_count(), s5.listener_count()), (1, 1, 1, 1, 1));
+  assert_eq!((inner_a.listener_count(), inner_b.listener_count()), (1, 1));
+  drop(outer_drop);
+  assert_eq!((inner_a.listener_count(), inner_b.listener_count(), s5.listener_count()), (0, 0, 0));
+  drop(inner_a);
+  drop(inner_b);
+  assert_eq!((s1.listener_count(), s2.listener_count(), s3.listener_count(), s4.listener_count(), s5.listener_count()), (0, 0, 0, 0, 0));
+
+  // 3. Nested AbortSignal::any abort propagation cleans up all leaf and intermediate listeners.
+  let inner_a2 = AbortSignal::any([s1.clone(), s2.clone()]);
+  let inner_b2 = AbortSignal::any([s3.clone(), s4.clone()]);
+  let outer_abort = AbortSignal::any([inner_a2.clone(), inner_b2.clone(), s5.clone()]);
+  c2.abort_with_reason("nested-leaf-win");
+  assert!(inner_a2.is_aborted() && outer_abort.is_aborted());
+  assert_eq!(outer_abort.reason().as_deref(), Some("nested-leaf-win"));
+  assert_eq!((s1.listener_count(), s2.listener_count(), s5.listener_count()), (0, 0, 0));
+  assert_eq!((inner_a2.listener_count(), inner_b2.listener_count(), outer_abort.listener_count()), (0, 0, 0));
+  drop(inner_b2);
+  assert_eq!((s3.listener_count(), s4.listener_count()), (0, 0));
+}
+
 #[tokio::test]
 async fn disposable_sync_async_children_and_panic_handling() {
   let ctx = Context::new();
