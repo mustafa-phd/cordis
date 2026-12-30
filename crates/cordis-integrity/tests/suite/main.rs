@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "fs-confinement", feature = "ledger", feature = "c2sp")))]
+#[cfg(all(not(target_arch = "wasm32"), any(all(unix, feature = "std"), feature = "fs-confinement", feature = "ledger", feature = "c2sp")))]
 #[path = "../../../../tests/common_temp_dir.rs"]
 pub(crate) mod common_temp_dir;
 
@@ -20,6 +20,8 @@ mod symmetric_key;
 mod tile_reader;
 #[cfg(feature = "ledger")]
 mod tile_store;
+#[cfg(all(unix, feature = "std"))]
+mod unix_socket;
 mod wire_and_depth;
 #[cfg(feature = "c2sp")]
 mod witness;
