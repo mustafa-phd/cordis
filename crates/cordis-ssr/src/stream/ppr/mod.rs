@@ -261,7 +261,23 @@ pub async fn prerender_with_options(mut html: Html, opts: &RenderOptions) -> Res
     assemble_prerender_prelude(shell, (head_html, body), &root_attrs, (pre_offsets, head_offsets, body_offsets), &mut slots, (pre_slot_end, body_slot_end), opts.max_output_bytes)?;
   check_max_bytes(prelude.len().saturating_add(tail.as_deref().map_or(0, str::len)), opts.max_output_bytes)?;
   let emitted_bytes = prelude.len();
-  let state = PostponedState { prelude, tail, slots, nonce_offsets, head_keys: head_keys.to_vec(), has_island, link_headers, emitted_bytes, next_id: nid, identifier_prefix };
+  let mut state = PostponedState {
+    prelude,
+    tail,
+    slots,
+    nonce_offsets,
+    head_keys: head_keys.to_vec(),
+    has_island,
+    link_headers,
+    emitted_bytes,
+    next_id: nid,
+    identifier_prefix,
+    ordered_spans: Vec::new(),
+    static_bytes: 0,
+    static_nonce_count: 0,
+    has_error_fallback_script: false,
+  };
+  state.init_in_order_index();
   debug_assert!(state.validate().is_ok());
   Ok(state)
 }
@@ -296,42 +312,40 @@ fn splice_slice_nonces(src: &str, start: usize, end: usize, offsets: &[usize], n
   out
 }
 
-fn count_static_nonce_offsets(offsets: &[usize], ordered: &[(usize, usize, u64)]) -> usize {
-  let (mut si, mut count) = (0usize, 0usize);
-  for &off in offsets {
-    while si < ordered.len() && ordered[si].1 <= off {
-      si += 1;
-    }
-    if si >= ordered.len() || off < ordered[si].0 {
-      count += 1;
-    }
-  }
-  count
-}
-
 fn split_prelude_with_spans(state: &PostponedState, nonce: Option<&str>, max_bytes: Option<usize>) -> Result<Vec<Seg>, SsrError> {
-  let mut ordered: Vec<(usize, usize, u64)> = state.slots.iter().map(|s| (s.prelude_span.0, s.prelude_span.1, s.id)).collect();
-  ordered.sort_unstable_by_key(|&(start, _, _)| start);
-  let static_bytes: usize = ordered.iter().fold((0usize, 0usize), |(acc, cur), &(s, e, _)| (acc.saturating_add(s - cur), e)).0.saturating_add(state.prelude.len() - ordered.last().map_or(0, |x| x.1));
-  let static_nonces = count_static_nonce_offsets(&state.nonce_offsets, &ordered);
-  let nonce_extra = nonce.map_or(0, |n| static_nonces.saturating_mul(n.len() + 9));
+  let active_nonce = nonce.filter(|_| state.static_nonce_count > 0);
+  let nonce_extra = active_nonce.map_or(0, |n| state.static_nonce_count.saturating_mul(n.len() + 9));
   let tail_len = state.tail.as_deref().map_or(0, str::len);
-  check_max_bytes(static_bytes.saturating_add(nonce_extra).saturating_add(tail_len), max_bytes)?;
+  check_max_bytes(state.static_bytes.saturating_add(nonce_extra).saturating_add(tail_len), max_bytes)?;
 
-  let mut segs = Vec::with_capacity(ordered.len() * 2 + 2);
-  let (mut cur, mut nonce_idx) = (0usize, 0usize);
-  for (start, end, id) in ordered {
-    if start > cur {
-      segs.push(Seg::Html(splice_slice_nonces(&state.prelude, cur, start, &state.nonce_offsets, &mut nonce_idx, nonce, 0)));
+  let mut segs = Vec::with_capacity(state.ordered_spans.len() * 2 + 2);
+  let mut cur = 0usize;
+  if let Some(n) = active_nonce {
+    let mut nonce_idx = 0usize;
+    for &(start, end, id) in &state.ordered_spans {
+      if start > cur {
+        segs.push(Seg::Html(splice_slice_nonces(&state.prelude, cur, start, &state.nonce_offsets, &mut nonce_idx, Some(n), 0)));
+      }
+      while nonce_idx < state.nonce_offsets.len() && state.nonce_offsets[nonce_idx] < end {
+        nonce_idx += 1;
+      }
+      segs.push(Seg::Slot(id));
+      cur = end;
     }
-    while nonce_idx < state.nonce_offsets.len() && state.nonce_offsets[nonce_idx] < end {
-      nonce_idx += 1;
+    if cur < state.prelude.len() {
+      segs.push(Seg::Html(splice_slice_nonces(&state.prelude, cur, state.prelude.len(), &state.nonce_offsets, &mut nonce_idx, Some(n), 0)));
     }
-    segs.push(Seg::Slot(id));
-    cur = end;
-  }
-  if cur < state.prelude.len() {
-    segs.push(Seg::Html(splice_slice_nonces(&state.prelude, cur, state.prelude.len(), &state.nonce_offsets, &mut nonce_idx, nonce, 0)));
+  } else {
+    for &(start, end, id) in &state.ordered_spans {
+      if start > cur {
+        segs.push(Seg::Html(state.prelude[cur..start].to_owned()));
+      }
+      segs.push(Seg::Slot(id));
+      cur = end;
+    }
+    if cur < state.prelude.len() {
+      segs.push(Seg::Html(state.prelude[cur..].to_owned()));
+    }
   }
   if let Some(t) = state.tail.as_deref().filter(|t| !t.is_empty()) {
     segs.push(Seg::Html(t.to_owned()));
@@ -381,16 +395,8 @@ impl StreamEngine {
     let has_island = state.has_island;
     let has_boot = opts.has_bootstrap();
     let streaming_mode = opts.streaming_mode;
-    let has_prelude_nonces = if has_slots && streaming_mode == StreamingMode::InOrder {
-      state.nonce_offsets.iter().any(|&off| !state.slots.iter().any(|s| off >= s.prelude_span.0 && off < s.prelude_span.1))
-    } else {
-      !state.nonce_offsets.is_empty()
-    };
-    let needs_script = (has_slots && streaming_mode == StreamingMode::OutOfOrder)
-      || has_island
-      || has_boot
-      || has_prelude_nonces
-      || state.slots.iter().any(|s| s.error_fallback_has_island || !s.error_fallback_nonce_offsets.is_empty());
+    let has_prelude_nonces = if has_slots && streaming_mode == StreamingMode::InOrder { state.static_nonce_count > 0 } else { !state.nonce_offsets.is_empty() };
+    let needs_script = (has_slots && streaming_mode == StreamingMode::OutOfOrder) || has_island || has_boot || has_prelude_nonces || state.has_error_fallback_script;
     let nonce_policy = if needs_script { opts.nonce_policy } else { NoncePolicy::Disabled };
     let nonce = require_script_nonce(opts.nonce.as_deref(), nonce_policy)?.map(str::to_owned);
     let nonce_ref = nonce.as_deref();

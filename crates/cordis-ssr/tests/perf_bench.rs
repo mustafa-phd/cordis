@@ -712,3 +712,63 @@ fn perf_bench_cordis_ssr_ppr_vs_live() {
     black_box(total);
   });
 }
+
+#[test]
+#[ignore]
+fn perf_bench_cordis_ssr_ppr_in_order_resume() {
+  use cordis_ssr::{PostponedSlots, postpone, prepare_resume, prerender};
+
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio rt");
+  let nonce = "dGVzdG5vbmNlMTIzNDU2Nzg";
+  let io_opts_nonce = RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::InOrder);
+  let io_opts_per_req = RenderOptions::new().with_nonce_policy(NoncePolicy::PerRequest).with_streaming_mode(StreamingMode::InOrder);
+
+  let make_state = |slot_count: usize, nonces_per_slot: usize, head_static_nonces: usize, tail_static_nonces: usize| {
+    let mut head_el = h("head").child(charset("utf-8")).child(title("PPR InOrder Bench"));
+    for j in 0..head_static_nonces {
+      head_el = head_el.child(h("style").text(format!(".hd-{j}{{color:green}}")));
+    }
+    let mut children = Vec::with_capacity(slot_count + tail_static_nonces);
+    for i in 0..slot_count {
+      let fb_nodes: Vec<Html> = (0..nonces_per_slot).map(|j| h("style").text(format!(".fb-{i}-{j}{{color:red}}"))).collect();
+      children.push(postpone(format!("s{i}"), fragment(fb_nodes)));
+    }
+    for j in 0..tail_static_nonces {
+      children.push(h("style").text(format!(".st-{j}{{color:blue}}")));
+    }
+    let page = document("en", head_el, h("body").child(h("main").children(children)));
+    rt.block_on(prerender(page)).expect("prerender")
+  };
+
+  for (label, slot_count, nonces_per_slot, head_static, tail_static, iters, opts) in [
+    ("ppr_io_prep_256s_1024n_fb_only", 256, 4, 0, 0, 500, &io_opts_per_req),
+    ("ppr_io_prep_256s_1024n_early_exit", 256, 4, 1, 0, 500, &io_opts_nonce),
+    ("ppr_io_prep_256s_1024n_mixed", 256, 4, 0, 16, 500, &io_opts_nonce),
+    ("ppr_io_prep_4s_16n_fb_only", 4, 4, 0, 0, 5_000, &io_opts_per_req),
+    ("ppr_io_prep_4s_16n_mixed", 4, 4, 2, 2, 5_000, &io_opts_nonce),
+  ] {
+    let state = make_state(slot_count, nonces_per_slot, head_static, tail_static);
+    let keys: Vec<String> = (0..slot_count).map(|i| format!("s{i}")).collect();
+    let _guard = rt.enter();
+    let warmup = (iters / 10).max(20);
+    let mut samples = Vec::with_capacity(iters as usize);
+    for iter in 0..(warmup + iters) {
+      let mut slots = PostponedSlots::new();
+      for k in &keys {
+        slots = slots.insert(k.clone(), async { h("p").text("ok") });
+      }
+      let req_opts = opts.clone();
+      let start = std::time::Instant::now();
+      let prep = prepare_resume(black_box(&state), slots, req_opts).expect("prepare_resume");
+      let elapsed = start.elapsed();
+      black_box(prep);
+      if iter >= warmup {
+        samples.push(elapsed.as_nanos());
+      }
+    }
+    samples.sort_unstable();
+    let median_us = samples[samples.len() / 2] as f64 / 1_000.0;
+    let min_us = samples[0] as f64 / 1_000.0;
+    println!("{label:<42} median={median_us:>8.2} us  min={min_us:>8.2} us  (n={iters})");
+  }
+}

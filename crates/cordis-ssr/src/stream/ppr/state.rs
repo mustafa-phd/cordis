@@ -57,6 +57,14 @@ pub struct PostponedState {
   pub(super) next_id: u64,
   #[serde(default)]
   pub(super) identifier_prefix: String,
+  #[serde(skip)]
+  pub(super) ordered_spans: Vec<(usize, usize, u64)>,
+  #[serde(skip)]
+  pub(super) static_bytes: usize,
+  #[serde(skip)]
+  pub(super) static_nonce_count: usize,
+  #[serde(skip)]
+  pub(super) has_error_fallback_script: bool,
 }
 #[derive(Deserialize)]
 struct PostponedStateRaw(#[serde(with = "PostponedState")] PostponedState);
@@ -67,8 +75,8 @@ impl Serialize for PostponedState {
 }
 impl<'de> Deserialize<'de> for PostponedState {
   fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-    let state = Self::deserialize(deserializer)?;
-    state.validate().map_err(serde::de::Error::custom)?;
+    let mut state = Self::deserialize(deserializer)?;
+    state.validate_and_index::<true>().map_err(serde::de::Error::custom)?;
     Ok(state)
   }
 }
@@ -100,6 +108,22 @@ fn validate_nonce_offset_bounds(src: &str, offsets: &[usize], msg: &str) -> Resu
   Ok(())
 }
 
+#[inline]
+fn count_static_nonce_offsets(offsets: &[usize], ordered: &[(usize, usize, u64)]) -> usize {
+  let (mut si, mut count) = (0usize, 0usize);
+  for &off in offsets {
+    while si < ordered.len() && ordered[si].1 <= off {
+      si += 1;
+    }
+    if si >= ordered.len() || off < ordered[si].0 {
+      count += 1;
+    }
+  }
+  count
+}
+
+type InOrderIndex = (Vec<(usize, usize, u64)>, usize, usize, bool);
+
 impl_getters!(PostponedState {
   prelude: ref -> &str,
   tail: opt -> Option<&str>,
@@ -113,12 +137,28 @@ impl_getters!(PostponedState {
 });
 impl PostponedState {
   pub fn validate(&self) -> Result<(), SsrError> {
-    self.validate_inner::<true>()
+    self.validate_inner::<true>().map(|_| ())
   }
-  fn validate_structural_bounds(&self) -> Result<(), SsrError> {
-    self.validate_inner::<false>()
+  fn validate_and_index<const FULL: bool>(&mut self) -> Result<(), SsrError> {
+    let (ordered_spans, static_bytes, static_nonce_count, has_error_fallback_script) = self.validate_inner::<FULL>()?;
+    self.ordered_spans = ordered_spans;
+    self.static_bytes = static_bytes;
+    self.static_nonce_count = static_nonce_count;
+    self.has_error_fallback_script = has_error_fallback_script;
+    Ok(())
   }
-  fn validate_inner<const FULL: bool>(&self) -> Result<(), SsrError> {
+  pub(super) fn init_in_order_index(&mut self) {
+    let mut ordered: Vec<(usize, usize, u64)> = self.slots.iter().map(|s| (s.prelude_span.0, s.prelude_span.1, s.id)).collect();
+    if !ordered.is_sorted_by_key(|&(s, _, _)| s) {
+      ordered.sort_unstable_by_key(|&(s, _, _)| s);
+    }
+    let span_bytes: usize = ordered.iter().map(|&(s, e, _)| e - s).sum();
+    self.static_bytes = self.prelude.len() - span_bytes;
+    self.static_nonce_count = count_static_nonce_offsets(&self.nonce_offsets, &ordered);
+    self.has_error_fallback_script = self.slots.iter().any(|s| s.error_fallback_has_island || !s.error_fallback_nonce_offsets.is_empty());
+    self.ordered_spans = ordered;
+  }
+  fn validate_inner<const FULL: bool>(&self) -> Result<InOrderIndex, SsrError> {
     codec_ensure(self.emitted_bytes == self.prelude.len(), "invalid emitted_bytes in postponed state")?;
     codec_ensure(self.next_id == self.slots.len() as u64, "invalid next_id in postponed state")?;
     if FULL {
@@ -133,7 +173,8 @@ impl PostponedState {
       validate_nonce_offset_bounds(&self.prelude, &self.nonce_offsets, "invalid nonce offset in postponed state")?;
     }
     let mut seen_keys: HashSet<&str> = if FULL { HashSet::with_capacity(self.slots.len()) } else { HashSet::new() };
-    let mut spans: Vec<(usize, usize)> = if FULL { Vec::with_capacity(self.slots.len()) } else { Vec::new() };
+    let mut ordered: Vec<(usize, usize, u64)> = Vec::with_capacity(self.slots.len());
+    let mut has_error_fallback_script = false;
     for (idx, slot) in self.slots.iter().enumerate() {
       codec_ensure(slot.id == idx as u64 && usize::try_from(slot.id).is_ok(), "invalid slot index in postponed state")?;
       if FULL && !seen_keys.insert(slot.key.as_str()) {
@@ -141,9 +182,8 @@ impl PostponedState {
       }
       let (s, e) = slot.prelude_span;
       codec_ensure(s < e && e <= self.prelude.len() && self.prelude.is_char_boundary(s) && self.prelude.is_char_boundary(e), "invalid prelude_span in postponed state")?;
-      if FULL {
-        spans.push((s, e));
-      }
+      ordered.push((s, e, slot.id));
+      has_error_fallback_script |= slot.error_fallback_has_island || !slot.error_fallback_nonce_offsets.is_empty();
       if let Some(ref fb) = slot.error_fallback_html {
         if FULL {
           codec_ensure(validate_script_style_nonce_offsets(fb, &slot.error_fallback_nonce_offsets), "invalid error fallback nonce offset in postponed state")?;
@@ -154,27 +194,41 @@ impl PostponedState {
         codec_ensure(slot.error_fallback_nonce_offsets.is_empty() && !slot.error_fallback_has_island, "invalid error fallback metadata in postponed state")?;
       }
     }
+    if ordered.len() > 1 {
+      if !ordered.is_sorted_by_key(|&(s, _, _)| s) {
+        ordered.sort_unstable_by_key(|&(s, _, _)| s);
+      }
+      for w in ordered.windows(2) {
+        codec_ensure(w[0].1 <= w[1].0, "overlapping prelude_span in postponed state")?;
+      }
+    }
+    let static_nonce_count = if ordered.is_empty() {
+      self.nonce_offsets.len()
+    } else {
+      let (mut si, mut count) = (0usize, 0usize);
+      for &off in &self.nonce_offsets {
+        while si < ordered.len() && ordered[si].1 < off {
+          si += 1;
+        }
+        if FULL {
+          codec_ensure(!(si < ordered.len() && (off == ordered[si].0 || off == ordered[si].1)), "nonce offset falls on prelude_span boundary in postponed state")?;
+        }
+        while si < ordered.len() && ordered[si].1 <= off {
+          si += 1;
+        }
+        if si >= ordered.len() || off < ordered[si].0 {
+          count += 1;
+        }
+      }
+      count
+    };
     if FULL {
-      if spans.len() > 1 {
-        spans.sort_unstable_by_key(|&(s, _)| s);
-        for w in spans.windows(2) {
-          codec_ensure(w[0].1 <= w[1].0, "overlapping prelude_span in postponed state")?;
-        }
-      }
-      if !spans.is_empty() && !self.nonce_offsets.is_empty() {
-        let mut si = 0usize;
-        for &off in &self.nonce_offsets {
-          while si < spans.len() && spans[si].1 < off {
-            si += 1;
-          }
-          codec_ensure(!(si < spans.len() && (off == spans[si].0 || off == spans[si].1)), "nonce offset falls on prelude_span boundary in postponed state")?;
-        }
-      }
       for hdr in &self.link_headers {
         codec_ensure(hdr.len() <= DEFAULT_MAX_HEADER_VALUE_BYTES && is_valid_http_field_value(hdr) && is_valid_same_origin_link_header(hdr), "invalid link header in postponed state")?;
       }
     }
-    Ok(())
+    let span_bytes: usize = ordered.iter().map(|&(s, e, _)| e - s).sum();
+    Ok((ordered, self.prelude.len() - span_bytes, static_nonce_count, has_error_fallback_script))
   }
   /// Encodes this state as raw unsigned `postcard` bytes.
   ///
@@ -192,8 +246,8 @@ impl PostponedState {
   ///
   /// For untrusted caches or external storage, use [`Self::from_signed_bytes_with_limit`] instead.
   pub fn from_bytes_with_limit(bytes: &[u8], max_bytes: usize) -> Result<Self, SsrError> {
-    let state = decode_postcard::<PostponedStateRaw>(bytes, max_bytes)?.0;
-    state.validate()?;
+    let mut state = decode_postcard::<PostponedStateRaw>(bytes, max_bytes)?.0;
+    state.validate_and_index::<true>()?;
     Ok(state)
   }
   /// Encodes this state in a versioned binary envelope authenticated with a keyed BLAKE3 MAC.
@@ -224,8 +278,8 @@ impl PostponedState {
     let tag: [u8; SYMMETRIC_KEY_LEN] = bytes[1..PPR_ENVELOPE_HEADER_LEN].try_into().map_err(|_| SsrError::Codec("invalid signed postponed state header".into()))?;
     let mac_ok = ring.iter().fold(false, |acc, k| acc | constant_time_eq_32(&compute_ppr_mac(k, payload), &tag));
     codec_ensure(mac_ok, "invalid postponed state signature")?;
-    let state = decode_postcard::<PostponedStateRaw>(payload, max_bytes)?.0;
-    state.validate_structural_bounds()?;
+    let mut state = decode_postcard::<PostponedStateRaw>(payload, max_bytes)?.0;
+    state.validate_and_index::<false>()?;
     Ok(state)
   }
   #[inline]
