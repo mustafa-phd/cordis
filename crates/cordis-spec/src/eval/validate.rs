@@ -117,17 +117,17 @@ impl CompiledSchema {
       }
     }
     first_unknown.map_or(Ok(()), |u| Err(err_plain::<SILENT>(|| format!("unknown field \"{u}\""))))?;
-    if obj.dep_reqs.0 != obj.dep_reqs.1 {
+    if obj.dep_reqs.0 != obj.dep_reqs.1 && (!M::RESOLVE || obj.dep_schemas.0 == obj.dep_schemas.1) {
       _ = M::RESOLVE.then(|| seen.iter_mut().zip(def_m).for_each(|(s, &dm)| *s |= dm));
       self.check_dep_req::<SILENT>(obj, fields, seen, entries)?;
     }
-    let (mut cur, mut dep_changed) = (out.map(|e| ConfigValue::Object(ConfigObject::from_deduped(e, None))), false);
+    let (mut cur, mut dep_mutated) = (out.map(|e| ConfigValue::Object(ConfigObject::from_deduped(e, None))), false);
     if obj.dep_schemas.0 != obj.dep_schemas.1 {
       let ds = &self.dep_schemas[obj.dep_schemas.0 as usize..obj.dep_schemas.1 as usize];
       let mut pass = 0usize;
       loop {
         consume_steps(steps, ds.len())?;
-        let mut pass_changed = false;
+        let mut changed = false;
         for &(trig_sp, sub_node) in ds {
           let trig = self.str_at(trig_sp);
           let present = cur.as_ref().and_then(ConfigValue::as_object_ref).map_or_else(|| self.obj_has_key(obj, fields, seen, entries, trig), |co| co.contains_key(trig));
@@ -136,25 +136,26 @@ impl CompiledSchema {
             if !M::RESOLVE || !self.has_defaults[sub_node as usize] {
               self.eval_val::<SILENT>(sub_node, target, child_depth, steps)?;
             } else if let Some(next) = self.eval_node::<SILENT, Option<ConfigValue>>(sub_node, target, child_depth, steps)? {
-              (cur, pass_changed, dep_changed) = (Some(next), true, true);
+              (cur, changed, dep_mutated) = (Some(next), true, true);
             }
           }
         }
         pass += 1;
-        if !M::RESOLVE || !pass_changed || pass >= ds.len() {
+        if !M::RESOLVE || !changed || pass >= ds.len() {
           break;
         }
       }
-      if M::RESOLVE
-        && dep_changed
-        && let Some(ref resolved) = cur
-        && let ConfigValue::Object(next_entries) = resolved
-      {
-        self.eval_object_slow::<SILENT, ()>(obj, resolved, next_entries, d, steps)?;
-      }
     }
-    if M::RESOLVE && !dep_changed {
-      check_len::<SILENT>(cur.as_ref().and_then(ConfigValue::as_object_ref).map_or(entries.len(), |co| co.len()), obj.min_props, obj.max_props, "properties")?;
+    if M::RESOLVE {
+      if dep_mutated && let Some(resolved @ ConfigValue::Object(resolved_entries)) = cur.as_ref() {
+        self.eval_object_slow::<SILENT, ()>(obj, resolved, resolved_entries, d, steps)?;
+      } else {
+        if obj.dep_reqs.0 != obj.dep_reqs.1 && obj.dep_schemas.0 != obj.dep_schemas.1 {
+          seen.iter_mut().zip(def_m).for_each(|(s, &dm)| *s |= dm);
+          self.check_dep_req::<SILENT>(obj, fields, seen, entries)?;
+        }
+        check_len::<SILENT>(cur.as_ref().and_then(ConfigValue::as_object_ref).map_or(entries.len(), |co| co.len()), obj.min_props, obj.max_props, "properties")?;
+      }
     }
     Ok(M::from_opt(cur))
   }
