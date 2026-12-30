@@ -121,7 +121,7 @@ pub(super) async fn driver_loop(mut guard: DriverDropGuard) {
     for item in dispatches.drain(..) {
       match item {
         DispatchItem::After((state, ctx, run_number, fire_time_ms, is_manual_trigger, task, job_ctx)) => {
-          let (mut fut_opt, start) = (None, *started_at.get_or_insert_with(Instant::now));
+          let (mut fut_opt, start, start_gen) = (None, *started_at.get_or_insert_with(Instant::now), state.interrupt_gen());
           let invoked = start_and_invoke(&ctx, &state, run_number, fire_time_ms, is_manual_trigger, || match task {
             AfterTask::Unit(fut) => (None, None, Ok(fut)),
             AfterTask::Outcome(fut) => (None, None, Err(fut)),
@@ -145,7 +145,7 @@ pub(super) async fn driver_loop(mut guard: DriverDropGuard) {
               match p {
                 Poll::Ready(outcome) => (fut_opt = Some(fut), outcome).1,
                 Poll::Pending => {
-                  spawn_pending_oneshot(&sched, state, ctx, run_number, (start, timeout_at), job_ctx, fut.map_or_else(|f| f, box_unit));
+                  spawn_pending_oneshot(&sched, state, ctx, run_number, (start, timeout_at, start_gen), job_ctx, fut.map_or_else(|f| f, box_unit));
                   started_at = Some(Instant::now());
                   continue;
                 }
@@ -171,7 +171,7 @@ pub(super) async fn driver_loop(mut guard: DriverDropGuard) {
             RepeatDispatchMode::AllowAll(tf, wcb) => (tf, Ok((None, wcb))),
             RepeatDispatchMode::CancelOtherFresh(tf, run_gen, rg, wcb) => (tf, Err((run_gen, rg, wcb))),
           };
-          let start = *started_at.get_or_insert_with(Instant::now);
+          let (start, start_gen) = (*started_at.get_or_insert_with(Instant::now), state.interrupt_gen());
           let (timeout_at, job_ctx, inv) = invoke_repeat_fn(&sched, &ctx, &state, &mut task_fn, (run_number, is_manual_trigger), (scheduled_ms, fire_time_ms), start);
           let ready_outcome = match inv {
             Ok(out) => out,
@@ -181,7 +181,7 @@ pub(super) async fn driver_loop(mut guard: DriverDropGuard) {
                 match kind {
                   Ok((pk, wcb)) => {
                     drop(return_repeat_task_locked(&mut lock(&shard.5), state.0, task_fn));
-                    spawn_pending_repeat(&sched, PendingRepeatRun { state, ctx, label, run_number, started_at: start, timeout_at, was_cron_backoff: wcb, job_ctx, fut, kind: pk });
+                    spawn_pending_repeat(&sched, PendingRepeatRun { state, ctx, label, run_number, started_at: start, timeout_at, start_gen, was_cron_backoff: wcb, job_ctx, fut, kind: pk });
                   }
                   Err((run_gen, rg, wcb)) => {
                     let handle = ActiveCancelHandle::new(run_gen);
@@ -201,7 +201,7 @@ pub(super) async fn driver_loop(mut guard: DriverDropGuard) {
                     if stored {
                       spawn_cancel_other_task(
                         &sched,
-                        CancelOtherRun { state, ctx, label, run_number, handle, resched_gen: rg, is_manual_trigger, was_cron_backoff: wcb, init: Ok((start, timeout_at, job_ctx, fut)) },
+                        CancelOtherRun { state, ctx, label, run_number, handle, resched_gen: rg, is_manual_trigger, was_cron_backoff: wcb, init: Ok((start, timeout_at, job_ctx, fut, start_gen)) },
                       );
                     } else {
                       finish_cooperative_cancel(job_ctx.as_ref(), state.cancel_grace_period(), &mut |cx| fut.as_mut().poll(cx)).await;

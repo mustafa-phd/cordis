@@ -380,12 +380,15 @@ pub(super) async fn finish_cooperative_cancel(job_ctx: Option<&JobContext>, grac
   }
 }
 async fn run_guarded_poll_with_interrupt<I>(
-  sched: &Scheduler, st: &JobState, task_ctx: &Context, timeout_at: Option<(Duration, Instant)>, job_ctx: Option<&JobContext>,
+  sched: &Scheduler, st: &JobState, task_ctx: &Context, (timeout_at, start_gen): (Option<(Duration, Instant)>, u64), job_ctx: Option<&JobContext>,
   mut poll_once: impl FnMut(&mut std::task::Context<'_>) -> Poll<RunOutcome>, mut poll_interrupt: impl FnMut(&mut std::task::Context<'_>) -> Poll<I>,
 ) -> Result<RunOutcome, I> {
   let res = 'poll: {
     if st.is_cancelled() || !is_context_live(task_ctx) {
       break 'poll Ok(RunOutcome::Cancelled);
+    }
+    if st.interrupt_gen() != start_gen {
+      break 'poll Ok(RunOutcome::Interrupted);
     }
     if let Some((d, _)) = timeout_at.filter(|&(_, dl)| Instant::now() >= dl) {
       break 'poll Ok(RunOutcome::TimedOut(d));
@@ -394,18 +397,32 @@ async fn run_guarded_poll_with_interrupt<I>(
     if let Poll::Ready(out) = std::future::poll_fn(|cx| Poll::Ready(poll_once_caught(cx, &mut poll_once))).await {
       return Ok(out);
     }
-    let mut notified = pin!(st.6.get_or_init(|| Box::new(Notify::new())).notified());
+    let notify = st.6.get_or_init(|| Box::new(Notify::new()));
+    let mut notified = pin!(notify.notified());
     notified.as_mut().enable();
     fence(Ordering::SeqCst);
     if st.is_cancelled() || !is_context_live(task_ctx) {
       break 'poll Ok(RunOutcome::Cancelled);
+    }
+    if st.interrupt_gen() != start_gen {
+      break 'poll Ok(RunOutcome::Interrupted);
     }
     let (mut aborted, mut drain_notified) = (pin!(st.7.aborted()), pin!(sched.4.1.notified()));
     job_ctx.inspect(|jctx| (drain_notified.as_mut().enable(), sched.4.3[0].load(Ordering::Acquire).then(|| jctx.cancel())).1.map_or((), |_| ()));
     let mut timeout = pin!(async { if let Some((_, dl)) = timeout_at { tokio::time::sleep_until(dl).await } else { std::future::pending::<()>().await } });
     let mut register_only = true;
     std::future::poll_fn(|cx| {
-      ret_if!(notified.as_mut().poll(cx).is_ready() || aborted.as_mut().poll(cx).is_ready(), Poll::Ready(Ok(RunOutcome::Cancelled)));
+      ret_if!(aborted.as_mut().poll(cx).is_ready(), Poll::Ready(Ok(RunOutcome::Cancelled)));
+      while notified.as_mut().poll(cx).is_ready() {
+        ret_if!(st.is_cancelled() || !is_context_live(task_ctx), Poll::Ready(Ok(RunOutcome::Cancelled)));
+        ret_if!(st.interrupt_gen() != start_gen, Poll::Ready(Ok(RunOutcome::Interrupted)));
+        notified.set(notify.notified());
+        notified.as_mut().enable();
+        fence(Ordering::SeqCst);
+        ret_if!(st.is_cancelled() || !is_context_live(task_ctx), Poll::Ready(Ok(RunOutcome::Cancelled)));
+        ret_if!(st.interrupt_gen() != start_gen, Poll::Ready(Ok(RunOutcome::Interrupted)));
+      }
+      ret_if!(st.interrupt_gen() != start_gen, Poll::Ready(Ok(RunOutcome::Interrupted)));
       ret_if!(timeout_at.is_some_and(|_| timeout.as_mut().poll(cx).is_ready()), Poll::Ready(Ok(RunOutcome::TimedOut(timeout_at.unwrap().0))));
       if let Some(jctx) = job_ctx.filter(|c| !c.is_cancelled())
         && (sched.4.3[0].load(Ordering::Acquire) || drain_notified.as_mut().poll(cx).is_ready())
@@ -421,22 +438,23 @@ async fn run_guarded_poll_with_interrupt<I>(
     })
     .await
   };
-  if matches!(res, Ok(RunOutcome::Cancelled | RunOutcome::TimedOut(_))) {
+  if matches!(res, Ok(RunOutcome::Cancelled | RunOutcome::Interrupted | RunOutcome::TimedOut(_))) {
     finish_cooperative_cancel(job_ctx, st.cancel_grace_period(), &mut poll_once).await;
   }
   res
 }
 async fn run_guarded_poll(
-  sched: &Scheduler, st: &JobState, task_ctx: &Context, timeout_at: Option<(Duration, Instant)>, job_ctx: Option<&JobContext>, poll_once: impl FnMut(&mut std::task::Context<'_>) -> Poll<RunOutcome>,
+  sched: &Scheduler, st: &JobState, task_ctx: &Context, timeout_at: Option<(Duration, Instant)>, job_ctx: Option<&JobContext>, start_gen: u64,
+  poll_once: impl FnMut(&mut std::task::Context<'_>) -> Poll<RunOutcome>,
 ) -> RunOutcome {
   let timeout_at = timeout_at.or_else(|| st.opts().and_then(|o| o.run_timeout).and_then(|d| Instant::now().checked_add(d).map(|dl| (d, dl))));
-  let Ok(out) = run_guarded_poll_with_interrupt(sched, st, task_ctx, timeout_at, job_ctx, poll_once, |_| Poll::<std::convert::Infallible>::Pending).await;
+  let Ok(out) = run_guarded_poll_with_interrupt(sched, st, task_ctx, (timeout_at, start_gen), job_ctx, poll_once, |_| Poll::<std::convert::Infallible>::Pending).await;
   out
 }
 fn record_run_outcome(
   ctx: &Context, state: &JobState, label: &str, run_number: u64, (started_at, ended_at): (Instant, Instant), get_ts: impl FnOnce() -> i64, outcome: RunOutcome,
 ) -> Option<Option<u64>> {
-  ret_if!(matches!(outcome, RunOutcome::Cancelled), None);
+  ret_if!(matches!(outcome, RunOutcome::Cancelled | RunOutcome::Interrupted), None);
   let duration = ended_at.saturating_duration_since(started_at);
   state.4[3].store(i64::try_from(duration.as_millis()).unwrap_or(i64::MAX), Ordering::Release);
   let reason = match outcome {
@@ -454,7 +472,7 @@ fn record_run_outcome(
       let timeout_ms = Some(d.as_millis().min(u128::from(u64::MAX)) as u64);
       (ctx.report_error(CoreError::Timeout { component: state.name().map(str::to_owned), phase: label.to_owned(), timeout_ms }), TimerFailureReason::Timeout(d)).1
     }
-    RunOutcome::Cancelled => unreachable!(),
+    RunOutcome::Cancelled | RunOutcome::Interrupted => return None,
   };
   let (ts_ms, streak) = (get_ts(), state.5[2].fetch_add(1, Ordering::AcqRel).wrapping_add(1));
   state.5[1].fetch_add(1, Ordering::AcqRel);
@@ -463,13 +481,14 @@ fn record_run_outcome(
   (!state.is_cancelled()).then_some(Some(streak))
 }
 pub(super) fn spawn_pending_oneshot(
-  sched: &Arc<Scheduler>, state: Arc<JobState>, ctx: Context, run_number: u64, (started_at, timeout_at): (Instant, Option<(Duration, Instant)>), job_ctx: Option<JobContext>,
+  sched: &Arc<Scheduler>, state: Arc<JobState>, ctx: Context, run_number: u64, (started_at, timeout_at, start_gen): (Instant, Option<(Duration, Instant)>, u64), job_ctx: Option<JobContext>,
   mut fut: BoxFuture<'static, RunOutcome>,
 ) {
   let (sched_clone, task_ctx, guard_state) = (Arc::clone(sched), ctx.clone(), Arc::clone(&state));
   match ctx.fiber().task(async move {
     let mut g = CallbackExitGuard(sched_clone, guard_state, task_ctx, false);
-    let outcome = run_guarded_poll(&g.0, &g.1, &g.2, timeout_at, job_ctx.as_ref(), |cx| fut.as_mut().poll(cx)).await;
+    let outcome = run_guarded_poll(&g.0, &g.1, &g.2, timeout_at, job_ctx.as_ref(), start_gen, |cx| fut.as_mut().poll(cx)).await;
+    drop(fut);
     g.3 = eval_oneshot_outcome(&g.0.2, &g.2, &g.1, run_number, started_at, Instant::now(), outcome);
   }) {
     Ok(tracked) => drop(sched.0.spawn(tracked)),

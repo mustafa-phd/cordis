@@ -110,6 +110,7 @@ pub(super) enum RunOutcome {
   Completed,
   Failed(CoreError),
   Cancelled,
+  Interrupted,
   Panicked(Box<dyn std::any::Any + Send>),
   TimedOut(Duration),
 }
@@ -422,6 +423,18 @@ impl Scheduler {
     all_evicted.iter().for_each(|(r, _)| r.0.set_removal_reason(TimerRemovalReason::Cancelled));
     drop_evicted(Some(self), None, all_evicted);
     self.prune_if_idle();
+    total
+  }
+  pub(super) fn interrupt_group(&self, group: &str) -> usize {
+    let mut total = 0usize;
+    self.for_each_group_shard(|_, shard| {
+      let inner = lock(&shard.5);
+      let mut cur = inner.7.get(group).map_or(NONE_SLOT, |&(h, _)| h);
+      while let Some(Slot::Occupied(j)) = (cur != NONE_SLOT).then(|| inner.0.get(cur as usize)).flatten() {
+        total += usize::from(j.0.interrupt());
+        cur = j.4[LIST_GROUP].1;
+      }
+    });
     total
   }
   pub(super) fn mutate_group(self: &Arc<Self>, group: &str, mut f: impl FnMut(&Shard, &mut ShardInner, usize) -> (bool, Option<u64>, bool, Option<EvictedJob>)) -> usize {

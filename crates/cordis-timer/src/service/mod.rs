@@ -257,6 +257,11 @@ impl TimerService {
   pub fn cancel_by_name(&self, name: &str) -> bool {
     current_scheduler().is_some_and(|s| s.cancel_by_name(name))
   }
+  /// Cooperatively interrupts any currently in-flight execution of the named timer job without cancelling its future schedule.
+  /// Returns `true` only if an active, currently running job with `name` was found and signalled.
+  pub fn interrupt_by_name(&self, name: &str) -> bool {
+    current_scheduler().is_some_and(|s| s.id_by_name(name).is_some_and(|id| lock(&s.shard_for_id(id).5).get_by_id(id).is_some_and(|(_, j)| j.0.interrupt())))
+  }
   pub fn reschedule_by_name(&self, name: &str, schedule: TimerSchedule) -> Result<bool, ScheduleError> {
     current_scheduler().map_or(Ok(false), |s| s.id_by_name(name).map_or(Ok(false), |id| s.shard_for_id(id).reschedule_job(Some(&s), id, schedule, true)))
   }
@@ -278,6 +283,11 @@ impl TimerService {
   }
   pub fn cancel_group(&self, group: &str) -> usize {
     current_scheduler().map_or(0, |s| s.cancel_group(group))
+  }
+  /// Cooperatively interrupts all currently in-flight executions in `group` without cancelling their future schedules.
+  /// Returns the number of running jobs signalled.
+  pub fn interrupt_group(&self, group: &str) -> usize {
+    current_scheduler().map_or(0, |s| s.interrupt_group(group))
   }
   pub fn active_count(&self) -> usize {
     current_scheduler().map_or(0, |s| s.sum_shards(|sh| sh.4.2[0].load(Ordering::Acquire)))
