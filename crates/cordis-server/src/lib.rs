@@ -101,7 +101,8 @@ pub use response::NamedFile;
 #[cfg(feature = "static-files")]
 pub use response::SendFileOptions;
 pub use response::{
-  ContentDisposition, DispositionType, FinalizedBody, Html, HttpResponseData, IntoResponse, Postcard, Redirect, Response, ResponseBatch, ResponseInfo, ResponseRef, ResponseTrailers, Text,
+  AppendHeaders, ContentDisposition, DispositionType, FinalizedBody, Html, HttpResponseData, IntoResponse, IntoResponseParts, Postcard, Redirect, Response, ResponseBatch, ResponseInfo, ResponseParts,
+  ResponseRef, ResponseTrailers, Text,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use server::{FallbackHandle, HttpMiddleware, HttpRoute, RouteGroup, RouteHooks, RouteNext, Server, ServerHookHandle, async_handler, async_middleware, typed_handler};
