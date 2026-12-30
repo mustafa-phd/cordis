@@ -173,6 +173,49 @@ impl EvalMode for Option<ConfigValue> {
     o
   }
 }
+struct StackBuf([u8; 32], usize);
+impl fmt::Write for StackBuf {
+  fn write_str(&mut self, s: &str) -> fmt::Result {
+    let end = self.1 + s.len();
+    if end > self.0.len() {
+      return Err(fmt::Error);
+    }
+    self.0[self.1..end].copy_from_slice(s.as_bytes());
+    self.1 = end;
+    Ok(())
+  }
+}
+fn is_i64_mult_decimal(a: u64, step: f64) -> bool {
+  use fmt::Write as _;
+  let mut buf = StackBuf([0; 32], 0);
+  if write!(buf, "{step:e}").is_err() {
+    return false;
+  }
+  let bytes = &buf.0[..buf.1];
+  let Some(e_pos) = bytes.iter().position(|&b| b == b'e') else { return false };
+  let (mut p, mut frac, mut in_frac) = (0u64, 0i32, false);
+  for &b in &bytes[..e_pos] {
+    if b == b'.' {
+      in_frac = true;
+    } else if b.is_ascii_digit() {
+      p = p * 10 + u64::from(b - b'0');
+      frac += i32::from(in_frac);
+    }
+  }
+  let Ok(exp) = std::str::from_utf8(&bytes[e_pos + 1..]).unwrap_or("").parse::<i32>() else { return false };
+  let e10 = exp - frac;
+  if p == 0 || e10 >= 0 {
+    return false;
+  }
+  let q = (-e10) as u32;
+  p >>= p.trailing_zeros().min(q);
+  let mut rem5 = q;
+  while rem5 > 0 && p.is_multiple_of(5) {
+    p /= 5;
+    rem5 -= 1;
+  }
+  a.is_multiple_of(p)
+}
 fn is_i64_mult_f64(i: i64, step: f64) -> bool {
   let a = i.unsigned_abs();
   if a == 0 {
@@ -183,7 +226,7 @@ fn is_i64_mult_f64(i: i64, step: f64) -> bool {
   let (m, e) = if exp == 0 { (frac, -1074) } else { ((1u64 << 52) | frac, exp - 1075) };
   let tz = m.trailing_zeros();
   let (m_odd, e_adj) = (m >> tz, e + tz as i32);
-  if e_adj >= 0 { e_adj < 64 && a.trailing_zeros() >= e_adj as u32 && (a >> e_adj).is_multiple_of(m_odd) } else { a.is_multiple_of(m_odd) }
+  if e_adj >= 0 { e_adj < 64 && a.trailing_zeros() >= e_adj as u32 && (a >> e_adj).is_multiple_of(m_odd) } else { a.is_multiple_of(m_odd) || is_i64_mult_decimal(a, step) }
 }
 fn check_f64<const SILENT: bool>(val: &ConfigValue, (min, max, flags, mult): (f64, f64, u8, Option<f64>)) -> Result<(), EvalErr> {
   let (o_min, o_max) = match *val {
@@ -293,7 +336,17 @@ type Span = (u32, u32);
 type CompiledField = (Span, u32, u32);
 type CompiledStrSet = (Span, Option<(u64, SlotTable)>);
 type CompiledEnum = (Span, u8, Option<(u64, SlotTable)>);
-type CompiledObject = (Span, u32, Span, usize, usize, u32, u32);
+#[derive(Debug, Clone, Copy)]
+struct CompiledObject {
+  fields: Span,
+  addl: u32,
+  dep_reqs: Span,
+  dep_schemas: Span,
+  min_props: usize,
+  max_props: usize,
+  lookup: u32,
+  masks: u32,
+}
 type DetectedTag<'a> = (&'a str, u64, Vec<&'a str>, Option<(u64, SlotTable)>);
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn find_span<T>(lookup: Option<&(u64, SlotTable)>, bytes: &[u8], items: &[T], span: impl Fn(&T) -> Span, key: &str) -> Option<usize> {
@@ -355,6 +408,7 @@ pub struct CompiledSchema {
   strings: String,
   str_spans: Vec<Span>,
   dep_reqs: Vec<(Span, Span)>,
+  dep_schemas: Vec<(Span, u32)>,
   conditionals: Vec<(u32, u32, u32)>,
   tuple_contains: Vec<(u32, usize, usize)>,
   node_names: Vec<&'static str>,
@@ -376,6 +430,14 @@ impl CompiledSchema {
   #[inline(always)]
   fn variant_slice(&self, (s, e): Span) -> &[(u32, u8)] {
     &self.variants[s as usize..e as usize]
+  }
+  #[inline(always)]
+  fn field_slice(&self, (s, e): Span) -> &[CompiledField] {
+    &self.fields[s as usize..e as usize]
+  }
+  #[inline(always)]
+  fn span_slice(&self, (s, e): Span) -> &[Span] {
+    &self.str_spans[s as usize..e as usize]
   }
   #[inline]
   pub fn validate(&self, value: &ConfigValue) -> Result<(), SchemaError> {

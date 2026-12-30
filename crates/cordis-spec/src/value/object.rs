@@ -73,14 +73,14 @@ impl SlotTable {
   }
   pub(crate) fn build(len: usize, mut hash_at: impl FnMut(usize) -> u64) -> Self {
     let mut t = Self::with_capacity(len);
-    let (mask, slots) = (t.0.len() - 1, &mut *t.0);
+    let mask = t.0.len() - 1;
     for i in 0..len {
       let h = hash_at(i);
       let mut pos = (h as usize) & mask;
-      while slots[pos] != EMPTY_SLOT {
+      while t.0[pos] != EMPTY_SLOT {
         pos = (pos + 1) & mask;
       }
-      slots[pos] = (((h >> 57) as u32) << 24) | (i as u32 & SLOT_IDX_MASK);
+      t.set_slot(pos, h, i);
     }
     t
   }
@@ -98,9 +98,13 @@ impl SlotTable {
     }
   }
   #[inline(always)]
-  fn lookup_slot(&self, hash: u64, mut eq: impl FnMut(usize) -> bool) -> Option<(usize, usize)> {
+  fn probe_infallible(&self, hash: u64, mut eq: impl FnMut(usize) -> bool) -> Result<(usize, usize), usize> {
     let Ok(res) = self.probe::<(), std::convert::Infallible>(hash, &mut (), |_| Ok(()), |i, ()| Ok(eq(i)));
-    res.ok()
+    res
+  }
+  #[inline(always)]
+  fn lookup_slot(&self, hash: u64, eq: impl FnMut(usize) -> bool) -> Option<(usize, usize)> {
+    self.probe_infallible(hash, eq).ok()
   }
   fn replace_index(&mut self, hash: u64, old_idx: usize, new_idx: usize) {
     let Some(mask) = self.0.len().checked_sub(1) else { return };
@@ -129,9 +133,8 @@ impl SlotTable {
     slots[hole] = EMPTY_SLOT;
   }
   #[inline(always)]
-  pub(crate) fn lookup_or_empty(&self, hash: u64, mut eq: impl FnMut(usize) -> bool) -> Result<usize, usize> {
-    let Ok(res) = self.probe::<(), std::convert::Infallible>(hash, &mut (), |_| Ok(()), |i, ()| Ok(eq(i)));
-    res.map(|(_, i)| i)
+  pub(crate) fn lookup_or_empty(&self, hash: u64, eq: impl FnMut(usize) -> bool) -> Result<usize, usize> {
+    self.probe_infallible(hash, eq).map(|(_, i)| i)
   }
   #[inline(always)]
   pub(crate) fn try_lookup_or_empty<E>(&self, hash: u64, steps: &mut usize, mut step_err: impl FnMut() -> E, eq: impl FnMut(usize, &mut usize) -> Result<bool, E>) -> Result<Result<usize, usize>, E> {

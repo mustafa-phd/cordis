@@ -82,6 +82,8 @@ pub enum SchemaKind {
     max_properties: Option<usize>,
     #[serde(default)]
     dependent_required: BTreeMap<String, Vec<String>>,
+    #[serde(default, with = "guarded")]
+    dependent_schemas: BTreeMap<String, SchemaType>,
   },
   Union {
     #[serde(with = "guarded")]

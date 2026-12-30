@@ -64,6 +64,7 @@ pub struct ObjectBuilder {
   min_properties: Option<usize>,
   max_properties: Option<usize>,
   dependent_required: BTreeMap<String, Vec<String>>,
+  dependent_schemas: BTreeMap<String, SchemaType>,
   last: Option<String>,
 }
 impl ObjectBuilder {
@@ -102,6 +103,14 @@ impl ObjectBuilder {
     merge_dep_reqs(&mut self.dependent_required, trigger.into(), required.into_iter().map(Into::into));
     self
   }
+  pub fn dependent_schema(mut self, trigger: impl Into<String>, schema: SchemaType) -> Self {
+    self.dependent_schemas.insert(trigger.into(), schema);
+    self
+  }
+  pub fn dependent_schemas(mut self, schemas: impl IntoIterator<Item = (impl Into<String>, SchemaType)>) -> Self {
+    self.dependent_schemas.extend(schemas.into_iter().map(|(k, v)| (k.into(), v)));
+    self
+  }
   pub fn build(self) -> SchemaType {
     SchemaType::new(SchemaKind::Object {
       fields: self.fields,
@@ -109,6 +118,7 @@ impl ObjectBuilder {
       min_properties: self.min_properties,
       max_properties: self.max_properties,
       dependent_required: self.dependent_required,
+      dependent_schemas: self.dependent_schemas,
     })
   }
 }
@@ -153,7 +163,15 @@ impl SchemaType {
     Self::new(SchemaKind::Map { values: Box::new(values), min_properties: None, max_properties: None })
   }
   pub fn object() -> ObjectBuilder {
-    ObjectBuilder { fields: BTreeMap::new(), additional: ObjectAdditional::Closed, min_properties: None, max_properties: None, dependent_required: BTreeMap::new(), last: None }
+    ObjectBuilder {
+      fields: BTreeMap::new(),
+      additional: ObjectAdditional::Closed,
+      min_properties: None,
+      max_properties: None,
+      dependent_required: BTreeMap::new(),
+      dependent_schemas: BTreeMap::new(),
+      last: None,
+    }
   }
   pub fn tuple(prefix_items: impl Into<Vec<SchemaType>>) -> TupleBuilder {
     TupleBuilder { prefix_items: prefix_items.into(), rest: TupleRest::Closed, bounds: SeqBounds::default() }
@@ -230,13 +248,14 @@ impl SchemaType {
     self
   }
   pub fn merge(mut self, other: Self) -> Self {
-    let SchemaKind::Object { fields: f, additional: a, min_properties: mn, max_properties: mx, dependent_required: d } = self.kind_mut() else {
+    let SchemaKind::Object { fields: f, additional: a, min_properties: mn, max_properties: mx, dependent_required: d, dependent_schemas: ds } = self.kind_mut() else {
       return self;
     };
-    if let SchemaKind::Object { fields: rf, additional: ra, min_properties: rmn, max_properties: rmx, dependent_required: rd } = other.into_kind() {
+    if let SchemaKind::Object { fields: rf, additional: ra, min_properties: rmn, max_properties: rmx, dependent_required: rd, dependent_schemas: rds } = other.into_kind() {
       f.extend(rf);
       (*a, *mn, *mx) = (ra, rmn.or(*mn), rmx.or(*mx));
       rd.into_iter().for_each(|(k, r)| merge_dep_reqs(d, k, r));
+      ds.extend(rds);
     }
     self
   }
@@ -247,11 +266,12 @@ impl SchemaType {
     self.filter_fields(keys, false)
   }
   fn filter_fields(mut self, keys: impl IntoIterator<Item = impl AsRef<str>>, keep: bool) -> Self {
-    if let SchemaKind::Object { fields, dependent_required, .. } = self.kind_mut() {
+    if let SchemaKind::Object { fields, dependent_required, dependent_schemas, .. } = self.kind_mut() {
       let owned: Vec<_> = keys.into_iter().collect();
       let set: HashSet<&str> = owned.iter().map(AsRef::as_ref).collect();
       fields.retain(|k, _| set.contains(k.as_str()) == keep);
       dependent_required.retain(|k, reqs| (reqs.retain(|r| set.contains(r.as_str()) == keep), set.contains(k.as_str()) == keep && !reqs.is_empty()).1);
+      dependent_schemas.retain(|k, _| set.contains(k.as_str()) == keep);
     }
     self
   }
