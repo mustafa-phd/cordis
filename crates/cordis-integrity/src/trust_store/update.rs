@@ -107,19 +107,18 @@ impl TrustStoreUpdate {
 }
 
 impl TrustStore {
-  fn resolve_effective_root_at<'a>(&self, inc: &'a TrustStore, id: &Blake3Hash, now: u64) -> Result<&'a MlDsa65PublicKey, IntegrityError> {
+  pub const DEFAULT_MAX_ROOT_ROTATIONS: usize = 64;
+
+  fn resolve_effective_root<'a>(&self, inc: &'a TrustStore, id: &Blake3Hash, now: Option<u64>) -> Result<&'a MlDsa65PublicKey, IntegrityError> {
     if self.is_revoked(id) {
       return Err(IntegrityError::RevokedKey(*id));
     }
-    inc.resolve_slot(id, Some(now), Some(KeyRoles::ROOT))
+    inc.resolve_slot(id, now, Some(KeyRoles::ROOT))
   }
-  fn has_effective_root_at(&self, inc: &TrustStore, now: u64) -> bool {
-    inc.metas.iter().any(|m| m.roles().contains(KeyRoles::ROOT) && now >= m.not_before && now <= m.expires_at && !self.is_revoked(&m.id))
+  fn has_effective_root(&self, inc: &TrustStore, now: Option<u64>) -> bool {
+    inc.metas.iter().any(|m| m.roles().contains(KeyRoles::ROOT) && now.is_none_or(|ts| ts >= m.not_before && ts <= m.expires_at) && !self.is_revoked(&m.id))
   }
-  pub fn verify_signed_update(&self, update: &SignedTrustStoreUpdate) -> Result<Blake3Hash, IntegrityError> {
-    self.verify_signed_update_at(update, current_unix_secs("verify_signed_update_at")?)
-  }
-  pub fn verify_signed_update_at(&self, update: &SignedTrustStoreUpdate, now: u64) -> Result<Blake3Hash, IntegrityError> {
+  fn verify_signed_update_step(&self, update: &SignedTrustStoreUpdate, now: Option<u64>) -> Result<Blake3Hash, IntegrityError> {
     check_version(update.version, TRUST_STORE_UPDATE_VERSION, TRUST_STORE_UPDATE_LABEL)?;
     let expected_version = self.version.checked_add(1).ok_or(IntegrityError::TrustStoreVersionOverflow { current_version: self.version })?;
     if update.body.version <= self.version {
@@ -128,20 +127,22 @@ impl TrustStore {
     if update.body.version != expected_version {
       return Err(IntegrityError::TrustStoreVersionSkip { current_version: self.version, expected_version, update_version: update.body.version });
     }
-    (now <= update.body.expires_at).then_some(()).ok_or(IntegrityError::TrustStoreExpired { version: update.body.version, expires_at: update.body.expires_at, now })?;
-    let signer_pk = self.resolve_key_for_role_at(&update.key_id, KeyRoles::ROOT, now)?;
+    if let Some(ts) = now {
+      (ts <= update.body.expires_at).then_some(()).ok_or(IntegrityError::TrustStoreExpired { version: update.body.version, expires_at: update.body.expires_at, now: ts })?;
+    }
+    let signer_pk = self.resolve_slot(&update.key_id, now, Some(KeyRoles::ROOT))?;
     let inc = &update.body.store;
     let store_digest = inc.digest(TRUST_STORE_UPDATE_DOMAIN);
     let primary_digest = TrustStoreUpdate::signing_payload_with_digest(update.version, &update.key_id, &update.body, &store_digest);
     signer_pk.verify_strict(primary_digest.as_bytes(), &update.signature, TRUST_STORE_UPDATE_CONTEXT)?;
     let signer = update.key_id;
-    let old_root_remains_active = self.resolve_effective_root_at(inc, &signer, now).is_ok();
+    let old_root_remains_active = self.resolve_effective_root(inc, &signer, now).is_ok();
     match update.body.counter_signature.as_ref() {
       Some(c) => {
-        let new_pk = match self.resolve_effective_root_at(inc, &c.key_id, now) {
+        let new_pk = match self.resolve_effective_root(inc, &c.key_id, now) {
           Ok(pk) => pk,
           Err(err) => {
-            if !old_root_remains_active && !self.has_effective_root_at(inc, now) {
+            if !old_root_remains_active && !self.has_effective_root(inc, now) {
               return Err(IntegrityError::TrustStoreRootLockout { version: update.body.version });
             }
             return Err(err);
@@ -151,7 +152,7 @@ impl TrustStore {
         new_pk.verify_strict(digest.as_bytes(), &c.signature, TRUST_STORE_ROTATION_CONTEXT)?;
       }
       None if !old_root_remains_active => {
-        if !self.has_effective_root_at(inc, now) {
+        if !self.has_effective_root(inc, now) {
           return Err(IntegrityError::TrustStoreRootLockout { version: update.body.version });
         }
         return Err(IntegrityError::TrustStoreMissingRootCounterSignature { version: update.body.version, old_key_id: signer });
@@ -160,11 +161,8 @@ impl TrustStore {
     }
     Ok(signer)
   }
-  pub fn apply_signed_update(&mut self, update: &SignedTrustStoreUpdate) -> Result<Blake3Hash, IntegrityError> {
-    self.apply_signed_update_at(update, current_unix_secs("apply_signed_update_at")?)
-  }
-  pub fn apply_signed_update_at(&mut self, update: &SignedTrustStoreUpdate, now_unix_secs: u64) -> Result<Blake3Hash, IntegrityError> {
-    let (signer, inc) = (self.verify_signed_update_at(update, now_unix_secs)?, &update.body.store);
+  fn apply_verified_update(&mut self, update: &SignedTrustStoreUpdate) -> Result<(), IntegrityError> {
+    let inc = &update.body.store;
     let next_revoked = Self::merge_sorted_revoked(&self.revoked, &inc.revoked, Self::DEFAULT_MAX_TRUST_STORE_REVOKED)?;
     let cap = inc.metas.len().min(Self::DEFAULT_MAX_TRUST_STORE_KEYS);
     let (mut next_metas, mut next_keys) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
@@ -192,6 +190,51 @@ impl TrustStore {
         self.signer_names.insert(id, name.clone());
       }
     }
+    Ok(())
+  }
+  fn stage_signed_update_chain_at(&self, updates: &[SignedTrustStoreUpdate], now: u64) -> Result<(Self, Blake3Hash), IntegrityError> {
+    let Some(final_update) = updates.last() else {
+      return Err(IntegrityError::PolicyViolation("trust store update chain must not be empty".into()));
+    };
+    check_limit(updates.len(), Self::DEFAULT_MAX_ROOT_ROTATIONS, "trust store root rotations")?;
+    let mut staged = self.clone();
+    let mut last_signer = final_update.key_id;
+    for update in updates {
+      last_signer = staged.verify_signed_update_step(update, None)?;
+      staged.apply_verified_update(update)?;
+    }
+    (now <= final_update.body.expires_at).then_some(()).ok_or(IntegrityError::TrustStoreExpired { version: final_update.body.version, expires_at: final_update.body.expires_at, now })?;
+    if !staged.metas.iter().any(|m| m.roles().contains(KeyRoles::ROOT) && now >= m.not_before && now <= m.expires_at) {
+      return Err(IntegrityError::TrustStoreRootLockout { version: final_update.body.version });
+    }
+    Ok((staged, last_signer))
+  }
+  pub fn verify_signed_update(&self, update: &SignedTrustStoreUpdate) -> Result<Blake3Hash, IntegrityError> {
+    self.verify_signed_update_at(update, current_unix_secs("verify_signed_update_at")?)
+  }
+  pub fn verify_signed_update_at(&self, update: &SignedTrustStoreUpdate, now: u64) -> Result<Blake3Hash, IntegrityError> {
+    self.verify_signed_update_step(update, Some(now))
+  }
+  pub fn apply_signed_update(&mut self, update: &SignedTrustStoreUpdate) -> Result<Blake3Hash, IntegrityError> {
+    self.apply_signed_update_at(update, current_unix_secs("apply_signed_update_at")?)
+  }
+  pub fn apply_signed_update_at(&mut self, update: &SignedTrustStoreUpdate, now_unix_secs: u64) -> Result<Blake3Hash, IntegrityError> {
+    let signer = self.verify_signed_update_step(update, Some(now_unix_secs))?;
+    self.apply_verified_update(update)?;
+    Ok(signer)
+  }
+  pub fn verify_signed_update_chain(&self, updates: &[SignedTrustStoreUpdate]) -> Result<Blake3Hash, IntegrityError> {
+    self.verify_signed_update_chain_at(updates, current_unix_secs("verify_signed_update_chain_at")?)
+  }
+  pub fn verify_signed_update_chain_at(&self, updates: &[SignedTrustStoreUpdate], now: u64) -> Result<Blake3Hash, IntegrityError> {
+    self.stage_signed_update_chain_at(updates, now).map(|(_, signer)| signer)
+  }
+  pub fn apply_signed_update_chain(&mut self, updates: &[SignedTrustStoreUpdate]) -> Result<Blake3Hash, IntegrityError> {
+    self.apply_signed_update_chain_at(updates, current_unix_secs("apply_signed_update_chain_at")?)
+  }
+  pub fn apply_signed_update_chain_at(&mut self, updates: &[SignedTrustStoreUpdate], now_unix_secs: u64) -> Result<Blake3Hash, IntegrityError> {
+    let (staged, signer) = self.stage_signed_update_chain_at(updates, now_unix_secs)?;
+    *self = staged;
     Ok(signer)
   }
   pub fn digest(&self, domain: &[u8]) -> Blake3Hash {

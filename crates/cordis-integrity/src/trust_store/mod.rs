@@ -436,17 +436,18 @@ impl TrustStore {
   }
   #[cold]
   #[inline(never)]
-  fn slot_err(&self, id: &Blake3Hash, tag: Option<u32>, required: Option<KeyRoles>, now: u64) -> IntegrityError {
+  fn slot_err(&self, id: &Blake3Hash, tag: Option<u32>, required: Option<KeyRoles>, now: Option<u64>) -> IntegrityError {
     match tag {
       Some(t) if (t & REVOKED_BIT) == 0 => {
         let m = &self.metas[(t - 1) as usize];
-        if now < m.not_before {
-          IntegrityError::NotYetValid { key_id: *id, not_before: m.not_before, now }
-        } else if now > m.expires_at {
-          IntegrityError::Expired { key_id: *id, expires_at: m.expires_at, now }
-        } else {
-          IntegrityError::UnauthorizedRole { key_id: *id, required: required.unwrap_or(KeyRoles::NONE), actual: m.roles() }
+        if let Some(ts) = now {
+          if ts < m.not_before {
+            return IntegrityError::NotYetValid { key_id: *id, not_before: m.not_before, now: ts };
+          } else if ts > m.expires_at {
+            return IntegrityError::Expired { key_id: *id, expires_at: m.expires_at, now: ts };
+          }
         }
+        IntegrityError::UnauthorizedRole { key_id: *id, required: required.unwrap_or(KeyRoles::NONE), actual: m.roles() }
       }
       Some(_) => IntegrityError::RevokedKey(*id),
       None => IntegrityError::UntrustedKey(*id),
@@ -464,7 +465,7 @@ impl TrustStore {
         return Ok(&self.keys[i]);
       }
     }
-    Err(self.slot_err(id, tag, required, now.unwrap_or(0)))
+    Err(self.slot_err(id, tag, required, now))
   }
   #[inline]
   pub fn resolve_key(&self, id: &Blake3Hash) -> Result<&MlDsa65PublicKey, IntegrityError> {

@@ -3458,3 +3458,182 @@ fn trust_store_root_rotation_lockout_precedence_and_prefix_lookup_consistency() 
     assert!(big.key_ids_by_prefix([0xDE, 0xAD, 0xBE, 0xEF]).next().is_none());
   }
 }
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_root_chain_offline_recovery_with_expired_intermediates_and_monotonic_revocations() {
+  let (root1, root2, root3, root4, op1, op2) = (kp(10), kp(11), kp(12), kp(13), kp(14), kp(15));
+  let (r1_id, r2_id, r3_id, r4_id, op2_id) = (root1.public_key().key_id(), root2.public_key().key_id(), root3.public_key().key_id(), root4.public_key().key_id(), op2.public_key().key_id());
+
+  let mut store = TrustStore::new();
+  store.insert_with_window_and_roles(root1.public_key().clone(), Some(100), Some(200), KeyRoles::ROOT).unwrap();
+  store.insert(op1.public_key().clone()).unwrap();
+  let snapshot = store.clone();
+
+  // v0 -> v1 (expired update, expired root1, no root rotation, adds op2 with signer name).
+  let mut v1_store = TrustStore::new();
+  v1_store.insert_with_window_and_roles(root1.public_key().clone(), Some(100), Some(200), KeyRoles::ROOT).unwrap();
+  v1_store.insert_with_window_roles_and_signer_name(op2.public_key().clone(), None, None, KeyRoles::OPERATIONAL, "op2.example").unwrap();
+  let v1 = TrustStoreUpdate::sign_deterministic(root1.secret_key(), 1, 250, v1_store).unwrap();
+
+  // v1 -> v2 (expired update, rotates root1 -> root2, revokes root1).
+  let mut v2_store = TrustStore::new();
+  v2_store.insert_with_window_and_roles(root2.public_key().clone(), Some(150), Some(400), KeyRoles::ROOT).unwrap();
+  v2_store.insert_with_window_roles_and_signer_name(op2.public_key().clone(), None, None, KeyRoles::OPERATIONAL, "op2.example").unwrap();
+  v2_store.revoke(r1_id);
+  let v2 = TrustStoreUpdate::sign_rotation_deterministic(root1.secret_key(), root2.secret_key(), 2, 350, v2_store).unwrap();
+
+  // v2 -> v3 (expired update, rotates root2 -> root3, revokes root2).
+  let mut v3_store = TrustStore::new();
+  v3_store.insert_with_window_and_roles(root3.public_key().clone(), Some(300), Some(600), KeyRoles::ROOT).unwrap();
+  v3_store.insert_with_window_roles_and_signer_name(op2.public_key().clone(), None, None, KeyRoles::OPERATIONAL, "op2.example").unwrap();
+  v3_store.revoke(r2_id);
+  let v3 = TrustStoreUpdate::sign_rotation_deterministic(root2.secret_key(), root3.secret_key(), 3, 500, v3_store).unwrap();
+
+  // v3 -> v4 (valid at now = 1_000; rotates expired root3 -> valid root4, attempts to re-insert revoked root1).
+  let mut v4_store = TrustStore::new();
+  v4_store.insert_with_window_and_roles(root1.public_key().clone(), Some(100), Some(5_000), KeyRoles::ROOT).unwrap();
+  v4_store.insert_with_window_and_roles(root4.public_key().clone(), Some(500), Some(5_000), KeyRoles::ROOT).unwrap();
+  v4_store.insert_with_window_roles_and_signer_name(op2.public_key().clone(), None, None, KeyRoles::OPERATIONAL, "op2.example").unwrap();
+  v4_store.revoke(r3_id);
+  let v4 = TrustStoreUpdate::sign_rotation_deterministic(root3.secret_key(), root4.secret_key(), 4, 2_000, v4_store).unwrap();
+
+  let chain = [v1.clone(), v2, v3, v4];
+
+  // Single-step update cannot apply expired v1 at now = 1_000.
+  assert_eq!(store.verify_signed_update_at(&v1, 1_000), Err(IntegrityError::TrustStoreExpired { version: 1, expires_at: 250, now: 1_000 }));
+
+  // Chain verification succeeds without mutating `store`.
+  assert_eq!(store.verify_signed_update_chain_at(&chain, 1_000), Ok(r3_id));
+  assert_eq!(store, snapshot);
+
+  // Chain application commits v4 atomically with monotonic revocations and signer names.
+  assert_eq!(store.apply_signed_update_chain_at(&chain, 1_000), Ok(r3_id));
+  assert_eq!(store.version(), 4);
+  assert!(store.is_revoked(&r1_id) && !store.contains(&r1_id));
+  assert!(store.is_revoked(&r2_id) && !store.contains(&r2_id));
+  assert!(store.is_revoked(&r3_id) && !store.contains(&r3_id));
+  assert!(store.contains(&r4_id) && !store.is_revoked(&r4_id));
+  assert!(store.contains(&op2_id));
+  assert_eq!(store.signer_name(&op2_id), Some("op2.example"));
+
+  // Wall-clock convenience wrappers work with a far-future expiration.
+  let mut v5_store = TrustStore::new();
+  v5_store.insert_with_roles(root4.public_key().clone(), KeyRoles::ROOT).unwrap();
+  let v5 = TrustStoreUpdate::sign_deterministic(root4.secret_key(), 5, u64::MAX, v5_store).unwrap();
+  let mut clock_store = store.clone();
+  assert_eq!(clock_store.verify_signed_update_chain(std::slice::from_ref(&v5)), Ok(r4_id));
+  assert_eq!(clock_store.version(), 4);
+  assert_eq!(clock_store.apply_signed_update_chain(&[v5]), Ok(r4_id));
+  assert_eq!(clock_store.version(), 5);
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_root_chain_rejects_failures_atomically_without_mutation() {
+  let (root1, root2, root3, root4, op1) = (kp(20), kp(21), kp(22), kp(23), kp(24));
+  let (r1_id, r2_id, op1_id) = (root1.public_key().key_id(), root2.public_key().key_id(), op1.public_key().key_id());
+
+  let mut store = TrustStore::new();
+  store.insert_with_window_and_roles(root1.public_key().clone(), Some(100), Some(200), KeyRoles::ROOT).unwrap();
+  store.insert_with_window_and_roles(op1.public_key().clone(), Some(500), Some(5_000), KeyRoles::OPERATIONAL).unwrap();
+  let snapshot = store.clone();
+
+  // Valid hop 1: v0 -> v1 (root1 -> root2, revokes root1).
+  let mut v1_store = TrustStore::new();
+  v1_store.insert_with_window_and_roles(root2.public_key().clone(), Some(150), Some(400), KeyRoles::ROOT).unwrap();
+  v1_store.insert_with_window_and_roles(op1.public_key().clone(), Some(500), Some(5_000), KeyRoles::OPERATIONAL).unwrap();
+  v1_store.revoke(r1_id);
+  let v1 = TrustStoreUpdate::sign_rotation_deterministic(root1.secret_key(), root2.secret_key(), 1, 250, v1_store).unwrap();
+
+  // Valid hop 2: v1 -> v2 (root2 -> root3, revokes root2).
+  let mut v2_store = TrustStore::new();
+  v2_store.insert_with_window_and_roles(root3.public_key().clone(), Some(300), Some(600), KeyRoles::ROOT).unwrap();
+  v2_store.revoke(r2_id);
+  let v2 = TrustStoreUpdate::sign_rotation_deterministic(root2.secret_key(), root3.secret_key(), 2, 500, v2_store).unwrap();
+
+  // (a) Empty chain rejected before crypto.
+  assert!(matches!(store.verify_signed_update_chain_at(&[], 1_000), Err(IntegrityError::PolicyViolation(_))));
+  assert!(matches!(store.apply_signed_update_chain_at(&[], 1_000), Err(IntegrityError::PolicyViolation(_))));
+  assert_eq!(store, snapshot);
+
+  // (b) Oversized chain exceeding DEFAULT_MAX_ROOT_ROTATIONS rejected before crypto (even with corrupted sig).
+  let mut bad_sig_u = v1.clone();
+  bad_sig_u.signature = flip_sig(&bad_sig_u.signature);
+  let oversized = vec![bad_sig_u; TrustStore::DEFAULT_MAX_ROOT_ROTATIONS + 1];
+  let expected_limit_err = Err(IntegrityError::LimitExceeded { kind: "trust store root rotations", limit: TrustStore::DEFAULT_MAX_ROOT_ROTATIONS, actual: TrustStore::DEFAULT_MAX_ROOT_ROTATIONS + 1 });
+  assert_eq!(store.verify_signed_update_chain_at(&oversized, 1_000), expected_limit_err);
+  assert_eq!(store.apply_signed_update_chain_at(&oversized, 1_000), expected_limit_err);
+  assert_eq!(store, snapshot);
+
+  // (c) Expired final update -> TrustStoreExpired.
+  let mut v3_valid_store = TrustStore::new();
+  v3_valid_store.insert_with_window_and_roles(root4.public_key().clone(), Some(500), Some(5_000), KeyRoles::ROOT).unwrap();
+  let v3_expired = TrustStoreUpdate::sign_rotation_deterministic(root3.secret_key(), root4.secret_key(), 3, 999, v3_valid_store).unwrap();
+  let exp_chain = [v1.clone(), v2.clone(), v3_expired];
+  assert_eq!(store.verify_signed_update_chain_at(&exp_chain, 1_000), Err(IntegrityError::TrustStoreExpired { version: 3, expires_at: 999, now: 1_000 }));
+  assert_eq!(store.apply_signed_update_chain_at(&exp_chain, 1_000), Err(IntegrityError::TrustStoreExpired { version: 3, expires_at: 999, now: 1_000 }));
+  assert_eq!(store, snapshot);
+
+  // (d) Final root lockout: expired final root, not-yet-valid final root, operational-only, or only-revoked root.
+  let mut exp_root_store = TrustStore::new();
+  exp_root_store.insert_with_window_and_roles(root4.public_key().clone(), Some(100), Some(999), KeyRoles::ROOT).unwrap();
+  let v3_exp_root = TrustStoreUpdate::sign_rotation_deterministic(root3.secret_key(), root4.secret_key(), 3, 5_000, exp_root_store).unwrap();
+
+  let mut future_root_store = TrustStore::new();
+  future_root_store.insert_with_window_and_roles(root4.public_key().clone(), Some(1_001), Some(5_000), KeyRoles::ROOT).unwrap();
+  let v3_future_root = TrustStoreUpdate::sign_rotation_deterministic(root3.secret_key(), root4.secret_key(), 3, 5_000, future_root_store).unwrap();
+
+  let mut op_only_store = TrustStore::new();
+  op_only_store.insert(op1.public_key().clone()).unwrap();
+  let v3_op_only = TrustStoreUpdate::sign_deterministic(root3.secret_key(), 3, 5_000, op_only_store).unwrap();
+
+  let mut only_rev_r1_store = TrustStore::new();
+  only_rev_r1_store.insert_with_roles(root1.public_key().clone(), KeyRoles::ROOT).unwrap();
+  let v3_only_rev_r1 = TrustStoreUpdate::sign_rotation_deterministic(root3.secret_key(), root1.secret_key(), 3, 5_000, only_rev_r1_store).unwrap();
+
+  for v3_bad in [v3_exp_root, v3_future_root, v3_op_only, v3_only_rev_r1] {
+    let chain = [v1.clone(), v2.clone(), v3_bad];
+    assert_eq!(store.verify_signed_update_chain_at(&chain, 1_000), Err(IntegrityError::TrustStoreRootLockout { version: 3 }));
+    assert_eq!(store.apply_signed_update_chain_at(&chain, 1_000), Err(IntegrityError::TrustStoreRootLockout { version: 3 }));
+    assert_eq!(store, snapshot);
+  }
+
+  // (e) Revoked key reuse in a later hop (both as primary signer and as counter-signer).
+  let mut r3_store = TrustStore::new();
+  r3_store.insert_with_roles(root3.public_key().clone(), KeyRoles::ROOT).unwrap();
+  let v2_revoked_primary = TrustStoreUpdate::sign_rotation_deterministic(root1.secret_key(), root3.secret_key(), 2, 5_000, r3_store.clone()).unwrap();
+  assert_eq!(store.apply_signed_update_chain_at(&[v1.clone(), v2_revoked_primary], 1_000), Err(IntegrityError::RevokedKey(r1_id)));
+  assert_eq!(store, snapshot);
+
+  let mut r3_plus_r1_store = r3_store.clone();
+  r3_plus_r1_store.insert_with_roles(root1.public_key().clone(), KeyRoles::ROOT).unwrap();
+  let v2_revoked_cosig = TrustStoreUpdate::sign_rotation_deterministic(root2.secret_key(), root1.secret_key(), 2, 5_000, r3_plus_r1_store).unwrap();
+  assert_eq!(store.apply_signed_update_chain_at(&[v1.clone(), v2_revoked_cosig], 1_000), Err(IntegrityError::RevokedKey(r1_id)));
+  assert_eq!(store, snapshot);
+
+  // (f) Version skip and version rollback.
+  assert_eq!(store.apply_signed_update_chain_at(std::slice::from_ref(&v2), 1_000), Err(IntegrityError::TrustStoreVersionSkip { current_version: 0, expected_version: 1, update_version: 2 }));
+  assert_eq!(store, snapshot);
+
+  assert_eq!(store.apply_signed_update_chain_at(&[v1.clone(), v1.clone()], 1_000), Err(IntegrityError::TrustStoreRollback { current_version: 1, update_version: 1 }));
+  assert_eq!(store, snapshot);
+
+  let v3_skip = TrustStoreUpdate::sign_rotation_deterministic(root2.secret_key(), root3.secret_key(), 3, 5_000, r3_store.clone()).unwrap();
+  assert_eq!(store.apply_signed_update_chain_at(&[v1.clone(), v3_skip], 1_000), Err(IntegrityError::TrustStoreVersionSkip { current_version: 1, expected_version: 2, update_version: 3 }));
+  assert_eq!(store, snapshot);
+
+  // (g) Corrupted signature, missing counter-signature, and unauthorized non-ROOT key with not_before > 0.
+  let mut v2_bad_sig = v2.clone();
+  v2_bad_sig.signature = flip_sig(&v2_bad_sig.signature);
+  assert_eq!(store.apply_signed_update_chain_at(&[v1.clone(), v2_bad_sig], 1_000), Err(IntegrityError::VerificationFailed));
+  assert_eq!(store, snapshot);
+
+  let v2_no_cosig = TrustStoreUpdate::sign_deterministic(root2.secret_key(), 2, 5_000, r3_store.clone()).unwrap();
+  assert_eq!(store.apply_signed_update_chain_at(&[v1.clone(), v2_no_cosig], 1_000), Err(IntegrityError::TrustStoreMissingRootCounterSignature { version: 2, old_key_id: r2_id }));
+  assert_eq!(store, snapshot);
+
+  let v2_op_signer = TrustStoreUpdate::sign_rotation_deterministic(op1.secret_key(), root3.secret_key(), 2, 5_000, r3_store).unwrap();
+  assert_eq!(store.apply_signed_update_chain_at(&[v1, v2_op_signer], 1_000), Err(IntegrityError::UnauthorizedRole { key_id: op1_id, required: KeyRoles::ROOT, actual: KeyRoles::OPERATIONAL }));
+  assert_eq!(store, snapshot);
+}
