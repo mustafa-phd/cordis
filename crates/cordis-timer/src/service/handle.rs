@@ -120,7 +120,7 @@ pub(super) struct JobState(
   pub(super) Option<Box<JobExtra>>,
   pub(super) [AtomicU8; 3],
   pub(super) [AtomicI64; 4],
-  pub(super) [AtomicU64; 3],
+  pub(super) [AtomicU64; 4],
   pub(super) OnceLock<Box<Notify>>,
   pub(super) AbortSignal,
   pub(super) Weak<Shard>,
@@ -139,6 +139,17 @@ impl JobState {
       fence(Ordering::SeqCst);
       self.6.get().inspect(|n| n.notify_waiters());
     }
+  }
+  #[inline]
+  pub(super) fn interrupt_gen(&self) -> u64 {
+    self.5[3].load(Ordering::Acquire)
+  }
+  pub(super) fn interrupt(&self) -> bool {
+    ret_if!(!self.is_active() || !self.is_running(), false);
+    self.5[3].fetch_add(1, Ordering::AcqRel);
+    fence(Ordering::SeqCst);
+    self.6.get().inspect(|n| n.notify_waiters());
+    true
   }
   fn uncount_if_needed(&self, prev: u8, shard: Option<&Shard>) {
     ret_if!(prev & FLAG_COUNTED == 0);
@@ -286,6 +297,11 @@ impl TimerHandle {
   }
   pub fn trigger(&self) -> bool {
     self.0.as_deref().is_some_and(|s| s.8.upgrade().is_some_and(|sh| Shard::trigger_job(&sh, s.0)))
+  }
+  /// Cooperatively interrupts any currently in-flight execution of this job without cancelling its future schedule.
+  /// Returns `true` only if the job is active and currently running.
+  pub fn interrupt(&self) -> bool {
+    self.0.as_deref().is_some_and(JobState::interrupt)
   }
   pub fn dispose(&self) {
     self.cancel();

@@ -16,6 +16,7 @@ use tokio::time::Instant;
 pub(in crate::service::scheduler) fn eval_repeat_disposition(
   ctx: &Context, state: &JobState, label: &str, run_number: u64, times: (Instant, Instant), get_ts: impl FnOnce() -> i64, outcome: RunOutcome,
 ) -> Option<RepeatDisposition> {
+  ret_if!(matches!(outcome, RunOutcome::Interrupted), (!state.is_cancelled()).then_some(Some(None)));
   let Some(streak) = record_run_outcome(ctx, state, label, run_number, times, get_ts, outcome)? else { return Some(Some(None)) };
   let opts = state.opts();
   let policy = opts.and_then(|o| o.failure_policy).unwrap_or(FailurePolicy::Continue);
@@ -298,6 +299,7 @@ pub(in crate::service::scheduler) struct PendingRepeatRun {
   pub(in crate::service::scheduler) run_number: u64,
   pub(in crate::service::scheduler) started_at: Instant,
   pub(in crate::service::scheduler) timeout_at: Option<(Duration, Instant)>,
+  pub(in crate::service::scheduler) start_gen: u64,
   pub(in crate::service::scheduler) was_cron_backoff: bool,
   pub(in crate::service::scheduler) job_ctx: Option<JobContext>,
   pub(in crate::service::scheduler) fut: BoxFuture<'static, RunOutcome>,
@@ -308,7 +310,7 @@ pub(in crate::service::scheduler) fn spawn_pending_repeat(sched: &Arc<Scheduler>
   let (mut guard, task_ctx) = (RepeatRunGuard(Arc::clone(sched), run.state, g_kind, false), run.ctx.clone());
   let mut fut = run.fut;
   spawn_repeat_bg(sched, &run.ctx, async move {
-    let outcome = run_guarded_poll(&guard.0, &guard.1, &task_ctx, run.timeout_at, run.job_ctx.as_ref(), |cx| fut.as_mut().poll(cx)).await;
+    let outcome = run_guarded_poll(&guard.0, &guard.1, &task_ctx, run.timeout_at, run.job_ctx.as_ref(), run.start_gen, |cx| fut.as_mut().poll(cx)).await;
     drop(fut);
     let (now, now_ms) = (Instant::now(), guard.0.2.now_ms_at(Instant::now()));
     let disposition = eval_repeat_disposition(&task_ctx, &guard.1, run.label, run.run_number, (run.started_at, now), || now_ms, outcome);
@@ -338,7 +340,7 @@ pub(in crate::service::scheduler) fn invoke_repeat_fn(
   };
   (timeout_at, job_ctx, res)
 }
-type CancelOtherInit = Result<(Instant, Option<(Duration, Instant)>, Option<JobContext>, BoxFuture<'static, RunOutcome>), (i64, ActiveCancelHandle)>;
+type CancelOtherInit = Result<(Instant, Option<(Duration, Instant)>, Option<JobContext>, BoxFuture<'static, RunOutcome>, u64), (i64, ActiveCancelHandle)>;
 pub(in crate::service::scheduler) struct CancelOtherRun {
   pub(in crate::service::scheduler) state: Arc<JobState>,
   pub(in crate::service::scheduler) ctx: Context,
@@ -354,7 +356,7 @@ pub(in crate::service::scheduler) fn spawn_cancel_other_task(sched: &Arc<Schedul
   let (mut guard, task_ctx) = (RepeatRunGuard(Arc::clone(sched), run.state, RepeatGuardKind::CancelOther(run.handle.clone()), false), run.ctx.clone());
   spawn_repeat_bg(sched, &run.ctx, async move {
     let resolved = match run.init {
-      Ok((st, ta, jc, fut)) => Some((st, ta, jc, Err(fut))),
+      Ok((st, ta, jc, fut, sg)) => Some((st, ta, jc, Err(fut), sg)),
       Err((scheduled_ms, prev)) => {
         wait_until(&prev.1.1[1], || prev.1.0[1].load(Ordering::Acquire)).await;
         let shard = Arc::clone(guard.0.shard_for_id(guard.1.0));
@@ -367,20 +369,20 @@ pub(in crate::service::scheduler) fn spawn_cancel_other_task(sched: &Arc<Schedul
           })
           .flatten();
         task_opt.map(|mut task_fn| {
-          let (st, fms) = (Instant::now(), guard.0.2.now_ms_at(Instant::now()));
+          let (st, fms, sg) = (Instant::now(), guard.0.2.now_ms_at(Instant::now()), guard.1.interrupt_gen());
           let (ta, jc, res) = invoke_repeat_fn(&guard.0, &task_ctx, &guard.1, &mut task_fn, (run.run_number, run.is_manual_trigger), (scheduled_ms, fms), st);
-          (drop(return_repeat_task_locked(&mut lock(&shard.5), guard.1.0, task_fn)), (st, ta, jc, res)).1
+          (drop(return_repeat_task_locked(&mut lock(&shard.5), guard.1.0, task_fn)), (st, ta, jc, res, sg)).1
         })
       }
     };
-    if let Some((started_at, timeout_at, job_ctx, fut_or_out)) = resolved {
+    if let Some((started_at, timeout_at, job_ctx, fut_or_out, start_gen)) = resolved {
       let res = match fut_or_out {
         Ok(out) => Ok(out),
         Err(mut fut) => {
           let mut pn = pin!(run.handle.1.1[0].notified());
           pn.as_mut().enable();
           let poll_int = |cx: &mut std::task::Context<'_>| if run.handle.1.0[0].load(Ordering::Acquire) || pn.as_mut().poll(cx).is_ready() { Poll::Ready(()) } else { Poll::Pending };
-          let r = run_guarded_poll_with_interrupt(&guard.0, &guard.1, &task_ctx, timeout_at, job_ctx.as_ref(), |cx| fut.as_mut().poll(cx), poll_int).await;
+          let r = run_guarded_poll_with_interrupt(&guard.0, &guard.1, &task_ctx, (timeout_at, start_gen), job_ctx.as_ref(), |cx| fut.as_mut().poll(cx), poll_int).await;
           if r.is_err() {
             finish_cooperative_cancel(job_ctx.as_ref(), guard.1.cancel_grace_period(), &mut |cx| fut.as_mut().poll(cx)).await;
           }
