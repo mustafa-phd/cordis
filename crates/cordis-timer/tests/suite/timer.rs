@@ -1,21 +1,7 @@
-#![forbid(unsafe_code)]
-
+use crate::common::utc;
 use cordis_timer::{CronError, CronSchedule, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
 #[cfg(feature = "cron-tz")]
 use cordis_timer::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, DstRule, DstTransition, MAX_TIMEZONE_BYTES};
-
-#[cfg(not(target_arch = "wasm32"))]
-#[path = "../../../tests/common_async.rs"]
-mod common_async;
-
-fn utc(year: i64, month: u8, day: u8, hour: u8, min: u8, sec: u8) -> i64 {
-  let y = year - i64::from(month <= 2);
-  let era = (if y >= 0 { y } else { y - 399 }) / 400;
-  let yoe = (y - era * 400) as u64;
-  let doy = (153 * (if month > 2 { u64::from(month) - 3 } else { u64::from(month) + 9 }) + 2) / 5 + u64::from(day) - 1;
-  let days = era * 146_097 + (yoe * 365 + yoe / 4 - yoe / 100 + doy) as i64 - 719_468;
-  days * 86_400 + i64::from(hour) * 3600 + i64::from(min) * 60 + i64::from(sec)
-}
 
 fn cron(expr: &str) -> CronSchedule {
   CronSchedule::parse(expr).unwrap()
@@ -448,20 +434,13 @@ fn dst_posix_tz_parsing_validation_and_postcard_roundtrip() {
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
   use super::*;
+  use crate::common::{clock_now_ms, ms, recv_msg as recv_tick, spawn_child_ctx, wait_notified, yield_until};
   use cordis_core::{Context, CoreError, EffectOutput, ErrorEvent, Service as _};
   use cordis_timer::{DrainOutcome, FailurePolicy, JobContext, JobOptions, MisfirePolicy, OverlapPolicy, ScheduleError, TimerHandle, TimerKind, TimerSchedule, TimerService};
   use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
   use std::sync::{Arc, Mutex};
   use std::time::Duration;
   use tokio::sync::{mpsc, oneshot};
-
-  async fn recv_tick<T>(rx: &mut mpsc::UnboundedReceiver<T>, what: &str) -> T {
-    common_async::timed(rx.recv(), &format!("timed out waiting for {what}")).await.unwrap_or_else(|| panic!("{what} channel closed"))
-  }
-
-  async fn wait_notified(notify: &tokio::sync::Notify, what: &str) {
-    common_async::timed(notify.notified(), &format!("timed out waiting for {what}")).await;
-  }
 
   async fn wait_notified_wall(notify: &tokio::sync::Notify, what: &str) {
     let (timeout_tx, timeout_rx) = oneshot::channel::<()>();
@@ -485,29 +464,6 @@ mod native {
     tokio::time::timeout(Duration::from_secs(5), rx).await.unwrap_or_else(|_| panic!("timed out waiting for {what}"))
   }
 
-  async fn spawn_child_ctx(root: &Context) -> (cordis_core::Fiber, Context) {
-    let slot = Arc::new(Mutex::new(None::<Context>));
-    let s = Arc::clone(&slot);
-    let child = root
-      .inject(cordis_core::Inject::default(), move |ctx| {
-        *s.lock().unwrap() = Some(ctx);
-        Ok(EffectOutput::None)
-      })
-      .unwrap();
-    child.await_active().await.unwrap();
-    let ctx = slot.lock().unwrap().clone().unwrap();
-    (child, ctx)
-  }
-
-  fn clock_now_ms(root: &Context, timer: &TimerService) -> i64 {
-    let probe = timer.after_in(root, Duration::ZERO, async {});
-    let now = probe.next_run().unwrap_or_else(|| cordis_core::now_epoch_ms() as i64);
-    probe.cancel();
-    now
-  }
-  const fn ms(n: u64) -> Duration {
-    Duration::from_millis(n)
-  }
   const fn secs(n: u64) -> Duration {
     Duration::from_secs(n)
   }
@@ -785,7 +741,7 @@ mod native {
     }
     let exe = std::env::current_exe().expect("current test binary path");
     let output = std::process::Command::new(exe)
-      .args(["--exact", "native::isolated_scope_panic_falls_back_to_stderr_when_only_sibling_listens", "--nocapture"])
+      .args(["--exact", "timer::native::isolated_scope_panic_falls_back_to_stderr_when_only_sibling_listens", "--nocapture"])
       .env(PROBE_ENV, "1")
       .output()
       .expect("spawn stderr fallback probe subprocess");
@@ -1284,27 +1240,6 @@ mod native {
     })
     .await
     .unwrap_or_else(|_| panic!("timed out waiting for {context}: expected {expected} alive tasks, got {}", metrics.num_alive_tasks()));
-  }
-
-  async fn yield_until(mut ready: impl FnMut() -> bool, context: &str) {
-    if matches!(tokio::runtime::Handle::current().runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread) {
-      tokio::time::timeout(secs(5), async {
-        while !ready() {
-          tokio::task::yield_now().await;
-        }
-      })
-      .await
-      .unwrap_or_else(|_| panic!("timed out waiting for {context}"));
-      return;
-    }
-    const MAX_YIELDS: usize = 10_000;
-    for _ in 0..MAX_YIELDS {
-      if ready() {
-        return;
-      }
-      tokio::task::yield_now().await;
-    }
-    assert!(ready(), "exceeded {MAX_YIELDS} yields waiting for {context}");
   }
 
   #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

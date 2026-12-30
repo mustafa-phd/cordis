@@ -1,20 +1,10 @@
-#![forbid(unsafe_code)]
-#![cfg(not(target_arch = "wasm32"))]
-
+use crate::common::{ms, recv_msg};
 use cordis_core::Context;
 use cordis_timer::{FailurePolicy, JobContext, JobOptions, OverlapPolicy, TimerCompletedEvent, TimerFailedEvent, TimerRemovalReason, TimerRemovedEvent, TimerSchedule, TimerService};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
-
-fn ms(v: u64) -> Duration {
-  Duration::from_millis(v)
-}
-
-async fn recv_msg<T>(rx: &mut mpsc::UnboundedReceiver<T>, msg: &str) -> T {
-  tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap_or_else(|_| panic!("timed out: {msg}")).unwrap_or_else(|| panic!("channel closed: {msg}"))
-}
 
 struct DropSignal(mpsc::UnboundedSender<u64>, u64);
 impl Drop for DropSignal {

@@ -1,40 +1,16 @@
-#![forbid(unsafe_code)]
-
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use cordis_logger::{
-  Exporter, ExporterConfig, FormatOptions, Instrument as _, LogValue, LoggerLevel, LoggerService, MAX_TRACESTATE_BYTES, MAX_TRACESTATE_ENTRIES, Message, OutputFormat, Span, SpanContext, SpanEvents,
-  TRACE_FLAG_SAMPLED, TimestampFormat, TraceState, encode_record,
+  FormatOptions, Instrument as _, LogValue, LoggerLevel, LoggerService, MAX_TRACESTATE_BYTES, MAX_TRACESTATE_ENTRIES, Message, OutputFormat, Span, SpanContext, SpanEvents, TRACE_FLAG_SAMPLED,
+  TimestampFormat, TraceState, encode_record,
 };
 
-struct CaptureExporter(Mutex<Vec<Message>>);
-impl CaptureExporter {
-  fn new() -> Arc<Self> {
-    Arc::new(Self(Mutex::new(Vec::new())))
-  }
-  fn take(&self) -> Vec<Message> {
-    std::mem::take(&mut *self.0.lock().unwrap())
-  }
-}
-impl Exporter for CaptureExporter {
-  fn config(&self) -> ExporterConfig {
-    ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8())
-  }
-  fn export(&self, msg: &Message) -> Result<(), String> {
-    self.0.lock().unwrap().push(msg.clone());
-    Ok(())
-  }
-}
+use crate::common::{RecordingExporter, service_clean};
 
-fn new_service() -> (LoggerService, Arc<CaptureExporter>) {
-  let svc = LoggerService::new();
-  if let Some(id) = svc.console_exporter_id() {
-    svc.remove_exporter(id);
-  }
-  svc.refresh_env_log_filter_from(|_| None);
-  svc.set_buffer_capacity(0);
-  let exp = CaptureExporter::new();
+fn new_service() -> (LoggerService, Arc<RecordingExporter>) {
+  let svc = service_clean();
+  let exp = RecordingExporter::with_level(LoggerLevel::Trace);
   svc.register_exporter(exp.clone());
   (svc, exp)
 }
@@ -199,7 +175,7 @@ fn local_parent_child_tree_emits_parent_span_id_in_message_json_pretty_and_postc
     });
   });
 
-  let msgs = exp.take();
+  let msgs = exp.take_messages();
   assert_eq!(msgs.len(), 3);
   assert_eq!(msgs[0].parent_span_id, None);
   assert_eq!(msgs[0].tracestate.as_deref(), Some(&ts));
@@ -285,7 +261,7 @@ fn remote_trace_headers_preserve_parent_span_id_tracestate_and_support_record() 
   });
   drop(span);
 
-  let msgs = exp.take();
+  let msgs = exp.take_messages();
   // Lifecycle: new, enter, handled, exit, close.
   assert_eq!(msgs.len(), 5);
   let handled = msgs.iter().find(|m| m.args == vec![LogValue::from("handled")]).unwrap();
@@ -323,7 +299,7 @@ async fn async_instrumented_child_span_preserves_parent_span_id_and_tracestate()
   .instrument(child)
   .await;
 
-  let msgs = exp.take();
+  let msgs = exp.take_messages();
   assert_eq!(msgs.len(), 1);
   assert_eq!(msgs[0].parent_span_id, Some(expected_parent_id));
   assert_eq!(msgs[0].tracestate.as_deref().map(TraceState::as_str), Some("vendor=abc"));

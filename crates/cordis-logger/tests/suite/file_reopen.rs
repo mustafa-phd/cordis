@@ -1,48 +1,23 @@
-#![forbid(unsafe_code)]
-#![cfg(not(target_arch = "wasm32"))]
-
-#[path = "../../../tests/common_temp_dir.rs"]
-mod common_temp_dir;
-
 use std::collections::HashSet;
 use std::io;
-use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 
-use common_temp_dir::TempDir;
-use cordis_logger::{BackpressureMode, Bindings, Exporter, ExporterConfig, FileExporter, FileExporterConfig, LogValue, LoggerLevel, LoggerType, Message, RotationPolicy};
+use cordis_logger::{Exporter, FileExporter, FileExporterConfig, LoggerType, Message, RotationPolicy};
+
+#[cfg(target_os = "linux")]
+use crate::common::has_worker_thread;
+use crate::common::{block_cfg, make_msg as make_msg_full, read_lines};
+use crate::common_temp_dir::TempDir;
 
 fn make_msg(sn: u64, ts: u64, text: &str) -> Message {
-  Message {
-    sn,
-    ts,
-    name: Arc::from("reopen"),
-    kind: LoggerType::Info,
-    level: LoggerLevel::Info.as_u8(),
-    args: vec![LogValue::from(text)],
-    bindings: Bindings::default(),
-    trace_id: None,
-    span_id: None,
-    parent_span_id: None,
-    trace_flags: 0,
-    span_name: None,
-    tracestate: None,
-  }
-}
-
-fn block_cfg() -> ExporterConfig {
-  ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Block)
-}
-
-fn read_lines(path: &Path) -> Vec<String> {
-  std::fs::read_to_string(path).unwrap().lines().map(str::to_owned).collect()
+  make_msg_full(sn, ts, "reopen", LoggerType::Info, text)
 }
 
 #[cfg(target_os = "linux")]
 fn has_file_worker_thread() -> bool {
-  std::fs::read_dir("/proc/self/task").unwrap().flatten().filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok()).any(|name| name.trim() == "cordis-file")
+  has_worker_thread(|name| name == "cordis-file")
 }
 
 #[test]
@@ -132,7 +107,7 @@ fn reopen_before_first_write_does_not_spawn_worker() {
   }
 
   let exe = std::env::current_exe().unwrap();
-  let status = Command::new(exe).args(["--exact", "reopen_before_first_write_does_not_spawn_worker", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1").status().unwrap();
+  let status = Command::new(exe).args(["--exact", "file_reopen::reopen_before_first_write_does_not_spawn_worker", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1").status().unwrap();
   assert!(status.success(), "child test failed: {status:?}");
 }
 

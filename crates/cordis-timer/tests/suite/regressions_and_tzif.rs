@@ -1,25 +1,9 @@
-#![forbid(unsafe_code)]
-
-#[cfg(all(feature = "cron-tz", not(target_arch = "wasm32")))]
-#[path = "../../../tests/common_temp_dir.rs"]
-mod common_temp_dir;
-
 #[cfg(feature = "cron-tz")]
 mod tzif_tests {
+  use crate::common::utc;
   #[cfg(not(target_arch = "wasm32"))]
   use crate::common_temp_dir::TempDir;
   use cordis_timer::{CronSchedule, CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, MAX_TIMEZONE_BYTES};
-
-  fn utc(y: i64, mo: u8, d: u8, h: u8, mi: u8, s: u8) -> i64 {
-    let y = y - i64::from(mo <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let m = i64::from(mo);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    days * 86_400 + i64::from(h) * 3_600 + i64::from(mi) * 60 + i64::from(s)
-  }
 
   #[test]
   fn global_iana_zones_parse_and_evaluate_next_fire() {
@@ -202,7 +186,7 @@ mod tzif_tests {
       dir.write_file(file, data);
     }
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .args(["--exact", "tzif_tests::path_traversal_and_malformed_tzif_rejection", "--nocapture"])
+      .args(["--exact", "regressions_and_tzif::tzif_tests::path_traversal_and_malformed_tzif_rejection", "--nocapture"])
       .env("TZDIR", dir.path())
       .env("CORDIS_TZIF_CHILD", "1")
       .output()
@@ -252,7 +236,7 @@ mod tzif_tests {
       let fiji_tzif = build_minimal_tzif(b'2', &[], &[], &[(12 * 3600, 0, 0)], b"\n<+12>-12\n");
       dir.write_file("Pacific/Fiji", &fiji_tzif);
       let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "tzif_tests::tzif_cache_negative_isolation_and_on_demand_disk_deserialize", "--nocapture"])
+        .args(["--exact", "regressions_and_tzif::tzif_tests::tzif_cache_negative_isolation_and_on_demand_disk_deserialize", "--nocapture"])
         .env("TZDIR", dir.path())
         .env("CORDIS_TZIF_CACHE_CHILD", "1")
         .output()
@@ -368,7 +352,7 @@ mod tzif_tests {
 
     let exe = std::env::current_exe().unwrap();
     let out = std::process::Command::new(&exe)
-      .args(["--exact", "tzif_tests::tzif_cold_process_deserialization_roundtrips", "--nocapture"])
+      .args(["--exact", "regressions_and_tzif::tzif_tests::tzif_cold_process_deserialization_roundtrips", "--nocapture"])
       .env("TZDIR", dir.path())
       .env("CORDIS_TZIF_COLD_MODE", "cold")
       .output()
@@ -377,7 +361,7 @@ mod tzif_tests {
     assert!(out.status.success(), "cold-process TZif deserialize child failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 
     let out_fallback = std::process::Command::new(&exe)
-      .args(["--exact", "tzif_tests::tzif_cold_process_deserialization_roundtrips", "--nocapture"])
+      .args(["--exact", "regressions_and_tzif::tzif_tests::tzif_cold_process_deserialization_roundtrips", "--nocapture"])
       .env("TZDIR", "/nonexistent/cordis-no-zoneinfo-dir")
       .env("CORDIS_TZIF_COLD_MODE", "fallback")
       .output()
@@ -445,7 +429,7 @@ mod tzif_tests {
     symlink("SelfLoop", tzdir.join("Test/SelfLoop")).unwrap();
 
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .args(["--exact", "tzif_tests::tzif_symlink_confinement_internal_escape_and_loop", "--nocapture"])
+      .args(["--exact", "regressions_and_tzif::tzif_tests::tzif_symlink_confinement_internal_escape_and_loop", "--nocapture"])
       .env("TZDIR", &tzdir)
       .env("CORDIS_TZIF_SYMLINK_CHILD", "1")
       .output()

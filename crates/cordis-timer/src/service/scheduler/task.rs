@@ -132,27 +132,29 @@ impl RepeatSpec {
         let target_ms = next?;
         let base_delay = Duration::from_millis(target_ms.saturating_sub(now_ms).max(0) as u64);
         let (chunk, rem) = split_sleep_chunk(now, base_delay.saturating_add(compute_bounded_jitter(state, now_ms, Some(target_ms))));
-        Some(RepeatPlan(chunk, rem, None, Some(target_ms), false))
+        Some(RepeatPlan { deadline: chunk, remaining: rem, logical_deadline: None, target_ms: Some(target_ms), wc_anchored: false })
       }
       None => None,
     }
   }
 }
 
-pub(in crate::service) struct RepeatBody(
-  pub(in crate::service) RepeatSpec,
-  pub(super) Option<RepeatTaskFn>,
-  pub(super) Option<Instant>,
-  pub(super) Option<i64>,
-  pub(super) [u64; 2],
-  pub(super) Option<ActiveCancelHandle>,
-);
+pub(in crate::service) struct RepeatBody {
+  pub(in crate::service) spec: RepeatSpec,
+  pub(super) task_fn: Option<RepeatTaskFn>,
+  pub(super) logical_deadline: Option<Instant>,
+  pub(super) scheduled_ms: Option<i64>,
+  pub(super) resched_gen: u64,
+  pub(super) run_gen: u64,
+  pub(super) active_cancel: Option<ActiveCancelHandle>,
+}
+
 impl RepeatBody {
   pub(super) fn new(spec: RepeatSpec, task: RepeatTaskFn) -> Self {
-    Self(spec, Some(task), None, None, [0, 0], None)
+    Self { spec, task_fn: Some(task), logical_deadline: None, scheduled_ms: None, resched_gen: 0, run_gen: 0, active_cancel: None }
   }
   pub(super) fn cron_target(&self) -> Option<i64> {
-    if let RepeatSpec::Cron(cs) = &self.0
+    if let RepeatSpec::Cron(cs) = &self.spec
       && cs.1 != NONE_TS
     {
       Some(cs.1)
@@ -161,7 +163,7 @@ impl RepeatBody {
     }
   }
   pub(super) fn can_dispatch(&self, policy: OverlapPolicy) -> bool {
-    self.1.is_some() || (policy == OverlapPolicy::CancelOther && self.5.is_some())
+    self.task_fn.is_some() || (policy == OverlapPolicy::CancelOther && self.active_cancel.is_some())
   }
 }
 
@@ -173,7 +175,7 @@ impl JobBody {
   pub(super) fn is_wall_clock(&self, opts: Option<&JobOptions>) -> bool {
     match self {
       Self::After(_, target) => target.is_some() || opts.is_some_and(|o| o.start_at_ms.is_some() || o.end_at_ms.is_some() || o.exclusion_calendar.is_some()),
-      Self::Repeat(rb) => rb.0.is_wall_clock(opts),
+      Self::Repeat(rb) => rb.spec.is_wall_clock(opts),
     }
   }
 }
@@ -196,6 +198,6 @@ pub(in crate::service) fn validate_options(mut options: JobOptions) -> Result<Op
   }
   Ok((options != JobOptions::default()).then(|| {
     let (name, group) = (options.name.take().map(Arc::from), options.group.take().map(Arc::from));
-    Box::new(JobExtra(name, group, options, AtomicUsize::new(0)))
+    Box::new(JobExtra { name, group, options, allow_all_active: AtomicUsize::new(0) })
   }))
 }

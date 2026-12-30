@@ -1,5 +1,6 @@
-#![forbid(unsafe_code)]
-
+use crate::common::utc_ms;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::common::{clock_now_ms, yield_n};
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_core::Context;
 use cordis_timer::{CronSchedule, ExclusionCalendar, MAX_CALENDAR_CRON_RULES, MAX_CALENDAR_DAILY_WINDOWS, MAX_CALENDAR_HOLIDAYS, MAX_CALENDAR_RANGES, MAX_CALENDAR_SKIP_ITERATIONS};
@@ -14,30 +15,6 @@ use std::sync::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
-
-fn utc_ms(year: i64, month: u8, day: u8, hour: u8, min: u8, sec: u8) -> i64 {
-  let y = year - i64::from(month <= 2);
-  let era = (if y >= 0 { y } else { y - 399 }) / 400;
-  let yoe = (y - era * 400) as u64;
-  let doy = (153 * (if month > 2 { u64::from(month) - 3 } else { u64::from(month) + 9 }) + 2) / 5 + u64::from(day) - 1;
-  let days = era * 146_097 + (yoe * 365 + yoe / 4 - yoe / 100 + doy) as i64 - 719_468;
-  (days * 86_400 + i64::from(hour) * 3600 + i64::from(min) * 60 + i64::from(sec)) * 1_000
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-async fn yield_n(n: usize) {
-  for _ in 0..n {
-    tokio::task::yield_now().await;
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn clock_now_ms(ctx: &Context, timer: &TimerService) -> i64 {
-  let probe = timer.after_in(ctx, Duration::ZERO, async {});
-  let now = probe.next_run().unwrap_or_else(|| cordis_core::now_epoch_ms() as i64);
-  probe.cancel();
-  now
-}
 
 #[test]
 fn calendar_validation_and_limits() {

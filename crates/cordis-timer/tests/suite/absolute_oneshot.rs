@@ -1,6 +1,4 @@
-#![forbid(unsafe_code)]
-#![cfg(not(target_arch = "wasm32"))]
-
+use crate::common::{adv_ms, clock_now_ms, yield_until};
 use cordis_core::Context;
 use cordis_timer::{CronSchedule, ExclusionCalendar, JobOptions, MisfirePolicy, ScheduleError, TimerKind, TimerSchedule, TimerService};
 use std::sync::{
@@ -9,30 +7,6 @@ use std::sync::{
 };
 use std::time::Duration;
 use tokio::sync::mpsc;
-
-async fn adv_ms(ms: u64) {
-  tokio::time::advance(Duration::from_millis(ms)).await;
-  for _ in 0..8 {
-    tokio::task::yield_now().await;
-  }
-}
-
-async fn yield_until(mut cond: impl FnMut() -> bool, label: &str) {
-  for _ in 0..256 {
-    if cond() {
-      return;
-    }
-    tokio::task::yield_now().await;
-  }
-  panic!("timed out waiting for condition: {label}");
-}
-
-fn clock_now_ms(ctx: &Context, timer: &TimerService) -> i64 {
-  let probe = timer.after_in(ctx, Duration::ZERO, async {});
-  let now = probe.next_run().unwrap_or_else(|| cordis_core::now_epoch_ms() as i64);
-  probe.cancel();
-  now
-}
 
 #[tokio::test(start_paused = true)]
 async fn at_in_and_at_in_with_context_fire_at_target_timestamp() {

@@ -210,7 +210,7 @@ macro_rules! define_timer_event_payloads {
       }
       impl $name {
         pub(super) fn new(s: &JobState, timestamp_ms: i64, $($field: $ty),*) -> Self {
-          Self { job_id: s.0, name: s.name_arc(), group: s.group_arc(), kind: s.kind(), timestamp_ms, $($field),* }
+          Self { job_id: s.id, name: s.name_arc(), group: s.group_arc(), kind: s.kind(), timestamp_ms, $($field),* }
         }
       }
     )*
@@ -243,15 +243,15 @@ cordis_core::event_key!(
   pub TimerRemovedEvent => "timer/removed", TimerRemovedPayload
 );
 pub(super) fn emit_removed(sched_opt: Option<&Scheduler>, shard_opt: Option<&Shard>, ctx: &Context, state: &JobState) {
-  ret_if!(state.3[1].load(Ordering::Relaxed) & FLAG_REMOVAL_EMITTED != 0 || state.3[1].fetch_or(FLAG_REMOVAL_EMITTED, Ordering::AcqRel) & FLAG_REMOVAL_EMITTED != 0);
+  ret_if!(state.flags.load(Ordering::Relaxed) & FLAG_REMOVAL_EMITTED != 0 || state.flags.fetch_or(FLAG_REMOVAL_EMITTED, Ordering::AcqRel) & FLAG_REMOVAL_EMITTED != 0);
   const REASONS: [TimerRemovalReason; 6] =
     [TimerRemovalReason::Completed, TimerRemovalReason::Cancelled, TimerRemovalReason::FiberDisposed, TimerRemovalReason::MaxRuns, TimerRemovalReason::FailureStopped, TimerRemovalReason::Drained];
-  let r = state.3[2].load(Ordering::Acquire);
+  let r = state.removal_reason.load(Ordering::Acquire);
   let reason = if (1..=6).contains(&r) {
     REASONS[(r - 1) as usize]
   } else {
     match () {
-      _ if state.7.is_aborted() => TimerRemovalReason::FiberDisposed,
+      _ if state.signal.is_aborted() => TimerRemovalReason::FiberDisposed,
       _ if state.has_flag(FLAG_CANCELLED) => TimerRemovalReason::Cancelled,
       _ if state.has_reached_max_runs() => TimerRemovalReason::MaxRuns,
       _ => TimerRemovalReason::Completed,
@@ -259,7 +259,7 @@ pub(super) fn emit_removed(sched_opt: Option<&Scheduler>, shard_opt: Option<&Sha
   };
   let _ = ctx.emit_with::<TimerRemovedEvent>(|| {
     let ts =
-      sched_opt.map(|s| s.2.now_ms_at(s.now_on_runtime())).or_else(|| shard_opt.and_then(|sh| sh.now_and_ms_on_runtime().map(|(_, ms)| ms))).unwrap_or_else(|| cordis_core::now_epoch_ms() as i64);
+      sched_opt.map(|s| s.clock.now_ms_at(s.now_on_runtime())).or_else(|| shard_opt.and_then(|sh| sh.now_and_ms_on_runtime().map(|(_, ms)| ms))).unwrap_or_else(|| cordis_core::now_epoch_ms() as i64);
     TimerRemovedPayload::new(state, ts, state.runs(), reason)
   });
 }

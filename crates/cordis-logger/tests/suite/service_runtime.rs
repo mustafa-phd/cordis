@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use std::sync::{Arc, Mutex};
 
 use cordis_core::{Component, Context, CoreError, EffectOutput, ErrorEvent, FiberErrorReport, Service as _};
@@ -7,41 +5,7 @@ use cordis_logger::{
   DEFAULT_BUFFER_CAPACITY, Exporter, ExporterConfig, LogValue, LoggerIntercept, LoggerLevel, LoggerService, LoggerType, Message, logger_component, logger_component_with_buffer_capacity,
 };
 
-struct CaptureExporter {
-  config: ExporterConfig,
-  records: Mutex<Vec<Arc<Message>>>,
-}
-impl CaptureExporter {
-  fn new(level: LoggerLevel) -> Arc<Self> {
-    Arc::new(Self { config: ExporterConfig::new().with_default_level(level.as_u8()), records: Mutex::new(Vec::new()) })
-  }
-  fn with_fallback() -> Arc<Self> {
-    Arc::new(Self { config: ExporterConfig::new(), records: Mutex::new(Vec::new()) })
-  }
-  fn snapshot(&self) -> Vec<Arc<Message>> {
-    self.records.lock().unwrap().clone()
-  }
-}
-impl Exporter for CaptureExporter {
-  fn config(&self) -> ExporterConfig {
-    self.config.clone()
-  }
-  fn export(&self, msg: &Message) -> Result<(), String> {
-    self.records.lock().unwrap().push(Arc::new(msg.clone()));
-    Ok(())
-  }
-  fn export_shared(&self, msg: &Arc<Message>) -> Result<(), String> {
-    self.records.lock().unwrap().push(Arc::clone(msg));
-    Ok(())
-  }
-}
-
-fn strip_console(svc: &LoggerService) {
-  if let Some(id) = svc.console_exporter_id() {
-    svc.remove_exporter(id);
-  }
-  svc.refresh_env_log_filter_from(|_| None);
-}
+use crate::common::{RecordingExporter, strip_console};
 
 #[test]
 fn intercept_merge_inner_non_empty_overrides_outer() {
@@ -66,7 +30,7 @@ async fn callable_service_resolves_name_precedence_and_level_override() {
 
   let svc = ctx.service::<LoggerService>().unwrap();
   strip_console(&svc);
-  let cap = CaptureExporter::with_fallback();
+  let cap = RecordingExporter::with_fallback();
   let _exp = svc.exporter(&ctx, cap.clone()).unwrap();
 
   // 1. Default caller fiber name ("root").
@@ -132,7 +96,7 @@ async fn fiber_scoped_exporter_cleans_up_on_disposable_and_fiber_dispose() {
   strip_console(&svc);
 
   // 1. Cleanup via explicit Disposable::dispose_sync / dispose.
-  let cap_a = CaptureExporter::new(LoggerLevel::Trace);
+  let cap_a = RecordingExporter::with_level(LoggerLevel::Trace);
   let disp_a = svc.exporter(&ctx, cap_a.clone()).unwrap();
   svc.logger("app").info(vec!["before-dispose".into()]);
   assert_eq!(cap_a.snapshot().len(), 1);
@@ -142,7 +106,7 @@ async fn fiber_scoped_exporter_cleans_up_on_disposable_and_fiber_dispose() {
   assert_eq!(cap_a.snapshot().len(), 1);
 
   // 2. Cleanup automatically when the owning child fiber is disposed.
-  let cap_b = CaptureExporter::new(LoggerLevel::Trace);
+  let cap_b = RecordingExporter::with_level(LoggerLevel::Trace);
   let cap_b_clone = cap_b.clone();
   let comp = Component::new(move |c: Context| -> Result<EffectOutput, CoreError> {
     let scoped = c.service::<LoggerService>()?;
@@ -177,8 +141,8 @@ async fn error_event_filters_by_logger_realm_and_guards_reentrancy() {
   strip_console(&main_svc);
   strip_console(&iso_svc);
 
-  let main_cap = CaptureExporter::new(LoggerLevel::Trace);
-  let iso_cap = CaptureExporter::new(LoggerLevel::Trace);
+  let main_cap = RecordingExporter::with_level(LoggerLevel::Trace);
+  let iso_cap = RecordingExporter::with_level(LoggerLevel::Trace);
   let _a1 = main_svc.attach(&ctx).unwrap();
   let _a2 = iso_svc.attach(&isolated).unwrap();
   let _d1 = main_svc.exporter(&ctx, main_cap.clone()).unwrap();

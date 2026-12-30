@@ -1,7 +1,5 @@
-#![forbid(unsafe_code)]
-#![cfg(not(target_arch = "wasm32"))]
-
-use cordis_core::{Context, EffectOutput, Inject};
+use crate::common::{adv_ms, clock_now_ms, make_child_context, yield_n};
+use cordis_core::Context;
 use cordis_timer::{CronSchedule, DrainOutcome, ExclusionCalendar, JobOptions, MisfirePolicy, TimerSchedule, TimerService};
 use std::sync::{
   Arc,
@@ -9,39 +7,6 @@ use std::sync::{
 };
 use std::time::Duration;
 use tokio::sync::{Barrier, Notify};
-
-async fn adv_ms(ms: u64) {
-  tokio::time::advance(Duration::from_millis(ms)).await;
-  for _ in 0..8 {
-    tokio::task::yield_now().await;
-  }
-}
-
-async fn yield_n(n: usize) {
-  for _ in 0..n {
-    tokio::task::yield_now().await;
-  }
-}
-
-fn clock_now_ms(ctx: &Context, timer: &TimerService) -> i64 {
-  let probe = timer.after_in(ctx, Duration::ZERO, async {});
-  let now = probe.next_run().unwrap_or_else(|| cordis_core::now_epoch_ms() as i64);
-  probe.cancel();
-  now
-}
-
-async fn make_child_context(root: &Context) -> Context {
-  let slot = Arc::new(std::sync::Mutex::new(None));
-  let slot_c = Arc::clone(&slot);
-  let fork = root
-    .inject(Inject::default(), move |ctx| {
-      *slot_c.lock().unwrap() = Some(ctx);
-      Ok(EffectOutput::None)
-    })
-    .unwrap();
-  fork.await_active().await.unwrap();
-  slot.lock().unwrap().take().unwrap()
-}
 
 #[tokio::test(start_paused = true)]
 async fn standby_single_shard_state_transitions_and_queuing() {

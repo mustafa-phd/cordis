@@ -1,58 +1,10 @@
-#![forbid(unsafe_code)]
-
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cordis_logger::{Exporter, ExporterConfig, LogValue, LoggerLevel, LoggerService, Message, SamplingPolicy};
 
-struct CaptureExporter {
-  config: ExporterConfig,
-  records: Mutex<Vec<Arc<Message>>>,
-}
-
-impl CaptureExporter {
-  fn new(level: LoggerLevel) -> Arc<Self> {
-    Arc::new(Self { config: ExporterConfig::new().with_default_level(level.as_u8()), records: Mutex::new(Vec::new()) })
-  }
-
-  fn snapshot(&self) -> Vec<Arc<Message>> {
-    self.records.lock().unwrap().clone()
-  }
-
-  fn clear(&self) {
-    self.records.lock().unwrap().clear();
-  }
-}
-
-impl Exporter for CaptureExporter {
-  fn config(&self) -> ExporterConfig {
-    self.config.clone()
-  }
-
-  fn export(&self, msg: &Message) -> Result<(), String> {
-    self.records.lock().unwrap().push(Arc::new(msg.clone()));
-    Ok(())
-  }
-
-  fn export_shared(&self, msg: &Arc<Message>) -> Result<(), String> {
-    self.records.lock().unwrap().push(Arc::clone(msg));
-    Ok(())
-  }
-}
-
-const PINNED_EPOCH_MS: u64 = 1_700_000_000_000;
-
-fn new_test_service(buffer_capacity: usize, level: LoggerLevel) -> (LoggerService, Arc<CaptureExporter>) {
-  let svc = LoggerService::with_clock(buffer_capacity, || PINNED_EPOCH_MS);
-  if let Some(id) = svc.console_exporter_id() {
-    svc.remove_exporter(id);
-  }
-  svc.refresh_env_log_filter_from(|_| None);
-  let cap = CaptureExporter::new(level);
-  svc.register_exporter(cap.clone());
-  (svc, cap)
-}
+use crate::common::{PINNED_EPOCH_MS, RecordingExporter, new_test_service, strip_console};
 
 #[test]
 fn none_policy_emits_all_level_matched_records() {
@@ -349,15 +301,12 @@ fn sampling_policy_reset_and_clear_via_public_api() {
   assert_eq!(svc.sampled_dropped_count(), 5);
 }
 
-fn new_clocked_service(level: LoggerLevel) -> (LoggerService, Arc<CaptureExporter>, Arc<std::sync::atomic::AtomicU64>) {
+fn new_clocked_service(level: LoggerLevel) -> (LoggerService, Arc<RecordingExporter>, Arc<std::sync::atomic::AtomicU64>) {
   let now = Arc::new(std::sync::atomic::AtomicU64::new(0));
   let now_cl = Arc::clone(&now);
   let svc = LoggerService::with_clock(0, move || now_cl.load(Ordering::Acquire));
-  if let Some(id) = svc.console_exporter_id() {
-    svc.remove_exporter(id);
-  }
-  svc.refresh_env_log_filter_from(|_| None);
-  let cap = CaptureExporter::new(level);
+  strip_console(&svc);
+  let cap = RecordingExporter::with_level(level);
   svc.register_exporter(cap.clone());
   (svc, cap, now)
 }
@@ -787,11 +736,8 @@ fn idle_gaps_across_half_epoch_and_full_epoch_do_not_blackout_or_block_eviction(
   let clock = Arc::new(AtomicU64::new(0));
   let clock_clone = Arc::clone(&clock);
   let svc = LoggerService::with_clock(0, move || clock_clone.load(Ordering::Relaxed));
-  if let Some(id) = svc.console_exporter_id() {
-    svc.remove_exporter(id);
-  }
-  svc.refresh_env_log_filter_from(|_| None);
-  let cap = CaptureExporter::new(LoggerLevel::Info);
+  strip_console(&svc);
+  let cap = RecordingExporter::with_level(LoggerLevel::Info);
   svc.register_exporter(cap.clone());
 
   let tick_ms = 1_000u64;

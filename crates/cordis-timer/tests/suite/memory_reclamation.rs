@@ -1,26 +1,11 @@
-#![forbid(unsafe_code)]
-#![cfg(not(target_arch = "wasm32"))]
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use cordis_core::{Context, EffectOutput, Inject};
+use crate::common::make_child_context;
+use cordis_core::Context;
 use cordis_timer::{DrainOutcome, TimerHandle, TimerSchedule, TimerService};
 use tokio::sync::Notify;
-
-async fn make_child_context(root: &Context) -> Context {
-  let slot = Arc::new(std::sync::Mutex::new(None));
-  let slot_c = Arc::clone(&slot);
-  let fork = root
-    .inject(Inject::default(), move |ctx| {
-      *slot_c.lock().unwrap() = Some(ctx);
-      Ok(EffectOutput::None)
-    })
-    .unwrap();
-  fork.await_active().await.unwrap();
-  slot.lock().unwrap().take().unwrap()
-}
 
 fn schedule_anchor_on_other_shard(ctx: &Context) -> TimerHandle {
   let handle = tokio::runtime::Handle::current();
