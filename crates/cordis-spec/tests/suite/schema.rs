@@ -2896,3 +2896,84 @@ fn string_length_builders_min_max_and_non_empty() {
     assert_eq!(base.clone().non_empty(), base);
   }
 }
+
+#[test]
+fn all_of_resolve_revalidates_earlier_branches_after_default_injection() {
+  // 1. Strict object requiring `a` + lenient object defaulting `b: 42`
+  let strict_plus_default = SchemaType::all_of([SchemaType::object().required_field("a", s_int()).build(), SchemaType::object().field_with_default("b", s_int(), cfg_val!(42)).lenient().build()]);
+  let input = cfg_val!({ "a" => 1 });
+  assert_err_contains(strict_plus_default.resolve(&input), "unknown field \"b\"");
+  assert_compiled_parity(&strict_plus_default, &[input, cfg_val!({ "a" => 1, "b" => 42 })]);
+
+  // 2. `Not` branch before a defaulting branch rejects violating defaults
+  let not_plus_default = SchemaType::all_of([
+    SchemaType::not(SchemaType::object().required_field("b", SchemaType::literal(cfg_val!(42))).lenient().build()),
+    SchemaType::object().required_field("a", s_int()).field_with_default("b", s_int(), cfg_val!(42)).build(),
+  ]);
+  let not_in = cfg_val!({ "a" => 1 });
+  assert_err_contains(not_plus_default.resolve(&not_in), "value matched negated schema");
+  let not_ok = cfg_val!({ "a" => 1, "b" => 7 });
+  let resolved_ok = not_plus_default.resolve(&not_ok).unwrap();
+  assert!(not_plus_default.validate(&resolved_ok).is_ok());
+  assert_compiled_parity(&not_plus_default, &[not_in, not_ok]);
+
+  // 3. Valid AllOf resolution where earlier branch accepts injected default and where only branch 0 injects defaults
+  let lenient_plus_default =
+    SchemaType::all_of([SchemaType::object().required_field("a", s_int()).lenient().build(), SchemaType::object().field_with_default("b", s_int(), cfg_val!(42)).lenient().build()]);
+  let res_lenient = lenient_plus_default.resolve(&cfg_val!({ "a" => 1 })).unwrap();
+  assert_eq!(res_lenient, cfg_val!({ "a" => 1, "b" => 42 }));
+  assert!(lenient_plus_default.validate(&res_lenient).is_ok());
+  assert_compiled_parity(&lenient_plus_default, &[cfg_val!({ "a" => 1 }), res_lenient]);
+
+  let branch0_default = SchemaType::all_of([
+    SchemaType::object().required_field("a", s_int()).field_with_default("b", s_int(), cfg_val!(42)).build(),
+    SchemaType::object().required_field("a", s_int()).required_field("b", s_int()).build(),
+  ]);
+  let res_b0 = branch0_default.resolve(&cfg_val!({ "a" => 1 })).unwrap();
+  assert_eq!(res_b0, cfg_val!({ "a" => 1, "b" => 42 }));
+  assert!(branch0_default.validate(&res_b0).is_ok());
+  assert_compiled_parity(&branch0_default, &[cfg_val!({ "a" => 1 }), res_b0]);
+}
+
+#[test]
+fn multiple_of_exact_i64_precision_above_2_pow_53() {
+  let step_1_5 = SchemaType::number().multiple_of_f64(1.5);
+  check_cases(
+    &step_1_5,
+    &[cfg_val!(9_007_199_254_740_993_i64), cfg_val!(-9_007_199_254_740_993_i64), cfg_val!(0)],
+    &[
+      (cfg_val!(9_007_199_254_740_992_i64), "9007199254740992 is not a multiple of 1.5"),
+      (cfg_val!(9_007_199_254_740_994_i64), "9007199254740994 is not a multiple of 1.5"),
+      (cfg_val!(-9_007_199_254_740_994_i64), "-9007199254740994 is not a multiple of 1.5"),
+    ],
+  );
+  assert_compiled_parity(
+    &step_1_5,
+    &[cfg_val!(9_007_199_254_740_992_i64), cfg_val!(9_007_199_254_740_993_i64), cfg_val!(9_007_199_254_740_994_i64), cfg_val!(-9_007_199_254_740_993_i64), cfg_val!(-9_007_199_254_740_994_i64)],
+  );
+
+  let step_2_5 = SchemaType::number().multiple_of_f64(2.5);
+  check_cases(
+    &step_2_5,
+    &[cfg_val!(9_007_199_254_740_995_i64), cfg_val!(-9_007_199_254_740_995_i64), cfg_val!(0)],
+    &[(cfg_val!(9_007_199_254_741_001_i64), "9007199254741001 is not a multiple of 2.5"), (cfg_val!(-9_007_199_254_741_001_i64), "-9007199254741001 is not a multiple of 2.5")],
+  );
+  assert_compiled_parity(&step_2_5, &[cfg_val!(9_007_199_254_740_995_i64), cfg_val!(9_007_199_254_741_001_i64), cfg_val!(-9_007_199_254_740_995_i64), cfg_val!(-9_007_199_254_741_001_i64)]);
+
+  // Boundary: i64::MIN with 2^63, 0 with 0.1, step >= 2^64, and subnormal step
+  let step_2_63 = SchemaType::number().multiple_of_f64((1u64 << 63) as f64);
+  check_cases(&step_2_63, &[cfg_val!(i64::MIN), cfg_val!(0)], &[(cfg_val!(i64::MAX), "is not a multiple of"), (cfg_val!(1), "is not a multiple of")]);
+  assert_compiled_parity(&step_2_63, &[cfg_val!(i64::MIN), cfg_val!(0), cfg_val!(i64::MAX), cfg_val!(1)]);
+
+  let step_2_64 = SchemaType::number().multiple_of_f64(18446744073709551616.0);
+  check_cases(&step_2_64, &[cfg_val!(0)], &[(cfg_val!(i64::MIN), "is not a multiple of"), (cfg_val!(1), "is not a multiple of")]);
+  assert_compiled_parity(&step_2_64, &[cfg_val!(0), cfg_val!(i64::MIN), cfg_val!(1)]);
+
+  let step_tenth = SchemaType::number().multiple_of_f64(0.1);
+  assert!(step_tenth.validate(&cfg_val!(0)).is_ok());
+  assert_compiled_parity(&step_tenth, &[cfg_val!(0), cfg_val!(1)]);
+
+  let step_subnormal = SchemaType::number().multiple_of_f64(f64::from_bits(1));
+  check_cases(&step_subnormal, &[cfg_val!(0), cfg_val!(1), cfg_val!(i64::MIN), cfg_val!(i64::MAX)], &[]);
+  assert_compiled_parity(&step_subnormal, &[cfg_val!(0), cfg_val!(1), cfg_val!(i64::MIN), cfg_val!(i64::MAX)]);
+}
