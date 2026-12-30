@@ -17,4 +17,6 @@ mod insights_regression;
 mod security_and_proxy;
 mod sse;
 #[cfg(not(target_arch = "wasm32"))]
+mod trailers;
+#[cfg(not(target_arch = "wasm32"))]
 mod transport;

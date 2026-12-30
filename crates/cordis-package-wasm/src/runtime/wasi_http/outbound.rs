@@ -1,14 +1,14 @@
 use super::{
   ACTIVE_HTTP_CHAIN_DEPTH, ErrorCode, HOST_HEAP_BUDGET_ERR, MAX_HTTP_HEADERS, MAX_HTTP_TOTAL_HEADER_BYTES, Method, Scheme, WASI_HTTP_REQ_BODY_CHANNEL_CAPACITY, WasiHttpHostState,
-  WasiHttpOutboundHook, WasiHttpOutboundHookOutcome, WasiHttpOutboundHookRequest, WasiHttpStreamingIncomingRequest,
+  WasiHttpOutboundHook, WasiHttpOutboundHookOutcome, WasiHttpOutboundHookRequest, WasiHttpStreamingIncomingRequest, WasiHttpTrailersReceiver,
   body::{BodyChannel, BodyChannelKind, BudgetedChunk, StreamingBodyInner, body_channel_stream, body_size_err_msg, body_size_error},
   fields::{WasiHttpFields, is_valid_header_value_within_limit, sanitize_inbound_trailers, validate_header_name},
   lift::{map_http_error, map_policy_error},
   linker::{CollectedResponseHeaders, collect_response_headers},
   parse_local_service_host,
   resources::{
-    IncomingBodySource, IncomingResponseData, OneShotFuture, WasiHttpFutureIncomingResponse, WasiHttpFutureTrailers, WasiHttpIncomingBody, WasiHttpIncomingResponse, WasiHttpOutgoingBody,
-    WasiHttpOutgoingRequest, WasiHttpRequestOptions, method_from_str, method_to_string,
+    IncomingBodySource, IncomingResponseData, OneShotFuture, TrailersOutcome, WasiHttpFutureIncomingResponse, WasiHttpFutureTrailers, WasiHttpIncomingBody, WasiHttpIncomingResponse,
+    WasiHttpOutgoingBody, WasiHttpOutgoingRequest, WasiHttpRequestOptions, method_from_str, method_to_string,
   },
 };
 use crate::runtime::{
@@ -19,7 +19,8 @@ use crate::runtime::{
 };
 use crate::wire::services::http::is_forbidden_http_trailer;
 use cordis_core::lock::lock;
-use cordis_http::{BoxByteStream, Bytes, HttpError, RequestBody, ResponseBody, is_valid_http_field_value};
+use cordis_http::{BoxByteStream, Bytes, HttpError, HttpHeaders, RequestBody, ResponseBody, TrailersFuture, is_valid_http_field_value, ready_trailers};
+use futures_util::FutureExt;
 use std::{
   pin::Pin,
   sync::{Arc, Mutex},
@@ -64,6 +65,54 @@ fn validate_passthrough_headers(headers: &[(String, Vec<u8>)]) -> Result<(), Err
     }
   }
   Ok(())
+}
+fn validate_and_convert_outgoing_trailers(raw: Vec<(String, Vec<u8>)>) -> Result<HttpHeaders, ErrorCode> {
+  if raw.len() > MAX_HTTP_HEADERS {
+    return Err(ErrorCode::HttpProtocolError);
+  }
+  let mut total = 0usize;
+  let mut headers = HttpHeaders::new();
+  for (k, v) in raw {
+    if is_forbidden_http_trailer(&k) {
+      return Err(ErrorCode::HttpProtocolError);
+    }
+    validate_outgoing_header(&k, &v, true)?;
+    total = total.checked_add(k.len().saturating_add(v.len())).ok_or(ErrorCode::HttpProtocolError)?;
+    if total > MAX_HTTP_TOTAL_HEADER_BYTES {
+      return Err(ErrorCode::HttpProtocolError);
+    }
+    let val = String::from_utf8(v).map_err(|_| ErrorCode::HttpProtocolError)?;
+    headers.append(k, val);
+  }
+  Ok(headers)
+}
+fn map_request_trailers(rx: WasiHttpTrailersReceiver) -> TrailersFuture {
+  Box::pin(async move {
+    match rx.await {
+      Ok(Ok(Some(raw))) if !raw.is_empty() => validate_and_convert_outgoing_trailers(raw).map(Some).map_err(|_| HttpError::protocol_error("invalid or forbidden HTTP request trailer")),
+      Ok(Ok(_)) => Ok(None),
+      Ok(Err(code)) => Err(HttpError::protocol_error(format!("HTTP request trailer error: {code:?}"))),
+      Err(_) => Ok(None),
+    }
+  })
+}
+fn convert_response_trailers_outcome(res: Result<Option<HttpHeaders>, HttpError>) -> TrailersOutcome {
+  match res {
+    Ok(Some(hdrs)) if !hdrs.is_empty() => Ok(Some(hdrs.iter().map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec())).collect())),
+    Ok(_) => Ok(None),
+    Err(e) => Err(map_http_error(&e)),
+  }
+}
+fn map_response_trailers(mut fut: TrailersFuture) -> WasiHttpTrailersReceiver {
+  let (tx, rx) = oneshot::channel();
+  if let Some(ready) = (&mut fut).now_or_never() {
+    let _ = tx.send(convert_response_trailers_outcome(ready));
+  } else {
+    tokio::spawn(async move {
+      let _ = tx.send(convert_response_trailers_outcome(fut.await));
+    });
+  }
+  rx
 }
 fn resolve_outbound_target(
   parsed: &Url, caller_context: &WasmRpcCallerContext, policy: &WasmHttpPolicy, wasi_http: &WasiHttpHostState, current_chain_depth: u8, lookup_local: bool,
@@ -122,7 +171,6 @@ impl OutboundTimeouts {
 struct OutboundDispatchTask {
   req: WasiHttpOutboundHookRequest,
   buffered_body: Option<Vec<u8>>,
-  streaming_body_channel: Option<Arc<Mutex<BodyChannel>>>,
   local_target: Option<(WasmPluginHandle, u8)>,
   outbound_hook: Option<WasiHttpOutboundHook>,
   request_reservation: Option<HostHeapReservation>,
@@ -209,16 +257,18 @@ async fn execute_outbound_request(mut t: OutboundDispatchTask) -> Result<Incomin
     let resp_trailers_rx = resp.take_trailers_receiver();
     return make_resp(resp.status, collect_response_headers(resp.headers.iter().map(|(k, v)| (k.as_str(), v.as_slice())), &t.budget), resp.body, None, Some(resp_trailers_rx));
   }
-  if let Some(ch) = t.streaming_body_channel {
-    let mut g = lock(&ch);
-    if g.finished && g.trailers.as_ref().is_some_and(|(tr, _)| !tr.is_empty()) {
-      return Err(ErrorCode::HttpProtocolError);
-    }
-    g.disallow_trailers = true;
-  }
-  if t.req.trailers.as_mut().is_some_and(|rx| matches!(rx.try_recv(), Ok(Ok(Some(tr))) if !tr.is_empty())) {
-    return Err(ErrorCode::HttpProtocolError);
-  }
+  let req_trailers: Option<TrailersFuture> = match t.req.trailers {
+    None => None,
+    Some(mut rx) => match rx.try_recv() {
+      Ok(Ok(None)) => None,
+      Ok(Ok(Some(raw))) if raw.is_empty() => None,
+      Ok(Ok(Some(raw))) => Some(ready_trailers(Some(validate_and_convert_outgoing_trailers(raw)?))),
+      Ok(Err(code)) if t.req.body.is_none() => return Err(code),
+      Ok(Err(code)) => Some(Box::pin(async move { Err(HttpError::protocol_error(format!("HTTP request trailer error: {code:?}"))) })),
+      Err(oneshot::error::TryRecvError::Closed) => None,
+      Err(oneshot::error::TryRecvError::Empty) => Some(map_request_trailers(rx)),
+    },
+  };
   let http_client = t.wasi_http.resolve_isolated_client()?;
   let mut cfg = build_outbound_request_config(t.req.method, &t.policy, &t.caller_context, t.timeouts.kernel, Some(max_resp_bytes));
   for (k, v) in t.req.headers {
@@ -229,6 +279,9 @@ async fn execute_outbound_request(mut t: OutboundDispatchTask) -> Result<Incomin
   } else if let Some(buf) = t.buffered_body {
     cfg.body = RequestBody::bytes(buf);
   }
+  if let Some(trailers) = req_trailers {
+    cfg.body = cfg.body.with_trailers(trailers);
+  }
   let resp = {
     let _req_res = t.request_reservation.take();
     http_client.request(&t.req.url, cfg).await.map_err(|e| map_http_error(&e))?
@@ -237,8 +290,9 @@ async fn execute_outbound_request(mut t: OutboundDispatchTask) -> Result<Incomin
     return Err(ErrorCode::HttpResponseBodySize(Some(cap as u64)));
   }
   let hdrs = collect_response_headers(resp.headers.iter().map(|(k, v)| (k, v.as_bytes())), &t.budget);
+  let resp_trailers = resp.take_trailers_receiver().map(map_response_trailers);
   let (status, cancel_body) = (resp.status, resp.body.clone());
-  make_resp(status, hdrs, resp.stream(), Some(cancel_body), None)
+  make_resp(status, hdrs, resp.stream(), Some(cancel_body), resp_trailers)
 }
 impl WasmStoreState {
   pub(super) fn http_outgoing_request_new(&mut self, headers: Resource<WasiHttpFields>) -> wasmtime::Result<Resource<WasiHttpOutgoingRequest>> {
@@ -306,11 +360,6 @@ impl WasmStoreState {
       let msg = body_size_err_msg(g.kind.label(), max);
       g.fail_and_close(false, err_code.clone(), msg);
       return Ok(Err(err_code));
-    }
-    if g.disallow_trailers && trailer_entries.as_ref().is_some_and(|(t, _)| !t.is_empty()) {
-      drop(trailer_entries);
-      g.fail_and_close(true, ErrorCode::HttpProtocolError, "request trailers are not supported on external HTTP requests".to_owned());
-      return Ok(Err(ErrorCode::HttpProtocolError));
     }
     if g.trailers_tx.is_some() {
       g.notify_trailers(Ok(trailer_entries.as_ref().map(|(t, _)| t.clone())));
@@ -386,7 +435,7 @@ impl WasmStoreState {
       Ok(h) => h,
       Err(c) => return Ok(Err(c)),
     };
-    let (mut buffered_body, mut stream_body, mut req_trailers_rx, mut streaming_body_channel): (_, Option<BoxByteStream>, _, _) = (None, None, None, None);
+    let (mut buffered_body, mut stream_body, mut req_trailers_rx): (_, Option<BoxByteStream>, _) = (None, None, None);
     if let Some(body_channel) = req.body_channel {
       let attached = {
         let mut g = lock(&body_channel);
@@ -417,7 +466,7 @@ impl WasmStoreState {
           }
         }
         Err((prefix, rx)) => {
-          (req_trailers_rx, streaming_body_channel) = (Some(rx), Some(Arc::clone(&body_channel)));
+          req_trailers_rx = Some(rx);
           stream_body = Some(Box::pin(body_channel_stream(prefix, body_channel, "request", None)));
         }
       }
@@ -441,7 +490,6 @@ impl WasmStoreState {
         between_bytes_timeout: timeouts.between_bytes,
       },
       buffered_body,
-      streaming_body_channel,
       local_target,
       outbound_hook,
       request_reservation: Some(request_reservation),

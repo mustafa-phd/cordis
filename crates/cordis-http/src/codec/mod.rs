@@ -598,6 +598,7 @@ pub fn decompress_stream<E: Send + 'static, S: Stream<Item = Result<Bytes, E>> +
 }
 pub(crate) fn wrap_response(mut resp: HttpResponse, encs: &[CompressionEncoding], max_body: Option<usize>, max_ratio: Option<usize>) -> Result<HttpResponse, HttpError> {
   ensure!(encs.len() <= 4, dec_msg("too many stacked content-encoding layers"));
+  let trailers = resp.body.take_trailers_receiver();
   resp.headers.remove_ntex(&ntex::http::header::CONTENT_ENCODING);
   resp.headers.remove_ntex(&ntex::http::header::CONTENT_LENGTH);
   resp.body = match (encs, (encs.len() == 1).then(|| resp.body.take_buffered()).flatten()) {
@@ -613,6 +614,9 @@ pub(crate) fn wrap_response(mut resp: HttpResponse, encs: &[CompressionEncoding]
     _ => ResponseBody::from_stream(decompress_stream(resp.body.into_stream(), encs, max_body, max_ratio, std::convert::identity)?),
   }
   .with_max_body_bytes(max_body);
+  if let Some(tr) = trailers {
+    resp.body.set_trailers(tr);
+  }
   Ok(resp)
 }
 async fn maybe_offload<T: Send + 'static>(offload: bool, f: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {

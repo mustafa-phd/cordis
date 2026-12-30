@@ -5,11 +5,12 @@ mod pool;
 pub use connect::{HAPPY_EYEBALLS_DELAY, happy_eyeballs_race, interleave_addrs};
 use connect::{PreconnectGuard, connect_tcp_with_options, filter_addrs_for_local_address};
 use errors::{classify_client_error, classify_io_error, classify_payload_error, classify_ssrf_error, net_err};
-use pool::{AuthorityKeyRef, AuthorityTargets, ClientPoolKeyRef, PoolKeyBase, TcpSocketOptions, WorkerEnv, get_or_build_client};
+use pool::{AuthorityKeyRef, AuthorityTargets, ClientPoolKeyRef, PoolKeyBase, TcpSocketOptions, WorkerEnv, build_dedicated_client, get_or_build_client};
 
 use super::proxy_wire::TlsArg;
+use super::trailer_wire::{INTERNAL_TRAILER_ID_HEADER, PendingReqTrailers, TrailerRegistry, TrailersRx};
 use super::{FetchFuture, FetchInit, HttpTransport};
-use crate::body::{HttpResponse, HttpVersion, RequestBody, ResponseBody, bytes_to_native, native_to_bytes};
+use crate::body::{HttpResponse, HttpVersion, RequestBody, ResponseBody, TrailersFuture, bytes_to_native, native_to_bytes, ready_trailers};
 use crate::lru::LruCache;
 use crate::security::{DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_blocked_ip};
 #[cfg(feature = "tls")]
@@ -164,7 +165,8 @@ impl NtexHttpTransport {
             let (pool, authority_targets) = (Rc::new(RefCell::new(LruCache::with_capacity(max_pool.max(1)))), Rc::new(RefCell::new(AuthorityTargets::default())));
             let (preconnected, next_ticket) = (Rc::new(RefCell::new(HashMap::new())), Rc::new(Cell::new(0u64)));
             let race_io_cfg = SharedCfg::new("cordis-http-race").add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build();
-            let env = WorkerEnv { pool, authority_targets, preconnected, next_ticket, race_io_cfg, dns, pin_ttl, pool_idle_timeout, pool_max_idle_per_host, tcp_opts };
+            let trailer_registry = TrailerRegistry::default();
+            let env = WorkerEnv { pool, authority_targets, preconnected, next_ticket, race_io_cfg, dns, pin_ttl, pool_idle_timeout, pool_max_idle_per_host, tcp_opts, trailer_registry };
             let sem = Arc::new(Semaphore::new(max_in_flight));
             loop {
               let shut = shutdown_notify.notified();
@@ -425,10 +427,15 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       ensure!(!(te > 0 && cl > 0), HttpError::config_error("conflicting Transfer-Encoding and Content-Length request headers"));
     }
     let method = Method::from_bytes(init.method.as_bytes()).map_err(|_| HttpError::config_error(format!("invalid HTTP method: {}", init.method)))?;
+    let has_req_trailers = init.body.has_trailers();
+    if has_req_trailers {
+      init.headers.remove_ntex(&CONTENT_LENGTH);
+    }
+    let pending_req_trailers: Option<PendingReqTrailers> = has_req_trailers.then(|| Rc::new(RefCell::new(None)));
     let wants_close = init.keep_alive == Some(false) || init.headers.get_all_iter("connection").any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")));
     let (eff_idle_ms, eff_max_idle) = (init.pool_idle_timeout.unwrap_or_else(|| duration_to_ms(env.pool_idle_timeout)), init.pool_max_idle_per_host.unwrap_or(env.pool_max_idle_per_host));
-    let force_close = (init.block_private_ips && env.pin_ttl.is_zero()) || eff_idle_ms == 0 || eff_max_idle == 0;
-    let no_ka = wants_close || force_close || (init.proxy.is_some() && !is_https && !init.body.is_replayable());
+    let force_close = has_req_trailers || (init.block_private_ips && env.pin_ttl.is_zero()) || eff_idle_ms == 0 || eff_max_idle == 0;
+    let no_ka = has_req_trailers || wants_close || force_close || (init.proxy.is_some() && !is_https && !init.body.is_replayable());
     let (idle_secs, max_idle_per_host) = if no_ka { (0, 0) } else { (eff_idle_ms.div_ceil(1000).clamp(1, u16::MAX as u64) as u16, eff_max_idle) };
     let connect_timeout = init.connect_timeout.filter(|&ms| ms > 0).or_else(|| init.headers_timeout.filter(|&ms| ms > 0));
     let key_tls = if init.proxy.as_ref().is_some_and(|p| !is_https && !p.is_https) { None } else { tls_digest };
@@ -456,8 +463,8 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       enum PreparedBody {
         Empty,
         Bytes(ntex::util::Bytes),
-        Stream(crate::body::BoxByteStream),
-        NativeStream(crate::body::BoxNativeByteStream),
+        Stream(crate::body::BoxByteStream, Option<TrailersFuture>),
+        NativeStream(crate::body::BoxNativeByteStream, Option<TrailersFuture>),
       }
       let consumed_err = || {
         ClientError::Error(Rc::new(HttpError::new(
@@ -474,9 +481,16 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
         RequestBody::Empty => Ok(PreparedBody::Empty),
         RequestBody::Bytes { data, .. } => Ok(PreparedBody::Bytes(bytes_to_native(data))),
         RequestBody::NativeBytes { data, .. } => Ok(PreparedBody::Bytes(data)),
-        RequestBody::Stream { .. } => body.take_stream().map(PreparedBody::Stream).ok_or_else(consumed_err),
-        RequestBody::NativeStream { .. } => body.take_native_stream().map(PreparedBody::NativeStream).ok_or_else(consumed_err),
+        RequestBody::Stream { .. } => {
+          let tr = body.take_trailers();
+          body.take_stream().map(|s| PreparedBody::Stream(s, tr)).ok_or_else(consumed_err)
+        }
+        RequestBody::NativeStream { .. } => {
+          let tr = body.take_trailers();
+          body.take_native_stream().map(|s| PreparedBody::NativeStream(s, tr)).ok_or_else(consumed_err)
+        }
       };
+      let req_tr_slot = pending_req_trailers.clone();
       let req = client.request(method.clone(), url.as_str());
       let req = if force_close { req.force_close() } else { req };
       let mut req = if let Some(a) = addr { req.address(a) } else { req };
@@ -488,11 +502,37 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       proxy_auth.and_then(|a| HeaderValue::from_bytes(a.as_bytes()).ok()).into_iter().for_each(|hv| req.headers_mut().append(PROXY_AUTHORIZATION, hv));
       (init.keep_alive == Some(false) && !req.headers().contains_key(&CONNECTION)).then(|| req.headers_mut().append(CONNECTION, HeaderValue::from_static("close")));
       async move {
+        let with_trailers = |st: Pin<Box<dyn futures_util::Stream<Item = Result<NtexBytes, io::Error>>>>, tr_fut: TrailersFuture, slot: Option<PendingReqTrailers>| {
+          Box::pin(stream::unfold(Some((st, Some(tr_fut), slot)), |state| async move {
+            let (mut s, tr_opt, slot) = state?;
+            match s.next().await {
+              Some(item) => Some((item, Some((s, tr_opt, slot)))),
+              None => {
+                if let Some(fut) = tr_opt {
+                  match fut.await {
+                    Ok(Some(hdrs)) if !hdrs.is_empty() => {
+                      if let Some(slot) = slot {
+                        *slot.borrow_mut() = Some(hdrs);
+                      }
+                      None
+                    }
+                    Ok(_) => None,
+                    Err(e) => Some((Err(io::Error::other(e)), None)),
+                  }
+                } else {
+                  None
+                }
+              }
+            }
+          }))
+        };
         match prepared? {
           PreparedBody::Empty => req.send().await,
           PreparedBody::Bytes(data) => req.send_body(data).await,
-          PreparedBody::Stream(stream) => req.send_stream(stream.map(|r| r.map(bytes_to_native).map_err(io::Error::other))).await,
-          PreparedBody::NativeStream(stream) => req.send_stream(stream.map(|r| r.map_err(io::Error::other))).await,
+          PreparedBody::Stream(stream, None) => req.send_stream(stream.map(|r| r.map(bytes_to_native).map_err(io::Error::other))).await,
+          PreparedBody::Stream(stream, Some(tr)) => req.send_stream(with_trailers(Box::pin(stream.map(|r| r.map(bytes_to_native).map_err(io::Error::other))), tr, req_tr_slot)).await,
+          PreparedBody::NativeStream(stream, None) => req.send_stream(stream.map(|r| r.map_err(io::Error::other))).await,
+          PreparedBody::NativeStream(stream, Some(tr)) => req.send_stream(with_trailers(Box::pin(stream.map(|r| r.map_err(io::Error::other))), tr, req_tr_slot)).await,
         }
       }
     };
@@ -556,7 +596,11 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       let (attempt_to, addr, is_last) = (remaining_to()?, resolved_pinned.as_ref().map(|v| v[idx]), idx + 1 == addr_count);
       winning_addr = addr;
       let isolation = if no_ka { None } else { env.authority_targets.borrow_mut().resolve(AuthorityKeyRef(shared_pool_key, is_https, AsciiStr(target_host), target_port), addr, ka_lifetime) };
-      let client = get_or_build_client(&env, &init, ClientPoolKeyRef(shared_pool_key.0, shared_pool_key.1, isolation, shared_pool_key.3), &tls);
+      let pool_key = ClientPoolKeyRef(shared_pool_key.0, shared_pool_key.1, isolation, shared_pool_key.3);
+      let client = match &pending_req_trailers {
+        Some(slot) => build_dedicated_client(&env, &init, pool_key, &tls, Rc::clone(slot)),
+        None => get_or_build_client(&env, &init, pool_key, &tls),
+      };
       let take_body = |b: &mut RequestBody, clone: bool| if clone { b.try_clone_replayable().unwrap_or_else(|| std::mem::take(b)) } else { std::mem::take(b) };
       let move_hdrs = is_last && !can_retry_stale;
       let owned_hdrs = move_hdrs.then(|| std::mem::take(&mut init.headers));
@@ -604,7 +648,9 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       })
     };
     let (status, status_text) = (resp.status().as_u16(), resp.status().canonical_reason().unwrap_or(""));
-    let resp_headers = HttpHeaders::from_ntex_owned(std::mem::take(resp.headers_mut()));
+    let mut resp_headers = HttpHeaders::from_ntex_owned(std::mem::take(resp.headers_mut()));
+    let h1_trailers_rx: Option<TrailersRx> =
+      resp_headers.remove(INTERNAL_TRAILER_ID_HEADER).and_then(|vals| vals.first().and_then(|s| s.trim().parse::<u64>().ok())).and_then(|id| env.trailer_registry.take(id));
     let is_upgrade = status == 101 || resp_headers.as_ntex().get_all(&CONNECTION).any(|v| v.to_str().is_ok_and(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))));
     let decl_len = resp_headers.get_ntex_first(&CONTENT_LENGTH).and_then(|v| v.trim().parse::<u64>().ok());
     let is_empty = method == Method::HEAD || matches!(status, 204 | 304) || (decl_len == Some(0) && !resp_headers.contains_ntex(&TRANSFER_ENCODING));
@@ -613,19 +659,21 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       HttpResponse::with_remote_addr,
     );
     out.body.set_declared_content_length(decl_len);
-    Ok((resp, out, is_empty, is_upgrade, decl_len))
+    let payload = resp.take_payload();
+    Ok((payload, out, is_empty, is_upgrade, decl_len, h1_trailers_rx))
   };
   let Ok(head_res) = crate::select_either(head_fut, reply.closed()).await else { return };
-  let (mut resp, mut out, is_empty, is_upgrade, decl_len) = match head_res {
+  let (mut payload, mut out, is_empty, is_upgrade, decl_len, h1_trailers_rx) = match head_res {
     Ok(v) => v,
     Err(e) => return drop(reply.send(Err(e))),
   };
+  let rx_to_trailers_fut = |rx: TrailersRx| -> TrailersFuture { Box::pin(async move { rx.await.unwrap_or(Ok(None)) }) };
   bail_if!(is_empty, drop(reply.send(Ok(out))));
   let upgrade_done = |len: u64| is_upgrade && decl_len.is_some_and(|n| len >= n);
   let inline_cap = init.max_body_bytes.map_or(INLINE_BODY_LIMIT, |m| m.min(INLINE_BODY_LIMIT));
   let (mut chunks, mut buffered_len, mut eof, mut immediate_err) = (Vec::<NtexBytes>::new(), 0usize, false, None);
   loop {
-    match resp.next().now_or_never() {
+    match payload.next().now_or_never() {
       None => break,
       Some(None) => break eof = true,
       Some(Some(Ok(c))) if !c.is_empty() => {
@@ -647,6 +695,11 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       1 => set_body(&mut out, ResponseBody::from_bytes(native_to_bytes(chunks.pop().unwrap_or_default()))),
       _ => set_body(&mut out, ResponseBody::from_bytes(chunks.into_iter().fold(bytes::BytesMut::with_capacity(buffered_len), |mut f, c| (f.extend_from_slice(&c), f).1).freeze())),
     }
+    if let Some(rx) = h1_trailers_rx {
+      out.body.set_trailers(rx_to_trailers_fut(rx));
+    } else if let Some(h2_tr) = payload.take_trailers().filter(|m| !m.is_empty()) {
+      out.body.set_trailers(ready_trailers(Some(HttpHeaders::from_ntex_owned(h2_tr))));
+    }
     return drop(reply.send(Ok(out)));
   }
   let buf_stream = |cs: Vec<NtexBytes>| stream::iter(cs.into_iter().map(|b| Ok(native_to_bytes(b))));
@@ -662,6 +715,14 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
     }
   });
   set_body(&mut out, if chunks.is_empty() { ResponseBody::from_stream(rx_stream) } else { ResponseBody::from_stream(buf_stream(chunks).chain(rx_stream)) });
+  let mut h2_trailers_tx = None;
+  if let Some(rx) = h1_trailers_rx {
+    out.body.set_trailers(rx_to_trailers_fut(rx));
+  } else if matches!(payload, ntex::http::Payload::H2(_)) {
+    let (ttx, trx) = oneshot::channel();
+    out.body.set_trailers(rx_to_trailers_fut(trx));
+    h2_trailers_tx = Some(ttx);
+  }
   let url_str = out.url.clone();
   bail_if!(reply.send(Ok(out)).is_err());
   struct StreamFinishGuard {
@@ -694,15 +755,22 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       }
       Err(err) => {
         finish_guard.finished = true;
+        if let Some(ttx) = h2_trailers_tx.take() {
+          let _ = ttx.send(Err(err.clone()));
+        }
         if let Err(mpsc::error::TrySendError::Full(Err(e))) = tx.try_send(Err(err)) {
           let _ = terminal_err.lock().map(|mut g| *g = Some(e));
         }
         return;
       }
     };
-    match race_body_cancel(async { crate::select_either(resp.next(), tx.closed()).await.ok() }, &mut abort_fut, &mut body_sleep, bt, &finish_guard.method, &finish_guard.url).await {
+    match race_body_cancel(async { crate::select_either(payload.next(), tx.closed()).await.ok() }, &mut abort_fut, &mut body_sleep, bt, &finish_guard.method, &finish_guard.url).await {
       Ok(None | Some(None)) => {
         finish_guard.finished = true;
+        if let Some(ttx) = h2_trailers_tx.take() {
+          let tr = payload.take_trailers().filter(|m| !m.is_empty()).map(HttpHeaders::from_ntex_owned);
+          let _ = ttx.send(Ok(tr));
+        }
         break;
       }
       Ok(Some(Some(Ok(b)))) if !b.is_empty() => {
@@ -716,10 +784,17 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
       Ok(Some(Some(Ok(_)))) => {}
       Ok(Some(Some(Err(e)))) => {
         finish_guard.finished = true;
-        return permit.send(Err(classify_payload_error(&e, &finish_guard.method, &finish_guard.url, bt)));
+        let http_err = classify_payload_error(&e, &finish_guard.method, &finish_guard.url, bt);
+        if let Some(ttx) = h2_trailers_tx.take() {
+          let _ = ttx.send(Err(http_err.clone()));
+        }
+        return permit.send(Err(http_err));
       }
       Err(e) => {
         finish_guard.finished = true;
+        if let Some(ttx) = h2_trailers_tx.take() {
+          let _ = ttx.send(Err(e.clone()));
+        }
         return permit.send(Err(e));
       }
     }

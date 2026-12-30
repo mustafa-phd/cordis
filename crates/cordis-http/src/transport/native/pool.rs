@@ -1,5 +1,6 @@
 use super::super::FetchInit;
 use super::super::proxy_wire::{HttpProxyConnector, ProxyBase, ProxyConnectConnector, TlsArg};
+use super::super::trailer_wire::{PendingReqTrailers, TrailerRegistry};
 #[cfg(unix)]
 use super::connect::UnixSocketConnector;
 use super::connect::{HappyEyeballsConnector, PreconnectMap, build_ntex_client};
@@ -178,40 +179,49 @@ pub(super) struct WorkerEnv {
   pub(super) pool_idle_timeout: Duration,
   pub(super) pool_max_idle_per_host: usize,
   pub(super) tcp_opts: TcpSocketOptions,
+  pub(super) trailer_registry: TrailerRegistry,
+}
+fn build_client_for_key(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: Option<PendingReqTrailers>) -> Client {
+  let PoolKeyBase(_, http_version, no_ka, idle_secs, max_idle_per_host, bp, lb, connect_to, _, tcp_opts) = key.0;
+  let lt = (bp && !no_ka && !env.pin_ttl.is_zero()).then(|| env.pin_ttl.as_secs().clamp(1, u16::MAX as u64) as u16);
+  let cfg = |a, b| {
+    let ka = if no_ka { 0 } else { lt.map_or(idle_secs, |l| idle_secs.min(l)) };
+    let mut c = ClientConfig::new().set_response_timeout(Millis::ZERO).set_h1_keepalive(Seconds(ka)).set_h2_keepalive(Seconds(ka));
+    if !no_ka {
+      c = lt.into_iter().fold(c.set_h1_connection_limit(max_idle_per_host).set_h2_connection_limit(max_idle_per_host), |c, l| c.set_h1_lifetime(Seconds(l)).set_h2_lifetime(Seconds(l)));
+    }
+    SharedCfg::new(if no_ka { a } else { b }).add(c).add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build()
+  };
+  let pbase = |p: &crate::proxy::ResolvedProxy, ph, pa| ProxyBase::new(p.host.clone(), p.port, pa, bp, ph, tls);
+  let trailers = (env.trailer_registry.clone(), req_trailers);
+  match (key.3, key.1, &init.proxy) {
+    #[cfg(unix)]
+    (Some(uds_path), _, _) => build_ntex_client(UnixSocketConnector { path: uds_path.to_owned() }, tls, cfg("cordis-http-uds-noka", "cordis-http-uds"), connect_to, true, http_version, trailers),
+    (_, Some((true, ph, _, _, pa, _)), Some(p)) => {
+      let conn = ProxyConnectConnector { base: pbase(p, ph, pa), auth: p.authorization.clone().map(zeroize::Zeroizing::new), sanitized: p.sanitized_url.clone() };
+      build_ntex_client(conn, tls, cfg("cordis-http-proxy-connect-noka", "cordis-http-proxy-connect"), connect_to, true, http_version, trailers)
+    }
+    (_, Some((false, ph, _, _, pa, _)), Some(p)) => {
+      build_ntex_client(HttpProxyConnector(pbase(p, ph, pa)), tls, cfg("cordis-http-proxy-http-noka", "cordis-http-proxy-http"), connect_to, false, http_version, trailers)
+    }
+    _ => build_ntex_client(
+      HappyEyeballsConnector { block_private_ips: bp, allow_loopback: lb, preconnected: Rc::clone(&env.preconnected), tcp_opts },
+      tls,
+      if bp { cfg("cordis-http-direct-ssrf-noka", "cordis-http-direct-ssrf") } else { cfg("cordis-http-direct-noka", "cordis-http-direct") },
+      connect_to,
+      true,
+      http_version,
+      trailers,
+    ),
+  }
+}
+pub(super) fn build_dedicated_client(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: PendingReqTrailers) -> Client {
+  build_client_for_key(env, init, key, tls, Some(req_trailers))
 }
 pub(super) fn get_or_build_client(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef<'_>, tls: &TlsArg) -> Client {
   let mut pool = env.pool.borrow_mut();
   pool.get(&key as &dyn ClientPoolLookup).cloned().unwrap_or_else(|| {
-    let PoolKeyBase(_, http_version, no_ka, idle_secs, max_idle_per_host, bp, lb, connect_to, _, tcp_opts) = key.0;
-    let lt = (bp && !no_ka && !env.pin_ttl.is_zero()).then(|| env.pin_ttl.as_secs().clamp(1, u16::MAX as u64) as u16);
-    let cfg = |a, b| {
-      let ka = if no_ka { 0 } else { lt.map_or(idle_secs, |l| idle_secs.min(l)) };
-      let mut c = ClientConfig::new().set_response_timeout(Millis::ZERO).set_h1_keepalive(Seconds(ka)).set_h2_keepalive(Seconds(ka));
-      if !no_ka {
-        c = lt.into_iter().fold(c.set_h1_connection_limit(max_idle_per_host).set_h2_connection_limit(max_idle_per_host), |c, l| c.set_h1_lifetime(Seconds(l)).set_h2_lifetime(Seconds(l)));
-      }
-      SharedCfg::new(if no_ka { a } else { b }).add(c).add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build()
-    };
-    let pbase = |p: &crate::proxy::ResolvedProxy, ph, pa| ProxyBase::new(p.host.clone(), p.port, pa, bp, ph, tls);
-    let client = match (key.3, key.1, &init.proxy) {
-      #[cfg(unix)]
-      (Some(uds_path), _, _) => build_ntex_client(UnixSocketConnector { path: uds_path.to_owned() }, tls, cfg("cordis-http-uds-noka", "cordis-http-uds"), connect_to, true, http_version),
-      (_, Some((true, ph, _, _, pa, _)), Some(p)) => {
-        let conn = ProxyConnectConnector { base: pbase(p, ph, pa), auth: p.authorization.clone().map(zeroize::Zeroizing::new), sanitized: p.sanitized_url.clone() };
-        build_ntex_client(conn, tls, cfg("cordis-http-proxy-connect-noka", "cordis-http-proxy-connect"), connect_to, true, http_version)
-      }
-      (_, Some((false, ph, _, _, pa, _)), Some(p)) => {
-        build_ntex_client(HttpProxyConnector(pbase(p, ph, pa)), tls, cfg("cordis-http-proxy-http-noka", "cordis-http-proxy-http"), connect_to, false, http_version)
-      }
-      _ => build_ntex_client(
-        HappyEyeballsConnector { block_private_ips: bp, allow_loopback: lb, preconnected: Rc::clone(&env.preconnected), tcp_opts },
-        tls,
-        if bp { cfg("cordis-http-direct-ssrf-noka", "cordis-http-direct-ssrf") } else { cfg("cordis-http-direct-noka", "cordis-http-direct") },
-        connect_to,
-        true,
-        http_version,
-      ),
-    };
+    let client = build_client_for_key(env, init, key, tls, None);
     (pool.insert(key.to_owned(), client.clone()), client).1
   })
 }
