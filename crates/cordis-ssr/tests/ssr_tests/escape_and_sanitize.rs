@@ -1187,6 +1187,9 @@ fn deep_html_node_and_html_iterative_conversion_render_and_drop() {
 fn rfc8288_link_header_formatting_and_injection_rejection() {
   for (el, expected) in [
     (he_link("stylesheet", "/assets/app.css"), Some("</assets/app.css>; rel=preload; as=style")),
+    (HeadElement::Stylesheet { href: "/assets/theme.css".into(), precedence: None }, Some("</assets/theme.css>; rel=preload; as=style")),
+    (HeadElement::Stylesheet { href: "/assets/base.css".into(), precedence: Some("base".into()) }, Some("</assets/base.css>; rel=preload; as=style")),
+    (HeadElement::Stylesheet { href: " /assets/trimmed.css ".into(), precedence: Some("components".into()) }, Some("</assets/trimmed.css>; rel=preload; as=style")),
     (he_link("MODULEPRELOAD", "/assets/app.js"), Some("</assets/app.js>; rel=modulepreload")),
     (he_preload("/fonts/inter.woff2", "font", Some("anonymous")), Some("</fonts/inter.woff2>; rel=preload; as=font; crossorigin=anonymous")),
     (he_preload("/img/hero.webp", "IMAGE", Some("")), Some("</img/hero.webp>; rel=preload; as=image; crossorigin")),
@@ -1201,6 +1204,7 @@ fn rfc8288_link_header_formatting_and_injection_rejection() {
     "/a.css\r\nX-Injected: 1", "/a.css\nSet-Cookie: a=b", "/a.css\x00evil", "/a.css>; rel=evil", "/a.css<tag>", "/a.css, </evil.js>; rel=preload", "/a.css; as=script", "/a\"b.css", "/a b.css",
     "/\\evil.example/a.css", "//evil.example/a.css", "https://evil.example/a.css", "http://evil.example/a.css", "javascript:alert(1)", "data:text/css,body{}", "relative/app.css",
   ] {
+    assert_eq!(HeadElement::Stylesheet { href: bad_href.into(), precedence: Some("base".into()) }.to_link_header(), None, "HeadElement::Stylesheet must reject {bad_href:?}");
     for (rel, as_type, crossorigin) in [("stylesheet", None, None), ("modulepreload", None, None), ("preload", Some("font"), Some("anonymous"))] {
       assert_eq!(format_link_header(bad_href, rel, as_type, crossorigin), None, "{rel} must reject {bad_href:?}");
     }

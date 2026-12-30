@@ -228,7 +228,7 @@ impl PostponedState {
         while si < spans.len() && spans[si].1 < off {
           si += 1;
         }
-        codec_ensure(!(si < spans.len() && off >= spans[si].0 && off <= spans[si].1), "nonce offset falls inside prelude_span in postponed state")?;
+        codec_ensure(!(si < spans.len() && (off == spans[si].0 || off == spans[si].1)), "nonce offset falls on prelude_span boundary in postponed state")?;
       }
     }
     for hdr in &self.link_headers {

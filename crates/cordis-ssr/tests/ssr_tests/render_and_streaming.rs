@@ -2095,8 +2095,8 @@ async fn streaming_output_byte_and_suspense_fanout_caps_across_modes() {
     assert!(matches!(render_to_string_with_options(tree, o).await, Err(SsrError::Limit(_))));
   }
 
-  // Shell under 5800-byte cap succeeds for small deferred payload
-  let mut ooo_def = render_stream_with_options(h("div").child(suspense("wait", async { h("p").text("y".repeat(256)) })), no_nonce.clone().with_max_output_bytes(Some(5800)));
+  // Shell under 6500-byte cap succeeds for small deferred payload
+  let mut ooo_def = render_stream_with_options(h("div").child(suspense("wait", async { h("p").text("y".repeat(256)) })), no_nonce.clone().with_max_output_bytes(Some(6500)));
   let _shell = next_ok(&mut ooo_def).await;
 
   // Streaming limit rejections across OutOfOrder & InOrder (initial & deferred chunks, flat & nested fan-out)
@@ -2104,7 +2104,7 @@ async fn streaming_output_byte_and_suspense_fanout_caps_across_modes() {
     (h("p").text("x".repeat(128)), big_opts, false),
     (h("p").text("x".repeat(128)), in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(64)), false),
     (h("div").child(suspense("wait", async { h("p").text("y".repeat(256)) })), in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(64)), true),
-    (h("div").child(suspense("w", async { h("p").text("z".repeat(2048)) })), no_nonce.with_max_output_bytes(Some(5800)), true),
+    (h("div").child(suspense("w", async { h("p").text("z".repeat(2048)) })), no_nonce.with_max_output_bytes(Some(6500)), true),
     (make_fanout(), cap3_opts, false),
     (make_fanout(), in_order_opts(ErrorMode::Fallback).with_max_suspense_boundaries(Some(3)), false),
     (make_nested_fanout(), cap2_opts, true),
@@ -3407,7 +3407,7 @@ async fn pre_encode_byte_budget_enforced_for_islands_and_element_attrs_with_exac
   assert!(matches!(render_to_string_with_options(big_island(), &small_cap).await, Err(SsrError::Limit(_))));
   assert_limit_err(big_island(), small_cap.clone(), false).await;
   assert_limit_err(big_island(), in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(512)), false).await;
-  assert_limit_err(h("div").child(suspense("wait", async move { big_island() })), no_nonce.clone().with_max_output_bytes(Some(5900)), true).await;
+  assert_limit_err(h("div").child(suspense("wait", async move { big_island() })), no_nonce.clone().with_max_output_bytes(Some(6600)), true).await;
 
   // 3. Large single, cumulative, and srcset element attrs rejected across buffered, OutOfOrder, InOrder, and template-scanned OOO slot
   let big_attr = || h("div").attr("data-payload", "a".repeat(2048));
@@ -3428,7 +3428,7 @@ async fn pre_encode_byte_budget_enforced_for_islands_and_element_attrs_with_exac
     }
     h("img").attr("srcset", srcset)
   };
-  for (make_tree, ooo_cap) in [(big_attr as fn() -> Html, 5900usize), (cumulative_attrs as fn() -> Html, 5900usize), (big_srcset as fn() -> Html, 5900usize)] {
+  for (make_tree, ooo_cap) in [(big_attr as fn() -> Html, 6600usize), (cumulative_attrs as fn() -> Html, 6600usize), (big_srcset as fn() -> Html, 6600usize)] {
     assert!(matches!(render_to_string_with_options(make_tree(), &small_cap).await, Err(SsrError::Limit(_))));
     assert_limit_err(make_tree(), small_cap.clone(), false).await;
     assert_limit_err(make_tree(), in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(512)), false).await;
@@ -6928,19 +6928,21 @@ async fn wave35a_ppr_validate_head_slots_script_free_prepare_resume_prefix_and_i
     },
     "overlapping prelude_span",
   );
-  // Nonce offset falling inside a prelude_span
-  check_bad(
-    BadState {
-      prelude: "<p><script>x</script></p>".into(),
-      nonce_offsets: vec![10],
-      slots: vec![valid_slot(0, (3, 21))],
-      next_id: 1,
-      has_island: false,
-      link_headers: vec![],
-      identifier_prefix: String::new(),
-    },
-    "nonce inside prelude_span",
-  );
+  // Nonce offset falling on a prelude_span start or end boundary must be rejected
+  for (span, label) in [((10, 21), "nonce on prelude_span start"), ((3, 10), "nonce on prelude_span end")] {
+    check_bad(
+      BadState {
+        prelude: "<p><script>x</script></p>".into(),
+        nonce_offsets: vec![10],
+        slots: vec![valid_slot(0, span)],
+        next_id: 1,
+        has_island: false,
+        link_headers: vec![],
+        identifier_prefix: String::new(),
+      },
+      label,
+    );
+  }
 
   // 2. <head> postponed slots (is_head == true) in PPR prerender + OutOfOrder & InOrder resume.
   let head_shell = document("en", h("head").child(title("HeadPPR")).child(postpone("hslot", h("meta").attr("name", "loading").attr("content", "1"))), h("body").child(h("p").text("body")));
@@ -9471,4 +9473,270 @@ assert.deepEqual(order, [
 ]);
 "#;
   run_node_vm(STYLE_PRECEDENCE_VM_JS, &[("CORDIS_SWAP_JS", swap_js)]);
+}
+
+#[tokio::test]
+async fn ppr_loading_fallback_nonce_offsets_ooo_inorder_and_roundtrip() {
+  let nonce = "dGVzdG5vbmNlMTIzNDU2Nzg";
+  let shell = document(
+    "en",
+    h("head").child(title("PPR-FB-Nonce")).child(style(".static-head{}")).child(postpone("head-slot", style(".head-fb{}"))),
+    h("body")
+      .child(style(".static-before{}"))
+      .child(postpone(
+        "body-slot",
+        Html::Fragment(vec![style(".fb-style{}"), h("script").text("window.__FB__=1;"), style(".fb-pre-nonced{}").attr("nonce", "keep-me"), postpone("nested-slot", style(".nested-fb{}"))]),
+      ))
+      .child(h("script").text("window.__STATIC_AFTER__=1;")),
+  );
+  let state = prerender(shell).await.expect("prerender with fallback inline tags");
+  assert!(state.validate().is_ok());
+
+  // Wire round-trip via unsigned and signed bytes preserves fallback nonce offsets.
+  let raw_bytes = state.to_bytes().expect("to_bytes");
+  assert_eq!(PostponedState::from_bytes(&raw_bytes).expect("from_bytes"), state);
+  let key = PprKey::from_secret(b"ppr-fallback-nonce-secret");
+  let signed = state.to_signed_bytes(&key).expect("to_signed_bytes");
+  assert_eq!(PostponedState::from_signed_bytes(&signed, &PprKeyRing::new(key)).expect("from_signed_bytes"), state);
+
+  // 1. OutOfOrder resume: static shell AND all loading fallbacks (head, body, nested) receive the nonce,
+  //    while pre-nonced fallback tag does not get a duplicate nonce.
+  let make_slots = || PostponedSlots::new().insert("head-slot", async { h("meta").attr("name", "ready").attr("content", "1") }).insert("body-slot", async { h("p").text("resolved-body") });
+  let ooo = drain_html_stream(resume(&state, make_slots(), RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::OutOfOrder))).await.expect("ooo resume");
+  for expected in [
+    format!(r#"nonce="{nonce}">.static-head{{}}</style>"#),
+    format!(r#"<style nonce="{nonce}">.head-fb{{}}</style>"#),
+    format!(r#"<style nonce="{nonce}">.static-before{{}}</style>"#),
+    format!(r#"<style nonce="{nonce}">.fb-style{{}}</style>"#),
+    format!(r#"<script nonce="{nonce}">window.__FB__=1;</script>"#),
+    r#"<style nonce="keep-me">.fb-pre-nonced{}</style>"#.to_owned(),
+    format!(r#"<style nonce="{nonce}">.nested-fb{{}}</style>"#),
+    format!(r#"<script nonce="{nonce}">window.__STATIC_AFTER__=1;</script>"#),
+  ] {
+    assert!(ooo.contains(&expected), "OutOfOrder resume missing {expected} in:\n{ooo}");
+  }
+  assert!(!ooo.contains(r#"nonce="keep-me" nonce="#), "must not duplicate existing nonce:\n{ooo}");
+
+  // 2. InOrder resume: loading fallbacks are stripped, static tags before/after still get exact nonces.
+  let io = drain_html_stream(resume(&state, make_slots(), RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::InOrder))).await.expect("in-order resume");
+  for expected in [
+    format!(r#"nonce="{nonce}">.static-head{{}}</style>"#),
+    format!(r#"<style nonce="{nonce}">.static-before{{}}</style>"#),
+    format!(r#"<script nonce="{nonce}">window.__STATIC_AFTER__=1;</script>"#),
+    "<p>resolved-body</p>".to_owned(),
+  ] {
+    assert!(io.contains(&expected), "InOrder resume missing {expected} in:\n{io}");
+  }
+  for stripped in [".head-fb{}", ".fb-style{}", "window.__FB__=1;", ".nested-fb{}"] {
+    assert!(!io.contains(stripped), "InOrder resume must strip {stripped} in:\n{io}");
+  }
+
+  // 3. InOrder max_output_bytes must NOT count skipped fallback nonces, and NoncePolicy::PerRequest
+  //    must succeed without a nonce when inline tags exist only inside stripped loading fallbacks.
+  let fb_only = document("en", h("head").child(title("FB-Only")), h("body").child(postpone("s0", Html::Fragment(vec![style(".a{}"), style(".b{}"), h("script").text("1")]))));
+  let fb_only_state = prerender(fb_only).await.expect("prerender fb_only");
+  assert_eq!(fb_only_state.nonce_offsets().len(), 3);
+  let io_no_nonce = drain_html_stream(resume(
+    &fb_only_state,
+    PostponedSlots::new().insert("s0", async { h("p").text("ok") }),
+    RenderOptions::new().with_nonce_policy(NoncePolicy::PerRequest).with_streaming_mode(StreamingMode::InOrder),
+  ))
+  .await
+  .expect("InOrder with NoncePolicy::PerRequest must succeed when inline tags are only in stripped fallbacks");
+  assert!(io_no_nonce.contains("<p>ok</p>"));
+  assert!(!io_no_nonce.contains(".a{}"));
+
+  // Tight max_output_bytes equal to exact InOrder output length must succeed even with a nonce configured.
+  let io_with_nonce =
+    drain_html_stream(resume(&fb_only_state, PostponedSlots::new().insert("s0", async { h("p").text("ok") }), RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::InOrder)))
+      .await
+      .expect("measure io_with_nonce");
+  let exact_limit = io_with_nonce.len();
+  let io_tight = drain_html_stream(resume(
+    &fb_only_state,
+    PostponedSlots::new().insert("s0", async { h("p").text("ok") }),
+    RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::InOrder).with_max_output_bytes(Some(exact_limit)),
+  ))
+  .await
+  .expect("InOrder max_output_bytes must not over-count skipped fallback nonces");
+  assert_eq!(io_tight.len(), exact_limit);
+}
+
+#[tokio::test]
+async fn swap_runtime_detached_style_buckets_and_precedence_normalization() {
+  // 1. SSR emission: normalize valid precedence (trim) and drop invalid/overlong precedence on <style> and <link>.
+  let overlong = "a".repeat(65);
+  let max_valid = "b".repeat(64);
+  let html = render_sync(doc(
+    [title("PrecNorm")],
+    [Html::Head(vec![
+      style(".s-comp{}").attr("precedence", " components "),
+      style(".s-base{}").attr("precedence", " BASE "),
+      stylesheet("/a.css").attr("precedence", " base "),
+      style(".s-bad{}").attr("precedence", "bad value"),
+      style(".s-long{}").attr("precedence", overlong.clone()),
+      style(".s-max{}").attr("precedence", max_valid.clone()),
+      style(".s-both{}").attr("data-cordis-p", " reset ").attr("precedence", "high"),
+    ])],
+  ));
+  assert!(html.contains(r#"<style precedence="BASE" data-cordis-sk="#), "trimmed precedence on <style>:\n{html}");
+  assert!(html.contains(r#"<link rel="stylesheet" href="/a.css" precedence="base">"#), "trimmed precedence on <link>:\n{html}");
+  assert!(!html.contains("bad value"), "invalid precedence must be omitted:\n{html}");
+  assert!(!html.contains(&overlong), "65-byte precedence must be omitted:\n{html}");
+  assert!(html.contains(&format!(r#"<style precedence="{max_valid}" data-cordis-sk="#)), "64-byte precedence must be kept:\n{html}");
+  assert!(html.contains(r#"<style data-cordis-p="reset" precedence="high" data-cordis-sk="#), "both attrs normalized:\n{html}");
+  // Ordering: reset (.s-both) < base (.s-base, /a.css) < components (.s-comp) < custom 64-byte (.s-max)
+  let p_both = html.find(".s-both{}").unwrap();
+  let p_base = html.find(".s-base{}").unwrap();
+  let p_link = html.find(r#"href="/a.css""#).unwrap();
+  let p_comp = html.find(".s-comp{}").unwrap();
+  let p_max = html.find(".s-max{}").unwrap();
+  assert!(p_both < p_base && p_base < p_link && p_link < p_comp && p_comp < p_max, "server cascade order violated:\n{html}");
+
+  // 2. Node VM: detached style bucket endpoints + raw untrimmed/invalid precedence validation + Suspense swap completion.
+  let mut stream = render_stream_with_options(doc([title("SwapDetached")], [suspense("wait", async { h("p").text("done") })]), no_nonce_opts());
+  let shell = next_ok(&mut stream).await;
+  let swap_js = shell.split("<script>").nth(1).and_then(|s| s.split("</script>").next()).expect("extract swap_runtime.js");
+
+  const DETACHED_AND_PREC_VM_JS: &str = r#"
+const swapJs = process.env.CORDIS_SWAP_JS;
+function makeEl(tag, attrs = {}, text = '') {
+  return {
+    nodeType: 1, tagName: tag.toUpperCase(), _attrs: { ...attrs }, textContent: text,
+    parentNode: null, nextSibling: null, nextElementSibling: null, removed: false,
+    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k); },
+    getAttribute(k) { return this.hasAttribute(k) ? this._attrs[k] : null; },
+    setAttribute(k, v) { this._attrs[k] = v; },
+    remove() { this.removed = true; },
+  };
+}
+const headChildren = [];
+function relink() {
+  for (let i = 0; i < headChildren.length; i++) {
+    headChildren[i].parentNode = head;
+    headChildren[i].nextSibling = headChildren[i + 1] || null;
+    headChildren[i].nextElementSibling = headChildren[i + 1] || null;
+  }
+}
+function detachFromHead(el) {
+  const idx = headChildren.indexOf(el);
+  if (idx !== -1) headChildren.splice(idx, 1);
+  el.parentNode = null;
+  el.nextSibling = null;
+  el.nextElementSibling = null;
+  relink();
+}
+const head = {
+  get firstElementChild() { return headChildren[0] || null; },
+  appendChild(n) { headChildren.push(n); relink(); return n; },
+  insertBefore(n, ref) {
+    if (!ref) return this.appendChild(n);
+    const idx = headChildren.indexOf(ref);
+    if (idx === -1) throw new Error('DOMException: NotFoundError');
+    headChildren.splice(idx, 0, n);
+    relink();
+    return n;
+  },
+};
+// Initial head: two nodes in 'components' bucket (compHead, compTail), two in 'utilities' (util1, util2)
+const compHead = makeEl('style', { 'data-cordis-sk': 'compHead', precedence: 'components' }, '.ch{}');
+const compTail = makeEl('style', { 'data-cordis-sk': 'compTail', precedence: 'components' }, '.ct{}');
+const util1 = makeEl('style', { 'data-cordis-sk': 'util1', precedence: 'utilities' }, '.u1{}');
+const util2 = makeEl('style', { 'data-cordis-sk': 'util2', precedence: 'utilities' }, '.u2{}');
+head.appendChild(compHead);
+head.appendChild(compTail);
+head.appendChild(util1);
+head.appendChild(util2);
+
+function makeHeadTpl(nodes) {
+  return {
+    content: { get firstChild() { return nodes.find((n) => !n.removed && n.parentNode !== head) || null; } },
+    removed: false,
+    remove() { this.removed = true; },
+  };
+}
+function makeSlotPair(id) {
+  let replaced = false;
+  const content = {
+    querySelector() { return null; },
+    firstElementChild: null,
+  };
+  const tpl = { content, removed: false, remove() { this.removed = true; } };
+  const endComment = { nodeType: 8, nodeValue: '/cordis-s-' + id, nextSibling: null, remove() { this.removed = true; } };
+  const marker = {
+    nextSibling: endComment,
+    replaceWith() { replaced = true; },
+    isReplaced() { return replaced; },
+  };
+  return { tpl, marker };
+}
+
+// Chunk 0: prime hk/bk cache
+const tpl0 = makeHeadTpl([makeEl('meta', { name: 'init', content: '1' })]);
+// Chunk 1: after detaching compHead (keeping compTail attached!), insert lower-precedence ' base ' (whitespace-padded!) + Suspense slot
+const tpl1 = makeHeadTpl([
+  makeEl('link', { rel: 'stylesheet', href: '/base.css', precedence: ' base ' }),
+  makeEl('style', { 'data-cordis-sk': 'badPrec', precedence: 'bad value' }, '.bad{}'),
+  makeEl('style', { 'data-cordis-sk': 'longPrec', precedence: 'x'.repeat(65) }, '.long{}'),
+  makeEl('style', { 'data-cordis-sk': 'bothPrec', 'data-cordis-p': ' reset ', precedence: 'high' }, '.both{}'),
+]);
+const slot1 = makeSlotPair('1');
+// Chunk 2: after detaching util2 (tail of utilities while util1 survives!), insert util3 into utilities
+const tpl2 = makeHeadTpl([
+  makeEl('style', { 'data-cordis-sk': 'util3', precedence: 'UTILITIES' }, '.u3{}'),
+]);
+// Chunk 3: after detaching ALL nodes of 'components' (compTail), insert new compNew
+const tpl3 = makeHeadTpl([
+  makeEl('style', { 'data-cordis-sk': 'compNew', precedence: 'components' }, '.cn{}'),
+]);
+
+const byIdMap = new Map([
+  ['cordis-head-0', tpl0],
+  ['cordis-head-1', tpl1],
+  ['cordis-c-1', slot1.tpl],
+  ['cordis-s-1', slot1.marker],
+  ['cordis-head-2', tpl2],
+  ['cordis-head-3', tpl3],
+]);
+class Document {}
+Object.defineProperties(Document.prototype, {
+  head: { get() { return head; } },
+  body: { get() { return null; } },
+  documentElement: { get() { return null; } },
+  activeElement: { get() { return null; } },
+  currentScript: { get() { return null; } },
+});
+Document.prototype.getElementById = (id) => byIdMap.get(id) || null;
+Document.prototype.createElement = (tag) => makeEl(tag);
+const sandbox = { console, Object, Document, document: new Document(), setTimeout: (fn) => fn() };
+sandbox.window = sandbox;
+vm.runInNewContext(swapJs, sandbox);
+
+sandbox.$cordisRC(0);
+// Detach compHead while compTail stays attached
+detachFromHead(compHead);
+sandbox.$cordisRC(1);
+assert.equal(slot1.marker.isReplaced(), true, 'Suspense placeholder must swap cleanly when bucket head is detached');
+
+// Detach util2 (tail) while util1 stays attached
+detachFromHead(util2);
+sandbox.$cordisRC(2);
+
+// Detach compTail (emptying components bucket completely)
+detachFromHead(compTail);
+sandbox.$cordisRC(3);
+
+const order = headChildren.map((el) => el.getAttribute('data-cordis-sk') || el.getAttribute('href') || el.getAttribute('name') || el.tagName);
+assert.deepEqual(order, [
+  'bothPrec',   // rank 0: data-cordis-p=" reset " overrides precedence="high"
+  '/base.css',  // rank 1: precedence=" base " trimmed -> base, inserted before surviving compTail
+  'compNew',    // rank 5: re-created after components bucket was emptied, between base and utilities
+  'util1',      // rank 6: surviving head of utilities
+  'util3',      // rank 6: inserted right after util1 after util2 tail was detached
+  'init',       // unbucketed meta
+  'badPrec',    // invalid precedence -> unbucketed (appended)
+  'longPrec',   // 65-byte precedence -> unbucketed (appended)
+]);
+"#;
+  run_node_vm(DETACHED_AND_PREC_VM_JS, &[("CORDIS_SWAP_JS", swap_js)]);
 }

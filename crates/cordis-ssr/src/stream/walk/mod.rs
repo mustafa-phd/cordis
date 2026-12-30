@@ -319,13 +319,19 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
               write_attr(o, "data-cordis-sk", v);
               return prefix_len.saturating_add(o.len()) <= self.budget.limit || self.budget.check_bytes(prefix_len.saturating_add(o.len()));
             }
-            if (is_style || is_link) && n.len() == 13 && n.eq_ignore_ascii_case("data-cordis-p") {
+            if (is_style || is_link)
+              && let Some(attr_name) = match n.len() {
+                13 if n.eq_ignore_ascii_case("data-cordis-p") => Some("data-cordis-p"),
+                10 if n.eq_ignore_ascii_case("precedence") => Some("precedence"),
+                _ => None,
+              }
+            {
               let Some(p) = sanitize_precedence(v) else { return true };
-              let min_end = prefix_len.saturating_add(o.len()).saturating_add(17).saturating_add(p.len());
+              let min_end = prefix_len.saturating_add(o.len()).saturating_add(attr_name.len() + 4).saturating_add(p.len());
               if min_end > self.budget.limit && !self.budget.check_bytes(min_end) {
                 return false;
               }
-              write_attr(o, "data-cordis-p", p);
+              write_attr(o, attr_name, p);
               return prefix_len.saturating_add(o.len()) <= self.budget.limit || self.budget.check_bytes(prefix_len.saturating_add(o.len()));
             }
             write_one_elem_attr::<true>(n, v, o, prefix_len, self.budget)

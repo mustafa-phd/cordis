@@ -30,6 +30,7 @@ impl HeadElement {
     match self {
       Self::Link { rel, href } => format_link_header(href, rel, None, None),
       Self::Preload { href, as_type, crossorigin } => format_link_header(href, "preload", Some(as_type), crossorigin.as_deref()),
+      Self::Stylesheet { href, .. } => format_link_header(href, "stylesheet", None, None),
       _ => None,
     }
   }
