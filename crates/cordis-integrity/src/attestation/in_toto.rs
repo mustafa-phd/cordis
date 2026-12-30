@@ -8,7 +8,6 @@ use crate::codec::decode_hex_array;
 use crate::error::{IntegrityError, check_bounded_str, check_digest, check_limit, ser_err};
 use crate::fxhash::FxHashSet;
 use crate::hash::{Blake3Hash, blake3_hash};
-use serde::ser::SerializeStruct as _;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -36,34 +35,15 @@ pub struct ResourceDescriptor {
   pub annotations: Option<BTreeMap<String, AttestationValue>>,
 }
 
-impl Serialize for ResourceDescriptor {
-  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-    let hr = serializer.is_human_readable();
-    let mut st = serializer.serialize_struct("ResourceDescriptor", 7)?;
-    if !hr || self.name.is_some() {
-      st.serialize_field("name", &self.name)?;
-    }
-    if !hr || self.uri.is_some() {
-      st.serialize_field("uri", &self.uri)?;
-    }
-    if !hr || !self.digest.is_empty() {
-      st.serialize_field("digest", &self.digest)?;
-    }
-    if !hr || self.download_location.is_some() {
-      st.serialize_field("downloadLocation", &self.download_location)?;
-    }
-    if !hr || self.media_type.is_some() {
-      st.serialize_field("mediaType", &self.media_type)?;
-    }
-    if !hr || self.content.is_some() {
-      st.serialize_field("content", &self.content)?;
-    }
-    if !hr || self.annotations.is_some() {
-      st.serialize_field("annotations", &self.annotations)?;
-    }
-    st.end()
-  }
-}
+impl_dual_format_serialize!(ResourceDescriptor, 7, {
+  name => "name" if is_some,
+  uri => "uri" if is_some,
+  digest => "digest" if not_empty,
+  download_location => "downloadLocation" if is_some,
+  media_type => "mediaType" if is_some,
+  content => "content" if is_some,
+  annotations => "annotations" if is_some,
+});
 
 impl ResourceDescriptor {
   pub fn with_blake3(name: impl Into<String>, digest: Blake3Hash) -> Self {

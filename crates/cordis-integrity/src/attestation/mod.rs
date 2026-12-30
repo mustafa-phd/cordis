@@ -2,6 +2,33 @@
 //! SLSA Provenance v1.0 supply-chain attestation primitives backed by ML-DSA-65
 //! and [`TrustStore`].
 
+macro_rules! impl_dual_format_serialize {
+  (@field $self:ident, $hr:ident, $st:ident, $field:ident => $wire:literal) => {
+    $st.serialize_field($wire, &$self.$field)?;
+  };
+  (@field $self:ident, $hr:ident, $st:ident, $field:ident => $wire:literal if is_some) => {
+    if !$hr || $self.$field.is_some() {
+      $st.serialize_field($wire, &$self.$field)?;
+    }
+  };
+  (@field $self:ident, $hr:ident, $st:ident, $field:ident => $wire:literal if not_empty) => {
+    if !$hr || !$self.$field.is_empty() {
+      $st.serialize_field($wire, &$self.$field)?;
+    }
+  };
+  ($ty:ident, $count:expr, { $($field:ident => $wire:literal $(if $cond:ident)?),+ $(,)? }) => {
+    impl serde::Serialize for $ty {
+      fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct as _;
+        let hr = serializer.is_human_readable();
+        let mut st = serializer.serialize_struct(stringify!($ty), $count)?;
+        $(impl_dual_format_serialize!(@field self, hr, st, $field => $wire $(if $cond)?);)+
+        st.end()
+      }
+    }
+  };
+}
+
 mod dsse;
 mod in_toto;
 mod slsa;

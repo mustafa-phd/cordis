@@ -50,6 +50,18 @@ impl ActiveHashTile {
     self.prefix_digest = advance_hash_prefix_digest(prior_digest, &hash);
     prior_digest
   }
+  fn resolve(store: &dyn MerkleTileStore, cached: Option<Self>, level: u8, tile_idx: u64, off: usize) -> Result<Self, IntegrityError> {
+    match cached {
+      Some(t) => Ok(t),
+      None if off == 0 => Ok(Self::new(tile_idx)),
+      None => Ok(Self::from_existing(
+        tile_idx,
+        store
+          .read_tile(level, tile_idx, off)?
+          .ok_or_else(|| IntegrityError::Io { path: format_tile_path("", level, tile_idx, off).unwrap_or_default(), message: "missing partial tile in attached tile store".into() })?,
+      )),
+    }
+  }
 }
 #[derive(Clone)]
 struct ActiveDataTile {
@@ -90,6 +102,13 @@ impl ActiveDataTile {
   }
   fn encoded_entry(&self, prev_end: usize) -> &[u8] {
     &self.payload[2 + prev_end..]
+  }
+  fn resolve(store: &dyn MerkleTileStore, cached: Option<Self>, data_idx: u64, data_off: usize) -> Result<Option<Self>, IntegrityError> {
+    match cached {
+      Some(d) => Ok(Some(d)),
+      None if data_off == 0 => Ok(Some(Self::new(data_idx))),
+      None => store.read_data_tile(data_idx, data_off)?.map(|entries| Self::from_existing(data_idx, entries)).transpose(),
+    }
   }
 }
 #[derive(Clone, Default)]
@@ -143,28 +162,16 @@ impl LedgerTileStore {
         let (mut prepared, mut prepared_len, mut prepared_data) = ([const { None::<(u8, usize, Blake3Hash, Blake3Hash, ActiveHashTile)> }; 8], 0usize, None::<(ActiveDataTile, usize, Blake3Hash)>);
         let res = (|| -> Result<(), IntegrityError> {
           let (data_idx, data_off) = (seq >> 8, (seq & 0xFF) as usize);
-          let maybe_data = match active_data.take_if(|d| d.index == data_idx && d.entries.len() == data_off) {
-            Some(d) => Some(d),
-            None if data_off == 0 => Some(ActiveDataTile::new(data_idx)),
-            None => store.read_data_tile(data_idx, data_off)?.map(|entries| ActiveDataTile::from_existing(data_idx, entries)).transpose()?,
-          };
-          if let Some(mut data) = maybe_data {
+          let cached_data = active_data.take_if(|d| d.index == data_idx && d.entries.len() == data_off);
+          if let Some(mut data) = ActiveDataTile::resolve(store.as_ref(), cached_data, data_idx, data_off)? {
             let (prev_end, prior_digest) = data.push_entry(entry)?;
             prepared_data = Some((data, prev_end, prior_digest));
           }
           for level in 0..=MAX_TILE_LEVEL {
             let (global_idx, lvl) = (seq >> (8 * u32::from(level)), usize::from(level));
             let (tile_idx, off) = (global_idx >> 8, (global_idx & 0xFF) as usize);
-            let mut tile = match active.get_mut(lvl).and_then(|s| s.take_if(|t| t.index == tile_idx && t.hashes.len() == off)) {
-              Some(t) => t,
-              None if off == 0 => ActiveHashTile::new(tile_idx),
-              None => ActiveHashTile::from_existing(
-                tile_idx,
-                store
-                  .read_tile(level, tile_idx, off)?
-                  .ok_or_else(|| IntegrityError::Io { path: format_tile_path("", level, tile_idx, off).unwrap_or_default(), message: "missing partial tile in attached tile store".into() })?,
-              ),
-            };
+            let cached_hash = active.get_mut(lvl).and_then(|s| s.take_if(|t| t.index == tile_idx && t.hashes.len() == off));
+            let mut tile = ActiveHashTile::resolve(store.as_ref(), cached_hash, level, tile_idx, off)?;
             let appended_hash = cur;
             let prior_digest = tile.push(appended_hash);
             let done = tile.hashes.len() == TILE_WIDTH;
@@ -220,12 +227,8 @@ impl LedgerTileStore {
             for (entry, leaf_hash) in batch {
               let (seq, mut cur) = (entry.seq, *leaf_hash);
               let (data_idx, data_off) = (seq >> 8, (seq & 0xFF) as usize);
-              let maybe_data = match cur_data.take_if(|d| d.index == data_idx && d.entries.len() == data_off).or_else(|| active_data.take_if(|d| d.index == data_idx && d.entries.len() == data_off)) {
-                Some(d) => Some(d),
-                None if data_off == 0 => Some(ActiveDataTile::new(data_idx)),
-                None => store.read_data_tile(data_idx, data_off)?.map(|entries| ActiveDataTile::from_existing(data_idx, entries)).transpose()?,
-              };
-              if let Some(mut data) = maybe_data {
+              let cached_data = cur_data.take_if(|d| d.index == data_idx && d.entries.len() == data_off).or_else(|| active_data.take_if(|d| d.index == data_idx && d.entries.len() == data_off));
+              if let Some(mut data) = ActiveDataTile::resolve(store.as_ref(), cached_data, data_idx, data_off)? {
                 data.push_entry(entry)?;
                 if data.entries.len() == TILE_WIDTH {
                   full_data.push(data);
@@ -236,19 +239,9 @@ impl LedgerTileStore {
               for level in 0..=MAX_TILE_LEVEL {
                 let (global_idx, lvl) = (seq >> (8 * u32::from(level)), usize::from(level));
                 let (tile_idx, off) = (global_idx >> 8, (global_idx & 0xFF) as usize);
-                let mut tile = match cur_hashes[lvl]
-                  .take_if(|t| t.index == tile_idx && t.hashes.len() == off)
-                  .or_else(|| active.get_mut(lvl).and_then(|s| s.take_if(|t| t.index == tile_idx && t.hashes.len() == off)))
-                {
-                  Some(t) => t,
-                  None if off == 0 => ActiveHashTile::new(tile_idx),
-                  None => ActiveHashTile::from_existing(
-                    tile_idx,
-                    store
-                      .read_tile(level, tile_idx, off)?
-                      .ok_or_else(|| IntegrityError::Io { path: format_tile_path("", level, tile_idx, off).unwrap_or_default(), message: "missing partial tile in attached tile store".into() })?,
-                  ),
-                };
+                let cached_hash =
+                  cur_hashes[lvl].take_if(|t| t.index == tile_idx && t.hashes.len() == off).or_else(|| active.get_mut(lvl).and_then(|s| s.take_if(|t| t.index == tile_idx && t.hashes.len() == off)));
+                let mut tile = ActiveHashTile::resolve(store.as_ref(), cached_hash, level, tile_idx, off)?;
                 touched_levels |= 1u8 << level;
                 tile.push(cur);
                 let done = tile.hashes.len() == TILE_WIDTH;

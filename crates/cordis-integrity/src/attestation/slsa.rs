@@ -6,7 +6,6 @@ use super::{
 use crate::error::{IntegrityError, check_bounded_str, check_limit, ser_err};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::hash::constant_time_eq_bytes;
-use serde::ser::SerializeStruct as _;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -114,21 +113,12 @@ pub struct SlsaBuildDefinition {
   pub resolved_dependencies: Vec<ResourceDescriptor>,
 }
 
-impl Serialize for SlsaBuildDefinition {
-  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-    let hr = serializer.is_human_readable();
-    let mut st = serializer.serialize_struct("SlsaBuildDefinition", 4)?;
-    st.serialize_field("buildType", &self.build_type)?;
-    st.serialize_field("externalParameters", &self.external_parameters)?;
-    if !hr || self.internal_parameters.is_some() {
-      st.serialize_field("internalParameters", &self.internal_parameters)?;
-    }
-    if !hr || !self.resolved_dependencies.is_empty() {
-      st.serialize_field("resolvedDependencies", &self.resolved_dependencies)?;
-    }
-    st.end()
-  }
-}
+impl_dual_format_serialize!(SlsaBuildDefinition, 4, {
+  build_type => "buildType",
+  external_parameters => "externalParameters",
+  internal_parameters => "internalParameters" if is_some,
+  resolved_dependencies => "resolvedDependencies" if not_empty,
+});
 
 /// SLSA Provenance v1.0 `runDetails.builder`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -141,20 +131,11 @@ pub struct SlsaBuilder {
   pub builder_dependencies: Vec<ResourceDescriptor>,
 }
 
-impl Serialize for SlsaBuilder {
-  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-    let hr = serializer.is_human_readable();
-    let mut st = serializer.serialize_struct("SlsaBuilder", 3)?;
-    st.serialize_field("id", &self.id)?;
-    if !hr || !self.version.is_empty() {
-      st.serialize_field("version", &self.version)?;
-    }
-    if !hr || !self.builder_dependencies.is_empty() {
-      st.serialize_field("builderDependencies", &self.builder_dependencies)?;
-    }
-    st.end()
-  }
-}
+impl_dual_format_serialize!(SlsaBuilder, 3, {
+  id => "id",
+  version => "version" if not_empty,
+  builder_dependencies => "builderDependencies" if not_empty,
+});
 
 /// SLSA Provenance v1.0 `runDetails.metadata`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -165,22 +146,11 @@ pub struct SlsaBuildMetadata {
   pub finished_on: Option<String>,
 }
 
-impl Serialize for SlsaBuildMetadata {
-  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-    let hr = serializer.is_human_readable();
-    let mut st = serializer.serialize_struct("SlsaBuildMetadata", 3)?;
-    if !hr || self.invocation_id.is_some() {
-      st.serialize_field("invocationId", &self.invocation_id)?;
-    }
-    if !hr || self.started_on.is_some() {
-      st.serialize_field("startedOn", &self.started_on)?;
-    }
-    if !hr || self.finished_on.is_some() {
-      st.serialize_field("finishedOn", &self.finished_on)?;
-    }
-    st.end()
-  }
-}
+impl_dual_format_serialize!(SlsaBuildMetadata, 3, {
+  invocation_id => "invocationId" if is_some,
+  started_on => "startedOn" if is_some,
+  finished_on => "finishedOn" if is_some,
+});
 
 /// SLSA Provenance v1.0 `runDetails`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -193,20 +163,11 @@ pub struct SlsaRunDetails {
   pub byproducts: Vec<ResourceDescriptor>,
 }
 
-impl Serialize for SlsaRunDetails {
-  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-    let hr = serializer.is_human_readable();
-    let mut st = serializer.serialize_struct("SlsaRunDetails", 3)?;
-    st.serialize_field("builder", &self.builder)?;
-    if !hr || self.metadata.is_some() {
-      st.serialize_field("metadata", &self.metadata)?;
-    }
-    if !hr || !self.byproducts.is_empty() {
-      st.serialize_field("byproducts", &self.byproducts)?;
-    }
-    st.end()
-  }
-}
+impl_dual_format_serialize!(SlsaRunDetails, 3, {
+  builder => "builder",
+  metadata => "metadata" if is_some,
+  byproducts => "byproducts" if not_empty,
+});
 
 /// SLSA Provenance v1.0 predicate (`https://slsa.dev/provenance/v1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

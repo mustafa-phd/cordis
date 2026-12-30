@@ -90,9 +90,6 @@ impl<'de> WireCursor<'de> {
   pub const fn is_empty(&self) -> bool {
     self.bytes.is_empty()
   }
-  pub fn set_remaining(&mut self, bytes: &'de [u8]) {
-    self.bytes = bytes;
-  }
   pub fn peek(&self) -> Option<u8> {
     self.bytes.first().copied()
   }
