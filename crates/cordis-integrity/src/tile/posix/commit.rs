@@ -14,7 +14,10 @@ impl PosixTileStore {
   }
   pub(super) fn prune_superseded_partials_in(&self, pdir: &Path, width: usize) {
     let _ = self.root.with_dir(pdir, false, |c| {
-      let is_stale = |n: &OsStr| parse_partial_width(n).is_some_and(|w| w < width) || (width == TILE_WIDTH && (n == OsStr::new(WAL_FILE_NAME) || n.to_str().is_some_and(|s| s.starts_with(".tmp."))));
+      let is_stale = |n: &OsStr| {
+        n.to_str().and_then(|s| parse_partial_width_bytes(s.as_bytes())).is_some_and(|w| w < width)
+          || (width == TILE_WIDTH && (n == OsStr::new(WAL_FILE_NAME) || n.to_str().is_some_and(|s| s.starts_with(".tmp."))))
+      };
       c.entries().into_iter().flatten().flatten().map(|e| e.file_name()).filter(|n| is_stale(n)).for_each(|n| _ = c.remove_file(Path::new(&n)));
       Ok(())
     });
