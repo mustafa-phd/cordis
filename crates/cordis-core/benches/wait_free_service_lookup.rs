@@ -623,8 +623,33 @@ fn main() {
   }
   let intercept_hit_ns = t_int_hit.elapsed().as_nanos() as f64 / ST_ITERS as f64;
 
+  // Decorated eager service lookup (2 stacked decorators composed eagerly into wait-free slot)
+  struct DecoratedBenchService {
+    version: u64,
+  }
+  impl Service for DecoratedBenchService {
+    const NAME: &'static str = "bench-decorated-service";
+    type Metadata = ();
+  }
+  let _d_dec_base = root.provide(Arc::new(DecoratedBenchService { version: 7 })).unwrap();
+  let _d_dec_1 = root.decorate_priority::<DecoratedBenchService, _>(-1, |s, _| Ok(Arc::new(DecoratedBenchService { version: s.version + 1 }))).unwrap();
+  let _d_dec_2 = root.decorate_priority::<DecoratedBenchService, _>(1, |s, _| Ok(Arc::new(DecoratedBenchService { version: s.version * 2 }))).unwrap();
+  assert_eq!(root.service::<DecoratedBenchService>().unwrap().version, 16);
+  let t_dec_owned = Instant::now();
+  for _ in 0..ST_ITERS {
+    let svc = root.service::<DecoratedBenchService>().unwrap();
+    black_box(svc.version);
+  }
+  let st_dec_owned_ns = t_dec_owned.elapsed().as_nanos() as f64 / ST_ITERS as f64;
+  let t_dec_borr = Instant::now();
+  for _ in 0..ST_ITERS {
+    let v = root.with_service::<DecoratedBenchService, _>(|s| s.version).unwrap();
+    black_box(v);
+  }
+  let st_dec_borr_ns = t_dec_borr.elapsed().as_nanos() as f64 / ST_ITERS as f64;
+
   eprintln!(
-    "wait-free lookup benchmark:\n  1T root (owned):         {st_root_ns:.2} ns/call ({:.2} Mops/s)\n  1T depth-64 iso (owned): {st_iso64_ns:.2} ns/call ({:.2} Mops/s) [100k: {st_iso64_100k_ms:.3} ms]\n  1T child (owned):        {st_child_ns:.2} ns/call ({:.2} Mops/s)\n  1T iso child (owned):    {st_iso_child_ns:.2} ns/call ({:.2} Mops/s)\n  8T root (owned):         {mt_root_ns:.2} ns/call ({mt_root_mops:.2} Mops/s)\n  8T child (owned):        {mt_child_ns:.2} ns/call ({mt_child_mops:.2} Mops/s)\n  1T root (borrowed):      {st_b_root_ns:.2} ns/call ({st_b_root_mops:.2} Mops/s)\n  1T depth-64 iso (borr):  {st_b_iso64_ns:.2} ns/call ({st_b_iso64_mops:.2} Mops/s)\n  1T child (borrowed):     {st_b_child_ns:.2} ns/call ({st_b_child_mops:.2} Mops/s)\n  1T iso child (borrowed): {st_b_iso_child_ns:.2} ns/call ({:.2} Mops/s)\n  8T root (borrowed):      {mt_b_root_ns:.2} ns/call ({mt_b_root_mops:.2} Mops/s) [{:.2}x]\n  8T depth-64 iso (borr):  {mt_b_iso64_ns:.2} ns/call ({mt_b_iso64_mops:.2} Mops/s) [{:.2}x]\n  8T child (borrowed):     {mt_b_child_ns:.2} ns/call ({mt_b_child_mops:.2} Mops/s) [{:.2}x]\n  1T emit (1-listener):    {st_emit_ns:.2} ns/call ({st_emit_mops:.2} Mops/s) [100k: {:.3} ms]\n  8T emit (1-listener):    {mt_emit_ns:.2} ns/call ({mt_emit_mops:.2} Mops/s) [{:.2}x]\n  1T emit (50-listener):   {emit_50_10k_ms:.3} ms / 10k emits\n  1T emit_mut (2-list):    {emit_mut_ns:.2} ns/call ({emit_mut_mops:.2} Mops/s)\n  1T emit_mut_async (2-l): {emit_mut_async_ns:.2} ns/call ({emit_mut_async_mops:.2} Mops/s)\n  1T emit_mut_async (pw):  {emit_mut_async_post_wild_ns:.2} ns/call ({emit_mut_async_post_wild_mops:.2} Mops/s)\n  1T emit_async (2-list):  {emit_async_ns:.2} ns/call ({emit_async_mops:.2} Mops/s)\n  1T cascade_async (3-l):  {cascade_async_ns:.2} ns/call ({cascade_async_mops:.2} Mops/s)\n  1k wild refresh churn:   {wild_refresh_ms:.3} ms\n  10k listener reg+disp:   {reg_10k_ms:.3} ms\n  1T intercept miss (64u): {intercept_miss_ns:.2} ns/call ({:.2} Mops/s)\n  1T intercept hit  (64u): {intercept_hit_ns:.2} ns/call ({:.2} Mops/s)\n  4T emit w/ topic churn:  {churn_emit_ms:.3} ms / 1M emits\n  1024-svc bulk lifecycle: {bulk_ms:.3} ms\n  500-fibers lifecycle:    {fibers_500_ms:.3} ms\n  8T child w/ svc writes:  {mt_sw_mops:.2} Mops/s",
+    "wait-free lookup benchmark:\n  1T root (owned):         {st_root_ns:.2} ns/call ({:.2} Mops/s)\n  1T depth-64 iso (owned): {st_iso64_ns:.2} ns/call ({:.2} Mops/s) [100k: {st_iso64_100k_ms:.3} ms]\n  1T child (owned):        {st_child_ns:.2} ns/call ({:.2} Mops/s)\n  1T iso child (owned):    {st_iso_child_ns:.2} ns/call ({:.2} Mops/s)\n  8T root (owned):         {mt_root_ns:.2} ns/call ({mt_root_mops:.2} Mops/s)\n  8T child (owned):        {mt_child_ns:.2} ns/call ({mt_child_mops:.2} Mops/s)\n  1T root (borrowed):      {st_b_root_ns:.2} ns/call ({st_b_root_mops:.2} Mops/s)\n  1T depth-64 iso (borr):  {st_b_iso64_ns:.2} ns/call ({st_b_iso64_mops:.2} Mops/s)\n  1T child (borrowed):     {st_b_child_ns:.2} ns/call ({st_b_child_mops:.2} Mops/s)\n  1T iso child (borrowed): {st_b_iso_child_ns:.2} ns/call ({:.2} Mops/s)\n  8T root (borrowed):      {mt_b_root_ns:.2} ns/call ({mt_b_root_mops:.2} Mops/s) [{:.2}x]\n  8T depth-64 iso (borr):  {mt_b_iso64_ns:.2} ns/call ({mt_b_iso64_mops:.2} Mops/s) [{:.2}x]\n  8T child (borrowed):     {mt_b_child_ns:.2} ns/call ({mt_b_child_mops:.2} Mops/s) [{:.2}x]\n  1T decorated (owned):    {st_dec_owned_ns:.2} ns/call ({:.2} Mops/s)\n  1T decorated (borrowed): {st_dec_borr_ns:.2} ns/call ({:.2} Mops/s)\n  1T emit (1-listener):    {st_emit_ns:.2} ns/call ({st_emit_mops:.2} Mops/s) [100k: {:.3} ms]\n  8T emit (1-listener):    {mt_emit_ns:.2} ns/call ({mt_emit_mops:.2} Mops/s) [{:.2}x]\n  1T emit (50-listener):   {emit_50_10k_ms:.3} ms / 10k emits\n  1T emit_mut (2-list):    {emit_mut_ns:.2} ns/call ({emit_mut_mops:.2} Mops/s)\n  1T emit_mut_async (2-l): {emit_mut_async_ns:.2} ns/call ({emit_mut_async_mops:.2} Mops/s)\n  1T emit_mut_async (pw):  {emit_mut_async_post_wild_ns:.2} ns/call ({emit_mut_async_post_wild_mops:.2} Mops/s)\n  1T emit_async (2-list):  {emit_async_ns:.2} ns/call ({emit_async_mops:.2} Mops/s)\n  1T cascade_async (3-l):  {cascade_async_ns:.2} ns/call ({cascade_async_mops:.2} Mops/s)\n  1k wild refresh churn:   {wild_refresh_ms:.3} ms\n  10k listener reg+disp:   {reg_10k_ms:.3} ms\n  1T intercept miss (64u): {intercept_miss_ns:.2} ns/call ({:.2} Mops/s)\n  1T intercept hit  (64u): {intercept_hit_ns:.2} ns/call ({:.2} Mops/s)\n  4T emit w/ topic churn:  {churn_emit_ms:.3} ms / 1M emits\n  1024-svc bulk lifecycle: {bulk_ms:.3} ms\n  500-fibers lifecycle:    {fibers_500_ms:.3} ms\n  8T child w/ svc writes:  {mt_sw_mops:.2} Mops/s",
     1e3 / st_root_ns,
     1e3 / st_iso64_ns,
     1e3 / st_child_ns,
@@ -633,6 +658,8 @@ fn main() {
     mt_b_root_mops / st_b_root_mops,
     mt_b_iso64_mops / st_b_iso64_mops,
     mt_b_child_mops / st_b_child_mops,
+    1e3 / st_dec_owned_ns,
+    1e3 / st_dec_borr_ns,
     st_emit_ns * 100_000.0 / 1e6,
     mt_emit_mops / st_emit_mops,
     1e3 / intercept_miss_ns,

@@ -19,6 +19,12 @@ pub struct ServiceTarget {
   pub realm: RealmId,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ServiceDecoratorInfo {
+  pub fiber_id: u64,
+  pub priority: i32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceInfo {
   pub name: String,
@@ -28,6 +34,7 @@ pub struct ServiceInfo {
   pub alias_target: Option<ServiceTarget>,
   pub aliases: Vec<ServiceTarget>,
   pub contenders: Vec<u64>,
+  pub decorators: Vec<ServiceDecoratorInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

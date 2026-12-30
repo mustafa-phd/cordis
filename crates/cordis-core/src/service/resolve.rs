@@ -119,8 +119,8 @@ impl ServiceRegistryInner {
     match data {
       SlotData::Eager(v) => Ok(Some(v)),
       SlotData::Lazy(lazy) => self.materialize_slot(binding, &lazy).map(Some),
-      SlotData::Transient(transient) => transient.create().map(Some),
-      SlotData::Scoped(scoped) => scoped.get_or_init_scoped(ctx, &self.lazy_coord).map(Some),
+      SlotData::Transient(transient) => self.apply_decorators(&binding.name, binding.realm, transient.create()?).map(Some),
+      SlotData::Scoped(scoped) => self.apply_decorators(&binding.name, binding.realm, scoped.get_or_init_scoped(ctx, &self.lazy_coord)?).map(Some),
       SlotData::AsyncLazy(_) | SlotData::AsyncTransient(_) | SlotData::AsyncScoped(_) => Err(CoreError::AsyncResolutionRequired(binding.name.as_ref().to_owned())),
       SlotData::Alias { .. } => Ok(None),
     }
@@ -128,8 +128,8 @@ impl ServiceRegistryInner {
   async fn materialize_data_async(&self, ctx: &Context, binding: &Arc<ServiceBinding>, data: SlotData) -> Result<Option<AnyArc>, CoreError> {
     match data {
       SlotData::AsyncLazy(lazy) => self.materialize_async_slot(binding, &lazy).await.map(Some),
-      SlotData::AsyncTransient(transient) => transient.create_async().await.map(Some),
-      SlotData::AsyncScoped(scoped) => scoped.get_or_init_scoped_async(ctx, &self.async_coord).await.map(Some),
+      SlotData::AsyncTransient(transient) => self.apply_decorators(&binding.name, binding.realm, transient.create_async().await?).map(Some),
+      SlotData::AsyncScoped(scoped) => self.apply_decorators(&binding.name, binding.realm, scoped.get_or_init_scoped_async(ctx, &self.async_coord).await?).map(Some),
       sync => self.materialize_data(ctx, binding, sync),
     }
   }
@@ -301,35 +301,48 @@ impl ServiceRegistryInner {
     self.resolve_slot_hashed_async::<S>(ctx, name, name_hash, None, None).await
   }
   #[cold]
-  fn promote_lazy_slot(&self, binding: &Arc<ServiceBinding>, val: &AnyArc) {
+  fn promote_lazy_slot(&self, binding: &Arc<ServiceBinding>, val: &AnyArc) -> Result<AnyArc, CoreError> {
     let si = self.shard_idx(binding.name_hash, binding.realm);
-    let old = {
+    let (promoted, out, old) = loop {
+      let (published, dec_ver) = if self.decorators.get().is_some() { self.compose_for_slot(&binding.name, binding.realm, Arc::clone(val))? } else { (Arc::clone(val), 0) };
       let (_w, cur) = (lock(&self.shard_locks[si]), self.by_name[si].load());
-      cur.get(&binding.name, binding.realm).and_then(|c| c.load_full()).filter(|e| e.binding.id == binding.id && matches!(e.data, SlotData::Lazy(_) | SlotData::AsyncLazy(_))).map(|e| {
-        let old_val = {
-          let mut bv = write(&binding.val);
-          matches!(bv.0, SlotData::Lazy(_) | SlotData::AsyncLazy(_)).then(|| std::mem::replace(&mut bv.0, SlotData::Eager(Arc::clone(val))))
-        };
-        (old_val, self.write_slot(si, &cur, &binding.name, binding.realm, e.typed_key, Arc::new(SlotEntry { data: SlotData::Eager(Arc::clone(val)), ..(*e).clone() })))
-      })
+      let Some(e) = cur.get(&binding.name, binding.realm).and_then(|c| c.load_full()).filter(|e| e.binding.id == binding.id) else {
+        break (false, published, None);
+      };
+      match &e.data {
+        SlotData::Lazy(_) | SlotData::AsyncLazy(_) => {
+          if self.decorator_version(&binding.name, binding.realm) != dec_ver {
+            continue;
+          }
+          let old_val = {
+            let mut bv = write(&binding.val);
+            matches!(bv.0, SlotData::Lazy(_) | SlotData::AsyncLazy(_)).then(|| {
+              binding.base_ver.fetch_add(1, Ordering::Release);
+              std::mem::replace(&mut bv.0, SlotData::Eager(Arc::clone(val)))
+            })
+          };
+          let written = self.write_slot(si, &cur, &binding.name, binding.realm, e.typed_key, Arc::new(SlotEntry { data: SlotData::Eager(Arc::clone(&published)), ..(*e).clone() }));
+          break (true, published, Some((old_val, written)));
+        }
+        SlotData::Eager(existing) => break (false, Arc::clone(existing), None),
+        _ => break (false, published, None),
+      }
     };
-    let promoted = old.is_some();
     drop(old);
     if promoted && binding.ctx.fiber().is_ready() {
       self.notify_service_change(&binding.ctx, &binding.name, binding.realm);
     }
+    Ok(out)
   }
   #[cold]
   fn materialize_slot(&self, binding: &Arc<ServiceBinding>, lazy: &LazySlot<LazyFactoryFn>) -> Result<AnyArc, CoreError> {
     let val = lazy.get_or_init(&self.lazy_coord)?;
-    self.promote_lazy_slot(binding, &val);
-    Ok(val)
+    self.promote_lazy_slot(binding, &val)
   }
   #[cold]
   async fn materialize_async_slot(&self, binding: &Arc<ServiceBinding>, lazy: &LazySlot<AsyncFactoryFn>) -> Result<AnyArc, CoreError> {
     let val = lazy.get_or_init_async(&self.async_coord).await?;
-    self.promote_lazy_slot(binding, &val);
-    Ok(val)
+    self.promote_lazy_slot(binding, &val)
   }
   #[inline]
   fn populate_tls_cache(&self, ctx: &Context, l: &SlotLookup<'_>, tid: TypeId, shard_idx: usize, fast_weak: Option<(u64, Weak<dyn Any + Send + Sync>, usize, bool)>) {
@@ -500,7 +513,12 @@ impl ServiceRegistryInner {
       return Ok(res);
     }
     let (bound, slot, checks) = Self::resolve_bound_dep(af.as_ref(), name, realm)?;
-    let val = Self::verify_checks_and_return(&checks, self.materialize_data(ctx, &bound, slot)?, ctx, name)?.ok_or_else(miss)?;
+    let is_eager = matches!(slot, SlotData::Eager(_));
+    let raw = match self.materialize_data(ctx, &bound, slot)? {
+      Some(v) if is_eager => Some(self.apply_decorators(&bound.name, bound.realm, v)?),
+      other => other,
+    };
+    let val = Self::verify_checks_and_return(&checks, raw, ctx, name)?.ok_or_else(miss)?;
     f.ok_or_else(miss)?(&val, None)
   }
   fn load_async_slot_target(&self, ctx: &Context, si: usize, name: &str, realm: RealmId) -> Result<Option<AsyncSlotTarget>, CoreError> {
@@ -538,7 +556,12 @@ impl ServiceRegistryInner {
       return to_scoped(&val, chk);
     }
     let (bound, slot, checks) = Self::resolve_bound_dep(af_opt.as_ref(), name, realm)?;
-    let val = Self::verify_checks_and_return(&checks, self.materialize_data_async(ctx, &bound, slot).await?, ctx, name)?.ok_or_else(miss)?;
+    let is_eager = matches!(slot, SlotData::Eager(_));
+    let raw = match self.materialize_data_async(ctx, &bound, slot).await? {
+      Some(v) if is_eager => Some(self.apply_decorators(&bound.name, bound.realm, v)?),
+      other => other,
+    };
+    let val = Self::verify_checks_and_return(&checks, raw, ctx, name)?.ok_or_else(miss)?;
     to_scoped(&val, None)
   }
 }
