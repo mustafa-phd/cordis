@@ -88,10 +88,11 @@ impl HubWorker {
     } else {
       None
     };
-    self.remove_os_watch(&loc.root, loc.recursive);
     if let Some(sub) = removed {
       LocalWatchHub::release_active(sub.hub_epoch, &sub.hub_released);
+      drop(sub);
     }
+    self.remove_os_watch(&loc.root, loc.recursive);
   }
 
   fn step_seeding(&mut self) {
@@ -125,8 +126,9 @@ impl HubWorker {
       };
       let os_rec = sub.os_recursive();
       if let Err(e) = self.os_watches.add(&sub.root, os_rec) {
-        w.emit_error(notify_err(e, w.url()));
         LocalWatchHub::release_active(sub.hub_epoch, &sub.hub_released);
+        drop(sub);
+        w.emit_error(notify_err(e, w.url()));
         continue;
       }
       if !sub.is_file && sub.conf.as_mut().is_none_or(|cs| cs.refresh(w.url()).is_ok()) {
@@ -134,8 +136,10 @@ impl HubWorker {
         sub.seed_slice(&w, &self.shutdown, SEED_SLICE_DIRS);
       }
       if self.shutdown.load(Ordering::Acquire) || w.is_closed() {
-        self.remove_os_watch(&sub.root, os_rec);
+        let root = sub.root.clone();
         LocalWatchHub::release_active(sub.hub_epoch, &sub.hub_released);
+        drop(sub);
+        self.remove_os_watch(&root, os_rec);
         continue;
       }
       let (id, root, more_seed) = (sub.id, sub.root.clone(), sub.has_pending_seed());
