@@ -1182,13 +1182,11 @@ async fn timer_bridge_enforces_named_owner_isolation_quotas_and_delay_bounds() {
   tokio::time::advance(Duration::from_millis(10)).await;
   tokio::time::timeout(Duration::from_secs(2), tick_fired).await.unwrap();
   let drained = tokio::time::timeout(Duration::from_secs(2), async {
-    let mut tick = tokio::time::interval(Duration::from_millis(1));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
       if rpc_empty_ok::<ListNamedTimersResponse>(&svc, &plugin_a, "list_named").await.timers.is_empty() {
         return true;
       }
-      tick.tick().await;
+      tokio::task::yield_now().await;
     }
   })
   .await
@@ -1260,8 +1258,7 @@ crate::common::mt_test!(hmr_watch_dir_attaches_template_watcher_publishes_reload
   let hmr = WasmHmr::new(ctx, WasmPluginLoader::new(WasmResourceLimits::default()).unwrap(), HmrConfig { debounce: Duration::from_millis(20), ..Default::default() });
   let mut rx = hmr.subscribe();
   let (fs, _mount) = tmp.local_fs();
-  let watcher = hmr.watch_dir(&fs, tmp.url()).unwrap();
-  crate::common::wait_watcher_ready(&watcher).await;
+  let _watcher = hmr.watch_dir_async(&fs, tmp.url()).await.unwrap();
   std::fs::write(&tpl_path, "<h1>v2</h1>").unwrap();
   let got_reload = tokio::time::timeout(Duration::from_secs(3), async {
     while let Ok(env) = rx.recv().await {
@@ -1614,13 +1611,11 @@ async fn timer_bridge_disposal_and_paused_named_timeout_cleanup_deterministic() 
   tokio::time::advance(Duration::from_millis(55)).await;
   tokio::time::timeout(Duration::from_secs(2), s2).await.unwrap();
   let removed = tokio::time::timeout(Duration::from_secs(2), async {
-    let mut tick = tokio::time::interval(Duration::from_millis(1));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
       if rpc_empty_ok::<ListNamedTimersResponse>(&svc, &WasmRpcCallerContext::host(), "list_named").await.timers.is_empty() {
         return true;
       }
-      tick.tick().await;
+      tokio::task::yield_now().await;
     }
   })
   .await

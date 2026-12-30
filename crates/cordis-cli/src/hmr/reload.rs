@@ -203,6 +203,9 @@ impl WasmHmr {
   pub(super) fn resolve_file_root(fs: &Fs, input: &PathInput) -> Option<PathBuf> {
     fs.resolve(input.clone()).ok().filter(|u| u.scheme() == "file").and_then(|u| u.to_file_path().ok())
   }
+  /// Starts watching `dir` synchronously; OS watch registration completes asynchronously in the
+  /// background, so callers that emit live file writes must await `watcher.wait_ready().await` or
+  /// prefer [`Self::watch_dir_async`].
   pub fn watch_dir(&self, fs: &Fs, dir: impl Into<PathInput>) -> Result<Arc<Watcher>, HmrError> {
     #[cfg(feature = "template")]
     self.record_watch_fs(fs);

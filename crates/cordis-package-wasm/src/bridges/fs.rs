@@ -267,6 +267,10 @@ impl WasmFsScope {
   pub fn new(fs: Fs, root_url: Url) -> Result<Self, WasmHostError> {
     Self::new_confined(fs, root_url, None, None)
   }
+  pub fn new_canonical(fs: Fs, canonical_root_url: Url) -> Result<Self, WasmHostError> {
+    let canonical_root_url = ensure_dir_url(canonical_root_url)?;
+    Self::new_confined(fs, canonical_root_url.clone(), Some(canonical_root_url), None)
+  }
   pub async fn new_async(fs: Fs, root_url: Url) -> Result<Self, WasmHostError> {
     Self::new_confined_async(fs, root_url, None).await
   }

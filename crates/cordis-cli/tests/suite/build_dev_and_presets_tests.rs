@@ -54,8 +54,8 @@ fn write_exec(path: &Path, body: &str) {
   std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 #[cfg(unix)]
-async fn poll_until(timeout: Duration, step_ms: u64, check: impl FnMut() -> bool, nudge: impl FnMut(u32)) -> bool {
-  crate::common::common_async::poll_until_with_nudge(timeout, Duration::from_millis(step_ms), check, nudge).await
+async fn wait_dir_until(dir: &Path, timeout: Duration, check: impl FnMut() -> bool) -> bool {
+  crate::common::wait_dir_change_until(dir, timeout, check).await
 }
 fn mk_dev_opts(cfg_path: &Path, dir: &Path, env: EnvLoadOptions, debounce_ms: u64) -> DevOptions {
   DevOptions {
@@ -376,7 +376,7 @@ crate::common::mt_test!(dev_reloads_cordis_yml_build_specs_without_restart, asyn
   let (tx, dev_task) = spawn_dev_cli_env(mk_dev_opts(&cfg_path, dir.path(), no_env_opts(), 40), env_res, 5).await;
   assert!(out_a.is_file());
   dir.write_config(format!("- id: dyn-b\n  name: ./dist/b.wasm\n  source: plug-b\n  build: [sh, -c, \"mkdir -p dist && cp '{}' '{}'\"]\n- id: dyn-a\n  name: ./dist/a.wasm\n  source: plug-a\n  build: [sh, -c, \"mkdir -p dist && cp '{}' '{}'\"]\n", stub.display(), out_b.display(), stub.display(), out_a.display()));
-  let built = poll_until(Duration::from_secs(5), 25, || out_b.is_file(), |_| {}).await;
+  let built = wait_dir_until(dir.path(), Duration::from_secs(5), || out_b.is_file()).await;
   let _ = tx.send(());
   assert!(dev_task.await.unwrap().unwrap() == 0 && built);
 });
@@ -485,7 +485,7 @@ crate::common::mt_test!(dev_shortcut_dispatch_rebuilds_and_quits_and_non_tty_fal
   assert!(out_a.is_file());
   std::fs::remove_file(&out_a).unwrap();
   sc_tx.send(DevShortcut::Rebuild).await.unwrap();
-  assert!(poll_until(Duration::from_secs(5), 20, || out_a.is_file(), |_| {}).await);
+  assert!(wait_dir_until(dir.path(), Duration::from_secs(5), || out_a.is_file()).await);
   sc_tx.send(DevShortcut::Quit).await.unwrap();
   assert_eq!(tokio::time::timeout(Duration::from_secs(5), dev_task).await.unwrap().unwrap().unwrap(), 0);
   let (sh_tx, sh_rx) = tokio::sync::oneshot::channel::<()>();
@@ -515,35 +515,25 @@ crate::common::mt_test!(build_watch_reloads_edited_dotenv_keys_and_preserves_pro
     build_log.display()
   );
   let cfg_path = dir.write_config(&cfg_body);
-  let (sh_tx, sh_rx) = tokio::sync::oneshot::channel::<()>();
+  let ((ready_tx, ready_rx), (sh_tx, sh_rx)) = (tokio::sync::oneshot::channel(), tokio::sync::oneshot::channel::<()>());
   let opts = BuildOptions { path: ps(&cfg_path), allow_unsigned_wasm: true, watch: true, ..Default::default() };
   let penv = BTreeMap::from([("OS_OVERRIDE".into(), "from-os".into())]);
   let task = tokio::spawn(async move {
-    run_build(&opts, BuildExec { process_env: Some(&penv), ..Default::default() }, async move {
+    run_build(&opts, BuildExec { process_env: Some(&penv), ready: Some(ready_tx), ..Default::default() }, async move {
       let _ = sh_rx.await;
     })
     .await
   });
+  tmo(6, "build watch ready", ready_rx).await.unwrap();
   let log_has = |n: &str| std::fs::read_to_string(&build_log).is_ok_and(|c| c.contains(n));
-  assert!(poll_until(Duration::from_secs(6), 25, || log_has("OUT=v1.wasm|FLAG=from-dotenv-v1|OS=from-os"), |_| {}).await && dir.join("dist/v1.wasm").is_file());
+  assert!(log_has("OUT=v1.wasm|FLAG=from-dotenv-v1|OS=from-os") && dir.join("dist/v1.wasm").is_file());
   wr(&env_path, "OUT_WASM=v2.wasm\nBUILD_FLAG=from-dotenv-v2\nOS_OVERRIDE=from-dotenv-v2\n");
-  assert!(
-    poll_until(Duration::from_secs(6), 120, || dir.join("dist/v2.wasm").is_file() && log_has("OUT=v2.wasm|FLAG=from-dotenv-v2|OS=from-os"), |s| wr(&cfg_path, format!("{cfg_body}# reload-{s}\n")))
-      .await
-  );
+  wr(&cfg_path, format!("{cfg_body}# reload-1\n"));
+  assert!(wait_dir_until(dir.path(), Duration::from_secs(6), || dir.join("dist/v2.wasm").is_file() && log_has("OUT=v2.wasm|FLAG=from-dotenv-v2|OS=from-os")).await);
   wr(&env_path, "OUT_WASM=v2.wasm\nBUILD_FLAG=from-dotenv-v3\nOS_OVERRIDE=from-dotenv-v3\n");
-  assert!(
-    poll_until(
-      Duration::from_secs(6),
-      120,
-      || log_has("OUT=v2.wasm|FLAG=from-dotenv-v3|OS=from-os"),
-      |s| {
-        wr(&cfg_path, format!("{cfg_body}# reload-{s}\n"));
-        wr(&src_file, format!("// v{s}\n"));
-      }
-    )
-    .await
-  );
+  wr(&cfg_path, format!("{cfg_body}# reload-2\n"));
+  wr(&src_file, "// v2\n");
+  assert!(wait_dir_until(dir.path(), Duration::from_secs(6), || log_has("OUT=v2.wasm|FLAG=from-dotenv-v3|OS=from-os")).await);
   let _ = sh_tx.send(());
   assert_eq!(tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap(), 0);
 });
@@ -570,26 +560,12 @@ crate::common::mt_test!(dev_watch_reloads_edited_dotenv_keys_and_preserves_proce
   let log_has = |n: &str| std::fs::read_to_string(&build_log).is_ok_and(|c| c.contains(n));
   assert!(dir.join("dist/dev_v1.wasm").is_file() && log_has("OUT=dev_v1.wasm|FLAG=dev-dotenv-v1|OS=from-os"));
   wr(&env_path, "OUT_WASM=dev_v2.wasm\nBUILD_FLAG=dev-dotenv-v2\nOS_OVERRIDE=dev-dotenv-v2\n");
-  assert!(
-    poll_until(
-      Duration::from_secs(6),
-      120,
-      || dir.join("dist/dev_v2.wasm").is_file() && log_has("OUT=dev_v2.wasm|FLAG=dev-dotenv-v2|OS=from-os"),
-      |s| wr(&cfg_path, format!("{cfg_body}# reload-dev-{s}\n"))
-    )
-    .await
-  );
+  wr(&cfg_path, format!("{cfg_body}# reload-dev-1\n"));
+  assert!(wait_dir_until(dir.path(), Duration::from_secs(6), || dir.join("dist/dev_v2.wasm").is_file() && log_has("OUT=dev_v2.wasm|FLAG=dev-dotenv-v2|OS=from-os")).await);
   wr(&env_path, "OUT_WASM=dev_v2.wasm\nBUILD_FLAG=dev-dotenv-v3\nOS_OVERRIDE=dev-dotenv-v3\n");
-  let v3 = poll_until(
-    Duration::from_secs(6),
-    120,
-    || log_has("OUT=dev_v2.wasm|FLAG=dev-dotenv-v3|OS=from-os"),
-    |s| {
-      wr(&cfg_path, format!("{cfg_body}# reload-dev-{s}\n"));
-      wr(&src_file, format!("// v{s}\n"));
-    },
-  )
-  .await;
+  wr(&cfg_path, format!("{cfg_body}# reload-dev-2\n"));
+  wr(&src_file, "// v2\n");
+  let v3 = wait_dir_until(dir.path(), Duration::from_secs(6), || log_has("OUT=dev_v2.wasm|FLAG=dev-dotenv-v3|OS=from-os")).await;
   let _ = sh_tx.send(());
   assert!(tokio::time::timeout(Duration::from_secs(5), dev_task).await.unwrap().unwrap().unwrap() == 0 && v3);
 });
@@ -599,41 +575,21 @@ async fn assert_watch_env_recovery_sequence(dir: &TestProject, cfg_body: &str, b
   let log_has = |n: &str| std::fs::read_to_string(&build_log).is_ok_and(|c| c.contains(n));
   let (fb, v2, v3) = (format!("{pfx}fallback.wasm"), format!("{pfx}v2.wasm"), format!("{pfx}v3.wasm"));
   std::fs::remove_file(&env_path).unwrap();
-  assert!(poll_until(Duration::from_secs(6), 120, || dir.join(format!("dist/{fb}")).is_file() && log_has(&format!("OUT={fb}|FLAG=unset")), |s| wr(cfg_path, format!("{cfg_body}# del-{s}\n"))).await);
+  wr(cfg_path, format!("{cfg_body}# del-1\n"));
+  assert!(wait_dir_until(dir.path(), Duration::from_secs(6), || dir.join(format!("dist/{fb}")).is_file() && log_has(&format!("OUT={fb}|FLAG=unset"))).await);
   wr(&env_path, format!("OUT_WASM={v2}\nBUILD_FLAG=restored\n"));
-  assert!(
-    poll_until(Duration::from_secs(6), 120, || dir.join(format!("dist/{v2}")).is_file() && log_has(&format!("OUT={v2}|FLAG=restored")), |s| wr(cfg_path, format!("{cfg_body}# restore-{s}\n"))).await
-  );
+  wr(cfg_path, format!("{cfg_body}# restore-1\n"));
+  assert!(wait_dir_until(dir.path(), Duration::from_secs(6), || dir.join(format!("dist/{v2}")).is_file() && log_has(&format!("OUT={v2}|FLAG=restored"))).await);
   wr(&env_path, [0xff, 0xfe, b'\n']);
-  assert!(
-    poll_until(
-      Duration::from_secs(6),
-      120,
-      || log_has(&format!("SRC=bad-utf8|OUT={v2}|FLAG=restored")),
-      |s| {
-        wr(cfg_path, format!("{cfg_body}# bad-utf8-{s}\n"));
-        wr(&src_file, "bad-utf8");
-      }
-    )
-    .await
-  );
+  wr(cfg_path, format!("{cfg_body}# bad-utf8-1\n"));
+  wr(&src_file, "bad-utf8");
+  assert!(wait_dir_until(dir.path(), Duration::from_secs(6), || log_has(&format!("SRC=bad-utf8|OUT={v2}|FLAG=restored"))).await);
   wr(cfg_path, format!("{bad_yaml}\n"));
-  assert!(
-    poll_until(
-      Duration::from_secs(6),
-      120,
-      || log_has(&format!("SRC=bad-yaml|OUT={v2}|FLAG=restored")),
-      |s| {
-        wr(cfg_path, format!("{bad_yaml} # {s}\n"));
-        wr(&src_file, "bad-yaml");
-      }
-    )
-    .await
-  );
+  wr(&src_file, "bad-yaml");
+  assert!(wait_dir_until(dir.path(), Duration::from_secs(6), || log_has(&format!("SRC=bad-yaml|OUT={v2}|FLAG=restored"))).await);
   wr(&env_path, format!("OUT_WASM={v3}\nBUILD_FLAG=recovered\n"));
-  assert!(
-    poll_until(Duration::from_secs(6), 120, || dir.join(format!("dist/{v3}")).is_file() && log_has(&format!("OUT={v3}|FLAG=recovered")), |s| wr(cfg_path, format!("{cfg_body}# ok-{s}\n"))).await
-  );
+  wr(cfg_path, format!("{cfg_body}# ok-1\n"));
+  assert!(wait_dir_until(dir.path(), Duration::from_secs(6), || dir.join(format!("dist/{v3}")).is_file() && log_has(&format!("OUT={v3}|FLAG=recovered"))).await);
 }
 #[cfg(unix)]
 crate::common::mt_test!(build_watch_recovers_from_dotenv_deletion_invalid_utf8_and_malformed_config, async {
@@ -649,16 +605,17 @@ crate::common::mt_test!(build_watch_recovers_from_dotenv_deletion_invalid_utf8_a
     build_log.display()
   );
   let cfg_path = dir.write_config(&cfg_body);
-  let (sh_tx, sh_rx) = tokio::sync::oneshot::channel::<()>();
+  let ((ready_tx, ready_rx), (sh_tx, sh_rx)) = (tokio::sync::oneshot::channel(), tokio::sync::oneshot::channel::<()>());
   let opts = BuildOptions { path: ps(&cfg_path), allow_unsigned_wasm: true, watch: true, ..Default::default() };
   let penv = BTreeMap::new();
   let task = tokio::spawn(async move {
-    run_build(&opts, BuildExec { process_env: Some(&penv), ..Default::default() }, async move {
+    run_build(&opts, BuildExec { process_env: Some(&penv), ready: Some(ready_tx), ..Default::default() }, async move {
       let _ = sh_rx.await;
     })
     .await
   });
-  assert!(poll_until(Duration::from_secs(6), 25, || std::fs::read_to_string(&build_log).is_ok_and(|c| c.contains("SRC=init|OUT=v1.wasm|FLAG=v1")), |_| {}).await);
+  tmo(6, "build watch recovery ready", ready_rx).await.unwrap();
+  assert!(wait_dir_until(dir.path(), Duration::from_secs(6), || std::fs::read_to_string(&build_log).is_ok_and(|c| c.contains("SRC=init|OUT=v1.wasm|FLAG=v1"))).await);
   assert_watch_env_recovery_sequence(&dir, &cfg_body, "builds:\n  - [unterminated", "").await;
   let _ = sh_tx.send(());
   assert_eq!(tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap(), 0);
@@ -710,23 +667,12 @@ crate::common::mt_test!(dev_preboot_failure_recovers_when_dotenv_is_restored, as
     })
     .await
   });
-  assert!(poll_until(Duration::from_secs(6), 25, || std::fs::read_to_string(&build_log).is_ok_and(|c| c.contains("PREBOOT_FAIL")), |_| {}).await && ready_rx.try_recv().is_err());
+  assert!(wait_dir_until(dir.path(), Duration::from_secs(6), || std::fs::read_to_string(&build_log).is_ok_and(|c| c.contains("PREBOOT_FAIL"))).await && ready_rx.try_recv().is_err());
   wr(&env_path, [0xff, 0xfe, b'\n']);
   wr(&cfg_path, format!("{cfg_body}# bad-utf8\n"));
   wr(&env_path, "BOOT_TOKEN=ready\n");
-  let mut seq = 0u32;
-  let booted = tokio::time::timeout(Duration::from_secs(6), async {
-    let mut tick = tokio::time::interval(Duration::from_millis(120));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-      tokio::select! {
-        res = &mut ready_rx => return res.is_ok(),
-        _ = tick.tick() => { seq += 1; wr(&cfg_path, format!("{cfg_body}# recover-{seq}\n")); }
-      }
-    }
-  })
-  .await
-  .unwrap_or(false);
+  wr(&cfg_path, format!("{cfg_body}# recover\n"));
+  let booted = tokio::time::timeout(Duration::from_secs(6), ready_rx).await.is_ok_and(|r| r.is_ok());
   assert!(booted && out_wasm.is_file() && rd(&build_log).contains("BOOT_OK=ready"));
   let _ = sh_tx.send(());
   assert_eq!(tokio::time::timeout(Duration::from_secs(5), dev_task).await.unwrap().unwrap().unwrap(), 0);
@@ -1336,12 +1282,9 @@ async fn dev_config_reload_refreshes_live_wasm_trust_store_on_sign_key_rotation(
   let (key_a_id, key_b_id) = (load_secret_key(&sk_a).unwrap().public_key().key_id(), load_secret_key(&sk_b).unwrap().public_key().key_id());
   assert_eq!(cordis_package_wasm::decode_wasm_envelope(&std::fs::read(&sig_path).unwrap()).unwrap().key_id, key_a_id);
   wr(&cfg_path, mk_cfg("./key_b.sk"));
-  let rotated = poll_until(
-    Duration::from_secs(10),
-    10,
-    || std::fs::read(&sig_path).ok().and_then(|bytes| cordis_package_wasm::decode_wasm_envelope(&bytes).ok()).is_some_and(|env| env.key_id == key_b_id),
-    |_| {},
-  )
+  let rotated = wait_dir_until(dir.path(), Duration::from_secs(10), || {
+    std::fs::read(&sig_path).ok().and_then(|bytes| cordis_package_wasm::decode_wasm_envelope(&bytes).ok()).is_some_and(|env| env.key_id == key_b_id)
+  })
   .await;
   let _ = shut_tx.send(());
   assert!(rotated && tokio::time::timeout(Duration::from_secs(10), dev_handle).await.unwrap().unwrap().unwrap() == 0);
@@ -1571,20 +1514,10 @@ crate::common::mt_test!(run_build_watch_loop_rebuilds_non_rust_plugin_on_watched
     .await
   });
   let count = || std::fs::read(&count_file).map(|b| b.len()).unwrap_or(0);
-  assert!(poll_until(Duration::from_secs(6), 25, || count() >= 1, |_| {}).await, "initial build should run once");
+  assert!(wait_dir_until(dir.path(), Duration::from_secs(6), || count() >= 1).await, "initial build should run once");
   wr(&ignored_file, "docs v2\n");
-  assert!(
-    poll_until(
-      Duration::from_secs(6),
-      120,
-      || count() >= 2,
-      |s| {
-        wr(&go_file, format!("package main // v{s}\n"));
-      }
-    )
-    .await,
-    "editing watched .go file must trigger rebuild"
-  );
+  wr(&go_file, "package main // v2\n");
+  assert!(wait_dir_until(dir.path(), Duration::from_secs(6), || count() >= 2).await, "editing watched .go file must trigger rebuild");
   assert_eq!(count(), 2, "editing unwatched README.md followed by watched .go must increment build count only once");
   let _ = shut_tx.send(());
   assert_eq!(tokio::time::timeout(Duration::from_secs(5), handle).await.unwrap().unwrap().unwrap(), 0);
@@ -1806,14 +1739,12 @@ crate::common::mt_test!(run_dev_resolves_hmr_cfg_dir_against_base_url_and_watche
   }
 
   let poll_http = |path: &'static str, expected: &'static str| async move {
-    let mut iv = tokio::time::interval(Duration::from_millis(25));
-    iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tokio::time::timeout(Duration::from_secs(10), async {
       loop {
         if crate::common::send_raw_http_get(port, path).await.contains(expected) {
           return true;
         }
-        iv.tick().await;
+        tokio::task::yield_now().await;
       }
     })
     .await

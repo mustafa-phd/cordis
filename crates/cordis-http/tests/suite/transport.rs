@@ -3992,6 +3992,18 @@ http_test!(tcp_socket_options_local_address_binding_and_family_mismatch, {
   assert_err_code(&err_pinned, HttpErrorCode::NetworkError);
   assert!(err_pinned.message().contains("local_address"), "expected address family mismatch error, got: {}", err_pinned.message());
 
+  // Mixed IPv6 + IPv4 pinned_addrs with IPv4 local_address must filter out IPv6 and succeed via IPv4
+  *observed_peer_ip.lock().unwrap() = None;
+  let mixed_pinned = vec![SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 1), server.addr()];
+  let mixed_resp = timed(http.get("http://mixed.example.invalid/bound").pinned_addrs(mixed_pinned).send(), "mixed v6+v4 pinned with v4 local_address").await.unwrap();
+  assert_eq!(mixed_resp.text().await.unwrap(), "bound-ok");
+  assert_eq!(*observed_peer_ip.lock().unwrap(), Some(v4));
+
+  // Unbindable local_address (RFC 5737 TEST-NET-1) must fail cleanly with NetworkError
+  let unbindable = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+  let err_unbind = timed(http.get(server.url_for("/bound")).local_address(unbindable).send(), "unbindable local_address").await.unwrap_err();
+  assert_err_code(&err_unbind, HttpErrorCode::NetworkError);
+
   // NtexTransportConfig default local_address propagates and invalid keepalive is rejected
   let (_ctx_t, http_t) = http_with_ntex(HttpConfig::default(), NtexTransportConfig::new().workers(1).local_address(v4));
   *observed_peer_ip.lock().unwrap() = None;
@@ -4058,4 +4070,36 @@ http_test!(tcp_socket_options_pool_isolation, {
   assert_eq!(srv_local.accepted_conns(), 2, "same local_address should reuse pooled connection");
   assert_eq!(timed(http2.get(srv_local.url_for("/pool")).tcp_keepalive(TcpKeepaliveConfig::new(Duration::from_secs(30))).send(), "keepalive pool").await.unwrap().text().await.unwrap(), "ok");
   assert_eq!(srv_local.accepted_conns(), 3, "different tcp_keepalive must not share pooled connection");
+
+  // 3) Multi-address pinned_addrs (PreconnectMap path) must also isolate across TcpSocketOptions
+  let srv_pre1 = RouteServer::new().ok("/pre", b"pre-ok").spawn().await;
+  let srv_pre2 = RouteServer::new().ok("/pre", b"pre-ok").spawn().await;
+  let addrs = vec![srv_pre1.addr(), srv_pre2.addr()];
+  let total_pre = || srv_pre1.accepted_conns() + srv_pre2.accepted_conns();
+  let (_ctx3, http3) = single_worker_http(HttpConfig::new().keep_alive(true));
+
+  assert_eq!(timed(http3.get("http://pre.example.invalid/pre").pinned_addrs(addrs.clone()).tcp_nodelay(true).send(), "preconnect nodelay true #1").await.unwrap().text().await.unwrap(), "pre-ok");
+  let after_1 = total_pre();
+  assert!(after_1 >= 1);
+  assert_eq!(timed(http3.get("http://pre.example.invalid/pre").pinned_addrs(addrs.clone()).tcp_nodelay(true).send(), "preconnect nodelay true #2").await.unwrap().text().await.unwrap(), "pre-ok");
+  assert_eq!(total_pre(), after_1, "same TcpSocketOptions on multi-addr pinned request should reuse pooled connection");
+  assert_eq!(timed(http3.get("http://pre.example.invalid/pre").pinned_addrs(addrs.clone()).tcp_nodelay(false).send(), "preconnect nodelay false").await.unwrap().text().await.unwrap(), "pre-ok");
+  let after_nodelay_false = total_pre();
+  assert!(after_nodelay_false > after_1, "different tcp_nodelay must not reuse preconnected/pooled socket");
+  assert_eq!(timed(http3.get("http://pre.example.invalid/pre").pinned_addrs(addrs.clone()).local_address(v4).send(), "preconnect local_address").await.unwrap().text().await.unwrap(), "pre-ok");
+  let after_local = total_pre();
+  assert!(after_local > after_nodelay_false, "different local_address must not reuse preconnected/pooled socket");
+  assert_eq!(
+    timed(
+      http3.get("http://pre.example.invalid/pre").pinned_addrs(addrs).tcp_keepalive(TcpKeepaliveConfig::new(Duration::from_secs(30)).interval(Duration::from_secs(10)).retries(3)).send(),
+      "preconnect tcp_keepalive"
+    )
+    .await
+    .unwrap()
+    .text()
+    .await
+    .unwrap(),
+    "pre-ok"
+  );
+  assert!(total_pre() > after_local, "different tcp_keepalive must not reuse preconnected/pooled socket");
 });

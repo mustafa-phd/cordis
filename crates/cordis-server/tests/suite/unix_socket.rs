@@ -65,14 +65,15 @@ async fn unix_socket_mode_sets_requested_permissions() {
   use std::os::unix::fs::PermissionsExt;
 
   let dir = TempDir::new("uds-mode");
-  for (name, expected_mode) in [("m600.sock", 0o600), ("m660.sock", 0o660)] {
+  for (name, expected_mode) in [("m000.sock", 0o000), ("m600.sock", 0o600), ("m660.sock", 0o660), ("m777.sock", 0o777)] {
     let sock = dir.join(name);
     let sock_str = sock.to_str().unwrap().to_owned();
     let ctx = Context::new();
     let cfg = ServerConfig::default().with_unix_socket(&sock_str).with_unix_socket_mode(expected_mode);
     let server = Server::start(&ctx, cfg).await.expect("start unix server with mode");
-    let actual_mode = std::fs::metadata(&sock).expect("stat socket").permissions().mode() & 0o777;
+    let actual_mode = std::fs::metadata(&sock).expect("stat socket").permissions().mode() & 0o7777;
     assert_eq!(actual_mode, expected_mode, "socket mode mismatch for {name}: got {actual_mode:o}");
+    assert_no_staging_dirs(dir.path());
     server.close().await;
     assert!(!sock.exists());
     dispose(&ctx).await;
@@ -110,13 +111,28 @@ async fn unix_socket_stale_recovery_active_rejection_and_non_socket_protection()
   assert!(!stale_sock.exists());
   dispose(&ctx).await;
 
-  // 3. Existing regular file at target path is rejected and left untouched.
+  // 3. Existing regular file and symlink at target path are rejected and left untouched.
   let regular = dir.join("not-a-socket.txt");
   std::fs::write(&regular, b"keep-me").unwrap();
   let ctx_file = Context::new();
   let err = Server::start(&ctx_file, ServerConfig::default().with_unix_socket(regular.to_str().unwrap())).await;
   assert_internal_err(err, "not a socket");
   assert_eq!(std::fs::read(&regular).unwrap(), b"keep-me");
+
+  let sym = dir.join("sym.sock");
+  std::os::unix::fs::symlink(&regular, &sym).unwrap();
+  let ctx_sym = Context::new();
+  let err = Server::start(&ctx_sym, ServerConfig::default().with_unix_socket(sym.to_str().unwrap())).await;
+  assert_internal_err(err, "not a socket");
+  assert!(std::fs::symlink_metadata(&sym).unwrap().file_type().is_symlink());
+  assert_eq!(std::fs::read(&regular).unwrap(), b"keep-me");
+
+  // 4. Missing parent directory fails cleanly without creating directories.
+  let missing = dir.join("no-such-parent").join("srv.sock");
+  let ctx_missing = Context::new();
+  let err = Server::start(&ctx_missing, ServerConfig::default().with_unix_socket(missing.to_str().unwrap()).with_unix_socket_mode(0o600)).await;
+  assert_internal_err(err, "staging directory");
+  assert!(!missing.parent().unwrap().exists());
 }
 
 #[tokio::test]
@@ -125,8 +141,9 @@ async fn unix_socket_validation_and_schema() {
   assert_internal_err(Server::start(&ctx, ServerConfig::default().with_unix_socket("")).await, "must not be empty");
   assert_internal_err(Server::start(&ctx, ServerConfig::default().with_unix_socket("/tmp/bad\0.sock")).await, "NUL");
   assert_internal_err(Server::start(&ctx, ServerConfig::default().with_unix_socket("/tmp/cordis-tls-reject.sock").with_tls(ServerTlsConfig::default())).await, "TLS");
-  #[cfg(unix)]
-  assert_internal_err(Server::start(&ctx, ServerConfig::default().with_unix_socket("/tmp/cordis-bad-mode.sock").with_unix_socket_mode(0o10000)).await, "0o7777");
+  assert_internal_err(Server::start(&ctx, ServerConfig::default().with_unix_socket("/tmp/cordis-bad-mode-suid.sock").with_unix_socket_mode(0o4600)).await, "0o777");
+  assert_internal_err(Server::start(&ctx, ServerConfig::default().with_unix_socket("/tmp/cordis-bad-mode.sock").with_unix_socket_mode(0o10000)).await, "0o777");
+  assert_internal_err(Server::start(&ctx, ServerConfig::default().with_unix_socket_mode(0o600)).await, "requires unix_socket");
 
   // TCP server reports unix_socket() == None.
   let (tcp_ctx, tcp_srv) = start_default().await;
@@ -136,11 +153,14 @@ async fn unix_socket_validation_and_schema() {
 
   // Schema validation for unix_socket and unix_socket_mode.
   let schema = config_schema();
-  let valid = ConfigValue::object(vec![("unix_socket".into(), ConfigValue::String("/tmp/app.sock".into())), ("unix_socket_mode".into(), ConfigValue::Int(0o660))]);
-  assert!(schema.validate(&valid).is_ok());
-
-  let bad_mode = ConfigValue::object(vec![("unix_socket_mode".into(), ConfigValue::Int(0o10000))]);
-  assert!(schema.validate(&bad_mode).is_err());
+  for ok_mode in [0o000, 0o600, 0o660, 0o777] {
+    let valid = ConfigValue::object(vec![("unix_socket".into(), ConfigValue::String("/tmp/app.sock".into())), ("unix_socket_mode".into(), ConfigValue::Int(ok_mode))]);
+    assert!(schema.validate(&valid).is_ok(), "mode {ok_mode:o} should pass schema validation");
+  }
+  for bad_mode in [-1, 0o1000, 0o4600, 0o10000] {
+    let bad = ConfigValue::object(vec![("unix_socket_mode".into(), ConfigValue::Int(bad_mode))]);
+    assert!(schema.validate(&bad).is_err(), "mode {bad_mode:o} should fail schema validation");
+  }
 
   let cfg = ServerConfig::default().with_unix_socket("/tmp/app.sock").with_unix_socket_mode(0o660);
   assert_eq!(cordis_http::from_postcard_bytes::<ServerConfig>(&cordis_http::to_postcard_bytes(&cfg).unwrap()).unwrap(), cfg);

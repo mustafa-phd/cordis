@@ -48,26 +48,6 @@ mod imp {
     .is_ok()
   }
 
-  /// Polls `check()` every `poll_interval` up to `timeout`, invoking `nudge(seq)` after each
-  /// unsatisfied poll until `check()` returns `true` or `timeout` elapses.
-  pub(crate) async fn poll_until_with_nudge(timeout: Duration, poll_interval: Duration, mut check: impl FnMut() -> bool, mut nudge: impl FnMut(u32)) -> bool {
-    let mut seq = 0u32;
-    tokio::time::timeout(timeout, async {
-      let mut tick = tokio::time::interval(poll_interval);
-      tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-      loop {
-        tick.tick().await;
-        if check() {
-          return true;
-        }
-        seq += 1;
-        nudge(seq);
-      }
-    })
-    .await
-    .unwrap_or(false)
-  }
-
   /// Awaits `fut` with a 5-second timeout, panicking with `msg` on timeout.
   pub(crate) async fn timed<F: Future>(fut: F, msg: &str) -> F::Output {
     tokio::time::timeout(Duration::from_secs(5), fut).await.expect(msg)
@@ -95,4 +75,4 @@ mod imp {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unused_imports)]
-pub(crate) use imp::{poll_until, poll_until_with_nudge, ready_signal, timed, wait_notified, wait_notified_or_panic, wait_ready};
+pub(crate) use imp::{poll_until, ready_signal, timed, wait_notified, wait_notified_or_panic, wait_ready};

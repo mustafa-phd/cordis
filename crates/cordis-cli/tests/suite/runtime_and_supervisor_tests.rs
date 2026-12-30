@@ -77,16 +77,21 @@ fn tree_str(rt: &NativeRuntime) -> String {
   rt.include().effective_tree().iter().map(|v| format!("{v:?}")).collect::<Vec<_>>().join("\n")
 }
 #[cfg(feature = "builder")]
-fn watch_suffix(dir: &Path, suffix: &'static str, debounce_ms: u64) -> (Arc<Notify>, impl FnOnce()) {
+async fn watch_suffix(dir: &Path, suffix: &'static str, debounce_ms: u64) -> (Arc<Notify>, impl FnOnce()) {
   let fs = Fs::new();
   let mount = fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
   let url = url::Url::from_directory_path(dir).unwrap();
   let n = Arc::new(Notify::new());
   let nc = Arc::clone(&n);
   let w = fs
-    .watch_with(url, WatchOptions { debounce_ms: Some(debounce_ms), filter: Some(WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(suffix)))), recursive: true })
+    .watch_async_with(
+      url,
+      WatchOptions { debounce_ms: Some(debounce_ms), filter: Some(WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(suffix)))), recursive: true },
+    )
+    .await
     .unwrap();
   let unsub = w.on_change(move |_| nc.notify_one());
+  let _ = w.wait_ready().await;
   (n, move || {
     unsub();
     w.dispose();
@@ -261,7 +266,7 @@ crate::common::mt_test!(native_runtime_watch_reloads_config_and_env_files, async
   let (svc_notify, _svc_sub) = subscribe_service_notify(&rt);
   wr(&env_path, "APP_MODE=reloaded-mode\n");
   assert!(wait_notified(&svc_notify, Duration::from_secs(5), || tree_str(&rt).contains("reloaded-mode")).await);
-  let (yml_notify, yml_stop) = watch_suffix(dir.path(), "cordis.yml", 100);
+  let (yml_notify, yml_stop) = watch_suffix(dir.path(), "cordis.yml", 100).await;
   wr(&cfg_path, "- id: env-check\n  name: \"@cordisjs/env\"\n  config:\n    mode: yml-updated-mode\n");
   let yml_reloaded = tokio::time::timeout(Duration::from_secs(5), async {
     loop {
@@ -447,7 +452,7 @@ crate::common::mt_test!(run_dev_rebuilds_under_continuous_source_writes, async {
   let (shutdown_tx, dev_handle) = spawn_dev_ready(DevOptions { config: cfg, debounce_ms: 160, hmr_port: common::free_loopback_port(), ..Default::default() }, BTreeMap::new(), 5).await;
   let count_builds = || std::fs::read_to_string(&build_log).map(|s| s.lines().count()).unwrap_or(0);
   assert!(count_builds() >= 1);
-  let (build_notify, log_stop) = watch_suffix(dir.path(), "builds.log", 10);
+  let (build_notify, log_stop) = watch_suffix(dir.path(), "builds.log", 10).await;
   let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
   let (writer_done, src_c) = (Arc::new(AtomicBool::new(false)), src_file.clone());
   let wd = Arc::clone(&writer_done);
@@ -587,6 +592,7 @@ async fn wait_for_file_contains(path: &Path, needle: &str, timeout: Duration) ->
   let unsub = w.on_change(move |_| {
     let _ = tx.try_send(());
   });
+  let _ = w.wait_ready().await;
   let res = loop {
     let c = std::fs::read_to_string(path).unwrap_or_default();
     if c.contains(needle) {
@@ -890,28 +896,13 @@ async fn run_dev_defers_runtime_boot_until_failing_initial_build_recovers() {
     })
     .await
   });
-  tokio::time::timeout(Duration::from_secs(4), async {
-    let mut tick = tokio::time::interval(Duration::from_millis(10));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    while !failed_marker.is_file() {
-      tick.tick().await;
-    }
-  })
-  .await
-  .expect("failure marker");
+  assert!(crate::common::wait_dir_change_until(dir.path(), Duration::from_secs(4), || failed_marker.is_file()).await, "failure marker");
   assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
   wr(&trigger, "fixed");
+  assert!(crate::common::wait_dir_change_until(dir.path(), Duration::from_secs(5), || out_wasm.is_file()).await, "pre-boot recovery wasm");
   tokio::time::timeout(Duration::from_secs(5), async {
-    let mut tick = tokio::time::interval(Duration::from_millis(25));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-      tick.tick().await;
-      if out_wasm.is_file() && TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-        break;
-      }
-      if !out_wasm.is_file() {
-        let _ = std::fs::write(&trigger, "fixed\n");
-      }
+    while TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+      tokio::task::yield_now().await;
     }
   })
   .await
@@ -1153,20 +1144,7 @@ async fn supervised_worker_sends_exit_ipc_on_sigterm_and_supervisor_cleans_sock_
   let tmp_dir = dir.create_dir("tmp");
   let mut sup_child = tokio::process::Command::new(env!("CARGO_BIN_EXE_cordis")).env("TMPDIR", &tmp_dir).args(["run", "--no-env", cfg_path.to_str().unwrap()]).spawn().unwrap();
   let has_ipc = || std::fs::read_dir(&tmp_dir).is_ok_and(|rd| rd.filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().starts_with("cordis-ipc-")));
-  assert!(
-    tokio::time::timeout(Duration::from_secs(5), async {
-      let mut tick = tokio::time::interval(Duration::from_millis(10));
-      tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-      loop {
-        tick.tick().await;
-        if has_ipc() {
-          return true;
-        }
-      }
-    })
-    .await
-    .unwrap_or(false)
-  );
+  assert!(crate::common::wait_dir_change_until(&tmp_dir, Duration::from_secs(5), has_ipc).await);
   assert!(std::process::Command::new("kill").args(["-TERM", &sup_child.id().unwrap().to_string()]).status().unwrap().success());
   assert!(tokio::time::timeout(Duration::from_secs(5), sup_child.wait()).await.unwrap().unwrap().code().is_some() && !has_ipc());
 }
@@ -1219,18 +1197,7 @@ async fn supervisor_handles_sigterm_sigint_sighup_during_startup_and_restart_bac
         .spawn()
         .unwrap();
       let ready = if phase == "startup" {
-        tokio::time::timeout(Duration::from_secs(5), async {
-          let mut tick = tokio::time::interval(Duration::from_millis(10));
-          tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-          loop {
-            tick.tick().await;
-            if dir.join("startup.ready").is_file() {
-              return true;
-            }
-          }
-        })
-        .await
-        .unwrap_or(false)
+        crate::common::wait_dir_change_until(dir.path(), Duration::from_secs(5), || dir.join("startup.ready").is_file()).await
       } else {
         let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
         tokio::time::timeout(Duration::from_secs(5), async move {

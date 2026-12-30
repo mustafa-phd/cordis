@@ -1278,10 +1278,8 @@ mod native {
 
   async fn wait_for_alive_tasks(metrics: &tokio::runtime::RuntimeMetrics, expected: usize, context: &str) {
     tokio::time::timeout(secs(5), async {
-      let mut tick = tokio::time::interval(ms(1));
-      tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
       while metrics.num_alive_tasks() != expected {
-        tick.tick().await;
+        tokio::task::yield_now().await;
       }
     })
     .await
@@ -1291,10 +1289,8 @@ mod native {
   async fn yield_until(mut ready: impl FnMut() -> bool, context: &str) {
     if matches!(tokio::runtime::Handle::current().runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread) {
       tokio::time::timeout(secs(5), async {
-        let mut tick = tokio::time::interval(ms(1));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         while !ready() {
-          tick.tick().await;
+          tokio::task::yield_now().await;
         }
       })
       .await
@@ -1389,12 +1385,10 @@ mod native {
     for _ in 0..2 {
       let (stop, ctx) = (Arc::clone(&stop), root.clone());
       churn_tasks.push(tokio::spawn(async move {
-        let mut tick = tokio::time::interval(ms(1));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         while !stop.load(Ordering::Acquire) {
           let job = timer.after_in(&ctx, secs(60), async {});
           job.cancel();
-          tick.tick().await;
+          tokio::task::yield_now().await;
         }
       }));
     }

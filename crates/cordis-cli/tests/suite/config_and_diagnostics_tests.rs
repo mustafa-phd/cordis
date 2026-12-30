@@ -51,26 +51,9 @@ fn find_check<'a>(rep: &'a cordis_cli::DoctorReport, name: &str) -> &'a cordis_c
   rep.checks.iter().find(|c| c.name == name).unwrap()
 }
 async fn wait_latest_int(latest: &Arc<Mutex<i64>>, updated: &Arc<Notify>, target: i64, mut retry_write: impl FnMut()) {
-  let n = updated.notified();
-  tokio::pin!(n);
-  n.as_mut().enable();
   retry_write();
-  tokio::time::timeout(Duration::from_secs(4), async {
-    let mut retry = tokio::time::interval(Duration::from_millis(80));
-    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    retry.tick().await;
-    loop {
-      if *latest.lock().unwrap() == target {
-        return;
-      }
-      tokio::select! {
-        _ = n.as_mut() => { n.set(updated.notified()); n.as_mut().enable(); }
-        _ = retry.tick() => { retry_write(); }
-      }
-    }
-  })
-  .await
-  .expect("watch reconcile");
+  let ok = crate::common::wait_notified(updated, Duration::from_secs(4), || *latest.lock().unwrap() == target).await;
+  assert!(ok, "watch reconcile: expected {target}, got {}", *latest.lock().unwrap());
 }
 #[cfg(feature = "json")]
 fn run_json(opts: &ConfigOptions, penv: &BTreeMap<String, String>) -> serde_json::Value {
@@ -505,8 +488,9 @@ crate::common::mt_test!(runtime_cli_overrides_beat_prefixed_env_preserve_literal
   let (svc_notify, _svc_sub) = crate::common::subscribe_service_notify(&rt);
   wr(&env_path, "CORDIS__ENV_SVC__MODE=from-env-reloaded\nCORDIS__ENV_SVC__ENV_PREFIX=RELOADED_\n");
   assert!(crate::common::wait_notified(&svc_notify, Duration::from_secs(5), || get_f(&rt, "env_prefix") == Some(cfg_val!("RELOADED_"))).await && get_f(&rt, "mode") == Some(cfg_val!("from-cli")));
+  let mut reload_rx = rt.include().subscribe_reload();
   wr(&cfg_path, "- id: env_svc\n  name: \"@cordisjs/env\"\n  config:\n    mode: edited-base\n    populate: true\n    env_dir: edited-dir\n");
-  assert!(crate::common::common_async::poll_until_with_nudge(Duration::from_secs(5), Duration::from_millis(10), || get_f(&rt, "populate") == Some(cfg_val!(true)), |_| {}).await);
+  assert!(tokio::time::timeout(Duration::from_secs(5), reload_rx.wait_for(|_| get_f(&rt, "populate") == Some(cfg_val!(true)))).await.is_ok_and(|r| r.is_ok()));
   assert_eq!((get_f(&rt, "mode"), get_f(&rt, "env_dir")), (Some(cfg_val!("from-cli")), Some(cfg_val!("${UNSET_LITERAL_TOKEN}"))));
   rt.shutdown().await;
   (cfg.watch, cfg.config_overrides) = (false, vec![("env_svc.name".into(), "evil.so".into())]);

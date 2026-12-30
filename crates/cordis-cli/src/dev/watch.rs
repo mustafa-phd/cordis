@@ -181,13 +181,17 @@ pub(super) async fn start_watch_context(specs: &[ResolvedPluginBuild], config_pa
   Ok(DevWatchContext { fs, _fs_mount, tx, rx, overflow, fs_debounce_ms, plugin_ws, config_ws })
 }
 pub(crate) async fn run_build_watch_loop<F, Fut>(
-  specs: &mut Vec<ResolvedPluginBuild>, current_env: &mut CliEnvResult, spec: WatchReloadSpec, debounce_ms: u64, shutdown: impl Future<Output = ()>, mut on_dirty: F,
+  specs: &mut Vec<ResolvedPluginBuild>, current_env: &mut CliEnvResult, spec: WatchReloadSpec, debounce_ms: u64, ready: Option<tokio::sync::oneshot::Sender<()>>, shutdown: impl Future<Output = ()>,
+  mut on_dirty: F,
 ) -> crate::builder::BuildResult<()>
 where
   F: FnMut(Vec<ResolvedPluginBuild>, BTreeMap<String, String>) -> Fut,
   Fut: Future<Output = crate::builder::BuildResult<()>>,
 {
   let (win, mut wctx) = (Duration::from_millis(debounce_ms.max(10)), start_watch_context(specs, &spec.config_path, debounce_ms).await?);
+  if let Some(tx) = ready {
+    let _ = tx.send(());
+  }
   let mut deb = dev_watch_debouncer(win, specs.len());
   tokio::pin!(shutdown);
   while let Some(batch) = tokio::select! { () = &mut shutdown => None, b = next_debounced_batch(&mut wctx.rx, &wctx.overflow, &mut deb) => b } {
