@@ -54,14 +54,14 @@ pub struct DemoCliArgs {
 
 /// Parses optional `--profile <minimal|standard|polyglot>` and `--config-mode <raw|wire|empty>` CLI arguments.
 ///
-/// Defaults to [`WasmResourceProfile::Standard`] and [`DemoConfigMode::Raw`].
+/// Defaults to [`WasmResourceProfile::Standard`] and [`DemoConfigMode::Wire`].
 pub fn parse_demo_args<I, S>(args: I) -> Result<DemoCliArgs, String>
 where
   I: IntoIterator<Item = S>,
   S: AsRef<str>,
 {
   let mut profile = WasmResourceProfile::Standard;
-  let mut config_mode = DemoConfigMode::Raw;
+  let mut config_mode = DemoConfigMode::Wire;
   let mut iter = args.into_iter();
   while let Some(raw) = iter.next() {
     let arg = raw.as_ref();
@@ -222,9 +222,9 @@ pub fn build_demo_wire_config(greeting: &str) -> WasmPluginConfig {
   WasmPluginConfig::from_value(&wire).expect("encode demo WireConfigValue")
 }
 
-/// Runs the end-to-end `cordis:plugin@1.0.0` host demo under `profile` with raw `PluginConfig`.
+/// Runs the end-to-end `cordis:plugin@1.0.0` host demo under `profile` with `WireConfigValue` framing.
 pub async fn run_plugin_demo(profile: WasmResourceProfile) -> Result<(PluginResponse, PluginResponse), Box<dyn std::error::Error>> {
-  run_plugin_demo_with_config(profile, build_demo_config("Welcome")).await
+  run_plugin_demo_with_config(profile, build_demo_wire_config("Welcome")).await
 }
 
 /// Runs the end-to-end `cordis:plugin@1.0.0` host demo under `profile` with an explicit [`WasmPluginConfig`].

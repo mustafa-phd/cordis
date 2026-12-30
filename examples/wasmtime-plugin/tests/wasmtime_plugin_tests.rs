@@ -27,8 +27,9 @@ fn parses_profile_cli_flags_and_rejects_invalid_values() {
 
 #[test]
 fn parses_demo_cli_flags_for_profile_and_config_mode() {
-  assert_eq!(parse_demo_args::<[&str; 0], &str>([]).unwrap(), DemoCliArgs { profile: WasmResourceProfile::Standard, config_mode: DemoConfigMode::Raw });
-  assert_eq!(parse_demo_args(["--profile", "polyglot", "--config-mode", "wire"]).unwrap(), DemoCliArgs { profile: WasmResourceProfile::Polyglot, config_mode: DemoConfigMode::Wire });
+  assert_eq!(parse_demo_args::<[&str; 0], &str>([]).unwrap(), DemoCliArgs { profile: WasmResourceProfile::Standard, config_mode: DemoConfigMode::Wire });
+  assert_eq!(parse_demo_args(["--profile", "polyglot", "--config-mode", "raw"]).unwrap(), DemoCliArgs { profile: WasmResourceProfile::Polyglot, config_mode: DemoConfigMode::Raw });
+  assert_eq!(parse_demo_args(["--config-mode=wire"]).unwrap(), DemoCliArgs { profile: WasmResourceProfile::Standard, config_mode: DemoConfigMode::Wire });
   assert_eq!(parse_demo_args(["--config-mode=empty"]).unwrap(), DemoCliArgs { profile: WasmResourceProfile::Standard, config_mode: DemoConfigMode::Empty });
   assert!(parse_demo_args(["--config-mode"]).is_err());
   assert!(parse_demo_args(["--config-mode", "json"]).is_err());
@@ -59,6 +60,10 @@ async fn runs_compiled_wasm32_wasip2_guest_with_wire_config_value_and_empty_conf
   let deep_cfg = WasmPluginConfig::from_value(&WireConfigValue::Object(vec![("deep".to_owned(), deep), ("greeting".to_owned(), WireConfigValue::String("Hola".to_owned()))])).unwrap();
   let deep_err = run_plugin_demo_with_config(WasmResourceProfile::Standard, deep_cfg).await.expect_err("over-deep WireConfigValue must be rejected");
   assert!(deep_err.to_string().contains("failed to activate"), "unexpected error: {deep_err}");
+
+  // Raw positional PluginConfig bytes must fail activation under ConfigEncoding::Wire.
+  let raw_err = run_plugin_demo_with_config(WasmResourceProfile::Standard, build_demo_config("Welcome")).await.expect_err("raw config must fail activation under ConfigEncoding::Wire");
+  assert!(raw_err.to_string().contains("failed to activate"), "unexpected error: {raw_err}");
 }
 
 #[tokio::test]
@@ -85,7 +90,7 @@ async fn enforces_inject_capability_scoping_on_compiled_guest() {
   // Omit "greeter" from Inject to verify the host denies the capability call.
   let component = loader.into_component(compiled, ComponentOptions { inject: Inject::empty(), manifest: None, observer: Some(observer.clone()) }).unwrap();
 
-  let plugin_config = build_demo_config("Hello");
+  let plugin_config = build_demo_wire_config("Hello");
   let fiber = ctx.use_component_with(component, Arc::new(plugin_config), FiberOptions::default()).unwrap();
 
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
@@ -107,7 +112,7 @@ async fn denies_service_provide_without_allowed_provides() {
   let compiled = loader.compile(WasmSource::File(wasm_path), CompileOptions::default()).await.unwrap().unwrap();
   let component = loader.into_component(compiled, ComponentOptions::default()).unwrap();
 
-  let plugin_config = build_demo_config("Hello");
+  let plugin_config = build_demo_wire_config("Hello");
   let fiber = ctx.use_component_with(component, Arc::new(plugin_config), FiberOptions::default()).unwrap();
 
   match fiber.settle().await {

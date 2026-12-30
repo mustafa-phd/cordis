@@ -20,7 +20,7 @@ Expected output:
 
 ```text
 Resource profile: standard
-Plugin local reply: PluginResponse { greeting: "Welcome, Cordis!", count: 42, plugin: "cordis-example-wasm-plugin" }
+Plugin local reply: PluginResponse { greeting: "Hola, Cordis!", count: 42, plugin: "cordis-example-wasm-plugin" }
 Plugin host RPC reply: PluginResponse { greeting: "Hello from Wasmtime host, Wasmtime!", count: 10, plugin: "host-greeter-rpc" }
 Plugin fiber disposed and Wasmtime store dropped cleanly.
 ```
