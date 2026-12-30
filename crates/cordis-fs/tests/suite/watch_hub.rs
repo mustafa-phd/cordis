@@ -906,3 +906,159 @@ async fn disposed_pending_watcher_does_not_leak_os_watches_or_emit_stale_events(
     assert_eq!(count_inotify_watches(), baseline_watches, "disposed pending watchers leaked zombie OS inotify watches");
   }
 }
+
+#[tokio::test]
+async fn watch_hub_large_tree_downgrade_and_unwatch_preserves_responsiveness_and_releases_watches() {
+  let _test_guard = watch_hub_lock().write().await;
+  #[cfg(target_os = "linux")]
+  wait_for_watcher_threads(0).await;
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-hub-large-prune");
+  dir.create_dir("unrelated");
+  dir.create_dir("tree");
+  for i in 0..1_000usize {
+    dir.create_dir(format!("tree/d{i:04}"));
+  }
+  dir.create_dir("tree/d0000/nested");
+
+  let unrelated_url = dir_url(&dir, "unrelated/");
+  let tree_url = dir_url(&dir, "tree/");
+  let keep_rec_url = dir_url(&dir, "tree/d0000/");
+  let keep_nonrec_url = dir_url(&dir, "tree/d0001/");
+
+  let mut unrelated_w = WatchHarness::start_exclusive(&fs, &unrelated_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: false }).await;
+  let mut non_rec = WatchHarness::start_exclusive(&fs, &tree_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: false }).await;
+  let mut keep_rec = WatchHarness::start_exclusive(&fs, &keep_rec_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: true }).await;
+  let mut keep_nonrec = WatchHarness::start_exclusive(&fs, &keep_nonrec_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: false }).await;
+
+  #[cfg(target_os = "linux")]
+  let baseline_wd = count_inotify_watches();
+
+  // 1. Recursive -> NonRecursive downgrade over 1,000 subdirectories.
+  let rec = WatchHarness::start_exclusive(&fs, &tree_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: true }).await;
+  #[cfg(target_os = "linux")]
+  assert!(count_inotify_watches() >= baseline_wd + 990, "expected >=990 added inotify watches on 1,000-dir tree");
+
+  rec.dispose();
+  // Concurrent unrelated registration and event delivery must stay responsive without stalling.
+  let probe = WatchHarness::start_exclusive(&fs, &unrelated_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: false }).await;
+  dir.write_file("unrelated/ping1.txt", "ok");
+  unrelated_w.expect(WatchEventKind::Create, "/unrelated/ping1.txt").await;
+  probe.dispose();
+
+  // Kept root and descendant watchers must continue receiving events.
+  dir.write_file("tree/top_after.txt", "top");
+  dir.write_file("tree/d0000/nested/rec_after.txt", "rec");
+  dir.write_file("tree/d0001/nonrec_after.txt", "nonrec");
+  non_rec.expect(WatchEventKind::Create, "/tree/top_after.txt").await;
+  keep_rec.expect(WatchEventKind::Create, "/tree/d0000/nested/rec_after.txt").await;
+  keep_nonrec.expect(WatchEventKind::Create, "/tree/d0001/nonrec_after.txt").await;
+
+  #[cfg(target_os = "linux")]
+  crate::common::wait_until("downgrade inotify drain", || async { count_inotify_watches() <= baseline_wd + 4 }).await;
+
+  // 2. Recursive ancestor unwatch with kept descendants over 1,000 subdirectories.
+  non_rec.dispose();
+  let rec2 = WatchHarness::start_exclusive(&fs, &tree_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: true }).await;
+  #[cfg(target_os = "linux")]
+  assert!(count_inotify_watches() >= baseline_wd + 990, "expected >=990 added inotify watches on second recursive attach");
+
+  rec2.dispose();
+  let probe2 = WatchHarness::start_exclusive(&fs, &unrelated_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: false }).await;
+  dir.write_file("unrelated/ping2.txt", "ok");
+  unrelated_w.expect(WatchEventKind::Create, "/unrelated/ping2.txt").await;
+  probe2.dispose();
+
+  dir.write_file("tree/d0000/nested/rec_after2.txt", "rec2");
+  dir.write_file("tree/d0001/nonrec_after2.txt", "nonrec2");
+  keep_rec.expect(WatchEventKind::Create, "/tree/d0000/nested/rec_after2.txt").await;
+  keep_nonrec.expect(WatchEventKind::Create, "/tree/d0001/nonrec_after2.txt").await;
+
+  #[cfg(target_os = "linux")]
+  crate::common::wait_until("unwatch inotify drain", || async { count_inotify_watches() <= baseline_wd + 4 }).await;
+
+  keep_rec.dispose();
+  keep_nonrec.dispose();
+  unrelated_w.dispose();
+  #[cfg(target_os = "linux")]
+  wait_for_watcher_threads(0).await;
+}
+
+#[tokio::test]
+async fn unconfined_policy_watcher_caches_dirs_and_preserves_symlink_and_rename_invalidation() {
+  use cordis_fs::{FsIntercept, FsPermissionSet};
+
+  let _test_guard = watch_hub_lock().write().await;
+  #[cfg(target_os = "linux")]
+  wait_for_watcher_threads(0).await;
+
+  let dir = TempDir::new_canonical("fs-hub-unconf-pol");
+  let outside = TempDir::new_canonical("fs-hub-unconf-pol-outside");
+  outside.write_file("secret.txt", "outside-secret");
+  dir.create_dir("sub");
+  dir.create_dir("swap_dir");
+
+  let base_fs = Fs::new();
+  let _mount = base_fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  // Scheme-level file: policy has w.policy() == Some(...) and conf == None (unconfined policy-checked watcher).
+  let pol_fs = base_fs.with_intercept(FsIntercept::deny_all().with_scheme("file", FsPermissionSet::ALL)).unwrap();
+
+  let root_url = dir_url(&dir, "");
+  let mut wh = WatchHarness::start_exclusive(&pol_fs, &root_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+
+  // Burst regular files in the same directory to exercise CanonDirCache hits.
+  for i in 0..32usize {
+    dir.write_file(format!("sub/f{i:02}.txt"), format!("v{i}"));
+  }
+  for i in 0..32usize {
+    wh.expect(WatchEventKind::Create, &format!("/sub/f{i:02}.txt")).await;
+  }
+
+  // Directory rename invalidates cached canonical entries; recreated directory continues delivering events.
+  std::fs::rename(dir.join("sub"), dir.join("sub_old")).unwrap();
+  wh.expect_dir_rename("/sub/", "/sub_old/").await;
+  dir.create_dir("sub");
+  wh.expect(WatchEventKind::CreateDir, "/sub/").await;
+  dir.write_file("sub/after_recreate.txt", "ok");
+  wh.expect(WatchEventKind::Create, "/sub/after_recreate.txt").await;
+
+  // Symlink events (live and broken) and directory-to-symlink swaps remain safe and consistent.
+  #[cfg(unix)]
+  {
+    std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("sub/link_out.txt")).unwrap();
+    wh.expect(WatchEventKind::Create, "/sub/link_out.txt").await;
+    std::os::unix::fs::symlink(outside.join("missing.txt"), dir.join("sub/broken_link.txt")).unwrap();
+    wh.expect(WatchEventKind::Create, "/sub/broken_link.txt").await;
+
+    std::fs::rename(dir.join("swap_dir"), dir.join("swap_dir_old")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.join("swap_dir")).unwrap();
+    dir.write_file("sub/post_swap.txt", "still-ok");
+    wh.expect(WatchEventKind::Create, "/sub/post_swap.txt").await;
+
+    // Confined policy watcher must still reject symlink targets escaping the allowed root.
+    let conf_fs = base_fs.with_intercept(FsIntercept::allow(root_url.as_str(), FsPermissionSet::WATCH)).unwrap();
+    let mut conf_wh = WatchHarness::start_exclusive(&conf_fs, &root_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+    std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("sub/escape.txt")).unwrap();
+    dir.write_file("sub/inside_sentinel.txt", "ok");
+    let mut saw_escape = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+      let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+      let ev = tokio::time::timeout(rem, conf_wh.rx.recv()).await.expect("confined watcher timed out").expect("confined watcher closed");
+      if ev.url.as_str().ends_with("/sub/escape.txt") {
+        saw_escape = true;
+      }
+      if ev.kind == WatchEventKind::Create && ev.url.as_str().ends_with("/sub/inside_sentinel.txt") {
+        break;
+      }
+    }
+    assert!(!saw_escape, "confined policy watcher must not emit events for symlinks escaping root");
+    conf_wh.dispose();
+  }
+
+  wh.dispose();
+  #[cfg(target_os = "linux")]
+  wait_for_watcher_threads(0).await;
+}
