@@ -1276,3 +1276,147 @@ fn http_tls_config_native_roots_accessor_digest_serde_and_builder() {
     assert_eq!(cfg.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
   }
 }
+
+#[test]
+fn ipv6_special_purpose_ranges_classification_and_policy_boundaries() {
+  use cordis_http::{IpClass, classify_ip, classify_ipv6, is_blocked_hostname, is_blocked_hostname_for_policy, is_blocked_ip, is_blocked_ip_for_policy, is_private_ip, is_private_ipv6};
+  use std::net::{IpAddr, Ipv6Addr};
+
+  let blocked_cases: &[(&str, IpClass)] = &[
+    // fe00::/9 (reserved adjacent to link-local/site-local)
+    ("fe00::", IpClass::Reserved),
+    ("fe00::1", IpClass::Reserved),
+    ("fe7f::1", IpClass::Reserved),
+    ("fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff", IpClass::Reserved),
+    // 3fff::/20 (RFC 9637 documentation)
+    ("3fff::", IpClass::Documentation),
+    ("3fff::1", IpClass::Documentation),
+    ("3fff:fff::1", IpClass::Documentation),
+    ("3fff:0fff:ffff:ffff:ffff:ffff:ffff:ffff", IpClass::Documentation),
+    // 5f00::/16 (RFC 9602 SRv6 SIDs)
+    ("5f00::", IpClass::Reserved),
+    ("5f00::1", IpClass::Reserved),
+    ("5f00:ffff:ffff:ffff:ffff:ffff:ffff:ffff", IpClass::Reserved),
+    // 2001:2::/48 (RFC 5180 benchmarking)
+    ("2001:2::", IpClass::Benchmarking),
+    ("2001:2::1", IpClass::Benchmarking),
+    ("2001:2:0:ffff:ffff:ffff:ffff:ffff", IpClass::Benchmarking),
+    // 2001:10::/28 (RFC 4843 deprecated ORCHID)
+    ("2001:10::", IpClass::Reserved),
+    ("2001:10::1", IpClass::Reserved),
+    ("2001:1f:ffff:ffff:ffff:ffff:ffff:ffff", IpClass::Reserved),
+    // 2001:20::/28 (RFC 7343 ORCHIDv2)
+    ("2001:20::", IpClass::Reserved),
+    ("2001:20::1", IpClass::Reserved),
+    ("2001:2f:ffff:ffff:ffff:ffff:ffff:ffff", IpClass::Reserved),
+    // 2001:30::/28 (RFC 9374 DRIP Entity Tags)
+    ("2001:30::", IpClass::Reserved),
+    ("2001:30::1", IpClass::Reserved),
+    ("2001:3f:ffff:ffff:ffff:ffff:ffff:ffff", IpClass::Reserved),
+  ];
+
+  for &(raw, expected_class) in blocked_cases {
+    let v6: Ipv6Addr = raw.parse().unwrap();
+    let ip = IpAddr::V6(v6);
+    assert_eq!(classify_ipv6(v6), expected_class, "classify_ipv6({raw})");
+    assert_eq!(classify_ip(ip), expected_class, "classify_ip({raw})");
+    assert!(is_private_ipv6(v6) && is_private_ip(ip), "expected private/non-global for {raw}");
+    assert!(is_blocked_ip(ip, false) && is_blocked_ip(ip, true), "expected is_blocked_ip=true for {raw}");
+    assert_eq!(
+      [is_blocked_ip_for_policy(ip, false, false), is_blocked_ip_for_policy(ip, false, true), is_blocked_ip_for_policy(ip, true, false), is_blocked_ip_for_policy(ip, true, true)],
+      [false, true, false, true],
+      "policy matrix mismatch for {raw}"
+    );
+    let bracketed = format!("[{raw}]");
+    assert!(is_blocked_hostname(raw) && is_blocked_hostname(&bracketed), "expected blocked hostname for {raw}");
+    assert_eq!(
+      [
+        is_blocked_hostname_for_policy(&bracketed, false, false),
+        is_blocked_hostname_for_policy(&bracketed, false, true),
+        is_blocked_hostname_for_policy(&bracketed, true, false),
+        is_blocked_hostname_for_policy(&bracketed, true, true),
+      ],
+      [false, true, false, true],
+      "hostname policy matrix mismatch for {bracketed}"
+    );
+  }
+
+  let public_boundaries = [
+    // Immediately outside fe00::/9 (below fc00::/7)
+    "fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", // Immediately outside 3fff::/20
+    "3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "3fff:1000::", "3fff:1000::1", "3fff:ffff::1", // Immediately outside 5f00::/16
+    "5eff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "5f01::", "5f01::1", // Immediately outside 2001:2::/48
+    "2001:1:ffff:ffff:ffff:ffff:ffff:ffff", "2001:2:1::", "2001:2:1::1", "2001:3::1", // Immediately outside 2001:10::/28..2001:30::/28
+    "2001:f:ffff:ffff:ffff:ffff:ffff:ffff", "2001:40::", "2001:40::1",
+  ];
+
+  for raw in public_boundaries {
+    let v6: Ipv6Addr = raw.parse().unwrap();
+    let ip = IpAddr::V6(v6);
+    assert_eq!(classify_ipv6(v6), IpClass::Public, "expected Public for boundary {raw}");
+    assert!(!is_private_ipv6(v6) && !is_private_ip(ip), "expected non-private for boundary {raw}");
+    assert_eq!(
+      [is_blocked_ip_for_policy(ip, false, false), is_blocked_ip_for_policy(ip, false, true), is_blocked_ip_for_policy(ip, true, false), is_blocked_ip_for_policy(ip, true, true)],
+      [false; 4],
+      "expected unblocked policy matrix for boundary {raw}"
+    );
+    let bracketed = format!("[{raw}]");
+    assert!(!is_blocked_hostname(raw) && !is_blocked_hostname(&bracketed), "expected unblocked hostname for boundary {raw}");
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn ipv6_special_purpose_ranges_blocked_in_outbound_requests_dns_and_redirects() {
+  use cordis_http::{DnsCacheConfig, HttpConfig, NtexTransportConfig, SsrfDnsCache};
+  use std::collections::HashMap;
+  use std::sync::Arc;
+
+  let targets: &[(&str, &str)] = &[
+    ("fe00-special.test", "fe00::1"),
+    ("fe7f-special.test", "fe7f::1"),
+    ("rfc9637-doc.test", "3fff:fff::1"),
+    ("rfc9602-srv6.test", "5f00::1"),
+    ("rfc5180-bench.test", "2001:2::1"),
+    ("rfc4843-orchid.test", "2001:10::1"),
+    ("rfc7343-orchidv2.test", "2001:20::1"),
+    ("rfc9374-drip.test", "2001:30::1"),
+  ];
+
+  let map: Arc<HashMap<String, IpAddr>> = Arc::new(targets.iter().map(|&(h, ip)| (h.to_owned(), ip.parse().unwrap())).collect());
+  let dns = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig::default(), move |host, _port| map.get(host).copied().map(|ip| vec![ip]).ok_or_else(|| format!("unmapped test host: {host}")));
+
+  // Redirect server on loopback that redirects /lit/<idx> or /dns/<idx> to the corresponding target URL.
+  let redir_srv = crate::common::RouteServer::new()
+    .fallback(move |req| {
+      let loc = if let Some(idx) = req.path.strip_prefix("/lit/").and_then(|s| s.parse::<usize>().ok()) {
+        format!("http://[{}]:80/probe", targets[idx].1)
+      } else if let Some(idx) = req.path.strip_prefix("/dns/").and_then(|s| s.parse::<usize>().ok()) {
+        format!("http://{}:80/probe", targets[idx].0)
+      } else {
+        "http://[fe00::1]:80/probe".to_owned()
+      };
+      crate::common::RouteAction::raw(format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes(), false)
+    })
+    .spawn()
+    .await;
+
+  let (ctx, http) = crate::common::http_with_ntex(HttpConfig::new().block_private_ips(true).allow_loopback(true), NtexTransportConfig::new().workers(1).dns_cache(dns));
+
+  for (idx, &(host, raw_ip)) in targets.iter().enumerate() {
+    // 1. Literal IPv6 URL blocked (both allow_loopback=false and allow_loopback=true).
+    let literal_url = format!("http://[{raw_ip}]:80/probe");
+    crate::common::assert_ssrf_blocked(&http.get(&literal_url).block_private_ips(true).allow_loopback(false).send().await.unwrap_err());
+    crate::common::assert_ssrf_blocked(&http.get(&literal_url).block_private_ips(true).allow_loopback(true).send().await.unwrap_err());
+
+    // 2. Hostname resolving via DNS to the special-purpose IPv6 address blocked.
+    let dns_url = format!("http://{host}:80/probe");
+    crate::common::assert_ssrf_blocked(&http.get(&dns_url).block_private_ips(true).allow_loopback(true).send().await.unwrap_err());
+
+    // 3. HTTP redirect from allowed loopback origin to literal IPv6 or DNS hostname blocked.
+    crate::common::assert_ssrf_blocked(&http.get(redir_srv.url_for(&format!("/lit/{idx}"))).send().await.unwrap_err());
+    crate::common::assert_ssrf_blocked(&http.get(redir_srv.url_for(&format!("/dns/{idx}"))).send().await.unwrap_err());
+  }
+
+  ctx.fiber().dispose().await.unwrap();
+}

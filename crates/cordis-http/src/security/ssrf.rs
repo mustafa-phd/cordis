@@ -110,13 +110,13 @@ const fn classify_embedded_ipv4(v4_bits: u32) -> IpClass {
 pub const fn classify_ipv6(ip: Ipv6Addr) -> IpClass {
   let octets = ip.octets();
   let s0 = u16::from_be_bytes([octets[0], octets[1]]);
-  bail_if!(s0 >= 0x2003 && s0 < 0xfc00, IpClass::Public);
+  bail_if!(s0 >= 0x2003 && s0 < 0xfc00 && s0 != 0x3fff && s0 != 0x5f00, IpClass::Public);
   if s0 >= 0xfc00 {
     return match s0 {
       s if (s & 0xff00) == 0xff00 => IpClass::Multicast,
       s if (s & 0xffc0) == 0xfe80 => IpClass::LinkLocal,
       s if (s & 0xfe00) == 0xfc00 || (s & 0xffc0) == 0xfec0 => IpClass::Private,
-      _ => IpClass::Public,
+      _ => IpClass::Reserved,
     };
   }
   let bits = ip.to_bits();
@@ -141,9 +141,13 @@ pub const fn classify_ipv6(ip: Ipv6Addr) -> IpClass {
     0x2001 => match ((bits >> 96) & 0xffff) as u16 {
       0x0db8 => IpClass::Documentation,
       0 => classify_embedded_ipv4(!(bits as u32)),
+      2 if ((bits >> 80) & 0xffff) == 0 => IpClass::Benchmarking,
+      0x0010..=0x003f => IpClass::Reserved,
       _ => IpClass::Public,
     },
     0x2002 => classify_embedded_ipv4(((bits >> 80) & 0xffff_ffff) as u32),
+    0x3fff if (octets[2] & 0xf0) == 0 => IpClass::Documentation,
+    0x5f00 => IpClass::Reserved,
     _ => IpClass::Public,
   }
 }
@@ -210,8 +214,8 @@ pub const fn is_blocked_ip_for_policy(ip: IpAddr, allow_loopback: bool, block_pr
     IpAddr::V6(v6) => {
       let o = v6.octets();
       let s0 = u16::from_be_bytes([o[0], o[1]]);
-      bail_if!(s0 >= 0x2003 && s0 < 0xfc00, false);
-      bail_if!(s0 >= 0xfc00, block_private_ips && ((s0 & 0xff00) == 0xff00 || (s0 & 0xffc0) == 0xfe80 || (s0 & 0xfe00) == 0xfc00 || (s0 & 0xffc0) == 0xfec0));
+      bail_if!(s0 >= 0x2003 && s0 < 0xfc00 && s0 != 0x3fff && s0 != 0x5f00, false);
+      bail_if!(s0 >= 0xfc00, block_private_ips);
       let bits = v6.to_bits();
       bail_if!(bits == 1, !allow_loopback);
       bail_if!((bits >> 32) == 0xffff, blocked_for_class(classify_ipv4(Ipv4Addr::from_bits(bits as u32)), allow_loopback, block_private_ips, false));
