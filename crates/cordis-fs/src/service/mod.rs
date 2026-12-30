@@ -6,7 +6,7 @@ mod walk;
 mod watch;
 
 pub use file_ref::{FileRef, OpenedFile, WriteSource};
-pub use temp::{PersistError, TempDir, TempFile};
+pub use temp::{PersistError, TempDir, TempFile, TempFileBuilder};
 #[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
 pub(crate) use walk::{WalkBackend, WalkDriver};
 
@@ -18,8 +18,8 @@ use crate::{
   error::{denied, ensure, fserr, inv_path, not_sup},
   intercept::UrlPrefixTrie,
   path::{
-    append_encoded_segments, assert_location, ensure_trailing_slash, is_hierarchical, is_trailing_dir, next_temp_name, normalize_prefix, percent_decode_segment, push_encoded_path, resolve_path,
-    split_parent_leaf,
+    append_encoded_segments, assert_location, ensure_trailing_slash, is_hierarchical, is_trailing_dir, next_temp_hex, next_temp_name, normalize_prefix, percent_decode_segment, push_encoded_path,
+    resolve_path, split_parent_leaf,
   },
 };
 use cordis_core::{

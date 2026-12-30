@@ -1,6 +1,6 @@
 use super::{
   confinement::{CapHandle, ConfinedDir, ConfinedRoot, FileRootIdentity, RootCache, clean_rel_cow, resolve_realpath_sync},
-  io_util::{Op, cap_to_stats, classify_io, denied, err_for, io_err, is_dir_err, mismatch, not_dir, to_path},
+  io_util::{Op, cap_to_stats, classify_io, denied, err_for, io_err, is_dir_err, mismatch, not_dir, to_path, to_version},
 };
 use crate::{
   FsError, FsErrorCode, FsResult, Stats, WriteOptions,
@@ -115,9 +115,10 @@ pub(super) fn open_atomic_temp(path: &Path, root: Option<&Path>, cache: Option<&
   Ok((gf, AtomicTempTarget { guard, leaf, conf_root }))
 }
 
-pub(super) fn commit_atomic_temp(mut gf: GuardedFile, tail: &[u8], target: AtomicTempTarget, url: &Url, opts: &WriteOptions) -> FsResult<()> {
+pub(super) fn commit_atomic_temp(mut gf: GuardedFile, tail: &[u8], target: AtomicTempTarget, url: &Url, opts: &WriteOptions) -> FsResult<Option<String>> {
   let is_conf = target.is_conf();
   flush_file(&mut gf.file, tail, opts.sync).map_err(|e| err_for(is_conf, e, url, Op::Mut))?;
+  let version = gf.file.metadata().ok().map(|m| to_version(&m));
   drop(gf);
   let pdir = target.guard.parent();
   if let Some(ref root) = target.conf_root {
@@ -148,5 +149,5 @@ pub(super) fn commit_atomic_temp(mut gf: GuardedFile, tail: &[u8], target: Atomi
   if opts.sync {
     sync_dir(pdir).map_err(|e| err_for(is_conf, e, url, Op::Mut))?;
   }
-  Ok(())
+  Ok(version)
 }

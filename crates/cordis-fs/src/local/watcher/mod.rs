@@ -294,7 +294,7 @@ impl Subscriber {
     !self.is_file && self.recursive
   }
   fn alive(&self) -> Option<Arc<Watcher>> {
-    self.weak.upgrade().filter(|w| !w.is_closed())
+    (!self.hub_released.load(Ordering::Acquire)).then(|| self.weak.upgrade().filter(|w| !w.is_closed())).flatten()
   }
   fn filter_ok(&self, cand: &Path, is_dir: Option<bool>) -> bool {
     self.is_file
@@ -323,7 +323,7 @@ impl Subscriber {
     let mut visited = 0usize;
     while visited < budget {
       let Some((dir, depth)) = self.pending_seed.pop_front() else { break };
-      if shutdown.load(Ordering::Acquire) || w.is_closed() || self.known_dirs.entries.len() >= MAX_KNOWN_DIRS {
+      if shutdown.load(Ordering::Acquire) || w.is_closed() || self.hub_released.load(Ordering::Acquire) || self.known_dirs.entries.len() >= MAX_KNOWN_DIRS {
         self.pending_seed.clear();
         break;
       }
@@ -345,7 +345,7 @@ impl Subscriber {
         rd.flatten().filter_map(|e| e.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()).then(|| e.path())).collect()
       };
       for p in subdirs {
-        if shutdown.load(Ordering::Acquire) || w.is_closed() || self.known_dirs.entries.len() >= MAX_KNOWN_DIRS {
+        if shutdown.load(Ordering::Acquire) || w.is_closed() || self.hub_released.load(Ordering::Acquire) || self.known_dirs.entries.len() >= MAX_KNOWN_DIRS {
           self.pending_seed.clear();
           break;
         }
