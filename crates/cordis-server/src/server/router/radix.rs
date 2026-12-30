@@ -8,66 +8,7 @@ pub(super) type RouteMap<K, V> = HashMap<K, V, FastBuildHasher>;
 pub(super) type MatchedEntry<'a, E> = (u64, &'a E, Option<MatchedParams>);
 pub(super) const MAX_OPTIONAL_PARAMS: usize = 4;
 
-pub(super) enum CapBuf<'a> {
-  Inline([&'a str; 8], usize),
-  Heap(Vec<&'a str>),
-}
-
-impl<'a> CapBuf<'a> {
-  #[inline]
-  pub(super) fn new() -> Self {
-    Self::Inline([""; 8], 0)
-  }
-
-  #[inline]
-  pub(super) fn len(&self) -> usize {
-    match self {
-      Self::Inline(_, n) => *n,
-      Self::Heap(v) => v.len(),
-    }
-  }
-
-  #[inline]
-  pub(super) fn clear(&mut self) {
-    match self {
-      Self::Inline(_, n) => *n = 0,
-      Self::Heap(v) => v.clear(),
-    }
-  }
-
-  #[inline]
-  pub(super) fn truncate(&mut self, len: usize) {
-    match self {
-      Self::Inline(_, n) => *n = (*n).min(len),
-      Self::Heap(v) => v.truncate(len),
-    }
-  }
-
-  #[inline]
-  pub(super) fn push(&mut self, s: &'a str) {
-    match self {
-      Self::Inline(arr, n) if *n < arr.len() => {
-        arr[*n] = s;
-        *n += 1;
-      }
-      Self::Inline(arr, n) => {
-        let mut v = Vec::with_capacity(arr.len() * 2);
-        v.extend_from_slice(&arr[..*n]);
-        v.push(s);
-        *self = Self::Heap(v);
-      }
-      Self::Heap(v) => v.push(s),
-    }
-  }
-
-  #[inline]
-  pub(super) fn as_slice(&self) -> &[&'a str] {
-    match self {
-      Self::Inline(arr, n) => &arr[..*n],
-      Self::Heap(v) => v.as_slice(),
-    }
-  }
-}
+pub(super) type CapBuf<'a> = Vec<&'a str>;
 pub(super) const M_GET: u16 = 1 << 0;
 pub(super) const M_HEAD: u16 = 1 << 1;
 pub(super) const M_POST: u16 = 1 << 2;

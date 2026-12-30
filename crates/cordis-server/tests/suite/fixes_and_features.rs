@@ -1212,3 +1212,306 @@ async fn server_route_check_event_sees_scoped_state_across_dispatch_paths() {
 
   dispose(&ctx).await;
 }
+
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn http2_early_reject_and_response_strip_forbidden_connection_headers() {
+  let (ctx, srv, cert_pem) = start_h2_server(|cfg| {
+    cfg.max_header_bytes = 256;
+  })
+  .await;
+  srv
+    .get_async(&ctx, "/hop", |_req, res| async move {
+      res.set_header("connection", "keep-alive, x-custom-hop").set_header("keep-alive", "timeout=5").set_header("x-custom-hop", "should-strip").set_header("x-safe", "keep-me").text("h2-ok");
+      Ok(())
+    })
+    .unwrap();
+
+  let url = format!("https://127.0.0.1:{}", srv.port());
+  let (ok_status, ok_safe, ok_conn, ok_ka, ok_custom, ok_body, rej_status, rej_conn) = run_h2_client(cert_pem, move |client| async move {
+    let ok = client.get(format!("{url}/hop")).send().await.unwrap();
+    let ok_status = ok.status().as_u16();
+    let ok_safe = ok.headers().get("x-safe").and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let ok_conn = ok.headers().get("connection").is_some();
+    let ok_ka = ok.headers().get("keep-alive").is_some();
+    let ok_custom = ok.headers().get("x-custom-hop").is_some();
+    let ok_body = String::from_utf8(ok.body().await.unwrap().to_vec()).unwrap();
+
+    let big_hdr = "a".repeat(400);
+    let rej = client.get(format!("{url}/hop")).header("x-huge", big_hdr).send().await.unwrap();
+    let rej_status = rej.status().as_u16();
+    let rej_conn = rej.headers().get("connection").is_some();
+    (ok_status, ok_safe, ok_conn, ok_ka, ok_custom, ok_body, rej_status, rej_conn)
+  })
+  .await;
+
+  assert_eq!(ok_status, 200);
+  assert_eq!(ok_safe.as_deref(), Some("keep-me"));
+  assert!(!ok_conn, "HTTP/2 response must strip connection header");
+  assert!(!ok_ka, "HTTP/2 response must strip keep-alive header");
+  assert!(!ok_custom, "HTTP/2 response must strip Connection-nominated hop-by-hop header");
+  assert_eq!(ok_body, "h2-ok");
+
+  assert_eq!(rej_status, 431);
+  assert!(!rej_conn, "HTTP/2 early 431 rejection must omit connection header");
+
+  dispose(&ctx).await;
+}
+
+#[cfg(all(unix, feature = "static-files"))]
+#[tokio::test]
+async fn single_file_disallowed_precompressed_sibling_falls_back_to_uncompressed() {
+  use cordis_core::Context;
+  use cordis_fs::{Fs, LocalFs};
+  use cordis_server::{CompressionConfig, NamedFile, SendFileOptions, Server, static_files::DotfilesPolicy};
+  use std::sync::Arc;
+
+  let tmp = TempDir::new("single-file-pre-fb");
+  let base = tmp.path();
+  let root = base.join("root");
+  std::fs::create_dir_all(&root).unwrap();
+  std::fs::write(base.join("outside.br"), b"OUTSIDE_SECRET").unwrap();
+  std::fs::write(root.join(".hidden.gz"), b"HIDDEN_SECRET").unwrap();
+  std::fs::write(root.join("hello.txt"), b"PLAIN_TEXT").unwrap();
+  std::os::unix::fs::symlink(base.join("outside.br"), root.join("hello.txt.br")).unwrap();
+  std::os::unix::fs::symlink(root.join(".hidden.gz"), root.join("hello.txt.gz")).unwrap();
+
+  let ctx = Context::new();
+  let fs = Arc::new(Fs::new());
+  let _m = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let srv = Server::new_in_memory(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).unwrap();
+
+  let fs1 = Arc::clone(&fs);
+  let root1 = root.to_string_lossy().into_owned();
+  srv
+    .get_async(&ctx, "/send", move |req, res| {
+      let (fs, root) = (Arc::clone(&fs1), root1.clone());
+      async move {
+        let opts = SendFileOptions::new().with_root(root).with_precompressed(true).with_dotfiles(DotfilesPolicy::Deny);
+        res.send_file(&req, &fs, "hello.txt", &opts).await?;
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let fs2 = Arc::clone(&fs);
+  let root2 = root.to_string_lossy().into_owned();
+  srv
+    .get_async(&ctx, "/named", move |req, res| {
+      let (fs, root) = (Arc::clone(&fs2), root2.clone());
+      async move {
+        let opts = SendFileOptions::new().with_root(root).with_precompressed(true).with_dotfiles(DotfilesPolicy::Ignore);
+        let nf = NamedFile::open_for_request(&req, &fs, "hello.txt", opts).await?;
+        res.send(nf)?;
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  for path in ["/send", "/named"] {
+    for ae in ["br", "gzip", "br, gzip"] {
+      let r = srv.inject(Request::get(path).with_header("accept-encoding", ae)).await;
+      assert_eq!(r.status, 200, "path={path} ae={ae}");
+      assert_eq!(r.headers.get("content-encoding"), None, "path={path} ae={ae}");
+      assert_eq!(r.into_text().await.unwrap(), "PLAIN_TEXT", "path={path} ae={ae}");
+    }
+  }
+  dispose(&ctx).await;
+}
+
+#[cfg(all(unix, feature = "static-files"))]
+#[tokio::test]
+async fn static_files_atomic_symlink_root_swap_serves_new_release() {
+  use cordis_core::Context;
+  use cordis_fs::{Fs, LocalFs};
+  use cordis_server::{
+    CompressionConfig, Server,
+    static_files::{self, StaticConfig},
+  };
+  use std::sync::Arc;
+
+  let tmp = TempDir::new("static-atomic-swap");
+  let v1 = tmp.path().join("v1");
+  let v2 = tmp.path().join("v2");
+  let current = tmp.path().join("current");
+  let next_link = tmp.path().join("current.next");
+  std::fs::create_dir_all(&v1).unwrap();
+  std::fs::create_dir_all(&v2).unwrap();
+  std::fs::write(v1.join("app.txt"), b"release-v1").unwrap();
+  std::fs::write(v2.join("app.txt"), b"release-v2").unwrap();
+  std::os::unix::fs::symlink(&v1, &current).unwrap();
+
+  let ctx = Context::new();
+  let fs = Fs::new();
+  let _m = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  ctx.provide(Arc::new(fs)).unwrap();
+  let srv = Server::new_in_memory(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).unwrap();
+  static_files::register(&ctx, StaticConfig { root: current.to_string_lossy().into_owned(), fallthrough: false, ..StaticConfig::default() }).unwrap();
+
+  let r1 = srv.inject(Request::get("/app.txt")).await;
+  assert_eq!((r1.status, r1.into_text().await.unwrap().as_str()), (200, "release-v1"));
+
+  // Atomic symlink swap: current -> v2
+  std::os::unix::fs::symlink(&v2, &next_link).unwrap();
+  std::fs::rename(&next_link, &current).unwrap();
+
+  let r2 = srv.inject(Request::get("/app.txt")).await;
+  assert_eq!((r2.status, r2.into_text().await.unwrap().as_str()), (200, "release-v2"));
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
+async fn server_start_failure_does_not_leak_service_registration() {
+  use cordis_core::Context;
+  use cordis_server::Server;
+
+  let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+  let port = occupied.local_addr().unwrap().port();
+  let ctx = Context::new();
+  let cfg = ServerConfig { host: "127.0.0.1".into(), port, ..ServerConfig::default() };
+  let err = Server::start(&ctx, cfg).await;
+  assert!(err.is_err());
+  assert!(ctx.get_named::<Server>("std:server").is_none(), "failed Server::start must not leave std:server registered");
+  drop(occupied);
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
+async fn typed_handler_verb_shortcuts_on_server_and_group() {
+  use cordis_core::Context;
+  use cordis_server::{Headers, Path, RouteHooks, Server};
+
+  let ctx = Context::new();
+  let srv = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+
+  srv.get_handler(&ctx, "/g/:id", |Path(id): Path<String>| async move { format!("get:{id}") }).unwrap();
+  srv.post_handler(&ctx, "/p", || async { "post" }).unwrap();
+  srv.put_handler(&ctx, "/u", || async { "put" }).unwrap();
+  srv.patch_handler(&ctx, "/pa", || async { "patch" }).unwrap();
+  srv.delete_handler(&ctx, "/d", || async { "delete" }).unwrap();
+  srv.head_handler(&ctx, "/h", || async { "head" }).unwrap();
+  srv.options_handler(&ctx, "/o", || async { "options" }).unwrap();
+  srv.all_handler(&ctx, "/a", || async { "all" }).unwrap();
+  srv
+    .handle_with_hooks(
+      &ctx,
+      "GET",
+      "/hooked",
+      RouteOptions::new(),
+      RouteHooks::new().on_send(|_req, res| async move {
+        res.set_header("x-hook", "yes");
+        Ok(())
+      }),
+      || async { "hooked-ok" },
+    )
+    .unwrap();
+
+  let grp = srv.group(&ctx, "/api");
+  grp.get_handler("/items/:id", |Path(id): Path<String>| async move { format!("grp-get:{id}") }).unwrap();
+  grp.post_handler("/items", || async { "grp-post" }).unwrap();
+
+  assert_eq!(srv.inject(Request::get("/g/42")).await.into_text().await.unwrap(), "get:42");
+  assert_eq!(srv.inject(Request::post("/p")).await.into_text().await.unwrap(), "post");
+  assert_eq!(srv.inject(Request::put("/u")).await.into_text().await.unwrap(), "put");
+  assert_eq!(srv.inject(Request::patch("/pa")).await.into_text().await.unwrap(), "patch");
+  assert_eq!(srv.inject(Request::delete("/d")).await.into_text().await.unwrap(), "delete");
+  assert_eq!(srv.inject(Request::new("HEAD", "/h", Headers::new(), None, BodyLimit::default())).await.status, 200);
+  assert_eq!(srv.inject(Request::new("OPTIONS", "/o", Headers::new(), None, BodyLimit::default())).await.into_text().await.unwrap(), "options");
+  assert_eq!(srv.inject(Request::post("/a")).await.into_text().await.unwrap(), "all");
+  let hk = srv.inject(Request::get("/hooked")).await;
+  assert_eq!((hk.status, hk.headers.get("x-hook")), (200, Some("yes")));
+  assert_eq!(hk.into_text().await.unwrap(), "hooked-ok");
+  assert_eq!(srv.inject(Request::get("/api/items/7")).await.into_text().await.unwrap(), "grp-get:7");
+  assert_eq!(srv.inject(Request::post("/api/items")).await.into_text().await.unwrap(), "grp-post");
+  dispose(&ctx).await;
+}
+
+#[cfg(feature = "ssr")]
+#[tokio::test]
+async fn ssr_bridge_uses_nonce_generator_redacts_errors_and_preserves_shell_meta() {
+  use cordis_core::Context;
+  use cordis_server::{CompressionConfig, Server};
+  use cordis_ssr::{RenderOptions, ResponseMeta, SsrError, h};
+
+  let ctx = Context::new();
+  let srv = Server::new_in_memory(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).unwrap();
+
+  // 1. Custom nonce_generator is honored in set_html_stream_with_options and set_html_stream_prepared.
+  srv
+    .get_async(&ctx, "/custom-nonce-stream", |_req, res| async move {
+      let opts = RenderOptions::new().with_nonce_generator(|| Ok("customGenNonce_123".into()));
+      res.set_html_stream_with_options(h("p").text("ok"), opts);
+      Ok(())
+    })
+    .unwrap();
+  srv
+    .get_async(&ctx, "/custom-nonce-prepared", |_req, res| async move {
+      let opts = RenderOptions::new().with_nonce_generator(|| Ok("preparedGenNonce_456".into()));
+      res.set_html_stream_prepared(h("p").text("ok"), opts).await?;
+      Ok(())
+    })
+    .unwrap();
+
+  // 2. Failing nonce_generator returns redacted 500 with X-Content-Type-Options: nosniff.
+  srv
+    .get_async(&ctx, "/failing-nonce", |_req, res| async move {
+      let opts = RenderOptions::new().with_nonce_generator(|| Err(SsrError::from("SECRET_INTERNAL_RNG_FAILURE")));
+      res.set_html_stream_with_options(h("p").text("never"), opts);
+      Ok(())
+    })
+    .unwrap();
+
+  // 3. ResponseMeta mutated during streaming shell (on_shell_ready) is preserved before sealing.
+  srv
+    .get_async(&ctx, "/shell-meta", |_req, res| async move {
+      let meta = ResponseMeta::new();
+      let shell_meta = meta.clone();
+      let opts = RenderOptions::new().with_response_meta(meta.clone()).with_on_shell_ready(move || {
+        assert!(shell_meta.set_status(202));
+        assert!(shell_meta.insert_header("x-shell-header", "from-shell"));
+      });
+      res.set_html_stream_with_options(h("p").text("shell-body"), opts);
+      assert!(meta.is_sealed());
+      Ok(())
+    })
+    .unwrap();
+
+  let r1 = srv.inject(Request::get("/custom-nonce-stream")).await;
+  assert_eq!(r1.status, 200);
+  assert_eq!(r1.headers.get("content-security-policy"), Some("script-src 'nonce-customGenNonce_123' 'strict-dynamic'; object-src 'none'; base-uri 'none'"));
+
+  let r2 = srv.inject(Request::get("/custom-nonce-prepared")).await;
+  assert_eq!(r2.status, 200);
+  assert_eq!(r2.headers.get("content-security-policy"), Some("script-src 'nonce-preparedGenNonce_456' 'strict-dynamic'; object-src 'none'; base-uri 'none'"));
+
+  let r3 = srv.inject(Request::get("/failing-nonce")).await;
+  assert_eq!(r3.status, 500);
+  assert_eq!(r3.headers.get("x-content-type-options"), Some("nosniff"));
+  let body3 = r3.into_text().await.unwrap();
+  assert_eq!(body3, "Internal Server Error");
+  assert!(!body3.contains("SECRET_INTERNAL_RNG_FAILURE"));
+
+  let r4 = srv.inject(Request::get("/shell-meta")).await;
+  assert_eq!(r4.status, 202);
+  assert_eq!(r4.headers.get("x-shell-header"), Some("from-shell"));
+  assert_eq!(r4.into_text().await.unwrap(), "<p>shell-body</p>");
+
+  dispose(&ctx).await;
+}
+
+#[cfg(unix)]
+#[test]
+fn public_bind_unix_listener_helper_binds_and_cleans_up() {
+  use std::os::unix::fs::PermissionsExt;
+
+  let dir = TempDir::new("pub-uds-helper");
+  let sock = dir.join("helper.sock");
+  let sock_str = sock.to_str().unwrap();
+  let (listener, cleanup) = cordis_server::server::unix_socket::bind_unix_listener(sock_str, Some(0o600)).unwrap();
+  assert!(sock.exists());
+  assert_eq!(std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o600);
+  assert!(cleanup.id().is_some());
+  drop(listener);
+  drop(cleanup);
+  assert!(!sock.exists());
+}

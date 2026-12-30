@@ -56,11 +56,11 @@ fn format_req_id(mut v: u64, buf: &mut [u8; 20]) -> &[u8] {
   buf
 }
 
-pub(super) fn check_early_reject(state: &ServerState, hbytes: usize) -> Option<HttpResponseData> {
+pub(super) fn check_early_reject(state: &ServerState, hbytes: usize, close_hdr: bool) -> Option<HttpResponseData> {
   if state.flags.closing.load(Ordering::Acquire) && state.config.return_503_on_closing {
-    Some(early_response(503, b"Service Unavailable", true))
+    Some(early_response(503, b"Service Unavailable", close_hdr))
   } else if state.config.max_header_bytes > 0 && hbytes > state.config.max_header_bytes {
-    Some(early_response(431, b"Request Header Fields Too Large", true))
+    Some(early_response(431, b"Request Header Fields Too Large", close_hdr))
   } else {
     None
   }
@@ -122,7 +122,7 @@ pub(super) async fn execute_http_pipeline(state: &Arc<ServerState>, req: Request
 pub(super) async fn execute_http_pipeline_with_snap(state: &Arc<ServerState>, snap: &Arc<DispatchSnapshot>, req: Request, hbytes: usize) -> HttpResponseData {
   state.active.fetch_add(1, Ordering::AcqRel);
   let _guard = ActiveGuard(state);
-  if let Some(early) = check_early_reject(state, hbytes) {
+  if let Some(early) = check_early_reject(state, hbytes, true) {
     return early;
   }
   let has_on_response = state.flags.has_on_response.load(Ordering::Acquire);
