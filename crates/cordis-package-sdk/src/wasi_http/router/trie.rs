@@ -339,12 +339,12 @@ impl<H> StaticChildren<H> {
       }
     }
   }
-  fn map_handlers<H2>(self, wrap: &impl Fn(H) -> H2) -> StaticChildren<H2> {
+  fn map_handlers_with<H2>(self, wrap: &impl Fn(H) -> H2, wrap_fb: &impl Fn(H) -> H2) -> StaticChildren<H2> {
     match self {
       Self::Empty => StaticChildren::Empty,
-      Self::One(k, v) => StaticChildren::One(k, Box::new(v.map_handlers(wrap))),
-      Self::Small(xs) => StaticChildren::Small(xs.into_iter().map(|(k, v)| (k, v.map_handlers(wrap))).collect()),
-      Self::Map(m) => StaticChildren::Map(m.into_iter().map(|(k, v)| (k, v.map_handlers(wrap))).collect()),
+      Self::One(k, v) => StaticChildren::One(k, Box::new(v.map_handlers_with(wrap, wrap_fb))),
+      Self::Small(xs) => StaticChildren::Small(xs.into_iter().map(|(k, v)| (k, v.map_handlers_with(wrap, wrap_fb))).collect()),
+      Self::Map(m) => StaticChildren::Map(m.into_iter().map(|(k, v)| (k, v.map_handlers_with(wrap, wrap_fb))).collect()),
     }
   }
   fn drain_into(self, mut f: impl FnMut(Box<str>, TrieNode<H>)) {
@@ -403,16 +403,22 @@ impl<H> TrieNode<H> {
     }
     cur
   }
-  pub(super) fn map_handlers<H2>(self, wrap: &impl Fn(H) -> H2) -> TrieNode<H2> {
+  fn map_handlers_with<H2>(self, wrap: &impl Fn(H) -> H2, wrap_fb: &impl Fn(H) -> H2) -> TrieNode<H2> {
     let map_e = |e: RouteEntry<H>| RouteEntry { handler: wrap(e.handler), param_names: e.param_names };
     TrieNode {
-      static_children: self.static_children.map_handlers(wrap),
-      param_child: self.param_child.map(|c| Box::new(c.map_handlers(wrap))),
-      wildcard_child: self.wildcard_child.map(|c| Box::new(c.map_handlers(wrap))),
+      static_children: self.static_children.map_handlers_with(wrap, wrap_fb),
+      param_child: self.param_child.map(|c| Box::new(c.map_handlers_with(wrap, wrap_fb))),
+      wildcard_child: self.wildcard_child.map(|c| Box::new(c.map_handlers_with(wrap, wrap_fb))),
       exact_handlers: self.exact_handlers.into_iter().map(|(m, e)| (m, map_e(e))).collect(),
       any_handler: self.any_handler.map(map_e),
-      fallback: self.fallback.map(|e| Box::new(map_e(*e))),
+      fallback: self.fallback.map(|e| Box::new(RouteEntry { handler: wrap_fb(e.handler), param_names: e.param_names })),
     }
+  }
+  pub(super) fn map_handlers<H2>(self, wrap: &impl Fn(H) -> H2) -> TrieNode<H2> {
+    self.map_handlers_with(wrap, wrap)
+  }
+  pub(super) fn map_route_handlers(self, wrap: &impl Fn(H) -> H) -> Self {
+    self.map_handlers_with(wrap, &|h| h)
   }
   pub(super) fn merge_from(&mut self, other: Self, prefix: &[Box<str>]) {
     let prepend = |mut e: RouteEntry<H>| {
