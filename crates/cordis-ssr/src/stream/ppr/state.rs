@@ -8,16 +8,12 @@ use crate::{
   response::{DEFAULT_MAX_HEADER_VALUE_BYTES, DEFAULT_MAX_OUTPUT_BYTES, is_valid_identifier_prefix},
   scan::validate_script_style_nonce_offsets,
 };
-use cordis_integrity::{Blake3Hasher, InlineMap, blake3_hash, constant_time_eq_32};
-use serde::{Deserialize, Serialize};
-use std::{
-  borrow::Cow,
-  collections::HashSet,
-  fmt,
-  future::Future,
-  prelude::v1::*,
-  sync::atomic::{Ordering, compiler_fence},
+use cordis_integrity::{
+  InlineMap, constant_time_eq_32,
+  symmetric_key::{SYMMETRIC_KEY_LEN, SymmetricKey, SymmetricKeyRing},
 };
+use serde::{Deserialize, Serialize};
+use std::{borrow::Cow, collections::HashSet, future::Future, prelude::v1::*};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostponedSlot {
@@ -78,92 +74,18 @@ impl<'de> Deserialize<'de> for PostponedState {
 }
 
 /// 32-byte symmetric authentication key for signing and verifying [`PostponedState`] envelopes.
-#[derive(Clone, Eq)]
-pub struct PprKey([u8; 32]);
-impl PartialEq for PprKey {
-  #[inline]
-  fn eq(&self, other: &Self) -> bool {
-    constant_time_eq_32(&self.0, &other.0)
-  }
-}
-impl fmt::Debug for PprKey {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_tuple("PprKey").field(&"[REDACTED]").finish()
-  }
-}
-impl PprKey {
-  pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-    Self(bytes)
-  }
-  pub fn from_secret(secret: &[u8]) -> Self {
-    Self(*blake3_hash(secret).as_bytes())
-  }
-}
-impl AsRef<Self> for PprKey {
-  #[inline]
-  fn as_ref(&self) -> &Self {
-    self
-  }
-}
-impl Drop for PprKey {
-  fn drop(&mut self) {
-    self.0.fill(0);
-    std::hint::black_box(&self.0);
-    compiler_fence(Ordering::SeqCst);
-  }
-}
+pub type PprKey = SymmetricKey;
 
 /// Primary signing key plus fallback verification keys for zero-downtime PPR key rotation.
-#[derive(Clone, PartialEq, Eq)]
-pub struct PprKeyRing {
-  primary: PprKey,
-  fallbacks: Vec<PprKey>,
-}
-impl fmt::Debug for PprKeyRing {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("PprKeyRing").field("primary", &self.primary).field("fallbacks", &self.fallbacks.len()).finish()
-  }
-}
-impl PprKeyRing {
-  pub fn new(primary: PprKey) -> Self {
-    Self { primary, fallbacks: Vec::new() }
-  }
-  pub fn with_fallback(mut self, key: PprKey) -> Self {
-    self.fallbacks.push(key);
-    self
-  }
-  pub fn with_fallbacks(mut self, keys: impl IntoIterator<Item = PprKey>) -> Self {
-    self.fallbacks.extend(keys);
-    self
-  }
-  #[inline]
-  pub fn primary(&self) -> &PprKey {
-    &self.primary
-  }
-  #[inline]
-  pub fn fallbacks(&self) -> &[PprKey] {
-    &self.fallbacks
-  }
-}
-impl AsRef<PprKey> for PprKeyRing {
-  #[inline]
-  fn as_ref(&self) -> &PprKey {
-    &self.primary
-  }
-}
-impl From<PprKey> for PprKeyRing {
-  fn from(primary: PprKey) -> Self {
-    Self::new(primary)
-  }
-}
+pub type PprKeyRing = SymmetricKeyRing;
 
 const PPR_ENVELOPE_VERSION: u8 = 1;
-const PPR_ENVELOPE_HEADER_LEN: usize = 1 + 32;
+const PPR_ENVELOPE_HEADER_LEN: usize = 1 + SYMMETRIC_KEY_LEN;
 const PPR_MAC_DOMAIN: &[u8] = b"cordis-ssr:ppr-state:v1";
 
 #[inline]
-fn compute_ppr_mac(key: &PprKey, payload: &[u8]) -> [u8; 32] {
-  let mut hasher = Blake3Hasher::new_keyed(&key.0);
+fn compute_ppr_mac(key: &PprKey, payload: &[u8]) -> [u8; SYMMETRIC_KEY_LEN] {
+  let mut hasher = key.keyed_hasher();
   hasher.update(PPR_MAC_DOMAIN).update_len_prefixed(payload);
   *hasher.finalize().as_bytes()
 }
@@ -280,7 +202,7 @@ impl PostponedState {
   pub fn to_signed_bytes(&self, key: impl AsRef<PprKey>) -> Result<Vec<u8>, SsrError> {
     let mut out = Vec::with_capacity(PPR_ENVELOPE_HEADER_LEN.saturating_add(self.prelude.len()).saturating_add(64));
     out.push(PPR_ENVELOPE_VERSION);
-    out.extend_from_slice(&[0u8; 32]);
+    out.extend_from_slice(&[0u8; SYMMETRIC_KEY_LEN]);
     let mut out = postcard::to_extend(self, out).map_err(|e| SsrError::Codec(e.to_string()))?;
     let mac = compute_ppr_mac(key.as_ref(), &out[PPR_ENVELOPE_HEADER_LEN..]);
     out[1..PPR_ENVELOPE_HEADER_LEN].copy_from_slice(&mac);
@@ -299,8 +221,8 @@ impl PostponedState {
     codec_ensure(bytes[0] == PPR_ENVELOPE_VERSION, "unsupported signed postponed state version")?;
     let payload = &bytes[PPR_ENVELOPE_HEADER_LEN..];
     codec_ensure(payload.len() <= max_bytes, "signed postponed state exceeds size limit")?;
-    let tag: [u8; 32] = bytes[1..PPR_ENVELOPE_HEADER_LEN].try_into().map_err(|_| SsrError::Codec("invalid signed postponed state header".into()))?;
-    let mac_ok = std::iter::once(&ring.primary).chain(ring.fallbacks.iter()).fold(false, |acc, k| acc | constant_time_eq_32(&compute_ppr_mac(k, payload), &tag));
+    let tag: [u8; SYMMETRIC_KEY_LEN] = bytes[1..PPR_ENVELOPE_HEADER_LEN].try_into().map_err(|_| SsrError::Codec("invalid signed postponed state header".into()))?;
+    let mac_ok = ring.iter().fold(false, |acc, k| acc | constant_time_eq_32(&compute_ppr_mac(k, payload), &tag));
     codec_ensure(mac_ok, "invalid postponed state signature")?;
     let state = decode_postcard::<PostponedStateRaw>(payload, max_bytes)?.0;
     state.validate_structural_bounds()?;
