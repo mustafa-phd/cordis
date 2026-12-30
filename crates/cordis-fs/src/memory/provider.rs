@@ -417,7 +417,7 @@ impl WalkBackend for MemWalkBackend<'_> {
       let loc = locate(root_url.clone())?;
       let (start_key, exists) = if loc.segs.is_empty() && !self.st.roots.contains_key(&loc.root) { (String::new(), false) } else { self.st.resolve(&loc.root, &loc.segs, &loc.url, FOLLOW)? };
       let root = loc.root;
-      let canon = follow_symlinks.then(|| Ok(key_to_url_from_base(self.base_url.insert(parse_url(&root)?), &start_key, true))).transpose()?;
+      let canon = follow_symlinks.then(|| FsResult::Ok(key_to_url_from_base(self.base_url.insert(parse_url(&root)?), &start_key, true))).transpose()?;
       ensure(exists || (start_key.is_empty() && !self.st.roots.contains_key(&root)), || err(FsErrorCode::NotFound, root_url))?;
       ensure(!exists || self.st.entry(&root, &start_key).is_some_and(Entry::is_dir), || err(FsErrorCode::NotADirectory, root_url))?;
       self.store = self.st.roots.get(&root);

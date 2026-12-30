@@ -43,5 +43,5 @@ pub use provider::{
   BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, DirEntryStream, FileHandle, FsProvider, MAX_READ_AT_LEN, OpContext, OpenedBody, RangeCapability, ReadResult, ResolveAndOpenResult,
   SupportedOps, bytes_stream, collect_stream, empty_stream,
 };
-pub use service::{FileRef, Fs, MountGuard, OpenedFile, TempDir, TempFile, WriteSource};
+pub use service::{FileRef, Fs, MountGuard, OpenedFile, PersistError, TempDir, TempFile, WriteSource};
 pub use watcher::{ChangeListener, ErrorListener, EventListener, ReadyListener, WatchDisposer, WatchEvent, WatchEventKind, WatchOptions, Watcher};

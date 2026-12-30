@@ -2504,3 +2504,108 @@ async fn confined_raii_temp_dir_and_temp_file_memory() {
   assert_err!(scoped.temp_dir("memory:///outside/bad-").await, InterceptDenied);
   assert_err!(scoped.temp_file("memory:///outside/bad-").await, InterceptDenied);
 }
+
+#[tokio::test]
+async fn temp_file_persist_and_noclobber_memory() {
+  use cordis_fs::PersistError;
+  use std::error::Error as _;
+
+  let fs = Fs::new();
+  let _g1 = fs.mount("memory:", Arc::new(MemoryFs::new())).unwrap();
+  let _g2 = fs.mount("mem2:", Arc::new(MemoryFs::new())).unwrap();
+  fs.mkdir_all("memory:///sandbox/").await.unwrap();
+  fs.mkdir_all("memory:///outside/").await.unwrap();
+  fs.mkdir_all("mem2:///dest/").await.unwrap();
+
+  let scoped = fs.with_intercept(FsIntercept::allow("memory:///sandbox/", FsPermissionSet::ALL)).unwrap();
+
+  // 1. persist() creates destination and overwrites existing destination.
+  let tf1 = scoped.temp_file("memory:///sandbox/stage-").await.unwrap();
+  let tf1_url = tf1.url().clone();
+  tf1.write("first").await.unwrap();
+  let dest = scoped.resolve("memory:///sandbox/final.txt").unwrap();
+  let persisted = tf1.persist(&dest).await.unwrap();
+  assert_eq!(persisted, dest);
+  assert!(!scoped.exists(&tf1_url).await.unwrap());
+  assert_eq!(scoped.read_text(&dest).await.unwrap(), "first");
+
+  let tf2 = scoped.temp_file("memory:///sandbox/stage-").await.unwrap();
+  let tf2_url = tf2.url().clone();
+  tf2.write("overwritten").await.unwrap();
+  assert_eq!(tf2.persist(&dest).await.unwrap(), dest);
+  assert!(!scoped.exists(&tf2_url).await.unwrap());
+  assert_eq!(scoped.read_text(&dest).await.unwrap(), "overwritten");
+
+  // 2. persist() and persist_noclobber() to self URL disarm without deleting.
+  let tf_self = scoped.temp_file("memory:///sandbox/self-").await.unwrap();
+  let self_url = tf_self.url().clone();
+  tf_self.write("stay-1").await.unwrap();
+  assert_eq!(tf_self.persist(&self_url).await.unwrap(), self_url);
+  assert_eq!(scoped.read_text(&self_url).await.unwrap(), "stay-1");
+  scoped.remove(&self_url).await.unwrap();
+
+  let tf_self_nc = scoped.temp_file("memory:///sandbox/self-nc-").await.unwrap();
+  let self_nc_url = tf_self_nc.url().clone();
+  tf_self_nc.write("stay-2").await.unwrap();
+  assert_eq!(tf_self_nc.persist_noclobber(&self_nc_url).await.unwrap(), self_nc_url);
+  assert_eq!(scoped.read_text(&self_nc_url).await.unwrap(), "stay-2");
+  scoped.remove(&self_nc_url).await.unwrap();
+
+  // 3. persist_noclobber() rejects existing destination without clobbering and retains TempFile for retry.
+  let tf_nc = scoped.temp_file("memory:///sandbox/nc-").await.unwrap();
+  let nc_tmp_url = tf_nc.url().clone();
+  tf_nc.write("new-payload").await.unwrap();
+  let err: PersistError = tf_nc.persist_noclobber(&dest).await.unwrap_err();
+  assert_eq!(err.error.code, FsErrorCode::AlreadyExists);
+  assert!(err.to_string().contains(nc_tmp_url.as_str()));
+  assert!(err.source().is_some());
+  assert_eq!(scoped.read_text(&dest).await.unwrap(), "overwritten", "destination must not be clobbered");
+  assert!(scoped.exists(&nc_tmp_url).await.unwrap(), "temp file must remain intact on failure");
+  assert_eq!(err.file.read_text().await.unwrap(), "new-payload");
+
+  let fresh = scoped.resolve("memory:///sandbox/fresh.txt").unwrap();
+  assert_eq!(err.file.persist_noclobber(&fresh).await.unwrap(), fresh);
+  assert!(!scoped.exists(&nc_tmp_url).await.unwrap());
+  assert_eq!(scoped.read_text(&fresh).await.unwrap(), "new-payload");
+
+  // 4. Cross-mount persist() and persist_noclobber() (memory: -> mem2:).
+  let tf_xm = fs.temp_file("memory:///sandbox/xm-").await.unwrap();
+  let xm_tmp_url = tf_xm.url().clone();
+  tf_xm.write("cross-mount-1").await.unwrap();
+  let xm_dest = fs.resolve("mem2:///dest/committed.txt").unwrap();
+  assert_eq!(tf_xm.persist(&xm_dest).await.unwrap(), xm_dest);
+  assert!(!fs.exists(&xm_tmp_url).await.unwrap());
+  assert_eq!(fs.read_text(&xm_dest).await.unwrap(), "cross-mount-1");
+
+  let tf_xm_nc = fs.temp_file("memory:///sandbox/xm-nc-").await.unwrap();
+  let xm_nc_tmp_url = tf_xm_nc.url().clone();
+  tf_xm_nc.write("cross-mount-2").await.unwrap();
+  let xm_err = tf_xm_nc.persist_noclobber(&xm_dest).await.unwrap_err();
+  assert_eq!(xm_err.error.code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.read_text(&xm_dest).await.unwrap(), "cross-mount-1");
+  let xm_dest2 = fs.resolve("mem2:///dest/committed-2.txt").unwrap();
+  assert_eq!(xm_err.file.persist_noclobber(&xm_dest2).await.unwrap(), xm_dest2);
+  assert!(!fs.exists(&xm_nc_tmp_url).await.unwrap());
+  assert_eq!(fs.read_text(&xm_dest2).await.unwrap(), "cross-mount-2");
+
+  // 5. Confinement boundary rejection and automatic drop cleanup on PersistError conversion/drop.
+  let tf_deny = scoped.temp_file("memory:///sandbox/deny-").await.unwrap();
+  let deny_tmp_url = tf_deny.url().clone();
+  tf_deny.write("secret").await.unwrap();
+  let deny_err = tf_deny.persist("memory:///outside/escape.txt").await.unwrap_err();
+  assert_eq!(deny_err.error.code, FsErrorCode::InterceptDenied);
+  assert!(scoped.exists(&deny_tmp_url).await.unwrap());
+  let fs_err: cordis_fs::FsError = deny_err.into();
+  assert_eq!(fs_err.code, FsErrorCode::InterceptDenied);
+  assert!(!scoped.exists(&deny_tmp_url).await.unwrap(), "converting PersistError into FsError must clean up temp file");
+
+  let tf_deny_nc = scoped.temp_file("memory:///sandbox/deny-nc-").await.unwrap();
+  let deny_nc_url = tf_deny_nc.url().clone();
+  tf_deny_nc.write("secret").await.unwrap();
+  {
+    let err = tf_deny_nc.persist_noclobber("memory:///outside/escape-nc.txt").await.unwrap_err();
+    assert_eq!(err.error.code, FsErrorCode::InterceptDenied);
+    assert!(scoped.exists(&deny_nc_url).await.unwrap());
+  }
+  assert!(!scoped.exists(&deny_nc_url).await.unwrap(), "dropping PersistError must clean up temp file");
+}
