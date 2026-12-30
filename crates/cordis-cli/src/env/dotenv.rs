@@ -144,11 +144,12 @@ pub fn parse_dotenv(src: &str) -> Vec<(String, String)> {
   parse_dotenv_with_diagnostics(src, None).entries.into_iter().map(|e| (e.key, e.value)).collect()
 }
 struct EnvExpander<'a> {
-  proc_map: FxHashMap<&'a str, &'a str>,
-  raw: FxHashMap<&'a str, &'a str>,
-  memo_idx: FxHashMap<&'a str, usize>,
+  case_insensitive: bool,
+  proc_map: FxHashMap<Cow<'a, str>, &'a str>,
+  raw: FxHashMap<Cow<'a, str>, (&'a str, &'a str)>,
+  memo_idx: FxHashMap<Cow<'a, str>, usize>,
   memo_vals: Vec<(&'a str, String)>,
-  active: Vec<&'a str>,
+  active: Vec<String>,
   rem_steps: usize,
   total_rem_steps: usize,
   total_bytes: usize,
@@ -168,14 +169,15 @@ impl<'a> EnvExpander<'a> {
     let val = self.cap_and_account(val);
     let true = self.memo_vals.len() < MAX_EXPANDED_ENTRIES else { return Err(val) };
     let idx = self.memo_vals.len();
-    _ = (self.memo_vals.push((key, val)), self.memo_idx.insert(key, idx));
+    let norm = env_key_norm(key, self.case_insensitive);
+    _ = (self.memo_vals.push((key, val)), self.memo_idx.insert(norm, idx));
     Ok(idx)
   }
   fn eval(&mut self, key: &'a str, raw: &'a str, depth: usize, cap: usize) -> (String, bool) {
     let true = raw.as_bytes().contains(&b'$') else {
       return (if raw.len() <= cap { raw.to_owned() } else { raw[..raw.floor_char_boundary(cap)].to_owned() }, false);
     };
-    self.active.push(key);
+    self.active.push(env_key_norm(key, self.case_insensitive).into_owned());
     let (saved_cap, saved_tainted, mut out) = (std::mem::replace(&mut self.cap, cap), std::mem::replace(&mut self.tainted, false), String::with_capacity(raw.len().min(cap)));
     expand_template(raw, &mut out, depth, self);
     let child_tainted = self.tainted;
@@ -183,16 +185,17 @@ impl<'a> EnvExpander<'a> {
     (out, child_tainted)
   }
   fn lookup_ref(&mut self, name: &str, depth: usize) -> Option<Cow<'_, str>> {
+    let norm = env_key_norm(name, self.case_insensitive);
     if !self.proc_map.is_empty()
-      && let Some(&val) = self.proc_map.get(name)
+      && let Some(&val) = self.proc_map.get(norm.as_ref())
     {
       return Some(Cow::Borrowed(val));
     }
-    if let Some(&idx) = self.memo_idx.get(name) {
+    if let Some(&idx) = self.memo_idx.get(norm.as_ref()) {
       return Some(Cow::Borrowed(self.memo_vals[idx].1.as_str()));
     }
-    let false = self.active.contains(&name) else { return (self.tainted = true, Some(Cow::Borrowed(""))).1 };
-    let (&key_ref, &raw) = self.raw.get_key_value(name)?;
+    let false = self.active.iter().any(|a| a.as_str() == norm.as_ref()) else { return (self.tainted = true, Some(Cow::Borrowed(""))).1 };
+    let &(key_ref, raw) = self.raw.get(norm.as_ref())?;
     let cap = self.value_cap();
     let false = (cap == 0 || depth + 1 >= MAX_EXPANSION_DEPTH || self.rem_steps == 0 || self.total_rem_steps == 0) else { return (self.tainted = true, Some(Cow::Borrowed(""))).1 };
     (self.rem_steps, self.total_rem_steps) = (self.rem_steps - 1, self.total_rem_steps - 1);
@@ -258,14 +261,15 @@ impl ExpandHooks for EnvExpander<'_> {
     })
   }
 }
-pub fn expand_env(parsed: &[(String, String)], process_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+pub fn expand_env_with_case_sensitivity(parsed: &[(String, String)], process_env: &BTreeMap<String, String>, case_insensitive: bool) -> BTreeMap<String, String> {
   let false = parsed.is_empty() else { return process_env.clone() };
   let cap_entries = parsed.len().min(MAX_EXPANDED_ENTRIES);
-  let mut raw: FxHashMap<&str, &str> = FxHashMap::with_capacity_and_hasher(parsed.len(), Default::default());
-  raw.extend(parsed.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-  let mut proc_map: FxHashMap<&str, &str> = FxHashMap::with_capacity_and_hasher(process_env.len(), Default::default());
-  (!process_env.is_empty()).then(|| proc_map.extend(process_env.iter().map(|(k, v)| (k.as_str(), v.as_str()))));
+  let mut raw: FxHashMap<Cow<'_, str>, (&str, &str)> = FxHashMap::with_capacity_and_hasher(parsed.len(), Default::default());
+  raw.extend(parsed.iter().map(|(k, v)| (env_key_norm(k.as_str(), case_insensitive), (k.as_str(), v.as_str()))));
+  let mut proc_map: FxHashMap<Cow<'_, str>, &str> = FxHashMap::with_capacity_and_hasher(process_env.len(), Default::default());
+  (!process_env.is_empty()).then(|| proc_map.extend(process_env.iter().map(|(k, v)| (env_key_norm(k.as_str(), case_insensitive), v.as_str()))));
   let mut exp = EnvExpander {
+    case_insensitive,
     proc_map,
     raw,
     memo_idx: FxHashMap::with_capacity_and_hasher(cap_entries, Default::default()),
@@ -281,18 +285,22 @@ pub fn expand_env(parsed: &[(String, String)], process_env: &BTreeMap<String, St
   for (key, _) in parsed {
     let k = key.as_str();
     let true = exp.memo_vals.len() < MAX_EXPANDED_ENTRIES else { break };
-    let false = ((!exp.proc_map.is_empty() && exp.proc_map.contains_key(k)) || exp.memo_idx.contains_key(k)) else { continue };
+    let norm = env_key_norm(k, case_insensitive);
+    let false = ((!exp.proc_map.is_empty() && exp.proc_map.contains_key(norm.as_ref())) || exp.memo_idx.contains_key(norm.as_ref())) else { continue };
     let cap = exp.value_cap();
     let false = cap == 0 else {
       _ = exp.memoize(k, String::new());
       continue;
     };
-    let raw_v = exp.raw.get(k).copied().unwrap_or("");
+    let (key_ref, raw_v) = exp.raw.get(norm.as_ref()).copied().unwrap_or((k, ""));
     exp.rem_steps = MAX_EXPANSION_STEPS.min(exp.total_rem_steps);
-    let (out, _) = exp.eval(k, raw_v, 0, cap);
-    exp.memoize(k, out).err().into_iter().for_each(|val| extra.push((k, val)));
+    let (out, _) = exp.eval(key_ref, raw_v, 0, cap);
+    exp.memoize(key_ref, out).err().into_iter().for_each(|val| extra.push((key_ref, val)));
   }
   let mut env = process_env.clone();
   exp.memo_vals.into_iter().chain(extra).for_each(|(k, v)| _ = env.insert(k.to_string(), v));
   env
+}
+pub fn expand_env(parsed: &[(String, String)], process_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+  expand_env_with_case_sensitivity(parsed, process_env, ENV_KEYS_CASE_INSENSITIVE)
 }

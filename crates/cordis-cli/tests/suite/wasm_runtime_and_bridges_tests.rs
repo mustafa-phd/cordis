@@ -11,7 +11,7 @@ use crate::common::{
 use crate::common::{spawn_static_http, spawn_test_http_server};
 #[cfg(all(feature = "hmr", feature = "template"))]
 use cordis_cli::HmrConfig;
-#[cfg(all(feature = "hmr", any(feature = "server", feature = "template")))]
+#[cfg(feature = "hmr")]
 use cordis_cli::ReloadEvent;
 #[cfg(feature = "ssr")]
 use cordis_cli::wasm_bridges::SsrBridge;
@@ -3725,3 +3725,43 @@ crate::common::mt_test!(unnamed_cli_wasm_manifest_preserves_capabilities_under_f
   assert!(clamped.allowed_provides().contains("custom:demo") && !clamped.allowed_provides().contains("custom:other"));
   rt.shutdown().await;
 });
+
+#[cfg(feature = "template")]
+#[tokio::test]
+async fn template_config_zero_render_timeout_maps_to_none_and_slot_resolver_propagates_errors() {
+  // 1. render_options.render_timeout_ms = 0 maps to None (unlimited); positive value preserved.
+  let cfg_zero = cordis_cli::parse_template_config_value(&cfg_val!({ "render_options": { "render_timeout_ms": 0 } })).unwrap();
+  assert_eq!(cfg_zero.render_options.render_timeout, None);
+  let cfg_pos = cordis_cli::parse_template_config_value(&cfg_val!({ "render_options": { "render_timeout_ms": 250 } })).unwrap();
+  assert_eq!(cfg_pos.render_options.render_timeout, Some(Duration::from_millis(250)));
+
+  // 2. SsrBridgeSlotResolver in NativeRuntime propagates failing WASM slot provider as Err (not Ok(None)).
+  let dir = TestProject::new("slot-resolver-error-prop").with_config("- id: tpl\n  name: \"@cordisjs/template\"\n  config:\n    render_options:\n      error_mode: strict\n");
+  let cfg = WorkerConfig { base_url: Some(crate::common::ps(dir.path())), path: crate::common::ps(dir.cfg_path()), allow_unsigned_wasm: true, env: no_env_opts(), ..Default::default() };
+  let rt = boot_runtime(&cfg).await;
+  let resolver = rt.ctx().get_named::<cordis_template::TemplateSlotResolverService>(cordis_template::SERVICE_TEMPLATE_SLOT_RESOLVER).expect("slot resolver registered");
+  let ssr_rpc = rt.ctx().get_named::<WasmRpcService>(SERVICE_SSR).expect("ssr rpc registered");
+
+  // Unregistered slot returns Ok(None) (falls back to template default slot content).
+  assert_eq!(resolver.resolve_slot("missing_slot", &[]).await.unwrap(), None);
+
+  // Register a slot provider backed by an event with no listener / failing handler so render_slot returns None.
+  let caller = pcaller(99, &WasmResourceLimits::default());
+  let _reg: cordis_package_wasm::wire::services::ssr::RegisterSlotProviderResponse =
+    rpc_ok(&ssr_rpc, &caller, "register_slot_provider", &RegisterSlotProviderRequest { slot_name: "broken_slot".into(), priority: 0, source: SlotProviderSource::Event("nonexistent:slot_ev".into()) })
+      .await;
+  assert!(resolver.has_provider_for("broken_slot"));
+
+  let err = resolver.resolve_slot("broken_slot", &[]).await.unwrap_err().to_string();
+  assert!(err.contains("broken_slot"), "expected slot name in error, got: {err}");
+
+  // Verify TemplateService in ErrorMode::Strict propagates the slot error rather than falling back silently.
+  let tpl_svc = rt.ctx().get_service::<TemplateService>().expect("TemplateService provided");
+  tpl_svc.register_template("strict.cordis", r#"<div><slot name="broken_slot">fallback</slot></div>"#).unwrap();
+  use futures_util::TryStreamExt as _;
+  let stream = tpl_svc.render_stream("strict.cordis", &HashMap::new()).unwrap();
+  let render_err = stream.try_collect::<Vec<_>>().await.unwrap_err().to_string();
+  assert!(render_err.contains("broken_slot"), "ErrorMode::Strict must propagate slot provider error, got: {render_err}");
+
+  rt.shutdown().await;
+}

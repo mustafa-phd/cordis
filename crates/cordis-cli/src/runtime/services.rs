@@ -140,7 +140,7 @@ pub(super) fn register_wasm_rpc_bridges(
   let lt = logger.clone();
   let log_svc = wasm_bridges::logger_rpc_service_with_sink(move |e| {
     use ws::logger::LogLevel::*;
-    emit_wasm_log(&lt, &[Error, Warn, Info, Debug, Trace], e.level, &e.target, e.message, e.fields);
+    emit_wasm_log(&lt, &[Error, Warn, Info, Debug, Trace], &e.level, &e.target, e.message, e.fields);
   });
   pn(ctx, ws::SERVICE_LOGGER, log_svc)?;
   let er = Arc::clone(&live_env);

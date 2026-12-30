@@ -13,16 +13,15 @@ use cordis_cli::{
   EnvLoadOptions, GROUP_NAME, Group, GroupAction, Include, IncludeConfig, IncludeError, InfoOptions, MAX_EVAL_DEPTH, MAX_EVAL_NODES, MAX_INTERPOLATION_DEPTH, MAX_MANIFEST_YAML_EXPANDED_BYTES,
   MAX_YAML_EXPANDED_BYTES, NativeRuntime, PatchOptions, PathSegment, SignLedgerOptions, VerifyLedgerOptions, WorkerConfig, apply_patches, build_logger, build_spec_spawner, builtin_service_feature,
   check_yaml_content, compiled_features, dump_yaml, format_doctor_report, format_info, interpolate_env_with, load_secret_key, load_secret_key_async, load_trust_store_from_paths,
-  load_wasm_manifest_file, overlay_layers_to_patches, parse_args, parse_cli_config_value, parse_fs_intercept, parse_logger_intercept, parse_overlay_yaml, parse_yaml, parse_yaml_with_limits,
-  resolve_cli_env_files, resolve_core_scalar, resolve_overlay_paths, run_doctor, run_sign_ledger, run_verify_ledger, try_collect_info, try_resolve_env_files, validate_builtin_service_config,
-  validate_mode_name, validate_secret_key_permissions,
+  load_wasm_manifest_file, matches_env_watch_path, overlay_layers_to_patches, parse_args, parse_cli_config_value, parse_fs_intercept, parse_logger_intercept, parse_overlay_yaml, parse_yaml,
+  parse_yaml_with_limits, resolve_cli_env_files, resolve_core_scalar, resolve_overlay_paths, run_check, run_doctor, run_sign_ledger, run_verify_ledger, try_collect_info, try_resolve_env_files,
+  validate_builtin_service_config, validate_mode_name, validate_secret_key_permissions,
 };
 #[cfg(feature = "builder")]
 use cordis_cli::{BuildError, validate_rust_plugin_source};
 #[cfg(feature = "json")]
 use cordis_cli::{
-  ConfigFormat, ConfigOptions, ConfigOutput, DependencyGraphSnapshot, GraphFormat, REDACTED_VALUE, dump_json, dump_json_array, format_dependency_graph, format_report_json, matches_env_watch_path,
-  run_check, run_config,
+  ConfigFormat, ConfigOptions, ConfigOutput, DependencyGraphSnapshot, GraphFormat, REDACTED_VALUE, dump_json, dump_json_array, format_dependency_graph, format_report_json, run_config,
 };
 #[cfg(all(feature = "json", feature = "server", feature = "http", feature = "template"))]
 use cordis_cli::{builtin_config_schema, decl_wasm_manifest_schema, export_config_json_schema, export_schema_type_json_schema, run_schema, run_schema_file, run_schema_for_type};
@@ -169,7 +168,8 @@ fn validates_mode_names_and_resolves_overlay_paths() {
     assert!(validate_mode_name(ok).is_ok());
   }
   for bad in ["", "../evil", "a/b", "a\\b", ".", "a..b"] {
-    assert!(validate_mode_name(bad).is_err());
+    let err = validate_mode_name(bad).unwrap_err().to_string();
+    assert!(!err.is_empty() && (err.contains("mode") || err.contains("invalid") || err.contains("empty")), "bad={bad:?}: {err}");
   }
   assert_eq!(resolve_overlay_paths("/app/cordis.yml", None).unwrap(), [Some("/app/cordis.local.yml".into()), None, None]);
   assert_eq!(resolve_overlay_paths("/app/cordis.yml", Some("dev")).unwrap(), [Some("/app/cordis.local.yml".into()), Some("/app/cordis.dev.yml".into()), Some("/app/cordis.dev.local.yml".into())]);
@@ -1507,11 +1507,13 @@ fn json_schema_export_cli_custom_depth_bounds_and_runtime_validate_parity() {
   let o = |pairs: Vec<(&str, ConfigValue)>| ConfigValue::object(pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>());
   let (server_s, _, _) = builtin_config_schema(Some("@cordisjs/server")).unwrap();
   assert!(server_s.validate(&o(vec![("port", cfg_val!(8080)), ("error_format", cfg_val!("Legacy"))])).is_ok());
-  for bad in [o(vec![("port", cfg_val!(70000))]), o(vec![("port", cfg_val!(-1))]), o(vec![("error_format", cfg_val!("xml"))])] {
-    assert!(server_s.validate(&bad).is_err());
+  for (bad, needle) in [(o(vec![("port", cfg_val!(70000))]), "port"), (o(vec![("port", cfg_val!(-1))]), "port"), (o(vec![("error_format", cfg_val!("xml"))]), "error_format")] {
+    let err = server_s.validate(&bad).unwrap_err().to_string();
+    assert!(err.contains(needle), "expected {needle} in: {err}");
   }
   let (tmpl_s, _, _) = builtin_config_schema(Some("@cordisjs/template")).unwrap();
-  assert!(tmpl_s.validate(&o(vec![("max_fuel", cfg_val!(1))])).is_ok() && tmpl_s.validate(&o(vec![("max_fuel", cfg_val!(0))])).is_err());
+  assert!(tmpl_s.validate(&o(vec![("max_fuel", cfg_val!(1))])).is_ok());
+  assert!(tmpl_s.validate(&o(vec![("max_fuel", cfg_val!(0))])).unwrap_err().to_string().contains("max_fuel"));
   assert!(
     tmpl_s.validate(&o(vec![("max_concurrent_renders", cfg_val!(1)), ("render_permit_timeout_ms", cfg_val!(0))])).is_ok()
       && tmpl_s.validate(&o(vec![("max_concurrent_renders", cfg_val!(0))])).is_err()
@@ -1528,7 +1530,7 @@ fn json_schema_export_cli_custom_depth_bounds_and_runtime_validate_parity() {
       ]))
       .is_ok()
   );
-  assert!(root_s.validate(&o(vec![("plugins", ConfigValue::Array(vec![o(vec![("id", cfg_val!("p1"))])]))])).is_err());
+  assert!(root_s.validate(&o(vec![("plugins", ConfigValue::Array(vec![o(vec![("id", cfg_val!("p1"))])]))])).unwrap_err().to_string().contains("name"));
   let (man_s, _, _) = builtin_config_schema(Some("wasm-manifest")).unwrap();
   assert!(std::ptr::eq(man_s, decl_wasm_manifest_schema()));
   let bv = |n: usize| ConfigValue::Array(vec![cfg_val!(0); n]);
@@ -1549,13 +1551,14 @@ fn json_schema_export_cli_custom_depth_bounds_and_runtime_validate_parity() {
       ]))
       .is_ok()
   );
-  for bad in [
-    o(vec![("unknown_field", cfg_val!(true))]),
-    o(vec![("limits", o(vec![("max_event_hops", cfg_val!(256))]))]),
-    o(vec![("wasi", o(vec![("stdio_mode", cfg_val!("invalid"))]))]),
-    o(vec![("signature", o(vec![("algorithm", cfg_val!("ml-dsa-65"))]))]),
+  for (bad, needle) in [
+    (o(vec![("unknown_field", cfg_val!(true))]), "unknown_field"),
+    (o(vec![("limits", o(vec![("max_event_hops", cfg_val!(256))]))]), "max_event_hops"),
+    (o(vec![("wasi", o(vec![("stdio_mode", cfg_val!("invalid"))]))]), "stdio_mode"),
+    (o(vec![("signature", o(vec![("algorithm", cfg_val!("ml-dsa-65"))]))]), "signature"),
   ] {
-    assert!(man_s.validate(&bad).is_err());
+    let err = man_s.validate(&bad).unwrap_err().to_string();
+    assert!(err.contains(needle), "expected {needle} in: {err}");
   }
 }
 #[test]
@@ -2808,3 +2811,17 @@ crate::common::mt_test!(runtime_env_watcher_is_non_recursive_and_ignores_nested_
   assert_eq!(rt.include().revision(), rev_initial + 2);
   rt.shutdown().await;
 });
+
+#[cfg(feature = "json")]
+#[test]
+fn to_json_schema_exports_dependent_schemas() {
+  use cordis_spec::schema::SchemaType;
+  let dep = SchemaType::object().required_field("billing_address", SchemaType::string()).build();
+  let schema = SchemaType::object().optional_field("credit_card", SchemaType::string()).dependent_schema("credit_card", dep).build();
+  let js = cordis_cli::to_json_schema(&schema, Some("Payment"), None);
+  let dep_schemas = js.get("dependentSchemas").expect("dependentSchemas must be emitted");
+  let cc_dep = dep_schemas.get("credit_card").expect("credit_card dependent schema missing");
+  assert_eq!(cc_dep.get("type").and_then(ConfigValue::as_str), Some("object"));
+  assert_eq!(cc_dep.get("properties").and_then(|p| p.get("billing_address")).and_then(|b| b.get("type")).and_then(ConfigValue::as_str), Some("string"));
+  assert_eq!(cc_dep.get("required").and_then(ConfigValue::as_array).and_then(|a| a.first()).and_then(ConfigValue::as_str), Some("billing_address"));
+}

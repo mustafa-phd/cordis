@@ -410,7 +410,7 @@ pub(crate) fn subscribe_service_notify(rt: &cordis_cli::NativeRuntime) -> (Arc<t
     .expect("subscribe to service events");
   (notify, sub)
 }
-#[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "hmr", feature = "template", not(target_arch = "wasm32")))]
 pub(crate) async fn wait_watcher_ready(watcher: &Arc<cordis_fs::Watcher>) {
   let (signal, rx) = common_async::ready_signal();
   let _unsub = watcher.on_ready(signal);
@@ -523,7 +523,7 @@ pub(crate) mod wasm_helpers {
   use cordis_fs::{Fs, FsProvider, local::LocalFs};
   #[cfg(feature = "hmr")]
   use serde::{Deserialize, Serialize};
-  #[cfg(feature = "hmr")]
+  #[cfg(any(feature = "hmr", feature = "ssr"))]
   use std::sync::Arc;
   pub(crate) fn build_static_plugin_wasm(call_bytes: &[u8], _event_bytes: &[u8]) -> Vec<u8> {
     build_apply_calls_wasm(&[], call_bytes, false)

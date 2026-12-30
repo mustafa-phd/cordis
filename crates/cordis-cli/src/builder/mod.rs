@@ -73,7 +73,7 @@ pub(crate) async fn build_plugin_for_doctor_async(base: &Path, cfg: &PluginBuild
 fn resolve_cargo_target_root(spec: &ResolvedPluginBuild, env_map: Option<&BTreeMap<String, String>>) -> PathBuf {
   let host = || std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
   let raw = if spec.uses_preset_build { host() } else { env_map.and_then(|m| m.get("CARGO_TARGET_DIR")).filter(|v| !v.is_empty()).map(PathBuf::from).or_else(host) };
-  raw.map(|p| resolve_relative_path(&spec.source_dir, p)).unwrap_or_else(|| spec.source_dir.join("target"))
+  raw.map_or_else(|| spec.source_dir.join("target"), |p| resolve_relative_path(&spec.source_dir, p))
 }
 #[doc(hidden)]
 #[derive(Debug, Default, Deserialize)]

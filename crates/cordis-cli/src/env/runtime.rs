@@ -16,7 +16,7 @@ mod rt_fs {
     }
   }
   pub fn read_bounded_regular_file(target: &std::path::Path, display_path: &std::path::Path, max_bytes: usize) -> Result<String, EnvError> {
-    read_bounded_string_display(target, display_path, max_bytes).map_err(|e| map_env_io(e, display_path))
+    read_bounded_string_display(target, display_path, max_bytes).map_err(|e| map_env_io(&e, display_path))
   }
   pub fn resolve_effective_mode(opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> String {
     effective_mode_str(opts.mode.as_deref(), penv).to_string()
@@ -31,7 +31,7 @@ mod rt_fs {
       read_bounded_regular_file(&full, &full, DEFAULT_MAX_ENV_FILE_BYTES)
     }
   }
-  fn map_env_io(e: std::io::Error, p: &std::path::Path) -> EnvError {
+  fn map_env_io(e: &std::io::Error, p: &std::path::Path) -> EnvError {
     let d = p.display();
     match e.kind() {
       std::io::ErrorKind::NotFound => EnvError::NotFound(d.to_string()),
@@ -78,12 +78,12 @@ mod rt_fs {
       let anchor = match &self.anchor {
         Some(dir) => dir.as_ref(),
         None => {
-          owned = open_dir_leaf_nofollow(&self.base_dir).map_err(|e| map_env_io(e, &full))?;
+          owned = open_dir_leaf_nofollow(&self.base_dir).map_err(|e| map_env_io(&e, &full))?;
           &owned
         }
       };
       read_bounded_string_in_dir(anchor, rel, &full, DEFAULT_MAX_ENV_FILE_BYTES)
-        .map_err(|e| if is_symlink_io_error(&e, anchor, rel) { EnvError::PermissionDenied(format!("{}: symlink rejected", full.display())) } else { map_env_io(e, &full) })
+        .map_err(|e| if is_symlink_io_error(&e, anchor, rel) { EnvError::PermissionDenied(format!("{}: symlink rejected", full.display())) } else { map_env_io(&e, &full) })
     }
   }
   struct ExplicitCliEnvReader(std::path::PathBuf);

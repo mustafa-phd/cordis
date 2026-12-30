@@ -10,6 +10,7 @@ type DefsState<'a> = (Vec<(String, ConfigValue)>, HashSet<String>, HashMap<&'a s
 
 struct JsonSchemaEmitter<'a>(usize, Option<DefsState<'a>>);
 
+#[derive(Clone, Copy)]
 struct SeqBounds<'a> {
   min_items: Option<usize>,
   max_items: Option<usize>,
@@ -123,7 +124,7 @@ fn write_json_schema<'a>(schema: &'a SchemaType, depth: usize, em: &mut JsonSche
         SeqBounds { min_items: *min_items, max_items: *max_items, unique_items: *unique_items, contains: contains.as_deref(), min_contains: *min_contains, max_contains: *max_contains },
       );
     }
-    SchemaKind::Object { fields, additional, min_properties, max_properties, dependent_required: dr } => {
+    SchemaKind::Object { fields, additional, min_properties, max_properties, dependent_required: dr, dependent_schemas: ds } => {
       let cap = fields.len().min(em.0);
       let (mut req, mut es) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
       for (n, f) in fields {
@@ -136,9 +137,19 @@ fn write_json_schema<'a>(schema: &'a SchemaType, depth: usize, em: &mut JsonSche
       out.push(("properties".into(), V::Object(obj(es))));
       _ = extra(additional_opt(additional), em).map(|a| out.push(("additionalProperties".into(), a)));
       _ = (!req.is_empty()).then(|| out.push(("required".into(), V::Array(req))));
-      if min_properties.is_some() || max_properties.is_some() || !dr.is_empty() {
-        let dep = (!dr.is_empty()).then(|| V::Object(obj(dr.iter().map(|(k, r)| (k.clone(), V::Array(r.iter().cloned().map(V::String).collect()))))));
-        push_opts(out, [("minProperties", min_properties.map(il)), ("maxProperties", max_properties.map(il)), ("dependentRequired", dep)]);
+      if min_properties.is_some() || max_properties.is_some() || !dr.is_empty() || !ds.is_empty() {
+        let dep_req = (!dr.is_empty()).then(|| V::Object(obj(dr.iter().map(|(k, r)| (k.clone(), V::Array(r.iter().cloned().map(V::String).collect()))))));
+        let dep_sch = (!ds.is_empty()).then(|| {
+          let mut entries = Vec::with_capacity(ds.len().min(em.0));
+          for (k, s) in ds {
+            if em.0 == 0 {
+              break;
+            }
+            entries.push((k.clone(), em.node(s, depth + 1)));
+          }
+          V::Object(obj(entries))
+        });
+        push_opts(out, [("minProperties", min_properties.map(il)), ("maxProperties", max_properties.map(il)), ("dependentRequired", dep_req), ("dependentSchemas", dep_sch)]);
       }
     }
     SchemaKind::Union { variants: vs } | SchemaKind::OneOf { variants: vs } | SchemaKind::AllOf { variants: vs } => {

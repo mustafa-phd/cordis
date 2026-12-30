@@ -337,7 +337,7 @@ mod dynamic {
           if out.len() >= MAX_DYNAMIC_CONFIG_KEYS {
             break;
           }
-          let seg = item.spec_id().map(str::to_owned).unwrap_or_else(|| i.to_string());
+          let seg = item.spec_id().map_or_else(|| i.to_string(), str::to_owned);
           if saved > 0 {
             prefix.push('.');
           }

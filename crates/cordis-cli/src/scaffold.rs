@@ -157,7 +157,7 @@ pub fn run_scaffold_with_args(o: ScaffoldOptions, a: CreateArgs, cwd: &Path) -> 
 #[doc(hidden)]
 pub fn run_scaffold_with_args_reader<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path, r: &mut R) -> i32 {
   let c = o.output.color.should_color_stderr();
-  scaffold_run_inner(o, a, cwd, r).err().map_or(0, |e| (eprintln!("{} {e}", if c { "\x1b[1;31merror\x1b[0m" } else { "error" }), 1).1)
+  scaffold_run_inner(&o, &a, cwd, r).err().map_or(0, |e| (eprintln!("{} {e}", if c { "\x1b[1;31merror\x1b[0m" } else { "error" }), 1).1)
 }
 #[doc(hidden)]
 pub fn ensure_safe_overwrite_target(root: &Path, cwd: &Path, proj: &str) -> Result<(), String> {
@@ -169,16 +169,31 @@ pub fn ensure_safe_overwrite_target(root: &Path, cwd: &Path, proj: &str) -> Resu
 }
 #[doc(hidden)]
 pub fn prepare_dir(r: &Path, cwd: &Path, p: &str, st: &TargetState, ign: bool) -> Result<(), String> {
+  use cordis_integrity::fs_confinement::{SafeOpenOptions, create_dir_all_nofollow, open_leaf_nofollow_in_dir, step_or_create_dir};
   (|| -> ScaffoldRes {
     match st {
-      TargetState::NotFound => std::fs::create_dir_all(r)?,
-      TargetState::File => _ = (std::fs::remove_file(r)?, std::fs::create_dir_all(r)?),
+      TargetState::NotFound => _ = create_dir_all_nofollow(r, true)?,
+      TargetState::File => {
+        let parent = r.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let leaf = r.file_name().ok_or("invalid scaffold target path")?;
+        let parent_dir = cordis_fs::open_dir_leaf_nofollow(parent)?;
+        let _ = open_leaf_nofollow_in_dir(&parent_dir, leaf, SafeOpenOptions::read_only())?;
+        parent_dir.remove_file(leaf)?;
+        let _ = step_or_create_dir(&parent_dir, leaf, Some(None))?;
+      }
       TargetState::NonEmptyDir if !ign => {
         ensure_safe_overwrite_target(r, cwd, p)?;
-        for e in std::fs::read_dir(r)? {
+        let root_dir = cordis_fs::open_dir_leaf_nofollow(r)?;
+        for e in root_dir.entries()? {
           let e = e?;
-          if !e.file_name().eq_ignore_ascii_case(".git") {
-            if e.file_type()?.is_dir() { std::fs::remove_dir_all(e.path()) } else { std::fs::remove_file(e.path()) }?;
+          let name = e.file_name();
+          if !name.eq_ignore_ascii_case(".git") {
+            let ft = e.file_type()?;
+            if ft.is_dir() && !ft.is_symlink() {
+              root_dir.remove_dir_all(&name)?;
+            } else {
+              root_dir.remove_file(&name)?;
+            }
           }
         }
       }
@@ -190,38 +205,73 @@ pub fn prepare_dir(r: &Path, cwd: &Path, p: &str, st: &TargetState, ign: bool) -
 }
 #[doc(hidden)]
 pub fn write_template_files(root: &Path, proj: &str, tpl: BuiltinTemplate, ign: bool) -> Result<(), String> {
-  let mut log = Vec::new();
+  use cordis_integrity::fs_confinement::{SafeOpenOptions, create_temp_file, is_eloop, open_leaf_nofollow_in_dir, step_or_create_dir_status};
+  use std::sync::atomic::{AtomicU64, Ordering};
+  static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
+  let root_dir = cordis_fs::open_dir_leaf_nofollow(root).map_err(|e| if is_eloop(&e) { "refusing symlink target".to_owned() } else { e.to_string() })?;
+  let mut log: Vec<(PathBuf, bool)> = Vec::new();
   let res = (|| -> ScaffoldRes {
-    let (canon_root, cargo) = (std::fs::canonicalize(root)?, to_valid_cargo_name(proj));
+    let cargo = to_valid_cargo_name(proj);
     let id = cargo.replace('-', "_");
     for f in tpl.files() {
       let rel = validate_template_rel_path(f.path)?;
-      let mut cur = canon_root.clone();
+      let mut cur_dir = root_dir.try_clone()?;
+      let mut cur_rel = PathBuf::new();
       for c in rel.parent().into_iter().flat_map(Path::components) {
-        cur.push(c);
-        match std::fs::symlink_metadata(&cur) {
-          Ok(m) if m.is_symlink() => return Err("refusing symlinked directory".into()),
-          Ok(m) if !m.is_dir() => return Err("expected directory".into()),
-          Ok(_) => {}
-          Err(_) => _ = (std::fs::create_dir(&cur)?, log.push((cur.clone(), true))),
+        if let Component::Normal(comp) = c {
+          cur_rel.push(comp);
+          let (next_dir, created) = step_or_create_dir_status(&cur_dir, comp, Some(None)).map_err(|e| -> Box<dyn std::error::Error> {
+            if is_eloop(&e) {
+              "refusing symlinked directory".into()
+            } else if e.kind() == std::io::ErrorKind::NotADirectory || e.kind() == std::io::ErrorKind::AlreadyExists {
+              "expected directory".into()
+            } else {
+              e.into()
+            }
+          })?;
+          if created {
+            log.push((cur_rel.clone(), true));
+          }
+          cur_dir = next_dir;
         }
       }
-      let (rendered, target) = (f.contents.replace("{{project_name}}", &cargo).replace("{{crate_name}}", &id), canon_root.join(&rel));
-      match cordis_fs::open_file_nofollow_in(&canon_root, &rel, cordis_fs::SafeOpenOptions::write_create_new()) {
-        Ok(mut file) => _ = (file.write_all(rendered.as_bytes())?, log.push((target, false))),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match std::fs::symlink_metadata(&target) {
-          Ok(m) if m.is_symlink() => return Err("refusing symlink".into()),
-          Ok(m) if ign && m.is_file() => continue,
-          Ok(_) if ign => return Err("expected file".into()),
-          Ok(_) => _ = (crate::signing::write_file_atomic(&target, rendered.as_bytes(), "template file")?, log.push((target, false))),
-          Err(err) => return Err(err.into()),
+      let leaf = rel.file_name().ok_or("invalid template file path")?;
+      let rendered = f.contents.replace("{{project_name}}", &cargo).replace("{{crate_name}}", &id);
+      match open_leaf_nofollow_in_dir(&cur_dir, leaf, SafeOpenOptions::write_create_new()) {
+        Ok(mut file) => {
+          file.write_all(rendered.as_bytes())?;
+          log.push((rel, false));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match open_leaf_nofollow_in_dir(&cur_dir, leaf, SafeOpenOptions::read_only()) {
+          Ok(_) if ign => continue,
+          Ok(_) => {
+            let pid = std::process::id();
+            let (mut tmp, guard) = create_temp_file(&cur_dir, 16, Some(0o644), true, || format!(".cordis-tpl-{pid}-{}", NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed)))?;
+            tmp.write_all(rendered.as_bytes())?;
+            drop(tmp);
+            guard.commit(leaf, false)?;
+            log.push((rel, false));
+          }
+          Err(err) => {
+            if is_eloop(&err) || cur_dir.symlink_metadata(leaf).is_ok_and(|m| m.file_type().is_symlink()) {
+              return Err("refusing symlink".into());
+            }
+            if ign {
+              return Err("expected file".into());
+            }
+            return Err(err.into());
+          }
         },
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(if is_eloop(&e) { "refusing symlink".into() } else { e.into() }),
       }
     }
     Ok(())
   })();
-  res.is_err().then(|| log.iter().rev().for_each(|(p, dir)| _ = if *dir { std::fs::remove_dir(p) } else { std::fs::remove_file(p) }));
+  if res.is_err() {
+    for (rel, is_dir) in log.iter().rev() {
+      let _ = if *is_dir { root_dir.remove_dir(rel) } else { root_dir.remove_file(rel) };
+    }
+  }
   res.map_err(|e| e.to_string())
 }
 fn scaffold_prompt<R: BufRead>(msg: &str, eof: &str, r: &mut R) -> ScaffoldRes<String> {
@@ -229,7 +279,24 @@ fn scaffold_prompt<R: BufRead>(msg: &str, eof: &str, r: &mut R) -> ScaffoldRes<S
   let mut s = String::new();
   (r.read_line(&mut s)? > 0).then_some(s).ok_or_else(|| eof.into())
 }
-fn scaffold_run_inner<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path, r: &mut R) -> ScaffoldRes {
+fn normalize_target_path(p: &Path) -> PathBuf {
+  let mut out = PathBuf::new();
+  for c in p.components() {
+    match c {
+      Component::CurDir => {}
+      Component::ParentDir => {
+        if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+          out.pop();
+        } else if !out.has_root() {
+          out.push(c);
+        }
+      }
+      _ => out.push(c),
+    }
+  }
+  if out.as_os_str().is_empty() { PathBuf::from(".") } else { out }
+}
+fn scaffold_run_inner<R: BufRead>(o: &ScaffoldOptions, a: &CreateArgs, cwd: &Path, r: &mut R) -> ScaffoldRes {
   use {BuiltinTemplate::*, TargetState::*};
   ensure(!(a.forced && a.ignore_existing), || "cannot use --force and --ignore-existing together")?;
   let (quiet, c_out) = (o.output.quiet, o.output.color.should_color_stdout());
@@ -242,20 +309,22 @@ fn scaffold_run_inner<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path,
     None => Some(scaffold_prompt(&format!("Project name ({def}): "), "pass name or --yes", r)?.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or(def),
   };
   ensure(!(name.is_empty() || name.bytes().any(|b| b == 0)), || "invalid project name")?;
-  let root = if name == "." { cwd.into() } else { cwd.join(&name) };
-  let (proj, tpl) = (root.file_name().and_then(|s| s.to_str()).unwrap_or(&name), pick_tpl(&a, &o, r)?);
-  let st = match std::fs::symlink_metadata(&root) {
+  let root = normalize_target_path(&if name == "." { cwd.to_path_buf() } else { cwd.join(&name) });
+  let (proj, tpl) = (root.file_name().and_then(|s| s.to_str()).unwrap_or(&name), pick_tpl(a, o, r)?);
+  let st = match cordis_integrity::fs_confinement::open_path_nofollow(&root) {
     Err(e) if e.kind() == std::io::ErrorKind::NotFound => NotFound,
+    Err(e) if cordis_integrity::fs_confinement::is_eloop(&e) || (e.kind() == std::io::ErrorKind::InvalidInput && e.to_string().contains("symlink")) => {
+      return Err("refusing symlink target".into());
+    }
     Err(e) => return Err(e.into()),
-    Ok(m) if m.is_symlink() => return Err("refusing symlink target".into()),
-    Ok(m) if m.is_dir() => {
-      if std::fs::read_dir(&root)?.any(|e| !e.is_ok_and(|e| e.file_name().eq_ignore_ascii_case(".git"))) {
+    Ok(cordis_integrity::fs_confinement::PathTarget::Dir(dir)) => {
+      if dir.entries()?.any(|e| !e.is_ok_and(|e| e.file_name().eq_ignore_ascii_case(".git"))) {
         NonEmptyDir
       } else {
         EmptyDir
       }
     }
-    Ok(_) => File,
+    Ok(cordis_integrity::fs_confinement::PathTarget::File(_)) => File,
   };
   let ign = match st {
     File if a.ignore_existing => return Err("not a directory; --ignore-existing".into()),

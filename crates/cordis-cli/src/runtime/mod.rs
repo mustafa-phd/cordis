@@ -131,8 +131,8 @@ fn pn<T: Send + Sync + 'static>(ctx: &Context, k: &str, v: T) -> Result<(), Core
 pub(crate) fn decode_cv<T: Default + serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, String> {
   if matches!(v, ConfigValue::Null) { Ok(T::default()) } else { crate::config::extract_config::<T>(v) }
 }
-fn emit_wasm_log<L: PartialEq>(logger: &Logger, levels: &[L; 5], level: L, target: &str, msg: String, fields: Vec<(String, String)>) {
-  emit_log(logger, target, levels.iter().position(|x| *x == level).unwrap_or(2) as u8, msg, fields);
+fn emit_wasm_log<L: PartialEq>(logger: &Logger, levels: &[L; 5], level: &L, target: &str, msg: String, fields: Vec<(String, String)>) {
+  emit_log(logger, target, levels.iter().position(|x| x == level).unwrap_or(2) as u8, msg, fields);
 }
 impl StartupError {
   fn boot(e: impl fmt::Display) -> Self {
@@ -311,7 +311,14 @@ impl cordis_template::TemplateSlotResolver for SsrBridgeSlotResolver {
   }
   fn resolve_slot(&self, slot_name: &str, props: &[u8]) -> cordis_template::SlotFuture {
     let (br, name, props) = (self.0.clone(), slot_name.to_owned(), props.to_vec());
-    Box::pin(async move { Ok(br.render_slot(&name, &props).await) })
+    Box::pin(async move {
+      let had_provider = br.has_slot_provider(&name);
+      match br.render_slot(&name, &props).await {
+        Some(html) => Ok(Some(html)),
+        None if had_provider => Err(cordis_template::TemplateError::Render(format!("WASM slot provider `{name}` failed to render"))),
+        None => Ok(None),
+      }
+    })
   }
 }
 #[cfg(feature = "ssr")]

@@ -5,7 +5,7 @@ impl WasmHmr {
   fn watcher_roots(watcher: &Watcher, cached_canon: Option<&Path>) -> (PathBuf, PathBuf) {
     let fp = watcher.url().to_file_path();
     let raw = Self::normalize_watch_path(&fp.as_ref().map_or_else(|()| PathBuf::from(watcher.url().path()), Clone::clone));
-    let canon = cached_canon.filter(|_| fp.is_ok()).map(Self::normalize_watch_path).unwrap_or_else(|| raw.clone());
+    let canon = cached_canon.filter(|_| fp.is_ok()).map_or_else(|| raw.clone(), Self::normalize_watch_path);
     (raw, canon)
   }
   fn normalize_watch_path(path: &Path) -> PathBuf {
@@ -142,7 +142,7 @@ impl WasmHmr {
       self.ensure_template_root_watched(root, effective_canon.as_deref());
     }
     let true = needs_attach else { return };
-    let existing: HashSet<usize> = lock(&self.inner.template_caches).get(&ckey).map(|e| e.watchers.keys().copied().collect()).unwrap_or_default();
+    let existing: HashSet<usize> = lock(&self.inner.template_caches).get(&ckey).map_or_default(|e| e.watchers.keys().copied().collect());
     let watchers: Vec<Arc<Watcher>> = lock(&self.inner.watches).iter().filter(|(w, _, _)| !existing.contains(&(Arc::as_ptr(w) as usize)) || root_updated).map(|(w, _, _)| Arc::clone(w)).collect();
     self.attach_template_watchers(watchers.into_iter().map(|w| (ckey, w, effective_root.clone(), Arc::clone(cache))));
   }
@@ -152,7 +152,7 @@ impl WasmHmr {
       match map.get_mut(&ckey) {
         Some(e) => {
           _ = (remove_fid.and_then(|fid| e.child_disposables.remove(&fid)), dec_registry.then(|| e.registry_refs = e.registry_refs.saturating_sub(1)));
-          if e.registry_refs == 0 && e.child_disposables.is_empty() { map.remove(&ckey).map(|e| e.watchers.into_values().collect::<Vec<_>>()).unwrap_or_default() } else { Vec::new() }
+          if e.registry_refs == 0 && e.child_disposables.is_empty() { map.remove(&ckey).map_or_default(|e| e.watchers.into_values().collect::<Vec<_>>()) } else { Vec::new() }
         }
         None => Vec::new(),
       }
@@ -478,7 +478,7 @@ impl WasmHmr {
     }
     ready
   }
-  #[cfg(any(feature = "builder", feature = "template"))]
+  #[cfg(feature = "builder")]
   pub(crate) async fn wait_covering_watchers_ready(&self, canon_dir: &Path) -> Vec<Arc<Watcher>> {
     let covering: Vec<Arc<Watcher>> = lock(&self.inner.watches).iter().filter(|(_, root, _)| root.as_deref().is_some_and(|r| canon_dir.starts_with(r))).map(|(w, _, _)| Arc::clone(w)).collect();
     self.wait_ready_and_prune(covering).await

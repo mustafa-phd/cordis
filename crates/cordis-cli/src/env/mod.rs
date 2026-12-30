@@ -100,8 +100,19 @@ impl fmt::Debug for EnvMap {
     f.debug_map().entries(self.values.iter().map(|(k, v)| (k, if is_sensitive_key(k) { "[REDACTED]" } else { v.as_str() }))).finish()
   }
 }
+pub(super) const ENV_KEYS_CASE_INSENSITIVE: bool = cfg!(windows);
+pub(super) fn env_key_norm(key: &str, case_insensitive: bool) -> Cow<'_, str> {
+  if case_insensitive && key.bytes().any(|b| b.is_ascii_lowercase()) { Cow::Owned(key.to_ascii_uppercase()) } else { Cow::Borrowed(key) }
+}
+fn lookup_process_env<'a>(process_env: &'a BTreeMap<String, String>, key: &str, case_insensitive: bool) -> Option<&'a str> {
+  process_env.get(key).map(String::as_str).or_else(|| case_insensitive.then(|| process_env.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str())).flatten())
+}
+fn effective_mode_str_ci<'a>(mode: Option<&'a str>, process_env: &'a BTreeMap<String, String>, case_insensitive: bool) -> &'a str {
+  mode.map(str::trim).filter(|m| !m.is_empty()).or_else(|| lookup_process_env(process_env, "CORDIS_ENV", case_insensitive).map(str::trim).filter(|m| !m.is_empty())).unwrap_or("development")
+}
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn effective_mode_str<'a>(mode: Option<&'a str>, process_env: &'a BTreeMap<String, String>) -> &'a str {
-  mode.map(str::trim).filter(|m| !m.is_empty()).or_else(|| process_env.get("CORDIS_ENV").map(|m| m.trim()).filter(|m| !m.is_empty())).unwrap_or("development")
+  effective_mode_str_ci(mode, process_env, ENV_KEYS_CASE_INSENSITIVE)
 }
 pub fn extract_process_env(loaded: &LoadedEnv) -> BTreeMap<String, String> {
   loaded.env.as_map().iter().filter(|(k, _)| loaded.sources.get(*k) == Some(&EnvValueSource::ProcessEnv)).map(|(k, v)| (k.clone(), v.clone())).collect()
@@ -264,7 +275,7 @@ pub(crate) fn validate_rel_path(raw: &str, field: &str) -> Result<(), EnvError> 
   ];
   checks.into_iter().find_map(|(bad, msg)| bad.then(|| Err(EnvError::Config(format!("{field} {msg}"))))).unwrap_or(Ok(()))
 }
-pub fn try_resolve_env_files(config: &EnvConfig, process_env: &BTreeMap<String, String>) -> Result<Vec<String>, EnvError> {
+pub fn try_resolve_env_files_with_case_sensitivity(config: &EnvConfig, process_env: &BTreeMap<String, String>, case_insensitive: bool) -> Result<Vec<String>, EnvError> {
   let prefix = match config.env_dir.as_deref().map(str::trim).filter(|r| !matches!(*r, "" | "." | "./")) {
     None => "./".into(),
     Some(raw) => {
@@ -286,11 +297,16 @@ pub fn try_resolve_env_files(config: &EnvConfig, process_env: &BTreeMap<String, 
       })
       .collect();
   }
-  let mode = effective_mode_str(config.mode.as_deref(), process_env);
+  let mode = effective_mode_str_ci(config.mode.as_deref(), process_env, case_insensitive);
   crate::check_mode_name(mode).map_err(|r| EnvError::Config(format!("invalid mode {mode:?}: {r}")))?;
   Ok(vec![format!("{prefix}.env"), format!("{prefix}.env.local"), format!("{prefix}.env.{mode}"), format!("{prefix}.env.{mode}.local")])
 }
-pub fn load_env_from_files(reader: &dyn FileReader, process_env: &BTreeMap<String, String>, files: &[String], explicit: bool, config: &EnvConfig) -> Result<LoadedEnv, EnvError> {
+pub fn try_resolve_env_files(config: &EnvConfig, process_env: &BTreeMap<String, String>) -> Result<Vec<String>, EnvError> {
+  try_resolve_env_files_with_case_sensitivity(config, process_env, ENV_KEYS_CASE_INSENSITIVE)
+}
+pub fn load_env_from_files_with_case_sensitivity(
+  reader: &dyn FileReader, process_env: &BTreeMap<String, String>, files: &[String], explicit: bool, config: &EnvConfig, case_insensitive: bool,
+) -> Result<LoadedEnv, EnvError> {
   ensure(!(explicit && files.is_empty()), || EnvError::Config("env_file_path must contain at least one non-empty file path".into()))?;
   let (mut merged, mut indices, mut sources, mut diagnostics) = (Vec::<(String, String)>::new(), HashMap::<String, usize>::new(), BTreeMap::new(), Vec::new());
   for file in files {
@@ -302,27 +318,53 @@ pub fn load_env_from_files(reader: &dyn FileReader, process_env: &BTreeMap<Strin
     let parsed = parse_dotenv_with_diagnostics(&content, Some(file));
     diagnostics.extend(parsed.diagnostics);
     for e in parsed.entries {
-      sources.insert(e.key.clone(), EnvValueSource::File { file: file.clone(), line: e.line });
-      if let Some(&idx) = indices.get(&e.key) { merged[idx].1 = e.value } else { _ = (indices.insert(e.key.clone(), merged.len()), merged.push((e.key, e.value))) }
+      let norm = env_key_norm(&e.key, case_insensitive).into_owned();
+      if let Some(&idx) = indices.get(&norm) {
+        if merged[idx].0 != e.key {
+          sources.remove(&merged[idx].0);
+          merged[idx].0 = e.key.clone();
+        }
+        merged[idx].1 = e.value;
+      } else {
+        indices.insert(norm, merged.len());
+        merged.push((e.key.clone(), e.value));
+      }
+      sources.insert(e.key, EnvValueSource::File { file: file.clone(), line: e.line });
     }
   }
   let prefixes: Option<Vec<&str>> = (!config.env_prefix.is_empty()).then(|| config.env_prefix.iter().map(String::as_str).filter(|p| !p.is_empty()).collect());
-  let keep = |k: &str| prefixes.as_ref().is_none_or(|ps| ps.iter().any(|p| k.starts_with(p)));
+  let keep = |k: &str| {
+    prefixes.as_ref().is_none_or(|ps| ps.iter().any(|p| if case_insensitive { k.len() >= p.len() && k.is_char_boundary(p.len()) && k[..p.len()].eq_ignore_ascii_case(p) } else { k.starts_with(p) }))
+  };
+  let proc_norm: cordis_integrity::FxHashSet<Cow<'_, str>> = if case_insensitive { process_env.keys().map(|k| env_key_norm(k, true)).collect() } else { Default::default() };
+  if case_insensitive {
+    for (k, _) in &merged {
+      if proc_norm.contains(env_key_norm(k, true).as_ref()) {
+        sources.remove(k);
+      }
+    }
+  }
   process_env.keys().filter(|k| keep(k)).for_each(|k| _ = sources.insert(k.clone(), EnvValueSource::ProcessEnv));
-  let mut expanded = expand_env(&merged, process_env);
-  let file_keys = merged.into_iter().map(|(k, _)| k).filter(|k| keep(k)).collect();
+  let mut expanded = expand_env_with_case_sensitivity(&merged, process_env, case_insensitive);
+  let file_keys = merged.into_iter().map(|(k, _)| k).filter(|k| keep(k) && (!case_insensitive || !proc_norm.contains(env_key_norm(k, true).as_ref()))).collect();
   prefixes.is_some().then(|| expanded.retain(|k, _| keep(k) || (sources.remove(k), false).1));
   Ok(LoadedEnv { env: EnvMap::new(expanded), file_keys, diagnostics, sources })
 }
+pub fn load_env_from_files(reader: &dyn FileReader, process_env: &BTreeMap<String, String>, files: &[String], explicit: bool, config: &EnvConfig) -> Result<LoadedEnv, EnvError> {
+  load_env_from_files_with_case_sensitivity(reader, process_env, files, explicit, config, ENV_KEYS_CASE_INSENSITIVE)
+}
+pub fn load_env_with_config_case_sensitivity(reader: &dyn FileReader, process_env: &BTreeMap<String, String>, config: &EnvConfig, case_insensitive: bool) -> Result<LoadedEnv, EnvError> {
+  let files = try_resolve_env_files_with_case_sensitivity(config, process_env, case_insensitive)?;
+  load_env_from_files_with_case_sensitivity(reader, process_env, &files, !config.env_file_path.is_empty(), config, case_insensitive)
+}
 pub fn load_env_with_config(reader: &dyn FileReader, process_env: &BTreeMap<String, String>, config: &EnvConfig) -> Result<LoadedEnv, EnvError> {
-  let files = try_resolve_env_files(config, process_env)?;
-  load_env_from_files(reader, process_env, &files, !config.env_file_path.is_empty(), config)
+  load_env_with_config_case_sensitivity(reader, process_env, config, ENV_KEYS_CASE_INSENSITIVE)
 }
 
 mod dotenv;
 pub use dotenv::{
-  MAX_EXPANDED_ENTRIES, MAX_EXPANDED_VALUE_BYTES, MAX_EXPANSION_DEPTH, MAX_EXPANSION_STEPS, MAX_TOTAL_EXPANDED_BYTES, MAX_TOTAL_EXPANSION_STEPS, expand_env, parse_dotenv,
-  parse_dotenv_with_diagnostics,
+  MAX_EXPANDED_ENTRIES, MAX_EXPANDED_VALUE_BYTES, MAX_EXPANSION_DEPTH, MAX_EXPANSION_STEPS, MAX_TOTAL_EXPANDED_BYTES, MAX_TOTAL_EXPANSION_STEPS, expand_env, expand_env_with_case_sensitivity,
+  parse_dotenv, parse_dotenv_with_diagnostics,
 };
 #[cfg(feature = "runtime")]
 mod runtime;

@@ -180,7 +180,7 @@ impl WasmHmr {
         let c = Self::canon(&p);
         let cs = c.to_string_lossy();
         if is_css_path(&cs) {
-          let rel = closure_root.as_deref().and_then(|r| c.strip_prefix(r).ok()).unwrap_or_else(|| c.file_name().map(Path::new).unwrap_or(&c));
+          let rel = closure_root.as_deref().and_then(|r| c.strip_prefix(r).ok()).unwrap_or_else(|| c.file_name().map_or(c.as_path(), Path::new));
           Change::Css(c.clone(), format!("/{}", rel.to_string_lossy().replace('\\', "/")))
         } else if is_wasm_path(&cs) {
           Change::Wasm(c)
@@ -443,9 +443,15 @@ impl WasmHmr {
   pub(super) fn canon(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
   }
-  fn sidecar_manifest_wasm_name(file_name: &str) -> Option<String> {
-    let stem = file_name.len().checked_sub(9).filter(|&i| file_name[i..].eq_ignore_ascii_case(".postcard")).map(|i| &file_name[..i])?;
-    let false = is_wasm_path(stem) else { return Some(stem.to_owned()) };
-    stem.len().checked_sub(9).filter(|&i| i > 0 && stem[i..].eq_ignore_ascii_case(".manifest")).map(|i| format!("{}.wasm", &stem[..i]))
+  pub fn sidecar_manifest_wasm_name(file_name: &str) -> Option<String> {
+    fn strip_suffix_ignore_ascii_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+      let idx = s.len().checked_sub(suffix.len())?;
+      (s.is_char_boundary(idx) && s[idx..].eq_ignore_ascii_case(suffix)).then(|| &s[..idx])
+    }
+    let stem = strip_suffix_ignore_ascii_case(file_name, ".postcard")?;
+    if is_wasm_path(stem) {
+      return Some(stem.to_owned());
+    }
+    strip_suffix_ignore_ascii_case(stem, ".manifest").filter(|prefix| !prefix.is_empty()).map(|prefix| format!("{prefix}.wasm"))
   }
 }

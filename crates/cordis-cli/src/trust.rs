@@ -336,6 +336,7 @@ pub fn run_trust_add(o: &TrustAddOptions) -> Result<TrustUpdateOutput, String> {
   let expires_at = resolve_expires_at(o.expires_at, now)?;
   let update = TrustStoreUpdate::sign(&root_sk, next_version, expires_at, next_store).map_err(|e| format!("sign trust store update: {e}"))?;
   let signer_key_id = Some(update.key_id);
+  store.apply_signed_update_at(&update, now).map_err(|e| format!("apply trust store update: {e}"))?;
   if let Some(out) = o.out_path.as_deref() {
     let out_path = PathBuf::from(out);
     write_signed_update_atomic(&out_path, &update)?;
@@ -351,7 +352,6 @@ pub fn run_trust_add(o: &TrustAddOptions) -> Result<TrustUpdateOutput, String> {
       counter_signer_key_id: None,
     })
   } else {
-    store.apply_signed_update_at(&update, now).map_err(|e| format!("apply trust store update: {e}"))?;
     write_trust_store_atomic(&store_path, &store, true)?;
     Ok(TrustUpdateOutput {
       action: "add".into(),
@@ -380,6 +380,7 @@ pub fn run_trust_revoke(o: &TrustRevokeOptions) -> Result<TrustUpdateOutput, Str
   let expires_at = resolve_expires_at(o.expires_at, now)?;
   let update = TrustStoreUpdate::sign(&root_sk, next_version, expires_at, next_store).map_err(|e| format!("sign trust store revocation: {e}"))?;
   let signer_key_id = Some(update.key_id);
+  store.apply_signed_update_at(&update, now).map_err(|e| format!("apply trust store revocation: {e}"))?;
   if let Some(out) = o.out_path.as_deref() {
     let out_path = PathBuf::from(out);
     write_signed_update_atomic(&out_path, &update)?;
@@ -395,7 +396,6 @@ pub fn run_trust_revoke(o: &TrustRevokeOptions) -> Result<TrustUpdateOutput, Str
       counter_signer_key_id: None,
     })
   } else {
-    store.apply_signed_update_at(&update, now).map_err(|e| format!("apply trust store revocation: {e}"))?;
     write_trust_store_atomic(&store_path, &store, true)?;
     Ok(TrustUpdateOutput {
       action: "revoke".into(),
@@ -445,6 +445,7 @@ pub fn run_trust_rotate(o: &TrustRotateOptions) -> Result<TrustUpdateOutput, Str
   let update = TrustStoreUpdate::sign_rotation(&old_sk, &new_sk, next_version, expires_at, next_store).map_err(|e| format!("sign root rotation update: {e}"))?;
   let signer_key_id = Some(update.key_id);
   let counter_signer_key_id = update.body.counter_signature.as_ref().map(|c| c.key_id);
+  store.apply_signed_update_at(&update, now).map_err(|e| format!("apply root rotation update: {e}"))?;
   if let Some(out) = o.out_path.as_deref() {
     let out_path = PathBuf::from(out);
     write_signed_update_atomic(&out_path, &update)?;
@@ -460,7 +461,6 @@ pub fn run_trust_rotate(o: &TrustRotateOptions) -> Result<TrustUpdateOutput, Str
       counter_signer_key_id,
     })
   } else {
-    store.apply_signed_update_at(&update, now).map_err(|e| format!("apply root rotation update: {e}"))?;
     write_trust_store_atomic(&store_path, &store, true)?;
     Ok(TrustUpdateOutput {
       action: "rotate".into(),

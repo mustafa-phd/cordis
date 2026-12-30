@@ -7,6 +7,7 @@ use cordis_cli::{
   run_trust_revoke, run_trust_rotate, run_verify_ledger, run_verify_wasm, show_command_help,
 };
 use cordis_integrity::{IntegrityLedger, KeyRoles, MlDsa65Keypair, TrustStore, blake3_hash};
+#[cfg(feature = "builder")]
 use std::path::Path;
 
 #[test]
@@ -343,15 +344,41 @@ fn v2_argon2id_aead_key_encryption_roundtrip_tamper_and_v1_compat() {
   // Tampering with salt, nonce, kdf param, or ciphertext fails AEAD authentication
   let mut bad_salt = decode_postcard::<EncryptedSecretKeyFileEnvelope>(&raw_file).unwrap();
   bad_salt.salt[0] ^= 0xff;
-  assert!(decrypt_secret_key_envelope(&bad_salt, passphrase).is_err());
+  assert!(decrypt_secret_key_envelope(&bad_salt, passphrase).unwrap_err().contains("failed to decrypt"));
 
   let mut bad_nonce = decode_postcard::<EncryptedSecretKeyFileEnvelope>(&raw_file).unwrap();
   bad_nonce.nonce[0] ^= 0xff;
-  assert!(decrypt_secret_key_envelope(&bad_nonce, passphrase).is_err());
+  assert!(decrypt_secret_key_envelope(&bad_nonce, passphrase).unwrap_err().contains("failed to decrypt"));
 
   let mut bad_ct = decode_postcard::<EncryptedSecretKeyFileEnvelope>(&raw_file).unwrap();
   bad_ct.ciphertext[0] ^= 0xff;
-  assert!(decrypt_secret_key_envelope(&bad_ct, passphrase).is_err());
+  assert!(decrypt_secret_key_envelope(&bad_ct, passphrase).unwrap_err().contains("failed to decrypt"));
+
+  // Tampering with in-range Argon2id KDF parameters fails AEAD AAD verification
+  let mut bad_mem = decode_postcard::<EncryptedSecretKeyFileEnvelope>(&raw_file).unwrap();
+  bad_mem.kdf_mem_kib = bad_mem.kdf_mem_kib.saturating_add(1024);
+  assert!(decrypt_secret_key_envelope(&bad_mem, passphrase).unwrap_err().contains("failed to decrypt"));
+
+  let mut bad_time = decode_postcard::<EncryptedSecretKeyFileEnvelope>(&raw_file).unwrap();
+  bad_time.kdf_time_cost = bad_time.kdf_time_cost.saturating_add(1);
+  assert!(decrypt_secret_key_envelope(&bad_time, passphrase).unwrap_err().contains("failed to decrypt"));
+
+  let mut bad_par = decode_postcard::<EncryptedSecretKeyFileEnvelope>(&raw_file).unwrap();
+  bad_par.kdf_parallelism = bad_par.kdf_parallelism.saturating_add(1);
+  assert!(decrypt_secret_key_envelope(&bad_par, passphrase).unwrap_err().contains("failed to decrypt"));
+
+  // Out-of-range Argon2id KDF parameters fail before key derivation
+  for mutate in [
+    Box::new(|e: &mut EncryptedSecretKeyFileEnvelope| e.kdf_mem_kib = 0) as Box<dyn Fn(&mut EncryptedSecretKeyFileEnvelope)>,
+    Box::new(|e| e.kdf_mem_kib = u32::MAX),
+    Box::new(|e| e.kdf_time_cost = 0),
+    Box::new(|e| e.kdf_parallelism = 0),
+  ] {
+    let mut bad_kdf = decode_postcard::<EncryptedSecretKeyFileEnvelope>(&raw_file).unwrap();
+    mutate(&mut bad_kdf);
+    let err = decrypt_secret_key_envelope(&bad_kdf, passphrase).unwrap_err();
+    assert!(err.contains("invalid Argon2id KDF parameters"), "unexpected err: {err}");
+  }
 
   // Direct encrypt/decrypt helper uses fresh random salt & nonce each call
   let raw_bytes = sk.try_to_bytes().unwrap();
@@ -475,4 +502,174 @@ fn cli_binary_ci_signing_via_env_stdin_and_encrypted_keygen() {
   let insp_stdout = String::from_utf8(insp_out.stdout).unwrap();
   assert!(insp_stdout.contains("\"version\": 0") && insp_stdout.contains("\"ROOT\""), "{insp_stdout}");
   let _ = Path::new(&store_path);
+}
+
+#[test]
+fn offline_trust_out_validates_before_writing_file() {
+  let dir = TestProject::new("trust-offline-out-validate");
+  let kg = |stem: &str, role: KeygenRole| {
+    let (sk, pk) = (dir.path().join(format!("{stem}.sk")), dir.path().join(format!("{stem}.pk")));
+    let res = run_keygen(&KeygenOptions { out_secret: ps(&sk), out_public: ps(&pk), role, out_trust_store: None, encrypt: false, password_stdin: false, force: true, json: false }).unwrap();
+    (sk, pk, res.key_id)
+  };
+  let (root_sk, root_pk, root_id) = kg("root", KeygenRole::Root);
+  let (op_sk, op_pk, _op_id) = kg("op", KeygenRole::Operational);
+  let (new_sk, new_pk, _new_id) = kg("new", KeygenRole::WasmPlugin);
+
+  let store_path = dir.path().join("trust.postcard");
+  run_trust_init(&TrustInitOptions {
+    store_path: ps(&store_path),
+    public_key_path: Some(ps(&root_pk)),
+    role: Some("root".into()),
+    not_before: None,
+    key_expires_at: None,
+    signer_name: None,
+    force: true,
+    json: false,
+  })
+  .unwrap();
+  // Add operational key so we can test non-ROOT signer rejection.
+  run_trust_add(&TrustAddOptions {
+    store_path: ps(&store_path),
+    public_key_path: ps(&op_pk),
+    role: Some("operational".into()),
+    not_before: None,
+    key_expires_at: None,
+    signer_name: None,
+    root_key_path: Some(ps(&root_sk)),
+    key_env: None,
+    password_stdin: false,
+    expires_at: Some(9_999_999_999),
+    out_path: None,
+    json: false,
+  })
+  .unwrap();
+
+  // 1. Non-ROOT signer attempting `trust add --out` must fail and NOT create --out
+  let out_non_root = dir.path().join("non-root-add.update");
+  let err = run_trust_add(&TrustAddOptions {
+    store_path: ps(&store_path),
+    public_key_path: ps(&new_pk),
+    role: Some("wasm-plugin".into()),
+    not_before: None,
+    key_expires_at: None,
+    signer_name: None,
+    root_key_path: Some(ps(&op_sk)),
+    key_env: None,
+    password_stdin: false,
+    expires_at: Some(9_999_999_999),
+    out_path: Some(ps(&out_non_root)),
+    json: false,
+  })
+  .unwrap_err();
+  assert!(err.contains("ROOT") || err.contains("signer") || err.contains("role"), "unexpected err: {err}");
+  assert!(!out_non_root.exists(), "invalid offline add update must not create --out file");
+
+  // 2. Expired --expires-at on `trust add --out` must fail and NOT create --out
+  let out_expired = dir.path().join("expired-add.update");
+  let err = run_trust_add(&TrustAddOptions {
+    store_path: ps(&store_path),
+    public_key_path: ps(&new_pk),
+    role: Some("wasm-plugin".into()),
+    not_before: None,
+    key_expires_at: None,
+    signer_name: None,
+    root_key_path: Some(ps(&root_sk)),
+    key_env: None,
+    password_stdin: false,
+    expires_at: Some(1),
+    out_path: Some(ps(&out_expired)),
+    json: false,
+  })
+  .unwrap_err();
+  assert!(err.contains("expir") || err.contains("invalid"), "unexpected err: {err}");
+  assert!(!out_expired.exists(), "expired offline add update must not create --out file");
+
+  // 3. Root lockout on `trust revoke --out` (revoking sole ROOT key) must fail and NOT create --out
+  let out_lockout = dir.path().join("lockout-revoke.update");
+  let err = run_trust_revoke(&TrustRevokeOptions {
+    store_path: ps(&store_path),
+    key_id: root_id.to_hex(),
+    root_key_path: Some(ps(&root_sk)),
+    key_env: None,
+    password_stdin: false,
+    expires_at: Some(9_999_999_999),
+    out_path: Some(ps(&out_lockout)),
+    json: false,
+  })
+  .unwrap_err();
+  assert!(err.contains("ROOT") || err.contains("last") || err.contains("active"), "unexpected err: {err}");
+  assert!(!out_lockout.exists(), "root-lockout offline revoke update must not create --out file");
+
+  // 4. Non-ROOT signer on `trust rotate --out` must fail and NOT create --out
+  let out_bad_rotate = dir.path().join("bad-rotate.update");
+  let err = run_trust_rotate(&TrustRotateOptions {
+    store_path: ps(&store_path),
+    root_key_path: Some(ps(&op_sk)),
+    key_env: None,
+    new_root_key_path: Some(ps(&new_sk)),
+    new_root_key_env: None,
+    password_stdin: false,
+    keep_old: false,
+    revoke_old: true,
+    not_before: None,
+    key_expires_at: None,
+    signer_name: None,
+    expires_at: Some(9_999_999_999),
+    out_path: Some(ps(&out_bad_rotate)),
+    json: false,
+  })
+  .unwrap_err();
+  assert!(err.contains("ROOT") || err.contains("signer") || err.contains("role"), "unexpected err: {err}");
+  assert!(!out_bad_rotate.exists(), "invalid offline rotate update must not create --out file");
+
+  // 5. Valid `trust add --out` succeeds, writes --out, and leaves trust store unchanged
+  let before_bytes = std::fs::read(&store_path).unwrap();
+  let out_ok = dir.path().join("valid-add.update");
+  run_trust_add(&TrustAddOptions {
+    store_path: ps(&store_path),
+    public_key_path: ps(&new_pk),
+    role: Some("wasm-plugin".into()),
+    not_before: None,
+    key_expires_at: None,
+    signer_name: None,
+    root_key_path: Some(ps(&root_sk)),
+    key_env: None,
+    password_stdin: false,
+    expires_at: Some(9_999_999_999),
+    out_path: Some(ps(&out_ok)),
+    json: false,
+  })
+  .unwrap();
+  assert!(out_ok.is_file(), "valid offline add update must write --out");
+  assert_eq!(std::fs::read(&store_path).unwrap(), before_bytes, "offline --out must not mutate store");
+}
+
+#[test]
+fn key_env_flag_does_not_consume_lowercase_positionals_or_hex_tokens() {
+  let parse = |xs: &[&str]| parse_args(&xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), WorkerConfig::default());
+
+  // Bare --key-env before lowercase subcommand `revoke`
+  let act = parse(&["trust", "--key-env", "revoke", "store.postcard", "--key-id", "abcd1234"]).unwrap();
+  assert!(
+    matches!(act, CliAction::Trust(TrustAction::Revoke(ref o)) if o.key_env.as_deref() == Some(DEFAULT_SIGNING_KEY_ENV) && o.store_path == "store.postcard" && o.key_id == "abcd1234"),
+    "got: {act:?}"
+  );
+
+  // Bare --key-env before lowercase positional filename / hex-looking filename
+  for file in ["a.wasm", "deadbeef.wasm", "cafe_plugin.wasm"] {
+    let act = parse(&["sign-wasm", "--key-env", file]).unwrap();
+    assert!(matches!(act, CliAction::SignWasm(ref o) if o.wasm_path == file && o.key_env.as_deref() == Some(DEFAULT_SIGNING_KEY_ENV)), "file={file}, got: {act:?}");
+  }
+
+  let act = parse(&["sign-ledger", "--key-env", "app.ledger"]).unwrap();
+  assert!(matches!(act, CliAction::SignLedger(o) if o.ledger_path == "app.ledger" && o.key_env.as_deref() == Some(DEFAULT_SIGNING_KEY_ENV)));
+
+  // Explicit UPPER_CASE env var name after --key-env is still consumed
+  let act = parse(&["sign-wasm", "--key-env", "MY_CI_KEY", "a.wasm"]).unwrap();
+  assert!(matches!(act, CliAction::SignWasm(o) if o.wasm_path == "a.wasm" && o.key_env.as_deref() == Some("MY_CI_KEY")));
+
+  // Explicit `--key-env=lower_var` via `=` always works for arbitrary env var names
+  let act = parse(&["sign-wasm", "--key-env=lower_var", "a.wasm"]).unwrap();
+  assert!(matches!(act, CliAction::SignWasm(o) if o.wasm_path == "a.wasm" && o.key_env.as_deref() == Some("lower_var")));
 }
