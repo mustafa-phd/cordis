@@ -54,7 +54,7 @@ pub(crate) fn check_ready(cancel: Option<&Arc<AtomicBool>>, opts: &RenderOptions
 
 #[inline]
 pub(crate) fn validated_nonce(opts: &RenderOptions) -> Option<&str> {
-  opts.nonce.as_deref().filter(|n| cordis_ssr::is_valid_csp_nonce(n))
+  (opts.nonce_policy != cordis_ssr::NoncePolicy::Disabled).then_some(opts.nonce.as_deref()).flatten().filter(|n| cordis_ssr::is_valid_csp_nonce(n))
 }
 
 #[inline(always)]

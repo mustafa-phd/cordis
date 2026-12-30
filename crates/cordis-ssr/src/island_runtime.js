@@ -58,11 +58,24 @@ if (!customElements.get('cordis-island')) {
           if (cs) cs.remove()
         }
       window.$cordisD = function (k, v, bin) {
-        let val = v
-        if (bin) {
-          const s = atob(v)
-          val = new Uint8Array(s.length)
-          for (let i = 0; i < s.length; i++) val[i] = s.charCodeAt(i)
+        let val
+        try {
+          if (bin) {
+            const s = atob(v)
+            val = new Uint8Array(s.length)
+            for (let i = 0; i < s.length; i++) val[i] = s.charCodeAt(i)
+          } else {
+            val = JSON.parse(v)
+          }
+        } catch (err) {
+          dd[k] = { s: 2, e: err }
+          const e = dp0[k]
+          if (e) {
+            delete dp0[k]
+            e.j(err)
+          }
+          rm()
+          return
         }
         dd[k] = { s: 1, v: val }
         const e = dp0[k]
@@ -88,11 +101,11 @@ if (!customElements.get('cordis-island')) {
         const wait = dp0[k]
         if (wait) return wait.p
         let r, j
-        const pr = new Promise(function (res, rej) {
-          r = res
-          j = rej
+        const pr = new Promise(function (resolve, reject) {
+          r = resolve
+          j = reject
         })
-        dp0[k] = { p: pr, r: r, j: j }
+        dp0[k] = { p: pr, r, j }
         return pr
       }
     }

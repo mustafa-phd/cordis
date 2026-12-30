@@ -326,7 +326,7 @@ pub(super) trait WalkMode {
     false
   }
   fn on_async<T: TmplSink>(
-    &mut self, fb_node: Option<Html>, _err_fb: Option<Box<Html>>, _content: SuspFut, _out: &mut String, _tmpl: &mut T, _budget: &mut WalkBudget,
+    &mut self, (fb_node, _err_fb): (Option<Html>, Option<Box<Html>>), _content: SuspFut, _out: &mut String, _tmpl: &mut T, _budget: &mut WalkBudget, _scanning: bool,
   ) -> Option<(Option<Html>, Option<u64>)> {
     Some((fb_node, None))
   }
@@ -335,7 +335,7 @@ pub(super) trait WalkMode {
   ) -> Option<(Option<Html>, Option<u64>)> {
     Some((Some(fb), None))
   }
-  fn on_deferred<T: TmplSink>(&mut self, _key: Cow<'static, str>, _fut: DeferFut, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget) {}
+  fn on_deferred<T: TmplSink>(&mut self, _key: Cow<'static, str>, _fut: DeferFut, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) {}
   fn on_end_slot(&mut self, _id: u64, _end_off: usize) {}
   fn record_nonce_offset(&mut self, _off: usize) {}
 }
@@ -360,8 +360,31 @@ pub(super) struct BufferedWalk {
   pub(super) pend: Pend,
   pub(super) in_order: bool,
   pub(super) hoist_head: bool,
+  pub(super) track_rawtext: bool,
+  pub(super) blocked_defer: bool,
+  pub(super) blocked_slots: Vec<u64>,
+}
+impl BufferedWalk {
+  #[cold]
+  #[inline(never)]
+  fn seed_html5_from_prefix(&mut self, out: &str, budget: &mut WalkBudget) {
+    self.track_rawtext = true;
+    if let Some(pre) = self.hs.shell.0.as_deref() {
+      budget.html5.feed_raw(pre);
+    }
+    for seg in &self.segs {
+      if let Seg::Html(h) = seg {
+        budget.html5.feed_raw(h);
+      }
+    }
+    budget.html5.feed_raw(out);
+  }
 }
 impl WalkMode for BufferedWalk {
+  #[inline(always)]
+  fn track_rawtext(&self) -> bool {
+    self.track_rawtext
+  }
   fn on_head(&mut self, v: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> Option<Vec<Html>> {
     if !self.in_order && self.hoist_head {
       self.hs.hoisted.extend(v);
@@ -392,14 +415,32 @@ impl WalkMode for BufferedWalk {
     }
   }
   fn on_async<T: TmplSink>(
-    &mut self, _fb_node: Option<Html>, err_fb: Option<Box<Html>>, content: SuspFut, out: &mut String, _tmpl: &mut T, budget: &mut WalkBudget,
+    &mut self, (_fb_node, err_fb): (Option<Html>, Option<Box<Html>>), content: SuspFut, out: &mut String, tmpl: &mut T, budget: &mut WalkBudget, scanning: bool,
   ) -> Option<(Option<Html>, Option<u64>)> {
+    let blocked = self.blocked_defer || {
+      if !T::HAS_TMPL && !scanning && !self.track_rawtext {
+        self.seed_html5_from_prefix(out, budget);
+      }
+      if T::HAS_TMPL { tmpl.blocks_slot_markers() } else { budget.in_rawtext() }
+    };
     self.in_order = true;
     let id = push_pend(&mut self.pend.0, &mut self.pend.1, err_fb, content, budget)?;
+    if blocked {
+      self.blocked_slots.push(id);
+    }
     push_seg(&mut self.segs, out, Seg::Slot(id), budget);
     None
   }
-  fn on_deferred<T: TmplSink>(&mut self, key: Cow<'static, str>, fut: DeferFut, out: &mut String, _tmpl: &T, budget: &mut WalkBudget) {
+  fn on_deferred<T: TmplSink>(&mut self, key: Cow<'static, str>, fut: DeferFut, out: &mut String, tmpl: &T, budget: &mut WalkBudget, scanning: bool) {
+    if self.blocked_defer {
+      return;
+    }
+    if !T::HAS_TMPL && !scanning && !self.track_rawtext {
+      self.seed_html5_from_prefix(out, budget);
+    }
+    if if T::HAS_TMPL { tmpl.blocks_slot_markers() } else { budget.in_rawtext() } {
+      return;
+    }
     self.in_order = true;
     if let Some(id) = push_defer(&mut self.pend.0, &mut self.pend.1, key, fut, budget) {
       push_seg(&mut self.segs, out, Seg::Slot(id), budget);
@@ -437,7 +478,7 @@ impl WalkMode for OooWalk<'_, '_, '_> {
     }
   }
   fn on_async<T: TmplSink>(
-    &mut self, fb_node: Option<Html>, err_fb: Option<Box<Html>>, content: SuspFut, out: &mut String, tmpl: &mut T, budget: &mut WalkBudget,
+    &mut self, (fb_node, err_fb): (Option<Html>, Option<Box<Html>>), content: SuspFut, out: &mut String, tmpl: &mut T, budget: &mut WalkBudget, _scanning: bool,
   ) -> Option<(Option<Html>, Option<u64>)> {
     let blocked = if T::HAS_TMPL { tmpl.blocks_slot_markers() } else { budget.in_rawtext() };
     let slot_id = match self.pend.as_deref_mut().filter(|_| !blocked) {
@@ -450,7 +491,7 @@ impl WalkMode for OooWalk<'_, '_, '_> {
     };
     Some((fb_node, slot_id))
   }
-  fn on_deferred<T: TmplSink>(&mut self, key: Cow<'static, str>, fut: DeferFut, _out: &mut String, tmpl: &T, budget: &mut WalkBudget) {
+  fn on_deferred<T: TmplSink>(&mut self, key: Cow<'static, str>, fut: DeferFut, _out: &mut String, tmpl: &T, budget: &mut WalkBudget, _scanning: bool) {
     let blocked = if T::HAS_TMPL { tmpl.blocks_slot_markers() } else { budget.in_rawtext() };
     if let Some((v, nid)) = self.pend.as_deref_mut().filter(|_| !blocked) {
       let _ = push_defer(v, nid, key, fut, budget);
@@ -472,7 +513,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
   fn emit_frame(&mut self, frame: Frame) {
     match frame {
       Frame::Close(t, flags, track_ctx) => {
-        if track_ctx {
+        if track_ctx || (!T::HAS_TMPL && self.mode.track_rawtext()) {
           self.budget.html5.on_close_element(t, flags);
         }
         self.tmpl.emit_ok(self.out, Some((t, flags, false)), false, |o| {
@@ -623,7 +664,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
         }
         self.walk_list(std::mem::take(ch), depth);
         if depth > 0 && self.budget.err.is_some() {
-          if track_ctx {
+          if track_ctx || (!T::HAS_TMPL && self.mode.track_rawtext()) {
             self.budget.html5.on_close_element(tag, flags);
           }
         } else if depth > 0 && !skip_close {
@@ -656,7 +697,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
           Html::Blocking(e, c) => (None, e.take(), std::mem::replace(c, Box::pin(std::future::pending()))),
           _ => return,
         };
-        if let Some((fb_node, slot_id)) = self.mode.on_async(fb, e, c, self.out, &mut self.tmpl, self.budget) {
+        if let Some((fb_node, slot_id)) = self.mode.on_async((fb, e), c, self.out, &mut self.tmpl, self.budget, track_ctx) {
           self.walk_single_scoped(fb_node, depth, slot_id.map(Frame::EndSlot));
         }
       }
@@ -668,7 +709,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
       }
       Html::DeferredData(key, fut) => {
         let (key, fut) = (std::mem::take(key), std::mem::replace(fut, Box::pin(std::future::pending())));
-        self.mode.on_deferred(key, fut, self.out, &self.tmpl, self.budget);
+        self.mode.on_deferred(key, fut, self.out, &self.tmpl, self.budget, track_ctx);
       }
     }
   }

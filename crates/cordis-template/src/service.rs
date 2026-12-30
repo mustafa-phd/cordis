@@ -410,7 +410,7 @@ impl TemplateService {
   }
   #[inline]
   fn eval_entry_with_limits(
-    &self, entry: &ResolvedEntry, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>, limits: VmLimits, cancel: Option<&Arc<AtomicBool>>, opts: &RenderOptions,
+    &self, (entry, namespace): (&ResolvedEntry, Option<&Path>), props: &HashMap<String, TemplateValue>, limits: VmLimits, cancel: Option<&Arc<AtomicBool>>, opts: &RenderOptions, nonce: Option<&str>,
   ) -> Result<String, TemplateError> {
     let hosts_guard = entry.has_host_call.then(|| self.hosts.load());
     let scoped_hosts_arc = entry.has_host_call.then(|| self.load_scoped_hosts(namespace)).flatten();
@@ -431,7 +431,7 @@ impl TemplateService {
       components_overridden,
       cancel,
       abort: None,
-      nonce: validated_nonce(opts),
+      nonce,
     };
     eval_to_string(&entry.tpl, props, &ctx, opts)
   }
@@ -442,18 +442,16 @@ impl TemplateService {
     check_not_cancelled(cancel)?;
     let _permit = acquire_permit.then(|| self.render_permits.try_acquire()).transpose()?;
     TemplateCache::with_resolved_entry(&self.cache, &self.resolved, path, namespace, |entry| {
-      let has_bootstrap = self.cfg.render_options.has_bootstrap();
-      let owned_opts = has_bootstrap.then(|| self.request_opts()).transpose()?;
-      let opts = owned_opts.as_ref().unwrap_or(&self.cfg.render_options);
-      let mut html = self.eval_entry_with_limits(entry, namespace, props, self.cfg.limits, cancel, opts)?;
-      if has_bootstrap {
-        html = render_raw_via_ssr_sync(html, opts)?;
+      if self.cfg.render_options.has_bootstrap() {
+        let opts = self.request_opts()?;
+        let html = self.eval_entry_with_limits((entry, namespace), props, self.cfg.limits, cancel, &opts, validated_nonce(&opts))?;
+        let html = render_raw_via_ssr_sync(html, &opts)?;
+        let link_headers = opts.response.header_values("link");
+        return Ok(TemplateResponse { digest: entry.tpl.hash, html, nonce: opts.nonce, link_headers });
       }
-      let (nonce, link_headers) = match owned_opts {
-        Some(o) => (o.nonce, o.response.header_values("link")),
-        None => (validated_nonce(&self.cfg.render_options).map(str::to_owned), Vec::new()),
-      };
-      Ok(TemplateResponse { digest: entry.tpl.hash, html, nonce, link_headers })
+      let nonce = self.cfg.render_options.try_resolve_nonce().map_err(|e| TemplateError::Render(e.to_string()))?;
+      let html = self.eval_entry_with_limits((entry, namespace), props, self.cfg.limits, cancel, &self.cfg.render_options, nonce.as_deref())?;
+      Ok(TemplateResponse { digest: entry.tpl.hash, html, nonce, link_headers: Vec::new() })
     })
   }
   pub fn render_context(&self) -> Result<RenderContext, TemplateError> {
@@ -564,7 +562,7 @@ impl TemplateService {
     let Some(entry) = (!self.cfg.render_options.has_bootstrap()).then(|| self.resolved.get(&normalize_path_cow(path), namespace).filter(|e| e.is_inline_safe())).flatten() else { return Ok(None) };
     let inline_limits = VmLimits { max_fuel: self.cfg.limits.max_fuel.min(1024), max_allocations: self.cfg.limits.max_allocations.min(32 * 1024), ..self.cfg.limits };
     let opts = self.request_opts()?;
-    match self.eval_entry_with_limits(&entry, namespace, props, inline_limits, None, &opts) {
+    match self.eval_entry_with_limits((&entry, namespace), props, inline_limits, None, &opts, validated_nonce(&opts)) {
       Ok(html) => Ok(Some((html, opts))),
       Err(TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit }, .. }) if limit < self.cfg.limits.max_fuel => Ok(None),
       Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit }, .. }) if limit < self.cfg.limits.max_allocations => Ok(None),

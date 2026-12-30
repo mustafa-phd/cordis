@@ -66,8 +66,8 @@ impl ExecProgram {
     for comp in &self.components {
       self.check_str_span(comp.name)?;
     }
-    let (mut has_host_call, mut expr_lit_bytes) = (false, 0usize);
-    for &((start, end), _static_fuel, prog_depth, prog_stack) in &self.expr_progs {
+    let (mut has_host_call, mut expr_lit_bytes, mut min_credit) = (false, 0usize, Vec::<u64>::new());
+    for &((start, end), static_fuel, prog_depth, prog_stack) in &self.expr_progs {
       let r = Self::check_op_range(self.expr_instrs.len(), (start, end), "expr_instrs")?;
       if !r.is_empty() && depth_limit == 0 {
         return Err(depth_err(0));
@@ -77,6 +77,11 @@ impl ExecProgram {
       }
       check_max(usize::from(prog_stack) <= MAX_EXPR_STACK, || format!("expression stack depth {prog_stack} exceeds maximum of {MAX_EXPR_STACK}"))?;
       let slice = &self.expr_instrs[r];
+      if !slice.is_empty() {
+        min_credit.clear();
+        min_credit.resize(slice.len(), u64::MAX);
+        min_credit[0] = u64::from(static_fuel).saturating_mul(3).min(u64::MAX - 1);
+      }
       for (pc, &instr) in slice.iter().enumerate() {
         match instr {
           ExprInstr::PushStr(sp) => {
@@ -113,6 +118,39 @@ impl ExecProgram {
           ExprInstr::OobErr(id) if max_depth.is_some() => return Err(TemplateError::Codec(format!("expression index {id} out of bounds"))),
           ExprInstr::StackOverflowErr if max_depth.is_some() => return Err(TemplateError::Codec(format!("expression stack depth exceeds maximum of {MAX_EXPR_STACK}"))),
           _ => {}
+        }
+        let cur = min_credit[pc];
+        if cur != u64::MAX {
+          let cost = match instr {
+            ExprInstr::CheckHost(_) | ExprInstr::Call(_, _) | ExprInstr::JumpIfFalse(_) | ExprInstr::Jump(_) | ExprInstr::ShortCircuit(_, _) | ExprInstr::BranchGuard(_, _) => 1u64,
+            _ => 3u64,
+          };
+          let mut rem = cur.checked_sub(cost).ok_or_else(|| TemplateError::Codec(format!("expression fuel underflow at pc {pc}")))?;
+          if let ExprInstr::BranchGuard(bf, _) = instr {
+            rem = rem.saturating_add(u64::from(bf).saturating_mul(3)).min(u64::MAX - 1);
+          }
+          match instr {
+            ExprInstr::Jump(target) => {
+              let t = target as usize;
+              if t < slice.len() {
+                min_credit[t] = min_credit[t].min(rem);
+              }
+            }
+            ExprInstr::JumpIfFalse(target) | ExprInstr::ShortCircuit(_, target) => {
+              let t = target as usize;
+              if t < slice.len() {
+                min_credit[t] = min_credit[t].min(rem);
+              }
+              if pc + 1 < slice.len() {
+                min_credit[pc + 1] = min_credit[pc + 1].min(rem);
+              }
+            }
+            _ => {
+              if pc + 1 < slice.len() {
+                min_credit[pc + 1] = min_credit[pc + 1].min(rem);
+              }
+            }
+          }
         }
       }
     }

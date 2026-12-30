@@ -984,6 +984,71 @@ fn bound_expanded_expr_dag_and_bytecode_count() {
   let p = props([("title", "Cordis".into()), ("count", 21.into()), ("active", true.into()), ("items", TemplateValue::List(vec!["a".into(), "b".into()]))]);
   let expected = "<section data-state=\"on\"><h1>Cordis</h1><p>43</p><span>0:a</span><span>1:b</span></section>";
   assert_eq!((render_to_string(&compiled, &p, &RenderContext::new()).unwrap(), render_to_string(&decoded, &p, &RenderContext::new()).unwrap()), (expected.into(), expected.into()));
+
+  // Crafted expression fuel bypasses must be rejected with TemplateError::Codec.
+  // 1. Zero static_fuel on non-empty expression.
+  assert_wire_codec_err(&wire_tpl(
+    0,
+    WireExecProgram {
+      ops: vec![WireExecOp::WriteExpr { prog_idx: 0, ctx: Some(EscapeContext::Text), span: 0 }],
+      expr_instrs: vec![WireExprInstr::PushInt(1)],
+      expr_progs: vec![((0, 1), 0, 1, 1)],
+      root_range: (0, 1),
+      ..Default::default()
+    },
+  ));
+  // 2. Under-reported straight-line fuel (2 PushInt instructions require 6 credits = 2 fuel, given 1).
+  assert_wire_codec_err(&wire_tpl(
+    0,
+    WireExecProgram {
+      ops: vec![WireExecOp::WriteExpr { prog_idx: 0, ctx: Some(EscapeContext::Text), span: 0 }],
+      expr_instrs: vec![WireExprInstr::PushInt(1), WireExprInstr::PushInt(2)],
+      expr_progs: vec![((0, 2), 1, 1, 2)],
+      root_range: (0, 1),
+      ..Default::default()
+    },
+  ));
+  // 3. Zero-fuel BranchGuard chain exceeding 1 fuel unit (3 credits): 4 BranchGuard(0, 1) instructions underflow.
+  assert_wire_codec_err(&wire_tpl(
+    0,
+    WireExecProgram {
+      ops: vec![WireExecOp::WriteExpr { prog_idx: 0, ctx: Some(EscapeContext::Text), span: 0 }],
+      expr_instrs: vec![WireExprInstr::BranchGuard(0, 1), WireExprInstr::BranchGuard(0, 1), WireExprInstr::BranchGuard(0, 1), WireExprInstr::BranchGuard(0, 1)],
+      expr_progs: vec![((0, 4), 1, 1, 1)],
+      root_range: (0, 1),
+      ..Default::default()
+    },
+  ));
+  // 4. Crafted Jump chain exceeding static_fuel credits.
+  assert_wire_codec_err(&wire_tpl(
+    0,
+    WireExecProgram {
+      ops: vec![WireExecOp::WriteExpr { prog_idx: 0, ctx: Some(EscapeContext::Text), span: 0 }],
+      expr_instrs: vec![WireExprInstr::Jump(1), WireExprInstr::Jump(2), WireExprInstr::Jump(3), WireExprInstr::Jump(4)],
+      expr_progs: vec![((0, 4), 1, 1, 1)],
+      root_range: (0, 1),
+      ..Default::default()
+    },
+  ));
+  // 5. Crafted CheckHost chain exceeding static_fuel credits.
+  assert_wire_codec_err(&wire_tpl(
+    0,
+    WireExecProgram {
+      pool: "fn".into(),
+      ops: vec![WireExecOp::WriteExpr { prog_idx: 0, ctx: Some(EscapeContext::Text), span: 0 }],
+      expr_instrs: vec![WireExprInstr::CheckHost((0, 2)), WireExprInstr::CheckHost((0, 2)), WireExprInstr::CheckHost((0, 2)), WireExprInstr::CheckHost((0, 2))],
+      expr_progs: vec![((0, 4), 1, 1, 1)],
+      root_range: (0, 1),
+      ..Default::default()
+    },
+  ));
+  // 6. Empty expr_progs slice with static_fuel = 0 remains valid.
+  let empty_expr = wire_tpl(0, WireExecProgram { expr_progs: vec![((0, 0), 0, 0, 0)], ..Default::default() });
+  assert!(CompiledTemplate::from_postcard(&empty_expr).is_ok());
+  // 7. Complex valid compiled template with nested calls, ternaries, short-circuits, and straight-line batches round-trips cleanly.
+  let complex = compile("---\nconst v = (a && b) || (c ? f(g(1, 2), h()) : k(3));\n---\n<div><p>{v}</p><span>{a ? (b ? \"x\" : \"y\") : (c || \"z\")}</span></div>");
+  let complex_rt = CompiledTemplate::from_postcard(&complex.to_postcard().unwrap()).unwrap();
+  assert_eq!(complex_rt, complex);
 }
 
 #[tokio::test]

@@ -2645,11 +2645,11 @@ async fn buffered_template_response_preserves_nonce_link_headers_and_serde_compa
   assert_eq!(r_disabled.nonce, None);
   assert_eq!(r_disabled.link_headers, vec!["</assets/app.js>; rel=preload; as=script".to_owned()]);
 
-  // 5. Without bootstrap scripts, nonce is None and link_headers is empty.
+  // 5. Without bootstrap scripts, default PerRequest still mints a per-request nonce while link_headers is empty.
   let plain_svc = TemplateService::new();
   plain_svc.register_template("p.cordis", "<p>plain</p>").unwrap();
   let r_plain = plain_svc.render("p.cordis", &HashMap::new()).unwrap();
-  assert_eq!(r_plain.nonce, None);
+  assert!(r_plain.nonce.as_deref().is_some_and(|n| !n.is_empty()));
   assert!(r_plain.link_headers.is_empty());
 }
 
@@ -3967,8 +3967,13 @@ fn wave43b_csp_nonce_compile_ops_dollar_nonce_and_service_render() {
   assert!(out.contains(r#"<meta data-n="abc123XYZ_-" data-fm="abc123XYZ_-" data-has="yes">"#), "$nonce binding failed: {out}");
   assert!(out.contains("<script>untrusted()</script><style>.x{}</style>"), "@html must never receive auto-nonce: {out}");
 
-  // 2. Absent or invalid nonce emits no nonce attrs and evaluates $nonce to null.
-  for bad_opts in [RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled), RenderOptions::default().with_nonce("\" onclick=\"alert(1)"), RenderOptions::default().with_nonce("")] {
+  // 2. Absent, disabled, or invalid nonce emits no nonce attrs and evaluates $nonce to null.
+  for bad_opts in [
+    RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled),
+    RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled).with_nonce("static_should_be_ignored"),
+    RenderOptions::default().with_nonce("\" onclick=\"alert(1)"),
+    RenderOptions::default().with_nonce(""),
+  ] {
     let out_none = render_to_string(&rt, &p, &RenderContext::new().with_options(bad_opts)).unwrap();
     assert!(out_none.contains("<style>.a{color:red}</style><script>boot()</script>"), "unexpected nonce emitted: {out_none}");
     assert!(out_none.contains(r#"<meta data-n="" data-fm="" data-has="no">"#), "$nonce should be null: {out_none}");
@@ -3978,12 +3983,47 @@ fn wave43b_csp_nonce_compile_ops_dollar_nonce_and_service_render() {
   assert!(TemplateCompiler::new().compile("---\nconst $nonce = \"x\"\n---\n<p>{$nonce}</p>").is_err());
   assert!(TemplateCompiler::new().compile("{#each items as $nonce}<p>{$nonce}</p>{/each}").is_err());
 
-  // 4. Plain TemplateService::render() without bootstrap emits no nonce and returns nonce: None.
+  // 4. Plain TemplateService::render() without bootstrap mints a fresh per-request nonce on every call.
   let plain = TemplateService::new();
-  plain.register_template("p.cordis", "<script>x()</script><p>{$nonce ? \"yes\" : \"no\"}</p>").unwrap();
-  let r_plain = plain.render("p.cordis", &HashMap::new()).unwrap();
-  assert_eq!(r_plain.nonce, None);
-  assert_eq!(r_plain.html, "<script>x()</script><p>no</p>");
+  plain.register_template("p.cordis", "<style>.s{}</style><script>x()</script><p data-n={$nonce}>{$nonce ? \"yes\" : \"no\"}</p>").unwrap();
+  let r_plain_1 = plain.render("p.cordis", &HashMap::new()).unwrap();
+  let r_plain_2 = plain.render("p.cordis", &HashMap::new()).unwrap();
+  let n1 = r_plain_1.nonce.as_deref().expect("default buffered render must mint nonce");
+  let n2 = r_plain_2.nonce.as_deref().expect("second buffered render must mint nonce");
+  assert!(!n1.is_empty() && !n2.is_empty() && n1 != n2, "consecutive buffered renders must rotate nonces: {n1:?} vs {n2:?}");
+  assert_eq!(r_plain_1.html, format!(r#"<style nonce="{n1}">.s{{}}</style><script nonce="{n1}">x()</script><p data-n="{n1}">yes</p>"#));
+  assert_eq!(r_plain_2.html, format!(r#"<style nonce="{n2}">.s{{}}</style><script nonce="{n2}">x()</script><p data-n="{n2}">yes</p>"#));
+
+  // 4b. Static with_nonce() under PerRequest is ignored and rotated per request.
+  let static_per_req = TemplateService::with_config(TemplateConfig { render_options: RenderOptions::default().with_nonce("fixed_static_nonce"), ..Default::default() });
+  static_per_req.register_template("p.cordis", "<script>x()</script><p>{$nonce}</p>").unwrap();
+  let sr1 = static_per_req.render("p.cordis", &HashMap::new()).unwrap();
+  let sr2 = static_per_req.render("p.cordis", &HashMap::new()).unwrap();
+  let sn1 = sr1.nonce.as_deref().expect("per-request render must mint nonce");
+  let sn2 = sr2.nonce.as_deref().expect("per-request render must mint second nonce");
+  assert_ne!(sn1, "fixed_static_nonce");
+  assert_ne!(sn2, "fixed_static_nonce");
+  assert_ne!(sn1, sn2);
+  assert!(sr1.html.contains(&format!(r#"<script nonce="{sn1}">x()</script><p>{sn1}</p>"#)));
+
+  // 4c. Static with_nonce() under NoncePolicy::Disabled is cleared and emits no nonce.
+  let disabled_svc =
+    TemplateService::with_config(TemplateConfig { render_options: RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled).with_nonce("leaked_static_nonce"), ..Default::default() });
+  disabled_svc.register_template("p.cordis", "<script>x()</script><p>{$nonce ? \"yes\" : \"no\"}</p>").unwrap();
+  let r_dis = disabled_svc.render("p.cordis", &HashMap::new()).unwrap();
+  assert_eq!(r_dis.nonce, None);
+  assert_eq!(r_dis.html, "<script>x()</script><p>no</p>");
+
+  // 4d. Failing or invalid custom nonce_generator fails closed with TemplateError::Render.
+  for bad_gen in [
+    TemplateService::with_config(TemplateConfig { render_options: RenderOptions::default().with_nonce_generator(|| Err(cordis_ssr::SsrError::from("csprng unavailable"))), ..Default::default() }),
+    TemplateService::with_config(TemplateConfig { render_options: RenderOptions::default().with_nonce_generator(|| Ok("bad\"nonce".into())), ..Default::default() }),
+    TemplateService::with_config(TemplateConfig { render_options: RenderOptions::default().with_nonce_generator(|| Ok(String::new())), ..Default::default() }),
+  ] {
+    bad_gen.register_template("p.cordis", "<script>x()</script>").unwrap();
+    let err = bad_gen.render("p.cordis", &HashMap::new()).expect_err("failing/invalid nonce generator must fail closed");
+    assert!(matches!(err, TemplateError::Render(_)), "expected TemplateError::Render, got {err:?}");
+  }
 
   // 5. TemplateService::render() with bootstrap propagates one nonce to template scripts, $nonce, and bootstrap.
   let boot = TemplateService::with_config(TemplateConfig { render_options: RenderOptions::default().with_bootstrap_scripts(["/app.js"]), ..Default::default() });
