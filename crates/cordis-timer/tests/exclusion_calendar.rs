@@ -547,6 +547,74 @@ fn calendar_dst_spring_forward_gaps_midnight_transitions_and_fall_back() {
   assert_eq!(ny_hol.next_allowed_ms(utc_ms(2026, 11, 1, 4, 0, 0), None), Some(utc_ms(2026, 11, 2, 5, 0, 0)));
 }
 
+#[cfg(feature = "cron-tz")]
+#[test]
+fn calendar_dst_fall_back_exclusion_end_clamping() {
+  // America/New_York fall-back: 2026-11-01 02:00 EDT -> 01:00 EST at 06:00:00Z.
+  let ny = CronTimeZone::parse("America/New_York").unwrap();
+  let s1_ny = utc_ms(2026, 11, 1, 6, 0, 0);
+  let ts_0145_edt = utc_ms(2026, 11, 1, 5, 45, 0);
+  let every_15m = CronSchedule::parse("0 */15 * * * *").unwrap();
+  let every_15m_ms = 15 * 60 * 1_000;
+
+  // 1. Window [01:30, 02:30) extends past fall-back: 01:00..01:30 EST (06:00Z..06:30Z) is allowed.
+  let win_0130_0230 = ExclusionCalendar::new().with_timezone(ny.clone()).unwrap().exclude_daily_window(3600 + 1800, 2 * 3600 + 1800).unwrap();
+  assert_eq!(win_0130_0230.exclusion_end_ms(ts_0145_edt), Some(s1_ny));
+  assert_eq!(win_0130_0230.next_allowed_ms(ts_0145_edt, None), Some(s1_ny));
+  assert_eq!(win_0130_0230.next_allowed_every_ms(ts_0145_edt, every_15m_ms, None), Some(s1_ny));
+  assert_eq!(win_0130_0230.next_allowed_cron_ms(&every_15m, utc_ms(2026, 11, 1, 5, 30, 0), None), Some(s1_ny));
+  // After landing at 01:00 EST (06:00Z), the next exclusion begins at 01:30 EST (06:30Z), which then skips to 02:30 EST (07:30Z).
+  assert_eq!(win_0130_0230.next_exclusion_start_after(s1_ny, utc_ms(2026, 11, 1, 8, 0, 0)), Some(utc_ms(2026, 11, 1, 6, 30, 0)));
+  assert_eq!(win_0130_0230.next_allowed_ms(utc_ms(2026, 11, 1, 6, 30, 0), None), Some(utc_ms(2026, 11, 1, 7, 30, 0)));
+
+  // 2. Window [01:30, 02:00) ends at exact fall-back instant: must clamp to 06:00Z instead of overshooting to 02:00 EST (07:00Z).
+  let win_0130_0200 = ExclusionCalendar::new().with_timezone(ny.clone()).unwrap().exclude_daily_window(3600 + 1800, 2 * 3600).unwrap();
+  assert_eq!(win_0130_0200.exclusion_end_ms(ts_0145_edt), Some(s1_ny));
+  assert_eq!(win_0130_0200.next_allowed_ms(ts_0145_edt, None), Some(s1_ny));
+  assert_eq!(win_0130_0200.next_allowed_every_ms(ts_0145_edt, every_15m_ms, None), Some(s1_ny));
+  assert_eq!(win_0130_0200.next_allowed_cron_ms(&every_15m, utc_ms(2026, 11, 1, 5, 30, 0), None), Some(s1_ny));
+  assert_eq!(win_0130_0200.next_exclusion_start_after(s1_ny, utc_ms(2026, 11, 1, 8, 0, 0)), Some(utc_ms(2026, 11, 1, 6, 30, 0)));
+
+  // 3. Window [00:00, 02:30) remains active after fall-back: exclusion_end_ms clamps to s1_ny and skip_excluded_loop advances to 02:30 EST (07:30Z).
+  let win_0000_0230 = ExclusionCalendar::new().with_timezone(ny.clone()).unwrap().exclude_daily_window(0, 2 * 3600 + 1800).unwrap();
+  assert_eq!(win_0000_0230.exclusion_end_ms(ts_0145_edt), Some(s1_ny));
+  assert_eq!(win_0000_0230.next_allowed_ms(ts_0145_edt, None), Some(utc_ms(2026, 11, 1, 7, 30, 0)));
+  assert_eq!(win_0000_0230.next_allowed_every_ms(ts_0145_edt, every_15m_ms, None), Some(utc_ms(2026, 11, 1, 7, 30, 0)));
+  assert_eq!(win_0000_0230.next_allowed_cron_ms(&every_15m, utc_ms(2026, 11, 1, 5, 30, 0), None), Some(utc_ms(2026, 11, 1, 7, 30, 0)));
+
+  // 4. Window [02:00, 03:00): next_exclusion_start_after must NOT clamp early to 01:00 EST (06:00Z); it starts at 02:00 EST (07:00Z).
+  let win_0200_0300 = ExclusionCalendar::new().with_timezone(ny).unwrap().exclude_daily_window(2 * 3600, 3 * 3600).unwrap();
+  assert_eq!(win_0200_0300.next_exclusion_start_after(utc_ms(2026, 11, 1, 5, 30, 0), utc_ms(2026, 11, 1, 8, 0, 0)), Some(utc_ms(2026, 11, 1, 7, 0, 0)));
+
+  // 5. Midnight-crossing fall-back stepping back into previous allowed day:
+  // 2026-11-01 (Sun) 00:30 +01 -> 2026-10-31 (Sat) 23:30 +00 at 2026-10-31 23:30:00Z.
+  let midnight_rule =
+    DstRule::new(0, 3600, DstTransition::MonthWeekDay { month: 3, week: 2, weekday: 0, time_secs: 2 * 3600 }, DstTransition::MonthWeekDay { month: 11, week: 1, weekday: 0, time_secs: 1800 }).unwrap();
+  let midnight_tz = CronTimeZone::dst(midnight_rule);
+  let s1_mid = utc_ms(2026, 10, 31, 23, 30, 0);
+  let ts_sun_first_pass = utc_ms(2026, 10, 31, 23, 15, 0); // 2026-11-01 00:15 +01 (Sunday)
+
+  // Excluded weekday Sunday (0): clamps to Saturday 23:30 +00 (allowed), then next exclusion starts at Sunday 00:00 +00 (2026-11-01 00:00Z).
+  let mid_sun = ExclusionCalendar::new().with_timezone(midnight_tz.clone()).unwrap().exclude_weekday(0).unwrap();
+  assert_eq!(mid_sun.exclusion_end_ms(ts_sun_first_pass), Some(s1_mid));
+  assert_eq!(mid_sun.next_allowed_ms(ts_sun_first_pass, None), Some(s1_mid));
+  assert_eq!(mid_sun.next_allowed_every_ms(ts_sun_first_pass, every_15m_ms, None), Some(s1_mid));
+  assert_eq!(mid_sun.next_allowed_cron_ms(&every_15m, utc_ms(2026, 10, 31, 23, 0, 0), None), Some(s1_mid));
+  assert_eq!(mid_sun.next_exclusion_start_after(s1_mid, utc_ms(2026, 11, 1, 2, 0, 0)), Some(utc_ms(2026, 11, 1, 0, 0, 0)));
+
+  // Excluded holiday 2026-11-01: clamps to 2026-10-31 23:30 +00 (allowed), then next exclusion starts at 2026-11-01 00:00 +00.
+  let mid_hol = ExclusionCalendar::new().with_timezone(midnight_tz.clone()).unwrap().exclude_date(2026, 11, 1).unwrap();
+  assert_eq!(mid_hol.exclusion_end_ms(ts_sun_first_pass), Some(s1_mid));
+  assert_eq!(mid_hol.next_allowed_ms(ts_sun_first_pass, None), Some(s1_mid));
+  assert_eq!(mid_hol.next_allowed_every_ms(ts_sun_first_pass, every_15m_ms, None), Some(s1_mid));
+  assert_eq!(mid_hol.next_allowed_cron_ms(&every_15m, utc_ms(2026, 10, 31, 23, 0, 0), None), Some(s1_mid));
+  assert_eq!(mid_hol.next_exclusion_start_after(s1_mid, utc_ms(2026, 11, 1, 2, 0, 0)), Some(utc_ms(2026, 11, 1, 0, 0, 0)));
+
+  // Both Saturday and Sunday excluded: clamps to s1_mid and re-evaluates in post-transition segment to Monday 2026-11-02 00:00:00Z.
+  let mid_wknd = ExclusionCalendar::new().with_timezone(midnight_tz).unwrap().exclude_weekends();
+  assert_eq!(mid_wknd.next_allowed_ms(ts_sun_first_pass, None), Some(utc_ms(2026, 11, 2, 0, 0, 0)));
+}
+
 #[test]
 fn calendar_next_exclusion_start_after_non_range_and_dst_branches() {
   let limit = utc_ms(2026, 1, 15, 0, 0, 0);
