@@ -85,7 +85,16 @@ pub(crate) fn no_env_opts() -> cordis_cli::EnvLoadOptions {
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) fn keygen(sk: &Path, pk: &Path, force: bool) -> Result<cordis_cli::KeygenOutput, String> {
-  cordis_cli::run_keygen(&cordis_cli::KeygenOptions { out_secret: ps(sk), out_public: ps(pk), role: Default::default(), out_trust_store: None, force, json: false })
+  cordis_cli::run_keygen(&cordis_cli::KeygenOptions {
+    out_secret: ps(sk),
+    out_public: ps(pk),
+    role: Default::default(),
+    out_trust_store: None,
+    encrypt: false,
+    password_stdin: false,
+    force,
+    json: false,
+  })
 }
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 pub(crate) fn dev_opts(config: cordis_cli::WorkerConfig, plugins: Vec<String>) -> cordis_cli::DevOptions {

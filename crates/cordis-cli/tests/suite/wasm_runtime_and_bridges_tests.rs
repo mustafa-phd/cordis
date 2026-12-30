@@ -2675,6 +2675,8 @@ async fn signed_wasm_sig_boot_preserves_capabilities_and_profile_with_blank_mani
     out_public: pk.to_string_lossy().into(),
     role: cordis_cli::KeygenRole::WasmPlugin,
     out_trust_store: None,
+    encrypt: false,
+    password_stdin: false,
     force: true,
     json: false,
   })
@@ -2689,6 +2691,8 @@ async fn signed_wasm_sig_boot_preserves_capabilities_and_profile_with_blank_mani
   cordis_cli::run_sign_wasm(&cordis_cli::SignWasmOptions {
     wasm_path: policy_wasm.to_string_lossy().into(),
     secret_key_path: sk.to_string_lossy().into(),
+    key_env: None,
+    password_stdin: false,
     out_path: None,
     plugin_name: Some("policy-plug".into()),
     manifest_path: Some(policy_sidecar_path.to_string_lossy().into()),

@@ -158,13 +158,23 @@ fn doctor_graph_verify_toolchain_cli_banners_and_security_boundaries() {
   {
     let sdir = TestProject::new("sign-hardening");
     let (sk, pk, wp, lp) = (sdir.join("dev.sk"), sdir.join("dev.pk"), sdir.write_file("plug.wasm", VALID_COMPONENT_WASM), sdir.join("ledger.bin"));
-    run_keygen(&KeygenOptions { out_secret: ps(&sk), out_public: ps(&pk), role: Default::default(), out_trust_store: None, force: true, json: false }).unwrap();
+    run_keygen(&KeygenOptions { out_secret: ps(&sk), out_public: ps(&pk), role: Default::default(), out_trust_store: None, encrypt: false, password_stdin: false, force: true, json: false }).unwrap();
     let mut ledger = IntegrityLedger::new();
     ledger.append("plugin:init", blake3_hash(b"hello")).unwrap();
     wr(&lp, ledger.to_postcard().unwrap());
-    let sw =
-      |out: Option<&Path>| run_sign_wasm(&SignWasmOptions { wasm_path: ps(&wp), secret_key_path: ps(&sk), out_path: out.map(ps), plugin_name: Some("plug".into()), manifest_path: None, json: false });
-    let sl = |out: Option<&Path>| run_sign_ledger(&SignLedgerOptions { ledger_path: ps(&lp), secret_key_path: ps(&sk), out_path: out.map(ps), json: false });
+    let sw = |out: Option<&Path>| {
+      run_sign_wasm(&SignWasmOptions {
+        wasm_path: ps(&wp),
+        secret_key_path: ps(&sk),
+        key_env: None,
+        password_stdin: false,
+        out_path: out.map(ps),
+        plugin_name: Some("plug".into()),
+        manifest_path: None,
+        json: false,
+      })
+    };
+    let sl = |out: Option<&Path>| run_sign_ledger(&SignLedgerOptions { ledger_path: ps(&lp), secret_key_path: ps(&sk), key_env: None, password_stdin: false, out_path: out.map(ps), json: false });
     std::fs::set_permissions(&sk, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(sw(None).unwrap_err().contains("0644") && sl(None).unwrap_err().contains("0644"));
     std::fs::set_permissions(&sk, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -1145,7 +1155,7 @@ async fn hardening_target_validation_key_loader_env_scrubbing_and_build_trust_fl
   #[cfg(unix)]
   {
     let (sk, pk, link) = (dir.join("k.sk"), dir.join("k.pk"), dir.join("k-link.sk"));
-    run_keygen(&KeygenOptions { out_secret: ps(&sk), out_public: ps(&pk), role: Default::default(), out_trust_store: None, force: true, json: false }).unwrap();
+    run_keygen(&KeygenOptions { out_secret: ps(&sk), out_public: ps(&pk), role: Default::default(), out_trust_store: None, encrypt: false, password_stdin: false, force: true, json: false }).unwrap();
     std::os::unix::fs::symlink(&sk, &link).unwrap();
     assert_err_contains(validate_secret_key_permissions(&link), "symbolic link");
     assert_err_contains(load_secret_key(&link), "symbolic link");
@@ -1196,7 +1206,7 @@ async fn hardening_target_validation_key_loader_env_scrubbing_and_build_trust_fl
 async fn dev_auto_trusts_explicit_sign_key_under_strict_policy() {
   let dir = TestProject::new("dev-sign-key-autotrust").with_dir("plug-src").with_wasm("stub.wasm", &build_static_plugin_wasm(&[], &[]));
   let (sk, pk, src_dir, stub, out_wasm) = (dir.join("dev.sk"), dir.join("dev.pk"), dir.join("plug-src"), dir.join("stub.wasm"), dir.join("plug.wasm"));
-  run_keygen(&KeygenOptions { out_secret: ps(&sk), out_public: ps(&pk), role: Default::default(), out_trust_store: None, force: true, json: false }).unwrap();
+  run_keygen(&KeygenOptions { out_secret: ps(&sk), out_public: ps(&pk), role: Default::default(), out_trust_store: None, encrypt: false, password_stdin: false, force: true, json: false }).unwrap();
   let cfg_path =
     dir.write_config(format!("- id: signed-dev-plug\n  name: \"./plug.wasm\"\n  source: \"{}\"\n  build: [sh, -c, \"cp '{}' '{}'\"]\n", src_dir.display(), stub.display(), out_wasm.display()));
   let cfg = WorkerConfig { path: ps(&cfg_path), env: no_env_opts(), allow_unsigned_wasm: false, trust_keys: vec![], ..Default::default() };
@@ -1264,7 +1274,17 @@ async fn dev_config_reload_refreshes_live_wasm_trust_store_on_sign_key_rotation(
   let dir = TestProject::new("dev-trust-rotate").with_dir("plug-src").with_wasm("fixture.wasm", &build_static_plugin_wasm(&[], &[]));
   let (sk_a, pk_a, sk_b, pk_b) = (dir.join("key_a.sk"), dir.join("key_a.pk"), dir.join("key_b.sk"), dir.join("key_b.pk"));
   for (sk, pk) in [(&sk_a, &pk_a), (&sk_b, &pk_b)] {
-    run_keygen(&KeygenOptions { out_secret: ps(sk), out_public: ps(pk), role: cordis_cli::KeygenRole::WasmPlugin, out_trust_store: None, force: true, json: false }).unwrap();
+    run_keygen(&KeygenOptions {
+      out_secret: ps(sk),
+      out_public: ps(pk),
+      role: cordis_cli::KeygenRole::WasmPlugin,
+      out_trust_store: None,
+      encrypt: false,
+      password_stdin: false,
+      force: true,
+      json: false,
+    })
+    .unwrap();
   }
   write_exec(&dir.join("plug-src/build.sh"), &format!("#!/bin/sh\nset -e\ncp '{}' '{}'\n", dir.join("fixture.wasm").display(), dir.join("plug.wasm").display()));
   let mk_cfg = |sk_rel: &str| format!("- id: plug\n  name: \"./plug.wasm\"\n  source: \"./plug-src\"\n  sign_key: \"{sk_rel}\"\n  build: [./build.sh]\n");
