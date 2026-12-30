@@ -1544,9 +1544,18 @@ async fn integrity_rejects_oversized_and_non_regular_files() {
   let big_wasm = dir.join("big.wasm");
   create_sparse(&big_wasm, (MAX_WASM_FILE_BYTES + 1) as u64);
   assert!(
-    run_sign_wasm(&SignWasmOptions { wasm_path: ps(&big_wasm), secret_key_path: ps(&sk), out_path: None, plugin_name: Some("p".into()), manifest_path: None, json: false })
-      .unwrap_err()
-      .contains("exceeds maximum allowed size")
+    run_sign_wasm(&SignWasmOptions {
+      wasm_path: ps(&big_wasm),
+      secret_key_path: ps(&sk),
+      key_env: None,
+      password_stdin: false,
+      out_path: None,
+      plugin_name: Some("p".into()),
+      manifest_path: None,
+      json: false
+    })
+    .unwrap_err()
+    .contains("exceeds maximum allowed size")
   );
   let ok_wasm = dir.write_file("ok.wasm", VALID_COMPONENT_WASM);
   let big_sig = dir.join("big.sig");
@@ -1558,7 +1567,11 @@ async fn integrity_rejects_oversized_and_non_regular_files() {
   );
   let big_ledger = dir.join("big.ledger");
   create_sparse(&big_ledger, (MAX_LEDGER_FILE_BYTES + 1) as u64);
-  assert!(run_sign_ledger(&SignLedgerOptions { ledger_path: ps(&big_ledger), secret_key_path: ps(&sk), out_path: None, json: false }).unwrap_err().contains("exceeds maximum allowed size"));
+  assert!(
+    run_sign_ledger(&SignLedgerOptions { ledger_path: ps(&big_ledger), secret_key_path: ps(&sk), key_env: None, password_stdin: false, out_path: None, json: false })
+      .unwrap_err()
+      .contains("exceeds maximum allowed size")
+  );
   assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&big_ledger), sig_path: None, trust_keys: vec![], json: false }).unwrap_err().contains("exceeds maximum allowed size"));
   let valid_ledger = dir.write_file("ok.ledger", IntegrityLedger::new().to_postcard().unwrap());
   assert!(

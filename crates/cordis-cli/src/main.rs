@@ -199,6 +199,11 @@ mod app {
         vdiag(out_opts, "verify-wasm", format!("wasm={} trust_keys={}", o.wasm_path, o.trust_keys.len()));
         emit_res("verify-wasm", o.json, run_verify_wasm(&o), quiet, c_out, c_err)
       }
+      CliAction::Trust(a) => {
+        let json = a.json();
+        reject_json("trust", json, c_err);
+        emit_res("trust", json, run_trust(&a), quiet, c_out, c_err)
+      }
       CliAction::Wit { version, world, out_path } => {
         vdiag(out_opts, "wit", format!("world={world} version={version} out={}", out_path.as_deref().unwrap_or("stdout")));
         emit_cmd_output("wit", run_wit_for_world_output(&version, &world, out_path.as_deref()), quiet, c_out, c_err)

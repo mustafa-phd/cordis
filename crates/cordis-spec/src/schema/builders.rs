@@ -205,6 +205,8 @@ impl SchemaType {
     }
   }
   schema_mutators! {
+    min_len(usize) => String { min_len };
+    max_len(usize) => String { max_len };
     with_format(StringFormat) => String { format };
     starts_with(impl Into<String>) => String { starts_with };
     ends_with(impl Into<String>) => String { ends_with };
@@ -217,6 +219,9 @@ impl SchemaType {
     multiple_of_i64(i64) => Integer { multiple_of };
     min_properties(usize) => Object | Map { min_properties };
     max_properties(usize) => Object | Map { max_properties };
+  }
+  pub fn non_empty(self) -> Self {
+    self.min_len(1)
   }
   pub fn extend(mut self, extra: impl IntoIterator<Item = (impl Into<String>, Field)>) -> Self {
     if let SchemaKind::Object { fields, .. } = self.kind_mut() {

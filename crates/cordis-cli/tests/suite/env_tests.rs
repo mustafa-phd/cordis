@@ -942,7 +942,9 @@ fn rust_gen_ignore_preset_and_wasm_component_header_validation() {
 async fn ml_dsa_65_keygen_sign_verify_and_unix_hardening() {
   let dir = TestProject::new("sec");
   let (sk, pk) = (dir.path().join("signing.sk"), dir.path().join("signing.pk"));
-  let kg = |s: &Path, p: &Path, force: bool| run_keygen(&KeygenOptions { out_secret: ps(s), out_public: ps(p), role: Default::default(), out_trust_store: None, force, json: false });
+  let kg = |s: &Path, p: &Path, force: bool| {
+    run_keygen(&KeygenOptions { out_secret: ps(s), out_public: ps(p), role: Default::default(), out_trust_store: None, encrypt: false, password_stdin: false, force, json: false })
+  };
   assert_eq!(kg(&sk, &pk, false).unwrap().secret_key_path, sk);
   assert!(load_secret_key(&sk).is_ok() && load_secret_key_async(&sk).await.is_ok());
   assert_err_contains(kg(&sk, &pk, false), "refusing to overwrite existing secret key");
@@ -967,11 +969,30 @@ async fn ml_dsa_65_keygen_sign_verify_and_unix_hardening() {
   }
   let core_wasm = dir.write_file("core.wasm", CORE_MODULE_WASM);
   assert_err_contains(
-    run_sign_wasm(&SignWasmOptions { wasm_path: ps(&core_wasm), secret_key_path: ps(&sk), out_path: None, plugin_name: Some("core".into()), manifest_path: None, json: false }),
+    run_sign_wasm(&SignWasmOptions {
+      wasm_path: ps(&core_wasm),
+      secret_key_path: ps(&sk),
+      key_env: None,
+      password_stdin: false,
+      out_path: None,
+      plugin_name: Some("core".into()),
+      manifest_path: None,
+      json: false,
+    }),
     "component",
   );
   let comp_wasm = dir.write_file("plugin.wasm", VALID_COMPONENT_WASM);
-  let signed = run_sign_wasm(&SignWasmOptions { wasm_path: ps(&comp_wasm), secret_key_path: ps(&sk), out_path: None, plugin_name: Some("demo".into()), manifest_path: None, json: false }).unwrap();
+  let signed = run_sign_wasm(&SignWasmOptions {
+    wasm_path: ps(&comp_wasm),
+    secret_key_path: ps(&sk),
+    key_env: None,
+    password_stdin: false,
+    out_path: None,
+    plugin_name: Some("demo".into()),
+    manifest_path: None,
+    json: false,
+  })
+  .unwrap();
   let verified = run_verify_wasm(&VerifyWasmOptions {
     wasm_path: ps(&comp_wasm),
     sig_path: Some(ps(&signed.signature_path)),

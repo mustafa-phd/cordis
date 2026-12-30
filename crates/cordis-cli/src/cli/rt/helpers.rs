@@ -154,6 +154,12 @@ pub(super) fn parse_for_spec<'a, S: AsRef<str>>(cmd_idx: usize, args: &'a [S]) -
         {
           p.push_val_idx(oi, false, next);
           i += 2;
+        } else if opt.long == "key-env"
+          && let Some(next) = args.get(i + 1).map(AsRef::as_ref)
+          && looks_like_env_var_name(next)
+        {
+          p.push_val_idx(oi, false, next);
+          i += 2;
         } else {
           i += 1;
         }
@@ -187,6 +193,10 @@ pub(super) fn parse_listen_addr(cmd: &str, raw: &str) -> Result<(String, u16), C
 }
 pub(super) fn looks_like_config_path(s: &str) -> bool {
   s.contains(['/', '\\']) || s.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml"))
+}
+pub(super) fn looks_like_env_var_name(s: &str) -> bool {
+  let bytes = s.as_bytes();
+  !bytes.is_empty() && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 pub(super) fn apply_bind_overrides(cmd: &str, p: &Parsed<'_>, overrides: &mut Vec<(String, String)>) -> Result<(), CliError> {
   if let Some((host, port)) = p.opt("listen").map(|raw| parse_listen_addr(cmd, raw)).transpose()? {
