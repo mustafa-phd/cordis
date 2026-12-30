@@ -18,7 +18,20 @@ macro_rules! string_formats {
     }
   };
 }
-string_formats!(Email => "email", Uri => "uri", Uuid => "uuid", DateTime => "date-time", Date => "date", Ipv4 => "ipv4", Ipv6 => "ipv6", Hostname => "hostname");
+string_formats!(
+  Email => "email",
+  Uri => "uri",
+  Uuid => "uuid",
+  DateTime => "date-time",
+  Date => "date",
+  Ipv4 => "ipv4",
+  Ipv6 => "ipv6",
+  Hostname => "hostname",
+  Time => "time",
+  Duration => "duration",
+  JsonPointer => "json-pointer",
+  UriReference => "uri-reference",
+);
 macro_rules! open_closed_enum {
   ($($name:ident),+) => {
     $(#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

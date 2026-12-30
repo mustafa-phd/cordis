@@ -248,9 +248,39 @@ fn string_format_scanners_and_schema_names() {
       &["localhost", "a.b-c.example.com", "0-9.example.org", valid_long_host.as_str()],
       &["", "-bad.com", "bad-.com", "a..b", "bad_host.com", "example.com.", over_label.as_str(), over_253_host.as_str()],
     ),
+    (
+      StringFormat::Time,
+      "time",
+      &["00:00:00Z", "23:59:59z", "23:59:60Z", "12:30:00.123456+05:30", "08:15:30-00:00", "08:15:30.5+00:00"],
+      &["", "12:00:00", "24:00:00Z", "12:60:00Z", "12:00:61Z", "12:00:00+24:00", "12:00:00-00:60", "12:00:00.Z", "12:00:00+0500", "2024-01-01T12:00:00Z", "1:00:00Z", "12:00:00Zextra"],
+    ),
+    (
+      StringFormat::Duration,
+      "duration",
+      &["P1W", "P12W", "P0W", "P1Y", "P2M", "P3D", "P1Y2M3D", "P1Y3D", "P3Y6M4DT12H30M5S", "PT1H", "PT30M", "PT5S", "PT1H30M5S", "PT1H5S", "PT0S"],
+      &["", "P", "PT", "P1DT", "PW", "P1W2D", "P1WT1H", "P1Y2W", "P1D1Y", "P1Y2Y", "PT1S1H", "PT1M2M", "P1H", "PT1D", "P1", "PT1", "PT1.5S", "-P1D", "P-1D", "p1d", "P1d", "1D"],
+    ),
+    (
+      StringFormat::JsonPointer,
+      "json-pointer",
+      &["", "/", "/foo", "/foo/0", "/a~1b", "/m~0n", "/~01", "/~0~1", "//a//b", "/ ", "/c%d", "/e^f", "/g|h", "/i\\j", "/k\"l", "/unicode/日本語"],
+      &["foo", "a/b", "/~", "/a/b~", "/~2", "/~a", "/~~0", "~0"],
+    ),
+    (
+      StringFormat::UriReference,
+      "uri-reference",
+      &[
+        "", "/api/v1/health", "?q=1", "#frag", "//example.com:8080/path", "relative/path", "./foo:bar", "../a/b?x=1:2#sec:1", "https://example.com:8080/a%20b?x=1#frag", "urn:isbn:0451450523",
+        "http://[::1]/path", "custom+scheme-1.0:opaque",
+      ],
+      &["1abc:foo", ":missing", "ht!tp://example.com", "/has space", "/bad/%2", "/bad/%ZZ", "/bad\\slash", "/a<b>c"],
+    ),
   ];
   for &(fmt, name, ok_vals, bad_vals) in cases {
+    assert_eq!(fmt.as_str(), name);
+    assert_eq!(StringFormat::from_name(name), Some(fmt));
     let schema = SchemaType::string_format(fmt);
+    assert_postcard_rt(&schema);
     let mut samples: Vec<ConfigValue> = ok_vals.iter().map(|s| cfg_val!(*s)).collect();
     for s in ok_vals {
       assert!(schema.validate(&cfg_val!(*s)).is_ok(), "{name} rejected {s:?}");
