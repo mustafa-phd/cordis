@@ -300,8 +300,9 @@ pub(super) fn rename_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path, Option
   }
   let confined = sc.confined || dc.confined;
   Target::run_pair(&mut sc, &mut dc, src.2, dst.2, |sh, sr, dh, dr| sh.rename(sr, dh, dr))?.map_err(|e| err_for(confined, e, src.2, Op::DirMut))?;
-  if let Some((rp, c)) = src.1.filter(|&rp| src.0 == rp).zip(cache) {
-    c.remove(rp);
+  if let Some(c) = cache {
+    c.invalidate_path(src.0);
+    c.invalidate_path(dst.0);
   }
   Ok(())
 }
@@ -407,7 +408,11 @@ pub(super) fn symlink_sync(target: &str, link: &Path, root: Option<&Path>, cache
   let res = ph.symlink_contents(target, &leaf);
   #[cfg(windows)]
   let res = if ph.metadata(target).is_ok_and(|m| m.is_dir()) { ph.symlink_dir(target, &leaf) } else { ph.symlink_file(target, &leaf) };
-  res.map_err(|e| err_for(conf.is_some(), e, url, Op::Mut))
+  res.map_err(|e| err_for(conf.is_some(), e, url, Op::Mut))?;
+  if let Some(c) = cache {
+    c.invalidate_path(link);
+  }
+  Ok(())
 }
 pub(super) fn read_link_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url) -> FsResult<String> {
   let (ph, leaf, conf) = open_symlink_target(path, root, cache, url, Op::Read)?;

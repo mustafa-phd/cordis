@@ -122,7 +122,7 @@ pub(super) fn commit_atomic_temp(mut gf: GuardedFile, tail: &[u8], target: Atomi
   let pdir = target.guard.parent();
   if let Some(ref root) = target.conf_root {
     let valid = match root {
-      AtomicRoot::Dir(vd, subdir) => vd.is_still_valid() && subdir.as_ref().is_none_or(|(rel, di)| vd.is_subdir_still_valid(pdir, rel, *di)),
+      AtomicRoot::Dir(vd, subdir) => vd.is_live_now() && subdir.as_ref().is_none_or(|(rel, di)| vd.is_subdir_still_valid(pdir, rel, *di)),
       AtomicRoot::File(id) => id.is_still_valid(pdir, &target.leaf),
     };
     ensure(valid, || denied(url, "confinement root changed"))?;

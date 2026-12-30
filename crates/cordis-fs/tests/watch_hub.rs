@@ -420,3 +420,44 @@ async fn watch_hub_tenant_isolation_downgrade_and_async_quota_release() {
     pauser.dispose();
   }
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn confined_root_falls_back_to_dir_is_live_when_inotify_quota_exhausted() {
+  let _test_guard = HUB_TEST_LOCK.lock().await;
+  use cordis_fs::FsErrorCode;
+
+  let max_instances = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_instances").ok().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(128);
+  let target_count = max_instances.min(256) + 2;
+
+  let base = TempDir::new_canonical("fs-inotify-exhaust");
+  let outside = TempDir::new_canonical("fs-inotify-outside");
+  outside.write_file("secret.txt", "outside-secret");
+  base.create_dir("root");
+  base.write_file("root/ok.txt", "fallback-ok");
+  let root_path = base.join("root");
+  let ok_url = dir_url(&base, "root/ok.txt");
+  let secret_url = dir_url(&base, "root/secret.txt");
+
+  let before = count_inotify_watches();
+  let mut holders = Vec::with_capacity(target_count);
+  for _ in 0..target_count {
+    let fs = Fs::new();
+    let mount = fs.mount("file:///", Arc::new(LocalFs::confined(&root_path))).unwrap();
+    // Every LocalFs::confined must still open and read even after OS inotify instance quota is exhausted.
+    assert_eq!(fs.read_text(&ok_url).await.unwrap(), "fallback-ok");
+    holders.push((fs, mount));
+  }
+
+  // The last LocalFs::confined instance (opened under exhausted quota) must still detect symlink swap via dir_is_live.
+  std::fs::remove_dir_all(&root_path).unwrap();
+  std::os::unix::fs::symlink(outside.path(), &root_path).unwrap();
+  let (last_fs, _) = holders.last().unwrap();
+  assert_eq!(last_fs.read_text(&secret_url).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(last_fs.stat(&secret_url).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+
+  // Dropping all confined LocalFs instances deterministically releases every inotify watch.
+  drop(holders);
+  let after = count_inotify_watches();
+  assert!(after <= before, "expected deterministic watch cleanup after dropping exhausted holders (before={before}, after={after})");
+}
