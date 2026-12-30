@@ -7,7 +7,7 @@ use std::sync::{
 use arc_swap::ArcSwapOption;
 use cordis_core::lock::lock;
 
-use super::{MAX_SPAN_CHAIN_DEPTH, MAX_SPAN_FIELDS};
+use super::{MAX_SPAN_CHAIN_DEPTH, MAX_SPAN_FIELDS, TraceState};
 use crate::message::{LogValue, MAX_LOG_TOTAL_BYTES, MergedLayersIter, approx_entries_bytes, clamp_entries_into, clamp_entries_into_sorted};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::message::{MAX_TLS_POOL_BINDING_BYTES, MAX_TLS_POOL_BINDING_ENTRIES};
@@ -114,14 +114,15 @@ impl fmt::Debug for DynamicSpanFields {
 
 #[derive(Debug)]
 pub(crate) struct SpanMeta {
-  pub(crate) name: Arc<str>,
+  pub(crate) name: Option<Arc<str>>,
   pub(crate) names: Arc<[Arc<str>]>,
   pub(crate) fields: Option<SpanFieldsArc>,
+  pub(crate) tracestate: Option<Arc<TraceState>>,
   pub(super) dynamic: OnceLock<Box<DynamicSpanFields>>,
 }
 impl PartialEq for SpanMeta {
   fn eq(&self, other: &Self) -> bool {
-    std::ptr::eq(self, other) || (self.name == other.name && self.names == other.names && self.current_fields_arc() == other.current_fields_arc())
+    std::ptr::eq(self, other) || (self.name == other.name && self.names == other.names && self.tracestate == other.tracestate && self.current_fields_arc() == other.current_fields_arc())
   }
 }
 impl SpanMeta {

@@ -1,6 +1,7 @@
 mod context;
 mod fields;
 mod lifecycle;
+mod tracestate;
 
 use std::cell::Cell;
 use std::future::Future;
@@ -17,6 +18,7 @@ pub use context::{SpanContext, TRACE_FLAG_SAMPLED};
 pub use fields::{SpanFields, SpanFieldsIter};
 pub(crate) use fields::{SpanFieldsArc, SpanMeta};
 pub use lifecycle::SpanEvents;
+pub use tracestate::{MAX_TRACESTATE_BYTES, MAX_TRACESTATE_ENTRIES, TraceState, TraceStateIter};
 
 use fields::build_span_fields;
 use lifecycle::{MonotonicTime, SpanLifecycle, drop_span_lifecycle, enter_span_lifecycle};
@@ -99,15 +101,15 @@ impl PartialEq for Span {
 }
 
 impl Span {
-  fn with_meta(context: SpanContext, parent_names: Option<&Arc<[Arc<str>]>>, name: impl Into<Arc<str>>, fields: Option<SpanFieldsArc>) -> Self {
+  fn with_meta(context: SpanContext, parent_names: Option<&Arc<[Arc<str>]>>, name: impl Into<Arc<str>>, fields: Option<SpanFieldsArc>, tracestate: Option<Arc<TraceState>>) -> Self {
     let arc = name.into();
     let name = if arc.len() <= MAX_SPAN_NAME_BYTES { arc } else { Arc::from(&arc[..arc.floor_char_boundary(MAX_SPAN_NAME_BYTES)]) };
     let names = match parent_names {
       Some(p) if p.len() >= MAX_SPAN_CHAIN_DEPTH => Arc::clone(p),
-      Some(p) => p.iter().cloned().chain(std::iter::once(Arc::clone(&name))).collect(),
-      None => Arc::from([Arc::clone(&name)]),
+      Some(p) if !p.is_empty() => p.iter().cloned().chain(std::iter::once(Arc::clone(&name))).collect(),
+      _ => Arc::from([Arc::clone(&name)]),
     };
-    Self { context, meta: Some(Arc::new(SpanMeta { name, names, fields, dynamic: OnceLock::new() })), lifecycle: None }
+    Self { context, meta: Some(Arc::new(SpanMeta { name: Some(name), names, fields, tracestate, dynamic: OnceLock::new() })), lifecycle: None }
   }
 
   fn with_current_fields<R>(&self, f: impl FnOnce(&SpanFieldsArc) -> R) -> Option<R> {
@@ -149,6 +151,20 @@ impl Span {
   pub fn from_traceparent(header: &str) -> Option<Self> {
     Some(Self::from_context(SpanContext::from_traceparent(header)?.child()))
   }
+  pub fn from_traceparent_named(header: &str, name: impl Into<Arc<str>>) -> Option<Self> {
+    Self::from_traceparent_named_with_fields(header, name, std::iter::empty::<(&str, LogValue)>())
+  }
+  pub fn from_traceparent_named_with_fields<K: Into<String>>(header: &str, name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Option<Self> {
+    Self::from_trace_headers_with_fields(header, None, name, fields)
+  }
+  pub fn from_trace_headers(traceparent: &str, tracestate: Option<&str>, name: impl Into<Arc<str>>) -> Option<Self> {
+    Self::from_trace_headers_with_fields(traceparent, tracestate, name, std::iter::empty::<(&str, LogValue)>())
+  }
+  pub fn from_trace_headers_with_fields<K: Into<String>>(traceparent: &str, tracestate: Option<&str>, name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Option<Self> {
+    let ctx = SpanContext::from_traceparent(traceparent)?.child();
+    let ts = tracestate.and_then(TraceState::parse).filter(|ts| !ts.is_empty()).map(Arc::new);
+    Some(Self::with_meta(ctx, None, name, build_span_fields(None, fields), ts))
+  }
   pub fn root() -> Self {
     Self::from_context(SpanContext::generate())
   }
@@ -167,10 +183,10 @@ impl Span {
     })
   }
   pub fn named_with_fields<K: Into<String>>(name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Self {
-    Self::with_meta(SpanContext::generate(), None, name, build_span_fields(None, fields))
+    Self::with_meta(SpanContext::generate(), None, name, build_span_fields(None, fields), None)
   }
   pub fn from_context_named<K: Into<String>>(context: SpanContext, name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Self {
-    Self::with_meta(context, None, name, build_span_fields(None, fields))
+    Self::with_meta(context, None, name, build_span_fields(None, fields), None)
   }
   pub fn current_or_root_named_with_fields<K: Into<String>>(name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Self {
     if let Some(s) = Self::current() { s.child_named_with_fields(name, fields) } else { Self::named_with_fields(name, fields) }
@@ -178,7 +194,8 @@ impl Span {
   pub fn child_named_with_fields<K: Into<String>>(&self, name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Self {
     let parent_meta = self.context.is_valid().then_some(self.meta.as_deref()).flatten();
     let parent_fields = parent_meta.and_then(SpanMeta::current_fields_arc);
-    Self::with_meta(self.context.child(), parent_meta.map(|m| &m.names), name, build_span_fields(parent_fields.as_ref(), fields))
+    let parent_ts = parent_meta.and_then(|m| m.tracestate.as_ref()).map(Arc::clone);
+    Self::with_meta(self.context.child(), parent_meta.map(|m| &m.names), name, build_span_fields(parent_fields.as_ref(), fields), parent_ts)
   }
   pub fn child_named(&self, name: impl Into<Arc<str>>) -> Self {
     self.child_named_with_fields(name, std::iter::empty::<(&str, LogValue)>())
@@ -205,9 +222,26 @@ impl Span {
     let meta = self
       .context
       .is_valid()
-      .then(|| self.meta.as_deref().map(|m| Arc::new(SpanMeta { name: Arc::clone(&m.name), names: Arc::clone(&m.names), fields: m.current_fields_arc(), dynamic: OnceLock::new() })))
+      .then(|| {
+        self
+          .meta
+          .as_deref()
+          .map(|m| Arc::new(SpanMeta { name: m.name.clone(), names: Arc::clone(&m.names), fields: m.current_fields_arc(), tracestate: m.tracestate.clone(), dynamic: OnceLock::new() }))
+      })
       .flatten();
     Self { context: self.context.child(), meta, lifecycle: None }
+  }
+
+  pub fn with_tracestate(mut self, tracestate: TraceState) -> Self {
+    let ts = (!tracestate.is_empty()).then(|| Arc::new(tracestate));
+    self.meta = match self.meta.as_deref() {
+      Some(m) if m.name.is_some() || !m.names.is_empty() || m.current_fields_arc().is_some() || ts.is_some() => {
+        Some(Arc::new(SpanMeta { name: m.name.clone(), names: Arc::clone(&m.names), fields: m.current_fields_arc(), tracestate: ts, dynamic: OnceLock::new() }))
+      }
+      Some(_) => None,
+      None => ts.map(|tracestate| Arc::new(SpanMeta { name: None, names: Arc::from([]), fields: None, tracestate: Some(tracestate), dynamic: OnceLock::new() })),
+    };
+    self
   }
 
   pub const fn context(&self) -> SpanContext {
@@ -219,14 +253,26 @@ impl Span {
   pub const fn span_id(&self) -> [u8; 8] {
     self.context.span_id
   }
+  pub const fn parent_span_id(&self) -> Option<[u8; 8]> {
+    self.context.parent_span_id()
+  }
   pub const fn trace_flags(&self) -> u8 {
     self.context.trace_flags
   }
   pub fn to_traceparent(&self) -> Option<String> {
     self.context.to_traceparent()
   }
+  pub fn tracestate(&self) -> Option<&TraceState> {
+    self.meta.as_deref().and_then(|m| m.tracestate.as_deref())
+  }
+  pub fn to_tracestate(&self) -> Option<String> {
+    self.tracestate().filter(|ts| !ts.is_empty()).map(|ts| ts.as_str().to_owned())
+  }
+  pub fn to_trace_headers(&self) -> Option<(String, Option<String>)> {
+    self.to_traceparent().map(|tp| (tp, self.to_tracestate()))
+  }
   pub fn name(&self) -> Option<&str> {
-    self.meta.as_deref().map(|m| m.name.as_ref())
+    self.meta.as_deref().and_then(|m| m.name.as_deref())
   }
   pub fn span_names(&self) -> &[Arc<str>] {
     self.meta.as_deref().map_or(&[], |m| &m.names)

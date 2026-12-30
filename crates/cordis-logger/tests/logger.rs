@@ -86,7 +86,7 @@ fn service_clean() -> LoggerService {
 }
 fn msg_full(sn: u64, ts: u64, name: &str, kind: LoggerType, args: Vec<LogValue>, bindings: Bindings) -> Message {
   let level = [LoggerLevel::Error, LoggerLevel::Warn, LoggerLevel::Info, LoggerLevel::Debug, LoggerLevel::Trace][kind as usize].as_u8();
-  Message { sn, ts, name: Arc::from(name), kind, level, args, bindings, trace_id: None, span_id: None, trace_flags: 0, span_name: None }
+  Message { sn, ts, name: Arc::from(name), kind, level, args, bindings, trace_id: None, span_id: None, parent_span_id: None, trace_flags: 0, span_name: None, tracestate: None }
 }
 fn make_msg(sn: u64, ts: u64, name: &str, kind: LoggerType, text: &str) -> Message {
   msg_full(sn, ts, name, kind, vec![LogValue::from(text)], Bindings::default())
@@ -4733,15 +4733,20 @@ fn traceparent_parse_format_and_span_propagation() {
   assert_eq!(SpanContext::new([1; 16], [0; 8], 1).to_traceparent(), None);
   assert_eq!(Span::new([0; 16], [0; 8], 0).to_traceparent(), None);
 
-  // Span::from_traceparent derives a child span preserving trace_id & trace_flags with a fresh non-zero span_id.
+  // Span::from_traceparent derives a child span preserving trace_id, remote parent_span_id, & trace_flags with a fresh non-zero span_id.
   let child = Span::from_traceparent(valid_v00).expect("child span from traceparent");
   assert_eq!(child.trace_id(), parsed.trace_id());
+  assert_eq!(child.parent_span_id(), Some(parsed.span_id()));
   assert_eq!(child.trace_flags(), parsed.trace_flags());
   assert_ne!(child.span_id(), parsed.span_id());
   assert_ne!(child.span_id(), [0; 8]);
   let child_hdr = child.to_traceparent().expect("child traceparent");
   assert_eq!(child_hdr.len(), 55);
-  assert_eq!(SpanContext::from_traceparent(&child_hdr), Some(child.context()));
+  let child_reparsed = SpanContext::from_traceparent(&child_hdr).expect("reparsed child traceparent");
+  assert_eq!(child_reparsed.trace_id(), child.trace_id());
+  assert_eq!(child_reparsed.span_id(), child.span_id());
+  assert_eq!(child_reparsed.trace_flags(), child.trace_flags());
+  assert_eq!(child_reparsed.parent_span_id(), None);
 }
 
 #[test]
@@ -5127,8 +5132,10 @@ fn codecs_postcard_partial_span_parity_and_json_rfc8259_bidi_escaping() {
     bindings: Bindings::from(BTreeMap::from([("k".into(), LogValue::Int(-1))])),
     trace_id: Some([0xAB; 16]),
     span_id: None,
+    parent_span_id: None,
     trace_flags: TRACE_FLAG_SAMPLED,
     span_name: Some(Arc::from("orphan-span")),
+    tracestate: None,
   };
   let raw = partial.to_postcard().unwrap();
   assert_eq!(raw, postcard::to_allocvec(&partial).unwrap());
@@ -5548,9 +5555,11 @@ fn ancestor_span_stack_nesting_anonymous_depth_cap_escaping_and_postcard() {
     bindings: BTreeMap<String, LogValue>,
     trace_id: Option<[u8; 16]>,
     span_id: Option<[u8; 8]>,
+    parent_span_id: Option<[u8; 8]>,
     trace_flags: u8,
     span_name: Option<String>,
     span_names: Option<Vec<String>>,
+    tracestate: Option<String>,
   }
   let base_wire = |span_names: Vec<String>| MaliciousWire {
     sn: 1,
@@ -5562,9 +5571,11 @@ fn ancestor_span_stack_nesting_anonymous_depth_cap_escaping_and_postcard() {
     bindings: BTreeMap::new(),
     trace_id: None,
     span_id: None,
+    parent_span_id: None,
     trace_flags: 0,
     span_name: None,
     span_names: Some(span_names),
+    tracestate: None,
   };
   let too_deep = postcard::to_allocvec(&base_wire((0..=MAX_SPAN_CHAIN_DEPTH).map(|i| format!("s{i}")).collect())).unwrap();
   let too_deep_err = Message::from_postcard(&too_deep).expect_err("postcard decode must reject span_names > MAX_SPAN_CHAIN_DEPTH");

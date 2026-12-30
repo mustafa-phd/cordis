@@ -60,9 +60,9 @@ pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
   (sn, ts, kind, level): (u64, u64, LoggerType, u8), name: &str, shared_name: &Arc<str>, args: Vec<LogValue>, span: Option<(SpanContext, Option<&SpanMeta>)>, pooled: Option<Arc<Message>>, fill: F,
 ) -> Arc<Message> {
   let args = if args.is_empty() { args } else { clamp_args(args) };
-  let (trace_id, span_id, trace_flags, span_meta) = match span {
-    Some((ctx, sm)) if ctx.is_valid() => (Some(ctx.trace_id()), Some(ctx.span_id()), ctx.trace_flags(), sm),
-    _ => (None, None, 0, None),
+  let (trace_id, span_id, parent_span_id, trace_flags, span_meta) = match span {
+    Some((ctx, sm)) if ctx.is_valid() => (Some(ctx.trace_id()), Some(ctx.span_id()), ctx.parent_span_id(), ctx.trace_flags(), sm),
+    _ => (None, None, None, 0, None),
   };
   let dynamic_fields = span_meta.and_then(SpanMeta::dynamic_fields);
   let span_fields = dynamic_fields.as_ref().or_else(|| span_meta.and_then(|m| m.fields.as_ref()));
@@ -72,26 +72,41 @@ pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
   if let Some(mut pooled) = pooled
     && let Some(m) = Arc::get_mut(&mut pooled)
   {
-    (m.sn, m.ts, m.kind, m.level, m.args, m.trace_id, m.span_id, m.trace_flags) = (sn, ts, kind, level, args, trace_id, span_id, trace_flags);
+    (m.sn, m.ts, m.kind, m.level, m.args, m.trace_id, m.span_id, m.parent_span_id, m.trace_flags) = (sn, ts, kind, level, args, trace_id, span_id, parent_span_id, trace_flags);
     if !Arc::ptr_eq(&m.name, shared_name) && m.name.as_ref() != clamped_name {
       m.name = resolve_name();
     }
-    crate::message::assign_arc(&mut m.span_name, span_meta.map(|sm| &sm.name));
-    crate::message::assign_arc(&mut m.bindings.span_names, span_meta.map(|sm| &sm.names));
+    crate::message::assign_arc(&mut m.span_name, span_meta.and_then(|sm| sm.name.as_ref()));
+    crate::message::assign_arc(&mut m.bindings.span_names, span_meta.filter(|sm| !sm.names.is_empty()).map(|sm| &sm.names));
+    crate::message::assign_arc(&mut m.tracestate, span_meta.and_then(|sm| sm.tracestate.as_ref()));
     fill(&mut m.bindings, span_fields);
     return pooled;
   }
   let _ = pooled;
   let mut bindings = Bindings::default();
   fill(&mut bindings, span_fields);
-  bindings.span_names = span_meta.map(|sm| Arc::clone(&sm.names));
-  Arc::new(Message { sn, ts, name: resolve_name(), kind, level, args, bindings, trace_id, span_id, trace_flags, span_name: span_meta.map(|sm| Arc::clone(&sm.name)) })
+  bindings.span_names = span_meta.filter(|sm| !sm.names.is_empty()).map(|sm| Arc::clone(&sm.names));
+  Arc::new(Message {
+    sn,
+    ts,
+    name: resolve_name(),
+    kind,
+    level,
+    args,
+    bindings,
+    trace_id,
+    span_id,
+    parent_span_id,
+    trace_flags,
+    span_name: span_meta.and_then(|sm| sm.name.clone()),
+    tracestate: span_meta.and_then(|sm| sm.tracestate.clone()),
+  })
 }
 
 pub(super) fn recycle_message(#[allow(unused_mut)] mut msg: Arc<Message>) {
   #[cfg(not(target_arch = "wasm32"))]
   if let Some(m) = Arc::get_mut(&mut msg) {
-    (m.args, m.trace_id, m.span_id, m.trace_flags, m.span_name) = (Vec::new(), None, None, 0, None);
+    (m.args, m.trace_id, m.span_id, m.parent_span_id, m.trace_flags, m.span_name, m.tracestate) = (Vec::new(), None, None, None, 0, None, None);
     m.bindings.clear_keep_capacity();
     let _ = LOCAL.try_with(|l| l.msg.replace(Some(msg)));
   }

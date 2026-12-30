@@ -42,8 +42,10 @@ fn ascii_msg() -> Arc<Message> {
     ])),
     trace_id: None,
     span_id: None,
+    parent_span_id: None,
     trace_flags: 0,
     span_name: None,
+    tracestate: None,
   })
 }
 
@@ -58,8 +60,10 @@ fn escaped_msg() -> Arc<Message> {
     bindings: Bindings::from(BTreeMap::from([("k\u{0080}ey".into(), LogValue::from("v\u{2066}al\n2")), ("plain".into(), LogValue::from("ascii"))])),
     trace_id: None,
     span_id: None,
+    parent_span_id: None,
     trace_flags: 0,
     span_name: None,
+    tracestate: None,
   })
 }
 
