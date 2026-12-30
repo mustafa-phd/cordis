@@ -10,7 +10,7 @@ pub use file::native::NamedFile;
 pub use file::{ContentDisposition, DispositionType};
 #[cfg(feature = "json")]
 pub use into::Json;
-pub use into::{Html, IntoResponse, Postcard, Redirect, Text};
+pub use into::{AppendHeaders, Html, IntoResponse, IntoResponseParts, Postcard, Redirect, ResponseParts, Text};
 
 use crate::{BodyLimit, BoxByteStream, Headers, Res, ServerError, http};
 #[cfg(not(target_arch = "wasm32"))]

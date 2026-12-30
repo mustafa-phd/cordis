@@ -35,9 +35,9 @@ use cordis_server::sse::SseEvent;
 #[cfg(feature = "tls")]
 use cordis_server::tls::build_ntex_tls_server_config;
 use cordis_server::{
-  BodyLimit, CompressionConfig, ErrorFormat, FinalizedBody, ForceCloseConnections, Headers, Html, HttpError, HttpResponseData, HttpResponseEnvelope, IntoResponse, POSTCARD_CONTENT_TYPE, Postcard,
-  Redirect, Request, Response, RouteHooks, RouteOptions, RoutePatternDescriptor, Server, ServerConfig, ServerError, ServerErrorEvent, ServerIntercept, ServerRequestEvent, ServerRouteRequestEvent,
-  StatusCode, Text, async_handler, async_middleware,
+  AppendHeaders, BodyLimit, CompressionConfig, ErrorFormat, FinalizedBody, ForceCloseConnections, Headers, Html, HttpError, HttpResponseData, HttpResponseEnvelope, IntoResponse, IntoResponseParts,
+  POSTCARD_CONTENT_TYPE, Postcard, Redirect, Request, Response, ResponseParts, RouteHooks, RouteOptions, RoutePatternDescriptor, Server, ServerConfig, ServerError, ServerErrorEvent, ServerIntercept,
+  ServerRequestEvent, ServerRouteRequestEvent, StatusCode, Text, async_handler, async_middleware,
 };
 #[cfg(feature = "json")]
 use cordis_server::{Json, Sse};
@@ -4574,6 +4574,129 @@ async fn status_tuple_into_response_overrides_inner_status_and_propagates_errors
     assert_internal_err(err, "postcard error:");
     assert_eq!((res.status_code(), res.is_finalized()), (418, false));
   }
+}
+
+#[tokio::test]
+async fn composable_response_parts_tuples_append_headers_and_fallible_parts() {
+  struct TaggedPart {
+    key: &'static str,
+    val: &'static str,
+    fail: Option<ServerError>,
+  }
+
+  impl IntoResponseParts for TaggedPart {
+    type Error = ServerError;
+
+    fn into_response_parts<'a>(self, mut res: ResponseParts<'a>) -> Result<ResponseParts<'a>, Self::Error> {
+      if let Some(err) = self.fail {
+        return Err(err);
+      }
+      if !res.headers().has("x-seen-before") {
+        res.headers_mut().set_sanitized("x-seen-before", "yes");
+      }
+      res.headers_mut().append_sanitized(self.key, self.val);
+      Ok(res)
+    }
+  }
+
+  let (ctx, srv) = in_mem(ServerConfig::default());
+
+  // 3-element and 4-element tuples with u16, StatusCode, [(K, V); N], Headers, AppendHeaders, Option<P>, ()
+  typed_get(&srv, &ctx, "/tuple-3-u16", |_| async { (201u16, [("x-one", "1"), ("x-two", "2")], "created") });
+  typed_get(&srv, &ctx, "/tuple-3-sc", |_| async { (StatusCode::ACCEPTED, AppendHeaders([("vary", "Accept-Encoding"), ("vary", "Origin")]), "accepted") });
+  typed_get(&srv, &ctx, "/tuple-4-sc", |_| async {
+    let mut extra = Headers::new();
+    extra.append("link", "</a.css>; rel=preload");
+    extra.append("link", "</b.js>; rel=preload");
+    (StatusCode::CREATED, [("vary", "Accept-Encoding"), ("x-over", "first")], AppendHeaders(extra), AppendHeaders(vec![("vary", "Origin"), ("vary", "Accept-Language")]), "four-parts")
+  });
+  typed_get(&srv, &ctx, "/tuple-4-no-status", |_| async {
+    let slice: &[(&str, &str)] = &[("vary", "Origin"), ("link", "</c.js>; rel=preload")];
+    (
+      [("x-mode", "initial"), ("set-cookie", "a=1")],
+      hdrs(&[("x-mode", "overridden"), ("set-cookie", "b=2")]),
+      AppendHeaders(slice),
+      (),
+      HttpResponseData::text(200, "composed").with_header("vary", "Accept-Encoding"),
+    )
+  });
+  typed_get(&srv, &ctx, "/option-parts", |req: Request| async move {
+    let opt = req.query_param("flag").map(|v| [("x-flag", v.to_owned())]);
+    (200u16, opt, Option::<AppendHeaders<[(&str, &str); 1]>>::None, "opt-ok")
+  });
+  typed_get(&srv, &ctx, "/crlf-sanitize", |_| async { (200u16, [("x-clean", "ok\r\nEvil: 1"), ("bad name", "ignored")], AppendHeaders([("vary", "Accept\r\nX-Injected: 1")]), "safe") });
+  typed_get(&srv, &ctx, "/standalone-headers", |_| async { hdrs(&[("x-standalone", "hdr")]) });
+  typed_get(&srv, &ctx, "/standalone-array", |_| async { [("x-standalone", "arr")] });
+  typed_get(&srv, &ctx, "/standalone-append", |_| async { (StatusCode::NO_CONTENT, AppendHeaders([("vary", "Origin"), ("vary", "Accept")])) });
+  typed_get(&srv, &ctx, "/custom-part-ok", |_| async { (StatusCode::CREATED, TaggedPart { key: "x-custom", val: "ok", fail: None }, "tagged") });
+  typed_get(&srv, &ctx, "/custom-part-err", |_| async { (StatusCode::CREATED, TaggedPart { key: "x-custom", val: "nope", fail: Some(HttpError::new(403, Some("part forbidden")).into()) }, "never") });
+
+  let r1 = srv.inject(Request::get("/tuple-3-u16")).await;
+  assert_eq!(r1.status, 201);
+  assert_hdrs(&r1.headers, &[("x-one", Some("1")), ("x-two", Some("2")), ("content-type", Some("text/plain; charset=utf-8"))]);
+  assert_eq!(r1.into_text().await.unwrap(), "created");
+
+  let r2 = srv.inject(Request::get("/tuple-3-sc")).await;
+  assert_eq!(r2.status, 202);
+  assert_eq!(r2.headers.get_all("vary"), vec!["Accept-Encoding", "Origin"]);
+  assert_eq!(r2.into_text().await.unwrap(), "accepted");
+
+  let r3 = srv.inject(Request::get("/tuple-4-sc")).await;
+  assert_eq!(r3.status, 201);
+  assert_eq!(r3.headers.get("x-over"), Some("first"));
+  assert_eq!(r3.headers.get_all("vary"), vec!["Accept-Encoding", "Origin", "Accept-Language"]);
+  assert_eq!(r3.headers.get_all("link"), vec!["</a.css>; rel=preload", "</b.js>; rel=preload"]);
+  assert_eq!(r3.into_text().await.unwrap(), "four-parts");
+
+  let r4 = srv.inject(Request::get("/tuple-4-no-status")).await;
+  assert_eq!(r4.status, 200);
+  assert_eq!(r4.headers.get("x-mode"), Some("overridden"));
+  assert_eq!(r4.headers.get_all("set-cookie"), vec!["a=1", "b=2"]);
+  assert_eq!(r4.headers.get_all("vary"), vec!["Accept-Encoding", "Origin"]);
+  assert_eq!(r4.headers.get_all("link"), vec!["</c.js>; rel=preload"]);
+  assert_eq!(r4.into_text().await.unwrap(), "composed");
+
+  let r_opt_some = srv.inject(Request::get("/option-parts?flag=on")).await;
+  assert_eq!((r_opt_some.status, r_opt_some.headers.get("x-flag")), (200, Some("on")));
+  let r_opt_none = srv.inject(Request::get("/option-parts")).await;
+  assert_eq!((r_opt_none.status, r_opt_none.headers.get("x-flag")), (200, None));
+
+  let r_san = srv.inject(Request::get("/crlf-sanitize")).await;
+  assert_eq!(r_san.headers.get("x-clean"), Some("okEvil: 1"));
+  assert_eq!(r_san.headers.get("bad name"), None);
+  assert_eq!(r_san.headers.get("vary"), Some("AcceptX-Injected: 1"));
+  assert_eq!(r_san.headers.get("x-injected"), None);
+
+  let r_sh = srv.inject(Request::get("/standalone-headers")).await;
+  assert_eq!((r_sh.status, r_sh.headers.get("x-standalone")), (200, Some("hdr")));
+  assert!(r_sh.bytes().await.unwrap().is_empty());
+  let r_sa = srv.inject(Request::get("/standalone-array")).await;
+  assert_eq!((r_sa.status, r_sa.headers.get("x-standalone")), (200, Some("arr")));
+  assert!(r_sa.bytes().await.unwrap().is_empty());
+  let r_sap = srv.inject(Request::get("/standalone-append")).await;
+  assert_eq!((r_sap.status, r_sap.headers.get_all("vary")), (204, vec!["Origin", "Accept"]));
+  assert!(r_sap.bytes().await.unwrap().is_empty());
+
+  let r_custom_ok = srv.inject(Request::get("/custom-part-ok")).await;
+  assert_eq!((r_custom_ok.status, r_custom_ok.headers.get("x-seen-before"), r_custom_ok.headers.get("x-custom")), (201, Some("yes"), Some("ok")));
+  assert_eq!(r_custom_ok.into_text().await.unwrap(), "tagged");
+
+  let r_custom_err = srv.inject(Request::get("/custom-part-err")).await;
+  assert_eq!(r_custom_err.status, 403);
+
+  // Body error short-circuiting: parts and status must not be applied when body fails.
+  let res_body_err = Response::new();
+  res_body_err.status(418);
+  let err = (201u16, [("x-should-not-set", "1")], AppendHeaders([("vary", "Origin")]), Postcard(FailingSerialize("boom"))).into_response(&res_body_err);
+  assert_internal_err(err, "postcard error:");
+  assert_eq!((res_body_err.status_code(), res_body_err.is_finalized(), res_body_err.has_header("x-should-not-set"), res_body_err.has_header("vary")), (418, false, false, false));
+
+  // Fallible part error short-circuiting: subsequent parts and status must not be applied.
+  let res_part_err = Response::new();
+  res_part_err.status(418);
+  let err = (StatusCode::CREATED, TaggedPart { key: "x-first", val: "1", fail: Some(ServerError::internal("part boom")) }, [("x-second", "2")], "body-ok").into_response(&res_part_err);
+  assert_internal_err(err, "part boom");
+  assert_eq!((res_part_err.status_code(), res_part_err.has_header("x-second")), (418, false));
 }
 
 #[cfg(feature = "json")]
