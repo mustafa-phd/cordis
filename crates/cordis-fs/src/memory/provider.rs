@@ -306,7 +306,10 @@ impl FsProvider for MemoryFs {
   fn readdir_all(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Vec<DirEntry>>> {
     ready_fut(self.readdir_sync(url))
   }
-  fn mkdir(&self, url: Url, recursive: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+  fn mkdir(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+    self.mkdir_with_mode(url, recursive, None, ctx)
+  }
+  fn mkdir_with_mode(&self, url: Url, recursive: bool, mode: Option<u32>, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
     ready_fut((|| {
       if !recursive
         && self
@@ -316,7 +319,7 @@ impl FsProvider for MemoryFs {
             ensure(!store.entries.contains_key(key), || err(FsErrorCode::AlreadyExists, &url))?;
             let Some(p) = store.entries.get(split_parent_name(key).0) else { return Ok((None, None)) };
             ensure(p.is_dir(), || err(FsErrorCode::NotADirectory, &url))?;
-            store.insert_dir(&self.inner.quota, key.to_owned(), now, &url)?;
+            store.insert_dir_with_mode(&self.inner.quota, key.to_owned(), now, mode, &url)?;
             Ok((Some(()), pending_one(hw, root, key, true, WatchEventKind::CreateDir)))
           })?
           .is_some()
@@ -333,7 +336,7 @@ impl FsProvider for MemoryFs {
         if !recursive {
           let (key, exists) = st.resolve(&loc.root, &loc.segs, &loc.url, NO_FOLLOW_MISS)?;
           ensure(!exists && !key.is_empty(), || err(FsErrorCode::AlreadyExists, &loc.url))?;
-          st.root_mut(&loc.root, now).insert_dir(&self.inner.quota, key.clone(), now, &loc.url)?;
+          st.root_mut(&loc.root, now).insert_dir_with_mode(&self.inner.quota, key.clone(), now, mode, &loc.url)?;
           Ok(((), pending_one(hw, &loc.root, &key, true, WatchEventKind::CreateDir)))
         } else {
           let (mut cur, mut events) = (String::with_capacity(loc.segs.iter().map(|s| s.len() + 1).sum()), Vec::new());
@@ -354,7 +357,7 @@ impl FsProvider for MemoryFs {
               Some(EntryType::Directory) => {}
               Some(_) => return Err(err(if is_last { FsErrorCode::AlreadyExists } else { FsErrorCode::NotADirectory }, &loc.url)),
               None => {
-                st.root_mut(&loc.root, now).insert_dir(&self.inner.quota, cur.clone(), now, &loc.url)?;
+                st.root_mut(&loc.root, now).insert_dir_with_mode(&self.inner.quota, cur.clone(), now, mode, &loc.url)?;
                 if hw {
                   events.push((cur.clone(), true, WatchEventKind::CreateDir));
                 }

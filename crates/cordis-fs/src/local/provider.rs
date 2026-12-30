@@ -5,7 +5,7 @@ use super::{
   ops::{
     LocalFileHandle, LocalWalkState, READDIR_BATCH, batched_stream, check_read_limit, copy_sync, ensure_dir_stats, hard_link_sync, initial_read_len, max_probe_for, mkdir_sync, open_for_write,
     open_local, read_chunk_std, read_dir_batch, read_link_sync, read_to_eof_std, rename_sync, resolve_with_root, spawn_fs, stat_sync, statfs_sync, stream_from_file, stream_write_chunks, symlink_sync,
-    to_std_file_times, unlink_if_inode, walk_next_batch,
+    sync_parent_dir_sync, to_std_file_times, unlink_if_inode, walk_next_batch,
   },
   safe_open::{CapDir, SafeOpenOptions},
   watcher::{WatcherQuotaSlot, watch_path_with_root},
@@ -408,7 +408,13 @@ impl FsProvider for LocalFs {
     })
   }
   fn mkdir(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-    self.run(url, ctx, false, move |e, _, ctx, r, u| mkdir_sync(&e, ctx.primary_root(), Some(&r), recursive, &u))
+    self.mkdir_with_mode(url, recursive, None, ctx)
+  }
+  fn mkdir_with_mode(&self, url: Url, recursive: bool, mode: Option<u32>, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+    self.run(url, ctx, false, move |e, _, ctx, r, u| mkdir_sync(&e, ctx.primary_root(), Some(&r), recursive, mode, &u))
+  }
+  fn sync_parent_dir(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+    self.run(url, ctx, false, move |e, _, ctx, r, u| sync_parent_dir_sync(&e, ctx.primary_root(), Some(&r), &u))
   }
   fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
     self.run(url, ctx, false, |p, t, ctx, r, u| resolve_realpath_sync(&p, t, ctx.primary_root(), Some(&r), &u, false).map(|url| RealpathResult { url }))

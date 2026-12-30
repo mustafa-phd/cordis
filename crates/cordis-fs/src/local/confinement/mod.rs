@@ -386,6 +386,7 @@ impl ConfinedDir {
     self.root.starts_with(mutated) || self.entry_root.starts_with(mutated) || self.canon_root.starts_with(mutated)
   }
   fn detach_watch(&self) {
+    mark_watch_detached(&self.watch_state);
     drop(lock(&self.watch).take());
   }
   fn evict_watch(&self) {
@@ -488,10 +489,7 @@ pub(in crate::local) fn get_or_open_root(cache: Option<&RootCache>, root: &Path,
   ConfinedDir::open_watched(root, cache.map(|c| &c.watcher), url, op)
     .map(|vd| {
       let arc = Arc::new(vd);
-      if let Some(c) = cache {
-        c.insert(root.to_path_buf(), Arc::clone(&arc));
-      }
-      arc
+      if let Some(c) = cache { c.insert(root.to_path_buf(), arc) } else { arc }
     })
     .inspect_err(|_| _ = cache.map(|c| c.evict_if(root, |_| true)))
 }
@@ -506,4 +504,4 @@ mod target;
 mod watch_cache;
 pub(in crate::local) use target::{CapHandle, ConfinedRoot, FileRootIdentity, Target, reopen_rel_dir, resolve_realpath_sync, resolve_rel_in_dir};
 pub(in crate::local) use watch_cache::RootCache;
-use watch_cache::{RootWatchGuard, RootWatchHub, WATCH_ACTIVE, WATCH_DIRTY, WATCH_EVICTED, collect_watch_paths, mark_watch_evicted};
+use watch_cache::{RootWatchGuard, RootWatchHub, WATCH_ACTIVE, WATCH_DIRTY, WATCH_EVICTED, collect_watch_paths, mark_watch_detached, mark_watch_evicted};

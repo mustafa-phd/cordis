@@ -293,6 +293,12 @@ pub trait FsProvider: Send + Sync {
   fn remove_sync(&self, _url: &Url, _recursive: bool, _ctx: &OpContext) -> Option<FsResult<()>> {
     None
   }
+  fn mkdir_with_mode(&self, url: Url, recursive: bool, _mode: Option<u32>, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+    self.mkdir(url, recursive, ctx)
+  }
+  fn sync_parent_dir(&self, _url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+    Box::pin(std::future::ready(Ok(())))
+  }
   fn copy_with(&self, src: Url, dest: Url, opts: CopyOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<u64>> {
     if opts.force { self.copy(src, dest, ctx) } else { unsup(src, "copy_with") }
   }

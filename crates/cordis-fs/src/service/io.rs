@@ -34,7 +34,7 @@ impl Fs {
     .await
   }
   pub async fn mkdtemp(&self, prefix: impl Into<PathInput>) -> FsResult<Url> {
-    self.create_temp_entry(prefix, "mkdtemp", |o| o.mkdir, true, false, |p, u, c| p.mkdir(u, false, c)).await
+    self.create_temp_entry(prefix, "mkdtemp", |o| o.mkdir, true, false, |p, u, c| p.mkdir_with_mode(u, false, Some(0o700), c)).await
   }
   pub async fn temp_dir(&self, prefix: impl Into<PathInput>) -> FsResult<TempDir> {
     let url = self.mkdtemp(prefix).await?;
@@ -54,7 +54,7 @@ impl Fs {
         |o| o.write,
         false,
         true,
-        |p, u, c| Box::pin(async move { p.write_bytes(u, Vec::new(), WriteOptions { exclusive: true, ..Default::default() }, c).await.map(|_| ()) }),
+        |p, u, c| Box::pin(async move { p.write_bytes(u, Vec::new(), WriteOptions { exclusive: true, mode: Some(0o600), ..Default::default() }, c).await.map(|_| ()) }),
       )
       .await?;
     Ok(TempFile::from_created(self.clone(), url))
@@ -133,6 +133,25 @@ impl Fs {
       ensure(!Self::is_same_or_descendant(&sc, &dc), || inv_path(to, format!("cannot {op} {from} into {to}")))?;
     }
     Ok(())
+  }
+  pub(super) async fn rename_same_mount(&self, from: &Url, to: &Url) -> FsResult<()> {
+    let (sm, dm) = self.route_pair(from, FsPermissionSet::WRITE, to, FsPermissionSet::WRITE, "rename")?;
+    ensure(sm.id == dm.id, || fserr(FsErrorCode::CrossesDevices, from, format!("cross-mount rename {from} -> {to}")))?;
+    self.run_same_mount_pair(&sm, (from, FsPermissionSet::WRITE), (to, FsPermissionSet::WRITE), |o| o.rename, "rename", |p, cf, ct, ctx| p.rename(cf, ct, ctx)).await
+  }
+  pub(super) fn check_cross_device_persist(&self, src: &Url, target: &Url, noclobber: bool) -> FsResult<bool> {
+    let op = if noclobber { "hard_link" } else { "rename" };
+    let (_, dm) = self.route_pair(src, FsPermissionSet::READ | FsPermissionSet::WRITE, target, FsPermissionSet::WRITE, op)?;
+    if noclobber {
+      dm.require_op(|o| o.hard_link, "hard_link", target)?;
+    } else {
+      dm.require_op(|o| o.rename, "rename", target)?;
+    }
+    Ok(dm.provider.supported_ops().open)
+  }
+  pub(super) async fn sync_parent_dir_best_effort(&self, target: &Url) {
+    let Ok((m, c, ctx)) = self.prep_confined(target, FsPermissionSet::WRITE, |_| true, "sync_parent_dir", false).await else { return };
+    let _ = m.provider.sync_parent_dir(c, &ctx).await;
   }
   pub async fn hard_link(&self, src: impl Into<PathInput>, dest: impl Into<PathInput>) -> FsResult<()> {
     let (from, to) = (self.resolve(src)?, self.resolve(dest)?);

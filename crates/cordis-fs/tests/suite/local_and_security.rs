@@ -3588,7 +3588,7 @@ async fn temp_file_persist_and_noclobber_local() {
   assert!(!fs.exists(&nc_tmp_url).await.unwrap());
   assert_eq!(fs.read_text(&fresh).await.unwrap(), "atomic-nc");
 
-  // 4. Cross-mount (LocalFs -> MemoryFs) persist() and persist_noclobber().
+  // 4. Cross-mount (LocalFs -> MemoryFs) persist() stages and commits; persist_noclobber() fails closed with NotSupported.
   let tf_xm = fs.temp_file(root.url("xm-")).await.unwrap();
   let xm_tmp_url = tf_xm.url().clone();
   tf_xm.write("local-to-mem-1").await.unwrap();
@@ -3600,13 +3600,13 @@ async fn temp_file_persist_and_noclobber_local() {
   let tf_xm_nc = fs.temp_file(root.url("xm-nc-")).await.unwrap();
   let xm_nc_tmp_url = tf_xm_nc.url().clone();
   tf_xm_nc.write("local-to-mem-2").await.unwrap();
-  let xm_err = tf_xm_nc.persist_noclobber(&xm_dest).await.unwrap_err();
-  assert_eq!(xm_err.error.code, FsErrorCode::AlreadyExists);
-  assert_eq!(fs.read_text(&xm_dest).await.unwrap(), "local-to-mem-1");
   let xm_dest2 = fs.resolve("memory:///dest/file-2.txt").unwrap();
-  assert_eq!(xm_err.file.persist_noclobber(&xm_dest2).await.unwrap(), xm_dest2);
-  assert!(!fs.exists(&xm_nc_tmp_url).await.unwrap());
-  assert_eq!(fs.read_text(&xm_dest2).await.unwrap(), "local-to-mem-2");
+  let xm_err = tf_xm_nc.persist_noclobber(&xm_dest2).await.unwrap_err();
+  assert_eq!(xm_err.error.code, FsErrorCode::NotSupported);
+  assert!(!fs.exists(&xm_dest2).await.unwrap());
+  assert!(fs.exists(&xm_nc_tmp_url).await.unwrap());
+  drop(xm_err);
+  wait_removed(&fs, &xm_nc_tmp_url).await;
 
   // 5. Confinement boundary rejection and automatic cleanup when PersistError is converted/dropped.
   let tf_escape = fs.temp_file(root.url("escape-")).await.unwrap();
@@ -3645,4 +3645,402 @@ async fn temp_file_persist_and_noclobber_local() {
     drop(err2);
     wait_removed(&fs, &sym_tmp_url).await;
   }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn temp_file_and_mkdtemp_enforce_private_unix_modes() {
+  use std::os::unix::fs::PermissionsExt as _;
+
+  let root = TestDir::new("temp-private-modes");
+  let fs_unconfined = local_fs();
+  let fs_confined = Fs::new();
+  let _g = fs_confined.mount("file:///", Arc::new(LocalFs::confined(root.path()))).unwrap();
+
+  for (label, fs) in [("unconfined", &fs_unconfined), ("confined", &fs_confined)] {
+    let tf = fs.temp_file(root.url(&format!("{label}-f-"))).await.unwrap();
+    let tf_path = tf.url().to_file_path().unwrap();
+    let tf_mode = std::fs::symlink_metadata(&tf_path).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(tf_mode, 0o600, "{label} temp_file must have mode 0o600, got {tf_mode:#o}");
+    tf.close().await.unwrap();
+
+    let td_url = fs.mkdtemp(root.url(&format!("{label}-d-"))).await.unwrap();
+    let td_path = td_url.to_file_path().unwrap();
+    let td_mode = std::fs::symlink_metadata(&td_path).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(td_mode, 0o700, "{label} mkdtemp must have mode 0o700, got {td_mode:#o}");
+    fs.remove(&td_url).await.unwrap();
+  }
+
+  let mem_fs = Fs::new();
+  let _mg = mem_fs.mount("memory:", Arc::new(cordis_fs::MemoryFs::new())).unwrap();
+  mem_fs.mkdir_all("memory:///tmp/").await.unwrap();
+  let mtf = mem_fs.temp_file("memory:///tmp/f-").await.unwrap();
+  assert_eq!(mem_fs.stat(mtf.url()).await.unwrap().mode, Some(0o600));
+  mtf.close().await.unwrap();
+  let mtd = mem_fs.mkdtemp("memory:///tmp/d-").await.unwrap();
+  assert_eq!(mem_fs.stat(&mtd).await.unwrap().mode, Some(0o700));
+}
+
+#[tokio::test]
+async fn temp_file_cross_device_persist_and_noclobber_staging_sync_mode_and_cleanup() {
+  use cordis_fs::{
+    BoxFuture, ByteStream, Capabilities, DirEntryStream, FileHandle, FileTimes, FsError, OpenOptions, ReadOptions, ReadResult, RealpathResult, Stats, SupportedOps, WriteOptions, WriteResult,
+  };
+  use std::sync::Mutex;
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+  type FailWriteHook = Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>;
+
+  struct TrackedHandle {
+    inner: Box<dyn FileHandle>,
+    sync_data_calls: Arc<AtomicUsize>,
+    fail_write_hook: FailWriteHook,
+    url: Url,
+  }
+  impl FileHandle for TrackedHandle {
+    fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'_, cordis_fs::FsResult<Vec<u8>>> {
+      self.inner.read_at(offset, len)
+    }
+    fn write_at(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, cordis_fs::FsResult<usize>> {
+      let hook = self.fail_write_hook.lock().unwrap().take();
+      if let Some(f) = hook {
+        f();
+        let url = self.url.clone();
+        return Box::pin(async move { Err(FsError::new(FsErrorCode::Unknown, Some(url), "injected mid-copy write failure")) });
+      }
+      self.inner.write_at(offset, data)
+    }
+    fn truncate(&self, len: u64) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+      self.inner.truncate(len)
+    }
+    fn stat(&self) -> BoxFuture<'_, cordis_fs::FsResult<Stats>> {
+      self.inner.stat()
+    }
+    fn set_permissions(&self, mode: u32) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+      self.inner.set_permissions(mode)
+    }
+    fn set_times(&self, times: FileTimes) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+      self.inner.set_times(times)
+    }
+    fn sync_data(&self) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+      self.sync_data_calls.fetch_add(1, Ordering::AcqRel);
+      self.inner.sync_data()
+    }
+    fn sync_all(&self) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+      self.inner.sync_all()
+    }
+    fn close(&self) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+      self.inner.close()
+    }
+  }
+
+  struct CrossDeviceLocal {
+    inner: LocalFs,
+    src_prefix: String,
+    dst_prefix: String,
+    sync_data_calls: Arc<AtomicUsize>,
+    parent_sync_calls: Arc<AtomicUsize>,
+    staged_renames: Arc<AtomicUsize>,
+    staged_hard_links: Arc<AtomicUsize>,
+    fail_hard_link_not_supported: Arc<AtomicBool>,
+    fail_write_hook: FailWriteHook,
+  }
+  impl CrossDeviceLocal {
+    fn is_cross(&self, src: &Url, dst: &Url) -> bool {
+      src.as_str().starts_with(&self.src_prefix) && dst.as_str().starts_with(&self.dst_prefix)
+    }
+  }
+  impl FsProvider for CrossDeviceLocal {
+    fn capabilities(&self) -> Capabilities {
+      self.inner.capabilities()
+    }
+    fn supported_ops(&self) -> SupportedOps {
+      self.inner.supported_ops()
+    }
+    fn is_confined(&self) -> bool {
+      self.inner.is_confined()
+    }
+    fn read(&self, url: Url, o: ReadOptions, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<ReadResult>> {
+      self.inner.read(url, o, ctx)
+    }
+    fn write(&self, url: Url, b: ByteStream, o: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<WriteResult>> {
+      self.inner.write(url, b, o, ctx)
+    }
+    fn write_bytes(&self, url: Url, d: Vec<u8>, o: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<WriteResult>> {
+      self.inner.write_bytes(url, d, o, ctx)
+    }
+    fn rename(&self, src: Url, dst: Url, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+      if self.is_cross(&src, &dst) {
+        return Box::pin(async move { Err(FsError::new(FsErrorCode::CrossesDevices, Some(src), "simulated EXDEV rename")) });
+      }
+      if src.as_str().starts_with(&self.dst_prefix) && dst.as_str().starts_with(&self.dst_prefix) {
+        self.staged_renames.fetch_add(1, Ordering::AcqRel);
+      }
+      self.inner.rename(src, dst, ctx)
+    }
+    fn hard_link(&self, src: Url, dst: Url, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+      if self.is_cross(&src, &dst) {
+        return Box::pin(async move { Err(FsError::new(FsErrorCode::CrossesDevices, Some(src), "simulated EXDEV hard_link")) });
+      }
+      if self.fail_hard_link_not_supported.load(Ordering::Acquire) {
+        return Box::pin(async move { Err(FsError::new(FsErrorCode::NotSupported, Some(dst), "simulated EOPNOTSUPP hard_link")) });
+      }
+      if src.as_str().starts_with(&self.dst_prefix) && dst.as_str().starts_with(&self.dst_prefix) {
+        self.staged_hard_links.fetch_add(1, Ordering::AcqRel);
+      }
+      self.inner.hard_link(src, dst, ctx)
+    }
+    fn remove(&self, url: Url, r: bool, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+      self.inner.remove(url, r, ctx)
+    }
+    fn remove_sync(&self, url: &Url, r: bool, ctx: &OpContext) -> Option<cordis_fs::FsResult<()>> {
+      self.inner.remove_sync(url, r, ctx)
+    }
+    fn stat(&self, url: Url, f: bool, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<Stats>> {
+      self.inner.stat(url, f, ctx)
+    }
+    fn readdir(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<DirEntryStream>> {
+      self.inner.readdir(url, ctx)
+    }
+    fn mkdir(&self, url: Url, r: bool, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+      self.inner.mkdir(url, r, ctx)
+    }
+    fn mkdir_with_mode(&self, url: Url, r: bool, m: Option<u32>, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+      self.inner.mkdir_with_mode(url, r, m, ctx)
+    }
+    fn sync_parent_dir(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+      self.parent_sync_calls.fetch_add(1, Ordering::AcqRel);
+      self.inner.sync_parent_dir(url, ctx)
+    }
+    fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<RealpathResult>> {
+      self.inner.realpath(url, ctx)
+    }
+    fn set_permissions(&self, url: Url, m: u32, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+      self.inner.set_permissions(url, m, ctx)
+    }
+    fn open(&self, url: Url, o: OpenOptions, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<Box<dyn FileHandle>>> {
+      let sync_data_calls = Arc::clone(&self.sync_data_calls);
+      let fail_write_hook = Arc::clone(&self.fail_write_hook);
+      let url_clone = url.clone();
+      let fut = self.inner.open(url, o, ctx);
+      Box::pin(async move {
+        let inner = fut.await?;
+        Ok(Box::new(TrackedHandle { inner, sync_data_calls, fail_write_hook, url: url_clone }) as Box<dyn FileHandle>)
+      })
+    }
+  }
+
+  let root = TestDir::new("temp-xdev");
+  root.mkdir("src");
+  root.mkdir("dst");
+  let sync_data_calls = Arc::new(AtomicUsize::new(0));
+  let parent_sync_calls = Arc::new(AtomicUsize::new(0));
+  let staged_renames = Arc::new(AtomicUsize::new(0));
+  let staged_hard_links = Arc::new(AtomicUsize::new(0));
+  let fail_hard_link_not_supported = Arc::new(AtomicBool::new(false));
+  let fail_write_hook: FailWriteHook = Arc::new(Mutex::new(None));
+
+  let prov = Arc::new(CrossDeviceLocal {
+    inner: LocalFs::confined(root.path()),
+    src_prefix: root.url("src/").to_string(),
+    dst_prefix: root.url("dst/").to_string(),
+    sync_data_calls: Arc::clone(&sync_data_calls),
+    parent_sync_calls: Arc::clone(&parent_sync_calls),
+    staged_renames: Arc::clone(&staged_renames),
+    staged_hard_links: Arc::clone(&staged_hard_links),
+    fail_hard_link_not_supported: Arc::clone(&fail_hard_link_not_supported),
+    fail_write_hook: Arc::clone(&fail_write_hook),
+  });
+  let fs = Fs::new();
+  let _g = fs.mount("file:///", prov).unwrap();
+
+  let assert_no_leftover_staged = || {
+    let entries: Vec<_> = std::fs::read_dir(root.join("dst")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert!(!entries.iter().any(|n| n.starts_with(".cordis-persist-")), "leftover staged file in dst: {entries:?}");
+  };
+
+  // 1. Cross-device persist() stages in dst, calls sync_data, preserves mode, commits via rename, and fsyncs parent dir.
+  let tf1 = fs.temp_file(root.url("src/p-")).await.unwrap();
+  let tf1_url = tf1.url().clone();
+  tf1.write("cross-persist-body").await.unwrap();
+  #[cfg(unix)]
+  fs.set_permissions(&tf1_url, 0o640).await.unwrap();
+  let dst1 = root.url("dst/persisted.txt");
+  assert_eq!(tf1.persist(&dst1).await.unwrap(), dst1);
+  assert!(!fs.exists(&tf1_url).await.unwrap());
+  assert_eq!(fs.read_text(&dst1).await.unwrap(), "cross-persist-body");
+  assert_eq!(sync_data_calls.load(Ordering::Acquire), 1);
+  assert_eq!(staged_renames.load(Ordering::Acquire), 1);
+  assert!(parent_sync_calls.load(Ordering::Acquire) >= 1);
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = std::fs::symlink_metadata(root.join("dst/persisted.txt")).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o640, "cross-device persist must preserve source mode");
+  }
+  assert_no_leftover_staged();
+
+  // 2. Cross-device persist_noclobber() stages in dst, calls sync_data, preserves mode, and publishes atomically via hard_link.
+  let tf2 = fs.temp_file(root.url("src/nc-")).await.unwrap();
+  let tf2_url = tf2.url().clone();
+  tf2.write("cross-nc-body").await.unwrap();
+  #[cfg(unix)]
+  fs.set_permissions(&tf2_url, 0o644).await.unwrap();
+  let dst2 = root.url("dst/noclobber.txt");
+  assert_eq!(tf2.persist_noclobber(&dst2).await.unwrap(), dst2);
+  assert!(!fs.exists(&tf2_url).await.unwrap());
+  assert_eq!(fs.read_text(&dst2).await.unwrap(), "cross-nc-body");
+  assert_eq!(sync_data_calls.load(Ordering::Acquire), 2);
+  assert_eq!(staged_hard_links.load(Ordering::Acquire), 1);
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = std::fs::symlink_metadata(root.join("dst/noclobber.txt")).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o644, "cross-device persist_noclobber must preserve source mode");
+  }
+  assert_no_leftover_staged();
+
+  // 3. Cross-device persist_noclobber() returns AlreadyExists without clobbering or leaving staged files.
+  let tf3 = fs.temp_file(root.url("src/nc-dup-")).await.unwrap();
+  let tf3_url = tf3.url().clone();
+  tf3.write("clobber-attempt").await.unwrap();
+  let err3 = tf3.persist_noclobber(&dst2).await.unwrap_err();
+  assert_eq!(err3.error.code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.read_text(&dst2).await.unwrap(), "cross-nc-body");
+  assert!(fs.exists(&tf3_url).await.unwrap());
+  drop(err3);
+  wait_removed(&fs, &tf3_url).await;
+  assert_no_leftover_staged();
+
+  // 4. Cross-device persist_noclobber() fails closed on NotSupported from destination hard_link, leaving target untouched.
+  fail_hard_link_not_supported.store(true, Ordering::Release);
+  let tf4 = fs.temp_file(root.url("src/nc-nosup-")).await.unwrap();
+  let tf4_url = tf4.url().clone();
+  tf4.write("no-hardlink").await.unwrap();
+  let dst4 = root.url("dst/never-created.txt");
+  let err4 = tf4.persist_noclobber(&dst4).await.unwrap_err();
+  assert_eq!(err4.error.code, FsErrorCode::NotSupported);
+  assert!(!fs.exists(&dst4).await.unwrap(), "target must remain untouched on NotSupported");
+  assert!(fs.exists(&tf4_url).await.unwrap());
+  drop(err4);
+  wait_removed(&fs, &tf4_url).await;
+  fail_hard_link_not_supported.store(false, Ordering::Release);
+  assert_no_leftover_staged();
+
+  // 5. Mid-copy failure removes only the staged sibling and never unlinks a concurrently created file at target.
+  let race_path = root.join("dst/race-winner.txt");
+  let race_path_hook = race_path.clone();
+  *fail_write_hook.lock().unwrap() = Some(Box::new(move || {
+    std::fs::write(&race_path_hook, "concurrent-winner").unwrap();
+  }));
+  let tf5 = fs.temp_file(root.url("src/race-")).await.unwrap();
+  let tf5_url = tf5.url().clone();
+  tf5.write("loser-payload").await.unwrap();
+  let err5 = tf5.persist_noclobber(root.url("dst/race-winner.txt")).await.unwrap_err();
+  assert_eq!(err5.error.code, FsErrorCode::Unknown);
+  assert_eq!(std::fs::read_to_string(&race_path).unwrap(), "concurrent-winner", "mid-copy failure must never unlink concurrent target");
+  assert!(fs.exists(&tf5_url).await.unwrap());
+  drop(err5);
+  wait_removed(&fs, &tf5_url).await;
+  assert_no_leftover_staged();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pinned_root_concurrent_cold_start_and_over_256_eviction_detects_root_swap() {
+  use futures_util::future::join_all;
+
+  // 1. Concurrent cold-start opens on a pinned LocalFs::confined root must not detach the OnceLock winner.
+  let base = TestDir::new("pinned-cold-start");
+  let pinned_dir = base.mkdir("pinned");
+  let outside_dir = base.mkdir("outside");
+  base.write("pinned/secret.txt", "inside");
+  base.write("outside/secret.txt", "outside");
+
+  let fs = Fs::new();
+  let _g = fs.mount("file:///", Arc::new(LocalFs::confined(&pinned_dir))).unwrap();
+  let target = base.url("pinned/secret.txt");
+
+  let results = join_all((0..8).map(|_| fs.read_text(&target))).await;
+  for r in results {
+    assert_eq!(r.unwrap(), "inside");
+  }
+
+  let backup = base.join("pinned_bak");
+  std::fs::rename(&pinned_dir, &backup).unwrap();
+  std::os::unix::fs::symlink(&outside_dir, &pinned_dir).unwrap();
+  assert_err!(fs.read_text(&target).await, InterceptDenied, "swapped pinned root must be rejected after concurrent cold start");
+
+  // 2. Inserting >256 sub-roots into RootCache must not evict or detach the active pinned root.
+  let base2 = TestDir::new("pinned-over-256");
+  let pinned2 = base2.mkdir("pinned");
+  let outside2 = base2.mkdir("outside");
+  base2.write("pinned/secret.txt", "inside-2");
+  base2.write("outside/secret.txt", "outside-2");
+  for i in 0..270 {
+    base2.write(&format!("pinned/sub_{i:03}/f.txt"), "ok");
+  }
+
+  let fs2 = Fs::new();
+  let _g2 = fs2.mount("file:///", Arc::new(LocalFs::confined(&pinned2))).unwrap();
+  assert_eq!(fs2.read_text(base2.url("pinned/secret.txt")).await.unwrap(), "inside-2");
+
+  for i in 0..270 {
+    let sub_url = base2.url(&format!("pinned/sub_{i:03}/"));
+    let scoped = fs2.with_intercept(FsIntercept::allow(sub_url.as_str(), FsPermissionSet::READ)).unwrap();
+    assert_eq!(scoped.read_text(base2.url(&format!("pinned/sub_{i:03}/f.txt"))).await.unwrap(), "ok");
+  }
+
+  let backup2 = base2.join("pinned_bak");
+  std::fs::rename(&pinned2, &backup2).unwrap();
+  std::os::unix::fs::symlink(&outside2, &pinned2).unwrap();
+  assert_err!(fs2.read_text(base2.url("pinned/secret.txt")).await, InterceptDenied, "pinned root must remain watched and reject swap after >256 cache inserts");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn watcher_confined_root_refresh_detects_swap_after_cache_eviction_detaches_handle() {
+  use crate::common::{WatchHarness, wait_ready, watch_rx};
+
+  let base = TestDir::new("watcher-detach-refresh");
+  let watched_dir = base.mkdir("watched");
+  let outside_dir = base.mkdir("outside");
+  base.mkdir("sentinel");
+  base.write("watched/init.txt", "v1");
+  base.write("outside/escaped.txt", "secret");
+  for i in 0..270 {
+    base.write(&format!("other_{i:03}/f.txt"), "ok");
+  }
+
+  let fs = local_fs();
+  let watched_url = base.url("watched/");
+  let scoped_watch = fs.with_intercept(FsIntercept::allow(watched_url.as_str(), FsPermissionSet::READ | FsPermissionSet::WATCH)).unwrap();
+  let watcher = scoped_watch.watch_with(&watched_url, WatchOptions { recursive: false, debounce_ms: Some(0), ..Default::default() }).unwrap();
+  let (mut ev_rx, _unsub_ev) = watch_rx(&watcher);
+  wait_ready(&watcher).await;
+
+  let mut sentinel = WatchHarness::start(&fs, &base.url("sentinel/"), WatchOptions { recursive: false, debounce_ms: Some(0), ..Default::default() }).await;
+
+  // Evict watched_dir from LocalFs's RootCache so detach_watch() runs on the ConfinedDir held by the watcher.
+  for i in 0..270 {
+    let other_url = base.url(&format!("other_{i:03}/"));
+    let scoped_other = fs.with_intercept(FsIntercept::allow(other_url.as_str(), FsPermissionSet::READ)).unwrap();
+    assert_eq!(scoped_other.read_text(base.url(&format!("other_{i:03}/f.txt"))).await.unwrap(), "ok");
+  }
+
+  // Swap watched_dir with a symlink to outside_dir, mutate inside the moved inode (which still has the OS watch),
+  // and synchronize via the sentinel watcher without wall-clock sleeps.
+  let backup = base.join("watched_bak");
+  std::fs::rename(&watched_dir, &backup).unwrap();
+  std::os::unix::fs::symlink(&outside_dir, &watched_dir).unwrap();
+  std::fs::write(backup.join("stale_after_swap.txt"), "trigger").unwrap();
+  std::fs::write(base.join("sentinel/done.txt"), "sync").unwrap();
+  sentinel.expect(WatchEventKind::Create, "sentinel/done.txt").await;
+
+  while let Ok(ev) = ev_rx.try_recv() {
+    assert!(!ev.url.as_str().contains("stale_after_swap.txt"), "detached watcher handle failed to run dir_is_live on refresh and emitted stale event: {ev:?}");
+    assert!(!ev.url.as_str().contains("escaped.txt"), "watcher leaked escaped file event: {ev:?}");
+  }
+  sentinel.dispose();
+  watcher.dispose();
 }
