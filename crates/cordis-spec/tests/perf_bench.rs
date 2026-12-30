@@ -402,3 +402,54 @@ fn run_perf_benchmarks() {
     b!(ok urn.as_str(), u_iters, oneof_s.resolve(black_box(&oneof_v)));
   }
 }
+
+#[test]
+#[ignore]
+fn run_multiple_of_benchmarks() {
+  macro_rules! b {
+    (ok $name:expr, $n:expr, $e:expr) => {
+      bench($name, $n, || {
+        black_box($e).unwrap();
+      });
+    };
+  }
+
+  let (int_v, int_3_v, flt_v) = (ConfigValue::Int(42), ConfigValue::Int(45), ConfigValue::Float(1.5));
+  for (name, schema, val) in [
+    ("mult_single_i64_step_10", SchemaType::integer().multiple_of_i64(10), ConfigValue::Int(40)),
+    ("mult_single_int_pow2_2_0", SchemaType::number().multiple_of_f64(2.0), int_v.clone()),
+    ("mult_single_int_dec_0_01", SchemaType::number().multiple_of_f64(0.01), int_v.clone()),
+    ("mult_single_int_dec_0_1", SchemaType::number().multiple_of_f64(0.1), int_v.clone()),
+    ("mult_single_int_dec_0_05", SchemaType::number().multiple_of_f64(0.05), int_v.clone()),
+    ("mult_single_int_dec_0_3", SchemaType::number().multiple_of_f64(0.3), int_3_v),
+    ("mult_single_flt_pow2_2_0", SchemaType::number().multiple_of_f64(2.0), ConfigValue::Float(42.0)),
+    ("mult_single_flt_dec_0_01", SchemaType::number().multiple_of_f64(0.01), flt_v.clone()),
+    ("mult_single_flt_dec_0_1", SchemaType::number().multiple_of_f64(0.1), flt_v.clone()),
+    ("mult_single_flt_dec_0_05", SchemaType::number().multiple_of_f64(0.05), flt_v),
+  ] {
+    let c = schema.compile();
+    b!(ok name, 500_000, c.validate(black_box(&val)));
+  }
+
+  let obj_pow2 = SchemaType::object()
+    .required_field("a", SchemaType::number().multiple_of_f64(2.0))
+    .required_field("b", SchemaType::number().multiple_of_f64(2.0))
+    .required_field("c", SchemaType::number().multiple_of_f64(2.0))
+    .required_field("d", SchemaType::number().multiple_of_f64(2.0))
+    .build()
+    .compile();
+  let obj_dec = SchemaType::object()
+    .required_field("a", SchemaType::number().multiple_of_f64(0.01))
+    .required_field("b", SchemaType::number().multiple_of_f64(0.1))
+    .required_field("c", SchemaType::number().multiple_of_f64(0.05))
+    .required_field("d", SchemaType::number().multiple_of_f64(0.01))
+    .build()
+    .compile();
+  let obj_int_v = ConfigValue::object(vec![("a".into(), 100_i64.into()), ("b".into(), 20_i64.into()), ("c".into(), 50_i64.into()), ("d".into(), 4_i64.into())]);
+  let obj_flt_v = ConfigValue::object(vec![("a".into(), 1.25_f64.into()), ("b".into(), 2.3_f64.into()), ("c".into(), 0.75_f64.into()), ("d".into(), 9.99_f64.into())]);
+  let obj_pow2_flt_v = ConfigValue::object(vec![("a".into(), 10.0_f64.into()), ("b".into(), 20.0_f64.into()), ("c".into(), 30.0_f64.into()), ("d".into(), 40.0_f64.into())]);
+  b!(ok "mult_obj4_int_pow2", 200_000, obj_pow2.validate(black_box(&obj_int_v)));
+  b!(ok "mult_obj4_int_dec_001_01_005", 200_000, obj_dec.validate(black_box(&obj_int_v)));
+  b!(ok "mult_obj4_flt_pow2", 200_000, obj_pow2.validate(black_box(&obj_pow2_flt_v)));
+  b!(ok "mult_obj4_flt_dec_001_01_005", 200_000, obj_dec.validate(black_box(&obj_flt_v)));
+}

@@ -185,27 +185,25 @@ impl fmt::Write for StackBuf {
     Ok(())
   }
 }
-fn is_i64_mult_decimal(a: u64, step: f64) -> bool {
+fn decimal_int_divisor(step: f64) -> Option<u64> {
   use fmt::Write as _;
   let mut buf = StackBuf([0; 32], 0);
-  if write!(buf, "{step:e}").is_err() {
-    return false;
-  }
+  write!(buf, "{step:e}").ok()?;
   let bytes = &buf.0[..buf.1];
-  let Some(e_pos) = bytes.iter().position(|&b| b == b'e') else { return false };
+  let e_pos = bytes.iter().position(|&b| b == b'e')?;
   let (mut p, mut frac, mut in_frac) = (0u64, 0i32, false);
   for &b in &bytes[..e_pos] {
     if b == b'.' {
       in_frac = true;
     } else if b.is_ascii_digit() {
-      p = p * 10 + u64::from(b - b'0');
+      p = p.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
       frac += i32::from(in_frac);
     }
   }
-  let Ok(exp) = std::str::from_utf8(&bytes[e_pos + 1..]).unwrap_or("").parse::<i32>() else { return false };
-  let e10 = exp - frac;
+  let exp = std::str::from_utf8(&bytes[e_pos + 1..]).ok()?.parse::<i32>().ok()?;
+  let e10 = exp.checked_sub(frac)?;
   if p == 0 || e10 >= 0 {
-    return false;
+    return None;
   }
   let q = (-e10) as u32;
   p >>= p.trailing_zeros().min(q);
@@ -214,21 +212,84 @@ fn is_i64_mult_decimal(a: u64, step: f64) -> bool {
     p /= 5;
     rem5 -= 1;
   }
-  a.is_multiple_of(p)
+  Some(p)
 }
-fn is_i64_mult_f64(i: i64, step: f64) -> bool {
-  let a = i.unsigned_abs();
-  if a == 0 {
-    return true;
+#[derive(Debug, Clone, Copy)]
+enum IntMult {
+  Any,
+  ZeroOnly,
+  Mask(u64),
+  Div(u64),
+  DivOr(u64, u64),
+}
+impl IntMult {
+  #[inline(always)]
+  fn matches(self, i: i64) -> bool {
+    let a = i.unsigned_abs();
+    match self {
+      Self::Any => true,
+      Self::ZeroOnly => a == 0,
+      Self::Mask(mask) => (a & mask) == 0,
+      Self::Div(d) => a.is_multiple_of(d),
+      Self::DivOr(d, m) => a.is_multiple_of(d) || a.is_multiple_of(m),
+    }
   }
-  let bits = step.to_bits();
-  let (exp, frac) = (((bits >> 52) & 0x7ff) as i32, bits & ((1u64 << 52) - 1));
-  let (m, e) = if exp == 0 { (frac, -1074) } else { ((1u64 << 52) | frac, exp - 1075) };
-  let tz = m.trailing_zeros();
-  let (m_odd, e_adj) = (m >> tz, e + tz as i32);
-  if e_adj >= 0 { e_adj < 64 && a.trailing_zeros() >= e_adj as u32 && (a >> e_adj).is_multiple_of(m_odd) } else { a.is_multiple_of(m_odd) || is_i64_mult_decimal(a, step) }
 }
-fn check_f64<const SILENT: bool>(val: &ConfigValue, (min, max, flags, mult): (f64, f64, u8, Option<f64>)) -> Result<(), EvalErr> {
+#[derive(Debug, Clone, Copy)]
+struct CompiledMult {
+  step: f64,
+  quarter: f64,
+  int_mult: Option<IntMult>,
+}
+impl CompiledMult {
+  fn compile(step: f64) -> Self {
+    if !(step.is_finite() && step > 0.0) {
+      return Self { step, quarter: 0.0, int_mult: None };
+    }
+    let bits = step.to_bits();
+    let (exp, frac) = (((bits >> 52) & 0x7ff) as i32, bits & ((1u64 << 52) - 1));
+    let (m, e) = if exp == 0 { (frac, -1074) } else { ((1u64 << 52) | frac, exp - 1075) };
+    let tz = m.trailing_zeros();
+    let (m_odd, e_adj) = (m >> tz, e + tz as i32);
+    let int_mult = if e_adj >= 0 {
+      if e_adj < 64 && m_odd <= ((1u64 << 63) >> e_adj) {
+        let d = m_odd << e_adj;
+        if d == 1 {
+          IntMult::Any
+        } else if d.is_power_of_two() {
+          IntMult::Mask(d - 1)
+        } else {
+          IntMult::Div(d)
+        }
+      } else {
+        IntMult::ZeroOnly
+      }
+    } else if m_odd == 1 {
+      IntMult::Any
+    } else {
+      match decimal_int_divisor(step) {
+        Some(1) => IntMult::Any,
+        Some(d) if m_odd.is_multiple_of(d) => IntMult::Div(d),
+        Some(d) => IntMult::DivOr(d, m_odd),
+        None => IntMult::Div(m_odd),
+      }
+    };
+    Self { step, quarter: step * 0.25, int_mult: Some(int_mult) }
+  }
+  #[inline(always)]
+  fn matches_i64(self, i: i64) -> bool {
+    self.int_mult.is_some_and(|im| im.matches(i))
+  }
+  #[inline(always)]
+  fn matches_f64(self, f: f64) -> bool {
+    self.int_mult.is_some()
+      && (f == 0.0 || {
+        let q = f / self.step;
+        if !q.is_finite() { (f % self.step) == 0.0 } else { (f - q.round() * self.step).abs() <= (8.0 * f64::EPSILON * f.abs().max(self.step)).min(self.quarter) }
+      })
+  }
+}
+fn check_f64<const SILENT: bool>(val: &ConfigValue, (min, max, flags): (f64, f64, u8), mult: Option<CompiledMult>) -> Result<(), EvalErr> {
   let (o_min, o_max) = match *val {
     ConfigValue::Float(f) => float_int_err(f, (flags & NUM_INT) != 0).map_or(Ok((f.partial_cmp(&min), f.partial_cmp(&max))), |m| Err(err_plain::<SILENT>(|| m)))?,
     ConfigValue::Int(_) if (flags & (NUM_MIN | NUM_MAX)) == 0 => (Some(Ordering::Equal), Some(Ordering::Equal)),
@@ -249,15 +310,14 @@ fn check_f64<const SILENT: bool>(val: &ConfigValue, (min, max, flags, mult): (f6
       }));
     }
   }
-  let Some(step) = mult else { return Ok(()) };
-  (step.is_finite() && step > 0.0).then_some(()).ok_or_else(|| err_plain::<SILENT>(|| format!("invalid multipleOf {step}: expected positive finite number")))?;
-  let is_mult = |f: f64| f == 0.0 || if !(f / step).is_finite() { (f % step) == 0.0 } else { (f - (f / step).round() * step).abs() <= (8.0 * f64::EPSILON * f.abs().max(step)).min(step * 0.25) };
+  let Some(mult) = mult else { return Ok(()) };
+  let Some(im) = mult.int_mult else { return Err(err_plain::<SILENT>(|| format!("invalid multipleOf {}: expected positive finite number", mult.step))) };
   match *val {
-    ConfigValue::Int(i) if !is_i64_mult_f64(i, step) => Some(i.to_string()),
-    ConfigValue::Float(f) if f.is_finite() && !is_mult(f) => Some(f.to_string()),
+    ConfigValue::Int(i) if !im.matches(i) => Some(i.to_string()),
+    ConfigValue::Float(f) if f.is_finite() && !mult.matches_f64(f) => Some(f.to_string()),
     _ => None,
   }
-  .map_or(Ok(()), |s| Err(err_plain::<SILENT>(|| format!("{s} is not a multiple of {step}"))))
+  .map_or(Ok(()), |s| Err(err_plain::<SILENT>(|| format!("{s} is not a multiple of {}", mult.step))))
 }
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn check_str<const SILENT: bool>(s: &str, min_len: usize, max_len: usize, format: Option<StringFormat>) -> Result<(), EvalErr> {
@@ -390,7 +450,8 @@ struct CompiledStrRule {
 pub struct CompiledSchema {
   nodes: Vec<CompiledNode>,
   has_defaults: Vec<bool>,
-  numbers: Vec<(f64, f64, u8, Option<f64>)>,
+  numbers: Vec<(f64, f64, u8, u32)>,
+  mults: Vec<CompiledMult>,
   integers: Vec<(i64, i64, Option<i64>)>,
   objects: Vec<CompiledObject>,
   obj_lookups: Vec<(u64, SlotTable)>,

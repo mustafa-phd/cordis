@@ -311,7 +311,8 @@ impl CompiledSchema {
           _ => (0.0, 0),
         };
         let ((lo, fl), (hi, fh)) = (pick(*min, *exclusive_min, NUM_MIN, NUM_EMIN, true), pick(*max, *exclusive_max, NUM_MAX, NUM_EMAX, false));
-        (CompiledNode::Number(push_idx(&mut self.numbers, (lo, hi, u8::from(*integer) | fl | fh, *multiple_of))), false)
+        let mult_idx = multiple_of.map_or(NO_IDX, |step| push_idx(&mut self.mults, CompiledMult::compile(step)));
+        (CompiledNode::Number(push_idx(&mut self.numbers, (lo, hi, u8::from(*integer) | fl | fh, mult_idx))), false)
       }
       SchemaKind::Integer { min, max, exclusive_min, exclusive_max, multiple_of } => {
         let (a, b) = (min.unwrap_or(i64::MIN), max.unwrap_or(i64::MAX));

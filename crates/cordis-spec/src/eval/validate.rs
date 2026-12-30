@@ -149,12 +149,20 @@ impl CompiledSchema {
       (CompiledNode::Integer32(lo, hi), V::Int(i)) => *i >= i64::from(lo) && *i <= i64::from(hi),
       (CompiledNode::Integer(ix), V::Int(i)) => self.integers[ix as usize].2.is_none() && *i >= self.integers[ix as usize].0 && *i <= self.integers[ix as usize].1,
       (CompiledNode::Number(nx), V::Float(f)) => {
-        let (min, max, fl, m) = self.numbers[nx as usize];
-        m.is_none()
-          && f.is_finite()
+        let (min, max, fl, mx) = self.numbers[nx as usize];
+        f.is_finite()
           && (fl & NUM_INT) == 0
           && ((fl & NUM_MIN) == 0 || if (fl & NUM_EMIN) != 0 { *f > min } else { *f >= min })
           && ((fl & NUM_MAX) == 0 || if (fl & NUM_EMAX) != 0 { *f < max } else { *f <= max })
+          && (mx == NO_IDX || self.mults[mx as usize].matches_f64(*f))
+      }
+      (CompiledNode::Number(nx), V::Int(i)) => {
+        let (min, max, fl, mx) = self.numbers[nx as usize];
+        ((fl & (NUM_MIN | NUM_MAX)) == 0
+          || (i.unsigned_abs() <= (1u64 << 53)
+            && ((fl & NUM_MIN) == 0 || if (fl & NUM_EMIN) != 0 { (*i as f64) > min } else { (*i as f64) >= min })
+            && ((fl & NUM_MAX) == 0 || if (fl & NUM_EMAX) != 0 { (*i as f64) < max } else { (*i as f64) <= max })))
+          && (mx == NO_IDX || self.mults[mx as usize].matches_i64(*i))
       }
       (CompiledNode::String(min_l, max_l), V::String(s)) => min_l <= 1 && s.len() >= min_l as usize && (max_l == u32::MAX || s.len() <= max_l as usize),
       (CompiledNode::StringConst(sp), V::String(s)) => eq_span(self.strings.as_bytes(), sp, s.as_bytes()),
@@ -393,7 +401,10 @@ impl CompiledSchema {
         (CompiledNode::Boolean, V::Bool(_)) | (CompiledNode::Optional(_), V::Null) => Ok(M::default()),
         (CompiledNode::Integer32(lo, hi), V::Int(_) | V::Float(_)) => check_i64::<SILENT>(val, (i64::from(lo), i64::from(hi), None)).map(|()| M::default()),
         (CompiledNode::Integer(ix), V::Int(_) | V::Float(_)) => check_i64::<SILENT>(val, self.integers[ix as usize]).map(|()| M::default()),
-        (CompiledNode::Number(nx), V::Int(_) | V::Float(_)) => check_f64::<SILENT>(val, self.numbers[nx as usize]).map(|()| M::default()),
+        (CompiledNode::Number(nx), V::Int(_) | V::Float(_)) => {
+          let (min, max, fl, mx) = self.numbers[nx as usize];
+          check_f64::<SILENT>(val, (min, max, fl), (mx != NO_IDX).then(|| self.mults[mx as usize])).map(|()| M::default())
+        }
         (n @ (CompiledNode::String(..) | CompiledNode::StringConst(_) | CompiledNode::StringEnum(_) | CompiledNode::StringRule(_)), V::String(s)) => {
           self.check_str_node::<SILENT>(n, s).map(|()| M::default())
         }
