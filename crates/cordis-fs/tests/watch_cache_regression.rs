@@ -6,9 +6,26 @@ mod common_temp_dir;
 
 use common_temp_dir::TempDir;
 use cordis_fs::{Fs, FsErrorCode, FsIntercept, FsPermissionSet, LocalFs};
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use url::Url;
+
+async fn wait_until<F, Fut>(msg: &str, mut pred: F)
+where
+  F: FnMut() -> Fut,
+  Fut: Future<Output = bool>,
+{
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+  loop {
+    if pred().await {
+      return;
+    }
+    assert!(tokio::time::Instant::now() < deadline, "timed out waiting for async root watch invalidation: {msg}");
+    tokio::task::yield_now().await;
+  }
+}
 
 fn file_url(p: &Path) -> Url {
   Url::from_file_path(p).unwrap()
@@ -44,7 +61,7 @@ async fn pinned_root_cache_recovers_after_invalidation_and_drops_evicted_fds() {
   std::fs::rename(&root, &moved).unwrap();
   std::fs::create_dir_all(&root).unwrap();
   std::fs::write(root.join("data.txt"), "v1").unwrap();
-  assert_eq!(fs.read_text(&data_url).await.unwrap(), "v1");
+  wait_until("pinned root rename -> v1", || async { fs.read_text(&data_url).await.ok().as_deref() == Some("v1") }).await;
   #[cfg(target_os = "linux")]
   assert_eq!(count_open_fds_matching(&moved), 0, "evicted pinned CapDir fd must drop immediately");
 
@@ -54,7 +71,7 @@ async fn pinned_root_cache_recovers_after_invalidation_and_drops_evicted_fds() {
     std::fs::create_dir_all(&root).unwrap();
     let expected = format!("v{i}");
     std::fs::write(root.join("data.txt"), &expected).unwrap();
-    assert_eq!(fs.read_text(&data_url).await.unwrap(), expected);
+    wait_until("pinned root recreate", || async { fs.read_text(&data_url).await.ok().as_deref() == Some(expected.as_str()) }).await;
   }
   #[cfg(target_os = "linux")]
   {
@@ -66,6 +83,7 @@ async fn pinned_root_cache_recovers_after_invalidation_and_drops_evicted_fds() {
   std::fs::remove_dir_all(&root).unwrap();
   std::fs::create_dir_all(&root).unwrap();
   std::fs::write(root.join("data.txt"), "concurrent").unwrap();
+  wait_until("pinned root concurrent prep", || async { fs.read_text(&data_url).await.ok().as_deref() == Some("concurrent") }).await;
   let mut tasks = Vec::with_capacity(8);
   for _ in 0..8 {
     let fs_c = Arc::clone(&fs);
@@ -115,13 +133,15 @@ async fn shared_parent_recreated_root_detects_subsequent_ancestor_symlink_swap()
   std::fs::write(root_a.join("a.txt"), "a2").unwrap();
 
   // Reopen recreated `root_a`; hub must drain pending events and attach a live watch on recreated `parent`.
-  assert_eq!(conf_a.read_text(&file_url(&root_a.join("a.txt"))).await.unwrap(), "a2");
+  let a_url = file_url(&root_a.join("a.txt"));
+  wait_until("recreated root_a -> a2", || async { conf_a.read_text(&a_url).await.ok().as_deref() == Some("a2") }).await;
 
   // Swap recreated `parent` with a symlink to `outside` and verify `conf_a` rejects operations.
   std::fs::rename(&parent, base.join("parent_old2")).unwrap();
   symlink(outside.path(), &parent).unwrap();
-  assert_eq!(conf_a.read_text(&file_url(&root_a.join("secret.txt"))).await.unwrap_err().code, FsErrorCode::InterceptDenied);
-  assert_eq!(conf_a.stat(&file_url(&root_a.join("secret.txt"))).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  let secret_url = file_url(&root_a.join("secret.txt"));
+  wait_until("swapped parent -> InterceptDenied", || async { conf_a.read_text(&secret_url).await.is_err_and(|e| e.code == FsErrorCode::InterceptDenied) }).await;
+  assert_eq!(conf_a.stat(&secret_url).await.unwrap_err().code, FsErrorCode::InterceptDenied);
 }
 
 #[cfg(unix)]
@@ -155,9 +175,9 @@ async fn untouched_sibling_root_evicts_stale_handle_after_ancestor_rename() {
   symlink(outside.path(), &parent).unwrap();
 
   // Untouched sibling `root_b` must lose WATCH_ACTIVE, run dir_is_live, evict the stale root, and deny access.
-  let err = conf_b.read_text(&file_url(&root_b.join("b.txt"))).await.unwrap_err();
-  assert_eq!(err.code, FsErrorCode::InterceptDenied);
-  assert_eq!(conf_b.stat(&file_url(&root_b.join("b.txt"))).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  let b_url = file_url(&root_b.join("b.txt"));
+  wait_until("untouched sibling -> InterceptDenied", || async { conf_b.read_text(&b_url).await.is_err_and(|e| e.code == FsErrorCode::InterceptDenied) }).await;
+  assert_eq!(conf_b.stat(&b_url).await.unwrap_err().code, FsErrorCode::InterceptDenied);
 }
 
 #[cfg(unix)]
@@ -195,7 +215,8 @@ async fn healthy_sibling_mutations_keep_parent_watch_live_and_detect_later_swap(
   // Subsequent symlink swap on `parent` is still detected because the parent watch stayed live.
   std::fs::rename(&parent, base.join("parent_old")).unwrap();
   symlink(outside.path(), &parent).unwrap();
-  assert_eq!(conf_a.read_text(&file_url(&root_a.join("a.txt"))).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  let a_url = file_url(&root_a.join("a.txt"));
+  wait_until("healthy sibling later swap -> InterceptDenied", || async { conf_a.read_text(&a_url).await.is_err_and(|e| e.code == FsErrorCode::InterceptDenied) }).await;
 }
 
 #[tokio::test]
@@ -252,11 +273,73 @@ async fn pinned_root_cache_concurrent_reads_and_invalidations_recover_cleanly() 
 
   // Final read must recover cleanly onto the live root without leaking fds.
   std::fs::write(root.join("data.txt"), "v-final").unwrap();
-  assert_eq!(fs.read_text(&data_url).await.unwrap(), "v-final");
+  wait_until("concurrent pinned -> v-final", || async { fs.read_text(&data_url).await.ok().as_deref() == Some("v-final") }).await;
   assert_eq!(fs.read_text(&data_url).await.unwrap(), "v-final");
   #[cfg(target_os = "linux")]
   {
     let after_fds = count_open_fds_matching(base.path());
     assert!(after_fds <= baseline_fds + 2, "concurrent pinned cache race leaked fds (baseline={baseline_fds}, after={after_fds})");
   }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_confined_reads_and_eviction_churn_never_resurrect_detached_watch() {
+  use std::os::unix::fs::symlink;
+  use std::sync::atomic::{AtomicBool, Ordering};
+
+  let base = TempDir::new_canonical("fs-concurrent-detach-swap");
+  let outside = TempDir::new_canonical("fs-concurrent-detach-out");
+  std::fs::write(outside.join("data.txt"), "outside-secret").unwrap();
+
+  let target = base.join("target");
+  std::fs::create_dir_all(&target).unwrap();
+  std::fs::write(target.join("data.txt"), "inside-ok").unwrap();
+  for i in 0..270 {
+    let sub = base.join(format!("churn_{i:03}"));
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("f.txt"), "c").unwrap();
+  }
+
+  let fs = Arc::new(Fs::new());
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let target_fs = Arc::new(fs.with_intercept(FsIntercept::allow(dir_url(&target).as_str(), FsPermissionSet::READ)).unwrap());
+  let data_url = file_url(&target.join("data.txt"));
+  assert_eq!(target_fs.read_text(&data_url).await.unwrap(), "inside-ok");
+
+  let done = Arc::new(AtomicBool::new(false));
+  let mut readers = Vec::with_capacity(6);
+  for _ in 0..6 {
+    let rfs = Arc::clone(&target_fs);
+    let url = data_url.clone();
+    let flag = Arc::clone(&done);
+    readers.push(tokio::spawn(async move {
+      while !flag.load(Ordering::Acquire) {
+        match rfs.read_text(&url).await {
+          Ok(text) => assert_eq!(text, "inside-ok", "leaked outside content during concurrent reads"),
+          Err(e) => assert!(matches!(e.code, FsErrorCode::InterceptDenied | FsErrorCode::NotFound), "unexpected error: {e:?}"),
+        }
+        tokio::task::yield_now().await;
+      }
+    }));
+  }
+
+  // Churn >256 sibling roots to force RootCache evictions + detach_watch() while readers are active.
+  for i in 0..270 {
+    let sub = base.join(format!("churn_{i:03}"));
+    let scoped = fs.with_intercept(FsIntercept::allow(dir_url(&sub).as_str(), FsPermissionSet::READ)).unwrap();
+    assert_eq!(scoped.read_text(&file_url(&sub.join("f.txt"))).await.unwrap(), "c");
+  }
+
+  // Swap target with a symlink to outside while readers are still running.
+  std::fs::rename(&target, base.join("target_bak")).unwrap();
+  symlink(outside.path(), &target).unwrap();
+
+  wait_until("concurrent swap -> InterceptDenied", || async { target_fs.read_text(&data_url).await.is_err_and(|e| e.code == FsErrorCode::InterceptDenied) }).await;
+
+  done.store(true, Ordering::Release);
+  for r in readers {
+    r.await.unwrap();
+  }
+  assert_eq!(target_fs.read_text(&data_url).await.unwrap_err().code, FsErrorCode::InterceptDenied);
 }

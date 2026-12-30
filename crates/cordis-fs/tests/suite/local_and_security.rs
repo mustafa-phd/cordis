@@ -618,6 +618,21 @@ async fn local_confined_deep_nested_ops_and_symlink_containment() {
   }
 }
 
+async fn wait_until<F, Fut>(msg: &str, mut pred: F)
+where
+  F: FnMut() -> Fut,
+  Fut: std::future::Future<Output = bool>,
+{
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+  loop {
+    if pred().await {
+      return;
+    }
+    assert!(tokio::time::Instant::now() < deadline, "timed out waiting for async root watch invalidation: {msg}");
+    tokio::task::yield_now().await;
+  }
+}
+
 #[tokio::test]
 async fn cached_confinement_root_detects_unlink_swap_and_symlink_replacement() {
   let parent = TestDir::new("conf-root-lifecycle");
@@ -630,7 +645,7 @@ async fn cached_confinement_root_detects_unlink_swap_and_symlink_replacement() {
   assert_eq!(fs.read_text(parent.url("root/a.txt")).await.unwrap(), "v1");
 
   std::fs::remove_dir_all(&root_path).unwrap();
-  assert_err!(fs.write_file(parent.url("root/b.txt"), "ghost").await, NotFound);
+  wait_until("removed root write -> NotFound", || async { fs.write_file(parent.url("root/b.txt"), "ghost").await.is_err_and(|e| e.code == FsErrorCode::NotFound) }).await;
   assert_err!(fs.read_text(parent.url("root/a.txt")).await, NotFound);
 
   std::fs::create_dir(&root_path).unwrap();
@@ -638,7 +653,7 @@ async fn cached_confinement_root_detects_unlink_swap_and_symlink_replacement() {
   let old_moved = parent.join("root_old");
   std::fs::rename(&root_path, &old_moved).unwrap();
   std::fs::create_dir(&root_path).unwrap();
-  assert_err!(fs.read_text(parent.url("root/old.txt")).await, NotFound);
+  wait_until("renamed root old.txt -> NotFound", || async { fs.read_text(parent.url("root/old.txt")).await.is_err_and(|e| e.code == FsErrorCode::NotFound) }).await;
   fs.write_file(parent.url("root/new.txt"), "new-data").await.unwrap();
   assert!(std::fs::read_to_string(root_path.join("new.txt")).unwrap() == "new-data" && !old_moved.join("new.txt").exists());
 
@@ -646,7 +661,7 @@ async fn cached_confinement_root_detects_unlink_swap_and_symlink_replacement() {
   {
     std::fs::remove_dir_all(&root_path).unwrap();
     std::os::unix::fs::symlink(outside.path(), &root_path).unwrap();
-    assert_err!(fs.read_text(parent.url("root/secret.txt")).await, InterceptDenied);
+    wait_until("symlink root -> InterceptDenied", || async { fs.read_text(parent.url("root/secret.txt")).await.is_err_and(|e| e.code == FsErrorCode::InterceptDenied) }).await;
     assert_err!(fs.write_file(parent.url("root/pwn.txt"), "bad").await, InterceptDenied);
     assert_err!(fs.write_file_with(parent.url("root/pwn_atomic.txt"), "bad", WriteOptions { atomic: true, ..Default::default() }).await, InterceptDenied);
     assert!(!outside.join("pwn.txt").exists() && !outside.join("pwn_atomic.txt").exists());
@@ -687,7 +702,7 @@ async fn local_root_rotation_cache_eviction_and_confined_symlink_loops() {
 
   std::fs::rename(parent.join("root"), parent.join("rotated_gen1")).unwrap();
   std::fs::rename(parent.join("staging"), parent.join("root")).unwrap();
-  assert_eq!(confined.read_text(parent.url("root/file.txt")).await.unwrap(), "gen2");
+  wait_until("rotated root -> gen2", || async { confined.read_text(parent.url("root/file.txt")).await.ok().as_deref() == Some("gen2") }).await;
   assert_eq!(confined.readdir(parent.url("root/")).await.unwrap().iter().map(|e| e.name()).collect::<Vec<_>>(), vec!["file.txt"]);
   confined.write_file_with(parent.url("root/atomic.txt"), "gen2-atomic", WriteOptions { atomic: true, ..Default::default() }).await.unwrap();
   assert!(std::fs::read_to_string(parent.join("root/atomic.txt")).unwrap() == "gen2-atomic" && !parent.join("rotated_gen1/atomic.txt").exists());
@@ -759,6 +774,11 @@ async fn root_cache_hit_reuse_and_deterministic_lru_eviction() {
     assert!(single_fs.read_text(root_dir.url("single/f.txt")).await.unwrap() == payload && format!("{local:?}") == "LocalFs { cached_roots: 1 }");
   }
   std::fs::remove_dir_all(root_dir.join("single")).unwrap();
+  wait_until("single root removed -> cached_roots: 0", || async {
+    let _ = single_fs.write_file_with(root_dir.url("single/f.txt"), "gone", WriteOptions { atomic: true, ..Default::default() }).await;
+    format!("{local:?}") == "LocalFs { cached_roots: 0 }"
+  })
+  .await;
   assert_err!(single_fs.write_file_with(root_dir.url("single/f.txt"), "gone", WriteOptions { atomic: true, ..Default::default() }).await, NotFound);
   assert_eq!(format!("{local:?}"), "LocalFs { cached_roots: 0 }");
 
@@ -781,6 +801,11 @@ async fn root_cache_hit_reuse_and_deterministic_lru_eviction() {
   assert_eq!(format!("{local:?}"), "LocalFs { cached_roots: 256 }");
 
   std::fs::remove_dir_all(root_dir.join("r0")).unwrap();
+  wait_until("r0 removed -> cached_roots: 255", || async {
+    let _ = root_fs[0].read_text(root_dir.url("r0/a.txt")).await;
+    format!("{local:?}") == "LocalFs { cached_roots: 255 }"
+  })
+  .await;
   assert_err!(root_fs[0].read_text(root_dir.url("r0/a.txt")).await, NotFound);
   assert_eq!(format!("{local:?}"), "LocalFs { cached_roots: 255 }");
 }
@@ -1326,7 +1351,11 @@ async fn concurrent_root_cache_contention_and_rotation_liveness() {
       std::fs::write(staging.join("val.txt"), &exp).unwrap();
       std::fs::rename(p_root.join("rot"), &old).unwrap();
       std::fs::rename(&staging, p_root.join("rot")).unwrap();
-      assert_eq!(rfs.read_text(&p_rot_url).await.unwrap(), exp);
+      wait_until("rotated contention gen", || {
+        let exp = exp.as_str();
+        async { rfs.read_text(&p_rot_url).await.ok().as_deref() == Some(exp) }
+      })
+      .await;
     }
   }));
   for t in tasks {
@@ -1488,7 +1517,7 @@ async fn cached_root_ancestor_symlink_replacement_fails_closed() {
   assert_eq!(confined.read_text(&secret_url).await.unwrap(), "top-secret");
   std::fs::rename(dir.join("parent/child"), dir.join("relocated_child")).unwrap();
   symlink(dir.join("relocated_child"), dir.join("parent/child")).unwrap();
-  assert_err!(confined.read_bytes(&secret_url).await, InterceptDenied);
+  wait_until("ancestor child symlink -> InterceptDenied", || async { confined.read_bytes(&secret_url).await.is_err_and(|e| e.code == FsErrorCode::InterceptDenied) }).await;
   assert_err!(confined.stat(&secret_url).await, InterceptDenied);
   assert_err!(confined.readdir(&root_url).await, InterceptDenied);
   assert_err!(confined.write_file(&secret_url, "tampered").await, InterceptDenied);
@@ -1499,7 +1528,7 @@ async fn cached_root_ancestor_symlink_replacement_fails_closed() {
   assert_eq!(confined2.read_text(&data_url).await.unwrap(), "nested-ok");
   std::fs::rename(dir.join("top"), dir.join("relocated_top")).unwrap();
   symlink(dir.join("relocated_top"), dir.join("top")).unwrap();
-  assert_err!(confined2.read_bytes(&data_url).await, InterceptDenied);
+  wait_until("ancestor top symlink -> InterceptDenied", || async { confined2.read_bytes(&data_url).await.is_err_and(|e| e.code == FsErrorCode::InterceptDenied) }).await;
   assert_err!(confined2.stat(&data_url).await, InterceptDenied);
 
   dir.write("fparent/fchild/single.txt", "one");
@@ -1998,26 +2027,26 @@ async fn confined_root_cache_invalidation_and_concurrent_multi_root_hits() {
   base.write("parent/staging/data.txt", "v2-swapped");
   std::fs::rename(base.join("parent/root"), base.join("parent/root_old")).unwrap();
   std::fs::rename(base.join("parent/staging"), base.join("parent/root")).unwrap();
-  assert_eq!(cfs.read_text(base.url("parent/root/data.txt")).await.unwrap(), "v2-swapped");
+  wait_until("swapped root -> v2-swapped", || async { cfs.read_text(base.url("parent/root/data.txt")).await.ok().as_deref() == Some("v2-swapped") }).await;
 
   std::fs::remove_dir_all(base.join("parent/root")).unwrap();
-  assert_err!(cfs.stat(base.url("parent/root/data.txt")).await, NotFound);
+  wait_until("removed root -> NotFound", || async { cfs.stat(base.url("parent/root/data.txt")).await.is_err_and(|e| e.code == FsErrorCode::NotFound) }).await;
 
   #[cfg(unix)]
   {
     base.write("parent/root/data.txt", "v3");
-    assert_eq!(cfs.read_text(base.url("parent/root/data.txt")).await.unwrap(), "v3");
+    wait_until("recreated root -> v3", || async { cfs.read_text(base.url("parent/root/data.txt")).await.ok().as_deref() == Some("v3") }).await;
     std::fs::remove_dir_all(base.join("parent/root")).unwrap();
     base.symlink(outside.path(), "parent/root");
-    assert_err!(cfs.read_text(base.url("parent/root/data.txt")).await, InterceptDenied);
+    wait_until("root symlink -> InterceptDenied", || async { cfs.read_text(base.url("parent/root/data.txt")).await.is_err_and(|e| e.code == FsErrorCode::InterceptDenied) }).await;
     assert_err!(cfs.stat(base.url("parent/root/data.txt")).await, InterceptDenied);
 
     std::fs::remove_file(base.join("parent/root")).unwrap();
     base.write("parent/root/data.txt", "v4");
-    assert_eq!(cfs.read_text(base.url("parent/root/data.txt")).await.unwrap(), "v4");
+    wait_until("recreated root -> v4", || async { cfs.read_text(base.url("parent/root/data.txt")).await.ok().as_deref() == Some("v4") }).await;
     std::fs::rename(base.join("parent"), base.join("parent_moved")).unwrap();
     base.symlink(base.join("parent_moved"), "parent");
-    assert_err!(cfs.read_text(base.url("parent/root/data.txt")).await, InterceptDenied);
+    wait_until("parent symlink -> InterceptDenied", || async { cfs.read_text(base.url("parent/root/data.txt")).await.is_err_and(|e| e.code == FsErrorCode::InterceptDenied) }).await;
     assert_err!(cfs.stat(base.url("parent/root/data.txt")).await, InterceptDenied);
   }
 
@@ -3307,11 +3336,11 @@ async fn pinned_confined_local_fs_invalidates_on_root_and_ancestor_mutations() {
   parent.write("anc/staging/data.txt", "v2-rotated");
   std::fs::rename(&root_path, parent.join("anc/root_old")).unwrap();
   std::fs::rename(parent.join("anc/staging"), &root_path).unwrap();
-  assert_eq!(fs.read_text(&data_url).await.unwrap(), "v2-rotated");
+  wait_until("pinned rotated -> v2-rotated", || async { fs.read_text(&data_url).await.ok().as_deref() == Some("v2-rotated") }).await;
 
   // External deletion of confinement root fails closed with NotFound.
   std::fs::remove_dir_all(&root_path).unwrap();
-  assert_err!(fs.stat(&data_url).await, NotFound);
+  wait_until("pinned deleted -> NotFound", || async { fs.stat(&data_url).await.is_err_and(|e| e.code == FsErrorCode::NotFound) }).await;
   assert_err!(fs.read_text(&data_url).await, NotFound);
 
   // External symlink swap of root and ancestor directory both fail closed with InterceptDenied.
@@ -3321,7 +3350,7 @@ async fn pinned_confined_local_fs_invalidates_on_root_and_ancestor_mutations() {
     assert_eq!(fs.read_text(&data_url).await.unwrap(), "v3");
     std::fs::remove_dir_all(&root_path).unwrap();
     parent.symlink(outside.path(), "anc/root");
-    assert_err!(fs.stat(&data_url).await, InterceptDenied);
+    wait_until("pinned root symlink -> InterceptDenied", || async { fs.stat(&data_url).await.is_err_and(|e| e.code == FsErrorCode::InterceptDenied) }).await;
     assert_err!(fs.read_text(&data_url).await, InterceptDenied);
 
     std::fs::remove_file(&root_path).unwrap();
@@ -3329,7 +3358,7 @@ async fn pinned_confined_local_fs_invalidates_on_root_and_ancestor_mutations() {
     assert_eq!(fs.read_text(&data_url).await.unwrap(), "v4");
     std::fs::rename(parent.join("anc"), parent.join("anc_moved")).unwrap();
     parent.symlink(parent.join("anc_moved"), "anc");
-    assert_err!(fs.stat(&data_url).await, InterceptDenied);
+    wait_until("pinned anc symlink -> InterceptDenied", || async { fs.stat(&data_url).await.is_err_and(|e| e.code == FsErrorCode::InterceptDenied) }).await;
     assert_err!(fs.read_text(&data_url).await, InterceptDenied);
   }
 
@@ -3375,14 +3404,15 @@ async fn confined_root_handles_queue_overflow_burst_and_cleans_up_watches() {
     }
     std::fs::rename(&root, base.join("root_old")).unwrap();
     std::fs::rename(base.join("next"), &root).unwrap();
-    assert_eq!(fs.read_text(&target_url).await.unwrap(), "after");
+    wait_until("overflow burst rotate -> after", || async { fs.read_text(&target_url).await.ok().as_deref() == Some("after") }).await;
 
     #[cfg(unix)]
     {
       std::fs::remove_dir_all(&root).unwrap();
       std::os::unix::fs::symlink(outside.path(), &root).unwrap();
-      assert_err!(fs.read_text(base.url("root/secret.txt")).await, InterceptDenied);
-      assert_err!(fs.stat(base.url("root/secret.txt")).await, InterceptDenied);
+      let secret_url = base.url("root/secret.txt");
+      wait_until("overflow burst symlink -> InterceptDenied", || async { fs.read_text(&secret_url).await.is_err_and(|e| e.code == FsErrorCode::InterceptDenied) }).await;
+      assert_err!(fs.stat(&secret_url).await, InterceptDenied);
     }
   }
 }
@@ -3981,7 +4011,7 @@ async fn pinned_root_concurrent_cold_start_and_over_256_eviction_detects_root_sw
   let backup = base.join("pinned_bak");
   std::fs::rename(&pinned_dir, &backup).unwrap();
   std::os::unix::fs::symlink(&outside_dir, &pinned_dir).unwrap();
-  assert_err!(fs.read_text(&target).await, InterceptDenied, "swapped pinned root must be rejected after concurrent cold start");
+  wait_until("swapped pinned root after concurrent cold start", || async { fs.read_text(&target).await.is_err_and(|e| e.code == FsErrorCode::InterceptDenied) }).await;
 
   // 2. Inserting >256 sub-roots into RootCache must not evict or detach the active pinned root.
   let base2 = TestDir::new("pinned-over-256");
@@ -4006,7 +4036,8 @@ async fn pinned_root_concurrent_cold_start_and_over_256_eviction_detects_root_sw
   let backup2 = base2.join("pinned_bak");
   std::fs::rename(&pinned2, &backup2).unwrap();
   std::os::unix::fs::symlink(&outside2, &pinned2).unwrap();
-  assert_err!(fs2.read_text(base2.url("pinned/secret.txt")).await, InterceptDenied, "pinned root must remain watched and reject swap after >256 cache inserts");
+  let secret2 = base2.url("pinned/secret.txt");
+  wait_until("pinned root swap after >256 cache inserts", || async { fs2.read_text(&secret2).await.is_err_and(|e| e.code == FsErrorCode::InterceptDenied) }).await;
 }
 
 #[cfg(unix)]
@@ -4268,4 +4299,80 @@ fn is_temporary_file_handles_24_byte_utf8_boundaries_and_watcher_emit_event() {
   let recorded = seen.lock().expect("lock");
   assert_eq!(recorded.len(), 2);
   assert!(recorded.iter().all(|u| !u.as_str().ends_with(".TmP")));
+}
+
+#[tokio::test]
+async fn local_write_and_write_bytes_return_version_and_chain_if_match() {
+  use cordis_fs::{WriteSource, bytes_stream};
+
+  let dir = TestDir::new("local-write-versions");
+  let conf_url = dir.url("");
+
+  for (label, fs) in [("unconfined", local_fs()), ("confined", confined_local_fs(&conf_url, FsPermissionSet::ALL))] {
+    for (mode, atomic) in [("non-atomic", false), ("atomic", true)] {
+      // 1. write_bytes returns version matching stat().version and chains if_match.
+      let u_bytes = dir.url(&format!("{label}_{mode}_bytes.txt"));
+      let r1 = fs.write_file_with(&u_bytes, b"v1".to_vec(), WriteOptions { atomic, ..Default::default() }).await.unwrap();
+      let v1 = r1.version.expect("write_bytes must return a version token");
+      assert_eq!(fs.stat(&u_bytes).await.unwrap().version.as_deref(), Some(v1.as_str()), "{label}/{mode} write_bytes version mismatch");
+
+      let r2 = fs.write_file_with(&u_bytes, b"v2-longer".to_vec(), WriteOptions { atomic, if_match: Some(v1.clone()), ..Default::default() }).await.unwrap();
+      let v2 = r2.version.expect("chained write_bytes must return updated version");
+      assert_eq!(fs.stat(&u_bytes).await.unwrap().version.as_deref(), Some(v2.as_str()));
+      assert_ne!(v1, v2);
+
+      let stale = fs.write_file_with(&u_bytes, b"v3".to_vec(), WriteOptions { atomic, if_match: Some(v1), ..Default::default() }).await.unwrap_err();
+      assert_eq!(stale.code, FsErrorCode::VersionMismatch, "{label}/{mode} stale write_bytes if_match should fail");
+
+      // 2. streaming write returns version matching stat().version and chains if_match.
+      let u_stream = dir.url(&format!("{label}_{mode}_stream.txt"));
+      let sr1 = fs.write_file_with(&u_stream, WriteSource::Stream(bytes_stream(b"s1".to_vec())), WriteOptions { atomic, ..Default::default() }).await.unwrap();
+      let sv1 = sr1.version.expect("streaming write must return a version token");
+      assert_eq!(fs.stat(&u_stream).await.unwrap().version.as_deref(), Some(sv1.as_str()), "{label}/{mode} stream write version mismatch");
+
+      let sr2 = fs.write_file_with(&u_stream, WriteSource::Stream(bytes_stream(b"s2-longer".to_vec())), WriteOptions { atomic, if_match: Some(sv1.clone()), ..Default::default() }).await.unwrap();
+      let sv2 = sr2.version.expect("chained streaming write must return updated version");
+      assert_eq!(fs.stat(&u_stream).await.unwrap().version.as_deref(), Some(sv2.as_str()));
+      assert_ne!(sv1, sv2);
+
+      let stale_s = fs.write_file_with(&u_stream, WriteSource::Stream(bytes_stream(b"s3".to_vec())), WriteOptions { atomic, if_match: Some(sv1), ..Default::default() }).await.unwrap_err();
+      assert_eq!(stale_s.code, FsErrorCode::VersionMismatch, "{label}/{mode} stale stream write if_match should fail");
+    }
+  }
+}
+
+#[tokio::test]
+async fn local_temp_file_builder_suffix_permissions_and_keep() {
+  use cordis_fs::TempFileBuilder;
+
+  let dir = TestDir::new("local-temp-builder");
+  let fs = local_fs();
+  let base_url = dir.url("");
+
+  // 1. Temp file with suffix + custom Unix permissions + default cleanup.
+  let tf = fs.temp_file_with(&base_url, &TempFileBuilder::new().prefix("app-").suffix(".toml").rand_bytes(6).permissions(0o640)).await.unwrap();
+  let tf_url = tf.url().clone();
+  let tf_path = tf_url.to_file_path().unwrap();
+  assert!(tf_path.file_name().unwrap().to_str().unwrap().ends_with(".toml"));
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = std::fs::symlink_metadata(&tf_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o640, "expected custom file mode 0o640, got {mode:#o}");
+  }
+  tf.close().await.unwrap();
+  assert!(!tf_path.exists());
+
+  // 2. Temp dir with suffix + custom Unix permissions + keep(true).
+  let td = fs.temp_dir_with(&base_url, &TempFileBuilder::new().prefix("work-").suffix(".tmpd").permissions(0o750).keep(true)).await.unwrap();
+  let td_path = td.url().to_file_path().unwrap();
+  assert!(td_path.file_name().unwrap().to_str().unwrap().ends_with(".tmpd"));
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = std::fs::symlink_metadata(&td_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o750, "expected custom dir mode 0o750, got {mode:#o}");
+  }
+  drop(td);
+  assert!(td_path.exists(), "keep(true) must preserve local temp dir on drop");
 }

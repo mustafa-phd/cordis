@@ -23,13 +23,9 @@ pub(in crate::local) use cordis_integrity::fs_confinement::CapDir;
 #[cfg(unix)]
 pub(in crate::local) use cordis_integrity::fs_confinement::CapMetadataExt;
 use cordis_integrity::fs_confinement::open_dir_step;
-#[cfg(not(target_os = "linux"))]
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher, event::ModifyKind};
 #[cfg(target_os = "linux")]
-use rustix::{
-  fs::inotify::{self, CreateFlags as InotifyCreateFlags, ReadFlags as InotifyReadFlags, WatchFlags as InotifyWatchFlags},
-  io::Errno,
-};
+use std::ffi::CStr;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
@@ -45,8 +41,6 @@ use std::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
   },
 };
-#[cfg(target_os = "linux")]
-use std::{ffi::CStr, os::fd::OwnedFd, os::unix::ffi::OsStrExt};
 use url::Url;
 
 const MAX_LINKS: usize = 40;
@@ -60,7 +54,7 @@ pub use nofollow::{
 };
 pub(in crate::local) use target::{CapHandle, ConfinedRoot, FileRootIdentity, Target, reopen_rel_dir, resolve_realpath_sync, resolve_rel_in_dir};
 pub(in crate::local) use watch_cache::RootCache;
-use watch_cache::{RootWatchGuard, RootWatchHub, WATCH_ACTIVE, WATCH_DIRTY, WATCH_EVICTED, collect_watch_paths, mark_watch_detached, mark_watch_evicted};
+use watch_cache::{RootWatchGuard, RootWatchHub, WATCH_ACTIVE, WATCH_DETACHED, WATCH_DIRTY, WATCH_EVICTED, collect_watch_paths, mark_watch_detached, mark_watch_evicted};
 
 pub(in crate::local) fn clean_rel_cow<'a>(root: &Path, path: &'a Path, url: &Url) -> FsResult<Cow<'a, Path>> {
   let stripped = path.strip_prefix(root).map_err(|_| denied(url, "escapes confinement"))?;
@@ -172,7 +166,6 @@ pub(in crate::local) struct ConfinedDir {
   referenced: AtomicBool,
   dev_ino: (u64, u64),
   watch_state: Arc<AtomicU64>,
-  watch_hub: Option<Arc<RootWatchHub>>,
   watch: Mutex<Option<RootWatchGuard>>,
 }
 impl std::fmt::Debug for ConfinedDir {
@@ -210,24 +203,11 @@ impl ConfinedDir {
     let (has_distinct_canon, canon_root_url) = (entry_root != canon_root, Url::from_directory_path(&canon_root).ok());
     let watch_state = Arc::new(AtomicU64::new(0));
     let guard = hub.and_then(|h| h.register(collect_watch_paths(&entry_root, &canon_root, has_distinct_canon), &watch_state));
-    let watch_hub = guard.as_ref().map(|g| Arc::clone(&g.hub));
     if guard.is_some() {
       ensure(dir_is_live(&dir, &entry_root, &canon_root, has_distinct_canon, dev_ino), || denied(url, "confinement root changed"))?;
-      let _ = watch_state.try_update(Ordering::AcqRel, Ordering::Acquire, |s| Some(s | WATCH_ACTIVE));
+      let _ = watch_state.try_update(Ordering::AcqRel, Ordering::Acquire, |s| ((s & (WATCH_DETACHED | WATCH_EVICTED)) == 0).then_some(s | WATCH_ACTIVE));
     }
-    Ok(Self {
-      root: root.to_path_buf(),
-      entry_root,
-      canon_root,
-      canon_root_url,
-      has_distinct_canon,
-      dir,
-      referenced: AtomicBool::new(false),
-      dev_ino,
-      watch_state,
-      watch_hub,
-      watch: Mutex::new(guard),
-    })
+    Ok(Self { root: root.to_path_buf(), entry_root, canon_root, canon_root_url, has_distinct_canon, dir, referenced: AtomicBool::new(false), dev_ino, watch_state, watch: Mutex::new(guard) })
   }
   pub(in crate::local) fn join_canon_url(&self, rel: &Path, dir: bool, orig: &Url) -> FsResult<Url> {
     join_rel_to_url(self.canon_root_url.as_ref(), &self.canon_root, rel, dir, orig)
@@ -238,15 +218,12 @@ impl ConfinedDir {
   }
   #[inline]
   pub(in crate::local) fn is_still_valid(&self) -> bool {
-    if let Some(ref hub) = self.watch_hub {
-      hub.poll_pending();
-    }
     let snap = self.watch_state.load(Ordering::Acquire);
-    if (snap & (WATCH_ACTIVE | WATCH_DIRTY | WATCH_EVICTED)) == WATCH_ACTIVE {
+    if (snap & (WATCH_ACTIVE | WATCH_DIRTY | WATCH_DETACHED | WATCH_EVICTED)) == WATCH_ACTIVE {
       return true;
     }
     let live = dir_is_live(&self.dir, &self.entry_root, &self.canon_root, self.has_distinct_canon, self.dev_ino);
-    if live && (snap & (WATCH_ACTIVE | WATCH_EVICTED)) == WATCH_ACTIVE {
+    if live && (snap & (WATCH_ACTIVE | WATCH_DETACHED | WATCH_EVICTED)) == WATCH_ACTIVE {
       let _ = self.watch_state.compare_exchange(snap, snap & !WATCH_DIRTY, Ordering::AcqRel, Ordering::Acquire);
     }
     live

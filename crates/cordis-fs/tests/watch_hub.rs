@@ -895,3 +895,83 @@ async fn async_watch_error_callback_can_immediately_reacquire_quota_slot() {
   #[cfg(target_os = "linux")]
   wait_for_watcher_threads(0).await;
 }
+
+#[tokio::test]
+async fn disposed_pending_watcher_does_not_leak_os_watches_or_emit_stale_events() {
+  use cordis_fs::FsProvider;
+  let _guard = HUB_TEST_LOCK.lock().await;
+  #[cfg(target_os = "linux")]
+  wait_for_watcher_threads(0).await;
+  #[cfg(target_os = "linux")]
+  let baseline_watches = count_inotify_watches();
+
+  let pause_dir = TempDir::new_canonical("fs-hub-pending-dispose-pause");
+  let pending_dir = TempDir::new_canonical("fs-hub-pending-dispose-target");
+  let remount_old = TempDir::new_canonical("fs-hub-pending-remount-old");
+  let remount_new = TempDir::new_canonical("fs-hub-pending-remount-new");
+  let fs = Fs::new();
+  let local = Arc::new(LocalFs::new());
+  let _m = fs.mount("file:///", Arc::clone(&local) as Arc<dyn FsProvider>).unwrap();
+
+  let (paused_tx, paused_rx) = oneshot::channel();
+  let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel::<()>(1);
+  let paused_tx = std::sync::Mutex::new(Some(paused_tx));
+  let resume_rx = std::sync::Mutex::new(Some(resume_rx));
+
+  let pauser = WatchHarness::start(
+    &fs,
+    &dir_url(&pause_dir, ""),
+    WatchOptions {
+      debounce_ms: Some(10),
+      filter: Some(WatchFilter::Predicate(Arc::new(move |rel, _| {
+        if rel.ends_with("pause.txt")
+          && let Some(tx) = paused_tx.lock().unwrap().take()
+        {
+          let _ = tx.send(());
+          if let Some(rx) = resume_rx.lock().unwrap().take() {
+            let _ = rx.recv();
+          }
+        }
+        true
+      }))),
+      recursive: false,
+    },
+  )
+  .await;
+
+  pause_dir.write_file("pause.txt", "1");
+  tokio::time::timeout(Duration::from_secs(3), paused_rx).await.expect("pauser did not trigger").unwrap();
+
+  // Case 1: Register and immediately dispose a pending watcher while HubWorker is paused.
+  let pending = fs.watch_with(dir_url(&pending_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).unwrap();
+  pending.dispose();
+
+  // Case 2: Mount a live Watcher onto remount_old, release that mount while still pending, and keep the Watcher alive.
+  let live_w = Arc::new(Watcher::new(dir_url(&remount_old, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }));
+  let stale_events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+  let stale_cb = Arc::clone(&stale_events);
+  let _unsub = live_w.on_event(move |ev| stale_cb.lock().unwrap().push(ev.url.to_string()));
+  let release_old = local.watch(Arc::clone(&live_w)).unwrap();
+  release_old();
+
+  // Resume HubWorker so it drains pending_registers and pending_removals.
+  let _ = resume_tx.send(());
+
+  // Wait for a fresh watcher on remount_new to become ready, ensuring the hub processed the queued controls.
+  let mut sentinel = WatchHarness::start(&fs, &dir_url(&remount_new, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+  pending_dir.write_file("ghost.txt", "no-watch");
+  remount_old.write_file("stale.txt", "no-event");
+  remount_new.write_file("sync.txt", "ok");
+  sentinel.expect(WatchEventKind::Create, "/sync.txt").await;
+
+  assert!(stale_events.lock().unwrap().is_empty(), "released pending mount emitted stale events: {:?}", *stale_events.lock().unwrap());
+  live_w.dispose();
+  sentinel.dispose();
+  pauser.dispose();
+
+  #[cfg(target_os = "linux")]
+  {
+    wait_for_watcher_threads(0).await;
+    assert_eq!(count_inotify_watches(), baseline_watches, "disposed pending watchers leaked zombie OS inotify watches");
+  }
+}

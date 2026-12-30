@@ -35,7 +35,7 @@ impl ConfinedRoot {
   }
   pub(in crate::local) fn refresh(&mut self, url: &Url) -> FsResult<()> {
     match self {
-      Self::Dir(vd) if !vd.is_still_valid() => *vd = Arc::new(ConfinedDir::open(&vd.root, url, Op::Other)?),
+      Self::Dir(vd) if !vd.is_live_now() => *vd = Arc::new(ConfinedDir::open(&vd.root, url, Op::Other)?),
       Self::File { identity, dir, name } if !identity.is_still_valid(dir, name) => *self = Self::open(&identity.root.clone(), None, url, Op::Other, false)?,
       _ => {}
     }

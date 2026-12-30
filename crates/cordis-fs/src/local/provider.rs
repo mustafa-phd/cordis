@@ -167,21 +167,29 @@ impl LocalFs {
     let ctx = self.effective_ctx(ctx);
     let follow = opts.follow;
     if inline_ok && urls.len() <= INLINE_BATCH_MAX {
-      let opened = ctx.primary_root().map(|rp| (rp, ConfinedRoot::open(rp, Some(&self.roots), &urls[0], Op::Other, false)));
-      let mut batch_parent = None;
-      return inline_fut(urls.iter().map(|u| f(u, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow, &mut batch_parent)).collect());
+      return inline_fut(eval_batch(urls, &ctx, &self.roots, follow, &f));
     }
     let (urls, roots, len) = (urls.to_vec(), Arc::clone(&self.roots), urls.len());
-    Box::pin(async move {
-      spawn_fs(move || {
-        let opened = ctx.primary_root().map(|rp| (rp, ConfinedRoot::open(rp, Some(&roots), &urls[0], Op::Other, false)));
-        let mut batch_parent = None;
-        Ok(urls.iter().map(|u| f(u, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow, &mut batch_parent)).collect())
-      })
-      .await
-      .unwrap_or_else(|e| (0..len).map(|_| Err(e.clone())).collect())
-    })
+    Box::pin(async move { spawn_fs(move || Ok(eval_batch(&urls, &ctx, &roots, follow, &f))).await.unwrap_or_else(|e| (0..len).map(|_| Err(e.clone())).collect()) })
   }
+}
+
+fn eval_batch<T>(
+  urls: &[Url], ctx: &OpContext, roots: &RootCache, follow: bool, f: &impl Fn(&Url, Option<(&Path, Result<&ConfinedRoot, &FsError>)>, bool, &mut Option<(PathBuf, CapDir)>) -> FsResult<T>,
+) -> Vec<FsResult<T>> {
+  let opened = ctx.primary_root().map(|rp| (rp, ConfinedRoot::open(rp, Some(roots), &urls[0], Op::Other, false)));
+  let mut batch_parent = None;
+  urls.iter().map(|u| f(u, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow, &mut batch_parent)).collect()
+}
+
+fn read_initial_chunk(mut sf: std::fs::File, meta_len: u64, start: u64, rem: Option<u64>, max_read_bytes: Option<u64>, ver: Option<String>, url: Url) -> FsResult<ReadResult> {
+  (start > 0).then(|| sf.seek(SeekFrom::Start(start))).transpose().map_err(|e| io_err(e, &url, Op::Read))?;
+  let to_read = initial_read_len(meta_len, start, rem).min(max_probe_for(max_read_bytes));
+  let buf = read_chunk_std(&mut sf, to_read, &url)?;
+  check_read_limit(buf.len() as u64, max_read_bytes, &url)?;
+  let (n, rem_after) = (buf.len(), rem.map(|r| r.saturating_sub(buf.len() as u64)));
+  let stream = if n == to_read && rem_after != Some(0) { stream_from_file(sf, Some(buf), rem_after, max_read_bytes.map(|m| (n as u64, m)), url) } else { crate::bytes_stream(buf) };
+  Ok(ReadResult { stream, version: ver })
 }
 
 fn remove_local_sync(e: &Path, t: bool, ctx: &OpContext, r: &RootCache, u: &Url, recursive: bool) -> FsResult<()> {
@@ -276,7 +284,7 @@ impl FsProvider for LocalFs {
       assert_file(t, &url)?;
       open_local(&to_entry(&p), ctx.primary_root(), Some(&self.roots), &url, Op::Read, SafeOpenOptions::read_only(), im.as_deref())
     })();
-    let (mut sf, meta) = match opened {
+    let (sf, meta) = match opened {
       Ok(pair) => pair,
       Err(e) => return ready_fut(Err(e)),
     };
@@ -291,35 +299,9 @@ impl FsProvider for LocalFs {
     }
     let meta_len = meta.len();
     if effective <= INLINE_READ_MAX {
-      let res = (|| -> FsResult<ReadResult> {
-        (start > 0).then(|| sf.seek(SeekFrom::Start(start))).transpose().map_err(|e| io_err(e, &url, Op::Read))?;
-        let to_read = initial_read_len(meta_len, start, rem).min(max_probe_for(max_read_bytes));
-        let buf = read_chunk_std(&mut sf, to_read, &url)?;
-        check_read_limit(buf.len() as u64, max_read_bytes, &url)?;
-        let (n, rem_after) = (buf.len(), rem.map(|r| r.saturating_sub(buf.len() as u64)));
-        if n == to_read && rem_after != Some(0) {
-          let read_so_far = n as u64;
-          Ok(ReadResult { stream: stream_from_file(sf, Some(buf), rem_after, max_read_bytes.map(|m| (read_so_far, m)), url), version: ver })
-        } else {
-          Ok(ReadResult { stream: crate::bytes_stream(buf), version: ver })
-        }
-      })();
-      return inline_fut(res);
+      return inline_fut(read_initial_chunk(sf, meta_len, start, rem, max_read_bytes, ver, url));
     }
-    Box::pin(async move {
-      let (first, cont, url) = spawn_fs(move || {
-        (start > 0).then(|| sf.seek(SeekFrom::Start(start))).transpose().map_err(|e| io_err(e, &url, Op::Read))?;
-        let to_read = initial_read_len(meta_len, start, rem).min(max_probe_for(max_read_bytes));
-        let buf = read_chunk_std(&mut sf, to_read, &url)?;
-        check_read_limit(buf.len() as u64, max_read_bytes, &url)?;
-        let (n, rem_after) = (buf.len(), rem.map(|r| r.saturating_sub(buf.len() as u64)));
-        Ok((buf, (n == to_read && rem_after != Some(0)).then_some((sf, rem_after)), url))
-      })
-      .await?;
-      let Some((sf, rem)) = cont else { return Ok(ReadResult { stream: crate::bytes_stream(first), version: ver }) };
-      let read_so_far = first.len() as u64;
-      Ok(ReadResult { stream: stream_from_file(sf, Some(first), rem, max_read_bytes.map(|m| (read_so_far, m)), url), version: ver })
-    })
+    Box::pin(async move { spawn_fs(move || read_initial_chunk(sf, meta_len, start, rem, max_read_bytes, ver, url)).await })
   }
   fn write_bytes(&self, url: Url, data: Vec<u8>, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
     if let Err(e) = validate_write_opts(&opts, &url) {
@@ -330,25 +312,27 @@ impl FsProvider for LocalFs {
       assert_file(t, &url)?;
       if opts.atomic {
         let (gf, target) = open_atomic_temp(&p, ctx.primary_root(), Some(&roots), &url, &opts)?;
-        commit_atomic_temp(gf, &data, target, &url, &opts)?;
-        return Ok(WriteResult::default());
+        let version = commit_atomic_temp(gf, &data, target, &url, &opts)?;
+        return Ok(WriteResult { version });
       }
       let (mut file, created, orig_len) = open_for_write(&p, ctx.primary_root(), Some(&roots), &url, &opts, false)?;
-      let res = (|| -> std::io::Result<()> {
+      let res = (|| -> std::io::Result<Option<String>> {
         (!data.is_empty()).then(|| file.write_all(&data)).transpose()?;
         (!opts.append && (data.len() as u64) < orig_len).then(|| file.set_len(data.len() as u64)).transpose()?;
         opts.sync.then(|| file.sync_all()).transpose()?;
-        Ok(())
+        Ok(file.metadata().ok().map(|m| to_version(&m)))
       })()
       .map_err(|e| io_err(e, &url, Op::Mut));
-      if let Err(e) = res {
-        drop(file);
-        if let Some(di) = created {
-          unlink_if_inode(&p, ctx.primary_root(), Some(&roots), di, &url);
+      match res {
+        Ok(version) => Ok(WriteResult { version }),
+        Err(e) => {
+          drop(file);
+          if let Some(di) = created {
+            unlink_if_inode(&p, ctx.primary_root(), Some(&roots), di, &url);
+          }
+          Err(e)
         }
-        return Err(e);
       }
-      Ok(WriteResult::default())
     })
   }
   fn write(&self, url: Url, body: ByteStream, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
@@ -364,24 +348,30 @@ impl FsProvider for LocalFs {
         let (op_u, o_opts) = (Arc::clone(&u_arc), opts.clone());
         let (gf, target) = spawn_fs(move || open_atomic_temp(&p, ctx.primary_root(), Some(&roots), &op_u, &o_opts)).await?;
         let (gf, pending) = stream_write_chunks(gf, body, &u_arc, target.is_conf(), false, |f, b| f.file.write_all(b)).await?;
-        return spawn_fs(move || commit_atomic_temp(gf, &pending, target, &u_arc, &opts)).await.map(|()| WriteResult::default());
+        return spawn_fs(move || commit_atomic_temp(gf, &pending, target, &u_arc, &opts)).await.map(|version| WriteResult { version });
       }
       let (op_p, op_u, o_ctx, o_rs, o_opts) = (p.clone(), Arc::clone(&u_arc), ctx.clone(), Arc::clone(&roots), opts.clone());
       let (sf, created, _) = spawn_fs(move || open_for_write(&op_p, o_ctx.primary_root(), Some(&o_rs), &op_u, &o_opts, true)).await?;
       let res = match stream_write_chunks(sf, body, &u_arc, false, opts.exclusive, |f, b| f.write_all(b)).await {
         Ok((mut f, pending)) => {
           let (u, sync) = (Arc::clone(&u_arc), opts.sync);
-          spawn_fs(move || flush_file(&mut f, &pending, sync).map_err(|e| io_err(e, &u, Op::Mut))).await
+          spawn_fs(move || {
+            flush_file(&mut f, &pending, sync).map_err(|e| io_err(e, &u, Op::Mut))?;
+            Ok(f.metadata().ok().map(|m| to_version(&m)))
+          })
+          .await
         }
         Err(e) => Err(e),
       };
-      if let Err(err) = res {
-        if let Some(di) = created {
-          let _ = tokio::task::spawn_blocking(move || unlink_if_inode(&p, ctx.primary_root(), Some(&roots), di, &u_arc)).await;
+      match res {
+        Ok(version) => Ok(WriteResult { version }),
+        Err(err) => {
+          if let Some(di) = created {
+            let _ = tokio::task::spawn_blocking(move || unlink_if_inode(&p, ctx.primary_root(), Some(&roots), di, &u_arc)).await;
+          }
+          Err(err)
         }
-        return Err(err);
       }
-      Ok(WriteResult::default())
     })
   }
   fn set_permissions(&self, url: Url, mode: u32, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {

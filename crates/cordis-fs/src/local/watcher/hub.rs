@@ -111,10 +111,6 @@ impl HubWorker {
   }
 
   fn drain_control(&mut self) {
-    let rems = std::mem::take(&mut *lock(&self.pending_removals));
-    for id in rems {
-      self.remove_subscriber(id);
-    }
     let regs = std::mem::take(&mut *lock(&self.pending_registers));
     for mut sub in regs {
       if self.shutdown.load(Ordering::Acquire) {
@@ -135,7 +131,7 @@ impl HubWorker {
         sub.queue_seed(sub.root.clone(), 0);
         sub.seed_slice(&w, &self.shutdown, SEED_SLICE_DIRS);
       }
-      if self.shutdown.load(Ordering::Acquire) || w.is_closed() {
+      if self.shutdown.load(Ordering::Acquire) || w.is_closed() || sub.hub_released.load(Ordering::Acquire) {
         let root = sub.root.clone();
         LocalWatchHub::release_active(sub.hub_epoch, &sub.hub_released);
         drop(sub);
@@ -149,6 +145,10 @@ impl HubWorker {
         self.seeding_ids.push_back(id);
       }
       w.emit_ready();
+    }
+    let rems = std::mem::take(&mut *lock(&self.pending_removals));
+    for id in rems {
+      self.remove_subscriber(id);
     }
   }
 

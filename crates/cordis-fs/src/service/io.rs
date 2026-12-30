@@ -1,29 +1,30 @@
 use super::*;
 
 impl Fs {
-  async fn create_temp_entry(
-    &self, prefix: impl Into<PathInput>, op: &str, chk: fn(SupportedOps) -> bool, trailing_slash: bool, require_exclusive: bool,
-    create: impl for<'a> Fn(&'a dyn FsProvider, Url, &'a OpContext) -> BoxFuture<'a, FsResult<()>>,
-  ) -> FsResult<Url> {
-    let pu = self.resolve(prefix)?;
-    ensure(is_hierarchical(&pu), || inv_path(&pu, format!("non-hierarchical {pu}")))?;
-    let (parent, leaf) = temp::split_temp_prefix(pu)?;
+  async fn create_temp_entry_in(&self, parent: Url, (prefix, suffix, rand_bytes): (&str, &str, usize), op: &str, is_dir: bool, mode: u32) -> FsResult<Url> {
+    let chk: fn(SupportedOps) -> bool = if is_dir { |o| o.mkdir } else { |o| o.write };
     let (m, mut rp, _) = self.prep_confined(&parent, FsPermissionSet::WRITE, chk, op, true).await?;
-    if require_exclusive {
+    if !is_dir {
       ensure(m.provider.capabilities().exclusive, || not_sup(&parent, "exclusive write not supported"))?;
     }
     ensure_trailing_slash(&mut rp);
+    let attempts = if rand_bytes == 0 { 1 } else { ATOMIC_TEMP_ATTEMPTS };
     retry_async(
-      ATOMIC_TEMP_ATTEMPTS,
+      attempts,
       || {
-        let (parent, rp, leaf, m, create) = (&parent, &rp, &leaf, &m, &create);
+        let (parent, rp, m) = (&parent, &rp, &m);
         async move {
-          let seg = format!("{leaf}{}", &next_temp_name("")[8..20]);
-          let cand_req = append_encoded_segments(parent, std::slice::from_ref(&seg), trailing_slash);
+          let seg = format!("{prefix}{}{suffix}", next_temp_hex(rand_bytes));
+          let cand_req = append_encoded_segments(parent, std::slice::from_ref(&seg), is_dir);
           self.check_policy(&cand_req, FsPermissionSet::WRITE, op).map_err(|e| (e, false))?;
-          let cand = append_encoded_segments(rp, std::slice::from_ref(&seg), trailing_slash);
+          let cand = append_encoded_segments(rp, std::slice::from_ref(&seg), is_dir);
           let ctx = op_ctx(conf_root(self.policy.as_deref(), &cand, &cand_req, FsPermissionSet::WRITE, op).map_err(|e| (e, false))?);
-          create(m.provider.as_ref(), cand.clone(), &ctx).await.map(|()| cand).map_err(|e| {
+          let res = if is_dir {
+            m.provider.mkdir_with_mode(cand.clone(), false, Some(mode), &ctx).await
+          } else {
+            m.provider.write_bytes(cand.clone(), Vec::new(), WriteOptions { exclusive: true, mode: Some(mode), ..Default::default() }, &ctx).await.map(|_| ())
+          };
+          res.map(|()| cand).map_err(|e| {
             let r = e.code == FsErrorCode::AlreadyExists;
             (self.redact_err(e, &cand_req, FsPermissionSet::WRITE, op), r)
           })
@@ -33,12 +34,27 @@ impl Fs {
     )
     .await
   }
+  async fn create_temp_entry(&self, prefix: impl Into<PathInput>, op: &str, is_dir: bool, mode: u32) -> FsResult<Url> {
+    let pu = self.resolve(prefix)?;
+    ensure(is_hierarchical(&pu), || inv_path(&pu, format!("non-hierarchical {pu}")))?;
+    let (parent, leaf) = temp::split_temp_prefix(pu)?;
+    self.create_temp_entry_in(parent, (&leaf, "", temp::DEFAULT_TEMP_RAND_BYTES), op, is_dir, mode).await
+  }
   pub async fn mkdtemp(&self, prefix: impl Into<PathInput>) -> FsResult<Url> {
-    self.create_temp_entry(prefix, "mkdtemp", |o| o.mkdir, true, false, |p, u, c| p.mkdir_with_mode(u, false, Some(0o700), c)).await
+    self.create_temp_entry(prefix, "mkdtemp", true, 0o700).await
   }
   pub async fn temp_dir(&self, prefix: impl Into<PathInput>) -> FsResult<TempDir> {
     let url = self.mkdtemp(prefix).await?;
-    match TempDir::from_created(self.clone(), url.clone()) {
+    self.finish_temp_dir(url, true).await
+  }
+  pub async fn temp_dir_with(&self, dir: impl Into<PathInput>, builder: &TempFileBuilder) -> FsResult<TempDir> {
+    let parent = self.resolve_dir(dir)?;
+    builder.validate(&parent)?;
+    let url = self.create_temp_entry_in(parent, (&builder.prefix, &builder.suffix, builder.rand_bytes), "temp_dir", true, builder.mode.unwrap_or(0o700)).await?;
+    self.finish_temp_dir(url, builder.cleanup).await
+  }
+  async fn finish_temp_dir(&self, url: Url, armed: bool) -> FsResult<TempDir> {
+    match TempDir::from_created(self.clone(), url.clone(), armed) {
       Ok(td) => Ok(td),
       Err(err) => {
         let _ = self.remove_with(&url, RemoveOptions { recursive: true, force: true }).await;
@@ -47,17 +63,14 @@ impl Fs {
     }
   }
   pub async fn temp_file(&self, prefix: impl Into<PathInput>) -> FsResult<TempFile> {
-    let url = self
-      .create_temp_entry(
-        prefix,
-        "temp_file",
-        |o| o.write,
-        false,
-        true,
-        |p, u, c| Box::pin(async move { p.write_bytes(u, Vec::new(), WriteOptions { exclusive: true, mode: Some(0o600), ..Default::default() }, c).await.map(|_| ()) }),
-      )
-      .await?;
-    Ok(TempFile::from_created(self.clone(), url))
+    let url = self.create_temp_entry(prefix, "temp_file", false, 0o600).await?;
+    Ok(TempFile::from_created(self.clone(), url, true))
+  }
+  pub async fn temp_file_with(&self, dir: impl Into<PathInput>, builder: &TempFileBuilder) -> FsResult<TempFile> {
+    let parent = self.resolve_dir(dir)?;
+    builder.validate(&parent)?;
+    let url = self.create_temp_entry_in(parent, (&builder.prefix, &builder.suffix, builder.rand_bytes), "temp_file", false, builder.mode.unwrap_or(0o600)).await?;
+    Ok(TempFile::from_created(self.clone(), url, builder.cleanup))
   }
   pub(super) fn remove_best_effort_sync(&self, url: &Url, recursive: bool) {
     #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]

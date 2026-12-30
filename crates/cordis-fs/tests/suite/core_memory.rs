@@ -2925,3 +2925,62 @@ async fn walk_continues_on_nonfatal_errors_in_memory_and_fs_backend() {
   assert!(!mem_errs.is_empty(), "expected symlink loop errors");
   assert!(mem_ok.contains(&"z_good/ok.txt"), "expected sibling entry after non-fatal errors, got {mem_ok:?}");
 }
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn temp_file_builder_prefix_suffix_rand_bytes_cleanup_and_validation() {
+  use cordis_fs::TempFileBuilder;
+
+  let fs = mounted_mem();
+  fs.mkdir_all("memory:///tmp").await.unwrap();
+
+  // 1. Custom prefix, suffix, and rand_bytes via Fs::temp_file_with and TempFileBuilder::create_in.
+  let tf = fs.temp_file_with("memory:///tmp", &TempFileBuilder::new().prefix("cfg-").suffix(".json").rand_bytes(8)).await.unwrap();
+  let name = tf.url().path_segments().unwrap().next_back().unwrap().to_owned();
+  assert!(name.starts_with("cfg-") && name.ends_with(".json"), "unexpected name: {name}");
+  assert_eq!(name.len(), "cfg-".len() + 16 + ".json".len());
+  let tf_url = tf.url().clone();
+  assert!(fs.exists(&tf_url).await.unwrap());
+  tf.close().await.unwrap();
+  assert!(!fs.exists(&tf_url).await.unwrap(), "default cleanup(true) must remove temp file on close");
+
+  // 2. keep(true) / cleanup(false) leaves temp file and temp dir intact on drop.
+  let kept_file = TempFileBuilder::new().prefix("keep-").suffix(".txt").rand_bytes(4).keep(true).create_in(&fs, "memory:///tmp").await.unwrap();
+  let kept_file_url = kept_file.url().clone();
+  drop(kept_file);
+  assert!(fs.exists(&kept_file_url).await.unwrap(), "keep(true) must preserve temp file on drop");
+
+  let kept_dir = TempFileBuilder::new().prefix("dir-").suffix(".d").rand_bytes(4).cleanup(false).create_dir_in(&fs, "memory:///tmp").await.unwrap();
+  let kept_dir_url = kept_dir.url().clone();
+  let dir_name = kept_dir_url.path().trim_end_matches('/').rsplit('/').next().unwrap().to_owned();
+  assert!(dir_name.starts_with("dir-") && dir_name.ends_with(".d"), "unexpected dir name: {dir_name}");
+  drop(kept_dir);
+  assert!(fs.exists(&kept_dir_url).await.unwrap(), "cleanup(false) must preserve temp dir on drop");
+
+  // 3. TempDir::temp_file_with and TempDir::temp_dir_with inherit scoped dir + deterministic rand_bytes(0).
+  let td = fs.temp_dir_with("memory:///tmp", &TempFileBuilder::new().prefix("scope-")).await.unwrap();
+  let det_file = td.temp_file_with(&TempFileBuilder::new().prefix("exact").suffix(".bin").rand_bytes(0)).await.unwrap();
+  assert!(det_file.url().as_str().ends_with("/exact.bin"), "unexpected deterministic file URL: {}", det_file.url());
+  let det_dir = td.temp_dir_with(&TempFileBuilder::new().prefix("sub").suffix(".dir").rand_bytes(0)).await.unwrap();
+  assert!(det_dir.url().as_str().ends_with("/sub.dir/"), "unexpected deterministic dir URL: {}", det_dir.url());
+  det_file.close().await.unwrap();
+  det_dir.close().await.unwrap();
+  td.close().await.unwrap();
+
+  // 4. Validation rejects path separators, NUL bytes, excessive rand_bytes, and empty/dot deterministic names.
+  for bad in [
+    TempFileBuilder::new().prefix("a/b"),
+    TempFileBuilder::new().prefix("a\\b"),
+    TempFileBuilder::new().prefix("a\0b"),
+    TempFileBuilder::new().suffix(".txt/bad"),
+    TempFileBuilder::new().suffix(".txt\\bad"),
+    TempFileBuilder::new().suffix("bad\0"),
+    TempFileBuilder::new().rand_bytes(65),
+    TempFileBuilder::new().prefix("").suffix("").rand_bytes(0),
+    TempFileBuilder::new().prefix(".").suffix("").rand_bytes(0),
+    TempFileBuilder::new().prefix(".").suffix(".").rand_bytes(0),
+  ] {
+    assert_eq!(fs.temp_file_with("memory:///tmp", &bad).await.unwrap_err().code, FsErrorCode::InvalidPath);
+    assert_eq!(fs.temp_dir_with("memory:///tmp", &bad).await.unwrap_err().code, FsErrorCode::InvalidPath);
+  }
+}

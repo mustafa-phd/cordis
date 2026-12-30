@@ -4,7 +4,8 @@ const ROOT_CACHE_MAX: usize = 256;
 pub(super) const WATCH_ACTIVE: u64 = 1 << 0;
 pub(super) const WATCH_DIRTY: u64 = 1 << 1;
 pub(super) const WATCH_EVICTED: u64 = 1 << 2;
-const WATCH_GEN_STEP: u64 = 1 << 3;
+pub(super) const WATCH_DETACHED: u64 = 1 << 3;
+const WATCH_GEN_STEP: u64 = 1 << 4;
 
 #[inline]
 fn mark_watch_dirty(state: &AtomicU64) {
@@ -12,17 +13,15 @@ fn mark_watch_dirty(state: &AtomicU64) {
 }
 #[inline]
 pub(super) fn mark_watch_detached(state: &AtomicU64) {
-  let _ = state.try_update(Ordering::AcqRel, Ordering::Acquire, |s| Some((s.wrapping_add(WATCH_GEN_STEP) & !WATCH_ACTIVE) | WATCH_DIRTY));
+  let _ = state.try_update(Ordering::AcqRel, Ordering::Acquire, |s| Some((s.wrapping_add(WATCH_GEN_STEP) & !WATCH_ACTIVE) | WATCH_DIRTY | WATCH_DETACHED));
 }
 #[inline]
 pub(super) fn mark_watch_evicted(state: &AtomicU64) {
-  let _ = state.try_update(Ordering::AcqRel, Ordering::Acquire, |s| Some((s.wrapping_add(WATCH_GEN_STEP) & !WATCH_ACTIVE) | WATCH_DIRTY | WATCH_EVICTED));
+  let _ = state.try_update(Ordering::AcqRel, Ordering::Acquire, |s| Some((s.wrapping_add(WATCH_GEN_STEP) & !WATCH_ACTIVE) | WATCH_DIRTY | WATCH_DETACHED | WATCH_EVICTED));
 }
-#[cfg(not(target_os = "linux"))]
 fn is_detaching_event(kind: &EventKind) -> bool {
   matches!(kind, EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_) | ModifyKind::Any) | EventKind::Any | EventKind::Other)
 }
-#[cfg(not(target_os = "linux"))]
 fn is_invalidating_event(kind: &EventKind) -> bool {
   matches!(kind, EventKind::Create(_)) || is_detaching_event(kind)
 }
@@ -58,7 +57,6 @@ struct WatchRegistry {
   all: Vec<Weak<AtomicU64>>,
 }
 impl WatchRegistry {
-  #[cfg(not(target_os = "linux"))]
   fn mark_all(&mut self) {
     mark_weak_list(&mut self.all, mark_watch_dirty);
   }
@@ -115,216 +113,14 @@ impl WatchRegistry {
   }
 }
 
-#[cfg(target_os = "linux")]
-const LINUX_WATCH_MASK: InotifyWatchFlags = InotifyWatchFlags::from_bits_truncate(
-  InotifyWatchFlags::CREATE.bits()
-    | InotifyWatchFlags::DELETE.bits()
-    | InotifyWatchFlags::DELETE_SELF.bits()
-    | InotifyWatchFlags::MOVE_SELF.bits()
-    | InotifyWatchFlags::MOVED_FROM.bits()
-    | InotifyWatchFlags::MOVED_TO.bits()
-    | InotifyWatchFlags::DONT_FOLLOW.bits(),
-);
-
-#[cfg(target_os = "linux")]
-#[derive(Default)]
-struct LinuxWatchState {
-  fd: Option<OwnedFd>,
-  reg: WatchRegistry,
-  path_to_wd: FastHashMap<PathBuf, i32>,
-  wd_to_paths: FastHashMap<i32, Vec<PathBuf>>,
-}
-#[cfg(target_os = "linux")]
-pub(super) struct RootWatchHub {
-  state: Mutex<LinuxWatchState>,
-}
-#[cfg(target_os = "linux")]
-impl RootWatchHub {
-  pub(in crate::local) fn new() -> Self {
-    Self { state: Mutex::new(LinuxWatchState::default()) }
-  }
-  fn retire_path_watch(st: &mut LinuxWatchState, p: &Path) -> Option<i32> {
-    st.reg.live_watches.remove(p);
-    let wd = st.path_to_wd.remove(p)?;
-    if let Some(dirs) = st.wd_to_paths.get_mut(&wd) {
-      dirs.retain(|d| d != p);
-      if dirs.is_empty() {
-        st.wd_to_paths.remove(&wd);
-        return Some(wd);
-      }
-    }
-    None
-  }
-  fn poll_pending_locked(st: &mut LinuxWatchState) {
-    let Some(fd) = st.fd.as_ref() else { return };
-    let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 1024];
-    let mut reader = inotify::Reader::new(fd, &mut buf);
-    let first = match reader.next() {
-      Err(Errno::AGAIN) => return,
-      other => other,
-    };
-    let (mut detach_all, mut dirty_paths, mut detach_wds) = (false, Vec::new(), Vec::new());
-    let mut cur = Some(first);
-    while let Some(next) = cur {
-      match next {
-        Err(Errno::AGAIN) => break,
-        Err(_) => {
-          detach_all = true;
-          break;
-        }
-        Ok(ev) => {
-          let flags = ev.events();
-          if flags.contains(InotifyReadFlags::QUEUE_OVERFLOW) || flags.contains(InotifyReadFlags::UNMOUNT) {
-            detach_all = true;
-          } else {
-            let wd = ev.wd();
-            let is_ignored = flags.contains(InotifyReadFlags::IGNORED);
-            let is_self_gone = flags.contains(InotifyReadFlags::DELETE_SELF) || flags.contains(InotifyReadFlags::MOVE_SELF);
-            if is_ignored || is_self_gone {
-              detach_wds.push((wd, is_self_gone && !is_ignored));
-            } else if let Some(dirs) = st.wd_to_paths.get(&wd) {
-              if let Some(name) = ev.file_name() {
-                let name_os = OsStr::from_bytes(name.to_bytes());
-                dirty_paths.extend(dirs.iter().map(|d| d.join(name_os)));
-              } else {
-                dirty_paths.extend(dirs.iter().cloned());
-              }
-            }
-          }
-        }
-      }
-      cur = Some(reader.next());
-    }
-    for (wd, remove_watch) in detach_wds {
-      if let Some(dirs) = st.wd_to_paths.remove(&wd) {
-        for p in &dirs {
-          if st.path_to_wd.get(p) == Some(&wd) {
-            st.path_to_wd.remove(p);
-          }
-        }
-        let desc_paths: Vec<PathBuf> = st.reg.live_watches.iter().filter(|cand| dirs.iter().any(|d| *cand != d && cand.starts_with(d))).cloned().collect();
-        let mut rm_wds = Vec::new();
-        for dp in &desc_paths {
-          if let Some(dwd) = Self::retire_path_watch(st, dp) {
-            rm_wds.push(dwd);
-          }
-        }
-        st.reg.detach_paths(&dirs);
-        if !desc_paths.is_empty() {
-          st.reg.detach_paths(&desc_paths);
-        }
-        if let Some(fd) = st.fd.as_ref() {
-          if remove_watch {
-            let _ = inotify::remove_watch(fd, wd);
-          }
-          for dwd in rm_wds {
-            let _ = inotify::remove_watch(fd, dwd);
-          }
-        }
-      }
-    }
-    if detach_all {
-      st.reg.detach_all();
-    } else if !dirty_paths.is_empty() {
-      st.reg.mark_paths(&dirty_paths);
-    }
-  }
-  pub(super) fn poll_pending(&self) {
-    let mut st = lock(&self.state);
-    Self::poll_pending_locked(&mut st);
-  }
-  pub(super) fn register(self: &Arc<Self>, paths: Vec<PathBuf>, state: &Arc<AtomicU64>) -> Option<RootWatchGuard> {
-    if paths.is_empty() {
-      return None;
-    }
-    let mut st = lock(&self.state);
-    if st.fd.is_none() {
-      st.fd = Some(inotify::init(InotifyCreateFlags::NONBLOCK | InotifyCreateFlags::CLOEXEC).ok()?);
-    } else {
-      Self::poll_pending_locked(&mut st);
-    }
-    let to_watch = st.reg.missing_paths(&paths);
-    let mut added = Vec::with_capacity(to_watch.len());
-    let mut failed = false;
-    if let Some(fd) = st.fd.as_ref() {
-      for p in &to_watch {
-        match inotify::add_watch(fd, p, LINUX_WATCH_MASK) {
-          Ok(wd) => added.push((p.clone(), wd)),
-          Err(_) => {
-            failed = true;
-            break;
-          }
-        }
-      }
-    }
-    if failed {
-      if let Some(fd) = st.fd.as_ref() {
-        for (_, wd) in &added {
-          if !st.wd_to_paths.contains_key(wd) {
-            let _ = inotify::remove_watch(fd, *wd);
-          }
-        }
-      }
-      if st.reg.os_refs.is_empty() {
-        st.fd = None;
-      }
-      return None;
-    }
-    for (p, wd) in added {
-      if let Some(old_wd) = st.path_to_wd.insert(p.clone(), wd)
-        && old_wd != wd
-        && let Some(dirs) = st.wd_to_paths.get_mut(&old_wd)
-      {
-        dirs.retain(|d| d != &p);
-        if dirs.is_empty() {
-          st.wd_to_paths.remove(&old_wd);
-          if let Some(fd) = st.fd.as_ref() {
-            let _ = inotify::remove_watch(fd, old_wd);
-          }
-        }
-      }
-      let entry = st.wd_to_paths.entry(wd).or_default();
-      if !entry.iter().any(|x| x == &p) {
-        entry.push(p.clone());
-      }
-      st.reg.live_watches.insert(p);
-    }
-    st.reg.add_refs(&paths, state);
-    drop(st);
-    Some(RootWatchGuard { hub: Arc::clone(self), paths, state: Arc::clone(state) })
-  }
-  fn unregister(&self, paths: &[PathBuf], state: &Arc<AtomicU64>) {
-    let mut st = lock(&self.state);
-    let (dropped_paths, empty) = st.reg.remove_refs(paths, state);
-    let mut rm_wds = Vec::new();
-    for p in &dropped_paths {
-      if let Some(wd) = Self::retire_path_watch(&mut st, p) {
-        rm_wds.push(wd);
-      }
-    }
-    if let Some(fd) = st.fd.as_ref() {
-      for wd in rm_wds {
-        let _ = inotify::remove_watch(fd, wd);
-      }
-    }
-    if empty {
-      st.fd = None;
-    }
-  }
-}
-
-#[cfg(not(target_os = "linux"))]
 pub(super) struct RootWatchHub {
   pub(super) watcher: Mutex<Option<RecommendedWatcher>>,
   registry: Arc<Mutex<WatchRegistry>>,
 }
-#[cfg(not(target_os = "linux"))]
 impl RootWatchHub {
   pub(in crate::local) fn new() -> Self {
     Self { watcher: Mutex::new(None), registry: Arc::new(Mutex::new(WatchRegistry::default())) }
   }
-  #[inline]
-  pub(super) fn poll_pending(&self) {}
   fn handle_event(registry: &Mutex<WatchRegistry>, res: notify::Result<Event>) {
     match res {
       Err(_) => lock(registry).detach_all(),

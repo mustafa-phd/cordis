@@ -33,12 +33,30 @@ static TEMP_SEED: LazyLock<u64> = LazyLock::new(|| {
   h.write_u64(0x9e3779b97f4a7c15);
   h.finish()
 });
-pub(crate) fn next_temp_name(avoid_leaf: &str) -> String {
-  let avoid = avoid_leaf.trim_end_matches(['.', ' ']);
+fn next_temp_u64() -> u64 {
   let mut z = TEMP_SEED.wrapping_add(TEMP_COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9e3779b97f4a7c15));
   z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
   z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-  let (mut id, mut buf) = ((z ^ (z >> 31)) & ((1u64 << 48) - 1), *b".cordis-000000000000.tmp");
+  z ^ (z >> 31)
+}
+pub(crate) fn next_temp_hex(rand_bytes: usize) -> String {
+  let mut out = String::with_capacity(rand_bytes * 2);
+  let mut rem = rand_bytes;
+  while rem > 0 {
+    let mut v = next_temp_u64();
+    let take = rem.min(8);
+    for _ in 0..take {
+      out.push(HEX_LOWER[((v >> 4) & 0xf) as usize] as char);
+      out.push(HEX_LOWER[(v & 0xf) as usize] as char);
+      v >>= 8;
+    }
+    rem -= take;
+  }
+  out
+}
+pub(crate) fn next_temp_name(avoid_leaf: &str) -> String {
+  let avoid = avoid_leaf.trim_end_matches(['.', ' ']);
+  let (mut id, mut buf) = (next_temp_u64() & ((1u64 << 48) - 1), *b".cordis-000000000000.tmp");
   loop {
     let mut v = id;
     for slot in buf[8..20].iter_mut().rev() {
