@@ -177,7 +177,11 @@ pub(super) fn resolve_admission(ctx: &Context, name: &str, realm: RealmId, iso_v
   if ctx.inner.is_root_fiber {
     return AdmResolution::None(false);
   }
-  let (fiber, prefix, mut cur) = (ctx.fiber(), name.split_once('.').map(|(p, _)| p), Some(ctx));
+  let fiber = ctx.fiber();
+  if fiber.is_derived_root() {
+    return AdmResolution::SelfFiber(false);
+  }
+  let (prefix, mut cur) = (name.split_once('.').map(|(p, _)| p), Some(ctx));
   while let Some(cur_ctx) = cur.filter(|c| c.realm_and_version(name).1 == iso_ver) {
     let f = cur_ctx.fiber();
     let check_inject = !f.is_root() && f.inner.parent.as_ref().map_or(0, |p| p.realm_and_version(name).1) == iso_ver;

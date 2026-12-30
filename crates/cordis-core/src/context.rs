@@ -85,6 +85,7 @@ impl ContextInner {
     self.is_root_admin = false;
     if self.fiber.is_root() {
       self.fiber = Fiber::new_derived_root(Arc::clone(&self.root), &self.fiber);
+      self.is_root_fiber = false;
       self.generation = 1;
     }
   }

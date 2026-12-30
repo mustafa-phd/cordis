@@ -46,7 +46,7 @@ pub trait Service: Any + Send + Sync + 'static {
   #[inline]
   fn resolve_intercept_with_caller(&self, use_site: &Context, caller: Option<&Context>) -> Self::Metadata {
     let target = caller.unwrap_or(use_site);
-    let leading = (!target.inner.is_root_fiber)
+    let leading = (!target.inner.is_root_fiber && !target.fiber().is_derived_root())
       .then(|| {
         let f = check_admission(target, Self::NAME)?.0?;
         let d = read(&f.inner.data);

@@ -156,9 +156,9 @@ pub(crate) struct FiberInner {
   pub(super) root: Arc<RootState>,
   pub(crate) parent: Option<Context>,
   pub(super) derived_root: Option<(Weak<FiberInner>, u64)>,
-  pub(super) derived_attached: AtomicBool,
   pub(super) ancestor_ids: IdPath,
   pub(super) options: FiberOptions,
+  pub(super) derived_attached: AtomicBool,
   pub(super) state_bits: AtomicU8,
   pub(super) generation: AtomicU64,
   pub(super) active_tasks: AtomicUsize,
@@ -189,8 +189,8 @@ impl Fiber {
         is_root,
         root,
         parent,
+        derived_attached: AtomicBool::new(derived_root.is_none()),
         derived_root,
-        derived_attached: AtomicBool::new(false),
         ancestor_ids,
         options,
         state_bits,
@@ -236,7 +236,7 @@ impl Fiber {
   }
   #[inline]
   pub(super) fn is_derived_root_expired(&self) -> bool {
-    self.inner.derived_root.as_ref().is_some_and(|(w, gen_id)| !self.inner.derived_attached.load(Ordering::Acquire) && w.upgrade().is_none_or(|rf| rf.generation.load(Ordering::Acquire) != *gen_id))
+    !self.inner.derived_attached.load(Ordering::Acquire) && self.inner.derived_root.as_ref().is_some_and(|(w, gen_id)| w.upgrade().is_none_or(|rf| rf.generation.load(Ordering::Acquire) != *gen_id))
   }
   pub fn id(&self) -> u64 {
     self.inner.id
@@ -338,6 +338,11 @@ impl Fiber {
   pub(crate) fn is_ancestor_of(&self, other: &Fiber) -> bool {
     Arc::ptr_eq(&self.inner.root, &other.inner.root) && self.inner.ancestor_ids.is_ancestor_of(&other.inner.ancestor_ids)
   }
+  #[inline(always)]
+  pub(crate) fn is_derived_root(&self) -> bool {
+    self.inner.derived_root.is_some()
+  }
+  #[inline]
   pub(crate) fn is_active_or_unloading(&self) -> bool {
     if self.is_derived_root_expired() {
       return false;

@@ -579,3 +579,85 @@ async fn cascade_async_1_2_3_layers_double_next_mid_dispose_and_scope_filtering(
     assert_eq!(res, 16);
   }
 }
+
+#[tokio::test]
+async fn disposed_derived_root_rejects_service_lookups_on_tls_hit_and_miss() {
+  let root = Context::new();
+  let _prov = root.provide(Arc::new(RegSvc { val: 7, dropped: None })).unwrap();
+  let captured_exec: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
+  let cap_cl = Arc::clone(&captured_exec);
+  let _scoped_prov = root
+    .provide_scoped::<ScopedTrackerSvc, _>(move |exec_ctx| {
+      *cap_cl.lock().unwrap() = Some(exec_ctx.clone());
+      Ok(Arc::new(ScopedTrackerSvc))
+    })
+    .unwrap();
+
+  let d_scope = root.with_child_scope();
+  let _ = d_scope.service::<ScopedTrackerSvc>().unwrap();
+  let d_exec = captured_exec.lock().unwrap().take().unwrap();
+  let d_iso = root.isolate::<AliasTargetSvc>(Some(RealmId::new()));
+  let d_named = root.isolate_named("liveness-iso", Some(RealmId::new()));
+  let d_batch = root.isolate_named_batch([("liveness-batch", Some(RealmId::new()))]);
+
+  for (label, ctx) in [("with_child_scope", &d_scope), ("isolate", &d_iso), ("isolate_named", &d_named), ("isolate_named_batch", &d_batch), ("scoped_exec_ctx", &d_exec)] {
+    // Warm TLS cache while active
+    assert_eq!(ctx.service::<RegSvc>().unwrap().val, 7, "{label}: active service lookup must succeed");
+    assert_eq!(ctx.with_service::<RegSvc, _>(|s| s.val).unwrap(), 7, "{label}: active with_service must succeed");
+
+    // Dispose derived root fiber directly
+    ctx.fiber().dispose().await.unwrap();
+
+    // TLS hit paths (typed) and TLS miss / named paths must all return CoreError::InactiveContext
+    assert!(matches!(ctx.service::<RegSvc>(), Err(CoreError::InactiveContext(_))), "{label}: disposed service() must return InactiveContext");
+    assert!(matches!(ctx.with_service::<RegSvc, _>(|s| s.val), Err(CoreError::InactiveContext(_))), "{label}: disposed with_service() must return InactiveContext");
+    assert!(matches!(ctx.service_async::<RegSvc>().await, Err(CoreError::InactiveContext(_))), "{label}: disposed service_async() must return InactiveContext");
+    assert!(matches!(ctx.service_named::<RegSvc>(RegSvc::NAME), Err(CoreError::InactiveContext(_))), "{label}: disposed service_named() must return InactiveContext");
+    assert!(matches!(ctx.with_service_named::<RegSvc, _>(RegSvc::NAME, |s| s.val), Err(CoreError::InactiveContext(_))), "{label}: disposed with_service_named() must return InactiveContext");
+    assert!(matches!(ctx.service_named_async::<RegSvc>(RegSvc::NAME).await, Err(CoreError::InactiveContext(_))), "{label}: disposed service_named_async() must return InactiveContext");
+  }
+
+  // Unattached derived root expired via root.fiber().dispose() must also fail on both TLS hit and TLS miss
+  let unattached = root.with_child_scope();
+  assert_eq!(unattached.service::<RegSvc>().unwrap().val, 7);
+  assert_eq!(unattached.with_service::<RegSvc, _>(|s| s.val).unwrap(), 7);
+
+  root.fiber().dispose().await.unwrap();
+  // Re-provide on restarted root so slot exists; expired unattached derived context must still fail with InactiveContext
+  let _prov2 = root.provide(Arc::new(RegSvc { val: 9, dropped: None })).unwrap();
+  assert!(matches!(unattached.service::<RegSvc>(), Err(CoreError::InactiveContext(_))));
+  assert!(matches!(unattached.with_service::<RegSvc, _>(|s| s.val), Err(CoreError::InactiveContext(_))));
+  assert!(matches!(unattached.service_named::<RegSvc>(RegSvc::NAME), Err(CoreError::InactiveContext(_))));
+  assert_eq!(root.service::<RegSvc>().unwrap().val, 9);
+}
+
+#[tokio::test]
+async fn child_component_under_derived_root_enforces_inject_admission() {
+  let root = Context::new();
+  let _prov = root.provide(Arc::new(RegSvc { val: 55, dropped: None })).unwrap();
+
+  let derived = root.with_child_scope();
+  let uninjected = derived
+    .use_component(Component::new(|ctx| {
+      let err = ctx.service::<RegSvc>().expect_err("uninjected child under derived root must be denied");
+      assert!(matches!(err, CoreError::NotInjected(_)), "expected NotInjected, got {err:?}");
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
+  uninjected.await_active().await.unwrap();
+
+  let injected = derived
+    .use_component(
+      Component::new(|ctx| {
+        assert_eq!(ctx.service::<RegSvc>()?.val, 55);
+        Ok(EffectOutput::None)
+      })
+      .with_inject([RegSvc::NAME]),
+    )
+    .unwrap();
+  injected.await_active().await.unwrap();
+
+  derived.fiber().dispose().await.unwrap();
+  assert!(uninjected.is_disposed());
+  assert!(injected.is_disposed());
+}
