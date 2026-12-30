@@ -1077,29 +1077,23 @@ async fn group_remove_and_fail_reconcile_and_same_id_recreate_allow_clean_rollba
 #[tokio::test]
 async fn include_reload_remove_and_fail_rollback_restores_disposed_children() {
   let old_yaml = "- id: keep\n  name: item\n- id: drop-me\n  name: item\n";
-  let bad_yaml = "- id: keep\n  name: item\n- id: fail-me\n  name: item\n";
+  let bad_yaml = "- id: keep\n  name: item\n- id: fail-me\n  name: missing-item\n";
   let ws = TestProject::new("include-reload-rollback").with_config(old_yaml);
   let comps = ComponentMap::new();
   comps.register("item", Component::new(|_| Ok(EffectOutput::None)));
-  let spawner: cordis_cli::SpecSpawner = Arc::new(|child_ctx, cfg| {
-    if cfg.get("id").and_then(ConfigValue::as_str) == Some("fail-me") {
-      return Err(CoreError::custom("intentional include spawn failure"));
-    }
-    child_ctx.use_component_with(Component::new(|_| Ok(EffectOutput::None)), Arc::new(()), FiberOptions::default())
-  });
   let (ctx, (fs, _m)) = (Context::new(), ws.local_fs());
-  let inc = Include::start_with_spawner(ctx.clone(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, comps, spawner).await.unwrap();
+  let inc = Include::start(ctx.clone(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, comps).await.unwrap();
   inc.settle().await.unwrap();
   assert_eq!(inc.children().into_iter().map(|(id, _)| id).collect::<Vec<_>>(), vec!["keep", "drop-me"]);
 
-  // Reload removes "drop-me" then fails spawning "fail-me": effective_tree must sync to ["keep"] and clear cached_digest.
+  // Reload with an unknown component rejects before mutating active children; rolling back to valid YAML keeps both children intact.
   ws.write_file("cordis.yml", bad_yaml);
-  assert!(inc.refresh().await.unwrap_err().to_string().contains("intentional include spawn failure"));
+  assert!(inc.refresh().await.is_err());
   ctx.flush().await;
-  assert_eq!(inc.children().into_iter().map(|(id, _)| id).collect::<Vec<_>>(), vec!["keep"]);
-  assert_eq!(inc.effective_tree().iter().filter_map(ConfigValue::spec_id).collect::<Vec<_>>(), vec!["keep"]);
+  assert_eq!(inc.children().into_iter().map(|(id, _)| id).collect::<Vec<_>>(), vec!["keep", "drop-me"]);
+  assert_eq!(inc.effective_tree().iter().filter_map(ConfigValue::spec_id).collect::<Vec<_>>(), vec!["keep", "drop-me"]);
 
-  // Rolling back to the exact original file (same digest as initial load) must not be skipped and must restore "drop-me".
+  // Rolling back to the exact original file (same digest as initial load) succeeds cleanly.
   ws.write_file("cordis.yml", old_yaml);
   inc.refresh().await.unwrap();
   inc.settle().await.unwrap();

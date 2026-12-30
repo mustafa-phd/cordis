@@ -160,7 +160,7 @@ fn norm_fs_dir(raw: &str) -> Result<Url, CoreError> {
   let t = raw.trim();
   ensure(!t.is_empty(), || fserr("empty path"))?;
   let mut url = resolve_path(PathInput::from(t), None).map_err(|e| fserr(format!("invalid path `{t}`: {e}")))?;
-  _ = (url.set_query(None), url.set_fragment(None), (!url.path().ends_with('/')).then(|| url.set_path(&format!("{}/", url.path()))));
+  _ = (url.set_query(None), url.set_fragment(None), crate::ensure_url_trailing_slash(&mut url));
   Ok(url)
 }
 pub fn parse_fs_intercept(spec: &ConfigValue) -> Result<FsIntercept, CoreError> {

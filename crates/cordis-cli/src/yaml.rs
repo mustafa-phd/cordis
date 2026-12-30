@@ -8,10 +8,6 @@ use cordis_spec::{ConfigObject, value::ConfigValue};
 use saphyr_parser::{Event, Parser, ScalarStyle, Span};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::HashMap, fmt::Write as _};
-#[inline]
-fn push_i64(out: &mut String, n: i64) {
-  let _ = write!(out, "{n}");
-}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct YamlError {
   pub message: String,
@@ -227,14 +223,7 @@ pub fn parse_yaml_with_limits(content: &str, max_nodes: usize, max_bytes: usize)
   ParsedDocument { value: root.unwrap_or(ConfigValue::Null), errors, root_pos }
 }
 pub fn validate_mode_name(mode: &str) -> Result<&str, InvalidModeError> {
-  let t = mode.trim();
-  let bad = [
-    (mode.contains('\0'), "mode name cannot contain null bytes"),
-    (mode.contains(['/', '\\']), "mode name cannot contain path separators"),
-    (t.is_empty(), "mode name cannot be empty"),
-    (t == "." || t == ".." || t.contains(".."), "mode name cannot contain '..' segments"),
-  ];
-  bad.into_iter().find_map(|(c, r)| c.then(|| Err(InvalidModeError { mode: mode.to_owned(), reason: r.to_owned() }))).unwrap_or(Ok(t))
+  crate::check_mode_name(mode).map_err(|r| InvalidModeError { mode: mode.to_owned(), reason: r.to_owned() })
 }
 pub fn resolve_overlay_paths(base_path: &str, mode: Option<&str>) -> Result<[Option<String>; 3], InvalidModeError> {
   let mode = mode.map(validate_mode_name).transpose()?;
@@ -416,10 +405,7 @@ fn parse_scalar_non_string(s: &str, yaml_extras: bool) -> Option<ConfigValue> {
 fn scalar_key(val: ConfigValue) -> String {
   match val {
     ConfigValue::String(s) => s,
-    ConfigValue::Int(i) => {
-      let mut s = String::with_capacity(20);
-      (push_i64(&mut s, i), s).1
-    }
+    ConfigValue::Int(i) => i.to_string(),
     ConfigValue::Float(f) => f.to_string(),
     ConfigValue::Bool(b) => (if b { "true" } else { "false" }).to_owned(),
     _ => String::new(),
@@ -590,7 +576,7 @@ fn write_yaml_inline(out: &mut String, v: &ConfigValue) {
   match v {
     ConfigValue::Null => out.push_str("null"),
     ConfigValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-    ConfigValue::Int(i) => push_i64(out, *i),
+    ConfigValue::Int(i) => _ = write!(out, "{i}"),
     ConfigValue::Float(f) if f.is_nan() => out.push_str(".nan"),
     ConfigValue::Float(f) if f.is_infinite() => out.push_str(if f.is_sign_positive() { ".inf" } else { "-.inf" }),
     ConfigValue::Float(f) => {

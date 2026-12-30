@@ -25,12 +25,6 @@ fn probe_confined_sidecars(wasm_path: &Path, base_dir: Option<&Path>, canon_base
   let sidecars = read_confined_wasm_sidecars(target, base.as_deref(), crate::MAX_SIGNATURE_FILE_BYTES, MAX_MANIFEST_FILE_BYTES).map_err(|e| e.to_string())?;
   Ok((decode_optional_sidecar(sidecars.manifest_path.as_deref(), sidecars.manifest_bytes.as_deref())?, sidecars.sig_path))
 }
-#[doc(hidden)]
-pub fn resolve_wasm_manifest_for_path(
-  path: &Path, name: &str, decl: &ConfigValue, base_dir: Option<&Path>, loader: Option<&WasmPluginLoader>, preloaded: Option<&WasmPluginManifest>, cli_inject: &[String],
-) -> Result<WasmPluginManifest, (&'static str, String)> {
-  resolve_wasm_manifest_with_sidecar_override((path, name, decl), (base_dir, None), loader, preloaded, None, cli_inject, false)
-}
 pub fn resolve_worker_wasm_capabilities(
   wasm_inject: &[String], env_allow_list: &[String], effective_tree: &[ConfigValue], wasm_manifests: &HashMap<String, WasmPluginManifest>, verified_sidecars: &[(Option<String>, WasmPluginManifest)],
 ) -> Result<cordis_package_wasm::WasmCapabilityCeilingPolicy, String> {

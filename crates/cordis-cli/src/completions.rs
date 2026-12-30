@@ -297,10 +297,9 @@ mod dynamic {
     if let Ok(builds) = extract_plugin_builds(&val) {
       return builds.into_iter().enumerate().map(|(i, b)| b.id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map_or_else(|| format!("plugin-{i}"), str::to_owned)).collect();
     }
-    const KEYS: &[&str] = &["plugins", "wasm_plugins", "wasmPlugins", "builds", "plugin_builds", "pluginBuilds"];
     let mut out = BTreeSet::new();
     let mut idx = 0usize;
-    let _ = crate::wasm_host::walk_config_objects(&val, KEYS, &mut |_, es, _| {
+    let _ = crate::wasm_host::walk_config_objects(&val, crate::config::PLUGIN_BUILD_KEYS, &mut |_, es, _| {
       if es.get("source").is_some() {
         let id = es.get("id").and_then(ConfigValue::as_str).map(str::trim).filter(|s| !s.is_empty()).map_or_else(|| format!("plugin-{idx}"), str::to_owned);
         out.insert(id);
@@ -310,26 +309,27 @@ mod dynamic {
     });
     out
   }
+  fn collect_config_keys_obj(es: &cordis_spec::ConfigObject, prefix: &mut String, depth: usize, out: &mut BTreeSet<String>) {
+    let saved = prefix.len();
+    for (k, val) in es.iter() {
+      if out.len() >= MAX_DYNAMIC_CONFIG_KEYS {
+        break;
+      }
+      if saved > 0 {
+        prefix.push('.');
+      }
+      prefix.push_str(k);
+      out.insert(prefix.clone());
+      collect_config_keys_walk(val, prefix, depth + 1, out);
+      prefix.truncate(saved);
+    }
+  }
   fn collect_config_keys_walk(v: &ConfigValue, prefix: &mut String, depth: usize, out: &mut BTreeSet<String>) {
     if depth >= MAX_EVAL_DEPTH || out.len() >= MAX_DYNAMIC_CONFIG_KEYS {
       return;
     }
     match v {
-      ConfigValue::Object(es) => {
-        let saved = prefix.len();
-        for (k, val) in es.iter() {
-          if out.len() >= MAX_DYNAMIC_CONFIG_KEYS {
-            break;
-          }
-          if saved > 0 {
-            prefix.push('.');
-          }
-          prefix.push_str(k);
-          out.insert(prefix.clone());
-          collect_config_keys_walk(val, prefix, depth + 1, out);
-          prefix.truncate(saved);
-        }
-      }
+      ConfigValue::Object(es) => collect_config_keys_obj(es, prefix, depth, out),
       ConfigValue::Array(xs) => {
         let saved = prefix.len();
         for (i, item) in xs.iter().enumerate() {
@@ -344,33 +344,8 @@ mod dynamic {
           out.insert(prefix.clone());
           collect_config_keys_walk(item, prefix, depth + 1, out);
           if let Some(cfg_obj) = item.get("config").and_then(ConfigValue::as_object_ref) {
-            if let Some(id) = item.spec_id() {
-              let mut short = id.to_owned();
-              for (ck, cv) in cfg_obj.iter() {
-                if out.len() >= MAX_DYNAMIC_CONFIG_KEYS {
-                  break;
-                }
-                let base_len = short.len();
-                short.push('.');
-                short.push_str(ck);
-                out.insert(short.clone());
-                collect_config_keys_walk(cv, &mut short, depth + 1, out);
-                short.truncate(base_len);
-              }
-            }
-            if item.spec_name() == Some("@cordisjs/server") {
-              let mut short = String::from("server");
-              for (ck, cv) in cfg_obj.iter() {
-                if out.len() >= MAX_DYNAMIC_CONFIG_KEYS {
-                  break;
-                }
-                let base_len = short.len();
-                short.push('.');
-                short.push_str(ck);
-                out.insert(short.clone());
-                collect_config_keys_walk(cv, &mut short, depth + 1, out);
-                short.truncate(base_len);
-              }
+            for alias in [item.spec_id(), (item.spec_name() == Some("@cordisjs/server")).then_some("server")].into_iter().flatten() {
+              collect_config_keys_obj(cfg_obj, &mut alias.to_owned(), depth, out);
             }
           }
           prefix.truncate(saved);
