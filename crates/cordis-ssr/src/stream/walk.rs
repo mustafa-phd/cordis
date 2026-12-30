@@ -678,6 +678,16 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
         if self.budget.max_bytes.is_some() && !self.budget.check_bytes(self.out.len().saturating_add(min_bytes)) {
           return;
         }
+        if let Some(u) = mod_url
+          && !matches!(island.directive, Some(ClientDirective::Visible(_) | ClientDirective::Media(_)))
+        {
+          let href = match &island.module_url {
+            Some(Cow::Borrowed(raw)) if raw.len() == u.len() => Cow::Borrowed(*raw),
+            _ => Cow::Owned(u.to_owned()),
+          };
+          let preload = Html::Element("link", vec![(Cow::Borrowed("rel"), Cow::Borrowed("modulepreload")), (Cow::Borrowed("href"), href)], Vec::new());
+          let _ = self.mode.on_head(vec![preload], self.out, self.budget);
+        }
         self.tmpl.emit_ok(self.out, None, false, |o| {
           o.reserve(min_bytes);
           write_island_open_prefix(&island.name, island.directive.as_ref(), mod_url, o);

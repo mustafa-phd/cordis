@@ -8611,3 +8611,116 @@ async fn ppr_signed_fast_path_roundtrip_and_structural_bounds_safety() {
     assert!(matches!(res, Err(SsrError::Codec(_))), "{label}: expected Codec error, got {res:?}");
   }
 }
+
+#[test]
+fn eager_island_modulepreload_hoisting_dedupe_and_filtering() {
+  let page = doc(
+    [h("title").text("Islands"), link("modulepreload", "/islands/manual.js")],
+    [
+      island("Default", vec![1], None, h("span").text("d")).module_url("/islands/default.js"),
+      island("Load", vec![1], Some(ClientDirective::Load), h("span").text("l")).module_url("/islands/load.js"),
+      island("Idle", vec![1], Some(ClientDirective::Idle(None)), h("span").text("i")).module_url("/islands/idle.js"),
+      island("IdleTimeout", vec![1], Some(ClientDirective::Idle(Some(500))), h("span").text("it")).module_url("  /islands/idle-to.js  "),
+      island("Only", vec![1], Some(ClientDirective::Only(None)), Html::Empty).module_url("/islands/only.js"),
+      island("OnlyHint", vec![1], Some(ClientDirective::Only(Some(Cow::Borrowed("wasm")))), Html::Empty).module_url("/islands/only-wasm.js"),
+      // Repeated eager islands + overlap with manual <link rel="modulepreload">
+      island("DupLoad", vec![2], Some(ClientDirective::Load), h("span").text("dl")).module_url("/islands/load.js"),
+      island("DupManual", vec![2], Some(ClientDirective::Load), h("span").text("dm")).module_url("/islands/manual.js"),
+      // Lazy directives must NOT be preloaded
+      island("Visible", vec![1], Some(ClientDirective::Visible(None)), h("span").text("v")).module_url("/islands/visible.js"),
+      island("VisibleMargin", vec![1], Some(ClientDirective::Visible(Some(Cow::Borrowed("200px")))), h("span").text("vm")).module_url("/islands/visible-margin.js"),
+      island("Media", vec![1], Some(ClientDirective::Media(Cow::Borrowed("(min-width: 768px)"))), h("span").text("m")).module_url("/islands/media.js"),
+      // Cross-origin and unsafe URLs must NOT be preloaded
+      island("CrossOrigin", vec![1], Some(ClientDirective::Load), h("span").text("x")).module_url("https://evil.example/a.js"),
+      island("ProtoRel", vec![1], Some(ClientDirective::Load), h("span").text("p")).module_url("//evil.example/b.js"),
+      island("JsScheme", vec![1], Some(ClientDirective::Load), h("span").text("j")).module_url("javascript:alert(1)"),
+      // Eager island without module_url
+      island("NoUrl", vec![1], Some(ClientDirective::Load), h("span").text("n")),
+    ],
+  );
+  let html = render_sync(page);
+  let (head_part, body_part) = html.split_once("</head>").expect("head close");
+
+  for expected in ["/islands/manual.js", "/islands/default.js", "/islands/load.js", "/islands/idle.js", "/islands/idle-to.js", "/islands/only.js", "/islands/only-wasm.js"] {
+    let tag = format!(r#"<link rel="modulepreload" href="{expected}">"#);
+    assert_eq!(head_part.matches(&tag).count(), 1, "expected exactly 1 {tag} in <head>, got:\n{head_part}");
+    assert!(!body_part.contains(&tag), "body must not contain inline {tag}:\n{body_part}");
+  }
+  for omitted in ["/islands/visible.js", "/islands/visible-margin.js", "/islands/media.js", "https://evil.example/a.js", "//evil.example/b.js", "javascript:alert(1)"] {
+    assert!(!head_part.contains(omitted), "<head> must omit {omitted}:\n{head_part}");
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn eager_island_modulepreload_link_headers_streaming_and_ppr() {
+  let make_page = || {
+    doc(
+      [h("title").text("Preload"), link("modulepreload", "/islands/shared.js")],
+      [
+        island("A", vec![1], None, h("span").text("a")).module_url("/islands/default.js"),
+        island("B", vec![1], Some(ClientDirective::Load), h("span").text("b")).module_url("/islands/load.js"),
+        island("B2", vec![2], Some(ClientDirective::Idle(Some(250))), h("span").text("b2")).module_url("/islands/load.js"),
+        island("Shared", vec![1], Some(ClientDirective::Only(Some(Cow::Borrowed("wasm")))), Html::Empty).module_url("/islands/shared.js"),
+        island("LazyVis", vec![1], Some(ClientDirective::Visible(None)), h("span").text("v")).module_url("/islands/lazy-vis.js"),
+        island("LazyMedia", vec![1], Some(ClientDirective::Media(Cow::Borrowed("(max-width: 600px)"))), h("span").text("m")).module_url("/islands/lazy-media.js"),
+        island("Blocked", vec![1], Some(ClientDirective::Load), h("span").text("x")).module_url("https://cdn.evil.example/bad.js"),
+      ],
+    )
+  };
+  let expected_links: Vec<(String, String)> =
+    ["</islands/shared.js>; rel=modulepreload", "</islands/default.js>; rel=modulepreload", "</islands/load.js>; rel=modulepreload"].into_iter().map(|v| ("link".to_owned(), v.to_owned())).collect();
+
+  // 1. Buffered render_to_string_with_options emits deduplicated Link headers.
+  let buf_opts = no_nonce_opts().with_emit_link_headers(true);
+  let buf_html = render_to_string_with_options(make_page(), &buf_opts).await.expect("buffered render");
+  assert_eq!(buf_opts.response.headers(), expected_links);
+  let (head_part, _) = buf_html.split_once("</head>").expect("head close");
+  assert_eq!(head_part.matches(r#"<link rel="modulepreload""#).count(), 3);
+
+  // 2. Streaming SSR (OutOfOrder & InOrder) emits identical deduplicated Link headers and <head> tags.
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let o = opts(mode, ErrorMode::Fallback, None, None).with_emit_link_headers(true);
+    let resp = o.response.clone();
+    let mut stream = render_stream_with_options(make_page(), o);
+    assert_eq!(resp.headers(), expected_links, "{mode:?}");
+    let mut full = String::new();
+    while let Some(chunk) = stream.next().await {
+      full.push_str(&chunk.expect("chunk"));
+    }
+    let (h_part, _) = full.split_once("</head>").expect("head close");
+    assert_eq!(h_part.matches(r#"<link rel="modulepreload""#).count(), 3, "{mode:?}:\n{h_part}");
+  }
+
+  // 3. Resolved Suspense <template id="cordis-c-..."> must never contain inline <link rel="modulepreload">.
+  let susp_page = doc([h("title").text("Susp")], [suspense("loading", async { island("AsyncIsland", vec![1], Some(ClientDirective::Load), h("span").text("live")).module_url("/islands/async.js") })]);
+  let chunks = collect_stream(susp_page, Some(RenderOptions::new().with_nonce("n-1"))).await;
+  let joined = chunks.concat();
+  let (_, after_open) = joined.split_once(r#"<template id="cordis-c-0" data-cordis-c="0">"#).expect("slot template open");
+  let (tpl_body, _) = after_open.split_once("</template>").expect("slot template close");
+  assert!(tpl_body.contains(r#"data-cordis-url="/islands/async.js""#), "slot body missing island:\n{tpl_body}");
+  assert!(!tpl_body.contains(r#"<link rel="modulepreload""#), "slot <template> must not leak inline <link>:\n{tpl_body}");
+
+  // 4. PPR prerender_with_options populates PostponedState::link_headers and prelude <head> for eager islands only.
+  let ppr_page = doc(
+    [h("title").text("PPR")],
+    [
+      island("Hero", vec![1], Some(ClientDirective::Load), h("span").text("h")).module_url("/islands/hero.js"),
+      island("HeroDup", vec![2], Some(ClientDirective::Idle(None)), h("span").text("hd")).module_url("/islands/hero.js"),
+      island("OnlyWasm", vec![1], Some(ClientDirective::Only(None)), Html::Empty).module_url("/islands/only.js"),
+      island("BelowFold", vec![1], Some(ClientDirective::Visible(None)), h("span").text("bf")).module_url("/islands/below-fold.js"),
+      island("MobileOnly", vec![1], Some(ClientDirective::Media(Cow::Borrowed("(max-width: 640px)"))), h("span").text("mo")).module_url("/islands/mobile.js"),
+      island("CrossOrigin", vec![1], Some(ClientDirective::Load), h("span").text("co")).module_url("https://evil.example/ppr.js"),
+      postpone("dyn", h("span").text("loading")),
+    ],
+  );
+  let ppr_opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_emit_link_headers(true);
+  let state = prerender_with_options(ppr_page, &ppr_opts).await.expect("prerender");
+  assert_eq!(state.link_headers(), &["</islands/hero.js>; rel=modulepreload", "</islands/only.js>; rel=modulepreload"]);
+  let (prelude_head, _) = state.prelude().split_once("</head>").expect("prelude head");
+  assert_eq!(prelude_head.matches(r#"<link rel="modulepreload" href="/islands/hero.js">"#).count(), 1);
+  assert_eq!(prelude_head.matches(r#"<link rel="modulepreload" href="/islands/only.js">"#).count(), 1);
+  for omitted in ["/islands/below-fold.js", "/islands/mobile.js", "https://evil.example/ppr.js"] {
+    assert!(!prelude_head.contains(omitted), "PPR prelude <head> must omit {omitted}:\n{prelude_head}");
+  }
+}
