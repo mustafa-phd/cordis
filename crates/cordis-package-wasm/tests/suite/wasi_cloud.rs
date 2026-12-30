@@ -754,6 +754,39 @@ fn kv_snapshot_repeated_store_blocks_deduplication_long_names_and_concurrent_rea
   let (dup_bytes, exact_one) = (postcard::to_allocvec(&dup_key).unwrap(), KvStore::new().with_max_keys_per_store(1).with_max_bytes_per_store(5));
   assert_eq!(exact_one.import_snapshot(&dup_bytes).expect("deduplicated key fits limit"), 1);
   assert_eq!(exact_one.get("app", "k1"), Some(b"new".to_vec()));
+
+  // Zero-TTL entries must cancel earlier live entries for the same key (same-block & cross-block) and release quota.
+  let same_block_zero_ttl = RawSnap {
+    version: 1,
+    stores: vec![RawSnapStore { store: "app", entries: vec![RawSnapEntry { key: "k1", value: b"live", ttl_ms: None }, RawSnapEntry { key: "k1", value: b"gone", ttl_ms: Some(0) }] }],
+  };
+  let dst_same_zero = KvStore::new();
+  assert_eq!(dst_same_zero.import_snapshot(&postcard::to_allocvec(&same_block_zero_ttl).unwrap()).unwrap(), 0);
+  assert_eq!(dst_same_zero.get("app", "k1"), None);
+  assert_eq!(dst_same_zero.total_keys(), 0);
+
+  let cross_block_zero_ttl = RawSnap {
+    version: 1,
+    stores: vec![
+      RawSnapStore { store: "app", entries: vec![RawSnapEntry { key: "k1", value: b"live", ttl_ms: None }] },
+      RawSnapStore { store: "app", entries: vec![RawSnapEntry { key: "k1", value: b"gone", ttl_ms: Some(0) }, RawSnapEntry { key: "k2", value: b"ok", ttl_ms: None }] },
+    ],
+  };
+  let dst_cross_zero = KvStore::new().with_max_keys_per_store(1).with_max_bytes_per_store(4); // k2(2) + ok(2) = 4
+  assert_eq!(dst_cross_zero.import_snapshot(&postcard::to_allocvec(&cross_block_zero_ttl).unwrap()).unwrap(), 1);
+  assert_eq!(dst_cross_zero.get("app", "k1"), None);
+  assert_eq!(dst_cross_zero.get("app", "k2"), Some(b"ok".to_vec()));
+
+  let zero_then_live = RawSnap {
+    version: 1,
+    stores: vec![
+      RawSnapStore { store: "app", entries: vec![RawSnapEntry { key: "k1", value: b"gone", ttl_ms: Some(0) }] },
+      RawSnapStore { store: "app", entries: vec![RawSnapEntry { key: "k1", value: b"alive", ttl_ms: None }] },
+    ],
+  };
+  let dst_zero_live = KvStore::new();
+  assert_eq!(dst_zero_live.import_snapshot(&postcard::to_allocvec(&zero_then_live).unwrap()).unwrap(), 1);
+  assert_eq!(dst_zero_live.get("app", "k1"), Some(b"alive".to_vec()));
   let long_src = KvStore::new();
   for i in 0..8 {
     let store_name = format!("tenant-{i:02}-{}", "x".repeat(64));

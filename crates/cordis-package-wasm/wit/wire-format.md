@@ -235,7 +235,7 @@ Server-side rendering head hooks, layout slot providers, fragment rendering, and
 | `register_slot_provider`   | `RegisterSlotProviderRequest { slot_name: String, source: SlotProviderSource, priority: i32 }` | `RegisterSlotProviderResponse { slot_id: u64 }`                         |
 | `unregister_slot_provider` | `UnregisterSlotProviderRequest { slot_id: u64 }`                                               | `UnregisterSlotProviderResponse { removed: bool }`                      |
 | `render_fragment`          | `RenderFragmentRequest { fragment: String, path: String, props: Vec<u8> }`                     | `RenderFragmentResponse { head: Vec<HeadElement>, body: FragmentBody }` |
-| `render_template`          | `RenderTemplateRequest { template_id: String, props: Vec<u8> }`                                | `RenderTemplateResponse { html: String }`                               |
+| `render_template`          | `RenderTemplateRequest { template_id: String, props: Vec<u8> }`                                | `RenderTemplateResponse { html: String, nonce: Option<String> }`        |
 
 Supporting enums and structs:
 

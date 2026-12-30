@@ -118,25 +118,69 @@ impl CompiledWasmPlugin {
   }
 }
 #[derive(Clone)]
-pub(crate) struct ActivePluginStack(Vec<u64>);
+pub(super) struct ReentrantCallInfo {
+  pub(super) plugin_name: String,
+  pub(super) fiber_id: u64,
+  pub(super) active_depth: usize,
+}
+pub(super) struct ReentrantSlot {
+  triggered: AtomicBool,
+  info: Mutex<Option<ReentrantCallInfo>>,
+}
+impl ReentrantSlot {
+  fn new() -> Self {
+    Self { triggered: AtomicBool::new(false), info: Mutex::new(None) }
+  }
+  fn record(&self, info: ReentrantCallInfo) {
+    *lock(&self.info) = Some(info);
+    self.triggered.store(true, Ordering::Release);
+  }
+  fn clear(&self) {
+    if self.triggered.load(Ordering::Acquire) {
+      self.triggered.store(false, Ordering::Release);
+      *lock(&self.info) = None;
+    }
+  }
+  pub(super) fn get(&self) -> Option<ReentrantCallInfo> {
+    if !self.triggered.load(Ordering::Acquire) {
+      return None;
+    }
+    lock(&self.info).clone()
+  }
+}
+#[derive(Clone)]
+pub(crate) struct ActivePluginStack {
+  fibers: Vec<u64>,
+  reentrant: Arc<ReentrantSlot>,
+}
 impl ActivePluginStack {
   #[inline]
   pub(in crate::runtime) fn single(fiber_id: u64) -> Self {
-    Self(vec![fiber_id])
+    Self { fibers: vec![fiber_id], reentrant: Arc::new(ReentrantSlot::new()) }
   }
   #[inline]
   fn push_cloned(&self, fiber_id: u64) -> Self {
-    let mut next = Vec::with_capacity(self.0.len() + 1);
-    next.extend_from_slice(&self.0);
+    let mut next = Vec::with_capacity(self.fibers.len() + 1);
+    next.extend_from_slice(&self.fibers);
     next.push(fiber_id);
-    Self(next)
+    Self { fibers: next, reentrant: Arc::clone(&self.reentrant) }
   }
   #[inline]
   pub(crate) fn count(&self, fiber_id: u64) -> usize {
-    self.0.iter().filter(|&&id| id == fiber_id).count()
+    self.fibers.iter().filter(|&&id| id == fiber_id).count()
+  }
+  #[inline]
+  pub(super) fn reentrant_slot(&self) -> Arc<ReentrantSlot> {
+    Arc::clone(&self.reentrant)
   }
 }
 tokio::task_local! { pub(super) static ACTIVE_PLUGIN_STACK: ActivePluginStack; }
+pub(super) fn record_active_reentrant_call(plugin_name: String, fiber_id: u64, active_depth: usize) {
+  let _ = ACTIVE_PLUGIN_STACK.try_with(|s| s.reentrant.record(ReentrantCallInfo { plugin_name, fiber_id, active_depth }));
+}
+pub(in crate::runtime) fn clear_active_reentrant_call() {
+  let _ = ACTIVE_PLUGIN_STACK.try_with(|s| s.reentrant.clear());
+}
 pub(in crate::runtime) fn active_plugin_fiber_depth(fiber_id: u64) -> usize {
   ACTIVE_PLUGIN_STACK.try_with(|s| s.count(fiber_id)).unwrap_or(0)
 }

@@ -1,11 +1,11 @@
-use super::{KvBackend, KvBatchMutation, KvLoadedEntry, KvLoadedState, KvMutation};
+use super::{KvBackend, KvBatchMutation, KvLoadedEntry, KvLoadedState, KvMutation, KvMutationRef};
 use crate::safe_open::{CapDir, SafeOpenOptions, create_dir_all_leaf_nofollow, has_trailing_separator, open_file_nofollow_in_dir};
 use cordis_core::lock::lock;
 use cordis_integrity::fxhash::FxHashMap;
 use std::{
   path::{Component, Path, PathBuf},
   sync::{
-    Mutex,
+    Condvar, Mutex,
     atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
   },
   time::Instant,
@@ -33,7 +33,99 @@ struct WalFileState {
   compaction_deltas: Option<Vec<Vec<u8>>>,
   compaction_delta_bytes: usize,
   compaction_aborted: bool,
-  compaction_committing: bool,
+}
+struct GroupCommitQueue {
+  pending: Vec<Vec<u8>>,
+  pending_batch_id: u64,
+  flushing: bool,
+  completed: Vec<(u64, usize, Result<(), String>)>,
+}
+impl GroupCommitQueue {
+  fn new() -> Self {
+    Self { pending: Vec::new(), pending_batch_id: 1, flushing: false, completed: Vec::new() }
+  }
+  fn take_completed(&mut self, batch_id: u64) -> Option<Result<(), String>> {
+    let idx = self.completed.iter().position(|(id, _, _)| *id == batch_id)?;
+    let rem = &mut self.completed[idx].1;
+    *rem = rem.saturating_sub(1);
+    if *rem == 0 { Some(self.completed.swap_remove(idx).2) } else { Some(self.completed[idx].2.clone()) }
+  }
+  fn finish_batch(&mut self, batch_id: u64, follower_count: usize, res: &Result<(), String>) {
+    self.flushing = false;
+    if follower_count > 0 {
+      self.completed.push((batch_id, follower_count, res.clone()));
+    }
+  }
+}
+struct LeaderGuard<'a> {
+  queue: &'a Mutex<GroupCommitQueue>,
+  cv: &'a Condvar,
+  batch_id: u64,
+  follower_count: usize,
+  completed: bool,
+}
+impl Drop for LeaderGuard<'_> {
+  fn drop(&mut self) {
+    if !self.completed {
+      let mut q = lock(self.queue);
+      q.finish_batch(self.batch_id, self.follower_count, &Err("KV WAL group-commit leader panicked".to_owned()));
+      self.cv.notify_all();
+    }
+  }
+}
+enum FrameBatch {
+  One(Vec<u8>),
+  Many(Vec<Vec<u8>>),
+}
+impl FrameBatch {
+  fn as_slice(&self) -> &[Vec<u8>] {
+    match self {
+      Self::One(f) => std::slice::from_ref(f),
+      Self::Many(v) => v.as_slice(),
+    }
+  }
+  fn push_into(self, dst: &mut Vec<Vec<u8>>) {
+    match self {
+      Self::One(f) => dst.push(f),
+      Self::Many(v) => dst.extend(v),
+    }
+  }
+}
+fn write_all_frames(file: &mut std::fs::File, frames: &[Vec<u8>]) -> std::io::Result<()> {
+  use std::io::{IoSlice, Write};
+  if let [single] = frames {
+    return file.write_all(single);
+  }
+  const MAX_IOV: usize = 64;
+  let (mut idx, mut off) = (0usize, 0usize);
+  while idx < frames.len() {
+    let end = (idx + MAX_IOV).min(frames.len());
+    let count = end - idx;
+    let mut slices = [IoSlice::new(&[]); MAX_IOV];
+    slices[0] = IoSlice::new(&frames[idx][off..]);
+    for (i, frame) in frames[idx + 1..end].iter().enumerate() {
+      slices[i + 1] = IoSlice::new(frame);
+    }
+    let n = match file.write_vectored(&slices[..count]) {
+      Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write WAL batch")),
+      Ok(n) => n,
+      Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+      Err(e) => return Err(e),
+    };
+    let mut rem = n;
+    while rem > 0 && idx < frames.len() {
+      let avail = frames[idx].len() - off;
+      if rem < avail {
+        off += rem;
+        rem = 0;
+      } else {
+        rem -= avail;
+        idx += 1;
+        off = 0;
+      }
+    }
+  }
+  Ok(())
 }
 struct DeltaResetGuard<'a>(&'a Mutex<WalFileState>);
 impl Drop for DeltaResetGuard<'_> {
@@ -42,7 +134,6 @@ impl Drop for DeltaResetGuard<'_> {
     s.compaction_deltas = None;
     s.compaction_delta_bytes = 0;
     s.compaction_aborted = false;
-    s.compaction_committing = false;
   }
 }
 pub struct PostcardWalBackend {
@@ -50,6 +141,8 @@ pub struct PostcardWalBackend {
   parent_dir: CapDir,
   file_name: PathBuf,
   inner: Mutex<WalFileState>,
+  group_commit: Mutex<GroupCommitQueue>,
+  group_commit_cv: Condvar,
   compact_mu: Mutex<()>,
   created_at: Instant,
   compact_threshold_bytes: AtomicU64,
@@ -159,8 +252,9 @@ impl PostcardWalBackend {
         compaction_deltas: None,
         compaction_delta_bytes: 0,
         compaction_aborted: false,
-        compaction_committing: false,
       }),
+      group_commit: Mutex::new(GroupCommitQueue::new()),
+      group_commit_cv: Condvar::new(),
       compact_mu: Mutex::new(()),
       created_at: Instant::now(),
       compact_threshold_bytes: AtomicU64::new(DEFAULT_WAL_COMPACT_THRESHOLD_BYTES),
@@ -205,18 +299,30 @@ impl PostcardWalBackend {
     hasher.update(payload);
     *hasher.finalize().as_bytes()
   }
-  fn encode_frame(frame_type: u8, payload: &[u8]) -> Result<Vec<u8>, String> {
-    if payload.len() > MAX_WAL_FRAME_BYTES {
-      return Err(format!("KV WAL frame payload ({} bytes) exceeds maximum allowed ({MAX_WAL_FRAME_BYTES} bytes)", payload.len()));
-    }
+  fn encode_frame_buf<T: serde::Serialize + ?Sized>(frame_type: u8, value: &T, prefix: &[u8], est_payload: usize) -> Result<Vec<u8>, String> {
+    let hdr_plus_prefix = KV_WAL_FRAME_HDR_LEN.saturating_add(prefix.len());
+    let max_total = KV_WAL_FRAME_HDR_LEN.saturating_add(MAX_WAL_FRAME_BYTES);
+    let mut buf = Vec::with_capacity(hdr_plus_prefix.saturating_add(est_payload).min(max_total));
+    buf.resize(KV_WAL_FRAME_HDR_LEN, 0);
+    buf.extend_from_slice(prefix);
+    let mut tmp = cordis_integrity::codec::StackOrVecBuf::<0>::Heap(buf);
+    let mut overflow = None;
+    postcard::serialize_with_flavor(value, cordis_integrity::codec::StackOrVecFlavor::new(&mut tmp, max_total, &mut overflow)).map_err(|err| {
+      if let (postcard::Error::SerializeBufferFull, Some(actual)) = (&err, overflow) {
+        let payload_bytes = actual.saturating_sub(KV_WAL_FRAME_HDR_LEN);
+        format!("KV WAL frame payload ({payload_bytes} bytes) exceeds maximum allowed ({MAX_WAL_FRAME_BYTES} bytes)")
+      } else {
+        format!("failed to encode KV WAL frame: {err}")
+      }
+    })?;
+    let mut out = tmp.into_vec();
+    let payload = &out[KV_WAL_FRAME_HDR_LEN..];
     let len = u32::try_from(payload.len()).map_err(|_| "KV WAL frame exceeds u32 maximum".to_owned())?;
     let len_le = len.to_le_bytes();
     let checksum = Self::frame_checksum(frame_type, len_le, payload);
-    let mut out = Vec::with_capacity(KV_WAL_FRAME_HDR_LEN.saturating_add(payload.len()));
-    out.push(frame_type);
-    out.extend_from_slice(&len_le);
-    out.extend_from_slice(&checksum);
-    out.extend_from_slice(payload);
+    out[0] = frame_type;
+    out[1..5].copy_from_slice(&len_le);
+    out[5..KV_WAL_FRAME_HDR_LEN].copy_from_slice(&checksum);
     Ok(out)
   }
   fn encode_snapshot_frames(loaded_state: &KvLoadedState) -> Result<Vec<Vec<u8>>, String> {
@@ -248,21 +354,17 @@ impl PostcardWalBackend {
     if ranges.len() == 1 {
       let (start, end) = ranges[0];
       let chunk_state = KvLoadedStateRef { entries: &loaded_state.entries[start..end], store_versions: &loaded_state.store_versions };
-      let payload = crate::wire::codec::encode_bounded(&chunk_state, MAX_WAL_FRAME_BYTES).map_err(|e| format!("failed to encode KV WAL snapshot: {e}"))?;
-      return Ok(vec![Self::encode_frame(KV_WAL_FRAME_SNAPSHOT, &payload)?]);
+      return Ok(vec![Self::encode_frame_buf(KV_WAL_FRAME_SNAPSHOT, &chunk_state, &[], 512)?]);
     }
     let total_chunks = u32::try_from(ranges.len()).map_err(|_| "KV WAL snapshot chunk count exceeds u32 maximum".to_owned())?;
-    let max_chunk_body = MAX_WAL_FRAME_BYTES.saturating_sub(KV_WAL_SNAPSHOT_CHUNK_META_LEN);
     let mut frames = Vec::with_capacity(ranges.len());
     for (chunk_idx, (start, end)) in ranges.into_iter().enumerate() {
       let chunk_idx_u32 = u32::try_from(chunk_idx).map_err(|_| "KV WAL snapshot chunk index exceeds u32 maximum".to_owned())?;
       let chunk_state = KvLoadedStateRef { entries: &loaded_state.entries[start..end], store_versions: if chunk_idx == 0 { &loaded_state.store_versions } else { &[] } };
-      let body = crate::wire::codec::encode_bounded(&chunk_state, max_chunk_body).map_err(|e| format!("failed to encode KV WAL snapshot chunk {chunk_idx}: {e}"))?;
-      let mut payload = Vec::with_capacity(KV_WAL_SNAPSHOT_CHUNK_META_LEN.saturating_add(body.len()));
-      payload.extend_from_slice(&chunk_idx_u32.to_le_bytes());
-      payload.extend_from_slice(&total_chunks.to_le_bytes());
-      payload.extend_from_slice(&body);
-      frames.push(Self::encode_frame(KV_WAL_FRAME_SNAPSHOT_CHUNK, &payload)?);
+      let mut meta = [0u8; KV_WAL_SNAPSHOT_CHUNK_META_LEN];
+      meta[..4].copy_from_slice(&chunk_idx_u32.to_le_bytes());
+      meta[4..8].copy_from_slice(&total_chunks.to_le_bytes());
+      frames.push(Self::encode_frame_buf(KV_WAL_FRAME_SNAPSHOT_CHUNK, &chunk_state, &meta, WAL_SNAPSHOT_CHUNK_TARGET_BYTES)?);
     }
     Ok(frames)
   }
@@ -336,43 +438,27 @@ impl PostcardWalBackend {
           state.compaction_delta_bytes = 0;
           return Err("KV WAL compaction aborted: buffered compaction deltas exceeded byte cap".to_owned());
         }
-        state.compaction_committing = true;
-      }
-      self.parent_dir.rename(&tmp.name, &self.parent_dir, &self.file_name).map_err(|e| format!("failed to commit compacted KV WAL {}: {e}", self.path.display()))?;
-      let mut committed_file = tmp.commit_and_take().ok_or_else(|| "KV WAL temp file handle missing".to_owned())?;
-      let (sync_tail_fd, commit_err) = {
-        let mut state = lock(&self.inner);
         let tail_deltas = state.compaction_deltas.take().unwrap_or_default();
         state.compaction_delta_bytes = 0;
-        state.compaction_aborted = false;
-        state.compaction_committing = false;
-        let tail_res: Result<(), String> = (|| {
-          if !tail_deltas.is_empty() {
-            for frame in &tail_deltas {
-              committed_file.write_all(frame).map_err(|e| format!("failed to write KV WAL tail delta: {e}"))?;
-              let frame_len = frame.len() as u64;
-              written_bytes = written_bytes.saturating_add(frame_len);
-              delta_bytes = delta_bytes.saturating_add(frame_len);
-            }
-            delta_ops = delta_ops.saturating_add(tail_deltas.len() as u64);
-            committed_file.flush().map_err(|e| format!("failed to flush KV WAL tail delta: {e}"))?;
+        if !tail_deltas.is_empty() {
+          write_all_frames(tmp.file_mut()?, &tail_deltas).map_err(|e| format!("failed to write KV WAL tail delta: {e}"))?;
+          let tail_bytes: u64 = tail_deltas.iter().map(|f| f.len() as u64).sum();
+          written_bytes = written_bytes.saturating_add(tail_bytes);
+          delta_bytes = delta_bytes.saturating_add(tail_bytes);
+          delta_ops = delta_ops.saturating_add(tail_deltas.len() as u64);
+          tmp.file_mut()?.flush().map_err(|e| format!("failed to flush KV WAL tail delta: {e}"))?;
+          if sync_on_write {
+            tmp.file_mut()?.sync_data().map_err(|e| format!("failed to sync KV WAL tail delta: {e}"))?;
           }
-          Ok(())
-        })();
-        let sync_fd = if tail_res.is_ok() && sync_on_write && !tail_deltas.is_empty() { committed_file.try_clone().ok() } else { None };
+        }
+        self.parent_dir.rename(&tmp.name, &self.parent_dir, &self.file_name).map_err(|e| format!("failed to commit compacted KV WAL {}: {e}", self.path.display()))?;
+        let committed_file = tmp.commit_and_take().ok_or_else(|| "KV WAL temp file handle missing".to_owned())?;
         state.file = Some(committed_file);
         state.file_bytes = written_bytes;
         state.bytes_since_compact = delta_bytes;
         state.ops_since_compact = delta_ops;
         let needs_compact = delta_ops >= self.compact_threshold_ops.load(Ordering::Acquire) || delta_bytes >= self.compact_threshold_bytes.load(Ordering::Acquire);
         self.needs_compact.store(needs_compact, Ordering::Release);
-        (sync_fd, tail_res.err())
-      };
-      if let Some(err) = commit_err {
-        return Err(err);
-      }
-      if let Some(fd) = sync_tail_fd {
-        fd.sync_data().map_err(|e| format!("failed to sync KV WAL tail delta: {e}"))?;
       }
       if sync_on_write {
         Self::sync_parent_dir_best_effort(&self.parent_dir);
@@ -640,56 +726,20 @@ impl KvBackend for PostcardWalBackend {
     Ok(KvLoadedState { entries: entries.into_values().collect(), store_versions: store_versions.into_iter().collect() })
   }
   fn apply(&self, mutation: &KvMutation) -> Result<(), String> {
-    use std::io::{Seek, SeekFrom, Write};
-    let payload = crate::wire::codec::encode_bounded(mutation, MAX_WAL_FRAME_BYTES).map_err(|e| format!("failed to encode KV WAL mutation: {e}"))?;
-    let frame = Self::encode_frame(KV_WAL_FRAME_MUTATION, &payload)?;
-    let mut state = lock(&self.inner);
-    let prev_len = state.file_bytes;
-    let write_res: Result<(), String> = {
-      let file = state.file.as_mut().ok_or_else(|| format!("KV WAL {} handle is detached", self.path.display()))?;
-      let res: Result<(), String> = (|| {
-        file.write_all(&frame).map_err(|e| format!("failed to append KV WAL {}: {e}", self.path.display()))?;
-        file.flush().map_err(|e| format!("failed to flush KV WAL {}: {e}", self.path.display()))?;
-        if self.sync_on_write.load(Ordering::Acquire) {
-          file.sync_data().map_err(|e| format!("failed to sync KV WAL {}: {e}", self.path.display()))?;
-        }
-        Ok(())
-      })();
-      if let Err(err) = res {
-        let rollback_res = file.set_len(prev_len).and_then(|()| file.seek(SeekFrom::End(0)).map(|_| ()));
-        Err(match rollback_res {
-          Ok(()) => err,
-          Err(rb_err) => format!("{err}; WAL rollback to {prev_len} bytes also failed: {rb_err}"),
-        })
-      } else {
-        Ok(())
-      }
+    let est = match mutation {
+      KvMutation::Put { store, key, value, .. } => store.len().saturating_add(key.len()).saturating_add(value.len()).saturating_add(32),
+      KvMutation::Delete { store, key, .. } => store.len().saturating_add(key.len()).saturating_add(24),
+      KvMutation::Batch { store, ops } => store.len().saturating_add(ops.len().saturating_mul(64)).saturating_add(32),
     };
-    if let Err(err) = write_res {
-      state.file_bytes = prev_len;
-      return Err(err);
-    }
-    let frame_len = frame.len() as u64;
-    state.file_bytes = state.file_bytes.saturating_add(frame_len);
-    state.bytes_since_compact = state.bytes_since_compact.saturating_add(frame_len);
-    state.ops_since_compact = state.ops_since_compact.saturating_add(1);
-    if state.compaction_deltas.is_some() {
-      let next_bytes = state.compaction_delta_bytes.saturating_add(frame.len());
-      if !state.compaction_committing && next_bytes > self.max_compaction_delta_bytes.load(Ordering::Acquire) {
-        state.compaction_deltas = None;
-        state.compaction_delta_bytes = 0;
-        state.compaction_aborted = true;
-      } else {
-        state.compaction_delta_bytes = next_bytes;
-        if let Some(deltas) = state.compaction_deltas.as_mut() {
-          deltas.push(frame);
-        }
-      }
-    }
-    if state.ops_since_compact >= self.compact_threshold_ops.load(Ordering::Acquire) || state.bytes_since_compact >= self.compact_threshold_bytes.load(Ordering::Acquire) {
-      self.needs_compact.store(true, Ordering::Release);
-    }
-    Ok(())
+    self.apply_serializable(mutation, est)
+  }
+  fn apply_ref(&self, mutation: KvMutationRef<'_>) -> Result<(), String> {
+    let est = match mutation {
+      KvMutationRef::Put { store, key, value, .. } => store.len().saturating_add(key.len()).saturating_add(value.len()).saturating_add(32),
+      KvMutationRef::Delete { store, key, .. } => store.len().saturating_add(key.len()).saturating_add(24),
+      KvMutationRef::Batch { store, ops } => store.len().saturating_add(ops.len().saturating_mul(64)).saturating_add(32),
+    };
+    self.apply_serializable(&mutation, est)
   }
   fn needs_compaction(&self) -> bool {
     if !self.needs_compact.load(Ordering::Acquire) || self.compacting.load(Ordering::Acquire) {
@@ -722,13 +772,99 @@ impl KvBackend for PostcardWalBackend {
   }
 }
 impl PostcardWalBackend {
+  fn apply_serializable<T: serde::Serialize + ?Sized>(&self, mutation: &T, est_payload: usize) -> Result<(), String> {
+    let frame = Self::encode_frame_buf(KV_WAL_FRAME_MUTATION, mutation, &[], est_payload)?;
+    if self.sync_on_write.load(Ordering::Acquire) { self.apply_group_commit(frame) } else { self.write_frames_locked(FrameBatch::One(frame), false) }
+  }
+  fn apply_group_commit(&self, frame: Vec<u8>) -> Result<(), String> {
+    let (batch_id, frames) = {
+      let mut q = lock(&self.group_commit);
+      let my_batch = q.pending_batch_id;
+      q.pending.push(frame);
+      loop {
+        if let Some(res) = q.take_completed(my_batch) {
+          return res;
+        }
+        if !q.flushing {
+          let batch_id = q.pending_batch_id;
+          q.pending_batch_id = q.pending_batch_id.wrapping_add(1);
+          q.flushing = true;
+          let frames = std::mem::take(&mut q.pending);
+          break (batch_id, frames);
+        }
+        q = self.group_commit_cv.wait(q).unwrap_or_else(|e| e.into_inner());
+      }
+    };
+    let follower_count = frames.len().saturating_sub(1);
+    let mut leader_guard = LeaderGuard { queue: &self.group_commit, cv: &self.group_commit_cv, batch_id, follower_count, completed: false };
+    let res = self.write_frames_locked(FrameBatch::Many(frames), true);
+    {
+      let mut q = lock(&self.group_commit);
+      q.finish_batch(batch_id, follower_count, &res);
+      leader_guard.completed = true;
+      self.group_commit_cv.notify_all();
+    }
+    res
+  }
+  fn write_frames_locked(&self, batch: FrameBatch, sync: bool) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom, Write};
+    let frames = batch.as_slice();
+    let mut state = lock(&self.inner);
+    let prev_len = state.file_bytes;
+    let write_res: Result<(), String> = {
+      let file = state.file.as_mut().ok_or_else(|| format!("KV WAL {} handle is detached", self.path.display()))?;
+      let res: Result<(), String> = (|| {
+        write_all_frames(file, frames).map_err(|e| format!("failed to append KV WAL {}: {e}", self.path.display()))?;
+        file.flush().map_err(|e| format!("failed to flush KV WAL {}: {e}", self.path.display()))?;
+        if sync {
+          file.sync_data().map_err(|e| format!("failed to sync KV WAL {}: {e}", self.path.display()))?;
+        }
+        Ok(())
+      })();
+      if let Err(err) = res {
+        let rollback_res = file.set_len(prev_len).and_then(|()| file.seek(SeekFrom::End(0)).map(|_| ()));
+        Err(match rollback_res {
+          Ok(()) => err,
+          Err(rb_err) => format!("{err}; WAL rollback to {prev_len} bytes also failed: {rb_err}"),
+        })
+      } else {
+        Ok(())
+      }
+    };
+    if let Err(err) = write_res {
+      state.file_bytes = prev_len;
+      return Err(err);
+    }
+    let total_bytes: usize = frames.iter().map(Vec::len).sum();
+    let total_bytes_u64 = total_bytes as u64;
+    let frame_count = frames.len() as u64;
+    state.file_bytes = state.file_bytes.saturating_add(total_bytes_u64);
+    state.bytes_since_compact = state.bytes_since_compact.saturating_add(total_bytes_u64);
+    state.ops_since_compact = state.ops_since_compact.saturating_add(frame_count);
+    if state.compaction_deltas.is_some() {
+      let next_bytes = state.compaction_delta_bytes.saturating_add(total_bytes);
+      if next_bytes > self.max_compaction_delta_bytes.load(Ordering::Acquire) {
+        state.compaction_deltas = None;
+        state.compaction_delta_bytes = 0;
+        state.compaction_aborted = true;
+      } else {
+        state.compaction_delta_bytes = next_bytes;
+        if let Some(deltas) = state.compaction_deltas.as_mut() {
+          batch.push_into(deltas);
+        }
+      }
+    }
+    if state.ops_since_compact >= self.compact_threshold_ops.load(Ordering::Acquire) || state.bytes_since_compact >= self.compact_threshold_bytes.load(Ordering::Acquire) {
+      self.needs_compact.store(true, Ordering::Release);
+    }
+    Ok(())
+  }
   fn begin_compaction_deltas(&self) -> DeltaResetGuard<'_> {
     {
       let mut s = lock(&self.inner);
       s.compaction_deltas = Some(Vec::new());
       s.compaction_delta_bytes = 0;
       s.compaction_aborted = false;
-      s.compaction_committing = false;
     }
     DeltaResetGuard(&self.inner)
   }

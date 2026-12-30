@@ -25,9 +25,10 @@ const MAX_OPTIONAL_ROUTE_PARAMS: usize = 4;
 const MAX_ROUTE_PATH_BYTES: usize = 4096;
 const MAX_ROUTE_SEGMENTS: usize = 128;
 const MAX_INLINE_DYNAMIC_WILDCARDS: usize = 16;
-use routing::validate_plugin_route_path;
+pub use routing::WasmHttpBridge;
 #[cfg(feature = "wasi-http")]
-pub use routing::{WasmHttpBridge, handle_wasi_http_server_request};
+pub use routing::handle_wasi_http_server_request;
+use routing::validate_plugin_route_path;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum RouteMode {
   Buffered,

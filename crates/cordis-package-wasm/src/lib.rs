@@ -63,7 +63,7 @@ pub mod loader {
     WasiHttpOutboundHookResponse, WasiHttpOutgoingResponseData, WasiHttpStreamingIncomingRequest, WasiHttpStreamingOutgoingResponse, WasiHttpTrailersReceiver, ready_wasi_http_trailers_receiver,
   };
   #[cfg(any(feature = "bridges", feature = "wasi-cloud"))]
-  pub use crate::stores::{KvBackend, KvBatchMutation, KvLoadedEntry, KvLoadedState, KvMutation, KvStore, PostcardWalBackend, VariablesStore};
+  pub use crate::stores::{KvBackend, KvBatchMutation, KvLoadedEntry, KvLoadedState, KvMutation, KvMutationRef, KvStore, PostcardWalBackend, VariablesStore};
 }
 #[cfg(feature = "host")]
 pub use abi::*;

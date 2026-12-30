@@ -987,7 +987,7 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
             let r: RenderFragmentRequest = rpc_dec(&p)?;
             rpc_ok(&RenderFragmentResponse { head: vec![SdkHeadElement::Style("body{}".into())], body: FragmentBody::Text(format!("{}:{}", r.fragment, r.path)) })
           }
-          "render_template" => rpc_ok(&RenderTemplateResponse { html: format!("<h1>{}</h1>", rpc_dec::<RenderTemplateRequest>(&p)?.template_id) }),
+          "render_template" => rpc_ok(&RenderTemplateResponse { html: format!("<h1>{}</h1>", rpc_dec::<RenderTemplateRequest>(&p)?.template_id), nonce: None }),
           o => Err(format!("unknown ssr {o}")),
         }
       })),
@@ -3019,14 +3019,7 @@ async fn ssr_template_helper_capability_scoping_async_handoff_reentrancy_and_slo
   let t0 = std::time::Instant::now();
   let reentrant_err = loop_handle.call_service_bytes("s", "trigger", &[]).await.expect_err("self-reentrant template helper call must fail");
   let elapsed = t0.elapsed();
-  let mut root_reentrant = &reentrant_err;
-  while let WasmHostError::Plugin { source, .. } = root_reentrant {
-    root_reentrant = source.as_ref();
-  }
-  assert!(
-    matches!(root_reentrant, WasmHostError::GuestError(msg) if msg.contains("template eval error") && msg.contains("host call failed")),
-    "expected GuestError from self-reentrant template helper, got: {reentrant_err:?}"
-  );
+  assert!(reentrant_err.is_reentrant(), "expected WasmHostError::ReentrantCall from self-reentrant template helper, got: {reentrant_err:?}");
   assert!(elapsed < std::time::Duration::from_secs(2), "self-reentrant call must fail immediately, not deadlock for 5s timeout (took {elapsed:?}, err: {reentrant_err})");
   fiber_loop.dispose().await.unwrap();
 
@@ -3537,4 +3530,52 @@ async fn ssr_bridge_template_helpers_do_not_collide_across_template_service_inst
   assert_eq!(bridge.template_helper_count(), 0);
   ctx_a.fiber().dispose().await.unwrap();
   ctx_b.fiber().dispose().await.unwrap();
+}
+
+#[cfg(all(feature = "bridge-ssr", feature = "bridge-template"))]
+#[tokio::test]
+async fn ssr_render_template_propagates_csp_nonce_per_request_and_disabled() {
+  use cordis_package_wasm::WasmRpcCallerContext;
+  use cordis_package_wasm::bridges::{SsrBridge, ssr_rpc_service};
+  use cordis_package_wasm::wire::services::ssr::{RenderTemplateRequest, RenderTemplateResponse};
+  use cordis_ssr::{NoncePolicy, RenderOptions};
+  use cordis_template::{TemplateConfig, TemplateService};
+
+  let bridge = SsrBridge::new();
+  let rpc = ssr_rpc_service(bridge);
+
+  // 1. NoncePolicy::PerRequest (default): each render_template call produces a distinct CSP nonce matching HTML.
+  let ctx_per_req = Context::new();
+  let tpl_per_req = Arc::new(TemplateService::new());
+  let _p1 = ctx_per_req.provide(Arc::clone(&tpl_per_req)).unwrap();
+  tpl_per_req.register_template("nonce_page.cordis", "<script>window.__ok=1;</script><p>hi</p>").unwrap();
+
+  let r1: RenderTemplateResponse =
+    rpc_call(&rpc, &WasmRpcCallerContext::host().with_context(ctx_per_req.clone()), "render_template", &RenderTemplateRequest { template_id: "nonce_page.cordis".into(), props: Vec::new() })
+      .await
+      .unwrap();
+  let r2: RenderTemplateResponse =
+    rpc_call(&rpc, &WasmRpcCallerContext::host().with_context(ctx_per_req.clone()), "render_template", &RenderTemplateRequest { template_id: "nonce_page.cordis".into(), props: Vec::new() })
+      .await
+      .unwrap();
+  let n1 = r1.nonce.as_deref().expect("PerRequest policy must return Some(nonce)");
+  let n2 = r2.nonce.as_deref().expect("PerRequest policy must return Some(nonce) on second render");
+  assert_ne!(n1, n2, "consecutive renders must generate distinct per-request CSP nonces");
+  assert!(r1.html.contains(&format!("nonce=\"{n1}\"")), "rendered HTML must embed matching nonce {n1}, got: {}", r1.html);
+  assert!(r2.html.contains(&format!("nonce=\"{n2}\"")), "rendered HTML must embed matching nonce {n2}, got: {}", r2.html);
+  ctx_per_req.fiber().dispose().await.unwrap();
+
+  // 2. NoncePolicy::Disabled: render_template returns nonce: None.
+  let ctx_disabled = Context::new();
+  let tpl_disabled = Arc::new(TemplateService::with_config(TemplateConfig { render_options: RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled), ..Default::default() }));
+  let _p2 = ctx_disabled.provide(Arc::clone(&tpl_disabled)).unwrap();
+  tpl_disabled.register_template("plain.cordis", "<p>no nonce</p>").unwrap();
+
+  let r_disabled: RenderTemplateResponse =
+    rpc_call(&rpc, &WasmRpcCallerContext::host().with_context(ctx_disabled.clone()), "render_template", &RenderTemplateRequest { template_id: "plain.cordis".into(), props: Vec::new() })
+      .await
+      .unwrap();
+  assert_eq!(r_disabled.nonce, None, "Disabled nonce policy must return nonce: None");
+  assert_eq!(r_disabled.html, "<p>no nonce</p>");
+  ctx_disabled.fiber().dispose().await.unwrap();
 }

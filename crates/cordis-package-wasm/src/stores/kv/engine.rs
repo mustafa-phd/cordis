@@ -320,19 +320,18 @@ impl KvInner {
       Err(err) => return Err(err.map(|ge| (ge, value))),
     };
     let version = g.next_version.wrapping_add(1);
-    let mutation = KvMutation::Put { store: store.to_owned(), key: key.to_owned(), value, expires_at_unix_ms: self.expires_at_to_unix_ms(cur, expires_at), version };
-    Ok(PreparedPut { is_new_key, old_bytes, new_bytes, version, mutation })
+    let expires_at_unix_ms = self.expires_at_to_unix_ms(cur, expires_at);
+    Ok(PreparedPut { is_new_key, old_bytes, new_bytes, version, value, expires_at_unix_ms })
   }
-  pub(super) fn commit_put_with_backend(&self, slot: &BucketSlot, key: &str, expires_at: Option<Instant>, backend: &dyn KvBackend, prep: PreparedPut) -> Result<(Option<KvEntry>, u64), String> {
-    if let Err(err) = backend.apply(&prep.mutation) {
+  pub(super) fn commit_put_with_backend(
+    &self, slot: &BucketSlot, store: &str, key: &str, expires_at: Option<Instant>, backend: &dyn KvBackend, prep: PreparedPut,
+  ) -> Result<(Option<KvEntry>, u64), String> {
+    if let Err(err) = backend.apply_ref(KvMutationRef::Put { store, key, value: &prep.value, expires_at_unix_ms: prep.expires_at_unix_ms, version: prep.version }) {
       self.rollback_global(usize::from(prep.is_new_key), prep.old_bytes, prep.new_bytes);
       return Err(err);
     }
-    let KvMutation::Put { value, .. } = prep.mutation else {
-      return Err("internal kv error: expected Put mutation".to_owned());
-    };
     let mut g = write(&slot.data);
-    let (_, displaced, _) = g.insert_entry(key, Arc::from(value), expires_at, true);
+    let (_, displaced, _) = g.insert_entry(key, Arc::from(prep.value), expires_at, true);
     Ok((displaced, prep.version))
   }
   pub(super) fn put_with_backend(
@@ -349,7 +348,7 @@ impl KvInner {
         })
       })
     })?;
-    self.commit_put_with_backend(slot, key, expires_at, backend, prep)
+    self.commit_put_with_backend(slot, store, key, expires_at, backend, prep)
   }
   pub(super) fn compute_increment(&self, g: &StoreBucket, key: &str, delta: i64, now: &mut Option<Instant>) -> Result<(i64, Option<Instant>), String> {
     let (current, existing_exp) = KvStore::parse_i64_entry(g.get_live_lazy(key, now, || self.now()))?;

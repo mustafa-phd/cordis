@@ -97,6 +97,21 @@ pub enum KvMutation {
   Delete { store: String, key: String, next_version: Option<u64> },
   Batch { store: String, ops: Vec<KvBatchMutation> },
 }
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub enum KvMutationRef<'a> {
+  Put { store: &'a str, key: &'a str, value: &'a [u8], expires_at_unix_ms: Option<u64>, version: u64 },
+  Delete { store: &'a str, key: &'a str, next_version: Option<u64> },
+  Batch { store: &'a str, ops: &'a [KvBatchMutation] },
+}
+impl KvMutationRef<'_> {
+  pub fn to_owned_mutation(&self) -> KvMutation {
+    match *self {
+      Self::Put { store, key, value, expires_at_unix_ms, version } => KvMutation::Put { store: store.to_owned(), key: key.to_owned(), value: value.to_vec(), expires_at_unix_ms, version },
+      Self::Delete { store, key, next_version } => KvMutation::Delete { store: store.to_owned(), key: key.to_owned(), next_version },
+      Self::Batch { store, ops } => KvMutation::Batch { store: store.to_owned(), ops: ops.to_vec() },
+    }
+  }
+}
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct KvLoadedEntry {
   pub store: String,
@@ -115,6 +130,9 @@ pub trait KvBackend: Send + Sync + 'static {
     Ok(KvLoadedState::default())
   }
   fn apply(&self, mutation: &KvMutation) -> Result<(), String>;
+  fn apply_ref(&self, mutation: KvMutationRef<'_>) -> Result<(), String> {
+    self.apply(&mutation.to_owned_mutation())
+  }
   fn needs_compaction(&self) -> bool {
     false
   }
@@ -187,7 +205,8 @@ struct PreparedPut {
   old_bytes: usize,
   new_bytes: usize,
   version: u64,
-  mutation: KvMutation,
+  value: Vec<u8>,
+  expires_at_unix_ms: Option<u64>,
 }
 struct BatchQuotaDelta {
   added_keys: usize,
@@ -527,7 +546,7 @@ impl KvStore {
       if !exists {
         return Ok(false);
       }
-      be.apply(&KvMutation::Delete { store: store.to_owned(), key: key.to_owned(), next_version: None })?;
+      be.apply_ref(KvMutationRef::Delete { store, key, next_version: None })?;
       let removed = write(&bucket.data).remove_entry(key, true);
       (0, 0, removed)
     } else {
@@ -628,12 +647,12 @@ impl KvStore {
       (AtomicOpPlan::Done(o), _) => o,
       (AtomicOpPlan::BackendDelete { apply_delete, next_version, state }, Some(be)) => {
         if apply_delete {
-          be.apply(&KvMutation::Delete { store: store.to_owned(), key: key.to_owned(), next_version })?;
+          be.apply_ref(KvMutationRef::Delete { store, key, next_version })?;
         }
         commit_delete(&mut write(&bucket.data), state)
       }
       (AtomicOpPlan::BackendPut { exp, prep }, Some(be)) => {
-        let (displaced, version) = self.inner.commit_put_with_backend(bucket, key, exp, be, prep)?;
+        let (displaced, version) = self.inner.commit_put_with_backend(bucket, store, key, exp, be, prep)?;
         (map_put_result(version), displaced, None)
       }
       _ => return Err("kv backend plan requires backend".to_owned()),

@@ -212,19 +212,12 @@ impl KvStore {
     let displaced = match (plan, backend.as_deref()) {
       (BatchOutcome::Done(displaced), _) => displaced,
       (BatchOutcome::Backend { delta, ops, put_exps }, Some(be)) => {
-        let ops = if ops.is_empty() {
-          ops
-        } else {
-          let mutation = KvMutation::Batch { store: store.clone(), ops };
-          if let Err(err) = be.apply(&mutation) {
-            self.inner.rollback_global(delta.net_add_keys, delta.old_bytes, delta.new_bytes);
-            return Err(err);
-          }
-          let KvMutation::Batch { ops, .. } = mutation else {
-            unreachable!("set_many always constructs KvMutation::Batch");
-          };
-          ops
-        };
+        if !ops.is_empty()
+          && let Err(err) = be.apply_ref(KvMutationRef::Batch { store: &store, ops: &ops })
+        {
+          self.inner.rollback_global(delta.net_add_keys, delta.old_bytes, delta.new_bytes);
+          return Err(err);
+        }
         self.inner.finish_batch_removed_keys(&delta);
         let (mut displaced, mut exps) = (Vec::new(), put_exps.into_iter());
         write(&bucket.data).apply_batch_entries(
@@ -270,7 +263,7 @@ impl KvStore {
     if let Some(ref be) = backend
       && !ops.is_empty()
     {
-      be.apply(&KvMutation::Batch { store: store.to_owned(), ops })?;
+      be.apply_ref(KvMutationRef::Batch { store, ops: &ops })?;
     }
     let (deleted_count, deleted_bytes, displaced) = {
       let mut g = write(&bucket.data);
@@ -415,6 +408,7 @@ impl KvStore {
         let bm = map.entry(name).or_insert_with(|| FxHashMap::with_capacity_and_hasher(raw.len().min(max_keys_per_store), Default::default()));
         for (k, v, ttl) in raw {
           if ttl == Some(0) {
+            bm.remove(k);
             continue;
           }
           bm.insert(k, (v, self.inner.resolve_expires_at_lazy(now, ttl)?));
@@ -501,24 +495,17 @@ impl KvStore {
     let mut remaining_stores = staged.into_iter().zip(target_buckets.iter()).zip(locked_existing).zip(per_store_mutations);
     while let Some(((((store_name, entries), bucket), existing_guard), pending)) = remaining_stores.next() {
       let PendingStoreImport { backend, ops, added_keys: s_add, old_bytes: s_old, new_bytes: s_new } = pending;
-      let applied_ops = if let Some(ref be) = backend
+      if let Some(ref be) = backend
         && !ops.is_empty()
+        && let Err(err) = be.apply_ref(KvMutationRef::Batch { store: store_name, ops: &ops })
       {
-        let mutation = KvMutation::Batch { store: store_name.to_owned(), ops };
-        if let Err(err) = be.apply(&mutation) {
-          self.inner.rollback_global(s_add, s_old, s_new);
-          for (_, rem) in remaining_stores {
-            self.inner.rollback_global(rem.added_keys, rem.old_bytes, rem.new_bytes);
-          }
-          return Err(err);
+        self.inner.rollback_global(s_add, s_old, s_new);
+        for (_, rem) in remaining_stores {
+          self.inner.rollback_global(rem.added_keys, rem.old_bytes, rem.new_bytes);
         }
-        let KvMutation::Batch { ops, .. } = mutation else {
-          unreachable!("import_snapshot always constructs KvMutation::Batch");
-        };
-        ops
-      } else {
-        ops
-      };
+        return Err(err);
+      }
+      let applied_ops = ops;
       {
         let mut g = existing_guard.unwrap_or_else(|| write(&bucket.data));
         if s_add > 0 {

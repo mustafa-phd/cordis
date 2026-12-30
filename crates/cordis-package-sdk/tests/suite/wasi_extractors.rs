@@ -346,3 +346,58 @@ fn typed_extractors_are_reexported_from_prelude() {
   r.get_with_state("/p", p_typed(|| "ok"));
   assert_eq!(r.handle(Request::get("/p")).body_text().unwrap(), "ok");
 }
+
+#[test]
+fn router_path_params_percent_decoding_and_malformed_400() {
+  use cordis_package_sdk::wasi_http::StreamingRouter;
+
+  let calls = Arc::new(AtomicUsize::new(0));
+  let c1 = Arc::clone(&calls);
+  let c2 = Arc::clone(&calls);
+
+  let mut router = Router::new();
+  router
+    .get("/raw/:name", move |_req, params| {
+      c1.fetch_add(1, Ordering::SeqCst);
+      params.get("name").unwrap_or("").to_string()
+    })
+    .get_typed("/typed/:name", |Path(name): Path<String>| name)
+    .get("/files/*path", |_req, params| params.get("path").unwrap_or("").to_string());
+
+  assert_eq!(router.handle(Request::get("/raw/hello%20world")).body_text().unwrap(), "hello world");
+  assert_eq!(router.handle(Request::get("/raw/caf%C3%A9")).body_text().unwrap(), "café");
+  assert_eq!(router.handle(Request::get("/raw/a+b")).body_text().unwrap(), "a+b");
+  assert_eq!(router.handle(Request::get("/raw/double%2520enc")).body_text().unwrap(), "double%20enc");
+  assert_eq!(router.handle(Request::get("/typed/hello%20world")).body_text().unwrap(), "hello world");
+  assert_eq!(router.handle(Request::get("/typed/caf%C3%A9")).body_text().unwrap(), "café");
+  assert_eq!(router.handle(Request::get("/files/dir/a%2Fb%20c.txt")).body_text().unwrap(), "dir/a/b c.txt");
+
+  // >48-byte heap-allocated decoded param path
+  let long_raw = format!("/raw/{}%20{}", "x".repeat(40), "y".repeat(20));
+  let long_expected = format!("{} {}", "x".repeat(40), "y".repeat(20));
+  assert_eq!(router.handle(Request::get(&long_raw)).body_text().unwrap(), long_expected);
+
+  let before_bad = calls.load(Ordering::SeqCst);
+  for bad in ["/raw/bad%ZZ", "/raw/trunc%2", "/raw/badutf8%FF", "/typed/bad%ZZ", "/files/a/%FF"] {
+    let resp = router.handle(Request::get(bad));
+    assert_eq!(resp.status_code(), 400, "expected 400 for {bad}");
+    assert_eq!(resp.body_text().unwrap(), "invalid path parameters");
+  }
+  assert_eq!(calls.load(Ordering::SeqCst), before_bad, "handler must not run on malformed path escapes");
+
+  // StreamingRouter parity
+  let mut srouter = StreamingRouter::new();
+  srouter.get("/items/:name", move |_req, params, writer| {
+    c2.fetch_add(1, Ordering::SeqCst);
+    writer.send(cordis_package_sdk::wasi_http::Response::text(params.get("name").unwrap_or("")))
+  });
+  let ok = srouter.handle_buffered(Request::get("/items/hello%20caf%C3%A9+1")).unwrap();
+  assert_eq!((ok.status_code(), ok.body_text().unwrap()), (200, "hello café+1"));
+  let before_s_bad = calls.load(Ordering::SeqCst);
+  for bad in ["/items/bad%ZZ", "/items/bad%FF"] {
+    let resp = srouter.handle_buffered(Request::get(bad)).unwrap();
+    assert_eq!(resp.status_code(), 400, "expected 400 from StreamingRouter for {bad}");
+    assert_eq!(resp.body_text().unwrap(), "invalid path parameters");
+  }
+  assert_eq!(calls.load(Ordering::SeqCst), before_s_bad, "StreamingRouter handler must not run on malformed path escapes");
+}

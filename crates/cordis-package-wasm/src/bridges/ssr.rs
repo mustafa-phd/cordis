@@ -709,7 +709,7 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
             removed: super::remove_owned_entry(&bridge.state, req.slot_id, &caller, |g| &g.slot_providers, move |g, id| SsrInner::remove_slot_provider(g, &state, id), |_| {}),
           })
         },
-        "register_template_helper" (req: RegisterTemplateHelperRequest) => {
+        "register_template_helper" (req: crate::wire::services::ssr::RegisterTemplateHelperRequest) => {
           #[cfg(feature = "bridge-template")]
           { register_template_helper_entry(&bridge, &caller, max_bytes, req) }
           #[cfg(not(feature = "bridge-template"))]
@@ -766,7 +766,7 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
             let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
             let caller_stack = crate::runtime::current_active_plugin_stack();
             let tpl_req = cordis_template::TemplateRequest { path: req.template_id, props };
-            let html = tokio::time::timeout(
+            let rendered = tokio::time::timeout(
               render_timeout,
               cordis_template::TemplateService::render_scoped_with_permit_and_cancel_with_scope(&svc, caller.ctx(), tpl_req, permit, Arc::clone(&cancel), move || {
                 BlockingRenderGuard::enter(caller_stack)
@@ -774,9 +774,8 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
             )
               .await
               .map_err(|_| cordis_template::VmErrorKind::Cancelled.redacted_label().to_owned())?
-              .map(|r| r.html)
               .map_err(|e| e.redacted_message().to_owned())?;
-            encode_rpc_bounded(&RenderTemplateResponse { html }, max_bytes)
+            encode_rpc_bounded(&RenderTemplateResponse { html: rendered.html, nonce: rendered.nonce }, max_bytes)
           }
           #[cfg(not(feature = "bridge-template"))]
           { let _ = req; Err("template rendering is not enabled in this build".into()) }
