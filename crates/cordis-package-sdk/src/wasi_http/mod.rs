@@ -17,7 +17,8 @@ use error::transport_err;
 pub use error::{DnsErrorPayload, ErrorCode, FieldSizePayload, HttpError, TlsAlertReceivedPayload};
 pub use extensions::Extensions;
 pub use extract::{
-  Extension, ExtractionRejection, Form, FromRef, FromRequest, FromRequestParts, Handler, Headers, MiddlewareFn, Path, Postcard, Query, RequestParts, State, StreamingHandler, from_fn_with_state, typed,
+  Extension, ExtractionRejection, Form, FromRef, FromRequest, FromRequestParts, Handler, Headers, MatchedPath, MiddlewareFn, Path, Postcard, Query, RequestParts, State, StreamingHandler,
+  from_fn_with_state, typed,
 };
 pub use router::{
   RouteHandler, RouteMiddleware, RouteNext, RouteParams, Router, StatefulRouteHandler, StatefulRouteMiddleware, StatefulRouteNext, StatefulStreamingRouteHandler, StatefulStreamingRouteMiddleware,

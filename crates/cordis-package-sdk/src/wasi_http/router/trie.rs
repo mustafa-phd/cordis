@@ -34,6 +34,7 @@ impl ParamValues {
 pub struct RouteParams {
   names: Option<Arc<[Box<str>]>>,
   values: ParamValues,
+  matched_path: Option<Arc<str>>,
 }
 
 impl PartialEq for RouteParams {
@@ -80,6 +81,14 @@ impl RouteParams {
     let raw = self.get(name).ok_or_else(|| format!("missing route parameter `{name}`"))?;
     raw.parse::<T>().map_err(|e| format!("invalid route parameter `{name}` ({raw:?}): {e}"))
   }
+  #[inline]
+  pub fn matched_path(&self) -> Option<&str> {
+    self.matched_path.as_deref()
+  }
+  #[inline]
+  pub(in crate::wasi_http) fn matched_path_arc(&self) -> Option<Arc<str>> {
+    self.matched_path.clone()
+  }
   pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
     let names = self.names.as_deref().unwrap_or(&[]);
     (0..self.len()).filter_map(move |i| Some((&*names[i], self.values.get(i)?)))
@@ -89,6 +98,18 @@ impl RouteParams {
 #[inline]
 pub(super) fn strip_query(path: &str) -> &str {
   path.split_once('?').map_or(path, |(p, _)| p)
+}
+
+pub(super) fn normalize_route_path(path: &str) -> String {
+  let mut out = String::new();
+  for seg in strip_query(path).split('/').filter(|s| !s.is_empty()) {
+    out.push('/');
+    out.push_str(seg);
+  }
+  if out.is_empty() {
+    out.push('/');
+  }
+  out
 }
 
 #[inline(always)]
@@ -239,6 +260,7 @@ impl<'a> AllowedMethods<'a> {
 pub(super) struct RouteEntry<H> {
   pub(super) handler: H,
   pub(super) param_names: Option<Arc<[Box<str>]>>,
+  pub(super) matched_path: Option<Arc<str>>,
 }
 
 pub(super) type FallbackMatch<'a, 'p, H> = (&'a RouteEntry<H>, MatchValues<'p>);
@@ -370,7 +392,8 @@ impl<H> TrieNode<H> {
   pub(super) fn insert(&mut self, path: &str, method: Option<Method>, handler: H) {
     let mut params = Vec::new();
     let leaf = self.walk_mut(path, &mut params);
-    let entry = RouteEntry { handler, param_names: (!params.is_empty()).then(|| Arc::<[Box<str>]>::from(params)) };
+    let matched_path = Some(Arc::from(normalize_route_path(path)));
+    let entry = RouteEntry { handler, param_names: (!params.is_empty()).then(|| Arc::<[Box<str>]>::from(params)), matched_path };
     if let Some(m) = method { leaf.upsert_exact(m, entry) } else { leaf.any_handler = Some(entry) }
   }
   pub(super) fn walk_mut(&mut self, mut path: &str, params: &mut Vec<Box<str>>) -> &mut Self {
@@ -391,14 +414,14 @@ impl<H> TrieNode<H> {
     cur
   }
   fn map_handlers_with<H2>(self, wrap: &impl Fn(H) -> H2, wrap_fb: &impl Fn(H) -> H2) -> TrieNode<H2> {
-    let map_e = |e: RouteEntry<H>| RouteEntry { handler: wrap(e.handler), param_names: e.param_names };
+    let map_e = |e: RouteEntry<H>| RouteEntry { handler: wrap(e.handler), param_names: e.param_names, matched_path: e.matched_path };
     TrieNode {
       static_children: self.static_children.map_handlers_with(wrap, wrap_fb),
       param_child: self.param_child.map(|c| Box::new(c.map_handlers_with(wrap, wrap_fb))),
       wildcard_child: self.wildcard_child.map(|c| Box::new(c.map_handlers_with(wrap, wrap_fb))),
       exact_handlers: self.exact_handlers.into_iter().map(|(m, e)| (m, map_e(e))).collect(),
       any_handler: self.any_handler.map(map_e),
-      fallback: self.fallback.map(|e| Box::new(RouteEntry { handler: wrap_fb(e.handler), param_names: e.param_names })),
+      fallback: self.fallback.map(|e| Box::new(RouteEntry { handler: wrap_fb(e.handler), param_names: e.param_names, matched_path: e.matched_path })),
     }
   }
   pub(super) fn map_handlers<H2>(self, wrap: &impl Fn(H) -> H2) -> TrieNode<H2> {
@@ -407,20 +430,32 @@ impl<H> TrieNode<H> {
   pub(super) fn map_route_handlers(self, wrap: &impl Fn(H) -> H) -> Self {
     self.map_handlers_with(wrap, &|h| h)
   }
-  pub(super) fn merge_from(&mut self, other: Self, prefix: &[Box<str>]) {
+  pub(super) fn merge_from(&mut self, other: Self, prefix: &[Box<str>], path_prefix: &str) {
     let prepend = |mut e: RouteEntry<H>| {
       if !prefix.is_empty() {
         e.param_names = Some(Arc::from(prefix.iter().chain(e.param_names.iter().flat_map(|x| x.iter())).cloned().collect::<Vec<_>>()));
+      }
+      if path_prefix != "/" {
+        e.matched_path = e.matched_path.map(|child| {
+          if &*child == "/" {
+            Arc::from(path_prefix)
+          } else {
+            let mut joined = String::with_capacity(path_prefix.len() + child.len());
+            joined.push_str(path_prefix);
+            joined.push_str(&child);
+            Arc::from(joined)
+          }
+        });
       }
       e
     };
     other.exact_handlers.into_iter().for_each(|(m, e)| self.upsert_exact(m, prepend(e)));
     self.any_handler = other.any_handler.map(prepend).or_else(|| self.any_handler.take());
     self.fallback = other.fallback.map(|e| Box::new(prepend(*e))).or_else(|| self.fallback.take());
-    other.static_children.drain_into(|seg, child| self.static_children.get_or_insert(&seg).merge_from(child, prefix));
+    other.static_children.drain_into(|seg, child| self.static_children.get_or_insert(&seg).merge_from(child, prefix, path_prefix));
     for (dst, src) in [(&mut self.param_child, other.param_child), (&mut self.wildcard_child, other.wildcard_child)] {
       if let Some(c) = src {
-        dst.get_or_insert_with(Default::default).merge_from(*c, prefix);
+        dst.get_or_insert_with(Default::default).merge_from(*c, prefix, path_prefix);
       }
     }
   }
@@ -542,10 +577,11 @@ impl<H> TrieNode<H> {
 }
 
 #[inline]
-pub(super) fn build_route_params(names: &Option<Arc<[Box<str>]>>, values: MatchValues<'_>) -> Result<RouteParams, &'static str> {
+pub(super) fn build_route_params(names: &Option<Arc<[Box<str>]>>, matched_path: &Option<Arc<str>>, values: MatchValues<'_>) -> Result<RouteParams, &'static str> {
+  let matched_path = matched_path.as_ref().map(Arc::clone);
   match names.as_ref() {
-    Some(n) => Ok(RouteParams { names: Some(Arc::clone(n)), values: values.into_param_values(n.len())? }),
-    None => Ok(RouteParams::default()),
+    Some(n) => Ok(RouteParams { names: Some(Arc::clone(n)), values: values.into_param_values(n.len())?, matched_path }),
+    None => Ok(RouteParams { names: None, values: ParamValues::Empty, matched_path }),
   }
 }
 
