@@ -35,9 +35,16 @@ use url::Url;
 
 pub(crate) const ATOMIC_TEMP_ATTEMPTS: usize = 16;
 pub(crate) const ATOMIC_RENAME_RETRIES: usize = 10;
+#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
 pub(crate) const fn busy_retry_backoff_ms(attempt: usize) -> u64 {
   20 * (attempt as u64 + 1)
 }
+#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+async fn retry_backoff(attempt: usize) {
+  tokio::time::sleep(std::time::Duration::from_millis(busy_retry_backoff_ms(attempt))).await;
+}
+#[cfg(not(all(not(target_arch = "wasm32"), feature = "local")))]
+async fn retry_backoff(_attempt: usize) {}
 pub(super) fn strip_trailing_slash(url: &Url) -> Url {
   let mut u = url.clone();
   is_trailing_dir(url).then(|| u.set_path(url.path().trim_end_matches('/')));
@@ -495,7 +502,13 @@ impl Fs {
   }
   pub async fn temp_dir(&self, prefix: impl Into<PathInput>) -> FsResult<TempDir> {
     let url = self.mkdtemp(prefix).await?;
-    Ok(TempDir::from_created(self.clone(), url))
+    match TempDir::from_created(self.clone(), url.clone()) {
+      Ok(td) => Ok(td),
+      Err(err) => {
+        let _ = self.remove_with(&url, RemoveOptions { recursive: true, force: true }).await;
+        Err(err)
+      }
+    }
   }
   pub async fn temp_file(&self, prefix: impl Into<PathInput>) -> FsResult<TempFile> {
     let pu = self.resolve(prefix)?;
@@ -526,22 +539,37 @@ impl Fs {
     Ok(TempFile::from_created(self.clone(), url))
   }
   pub(super) fn remove_best_effort_sync(&self, url: &Url, recursive: bool) {
+    #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+    let runtime = tokio::runtime::Handle::try_current().ok();
+    #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+    let mut local_confined = false;
     if let Ok(m) = self.route_op(url, FsPermissionSet::WRITE, |o| o.remove, "remove") {
-      let fast_ctx = if let Some(pol) = self.policy.as_deref() {
-        if m.provider.capabilities().local_confinement {
-          conf_root(Some(pol), url, url, FsPermissionSet::WRITE, "remove").ok().map(op_ctx)
-        } else if !m.provider.supported_ops().realpath {
-          Some(OpContext::unconfined())
-        } else {
-          None
-        }
-      } else {
-        Some(OpContext::unconfined())
-      };
-      if let Some(ctx) = fast_ctx
-        && m.provider.remove_sync(url, recursive, &ctx).is_some()
+      let is_local = m.provider.capabilities().local_confinement;
+      #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
       {
-        return;
+        local_confined = is_local;
+      }
+      #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+      let allow_inline = !is_local || runtime.is_none();
+      #[cfg(not(all(not(target_arch = "wasm32"), feature = "local")))]
+      let allow_inline = true;
+      if allow_inline {
+        let fast_ctx = if let Some(pol) = self.policy.as_deref() {
+          if is_local {
+            conf_root(Some(pol), url, url, FsPermissionSet::WRITE, "remove").ok().map(op_ctx)
+          } else if !m.provider.supported_ops().realpath {
+            Some(OpContext::unconfined())
+          } else {
+            None
+          }
+        } else {
+          Some(OpContext::unconfined())
+        };
+        if let Some(ctx) = fast_ctx
+          && m.provider.remove_sync(url, recursive, &ctx).is_some()
+        {
+          return;
+        }
       }
     }
     let fs = self.clone();
@@ -549,11 +577,16 @@ impl Fs {
     let mut fut = Box::pin(async move {
       let _ = fs.remove_with(&target, RemoveOptions { recursive, force: true }).await;
     });
+    #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+    if local_confined && let Some(handle) = runtime {
+      handle.spawn(fut);
+      return;
+    }
     let waker = futures_util::task::noop_waker();
     let mut cx = std::task::Context::from_waker(&waker);
     if fut.as_mut().poll(&mut cx).is_pending() {
       #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
-      if let Ok(handle) = tokio::runtime::Handle::try_current() {
+      if let Some(handle) = runtime {
         handle.spawn(fut);
       }
     }
@@ -875,7 +908,7 @@ impl Fs {
           p.rename(temp.clone(), dest.clone(), rename_ctx).await.map(|()| WriteResult::default()).map_err(|e| (e.code == FsErrorCode::Busy, e)).map_err(|(b, e)| (e, b))
         }
       },
-      |r| tokio::time::sleep(std::time::Duration::from_millis(busy_retry_backoff_ms(r))),
+      retry_backoff,
     )
     .await;
     if commit.is_err() {

@@ -3158,6 +3158,16 @@ async fn local_fs_max_read_bytes_enforces_cap() {
   }
 }
 
+async fn wait_removed(fs: &Fs, url: &Url) {
+  tokio::time::timeout(Duration::from_secs(5), async {
+    while fs.exists(url).await.unwrap() {
+      tokio::task::yield_now().await;
+    }
+  })
+  .await
+  .unwrap_or_else(|_| panic!("timed out waiting for {url} removal"));
+}
+
 #[tokio::test]
 async fn confined_raii_temp_dir_and_temp_file_local() {
   let root = TestDir::new("raii-temp-local");
@@ -3165,7 +3175,7 @@ async fn confined_raii_temp_dir_and_temp_file_local() {
   let fs = Fs::new();
   let _mount = fs.mount("file:///", Arc::new(LocalFs::confined(root.path()))).unwrap();
 
-  // 1. TempDir: drop cleans up recursively synchronously.
+  // 1. TempDir: drop cleans up recursively via background offload on Tokio.
   let dropped_dir_url = {
     let td = fs.temp_dir(root.url("work-")).await.unwrap();
     assert!(fs.exists(td.url()).await.unwrap());
@@ -3177,7 +3187,7 @@ async fn confined_raii_temp_dir_and_temp_file_local() {
     assert_err!(td.resolve("../escape.txt"), InterceptDenied);
     td.url().clone()
   };
-  assert!(!fs.exists(&dropped_dir_url).await.unwrap(), "TempDir must clean up on drop");
+  wait_removed(&fs, &dropped_dir_url).await;
 
   // 2. TempDir::close() removes explicitly.
   let td_close = fs.temp_dir(root.url("")).await.unwrap();
@@ -3196,7 +3206,7 @@ async fn confined_raii_temp_dir_and_temp_file_local() {
   assert_eq!(fs.read_text(kept_dir_url.join("stay.txt").unwrap()).await.unwrap(), "kept");
   fs.remove_all(&kept_dir_url).await.unwrap();
 
-  // 4. TempFile: drop cleans up synchronously, close() removes, keep() preserves.
+  // 4. TempFile: drop cleans up via background offload, close() removes, keep() preserves.
   let dropped_file_url = {
     let tf = fs.temp_file(root.url("tmpfile-")).await.unwrap();
     assert!(fs.exists(tf.url()).await.unwrap());
@@ -3204,7 +3214,7 @@ async fn confined_raii_temp_dir_and_temp_file_local() {
     assert_eq!(tf.read_text().await.unwrap(), "secret");
     tf.url().clone()
   };
-  assert!(!fs.exists(&dropped_file_url).await.unwrap(), "TempFile must clean up on drop");
+  wait_removed(&fs, &dropped_file_url).await;
 
   let tf_close = fs.temp_file(root.url("")).await.unwrap();
   let tf_close_url = tf_close.url().clone();
@@ -3373,4 +3383,149 @@ async fn confined_root_handles_queue_overflow_burst_and_cleans_up_watches() {
       assert_err!(fs.stat(base.url("root/secret.txt")).await, InterceptDenied);
     }
   }
+}
+
+#[tokio::test]
+async fn temp_dir_policy_confinement_blocks_symlink_escapes_and_preserves_parent_policy() {
+  let root = TestDir::new("tempdir-confine-root");
+  let outside = TestDir::new("tempdir-confine-outside");
+  let outside_file = outside.write("secret.txt", "outside-secret");
+
+  // Unconfined parent Fs: TempDir must still enforce real symlink confinement.
+  let fs = local_fs();
+  let td = fs.temp_dir(root.url("work-")).await.unwrap();
+  let td_url = td.url().clone();
+  let td_path = td_url.to_file_path().unwrap();
+
+  td.file("inside.txt").unwrap().write("inside-ok").await.unwrap();
+  assert_eq!(td.fs().read_text("inside.txt").await.unwrap(), "inside-ok");
+  assert_err!(td.fs().read_text(outside.url("secret.txt")).await, InterceptDenied);
+
+  let nested_td = td.temp_dir("nested-").await.unwrap();
+  let nested_url = nested_td.url().clone();
+  nested_td.file("leaf.txt").unwrap().write("leaf").await.unwrap();
+  assert_eq!(nested_td.fs().read_text("leaf.txt").await.unwrap(), "leaf");
+  nested_td.close().await.unwrap();
+  assert!(!fs.exists(&nested_url).await.unwrap());
+
+  let nested_tf = td.temp_file("f-").await.unwrap();
+  let nested_tf_url = nested_tf.url().clone();
+  nested_tf.write("tmp").await.unwrap();
+  assert_eq!(nested_tf.read_text().await.unwrap(), "tmp");
+  nested_tf.close().await.unwrap();
+  assert!(!fs.exists(&nested_tf_url).await.unwrap());
+
+  #[cfg(unix)]
+  {
+    std::os::unix::fs::symlink(&outside_file, td_path.join("escape_file")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), td_path.join("escape_dir")).unwrap();
+
+    let esc_ref = td.file("escape_file").unwrap();
+    assert_err!(esc_ref.text().await, InterceptDenied);
+    assert_err!(esc_ref.write("overwrite").await, InterceptDenied);
+    assert_err!(esc_ref.open(OpenOptions::new().read(true)).await, InterceptDenied);
+
+    assert_err!(td.fs().read_text("escape_file").await, InterceptDenied);
+    assert_err!(td.fs().write_file("escape_file", "overwrite").await, InterceptDenied);
+    assert_err!(td.fs().open("escape_file", OpenOptions::new().read(true)).await, InterceptDenied);
+    assert_err!(td.fs().stat("escape_file").await, InterceptDenied);
+    assert_err!(td.temp_dir("escape_dir/sub-").await, InterceptDenied);
+    assert_err!(td.temp_file("escape_dir/sub-").await, InterceptDenied);
+
+    assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "outside-secret");
+  }
+
+  // Parent removal authority allows TempDir::close() to remove the root cleanly.
+  td.close().await.unwrap();
+  assert!(!fs.exists(&td_url).await.unwrap());
+
+  // Restricted parent FsPolicy must never be widened by TempDir.
+  let wo_fs = fs.with_intercept(FsIntercept::allow(root.url("").as_str(), FsPermissionSet::WRITE)).unwrap();
+  let wo_td = wo_fs.temp_dir(root.url("wo-")).await.unwrap();
+  let wo_url = wo_td.url().clone();
+  wo_td.file("data.txt").unwrap().write("write-only").await.unwrap();
+  assert_err!(wo_td.file("data.txt").unwrap().text().await, InterceptDenied);
+  assert_err!(wo_td.fs().read_text("data.txt").await, InterceptDenied);
+  assert_err!(wo_td.fs().watch_async_with(wo_td.url(), WatchOptions::default()).await.map(|_| ()), InterceptDenied);
+  wo_td.close().await.unwrap();
+  assert!(!fs.exists(&wo_url).await.unwrap());
+
+  let rw_fs = fs.with_intercept(FsIntercept::allow(root.url("").as_str(), FsPermissionSet::READ | FsPermissionSet::WRITE)).unwrap();
+  let rw_td = rw_fs.temp_dir(root.url("rw-")).await.unwrap();
+  let rw_url = rw_td.url().clone();
+  rw_td.file("data.txt").unwrap().write("rw-ok").await.unwrap();
+  assert_eq!(rw_td.file("data.txt").unwrap().text().await.unwrap(), "rw-ok");
+  assert_err!(rw_td.fs().watch_async_with(rw_td.url(), WatchOptions::default()).await.map(|_| ()), InterceptDenied);
+  rw_td.close().await.unwrap();
+  assert!(!fs.exists(&rw_url).await.unwrap());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn local_temp_drop_offloads_on_current_thread_runtime_and_cleans_sync_on_non_tokio_thread() {
+  let root = TestDir::new("temp-drop-offload");
+  let local = Arc::new(LocalFs::confined(root.path()));
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::clone(&local) as Arc<dyn FsProvider>).unwrap();
+
+  // 1. LocalFs::remove_sync refuses inline blocking deletion when a Tokio runtime is active.
+  let probe_url = root.url("remove-sync-probe.txt");
+  fs.write_file(&probe_url, "keep").await.unwrap();
+  assert!(local.remove_sync(&probe_url, false, &OpContext::unconfined()).is_none(), "LocalFs::remove_sync must return None inside an active Tokio runtime");
+  assert!(fs.exists(&probe_url).await.unwrap());
+  fs.remove(&probe_url).await.unwrap();
+
+  // 2. Dropping a populated TempDir and TempFile on a single-threaded Tokio runtime offloads cleanup
+  //    without blocking concurrent tasks on the same worker thread.
+  let td = fs.temp_dir(root.url("populated-")).await.unwrap();
+  let dropped_dir_url = td.url().clone();
+  td.fs().mkdir_all("a/b/c/").await.unwrap();
+  for i in 0..32 {
+    td.file(format!("a/b/c/f-{i}.txt")).unwrap().write("payload").await.unwrap();
+  }
+  let tf = fs.temp_file(root.url("drop-file-")).await.unwrap();
+  let dropped_file_url = tf.url().clone();
+  tf.write("payload").await.unwrap();
+
+  let (tick_tx, tick_rx) = oneshot::channel();
+  let concurrent = tokio::spawn(async move {
+    let _ = tick_tx.send(());
+  });
+
+  drop(td);
+  drop(tf);
+
+  tokio::time::timeout(Duration::from_secs(5), tick_rx).await.expect("concurrent task stalled").unwrap();
+  concurrent.await.unwrap();
+  wait_removed(&fs, &dropped_dir_url).await;
+  wait_removed(&fs, &dropped_file_url).await;
+
+  // 3. TempDir::close() and TempFile::close() deterministically delete before returning and disarm Drop.
+  let td_close = fs.temp_dir(root.url("close-dir-")).await.unwrap();
+  let td_close_url = td_close.url().clone();
+  td_close.file("x.txt").unwrap().write("x").await.unwrap();
+  td_close.close().await.unwrap();
+  assert!(!fs.exists(&td_close_url).await.unwrap());
+
+  let tf_close = fs.temp_file(root.url("close-file-")).await.unwrap();
+  let tf_close_url = tf_close.url().clone();
+  tf_close.write("y").await.unwrap();
+  tf_close.close().await.unwrap();
+  assert!(!fs.exists(&tf_close_url).await.unwrap());
+
+  // 4. Dropping TempDir and TempFile on a non-Tokio sync thread removes local paths synchronously.
+  let sync_td = fs.temp_dir(root.url("sync-dir-")).await.unwrap();
+  let sync_dir_path = sync_td.url().to_file_path().unwrap();
+  sync_td.file("nested.txt").unwrap().write("sync").await.unwrap();
+
+  let sync_tf = fs.temp_file(root.url("sync-file-")).await.unwrap();
+  let sync_file_path = sync_tf.url().to_file_path().unwrap();
+  sync_tf.write("sync").await.unwrap();
+
+  let join = std::thread::spawn(move || {
+    drop(sync_td);
+    drop(sync_tf);
+    assert!(!sync_dir_path.exists(), "TempDir drop on non-Tokio thread must remove directory before returning");
+    assert!(!sync_file_path.exists(), "TempFile drop on non-Tokio thread must remove file before returning");
+  });
+  tokio::task::spawn_blocking(move || join.join().unwrap()).await.unwrap();
 }

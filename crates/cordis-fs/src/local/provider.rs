@@ -370,6 +370,9 @@ impl FsProvider for LocalFs {
     self.run(url, ctx, false, move |e, t, ctx, r, u| remove_local_sync(&e, t, &ctx, &r, &u, recursive))
   }
   fn remove_sync(&self, url: &Url, recursive: bool, ctx: &OpContext) -> Option<FsResult<()>> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+      return None;
+    }
     let ctx = self.effective_ctx(ctx);
     Some((|| {
       let (p, t) = to_path_cow(url)?;
