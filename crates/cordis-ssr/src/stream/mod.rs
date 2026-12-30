@@ -2,31 +2,31 @@ mod blocking;
 mod engine;
 mod in_order;
 mod ppr;
+mod splice;
 mod walk;
 
 pub use ppr::{PostponedSlot, PostponedSlots, PostponedState, PprKey, PprKeyRing, prepare_resume, prerender, prerender_with_options, resume};
 
 use crate::{
   error::SsrError,
-  escape::{escape_attr, write_attr, write_escaped_attr, write_escaped_attr_preserving_entities, write_escaped_script_content},
-  head::{AttrCollector, DEFAULT_MAX_HEAD_ELEMENTS, HeadCollector, HeadKeySet, LinkHeaderSet},
+  head::{AttrCollector, HeadCollector, HeadKeySet, LinkHeaderSet},
   html::{DeferredPayload, Html},
-  http::{is_same_origin_path, is_valid_http_field_value},
-  response::{AbortRegistration, AbortSignal, DEFAULT_MAX_OUTPUT_BYTES, NoncePolicy, RenderOptions, ResponseMeta, TimeoutFuture, require_script_nonce},
-  sanitize::{AttrKind, classify_attr},
-  scan::{decode_entities, find_doc_markers, for_each_html_attr},
+  response::{AbortRegistration, AbortSignal, NoncePolicy, RenderOptions, ResponseMeta, TimeoutFuture, require_script_nonce},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use blocking::{render_to_string_opt, resolve_blocking_slice};
 use bytes::Bytes;
-use cordis_integrity::ascii::push_u64;
 use engine::{EngineMode, InFlight, OooMode, PendingBoundary, StreamEngine};
 use futures_util::{
   future::BoxFuture,
   stream::{Stream, StreamExt},
 };
+use splice::{
+  SpliceTrack, apply_doc_splices, assemble_sync_final, assemble_with_root_attrs, assemble_with_root_attrs_tracked, find_closing_tail_start, maybe_append_tail_scripts, merge_attrs, tail_scripts_extra,
+  validate_bootstrap, write_bootstrap_scripts, write_js_escaped_string, write_root_attr_tpls, write_script, write_swap_rc_call, write_tpl_open,
+};
 use std::{borrow::Cow, pin::Pin, prelude::v1::*, time::Duration};
-use walk::{HeadShell, Seg, WalkBudget, write_one_elem_attr};
+use walk::{Seg, WalkBudget};
 
 pub const FALLBACK: &str = "<section role=\"alert\"><p>This section is temporarily unavailable.</p></section>";
 pub(super) const SWAP_RUNTIME_BODY: &str = include_str!("../swap_runtime.js");
@@ -78,6 +78,10 @@ pub(super) fn shell_timeout_to(to: To, _: &RenderOptions) -> To {
   to
 }
 
+#[inline]
+pub(super) fn codec_ensure(cond: bool, msg: &str) -> Result<(), SsrError> {
+  if cond { Ok(()) } else { Err(SsrError::Codec(msg.into())) }
+}
 pub(super) fn limit_err(what: &str, max: usize) -> SsrError {
   SsrError::Limit(format!("max {what} ({max}) exceeded"))
 }
@@ -96,333 +100,17 @@ pub(super) fn slot_set<T>(v: &mut Vec<Option<T>>, idx: usize, val: T) {
 pub(super) fn slot_take<T>(v: &mut [Option<T>], idx: usize) -> Option<T> {
   v.get_mut(idx).and_then(Option::take)
 }
-fn splice_one(src: &str, span: Option<(usize, usize)>, a: &AttrCollector, base: &mut usize, max: Option<usize>) -> Result<Option<(usize, usize, String)>, SsrError> {
-  let Some((s, e)) = span else { return Ok(None) };
-  let rep = render_spliced_root_attrs(&src[s..e], a, base.saturating_sub(e - s), max)?;
-  *base = base.saturating_sub(e - s).saturating_add(rep.len());
-  Ok(Some((s, e, rep)))
-}
-fn splice_html_tracked(s: &mut String, a: &AttrCollector, base: &mut usize, max: Option<usize>, on_splice: impl FnOnce(usize, usize, usize)) -> Result<bool, SsrError> {
-  let span = (!a.entries.is_empty()).then(|| find_doc_markers(s, false, true, false).1).flatten();
-  Ok(
-    splice_one(s, span, a, base, max)?
-      .inspect(|(st, en, rep)| {
-        s.replace_range(*st..*en, rep);
-        on_splice(*st, *en - *st, rep.len());
-      })
-      .is_some(),
-  )
-}
-pub(super) fn write_script(out: &mut String, nonce: Option<&str>, tail: &[&str]) {
-  out.push_str("<script");
-  if let Some(n) = nonce {
-    write_attr(out, "nonce", n);
-  }
-  out.extend(tail.iter().copied());
-}
 pub(super) fn attrs_empty(a: &[AttrCollector; 2]) -> bool {
   a[0].entries.is_empty() && a[1].entries.is_empty()
 }
 pub(super) fn check_max_bytes(total: usize, max_bytes: Option<usize>) -> Result<(), SsrError> {
   max_bytes.filter(|&max| total > max).map_or(Ok(()), |max| Err(limit_err("output bytes", max)))
 }
-#[inline]
-fn non_empty_str(s: Option<&str>) -> Option<&str> {
-  s.filter(|s| !s.is_empty())
-}
 pub(super) fn check_aborted(sig: Option<&AbortSignal>) -> Result<(), SsrError> {
   if sig.is_some_and(AbortSignal::is_aborted) { Err(SsrError::Aborted) } else { Ok(()) }
 }
-pub(super) fn tail_scripts_extra(has_island: bool, bootstrap: Option<&RenderOptions>, nonce: Option<&str>) -> usize {
-  let nl = nonce.map_or(0, |n| n.len() + 9);
-  let boot = bootstrap.map_or(0, |o| {
-    non_empty_str(o.bootstrap_script_content.as_deref()).map_or(0, |c| c.len() + 17 + nl)
-      + o.bootstrap_scripts.iter().map(|s| s.len() + nl + 30).sum::<usize>()
-      + o.bootstrap_modules.iter().map(|s| s.len() + nl + 44).sum::<usize>()
-  });
-  usize::from(has_island) * (ISLAND_RUNTIME_BODY.len() + 17 + nl) + boot
-}
-pub(super) fn write_bootstrap_scripts(out: &mut String, nonce: Option<&str>, opts: &RenderOptions) {
-  if let Some(code) = non_empty_str(opts.bootstrap_script_content.as_deref()) {
-    write_script(out, nonce, &[">"]);
-    write_escaped_script_content(code, out);
-    out.push_str("</script>");
-  }
-  for (list, attr) in [(&opts.bootstrap_scripts, " src=\""), (&opts.bootstrap_modules, " type=\"module\" src=\"")] {
-    for src in list {
-      write_script(out, nonce, &[attr, escape_attr(src).as_ref(), "\" async></script>"]);
-    }
-  }
-}
 pub(super) fn valid_nonce(nonce: Option<&str>) -> Option<&str> {
   require_script_nonce(nonce, NoncePolicy::Disabled).ok().flatten()
-}
-pub(super) fn find_closing_tail_start(s: &str) -> Option<usize> {
-  let strip_tag = |b: &[u8], tag: &[u8]| {
-    let end = b.iter().rposition(|c| !c.is_ascii_whitespace()).filter(|&e| b[e] == b'>')?;
-    let i = b[..end].iter().rposition(|c| !c.is_ascii_whitespace()).map_or(0, |p| p + 1);
-    let start = i.checked_sub(tag.len() + 2)?;
-    (b[start..start + 2] == *b"</" && b[start + 2..i].eq_ignore_ascii_case(tag)).then_some(start)
-  };
-  strip_tag(&s.as_bytes()[..strip_tag(s.as_bytes(), b"html")?], b"body")
-}
-pub(super) fn write_tpl_open(o: &mut String, id_prefix: &str, user_prefix: &str, id: u64, dup_attr: Option<&str>, suffix: &str) {
-  o.reserve(48 + user_prefix.len() * 2 + suffix.len());
-  o.extend(["<template id=\"", id_prefix, user_prefix]);
-  push_u64(o, id);
-  if let Some(attr) = dup_attr {
-    o.extend(["\" ", attr, "=\"", user_prefix]);
-    push_u64(o, id);
-  }
-  o.push_str(suffix);
-}
-pub(super) fn write_swap_rc_call(out: &mut String, id: u64, prefix: &str) {
-  out.push_str("$cordisRC(");
-  push_u64(out, id);
-  if !prefix.is_empty() {
-    out.extend([",\"", prefix, "\""]);
-  }
-  out.push_str(")</script>");
-}
-const HEX: &[u8; 16] = b"0123456789abcdef";
-fn write_js_escaped_string(s: &str, out: &mut String) {
-  out.reserve(s.len().saturating_add(2));
-  out.push('"');
-  let mut last = 0;
-  for (i, ch) in s.char_indices() {
-    let esc = match ch {
-      '"' => "\\\"",
-      '\\' => "\\\\",
-      '\n' => "\\n",
-      '\r' => "\\r",
-      '\t' => "\\t",
-      '<' => "\\u003c",
-      '>' => "\\u003e",
-      '&' => "\\u0026",
-      '\u{2028}' => "\\u2028",
-      '\u{2029}' => "\\u2029",
-      c if (c as u32) < 0x20 => {
-        out.push_str(&s[last..i]);
-        let b = c as u8;
-        out.push_str("\\u00");
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-        last = i + ch.len_utf8();
-        continue;
-      }
-      _ => continue,
-    };
-    out.push_str(&s[last..i]);
-    out.push_str(esc);
-    last = i + ch.len_utf8();
-  }
-  out.push_str(&s[last..]);
-  out.push('"');
-}
-pub(super) fn merge_attrs(dst: &mut [AttrCollector; 2], src: [AttrCollector; 2]) {
-  for (d, s) in dst.iter_mut().zip(src) {
-    if d.entries.is_empty() {
-      *d = s;
-    } else if !s.entries.is_empty() {
-      d.extend_capped(s.entries, DEFAULT_MAX_HEAD_ELEMENTS);
-    }
-  }
-}
-fn render_spliced_root_attrs(raw_span: &str, hoisted: &AttrCollector, base_bytes: usize, max_output_bytes: Option<usize>) -> Result<String, SsrError> {
-  let mut raw_c = AttrCollector::default();
-  for_each_html_attr(raw_span, |n, v| {
-    raw_c.extend_capped([(Cow::Owned(n.to_owned()), Cow::Owned(v.unwrap_or("").to_owned()))], usize::MAX);
-    false
-  });
-  let (hs, mut budget) = (&hoisted.entries, WalkBudget::new(base_bytes, max_output_bytes, None));
-  let (mut used, mut out) = (vec![false; hs.len()], String::with_capacity(raw_span.len().saturating_add(hs.iter().map(|(k, v)| k.len() + v.len() + 4).sum())));
-  let write_pres = |out: &mut String, b: &mut WalkBudget, name: &str, rv: &str, extra: Option<&str>| {
-    if !b.check_bytes(out.len().saturating_add(name.len()).saturating_add(rv.len()).saturating_add(extra.map_or(4, |e| e.len().saturating_add(5)))) {
-      return;
-    }
-    out.extend([" ", name, "=\""]);
-    write_escaped_attr_preserving_entities(rv, out);
-    if let Some(hv) = extra {
-      if !rv.is_empty() && !hv.is_empty() {
-        out.push(' ');
-      }
-      write_escaped_attr(hv, out);
-    }
-    out.push('"');
-    b.check_bytes(out.len());
-  };
-  for (rn, rv) in &raw_c.entries {
-    let kind = classify_attr(rn);
-    if kind == AttrKind::Blocked {
-      continue;
-    }
-    if let Some(hi) = hoisted.find_index(rn) {
-      used[hi] = true;
-      let (hk, hv) = &hs[hi];
-      if rn.as_ref() == "class" {
-        write_pres(&mut out, &mut budget, "class", rv, Some(hv))
-      } else {
-        write_one_elem_attr::<false>(hk, hv, &mut out, 0, &mut budget);
-      }
-    } else if kind == AttrKind::Normal {
-      write_pres(&mut out, &mut budget, rn, rv, None);
-    } else {
-      write_one_elem_attr::<false>(rn, &decode_entities(rv), &mut out, 0, &mut budget);
-    }
-    budget.check_err()?;
-  }
-  for (i, (hk, hv)) in hs.iter().enumerate() {
-    if !used[i] {
-      write_one_elem_attr::<false>(hk, hv, &mut out, 0, &mut budget);
-      budget.check_err()?;
-    }
-  }
-  Ok(out)
-}
-pub(super) trait SpliceTrack {
-  fn on_pre_splice(&mut self, _s: usize, _old_len: usize, _new_len: usize) {}
-  fn on_body_splice(&mut self, _s: usize, _old_len: usize, _new_len: usize) {}
-  fn on_join_pre(&mut self, _head_base: usize, _body_base: usize) {}
-  fn on_final_splice(&mut self, _s: usize, _old_len: usize, _new_len: usize) {}
-  fn on_doc_splices(&mut self, _splices: &[(usize, usize, &str, bool)]) {}
-}
-impl SpliceTrack for () {}
-fn write_splices_sorted(src: &str, splices: &[(usize, usize, &str, bool)], out: &mut String) {
-  let mut pos = 0;
-  for &(s, e, rep, _) in splices {
-    if s >= pos {
-      out.extend([&src[pos..s], rep]);
-      pos = e;
-    }
-  }
-  out.push_str(&src[pos..]);
-}
-fn finish_prefix_splice(mut dst: String, cut: usize, mut prefix: String, prefix_add: usize, extra: usize, fill_prefix: impl FnOnce(&str, &mut String)) -> String {
-  let new_len = prefix.len().saturating_add(prefix_add).saturating_add(dst.len().saturating_sub(cut));
-  let in_place = dst.len() >= 4096 && cut <= 1024 && dst.capacity() >= new_len.saturating_add(extra);
-  prefix.reserve_exact(prefix_add.saturating_add(if in_place { 0 } else { dst.len().saturating_sub(cut).saturating_add(extra) }));
-  fill_prefix(&dst[..cut], &mut prefix);
-  if in_place {
-    dst.replace_range(..cut, &prefix);
-    dst
-  } else {
-    prefix.push_str(&dst[cut..]);
-    prefix
-  }
-}
-pub(super) fn apply_doc_splices(post: String, head_html: String, attrs: &[AttrCollector; 2], extra: usize, max_output_bytes: Option<usize>) -> Result<(String, [bool; 2]), SsrError> {
-  apply_doc_splices_tracked(post, head_html, attrs, extra, max_output_bytes, &mut ())
-}
-fn apply_doc_splices_tracked<T: SpliceTrack>(
-  mut post: String, mut head_html: String, attrs: &[AttrCollector; 2], extra: usize, max_output_bytes: Option<usize>, track: &mut T,
-) -> Result<(String, [bool; 2]), SsrError> {
-  let (head_pos, html_span, body_span) = find_doc_markers(&post, !head_html.is_empty(), !attrs[0].entries.is_empty(), !attrs[1].entries.is_empty());
-  let mut base = post.len().saturating_add(head_html.len());
-  let (html_rep, body_rep) = (splice_one(&post, html_span, &attrs[0], &mut base, max_output_bytes)?, splice_one(&post, body_span, &attrs[1], &mut base, max_output_bytes)?);
-  let (mut splices, mut n) = ([(0usize, 0usize, "", false); 3], 0);
-  for s in head_pos.map(|hp| (hp, hp, head_html.as_str(), true)).into_iter().chain([&html_rep, &body_rep].into_iter().flatten().map(|r| (r.0, r.1, r.2.as_str(), false))) {
-    (splices[n], n) = (s, n + 1);
-  }
-  let res = if n == 0 {
-    post.reserve(extra);
-    post
-  } else {
-    let sl = &mut splices[..n];
-    sl.sort_unstable_by_key(|&(s, e, _, _)| (s, e));
-    track.on_doc_splices(sl);
-    if n == 1 && head_pos == Some(0) && post.capacity() < post.len() + head_html.len() + extra {
-      head_html.reserve_exact(post.len() + extra);
-      head_html.push_str(&post);
-      head_html
-    } else {
-      let (new_len, max_end) = sl.iter().fold((post.len(), 0usize), |(nl, me), &(s, e, rep, _)| (nl.saturating_sub(e - s).saturating_add(rep.len()), me.max(e)));
-      let prefix_add = new_len.saturating_sub(post.len() - max_end);
-      finish_prefix_splice(post, max_end, String::new(), prefix_add, extra, |pre, out| write_splices_sorted(pre, sl, out))
-    }
-  };
-  Ok((res, [html_rep.is_some(), body_rep.is_some()]))
-}
-fn write_root_attr_tpls(id: u64, user_prefix: &str, attrs: &[AttrCollector; 2], out: &mut String, scratch: &mut String, budget: &mut WalkBudget) {
-  for (prefix, a) in [("cordis-ha-", &attrs[0]), ("cordis-ba-", &attrs[1])] {
-    if budget.err.is_some() || a.entries.is_empty() {
-      continue;
-    }
-    scratch.clear();
-    if !a.entries.iter().all(|(n, v)| write_one_elem_attr::<false>(n, v, scratch, out.len(), budget)) || scratch.is_empty() {
-      continue;
-    }
-    write_tpl_open(out, prefix, user_prefix, id, None, "\"><i");
-    out.extend([scratch.as_str(), "></i></template>"]);
-    budget.check_bytes(out.len());
-  }
-}
-pub(super) fn assemble_with_root_attrs(
-  shell: HeadShell, head_html: String, body: String, attrs: &[AttrCollector; 2], extra: usize, max_output_bytes: Option<usize>,
-) -> Result<(String, [bool; 2]), SsrError> {
-  assemble_with_root_attrs_tracked(shell, head_html, body, attrs, extra, max_output_bytes, &mut ())
-}
-pub(super) fn assemble_with_root_attrs_tracked<T: SpliceTrack>(
-  (pre, close_tag): HeadShell, head_html: String, body: String, attrs: &[AttrCollector; 2], extra: usize, max_output_bytes: Option<usize>, track: &mut T,
-) -> Result<(String, [bool; 2]), SsrError> {
-  let Some(mut p) = pre else { return apply_doc_splices_tracked(body, head_html, attrs, extra, max_output_bytes, track) };
-  let close_len = close_tag.map_or(0, |t| t.len() + 3);
-  let mut base = p.len().saturating_add(head_html.len()).saturating_add(close_len).saturating_add(body.len());
-  let mut hs = splice_html_tracked(&mut p, &attrs[0], &mut base, max_output_bytes, |s, old, new| track.on_pre_splice(s, old, new))?;
-  let body_splice = splice_one(&body, (!attrs[1].entries.is_empty()).then(|| find_doc_markers(&body, false, false, true).2).flatten(), &attrs[1], &mut base, max_output_bytes)?;
-  if let Some((s, e, ref rep)) = body_splice {
-    track.on_body_splice(s, e - s, rep.len());
-  }
-  let head_base = p.len();
-  track.on_join_pre(head_base, head_base + head_html.len() + close_len);
-  let (bs, (body_cut, body_rep_len)) = (body_splice.is_some(), body_splice.as_ref().map_or((0, 0), |(s, e, r)| (*e, s + r.len())));
-  let mut res = finish_prefix_splice(body, body_cut, p, head_html.len() + close_len + body_rep_len, extra, |pre_body, out| {
-    out.push_str(&head_html);
-    if let Some(tag) = close_tag {
-      out.extend(["</", tag, ">"]);
-    }
-    if let Some((s, _, ref rep)) = body_splice {
-      out.extend([&pre_body[..s], rep.as_str()]);
-    }
-  });
-  if !hs {
-    let mut res_len = res.len();
-    hs = splice_html_tracked(&mut res, &attrs[0], &mut res_len, max_output_bytes, |s, old, new| track.on_final_splice(s, old, new))?;
-  }
-  Ok((res, [hs, bs]))
-}
-pub(super) fn validate_bootstrap(opts: &RenderOptions) -> Result<(), SsrError> {
-  if !opts.has_bootstrap() {
-    return Ok(());
-  }
-  if let Some(bad) = opts.bootstrap_scripts.iter().chain(&opts.bootstrap_modules).find(|src| !is_same_origin_path(src) || !is_valid_http_field_value(src)) {
-    return Err(SsrError::from(format!("invalid bootstrap script URL: {bad:?}")));
-  }
-  require_script_nonce(opts.nonce.as_deref(), opts.nonce_policy).map(|_| ())
-}
-pub(super) fn maybe_append_tail_scripts(html: &mut String, has_island: bool, bootstrap: Option<&RenderOptions>, nonce: Option<&str>, policy: NoncePolicy) -> Result<(), SsrError> {
-  if !has_island && bootstrap.is_none() {
-    return Ok(());
-  }
-  let nonce = require_script_nonce(nonce, policy)?;
-  let tail = find_closing_tail_start(html).map(|idx| html.split_off(idx));
-  if has_island {
-    write_script(html, nonce, &[">", ISLAND_RUNTIME_BODY, "</script>"]);
-  }
-  if let Some(o) = bootstrap {
-    write_bootstrap_scripts(html, nonce, o);
-  }
-  if let Some(tail) = tail {
-    html.push_str(&tail);
-  }
-  Ok(())
-}
-pub(super) fn assemble_sync_final(shell: HeadShell, head_html: String, body: String, attrs: &[AttrCollector; 2], has_island: bool, opts: Option<&RenderOptions>) -> Result<String, SsrError> {
-  let (nonce, policy, max_bytes) = opts.map_or((None, NoncePolicy::Disabled, Some(DEFAULT_MAX_OUTPUT_BYTES)), |o| (o.nonce.as_deref(), o.nonce_policy, o.max_output_bytes));
-  let boot = opts.filter(|o| o.has_bootstrap());
-  let (mut html, _) = assemble_with_root_attrs(shell, head_html, body, attrs, tail_scripts_extra(has_island, boot, nonce), max_bytes)?;
-  maybe_append_tail_scripts(&mut html, has_island, boot, nonce, policy)?;
-  check_max_bytes(html.len(), max_bytes)?;
-  Ok(html)
 }
 
 #[derive(Default)]

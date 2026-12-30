@@ -1,0 +1,316 @@
+use super::{
+  HeadState, Seg, WalkBudget,
+  emit::{emit_slot_marker, push_defer, push_pend, push_seg},
+};
+use crate::{
+  head::HeadCollector,
+  html::{Attrs, Html, TemplateChunkFlags},
+  sanitize::TagFlags,
+  scan::TemplateScanState,
+  stream::{DeferFut, Pend, SuspFut},
+};
+use std::{borrow::Cow, prelude::v1::*};
+
+pub(in crate::stream) trait TmplSink {
+  const HAS_TMPL: bool;
+  fn state(&self) -> Option<&TemplateScanState> {
+    None
+  }
+  fn suppresses_nonce(&self) -> bool {
+    false
+  }
+  fn blocks_slot_markers(&self) -> bool {
+    false
+  }
+  fn in_template(&self) -> bool {
+    false
+  }
+  fn push_raw(&mut self, r: &str, out: &mut String);
+  fn push_typed_chunk(&mut self, s: Cow<'static, str>, flags: TemplateChunkFlags, out: &mut String);
+  fn emit(&mut self, out: &mut String, elem: Option<(&str, TagFlags, bool)>, plain_text: bool, write_fn: impl FnOnce(&mut String, usize) -> bool) -> bool;
+  #[inline(always)]
+  fn emit_ok(&mut self, out: &mut String, elem: Option<(&str, TagFlags, bool)>, plain_text: bool, write_fn: impl FnOnce(&mut String)) {
+    self.emit(out, elem, plain_text, |o, _| {
+      write_fn(o);
+      true
+    });
+  }
+}
+impl TmplSink for () {
+  const HAS_TMPL: bool = false;
+  #[inline(always)]
+  fn push_raw(&mut self, r: &str, out: &mut String) {
+    out.push_str(r);
+  }
+  #[inline(always)]
+  fn push_typed_chunk(&mut self, s: Cow<'static, str>, _flags: TemplateChunkFlags, out: &mut String) {
+    match s {
+      Cow::Owned(owned) if out.is_empty() => *out = owned,
+      other => out.push_str(&other),
+    }
+  }
+  #[inline(always)]
+  fn emit(&mut self, out: &mut String, _: Option<(&str, TagFlags, bool)>, _: bool, write_fn: impl FnOnce(&mut String, usize) -> bool) -> bool {
+    write_fn(out, 0)
+  }
+}
+pub(in crate::stream) struct WithTmpl<'a>(pub(in crate::stream) &'a mut TemplateScanState, pub(in crate::stream) &'a mut String);
+impl TmplSink for WithTmpl<'_> {
+  const HAS_TMPL: bool = true;
+  #[inline(always)]
+  fn state(&self) -> Option<&TemplateScanState> {
+    Some(self.0)
+  }
+  #[inline(always)]
+  fn suppresses_nonce(&self) -> bool {
+    self.0.suppresses_nonce()
+  }
+  #[inline(always)]
+  fn blocks_slot_markers(&self) -> bool {
+    self.0.blocks_slot_markers()
+  }
+  #[inline(always)]
+  fn in_template(&self) -> bool {
+    self.0.in_template()
+  }
+  #[inline(always)]
+  fn push_raw(&mut self, r: &str, out: &mut String) {
+    self.0.push_raw(r, out);
+  }
+  #[inline(always)]
+  fn push_typed_chunk(&mut self, s: Cow<'static, str>, flags: TemplateChunkFlags, out: &mut String) {
+    self.0.push_typed_chunk(s, flags, out);
+  }
+  #[inline(always)]
+  fn emit(&mut self, out: &mut String, elem: Option<(&str, TagFlags, bool)>, plain_text: bool, write_fn: impl FnOnce(&mut String, usize) -> bool) -> bool {
+    self.0.emit_direct(out, self.1, elem, plain_text, write_fn)
+  }
+}
+
+pub(in crate::stream) trait WalkMode {
+  const TRACK_NONCES: bool = false;
+  fn track_rawtext(&self) -> bool {
+    false
+  }
+  fn wants_island_preload(&self) -> bool {
+    false
+  }
+  fn id_prefix(&self) -> &str {
+    ""
+  }
+  fn on_head<T: TmplSink>(&mut self, v: Vec<Html>, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) -> Option<Vec<Html>> {
+    hoist_or_flatten_head(None, v)
+  }
+  fn on_root_attrs<T: TmplSink>(&mut self, _is_body: bool, _attrs: Attrs, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) {}
+  fn on_island_preload<T: TmplSink>(&mut self, _preload: Html, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) {}
+  fn seed_raw_context(&mut self, _out: &str, _budget: &mut WalkBudget) {}
+  fn mark_dirty_tail(&mut self) {}
+  fn on_head_tag(&mut self, _tag: &'static str, _ch: Vec<Html>, _out: &mut String, _budget: &mut WalkBudget) -> bool {
+    false
+  }
+  fn on_async<T: TmplSink>(
+    &mut self, (fb_node, _err_fb): (Option<Html>, Option<Box<Html>>), _content: SuspFut, _out: &mut String, _tmpl: &mut T, _budget: &mut WalkBudget, _scanning: bool,
+  ) -> Option<(Option<Html>, Option<u64>)> {
+    Some((fb_node, None))
+  }
+  fn on_postponed<T: TmplSink>(
+    &mut self, _key: Cow<'static, str>, fb: Html, _err_fb: Option<Box<Html>>, _out: &mut String, _tmpl: &mut T, _budget: &mut WalkBudget,
+  ) -> Option<(Option<Html>, Option<u64>)> {
+    Some((Some(fb), None))
+  }
+  fn on_deferred<T: TmplSink>(&mut self, _key: Cow<'static, str>, _fut: DeferFut, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) {}
+  fn on_end_slot(&mut self, _id: u64, _end_off: usize) {}
+  fn record_nonce_offset(&mut self, _off: usize) {}
+}
+
+pub(in crate::stream) fn hoist_or_flatten_head(head: Option<&mut HeadState>, v: Vec<Html>) -> Option<Vec<Html>> {
+  if let Some(hs) = head {
+    hs.hoisted.extend(v);
+    return None;
+  }
+  if v.len() <= 1 && v.first().is_none_or(|n| !matches!(n, Html::Fragment(_) | Html::Head(_) | Html::HtmlAttrs(_) | Html::BodyAttrs(_))) {
+    return Some(v);
+  }
+  let mut hc = HeadCollector::default();
+  hc.extend(v);
+  Some(hc.finish(None).0)
+}
+
+#[derive(Default)]
+pub(in crate::stream) struct BufferedWalk {
+  pub(in crate::stream) hs: HeadState,
+  pub(in crate::stream) segs: Vec<Seg>,
+  pub(in crate::stream) pend: Pend,
+  pub(in crate::stream) in_order: bool,
+  pub(in crate::stream) is_head: bool,
+  pub(in crate::stream) hoist_head: bool,
+  pub(in crate::stream) hoist_island_preload: bool,
+  pub(in crate::stream) track_rawtext: bool,
+  pub(in crate::stream) blocked_defer: bool,
+  pub(in crate::stream) dirty_tail: bool,
+  pub(in crate::stream) blocked_slots: Vec<u64>,
+}
+impl BufferedWalk {
+  #[cold]
+  #[inline(never)]
+  fn seed_html5_from_prefix(&mut self, out: &str, budget: &mut WalkBudget) {
+    self.track_rawtext = true;
+    if let Some(pre) = self.hs.shell.0.as_deref() {
+      budget.html5.feed_raw(pre);
+    }
+    for seg in &self.segs {
+      if let Seg::Html(h) | Seg::CleanHtml(h) = seg {
+        budget.html5.feed_raw(h);
+      }
+    }
+    budget.html5.feed_raw(out);
+  }
+  fn push_seg_clean(&mut self, out: &mut String, seg: Seg, budget: &mut WalkBudget) {
+    let clean = !std::mem::take(&mut self.dirty_tail);
+    push_seg(&mut self.segs, out, seg, budget, clean);
+  }
+  fn is_blocked<T: TmplSink>(&mut self, _out: &str, tmpl: &T, budget: &mut WalkBudget, scanning: bool) -> bool {
+    self.blocked_defer || if T::HAS_TMPL { tmpl.blocks_slot_markers() } else { (scanning || self.track_rawtext) && budget.in_rawtext() }
+  }
+}
+impl WalkMode for BufferedWalk {
+  #[inline(always)]
+  fn track_rawtext(&self) -> bool {
+    self.track_rawtext
+  }
+  #[inline(always)]
+  fn wants_island_preload(&self) -> bool {
+    self.hoist_head || self.hoist_island_preload
+  }
+  fn seed_raw_context(&mut self, out: &str, budget: &mut WalkBudget) {
+    if !self.track_rawtext {
+      self.seed_html5_from_prefix(out, budget);
+    }
+  }
+  #[inline(always)]
+  fn mark_dirty_tail(&mut self) {
+    self.dirty_tail = true;
+  }
+  fn on_head<T: TmplSink>(&mut self, v: Vec<Html>, out: &mut String, tmpl: &T, budget: &mut WalkBudget, scanning: bool) -> Option<Vec<Html>> {
+    if !self.in_order && self.hoist_head {
+      self.hs.hoisted.extend(v);
+      return None;
+    }
+    if self.in_order {
+      if !self.is_blocked(out, tmpl, budget, scanning) {
+        self.push_seg_clean(out, Seg::Head(v), budget);
+      }
+      return None;
+    }
+    hoist_or_flatten_head(None, v)
+  }
+  fn on_root_attrs<T: TmplSink>(&mut self, is_body: bool, attrs: Attrs, out: &mut String, tmpl: &T, budget: &mut WalkBudget, scanning: bool) {
+    if !self.in_order && self.hoist_head {
+      self.hs.hoisted.extend([if is_body { Html::BodyAttrs(attrs) } else { Html::HtmlAttrs(attrs) }]);
+    } else if self.in_order && (self.is_head || !self.is_blocked(out, tmpl, budget, scanning)) {
+      self.push_seg_clean(out, Seg::RootAttrs(is_body, attrs), budget);
+    }
+  }
+  fn on_island_preload<T: TmplSink>(&mut self, preload: Html, out: &mut String, tmpl: &T, budget: &mut WalkBudget, scanning: bool) {
+    if (self.hoist_head || self.hoist_island_preload) && !self.is_blocked(out, tmpl, budget, scanning) {
+      self.hs.hoisted.extend([preload]);
+    }
+  }
+  fn on_head_tag(&mut self, tag: &'static str, ch: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
+    if !self.in_order && self.hoist_head {
+      self.hs.capture_head_tag(tag, ch, out, Some(budget), true);
+      true
+    } else if self.in_order {
+      self.push_seg_clean(out, Seg::HeadTag(tag, ch), budget);
+      true
+    } else {
+      false
+    }
+  }
+  fn on_async<T: TmplSink>(
+    &mut self, (_fb_node, err_fb): (Option<Html>, Option<Box<Html>>), content: SuspFut, out: &mut String, tmpl: &mut T, budget: &mut WalkBudget, scanning: bool,
+  ) -> Option<(Option<Html>, Option<u64>)> {
+    let blocked = self.is_blocked(out, tmpl, budget, scanning);
+    self.in_order = true;
+    let id = push_pend(&mut self.pend.0, &mut self.pend.1, err_fb, content, budget)?;
+    if blocked {
+      self.blocked_slots.push(id);
+    }
+    self.push_seg_clean(out, Seg::Slot(id), budget);
+    None
+  }
+  fn on_deferred<T: TmplSink>(&mut self, key: Cow<'static, str>, fut: DeferFut, out: &mut String, tmpl: &T, budget: &mut WalkBudget, scanning: bool) {
+    if self.is_blocked(out, tmpl, budget, scanning) {
+      return;
+    }
+    self.in_order = true;
+    if let Some(id) = push_defer(&mut self.pend.0, &mut self.pend.1, key, fut, budget) {
+      self.push_seg_clean(out, Seg::Slot(id), budget);
+    }
+  }
+}
+
+pub(in crate::stream) struct OooWalk<'a, 'b, 'p> {
+  pub(in crate::stream) head: Option<&'a mut HeadState>,
+  pub(in crate::stream) pend: Option<&'b mut Pend>,
+  pub(in crate::stream) id_prefix: &'p str,
+  pub(in crate::stream) hoist_island_preload: bool,
+}
+impl WalkMode for OooWalk<'_, '_, '_> {
+  #[inline(always)]
+  fn track_rawtext(&self) -> bool {
+    self.pend.is_some()
+  }
+  #[inline(always)]
+  fn wants_island_preload(&self) -> bool {
+    self.hoist_island_preload && self.head.is_some()
+  }
+  fn id_prefix(&self) -> &str {
+    self.id_prefix
+  }
+  fn on_head<T: TmplSink>(&mut self, v: Vec<Html>, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) -> Option<Vec<Html>> {
+    hoist_or_flatten_head(self.head.as_deref_mut(), v)
+  }
+  fn on_root_attrs<T: TmplSink>(&mut self, is_body: bool, attrs: Attrs, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) {
+    if let Some(hs) = self.head.as_deref_mut() {
+      hs.hoisted.extend([if is_body { Html::BodyAttrs(attrs) } else { Html::HtmlAttrs(attrs) }]);
+    }
+  }
+  fn on_island_preload<T: TmplSink>(&mut self, preload: Html, _out: &mut String, tmpl: &T, budget: &mut WalkBudget, _scanning: bool) {
+    let blocked = if T::HAS_TMPL { tmpl.blocks_slot_markers() } else { budget.in_rawtext() };
+    if self.hoist_island_preload
+      && !blocked
+      && let Some(hs) = self.head.as_deref_mut()
+    {
+      hs.hoisted.extend([preload]);
+    }
+  }
+  fn on_head_tag(&mut self, tag: &'static str, ch: Vec<Html>, out: &mut String, budget: &mut WalkBudget) -> bool {
+    if let Some(hs) = self.head.as_deref_mut() {
+      hs.capture_head_tag(tag, ch, out, Some(budget), false);
+      true
+    } else {
+      false
+    }
+  }
+  fn on_async<T: TmplSink>(
+    &mut self, (fb_node, err_fb): (Option<Html>, Option<Box<Html>>), content: SuspFut, out: &mut String, tmpl: &mut T, budget: &mut WalkBudget, _scanning: bool,
+  ) -> Option<(Option<Html>, Option<u64>)> {
+    let blocked = if T::HAS_TMPL { tmpl.blocks_slot_markers() } else { budget.in_rawtext() };
+    let slot_id = match self.pend.as_deref_mut().filter(|_| !blocked) {
+      Some((v, nid)) => {
+        let id = push_pend(v, nid, err_fb, content, budget)?;
+        emit_slot_marker(tmpl, out, self.id_prefix, id);
+        Some(id)
+      }
+      None => None,
+    };
+    Some((fb_node, slot_id))
+  }
+  fn on_deferred<T: TmplSink>(&mut self, key: Cow<'static, str>, fut: DeferFut, _out: &mut String, tmpl: &T, budget: &mut WalkBudget, _scanning: bool) {
+    let blocked = if T::HAS_TMPL { tmpl.blocks_slot_markers() } else { budget.in_rawtext() };
+    if let Some((v, nid)) = self.pend.as_deref_mut().filter(|_| !blocked) {
+      let _ = push_defer(v, nid, key, fut, budget);
+    }
+  }
+}

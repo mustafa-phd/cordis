@@ -12,9 +12,44 @@ pub(crate) use html5::{Html5Scanner, TemplateScanState};
 use memchr::{memchr, memchr2, memchr3};
 use ns::{NsStack, TagMatch, TagPending};
 use std::prelude::v1::*;
-#[inline]
-pub(super) fn is_boundary_byte(c: u8) -> bool {
-  c.is_ascii_whitespace() || matches!(c, b'/' | b'>')
+const B_WS: u8 = 1 << 0;
+const B_BOUNDARY: u8 = 1 << 1;
+const B_ATTR_STOP: u8 = 1 << 2;
+const B_TAG_CHAR: u8 = 1 << 3;
+const BYTE_CLASS: [u8; 256] = {
+  let mut t = [0u8; 256];
+  let mut i = 0usize;
+  while i < 256 {
+    let b = i as u8;
+    let mut f = 0u8;
+    if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C) {
+      f |= B_WS | B_BOUNDARY | B_ATTR_STOP;
+    }
+    if matches!(b, b'/' | b'>') {
+      f |= B_BOUNDARY | B_ATTR_STOP;
+    }
+    if matches!(b, b'=' | b'"' | b'\'' | b'{' | b'}') {
+      f |= B_ATTR_STOP;
+    }
+    if b.is_ascii_alphanumeric() || b == b'-' {
+      f |= B_TAG_CHAR;
+    }
+    t[i] = f;
+    i += 1;
+  }
+  t
+};
+#[inline(always)]
+pub(super) const fn is_boundary_byte(c: u8) -> bool {
+  (BYTE_CLASS[c as usize] & B_BOUNDARY) != 0
+}
+#[inline(always)]
+pub(super) const fn is_tag_name_byte(c: u8) -> bool {
+  (BYTE_CLASS[c as usize] & B_TAG_CHAR) != 0
+}
+#[inline(always)]
+pub(super) const fn is_ascii_ws(c: u8) -> bool {
+  (BYTE_CLASS[c as usize] & B_WS) != 0
 }
 #[inline]
 pub(super) fn is_tag_match(s: &str, pre: &str, tag: &[u8], allow_eof: bool) -> bool {
@@ -48,8 +83,9 @@ pub(super) fn find_close_quote<const STOP_LT: bool>(b: &[u8], start: usize, q: u
 pub fn scan_tag_open_with(s: &str, brace_hook: Option<fn(&str) -> Option<usize>>) -> Result<(&str, &str, bool), TagOpenError> {
   if brace_hook.is_some() { scan_tag_open_inner::<true>(s, brace_hook) } else { scan_tag_open_inner::<false>(s, None) }
 }
-fn is_attr_stop(b: u8) -> bool {
-  matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C | b'=' | b'>' | b'/' | b'"' | b'\'' | b'{' | b'}')
+#[inline(always)]
+const fn is_attr_stop(b: u8) -> bool {
+  (BYTE_CLASS[b as usize] & B_ATTR_STOP) != 0
 }
 fn is_foreign_font_breakout_attr(name: &[u8]) -> bool {
   matches!(name.len(), 4 | 5) && (name.eq_ignore_ascii_case(b"color") || name.eq_ignore_ascii_case(b"face") || name.eq_ignore_ascii_case(b"size"))
