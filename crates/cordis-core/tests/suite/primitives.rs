@@ -1,7 +1,10 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
-use cordis_core::{AbortController, AggregateError, Context, CoreError, EffectOutput, lock, now_epoch_ms};
+use cordis_core::{AbortController, AbortSignal, AggregateError, Component, Context, CoreError, EffectOutput, EventOptions, event_key, lock, now_epoch_ms};
+
+event_key!(WaitPing => "abort-test/ping");
 
 #[tokio::test]
 async fn abort_controller_listeners_wakers_and_scoped_cleanup() {
@@ -39,6 +42,134 @@ async fn abort_controller_listeners_wakers_and_scoped_cleanup() {
   let l = late.clone();
   sig.on_abort(move || l.store(true, Ordering::SeqCst));
   assert!(late.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn abort_signal_pre_aborted_constructors() {
+  let sig = AbortSignal::abort();
+  assert!(sig.is_aborted());
+  assert_eq!(sig.reason(), None);
+  assert_eq!(sig.listener_count(), 0);
+  assert_eq!(sig.aborted_with_reason().await, "aborted");
+
+  let seen = Arc::new(Mutex::new(String::new()));
+  let s = seen.clone();
+  let _sub = sig.on_abort_with_reason_scoped(move |r| *s.lock().unwrap() = r.to_owned());
+  assert_eq!(seen.lock().unwrap().as_str(), "aborted");
+  assert_eq!(sig.listener_count(), 0);
+
+  let sig_r = AbortSignal::abort_with_reason("manual");
+  assert!(sig_r.is_aborted());
+  assert_eq!(sig_r.reason().as_deref(), Some("manual"));
+  assert_eq!(sig_r.listener_count(), 0);
+  assert_eq!(sig_r.aborted_with_reason().await, "manual");
+
+  let s2 = seen.clone();
+  let _sub2 = sig_r.on_abort_with_reason_scoped(move |r| *s2.lock().unwrap() = r.to_owned());
+  assert_eq!(seen.lock().unwrap().as_str(), "manual");
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_signal_timeout_virtual_time_and_early_drop() {
+  let zero = AbortSignal::timeout(Duration::ZERO);
+  assert!(zero.is_aborted());
+  assert_eq!(zero.reason().as_deref(), Some("timeout"));
+  assert_eq!(zero.listener_count(), 0);
+
+  let timed = AbortSignal::timeout(Duration::from_secs(5));
+  assert!(!timed.is_aborted());
+  assert_eq!(timed.reason(), None);
+  tokio::time::advance(Duration::from_secs(4)).await;
+  tokio::task::yield_now().await;
+  assert!(!timed.is_aborted());
+
+  tokio::time::advance(Duration::from_secs(1)).await;
+  assert_eq!(timed.aborted_with_reason().await, "timeout");
+  assert!(timed.is_aborted());
+  assert_eq!(timed.reason().as_deref(), Some("timeout"));
+
+  let dropped = AbortSignal::timeout(Duration::from_secs(10));
+  let fired = Arc::new(AtomicBool::new(false));
+  let f = fired.clone();
+  dropped.on_abort(move || f.store(true, Ordering::SeqCst));
+  drop(dropped);
+  tokio::time::advance(Duration::from_secs(15)).await;
+  tokio::task::yield_now().await;
+  assert!(!fired.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn abort_signal_any_fast_paths_dedup_precedence_and_cleanup() {
+  let empty = AbortSignal::any(std::iter::empty());
+  assert!(!empty.is_aborted() && empty.reason().is_none() && empty.listener_count() == 0);
+
+  let c1 = AbortController::new();
+  let s1 = c1.signal();
+  let single = AbortSignal::any([s1.clone()]);
+  assert!(single.ptr_eq(&s1) && s1.listener_count() == 0);
+
+  let dup_single = AbortSignal::any([s1.clone(), s1.clone()]);
+  assert!(dup_single.ptr_eq(&s1) && s1.listener_count() == 0);
+
+  let pre = AbortSignal::any([s1.clone(), AbortSignal::abort_with_reason("first"), AbortSignal::abort_with_reason("second")]);
+  assert!(pre.is_aborted());
+  assert_eq!(pre.reason().as_deref(), Some("first"));
+  assert_eq!(s1.listener_count(), 0);
+
+  let c2 = AbortController::new();
+  let s2 = c2.signal();
+  let comp = AbortSignal::any([s1.clone(), s1.clone(), s2.clone()]);
+  assert!(!comp.is_aborted());
+  assert_eq!((s1.listener_count(), s2.listener_count()), (1, 1));
+
+  c2.abort_with_reason("second-won");
+  assert!(comp.is_aborted());
+  assert_eq!(comp.reason().as_deref(), Some("second-won"));
+  assert_eq!((s1.listener_count(), s2.listener_count()), (0, 0));
+
+  c1.abort_with_reason("first-late");
+  assert_eq!(comp.reason().as_deref(), Some("second-won"));
+
+  let (ca, cb) = (AbortController::new(), AbortController::new());
+  let (sa, sb) = (ca.signal(), cb.signal());
+  let reasonless = AbortSignal::any([sa.clone(), sb.clone()]);
+  ca.abort();
+  assert!(reasonless.is_aborted());
+  assert_eq!(reasonless.reason(), None);
+  assert_eq!((sa.listener_count(), sb.listener_count()), (0, 0));
+
+  let (cx, cy) = (AbortController::new(), AbortController::new());
+  let (sx, sy) = (cx.signal(), cy.signal());
+  let scoped = AbortSignal::any([sx.clone(), sy.clone()]);
+  assert_eq!((sx.listener_count(), sy.listener_count()), (1, 1));
+  drop(scoped);
+  assert_eq!((sx.listener_count(), sy.listener_count()), (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_signal_any_with_fiber_signal_and_timeout_in_wait_for() {
+  let ctx = Context::new();
+  let fiber_sig = ctx.fiber().signal();
+  let combined = AbortSignal::any([fiber_sig.clone(), AbortSignal::timeout(Duration::from_secs(2))]);
+  assert_eq!(fiber_sig.listener_count(), 1);
+
+  let mut wait = ctx.wait_for::<WaitPing>(EventOptions::default(), Some(combined));
+  assert!(futures_util::poll!(wait.as_mut()).is_pending());
+  tokio::time::advance(Duration::from_secs(2)).await;
+  let err = wait.await.unwrap_err();
+  assert!(matches!(err, CoreError::Custom(ref m) if m == "timeout"), "unexpected error: {err:?}");
+  assert_eq!(fiber_sig.listener_count(), 0);
+
+  let child = ctx.use_component(Component::new(|_| Ok(EffectOutput::None))).unwrap();
+  child.await_active().await.unwrap();
+  let child_sig = child.signal();
+  let combined2 = AbortSignal::any([child_sig.clone(), AbortSignal::timeout(Duration::from_secs(10))]);
+  let mut wait2 = ctx.wait_for::<WaitPing>(EventOptions::default(), Some(combined2));
+  assert!(futures_util::poll!(wait2.as_mut()).is_pending());
+  child.dispose().await.unwrap();
+  let err2 = wait2.await.unwrap_err();
+  assert!(matches!(err2, CoreError::Aborted), "unexpected error: {err2:?}");
+  assert_eq!(child_sig.listener_count(), 0);
 }
 
 #[tokio::test]
