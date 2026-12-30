@@ -30,11 +30,11 @@ fn sample_slsa_statement(artifact_bytes: &[u8]) -> InTotoStatement<SlsaProvenanc
         name: Some("Cargo.lock".to_owned()),
         uri: Some("git+https://github.com/mustafa-phd/cordis@refs/heads/main".to_owned()),
         digest: BTreeMap::from([("blake3".to_owned(), blake3_hash(b"cargo-lock-bytes").to_hex())]),
-        media_type: None,
+        ..ResourceDescriptor::default()
       }],
     },
     run_details: SlsaRunDetails {
-      builder: SlsaBuilder { id: "https://cordis.dev/builders/ci/v1".to_owned(), version: builder_version },
+      builder: SlsaBuilder { id: "https://cordis.dev/builders/ci/v1".to_owned(), version: builder_version, builder_dependencies: Vec::new() },
       metadata: Some(SlsaBuildMetadata { invocation_id: Some("inv-0001".to_owned()), started_on: Some("2026-01-01T00:00:00Z".to_owned()), finished_on: Some("2026-01-01T00:01:00Z".to_owned()) }),
       byproducts: Vec::new(),
     },
@@ -280,7 +280,7 @@ fn resource_descriptor_and_in_toto_statement_hardening() {
   rd.validate_digests().unwrap();
 
   // Empty digest map rejected.
-  let empty_rd = ResourceDescriptor { name: Some("x".to_owned()), uri: None, digest: BTreeMap::new(), media_type: None };
+  let empty_rd = ResourceDescriptor { name: Some("x".to_owned()), ..ResourceDescriptor::default() };
   assert!(matches!(empty_rd.validate_digests(), Err(IntegrityError::Serialization(_))));
 
   // Invalid algorithm keys rejected (empty, uppercase, space, >32B).
@@ -297,17 +297,17 @@ fn resource_descriptor_and_in_toto_statement_hardening() {
 
   // Invalid hex values rejected (empty, odd, uppercase, >128 chars).
   for bad_hex in ["", "abc", "ABCDEF"] {
-    let bad = ResourceDescriptor { name: Some("x".to_owned()), uri: None, digest: BTreeMap::from([("custom-alg".to_owned(), bad_hex.to_owned())]), media_type: None };
+    let bad = ResourceDescriptor { name: Some("x".to_owned()), digest: BTreeMap::from([("custom-alg".to_owned(), bad_hex.to_owned())]), ..ResourceDescriptor::default() };
     let res = bad.validate_digests();
     assert!(matches!(res, Err(IntegrityError::InvalidHex(_))), "expected InvalidHex for hex {bad_hex:?}, got: {res:?}");
   }
-  let long_hex = ResourceDescriptor { name: Some("x".to_owned()), uri: None, digest: BTreeMap::from([("custom-alg".to_owned(), "a".repeat(130))]), media_type: None };
+  let long_hex = ResourceDescriptor { name: Some("x".to_owned()), digest: BTreeMap::from([("custom-alg".to_owned(), "a".repeat(130))]), ..ResourceDescriptor::default() };
   let long_hex_res = long_hex.validate_digests();
   assert!(matches!(long_hex_res, Err(IntegrityError::LimitExceeded { kind: "in-toto digest hex bytes", .. })), "expected LimitExceeded for 130-char hex, got: {long_hex_res:?}");
 
   // Wrong byte lengths for blake3, sha256, sha384, sha512 rejected.
   for (alg, wrong_hex_len) in [("blake3", 62), ("sha256", 66), ("sha384", 64), ("sha512", 96)] {
-    let bad = ResourceDescriptor { name: Some("x".to_owned()), uri: None, digest: BTreeMap::from([(alg.to_owned(), "a".repeat(wrong_hex_len))]), media_type: None };
+    let bad = ResourceDescriptor { name: Some("x".to_owned()), digest: BTreeMap::from([(alg.to_owned(), "a".repeat(wrong_hex_len))]), ..ResourceDescriptor::default() };
     assert!(matches!(bad.validate_digests(), Err(IntegrityError::InvalidHex(_))), "expected InvalidHex for {alg} len {wrong_hex_len}");
   }
 
@@ -316,11 +316,11 @@ fn resource_descriptor_and_in_toto_statement_hardening() {
   for i in 0..=MAX_IN_TOTO_DIGESTS_PER_SUBJECT {
     too_many_digests.insert(format!("alg-{i}"), "deadbeef".to_owned());
   }
-  let over_rd = ResourceDescriptor { name: Some("x".to_owned()), uri: None, digest: too_many_digests, media_type: None };
+  let over_rd = ResourceDescriptor { name: Some("x".to_owned()), digest: too_many_digests, ..ResourceDescriptor::default() };
   assert!(matches!(over_rd.validate_digests(), Err(IntegrityError::LimitExceeded { kind: "in-toto subject digests", .. })));
 
   // Missing blake3 digest rejected by verify_blake3.
-  let sha256_only = ResourceDescriptor { name: Some("x".to_owned()), uri: None, digest: BTreeMap::from([("sha256".to_owned(), "a".repeat(64))]), media_type: None };
+  let sha256_only = ResourceDescriptor { name: Some("x".to_owned()), digest: BTreeMap::from([("sha256".to_owned(), "a".repeat(64))]), ..ResourceDescriptor::default() };
   assert!(matches!(sha256_only.verify_blake3(art_a), Err(IntegrityError::Serialization(_))));
 
   // Empty string subject name rejected.
@@ -411,24 +411,24 @@ fn resource_descriptor_camelcase_in_toto_v1_digest_algorithms() {
   // Valid camelCase in-toto v1 algorithms: 40-char (SHA-1) and 64-char (SHA-256) git object digests + dirHash.
   for alg in ["gitCommit", "gitTree", "gitBlob", "gitTag"] {
     for valid_hex in [&sha1_hex, &sha256_hex] {
-      let rd = ResourceDescriptor { name: Some("src".to_owned()), uri: None, digest: BTreeMap::from([(alg.to_owned(), valid_hex.clone())]), media_type: None };
+      let rd = ResourceDescriptor { name: Some("src".to_owned()), digest: BTreeMap::from([(alg.to_owned(), valid_hex.clone())]), ..ResourceDescriptor::default() };
       rd.validate_digests().unwrap_or_else(|e| panic!("expected {alg} len {} to succeed, got {e}", valid_hex.len()));
     }
   }
-  let dir_rd = ResourceDescriptor { name: Some("tree".to_owned()), uri: None, digest: BTreeMap::from([("dirHash".to_owned(), dir_hash_hex)]), media_type: None };
+  let dir_rd = ResourceDescriptor { name: Some("tree".to_owned()), digest: BTreeMap::from([("dirHash".to_owned(), dir_hash_hex)]), ..ResourceDescriptor::default() };
   dir_rd.validate_digests().unwrap();
 
   // Invalid lengths and uppercase hex for git object algorithms rejected.
   for alg in ["gitCommit", "gitTree", "gitBlob", "gitTag"] {
     for bad_hex in ["a".repeat(38), "a".repeat(42), "a".repeat(62), "a".repeat(66), "A".repeat(40), "B".repeat(64)] {
-      let rd = ResourceDescriptor { name: Some("src".to_owned()), uri: None, digest: BTreeMap::from([(alg.to_owned(), bad_hex.clone())]), media_type: None };
+      let rd = ResourceDescriptor { name: Some("src".to_owned()), digest: BTreeMap::from([(alg.to_owned(), bad_hex.clone())]), ..ResourceDescriptor::default() };
       assert!(matches!(rd.validate_digests(), Err(IntegrityError::InvalidHex(_))), "expected InvalidHex for {alg} value {bad_hex:?}");
     }
   }
 
   // Uppercase-initial, digit-initial, and punctuation-initial algorithm names remain rejected.
   for bad_alg in ["SHA256", "GitCommit", "DirHash", "1sha256", "-gitCommit", "_gitCommit", "git Commit"] {
-    let rd = ResourceDescriptor { name: Some("src".to_owned()), uri: None, digest: BTreeMap::from([(bad_alg.to_owned(), sha1_hex.clone())]), media_type: None };
+    let rd = ResourceDescriptor { name: Some("src".to_owned()), digest: BTreeMap::from([(bad_alg.to_owned(), sha1_hex.clone())]), ..ResourceDescriptor::default() };
     assert!(matches!(rd.validate_digests(), Err(IntegrityError::Serialization(_))), "expected Serialization error for bad algorithm {bad_alg:?}");
   }
 }
@@ -477,8 +477,13 @@ fn slsa_provenance_policy_pins_dependency_digests_and_builder_version() {
   // Split-entry bypass prevention: two descriptors sharing the same URI each carrying only one of two pinned digests MUST fail.
   let mut split_stmt = sample_slsa_statement(artifact);
   split_stmt.predicate.build_definition.resolved_dependencies = vec![
-    ResourceDescriptor { name: Some("dep-a".to_owned()), uri: Some(source_uri.to_owned()), digest: BTreeMap::from([("gitCommit".to_owned(), git_commit.to_owned())]), media_type: None },
-    ResourceDescriptor { name: Some("dep-b".to_owned()), uri: Some(source_uri.to_owned()), digest: BTreeMap::from([("blake3".to_owned(), cargo_lock_blake3.clone())]), media_type: None },
+    ResourceDescriptor { name: Some("dep-a".to_owned()), uri: Some(source_uri.to_owned()), digest: BTreeMap::from([("gitCommit".to_owned(), git_commit.to_owned())]), ..ResourceDescriptor::default() },
+    ResourceDescriptor {
+      name: Some("dep-b".to_owned()),
+      uri: Some(source_uri.to_owned()),
+      digest: BTreeMap::from([("blake3".to_owned(), cargo_lock_blake3.clone())]),
+      ..ResourceDescriptor::default()
+    },
   ];
   let multi_alg_policy = SlsaProvenancePolicy::new().require_dependency_digest(source_uri, "gitCommit", git_commit).require_dependency_digest(source_uri, "blake3", &cargo_lock_blake3);
   assert!(matches!(multi_alg_policy.verify(&split_stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
@@ -488,7 +493,7 @@ fn slsa_provenance_policy_pins_dependency_digests_and_builder_version() {
     name: Some("dep-full".to_owned()),
     uri: Some(source_uri.to_owned()),
     digest: BTreeMap::from([("gitCommit".to_owned(), git_commit.to_owned()), ("blake3".to_owned(), cargo_lock_blake3)]),
-    media_type: None,
+    ..ResourceDescriptor::default()
   });
   multi_alg_policy.verify(&split_stmt.predicate).unwrap();
 
@@ -498,4 +503,280 @@ fn slsa_provenance_policy_pins_dependency_digests_and_builder_version() {
 
   let mismatched_ver_policy = SlsaProvenancePolicy::new().require_builder_version("cordis-builder", "2.0.0");
   assert!(matches!(mismatched_ver_policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
+}
+
+#[test]
+fn slsa_v1_descriptor_and_builder_dependencies_roundtrip_and_compat() {
+  use cordis_integrity::{decode_postcard, encode_postcard};
+
+  let artifact = b"external-ci-slsa-v1-artifact";
+  let artifact_blake3 = blake3_hash(artifact).to_hex();
+  let toolchain_sha256 = "11".repeat(32);
+
+  // External in-toto v1 / SLSA v1.0 JSON using downloadLocation, content, annotations, and builderDependencies.
+  let external_json = serde_json::json!({
+    "_type": IN_TOTO_STATEMENT_V1_TYPE,
+    "subject": [{
+      "name": "cordis-plugin.wasm",
+      "digest": { "blake3": artifact_blake3 },
+      "downloadLocation": "https://releases.cordis.dev/plugins/cordis-plugin.wasm",
+      "mediaType": "application/wasm",
+      "annotations": { "releaseChannel": "stable", "buildNumber": 42 }
+    }],
+    "predicateType": SLSA_PROVENANCE_V1_PREDICATE_TYPE,
+    "predicate": {
+      "buildDefinition": {
+        "buildType": "https://slsa-framework.github.io/github-actions-buildtypes/workflow/v1",
+        "externalParameters": { "workflow": "release.yml" },
+        "resolvedDependencies": [
+          {
+            "uri": "git+https://github.com/mustafa-phd/cordis@refs/tags/v1.0.0",
+            "downloadLocation": "https://github.com/mustafa-phd/cordis/archive/v1.0.0.tar.gz",
+            "annotations": { "ref": "refs/tags/v1.0.0" }
+          },
+          {
+            "name": "build-config.toml",
+            "content": "cHJvZmlsZSA9ICJyZWxlYXNlIgo=",
+            "mediaType": "application/toml"
+          }
+        ]
+      },
+      "runDetails": {
+        "builder": {
+          "id": "https://github.com/actions/runner/github-hosted",
+          "version": { "runner": "2.320.0" },
+          "builderDependencies": [{
+            "name": "rustc-toolchain",
+            "uri": "pkg:oci/rust@sha256:1111",
+            "digest": { "sha256": toolchain_sha256 },
+            "downloadLocation": "https://ghcr.io/v2/cordis/rust/manifests/1.100.1",
+            "annotations": { "channel": "1.100.1", "hardened": true }
+          }]
+        },
+        "byproducts": [{
+          "name": "build.log",
+          "content": "b2sK",
+          "mediaType": "text/plain"
+        }]
+      }
+    }
+  });
+
+  let stmt: InTotoStatement<SlsaProvenanceV1> = serde_json::from_value(external_json.clone()).unwrap();
+  stmt.validate().unwrap();
+  let roundtripped = serde_json::to_value(&stmt).unwrap();
+  assert_eq!(roundtripped, external_json);
+
+  // Verify DSSE sign + decode_typed_statement round-trip preserves all fields verbatim.
+  let signer = kp(70);
+  let env = DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &stmt).unwrap();
+  let decoded = env.decode_typed_statement::<SlsaProvenanceV1>().unwrap();
+  assert_eq!(decoded, stmt);
+
+  // Backward compatibility: legacy JSON omitting downloadLocation, content, annotations, and builderDependencies deserializes cleanly.
+  let legacy_json = serde_json::json!({
+    "_type": IN_TOTO_STATEMENT_V1_TYPE,
+    "subject": [{ "name": "legacy.wasm", "digest": { "blake3": artifact_blake3 } }],
+    "predicateType": SLSA_PROVENANCE_V1_PREDICATE_TYPE,
+    "predicate": {
+      "buildDefinition": {
+        "buildType": "https://cordis.dev/build/v1",
+        "externalParameters": {}
+      },
+      "runDetails": {
+        "builder": { "id": "https://cordis.dev/builders/legacy" }
+      }
+    }
+  });
+  let legacy_stmt: InTotoStatement<SlsaProvenanceV1> = serde_json::from_value(legacy_json).unwrap();
+  legacy_stmt.validate().unwrap();
+  assert!(legacy_stmt.subject[0].download_location.is_none());
+  assert!(legacy_stmt.subject[0].content.is_none());
+  assert!(legacy_stmt.subject[0].annotations.is_none());
+  assert!(legacy_stmt.predicate.run_details.builder.builder_dependencies.is_empty());
+  let legacy_out = serde_json::to_string(&legacy_stmt).unwrap();
+  assert!(!legacy_out.contains("downloadLocation"));
+  assert!(!legacy_out.contains("builderDependencies"));
+
+  // Postcard compatibility for ResourceDescriptor both with and without annotations / optional fields.
+  let postcard_rd = ResourceDescriptor {
+    name: Some("toolchain".to_owned()),
+    uri: Some("pkg:oci/rust@1.100.1".to_owned()),
+    digest: BTreeMap::from([("sha256".to_owned(), toolchain_sha256)]),
+    download_location: Some("https://ghcr.io/cordis/rust".to_owned()),
+    media_type: Some("application/vnd.oci.image.manifest.v1+json".to_owned()),
+    content: Some("aGVsbG8=".to_owned()),
+    annotations: None,
+  };
+  let encoded = encode_postcard(&postcard_rd).unwrap();
+  let decoded_rd: ResourceDescriptor = decode_postcard(&encoded).unwrap();
+  assert_eq!(decoded_rd, postcard_rd);
+
+  let postcard_annotated = ResourceDescriptor {
+    uri: Some("git+https://github.com/mustafa-phd/cordis@main".to_owned()),
+    annotations: Some(BTreeMap::from([("channel".to_owned(), serde_json::json!("stable")), ("build".to_owned(), serde_json::json!(42))])),
+    ..ResourceDescriptor::default()
+  };
+  let encoded_ann = encode_postcard(&postcard_annotated).unwrap();
+  let decoded_ann: ResourceDescriptor = decode_postcard(&encoded_ann).unwrap();
+  assert_eq!(decoded_ann, postcard_annotated);
+}
+
+#[test]
+fn slsa_v1_split_descriptor_validation_and_bounds() {
+  use cordis_integrity::{
+    InTotoPredicate, MAX_IN_TOTO_DESCRIPTOR_ANNOTATION_KEY_BYTES, MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS, MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS_BYTES, MAX_IN_TOTO_DESCRIPTOR_CONTENT_BYTES,
+    MAX_IN_TOTO_DESCRIPTOR_URI_BYTES,
+  };
+
+  let artifact = b"split-validation-artifact";
+  let uri_only = ResourceDescriptor { uri: Some("git+https://github.com/mustafa-phd/cordis@main".to_owned()), ..ResourceDescriptor::default() };
+  let content_only = ResourceDescriptor { content: Some("aGVsbG8=".to_owned()), ..ResourceDescriptor::default() };
+
+  // URI-only and content-only pass validate_descriptor but fail strict validate_digests.
+  uri_only.validate_descriptor().unwrap();
+  content_only.validate_descriptor().unwrap();
+  assert!(matches!(uri_only.validate_digests(), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(content_only.validate_digests(), Err(IntegrityError::Serialization(_))));
+
+  // URI-only and content-only pass in resolvedDependencies, byproducts, and builderDependencies.
+  let mut stmt = sample_slsa_statement(artifact);
+  stmt.predicate.build_definition.resolved_dependencies = vec![uri_only.clone(), content_only.clone()];
+  stmt.predicate.run_details.builder.builder_dependencies = vec![uri_only.clone(), content_only.clone()];
+  stmt.predicate.run_details.byproducts = vec![uri_only.clone(), content_only.clone()];
+  stmt.validate().unwrap();
+  stmt.predicate.validate().unwrap();
+
+  // Digest-less subject fails even if uri and content are set.
+  let mut bad_subject = stmt.clone();
+  bad_subject.subject[0] =
+    ResourceDescriptor { name: Some("no-digest.wasm".to_owned()), uri: Some("https://example.com/a".to_owned()), content: Some("aGVsbG8=".to_owned()), ..ResourceDescriptor::default() };
+  assert!(matches!(bad_subject.validate(), Err(IntegrityError::Serialization(_))));
+
+  // Empty non-subject descriptors (nothing set, empty uri, or empty base64 content alone) fail.
+  for empty_desc in [
+    ResourceDescriptor::default(),
+    ResourceDescriptor { name: Some("only-name".to_owned()), ..ResourceDescriptor::default() },
+    ResourceDescriptor { uri: Some(String::new()), ..ResourceDescriptor::default() },
+    ResourceDescriptor { content: Some(String::new()), ..ResourceDescriptor::default() },
+  ] {
+    assert!(matches!(empty_desc.validate_descriptor(), Err(IntegrityError::Serialization(_))));
+  }
+
+  // Invalid digest format on a non-subject descriptor fails even when uri is present.
+  let mut bad_dep_digest = stmt.clone();
+  bad_dep_digest.predicate.build_definition.resolved_dependencies =
+    vec![ResourceDescriptor { uri: Some("https://example.com/dep".to_owned()), digest: BTreeMap::from([("sha256".to_owned(), "not-hex".to_owned())]), ..ResourceDescriptor::default() }];
+  assert!(matches!(bad_dep_digest.predicate.validate(), Err(IntegrityError::InvalidHex(_))));
+
+  // Invalid base64 content fails (both alone and with uri, and on subject).
+  let bad_b64 = ResourceDescriptor { uri: Some("https://example.com/dep".to_owned()), content: Some("!!!invalid-base64!!!".to_owned()), ..ResourceDescriptor::default() };
+  assert!(matches!(bad_b64.validate_descriptor(), Err(IntegrityError::Serialization(_))));
+
+  let mut bad_subject_b64 = stmt.clone();
+  bad_subject_b64.subject[0].content = Some("!!!invalid-base64!!!".to_owned());
+  assert!(matches!(bad_subject_b64.validate(), Err(IntegrityError::Serialization(_))));
+
+  // Oversized content fails with LimitExceeded.
+  let oversized_b64 = "A".repeat((MAX_IN_TOTO_DESCRIPTOR_CONTENT_BYTES + 3).div_ceil(3) * 4);
+  let huge_content = ResourceDescriptor { content: Some(oversized_b64), ..ResourceDescriptor::default() };
+  assert!(matches!(huge_content.validate_descriptor(), Err(IntegrityError::LimitExceeded { kind: "in-toto descriptor content bytes", .. })));
+
+  // Oversized uri and empty/oversized downloadLocation fail.
+  let long_uri = ResourceDescriptor { uri: Some("a".repeat(MAX_IN_TOTO_DESCRIPTOR_URI_BYTES + 1)), ..ResourceDescriptor::default() };
+  assert!(matches!(long_uri.validate_descriptor(), Err(IntegrityError::LimitExceeded { kind: "in-toto descriptor uri bytes", .. })));
+
+  let empty_dl = ResourceDescriptor { uri: Some("https://example.com/x".to_owned()), download_location: Some(String::new()), ..ResourceDescriptor::default() };
+  assert!(matches!(empty_dl.validate_descriptor(), Err(IntegrityError::Serialization(_))));
+
+  let long_dl = ResourceDescriptor { uri: Some("https://example.com/x".to_owned()), download_location: Some("a".repeat(MAX_IN_TOTO_DESCRIPTOR_URI_BYTES + 1)), ..ResourceDescriptor::default() };
+  assert!(matches!(long_dl.validate_descriptor(), Err(IntegrityError::LimitExceeded { kind: "in-toto descriptor downloadLocation bytes", .. })));
+
+  // Annotations count, key bounds, and serialized byte bounds enforced.
+  let too_many_ann: BTreeMap<String, serde_json::Value> = (0..=MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS).map(|i| (format!("k{i}"), serde_json::json!(i))).collect();
+  let over_ann_count = ResourceDescriptor { uri: Some("https://example.com/x".to_owned()), annotations: Some(too_many_ann), ..ResourceDescriptor::default() };
+  assert!(matches!(over_ann_count.validate_descriptor(), Err(IntegrityError::LimitExceeded { kind: "in-toto descriptor annotations", .. })));
+
+  let empty_ann_key = ResourceDescriptor { uri: Some("https://example.com/x".to_owned()), annotations: Some(BTreeMap::from([(String::new(), serde_json::json!(1))])), ..ResourceDescriptor::default() };
+  assert!(matches!(empty_ann_key.validate_descriptor(), Err(IntegrityError::Serialization(_))));
+
+  let long_ann_key = ResourceDescriptor {
+    uri: Some("https://example.com/x".to_owned()),
+    annotations: Some(BTreeMap::from([("k".repeat(MAX_IN_TOTO_DESCRIPTOR_ANNOTATION_KEY_BYTES + 1), serde_json::json!(1))])),
+    ..ResourceDescriptor::default()
+  };
+  assert!(matches!(long_ann_key.validate_descriptor(), Err(IntegrityError::LimitExceeded { kind: "in-toto descriptor annotation key bytes", .. })));
+
+  let huge_ann_val = ResourceDescriptor {
+    uri: Some("https://example.com/x".to_owned()),
+    annotations: Some(BTreeMap::from([("blob".to_owned(), serde_json::json!("x".repeat(MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS_BYTES + 1)))])),
+    ..ResourceDescriptor::default()
+  };
+  assert!(matches!(huge_ann_val.validate_descriptor(), Err(IntegrityError::LimitExceeded { kind: "in-toto descriptor annotations bytes", .. })));
+
+  // Excessive builderDependencies rejected with LimitExceeded.
+  let mut too_many_builder_deps = sample_slsa_statement(artifact);
+  too_many_builder_deps.predicate.run_details.builder.builder_dependencies =
+    (0..=MAX_IN_TOTO_SUBJECTS).map(|i| ResourceDescriptor { uri: Some(format!("pkg:oci/tool-{i}@1.0")), ..ResourceDescriptor::default() }).collect();
+  assert!(matches!(too_many_builder_deps.predicate.validate(), Err(IntegrityError::LimitExceeded { kind: "SLSA builderDependencies", .. })));
+}
+
+#[test]
+fn slsa_provenance_policy_enforces_required_builder_dependencies() {
+  use cordis_integrity::{SlsaProvenancePolicy, verify_slsa_provenance_v1_at};
+
+  let signer = kp(80);
+  let artifact = b"slsa-builder-dep-policy-artifact";
+  let tool_uri = "pkg:oci/cordis-builder-image@1.100.1";
+  let tool_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  let tool_blake3 = blake3_hash(b"cordis-builder-image-bytes").to_hex();
+
+  let mut stmt = sample_slsa_statement(artifact);
+  stmt.predicate.run_details.builder.builder_dependencies = vec![ResourceDescriptor {
+    name: Some("builder-image".to_owned()),
+    uri: Some(tool_uri.to_owned()),
+    digest: BTreeMap::from([("sha256".to_owned(), tool_sha256.to_owned()), ("blake3".to_owned(), tool_blake3.clone())]),
+    ..ResourceDescriptor::default()
+  }];
+  let env = DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &stmt).unwrap();
+
+  let mut store = TrustStore::new();
+  store.insert_with_roles(signer.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+
+  // Pinned builderDependencies digests (single + multi-algorithm) pass.
+  let policy = SlsaProvenancePolicy::new()
+    .allow_builder("https://cordis.dev/builders/ci/v1")
+    .require_builder_dependency_digest(tool_uri, "sha256", tool_sha256)
+    .require_builder_dependency_digest(tool_uri, "blake3", &tool_blake3);
+  verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, Some("cordis-plugin.wasm"), artifact, &policy).unwrap();
+
+  // Missing builderDependencies URI rejected with PolicyViolation.
+  let missing_policy = SlsaProvenancePolicy::new().require_builder_dependency_digest("pkg:oci/missing-tool@1.0", "sha256", tool_sha256);
+  assert!(matches!(missing_policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
+
+  // Mismatched builderDependencies digest rejected with PolicyViolation.
+  let mismatch_policy = SlsaProvenancePolicy::new().require_builder_dependency_digest(tool_uri, "sha256", "f".repeat(64));
+  assert!(matches!(mismatch_policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
+
+  // Invalid policy hex values rejected with PolicyViolation.
+  for bad_hex in ["", &"A".repeat(64), "zzzz", "abc"] {
+    let bad_policy = SlsaProvenancePolicy::new().require_builder_dependency_digest(tool_uri, "sha256", bad_hex);
+    assert!(matches!(bad_policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))), "expected PolicyViolation for {bad_hex:?}");
+  }
+
+  // Split-entry bypass prevention: two builderDependencies sharing the same URI each holding one of two pinned digests MUST fail.
+  let mut split_stmt = sample_slsa_statement(artifact);
+  split_stmt.predicate.run_details.builder.builder_dependencies = vec![
+    ResourceDescriptor { uri: Some(tool_uri.to_owned()), digest: BTreeMap::from([("sha256".to_owned(), tool_sha256.to_owned())]), ..ResourceDescriptor::default() },
+    ResourceDescriptor { uri: Some(tool_uri.to_owned()), digest: BTreeMap::from([("blake3".to_owned(), tool_blake3.clone())]), ..ResourceDescriptor::default() },
+  ];
+  assert!(matches!(policy.verify(&split_stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
+
+  // Adding a single descriptor with both pinned digests passes.
+  split_stmt.predicate.run_details.builder.builder_dependencies.push(ResourceDescriptor {
+    uri: Some(tool_uri.to_owned()),
+    digest: BTreeMap::from([("sha256".to_owned(), tool_sha256.to_owned()), ("blake3".to_owned(), tool_blake3)]),
+    ..ResourceDescriptor::default()
+  });
+  policy.verify(&split_stmt.predicate).unwrap();
 }

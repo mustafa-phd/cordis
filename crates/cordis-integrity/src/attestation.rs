@@ -27,9 +27,15 @@ pub const MAX_DSSE_SIGNATURES: usize = 16;
 pub const MAX_DSSE_KEYID_BYTES: usize = 64;
 pub const MAX_IN_TOTO_SUBJECTS: usize = 64;
 pub const MAX_IN_TOTO_DIGESTS_PER_SUBJECT: usize = 8;
+pub const MAX_IN_TOTO_DESCRIPTOR_URI_BYTES: usize = 2048;
+pub const MAX_IN_TOTO_DESCRIPTOR_CONTENT_BYTES: usize = 64 * 1024;
+pub const MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS: usize = 32;
+pub const MAX_IN_TOTO_DESCRIPTOR_ANNOTATION_KEY_BYTES: usize = 128;
+pub const MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS_BYTES: usize = 16 * 1024;
 
 const MAX_DSSE_SIG_B64_BYTES: usize = ML_DSA_65_SIGNATURE_LEN.div_ceil(3) * 4;
 const MAX_DSSE_PAYLOAD_B64_BYTES: usize = MAX_DSSE_PAYLOAD_BYTES.div_ceil(3) * 4;
+const MAX_IN_TOTO_DESCRIPTOR_CONTENT_B64_BYTES: usize = MAX_IN_TOTO_DESCRIPTOR_CONTENT_BYTES.div_ceil(3) * 4;
 const MAX_IN_TOTO_DIGEST_ALG_BYTES: usize = 32;
 const MAX_IN_TOTO_DIGEST_HEX_BYTES: usize = 128;
 const DSSE_ML_DSA_65_CONTEXT: &[u8] = b"cordis:integrity:dsse:v1";
@@ -219,34 +225,87 @@ impl DsseEnvelope {
 }
 
 /// in-toto Attestation Framework v1 ResourceDescriptor.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResourceDescriptor {
-  #[serde(default, skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
   pub uri: Option<String>,
-  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   pub digest: BTreeMap<String, String>,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub download_location: Option<String>,
   pub media_type: Option<String>,
+  pub content: Option<String>,
+  pub annotations: Option<BTreeMap<String, serde_json::Value>>,
+}
+
+impl Serialize for ResourceDescriptor {
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    if serializer.is_human_readable() {
+      #[derive(Serialize)]
+      #[serde(rename_all = "camelCase")]
+      struct Human<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: &'a Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        uri: &'a Option<String>,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        digest: &'a BTreeMap<String, String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        download_location: &'a Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        media_type: &'a Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        content: &'a Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        annotations: &'a Option<BTreeMap<String, serde_json::Value>>,
+      }
+      Human { name: &self.name, uri: &self.uri, digest: &self.digest, download_location: &self.download_location, media_type: &self.media_type, content: &self.content, annotations: &self.annotations }
+        .serialize(serializer)
+    } else {
+      let ann_json = self.annotations.as_ref().map(serde_json::to_string).transpose().map_err(serde::ser::Error::custom)?;
+      (&self.name, &self.uri, &self.digest, &self.download_location, &self.media_type, &self.content, &ann_json).serialize(serializer)
+    }
+  }
+}
+
+impl<'de> Deserialize<'de> for ResourceDescriptor {
+  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    if deserializer.is_human_readable() {
+      #[derive(Deserialize)]
+      #[serde(rename_all = "camelCase")]
+      struct Human {
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        uri: Option<String>,
+        #[serde(default)]
+        digest: BTreeMap<String, String>,
+        #[serde(default)]
+        download_location: Option<String>,
+        #[serde(default)]
+        media_type: Option<String>,
+        #[serde(default)]
+        content: Option<String>,
+        #[serde(default)]
+        annotations: Option<BTreeMap<String, serde_json::Value>>,
+      }
+      let h = Human::deserialize(deserializer)?;
+      Ok(Self { name: h.name, uri: h.uri, digest: h.digest, download_location: h.download_location, media_type: h.media_type, content: h.content, annotations: h.annotations })
+    } else {
+      type Binary = (Option<String>, Option<String>, BTreeMap<String, String>, Option<String>, Option<String>, Option<String>, Option<String>);
+      let (name, uri, digest, download_location, media_type, content, ann_json) = Binary::deserialize(deserializer)?;
+      let annotations = ann_json.map(|s| serde_json::from_str(&s)).transpose().map_err(serde::de::Error::custom)?;
+      Ok(Self { name, uri, digest, download_location, media_type, content, annotations })
+    }
+  }
 }
 
 impl ResourceDescriptor {
   pub fn with_blake3(name: impl Into<String>, digest: Blake3Hash) -> Self {
     let mut map = BTreeMap::new();
     map.insert("blake3".to_owned(), digest.to_hex());
-    Self { name: Some(name.into()), uri: None, digest: map, media_type: None }
+    Self { name: Some(name.into()), digest: map, ..Self::default() }
   }
 
-  /// Validates non-empty digest map, count bounds, algorithm keys (lowercase ASCII start with
-  /// ASCII alphanumeric, `-`, or `_` for in-toto v1 camelCase names), lowercase hex values, and
-  /// exact lengths for known algorithms (`blake3`, `sha256`, `sha384`, `sha512`, `gitCommit`,
-  /// `gitTree`, `gitBlob`, `gitTag`).
-  pub fn validate_digests(&self) -> Result<(), IntegrityError> {
-    if self.digest.is_empty() {
-      return Err(ser_err("in-toto resource descriptor must contain at least one digest"));
-    }
+  fn validate_present_digests(&self) -> Result<(), IntegrityError> {
     check_limit(self.digest.len(), MAX_IN_TOTO_DIGESTS_PER_SUBJECT, "in-toto subject digests")?;
     for (alg, hex) in &self.digest {
       check_bounded_str(alg.len(), MAX_IN_TOTO_DIGEST_ALG_BYTES, "in-toto digest algorithm bytes", Some("in-toto digest algorithm cannot be empty"))?;
@@ -270,6 +329,63 @@ impl ResourceDescriptor {
       if let Some(exp) = expected {
         return Err(IntegrityError::InvalidHex(format!("invalid {alg} subject digest hex: expected {exp} hex chars, got {}", hex.len())));
       }
+    }
+    Ok(())
+  }
+
+  fn validate_optional_fields(&self) -> Result<bool, IntegrityError> {
+    if let Some(name) = self.name.as_deref() {
+      check_limit(name.len(), MAX_IN_TOTO_DESCRIPTOR_URI_BYTES, "in-toto descriptor name bytes")?;
+    }
+    if let Some(uri) = self.uri.as_deref() {
+      check_limit(uri.len(), MAX_IN_TOTO_DESCRIPTOR_URI_BYTES, "in-toto descriptor uri bytes")?;
+    }
+    if let Some(dl) = self.download_location.as_deref() {
+      check_bounded_str(dl.len(), MAX_IN_TOTO_DESCRIPTOR_URI_BYTES, "in-toto descriptor downloadLocation bytes", Some("in-toto descriptor downloadLocation cannot be empty"))?;
+    }
+    if let Some(mt) = self.media_type.as_deref() {
+      check_limit(mt.len(), MAX_DSSE_PAYLOAD_TYPE_BYTES, "in-toto descriptor mediaType bytes")?;
+    }
+    let has_content = if let Some(b64) = self.content.as_deref() {
+      check_limit(b64.len(), MAX_IN_TOTO_DESCRIPTOR_CONTENT_B64_BYTES, "in-toto descriptor content bytes")?;
+      let decoded = BASE64_STANDARD.decode(b64).map_err(|e| ser_err(format!("invalid in-toto descriptor content base64: {e}")))?;
+      check_limit(decoded.len(), MAX_IN_TOTO_DESCRIPTOR_CONTENT_BYTES, "in-toto descriptor content bytes")?;
+      !decoded.is_empty()
+    } else {
+      false
+    };
+    if let Some(annotations) = &self.annotations {
+      check_limit(annotations.len(), MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS, "in-toto descriptor annotations")?;
+      for key in annotations.keys() {
+        check_bounded_str(key.len(), MAX_IN_TOTO_DESCRIPTOR_ANNOTATION_KEY_BYTES, "in-toto descriptor annotation key bytes", Some("in-toto descriptor annotation key cannot be empty"))?;
+      }
+      let encoded = serde_json::to_vec(annotations).map_err(ser_err)?;
+      check_limit(encoded.len(), MAX_IN_TOTO_DESCRIPTOR_ANNOTATIONS_BYTES, "in-toto descriptor annotations bytes")?;
+    }
+    Ok(has_content)
+  }
+
+  /// Validates non-empty digest map, count bounds, algorithm keys (lowercase ASCII start with
+  /// ASCII alphanumeric, `-`, or `_` for in-toto v1 camelCase names), lowercase hex values, and
+  /// exact lengths for known algorithms (`blake3`, `sha256`, `sha384`, `sha512`, `gitCommit`,
+  /// `gitTree`, `gitBlob`, `gitTag`).
+  pub fn validate_digests(&self) -> Result<(), IntegrityError> {
+    if self.digest.is_empty() {
+      return Err(ser_err("in-toto resource descriptor must contain at least one digest"));
+    }
+    self.validate_present_digests()
+  }
+
+  /// Validates a general in-toto v1 `ResourceDescriptor`, requiring at least one of non-empty
+  /// `uri`, non-empty `digest`, or valid non-empty base64 `content`, while validating all present
+  /// digests, optional fields, and size/count bounds.
+  pub fn validate_descriptor(&self) -> Result<(), IntegrityError> {
+    self.validate_present_digests()?;
+    let has_content = self.validate_optional_fields()?;
+    let has_uri = self.uri.as_deref().is_some_and(|u| !u.is_empty());
+    let has_digest = !self.digest.is_empty();
+    if !(has_uri || has_digest || has_content) {
+      return Err(ser_err("in-toto resource descriptor must contain at least one of uri, digest, or content"));
     }
     Ok(())
   }
@@ -326,6 +442,7 @@ impl<P> InTotoStatement<P> {
         }
       }
       s.validate_digests()?;
+      let _ = s.validate_optional_fields()?;
     }
     Ok(())
   }
@@ -366,6 +483,8 @@ pub struct SlsaBuilder {
   pub id: String,
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   pub version: BTreeMap<String, String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub builder_dependencies: Vec<ResourceDescriptor>,
 }
 
 /// SLSA Provenance v1.0 `runDetails.metadata`.
@@ -406,9 +525,11 @@ impl InTotoPredicate for SlsaProvenanceV1 {
     check_bounded_str(self.build_definition.build_type.len(), MAX_DSSE_PAYLOAD_TYPE_BYTES, "SLSA buildType bytes", Some("SLSA buildType cannot be empty"))?;
     check_bounded_str(self.run_details.builder.id.len(), MAX_DSSE_PAYLOAD_TYPE_BYTES, "SLSA builder.id bytes", Some("SLSA builder.id cannot be empty"))?;
     check_limit(self.build_definition.resolved_dependencies.len(), MAX_IN_TOTO_SUBJECTS, "SLSA resolvedDependencies")?;
-    self.build_definition.resolved_dependencies.iter().try_for_each(ResourceDescriptor::validate_digests)?;
+    self.build_definition.resolved_dependencies.iter().try_for_each(ResourceDescriptor::validate_descriptor)?;
+    check_limit(self.run_details.builder.builder_dependencies.len(), MAX_IN_TOTO_SUBJECTS, "SLSA builderDependencies")?;
+    self.run_details.builder.builder_dependencies.iter().try_for_each(ResourceDescriptor::validate_descriptor)?;
     check_limit(self.run_details.byproducts.len(), MAX_IN_TOTO_SUBJECTS, "SLSA byproducts")?;
-    self.run_details.byproducts.iter().try_for_each(ResourceDescriptor::validate_digests)?;
+    self.run_details.byproducts.iter().try_for_each(ResourceDescriptor::validate_descriptor)?;
     Ok(())
   }
 }
@@ -417,6 +538,39 @@ impl InTotoStatement<SlsaProvenanceV1> {
   pub fn slsa_v1(subject: Vec<ResourceDescriptor>, provenance: SlsaProvenanceV1) -> Self {
     Self::new(subject, SLSA_PROVENANCE_V1_PREDICATE_TYPE, provenance)
   }
+}
+
+fn index_descriptors_by_uri(descriptors: &[ResourceDescriptor]) -> FxHashMap<&str, Vec<&ResourceDescriptor>> {
+  let mut by_uri: FxHashMap<&str, Vec<&ResourceDescriptor>> = FxHashMap::default();
+  for desc in descriptors {
+    if let Some(uri) = desc.uri.as_deref() {
+      by_uri.entry(uri).or_default().push(desc);
+    }
+  }
+  by_uri
+}
+
+fn verify_pinned_digests(by_uri: &FxHashMap<&str, Vec<&ResourceDescriptor>>, required: &BTreeMap<String, BTreeMap<String, String>>, field_name: &str) -> Result<(), IntegrityError> {
+  for (uri, expected_digests) in required {
+    if expected_digests.is_empty() {
+      return Err(IntegrityError::PolicyViolation(format!("SLSA policy dependency {uri:?} requires at least one pinned digest")));
+    }
+    for (alg, expected_hex) in expected_digests {
+      if !is_valid_lowercase_hex(expected_hex) {
+        return Err(IntegrityError::PolicyViolation(format!("SLSA policy digest for {uri:?} ({alg}) must be non-empty even-length lowercase hex")));
+      }
+    }
+    let Some(descriptors) = by_uri.get(uri.as_str()) else {
+      return Err(IntegrityError::PolicyViolation(format!("SLSA {field_name} missing required dependency URI {uri:?}")));
+    };
+    let matched = descriptors
+      .iter()
+      .any(|desc| expected_digests.iter().all(|(alg, expected_hex)| desc.digest.get(alg).is_some_and(|actual_hex| constant_time_eq_bytes(actual_hex.as_bytes(), expected_hex.as_bytes()))));
+    if !matched {
+      return Err(IntegrityError::PolicyViolation(format!("SLSA {field_name} digest mismatch for URI {uri:?}")));
+    }
+  }
+  Ok(())
 }
 
 /// Exact-match policy for verifying SLSA Provenance v1.0 attestations.
@@ -428,6 +582,7 @@ pub struct SlsaProvenancePolicy {
   pub required_external_parameters: BTreeMap<String, serde_json::Value>,
   pub required_dependency_digests: BTreeMap<String, BTreeMap<String, String>>,
   pub required_builder_versions: BTreeMap<String, String>,
+  pub required_builder_dependencies: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl SlsaProvenancePolicy {
@@ -453,6 +608,9 @@ impl SlsaProvenancePolicy {
   pub fn require_builder_version(mut self, component: impl Into<String>, version: impl Into<String>) -> Self {
     (self.required_builder_versions.insert(component.into(), version.into()), self).1
   }
+  pub fn require_builder_dependency_digest(mut self, uri: impl Into<String>, algorithm: impl Into<String>, hex_digest: impl Into<String>) -> Self {
+    (self.required_builder_dependencies.entry(uri.into()).or_default().insert(algorithm.into(), hex_digest.into()), self).1
+  }
 
   pub fn verify(&self, provenance: &SlsaProvenanceV1) -> Result<(), IntegrityError> {
     provenance.validate()?;
@@ -474,36 +632,17 @@ impl SlsaProvenancePolicy {
       }
     }
     if !self.required_source_uris.is_empty() || !self.required_dependency_digests.is_empty() {
-      let mut deps_by_uri: FxHashMap<&str, Vec<&ResourceDescriptor>> = FxHashMap::default();
-      for dep in &provenance.build_definition.resolved_dependencies {
-        if let Some(uri) = dep.uri.as_deref() {
-          deps_by_uri.entry(uri).or_default().push(dep);
-        }
-      }
+      let deps_by_uri = index_descriptors_by_uri(&provenance.build_definition.resolved_dependencies);
       for uri in &self.required_source_uris {
         if !deps_by_uri.contains_key(uri.as_str()) {
           return Err(IntegrityError::PolicyViolation(format!("SLSA resolvedDependencies missing required source URI {uri:?}")));
         }
       }
-      for (uri, expected_digests) in &self.required_dependency_digests {
-        if expected_digests.is_empty() {
-          return Err(IntegrityError::PolicyViolation(format!("SLSA policy dependency {uri:?} requires at least one pinned digest")));
-        }
-        for (alg, expected_hex) in expected_digests {
-          if !is_valid_lowercase_hex(expected_hex) {
-            return Err(IntegrityError::PolicyViolation(format!("SLSA policy digest for {uri:?} ({alg}) must be non-empty even-length lowercase hex")));
-          }
-        }
-        let Some(descriptors) = deps_by_uri.get(uri.as_str()) else {
-          return Err(IntegrityError::PolicyViolation(format!("SLSA resolvedDependencies missing required dependency URI {uri:?}")));
-        };
-        let matched = descriptors
-          .iter()
-          .any(|desc| expected_digests.iter().all(|(alg, expected_hex)| desc.digest.get(alg).is_some_and(|actual_hex| constant_time_eq_bytes(actual_hex.as_bytes(), expected_hex.as_bytes()))));
-        if !matched {
-          return Err(IntegrityError::PolicyViolation(format!("SLSA resolvedDependencies digest mismatch for URI {uri:?}")));
-        }
-      }
+      verify_pinned_digests(&deps_by_uri, &self.required_dependency_digests, "resolvedDependencies")?;
+    }
+    if !self.required_builder_dependencies.is_empty() {
+      let builder_deps_by_uri = index_descriptors_by_uri(&provenance.run_details.builder.builder_dependencies);
+      verify_pinned_digests(&builder_deps_by_uri, &self.required_builder_dependencies, "builderDependencies")?;
     }
     if !self.required_external_parameters.is_empty() {
       let Some(ext_map) = provenance.build_definition.external_parameters.as_object() else {
