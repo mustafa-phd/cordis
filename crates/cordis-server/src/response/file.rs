@@ -429,13 +429,19 @@ pub(crate) mod native {
     Ok(confined)
   }
 
-  type RequestFileParams<'a> = (Option<&'a Headers>, bool, [(&'static str, &'static str); 3], usize, usize);
+  pub(crate) struct RequestFileParams<'a> {
+    pub(crate) req_hdrs: Option<&'a Headers>,
+    pub(crate) is_head: bool,
+    pub(crate) pre_buf: [(&'static str, &'static str); 3],
+    pub(crate) pre_len: usize,
+    pub(crate) inline_limit: usize,
+  }
 
   pub(crate) fn request_file_params(req: Option<&Request>, precompressed: bool) -> RequestFileParams<'_> {
     let (req_hdrs, is_head) = req.map_or((None, false), |r| ((!r.headers().is_empty()).then_some(r.headers()), r.method() == "HEAD"));
     let (pre_buf, pre_len) = precompressed.then(|| req_hdrs.and_then(|h| h.get_ntex_joined(&header::ACCEPT_ENCODING)).map(|ae| negotiate_precompressed(&ae))).flatten().unwrap_or(([("", ""); 3], 0));
     let inline_limit = if is_head || req_hdrs.is_some_and(|h| h.contains_ntex(&header::IF_NONE_MATCH) || h.contains_ntex(&header::IF_MODIFIED_SINCE)) { 0 } else { INLINE_STATIC_LIMIT as usize };
-    (req_hdrs, is_head, pre_buf, pre_len, inline_limit)
+    RequestFileParams { req_hdrs, is_head, pre_buf, pre_len, inline_limit }
   }
 
   pub(crate) async fn retry_fs_transient<T, Fut: Future<Output = Result<T, FsError>>>(mut f: impl FnMut() -> Fut) -> Result<T, FsError> {
@@ -564,7 +570,7 @@ pub(crate) mod native {
 
   async fn prepare_single_file(req: Option<&Request>, fs: &Fs, path: &str, opts: &SendFileOptions) -> Res<FileResponseOutcome> {
     let (confined, target, root_pfx) = resolve_target_fs_and_url(fs, path, opts).await.map_err(fs_err_to_server_error)?;
-    let (req_hdrs, is_head, pre_buf, pre_len, inline_limit) = request_file_params(req, opts.precompressed);
+    let RequestFileParams { req_hdrs, is_head, pre_buf, pre_len, inline_limit } = request_file_params(req, opts.precompressed);
     let pre_encs = &pre_buf[..pre_len];
     let policy = FileServePolicy { etag: opts.etag, last_modified: opts.last_modified, accept_ranges: opts.accept_ranges, content_type: opts.content_type.as_deref() };
 
