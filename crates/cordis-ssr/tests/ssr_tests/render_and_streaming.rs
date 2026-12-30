@@ -9885,3 +9885,155 @@ async fn insights_scanner_nonce_head_swaps_late_meta_and_lifecycle() {
   assert_eq!(render_to_string_with_options(h("p").text("bad"), &err_opts).await, Err(SsrError::from("invalid CSP nonce")));
   assert_eq!((sh.load(Ordering::SeqCst), al.load(Ordering::SeqCst), er.load(Ordering::SeqCst), she.load(Ordering::SeqCst)), (1, 1, 1, 1));
 }
+
+#[tokio::test]
+async fn ppr_in_order_indexed_spans_overlapping_adjacent_out_of_order_empty_and_large_counts() {
+  use cordis_integrity::Blake3Hasher;
+  use cordis_ssr::{NoncePolicy, PostponedSlots, PostponedState, PprKey, PprKeyRing, RenderOptions, StreamingMode, postpone, prepare_resume, prerender, resume};
+
+  let nonce = "dGVzdG5vbmNlMTIzNDU2Nzg";
+  let key_bytes = [0x5Au8; 32];
+  let key = PprKey::from_bytes(key_bytes);
+  let ring = PprKeyRing::new(key.clone());
+
+  let sign_wire = |wire: &WireFullPostponedState| -> Vec<u8> {
+    let payload = postcard::to_allocvec(wire).expect("encode wire");
+    let mut hasher = Blake3Hasher::new_keyed(&key_bytes);
+    hasher.update(b"cordis-ssr:ppr-state:v1").update_len_prefixed(&payload);
+    let mac = *hasher.finalize().as_bytes();
+    let mut env = Vec::with_capacity(33 + payload.len());
+    env.push(1u8);
+    env.extend_from_slice(&mac);
+    env.extend_from_slice(&payload);
+    env
+  };
+
+  // 1. Overlapping spans must be rejected on unsigned, serde Deserialize, AND signed fast-path decode.
+  let mut overlap_wire = wire_state_for_html("<div>aaaaaaaaaa</div>", vec![]);
+  overlap_wire.next_id = 2;
+  overlap_wire.slots.push(WirePostponedSlot {
+    id: 0,
+    key: "s0".into(),
+    is_head: false,
+    prelude_span: (5, 12),
+    error_fallback_html: None,
+    error_fallback_nonce_offsets: vec![],
+    error_fallback_has_island: false,
+  });
+  overlap_wire.slots.push(WirePostponedSlot {
+    id: 1,
+    key: "s1".into(),
+    is_head: false,
+    prelude_span: (10, 15),
+    error_fallback_html: None,
+    error_fallback_nonce_offsets: vec![],
+    error_fallback_has_island: false,
+  });
+  let overlap_raw = postcard::to_allocvec(&overlap_wire).expect("encode overlap");
+  assert!(matches!(PostponedState::from_bytes(&overlap_raw), Err(SsrError::Codec(_))));
+  assert!(matches!(postcard::from_bytes::<PostponedState>(&overlap_raw), Err(postcard::Error::SerdeDeCustom)));
+  let overlap_signed = sign_wire(&overlap_wire);
+  assert!(matches!(PostponedState::from_signed_bytes(&overlap_signed, &ring), Err(SsrError::Codec(_))));
+
+  // 2. Adjacent spans (zero static bytes between slots) + out-of-order slot IDs (body slot id=0 after head slot id=1).
+  let adj_page = document(
+    "en",
+    h("head").child(title("AdjOutOfOrder")).child(style(".hd-pre{}")).child(postpone("hd-slot", style(".hd-fb{}"))),
+    h("body")
+      .child(style(".bd-pre{}"))
+      .child(postpone("bd-0", Html::Fragment(vec![style(".fb0a{}"), h("script").text("fb0b")])))
+      .child(postpone("bd-1", Html::Fragment(vec![style(".fb1a{}"), h("script").text("fb1b")])))
+      .child(h("script").text("bd_post")),
+  );
+  let adj_state = prerender(adj_page).await.expect("prerender adjacent/out-of-order");
+  // Verify slot IDs are out-of-order relative to prelude_span (body slots allocated before head slot).
+  assert!(adj_state.slots().windows(2).any(|w| w[0].prelude_span().0 > w[1].prelude_span().0), "expected head slot to appear earlier in prelude than body slots");
+
+  let adj_raw = adj_state.to_bytes().expect("to_bytes");
+  let adj_from_bytes = PostponedState::from_bytes(&adj_raw).expect("from_bytes");
+  let adj_from_serde: PostponedState = postcard::from_bytes(&adj_raw).expect("serde deserialize");
+  let adj_signed = adj_state.to_signed_bytes(&key).expect("to_signed_bytes");
+  let adj_from_signed = PostponedState::from_signed_bytes(&adj_signed, &ring).expect("from_signed_bytes");
+  assert_eq!(adj_from_bytes, adj_state);
+  assert_eq!(adj_from_serde, adj_state);
+  assert_eq!(adj_from_signed, adj_state);
+
+  for state in [&adj_state, &adj_from_bytes, &adj_from_serde, &adj_from_signed] {
+    let slots = PostponedSlots::new()
+      .insert("hd-slot", async { h("meta").attr("name", "hd").attr("content", "ok") })
+      .insert("bd-0", async { h("span").text("live-0") })
+      .insert("bd-1", async { h("span").text("live-1") });
+    let html = drain_html_stream(resume(state, slots, RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::InOrder))).await.expect("in-order resume");
+    for expected in [
+      format!(r#"nonce="{nonce}">.hd-pre{{}}</style>"#),
+      r#"<meta name="hd" content="ok">"#.to_owned(),
+      format!(r#"<style nonce="{nonce}">.bd-pre{{}}</style>"#),
+      "<span>live-0</span><span>live-1</span>".to_owned(),
+      format!(r#"<script nonce="{nonce}">bd_post</script>"#),
+    ] {
+      assert!(html.contains(&expected), "missing {expected} in:\n{html}");
+    }
+    for stripped in [".hd-fb{}", ".fb0a{}", "fb0b", ".fb1a{}", "fb1b"] {
+      assert!(!html.contains(stripped), "fallback {stripped} must be stripped in:\n{html}");
+    }
+  }
+
+  // 3. Empty slots (0 postponed slots): both with and without static nonces across InOrder and OutOfOrder.
+  let empty_with_nonce = prerender(document("en", h("head").child(title("Empty")).child(style(".only-static{}")), h("body").child(h("p").text("plain")))).await.expect("prerender empty");
+  assert!(empty_with_nonce.slots().is_empty());
+  for mode in [StreamingMode::InOrder, StreamingMode::OutOfOrder] {
+    let err = prepare_resume(&empty_with_nonce, PostponedSlots::new(), RenderOptions::new().with_nonce_policy(NoncePolicy::PerRequest).with_streaming_mode(mode));
+    assert!(err.is_err(), "{mode:?}: empty-slots state with static style must require nonce");
+    let ok = drain_html_stream(resume(&empty_with_nonce, PostponedSlots::new(), RenderOptions::new().with_nonce(nonce).with_streaming_mode(mode))).await.expect("empty resume");
+    assert!(ok.contains(&format!(r#"nonce="{nonce}">.only-static{{}}</style>"#)));
+  }
+
+  let empty_no_nonce = prerender(document("en", h("head").child(title("Plain")), h("body").child(h("p").text("plain")))).await.expect("prerender plain");
+  let plain_io = drain_html_stream(resume(&empty_no_nonce, PostponedSlots::new(), RenderOptions::new().with_nonce_policy(NoncePolicy::PerRequest).with_streaming_mode(StreamingMode::InOrder)))
+    .await
+    .expect("plain");
+  assert!(plain_io.contains("<p>plain</p>"));
+
+  // 4. Large slot/nonce counts (256 slots, 1024 fallback nonces): fallback-only and mixed static+fallback.
+  let mut fb_only_children = Vec::with_capacity(256);
+  for i in 0..256usize {
+    let fbs: Vec<Html> = (0..4usize).map(|j| h("style").text(format!(".f{i}-{j}{{}}"))).collect();
+    fb_only_children.push(postpone(format!("s{i}"), fragment(fbs)));
+  }
+  let large_fb_only = prerender(document("en", h("head").child(title("LargeFB")), h("body").child(h("main").children(fb_only_children)))).await.expect("prerender 256s/1024n fb-only");
+  assert_eq!(large_fb_only.slots().len(), 256);
+  assert_eq!(large_fb_only.nonce_offsets().len(), 1024);
+
+  let large_signed = large_fb_only.to_signed_bytes(&key).expect("sign large");
+  let large_decoded = PostponedState::from_signed_bytes(&large_signed, &ring).expect("verify large");
+  assert_eq!(large_decoded, large_fb_only);
+
+  let mut large_slots = PostponedSlots::new();
+  for i in 0..256usize {
+    large_slots = large_slots.insert(format!("s{i}"), async move { h("i").text(format!("v{i}")) });
+  }
+  let large_io = drain_html_stream(resume(&large_decoded, large_slots, RenderOptions::new().with_nonce_policy(NoncePolicy::PerRequest).with_streaming_mode(StreamingMode::InOrder)))
+    .await
+    .expect("256s/1024n fallback-only InOrder must succeed without nonce");
+  assert!(large_io.contains("<i>v0</i>") && large_io.contains("<i>v255</i>"));
+  assert!(!large_io.contains(".f0-0{}") && !large_io.contains(".f255-3{}"));
+
+  // Mixed: 256 slots (1024 fallback nonces) + 2 static nonces (head & tail).
+  let mut mixed_children = Vec::with_capacity(257);
+  for i in 0..256usize {
+    let fbs: Vec<Html> = (0..4usize).map(|j| h("style").text(format!(".m{i}-{j}{{}}"))).collect();
+    mixed_children.push(postpone(format!("m{i}"), fragment(fbs)));
+  }
+  mixed_children.push(h("script").text("tail_static_ok"));
+  let large_mixed =
+    prerender(document("en", h("head").child(title("LargeMixed")).child(style(".head-static{}")), h("body").child(h("main").children(mixed_children)))).await.expect("prerender large mixed");
+  assert_eq!(large_mixed.nonce_offsets().len(), 1026);
+  let mut mixed_slots = PostponedSlots::new();
+  for i in 0..256usize {
+    mixed_slots = mixed_slots.insert(format!("m{i}"), async move { h("b").text(format!("r{i}")) });
+  }
+  let mixed_io = drain_html_stream(resume(&large_mixed, mixed_slots, RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::InOrder))).await.expect("large mixed InOrder");
+  assert_eq!(mixed_io.matches(&format!(r#"nonce="{nonce}""#)).count(), 2, "only the 2 static tags should receive nonces");
+  assert!(mixed_io.contains("<b>r0</b>") && mixed_io.contains("<b>r255</b>"));
+  assert!(!mixed_io.contains(".m0-0{}") && !mixed_io.contains(".m255-3{}"));
+}
