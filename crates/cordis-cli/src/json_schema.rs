@@ -45,7 +45,7 @@ fn build_node<'a>(schema: &'a SchemaType, depth: usize, em: &mut JsonSchemaEmitt
   let extra_cap = usize::from(desc.is_some()) + usize::from(default.is_some());
   let base = if matches!(
     schema.kind(),
-    SchemaKind::Boolean | SchemaKind::String { min_len: None, max_len: None, one_of: None, format: None } | SchemaKind::Union { .. } | SchemaKind::Ref(_) | SchemaKind::Not { .. }
+    SchemaKind::Boolean | SchemaKind::String { min_len: None, max_len: None, one_of: None, format: None, .. } | SchemaKind::Union { .. } | SchemaKind::Ref(_) | SchemaKind::Not { .. }
   ) {
     1
   } else {
@@ -101,7 +101,7 @@ fn write_json_schema<'a>(schema: &'a SchemaType, depth: usize, em: &mut JsonSche
       push_nk([*a, *b, *c, *e, m.filter(|x| *x > 0.0)].map(|v| v.filter(|x| x.is_finite()).map(V::Float)))
     }
     SchemaKind::Integer { min: a, max: b, exclusive_min: c, exclusive_max: e, multiple_of: m } => push_nk([*a, *b, *c, *e, m.filter(|x| *x > 0)].map(|v| v.map(V::Int))),
-    SchemaKind::String { min_len: mn, max_len: mx, one_of, format } if mn.is_some() || mx.is_some() || one_of.is_some() || format.is_some() => {
+    SchemaKind::String { min_len: mn, max_len: mx, one_of, format, .. } if mn.is_some() || mx.is_some() || one_of.is_some() || format.is_some() => {
       let ev = one_of.as_ref().map(|vs| V::Array(vs.iter().cloned().map(V::String).collect()));
       push_opts(out, [("minLength", mn.map(il)), ("maxLength", mx.map(il)), ("format", format.map(|f| V::String(f.as_str().into()))), ("enum", ev)]);
     }

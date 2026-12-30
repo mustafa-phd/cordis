@@ -122,10 +122,10 @@ impl SchemaType {
     Self::new(SchemaKind::Boolean)
   }
   pub const fn string() -> Self {
-    Self::new(SchemaKind::String { min_len: None, max_len: None, one_of: None, format: None })
+    Self::new(SchemaKind::String { min_len: None, max_len: None, one_of: None, format: None, starts_with: None, ends_with: None, contains: None })
   }
   pub const fn string_format(format: StringFormat) -> Self {
-    Self::new(SchemaKind::String { min_len: None, max_len: None, one_of: None, format: Some(format) })
+    Self::new(SchemaKind::String { min_len: None, max_len: None, one_of: None, format: Some(format), starts_with: None, ends_with: None, contains: None })
   }
   const fn int_bounds(min: Option<i64>, max: Option<i64>, exclusive_min: Option<i64>, exclusive_max: Option<i64>) -> Self {
     Self::new(SchemaKind::Integer { min, max, exclusive_min, exclusive_max, multiple_of: None })
@@ -164,7 +164,7 @@ impl SchemaType {
     TupleBuilder { prefix_items: prefix_items.into(), rest: TupleRest::Closed, bounds: SeqBounds::default() }
   }
   pub fn one_of(values: impl IntoIterator<Item = impl Into<String>>) -> Self {
-    Self::new(SchemaKind::String { min_len: None, max_len: None, one_of: Some(values.into_iter().map(Into::into).collect()), format: None })
+    Self::new(SchemaKind::String { min_len: None, max_len: None, one_of: Some(values.into_iter().map(Into::into).collect()), format: None, starts_with: None, ends_with: None, contains: None })
   }
   pub fn literal(value: impl Into<ConfigValue>) -> Self {
     Self::new(SchemaKind::Const(value.into()))
@@ -219,6 +219,24 @@ impl SchemaType {
     multiple_of_i64(i64) => Integer { multiple_of };
     min_properties(usize) => Object | Map { min_properties };
     max_properties(usize) => Object | Map { max_properties };
+  }
+  pub fn starts_with(mut self, prefix: impl Into<String>) -> Self {
+    if let SchemaKind::String { starts_with, .. } = self.kind_mut() {
+      *starts_with = Some(prefix.into());
+    }
+    self
+  }
+  pub fn ends_with(mut self, suffix: impl Into<String>) -> Self {
+    if let SchemaKind::String { ends_with, .. } = self.kind_mut() {
+      *ends_with = Some(suffix.into());
+    }
+    self
+  }
+  pub fn contains(mut self, needle: impl Into<String>) -> Self {
+    if let SchemaKind::String { contains, .. } = self.kind_mut() {
+      *contains = Some(needle.into());
+    }
+    self
   }
   pub fn extend(mut self, extra: impl IntoIterator<Item = (impl Into<String>, Field)>) -> Self {
     if let SchemaKind::Object { fields, .. } = self.kind_mut() {

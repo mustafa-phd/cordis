@@ -201,7 +201,7 @@ fn config_value_accessors_cmp_deep_equal_and_postcard() {
   assert_rt(&vec![PathSegment::Key("a".into()), PathSegment::Index(3)]);
   assert_rt(
     &SchemaType::object()
-      .field("host", SchemaType::from(cordis_spec::SchemaKind::String { min_len: Some(1), max_len: Some(64), one_of: None, format: None }), true)
+      .field("host", SchemaType::from(cordis_spec::SchemaKind::String { min_len: Some(1), max_len: Some(64), one_of: None, format: None, starts_with: None, ends_with: None, contains: None }), true)
       .field_with_default("port", SchemaType::integer_range(Some(1), Some(65535)), cfg_val!(8080))
       .with_description("HTTP port")
       .build(),

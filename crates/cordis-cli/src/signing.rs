@@ -12,43 +12,61 @@ use cordis_package_wasm::{
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-#[derive(Debug, Clone)]
+fn ser_blake3_hex<S: serde::Serializer>(hash: &Blake3Hash, s: S) -> Result<S::Ok, S::Error> {
+  s.serialize_str(&hash.to_hex())
+}
+fn ser_opt_blake3_hex<S: serde::Serializer>(hash: &Option<Blake3Hash>, s: S) -> Result<S::Ok, S::Error> {
+  match hash {
+    Some(h) => s.serialize_str(&h.to_hex()),
+    None => s.serialize_none(),
+  }
+}
+#[derive(Debug, Clone, Serialize)]
 pub struct KeygenOutput {
   pub secret_key_path: PathBuf,
   pub public_key_path: PathBuf,
   pub trust_store_path: Option<PathBuf>,
   pub role: KeygenRole,
+  #[serde(serialize_with = "ser_blake3_hex")]
   pub key_id: Blake3Hash,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SignWasmOutput {
   pub wasm_path: PathBuf,
   pub signature_path: PathBuf,
+  #[serde(serialize_with = "ser_blake3_hex")]
   pub digest: Blake3Hash,
+  #[serde(serialize_with = "ser_blake3_hex")]
   pub signer_key_id: Blake3Hash,
   pub plugin_name: String,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SignLedgerOutput {
   pub ledger_path: PathBuf,
   pub signature_path: PathBuf,
   pub entry_count: u64,
+  #[serde(serialize_with = "ser_blake3_hex")]
   pub head_hash: Blake3Hash,
+  #[serde(serialize_with = "ser_blake3_hex")]
   pub signer_key_id: Blake3Hash,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct VerifyLedgerOutput {
   pub ledger_path: PathBuf,
   pub signature_path: Option<PathBuf>,
   pub entry_count: u64,
+  #[serde(serialize_with = "ser_blake3_hex")]
   pub head_hash: Blake3Hash,
+  #[serde(serialize_with = "ser_opt_blake3_hex")]
   pub signer_key_id: Option<Blake3Hash>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct VerifyWasmOutput {
   pub wasm_path: PathBuf,
   pub signature_path: PathBuf,
+  #[serde(serialize_with = "ser_blake3_hex")]
   pub digest: Blake3Hash,
+  #[serde(serialize_with = "ser_blake3_hex")]
   pub signer_key_id: Blake3Hash,
   pub plugin_name: Option<String>,
 }

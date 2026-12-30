@@ -49,9 +49,11 @@ mod app {
       ConfigOutput::Binary(b) => std::io::stdout().write_all(&b).unwrap_or_else(|e| die(cmd, e, use_color)),
     }
   }
-  fn emit_res<T: std::fmt::Display>(cmd: &str, r: Result<T, String>, quiet: bool, use_color: bool) {
-    let text = r.unwrap_or_else(|e| die(cmd, e, use_color)).to_string();
-    (!quiet).then(|| emit_text(&text));
+  fn emit_res<T: std::fmt::Display + serde::Serialize>(cmd: &str, json: bool, r: Result<T, String>, quiet: bool, color_out: bool, color_err: bool) {
+    let v = r.unwrap_or_else(|e| die(cmd, e, color_err));
+    if !quiet || json {
+      emit_report(cmd, json, &v, ToString::to_string, false, color_out, color_err);
+    }
   }
   fn emit_cmd_output(cmd: &str, r: Result<CommandOutput, String>, quiet: bool, color_out: bool, color_err: bool) {
     match r.unwrap_or_else(|e| die(cmd, e, color_err)) {
@@ -173,24 +175,29 @@ mod app {
         exit_if(i32::from(r.has_failures()));
       }
       CliAction::Keygen(o) => {
+        reject_json("keygen", o.json, c_err);
         vdiag(out_opts, "keygen", format!("role={:?} public={} secret={}", o.role, o.out_public, o.out_secret));
-        emit_res("keygen", run_keygen(&o), quiet, c_err)
+        emit_res("keygen", o.json, run_keygen(&o), quiet, c_out, c_err)
       }
       CliAction::SignWasm(o) => {
+        reject_json("sign-wasm", o.json, c_err);
         vdiag(out_opts, "sign-wasm", format!("wasm={} key={}", o.wasm_path, o.secret_key_path));
-        emit_res("sign-wasm", run_sign_wasm(&o), quiet, c_err)
+        emit_res("sign-wasm", o.json, run_sign_wasm(&o), quiet, c_out, c_err)
       }
       CliAction::SignLedger(o) => {
+        reject_json("sign-ledger", o.json, c_err);
         vdiag(out_opts, "sign-ledger", format!("ledger={} key={}", o.ledger_path, o.secret_key_path));
-        emit_res("sign-ledger", run_sign_ledger(&o), quiet, c_err)
+        emit_res("sign-ledger", o.json, run_sign_ledger(&o), quiet, c_out, c_err)
       }
       CliAction::VerifyLedger(o) => {
+        reject_json("verify-ledger", o.json, c_err);
         vdiag(out_opts, "verify-ledger", format!("ledger={} trust_keys={}", o.ledger_path, o.trust_keys.len()));
-        emit_res("verify-ledger", run_verify_ledger(&o), quiet, c_err)
+        emit_res("verify-ledger", o.json, run_verify_ledger(&o), quiet, c_out, c_err)
       }
       CliAction::VerifyWasm(o) => {
+        reject_json("verify-wasm", o.json, c_err);
         vdiag(out_opts, "verify-wasm", format!("wasm={} trust_keys={}", o.wasm_path, o.trust_keys.len()));
-        emit_res("verify-wasm", run_verify_wasm(&o), quiet, c_err)
+        emit_res("verify-wasm", o.json, run_verify_wasm(&o), quiet, c_out, c_err)
       }
       CliAction::Wit { version, world, out_path } => {
         vdiag(out_opts, "wit", format!("world={world} version={version} out={}", out_path.as_deref().unwrap_or("stdout")));

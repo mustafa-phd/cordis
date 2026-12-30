@@ -10,7 +10,7 @@ use cordis_spec::schema::{SchemaKind, SchemaType};
 use cordis_spec::value::{ConfigObject, ConfigValue, deep_equal};
 
 fn str_len(min: usize, max: usize) -> SchemaType {
-  SchemaType::from(SchemaKind::String { min_len: Some(min), max_len: Some(max), one_of: None, format: None })
+  SchemaType::from(SchemaKind::String { min_len: Some(min), max_len: Some(max), one_of: None, format: None, starts_with: None, ends_with: None, contains: None })
 }
 fn tagged_union(n: usize, field: &str, prefix: &str, max_v: i64, with_prio: bool) -> SchemaType {
   SchemaType::union(

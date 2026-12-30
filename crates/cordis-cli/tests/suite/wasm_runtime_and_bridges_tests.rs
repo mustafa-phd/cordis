@@ -2681,6 +2681,7 @@ async fn signed_wasm_sig_boot_preserves_capabilities_and_profile_with_blank_mani
     role: cordis_cli::KeygenRole::WasmPlugin,
     out_trust_store: None,
     force: true,
+    json: false,
   })
   .unwrap();
   let ts = kg.trust_store_path.unwrap();
@@ -2696,6 +2697,7 @@ async fn signed_wasm_sig_boot_preserves_capabilities_and_profile_with_blank_mani
     out_path: None,
     plugin_name: Some("policy-plug".into()),
     manifest_path: Some(policy_sidecar_path.to_string_lossy().into()),
+    json: false,
   })
   .unwrap();
   let blank_wasm = dir.write_file("blank_plug.wasm", &wasm_bytes);

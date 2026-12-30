@@ -524,7 +524,9 @@ pub async fn run_build(opts: &BuildOptions, exec: BuildExec<'_>, shutdown: impl 
 
 mod exec;
 mod validate;
-use exec::{build_single_plugin_with_timeout, format_build_summary_json, prepare_filtered_builds_async};
+#[cfg(feature = "json")]
+use exec::format_build_summary_json;
+use exec::{build_single_plugin_with_timeout, prepare_filtered_builds_async};
 pub(crate) use exec::{check_unselected_signed, prepare_builds_async, select_plugin_ids};
 pub use exec::{collect_build_trust_keys, collect_build_trust_keys_for_options};
 use validate::{CARGO_METADATA_TIMEOUT, MAX_CARGO_METADATA_BYTES, PRESET_BUILD_HOST_ENV_ALLOWLIST, validate_rust_plugin_source_with_artifact};

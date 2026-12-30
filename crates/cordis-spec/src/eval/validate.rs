@@ -27,12 +27,14 @@ impl CompiledSchema {
       CompiledNode::String(min_l, max_l) => check_str::<SILENT>(s, min_l as usize, if max_l == u32::MAX { usize::MAX } else { max_l as usize }, None),
       CompiledNode::StringConst(sp) => eq_span(self.strings.as_bytes(), sp, s.as_bytes()).then_some(()).ok_or_else(|| err_plain::<SILENT>(|| format!("value must be one of [{:?}]", self.str_at(sp)))),
       CompiledNode::StringRule(ri) => {
-        let (mn, mx, fmt, set) = &self.str_rules[ri as usize];
-        check_str::<SILENT>(s, *mn, *mx, *fmt).and_then(|()| {
-          set.as_ref().filter(|(sp, l)| find_span(l.as_ref(), self.strings.as_bytes(), &self.str_spans[sp.0 as usize..sp.1 as usize], |&x| x, s).is_none()).map_or(Ok(()), |(sp, _)| {
-            Err(err_plain::<SILENT>(|| format!("value must be one of {:?}", self.str_spans[sp.0 as usize..sp.1 as usize].iter().map(|&x| self.str_at(x)).collect::<Vec<_>>())))
+        let rule = &self.str_rules[ri as usize];
+        check_str::<SILENT>(s, rule.min_len, rule.max_len, rule.format)
+          .and_then(|()| check_str_affixes::<SILENT>(s, rule.starts_with.map(|sp| self.str_at(sp)), rule.ends_with.map(|sp| self.str_at(sp)), rule.contains.map(|sp| self.str_at(sp))))
+          .and_then(|()| {
+            rule.one_of.as_ref().filter(|(sp, l)| find_span(l.as_ref(), self.strings.as_bytes(), &self.str_spans[sp.0 as usize..sp.1 as usize], |&x| x, s).is_none()).map_or(Ok(()), |(sp, _)| {
+              Err(err_plain::<SILENT>(|| format!("value must be one of {:?}", self.str_spans[sp.0 as usize..sp.1 as usize].iter().map(|&x| self.str_at(x)).collect::<Vec<_>>())))
+            })
           })
-        })
       }
       _ => return None,
     })
@@ -136,12 +138,15 @@ impl CompiledSchema {
   }
   #[inline(never)]
   fn check_str_rule_fast(&self, ri: u32, s: &str) -> bool {
-    let (lo, hi, fmt, set) = &self.str_rules[ri as usize];
-    fmt.is_none()
-      && *lo <= 1
-      && s.len() >= *lo
-      && s.len() <= *hi
-      && set.as_ref().is_none_or(|(sp, l)| find_span(l.as_ref(), self.strings.as_bytes(), &self.str_spans[sp.0 as usize..sp.1 as usize], |&x| x, s).is_some())
+    let rule = &self.str_rules[ri as usize];
+    rule.format.is_none()
+      && rule.min_len <= 1
+      && s.len() >= rule.min_len
+      && s.len() <= rule.max_len
+      && rule.starts_with.is_none_or(|sp| s.starts_with(self.str_at(sp)))
+      && rule.ends_with.is_none_or(|sp| s.ends_with(self.str_at(sp)))
+      && rule.contains.is_none_or(|sp| s.contains(self.str_at(sp)))
+      && rule.one_of.as_ref().is_none_or(|(sp, l)| find_span(l.as_ref(), self.strings.as_bytes(), &self.str_spans[sp.0 as usize..sp.1 as usize], |&x| x, s).is_some())
   }
   #[inline(always)]
   fn node_name(&self, node: u32) -> &'static str {

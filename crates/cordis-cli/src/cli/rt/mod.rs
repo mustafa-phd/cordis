@@ -184,6 +184,7 @@ pub struct KeygenOptions {
   pub role: KeygenRole,
   pub out_trust_store: Option<String>,
   pub force: bool,
+  pub json: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignWasmOptions {
@@ -192,18 +193,21 @@ pub struct SignWasmOptions {
   pub out_path: Option<String>,
   pub plugin_name: Option<String>,
   pub manifest_path: Option<String>,
+  pub json: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignLedgerOptions {
   pub ledger_path: String,
   pub secret_key_path: String,
   pub out_path: Option<String>,
+  pub json: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyLedgerOptions {
   pub ledger_path: String,
   pub sig_path: Option<String>,
   pub trust_keys: Vec<String>,
+  pub json: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyWasmOptions {
@@ -212,6 +216,7 @@ pub struct VerifyWasmOptions {
   pub trust_keys: Vec<String>,
   pub plugin_name: Option<String>,
   pub manifest_path: Option<String>,
+  pub json: bool,
 }
 impl Default for DevOptions {
   fn default() -> Self {
@@ -409,17 +414,31 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
     "keygen" => {
       let role = p.opt("role").map(|r| KeygenRole::parse(r).map_err(|e| syn(c, e))).transpose()?.unwrap_or_default();
       let (out_secret, out_public) = (p.opt("out-secret").unwrap_or(DEFAULT_SECRET_KEY_PATH).into(), p.opt("out-public").unwrap_or(DEFAULT_PUBLIC_KEY_PATH).into());
-      Ok(CliAction::Keygen(KeygenOptions { out_secret, out_public, role, out_trust_store: p.sopt("out-trust-store"), force: p.fl("force") }))
+      Ok(CliAction::Keygen(KeygenOptions { out_secret, out_public, role, out_trust_store: p.sopt("out-trust-store"), force: p.fl("force"), json: p.fl("json") }))
     }
     "sign-wasm" => {
       let (wasm_path, secret_key_path) = (p.req(c, 0, "missing required <wasm> path")?, req_key()?);
-      Ok(CliAction::SignWasm(SignWasmOptions { wasm_path, secret_key_path, out_path: p.sopt("out"), plugin_name: p.sopt("plugin-name"), manifest_path: p.sopt("manifest") }))
+      Ok(CliAction::SignWasm(SignWasmOptions { wasm_path, secret_key_path, out_path: p.sopt("out"), plugin_name: p.sopt("plugin-name"), manifest_path: p.sopt("manifest"), json: p.fl("json") }))
     }
-    "sign-ledger" => Ok(CliAction::SignLedger(SignLedgerOptions { ledger_path: p.req(c, 0, "missing required <ledger> path")?, secret_key_path: req_key()?, out_path: p.sopt("out") })),
-    "verify-ledger" => Ok(CliAction::VerifyLedger(VerifyLedgerOptions { ledger_path: p.req(c, 0, "missing required <ledger> path")?, sig_path: p.sopt("sig"), trust_keys: p.trust_keys(Vec::new()) })),
+    "sign-ledger" => {
+      Ok(CliAction::SignLedger(SignLedgerOptions { ledger_path: p.req(c, 0, "missing required <ledger> path")?, secret_key_path: req_key()?, out_path: p.sopt("out"), json: p.fl("json") }))
+    }
+    "verify-ledger" => Ok(CliAction::VerifyLedger(VerifyLedgerOptions {
+      ledger_path: p.req(c, 0, "missing required <ledger> path")?,
+      sig_path: p.sopt("sig"),
+      trust_keys: p.trust_keys(Vec::new()),
+      json: p.fl("json"),
+    })),
     "verify-wasm" => {
       let wasm_path = p.req(c, 0, "missing required <wasm> path")?;
-      Ok(CliAction::VerifyWasm(VerifyWasmOptions { wasm_path, sig_path: p.sopt("sig"), trust_keys: p.trust_keys(Vec::new()), plugin_name: p.sopt("plugin-name"), manifest_path: p.sopt("manifest") }))
+      Ok(CliAction::VerifyWasm(VerifyWasmOptions {
+        wasm_path,
+        sig_path: p.sopt("sig"),
+        trust_keys: p.trust_keys(Vec::new()),
+        plugin_name: p.sopt("plugin-name"),
+        manifest_path: p.sopt("manifest"),
+        json: p.fl("json"),
+      }))
     }
     "wit" => {
       ensure(p.pos.first().is_none_or(|&sub| sub == "export"), || syn(c, format_invalid_choice("unknown wit subcommand", p.pos[0], spec.subcommands, "")))?;

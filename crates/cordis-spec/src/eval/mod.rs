@@ -213,6 +213,25 @@ fn check_str<const SILENT: bool>(s: &str, min_len: usize, max_len: usize, format
   format.filter(|&fmt| !check_format(fmt, s)).map_or(Ok(()), |fmt| Err(err_plain::<SILENT>(|| format!("string does not match format \"{}\"", fmt.as_str()))))
 }
 #[cfg_attr(not(debug_assertions), inline(always))]
+fn check_str_affixes<const SILENT: bool>(s: &str, starts_with: Option<&str>, ends_with: Option<&str>, contains: Option<&str>) -> Result<(), EvalErr> {
+  if let Some(prefix) = starts_with
+    && !s.starts_with(prefix)
+  {
+    return Err(err_plain::<SILENT>(|| format!("string must start with {prefix:?}")));
+  }
+  if let Some(suffix) = ends_with
+    && !s.ends_with(suffix)
+  {
+    return Err(err_plain::<SILENT>(|| format!("string must end with {suffix:?}")));
+  }
+  if let Some(needle) = contains
+    && !s.contains(needle)
+  {
+    return Err(err_plain::<SILENT>(|| format!("string must contain {needle:?}")));
+  }
+  Ok(())
+}
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn check_len<const SILENT: bool>(len: usize, min: usize, max: usize, noun: &str) -> Result<(), EvalErr> {
   if len < min || len > max { Err(err_plain::<SILENT>(|| if len < min { format!("fewer than {min} {noun}") } else { format!("more than {max} {noun}") })) } else { Ok(()) }
 }
@@ -291,6 +310,16 @@ enum CompiledNode {
   Limit(bool),
 }
 const _: () = assert!(size_of::<CompiledNode>() <= 16);
+#[derive(Debug, Clone)]
+struct CompiledStrRule {
+  min_len: usize,
+  max_len: usize,
+  format: Option<StringFormat>,
+  one_of: Option<CompiledStrSet>,
+  starts_with: Option<Span>,
+  ends_with: Option<Span>,
+  contains: Option<Span>,
+}
 #[derive(Debug, Clone, Default)]
 pub struct CompiledSchema {
   nodes: Vec<CompiledNode>,
@@ -305,7 +334,7 @@ pub struct CompiledSchema {
   unions: Vec<(Span, bool, u8, [u32; 6], u32)>,
   union_tags: Vec<(Span, u64, CompiledStrSet)>,
   variants: Vec<(u32, u8)>,
-  str_rules: Vec<(usize, usize, Option<StringFormat>, Option<CompiledStrSet>)>,
+  str_rules: Vec<CompiledStrRule>,
   vals: Vec<ConfigValue>,
   enums: Vec<CompiledEnum>,
   tuples: Vec<(Span, u32, usize, usize, bool, u32)>,

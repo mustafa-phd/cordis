@@ -92,7 +92,7 @@ fn primitives_strings_arrays_objects_builders_and_composition() {
     ],
   );
   check_cases(
-    &SchemaType::from(SchemaKind::String { min_len: Some(2), max_len: Some(4), one_of: None, format: None }),
+    &SchemaType::from(SchemaKind::String { min_len: Some(2), max_len: Some(4), one_of: None, format: None, starts_with: None, ends_with: None, contains: None }),
     &[cfg_val!("hé")],
     &[(cfg_val!("🚀"), "shorter than 2 chars"), (cfg_val!("abcde"), "longer than 4 chars")],
   );
@@ -265,7 +265,15 @@ fn string_format_scanners_and_schema_names() {
     assert_compiled_parity(&schema, &samples);
   }
   assert_compiled_parity(
-    &SchemaType::from(SchemaKind::String { min_len: Some(3), max_len: Some(32), one_of: Some(vec!["a@b.co".into(), "c@d.io".into()]), format: Some(StringFormat::Email) }),
+    &SchemaType::from(SchemaKind::String {
+      min_len: Some(3),
+      max_len: Some(32),
+      one_of: Some(vec!["a@b.co".into(), "c@d.io".into()]),
+      format: Some(StringFormat::Email),
+      starts_with: None,
+      ends_with: None,
+      contains: None,
+    }),
     &[cfg_val!("a@b.co"), cfg_val!("x@y.zz"), cfg_val!("not-an-email"), cfg_val!("ab")],
   );
 }
@@ -551,7 +559,10 @@ fn unions_one_of_defaults_probing_paths_and_ambiguity() {
   let f1 = SchemaType::all_of([SchemaType::object().field_with_default("x", s_int(), cfg_val!(3)).lenient().build(), SchemaType::object().required_field("x", s_ir(Some(10), None)).lenient().build()]);
   let f2 = SchemaType::all_of([
     SchemaType::object().field_with_default("y", s_str(), cfg_val!("short")).lenient().build(),
-    SchemaType::object().required_field("y", SchemaType::from(SchemaKind::String { min_len: Some(10), max_len: None, one_of: None, format: None })).lenient().build(),
+    SchemaType::object()
+      .required_field("y", SchemaType::from(SchemaKind::String { min_len: Some(10), max_len: None, one_of: None, format: None, starts_with: None, ends_with: None, contains: None }))
+      .lenient()
+      .build(),
   ]);
   for s in [SchemaType::from(SchemaKind::Union { variants: vec![f1.clone(), f2.clone()] }), SchemaType::from(SchemaKind::OneOf { variants: vec![f1, f2] })] {
     let e = s.resolve(&cfg_val!({})).unwrap_err();
@@ -882,7 +893,10 @@ fn compiled_parity_wide_objects_thresholds_and_ast_mutation_soundness() {
     ),
     (s_ir(Some(-10), Some(10)), vec![cfg_val!(-10), cfg_val!(10.0), cfg_val!(-11), cfg_val!(11), cfg_val!(2.5), cfg_val!(9_223_372_036_854_775_808.0)]),
     (one_of_64.clone(), vec![cfg_val!("opt_00"), cfg_val!("opt_63"), cfg_val!("missing"), cfg_val!(42)]),
-    (SchemaType::from(SchemaKind::String { min_len: Some(2), max_len: Some(4), one_of: None, format: None }), vec![cfg_val!("hé"), cfg_val!("🚀"), cfg_val!("abcde")]),
+    (
+      SchemaType::from(SchemaKind::String { min_len: Some(2), max_len: Some(4), one_of: None, format: None, starts_with: None, ends_with: None, contains: None }),
+      vec![cfg_val!("hé"), cfg_val!("🚀"), cfg_val!("abcde")],
+    ),
     (SchemaType::union([s_str().optional(), s_ir(Some(10), None)]), vec![cfg_val!(null), cfg_val!("ok"), cfg_val!(12), cfg_val!(5), cfg_val!(false)]),
     (SchemaType::from(SchemaKind::Union { variants: vec![] }), vec![cfg_val!(1), cfg_val!("x")]),
     (SchemaType::from(SchemaKind::OneOf { variants: vec![] }), vec![cfg_val!(1), cfg_val!(null)]),
@@ -1115,7 +1129,15 @@ fn compiled_parity_wide_objects_thresholds_and_ast_mutation_soundness() {
   assert_eq!(dup_u.resolve(&dup_val).unwrap().get("src"), Some(&cfg_val!("first")));
   assert_err_contains(dup_o.validate(&dup_val), "matched more than one oneOf variant");
 
-  let enum256 = SchemaType::from(SchemaKind::String { min_len: Some(10), max_len: Some(10), one_of: Some((0..256).map(|i| format!("option_{i:03}")).collect()), format: None });
+  let enum256 = SchemaType::from(SchemaKind::String {
+    min_len: Some(10),
+    max_len: Some(10),
+    one_of: Some((0..256).map(|i| format!("option_{i:03}")).collect()),
+    format: None,
+    starts_with: None,
+    ends_with: None,
+    contains: None,
+  });
   assert_compiled_parity(&enum256, &[cfg_val!("option_000"), cfg_val!("option_128"), cfg_val!("option_255"), cfg_val!("option_999"), cfg_val!("short"), cfg_val!(42)]);
 
   let mut mut_obj = SchemaType::object().required_field("port", s_ir(Some(1), Some(100))).field_with_default("mode", SchemaType::one_of(["fast", "safe"]), cfg_val!("safe")).build();
@@ -1750,7 +1772,10 @@ fn tagged_union_enforces_discriminator_length_and_format_constraints() {
   // 1. Two-field tagged union with min_len violated by discriminator literal
   let bad_min = SchemaType::union([
     SchemaType::object()
-      .required_field("kind", SchemaType::from(SchemaKind::String { min_len: Some(4), max_len: None, one_of: Some(vec!["a".into()]), format: None }))
+      .required_field(
+        "kind",
+        SchemaType::from(SchemaKind::String { min_len: Some(4), max_len: None, one_of: Some(vec!["a".into()]), format: None, starts_with: None, ends_with: None, contains: None }),
+      )
       .required_field("val", s_int())
       .build(),
     SchemaType::object().required_field("kind", SchemaType::one_of(["ok"])).required_field("val", s_str()).optional_field("flag", SchemaType::boolean()).with_default(cfg_val!(true)).build(),
@@ -1763,7 +1788,10 @@ fn tagged_union_enforces_discriminator_length_and_format_constraints() {
   // 2. Two-field tagged union with max_len violated by discriminator literal (no defaults anywhere)
   let bad_max = SchemaType::union([
     SchemaType::object()
-      .required_field("kind", SchemaType::from(SchemaKind::String { min_len: None, max_len: Some(2), one_of: Some(vec!["long_tag".into()]), format: None }))
+      .required_field(
+        "kind",
+        SchemaType::from(SchemaKind::String { min_len: None, max_len: Some(2), one_of: Some(vec!["long_tag".into()]), format: None, starts_with: None, ends_with: None, contains: None }),
+      )
       .required_field("val", s_int())
       .build(),
     SchemaType::object().required_field("kind", SchemaType::one_of(["b"])).required_field("val", s_str()).build(),
@@ -1776,7 +1804,18 @@ fn tagged_union_enforces_discriminator_length_and_format_constraints() {
   // 3. Two-field tagged union & oneOf with format constraint violated by discriminator literal
   let bad_fmt_variants = vec![
     SchemaType::object()
-      .required_field("kind", SchemaType::from(SchemaKind::String { min_len: None, max_len: None, one_of: Some(vec!["not-an-email".into()]), format: Some(StringFormat::Email) }))
+      .required_field(
+        "kind",
+        SchemaType::from(SchemaKind::String {
+          min_len: None,
+          max_len: None,
+          one_of: Some(vec!["not-an-email".into()]),
+          format: Some(StringFormat::Email),
+          starts_with: None,
+          ends_with: None,
+          contains: None,
+        }),
+      )
       .required_field("val", s_int())
       .build(),
     SchemaType::object().required_field("kind", SchemaType::one_of(["other"])).required_field("val", s_str()).build(),
@@ -1793,7 +1832,18 @@ fn tagged_union_enforces_discriminator_length_and_format_constraints() {
   // 4. Valid constrained discriminator (satisfies min_len, max_len, and format) + plain tagged union fast path
   let good_constrained = SchemaType::union([
     SchemaType::object()
-      .required_field("kind", SchemaType::from(SchemaKind::String { min_len: Some(5), max_len: Some(32), one_of: Some(vec!["a@b.com".into()]), format: Some(StringFormat::Email) }))
+      .required_field(
+        "kind",
+        SchemaType::from(SchemaKind::String {
+          min_len: Some(5),
+          max_len: Some(32),
+          one_of: Some(vec!["a@b.com".into()]),
+          format: Some(StringFormat::Email),
+          starts_with: None,
+          ends_with: None,
+          contains: None,
+        }),
+      )
       .required_field("val", s_int())
       .build(),
     SchemaType::object().required_field("kind", SchemaType::one_of(["plain"])).required_field("val", s_str()).build(),
@@ -2631,4 +2681,69 @@ fn open_tuple_resolution_bounded_to_prefix_length() {
   assert_err_contains(closed_tup.validate(&extra), "more than 2 items");
   assert_err_contains(closed_tup.resolve(&extra), "more than 2 items");
   assert_compiled_parity(&closed_tup, &[extra, cfg_val!([{ "a" => 1 }, "ok"])]);
+}
+
+#[test]
+fn string_affix_constraints_validation_unicode_serde_and_tagged_unions() {
+  // 1. Individual starts_with, ends_with, contains constraints + fast-path parity
+  let pfx = SchemaType::string().starts_with("https://");
+  assert!(pfx.validate(&cfg_val!("https://example.com")).is_ok());
+  assert_err_contains(pfx.validate(&cfg_val!("http://example.com")), "must start with");
+  assert_compiled_parity(&pfx, &[cfg_val!("https://example.com"), cfg_val!("http://example.com"), cfg_val!(""), cfg_val!(42)]);
+
+  let sfx = SchemaType::string().ends_with(".wasm");
+  assert!(sfx.validate(&cfg_val!("plugin.wasm")).is_ok());
+  assert_err_contains(sfx.validate(&cfg_val!("plugin.js")), "must end with");
+  assert_compiled_parity(&sfx, &[cfg_val!("plugin.wasm"), cfg_val!("plugin.js"), cfg_val!("")]);
+
+  let sub = SchemaType::string().contains("://");
+  assert!(sub.validate(&cfg_val!("https://cordis.dev")).is_ok());
+  assert_err_contains(sub.validate(&cfg_val!("cordis.dev")), "must contain");
+  assert_compiled_parity(&sub, &[cfg_val!("https://cordis.dev"), cfg_val!("cordis.dev"), cfg_val!("")]);
+
+  // 2. Empty affixes are always satisfied
+  let empty_affix = SchemaType::string().starts_with("").ends_with("").contains("");
+  assert!(empty_affix.validate(&cfg_val!("")).is_ok());
+  assert!(empty_affix.validate(&cfg_val!("anything")).is_ok());
+  assert_compiled_parity(&empty_affix, &[cfg_val!(""), cfg_val!("anything")]);
+
+  // 3. Unicode / multi-byte UTF-8 affixes
+  let uni = SchemaType::string().starts_with("🚀-").ends_with("-日本語").contains("café");
+  assert!(uni.validate(&cfg_val!("🚀-café-日本語")).is_ok());
+  assert_err_contains(uni.validate(&cfg_val!("🚀-cafe-日本語")), "must contain");
+  assert_err_contains(uni.validate(&cfg_val!("x-café-日本語")), "must start with");
+  assert_err_contains(uni.validate(&cfg_val!("🚀-café-en")), "must end with");
+  assert_compiled_parity(&uni, &[cfg_val!("🚀-café-日本語"), cfg_val!("🚀-cafe-日本語"), cfg_val!("x-café-日本語"), cfg_val!("🚀-café-en")]);
+
+  // 4. Combined with min_len, max_len, format, and one_of
+  let combined = SchemaType::from(SchemaKind::String {
+    min_len: Some(10),
+    max_len: Some(40),
+    one_of: Some(vec!["https://api.cordis.dev/v1.json".into(), "http://legacy.cordis.dev/v1.json".into()]),
+    format: Some(StringFormat::Uri),
+    starts_with: Some("https://".into()),
+    ends_with: Some(".json".into()),
+    contains: Some("cordis.dev".into()),
+  });
+  assert!(combined.validate(&cfg_val!("https://api.cordis.dev/v1.json")).is_ok());
+  assert_err_contains(combined.validate(&cfg_val!("http://legacy.cordis.dev/v1.json")), "must start with");
+  assert_err_contains(combined.validate(&cfg_val!("https://other.cordis.dev/v1.json")), "value must be one of");
+  assert_compiled_parity(&combined, &[cfg_val!("https://api.cordis.dev/v1.json"), cfg_val!("http://legacy.cordis.dev/v1.json"), cfg_val!("https://other.cordis.dev/v1.json")]);
+
+  // 5. Postcard round-trip preserves affix fields
+  assert_postcard_rt(&uni);
+  assert_postcard_rt(&combined);
+
+  // 6. Calling affix mutators on non-string schemas is a no-op
+  assert_eq!(SchemaType::boolean().starts_with("a").ends_with("b").contains("c"), SchemaType::boolean());
+
+  // 7. Tagged union dispatch checks affix constraints on discriminator literals
+  let bad_pfx_union = SchemaType::union([
+    SchemaType::object().required_field("kind", SchemaType::one_of(["alpha"]).starts_with("beta")).required_field("val", s_int()).build(),
+    SchemaType::object().required_field("kind", SchemaType::one_of(["ok"]).starts_with("o").ends_with("k").contains("o")).required_field("val", s_str()).build(),
+  ]);
+  assert!(bad_pfx_union.validate(&cfg_val!({ "kind" => "alpha", "val" => 1 })).is_err());
+  assert!(bad_pfx_union.resolve(&cfg_val!({ "kind" => "alpha", "val" => 1 })).is_err());
+  assert!(bad_pfx_union.validate(&cfg_val!({ "kind" => "ok", "val" => "hi" })).is_ok());
+  assert_compiled_parity(&bad_pfx_union, &[cfg_val!({ "kind" => "alpha", "val" => 1 }), cfg_val!({ "kind" => "ok", "val" => "hi" }), cfg_val!({ "kind" => "ok", "val" => 9 })]);
 }
