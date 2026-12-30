@@ -10037,3 +10037,46 @@ async fn ppr_in_order_indexed_spans_overlapping_adjacent_out_of_order_empty_and_
   assert!(mixed_io.contains("<b>r0</b>") && mixed_io.contains("<b>r255</b>"));
   assert!(!mixed_io.contains(".m0-0{}") && !mixed_io.contains(".m255-3{}"));
 }
+
+#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+#[test]
+fn csp_nonce_csprng_refill_uniqueness_and_thread_exit_drop() {
+  use std::collections::HashSet;
+
+  // Cross multiple ChaCha20 30-nonce refill boundaries on the current thread.
+  let mut seen = HashSet::with_capacity(128 + 4 * 64);
+  for _ in 0..128 {
+    let nonce = try_generate_csp_nonce().expect("generate CSP nonce");
+    assert_eq!(nonce.len(), 22);
+    assert!(is_valid_csp_nonce(&nonce));
+    assert_eq!(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&nonce).expect("valid base64url").len(), 16);
+    assert!(seen.insert(nonce), "duplicate CSP nonce across refill cycles");
+  }
+
+  // Spawn worker threads that each cross multiple refill cycles and exit,
+  // exercising thread-local CSPRNG Drop zeroization and cross-thread uniqueness.
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    let handles: Vec<_> = (0..4)
+      .map(|_| {
+        std::thread::spawn(|| {
+          let mut local = Vec::with_capacity(64);
+          for _ in 0..64 {
+            let n = try_generate_csp_nonce().expect("thread CSP nonce");
+            assert_eq!(n.len(), 22);
+            assert!(is_valid_csp_nonce(&n));
+            local.push(n);
+          }
+          local
+        })
+      })
+      .collect();
+
+    for h in handles {
+      for nonce in h.join().expect("worker thread join") {
+        assert!(seen.insert(nonce), "duplicate CSP nonce across threads");
+      }
+    }
+    assert_eq!(seen.len(), 128 + 4 * 64);
+  }
+}

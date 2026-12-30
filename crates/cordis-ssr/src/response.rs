@@ -443,19 +443,43 @@ mod csprng {
   use super::{SsrError, URL_SAFE_NO_PAD};
   use base64::Engine as _;
   use std::{cell::RefCell, format, prelude::v1::*, thread_local};
+  use zeroize::Zeroize as _;
 
   const NONCE_BYTES: usize = 16;
   const BUF_LEN: usize = 30 * NONCE_BYTES; // 32 key bytes + 480 output bytes = 8 ChaCha20 blocks
 
   struct State {
     seeded: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pid: u32,
     key: [u8; 32],
     buf: [u8; BUF_LEN],
     pos: usize,
   }
   impl Default for State {
     fn default() -> Self {
-      Self { seeded: false, key: [0; 32], buf: [0; BUF_LEN], pos: BUF_LEN }
+      Self {
+        seeded: false,
+        #[cfg(not(target_arch = "wasm32"))]
+        pid: 0,
+        key: [0; 32],
+        buf: [0; BUF_LEN],
+        pos: BUF_LEN,
+      }
+    }
+  }
+  impl zeroize::Zeroize for State {
+    fn zeroize(&mut self) {
+      self.key.zeroize();
+      self.buf.zeroize();
+      self.seeded = false;
+      self.pos = BUF_LEN;
+    }
+  }
+  impl zeroize::ZeroizeOnDrop for State {}
+  impl Drop for State {
+    fn drop(&mut self) {
+      self.zeroize();
     }
   }
   #[inline(always)]
@@ -488,7 +512,7 @@ mod csprng {
       0,
       0,
     ];
-    let orig = st;
+    let mut orig = st;
     for _ in 0..10 {
       qr(&mut st, 0, 4, 8, 12);
       qr(&mut st, 1, 5, 9, 13);
@@ -503,39 +527,69 @@ mod csprng {
     for (i, (&a, &b)) in st.iter().zip(&orig).enumerate() {
       out[i * 4..i * 4 + 4].copy_from_slice(&a.wrapping_add(b).to_le_bytes());
     }
+    st.zeroize();
+    orig.zeroize();
     out
   }
   impl State {
     #[cold]
-    fn refill(&mut self) -> Result<(), SsrError> {
+    fn refill(&mut self, #[cfg(not(target_arch = "wasm32"))] current_pid: u32) -> Result<(), SsrError> {
+      #[cfg(not(target_arch = "wasm32"))]
+      if current_pid != self.pid {
+        self.seeded = false;
+        self.pos = BUF_LEN;
+        self.key.zeroize();
+        self.buf.zeroize();
+      }
       if !self.seeded {
         getrandom::fill(&mut self.key).map_err(|e| SsrError::from(format!("OS CSPRNG failed: {e}")))?;
         self.seeded = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+          self.pid = current_pid;
+        }
       }
-      let b0 = chacha20_block(&self.key, 0);
+      let mut b0 = chacha20_block(&self.key, 0);
       let mut next_key = [0u8; 32];
       next_key.copy_from_slice(&b0[..32]);
       self.buf[..32].copy_from_slice(&b0[32..]);
+      b0.zeroize();
       for i in 1u32..8 {
-        let blk = chacha20_block(&self.key, i);
+        let mut blk = chacha20_block(&self.key, i);
         let off = 32 + (i as usize - 1) * 64;
         self.buf[off..off + 64].copy_from_slice(&blk);
+        blk.zeroize();
       }
       self.key = next_key;
+      next_key.zeroize();
       self.pos = 0;
       Ok(())
     }
     #[inline]
-    fn next_nonce(&mut self) -> Result<String, SsrError> {
-      if self.pos >= BUF_LEN {
-        self.refill()?;
+    fn next_nonce_for_pid(&mut self, #[cfg(not(target_arch = "wasm32"))] current_pid: u32) -> Result<String, SsrError> {
+      #[cfg(not(target_arch = "wasm32"))]
+      let needs_refill = self.pos >= BUF_LEN || current_pid != self.pid;
+      #[cfg(target_arch = "wasm32")]
+      let needs_refill = self.pos >= BUF_LEN;
+      if needs_refill {
+        self.refill(
+          #[cfg(not(target_arch = "wasm32"))]
+          current_pid,
+        )?;
       }
       let start = self.pos;
       self.pos = start + NONCE_BYTES;
       let mut out = String::with_capacity(22);
       URL_SAFE_NO_PAD.encode_string(&self.buf[start..self.pos], &mut out);
-      self.buf[start..self.pos].fill(0);
+      self.buf[start..self.pos].zeroize();
       Ok(out)
+    }
+    #[inline]
+    fn next_nonce(&mut self) -> Result<String, SsrError> {
+      self.next_nonce_for_pid(
+        #[cfg(not(target_arch = "wasm32"))]
+        std::process::id(),
+      )
     }
   }
   thread_local! {
@@ -543,6 +597,57 @@ mod csprng {
   }
   pub(super) fn try_generate() -> Result<String, SsrError> {
     RNG.with(|cell| cell.borrow_mut().next_nonce())
+  }
+
+  #[cfg(test)]
+  mod tests {
+    use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pid_change_discards_cached_buffer_and_reseeds() {
+      // Seed a parent state and consume one nonce so pos < BUF_LEN with 29 cached nonces remaining.
+      let mut parent = State::default();
+      let _first = parent.next_nonce_for_pid(1001).expect("initial seed");
+      assert!(parent.seeded);
+      assert_eq!(parent.pid, 1001);
+      assert_eq!(parent.pos, NONCE_BYTES);
+
+      // Simulate a forked child inheriting the exact pre-fork State (key, buf, pos, pid).
+      let mut child = State { seeded: parent.seeded, pid: parent.pid, key: parent.key, buf: parent.buf, pos: parent.pos };
+      let cached_next = URL_SAFE_NO_PAD.encode(&parent.buf[parent.pos..parent.pos + NONCE_BYTES]);
+
+      // Parent with unchanged PID consumes the cached slot deterministically.
+      let parent_next = parent.next_nonce_for_pid(1001).expect("parent next");
+      assert_eq!(parent_next, cached_next);
+      assert_eq!(parent.pos, 2 * NONCE_BYTES);
+
+      // Child with new PID must immediately discard the cached buffer, reseed from OS CSPRNG,
+      // reset pos to 0 -> NONCE_BYTES, update pid, and emit a distinct nonce.
+      let child_next = child.next_nonce_for_pid(1002).expect("child reseed");
+      assert_eq!(child.pid, 1002);
+      assert_eq!(child.pos, NONCE_BYTES);
+      assert_ne!(child_next, parent_next, "forked child must not emit parent's cached nonce");
+      assert_ne!(child.key, parent.key, "forked child must reseed ChaCha20 key");
+    }
+
+    #[test]
+    fn drop_zeroizes_key_and_buf() {
+      const fn assert_zeroize_on_drop<T: zeroize::Zeroize + zeroize::ZeroizeOnDrop>() {}
+      assert_zeroize_on_drop::<State>();
+      assert!(std::mem::needs_drop::<State>());
+
+      let mut state = State::default();
+      let _ = state.next_nonce().expect("seed");
+      assert!(state.key.iter().any(|&b| b != 0));
+      assert!(state.buf[state.pos..].iter().any(|&b| b != 0));
+
+      state.zeroize();
+      assert!(state.key.iter().all(|&b| b == 0));
+      assert!(state.buf.iter().all(|&b| b == 0));
+      assert!(!state.seeded);
+      assert_eq!(state.pos, BUF_LEN);
+    }
   }
 }
 #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]

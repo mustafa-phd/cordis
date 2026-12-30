@@ -10,7 +10,7 @@ repository.workspace = true
 [features]
 default = ["runtime", "json"]
 json = ["dep:serde_json"]
-runtime = ["serde/std", "dep:base64", "dep:bytes", "dep:futures-util", "dep:memchr", "dep:getrandom", "dep:tokio"]
+runtime = ["serde/std", "dep:base64", "dep:bytes", "dep:futures-util", "dep:memchr", "dep:getrandom", "dep:tokio", "dep:zeroize"]
 
 [dependencies]
 base64 = { workspace = true, optional = true }
@@ -24,6 +24,7 @@ serde_json = { workspace = true, optional = true }
 
 [target.'cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))'.dependencies]
 getrandom = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true, features = ["rt", "time"], optional = true }
