@@ -33,8 +33,30 @@ impl ParamSchema {
   }
 }
 #[derive(Clone)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+enum ParamVals {
+  Inline([ParamVal; 4], u8),
+  Heap(Box<[ParamVal]>),
+}
+impl ParamVals {
+  #[inline]
+  fn len(&self) -> usize {
+    match self {
+      Self::Inline(_, n) => *n as usize,
+      Self::Heap(v) => v.len(),
+    }
+  }
+  #[inline]
+  fn get(&self, idx: usize) -> Option<&ParamVal> {
+    match self {
+      Self::Inline(arr, n) => (idx < *n as usize).then(|| &arr[idx]),
+      Self::Heap(v) => v.get(idx),
+    }
+  }
+}
+#[derive(Clone)]
 struct MatchedVals {
-  vals: Box<[ParamVal]>,
+  vals: ParamVals,
   wildcard: Option<ParamVal>,
 }
 impl MatchedVals {
@@ -77,7 +99,16 @@ impl MatchedParams {
       Cow::Borrowed(sub) => Self::sub_range(full_path, sub).map_or_else(|| ParamVal::Owned(sub.to_owned()), |(st, en)| ParamVal::Slice(st, en)),
       Cow::Owned(owned) => ParamVal::Owned(owned),
     };
-    let pvals: Box<[ParamVal]> = vals[..count].iter().map(|&v| to_val(if v.as_bytes().contains(&b'%') { crate::http::decode_percent_lenient(v) } else { Cow::Borrowed(v) })).collect();
+    let map_val = |v: &'a str| to_val(if v.as_bytes().contains(&b'%') { crate::http::decode_percent_lenient(v) } else { Cow::Borrowed(v) });
+    let pvals = if count <= 4 {
+      let mut arr = [const { ParamVal::Slice(0, 0) }; 4];
+      for (slot, &v) in arr.iter_mut().zip(&vals[..count]) {
+        *slot = map_val(v);
+      }
+      ParamVals::Inline(arr, count as u8)
+    } else {
+      ParamVals::Heap(vals[..count].iter().map(|&v| map_val(v)).collect())
+    };
     Self { schema: Arc::clone(schema), vals: MatchedVals { vals: pvals, wildcard: wc.map(to_val) }, materialized: OnceLock::new() }
   }
 }

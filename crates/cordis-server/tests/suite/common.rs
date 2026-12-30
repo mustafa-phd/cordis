@@ -839,7 +839,7 @@ pub(crate) fn trace_wrap_hdr(trace: &TraceLog, before: &'static str, after: &'st
     let t = t.clone();
     async move {
       t.push(before);
-      let out = next().await?;
+      let out = next.run().await?;
       res.set_header(hdr, val);
       t.push(after);
       Ok(out)

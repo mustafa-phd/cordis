@@ -23,6 +23,8 @@ mod params_cookies_tracing;
 #[cfg(not(target_arch = "wasm32"))]
 mod payload_slab;
 #[cfg(not(target_arch = "wasm32"))]
+mod perf_and_file_responder;
+#[cfg(not(target_arch = "wasm32"))]
 mod routing_and_middleware;
 #[cfg(not(target_arch = "wasm32"))]
 mod scoped_error_hooks;

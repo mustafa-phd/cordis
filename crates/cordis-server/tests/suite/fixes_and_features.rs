@@ -742,7 +742,7 @@ async fn zero_body_limit_rejects_non_empty_buffered_and_streamed_and_restores_ov
   // After second route returns, first route's guard still holds Bytes(0), and after chain finishes,
   // global on_send/caller sees restored limit. We also test guard drop by having first route
   // pass through without reading, and a sibling fallback with Bytes(0) that does NOT finalize.
-  srv2.post(&ctx2, "/restore-chain", async_middleware(|_req, _res, next| async move { next().await }), RouteOptions::new().with_body_limit(BodyLimit::Bytes(0))).unwrap();
+  srv2.post(&ctx2, "/restore-chain", async_middleware(|_req, _res, next| async move { next.run().await }), RouteOptions::new().with_body_limit(BodyLimit::Bytes(0))).unwrap();
   srv2
     .post(
       &ctx2,
@@ -758,7 +758,7 @@ async fn zero_body_limit_rejects_non_empty_buffered_and_streamed_and_restores_ov
   // Middleware verifies limit is restored after route with Bytes(0) completes without reading body.
   srv2
     .wrap(&ctx2, |req, res, next| async move {
-      let out = next().await?;
+      let out = next.run().await?;
       if req.path() == "/mw-after-zero" {
         let b = req.body_bytes().await?;
         res.text(format!("after={}", b.len()));
@@ -938,7 +938,7 @@ async fn route_group_layered_scoped_state_and_from_ref_derivation() {
       "/step",
       async_middleware(|req, res, next| async move {
         res.set_header("x-first", req.state::<Tenant>().map(|t| t.0).unwrap_or("none"));
-        next().await
+        next.run().await
       }),
       RouteOptions::new(),
     )
@@ -948,7 +948,7 @@ async fn route_group_layered_scoped_state_and_from_ref_derivation() {
       "/step",
       async_middleware(|req, res, next| async move {
         res.set_header("x-second", req.state::<Tenant>().map(|t| t.0).unwrap_or("none"));
-        next().await
+        next.run().await
       }),
       RouteOptions::new(),
     )

@@ -23,6 +23,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicBool;
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -90,10 +92,11 @@ struct RequestInner {
   decompression_override: AtomicU8,
   remote_ip: Option<std::net::IpAddr>,
   lazy: OnceLock<Box<LazyRequestData>>,
-  #[cfg(not(target_arch = "wasm32"))]
-  matched_step: OnceLock<Arc<RouteStep>>,
-  #[cfg(target_arch = "wasm32")]
   matched_route: OnceLock<Arc<RouteDescriptor>>,
+  #[cfg(not(target_arch = "wasm32"))]
+  matched_params: OnceLock<MatchedParams>,
+  #[cfg(not(target_arch = "wasm32"))]
+  matched_active: AtomicBool,
 }
 
 impl Clone for RequestInner {
@@ -138,10 +141,14 @@ impl Clone for RequestInner {
         let _ = cloned.lazy.set(lazy);
       }
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    clone_once(&self.matched_step, &cloned.matched_step);
-    #[cfg(target_arch = "wasm32")]
     clone_once(&self.matched_route, &cloned.matched_route);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      if let Some(p) = self.matched_params.get() {
+        let _ = cloned.matched_params.set(p.clone());
+      }
+      cloned.matched_active.store(self.matched_active.load(Ordering::Acquire), Ordering::Release);
+    }
     #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
     cloned.decompression_override.store(self.decompression_override.load(Ordering::Acquire), Ordering::Release);
     cloned
@@ -405,7 +412,10 @@ impl Request {
   fn active_params(&self) -> Option<&MatchedParams> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-      self.step.as_deref().and_then(|s| s.params.as_ref()).or_else(|| self.inner.matched_step.get().and_then(|s| s.params.as_ref()))
+      if let Some(step) = self.step.as_deref() {
+        return step.params.as_ref();
+      }
+      self.inner.matched_active.load(Ordering::Acquire).then(|| self.inner.matched_params.get()).flatten()
     }
     #[cfg(target_arch = "wasm32")]
     None
@@ -447,10 +457,13 @@ impl Request {
 
   fn active_route(&self) -> Option<&Arc<RouteDescriptor>> {
     #[cfg(not(target_arch = "wasm32"))]
-    {
-      self.step.as_deref().and_then(|s| s.route.as_ref()).or_else(|| self.inner.matched_step.get().and_then(|s| s.route.as_ref()))
+    if let Some(r) = self.step.as_deref().and_then(|s| s.route.as_ref()) {
+      return Some(r);
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(target_arch = "wasm32"))]
+    if !self.inner.matched_active.load(Ordering::Acquire) {
+      return None;
+    }
     self.inner.matched_route.get()
   }
 
@@ -551,8 +564,32 @@ impl Request {
   }
 
   #[inline]
+  pub(crate) fn try_activate_direct(&self, route: &Arc<RouteDescriptor>, params: &mut Option<MatchedParams>) -> bool {
+    if self.step.is_some() || self.inner.matched_route.get().is_some() || self.inner.matched_route.set(Arc::clone(route)).is_err() {
+      return false;
+    }
+    if let Some(p) = params.take() {
+      let _ = self.inner.matched_params.set(p);
+    }
+    self.inner.matched_active.store(true, Ordering::Release);
+    true
+  }
+
+  #[inline]
+  pub(crate) fn deactivate_direct(&self) {
+    self.inner.matched_active.store(false, Ordering::Release);
+  }
+
+  #[inline]
   pub(crate) fn set_matched_step(&self, step: &Arc<RouteStep>) {
-    let _ = self.inner.matched_step.set(Arc::clone(step));
+    if let Some(r) = step.route.as_ref()
+      && self.inner.matched_route.set(Arc::clone(r)).is_ok()
+    {
+      if let Some(p) = step.params.as_ref() {
+        let _ = self.inner.matched_params.set(p.clone());
+      }
+      self.inner.matched_active.store(true, Ordering::Release);
+    }
   }
 
   #[inline]
@@ -568,10 +605,7 @@ impl Request {
   #[inline]
   pub(crate) fn with_scoped_state(&self, state: Option<Arc<AppStateMap>>) -> Self {
     let Some(state) = state else { return self.clone() };
-    let (params, route) = match self.step.as_deref() {
-      Some(s) => (s.params.clone(), s.route.clone()),
-      None => (None, None),
-    };
+    let (params, route) = (self.active_params().cloned(), self.active_route().cloned());
     Self { inner: Arc::clone(&self.inner), step: Some(RouteStep::new(params, route, Some(state))) }
   }
 

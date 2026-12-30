@@ -96,7 +96,13 @@ pub use protocol::*;
 pub use request::{Request, RouteParams, RoutePath};
 #[cfg(feature = "json")]
 pub use response::Json;
-pub use response::{FinalizedBody, Html, HttpResponseData, IntoResponse, Postcard, Redirect, Response, ResponseBatch, ResponseInfo, ResponseRef, ResponseTrailers, Text};
+#[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
+pub use response::NamedFile;
+#[cfg(feature = "static-files")]
+pub use response::SendFileOptions;
+pub use response::{
+  ContentDisposition, DispositionType, FinalizedBody, Html, HttpResponseData, IntoResponse, Postcard, Redirect, Response, ResponseBatch, ResponseInfo, ResponseRef, ResponseTrailers, Text,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use server::{FallbackHandle, HttpMiddleware, HttpRoute, RouteGroup, RouteHooks, RouteNext, Server, ServerHookHandle, async_handler, async_middleware, typed_handler};
 pub use wasm::{WasmHttpHandler, WasmPluginHandler};

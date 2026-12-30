@@ -213,7 +213,7 @@ async fn bailed_route_does_not_leak_body_limit_or_decompression_to_fallback_or_c
       &ctx,
       "/chain-restore",
       async_middleware(|req, res, next| async move {
-        let _ = next().await?;
+        let _ = next.run().await?;
         if !res.is_finalized() {
           res.status(200).text(format!("outer:{}", String::from_utf8_lossy(&req.body_bytes().await?)));
         }

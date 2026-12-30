@@ -74,64 +74,20 @@ mod native {
   use super::{DotfilesPolicy, StaticConfig, mime_type_for_path, parse_single_byte_range};
   use crate::http::{format_http_date_buf, if_range_matches, is_fresh, sanitized_header_value};
   use crate::response::FinalizedBody;
+  use crate::response::file::native::{
+    FileCandidate, INLINE_STATIC_LIMIT, apply_file_common_headers, decode_rel, dotfile_err, finalize_opened_body, format_etag, negotiate_precompressed, opened_to_body, push_file_variants,
+    push_segments, resolve_root_url,
+  };
   use crate::server::router::prefix_from_path;
-  use crate::{BoxNativeByteStream, HttpResponseData, HttpRoute, NativeBytes, Request, Response, RouteNext, RouteOptions, Server, ServerError};
+  use crate::{HttpResponseData, HttpRoute, Request, Response, RouteNext, RouteOptions, Server, ServerError};
   use bytes::Bytes;
   use cordis_core::Context;
   use cordis_fs::{EntryType, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, OpenedBody, ResolveAndOpenResult, StatOptions, Stats, glob::GlobMatcher};
-  use futures_util::StreamExt;
   use ntex::http::header::{self, HeaderName, HeaderValue};
   use std::{borrow::Cow, sync::Arc};
   use tokio::sync::OnceCell;
   use url::Url;
 
-  const INLINE_STATIC_LIMIT: u64 = 64 * 1024;
-  type FileCandidate = (Url, Url, Option<&'static str>);
-
-  fn decode_rel<'a>(s: &'a str) -> Option<Cow<'a, str>> {
-    if s.contains('%') { cordis_fs::decode_percent_strict(s).map(Cow::Owned) } else { Some(Cow::Borrowed(s)) }
-  }
-  fn push_file_variants(out: &mut Vec<FileCandidate>, logical: Url, pre_encs: &[(&'static str, &'static str)]) {
-    out.extend(pre_encs.iter().filter_map(|&(enc, ext)| {
-      let mut u = logical.clone();
-      let dec = cordis_fs::decode_percent_strict(u.path_segments()?.next_back().filter(|s| !s.is_empty())?)?;
-      u.path_segments_mut().ok()?.pop().push(&format!("{dec}{ext}"));
-      Some((u, logical.clone(), Some(enc)))
-    }));
-    out.push((logical.clone(), logical, None));
-  }
-  fn negotiate_precompressed(header: &str) -> ([(&'static str, &'static str); 3], usize) {
-    let (zstd, br, gz) = crate::http::accept::encoding_q_triple(header);
-    let mut items = [(zstd, 0u8, ("zstd", ".zst")), (br, 1u8, ("br", ".br")), (gz, 2u8, ("gzip", ".gz"))];
-    items.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let (mut out, mut len) = ([("", ""); 3], 0usize);
-    items.into_iter().filter(|(q, _, _)| *q > 0).for_each(|(_, _, p)| (out[len], len) = (p, len + 1));
-    (out, len)
-  }
-  fn push_segments(base: &Url, segs: &[&str]) -> Result<Url, FsError> {
-    let mut u = base.clone();
-    if !segs.is_empty() {
-      let mut ps = u.path_segments_mut().map_err(|()| FsError::new(FsErrorCode::InvalidPath, None, "cannot modify URL path"))?;
-      ps.pop_if_empty();
-      segs.iter().filter(|s| !s.is_empty()).for_each(|s| {
-        ps.push(s);
-      });
-    }
-    Ok(u)
-  }
-  fn apply_common_headers(h: &mut crate::Headers, st: &State, etag: Option<&[u8]>, last_mod: Option<&[u8; 29]>, pre: Option<&'static str>) {
-    [
-      (header::ETAG, etag.and_then(|v| HeaderValue::from_bytes(v).ok())),
-      (header::LAST_MODIFIED, last_mod.and_then(|v| HeaderValue::from_bytes(v).ok())),
-      (header::CACHE_CONTROL, st.cache_control_hv.clone()),
-      (header::CONTENT_ENCODING, pre.map(HeaderValue::from_static)),
-    ]
-    .into_iter()
-    .filter_map(|(n, v)| v.map(|hv| (n, hv)))
-    .for_each(|(n, hv)| h.set_ntex_header(n, hv));
-    st.custom_headers.iter().for_each(|(k, v)| h.set_ntex_header(k.clone(), v.clone()));
-    st.cfg.precompressed.then(|| crate::http::append_vary_accept_encoding(h));
-  }
   struct CachedRoot {
     root: Url,
     confined_fs: Fs,
@@ -158,22 +114,11 @@ mod native {
     File(Box<ResolvedFile>),
     RedirectDir,
   }
-  enum OpenedStatic {
-    Empty,
-    Inline(NativeBytes),
-    Stream(NativeBytes, cordis_fs::ByteStream),
-  }
   pub fn register(ctx: &Context, cfg: StaticConfig) -> Result<Arc<HttpRoute>, ServerError> {
     let srv = ctx.get_named::<Server>("std:server").ok_or_else(|| ServerError::internal("std:server not registered"))?;
     let fs = ctx.get_named::<Fs>("std:fs").ok_or_else(|| ServerError::internal("std:fs not registered"))?;
     let fs = fs.with_intercept(fs.resolve_intercept()).map_err(|e| ServerError::internal(e.to_string()))?;
-    let raw = if cfg.root.contains("://") {
-      Url::parse(&cfg.root).map_err(|e| ServerError::internal(e.to_string()))?
-    } else {
-      let p = std::path::PathBuf::from(&cfg.root);
-      Url::from_directory_path(if p.is_absolute() { p } else { std::env::current_dir().unwrap_or_default().join(p) }).map_err(|_| ServerError::internal(format!("invalid root: {}", cfg.root)))?
-    };
-    let root = Url::parse(&format!("{}/", raw.as_str().trim_end_matches('/'))).map_err(|e| ServerError::internal(e.to_string()))?;
+    let root = resolve_root_url(&cfg.root)?;
     let prefix = srv.resolve_intercept().path.map(prefix_from_path).unwrap_or_default();
     let has_excludes = !cfg.exclude.is_empty();
     let cache_control_hv = cfg.cache_control.then(|| HeaderValue::from_str(&format!("public, max-age={}{}", cfg.max_age, if cfg.immutable { ", immutable" } else { "" })).ok()).flatten();
@@ -200,7 +145,7 @@ mod native {
       .await
   }
   async fn map_fs_error(code: FsErrorCode, fallthrough: bool, next: RouteNext) -> Result<Option<HttpResponseData>, ServerError> {
-    bail_if!(code == FsErrorCode::NotFound && fallthrough, next().await);
+    bail_if!(code == FsErrorCode::NotFound && fallthrough, next.run().await);
     let status = match code {
       FsErrorCode::NotFound => 404,
       FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported | FsErrorCode::CrossesDevices => 403,
@@ -209,92 +154,17 @@ mod native {
     };
     Ok(Some(HttpResponseData::new(status, Bytes::new())))
   }
-  async fn drain_empty(strm: &mut cordis_fs::ByteStream) -> Result<(), FsError> {
-    while let Some(c) = strm.next().await.transpose()? {
-      ensure!(c.is_empty(), FsError::new(FsErrorCode::VersionMismatch, None, "static file grew during read"));
-    }
-    Ok(())
-  }
-  async fn consume_or_stream_body(mut strm: cordis_fs::ByteStream, expected_len: u64) -> Result<OpenedStatic, FsError> {
-    let ver_err = |msg| FsError::new(FsErrorCode::VersionMismatch, None, msg);
-    if expected_len == 0 {
-      drain_empty(&mut strm).await?;
-      return Ok(OpenedStatic::Empty);
-    }
-    let first = strm.next().await.ok_or_else(|| ver_err("static file truncated during read"))??;
-    let mut rem = expected_len.checked_sub(first.len() as u64).ok_or_else(|| ver_err("static file grew during read"))?;
-    if rem == 0 {
-      drain_empty(&mut strm).await?;
-      return Ok(OpenedStatic::Inline(NativeBytes::from(first)));
-    }
-    bail_if!(expected_len > INLINE_STATIC_LIMIT, Ok(OpenedStatic::Stream(NativeBytes::from(first), strm)));
-    let mut buf = Vec::with_capacity(expected_len as usize);
-    buf.extend_from_slice(&first);
-    while let Some(chunk) = strm.next().await.transpose()? {
-      rem = rem.checked_sub(chunk.len() as u64).ok_or_else(|| ver_err("static file grew during read"))?;
-      buf.extend_from_slice(&chunk);
-    }
-    (rem == 0).then(|| OpenedStatic::Inline(NativeBytes::from(buf))).ok_or_else(|| ver_err("static file shrank during read"))
-  }
-  async fn finalize_opened_body(fs: &Fs, url: Url, body: OpenedBody, s: &mut Stats, range: Option<(u64, u64)>, is_head: bool) -> Result<OpenedStatic, FsError> {
-    let expected_len = if is_head { return Ok(OpenedStatic::Empty) } else { range.map_or(s.size, |(a, b)| b - a + 1) };
-    match body {
-      OpenedBody::Inline(buf) => {
-        ensure!(
-          buf.len() as u64 == s.size,
-          FsError::new(FsErrorCode::VersionMismatch, None, if buf.len() as u64 > s.size { "static file grew during read" } else { "static file shrank during read" })
-        );
-        bail_if!(expected_len == 0, Ok(OpenedStatic::Empty));
-        let nb = NativeBytes::from(buf);
-        match range {
-          None => Ok(OpenedStatic::Inline(nb)),
-          Some((a, b)) => {
-            let (start, end) = (a as usize, (b as usize).saturating_add(1));
-            (start <= end && end <= nb.len()).then(|| OpenedStatic::Inline(nb.slice(start..end))).ok_or_else(|| FsError::new(FsErrorCode::VersionMismatch, None, "static file shrank during read"))
-          }
-        }
-      }
-      OpenedBody::Stream(strm) if range.is_none() => consume_or_stream_body(strm, expected_len).await,
-      OpenedBody::Stream(_) | OpenedBody::None if expected_len == 0 => Ok(OpenedStatic::Empty),
-      OpenedBody::Stream(_) | OpenedBody::None => {
-        let strm = fs.file(url).and_then(|f| (if let Some((a, b)) = range { f.slice(Some(a as i64), Some((b + 1) as i64)) } else { f }).stream_with(s.version.take()))?;
-        consume_or_stream_body(strm, expected_len).await
-      }
-    }
-  }
-  fn exact_length_stream(first: NativeBytes, rest: cordis_fs::ByteStream, expected_len: u64) -> BoxNativeByteStream {
-    let rem = expected_len.saturating_sub(first.len() as u64);
-    Box::pin(futures_util::stream::unfold((Some(first), Some(rest), rem), |(first, rest, rem)| async move {
-      if let Some(chunk) = first {
-        return Some((Ok(chunk), (None, rest, rem)));
-      }
-      let mut strm = rest?;
-      loop {
-        match strm.next().await {
-          Some(Ok(chunk)) if chunk.is_empty() => continue,
-          Some(Ok(chunk)) => {
-            return Some(match rem.checked_sub(chunk.len() as u64) {
-              Some(next_rem) => (Ok(NativeBytes::from(chunk)), (None, (next_rem > 0).then_some(strm), next_rem)),
-              None => (Err(ServerError::internal("static file grew during read")), (None, None, 0)),
-            });
-          }
-          Some(Err(e)) => return Some((Err(ServerError::internal(e.to_string())), (None, None, 0))),
-          None => return (rem > 0).then(|| (Err(ServerError::internal("static file truncated during transfer")), (None, None, 0))),
-        }
-      }
-    }))
-  }
   async fn serve(st: &State, req: Request, res: Response, next: RouteNext) -> Result<Option<HttpResponseData>, ServerError> {
-    bail_if!(!matches!(req.method(), "GET" | "HEAD"), next().await);
+    bail_if!(!matches!(req.method(), "GET" | "HEAD"), next.run().await);
     let empty = |s| Ok(Some(HttpResponseData::new(s, Bytes::new())));
-    let reject = |s, next: RouteNext| async move { if st.cfg.fallthrough { next().await } else { empty(s) } };
+    let reject = |s, next: RouteNext| async move { if st.cfg.fallthrough { next.run().await } else { empty(s) } };
     let (raw_path, req_hdrs) = (req.path(), req.headers());
     let sub_path = if st.prefix.is_empty() {
       raw_path
     } else if raw_path == st.prefix {
       ""
     } else {
-      let Some(rest) = raw_path.strip_prefix(&st.prefix).filter(|r| r.starts_with('/')) else { return next().await };
+      let Some(rest) = raw_path.strip_prefix(&st.prefix).filter(|r| r.starts_with('/')) else { return next.run().await };
       rest
     };
     let Some(dec) = decode_rel(sub_path) else { return reject(400, next).await };
@@ -328,10 +198,7 @@ mod native {
           ResolveOutcome::File(f) => f,
         };
         let (logical, url, mut s, body, pre) = (f.logical, f.canonical, f.stats, f.body, f.precompressed);
-        let etag_len = st.cfg.etag.then(|| {
-          let m = s.mtime_ms.max(0) as u64;
-          crate::fmt_stack(format_args!("W/\"{:x}-{m:x}{}{}\"", s.size, if pre.is_some() { "-" } else { "" }, pre.unwrap_or("")), &mut etag_buf).len()
-        });
+        let etag_len = st.cfg.etag.then(|| format_etag(s.size, s.mtime_ms, pre, &mut etag_buf).len());
         let etag_bytes = etag_len.map(|n| &etag_buf[..n]);
         let etag_str = etag_bytes.and_then(|b| std::str::from_utf8(b).ok());
         let last_mod = (st.cfg.last_modified && s.mtime_ms >= 0).then(|| format_http_date_buf((s.mtime_ms / 1000) as u64)).flatten();
@@ -339,7 +206,7 @@ mod native {
           res.finish_with(
             |d| {
               d.set_status(304);
-              apply_common_headers(&mut d.headers, st, etag_bytes, last_mod.as_ref(), pre);
+              apply_file_common_headers(&mut d.headers, etag_bytes, last_mod.as_ref(), st.cache_control_hv.as_ref(), pre, st.cfg.precompressed, &st.custom_headers);
             },
             FinalizedBody::Empty,
           );
@@ -374,14 +241,10 @@ mod native {
     };
     let (etag_bytes, expected_len, mut cl_buf, mut cr_buf) = (etag_len.map(|n| &etag_buf[..n]), range.map_or(s.size, |(a, b)| b - a + 1), [0u8; 20], [0u8; 72]);
     let cl_hv = HeaderValue::from_bytes(cordis_integrity::ascii::fmt_u64(expected_len, &mut cl_buf)).unwrap_or_else(|_| HeaderValue::from_static("0"));
-    let body = match opened {
-      OpenedStatic::Empty => FinalizedBody::Empty,
-      OpenedStatic::Inline(b) => FinalizedBody::from_native_bytes(b),
-      OpenedStatic::Stream(first, rest) => FinalizedBody::NativeStream { stream: exact_length_stream(first, rest, expected_len), content_length: Some(expected_len) },
-    };
+    let body = opened_to_body(opened, expected_len);
     res.finish_with(
       |d| {
-        apply_common_headers(&mut d.headers, st, etag_bytes, last_mod.as_ref(), pre);
+        apply_file_common_headers(&mut d.headers, etag_bytes, last_mod.as_ref(), st.cache_control_hv.as_ref(), pre, st.cfg.precompressed, &st.custom_headers);
         d.headers.set_ntex_header(header::CONTENT_TYPE, HeaderValue::from_static(mime_type_for_path(logical.path())));
         st.cfg.accept_ranges.then(|| d.headers.set_ntex_header(header::ACCEPT_RANGES, HeaderValue::from_static("bytes")));
         if let Some((a, b)) = range {
@@ -393,9 +256,6 @@ mod native {
       body,
     );
     Ok(None)
-  }
-  fn dotfile_err(dotfiles: DotfilesPolicy) -> FsError {
-    FsError::new(if dotfiles == DotfilesPolicy::Deny { FsErrorCode::PermissionDenied } else { FsErrorCode::NotFound }, None, "dotfile")
   }
   fn check_segments_access(segs: &[&str], excludes: &GlobMatcher, has_excludes: bool, dotfiles: DotfilesPolicy) -> Result<(), FsError> {
     ensure!(dotfiles == DotfilesPolicy::Allow || !segs.iter().any(|s| s.starts_with('.')), dotfile_err(dotfiles));
