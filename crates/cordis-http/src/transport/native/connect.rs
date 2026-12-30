@@ -119,7 +119,7 @@ impl Drop for PreconnectGuard {
     }
   }
 }
-pub(super) fn filter_addrs_for_local_address(addrs: &mut Vec<SocketAddr>, local_address: Option<IpAddr>) -> Result<(), String> {
+pub(in crate::transport) fn filter_addrs_for_local_address(addrs: &mut Vec<SocketAddr>, local_address: Option<IpAddr>) -> Result<(), String> {
   if let Some(local_ip) = local_address {
     addrs.retain(|a| a.is_ipv4() == local_ip.is_ipv4());
     ensure!(!addrs.is_empty(), format!("no target addresses match local_address {local_ip} address family"));
@@ -158,7 +158,7 @@ fn build_socket2_keepalive(ka: TcpKeepaliveConfig) -> socket2::TcpKeepalive {
   }
   keepalive
 }
-pub(super) async fn connect_tcp_with_options(addr: SocketAddr, cfg: SharedCfg, opts: TcpSocketOptions) -> io::Result<Io<Base>> {
+pub(in crate::transport) async fn connect_tcp_with_options(addr: SocketAddr, cfg: SharedCfg, opts: TcpSocketOptions) -> io::Result<Io<Base>> {
   if opts.is_default() {
     return ntex::rt::tcp_connect(addr, cfg).await;
   }

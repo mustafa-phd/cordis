@@ -30,28 +30,41 @@ pub(super) type PendingReqTrailers = Rc<RefCell<Option<HttpHeaders>>>;
 
 #[derive(Default)]
 struct TrailerRegistryInner {
-  next_id: u64,
-  pending: HashMap<u64, TrailersRx>,
+  pending: HashMap<u128, TrailersRx>,
 }
 
 #[derive(Clone, Default)]
 pub(super) struct TrailerRegistry(Rc<RefCell<TrailerRegistryInner>>);
 
 impl TrailerRegistry {
-  pub(super) fn register(&self) -> (u64, TrailersTx) {
+  pub(super) fn register(&self) -> Option<(u128, TrailersTx)> {
     let mut inner = self.0.borrow_mut();
-    inner.next_id = inner.next_id.wrapping_add(1).max(1);
-    let id = inner.next_id;
+    let mut bytes = [0u8; 16];
+    let id = loop {
+      getrandom::fill(&mut bytes).ok()?;
+      let candidate = u128::from_ne_bytes(bytes);
+      if candidate != 0 && !inner.pending.contains_key(&candidate) {
+        break candidate;
+      }
+    };
     let (tx, rx) = oneshot::channel();
     inner.pending.insert(id, rx);
-    (id, tx)
+    Some((id, tx))
   }
-  pub(super) fn take(&self, id: u64) -> Option<TrailersRx> {
+  pub(super) fn take(&self, id: u128) -> Option<TrailersRx> {
     self.0.borrow_mut().pending.remove(&id)
   }
-  pub(super) fn remove(&self, id: u64) {
+  pub(super) fn remove(&self, id: u128) {
     self.0.borrow_mut().pending.remove(&id);
   }
+}
+
+pub(super) fn parse_trailer_id(raw: &str) -> Option<u128> {
+  let s = raw.trim();
+  if s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+    return None;
+  }
+  u128::from_str_radix(s, 16).ok().filter(|&id| id != 0)
 }
 
 fn parse_content_length(value: &[u8]) -> Option<u64> {
@@ -151,12 +164,12 @@ fn write_h1_trailers(dst: &mut ntex::util::BytePages, trailers: &HttpHeaders) {
   }
 }
 
-fn write_head_with_trailer_id(dst: &mut NtexBytesMut, head: &[u8], id: u64) {
+fn write_head_with_trailer_id(dst: &mut NtexBytesMut, head: &[u8], id: u128) {
   let Some(end) = head.len().checked_sub(2) else {
     dst.extend_from_slice(head);
     return;
   };
-  let mut id_line = format!("{INTERNAL_TRAILER_ID_HEADER}: {id}\r\n");
+  let id_line = format!("{INTERNAL_TRAILER_ID_HEADER}: {id:032x}\r\n");
   let needle = INTERNAL_TRAILER_ID_HEADER.as_bytes();
   let has_spoof = head[..end].windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle));
   if !has_spoof {
@@ -181,7 +194,6 @@ fn write_head_with_trailer_id(dst: &mut NtexBytesMut, head: &[u8], id: u64) {
   }
   dst.extend_from_slice(id_line.as_bytes());
   dst.extend_from_slice(b"\r\n");
-  id_line.clear();
 }
 
 #[derive(Debug)]
@@ -202,7 +214,7 @@ enum WriteState {
 }
 
 struct ChunkedReadTrailers {
-  id: u64,
+  id: u128,
   tx: Option<TrailersTx>,
   headers: HttpHeaders,
   count: usize,
@@ -615,10 +627,15 @@ impl FilterLayer for TrailerWireFilter {
                 let is_head = inner.head_queue.pop_front().unwrap_or(false);
                 let no_body = is_head || status == 204 || status == 304;
                 if chunked && !no_body {
-                  let (id, tx) = self.registry.register();
-                  write_head_with_trailer_id(dst, &inner.read.buf[..n], id);
-                  inner.read.buf.drain(..n);
-                  inner.read.phase = ReadPhase::ChunkSize(ChunkedReadTrailers { id, tx: Some(tx), headers: HttpHeaders::new(), count: 0, bytes: 0 });
+                  if let Some((id, tx)) = self.registry.register() {
+                    write_head_with_trailer_id(dst, &inner.read.buf[..n], id);
+                    inner.read.buf.drain(..n);
+                    inner.read.phase = ReadPhase::ChunkSize(ChunkedReadTrailers { id, tx: Some(tx), headers: HttpHeaders::new(), count: 0, bytes: 0 });
+                  } else {
+                    dst.extend_from_slice(&inner.read.buf[..n]);
+                    inner.read.buf.drain(..n);
+                    inner.read.phase = ReadPhase::Passthrough;
+                  }
                 } else {
                   dst.extend_from_slice(&inner.read.buf[..n]);
                   inner.read.buf.drain(..n);

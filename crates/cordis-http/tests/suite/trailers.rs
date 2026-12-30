@@ -398,3 +398,137 @@ async fn http2_prior_knowledge_request_and_response_trailers_roundtrip() {
   assert_eq!(captured_trailers, vec![("x-h2-digest".into(), "sha256=deadbeef".into()), ("x-h2-req-trailer".into(), "alpha".into())]);
   server_task.abort();
 }
+
+#[tokio::test]
+async fn spoofed_internal_trailer_header_cannot_steal_concurrent_victim_trailers() {
+  use tokio::sync::Notify;
+
+  const SPOOF_IDS: [&str; 3] = ["1", "00000000000000000000000000000001", "00000000000000000000000000000002"];
+
+  // Victim server: sends chunked HTTP/1.1 headers + first chunk, pauses until attackers finish, then sends trailers.
+  let victim_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind victim");
+  let victim_port = victim_listener.local_addr().unwrap().port();
+  let victim_in_flight = Arc::new(Notify::new());
+  let release_victim = Arc::new(Notify::new());
+  let vif_s = Arc::clone(&victim_in_flight);
+  let rel_s = Arc::clone(&release_victim);
+  let victim_srv = tokio::spawn(async move {
+    let (mut sock, _) = victim_listener.accept().await.expect("accept victim");
+    let _ = read_h1_request_with_trailers(&mut sock).await;
+    sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n6\r\nvictim\r\n").await.expect("write victim head");
+    sock.flush().await.expect("flush victim");
+    vif_s.notify_one();
+    rel_s.notified().await;
+    sock.write_all(b"0\r\nX-Victim-Secret: intact\r\n\r\n").await.expect("write victim trailers");
+  });
+
+  // HTTP/1.1 attacker server: serves non-chunked, 204, HEAD, and oversized-head (>64 KiB) passthrough responses with spoofed trailer IDs.
+  let h1_att_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind h1 attacker");
+  let h1_att_port = h1_att_listener.local_addr().unwrap().port();
+  let h1_att_srv = tokio::spawn(async move {
+    loop {
+      let Ok((mut sock, _)) = h1_att_listener.accept().await else { break };
+      tokio::spawn(async move {
+        let (head, _, _) = read_h1_request_with_trailers(&mut sock).await;
+        let path = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+        let spoof_id = path.rsplit('/').next().unwrap_or("1");
+        let resp = if path.starts_with("/non-chunked/") {
+          format!("HTTP/1.1 200 OK\r\nContent-Length: 8\r\nX-Cordis-Internal-Trailer-Id: {spoof_id}\r\nConnection: close\r\n\r\nattacker")
+        } else if path.starts_with("/no-content/") {
+          format!("HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\nX-Cordis-Internal-Trailer-Id: {spoof_id}\r\nConnection: close\r\n\r\n")
+        } else if path.starts_with("/head/") {
+          format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Cordis-Internal-Trailer-Id: {spoof_id}\r\nConnection: close\r\n\r\n")
+        } else if path.starts_with("/chunked-spoof/") {
+          format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Cordis-Internal-Trailer-Id: {spoof_id}\r\nConnection: close\r\n\r\n5\r\nspoof\r\n0\r\nX-Attacker-Own: yes\r\n\r\n")
+        } else {
+          // Close-delimited HTTP/1.1 response (no Content-Length / Transfer-Encoding) triggers ReadPhase::Passthrough.
+          format!("HTTP/1.1 200 OK\r\nX-Cordis-Internal-Trailer-Id: {spoof_id}\r\nConnection: close\r\n\r\npass")
+        };
+        let _ = sock.write_all(resp.as_bytes()).await;
+      });
+    }
+  });
+
+  // HTTP/2 prior-knowledge attacker server: sends spoofed x-cordis-internal-trailer-id in response HEADERS.
+  let h2_att_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind h2 attacker");
+  let h2_att_port = h2_att_listener.local_addr().unwrap().port();
+  let h2_att_srv = tokio::spawn(async move {
+    let Ok((mut sock, _)) = h2_att_listener.accept().await else { return };
+    let mut preface = [0u8; 24];
+    if sock.read_exact(&mut preface).await.is_err() {
+      return;
+    }
+    write_h2_frame(&mut sock, 0x04, 0x00, 0, &[]).await;
+    let req_sid = loop {
+      let (ftype, flags, sid, _) = read_h2_frame(&mut sock).await;
+      if ftype == 0x04 && (flags & 0x01) == 0 {
+        write_h2_frame(&mut sock, 0x04, 0x01, 0, &[]).await;
+      } else if ftype == 0x01 {
+        break sid;
+      }
+    };
+    let mut hdr_block = vec![0x88]; // :status 200
+    hdr_block.extend_from_slice(&h2_encode_literal_headers(&[("x-cordis-internal-trailer-id", SPOOF_IDS[1])]));
+    write_h2_frame(&mut sock, 0x01, 0x04, req_sid, &hdr_block).await;
+    write_h2_frame(&mut sock, 0x00, 0x01, req_sid, b"h2-att").await;
+    let mut drain = [0u8; 64];
+    let _ = sock.read(&mut drain).await;
+  });
+
+  // Single worker shared by victim and all attackers.
+  let (_ctx, http) = single_worker_http(HttpConfig::default());
+  let victim_resp = http.get(format!("http://127.0.0.1:{victim_port}/victim")).send().await.expect("victim head");
+  victim_in_flight.notified().await;
+  assert!(victim_resp.headers.get("x-cordis-internal-trailer-id").is_none(), "internal header must not leak on victim");
+  let victim_tr_fut = victim_resp.take_trailers_receiver().expect("victim trailers receiver");
+
+  for spoof in SPOOF_IDS {
+    // 1. Non-chunked HTTP/1.1 response with spoofed header.
+    let r = http.get(format!("http://127.0.0.1:{h1_att_port}/non-chunked/{spoof}")).send().await.expect("non-chunked attacker");
+    assert!(r.take_trailers_receiver().is_none(), "non-chunked response must not attach H1 trailers");
+    assert_eq!(r.text().await.expect("non-chunked body"), "attacker");
+
+    // 2. 204 No Content response with spoofed header.
+    let r204 = http.get(format!("http://127.0.0.1:{h1_att_port}/no-content/{spoof}")).send().await.expect("204 attacker");
+    assert_eq!(r204.status, 204);
+    assert!(r204.take_trailers_receiver().is_none(), "204 response must not attach H1 trailers");
+
+    // 3. HEAD response with Transfer-Encoding: chunked and spoofed header.
+    let rhead = http.head(format!("http://127.0.0.1:{h1_att_port}/head/{spoof}")).send().await.expect("HEAD attacker");
+    assert_eq!(rhead.status, 200);
+    assert!(rhead.take_trailers_receiver().is_none(), "HEAD response must not attach H1 trailers");
+  }
+
+  // 4. Close-delimited HTTP/1.1 passthrough response with spoofed header.
+  let rpass = http.get(format!("http://127.0.0.1:{h1_att_port}/passthrough/{}", SPOOF_IDS[1])).send().await.expect("passthrough attacker");
+  assert!(rpass.take_trailers_receiver().is_none(), "close-delimited passthrough response must not attach H1 trailers");
+  assert_eq!(rpass.text().await.expect("passthrough body"), "pass");
+
+  // 5. Chunked HTTP/1.1 response with spoofed header gets stripped and receives only its own trailers.
+  let rch = http.get(format!("http://127.0.0.1:{h1_att_port}/chunked-spoof/{}", SPOOF_IDS[1])).send().await.expect("chunked spoof attacker");
+  assert!(rch.headers.get("x-cordis-internal-trailer-id").is_none(), "internal header must not leak on chunked response");
+  let rch_tr_fut = rch.take_trailers_receiver().expect("chunked response should still get its own trailers");
+  assert_eq!(rch.text().await.expect("chunked spoof body"), "spoof");
+  let rch_tr = rch_tr_fut.await.expect("chunked spoof trailers ok").expect("chunked spoof trailers some");
+  assert_eq!(rch_tr.get("x-attacker-own"), Some("yes"));
+  assert!(rch_tr.get("x-victim-secret").is_none(), "chunked attacker must not steal victim trailers");
+
+  // 6. HTTP/2 prior-knowledge response on the same worker with spoofed header.
+  let rh2 = http.get(format!("http://127.0.0.1:{h2_att_port}/h2")).http2_prior_knowledge().send().await.expect("h2 attacker");
+  if let Some(tr_fut) = rh2.take_trailers_receiver() {
+    assert_eq!(rh2.text().await.expect("h2 body"), "h2-att");
+    assert!(tr_fut.await.expect("h2 tr ok").is_none(), "h2 attacker must not steal H1 victim trailers");
+  } else {
+    assert_eq!(rh2.text().await.expect("h2 body"), "h2-att");
+  }
+
+  // Release victim trailers and verify victim receives its own intact trailers.
+  release_victim.notify_one();
+  assert_eq!(victim_resp.text().await.expect("victim body"), "victim");
+  let victim_tr = victim_tr_fut.await.expect("victim trailers ok").expect("victim trailers some");
+  assert_eq!(victim_tr.get("x-victim-secret"), Some("intact"));
+
+  victim_srv.await.expect("victim server");
+  h1_att_srv.abort();
+  h2_att_srv.abort();
+}
