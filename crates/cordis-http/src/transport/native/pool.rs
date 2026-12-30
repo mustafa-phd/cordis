@@ -6,13 +6,26 @@ use super::connect::{HappyEyeballsConnector, PreconnectMap, build_ntex_client};
 use crate::AsciiStr;
 use crate::lru::LruCache;
 use crate::security::SsrfDnsCache;
-use crate::settings::HttpVersionPolicy;
+use crate::settings::{HttpVersionPolicy, TcpKeepaliveConfig};
 use ntex::client::{Client, ClientConfig};
 use ntex::io::IoConfig;
 use ntex::{SharedCfg, time::Millis, time::Seconds};
-use std::{cell::Cell, cell::RefCell, collections::BinaryHeap, collections::HashMap, net::SocketAddr, rc::Rc, sync::Arc, time::Duration, time::Instant};
+use std::{cell::Cell, cell::RefCell, collections::BinaryHeap, collections::HashMap, net::IpAddr, net::SocketAddr, rc::Rc, sync::Arc, time::Duration, time::Instant};
 
 const AUTHORITY_TARGET_CAP: usize = 4096;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(super) struct TcpSocketOptions {
+  pub(super) local_address: Option<IpAddr>,
+  pub(super) tcp_nodelay: Option<bool>,
+  pub(super) tcp_keepalive: Option<TcpKeepaliveConfig>,
+}
+impl TcpSocketOptions {
+  #[inline]
+  pub(super) fn is_default(self) -> bool {
+    self.local_address.is_none() && self.tcp_nodelay.is_none() && self.tcp_keepalive.is_none()
+  }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct PoolKeyBase(
@@ -25,6 +38,7 @@ pub(super) struct PoolKeyBase(
   pub(super) bool,
   pub(super) Option<u64>,
   pub(super) u64,
+  pub(super) TcpSocketOptions,
 );
 pub(super) type PoolTarget<S> = Option<(bool, bool, S, u16, Option<SocketAddr>, Option<[u8; 32]>)>;
 pub(super) type PoolIsolation = Option<Option<SocketAddr>>;
@@ -163,11 +177,12 @@ pub(super) struct WorkerEnv {
   pub(super) pin_ttl: Duration,
   pub(super) pool_idle_timeout: Duration,
   pub(super) pool_max_idle_per_host: usize,
+  pub(super) tcp_opts: TcpSocketOptions,
 }
 pub(super) fn get_or_build_client(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef<'_>, tls: &TlsArg) -> Client {
   let mut pool = env.pool.borrow_mut();
   pool.get(&key as &dyn ClientPoolLookup).cloned().unwrap_or_else(|| {
-    let PoolKeyBase(_, http_version, no_ka, idle_secs, max_idle_per_host, bp, lb, connect_to, _) = key.0;
+    let PoolKeyBase(_, http_version, no_ka, idle_secs, max_idle_per_host, bp, lb, connect_to, _, tcp_opts) = key.0;
     let lt = (bp && !no_ka && !env.pin_ttl.is_zero()).then(|| env.pin_ttl.as_secs().clamp(1, u16::MAX as u64) as u16);
     let cfg = |a, b| {
       let ka = if no_ka { 0 } else { lt.map_or(idle_secs, |l| idle_secs.min(l)) };
@@ -189,7 +204,7 @@ pub(super) fn get_or_build_client(env: &WorkerEnv, init: &FetchInit, key: Client
         build_ntex_client(HttpProxyConnector(pbase(p, ph, pa)), tls, cfg("cordis-http-proxy-http-noka", "cordis-http-proxy-http"), connect_to, false, http_version)
       }
       _ => build_ntex_client(
-        HappyEyeballsConnector { block_private_ips: bp, allow_loopback: lb, preconnected: Rc::clone(&env.preconnected) },
+        HappyEyeballsConnector { block_private_ips: bp, allow_loopback: lb, preconnected: Rc::clone(&env.preconnected), tcp_opts },
         tls,
         if bp { cfg("cordis-http-direct-ssrf-noka", "cordis-http-direct-ssrf") } else { cfg("cordis-http-direct-noka", "cordis-http-direct") },
         connect_to,

@@ -503,6 +503,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_urlencoded",
+ "socket2",
  "tokio",
  "url",
  "webpki-roots",

@@ -1,6 +1,8 @@
 use crate::body::{HttpRequestMeta, HttpResponse, RequestBody, maybe_decompress_response};
 use crate::retry::{ResolvedRetryPolicy, RetryBudgetMap, RetryConfig, compute_backoff_delay, parse_retry_after, resolve_retry_policy};
-use crate::settings::{DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DECOMPRESSION_RATIO, HttpConfig, HttpVersionPolicy, RedirectHook, RedirectHop, RedirectMode, RequestConfig, validate_http_config_full};
+use crate::settings::{
+  DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DECOMPRESSION_RATIO, HttpConfig, HttpVersionPolicy, RedirectHook, RedirectHop, RedirectMode, RequestConfig, TcpKeepaliveConfig, validate_http_config_full,
+};
 use crate::url::{resolve_url_with_base, sanitize_parsed_url, sanitize_parsed_url_owned, sanitize_url};
 use crate::{error::ConfigValidationError, error::HttpError, error::HttpErrorCode, headers::HeaderPatch, headers::HttpHeaders, headers::is_valid_http_field_value};
 use crate::{
@@ -9,7 +11,7 @@ use crate::{
 };
 use cordis_core::{AbortSignal, AsyncCascadeMode, Context, CoreError, EffectOutput, EventKey};
 use serde::Serialize;
-use std::{borrow::Cow, collections::HashMap, fmt, net::SocketAddr, sync::Arc, sync::Mutex, sync::OnceLock, time::Duration};
+use std::{borrow::Cow, collections::HashMap, fmt, net::IpAddr, net::SocketAddr, sync::Arc, sync::Mutex, sync::OnceLock, time::Duration};
 use url::Url;
 const DEFAULT_MAX_REDIRECTS: usize = 20;
 const STATIC_CONTENT_TYPES: [&str; 4] = ["application/json", "text/plain; charset=utf-8", "application/x-www-form-urlencoded", "application/x-postcard"];
@@ -138,6 +140,7 @@ impl<'a> HopCtx<'a> {
       (self.eff(|c| c.connect_timeout).or(to), self.eff(|c| c.headers_timeout).or(to), self.eff(|c| c.body_timeout).or(to), self.max_body());
     (init.block_private_ips, init.allow_loopback, init.http_version) =
       (self.eff(|c| c.block_private_ips).unwrap_or(false), self.eff(|c| c.allow_loopback).unwrap_or(false), self.eff(|c| c.http_version).unwrap_or_default());
+    (init.local_address, init.tcp_nodelay, init.tcp_keepalive) = (self.eff(|c| c.local_address), self.eff(|c| c.tcp_nodelay), self.eff(|c| c.tcp_keepalive));
     init
   }
   #[inline]
@@ -253,7 +256,16 @@ impl Http {
     let has_fetch_hooks = self.ctx.has_hooks_of::<HttpFetchEvent>();
     let fast_res = match (!has_fetch_hooks).then_some(self.compiled.as_ref().ok()).flatten() {
       Some(base) if c.is_empty() => Some((None, base.headers_auto_dec.clone(), base.auto_dec, true)),
-      Some(base) if c.base_url.is_none() && c.proxy.is_none() && c.tls.is_none() && c.retry.is_none() && c.unix_socket.is_none() && c.resolve_overrides.is_empty() => {
+      Some(base)
+        if c.base_url.is_none()
+          && c.proxy.is_none()
+          && c.tls.is_none()
+          && c.retry.is_none()
+          && c.unix_socket.is_none()
+          && c.local_address.is_none()
+          && c.tcp_keepalive.is_none()
+          && c.resolve_overrides.is_empty() =>
+      {
         let touches = c.headers.validate_for_overlay().map_err(|(name, msg)| HttpError::config_error(format!("headers.{name}: {msg}")))?;
         let eff_auto_dec = c.auto_decompress.unwrap_or_else(|| base.config.effective_auto_decompress());
         let ov_headers = std::mem::take(&mut c.headers);
@@ -478,7 +490,9 @@ impl RequestBuilder<'_> {
       pool_idle_timeout: u64, pool_idle_timeout_duration: Duration, pool_max_idle_per_host: usize,
       redirect: RedirectMode, max_redirects: usize, max_body_bytes: usize, auto_decompress: bool,
       max_decompression_ratio: usize, retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig,
-      block_private_ips: bool, allow_loopback: bool, https_only: bool, http_version: HttpVersionPolicy, unix_socket: impl Into<String>, signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook, multipart: crate::multipart::Form
+      block_private_ips: bool, allow_loopback: bool, https_only: bool, http_version: HttpVersionPolicy, unix_socket: impl Into<String>,
+      local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig,
+      signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook, multipart: crate::multipart::Form
     ];
     two: [header, append_header, param];
     body_res: [#[cfg(feature = "json")] json, postcard, form]

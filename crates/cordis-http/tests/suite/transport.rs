@@ -3956,3 +3956,106 @@ http_test!(streaming_transport_close_close_async_and_drop_report_network_error_i
 
   release_servers.notify_waiters();
 });
+
+http_test!(tcp_socket_options_local_address_binding_and_family_mismatch, {
+  use cordis_http::TcpKeepaliveConfig;
+
+  let observed_peer_ip = Arc::new(std::sync::Mutex::new(None::<IpAddr>));
+  let peer_ip_s = Arc::clone(&observed_peer_ip);
+  let server = spawn_raw_server(move |mut sock| {
+    let peer_ip_s = Arc::clone(&peer_ip_s);
+    async move {
+      let peer = sock.peer_addr().unwrap().ip();
+      *peer_ip_s.lock().unwrap() = Some(peer);
+      let mut leftover = Vec::new();
+      if read_http_request(&mut sock, &mut leftover).await.is_some() {
+        let _ = write_http_ok(&mut sock, b"bound-ok", false).await;
+      }
+    }
+  })
+  .await;
+
+  let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+  let (_ctx, http) = single_worker_http(HttpConfig::new().local_address(v4));
+  let body = timed(get_text(&http, &server.url_for("/bound")), "bound local_address request").await;
+  assert_eq!(body, "bound-ok");
+  assert_eq!(*observed_peer_ip.lock().unwrap(), Some(v4));
+
+  // IPv4 local_address must cleanly reject an IPv6-only target without hanging (literal URL)
+  let err_lit = timed(http.get("http://[::1]:1/v6-only").send(), "ipv4 local_address vs ipv6 literal").await.unwrap_err();
+  assert_err_code(&err_lit, HttpErrorCode::NetworkError);
+  assert!(err_lit.message().contains("local_address"), "expected address family mismatch error, got: {}", err_lit.message());
+
+  // IPv4 local_address must also cleanly reject IPv6-only pinned addresses without hanging
+  let err_pinned =
+    timed(http.get("http://example.invalid/v6-pinned").pinned_addrs(vec![SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 80)]).send(), "ipv4 local_address vs ipv6 pinned").await.unwrap_err();
+  assert_err_code(&err_pinned, HttpErrorCode::NetworkError);
+  assert!(err_pinned.message().contains("local_address"), "expected address family mismatch error, got: {}", err_pinned.message());
+
+  // NtexTransportConfig default local_address propagates and invalid keepalive is rejected
+  let (_ctx_t, http_t) = http_with_ntex(HttpConfig::default(), NtexTransportConfig::new().workers(1).local_address(v4));
+  *observed_peer_ip.lock().unwrap() = None;
+  assert_eq!(timed(get_text(&http_t, &server.url_for("/transport-default")), "transport default local_address").await, "bound-ok");
+  assert_eq!(*observed_peer_ip.lock().unwrap(), Some(v4));
+
+  let err_t = NtexHttpTransport::with_config(NtexTransportConfig::new().tcp_keepalive(TcpKeepaliveConfig::new(Duration::ZERO))).err().unwrap();
+  assert_err_code(&err_t, HttpErrorCode::ConfigError);
+});
+
+http_test!(tcp_socket_options_nodelay_keepalive_and_per_request_validation, {
+  use cordis_http::TcpKeepaliveConfig;
+
+  let server = RouteServer::new().ok("/ping", b"pong").spawn().await;
+  let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+  let ka = TcpKeepaliveConfig::new(Duration::from_secs(30)).interval(Duration::from_secs(10)).retries(3);
+
+  let (_ctx, http) = single_worker_http(HttpConfig::new().local_address(v4).tcp_nodelay(true).tcp_keepalive(ka));
+  assert_eq!(timed(get_text(&http, &server.url_for("/ping")), "combined tcp options").await, "pong");
+
+  // Per-request overrides via RequestBuilder and RequestConfig
+  let resp_nodelay = timed(http.get(server.url_for("/ping")).tcp_nodelay(false).send(), "per-request tcp_nodelay(false)").await.unwrap();
+  assert_eq!(resp_nodelay.text().await.unwrap(), "pong");
+  let resp_ka = timed(http.request(&server.url_for("/ping"), req().tcp_keepalive(TcpKeepaliveConfig::new(Duration::from_secs(15)))), "per-request tcp_keepalive").await.unwrap();
+  assert_eq!(resp_ka.text().await.unwrap(), "pong");
+
+  // Per-request invalid tcp_keepalive is rejected even when base config is valid
+  let err_ka = http.get(server.url_for("/ping")).tcp_keepalive(TcpKeepaliveConfig::new(Duration::ZERO)).send().await.unwrap_err();
+  assert_err_code(&err_ka, HttpErrorCode::ConfigError);
+
+  // Per-request local_address combined with base unix_socket is rejected
+  #[cfg(unix)]
+  {
+    let (_ctx_u, http_u) = single_worker_http(HttpConfig::new().unix_socket("/tmp/cordis-nonexistent-test.sock"));
+    let err_uds = http_u.get("http://localhost/test").local_address(v4).send().await.unwrap_err();
+    assert_err_code(&err_uds, HttpErrorCode::ConfigError);
+    assert!(err_uds.message().contains("local_address"), "unexpected error: {}", err_uds.message());
+  }
+});
+
+http_test!(tcp_socket_options_pool_isolation, {
+  use cordis_http::TcpKeepaliveConfig;
+
+  let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+  // 1) Different tcp_nodelay values must not share a pooled connection
+  let srv_nodelay = RouteServer::new().ok("/pool", b"ok").spawn().await;
+  let (_ctx1, http1) = single_worker_http(HttpConfig::new().keep_alive(true));
+  assert_eq!(timed(http1.get(srv_nodelay.url_for("/pool")).tcp_nodelay(true).send(), "nodelay true #1").await.unwrap().text().await.unwrap(), "ok");
+  assert_eq!(srv_nodelay.accepted_conns(), 1);
+  assert_eq!(timed(http1.get(srv_nodelay.url_for("/pool")).tcp_nodelay(true).send(), "nodelay true #2").await.unwrap().text().await.unwrap(), "ok");
+  assert_eq!(srv_nodelay.accepted_conns(), 1, "same tcp_nodelay should reuse pooled connection");
+  assert_eq!(timed(http1.get(srv_nodelay.url_for("/pool")).tcp_nodelay(false).send(), "nodelay false").await.unwrap().text().await.unwrap(), "ok");
+  assert_eq!(srv_nodelay.accepted_conns(), 2, "different tcp_nodelay must not share pooled connection");
+
+  // 2) Different local_address and tcp_keepalive values must not share a pooled connection
+  let srv_local = RouteServer::new().ok("/pool", b"ok").spawn().await;
+  let (_ctx2, http2) = single_worker_http(HttpConfig::new().keep_alive(true));
+  assert_eq!(timed(http2.get(srv_local.url_for("/pool")).send(), "default local_address").await.unwrap().text().await.unwrap(), "ok");
+  assert_eq!(srv_local.accepted_conns(), 1);
+  assert_eq!(timed(http2.get(srv_local.url_for("/pool")).local_address(v4).send(), "bound local_address #1").await.unwrap().text().await.unwrap(), "ok");
+  assert_eq!(srv_local.accepted_conns(), 2, "different local_address must not share pooled connection");
+  assert_eq!(timed(http2.get(srv_local.url_for("/pool")).local_address(v4).send(), "bound local_address #2").await.unwrap().text().await.unwrap(), "ok");
+  assert_eq!(srv_local.accepted_conns(), 2, "same local_address should reuse pooled connection");
+  assert_eq!(timed(http2.get(srv_local.url_for("/pool")).tcp_keepalive(TcpKeepaliveConfig::new(Duration::from_secs(30))).send(), "keepalive pool").await.unwrap().text().await.unwrap(), "ok");
+  assert_eq!(srv_local.accepted_conns(), 3, "different tcp_keepalive must not share pooled connection");
+});

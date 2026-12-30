@@ -4,10 +4,10 @@ use crate::{
   headers::HttpHeaders,
   proxy::ResolvedProxy,
   security::HttpTlsConfig,
-  settings::{HttpVersionPolicy, RedirectMode},
+  settings::{HttpVersionPolicy, RedirectMode, TcpKeepaliveConfig},
 };
 use cordis_core::AbortSignal;
-use std::{borrow::Cow, future::Future, net::SocketAddr, pin::Pin, sync::Arc};
+use std::{borrow::Cow, future::Future, net::IpAddr, net::SocketAddr, pin::Pin, sync::Arc};
 use url::Url;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -38,6 +38,9 @@ pub struct FetchInit {
   pub proxy: Option<ResolvedProxy>,
   pub http_version: HttpVersionPolicy,
   pub unix_socket: Option<String>,
+  pub local_address: Option<IpAddr>,
+  pub tcp_nodelay: Option<bool>,
+  pub tcp_keepalive: Option<TcpKeepaliveConfig>,
 }
 pub type FetchFuture = Pin<Box<dyn Future<Output = Result<HttpResponse, HttpError>> + Send>>;
 pub trait HttpTransport: Send + Sync + 'static {
@@ -53,6 +56,15 @@ impl HttpTransport for WasmStubTransport {
   fn fetch(&self, url: Url, init: FetchInit) -> FetchFuture {
     if init.unix_socket.is_some() {
       return Box::pin(async { Err(HttpError::config_error("unix_socket is not supported on wasm32")) });
+    }
+    if init.local_address.is_some() {
+      return Box::pin(async { Err(HttpError::config_error("local_address is not supported on wasm32")) });
+    }
+    if init.tcp_nodelay.is_some() {
+      return Box::pin(async { Err(HttpError::config_error("tcp_nodelay is not supported on wasm32")) });
+    }
+    if init.tcp_keepalive.is_some() {
+      return Box::pin(async { Err(HttpError::config_error("tcp_keepalive is not supported on wasm32")) });
     }
     Box::pin(async move { Err(HttpError::network(init.method, url.as_str(), "unavailable on wasm32", None)) })
   }
