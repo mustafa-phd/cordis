@@ -29,31 +29,6 @@ impl TileRequest {
   }
 }
 
-#[inline]
-fn parse_3_digits(b: &[u8]) -> Option<u64> {
-  let [d0, d1, d2] = *b else { return None };
-  let (a, b, c) = (d0.wrapping_sub(b'0'), d1.wrapping_sub(b'0'), d2.wrapping_sub(b'0'));
-  (a <= 9 && b <= 9 && c <= 9).then(|| u64::from(a) * 100 + u64::from(b) * 10 + u64::from(c))
-}
-
-#[inline]
-fn parse_partial_width(bytes: &[u8]) -> Result<usize, IntegrityError> {
-  let err = || ser_err("invalid C2SP partial tile width (expected canonical integer in 1..=255)");
-  let (&first, rest) = bytes.split_first().ok_or_else(err)?;
-  if !(b'1'..=b'9').contains(&first) || bytes.len() > 3 {
-    return Err(err());
-  }
-  let mut width = usize::from(first - b'0');
-  for &b in rest {
-    let d = b.wrapping_sub(b'0');
-    if d > 9 {
-      return Err(err());
-    }
-    width = width * 10 + usize::from(d);
-  }
-  (width < TILE_WIDTH).then_some(width).ok_or_else(err)
-}
-
 fn parse_tile_index_and_width(bytes: &[u8], allow_partial: bool) -> Result<(u64, usize), IntegrityError> {
   let err = || ser_err("invalid C2SP tlog-tiles index");
   let (mut index, mut has_x, mut cur) = (0u64, false, bytes);
@@ -78,7 +53,7 @@ fn parse_tile_index_and_width(bytes: &[u8], allow_partial: bool) -> Result<(u64,
   let width = if cur.is_empty() {
     TILE_WIDTH
   } else if allow_partial && let Some(w_bytes) = cur.strip_prefix(b".p/") {
-    parse_partial_width(w_bytes)?
+    parse_partial_width_bytes(w_bytes).ok_or_else(|| ser_err("invalid C2SP partial tile width (expected canonical integer in 1..=255)"))?
   } else {
     return Err(ser_err("invalid trailing segment in C2SP tile path"));
   };
@@ -179,14 +154,6 @@ impl TileReadResponse {
       Self::BadRequest { message } | Self::NotFound { message } => format!("{message}\n").into_bytes(),
     }
   }
-}
-
-fn encode_hash_tile(hashes: &[Blake3Hash]) -> Vec<u8> {
-  let mut out = Vec::with_capacity(hashes.len() * TILE_HASH_LEN);
-  for h in hashes {
-    out.extend_from_slice(h.as_bytes());
-  }
-  out
 }
 
 /// Transport-agnostic C2SP `tlog-tiles` read handler over a [`MerkleTileStore`] and [`CheckpointProvider`].

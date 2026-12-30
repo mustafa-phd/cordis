@@ -109,7 +109,7 @@ fn intersect_windows(id: &Blake3Hash, a: ValidityWindow, b: ValidityWindow) -> R
   validate_window(id, nb, exp)?;
   Ok((nb, exp))
 }
-pub(super) fn validate_roles(id: &Blake3Hash, roles: KeyRoles) -> Result<(), IntegrityError> {
+fn validate_roles(id: &Blake3Hash, roles: KeyRoles) -> Result<(), IntegrityError> {
   (!roles.is_empty()).then_some(()).ok_or_else(|| IntegrityError::InvalidKey(format!("ML-DSA-65 key {id} must have at least one non-empty KeyRoles bit")))
 }
 fn intersect_roles(id: &Blake3Hash, a: KeyRoles, b: KeyRoles) -> Result<KeyRoles, IntegrityError> {
@@ -221,7 +221,7 @@ impl TrustStore {
     let new_cap = (needed * 2).next_power_of_two().max(16);
     self.rebuild_index_with_cap(new_cap);
   }
-  pub(super) fn rebuild_index(&mut self) {
+  fn rebuild_index(&mut self) {
     let total = self.metas.len() + self.revoked.len();
     if total == 0 {
       self.index.clear();
@@ -290,7 +290,7 @@ impl TrustStore {
       cur = (cur + 1) & mask;
     }
   }
-  pub(super) fn merge_sorted_revoked(a: &[Blake3Hash], b: &[Blake3Hash], limit: usize) -> Result<Vec<Blake3Hash>, IntegrityError> {
+  fn merge_sorted_revoked(a: &[Blake3Hash], b: &[Blake3Hash], limit: usize) -> Result<Vec<Blake3Hash>, IntegrityError> {
     let mut out = Vec::with_capacity((a.len() + b.len()).min(limit));
     let (mut i, mut j) = (0, 0);
     while i < a.len() || j < b.len() {
@@ -453,7 +453,7 @@ impl TrustStore {
     }
   }
   #[inline(always)]
-  pub(super) fn resolve_slot(&self, id: &Blake3Hash, now: Option<u64>, required: Option<KeyRoles>) -> Result<&MlDsa65PublicKey, IntegrityError> {
+  fn resolve_slot(&self, id: &Blake3Hash, now: Option<u64>, required: Option<KeyRoles>) -> Result<&MlDsa65PublicKey, IntegrityError> {
     let tag = self.probe_tag(id);
     if let Some(t) = tag
       && (t & REVOKED_BIT) == 0

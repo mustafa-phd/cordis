@@ -107,7 +107,7 @@ const B64_LUT: [u8; 256] = {
 
 /// Validates RFC 4648 standard base64 (canonical padding & zero trailing bits) and its decoded
 /// byte length in a single pass without allocating a decoded buffer.
-pub(super) fn validate_standard_base64(input: &str, max_decoded: usize, limit_kind: &'static str, err_label: &'static str) -> Result<usize, IntegrityError> {
+fn validate_standard_base64(input: &str, max_decoded: usize, limit_kind: &'static str, err_label: &'static str) -> Result<usize, IntegrityError> {
   use crate::error::{check_limit, ser_err};
 
   let bytes = input.as_bytes();
