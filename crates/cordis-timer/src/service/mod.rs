@@ -242,6 +242,10 @@ impl TimerService {
     period: Duration, RepeatSpec::Every(period.max(MIN_INTERVAL))
   );
   repeat_in_pair!(
+    fixed_delay_in, fixed_delay_in_with_context, "Schedules a repeating fixed-delay timer job that receives a [`JobContext`] on each execution.",
+    delay: Duration, RepeatSpec::FixedDelay(delay.max(MIN_INTERVAL))
+  );
+  repeat_in_pair!(
     cron_in, cron_in_with_context, "Schedules a repeating cron timer job that receives a [`JobContext`] on each execution.",
     schedule: CronSchedule, RepeatSpec::Cron(std::sync::Arc::new(schedule), NONE_TS)
   );
@@ -253,6 +257,10 @@ impl TimerService {
       TimerSchedule::After(delay) => schedule_after_job(ctx, wrap_after(task), Ok(delay), extra),
       TimerSchedule::At(timestamp_ms) => schedule_after_job(ctx, wrap_after(task), Err(timestamp_ms), extra),
       TimerSchedule::Every(period) => schedule_repeat_job(ctx, RepeatSpec::Every(period.max(MIN_INTERVAL)), extra, task),
+      TimerSchedule::FixedDelay(delay) => {
+        ensure!(!matches!(extra.as_deref().and_then(|e| e.options.overlap), Some(OverlapPolicy::AllowAll | OverlapPolicy::CancelOther)), ScheduleError::InvalidOverlapPolicy);
+        schedule_repeat_job(ctx, RepeatSpec::FixedDelay(delay.max(MIN_INTERVAL)), extra, task)
+      }
       TimerSchedule::Cron(cron) => schedule_repeat_job(ctx, RepeatSpec::Cron(std::sync::Arc::new(apply_cron_options(cron, extra.as_deref())?), NONE_TS), extra, task),
     }
   }

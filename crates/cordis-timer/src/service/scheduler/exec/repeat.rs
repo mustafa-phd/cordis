@@ -99,6 +99,7 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
       let next = if let JobBody::Repeat(rb) = &job.body {
         match &rb.spec {
           RepeatSpec::Every(p) => Some(Ok((*p, now.checked_add(*p)))),
+          RepeatSpec::FixedDelay(_) => Some(Ok((Duration::ZERO, Some(now)))),
           RepeatSpec::Cron(..) => Some(Err(now_ms)),
         }
       } else {
@@ -238,7 +239,7 @@ pub(in crate::service::scheduler) fn finish_repeat_locked(
     (_, Ok(_)) if is_paused => {
       if let Some(j) = inner.get_slot_mut(slot) {
         if let JobBody::Repeat(rb) = &j.body
-          && let RepeatSpec::Every(p) = &rb.spec
+          && let RepeatSpec::Every(p) | RepeatSpec::FixedDelay(p) = &rb.spec
         {
           j.remaining_delay = *p;
           j.rec_flags = REC_FLAG_SAVED_REM;
