@@ -1,4 +1,4 @@
-use cordis_core::{FastBuildHasher, FastMap};
+use super::{FastBuildHasher, FastMap};
 use std::{borrow::Borrow, hash::Hash};
 
 const NIL: u32 = u32::MAX;
@@ -9,7 +9,8 @@ struct Node<K, V> {
   entry: Option<(K, V)>,
 }
 
-pub(crate) struct LruCache<K, V> {
+/// Fixed-capacity O(1) least-recently-used cache backed by an arena-linked list and [`FastMap`].
+pub struct LruCache<K, V> {
   cap: usize,
   map: FastMap<K, u32>,
   nodes: Vec<Node<K, V>>,
@@ -20,17 +21,27 @@ pub(crate) struct LruCache<K, V> {
 }
 
 impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
-  pub(crate) fn with_capacity(cap: usize) -> Self {
+  pub fn with_capacity(cap: usize) -> Self {
+    let cap = cap.min(NIL as usize);
     Self { cap, map: FastMap::with_capacity_and_hasher(cap.min(64), FastBuildHasher::default()), nodes: Vec::new(), free: NIL, head: NIL, tail: NIL, len: 0 }
   }
-  #[allow(dead_code)]
-  pub(crate) fn len(&self) -> usize {
+  #[inline]
+  pub fn len(&self) -> usize {
     self.len
   }
-  pub(crate) fn clear(&mut self) {
+  #[inline]
+  pub fn is_empty(&self) -> bool {
+    self.len == 0
+  }
+  pub fn clear(&mut self) {
     self.map.clear();
     self.nodes.clear();
     (self.free, self.head, self.tail, self.len) = (NIL, NIL, NIL, 0);
+  }
+  pub fn drain_all(&mut self) -> Vec<V> {
+    self.map.clear();
+    (self.free, self.head, self.tail, self.len) = (NIL, NIL, NIL, 0);
+    self.nodes.drain(..).filter_map(|n| n.entry.map(|(_, v)| v)).collect()
   }
   fn unlink(&mut self, idx: u32) {
     let (p, n) = (self.nodes[idx as usize].prev, self.nodes[idx as usize].next);
@@ -61,7 +72,7 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     Some(entry)
   }
   #[inline]
-  pub(crate) fn get<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&V>
+  pub fn get<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&V>
   where
     K: Borrow<Q>,
   {
@@ -69,14 +80,23 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     self.move_to_back(idx);
     self.nodes[idx as usize].entry.as_ref().map(|(_, v)| v)
   }
-  pub(crate) fn remove<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<V>
+  #[inline]
+  pub fn get_mut<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&mut V>
+  where
+    K: Borrow<Q>,
+  {
+    let &idx = self.map.get(k)?;
+    self.move_to_back(idx);
+    self.nodes[idx as usize].entry.as_mut().map(|(_, v)| v)
+  }
+  pub fn remove<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<V>
   where
     K: Borrow<Q>,
   {
     let idx = self.map.remove(k)?;
     self.remove_idx(idx).map(|(_, v)| v)
   }
-  pub(crate) fn insert(&mut self, k: K, v: V) -> Option<V> {
+  pub fn insert(&mut self, k: K, v: V) -> Option<V> {
     if self.cap == 0 {
       return None;
     }
@@ -91,7 +111,7 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
       self.nodes[i as usize].entry = Some((k.clone(), v));
       i
     } else {
-      let i = u32::try_from(self.nodes.len()).expect("lru capacity exceeds u32::MAX");
+      let i = self.nodes.len() as u32;
       self.nodes.push(Node { prev: NIL, next: NIL, entry: Some((k.clone(), v)) });
       i
     };

@@ -530,7 +530,7 @@ impl HostPatternSet {
   }
 }
 thread_local! { static NO_PROXY_TLS_CACHE: TlsSlotCache<Arc<HostPatternSet>, 4> = TlsSlotCache::new(); }
-static NO_PROXY_GLOBAL_CACHE: LazyLock<Mutex<crate::lru::LruCache<String, Arc<HostPatternSet>>>> = LazyLock::new(|| Mutex::new(crate::lru::LruCache::with_capacity(64)));
+static NO_PROXY_GLOBAL_CACHE: LazyLock<Mutex<cordis_core::LruCache<String, Arc<HostPatternSet>>>> = LazyLock::new(|| Mutex::new(cordis_core::LruCache::with_capacity(64)));
 #[inline]
 fn with_no_proxy_cached<R>(rules: &str, f: impl FnOnce(&Arc<HostPatternSet>) -> R) -> Result<Option<R>, String> {
   let trimmed = crate::trim_ascii_fast(rules);

@@ -1,5 +1,5 @@
 use super::ssrf::{SsrfError, is_blocked_hostname_norm, is_blocked_ip, normalize_hostname_cow};
-use crate::lru::LruCache;
+use cordis_core::LruCache;
 use std::collections::{HashMap, hash_map::RandomState};
 use std::sync::{Arc, Mutex, atomic::AtomicU64, atomic::Ordering};
 use std::{hash::BuildHasher, net::IpAddr, net::SocketAddr, net::ToSocketAddrs, time::Duration, time::Instant};

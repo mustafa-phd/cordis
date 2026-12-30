@@ -34,12 +34,20 @@ macro_rules! rpc_fns {
 macro_rules! callback_wrappers {
   (
     $svc:expr;
+    $(raw_on $ron:ident ($rreq:ty) -> $rres:ty;)*
     $(on $on:ident ($($req:ty),+) -> $res:ty;)*
     $(off $off:ident;)*
     $(fixed $fon:ident / $foff:ident : $meth:expr, ($freq:ty) -> $fres:ty;)*
     $(bind $bn:ident ($($ba:ident : $bt:ty),* ; $ev:ident : impl AsRef<str> $(, $ta:ident : $tt:ty)*) : ($($breq:ty),+) -> $bres:ty => $reg:expr, $bon:ident;)*
     $(unbind $un:ident ($id:ident) => $unreg:ident;)*
   ) => {
+    $(pub fn $ron<F: FnMut($rreq) -> Result<$rres, String> + Send + 'static>(event_name: &str, mut handler: F) {
+      crate::runtime::register_callback_raw($svc, event_name, move |payload| {
+        let req = <$rreq>::from_postcard_bounded(payload).map_err(|e| GuestError::from(e).to_string())?;
+        let resp = handler(req)?;
+        resp.to_postcard_bounded().map_err(|e| GuestError::from(e).to_string())
+      });
+    })*
     $(callback_wrappers!(@on $svc; $on ($($req),+) -> $res);)*
     $(pub fn $off(event_name: &str) -> bool { unregister_callback($svc, event_name) })*
     $(
@@ -132,37 +140,9 @@ kv_str_rpc_mod!(env, SERVICE_ENV, crate::services::env::EnvGetRequestRef, crate:
 kv_str_rpc_mod!(variables, SERVICE_VARIABLES, crate::services::variables::VariableGetRequestRef, crate::services::variables::VariableGetResponse, crate::services::variables::VariableListKeysResponse);
 pub mod server {
   use super::*;
-  use crate::{runtime::register_callback_raw, services::SERVICE_SERVER, services::server::*};
+  use crate::{services::SERVICE_SERVER, services::server::*};
   pub const METHOD_STREAM_CHUNK: &str = "stream_chunk";
   pub const METHOD_STREAM_CLOSE: &str = "stream_close";
-  pub fn on_route<F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static>(event_name: &str, mut handler: F) {
-    register_callback_raw(SERVICE_SERVER, event_name, move |payload| {
-      let req = HttpRequestEnvelope::from_postcard_bounded(payload).map_err(|e| GuestError::from(e).to_string())?;
-      let resp = handler(req)?;
-      resp.to_postcard_bounded().map_err(|e| GuestError::from(e).to_string())
-    });
-  }
-  pub fn on_streaming_route<F: FnMut(HttpRequestEnvelope) -> Result<HttpStreamRouteResponse, String> + Send + 'static>(event_name: &str, mut handler: F) {
-    register_callback_raw(SERVICE_SERVER, event_name, move |payload| {
-      let req = HttpRequestEnvelope::from_postcard_bounded(payload).map_err(|e| GuestError::from(e).to_string())?;
-      let resp = handler(req)?;
-      resp.to_postcard_bounded().map_err(|e| e.to_string())
-    });
-  }
-  pub fn on_inbound_streaming_route<F: FnMut(HttpStreamingRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static>(event_name: &str, mut handler: F) {
-    register_callback_raw(SERVICE_SERVER, event_name, move |payload| {
-      let req = HttpStreamingRequestEnvelope::from_postcard_bounded(payload).map_err(|e| e.to_string())?;
-      let resp = handler(req)?;
-      resp.to_postcard_bounded().map_err(|e| GuestError::from(e).to_string())
-    });
-  }
-  pub fn on_duplex_streaming_route<F: FnMut(HttpStreamingRequestEnvelope) -> Result<HttpStreamRouteResponse, String> + Send + 'static>(event_name: &str, mut handler: F) {
-    register_callback_raw(SERVICE_SERVER, event_name, move |payload| {
-      let req = HttpStreamingRequestEnvelope::from_postcard_bounded(payload).map_err(|e| e.to_string())?;
-      let resp = handler(req)?;
-      resp.to_postcard_bounded().map_err(|e| e.to_string())
-    });
-  }
   rpc_fns! { SERVICE_SERVER;
     register_route(method: impl AsRef<str>, path: impl AsRef<str>, event_name: impl AsRef<str>)
       => "register_route", &(method.as_ref(), path.as_ref(), event_name.as_ref()) => RegisterRouteResponse : route_id -> u64;
@@ -177,6 +157,10 @@ pub mod server {
     unregister_route(route_id: u64) => "unregister_route", &UnregisterRouteRequest { route_id } => UnregisterRouteResponse : removed -> bool;
   }
   callback_wrappers! { SERVICE_SERVER;
+    raw_on on_route(HttpRequestEnvelope) -> HttpResponseEnvelope;
+    raw_on on_streaming_route(HttpRequestEnvelope) -> HttpStreamRouteResponse;
+    raw_on on_inbound_streaming_route(HttpStreamingRequestEnvelope) -> HttpResponseEnvelope;
+    raw_on on_duplex_streaming_route(HttpStreamingRequestEnvelope) -> HttpStreamRouteResponse;
     off off_route;
     fixed on_stream_chunk / off_stream_chunk: METHOD_STREAM_CHUNK, (HttpStreamChunkRequest) -> HttpStreamChunkResponse;
     fixed on_stream_close / off_stream_close: METHOD_STREAM_CLOSE, (HttpStreamRouteCloseRequest) -> HttpStreamRouteCloseResponse;

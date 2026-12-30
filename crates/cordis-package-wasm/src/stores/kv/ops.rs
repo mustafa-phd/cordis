@@ -293,13 +293,8 @@ impl KvStore {
     Ok(u32::try_from(deleted_count).unwrap_or(u32::MAX))
   }
   pub fn export_snapshot(&self) -> Result<Vec<u8>, String> {
-    struct RawBytes<'a>(&'a [u8]);
-    impl serde::Serialize for RawBytes<'_> {
-      fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_bytes(self.0)
-      }
-    }
-    fn push_entry<'a>(scratch: &mut Vec<(&'a str, RawBytes<'a>, Option<u64>)>, cur: Option<Instant>, key: &'a str, entry: &'a KvEntry) {
+    use crate::wire::codec::BorrowedBytes;
+    fn push_entry<'a>(scratch: &mut Vec<(&'a str, BorrowedBytes<'a>, Option<u64>)>, cur: Option<Instant>, key: &'a str, entry: &'a KvEntry) {
       let ttl = match (cur, entry.expires_at) {
         (Some(t), Some(exp)) => {
           if exp <= t {
@@ -309,7 +304,7 @@ impl KvStore {
         }
         _ => None,
       };
-      scratch.push((key, RawBytes(entry.value.as_ref()), ttl));
+      scratch.push((key, BorrowedBytes(entry.value.as_ref()), ttl));
     }
     let mut now: Option<Instant> = None;
     let mut named_buckets = read(&self.inner.stores).snapshot_named();

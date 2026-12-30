@@ -335,9 +335,7 @@ impl HostRuleTable {
   }
 }
 
-pub(in super::super) fn dot_suffixes(host: &str) -> impl Iterator<Item = &str> {
-  host.match_indices('.').map(|(i, _)| &host[i + 1..]).filter(|s| !s.is_empty())
-}
+use crate::dot_suffixes;
 
 fn bad_host_pattern(raw: &str, detail: &str) -> WasmHostError {
   WasmHostError::InvalidManifest(format!("invalid allowed_outbound_hosts pattern {raw:?}: {detail}"))
