@@ -295,6 +295,40 @@ fn validate_confined_wasm_specifier_with_canon_boundary_cases() {
   }
 }
 
+#[test]
+fn validate_confined_wasm_specifier_with_canon_non_ascii_utf8_boundary_no_panic() {
+  use crate::common::TempDir;
+  use cordis_package_wasm::manifest::sidecar_io::validate_confined_wasm_specifier_with_canon;
+  use std::path::PathBuf;
+
+  let tmp = TempDir::new("confined-wasm-specifier-utf8");
+  let base = tmp.path().join("workspace");
+  std::fs::create_dir_all(&base).unwrap();
+  let canon_base = std::fs::canonicalize(&base).unwrap();
+
+  // Multi-byte UTF-8 specifiers where byte index 5 lands strictly inside a UTF-8 codepoint.
+  for spec in ["日本語.wasm", "ab😀.wasm", "file😀.wasm", "ééé.wasm"] {
+    assert!(!spec.is_char_boundary(5), "test case {spec:?} must place byte index 5 inside a UTF-8 codepoint");
+    let (clean, rel) = validate_confined_wasm_specifier_with_canon(&base, Some(&canon_base), spec).unwrap();
+    assert_eq!(clean, spec);
+    assert_eq!(rel, PathBuf::from(spec));
+  }
+
+  // Whitespace + query/fragment around a multi-byte UTF-8 specifier whose cleaned form splits byte 5.
+  let (clean, rel) = validate_confined_wasm_specifier_with_canon(&base, Some(&canon_base), "  日本語.wasm?v=1#frag  ").unwrap();
+  assert_eq!(clean, "日本語.wasm");
+  assert_eq!(rel, PathBuf::from("日本語.wasm"));
+
+  // Non-ASCII traversal and file: scheme rejections still enforce confinement without panicking.
+  let err_traversal = validate_confined_wasm_specifier_with_canon(&base, Some(&canon_base), "../日本語.wasm").unwrap_err();
+  assert!(err_traversal.contains("escapes"), "expected escape error, got: {err_traversal}");
+
+  for bad in ["file:日本語.wasm", "FILE:///日本語.wasm"] {
+    let err_scheme = validate_confined_wasm_specifier_with_canon(&base, Some(&canon_base), bad).unwrap_err();
+    assert!(err_scheme.contains("must be relative to"), "expected relative error for {bad:?}, got: {err_scheme}");
+  }
+}
+
 #[tokio::test]
 async fn forbidden_native_extensions_rejected_by_wasm_plugin_loader() {
   use cordis_package_wasm::{FORBIDDEN_NATIVE_EXTENSIONS, WasmHostError, WasmSource};
