@@ -16,14 +16,14 @@ use std::{
 pub(super) type TraceOutput = (DispatchReport, Vec<IdPath>, Vec<IdPath>);
 
 pub(super) struct TraceAcc<'a> {
-  pub(super) event: &'static str,
-  pub(super) bus: &'a EventBus,
-  pub(super) scope: &'a Scope,
-  pub(super) total_t: Option<TraceTimer>,
-  pub(super) called: Vec<ListenerTrace>,
-  pub(super) called_fibers: Vec<IdPath>,
-  pub(super) skipped: Vec<SkippedListener>,
-  pub(super) skipped_fibers: Vec<IdPath>,
+  event: &'static str,
+  bus: &'a EventBus,
+  scope: &'a Scope,
+  total_t: Option<TraceTimer>,
+  called: Vec<ListenerTrace>,
+  called_fibers: Vec<IdPath>,
+  skipped: Vec<SkippedListener>,
+  skipped_fibers: Vec<IdPath>,
   pub(super) stopped_by: Option<u64>,
   pub(super) observer: Option<Arc<ListenerObserverHook>>,
 }

@@ -1,5 +1,5 @@
 use super::{
-  bus::OnceGuard,
+  bus::{EventBus, OnceGuard},
   store::HookEntry,
   trace::{TraceAcc, TraceOutput},
   types::*,
@@ -15,13 +15,7 @@ use std::sync::{
   atomic::{AtomicBool, Ordering},
 };
 
-pub(super) struct WaitWhenState<T, P>(
-  pub(super) &'static str,
-  pub(super) P,
-  pub(super) Mutex<Option<tokio::sync::oneshot::Sender<T>>>,
-  pub(super) Arc<OnceLock<Weak<EffectEntry>>>,
-  pub(super) Arc<AtomicBool>,
-);
+pub(super) struct WaitWhenState<T, P>(&'static str, P, Mutex<Option<tokio::sync::oneshot::Sender<T>>>, Arc<OnceLock<Weak<EffectEntry>>>, Arc<AtomicBool>);
 impl<T, P> WaitWhenState<T, P> {
   pub(super) fn handle<V, R: ?Sized>(&self, val: V, pred_ref: impl FnOnce(&V) -> &R, into_val: impl FnOnce(V) -> T) -> Result<(), CoreError>
   where
@@ -89,12 +83,13 @@ impl Context {
     &self, payload: &E::Payload,
   ) -> (Result<Option<R>, CoreError>, Option<TraceOutput>) {
     let Some(_depth) = SyncDepthGuard::enter() else {
-      return (Err(CoreError::custom(SyncDepthGuard::depth_err(E::NAME))), None);
+      return (Err(CoreError::custom(SyncDepthGuard::depth_err(E::NAME))), TRACED.then(|| self.depth_limit_trace(E::NAME, EventListenerKind::Sync)));
     };
     let bus = &self.inner.root.events;
     let nh = const { hash_str_const(E::NAME) };
-    let shard = bus.shard_hashed(nh);
-    if !TRACED && let Ok(opt) = bus.try_fast_snap(shard, nh, E::NAME, TRACE_ACTIVE_BIT, None, (), |snap, ()| Ok(self.run_bail_sync_entries::<false, E, R>(&snap.entries, payload).0)) {
+    let shard_idx = EventBus::shard_idx(nh);
+    let shard = &bus.shards[shard_idx];
+    if !TRACED && let Ok(opt) = EVENT_TLS.with(|tls| bus.try_fast_snap_tls::<E, _>(tls, shard_idx, nh, None, |snap| Ok(self.run_bail_sync_entries::<false, E, R>(&snap.entries, payload).0))) {
       return (opt.unwrap_or(Ok(None)), None);
     }
     shard

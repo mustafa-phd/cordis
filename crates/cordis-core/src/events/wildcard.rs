@@ -67,10 +67,13 @@ fn matches_delimited(delim: u8, segments: &[WildcardSeg], name: &str) -> bool {
     return pos == usize::MAX;
   }
   while let Some((part, next_pos)) = next_delim_seg(bytes, delim, pos) {
+    if part.is_empty() {
+      return false;
+    }
     match segments.get(si) {
       Some(WildcardSeg::Multi) => (star, si) = (Some((si, pos)), si + 1),
-      Some(WildcardSeg::Single) if !part.is_empty() => (pos, si) = (next_pos, si + 1),
-      Some(WildcardSeg::Literal(lit)) if !part.is_empty() && lit.as_bytes() == part => (pos, si) = (next_pos, si + 1),
+      Some(WildcardSeg::Single) => (pos, si) = (next_pos, si + 1),
+      Some(WildcardSeg::Literal(lit)) if lit.as_bytes() == part => (pos, si) = (next_pos, si + 1),
       _ => {
         let Some((msi, mpos)) = star else { return false };
         let Some((_, mnext)) = next_delim_seg(bytes, delim, mpos) else { return false };
@@ -142,11 +145,11 @@ const fn wild_seg_shard(delim: u8, h: u64) -> usize {
   ((mixed ^ (mixed >> 32)) as usize) & (WILD_PREFIX_SHARDS - 1)
 }
 
-pub(super) type WildPat = (u8, Arc<[WildcardSeg]>, Arc<str>, Arc<[Arc<HookEntry>]>);
-pub(super) type WildSegMap = FastMap<Arc<str>, Arc<[WildPat]>>;
-pub(super) struct WildSlice(pub(super) Arc<[Arc<HookEntry>]>);
+type WildPat = (u8, Arc<[WildcardSeg]>, Arc<str>, Arc<[Arc<HookEntry>]>);
+type WildSegMap = FastMap<Arc<str>, Arc<[WildPat]>>;
+struct WildSlice(Arc<[Arc<HookEntry>]>);
 
-pub(super) enum WildIndexKind {
+enum WildIndexKind {
   Prefix(usize, Arc<str>),
   Other(usize),
 }
@@ -194,7 +197,7 @@ fn update_seg_map<K: Eq + Hash>(map: &mut FastMap<K, Arc<[WildPat]>>, key: K, de
   }
 }
 
-pub(super) type WildHooks = Arc<[Arc<HookEntry>]>;
+type WildHooks = Arc<[Arc<HookEntry>]>;
 pub(super) struct WildSyncFast {
   pub(super) scopes: Box<[ScopeTag]>,
   pub(super) all_unscoped: bool,
@@ -204,7 +207,7 @@ pub(super) struct WildCachedEntry {
   pub(super) sync_fast: Option<WildSyncFast>,
 }
 impl WildCachedEntry {
-  pub(super) fn new(entries: WildHooks, sync_only: bool) -> Self {
+  fn new(entries: WildHooks, sync_only: bool) -> Self {
     let sync_fast = (sync_only && !entries.is_empty() && entries.iter().all(|h| !h.capped && matches!(&h.handler, HookHandler::Wildcard(_)))).then(|| {
       let (all_unscoped, scopes) = pack_scope_tags(&entries);
       WildSyncFast { scopes, all_unscoped }
@@ -213,14 +216,14 @@ impl WildCachedEntry {
   }
 }
 type WildCacheMap = FastMap<Arc<str>, Option<Arc<WildCachedEntry>>>;
-pub(super) struct WildCacheSnap {
-  pub(super) epoch: u64,
-  pub(super) entries: WildCacheMap,
+struct WildCacheSnap {
+  epoch: u64,
+  entries: WildCacheMap,
 }
 static EMPTY_WILD_CACHE_SNAP: LazyLock<Arc<WildCacheSnap>> = LazyLock::new(|| Arc::new(WildCacheSnap { epoch: 0, entries: FastMap::default() }));
-pub(super) struct WildCacheShard {
-  pub(super) snap: CachePadded<ArcSwap<WildCacheSnap>>,
-  pub(super) write_lock: Mutex<()>,
+struct WildCacheShard {
+  snap: CachePadded<ArcSwap<WildCacheSnap>>,
+  write_lock: Mutex<()>,
 }
 impl Default for WildCacheShard {
   fn default() -> Self {
@@ -228,32 +231,32 @@ impl Default for WildCacheShard {
   }
 }
 
-pub(super) struct WildcardState {
-  pub(super) buckets: SingleOrMap<WildcardKey, TopicBucket>,
-  pub(super) dirty_keys: DirtyKeys<WildcardKey>,
-  pub(super) prefix_mask: u64,
-  pub(super) other_mask: u8,
-  pub(super) pattern_count: usize,
-  pub(super) other: Option<Box<[Vec<WildPat>; 3]>>,
+struct WildcardState {
+  buckets: SingleOrMap<WildcardKey, TopicBucket>,
+  dirty_keys: DirtyKeys<WildcardKey>,
+  prefix_mask: u64,
+  other_mask: u8,
+  pattern_count: usize,
+  other: Option<Box<[Vec<WildPat>; 3]>>,
 }
 #[derive(Default)]
-pub(super) struct WildDrops(pub(super) Vec<Arc<WildSlice>>, pub(super) Vec<Arc<Arc<[WildPat]>>>);
+struct WildDrops(Vec<Arc<WildSlice>>, Vec<Arc<Arc<[WildPat]>>>);
 
 #[repr(align(64))]
 pub(super) struct WildcardRegistry {
   pub(super) counts: [CachePadded<AtomicUsize>; 2],
   pub(super) locks: [Mutex<()>; 2],
-  pub(super) epochs: [CachePadded<AtomicU64>; 2],
-  pub(super) version: AtomicU64,
-  pub(super) pattern_count: AtomicUsize,
-  pub(super) prefix_mask: AtomicU64,
-  pub(super) other_mask: std::sync::atomic::AtomicU8,
-  pub(super) catch_all: ArcSwapOption<WildSlice>,
-  pub(super) single_any: ArcSwapOption<WildSlice>,
-  pub(super) prefix_maps: [RwLock<WildSegMap>; WILD_PREFIX_SHARDS],
-  pub(super) other_pats: [ArcSwapOption<Arc<[WildPat]>>; 3],
-  pub(super) state: Mutex<WildcardState>,
-  pub(super) resolve_cache: [[WildCacheShard; EVENT_SHARDS]; 2],
+  epochs: [CachePadded<AtomicU64>; 2],
+  version: AtomicU64,
+  pattern_count: AtomicUsize,
+  prefix_mask: AtomicU64,
+  other_mask: std::sync::atomic::AtomicU8,
+  catch_all: ArcSwapOption<WildSlice>,
+  single_any: ArcSwapOption<WildSlice>,
+  prefix_maps: [RwLock<WildSegMap>; WILD_PREFIX_SHARDS],
+  other_pats: [ArcSwapOption<Arc<[WildPat]>>; 3],
+  state: Mutex<WildcardState>,
+  resolve_cache: [[WildCacheShard; EVENT_SHARDS]; 2],
 }
 impl Default for WildcardRegistry {
   fn default() -> Self {
