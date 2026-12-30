@@ -5,7 +5,7 @@ use crate::{
   response::{AbortSignal, ErrorMode, RenderOptions, ResponseMeta, await_timeout},
   sanitize::sanitize_precedence,
 };
-use cordis_integrity::{Blake3Hasher, InlineMap, blake3_hash};
+use cordis_integrity::{Blake3Hasher, InlineMap, blake3_hash, encode_hex_lower};
 use futures_util::future::{BoxFuture, join_all};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, future::Future, hash::Hash, prelude::v1::*, sync::Arc};
@@ -54,21 +54,12 @@ fn extract_link_attrs(attrs: &Attrs) -> (LinkAttr<'_>, LinkAttr<'_>, LinkAttr<'_
   }
   (rel, href, as_val, co)
 }
-fn encode_short_hex(bytes: &[u8; 32]) -> String {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  let mut out = String::with_capacity(24);
-  for &b in &bytes[..12] {
-    out.push(HEX[(b >> 4) as usize] as char);
-    out.push(HEX[(b & 0x0f) as usize] as char);
-  }
-  out
-}
 fn style_content_hash(children: &[Html]) -> Option<String> {
   if let [Html::Raw(s) | Html::Text(s)] = children {
-    return Some(encode_short_hex(blake3_hash(s.as_bytes()).as_bytes()));
+    return Some(encode_hex_lower(&blake3_hash(s.as_bytes()).as_bytes()[..12]));
   }
   if let [Html::TypedChunk(c)] = children {
-    return Some(encode_short_hex(blake3_hash(c.as_str().as_bytes()).as_bytes()));
+    return Some(encode_hex_lower(&blake3_hash(c.as_str().as_bytes()).as_bytes()[..12]));
   }
   let mut hasher = Blake3Hasher::new();
   let mut stack: Vec<&Html> = children.iter().rev().collect();
@@ -85,7 +76,7 @@ fn style_content_hash(children: &[Html]) -> Option<String> {
       _ => return None,
     }
   }
-  Some(encode_short_hex(hasher.finalize().as_bytes()))
+  Some(encode_hex_lower(&hasher.finalize().as_bytes()[..12]))
 }
 fn extract_style_key(attrs: &Attrs, children: &[Html]) -> Option<(Cow<'static, str>, bool)> {
   let mut href = None;

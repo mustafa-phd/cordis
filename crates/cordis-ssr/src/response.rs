@@ -3,7 +3,7 @@ use crate::{
   http::{ascii_lower_stack, is_html_limited_bot, is_protocol_relative, is_valid_http_field_value, is_valid_http_token},
 };
 #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use cordis_integrity::InlineMap;
 use serde::Deserialize;
 use std::{
@@ -154,7 +154,14 @@ impl Drop for AbortRegistration {
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
-type TimerState = (Option<Duration>, Option<tokio::time::Instant>, bool, Option<Pin<Box<tokio::time::Sleep>>>, &'static str, u64);
+struct TimerState {
+  duration: Option<Duration>,
+  deadline: Option<tokio::time::Instant>,
+  expired_immediately: bool,
+  sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+  label: &'static str,
+  id: u64,
+}
 pub(crate) struct TimeoutFuture<F> {
   fut: F,
   abort: Option<AbortRegistration>,
@@ -167,8 +174,19 @@ impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> TimeoutFuture<F> {
     let abort = abort.map(AbortRegistration::from);
     #[cfg(not(target_arch = "wasm32"))]
     {
-      let dur = if has_rt { boundary.into_iter().chain(rem).min() } else { None };
-      Self { fut, abort, timer: (dur, dur.and_then(|d| tokio::time::Instant::now().checked_add(d)), dur == Some(Duration::ZERO) && rem == Some(Duration::ZERO), None, label, id) }
+      let duration = if has_rt { boundary.into_iter().chain(rem).min() } else { None };
+      Self {
+        fut,
+        abort,
+        timer: TimerState {
+          duration,
+          deadline: duration.and_then(|d| tokio::time::Instant::now().checked_add(d)),
+          expired_immediately: duration == Some(Duration::ZERO) && rem == Some(Duration::ZERO),
+          sleep: None,
+          label,
+          id,
+        },
+      }
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -180,7 +198,7 @@ impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> TimeoutFuture<F> {
   #[cold]
   fn timeout_err(&mut self) -> Poll<Result<T, SsrError>> {
     self.abort = None;
-    Poll::Ready(Err(SsrError::Timeout(format!("{} {} timeout ({}ms)", self.timer.4, self.timer.5, self.timer.0.unwrap_or(Duration::ZERO).as_millis()))))
+    Poll::Ready(Err(SsrError::Timeout(format!("{} {} timeout ({}ms)", self.timer.label, self.timer.id, self.timer.duration.unwrap_or(Duration::ZERO).as_millis()))))
   }
 }
 impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> Future for TimeoutFuture<F> {
@@ -190,7 +208,7 @@ impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> Future for TimeoutFutur
       return Poll::Ready(Err(SsrError::Aborted));
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if self.timer.2 {
+    if self.timer.expired_immediately {
       return self.timeout_err();
     }
     if let Poll::Ready(v) = Pin::new(&mut self.fut).poll(cx) {
@@ -198,8 +216,8 @@ impl<T, F: Future<Output = Result<T, SsrError>> + Unpin> Future for TimeoutFutur
       return Poll::Ready(v);
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(deadline) = self.timer.1
-      && self.timer.3.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline))).as_mut().poll(cx).is_ready()
+    if let Some(deadline) = self.timer.deadline
+      && self.timer.sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline))).as_mut().poll(cx).is_ready()
     {
       return self.timeout_err();
     }
@@ -439,198 +457,12 @@ pub enum NoncePolicy {
   Disabled,
 }
 #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-mod csprng {
-  use super::{SsrError, URL_SAFE_NO_PAD};
-  use base64::Engine as _;
-  use std::{cell::RefCell, fmt, format, prelude::v1::*, thread_local};
-  use zeroize::Zeroize as _;
-
-  const NONCE_BYTES: usize = 16;
-  const BUF_LEN: usize = 30 * NONCE_BYTES; // 32 key bytes + 480 output bytes = 8 ChaCha20 blocks
-
-  #[inline]
-  fn current_pid() -> u32 {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      std::process::id()
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-      0
-    }
-  }
-
-  #[inline]
-  fn os_seed(key: &mut [u8; 32]) -> Result<(), SsrError> {
-    getrandom::fill(key).map_err(|e| SsrError::from(format!("OS CSPRNG failed: {e}")))
-  }
-
-  /// Fork-safe, zeroize-on-drop ChaCha20 CSP nonce generator.
-  ///
-  /// Tracks the process ID alongside its 256-bit key and buffered keystream so that
-  /// after a `fork()` (or any PID change), buffered bytes are immediately zeroized
-  /// and fresh entropy is drawn before emitting the next nonce.
-  pub struct CspNonceGenerator {
-    seeded: bool,
-    pid: u32,
-    key: [u8; 32],
-    buf: [u8; BUF_LEN],
-    pos: usize,
-  }
-
-  impl Default for CspNonceGenerator {
-    fn default() -> Self {
-      Self::new()
-    }
-  }
-
-  impl fmt::Debug for CspNonceGenerator {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      f.debug_struct("CspNonceGenerator").field("seeded", &self.seeded).field("pid", &self.cached_pid()).field("key", &"[REDACTED]").field("buf", &"[REDACTED]").finish()
-    }
-  }
-
-  impl zeroize::Zeroize for CspNonceGenerator {
-    fn zeroize(&mut self) {
-      self.key.zeroize();
-      self.buf.zeroize();
-      self.pos = BUF_LEN;
-      self.pid = 0;
-      self.seeded = false;
-    }
-  }
-
-  impl zeroize::ZeroizeOnDrop for CspNonceGenerator {}
-
-  impl Drop for CspNonceGenerator {
-    fn drop(&mut self) {
-      self.zeroize();
-    }
-  }
-
-  #[inline(always)]
-  fn qr(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
-    s[a] = s[a].wrapping_add(s[b]);
-    s[d] = (s[d] ^ s[a]).rotate_left(16);
-    s[c] = s[c].wrapping_add(s[d]);
-    s[b] = (s[b] ^ s[c]).rotate_left(12);
-    s[a] = s[a].wrapping_add(s[b]);
-    s[d] = (s[d] ^ s[a]).rotate_left(8);
-    s[c] = s[c].wrapping_add(s[d]);
-    s[b] = (s[b] ^ s[c]).rotate_left(7);
-  }
-
-  fn chacha20_block(key: &[u8; 32], ctr: u32) -> [u8; 64] {
-    let mut st = [
-      0x6170_7865,
-      0x3320_646e,
-      0x7962_2d32,
-      0x6b20_6574,
-      u32::from_le_bytes([key[0], key[1], key[2], key[3]]),
-      u32::from_le_bytes([key[4], key[5], key[6], key[7]]),
-      u32::from_le_bytes([key[8], key[9], key[10], key[11]]),
-      u32::from_le_bytes([key[12], key[13], key[14], key[15]]),
-      u32::from_le_bytes([key[16], key[17], key[18], key[19]]),
-      u32::from_le_bytes([key[20], key[21], key[22], key[23]]),
-      u32::from_le_bytes([key[24], key[25], key[26], key[27]]),
-      u32::from_le_bytes([key[28], key[29], key[30], key[31]]),
-      ctr,
-      0,
-      0,
-      0,
-    ];
-    let mut orig = st;
-    for _ in 0..10 {
-      qr(&mut st, 0, 4, 8, 12);
-      qr(&mut st, 1, 5, 9, 13);
-      qr(&mut st, 2, 6, 10, 14);
-      qr(&mut st, 3, 7, 11, 15);
-      qr(&mut st, 0, 5, 10, 15);
-      qr(&mut st, 1, 6, 11, 12);
-      qr(&mut st, 2, 7, 8, 13);
-      qr(&mut st, 3, 4, 9, 14);
-    }
-    let mut out = [0u8; 64];
-    for (i, (&a, &b)) in st.iter().zip(&orig).enumerate() {
-      out[i * 4..i * 4 + 4].copy_from_slice(&a.wrapping_add(b).to_le_bytes());
-    }
-    st.zeroize();
-    orig.zeroize();
-    out
-  }
-
-  impl CspNonceGenerator {
-    /// Creates an unseeded generator that will draw entropy on first use.
-    pub const fn new() -> Self {
-      Self { seeded: false, pid: 0, key: [0; 32], buf: [0; BUF_LEN], pos: BUF_LEN }
-    }
-
-    /// Returns the cached process ID if this generator has been seeded.
-    #[inline]
-    pub const fn cached_pid(&self) -> Option<u32> {
-      if self.seeded { Some(self.pid) } else { None }
-    }
-
-    #[cold]
-    fn refill(&mut self, pid: u32, mut fill_seed: impl FnMut(&mut [u8; 32]) -> Result<(), SsrError>) -> Result<(), SsrError> {
-      if !self.seeded || self.pid != pid {
-        self.zeroize();
-        fill_seed(&mut self.key)?;
-        self.pid = pid;
-        self.seeded = true;
-      }
-      let mut b0 = chacha20_block(&self.key, 0);
-      let mut next_key = [0u8; 32];
-      next_key.copy_from_slice(&b0[..32]);
-      self.buf[..32].copy_from_slice(&b0[32..]);
-      b0.zeroize();
-      for i in 1u32..8 {
-        let mut blk = chacha20_block(&self.key, i);
-        let off = 32 + (i as usize - 1) * 64;
-        self.buf[off..off + 64].copy_from_slice(&blk);
-        blk.zeroize();
-      }
-      self.key = next_key;
-      next_key.zeroize();
-      self.pos = 0;
-      Ok(())
-    }
-
-    /// Generates a 128-bit URL-safe base64 CSP nonce using the current process ID and OS CSPRNG.
-    #[inline]
-    pub fn try_generate(&mut self) -> Result<String, SsrError> {
-      self.try_generate_with(current_pid(), os_seed)
-    }
-
-    /// Generates a 128-bit URL-safe base64 CSP nonce for `pid`, invoking `fill_seed` on initial
-    /// seeding or whenever `pid` differs from the cached PID.
-    #[inline]
-    pub fn try_generate_with(&mut self, pid: u32, fill_seed: impl FnMut(&mut [u8; 32]) -> Result<(), SsrError>) -> Result<String, SsrError> {
-      if self.pid != pid || self.pos >= BUF_LEN {
-        self.refill(pid, fill_seed)?;
-      }
-      let start = self.pos;
-      self.pos = start + NONCE_BYTES;
-      let mut out = String::with_capacity(22);
-      URL_SAFE_NO_PAD.encode_string(&self.buf[start..self.pos], &mut out);
-      self.buf[start..self.pos].zeroize();
-      Ok(out)
-    }
-  }
-
-  thread_local! {
-    static RNG: RefCell<CspNonceGenerator> = const { RefCell::new(CspNonceGenerator::new()) };
-  }
-
-  pub(super) fn try_generate() -> Result<String, SsrError> {
-    RNG.with(|cell| cell.borrow_mut().try_generate())
-  }
-}
-#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-pub use csprng::CspNonceGenerator;
-#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
-  csprng::try_generate()
+  let mut buf = [0u8; 16];
+  getrandom::fill(&mut buf).map_err(|e| SsrError::from(format!("OS CSPRNG failed: {e}")))?;
+  let mut out = String::with_capacity(22);
+  URL_SAFE_NO_PAD.encode_string(buf, &mut out);
+  Ok(out)
 }
 #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
