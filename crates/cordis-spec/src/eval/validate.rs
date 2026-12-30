@@ -124,6 +124,7 @@ impl CompiledSchema {
     let (mut cur, mut dep_mutated) = (out.map(|e| ConfigValue::Object(ConfigObject::from_deduped(e, None))), false);
     if obj.dep_schemas.0 != obj.dep_schemas.1 {
       let ds = &self.dep_schemas[obj.dep_schemas.0 as usize..obj.dep_schemas.1 as usize];
+      let mut pass = 0usize;
       loop {
         consume_steps(steps, ds.len())?;
         let mut changed = false;
@@ -139,7 +140,8 @@ impl CompiledSchema {
             }
           }
         }
-        if !M::RESOLVE || !changed {
+        pass += 1;
+        if !M::RESOLVE || !changed || pass >= ds.len() {
           break;
         }
       }
@@ -524,8 +526,23 @@ impl CompiledSchema {
           if branch == NO_IDX {
             return Ok(M::default());
           }
-          (node, d) = (branch, d + 1);
-          continue;
+          if !M::RESOLVE || !self.has_defaults[branch as usize] {
+            (node, d) = (branch, d + 1);
+            continue;
+          }
+          let out = self.eval_node::<SILENT, Option<ConfigValue>>(branch, v, d + 1, steps)?;
+          if let Some(ref resolved) = out {
+            consume_step(steps)?;
+            let new_branch = match self.eval_val::<true>(if_n, resolved, d + 1, steps) {
+              Ok(()) => then_n,
+              Err(e) if e.is_fatal() => return Err(e),
+              Err(_) => else_n,
+            };
+            if new_branch != branch && new_branch != NO_IDX {
+              self.eval_val::<SILENT>(new_branch, resolved, d + 1, steps)?;
+            }
+          }
+          Ok(M::from_opt(out))
         }
         (CompiledNode::Not(inner), v) => {
           consume_step(steps)?;

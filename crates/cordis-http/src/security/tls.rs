@@ -240,26 +240,97 @@ pub use native::*;
 mod native {
   use super::{ClientIdentity, HttpTlsConfig, TlsVersion};
   use crate::{error::HttpError, settings::HttpVersionPolicy};
-  use cordis_core::LruCache;
   use rustls::{
     ClientConfig, NamedGroup, RootCertStore, client::ClientConfig as RustlsClientConfig, client::ClientSessionMemoryCache, crypto::CryptoProvider, pki_types::CertificateDer, pki_types::PrivateKeyDer,
     pki_types::pem::PemObject,
   };
-  use std::sync::{Arc, LazyLock, Mutex, atomic::AtomicU64, atomic::Ordering};
+  use std::cell::RefCell;
+  use std::collections::HashMap;
+  use std::hash::{BuildHasherDefault, Hasher};
+  use std::sync::{
+    Arc, LazyLock, Mutex, OnceLock,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+  };
   pub const DEFAULT_VALIDATED_TLS_CACHE_CAPACITY: usize = 64;
+  const HIT_STRIPES: usize = 16;
+  #[repr(align(64))]
+  struct PaddedAtomicU64(AtomicU64);
+  #[derive(Default)]
+  struct DigestHasher(u64);
+  impl Hasher for DigestHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+      self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+      let v = if bytes.len() >= 8 {
+        u64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]])
+      } else {
+        bytes.iter().fold(0u64, |acc, &b| acc.wrapping_mul(31).wrapping_add(u64::from(b)))
+      };
+      self.0 = self.0.rotate_left(7) ^ v;
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+      self.0 = self.0.rotate_left(7) ^ u64::from(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+      self.0 = self.0.rotate_left(7) ^ (i as u64);
+    }
+  }
   static BUILDS: AtomicU64 = AtomicU64::new(0);
-  static HITS: AtomicU64 = AtomicU64::new(0);
+  static HITS: [PaddedAtomicU64; HIT_STRIPES] = [const { PaddedAtomicU64(AtomicU64::new(0)) }; HIT_STRIPES];
+  static NEXT_HIT_STRIPE: AtomicUsize = AtomicUsize::new(0);
+  static CACHE_LEN: AtomicUsize = AtomicUsize::new(0);
+  static SNAP_EPOCH: AtomicU64 = AtomicU64::new(0);
   type TlsCacheKey = ([u8; 32], HttpVersionPolicy);
-  type TlsConfigCache = LruCache<TlsCacheKey, Arc<RustlsClientConfig>>;
-  static CACHE: LazyLock<Mutex<TlsConfigCache>> = LazyLock::new(|| Mutex::new(LruCache::with_capacity(DEFAULT_VALIDATED_TLS_CACHE_CAPACITY)));
+  struct TlsCacheEntry {
+    config: Arc<RustlsClientConfig>,
+    last_used: AtomicU64,
+  }
+  type TlsSnapshot = HashMap<TlsCacheKey, Arc<TlsCacheEntry>, BuildHasherDefault<DigestHasher>>;
+  struct TlsCacheState {
+    map: TlsSnapshot,
+    snapshot: Arc<TlsSnapshot>,
+  }
+  struct TlTlsCache {
+    stripe: usize,
+    epoch: u64,
+    snap: Option<Arc<TlsSnapshot>>,
+  }
+  thread_local! {
+    static TL_CACHE: RefCell<TlTlsCache> = const { RefCell::new(TlTlsCache { stripe: usize::MAX, epoch: 0, snap: None }) };
+  }
+  static CACHE: LazyLock<Mutex<TlsCacheState>> = LazyLock::new(|| {
+    Mutex::new(TlsCacheState {
+      map: HashMap::with_capacity_and_hasher(DEFAULT_VALIDATED_TLS_CACHE_CAPACITY, BuildHasherDefault::default()),
+      snapshot: Arc::new(HashMap::with_hasher(BuildHasherDefault::default())),
+    })
+  });
+  struct CachedNativeRoots {
+    store: Arc<RootCertStore>,
+    first_error: Option<String>,
+  }
+  fn cached_native_roots() -> &'static CachedNativeRoots {
+    static NATIVE: OnceLock<CachedNativeRoots> = OnceLock::new();
+    NATIVE.get_or_init(|| {
+      let native = rustls_native_certs::load_native_certs();
+      let mut store = RootCertStore::empty();
+      let (added, _) = store.add_parsable_certificates(native.certs);
+      let first_error = (added == 0).then(|| native.errors.first().map(ToString::to_string)).flatten();
+      CachedNativeRoots { store: Arc::new(store), first_error }
+    })
+  }
   pub fn validated_tls_cache_builds() -> u64 {
     BUILDS.load(Ordering::Relaxed)
   }
   pub fn validated_tls_cache_hits() -> u64 {
-    HITS.load(Ordering::Relaxed)
+    HITS.iter().map(|s| s.0.load(Ordering::Relaxed)).sum()
   }
   pub fn validated_tls_cache_len() -> usize {
-    CACHE.lock().map_or(0, |g| g.len())
+    CACHE_LEN.load(Ordering::Acquire)
   }
   pub fn cached_http_rustls_client_config(tls: &HttpTlsConfig) -> Result<Arc<RustlsClientConfig>, HttpError> {
     cached_http_rustls_client_config_with_digest(tls).map(|(c, _)| c)
@@ -282,11 +353,55 @@ mod native {
     });
     Arc::clone(if require_pq_kex { &PQ } else { &DEF })
   }
+  #[inline]
+  fn touch_and_record_hit(entry: &TlsCacheEntry, epoch: u64, stripe: usize) -> Arc<RustlsClientConfig> {
+    let ts = epoch.saturating_mul(2).saturating_add(1);
+    if entry.last_used.load(Ordering::Relaxed) < ts {
+      entry.last_used.store(ts, Ordering::Relaxed);
+    }
+    HITS[stripe].0.fetch_add(1, Ordering::Relaxed);
+    Arc::clone(&entry.config)
+  }
+  #[inline]
+  fn ensure_stripe(stripe: &mut usize) -> usize {
+    if *stripe == usize::MAX {
+      *stripe = NEXT_HIT_STRIPE.fetch_add(1, Ordering::Relaxed) & (HIT_STRIPES - 1);
+    }
+    *stripe
+  }
+  fn lookup_snapshot(key: &TlsCacheKey) -> Option<Arc<RustlsClientConfig>> {
+    let epoch = SNAP_EPOCH.load(Ordering::Acquire);
+    if epoch == 0 {
+      return None;
+    }
+    let fast = TL_CACHE.with(|cell| {
+      let tl = cell.borrow();
+      if tl.epoch != epoch || tl.stripe == usize::MAX {
+        return Err(tl.stripe);
+      }
+      Ok(tl.snap.as_ref().and_then(|snap| snap.get(key)).map(|entry| touch_and_record_hit(entry, epoch, tl.stripe)))
+    });
+    match fast {
+      Ok(res) => res,
+      Err(mut stripe) => {
+        let stripe = ensure_stripe(&mut stripe);
+        let (cur_epoch, snap) = CACHE.lock().ok().map(|g| (SNAP_EPOCH.load(Ordering::Acquire), Arc::clone(&g.snapshot)))?;
+        let res = snap.get(key).map(|entry| touch_and_record_hit(entry, cur_epoch, stripe));
+        TL_CACHE.with(|cell| {
+          let mut tl = cell.borrow_mut();
+          tl.stripe = stripe;
+          tl.epoch = cur_epoch;
+          tl.snap = Some(snap);
+        });
+        res
+      }
+    }
+  }
   pub fn cached_http_rustls_client_config_for_version(tls: &HttpTlsConfig, version: HttpVersionPolicy) -> Result<(Arc<RustlsClientConfig>, [u8; 32]), HttpError> {
     let dig = tls.digest();
     let key = (dig, version);
-    if let Some(hit) = CACHE.lock().ok().and_then(|mut g| g.get(&key).cloned()) {
-      return (HITS.fetch_add(1, Ordering::Relaxed), Ok((hit, dig))).1;
+    if let Some(hit) = lookup_snapshot(&key) {
+      return Ok((hit, dig));
     }
     let alpn = match version {
       HttpVersionPolicy::Auto => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
@@ -295,7 +410,40 @@ mod native {
     };
     let built = build_rustls_client_config(tls, alpn)?;
     BUILDS.fetch_add(1, Ordering::Relaxed);
-    Ok((CACHE.lock().ok().map_or(built.clone(), |mut g| g.get(&key).cloned().unwrap_or_else(|| (g.insert(key, Arc::clone(&built)), built).1)), dig))
+    let (out, new_snap) = if let Ok(mut g) = CACHE.lock() {
+      if let Some(existing) = g.map.get(&key) {
+        let cur_epoch = SNAP_EPOCH.load(Ordering::Acquire);
+        let ts = cur_epoch.saturating_mul(2).saturating_add(1);
+        if existing.last_used.load(Ordering::Relaxed) < ts {
+          existing.last_used.store(ts, Ordering::Relaxed);
+        }
+        (Arc::clone(&existing.config), Some((cur_epoch, Arc::clone(&g.snapshot))))
+      } else {
+        if g.map.len() >= DEFAULT_VALIDATED_TLS_CACHE_CAPACITY
+          && let Some(evict_key) = g.map.iter().min_by_key(|(_, e)| e.last_used.load(Ordering::Relaxed)).map(|(k, _)| *k)
+        {
+          g.map.remove(&evict_key);
+        }
+        let next_epoch = SNAP_EPOCH.load(Ordering::Relaxed).saturating_add(1);
+        g.map.insert(key, Arc::new(TlsCacheEntry { config: Arc::clone(&built), last_used: AtomicU64::new(next_epoch.saturating_mul(2)) }));
+        let snap = Arc::new(g.map.clone());
+        g.snapshot = Arc::clone(&snap);
+        CACHE_LEN.store(g.map.len(), Ordering::Release);
+        SNAP_EPOCH.store(next_epoch, Ordering::Release);
+        (built, Some((next_epoch, snap)))
+      }
+    } else {
+      (built, None)
+    };
+    if let Some((epoch, snap)) = new_snap {
+      TL_CACHE.with(|cell| {
+        let mut tl = cell.borrow_mut();
+        ensure_stripe(&mut tl.stripe);
+        tl.epoch = epoch;
+        tl.snap = Some(snap);
+      });
+    }
+    Ok((out, dig))
   }
   pub fn cached_http_rustls_client_config_with_digest(tls: &HttpTlsConfig) -> Result<(Arc<RustlsClientConfig>, [u8; 32]), HttpError> {
     cached_http_rustls_client_config_for_version(tls, HttpVersionPolicy::Auto)
@@ -309,21 +457,32 @@ mod native {
       _ => &ALL,
     };
     static ROOTS: LazyLock<Arc<RootCertStore>> = LazyLock::new(|| Arc::new(RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() }));
+    static COMBINED_ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
     let ce = |m: &str, e: &dyn std::fmt::Display| HttpError::config_error(format!("{m}: {e}"));
-    let roots = if tls.use_webpki_roots && !tls.use_native_roots && tls.custom_ca_certs_pem.is_empty() && tls.custom_ca_certs_der.is_empty() {
-      Arc::clone(&ROOTS)
-    } else {
-      let mut r = if tls.use_webpki_roots { (**ROOTS).clone() } else { RootCertStore::empty() };
-      if tls.use_native_roots {
-        let native = rustls_native_certs::load_native_certs();
-        let (added, _) = r.add_parsable_certificates(native.certs);
-        if added == 0 && !native.errors.is_empty() && !tls.use_webpki_roots && tls.custom_ca_certs_pem.is_empty() && tls.custom_ca_certs_der.is_empty() {
-          return Err(ce("failed to load native root certificates", &native.errors[0]));
+    let no_custom = tls.custom_ca_certs_pem.is_empty() && tls.custom_ca_certs_der.is_empty();
+    let roots = match (tls.use_webpki_roots, tls.use_native_roots, no_custom) {
+      (true, false, true) => Arc::clone(&ROOTS),
+      (false, true, true) => {
+        let native = cached_native_roots();
+        if let Some(err) = &native.first_error {
+          return Err(HttpError::config_error(format!("failed to load native root certificates: {err}")));
         }
+        Arc::clone(&native.store)
       }
-      tls.custom_ca_certs_pem.iter().try_for_each(|p| parse_pem_certs(p)?.into_iter().try_for_each(|c| r.add(c).map_err(|e| ce("invalid CA cert", &e))))?;
-      tls.custom_ca_certs_der.iter().try_for_each(|d| r.add(CertificateDer::from(d.clone())).map_err(|e| ce("invalid CA DER", &e)))?;
-      Arc::new(r)
+      (true, true, true) => Arc::clone(COMBINED_ROOTS.get_or_init(|| {
+        let mut r = (**ROOTS).clone();
+        r.roots.extend(cached_native_roots().store.roots.iter().cloned());
+        Arc::new(r)
+      })),
+      _ => {
+        let mut r = if tls.use_webpki_roots { (**ROOTS).clone() } else { RootCertStore::empty() };
+        if tls.use_native_roots {
+          r.roots.extend(cached_native_roots().store.roots.iter().cloned());
+        }
+        tls.custom_ca_certs_pem.iter().try_for_each(|p| parse_pem_certs(p)?.into_iter().try_for_each(|c| r.add(c).map_err(|e| ce("invalid CA cert", &e))))?;
+        tls.custom_ca_certs_der.iter().try_for_each(|d| r.add(CertificateDer::from(d.clone())).map_err(|e| ce("invalid CA DER", &e)))?;
+        Arc::new(r)
+      }
     };
     let b = ClientConfig::builder_with_provider(pq_crypto_provider(tls.require_pq_kex)).with_protocol_versions(versions).map_err(|e| ce("TLS protocol error", &e))?.with_root_certificates(roots);
     let mut cfg = match &tls.client_identity {
