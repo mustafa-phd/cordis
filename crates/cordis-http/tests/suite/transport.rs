@@ -3852,3 +3852,107 @@ http_test!(replayable_bytes_body_normalized_once_across_failover_and_stale_retry
   assert!(conn_seq.load(Ordering::SeqCst) >= 2, "expected stale retry to open a fresh connection");
   ctx.fiber().dispose().await.unwrap();
 });
+
+http_test!(streaming_transport_close_close_async_and_drop_report_network_error_instead_of_clean_eof, {
+  let release_servers = Arc::new(Notify::new());
+  let bp_filled = Arc::new(Notify::new());
+  let rel_s = Arc::clone(&release_servers);
+  let bp_s = Arc::clone(&bp_filled);
+  let server = spawn_raw_server(move |mut tcp| {
+    let rel = Arc::clone(&rel_s);
+    let bp = Arc::clone(&bp_s);
+    async move {
+      let mut buf = [0u8; 1024];
+      let n = tcp.read(&mut buf).await.unwrap_or(0);
+      if n == 0 {
+        return;
+      }
+      let req_line = String::from_utf8_lossy(&buf[..n]);
+      let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+      if tcp.write_all(head).await.is_err() {
+        return;
+      }
+      if req_line.contains("/backpressure") {
+        let chunk = vec![b'x'; 4096];
+        let mut frame = format!("{:x}\r\n", chunk.len()).into_bytes();
+        frame.extend_from_slice(&chunk);
+        frame.extend_from_slice(b"\r\n");
+        for i in 0..48 {
+          if tcp.write_all(&frame).await.is_err() {
+            return;
+          }
+          if i == 24 {
+            let _ = tcp.flush().await;
+            bp.notify_one();
+          }
+        }
+        let _ = tcp.flush().await;
+      } else {
+        if tcp.write_all(b"b\r\nfirst-chunk\r\n").await.is_err() {
+          return;
+        }
+        let _ = tcp.flush().await;
+      }
+      rel.notified().await;
+    }
+  })
+  .await;
+
+  let stall_url = format!("http://{}/stall", server.addr());
+  let bp_url = format!("http://{}/backpressure", server.addr());
+
+  // 1) NtexHttpTransport::close() mid-stream returns NetworkError instead of clean EOF
+  {
+    let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
+    let resp = timed(transport.fetch(Url::parse(&stall_url).unwrap(), direct_fetch_init(None, false, true, Some(false))), "fetch stall close").await.unwrap();
+    let mut stream = resp.stream();
+    assert_eq!(&timed(stream.next(), "first chunk close").await.unwrap().unwrap()[..], b"first-chunk");
+    let t_close = Arc::clone(&transport);
+    timed(tokio::task::spawn_blocking(move || t_close.close()), "transport close").await.unwrap();
+    let err = timed(stream.next(), "eof error after close").await.expect("expected error, got clean EOF").unwrap_err();
+    assert_err_code(&err, HttpErrorCode::NetworkError);
+    assert_eq!(err.method(), Some("GET"));
+    assert_eq!(err.url(), Some(stall_url.as_str()));
+    assert!(err.message().contains("transport closed"), "unexpected error: {}", err.message());
+  }
+
+  // 2) NtexHttpTransport::close_async() mid-stream returns NetworkError instead of clean EOF
+  {
+    let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
+    let resp = timed(transport.fetch(Url::parse(&stall_url).unwrap(), direct_fetch_init(None, false, true, Some(false))), "fetch stall close_async").await.unwrap();
+    let mut stream = resp.stream();
+    assert_eq!(&timed(stream.next(), "first chunk close_async").await.unwrap().unwrap()[..], b"first-chunk");
+    timed(transport.close_async(), "transport close_async").await;
+    let err = timed(stream.next(), "eof error after close_async").await.expect("expected error, got clean EOF").unwrap_err();
+    assert_err_code(&err, HttpErrorCode::NetworkError);
+    assert_eq!(err.method(), Some("GET"));
+    assert_eq!(err.url(), Some(stall_url.as_str()));
+  }
+
+  // 3) Drop under full-channel backpressure drains queued chunks and then returns NetworkError
+  {
+    let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
+    let resp = timed(transport.fetch(Url::parse(&bp_url).unwrap(), direct_fetch_init(None, false, true, Some(false))), "fetch backpressure").await.unwrap();
+    timed(bp_filled.notified(), "wait backpressure fill").await;
+    drop(transport);
+    let mut stream = resp.stream();
+    let mut received_bytes = 0usize;
+    let mut terminal_err = None;
+    while let Some(item) = timed(stream.next(), "drain backpressure stream").await {
+      match item {
+        Ok(b) => received_bytes += b.len(),
+        Err(e) => {
+          terminal_err = Some(e);
+          break;
+        }
+      }
+    }
+    assert!(received_bytes > 0, "expected already-buffered chunks to drain before error");
+    let err = terminal_err.expect("expected NetworkError after Drop under backpressure, got clean EOF");
+    assert_err_code(&err, HttpErrorCode::NetworkError);
+    assert_eq!(err.method(), Some("GET"));
+    assert_eq!(err.url(), Some(bp_url.as_str()));
+  }
+
+  release_servers.notify_waiters();
+});

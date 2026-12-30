@@ -238,6 +238,7 @@ struct ResponseBodyState {
 pub struct ResponseBody {
   state: Arc<ResponseBodyState>,
   max_body_bytes: Option<usize>,
+  max_body_is_default: bool,
   declared_len: Option<u64>,
   #[cfg(not(target_arch = "wasm32"))]
   is_streaming: bool,
@@ -258,7 +259,18 @@ macro_rules! body_field_accessors {
   };
 }
 impl ResponseBody {
-  body_field_accessors!(content_length, set_declared_content_length => declared_len: Option<u64>, max_body_bytes, set_max_body_bytes => max_body_bytes: Option<usize>);
+  body_field_accessors!(content_length, set_declared_content_length => declared_len: Option<u64>);
+  pub fn max_body_bytes(&self) -> Option<usize> {
+    self.max_body_bytes
+  }
+  pub fn set_max_body_bytes(&mut self, v: Option<usize>) {
+    self.max_body_bytes = v;
+    self.max_body_is_default = false;
+  }
+  pub(crate) fn set_max_body_bytes_with_source(&mut self, v: Option<usize>, is_default: bool) {
+    self.max_body_bytes = v;
+    self.max_body_is_default = is_default && v.is_some();
+  }
   pub fn from_stream<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: S) -> Self {
     Self::wrap(BodyInner::Stream(Box::pin(s)))
   }
@@ -266,7 +278,8 @@ impl ResponseBody {
     Self::wrap(BodyInner::Empty)
   }
   pub fn with_max_body_bytes(mut self, max: Option<usize>) -> Self {
-    (self.max_body_bytes = max, self).1
+    self.set_max_body_bytes(max);
+    self
   }
   fn is_cancelled(&self) -> bool {
     self.state.cancelled.load(Ordering::Acquire)
@@ -279,18 +292,21 @@ impl ResponseBody {
     self.state.cancelled.store(true, Ordering::Release);
     drop(self.state.slot.lock().ok().and_then(|mut s| s.take()));
   }
-  fn check_declared_len(&self) -> Result<(), HttpError> {
-    let bad = self.max_body_bytes.zip(self.declared_len).filter(|&(m, d)| d > m as u64);
+  fn check_declared_len_with(&self, max: Option<usize>) -> Result<(), HttpError> {
+    let bad = max.zip(self.declared_len).filter(|&(m, d)| d > m as u64);
     bad.map_or(Ok(()), |(m, d)| (self.cancel(), Err(HttpError::response_body_too_large(format!("response Content-Length ({d}) exceeds max_body_bytes ({m})")))).1)
+  }
+  fn check_declared_len(&self) -> Result<(), HttpError> {
+    self.check_declared_len_with(self.max_body_bytes)
   }
   fn wrap(inner: BodyInner) -> Self {
     #[cfg(not(target_arch = "wasm32"))]
     let is_streaming = matches!(inner, BodyInner::Stream(_) | BodyInner::ReadyStream(_));
     let state = Arc::new(ResponseBodyState { slot: Mutex::new(Some(inner)), cancelled: AtomicBool::new(false) });
     #[cfg(not(target_arch = "wasm32"))]
-    return Self { state, max_body_bytes: None, declared_len: None, is_streaming };
+    return Self { state, max_body_bytes: None, max_body_is_default: false, declared_len: None, is_streaming };
     #[cfg(target_arch = "wasm32")]
-    Self { state, max_body_bytes: None, declared_len: None }
+    Self { state, max_body_bytes: None, max_body_is_default: false, declared_len: None }
   }
   #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
   pub(crate) fn take_buffered(&self) -> Option<Bytes> {
@@ -303,11 +319,17 @@ impl ResponseBody {
     }
   }
   pub fn into_stream(&self) -> BoxByteStream {
+    self.stream_with_limit(self.max_body_bytes)
+  }
+  pub(crate) fn sse_stream(&self) -> BoxByteStream {
+    self.stream_with_limit(if self.max_body_is_default { None } else { self.max_body_bytes })
+  }
+  fn stream_with_limit(&self, max: Option<usize>) -> BoxByteStream {
     bail_if!(self.is_cancelled(), Box::pin(stream::empty()));
-    if let Err(err) = self.check_declared_len() {
+    if let Err(err) = self.check_declared_len_with(max) {
       return Box::pin(stream::once(async move { Err(err) }));
     }
-    let (max, state) = (self.max_body_bytes, Arc::clone(&self.state));
+    let state = Arc::clone(&self.state);
     let cancel_err = |st: &ResponseBodyState, e: HttpError| (st.cancelled.store(true, Ordering::Release), Err(e)).1;
     let limit_err = || HttpError::response_body_too_large("response body exceeded max_body_bytes");
     match self.state.slot.lock().ok().and_then(|mut s| s.take()) {
@@ -457,10 +479,10 @@ impl HttpResponse {
     decode_json_bytes::<serde::de::IgnoredAny>(&b).map(|_| b)
   }
   pub fn sse(&self) -> crate::sse::SseStream {
-    crate::sse::SseStream::new(self.stream())
+    crate::sse::SseStream::new(self.body.sse_stream())
   }
   pub fn sse_with_config(&self, config: crate::sse::SseConfig) -> crate::sse::SseStream {
-    crate::sse::SseStream::with_config(self.stream(), config)
+    crate::sse::SseStream::with_config(self.body.sse_stream(), config)
   }
 }
 #[derive(Default)]
