@@ -157,7 +157,7 @@ impl Context {
     Ok(bucket.entries.iter().filter(|e| e.visible_to(self)).filter_map(|e| Arc::clone(&e.value).downcast::<T>().ok()).collect())
   }
   pub fn multi_service_count<S: Service>(&self) -> Result<usize, CoreError> {
-    self.with_multi_services::<S, _>(|vals| vals.len())
+    self.with_multi_services::<S, _>(<[Arc<S>]>::len)
   }
   pub fn multi_service_count_named(&self, name: &str) -> Result<usize, CoreError> {
     let Some(bucket) = self.load_multi_bucket(name)? else { return Ok(0) };
