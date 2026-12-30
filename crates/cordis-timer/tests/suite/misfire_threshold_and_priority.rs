@@ -127,7 +127,7 @@ async fn every_misfire_threshold_fires_within_window_and_skips_past_window() {
   assert_eq!(recv_tick(&mut rx_within, "within immediate tick 2").await, 2);
   yield_until(|| !h_within.is_running(), "within tick 2 finish").await;
   adv_ms(69).await;
-  assert!(rx_within.try_recv().is_err());
+  assert_eq!(rx_within.try_recv(), Err(mpsc::error::TryRecvError::Empty));
   adv_ms(1).await;
   assert_eq!(recv_tick(&mut rx_within, "within grid-aligned tick 3").await, 3);
   h_within.cancel();
@@ -138,9 +138,9 @@ async fn every_misfire_threshold_fires_within_window_and_skips_past_window() {
   assert_eq!(recv_tick(&mut rx_past, "past tick 1").await, 1);
   adv_ms(160).await;
   yield_until(|| !h_past.is_running(), "past tick 1 finish").await;
-  assert!(rx_past.try_recv().is_err(), "60 ms late tick must be skipped");
+  assert_eq!(rx_past.try_recv(), Err(mpsc::error::TryRecvError::Empty), "60 ms late tick must be skipped");
   adv_ms(39).await;
-  assert!(rx_past.try_recv().is_err());
+  assert_eq!(rx_past.try_recv(), Err(mpsc::error::TryRecvError::Empty));
   adv_ms(1).await;
   assert_eq!(recv_tick(&mut rx_past, "past grid-aligned tick 2").await, 2);
   h_past.cancel();
@@ -152,7 +152,7 @@ async fn every_misfire_threshold_fires_within_window_and_skips_past_window() {
   assert_eq!(recv_tick(&mut rx_end, "end_at tick 1").await, 1);
   adv_ms(130).await;
   yield_until(|| !h_end.is_active(), "end_at eviction").await;
-  assert!(rx_end.try_recv().is_err());
+  assert_eq!(rx_end.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
   assert_eq!(h_end.runs(), 1);
 
   assert_eq!(timer.active_count(), 0);
@@ -190,9 +190,9 @@ async fn every_misfire_threshold_multi_period_overrun_aligns_with_cron() {
   adv_ms(230).await;
   assert_eq!(recv_tick(&mut rx_within, "multi within immediate tick 2").await, 2);
   yield_until(|| !h_within.is_running(), "multi within tick 2 finish").await;
-  assert!(rx_within.try_recv().is_err(), "only the eligible slot within threshold should fire");
+  assert_eq!(rx_within.try_recv(), Err(mpsc::error::TryRecvError::Empty), "only the eligible slot within threshold should fire");
   adv_ms(69).await;
-  assert!(rx_within.try_recv().is_err());
+  assert_eq!(rx_within.try_recv(), Err(mpsc::error::TryRecvError::Empty));
   adv_ms(1).await;
   assert_eq!(recv_tick(&mut rx_within, "multi within grid tick 3").await, 3);
   h_within.cancel();
@@ -204,9 +204,9 @@ async fn every_misfire_threshold_multi_period_overrun_aligns_with_cron() {
   assert_eq!(recv_tick(&mut rx_past, "multi past tick 1").await, 1);
   adv_ms(260).await;
   yield_until(|| !h_past.is_running(), "multi past tick 1 finish").await;
-  assert!(rx_past.try_recv().is_err(), "all missed slots exceed 50 ms threshold");
+  assert_eq!(rx_past.try_recv(), Err(mpsc::error::TryRecvError::Empty), "all missed slots exceed 50 ms threshold");
   adv_ms(39).await;
-  assert!(rx_past.try_recv().is_err());
+  assert_eq!(rx_past.try_recv(), Err(mpsc::error::TryRecvError::Empty));
   adv_ms(1).await;
   assert_eq!(recv_tick(&mut rx_past, "multi past grid tick 2").await, 2);
   h_past.cancel();
@@ -221,9 +221,9 @@ async fn every_misfire_threshold_multi_period_overrun_aligns_with_cron() {
   assert_eq!(recv_tick(&mut rx_wide, "wide eligible tick 2").await, 2);
   assert_eq!(recv_tick(&mut rx_wide, "wide eligible tick 3").await, 3);
   yield_until(|| !h_wide.is_running(), "wide tick 3 finish").await;
-  assert!(rx_wide.try_recv().is_err(), "no extra immediate ticks beyond grace window");
+  assert_eq!(rx_wide.try_recv(), Err(mpsc::error::TryRecvError::Empty), "no extra immediate ticks beyond grace window");
   adv_ms(69).await;
-  assert!(rx_wide.try_recv().is_err());
+  assert_eq!(rx_wide.try_recv(), Err(mpsc::error::TryRecvError::Empty));
   adv_ms(1).await;
   assert_eq!(recv_tick(&mut rx_wide, "wide grid tick 4").await, 4);
   h_wide.cancel();
@@ -236,7 +236,7 @@ async fn every_misfire_threshold_multi_period_overrun_aligns_with_cron() {
   assert_eq!(recv_tick(&mut rx_burst, "burst missed tick 2").await, 2);
   assert_eq!(recv_tick(&mut rx_burst, "burst missed tick 3").await, 3);
   yield_until(|| !h_burst.is_running(), "burst tick 3 finish").await;
-  assert!(rx_burst.try_recv().is_err());
+  assert_eq!(rx_burst.try_recv(), Err(mpsc::error::TryRecvError::Empty));
   h_burst.cancel();
 
   assert_eq!(timer.active_count(), 0);
@@ -279,7 +279,7 @@ async fn cron_misfire_threshold_fires_within_window_and_skips_past_window() {
   assert_eq!(recv_tick(&mut rx_within, "cron within immediate tick 2").await, 2);
   yield_until(|| !h_within.is_running(), "cron within tick 2 finish").await;
   adv_ms(799).await;
-  assert!(rx_within.try_recv().is_err());
+  assert_eq!(rx_within.try_recv(), Err(mpsc::error::TryRecvError::Empty));
   adv_ms(1).await;
   assert_eq!(recv_tick(&mut rx_within, "cron within boundary tick 3").await, 3);
   h_within.cancel();
@@ -290,9 +290,9 @@ async fn cron_misfire_threshold_fires_within_window_and_skips_past_window() {
   assert_eq!(recv_tick(&mut rx_past, "cron past tick 1").await, 1);
   adv_ms(1_600).await;
   yield_until(|| !h_past.is_running(), "cron past tick 1 finish").await;
-  assert!(rx_past.try_recv().is_err(), "600 ms late cron tick must be skipped");
+  assert_eq!(rx_past.try_recv(), Err(mpsc::error::TryRecvError::Empty), "600 ms late cron tick must be skipped");
   adv_ms(399).await;
-  assert!(rx_past.try_recv().is_err());
+  assert_eq!(rx_past.try_recv(), Err(mpsc::error::TryRecvError::Empty));
   adv_ms(1).await;
   assert_eq!(recv_tick(&mut rx_past, "cron past next boundary tick 2").await, 2);
   h_past.cancel();
@@ -304,7 +304,7 @@ async fn cron_misfire_threshold_fires_within_window_and_skips_past_window() {
   adv_ms(2_200).await;
   assert_eq!(recv_tick(&mut rx_multi, "cron multi recent tick 2").await, 2);
   yield_until(|| !h_multi.is_running(), "cron multi tick 2 finish").await;
-  assert!(rx_multi.try_recv().is_err(), "only the tick within threshold should fire");
+  assert_eq!(rx_multi.try_recv(), Err(mpsc::error::TryRecvError::Empty), "only the tick within threshold should fire");
   h_multi.cancel();
 
   assert_eq!(timer.active_count(), 0);

@@ -526,11 +526,11 @@ mod native {
     });
     assert!(h_done.is_active());
     adv(49).await;
-    assert!(rx.try_recv().is_err());
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     assert_eq!(fired.load(Ordering::SeqCst), 0);
     adv(1).await;
     recv_tick(&mut rx, "after_in 50ms tick").await;
-    assert!(rx.try_recv().is_err());
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     assert_eq!(fired.load(Ordering::SeqCst), 1);
     assert!(!h_done.is_active() && !h_done.is_cancelled());
     let (tx2, f2) = (tx.clone(), Arc::clone(&fired));
@@ -539,7 +539,7 @@ mod native {
       let _ = tx2.send(());
     });
     recv_tick(&mut rx, "after_in zero-delay tick").await;
-    assert!(rx.try_recv().is_err());
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     assert_eq!(fired.load(Ordering::SeqCst), 2);
     assert!(!h_zero.is_active() && !h_zero.is_cancelled());
     let cancelled_fired = Arc::new(AtomicUsize::new(0));
@@ -551,7 +551,7 @@ mod native {
     h_cancel.dispose();
     assert!(h_cancel.is_cancelled() && !h_cancel.is_active());
     adv(200).await;
-    assert!(rx.try_recv().is_err());
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
     assert_eq!(cancelled_fired.load(Ordering::SeqCst), 0);
     let h_sleep = timer.after_in(&root, secs(10), async {});
     assert!(h_sleep.is_active());
@@ -582,11 +582,11 @@ mod native {
     recv_tick(&mut done_rx, "every_in first callback completion").await;
     assert_eq!(ticks.load(Ordering::SeqCst), 1);
     adv(19).await;
-    assert!(tick_rx.try_recv().is_err());
+    assert_eq!(tick_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     assert_eq!(ticks.load(Ordering::SeqCst), 1);
     adv(1).await;
     recv_tick(&mut tick_rx, "every_in second tick").await;
-    assert!(tick_rx.try_recv().is_err());
+    assert_eq!(tick_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     assert_eq!(ticks.load(Ordering::SeqCst), 2);
     h.cancel();
     assert!(h.is_cancelled() && !h.is_active());
@@ -603,7 +603,7 @@ mod native {
     for expected in 1..=5usize {
       adv(1).await;
       recv_tick(&mut ztick_rx, "every_in 1ms clamped tick").await;
-      assert!(ztick_rx.try_recv().is_err());
+      assert_eq!(ztick_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
       assert_eq!(zticks.load(Ordering::SeqCst), expected);
     }
     hz.cancel();
@@ -877,7 +877,7 @@ mod native {
     for _ in 1..100 {
       recv_tick(&mut rx, "odd bulk timer").await;
     }
-    assert!(rx.try_recv().is_err());
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     let expected: Vec<usize> = (1..=200).filter(|i| i % 2 == 1).collect();
     assert_eq!(*order.lock().unwrap(), expected);
     h_far.cancel();
@@ -901,7 +901,7 @@ mod native {
     let delta_ms = (first_next - now_ms).max(1) as u64;
     if delta_ms > 1 {
       adv(delta_ms - 1).await;
-      assert!(rx.try_recv().is_err());
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
       assert_eq!(h.runs(), 0);
     }
     adv(1).await;
@@ -910,7 +910,7 @@ mod native {
     assert!(h.previous_run().is_some());
     assert_eq!(h.next_run(), Some(first_next + 60_000));
     adv(59_999).await;
-    assert!(rx.try_recv().is_err());
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     assert_eq!(h.runs(), 1);
     adv(1).await;
     recv_tick(&mut rx, "second minute-boundary cron tick").await;
@@ -935,11 +935,12 @@ mod native {
     assert_eq!(h_after.next_run(), None);
     assert!(h_after.next_runs(2).is_empty());
     adv(500).await;
-    assert!(after_rx.try_recv().is_err() && h_after.resume());
+    assert_eq!(after_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    assert!(h_after.resume());
     assert!(!h_after.resume()); // already resumed
     assert!(!h_after.is_paused() && h_after.next_run().is_some());
     adv(59).await;
-    assert!(after_rx.try_recv().is_err());
+    assert_eq!(after_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     adv(1).await;
     recv_tick(&mut after_rx, "resumed after_in tick").await;
     assert_eq!(h_after.runs(), 1);
@@ -952,7 +953,7 @@ mod native {
     assert_eq!(h_every.runs(), 1);
     assert!(h_every.pause());
     adv(500).await;
-    assert!(every_rx.try_recv().is_err());
+    assert_eq!(every_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     assert_eq!(h_every.runs(), 1);
     assert!(h_every.resume());
     adv(50).await;
@@ -963,7 +964,7 @@ mod native {
     let h_cron = timer.cron_in(&root, cron("* * * * * *"), send_cb(&cron_tx, ()));
     assert!(h_cron.pause());
     adv_s(10).await;
-    assert!(cron_rx.try_recv().is_err());
+    assert_eq!(cron_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     assert_eq!(h_cron.runs(), 0);
     assert!(h_cron.resume());
     adv_s(1).await;
@@ -983,7 +984,7 @@ mod native {
     assert_eq!(h_after.runs(), 1);
     assert!(h_after.previous_run().is_some() && !h_after.is_active() && !h_after.is_cancelled() && !h_after.trigger());
     adv_s(60).await;
-    assert!(after_rx.try_recv().is_err());
+    assert_eq!(after_rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
     let (every_tx, mut every_rx) = mpsc::unbounded_channel();
     let h_every = timer.every_in(&root, ms(100), send_cb(&every_tx, ()));
     assert!(h_every.pause() && h_every.trigger());
@@ -991,7 +992,7 @@ mod native {
     assert_eq!(h_every.runs(), 1);
     assert!(h_every.is_paused());
     adv(500).await;
-    assert!(every_rx.try_recv().is_err());
+    assert_eq!(every_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     h_every.cancel();
     let (cron_tx, mut cron_rx) = mpsc::unbounded_channel();
     let h_cron = timer.cron_in(&root, cron("0 0 * * * *"), send_cb(&cron_tx, ()));
@@ -1039,32 +1040,32 @@ mod native {
     let delta_ms = (first_min - clock_now_ms(&root, &timer)).max(1) as u64;
     if delta_ms > 5 {
       adv(delta_ms - 5).await;
-      assert!(min_rx.try_recv().is_err());
+      assert_eq!(min_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
       assert_eq!(h_min.runs(), 0);
     }
     tokio::time::advance(ms(delta_ms.min(5))).await;
     recv_tick(&mut min_rx, "15m cron tick 1").await;
-    assert!(min_rx.try_recv().is_err());
+    assert_eq!(min_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     assert_eq!(h_min.runs(), 1);
     assert!(h_min.previous_run().is_some());
     assert_eq!(h_min.next_run(), Some(first_min + FIFTEEN_MIN_MS));
     for tick in 2..=3u64 {
       let rem_ms = (h_min.next_run().unwrap() - h_min.previous_run().unwrap()).max(1) as u64;
       tokio::time::advance(ms(rem_ms.saturating_sub(5))).await;
-      assert!(min_rx.try_recv().is_err());
+      assert_eq!(min_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
       assert_eq!(h_min.runs(), tick - 1);
       adv(5).await;
       recv_tick(&mut min_rx, "15m cron boundary tick").await;
-      assert!(min_rx.try_recv().is_err());
+      assert_eq!(min_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
       assert_eq!((h_min.runs(), h_min.next_run()), (tick, Some(first_min + tick as i64 * FIFTEEN_MIN_MS)));
     }
     adv_s(30 * 60).await;
     recv_tick(&mut min_rx, "15m cron overshoot tick 4").await;
-    assert!(min_rx.try_recv().is_err());
+    assert_eq!(min_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     assert_eq!((h_min.runs(), h_min.next_run()), (4, Some(first_min + 5 * FIFTEEN_MIN_MS)));
     adv(FIFTEEN_MIN_MS as u64).await;
     recv_tick(&mut min_rx, "15m cron post-overshoot tick 5").await;
-    assert!(min_rx.try_recv().is_err());
+    assert_eq!(min_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     assert_eq!((h_min.runs(), h_min.next_run()), (5, Some(first_min + 6 * FIFTEEN_MIN_MS)));
     h_min.cancel();
     const TWO_HOUR_MS: i64 = 2 * 3600 * 1000;
@@ -1075,21 +1076,21 @@ mod native {
     let hr_delta = (first_hr - h_min.previous_run().unwrap()).max(1) as u64;
     if hr_delta > 5 {
       adv(hr_delta - 5).await;
-      assert!(hr_rx.try_recv().is_err());
+      assert_eq!(hr_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
       assert_eq!(h_hr.runs(), 0);
     }
     tokio::time::advance(ms(hr_delta.min(5))).await;
     recv_tick(&mut hr_rx, "2h cron tick 1").await;
-    assert!(hr_rx.try_recv().is_err());
+    assert_eq!(hr_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     assert_eq!((h_hr.runs(), h_hr.next_run()), (1, Some(first_hr + TWO_HOUR_MS)));
     for tick in 2..=3u64 {
       let rem_ms = (h_hr.next_run().unwrap() - h_hr.previous_run().unwrap()).max(1) as u64;
       tokio::time::advance(ms(rem_ms.saturating_sub(5))).await;
-      assert!(hr_rx.try_recv().is_err());
+      assert_eq!(hr_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
       assert_eq!(h_hr.runs(), tick - 1);
       adv(5).await;
       recv_tick(&mut hr_rx, "2h cron boundary tick").await;
-      assert!(hr_rx.try_recv().is_err());
+      assert_eq!(hr_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
       assert_eq!((h_hr.runs(), h_hr.next_run()), (tick, Some(first_hr + tick as i64 * TWO_HOUR_MS)));
     }
     h_hr.cancel();
@@ -1148,7 +1149,8 @@ mod native {
     adv_s(1).await;
     recv_tick(&mut root_rx, "root cron tick after child disposal").await;
     adv_s(10 * 60).await;
-    assert!(child_rx.try_recv().is_err() && pending_rx.try_recv().is_err());
+    assert_eq!(child_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    assert_eq!(pending_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     assert_eq!((h_child_active.runs(), h_child_pending.runs()), (1, 0));
     assert!(h_root.runs() >= 2);
     h_root.cancel();
@@ -1795,7 +1797,7 @@ mod native {
     assert_eq!(recv_tick(&mut rx, "gen2 after_in tick").await, ctx2.generation() * 10 + 1);
     adv(20).await;
     assert_eq!(recv_tick(&mut rx, "gen2 every_in tick").await, ctx2.generation() * 10 + 2);
-    assert!(rx.try_recv().is_err(), "cancelled gen1 timers must never fire");
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "cancelled gen1 timers must never fire");
     child.dispose().await.unwrap();
     assert!(h2_every.is_cancelled() && !h2_every.is_active() && timer.jobs_in(&ctx2).is_empty());
     assert_eq!(timer.active_count(), 0);
@@ -1951,7 +1953,7 @@ mod native {
     assert_eq!(h_cap.next_run(), None);
     assert!(h_cap.next_runs(5).is_empty() && !h_cap.trigger());
     adv(100).await;
-    assert!(rx.try_recv().is_err());
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     let base_ms = clock_now_ms(&root, &timer);
     let start_ms = base_ms + 200;
     let end_ms = base_ms + 300;
@@ -1960,7 +1962,7 @@ mod native {
     assert_eq!((h_win.start_at(), h_win.end_at(), h_win.next_run()), (Some(start_ms), Some(end_ms), Some(start_ms)));
     assert_eq!(h_win.next_runs(10), vec![start_ms, start_ms + 50, start_ms + 100]);
     adv(199).await;
-    assert!(w_rx.try_recv().is_err());
+    assert_eq!(w_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     assert_eq!(h_win.runs(), 0);
     adv(1).await;
     recv_tick(&mut w_rx, "windowed first tick at start_at").await;
@@ -1972,7 +1974,7 @@ mod native {
     assert_eq!((h_win.runs(), h_win.next_run()), (3, None));
     assert!(h_win.next_runs(5).is_empty());
     adv(200).await;
-    assert!(w_rx.try_recv().is_err());
+    assert_eq!(w_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     let now_ms = clock_now_ms(&root, &timer);
     let aligned_start = ((now_ms / 1_000) + 5) * 1_000;
     let aligned_end = aligned_start + 3_000;
@@ -1984,7 +1986,7 @@ mod native {
     let wait_ms = (aligned_start - now_ms).max(1) as u64;
     if wait_ms > 1 {
       adv(wait_ms - 1).await;
-      assert!(c_rx.try_recv().is_err());
+      assert_eq!(c_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     }
     adv(1).await;
     recv_tick(&mut c_rx, "bounded cron tick 1").await;
@@ -2006,13 +2008,13 @@ mod native {
     let h = timer.schedule_in(&root, TimerSchedule::Every(ms(500)), opts().with_name("adaptive"), send_cb(&tx, ())).unwrap();
     let orig_id = h.id();
     adv(10).await;
-    assert!(rx.try_recv().is_err());
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     h.reschedule(TimerSchedule::Every(ms(25))).unwrap();
     assert_eq!(h.id(), orig_id);
     assert_eq!(h.name(), Some("adaptive"));
     assert_eq!((h.runs(), h.kind()), (0, Some(TimerKind::Every)));
     adv(24).await;
-    assert!(rx.try_recv().is_err());
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     adv(1).await;
     recv_tick(&mut rx, "rescheduled faster every tick 1").await;
     assert_eq!(h.runs(), 1);
@@ -2030,11 +2032,11 @@ mod native {
     assert!(h.is_paused());
     assert_eq!((h.kind(), h.next_run()), (Some(TimerKind::Every), None));
     adv(200).await;
-    assert!(rx.try_recv().is_err());
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     assert_eq!(h.runs(), 2);
     assert!(h.resume());
     adv(39).await;
-    assert!(rx.try_recv().is_err());
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     adv(1).await;
     recv_tick(&mut rx, "resumed rescheduled every tick").await;
     assert_eq!(h.runs(), 3);
@@ -2067,12 +2069,12 @@ mod native {
     h_run.reschedule(TimerSchedule::Every(ms(30))).unwrap();
     assert_eq!((h_run.id(), h_run.runs()), (run_id, 1));
     adv(100).await;
-    assert!(started_rx.try_recv().is_err());
+    assert_eq!(started_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
     let _ = release_tx.send(());
     yield_until(|| !h_run.is_running(), "first callback completion after release").await;
     adv(29).await;
-    assert!(started_rx.try_recv().is_err());
+    assert_eq!(started_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     adv(1).await;
     recv_tick(&mut started_rx, "post-completion rescheduled tick").await;
     assert_eq!((h_run.runs(), max_in_flight.load(Ordering::SeqCst)), (2, 1));
@@ -2117,10 +2119,10 @@ mod native {
     let h_long = timer.after_in(&root, ms(500), send_fut(tx, ()));
     assert_eq!(h_long.id() & SLOT_MASK, short_slot, "long timer must reuse cancelled short timer's slab slot");
     adv(50).await;
-    assert!(rx.try_recv().is_err(), "reused slot must not fire at cancelled short timer's 50ms deadline");
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "reused slot must not fire at cancelled short timer's 50ms deadline");
     assert!(h_long.is_active());
     adv(449).await;
-    assert!(rx.try_recv().is_err(), "reused slot must not fire before its own 500ms deadline");
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "reused slot must not fire before its own 500ms deadline");
     adv(1).await;
     recv_tick(&mut rx, "long timer on reused slot").await;
     assert!(!h_long.is_active() && !h_long.is_cancelled());
@@ -2166,9 +2168,9 @@ mod native {
     let h_long = timer.after_in(&reuse_ctx, ms(500), send_fut(tx, ()));
     assert_eq!(h_long.id() & SLOT_MASK, recycled_slot, "new timer must reuse cancel_fiber-evicted slab slot");
     adv(50).await;
-    assert!(rx.try_recv().is_err(), "reused slot from cancel_fiber must not fire at 50ms");
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "reused slot from cancel_fiber must not fire at 50ms");
     adv(449).await;
-    assert!(rx.try_recv().is_err(), "reused slot from cancel_fiber must not fire before 500ms");
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "reused slot from cancel_fiber must not fire before 500ms");
     adv(1).await;
     recv_tick(&mut rx, "long timer on cancel_fiber reused slot").await;
     same_child.dispose().await.unwrap();
@@ -2199,10 +2201,10 @@ mod native {
     let h_live = timer.after_in(&root, ms(500), send_fut(tx, ()));
     assert!(child_slots.contains(&(h_live.id() & SLOT_MASK)), "live timer must reuse a slab slot freed by cancel_fiber");
     adv(100).await;
-    assert!(rx.try_recv().is_err(), "heap_compact_marked must have dropped disposed 100ms entries on reused slot");
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "heap_compact_marked must have dropped disposed 100ms entries on reused slot");
     assert_eq!(cancelled_hits.load(Ordering::SeqCst), 0);
     adv(399).await;
-    assert!(rx.try_recv().is_err(), "h_live must not fire before 500ms");
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "h_live must not fire before 500ms");
     adv(1).await;
     recv_tick(&mut rx, "live 500ms timer after heap_compact_marked").await;
     assert_eq!(cancelled_hits.load(Ordering::SeqCst), 0);
@@ -2238,7 +2240,7 @@ mod native {
     adv(250).await;
     yield_until(|| !h_delay.is_running(), "delay tick 1 finish").await;
     adv(99).await;
-    assert!(rx_delay.try_recv().is_err());
+    assert_eq!(rx_delay.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     adv(1).await;
     assert_eq!(recv_tick(&mut rx_delay, "delay tick 2").await, 2);
     h_delay.cancel();
@@ -2249,7 +2251,7 @@ mod native {
     adv(250).await;
     yield_until(|| !h_skip.is_running(), "skip tick 1 finish").await;
     adv(49).await;
-    assert!(rx_skip.try_recv().is_err());
+    assert_eq!(rx_skip.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     adv(1).await;
     assert_eq!(recv_tick(&mut rx_skip, "skip tick 2 aligned to grid").await, 2);
     h_skip.cancel();
@@ -2260,9 +2262,9 @@ mod native {
     assert_eq!(recv_tick(&mut rx_burst, "burst catch-up tick 2").await, 2);
     assert_eq!(recv_tick(&mut rx_burst, "burst catch-up tick 3").await, 3);
     yield_until(|| !h_burst.is_running(), "burst catch-up settle").await;
-    assert!(rx_burst.try_recv().is_err(), "burst must not overshoot past caught-up grid");
+    assert_eq!(rx_burst.try_recv(), Err(mpsc::error::TryRecvError::Empty), "burst must not overshoot past caught-up grid");
     adv(49).await;
-    assert!(rx_burst.try_recv().is_err());
+    assert_eq!(rx_burst.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     adv(1).await;
     assert_eq!(recv_tick(&mut rx_burst, "burst resumed grid tick 4").await, 4);
     h_burst.cancel();
@@ -2272,7 +2274,7 @@ mod native {
     adv(250).await;
     assert_eq!(recv_tick(&mut rx_burst_cap, "burst max_runs tick 2").await, 2);
     yield_until(|| !h_burst_cap.is_active(), "burst max_runs auto-finish").await;
-    assert!(rx_burst_cap.try_recv().is_err());
+    assert_eq!(rx_burst_cap.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
     assert_eq!(h_burst_cap.runs(), 2);
     let (h_once, mut rx_once) = schedule_slow_first(opts().with_misfire(MisfirePolicy::FireOnceNow));
     adv(100).await;
@@ -2280,9 +2282,9 @@ mod native {
     adv(250).await;
     assert_eq!(recv_tick(&mut rx_once, "fire_once_now catch-up tick 2").await, 2);
     yield_until(|| !h_once.is_running(), "fire_once_now catch-up settle").await;
-    assert!(rx_once.try_recv().is_err(), "fire_once_now must fire only one catch-up tick");
+    assert_eq!(rx_once.try_recv(), Err(mpsc::error::TryRecvError::Empty), "fire_once_now must fire only one catch-up tick");
     adv(99).await;
-    assert!(rx_once.try_recv().is_err());
+    assert_eq!(rx_once.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     adv(1).await;
     assert_eq!(recv_tick(&mut rx_once, "fire_once_now resumed tick 3").await, 3);
     h_once.cancel();
@@ -2324,9 +2326,9 @@ mod native {
       assert_eq!(recv_tick(&mut rx, "cron skip/delay tick 1").await, 1);
       adv(3500).await;
       yield_until(|| !h.is_running(), "cron skip/delay tick 1 finish").await;
-      assert!(rx.try_recv().is_err());
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
       adv(499).await;
-      assert!(rx.try_recv().is_err());
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
       adv(1).await;
       assert_eq!(recv_tick(&mut rx, "cron skip/delay next boundary tick 2").await, 2);
       h.cancel();
@@ -2339,9 +2341,9 @@ mod native {
     assert_eq!(recv_tick(&mut rx_burst, "cron burst catch-up 3").await, 3);
     assert_eq!(recv_tick(&mut rx_burst, "cron burst catch-up 4").await, 4);
     yield_until(|| !h_burst.is_running(), "cron burst catch-up settle").await;
-    assert!(rx_burst.try_recv().is_err());
+    assert_eq!(rx_burst.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     adv(499).await;
-    assert!(rx_burst.try_recv().is_err());
+    assert_eq!(rx_burst.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     adv(1).await;
     assert_eq!(recv_tick(&mut rx_burst, "cron burst resumed tick 5").await, 5);
     h_burst.cancel();
@@ -2351,9 +2353,9 @@ mod native {
     adv(3500).await;
     assert_eq!(recv_tick(&mut rx_once, "cron fire_once_now catch-up 2").await, 2);
     yield_until(|| !h_once.is_running(), "cron fire_once_now settle").await;
-    assert!(rx_once.try_recv().is_err(), "cron FireOnceNow must fire only one catch-up tick");
+    assert_eq!(rx_once.try_recv(), Err(mpsc::error::TryRecvError::Empty), "cron FireOnceNow must fire only one catch-up tick");
     adv(499).await;
-    assert!(rx_once.try_recv().is_err());
+    assert_eq!(rx_once.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     adv(1).await;
     assert_eq!(recv_tick(&mut rx_once, "cron fire_once_now resumed tick 3").await, 3);
     h_once.cancel();
@@ -2366,7 +2368,7 @@ mod native {
     assert_eq!(recv_tick(&mut rx_end, "cron end_at tick 1").await, 1);
     adv(3500).await;
     yield_until(|| !h_end.is_active(), "cron end_at eviction").await;
-    assert!(rx_end.try_recv().is_err());
+    assert_eq!(rx_end.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
     assert_eq!(h_end.runs(), 1);
     root.fiber().dispose().await.unwrap();
   }
@@ -2578,7 +2580,8 @@ mod native {
     assert!(!h_eq_after_miss.is_active() && !h_eq_after_miss.is_cancelled());
     assert!(!timer.has_job("eq-after-miss"));
     adv(99).await;
-    assert!(ev_rx.try_recv().is_err() && aft_rx.try_recv().is_err());
+    assert_eq!(ev_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    assert_eq!(aft_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     adv(1).await;
     recv_tick(&mut ev_rx, "point-in-time Every tick").await;
     recv_tick(&mut aft_rx, "point-in-time After tick").await;
@@ -2600,7 +2603,7 @@ mod native {
     yield_until(|| !h_eq_cron.is_active() && !timer.has_job("eq-cron"), "point-in-time Cron finish").await;
     assert_eq!(h_eq_cron.runs(), 1);
     adv_s(2).await;
-    assert!(cr_rx.try_recv().is_err());
+    assert_eq!(cr_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     root.fiber().dispose().await.unwrap();
   }
 
@@ -2643,7 +2646,7 @@ mod native {
     }
     assert_eq!(fired, (0..SURVIVORS).collect::<Vec<_>>());
     adv_s(2).await;
-    assert!(rx.try_recv().is_err());
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     assert_eq!(cancelled_hits.load(Ordering::SeqCst), 0);
     assert_eq!(timer.active_count(), 0);
     root.fiber().dispose().await.unwrap();
@@ -2801,7 +2804,7 @@ mod native {
       fired_order.push(recv_tick(&mut surv_rx, "post-cancel_fiber surviving timer").await);
     }
     assert_eq!(fired_order, (0..ORDERED_SURVIVORS).collect::<Vec<_>>());
-    assert!(surv_rx.try_recv().is_err());
+    assert_eq!(surv_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     let keep_ids = vec![keep_1.id(), keep_2.id(), keep_3.id(), keep_4.id()];
     assert_eq!((timer.jobs().into_iter().map(|h| h.id()).collect::<Vec<_>>(), timer.active_count()), (keep_ids, 4));
     keep_3.cancel();
@@ -3127,19 +3130,19 @@ mod native {
     assert_eq!((n1, at1.duration_since(t0)), (1, ms(1_000)));
     yield_until(|| h.consecutive_failures() == 1 && !h.is_running(), "run 1 complete").await;
     adv_y(99).await;
-    assert!(rx.try_recv().is_err(), "backoff 1 must not fire early");
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "backoff 1 must not fire early");
     adv(1).await;
     let (n2, at2) = recv_tick(&mut rx, "run 2").await;
     assert_eq!((n2, at2.duration_since(at1)), (2, ms(100)));
     yield_until(|| h.consecutive_failures() == 2 && !h.is_running(), "run 2 complete").await;
     adv_y(199).await;
-    assert!(rx.try_recv().is_err(), "backoff 2 must not fire early");
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "backoff 2 must not fire early");
     adv(1).await;
     let (n3, at3) = recv_tick(&mut rx, "run 3").await;
     assert_eq!((n3, at3.duration_since(at2)), (3, ms(200)));
     yield_until(|| h.consecutive_failures() == 3 && !h.is_running(), "run 3 complete").await;
     adv_y(349).await;
-    assert!(rx.try_recv().is_err(), "backoff 3 must not fire early");
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "backoff 3 must not fire early");
     adv(1).await;
     let (n4, at4) = recv_tick(&mut rx, "run 4").await;
     assert_eq!((n4, at4.duration_since(at3)), (4, ms(350)));
@@ -3151,7 +3154,7 @@ mod native {
     assert_eq!((h.error_count(), h.consecutive_failures()), (4, 0));
     assert!(h.last_error_at().is_some());
     adv_y(500).await;
-    assert!(rx.try_recv().is_err(), "normal cadence must not fire at backoff interval");
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "normal cadence must not fire at backoff interval");
     adv(500).await;
     let (n6, at6) = recv_tick(&mut rx, "run 6").await;
     assert_eq!((n6, at6.duration_since(at5)), (6, ms(1_000)));
@@ -3266,10 +3269,10 @@ mod native {
     assert!(h_ev.trigger());
     h_ev.reschedule(TimerSchedule::Every(ms(80))).unwrap();
     tokio::task::yield_now().await;
-    assert!(rx_ev.try_recv().is_err(), "stale manual trigger must not fire after reschedule");
+    assert_eq!(rx_ev.try_recv(), Err(mpsc::error::TryRecvError::Empty), "stale manual trigger must not fire after reschedule");
     assert_eq!(h_ev.runs(), 0);
     adv_y(79).await;
-    assert!(rx_ev.try_recv().is_err(), "rescheduled Every must not fire before 80ms");
+    assert_eq!(rx_ev.try_recv(), Err(mpsc::error::TryRecvError::Empty), "rescheduled Every must not fire before 80ms");
     adv(1).await;
     recv_tick(&mut rx_ev, "rescheduled idle Every tick").await;
     assert_eq!(h_ev.runs(), 1);
@@ -3279,7 +3282,7 @@ mod native {
     assert!(h_cr.trigger());
     h_cr.reschedule(TimerSchedule::Cron(cron("*/2 * * * * *"))).unwrap();
     tokio::task::yield_now().await;
-    assert!(rx_cr.try_recv().is_err(), "stale manual trigger must not fire after Cron reschedule");
+    assert_eq!(rx_cr.try_recv(), Err(mpsc::error::TryRecvError::Empty), "stale manual trigger must not fire after Cron reschedule");
     assert_eq!(h_cr.runs(), 0);
     assert!(h_cr.next_run().is_some());
     adv_s(2).await;
@@ -3293,11 +3296,11 @@ mod native {
     assert!(h_pe.is_paused());
     assert_eq!(h_pe.next_run(), None);
     adv_y(200).await;
-    assert!(rx_pe.try_recv().is_err(), "paused Every must not fire stale trigger after reschedule");
+    assert_eq!(rx_pe.try_recv(), Err(mpsc::error::TryRecvError::Empty), "paused Every must not fire stale trigger after reschedule");
     assert_eq!(h_pe.runs(), 0);
     assert!(h_pe.resume());
     adv_y(59).await;
-    assert!(rx_pe.try_recv().is_err());
+    assert_eq!(rx_pe.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     adv(1).await;
     recv_tick(&mut rx_pe, "resumed paused Every after trigger+reschedule").await;
     assert_eq!(h_pe.runs(), 1);
@@ -3309,7 +3312,7 @@ mod native {
     assert!(h_pc.is_paused());
     assert_eq!(h_pc.next_run(), None);
     adv_sy(3).await;
-    assert!(rx_pc.try_recv().is_err(), "paused Cron must not fire stale trigger after reschedule");
+    assert_eq!(rx_pc.try_recv(), Err(mpsc::error::TryRecvError::Empty), "paused Cron must not fire stale trigger after reschedule");
     assert_eq!(h_pc.runs(), 0);
     assert!(h_pc.resume());
     adv_s(1).await;
@@ -3330,10 +3333,10 @@ mod native {
     recv_tick(&mut rx, "single manual trigger after reschedule").await;
     yield_until(|| !h.is_running(), "single trigger completion").await;
     tokio::task::yield_now().await;
-    assert!(rx.try_recv().is_err(), "duplicate queue entry must be skipped without a second dispatch");
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "duplicate queue entry must be skipped without a second dispatch");
     assert_eq!(h.runs(), 1);
     adv_y(89).await;
-    assert!(rx.try_recv().is_err());
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     adv(1).await;
     recv_tick(&mut rx, "post-trigger rescheduled cadence tick").await;
     assert_eq!(h.runs(), 2);
@@ -3378,7 +3381,7 @@ mod native {
     yield_until(|| !h.is_running(), "running callback finished").await;
     assert!(h.next_run().is_some(), "next_run() must be repopulated after completion");
     adv_y(44).await;
-    assert!(started_rx.try_recv().is_err());
+    assert_eq!(started_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     adv(1).await;
     recv_tick(&mut started_rx, "rescheduled tick after running completion").await;
     assert_eq!(h.runs(), 2);
@@ -4940,26 +4943,26 @@ mod native {
       assert_eq!((n1, at1.duration_since(t0)), (1, ms(50)));
       yield_until(|| h.consecutive_failures() == 1 && !h.is_running(), "run 1 failed").await;
       adv_y(119).await;
-      assert!(rx.try_recv().is_err(), "AllowAll backoff 1 (120ms) must push out normal 50ms interval");
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "AllowAll backoff 1 (120ms) must push out normal 50ms interval");
       adv(1).await;
       let (n2, at2) = recv_tick(&mut rx, "allow_all backoff run 2").await;
       assert_eq!((n2, at2.duration_since(at1)), (2, ms(120)));
       yield_until(|| h.consecutive_failures() == 2 && !h.is_running(), "run 2 failed").await;
       adv_y(239).await;
-      assert!(rx.try_recv().is_err(), "AllowAll backoff 2 (240ms) must not fire early");
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "AllowAll backoff 2 (240ms) must not fire early");
       adv(1).await;
       let (n3, at3) = recv_tick(&mut rx, "allow_all backoff run 3").await;
       assert_eq!((n3, at3.duration_since(at2)), (3, ms(240)));
       yield_until(|| h.consecutive_failures() == 3 && !h.is_running(), "run 3 failed").await;
       adv_y(299).await;
-      assert!(rx.try_recv().is_err(), "AllowAll backoff 3 (capped 300ms) must not fire early");
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "AllowAll backoff 3 (capped 300ms) must not fire early");
       adv(1).await;
       let (n4, at4) = recv_tick(&mut rx, "allow_all backoff run 4 recovery").await;
       assert_eq!((n4, at4.duration_since(at3)), (4, ms(300)));
       yield_until(|| h.consecutive_failures() == 0 && !h.is_running(), "run 4 recovered").await;
       assert_eq!((h.error_count(), h.consecutive_failures()), (3, 0));
       adv_y(49).await;
-      assert!(rx.try_recv().is_err(), "normal 50ms cadence must not fire early after recovery");
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "normal 50ms cadence must not fire early after recovery");
       adv(1).await;
       let (n5, at5) = recv_tick(&mut rx, "allow_all backoff run 5 normal").await;
       assert_eq!((n5, at5.duration_since(at4)), (5, ms(50)));
@@ -4992,13 +4995,13 @@ mod native {
       assert_eq!((n1, at1.duration_since(t0)), (1, ms(40)));
       yield_until(|| h.consecutive_failures() == 1, "sync panic 1 recorded").await;
       adv_y(99).await;
-      assert!(rx.try_recv().is_err(), "sync panic backoff 1 (100ms) must not fire at 40ms interval");
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "sync panic backoff 1 (100ms) must not fire at 40ms interval");
       adv(1).await;
       let (n2, at2) = recv_tick(&mut rx, "sync panic run 2").await;
       assert_eq!((n2, at2.duration_since(at1)), (2, ms(100)));
       yield_until(|| h.consecutive_failures() == 2, "sync panic 2 recorded").await;
       adv_y(199).await;
-      assert!(rx.try_recv().is_err(), "sync panic backoff 2 (200ms) must not fire early");
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "sync panic backoff 2 (200ms) must not fire early");
       adv(1).await;
       let (n3, at3) = recv_tick(&mut rx, "sync panic run 3 recovery").await;
       assert_eq!((n3, at3.duration_since(at2)), (3, ms(200)));
@@ -5034,7 +5037,7 @@ mod native {
       assert_eq!(c1, 1);
       yield_until(|| h.consecutive_failures() == 1 && !h.is_running(), "allow_all cron 1 failed").await;
       adv_y(149).await;
-      assert!(rx.try_recv().is_err(), "cron backoff must not fire early");
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "cron backoff must not fire early");
       adv(1).await;
       let (c2, t2) = recv_tick(&mut rx, "allow_all cron 2 backoff").await;
       assert_eq!((c2, t2.duration_since(t1)), (2, ms(150)));
@@ -5101,7 +5104,7 @@ mod native {
       gate2.notify_one();
       yield_until(|| h.consecutive_failures() == 2 && !h.is_running(), "concurrent fail 2 recorded").await;
       adv_y(199).await;
-      assert!(rx.try_recv().is_err(), "streak=2 backoff (200ms) must hold before run 3");
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "streak=2 backoff (200ms) must hold before run 3");
       adv(1).await;
       let (n3, at3) = recv_tick(&mut rx, "concurrent run 3 after reconciled backoff").await;
       assert_eq!((n3, at3.duration_since(fail_at)), (3, ms(200)));
@@ -5138,16 +5141,16 @@ mod native {
       h.call(DropPayload(1, Arc::clone(&dropped)));
       assert_eq!(timer.active_count(), 1);
       adv_y(60).await;
-      assert!(rx.try_recv().is_err(), "debounce must not fire before delay");
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "debounce must not fire before delay");
       h_clone.call(DropPayload(2, Arc::clone(&dropped)));
       assert_eq!(dropped.load(Ordering::SeqCst), 1, "superseded payload must be dropped immediately");
       adv_y(60).await;
-      assert!(rx.try_recv().is_err(), "second call must reset debounce deadline");
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "second call must reset debounce deadline");
       let t_last = tokio::time::Instant::now();
       h.call(DropPayload(3, Arc::clone(&dropped)));
       assert_eq!(dropped.load(Ordering::SeqCst), 2);
       adv_y(99).await;
-      assert!(rx.try_recv().is_err(), "debounce must not fire 1ms early");
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "debounce must not fire 1ms early");
       adv(1).await;
       let (val, fired_at) = recv_tick(&mut rx, "debounced latest payload").await;
       assert_eq!((val, fired_at.duration_since(t_last)), (3, ms(100)));
@@ -5165,7 +5168,7 @@ mod native {
       h_clone.call(DropPayload(5, Arc::clone(&dropped)));
       assert_eq!(timer.active_count(), 0);
       adv_y(200).await;
-      assert!(rx.try_recv().is_err(), "disposed debounce handle must never fire");
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "disposed debounce handle must never fire");
     }
 
     // 2. Re-entrant trigger from inside callback preserves newly scheduled timer.
@@ -5186,7 +5189,7 @@ mod native {
       adv(50).await;
       assert_eq!(recv_tick(&mut rx, "re-entrant debounce 1").await, 1);
       adv_y(49).await;
-      assert!(rx.try_recv().is_err(), "re-entrant debounce 2 must wait full delay");
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "re-entrant debounce 2 must wait full delay");
       adv(1).await;
       assert_eq!(recv_tick(&mut rx, "re-entrant debounce 2").await, 2);
       yield_until(|| timer.active_count() == 0, "re-entrant debounce drained").await;
@@ -5250,13 +5253,13 @@ mod native {
 
       adv_y(20).await;
       h.call(2);
-      assert!(rx.try_recv().is_err(), "call inside window must not fire immediately");
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "call inside window must not fire immediately");
       assert_eq!(timer.active_count(), 1);
       adv_y(30).await;
       h.call(3);
       assert_eq!(timer.active_count(), 1, "subsequent trailing calls must reuse single pending timer");
       adv_y(49).await;
-      assert!(rx.try_recv().is_err(), "trailing call must wait until end of window");
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "trailing call must wait until end of window");
       adv(1).await;
       let (v2, at2) = recv_tick(&mut rx, "throttle trailing call").await;
       assert_eq!((v2, at2.duration_since(t0)), (3, ms(100)));
@@ -5278,7 +5281,7 @@ mod native {
       assert_eq!(timer.active_count(), 0);
       h.call(6);
       adv_y(200).await;
-      assert!(rx.try_recv().is_err());
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     }
 
     // 2. trailing = false: immediate leading edge, calls inside window are dropped with zero scheduled timers.
@@ -5294,7 +5297,7 @@ mod native {
       h.call(12);
       assert_eq!(timer.active_count(), 0, "trailing=false must never schedule trailing timer");
       adv_y(100).await;
-      assert!(rx.try_recv().is_err(), "dropped calls must never fire");
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "dropped calls must never fire");
       h.call(13);
       assert_eq!(rx.try_recv().unwrap(), 13);
       h.cancel();
@@ -5386,17 +5389,17 @@ mod native {
         let (_, manual) = recv_tick(&mut rx, "interval manual trigger").await;
         assert!(manual);
         yield_until(|| !h.is_running(), "interval manual trigger finish").await;
-        assert!(rx.try_recv().is_err(), "manual trigger must not cause burst storm");
+        assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "manual trigger must not cause burst storm");
         let (expected_next, wait_ms) = (before_next, 60);
         assert_eq!(h.next_run(), Some(expected_next), "next_run must not revert after manual trigger");
         adv_y(wait_ms - 1).await;
-        assert!(rx.try_recv().is_err(), "interval must not fire before next scheduled tick");
+        assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "interval must not fire before next scheduled tick");
         adv(1).await;
         let (sched_ms, manual) = recv_tick(&mut rx, "interval post-trigger scheduled tick").await;
         assert!(!manual);
         assert_eq!(sched_ms, expected_next, "scheduled_fire_time_ms must not revert after manual trigger");
         yield_until(|| !h.is_running(), "interval post-trigger settle").await;
-        assert!(rx.try_recv().is_err(), "no catch-up burst after scheduled tick");
+        assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "no catch-up burst after scheduled tick");
         h.cancel();
       }
       // Cron job under MisfirePolicy::Burst
@@ -5430,15 +5433,15 @@ mod native {
         let (_, manual) = recv_tick(&mut rx, "cron manual trigger").await;
         assert!(manual);
         yield_until(|| !h.is_running(), "cron manual trigger finish").await;
-        assert!(rx.try_recv().is_err(), "cron manual trigger must not cause burst storm");
+        assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "cron manual trigger must not cause burst storm");
         adv_y(599).await;
-        assert!(rx.try_recv().is_err(), "cron must not fire before next boundary");
+        assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "cron must not fire before next boundary");
         adv(1).await;
         let (sched_ms, manual) = recv_tick(&mut rx, "cron post-trigger scheduled tick").await;
         assert!(!manual);
         assert_eq!(sched_ms, expected_next, "cron scheduled_fire_time_ms must not revert after manual trigger");
         yield_until(|| !h.is_running(), "cron post-trigger settle").await;
-        assert!(rx.try_recv().is_err(), "cron must not emit catch-up burst after manual trigger");
+        assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "cron must not emit catch-up burst after manual trigger");
         h.cancel();
       }
     }
@@ -5474,15 +5477,15 @@ mod native {
         let (_, manual) = recv_tick(&mut rx, "interval combined manual trigger").await;
         assert!(manual);
         yield_until(|| !h.is_running(), "interval combined trigger finish").await;
-        assert!(rx.try_recv().is_err());
+        assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
         adv_y(249).await;
-        assert!(rx.try_recv().is_err(), "new 250ms period must be active");
+        assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "new 250ms period must be active");
         adv(1).await;
         let (sched_ms, manual) = recv_tick(&mut rx, "interval rescheduled tick").await;
         assert!(!manual);
         assert_eq!(sched_ms, expected_next);
         yield_until(|| !h.is_running(), "interval rescheduled settle").await;
-        assert!(rx.try_recv().is_err());
+        assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
         h.cancel();
       }
       // Cron: reschedule + trigger before repeat_loop wakes
@@ -5512,18 +5515,18 @@ mod native {
         let (_, manual) = recv_tick(&mut rx, "cron combined manual trigger").await;
         assert!(manual);
         yield_until(|| !h.is_running(), "cron combined trigger finish").await;
-        assert!(rx.try_recv().is_err());
+        assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
         let wait_ms = expected_next.saturating_sub(clock_now_ms(&root, &timer)).max(1) as u64;
         if wait_ms > 1 {
           adv_y(wait_ms - 1).await;
-          assert!(rx.try_recv().is_err(), "rescheduled cron must not fire early");
+          assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "rescheduled cron must not fire early");
         }
         adv(1).await;
         let (sched_ms, manual) = recv_tick(&mut rx, "cron rescheduled tick").await;
         assert!(!manual);
         assert_eq!(sched_ms, expected_next);
         yield_until(|| !h.is_running(), "cron rescheduled settle").await;
-        assert!(rx.try_recv().is_err());
+        assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
         h.cancel();
       }
     }
@@ -5551,26 +5554,26 @@ mod native {
       assert!(h.trigger());
       let (_, manual) = recv_tick(&mut rx, "cancel_other pure manual trigger").await;
       assert!(manual);
-      assert!(rx.try_recv().is_err());
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
       adv_y(79).await;
-      assert!(rx.try_recv().is_err());
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
       adv(1).await;
       let (second_sched, manual) = recv_tick(&mut rx, "cancel_other scheduled run 2").await;
       assert!(!manual);
       assert_eq!(second_sched, expected_second);
-      assert!(rx.try_recv().is_err());
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
       adv_y(20).await;
       h.reschedule(TimerSchedule::Every(ms(250))).unwrap();
       assert!(h.trigger());
       let (_, manual) = recv_tick(&mut rx, "cancel_other reschedule+trigger run").await;
       assert!(manual);
-      assert!(rx.try_recv().is_err());
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
       adv_y(249).await;
-      assert!(rx.try_recv().is_err(), "cancel_other rescheduled 250ms period must apply");
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "cancel_other rescheduled 250ms period must apply");
       adv(1).await;
       let (_, manual) = recv_tick(&mut rx, "cancel_other rescheduled tick").await;
       assert!(!manual);
-      assert!(rx.try_recv().is_err());
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
       h.cancel();
     }
     assert_eq!(timer.active_count(), 0);
@@ -5604,7 +5607,7 @@ mod native {
       yield_until(|| !h.is_running(), "cancel_other early manual finish").await;
       assert_eq!(h.next_run(), Some(expected_second), "early manual completion must preserve scheduled heap tick");
       adv_y(69).await;
-      assert!(rx.try_recv().is_err(), "scheduled tick must not fire early");
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "scheduled tick must not fire early");
       adv(1).await;
       let (second_sched, manual) = recv_tick(&mut rx, "cancel_other periodic run 2").await;
       assert!(!manual);
@@ -5638,7 +5641,7 @@ mod native {
       assert!(h.is_active(), "early manual completion must not evict bounded job before final tick");
       assert_eq!(h.next_run(), Some(final_tick));
       adv_y(59).await;
-      assert!(rx.try_recv().is_err());
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
       adv(1).await;
       let (sched_ms, manual) = recv_tick(&mut rx, "bounded cancel_other final scheduled tick").await;
       assert!(!manual);
@@ -5674,7 +5677,7 @@ mod native {
       assert!(!manual);
       yield_until(|| !h.is_running(), "cancel_other cron failing run settle").await;
       adv_y(149).await;
-      assert!(rx.try_recv().is_err(), "cron backoff must wait full 150ms");
+      assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "cron backoff must wait full 150ms");
       adv(1).await;
       let (_, manual) = recv_tick(&mut rx, "cancel_other cron backoff recovery run").await;
       assert!(!manual);
@@ -5685,7 +5688,7 @@ mod native {
       let wait_ms = recovered_next.saturating_sub(clock_now_ms(&root, &timer)).max(1) as u64;
       if wait_ms > 1 {
         adv_y(wait_ms - 1).await;
-        assert!(rx.try_recv().is_err());
+        assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
       }
       adv(1).await;
       let (sched_ms, manual) = recv_tick(&mut rx, "cancel_other cron post-recovery tick").await;

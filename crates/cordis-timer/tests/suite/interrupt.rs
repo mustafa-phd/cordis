@@ -127,7 +127,7 @@ async fn interrupt_skip_repeating_honors_grace_period_and_preserves_schedule() {
   assert!(handle.interrupt());
   assert_eq!(recv_msg(&mut cancelled_rx, "run 1 cancelled").await, 1);
   tokio::task::yield_now().await;
-  assert!(cleaned_rx.try_recv().is_err(), "cleanup should still be in grace period");
+  assert_eq!(cleaned_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "cleanup should still be in grace period");
   tokio::time::advance(ms(20)).await;
   assert_eq!(recv_msg(&mut cleaned_rx, "run 1 cleaned").await, 1);
   assert_eq!(recv_msg(&mut dropped_rx, "run 1 dropped").await, 1);
@@ -147,7 +147,7 @@ async fn interrupt_skip_repeating_honors_grace_period_and_preserves_schedule() {
   assert!(handle.interrupt());
   assert_eq!(recv_msg(&mut cancelled_rx, "run 2 cancelled").await, 2);
   tokio::time::advance(ms(40)).await;
-  assert!(dropped_rx.try_recv().is_err(), "run 2 must not be dropped before grace period expires");
+  assert_eq!(dropped_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty), "run 2 must not be dropped before grace period expires");
   tokio::time::advance(ms(15)).await;
   assert_eq!(recv_msg(&mut dropped_rx, "run 2 force-dropped after grace").await, 2);
 
@@ -205,7 +205,7 @@ async fn interrupt_buffer_one_preserves_pending_tick_manual_trigger_and_max_runs
   tokio::time::advance(ms(20)).await;
   assert_eq!(recv_msg(&mut started_rx, "run 1").await, (1, false));
   tokio::time::advance(ms(25)).await;
-  assert!(started_rx.try_recv().is_err());
+  assert_eq!(started_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
 
   // Interrupt run 1 -> buffered overdue tick fires run 2 immediately.
   assert!(handle.interrupt());
@@ -223,7 +223,7 @@ async fn interrupt_buffer_one_preserves_pending_tick_manual_trigger_and_max_runs
   assert_eq!(recv_msg(&mut removed_rx, "max_runs removal").await, TimerRemovalReason::MaxRuns);
   assert!(timer.wait_idle(Some(Duration::from_secs(1))).await);
   tokio::time::advance(ms(100)).await;
-  assert!(started_rx.try_recv().is_err());
+  assert_eq!(started_rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
   assert_eq!(handle.runs(), 3);
   assert!(!handle.interrupt());
 
@@ -377,7 +377,7 @@ async fn interrupt_allow_all_aborts_all_concurrent_runs_and_preserves_schedule_a
   assert!(!handle.is_running());
   assert!(handle.is_active());
   assert!(!handle.is_cancelled());
-  assert!(removed_rx.try_recv().is_err());
+  assert_eq!(removed_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
 
   // Future ticks (runs 4 and 5) proceed unaffected and stop at max_runs = 5.
   tokio::time::advance(ms(5)).await;
