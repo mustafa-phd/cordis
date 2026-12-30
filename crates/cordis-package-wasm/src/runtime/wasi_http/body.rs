@@ -56,7 +56,6 @@ pub(super) struct BodyChannel {
   pub(super) cap: ByteCapTracker,
   pub(super) finished: bool,
   pub(super) aborted: bool,
-  pub(super) disallow_trailers: bool,
   pub(super) trailers: Option<ReservedHeaderEntries>,
   pub(super) trailers_tx: Option<oneshot::Sender<TrailersOutcome>>,
 }
@@ -65,17 +64,7 @@ impl BodyChannel {
     BodyChannelTransport::Streaming(BoundedAsyncQueue::with_capacity(capacity))
   }
   fn new(kind: BodyChannelKind, max_bytes: Option<usize>, transport: BodyChannelTransport, budget: &HostHeapBudget) -> Arc<Mutex<Self>> {
-    Arc::new(Mutex::new(Self {
-      kind,
-      transport,
-      reservation: budget.empty_reservation(),
-      cap: ByteCapTracker::new(max_bytes),
-      finished: false,
-      aborted: false,
-      disallow_trailers: false,
-      trailers: None,
-      trailers_tx: None,
-    }))
+    Arc::new(Mutex::new(Self { kind, transport, reservation: budget.empty_reservation(), cap: ByteCapTracker::new(max_bytes), finished: false, aborted: false, trailers: None, trailers_tx: None }))
   }
   pub(super) fn new_streaming(kind: BodyChannelKind, max_bytes: Option<usize>, capacity: usize, budget: &HostHeapBudget) -> Arc<Mutex<Self>> {
     Self::new(kind, max_bytes, Self::streaming_transport(capacity), budget)

@@ -2,7 +2,7 @@ use crate::{error::HttpError, headers::HttpHeaders, url::from_postcard_bytes, ur
 use bytes::Bytes;
 use futures_util::stream::{self, Stream, StreamExt};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{borrow::Cow, fmt, net::SocketAddr, pin::Pin, sync::Arc, sync::Mutex, sync::atomic::AtomicBool, sync::atomic::Ordering};
+use std::{borrow::Cow, fmt, future::Future, net::SocketAddr, pin::Pin, sync::Arc, sync::Mutex, sync::atomic::AtomicBool, sync::atomic::Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
 pub fn bytes_to_native(data: Bytes) -> ntex::util::Bytes {
@@ -63,6 +63,10 @@ impl CompressionEncoding {
 pub type BoxByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, HttpError>> + Send>>;
 #[cfg(not(target_arch = "wasm32"))]
 pub type BoxNativeByteStream = Pin<Box<dyn Stream<Item = Result<ntex::util::Bytes, HttpError>> + Send>>;
+pub type TrailersFuture = Pin<Box<dyn Future<Output = Result<Option<HttpHeaders>, HttpError>> + Send>>;
+pub fn ready_trailers(trailers: Option<HttpHeaders>) -> TrailersFuture {
+  Box::pin(std::future::ready(Ok(trailers)))
+}
 #[cfg(feature = "json")]
 fn decode_json_bytes<T: DeserializeOwned>(b: &[u8]) -> Result<T, HttpError> {
   serde_json::from_slice(b).map_err(|e| HttpError::decode_error(format!("JSON decode: {e}")))
@@ -84,12 +88,14 @@ pub enum RequestBody {
     stream: Arc<Mutex<Option<BoxByteStream>>>,
     content_type: Option<Cow<'static, str>>,
     content_length: Option<u64>,
+    trailers: Option<Arc<Mutex<Option<TrailersFuture>>>>,
   },
   #[cfg(not(target_arch = "wasm32"))]
   NativeStream {
     stream: Arc<Mutex<Option<BoxNativeByteStream>>>,
     content_type: Option<Cow<'static, str>>,
     content_length: Option<u64>,
+    trailers: Option<Arc<Mutex<Option<TrailersFuture>>>>,
   },
 }
 impl fmt::Debug for RequestBody {
@@ -123,7 +129,7 @@ macro_rules! req_body_variants {
       $(#[$m])* pub fn $fct(data: impl Into<$ty>, ct: impl Into<Cow<'static, str>>) -> Self { Self::$v { data: data.into(), content_type: Some(ct.into()) } })*
     $($(#[$sm])* pub fn $sf<S: Stream<Item = Result<$sty, HttpError>> + Send + 'static>(s: S, ct: Option<String>) -> Self { Self::$sfl(s, ct, None) }
       $(#[$sm])* pub fn $sfl<S: Stream<Item = Result<$sty, HttpError>> + Send + 'static>(s: S, content_type: Option<String>, content_length: Option<u64>) -> Self {
-        Self::$sv { stream: Arc::new(Mutex::new(Some(Box::pin(s)))), content_type: content_type.map(Cow::Owned), content_length }
+        Self::$sv { stream: Arc::new(Mutex::new(Some(Box::pin(s)))), content_type: content_type.map(Cow::Owned), content_length, trailers: None }
       })*
   };
 }
@@ -138,6 +144,45 @@ impl RequestBody {
       #[cfg(not(target_arch = "wasm32"))] NativeStream (ntex::util::Bytes): native_stream, native_stream_with_length
     ]
   );
+  pub fn stream_with_trailers<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static, F: Future<Output = Result<Option<HttpHeaders>, HttpError>> + Send + 'static>(
+    s: S, content_type: Option<String>, trailers: F,
+  ) -> Self {
+    Self::Stream { stream: Arc::new(Mutex::new(Some(Box::pin(s)))), content_type: content_type.map(Cow::Owned), content_length: None, trailers: Some(Arc::new(Mutex::new(Some(Box::pin(trailers))))) }
+  }
+  pub fn with_trailers<F: Future<Output = Result<Option<HttpHeaders>, HttpError>> + Send + 'static>(self, trailers: F) -> Self {
+    let slot = Some(Arc::new(Mutex::new(Some(Box::pin(trailers) as TrailersFuture))));
+    match self {
+      Self::Empty => Self::Stream { stream: Arc::new(Mutex::new(Some(Box::pin(stream::empty())))), content_type: None, content_length: None, trailers: slot },
+      Self::Bytes { data, content_type } => {
+        let s: BoxByteStream = if data.is_empty() { Box::pin(stream::empty()) } else { Box::pin(stream::once(std::future::ready(Ok(data)))) };
+        Self::Stream { stream: Arc::new(Mutex::new(Some(s))), content_type, content_length: None, trailers: slot }
+      }
+      #[cfg(not(target_arch = "wasm32"))]
+      Self::NativeBytes { data, content_type } => {
+        let s: BoxNativeByteStream = if data.is_empty() { Box::pin(stream::empty()) } else { Box::pin(stream::once(std::future::ready(Ok(data)))) };
+        Self::NativeStream { stream: Arc::new(Mutex::new(Some(s))), content_type, content_length: None, trailers: slot }
+      }
+      Self::Stream { stream, content_type, .. } => Self::Stream { stream, content_type, content_length: None, trailers: slot },
+      #[cfg(not(target_arch = "wasm32"))]
+      Self::NativeStream { stream, content_type, .. } => Self::NativeStream { stream, content_type, content_length: None, trailers: slot },
+    }
+  }
+  pub fn has_trailers(&self) -> bool {
+    match self {
+      Self::Stream { trailers, .. } => trailers.is_some(),
+      #[cfg(not(target_arch = "wasm32"))]
+      Self::NativeStream { trailers, .. } => trailers.is_some(),
+      _ => false,
+    }
+  }
+  pub fn take_trailers(&self) -> Option<TrailersFuture> {
+    match self {
+      Self::Stream { trailers: Some(t), .. } => t.lock().ok().and_then(|mut g| g.take()),
+      #[cfg(not(target_arch = "wasm32"))]
+      Self::NativeStream { trailers: Some(t), .. } => t.lock().ok().and_then(|mut g| g.take()),
+      _ => None,
+    }
+  }
   pub fn take_stream(&self) -> Option<BoxByteStream> {
     match self {
       Self::Stream { stream, .. } => stream.lock().ok().and_then(|mut g| g.take()),
@@ -232,6 +277,7 @@ enum BodyInner {
 }
 struct ResponseBodyState {
   slot: Mutex<Option<BodyInner>>,
+  trailers: Mutex<Option<TrailersFuture>>,
   cancelled: AtomicBool,
 }
 #[derive(Clone)]
@@ -288,6 +334,18 @@ impl ResponseBody {
     let b = bytes.into();
     Self { declared_len: Some(b.len() as u64), ..Self::wrap(if b.is_empty() { BodyInner::Empty } else { BodyInner::Buffered(b) }) }
   }
+  pub fn with_trailers(self, trailers: TrailersFuture) -> Self {
+    self.set_trailers(trailers);
+    self
+  }
+  pub fn set_trailers(&self, trailers: TrailersFuture) {
+    if let Ok(mut g) = self.state.trailers.lock() {
+      *g = Some(trailers);
+    }
+  }
+  pub fn take_trailers_receiver(&self) -> Option<TrailersFuture> {
+    self.state.trailers.lock().ok().and_then(|mut g| g.take())
+  }
   pub fn cancel(&self) {
     self.state.cancelled.store(true, Ordering::Release);
     drop(self.state.slot.lock().ok().and_then(|mut s| s.take()));
@@ -302,7 +360,7 @@ impl ResponseBody {
   fn wrap(inner: BodyInner) -> Self {
     #[cfg(not(target_arch = "wasm32"))]
     let is_streaming = matches!(inner, BodyInner::Stream(_) | BodyInner::ReadyStream(_));
-    let state = Arc::new(ResponseBodyState { slot: Mutex::new(Some(inner)), cancelled: AtomicBool::new(false) });
+    let state = Arc::new(ResponseBodyState { slot: Mutex::new(Some(inner)), trailers: Mutex::new(None), cancelled: AtomicBool::new(false) });
     #[cfg(not(target_arch = "wasm32"))]
     return Self { state, max_body_bytes: None, max_body_is_default: false, declared_len: None, is_streaming };
     #[cfg(target_arch = "wasm32")]
@@ -433,7 +491,7 @@ impl HttpResponse {
     val: [with_headers => headers: HttpHeaders = std::convert::identity, with_url => url: impl Into<String> = Into::into];
     preds: [is_informational => 100..200, is_success => 200..300, is_redirection => 300..400, is_client_error => 400..500, is_server_error => 500..600];
     field: [version -> Option<HttpVersion>, remote_addr -> Option<SocketAddr>];
-    body_fwd: [content_length -> Option<u64>: content_length, stream -> BoxByteStream: into_stream, cancel -> (): cancel];
+    body_fwd: [content_length -> Option<u64>: content_length, stream -> BoxByteStream: into_stream, cancel -> (): cancel, take_trailers_receiver -> Option<TrailersFuture>: take_trailers_receiver];
     dec: [#[cfg(feature = "json")] json => decode_json_bytes, postcard => from_postcard_bytes]
   );
   pub fn new(s: u16, t: impl Into<Cow<'static, str>>, b: impl Into<Bytes>) -> Self {
@@ -447,6 +505,10 @@ impl HttpResponse {
   }
   pub fn with_max_body_bytes(mut self, m: Option<usize>) -> Self {
     (self.body.set_max_body_bytes(m), self).1
+  }
+  pub fn with_trailers(self, trailers: TrailersFuture) -> Self {
+    self.body.set_trailers(trailers);
+    self
   }
   pub fn with_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self {
     (self.headers.append(k, v), self).1

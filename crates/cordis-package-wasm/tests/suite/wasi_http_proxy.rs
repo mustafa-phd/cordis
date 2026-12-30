@@ -3206,8 +3206,64 @@ async fn wasi_http_trailers_end_to_end_forbidden_rejection_server_bridge_and_ext
   }
   f.dispose().await.expect("dispose trailer-resp");
 
-  // 2. External outbound request with non-empty request trailers fails closed with HttpProtocolError.
-  let (ok_auth, ok_task) = spawn_body_counter_server("ok").await;
+  // 2. External outbound request with valid request trailers delivers them over HTTP/1.1 chunked encoding,
+  //    while forbidden outbound request trailers still fail closed with HttpProtocolError.
+  let (tr_tx, mut tr_rx) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, Vec<(String, String)>)>();
+  let (ok_auth, ok_task) = spawn_tcp_server(1, move |_, mut sock| {
+    let tr_tx = tr_tx.clone();
+    async move {
+      let (raw, header_end) = read_http_headers(&mut sock).await;
+      let mut rest = raw[header_end..].to_vec();
+      let mut buf = [0u8; 4096];
+      let mut body = Vec::new();
+      let mut trailers = Vec::new();
+      loop {
+        let line_end = loop {
+          if let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+            break pos;
+          }
+          let n = sock.read(&mut buf).await.expect("read chunk size");
+          assert!(n > 0, "eof before chunk size");
+          rest.extend_from_slice(&buf[..n]);
+        };
+        let sz = usize::from_str_radix(std::str::from_utf8(&rest[..line_end]).expect("hex").trim(), 16).expect("hex size");
+        rest.drain(..line_end + 2);
+        if sz == 0 {
+          break;
+        }
+        while rest.len() < sz + 2 {
+          let n = sock.read(&mut buf).await.expect("read chunk data");
+          assert!(n > 0, "eof in chunk data");
+          rest.extend_from_slice(&buf[..n]);
+        }
+        body.extend_from_slice(&rest[..sz]);
+        rest.drain(..sz + 2);
+      }
+      loop {
+        let line_end = loop {
+          if let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+            break pos;
+          }
+          let n = sock.read(&mut buf).await.expect("read trailer line");
+          assert!(n > 0, "eof before trailer terminator");
+          rest.extend_from_slice(&buf[..n]);
+        };
+        if line_end == 0 {
+          rest.drain(..2);
+          break;
+        }
+        let line = std::str::from_utf8(&rest[..line_end]).expect("utf8 trailer").to_owned();
+        rest.drain(..line_end + 2);
+        if let Some((k, v)) = line.split_once(':') {
+          trailers.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
+        }
+      }
+      tr_tx.send((body, trailers)).unwrap();
+      let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+      sock.write_all(resp.as_bytes()).await.expect("write resp");
+    }
+  })
+  .await;
   let ext_trailer_data = format!(r#"(data (i32.const 1024) "{ok_auth}") (data (i32.const 1280) "/up") (data (i32.const 1300) "x-req-tr") (data (i32.const 1320) "v1")"#);
   let mut ext_imports = OUTBOUND_FORWARD_IMPORTS.to_vec();
   ext_imports.extend(["out-req-set-method", "out-req-body", "fields-append"]);
@@ -3242,10 +3298,108 @@ async fn wasi_http_trailers_end_to_end_forbidden_rejection_server_bridge_and_ext
   );
   let ext_loader = outbound_loader(WasmResourceLimits::default(), [format!("http://{ok_auth}")]);
   let (f_ext, h_ext) = mount_loaded(&ctx, &ext_loader, "ext-req-trailers", ext_trailer_wasm).await.expect("mount ext-req-trailers");
-  let ext_err = h_ext.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect_err("external outbound request with trailers must fail closed");
-  assert!(ext_err.to_string().contains("HttpProtocolError"), "expected HttpProtocolError for external request trailers, got: {ext_err}");
+  let ext_resp = h_ext.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("external outbound request with trailers should succeed");
+  assert_eq!(ext_resp.status, 200);
+  let (srv_body, srv_trailers) = tr_rx.recv().await.expect("server received chunked request with trailers");
+  assert!(srv_body.is_empty());
+  assert_eq!(srv_trailers, vec![("x-req-tr".to_owned(), "v1".to_owned())]);
   f_ext.dispose().await.expect("dispose ext-req-trailers");
-  ok_task.abort();
+  ok_task.await.expect("ok_task");
+
+  // 3. Forbidden outbound request trailer (set-cookie) on external call fails closed with HttpProtocolError.
+  let forb_data = format!(r#"(data (i32.const 1024) "{ok_auth}") (data (i32.const 1280) "/up") (data (i32.const 1300) "set-cookie") (data (i32.const 1320) "a=1")"#);
+  let forb_body = format!(
+    r#"(local $oreq i32) (local $req_body i32) (local $tr i32) (local $fut i32) (local $poll i32)
+        (local.set $oreq (call $out-req-new (call $fields-new)))
+        (drop (call $out-req-set-method (local.get $oreq) (i32.const 2) (i32.const 0) (i32.const 0)))
+        (drop (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+        (drop (call $out-req-set-authority (local.get $oreq) (i32.const 1) (i32.const 1024) (i32.const {})))
+        (drop (call $out-req-set-path (local.get $oreq) (i32.const 1) (i32.const 1280) (i32.const 3)))
+        (call $out-req-body (local.get $oreq) (i32.const 2048))
+        (local.set $req_body (i32.load (i32.const 2052)))
+        (local.set $tr (call $fields-new))
+        (call $fields-append (local.get $tr) (i32.const 1300) (i32.const 10) (i32.const 1320) (i32.const 3) (i32.const 2048))
+        (call $body-finish (local.get $req_body) (i32.const 1) (local.get $tr) (i32.const 2048))
+        (if (i32.eq (i32.load8_u (i32.const 2048)) (i32.const 1))
+          (then
+            (call $outparam-set (local.get $out) (i32.const 1) (i32.load8_u (i32.const 2056)) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+            (return)))
+        (call $outparam-set (local.get $out) (i32.const 0) (call $resp-new (call $fields-new)) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))"#,
+    ok_auth.len()
+  );
+  let forb_wasm = compile_wasi_http_component(
+    "ext-forb-req-trailers",
+    WasiHttpWatSpec { pages: 2, bump_start: 16384, outgoing_handler: true, data: &forb_data, imports: &ext_imports, body: &forb_body, ..Default::default() },
+  );
+  let (f_forb, h_forb) = mount_loaded(&ctx, &ext_loader, "ext-forb-req-trailers", forb_wasm).await.expect("mount ext-forb-req-trailers");
+  let forb_err = h_forb.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect_err("forbidden outbound request trailer must fail closed");
+  assert!(forb_err.to_string().contains("HttpProtocolError"), "expected HttpProtocolError for forbidden outbound trailer, got: {forb_err}");
+  f_forb.dispose().await.expect("dispose ext-forb-req-trailers");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_http_external_inbound_trailers_sanitization_and_heap_budget() {
+  let (srv_auth, srv_task) = spawn_tcp_server(2, |req_idx, mut sock| async move {
+    let _ = read_http_headers(&mut sock).await;
+    if req_idx == 0 {
+      let body = "ext-chunked-body";
+      let resp = format!(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n0\r\nX-Up-Sig: sha256=ok\r\nSet-Cookie: evil=1\r\nHost: spoof.test\r\nX-Up-Note: kept\r\n\r\n",
+        body.len()
+      );
+      sock.write_all(resp.as_bytes()).await.expect("write chunked resp with trailers");
+    } else {
+      let big_val = "v".repeat(2048);
+      let body = "ok";
+      let resp = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n0\r\nX-Huge-Trailer: {big_val}\r\n\r\n", body.len());
+      sock.write_all(resp.as_bytes()).await.expect("write oversized trailer resp");
+    }
+  })
+  .await;
+
+  let guest_src = format!(
+    r#"
+use cordis_package_sdk::wasi_http::{{HttpHandler, Request, Response, Scheme, send}};
+
+struct ExtTrailerClient;
+impl HttpHandler for ExtTrailerClient {{
+  type Response = Response;
+  fn handle(_req: Request) -> Response {{
+    let out = Request::get("/ext").scheme(Scheme::Http).authority("{srv_auth}");
+    match send(&out) {{
+      Ok(resp) => {{
+        let sig = resp.trailers().and_then(|t| t.get("x-up-sig")).unwrap_or("<none>");
+        let note = resp.trailers().and_then(|t| t.get("x-up-note")).unwrap_or("<none>");
+        let cookie = resp.trailers().and_then(|t| t.get("set-cookie")).unwrap_or("<stripped>");
+        let host = resp.trailers().and_then(|t| t.get("host")).unwrap_or("<stripped>");
+        Response::text(format!("{{}}|sig={{sig}}|note={{note}}|cookie={{cookie}}|host={{host}}", resp.body_text().unwrap_or("")))
+      }}
+      Err(err) => Response::bad_gateway(format!("err:{{err}}")),
+    }}
+  }}
+}}
+cordis_package_sdk::export_http_handler!(ExtTrailerClient);
+"#
+  );
+  let wasm = build_sdk_http_component("sdk-ext-inbound-trailers", &guest_src);
+  let ctx = Context::new();
+
+  // 1. Valid inbound trailers delivered; forbidden trailers (set-cookie, host) stripped by sanitize_inbound_trailers.
+  let loader = outbound_loader(WasmResourceLimits::default(), [format!("http://{srv_auth}")]);
+  let (f1, h1) = mount_loaded(&ctx, &loader, "sdk-ext-tr-ok", wasm.clone()).await.expect("mount ok");
+  let r1 = h1.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect("ext inbound trailers ok");
+  assert_eq!(r1.status, 200);
+  assert_eq!(std::str::from_utf8(&r1.body).unwrap(), "ext-chunked-body|sig=sha256=ok|note=kept|cookie=<stripped>|host=<stripped>");
+  f1.dispose().await.expect("dispose ok");
+
+  // 2. Oversized external inbound trailers obey HostHeapBudget and trap when budget is exceeded.
+  let tight_limits = WasmResourceLimits { max_wasi_http_host_bytes: 512, ..WasmResourceLimits::default() };
+  let tight_loader = outbound_loader(tight_limits, [format!("http://{srv_auth}")]);
+  let (f2, h2) = mount_loaded(&ctx, &tight_loader, "sdk-ext-tr-budget", wasm).await.expect("mount budget");
+  let budget_err = h2.handle_wasi_http_request(wasi_get_request("localhost", "/")).await.expect_err("oversized inbound trailers must exceed tight HostHeapBudget");
+  assert!(budget_err.to_string().contains("WASI HTTP host heap budget exceeded"), "expected host heap budget trap, got: {budget_err}");
+  f2.dispose().await.expect("dispose budget");
+  srv_task.await.expect("srv_task");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

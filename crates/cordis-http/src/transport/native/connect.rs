@@ -1,4 +1,5 @@
 use super::super::proxy_wire::{TlsArg, conn_err, typed_conn_err};
+use super::super::trailer_wire::{PendingReqTrailers, TrailerRegistry, TrailerWireConnector};
 use super::pool::TcpSocketOptions;
 use crate::error::HttpErrorCode;
 use crate::security::{SSRF_BLOCKED_PREFIX, is_blocked_ip};
@@ -313,19 +314,21 @@ impl<F: Filter, S: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Erro
   }
 }
 pub(super) fn build_ntex_client<F: Filter, C: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Error = NtexError<ConnectError>> + Clone + 'static>(
-  conn: C, tls: &TlsArg, cfg: SharedCfg, connect_timeout_ms: Option<u64>, with_tls: bool, http_version: HttpVersionPolicy,
+  conn: C, tls: &TlsArg, cfg: SharedCfg, connect_timeout_ms: Option<u64>, with_tls: bool, http_version: HttpVersionPolicy, trailers: (TrailerRegistry, Option<PendingReqTrailers>),
 ) -> Client {
   #[cfg(not(feature = "tls"))]
   let _ = (tls, with_tls);
+  let (registry, req_trailers) = trailers;
   let b = Client::builder();
+  let plain = TrailerWireConnector { inner: conn.clone(), registry: registry.clone(), req_trailers: req_trailers.clone() };
   let b = if http_version == HttpVersionPolicy::Http2PriorKnowledge {
-    b.connector(TimeoutConnector(H2PriorKnowledgeConnector(conn.clone()), connect_timeout_ms))
+    b.connector(TimeoutConnector(H2PriorKnowledgeConnector(plain), connect_timeout_ms))
   } else {
-    b.connector(TimeoutConnector(conn.clone(), connect_timeout_ms))
+    b.connector(TimeoutConnector(plain, connect_timeout_ms))
   };
   #[cfg(feature = "tls")]
   let b = if with_tls {
-    let tls_conn = TlsConnector::from(Arc::clone(tls)).connector(conn);
+    let tls_conn = TrailerWireConnector { inner: TlsConnector::from(Arc::clone(tls)).connector(conn), registry, req_trailers };
     if matches!(http_version, HttpVersionPolicy::Http2Only | HttpVersionPolicy::Http2PriorKnowledge) {
       b.tls_connector(TimeoutConnector(RequireHttp2Connector(tls_conn), connect_timeout_ms))
     } else {
