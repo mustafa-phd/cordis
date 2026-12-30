@@ -258,6 +258,54 @@ async fn check_unselected_signed_rejects_corrupted_and_symlinked_sidecars() {
     assert!(run_dev(mk_dev(), DevExec::default(), std::future::pending()).await.unwrap_err().to_string().contains("plug-b"));
   }
 }
+#[cfg(all(unix, feature = "builder"))]
+#[tokio::test]
+async fn check_unselected_signed_resolves_relative_config_and_trust_key_against_base_url() {
+  use cordis_cli::{BuildRunOptions, DevExec, DevOptions, run_dev};
+  let dir = TestProject::new("unselected-relative-base-url").with_dir("sub/src_a").with_dir("sub/src_b").with_dir("sub/keys");
+  let trust_store_path = dir.path().join("sub/keys/dev.trust.postcard");
+  let kg = gen_key(&dir, "dev", KeygenRole::WasmPlugin, Some(ps(&trust_store_path)), true).unwrap();
+  let sk = kg.secret_key_path;
+  let wasm_bytes = build_static_plugin_wasm(&[], &[]);
+  let stub = dir.write_file("sub/stub.wasm", &wasm_bytes);
+  let out_a = dir.write_file("sub/plug_a.wasm", &wasm_bytes);
+  let out_b = dir.write_file("sub/plug_b.wasm", &wasm_bytes);
+  sign_w(&out_b, &sk, None, Some("plug-b"), None).unwrap();
+  dir.write_file(
+    "sub/cordis.yml",
+    format!(
+      "- id: plug-a\n  name: ./plug_a.wasm\n  source: ./src_a\n  build: [sh, -c, \"cp '{}' '{}'\"]\n- id: plug-b\n  name: ./plug_b.wasm\n  source: ./src_b\n  build: [sh, -c, \"cp '{}' '{}'\"]\n",
+      stub.display(),
+      out_a.display(),
+      stub.display(),
+      out_b.display()
+    ),
+  );
+  let dev_cfg = WorkerConfig {
+    path: "sub/cordis.yml".into(),
+    base_url: Some(ps(dir.path())),
+    trust_keys: vec!["keys/dev.trust.postcard".into()],
+    allow_unsigned_wasm: false,
+    env: no_env_opts(),
+    ..Default::default()
+  };
+  let mk_dev = || DevOptions {
+    config: dev_cfg.clone(),
+    build: BuildRunOptions { sign_key: Some(ps(&sk)), ..Default::default() },
+    plugins: vec!["plug-a".into()],
+    debounce_ms: 50,
+    no_hmr: true,
+    env: no_env_opts(),
+    ..Default::default()
+  };
+  assert_eq!(run_dev(mk_dev(), DevExec::default(), std::future::ready(())).await.unwrap(), 0);
+  let tampered = build_static_plugin_wasm(b"tampered", b"ev");
+  std::fs::write(&out_b, &tampered).unwrap();
+  assert!(run_dev(mk_dev(), DevExec::default(), std::future::pending()).await.unwrap_err().to_string().contains("plug-b"));
+  std::fs::write(&out_b, &wasm_bytes).unwrap();
+  std::fs::remove_file(wasm_signature_sidecar_path(&out_b)).unwrap();
+  assert!(run_dev(mk_dev(), DevExec::default(), std::future::pending()).await.unwrap_err().to_string().contains("plug-b"));
+}
 #[cfg(feature = "builder")]
 #[tokio::test]
 async fn build_run_collects_and_deduplicates_per_plugin_sign_key_trust_keys() {
