@@ -111,6 +111,11 @@ impl FileState {
     }
     Ok(())
   }
+  pub(super) fn reopen(&mut self) -> io::Result<()> {
+    self.flush_buf()?;
+    (self.file, self.size, self.bucket) = (None, 0, None);
+    self.open_in_dir(None)
+  }
   fn archive_active_file(&mut self, archive_bucket: u64) -> io::Result<Option<(OsString, [u8; 16], u64)>> {
     match self.dir.symlink_metadata(&self.file_name) {
       Ok(m) if !m.is_file() => return Err(invalid(if m.file_type().is_symlink() { "symlinked log file" } else { "log path is not a regular file" })),
@@ -270,6 +275,9 @@ impl FileExporter {
     };
     state.open_in_dir(None)?;
     Ok(Self { config: config.exporter, backend: ConsoleBackend::lazy("cordis-file", 2, cap, max_bytes, Sink::File(Box::new(state))), last_error })
+  }
+  pub fn reopen(&self) -> io::Result<()> {
+    self.backend.reopen().inspect_err(|e| self.last_error.set_err(e.to_string()))
   }
   fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions) -> Result<(), String> {
     self.backend.send(msg, opts, self.config.backpressure, false, &self.last_error)
