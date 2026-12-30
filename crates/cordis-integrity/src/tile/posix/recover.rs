@@ -15,7 +15,7 @@ impl PosixTileStore {
           continue;
         }
         if let Some(f) = self.root.open_wal_file(&wal_rel, false)? {
-          f.set_len(valid_len as u64).and_then(|()| f.sync_data()).map_err(|e| self.root.rel_err(&wal_rel, e))?;
+          f.set_len(valid_len as u64).and_then(|()| f.sync_data()).map_err(|e| self.root.rel_err(&wal_rel, &e))?;
           wal_file = Some(Arc::new(f));
         }
       }
@@ -93,13 +93,13 @@ impl PosixTileStore {
     let entries = match pdir_cap.entries() {
       Ok(it) => it,
       Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-      Err(e) => return Err(self.root.rel_err(pdir, e)),
+      Err(e) => return Err(self.root.rel_err(pdir, &e)),
     };
     for entry in entries {
       let name = match entry {
         Ok(e) => e.file_name(),
         Err(e) if e.kind() == ErrorKind::NotFound => continue,
-        Err(e) => return Err(self.root.rel_err(pdir, e)),
+        Err(e) => return Err(self.root.rel_err(pdir, &e)),
       };
       if let Some(w) = parse_partial_width(&name) {
         f(w, name)?;

@@ -191,14 +191,13 @@ impl<P> InTotoStatement<P> {
   }
 
   pub(super) fn verify_subject_blake3_validated(&self, subject_name: Option<&str>, artifact_bytes: &[u8]) -> Result<(), IntegrityError> {
-    let target = match subject_name {
-      Some(name) => self.subject.iter().find(|s| s.name.as_deref() == Some(name)).ok_or_else(|| ser_err(format!("in-toto subject {name:?} not found")))?,
-      None => {
-        if self.subject.len() != 1 {
-          return Err(ser_err(format!("in-toto statement has {} subjects; explicit subject_name is required", self.subject.len())));
-        }
-        &self.subject[0]
+    let target = if let Some(name) = subject_name {
+      self.subject.iter().find(|s| s.name.as_deref() == Some(name)).ok_or_else(|| ser_err(format!("in-toto subject {name:?} not found")))?
+    } else {
+      if self.subject.len() != 1 {
+        return Err(ser_err(format!("in-toto statement has {} subjects; explicit subject_name is required", self.subject.len())));
       }
+      &self.subject[0]
     };
     target.verify_blake3_validated(artifact_bytes)
   }

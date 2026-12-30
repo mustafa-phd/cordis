@@ -1,6 +1,3 @@
-#![forbid(unsafe_code)]
-#![cfg(all(feature = "fs-confinement", not(target_arch = "wasm32")))]
-
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{ErrorKind, Write as _};
@@ -12,9 +9,7 @@ use cordis_integrity::fs_confinement::{
   read_bounded_file_into, split_anchor_comps, step_or_create_dir_status, sync_dir, walk_dirs_nofollow,
 };
 
-#[path = "../../../tests/common_temp_dir.rs"]
-mod common_temp_dir;
-use common_temp_dir::TempDir;
+use crate::common_temp_dir::TempDir;
 
 #[test]
 fn split_anchor_comps_canonicalizes_temp_prefixes_and_rejects_parent_traversal() {
@@ -113,9 +108,9 @@ fn temp_file_guard_cleans_up_on_drop_and_commits_atomically() {
 }
 
 #[cfg(unix)]
-fn assert_symlink_err(err: std::io::Error) {
+fn assert_symlink_err(err: &std::io::Error) {
   assert!(
-    is_eloop(&err) || (err.kind() == ErrorKind::InvalidInput && err.to_string().contains("must not be a symlink")),
+    is_eloop(err) || (err.kind() == ErrorKind::InvalidInput && err.to_string().contains("must not be a symlink")),
     "expected ELOOP or InvalidInput('must not be a symlink'), got kind={:?} raw={:?} msg={err}",
     err.kind(),
     err.raw_os_error()
@@ -139,13 +134,13 @@ fn symlinks_are_rejected_in_dir_hops_leaf_opens_and_open_path_nofollow() {
   symlink(&outside_sub, tmp.path().join("dir_link")).unwrap();
 
   let root_dir = open_ambient_dir(&fs::canonicalize(tmp.path()).unwrap()).unwrap();
-  assert_symlink_err(open_dir_step(&root_dir, OsStr::new("dir_link"), false).unwrap_err());
-  assert_symlink_err(open_dir_step(&root_dir, OsStr::new("dir_link"), true).unwrap_err());
-  assert_symlink_err(open_leaf_nofollow_in_dir(&root_dir, OsStr::new("leaf_link"), SafeOpenOptions::read_only()).unwrap_err());
-  assert_symlink_err(create_dir_all_nofollow(&tmp.path().join("dir_link/child"), true).unwrap_err());
+  assert_symlink_err(&open_dir_step(&root_dir, OsStr::new("dir_link"), false).unwrap_err());
+  assert_symlink_err(&open_dir_step(&root_dir, OsStr::new("dir_link"), true).unwrap_err());
+  assert_symlink_err(&open_leaf_nofollow_in_dir(&root_dir, OsStr::new("leaf_link"), SafeOpenOptions::read_only()).unwrap_err());
+  assert_symlink_err(&create_dir_all_nofollow(&tmp.path().join("dir_link/child"), true).unwrap_err());
   assert!(!outside_sub.join("child").exists(), "create_dir_all_nofollow must not create directories through symlink");
-  assert_symlink_err(open_path_nofollow(&tmp.path().join("leaf_link")).err().expect("expected symlink error"));
-  assert_symlink_err(open_path_nofollow(&tmp.path().join("dir_link")).err().expect("expected symlink error"));
+  assert_symlink_err(&open_path_nofollow(&tmp.path().join("leaf_link")).err().expect("expected symlink error"));
+  assert_symlink_err(&open_path_nofollow(&tmp.path().join("dir_link")).err().expect("expected symlink error"));
 
   // Trailing separator directory checks.
   let dir_trailing = PathBuf::from(format!("{}/real_dir/", tmp.path().display()));
@@ -154,7 +149,7 @@ fn symlinks_are_rejected_in_dir_hops_leaf_opens_and_open_path_nofollow() {
   let trailing_err = open_path_nofollow(&file_trailing).err().expect("regular file with trailing slash must fail");
   assert_eq!(trailing_err.kind(), ErrorKind::NotADirectory, "expected NotADirectory for file with trailing slash, got: {trailing_err:?}");
   let link_trailing = PathBuf::from(format!("{}/dir_link/", tmp.path().display()));
-  assert_symlink_err(open_path_nofollow(&link_trailing).err().expect("expected symlink error"));
+  assert_symlink_err(&open_path_nofollow(&link_trailing).err().expect("expected symlink error"));
 
   match open_path_nofollow(&tmp.path().join("real.txt")).unwrap() {
     PathTarget::File(file) => {

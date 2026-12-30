@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 #[cfg(feature = "ledger")]
 use cordis_integrity::IntegrityError;
 #[cfg(feature = "ledger")]

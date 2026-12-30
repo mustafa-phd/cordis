@@ -1,6 +1,3 @@
-#![forbid(unsafe_code)]
-#![cfg(feature = "c2sp")]
-
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
@@ -14,17 +11,12 @@ use cordis_integrity::{
   blake3_hash,
 };
 
-#[path = "../../../tests/common_temp_dir.rs"]
-mod common_temp_dir;
-use common_temp_dir::TempDir;
+use crate::common::kp;
+use crate::common_temp_dir::TempDir;
 
 const ORIGIN_A: &str = "cordis.example/log/alpha";
 const ORIGIN_B: &str = "cordis.example/log/beta";
 const WITNESS_NAME: &str = "witness.cordis.example/v1";
-
-fn kp(seed: u8) -> MlDsa65Keypair {
-  MlDsa65Keypair::from_seed(&[seed; 32])
-}
 
 fn append_entries(ledger: &mut IntegrityLedger, range: std::ops::Range<u64>, prefix: &str) {
   for i in range {
@@ -508,7 +500,7 @@ fn posix_witness_store_multiprocess_prevents_split_view() {
   for idx in 0..4u64 {
     let fork = if idx % 2 == 0 { "a" } else { "b" };
     let mut child = Command::new(&exe)
-      .args(["--exact", "posix_witness_multiprocess_worker", "--ignored", "--nocapture"])
+      .args(["--exact", "witness::posix_witness_multiprocess_worker", "--ignored", "--nocapture"])
       .env("CORDIS_WITNESS_MP_DIR", tmp.path())
       .env("CORDIS_WITNESS_MP_FORK", fork)
       .env("CORDIS_WITNESS_MP_IDX", idx.to_string())

@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 #[cfg(feature = "pqc")]
 use std::collections::BTreeMap;
 #[cfg(any(feature = "hash", feature = "pqc"))]
@@ -43,16 +41,16 @@ const U64_MAX_VARINT: [u8; 10] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
 const ABOVE_U64_MAX_VARINT: [u8; 10] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
 
 #[cfg(any(feature = "ledger", feature = "pqc"))]
-fn assert_usize_overflow_res<T: std::fmt::Debug>(res: Result<T, IntegrityError>, expected_u64: u64, expected_kind: &str) {
+fn assert_usize_overflow_res<T: std::fmt::Debug>(res: &Result<T, IntegrityError>, expected_u64: u64, expected_kind: &str) {
   #[cfg(target_pointer_width = "32")]
   {
     let _ = (expected_u64, expected_kind);
-    assert!(matches!(res, Err(IntegrityError::Serialization(ref m)) if m.contains("varint overflow")));
+    assert!(matches!(res, Err(IntegrityError::Serialization(m)) if m.contains("varint overflow")));
   }
   #[cfg(target_pointer_width = "64")]
   {
     let expected_actual = usize::try_from(expected_u64).unwrap();
-    assert!(matches!(res, Err(IntegrityError::LimitExceeded { kind, actual, .. }) if kind == expected_kind && actual == expected_actual));
+    assert!(matches!(res, Err(IntegrityError::LimitExceeded { kind, actual, .. }) if *kind == expected_kind && *actual == expected_actual));
   }
 }
 
@@ -66,9 +64,7 @@ fn concat(parts: &[&[u8]]) -> Vec<u8> {
 }
 
 #[cfg(feature = "pqc")]
-fn kp(b: u8) -> MlDsa65Keypair {
-  MlDsa65Keypair::from_seed(&[b; 32])
-}
+use crate::common::kp;
 
 #[cfg(feature = "pqc")]
 fn flip_sig(sig: &MlDsa65Signature) -> MlDsa65Signature {
@@ -2535,7 +2531,7 @@ fn ledger_read_usize_overflow_varints_fail_closed() {
   }
   for (varint, expected_u64) in [(&ABOVE_U32_MAX_VARINT[..], u64::from(u32::MAX) + 1), (&U64_MAX_VARINT[..], u64::MAX)] {
     for (wire, expected_kind) in [(wire_peaks(varint), "ledger evicted frontier peaks"), (wire_count(varint), "ledger entries"), (wire_kind(varint), "ledger entry kind bytes")] {
-      assert_usize_overflow_res(IntegrityLedger::from_postcard_verified_with_limits(&wire, limits), expected_u64, expected_kind);
+      assert_usize_overflow_res(&IntegrityLedger::from_postcard_verified_with_limits(&wire, limits), expected_u64, expected_kind);
       let unbounded_res = IntegrityLedger::from_postcard_verified_with_limits(&wire, unbounded_limits);
       #[cfg(target_pointer_width = "32")]
       assert!(matches!(unbounded_res, Err(IntegrityError::Serialization(ref m)) if m.contains("varint overflow")));
@@ -2562,7 +2558,7 @@ fn trust_store_read_usize_overflow_varints_fail_closed() {
       (bs(&[1], &[0], varint, &[1]), "trust store keys"),
       (bs(&[1], &[0], &[1], varint), "trust store key roles"),
     ] {
-      assert_usize_overflow_res(TrustStore::from_postcard(&wire), expected_u64, kind);
+      assert_usize_overflow_res(&TrustStore::from_postcard(&wire), expected_u64, kind);
     }
   }
 }
@@ -2579,7 +2575,7 @@ fn checkpoint_read_usize_overflow_varints_fail_closed() {
   let wire_u64_ovf = build_cp_wire(&cp, &[1], &ABOVE_U64_MAX_VARINT, &[1], &sig_len);
   assert!(matches!(LedgerCheckpoint::from_postcard(&wire_u64_ovf), Err(IntegrityError::Serialization(ref m)) if m.contains("varint overflow")));
   for (varint, expected_u64) in [(&ABOVE_U32_MAX_VARINT[..], u64::from(u32::MAX) + 1), (&U64_MAX_VARINT[..], u64::MAX)] {
-    assert_usize_overflow_res(LedgerCheckpoint::from_postcard(&build_cp_wire(&cp, &[1], varint, &[1], &sig_len)), expected_u64, "ledger checkpoint origin bytes");
+    assert_usize_overflow_res(&LedgerCheckpoint::from_postcard(&build_cp_wire(&cp, &[1], varint, &[1], &sig_len)), expected_u64, "ledger checkpoint origin bytes");
   }
 }
 
@@ -2717,7 +2713,8 @@ fn ledger_checkpoint_verify_and_normalize_filters_cosignatures_binds_signer_name
   assert_eq!(parsed.cosignatures().len(), 10);
   assert!(matches!(parsed.to_c2sp_note(origin), Err(IntegrityError::Serialization(_))));
   assert!(matches!(parsed.to_postcard(), Err(IntegrityError::Serialization(_))));
-  assert!(serde_json::to_string(&parsed).is_err());
+  let json_err = serde_json::to_string(&parsed).unwrap_err().to_string();
+  assert!(json_err.contains("unverified") || json_err.contains("verify_and_normalize"), "expected unverified checkpoint JSON error, got: {json_err}");
 
   // verify_and_normalize with min_witnesses = 1 does NOT stop early at quorum:
   // it validates every entry, strips all invalid/duplicate/wrong-name entries, and retains both unique valid witnesses.

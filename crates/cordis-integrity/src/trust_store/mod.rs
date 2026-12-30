@@ -71,11 +71,11 @@ impl fmt::Display for KeyRoles {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct KeyMeta {
-  pub(super) id: Blake3Hash,
-  pub(super) not_before: u64,
-  pub(super) expires_at: u64,
-  pub(super) meta: u8,
+struct KeyMeta {
+  id: Blake3Hash,
+  not_before: u64,
+  expires_at: u64,
+  meta: u8,
 }
 impl KeyMeta {
   fn new(id: Blake3Hash, nb: Option<u64>, exp: Option<u64>, roles: KeyRoles) -> Self {
@@ -84,10 +84,10 @@ impl KeyMeta {
     m
   }
   #[inline(always)]
-  pub(super) const fn roles(&self) -> KeyRoles {
+  const fn roles(&self) -> KeyRoles {
     KeyRoles(self.meta & KeyRoles::ALL.bits())
   }
-  pub(super) fn window(&self) -> ValidityWindow {
+  fn window(&self) -> ValidityWindow {
     ((self.meta & FLAG_HAS_NOT_BEFORE != 0).then_some(self.not_before), (self.meta & FLAG_HAS_EXPIRES_AT != 0).then_some(self.expires_at))
   }
   fn set_window_and_roles(&mut self, (nb, exp): ValidityWindow, roles: KeyRoles) {

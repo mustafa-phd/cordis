@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -407,18 +405,18 @@ fn bounded_postcard_encode_into_and_stack_to_heap_helpers() {
   encode_postcard_into_bounded(&small, &mut reusable, 64).unwrap();
   assert_eq!(reusable, expected_small);
   assert_eq!(encode_postcard_bounded(&small, 64).unwrap(), expected_small);
-  assert_eq!(with_encoded_postcard_bounded(&small, 64, |b| b.to_vec()).unwrap(), expected_small);
+  assert_eq!(with_encoded_postcard_bounded(&small, 64, <[u8]>::to_vec).unwrap(), expected_small);
 
   let small_limit = expected_small.len() - 1;
   assert!(matches!(encode_postcard_into_bounded(&small, &mut reusable, small_limit), Err(PostcardDecodeError::PayloadTooLarge { max, .. }) if max == small_limit));
   assert!(reusable.is_empty());
-  assert!(matches!(with_encoded_postcard_bounded(&small, small_limit, |b| b.len()), Err(PostcardDecodeError::PayloadTooLarge { max, .. }) if max == small_limit));
+  assert!(matches!(with_encoded_postcard_bounded(&small, small_limit, <[u8]>::len), Err(PostcardDecodeError::PayloadTooLarge { max, .. }) if max == small_limit));
 
   let large: Vec<u8> = (0..512u32).map(|i| (i & 0xFF) as u8).collect();
   let expected_large = encode_postcard(&large).unwrap();
   assert!(expected_large.len() > 128);
-  assert_eq!(with_encoded_postcard_bounded(&large, 1024, |b| b.to_vec()).unwrap(), expected_large);
-  assert!(matches!(with_encoded_postcard_bounded(&large, 256, |b| b.len()), Err(PostcardDecodeError::PayloadTooLarge { max: 256, .. })));
+  assert_eq!(with_encoded_postcard_bounded(&large, 1024, <[u8]>::to_vec).unwrap(), expected_large);
+  assert!(matches!(with_encoded_postcard_bounded(&large, 256, <[u8]>::len), Err(PostcardDecodeError::PayloadTooLarge { max: 256, .. })));
 
   // Direct StackOrVecBuf / StackOrVecFlavor spill & overflow verification.
   let (mut buf, mut overflow) = (StackOrVecBuf::<16>::new(), None);

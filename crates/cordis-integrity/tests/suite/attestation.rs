@@ -1,17 +1,12 @@
-#![forbid(unsafe_code)]
-#![cfg(feature = "attestation")]
-
 use std::collections::BTreeMap;
 
 use cordis_integrity::{
   AttestationValue, DsseEnvelope, DsseSignature, IN_TOTO_PAYLOAD_TYPE, IN_TOTO_STATEMENT_V1_TYPE, InTotoStatement, IntegrityError, KeyRoles, MAX_ATTESTATION_VALUE_DEPTH, MAX_DSSE_ENVELOPE_BYTES,
-  MAX_DSSE_PAYLOAD_BYTES, MAX_DSSE_SIGNATURES, MAX_IN_TOTO_SUBJECTS, MAX_SLSA_PARAMETER_ENTRIES, MAX_SLSA_PARAMETER_KEY_BYTES, MAX_SLSA_PARAMETERS_BYTES, MlDsa65Keypair, ResourceDescriptor,
+  MAX_DSSE_PAYLOAD_BYTES, MAX_DSSE_SIGNATURES, MAX_IN_TOTO_SUBJECTS, MAX_SLSA_PARAMETER_ENTRIES, MAX_SLSA_PARAMETER_KEY_BYTES, MAX_SLSA_PARAMETERS_BYTES, ResourceDescriptor,
   SLSA_PROVENANCE_V1_PREDICATE_TYPE, SlsaBuildDefinition, SlsaBuildMetadata, SlsaBuilder, SlsaProvenanceV1, SlsaRunDetails, TrustStore, blake3_hash, dsse_pae,
 };
 
-fn kp(seed: u8) -> MlDsa65Keypair {
-  MlDsa65Keypair::from_seed(&[seed; 32])
-}
+use crate::common::kp;
 
 fn sample_slsa_statement(artifact_bytes: &[u8]) -> InTotoStatement<SlsaProvenanceV1> {
   let mut subject = ResourceDescriptor::with_blake3("cordis-plugin.wasm", blake3_hash(artifact_bytes));
@@ -1017,13 +1012,14 @@ fn attestation_value_strict_numerics_slsa_bounds_and_dsse_base64() {
   for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
     assert!(matches!(AttestationValue::try_from(bad), Err(IntegrityError::Serialization(_))));
     let v = AttestationValue::Float(bad);
-    assert!(serde_json::to_string(&v).is_err());
-    assert!(encode_postcard(&v).is_err());
-    assert!(serde_json::Value::try_from(v.clone()).is_err());
+    let json_ser_err = serde_json::to_string(&v).unwrap_err().to_string();
+    assert!(json_ser_err.contains("finite"), "expected non-finite float JSON serialize error, got: {json_ser_err}");
+    assert_eq!(encode_postcard(&v), Err(postcard::Error::SerdeSerCustom));
+    assert!(matches!(serde_json::Value::try_from(v.clone()), Err(IntegrityError::Serialization(ref msg)) if msg.contains("finite")));
     // Crafted raw postcard bytes for Float(bad): variant tag 4 + little-endian f64 bytes.
     let mut raw = vec![4u8];
     raw.extend_from_slice(&bad.to_le_bytes());
-    assert!(decode_postcard::<AttestationValue>(&raw).is_err());
+    assert_eq!(decode_postcard::<AttestationValue>(&raw), Err(postcard::Error::SerdeDeCustom));
   }
 
   // Int/Uint cross-equality and JSON conversion round-trip.
@@ -1038,7 +1034,8 @@ fn attestation_value_strict_numerics_slsa_bounds_and_dsse_base64() {
   for non_obj in
     [r#"{"buildType":"https://x/v1","externalParameters":null}"#, r#"{"buildType":"https://x/v1","externalParameters":[1,2]}"#, r#"{"buildType":"https://x/v1","externalParameters":"str"}"#]
   {
-    assert!(serde_json::from_str::<SlsaBuildDefinition>(non_obj).is_err());
+    let err = serde_json::from_str::<SlsaBuildDefinition>(non_obj).unwrap_err().to_string();
+    assert!(err.contains("invalid type"), "expected JSON type error for {non_obj}, got: {err}");
   }
 
   // 3. SLSA external_parameters & internal_parameters bounds (entries, keys, depth, byte budget, non-finite float).

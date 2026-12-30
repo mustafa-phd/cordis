@@ -1,6 +1,3 @@
-#![forbid(unsafe_code)]
-#![cfg(feature = "ledger")]
-
 use std::fs;
 use std::hint::black_box;
 use std::sync::Arc;
@@ -14,9 +11,8 @@ use cordis_integrity::{
   verify_consistency, verify_inclusion,
 };
 
-#[path = "../../../tests/common_temp_dir.rs"]
-mod common_temp_dir;
-use common_temp_dir::TempDir;
+use crate::common::sample_ledger_entries;
+use crate::common_temp_dir::TempDir;
 
 fn tile_hashes() -> Vec<Blake3Hash> {
   (0..TILE_WIDTH as u64).map(|i| blake3_hash(&i.to_le_bytes())).collect()
@@ -518,6 +514,7 @@ fn format_tile_path_and_posix_store_reject_traversal_and_invalid_segments() {
   assert_eq!(format_tile_path("v1/log/", 0, 0, 5).unwrap(), "v1/log/tile/0/000.p/5");
 }
 
+#[derive(Clone, Copy)]
 enum PromotionMode {
   Shared,
   DedicatedPerThread,
@@ -678,7 +675,7 @@ fn posix_tile_store_temp_file_already_exists_retries_without_deleting_colliding_
   const CHILD_ENV: &str = "CORDIS_INTEGRITY_TEMP_SEQ_CHILD";
   if std::env::var_os(CHILD_ENV).is_none() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .args(["--exact", "posix_tile_store_temp_file_already_exists_retries_without_deleting_colliding_file", "--nocapture"])
+      .args(["--exact", "tile_store::posix_tile_store_temp_file_already_exists_retries_without_deleting_colliding_file", "--nocapture"])
       .env(CHILD_ENV, "1")
       .output()
       .unwrap();
@@ -1354,11 +1351,6 @@ fn posix_tile_store_write_tiles_cleans_all_staged_temps_on_errors() {
   }
 }
 
-fn sample_ledger_entries(count: usize) -> Vec<LedgerEntry> {
-  let mut ledger = IntegrityLedger::with_limits(LedgerLimits { max_entries: count.max(1), ..LedgerLimits::default() });
-  (0..count as u64).map(|i| ledger.append(format!("entry-{i}"), blake3_hash(&i.to_le_bytes())).unwrap().clone()).collect()
-}
-
 #[test]
 fn c2sp_data_tile_path_formatting_and_validation() {
   for (pfx, idx, w, expected) in [
@@ -1650,7 +1642,7 @@ fn run_tile_mp_workers(dir: &std::path::Path, prefix: &str, mode: &str, specs: &
   let (mut children, mut stdins, mut stdouts) = (Vec::new(), Vec::new(), Vec::new());
   for &(fork, width) in specs {
     let mut child = Command::new(&exe)
-      .args(["--exact", "posix_tile_store_multiprocess_worker", "--ignored", "--nocapture"])
+      .args(["--exact", "tile_store::posix_tile_store_multiprocess_worker", "--ignored", "--nocapture"])
       .env("CORDIS_TILE_MP_DIR", dir)
       .env("CORDIS_TILE_MP_PREFIX", prefix)
       .env("CORDIS_TILE_MP_MODE", mode)
@@ -2910,7 +2902,7 @@ fn posix_tile_store_write_lock_gen_failure_propagates_error_without_advancing_ge
 
   let exe = std::env::current_exe().unwrap();
   let output = std::process::Command::new("sh")
-    .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$1\" --exact posix_tile_store_write_lock_gen_failure_propagates_error_without_advancing_gen --nocapture", "--"])
+    .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$1\" --exact tile_store::posix_tile_store_write_lock_gen_failure_propagates_error_without_advancing_gen --nocapture", "--"])
     .arg(&exe)
     .env(CHILD_ENV, tmp.path())
     .output()
