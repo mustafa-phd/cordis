@@ -307,6 +307,7 @@ impl Fiber {
     }
   }
   pub fn restart(&self) -> Result<(), CoreError> {
+    self.ensure_derived_root_attached()?;
     let mut disp = false;
     self.poke_and_notify(|d| {
       disp = d.disposed;
@@ -590,6 +591,10 @@ impl Fiber {
     self.inner.root.runtime.wait_until(&self.inner.settle_notify, pred).await;
   }
   pub async fn await_active(&self) -> Result<(), CoreError> {
+    if self.is_derived_root_expired() {
+      self.mark_derived_root_disposed();
+      return Err(CoreError::Disposed);
+    }
     if (self.inner.state_bits.load(Ordering::Acquire) & 0x3f) == FiberState::Active as u8 {
       return Ok(());
     }
@@ -615,7 +620,8 @@ impl Fiber {
   }
   async fn execute_committed_apply(&self, run_ctx: Context, config: AnyArc, runtime: Option<Arc<ComponentRuntime>>) {
     let Some(rt) = runtime else {
-      return self.notify_provisions_if(self.set_state_locked(&mut write(&self.inner.data), FiberState::Active));
+      let notify = self.set_state_locked(&mut write(&self.inner.data), FiberState::Active);
+      return self.notify_provisions_if(notify);
     };
     let run_gen = run_ctx.generation();
     let res = match &rt.executor {
@@ -784,6 +790,9 @@ impl Fiber {
     )
   }
   pub fn update(&self, config: AnyArc) -> BoxFuture<'static, Result<(), CoreError>> {
+    if self.ensure_derived_root_attached().is_err() {
+      return Box::pin(ready(Err(CoreError::Disposed)));
+    }
     let ((tx, rx), mut disposed, mut superseded) = (oneshot::channel(), false, None);
     self.poke_and_notify(|d| {
       disposed = d.disposed;

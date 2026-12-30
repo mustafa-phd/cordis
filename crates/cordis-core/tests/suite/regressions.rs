@@ -154,6 +154,98 @@ async fn unattached_derived_root_expires_on_root_dispose_and_rejects_registratio
 }
 
 #[tokio::test]
+async fn unattached_derived_root_lifecycle_methods_reject_after_root_dispose_and_restart() {
+  // 1. After root.fiber().dispose().await: each lifecycle method must reject a fresh
+  //    unattached derived root (both with_child_scope and isolate) with CoreError::Disposed.
+  {
+    let root = Context::new();
+    let scope_await = root.with_child_scope();
+    let scope_restart = root.with_child_scope();
+    let scope_update = root.with_child_scope();
+    let iso_await = root.isolate::<RegSvc>(Some(RealmId::new()));
+    let iso_restart = root.isolate::<RegSvc>(Some(RealmId::new()));
+    let iso_update = root.isolate::<RegSvc>(Some(RealmId::new()));
+
+    root.fiber().dispose().await.unwrap();
+
+    for ctx in [&scope_await, &iso_await] {
+      assert!(matches!(ctx.fiber().await_active().await, Err(CoreError::Disposed)));
+      assert!(ctx.fiber().is_disposed());
+      assert_eq!(ctx.fiber().state(), FiberState::Disposed);
+    }
+    for ctx in [&scope_restart, &iso_restart] {
+      assert!(matches!(ctx.fiber().restart(), Err(CoreError::Disposed)));
+      assert!(ctx.fiber().is_disposed());
+      assert_eq!(ctx.fiber().state(), FiberState::Disposed);
+    }
+    for ctx in [&scope_update, &iso_update] {
+      assert!(matches!(ctx.fiber().update(Arc::new(42u32)).await, Err(CoreError::Disposed)));
+      assert!(ctx.fiber().is_disposed());
+      assert_eq!(ctx.fiber().state(), FiberState::Disposed);
+    }
+  }
+
+  // 2. After root.fiber().restart() + settle: each lifecycle method must reject a fresh
+  //    unattached derived root (both with_child_scope and isolate) with CoreError::Disposed.
+  {
+    let root = Context::new();
+    let scope_await = root.with_child_scope();
+    let scope_restart = root.with_child_scope();
+    let scope_update = root.with_child_scope();
+    let iso_await = root.isolate::<RegSvc>(Some(RealmId::new()));
+    let iso_restart = root.isolate::<RegSvc>(Some(RealmId::new()));
+    let iso_update = root.isolate::<RegSvc>(Some(RealmId::new()));
+
+    root.fiber().restart().unwrap();
+    root.fiber().settle().await;
+
+    for ctx in [&scope_await, &iso_await] {
+      assert!(matches!(ctx.fiber().await_active().await, Err(CoreError::Disposed)));
+      assert!(ctx.fiber().is_disposed());
+      assert_eq!(ctx.fiber().state(), FiberState::Disposed);
+    }
+    for ctx in [&scope_restart, &iso_restart] {
+      assert!(matches!(ctx.fiber().restart(), Err(CoreError::Disposed)));
+      assert!(ctx.fiber().is_disposed());
+      assert_eq!(ctx.fiber().state(), FiberState::Disposed);
+    }
+    for ctx in [&scope_update, &iso_update] {
+      assert!(matches!(ctx.fiber().update(Arc::new(99u32)).await, Err(CoreError::Disposed)));
+      assert!(ctx.fiber().is_disposed());
+      assert_eq!(ctx.fiber().state(), FiberState::Disposed);
+    }
+  }
+
+  // 3. Live unattached derived roots succeed on await_active, restart, and update,
+  //    and subsequently dispose cleanly when root disposes.
+  {
+    let root = Context::new();
+    let live_scope = root.with_child_scope();
+    let live_iso = root.isolate::<RegSvc>(Some(RealmId::new()));
+
+    for ctx in [&live_scope, &live_iso] {
+      ctx.fiber().await_active().await.unwrap();
+      ctx.fiber().restart().unwrap();
+      ctx.fiber().await_active().await.unwrap();
+      ctx.fiber().update(Arc::new(123u32)).await.unwrap();
+      assert_eq!(ctx.fiber().config().downcast_ref::<u32>(), Some(&123u32));
+      assert!(!ctx.fiber().is_disposed());
+      assert_eq!(ctx.fiber().state(), FiberState::Active);
+    }
+
+    root.fiber().dispose().await.unwrap();
+
+    for ctx in [&live_scope, &live_iso] {
+      assert!(ctx.fiber().is_disposed());
+      assert_eq!(ctx.fiber().state(), FiberState::Disposed);
+      assert!(matches!(ctx.fiber().await_active().await, Err(CoreError::Disposed)));
+      assert!(matches!(ctx.fiber().restart(), Err(CoreError::Disposed)));
+      assert!(matches!(ctx.fiber().update(Arc::new(456u32)).await, Err(CoreError::Disposed)));
+    }
+  }
+}
+
+#[tokio::test]
 async fn unused_derived_root_contexts_do_not_leak_and_explicit_dispose_is_isolated() {
   let root = Context::new();
   for i in 0..2_000u32 {
