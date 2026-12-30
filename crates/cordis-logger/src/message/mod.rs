@@ -8,7 +8,7 @@ use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError};
 use serde::Serialize;
 
 use crate::level::LoggerType;
-use crate::trace::{MAX_SPAN_CHAIN_DEPTH, SpanContext, SpanFieldsArc};
+use crate::trace::{MAX_SPAN_CHAIN_DEPTH, SpanContext, SpanFieldsArc, TraceState};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum LogValue {
@@ -120,7 +120,7 @@ pub const MAX_LOG_TOTAL_BYTES: usize = 64 * 1024;
 
 const LOG_VALUE_BASE_BYTES: usize = size_of::<LogValue>();
 const LOG_ENTRY_BASE_BYTES: usize = size_of::<(String, LogValue)>();
-const MESSAGE_FIELDS: &[&str] = &["sn", "ts", "name", "type", "level", "args", "bindings", "trace_id", "span_id", "trace_flags", "span_name", "span_names"];
+const MESSAGE_FIELDS: &[&str] = &["sn", "ts", "name", "type", "level", "args", "bindings", "trace_id", "span_id", "parent_span_id", "trace_flags", "span_name", "span_names", "tracestate"];
 
 #[inline]
 fn clamp_string_in_place(s: &mut String, max_bytes: usize) {
@@ -476,8 +476,10 @@ pub struct Message {
   pub bindings: Bindings,
   pub trace_id: Option<[u8; 16]>,
   pub span_id: Option<[u8; 8]>,
+  pub parent_span_id: Option<[u8; 8]>,
   pub trace_flags: u8,
   pub span_name: Option<Arc<str>>,
+  pub tracestate: Option<Arc<TraceState>>,
 }
 impl PartialEq for Message {
   fn eq(&self, other: &Self) -> bool {
@@ -490,13 +492,15 @@ impl PartialEq for Message {
       && self.bindings == other.bindings
       && self.trace_id == other.trace_id
       && self.span_id == other.span_id
+      && self.parent_span_id == other.parent_span_id
       && self.trace_flags == other.trace_flags
       && self.span_name == other.span_name
+      && self.tracestate == other.tracestate
       && self.bindings.span_names == other.bindings.span_names
   }
 }
 #[derive(Serialize)]
-struct MessageWire<N, A, B, SN, SNS> {
+struct MessageWire<N, A, B, SN, SNS, TS> {
   sn: u64,
   ts: u64,
   name: N,
@@ -507,9 +511,11 @@ struct MessageWire<N, A, B, SN, SNS> {
   bindings: B,
   trace_id: Option<[u8; 16]>,
   span_id: Option<[u8; 8]>,
+  parent_span_id: Option<[u8; 8]>,
   trace_flags: u8,
   span_name: SN,
   span_names: SNS,
+  tracestate: TS,
 }
 impl Serialize for Message {
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -523,9 +529,11 @@ impl Serialize for Message {
       bindings: &self.bindings,
       trace_id: self.trace_id,
       span_id: self.span_id,
+      parent_span_id: self.parent_span_id,
       trace_flags: self.trace_flags,
       span_name: &self.span_name,
       span_names: &self.bindings.span_names,
+      tracestate: &self.tracestate,
     }
     .serialize(serializer)
   }
@@ -537,7 +545,7 @@ impl Message {
   }
   #[inline]
   pub(crate) fn valid_span_context(&self) -> Option<SpanContext> {
-    let ctx = SpanContext::new(self.trace_id?, self.span_id?, self.trace_flags);
+    let ctx = SpanContext::new(self.trace_id?, self.span_id?, self.trace_flags).with_parent_span_id(self.parent_span_id);
     ctx.is_valid().then_some(ctx)
   }
   pub(crate) fn approx_bytes(&self) -> usize {
@@ -546,6 +554,7 @@ impl Message {
     size_of::<Self>()
       .saturating_add(self.name.len())
       .saturating_add(self.span_name.as_deref().map_or(0, str::len))
+      .saturating_add(self.tracestate.as_deref().map_or(0, TraceState::approx_bytes))
       .saturating_add(span_names_bytes)
       .saturating_add(args_bytes)
       .saturating_add(self.bindings.approx_bytes())

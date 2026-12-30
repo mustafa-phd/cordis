@@ -12,7 +12,7 @@ use super::{
   MAX_LOG_VALUE_DEPTH, MESSAGE_FIELDS, Message,
 };
 use crate::level::LoggerType;
-use crate::trace::{MAX_SPAN_CHAIN_DEPTH, MAX_SPAN_NAME_BYTES};
+use crate::trace::{MAX_SPAN_CHAIN_DEPTH, MAX_SPAN_NAME_BYTES, TraceState};
 
 struct LoggerDecodeState {
   depth: DepthState,
@@ -256,11 +256,15 @@ struct MessageWireDe {
   #[serde(default)]
   span_id: Option<[u8; 8]>,
   #[serde(default)]
+  parent_span_id: Option<[u8; 8]>,
+  #[serde(default)]
   trace_flags: u8,
   #[serde(default)]
   span_name: Option<BoundedName>,
   #[serde(default)]
   span_names: Option<BoundedSpanNames>,
+  #[serde(default)]
+  tracestate: Option<TraceState>,
 }
 
 impl From<MessageWireDe> for Message {
@@ -276,8 +280,10 @@ impl From<MessageWireDe> for Message {
       bindings: w.bindings.0,
       trace_id: w.trace_id,
       span_id: w.span_id,
+      parent_span_id: w.parent_span_id,
       trace_flags: w.trace_flags,
       span_name: w.span_name.map(|s| s.0),
+      tracestate: w.tracestate.filter(|ts| !ts.is_empty()).map(Arc::new),
     }
   }
 }

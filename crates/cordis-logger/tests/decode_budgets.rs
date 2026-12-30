@@ -21,9 +21,11 @@ struct RawMessageWireMap {
   bindings: BTreeMap<String, LogValue>,
   trace_id: Option<[u8; 16]>,
   span_id: Option<[u8; 8]>,
+  parent_span_id: Option<[u8; 8]>,
   trace_flags: u8,
   span_name: Option<String>,
   span_names: Option<Vec<String>>,
+  tracestate: Option<String>,
 }
 
 fn base_wire_map() -> RawMessageWireMap {
@@ -37,9 +39,11 @@ fn base_wire_map() -> RawMessageWireMap {
     bindings: BTreeMap::new(),
     trace_id: None,
     span_id: None,
+    parent_span_id: None,
     trace_flags: 0,
     span_name: None,
     span_names: None,
+    tracestate: None,
   }
 }
 
@@ -174,8 +178,10 @@ fn message_streaming_budgets_and_amplification_rejection() {
     bindings: Bindings::from(BTreeMap::from([("env".into(), LogValue::from("prod")), ("req".into(), LogValue::Uint(99))])),
     trace_id: Some([1u8; 16]),
     span_id: Some([2u8; 8]),
+    parent_span_id: Some([3u8; 8]),
     trace_flags: 1,
     span_name: Some(Arc::from("http:req")),
+    tracestate: None,
   };
   let pc = valid.to_postcard().unwrap();
   assert_eq!(Message::from_postcard(&pc).unwrap(), valid);
@@ -307,8 +313,10 @@ fn postcard_framed_record_roundtrip_and_exact_max_bytes_boundary() {
     bindings: Bindings::from(BTreeMap::from([("a".into(), LogValue::Uint(1)), ("b".into(), LogValue::Uint(2)), ("c".into(), LogValue::Uint(3))])),
     trace_id: None,
     span_id: None,
+    parent_span_id: None,
     trace_flags: 0,
     span_name: None,
+    tracestate: None,
   };
   let opts = FormatOptions { format: OutputFormat::Postcard, ..FormatOptions::default() };
   let raw_payload = msg.to_postcard().unwrap();
