@@ -8,7 +8,7 @@ use arc_swap::ArcSwapOption;
 use cordis_core::lock::lock;
 
 use super::{MAX_SPAN_CHAIN_DEPTH, MAX_SPAN_FIELDS, TraceState};
-use crate::message::{LogValue, MAX_LOG_TOTAL_BYTES, MergedLayersIter, approx_entries_bytes, clamp_entries_into, clamp_entries_into_sorted};
+use crate::message::{LogValue, MAX_LOG_TOTAL_BYTES, MergedLayersIter, approx_entries_bytes, clamp_entries_into_sorted};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::message::{MAX_TLS_POOL_BINDING_BYTES, MAX_TLS_POOL_BINDING_ENTRIES};
 
@@ -189,7 +189,7 @@ impl SpanMeta {
     let mut rem_bytes = MAX_LOG_TOTAL_BYTES.saturating_sub(base_bytes).saturating_sub(state.approx_bytes);
     let max_entries = MAX_SPAN_FIELDS.saturating_sub(base_total);
     let DynamicEntries { entries, approx_bytes } = &mut *state;
-    let changed = clamp_entries_into_sorted(entries, iter, max_entries, &mut rem_bytes, approx_bytes);
+    let changed = clamp_entries_into_sorted(entries, iter, max_entries, &mut rem_bytes, Some(approx_bytes));
     if changed && !entries.is_empty() {
       dyn_fields.dirty.store(true, Ordering::Release);
     }
@@ -203,11 +203,10 @@ pub(super) fn build_span_fields<K: Into<String>>(parent: Option<&SpanFieldsArc>,
     return parent.cloned();
   }
   let mut items = Vec::new();
-  clamp_entries_into(&mut items, extra, MAX_SPAN_FIELDS - parent_total, &mut rem_bytes);
+  clamp_entries_into_sorted(&mut items, extra, MAX_SPAN_FIELDS - parent_total, &mut rem_bytes, None);
   if items.is_empty() {
     return parent.cloned();
   }
-  items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
   let entries = items.into_boxed_slice();
   let approx_bytes = parent_bytes.saturating_add(approx_entries_bytes(&entries));
   Some(Arc::new(SpanFieldNode { parent: parent.cloned(), total_entries: parent_total + entries.len(), entries, depth: (parent_depth + 1) as u8, approx_bytes }))

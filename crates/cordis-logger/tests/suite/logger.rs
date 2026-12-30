@@ -4458,7 +4458,7 @@ fn serde_codecs_wire_compat_depth_limits_and_non_finite_rejection() {
 }
 
 fn service_default_buffered() -> LoggerService {
-  let svc = LoggerService::new();
+  let svc = LoggerService::with_buffer_capacity(1000);
   if let Some(id) = svc.console_exporter_id() {
     svc.remove_exporter(id);
   }

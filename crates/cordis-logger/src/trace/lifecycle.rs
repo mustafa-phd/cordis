@@ -5,6 +5,8 @@ use std::sync::{
   atomic::{AtomicU64, Ordering},
 };
 
+use arc_swap::ArcSwapOption;
+
 use super::context::SpanContext;
 use super::fields::SpanMeta;
 use crate::service::Logger;
@@ -85,7 +87,7 @@ thread_local! {
 pub(super) struct SpanLifecycle {
   pub(super) logger: Logger,
   pub(super) context: SpanContext,
-  pub(super) meta: Option<Arc<SpanMeta>>,
+  pub(super) meta: ArcSwapOption<SpanMeta>,
   pub(super) events: SpanEvents,
   pub(super) created_at: MonotonicTime,
   pub(super) busy_ns: AtomicU64,
@@ -107,7 +109,8 @@ impl SpanLifecycle {
       return;
     }
     let _reset = Reset;
-    self.logger.emit_span_event(self.context, self.meta.as_deref(), event, timing);
+    let meta = self.meta.load();
+    self.logger.emit_span_event(self.context, meta.as_deref(), event, timing);
   }
 }
 impl Drop for SpanLifecycle {

@@ -22,6 +22,7 @@ pub(super) const SEQ_BATCH: u64 = 64;
 pub(super) const CACHE_EPOCH_MASK: u64 = (1u64 << 47) - 1;
 pub(super) const GATE_HAS_TARGETS: u64 = 1 << 8;
 pub(super) const GATE_SINGLE_STATIC: u64 = 1 << 9;
+pub(super) const GATE_SINGLE_FALLBACK: u64 = 1 << 10;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct LocalPool {
@@ -205,8 +206,16 @@ pub(super) fn compute_gate(snap: &DispatchSnapshot) -> (u8, u64) {
     }
   });
   let max_p1 = max_lvl.wrapping_add(1);
-  let single = !snap.buffer_enabled && matches!(snap.exporters.as_slice(), [(_, _, _, LevelRule::Static(_), _)]);
-  (max_p1, ((snap.epoch & CACHE_EPOCH_MASK) << 16) | if has_targets { GATE_HAS_TARGETS } else { 0 } | if single { GATE_SINGLE_STATIC } else { 0 } | u64::from(max_p1))
+  let single_flags = if snap.buffer_enabled {
+    0
+  } else {
+    match snap.exporters.as_slice() {
+      [(_, _, _, LevelRule::Static(_), _)] => GATE_SINGLE_STATIC,
+      [(_, _, _, LevelRule::Fallback, _)] if !has_targets => GATE_SINGLE_FALLBACK,
+      _ => 0,
+    }
+  };
+  (max_p1, ((snap.epoch & CACHE_EPOCH_MASK) << 16) | if has_targets { GATE_HAS_TARGETS } else { 0 } | single_flags | u64::from(max_p1))
 }
 
 pub(super) struct RingBuffer {

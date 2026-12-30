@@ -186,24 +186,8 @@ fn clamp_log_value(val: LogValue, depth: usize, budget: &mut usize) -> LogValue 
   }
 }
 
-pub(crate) fn clamp_entries_into<K: Into<String>>(dst: &mut Vec<(String, LogValue)>, extra: impl IntoIterator<Item = (K, LogValue)>, max_entries: usize, budget: &mut usize) {
-  for (k, v) in extra {
-    let key = k.into();
-    if key.len() > MAX_LOG_KEY_BYTES {
-      continue;
-    }
-    if let Some(ex) = dst.iter_mut().find(|(ek, _)| *ek == key) {
-      *budget = budget.saturating_add(approx_log_value_bytes(&ex.1, 0)).min(MAX_LOG_TOTAL_BYTES);
-      ex.1 = clamp_log_value(v, 0, budget);
-    } else if dst.len() < max_entries && *budget >= LOG_ENTRY_BASE_BYTES.saturating_add(key.len()) {
-      *budget = budget.saturating_sub(size_of::<String>().saturating_add(key.len()));
-      dst.push((key, clamp_log_value(v, 0, budget)));
-    }
-  }
-}
-
 pub(crate) fn clamp_entries_into_sorted<K: Into<String>>(
-  dst: &mut Vec<(String, LogValue)>, extra: impl IntoIterator<Item = (K, LogValue)>, max_entries: usize, budget: &mut usize, approx_bytes: &mut usize,
+  dst: &mut Vec<(String, LogValue)>, extra: impl IntoIterator<Item = (K, LogValue)>, max_entries: usize, budget: &mut usize, mut approx_bytes: Option<&mut usize>,
 ) -> bool {
   let mut changed = false;
   for (k, v) in extra {
@@ -211,35 +195,32 @@ pub(crate) fn clamp_entries_into_sorted<K: Into<String>>(
     if key.len() > MAX_LOG_KEY_BYTES {
       continue;
     }
-    if dst.last().is_none_or(|(ek, _)| ek.as_str() < key.as_str()) {
-      if dst.len() < max_entries && *budget >= LOG_ENTRY_BASE_BYTES.saturating_add(key.len()) {
-        *budget = budget.saturating_sub(size_of::<String>().saturating_add(key.len()));
-        let entry = (key, clamp_log_value(v, 0, budget));
-        *approx_bytes = approx_bytes.saturating_add(approx_entry_bytes(&entry));
-        dst.push(entry);
-        changed = true;
-      }
-      continue;
-    }
-    match dst.binary_search_by(|(ek, _)| ek.as_str().cmp(key.as_str())) {
+    let pos = if dst.last().is_none_or(|(ek, _)| ek.as_str() < key.as_str()) { Err(dst.len()) } else { dst.binary_search_by(|(ek, _)| ek.as_str().cmp(key.as_str())) };
+    match pos {
       Ok(idx) => {
         let old_val_bytes = approx_log_value_bytes(&dst[idx].1, 0);
         *budget = budget.saturating_add(old_val_bytes).min(MAX_LOG_TOTAL_BYTES);
         let new_val = clamp_log_value(v, 0, budget);
-        let new_val_bytes = approx_log_value_bytes(&new_val, 0);
-        *approx_bytes = approx_bytes.saturating_sub(old_val_bytes).saturating_add(new_val_bytes);
+        if let Some(ab) = approx_bytes.as_deref_mut() {
+          *ab = ab.saturating_sub(old_val_bytes).saturating_add(approx_log_value_bytes(&new_val, 0));
+        }
         dst[idx].1 = new_val;
         changed = true;
       }
-      Err(idx) => {
-        if dst.len() < max_entries && *budget >= LOG_ENTRY_BASE_BYTES.saturating_add(key.len()) {
-          *budget = budget.saturating_sub(size_of::<String>().saturating_add(key.len()));
-          let entry = (key, clamp_log_value(v, 0, budget));
-          *approx_bytes = approx_bytes.saturating_add(approx_entry_bytes(&entry));
-          dst.insert(idx, entry);
-          changed = true;
+      Err(idx) if dst.len() < max_entries && *budget >= LOG_ENTRY_BASE_BYTES.saturating_add(key.len()) => {
+        *budget = budget.saturating_sub(size_of::<String>().saturating_add(key.len()));
+        let entry = (key, clamp_log_value(v, 0, budget));
+        if let Some(ab) = approx_bytes.as_deref_mut() {
+          *ab = ab.saturating_add(approx_entry_bytes(&entry));
         }
+        if idx == dst.len() {
+          dst.push(entry);
+        } else {
+          dst.insert(idx, entry);
+        }
+        changed = true;
       }
+      Err(_) => {}
     }
   }
   changed
@@ -342,10 +323,7 @@ impl Bindings {
   pub(crate) fn fill_flat_overlay<K: Into<String>>(&mut self, span: Option<&SpanFieldsArc>, parent: Option<&Arc<FlatBindings>>, extra: impl IntoIterator<Item = (K, LogValue)>) {
     self.overlay.clear();
     let mut budget = MAX_LOG_TOTAL_BYTES;
-    clamp_entries_into(&mut self.overlay, extra, MAX_LOG_BINDINGS, &mut budget);
-    if self.overlay.len() >= 2 {
-      self.overlay.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    }
+    clamp_entries_into_sorted(&mut self.overlay, extra, MAX_LOG_BINDINGS, &mut budget, None);
     self.set_or_clear_flat_parents(span, parent);
   }
   pub(crate) fn approx_bytes(&self) -> usize {
