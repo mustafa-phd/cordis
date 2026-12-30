@@ -3,8 +3,9 @@ use crate::{
   html::{Attrs, Html, document, fragment, h, raw},
   http::{ascii_lower_stack, format_link_header},
   response::{AbortSignal, ErrorMode, RenderOptions, ResponseMeta, await_timeout},
+  sanitize::sanitize_precedence,
 };
-use cordis_integrity::InlineMap;
+use cordis_integrity::{Blake3Hasher, InlineMap, blake3_hash};
 use futures_util::future::{BoxFuture, join_all};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, future::Future, hash::Hash, prelude::v1::*, sync::Arc};
@@ -21,6 +22,7 @@ pub(crate) enum HeadKey {
   Stylesheet(Cow<'static, str>),
   ModulePreload(Cow<'static, str>),
   Preload(Box<(Option<Cow<'static, str>>, Cow<'static, str>)>),
+  Style(Cow<'static, str>),
 }
 impl HeadKey {
   pub(crate) fn is_normalized(&self) -> bool {
@@ -28,6 +30,7 @@ impl HeadKey {
     match self {
       Self::MetaName(s) | Self::MetaProp(s) | Self::MetaHttpEquiv(s) => is_lower(s),
       Self::Preload(p) => p.0.as_deref().is_none_or(is_lower),
+      Self::Style(k) => !k.is_empty(),
       Self::Title | Self::Charset | Self::Canonical | Self::Stylesheet(_) | Self::ModulePreload(_) => true,
     }
   }
@@ -49,10 +52,95 @@ fn extract_link_attrs(attrs: &Attrs) -> (LinkAttr<'_>, LinkAttr<'_>, LinkAttr<'_
   }
   (rel, href, as_val, co)
 }
-fn head_key(node: &Html) -> Option<HeadKey> {
+fn encode_short_hex(bytes: &[u8; 32]) -> String {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  let mut out = String::with_capacity(24);
+  for &b in &bytes[..12] {
+    out.push(HEX[(b >> 4) as usize] as char);
+    out.push(HEX[(b & 0x0f) as usize] as char);
+  }
+  out
+}
+fn style_content_hash(children: &[Html]) -> Option<String> {
+  if let [Html::Raw(s) | Html::Text(s)] = children {
+    return Some(encode_short_hex(blake3_hash(s.as_bytes()).as_bytes()));
+  }
+  if let [Html::TypedChunk(c)] = children {
+    return Some(encode_short_hex(blake3_hash(c.as_str().as_bytes()).as_bytes()));
+  }
+  let mut hasher = Blake3Hasher::new();
+  let mut stack: Vec<&Html> = children.iter().rev().collect();
+  while let Some(node) = stack.pop() {
+    match node {
+      Html::Raw(s) | Html::Text(s) => {
+        hasher.update(s.as_bytes());
+      }
+      Html::TypedChunk(c) => {
+        hasher.update(c.as_str().as_bytes());
+      }
+      Html::Fragment(v) => stack.extend(v.iter().rev()),
+      Html::Empty => {}
+      _ => return None,
+    }
+  }
+  Some(encode_short_hex(hasher.finalize().as_bytes()))
+}
+fn extract_style_key(attrs: &Attrs, children: &[Html]) -> Option<(Cow<'static, str>, bool)> {
+  let mut href = None;
+  for (k, v) in attrs {
+    if k.len() == 14 && k.eq_ignore_ascii_case("data-cordis-sk") && !v.is_empty() {
+      return Some((v.clone(), true));
+    }
+    if href.is_none() && k.len() == 4 && k.eq_ignore_ascii_case("href") && !v.is_empty() {
+      href = Some(v);
+    }
+  }
+  if let Some(h) = href {
+    return Some((h.clone(), false));
+  }
+  style_content_hash(children).map(|h| (Cow::Owned(h), false))
+}
+fn precedence_bucket(node: &Html) -> Option<Cow<'static, str>> {
   let Html::Element(tag, attrs, _) = node else { return None };
+  let is_style = tag.len() == 5 && tag.eq_ignore_ascii_case("style");
+  let is_link = !is_style && tag.len() == 4 && tag.eq_ignore_ascii_case("link");
+  if !is_style && !is_link {
+    return None;
+  }
+  let (mut is_sheet, mut prec) = (is_style, None);
+  for (k, v) in attrs {
+    if is_link && !is_sheet && k.len() == 3 && k.eq_ignore_ascii_case("rel") {
+      is_sheet = v.eq_ignore_ascii_case("stylesheet");
+    } else if (k.len() == 13 && k.eq_ignore_ascii_case("data-cordis-p")) || (prec.is_none() && k.len() == 10 && k.eq_ignore_ascii_case("precedence")) {
+      prec = Some(v);
+    }
+  }
+  if !is_sheet {
+    return None;
+  }
+  let raw = prec?;
+  let clean = sanitize_precedence(raw)?;
+  Some(if clean.len() == raw.len() { cow_lower(raw.clone()) } else { Cow::Owned(clean.to_ascii_lowercase()) })
+}
+fn precedence_rank(bucket: &str) -> u8 {
+  match bucket {
+    "reset" => 0,
+    "base" => 1,
+    "low" => 2,
+    "default" => 3,
+    "medium" => 4,
+    "components" => 5,
+    "utilities" => 6,
+    "overrides" => 8,
+    "high" => 9,
+    _ => 7,
+  }
+}
+fn head_key(node: &Html) -> Option<HeadKey> {
+  let Html::Element(tag, attrs, children) = node else { return None };
   match tag.len() {
     5 if tag.eq_ignore_ascii_case("title") => Some(HeadKey::Title),
+    5 if tag.eq_ignore_ascii_case("style") => extract_style_key(attrs, children).map(|(k, _)| HeadKey::Style(k)),
     4 if tag.eq_ignore_ascii_case("meta") => {
       let (mut name, mut prop, mut he) = (None, None, None);
       for (k, v) in attrs {
@@ -180,6 +268,7 @@ pub(crate) struct HeadCollector {
   nodes: Vec<Html>,
   keys: Option<Box<InlineMap<HeadKey, usize>>>,
   root_attrs: [AttrCollector; 2],
+  has_precedence: bool,
 }
 impl Extend<Html> for HeadCollector {
   fn extend<I: IntoIterator<Item = Html>>(&mut self, items: I) {
@@ -202,14 +291,31 @@ impl HeadCollector {
       Html::BodyAttrs(a) => self.root_attrs[1].extend_capped(std::mem::take(a), DEFAULT_MAX_HEAD_ELEMENTS),
       Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => stack.extend(std::mem::take(v).into_iter().rev().map(|c| (depth + 1, c))),
       Html::Empty | Html::Fragment(_) | Html::Head(_) => {}
-      other if self.nodes.len() < DEFAULT_MAX_HEAD_ELEMENTS && head_key(other).is_none_or(|k| self.keys.get_or_insert_with(Default::default).insert_if_absent(k, self.nodes.len())) => {
-        self.nodes.push(n);
+      other if self.nodes.len() < DEFAULT_MAX_HEAD_ELEMENTS => {
+        let key = head_key(other);
+        let style_key = match &key {
+          Some(HeadKey::Style(k)) => Some(k.clone()),
+          _ => None,
+        };
+        if key.is_none_or(|k| self.keys.get_or_insert_with(Default::default).insert_if_absent(k, self.nodes.len())) {
+          if let Some(sk) = style_key
+            && let Html::Element(_, attrs, _) = &mut n
+            && !attrs.iter().any(|(k, _)| k.len() == 14 && k.eq_ignore_ascii_case("data-cordis-sk"))
+          {
+            attrs.push((Cow::Borrowed("data-cordis-sk"), sk));
+          }
+          if !self.has_precedence && precedence_bucket(&n).is_some() {
+            self.has_precedence = true;
+          }
+          self.nodes.push(n);
+        }
       }
       _ => {}
     }
   }
   pub(crate) fn finish(&mut self, seen: Option<&mut HeadKeySet>) -> (Vec<Html>, [AttrCollector; 2]) {
     let mut nodes = std::mem::take(&mut self.nodes);
+    let has_prec = std::mem::take(&mut self.has_precedence);
     if let Some(seen) = seen
       && let Some(map) = self.keys.take()
     {
@@ -223,6 +329,29 @@ impl HeadCollector {
         let mut it = drop_idx.into_iter();
         nodes.retain(|_| !it.next().unwrap_or(false));
       }
+    }
+    if has_prec && nodes.len() > 1 {
+      let mut plain = Vec::with_capacity(nodes.len());
+      let mut buckets: InlineMap<Cow<'static, str>, Vec<Html>> = InlineMap::new();
+      for node in nodes {
+        if let Some(b) = precedence_bucket(&node) {
+          if let Some(list) = buckets.get_mut(&b) {
+            list.push(node);
+          } else {
+            buckets.insert(b, vec![node]);
+          }
+        } else {
+          plain.push(node);
+        }
+      }
+      if !buckets.is_empty() {
+        let mut ordered: Vec<(Cow<'static, str>, Vec<Html>)> = buckets.into_iter().collect();
+        ordered.sort_by(|(a, _), (b, _)| precedence_rank(a).cmp(&precedence_rank(b)).then_with(|| a.cmp(b)));
+        for (_, group) in ordered {
+          plain.extend(group);
+        }
+      }
+      nodes = plain;
     }
     (nodes, std::mem::take(&mut self.root_attrs))
   }
@@ -313,9 +442,9 @@ impl RenderHead {
     let mut c = HeadCollector::default();
     c.extend([h("meta").attr("charset", "utf-8"), h("meta").attr("name", "viewport").attr("content", "width=device-width, initial-scale=1"), h("title").text(info.title.clone())]);
     c.extend(extra);
-    let [ha, ba] = c.root_attrs;
+    let (nodes, [ha, ba]) = c.finish(None);
     if ha.entries.is_empty() && ba.entries.is_empty() {
-      return document(lang, h("head").children(c.nodes), body);
+      return document(lang, h("head").children(nodes), body);
     }
     let mut html_merged = AttrCollector::default();
     html_merged.extend_capped([(Cow::Borrowed("lang"), Cow::Borrowed(lang))].into_iter().chain(ha.entries), DEFAULT_MAX_HEAD_ELEMENTS);
@@ -330,7 +459,7 @@ impl RenderHead {
         body = Html::Fragment(vec![Html::BodyAttrs(ba.entries), body]);
       }
     }
-    fragment([raw("<!doctype html>"), Html::Element("html", html_merged.entries, vec![h("head").children(c.nodes), body])])
+    fragment([raw("<!doctype html>"), Html::Element("html", html_merged.entries, vec![h("head").children(nodes), body])])
   }
   pub fn collect(&self, info: &PageInfo) -> Vec<Html> {
     let mut c = HeadCollector::default();
@@ -341,8 +470,9 @@ impl RenderHead {
         c.extend(f(info));
       }
     }
-    HeadCollector::push_root_attrs(&mut c.nodes, c.root_attrs);
-    c.nodes
+    let (mut nodes, root_attrs) = c.finish(None);
+    HeadCollector::push_root_attrs(&mut nodes, root_attrs);
+    nodes
   }
   pub async fn collect_async_with_options(&self, info: &PageInfo, opts: &RenderOptions) -> Result<Vec<Html>, SsrError> {
     let is_aborted = || opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted);
@@ -385,7 +515,8 @@ impl RenderHead {
         },
       }
     }
-    HeadCollector::push_root_attrs(&mut c.nodes, c.root_attrs);
-    Ok(c.nodes)
+    let (mut nodes, root_attrs) = c.finish(None);
+    HeadCollector::push_root_attrs(&mut nodes, root_attrs);
+    Ok(nodes)
   }
 }

@@ -7,11 +7,11 @@ pub(super) use modes::{BufferedWalk, OooWalk, TmplSink, WalkMode, WithTmpl, hois
 use super::{REC_WALK_DEPTH, limit_err};
 use crate::{
   error::SsrError,
-  escape::write_escaped_text,
+  escape::{write_attr, write_escaped_text},
   head::{AttrCollector, HeadCollector, HeadKeySet},
   html::{Attrs, ClientDirective, Html},
   http::is_same_origin_path,
-  sanitize::TagFlags,
+  sanitize::{TagFlags, sanitize_precedence},
   scan::Html5Scanner,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -297,6 +297,8 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
         let needs_nonce = nonce_ctx && !suppresses_nonce && flags.has(TagFlags::SCRIPT_OR_STYLE) && (attrs.is_empty() || !attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("nonce")));
         let auto_nonce = if WITH_OPTS && needs_nonce { self.nonce } else { None };
         let record_nonce = M::TRACK_NONCES && needs_nonce;
+        let is_style = flags.has(TagFlags::SCRIPT_OR_STYLE) && tag.eq_ignore_ascii_case("style");
+        let is_link = !is_style && flags.has(TagFlags::VOID) && tag.eq_ignore_ascii_case("link");
         let mut nonce_pos = None;
         let ok = self.tmpl.emit(self.out, Some((tag, flags, true)), false, |o, prefix_len| {
           let need = tag.len() + 2 + auto_nonce.map_or(0, |n| n.len() + 9) + if attrs.is_empty() { 0 } else { attrs.iter().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>() };
@@ -305,8 +307,29 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
           }
           o.push('<');
           o.push_str(tag);
-          attrs.iter().all(|(n, v)| write_one_elem_attr::<true>(n, v, o, prefix_len, self.budget))
-            && auto_nonce.is_none_or(|n| write_one_elem_attr::<true>("nonce", n, o, prefix_len, self.budget))
+          attrs.iter().all(|(n, v)| {
+            if is_style && n.len() == 14 && n.eq_ignore_ascii_case("data-cordis-sk") {
+              if v.is_empty() {
+                return true;
+              }
+              let min_end = prefix_len.saturating_add(o.len()).saturating_add(18).saturating_add(v.len());
+              if min_end > self.budget.limit && !self.budget.check_bytes(min_end) {
+                return false;
+              }
+              write_attr(o, "data-cordis-sk", v);
+              return prefix_len.saturating_add(o.len()) <= self.budget.limit || self.budget.check_bytes(prefix_len.saturating_add(o.len()));
+            }
+            if (is_style || is_link) && n.len() == 13 && n.eq_ignore_ascii_case("data-cordis-p") {
+              let Some(p) = sanitize_precedence(v) else { return true };
+              let min_end = prefix_len.saturating_add(o.len()).saturating_add(17).saturating_add(p.len());
+              if min_end > self.budget.limit && !self.budget.check_bytes(min_end) {
+                return false;
+              }
+              write_attr(o, "data-cordis-p", p);
+              return prefix_len.saturating_add(o.len()) <= self.budget.limit || self.budget.check_bytes(prefix_len.saturating_add(o.len()));
+            }
+            write_one_elem_attr::<true>(n, v, o, prefix_len, self.budget)
+          }) && auto_nonce.is_none_or(|n| write_one_elem_attr::<true>("nonce", n, o, prefix_len, self.budget))
             && {
               if record_nonce {
                 nonce_pos = Some(o.len());

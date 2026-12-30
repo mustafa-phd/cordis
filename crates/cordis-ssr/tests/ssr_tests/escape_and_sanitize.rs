@@ -1092,9 +1092,10 @@ fn head_element_security_allowlists_and_css_hardening() {
   ] {
     let el = HeadElement::Style(safe_css.to_owned());
     let expected = format!("<style>{safe_css}</style>");
+    let expected_hoisted = format!(r#"<style data-cordis-sk="{}">{safe_css}</style>"#, crate::expected_style_key(safe_css));
     assert!(is_safe_head_element(&el));
     assert_eq!((render_head_elements(std::slice::from_ref(&el)), render_sync(el.clone().into_html())), (expected.clone(), expected.clone()));
-    assert_eq!(render_sync(FragmentResponse { slot_id: 0, head: vec![el], body: FragmentBody::Text("ok".into()) }.into_html().expect("frag html")), format!("{expected}ok"));
+    assert_eq!(render_sync(FragmentResponse { slot_id: 0, head: vec![el], body: FragmentBody::Text("ok".into()) }.into_html().expect("frag html")), format!("{expected_hoisted}ok"));
   }
 
   // Meta & PropertyMeta allowlists

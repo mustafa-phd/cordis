@@ -48,7 +48,7 @@ fn render_head_hooks_deduplication_and_link_sanitization() {
   let rendered = render_sync(head.document("en", &info, h("body").child(h("main").text("ok"))));
   assert!(rendered.starts_with("<!doctype html><html lang=\"en\"><head>") && rendered.contains("<title>Cordis &lt;SSR&gt; &amp; More</title>"));
   let p1 = rendered.find("<meta name=\"x-path\" content=\"/a?x=1&amp;y=&quot;2&quot;\">").expect("meta");
-  let p2 = rendered.find(r"<style>body{margin:0}<\/style></style>").expect("style");
+  let p2 = rendered.find(&format!(r#"<style data-cordis-sk="{}">body{{margin:0}}<\/style></style>"#, crate::expected_style_key(r"body{margin:0}<\/style>"))).expect("style");
   let p3 = rendered.find("<link rel=\"canonical\" href=\"/home\">").expect("link");
   assert!(p1 < p2 && p2 < p3);
 
@@ -172,11 +172,15 @@ fn in_place_head_dedupe_and_body_hoisting() {
   );
   assert_eq!(
     render_sync(page),
-    concat!(
-      "<!doctype html><html lang=\"en\"><head>", "<TITLE>Title 1</TITLE><META CHARSET=\"latin1\"><meta name=\"description\" content=\"desc-1\">",
-      "<meta property=\"og:type\" content=\"website\"><link rel=\"canonical\" href=\"/v1\"><link rel=\"stylesheet\" href=\"/main.css\"><link rel=\"modulepreload\" href=\"/app.js\">",
-      "<link rel=\"preload\" href=\"/f.woff2\" as=\"font\"><link rel=\"preload\" href=\"/f.woff2\"><style>a{color:red}</style><script src=\"/s1.js\"></script><!-- raw-1 -->",
-      "<link rel=\"preload\" href=\"/f.woff2\" as=\"script\"><style>b{color:blue}</style><script src=\"/s2.js\"></script><!-- raw-2 --></head><body><p>body</p></body></html>",
+    format!(
+      concat!(
+        "<!doctype html><html lang=\"en\"><head>", "<TITLE>Title 1</TITLE><META CHARSET=\"latin1\"><meta name=\"description\" content=\"desc-1\">",
+        "<meta property=\"og:type\" content=\"website\"><link rel=\"canonical\" href=\"/v1\"><link rel=\"stylesheet\" href=\"/main.css\"><link rel=\"modulepreload\" href=\"/app.js\">",
+        "<link rel=\"preload\" href=\"/f.woff2\" as=\"font\"><link rel=\"preload\" href=\"/f.woff2\"><style data-cordis-sk=\"{}\">a{{color:red}}</style><script src=\"/s1.js\"></script><!-- raw-1 -->",
+        "<link rel=\"preload\" href=\"/f.woff2\" as=\"script\"><style data-cordis-sk=\"{}\">b{{color:blue}}</style><script src=\"/s2.js\"></script><!-- raw-2 --></head><body><p>body</p></body></html>",
+      ),
+      crate::expected_style_key("a{color:red}"),
+      crate::expected_style_key("b{color:blue}"),
     )
   );
 }
@@ -609,7 +613,10 @@ fn postcard_fragment_envelope_and_island_props_codec_bounds() {
   let res = FragmentResponse { slot_id: 42, head: vec![he_meta("description", "A & B"), he_style("p{}</style>")], body: FragmentBody::Text("<script>alert(1)</script>".into()) };
   let decoded_res: FragmentResponse = decode_postcard(&postcard::to_allocvec(&res).unwrap(), MAX_FRAGMENT_BYTES).unwrap();
   assert_eq!(decoded_res, res);
-  assert_eq!(render_sync(decoded_res.into_html().unwrap()), r#"<meta name="description" content="A &amp; B"><style>p{}<\/style></style>&lt;script&gt;alert(1)&lt;/script&gt;"#);
+  assert_eq!(
+    render_sync(decoded_res.into_html().unwrap()),
+    format!(r#"<meta name="description" content="A &amp; B"><style data-cordis-sk="{}">p{{}}<\/style></style>&lt;script&gt;alert(1)&lt;/script&gt;"#, crate::expected_style_key(r"p{}<\/style>"))
+  );
 
   assert_eq!(FragmentResponse { slot_id: 7, head: Vec::new(), body: FragmentBody::Error("plugin trap".into()) }.into_html().err(), Some(SsrError::Deferred("plugin trap".into())));
 
@@ -1249,7 +1256,12 @@ async fn deferred_head_waves_dedupe_and_chunk_ordering() {
   assert!(c0.starts_with("<!doctype html><html lang=\"en\"><head><title>Init</title><link rel=\"stylesheet\" href=\"/head.css\"><link rel=\"modulepreload\" href=\"/head.js\"><link rel=\"preload\" href=\"/font.woff2\" as=\"font\"><link rel=\"stylesheet\" href=\"/shell-hoisted.css\"></head><body>"));
   let c1 = next_ok(&mut ws).await;
   let pos_body = c1.find("<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>w0</p></template>").expect("body");
-  let pos_head = c1.find("<template id=\"cordis-head-0\"><link rel=\"stylesheet\" href=\"/wave0.css\"><style>p{color:green}</style><!-- slot0 --></template>").expect("head");
+  let pos_head = c1
+    .find(&format!(
+      r#"<template id="cordis-head-0"><link rel="stylesheet" href="/wave0.css"><style data-cordis-sk="{}">p{{color:green}}</style><!-- slot0 --></template>"#,
+      crate::expected_style_key("p{color:green}")
+    ))
+    .expect("head");
   let pos_script = c1.find("<script>$cordisRC(0)</script>").expect("script");
   assert!(pos_body < pos_head && pos_head < pos_script);
   for dup in ["Wave 0", "/head.css", "/shell-hoisted.css", "/head.js", "/font.woff2"] {
@@ -1416,7 +1428,10 @@ async fn streaming_security_attrs_template_breakouts_and_linear_slots() {
   let def_chunk = collect_slot(attack.into_html().unwrap()).await;
   assert!(def_chunk.contains("<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>ok</p>&lt;/template&gt;&lt;/TEMPLATE&gt;&lt;/TeMpLaTe&gt;</template>") && !def_chunk.contains("a()"));
   assert!(
-    def_chunk.contains(r#"<template id="cordis-head-0"><meta name="description" content="first"><style>div{}<\/style><\/TEMPLATE></style></template>"#) && !def_chunk.contains("content=\"second\"")
+    def_chunk.contains(&format!(
+      r#"<template id="cordis-head-0"><meta name="description" content="first"><style data-cordis-sk="{}">div{{}}<\/style><\/TEMPLATE></style></template>"#,
+      crate::expected_style_key(r"div{}<\/style><\/TEMPLATE>")
+    )) && !def_chunk.contains("content=\"second\"")
   );
 
   // 3. Out-of-order slot template escaping for raw chunks and structured elements
@@ -2080,8 +2095,8 @@ async fn streaming_output_byte_and_suspense_fanout_caps_across_modes() {
     assert!(matches!(render_to_string_with_options(tree, o).await, Err(SsrError::Limit(_))));
   }
 
-  // Shell under 4500-byte cap succeeds for small deferred payload
-  let mut ooo_def = render_stream_with_options(h("div").child(suspense("wait", async { h("p").text("y".repeat(256)) })), no_nonce.clone().with_max_output_bytes(Some(4500)));
+  // Shell under 5800-byte cap succeeds for small deferred payload
+  let mut ooo_def = render_stream_with_options(h("div").child(suspense("wait", async { h("p").text("y".repeat(256)) })), no_nonce.clone().with_max_output_bytes(Some(5800)));
   let _shell = next_ok(&mut ooo_def).await;
 
   // Streaming limit rejections across OutOfOrder & InOrder (initial & deferred chunks, flat & nested fan-out)
@@ -2089,7 +2104,7 @@ async fn streaming_output_byte_and_suspense_fanout_caps_across_modes() {
     (h("p").text("x".repeat(128)), big_opts, false),
     (h("p").text("x".repeat(128)), in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(64)), false),
     (h("div").child(suspense("wait", async { h("p").text("y".repeat(256)) })), in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(64)), true),
-    (h("div").child(suspense("w", async { h("p").text("z".repeat(2048)) })), no_nonce.with_max_output_bytes(Some(4500)), true),
+    (h("div").child(suspense("w", async { h("p").text("z".repeat(2048)) })), no_nonce.with_max_output_bytes(Some(5800)), true),
     (make_fanout(), cap3_opts, false),
     (make_fanout(), in_order_opts(ErrorMode::Fallback).with_max_suspense_boundaries(Some(3)), false),
     (make_nested_fanout(), cap2_opts, true),
@@ -3392,7 +3407,7 @@ async fn pre_encode_byte_budget_enforced_for_islands_and_element_attrs_with_exac
   assert!(matches!(render_to_string_with_options(big_island(), &small_cap).await, Err(SsrError::Limit(_))));
   assert_limit_err(big_island(), small_cap.clone(), false).await;
   assert_limit_err(big_island(), in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(512)), false).await;
-  assert_limit_err(h("div").child(suspense("wait", async move { big_island() })), no_nonce.clone().with_max_output_bytes(Some(4600)), true).await;
+  assert_limit_err(h("div").child(suspense("wait", async move { big_island() })), no_nonce.clone().with_max_output_bytes(Some(5900)), true).await;
 
   // 3. Large single, cumulative, and srcset element attrs rejected across buffered, OutOfOrder, InOrder, and template-scanned OOO slot
   let big_attr = || h("div").attr("data-payload", "a".repeat(2048));
@@ -3413,7 +3428,7 @@ async fn pre_encode_byte_budget_enforced_for_islands_and_element_attrs_with_exac
     }
     h("img").attr("srcset", srcset)
   };
-  for (make_tree, ooo_cap) in [(big_attr as fn() -> Html, 4600usize), (cumulative_attrs as fn() -> Html, 4600usize), (big_srcset as fn() -> Html, 4600usize)] {
+  for (make_tree, ooo_cap) in [(big_attr as fn() -> Html, 5900usize), (cumulative_attrs as fn() -> Html, 5900usize), (big_srcset as fn() -> Html, 5900usize)] {
     assert!(matches!(render_to_string_with_options(make_tree(), &small_cap).await, Err(SsrError::Limit(_))));
     assert_limit_err(make_tree(), small_cap.clone(), false).await;
     assert_limit_err(make_tree(), in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(512)), false).await;
@@ -3970,13 +3985,17 @@ async fn auto_csp_nonces_on_user_script_and_style_elements() {
   };
 
   // 1. Sync rendering with active nonce
+  let sk_navy = crate::expected_style_key("body { color: navy; }");
+  let sk_margin = crate::expected_style_key("p { margin: 0; }");
+  let sk_red = crate::expected_style_key("a { color: red; }");
+  let sk_h1 = crate::expected_style_key("h1 { font-size: 2rem; }");
   let sync_html = render_to_string_with_options(make_page(), &opts).await.expect("sync ok");
   assert_contains_all(
     &sync_html,
     &[
-      &format!("<style nonce=\"{nonce}\">body {{ color: navy; }}</style>"),
-      &format!("<STYLE media=\"screen\" nonce=\"{nonce}\">p {{ margin: 0; }}</STYLE>"),
-      "<style nonce=\"explicit-style\">a { color: red; }</style>",
+      &format!("<style data-cordis-sk=\"{sk_navy}\" nonce=\"{nonce}\">body {{ color: navy; }}</style>"),
+      &format!("<STYLE media=\"screen\" data-cordis-sk=\"{sk_margin}\" nonce=\"{nonce}\">p {{ margin: 0; }}</STYLE>"),
+      &format!("<style nonce=\"explicit-style\" data-cordis-sk=\"{sk_red}\">a {{ color: red; }}</style>"),
       &format!("<script src=\"/head.js\" nonce=\"{nonce}\"></script>"),
       &format!("<script nonce=\"{nonce}\">window.app = 1;</script>"),
       &format!("<SCRIPT type=\"module\" nonce=\"{nonce}\">export {{}};</SCRIPT>"),
@@ -3984,18 +4003,19 @@ async fn auto_csp_nonces_on_user_script_and_style_elements() {
       "<script nonce=\"\">window.emptyNonce = 1;</script>",
       "<div id=\"plain\">no-nonce</div>",
       &format!("<script nonce=\"{nonce}\">window.hoisted = 1;</script>"),
-      &format!("<style nonce=\"{nonce}\">h1 {{ font-size: 2rem; }}</style>"),
+      &format!("<style data-cordis-sk=\"{sk_h1}\" nonce=\"{nonce}\">h1 {{ font-size: 2rem; }}</style>"),
     ],
   );
 
   // 2. Without active nonce: no nonce attached
   let no_nonce_html = render_to_string_with_options(make_page(), &no_nonce_opts()).await.expect("no-nonce ok");
   assert!(!no_nonce_html.contains(&format!("nonce=\"{nonce}\"")));
-  assert_contains_all(&no_nonce_html, &["<style>body { color: navy; }</style>", "<script>window.app = 1;</script>", "<style nonce=\"explicit-style\">"]);
+  assert_contains_all(&no_nonce_html, &[&format!("<style data-cordis-sk=\"{sk_navy}\">body {{ color: navy; }}</style>"), "<script>window.app = 1;</script>", "<style nonce=\"explicit-style\""]);
 
   // 3. Streaming modes (OutOfOrder & InOrder) with Suspense + late hoisted head + for_request() generated nonce
   let req_opts = RenderOptions::new().for_request();
   let req_nonce = req_opts.nonce.clone().expect("generated nonce");
+  let sk_late = crate::expected_style_key(".late-head { color: green; }");
   for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
     let page = doc(
       [h("title").text("Stream Nonce")],
@@ -4019,7 +4039,7 @@ async fn auto_csp_nonces_on_user_script_and_style_elements() {
         &format!("<script nonce=\"{req_nonce}\">window.asyncSlot = 1;</script>"),
         &format!("<style nonce=\"{req_nonce}\">.async {{ display: block; }}</style>"),
         "<script nonce=\"keep-me\">window.keep = 1;</script>",
-        &format!("<style nonce=\"{req_nonce}\">.late-head {{ color: green; }}</style>"),
+        &format!("<style data-cordis-sk=\"{sk_late}\" nonce=\"{req_nonce}\">.late-head {{ color: green; }}</style>"),
       ],
     );
   }
@@ -6483,7 +6503,8 @@ async fn ppr_prerender_serialize_and_resume_end_to_end() {
   let nonce_a = "nonceAAAAAAAAAAAAAAAAA";
   let opts_a = RenderOptions::new().with_nonce(nonce_a);
   let html_a = drain_html_stream(resume(&restored, slots1, opts_a)).await.expect("resume A");
-  assert!(html_a.contains(&format!(r#"<style nonce="{nonce_a}">body{{margin:0}}</style>"#)));
+  let sk_body_margin = crate::expected_style_key("body{margin:0}");
+  assert!(html_a.contains(&format!(r#"<style data-cordis-sk="{sk_body_margin}" nonce="{nonce_a}">body{{margin:0}}</style>"#)));
   assert!(html_a.contains(&format!(r#"<script nonce="{nonce_a}">window.__BOOT__=1;</script>"#)));
   assert!(html_a.contains("window.$cordisRC"), "swap runtime must be emitted at resume");
   assert!(html_a.contains("3 items"));
@@ -6500,7 +6521,7 @@ async fn ppr_prerender_serialize_and_resume_end_to_end() {
   let opts_b = RenderOptions::new().with_nonce(nonce_b);
   let html_b = drain_html_stream(resume(&restored, slots2, opts_b)).await.expect("resume B");
   assert!(!html_b.contains(nonce_a), "nonce A must not leak into resume B");
-  assert!(html_b.contains(&format!(r#"<style nonce="{nonce_b}">body{{margin:0}}</style>"#)));
+  assert!(html_b.contains(&format!(r#"<style data-cordis-sk="{sk_body_margin}" nonce="{nonce_b}">body{{margin:0}}</style>"#)));
   assert!(html_b.contains(&format!(r#"<script nonce="{nonce_b}">window.__BOOT__=1;</script>"#)));
 
   // NoncePolicy::PerRequest without a nonce must fail closed at resume time.
@@ -8539,7 +8560,8 @@ async fn ppr_signed_fast_path_roundtrip_and_structural_bounds_safety() {
     let slots = PostponedSlots::new().insert("hero", async { h("section").text("hero_live") });
     let opts = RenderOptions::new().with_nonce(nonce).with_streaming_mode(mode);
     let html = drain_html_stream(resume(&decoded, slots, opts)).await.expect("resume");
-    assert!(html.contains(&format!(r#"<style nonce="{nonce}">.hdr{{color:red}}</style>"#)), "{mode:?}: missing head style nonce:\n{html}");
+    let sk_hdr = crate::expected_style_key(".hdr{color:red}");
+    assert!(html.contains(&format!(r#"<style data-cordis-sk="{sk_hdr}" nonce="{nonce}">.hdr{{color:red}}</style>"#)), "{mode:?}: missing head style nonce:\n{html}");
     assert!(html.contains(&format!(r#"<script nonce="{nonce}">footer_s</script>"#)), "{mode:?}: missing footer script nonce:\n{html}");
     assert!(html.contains("<section>hero_live</section>"), "{mode:?}: missing resolved slot:\n{html}");
   }
@@ -9185,4 +9207,268 @@ async fn inert_context_blocks_head_capture_and_hoisting_across_modes() {
     assert!(!ppr_out.contains("bad-hoist") && !ppr_out.contains("data-bad-html") && !ppr_out.contains("data-bad-body"), "{label}/ppr: inert head/attrs hoisted: {ppr_out}");
     assert!(ppr_out.contains(r#"<meta name="hoisted-ok" content="1">"#), "{label}/ppr: real hoisted head missing: {ppr_out}");
   }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn style_dedup_blake3_explicit_keys_wasm_fragments_and_streaming() {
+  use cordis_ssr::{HeadElement, PostponedSlots, PostponedState, PprKey, PprKeyRing, is_safe_head_element, postpone, prerender_with_options, render_head_elements, resume, sanitize_precedence};
+
+  // 1. Repeated Rust components hoisting identical inline <style> emit once with BLAKE3 data-cordis-sk
+  let card_css = ".card{display:grid;gap:8px}";
+  let card_sk = crate::expected_style_key(card_css);
+  let mut body = Vec::new();
+  for i in 0..10 {
+    body.push(fragment([Html::Head(vec![style(card_css)]), h("div").text(format!("card-{i}"))]));
+  }
+  body.push(Html::Head(vec![
+    // Explicit data-cordis-sk deduplicates even if CSS differs (first wins)
+    style(".btn{color:blue}").attr("data-cordis-sk", "btn-key"),
+    style(".btn{color:red}").attr("data-cordis-sk", "btn-key"),
+    // Explicit href deduplicates (first wins)
+    style(".badge{padding:2px}").attr("href", "badge-key"),
+    style(".badge{padding:9px}").attr("href", "badge-key"),
+    // Multi-child fragment style hashes identically to single-child style
+    h("style").children([raw(".card{"), raw("display:grid;gap:8px}")]),
+    // Distinct style gets its own hash
+    style(".footer{margin:0}"),
+  ]));
+  let rendered = render_sync(doc([title("Dedup")], body));
+  assert_eq!(rendered.matches(&format!(r#"data-cordis-sk="{card_sk}""#)).count(), 1, "card style must emit once:\n{rendered}");
+  assert_eq!(rendered.matches(".card{display:grid;gap:8px}").count(), 1);
+  assert_eq!(rendered.matches(r#"data-cordis-sk="btn-key""#).count(), 1);
+  assert!(rendered.contains(".btn{color:blue}") && !rendered.contains(".btn{color:red}"));
+  assert_eq!(rendered.matches(r#"href="badge-key""#).count(), 1);
+  assert!(rendered.contains(".badge{padding:2px}") && !rendered.contains(".badge{padding:9px}"));
+  assert!(rendered.contains(&format!(r#"<style data-cordis-sk="{}">.footer{{margin:0}}</style>"#, crate::expected_style_key(".footer{margin:0}"))));
+
+  // 2. Repeated WASM FragmentResponse plugins deduplicate identical HeadElement::Style and StyleBlock
+  let frag_a = FragmentResponse {
+    slot_id: 1,
+    head: vec![
+      HeadElement::Style(".wasm{color:teal}".into()),
+      HeadElement::StyleBlock { css: ".wasm-base{margin:0}".into(), precedence: Some("base".into()), key: Some("wb".into()) },
+      HeadElement::Stylesheet { href: "/plugins/a.css".into(), precedence: Some("components".into()) },
+    ],
+    body: FragmentBody::Text("A".into()),
+  };
+  let frag_b = FragmentResponse {
+    slot_id: 2,
+    head: vec![
+      HeadElement::Style(".wasm{color:teal}".into()),
+      HeadElement::StyleBlock { css: ".wasm-base{margin:9px}".into(), precedence: Some("base".into()), key: Some("wb".into()) },
+      HeadElement::Stylesheet { href: "/plugins/a.css".into(), precedence: Some("components".into()) },
+    ],
+    body: FragmentBody::Text("B".into()),
+  };
+  let frag_html = render_sync(doc([title("WASM")], [frag_a.into_html().unwrap(), frag_b.into_html().unwrap()]));
+  assert_eq!(frag_html.matches(".wasm{color:teal}").count(), 1, "WASM style dedup failed:\n{frag_html}");
+  assert_eq!(frag_html.matches(r#"data-cordis-sk="wb""#).count(), 1);
+  assert!(frag_html.contains(".wasm-base{margin:0}") && !frag_html.contains(".wasm-base{margin:9px}"));
+  assert_eq!(frag_html.matches(r#"href="/plugins/a.css""#).count(), 1);
+  // Precedence order: base StyleBlock precedes components Stylesheet
+  assert!(frag_html.find(r#"data-cordis-p="base""#).unwrap() < frag_html.find(r#"href="/plugins/a.css""#).unwrap());
+
+  // 3. Strict precedence & key sanitization in sanitize_precedence and HeadElement
+  for valid in ["reset", "base", "components", "my-layer_01", "  utilities  "] {
+    assert!(sanitize_precedence(valid).is_some(), "expected valid precedence: {valid:?}");
+  }
+  for invalid in ["", "   ", "bad space", "bad\"quote", "bad<tag>", "a;b", "a/b", &"a".repeat(65), "café"] {
+    assert!(sanitize_precedence(invalid).is_none(), "expected invalid precedence: {invalid:?}");
+    let bad_block = HeadElement::StyleBlock { css: "p{}".into(), precedence: Some(invalid.into()), key: None };
+    let bad_key = HeadElement::StyleBlock { css: "p{}".into(), precedence: None, key: Some(invalid.into()) };
+    let bad_sheet = HeadElement::Stylesheet { href: "/ok.css".into(), precedence: Some(invalid.into()) };
+    for el in [bad_block, bad_key, bad_sheet] {
+      assert!(!is_safe_head_element(&el) && render_head_elements(&[el]).is_empty(), "invalid token must be rejected: {invalid:?}");
+    }
+  }
+  // Cross-origin Stylesheet rejected; same-origin accepted
+  for bad_href in ["https://evil.example/a.css", "//evil.example/a.css", "javascript:alert(1)", ""] {
+    let el = HeadElement::Stylesheet { href: bad_href.into(), precedence: Some("base".into()) };
+    assert!(!is_safe_head_element(&el) && render_head_elements(&[el]).is_empty());
+  }
+  let ok_block = HeadElement::StyleBlock { css: "p{color:red}".into(), precedence: Some("base".into()), key: Some("k1".into()) };
+  assert_eq!(render_head_elements(&[ok_block]), r#"<style data-cordis-p="base" data-cordis-sk="k1">p{color:red}</style>"#);
+
+  // 4. Streaming Suspense dedup across shell + late chunks (OutOfOrder & InOrder) with CSP nonce
+  let nonce = "StyleNonce_12345";
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let page = doc(
+      [title("Stream Style Dedup"), style(".shared{color:navy}")],
+      [
+        suspense("loading-1", async { fragment([Html::Head(vec![style(".shared{color:navy}"), style(".late{color:green}")]), h("p").text("s1")]) }),
+        suspense("loading-2", async { fragment([Html::Head(vec![style(".late{color:green}")]), h("p").text("s2")]) }),
+      ],
+    );
+    let out = collect_stream_str(page, Some(RenderOptions::new().with_nonce(nonce).with_streaming_mode(mode))).await;
+    assert_eq!(out.matches(".shared{color:navy}").count(), 1, "{mode:?}: shared style duplicated:\n{out}");
+    assert_eq!(out.matches(".late{color:green}").count(), 1, "{mode:?}: late style duplicated:\n{out}");
+    assert!(out.contains(&format!(r#"data-cordis-sk="{}" nonce="{nonce}""#, crate::expected_style_key(".shared{color:navy}"))), "{mode:?}: nonce missing:\n{out}");
+    assert!(out.contains(&format!(r#"data-cordis-sk="{}" nonce="{nonce}""#, crate::expected_style_key(".late{color:green}"))), "{mode:?}: late nonce missing:\n{out}");
+  }
+
+  // 5. PPR PostponedState serialization preserves HeadKey::Style across resume
+  let ppr_page = doc([title("PPR Style Dedup"), style(".ppr-shell{margin:0}")], [postpone("slot", h("span").text("loading"))]);
+  let state = prerender_with_options(ppr_page, &RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled)).await.expect("prerender");
+  let key = PprKey::from_bytes([0x77u8; 32]);
+  let signed = state.to_signed_bytes(&key).expect("sign");
+  let restored = PostponedState::from_signed_bytes(&signed, &PprKeyRing::new(key)).expect("verify");
+  let raw_bytes = state.to_bytes().expect("to_bytes");
+  assert_eq!(PostponedState::from_bytes(&raw_bytes).expect("from_bytes"), state);
+  let resumed = drain_html_stream(resume(
+    &restored,
+    PostponedSlots::new().insert("slot", async { fragment([Html::Head(vec![style(".ppr-shell{margin:0}"), style(".ppr-new{color:blue}")]), h("div").text("done")]) }),
+    RenderOptions::new().with_nonce(nonce),
+  ))
+  .await
+  .expect("resume");
+  assert_eq!(resumed.matches(".ppr-shell{margin:0}").count(), 1, "PPR resume must dedup shell style:\n{resumed}");
+  assert_eq!(resumed.matches(".ppr-new{color:blue}").count(), 1, "PPR resume must emit new style:\n{resumed}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn style_precedence_buckets_server_and_swap_runtime_js() {
+  // 1. Server-side deterministic precedence ordering regardless of arrival order
+  let scrambled = vec![
+    style(".high{z-index:9}").attr("precedence", "high"),
+    style(".ovr{color:black}").attr("precedence", "overrides"),
+    style(".z-custom{}").attr("data-cordis-p", "zebra"),
+    stylesheet("/util.css").attr("precedence", "utilities"),
+    style(".comp2{}").attr("precedence", "components"),
+    style(".a-custom{}").attr("data-cordis-p", "alpha"),
+    stylesheet("/comp1.css").attr("precedence", "components"),
+    style(".def{}").attr("precedence", "default"),
+    style(".low{}").attr("precedence", "low"),
+    stylesheet("/base.css").attr("data-cordis-p", "BASE"),
+    style(".reset{margin:0}").attr("precedence", "reset"),
+  ];
+  let html = render_sync(doc([title("Precedence")], [Html::Head(scrambled)]));
+  let expected_order =
+    [".reset{margin:0}", r#"href="/base.css""#, ".low{}", ".def{}", ".comp2{}", r#"href="/comp1.css""#, r#"href="/util.css""#, ".a-custom{}", ".z-custom{}", ".ovr{color:black}", ".high{z-index:9}"];
+  let mut prev = 0;
+  for needle in expected_order {
+    let pos = html.find(needle).unwrap_or_else(|| panic!("missing {needle} in:\n{html}"));
+    assert!(pos >= prev, "precedence order violated for {needle} (pos {pos} < prev {prev}) in:\n{html}");
+    prev = pos;
+  }
+
+  // Also verify RenderHead::document applies precedence ordering
+  let mut rh = RenderHead::new();
+  rh.register_fn(|_| vec![style(".rh-comp{}").attr("precedence", "components"), style(".rh-base{}").attr("precedence", "base")]);
+  let rh_html = render_sync(rh.document("en", &PageInfo::new("/", "RH"), h("body").text("ok")));
+  assert!(rh_html.find(".rh-base{}").unwrap() < rh_html.find(".rh-comp{}").unwrap(), "RenderHead precedence failed:\n{rh_html}");
+
+  // 2. Client swap_runtime.js: style deduplication & out-of-order Suspense precedence insertion in Node VM
+  let mut stream = render_stream_with_options(doc([title("Swap")], [suspense("wait", async { h("p").text("done") })]), no_nonce_opts());
+  let shell = next_ok(&mut stream).await;
+  let swap_js = shell.split("<script>").nth(1).and_then(|s| s.split("</script>").next()).expect("extract swap_runtime.js");
+
+  const STYLE_PRECEDENCE_VM_JS: &str = r#"
+const swapJs = process.env.CORDIS_SWAP_JS;
+function makeEl(tag, attrs = {}, text = '') {
+  return {
+    nodeType: 1, tagName: tag.toUpperCase(), _attrs: { ...attrs }, textContent: text,
+    parentNode: null, nextSibling: null, nextElementSibling: null, removed: false,
+    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k); },
+    getAttribute(k) { return this.hasAttribute(k) ? this._attrs[k] : null; },
+    setAttribute(k, v) { this._attrs[k] = v; },
+    remove() { this.removed = true; },
+  };
+}
+const headChildren = [];
+function relink() {
+  for (let i = 0; i < headChildren.length; i++) {
+    headChildren[i].parentNode = head;
+    headChildren[i].nextSibling = headChildren[i + 1] || null;
+    headChildren[i].nextElementSibling = headChildren[i + 1] || null;
+  }
+}
+const head = {
+  get firstElementChild() { return headChildren[0] || null; },
+  appendChild(n) { headChildren.push(n); relink(); return n; },
+  insertBefore(n, ref) {
+    if (!ref) return this.appendChild(n);
+    const idx = headChildren.indexOf(ref);
+    if (idx === -1) throw new Error('insertBefore ref not found');
+    headChildren.splice(idx, 0, n);
+    relink();
+    return n;
+  },
+};
+// Initial shell head: meta + components style + keyed href style
+head.appendChild(makeEl('meta', { charset: 'utf-8' }));
+head.appendChild(makeEl('style', { 'data-cordis-sk': 'comp1', 'data-cordis-p': 'components' }, '.c1{}'));
+head.appendChild(makeEl('style', { href: 'href-key-1' }, '.hk1{}'));
+
+function makeTpl(nodes) {
+  return {
+    content: { get firstChild() { return nodes.find((n) => !n.removed && n.parentNode !== head) || null; } },
+    removed: false,
+    remove() { this.removed = true; },
+  };
+}
+// Out-of-order chunks:
+// Chunk 0: duplicate comp1, duplicate href-key-1, new base1, new overrides1
+const dupComp = makeEl('style', { 'data-cordis-sk': 'comp1', 'data-cordis-p': 'components' }, '.c1-dup{}');
+const dupHref = makeEl('style', { href: 'href-key-1' }, '.hk1-dup{}');
+const tpl0 = makeTpl([
+  dupComp,
+  dupHref,
+  makeEl('style', { 'data-cordis-sk': 'base1', 'data-cordis-p': 'base' }, '.b1{}'),
+  makeEl('link', { rel: 'stylesheet', href: '/ovr.css', precedence: 'overrides' }),
+]);
+// Chunk 1: late reset1, second base2, utilities1, custom zebra & alpha, prototype-name bucket 'constructor'
+const tpl1 = makeTpl([
+  makeEl('style', { 'data-cordis-sk': 'reset1', precedence: 'reset' }, '.r1{}'),
+  makeEl('style', { 'data-cordis-sk': 'base2', 'data-cordis-p': 'base' }, '.b2{}'),
+  makeEl('style', { 'data-cordis-sk': 'util1', 'data-cordis-p': 'utilities' }, '.u1{}'),
+  makeEl('style', { 'data-cordis-sk': 'z1', 'data-cordis-p': 'zebra' }, '.z1{}'),
+  makeEl('style', { 'data-cordis-sk': 'toString', 'data-cordis-p': 'constructor' }, '.proto{}'),
+  makeEl('style', { 'data-cordis-sk': 'a1', 'data-cordis-p': 'alpha' }, '.a1{}'),
+]);
+// Chunk 2: duplicate toString and duplicate base2 must be skipped
+const dupProto = makeEl('style', { 'data-cordis-sk': 'toString', 'data-cordis-p': 'constructor' }, '.proto-dup{}');
+const dupBase2 = makeEl('style', { 'data-cordis-sk': 'base2', 'data-cordis-p': 'base' }, '.b2-dup{}');
+const tpl2 = makeTpl([dupProto, dupBase2]);
+
+const byIdMap = new Map([['cordis-head-0', tpl0], ['cordis-head-1', tpl1], ['cordis-head-2', tpl2]]);
+class Document {}
+Object.defineProperties(Document.prototype, {
+  head: { get() { return head; } },
+  body: { get() { return null; } },
+  documentElement: { get() { return null; } },
+  activeElement: { get() { return null; } },
+  currentScript: { get() { return null; } },
+});
+Document.prototype.getElementById = (id) => byIdMap.get(id) || null;
+Document.prototype.createElement = (tag) => makeEl(tag);
+const sandbox = { console, Object, Document, document: new Document(), setTimeout: (fn) => fn() };
+sandbox.window = sandbox;
+vm.runInNewContext(swapJs, sandbox);
+sandbox.$cordisRC(0);
+sandbox.$cordisRC(1);
+sandbox.$cordisRC(2);
+
+assert.equal(dupComp.removed, true, 'duplicate data-cordis-sk must be removed');
+assert.equal(dupHref.removed, true, 'duplicate style href must be removed');
+assert.equal(dupProto.removed, true, 'duplicate toString key must be removed');
+assert.equal(dupBase2.removed, true, 'duplicate base2 must be removed');
+
+const order = headChildren.map((el) => el.getAttribute('data-cordis-sk') || el.getAttribute('href') || el.tagName);
+assert.deepEqual(order, [
+  'META',
+  'reset1',
+  'base1',
+  'base2',
+  'comp1',
+  'util1',
+  'a1',
+  'toString',
+  'z1',
+  '/ovr.css',
+  'href-key-1',
+]);
+"#;
+  run_node_vm(STYLE_PRECEDENCE_VM_JS, &[("CORDIS_SWAP_JS", swap_js)]);
 }
