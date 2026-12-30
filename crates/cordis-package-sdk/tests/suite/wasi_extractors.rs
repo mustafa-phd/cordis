@@ -389,7 +389,7 @@ fn router_path_params_percent_decoding_and_malformed_400() {
   let mut srouter = StreamingRouter::new();
   srouter.get("/items/:name", move |_req, params, writer| {
     c2.fetch_add(1, Ordering::SeqCst);
-    writer.send(cordis_package_sdk::wasi_http::Response::text(params.get("name").unwrap_or("")))
+    writer.send(Response::text(params.get("name").unwrap_or("")))
   });
   let ok = srouter.handle_buffered(Request::get("/items/hello%20caf%C3%A9+1")).unwrap();
   assert_eq!((ok.status_code(), ok.body_text().unwrap()), (200, "hello café+1"));

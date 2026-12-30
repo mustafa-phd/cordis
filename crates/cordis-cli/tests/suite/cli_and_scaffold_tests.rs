@@ -1426,7 +1426,7 @@ fn rust_app_scaffold_disables_postcard_default_features_and_cli_formats_errors_a
   #[cfg(feature = "builder")]
   {
     let bin = env!("CARGO_BIN_EXE_cordis");
-    let run_bin = |args: &[&str]| std::process::Command::new(bin).args(args).output().expect("spawn cordis binary");
+    let run_bin = |args: &[&str]| Command::new(bin).args(args).output().expect("spawn cordis binary");
 
     // 1. Startup failure must emit a single error prefix (never `cordis error: cordis error:`).
     let missing_cfg = dir.path().join("missing.yml");
@@ -1579,7 +1579,7 @@ fn dev_open_and_clear_screen_flags_parse_validate_and_document_cleanly() {
 fn cli_verbose_diagnostics_across_non_runtime_commands_and_quiet_precedence() {
   let dir = TestProject::new("cli-verbose-non-runtime");
   let bin = env!("CARGO_BIN_EXE_cordis");
-  let run_bin = |args: &[&str]| std::process::Command::new(bin).args(args).output().expect("spawn cordis");
+  let run_bin = |args: &[&str]| Command::new(bin).args(args).output().expect("spawn cordis");
 
   // 1. completions, wit, schema: stdout must be byte-for-byte identical and stderr must carry [cordis <cmd>].
   for (cmd, args) in [("completions", vec!["completions", "bash"]), ("wit", vec!["wit", "--world", "plugin"]), ("schema", vec!["schema"])] {
@@ -1849,7 +1849,7 @@ fn bash_dynamic_completions_prevent_command_injection_and_filter_unsafe_candidat
   );
 
   let cordis_bin = env!("CARGO_BIN_EXE_cordis");
-  let bin_dir = std::path::Path::new(cordis_bin).parent().unwrap();
+  let bin_dir = Path::new(cordis_bin).parent().unwrap();
 
   // 1. `cordis __complete` drops unsafe config keys and plugin IDs while keeping valid ones.
   let run_complete = |args: &[&str]| -> Vec<String> {

@@ -139,7 +139,7 @@ pub(crate) fn free_loopback_port() -> u16 {
 #[cfg(feature = "runtime")]
 pub(crate) use crate::common_cfg_val::cfg_val;
 #[cfg(all(any(feature = "builder", feature = "hmr"), not(target_arch = "wasm32")))]
-pub(crate) async fn tmo<F: std::future::Future>(secs: u64, msg: &str, f: F) -> F::Output {
+pub(crate) async fn tmo<F: Future>(secs: u64, msg: &str, f: F) -> F::Output {
   tokio::time::timeout(std::time::Duration::from_secs(secs), f).await.expect(msg)
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
@@ -463,7 +463,7 @@ impl HmrTestClient {
 pub(crate) async fn spawn_test_http_server<F, Fut>(handler: F) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>)
 where
   F: Fn(tokio::net::TcpStream) -> Fut + Send + Sync + 'static,
-  Fut: std::future::Future<Output = ()> + Send + 'static,
+  Fut: Future<Output = ()> + Send + 'static,
 {
   let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind test HTTP listener");
   let addr = listener.local_addr().expect("test HTTP local_addr");
@@ -615,7 +615,7 @@ pub(crate) mod wasm_helpers {
     ctx: &cordis_core::Context, loader: &cordis_package_wasm::WasmPluginLoader, name: &str, bytes: Vec<u8>, opts: cordis_package_wasm::ComponentOptions,
   ) -> cordis_core::Fiber {
     let comp = compile_bytes_component_with(loader, name, bytes, opts).await;
-    let fiber = ctx.use_component_with(comp, std::sync::Arc::new(cordis_package_wasm::WasmPluginConfig::empty()), Default::default()).expect("mount wasm component");
+    let fiber = ctx.use_component_with(comp, Arc::new(cordis_package_wasm::WasmPluginConfig::empty()), Default::default()).expect("mount wasm component");
     assert_eq!(fiber.settle().await, cordis_core::FiberSnapshot::Active);
     fiber
   }

@@ -1341,8 +1341,8 @@ fn dev_server_url_discovers_nested_group_and_skips_disabled() {
 async fn hmr_and_server_port_fallback_and_strict_port_behavior() {
   let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
   let busy_port = blocker.local_addr().unwrap().port();
-  let ctx = cordis_core::Context::new();
-  let loader = cordis_package_wasm::WasmPluginLoader::new(cordis_package_wasm::WasmResourceLimits::default()).unwrap();
+  let ctx = Context::new();
+  let loader = WasmPluginLoader::new(cordis_package_wasm::WasmResourceLimits::default()).unwrap();
   let hmr = cordis_cli::WasmHmr::with_defaults(ctx, loader);
   let ctrl_strict = cordis_cli::HmrHttpControl::try_new(hmr.clone()).unwrap();
   assert!(cordis_cli::HmrServerHandle::start_with_port_fallback(busy_port, true, ctrl_strict).await.is_err());

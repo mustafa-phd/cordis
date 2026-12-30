@@ -2540,8 +2540,8 @@ fn ergonomic_island_head_attr_and_render_options_builders_and_response_headers()
   let page = document(
     "en",
     h("head").children([
-      cordis_ssr::charset("utf-8"),
-      cordis_ssr::title("Builders"),
+      charset("utf-8"),
+      title("Builders"),
       cordis_ssr::meta("description", "desc"),
       h("meta").attr("property", "og:title").attr("content", "OG"),
       link("canonical", "/home"),
@@ -2550,7 +2550,7 @@ fn ergonomic_island_head_attr_and_render_options_builders_and_response_headers()
       h("script").attr("type", "module").attr("src", "/app.mjs"),
       h("script").attr("id", "state").attr("type", "application/json").child(raw(escape_script_json(r#"{"x":"</script>&"}"#).into_owned())),
     ]),
-    h("body").children([cordis_ssr::head([cordis_ssr::meta("robots", "index")]), counter, idle_island, media_island, only_island, load_island, only_plain, h("input").attr("required", "")]),
+    h("body").children([head([cordis_ssr::meta("robots", "index")]), counter, idle_island, media_island, only_island, load_island, only_plain, h("input").attr("required", "")]),
   );
   let html = render_sync(page);
   for needle in [
@@ -5306,7 +5306,7 @@ async fn lifecycle_hooks_on_shell_ready_on_shell_error_on_all_ready_and_shell_ti
   }
 
   // 3. shell_timeout triggers on_shell_error when blocking shell stalls.
-  let shell_err_msg = Arc::new(std::sync::Mutex::new(String::new()));
+  let shell_err_msg = Arc::new(Mutex::new(String::new()));
   let shell_ready = Arc::new(AtomicUsize::new(0));
   let all_ready = Arc::new(AtomicUsize::new(0));
   let (em, sr, ar) = (shell_err_msg.clone(), shell_ready.clone(), all_ready.clone());
@@ -5765,8 +5765,8 @@ async fn formatted_closing_tail_splits_scripts_and_ooo_suspense_across_whitespac
 fn nonce_generator_option_and_cross_target_try_for_request() {
   #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
   {
-    let n1 = cordis_ssr::try_generate_csp_nonce().expect("nonce 1");
-    let n2 = cordis_ssr::try_generate_csp_nonce().expect("nonce 2");
+    let n1 = try_generate_csp_nonce().expect("nonce 1");
+    let n2 = try_generate_csp_nonce().expect("nonce 2");
     assert_eq!(n1.len(), 22);
     assert_eq!(n2.len(), 22);
     assert_ne!(n1, n2);
@@ -5785,10 +5785,10 @@ fn nonce_generator_option_and_cross_target_try_for_request() {
     );
   }
 
-  let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-  let c = std::sync::Arc::clone(&counter);
+  let counter = Arc::new(AtomicUsize::new(0));
+  let c = Arc::clone(&counter);
   let opts = RenderOptions::new().with_nonce_generator(move || {
-    let id = c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let id = c.fetch_add(1, Ordering::SeqCst);
     Ok(format!("customNonce_{id:04}"))
   });
   assert!(format!("{opts:?}").contains("nonce_generator: Some(\"<fn>\")"));
@@ -5799,10 +5799,10 @@ fn nonce_generator_option_and_cross_target_try_for_request() {
 
   // Disabled policy skips custom generator and sets nonce = None.
   let disabled = opts.clone().with_nonce_policy(NoncePolicy::Disabled);
-  let calls_before = counter.load(std::sync::atomic::Ordering::SeqCst);
+  let calls_before = counter.load(Ordering::SeqCst);
   let rd = disabled.try_for_request().expect("disabled");
   assert_eq!(rd.nonce, None);
-  assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), calls_before);
+  assert_eq!(counter.load(Ordering::SeqCst), calls_before);
 
   // Empty, invalid, or failing custom generator must fail closed.
   for bad in ["", "bad nonce!", "abc;def"] {
@@ -6404,7 +6404,7 @@ fn response_meta_redirect_hardening_and_csp_object_base_uri_directives() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn drain_html_stream(mut s: cordis_ssr::HtmlStream) -> Result<String, SsrError> {
+async fn drain_html_stream(mut s: HtmlStream) -> Result<String, SsrError> {
   use futures_util::StreamExt;
   let mut out = String::new();
   while let Some(chunk) = s.next().await {

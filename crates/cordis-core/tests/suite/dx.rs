@@ -198,7 +198,7 @@ async fn inject_single_name_event_shorthand_options_and_spawn_task() {
     )
     .unwrap();
   assert!(
-    matches!(child.on::<PingEvent, _>(|()| Ok(()), EventOptions::global()), Err(cordis_core::CoreError::Custom(msg)) if msg.contains("root context")),
+    matches!(child.on::<PingEvent, _>(|()| Ok(()), EventOptions::global()), Err(CoreError::Custom(msg)) if msg.contains("root context")),
     "child global event listener must fail with root context error"
   );
   root.emit::<PingEvent>(&()).unwrap();

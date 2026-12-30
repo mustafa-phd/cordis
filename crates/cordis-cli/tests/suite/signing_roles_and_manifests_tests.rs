@@ -705,7 +705,7 @@ fn verify_wasm_enforces_expected_blake3_and_explicit_manifest_binding() {
   assert_err_contains(verify_w(&wasm_mismatch, None, &ts, None, Some(&bad_hash_manifest)), "BLAKE3 artifact digest mismatch");
 
   // 3. Manifest with matching expected_blake3 succeeds.
-  let actual_hash = cordis_integrity::blake3_hash(VALID_COMPONENT_WASM).as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
+  let actual_hash = blake3_hash(VALID_COMPONENT_WASM).as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
   let good_hash_manifest = dir.write_file("good.yaml", format!("name: good-plug\nexpected_blake3: \"{actual_hash}\"\n"));
   let wasm_good = dir.write_file("good.wasm", VALID_COMPONENT_WASM);
   sign_w(&wasm_good, &sk, None, None, Some(&good_hash_manifest)).unwrap();
@@ -752,7 +752,7 @@ crate::common::mt_test!(first_load_conflicting_preloaded_manifest_rejected_and_b
   let dir = TestProject::new("sidecar-conflict-and-profile");
   let kg = gen_key(&dir, "boot-signer", KeygenRole::WasmPlugin, None, true).unwrap();
   let (sk_path, ts_path) = (kg.secret_key_path, kg.trust_store_path.unwrap());
-  let wasm_bytes = crate::common::build_static_plugin_wasm(b"ok", b"ev");
+  let wasm_bytes = build_static_plugin_wasm(b"ok", b"ev");
   let wasm_path = dir.write_file("plug.wasm", &wasm_bytes);
 
   // Write a signed sidecar manifest with Minimal profile.
@@ -764,7 +764,7 @@ crate::common::mt_test!(first_load_conflicting_preloaded_manifest_rejected_and_b
   // 1. Conflicting `--wasm-manifest` must be rejected on first load (cache-miss path).
   let conflict_manifest = dir.write_file("conflict.yaml", "name: plug\nprofile: polyglot\nallowed_events:\n  - elevated\n");
   let cfg_path = dir.write_file("cordis.yml", "- id: plug\n  name: ./plug.wasm\n");
-  let conflict_cfg = cordis_cli::WorkerConfig {
+  let conflict_cfg = WorkerConfig {
     base_url: Some(ps(dir.path())),
     path: ps(&cfg_path),
     wasm_manifests: vec![ps(&conflict_manifest)],
@@ -777,14 +777,12 @@ crate::common::mt_test!(first_load_conflicting_preloaded_manifest_rejected_and_b
 
   // 2. Unverified inline `profile: polyglot` in cordis.yml must not elevate boot WasmResourceProfile for a signed plugin.
   let elevate_cfg_path = dir.write_file("elevate.yml", "- id: plug\n  name: ./plug.wasm\n  profile: polyglot\n");
-  let elevate_cfg =
-    cordis_cli::WorkerConfig { base_url: Some(ps(dir.path())), path: ps(&elevate_cfg_path), trust_keys: vec![ps(&ts_path)], allow_unsigned_wasm: false, env: no_env_opts(), ..Default::default() };
+  let elevate_cfg = WorkerConfig { base_url: Some(ps(dir.path())), path: ps(&elevate_cfg_path), trust_keys: vec![ps(&ts_path)], allow_unsigned_wasm: false, env: no_env_opts(), ..Default::default() };
   let err = crate::common::try_boot_runtime(&elevate_cfg).await.err().expect("inline profile must not alter signed sidecar").to_string();
   assert!(err.contains("inline `profile` cannot alter signed sidecar"), "expected exact signed sidecar profile rejection, got: {err}");
 
   // Clean boot with only the signed sidecar keeps Minimal profile.
-  let clean_cfg =
-    cordis_cli::WorkerConfig { base_url: Some(ps(dir.path())), path: ps(&cfg_path), trust_keys: vec![ps(&ts_path)], allow_unsigned_wasm: false, env: no_env_opts(), ..Default::default() };
+  let clean_cfg = WorkerConfig { base_url: Some(ps(dir.path())), path: ps(&cfg_path), trust_keys: vec![ps(&ts_path)], allow_unsigned_wasm: false, env: no_env_opts(), ..Default::default() };
   let rt = crate::common::boot_runtime(&clean_cfg).await;
   assert_eq!(rt.wasm_loader().limits(), &cordis_package_wasm::WasmResourceLimits::from_profile(cordis_package_wasm::WasmResourceProfile::Minimal));
   rt.shutdown().await;

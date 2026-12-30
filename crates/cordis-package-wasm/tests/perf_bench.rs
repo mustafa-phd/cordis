@@ -440,7 +440,7 @@ async fn run_all_benchmarks() {
   {
     let kp = cordis_integrity::MlDsa65Keypair::generate().expect("keygen");
     let ts = cordis_package_wasm::TrustStore::new().with_key(kp.public_key().clone());
-    let signed_loader = default_loader().with_trust_store(ts).with_trust_policy(cordis_package_wasm::WasmTrustPolicy::Strict);
+    let signed_loader = default_loader().with_trust_store(ts).with_trust_policy(WasmTrustPolicy::Strict);
     let mut signed_manifest = WasmPluginManifest::new("bench-signed-echo");
     let env = cordis_package_wasm::sign_wasm_artifact(kp.secret_key(), &echo_wasm, Some("bench-signed-echo".into()), Some(&signed_manifest)).expect("sign");
     signed_manifest.signature = Some(env);

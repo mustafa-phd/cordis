@@ -256,7 +256,7 @@ pub(crate) fn e2e_guest_wasm_bytes() -> &'static [u8] {
 pub(crate) async fn spawn_tcp_server<F, Fut>(max_conns: usize, mut handler: F) -> (String, tokio::task::JoinHandle<()>)
 where
   F: FnMut(usize, tokio::net::TcpStream) -> Fut + Send + 'static,
-  Fut: std::future::Future<Output = ()> + Send + 'static,
+  Fut: Future<Output = ()> + Send + 'static,
 {
   let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind loopback tcp server");
   let authority = listener.local_addr().expect("tcp server local_addr").to_string();
@@ -272,7 +272,7 @@ where
 pub(crate) async fn spawn_tcp_server_concurrent<F, Fut>(max_conns: usize, mut handler: F) -> (String, tokio::task::JoinHandle<()>)
 where
   F: FnMut(usize, tokio::net::TcpStream) -> Fut + Send + 'static,
-  Fut: std::future::Future<Output = ()> + Send + 'static,
+  Fut: Future<Output = ()> + Send + 'static,
 {
   let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind loopback tcp server");
   let authority = listener.local_addr().expect("tcp server local_addr").to_string();
@@ -292,7 +292,7 @@ where
 pub(crate) async fn spawn_holding_tcp_server<F, Fut>(max_conns: Option<usize>, mut handler: F) -> (String, tokio::sync::watch::Sender<bool>, tokio::task::JoinHandle<()>)
 where
   F: FnMut(usize, tokio::net::TcpStream) -> Fut + Send + 'static,
-  Fut: std::future::Future<Output = Option<tokio::net::TcpStream>> + Send + 'static,
+  Fut: Future<Output = Option<tokio::net::TcpStream>> + Send + 'static,
 {
   let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind loopback tcp server");
   let authority = listener.local_addr().expect("tcp server local_addr").to_string();
@@ -345,7 +345,7 @@ pub(crate) async fn read_http_headers(sock: &mut tokio::net::TcpStream) -> (Vec<
 }
 /// Deterministically polls `fut` once on the current task, returning `Some(output)` if ready
 /// or `None` if `Poll::Pending` (with wakers/deadlines already registered).
-pub(crate) async fn poll_once<F: std::future::Future + Unpin>(fut: &mut F) -> Option<F::Output> {
+pub(crate) async fn poll_once<F: Future + Unpin>(fut: &mut F) -> Option<F::Output> {
   std::future::poll_fn(|cx| match std::pin::Pin::new(&mut *fut).poll(cx) {
     std::task::Poll::Ready(v) => std::task::Poll::Ready(Some(v)),
     std::task::Poll::Pending => std::task::Poll::Ready(None),

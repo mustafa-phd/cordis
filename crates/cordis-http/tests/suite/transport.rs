@@ -5,7 +5,6 @@ use std::sync::Arc;
 #[cfg(feature = "tls")]
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-#[cfg(feature = "tls")]
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -25,9 +24,9 @@ use cordis_http::{
 use cordis_http::{DEFAULT_MAX_DECOMPRESSION_RATIO, FetchFuture, HttpHeaders};
 use futures_util::future::BoxFuture;
 use futures_util::{FutureExt, StreamExt, stream};
+use ntex::SharedCfg;
 #[cfg(feature = "tls")]
 use ntex::{
-  SharedCfg,
   http::{HttpServiceConfig, StatusCode, Version},
   tls::{Rustls, server::TlsServerConfig, x509::Identity},
   util::Bytes as NtexBytes,
@@ -3247,7 +3246,7 @@ http_test!(typed_error_codes_cover_all_variants_and_wire_paths, {
   assert!(err_refused.is_connection_refused() && err_refused.is_retryable(), "expected ConnectionRefused, got: {err_refused:?}");
 
   // RequestBodyTooLarge (propagated from streaming RequestBody through NtexHttpTransport)
-  let body = RequestBody::stream(Box::pin(futures_util::stream::iter(vec![Err(HttpError::request_body_too_large("request body exceeds 1024 byte limit"))])), None);
+  let body = RequestBody::stream(Box::pin(stream::iter(vec![Err(HttpError::request_body_too_large("request body exceeds 1024 byte limit"))])), None);
   let err_req_large = http.post(raw_srv.url_for("/ok")).body(body).timeout(3_000).send().await.unwrap_err();
   assert!(err_req_large.is_request_body_too_large() && !err_req_large.is_retryable(), "expected RequestBodyTooLarge, got: {err_req_large:?}");
 
@@ -3381,7 +3380,7 @@ http_test!(unix_domain_socket_get_post_keepalive_isolation_validation_ssrf_and_r
     (conns, shutdown, handle)
   }
 
-  let dir = crate::common::TempDir::new("cordis-uds");
+  let dir = TempDir::new("cordis-uds");
   let sock_a = dir.path().join("a.sock");
   let sock_b = dir.path().join("b.sock");
   let sock_stall = dir.path().join("stall.sock");
@@ -3488,21 +3487,21 @@ http_test!(http_version_policy_h1_only_strict_h2_h2c_tcp_uds_overrides_and_pool_
   struct H2cTestServer {
     server: ntex::server::Server,
     system: ntex::rt::System,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<JoinHandle<()>>,
   }
   impl H2cTestServer {
     fn spawn_tcp() -> (Self, u16) {
       let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
       let port = listener.local_addr().unwrap().port();
       let (tx, rx) = std::sync::mpsc::channel();
-      let thread = std::thread::Builder::new()
+      let thread = thread::Builder::new()
         .name("cordis-h2c-tcp-test".into())
         .spawn(move || {
           ntex::rt::System::new("cordis-h2c-tcp-test", ntex::rt::DefaultRuntime).block_on(async move {
             let srv = ntex::server::build()
               .workers(1)
               .disable_signals()
-              .listen("h2c-tcp", listener, ntex::SharedCfg::default(), async |_| {
+              .listen("h2c-tcp", listener, SharedCfg::default(), async |_| {
                 HttpService::h2(async |mut req: NtexReq| -> Result<NtexResp, std::io::Error> {
                   let mut body = Vec::new();
                   while let Some(chunk) = req.payload().next().await {
@@ -3530,14 +3529,14 @@ http_test!(http_version_policy_h1_only_strict_h2_h2c_tcp_uds_overrides_and_pool_
       let _ = std::fs::remove_file(&path);
       let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
       let (tx, rx) = std::sync::mpsc::channel();
-      let thread = std::thread::Builder::new()
+      let thread = thread::Builder::new()
         .name("cordis-h2c-uds-test".into())
         .spawn(move || {
           ntex::rt::System::new("cordis-h2c-uds-test", ntex::rt::DefaultRuntime).block_on(async move {
             let srv = ntex::server::build()
               .workers(1)
               .disable_signals()
-              .listen_uds("h2c-uds", listener, ntex::SharedCfg::default(), async |_| {
+              .listen_uds("h2c-uds", listener, SharedCfg::default(), async |_| {
                 HttpService::h2(async |mut req: NtexReq| -> Result<NtexResp, std::io::Error> {
                   let mut body = Vec::new();
                   while let Some(chunk) = req.payload().next().await {
@@ -3606,7 +3605,7 @@ http_test!(http_version_policy_h1_only_strict_h2_h2c_tcp_uds_overrides_and_pool_
   // 4. Cleartext h2c (Http2PriorKnowledge) over Unix socket
   #[cfg(unix)]
   {
-    let dir = crate::common::TempDir::new("cordis-h2c-uds");
+    let dir = TempDir::new("cordis-h2c-uds");
     let sock = dir.path().join("h2c.sock");
     let sock_str = sock.to_str().unwrap().to_owned();
     let h2c_uds = H2cTestServer::spawn_uds(sock);
@@ -3709,7 +3708,7 @@ http_test!(worker_backpressure_bounds_in_flight_and_honors_abort_and_timeout, {
     let (active, peak, tx, rel) = (Arc::clone(&a_s), Arc::clone(&p_s), entered_tx.clone(), Arc::clone(&rel_s));
     async move {
       let mut buf = [0u8; 1024];
-      if tokio::io::AsyncReadExt::read(&mut tcp, &mut buf).await.unwrap_or(0) == 0 {
+      if AsyncReadExt::read(&mut tcp, &mut buf).await.unwrap_or(0) == 0 {
         return;
       }
       let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
@@ -3720,7 +3719,7 @@ http_test!(worker_backpressure_bounds_in_flight_and_honors_abort_and_timeout, {
       n.as_mut().enable();
       n.await;
       active.fetch_sub(1, Ordering::SeqCst);
-      let _ = tokio::io::AsyncWriteExt::write_all(&mut tcp, &http_ok_response(b"ok", false)).await;
+      let _ = AsyncWriteExt::write_all(&mut tcp, &http_ok_response(b"ok", false)).await;
     }
   })
   .await;

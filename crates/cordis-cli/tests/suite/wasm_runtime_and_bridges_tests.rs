@@ -1794,7 +1794,7 @@ async fn ssr_bridge_rejects_reentrant_render_fragment_immediately() {
       reg_method.len(),
       reg_payload.len()
     );
-    crate::common::wasm_helpers::build_guest_component_wasm(crate::common::wasm_helpers::HostImports::CALL_ONLY, 1, 4096, &impl_body)
+    build_guest_component_wasm(HostImports::CALL_ONLY, 1, 4096, &impl_body)
   }
   let ctx = Context::new();
   let (bridge, rpc) = crate::common::ssr_rpc_pair();
@@ -1847,7 +1847,7 @@ async fn secondary_prewarm_apply_deduplicates_ssr_server_and_timer_registrations
   let _p2 = ctx.provide_named(SERVICE_SERVER, Arc::new(server_rpc_service(route_registry.clone()))).unwrap();
   let _p3 = ctx.provide_named(SERVICE_TIMER, Arc::new(timer_rpc_service(ctx.clone()))).unwrap();
   let limits = WasmResourceLimits { max_concurrent_instances: Some(2), max_head_hooks_per_plugin: 1, max_routes_per_plugin: 1, max_active_timers: 1, ..Default::default() };
-  let mut man = cordis_package_wasm::WasmPluginManifest::new("prewarm-dedup");
+  let mut man = WasmPluginManifest::new("prewarm-dedup");
   man.inject = [SERVICE_SSR, SERVICE_SERVER, SERVICE_TIMER].into_iter().map(str::to_owned).collect();
   man.allowed_events.insert("tick".into());
   let loader = crate::common::allow_unsigned_loader_with_limits(limits).with_allowed_inject([SERVICE_SSR, SERVICE_SERVER, SERVICE_TIMER]).with_allowed_events(["tick"]);
@@ -1993,7 +1993,7 @@ async fn wasm_fs_scope_confines_policy_rejects_symlink_fs_root_and_does_not_cach
   let base_scope = WasmFsScope::new(fs.clone(), ws_url).unwrap();
   assert!(base_scope.fs().policy().is_some());
   for bad_root in ["link_inside", "link_outside", "link_dangling"] {
-    crate::common::assert_err_contains(base_scope.sub_scope_async(bad_root).await, "symlink");
+    assert_err_contains(base_scope.sub_scope_async(bad_root).await, "symlink");
   }
   assert!(!base_scope.sub_scope_async("lazy_dir").await.unwrap().is_canonicalized());
   let rpc = fs_rpc_service(base_scope.clone());
@@ -2047,7 +2047,7 @@ async fn ssr_render_template_offloads_to_blocking_pool_and_redacts_all_error_var
   assert_eq!(rpc_err(&rpc, &caller, "render_template", &RenderTemplateRequest { template_id: "ok.cordis".into(), props: valid_props }).await, "template props trailing bytes rejected");
   let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
   let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-  let (entered_tx, release_rx) = (std::sync::Mutex::new(Some(entered_tx)), std::sync::Mutex::new(release_rx));
+  let (entered_tx, release_rx) = (Mutex::new(Some(entered_tx)), Mutex::new(release_rx));
   tpl_svc.register_host_fn("gate", move |_| {
     if let Some(tx) = entered_tx.lock().unwrap().take() {
       let _ = tx.send(());
@@ -2142,7 +2142,7 @@ crate::common::mt_test!(native_runtime_fs_root_ceiling_confines_std_fs_and_denie
       crate::common::wasm_helpers::escape_wat_bytes(svc_name.as_bytes()),
       svc_name.len()
     );
-    crate::common::wasm_helpers::build_guest_component_wasm(crate::common::wasm_helpers::HostImports { call: true, provide: true, emit: false, log: false }, 1, 4096, &impl_body)
+    build_guest_component_wasm(HostImports { call: true, provide: true, emit: false, log: false }, 1, 4096, &impl_body)
   };
   let tmp = TestProject::new("native-rt-fs-ceiling");
   tmp.write_file("data/allowed.txt", b"confined-ok");
@@ -2151,8 +2151,8 @@ crate::common::mt_test!(native_runtime_fs_root_ceiling_confines_std_fs_and_denie
   tmp.write_file("fs_unrooted.wasm", build_fs_probe_wasm("fs_unrooted"));
   let cfg_path = tmp.write_file("cordis.yml", "- id: fs-confined\n  name: ./fs_confined.wasm\n  inject: [\"fs\"]\n  fs_root: data\n  allowed_provides: [fs_confined]\n- id: fs-unrooted\n  name: ./fs_unrooted.wasm\n  inject: [\"fs\"]\n  allowed_provides: [fs_unrooted]\n");
   let mut default_cfg =
-    WorkerConfig { base_url: Some(tmp.path().to_string_lossy().into()), path: cfg_path.to_string_lossy().into(), allow_unsigned_wasm: true, env: crate::common::no_env_opts(), ..Default::default() };
-  let default_rt = crate::common::boot_runtime(&default_cfg).await;
+    WorkerConfig { base_url: Some(tmp.path().to_string_lossy().into()), path: cfg_path.to_string_lossy().into(), allow_unsigned_wasm: true, env: no_env_opts(), ..Default::default() };
+  let default_rt = boot_runtime(&default_cfg).await;
   assert_eq!(default_rt.wasm_loader().fs_root(), None);
   let default_err =
     default_rt.ctx().service_named::<WasmRpcService>("fs_confined").unwrap().call("read", encode_postcard(&FsReadFileRequest { path: "allowed.txt".into() }).unwrap()).await.unwrap_err();
@@ -2160,9 +2160,9 @@ crate::common::mt_test!(native_runtime_fs_root_ceiling_confines_std_fs_and_denie
   default_rt.shutdown().await;
   let mut dot_cfg = default_cfg.clone();
   dot_cfg.wasm_fs_root = Some(".".into());
-  crate::common::assert_err_contains(crate::common::try_boot_runtime(&dot_cfg).await, "unconfined workspace root");
+  assert_err_contains(crate::common::try_boot_runtime(&dot_cfg).await, "unconfined workspace root");
   default_cfg.wasm_fs_root = Some("data".into());
-  let rt = crate::common::boot_runtime(&default_cfg).await;
+  let rt = boot_runtime(&default_cfg).await;
   assert_eq!(rt.wasm_loader().fs_root(), Some("data"));
   let (confined_svc, unrooted_svc) = (rt.ctx().service_named::<WasmRpcService>("fs_confined").unwrap(), rt.ctx().service_named::<WasmRpcService>("fs_unrooted").unwrap());
   let ok_resp: FsReadFileResponse = decode_postcard(&confined_svc.call("read", encode_postcard(&FsReadFileRequest { path: "allowed.txt".into() }).unwrap()).await.unwrap()).unwrap();
@@ -2180,7 +2180,7 @@ crate::common::mt_test!(ssr_render_template_redacts_cancelled_and_cancels_blocki
   let calls = Arc::new(AtomicUsize::new(0));
   let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
   let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-  let (entered_tx, release_rx, calls_fn) = (std::sync::Mutex::new(Some(entered_tx)), std::sync::Mutex::new(release_rx), Arc::clone(&calls));
+  let (entered_tx, release_rx, calls_fn) = (Mutex::new(Some(entered_tx)), Mutex::new(release_rx), Arc::clone(&calls));
   tpl.register_host_fn("step", move |_| {
     let idx = calls_fn.fetch_add(1, Ordering::AcqRel);
     if idx == 0 {
@@ -2293,7 +2293,7 @@ async fn wasm_fs_scope_invalid_url_and_native_runtime_boot_propagates_error() {
   let scope_err = WasmFsScope::new(fs, Url::parse("file:///tmp/invalid?query=1").unwrap()).err().unwrap().to_string();
   assert!(scope_err.contains("query") || scope_err.contains("fragment") || scope_err.contains("root"));
   let cfg_path = tmp.write_file("cordis.yml", "[]\n");
-  let cfg = WorkerConfig { base_url: Some("not-a-valid-root:///%%%".into()), path: cfg_path.to_string_lossy().into(), env: crate::common::no_env_opts(), ..Default::default() };
+  let cfg = WorkerConfig { base_url: Some("not-a-valid-root:///%%%".into()), path: cfg_path.to_string_lossy().into(), env: no_env_opts(), ..Default::default() };
   let boot_err = crate::common::try_boot_runtime_with_env(&cfg, Some(&BTreeMap::new())).await.err().unwrap().to_string();
   assert!(boot_err.contains("base directory") || boot_err.contains("invalid"));
 }
@@ -2344,7 +2344,7 @@ fn config_direct_deserializer_handles_camel_case_and_nested_values() {
 #[tokio::test]
 async fn include_accepts_typed_wasm_manifests_and_enforces_signed_sidecar_immutability() {
   let tmp = TestProject::new("typed-manifest");
-  let wasm_bytes = crate::common::build_static_plugin_wasm(&[], b"ok");
+  let wasm_bytes = build_static_plugin_wasm(&[], b"ok");
   tmp.write_file("demo.wasm", &wasm_bytes);
   tmp.write_file("cordis.yml", "- id: p1\n  name: ./demo.wasm\n");
   let (fs, _guard) = tmp.local_fs();
@@ -2366,8 +2366,8 @@ async fn include_accepts_typed_wasm_manifests_and_enforces_signed_sidecar_immuta
   inc.dispose().await.unwrap();
   let mut signed_sidecar = WasmPluginManifest::new("demo");
   signed_sidecar.allowed_events.insert("safe:event".into());
-  let kp = cordis_integrity::MlDsa65Keypair::generate().unwrap();
-  crate::common::sign_manifest_in_place(&kp, &mut signed_sidecar, &wasm_bytes);
+  let kp = MlDsa65Keypair::generate().unwrap();
+  sign_manifest_in_place(&kp, &mut signed_sidecar, &wasm_bytes);
   tmp.write_file("demo.wasm.postcard", postcard::to_allocvec(&signed_sidecar).unwrap());
   tmp.write_file("cordis.yml", "- id: p1\n  name: ./demo.wasm\n  events:\n    - evil:event\n");
   let err = Include::start(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new()).await.err().unwrap();
@@ -2458,7 +2458,7 @@ async fn signed_wasm_boot_uses_prevalidated_manifests_and_async_loader_init() {
   manifest = manifest.with_signature(env);
   dir.write_file("signed_plug.wasm.postcard", encode_postcard(&manifest).unwrap());
   let cfg_path = dir.write_file("cordis.yml", "- id: signed-boot-plug\n  name: ./signed_plug.wasm\n");
-  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), env: crate::common::no_env_opts(), ..Default::default() };
+  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), env: no_env_opts(), ..Default::default() };
   let log_svc = build_logger(&cfg).unwrap();
   let rt =
     NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), extra_trust_keys: &[kp.public_key().clone()], ..Default::default() })
@@ -2481,8 +2481,8 @@ fn inline_allowed_events_alias_and_deep_config_recursion_guard() {
   assert_eq!((valid_routes[0].method.as_str(), valid_routes[0].path.as_str()), ("GET", "/health"));
   assert_eq!((valid_routes[1].method.as_str(), valid_routes[1].path.as_str()), ("POST", "/items"));
   assert_eq!((valid_routes[2].method.as_str(), valid_routes[2].path.as_str(), valid_routes[2].max_body_bytes), ("PUT", "/items/1", 4096));
-  crate::common::assert_err_contains(parse_decl_wasi_http_routes(&cfg_val!({ "routes": "NOPE /bad" })), "NOPE");
-  crate::common::assert_err_contains(parse_decl_wasi_http_routes(&cfg_val!({ "routes": "GET relative/path" })), "/");
+  assert_err_contains(parse_decl_wasi_http_routes(&cfg_val!({ "routes": "NOPE /bad" })), "NOPE");
+  assert_err_contains(parse_decl_wasi_http_routes(&cfg_val!({ "routes": "GET relative/path" })), "/");
   let mut deep = cfg_val!("leaf");
   for _ in 0..80 {
     deep = ConfigValue::object(vec![("nested".into(), deep)]);
@@ -2498,8 +2498,8 @@ async fn declarative_wasi_http_routes_mount_at_startup_and_rebind_on_hmr_reload(
   let cfg_path = dir.write_file(
     "cordis.yml", "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: \"127.0.0.1\"\n    port: 0\n- id: wasi-api\n  name: ./handler.wasm\n  routes:\n    - \"GET /wasi-hello\"\n",
   );
-  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), env: crate::common::no_env_opts(), allow_unsigned_wasm: true, ..Default::default() };
-  let rt = crate::common::boot_runtime(&cfg).await;
+  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), env: no_env_opts(), allow_unsigned_wasm: true, ..Default::default() };
+  let rt = boot_runtime(&cfg).await;
   let port = rt.ctx().get_named::<cordis_server::Server>("std:server").unwrap().port();
   let resp_v1 = crate::common::send_raw_http_get(port, "/wasi-hello").await;
   assert!(resp_v1.starts_with("HTTP/1.1 200") && resp_v1.contains("wasi-hello-v1"));
@@ -2526,8 +2526,8 @@ async fn wasm_std_http_bridge_is_isolated_from_host_http_credentials_and_interce
   .await;
   let dir = TestProject::new("wasm-http-bridge-isolation");
   let cfg_path = dir.write_file("cordis.yml", "- id: host-http\n  name: \"@cordisjs/http\"\n  config:\n    allow_loopback: true\n    block_private_ips: false\n    headers:\n      ops:\n        - - Authorization\n          - Set: \"Bearer host-secret-token\"\n        - - x-host-default\n          - Set: \"host-only-value\"\n");
-  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), env: crate::common::no_env_opts(), allow_loopback_http: true, ..Default::default() };
-  let rt = crate::common::boot_runtime(&cfg).await;
+  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), env: no_env_opts(), allow_loopback_http: true, ..Default::default() };
+  let rt = boot_runtime(&cfg).await;
   let intercepted_ctx = rt.ctx().intercept::<Http>(HttpConfig::new().header("x-host-intercept", "secret-interceptor-value"));
   let host_resp = rt.ctx().get_named::<Http>("std:http").unwrap().for_context(&intercepted_ctx).request(&format!("http://{addr}/host"), RequestConfig::new().method("GET")).await.unwrap();
   let host_echo = String::from_utf8_lossy(&host_resp.bytes().await.unwrap()).to_ascii_lowercase();
@@ -2562,8 +2562,8 @@ async fn declarative_wasi_http_wildcard_route_matches_all_methods() {
   dir.write_file("wildcard.wasm", build_wasi_http_responder_wasm(200, "wildcard-ok"));
   let cfg_path = dir
     .write_file("cordis.yml", "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: \"127.0.0.1\"\n    port: 0\n- id: wasi-any\n  name: ./wildcard.wasm\n  routes:\n    - \"* /wasi-any\"\n");
-  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), env: crate::common::no_env_opts(), allow_unsigned_wasm: true, ..Default::default() };
-  let rt = crate::common::boot_runtime(&cfg).await;
+  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), env: no_env_opts(), allow_unsigned_wasm: true, ..Default::default() };
+  let rt = boot_runtime(&cfg).await;
   let port = rt.ctx().get_named::<cordis_server::Server>("std:server").unwrap().port();
   for method in ["GET", "POST", "PUT", "DELETE", "PATCH"] {
     let resp = crate::common::send_raw_http_request(port, &format!("{method} /wasi-any HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
@@ -2609,7 +2609,7 @@ async fn native_runtime_wires_wasi_cloud_with_shared_kv_env_allowlist_and_loggin
   let penv = BTreeMap::from([("ALLOWED_VAR".into(), "from-cli-env".into()), ("DENIED_VAR".into(), "top-secret".into())]);
   let cfg = WorkerConfig {
     path: cfg_path.to_string_lossy().into(),
-    env: crate::common::no_env_opts(),
+    env: no_env_opts(),
     env_allow: vec!["ALLOWED_VAR".into()],
     allow_unsigned_wasm: true,
     log_file: Some(log_path.to_string_lossy().into()),
@@ -2632,8 +2632,8 @@ async fn live_config_reload_mounts_and_unmounts_declarative_wasi_http_routes() {
   dir.write_file("handler.wasm", build_wasi_http_responder_wasm(200, "wasi-live-ok"));
   let base_yml = "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: \"127.0.0.1\"\n    port: 0\n- id: wasi-api\n  name: ./handler.wasm\n";
   let cfg_path = dir.write_file("cordis.yml", base_yml);
-  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), env: crate::common::no_env_opts(), allow_unsigned_wasm: true, ..Default::default() };
-  let rt = crate::common::boot_runtime(&cfg).await;
+  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), env: no_env_opts(), allow_unsigned_wasm: true, ..Default::default() };
+  let rt = boot_runtime(&cfg).await;
   let port = rt.ctx().get_named::<cordis_server::Server>("std:server").unwrap().port();
   assert!(crate::common::send_raw_http_get(port, "/live-route").await.starts_with("HTTP/1.1 404"));
   std::fs::write(&cfg_path, format!("{base_yml}  routes:\n    - \"GET /live-route\"\n")).unwrap();
@@ -2654,13 +2654,13 @@ async fn cli_variable_flags_populate_wasi_cloud_variables_store() {
   let cfg_path = dir.write_file("cordis.yml", "[]\n");
   let cfg = WorkerConfig {
     path: cfg_path.to_string_lossy().into(),
-    env: crate::common::no_env_opts(),
+    env: no_env_opts(),
     variables: vec![("API_KEY".into(), "from-cli-flag".into()), ("APP_MODE".into(), "staging".into())],
     kv_store: Some(dir.path().join("kv.snapshot").to_string_lossy().into()),
     ..Default::default()
   };
-  let rt = crate::common::boot_runtime(&cfg).await;
-  let var_rpc = rt.ctx().get_named::<WasmRpcService>(cordis_package_wasm::wire::services::SERVICE_VARIABLES).unwrap();
+  let rt = boot_runtime(&cfg).await;
+  let var_rpc = rt.ctx().get_named::<WasmRpcService>(SERVICE_VARIABLES).unwrap();
   let caller = pcaller(1, &WasmResourceLimits::default()).with_allowed_variables(sset(&["API_KEY", "APP_MODE"]));
   assert_eq!(rpc_ok::<_, VariableGetResponse>(&var_rpc, &caller, "get", &VariableGetRequest { key: "API_KEY".into() }).await.value.as_deref(), Some("from-cli-flag"));
   assert_eq!(rpc_ok::<_, VariableGetResponse>(&var_rpc, &caller, "get", &VariableGetRequest { key: "APP_MODE".into() }).await.value.as_deref(), Some("staging"));
@@ -2697,12 +2697,11 @@ async fn signed_wasm_sig_boot_preserves_capabilities_and_profile_with_blank_mani
   .unwrap();
   let blank_wasm = dir.write_file("blank_plug.wasm", &wasm_bytes);
   dir.write_file("blank_plug.wasm.postcard", encode_postcard(&WasmPluginManifest::new("")).unwrap());
-  let blank_env = cordis_package_wasm::sign_wasm_artifact(&cordis_cli::load_secret_key(&sk).unwrap(), &wasm_bytes, Some("explicit-decl-id".into()), None).unwrap();
+  let blank_env = sign_wasm_artifact(&cordis_cli::load_secret_key(&sk).unwrap(), &wasm_bytes, Some("explicit-decl-id".into()), None).unwrap();
   std::fs::write(cordis_package_wasm::wasm_signature_sidecar_path(&blank_wasm), cordis_package_wasm::encode_wasm_envelope(&blank_env).unwrap()).unwrap();
   let cfg_path = dir.write_file("cordis.yml", "- id: policy-plug\n  name: ./policy_plug.wasm\n- id: explicit-decl-id\n  name: ./blank_plug.wasm\n");
-  let cfg =
-    WorkerConfig { path: cfg_path.to_string_lossy().into(), env: crate::common::no_env_opts(), trust_keys: vec![ts.to_string_lossy().into()], allow_unsigned_wasm: false, ..Default::default() };
-  let rt = crate::common::boot_runtime(&cfg).await;
+  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), env: no_env_opts(), trust_keys: vec![ts.to_string_lossy().into()], allow_unsigned_wasm: false, ..Default::default() };
+  let rt = boot_runtime(&cfg).await;
   let plugins = rt.include().wasm_plugins().all();
   assert_eq!(plugins.len(), 2);
   let policy = plugins.iter().find(|p| p.manifest.name == "policy-plug").unwrap();
@@ -2717,28 +2716,23 @@ async fn kv_store_persists_across_runtime_restarts_and_memory_mode_skips_disk() 
   let cfg_path = dir.write_file("cordis.yml", "[]\n");
   let default_snapshot = dir.path().join(".cordis").join("kv.postcard");
   let caller = pcaller(1, &WasmResourceLimits::default()).with_allowed_kv_stores(sset(&["app"]));
-  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), base_url: Some(dir.path().to_string_lossy().into()), env: crate::common::no_env_opts(), ..Default::default() };
-  crate::common::boot_runtime(&cfg).await.shutdown().await;
+  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), base_url: Some(dir.path().to_string_lossy().into()), env: no_env_opts(), ..Default::default() };
+  boot_runtime(&cfg).await.shutdown().await;
   assert!(!default_snapshot.exists());
-  let rt1 = crate::common::boot_runtime(&cfg).await;
+  let rt1 = boot_runtime(&cfg).await;
   let kv1 = rt1.ctx().get_named::<WasmRpcService>(cordis_package_wasm::wire::services::SERVICE_KV).unwrap();
   rpc_unit(&kv1, &caller, "set", &KvSetRequest { store: "app".into(), key: "counter".into(), value: b"42".to_vec() }).await;
   rt1.shutdown().await;
   assert!(default_snapshot.exists());
-  let rt2 = crate::common::boot_runtime(&cfg).await;
+  let rt2 = boot_runtime(&cfg).await;
   let kv2 = rt2.ctx().get_named::<WasmRpcService>(cordis_package_wasm::wire::services::SERVICE_KV).unwrap();
   assert_eq!(rpc_ok::<_, KvGetResponse>(&kv2, &caller, "get", &KvGetRequest { store: "app".into(), key: "counter".into() }).await.value.as_deref(), Some(&b"42"[..]));
   rt2.shutdown().await;
   let mem_dir = TestProject::new("kv-memory-mode");
   let mem_cfg_path = mem_dir.write_file("cordis.yml", "[]\n");
-  let cfg_mem = WorkerConfig {
-    path: mem_cfg_path.to_string_lossy().into(),
-    base_url: Some(mem_dir.path().to_string_lossy().into()),
-    env: crate::common::no_env_opts(),
-    kv_store: Some("memory".into()),
-    ..Default::default()
-  };
-  let rt_mem = crate::common::boot_runtime(&cfg_mem).await;
+  let cfg_mem =
+    WorkerConfig { path: mem_cfg_path.to_string_lossy().into(), base_url: Some(mem_dir.path().to_string_lossy().into()), env: no_env_opts(), kv_store: Some("memory".into()), ..Default::default() };
+  let rt_mem = boot_runtime(&cfg_mem).await;
   let kv_mem = rt_mem.ctx().get_named::<WasmRpcService>(cordis_package_wasm::wire::services::SERVICE_KV).unwrap();
   rpc_unit(&kv_mem, &caller, "set", &KvSetRequest { store: "app".into(), key: "ephemeral".into(), value: b"yes".to_vec() }).await;
   rt_mem.shutdown().await;
@@ -2759,17 +2753,17 @@ fn parse_template_config_value_applies_render_options() {
     (cfg.render_options.boundary_timeout, cfg.render_options.render_timeout, cfg.render_options.max_output_bytes, cfg.render_options.max_suspense_boundaries, cfg.render_options.emit_link_headers),
     (Some(Duration::from_millis(2500)), None, Some(65536), Some(16), false)
   );
-  crate::common::assert_err_contains(parse_template_config_value(&cfg_val!({ "render_options": { "error_mode": "bogus" } })), "error_mode");
-  crate::common::assert_err_contains(parse_template_config_value(&cfg_val!({ "dir": "../escape" })), "..");
-  crate::common::assert_err_contains(parse_template_config_value(&cfg_val!({ "routes": { "no-leading-slash": "index.cordis" } })), "/");
+  assert_err_contains(parse_template_config_value(&cfg_val!({ "render_options": { "error_mode": "bogus" } })), "error_mode");
+  assert_err_contains(parse_template_config_value(&cfg_val!({ "dir": "../escape" })), "..");
+  assert_err_contains(parse_template_config_value(&cfg_val!({ "routes": { "no-leading-slash": "index.cordis" } })), "/");
 }
 #[tokio::test]
 async fn kv_store_empty_shutdown_overwrites_stale_snapshot_preventing_resurrection() {
   let dir = TestProject::new("kv-empty-shutdown-no-resurrect");
   let cfg_path = dir.write_file("cordis.yml", "[]\n");
   let caller = pcaller(1, &WasmResourceLimits::default()).with_allowed_kv_stores(sset(&["app"]));
-  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), base_url: Some(dir.path().to_string_lossy().into()), env: crate::common::no_env_opts(), ..Default::default() };
-  let rt1 = crate::common::boot_runtime(&cfg).await;
+  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), base_url: Some(dir.path().to_string_lossy().into()), env: no_env_opts(), ..Default::default() };
+  let rt1 = boot_runtime(&cfg).await;
   rpc_unit(
     &rt1.ctx().get_named::<WasmRpcService>(cordis_package_wasm::wire::services::SERVICE_KV).unwrap(),
     &caller,
@@ -2778,12 +2772,12 @@ async fn kv_store_empty_shutdown_overwrites_stale_snapshot_preventing_resurrecti
   )
   .await;
   rt1.shutdown().await;
-  let rt2 = crate::common::boot_runtime(&cfg).await;
+  let rt2 = boot_runtime(&cfg).await;
   let kv2 = rt2.ctx().get_named::<WasmRpcService>(cordis_package_wasm::wire::services::SERVICE_KV).unwrap();
   assert_eq!(rpc_ok::<_, KvGetResponse>(&kv2, &caller, "get", &KvGetRequest { store: "app".into(), key: "ephemeral".into() }).await.value.as_deref(), Some(&b"v1"[..]));
   rpc_unit(&kv2, &caller, "delete", &cordis_package_wasm::wire::services::kv::KvDeleteRequest { store: "app".into(), key: "ephemeral".into() }).await;
   rt2.shutdown().await;
-  let rt3 = crate::common::boot_runtime(&cfg).await;
+  let rt3 = boot_runtime(&cfg).await;
   let kv3 = rt3.ctx().get_named::<WasmRpcService>(cordis_package_wasm::wire::services::SERVICE_KV).unwrap();
   assert_eq!(rpc_ok::<_, KvGetResponse>(&kv3, &caller, "get", &KvGetRequest { store: "app".into(), key: "ephemeral".into() }).await.value, None);
   rt3.shutdown().await;
@@ -2793,15 +2787,9 @@ async fn invalid_live_config_reload_prevalidates_and_preserves_active_wasm_plugi
   let dir = TestProject::new("live-reload-prevalidate");
   dir.write_file("plug.wasm", build_static_plugin_wasm(&[], &[]));
   let cfg_path = dir.write_file("cordis.yml", "- id: active-plug\n  name: \"./plug.wasm\"\n");
-  let cfg = WorkerConfig {
-    path: cfg_path.to_string_lossy().into(),
-    base_url: Some(dir.path().to_string_lossy().into()),
-    allow_unsigned_wasm: true,
-    watch: false,
-    env: crate::common::no_env_opts(),
-    ..Default::default()
-  };
-  let rt = crate::common::boot_runtime(&cfg).await;
+  let cfg =
+    WorkerConfig { path: cfg_path.to_string_lossy().into(), base_url: Some(dir.path().to_string_lossy().into()), allow_unsigned_wasm: true, watch: false, env: no_env_opts(), ..Default::default() };
+  let rt = boot_runtime(&cfg).await;
   assert_eq!(rt.include().effective_tree().len(), 1);
   let before_uid = rt.include().children().into_iter().find(|(id, _)| id == "active-plug").unwrap().1.id();
   std::fs::write(&cfg_path, "- id: active-plug\n  name: \"./plug.wasm\"\n  routes:\n    - path: \"invalid-no-slash\"\n").unwrap();
@@ -2821,15 +2809,9 @@ async fn include_prevalidated_wasm_cache_is_revision_scoped_and_cleared_on_dispo
   let dir = TestProject::new("preval-rev-scope");
   dir.write_file("plug.wasm", build_static_plugin_wasm(&[], &[]));
   let cfg_path = dir.write_file("cordis.yml", "- id: p1\n  name: \"./plug.wasm\"\n");
-  let cfg = WorkerConfig {
-    path: cfg_path.to_string_lossy().into(),
-    base_url: Some(dir.path().to_string_lossy().into()),
-    allow_unsigned_wasm: true,
-    watch: false,
-    env: crate::common::no_env_opts(),
-    ..Default::default()
-  };
-  let rt = crate::common::boot_runtime(&cfg).await;
+  let cfg =
+    WorkerConfig { path: cfg_path.to_string_lossy().into(), base_url: Some(dir.path().to_string_lossy().into()), allow_unsigned_wasm: true, watch: false, env: no_env_opts(), ..Default::default() };
+  let rt = boot_runtime(&cfg).await;
   assert_eq!(rt.include().children().len(), 1);
   std::fs::write(&cfg_path, "- id: p1\n  name: \"./plug.wasm\"\n  routes:\n    - path: \"no-leading-slash\"\n").unwrap();
   assert!(rt.include().refresh().await.unwrap_err().to_string().contains("WASI_HTTP_ROUTE_INVALID"));
@@ -2856,7 +2838,7 @@ async fn wasi_dir_ceiling_enforces_ro_rw_isolation_warnings_and_manifestless_cli
     allow_unsigned_wasm: true,
     wasm_preopened_dirs: dirs,
     wasm_plugins: cli_wasm,
-    env: crate::common::no_env_opts(),
+    env: no_env_opts(),
     ..Default::default()
   };
   let yaml_with_rw_and_none = format!(
@@ -2881,23 +2863,20 @@ async fn wasi_dir_ceiling_enforces_ro_rw_isolation_warnings_and_manifestless_cli
   assert!(eff_ro.preopened_dirs.len() == 1 && eff_ro.preopened_dirs[0].mode == WasmWasiPreopenMode::ReadOnly);
   assert!(logs2.iter().any(|l| l.contains("downgraded to read-only")));
   rt2.shutdown().await;
-  let rt3 = crate::common::boot_runtime(&make_cfg(&yaml_with_rw_and_none, vec![WasmWasiPreopenDir::read_write("./data", "/data")], vec![])).await;
+  let rt3 = boot_runtime(&make_cfg(&yaml_with_rw_and_none, vec![WasmWasiPreopenDir::read_write("./data", "/data")], vec![])).await;
   let eff_rw = rt3.wasm_loader().resolve_manifest_wasi_policy(&req_manifest).unwrap();
   assert!(eff_rw.preopened_dirs.len() == 1 && eff_rw.preopened_dirs[0].mode == WasmWasiPreopenMode::ReadWrite);
   assert!(!rt3.include().wasm_plugins().all().is_empty());
   assert!(parse_decl_wasm_manifest(&rt3.include().effective_tree()[1]).unwrap().wasi.is_none());
   rt3.shutdown().await;
-  let rt4 = crate::common::boot_runtime(&make_cfg("[]\n", vec![WasmWasiPreopenDir::read_only("./data", "/data")], vec!["./plug.wasm".into()])).await;
+  let rt4 = boot_runtime(&make_cfg("[]\n", vec![WasmWasiPreopenDir::read_only("./data", "/data")], vec!["./plug.wasm".into()])).await;
   let cli_plugin = rt4.include().wasm_plugins().all().into_iter().next().unwrap();
   let cli_wasi = rt4.wasm_loader().resolve_manifest_wasi_policy(&cli_plugin.manifest).unwrap();
   assert!(cli_wasi.preopened_dirs.len() == 1 && cli_wasi.preopened_dirs[0].guest_path == "/data" && cli_wasi.preopened_dirs[0].mode == WasmWasiPreopenMode::ReadOnly);
   rt4.shutdown().await;
-  crate::common::assert_err_contains(crate::common::try_boot_runtime(&make_cfg("[]\n", vec![WasmWasiPreopenDir::read_only("./does-not-exist", "/x")], vec![])).await, "WASI `--dir` host path");
+  assert_err_contains(crate::common::try_boot_runtime(&make_cfg("[]\n", vec![WasmWasiPreopenDir::read_only("./does-not-exist", "/x")], vec![])).await, "WASI `--dir` host path");
   let regular_file = dir.write_file("not-a-dir.txt", "hi");
-  crate::common::assert_err_contains(
-    crate::common::try_boot_runtime(&make_cfg("[]\n", vec![WasmWasiPreopenDir::read_only(regular_file.to_string_lossy().into_owned(), "/x")], vec![])).await,
-    "is not a directory",
-  );
+  assert_err_contains(crate::common::try_boot_runtime(&make_cfg("[]\n", vec![WasmWasiPreopenDir::read_only(regular_file.to_string_lossy().into_owned(), "/x")], vec![])).await, "is not a directory");
 }
 #[tokio::test]
 async fn signed_wasm_plugin_with_wasi_none_cannot_bypass_cli_dir_ceiling() {
@@ -2958,7 +2937,7 @@ async fn signed_wasm_plugin_with_wasi_none_cannot_bypass_cli_dir_ceiling() {
       allow_unsigned_wasm: false,
       trust_keys: vec![pk_path.to_string_lossy().into()],
       wasm_preopened_dirs: vec![preopen],
-      env: crate::common::no_env_opts(),
+      env: no_env_opts(),
       ..Default::default()
     };
     async move {
@@ -3008,9 +2987,9 @@ async fn native_runtime_wasm_fs_service_uses_root_confined_local_fs_and_blocks_s
   let secret = outside.write_file("secret.txt", "host-secret");
   let sandbox = dir.create_dir("sandbox");
   std::fs::write(sandbox.join("inside.txt"), "inside-orig").unwrap();
-  std::os::unix::fs::symlink(&secret, sandbox.join("leaf_escape.txt")).unwrap();
-  std::os::unix::fs::symlink(sandbox.join("missing_target.txt"), sandbox.join("dangling_leaf.txt")).unwrap();
-  std::os::unix::fs::symlink(outside.path(), sandbox.join("dir_escape")).unwrap();
+  symlink(&secret, sandbox.join("leaf_escape.txt")).unwrap();
+  symlink(sandbox.join("missing_target.txt"), sandbox.join("dangling_leaf.txt")).unwrap();
+  symlink(outside.path(), sandbox.join("dir_escape")).unwrap();
   let cfg_path = dir.write_file("cordis.yml", "[]\n");
   let cfg =
     WorkerConfig { path: cfg_path.to_string_lossy().into(), base_url: Some(dir.path().to_string_lossy().into()), wasm_fs_root: Some("sandbox".into()), env: no_env_opts(), ..Default::default() };
@@ -3087,7 +3066,7 @@ async fn native_runtime_wasm_fs_none_denies_all_and_confined_root_denies_sibling
   let rt_sb = boot_runtime(&cfg_sb).await;
   let rpc_sb = rt_sb.ctx().get_named::<WasmRpcService>(cordis_package_wasm::wire::services::SERVICE_FS).expect("std:fs service");
   let inside_raw = rpc_sb.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "sandbox/inside.txt".into() }).unwrap()).await.unwrap();
-  let inside_resp: cordis_package_wasm::wire::fs::ReadFileResponse = cordis_package_wasm::decode_postcard(&inside_raw).unwrap();
+  let inside_resp: cordis_package_wasm::wire::fs::ReadFileResponse = decode_postcard(&inside_raw).unwrap();
   assert_eq!(inside_resp.data, b"inside-ok");
 
   assert_err_contains(rpc_sb.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "sibling.txt".into() }).unwrap()).await, "denied");
@@ -3123,7 +3102,7 @@ async fn ssr_template_routes_wire_real_wasm_head_hooks_slot_providers_and_restor
       reg_payload.len(),
       call_response.len(),
     );
-    crate::common::wasm_helpers::build_guest_component_wasm(crate::common::wasm_helpers::HostImports::CALL_ONLY, 1, 4096, &impl_body)
+    build_guest_component_wasm(HostImports::CALL_ONLY, 1, 4096, &impl_body)
   }
 
   async fn read_body(server: &Server, path: &str) -> (u16, String) {
@@ -3265,7 +3244,7 @@ async fn signed_cli_wasm_boot_dedupes_verification_and_preserves_profile_and_cei
     path: cfg_path.to_string_lossy().into(),
     base_url: Some(dir.path().to_string_lossy().into()),
     wasm_plugins: vec!["./cli_plug.wasm".into()],
-    env: crate::common::no_env_opts(),
+    env: no_env_opts(),
     ..Default::default()
   };
   let log_svc = build_logger(&cfg).unwrap();
@@ -3292,7 +3271,7 @@ async fn multi_instance_signed_wasm_boot_shares_verified_boot_cache() {
   manifest = manifest.with_signature(env);
   dir.write_file("shared.wasm.postcard", encode_postcard(&manifest).unwrap());
   let cfg_path = dir.write_file("cordis.yml", "- id: inst-a\n  name: ./shared.wasm\n- id: inst-b\n  name: ./shared.wasm\n");
-  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), base_url: Some(dir.path().to_string_lossy().into()), env: crate::common::no_env_opts(), ..Default::default() };
+  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), base_url: Some(dir.path().to_string_lossy().into()), env: no_env_opts(), ..Default::default() };
   let log_svc = build_logger(&cfg).unwrap();
   let rt =
     NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), extra_trust_keys: &[kp.public_key().clone()], ..Default::default() })
@@ -3325,7 +3304,7 @@ async fn signed_cli_wasm_boot_with_non_stem_manifest_preserves_profile_and_ceili
     base_url: Some(dir.path().to_string_lossy().into()),
     wasm_plugins: vec!["./my_plugin.wasm".into()],
     wasm_manifests: vec![manifest_path.to_string_lossy().into()],
-    env: crate::common::no_env_opts(),
+    env: no_env_opts(),
     ..Default::default()
   };
   let log_svc = build_logger(&cfg).unwrap();
@@ -3350,7 +3329,7 @@ async fn multi_instance_signed_wasm_without_sidecar_fails_closed_with_plugin_nam
   let env = sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some("inst-a".into()), None).unwrap();
   dir.write_file(cordis_package_wasm::wasm_signature_sidecar_path(&wasm_path).file_name().unwrap().to_str().unwrap(), cordis_package_wasm::encode_wasm_envelope(&env).unwrap());
   let cfg_path = dir.write_file("cordis.yml", "- id: inst-a\n  name: ./shared.wasm\n- id: inst-b\n  name: ./shared.wasm\n");
-  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), base_url: Some(dir.path().to_string_lossy().into()), env: crate::common::no_env_opts(), ..Default::default() };
+  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), base_url: Some(dir.path().to_string_lossy().into()), env: no_env_opts(), ..Default::default() };
   let log_svc = build_logger(&cfg).unwrap();
   let err =
     NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), extra_trust_keys: &[kp.public_key().clone()], ..Default::default() })
@@ -3382,7 +3361,7 @@ async fn duplicate_path_signed_wasm_rejects_conflicting_preloaded_manifest() {
     path: cfg_path.to_string_lossy().into(),
     base_url: Some(dir.path().to_string_lossy().into()),
     wasm_manifests: vec![conflict_path.to_string_lossy().into()],
-    env: crate::common::no_env_opts(),
+    env: no_env_opts(),
     ..Default::default()
   };
   let log_svc = build_logger(&cfg).unwrap();
@@ -3409,7 +3388,7 @@ async fn duplicate_path_signed_wasm_rejects_conflicting_preloaded_manifest() {
     base_url: Some(dir.path().to_string_lossy().into()),
     wasm_plugins: vec!["./shared.wasm".into()],
     wasm_manifests: vec![m2_path.to_string_lossy().into()],
-    env: crate::common::no_env_opts(),
+    env: no_env_opts(),
     ..Default::default()
   };
   let _ = m1_path;
@@ -3449,7 +3428,7 @@ async fn wasm_template_bridge_slots_props_render_template_reentrancy_and_helpers
       ok_len = ok_body.len(),
       empty_len = empty_body.len(),
     );
-    crate::common::wasm_helpers::build_guest_component_wasm(crate::common::wasm_helpers::HostImports::CALL_ONLY, 1, 4096, &impl_body)
+    build_guest_component_wasm(HostImports::CALL_ONLY, 1, 4096, &impl_body)
   }
 
   // Builds a WASM slot provider that attempts a nested `render_template` call inside `on-call`.
@@ -3473,7 +3452,7 @@ async fn wasm_template_bridge_slots_props_render_template_reentrancy_and_helpers
       pass_len = ok_pass.len(),
       rej_len = ok_rej.len(),
     );
-    crate::common::wasm_helpers::build_guest_component_wasm(crate::common::wasm_helpers::HostImports::CALL_ONLY, 1, 4096, &impl_body)
+    build_guest_component_wasm(HostImports::CALL_ONLY, 1, 4096, &impl_body)
   }
 
   let ctx = Context::new();
@@ -3510,7 +3489,7 @@ async fn wasm_template_bridge_slots_props_render_template_reentrancy_and_helpers
   tpl_svc.register_template("cli/leaf.cordis", "<p>LEAF</p>").unwrap();
   tpl_svc.register_async_slot("async_slot", || async { Ok("<em>ASYNC_SLOT</em>".to_owned()) });
   let _tp = ctx.provide(Arc::clone(&tpl_svc)).unwrap();
-  let ctx = ctx.intercept::<TemplateService>(cordis_template::TemplateInterceptMeta { namespace: Some("cli".into()) });
+  let ctx = ctx.intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some("cli".into()) });
 
   let loader = crate::common::allow_unsigned_loader_with_limits(WasmResourceLimits::default()).with_allowed_inject([SERVICE_SSR, cordis_template::TEMPLATE_SERVICE_NAME]);
 
@@ -3587,7 +3566,7 @@ crate::common::mt_test!(cli_wasm_signed_without_sidecar_colliding_stems_and_stem
   // 1. Real ML-DSA-65 signed `--wasm` boot without sidecar must succeed (synthetic cli-wasm-0 falls back to file stem).
   let alpha_bytes = build_static_plugin_wasm(b"alpha", b"ev");
   let alpha_path = dir.write_file("alpha.wasm", &alpha_bytes);
-  let alpha_env = cordis_package_wasm::sign_wasm_artifact(&sk, &alpha_bytes, Some("alpha".into()), None).unwrap();
+  let alpha_env = sign_wasm_artifact(&sk, &alpha_bytes, Some("alpha".into()), None).unwrap();
   std::fs::write(cordis_package_wasm::wasm_signature_sidecar_path(&alpha_path), cordis_package_wasm::encode_wasm_envelope(&alpha_env).unwrap()).unwrap();
 
   let signed_cfg = WorkerConfig {
@@ -3599,14 +3578,14 @@ crate::common::mt_test!(cli_wasm_signed_without_sidecar_colliding_stems_and_stem
     env: no_env_opts(),
     ..Default::default()
   };
-  let rt = crate::common::boot_runtime(&signed_cfg).await;
+  let rt = boot_runtime(&signed_cfg).await;
   assert!(rt.include().wasm_plugins().get(&alpha_path).is_some(), "signed --wasm without sidecar should boot cleanly");
   rt.shutdown().await;
 
   // User-authored cordis.yml with mismatched explicit id must still fail closed with PluginNameMismatch.
   let bad_id_cfg_path = dir.write_file("bad_id.yml", "- id: wrong-id\n  name: ./alpha.wasm\n");
   let bad_id_cfg = WorkerConfig { base_url: Some(ps(dir.path())), path: ps(&bad_id_cfg_path), trust_keys: vec![ps(&pk_path)], allow_unsigned_wasm: false, env: no_env_opts(), ..Default::default() };
-  crate::common::assert_err_contains(crate::common::try_boot_runtime(&bad_id_cfg).await, "wrong-id");
+  assert_err_contains(crate::common::try_boot_runtime(&bad_id_cfg).await, "wrong-id");
 
   // 2. Colliding-stem `--wasm` plugins bound via positional `--wasm-manifest` must stay isolated by declaration ID.
   let p_a = dir.write_file("dir_a/plugin.wasm", build_static_plugin_wasm(b"a", b"ev"));
@@ -3622,7 +3601,7 @@ crate::common::mt_test!(cli_wasm_signed_without_sidecar_colliding_stems_and_stem
     env: no_env_opts(),
     ..Default::default()
   };
-  let rt_col = crate::common::boot_runtime(&colliding_cfg).await;
+  let rt_col = boot_runtime(&colliding_cfg).await;
   let act_a = rt_col.include().wasm_plugins().get(&p_a).expect("dir_a/plugin.wasm active");
   let act_b = rt_col.include().wasm_plugins().get(&p_b).expect("dir_b/plugin.wasm active");
   assert_eq!(act_a.manifest.name, "plug-alpha");
@@ -3637,7 +3616,7 @@ crate::common::mt_test!(cli_wasm_signed_without_sidecar_colliding_stems_and_stem
   let stem_cfg_path = dir.write_file("stem.yml", "- id: custom-decl-id\n  name: ./stem_plug.wasm\n");
   let stem_cfg =
     WorkerConfig { base_url: Some(ps(dir.path())), path: ps(&stem_cfg_path), wasm_manifests: vec![ps(&stem_manifest)], allow_unsigned_wasm: true, env: no_env_opts(), ..Default::default() };
-  let rt_stem = crate::common::boot_runtime(&stem_cfg).await;
+  let rt_stem = boot_runtime(&stem_cfg).await;
   let active_stem = rt_stem.include().wasm_plugins().get(&stem_wasm).expect("stem_plug.wasm active");
   assert_eq!(active_stem.manifest.name, "stem_plug");
   assert!(active_stem.manifest.allowed_events.contains("stem/ok"));
@@ -3649,7 +3628,7 @@ crate::common::mt_test!(cli_wasm_signed_without_sidecar_colliding_stems_and_stem
       .unwrap();
     std::fs::write(&stem_wasm, build_static_plugin_wasm(b"v2", b"ev")).unwrap();
     let ev = hmr.reload_path(&stem_wasm).await;
-    assert!(matches!(ev, cordis_cli::ReloadEvent::Reloaded { .. }), "expected stem-matched manifest HMR reload, got: {ev:?}");
+    assert!(matches!(ev, ReloadEvent::Reloaded { .. }), "expected stem-matched manifest HMR reload, got: {ev:?}");
     let reloaded_manifest = hmr.manifest(&stem_wasm).expect("reloaded manifest");
     assert_eq!(reloaded_manifest.name, "stem_plug");
     assert!(reloaded_manifest.allowed_events.contains("stem/ok"));
@@ -3681,8 +3660,8 @@ crate::common::mt_test!(unnamed_cli_wasm_manifest_preserves_capabilities_under_f
   assert!(stem_ceiling.allowed_inject().contains("std:http"));
   assert!(stem_ceiling.allowed_inject().contains("std:logger"));
   assert!(stem_ceiling.allowed_events().contains("demo:allowed"));
-  assert!(stem_ceiling.allowed_outbound_hosts().is_allowed(&url::Url::parse("https://api.example.com/v1").unwrap()));
-  assert!(!stem_ceiling.allowed_outbound_hosts().is_allowed(&url::Url::parse("https://evil.example.com/").unwrap()));
+  assert!(stem_ceiling.allowed_outbound_hosts().is_allowed(&Url::parse("https://api.example.com/v1").unwrap()));
+  assert!(!stem_ceiling.allowed_outbound_hosts().is_allowed(&Url::parse("https://evil.example.com/").unwrap()));
   assert!(stem_ceiling.allowed_env().contains("DEMO_KEY"));
   assert!(stem_ceiling.allowed_kv_stores().contains("demo-kv"));
   assert!(stem_ceiling.allowed_variables().contains("demo-var"));
@@ -3727,15 +3706,15 @@ crate::common::mt_test!(unnamed_cli_wasm_manifest_preserves_capabilities_under_f
     env: no_env_opts(),
     ..Default::default()
   };
-  let rt = crate::common::boot_runtime(&cfg).await;
+  let rt = boot_runtime(&cfg).await;
   let active = rt.include().wasm_plugins().get(&wasm_path).expect("demo.wasm spawned");
   assert_eq!(active.manifest.name, "demo");
   let boot_ceiling = rt.wasm_loader().capability_ceiling();
   let clamped = WasmCapabilitySet::from_manifest(&active.manifest).unwrap().clamp_to_policy_for_plugin(boot_ceiling, &active.manifest.name, false);
   assert!(clamped.allowed_inject().contains("std:http") && !clamped.allowed_inject().contains("std:kv"));
   assert!(clamped.allowed_events().contains("demo:allowed") && !clamped.allowed_events().contains("demo:denied"));
-  assert!(clamped.allowed_outbound_hosts().is_allowed(&url::Url::parse("https://api.example.com/").unwrap()));
-  assert!(!clamped.allowed_outbound_hosts().is_allowed(&url::Url::parse("https://denied.example.com/").unwrap()));
+  assert!(clamped.allowed_outbound_hosts().is_allowed(&Url::parse("https://api.example.com/").unwrap()));
+  assert!(!clamped.allowed_outbound_hosts().is_allowed(&Url::parse("https://denied.example.com/").unwrap()));
   assert!(clamped.allowed_env().contains("DEMO_KEY") && !clamped.allowed_env().contains("OTHER_KEY"));
   assert!(clamped.allowed_kv_stores().contains("demo-kv") && !clamped.allowed_kv_stores().contains("other-kv"));
   assert!(clamped.allowed_variables().contains("demo-var") && !clamped.allowed_variables().contains("other-var"));

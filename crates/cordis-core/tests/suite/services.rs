@@ -3794,7 +3794,7 @@ async fn async_init_coordinator_per_key_wakeup_has_zero_cross_service_wakeups() 
     inner: std::pin::Pin<Box<F>>,
     polls: Arc<AtomicUsize>,
   }
-  impl<F: std::future::Future> std::future::Future for CountingFuture<F> {
+  impl<F: Future> Future for CountingFuture<F> {
     type Output = F::Output;
     fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
       self.polls.fetch_add(1, Ordering::SeqCst);

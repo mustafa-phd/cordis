@@ -2373,7 +2373,7 @@ fn posix_tile_store_wal_hardening_legacy_preservation_max_size_and_active_cache(
   let tmp_max = TempDir::new("posix-wal-max-data");
   let max_store = PosixTileStore::new(tmp_max.path()).unwrap();
   let mut ledger = IntegrityLedger::new();
-  let big_kind = "k".repeat(cordis_integrity::DEFAULT_LEDGER_MAX_KIND_BYTES);
+  let big_kind = "k".repeat(DEFAULT_LEDGER_MAX_KIND_BYTES);
   let max_entries: Vec<LedgerEntry> = (0..(TILE_WIDTH - 1) as u64).map(|i| ledger.append(&big_kind, blake3_hash(&i.to_le_bytes())).unwrap().clone()).collect();
   assert!(encode_data_tile(&max_entries).unwrap().len() <= MAX_DATA_TILE_BYTES);
   max_store.write_data_tile(0, &max_entries).unwrap();

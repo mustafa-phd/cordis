@@ -7,13 +7,13 @@ use cordis_server::Json;
 use cordis_server::acl::{self, AclConfig, AllowedHosts};
 #[cfg(feature = "cors")]
 use cordis_server::cors::{self, CorsConfig, OriginPolicy};
+use cordis_server::{BodyLimit, Path, Request, RouteOptions, ServerConfig, config_schema};
 #[cfg(any(feature = "compression", feature = "json"))]
-use cordis_server::{BodyLimit, CompressionEncoding, RequestDecompressionConfig};
+use cordis_server::{CompressionEncoding, RequestDecompressionConfig};
 #[cfg(feature = "json")]
 use cordis_server::{ErrorFormat, ForceCloseConnections};
 #[cfg(feature = "compression")]
-use cordis_server::{Form, Postcard, RouteOptions};
-use cordis_server::{Path, Request, ServerConfig, config_schema};
+use cordis_server::{Form, Postcard};
 use cordis_spec::ConfigValue;
 use serde::Deserialize;
 #[cfg(feature = "compression")]
@@ -431,7 +431,7 @@ async fn streaming_raw_body_bytes_enforces_body_limit_before_buffering() {
   let entered = Arc::new(Notify::new());
   let (ctx, srv) = start_with(|c| {
     c.compression = cordis_server::CompressionConfig::disabled();
-    c.body_limit = cordis_server::BodyLimit::Bytes(64);
+    c.body_limit = BodyLimit::Bytes(64);
   })
   .await;
   let entered_r = Arc::clone(&entered);
@@ -596,7 +596,7 @@ async fn request_clone_preserves_state_extensions_and_streaming_body() {
           h.call(req.with_header("x-mw", "injected").with_header("cookie", "sid=new"), res).await
         }
       }),
-      cordis_server::RouteOptions::new(),
+      RouteOptions::new(),
     )
     .unwrap();
 

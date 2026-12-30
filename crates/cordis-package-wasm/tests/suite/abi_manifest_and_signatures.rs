@@ -24,7 +24,7 @@ fn abi_codec_paths_and_wire_types_contract() {
   assert!(unit.is_empty());
   decode_postcard::<()>(&unit).unwrap();
   assert!(matches!(decode_postcard::<()>(&[0x01]), Err(WasmHostError::Postcard(postcard::Error::DeserializeBadEncoding))));
-  assert_eq!(cordis_package_wasm::FORBIDDEN_NATIVE_EXTENSIONS, FORBIDDEN_NATIVE_EXTENSIONS);
+  assert_eq!(FORBIDDEN_NATIVE_EXTENSIONS, FORBIDDEN_NATIVE_EXTENSIONS);
   for ext in FORBIDDEN_NATIVE_EXTENSIONS {
     assert!(ext.starts_with('.'));
     for p in [format!("/plugins/bad{ext}"), format!("/plugins/bad{}", ext.to_ascii_uppercase()), format!("/plugins/bad{ext}?v=1#frag")] {
@@ -169,8 +169,7 @@ fn wasm_envelope_enforces_wasm_plugin_key_role() {
   store.insert_with_roles(cp_kp.public_key().clone(), KeyRoles::CHECKPOINT).unwrap();
   assert!(matches!(store.insert_with_roles(none_kp.public_key().clone(), KeyRoles::NONE), Err(cordis_integrity::IntegrityError::InvalidKey(_))));
   let sign_for = |kp: &MlDsa65Keypair| {
-    let body =
-      cordis_package_wasm::signature::WasmArtifactSignatureBody { artifact_digest: digest, plugin_name: Some("role-plugin".into()), manifest_digest: None, not_before: None, expires_at: None };
+    let body = WasmArtifactSignatureBody { artifact_digest: digest, plugin_name: Some("role-plugin".into()), manifest_digest: None, not_before: None, expires_at: None };
     cordis_integrity::SignedEnvelope::sign_deterministic(kp.secret_key(), WASM_SIGNATURE_ENVELOPE_VERSION, body, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT).unwrap()
   };
   for kp in [&wasm_kp, &op_kp] {
@@ -1467,7 +1466,7 @@ fn read_confined_wasm_sidecars_and_bundle_if_signed_handle_unsigned_and_escapes(
     let outside_sig = outside.join("out.sig");
     std::fs::write(&outside_sig, &sig_bytes).unwrap();
     let sym_target = base.join("sym_unsigned.wasm");
-    std::os::unix::fs::symlink(&outside_sig, base.join("sym_unsigned.wasm.sig")).unwrap();
+    symlink(&outside_sig, base.join("sym_unsigned.wasm.sig")).unwrap();
     assert!(matches!(read_confined_wasm_bundle_if_signed(&sym_target, Some(&base), 1 << 20, 64 * 1024, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES, false), Err(WasmHostError::CapabilityDenied(_))));
   }
 }

@@ -164,7 +164,7 @@ fn borrowed_rpc_request_tuples_match_owned_wire_structs() {
     assert_eq!(decode::<O>(&bb).unwrap(), *o);
   }
   let pc = encode(&42u32).unwrap();
-  let batch = vec![kv::KvSetEntry { key: "k1".into(), value: b"v1".to_vec(), ttl_ms: Some(100) }];
+  let batch = vec![KvSetEntry { key: "k1".into(), value: b"v1".to_vec(), ttl_ms: Some(100) }];
   assert_parity(&("/a/b",), &fs::ReadFileRequest { path: "/a/b".into() });
   assert_parity(&("/a/b",), &fs::StatRequest { path: "/a/b".into() });
   assert_parity(&("/a/b",), &fs::ReadDirRequest { path: "/a/b".into() });
@@ -218,23 +218,7 @@ fn native_stubs_rpc_clients_logger_kv_and_stream_guards() {
   for lvl in [HostLogLevel::Trace, HostLogLevel::Debug, HostLogLevel::Info, HostLogLevel::Warn, HostLogLevel::Error] {
     log(lvl, "noop");
   }
-  for f in [
-    trace,
-    debug,
-    info,
-    warn,
-    error,
-    cordis_package_sdk::trace,
-    cordis_package_sdk::debug,
-    cordis_package_sdk::info,
-    cordis_package_sdk::warn,
-    cordis_package_sdk::error,
-    cordis_package_sdk::runtime::trace,
-    cordis_package_sdk::runtime::debug,
-    cordis_package_sdk::runtime::info,
-    cordis_package_sdk::runtime::warn,
-    cordis_package_sdk::runtime::error,
-  ] {
+  for f in [trace, debug, info, warn, error, trace, debug, info, warn, error, trace, debug, info, warn, error] {
     f("m");
   }
   let unsup = GuestError::Host(UNSUPPORTED_HOST_MSG.into());
@@ -352,7 +336,7 @@ fn cordis_plugin_macros_and_service_router_contract() {
   struct TraitPlugin;
   impl CordisPlugin for TraitPlugin {
     type Config = PluginConfig;
-    const CONFIG_ENCODING: cordis_package_sdk::ConfigEncoding = cordis_package_sdk::ConfigEncoding::Raw;
+    const CONFIG_ENCODING: ConfigEncoding = ConfigEncoding::Raw;
     fn apply(cfg: Self::Config) -> Result<(), String> {
       rpc::server::on_route("greet", move |req| Ok(HttpResponseEnvelope::text(format!("{}, {}", cfg.greeting, req.path))));
       Ok(())
@@ -575,8 +559,8 @@ fn rpc_postcard_128b_inline_vs_129b_spill_boundary() {
   register_callback_raw("echo", "roundtrip", |payload| Ok(payload.to_vec()));
   assert_eq!(decode::<Vec<u8>>(&dispatch_call("echo", "roundtrip", &enc_128).unwrap()).unwrap(), exact_128_payload);
   assert_eq!(decode::<(u8, Vec<u8>)>(&dispatch_call("echo", "roundtrip", &enc_129).unwrap()).unwrap(), spill_129_payload);
-  assert!(cordis_package_sdk::call::<_, Vec<u8>>("echo", "roundtrip", &exact_128_payload).unwrap_err().to_string().contains("wasm32"));
-  assert!(cordis_package_sdk::call::<_, (u8, Vec<u8>)>("echo", "roundtrip", &spill_129_payload).unwrap_err().to_string().contains("wasm32"));
+  assert!(call::<_, Vec<u8>>("echo", "roundtrip", &exact_128_payload).unwrap_err().to_string().contains("wasm32"));
+  assert!(call::<_, (u8, Vec<u8>)>("echo", "roundtrip", &spill_129_payload).unwrap_err().to_string().contains("wasm32"));
 }
 #[test]
 fn on_route_http_response_encoding_matches_postcard_and_enforces_limit() {
@@ -648,7 +632,7 @@ fn server_routes_validate_http_headers_and_status_text_across_all_modes() {
     url: "http://localhost/stream".into(),
     path: "/stream".into(),
     query: Vec::new(),
-    params: std::collections::BTreeMap::new(),
+    params: BTreeMap::new(),
     headers: vec![("x-ok".into(), "1".into())],
     body_stream_id: 2,
   })
@@ -695,7 +679,7 @@ fn server_routes_validate_http_headers_and_status_text_across_all_modes() {
     url: "http://localhost/stream".into(),
     path: "/stream".into(),
     query: Vec::new(),
-    params: std::collections::BTreeMap::new(),
+    params: BTreeMap::new(),
     headers: vec![("x-bad".into(), "val\r\nEvil: 1".into())],
     body_stream_id: 2,
   })

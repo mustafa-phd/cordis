@@ -227,7 +227,7 @@ impl FsProvider for HookedLocalFs {
         }
         self.inner.read(url, opts, ctx)
       }
-      Some(ReadAction::StreamChunks(chunks)) => Box::pin(async move { Ok(ReadResult { stream: Box::pin(futures_util::stream::iter(chunks.into_iter().map(Ok))), version: None }) }),
+      Some(ReadAction::StreamChunks(chunks)) => Box::pin(async move { Ok(ReadResult { stream: Box::pin(stream::iter(chunks.into_iter().map(Ok))), version: None }) }),
       None => self.inner.read(url, opts, ctx),
     }
   }
@@ -358,7 +358,7 @@ pub(crate) async fn inject_compressed_bytes(enc: CompressionEncoding, input: Byt
 }
 
 #[cfg(feature = "compression")]
-pub(crate) async fn inject_compressed_stream(enc: CompressionEncoding, input: cordis_server::BoxByteStream) -> cordis_server::BoxNativeByteStream {
+pub(crate) async fn inject_compressed_stream(enc: CompressionEncoding, input: BoxByteStream) -> cordis_server::BoxNativeByteStream {
   let (ctx, srv) = comp_in_mem(enc);
   let slot = Arc::new(Mutex::new(Some(input)));
   get_sync(&srv, &ctx, "/s", move |_, res| {
@@ -525,7 +525,7 @@ pub(crate) fn generate_leaf(sans: Vec<String>, cn: &str, eku: ExtendedKeyUsagePu
 }
 
 #[cfg(feature = "tls")]
-pub(crate) async fn run_tls_client<F: FnOnce(Client) -> Fut + Send + 'static, Fut: std::future::Future<Output = T>, T: Send + 'static>(
+pub(crate) async fn run_tls_client<F: FnOnce(Client) -> Fut + Send + 'static, Fut: Future<Output = T>, T: Send + 'static>(
   tls_cfg: HttpTlsConfig, alpn: Vec<Vec<u8>>, name: &'static str, f: F,
 ) -> Result<T, String> {
   let rustls_cfg = build_rustls_client_config(&tls_cfg, alpn).map_err(|e| e.to_string())?;
@@ -548,7 +548,7 @@ pub(crate) async fn start_h2_server(cfg_fn: impl FnOnce(&mut ServerConfig)) -> (
 }
 
 #[cfg(feature = "tls")]
-pub(crate) async fn run_h2_client<F: FnOnce(Client) -> Fut + Send + 'static, Fut: std::future::Future<Output = T>, T: Send + 'static>(cert_pem: Vec<u8>, f: F) -> T {
+pub(crate) async fn run_h2_client<F: FnOnce(Client) -> Fut + Send + 'static, Fut: Future<Output = T>, T: Send + 'static>(cert_pem: Vec<u8>, f: F) -> T {
   run_tls_client(HttpTlsConfig::new().with_custom_ca_pem(cert_pem), vec![b"h2".to_vec()], "h2-test-client", f).await.unwrap()
 }
 
@@ -799,7 +799,7 @@ pub(crate) fn ok_route(server: &Server, ctx: &Context, path: &str) {
   text_route(server, ctx, "GET", path, "ok")
 }
 
-pub(crate) fn typed_get<F: Fn(Request) -> Fut + Send + Sync + 'static, Fut: std::future::Future<Output = R> + Send + 'static, R: IntoResponse + 'static>(
+pub(crate) fn typed_get<F: Fn(Request) -> Fut + Send + Sync + 'static, Fut: Future<Output = R> + Send + 'static, R: IntoResponse + 'static>(
   server: &Server, ctx: &Context, path: &str, f: F,
 ) -> Arc<HttpRoute> {
   server.get(ctx, path, typed_handler(f), RouteOptions::new()).unwrap()
@@ -850,7 +850,7 @@ pub(crate) fn trace_wrap_hdr(trace: &TraceLog, before: &'static str, after: &'st
 pub(crate) fn on_cascade<
   E: EventKey<Mode = AsyncCascadeMode>,
   F: Fn(Arc<E::Payload>, AsyncNext<E::Output>) -> Fut + Send + Sync + 'static,
-  Fut: std::future::Future<Output = Result<E::Output, CoreError>> + Send + 'static,
+  Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static,
 >(
   ctx: &Context, f: F,
 ) -> Disposable {

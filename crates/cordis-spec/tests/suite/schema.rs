@@ -1980,7 +1980,7 @@ fn compiled_cache_exact_structural_equality_and_slot_churn() {
 fn inline_oncelock_cache_invalidation_mutators_and_concurrency() {
   fn assert_send_sync<T: Send + Sync>() {}
   assert_send_sync::<SchemaType>();
-  assert!(std::mem::size_of::<std::sync::OnceLock<Box<cordis_spec::CompiledSchema>>>() <= 16);
+  assert!(size_of::<std::sync::OnceLock<Box<cordis_spec::CompiledSchema>>>() <= 16);
 
   // Builder mutators directly on a warmed SchemaType (without cloning) must invalidate the inline cache
   let warmed = SchemaType::object().required_field("a", s_ir(Some(0), Some(10))).required_field("b", s_str()).build();

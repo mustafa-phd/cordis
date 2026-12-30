@@ -2798,7 +2798,7 @@ fn file_exporter_retries_pruning_after_transient_permission_error_and_handles_no
   let dir = TempDir::new("prune-retry");
   if std::fs::metadata(dir.path()).unwrap().uid() == 0 && std::env::var_os("CORDIS_LOGGER_PRUNE_DROPPED_UID").is_none() {
     drop(dir);
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
+    let output = Command::new(std::env::current_exe().unwrap())
       .args(["--exact", "file_exporter_retries_pruning_after_transient_permission_error_and_handles_not_found", "--nocapture"])
       .env("CORDIS_LOGGER_PRUNE_DROPPED_UID", "1")
       .uid(65534)
@@ -3885,7 +3885,7 @@ fn file_exporter_rotation_retry_cap_and_archive_scan_truncation() {
 
 #[test]
 fn nested_log_value_array_object_parity_and_bounds() {
-  assert!(std::mem::size_of::<LogValue>() <= 32, "LogValue must stay <= 32 bytes");
+  assert!(size_of::<LogValue>() <= 32, "LogValue must stay <= 32 bytes");
 
   // Constructors, accessors, From conversions, and Display.
   let inner_obj = LogValue::from(BTreeMap::from([("flag".to_owned(), LogValue::Bool(true)), ("nil".to_owned(), LogValue::Null)]));
@@ -5327,7 +5327,7 @@ fn span_events_lifecycle_bitflags_isolation_cloning_and_reentrancy() {
   struct ReentrantExporter {
     svc: LoggerService,
     saw_exit_without_self_span: AtomicBool,
-    exit_count: std::sync::atomic::AtomicUsize,
+    exit_count: AtomicUsize,
   }
   impl Exporter for ReentrantExporter {
     fn config(&self) -> ExporterConfig {
@@ -5349,7 +5349,7 @@ fn span_events_lifecycle_bitflags_isolation_cloning_and_reentrancy() {
   }
   let re_svc = service_clean();
   re_svc.set_span_events(SpanEvents::FULL);
-  let re_exp = Arc::new(ReentrantExporter { svc: re_svc.clone(), saw_exit_without_self_span: AtomicBool::new(false), exit_count: std::sync::atomic::AtomicUsize::new(0) });
+  let re_exp = Arc::new(ReentrantExporter { svc: re_svc.clone(), saw_exit_without_self_span: AtomicBool::new(false), exit_count: AtomicUsize::new(0) });
   re_svc.register_exporter(re_exp.clone());
   {
     let s = re_svc.logger("outer").span("outer-op");
@@ -5568,10 +5568,10 @@ fn ancestor_span_stack_nesting_anonymous_depth_cap_escaping_and_postcard() {
   };
   let too_deep = postcard::to_allocvec(&base_wire((0..=MAX_SPAN_CHAIN_DEPTH).map(|i| format!("s{i}")).collect())).unwrap();
   let too_deep_err = Message::from_postcard(&too_deep).expect_err("postcard decode must reject span_names > MAX_SPAN_CHAIN_DEPTH");
-  assert!(matches!(too_deep_err, cordis_logger::PostcardDecodeError::Postcard(postcard::Error::SerdeDeCustom)), "expected SerdeDeCustom depth rejection, got: {too_deep_err:?}");
+  assert!(matches!(too_deep_err, PostcardDecodeError::Postcard(postcard::Error::SerdeDeCustom)), "expected SerdeDeCustom depth rejection, got: {too_deep_err:?}");
   let too_long = postcard::to_allocvec(&base_wire(vec!["x".repeat(MAX_SPAN_NAME_BYTES + 1)])).unwrap();
   let too_long_err = Message::from_postcard(&too_long).expect_err("postcard decode must reject span name > MAX_SPAN_NAME_BYTES");
-  assert!(matches!(too_long_err, cordis_logger::PostcardDecodeError::Postcard(postcard::Error::SerdeDeCustom)), "expected SerdeDeCustom length rejection, got: {too_long_err:?}");
+  assert!(matches!(too_long_err, PostcardDecodeError::Postcard(postcard::Error::SerdeDeCustom)), "expected SerdeDeCustom length rejection, got: {too_long_err:?}");
 }
 
 #[cfg(not(target_arch = "wasm32"))]

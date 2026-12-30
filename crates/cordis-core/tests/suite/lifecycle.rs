@@ -1272,9 +1272,9 @@ async fn sync_dispose_defers_dependency_detachment_until_on_dispose_finishes() {
 
   let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
   let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-  let entered_slot = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
-  let release_slot = Arc::new(std::sync::Mutex::new(Some(release_rx)));
-  let observed_in_dispose = Arc::new(std::sync::Mutex::new(None::<Result<bool, CoreError>>));
+  let entered_slot = Arc::new(Mutex::new(Some(entered_tx)));
+  let release_slot = Arc::new(Mutex::new(Some(release_rx)));
+  let observed_in_dispose = Arc::new(Mutex::new(None::<Result<bool, CoreError>>));
   let obs_in = Arc::clone(&observed_in_dispose);
 
   let consumer = root
@@ -1349,8 +1349,8 @@ async fn sync_dispose_deferred_async_child_keeps_parent_dependency_attached() {
 
   let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
   let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-  let etx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
-  let rrx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+  let etx = Arc::new(Mutex::new(Some(entered_tx)));
+  let rrx = Arc::new(Mutex::new(Some(release_rx)));
   let parent = root
     .use_component(
       Component::new(move |ctx| {
@@ -1449,7 +1449,7 @@ fn sync_fallback_dispose_preserves_bound_dep_during_on_dispose() {
       .unwrap();
     provider.await_active().await.unwrap();
 
-    let observed = Arc::new(std::sync::Mutex::new(None::<Result<u32, CoreError>>));
+    let observed = Arc::new(Mutex::new(None::<Result<u32, CoreError>>));
     let obs = Arc::clone(&observed);
     let consumer = root
       .use_component(
@@ -1471,8 +1471,8 @@ fn sync_fallback_dispose_preserves_bound_dep_during_on_dispose() {
 
   // Dispose outside any Tokio runtime to exercise the sync non-Tokio path.
   let mut fut = std::pin::pin!(consumer.dispose());
-  let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-  assert!(matches!(fut.as_mut().poll(&mut cx), std::task::Poll::Ready(Ok(()))));
+  let mut cx = std::task::Context::from_waker(Waker::noop());
+  assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
   assert_eq!(*observed.lock().unwrap(), Some(Ok(42)));
   assert!(consumer.is_disposed());
   rt.block_on(provider.dispose()).unwrap();

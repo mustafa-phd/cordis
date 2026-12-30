@@ -299,7 +299,7 @@ async fn opened_file_drains_pending_write_before_flush_close_read_and_seek() {
 
   async fn open_gated() -> (cordis_fs::OpenedFile, Arc<GatedState>) {
     let st = Arc::new(GatedState { data: Mutex::new(Vec::new()), events: Mutex::new(Vec::new()), write_gate: Notify::new(), write_released: std::sync::atomic::AtomicBool::new(false) });
-    let fs = cordis_fs::Fs::new();
+    let fs = Fs::new();
     let _g = fs.mount("gated:", Arc::new(GatedProvider(Arc::clone(&st)))).unwrap();
     let file = fs.open("gated:///f", OpenOptions::new().read(true).write(true)).await.unwrap();
     (file, st)
@@ -318,10 +318,10 @@ async fn opened_file_drains_pending_write_before_flush_close_read_and_seek() {
     poll_once_pending(|cx| Pin::new(&mut f).poll_flush(cx));
     st.write_released.store(true, std::sync::atomic::Ordering::SeqCst);
     st.write_gate.notify_waiters();
-    futures_util::io::AsyncWriteExt::flush(&mut f).await.unwrap();
+    AsyncWriteExt::flush(&mut f).await.unwrap();
     assert_eq!(*st.data.lock().unwrap(), b"hello");
     assert_eq!(*st.events.lock().unwrap(), vec!["write_start", "write_end", "flush"]);
-    assert_eq!(futures_util::io::AsyncSeekExt::stream_position(&mut f).await.unwrap(), 5);
+    assert_eq!(AsyncSeekExt::stream_position(&mut f).await.unwrap(), 5);
   }
 
   // 2. Pending write drained before poll_close.
@@ -332,7 +332,7 @@ async fn opened_file_drains_pending_write_before_flush_close_read_and_seek() {
     assert!(!f.is_closed());
     st.write_released.store(true, std::sync::atomic::Ordering::SeqCst);
     st.write_gate.notify_waiters();
-    futures_util::io::AsyncWriteExt::close(&mut f).await.unwrap();
+    AsyncWriteExt::close(&mut f).await.unwrap();
     assert!(f.is_closed());
     assert_eq!(*st.data.lock().unwrap(), b"world");
     assert_eq!(*st.events.lock().unwrap(), vec!["write_start", "write_end", "close"]);
@@ -346,7 +346,7 @@ async fn opened_file_drains_pending_write_before_flush_close_read_and_seek() {
     poll_once_pending(|cx| Pin::new(&mut f).poll_read(cx, &mut buf));
     st.write_released.store(true, std::sync::atomic::Ordering::SeqCst);
     st.write_gate.notify_waiters();
-    let n = futures_util::io::AsyncReadExt::read(&mut f, &mut buf).await.unwrap();
+    let n = AsyncReadExt::read(&mut f, &mut buf).await.unwrap();
     assert_eq!(n, 0, "cursor should have advanced to EOF (5) after draining write");
     assert_eq!(*st.data.lock().unwrap(), b"hello");
     assert_eq!(*st.events.lock().unwrap(), vec!["write_start", "write_end", "read"]);
@@ -356,19 +356,19 @@ async fn opened_file_drains_pending_write_before_flush_close_read_and_seek() {
   {
     let (mut f, st) = open_gated().await;
     poll_once_pending(|cx| Pin::new(&mut f).poll_write(cx, b"abcde"));
-    poll_once_pending(|cx| Pin::new(&mut f).poll_seek(cx, std::io::SeekFrom::Current(0)));
+    poll_once_pending(|cx| Pin::new(&mut f).poll_seek(cx, SeekFrom::Current(0)));
     st.write_released.store(true, std::sync::atomic::Ordering::SeqCst);
     st.write_gate.notify_waiters();
-    let pos = futures_util::io::AsyncSeekExt::seek(&mut f, std::io::SeekFrom::Current(0)).await.unwrap();
+    let pos = AsyncSeekExt::seek(&mut f, SeekFrom::Current(0)).await.unwrap();
     assert_eq!(pos, 5);
     assert_eq!(*st.data.lock().unwrap(), b"abcde");
 
     st.write_released.store(false, std::sync::atomic::Ordering::SeqCst);
     poll_once_pending(|cx| Pin::new(&mut f).poll_write(cx, b"fg"));
-    poll_once_pending(|cx| Pin::new(&mut f).poll_seek(cx, std::io::SeekFrom::End(0)));
+    poll_once_pending(|cx| Pin::new(&mut f).poll_seek(cx, SeekFrom::End(0)));
     st.write_released.store(true, std::sync::atomic::Ordering::SeqCst);
     st.write_gate.notify_waiters();
-    let end = futures_util::io::AsyncSeekExt::seek(&mut f, std::io::SeekFrom::End(0)).await.unwrap();
+    let end = AsyncSeekExt::seek(&mut f, SeekFrom::End(0)).await.unwrap();
     assert_eq!(end, 7);
     assert_eq!(*st.events.lock().unwrap(), vec!["write_start", "write_end", "write_start", "write_end", "stat"]);
   }
@@ -435,7 +435,7 @@ async fn opened_file_poll_close_cancellation_keeps_is_closed_false() {
   }
 
   let gate = Arc::new(CloseGate { notify: Notify::new(), released: AtomicBool::new(false) });
-  let fs = cordis_fs::Fs::new();
+  let fs = Fs::new();
   let _g = fs.mount("cgate:", Arc::new(CloseProv(Arc::clone(&gate)))).unwrap();
   let mut f = fs.open("cgate:///f", OpenOptions::new().write(true)).await.unwrap();
 
@@ -446,7 +446,7 @@ async fn opened_file_poll_close_cancellation_keeps_is_closed_false() {
 
   gate.released.store(true, Ordering::SeqCst);
   gate.notify.notify_waiters();
-  futures_util::io::AsyncWriteExt::close(&mut f).await.unwrap();
+  AsyncWriteExt::close(&mut f).await.unwrap();
   assert!(f.is_closed(), "is_closed() must become true once poll_close completes");
 }
 
@@ -508,11 +508,11 @@ async fn opened_file_append_mode_makes_zero_stat_calls() {
   }
 
   let st = Arc::new(CountingState { stat_calls: AtomicUsize::new(0), write_calls: AtomicUsize::new(0), buf: Mutex::new(Vec::new()) });
-  let fs = cordis_fs::Fs::new();
+  let fs = Fs::new();
   let _g = fs.mount("cnt:", Arc::new(CountingProv(Arc::clone(&st)))).unwrap();
   let mut f = fs.open("cnt:///log", OpenOptions::new().append(true)).await.unwrap();
   for chunk in [b"one\n".as_slice(), b"two\n".as_slice(), b"three\n".as_slice()] {
-    futures_util::io::AsyncWriteExt::write_all(&mut f, chunk).await.unwrap();
+    AsyncWriteExt::write_all(&mut f, chunk).await.unwrap();
   }
   assert_eq!(st.stat_calls.load(Ordering::SeqCst), 0, "append-mode poll_write must make zero stat() calls");
   assert_eq!(st.write_calls.load(Ordering::SeqCst), 3);
@@ -659,7 +659,7 @@ async fn opened_file_poll_write_cancellation_drains_mismatched_writes() {
 
   async fn open_gated() -> (cordis_fs::OpenedFile, Arc<WriteGateState>) {
     let st = Arc::new(WriteGateState { data: Mutex::new(Vec::new()), events: Mutex::new(Vec::new()), gate: Notify::new(), released: AtomicBool::new(false), fail_next: AtomicBool::new(false) });
-    let fs = cordis_fs::Fs::new();
+    let fs = Fs::new();
     let _g = fs.mount("wgate:", Arc::new(WriteGateProvider(Arc::clone(&st)))).unwrap();
     let file = fs.open("wgate:///f", OpenOptions::new().read(true).write(true)).await.unwrap();
     (file, st)
@@ -972,7 +972,7 @@ async fn file_handle_default_vectored_fallback() {
   }
 
   let buf = Arc::new(Mutex::new(Vec::new()));
-  let fs = cordis_fs::Fs::new();
+  let fs = Fs::new();
   let _g = fs.mount("simple:", Arc::new(SimpleProv(Arc::clone(&buf)))).unwrap();
   let mut f = fs.open("simple:///f", OpenOptions::new().read(true).write(true)).await.unwrap();
 
@@ -1065,7 +1065,7 @@ async fn opened_file_poll_read_vectored_scatters_sequentially_across_pending() {
 
   async fn open_gated(data: &[u8]) -> (cordis_fs::OpenedFile, Arc<ReadGateState>) {
     let st = Arc::new(ReadGateState { data: data.to_vec(), gate: Notify::new(), released: AtomicBool::new(false) });
-    let fs = cordis_fs::Fs::new();
+    let fs = Fs::new();
     let _g = fs.mount("rgate:", Arc::new(ReadGateProvider(Arc::clone(&st)))).unwrap();
     let file = fs.open("rgate:///f", OpenOptions::new().read(true)).await.unwrap();
     (file, st)

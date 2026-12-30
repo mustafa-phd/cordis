@@ -270,7 +270,7 @@ async fn local_watcher_directory_tracking_and_file_rename_classification() {
   dir.mkdir("seeded_dir");
   dir.write("src_file.txt", "hello");
   let mut wh = WatchHarness::start(&local_fs(), &dir.url(""), W10).await;
-  let changes = Arc::new(std::sync::Mutex::new(Vec::<url::Url>::new()));
+  let changes = Arc::new(std::sync::Mutex::new(Vec::<Url>::new()));
   let changes_cb = Arc::clone(&changes);
   let _unsub_change = wh.watcher.on_change(move |u| changes_cb.lock().expect("lock").push(u));
 
@@ -424,7 +424,7 @@ async fn copy_tree_depth_cap_and_local_copy_failure_cleanup() {
 
   #[cfg(target_os = "linux")]
   {
-    let proc_mem = url::Url::from_file_path("/proc/self/mem").unwrap();
+    let proc_mem = Url::from_file_path("/proc/self/mem").unwrap();
     let dst = dir.join("no_leak.bin");
     let err = fs.copy_with(proc_mem, dir.url("no_leak.bin"), CopyOptions { force: false, error_on_exist: true, ..Default::default() }).await.unwrap_err();
     assert!(matches!(err.code, FsErrorCode::Unknown | FsErrorCode::PermissionDenied) && !dst.exists());
@@ -796,7 +796,7 @@ async fn cross_mount_local_rename_partial_file_cleanup_and_empty_dir() {
 
   #[cfg(target_os = "linux")]
   {
-    let proc_mem = url::Url::from_file_path("/proc/self/mem").unwrap();
+    let proc_mem = Url::from_file_path("/proc/self/mem").unwrap();
     let err = fs.rename(&proc_mem, dir.url("dst_mount/no_partial.bin")).await.unwrap_err();
     assert!(matches!(err.code, FsErrorCode::Unknown | FsErrorCode::PermissionDenied) && !dir.join("dst_mount/no_partial.bin").exists());
     let existing = dir.write("dst_mount/pre_existing.bin", "keep-me");
@@ -1187,7 +1187,7 @@ async fn local_watcher_confined_seeding_skips_symlinks_and_cycles() {
 async fn local_watcher_runtime_directory_churn_and_remove_dir_tracking() {
   let dir = TestDir::new("watch-dir-churn");
   let mut wh = WatchHarness::start(&confined_local_fs(&dir.url(""), FsPermissionSet::ALL), &dir.url(""), W10).await;
-  let changes = Arc::new(std::sync::Mutex::new(Vec::<url::Url>::new()));
+  let changes = Arc::new(std::sync::Mutex::new(Vec::<Url>::new()));
   let cb = Arc::clone(&changes);
   let _unsub_change = wh.watcher.on_change(move |u| cb.lock().expect("lock").push(u));
 
@@ -1596,7 +1596,7 @@ async fn local_fs_virtual_procfs_and_growing_file_reads() {
   #[cfg(target_os = "linux")]
   {
     if let Ok(std_comm) = std::fs::read("/proc/self/comm") {
-      let comm_url = url::Url::from_file_path("/proc/self/comm").unwrap();
+      let comm_url = Url::from_file_path("/proc/self/comm").unwrap();
       assert!(fs.read_bytes(&comm_url).await.unwrap() == std_comm && fs.file(&comm_url).unwrap().bytes().await.unwrap() == std_comm && !std_comm.is_empty());
       let n = std_comm.len().min(3) as i64;
       assert_eq!(fs.file(&comm_url).unwrap().slice(Some(0), Some(n)).bytes().await.unwrap(), &std_comm[..n as usize]);
@@ -1604,7 +1604,7 @@ async fn local_fs_virtual_procfs_and_growing_file_reads() {
     }
     if let Ok(std_status) = std::fs::read("/proc/self/status") {
       assert!(!std_status.is_empty());
-      let su = url::Url::from_file_path("/proc/self/status").unwrap();
+      let su = Url::from_file_path("/proc/self/status").unwrap();
       assert!(fs.read_bytes(&su).await.unwrap().starts_with(b"Name:\t") && fs.file(&su).unwrap().bytes().await.unwrap().starts_with(b"Name:\t"));
     }
   }
@@ -1618,7 +1618,7 @@ fn path_input_rejects_non_utf8_os_paths_without_aliasing() {
   use std::os::unix::ffi::OsStrExt;
   use std::path::PathBuf;
 
-  let base = url::Url::parse("file:///workspace/").unwrap();
+  let base = Url::parse("file:///workspace/").unwrap();
   let fs = Fs::with_base_url(&base).unwrap();
   for p in [PathBuf::from(OsStr::from_bytes(b"file_\x80.txt")), PathBuf::from(OsStr::from_bytes(b"file_\xff.txt"))] {
     assert_err!(resolve_path(p.as_path(), None), InvalidPath);
@@ -1646,7 +1646,7 @@ fn path_input_rejects_non_utf8_os_paths_without_aliasing() {
 async fn resolve_and_stat_batch_enforces_policy_on_non_local_file_provider() {
   let fs = Fs::new();
   std::mem::forget(fs.mount("file:", Arc::new(cordis_fs::MemoryFs::new())).expect("mount memory on file:"));
-  let (ok_url, escape_url) = (url::Url::parse("file:///allowed/ok.txt").unwrap(), url::Url::parse("file:///allowed/dangling_escape").unwrap());
+  let (ok_url, escape_url) = (Url::parse("file:///allowed/ok.txt").unwrap(), Url::parse("file:///allowed/dangling_escape").unwrap());
   fs.mkdir_all("file:///allowed/").await.unwrap();
   fs.write_file(&ok_url, "hello").await.unwrap();
   fs.symlink("/outside/nonexistent.txt", &escape_url).await.unwrap();
@@ -1671,13 +1671,13 @@ async fn local_batched_walk_parity_security_submount_and_early_drop() {
     fn supported_ops(&self) -> SupportedOps {
       self.0.supported_ops()
     }
-    fn readdir(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<DirEntryStream>> {
+    fn readdir(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<DirEntryStream>> {
       self.0.readdir(url, ctx)
     }
-    fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<Stats>> {
+    fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
       self.0.stat(url, follow, ctx)
     }
-    fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<RealpathResult>> {
+    fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
       self.0.realpath(url, ctx)
     }
   }
@@ -1855,7 +1855,7 @@ async fn local_file_handle_conformance_and_confinement_security() {
   let root_url = root.url("");
   let fs = confined_local_fs(&root_url, FsPermissionSet::ALL);
   crate::common::assert_file_handle_conformance(&fs, &root_url).await;
-  crate::common::assert_direct_provider_handle_invariants(&LocalFs::new(), &root_url, &cordis_fs::OpContext::confined(root.path())).await;
+  crate::common::assert_direct_provider_handle_invariants(&LocalFs::new(), &root_url, &OpContext::confined(root.path())).await;
   assert_err!(fs.open(outside.url("secret.txt"), OpenOptions::new().read(true)).await, InterceptDenied);
 
   #[cfg(unix)]
@@ -1890,7 +1890,7 @@ async fn local_file_handle_read_at_virtual_procfs_and_growing_file() {
 
   #[cfg(target_os = "linux")]
   {
-    let ph = fs.open(url::Url::from_file_path("/proc/self/status").unwrap(), OpenOptions::new().read(true)).await.unwrap();
+    let ph = fs.open(Url::from_file_path("/proc/self/status").unwrap(), OpenOptions::new().read(true)).await.unwrap();
     assert_eq!(ph.stat().await.unwrap().size, 0);
     let data = ph.read_at(0, 65536).await.unwrap();
     assert!(!data.is_empty() && String::from_utf8_lossy(&data).contains("Pid:"));
@@ -2985,7 +2985,7 @@ async fn direct_local_write_validates_options_and_preserves_existing_file() {
 
   let polled = Arc::new(AtomicBool::new(false));
   let polled_flag = Arc::clone(&polled);
-  let body: cordis_fs::ByteStream = Box::pin(futures_util::stream::unfold((), move |()| {
+  let body: cordis_fs::ByteStream = Box::pin(stream::unfold((), move |()| {
     polled_flag.store(true, Ordering::SeqCst);
     std::future::ready(Some((Ok(b"overwrite".to_vec()), ())))
   }));
@@ -3001,8 +3001,7 @@ async fn direct_local_write_validates_options_and_preserves_existing_file() {
 
   // 3. Valid non-atomic exclusive write on a new file still unlinks the newly created file on stream error.
   let new_url = dir.url("new-exclusive.txt");
-  let fail_stream =
-    |u: Url| -> cordis_fs::ByteStream { Box::pin(futures_util::stream::iter(vec![Ok(b"partial".to_vec()), Err(cordis_fs::FsError::new(FsErrorCode::Unknown, Some(u), "injected stream failure"))])) };
+  let fail_stream = |u: Url| -> cordis_fs::ByteStream { Box::pin(stream::iter(vec![Ok(b"partial".to_vec()), Err(cordis_fs::FsError::new(FsErrorCode::Unknown, Some(u), "injected stream failure"))])) };
   let excl_opts = WriteOptions { exclusive: true, ..Default::default() };
   assert_err!(local.write(new_url.clone(), fail_stream(new_url.clone()), excl_opts, &ctx).await, Unknown);
   assert!(!dir.join("new-exclusive.txt").exists(), "newly created exclusive file should be unlinked on write error");
@@ -3252,7 +3251,7 @@ async fn watcher_wait_ready_resolves_for_memory_local_error_and_dispose() {
   let lfs = Fs::new();
   let _lm = lfs.mount("file:", Arc::new(LocalFs::new())).unwrap();
   let lw = lfs.watch_async_with(dir.url(""), WatchOptions { debounce_ms: Some(10), ..Default::default() }).await.unwrap();
-  let (tx, rx) = tokio::sync::oneshot::channel();
+  let (tx, rx) = oneshot::channel();
   let tx = Arc::new(std::sync::Mutex::new(Some(tx)));
   let _unsub = lw.on_change(move |_| {
     if let Some(t) = tx.lock().unwrap().take() {
@@ -3698,10 +3697,10 @@ async fn temp_file_cross_device_persist_and_noclobber_staging_sync_mode_and_clea
     url: Url,
   }
   impl FileHandle for TrackedHandle {
-    fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'_, cordis_fs::FsResult<Vec<u8>>> {
+    fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'_, FsResult<Vec<u8>>> {
       self.inner.read_at(offset, len)
     }
-    fn write_at(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, cordis_fs::FsResult<usize>> {
+    fn write_at(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, FsResult<usize>> {
       let hook = self.fail_write_hook.lock().unwrap().take();
       if let Some(f) = hook {
         f();
@@ -3710,26 +3709,26 @@ async fn temp_file_cross_device_persist_and_noclobber_staging_sync_mode_and_clea
       }
       self.inner.write_at(offset, data)
     }
-    fn truncate(&self, len: u64) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+    fn truncate(&self, len: u64) -> BoxFuture<'_, FsResult<()>> {
       self.inner.truncate(len)
     }
-    fn stat(&self) -> BoxFuture<'_, cordis_fs::FsResult<Stats>> {
+    fn stat(&self) -> BoxFuture<'_, FsResult<Stats>> {
       self.inner.stat()
     }
-    fn set_permissions(&self, mode: u32) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+    fn set_permissions(&self, mode: u32) -> BoxFuture<'_, FsResult<()>> {
       self.inner.set_permissions(mode)
     }
-    fn set_times(&self, times: FileTimes) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+    fn set_times(&self, times: FileTimes) -> BoxFuture<'_, FsResult<()>> {
       self.inner.set_times(times)
     }
-    fn sync_data(&self) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+    fn sync_data(&self) -> BoxFuture<'_, FsResult<()>> {
       self.sync_data_calls.fetch_add(1, Ordering::AcqRel);
       self.inner.sync_data()
     }
-    fn sync_all(&self) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+    fn sync_all(&self) -> BoxFuture<'_, FsResult<()>> {
       self.inner.sync_all()
     }
-    fn close(&self) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+    fn close(&self) -> BoxFuture<'_, FsResult<()>> {
       self.inner.close()
     }
   }
@@ -3760,16 +3759,16 @@ async fn temp_file_cross_device_persist_and_noclobber_staging_sync_mode_and_clea
     fn is_confined(&self) -> bool {
       self.inner.is_confined()
     }
-    fn read(&self, url: Url, o: ReadOptions, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<ReadResult>> {
+    fn read(&self, url: Url, o: ReadOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
       self.inner.read(url, o, ctx)
     }
-    fn write(&self, url: Url, b: ByteStream, o: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<WriteResult>> {
+    fn write(&self, url: Url, b: ByteStream, o: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
       self.inner.write(url, b, o, ctx)
     }
-    fn write_bytes(&self, url: Url, d: Vec<u8>, o: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<WriteResult>> {
+    fn write_bytes(&self, url: Url, d: Vec<u8>, o: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
       self.inner.write_bytes(url, d, o, ctx)
     }
-    fn rename(&self, src: Url, dst: Url, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+    fn rename(&self, src: Url, dst: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
       if self.is_cross(&src, &dst) {
         return Box::pin(async move { Err(FsError::new(FsErrorCode::CrossesDevices, Some(src), "simulated EXDEV rename")) });
       }
@@ -3778,7 +3777,7 @@ async fn temp_file_cross_device_persist_and_noclobber_staging_sync_mode_and_clea
       }
       self.inner.rename(src, dst, ctx)
     }
-    fn hard_link(&self, src: Url, dst: Url, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+    fn hard_link(&self, src: Url, dst: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
       if self.is_cross(&src, &dst) {
         return Box::pin(async move { Err(FsError::new(FsErrorCode::CrossesDevices, Some(src), "simulated EXDEV hard_link")) });
       }
@@ -3790,35 +3789,35 @@ async fn temp_file_cross_device_persist_and_noclobber_staging_sync_mode_and_clea
       }
       self.inner.hard_link(src, dst, ctx)
     }
-    fn remove(&self, url: Url, r: bool, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+    fn remove(&self, url: Url, r: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
       self.inner.remove(url, r, ctx)
     }
-    fn remove_sync(&self, url: &Url, r: bool, ctx: &OpContext) -> Option<cordis_fs::FsResult<()>> {
+    fn remove_sync(&self, url: &Url, r: bool, ctx: &OpContext) -> Option<FsResult<()>> {
       self.inner.remove_sync(url, r, ctx)
     }
-    fn stat(&self, url: Url, f: bool, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<Stats>> {
+    fn stat(&self, url: Url, f: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
       self.inner.stat(url, f, ctx)
     }
-    fn readdir(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<DirEntryStream>> {
+    fn readdir(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<DirEntryStream>> {
       self.inner.readdir(url, ctx)
     }
-    fn mkdir(&self, url: Url, r: bool, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+    fn mkdir(&self, url: Url, r: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
       self.inner.mkdir(url, r, ctx)
     }
-    fn mkdir_with_mode(&self, url: Url, r: bool, m: Option<u32>, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+    fn mkdir_with_mode(&self, url: Url, r: bool, m: Option<u32>, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
       self.inner.mkdir_with_mode(url, r, m, ctx)
     }
-    fn sync_parent_dir(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+    fn sync_parent_dir(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
       self.parent_sync_calls.fetch_add(1, Ordering::AcqRel);
       self.inner.sync_parent_dir(url, ctx)
     }
-    fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<RealpathResult>> {
+    fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
       self.inner.realpath(url, ctx)
     }
-    fn set_permissions(&self, url: Url, m: u32, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<()>> {
+    fn set_permissions(&self, url: Url, m: u32, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
       self.inner.set_permissions(url, m, ctx)
     }
-    fn open(&self, url: Url, o: OpenOptions, ctx: &OpContext) -> BoxFuture<'_, cordis_fs::FsResult<Box<dyn FileHandle>>> {
+    fn open(&self, url: Url, o: OpenOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<Box<dyn FileHandle>>> {
       let sync_data_calls = Arc::clone(&self.sync_data_calls);
       let fail_write_hook = Arc::clone(&self.fail_write_hook);
       let url_clone = url.clone();

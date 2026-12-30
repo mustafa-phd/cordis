@@ -1409,7 +1409,7 @@ async fn fs_rpc_write_paths_reject_leaf_dangling_and_intermediate_symlinks() {
 
   let fs = Fs::new();
   let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
-  let scope = WasmFsScope::new(fs, url::Url::from_directory_path(&sandbox).unwrap()).unwrap();
+  let scope = WasmFsScope::new(fs, Url::from_directory_path(&sandbox).unwrap()).unwrap();
   let svc = fs_rpc_service(scope);
   let caller = WasmRpcCallerContext::host();
 
@@ -1434,7 +1434,7 @@ async fn fs_rpc_write_paths_reject_leaf_dangling_and_intermediate_symlinks() {
   svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "ok-nested/a/b/hello.txt".into(), data: b"hello-sandbox".to_vec() }).unwrap()).await.unwrap();
   assert_eq!(std::fs::read(sandbox.join("ok-nested/a/b/hello.txt")).unwrap(), b"hello-sandbox");
   let open_bytes = svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "ok-dir/streamed.txt".into() }).unwrap()).await.unwrap();
-  let open_resp: WriteStreamOpenResponse = cordis_package_wasm::decode_postcard(&open_bytes).unwrap();
+  let open_resp: WriteStreamOpenResponse = decode_postcard(&open_bytes).unwrap();
   svc.call_with_context(&caller, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: open_resp.stream_id, chunk: b"streamed-ok".to_vec() }).unwrap()).await.unwrap();
   svc.call_with_context(&caller, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: open_resp.stream_id }).unwrap()).await.unwrap();
   assert_eq!(std::fs::read(sandbox.join("ok-dir/streamed.txt")).unwrap(), b"streamed-ok");
@@ -1530,7 +1530,7 @@ async fn wasi_p2_poll_random_cli_and_filesystem_loops_enforce_max_host_calls() {
   let limits = WasmResourceLimits { max_host_calls: Some(15), ..Default::default() };
   let policy = WasmWasiPolicy::bounded_logger().with_preopened_dir(WasmWasiPreopenDir::read_only(tmp.path().to_string_lossy(), "/mnt"));
   let loader = permissive_loader(limits).with_wasi_policy(policy);
-  let (fiber, handle) = crate::common::mount_loaded(&ctx, &loader, "wasi-p2-meter", wasm).await.expect("mount");
+  let (fiber, handle) = common::mount_loaded(&ctx, &loader, "wasi-p2-meter", wasm).await.expect("mount");
 
   for (mode, label) in [(0u8, "random"), (1, "cli/env"), (2, "io/poll"), (3, "filesystem/preopens")] {
     let err = handle.call_service("probe", "run", vec![mode]).await.expect_err(&format!("{label} loop must hit max_host_calls"));
@@ -1563,7 +1563,7 @@ async fn non_file_canonical_write_confinement_fails_closed_and_allows_memory_fs_
     fn supported_ops(&self) -> SupportedOps {
       SupportedOps { stat: true, realpath: true, write: true, mkdir: true, ..Default::default() }
     }
-    fn stat(&self, url: url::Url, _follow: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
+    fn stat(&self, url: Url, _follow: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
       let mode = self.mode.load(Ordering::SeqCst);
       Box::pin(async move {
         match mode {
@@ -1573,7 +1573,7 @@ async fn non_file_canonical_write_confinement_fails_closed_and_allows_memory_fs_
         }
       })
     }
-    fn realpath(&self, url: url::Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
+    fn realpath(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
       let mode = self.mode.load(Ordering::SeqCst);
       Box::pin(async move {
         match mode {
@@ -1595,7 +1595,7 @@ async fn non_file_canonical_write_confinement_fails_closed_and_allows_memory_fs_
   for (mode, label) in [(0u8, "canonical_root_url error"), (1, "missing root NotFound"), (2, "non-NotFound lstat error"), (3, "symlink leaf")] {
     let fs = Fs::new();
     let _m = fs.mount("custom:///", Arc::new(FaultNonFileFs { mode: Arc::new(AtomicU8::new(mode)) })).unwrap();
-    let scope = WasmFsScope::new(fs, url::Url::parse("custom:///sandbox/").unwrap()).unwrap();
+    let scope = WasmFsScope::new(fs, Url::parse("custom:///sandbox/").unwrap()).unwrap();
     let svc = fs_rpc_service(scope);
 
     let wf = svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "new.txt".into(), data: b"x".to_vec() }).unwrap()).await;
@@ -1614,10 +1614,10 @@ async fn non_file_canonical_write_confinement_fails_closed_and_allows_memory_fs_
     fn supported_ops(&self) -> SupportedOps {
       SupportedOps { stat: true, realpath: true, write: true, mkdir: true, ..Default::default() }
     }
-    fn stat(&self, url: url::Url, _follow: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
+    fn stat(&self, url: Url, _follow: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
       Box::pin(async move { Err(FsError::new(FsErrorCode::NotFound, Some(url), "not found")) })
     }
-    fn realpath(&self, url: url::Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
+    fn realpath(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
       let n = self.calls.fetch_add(1, Ordering::SeqCst);
       Box::pin(
         async move { if n == 0 && url.as_str().trim_end_matches('/') == "custom:///sandbox" { Ok(RealpathResult { url }) } else { Err(FsError::new(FsErrorCode::NotFound, Some(url), "gone")) } },
@@ -1626,7 +1626,7 @@ async fn non_file_canonical_write_confinement_fails_closed_and_allows_memory_fs_
   }
   let fs_gone = Fs::new();
   let _mg = fs_gone.mount("custom:///", Arc::new(DisappearingRootFs { calls: Arc::new(AtomicU8::new(0)) })).unwrap();
-  let scope_gone = WasmFsScope::new(fs_gone, url::Url::parse("custom:///sandbox/").unwrap()).unwrap();
+  let scope_gone = WasmFsScope::new(fs_gone, Url::parse("custom:///sandbox/").unwrap()).unwrap();
   let svc_gone = fs_rpc_service(scope_gone);
   let err_gone = svc_gone.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "a/b.txt".into(), data: b"x".to_vec() }).unwrap()).await.unwrap_err();
   assert!(err_gone.contains("access denied"), "disappearing root must fail closed, got: {err_gone}");
@@ -1634,17 +1634,17 @@ async fn non_file_canonical_write_confinement_fails_closed_and_allows_memory_fs_
   // Valid new-file writes, streaming writes, and mkdir on MemoryFs must succeed.
   let mem_fs = Fs::new();
   let _mm = mem_fs.mount("mem:///", Arc::new(MemoryFs::new())).unwrap();
-  let root = url::Url::parse("mem:///sandbox/").unwrap();
+  let root = Url::parse("mem:///sandbox/").unwrap();
   mem_fs.mkdir(root.clone()).await.unwrap();
   let mem_scope = WasmFsScope::new(mem_fs, root).unwrap();
   let mem_svc = fs_rpc_service(mem_scope);
   mem_svc.call_with_context(&caller, "mkdir", encode_postcard(&MkdirRequest { path: "nested/dir".into(), recursive: true }).unwrap()).await.unwrap();
   mem_svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "nested/dir/hello.txt".into(), data: b"mem-ok".to_vec() }).unwrap()).await.unwrap();
   let read_raw = mem_svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "nested/dir/hello.txt".into() }).unwrap()).await.unwrap();
-  let read_resp: ReadFileResponse = cordis_package_wasm::decode_postcard(&read_raw).unwrap();
+  let read_resp: ReadFileResponse = decode_postcard(&read_raw).unwrap();
   assert_eq!(read_resp.data, b"mem-ok");
   let open_raw = mem_svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "nested/dir/streamed.txt".into() }).unwrap()).await.unwrap();
-  let open_resp: WriteStreamOpenResponse = cordis_package_wasm::decode_postcard(&open_raw).unwrap();
+  let open_resp: WriteStreamOpenResponse = decode_postcard(&open_raw).unwrap();
   mem_svc.call_with_context(&caller, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: open_resp.stream_id, chunk: b"stream-mem".to_vec() }).unwrap()).await.unwrap();
   mem_svc.call_with_context(&caller, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: open_resp.stream_id }).unwrap()).await.unwrap();
 }
@@ -1789,7 +1789,7 @@ async fn wasi_stream_and_file_read_clamping_and_blocking_write_zeroes_trap() {
   let limits = WasmResourceLimits { max_payload_bytes: 512, ..Default::default() };
   let policy = WasmWasiPolicy::bounded_logger().with_preopened_dir(WasmWasiPreopenDir::read_only(tmp.path().to_string_lossy(), "/mnt"));
   let loader = permissive_loader(limits).with_wasi_policy(policy);
-  let (fiber, handle) = crate::common::mount_loaded(&ctx, &loader, "wasi-read-clamp", wasm).await.expect("mount");
+  let (fiber, handle) = common::mount_loaded(&ctx, &loader, "wasi-read-clamp", wasm).await.expect("mount");
 
   for (mode, label) in [(0u8, "descriptor.read"), (1, "input-stream.blocking-read"), (2, "input-stream.blocking-skip")] {
     let raw = handle.call_service("probe", "run", vec![mode]).await.unwrap_or_else(|e| panic!("{label} failed: {e}"));
@@ -1818,7 +1818,7 @@ async fn local_fs_scope_concurrent_symlink_swap_never_escapes_confinement() {
 
   let fs = Fs::new();
   let _m = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
-  let scope = WasmFsScope::new(fs, url::Url::from_directory_path(&sandbox).unwrap()).unwrap();
+  let scope = WasmFsScope::new(fs, Url::from_directory_path(&sandbox).unwrap()).unwrap();
   let svc = fs_rpc_service(scope);
   let caller = WasmRpcCallerContext::host();
 
@@ -1828,7 +1828,7 @@ async fn local_fs_scope_concurrent_symlink_swap_never_escapes_confinement() {
   let swaps_bg = Arc::clone(&swaps);
   let sub_bg = sub.clone();
   let outside_bg = outside.clone();
-  let swap_ready = Arc::new(tokio::sync::Notify::new());
+  let swap_ready = Arc::new(Notify::new());
   let swap_ready_bg = Arc::clone(&swap_ready);
   let swapper = std::thread::spawn(move || {
     let mut toggle = false;
@@ -1836,7 +1836,7 @@ async fn local_fs_scope_concurrent_symlink_swap_never_escapes_confinement() {
       let _ = std::fs::remove_dir_all(&sub_bg);
       let _ = std::fs::remove_file(&sub_bg);
       if toggle {
-        if std::os::unix::fs::symlink(&outside_bg, &sub_bg).is_ok() && swaps_bg.fetch_add(1, Ordering::Release) == 0 {
+        if symlink(&outside_bg, &sub_bg).is_ok() && swaps_bg.fetch_add(1, Ordering::Release) == 0 {
           swap_ready_bg.notify_one();
         }
       } else {
@@ -1856,7 +1856,7 @@ async fn local_fs_scope_concurrent_symlink_swap_never_escapes_confinement() {
   for i in 0..2_000u32 {
     let rd = svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "sub/secret.txt".into() }).unwrap()).await;
     if let Ok(ref raw) = rd {
-      let resp: ReadFileResponse = cordis_package_wasm::decode_postcard(raw).unwrap();
+      let resp: ReadFileResponse = decode_postcard(raw).unwrap();
       assert_ne!(resp.data, b"SECRET_OUTSIDE", "symlink race escaped on read_file at iter {i}");
     }
     access_denied_count += u64::from(is_denied(&rd));
@@ -1895,12 +1895,12 @@ async fn local_fs_scope_non_write_symlinks_enforce_confinement() {
   std::fs::create_dir_all(&outside).unwrap();
   let outside_file = outside.join("secret.txt");
   std::fs::write(&outside_file, b"OUTSIDE_SECRET").unwrap();
-  std::os::unix::fs::symlink(&outside_file, sandbox.join("leaf-link.txt")).unwrap();
-  std::os::unix::fs::symlink(&outside, sandbox.join("dir-link")).unwrap();
+  symlink(&outside_file, sandbox.join("leaf-link.txt")).unwrap();
+  symlink(&outside, sandbox.join("dir-link")).unwrap();
 
   let fs = Fs::new();
   let _m = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
-  let scope = WasmFsScope::new(fs, url::Url::from_directory_path(&sandbox).unwrap()).unwrap();
+  let scope = WasmFsScope::new(fs, Url::from_directory_path(&sandbox).unwrap()).unwrap();
   let svc = fs_rpc_service(scope);
   let caller = WasmRpcCallerContext::host();
 
@@ -1947,7 +1947,7 @@ async fn fs_write_stream_idle_timeout_reaper_evicts_and_releases_quota() {
     let mut ids = Vec::new();
     for i in 0..16usize {
       let raw = svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: format!("idle-{i}.bin") }).unwrap()).await.unwrap();
-      let resp: WriteStreamOpenResponse = cordis_package_wasm::decode_postcard(&raw).unwrap();
+      let resp: WriteStreamOpenResponse = decode_postcard(&raw).unwrap();
       ids.push(resp.stream_id);
     }
 
@@ -1978,13 +1978,13 @@ async fn fs_write_stream_idle_timeout_reaper_evicts_and_releases_quota() {
 
     // Quota is now released: opening, writing, and finishing a new stream succeeds.
     let raw = svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "fresh.bin".into() }).unwrap()).await.unwrap();
-    let fresh: WriteStreamOpenResponse = cordis_package_wasm::decode_postcard(&raw).unwrap();
+    let fresh: WriteStreamOpenResponse = decode_postcard(&raw).unwrap();
     svc.call_with_context(&caller, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: fresh.stream_id, chunk: b"reaped-ok".to_vec() }).unwrap()).await.unwrap();
     svc.call_with_context(&caller, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: fresh.stream_id }).unwrap()).await.unwrap();
 
     // Fresh file is readable and timed-out idle file was never committed.
     let read_raw = svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "fresh.bin".into() }).unwrap()).await.unwrap();
-    let read_resp: ReadFileResponse = cordis_package_wasm::decode_postcard(&read_raw).unwrap();
+    let read_resp: ReadFileResponse = decode_postcard(&read_raw).unwrap();
     assert_eq!(read_resp.data, b"reaped-ok", "{label}: fresh.bin content mismatch");
     let idle_err = svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "idle-0.bin".into() }).unwrap()).await.unwrap_err();
     assert!(idle_err.contains("NotFound") || idle_err.contains("not found") || idle_err.contains("No such file"), "{label}: idle-0.bin must not exist, got: {idle_err}");
@@ -1994,7 +1994,7 @@ async fn fs_write_stream_idle_timeout_reaper_evicts_and_releases_quota() {
   let tmp = TempDir::new("fs-write-stream-reaper-local");
   let local_fs = Fs::new();
   let _ml = local_fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
-  let local_scope = WasmFsScope::new(local_fs, url::Url::from_directory_path(tmp.path()).unwrap()).unwrap();
+  let local_scope = WasmFsScope::new(local_fs, Url::from_directory_path(tmp.path()).unwrap()).unwrap();
   verify_reaper("LocalFs", local_scope).await;
   assert_eq!(std::fs::read(tmp.path().join("fresh.bin")).unwrap(), b"reaped-ok");
   assert!(!tmp.path().join("idle-0.bin").exists(), "timed-out LocalFs write stream must not commit partial file");
@@ -2002,7 +2002,7 @@ async fn fs_write_stream_idle_timeout_reaper_evicts_and_releases_quota() {
   // 2. MemoryFs backend
   let mem_fs = Fs::new();
   let _mm = mem_fs.mount("mem:///", Arc::new(MemoryFs::new())).unwrap();
-  let mem_root = url::Url::parse("mem:///reaper/").unwrap();
+  let mem_root = Url::parse("mem:///reaper/").unwrap();
   mem_fs.mkdir(mem_root.clone()).await.unwrap();
   let mem_scope = WasmFsScope::new(mem_fs, mem_root).unwrap();
   verify_reaper("MemoryFs", mem_scope).await;
@@ -2017,7 +2017,7 @@ async fn memory_fs_missing_sub_scope_root_enforces_confinement() {
 
   let mem_fs = Fs::new();
   let _m = mem_fs.mount("mem:///", Arc::new(MemoryFs::new())).unwrap();
-  let workspace_url = url::Url::parse("mem:///workspace/").unwrap();
+  let workspace_url = Url::parse("mem:///workspace/").unwrap();
   mem_fs.mkdir(workspace_url.clone()).await.unwrap();
 
   let base_scope = WasmFsScope::new(mem_fs, workspace_url).unwrap();
@@ -2030,7 +2030,7 @@ async fn memory_fs_missing_sub_scope_root_enforces_confinement() {
   svc.call_with_context(&caller, "mkdir", encode_postcard(&MkdirRequest { path: "nested".into(), recursive: true }).unwrap()).await.unwrap();
   svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "nested/ok.txt".into(), data: b"inside-plugin-a".to_vec() }).unwrap()).await.unwrap();
   let raw = svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "nested/ok.txt".into() }).unwrap()).await.unwrap();
-  let resp: ReadFileResponse = cordis_package_wasm::decode_postcard(&raw).unwrap();
+  let resp: ReadFileResponse = decode_postcard(&raw).unwrap();
   assert_eq!(resp.data, b"inside-plugin-a");
 
   // Traversal attempts outside plugin-a/ must fail closed with "access denied".
@@ -2068,19 +2068,19 @@ async fn fs_write_stream_deadline_reaper_restores_quota_immediately_and_compacts
 
     // Opening a 17th write stream must succeed IMMEDIATELY with zero follow-up RPCs on the abandoned 16.
     let raw = svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "immediate.bin".into() }).unwrap()).await.unwrap();
-    let fresh: WriteStreamOpenResponse = cordis_package_wasm::decode_postcard(&raw).unwrap();
+    let fresh: WriteStreamOpenResponse = decode_postcard(&raw).unwrap();
     svc.call_with_context(&caller, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: fresh.stream_id, chunk: b"instant-quota".to_vec() }).unwrap()).await.unwrap();
     svc.call_with_context(&caller, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: fresh.stream_id }).unwrap()).await.unwrap();
     let read_raw = svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "immediate.bin".into() }).unwrap()).await.unwrap();
-    let read_resp: ReadFileResponse = cordis_package_wasm::decode_postcard(&read_raw).unwrap();
+    let read_resp: ReadFileResponse = decode_postcard(&read_raw).unwrap();
     assert_eq!(read_resp.data, b"instant-quota", "{label}: immediate.bin mismatch");
 
     // 2. Stale heap compaction under rapid open/close churn while keeping 1 stream active.
     let raw_keep = svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "kept.bin".into() }).unwrap()).await.unwrap();
-    let _kept: WriteStreamOpenResponse = cordis_package_wasm::decode_postcard(&raw_keep).unwrap();
+    let _kept: WriteStreamOpenResponse = decode_postcard(&raw_keep).unwrap();
     for i in 0..80usize {
       let r = svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: format!("churn-{i}.bin") }).unwrap()).await.unwrap();
-      let opened: WriteStreamOpenResponse = cordis_package_wasm::decode_postcard(&r).unwrap();
+      let opened: WriteStreamOpenResponse = decode_postcard(&r).unwrap();
       let _ = svc.call_with_context(&caller, "write_stream_abort", encode_postcard(&WriteStreamAbortRequest { stream_id: opened.stream_id }).unwrap()).await.unwrap();
     }
     tokio::time::advance(Duration::from_secs(31)).await;
@@ -2089,18 +2089,18 @@ async fn fs_write_stream_deadline_reaper_restores_quota_immediately_and_compacts
     }
     // Reaper must have reaped the kept stream and exited cleanly; new stream opens without issue.
     let raw_after = svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "after-churn.bin".into() }).unwrap()).await.unwrap();
-    let after: WriteStreamOpenResponse = cordis_package_wasm::decode_postcard(&raw_after).unwrap();
+    let after: WriteStreamOpenResponse = decode_postcard(&raw_after).unwrap();
     svc.call_with_context(&caller, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: after.stream_id }).unwrap()).await.unwrap();
   }
 
   let tmp = TempDir::new("fs-reaper-immediate-local");
   let local_fs = Fs::new();
   let _ml = local_fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
-  verify_immediate_quota_and_churn("LocalFs", WasmFsScope::new(local_fs, url::Url::from_directory_path(tmp.path()).unwrap()).unwrap()).await;
+  verify_immediate_quota_and_churn("LocalFs", WasmFsScope::new(local_fs, Url::from_directory_path(tmp.path()).unwrap()).unwrap()).await;
 
   let mem_fs = Fs::new();
   let _mm = mem_fs.mount("mem:///", Arc::new(MemoryFs::new())).unwrap();
-  let mem_root = url::Url::parse("mem:///reaper-immediate/").unwrap();
+  let mem_root = Url::parse("mem:///reaper-immediate/").unwrap();
   mem_fs.mkdir(mem_root.clone()).await.unwrap();
   verify_immediate_quota_and_churn("MemoryFs", WasmFsScope::new(mem_fs, mem_root).unwrap()).await;
 }
@@ -2143,18 +2143,17 @@ async fn http_stream_deadline_reaper_wakes_on_shorter_deadline_and_restores_quot
   let svc = http_client_rpc_service_with_policy(http, policy);
   let limits = WasmResourceLimits { max_open_http_streams: 2, ..Default::default() };
   let origin = format!("http://{addr}");
-  let caller =
-    WasmRpcCallerContext::for_plugin(77, Arc::new(HashSet::new()), &limits).with_allowed_outbound_hosts(Arc::new(cordis_package_wasm::OutboundHostMatcher::compile([origin.as_str()]).unwrap()));
+  let caller = WasmRpcCallerContext::for_plugin(77, Arc::new(HashSet::new()), &limits).with_allowed_outbound_hosts(Arc::new(OutboundHostMatcher::compile([origin.as_str()]).unwrap()));
 
   // 1. Open a download stream with 20s timeout (slot 1/2).
   let dl_req = HttpStreamOpenRequest { url: format!("http://{addr}/dl"), method: "GET".into(), headers: vec![], body: vec![], timeout_ms: Some(20_000) };
   let dl_raw = svc.call_with_context(&caller, "stream_open", encode_postcard(&dl_req).unwrap()).await.unwrap();
-  let _dl: HttpStreamOpenResponse = cordis_package_wasm::decode_postcard(&dl_raw).unwrap();
+  let _dl: HttpStreamOpenResponse = decode_postcard(&dl_raw).unwrap();
 
   // 2. Open an upload stream with a SHORTER 2s timeout (slot 2/2) -> must wake background reaper earlier!
   let up_req = HttpStreamRequestOpenRequest { url: format!("http://{addr}/up"), method: "POST".into(), headers: vec![], timeout_ms: Some(2_000) };
   let up_raw = svc.call_with_context(&caller, "stream_request_open", encode_postcard(&up_req).unwrap()).await.unwrap();
-  let _up: HttpStreamRequestOpenResponse = cordis_package_wasm::decode_postcard(&up_raw).unwrap();
+  let _up: HttpStreamRequestOpenResponse = decode_postcard(&up_raw).unwrap();
 
   // Quota is now full (2/2): a buffered request must fail with stream limit exceeded.
   let blocked_req = HttpRpcRequest { url: format!("http://{addr}/ok"), method: "GET".into(), headers: vec![], body: vec![], timeout_ms: Some(5_000) };
@@ -2171,7 +2170,7 @@ async fn http_stream_deadline_reaper_wakes_on_shorter_deadline_and_restores_quot
   tokio::time::resume();
 
   let ok_raw = svc.call_with_context(&caller, "request", encode_postcard(&blocked_req).unwrap()).await.expect("shorter-deadline upload stream must be reaped to restore quota");
-  let ok_resp: HttpRpcResponse = cordis_package_wasm::decode_postcard(&ok_raw).unwrap();
+  let ok_resp: HttpRpcResponse = decode_postcard(&ok_raw).unwrap();
   assert_eq!((ok_resp.status, ok_resp.body.as_slice()), (200, b"ok".as_slice()));
 
   // Advance another 20s so the remaining 20s download stream is also reaped and reaper exits cleanly.
@@ -2200,8 +2199,8 @@ async fn wasm_fs_scope_enforces_intercept_policies_and_custom_file_mounts() {
   std::fs::create_dir_all(&sandbox).unwrap();
   std::fs::write(ws.join("sibling.txt"), b"outside-sandbox").unwrap();
   std::fs::write(sandbox.join("allowed.txt"), b"inside-sandbox").unwrap();
-  let ws_url = url::Url::from_directory_path(ws).unwrap();
-  let sandbox_url = url::Url::from_directory_path(&sandbox).unwrap();
+  let ws_url = Url::from_directory_path(ws).unwrap();
+  let sandbox_url = Url::from_directory_path(&sandbox).unwrap();
   let caller = WasmRpcCallerContext::host();
 
   let assert_rpc_denied = |res: Result<Vec<u8>, String>, ctx: &str| {
@@ -2245,14 +2244,14 @@ async fn wasm_fs_scope_enforces_intercept_policies_and_custom_file_mounts() {
   let ro_scope = WasmFsScope::new(ro_fs.with_intercept(FsIntercept::allow(sandbox_url.as_str(), FsPermissionSet::READ)).unwrap(), sandbox_url.clone()).unwrap();
   let ro_svc = fs_rpc_service(ro_scope);
   let rd_raw = ro_svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "allowed.txt".into() }).unwrap()).await.unwrap();
-  let rd: ReadFileResponse = cordis_package_wasm::decode_postcard(&rd_raw).unwrap();
+  let rd: ReadFileResponse = decode_postcard(&rd_raw).unwrap();
   assert_eq!(rd.data, b"inside-sandbox");
   let rng_raw = ro_svc.call_with_context(&caller, "read_file_range", encode_postcard(&ReadFileRangeRequest { path: "allowed.txt".into(), offset: 0, length: 6 }).unwrap()).await.unwrap();
-  let rng: ReadFileRangeResponse = cordis_package_wasm::decode_postcard(&rng_raw).unwrap();
+  let rng: ReadFileRangeResponse = decode_postcard(&rng_raw).unwrap();
   assert_eq!(rng.data, b"inside");
   ro_svc.call_with_context(&caller, "stat", encode_postcard(&StatRequest { path: "allowed.txt".into() }).unwrap()).await.unwrap();
   let dir_raw = ro_svc.call_with_context(&caller, "read_dir", encode_postcard(&ReadDirRequest { path: ".".into() }).unwrap()).await.unwrap();
-  let dir: ReadDirResponse = cordis_package_wasm::decode_postcard(&dir_raw).unwrap();
+  let dir: ReadDirResponse = decode_postcard(&dir_raw).unwrap();
   assert!(dir.entries.iter().any(|e| e.name == "allowed.txt"));
   assert_rpc_denied(ro_svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "ro.txt".into(), data: b"no".to_vec() }).unwrap()).await, "read-only write_file");
   assert_rpc_denied(ro_svc.call_with_context(&caller, "mkdir", encode_postcard(&MkdirRequest { path: "ro_dir".into(), recursive: false }).unwrap()).await, "read-only mkdir");
@@ -2260,7 +2259,7 @@ async fn wasm_fs_scope_enforces_intercept_policies_and_custom_file_mounts() {
   assert_rpc_denied(ro_svc.call_with_context(&caller, "rename", encode_postcard(&RenameRequest { from: "allowed.txt".into(), to: "moved.txt".into() }).unwrap()).await, "read-only rename");
   let stream_ro_res = async {
     let open_raw = ro_svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "ro_stream.txt".into() }).unwrap()).await?;
-    let open: WriteStreamOpenResponse = cordis_package_wasm::decode_postcard(&open_raw).map_err(|e| e.to_string())?;
+    let open: WriteStreamOpenResponse = decode_postcard(&open_raw).map_err(|e| e.to_string())?;
     ro_svc.call_with_context(&caller, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: open.stream_id, chunk: b"no".to_vec() }).unwrap()).await?;
     ro_svc.call_with_context(&caller, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: open.stream_id }).unwrap()).await
   }
@@ -2284,7 +2283,7 @@ async fn wasm_fs_scope_enforces_intercept_policies_and_custom_file_mounts() {
   assert!(narrow_scope.is_canonicalized(), "new_async must eagerly canonicalize the root");
   let narrow_svc = fs_rpc_service(narrow_scope);
   let ok_raw = narrow_svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "allowed.txt".into() }).unwrap()).await.unwrap();
-  let ok_rd: ReadFileResponse = cordis_package_wasm::decode_postcard(&ok_raw).unwrap();
+  let ok_rd: ReadFileResponse = decode_postcard(&ok_raw).unwrap();
   assert_eq!(ok_rd.data, b"inside-sandbox");
   assert_rpc_denied(narrow_svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "../sibling.txt".into() }).unwrap()).await, "narrow read_file sibling");
   assert_rpc_denied(
@@ -2294,7 +2293,7 @@ async fn wasm_fs_scope_enforces_intercept_policies_and_custom_file_mounts() {
   assert_eq!(std::fs::read(ws.join("sibling.txt")).unwrap(), b"outside-sandbox");
 
   // 4. Custom file: FsProvider mount (MemoryFs mounted on file:/) is used instead of host LocalFs.
-  let mem_mount_url = url::Url::parse("file:///virtual-custom-mount/").unwrap();
+  let mem_mount_url = Url::parse("file:///virtual-custom-mount/").unwrap();
   let custom_fs = Fs::new();
   let _m4 = custom_fs.mount("file:///", Arc::new(MemoryFs::new())).unwrap();
   custom_fs.mkdir_all(mem_mount_url.clone()).await.unwrap();
@@ -2302,7 +2301,7 @@ async fn wasm_fs_scope_enforces_intercept_policies_and_custom_file_mounts() {
   let custom_svc = fs_rpc_service(custom_scope);
   custom_svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "mounted.txt".into(), data: b"from-memory-provider".to_vec() }).unwrap()).await.unwrap();
   let custom_rd_raw = custom_svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "mounted.txt".into() }).unwrap()).await.unwrap();
-  let custom_rd: ReadFileResponse = cordis_package_wasm::decode_postcard(&custom_rd_raw).unwrap();
+  let custom_rd: ReadFileResponse = decode_postcard(&custom_rd_raw).unwrap();
   assert_eq!(custom_rd.data, b"from-memory-provider");
   assert_eq!(custom_fs.read_bytes("file:///virtual-custom-mount/mounted.txt").await.unwrap(), b"from-memory-provider");
 }
@@ -2317,8 +2316,8 @@ async fn fs_write_stream_error_paths_do_not_self_deadlock_with_fiber_cleanup() {
   let ctx = Context::new();
   let fs = Fs::new();
   let _m = fs.mount("mem:///", Arc::new(MemoryFs::new())).unwrap();
-  fs.mkdir_all(url::Url::parse("mem:///sandbox/sub/").unwrap()).await.unwrap();
-  let scope = WasmFsScope::new(fs, url::Url::parse("mem:///sandbox/").unwrap()).unwrap();
+  fs.mkdir_all(Url::parse("mem:///sandbox/sub/").unwrap()).await.unwrap();
+  let scope = WasmFsScope::new(fs, Url::parse("mem:///sandbox/").unwrap()).unwrap();
   let svc = fs_rpc_service(scope);
   // Real Context fiber ensures register_bridge_cleanup attaches a sync disposer that acquires write_streams lock.
   let limits = WasmResourceLimits { max_payload_bytes: 64, ..Default::default() };
@@ -2326,7 +2325,7 @@ async fn fs_write_stream_error_paths_do_not_self_deadlock_with_fiber_cleanup() {
 
   // 1. Trigger fail_write_stream via cumulative chunk overflow (> max_payload_bytes * multiplier) without self-deadlocking.
   let open_raw = svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "overflow.bin".into() }).unwrap()).await.unwrap();
-  let opened: WriteStreamOpenResponse = cordis_package_wasm::decode_postcard(&open_raw).unwrap();
+  let opened: WriteStreamOpenResponse = decode_postcard(&open_raw).unwrap();
   let mut overflow_err = None;
   for _ in 0..128 {
     let res = tokio::time::timeout(
@@ -2349,9 +2348,9 @@ async fn fs_write_stream_error_paths_do_not_self_deadlock_with_fiber_cleanup() {
 
   // 2. Normal write stream followed by fiber disposal also completes cleanly without deadlocking.
   let open2_raw = svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "ok.bin".into() }).unwrap()).await.unwrap();
-  let opened2: WriteStreamOpenResponse = cordis_package_wasm::decode_postcard(&open2_raw).unwrap();
+  let opened2: WriteStreamOpenResponse = decode_postcard(&open2_raw).unwrap();
   let chunk2_raw = svc.call_with_context(&caller, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: opened2.stream_id, chunk: b"hello".to_vec() }).unwrap()).await.unwrap();
-  let chunk2: WriteStreamChunkResponse = cordis_package_wasm::decode_postcard(&chunk2_raw).unwrap();
+  let chunk2: WriteStreamChunkResponse = decode_postcard(&chunk2_raw).unwrap();
   assert_eq!(chunk2.written, 5);
   svc.call_with_context(&caller, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: opened2.stream_id }).unwrap()).await.unwrap();
 
@@ -2373,8 +2372,8 @@ async fn fs_nested_uncreated_fs_root_allows_writes_and_blocks_escapes() {
   // 1. MemoryFs with multi-segment uncreated fs_root.
   let mem_fs = Fs::new();
   let _mm = mem_fs.mount("mem:///", Arc::new(MemoryFs::new())).unwrap();
-  mem_fs.mkdir_all(url::Url::parse("mem:///sandbox/").unwrap()).await.unwrap();
-  let mem_svc = fs_rpc_service(WasmFsScope::new(mem_fs.clone(), url::Url::parse("mem:///sandbox/").unwrap()).unwrap());
+  mem_fs.mkdir_all(Url::parse("mem:///sandbox/").unwrap()).await.unwrap();
+  let mem_svc = fs_rpc_service(WasmFsScope::new(mem_fs.clone(), Url::parse("mem:///sandbox/").unwrap()).unwrap());
 
   mem_svc.call_with_context(&caller, "mkdir", encode_postcard(&MkdirRequest { path: "sub/dir".into(), recursive: true }).unwrap()).await.expect("mkdir under nested uncreated fs_root");
   mem_svc
@@ -2382,14 +2381,14 @@ async fn fs_nested_uncreated_fs_root_allows_writes_and_blocks_escapes() {
     .await
     .expect("write_file under nested uncreated fs_root");
   let rd_raw = mem_svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "sub/dir/hello.txt".into() }).unwrap()).await.unwrap();
-  let rd: ReadFileResponse = cordis_package_wasm::decode_postcard(&rd_raw).unwrap();
+  let rd: ReadFileResponse = decode_postcard(&rd_raw).unwrap();
   assert_eq!(rd.data, b"nested-mem");
   let mem_err = mem_svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "../../../escape.txt".into(), data: b"no".to_vec() }).unwrap()).await.unwrap_err();
   assert!(mem_err.contains("escapes") || mem_err.contains("denied"), "expected MemoryFs escape denial, got: {mem_err}");
 
   // 2. LocalFs with multi-segment uncreated fs_root (write_file + write_stream + escape denial).
   let tmp = TempDir::new("wasm-fs-nested-uncreated-root");
-  let base_url = url::Url::from_directory_path(tmp.path()).unwrap();
+  let base_url = Url::from_directory_path(tmp.path()).unwrap();
   let local_fs = Fs::new();
   let _lm = local_fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
   let local_svc = fs_rpc_service(WasmFsScope::new(local_fs, base_url).unwrap());
@@ -2402,12 +2401,12 @@ async fn fs_nested_uncreated_fs_root_allows_writes_and_blocks_escapes() {
 
   let open_raw =
     local_svc.call_with_context(&caller, "write_stream_open", encode_postcard(&WriteStreamOpenRequest { path: "data/stream.txt".into() }).unwrap()).await.expect("local write_stream_open");
-  let opened: WriteStreamOpenResponse = cordis_package_wasm::decode_postcard(&open_raw).unwrap();
+  let opened: WriteStreamOpenResponse = decode_postcard(&open_raw).unwrap();
   local_svc.call_with_context(&caller, "write_stream_chunk", encode_postcard(&WriteStreamChunkRequest { stream_id: opened.stream_id, chunk: b"stream-ok".to_vec() }).unwrap()).await.unwrap();
   local_svc.call_with_context(&caller, "write_stream_finish", encode_postcard(&WriteStreamFinishRequest { stream_id: opened.stream_id }).unwrap()).await.unwrap();
 
   let lrd_raw = local_svc.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "data/stream.txt".into() }).unwrap()).await.unwrap();
-  let lrd: ReadFileResponse = cordis_package_wasm::decode_postcard(&lrd_raw).unwrap();
+  let lrd: ReadFileResponse = decode_postcard(&lrd_raw).unwrap();
   assert_eq!(lrd.data, b"stream-ok");
   assert_eq!(std::fs::read(tmp.path().join("plugins/nested/deep/data/a.txt")).unwrap(), b"nested-local");
   let local_err = local_svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "../sibling.txt".into(), data: b"no".to_vec() }).unwrap()).await.unwrap_err();
@@ -2419,10 +2418,10 @@ async fn fs_nested_uncreated_fs_root_allows_writes_and_blocks_escapes() {
     let outside = TempDir::new("wasm-fs-nested-sym-outside");
     let sym_base = TempDir::new("wasm-fs-nested-sym-base");
     std::fs::create_dir_all(sym_base.path().join("plugins")).unwrap();
-    std::os::unix::fs::symlink(outside.path(), sym_base.path().join("plugins/nested")).unwrap();
+    symlink(outside.path(), sym_base.path().join("plugins/nested")).unwrap();
     let sym_fs = Fs::new();
     let _sm = sym_fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
-    let sym_svc = fs_rpc_service(WasmFsScope::new(sym_fs, url::Url::from_directory_path(sym_base.path()).unwrap()).unwrap());
+    let sym_svc = fs_rpc_service(WasmFsScope::new(sym_fs, Url::from_directory_path(sym_base.path()).unwrap()).unwrap());
     let sym_err = sym_svc.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "pwn.txt".into(), data: b"no".to_vec() }).unwrap()).await.unwrap_err();
     assert!(sym_err.contains("symlink") || sym_err.contains("denied") || sym_err.contains("outside"), "expected symlink denial, got: {sym_err}");
     assert!(!outside.path().join("deep/pwn.txt").exists());
@@ -2444,10 +2443,10 @@ async fn wasm_fs_scope_new_async_rejects_root_symlinks_and_handles_symlinked_hos
 
   // 1. WasmFsScope::new_async must reject a root URL that is itself a symlink.
   let sym_root = host_real.path().join("workspace/sym_root");
-  std::os::unix::fs::symlink(outside.path(), &sym_root).unwrap();
+  symlink(outside.path(), &sym_root).unwrap();
   let fs1 = Fs::new();
   let _m1 = fs1.mount("file:///", Arc::new(LocalFs::new())).unwrap();
-  let sym_root_url = url::Url::from_directory_path(&sym_root).unwrap();
+  let sym_root_url = Url::from_directory_path(&sym_root).unwrap();
   let err = match WasmFsScope::new_async(fs1, sym_root_url).await {
     Ok(_) => panic!("new_async must reject symlink root"),
     Err(err) => err,
@@ -2457,7 +2456,7 @@ async fn wasm_fs_scope_new_async_rejects_root_symlinks_and_handles_symlinked_hos
   // 2. WasmFsScope::new with InterceptDenied on root must fail closed and never populate canonical_root.
   let fs2 = Fs::new();
   let _m2 = fs2.mount("file:///", Arc::new(LocalFs::new())).unwrap();
-  let real_ws_url = url::Url::from_directory_path(host_real.path().join("workspace")).unwrap();
+  let real_ws_url = Url::from_directory_path(host_real.path().join("workspace")).unwrap();
   let denied_fs = fs2.with_intercept(FsIntercept::deny_all()).unwrap();
   let denied_scope = WasmFsScope::new(denied_fs.clone(), real_ws_url.clone()).unwrap();
   let denied_err = match denied_scope.sub_scope_async("sandbox").await {
@@ -2476,8 +2475,8 @@ async fn wasm_fs_scope_new_async_rejects_root_symlinks_and_handles_symlinked_hos
   //    canonicalizing the root before attaching FsIntercept confinement.
   let alias_parent = TempDir::new("wasm-fs-new-async-alias");
   let alias_link = alias_parent.path().join("link_to_real");
-  std::os::unix::fs::symlink(host_real.path(), &alias_link).unwrap();
-  let aliased_sandbox_url = url::Url::from_directory_path(alias_link.join("workspace/sandbox")).unwrap();
+  symlink(host_real.path(), &alias_link).unwrap();
+  let aliased_sandbox_url = Url::from_directory_path(alias_link.join("workspace/sandbox")).unwrap();
   let fs3 = Fs::new();
   let _m3 = fs3.mount("file:///", Arc::new(LocalFs::new())).unwrap();
   let scope3 = WasmFsScope::new_async(fs3, aliased_sandbox_url).await.expect("new_async under symlinked host parent must succeed");
@@ -2485,7 +2484,7 @@ async fn wasm_fs_scope_new_async_rejects_root_symlinks_and_handles_symlinked_hos
   let svc3 = fs_rpc_service(scope3);
   let caller = WasmRpcCallerContext::host();
   let rd_raw = svc3.call_with_context(&caller, "read_file", encode_postcard(&ReadFileRequest { path: "ok.txt".into() }).unwrap()).await.unwrap();
-  let rd: ReadFileResponse = cordis_package_wasm::decode_postcard(&rd_raw).unwrap();
+  let rd: ReadFileResponse = decode_postcard(&rd_raw).unwrap();
   assert_eq!(rd.data, b"legit");
   let esc_err = svc3.call_with_context(&caller, "write_file", encode_postcard(&WriteFileRequest { path: "../escape.txt".into(), data: b"no".to_vec() }).unwrap()).await.unwrap_err();
   assert!(esc_err.contains("outside") || esc_err.contains("denied") || esc_err.contains("traversal"), "expected escape denial, got: {esc_err}");

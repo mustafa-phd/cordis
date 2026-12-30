@@ -168,7 +168,7 @@ pub(crate) fn watch_rx(w: &Arc<Watcher>) -> (mpsc::UnboundedReceiver<WatchEvent>
 }
 
 pub(crate) async fn recv_timeout<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> T {
-  tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.expect("timed out waiting for channel message").expect("channel closed unexpectedly")
+  tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("timed out waiting for channel message").expect("channel closed unexpectedly")
 }
 
 #[cfg(feature = "local")]
@@ -403,7 +403,7 @@ async fn assert_file_handle_locking_conformance(fs: &Fs, dir_url: &Url) {
     tokio::task::yield_now().await;
     assert!(acquired_rx.try_recv().is_err());
     release().await;
-    tokio::time::timeout(std::time::Duration::from_secs(5), acquired_rx).await.unwrap_or_else(|_| panic!("{label} timed out")).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), acquired_rx).await.unwrap_or_else(|_| panic!("{label} timed out")).unwrap();
     task.await.unwrap();
   }
 

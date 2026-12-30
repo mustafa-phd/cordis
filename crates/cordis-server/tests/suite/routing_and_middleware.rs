@@ -18,7 +18,6 @@ use cordis_core::Context;
 #[cfg(feature = "tls")]
 use cordis_http::HttpTlsConfig;
 use cordis_integrity::codec::{decode_postcard_bounded, encode_postcard};
-#[cfg(feature = "tls")]
 use cordis_server::ServerTlsConfig;
 use cordis_server::accept::negotiate_media_type;
 #[cfg(feature = "acl")]
@@ -212,7 +211,7 @@ async fn wasm_routes_and_graceful_closing_503() {
   let wb = send_post(&server, "/wasm-bin", b"binary-echo".to_vec()).await;
   assert_eq!((wb.status, wb.body.as_slice()), (200, &b"binary-echo"[..]));
 
-  let (started, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+  let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
   let (s_h, r_h) = (Arc::clone(&started), Arc::clone(&release));
   server
     .get_async(&ctx, "/hold", move |_, res| {
@@ -231,7 +230,7 @@ async fn wasm_routes_and_graceful_closing_503() {
   timed(started.notified(), "/hold handler did not start").await;
 
   let mut close_fut = std::pin::pin!(server.close());
-  let first_poll = futures_util::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(close_fut.as_mut(), cx))).await;
+  let first_poll = futures_util::future::poll_fn(|cx| std::task::Poll::Ready(Future::poll(close_fut.as_mut(), cx))).await;
   assert!(first_poll.is_pending(), "close must wait for in-flight /hold request");
   let closed = send_get(&server, "/wasm-typed/x").await;
   assert_eq!(closed.status, 503);
@@ -687,8 +686,8 @@ async fn request_target_validation_and_live_payload_fast_path() {
 
   // Bounded response buffering: content_length pre-check, runaway chunk streams, and custom limits.
   let mk_stream = |chunks: Vec<&'static [u8]>, content_length: Option<u64>| {
-    let s = futures_util::stream::iter(chunks.into_iter().map(|c| Ok(bytes::Bytes::from_static(c))));
-    cordis_server::FinalizedBody::Stream { stream: Box::pin(s), content_length }
+    let s = stream::iter(chunks.into_iter().map(|c| Ok(Bytes::from_static(c))));
+    FinalizedBody::Stream { stream: Box::pin(s), content_length }
   };
   let assert_413 = |err: ServerError| {
     assert!(matches!(err, ServerError::Http(ref h) if h.status == 413 && h.code.as_deref() == Some("PAYLOAD_TOO_LARGE")), "unexpected err: {err:?}");
@@ -703,7 +702,7 @@ async fn request_target_validation_and_live_payload_fast_path() {
   let unlimited = mk_stream(vec![b"abcdefghij"], Some(10)).into_bytes_with_limit(BodyLimit::Unlimited).await.unwrap();
   assert_eq!(unlimited.as_ref(), b"abcdefghij");
 
-  let mut big_resp = cordis_server::HttpResponseData::new(200, bytes::Bytes::from_static(b"0123456789"));
+  let mut big_resp = HttpResponseData::new(200, Bytes::from_static(b"0123456789"));
   big_resp.body = mk_stream(vec![b"{\"k\":\"value\"}"], None);
   let resp_text = big_resp.into_text_with_limit(BodyLimit::Bytes(32)).await.unwrap();
   assert_eq!(resp_text, "{\"k\":\"value\"}");
@@ -714,7 +713,7 @@ async fn request_target_validation_and_live_payload_fast_path() {
 #[tokio::test]
 async fn hot_path_zero_hooks_vs_hooked_events_and_timeout_enforcement() {
   let (ctx, server) = start_with(|c| {
-    c.compression = cordis_server::CompressionConfig::disabled();
+    c.compression = CompressionConfig::disabled();
     c.request_timeout_ms = 60;
   })
   .await;
@@ -1851,7 +1850,7 @@ async fn response_status_text_mutations_apply_data_wasm_and_feature_clears() {
   #[cfg(feature = "ssr")]
   for (path, st, html) in [("/ssr/changed", 404u16, "<p>m</p>"), ("/ssr/same", 200, "<p>ok</p>")] {
     get_sync(&server, &ctx, path, move |_, res| {
-      let o = cordis_ssr::RenderOptions::new();
+      let o = RenderOptions::new();
       o.response.set_status(st);
       res.status(200).set_status_text("Accepted").set_html_with_options(html, &o);
       Ok(())
@@ -1917,7 +1916,7 @@ async fn response_status_text_mutations_apply_data_wasm_and_feature_clears() {
       p.res.status(200).set_status_text("Accepted");
       next().await
     });
-    let _cors = cordis_server::cors::register(&ctx_c, cordis_server::cors::CorsConfig::default()).unwrap();
+    let _cors = cors::register(&ctx_c, CorsConfig::default()).unwrap();
     let inj = inject_raw(&srv_c, "OPTIONS", "/api", &[("origin", "https://example.com"), ("access-control-request-method", "POST")]).await;
     let tcp = send(&srv_c, TestRequest::options("/api").header("origin", "https://example.com").header("access-control-request-method", "POST")).await;
     assert_eq!((inj.status, inj.status_text.as_deref(), tcp.status, tcp.status_text.as_str()), (204, None, 204, "No Content"));
@@ -2466,10 +2465,10 @@ fn trust_proxy_cidrs_presets_ipv4_mapped_large_o1_and_cross_crate_parity() {
 #[cfg(all(feature = "acl", feature = "cors", feature = "forwarded"))]
 #[tokio::test]
 async fn precompiled_matchers_and_tagged_serde_roundtrips_json_and_postcard() {
-  fn assert_rt<T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(val: &T) {
+  fn assert_rt<T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(val: &T) {
     #[cfg(feature = "json")]
     assert_eq!(&serde_json::from_str::<T>(&serde_json::to_string(val).unwrap()).unwrap(), val);
-    assert_eq!(&cordis_integrity::codec::decode_postcard_bounded::<T>(&cordis_integrity::codec::encode_postcard(val).unwrap()).unwrap(), val);
+    assert_eq!(&decode_postcard_bounded::<T>(&encode_postcard(val).unwrap()).unwrap(), val);
   }
 
   let acl_none = AclConfig { allowed_hosts: None, deny_hosts: vec![] };
@@ -2510,7 +2509,7 @@ async fn precompiled_matchers_and_tagged_serde_roundtrips_json_and_postcard() {
 
   let cors_cfg = CorsConfig { origin: OriginPolicy::Reflect, credentials: true, ..CorsConfig::default() };
   assert_rt(&cors_cfg);
-  let cors_bin: CorsConfig = cordis_integrity::codec::decode_postcard_bounded(&cordis_integrity::codec::encode_postcard(&cors_cfg).unwrap()).unwrap();
+  let cors_bin: CorsConfig = decode_postcard_bounded(&encode_postcard(&cors_cfg).unwrap()).unwrap();
   let (ctx, server) = start_default().await;
   cors::register(&ctx, cors_bin).unwrap();
   ok_route(&server, &ctx, "/reflect");
@@ -2852,10 +2851,10 @@ async fn slowloris_timeout_and_http1_max_connections() {
   let (ctx2, srv2) = start_with(|c| {
     c.workers = Some(1);
     c.max_connections = 1;
-    c.compression = cordis_server::CompressionConfig::disabled();
+    c.compression = CompressionConfig::disabled();
   })
   .await;
-  let fast_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let fast_entered = Arc::new(AtomicBool::new(false));
   let fast_flag = Arc::clone(&fast_entered);
   text_route(&srv2, &ctx2, "GET", "/probe", "probe-ok");
   get_sync(&srv2, &ctx2, "/fast", move |_, res| {
@@ -2865,7 +2864,7 @@ async fn slowloris_timeout_and_http1_max_connections() {
   });
 
   let probe_req = format!("GET /probe HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: keep-alive\r\n\r\n", srv2.port());
-  let mut first = crate::common::connect_loopback(srv2.port()).await;
+  let mut first = connect_loopback(srv2.port()).await;
   first.write_all(probe_req.as_bytes()).await.unwrap();
   let p1 = read_keep_alive_response(&mut first).await;
   assert_eq!((p1.0, p1.1.as_slice()), (200, b"probe-ok".as_slice()));
@@ -3373,7 +3372,7 @@ async fn server_global_hooks_and_on_error_lifecycle() {
         async move {
           t.push("mw1:before");
           if req.path() == "/short-mw" {
-            return Ok(Some(HttpResponseData::new(403, bytes::Bytes::from_static(b"blocked-by-mw"))));
+            return Ok(Some(HttpResponseData::new(403, Bytes::from_static(b"blocked-by-mw"))));
           }
           let out = next().await;
           t.push("mw1:after");
@@ -3795,7 +3794,7 @@ async fn deferred_ntex_body_skips_payload_pump_and_typed_app_state() {
 }
 
 #[cfg(feature = "rate-limit")]
-fn find_same_shard_keys(store: &cordis_server::rate_limit::RateLimitStore, seed: &str, count: usize, max: u64, window: Duration, mut t: std::time::Instant) -> (Vec<String>, std::time::Instant) {
+fn find_same_shard_keys(store: &RateLimitStore, seed: &str, count: usize, max: u64, window: Duration, mut t: Instant) -> (Vec<String>, Instant) {
   let mut found = Vec::with_capacity(count);
   let mut idx = 0usize;
   while found.len() < count {
@@ -4050,7 +4049,7 @@ async fn typed_handlers_per_route_hooks_fluent_request_and_response_body_helpers
     });
     server
       .on_with_hooks(&ctx, "POST", "/echo-json", RouteOptions::new(), hooks, |req, res| async move {
-        let mut payload: serde_json::Value = req.json().await?;
+        let mut payload: Value = req.json().await?;
         payload["hdr"] = serde_json::json!(req.header_first("x-custom").unwrap_or(""));
         payload["ip"] = serde_json::json!(req.remote_addr().unwrap_or(""));
         res.status(201).json(&payload)?;
@@ -4091,7 +4090,7 @@ async fn typed_handlers_per_route_hooks_fluent_request_and_response_body_helpers
     let req_json = Request::post("/echo-json").with_header("x-custom", "fluent").with_remote_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7))).with_json(&serde_json::json!({ "ok": true })).unwrap();
     let r_json = server.inject(req_json).await;
     assert_eq!((r_json.status, r_json.headers.get("x-route-hook")), (201, Some("applied")));
-    let parsed: serde_json::Value = r_json.into_json().await.unwrap();
+    let parsed: Value = r_json.into_json().await.unwrap();
     assert_eq!(parsed, serde_json::json!({ "ok": true, "hdr": "fluent", "ip": "10.0.0.7" }));
   }
 
@@ -4136,7 +4135,7 @@ async fn overflow_route_params_and_live_worker_snapshot_updates() {
   #[cfg(feature = "json")]
   let parsed: DeepParams = serde_json::from_slice(&r.body).unwrap();
   #[cfg(not(feature = "json"))]
-  let parsed: DeepParams = cordis_integrity::codec::decode_postcard_bounded(&r.body).unwrap();
+  let parsed: DeepParams = decode_postcard_bounded(&r.body).unwrap();
   assert_eq!(parsed, DeepParams { a: "alpha".into(), b: 42, c: "hello world".into(), d: "delta".into(), e: "eps/ilon".into(), f: 99, rest: "tail/one two".into() });
 
   // Live multi-worker DispatchSnapshot invalidation: route + app_state + global hook added after initial requests.
@@ -4205,7 +4204,7 @@ async fn ipv6_public_url_brackets_literals_and_produces_valid_urls() {
   ] {
     let mut cfg = ServerConfig { host: host.into(), port, ..ServerConfig::default() };
     if tls {
-      cfg.tls = Some(cordis_server::ServerTlsConfig::default());
+      cfg.tls = Some(ServerTlsConfig::default());
     }
     let (_ctx, srv) = in_mem(cfg);
     let url = srv.public_url();

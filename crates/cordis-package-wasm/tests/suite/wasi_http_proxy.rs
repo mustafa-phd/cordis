@@ -1,9 +1,8 @@
 //! Real compiled WASI 0.2.0 `wasi:http/proxy@0.2.0` component conformance tests.
-#[cfg(any(feature = "bridge-http", feature = "bridge-server"))]
-use crate::common::spawn_static_http_server;
 use crate::common::{
   self, OK_UNIT_WAT, TempDir, WasiHttpWatSpec, collect_stream_body, compile_bytes, compile_wasi_http_component, default_loader, mount_loaded, opts_envelope, outbound_loader, permissive_loader,
-  read_http_headers, sign_bytes, spawn_holding_tcp_server, spawn_tcp_server, spawn_tcp_server_concurrent, trusted_loader, wasi_empty_streaming_get, wasi_get_request, wasi_streaming_request,
+  read_http_headers, sign_bytes, spawn_holding_tcp_server, spawn_static_http_server, spawn_tcp_server, spawn_tcp_server_concurrent, trusted_loader, wasi_empty_streaming_get, wasi_get_request,
+  wasi_streaming_request,
 };
 use cordis_core::Context;
 #[cfg(any(feature = "bridge-http", feature = "bridge-server"))]
@@ -1562,10 +1561,10 @@ async fn wasi_http_finish_before_stream_drop_and_per_chunk_cap_and_trailers() {
 fn build_sdk_http_component(crate_name: &str, lib_rs: &str) -> Vec<u8> {
   use std::path::Path;
   use std::process::Command;
-  assert!(crate::common::has_wasm32_wasip2_target(), "wasm32-wasip2 target is required");
+  assert!(common::has_wasm32_wasip2_target(), "wasm32-wasip2 target is required");
   let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("crates dir");
   let sdk_src_dir = crates_dir.join("cordis-package-sdk");
-  let dir = crate::common::TempDir::new(crate_name);
+  let dir = TempDir::new(crate_name);
   let target_dir = dir.path().join("target");
   let src_dir = dir.path().join("src");
   std::fs::create_dir_all(&src_dir).expect("mkdir src");
@@ -1696,7 +1695,7 @@ async fn wasi_http_streaming_observer_records_invocations_on_trap_and_client_dis
   let trap_fiber = ctx.use_component(trap_comp).expect("mount trap");
   trap_fiber.await_active().await.expect("active trap");
   let trap_handle = trap_obs.latest_handle().expect("trap handle");
-  let trap_res = trap_handle.handle_wasi_http_request_streaming(common::wasi_streaming_request("GET", "/trap", Box::pin(stream::empty()), 1024, None)).await;
+  let trap_res = trap_handle.handle_wasi_http_request_streaming(wasi_streaming_request("GET", "/trap", Box::pin(stream::empty()), 1024, None)).await;
   let trap_err = trap_res.err().expect("trapping streaming guest must return Err");
   assert!(
     trap_err.context().and_then(|c| c.trap.as_ref()) == Some(&WasmTrapKind::Unreachable) || trap_err.to_string().contains("unreachable"),
@@ -1721,7 +1720,7 @@ async fn wasi_http_streaming_observer_records_invocations_on_trap_and_client_dis
   let disc_fiber = ctx.use_component(disc_comp).expect("mount sse");
   disc_fiber.await_active().await.expect("active sse");
   let disc_handle = disc_obs.latest_handle().expect("sse handle");
-  let mut stream_resp = disc_handle.handle_wasi_http_request_streaming(common::wasi_streaming_request("GET", "/sse", Box::pin(stream::empty()), 1024, None)).await.expect("streaming response head");
+  let mut stream_resp = disc_handle.handle_wasi_http_request_streaming(wasi_streaming_request("GET", "/sse", Box::pin(stream::empty()), 1024, None)).await.expect("streaming response head");
   let first = stream_resp.body.next().await.expect("first chunk").expect("chunk ok");
   assert_eq!(&first[..], b"ping");
   drop(stream_resp);
@@ -2232,7 +2231,7 @@ async fn wasi_http_and_custom_bridge_share_policy_and_concurrency_cap() {
   use cordis_package_wasm::wire::services::http::{HttpRequest, HttpResponse, HttpStreamOpenResponse};
   use cordis_package_wasm::{OutboundHostMatcher, WasmRpcCallerContext};
   use std::collections::HashSet;
-  let (ctx, accepted) = (Context::new(), Arc::new(tokio::sync::Notify::new()));
+  let (ctx, accepted) = (Context::new(), Arc::new(Notify::new()));
   let accepted_srv = Arc::clone(&accepted);
   let (hold_auth, hold_release, hold_task) = spawn_holding_tcp_server(Some(1), move |_, mut sock| {
     let accepted_srv = Arc::clone(&accepted_srv);
@@ -2585,7 +2584,7 @@ cordis_package_sdk::export_streaming_http_handler!(ProxyHandler);
 "#,
   );
   let reply: &'static [u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\nConnection: close\r\n\r\n";
-  let (upstream_auth, server_task) = common::spawn_static_http_server(2, reply).await;
+  let (upstream_auth, server_task) = spawn_static_http_server(2, reply).await;
   let ctx = Context::new();
   let loader = outbound_loader(WasmResourceLimits { max_payload_bytes: 1024, ..Default::default() }, [upstream_auth.as_str()]);
   let (fiber, handle) = mount_loaded(&ctx, &loader, "sdk-upstream-502", wasm).await.expect("mount");
@@ -3194,7 +3193,7 @@ async fn wasi_http_trailers_end_to_end_forbidden_rejection_server_bridge_and_ext
     let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
     let bridge = WasmHttpBridge::new(server.clone());
     let _route = bridge.mount_wasi_http_route(&ctx, "GET", "/wasi-trailers", h.clone(), 64 * 1024).unwrap();
-    let srv_resp = server.inject(cordis_server::Request::get("/wasi-trailers")).await;
+    let srv_resp = server.inject(Request::get("/wasi-trailers")).await;
     assert_eq!(srv_resp.status, 200);
     let slot = srv_resp.trailers.clone();
     let body_bytes = srv_resp.body.into_bytes().await.unwrap();
@@ -3463,14 +3462,14 @@ cordis_package_sdk::export_http_handler!(TrailersHandler);
       match mode {
         "ok" => WasiHttpOutboundHookOutcome::Handled(Ok(WasiHttpOutboundHookResponse::buffered(200, Vec::new(), b"upstream-ok".to_vec()).with_trailers(vec![("x-up-trl".to_owned(), b"v1".to_vec())]))),
         "incomplete" => {
-          let (tx, rx) = tokio::sync::oneshot::channel();
+          let (tx, rx) = oneshot::channel();
           let _ = tx.send(Err(cordis_package_wasm::WasiHttpErrorCode::HttpResponseIncomplete));
           let mut resp = WasiHttpOutboundHookResponse::buffered(200, Vec::new(), b"partial".to_vec());
           resp.trailers = Some(rx);
           WasiHttpOutboundHookOutcome::Handled(Ok(resp))
         }
         "protocol-err" => {
-          let (tx, rx) = tokio::sync::oneshot::channel();
+          let (tx, rx) = oneshot::channel();
           let _ = tx.send(Err(cordis_package_wasm::WasiHttpErrorCode::HttpProtocolError));
           let mut resp = WasiHttpOutboundHookResponse::buffered(200, Vec::new(), b"partial".to_vec());
           resp.trailers = Some(rx);

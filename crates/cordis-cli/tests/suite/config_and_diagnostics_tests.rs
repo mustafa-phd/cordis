@@ -2128,7 +2128,7 @@ fn run_check_validates_declarative_wasi_http_routes() {
     dir.write_file(name, &wasm_bytes);
   }
   let cfg_path = dir.write_file("cordis.yml", "- id: bad-routes\n  name: ./bad_routes.wasm\n  routes:\n    - method: BOGUS\n      path: /api/test\n- id: bad-camel\n  name: ./bad_camel.wasm\n  httpRoutes:\n    - method: GET\n      path: missing-leading-slash\n- id: disabled-bad\n  name: ./disabled_bad.wasm\n  disabled: true\n  routes:\n    - method: BOGUS\n      path: nope\n- id: good-routes\n  name: ./good_routes.wasm\n  routes:\n    - method: GET\n      path: /health\n");
-  let rep = cordis_cli::run_check(&CheckOptions { path: ps(&cfg_path), extra_plugins: vec![], env: no_env_opts(), config_overrides: vec![], json: false, graph: None }, Some(&BTreeMap::new()));
+  let rep = run_check(&CheckOptions { path: ps(&cfg_path), extra_plugins: vec![], env: no_env_opts(), config_overrides: vec![], json: false, graph: None }, Some(&BTreeMap::new()));
   assert!(
     !rep.is_ok()
       && rep.diagnostics.iter().any(|d| d.kind == "invalid_config" && d.path.as_deref() == Some("./bad_routes.wasm"))
@@ -2172,10 +2172,8 @@ fn check_and_doctor_validate_declarative_wasm_manifests_and_intercepts() {
 "#,
   );
 
-  let check_rep = cordis_cli::run_check(
-    &cordis_cli::CheckOptions { path: cfg_path.to_string_lossy().into_owned(), extra_plugins: vec![], env: no_env_opts(), config_overrides: vec![], json: false, graph: None },
-    Some(&BTreeMap::new()),
-  );
+  let check_rep =
+    run_check(&CheckOptions { path: cfg_path.to_string_lossy().into_owned(), extra_plugins: vec![], env: no_env_opts(), config_overrides: vec![], json: false, graph: None }, Some(&BTreeMap::new()));
   assert!(!check_rep.is_ok(), "invalid declarative WASM manifests must fail check");
   for bad in ["./bad_profile.wasm", "./bad_limits.wasm", "./bad_wasi.wasm", "./bad_intercept.wasm"] {
     assert!(check_rep.diagnostics.iter().any(|d| d.kind == "invalid_config" && d.path.as_deref() == Some(bad)), "expected invalid_config diagnostic for {bad}, got: {:?}", check_rep.diagnostics);
@@ -2199,7 +2197,7 @@ fn check_and_doctor_unify_wasm_specifiers_matched_build_abs_sidecars_and_travers
   keygen(&sk, &pk, true).unwrap();
   dir.write_file("plugins/a.wasm", VALID_COMPONENT_WASM_A);
   let cfg_path = dir.write_file("cordis.yml", "- id: alpha\n  name: plugins/a.wasm?v=1\n  source: ./plugin-src\n  sign_key: keys/dev.key\n- id: beta\n  name: plugins/a.wasm#main\n");
-  let check_rep = cordis_cli::run_check(
+  let check_rep = run_check(
     &CheckOptions { path: ps(&cfg_path), extra_plugins: vec!["plugins/a.wasm?extra=1".into()], env: no_env_opts(), config_overrides: vec![], json: false, graph: None },
     Some(&BTreeMap::new()),
   );
@@ -2239,8 +2237,7 @@ fn check_and_doctor_unify_wasm_specifiers_matched_build_abs_sidecars_and_travers
     json: false,
   })
   .unwrap();
-  let check_abs =
-    cordis_cli::run_check(&CheckOptions { path: ps(&cfg_path), extra_plugins: vec![ps(&ext_wasm)], env: no_env_opts(), config_overrides: vec![], json: false, graph: None }, Some(&BTreeMap::new()));
+  let check_abs = run_check(&CheckOptions { path: ps(&cfg_path), extra_plugins: vec![ps(&ext_wasm)], env: no_env_opts(), config_overrides: vec![], json: false, graph: None }, Some(&BTreeMap::new()));
   assert!(!check_abs.is_ok(), "unconfined absolute --wasm outside project root must fail check: {:?}", check_abs.diagnostics);
   let mut abs_opts = doc_opts(&cfg_path, vec![ps(&pk)], false, false, false);
   abs_opts.extra_plugins = vec![ps(&ext_wasm)];
@@ -2385,7 +2382,7 @@ fn apply_patches_key_order_is_deterministic_and_env_separator_works_with_origins
   let cli_env = cordis_cli::load_cli_env_for_config(dir.cfg_path().to_str().unwrap(), &no_env_opts(), Some(&env_map)).unwrap();
   let resolved = cordis_cli::resolve_config_sync_with_separator(dir.cfg_path(), &cli_env, Some("CORDIS"), "___", &[]).unwrap();
   assert_eq!(resolved.value.as_array().unwrap()[0].get("config").unwrap().get("port"), Some(&cfg_val!(4321)));
-  assert!(resolved.env_origins.iter().any(|(path, origin)| path.contains(&cordis_cli::PathSegment::Key("port".into())) && origin.contains("CORDIS___SRV___PORT")));
+  assert!(resolved.env_origins.iter().any(|(path, origin)| path.contains(&PathSegment::Key("port".into())) && origin.contains("CORDIS___SRV___PORT")));
 }
 
 #[test]
@@ -2680,7 +2677,7 @@ fn cli_verbose_emits_stderr_diagnostics_and_preserves_stdout_for_config_check_do
   let dir = TestProject::new("cli-verbose-config-diag");
   let cfg_path = dir.write_file("cordis.yml", "- id: env\n  name: \"@cordisjs/env\"\n  config:\n    mode: development\n");
   let bin = env!("CARGO_BIN_EXE_cordis");
-  let run_bin = |args: &[&str]| std::process::Command::new(bin).args(args).output().expect("spawn cordis");
+  let run_bin = |args: &[&str]| Command::new(bin).args(args).output().expect("spawn cordis");
 
   for (cmd, base_args) in [
     ("check", vec!["--color", "never", "check", "--no-env", cfg_path.to_str().unwrap()]),
@@ -2774,10 +2771,10 @@ async fn include_config_watcher_is_non_recursive_and_ignores_nested_config_and_o
 
 crate::common::mt_test!(runtime_env_watcher_is_non_recursive_and_ignores_nested_dotenv_files, async {
   let names: HashSet<String> = [String::from(".env"), String::from(".env.local")].into_iter().collect();
-  assert!(cordis_cli::matches_env_watch_path(&names, ".env", false));
-  assert!(cordis_cli::matches_env_watch_path(&names, ".env.local", false));
-  assert!(!cordis_cli::matches_env_watch_path(&names, "nested/.env", false));
-  assert!(!cordis_cli::matches_env_watch_path(&names, ".env", true));
+  assert!(matches_env_watch_path(&names, ".env", false));
+  assert!(matches_env_watch_path(&names, ".env.local", false));
+  assert!(!matches_env_watch_path(&names, "nested/.env", false));
+  assert!(!matches_env_watch_path(&names, ".env", true));
 
   let dir = TestProject::new("watch-nonrecursive-env");
   dir.create_dir("nested");
