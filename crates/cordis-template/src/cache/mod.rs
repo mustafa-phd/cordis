@@ -543,7 +543,7 @@ impl TemplateCache {
     let (ver, graph) = {
       let guard = lock::read(cache);
       let ver = resolved.all_version.load(AtomicOrdering::Acquire);
-      let graph = Arc::new(guard.resolve_graph_locked(None, None).map(|(g, _)| g).unwrap_or_default());
+      let graph = Arc::new(guard.resolve_graph_locked(None, None).map_or_default(|(g, _)| g));
       (ver, graph)
     };
     let _wl = lock::lock(&resolved.all_write_lock);

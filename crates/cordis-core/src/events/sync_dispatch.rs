@@ -19,6 +19,7 @@ use std::{
   },
 };
 
+#[derive(Clone, Copy)]
 pub(super) struct FastDispatchCtx<'a> {
   pub(super) name: &'a str,
   pub(super) snap: &'a HookSnap,

@@ -522,7 +522,7 @@ fn serde_guard_fails_closed_on_depth_and_node_limits() {
   // Over-node SchemaType fails closed on deserialize
   let over_nodes = (0..4_100).fold(SchemaType::object(), |b, i| b.optional_field(&format!("f{i}"), SchemaType::boolean())).build();
   let schema_bytes = postcard::to_allocvec(&over_nodes).unwrap();
-  assert!(postcard::from_bytes::<SchemaType>(&schema_bytes).is_err());
+  assert_eq!(postcard::from_bytes::<SchemaType>(&schema_bytes), Err(postcard::Error::SerdeDeCustom));
 
   // Guard state remains clean after failed deserialization
   let ok_schema = SchemaType::array(SchemaType::integer()).contains(SchemaType::integer_range(Some(1), None)).min_contains(1).max_contains(3).build();

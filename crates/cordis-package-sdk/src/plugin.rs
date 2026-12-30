@@ -25,7 +25,7 @@ pub trait CordisPlugin {
   }
 }
 #[cold]
-fn fmt_cfg_err(e: GuestError) -> String {
+fn fmt_cfg_err(e: &GuestError) -> String {
   format!("config decode failed: {e}")
 }
 #[cold]
@@ -34,7 +34,7 @@ fn apply_empty_fallback<P: CordisPlugin>() -> Result<(), String> {
     .map_err(GuestError::from)
     .or_else(|_| config::decode_wire_config(&WireConfigValue::Null))
     .or_else(|_| config::decode_wire_config(&WireConfigValue::Array(Vec::new())))
-    .map_err(fmt_cfg_err)?;
+    .map_err(|e| fmt_cfg_err(&e))?;
   P::apply(decoded)
 }
 #[inline]
@@ -53,8 +53,8 @@ pub fn __apply_trait_plugin<P: CordisPlugin>(config_bytes: &[u8]) -> Result<(), 
     apply_empty_config::<P>()
   } else {
     match P::CONFIG_ENCODING {
-      ConfigEncoding::Wire => config::decode_wire_config_bytes::<P::Config>(config_bytes).map_err(fmt_cfg_err).and_then(P::apply),
-      ConfigEncoding::Raw => runtime::decode_raw::<P::Config>(config_bytes).map_err(|e| fmt_cfg_err(GuestError::from(e))).and_then(P::apply),
+      ConfigEncoding::Wire => config::decode_wire_config_bytes::<P::Config>(config_bytes).map_err(|e| fmt_cfg_err(&e)).and_then(P::apply),
+      ConfigEncoding::Raw => runtime::decode_raw::<P::Config>(config_bytes).map_err(|e| fmt_cfg_err(&GuestError::from(e))).and_then(P::apply),
     }
   }
 }

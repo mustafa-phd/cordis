@@ -136,9 +136,9 @@ impl PartialEq for IdPath {
   }
 }
 impl Eq for IdPath {}
-impl std::hash::Hash for IdPath {
+impl Hash for IdPath {
   #[inline]
-  fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+  fn hash<H: Hasher>(&self, state: &mut H) {
     self.as_slice().hash(state);
   }
 }

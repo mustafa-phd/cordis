@@ -209,14 +209,14 @@ impl Context {
   }
   #[cold]
   #[inline(never)]
-  fn box_err_msg(e: CoreError) -> Box<ErrMsg> {
+  fn box_err_msg(e: &CoreError) -> Box<ErrMsg> {
     Box::new(e.to_string())
   }
   #[inline(always)]
   pub(super) fn err_to_msg<T>(res: Result<T, CoreError>) -> Option<Box<ErrMsg>> {
     match res {
       Ok(_) => None,
-      Err(e) => Some(Self::box_err_msg(e)),
+      Err(e) => Some(Self::box_err_msg(&e)),
     }
   }
   #[inline(always)]

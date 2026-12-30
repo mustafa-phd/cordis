@@ -83,7 +83,7 @@ pub(crate) async fn catch_future_panic<T>(ctx: &str, fut: impl Future<Output = R
 }
 #[cold]
 #[inline(never)]
-fn box_err_str(e: CoreError) -> Box<str> {
+fn box_err_str(e: &CoreError) -> Box<str> {
   e.to_string().into_boxed_str()
 }
 #[cold]
@@ -99,11 +99,11 @@ pub(crate) fn poll_async_unit<O: Send + 'static, Fut: Future<Output = Result<O, 
     let mut fut = Box::pin(f());
     match fut.as_mut().poll(cx) {
       std::task::Poll::Ready(Ok(_)) => PollStep::Ready(None),
-      std::task::Poll::Ready(Err(e)) => PollStep::Ready(Some(box_err_str(e))),
+      std::task::Poll::Ready(Err(e)) => PollStep::Ready(Some(box_err_str(&e))),
       std::task::Poll::Pending => PollStep::Pending(Box::pin(async move {
         match catch_future_panic(name, fut).await {
           Ok(_) => None,
-          Err(e) => Some(box_err_str(e)),
+          Err(e) => Some(box_err_str(&e)),
         }
       })),
     }

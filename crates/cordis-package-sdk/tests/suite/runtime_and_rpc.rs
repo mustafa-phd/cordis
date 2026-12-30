@@ -649,7 +649,8 @@ fn server_routes_validate_http_headers_and_status_text_across_all_modes() {
   ];
   for bad_req in &bad_inbound_reqs {
     let raw = postcard::to_allocvec(bad_req).unwrap();
-    assert!(dispatch_call(SERVICE_SERVER, "route:val_in", &raw).is_err(), "on_route must reject invalid inbound request: {bad_req:?}");
+    let err = dispatch_call(SERVICE_SERVER, "route:val_in", &raw).expect_err(&format!("on_route must reject invalid inbound request: {bad_req:?}"));
+    assert!(err.contains("postcard codec error: The original data was not well encoded"), "expected postcard decode validation error, got: {err}");
   }
   assert!(rpc::server::off_route("route:val_in"));
 
@@ -667,7 +668,8 @@ fn server_routes_validate_http_headers_and_status_text_across_all_modes() {
     let route = format!("route:val_out_{i}");
     let r = bad_resp.clone();
     rpc::server::on_route(&route, move |_| Ok(r.clone()));
-    assert!(dispatch_call(SERVICE_SERVER, &route, &valid_req).is_err(), "on_route must reject invalid outbound response: {bad_resp:?}");
+    let err = dispatch_call(SERVICE_SERVER, &route, &valid_req).expect_err(&format!("on_route must reject invalid outbound response: {bad_resp:?}"));
+    assert!(err.contains("postcard codec error: Serde Serialization Error"), "expected postcard encode validation error, got: {err}");
     assert!(rpc::server::off_route(&route));
   }
 
@@ -692,35 +694,42 @@ fn server_routes_validate_http_headers_and_status_text_across_all_modes() {
 
   let ok1 = ok_stream_resp.clone();
   rpc::server::on_streaming_route("route:s_in", move |_| Ok(ok1.clone()));
-  assert!(dispatch_call(SERVICE_SERVER, "route:s_in", &bad_req_wire).is_err(), "on_streaming_route must reject invalid inbound headers");
+  let err = dispatch_call(SERVICE_SERVER, "route:s_in", &bad_req_wire).expect_err("on_streaming_route must reject invalid inbound headers");
+  assert!(err.contains("postcard codec error: The original data was not well encoded"), "expected postcard decode validation error, got: {err}");
   assert!(rpc::server::off_route("route:s_in"));
 
   let r1 = bad_stream_resp.clone();
   rpc::server::on_streaming_route("route:s_out", move |_| Ok(r1.clone()));
-  assert!(dispatch_call(SERVICE_SERVER, "route:s_out", &valid_req).is_err(), "on_streaming_route must reject invalid outbound headers");
+  let err = dispatch_call(SERVICE_SERVER, "route:s_out", &valid_req).expect_err("on_streaming_route must reject invalid outbound headers");
+  assert!(err.contains("postcard codec error: Serde Serialization Error"), "expected postcard encode validation error, got: {err}");
   assert!(rpc::server::off_route("route:s_out"));
 
   let r1s = bad_stream_status.clone();
   rpc::server::on_streaming_route("route:s_out_status", move |_| Ok(r1s.clone()));
-  assert!(dispatch_call(SERVICE_SERVER, "route:s_out_status", &valid_req).is_err(), "on_streaming_route must reject invalid outbound status_text");
+  let err = dispatch_call(SERVICE_SERVER, "route:s_out_status", &valid_req).expect_err("on_streaming_route must reject invalid outbound status_text");
+  assert!(err.contains("postcard codec error: Serde Serialization Error"), "expected postcard encode validation error, got: {err}");
   assert!(rpc::server::off_route("route:s_out_status"));
 
   rpc::server::on_inbound_streaming_route("route:is_in", |_| Ok(HttpResponseEnvelope::ok(b"ok".to_vec())));
-  assert!(dispatch_call(SERVICE_SERVER, "route:is_in", &bad_stream_in).is_err(), "on_inbound_streaming_route must reject invalid inbound headers");
+  let err = dispatch_call(SERVICE_SERVER, "route:is_in", &bad_stream_in).expect_err("on_inbound_streaming_route must reject invalid inbound headers");
+  assert!(err.contains("postcard codec error: The original data was not well encoded"), "expected postcard decode validation error, got: {err}");
   assert!(rpc::server::off_route("route:is_in"));
 
   rpc::server::on_inbound_streaming_route("route:is_out", |_| Ok(HttpResponseEnvelope { status: 200, status_text: "OK\r".into(), headers: Vec::new(), body: Vec::new() }));
-  assert!(dispatch_call(SERVICE_SERVER, "route:is_out", &valid_stream_req).is_err(), "on_inbound_streaming_route must reject invalid outbound status_text");
+  let err = dispatch_call(SERVICE_SERVER, "route:is_out", &valid_stream_req).expect_err("on_inbound_streaming_route must reject invalid outbound status_text");
+  assert!(err.contains("postcard codec error: Serde Serialization Error"), "expected postcard encode validation error, got: {err}");
   assert!(rpc::server::off_route("route:is_out"));
 
   let ok2 = ok_stream_resp;
   rpc::server::on_duplex_streaming_route("route:ds_in", move |_| Ok(ok2.clone()));
-  assert!(dispatch_call(SERVICE_SERVER, "route:ds_in", &bad_stream_in).is_err(), "on_duplex_streaming_route must reject invalid inbound headers");
+  let err = dispatch_call(SERVICE_SERVER, "route:ds_in", &bad_stream_in).expect_err("on_duplex_streaming_route must reject invalid inbound headers");
+  assert!(err.contains("postcard codec error: The original data was not well encoded"), "expected postcard decode validation error, got: {err}");
   assert!(rpc::server::off_route("route:ds_in"));
 
   let r2 = bad_stream_resp;
   rpc::server::on_duplex_streaming_route("route:ds_out", move |_| Ok(r2.clone()));
-  assert!(dispatch_call(SERVICE_SERVER, "route:ds_out", &valid_stream_req).is_err(), "on_duplex_streaming_route must reject invalid outbound headers");
+  let err = dispatch_call(SERVICE_SERVER, "route:ds_out", &valid_stream_req).expect_err("on_duplex_streaming_route must reject invalid outbound headers");
+  assert!(err.contains("postcard codec error: Serde Serialization Error"), "expected postcard encode validation error, got: {err}");
   assert!(rpc::server::off_route("route:ds_out"));
 }
 #[cfg(feature = "ssr")]

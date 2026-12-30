@@ -77,7 +77,7 @@ async fn burst_cancel_reclaims_shard_slots_and_preserves_aba_safety() {
   assert!(!burst_handles[0].pause());
   assert!(!burst_handles[0].resume());
   assert!(!burst_handles[0].trigger());
-  assert!(burst_handles[0].reschedule(TimerSchedule::After(Duration::from_secs(1))).is_err());
+  assert_eq!(burst_handles[0].reschedule(TimerSchedule::After(Duration::from_secs(1))), Err(cordis_timer::ScheduleError::UnsupportedReschedule));
 
   // Subsequent scheduling on the reclaimed shard must work cleanly without ABA collisions.
   let fired = Arc::new(AtomicUsize::new(0));

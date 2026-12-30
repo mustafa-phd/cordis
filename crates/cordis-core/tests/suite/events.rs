@@ -4591,7 +4591,8 @@ async fn wave7_cascade_async_traced_order_skips_short_circuit_mismatch_and_panic
   let s3 = root3.trace_events();
   let _mm = root3.on_cascade_async::<CascadeMismatch, _>(|_, next| Box::pin(async move { next().await }), opt_pl(1, "mm")).unwrap();
   let _after = root3.on_cascade_async::<CascadeEv, _>(|_, next| Box::pin(async move { next().await }), opt_pl(2, "after")).unwrap();
-  assert!(root3.cascade_async::<CascadeEv, _>(Arc::new("in".into()), || Box::pin(async { Ok("core".into()) })).await.is_err());
+  let mm_err = root3.cascade_async::<CascadeEv, _>(Arc::new("in".into()), || Box::pin(async { Ok("core".into()) })).await.expect_err("mismatched cascade listener must fail");
+  assert!(matches!(&mm_err, CoreError::Custom(m) if m.contains("mismatch") || m.contains("type")), "expected type mismatch error, got {mm_err:?}");
   let r3 = s3.report();
   assert!(r3.has_errors() && r3.dispatches[0].called.len() == 1 && r3.dispatches[0].called[0].error.is_some() && r3.dispatches[0].skipped[0].reason == SkipReason::PriorError);
 
@@ -4865,18 +4866,17 @@ async fn emit_async_parallel_with_and_traced_parity() {
   let _oos_l = sibling.on_async::<ParParityEv, _, _>(|_| ready(Ok(())), opt_l("oos-listener")).unwrap();
 
   let b2 = Arc::clone(&built);
-  assert!(
-    root
-      .emit_async_parallel_with::<ParParityEv>(
-        move || {
-          b2.fetch_add(1, Ordering::SeqCst);
-          7
-        },
-        2
-      )
-      .await
-      .is_err()
-  );
+  let par_err = root
+    .emit_async_parallel_with::<ParParityEv>(
+      move || {
+        b2.fetch_add(1, Ordering::SeqCst);
+        7
+      },
+      2,
+    )
+    .await
+    .expect_err("failing parallel listener must return AggregateError");
+  assert!(!par_err.errors.is_empty(), "expected at least one error in AggregateError, got {par_err:?}");
   assert!(built.load(Ordering::SeqCst) == 1 && seen.load(Ordering::SeqCst) == 7);
 
   let session = root.trace_events();
@@ -6015,7 +6015,8 @@ async fn observer_raii_exit_guard_async_cancellation_all_dispatchers_lifo_and_pa
   // 6. Panicking cascade_async listener invokes on_exit exactly once per entered layer with real panic message (not cancelled)
   let _dp1 = root.on_cascade_async::<CancelCascadeEv, _>(|_, next| Box::pin(async move { next().await }), opt_pl(1, "p_outer")).unwrap();
   let _dp2 = root.on_cascade_async::<CancelCascadeEv, _>(|_, _| Box::pin(async move { panic!("cascade-layer-boom") }), opt_pl(2, "p_inner")).unwrap();
-  assert!(root.cascade_async::<CancelCascadeEv, _>(Arc::new(1), || Box::pin(std::future::ready(Ok(0)))).await.is_err());
+  let panic_err = root.cascade_async::<CancelCascadeEv, _>(Arc::new(1), || Box::pin(std::future::ready(Ok(0)))).await.expect_err("panicking cascade listener must return error");
+  assert!(panic_err.to_string().contains("cascade-layer-boom"), "expected panic message, got {panic_err:?}");
   let panic_log = take_log(&log);
   assert_eq!(panic_log.iter().filter(|s| s.starts_with("enter:cancel/cascade:")).count(), 2);
   let exits: Vec<&String> = panic_log.iter().filter(|s| s.starts_with("exit:cancel/cascade:")).collect();
@@ -6130,7 +6131,8 @@ async fn fast_paths_par_pending_cascade_bail_and_single_disposal_wildcard_churn(
     )
     .unwrap();
   assert_eq!(child.bail::<FastBailSyncEv, _>(&4).unwrap(), Some(40));
-  assert!(root.bail::<FastBailSyncEv, _>(&99).is_err());
+  let bail_err = root.bail::<FastBailSyncEv, _>(&99).expect_err("panicking bail listener must return error");
+  assert!(bail_err.to_string().contains("bail-boom"), "expected panic message, got {bail_err:?}");
   for d in [b1, b2, b3, b4] {
     d.dispose_sync().unwrap();
   }
@@ -7667,7 +7669,8 @@ async fn cascade_async_traced_mismatch_invokes_listener_observer() {
 
   let _wrong = root.on::<CascObsWrong, _>(|_| Ok(()), opt_pl(1, "bad-kind")).unwrap();
   let (res, rep) = root.cascade_async_traced::<CascObsEv, _>(Arc::new(1), || Box::pin(ready(Ok(0)))).await;
-  assert!(res.is_err());
+  let casc_err = res.expect_err("wrong listener kind in cascade must fail");
+  assert!(matches!(&casc_err, CoreError::Custom(_)), "expected Custom error for wrong listener kind, got {casc_err:?}");
   assert_eq!(rep.called.len(), 1);
   assert!(rep.called[0].error.is_some());
 
@@ -9092,7 +9095,7 @@ fn event_tls_zero_parked_worker_retention() {
 fn event_concurrent_register_and_dispose_leaks_zero_dead_hooks() {
   let root = Context::new();
   let rounds = 200;
-  let barrier = Arc::new(std::sync::Barrier::new(4));
+  let barrier = Arc::new(Barrier::new(4));
   let mut handles = Vec::new();
   for t in 0..4usize {
     let (ctx, bar) = (root.clone(), Arc::clone(&barrier));
@@ -9130,7 +9133,8 @@ fn event_tls_sync_depth_limit_and_panic_unwind_reset() {
   let hits = cnt_new();
   let h1 = Arc::clone(&hits);
   let _d_panic = root.on_default::<Ping, _>(|_| panic!("tls-depth-panic")).unwrap();
-  assert!(root.emit::<Ping>(&1).is_err());
+  let panic_err = root.emit::<Ping>(&1).expect_err("panicking listener must return AggregateError");
+  assert!(panic_err.errors.iter().any(|e| e.contains("tls-depth-panic")), "expected tls-depth-panic in {panic_err:?}");
   _d_panic.dispose_sync().unwrap();
   let _d_ok = on_cnt!(root, Ping, h1, EventOptions::default());
   root.emit::<Ping>(&2).unwrap();

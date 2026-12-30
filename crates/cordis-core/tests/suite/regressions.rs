@@ -101,7 +101,7 @@ async fn derived_root_disposes_resources_on_root_dispose() {
   assert_eq!(dispose_hits.load(Ordering::SeqCst), 5, "all 4 derived roots + scoped_exec_ctx must run on_dispose");
   assert!(child_disposed.load(Ordering::SeqCst), "child component on derived root must be disposed");
   assert_eq!(svc_dropped.load(Ordering::SeqCst), 1, "service provided on derived root must be dropped");
-  assert!(d_iso.service::<RegSvc>().is_err());
+  assert!(matches!(d_iso.service::<RegSvc>(), Err(CoreError::NotProvided(_) | CoreError::InactiveContext(_))));
 
   for ctx in [&d_scope, &d_iso, &d_named, &d_batch] {
     assert!(ctx.fiber().is_disposed());
@@ -480,7 +480,7 @@ async fn sharded_service_lookup_8t_concurrent_immediate_drop_and_send_sync() {
 
   disp.dispose().await.unwrap();
   assert_eq!(dropped_v2.load(Ordering::SeqCst), 1, "disposed service must drop immediately");
-  assert!(root.service::<RegSvc>().is_err());
+  assert!(matches!(root.service::<RegSvc>(), Err(CoreError::NotProvided(_))));
 }
 
 #[tokio::test]
@@ -589,8 +589,8 @@ async fn cascade_async_1_2_3_layers_double_next_mid_dispose_and_scope_filtering(
         |p, next| {
           Box::pin(async move {
             let v = next().await?;
-            let dup = next().await;
-            assert!(dup.is_err(), "duplicate next() must be rejected on layer 0");
+            let dup = next().await.expect_err("duplicate next() must be rejected on layer 0");
+            assert!(dup.to_string().contains("next"), "unexpected duplicate next error on layer 0: {dup}");
             Ok(v * 10 + *p)
           })
         },
@@ -602,8 +602,8 @@ async fn cascade_async_1_2_3_layers_double_next_mid_dispose_and_scope_filtering(
         |p, next| {
           Box::pin(async move {
             let v = next().await?;
-            let dup = next().await;
-            assert!(dup.is_err(), "duplicate next() must be rejected on layer 1");
+            let dup = next().await.expect_err("duplicate next() must be rejected on layer 1");
+            assert!(dup.to_string().contains("next"), "unexpected duplicate next error on layer 1: {dup}");
             Ok(v + *p)
           })
         },

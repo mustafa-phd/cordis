@@ -349,7 +349,7 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Box<Re
         &mut lock(&shard.inner),
         &state,
         Some(task_fn),
-        FinishRepeatCtx { now: end, now_ms: end_ms, resched_gen, was_cron_backoff, disposition, mode: Ok((due_deadline, cron_target)) },
+        &FinishRepeatCtx { now: end, now_ms: end_ms, resched_gen, was_cron_backoff, disposition, mode: Ok((due_deadline, cron_target)) },
       );
       (ev, dt, false)
     }
@@ -360,7 +360,7 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Box<Re
         &mut lock(&shard.inner),
         &state,
         Some(task_fn),
-        FinishRepeatCtx { now: end, now_ms: end_ms, resched_gen, was_cron_backoff, disposition, mode: Err(run_gen) },
+        &FinishRepeatCtx { now: end, now_ms: end_ms, resched_gen, was_cron_backoff, disposition, mode: Err(run_gen) },
       );
       (ev, dt, true)
     }

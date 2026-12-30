@@ -202,7 +202,7 @@ fn core_escaping_control_flow_frontmatter_hosts_components_and_postcard() {
   assert_eq!(render_ok(tpl, &props([("user", user.clone()), ("items", TemplateValue::List(vec!["a".into(), "b".into()]))]), &ctx), "<h1>Hi Ada</h1>[0:a][1:b]");
   assert_eq!(render_ok(tpl, &props([("user", user), ("items", TemplateValue::List(vec![]))]), &ctx), "<h1>Hi Ada</h1>empty");
   let mut hctx = RenderContext::new();
-  hctx.hosts = Arc::new(HostRegistry::from([("upper".into(), HostEntry::Slice(Arc::new(|args| Ok(TemplateValue::String(args.first().map(ToString::to_string).unwrap_or_default().to_uppercase())))))]));
+  hctx.hosts = Arc::new(HostRegistry::from([("upper".into(), HostEntry::Slice(Arc::new(|args| Ok(TemplateValue::String(args.first().map_or_default(ToString::to_string).to_uppercase())))))]));
   assert_eq!(render_ok("{upper(name)}", &str_props(&["name", "cordis"]), &hctx), "CORDIS");
   assert!(matches!(render("{missing_fn(1)}", &HashMap::new(), &hctx), Err(TemplateError::Vm { kind: VmErrorKind::UnknownHostFunction(_), .. })));
   let card = Arc::new(TemplateCompiler::new().compile_with_props("<section><h2>{title}</h2><slot>fallback</slot></section>", PropSchema::from([("title".into(), Some("Default".into()))])).unwrap());
@@ -1914,7 +1914,7 @@ async fn guarded_attr_and_decoded_validation_hardening() {
       let h = slot_html.clone();
       async move { Ok(h) }
     });
-    let mut stream = cordis_template::render_stream(&outer, &HashMap::new(), &rc).unwrap();
+    let mut stream = render_stream(&outer, &HashMap::new(), &rc).unwrap();
     let mut out = String::new();
     while let Some(c) = stream.next().await {
       out.push_str(&c.unwrap());
@@ -1925,7 +1925,7 @@ async fn guarded_attr_and_decoded_validation_hardening() {
   // 1. Valid compiled GuardedAttr round-trips through postcard cleanly.
   let tpl = compile(r#"<div            id="{props.u}">ok</div>"#);
   let encoded = tpl.to_postcard().unwrap();
-  let decoded = cordis_template::CompiledTemplate::from_postcard(&encoded).unwrap();
+  let decoded = CompiledTemplate::from_postcard(&encoded).unwrap();
   let p = props([("u", TemplateValue::String("panel-1".into()))]);
   let no_nonce = RenderContext::new().with_options(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled));
   assert_eq!(render_to_string(&decoded, &p, &no_nonce).unwrap(), r#"<div            id="panel-1">ok</div>"#);
@@ -1934,12 +1934,13 @@ async fn guarded_attr_and_decoded_validation_hardening() {
   let orig_pq = b"            id=\"";
   let bad_no_quote = b"            id=x";
   let tampered_no_quote = replace_exact_bytes(&encoded, orig_pq, bad_no_quote);
-  assert!(cordis_template::CompiledTemplate::from_postcard(&tampered_no_quote).is_err(), "GuardedAttr pq not ending with quote must fail decode validation");
+  let tampered_err = CompiledTemplate::from_postcard(&tampered_no_quote).expect_err("GuardedAttr pq not ending with quote must fail decode validation");
+  assert!(matches!(tampered_err, TemplateError::Codec(_)), "expected Codec error for tampered GuardedAttr pq, got {tampered_err:?}");
 
   // 3. Crafted GuardedAttr placing </template> in pq clears CLEAN and is escaped in OOO Suspense.
   let evil_pq = b"   ></template>\"";
   let tampered_evil_pq = replace_exact_bytes(&encoded, orig_pq, evil_pq);
-  let evil_decoded = cordis_template::CompiledTemplate::from_postcard(&tampered_evil_pq).unwrap();
+  let evil_decoded = CompiledTemplate::from_postcard(&tampered_evil_pq).unwrap();
   let evil_html = render_to_string(&evil_decoded, &p, &no_nonce).unwrap();
   let ooo = render_in_ooo_slot(evil_html).await;
   let (_, after_c0) = ooo.split_once(r#"<template id="cordis-c-0" data-cordis-c="0">"#).expect("c0 open");
@@ -1950,7 +1951,7 @@ async fn guarded_attr_and_decoded_validation_hardening() {
   let tern_tpl = compile(r#"{#each props.xs as x}{x.ok ? "AAAAAAAAAAAAAAAAAAAAAAAAA" : "B"}{/each}"#);
   let tern_enc = tern_tpl.to_postcard().unwrap();
   let tern_tampered = replace_exact_bytes(&tern_enc, b"AAAAAAAAAAAAAAAAAAAAAAAAA", b"</template><script>a()</s");
-  let tern_dec = cordis_template::CompiledTemplate::from_postcard(&tern_tampered).unwrap();
+  let tern_dec = CompiledTemplate::from_postcard(&tern_tampered).unwrap();
   let mut item = BTreeMap::new();
   item.insert("ok".into(), TemplateValue::Bool(true));
   let tp = props([("xs", TemplateValue::List(vec![TemplateValue::Map(item)]))]);
@@ -1986,7 +1987,7 @@ fn foreign_svg_and_math_raw_text_nonce_injection_and_suppression() {
   assert_eq!(svg_open_style.matches(r#"nonce="n123""#).count(), 1, "script inside open svg style must not get nonce: {svg_open_style}");
 
   // 4. HTML5 <script/> outside foreign namespace is forbidden at compile time.
-  assert!(cordis_template::TemplateCompiler::new().compile("<script/>").is_err(), "HTML5 self-closing <script/> must be rejected");
+  assert_parse_err("<script/>", "self-closing");
 }
 
 #[test]

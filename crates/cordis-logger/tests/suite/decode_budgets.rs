@@ -331,7 +331,8 @@ fn postcard_framed_record_roundtrip_and_exact_max_bytes_boundary() {
 
   // 1 byte below exact_max fails cleanly.
   let mut too_small = EncodeScratch::with_max_bytes(exact_max - 1, exact_max - 1);
-  assert!(encode_record_into(opts, &msg, &mut too_small).is_err());
+  let err = encode_record_into(opts, &msg, &mut too_small).expect_err("buffer 1 byte below exact_max must fail");
+  assert!(err.contains("max") || err.contains("exceed") || err.contains("limit") || err.contains("bytes"), "unexpected encode error: {err}");
 
   // Sorted vs unsorted/duplicate bindings round-trip identically via postcard.
   let unsorted_wire: Vec<(String, LogValue)> = vec![("z".into(), LogValue::Int(1)), ("a".into(), LogValue::String("first".into())), ("a".into(), LogValue::String("second".into()))];

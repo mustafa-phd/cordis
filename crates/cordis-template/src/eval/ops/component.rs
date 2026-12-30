@@ -18,6 +18,7 @@ pub(super) const COMP_CACHE_SIZE: usize = 32;
 #[derive(Clone, Copy)]
 pub(super) struct CachedCall<'a>(*const ExecProgram, *const ScopeMap, bool, u32, &'a CompiledTemplate, &'a ExecProgram, Option<&'a Path>, [u8; 8], u8, [u8; 8], u8);
 
+#[derive(Clone, Copy)]
 struct CompMiss<'a> {
   prog: &'a ExecProgram,
   idx: u32,

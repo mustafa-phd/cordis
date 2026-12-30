@@ -1417,12 +1417,12 @@ impl HttpTransport for CaptureTransport {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn make_client(n_headers: usize, extra_patch: HeaderPatch, auto_decompress: Option<bool>) -> (Context, Http, Arc<CaptureTransport>) {
+fn make_client(n_headers: usize, extra_patch: &HeaderPatch, auto_decompress: Option<bool>) -> (Context, Http, Arc<CaptureTransport>) {
   let mut patch = HeaderPatch::new();
   for i in 0..n_headers {
     patch.push_set(format!("x-default-{i}"), format!("val-{i}"));
   }
-  patch.extend_from(&extra_patch);
+  patch.extend_from(extra_patch);
   let cfg = HttpConfig { base_url: Some("http://example.test".into()), headers: patch, timeout: Some(5_000), auto_decompress, ..Default::default() };
   let transport = Arc::new(CaptureTransport::new());
   let (ctx, http) = http_with_transport(cfg, Arc::clone(&transport) as Arc<dyn HttpTransport>);
@@ -1433,7 +1433,7 @@ fn make_client(n_headers: usize, extra_patch: HeaderPatch, auto_decompress: Opti
 #[tokio::test]
 async fn borrowed_config_view_delta_headers_and_validation() {
   for n in [4usize, 64] {
-    let (_ctx, http, t) = make_client(n, HeaderPatch::new(), None);
+    let (_ctx, http, t) = make_client(n, &HeaderPatch::new(), None);
     http.get("/a").send().await.unwrap();
     let h = t.take_headers();
     assert_eq!((h.len(), h.contains("accept-encoding"), h.get("x-default-0")), (n + 1, true, Some("val-0")));
@@ -1459,20 +1459,20 @@ async fn borrowed_config_view_delta_headers_and_validation() {
     let h = t.take_headers();
     assert_eq!((h.contains("accept-encoding"), h.len()), (false, n));
   }
-  let (_ctx, http, t) = make_client(4, HeaderPatch::new().set("range", "bytes=0-1"), None);
+  let (_ctx, http, t) = make_client(4, &HeaderPatch::new().set("range", "bytes=0-1"), None);
   http.get("/r1").send().await.unwrap();
   assert!(!t.take_headers().contains("accept-encoding"));
   http.get("/r2").omit_header("range").send().await.unwrap();
   let h = t.take_headers();
   assert!(!h.contains("range") && h.contains("accept-encoding"));
-  let (_ctx, http, t) = make_client(4, HeaderPatch::new(), Some(false));
+  let (_ctx, http, t) = make_client(4, &HeaderPatch::new(), Some(false));
   http.get("/off").send().await.unwrap();
   assert!(!t.take_headers().contains("accept-encoding"));
   http.get("/on").auto_decompress(true).send().await.unwrap();
   assert!(t.take_headers().contains("accept-encoding"));
 
   // Per-request validation error paths & HttpFetchEvent hook
-  let (ctx, http, _t) = make_client(8, HeaderPatch::new(), None);
+  let (ctx, http, _t) = make_client(8, &HeaderPatch::new(), None);
   assert_err_code_msg(&http.request("/x", req().base_url("ftp://bad.example")).await.unwrap_err(), HttpErrorCode::ConfigError, "base_url");
   assert_err_code_msg(&http.get("/x").header("bad header", "v").send().await.unwrap_err(), HttpErrorCode::ConfigError, "headers.bad header");
   assert_err_code_msg(&http.get("/x").retry(RetryConfig::new().delay(1_000).max_delay(100)).send().await.unwrap_err(), HttpErrorCode::ConfigError, "retry.max_delay");
@@ -1887,14 +1887,14 @@ async fn deserialized_header_patch_normalizes_case_and_guards_auto_decompress() 
     assert_eq!(serde_json::from_str::<HeaderPatch>(r#"{"ops":[["Range",{"Set":"bytes=0-3"}]]}"#).unwrap(), HeaderPatch::new().set("range", "bytes=0-3"));
     assert_eq!(serde_json::from_str::<HeaderPatch>(r#"{"ops":[["ACCEPT-ENCODING",{"Set":"gzip"}]]}"#).unwrap(), HeaderPatch::new().set("accept-encoding", "gzip"));
   }
-  let (_ctx, http, t) = make_client(2, HeaderPatch::new(), None);
+  let (_ctx, http, t) = make_client(2, &HeaderPatch::new(), None);
   http.request("/r", RequestConfig { config: HttpConfig { headers: p_range, ..Default::default() }, ..req() }).await.unwrap();
   let h = t.take_headers();
   assert_eq!((h.get("range"), h.contains("accept-encoding")), (Some("bytes=0-10"), false));
   http.request("/ae", RequestConfig { config: HttpConfig { headers: p_ae, ..Default::default() }, ..req() }).await.unwrap();
   let h = t.take_headers();
   assert_eq!((h.get("accept-encoding"), h.get("x-custom")), (Some("identity"), Some("1")));
-  let (_ctx_b, http_b, t_b) = make_client(2, HeaderPatch::new().set("range", "bytes=0-5"), None);
+  let (_ctx_b, http_b, t_b) = make_client(2, &HeaderPatch::new().set("range", "bytes=0-5"), None);
   http_b.request("/o", RequestConfig { config: HttpConfig { headers: deser(&[("RANGE", HeaderPatchOp::Omit)]), ..Default::default() }, ..req() }).await.unwrap();
   let h = t_b.take_headers();
   assert!(!h.contains("range") && h.contains("accept-encoding"));

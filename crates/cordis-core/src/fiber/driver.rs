@@ -174,7 +174,7 @@ impl Fiber {
           };
           (active && d.has_provisions(), if finish_sync { self.finish_sync_driver_locked(&mut d) } else { None }, withheld)
         };
-        self.wake_withheld_contenders(withheld);
+        self.wake_withheld_contenders(&withheld);
         self.notify_provisions_if(notify);
         (None, finish)
       }

@@ -234,7 +234,7 @@ fn register_job(ctx: &Context, kind: Result<(AfterTask, Result<Duration, i64>), 
       let s = get_or_create_scheduler_for(&handle);
       (Some(Arc::clone(&s)), Arc::clone(&s.shards[shard_idx]))
     } else {
-      (None, cached_scheduler(handle.id()).map(|s| Arc::clone(&s.shards[shard_idx])).unwrap_or_else(|| Arc::clone(&get_or_create_scheduler_for(&handle).shards[shard_idx])))
+      (None, cached_scheduler(handle.id()).map_or_else(|| Arc::clone(&get_or_create_scheduler_for(&handle).shards[shard_idx]), |s| Arc::clone(&s.shards[shard_idx])))
     };
     let (now, pending_ids, mut pending_evicted) = (Instant::now(), shard.take_pending_evictions(), Vec::new());
     let now_ms = shard.clock.now_ms_at(now);

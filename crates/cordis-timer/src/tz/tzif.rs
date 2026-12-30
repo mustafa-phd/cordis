@@ -391,7 +391,7 @@ struct TzifCache {
 #[cfg(not(target_arch = "wasm32"))]
 static TZIF_CACHE: std::sync::LazyLock<std::sync::Mutex<TzifCache>> = std::sync::LazyLock::new(|| std::sync::Mutex::new(TzifCache::default()));
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn lookup_cached_iana(name: &str) -> Option<Option<CronTimeZone>> {
+fn lookup_cached_iana(name: &str) -> Option<Option<CronTimeZone>> {
   let cache = cordis_core::lock::lock(&TZIF_CACHE);
   if let Some(tz) = cache.positive.get(name) {
     return Some(Some(CronTimeZone::Iana(IanaZone(Arc::clone(tz)))));

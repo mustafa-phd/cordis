@@ -292,11 +292,11 @@ pub(super) fn eval_int_binop<'a, 'e>(op: BinOp, a: i64, b: i64, sp: SourceSpan) 
 }
 
 #[cold]
-pub(super) fn eval_bin_slow<'a, 'e>(op: BinOp, mut l: FastVal<'a, 'e>, r: FastVal<'a, 'e>, budget: &mut VmBudget, sp: SourceSpan) -> Result<FastVal<'a, 'e>, TemplateError> {
+pub(super) fn eval_bin_slow<'a, 'e>(op: BinOp, mut l: FastVal<'a, 'e>, r: &FastVal<'a, 'e>, budget: &mut VmBudget, sp: SourceSpan) -> Result<FastVal<'a, 'e>, TemplateError> {
   Ok(match op {
-    BinOp::Eq | BinOp::Ne => FastVal::Bool(fast_eq(&l, &r, budget, sp)? ^ (op == BinOp::Ne)),
+    BinOp::Eq | BinOp::Ne => FastVal::Bool(fast_eq(&l, r, budget, sp)? ^ (op == BinOp::Ne)),
     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-      let ord = match (&l, &r) {
+      let ord = match (&l, r) {
         (FastVal::Int(x), FastVal::Float(y)) => cmp_i64_f64(*x, *y),
         (FastVal::Float(x), FastVal::Int(y)) => cmp_i64_f64(*y, *x).map(Ordering::reverse),
         (FastVal::Float(x), FastVal::Float(y)) => x.partial_cmp(y),
@@ -331,7 +331,7 @@ pub(super) fn eval_bin_slow<'a, 'e>(op: BinOp, mut l: FastVal<'a, 'e>, r: FastVa
         FastVal::Float(f) => Some(f),
         _ => None,
       };
-      let Some((x, y)) = as_f64(&l).zip(as_f64(&r)) else {
+      let Some((x, y)) = as_f64(&l).zip(as_f64(r)) else {
         let verb = [("add", BinOp::Add), ("subtract", BinOp::Sub), ("multiply", BinOp::Mul), ("divide", BinOp::Div)].iter().find_map(|&(s, k)| (k == op).then_some(s)).unwrap_or("compute modulo of");
         return Err(vm_err(VmErrorKind::TypeMismatch(format!("cannot {verb} {} and {}", l.type_name(), r.type_name())), sp));
       };

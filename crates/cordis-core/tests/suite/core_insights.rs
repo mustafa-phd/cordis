@@ -361,7 +361,7 @@ async fn multi_binding_services_priority_isolation_lifecycle_and_single_slot_com
   assert_eq!(root.multi_service_count_named("ci/tags").unwrap(), 0);
 
   // Disposed context is rejected on both multi-binding registration and lookup.
-  assert!(cctx.provide_multi(Arc::new(HandlerPlugin { tag: "dead", allow_all: true })).is_err());
+  assert!(matches!(cctx.provide_multi(Arc::new(HandlerPlugin { tag: "dead", allow_all: true })), Err(CoreError::Disposed | CoreError::InactiveContext(_))));
   assert!(matches!(cctx.multi_services::<HandlerPlugin>(), Err(CoreError::InactiveContext(_))));
   assert!(matches!(cctx.multi_services_named::<String>("ci/tags"), Err(CoreError::InactiveContext(_))));
 }

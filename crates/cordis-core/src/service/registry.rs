@@ -223,7 +223,7 @@ pub(super) struct SlotEntry {
 pub(super) type WeakFiberBuckets = RealmMap<FastMap<u64, WeakFiber>>;
 
 pub(super) const SVC_SHARDS: usize = 128;
-pub(super) const SVC_TLS_SIZE: usize = 16;
+const SVC_TLS_SIZE: usize = 16;
 
 pub(super) const SVC_TLS_FAST_WEAK: u32 = 1 << 30;
 pub(super) const SVC_TLS_COMBINED: u32 = 1 << 29;

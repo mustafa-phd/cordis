@@ -1171,16 +1171,12 @@ http_test!(direct_transport_decompression_opt_out_bombs_and_edge_cases, {
         (200, vec![("Content-Type".into(), "application/octet-stream".into()), ("Content-Encoding".into(), "gzip".into()), ("Content-Encoding".into(), "lz4".into())], b"raw-unknown-body".to_vec())
       }
       ("GET", "/multi-too-deep") => (200, ["gzip", "deflate", "br", "gzip", "br"].into_iter().map(|e| ("Content-Encoding".into(), e.into())).collect(), gzip_bytes(b"deep")),
-      ("GET", "/opt-out") => {
+      ("GET", "/opt-out") | ("GET", "/range") => {
         assert!(ae.is_empty());
         (200, vec![("Content-Encoding".into(), "gzip".into())], raw_gz_s.clone())
       }
       ("GET", "/explicit-ae") => {
         assert_eq!(ae, "gzip");
-        (200, vec![("Content-Encoding".into(), "gzip".into())], raw_gz_s.clone())
-      }
-      ("GET", "/range") => {
-        assert!(ae.is_empty());
         (200, vec![("Content-Encoding".into(), "gzip".into())], raw_gz_s.clone())
       }
       ("HEAD", "/head") => (200, vec![("Content-Encoding".into(), "gzip".into()), ("Content-Length".into(), raw_gz_s.len().to_string())], vec![]),
@@ -3525,9 +3521,9 @@ http_test!(http_version_policy_h1_only_strict_h2_h2c_tcp_uds_overrides_and_pool_
     }
 
     #[cfg(unix)]
-    fn spawn_uds(path: std::path::PathBuf) -> Self {
-      let _ = std::fs::remove_file(&path);
-      let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    fn spawn_uds(path: &std::path::Path) -> Self {
+      let _ = std::fs::remove_file(path);
+      let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
       let (tx, rx) = std::sync::mpsc::channel();
       let thread = thread::Builder::new()
         .name("cordis-h2c-uds-test".into())
@@ -3608,7 +3604,7 @@ http_test!(http_version_policy_h1_only_strict_h2_h2c_tcp_uds_overrides_and_pool_
     let dir = TempDir::new("cordis-h2c-uds");
     let sock = dir.path().join("h2c.sock");
     let sock_str = sock.to_str().unwrap().to_owned();
-    let h2c_uds = H2cTestServer::spawn_uds(sock);
+    let h2c_uds = H2cTestServer::spawn_uds(&sock);
     let g_uds = http_auto.get("http://localhost/uds-ping").unix_socket(&sock_str).http2_prior_knowledge().send().await.unwrap();
     assert_eq!((g_uds.status, g_uds.version(), g_uds.remote_addr()), (200, Some(HttpVersion::Http2), None));
     assert_eq!(g_uds.text().await.unwrap(), "h2c-uds:HTTP/2.0:GET:/uds-ping:");

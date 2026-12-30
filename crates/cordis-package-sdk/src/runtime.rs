@@ -42,7 +42,7 @@ impl<V> StrTable<V> {
   }
 }
 #[cold]
-fn guest_err_str(e: GuestError) -> String {
+fn guest_err_str(e: &GuestError) -> String {
   e.to_string()
 }
 #[inline]
@@ -51,11 +51,11 @@ pub(crate) fn decode_raw<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Postcar
 }
 #[inline]
 pub(crate) fn decode_str<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
-  decode_raw(bytes).map_err(|e| guest_err_str(GuestError::from(e)))
+  decode_raw(bytes).map_err(|e| guest_err_str(&GuestError::from(e)))
 }
 #[inline]
 fn encode_str<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, String> {
-  cordis_integrity::codec::encode_postcard_bounded(value, DEFAULT_MAX_WIRE_PAYLOAD_BYTES).map_err(|e| guest_err_str(GuestError::from(e)))
+  cordis_integrity::codec::encode_postcard_bounded(value, DEFAULT_MAX_WIRE_PAYLOAD_BYTES).map_err(|e| guest_err_str(&GuestError::from(e)))
 }
 #[inline]
 pub(crate) fn with_encoded<T: Serialize + ?Sized, R>(value: &T, f: impl FnOnce(&[u8]) -> R) -> Result<R, GuestError> {

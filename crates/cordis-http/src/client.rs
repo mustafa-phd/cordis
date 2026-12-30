@@ -31,10 +31,10 @@ pub struct HttpFetchPayload {
 }
 impl HttpFetchPayload {
   pub fn init(&self) -> FetchInit {
-    self.init.lock().map(|g| g.clone()).unwrap_or_default()
+    self.init.lock().map_or_default(|g| g.clone())
   }
   pub fn take_init(&self) -> FetchInit {
-    self.init.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default()
+    self.init.lock().map_or_default(|mut g| std::mem::take(&mut *g))
   }
 }
 pub struct HttpFetchEvent;

@@ -851,7 +851,8 @@ fn tuples_catchall_const_enum_and_default_injection_bounds() {
   if let SchemaKind::Enum(vals) = large_enum.kind_mut() {
     vals[10] = cfg_val!(999);
   }
-  assert!(large_enum.validate(&cfg_val!(10)).is_err() && large_enum.validate(&cfg_val!(999)).is_ok());
+  assert_err_contains(large_enum.validate(&cfg_val!(10)), "value must be one of");
+  assert!(large_enum.validate(&cfg_val!(999)).is_ok());
   let obj_lits = SchemaType::object()
     .required_field("version", SchemaType::literal(2_i64))
     .field_with_default("level", SchemaType::enum_values([cfg_val!(0), cfg_val!(1), cfg_val!(2)]), cfg_val!(1))
@@ -1156,18 +1157,21 @@ fn compiled_parity_wide_objects_thresholds_and_ast_mutation_soundness() {
   assert_eq!((rm.get("mode"), rm.get("extra")), (Some(&cfg_val!("fast")), Some(&cfg_val!(true))));
 
   let mut mut_enum = SchemaType::one_of((0..64).map(|i| format!("m_{i:02}")));
-  assert!(mut_enum.validate(&cfg_val!("m_42")).is_ok() && mut_enum.validate(&cfg_val!("mutated_42")).is_err());
+  assert!(mut_enum.validate(&cfg_val!("m_42")).is_ok());
+  assert_err_contains(mut_enum.validate(&cfg_val!("mutated_42")), "must be one of");
   if let SchemaKind::String { one_of: Some(vals), .. } = mut_enum.kind_mut() {
     vals[42] = "mutated_42".into();
   }
-  assert!(mut_enum.validate(&cfg_val!("m_42")).is_err() && mut_enum.validate(&cfg_val!("mutated_42")).is_ok());
+  assert_err_contains(mut_enum.validate(&cfg_val!("m_42")), "must be one of");
+  assert!(mut_enum.validate(&cfg_val!("mutated_42")).is_ok());
 
   let mut mut_u = SchemaType::from(SchemaKind::Union { variants: tagged_variants(12, "tag", |i| format!("t{i:02}"), |b, _| b.required_field("x", s_int())) });
   assert!(mut_u.validate(&cfg_val!({ "tag" => "t07", "x" => 1 })).is_ok());
   if let SchemaKind::Union { variants } = mut_u.kind_mut() {
     variants[7] = SchemaType::object().required_field("tag", SchemaType::one_of(["t_new"])).required_field("x", s_int()).build();
   }
-  assert!(mut_u.validate(&cfg_val!({ "tag" => "t07", "x" => 1 })).is_err() && mut_u.validate(&cfg_val!({ "tag" => "t_new", "x" => 1 })).is_ok());
+  assert_err_contains(mut_u.validate(&cfg_val!({ "tag" => "t07", "x" => 1 })), "no union variant matched");
+  assert!(mut_u.validate(&cfg_val!({ "tag" => "t_new", "x" => 1 })).is_ok());
 
   let mut mut_o = SchemaType::from(SchemaKind::OneOf { variants: tagged_variants(12, "tag", |i| format!("t{i:02}"), |b, _| b.required_field("x", s_int())) });
   assert!(mut_o.validate(&cfg_val!({ "tag" => "t05", "x" => 1 })).is_ok());
@@ -1180,11 +1184,12 @@ fn compiled_parity_wide_objects_thresholds_and_ast_mutation_soundness() {
     let key = if round % 2 == 0 { "kind" } else { "type" };
     let u = SchemaType::from(SchemaKind::Union { variants: tagged_variants(16, key, |i| format!("r{round}_v{i}"), |b, _| b.required_field("n", s_int())) });
     assert!(u.validate(&cfg_val!({ key => format!("r{round}_v15"), "n" => round as i64 })).is_ok());
-    assert!(u.validate(&cfg_val!({ key => format!("r{}_v15", round + 1), "n" => 0 })).is_err());
+    assert_err_contains(u.validate(&cfg_val!({ key => format!("r{}_v15", round + 1), "n" => 0 })), "no union variant matched");
   }
   for round in 0..32 {
     let s = SchemaType::one_of((0..32).map(|i| format!("aba_{round}_{i:02}")));
-    assert!(s.validate(&cfg_val!(format!("aba_{round}_31"))).is_ok() && s.validate(&cfg_val!(format!("aba_{}_31", round + 1))).is_err());
+    assert!(s.validate(&cfg_val!(format!("aba_{round}_31"))).is_ok());
+    assert_err_contains(s.validate(&cfg_val!(format!("aba_{}_31", round + 1))), "must be one of");
   }
   let schemas: Vec<SchemaType> = (0..16_i64).map(|i| s_ir(Some(i), Some(i))).collect();
   for (i, s) in schemas.iter().enumerate() {
@@ -1284,8 +1289,8 @@ fn cache_soundness_union_mutation_box_reuse_and_complex_default_parity() {
       saw_oneof_reuse = true;
     }
     let new_v = cfg_val!(format!("new_{round}_17"));
-    assert!(b2.validate(&old_v).is_err());
-    assert!(b2.resolve(&old_v).is_err());
+    assert_err_contains(b2.validate(&old_v), "must be one of");
+    assert_err_contains(b2.resolve(&old_v), "must be one of");
     assert!(b2.validate(&new_v).is_ok());
     assert_eq!(b2.resolve(&new_v).unwrap(), new_v);
   }
@@ -1432,7 +1437,8 @@ fn dependent_required_and_conditional_draft_2020_12() {
   // Conditional inside Union (exercises compute_kind_mask)
   let cond_in_union = SchemaType::union([SchemaType::boolean(), SchemaType::conditional(SchemaType::integer(), Some(s_ir(Some(10), None)), Some(s_str()))]);
   assert_compiled_parity(&cond_in_union, &[cfg_val!(true), cfg_val!(12), cfg_val!(5), cfg_val!("hi"), cfg_val!(null)]);
-  assert!(cond_in_union.validate(&cfg_val!(12)).is_ok() && cond_in_union.validate(&cfg_val!("hi")).is_ok() && cond_in_union.validate(&cfg_val!(5)).is_err());
+  assert!(cond_in_union.validate(&cfg_val!(12)).is_ok() && cond_in_union.validate(&cfg_val!("hi")).is_ok());
+  assert_err_contains(cond_in_union.validate(&cfg_val!(5)), "no union variant matched");
 
   // 8. Postcard round-trips & depth guard for Conditional
   for s in [&dep_obj, &open_dep, &cond_full, &then_only, &else_only, &neither] {
@@ -1456,8 +1462,10 @@ fn dependent_required_and_conditional_draft_2020_12() {
     *then_schema = Some(Box::new(s_ir(Some(100), Some(200))));
     *else_schema = Some(Box::new(SchemaType::boolean()));
   }
-  assert!(mut_cond.validate(&cfg_val!(5)).is_err() && mut_cond.validate(&cfg_val!(150)).is_ok());
-  assert!(mut_cond.validate(&cfg_val!("hi")).is_err() && mut_cond.validate(&cfg_val!(true)).is_ok());
+  assert_err_contains(mut_cond.validate(&cfg_val!(5)), "below the minimum 100");
+  assert!(mut_cond.validate(&cfg_val!(150)).is_ok());
+  assert_err_contains(mut_cond.validate(&cfg_val!("hi")), "expected boolean, got string");
+  assert!(mut_cond.validate(&cfg_val!(true)).is_ok());
 }
 
 #[test]
@@ -1536,7 +1544,8 @@ fn defs_and_ref_recursive_shared_json_schema_limits_and_postcard() {
     root: Box::new(SchemaType::from(SchemaKind::Defs { defs: BTreeMap::from([("T".into(), s_int())]), root: Box::new(SchemaType::ref_def("T")) })),
   });
   assert_compiled_parity(&nested_defs, &[cfg_val!(42), cfg_val!("no")]);
-  assert!(nested_defs.validate(&cfg_val!(42)).is_ok() && nested_defs.validate(&cfg_val!("no")).is_err());
+  assert!(nested_defs.validate(&cfg_val!(42)).is_ok());
+  assert_err_contains(nested_defs.validate(&cfg_val!("no")), "expected number, got string");
 
   // Lexical scoping: inner Defs shadows outer Defs without leaking to sibling fields
   let scoped = SchemaType::object()
@@ -1602,7 +1611,8 @@ fn defs_and_ref_recursive_shared_json_schema_limits_and_postcard() {
   if let SchemaKind::Defs { defs, .. } = mut_defs.kind_mut() {
     defs.insert("Val".into(), s_ir(Some(100), Some(200)));
   }
-  assert!(mut_defs.validate(&cfg_val!(5)).is_err() && mut_defs.validate(&cfg_val!(150)).is_ok());
+  assert_err_contains(mut_defs.validate(&cfg_val!(5)), "below the minimum 100");
+  assert!(mut_defs.validate(&cfg_val!(150)).is_ok());
 }
 
 #[test]
@@ -1613,14 +1623,14 @@ fn cache_fingerprint_soundness_in_place_mutation_and_pointer_reuse() {
   let new_val = cfg_val!("new_11");
   assert!(s_oneof.validate(&old_val).is_ok());
   assert_eq!(s_oneof.resolve(&old_val).unwrap(), old_val);
-  assert!(s_oneof.validate(&new_val).is_err());
+  assert_err_contains(s_oneof.validate(&new_val), "must be one of");
   if let SchemaKind::String { one_of: Some(vals), .. } = s_oneof.kind_mut() {
     for (i, v) in vals.iter_mut().enumerate() {
       *v = format!("new_{i:02}");
     }
   }
-  assert!(s_oneof.validate(&old_val).is_err());
-  assert!(s_oneof.resolve(&old_val).is_err());
+  assert_err_contains(s_oneof.validate(&old_val), "must be one of");
+  assert_err_contains(s_oneof.resolve(&old_val), "must be one of");
   assert!(s_oneof.validate(&new_val).is_ok());
   assert_eq!(s_oneof.resolve(&new_val).unwrap(), new_val);
   assert_compiled_parity(&s_oneof, &[old_val, new_val]);
@@ -1634,8 +1644,8 @@ fn cache_fingerprint_soundness_in_place_mutation_and_pointer_reuse() {
   if let SchemaKind::Union { variants } = u.kind_mut() {
     *variants = tagged_variants(10, "kind", |i| format!("w{i:02}"), |b, _| b.required_field("n", s_ir(Some(40), Some(60))));
   }
-  assert!(u.validate(&u_old).is_err());
-  assert!(u.resolve(&u_old).is_err());
+  assert_err_contains(u.validate(&u_old), "no union variant matched");
+  assert_err_contains(u.resolve(&u_old), "no union variant matched");
   assert!(u.validate(&u_new).is_ok());
   assert_eq!(u.resolve(&u_new).unwrap(), u_new);
   assert_compiled_parity(&u, &[u_old, u_new]);
@@ -1654,8 +1664,8 @@ fn cache_fingerprint_soundness_in_place_mutation_and_pointer_reuse() {
     inner_fields.get_mut("tag").unwrap().schema = SchemaType::one_of((0..12).map(|i| format!("beta_{i:02}")));
     inner_fields.get_mut("count").unwrap().schema = s_ir(Some(40), Some(60));
   }
-  assert!(nested.validate(&n_old).is_err());
-  assert!(nested.resolve(&n_old).is_err());
+  assert_err_path_contains(nested.validate(&n_old), "$.inner.tag", "must be one of");
+  assert_err_path_contains(nested.resolve(&n_old), "$.inner.tag", "must be one of");
   assert!(nested.validate(&n_new).is_ok());
   assert_eq!(nested.resolve(&n_new).unwrap(), n_new);
   assert_compiled_parity(&nested, &[n_old, n_new]);
@@ -1675,8 +1685,8 @@ fn cache_fingerprint_soundness_in_place_mutation_and_pointer_reuse() {
     assert_eq!(s.resolve(&cur).unwrap(), cur);
     if i > 0 {
       let stale = cfg_val!(format!("stack_{}_07", i - 1));
-      assert!(s.validate(&stale).is_err());
-      assert!(s.resolve(&stale).is_err());
+      assert_err_contains(s.validate(&stale), "must be one of");
+      assert_err_contains(s.resolve(&stale), "must be one of");
     }
   }
   assert!(saw_stack_reuse, "expected local SchemaType stack slot to be reused across loop iterations");
@@ -1697,8 +1707,8 @@ fn cache_fingerprint_soundness_in_place_mutation_and_pointer_reuse() {
       saw_heap_reuse = true;
     }
     let v2 = cfg_val!({ "t" => format!("b_{i}_04"), "x" => 2 });
-    assert!(b2.validate(&v1).is_err());
-    assert!(b2.resolve(&v1).is_err());
+    assert_err_contains(b2.validate(&v1), "no union variant matched");
+    assert_err_contains(b2.resolve(&v1), "no union variant matched");
     assert!(b2.validate(&v2).is_ok());
     assert_eq!(b2.resolve(&v2).unwrap(), v2);
   }
@@ -1779,8 +1789,8 @@ fn tagged_union_enforces_discriminator_length_and_format_constraints() {
     SchemaType::object().required_field("kind", SchemaType::one_of(["ok"])).required_field("val", s_str()).optional_field("flag", SchemaType::boolean()).with_default(cfg_val!(true)).build(),
   ]);
   assert_compiled_parity(&bad_min, &[cfg_val!({ "kind" => "a", "val" => 1 }), cfg_val!({ "kind" => "ok", "val" => "hi" })]);
-  assert!(bad_min.validate(&cfg_val!({ "kind" => "a", "val" => 1 })).is_err());
-  assert!(bad_min.resolve(&cfg_val!({ "kind" => "a", "val" => 1 })).is_err());
+  assert_err_contains(bad_min.validate(&cfg_val!({ "kind" => "a", "val" => 1 })), "no union variant matched");
+  assert_err_contains(bad_min.resolve(&cfg_val!({ "kind" => "a", "val" => 1 })), "no union variant matched");
   assert_eq!(bad_min.resolve(&cfg_val!({ "kind" => "ok", "val" => "hi" })).unwrap().get("flag"), Some(&cfg_val!(true)));
 
   // 2. Two-field tagged union with max_len violated by discriminator literal (no defaults anywhere)
@@ -1789,8 +1799,8 @@ fn tagged_union_enforces_discriminator_length_and_format_constraints() {
     SchemaType::object().required_field("kind", SchemaType::one_of(["b"])).required_field("val", s_str()).build(),
   ]);
   assert_compiled_parity(&bad_max, &[cfg_val!({ "kind" => "long_tag", "val" => 7 }), cfg_val!({ "kind" => "b", "val" => "x" })]);
-  assert!(bad_max.validate(&cfg_val!({ "kind" => "long_tag", "val" => 7 })).is_err());
-  assert!(bad_max.resolve(&cfg_val!({ "kind" => "long_tag", "val" => 7 })).is_err());
+  assert_err_contains(bad_max.validate(&cfg_val!({ "kind" => "long_tag", "val" => 7 })), "no union variant matched");
+  assert_err_contains(bad_max.resolve(&cfg_val!({ "kind" => "long_tag", "val" => 7 })), "no union variant matched");
   assert!(bad_max.validate(&cfg_val!({ "kind" => "b", "val" => "x" })).is_ok());
 
   // 3. Two-field tagged union & oneOf with format constraint violated by discriminator literal
@@ -1802,8 +1812,8 @@ fn tagged_union_enforces_discriminator_length_and_format_constraints() {
     let invalid = cfg_val!({ "kind" => "not-an-email", "val" => 42 });
     let valid = cfg_val!({ "kind" => "other", "val" => "ok" });
     assert_compiled_parity(&s, &[invalid.clone(), valid.clone()]);
-    assert!(s.validate(&invalid).is_err());
-    assert!(s.resolve(&invalid).is_err());
+    assert_err_contains(s.validate(&invalid), "variant matched");
+    assert_err_contains(s.resolve(&invalid), "variant matched");
     assert!(s.validate(&valid).is_ok());
   }
 
@@ -1815,13 +1825,13 @@ fn tagged_union_enforces_discriminator_length_and_format_constraints() {
   assert_compiled_parity(&good_constrained, &[cfg_val!({ "kind" => "a@b.com", "val" => 1 }), cfg_val!({ "kind" => "plain", "val" => "hi" }), cfg_val!({ "kind" => "a@b.com", "val" => "wrong" })]);
   assert!(good_constrained.validate(&cfg_val!({ "kind" => "a@b.com", "val" => 1 })).is_ok());
   assert!(good_constrained.validate(&cfg_val!({ "kind" => "plain", "val" => "hi" })).is_ok());
-  assert!(good_constrained.validate(&cfg_val!({ "kind" => "a@b.com", "val" => "wrong" })).is_err());
+  assert_err_contains(good_constrained.validate(&cfg_val!({ "kind" => "a@b.com", "val" => "wrong" })), "no union variant matched");
 
   // 5. Large (>8 variants) plain tagged union fast path
   let big_union = SchemaType::union(tagged_variants(12, "type", |i| format!("v{i}"), |b, _| b.required_field("n", s_int())));
   assert_compiled_parity(&big_union, &[cfg_val!({ "type" => "v0", "n" => 1 }), cfg_val!({ "type" => "v11", "n" => 2 }), cfg_val!({ "type" => "v11", "n" => "bad" })]);
   assert!(big_union.validate(&cfg_val!({ "type" => "v11", "n" => 2 })).is_ok());
-  assert!(big_union.validate(&cfg_val!({ "type" => "v11", "n" => "bad" })).is_err());
+  assert_err_contains(big_union.validate(&cfg_val!({ "type" => "v11", "n" => "bad" })), "no union variant matched");
 }
 
 #[test]
@@ -1921,7 +1931,7 @@ fn compiled_cache_exact_structural_equality_and_slot_churn() {
       let ok = cfg_val!([{ "id" => i as i64 }]);
       let bad = cfg_val!([{ "id" => i as i64 + 1 }]);
       assert!(s.validate(&ok).is_ok(), "round {round} schema {i}");
-      assert!(s.validate(&bad).is_err(), "round {round} schema {i}");
+      assert_err_path_contains(s.validate(&bad), "$[0].id", "above the maximum");
       let res = s.resolve(&ok).unwrap();
       assert_eq!(res.as_array().unwrap()[0].get("tag"), Some(&cfg_val!(format!("t{i}"))));
     }
@@ -1936,7 +1946,7 @@ fn compiled_cache_exact_structural_equality_and_slot_churn() {
   if let SchemaKind::Array { items, .. } = subtle.kind_mut() {
     **items = SchemaType::integer_exclusive_range(Some(10), Some(20));
   }
-  assert!(subtle.validate(&cfg_val!([10])).is_err());
+  assert_err_path_contains(subtle.validate(&cfg_val!([10])), "$[0]", "below the minimum 11");
   assert!(subtle.validate(&cfg_val!([11])).is_ok());
 }
 
@@ -1949,7 +1959,7 @@ fn inline_oncelock_cache_invalidation_mutators_and_concurrency() {
   // Builder mutators directly on a warmed SchemaType (without cloning) must invalidate the inline cache
   let warmed = SchemaType::object().required_field("a", s_ir(Some(0), Some(10))).required_field("b", s_str()).build();
   assert!(warmed.validate(&cfg_val!({ "a" => 5, "b" => "ok" })).is_ok());
-  assert!(warmed.validate(&cfg_val!({ "a" => 5 })).is_err());
+  assert_err_path_contains(warmed.validate(&cfg_val!({ "a" => 5 })), "$", "missing required field \"b\"");
   let partial = warmed.partial();
   assert!(partial.validate(&cfg_val!({ "a" => 5 })).is_ok());
 
@@ -1957,18 +1967,18 @@ fn inline_oncelock_cache_invalidation_mutators_and_concurrency() {
   assert!(warmed2.validate(&cfg_val!({ "a" => 5, "b" => "ok" })).is_ok());
   let picked = warmed2.pick(["a"]);
   assert!(picked.validate(&cfg_val!({ "a" => 5 })).is_ok());
-  assert!(picked.validate(&cfg_val!({ "a" => 5, "b" => "ok" })).is_err());
+  assert_err_path_contains(picked.validate(&cfg_val!({ "a" => 5, "b" => "ok" })), "$", "unknown field \"b\"");
 
   let warmed3 = SchemaType::object().required_field("a", s_ir(Some(0), Some(10))).required_field("b", s_str()).build();
   assert!(warmed3.validate(&cfg_val!({ "a" => 5, "b" => "ok" })).is_ok());
   let extended = warmed3.extend([("c", Field::new(SchemaType::boolean(), true))]);
-  assert!(extended.validate(&cfg_val!({ "a" => 5, "b" => "ok" })).is_err());
+  assert_err_path_contains(extended.validate(&cfg_val!({ "a" => 5, "b" => "ok" })), "$", "missing required field \"c\"");
   assert!(extended.validate(&cfg_val!({ "a" => 5, "b" => "ok", "c" => true })).is_ok());
 
   let email = SchemaType::string();
   assert!(email.validate(&cfg_val!("not-an-email")).is_ok());
   let email = email.with_format(StringFormat::Email);
-  assert!(email.validate(&cfg_val!("not-an-email")).is_err());
+  assert_err_contains(email.validate(&cfg_val!("not-an-email")), "email");
   assert!(email.validate(&cfg_val!("a@b.co")).is_ok());
 
   // Concurrent validation & resolution on a shared uninitialized &SchemaType
@@ -1980,7 +1990,7 @@ fn inline_oncelock_cache_invalidation_mutators_and_concurrency() {
         let ok = cfg_val!({ "id" => i });
         let bad = cfg_val!({ "id" => 999 });
         assert!(s.validate(&ok).is_ok());
-        assert!(s.validate(&bad).is_err());
+        assert_err_path_contains(s.validate(&bad), "$.id", "above the maximum");
         let resolved = s.resolve(&ok).unwrap();
         assert_eq!(resolved.get("mode"), Some(&cfg_val!("a")));
       });
@@ -2032,7 +2042,7 @@ fn not_schema_applicator_validation_export_serde_and_limits() {
   // 1. Scalar negation & SchemaType::name()
   let not_int = SchemaType::not(s_int());
   assert_eq!(not_int.name(), "not");
-  assert!(not_int.validate(&cfg_val!(42)).is_err());
+  assert_err_contains(not_int.validate(&cfg_val!(42)), "value matched negated schema");
   for ok in [cfg_val!("hello"), cfg_val!(true), cfg_val!(null), cfg_val!([]), cfg_val!({})] {
     assert!(not_int.validate(&ok).is_ok());
     assert_eq!(not_int.resolve(&ok).unwrap(), ok);
@@ -2041,7 +2051,7 @@ fn not_schema_applicator_validation_export_serde_and_limits() {
 
   // 2. Object negation
   let not_forbidden = SchemaType::not(SchemaType::object().required_field("forbidden", s_str()).build());
-  assert!(not_forbidden.validate(&cfg_val!({ "forbidden" => "secret" })).is_err());
+  assert_err_contains(not_forbidden.validate(&cfg_val!({ "forbidden" => "secret" })), "value matched negated schema");
   assert!(not_forbidden.validate(&cfg_val!({ "forbidden" => 123 })).is_ok());
   assert!(not_forbidden.validate(&cfg_val!({ "allowed" => "ok" })).is_ok());
   assert!(not_forbidden.validate(&cfg_val!(7)).is_ok());
@@ -2050,7 +2060,7 @@ fn not_schema_applicator_validation_export_serde_and_limits() {
   // 3. Double negation
   let double_not = SchemaType::not(SchemaType::not(s_int()));
   assert!(double_not.validate(&cfg_val!(99)).is_ok());
-  assert!(double_not.validate(&cfg_val!("nope")).is_err());
+  assert_err_contains(double_not.validate(&cfg_val!("nope")), "value matched negated schema");
   assert_compiled_parity(&double_not, &[cfg_val!(99), cfg_val!("nope")]);
 
   // 4. Not inside Union, OneOf, AllOf, and Defs/Ref
@@ -2058,24 +2068,24 @@ fn not_schema_applicator_validation_export_serde_and_limits() {
   assert!(union_not.validate(&cfg_val!(123)).is_ok());
   assert!(union_not.validate(&cfg_val!(true)).is_ok());
   assert!(union_not.validate(&cfg_val!("ok")).is_ok());
-  assert!(union_not.validate(&cfg_val!("bad")).is_err());
+  assert_err_contains(union_not.validate(&cfg_val!("bad")), "no union variant matched");
   assert_compiled_parity(&union_not, &[cfg_val!(123), cfg_val!("ok"), cfg_val!("bad")]);
 
   let oneof_not = SchemaType::from(SchemaKind::OneOf { variants: vec![SchemaType::not(s_int()), s_str()] });
   assert!(oneof_not.validate(&cfg_val!(true)).is_ok());
-  assert!(oneof_not.validate(&cfg_val!("hi")).is_err());
-  assert!(oneof_not.validate(&cfg_val!(42)).is_err());
+  assert_err_contains(oneof_not.validate(&cfg_val!("hi")), "more than one oneOf variant");
+  assert_err_contains(oneof_not.validate(&cfg_val!(42)), "no union variant matched");
   assert_compiled_parity(&oneof_not, &[cfg_val!(true), cfg_val!("hi"), cfg_val!(42)]);
 
   let allof_not = SchemaType::all_of([s_str(), SchemaType::not(SchemaType::literal("admin"))]);
   assert!(allof_not.validate(&cfg_val!("user")).is_ok());
-  assert!(allof_not.validate(&cfg_val!("admin")).is_err());
-  assert!(allof_not.validate(&cfg_val!(1)).is_err());
+  assert_err_contains(allof_not.validate(&cfg_val!("admin")), "value matched negated schema");
+  assert_err_contains(allof_not.validate(&cfg_val!(1)), "expected string, got number");
   assert_compiled_parity(&allof_not, &[cfg_val!("user"), cfg_val!("admin"), cfg_val!(1)]);
 
   let ref_not = SchemaType::defs([("blocked", SchemaType::literal("blocked"))], SchemaType::not(SchemaType::ref_def("blocked")));
   assert!(ref_not.validate(&cfg_val!("allowed")).is_ok());
-  assert!(ref_not.validate(&cfg_val!("blocked")).is_err());
+  assert_err_contains(ref_not.validate(&cfg_val!("blocked")), "value matched negated schema");
   assert_compiled_parity(&ref_not, &[cfg_val!("allowed"), cfg_val!("blocked")]);
 
   // 6. Serde round-trip
@@ -2083,7 +2093,7 @@ fn not_schema_applicator_validation_export_serde_and_limits() {
   let decoded: SchemaType = postcard::from_bytes(&bytes).unwrap();
   assert_eq!(decoded, allof_not);
   assert!(decoded.validate(&cfg_val!("user")).is_ok());
-  assert!(decoded.validate(&cfg_val!("admin")).is_err());
+  assert_err_contains(decoded.validate(&cfg_val!("admin")), "value matched negated schema");
 
   // 7. resolve() default suppression inside Not (standalone and nested inside an object with defaults)
   let inner_with_def = SchemaType::object().field_with_default("x", s_int(), cfg_val!(7)).required_field("req", s_str()).build();
@@ -2178,7 +2188,7 @@ fn fatal_error_propagation_across_not_conditional_union_and_oneof() {
   let cond_ok = SchemaType::conditional(s_int(), Some(s_ir(Some(10), None)), Some(s_str()));
   assert!(cond_ok.validate(&cfg_val!("hello")).is_ok());
   assert!(cond_ok.validate(&cfg_val!(12)).is_ok());
-  assert!(cond_ok.validate(&cfg_val!(5)).is_err());
+  assert_err_contains(cond_ok.validate(&cfg_val!(5)), "below the minimum 10");
   assert_compiled_parity(&cond_ok, &[cfg_val!("hello"), cfg_val!(12), cfg_val!(5), cfg_val!(true)]);
 
   let union_ok = SchemaType::union([s_str(), s_int()]);
@@ -2243,8 +2253,8 @@ fn check_unique_depth_and_step_budget_hardening() {
 fn draft_2020_12_contains_min_max_bounds_defaults_export_serde_and_fatal() {
   // 1. Default contains (min = 1, max = usize::MAX) on Array
   let has_pos = SchemaType::array(s_int()).contains(s_ir(Some(10), None)).build();
-  assert!(has_pos.validate(&cfg_val!([])).is_err());
-  assert!(has_pos.validate(&cfg_val!([1, 2, 3])).is_err());
+  assert_err_contains(has_pos.validate(&cfg_val!([])), "fewer than 1 matching items");
+  assert_err_contains(has_pos.validate(&cfg_val!([1, 2, 3])), "fewer than 1 matching items");
   assert!(has_pos.validate(&cfg_val!([1, 10, 2])).is_ok());
   assert!(has_pos.validate(&cfg_val!([10, 20, 30])).is_ok());
   assert_compiled_parity(&has_pos, &[cfg_val!([]), cfg_val!([1, 2]), cfg_val!([1, 10]), cfg_val!([10, 20])]);
@@ -2287,10 +2297,10 @@ fn draft_2020_12_contains_min_max_bounds_defaults_export_serde_and_fatal() {
 
   // 7. Tuple with contains + min/max
   let tup_contains = SchemaType::tuple([s_str()]).rest(s_int()).contains(s_ir(Some(50), None)).min_contains(1).max_contains(2).build();
-  assert!(tup_contains.validate(&cfg_val!(["hdr", 10, 20])).is_err());
+  assert_err_contains(tup_contains.validate(&cfg_val!(["hdr", 10, 20])), "fewer than 1 matching items");
   assert!(tup_contains.validate(&cfg_val!(["hdr", 10, 55])).is_ok());
   assert!(tup_contains.validate(&cfg_val!(["hdr", 55, 60])).is_ok());
-  assert!(tup_contains.validate(&cfg_val!(["hdr", 55, 60, 70])).is_err());
+  assert_err_contains(tup_contains.validate(&cfg_val!(["hdr", 55, 60, 70])), "more than 2 matching items");
   assert_compiled_parity(&tup_contains, &[cfg_val!(["hdr", 10]), cfg_val!(["hdr", 55]), cfg_val!(["hdr", 55, 60, 70])]);
 
   // 8. resolve() evaluates contains AFTER item default resolution (Array and Tuple)
@@ -2298,13 +2308,13 @@ fn draft_2020_12_contains_min_max_bounds_defaults_export_serde_and_fatal() {
   let is_admin = SchemaType::object().required_field("role", SchemaType::literal("admin")).lenient().build();
   let arr_res = SchemaType::array(item_with_def.clone()).contains(is_admin.clone()).min_contains(1).build();
   let raw_input = cfg_val!([{ "name" => "alice" }]);
-  assert!(arr_res.validate(&raw_input).is_err());
+  assert_err_contains(arr_res.validate(&raw_input), "fewer than 1 matching items");
   let resolved = arr_res.resolve(&raw_input).unwrap();
   assert_eq!(resolved, cfg_val!([{ "name" => "alice", "role" => "admin" }]));
   assert_compiled_parity(&arr_res, std::slice::from_ref(&raw_input));
 
   let tup_res = SchemaType::tuple([item_with_def]).contains(is_admin).min_contains(1).build();
-  assert!(tup_res.validate(&raw_input).is_err());
+  assert_err_contains(tup_res.validate(&raw_input), "fewer than 1 matching items");
   assert_eq!(tup_res.resolve(&raw_input).unwrap(), cfg_val!([{ "name" => "alice", "role" => "admin" }]));
   assert_compiled_parity(&tup_res, std::slice::from_ref(&raw_input));
 
@@ -2704,8 +2714,8 @@ fn string_affix_constraints_validation_unicode_serde_and_tagged_unions() {
     SchemaType::object().required_field("kind", SchemaType::one_of(["alpha"]).starts_with("beta")).required_field("val", s_int()).build(),
     SchemaType::object().required_field("kind", SchemaType::one_of(["ok"]).starts_with("o").ends_with("k").contains("o")).required_field("val", s_str()).build(),
   ]);
-  assert!(bad_pfx_union.validate(&cfg_val!({ "kind" => "alpha", "val" => 1 })).is_err());
-  assert!(bad_pfx_union.resolve(&cfg_val!({ "kind" => "alpha", "val" => 1 })).is_err());
+  assert_err_contains(bad_pfx_union.validate(&cfg_val!({ "kind" => "alpha", "val" => 1 })), "no union variant matched");
+  assert_err_contains(bad_pfx_union.resolve(&cfg_val!({ "kind" => "alpha", "val" => 1 })), "no union variant matched");
   assert!(bad_pfx_union.validate(&cfg_val!({ "kind" => "ok", "val" => "hi" })).is_ok());
   assert_compiled_parity(&bad_pfx_union, &[cfg_val!({ "kind" => "alpha", "val" => 1 }), cfg_val!({ "kind" => "ok", "val" => "hi" }), cfg_val!({ "kind" => "ok", "val" => 9 })]);
 }

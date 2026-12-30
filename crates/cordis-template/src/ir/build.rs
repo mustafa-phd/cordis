@@ -258,7 +258,7 @@ impl ExecProgram {
       _ => None,
     }
   }
-  fn batch_segments(&mut self, ops: Vec<ExecOp>) -> Result<Vec<ExecOp>, TemplateError> {
+  fn batch_segments(&mut self, ops: &[ExecOp]) -> Result<Vec<ExecOp>, TemplateError> {
     let (mut out, mut i) = (Vec::with_capacity(ops.len()), 0usize);
     while i < ops.len() {
       let (mut seg, start) = (BlockBatch { straight_line: true, ..Default::default() }, i);
@@ -382,7 +382,7 @@ impl ExecProgram {
       local_ops.push(eop);
     }
     if !batch.straight_line && local_ops.len() >= 2 {
-      local_ops = self.batch_segments(local_ops)?;
+      local_ops = self.batch_segments(&local_ops)?;
     }
     let start_u32 = checked_u32(self.ops.len(), "exec op")?;
     if self.ops.is_empty() {

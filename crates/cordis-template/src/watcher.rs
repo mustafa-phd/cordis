@@ -66,7 +66,7 @@ impl TemplateWatcher {
   }
   fn attach_inner(watcher: Arc<Watcher>, options: TemplateWatchOptions, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>, owns_watcher: bool) -> Self {
     let (is_file, root_confined, evict_on_modify) = (watcher.url().scheme() == "file", options.root_dir.is_some(), options.eviction == TemplateWatchEviction::Immediate);
-    let raw_root = options.root_dir.map(|d| normalize_path(&d)).unwrap_or_else(|| url_to_normalized_path(watcher.url().to_file_path(), watcher.url().path()));
+    let raw_root = options.root_dir.map_or_else(|| url_to_normalized_path(watcher.url().to_file_path(), watcher.url().path()), |d| normalize_path(&d));
     type CanonRootCell = Arc<Mutex<Option<(Option<PathBuf>, Option<PathBuf>)>>>;
     let canon_root: CanonRootCell = Arc::new(Mutex::new((!is_file).then_some((None, None))));
     if is_file {
