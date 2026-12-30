@@ -22,78 +22,114 @@ use std::sync::{Arc, Mutex};
 use std::{fmt, future::Future, time::Duration};
 use tokio::time::Instant;
 
-struct ScheduledState<T>(bool, Option<T>, Option<TimerHandle>, u64, Option<Instant>, Option<AbortSubscription>);
-struct ScheduledInner<T>(Context, AbortSignal, Duration, Option<bool>, AtomicBool, Arc<dyn Fn(T) + Send + Sync>, Mutex<ScheduledState<T>>);
+struct ScheduledState<T> {
+  disposed: bool,
+  pending_arg: Option<T>,
+  timer: Option<TimerHandle>,
+  timer_gen: u64,
+  last_invoked: Option<Instant>,
+  abort_sub: Option<AbortSubscription>,
+}
+
+struct ScheduledInner<T> {
+  ctx: Context,
+  signal: AbortSignal,
+  delay: Duration,
+  trailing_mode: Option<bool>,
+  disposed: AtomicBool,
+  callback: Arc<dyn Fn(T) + Send + Sync>,
+  state: Mutex<ScheduledState<T>>,
+}
+
 impl<T: Send + 'static> ScheduledInner<T> {
   fn new(ctx: &Context, delay: Duration, mode: Option<bool>, callback: Arc<dyn Fn(T) + Send + Sync>) -> Arc<Self> {
     let signal = ctx.fiber().signal();
     let live = !signal.is_aborted() && is_context_live(ctx);
-    let inner = Arc::new(Self(ctx.clone(), signal.clone(), delay, mode, AtomicBool::new(!live), callback, Mutex::new(ScheduledState(!live, None, None, 0, None, None))));
+    let inner = Arc::new(Self {
+      ctx: ctx.clone(),
+      signal: signal.clone(),
+      delay,
+      trailing_mode: mode,
+      disposed: AtomicBool::new(!live),
+      callback,
+      state: Mutex::new(ScheduledState { disposed: !live, pending_arg: None, timer: None, timer_gen: 0, last_invoked: None, abort_sub: None }),
+    });
     if live {
       let weak = Arc::downgrade(&inner);
       let sub = signal.on_abort_scoped(move || drop(weak.upgrade().inspect(|i| i.dispose_inner())));
-      let mut st = lock(&inner.6);
-      (!st.0).then(|| st.5 = Some(sub));
+      let mut st = lock(&inner.state);
+      (!st.disposed).then(|| st.abort_sub = Some(sub));
       drop(st);
       (!inner.is_live()).then(|| inner.dispose_inner());
     }
     inner
   }
   fn is_live(&self) -> bool {
-    !self.1.is_aborted() && is_context_live(&self.0)
+    !self.signal.is_aborted() && is_context_live(&self.ctx)
   }
   fn dispose_locked(&self, st: &mut ScheduledState<T>) -> (Option<TimerHandle>, Option<T>, Option<AbortSubscription>) {
-    (self.4.store(true, Ordering::Release), (st.0, st.3) = (true, st.3.wrapping_add(1)), (st.2.take(), st.1.take(), st.5.take())).2
+    self.disposed.store(true, Ordering::Release);
+    st.disposed = true;
+    st.timer_gen = st.timer_gen.wrapping_add(1);
+    (st.timer.take(), st.pending_arg.take(), st.abort_sub.take())
   }
   fn dispose_inner(&self) {
-    Self::finish_drop(self.dispose_locked(&mut lock(&self.6)));
+    Self::finish_drop(self.dispose_locked(&mut lock(&self.state)));
   }
   fn finish_drop((old_timer, old_arg, old_sub): (Option<TimerHandle>, Option<T>, Option<AbortSubscription>)) {
     old_timer.inspect(TimerHandle::cancel);
     drop((old_arg, old_sub));
   }
   fn arm_timer(self: &Arc<Self>, st: &mut ScheduledState<T>, delay: Duration, reschedule: bool) -> bool {
-    if st.2.as_ref().is_some_and(|h| if reschedule { h.reschedule(TimerSchedule::After(delay)).is_ok() } else { h.is_active() }) {
+    if st.timer.as_ref().is_some_and(|h| if reschedule { h.reschedule(TimerSchedule::After(delay)).is_ok() } else { h.is_active() }) {
       return true;
     }
-    (st.2, st.3) = (None, st.3.wrapping_add(1));
-    let (timer_gen, inner) = (st.3, Arc::clone(self));
-    let handle = TimerService.after_in(&self.0, delay, async move {
+    st.timer = None;
+    st.timer_gen = st.timer_gen.wrapping_add(1);
+    let (timer_gen, inner) = (st.timer_gen, Arc::clone(self));
+    let handle = TimerService.after_in(&self.ctx, delay, async move {
       let arg = {
-        let mut st = lock(&inner.6);
-        (!st.0 && st.3 == timer_gen).then(|| (st.2 = None, inner.3.is_some().then(|| st.4 = Some(Instant::now())), st.1.take()).2).flatten()
+        let mut st = lock(&inner.state);
+        (!st.disposed && st.timer_gen == timer_gen)
+          .then(|| {
+            st.timer = None;
+            inner.trailing_mode.is_some().then(|| st.last_invoked = Some(Instant::now()));
+            st.pending_arg.take()
+          })
+          .flatten()
       };
       if let Some(a) = arg {
-        (inner.5)(a)
+        (inner.callback)(a)
       }
     });
     if handle.is_active() {
-      st.2 = Some(handle);
+      st.timer = Some(handle);
       true
     } else {
       false
     }
   }
   fn call(self: &Arc<Self>, arg: T) {
-    ret_if!(self.4.load(Ordering::Acquire));
+    ret_if!(self.disposed.load(Ordering::Acquire));
     let mut dropped_arg = None;
     let to_drop = {
-      let mut st = lock(&self.6);
-      if st.0 || !self.is_live() {
+      let mut st = lock(&self.state);
+      if st.disposed || !self.is_live() {
         dropped_arg = Some(arg);
         self.dispose_locked(&mut st)
       } else {
-        let arm = match self.3 {
-          None => Some((self.2, true)),
+        let arm = match self.trailing_mode {
+          None => Some((self.delay, true)),
           Some(trailing) => {
             let now = Instant::now();
-            let rem = st.4.map_or(Duration::ZERO, |last| self.2.saturating_sub(now.saturating_duration_since(last)));
+            let rem = st.last_invoked.map_or(Duration::ZERO, |last| self.delay.saturating_sub(now.saturating_duration_since(last)));
             if rem.is_zero() {
-              (st.4, st.3) = (Some(now), st.3.wrapping_add(1));
-              let drop_items = (st.2.take(), st.1.take(), None);
+              st.last_invoked = Some(now);
+              st.timer_gen = st.timer_gen.wrapping_add(1);
+              let drop_items = (st.timer.take(), st.pending_arg.take(), None);
               drop(st);
               Self::finish_drop(drop_items);
-              (self.5)(arg);
+              (self.callback)(arg);
               return;
             }
             trailing.then_some((rem, false))
@@ -102,10 +138,10 @@ impl<T: Send + 'static> ScheduledInner<T> {
         match arm {
           Some((delay, resched)) => {
             if self.arm_timer(&mut st, delay, resched) {
-              (None, st.1.replace(arg), None)
+              (None, st.pending_arg.replace(arg), None)
             } else {
               dropped_arg = Some(arg);
-              (None, st.1.take(), None)
+              (None, st.pending_arg.take(), None)
             }
           }
           None => {
@@ -119,6 +155,7 @@ impl<T: Send + 'static> ScheduledInner<T> {
     drop(dropped_arg);
   }
 }
+
 /// Cloneable, fiber-scoped handle returned by [`TimerService::debounce_in`] and [`TimerService::throttle_in`].
 pub struct ScheduledHandle<T>(Arc<ScheduledInner<T>>);
 impl<T> Clone for ScheduledHandle<T> {
@@ -128,7 +165,7 @@ impl<T> Clone for ScheduledHandle<T> {
 }
 impl<T: Send + 'static> fmt::Debug for ScheduledHandle<T> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("ScheduledHandle").field("delay", &self.0.2).field("disposed", &self.is_disposed()).finish()
+    f.debug_struct("ScheduledHandle").field("delay", &self.0.delay).field("disposed", &self.is_disposed()).finish()
   }
 }
 impl<T: Send + 'static> ScheduledHandle<T> {
@@ -146,7 +183,7 @@ impl<T: Send + 'static> ScheduledHandle<T> {
   }
   /// Returns `true` if this handle or its owning fiber has been disposed.
   pub fn is_disposed(&self) -> bool {
-    self.0.4.load(Ordering::Acquire) || !self.0.is_live()
+    self.0.disposed.load(Ordering::Acquire) || !self.0.is_live()
   }
 }
 fn box_unit(f: impl Future<Output = ()> + Send + 'static) -> BoxFuture<'static, RunOutcome> {
@@ -166,6 +203,7 @@ macro_rules! repeat_in_pair {
     }
   };
 }
+
 /// Stateless `"std:timer"` service delegating to a fiber-sharded per-runtime Tokio timer scheduler.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TimerService;
@@ -252,7 +290,7 @@ impl TimerService {
   }
   /// Returns `true` if an active timer job with the given name exists on the current Tokio runtime.
   pub fn has_job(&self, name: &str) -> bool {
-    current_scheduler().is_some_and(|s| s.id_by_name(name).is_some_and(|id| lock(&s.shard_for_id(id).5).get_by_id(id).is_some_and(|(_, j)| j.0.is_active())))
+    current_scheduler().is_some_and(|s| s.id_by_name(name).is_some_and(|id| lock(&s.shard_for_id(id).inner).get_by_id(id).is_some_and(|(_, j)| j.state.is_active())))
   }
   /// Cancels the active timer job registered under `name`, returning `true` if a job was found and cancelled.
   pub fn cancel_by_name(&self, name: &str) -> bool {
@@ -261,7 +299,7 @@ impl TimerService {
   /// Cooperatively interrupts any currently in-flight execution of the named timer job without cancelling its future schedule.
   /// Returns `true` only if an active, currently running job with `name` was found and signalled.
   pub fn interrupt_by_name(&self, name: &str) -> bool {
-    current_scheduler().is_some_and(|s| s.id_by_name(name).is_some_and(|id| lock(&s.shard_for_id(id).5).get_by_id(id).is_some_and(|(_, j)| j.0.interrupt())))
+    current_scheduler().is_some_and(|s| s.id_by_name(name).is_some_and(|id| lock(&s.shard_for_id(id).inner).get_by_id(id).is_some_and(|(_, j)| j.state.interrupt())))
   }
   pub fn reschedule_by_name(&self, name: &str, schedule: TimerSchedule) -> Result<bool, ScheduleError> {
     current_scheduler().map_or(Ok(false), |s| s.id_by_name(name).map_or(Ok(false), |id| s.shard_for_id(id).reschedule_job(Some(&s), id, schedule, true)))
@@ -278,7 +316,7 @@ impl TimerService {
   pub fn resume_group(&self, group: &str) -> usize {
     current_scheduler().map_or(0, |s| {
       let now = s.now_on_runtime();
-      let now_ms = s.2.now_ms_at(now);
+      let now_ms = s.clock.now_ms_at(now);
       s.mutate_group(group, |shard, inner, slot| shard.resume_slot_locked(inner, slot, now, now_ms).map_or((false, None, false, None), |(dg, n, ev)| (true, dg, n, ev)))
     })
   }
@@ -291,30 +329,30 @@ impl TimerService {
     current_scheduler().map_or(0, |s| s.interrupt_group(group))
   }
   pub fn active_count(&self) -> usize {
-    current_scheduler().map_or(0, |s| s.sum_shards(|sh| sh.4.2[0].load(Ordering::Acquire)))
+    current_scheduler().map_or(0, |s| s.sum_shards(|sh| sh.sync.active_count.load(Ordering::Acquire)))
   }
   pub fn jobs(&self) -> Vec<TimerHandle> {
     current_scheduler().map_or_else(Vec::new, |s| {
-      Self::collect_jobs(&s, s.3.load(Ordering::Acquire), s.sum_shards(|sh| sh.4.2[0].load(Ordering::Acquire)), |shard, out| {
-        if shard.4.3[2].load(Ordering::Acquire) {
-          shard.run_drained(Some(&s), |_, i| (collect_active_list_into(out, &i.0, i.1[1], LIST_ACTIVE, false), None, None, false));
-        } else if shard.4.2[1].load(Ordering::Acquire) != 0 {
-          let i = lock(&shard.5);
-          collect_active_list_into(out, &i.0, i.1[1], LIST_ACTIVE, false);
+      Self::collect_jobs(&s, s.used_shards.load(Ordering::Acquire), s.sum_shards(|sh| sh.sync.active_count.load(Ordering::Acquire)), |shard, out| {
+        if shard.sync.has_pending_evictions.load(Ordering::Acquire) {
+          shard.run_drained(Some(&s), |_, i| (collect_active_list_into(out, &i.slots, i.active_head, LIST_ACTIVE, false), None, None, false));
+        } else if shard.sync.live_count.load(Ordering::Acquire) != 0 {
+          let i = lock(&shard.inner);
+          collect_active_list_into(out, &i.slots, i.active_head, LIST_ACTIVE, false);
         }
       })
     })
   }
   pub fn jobs_in(&self, ctx: &Context) -> Vec<TimerHandle> {
     current_scheduler().map_or_else(Vec::new, |s| {
-      let (used, fk) = (s.3.load(Ordering::Acquire), fiber_key_of(ctx.fiber(), ctx));
-      let mask = if used.is_power_of_two() { used } else { lock(&s.4.5).get(&fk).map_or(0, |m| m.0.load(Ordering::Acquire)) & used };
+      let (used, fk) = (s.used_shards.load(Ordering::Acquire), fiber_key_of(ctx.fiber(), ctx));
+      let mask = if used.is_power_of_two() { used } else { lock(&s.sync.fiber_meta).get(&fk).map_or(0, |m| m.shard_mask.load(Ordering::Acquire)) & used };
       Self::collect_jobs(&s, mask, 0, |shard, out| {
-        if shard.4.2[1].load(Ordering::Acquire) != 0 {
-          let i = lock(&shard.5);
-          if let Some(&(h, len, _)) = i.5.get(&fk) {
-            out.reserve(len);
-            collect_active_list_into(out, &i.0, h, LIST_FIBER, true);
+        if shard.sync.live_count.load(Ordering::Acquire) != 0 {
+          let i = lock(&shard.inner);
+          if let Some(list) = i.by_fiber.get(&fk) {
+            out.reserve(list.len);
+            collect_active_list_into(out, &i.slots, list.head, LIST_FIBER, true);
           }
         }
       })
@@ -322,12 +360,12 @@ impl TimerService {
   }
   pub fn jobs_in_group(&self, group: &str) -> Vec<TimerHandle> {
     current_scheduler().map_or_else(Vec::new, |s| {
-      Self::collect_jobs(&s, s.3.load(Ordering::Acquire), 0, |shard, out| {
-        if shard.4.2[2].load(Ordering::Acquire) != 0 {
-          let i = lock(&shard.5);
-          if let Some(&(h, len)) = i.7.get(group) {
-            out.reserve(len);
-            collect_active_list_into(out, &i.0, h, LIST_GROUP, false);
+      Self::collect_jobs(&s, s.used_shards.load(Ordering::Acquire), 0, |shard, out| {
+        if shard.sync.group_count.load(Ordering::Acquire) != 0 {
+          let i = lock(&shard.inner);
+          if let Some(list) = i.by_group.get(group) {
+            out.reserve(list.len);
+            collect_active_list_into(out, &i.slots, list.head, LIST_GROUP, false);
           }
         }
       })

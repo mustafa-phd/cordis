@@ -1,24 +1,11 @@
-#![forbid(unsafe_code)]
-#![cfg(not(target_arch = "wasm32"))]
-
-use cordis_core::{Context, EffectOutput, Inject};
+use crate::common::{recv_msg as recv_signal, spawn_child_ctx, wait_notified};
+use cordis_core::Context;
 use cordis_timer::{CronSchedule, DrainOutcome, JobOptions, OverlapPolicy, TimerHandle, TimerSchedule, TimerService};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::runtime::{Handle, RuntimeMetrics};
 use tokio::sync::{Notify, mpsc};
-
-#[path = "../../../tests/common_async.rs"]
-mod common_async;
-
-async fn wait_notified(notify: &Notify, what: &str) {
-  common_async::timed(notify.notified(), &format!("timed out waiting for {what}")).await;
-}
-
-async fn recv_signal<T>(rx: &mut mpsc::UnboundedReceiver<T>, what: &str) -> T {
-  common_async::timed(rx.recv(), &format!("timed out waiting for {what}")).await.unwrap_or_else(|| panic!("{what} channel closed"))
-}
 
 async fn wait_for_alive_tasks(metrics: &RuntimeMetrics, expected: usize, what: &str) {
   tokio::time::timeout(Duration::from_secs(5), async {
@@ -28,20 +15,6 @@ async fn wait_for_alive_tasks(metrics: &RuntimeMetrics, expected: usize, what: &
   })
   .await
   .unwrap_or_else(|_| panic!("timed out waiting for {what}: expected {expected} alive tasks, got {}", metrics.num_alive_tasks()));
-}
-
-async fn spawn_child_ctx(root: &Context) -> (cordis_core::Fiber, Context) {
-  let slot = Arc::new(Mutex::new(None::<Context>));
-  let s = Arc::clone(&slot);
-  let child = root
-    .inject(Inject::default(), move |ctx| {
-      *s.lock().unwrap() = Some(ctx);
-      Ok(EffectOutput::None)
-    })
-    .unwrap();
-  child.await_active().await.unwrap();
-  let ctx = slot.lock().unwrap().clone().unwrap();
-  (child, ctx)
 }
 
 #[tokio::test(start_paused = true)]

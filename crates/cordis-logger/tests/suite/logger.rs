@@ -1,9 +1,3 @@
-#![forbid(unsafe_code)]
-
-#[cfg(not(target_arch = "wasm32"))]
-#[path = "../../../tests/common_temp_dir.rs"]
-mod common_temp_dir;
-
 use std::collections::{BTreeMap, HashMap};
 #[cfg(all(not(target_arch = "wasm32"), unix))]
 use std::os::unix::fs::symlink;
@@ -30,67 +24,14 @@ use cordis_logger::{
   MAX_TLS_POOL_BINDING_ENTRIES, Message, OutputFormat, PostcardDecodeError, RotationPolicy, Span, SpanContext, SpanEvents, TRACE_FLAG_SAMPLED, TimestampFormat, encode_record, encode_record_into,
 };
 
+#[cfg(all(not(target_arch = "wasm32"), target_os = "linux"))]
+use crate::common::has_worker_thread;
+use crate::common::{RecordingExporter, make_msg, msg_full, rec, service_clean};
 #[cfg(not(target_arch = "wasm32"))]
-use common_temp_dir::TempDir;
+use crate::common::{block_cfg, read_lines};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::common_temp_dir::TempDir;
 
-struct RecordingExporter {
-  config: ExporterConfig,
-  records: Mutex<Vec<Arc<Message>>>,
-  fail: AtomicBool,
-}
-impl RecordingExporter {
-  fn new(config: ExporterConfig) -> Self {
-    Self { config, records: Mutex::new(Vec::new()), fail: AtomicBool::new(false) }
-  }
-  fn snapshot(&self) -> Vec<Arc<Message>> {
-    self.records.lock().unwrap().clone()
-  }
-  fn len(&self) -> usize {
-    self.records.lock().unwrap().len()
-  }
-  fn error_reports(&self) -> usize {
-    self.records.lock().unwrap().iter().filter(|m| m.name.as_ref() == "logger" && m.kind == LoggerType::Error).count()
-  }
-}
-impl Exporter for RecordingExporter {
-  fn config(&self) -> ExporterConfig {
-    self.config.clone()
-  }
-  fn export(&self, msg: &Message) -> Result<(), String> {
-    if self.fail.load(Ordering::Acquire) {
-      return Err("sink unavailable".into());
-    }
-    self.records.lock().unwrap().push(Arc::new(msg.clone()));
-    Ok(())
-  }
-  fn export_shared(&self, msg: &Arc<Message>) -> Result<(), String> {
-    if self.fail.load(Ordering::Acquire) {
-      return Err("sink unavailable".into());
-    }
-    self.records.lock().unwrap().push(Arc::clone(msg));
-    Ok(())
-  }
-}
-
-fn rec(level: LoggerLevel) -> Arc<RecordingExporter> {
-  Arc::new(RecordingExporter::new(ExporterConfig::new().with_default_level(level.as_u8())))
-}
-fn service_clean() -> LoggerService {
-  let svc = LoggerService::new();
-  if let Some(id) = svc.console_exporter_id() {
-    svc.remove_exporter(id);
-  }
-  svc.refresh_env_log_filter_from(|_| None);
-  svc.set_buffer_capacity(0);
-  svc
-}
-fn msg_full(sn: u64, ts: u64, name: &str, kind: LoggerType, args: Vec<LogValue>, bindings: Bindings) -> Message {
-  let level = [LoggerLevel::Error, LoggerLevel::Warn, LoggerLevel::Info, LoggerLevel::Debug, LoggerLevel::Trace][kind as usize].as_u8();
-  Message { sn, ts, name: Arc::from(name), kind, level, args, bindings, trace_id: None, span_id: None, parent_span_id: None, trace_flags: 0, span_name: None, tracestate: None }
-}
-fn make_msg(sn: u64, ts: u64, name: &str, kind: LoggerType, text: &str) -> Message {
-  msg_full(sn, ts, name, kind, vec![LogValue::from(text)], Bindings::default())
-}
 fn fo(format: OutputFormat, timestamps: bool, timestamp_format: TimestampFormat, ansi: bool) -> FormatOptions {
   FormatOptions { format, timestamps, timestamp_format, ansi, span_list: true }
 }
@@ -155,15 +96,6 @@ impl Exporter for GatedFailExporter {
   }
 }
 
-#[cfg(all(not(target_arch = "wasm32"), target_os = "linux"))]
-fn has_worker_thread(pred: impl Fn(&str) -> bool) -> bool {
-  std::fs::read_dir("/proc/self/task").unwrap().flatten().filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok()).any(|name| pred(name.trim()))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn block_cfg() -> ExporterConfig {
-  ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Block)
-}
 #[cfg(not(target_arch = "wasm32"))]
 fn lossy_cfg(cap: usize, max_bytes: usize) -> ExporterConfig {
   ExporterConfig::new().with_timestamps(false).with_queue_capacity(cap).with_queue_max_bytes(max_bytes).with_backpressure(BackpressureMode::Lossy)
@@ -175,10 +107,6 @@ fn file_exp(path: &Path, cfg: ExporterConfig, rot: RotationPolicy, max_files: Op
     fc = fc.with_max_files(max_files);
   }
   FileExporter::new(fc).unwrap()
-}
-#[cfg(not(target_arch = "wasm32"))]
-fn read_lines(path: &Path) -> Vec<String> {
-  std::fs::read_to_string(path).unwrap().lines().map(str::to_owned).collect()
 }
 #[cfg(not(target_arch = "wasm32"))]
 fn all_log_lines(dir: &Path, active: &Path, prefix: &str) -> Vec<String> {
@@ -246,8 +174,9 @@ fn parse_two_usize(path: &Path) -> (usize, usize) {
 #[cfg(not(target_arch = "wasm32"))]
 fn run_child_test_with_env(test_name: &str, env_key: &str, extra_env: &[(&str, &std::ffi::OsStr)], timeout: Duration) -> std::process::Output {
   let exe = std::env::current_exe().unwrap();
+  let full_name = if test_name.contains("::") { test_name.to_owned() } else { format!("logger::{test_name}") };
   let mut cmd = Command::new(exe);
-  cmd.args(["--exact", test_name, "--nocapture", "--test-threads=1"]).env(env_key, "1");
+  cmd.args(["--exact", &full_name, "--nocapture", "--test-threads=1"]).env(env_key, "1");
   for &(k, v) in extra_env {
     cmd.env(k, v);
   }
@@ -2799,7 +2728,7 @@ fn file_exporter_retries_pruning_after_transient_permission_error_and_handles_no
   if std::fs::metadata(dir.path()).unwrap().uid() == 0 && std::env::var_os("CORDIS_LOGGER_PRUNE_DROPPED_UID").is_none() {
     drop(dir);
     let output = Command::new(std::env::current_exe().unwrap())
-      .args(["--exact", "file_exporter_retries_pruning_after_transient_permission_error_and_handles_not_found", "--nocapture"])
+      .args(["--exact", "logger::file_exporter_retries_pruning_after_transient_permission_error_and_handles_not_found", "--nocapture"])
       .env("CORDIS_LOGGER_PRUNE_DROPPED_UID", "1")
       .uid(65534)
       .gid(65534)
@@ -2884,7 +2813,7 @@ fn console_stream_routing_split_and_stderr_in_subprocess() {
 
   let out_e = run_child_test_with_env("console_stream_routing_split_and_stderr_in_subprocess", CHILD_ENV, &[(MODE_ENV, std::ffi::OsStr::new("stderr"))], Duration::from_secs(15));
   let (stdout_s, stderr_s) = (String::from_utf8(out_e.stdout).unwrap(), String::from_utf8(out_e.stderr).unwrap());
-  assert!(stdout_s.strip_prefix("\nrunning 1 test\ntest console_stream_routing_split_and_stderr_in_subprocess ... ").unwrap().is_empty());
+  assert!(stdout_s.strip_prefix("\nrunning 1 test\ntest logger::console_stream_routing_split_and_stderr_in_subprocess ... ").unwrap().is_empty());
   for (b, l) in [("[T]", "trace"), ("[D]", "debug"), ("[I]", "info"), ("[W]", "warn"), ("[E]", "error")] {
     for pfx in ["shared-stderr", "dedicated-stderr"] {
       assert!(stderr_s.lines().any(|x| x == format!("{b} cs {pfx}-{l}")));
@@ -2961,7 +2890,7 @@ fn shared_console_shutdown_wakes_blocked_writers_under_full_stdio_queue_in_subpr
   }
 
   let mut child = Command::new(std::env::current_exe().unwrap())
-    .args(["--exact", "shared_console_shutdown_wakes_blocked_writers_under_full_stdio_queue_in_subprocess", "--nocapture", "--test-threads=1"])
+    .args(["--exact", "logger::shared_console_shutdown_wakes_blocked_writers_under_full_stdio_queue_in_subprocess", "--nocapture", "--test-threads=1"])
     .env(CHILD_ENV, "1")
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
@@ -3077,7 +3006,7 @@ fn shared_console_multi_exporter_error_slot_propagation_and_cleanup_in_subproces
   let result_path = dir.path().join("result.txt");
   let exe = std::env::current_exe().unwrap();
   let mut child = Command::new(exe)
-    .args(["--exact", "shared_console_multi_exporter_error_slot_propagation_and_cleanup_in_subprocess", "--nocapture", "--test-threads=1"])
+    .args(["--exact", "logger::shared_console_multi_exporter_error_slot_propagation_and_cleanup_in_subprocess", "--nocapture", "--test-threads=1"])
     .env(CHILD_ENV, "1")
     .env(RESULT_ENV, &result_path)
     .stdin(Stdio::piped())

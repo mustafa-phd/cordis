@@ -1,6 +1,4 @@
-#![forbid(unsafe_code)]
-#![cfg(not(target_arch = "wasm32"))]
-
+use crate::common::{ms, recv_msg, wait_notified};
 use cordis_core::Context;
 use cordis_timer::{
   DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DrainOutcome, FailurePolicy, JobContext, JobOptions, OverlapPolicy, ScheduleError, TimerFailedEvent, TimerRemovalReason,
@@ -10,21 +8,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
-
-#[path = "../../../tests/common_async.rs"]
-mod common_async;
-
-fn ms(v: u64) -> Duration {
-  Duration::from_millis(v)
-}
-
-async fn recv_msg<T>(rx: &mut mpsc::UnboundedReceiver<T>, msg: &str) -> T {
-  common_async::timed(rx.recv(), &format!("timed out: {msg}")).await.unwrap_or_else(|| panic!("channel closed: {msg}"))
-}
-
-async fn wait_notified(notify: &Notify, msg: &str) {
-  common_async::timed(notify.notified(), &format!("timed out: {msg}")).await;
-}
 
 #[tokio::test(start_paused = true)]
 async fn rejects_zero_concurrency_and_pending_trigger_limits() {

@@ -36,56 +36,97 @@ pub(super) async fn wait_until(notify: &Notify, mut cond: impl FnMut() -> bool) 
     notified.await;
   }
 }
+
 #[derive(Debug)]
-struct JobContextInner(u64, Option<Arc<str>>, u64, i64, i64, bool, Option<Instant>, AtomicBool, Notify);
+struct JobContextInner {
+  job_id: u64,
+  name: Option<Arc<str>>,
+  run_number: u64,
+  scheduled_fire_time_ms: i64,
+  fire_time_ms: i64,
+  is_manual_trigger: bool,
+  deadline: Option<Instant>,
+  cancelled: AtomicBool,
+  cancel_notify: Notify,
+}
+
 /// Execution context passed to context-aware scheduled timer jobs.
 #[derive(Debug, Clone)]
 pub struct JobContext(Arc<JobContextInner>);
+
 macro_rules! field_getters {
   ($($vis:vis $fn_name:ident -> $ty:ty : |$s:ident| $body:expr),* $(,)?) => {
     $(#[inline] $vis fn $fn_name(&self) -> $ty { let $s = self; $body })*
   };
 }
+
 impl JobContext {
   pub(super) fn new(s: &JobState, run_number: u64, scheduled_ms: i64, fire_ms: i64, manual: bool, deadline: Option<Instant>) -> Self {
-    Self(Arc::new(JobContextInner(s.0, s.name_arc(), run_number, scheduled_ms, fire_ms, manual, deadline, AtomicBool::new(false), Notify::new())))
+    Self(Arc::new(JobContextInner {
+      job_id: s.id,
+      name: s.name_arc(),
+      run_number,
+      scheduled_fire_time_ms: scheduled_ms,
+      fire_time_ms: fire_ms,
+      is_manual_trigger: manual,
+      deadline,
+      cancelled: AtomicBool::new(false),
+      cancel_notify: Notify::new(),
+    }))
   }
   pub(super) fn cancel(&self) {
-    (!self.0.7.swap(true, Ordering::AcqRel)).then(|| self.0.8.notify_waiters());
+    (!self.0.cancelled.swap(true, Ordering::AcqRel)).then(|| self.0.cancel_notify.notify_waiters());
   }
   field_getters!(
-    pub job_id -> u64: |s| s.0.0,
-    pub run_number -> u64: |s| s.0.2,
-    pub scheduled_fire_time_ms -> i64: |s| s.0.3,
-    pub fire_time_ms -> i64: |s| s.0.4,
-    pub is_manual_trigger -> bool: |s| s.0.5,
-    pub deadline -> Option<Instant>: |s| s.0.6,
-    pub name -> Option<&str>: |s| s.0.1.as_deref(),
-    pub is_cancelled -> bool: |s| s.0.7.load(Ordering::Acquire),
+    pub job_id -> u64: |s| s.0.job_id,
+    pub run_number -> u64: |s| s.0.run_number,
+    pub scheduled_fire_time_ms -> i64: |s| s.0.scheduled_fire_time_ms,
+    pub fire_time_ms -> i64: |s| s.0.fire_time_ms,
+    pub is_manual_trigger -> bool: |s| s.0.is_manual_trigger,
+    pub deadline -> Option<Instant>: |s| s.0.deadline,
+    pub name -> Option<&str>: |s| s.0.name.as_deref(),
+    pub is_cancelled -> bool: |s| s.0.cancelled.load(Ordering::Acquire),
   );
   pub async fn cancelled(&self) {
-    wait_until(&self.0.8, || self.is_cancelled()).await;
+    wait_until(&self.0.cancel_notify, || self.is_cancelled()).await;
   }
 }
-pub(super) struct VirtualClock(pub(super) Instant, pub(super) std::time::Instant, pub(super) i64, pub(super) AtomicI64, pub(super) AtomicU64);
+
+pub(super) struct VirtualClock {
+  pub(super) origin_tokio: Instant,
+  pub(super) origin_std: std::time::Instant,
+  pub(super) origin_epoch_ms: i64,
+  pub(super) drift_ms: AtomicI64,
+  pub(super) last_sync_tokio_ms: AtomicU64,
+}
+
 impl VirtualClock {
+  pub(super) fn new() -> Self {
+    Self {
+      origin_tokio: Instant::now(),
+      origin_std: std::time::Instant::now(),
+      origin_epoch_ms: cordis_core::now_epoch_ms() as i64,
+      drift_ms: AtomicI64::new(0),
+      last_sync_tokio_ms: AtomicU64::new(0),
+    }
+  }
   #[inline]
   pub(super) fn now_ms_at(&self, now: Instant) -> i64 {
     self.now_ms_impl(now, false).0
   }
   pub(super) fn now_ms_impl(&self, now: Instant, force: bool) -> (i64, i64) {
-    let d = now.saturating_duration_since(self.0);
+    let d = now.saturating_duration_since(self.origin_tokio);
     let tokio_ms = d.as_secs().saturating_mul(1_000).saturating_add(u64::from(d.subsec_nanos().div_ceil(1_000_000)));
-    let prev = self.3.load(Ordering::Acquire);
+    let prev = self.drift_ms.load(Ordering::Acquire);
     let drift = if force || {
-      let last = self.4.load(Ordering::Relaxed);
-      tokio_ms.saturating_sub(last) >= 1_000 && self.4.compare_exchange(last, tokio_ms, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+      let last = self.last_sync_tokio_ms.load(Ordering::Relaxed);
+      tokio_ms.saturating_sub(last) >= 1_000 && self.last_sync_tokio_ms.compare_exchange(last, tokio_ms, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     } {
-      force.then(|| self.4.store(tokio_ms, Ordering::Relaxed));
+      force.then(|| self.last_sync_tokio_ms.store(tokio_ms, Ordering::Relaxed));
       let sys_ms = cordis_core::now_epoch_ms() as i64;
-      let measured = sys_ms.saturating_sub(self.2).saturating_sub(i64::try_from(self.1.elapsed().as_millis()).unwrap_or(i64::MAX));
+      let measured = sys_ms.saturating_sub(self.origin_epoch_ms).saturating_sub(i64::try_from(self.origin_std.elapsed().as_millis()).unwrap_or(i64::MAX));
       if measured.saturating_sub(prev).abs() >= 50 {
-        self.3.store(measured, Ordering::Release);
+        self.drift_ms.store(measured, Ordering::Release);
         measured
       } else {
         prev
@@ -93,21 +134,61 @@ impl VirtualClock {
     } else {
       prev
     };
-    (self.2.saturating_add(i64::try_from(tokio_ms).unwrap_or(i64::MAX)).saturating_add(drift), drift)
+    (self.origin_epoch_ms.saturating_add(i64::try_from(tokio_ms).unwrap_or(i64::MAX)).saturating_add(drift), drift)
   }
 }
+
 #[derive(Debug)]
-pub(super) struct JobExtra(pub(super) Option<Arc<str>>, pub(super) Option<Arc<str>>, pub(super) JobOptions, pub(super) AtomicUsize);
+pub(super) struct JobExtra {
+  pub(super) name: Option<Arc<str>>,
+  pub(super) group: Option<Arc<str>>,
+  pub(super) options: JobOptions,
+  pub(super) allow_all_active: AtomicUsize,
+}
+
+pub(super) struct ActiveCancelInner {
+  pub(super) preempted: AtomicBool,
+  pub(super) finished: AtomicBool,
+  pub(super) preempt_notify: Notify,
+  pub(super) finish_notify: Notify,
+}
+
 #[derive(Clone)]
-pub(super) struct ActiveCancelHandle(pub(super) u64, pub(super) Arc<([AtomicBool; 2], [Notify; 2])>);
+pub(super) struct ActiveCancelHandle {
+  pub(super) run_gen: u64,
+  pub(super) inner: Arc<ActiveCancelInner>,
+}
+
 impl ActiveCancelHandle {
   pub(super) fn new(run_gen: u64) -> Self {
-    Self(run_gen, Arc::new(([AtomicBool::new(false), AtomicBool::new(false)], [Notify::new(), Notify::new()])))
+    Self { run_gen, inner: Arc::new(ActiveCancelInner { preempted: AtomicBool::new(false), finished: AtomicBool::new(false), preempt_notify: Notify::new(), finish_notify: Notify::new() }) }
   }
-  pub(super) fn signal(&self, idx: usize) {
-    (!self.1.0[idx].swap(true, Ordering::AcqRel)).then(|| self.1.1[idx].notify_waiters());
+  #[inline]
+  pub(super) fn signal_preempt(&self) {
+    (!self.inner.preempted.swap(true, Ordering::AcqRel)).then(|| self.inner.preempt_notify.notify_waiters());
+  }
+  #[inline]
+  pub(super) fn signal_finished(&self) {
+    (!self.inner.finished.swap(true, Ordering::AcqRel)).then(|| self.inner.finish_notify.notify_waiters());
+  }
+  #[inline]
+  pub(super) fn is_preempted(&self) -> bool {
+    self.inner.preempted.load(Ordering::Acquire)
+  }
+  #[inline]
+  pub(super) fn is_finished(&self) -> bool {
+    self.inner.finished.load(Ordering::Acquire)
+  }
+  #[inline]
+  pub(super) fn preempt_notify(&self) -> &Notify {
+    &self.inner.preempt_notify
+  }
+  #[inline]
+  pub(super) fn finish_notify(&self) -> &Notify {
+    &self.inner.finish_notify
   }
 }
+
 #[inline]
 pub(super) fn try_acquire_allow_all(counter: &AtomicUsize, max: usize) -> bool {
   counter.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| (cur < max).then_some(cur + 1)).is_ok()
@@ -116,22 +197,32 @@ pub(super) fn try_acquire_allow_all(counter: &AtomicUsize, max: usize) -> bool {
 pub(super) fn release_allow_all_counter(counter: &AtomicUsize) -> usize {
   counter.fetch_sub(1, Ordering::SeqCst)
 }
+
 #[derive(Debug)]
-pub(super) struct JobState(
-  pub(super) u64,
-  pub(super) FiberKey,
-  pub(super) Option<Box<JobExtra>>,
-  pub(super) [AtomicU8; 3],
-  pub(super) [AtomicI64; 4],
-  pub(super) [AtomicU64; 4],
-  pub(super) OnceLock<Box<Notify>>,
-  pub(super) AbortSignal,
-  pub(super) Weak<Shard>,
-);
+pub(super) struct JobState {
+  pub(super) id: u64,
+  pub(super) fiber_key: FiberKey,
+  pub(super) extra: Option<Box<JobExtra>>,
+  pub(super) kind: AtomicU8,
+  pub(super) flags: AtomicU8,
+  pub(super) removal_reason: AtomicU8,
+  pub(super) next_run_ms: AtomicI64,
+  pub(super) previous_run_ms: AtomicI64,
+  pub(super) last_error_at_ms: AtomicI64,
+  pub(super) last_run_duration_ms: AtomicI64,
+  pub(super) runs: AtomicU64,
+  pub(super) error_count: AtomicU64,
+  pub(super) consecutive_failures: AtomicU64,
+  pub(super) interrupt_gen: AtomicU64,
+  pub(super) cancel_notify: OnceLock<Box<Notify>>,
+  pub(super) signal: AbortSignal,
+  pub(super) shard: Weak<Shard>,
+}
+
 impl JobState {
   #[inline]
   pub(super) fn allow_all_active(&self) -> Option<&AtomicUsize> {
-    self.2.as_deref().map(|e| &e.3)
+    self.extra.as_deref().map(|e| &e.allow_all_active)
   }
   #[inline]
   pub(super) fn is_running(&self) -> bool {
@@ -140,40 +231,40 @@ impl JobState {
   pub(super) fn wake_cancel_waiters(&self, prev: u8) {
     if prev & FLAG_RUNNING != 0 || (self.overlap_policy() == OverlapPolicy::AllowAll && self.allow_all_active().is_some_and(|c| c.load(Ordering::Acquire) > 0)) {
       fence(Ordering::SeqCst);
-      self.6.get().inspect(|n| n.notify_waiters());
+      self.cancel_notify.get().inspect(|n| n.notify_waiters());
     }
   }
   #[inline]
   pub(super) fn interrupt_gen(&self) -> u64 {
-    self.5[3].load(Ordering::Acquire)
+    self.interrupt_gen.load(Ordering::Acquire)
   }
   pub(super) fn interrupt(&self) -> bool {
     ret_if!(!self.is_active() || !self.is_running(), false);
-    self.5[3].fetch_add(1, Ordering::AcqRel);
+    self.interrupt_gen.fetch_add(1, Ordering::AcqRel);
     fence(Ordering::SeqCst);
-    self.6.get().inspect(|n| n.notify_waiters());
+    self.cancel_notify.get().inspect(|n| n.notify_waiters());
     true
   }
   fn uncount_if_needed(&self, prev: u8, shard: Option<&Shard>) {
     ret_if!(prev & FLAG_COUNTED == 0);
-    let _ = shard.map(|s| s.4.2[0].fetch_sub(1, Ordering::AcqRel)).or_else(|| self.8.upgrade().map(|s| s.4.2[0].fetch_sub(1, Ordering::AcqRel)));
+    let _ = shard.map(|s| s.sync.active_count.fetch_sub(1, Ordering::AcqRel)).or_else(|| self.shard.upgrade().map(|s| s.sync.active_count.fetch_sub(1, Ordering::AcqRel)));
   }
   pub(super) fn transition_flags(&self, set_mask: u8, clear_mask: u8) -> u8 {
-    self.3[1].try_update(Ordering::AcqRel, Ordering::Acquire, |c| Some((c | set_mask) & !clear_mask).filter(|&n| n != c)).unwrap_or_else(|c| c)
+    self.flags.try_update(Ordering::AcqRel, Ordering::Acquire, |c| Some((c | set_mask) & !clear_mask).filter(|&n| n != c)).unwrap_or_else(|c| c)
   }
   field_getters!(
-    pub(super) name -> Option<&str>: |s| s.2.as_deref().and_then(|e| e.0.as_deref()),
-    pub(super) group -> Option<&str>: |s| s.2.as_deref().and_then(|e| e.1.as_deref()),
-    pub(super) name_arc -> Option<Arc<str>>: |s| s.2.as_deref().and_then(|e| e.0.clone()),
-    pub(super) group_arc -> Option<Arc<str>>: |s| s.2.as_deref().and_then(|e| e.1.clone()),
-    pub(super) opts -> Option<&JobOptions>: |s| s.2.as_deref().map(|e| &e.2),
+    pub(super) name -> Option<&str>: |s| s.extra.as_deref().and_then(|e| e.name.as_deref()),
+    pub(super) group -> Option<&str>: |s| s.extra.as_deref().and_then(|e| e.group.as_deref()),
+    pub(super) name_arc -> Option<Arc<str>>: |s| s.extra.as_deref().and_then(|e| e.name.clone()),
+    pub(super) group_arc -> Option<Arc<str>>: |s| s.extra.as_deref().and_then(|e| e.group.clone()),
+    pub(super) opts -> Option<&JobOptions>: |s| s.extra.as_deref().map(|e| &e.options),
     pub(super) exclusion_calendar -> Option<&ExclusionCalendar>: |s| s.opts().and_then(|o| o.exclusion_calendar.as_deref()),
     pub(super) overlap_policy -> OverlapPolicy: |s| s.opts().and_then(|o| o.overlap).unwrap_or_default(),
-    pub(super) kind -> TimerKind: |s| [TimerKind::After, TimerKind::Every, TimerKind::Cron, TimerKind::At][s.3[0].load(Ordering::Acquire).min(3) as usize],
+    pub(super) kind -> TimerKind: |s| [TimerKind::After, TimerKind::Every, TimerKind::Cron, TimerKind::At][s.kind.load(Ordering::Acquire).min(3) as usize],
     pub(super) has_reached_max_runs -> bool: |s| s.opts().and_then(|o| o.max_runs).is_some_and(|max| s.runs() >= max),
-    pub(super) is_active -> bool: |s| !s.has_flag(FLAG_CANCELLED | FLAG_FINISHED) && !s.7.is_aborted(),
+    pub(super) is_active -> bool: |s| !s.has_flag(FLAG_CANCELLED | FLAG_FINISHED) && !s.signal.is_aborted(),
     pub(super) is_paused -> bool: |s| s.has_flag(FLAG_PAUSED) && s.is_active(),
-    pub(super) runs -> u64: |s| s.5[0].load(Ordering::Acquire),
+    pub(super) runs -> u64: |s| s.runs.load(Ordering::Acquire),
     pub(super) cancel_grace_period -> Option<Duration>: |s| s.opts().and_then(|o| o.cancel_grace_period),
     pub(super) max_concurrent_runs -> usize: |s| s.opts().and_then(|o| o.max_concurrent_runs).unwrap_or(DEFAULT_MAX_CONCURRENT_RUNS),
     pub(super) max_pending_triggers -> u32: |s| s.opts().and_then(|o| o.max_pending_triggers).unwrap_or(DEFAULT_MAX_PENDING_TRIGGERS),
@@ -186,7 +277,7 @@ impl JobState {
   }
   #[inline]
   pub(super) fn has_flag(&self, mask: u8) -> bool {
-    self.3[1].load(Ordering::Acquire) & mask != 0
+    self.flags.load(Ordering::Acquire) & mask != 0
   }
   #[inline]
   pub(super) fn defers_schedule_while_running(&self, flags: u8) -> bool {
@@ -194,53 +285,55 @@ impl JobState {
   }
   #[inline]
   pub(super) fn set_removal_reason(&self, reason: TimerRemovalReason) {
-    let _ = self.3[2].compare_exchange(0, reason as u8, Ordering::AcqRel, Ordering::Acquire);
+    let _ = self.removal_reason.compare_exchange(0, reason as u8, Ordering::AcqRel, Ordering::Acquire);
   }
   #[inline]
   pub(super) fn suppress_removal_event(&self) {
-    self.3[1].fetch_or(FLAG_REMOVAL_EMITTED, Ordering::AcqRel);
+    self.flags.fetch_or(FLAG_REMOVAL_EMITTED, Ordering::AcqRel);
   }
   #[inline]
   pub(super) fn set_next_run_ms(&self, ts: Option<i64>) {
-    self.4[0].store(ts.unwrap_or(NONE_TS), Ordering::Release);
+    self.next_run_ms.store(ts.unwrap_or(NONE_TS), Ordering::Release);
   }
   #[inline]
   pub(super) fn is_cancelled(&self) -> bool {
-    let f = self.3[1].load(Ordering::Acquire);
-    (f & FLAG_CANCELLED != 0) || (f & FLAG_FINISHED == 0 && self.7.is_aborted())
+    let f = self.flags.load(Ordering::Acquire);
+    (f & FLAG_CANCELLED != 0) || (f & FLAG_FINISHED == 0 && self.signal.is_aborted())
   }
   #[inline]
   fn next_run_ms(&self) -> Option<i64> {
     (self.is_active() && !self.is_paused() && !self.has_flag(FLAG_STOPPED) && !self.has_reached_max_runs())
-      .then(|| self.4[0].load(Ordering::Acquire))
+      .then(|| self.next_run_ms.load(Ordering::Acquire))
       .filter(|&ts| ts != NONE_TS && self.is_within_end_at(ts))
   }
   #[inline]
   pub(super) fn record_run(&self, ts_ms: i64) -> u64 {
-    self.4[1].store(ts_ms, Ordering::Release);
-    let next = self.5[0].load(Ordering::Relaxed).wrapping_add(1);
-    self.5[0].store(next, Ordering::Release);
+    self.previous_run_ms.store(ts_ms, Ordering::Release);
+    let next = self.runs.load(Ordering::Relaxed).wrapping_add(1);
+    self.runs.store(next, Ordering::Release);
     next
   }
   pub(super) fn finish_oneshot(&self, completed_normally: bool, shard: &Shard, sched: &Scheduler) -> bool {
     let prev = self.transition_flags(if completed_normally { FLAG_FINISHED } else { FLAG_FINISHED | FLAG_CANCELLED }, FLAG_RUNNING | FLAG_COUNTED);
     self.uncount_if_needed(prev, Some(shard));
-    (prev & FLAG_RUNNING != 0 && sched.4.2[0].fetch_sub(1, Ordering::AcqRel) == 1).then(|| sched.4.0.notify_waiters());
+    (prev & FLAG_RUNNING != 0 && sched.sync.running_count.fetch_sub(1, Ordering::AcqRel) == 1).then(|| sched.sync.idle_notify.notify_waiters());
     (!completed_normally && prev & FLAG_CANCELLED == 0).then(|| self.wake_cancel_waiters(prev));
     prev & FLAG_EVICTED != 0
   }
   pub(super) fn mark_terminal(&self, set_mask: u8, shard: Option<&Shard>) -> (bool, bool) {
     let prev = self.transition_flags(set_mask, FLAG_COUNTED);
-    self.4[0].store(NONE_TS, Ordering::Release);
+    self.next_run_ms.store(NONE_TS, Ordering::Release);
     self.uncount_if_needed(prev, shard);
     let newly_cancelled = set_mask & FLAG_CANCELLED != 0 && prev & FLAG_CANCELLED == 0;
     newly_cancelled.then(|| self.wake_cancel_waiters(prev));
     (newly_cancelled, prev & FLAG_EVICTED != 0)
   }
 }
+
 /// Cancellable, controllable handle returned by timer scheduling methods.
 #[derive(Debug, Clone)]
 pub struct TimerHandle(pub(super) Option<Arc<JobState>>);
+
 macro_rules! timer_handle_opt_getters {
   ($( $(#[$meta:meta])* $fn_name:ident => $field:ident : $ty:ty ),* $(,)?) => {
     $(
@@ -251,6 +344,7 @@ macro_rules! timer_handle_opt_getters {
     )*
   };
 }
+
 impl TimerHandle {
   timer_handle_opt_getters!(
     max_runs => max_runs: u64,
@@ -275,7 +369,7 @@ impl TimerHandle {
     self.0.as_deref().and_then(JobState::opts).and_then(|o| o.timezone.clone())
   }
   field_getters!(
-    pub id -> u64: |h| h.0.as_deref().map_or(0, |s| s.0),
+    pub id -> u64: |h| h.0.as_deref().map_or(0, |s| s.id),
     pub exclusion_calendar -> Option<Arc<ExclusionCalendar>>: |h| h.0.as_deref().and_then(JobState::opts).and_then(|o| o.exclusion_calendar.clone()),
     pub name -> Option<&str>: |h| h.0.as_deref().and_then(JobState::name),
     pub group -> Option<&str>: |h| h.0.as_deref().and_then(JobState::group),
@@ -285,25 +379,25 @@ impl TimerHandle {
     pub is_paused -> bool: |h| h.0.as_deref().is_some_and(JobState::is_paused),
     pub is_running -> bool: |h| h.0.as_deref().is_some_and(JobState::is_running),
     pub next_run -> Option<i64>: |h| h.0.as_deref().and_then(JobState::next_run_ms),
-    pub previous_run -> Option<i64>: |h| h.0.as_deref().and_then(|s| load_ts(&s.4[1])),
+    pub previous_run -> Option<i64>: |h| h.0.as_deref().and_then(|s| load_ts(&s.previous_run_ms)),
     pub runs -> u64: |h| h.0.as_deref().map_or(0, JobState::runs),
-    pub error_count -> u64: |h| h.0.as_deref().map_or(0, |s| s.5[1].load(Ordering::Acquire)),
-    pub consecutive_failures -> u64: |h| h.0.as_deref().map_or(0, |s| s.5[2].load(Ordering::Acquire)),
+    pub error_count -> u64: |h| h.0.as_deref().map_or(0, |s| s.error_count.load(Ordering::Acquire)),
+    pub consecutive_failures -> u64: |h| h.0.as_deref().map_or(0, |s| s.consecutive_failures.load(Ordering::Acquire)),
   );
   pub fn last_error_at(&self) -> Option<i64> {
-    self.0.as_deref().and_then(|s| load_ts(&s.4[2]))
+    self.0.as_deref().and_then(|s| load_ts(&s.last_error_at_ms))
   }
   pub fn last_run_duration(&self) -> Option<Duration> {
-    self.0.as_deref().and_then(|s| load_ts(&s.4[3])).map(|ms| Duration::from_millis(ms as u64))
+    self.0.as_deref().and_then(|s| load_ts(&s.last_run_duration_ms)).map(|ms| Duration::from_millis(ms as u64))
   }
   pub fn pause(&self) -> bool {
-    self.0.as_deref().is_some_and(|s| s.8.upgrade().is_some_and(|sh| Shard::pause_job(&sh, s.0)))
+    self.0.as_deref().is_some_and(|s| s.shard.upgrade().is_some_and(|sh| Shard::pause_job(&sh, s.id)))
   }
   pub fn resume(&self) -> bool {
-    self.0.as_deref().is_some_and(|s| s.8.upgrade().is_some_and(|sh| Shard::resume_job(&sh, s.0)))
+    self.0.as_deref().is_some_and(|s| s.shard.upgrade().is_some_and(|sh| Shard::resume_job(&sh, s.id)))
   }
   pub fn trigger(&self) -> bool {
-    self.0.as_deref().is_some_and(|s| s.8.upgrade().is_some_and(|sh| Shard::trigger_job(&sh, s.0)))
+    self.0.as_deref().is_some_and(|s| s.shard.upgrade().is_some_and(|sh| Shard::trigger_job(&sh, s.id)))
   }
   /// Cooperatively interrupts any currently in-flight execution of this job without cancelling its future schedule.
   /// Returns `true` only if the job is active and currently running.
@@ -315,23 +409,23 @@ impl TimerHandle {
   }
   pub fn reschedule(&self, schedule: TimerSchedule) -> Result<(), ScheduleError> {
     let s = self.0.as_deref().ok_or(ScheduleError::UnsupportedReschedule)?;
-    s.8.upgrade().ok_or(ScheduleError::UnsupportedReschedule)?.reschedule_job(None, s.0, schedule, false).map(|_| ())
+    s.shard.upgrade().ok_or(ScheduleError::UnsupportedReschedule)?.reschedule_job(None, s.id, schedule, false).map(|_| ())
   }
   pub fn cancel(&self) {
     let Some(s) = self.0.as_deref() else { return };
     s.set_removal_reason(TimerRemovalReason::Cancelled);
-    let shard = (!s.has_flag(FLAG_EVICTED)).then(|| s.8.upgrade()).flatten();
+    let shard = (!s.has_flag(FLAG_EVICTED)).then(|| s.shard.upgrade()).flatten();
     let (changed, evicted) = s.mark_terminal(FLAG_CANCELLED, shard.as_deref());
-    (!evicted).then(|| shard.inspect(|sh| sh.remove_job_fast(s.0, changed)));
+    (!evicted).then(|| shard.inspect(|sh| sh.remove_job_fast(s.id, changed)));
   }
   pub fn next_runs(&self, count: usize) -> Vec<i64> {
     let Some(s) = self.0.as_deref().filter(|_| count > 0) else { return Vec::new() };
     let limit = s.opts().and_then(|o| o.max_runs).map_or(count, |max| usize::try_from(max.saturating_sub(s.runs())).map_or(count, |r| count.min(r)));
     let Some(mut cur) = (limit > 0).then(|| s.next_run_ms()).flatten() else { return Vec::new() };
     ret_if!(matches!(s.kind(), TimerKind::After | TimerKind::At) || limit == 1, vec![cur]);
-    let Some(shard) = s.8.upgrade() else { return Vec::new() };
-    let spec = match lock(&shard.5).get_by_id(s.0).map(|(_, j)| &j.2) {
-      Some(JobBody::Repeat(rb)) => rb.0.clone(),
+    let Some(shard) = s.shard.upgrade() else { return Vec::new() };
+    let spec = match lock(&shard.inner).get_by_id(s.id).map(|(_, j)| &j.body) {
+      Some(JobBody::Repeat(rb)) => rb.spec.clone(),
       Some(JobBody::After(..)) => return vec![cur],
       None => return Vec::new(),
     };

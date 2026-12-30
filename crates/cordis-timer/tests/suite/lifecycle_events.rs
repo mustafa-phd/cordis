@@ -1,28 +1,16 @@
-#![forbid(unsafe_code)]
-#![cfg(not(target_arch = "wasm32"))]
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cordis_core::{Context, CoreError, EffectOutput, EventOptions, Inject};
+use crate::common::{ms, spawn_child_ctx, wait_notified};
+use crate::common_async;
+use cordis_core::{Context, CoreError, EventOptions};
 use cordis_timer::{
   CronSchedule, DrainOutcome, FailurePolicy, JobContext, JobOptions, OverlapPolicy, ScheduleError, TimerCompletedEvent, TimerCompletedPayload, TimerFailedEvent, TimerFailedPayload,
   TimerFailureReason, TimerHandle, TimerKind, TimerRemovalReason, TimerRemovedEvent, TimerRemovedPayload, TimerSchedule, TimerService, TimerStartedEvent, TimerStartedPayload,
 };
 use tokio::sync::{Notify, mpsc};
-
-#[path = "../../../tests/common_async.rs"]
-mod common_async;
-
-fn ms(v: u64) -> Duration {
-  Duration::from_millis(v)
-}
-
-async fn wait_notified(notify: &Notify, what: &str) {
-  common_async::timed(notify.notified(), &format!("timed out waiting for: {what}")).await;
-}
 
 async fn recv_id(rx: &mut mpsc::UnboundedReceiver<u64>, target: u64, what: &str) {
   common_async::timed(
@@ -37,20 +25,6 @@ async fn recv_id(rx: &mut mpsc::UnboundedReceiver<u64>, target: u64, what: &str)
     &format!("timed out waiting for: {what}"),
   )
   .await;
-}
-
-async fn spawn_child_ctx(root: &Context) -> (cordis_core::Fiber, Context) {
-  let slot = Arc::new(Mutex::new(None::<Context>));
-  let s = Arc::clone(&slot);
-  let child = root
-    .inject(Inject::default(), move |ctx| {
-      *s.lock().unwrap() = Some(ctx);
-      Ok(EffectOutput::None)
-    })
-    .unwrap();
-  child.await_active().await.unwrap();
-  let ctx = slot.lock().unwrap().clone().unwrap();
-  (child, ctx)
 }
 
 #[tokio::test(start_paused = true)]

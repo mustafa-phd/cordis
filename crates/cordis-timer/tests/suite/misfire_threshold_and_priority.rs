@@ -1,6 +1,4 @@
-#![forbid(unsafe_code)]
-#![cfg(not(target_arch = "wasm32"))]
-
+use crate::common::{adv_ms, clock_now_ms, recv_msg as recv_tick, yield_until};
 use cordis_core::Context;
 use cordis_timer::{CronSchedule, DEFAULT_MISFIRE_THRESHOLD, DEFAULT_PRIORITY, ExclusionCalendar, JobOptions, MisfirePolicy, TimerHandle, TimerSchedule, TimerService};
 use std::sync::{
@@ -9,40 +7,6 @@ use std::sync::{
 };
 use std::time::Duration;
 use tokio::sync::mpsc;
-
-async fn adv_ms(ms: u64) {
-  tokio::time::advance(Duration::from_millis(ms)).await;
-  for _ in 0..8 {
-    tokio::task::yield_now().await;
-  }
-}
-
-async fn yield_until(mut cond: impl FnMut() -> bool, label: &str) {
-  for _ in 0..256 {
-    if cond() {
-      return;
-    }
-    tokio::task::yield_now().await;
-  }
-  panic!("timed out waiting for condition: {label}");
-}
-
-fn clock_now_ms(ctx: &Context, timer: &TimerService) -> i64 {
-  let probe = timer.after_in(ctx, Duration::ZERO, async {});
-  let now = probe.next_run().unwrap_or_else(|| cordis_core::now_epoch_ms() as i64);
-  probe.cancel();
-  now
-}
-
-async fn recv_tick<T>(rx: &mut mpsc::UnboundedReceiver<T>, label: &str) -> T {
-  for _ in 0..128 {
-    if let Ok(v) = rx.try_recv() {
-      return v;
-    }
-    tokio::task::yield_now().await;
-  }
-  panic!("timed out waiting for {label}");
-}
 
 #[tokio::test(start_paused = true)]
 async fn at_misfire_threshold_fires_within_window_and_skips_past_window() {
