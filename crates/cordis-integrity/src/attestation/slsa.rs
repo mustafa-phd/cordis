@@ -45,23 +45,31 @@ fn parse_ascii_digits_u32(bytes: &[u8]) -> Option<u32> {
   Some(val)
 }
 
-fn is_valid_rfc3339_timestamp(ts: &str) -> bool {
+const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+  let y = year - if month <= 2 { 1 } else { 0 };
+  let era = if y >= 0 { y } else { y - 399 } / 400;
+  let yoe = (y - era * 400) as u64;
+  let m = month as u64;
+  let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day as u64 - 1;
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  era * 146_097 + doe as i64 - 719_468
+}
+
+pub(super) fn parse_rfc3339_unix_secs(ts: &str) -> Option<i64> {
   let b = ts.as_bytes();
   if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't') || b[13] != b':' || b[16] != b':' {
-    return false;
+    return None;
   }
-  let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
-    parse_ascii_digits_u32(&b[0..4]),
-    parse_ascii_digits_u32(&b[5..7]),
-    parse_ascii_digits_u32(&b[8..10]),
-    parse_ascii_digits_u32(&b[11..13]),
-    parse_ascii_digits_u32(&b[14..16]),
-    parse_ascii_digits_u32(&b[17..19]),
-  ) else {
-    return false;
-  };
+  let (year, month, day, hour, minute, second) = (
+    parse_ascii_digits_u32(&b[0..4])?,
+    parse_ascii_digits_u32(&b[5..7])?,
+    parse_ascii_digits_u32(&b[8..10])?,
+    parse_ascii_digits_u32(&b[11..13])?,
+    parse_ascii_digits_u32(&b[14..16])?,
+    parse_ascii_digits_u32(&b[17..19])?,
+  );
   if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 60 {
-    return false;
+    return None;
   }
   let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
   let max_day = match month {
@@ -69,10 +77,10 @@ fn is_valid_rfc3339_timestamp(ts: &str) -> bool {
     4 | 6 | 9 | 11 => 30,
     2 if is_leap => 29,
     2 => 28,
-    _ => return false,
+    _ => return None,
   };
   if day == 0 || day > max_day {
-    return false;
+    return None;
   }
   let mut idx = 19;
   if b.get(idx) == Some(&b'.') {
@@ -82,20 +90,63 @@ fn is_valid_rfc3339_timestamp(ts: &str) -> bool {
       idx += 1;
     }
     if idx == frac_start {
-      return false;
+      return None;
     }
   }
-  match &b[idx..] {
-    [b'Z' | b'z'] => true,
-    [b'+' | b'-', h1, h2, b':', m1, m2] => matches!((parse_ascii_digits_u32(&[*h1, *h2]), parse_ascii_digits_u32(&[*m1, *m2])), (Some(h), Some(m)) if h <= 23 && m <= 59),
-    _ => false,
-  }
+  let offset_secs: i64 = match &b[idx..] {
+    [b'Z' | b'z'] => 0,
+    [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+      let (h, m) = (parse_ascii_digits_u32(&[*h1, *h2])?, parse_ascii_digits_u32(&[*m1, *m2])?);
+      if h > 23 || m > 59 {
+        return None;
+      }
+      let mag = i64::from(h) * 3_600 + i64::from(m) * 60;
+      if *sign == b'+' { mag } else { -mag }
+    }
+    _ => return None,
+  };
+  let local_secs = days_from_civil(i64::from(year), month, day) * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second);
+  Some(local_secs - offset_secs)
 }
 
-fn validate_rfc3339_timestamp(ts: &str, field: &'static str) -> Result<(), IntegrityError> {
+pub(super) fn validate_rfc3339_timestamp(ts: &str, field: &'static str) -> Result<(), IntegrityError> {
   check_bounded_str(ts.len(), MAX_SLSA_TIMESTAMP_BYTES, field, Some("SLSA metadata timestamp cannot be empty"))?;
-  if !is_valid_rfc3339_timestamp(ts) {
+  if parse_rfc3339_unix_secs(ts).is_none() {
     return Err(ser_err(format!("invalid RFC 3339 timestamp in {field}: {ts:?}")));
+  }
+  Ok(())
+}
+
+pub(super) fn validate_version_map(version: &BTreeMap<String, String>, label: &'static str) -> Result<(), IntegrityError> {
+  check_limit(version.len(), MAX_SLSA_BUILDER_VERSIONS, if label == "SLSA builder.version" { "SLSA builder.version entries" } else { "SLSA VSA verifier.version entries" })?;
+  for (component, ver) in version {
+    check_bounded_str(
+      component.len(),
+      MAX_SLSA_BUILDER_VERSION_KEY_BYTES,
+      if label == "SLSA builder.version" { "SLSA builder.version key bytes" } else { "SLSA VSA verifier.version key bytes" },
+      Some("SLSA version key cannot be empty"),
+    )?;
+    check_bounded_str(
+      ver.len(),
+      MAX_SLSA_BUILDER_VERSION_VALUE_BYTES,
+      if label == "SLSA builder.version" { "SLSA builder.version value bytes" } else { "SLSA VSA verifier.version value bytes" },
+      Some("SLSA version value cannot be empty"),
+    )?;
+  }
+  Ok(())
+}
+
+pub(super) fn verify_required_versions(actual_map: &BTreeMap<String, String>, required: &BTreeMap<String, String>, label: &str) -> Result<(), IntegrityError> {
+  for (component, expected_version) in required {
+    match actual_map.get(component) {
+      Some(actual) if actual == expected_version => {}
+      Some(actual) => {
+        return Err(IntegrityError::PolicyViolation(format!("{label}[{component:?}] mismatch: expected {expected_version:?}, got {actual:?}")));
+      }
+      None => {
+        return Err(IntegrityError::PolicyViolation(format!("{label} missing required component {component:?}")));
+      }
+    }
   }
   Ok(())
 }
@@ -187,11 +238,7 @@ impl InTotoPredicate for SlsaProvenanceV1 {
       validate_attestation_map(internal, &INTERNAL_PARAM_LIMITS)?;
     }
     check_bounded_str(self.run_details.builder.id.len(), MAX_DSSE_PAYLOAD_TYPE_BYTES, "SLSA builder.id bytes", Some("SLSA builder.id cannot be empty"))?;
-    check_limit(self.run_details.builder.version.len(), MAX_SLSA_BUILDER_VERSIONS, "SLSA builder.version entries")?;
-    for (component, version) in &self.run_details.builder.version {
-      check_bounded_str(component.len(), MAX_SLSA_BUILDER_VERSION_KEY_BYTES, "SLSA builder.version key bytes", Some("SLSA builder.version key cannot be empty"))?;
-      check_bounded_str(version.len(), MAX_SLSA_BUILDER_VERSION_VALUE_BYTES, "SLSA builder.version value bytes", Some("SLSA builder.version value cannot be empty"))?;
-    }
+    validate_version_map(&self.run_details.builder.version, "SLSA builder.version")?;
     if let Some(meta) = &self.run_details.metadata {
       if let Some(inv_id) = meta.invocation_id.as_deref() {
         check_bounded_str(inv_id.len(), MAX_SLSA_INVOCATION_ID_BYTES, "SLSA metadata.invocationId bytes", Some("SLSA metadata.invocationId cannot be empty"))?;
@@ -221,7 +268,7 @@ impl InTotoStatement<SlsaProvenanceV1> {
   }
 }
 
-fn index_descriptors_by_uri(descriptors: &[ResourceDescriptor]) -> FxHashMap<&str, Vec<&ResourceDescriptor>> {
+pub(super) fn index_descriptors_by_uri(descriptors: &[ResourceDescriptor]) -> FxHashMap<&str, Vec<&ResourceDescriptor>> {
   let mut by_uri: FxHashMap<&str, Vec<&ResourceDescriptor>> = FxHashMap::default();
   for desc in descriptors {
     if let Some(uri) = desc.uri.as_deref() {
@@ -231,7 +278,7 @@ fn index_descriptors_by_uri(descriptors: &[ResourceDescriptor]) -> FxHashMap<&st
   by_uri
 }
 
-fn verify_pinned_digests(by_uri: &FxHashMap<&str, Vec<&ResourceDescriptor>>, required: &BTreeMap<String, BTreeMap<String, String>>, field_name: &str) -> Result<(), IntegrityError> {
+pub(super) fn verify_pinned_digests(by_uri: &FxHashMap<&str, Vec<&ResourceDescriptor>>, required: &BTreeMap<String, BTreeMap<String, String>>, field_name: &str) -> Result<(), IntegrityError> {
   for (uri, expected_digests) in required {
     if expected_digests.is_empty() {
       return Err(IntegrityError::PolicyViolation(format!("SLSA policy dependency {uri:?} requires at least one pinned digest")));
@@ -320,17 +367,7 @@ impl SlsaProvenancePolicy {
         return Err(IntegrityError::PolicyViolation(format!("SLSA buildType {:?} is not allowed", provenance.build_definition.build_type)));
       }
     }
-    for (component, expected_version) in &self.required_builder_versions {
-      match provenance.run_details.builder.version.get(component) {
-        Some(actual) if actual == expected_version => {}
-        Some(actual) => {
-          return Err(IntegrityError::PolicyViolation(format!("SLSA builder.version[{component:?}] mismatch: expected {expected_version:?}, got {actual:?}")));
-        }
-        None => {
-          return Err(IntegrityError::PolicyViolation(format!("SLSA builder.version missing required component {component:?}")));
-        }
-      }
-    }
+    verify_required_versions(&provenance.run_details.builder.version, &self.required_builder_versions, "SLSA builder.version")?;
     if !self.required_source_uris.is_empty() || !self.required_dependency_digests.is_empty() {
       let deps_by_uri = index_descriptors_by_uri(&provenance.build_definition.resolved_dependencies);
       for uri in &self.required_source_uris {

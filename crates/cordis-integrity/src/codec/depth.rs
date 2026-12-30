@@ -294,6 +294,20 @@ mod canonical_seed {
     pub(super) err: &'a ErrorSlot,
   }
 
+  impl<'de> CanonicalState<'de, '_> {
+    #[inline(always)]
+    fn peek_varint<E: de::Error>(&self) -> Result<Option<u64>, E> {
+      match read_varint_u64(self.rem.get()) {
+        Ok((v, _)) => Ok(Some(v)),
+        Err(VarintError::Eof) => Ok(None),
+        Err(e) => {
+          self.varint_err.set(Some(e));
+          Err(de::Error::custom(e))
+        }
+      }
+    }
+  }
+
   impl<'de> WrapState<'de> for CanonicalState<'de, '_> {
     #[inline(always)]
     fn enter_depth<E: de::Error>(&self) -> Result<DepthGuard<'_>, E> {
@@ -301,35 +315,12 @@ mod canonical_seed {
     }
     #[inline(always)]
     fn check_varint<E: de::Error>(&self) -> Result<(), E> {
-      let rem = self.rem.get();
-      match rem.first() {
-        Some(&b) if b < 0x80 => Ok(()),
-        Some(_) => match read_varint_u64(rem) {
-          Ok(_) | Err(VarintError::Eof) => Ok(()),
-          Err(e) => {
-            self.varint_err.set(Some(e));
-            Err(de::Error::custom(e))
-          }
-        },
-        None => Ok(()),
-      }
+      self.peek_varint::<E>().map(|_| ())
     }
     #[inline(always)]
     fn check_str_varint<E: de::Error>(&self) -> Result<(), E> {
-      let rem = self.rem.get();
       let limit = self.err.take_str_limit();
-      let len = match rem.first() {
-        Some(&b) if b < 0x80 => b as u64,
-        Some(_) => match read_varint_u64(rem) {
-          Ok((v, _)) => v,
-          Err(VarintError::Eof) => return Ok(()),
-          Err(e) => {
-            self.varint_err.set(Some(e));
-            return Err(de::Error::custom(e));
-          }
-        },
-        None => return Ok(()),
-      };
+      let Some(len) = self.peek_varint::<E>()? else { return Ok(()) };
       if let Some((max, kind, empty_err)) = limit {
         let len = usize::try_from(len).map_err(|_| {
           self.varint_err.set(Some(VarintError::Overflow));
