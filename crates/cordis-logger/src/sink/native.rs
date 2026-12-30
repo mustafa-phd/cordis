@@ -42,6 +42,37 @@ struct ShardState {
   queued_bytes: u64,
   last_tag: usize,
 }
+fn disconnected_err() -> io::Error {
+  io::Error::new(io::ErrorKind::BrokenPipe, STATIC_ERRS[3])
+}
+#[cold]
+fn handle_reopens(sink: &mut Sink, closed: bool, reopens: &mut Vec<std_mpsc::SyncSender<io::Result<()>>>) {
+  let res = if closed { Err(disconnected_err()) } else { sink.reopen() };
+  let mut it = reopens.drain(..);
+  if let Some(first) = it.next() {
+    match res {
+      Ok(()) => {
+        let _ = first.send(Ok(()));
+        it.for_each(|ack| _ = ack.send(Ok(())));
+      }
+      Err(e) => {
+        let (kind, msg) = (e.kind(), e.to_string());
+        let _ = first.send(Err(e));
+        it.for_each(|ack| _ = ack.send(Err(io::Error::new(kind, msg.clone()))));
+      }
+    }
+  }
+}
+#[derive(Default)]
+struct ParkState {
+  flushes: Vec<std_mpsc::SyncSender<()>>,
+  reopens: Vec<std_mpsc::SyncSender<io::Result<()>>>,
+}
+impl ParkState {
+  fn is_empty(&self) -> bool {
+    self.flushes.is_empty() && self.reopens.is_empty()
+  }
+}
 #[derive(Default)]
 struct SharedQueue {
   cap: u64,
@@ -54,7 +85,7 @@ struct SharedQueue {
   closed: AtomicBool,
   urgent: AtomicBool,
   shards: [CachePadded<Mutex<ShardState>>; QUEUE_SHARDS],
-  park: Mutex<Vec<std_mpsc::SyncSender<()>>>,
+  park: Mutex<ParkState>,
   not_empty: Condvar,
   not_full: Condvar,
 }
@@ -153,6 +184,12 @@ impl Sink {
       }
     }
   }
+  fn reopen(&mut self) -> io::Result<()> {
+    match self {
+      Self::Console { .. } => Ok(()),
+      Self::File(fs) => fs.reopen(),
+    }
+  }
 }
 struct WorkerHandle {
   q: Arc<SharedQueue>,
@@ -167,7 +204,7 @@ impl WorkerHandle {
     let handle = thread::Builder::new()
       .name(name.to_owned())
       .spawn(move || {
-        let (mut local, mut local_bytes, mut flushes) = (Vec::with_capacity((cap as usize).min(1024)), Vec::with_capacity(shard_arena_cap), Vec::new());
+        let (mut local, mut local_bytes, mut flushes, mut reopens) = (Vec::with_capacity((cap as usize).min(1024)), Vec::with_capacity(shard_arena_cap), Vec::new(), Vec::new());
         let (mut dirty_since, mut writes_since_check) = (None::<Instant>, 0u32);
         loop {
           let mut closed = false;
@@ -176,9 +213,10 @@ impl WorkerHandle {
             let mut p = lock(&wq.park);
             loop {
               closed = wq.closed.load(Ordering::Acquire);
-              flushes.append(&mut p);
+              flushes.append(&mut p.flushes);
+              reopens.append(&mut p.reopens);
               wq.urgent.store(closed, Ordering::Relaxed);
-              if closed || !flushes.is_empty() {
+              if closed || !flushes.is_empty() || !reopens.is_empty() {
                 mask = (1u64 << QUEUE_SHARDS) - 1;
                 break;
               }
@@ -261,6 +299,10 @@ impl WorkerHandle {
             (dirty_since, writes_since_check) = (None, 0);
             flushes.drain(..).for_each(|ack| _ = ack.send(()));
           }
+          if !reopens.is_empty() {
+            handle_reopens(&mut sink, closed, &mut reopens);
+            (dirty_since, writes_since_check) = (None, 0);
+          }
           if closed {
             break;
           }
@@ -272,7 +314,8 @@ impl WorkerHandle {
         sink.flush(true);
         let mut p = lock(&wq.park);
         wq.closed.store(true, Ordering::SeqCst);
-        p.drain(..).for_each(|ack| _ = ack.send(()));
+        p.flushes.drain(..).for_each(|ack| _ = ack.send(()));
+        p.reopens.drain(..).for_each(|ack| _ = ack.send(Err(disconnected_err())));
         wq.not_full.notify_all();
       })
       .map_err(|e| format!("failed to spawn {name} worker: {e}"))?;
@@ -361,7 +404,7 @@ impl WorkerHandle {
         None
       } else if !self.q.closed.load(Ordering::Acquire) {
         let (tx, rx) = std_mpsc::sync_channel(1);
-        p.push(tx);
+        p.flushes.push(tx);
         self.q.urgent.store(true, Ordering::SeqCst);
         self.q.not_empty.notify_one();
         Some(rx)
@@ -374,6 +417,20 @@ impl WorkerHandle {
     } else if close && let Some(h) = lock(&self.join).take() {
       let _ = h.join();
     }
+  }
+  fn reopen(&self) -> io::Result<()> {
+    let rx = {
+      let mut p = lock(&self.q.park);
+      if self.q.closed.load(Ordering::Acquire) {
+        return Err(disconnected_err());
+      }
+      let (tx, rx) = std_mpsc::sync_channel(1);
+      p.reopens.push(tx);
+      self.q.urgent.store(true, Ordering::SeqCst);
+      self.q.not_empty.notify_one();
+      rx
+    };
+    rx.recv().unwrap_or_else(|_| Err(disconnected_err()))
   }
 }
 
@@ -462,5 +519,12 @@ impl ConsoleBackend {
         handle.into_iter().for_each(|h| h.sync(close));
       }
     }
+  }
+  pub(super) fn reopen(&self) -> io::Result<()> {
+    let Self::Lazy(w) = self else { return Ok(()) };
+    if let Some((_, _, _, sink)) = lock(&w.init).as_mut() {
+      return sink.reopen();
+    }
+    w.worker.get_or_init(|| Err(STATIC_ERRS[usize::from(w.err_base) + 1].to_owned())).as_ref().map_err(|msg| io::Error::new(io::ErrorKind::BrokenPipe, msg.clone()))?.reopen()
   }
 }
