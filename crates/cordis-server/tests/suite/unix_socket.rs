@@ -145,3 +145,198 @@ async fn unix_socket_validation_and_schema() {
   let cfg = ServerConfig::default().with_unix_socket("/tmp/app.sock").with_unix_socket_mode(0o660);
   assert_eq!(cordis_http::from_postcard_bytes::<ServerConfig>(&cordis_http::to_postcard_bytes(&cfg).unwrap()).unwrap(), cfg);
 }
+
+#[cfg(unix)]
+fn assert_no_staging_dirs(dir: &std::path::Path) {
+  let leftovers: Vec<String> = std::fs::read_dir(dir).expect("read parent dir").filter_map(|e| e.ok()).filter_map(|e| e.file_name().into_string().ok()).filter(|name| name.starts_with(".c")).collect();
+  assert!(leftovers.is_empty(), "unexpected leftover staging directories in {}: {leftovers:?}", dir.display());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_staging_cleans_up_on_success_stale_takeover_and_failures() {
+  use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+  let dir = TempDir::new("uds-stage");
+
+  // 1. Stale socket takeover atomically replaces the inode, applies mode 0o600, and leaves no staging dir.
+  let sock = dir.join("takeover.sock");
+  let sock_str = sock.to_str().unwrap().to_owned();
+  let stale = std::os::unix::net::UnixListener::bind(&sock).expect("bind stale socket");
+  let stale_meta = std::fs::symlink_metadata(&sock).expect("stat stale socket");
+  let stale_id = (stale_meta.dev(), stale_meta.ino());
+  drop(stale);
+
+  let ctx = Context::new();
+  let server = Server::start(&ctx, ServerConfig::default().with_unix_socket(&sock_str).with_unix_socket_mode(0o600)).await.expect("start server over stale socket");
+  assert_no_staging_dirs(dir.path());
+  let bound_meta = std::fs::symlink_metadata(&sock).expect("stat bound socket");
+  assert_ne!((bound_meta.dev(), bound_meta.ino()), stale_id, "stale socket must be replaced with a new inode");
+  assert_eq!(bound_meta.permissions().mode() & 0o777, 0o600);
+
+  ok_route(&server, &ctx, "/ok");
+  let cctx = Context::new();
+  let http = Http::register(&cctx, HttpConfig::new().unix_socket(&sock_str).keep_alive(false)).unwrap();
+  assert_eq!(http.get("http://localhost/ok").send().await.unwrap().text().await.unwrap(), "ok");
+  dispose(&cctx).await;
+
+  // 2. Live listener rejection leaves existing socket inode intact and no staging dir behind.
+  let ctx_live = Context::new();
+  let err = Server::start(&ctx_live, ServerConfig::default().with_unix_socket(&sock_str)).await;
+  assert_internal_err(err, "already in use");
+  assert_no_staging_dirs(dir.path());
+  let after_meta = std::fs::symlink_metadata(&sock).expect("stat active socket after rejected bind");
+  assert_eq!((after_meta.dev(), after_meta.ino()), (bound_meta.dev(), bound_meta.ino()));
+
+  server.close().await;
+  assert!(!sock.exists());
+  assert_no_staging_dirs(dir.path());
+  dispose(&ctx).await;
+
+  // 3. Symlink and directory targets are rejected without modification or staging dir leaks.
+  let link_target = dir.join("target.txt");
+  std::fs::write(&link_target, b"preserve").unwrap();
+  let link_path = dir.join("link.sock");
+  symlink(&link_target, &link_path).expect("create symlink");
+  let ctx_sym = Context::new();
+  let err = Server::start(&ctx_sym, ServerConfig::default().with_unix_socket(link_path.to_str().unwrap())).await;
+  assert_internal_err(err, "not a socket");
+  assert!(std::fs::symlink_metadata(&link_path).unwrap().file_type().is_symlink());
+  assert_eq!(std::fs::read(&link_target).unwrap(), b"preserve");
+  assert_no_staging_dirs(dir.path());
+
+  let sub_dir = dir.join("dir.sock");
+  std::fs::create_dir(&sub_dir).unwrap();
+  let ctx_dir = Context::new();
+  let err = Server::start(&ctx_dir, ServerConfig::default().with_unix_socket(sub_dir.to_str().unwrap())).await;
+  assert_internal_err(err, "not a socket");
+  assert!(sub_dir.is_dir());
+  assert_no_staging_dirs(dir.path());
+
+  // 4. Staged socket path exceeding OS sun_path limit returns a clear error and cleans up staging dir.
+  let deep = dir.join("a".repeat(40)).join("b".repeat(40)).join("c".repeat(40));
+  std::fs::create_dir_all(&deep).unwrap();
+  let long_sock = deep.join("s.sock");
+  let ctx_long = Context::new();
+  let err = Server::start(&ctx_long, ServerConfig::default().with_unix_socket(long_sock.to_str().unwrap())).await;
+  assert_internal_err(err, "sun_path");
+  assert!(!long_sock.exists());
+  assert_no_staging_dirs(&deep);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_close_only_unlinks_matching_inode() {
+  use std::os::unix::fs::MetadataExt;
+
+  let dir = TempDir::new("uds-ino");
+
+  // Case 1: Socket replaced by a regular file before Server::close.
+  let sock1 = dir.join("replaced-file.sock");
+  let sock1_str = sock1.to_str().unwrap().to_owned();
+  let ctx1 = Context::new();
+  let server1 = Server::start(&ctx1, ServerConfig::default().with_unix_socket(&sock1_str)).await.expect("start server1");
+
+  std::fs::remove_file(&sock1).expect("remove original socket");
+  std::fs::write(&sock1, b"replacement-owner").expect("write replacement file");
+  let rep_meta = std::fs::symlink_metadata(&sock1).expect("stat replacement file");
+  let rep_id = (rep_meta.dev(), rep_meta.ino());
+
+  server1.close().await;
+  let after_meta = std::fs::symlink_metadata(&sock1).expect("replacement file must not be unlinked by old server");
+  assert_eq!((after_meta.dev(), after_meta.ino()), rep_id);
+  assert_eq!(std::fs::read(&sock1).unwrap(), b"replacement-owner");
+  dispose(&ctx1).await;
+
+  // Case 2: Socket replaced by another live UnixListener before Server::close.
+  let sock2 = dir.join("replaced-sock.sock");
+  let sock2_str = sock2.to_str().unwrap().to_owned();
+  let ctx2 = Context::new();
+  let server2 = Server::start(&ctx2, ServerConfig::default().with_unix_socket(&sock2_str)).await.expect("start server2");
+
+  std::fs::remove_file(&sock2).expect("remove original socket2");
+  let other_listener = std::os::unix::net::UnixListener::bind(&sock2).expect("bind replacement listener");
+  let other_meta = std::fs::symlink_metadata(&sock2).expect("stat replacement listener");
+  let other_id = (other_meta.dev(), other_meta.ino());
+
+  server2.close().await;
+  let after_sock = std::fs::symlink_metadata(&sock2).expect("replacement socket must not be unlinked by old server");
+  assert_eq!((after_sock.dev(), after_sock.ino()), other_id);
+  assert!(std::os::unix::net::UnixStream::connect(&sock2).is_ok(), "replacement listener must remain connectable");
+  drop(other_listener);
+  dispose(&ctx2).await;
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_socket_cleanup_drop_offloads_and_removes_socket_on_startup_failure() {
+  use futures_util::future::FutureExt;
+
+  let dir = TempDir::new("uds-drop");
+  let sock_disposed = dir.join("disposed.sock");
+  let sock_disposed_str = sock_disposed.to_str().unwrap().to_owned();
+  let sock_cancelled = dir.join("cancelled.sock");
+  let sock_cancelled_str = sock_cancelled.to_str().unwrap().to_owned();
+
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("build current_thread runtime");
+  rt.block_on(async {
+    // 1. Startup fails after bind on a disposed child scope, dropping UnixSocketCleanup on the async worker.
+    let root = Context::new();
+    let child = root.with_child_scope();
+    dispose(&child).await;
+    let res = Server::start(&child, ServerConfig::default().with_unix_socket(&sock_disposed_str).with_unix_socket_mode(0o600)).await;
+    assert!(res.is_err(), "Server::start on a disposed child Context must fail after bind");
+
+    // 2. Startup future is cancelled immediately after spawning the blocking bind task.
+    let cancel_ctx = Context::new();
+    let mut fut = Box::pin(Server::start(&cancel_ctx, ServerConfig::default().with_unix_socket(&sock_cancelled_str).with_unix_socket_mode(0o600)));
+    let first_poll = fut.as_mut().now_or_never();
+    assert!(first_poll.is_none(), "Server::start must yield while bind runs on blocking pool");
+    drop(fut);
+    dispose(&cancel_ctx).await;
+  });
+  // Dropping the Tokio runtime waits deterministically for spawned blocking cleanup tasks.
+  drop(rt);
+
+  assert!(!sock_disposed.exists(), "UnixSocketCleanup::drop must remove bound socket after startup failure");
+  assert!(!sock_cancelled.exists(), "UnixSocketCleanup::drop must remove bound socket after cancelled startup");
+  assert_no_staging_dirs(dir.path());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn unix_socket_start_and_close_do_not_stall_async_worker() {
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+  let dir = TempDir::new("uds-async");
+  let sock = dir.join("nonblock.sock");
+  let sock_str = sock.to_str().unwrap().to_owned();
+
+  let stop = Arc::new(AtomicBool::new(false));
+  let ticks = Arc::new(AtomicUsize::new(0));
+  let stop_bg = Arc::clone(&stop);
+  let ticks_bg = Arc::clone(&ticks);
+  let bg = tokio::spawn(async move {
+    while !stop_bg.load(Ordering::Relaxed) {
+      ticks_bg.fetch_add(1, Ordering::Relaxed);
+      tokio::task::yield_now().await;
+    }
+  });
+
+  let ctx = Context::new();
+  let ticks_before_start = ticks.load(Ordering::Relaxed);
+  let server = Server::start(&ctx, ServerConfig::default().with_unix_socket(&sock_str).with_unix_socket_mode(0o600)).await.expect("start unix server");
+  let ticks_after_start = ticks.load(Ordering::Relaxed);
+  assert!(ticks_after_start > ticks_before_start, "concurrent async task should make progress while Server::start offloads bind");
+
+  server.close().await;
+  let ticks_after_close = ticks.load(Ordering::Relaxed);
+  assert!(ticks_after_close > ticks_after_start, "concurrent async task should make progress while Server::close offloads unlink");
+  assert!(!sock.exists());
+  assert_no_staging_dirs(dir.path());
+
+  stop.store(true, Ordering::Relaxed);
+  bg.await.unwrap();
+  dispose(&ctx).await;
+}
