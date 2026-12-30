@@ -1,10 +1,10 @@
 use crate::{
   context::Context,
-  fiber::{EffectOutput, Fiber, FiberInner, FiberOptions},
+  fiber::{EffectOutput, Fiber, FiberOptions, WeakFiber},
   reflect::{Inject, RealmId, declared_provisions, downcast_cfg, empty_inject},
-  service::Service,
+  service::{Service, ServiceBinding},
   utils::{
-    AnyArc, CoreError, FastMap, FastSet, SingleOrMap, into_any_arc,
+    AnyArc, CoreError, FastMap, FastSet, RealmMap, SingleOrMap, into_any_arc,
     lock::{lock, read, write},
     unit_arc,
   },
@@ -14,7 +14,7 @@ use std::{
   any::Any,
   future::Future,
   sync::{
-    Arc, Mutex, RwLock, Weak,
+    Arc, Mutex, RwLock,
     atomic::{AtomicU64, AtomicUsize, Ordering},
   },
 };
@@ -31,16 +31,16 @@ static NEXT_COMPONENT_ID: AtomicU64 = AtomicU64::new(1);
 type OverrideSpec<'a> = (String, Context, &'a Inject, Vec<(String, RealmId)>);
 
 #[derive(Default)]
-pub(super) struct ProviderIndex {
+struct ProviderIndex {
   by_service: FastMap<String, FastMap<u64, u32>>,
-  pub(super) fibers: FastMap<u64, Weak<FiberInner>>,
+  fibers: FastMap<u64, WeakFiber>,
 }
 impl ProviderIndex {
-  pub(super) fn add(&mut self, fiber: &Fiber, service: &str) {
+  fn add(&mut self, fiber: &Fiber, service: &str) {
     *self.by_service.entry(service.to_owned()).or_default().entry(fiber.id()).or_insert(0) += 1;
-    self.fibers.entry(fiber.id()).or_insert_with(|| Arc::downgrade(&fiber.inner));
+    self.fibers.entry(fiber.id()).or_insert_with(|| fiber.downgrade());
   }
-  pub(super) fn remove(&mut self, fiber_id: u64, service: &str) {
+  fn remove(&mut self, fiber_id: u64, service: &str) {
     if self.by_service.get_mut(service).is_some_and(|b| {
       b.get_mut(&fiber_id).is_some_and(|c| (*c -= 1, *c == 0).1).then(|| b.remove(&fiber_id));
       b.is_empty()
@@ -66,20 +66,28 @@ impl CycleDfs<'_> {
       Some((_, ctx, inject, _)) => (ctx.clone(), *inject),
       None => {
         let f = self.live.get(&cur_id)?;
-        owned = read(&f.inner.data).inject.clone().unwrap_or_else(empty_inject);
+        owned = f.inject_or_empty();
         (f.ctx(), &*owned)
       }
     };
     for dep in inject.names_by(true) {
       let realm = ctx.realm_id(dep);
       let mut next_ids: Vec<u64> = self.overlay.get(dep).into_iter().flatten().copied().filter(|oid| self.overrides[oid].3.iter().any(|(p, r)| p == dep && *r == realm)).collect();
-      {
+      let candidates: Vec<(u64, Fiber)> = {
         let idx = read(&self.reg.providers);
-        for fid in idx.by_service.get(dep).into_iter().flat_map(|b| b.keys()).filter(|fid| !self.overrides.contains_key(fid)) {
-          if let Some(f) = idx.fibers.get(fid).and_then(Weak::upgrade).map(|inner| Fiber { inner }).filter(|f| f.provides_in_realm(dep, realm)) {
-            self.live.entry(*fid).or_insert(f);
-            next_ids.push(*fid);
-          }
+        idx
+          .by_service
+          .get(dep)
+          .into_iter()
+          .flat_map(|b| b.keys())
+          .filter(|fid| !self.overrides.contains_key(fid))
+          .filter_map(|&fid| idx.fibers.get(&fid).and_then(WeakFiber::upgrade).map(|f| (fid, f)))
+          .collect()
+      };
+      for (fid, f) in candidates {
+        if f.provides_in_realm(dep, realm) {
+          self.live.entry(fid).or_insert(f);
+          next_ids.push(fid);
         }
       }
       next_ids.sort_unstable();
@@ -238,9 +246,29 @@ pub(super) struct ComponentRegistryInner {
   runtimes: RwLock<FastMap<u64, Arc<ComponentRuntime>>>,
   alias_count: AtomicUsize,
   aliases: RwLock<AliasTable>,
-  pub(super) providers: RwLock<ProviderIndex>,
+  providers: RwLock<ProviderIndex>,
 }
 impl ComponentRegistryInner {
+  pub(super) fn add_provider(&self, fiber: &Fiber, service: &str) {
+    write(&self.providers).add(fiber, service);
+  }
+  pub(super) fn remove_provider(&self, fiber_id: u64, service: &str) {
+    write(&self.providers).remove(fiber_id, service);
+  }
+  pub(super) fn detach_provisions(&self, fiber_id: u64, provisions: &RealmMap<Arc<ServiceBinding>>) {
+    let mut idx = write(&self.providers);
+    provisions.values().for_each(|b| idx.remove(fiber_id, &b.name));
+  }
+  pub(super) fn replace_declared_providers(&self, fiber: &Fiber, old_provs: &[String], new_provs: &[String]) {
+    let mut idx = write(&self.providers);
+    old_provs.iter().for_each(|svc| idx.remove(fiber.id(), svc));
+    new_provs.iter().for_each(|svc| idx.add(fiber, svc));
+  }
+  pub(super) fn unregister_fiber_providers(&self, fiber_id: u64, declared: &[String]) {
+    let mut idx = write(&self.providers);
+    declared.iter().for_each(|svc| idx.remove(fiber_id, svc));
+    idx.fibers.remove(&fiber_id);
+  }
   fn check_cycles(&self, start_ids: &[u64], overrides: &FastMap<u64, OverrideSpec<'_>>, overlay: &FastMap<String, Vec<u64>>) -> Result<(), CoreError> {
     for &sid in start_ids {
       let spec = &overrides[&sid];
@@ -311,7 +339,7 @@ impl Context {
       let inherit_live = new_comp.provide.is_empty() && old_rt.provide.is_empty();
       for f in old_rt.fibers() {
         let (fid, fctx) = (f.id(), f.ctx());
-        let provide = if inherit_live { read(&f.inner.data).provisions.values().map(|p| (p.name.as_ref().to_owned(), p.realm)).collect() } else { declared_provisions(&fctx, &new_comp.provide) };
+        let provide = if inherit_live { f.live_provisions() } else { declared_provisions(&fctx, &new_comp.provide) };
         for (svc, _) in &provide {
           let ids = overlay.entry(svc.clone()).or_default();
           (!ids.contains(&fid)).then(|| ids.push(fid));

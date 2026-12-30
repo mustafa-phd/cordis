@@ -62,21 +62,21 @@ impl AbortCleanup {
   }
 }
 
-pub(crate) struct AbortInner {
+struct AbortInner {
   aborted: AtomicBool,
   tx: watch::Sender<Option<Option<String>>>,
   listeners: Mutex<FastMap<u64, AbortListener>>,
   cleanup: Mutex<AbortCleanup>,
 }
 impl AbortInner {
-  pub(crate) fn new(aborted: bool) -> Arc<Self> {
+  fn new(aborted: bool) -> Arc<Self> {
     if aborted {
       Self::new_aborted(None)
     } else {
       Arc::new(Self { aborted: AtomicBool::new(false), tx: watch::channel(None).0, listeners: Mutex::new(FastMap::default()), cleanup: Mutex::new(AbortCleanup::default()) })
     }
   }
-  pub(crate) fn new_aborted(reason: Option<String>) -> Arc<Self> {
+  fn new_aborted(reason: Option<String>) -> Arc<Self> {
     Arc::new(Self { aborted: AtomicBool::new(true), tx: watch::channel(Some(reason)).0, listeners: Mutex::new(FastMap::default()), cleanup: Mutex::new(AbortCleanup::default()) })
   }
 }
@@ -104,9 +104,12 @@ impl Drop for AbortSubscription {
 
 #[derive(Clone)]
 pub struct AbortSignal {
-  pub(crate) inner: Arc<AbortInner>,
+  inner: Arc<AbortInner>,
 }
 impl AbortSignal {
+  pub(crate) fn new(aborted: bool) -> Self {
+    Self { inner: AbortInner::new(aborted) }
+  }
   pub fn abort() -> Self {
     Self { inner: AbortInner::new_aborted(None) }
   }

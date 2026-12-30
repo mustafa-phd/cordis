@@ -262,7 +262,7 @@ impl ServiceRegistryInner {
         let mut cs = lock(&self.contenders);
         let rm = cs.remove(name, realm);
         self.contender_count.store(cs.len(), Ordering::Release);
-        rm.into_iter().flat_map(FastMap::into_values).filter_map(|w| w.upgrade().map(|inner| Fiber { inner })).collect()
+        rm.into_iter().flat_map(FastMap::into_values).filter_map(|w| w.upgrade()).collect()
       };
       fibers.into_iter().for_each(|f| f.retry_contender());
     }
@@ -320,9 +320,9 @@ impl ServiceRegistryInner {
   }
   pub(crate) fn update_watchers(&self, fiber: &Fiber, ctx: &Context, old_inject: &Inject, new_inject: &Inject) {
     if !old_inject.is_empty() || !new_inject.is_empty() {
-      let (mut w, fid, weak) = (write(&self.watchers), fiber.id(), Arc::downgrade(&fiber.inner));
+      let (mut w, fid, weak) = (write(&self.watchers), fiber.id(), fiber.downgrade());
       old_inject.keys().filter(|n| !new_inject.contains(n)).for_each(|name| prune_realm_map(&mut w, name, ctx.realm_id(name), Some(fid), None));
-      new_inject.keys().filter(|n| !old_inject.contains(n)).for_each(|name| _ = w.entry_or_default(Arc::from(name), ctx.realm_id(name)).insert(fid, Weak::clone(&weak)));
+      new_inject.keys().filter(|n| !old_inject.contains(n)).for_each(|name| _ = w.entry_or_default(Arc::from(name), ctx.realm_id(name)).insert(fid, weak.clone()));
       self.watcher_count.store(w.len(), Ordering::Release);
     }
   }
@@ -553,7 +553,7 @@ impl ServiceRegistryInner {
   }
   fn resolve_bound_dep(af: Option<&Fiber>, name: &str, realm: RealmId) -> Result<(Arc<ServiceBinding>, SlotData, HopChecks), CoreError> {
     let miss = || CoreError::NotProvided(name.to_owned());
-    let chain = af.and_then(|af| read(&af.inner.data).dependencies.get(name, realm).cloned()).ok_or_else(miss)?;
+    let chain = af.and_then(|af| af.bound_dependency_chain(name, realm)).ok_or_else(miss)?;
     let bound = Arc::clone(chain.terminal());
     let mut checks = empty_hop_checks();
     for hop in chain.iter() {
@@ -639,8 +639,7 @@ impl ServiceRegistryInner {
     if self.watcher_count.load(Ordering::Acquire) != 0 {
       let (mut live, mut has_dead) = (Vec::new(), false);
       for w in read(&self.watchers).get(name, realm).into_iter().flat_map(FastMap::values) {
-        if let Some(inner) = w.upgrade() {
-          let f = Fiber { inner };
+        if let Some(f) = w.upgrade() {
           extra_first.as_ref().is_some_and(|e| e.id() == f.id()).then(|| extra_first = None);
           live.push(f);
         } else {

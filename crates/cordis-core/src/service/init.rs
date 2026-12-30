@@ -2,7 +2,7 @@ use crate::{
   context::Context,
   fiber::Fiber,
   utils::{
-    AnyArc, CoreError, DropGuard, FastMap, FastSet, catch_async_res,
+    AnyArc, CoreError, DropGuard, FastMap, FastSet, SingleOrMap, catch_async_res,
     lock::{lock, read, write},
   },
 };
@@ -10,10 +10,13 @@ use futures_util::future::BoxFuture;
 use std::{
   cell::RefCell,
   future::Future,
-  sync::{Arc, Condvar, Mutex, OnceLock, RwLock},
+  sync::{
+    Arc, Condvar, Mutex, OnceLock, RwLock,
+    atomic::{AtomicBool, Ordering},
+  },
   thread::ThreadId,
 };
-use tokio::sync::Notify;
+use tokio::{runtime::RuntimeFlavor, sync::Notify};
 
 pub(super) type LazyFactoryFn = dyn Fn(&Context) -> Result<AnyArc, CoreError> + Send + Sync;
 pub(super) type AsyncFactoryFn = dyn Fn(Context) -> BoxFuture<'static, Result<AnyArc, CoreError>> + Send + Sync;
@@ -35,11 +38,16 @@ fn next_async_chain_from(caller_chain: &[(AsyncInitKey, Arc<str>)], key: AsyncIn
   Ok(chain)
 }
 
+struct AsyncInFlight {
+  name: Arc<str>,
+  signal: Arc<(AtomicBool, Notify)>,
+}
+
 #[derive(Default)]
 struct AsyncInitState {
   next_wait_id: u64,
-  in_flight: FastMap<AsyncInitKey, Arc<str>>,
-  waiters: FastMap<AsyncInitKey, Vec<(u64, AsyncInitKey)>>,
+  in_flight: FastMap<AsyncInitKey, AsyncInFlight>,
+  waiters: FastMap<AsyncInitKey, SingleOrMap<u64, AsyncInitKey>>,
 }
 impl AsyncInitState {
   fn find_cycle(&self, target_key: AsyncInitKey, target_name: &Arc<str>, caller_chain: &[(AsyncInitKey, Arc<str>)]) -> Option<Vec<String>> {
@@ -63,8 +71,8 @@ impl AsyncInitState {
         for k in path_keys {
           let label = if k == target_key {
             target_name.as_ref().to_owned()
-          } else if let Some(n) = self.in_flight.get(&k) {
-            n.as_ref().to_owned()
+          } else if let Some(entry) = self.in_flight.get(&k) {
+            entry.name.as_ref().to_owned()
           } else if let Some((_, n)) = caller_chain.iter().find(|(ck, _)| *ck == k) {
             n.as_ref().to_owned()
           } else {
@@ -75,7 +83,7 @@ impl AsyncInitState {
         return Some(cycle);
       }
       if let Some(edges) = self.waiters.get(&cur) {
-        for &(_, next) in edges {
+        for &next in edges.values() {
           if visited.insert(next) {
             parent.insert(next, cur);
             queue.push_back(next);
@@ -90,7 +98,6 @@ impl AsyncInitState {
 #[derive(Default)]
 pub(super) struct AsyncInitCoordinator {
   state: Mutex<AsyncInitState>,
-  notify: Notify,
 }
 impl AsyncInitCoordinator {
   pub(super) async fn run_once<T, Fut>(
@@ -104,55 +111,67 @@ impl AsyncInitCoordinator {
     }
     let caller_chain = ASYNC_RESOLVE_CHAIN.try_with(Clone::clone).unwrap_or_default();
     let next_chain = next_async_chain_from(&caller_chain, key, name, provider)?;
-    loop {
-      let notified = self.notify.notified();
-      tokio::pin!(notified);
-      notified.as_mut().enable();
+    let in_flight_signal = loop {
       if let Some(val) = try_get() {
         return Ok(val);
       }
-      let wait_reg: Option<(u64, Vec<AsyncInitKey>)> = {
+      enum AsyncInitStep {
+        Owner(Arc<(AtomicBool, Notify)>),
+        Wait(Arc<(AtomicBool, Notify)>, u64, Vec<AsyncInitKey>),
+      }
+      let step = {
         let mut g = lock(&self.state);
         if let Some(val) = try_get() {
           return Ok(val);
         }
-        if let std::collections::hash_map::Entry::Vacant(e) = g.in_flight.entry(key) {
-          e.insert(Arc::clone(name));
-          None
-        } else {
+        if let Some(entry) = g.in_flight.get(&key) {
+          let signal = Arc::clone(&entry.signal);
           if let Some(cycle) = g.find_cycle(key, name, &caller_chain) {
             return Err(CoreError::CircularDependency { component: Some(provider.name()), cycle });
           }
           let active_callers: Vec<AsyncInitKey> = caller_chain.iter().map(|(k, _)| *k).filter(|k| g.in_flight.contains_key(k)).collect();
           if active_callers.is_empty() {
-            Some((0, Vec::new()))
+            AsyncInitStep::Wait(signal, 0, Vec::new())
           } else {
             g.next_wait_id = g.next_wait_id.wrapping_add(1);
             let wait_id = g.next_wait_id;
             for &ck in &active_callers {
-              g.waiters.entry(ck).or_default().push((wait_id, key));
+              g.waiters.entry(ck).or_default().insert(wait_id, key);
             }
-            Some((wait_id, active_callers))
+            AsyncInitStep::Wait(signal, wait_id, active_callers)
           }
+        } else {
+          let signal = Arc::new((AtomicBool::new(false), Notify::new()));
+          g.in_flight.insert(key, AsyncInFlight { name: Arc::clone(name), signal: Arc::clone(&signal) });
+          AsyncInitStep::Owner(signal)
         }
       };
-      let Some((wait_id, active_callers)) = wait_reg else { break };
+      let (signal, wait_id, active_callers) = match step {
+        AsyncInitStep::Owner(signal) => break signal,
+        AsyncInitStep::Wait(signal, wait_id, active_callers) => (signal, wait_id, active_callers),
+      };
       let _wait_guard = DropGuard((!active_callers.is_empty()).then_some(move || {
         let mut g = lock(&self.state);
         for ck in active_callers {
           if let Some(edges) = g.waiters.get_mut(&ck) {
-            edges.retain(|(id, _)| *id != wait_id);
+            edges.remove(&wait_id);
             if edges.is_empty() {
               g.waiters.remove(&ck);
             }
           }
         }
       }));
-      notified.await;
-    }
+      let notified = signal.1.notified();
+      tokio::pin!(notified);
+      notified.as_mut().enable();
+      if !signal.0.load(Ordering::SeqCst) {
+        notified.await;
+      }
+    };
     let _in_flight_guard = DropGuard(Some(|| {
       lock(&self.state).in_flight.remove(&key);
-      self.notify.notify_waiters();
+      in_flight_signal.0.store(true, Ordering::SeqCst);
+      in_flight_signal.1.notify_waiters();
     }));
     let val = ASYNC_RESOLVE_CHAIN.scope(next_chain, init()).await?;
     on_ready(&val);
@@ -160,16 +179,21 @@ impl AsyncInitCoordinator {
   }
 }
 
+struct SyncInFlight {
+  owner: ThreadId,
+  name: Arc<str>,
+  signal: Arc<(Mutex<bool>, Condvar)>,
+}
+
 #[derive(Default)]
 struct SyncInitState {
-  in_flight: FastMap<u64, (ThreadId, Arc<str>)>,
+  in_flight: FastMap<u64, SyncInFlight>,
   waiting: FastMap<ThreadId, u64>,
 }
 
 #[derive(Default)]
 pub(super) struct InitCoordinator {
   state: Mutex<SyncInitState>,
-  condvar: Condvar,
 }
 impl InitCoordinator {
   pub(super) fn run_once<T>(
@@ -179,33 +203,65 @@ impl InitCoordinator {
       return Ok(val);
     }
     let me = std::thread::current().id();
-    let mut g = lock(&self.state);
-    loop {
-      if let Some(val) = try_get() {
-        return Ok(val);
-      }
-      let Some(&(mut cur, _)) = g.in_flight.get(&binding_id) else {
-        g.in_flight.insert(binding_id, (me, Arc::clone(name)));
-        break;
-      };
-      let mut cycle = vec![name.as_ref().to_owned()];
-      for _ in 0..=g.waiting.len() {
-        if cur == me {
-          cycle.push(name.as_ref().to_owned());
-          return Err(CoreError::CircularDependency { component: Some(provider.name()), cycle });
+    let in_flight_signal = loop {
+      let (signal, use_block_in_place) = {
+        let mut g = lock(&self.state);
+        if let Some(val) = try_get() {
+          return Ok(val);
         }
-        let Some((no, nn)) = g.waiting.get(&cur).and_then(|bid| g.in_flight.get(bid)) else { break };
-        cycle.push(nn.as_ref().to_owned());
-        cur = *no;
+        let Some(entry) = g.in_flight.get(&binding_id) else {
+          let signal = Arc::new((Mutex::new(false), Condvar::new()));
+          g.in_flight.insert(binding_id, SyncInFlight { owner: me, name: Arc::clone(name), signal: Arc::clone(&signal) });
+          break signal;
+        };
+        let mut cur = entry.owner;
+        let signal = Arc::clone(&entry.signal);
+        let mut cycle = vec![name.as_ref().to_owned()];
+        for _ in 0..=g.waiting.len() {
+          if cur == me {
+            cycle.push(name.as_ref().to_owned());
+            return Err(CoreError::CircularDependency { component: Some(provider.name()), cycle });
+          }
+          let Some(next) = g.waiting.get(&cur).and_then(|bid| g.in_flight.get(bid)) else { break };
+          cycle.push(next.name.as_ref().to_owned());
+          cur = next.owner;
+        }
+        let use_block_in_place = match tokio::runtime::Handle::try_current() {
+          Ok(h) => match h.runtime_flavor() {
+            RuntimeFlavor::CurrentThread => {
+              return Err(CoreError::custom(format!("service \"{name}\" is currently initializing on another thread and cannot block a current-thread Tokio runtime")));
+            }
+            #[cfg(not(target_family = "wasm"))]
+            RuntimeFlavor::MultiThread => true,
+            _ => false,
+          },
+          Err(_) => false,
+        };
+        g.waiting.insert(me, binding_id);
+        (signal, use_block_in_place)
+      };
+      let _wait_guard = DropGuard(Some(|| {
+        lock(&self.state).waiting.remove(&me);
+      }));
+      let wait_fn = || {
+        let mut done = lock(&signal.0);
+        while !*done {
+          done = signal.1.wait(done).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+      };
+      if use_block_in_place {
+        #[cfg(not(target_family = "wasm"))]
+        tokio::task::block_in_place(wait_fn);
+        #[cfg(target_family = "wasm")]
+        wait_fn();
+      } else {
+        wait_fn();
       }
-      g.waiting.insert(me, binding_id);
-      g = self.condvar.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner);
-      g.waiting.remove(&me);
-    }
-    drop(g);
+    };
     let _g = DropGuard(Some(|| {
       lock(&self.state).in_flight.remove(&binding_id);
-      self.condvar.notify_all();
+      *lock(&in_flight_signal.0) = true;
+      in_flight_signal.1.notify_all();
     }));
     let val = init()?;
     on_ready(&val);

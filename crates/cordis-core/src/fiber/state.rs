@@ -3,7 +3,7 @@ use crate::{
   component::ComponentRuntime,
   context::{Context, RootState},
   events::{EventBus, HookEntry},
-  reflect::{Inject, RealmId},
+  reflect::{Inject, RealmId, declared_provisions, empty_inject},
   service::{BindingChain, BindingChainIds, ServiceBinding},
   utils::{AbortSignal, AnyArc, CoreError, Deadline, EffectLabel, IdPath, RealmMap, catch_sync, chain::Chain, lock::read, start_deadline, unit_arc},
 };
@@ -17,6 +17,8 @@ use std::{
   time::Duration,
 };
 use tokio::sync::{Notify, oneshot};
+
+pub(crate) type ProvideValidationSnapshot = (Context, Arc<Inject>, Vec<(String, RealmId)>);
 
 #[derive(Clone, Default)]
 pub struct FiberOptions {
@@ -91,16 +93,17 @@ impl FiberSnapshot {
 pub(super) type UpdateHookEntry = (AtomicBool, UpdateHookFn);
 pub(super) type PendingUpdate = (AnyArc, oneshot::Sender<Result<(), CoreError>>);
 pub(super) type ApplyOutcome = Option<Result<Arc<EffectEntry>, (CoreError, bool)>>;
-pub(super) type DisposedCleanup = (Option<Context>, Vec<String>, Option<u64>, Option<Arc<Inject>>, Option<PendingUpdate>, bool, Vec<(Arc<str>, RealmId)>, Vec<(Arc<str>, RealmId)>);
-pub(super) type CleanupParts = (Option<AbortSignal>, Option<AbortSignal>, Chain<Arc<EffectEntry>>, RealmMap<Arc<ServiceBinding>>, RealmMap<BindingChain>);
+pub(super) type DisposedCleanup =
+  (Option<Context>, Vec<String>, Option<u64>, Option<Arc<Inject>>, Option<PendingUpdate>, bool, Vec<(Arc<str>, RealmId)>, Vec<(Arc<str>, RealmId)>, RealmMap<BindingChain>);
+pub(super) type CleanupParts = (Option<AbortSignal>, Option<AbortSignal>, Chain<Arc<EffectEntry>>, RealmMap<Arc<ServiceBinding>>);
 
 #[derive(Default)]
-pub(crate) struct FiberData {
+pub(super) struct FiberData {
   pub(super) state: FiberState,
   pub(super) generation: u64,
   pub(super) requested: u64,
   pub(super) observed: u64,
-  pub(crate) disposed: bool,
+  pub(super) disposed: bool,
   pub(super) driver_active: bool,
   pub(super) live: bool,
   pub(super) needs_restart: bool,
@@ -108,19 +111,19 @@ pub(crate) struct FiberData {
   pub(super) contender_retry: bool,
   pub(super) has_provider_entry: bool,
   pub(super) config: Option<AnyArc>,
-  pub(crate) inject: Option<Arc<Inject>>,
-  pub(crate) runtime: Option<Arc<ComponentRuntime>>,
-  pub(crate) parent_disposer: Option<Disposable>,
-  pub(crate) ctx: Option<Context>,
+  pub(super) inject: Option<Arc<Inject>>,
+  pub(super) runtime: Option<Arc<ComponentRuntime>>,
+  pub(super) parent_disposer: Option<Disposable>,
+  pub(super) ctx: Option<Context>,
   pub(super) signal: Option<AbortSignal>,
   pub(super) tasks_cancel: Option<AbortSignal>,
   pub(super) failure: Option<CoreError>,
   pub(super) disposables: Chain<Arc<EffectEntry>>,
   pub(super) update_hooks: Chain<Arc<UpdateHookEntry>>,
-  pub(crate) provisions: RealmMap<Arc<ServiceBinding>>,
-  pub(crate) dependencies: RealmMap<BindingChain>,
+  pub(super) provisions: RealmMap<Arc<ServiceBinding>>,
+  pub(super) dependencies: RealmMap<BindingChain>,
   pub(super) optional_ids: Vec<(String, Option<BindingChainIds>)>,
-  pub(crate) contender_keys: Vec<(Arc<str>, RealmId)>,
+  pub(super) contender_keys: Vec<(Arc<str>, RealmId)>,
   pub(super) withheld_contender_keys: Vec<(Arc<str>, RealmId)>,
   pub(super) pending_update: Option<PendingUpdate>,
 }
@@ -132,9 +135,7 @@ impl FiberData {
     self.driver_active || self.needs_restart || self.needs_reeval || self.pending_update.is_some()
   }
   pub(super) fn take_cleanup_parts(&mut self) -> CleanupParts {
-    self.live = false;
-    self.optional_ids.clear();
-    (self.signal.take(), self.tasks_cancel.take(), std::mem::take(&mut self.disposables), std::mem::take(&mut self.provisions), std::mem::take(&mut self.dependencies))
+    (self.signal.take(), self.tasks_cancel.take(), std::mem::take(&mut self.disposables), std::mem::take(&mut self.provisions))
   }
 }
 impl Drop for FiberInner {
@@ -150,11 +151,11 @@ impl PartialEq for Fiber {
 }
 impl Eq for Fiber {}
 
-pub(crate) struct FiberInner {
+pub(super) struct FiberInner {
   pub(super) id: u64,
   pub(super) is_root: bool,
   pub(super) root: Arc<RootState>,
-  pub(crate) parent: Option<Context>,
+  pub(super) parent: Option<Context>,
   pub(super) derived_root: Option<(Weak<FiberInner>, u64)>,
   pub(super) ancestor_ids: IdPath,
   pub(super) options: FiberOptions,
@@ -165,12 +166,25 @@ pub(crate) struct FiberInner {
   pub(super) settle_waiters: AtomicUsize,
   pub(super) tasks_notify: Notify,
   pub(super) settle_notify: Notify,
-  pub(crate) data: RwLock<FiberData>,
+  pub(super) data: RwLock<FiberData>,
+}
+
+#[derive(Clone)]
+pub(crate) struct WeakFiber(Weak<FiberInner>);
+impl WeakFiber {
+  #[inline]
+  pub(crate) fn upgrade(&self) -> Option<Fiber> {
+    self.0.upgrade().map(|inner| Fiber { inner })
+  }
+  #[inline]
+  pub(crate) fn is_alive(&self) -> bool {
+    self.0.strong_count() > 0
+  }
 }
 
 #[derive(Clone)]
 pub struct Fiber {
-  pub(crate) inner: Arc<FiberInner>,
+  pub(super) inner: Arc<FiberInner>,
 }
 impl_debug! {
   Disposable: |s, f| f.debug_struct("Disposable").field("id", &s.entry.id).field("label", &s.entry.label).finish();
@@ -349,5 +363,67 @@ impl Fiber {
     }
     let b = self.inner.state_bits.load(Ordering::Acquire);
     FiberState::is_running_bits(b) || (b & FiberState::STATE_MASK) == FiberState::Unloading as u8
+  }
+  #[inline]
+  pub(crate) fn downgrade(&self) -> WeakFiber {
+    WeakFiber(Arc::downgrade(&self.inner))
+  }
+  pub(crate) fn inject_or_empty(&self) -> Arc<Inject> {
+    read(&self.inner.data).inject.clone().unwrap_or_else(empty_inject)
+  }
+  pub(crate) fn live_provisions(&self) -> Vec<(String, RealmId)> {
+    read(&self.inner.data).provisions.values().map(|p| (p.name.as_ref().to_owned(), p.realm)).collect()
+  }
+  pub(crate) fn validate_provide_snapshot(&self, name: &str, realm: RealmId) -> Result<Option<ProvideValidationSnapshot>, CoreError> {
+    let d = read(&self.inner.data);
+    if d.runtime.as_ref().is_some_and(|rt| !rt.provide.is_empty() && !rt.provide.iter().any(|p| p == name)) {
+      let fiber_name = d.runtime.as_deref().and_then(|r| r.name.clone()).unwrap_or_else(|| Arc::from(format!("fiber#{}", self.inner.id)));
+      return Err(CoreError::custom(format!("component `{fiber_name}` attempted to provide undeclared service `{name}`")));
+    }
+    let Some(inject) = d.inject.as_ref().filter(|i| i.has_required()).cloned() else {
+      return Ok(None);
+    };
+    let ctx = d.ctx.clone().unwrap_or_else(|| self.make_ctx(d.generation));
+    let mut provs: Vec<_> = d.provisions.values().map(|p| (p.name.as_ref().to_owned(), p.realm)).collect();
+    if let Some(rt) = &d.runtime {
+      provs.extend(declared_provisions(&ctx, &rt.provide));
+    }
+    provs.push((name.to_owned(), realm));
+    Ok(Some((ctx, inject, provs)))
+  }
+  pub(crate) fn record_contender_key(&self, name: &Arc<str>, realm: RealmId) -> bool {
+    let mut d = crate::utils::lock::write(&self.inner.data);
+    if d.disposed {
+      return false;
+    }
+    if !d.contender_keys.iter().any(|(n, r)| *r == realm && n.as_ref() == name.as_ref()) {
+      d.contender_keys.push((Arc::clone(name), realm));
+    }
+    true
+  }
+  #[inline]
+  pub(crate) fn check_admission_step(&self, name: &str, prefix: Option<&str>, realm: RealmId, iso_ver: u64) -> (Option<bool>, Option<&Context>) {
+    let check_inject = !self.inner.is_root && self.inner.parent.as_ref().map_or(0, |p| p.realm_and_version(name).1) == iso_ver;
+    let adm = {
+      let d = read(&self.inner.data);
+      if d.provisions.contains(name, realm) {
+        Some(false)
+      } else if check_inject {
+        d.inject.as_deref().and_then(|i| i.requirement(name).or_else(|| prefix.and_then(|p| i.requirement(p)))).map(|req| !req)
+      } else {
+        None
+      }
+    };
+    let next = (adm.is_none() && !self.inner.is_root && check_inject).then(|| self.inner.parent.as_ref()).flatten();
+    (adm, next)
+  }
+  #[inline]
+  pub(crate) fn intercept_metadata<M: Clone + Send + Sync + 'static>(&self, name: &str, realm: RealmId) -> Option<M> {
+    let d = read(&self.inner.data);
+    (!d.provisions.contains(name, realm)).then(|| d.inject.as_deref().and_then(|i| i.get_metadata::<M>(name)))?
+  }
+  #[inline]
+  pub(crate) fn bound_dependency_chain(&self, name: &str, realm: RealmId) -> Option<BindingChain> {
+    read(&self.inner.data).dependencies.get(name, realm).cloned()
   }
 }

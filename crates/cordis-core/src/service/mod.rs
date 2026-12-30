@@ -8,7 +8,6 @@ pub(crate) use registry::{BindingChain, BindingChainIds, ServiceBinding, Service
 use crate::{
   context::{Context, PaddedLease},
   reflect::{RealmId, check_admission},
-  utils::lock::read,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -36,8 +35,7 @@ pub(crate) fn resolve_intercept_internal<S: Service + ?Sized>(svc: &S, use_site:
   let leading = (!target.inner.is_root_fiber && !target.fiber().is_derived_root())
     .then(|| {
       let f = check_admission(target, S::NAME)?.0?;
-      let d = read(&f.inner.data);
-      (!d.provisions.contains(S::NAME, target.realm_id(S::NAME))).then(|| d.inject.as_deref().and_then(|i| i.get_metadata::<S::Metadata>(S::NAME)))?
+      f.intercept_metadata::<S::Metadata>(S::NAME, target.realm_id(S::NAME))
     })
     .flatten();
   use_site.with_intercepts::<S::Metadata, _>(S::NAME, leading, |vals| svc.merge_intercept(vals))

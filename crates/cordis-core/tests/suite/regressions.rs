@@ -661,3 +661,86 @@ async fn child_component_under_derived_root_enforces_inject_admission() {
   assert!(uninjected.is_disposed());
   assert!(injected.is_disposed());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_replace_provide_dispose_and_cycle_detection_no_deadlock() {
+  let root = Context::new();
+  let _d_err = root.on_error(|_| Ok(())).unwrap();
+
+  let comp_a = Component::new(|ctx| {
+    let _ = ctx.provide_named("lock.svc.a", Arc::new(1u32));
+    Ok(EffectOutput::None)
+  })
+  .with_name("lock-comp-a")
+  .with_provide(["lock.svc.a"]);
+
+  let comp_b = Component::new(|ctx| {
+    let _ = ctx.provide_named("lock.svc.b", Arc::new(2u32));
+    Ok(EffectOutput::None)
+  })
+  .with_name("lock-comp-b")
+  .with_inject(["lock.svc.a"])
+  .with_provide(["lock.svc.b"]);
+
+  let fa = root.use_component(comp_a.clone()).unwrap();
+  let fb = root.use_component(comp_b.clone()).unwrap();
+  fa.await_active().await.unwrap();
+  fb.await_active().await.unwrap();
+
+  let r1 = root.clone();
+  let ca1 = comp_a.clone();
+  let t_replace = tokio::spawn(async move {
+    let mut cur = ca1;
+    for i in 0..64u32 {
+      let next = Component::new(move |ctx| {
+        let _ = ctx.provide_named("lock.svc.a", Arc::new(i + 10));
+        Ok(EffectOutput::None)
+      })
+      .with_name(format!("lock-comp-a-{i}"))
+      .with_provide(["lock.svc.a"]);
+      let _ = r1.try_replace(&cur, next.clone());
+      cur = next;
+      tokio::task::yield_now().await;
+    }
+  });
+
+  let r2 = root.clone();
+  let t_cycle_checks = tokio::spawn(async move {
+    for i in 0..64u32 {
+      // Attempt cyclic component mount (provides a, injects b) which exercises CycleDfs::visit + provides_in_realm.
+      let cyclic = Component::new(|ctx| {
+        let _ = ctx.provide_named("lock.svc.a", Arc::new(0u32));
+        Ok(EffectOutput::None)
+      })
+      .with_name(format!("lock-cyclic-{i}"))
+      .with_inject(["lock.svc.b"])
+      .with_provide(["lock.svc.a"]);
+      let res = r2.use_component(cyclic);
+      if let Ok(f) = res {
+        let _ = f.dispose().await;
+      }
+      tokio::task::yield_now().await;
+    }
+  });
+
+  let r3 = root.clone();
+  let t_churn = tokio::spawn(async move {
+    for i in 0..64u32 {
+      let c = Component::new(move |ctx| {
+        let _ = ctx.provide_named(format!("lock.tmp.{i}"), Arc::new(i));
+        Ok(EffectOutput::None)
+      })
+      .with_name(format!("lock-tmp-{i}"))
+      .with_inject(["lock.svc.a"]);
+      if let Ok(f) = r3.use_component(c) {
+        let _ = f.dispose().await;
+      }
+    }
+  });
+
+  t_replace.await.unwrap();
+  t_cycle_checks.await.unwrap();
+  t_churn.await.unwrap();
+  fb.dispose().await.unwrap();
+  fa.dispose().await.unwrap();
+}
