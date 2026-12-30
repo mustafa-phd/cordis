@@ -191,6 +191,7 @@ fn string_format_scanners_and_schema_names() {
       min_properties: None,
       max_properties: None,
       dependent_required: BTreeMap::new(),
+      dependent_schemas: BTreeMap::new(),
     })
     .name(),
     "object"
@@ -755,7 +756,14 @@ fn tuples_catchall_const_enum_and_default_injection_bounds() {
   assert_compiled_parity(&td_c, std::slice::from_ref(&td_v));
   assert_err_contains(td_c.compile().validate(&td_v), "depth exceeded");
   let serde_deep = (0..=MAX_SCHEMA_DEPTH).fold(SchemaType::boolean(), |s, _| {
-    SchemaType::from(SchemaKind::Object { fields: BTreeMap::new(), additional: ObjectAdditional::Schema(Box::new(s)), min_properties: None, max_properties: None, dependent_required: BTreeMap::new() })
+    SchemaType::from(SchemaKind::Object {
+      fields: BTreeMap::new(),
+      additional: ObjectAdditional::Schema(Box::new(s)),
+      min_properties: None,
+      max_properties: None,
+      dependent_required: BTreeMap::new(),
+      dependent_schemas: BTreeMap::new(),
+    })
   });
   assert_eq!(postcard::to_allocvec(&serde_deep), Err(postcard::Error::SerdeSerCustom));
 
@@ -907,7 +915,14 @@ fn compiled_parity_wide_objects_thresholds_and_ast_mutation_soundness() {
   ];
   for addl in [ObjectAdditional::Closed, ObjectAdditional::Open] {
     assert_compiled_parity(
-      &SchemaType::from(SchemaKind::Object { fields: req_def.clone(), additional: addl, min_properties: None, max_properties: None, dependent_required: BTreeMap::new() }),
+      &SchemaType::from(SchemaKind::Object {
+        fields: req_def.clone(),
+        additional: addl,
+        min_properties: None,
+        max_properties: None,
+        dependent_required: BTreeMap::new(),
+        dependent_schemas: BTreeMap::new(),
+      }),
       &obj_cases,
     );
   }
@@ -956,8 +971,22 @@ fn compiled_parity_wide_objects_thresholds_and_ast_mutation_soundness() {
       f260.insert(name, Field::new(s_int(), false).with_default(cfg_val!(i * 10)));
     }
   }
-  let strict_s = SchemaType::from(SchemaKind::Object { fields: f260.clone(), additional: ObjectAdditional::Closed, min_properties: None, max_properties: None, dependent_required: BTreeMap::new() });
-  let lenient_s = SchemaType::from(SchemaKind::Object { fields: f260, additional: ObjectAdditional::Open, min_properties: None, max_properties: None, dependent_required: BTreeMap::new() });
+  let strict_s = SchemaType::from(SchemaKind::Object {
+    fields: f260.clone(),
+    additional: ObjectAdditional::Closed,
+    min_properties: None,
+    max_properties: None,
+    dependent_required: BTreeMap::new(),
+    dependent_schemas: BTreeMap::new(),
+  });
+  let lenient_s = SchemaType::from(SchemaKind::Object {
+    fields: f260,
+    additional: ObjectAdditional::Open,
+    min_properties: None,
+    max_properties: None,
+    dependent_required: BTreeMap::new(),
+    dependent_schemas: BTreeMap::new(),
+  });
   let (strict_c, lenient_c) = (strict_s.compile(), lenient_s.compile());
   let valid = ConfigValue::object(r260.clone());
   assert_eq!(strict_c.validate(&valid), Ok(()));
@@ -1021,6 +1050,7 @@ fn compiled_parity_wide_objects_thresholds_and_ast_mutation_soundness() {
     min_properties: None,
     max_properties: None,
     dependent_required: BTreeMap::new(),
+    dependent_schemas: BTreeMap::new(),
   });
   let rwd_in = cfg_val!({ "nested" => { "x" => 42 } });
   assert_compiled_parity(&req_with_def, &[rwd_in.clone(), cfg_val!({ "nested" => { "x" => 42 }, "req_def" => 3 })]);
@@ -2971,9 +3001,169 @@ fn multiple_of_exact_i64_precision_above_2_pow_53() {
 
   let step_tenth = SchemaType::number().multiple_of_f64(0.1);
   assert!(step_tenth.validate(&cfg_val!(0)).is_ok());
+  assert!(step_tenth.validate(&cfg_val!(1)).is_ok());
   assert_compiled_parity(&step_tenth, &[cfg_val!(0), cfg_val!(1)]);
 
   let step_subnormal = SchemaType::number().multiple_of_f64(f64::from_bits(1));
   check_cases(&step_subnormal, &[cfg_val!(0), cfg_val!(1), cfg_val!(i64::MIN), cfg_val!(i64::MAX)], &[]);
   assert_compiled_parity(&step_subnormal, &[cfg_val!(0), cfg_val!(1), cfg_val!(i64::MIN), cfg_val!(i64::MAX)]);
+}
+
+#[test]
+fn multiple_of_decimal_integers_and_float_parity() {
+  for step in [0.1, 0.01, 0.05, 0.2, 0.02, 0.04, 0.001, 1e-10] {
+    let s = SchemaType::number().multiple_of_f64(step);
+    let ok = [cfg_val!(0), cfg_val!(1), cfg_val!(-1), cfg_val!(10), cfg_val!(-10), cfg_val!(1.0), cfg_val!(10.0), cfg_val!(i64::MAX), cfg_val!(i64::MIN)];
+    check_cases(&s, &ok, &[]);
+    assert_compiled_parity(&s, &ok);
+  }
+
+  let step_0_3 = SchemaType::number().multiple_of_f64(0.3);
+  check_cases(
+    &step_0_3,
+    &[cfg_val!(0), cfg_val!(3), cfg_val!(-3), cfg_val!(9), cfg_val!(3.0), cfg_val!(9_007_199_254_740_993_i64)],
+    &[
+      (cfg_val!(1), "1 is not a multiple of 0.3"),
+      (cfg_val!(-1), "-1 is not a multiple of 0.3"),
+      (cfg_val!(2), "2 is not a multiple of 0.3"),
+      (cfg_val!(10), "10 is not a multiple of 0.3"),
+      (cfg_val!(9_007_199_254_740_992_i64), "9007199254740992 is not a multiple of 0.3"),
+    ],
+  );
+  assert_compiled_parity(&step_0_3, &[cfg_val!(1), cfg_val!(3), cfg_val!(3.0), cfg_val!(1.0), cfg_val!(9_007_199_254_740_992_i64), cfg_val!(9_007_199_254_740_993_i64)]);
+
+  for (step, ok_ints, bad_ints) in [
+    (0.4, &[0_i64, 2, -2, 10][..], &[1_i64, -1, 3, 5][..]),
+    (0.6, &[0, 3, -3, 6], &[1, 2, 4, 5]),
+    (0.35, &[0, 7, -7, 14], &[1, 3, 5, 10]),
+    (1.2, &[0, 6, -6, 12], &[1, 2, 3, 5, 10]),
+    (0.08, &[0, 2, -2, 4], &[1, -1, 3]),
+  ] {
+    let s = SchemaType::number().multiple_of_f64(step);
+    let mut all = Vec::new();
+    for &n in ok_ints {
+      assert!(s.validate(&cfg_val!(n)).is_ok(), "{n} should be multiple of {step}");
+      assert!(s.validate(&cfg_val!(n as f64)).is_ok(), "{n}.0 should be multiple of {step}");
+      all.push(cfg_val!(n));
+      all.push(cfg_val!(n as f64));
+    }
+    for &n in bad_ints {
+      assert_err_contains(s.validate(&cfg_val!(n)), &format!("{n} is not a multiple of {step}"));
+      assert_err_contains(s.validate(&cfg_val!(n as f64)), "is not a multiple of");
+      all.push(cfg_val!(n));
+      all.push(cfg_val!(n as f64));
+    }
+    assert_compiled_parity(&s, &all);
+  }
+
+  let small_dyadic = SchemaType::number().multiple_of_f64(2.0_f64.powi(-50));
+  check_cases(&small_dyadic, &[cfg_val!(0), cfg_val!(1), cfg_val!(-1), cfg_val!(i64::MAX), cfg_val!(i64::MIN)], &[]);
+  assert_compiled_parity(&small_dyadic, &[cfg_val!(0), cfg_val!(1), cfg_val!(i64::MAX), cfg_val!(i64::MIN)]);
+}
+
+#[test]
+fn dependent_schemas_draft_2020_12() {
+  // 1. Trigger present vs absent, nested constraints, and error paths
+  let payment = SchemaType::object()
+    .optional_field("name", s_str())
+    .optional_field("credit_card", s_str())
+    .optional_field("billing_address", SchemaType::object().optional_field("street", s_str()).optional_field("zip", s_str()).build())
+    .dependent_schema(
+      "credit_card",
+      SchemaType::object().lenient().required_field("billing_address", SchemaType::object().required_field("street", s_str().non_empty()).required_field("zip", s_str().min_len(5)).build()).build(),
+    )
+    .build();
+  let root = SchemaType::object().required_field("payment", payment.clone()).build();
+
+  let ok_no_trigger = cfg_val!({ "payment" => { "name" => "Alice" } });
+  let ok_triggered = cfg_val!({ "payment" => { "credit_card" => "4111", "billing_address" => { "street" => "123 Main", "zip" => "94107" } } });
+  let bad_missing = cfg_val!({ "payment" => { "credit_card" => "4111" } });
+  let bad_nested_zip = cfg_val!({ "payment" => { "credit_card" => "4111", "billing_address" => { "street" => "123 Main", "zip" => "12" } } });
+  assert_compiled_parity(&root, &[ok_no_trigger.clone(), ok_triggered.clone(), bad_missing.clone(), bad_nested_zip.clone()]);
+  assert!(root.validate(&ok_no_trigger).is_ok());
+  assert!(root.validate(&ok_triggered).is_ok());
+  assert_err_path_contains(root.validate(&bad_missing), "$.payment", "missing required field \"billing_address\"");
+  assert_err_path_contains(root.validate(&bad_nested_zip), "$.payment.billing_address.zip", "shorter than 5 chars");
+
+  // 2. Multiple triggers, lenient undeclared trigger, and non-object dependent subschema (Not)
+  let multi = SchemaType::object()
+    .lenient()
+    .dependent_schemas([
+      ("tls", SchemaType::object().lenient().required_field("cert", s_str().non_empty()).field_with_default("min_version", s_str(), cfg_val!("1.3")).build()),
+      ("legacy", SchemaType::not(SchemaType::object().lenient().required_field("strict_mode", SchemaType::literal(true)).build())),
+    ])
+    .build();
+  let m_cases = [
+    cfg_val!({}),
+    cfg_val!({ "tls" => true, "cert" => "/etc/cert.pem" }),
+    cfg_val!({ "tls" => true, "cert" => "" }),
+    cfg_val!({ "legacy" => true, "strict_mode" => false }),
+    cfg_val!({ "legacy" => true, "strict_mode" => true }),
+  ];
+  assert_compiled_parity(&multi, &m_cases);
+  assert!(multi.validate(&m_cases[0]).is_ok() && multi.validate(&m_cases[1]).is_ok() && multi.validate(&m_cases[3]).is_ok());
+  assert_err_path_contains(multi.validate(&m_cases[2]), "$.cert", "shorter than 1 chars");
+  assert_err_path_contains(multi.validate(&m_cases[4]), "$", "value matched negated schema");
+  // Default injection only when trigger is present
+  assert_eq!(multi.resolve(&m_cases[0]).unwrap().get("min_version"), None);
+  assert_eq!(multi.resolve(&m_cases[1]).unwrap().get("min_version"), Some(&cfg_val!("1.3")));
+
+  // 3. Parent default injects trigger -> dependent_schema fires during resolve & respects min_properties
+  let def_trigger = SchemaType::object()
+    .field_with_default("mode", s_str(), cfg_val!("secure"))
+    .lenient()
+    .min_properties(2)
+    .dependent_schema("mode", SchemaType::object().lenient().field_with_default("cipher", s_str(), cfg_val!("aes-256-gcm")).build())
+    .build();
+  let resolved = def_trigger.resolve(&cfg_val!({})).unwrap();
+  assert_eq!((resolved.get("mode"), resolved.get("cipher")), (Some(&cfg_val!("secure")), Some(&cfg_val!("aes-256-gcm"))));
+  assert_compiled_parity(&def_trigger, &[cfg_val!({})]);
+
+  // 4. Tagged union fast-path MUST NOT bypass dependent_schemas
+  let tagged = SchemaType::union([
+    SchemaType::object()
+      .required_field("kind", SchemaType::literal("a"))
+      .required_field("x", s_int())
+      .dependent_schema("x", SchemaType::object().lenient().required_field("x", s_ir(Some(10), None)).build())
+      .build(),
+    SchemaType::object().required_field("kind", SchemaType::literal("b")).required_field("y", s_int()).build(),
+  ]);
+  let t_ok = cfg_val!({ "kind" => "a", "x" => 15 });
+  let t_bad = cfg_val!({ "kind" => "a", "x" => 5 });
+  assert_compiled_parity(&tagged, &[t_ok.clone(), t_bad.clone()]);
+  assert!(tagged.validate(&t_ok).is_ok());
+  assert_err_contains(tagged.validate(&t_bad), "below the minimum 10");
+
+  // 5. merge / pick / omit preserve and prune dependent_schemas
+  let merged = SchemaType::object()
+    .optional_field("a", s_int())
+    .dependent_schema("a", SchemaType::object().lenient().required_field("b", s_int()).build())
+    .build()
+    .merge(SchemaType::object().optional_field("b", s_int()).optional_field("c", s_int()).dependent_schema("c", SchemaType::object().lenient().required_field("b", s_int()).build()).build());
+  assert_err_contains(merged.validate(&cfg_val!({ "a" => 1 })), "missing required field \"b\"");
+  assert_err_contains(merged.validate(&cfg_val!({ "c" => 1 })), "missing required field \"b\"");
+  let picked = merged.clone().pick(["a", "b"]);
+  assert!(picked.validate(&cfg_val!({ "a" => 1, "b" => 2 })).is_ok());
+  assert_err_contains(picked.validate(&cfg_val!({ "a" => 1 })), "missing required field \"b\"");
+  let omitted = merged.omit(["a"]);
+  assert!(omitted.validate(&cfg_val!({ "b" => 2 })).is_ok());
+  assert_err_contains(omitted.validate(&cfg_val!({ "c" => 1 })), "missing required field \"b\"");
+
+  // 6. Fatal error propagation (UnresolvedRef inside dependent_schema inside Union)
+  let fatal_u = SchemaType::union([SchemaType::object().optional_field("k", s_int()).dependent_schema("k", SchemaType::ref_def("missing_def")).build(), SchemaType::boolean()]);
+  assert_err_contains(fatal_u.validate(&cfg_val!({ "k" => 1 })), "unresolved schema reference \"missing_def\"");
+  assert_compiled_parity(&fatal_u, &[cfg_val!({ "k" => 1 }), cfg_val!(true)]);
+
+  // 7. Postcard round-trip, serde depth guard, and kind_mut cache invalidation
+  assert_postcard_rt(&payment);
+  assert_postcard_rt(&multi);
+  let deep_ds = (0..=MAX_SCHEMA_DEPTH).fold(SchemaType::boolean(), |acc, _| SchemaType::object().optional_field("k", s_int()).dependent_schema("k", acc).build());
+  assert_eq!(postcard::to_allocvec(&deep_ds), Err(postcard::Error::SerdeSerCustom));
+
+  let mut mut_ds = SchemaType::object().optional_field("a", s_int()).optional_field("b", s_int()).build();
+  assert!(mut_ds.validate(&cfg_val!({ "a" => 1 })).is_ok());
+  if let SchemaKind::Object { dependent_schemas, .. } = mut_ds.kind_mut() {
+    dependent_schemas.insert("a".into(), SchemaType::object().lenient().required_field("b", s_int()).build());
+  }
+  assert_err_contains(mut_ds.validate(&cfg_val!({ "a" => 1 })), "missing required field \"b\"");
 }
