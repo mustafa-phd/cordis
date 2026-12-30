@@ -202,6 +202,39 @@ pub(crate) fn clamp_entries_into<K: Into<String>>(dst: &mut Vec<(String, LogValu
   }
 }
 
+pub(crate) fn clamp_entries_into_sorted<K: Into<String>>(
+  dst: &mut Vec<(String, LogValue)>, extra: impl IntoIterator<Item = (K, LogValue)>, max_entries: usize, budget: &mut usize, approx_bytes: &mut usize,
+) -> bool {
+  let mut changed = false;
+  for (k, v) in extra {
+    let key = k.into();
+    if key.len() > MAX_LOG_KEY_BYTES {
+      continue;
+    }
+    match dst.binary_search_by(|(ek, _)| ek.as_str().cmp(key.as_str())) {
+      Ok(idx) => {
+        let old_val_bytes = approx_log_value_bytes(&dst[idx].1, 0);
+        *budget = budget.saturating_add(old_val_bytes).min(MAX_LOG_TOTAL_BYTES);
+        let new_val = clamp_log_value(v, 0, budget);
+        let new_val_bytes = approx_log_value_bytes(&new_val, 0);
+        *approx_bytes = approx_bytes.saturating_sub(old_val_bytes).saturating_add(new_val_bytes);
+        dst[idx].1 = new_val;
+        changed = true;
+      }
+      Err(idx) => {
+        if dst.len() < max_entries && *budget >= LOG_ENTRY_BASE_BYTES.saturating_add(key.len()) {
+          *budget = budget.saturating_sub(size_of::<String>().saturating_add(key.len()));
+          let entry = (key, clamp_log_value(v, 0, budget));
+          *approx_bytes = approx_bytes.saturating_add(approx_entry_bytes(&entry));
+          dst.insert(idx, entry);
+          changed = true;
+        }
+      }
+    }
+  }
+  changed
+}
+
 #[inline]
 pub(crate) fn clamp_args(mut args: Vec<LogValue>) -> Vec<LogValue> {
   if args.is_empty() {
@@ -238,8 +271,12 @@ fn approx_log_value_bytes(v: &LogValue, depth: usize) -> usize {
     _ => BASE,
   }
 }
+#[inline]
+fn approx_entry_bytes(entry: &(String, LogValue)) -> usize {
+  LOG_ENTRY_BASE_BYTES.saturating_add(entry.0.capacity()).saturating_add(approx_log_value_bytes(&entry.1, 0))
+}
 pub(crate) fn approx_entries_bytes(entries: &[(String, LogValue)]) -> usize {
-  entries.iter().fold(0usize, |acc, (k, v)| acc.saturating_add(size_of::<(String, LogValue)>()).saturating_add(k.capacity()).saturating_add(approx_log_value_bytes(v, 0)))
+  entries.iter().fold(0usize, |acc, entry| acc.saturating_add(approx_entry_bytes(entry)))
 }
 #[derive(Debug, PartialEq)]
 pub(crate) struct FlatBindings {
