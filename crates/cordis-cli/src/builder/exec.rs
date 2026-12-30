@@ -55,8 +55,9 @@ pub(super) async fn build_single_plugin_with_timeout(
         })?;
         Some(confined)
       } else if post_spec.uses_default_cargo {
-        let dir =
+        let raw_dir =
           cargo_target_root.as_deref().ok_or_else(|| bmsg("cargo target root missing for default cargo build"))?.join(&post_spec.target).join(if post_spec.release { "release" } else { "debug" });
+        let dir = std::fs::canonicalize(&raw_dir).unwrap_or(raw_dir);
         let art = match expected_wasm_name {
           Some(n) => Some(dir.join(&n)).filter(|p| p.is_file()).ok_or_else(|| bmsg(format!("expected .wasm artifact `{n}` for {:?} not found in {}", post_spec.id, dir.display())))?,
           None => std::fs::read_dir(&dir)

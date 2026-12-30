@@ -185,7 +185,9 @@ fn doctor_graph_verify_toolchain_cli_banners_and_security_boundaries() {
     assert!(sw(None).unwrap().signature_path.is_file() && sl(None).unwrap().signature_path.is_file());
   }
   // `examples/wasm-plugin` omits Cargo.lock and uses `serde` with `derive` (`serde_derive` proc-macro), so frozen offline validation fails closed by default.
-  assert!(validate_rust_plugin_source(&repo_root().join("examples/wasm-plugin"), "cordis-example-wasm-plugin").is_err());
+  assert!(
+    matches!(validate_rust_plugin_source(&repo_root().join("examples/wasm-plugin"), "cordis-example-wasm-plugin"), Err(cordis_cli::BuildError::Policy(ref e)) if e.reason.contains("cargo metadata") || e.reason.contains("Cargo.lock") || e.reason.contains("proc-macro"))
+  );
   let mk_crate = |d: &Path, name: &str, ws_hdr: bool, deps: &str| {
     std::fs::create_dir_all(d.join("src")).unwrap();
     wr(d.join("src/lib.rs"), "");
@@ -243,7 +245,10 @@ crate::common::mt_test!(build_overlays_overrides_filter_json_orchestration_and_e
   assert_eq!(run_build(&opts, BuildExec { process_env: Some(&BTreeMap::new()), ..Default::default() }, std::future::pending::<()>()).await.unwrap(), 0);
   assert!(dir.join("prod_out.wasm").is_file());
   let bad_cfg = dir.write_file("broken.yml", "plugins: [unclosed\n");
-  assert!(run_build(&BuildOptions { path: ps(&bad_cfg), ..Default::default() }, BuildExec { process_env: Some(&BTreeMap::new()), ..Default::default() }, std::future::pending::<()>()).await.is_err());
+  assert_err_contains(
+    run_build(&BuildOptions { path: ps(&bad_cfg), ..Default::default() }, BuildExec { process_env: Some(&BTreeMap::new()), ..Default::default() }, std::future::pending::<()>()).await,
+    "flow sequence",
+  );
   assert!(
     matches!(parse_args(&sv(&["build", "cordis.yml", "--env-prefix", "MYAPP", "--config", "builds.0.output=./override.wasm"]), WorkerConfig::default()).unwrap(), CliAction::Build(o) if o.env.env_prefix.as_deref() == Some("MYAPP") && o.config_overrides == vec![("builds.0.output".into(), "./override.wasm".into())])
   );
@@ -923,6 +928,29 @@ fn preset_cargo_target_dir_aligns_host_env_and_ignores_dotenv() {
   assert!(rel_dir.join("shared-rel-target/wasm32-wasip2/release/rel_plug.wasm").is_file());
   run_case("preset-dotenv-ignored", "env-plug", "env_plug.wasm", "dotenv", false, true, None, &[]);
   run_case("preset-empty-target", "empty-plug", "empty_plug.wasm", "empty", false, false, Some(""), &["--no-env"]);
+  // Leaf symlink in normalized target directory must still be rejected by leaf-nofollow read.
+  let sym_dir = TestProject::new("preset-rel-target-leaf-symlink")
+    .with_file("rust-plug/Cargo.toml", "[package]\nname = \"sym-plug\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
+    .with_file("rust-plug/Cargo.lock", "version = 4\n\n[[package]]\nname = \"sym-plug\"\nversion = \"0.1.0\"\n")
+    .with_file("rust-plug/src/lib.rs", "");
+  let real_wasm = sym_dir.write_file("outside.wasm", VALID_COMPONENT_WASM_B);
+  let fake_bin = sym_dir.join("fake-bin");
+  write_exec(
+    &fake_bin.join("cargo"),
+    &format!("#!/bin/sh\nset -eu\nout_dir=\"${{CARGO_TARGET_DIR:-target}}/wasm32-wasip2/release\"\nmkdir -p \"$out_dir\"\nln -sf '{}' \"$out_dir/sym_plug.wasm\"\n", real_wasm.display()),
+  );
+  let sym_cfg = sym_dir.write_config("plugins: []\nbuilds:\n  - id: sym\n    source: ./rust-plug\n    output: ./out/plugin.wasm\n    toolchain: rust\n");
+  let sym_out = Command::new(env!("CARGO_BIN_EXE_cordis"))
+    .args(["build", "--no-env", "--release", sym_cfg.to_str().unwrap()])
+    .env("PATH", format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap_or_default()))
+    .env("CARGO_TARGET_DIR", "../shared-sym-target")
+    .output()
+    .unwrap();
+  let sym_stderr = String::from_utf8_lossy(&sym_out.stderr);
+  assert!(
+    !sym_out.status.success() && (sym_stderr.to_ascii_lowercase().contains("symlink") || sym_stderr.to_ascii_lowercase().contains("symbolic link")),
+    "expected leaf symlink rejection, got: {sym_stderr}"
+  );
 }
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
   for entry in std::fs::read_dir(dir).unwrap().flatten() {
@@ -1397,7 +1425,13 @@ async fn hmr_and_server_port_fallback_and_strict_port_behavior() {
   let loader = WasmPluginLoader::new(cordis_package_wasm::WasmResourceLimits::default()).unwrap();
   let hmr = cordis_cli::WasmHmr::with_defaults(ctx, loader);
   let ctrl_strict = cordis_cli::HmrHttpControl::try_new(hmr.clone()).unwrap();
-  assert!(cordis_cli::HmrServerHandle::start_with_port_fallback(busy_port, true, ctrl_strict).await.is_err());
+  let Err(hmr_strict_err) = cordis_cli::HmrServerHandle::start_with_port_fallback(busy_port, true, ctrl_strict).await else {
+    panic!("strict HMR port should fail when port {busy_port} is occupied");
+  };
+  assert!(
+    hmr_strict_err.contains(&format!("bind HMR server on 127.0.0.1:{busy_port}")) && (hmr_strict_err.contains("no port") || hmr_strict_err.to_ascii_lowercase().contains("in use")),
+    "expected strict HMR bind failure for port {busy_port}, got: {hmr_strict_err}"
+  );
   let ctrl_fallback = cordis_cli::HmrHttpControl::try_new(hmr.clone()).unwrap();
   let srv = cordis_cli::HmrServerHandle::start_with_port_fallback(busy_port, false, ctrl_fallback).await.unwrap();
   assert_ne!(srv.addr().port(), busy_port);
@@ -1409,8 +1443,16 @@ async fn hmr_and_server_port_fallback_and_strict_port_behavior() {
     let dir = TestProject::new("dev-port-fallback").with_config(format!("- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: \"127.0.0.1\"\n    port: {busy_port}\n"));
     let cfg = WorkerConfig { path: ps(dir.cfg_path()), base_url: Some(ps(dir.path())), env: no_env_opts(), ..Default::default() };
     let log_svc = cordis_cli::build_logger(&cfg).unwrap();
-    let strict_res = cordis_cli::NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { port_fallback: Some(false), ..Default::default() }).await;
-    assert!(strict_res.is_err(), "strict port should fail when port {busy_port} is occupied");
+    let Err(strict_err) = cordis_cli::NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { port_fallback: Some(false), ..Default::default() }).await else {
+      panic!("strict port should fail when port {busy_port} is occupied");
+    };
+    let strict_msg = strict_err.to_string().to_ascii_lowercase();
+    assert!(
+      matches!(strict_err.kind, cordis_cli::StartupErrorKind::BootFailed { .. })
+        && strict_msg.contains(&busy_port.to_string())
+        && (strict_msg.contains("no port") || strict_msg.contains("in use") || strict_msg.contains("bind")),
+      "strict port should fail when port {busy_port} is occupied, got: {strict_err}"
+    );
     let rt = cordis_cli::NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { port_fallback: Some(true), ..Default::default() }).await.unwrap();
     let bound_port = rt.ctx().get_named::<cordis_server::Server>("std:server").unwrap().port();
     assert_ne!(bound_port, busy_port);
@@ -1764,31 +1806,31 @@ async fn rust_build_hardening_enforces_full_graph_policy_pinned_allowlist_and_ro
 
 #[cfg(all(unix, feature = "hmr", feature = "template", feature = "server"))]
 crate::common::mt_test!(run_dev_resolves_hmr_cfg_dir_against_base_url_and_watches_template_roots_on_start_and_reload, async {
-  let port = crate::common::free_loopback_port();
   let dir = TestProject::new("dev-hmr-base-url-tpl-roots").with_file("config/views/index.cordis", "<p>v1</p>").with_file("config/views2/about.cordis", "<p>about-v1</p>");
-  let cfg_v1 = format!(
-    "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: \"127.0.0.1\"\n    port: {port}\n- id: tpl\n  name: \"@cordisjs/template\"\n  config:\n    dir: views\n    routes:\n      - path: /\n        template: index.cordis\n"
-  );
-  let cfg_path = dir.write_file("config/cordis.yaml", &cfg_v1);
-  let opts = DevOptions {
-    config: WorkerConfig { path: "config/cordis.yaml".into(), base_url: Some(ps(dir.path())), allow_unsigned_wasm: true, watch: true, env: no_env_opts(), ..Default::default() },
-    debounce_ms: 40,
-    no_hmr: false,
-    hmr_port: 0,
-    strict_port: true,
-    env: no_env_opts(),
-    ..Default::default()
+  let make_cfg_v1 = |port: u16| {
+    format!(
+      "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: \"127.0.0.1\"\n    port: {port}\n- id: tpl\n  name: \"@cordisjs/template\"\n  config:\n    dir: views\n    routes:\n      - path: /\n        template: index.cordis\n"
+    )
   };
-  let ((ready_tx, ready_rx), (sh_tx, sh_rx)) = (tokio::sync::oneshot::channel(), tokio::sync::oneshot::channel::<()>());
-  let handle = tokio::spawn(async move {
-    run_dev(opts, DevExec { output: CliOutputOptions { quiet: true, ..Default::default() }, ready: Some(ready_tx), ..Default::default() }, async move {
-      let _ = sh_rx.await;
-    })
-    .await
-  });
-  if tmo(10, "dev ready timeout", ready_rx).await.is_err() {
-    panic!("run_dev exited before ready: {:?}", handle.await);
-  }
+  let (port, sh_tx, handle) = crate::common::spawn_dev_with_port_retry(
+    |port| {
+      dir.write_file("config/cordis.yaml", make_cfg_v1(port));
+      DevOptions {
+        config: WorkerConfig { path: "config/cordis.yaml".into(), base_url: Some(ps(dir.path())), allow_unsigned_wasm: true, watch: true, env: no_env_opts(), ..Default::default() },
+        debounce_ms: 40,
+        no_hmr: false,
+        hmr_port: 0,
+        strict_port: true,
+        env: no_env_opts(),
+        ..Default::default()
+      }
+    },
+    None,
+    true,
+    10,
+  )
+  .await;
+  let (cfg_path, cfg_v1) = (dir.join("config/cordis.yaml"), make_cfg_v1(port));
 
   let poll_http = |path: &'static str, expected: &'static str| async move {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1950,31 +1992,31 @@ fn validate_rust_plugin_source_standalone_helper_crate_sdk_dep_is_deterministic(
 
 #[cfg(all(unix, feature = "hmr", feature = "template", feature = "server"))]
 crate::common::mt_test!(run_dev_immediate_post_ready_and_post_reload_template_edits_reload_without_delay, async {
-  let port = crate::common::free_loopback_port();
   let dir = TestProject::new("dev-hmr-ready-immediate-edit").with_file("config/views/index.cordis", "<p>startup-v1</p>").with_file("config/views2/child.cordis", "<p>child-v1</p>");
-  let cfg_v1 = format!(
-    "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: \"127.0.0.1\"\n    port: {port}\n- id: tpl\n  name: \"@cordisjs/template\"\n  config:\n    dir: views\n    routes:\n      - path: /\n        template: index.cordis\n"
-  );
-  let cfg_path = dir.write_file("config/cordis.yaml", &cfg_v1);
-  let opts = DevOptions {
-    config: WorkerConfig { path: "config/cordis.yaml".into(), base_url: Some(ps(dir.path())), allow_unsigned_wasm: true, watch: true, env: no_env_opts(), ..Default::default() },
-    debounce_ms: 40,
-    no_hmr: false,
-    hmr_port: 0,
-    strict_port: true,
-    env: no_env_opts(),
-    ..Default::default()
+  let make_cfg_v1 = |port: u16| {
+    format!(
+      "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: \"127.0.0.1\"\n    port: {port}\n- id: tpl\n  name: \"@cordisjs/template\"\n  config:\n    dir: views\n    routes:\n      - path: /\n        template: index.cordis\n"
+    )
   };
-  let ((ready_tx, ready_rx), (sh_tx, sh_rx)) = (tokio::sync::oneshot::channel(), tokio::sync::oneshot::channel::<()>());
-  let handle = tokio::spawn(async move {
-    run_dev(opts, DevExec { output: CliOutputOptions { quiet: true, ..Default::default() }, ready: Some(ready_tx), ..Default::default() }, async move {
-      let _ = sh_rx.await;
-    })
-    .await
-  });
-  if tmo(10, "dev ready timeout", ready_rx).await.is_err() {
-    panic!("run_dev exited before ready: {:?}", handle.await);
-  }
+  let (port, sh_tx, handle) = crate::common::spawn_dev_with_port_retry(
+    |port| {
+      dir.write_file("config/cordis.yaml", make_cfg_v1(port));
+      DevOptions {
+        config: WorkerConfig { path: "config/cordis.yaml".into(), base_url: Some(ps(dir.path())), allow_unsigned_wasm: true, watch: true, env: no_env_opts(), ..Default::default() },
+        debounce_ms: 40,
+        no_hmr: false,
+        hmr_port: 0,
+        strict_port: true,
+        env: no_env_opts(),
+        ..Default::default()
+      }
+    },
+    None,
+    true,
+    10,
+  )
+  .await;
+  let (cfg_path, cfg_v1) = (dir.join("config/cordis.yaml"), make_cfg_v1(port));
 
   let poll_http = |path: &'static str, expected: &'static str| async move {
     tokio::time::timeout(Duration::from_secs(10), async {

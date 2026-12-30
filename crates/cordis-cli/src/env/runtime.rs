@@ -28,7 +28,14 @@ mod rt_fs {
     fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
       ensure(!path.as_bytes().contains(&0), || EnvError::Config(format!("{path}: path contains NUL byte")))?;
       let full = cordis_fs::resolve_relative_path(&self.0, path);
-      read_bounded_regular_file(&full, &full, DEFAULT_MAX_ENV_FILE_BYTES)
+      let bytes = full.as_os_str().as_encoded_bytes();
+      let ends_dot = bytes == b"." || bytes == b".." || bytes.ends_with(b"/.") || bytes.ends_with(b"/..") || (cfg!(windows) && (bytes.ends_with(b"\\.") || bytes.ends_with(b"\\..")));
+      let Some(name) = (!ends_dot).then(|| full.file_name()).flatten() else {
+        return Err(map_env_io(&std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name"), &full));
+      };
+      let canon_parent = std::fs::canonicalize(cordis_fs::parent_dir_or_dot(&full)).map_err(|e| map_env_io(&e, &full))?;
+      let target = canon_parent.join(name);
+      read_bounded_regular_file(&target, &full, DEFAULT_MAX_ENV_FILE_BYTES)
     }
   }
   fn map_env_io(e: &std::io::Error, p: &std::path::Path) -> EnvError {
