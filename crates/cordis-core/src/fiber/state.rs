@@ -95,8 +95,17 @@ impl FiberSnapshot {
 pub(super) type UpdateHookEntry = (AtomicBool, UpdateHookFn);
 pub(super) type PendingUpdate = (AnyArc, oneshot::Sender<Result<(), CoreError>>);
 pub(super) type ApplyOutcome = Option<Result<Arc<EffectEntry>, (CoreError, bool)>>;
-pub(super) type DisposedCleanup =
-  (Option<Context>, Vec<String>, Option<u64>, Option<Arc<Inject>>, Option<PendingUpdate>, bool, Vec<(Arc<str>, RealmId)>, Vec<(Arc<str>, RealmId)>, RealmMap<BindingChain>);
+pub(super) struct DisposedCleanup {
+  pub(super) base_ctx: Option<Context>,
+  pub(super) declared_provisions: Vec<String>,
+  pub(super) runtime_id: Option<u64>,
+  pub(super) old_inject: Option<Arc<Inject>>,
+  pub(super) pending_update: Option<PendingUpdate>,
+  pub(super) has_provider_entry: bool,
+  pub(super) contender_keys: Vec<(Arc<str>, RealmId)>,
+  pub(super) withheld_contender_keys: Vec<(Arc<str>, RealmId)>,
+  pub(super) dependencies: RealmMap<BindingChain>,
+}
 pub(super) type CleanupParts = (Option<AbortSignal>, Option<AbortSignal>, Chain<Arc<EffectEntry>>, RealmMap<Arc<ServiceBinding>>);
 
 #[derive(Default)]

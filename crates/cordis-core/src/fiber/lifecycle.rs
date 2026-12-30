@@ -335,21 +335,21 @@ impl Fiber {
     if !d.is_running() { AbortSignal::new(true) } else { d.cold_mut().signal.get_or_insert_with(|| AbortSignal::new(false)).clone() }
   }
   #[inline]
-  fn finish_disposed_cleanup(&self, c: DisposedCleanup) {
-    let (base, declared, rt_id, old_inject, pending_update, has_prov, contender_keys, withheld_contender_keys, deps) = c;
-    if old_inject.is_some() || has_prov {
+  fn finish_disposed_cleanup(&self, cleanup: DisposedCleanup) {
+    let DisposedCleanup { base_ctx, declared_provisions, runtime_id, old_inject, pending_update, has_provider_entry, contender_keys, withheld_contender_keys, dependencies } = cleanup;
+    if old_inject.is_some() || has_provider_entry {
       self.inner.root.bump_adm_structural();
     }
     drop(pending_update);
     if !contender_keys.is_empty() {
       self.inner.root.services.remove_contender(self.id(), &contender_keys);
     }
-    if let Some(id) = rt_id {
+    if let Some(id) = runtime_id {
       self.inner.root.components.prune_runtime_if_empty(id, None);
     }
-    self.unregister_providers_and_watchers(&declared, has_prov, base.as_ref(), old_inject.as_deref());
+    self.unregister_providers_and_watchers(&declared_provisions, has_provider_entry, base_ctx.as_ref(), old_inject.as_deref());
     self.wake_withheld_contenders(&withheld_contender_keys);
-    deps.into_values().for_each(|dep| dep.remove_dependent(self.id()));
+    dependencies.into_values().for_each(|dep| dep.remove_dependent(self.id()));
     self.notify_settle();
   }
   #[inline]
@@ -487,8 +487,8 @@ impl Fiber {
   fn extract_disposed_locked(&self, d: &mut FiberData, clear_driver: bool) -> DisposedCleanup {
     (d.live, d.needs_reeval, d.needs_restart, d.observed) = (false, false, false, d.requested);
     clear_driver.then(|| d.driver_active = false);
-    let has_prov = std::mem::take(&mut d.has_provider_entry);
-    let (pending_update, contender_keys, withheld_contender_keys, deps) = match d.cold.as_deref_mut() {
+    let has_provider_entry = std::mem::take(&mut d.has_provider_entry);
+    let (pending_update, contender_keys, withheld_contender_keys, dependencies) = match d.cold.as_deref_mut() {
       Some(c) => {
         c.optional_ids.clear();
         if !self.inner.is_root {
@@ -499,7 +499,7 @@ impl Fiber {
       None => (None, Vec::new(), Vec::new(), RealmMap::default()),
     };
     self.set_state_locked(d, FiberState::Disposed);
-    let (base, declared, rt_id, old_inject) = if self.inner.is_root {
+    let (base_ctx, declared_provisions, runtime_id, old_inject) = if self.inner.is_root {
       (None, Vec::new(), None, None)
     } else {
       let (decl, old_inj) = (d.runtime.as_ref().map_or_default(|r| r.provide.clone()), d.inject.take().filter(|i| !i.is_empty()));
@@ -508,7 +508,7 @@ impl Fiber {
       let rt_id = d.runtime.take().and_then(|r| r.remove_fiber(self.id()).then_some(r.id));
       (base, decl, rt_id, old_inj)
     };
-    (base, declared, rt_id, old_inject, pending_update, has_prov, contender_keys, withheld_contender_keys, deps)
+    DisposedCleanup { base_ctx, declared_provisions, runtime_id, old_inject, pending_update, has_provider_entry, contender_keys, withheld_contender_keys, dependencies }
   }
   pub(super) fn take_inline_driver(&self) -> Option<BoxFuture<'_, ()>> {
     let bits = self.inner.state_bits.load(Ordering::Acquire);

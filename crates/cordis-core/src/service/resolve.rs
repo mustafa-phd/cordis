@@ -213,7 +213,7 @@ impl ServiceRegistryInner {
       && (sf & SVC_TLS_FAST_WEAK) != 0
       && (sf & SVC_TLS_COMBINED) == 0
       && self.by_type[si].ver.load(Ordering::Acquire) == sl.shard_ver.get()
-      && let Some(Ok(lease)) = Self::upgrade_slot_weak(sl).map(|a| a.downcast::<PaddedLease<Arc<S>>>())
+      && let Some(Ok(lease)) = Self::upgrade_slot_weak(sl).map(Arc::downcast::<PaddedLease<Arc<S>>>)
     {
       return FastOwnedHit::Leased(lease);
     }
@@ -270,7 +270,7 @@ impl ServiceRegistryInner {
               let (se, ve) = ctx.inner.root.adm_epochs(name_hash);
               sl.adm_ep_tag.get() == (se ^ ve.rotate_left(32)) && Self::check_tls_adm(sl, sf, ctx.fiber()) && self.by_type[si & (SVC_SHARDS - 1)].ver.load(Ordering::Acquire) == sl.shard_ver.get()
             };
-            if ok && let Some(Ok(comb)) = Self::upgrade_slot_weak(sl).map(|a| a.downcast::<PaddedLease<CombinedLease<S>>>()) {
+            if ok && let Some(Ok(comb)) = Self::upgrade_slot_weak(sl).map(Arc::downcast::<PaddedLease<CombinedLease<S>>>) {
               return Some(Scoped::from_combined(comb));
             }
           }
@@ -459,7 +459,7 @@ impl ServiceRegistryInner {
       }
       return Ok((ctx.realm_id(name), (fiber.id(), 0, 0, true, None), Some(fiber.clone())));
     }
-    if ctx.fiber().state() == crate::fiber::FiberState::Disposed {
+    if ctx.fiber().state() == FiberState::Disposed {
       return Err(CoreError::InactiveContext(name.to_owned()));
     }
     let ((realm, iso_ver), (struct_ep, svc_ep)) = (ctx.realm_and_version(name), ctx.inner.root.adm_epochs(name_hash));

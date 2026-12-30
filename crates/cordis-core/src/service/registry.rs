@@ -137,7 +137,7 @@ impl SlotData {
     }
   }
 }
-pub(super) enum SlotSource {
+enum SlotSource {
   Data(SlotData),
   Lazy(Box<LazyFactoryFn>),
   Transient(Box<LazyFactoryFn>),
