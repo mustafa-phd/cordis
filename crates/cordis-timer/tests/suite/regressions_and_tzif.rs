@@ -437,6 +437,89 @@ mod tzif_tests {
     drop(root);
     assert!(output.status.success(), "TZif symlink confinement child failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
   }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  #[test]
+  fn tzif_truncated_counts_and_u32_max_rejected_without_oom() {
+    if std::env::var_os("CORDIS_TZIF_OOM_CHILD").is_some() {
+      assert_eq!(CronTimeZone::parse("Test/U32MaxTime2").unwrap_err().to_string(), "truncated TZif transitions");
+      assert_eq!(CronTimeZone::parse("Test/OffByOneTrans").unwrap_err().to_string(), "truncated TZif transitions");
+      assert_eq!(CronTimeZone::parse("Test/OffByOneTypes").unwrap_err().to_string(), "truncated TZif local time types");
+      return;
+    }
+
+    // Crafted 95-byte TZif v2 payload: v1 header (44B) + v1 body (typ1=1 -> 6B, ch1=1 -> 1B) + v2 header (44B, time2=u32::MAX, typ2=1, ch2=1).
+    let mut u32_max_payload = Vec::with_capacity(95);
+    u32_max_payload.extend_from_slice(b"TZif2");
+    u32_max_payload.extend_from_slice(&[0u8; 15]);
+    for v in [0u32, 0, 0, 0, 1, 1] {
+      u32_max_payload.extend_from_slice(&v.to_be_bytes());
+    }
+    u32_max_payload.extend_from_slice(&[0u8; 7]);
+    u32_max_payload.extend_from_slice(b"TZif2");
+    u32_max_payload.extend_from_slice(&[0u8; 15]);
+    for v in [0u32, 0, 0, u32::MAX, 1, 1] {
+      u32_max_payload.extend_from_slice(&v.to_be_bytes());
+    }
+    assert_eq!(u32_max_payload.len(), 95);
+
+    // Off-by-1 truncation of transitions: time2=2 requires 16 bytes, provide 15 bytes.
+    let mut off_by_one_trans = u32_max_payload.clone();
+    off_by_one_trans[51 + 32..51 + 36].copy_from_slice(&2u32.to_be_bytes());
+    off_by_one_trans.extend_from_slice(&[0u8; 15]);
+
+    // Off-by-1 truncation of local time types: time2=0, typ2=1 requires 6 bytes, provide 5 bytes.
+    let mut off_by_one_types = u32_max_payload.clone();
+    off_by_one_types[51 + 32..51 + 36].copy_from_slice(&0u32.to_be_bytes());
+    off_by_one_types.extend_from_slice(&[0u8; 5]);
+
+    let dir = TempDir::new("tzif-oom-test");
+    dir.write_file("Test/U32MaxTime2", &u32_max_payload);
+    dir.write_file("Test/OffByOneTrans", &off_by_one_trans);
+    dir.write_file("Test/OffByOneTypes", &off_by_one_types);
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+      .args(["--exact", "regressions_and_tzif::tzif_tests::tzif_truncated_counts_and_u32_max_rejected_without_oom", "--nocapture"])
+      .env("TZDIR", dir.path())
+      .env("CORDIS_TZIF_OOM_CHILD", "1")
+      .output()
+      .unwrap();
+    drop(dir);
+    assert!(output.status.success(), "TZif OOM/truncation child failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+  }
+
+  #[test]
+  fn permanent_dst_overlapping_and_abutting_posix_rules() {
+    let summer = utc(2026, 6, 15, 12, 0, 0);
+    for rule in ["EST5EDT,0/0,365/24", "EST5EDT,0/0,365/25", "EST5EDT,0/0,J365/26", "EST5EDT,M1.1.0/-167:59:59,M12.5.6/167:59:59"] {
+      let tz = CronTimeZone::parse(rule).unwrap_or_else(|e| panic!("failed to parse {rule}: {e}"));
+      assert_eq!(tz.offset_at_utc(summer), -14_400, "expected permanent EDT (-14400) for {rule}");
+      assert_eq!(tz.offset_at_utc(utc(2026, 1, 1, 0, 0, 0)), -14_400, "expected permanent EDT on Jan 1 for {rule}");
+      assert_eq!(tz.offset_at_utc(utc(2026, 12, 31, 23, 59, 59)), -14_400, "expected permanent EDT on Dec 31 for {rule}");
+    }
+
+    // RFC 8536 Section 3.3.1 permanent-DST rule: abutting year boundary (e(y) == s(y+1)) must not synthesize phantom fold/gap.
+    let perm_tz = CronTimeZone::parse("EST5EDT,0/0,J365/25").unwrap();
+    assert_eq!(perm_tz.offset_at_utc(summer), -14_400);
+    assert_eq!(perm_tz.offset_at_utc(utc(2027, 1, 1, 4, 30, 0)), -14_400);
+    assert_eq!(perm_tz.offset_at_utc(utc(2027, 1, 1, 5, 0, 0)), -14_400);
+
+    let fold_second = CronSchedule::parse_with_timezone("0 30 0 1 1 *", perm_tz.clone()).unwrap().with_dst_policy(DstPolicy::new(DstGapPolicy::ShiftForward, DstFoldPolicy::Second));
+    assert_eq!(fold_second.next_utc_secs_after(utc(2026, 12, 31, 0, 0, 0)), Some(1_798_777_800));
+
+    let gap_shift = CronSchedule::parse_with_timezone("0 30 0 1 1 *", perm_tz).unwrap().with_dst_policy(DstPolicy::new(DstGapPolicy::ShiftForward, DstFoldPolicy::First));
+    assert_eq!(gap_shift.next_utc_secs_after(utc(2027, 1, 1, 4, 59, 59)), Some(1_830_313_800));
+
+    // Negative-DST rule (Europe/Dublin: IST +01 in summer, GMT +00 in winter) remains intact.
+    let dublin = CronTimeZone::parse("IST-1GMT0,M10.5.0,M3.5.0/1").unwrap();
+    assert_eq!(dublin.offset_at_utc(utc(2026, 7, 15, 12, 0, 0)), 3_600);
+    assert_eq!(dublin.offset_at_utc(utc(2026, 1, 15, 12, 0, 0)), 0);
+
+    // Southern-style overlapping standard-time intervals coalesce to standard offset all year.
+    let perm_std = CronTimeZone::parse("EST5EDT,365/25,0/0").unwrap();
+    assert_eq!(perm_std.offset_at_utc(summer), -18_000);
+    assert_eq!(perm_std.offset_at_utc(utc(2027, 1, 1, 5, 0, 0)), -18_000);
+  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

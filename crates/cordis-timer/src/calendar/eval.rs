@@ -2,6 +2,11 @@ use crate::cron::{CronSchedule, div_euclid_pos, dow_from_days};
 
 use super::{ExclusionCalendar, MAX_CALENDAR_SKIP_ITERATIONS, MS_PER_DAY, SECS_PER_DAY_U32};
 
+#[inline]
+const fn local_sod_sec(local_ms: i64, local_day: i64) -> u32 {
+  (local_ms.wrapping_sub(local_day.wrapping_mul(MS_PER_DAY)) / 1_000) as u32
+}
+
 impl ExclusionCalendar {
   #[inline]
   fn offset_at_utc(&self, utc_secs: i64) -> i32 {
@@ -127,7 +132,7 @@ impl ExclusionCalendar {
       }
 
       if !self.daily_windows.is_empty() {
-        let local_sod_sec = ((local_ms - local_day * MS_PER_DAY) / 1_000) as u32;
+        let local_sod_sec = local_sod_sec(local_ms, local_day);
         let idx = self.daily_windows.partition_point(|&(s, _)| s <= local_sod_sec);
         if idx > 0 && local_sod_sec < self.daily_windows[idx - 1].1 {
           let win_end = self.daily_windows[idx - 1].1;
@@ -226,7 +231,7 @@ impl ExclusionCalendar {
       let off_secs = self.offset_at_utc(ts_sec);
       if let Some(local_ms) = ts_ms.checked_add(i64::from(off_secs) * 1_000) {
         let local_day = div_euclid_pos(local_ms, MS_PER_DAY);
-        let local_sod_sec = ((local_ms - local_day * MS_PER_DAY) / 1_000) as u32;
+        let local_sod_sec = local_sod_sec(local_ms, local_day);
 
         if !self.daily_windows.is_empty() {
           let idx = self.daily_windows.partition_point(|&(s, _)| s <= local_sod_sec);
@@ -266,7 +271,7 @@ impl ExclusionCalendar {
         && let Some(post_local_ms) = s1_ms.checked_add(i64::from(seg.4) * 1_000)
       {
         let post_day = div_euclid_pos(post_local_ms, MS_PER_DAY);
-        let post_sod_sec = ((post_local_ms - post_day * MS_PER_DAY) / 1_000) as u32;
+        let post_sod_sec = local_sod_sec(post_local_ms, post_day);
         let post_day_excluded =
           (self.excluded_weekdays != 0 && (self.excluded_weekdays & (1u8 << dow_from_days(post_day))) != 0) || (!self.holidays.is_empty() && self.holidays.binary_search(&post_day).is_ok());
         if post_day_excluded {
