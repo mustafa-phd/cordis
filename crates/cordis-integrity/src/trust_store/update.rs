@@ -31,19 +31,25 @@ pub struct TrustStoreUpdate {
 pub type SignedTrustStoreUpdate = SignedEnvelope<TrustStoreUpdate>;
 
 impl TrustStoreUpdate {
-  pub fn signing_payload(envelope_version: u16, key_id: &Blake3Hash, body: &Self) -> Blake3Hash {
+  fn signing_payload_with_digest(envelope_version: u16, key_id: &Blake3Hash, body: &Self, store_digest: &Blake3Hash) -> Blake3Hash {
     let mut h = StackBlake3Hasher::<128>::new();
-    let d = body.store.digest(TRUST_STORE_UPDATE_DOMAIN);
-    [TRUST_STORE_UPDATE_DOMAIN, &envelope_version.to_le_bytes(), key_id.as_bytes(), &body.version.to_le_bytes(), &body.expires_at.to_le_bytes(), d.as_bytes()].into_iter().for_each(|p| h.update(p));
-    h.finalize()
-  }
-  pub fn counter_signing_payload(envelope_version: u16, old_key_id: &Blake3Hash, new_key_id: &Blake3Hash, body: &Self) -> Blake3Hash {
-    let mut h = StackBlake3Hasher::<192>::new();
-    let d = body.store.digest(TRUST_STORE_ROTATION_DOMAIN);
-    [TRUST_STORE_ROTATION_DOMAIN, &envelope_version.to_le_bytes(), old_key_id.as_bytes(), new_key_id.as_bytes(), &body.version.to_le_bytes(), &body.expires_at.to_le_bytes(), d.as_bytes()]
+    [TRUST_STORE_UPDATE_DOMAIN, &envelope_version.to_le_bytes(), key_id.as_bytes(), &body.version.to_le_bytes(), &body.expires_at.to_le_bytes(), store_digest.as_bytes()]
       .into_iter()
       .for_each(|p| h.update(p));
     h.finalize()
+  }
+  fn counter_signing_payload_with_digest(envelope_version: u16, old_key_id: &Blake3Hash, new_key_id: &Blake3Hash, body: &Self, store_digest: &Blake3Hash) -> Blake3Hash {
+    let mut h = StackBlake3Hasher::<192>::new();
+    [TRUST_STORE_ROTATION_DOMAIN, &envelope_version.to_le_bytes(), old_key_id.as_bytes(), new_key_id.as_bytes(), &body.version.to_le_bytes(), &body.expires_at.to_le_bytes(), store_digest.as_bytes()]
+      .into_iter()
+      .for_each(|p| h.update(p));
+    h.finalize()
+  }
+  pub fn signing_payload(envelope_version: u16, key_id: &Blake3Hash, body: &Self) -> Blake3Hash {
+    Self::signing_payload_with_digest(envelope_version, key_id, body, &body.store.digest(TRUST_STORE_UPDATE_DOMAIN))
+  }
+  pub fn counter_signing_payload(envelope_version: u16, old_key_id: &Blake3Hash, new_key_id: &Blake3Hash, body: &Self) -> Blake3Hash {
+    Self::counter_signing_payload_with_digest(envelope_version, old_key_id, new_key_id, body, &body.store.digest(TRUST_STORE_UPDATE_DOMAIN))
   }
   fn counter_sign_with(update: &mut SignedTrustStoreUpdate, new_sk: &MlDsa65SecretKey, deterministic: bool) -> Result<(), IntegrityError> {
     check_version(update.version, TRUST_STORE_UPDATE_VERSION, TRUST_STORE_UPDATE_LABEL)?;
@@ -54,9 +60,19 @@ impl TrustStoreUpdate {
     Ok(())
   }
   fn sign_rotation_with(old_sk: &MlDsa65SecretKey, new_sk: &MlDsa65SecretKey, version: u64, expires_at: u64, store: TrustStore, deterministic: bool) -> Result<SignedTrustStoreUpdate, IntegrityError> {
-    let mut update =
-      SignedEnvelope::sign_with(old_sk, TRUST_STORE_UPDATE_VERSION, Self { version, expires_at, store, counter_signature: None }, Self::signing_payload, TRUST_STORE_UPDATE_CONTEXT, deterministic)?;
-    Self::counter_sign_with(&mut update, new_sk, deterministic)?;
+    let store_digest = store.digest(TRUST_STORE_UPDATE_DOMAIN);
+    let mut update = SignedEnvelope::sign_with(
+      old_sk,
+      TRUST_STORE_UPDATE_VERSION,
+      Self { version, expires_at, store, counter_signature: None },
+      |v, k, b| Self::signing_payload_with_digest(v, k, b, &store_digest),
+      TRUST_STORE_UPDATE_CONTEXT,
+      deterministic,
+    )?;
+    let new_key_id = new_sk.key_id();
+    let cosig_digest = Self::counter_signing_payload_with_digest(update.version, &update.key_id, &new_key_id, &update.body, &store_digest);
+    let signature = sign_digest(new_sk, &cosig_digest, TRUST_STORE_ROTATION_CONTEXT, deterministic)?;
+    update.body.counter_signature = Some(RootCounterSignature { key_id: new_key_id, signature });
     Ok(update)
   }
   #[cfg(not(target_arch = "wasm32"))]
@@ -97,6 +113,9 @@ impl TrustStore {
     }
     inc.resolve_slot(id, Some(now), Some(KeyRoles::ROOT))
   }
+  fn has_effective_root_at(&self, inc: &TrustStore, now: u64) -> bool {
+    inc.metas.iter().any(|m| m.roles().contains(KeyRoles::ROOT) && now >= m.not_before && now <= m.expires_at && !self.is_revoked(&m.id))
+  }
   pub fn verify_signed_update(&self, update: &SignedTrustStoreUpdate) -> Result<Blake3Hash, IntegrityError> {
     self.verify_signed_update_at(update, current_unix_secs("verify_signed_update_at")?)
   }
@@ -110,23 +129,34 @@ impl TrustStore {
       return Err(IntegrityError::TrustStoreVersionSkip { current_version: self.version, expected_version, update_version: update.body.version });
     }
     (now <= update.body.expires_at).then_some(()).ok_or(IntegrityError::TrustStoreExpired { version: update.body.version, expires_at: update.body.expires_at, now })?;
-    let signer =
-      update.verify_with_trust_store_for_role_at(TRUST_STORE_UPDATE_VERSION, self, KeyRoles::ROOT, now, TrustStoreUpdate::signing_payload, TRUST_STORE_UPDATE_CONTEXT, TRUST_STORE_UPDATE_LABEL)?;
+    let signer_pk = self.resolve_key_for_role_at(&update.key_id, KeyRoles::ROOT, now)?;
     let inc = &update.body.store;
-    let has_active_root = inc.metas.iter().any(|m| !self.is_revoked(&m.id) && m.roles().contains(KeyRoles::ROOT) && now >= m.not_before && now <= m.expires_at);
-    if !has_active_root {
-      return Err(IntegrityError::TrustStoreRootLockout { version: update.body.version });
-    }
+    let store_digest = inc.digest(TRUST_STORE_UPDATE_DOMAIN);
+    let primary_digest = TrustStoreUpdate::signing_payload_with_digest(update.version, &update.key_id, &update.body, &store_digest);
+    signer_pk.verify_strict(primary_digest.as_bytes(), &update.signature, TRUST_STORE_UPDATE_CONTEXT)?;
+    let signer = update.key_id;
     let old_root_remains_active = self.resolve_effective_root_at(inc, &signer, now).is_ok();
-    let cosig = match update.body.counter_signature.as_ref() {
-      Some(c) => Some(c),
-      None if !old_root_remains_active => return Err(IntegrityError::TrustStoreMissingRootCounterSignature { version: update.body.version, old_key_id: signer }),
-      None => None,
-    };
-    if let Some(c) = cosig {
-      let new_pk = self.resolve_effective_root_at(inc, &c.key_id, now)?;
-      let digest = TrustStoreUpdate::counter_signing_payload(update.version, &signer, &c.key_id, &update.body);
-      new_pk.verify_strict(digest.as_bytes(), &c.signature, TRUST_STORE_ROTATION_CONTEXT)?;
+    match update.body.counter_signature.as_ref() {
+      Some(c) => {
+        let new_pk = match self.resolve_effective_root_at(inc, &c.key_id, now) {
+          Ok(pk) => pk,
+          Err(err) => {
+            if !old_root_remains_active && !self.has_effective_root_at(inc, now) {
+              return Err(IntegrityError::TrustStoreRootLockout { version: update.body.version });
+            }
+            return Err(err);
+          }
+        };
+        let digest = TrustStoreUpdate::counter_signing_payload_with_digest(update.version, &signer, &c.key_id, &update.body, &store_digest);
+        new_pk.verify_strict(digest.as_bytes(), &c.signature, TRUST_STORE_ROTATION_CONTEXT)?;
+      }
+      None if !old_root_remains_active => {
+        if !self.has_effective_root_at(inc, now) {
+          return Err(IntegrityError::TrustStoreRootLockout { version: update.body.version });
+        }
+        return Err(IntegrityError::TrustStoreMissingRootCounterSignature { version: update.body.version, old_key_id: signer });
+      }
+      None => {}
     }
     Ok(signer)
   }
@@ -135,36 +165,23 @@ impl TrustStore {
   }
   pub fn apply_signed_update_at(&mut self, update: &SignedTrustStoreUpdate, now_unix_secs: u64) -> Result<Blake3Hash, IntegrityError> {
     let (signer, inc) = (self.verify_signed_update_at(update, now_unix_secs)?, &update.body.store);
-    let mut new_rev = 0usize;
-    for id in &inc.revoked {
-      if !self.is_revoked(id) {
-        new_rev += 1;
-      }
-    }
-    let mut next_active = 0usize;
-    for m in &inc.metas {
-      if !self.is_revoked(&m.id) {
-        validate_roles(&m.id, m.roles())?;
-        next_active += 1;
-      }
-    }
-    check_limit(self.revoked.len().saturating_add(new_rev), Self::DEFAULT_MAX_TRUST_STORE_REVOKED, "trust store revocations")?;
-    check_limit(next_active, Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store keys")?;
-    let mut added_revoked = Vec::with_capacity(new_rev);
-    for &id in &inc.revoked {
-      if !self.is_revoked(&id) {
-        added_revoked.push(id);
-      }
-    }
-    let mut next_metas = Vec::with_capacity(next_active);
-    let mut next_keys = Vec::with_capacity(next_active);
+    let next_revoked = Self::merge_sorted_revoked(&self.revoked, &inc.revoked, Self::DEFAULT_MAX_TRUST_STORE_REVOKED)?;
+    let cap = inc.metas.len().min(Self::DEFAULT_MAX_TRUST_STORE_KEYS);
+    let (mut next_metas, mut next_keys) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
+    let mut ri = 0usize;
     for (m, k) in inc.metas.iter().zip(&inc.keys) {
-      if !self.is_revoked(&m.id) {
-        next_metas.push(m.clone());
-        next_keys.push(k.clone());
+      while ri < self.revoked.len() && self.revoked[ri] < m.id {
+        ri += 1;
       }
+      if ri < self.revoked.len() && self.revoked[ri] == m.id {
+        continue;
+      }
+      validate_roles(&m.id, m.roles())?;
+      check_limit(next_metas.len().saturating_add(1), Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store keys")?;
+      next_metas.push(m.clone());
+      next_keys.push(k.clone());
     }
-    self.revoked.extend(added_revoked);
+    self.revoked = next_revoked;
     self.metas = next_metas;
     self.keys = next_keys;
     self.version = update.body.version;
@@ -181,24 +198,26 @@ impl TrustStore {
     let mut h = StackBlake3Hasher::<8192>::new();
     h.update_len_prefixed(domain);
     h.update(&self.version.to_le_bytes());
-    let active_order = self.sorted_active_indices();
-    h.update(&(active_order.len() as u64).to_le_bytes());
-    for i in active_order {
-      let m = &self.metas[i];
-      h.update(m.id.as_bytes());
+    h.update(&(self.metas.len() as u64).to_le_bytes());
+    let mut entry = [0u8; 51];
+    for m in &self.metas {
+      entry[..32].copy_from_slice(m.id.as_bytes());
+      let mut len = 32;
       let (nb, exp) = m.window();
       for bound in [nb, exp] {
-        h.update(&[u8::from(bound.is_some())]);
+        entry[len] = u8::from(bound.is_some());
+        len += 1;
         if let Some(ts) = bound {
-          h.update(&ts.to_le_bytes());
+          entry[len..len + 8].copy_from_slice(&ts.to_le_bytes());
+          len += 8;
         }
       }
-      h.update(&[m.roles().bits()]);
+      entry[len] = m.roles().bits();
+      h.update(&entry[..len + 1]);
     }
-    let revoked_order = self.sorted_revoked_indices();
-    h.update(&(revoked_order.len() as u64).to_le_bytes());
-    for i in revoked_order {
-      h.update(self.revoked[i].as_bytes());
+    h.update(&(self.revoked.len() as u64).to_le_bytes());
+    for id in &self.revoked {
+      h.update(id.as_bytes());
     }
     h.update(&(self.signer_names.len() as u64).to_le_bytes());
     for (id, name) in &self.signer_names {

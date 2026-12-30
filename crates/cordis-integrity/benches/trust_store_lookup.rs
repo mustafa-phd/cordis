@@ -3,7 +3,91 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use cordis_integrity::{Blake3Hash, KeyRoles, MlDsa65Keypair, TrustStore, blake3_hash};
+use cordis_integrity::{Blake3Hash, KeyRoles, MlDsa65Keypair, TrustStore, TrustStoreUpdate, blake3_hash};
+
+fn bench_samples<F: FnMut()>(label: &str, samples: usize, iters_per_sample: usize, mut f: F) {
+  for _ in 0..iters_per_sample.min(8) {
+    f();
+  }
+  let mut ns_per_op = Vec::with_capacity(samples);
+  for _ in 0..samples {
+    let start = Instant::now();
+    for _ in 0..iters_per_sample {
+      f();
+    }
+    ns_per_op.push(start.elapsed().as_nanos() as f64 / iters_per_sample as f64);
+  }
+  ns_per_op.sort_by(|a, b| a.total_cmp(b));
+  let median = ns_per_op[samples / 2];
+  let min = ns_per_op[0];
+  println!("{label}: median={median:.1} ns/op, min={min:.1} ns/op [samples={samples}x{iters_per_sample}]");
+}
+
+fn run_max_capacity_ops(samples: usize) {
+  const ACTIVE: usize = 1_024;
+  const REVOKED: usize = 4_095;
+  let mut store = TrustStore::new();
+  let mut kps = Vec::with_capacity(ACTIVE + 1);
+  for i in 0..=ACTIVE {
+    let mut seed = [0u8; 32];
+    seed[..8].copy_from_slice(&(i as u64).to_le_bytes());
+    seed[8..16].copy_from_slice(&0x5452_5553_544Du64.to_le_bytes());
+    kps.push(MlDsa65Keypair::from_seed(&seed));
+  }
+  let old_root = &kps[0];
+  let new_root = &kps[ACTIVE];
+  let mut active_ids = Vec::with_capacity(ACTIVE);
+  active_ids.push(store.insert_with_window_and_roles(old_root.public_key().clone(), Some(1_000), Some(2_000), KeyRoles::ROOT).unwrap());
+  for kp in &kps[1..ACTIVE] {
+    active_ids.push(store.insert_with_window_and_roles(kp.public_key().clone(), Some(1_000), Some(2_000), KeyRoles::OPERATIONAL | KeyRoles::WITNESS).unwrap());
+  }
+  let mut revoked_ids = Vec::with_capacity(REVOKED);
+  for i in 0..REVOKED {
+    let id = blake3_hash(&format!("max-cap-revoked-{i}").into_bytes());
+    store.revoke(id);
+    revoked_ids.push(id);
+  }
+
+  let mut next_store = store.clone();
+  next_store.remove(&old_root.public_key().key_id());
+  next_store.insert_with_window_and_roles(new_root.public_key().clone(), Some(1_000), Some(2_000), KeyRoles::ROOT).unwrap();
+  let rotation = TrustStoreUpdate::sign_rotation_deterministic(old_root.secret_key(), new_root.secret_key(), 1, 2_000, next_store).unwrap();
+  assert_eq!(store.verify_signed_update_at(&rotation, 1_500).unwrap(), old_root.public_key().key_id());
+
+  bench_samples("max_cap(1024+4095) digest", samples, 200, || {
+    black_box(store.digest(black_box(b"bench:trust-store:digest")));
+  });
+  bench_samples("max_cap(1024+4095) to_postcard", samples, 50, || {
+    let bytes = store.to_postcard().unwrap();
+    black_box(bytes);
+  });
+  #[cfg(feature = "ledger")]
+  {
+    let active_prefixes: Vec<[u8; 4]> = active_ids.iter().map(|id| [id.as_bytes()[0], id.as_bytes()[1], id.as_bytes()[2], id.as_bytes()[3]]).collect();
+    let revoked_prefixes: Vec<[u8; 4]> = revoked_ids.iter().take(1_024).map(|id| [id.as_bytes()[0], id.as_bytes()[1], id.as_bytes()[2], id.as_bytes()[3]]).collect();
+    let miss_prefix = [0xDE, 0xAD, 0xBE, 0xEF];
+    let mut idx = 0usize;
+    bench_samples("max_cap(1024+4095) key_ids_by_prefix_hit", samples, 2_000, || {
+      let p = if (idx & 1) == 0 { active_prefixes[(idx >> 1) & 1023] } else { revoked_prefixes[(idx >> 1) & 1023] };
+      idx = idx.wrapping_add(1);
+      let count = store.key_ids_by_prefix(black_box(p)).count();
+      black_box(count);
+    });
+    bench_samples("max_cap(1024+4095) key_ids_by_prefix_miss", samples, 2_000, || {
+      let count = store.key_ids_by_prefix(black_box(miss_prefix)).count();
+      black_box(count);
+    });
+  }
+  bench_samples("max_cap(1024+4095) verify_signed_rotation", samples, 100, || {
+    let signer = store.verify_signed_update_at(black_box(&rotation), 1_500).unwrap();
+    black_box(signer);
+  });
+  bench_samples("max_cap(1024+4095) apply_signed_rotation", samples, 25, || {
+    let mut cloned = store.clone();
+    let signer = cloned.apply_signed_update_at(black_box(&rotation), 1_500).unwrap();
+    black_box(signer);
+  });
+}
 
 fn run_case(label: &str, key_count: usize, revoked_count: usize, iters: usize) {
   let mut store = TrustStore::new();
@@ -84,4 +168,5 @@ fn main() {
   run_case("16K", 16, 16, 4_000_000);
   run_case("128K", 128, 128, 4_000_000);
   run_case("1024K", 1024, 256, 4_000_000);
+  run_max_capacity_ops(11);
 }

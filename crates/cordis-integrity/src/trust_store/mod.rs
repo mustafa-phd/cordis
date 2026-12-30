@@ -131,23 +131,47 @@ pub struct TrustStore {
 
 impl PartialEq for TrustStore {
   fn eq(&self, other: &Self) -> bool {
-    if self.version != other.version || self.metas.len() != other.metas.len() || self.revoked.len() != other.revoked.len() || self.signer_names != other.signer_names {
-      return false;
-    }
-    for (m, k) in self.metas.iter().zip(&self.keys) {
-      let Some(tag) = other.probe_tag(&m.id) else { return false };
-      if (tag & REVOKED_BIT) != 0 {
-        return false;
-      }
-      let oi = (tag - 1) as usize;
-      if other.metas[oi] != *m || other.keys[oi] != *k {
-        return false;
-      }
-    }
-    self.revoked.iter().all(|id| other.is_revoked(id))
+    self.version == other.version && self.metas == other.metas && self.keys == other.keys && self.revoked == other.revoked && self.signer_names == other.signer_names
   }
 }
 impl Eq for TrustStore {}
+
+#[cfg(feature = "ledger")]
+#[inline(always)]
+fn prefix_u32(id: &Blake3Hash) -> u32 {
+  let b = id.as_bytes();
+  u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+#[cfg(feature = "ledger")]
+struct PrefixMergeIter<'a> {
+  prefix: u32,
+  active: &'a [KeyMeta],
+  revoked: &'a [Blake3Hash],
+}
+#[cfg(feature = "ledger")]
+impl<'a> Iterator for PrefixMergeIter<'a> {
+  type Item = &'a Blake3Hash;
+  #[inline]
+  fn next(&mut self) -> Option<Self::Item> {
+    let a = self.active.first().filter(|m| prefix_u32(&m.id) == self.prefix);
+    let r = self.revoked.first().filter(|id| prefix_u32(id) == self.prefix);
+    match (a, r) {
+      (Some(m), Some(rv)) if m.id <= *rv => {
+        self.active = &self.active[1..];
+        Some(&m.id)
+      }
+      (_, Some(rv)) => {
+        self.revoked = &self.revoked[1..];
+        Some(rv)
+      }
+      (Some(m), None) => {
+        self.active = &self.active[1..];
+        Some(&m.id)
+      }
+      (None, None) => None,
+    }
+  }
+}
 
 impl TrustStore {
   pub const DEFAULT_MAX_TRUST_STORE_FILE_BYTES: usize = DEFAULT_MAX_POSTCARD_BYTES;
@@ -233,15 +257,20 @@ impl TrustStore {
     }
     self.index[slot] = tag;
   }
-  fn index_replace_tag(&mut self, id: &Blake3Hash, old_tag: u32, new_tag: u32) {
-    let mask = self.index.len() - 1;
-    let mut slot = hash_id(id) & mask;
-    loop {
-      if self.index[slot] == old_tag {
-        self.index[slot] = new_tag;
-        return;
+  fn shift_active_tags(&mut self, from_idx: usize, inc: bool) {
+    let thresh = (from_idx as u32) + 1;
+    for t in &mut self.index {
+      if (*t & REVOKED_BIT) == 0 && if inc { *t >= thresh } else { *t > thresh } {
+        *t = if inc { *t + 1 } else { *t - 1 };
       }
-      slot = (slot + 1) & mask;
+    }
+  }
+  fn shift_revoked_tags_up(&mut self, from_idx: usize) {
+    let thresh = REVOKED_BIT | (from_idx as u32);
+    for t in &mut self.index {
+      if (*t & REVOKED_BIT) != 0 && *t >= thresh {
+        *t += 1;
+      }
     }
   }
   fn index_remove_slot(&mut self, mut hole: usize) {
@@ -261,23 +290,47 @@ impl TrustStore {
       cur = (cur + 1) & mask;
     }
   }
-  pub(super) fn sorted_active_indices(&self) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..self.metas.len()).collect();
-    order.sort_unstable_by(|&a, &b| self.metas[a].id.cmp(&self.metas[b].id));
-    order
-  }
-  pub(super) fn sorted_revoked_indices(&self) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..self.revoked.len()).collect();
-    order.sort_unstable_by(|&a, &b| self.revoked[a].cmp(&self.revoked[b]));
-    order
+  pub(super) fn merge_sorted_revoked(a: &[Blake3Hash], b: &[Blake3Hash], limit: usize) -> Result<Vec<Blake3Hash>, IntegrityError> {
+    let mut out = Vec::with_capacity((a.len() + b.len()).min(limit));
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+      let next = match (a.get(i), b.get(j)) {
+        (Some(&x), Some(&y)) => match x.cmp(&y) {
+          core::cmp::Ordering::Less => {
+            i += 1;
+            x
+          }
+          core::cmp::Ordering::Greater => {
+            j += 1;
+            y
+          }
+          core::cmp::Ordering::Equal => {
+            i += 1;
+            j += 1;
+            x
+          }
+        },
+        (Some(&x), None) => {
+          i += 1;
+          x
+        }
+        (None, Some(&y)) => {
+          j += 1;
+          y
+        }
+        (None, None) => break,
+      };
+      check_limit(out.len().saturating_add(1), limit, "trust store revocations")?;
+      out.push(next);
+    }
+    Ok(out)
   }
   #[cfg(feature = "ledger")]
   pub fn key_ids_by_prefix(&self, prefix: [u8; 4]) -> impl Iterator<Item = &Blake3Hash> {
-    let mut matches: Vec<&Blake3Hash> = self.metas.iter().map(|m| &m.id).chain(self.revoked.iter()).filter(|id| id.as_bytes()[..4] == prefix).collect();
-    if matches.len() > 1 {
-      matches.sort_unstable();
-    }
-    matches.into_iter()
+    let target = u32::from_be_bytes(prefix);
+    let a_lo = self.metas.partition_point(|m| prefix_u32(&m.id) < target);
+    let r_lo = self.revoked.partition_point(|id| prefix_u32(id) < target);
+    PrefixMergeIter { prefix: target, active: &self.metas[a_lo..], revoked: &self.revoked[r_lo..] }
   }
   fn upsert_active(&mut self, id: Blake3Hash, pk: MlDsa65PublicKey, meta: KeyMeta, max_keys: Option<usize>) -> Result<(), IntegrityError> {
     let roles = meta.roles();
@@ -295,10 +348,14 @@ impl TrustStore {
       check_limit(self.metas.len().saturating_add(1), limit, "trust store keys")?;
     }
     self.ensure_index_capacity(1);
-    let idx = self.metas.len();
-    self.metas.push(meta);
-    self.keys.push(pk);
-    self.index_insert_unchecked(&id, (idx as u32) + 1);
+    let pos = self.metas.partition_point(|m| m.id < id);
+    let old_len = self.metas.len();
+    self.metas.insert(pos, meta);
+    self.keys.insert(pos, pk);
+    if pos < old_len {
+      self.shift_active_tags(pos, true);
+    }
+    self.index_insert_unchecked(&id, (pos as u32) + 1);
     Ok(())
   }
   pub fn signer_name(&self, id: &Blake3Hash) -> Option<&str> {
@@ -318,11 +375,10 @@ impl TrustStore {
     }
     let idx = (tag - 1) as usize;
     self.index_remove_slot(slot);
-    let key = self.keys.swap_remove(idx);
-    self.metas.swap_remove(idx);
+    let key = self.keys.remove(idx);
+    self.metas.remove(idx);
     if idx < self.metas.len() {
-      let moved_id = self.metas[idx].id;
-      self.index_replace_tag(&moved_id, (self.metas.len() as u32) + 1, (idx as u32) + 1);
+      self.shift_active_tags(idx, false);
     }
     self.signer_names.remove(id);
     Some(key)
@@ -334,21 +390,31 @@ impl TrustStore {
         return false;
       }
       let idx = (tag - 1) as usize;
-      let rev_idx = self.revoked.len();
-      self.revoked.push(id);
-      self.index[slot] = REVOKED_BIT | (rev_idx as u32);
-      self.keys.swap_remove(idx);
-      self.metas.swap_remove(idx);
-      if idx < self.metas.len() {
-        let moved_id = self.metas[idx].id;
-        self.index_replace_tag(&moved_id, (self.metas.len() as u32) + 1, (idx as u32) + 1);
+      let rev_pos = self.revoked.partition_point(|r| *r < id);
+      self.keys.remove(idx);
+      self.metas.remove(idx);
+      self.revoked.insert(rev_pos, id);
+      let (active_thresh, rev_thresh) = ((idx as u32) + 1, REVOKED_BIT | (rev_pos as u32));
+      for t in &mut self.index {
+        if (*t & REVOKED_BIT) != 0 {
+          if *t >= rev_thresh {
+            *t += 1;
+          }
+        } else if *t > active_thresh {
+          *t -= 1;
+        }
       }
+      self.index[slot] = rev_thresh;
       return true;
     }
     self.ensure_index_capacity(1);
-    let rev_idx = self.revoked.len();
-    self.revoked.push(id);
-    self.index_insert_unchecked(&id, REVOKED_BIT | (rev_idx as u32));
+    let rev_pos = self.revoked.partition_point(|r| *r < id);
+    let old_len = self.revoked.len();
+    self.revoked.insert(rev_pos, id);
+    if rev_pos < old_len {
+      self.shift_revoked_tags_up(rev_pos);
+    }
+    self.index_insert_unchecked(&id, REVOKED_BIT | (rev_pos as u32));
     true
   }
   #[inline(always)]
@@ -433,13 +499,13 @@ impl TrustStore {
     self.version
   }
   pub fn keys(&self) -> impl Iterator<Item = (&Blake3Hash, &MlDsa65PublicKey)> {
-    self.sorted_active_indices().into_iter().map(move |i| (&self.metas[i].id, &self.keys[i]))
+    self.metas.iter().zip(&self.keys).map(|(m, k)| (&m.id, k))
   }
   pub fn entries(&self) -> impl Iterator<Item = (&Blake3Hash, &MlDsa65PublicKey, ValidityWindow)> {
-    self.sorted_active_indices().into_iter().map(move |i| (&self.metas[i].id, &self.keys[i], self.metas[i].window()))
+    self.metas.iter().zip(&self.keys).map(|(m, k)| (&m.id, k, m.window()))
   }
   pub fn revoked(&self) -> impl Iterator<Item = &Blake3Hash> {
-    self.sorted_revoked_indices().into_iter().map(move |i| &self.revoked[i])
+    self.revoked.iter()
   }
   pub fn insert(&mut self, pk: MlDsa65PublicKey) -> Result<Blake3Hash, IntegrityError> {
     self.insert_with_window_and_roles(pk, None, None, KeyRoles::OPERATIONAL)
@@ -470,50 +536,82 @@ impl TrustStore {
     self.insert_with_window_roles_and_signer_name(pk, None, None, KeyRoles::WITNESS, signer_name)
   }
   pub fn try_extend_from(&mut self, other: Self) -> Result<(), IntegrityError> {
-    let (mut new_revoked, mut removed_keys, mut new_keys) = (0usize, 0usize, 0usize);
-    for id in &other.revoked {
-      match self.probe_tag(id) {
-        Some(t) if (t & REVOKED_BIT) != 0 => {}
-        Some(_) => {
-          new_revoked += 1;
-          removed_keys += 1;
-          check_limit(self.revoked.len().saturating_add(new_revoked), Self::DEFAULT_MAX_TRUST_STORE_REVOKED, "trust store revocations")?;
-        }
-        None => {
-          new_revoked += 1;
-          check_limit(self.revoked.len().saturating_add(new_revoked), Self::DEFAULT_MAX_TRUST_STORE_REVOKED, "trust store revocations")?;
-        }
+    let next_revoked = Self::merge_sorted_revoked(&self.revoked, &other.revoked, Self::DEFAULT_MAX_TRUST_STORE_REVOKED)?;
+    let cap = (self.metas.len() + other.metas.len()).min(Self::DEFAULT_MAX_TRUST_STORE_KEYS);
+    let (mut next_metas, mut next_keys) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
+    let (mut si, mut oi, mut ri) = (0, 0, 0);
+    let mut is_rev = |id: &Blake3Hash| {
+      while ri < next_revoked.len() && next_revoked[ri] < *id {
+        ri += 1;
       }
-    }
-    for m in &other.metas {
-      match self.probe_tag(&m.id) {
-        Some(t) if (t & REVOKED_BIT) != 0 => {}
-        Some(t) => {
-          let ex = &self.metas[(t - 1) as usize];
-          intersect_windows(&m.id, ex.window(), m.window())?;
-          intersect_roles(&m.id, ex.roles(), m.roles())?;
-          if let (Some(a), Some(b)) = (self.signer_names.get(&m.id), other.signer_names.get(&m.id))
-            && a != b
-          {
-            return Err(IntegrityError::InvalidKey(format!("conflicting signer names for ML-DSA-65 key {}: {a:?} vs {b:?}", m.id)));
+      ri < next_revoked.len() && next_revoked[ri] == *id
+    };
+    while si < self.metas.len() || oi < other.metas.len() {
+      let (meta, key) = match (self.metas.get(si), other.metas.get(oi)) {
+        (Some(a), Some(b)) => match a.id.cmp(&b.id) {
+          core::cmp::Ordering::Less => {
+            let idx = si;
+            si += 1;
+            if is_rev(&a.id) {
+              continue;
+            }
+            (a.clone(), self.keys[idx].clone())
           }
+          core::cmp::Ordering::Greater => {
+            let idx = oi;
+            oi += 1;
+            if is_rev(&b.id) {
+              continue;
+            }
+            validate_roles(&b.id, b.roles())?;
+            (b.clone(), other.keys[idx].clone())
+          }
+          core::cmp::Ordering::Equal => {
+            let s_idx = si;
+            si += 1;
+            oi += 1;
+            if is_rev(&a.id) {
+              continue;
+            }
+            let (w, r) = (intersect_windows(&a.id, a.window(), b.window())?, intersect_roles(&a.id, a.roles(), b.roles())?);
+            if let (Some(sn_a), Some(sn_b)) = (self.signer_names.get(&a.id), other.signer_names.get(&a.id))
+              && sn_a != sn_b
+            {
+              return Err(IntegrityError::InvalidKey(format!("conflicting signer names for ML-DSA-65 key {}: {sn_a:?} vs {sn_b:?}", a.id)));
+            }
+            let mut merged = a.clone();
+            merged.set_window_and_roles(w, r);
+            (merged, self.keys[s_idx].clone())
+          }
+        },
+        (Some(a), None) => {
+          let idx = si;
+          si += 1;
+          if is_rev(&a.id) {
+            continue;
+          }
+          (a.clone(), self.keys[idx].clone())
         }
-        None => {
-          validate_roles(&m.id, m.roles())?;
-          new_keys += 1;
+        (None, Some(b)) => {
+          let idx = oi;
+          oi += 1;
+          if is_rev(&b.id) {
+            continue;
+          }
+          validate_roles(&b.id, b.roles())?;
+          (b.clone(), other.keys[idx].clone())
         }
-      }
+        (None, None) => break,
+      };
+      check_limit(next_metas.len().saturating_add(1), Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store keys")?;
+      next_metas.push(meta);
+      next_keys.push(key);
     }
-    check_limit((self.metas.len() - removed_keys).saturating_add(new_keys), Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store keys")?;
-    for id in other.revoked {
-      self.revoke(id);
-    }
-    for (m, pk) in other.metas.into_iter().zip(other.keys) {
-      if !self.is_revoked(&m.id) {
-        let id = m.id;
-        self.upsert_active(id, pk, m, None)?;
-      }
-    }
+    self.revoked = next_revoked;
+    self.metas = next_metas;
+    self.keys = next_keys;
+    self.rebuild_index();
+    self.signer_names.retain(|id, _| self.revoked.binary_search(id).is_err());
     for (id, name) in other.signer_names {
       if self.contains(&id) {
         self.signer_names.entry(id).or_insert(name);
@@ -526,23 +624,43 @@ impl TrustStore {
     self.try_extend_from(other)
   }
   fn from_wire(
-    wire_keys: Vec<MlDsa65PublicKey>, revoked: Vec<Blake3Hash>, windows: Vec<ValidityWindow>, version: u64, roles: Vec<u8>, wire_signer_names: Vec<(Blake3Hash, String)>,
+    wire_keys: Vec<MlDsa65PublicKey>, mut revoked: Vec<Blake3Hash>, windows: Vec<ValidityWindow>, version: u64, roles: Vec<u8>, wire_signer_names: Vec<(Blake3Hash, String)>,
   ) -> Result<Self, IntegrityError> {
     let klen = wire_keys.len();
     (windows.len() == klen).then_some(()).ok_or_else(|| ser_err(format!("trust store validity windows count ({}) does not match key count ({klen})", windows.len())))?;
     (roles.len() == klen).then_some(()).ok_or_else(|| ser_err(format!("trust store key roles count ({}) does not match key count ({klen})", roles.len())))?;
     check_limit(wire_signer_names.len(), Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store signer names")?;
-    let mut store = Self { version, ..Self::default() };
-    store.ensure_index_capacity(klen + revoked.len());
-    revoked.into_iter().for_each(|id| _ = store.revoke(id));
+    if !revoked.windows(2).all(|w| w[0] < w[1]) {
+      revoked.sort_unstable();
+      revoked.dedup();
+    }
+    let mut store = Self { metas: Vec::with_capacity(klen), keys: Vec::with_capacity(klen), revoked, version, ..Self::default() };
     for ((key, (nb, exp)), rb) in wire_keys.into_iter().zip(windows).zip(roles) {
       let kr = KeyRoles::from_bits(rb).filter(|r| !r.is_empty()).ok_or_else(|| ser_err(format!("{} trust store key roles bitmask 0x{rb:02x}", if rb == 0 { "empty" } else { "invalid" })))?;
       let id = key.key_id();
       validate_window(&id, nb, exp)?;
-      if !store.is_revoked(&id) {
-        store.upsert_active(id, key, KeyMeta::new(id, nb, exp, kr), None)?;
+      if store.revoked.binary_search(&id).is_ok() {
+        continue;
+      }
+      let meta = KeyMeta::new(id, nb, exp, kr);
+      if store.metas.last().is_none_or(|last| last.id < id) {
+        store.metas.push(meta);
+        store.keys.push(key);
+      } else {
+        match store.metas.binary_search_by_key(&id, |m| m.id) {
+          Ok(idx) => {
+            let ex = &mut store.metas[idx];
+            let (w, r) = (intersect_windows(&id, ex.window(), meta.window())?, intersect_roles(&id, ex.roles(), kr)?);
+            ex.set_window_and_roles(w, r);
+          }
+          Err(pos) => {
+            store.metas.insert(pos, meta);
+            store.keys.insert(pos, key);
+          }
+        }
       }
     }
+    store.rebuild_index();
     let mut prev_id: Option<Blake3Hash> = None;
     for (id, name) in wire_signer_names {
       if let Some(p) = prev_id.replace(id).filter(|&p| id <= p) {
