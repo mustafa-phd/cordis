@@ -260,21 +260,18 @@ pub async fn handle_wasi_http_server_request(handle: &WasmPluginHandle, req: &co
   handle_wasi_http_server_request_inner(handle, req, res, max_body_bytes, false).await
 }
 #[cfg(feature = "wasi-http")]
-fn for_each_valid_wasi_field(entries: Vec<(String, Vec<u8>)>, is_forbidden: fn(&str) -> bool, mut f: impl FnMut(String, String)) {
-  for (k, v) in entries {
-    if is_forbidden(&k) || !crate::wire::services::http::is_valid_http_token(&k) || !crate::wire::services::http::is_valid_http_field_value_bytes(&v) {
-      continue;
-    }
-    if let Ok(v_str) = String::from_utf8(v) {
-      f(k, v_str);
-    }
-  }
-}
-#[cfg(feature = "wasi-http")]
-fn build_wasi_trailers(entries: Vec<(String, Vec<u8>)>) -> cordis_server::Headers {
+fn build_wasi_trailers(entries: Vec<(String, Vec<u8>)>) -> Result<cordis_server::Headers, ServerError> {
+  use crate::wire::services::http::{is_forbidden_http_trailer, validate_http_headers_bounded};
+  validate_http_headers_bounded(entries.iter().map(|(k, v)| (k.as_str(), v.as_slice()))).map_err(ServerError::internal)?;
   let mut hdrs = cordis_server::Headers::new();
-  for_each_valid_wasi_field(entries, crate::wire::services::http::is_forbidden_http_trailer, |k, v| hdrs.append(k, v));
-  hdrs
+  for (k, v) in entries {
+    if is_forbidden_http_trailer(&k) {
+      return Err(ServerError::internal(format!("forbidden HTTP trailer {k:?}")));
+    }
+    let val = String::from_utf8(v).map_err(|_| ServerError::internal("HTTP trailer value must be valid UTF-8"))?;
+    hdrs.append(k, val);
+  }
+  Ok(hdrs)
 }
 #[cfg(feature = "wasi-http")]
 async fn handle_wasi_http_server_request_inner(
@@ -308,10 +305,7 @@ async fn handle_wasi_http_server_request_inner(
     Err(_) => return Err(HttpError::new(502, Some("Bad Gateway")).with_code("WASI_HTTP_BAD_GATEWAY").into()),
   };
   let mut trailers_rx = resp.take_trailers_receiver();
-  res.status(resp.status);
-  for_each_valid_wasi_field(resp.headers, crate::wire::services::http::is_forbidden_http_header, |k, v| {
-    res.append_header(k, v);
-  });
+  apply_response_head_bytes(res, resp.status, resp.headers)?;
   let map_body = |b: cordis_http::BoxByteStream| -> BoxByteStream { Box::pin(b.map(|item| item.map_err(|e| ServerError::internal(e.to_string())))) };
   match trailers_rx.try_recv() {
     Ok(Ok(None)) | Ok(Err(_)) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
@@ -319,7 +313,7 @@ async fn handle_wasi_http_server_request_inner(
     }
     Ok(Ok(Some(entries))) => {
       let slot = cordis_server::ResponseTrailers::new();
-      slot.set(build_wasi_trailers(entries));
+      slot.set(build_wasi_trailers(entries)?);
       res.stream_with_trailers(map_body(resp.body), slot);
     }
     Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
@@ -331,7 +325,10 @@ async fn handle_wasi_http_server_request_inner(
         if let Some(rx) = rx.take()
           && let Ok(Ok(Some(entries))) = rx.await
         {
-          slot.set(build_wasi_trailers(entries));
+          match build_wasi_trailers(entries) {
+            Ok(hdrs) => slot.set(hdrs),
+            Err(err) => return Some((Err(err), (body, None, slot))),
+          }
         }
         None
       }));

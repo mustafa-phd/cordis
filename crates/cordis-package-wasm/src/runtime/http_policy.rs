@@ -146,12 +146,15 @@ pub(super) fn build_outbound_request_config(
 }
 #[cfg(feature = "bridge-http")]
 pub(crate) fn build_validated_request_config(
-  url: &str, method: String, headers: Vec<(String, String)>, timeout_ms: u64, max_body_bytes: Option<usize>, policy: &WasmHttpPolicy, caller: &Arc<WasmRpcCallerContext>,
+  url: &str, method: String, mut headers: Vec<(String, String)>, timeout_ms: u64, max_body_bytes: Option<usize>, policy: &WasmHttpPolicy, caller: &Arc<WasmRpcCallerContext>,
 ) -> Result<RequestConfig, String> {
   validate_outbound_http_method(&method)?;
   validate_http_headers_bounded(headers.iter().map(|(k, v)| (k.as_str(), v.as_bytes())))?;
   let parsed = Url::parse(url).map_err(|e| format!("invalid URL {url:?}: {e}"))?;
   check_target_url_policy(&parsed, caller, policy, "HTTP").map_err(UrlPolicyError::into_message)?;
+  if let Some(trace_ctx) = super::trace::current_trace_context() {
+    trace_ctx.child().inject_into_strings(&mut headers);
+  }
   let mut cfg = build_outbound_request_config(method, policy, caller, OutboundHttpTimeouts::from_overall(timeout_ms), max_body_bytes);
   for (k, v) in headers {
     cfg.config.headers.push_append(k, v);

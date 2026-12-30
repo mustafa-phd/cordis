@@ -107,6 +107,13 @@ Outbound HTTP client with SSRF protection, redirect validation, and bounded stre
 | `stream_write`        | `HttpStreamWriteRequest { stream_id: u64, chunk: Vec<u8> }`                                                                     | `HttpStreamWriteResponse { written: u32 }`                                                |
 | `stream_finish`       | `HttpStreamFinishRequest { stream_id: u64 }`                                                                                    | `HttpStreamOpenResponse { stream_id: u64, status: u16, headers: Vec<(String, String)> }`  |
 
+Supporting types:
+
+- `HttpStreamReadResponse`: `{ chunk: Vec<u8>, eof: bool }`
+- `HttpStreamReadOutcome` (enum):
+  - `0 = Chunk(HttpStreamReadResponse)`
+  - `1 = Closed { message: String }`
+
 ### 3.4 `fs` (`SERVICE_FS = "fs"`)
 
 Path-confined virtual filesystem (subject to per-plugin `fs_root` capability; single-call file reads and writes are bounded by `max_payload_bytes`, while `read_file_range` and `write_stream_*` support bounded chunked transfers above `max_payload_bytes`).
@@ -232,10 +239,12 @@ Server-side rendering head hooks, layout slot providers, fragment rendering, and
 | -------------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
 | `register_head_hook`       | `RegisterHeadHookRequest { event_name: String, priority: i32 }`                                | `RegisterHeadHookResponse { hook_id: u64 }`                             |
 | `unregister_head_hook`     | `UnregisterHeadHookRequest { hook_id: u64 }`                                                   | `UnregisterHeadHookResponse { removed: bool }`                          |
-| `register_slot_provider`   | `RegisterSlotProviderRequest { slot_name: String, source: SlotProviderSource, priority: i32 }` | `RegisterSlotProviderResponse { slot_id: u64 }`                         |
-| `unregister_slot_provider` | `UnregisterSlotProviderRequest { slot_id: u64 }`                                               | `UnregisterSlotProviderResponse { removed: bool }`                      |
-| `render_fragment`          | `RenderFragmentRequest { fragment: String, path: String, props: Vec<u8> }`                     | `RenderFragmentResponse { head: Vec<HeadElement>, body: FragmentBody }` |
-| `render_template`          | `RenderTemplateRequest { template_id: String, props: Vec<u8> }`                                | `RenderTemplateResponse { html: String, nonce: Option<String> }`        |
+| `register_slot_provider`     | `RegisterSlotProviderRequest { slot_name: String, source: SlotProviderSource, priority: i32 }` | `RegisterSlotProviderResponse { slot_id: u64 }`                         |
+| `unregister_slot_provider`   | `UnregisterSlotProviderRequest { slot_id: u64 }`                                               | `UnregisterSlotProviderResponse { removed: bool }`                      |
+| `register_template_helper`   | `RegisterTemplateHelperRequest { helper_name: String, event_name: String }`                    | `RegisterTemplateHelperResponse { helper_id: u64 }`                     |
+| `unregister_template_helper` | `UnregisterTemplateHelperRequest { helper_id: u64 }`                                           | `UnregisterTemplateHelperResponse { removed: bool }`                    |
+| `render_fragment`            | `RenderFragmentRequest { fragment: String, path: String, props: Vec<u8> }`                     | `RenderFragmentResponse { head: Vec<HeadElement>, body: FragmentBody }` |
+| `render_template`            | `RenderTemplateRequest { template_id: String, props: Vec<u8> }`                                | `RenderTemplateResponse { html: String, nonce: Option<String> }`        |
 
 Supporting enums and structs:
 
@@ -247,11 +256,13 @@ Supporting enums and structs:
   - `4 = Charset(String)`
   - `5 = HttpEquiv { http_equiv: String, content: String }`
   - `6 = Preload { href: String, as_type: String, crossorigin: Option<String> }`
+  - `7 = StyleBlock { css: String, precedence: Option<String>, key: Option<String> }`
+  - `8 = Stylesheet { href: String, precedence: Option<String> }`
 - `HtmlNode` (enum):
   - `0 = Text(String)`
   - `1 = Element { tag: String, attrs: Vec<(String, String)>, children: Vec<HtmlNode> }`
 - `FragmentBody` (enum): `0 = Text(String)`, `1 = Nodes(Vec<HtmlNode>)`, `2 = Error(String)`
-- `SlotProviderSource` (enum): `0 = Text(String)`, `1 = Event(String)`
+- `SlotProviderSource` (enum): `0 = Text(String)`, `1 = Event(String)`, `2 = FragmentEvent(String)`
 - `TemplateValue` (enum, for `render_template` `props` decoded as `BTreeMap<String, TemplateValue>`):
   - `0 = Null`, `1 = Bool(bool)`, `2 = Int(i64)`, `3 = Float(f64)`, `4 = String(String)`, `5 = List(Vec<TemplateValue>)`, `6 = Map(BTreeMap<String, TemplateValue>)`
 - `FragmentRequest`: `{ slot_id: u64, plugin: String, fragment: String, path: String, props: Vec<u8> }`
@@ -260,7 +271,9 @@ Supporting enums and structs:
 Host-to-guest callbacks (`guest.on-call("ssr", method, payload)`):
 
 - **Head hook (`method = event_name`)**: `(path: String, title: String)` -> `Vec<HeadElement>`
-- **Dynamic slot provider (`SlotProviderSource::Event(event_name)`)**: `(slot_name: String, props: Vec<u8>)` -> `String`
+- **Dynamic slot provider (`SlotProviderSource::Event(event_name)`)**: `(slot_name: String, props: Vec<u8>)` -> `String` (or `FragmentBody`)
+- **Fragment slot provider (`SlotProviderSource::FragmentEvent(event_name)`)**: `(slot_name: String, props: Vec<u8>)` -> `FragmentBody`
+- **Template helper (`method = event_name`)**: `Vec<TemplateValue>` -> `TemplateValue` (postcard-encoded arguments and return value, bounded by `max_payload_bytes`)
 
 ## 4. Concrete Byte-Level Example
 

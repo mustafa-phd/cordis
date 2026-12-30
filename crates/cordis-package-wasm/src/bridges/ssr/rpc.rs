@@ -267,10 +267,11 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
           if in_ssr_render() { return Err("re-entrant SSR render_fragment call is forbidden".to_owned()); }
           let (slot_res, head) = futures_util::future::join(bridge.render_slot_raw(&req.fragment, &req.props), bridge.collect_head_elements(&req.path, &req.fragment)).await;
           let body = match slot_res {
-            None => SsrFragmentBody::Text(req.path.clone()),
-            Some((SlotRawBody::Text(text), _)) => SsrFragmentBody::Nodes(vec![SsrHtmlNode::Text(text)]),
-            Some((SlotRawBody::Nodes(nodes), _)) => SsrFragmentBody::Nodes(nodes),
-            Some((SlotRawBody::Error(err), _)) => SsrFragmentBody::Error(err),
+            Ok(None) => SsrFragmentBody::Text(req.path.clone()),
+            Ok(Some((SlotRawBody::Text(text), _))) => SsrFragmentBody::Nodes(vec![SsrHtmlNode::Text(text)]),
+            Ok(Some((SlotRawBody::Nodes(nodes), _))) => SsrFragmentBody::Nodes(nodes),
+            Ok(Some((SlotRawBody::Error(err), _))) => SsrFragmentBody::Error(err),
+            Err(err) => SsrFragmentBody::Error(err.to_string()),
           };
           encode_rpc_bounded(&RenderFragmentResponse { head, body }, max_bytes)
         },
@@ -290,21 +291,21 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
             };
             struct CancelOnDrop(Arc<AtomicBool>);
             impl Drop for CancelOnDrop { fn drop(&mut self) { self.0.store(true, Ordering::Release) } }
-            let render_timeout = svc.render_timeout().unwrap_or(std::time::Duration::from_secs(5));
             let permit = svc.acquire_render_permit().await.map_err(|e| e.redacted_message().to_owned())?;
             let cancel = Arc::new(AtomicBool::new(false));
             let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
             let caller_stack = crate::runtime::current_active_plugin_stack();
             let tpl_req = cordis_template::TemplateRequest { path: req.template_id, props };
-            let rendered = tokio::time::timeout(
-              render_timeout,
-              cordis_template::TemplateService::render_scoped_with_permit_and_cancel_with_scope(&svc, caller.ctx(), tpl_req, permit, Arc::clone(&cancel), move || {
-                BlockingRenderGuard::enter(caller_stack)
-              }),
-            )
-              .await
-              .map_err(|_| cordis_template::VmErrorKind::Cancelled.redacted_label().to_owned())?
-              .map_err(|e| e.redacted_message().to_owned())?;
+            let render_fut = cordis_template::TemplateService::render_scoped_with_permit_and_cancel_with_scope(&svc, caller.ctx(), tpl_req, permit, Arc::clone(&cancel), move || {
+              BlockingRenderGuard::enter(caller_stack)
+            });
+            let rendered = match svc.render_timeout() {
+              Some(render_timeout) => tokio::time::timeout(render_timeout, render_fut)
+                .await
+                .map_err(|_| cordis_template::VmErrorKind::Cancelled.redacted_label().to_owned())?,
+              None => render_fut.await,
+            }
+            .map_err(|e| e.redacted_message().to_owned())?;
             encode_rpc_bounded(&RenderTemplateResponse { html: rendered.html, nonce: rendered.nonce }, max_bytes)
           }
           #[cfg(not(feature = "bridge-template"))]

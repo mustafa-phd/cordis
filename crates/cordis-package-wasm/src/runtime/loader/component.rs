@@ -91,7 +91,14 @@ impl WasmPluginLoader {
   }
   fn clamp_inject(inject: Inject, allowed: &std::collections::HashSet<String>) -> Inject {
     let names = inject.names();
-    if names.iter().all(|n| allowed.contains(n)) { inject } else { Inject::from_names(names.into_iter().filter(|n| allowed.contains(n))) }
+    if names.iter().all(|n| allowed.contains(n)) {
+      return inject;
+    }
+    let required: std::collections::HashSet<String> = match cordis_core::Context::new().inject(inject, |_| Ok(cordis_core::EffectOutput::None)).map(|f| f.snapshot()) {
+      Ok(cordis_core::FiberSnapshot::Pending { missing }) => missing.into_iter().collect(),
+      _ => std::collections::HashSet::new(),
+    };
+    names.into_iter().filter(|n| allowed.contains(n)).fold(Inject::empty(), |out, name| if required.contains(&name) { out.with_name(name) } else { out.optional_name(name) })
   }
   fn build_component(component_name: String, inject: Inject, spec: Arc<ComponentSpec>) -> Component {
     Component::from_executor(Arc::new(move |ctx, raw_config| {

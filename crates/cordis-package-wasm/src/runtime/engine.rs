@@ -348,7 +348,7 @@ fn configure_compilation_cache(cfg: &mut Config, limits: &WasmResourceLimits) ->
   }
   let mut cache_cfg = CacheConfig::new();
   if let Some(ref dir) = limits.compilation_cache_dir {
-    std::fs::create_dir_all(dir).map_err(|source| WasmHostError::Io { path: dir.clone(), source })?;
+    let _pinned = crate::safe_open::create_dir_all_nofollow_temp(dir, true).map_err(|source| WasmHostError::Io { path: dir.clone(), source })?;
     cache_cfg.with_directory(dir);
     let cache = Cache::new(cache_cfg).map_err(|e| WasmHostError::Wasmtime(wasmtime::Error::msg(format!("failed to initialize wasmtime compilation cache at `{}`: {e}", dir.display()))))?;
     cfg.cache(Some(cache.clone()));

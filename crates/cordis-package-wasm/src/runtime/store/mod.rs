@@ -168,17 +168,19 @@ impl WasmStoreState {
       wb.monotonic_clock(DeniedMonotonicClock);
     }
     for mount in &wp.preopened_dirs {
-      let canon_host =
-        std::fs::canonicalize(&mount.host_path).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to canonicalize WASI preopened host directory {:?}: {e}", mount.host_path)))?;
-      if !canon_host.is_dir() {
-        return Err(WasmHostError::CapabilityDenied(format!("WASI preopened host path {:?} is not a directory", mount.host_path)));
-      }
+      let pinned_dir = crate::safe_open::open_dir_nofollow(std::path::Path::new(&mount.host_path))
+        .map_err(|e| WasmHostError::CapabilityDenied(format!("failed to open WASI preopened host directory {:?}: {e}", mount.host_path)))?;
       let perms = match mount.mode {
         WasmWasiPreopenMode::ReadOnly => FsPerms::ReadOnly,
         WasmWasiPreopenMode::ReadWrite => FsPerms::ReadWrite,
       };
-      wb.preopened_dir(&canon_host, &mount.guest_path, perms)
+      #[cfg(target_os = "linux")]
+      let preopen_path = std::path::PathBuf::from(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&pinned_dir)));
+      #[cfg(not(target_os = "linux"))]
+      let preopen_path = std::path::Path::new(&mount.host_path);
+      wb.preopened_dir(&preopen_path, &mount.guest_path, perms)
         .map_err(|e| WasmHostError::CapabilityDenied(format!("failed to configure WASI preopened directory {:?} -> {:?}: {e}", mount.host_path, mount.guest_path)))?;
+      drop(pinned_dir);
     }
     wb.allow_tcp(wp.allow_tcp).allow_udp(wp.allow_udp).allow_ip_name_lookup(wp.allow_ip_name_lookup);
     let (has_bind_addrs, allow_outbound_tcp, allow_outbound_udp) = match &compiled.socket_policy {

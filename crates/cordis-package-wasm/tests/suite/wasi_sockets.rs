@@ -1912,7 +1912,7 @@ async fn wasi_sockets_wildcard_tcp_and_udp_binds_and_listens_succeed_when_allowl
   h2.call_event("d", vec![]).await.expect("unallowlisted 0.0.0.0:54322 TCP bind must return AccessDenied");
   f2.dispose().await.unwrap();
 
-  // 3. Wildcard UDP binds on 0.0.0.0 and :: (ephemeral port 0 and explicit non-zero port).
+  // 3. Wildcard UDP binds on 0.0.0.0 and :: (ephemeral port 0 allowed; explicit non-zero port denied by *:0 rule).
   let explicit_udp_v4 = format!("0.0.0.0:{explicit_v4_port}");
   let explicit_udp_v6 = format!("[::]:{explicit_v6_port}");
   let udp_policy = WasmWasiPolicy::new().with_udp(true).with_allowed_bind_addrs(["0.0.0.0:0", "[::]:0"]);
@@ -1921,9 +1921,13 @@ async fn wasi_sockets_wildcard_tcp_and_udp_binds_and_listens_succeed_when_allowl
   let udp_compiled = compile_bytes(&udp_loader, "udp-wild", common::e2e_guest_wasm_bytes().to_vec(), CompileOptions::default()).await.unwrap();
   let (uf, uh, _) = common::mount_compiled(&ctx, &udp_loader, udp_compiled, Inject::default(), Some(udp_manifest), e2e_cfg("udp_wild"), None).await;
 
-  for bind_addr in ["0.0.0.0:0", "[::]:0", explicit_udp_v4.as_str(), explicit_udp_v6.as_str()] {
+  for bind_addr in ["0.0.0.0:0", "[::]:0"] {
     let bound = uh.call_service("udp_wild", "udp_bind", encode_postcard(&bind_addr.to_owned()).unwrap()).await.unwrap_or_else(|e| panic!("allowlisted wildcard UDP bind {bind_addr} failed: {e}"));
     assert!(!bound.is_empty());
+  }
+  for denied_addr in [explicit_udp_v4.as_str(), explicit_udp_v6.as_str()] {
+    let err = uh.call_service("udp_wild", "udp_bind", encode_postcard(&denied_addr.to_owned()).unwrap()).await.unwrap_err();
+    assert!(err.to_string().contains("udp bind failed"), "expected fixed-port UDP bind {denied_addr} to be denied under *:0 rule, got: {err}");
   }
   uf.dispose().await.unwrap();
 

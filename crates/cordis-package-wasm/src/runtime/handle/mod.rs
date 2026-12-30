@@ -514,8 +514,11 @@ impl WasmPluginHandle {
   pub async fn handle_wasi_http_request(&self, req: WasiHttpIncomingRequestData) -> Result<WasiHttpOutgoingResponseData, WasmHostError> {
     let (label, max) = (|| Cow::Borrowed("wasi:http/incoming-handler.handle"), self.host.factory.spec.limits.max_payload_bytes);
     self.check_payload_size(WasmLifecycleStage::Call, label, req.body.len(), max)?;
-    let resp = self
-      .run_invocation(
+    let trace_ctx = crate::runtime::trace::WasmTraceContext::extract_or_new_from_bytes(req.headers.iter().map(|(k, v)| (k.as_str(), v.as_slice())));
+    let span_started = self.host.factory.spec.observer.as_ref().filter(|o| o.has_span_hook()).map(|_| Instant::now());
+    let result = crate::runtime::trace::with_trace_context(
+      trace_ctx.clone(),
+      self.run_invocation(
         WasmLifecycleStage::Call,
         label,
         0,
@@ -532,8 +535,14 @@ impl WasmPluginHandle {
           }
         },
         |_, guest_res, _| guest_res.map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(self.call_err_ctx(WasmLifecycleStage::Call, label().as_ref()))),
-      )
-      .await?;
+      ),
+    )
+    .await;
+    if let (Some(obs), Some(started)) = (&self.host.factory.spec.observer, span_started) {
+      let dur = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+      obs.record_span(&trace_ctx.to_span_record(label().as_ref(), dur, result.is_err()));
+    }
+    let resp = result?;
     self.check_return_size(label, resp.body.len(), max)?;
     Ok(resp)
   }
@@ -541,6 +550,7 @@ impl WasmPluginHandle {
   pub async fn handle_wasi_http_request_streaming(&self, req: WasiHttpStreamingIncomingRequest) -> Result<WasiHttpStreamingOutgoingResponse, WasmHostError> {
     let (stage, label_str) = (WasmLifecycleStage::Call, "wasi:http/incoming-handler.handle");
     let (err_ctx, timeout) = (|| WasmErrorContext::new(&*self.plugin_name, stage).with_event(label_str), self.host.factory.spec.limits.max_call_duration);
+    let trace_ctx = crate::runtime::trace::WasmTraceContext::extract_or_new_from_bytes(req.headers.iter().map(|(k, v)| (k.as_str(), v.as_slice())));
     let CheckedOutInstance { mut live, permit, next_stack, deadline, dispose_rx } = self.checkout_instance_owned(stage, &|| Cow::Borrowed(label_str)).await?;
     if !matches!(live.bindings, LiveBindings::WasiHttpProxy(_)) {
       let mut idle = lock(&self.host.idle);
@@ -571,24 +581,36 @@ impl WasmPluginHandle {
       struct StreamingInvocationGuard {
         observer: Option<WasmPluginObserver>,
         started: Option<Instant>,
+        trace_ctx: crate::runtime::trace::WasmTraceContext,
         recorded: bool,
       }
       impl Drop for StreamingInvocationGuard {
         fn drop(&mut self) {
-          if !self.recorded
-            && let (Some(obs), Some(started)) = (&self.observer, self.started)
-          {
-            obs.record_invocation(0, u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+          if let (Some(obs), Some(started)) = (&self.observer, self.started) {
+            let dur = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            if !self.recorded {
+              obs.record_invocation(0, dur);
+            }
+            if obs.has_span_hook() {
+              obs.record_span(&self.trace_ctx.to_span_record("wasi:http/incoming-handler.handle", dur, false));
+            }
           }
         }
       }
-      let mut inv_guard = StreamingInvocationGuard { observer: host.factory.spec.observer.clone(), started, recorded: false };
+      let mut inv_guard = StreamingInvocationGuard { observer: host.factory.spec.observer.clone(), started, trace_ctx: trace_ctx.clone(), recorded: false };
       let record_err = |guard: &mut StreamingInvocationGuard, live: &LivePluginInstance, err: &WasmHostError| {
         guard.recorded = true;
         Self::record_obs(&host, live, started, initial_fuel, false);
         if let Some(obs) = &guard.observer {
           obs.record_error(err);
+          if obs.has_span_hook()
+            && let Some(s) = started
+          {
+            let dur = u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX);
+            obs.record_span(&guard.trace_ctx.to_span_record(label_str, dur, true));
+          }
         }
+        guard.observer = None;
       };
       let (mut deadline, mut dispose_rx) = (deadline, dispose_rx);
       let outcome = {
@@ -598,7 +620,14 @@ impl WasmPluginHandle {
           };
           proxy.call_handle(&mut live.store, req_res, out_res).await
         };
-        race_disposed_inner(&host.disposing, &host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), ACTIVE_PLUGIN_STACK.scope(next_stack, call_fut)).await
+        race_disposed_inner(
+          &host.disposing,
+          &host.dispose_tx,
+          &mut dispose_rx,
+          timeout.map(|dur| (dur, &mut deadline)),
+          crate::runtime::trace::with_trace_context(trace_ctx, ACTIVE_PLUGIN_STACK.scope(next_stack, call_fut)),
+        )
+        .await
       };
       if let Some(Ok(Ok(()))) = outcome {
         if let Err(err) = reconcile_wasi_fuel(&mut live.store.as_context_mut()) {

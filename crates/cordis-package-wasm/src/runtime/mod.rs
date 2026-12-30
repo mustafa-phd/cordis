@@ -13,6 +13,7 @@ mod rpc;
 mod store;
 #[cfg(any(feature = "wasi-http", feature = "bridges"))]
 pub(crate) mod stream_core;
+pub(crate) mod trace;
 #[cfg(feature = "wasi-cloud")]
 mod wasi_cloud;
 #[cfg(feature = "wasi-http")]
@@ -46,6 +47,7 @@ pub use loader::{CompileOptions, ComponentOptions, WasmPluginLoader, WasmSource}
 pub(crate) use rpc::WasmRpcOutput;
 pub use rpc::{WasmRpcCallerContext, WasmRpcService};
 pub use store::WasmStoreState;
+pub use trace::{WasmSpanRecord, WasmTraceContext, current_trace_context, with_trace_context};
 #[cfg(feature = "wasi-http")]
 pub use wasi_http::{
   DEFAULT_MAX_HTTP_CHAIN_DEPTH, ErrorCode as WasiHttpErrorCode, LOCAL_HTTP_SERVICE_DOMAIN, WasiHttpIncomingRequestData, WasiHttpOutboundHook, WasiHttpOutboundHookOutcome, WasiHttpOutboundHookRequest,

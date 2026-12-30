@@ -15,6 +15,9 @@ mod common;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "../../../tests/common_cfg_val.rs"]
 pub(crate) mod common_cfg_val;
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
+#[path = "suite/insights_regression.rs"]
+mod insights_regression;
 #[cfg(all(feature = "host", feature = "wasi-cloud", not(target_arch = "wasm32")))]
 #[path = "suite/kv_wal.rs"]
 mod kv_wal;
@@ -196,9 +199,12 @@ mod doc_sync {
     let wire_format = fs::read_to_string(crate_dir.join("wit/wire-format.md")).expect("read wit/wire-format.md");
     for rpc in [
       "read_file_range", "write_stream_open", "write_stream_chunk", "write_stream_finish", "write_stream_abort", "register_inbound_streaming_route", "register_duplex_streaming_route",
-      "request_body_read", "request_body_close",
+      "request_body_read", "request_body_close", "register_template_helper", "unregister_template_helper",
     ] {
       assert!(wire_format.contains(&format!("`{rpc}`")), "wit/wire-format.md must document RPC `{rpc}`");
+    }
+    for token in ["StyleBlock", "Stylesheet", "FragmentEvent", "HttpStreamReadOutcome"] {
+      assert!(wire_format.contains(token), "wit/wire-format.md must document `{token}`");
     }
   }
 }
