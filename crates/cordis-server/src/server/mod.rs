@@ -156,6 +156,8 @@ struct ServerState {
   security_headers: Vec<(HeaderName, HeaderValue)>,
   bound_port: u16,
   bound_unix_socket: Option<String>,
+  #[cfg(unix)]
+  bound_unix_socket_id: Option<(u64, u64)>,
   active: AtomicUsize,
   drain: Notify,
   flags: ServerFlags,
@@ -393,7 +395,7 @@ impl Service for Server {
   }
 }
 impl Server {
-  fn create(ctx: &Context, config: ServerConfig, bound_port: u16, bound_unix_socket: Option<String>) -> Res<Self> {
+  fn create(ctx: &Context, config: ServerConfig, bound_port: u16, bound_unix_socket: Option<String>, #[cfg(unix)] bound_unix_socket_id: Option<(u64, u64)>) -> Res<Self> {
     let request_id_header = config.request_id_header.as_deref().filter(|k| cordis_http::is_valid_http_token(k)).and_then(|k| HeaderName::from_bytes(k.as_bytes()).ok());
     let security_headers = if config.security_headers.enabled {
       let sh = &config.security_headers;
@@ -418,6 +420,8 @@ impl Server {
       security_headers,
       bound_port,
       bound_unix_socket,
+      #[cfg(unix)]
+      bound_unix_socket_id,
       active: AtomicUsize::new(0),
       drain: Notify::new(),
       flags: ServerFlags::default(),
@@ -445,6 +449,10 @@ impl Server {
     Ok(server)
   }
   pub async fn start(ctx: &Context, cfg: ServerConfig) -> Res<Self> {
+    #[cfg(unix)]
+    let mut sock_cleanup = UnixSocketCleanup(None);
+    #[cfg(unix)]
+    let mut bound_unix_socket_id = None;
     let (port, bound_unix_socket, listener) = if let Some(ref raw_path) = cfg.unix_socket {
       ensure!(!raw_path.is_empty(), ServerError::internal("unix_socket path must not be empty"));
       ensure!(!raw_path.contains('\0'), ServerError::internal("unix_socket path must not contain NUL bytes"));
@@ -454,7 +462,11 @@ impl Server {
         if let Some(mode) = cfg.unix_socket_mode {
           ensure!(mode <= 0o7777, ServerError::internal("unix_socket_mode must be <= 0o7777"));
         }
-        let listener = bind_unix_listener(raw_path, cfg.unix_socket_mode)?;
+        let path = raw_path.clone();
+        let mode = cfg.unix_socket_mode;
+        let (listener, cleanup) = tokio::task::spawn_blocking(move || bind_unix_listener(&path, mode)).await.map_err(|e| ServerError::internal(format!("bind unix socket task failed: {e}")))??;
+        bound_unix_socket_id = cleanup.id();
+        sock_cleanup = cleanup;
         (0, Some(raw_path.clone()), ntex::ServerListener::Unix(listener))
       }
       #[cfg(not(unix))]
@@ -465,15 +477,16 @@ impl Server {
         .ok_or_else(|| ServerError::internal(format!("bind {}:{}-{}: no port", cfg.host, cfg.port, cfg.max_port.unwrap_or(cfg.port))))?;
       (port, None, ntex::ServerListener::Tcp(listener))
     };
-    #[cfg(unix)]
-    let mut sock_cleanup = UnixSocketCleanup(bound_unix_socket.clone());
     #[cfg(feature = "tls")]
     let tls = cfg.tls.as_ref().map(build_ntex_tls_server_config).transpose()?;
     #[cfg(not(feature = "tls"))]
     ensure!(cfg.tls.is_none(), ServerError::internal("TLS support requires the `tls` feature"));
     let workers = cfg.workers.unwrap_or(1).max(1);
     let thread_name = if bound_unix_socket.is_some() { "cordis-server-unix".to_owned() } else { format!("cordis-server-{port}") };
-    let server = Self::create(ctx, cfg, port, bound_unix_socket)?;
+    let server = Self::create(
+      ctx, cfg, port, bound_unix_socket, #[cfg(unix)]
+      bound_unix_socket_id,
+    )?;
     let (st, (rtx, rrx)) = (Arc::clone(&server.state), oneshot::channel());
     let th = std::thread::Builder::new()
       .name(thread_name)
@@ -487,15 +500,16 @@ impl Server {
     let (srv, sys) = rrx.await.map_err(|_| ServerError::internal("server thread stopped"))?.map_err(ServerError::internal)?;
     *lock(&server.state.runtime) = Some((srv, sys, Some(th)));
     #[cfg(unix)]
-    {
-      sock_cleanup.0 = None;
-    }
+    sock_cleanup.disarm();
     Ok(server)
   }
 
   pub fn new_in_memory(ctx: &Context, cfg: ServerConfig) -> Res<Self> {
     let p = cfg.port;
-    Self::create(ctx, cfg, p, None)
+    Self::create(
+      ctx, cfg, p, None, #[cfg(unix)]
+      None,
+    )
   }
   pub fn port(&self) -> u16 {
     self.state.bound_port
@@ -662,8 +676,9 @@ impl Server {
       }
     }
     #[cfg(unix)]
-    if let Some(ref path) = self.state.bound_unix_socket {
-      let _ = std::fs::remove_file(path);
+    if let (Some(path), Some((dev, ino))) = (self.state.bound_unix_socket.clone(), self.state.bound_unix_socket_id) {
+      let sock = BoundUnixSocket { path, dev, ino };
+      let _ = tokio::task::spawn_blocking(move || remove_unix_socket_if_owned(&sock)).await;
     }
     drop({
       let mut m = lock(&self.state.dispatch_write);
@@ -677,47 +692,126 @@ impl Server {
   impl_route_methods!(server);
 }
 #[cfg(unix)]
-struct UnixSocketCleanup(Option<String>);
+struct BoundUnixSocket {
+  path: String,
+  dev: u64,
+  ino: u64,
+}
+#[cfg(unix)]
+fn remove_unix_socket_if_owned(sock: &BoundUnixSocket) {
+  use std::os::unix::fs::MetadataExt;
+  if let Ok(meta) = std::fs::symlink_metadata(&sock.path)
+    && meta.dev() == sock.dev
+    && meta.ino() == sock.ino
+  {
+    let _ = std::fs::remove_file(&sock.path);
+  }
+}
+#[cfg(unix)]
+struct UnixSocketCleanup(Option<BoundUnixSocket>);
+#[cfg(unix)]
+impl UnixSocketCleanup {
+  fn id(&self) -> Option<(u64, u64)> {
+    self.0.as_ref().map(|s| (s.dev, s.ino))
+  }
+  fn disarm(&mut self) {
+    self.0 = None;
+  }
+}
 #[cfg(unix)]
 impl Drop for UnixSocketCleanup {
   fn drop(&mut self) {
-    if let Some(path) = self.0.take() {
-      let _ = std::fs::remove_file(path);
+    if let Some(sock) = self.0.take() {
+      if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        drop(handle.spawn_blocking(move || remove_unix_socket_if_owned(&sock)));
+      } else {
+        remove_unix_socket_if_owned(&sock);
+      }
     }
   }
 }
 #[cfg(unix)]
-fn bind_unix_listener(path: &str, mode: Option<u32>) -> Res<std::os::unix::net::UnixListener> {
+struct UnixSocketStageGuard {
+  dir: std::path::PathBuf,
+  sock: Option<std::path::PathBuf>,
+}
+#[cfg(unix)]
+impl Drop for UnixSocketStageGuard {
+  fn drop(&mut self) {
+    if let Some(sock) = self.sock.take() {
+      let _ = std::fs::remove_file(sock);
+    }
+    let _ = std::fs::remove_dir(&self.dir);
+  }
+}
+#[cfg(unix)]
+fn verify_unix_socket_target(path: &str) -> Res {
   use std::io::ErrorKind;
-  use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-  use std::os::unix::net::{UnixListener, UnixStream};
+  use std::os::unix::fs::FileTypeExt;
+  use std::os::unix::net::UnixStream;
   match std::fs::symlink_metadata(path) {
     Ok(meta) => {
       ensure!(meta.file_type().is_socket(), ServerError::internal(format!("bind unix socket {path}: path already exists and is not a socket")));
       match UnixStream::connect(path) {
-        Ok(_) => return Err(ServerError::internal(format!("bind unix socket {path}: socket is already in use"))),
-        Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {
-          if let Err(rm_err) = std::fs::remove_file(path)
-            && rm_err.kind() != ErrorKind::NotFound
-          {
-            return Err(ServerError::internal(format!("remove stale unix socket {path}: {rm_err}")));
-          }
-        }
-        Err(e) => return Err(ServerError::internal(format!("probe unix socket {path}: {e}"))),
+        Ok(_) => Err(ServerError::internal(format!("bind unix socket {path}: socket is already in use"))),
+        Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => Ok(()),
+        Err(e) => Err(ServerError::internal(format!("probe unix socket {path}: {e}"))),
       }
     }
-    Err(e) if e.kind() == ErrorKind::NotFound => {}
-    Err(e) => return Err(ServerError::internal(format!("stat unix socket {path}: {e}"))),
+    Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+    Err(e) => Err(ServerError::internal(format!("stat unix socket {path}: {e}"))),
   }
-  let listener = UnixListener::bind(path).map_err(|e| ServerError::internal(format!("bind unix socket {path}: {e}")))?;
-  if let Some(mode) = mode
-    && let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-  {
-    drop(listener);
-    let _ = std::fs::remove_file(path);
-    return Err(ServerError::internal(format!("set unix socket permissions {path}: {e}")));
+}
+#[cfg(unix)]
+fn create_unix_stage_dir(parent: Option<&std::path::Path>, path: &str) -> Res<std::path::PathBuf> {
+  use std::io::ErrorKind;
+  use std::os::unix::fs::DirBuilderExt;
+  static NEXT_UNIX_STAGE_ID: AtomicU64 = AtomicU64::new(0);
+  let pid = std::process::id();
+  for _ in 0..64 {
+    let seq = NEXT_UNIX_STAGE_ID.fetch_add(1, Ordering::Relaxed);
+    let name = format!(".c{pid:x}-{seq:x}");
+    let dir = match parent {
+      Some(p) => p.join(&name),
+      None => std::path::PathBuf::from(&name),
+    };
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+      Ok(()) => return Ok(dir),
+      Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+      Err(e) => return Err(ServerError::internal(format!("create unix socket staging directory for {path}: {e}"))),
+    }
   }
-  Ok(listener)
+  Err(ServerError::internal(format!("create unix socket staging directory for {path}: too many name collisions")))
+}
+#[cfg(unix)]
+fn bind_unix_listener(path: &str, mode: Option<u32>) -> Res<(std::os::unix::net::UnixListener, UnixSocketCleanup)> {
+  use std::io::ErrorKind;
+  use std::os::unix::fs::{MetadataExt, PermissionsExt};
+  use std::os::unix::net::UnixListener;
+  let target = std::path::Path::new(path);
+  ensure!(target.file_name().is_some(), ServerError::internal(format!("bind unix socket {path}: invalid socket path")));
+  verify_unix_socket_target(path)?;
+  let parent = target.parent().filter(|p| !p.as_os_str().is_empty());
+  let stage_dir = create_unix_stage_dir(parent, path)?;
+  let staged_sock = stage_dir.join("s");
+  let mut stage_guard = UnixSocketStageGuard { dir: stage_dir, sock: Some(staged_sock.clone()) };
+  let listener = UnixListener::bind(&staged_sock).map_err(|e| {
+    if e.kind() == ErrorKind::InvalidInput {
+      ServerError::internal(format!("bind unix socket {path}: staged socket path {} exceeds OS sun_path limit ({e})", staged_sock.display()))
+    } else {
+      ServerError::internal(format!("bind unix socket {path}: {e}"))
+    }
+  })?;
+  let meta = std::fs::symlink_metadata(&staged_sock).map_err(|e| ServerError::internal(format!("stat staged unix socket {path}: {e}")))?;
+  let (dev, ino) = (meta.dev(), meta.ino());
+  if let Some(mode) = mode {
+    std::fs::set_permissions(&staged_sock, std::fs::Permissions::from_mode(mode)).map_err(|e| ServerError::internal(format!("set unix socket permissions {path}: {e}")))?;
+  }
+  verify_unix_socket_target(path)?;
+  std::fs::rename(&staged_sock, target).map_err(|e| ServerError::internal(format!("publish unix socket {path}: {e}")))?;
+  stage_guard.sock = None;
+  drop(stage_guard);
+  Ok((listener, UnixSocketCleanup(Some(BoundUnixSocket { path: path.to_owned(), dev, ino }))))
 }
 fn join_prefix(prefix: &str, path: &str) -> String {
   match (prefix.is_empty(), RoutePath::new(path).as_str()) {
