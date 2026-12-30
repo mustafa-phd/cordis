@@ -317,6 +317,10 @@ pub(super) fn compute_next_repeat_schedule(
 ) -> NextSchedule {
   let (misfire, threshold, buffer_one) = (state.opts().and_then(|o| o.misfire), state.misfire_threshold(), state.overlap_policy() == OverlapPolicy::BufferOne);
   match spec {
+    RepeatSpec::FixedDelay(d) => {
+      let delay = *d;
+      Some(Ok((delay, now.checked_add(delay))))
+    }
     RepeatSpec::Every(p) => {
       let period = *p;
       let (delay, logical) = match (!was_rescheduled).then_some(due_deadline).flatten() {

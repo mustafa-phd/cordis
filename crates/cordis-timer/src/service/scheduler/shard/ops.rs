@@ -277,8 +277,11 @@ impl ShardInner {
     let kind = match &body {
       JobBody::After(_, Some(_)) => TimerKind::At,
       JobBody::After(_, None) => TimerKind::After,
-      JobBody::Repeat(rb) if matches!(rb.spec, RepeatSpec::Cron(..)) => TimerKind::Cron,
-      JobBody::Repeat(_) => TimerKind::Every,
+      JobBody::Repeat(rb) => match rb.spec {
+        RepeatSpec::Every(_) => TimerKind::Every,
+        RepeatSpec::FixedDelay(_) => TimerKind::FixedDelay,
+        RepeatSpec::Cron(..) => TimerKind::Cron,
+      },
     };
     let state = Arc::new(JobState {
       id,
@@ -432,6 +435,7 @@ impl ShardInner {
               let p_ms = i64::try_from(p.as_millis()).ok().filter(|&ms| ms > 0);
               (realign_window(&j.state, now_ms, wc_anchored, p_ms, || rem), true)
             }
+            RepeatSpec::FixedDelay(_) if rb.spec.is_wall_clock(j.state.opts()) => (realign_window(&j.state, now_ms, wc_anchored, None, || rem), true),
             _ => (RealignAction::Keep, false),
           },
         };

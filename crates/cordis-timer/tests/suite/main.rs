@@ -16,6 +16,8 @@ mod absolute_oneshot;
 mod allow_all_caps;
 mod exclusion_calendar;
 #[cfg(not(target_arch = "wasm32"))]
+mod fixed_delay;
+#[cfg(not(target_arch = "wasm32"))]
 mod interrupt;
 #[cfg(not(target_arch = "wasm32"))]
 mod lifecycle_events;

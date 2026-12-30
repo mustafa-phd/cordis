@@ -85,11 +85,16 @@ pub(in crate::service) enum RunOutcome {
 #[derive(Clone)]
 pub(in crate::service) enum RepeatSpec {
   Every(Duration),
+  FixedDelay(Duration),
   Cron(Arc<CronSchedule>, i64),
 }
 impl RepeatSpec {
   pub(super) fn label(&self) -> &'static str {
-    if matches!(self, Self::Cron(..)) { "timer cron" } else { "timer every" }
+    match self {
+      Self::Every(_) => "timer every",
+      Self::FixedDelay(_) => "timer fixed_delay",
+      Self::Cron(..) => "timer cron",
+    }
   }
   pub(in crate::service) fn next_fire_ms(&self, state: &JobState, cur_ms: i64) -> Option<i64> {
     let (cal, end_at_ms) = (state.exclusion_calendar(), state.opts().and_then(|o| o.end_at_ms));
@@ -99,6 +104,7 @@ impl RepeatSpec {
         let cand = state.opts().and_then(|o| o.start_at_ms).map_or(cand, |s| cand.max(s));
         if let Some(cal) = cal { cal.next_allowed_every_ms(cand, ms, end_at_ms) } else { Some(cand) }
       }),
+      Self::FixedDelay(_) => None,
       Self::Cron(cron, _) => {
         let eff = state.opts().and_then(|o| o.start_at_ms).map_or(cur_ms, |s| cur_ms.max(s.saturating_sub(1)));
         if let Some(cal) = cal { cal.next_allowed_cron_ms(cron, eff, end_at_ms) } else { cron.next_utc_millis_after(eff) }
@@ -111,7 +117,7 @@ impl RepeatSpec {
   }
   pub(super) fn initial_next(&self, now: Instant, now_ms: i64, saved_rem: Option<Duration>) -> NextSchedule {
     match self {
-      Self::Every(period) => Some(Ok((saved_rem.unwrap_or(*period), None))),
+      Self::Every(period) | Self::FixedDelay(period) => Some(Ok((saved_rem.unwrap_or(*period), None))),
       Self::Cron(..) => saved_rem.map_or(Some(Err(now_ms)), |delay| Some(Ok((delay, now.checked_add(delay))))),
     }
   }
@@ -120,7 +126,7 @@ impl RepeatSpec {
       Some(Ok((delay, logical))) => {
         let period_ms = match self {
           Self::Every(p) => i64::try_from(p.as_millis()).ok().filter(|&ms| ms > 0),
-          Self::Cron(..) => None,
+          Self::FixedDelay(_) | Self::Cron(..) => None,
         };
         compute_delay_plan(state, now, now_ms, delay, logical, period_ms)
       }
