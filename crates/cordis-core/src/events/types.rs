@@ -14,6 +14,7 @@ use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::{
   any::Any,
+  cell::Cell,
   collections::VecDeque,
   fmt,
   future::Future,
@@ -44,9 +45,39 @@ pub(super) const MAX_WILDCARD_MULTI_SEGMENTS: usize = 16;
 pub(super) const STATE_DEAD: usize = 0;
 pub(super) const STATE_UNBOUNDED: usize = usize::MAX;
 pub(super) const DEFAULT_MAX_TRACE_DISPATCHES: usize = 4096;
+pub(super) const MAX_SYNC_EMIT_DEPTH: u16 = 64;
 pub(super) static NEXT_BUS_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+  static SYNC_EMIT_DEPTH: Cell<u16> = const { Cell::new(0) };
+}
+pub(super) struct SyncDepthGuard;
+impl SyncDepthGuard {
+  #[inline(always)]
+  pub(super) fn enter() -> Option<Self> {
+    SYNC_EMIT_DEPTH.with(|c| {
+      let d = c.get();
+      (d < MAX_SYNC_EMIT_DEPTH).then(|| (c.set(d + 1), Self).1)
+    })
+  }
+  #[inline(always)]
+  pub(super) fn is_at_limit() -> bool {
+    SYNC_EMIT_DEPTH.with(|c| c.get() >= MAX_SYNC_EMIT_DEPTH)
+  }
+  #[cold]
+  #[inline(never)]
+  pub(super) fn depth_err(name: &str) -> String {
+    format!("event \"{name}\" exceeded maximum sync recursion depth ({MAX_SYNC_EMIT_DEPTH})")
+  }
+}
+impl Drop for SyncDepthGuard {
+  #[inline(always)]
+  fn drop(&mut self) {
+    SYNC_EMIT_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
+  }
+}
 
 pub(super) type ErrMsg = String;
 pub(super) type ErrList = Vec<String>;
@@ -72,14 +103,7 @@ pub(super) enum FastSlice<F> {
   Many(Arc<[F]>),
 }
 impl<F> FastSlice<F> {
-  #[inline(always)]
-  pub(super) fn as_slice(&self) -> &[F] {
-    match self {
-      Self::One(f) => std::slice::from_ref(f),
-      Self::Two(pair) => pair.as_slice(),
-      Self::Many(s) => s,
-    }
-  }
+  impl_ctx_fwd!(priv: as_slice() -> &[F] => |s| match s { Self::One(f) => std::slice::from_ref(f), Self::Two(pair) => pair.as_slice(), Self::Many(s) => s };);
 }
 pub(super) type FastSync<P> = FastSlice<TypedSyncEmit<P>>;
 pub(super) type FastMutSync<P> = FastSlice<TypedMutSyncEmit<P>>;
@@ -131,7 +155,7 @@ event_modes!(SyncMode, AsyncMode, AsyncCascadeMode, MutSyncMode, MutAsyncMode);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct EventControl {
-  pub(crate) stopped: bool,
+  pub(super) stopped: bool,
 }
 impl EventControl {
   impl_ctx_fwd!(sync: is_propagation_stopped() -> bool => |s| s.stopped;);
@@ -226,7 +250,7 @@ impl Drop for TraceSpan {
 
 #[derive(Clone)]
 pub struct FiberErrorReport {
-  pub(crate) fiber: Fiber,
+  pub(super) fiber: Fiber,
   pub error: CoreError,
 }
 impl_debug! { FiberErrorReport: |s, f| f.debug_struct("FiberErrorReport").field("fiber_id", &s.fiber.id()).field("error", &s.error).finish(); }
@@ -245,7 +269,7 @@ impl FiberErrorReport {
     is_root() -> bool => |s| s.fiber.is_root();
     is_disposed() -> bool => |s| s.fiber.is_disposed();
     realm_id(name: &str) -> RealmId => |s| s.fiber.ctx().realm_id(name);
-    resolve_intercept[S: Service](svc: &S) -> S::Metadata => |s| svc.resolve_intercept(&s.fiber.ctx());
+    resolve_intercept[S: Service](svc: &S) -> S::Metadata => |s| crate::service::resolve_intercept_internal(svc, &s.fiber.ctx(), None);
   );
 }
 crate::event_key!(pub ErrorEvent => "error", FiberErrorReport);
@@ -281,7 +305,7 @@ pub struct EventOptions {
   pub label: Option<Arc<str>>,
   pub max_calls: Option<usize>,
   pub signal: Option<AbortSignal>,
-  pub(crate) explicit: u8,
+  pub(super) explicit: u8,
 }
 impl PartialEq for EventOptions {
   fn eq(&self, o: &Self) -> bool {
@@ -427,9 +451,9 @@ impl EventTraceReport {
 }
 
 pub struct EventTraceSession {
-  pub(crate) bus: Arc<EventBus>,
-  pub(crate) start_seq: AtomicU64,
-  pub(crate) scope: Scope,
+  pub(super) bus: Arc<EventBus>,
+  pub(super) start_seq: AtomicU64,
+  pub(super) scope: Scope,
 }
 impl EventTraceSession {
   impl_ctx_fwd!(sync:
@@ -450,20 +474,20 @@ impl Drop for EventTraceSession {
 impl_debug! { EventTraceSession: |s, f| f.debug_struct("EventTraceSession").field("start_seq", &s.start_seq.load(Ordering::Relaxed)).finish(); }
 
 pub(super) struct TracedDispatch {
-  pub(crate) scope: Scope,
-  pub(crate) emitter: IdPath,
-  pub(crate) report: DispatchReport,
-  pub(crate) called_fibers: Vec<IdPath>,
-  pub(crate) skipped_fibers: Vec<IdPath>,
+  pub(super) scope: Scope,
+  pub(super) emitter: IdPath,
+  pub(super) report: DispatchReport,
+  pub(super) called_fibers: Vec<IdPath>,
+  pub(super) skipped_fibers: Vec<IdPath>,
 }
 
 pub(super) struct TracerState {
-  pub(crate) manual_enabled: bool,
-  pub(crate) sessions: usize,
-  pub(crate) base_seq: u64,
-  pub(crate) manual_start_seq: u64,
-  pub(crate) max_dispatches: usize,
-  pub(crate) dispatches: VecDeque<TracedDispatch>,
+  pub(super) manual_enabled: bool,
+  pub(super) sessions: usize,
+  pub(super) base_seq: u64,
+  pub(super) manual_start_seq: u64,
+  pub(super) max_dispatches: usize,
+  pub(super) dispatches: VecDeque<TracedDispatch>,
 }
 impl Default for TracerState {
   fn default() -> Self {
@@ -475,16 +499,10 @@ impl TracerState {
     active() -> bool => |s| s.manual_enabled || s.sessions > 0;
     next_seq() -> u64 => |s| s.base_seq + s.dispatches.len() as u64;
   );
-  pub(super) fn trim_to(&mut self, cap: usize) {
-    let n = self.dispatches.len().saturating_sub(cap);
-    self.dispatches.drain(..n);
-    self.base_seq += n as u64;
-  }
-  pub(super) fn reset_buf(&mut self) {
-    let next = self.next_seq();
-    (self.base_seq, self.manual_start_seq) = (next, next);
-    self.dispatches.clear();
-  }
+  impl_ctx_fwd!(priv_mut:
+    trim_to(cap: usize) -> () => |s| { let n = s.dispatches.len().saturating_sub(cap); s.dispatches.drain(..n); s.base_seq += n as u64; };
+    reset_buf() -> () => |s| { let next = s.next_seq(); (s.base_seq, s.manual_start_seq) = (next, next); s.dispatches.clear(); };
+  );
 }
 
 pub trait EventSubscriber {
@@ -497,9 +515,9 @@ impl<F: FnOnce(&mut EventSubscriptions<'_>) -> Result<(), CoreError>> EventSubsc
 }
 
 pub struct EventSubscriptions<'a> {
-  pub(crate) ctx: &'a Context,
-  pub(crate) handles: Vec<Disposable>,
-  pub(crate) defaults: Option<EventOptions>,
+  pub(super) ctx: &'a Context,
+  pub(super) handles: Vec<Disposable>,
+  pub(super) defaults: Option<EventOptions>,
 }
 impl<'a> EventSubscriptions<'a> {
   pub fn ctx(&self) -> &'a Context {
@@ -507,13 +525,10 @@ impl<'a> EventSubscriptions<'a> {
   }
   pub(super) fn merge_options(&self, o: EventOptions) -> EventOptions {
     let Some(d) = &self.defaults else { return o };
-    let prepend = if (o.explicit & OPT_PREPEND_SET) != 0 { o.prepend } else { o.prepend || d.prepend };
-    let global = if (o.explicit & OPT_GLOBAL_SET) != 0 { o.global } else { o.global || d.global };
-    let priority = if (o.explicit & OPT_PRIORITY_SET) != 0 || o.priority != 0 { o.priority } else { d.priority };
     EventOptions {
-      prepend,
-      global,
-      priority,
+      prepend: if (o.explicit & OPT_PREPEND_SET) != 0 { o.prepend } else { o.prepend || d.prepend },
+      global: if (o.explicit & OPT_GLOBAL_SET) != 0 { o.global } else { o.global || d.global },
+      priority: if (o.explicit & OPT_PRIORITY_SET) != 0 || o.priority != 0 { o.priority } else { d.priority },
       label: o.label.or_else(|| d.label.clone()),
       max_calls: o.max_calls.or(d.max_calls),
       signal: o.signal.or_else(|| d.signal.clone()),
@@ -521,15 +536,13 @@ impl<'a> EventSubscriptions<'a> {
     }
   }
   pub fn add(&mut self, handle: Disposable) -> &mut Self {
-    self.handles.push(handle);
-    self
+    (self.handles.push(handle), self).1
   }
   pub fn with_defaults(&mut self, defaults: EventOptions) -> &mut Self {
-    self.defaults = Some(defaults);
-    self
+    (self.defaults = Some(defaults), self).1
   }
   pub fn on_error<F: Fn(&FiberErrorReport) -> Result<(), CoreError> + Send + Sync + 'static>(&mut self, l: F) -> Result<&mut Self, CoreError> {
-    self.on_default::<ErrorEvent, _>(l)
+    self.on_default::<ErrorEvent, F>(l)
   }
   impl_event_registrations!(sub);
 }

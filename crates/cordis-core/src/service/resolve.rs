@@ -654,7 +654,7 @@ impl ServiceRegistryInner {
       }
       live.into_iter().for_each(|f| f.trigger_reevaluate());
     }
-    (ctx.has_any_hooks() && ctx.has_hooks_of::<ServiceEvent>()).then(|| _ = ctx.emit::<ServiceEvent>(&ServiceChangePayload { name: name.to_owned(), realm }));
+    _ = ctx.emit_with::<ServiceEvent>(|| ServiceChangePayload { name: name.to_owned(), realm });
     extra_first.into_iter().chain(extra_rest).for_each(|f| f.trigger_reevaluate());
   }
   pub(crate) fn unregister_binding_with_detach(&self, binding: &Arc<ServiceBinding>, notify: bool, detach: Option<(crate::utils::chain::Key, u64)>) -> (bool, bool) {

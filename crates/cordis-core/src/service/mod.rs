@@ -30,6 +30,18 @@ macro_rules! impl_service {
 fn typed_check<S: Service>(value: &(dyn Any + Send + Sync), ctx: &Context) -> bool {
   value.downcast_ref::<S>().is_some_and(|s| s.check(ctx))
 }
+#[inline]
+pub(crate) fn resolve_intercept_internal<S: Service + ?Sized>(svc: &S, use_site: &Context, caller: Option<&Context>) -> S::Metadata {
+  let target = caller.unwrap_or(use_site);
+  let leading = (!target.inner.is_root_fiber && !target.fiber().is_derived_root())
+    .then(|| {
+      let f = check_admission(target, S::NAME)?.0?;
+      let d = read(&f.inner.data);
+      (!d.provisions.contains(S::NAME, target.realm_id(S::NAME))).then(|| d.inject.as_deref().and_then(|i| i.get_metadata::<S::Metadata>(S::NAME)))?
+    })
+    .flatten();
+  use_site.with_intercepts::<S::Metadata, _>(S::NAME, leading, |vals| svc.merge_intercept(vals))
+}
 
 pub trait Service: Any + Send + Sync + 'static {
   const NAME: &'static str;
@@ -41,19 +53,11 @@ pub trait Service: Any + Send + Sync + 'static {
   }
   #[inline]
   fn resolve_intercept(&self, ctx: &Context) -> Self::Metadata {
-    self.resolve_intercept_with_caller(ctx, None)
+    resolve_intercept_internal(self, ctx, None)
   }
   #[inline]
   fn resolve_intercept_with_caller(&self, use_site: &Context, caller: Option<&Context>) -> Self::Metadata {
-    let target = caller.unwrap_or(use_site);
-    let leading = (!target.inner.is_root_fiber && !target.fiber().is_derived_root())
-      .then(|| {
-        let f = check_admission(target, Self::NAME)?.0?;
-        let d = read(&f.inner.data);
-        (!d.provisions.contains(Self::NAME, target.realm_id(Self::NAME))).then(|| d.inject.as_deref().and_then(|i| i.get_metadata::<Self::Metadata>(Self::NAME)))?
-      })
-      .flatten();
-    use_site.with_intercepts::<Self::Metadata, _>(Self::NAME, leading, |vals| self.merge_intercept(vals))
+    resolve_intercept_internal(self, use_site, caller)
   }
   fn filter(&self, service_ctx: &Context, target: &Context) -> bool {
     service_ctx.realm_id(Self::NAME) == target.realm_id(Self::NAME)

@@ -689,7 +689,7 @@ async fn listener_introspection_metadata_scopes_cleanup_and_serde_roundtrip() {
 
   let root_in_scope = root.context().listeners_of::<Ping>();
   assert_eq!(root_in_scope.iter().map(|l| l.priority).collect::<Vec<_>>(), vec![-10, 20]);
-  assert_eq!(child.listeners(Ping::NAME).len(), 3);
+  assert_eq!(child.listeners(Ping::NAME).len(), 1);
 
   assert_eq!(
     (root.listeners_of::<AsyncEv>()[0].kind, root.listeners_of::<CascadeEv>()[0].kind, root.listeners_of::<MutSyncEv>()[0].kind, root.listeners_of::<MutAsyncEv>()[0].kind),
@@ -1442,7 +1442,7 @@ fn wildcard_introspection_event_names_listeners_count_has_hooks_and_priority() {
   assert_eq!(up.iter().map(|l| l.label.as_deref()).collect::<Vec<_>>(), vec![Some("child-wild"), Some("user-wild")]);
   assert!(up.iter().all(|l| l.event == "user.*" && l.kind == EventListenerKind::Wildcard));
   assert_eq!((root.listener_count("user.*"), root.listener_count("user.**"), root.has_hooks("user.*"), root.has_hooks("user.**")), (2, 0, true, false));
-  assert_eq!((root.context().listeners("user.*").len(), child.listeners("user.*").len(), root.listener_priority("user.*", &d_user), root.listener_priority("user.*", &d_any)), (1, 2, Some(-10), None));
+  assert_eq!((root.context().listeners("user.*").len(), child.listeners("user.*").len(), root.listener_priority("user.*", &d_user), root.listener_priority("user.*", &d_any)), (1, 1, Some(-10), None));
 
   let concrete = root.listeners_of::<UserCreated>();
   assert_eq!(
@@ -1456,7 +1456,7 @@ fn wildcard_introspection_event_names_listeners_count_has_hooks_and_priority() {
   );
   assert_eq!(
     (root.listener_count_of::<UserCreated>(), root.has_hooks_of::<UserCreated>(), root.context().listeners_of::<UserCreated>().len(), child.listeners_of::<UserCreated>().len()),
-    (4, true, 3, 4)
+    (4, true, 3, 1)
   );
   assert_eq!(
     (
@@ -5287,7 +5287,7 @@ async fn p2_bail_cascade_traced_all_listeners_order_o1_priority_and_readonly_emi
   r2.emit::<OrdA>(&1).unwrap();
   r2.emit_async::<OrdAsync>(Arc::new(1)).await.unwrap();
   assert_eq!(ah.load(Ordering::SeqCst), 1);
-  assert!(r2.with_child_scope().has_hooks_of::<OrdA>());
+  assert!(!r2.with_child_scope().has_hooks_of::<OrdA>());
 }
 
 #[tokio::test]
@@ -8773,4 +8773,278 @@ async fn wave43a_collect_all_sync_serial_and_parallel_dispatch() {
   let agg = err_ctx.emit_collect::<SyncValEv>(&1).unwrap_err();
   assert_eq!(agg.errors.len(), 1);
   assert!(agg.errors[0].contains("collect-boom"));
+}
+
+#[test]
+fn sync_recursion_depth_guard_prevents_stack_overflow_and_resets_after_panic() {
+  struct RecA;
+  impl EventKey for RecA {
+    const NAME: &'static str = "test/rec-a";
+    type Mode = SyncMode;
+    type Payload = u32;
+    type Output = u32;
+  }
+  struct RecMut;
+  impl EventKey for RecMut {
+    const NAME: &'static str = "test/rec-mut";
+    type Mode = MutSyncMode;
+    type Payload = u32;
+    type Output = ();
+  }
+  struct RecBail;
+  impl EventKey for RecBail {
+    const NAME: &'static str = "test/rec-bail";
+    type Mode = SyncMode;
+    type Payload = u32;
+    type Output = Option<u32>;
+  }
+
+  let root = Context::new();
+  let (c1, c2, c3, c4) = (root.clone(), root.clone(), root.clone(), root.clone());
+  let _da = root
+    .on_default::<RecA, _>(move |n| {
+      let mut m = *n + 1;
+      c1.emit_mut::<RecMut>(&mut m).map_err(|e| CoreError::custom(e.to_string()))?;
+      Ok(*n)
+    })
+    .unwrap();
+  let _dm = root
+    .on_mut_default::<RecMut, _>(move |n, _| {
+      *n += 1;
+      c2.emit_collect::<RecA>(n).map_err(|e| CoreError::custom(e.to_string()))?;
+      Ok(())
+    })
+    .unwrap();
+  let _db = root
+    .on_default::<RecBail, _>(move |n| {
+      c3.bail::<RecBail, u32>(&(*n + 1))?;
+      Ok(None)
+    })
+    .unwrap();
+  let _de = root
+    .on_error(move |rep| {
+      c4.report_error(CoreError::custom(format!("nested:{}", rep.error)));
+      Ok(())
+    })
+    .unwrap();
+
+  let emit_err = root.emit::<RecA>(&0).unwrap_err();
+  assert!(emit_err.to_string().contains("exceeded maximum sync recursion depth"), "unexpected emit error: {emit_err}");
+
+  let collect_err = root.emit_collect::<RecA>(&0).unwrap_err();
+  assert!(collect_err.to_string().contains("exceeded maximum sync recursion depth"), "unexpected emit_collect error: {collect_err}");
+
+  let mut v = 0u32;
+  let mut_err = root.emit_mut::<RecMut>(&mut v).unwrap_err();
+  assert!(mut_err.to_string().contains("exceeded maximum sync recursion depth"), "unexpected emit_mut error: {mut_err}");
+
+  let bail_err = root.bail::<RecBail, u32>(&0).unwrap_err();
+  assert!(bail_err.to_string().contains("exceeded maximum sync recursion depth"), "unexpected bail error: {bail_err}");
+
+  // report_error recursion terminates safely without stack overflow or panic.
+  root.report_error(CoreError::custom("initial-err"));
+
+  // Verify depth resets cleanly after a panic inside a recursive listener.
+  let root2 = Context::new();
+  let panic_ctx = root2.clone();
+  let hits = cnt_new();
+  let h_cl = Arc::clone(&hits);
+  let _dp = root2
+    .on_default::<Ping, _>(move |n| {
+      h_cl.fetch_add(1, Ordering::SeqCst);
+      if *n > 0 && *n < 5 {
+        let _ = panic_ctx.emit::<Ping>(&(*n + 1));
+      } else if *n == 5 {
+        panic!("recursive-boom");
+      }
+      Ok(())
+    })
+    .unwrap();
+  let _ = root2.emit::<Ping>(&1);
+  // After unwinding from the panic at depth 5, normal depth-1 emit must succeed cleanly.
+  hits.store(0, Ordering::SeqCst);
+  root2.emit::<Ping>(&0).unwrap();
+  assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn concurrent_register_abort_dispose_and_wildcard_cache_no_leak_or_pinning() {
+  // 1. Concurrent register_entry with AbortSignal racing against abort() and dispose_sync().
+  let root = Context::new();
+  for _ in 0..32 {
+    let ac = AbortController::new();
+    let sig = ac.signal();
+    let barrier = Arc::new(Barrier::new(2));
+    let sentinel = Arc::new(AtomicUsize::new(1));
+    let weak = Arc::downgrade(&sentinel);
+
+    let (b2, ac2) = (Arc::clone(&barrier), ac.clone());
+    let aborter = std::thread::spawn(move || {
+      b2.wait();
+      ac2.abort();
+    });
+
+    barrier.wait();
+    let disp = root
+      .on::<Ping, _>(
+        move |_| {
+          let _keep = &sentinel;
+          Ok(())
+        },
+        EventOptions::signal(sig),
+      )
+      .unwrap();
+    let _ = disp.dispose_sync();
+    aborter.join().unwrap();
+
+    assert_eq!(weak.strong_count(), 0, "aborted/disposed listener closure must not be leaked or pinned");
+  }
+  assert_eq!(root.listener_count_of::<Ping>(), 0);
+  assert!(!root.has_any_hooks());
+
+  // 2. Concurrent wildcard disposal vs HookSnap::compute_and_cache_wild_merged population.
+  let root2 = Context::new();
+  let _exact = root2.on_default::<Ping, _>(|_| Ok(())).unwrap();
+  let mut weaks = Vec::new();
+  for _ in 0..32 {
+    let sentinel = Arc::new(AtomicUsize::new(1));
+    weaks.push(Arc::downgrade(&sentinel));
+    let disp = root2
+      .on_pattern_default("test/*", move |_| {
+        let _keep = &sentinel;
+        Ok(())
+      })
+      .unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    let (emit_ctx, b2) = (root2.clone(), Arc::clone(&barrier));
+    let emitter = std::thread::spawn(move || {
+      b2.wait();
+      for i in 0..32 {
+        let _ = emit_ctx.emit::<Ping>(&i);
+      }
+    });
+    barrier.wait();
+    disp.dispose_sync().unwrap();
+    emitter.join().unwrap();
+  }
+  // No disposed wildcard closure may remain pinned in HookSnap::wild_cache.
+  for (i, w) in weaks.iter().enumerate() {
+    assert_eq!(w.strong_count(), 0, "wildcard sentinel {i} remained pinned after disposal");
+  }
+}
+
+#[tokio::test]
+async fn collect_mismatch_errors_when_traced_and_preserves_once_and_max_calls_budgets() {
+  struct SyncCollectI32;
+  impl EventKey for SyncCollectI32 {
+    const NAME: &'static str = "test/collect-mismatch-sync";
+    type Mode = SyncMode;
+    type Payload = i32;
+    type Output = i32;
+  }
+  struct SyncCollectStr;
+  impl EventKey for SyncCollectStr {
+    const NAME: &'static str = "test/collect-mismatch-sync";
+    type Mode = SyncMode;
+    type Payload = i32;
+    type Output = String;
+  }
+  struct AsyncCollectI32;
+  impl EventKey for AsyncCollectI32 {
+    const NAME: &'static str = "test/collect-mismatch-async";
+    type Mode = AsyncMode;
+    type Payload = i32;
+    type Output = i32;
+  }
+  struct AsyncCollectStr;
+  impl EventKey for AsyncCollectStr {
+    const NAME: &'static str = "test/collect-mismatch-async";
+    type Mode = AsyncMode;
+    type Payload = i32;
+    type Output = String;
+  }
+
+  struct CountingObserver(Arc<AtomicUsize>);
+  impl cordis_core::EventListenerObserver for CountingObserver {
+    fn on_exit(&self, _listener: &cordis_core::ListenerEvent<'_>, _duration: std::time::Duration, _stopped_propagation: bool, error: Option<&str>) {
+      if error.is_some() {
+        self.0.fetch_add(1, Ordering::SeqCst);
+      }
+    }
+  }
+
+  let root = RootHandle::new();
+  let obs_errs = cnt_new();
+  root.set_event_listener_observer(CountingObserver(Arc::clone(&obs_errs)));
+  let _session = root.trace_events();
+
+  let sync_once_calls = cnt_new();
+  let sync_max_calls = cnt_new();
+  let (soc, smc) = (Arc::clone(&sync_once_calls), Arc::clone(&sync_max_calls));
+  let _s_once = root
+    .once_default::<SyncCollectI32, _>(move |v| {
+      soc.fetch_add(1, Ordering::SeqCst);
+      Ok(*v + 1)
+    })
+    .unwrap();
+  let _s_max = root
+    .on::<SyncCollectI32, _>(
+      move |v| {
+        smc.fetch_add(1, Ordering::SeqCst);
+        Ok(*v + 2)
+      },
+      EventOptions::max_calls(2),
+    )
+    .unwrap();
+
+  // Mismatched output type under active tracing + observer MUST return Err(AggregateError)
+  // and MUST NOT consume once or max_calls budgets.
+  let sync_err = root.emit_collect::<SyncCollectStr>(&10).unwrap_err();
+  assert_eq!(sync_err.errors.len(), 2);
+  assert_eq!(sync_once_calls.load(Ordering::SeqCst), 0);
+  assert_eq!(sync_max_calls.load(Ordering::SeqCst), 0);
+  assert!(obs_errs.load(Ordering::SeqCst) >= 2);
+
+  // Subsequent matching collect calls must still have their full once (1) and max_calls (2) budgets.
+  assert_eq!(root.emit_collect::<SyncCollectI32>(&10).unwrap(), vec![11, 12]);
+  assert_eq!(root.emit_collect::<SyncCollectI32>(&20).unwrap(), vec![22]);
+  assert_eq!(root.emit_collect::<SyncCollectI32>(&30).unwrap(), Vec::<i32>::new());
+  assert_eq!((sync_once_calls.load(Ordering::SeqCst), sync_max_calls.load(Ordering::SeqCst)), (1, 2));
+
+  // Same verification for async serial_collect and parallel_collect.
+  let async_once_calls = cnt_new();
+  let async_max_calls = cnt_new();
+  let (aoc, amc) = (Arc::clone(&async_once_calls), Arc::clone(&async_max_calls));
+  let _a_once = root
+    .once_async_default::<AsyncCollectI32, _, _>(move |v| {
+      let aoc = Arc::clone(&aoc);
+      async move {
+        aoc.fetch_add(1, Ordering::SeqCst);
+        Ok(*v + 10)
+      }
+    })
+    .unwrap();
+  let _a_max = root
+    .on_async::<AsyncCollectI32, _, _>(
+      move |v| {
+        let amc = Arc::clone(&amc);
+        async move {
+          amc.fetch_add(1, Ordering::SeqCst);
+          Ok(*v + 20)
+        }
+      },
+      EventOptions::max_calls(2),
+    )
+    .unwrap();
+
+  let ser_err = root.serial_collect::<AsyncCollectStr>(Arc::new(5)).await.unwrap_err();
+  assert_eq!(ser_err.errors.len(), 2);
+  let par_err = root.parallel_collect::<AsyncCollectStr>(Arc::new(5), 2).await.unwrap_err();
+  assert_eq!(par_err.errors.len(), 2);
+  assert_eq!((async_once_calls.load(Ordering::SeqCst), async_max_calls.load(Ordering::SeqCst)), (0, 0));
+
+  assert_eq!(root.serial_collect::<AsyncCollectI32>(Arc::new(5)).await.unwrap(), vec![15, 25]);
+  assert_eq!(root.parallel_collect::<AsyncCollectI32>(Arc::new(6), 2).await.unwrap(), vec![26]);
+  assert_eq!(root.serial_collect::<AsyncCollectI32>(Arc::new(7)).await.unwrap(), Vec::<i32>::new());
+  assert_eq!((async_once_calls.load(Ordering::SeqCst), async_max_calls.load(Ordering::SeqCst)), (1, 2));
 }

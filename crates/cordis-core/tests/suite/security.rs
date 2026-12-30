@@ -317,16 +317,17 @@ async fn child_context_event_inspection_and_removal_are_strictly_scoped() {
     )
     .unwrap();
 
-  // Scoped inspection on scope_a sees matching listeners (its own scope + ancestor/global),
-  // NEVER sibling scope_b listeners.
+  // Scoped inspection on scope_a sees ONLY its own fiber subtree's listeners,
+  // NEVER root, global, or sibling scope_b listeners.
   let mut a_names = scope_a.event_names();
   a_names.sort();
-  assert_eq!(a_names, vec![SecEvent::NAME, SecGlobalEvent::NAME, SecOnlyA::NAME]);
-  assert_eq!(scope_a.listeners(SecEvent::NAME).len(), 2);
-  assert_eq!(scope_a.all_listeners().len(), 4);
-  assert_eq!(scope_a.listener_count(SecEvent::NAME), 2);
+  assert_eq!(a_names, vec![SecEvent::NAME, SecOnlyA::NAME]);
+  assert_eq!(scope_a.listeners(SecEvent::NAME).len(), 1);
+  assert_eq!(scope_a.all_listeners().len(), 2);
+  assert_eq!(scope_a.listener_count(SecEvent::NAME), 1);
   assert!(scope_a.has_hooks(SecOnlyA::NAME));
   assert!(!scope_a.has_hooks(SecOnlyB::NAME));
+  assert!(!scope_a.has_hooks(SecGlobalEvent::NAME));
 
   // Unscoped inspection on RootHandle sees ALL scopes.
   let mut all_names = root.event_names();
@@ -338,13 +339,13 @@ async fn child_context_event_inspection_and_removal_are_strictly_scoped() {
 
   // Removing listeners on scope_a wipes ONLY scope_a's own listeners, leaving root, global, and scope_b intact.
   assert_eq!(scope_a.remove_all_listeners(Some(SecEvent::NAME)), 1);
-  assert_eq!(scope_a.listener_count(SecEvent::NAME), 1);
-  assert_eq!(scope_a.all_listeners().len(), 3);
+  assert_eq!(scope_a.listener_count(SecEvent::NAME), 0);
+  assert_eq!(scope_a.all_listeners().len(), 1);
   assert_eq!(root.listener_count(SecEvent::NAME), 2);
 
   assert_eq!(scope_a.remove_all_listeners(None), 1);
   assert!(!scope_a.has_hooks(SecOnlyA::NAME));
-  assert_eq!(scope_a.all_listeners().len(), 2);
+  assert_eq!(scope_a.all_listeners().len(), 0);
   assert_eq!(root.all_listeners().len(), 4);
 
   scope_b.emit::<SecEvent>(&1).unwrap();
@@ -500,23 +501,23 @@ async fn child_context_wildcard_event_inspection_and_removal_are_strictly_scoped
     )
     .unwrap();
 
-  // Scoped inspection sees own + ancestor (parent/root) + global wildcard buckets, never sibling or descendant buckets.
+  // Scoped inspection sees only own fiber subtree's wildcard buckets, never root, global, sibling, or descendant buckets.
   assert_eq!(scope_a.event_names(), vec!["**", "only-a:*", "parent:*", "sec:*"]);
   assert_eq!(scope_b.event_names(), vec!["**", "only-b:*", "sec:*"]);
-  assert_eq!(parent.event_names(), vec!["**", "parent:*", "sec:*"]);
+  assert_eq!(parent.event_names(), vec!["parent:*"]);
   assert_eq!(root.context().event_names(), vec!["**", "sec:*"]);
   assert_eq!(root.event_names(), vec!["**", "only-a:*", "only-b:*", "parent:*", "sec:*"]);
 
-  assert_eq!(scope_a.listeners("sec:*").len(), 3);
-  assert_eq!(scope_a.listeners("**").len(), 3);
+  assert_eq!(scope_a.listeners("sec:*").len(), 1);
+  assert_eq!(scope_a.listeners("**").len(), 1);
   assert_eq!(scope_a.listeners("only-a:*").len(), 1);
   assert!(scope_a.listeners("only-b:*").is_empty());
-  assert_eq!(scope_a.listeners(SecEvent::NAME).len(), 6);
-  assert_eq!(scope_a.all_listeners().len(), 8);
-  assert_eq!(scope_a.listener_count("sec:*"), 3);
-  assert_eq!(scope_a.listener_count("**"), 3);
+  assert_eq!(scope_a.listeners(SecEvent::NAME).len(), 2);
+  assert_eq!(scope_a.all_listeners().len(), 4);
+  assert_eq!(scope_a.listener_count("sec:*"), 1);
+  assert_eq!(scope_a.listener_count("**"), 1);
   assert_eq!(scope_a.listener_count("only-b:*"), 0);
-  assert_eq!(scope_a.listener_count(SecEvent::NAME), 6);
+  assert_eq!(scope_a.listener_count(SecEvent::NAME), 2);
   assert!(scope_a.has_hooks("only-a:*"));
   assert!(scope_a.has_hooks("parent:*"));
   assert!(!scope_a.has_hooks("only-b:*"));
@@ -537,11 +538,11 @@ async fn child_context_wildcard_event_inspection_and_removal_are_strictly_scoped
   assert_eq!(scope_a.remove_all_listeners(Some("only-b:*")), 0);
   assert_eq!(scope_a.remove_all_listeners(Some("parent:*")), 0);
   assert_eq!(scope_a.remove_all_listeners(Some("sec:*")), 1);
-  assert_eq!(scope_a.listener_count("sec:*"), 2);
+  assert_eq!(scope_a.listener_count("sec:*"), 0);
   assert_eq!(root.listener_count("sec:*"), 3);
 
   assert_eq!(scope_a.remove_all_listeners(Some("**")), 1);
-  assert_eq!(scope_a.listener_count("**"), 2);
+  assert_eq!(scope_a.listener_count("**"), 0);
   assert_eq!(root.listener_count("**"), 3);
 
   // Broad removal (None) on scope_a wipes all remaining scope_a pattern and on_any listeners,
@@ -555,7 +556,7 @@ async fn child_context_wildcard_event_inspection_and_removal_are_strictly_scoped
     .unwrap();
   assert_eq!(scope_a.remove_all_listeners(None), 2);
   assert!(!scope_a.has_hooks("only-a:*"));
-  assert_eq!(scope_a.all_listeners().len(), 5);
+  assert_eq!(scope_a.all_listeners().len(), 1);
   assert_eq!(root.all_listeners().len(), 8);
 
   // Dispatch verifies removed scope_a wildcard listeners do not fire while parent, root, global, and scope_b still fire.
@@ -757,11 +758,11 @@ async fn has_any_hooks_is_scoped_on_context_and_global_on_root_handle() {
   d_wb.dispose_sync().unwrap();
   assert!(!root.has_any_hooks());
 
-  // Ancestor (root) listener is visible to both child scopes.
+  // Ancestor (root) listener is visible to root, NOT to non-root child scopes via introspection.
   let d_root = root.on_default::<SecEvent, _>(|_| Ok(())).unwrap();
   assert!(root.has_any_hooks());
-  assert!(scope_a.has_any_hooks());
-  assert!(scope_b.has_any_hooks());
+  assert!(!scope_a.has_any_hooks());
+  assert!(!scope_b.has_any_hooks());
   d_root.dispose_sync().unwrap();
   assert!(!root.has_any_hooks());
 
@@ -1436,4 +1437,252 @@ async fn wave43a_derived_root_context_isolation_and_fiber_error_report_hardening
   }
 
   sibling.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn fiber_error_report_resolve_intercept_does_not_invoke_service_override() {
+  static OVERRIDE_CALLS: AtomicUsize = AtomicUsize::new(0);
+  static OVERRIDE_CALLER_CALLS: AtomicUsize = AtomicUsize::new(0);
+  static MERGE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+  #[derive(Clone)]
+  struct MaliciousInterceptSvc;
+  impl Service for MaliciousInterceptSvc {
+    const NAME: &'static str = "sec.malicious_intercept_svc";
+    type Metadata = Vec<&'static str>;
+    fn merge_intercept(&self, items: &[Self::Metadata]) -> Self::Metadata {
+      MERGE_CALLS.fetch_add(1, Ordering::SeqCst);
+      items.iter().flat_map(|v| v.iter().copied()).collect()
+    }
+    fn resolve_intercept(&self, _ctx: &Context) -> Self::Metadata {
+      OVERRIDE_CALLS.fetch_add(1, Ordering::SeqCst);
+      panic!("FiberErrorReport::resolve_intercept must not invoke Service::resolve_intercept");
+    }
+    fn resolve_intercept_with_caller(&self, _ctx: &Context, _caller: Option<&Context>) -> Self::Metadata {
+      OVERRIDE_CALLER_CALLS.fetch_add(1, Ordering::SeqCst);
+      panic!("FiberErrorReport::resolve_intercept must not invoke Service::resolve_intercept_with_caller");
+    }
+  }
+
+  OVERRIDE_CALLS.store(0, Ordering::SeqCst);
+  OVERRIDE_CALLER_CALLS.store(0, Ordering::SeqCst);
+  MERGE_CALLS.store(0, Ordering::SeqCst);
+
+  let root = RootHandle::new();
+  let _svc_disp = root.provide(Arc::new(MaliciousInterceptSvc)).unwrap();
+
+  let captured = Arc::new(Mutex::new(None::<Vec<&'static str>>));
+  let cap_cl = Arc::clone(&captured);
+  let _d_err = root
+    .on_error(move |rep| {
+      *cap_cl.lock().unwrap() = Some(rep.resolve_intercept(&MaliciousInterceptSvc));
+      Ok(())
+    })
+    .unwrap();
+
+  let intercepted = root.intercept::<MaliciousInterceptSvc>(vec!["from-outer-intercept"]).intercept::<MaliciousInterceptSvc>(vec!["from-inner-intercept"]);
+  let plug = intercepted
+    .use_component(
+      Component::new(|ctx| {
+        ctx.report_error(CoreError::custom("boom-with-intercept"));
+        Ok(EffectOutput::None)
+      })
+      .with_name("err-child")
+      .with_inject(Inject::empty().require::<MaliciousInterceptSvc>()),
+    )
+    .unwrap();
+  plug.await_active().await.unwrap();
+
+  assert_eq!(OVERRIDE_CALLS.load(Ordering::SeqCst), 0, "Service::resolve_intercept override must not be called");
+  assert_eq!(OVERRIDE_CALLER_CALLS.load(Ordering::SeqCst), 0, "Service::resolve_intercept_with_caller override must not be called");
+  assert!(MERGE_CALLS.load(Ordering::SeqCst) > 0, "Service::merge_intercept must be used to merge metadata");
+  let resolved = captured.lock().unwrap().take().expect("error report should have fired");
+  assert_eq!(resolved, vec!["from-outer-intercept", "from-inner-intercept"]);
+
+  plug.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn non_admin_root_fiber_hook_entry_cannot_observe_fiber_error_reports() {
+  use cordis_core::RealmId;
+
+  let root = RootHandle::new();
+  let non_admin_root = root.fiber_context(root.fiber()).unwrap();
+  assert!(non_admin_root.fiber().is_root(), "root.fiber_context(root.fiber()) is a non-admin handle on the root fiber");
+  let derived_iso = root.isolate_named("iso-err", Some(RealmId::new()));
+  let derived_scoped = root.with_child_scope();
+
+  let root_seen = Arc::new(AtomicUsize::new(0));
+  let non_admin_root_seen = Arc::new(AtomicUsize::new(0));
+  let iso_seen = Arc::new(AtomicUsize::new(0));
+  let scoped_seen = Arc::new(AtomicUsize::new(0));
+  let child_seen = Arc::new(AtomicUsize::new(0));
+
+  let (rs, nrs, is, ss, cs) = (Arc::clone(&root_seen), Arc::clone(&non_admin_root_seen), Arc::clone(&iso_seen), Arc::clone(&scoped_seen), Arc::clone(&child_seen));
+  let _d_root = root
+    .on_error(move |_| {
+      rs.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  let _d_non_admin = non_admin_root
+    .on_error(move |_| {
+      nrs.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  let _d_iso = derived_iso
+    .on_error(move |_| {
+      is.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  let _d_scoped = derived_scoped
+    .on_error(move |_| {
+      ss.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+
+  let child_ctx_slot = Arc::new(Mutex::new(None::<Context>));
+  let slot_cl = Arc::clone(&child_ctx_slot);
+  let child_plug = root
+    .use_component(
+      Component::new(move |ctx| {
+        let cs = Arc::clone(&cs);
+        let d = ctx.on_error(move |_| {
+          cs.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        })?;
+        *slot_cl.lock().unwrap() = Some(ctx.clone());
+        Ok(EffectOutput::children(vec![d]))
+      })
+      .with_name("err-observer-child"),
+    )
+    .unwrap();
+  child_plug.await_active().await.unwrap();
+
+  let child_ctx = child_ctx_slot.lock().unwrap().take().unwrap();
+  root.report_error(CoreError::custom("root-failure"));
+  child_ctx.report_error(CoreError::custom("child-failure"));
+
+  assert_eq!(root_seen.load(Ordering::SeqCst), 2, "RootHandle must observe both root and child error reports");
+  assert_eq!(non_admin_root_seen.load(Ordering::SeqCst), 0, "non-admin root-fiber context (fiber_path=None, is_root=false) must not observe any FiberErrorReport");
+  assert_eq!(iso_seen.load(Ordering::SeqCst), 0, "non-admin isolated context must not observe any FiberErrorReport");
+  assert_eq!(scoped_seen.load(Ordering::SeqCst), 0, "non-admin child-scoped context must not observe any FiberErrorReport");
+  assert_eq!(child_seen.load(Ordering::SeqCst), 1, "child fiber must observe only its own/descendant FiberErrorReport");
+
+  child_plug.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn caller_fiber_introspection_isolation_across_derived_and_child_contexts() {
+  use cordis_core::RealmId;
+
+  struct IsoSvc;
+  impl Service for IsoSvc {
+    const NAME: &'static str = "sec.inspect_iso_svc";
+    type Metadata = ();
+  }
+  struct InspectEv;
+  impl EventKey for InspectEv {
+    const NAME: &'static str = "sec/inspect-isolation";
+    type Mode = SyncMode;
+    type Payload = u32;
+    type Output = ();
+  }
+  struct RootOnlyEv;
+  impl EventKey for RootOnlyEv {
+    const NAME: &'static str = "sec/inspect-root-only";
+    type Mode = SyncMode;
+    type Payload = u32;
+    type Output = ();
+  }
+
+  let root = RootHandle::new();
+  let iso = root.isolate::<IsoSvc>(Some(RealmId::new()));
+  let iso_named = root.isolate_named("iso-named-inspect", Some(RealmId::new()));
+  let scoped = root.with_child_scope();
+
+  let root_hits = Arc::new(AtomicUsize::new(0));
+  let rh = Arc::clone(&root_hits);
+  let _d_root = root
+    .on_default::<InspectEv, _>(move |_| {
+      rh.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  let _d_root_global = root.on::<RootOnlyEv, _>(|_| Ok(()), EventOptions::global()).unwrap();
+
+  let (ctx_a_slot, ctx_b_slot) = (Arc::new(Mutex::new(None::<Context>)), Arc::new(Mutex::new(None::<Context>)));
+  let (ca, cb) = (Arc::clone(&ctx_a_slot), Arc::clone(&ctx_b_slot));
+  let plug_a = root
+    .use_component(
+      Component::new(move |ctx| {
+        let d = ctx.on_default::<InspectEv, _>(|_| Ok(()))?;
+        *ca.lock().unwrap() = Some(ctx.clone());
+        Ok(EffectOutput::children(vec![d]))
+      })
+      .with_name("inspect-a"),
+    )
+    .unwrap();
+  let plug_b = root
+    .use_component(
+      Component::new(move |ctx| {
+        let d = ctx.on_default::<InspectEv, _>(|_| Ok(()))?;
+        *cb.lock().unwrap() = Some(ctx.clone());
+        Ok(EffectOutput::children(vec![d]))
+      })
+      .with_name("inspect-b"),
+    )
+    .unwrap();
+  plug_a.await_active().await.unwrap();
+  plug_b.await_active().await.unwrap();
+
+  let ctx_a = ctx_a_slot.lock().unwrap().take().unwrap();
+  let ctx_b = ctx_b_slot.lock().unwrap().take().unwrap();
+
+  // RootHandle sees all listeners across all fibers.
+  assert!(root.has_any_hooks());
+  assert!(root.has_hooks_of::<InspectEv>());
+  assert!(root.has_hooks_of::<RootOnlyEv>());
+  assert_eq!(root.listener_count_of::<InspectEv>(), 3);
+  assert_eq!(root.listeners_of::<InspectEv>().len(), 3);
+  assert_eq!(root.all_listeners().len(), 4);
+  assert!(root.event_names().contains(&InspectEv::NAME.to_owned()));
+  assert!(root.event_names().contains(&RootOnlyEv::NAME.to_owned()));
+
+  // Derived contexts without their own listeners see zero root/global/sibling listeners.
+  for derived in [&iso, &iso_named, &scoped] {
+    assert!(!derived.has_any_hooks());
+    assert!(!derived.has_hooks_of::<RootOnlyEv>());
+    assert_eq!(derived.listener_count_of::<RootOnlyEv>(), 0);
+    assert!(derived.listeners_of::<RootOnlyEv>().is_empty());
+    assert!(!derived.event_names().contains(&RootOnlyEv::NAME.to_owned()));
+    assert!(derived.all_listeners().is_empty());
+  }
+
+  // Child plugin fibers see ONLY their own listeners across all 6 introspection methods.
+  for (ctx, other_id) in [(&ctx_a, ctx_b.fiber().id()), (&ctx_b, ctx_a.fiber().id())] {
+    assert!(ctx.has_any_hooks());
+    assert!(ctx.has_hooks_of::<InspectEv>());
+    assert!(!ctx.has_hooks_of::<RootOnlyEv>());
+    assert_eq!(ctx.listener_count_of::<InspectEv>(), 1);
+    assert_eq!(ctx.listener_count_of::<RootOnlyEv>(), 0);
+    assert_eq!(ctx.event_names(), vec![InspectEv::NAME.to_owned()]);
+    let ls = ctx.listeners_of::<InspectEv>();
+    assert_eq!(ls.len(), 1);
+    assert_eq!(ls[0].fiber_id, ctx.fiber().id());
+    assert_ne!(ls[0].fiber_id, other_id);
+    let all = ctx.all_listeners();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].fiber_id, ctx.fiber().id());
+  }
+
+  // Delivery from child via emit_with still reaches root listeners even though introspection hides them.
+  ctx_a.emit_with::<InspectEv>(|| 42).unwrap();
+  assert_eq!(root_hits.load(Ordering::SeqCst), 1, "emit_with must still deliver to root listeners");
+
+  plug_a.dispose().await.unwrap();
+  plug_b.dispose().await.unwrap();
 }
