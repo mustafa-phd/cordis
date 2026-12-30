@@ -128,32 +128,81 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
   }
   Ok((globals, out))
 }
-fn levenshtein_bounded(a: &[char], b: &[char], cap: usize) -> usize {
+fn levenshtein_bounded_slice<T: Copy + Eq>(mut a: &[T], mut b: &[T], cap: usize, prev_vec: &mut Vec<usize>, curr_vec: &mut Vec<usize>) -> usize {
+  let prefix = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
+  a = &a[prefix..];
+  b = &b[prefix..];
+  let suffix = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
+  a = &a[..a.len() - suffix];
+  b = &b[..b.len() - suffix];
   let (n, m) = (a.len(), b.len());
+  if n == 0 {
+    return m;
+  }
+  if m == 0 {
+    return n;
+  }
   if n.abs_diff(m) > cap {
     return cap + 1;
   }
-  let (mut prev, mut curr) = ((0..=m).collect::<Vec<_>>(), vec![0; m + 1]);
+  if m < 64 {
+    let mut prev = [0usize; 64];
+    let mut curr = [0usize; 64];
+    for (j, slot) in prev.iter_mut().enumerate().take(m + 1) {
+      *slot = j;
+    }
+    for (i, &ca) in a.iter().enumerate() {
+      curr[0] = i + 1;
+      let mut row_min = curr[0];
+      for (j, &cb) in b.iter().enumerate() {
+        let cost = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + usize::from(ca != cb));
+        curr[j + 1] = cost;
+        row_min = row_min.min(cost);
+      }
+      if row_min > cap {
+        return cap + 1;
+      }
+      prev[..=m].copy_from_slice(&curr[..=m]);
+    }
+    return prev[m];
+  }
+  prev_vec.clear();
+  prev_vec.extend(0..=m);
+  curr_vec.resize(m + 1, 0);
   for (i, &ca) in a.iter().enumerate() {
-    curr[0] = i + 1;
-    let mut row_min = curr[0];
+    curr_vec[0] = i + 1;
+    let mut row_min = curr_vec[0];
     for (j, &cb) in b.iter().enumerate() {
-      curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + usize::from(ca != cb));
-      row_min = row_min.min(curr[j + 1]);
+      let cost = (prev_vec[j + 1] + 1).min(curr_vec[j] + 1).min(prev_vec[j] + usize::from(ca != cb));
+      curr_vec[j + 1] = cost;
+      row_min = row_min.min(cost);
     }
     if row_min > cap {
       return cap + 1;
     }
-    std::mem::swap(&mut prev, &mut curr);
+    std::mem::swap(prev_vec, curr_vec);
   }
-  prev[m]
+  prev_vec[m]
 }
 pub fn find_closest_match<'a>(input: &str, cands: &[&'a str]) -> Option<&'a str> {
-  let (a, mut b, mut cap, mut best) = (input.chars().collect::<Vec<_>>(), Vec::new(), (input.len() / 2).clamp(1, 3), None::<(usize, &'a str)>);
+  let input_ascii = input.is_ascii();
+  let mut a_chars = if input_ascii { Vec::new() } else { input.chars().collect::<Vec<_>>() };
+  let (mut b_chars, mut prev, mut curr) = (Vec::new(), Vec::new(), Vec::new());
+  let (mut cap, mut best) = ((input.len() / 2).clamp(1, 3), None::<(usize, &'a str)>);
   for &c in cands {
-    b.clear();
-    b.extend(c.chars());
-    let d = levenshtein_bounded(&a, &b, cap);
+    let d = if input_ascii && c.is_ascii() {
+      if input.len().abs_diff(c.len()) > cap {
+        continue;
+      }
+      levenshtein_bounded_slice(input.as_bytes(), c.as_bytes(), cap, &mut prev, &mut curr)
+    } else {
+      if a_chars.is_empty() && !input.is_empty() {
+        a_chars.extend(input.chars());
+      }
+      b_chars.clear();
+      b_chars.extend(c.chars());
+      levenshtein_bounded_slice(&a_chars, &b_chars, cap, &mut prev, &mut curr)
+    };
     if d <= cap && best.is_none_or(|(bd, _)| d < bd) {
       best = Some((d, c));
       if d == 0 {

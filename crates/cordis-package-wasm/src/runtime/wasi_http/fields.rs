@@ -79,7 +79,24 @@ impl FieldsInner {
     if let Err(err) = validate_header_value(value)? {
       return Ok(Err(err));
     }
-    self.append_validated_lower(name.to_ascii_lowercase(), value)
+    let add = name.len().saturating_add(value.len());
+    let next = self.total_bytes.checked_add(add).ok_or_else(|| wasmtime::Error::msg("header section size overflow"))?;
+    Self::check_header_limits(self.entry_count + 1, next)?;
+    if !self.reservation.try_grow(add) {
+      return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
+    }
+    let val = value.to_vec();
+    with_ascii_lower(name, |lower| {
+      if let Some(bucket) = self.buckets.get_mut(lower) {
+        bucket.values.push(val);
+        bucket.bytes = bucket.bytes.saturating_add(add);
+      } else {
+        self.buckets.insert(lower.to_owned(), FieldBucket { values: vec![val], bytes: add });
+      }
+    });
+    self.entry_count += 1;
+    self.total_bytes = next;
+    Ok(Ok(()))
   }
   pub(super) fn delete_validated_lower(&mut self, lower: &str) {
     if let Some(bucket) = self.buckets.remove(lower) {
@@ -132,16 +149,6 @@ impl FieldsInner {
     let mut inner = Self { buckets: FxHashMap::with_capacity_and_hasher(entries.len().min(MAX_HTTP_HEADERS), FxBuildHasher::new()), entry_count: 0, total_bytes: 0, reservation };
     inner.push_lower_entries(entries, false);
     inner
-  }
-  fn append_validated_lower(&mut self, lower: String, value: &[u8]) -> wasmtime::Result<Result<(), HeaderError>> {
-    let add = lower.len().saturating_add(value.len());
-    let next = self.total_bytes.checked_add(add).ok_or_else(|| wasmtime::Error::msg("header section size overflow"))?;
-    Self::check_header_limits(self.entry_count + 1, next)?;
-    if !self.reservation.try_grow(add) {
-      return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
-    }
-    self.push_bucket(lower, value.to_vec(), add);
-    Ok(Ok(()))
   }
   pub(super) fn prepare_append_validated_lower(&self, lower_len: usize, value_len: usize, budget: &HostHeapBudget) -> wasmtime::Result<(usize, HostHeapReservation)> {
     let add = lower_len.saturating_add(value_len);
