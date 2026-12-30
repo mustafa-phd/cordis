@@ -319,7 +319,7 @@ impl TemplateCache {
         }
       }
       let wait_cap = self.max_artifacts.saturating_mul(2);
-      dep_paths.into_iter().filter(|(d, pb)| !self.entries.contains_key(d) && !self.path_to_id.contains_key(pb.as_path())).for_each(|(_, pb)| self.waiting_deps.add(id, Arc::from(pb), wait_cap));
+      dep_paths.into_iter().filter(|(d, pb)| !self.entries.contains_key(d) && !self.path_to_id.contains_key(pb.as_path())).for_each(|(_, pb)| self.waiting_deps.add(id, &Arc::from(pb), wait_cap));
       self.set_dependencies_inner(id, deps);
     } else if has_deps {
       self.set_dependencies_inner(id, HashSet::new());

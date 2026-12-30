@@ -366,8 +366,8 @@ pub fn validate_polyglot_plugin_source(spec: &ResolvedPluginBuild, steps: &[Vec<
       .map(|_| ())
   })
 }
-fn confine_rel_path(canon_base: &Path, rel_raw: &Path, display: &dyn std::fmt::Display, label: &str, err_path: String) -> BuildResult<PathBuf> {
-  let pol = |reason: String| BuildError::Policy(PluginPolicyError { path: err_path.clone(), reason });
+fn confine_rel_path(canon_base: &Path, rel_raw: &Path, display: &dyn std::fmt::Display, label: &str, err_path: &str) -> BuildResult<PathBuf> {
+  let pol = |reason: String| BuildError::Policy(PluginPolicyError { path: err_path.to_owned(), reason });
   let rel = normalize_confined_rel_path(rel_raw).filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| pol(format!("{label} `{display}` escapes project root")))?;
   let mut cur = canon_base.to_path_buf();
   for comp in rel.components() {
@@ -387,10 +387,10 @@ fn reconfine_output_path(canon_root: &Path, project_root: &Path, output_path: &P
   } else {
     output_path
   };
-  confine_rel_path(canon_root, rel_raw, &output_path.display(), "output", id.to_owned())
+  confine_rel_path(canon_root, rel_raw, &output_path.display(), "output", id)
 }
 fn confine_build_wasm_path(canon_base: &Path, raw: &str, label: &str, id: &str) -> BuildResult<PathBuf> {
-  confine_rel_path(canon_base, Path::new(raw.trim()), &raw, label, format!("{id} ({raw})"))
+  confine_rel_path(canon_base, Path::new(raw.trim()), &raw, label, &format!("{id} ({raw})"))
 }
 pub fn resolve_plugin_builds(base: &Path, cfgs: &[PluginBuildConfig], opts: &BuildRunOptions) -> BuildResult<Vec<ResolvedPluginBuild>> {
   let target = validate_wasm_build_target(&opts.target).map_err(bmsg)?;

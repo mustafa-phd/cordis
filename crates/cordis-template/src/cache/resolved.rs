@@ -40,16 +40,16 @@ impl ResolvedPlan {
     let c = &self.nodes[*child_idx as usize];
     Some((c.0.as_ref(), c.1.as_ref(), c.2.as_deref(), *child_idx, pm.as_deref(), sm.as_deref()))
   }
-  fn build(tpl: &Arc<CompiledTemplate>, root_path: Option<Arc<Path>>, graph: &ResolvedGraph) -> Option<Arc<Self>> {
-    let mut nodes = vec![(Arc::clone(tpl), tpl.summary_flags().2.then(|| tpl.exec_program_arc())?, root_path.clone(), Vec::new())];
+  fn build(tpl: &Arc<CompiledTemplate>, root_path: Option<&Arc<Path>>, graph: &ResolvedGraph) -> Option<Arc<Self>> {
+    let mut nodes = vec![(Arc::clone(tpl), tpl.summary_flags().2.then(|| tpl.exec_program_arc())?, root_path.cloned(), Vec::new())];
     let mut node_index: HashMap<(*const CompiledTemplate, Option<Arc<Path>>), u32> = HashMap::new();
-    node_index.insert((Arc::as_ptr(tpl), root_path.clone()), 0);
+    node_index.insert((Arc::as_ptr(tpl), root_path.cloned()), 0);
     for cur in 0.. {
       let Some((cur_tpl, cur_prog, cur_path)) = nodes.get(cur).map(|n| (Arc::clone(&n.0), Arc::clone(&n.1), n.2.clone())) else { break };
       if !cur_tpl.summary_flags().2 || cur_prog.components.is_empty() {
         continue;
       }
-      let (prog, allow_flat) = (cur_prog.as_ref(), !(cur_path.is_some() && root_path.as_deref() != cur_path.as_deref()));
+      let (prog, allow_flat) = (cur_prog.as_ref(), !(cur_path.is_some() && root_path.map(Arc::as_ref) != cur_path.as_deref()));
       let scope_map = (!cur_tpl.imports.is_empty()).then(|| cur_path.as_deref().and_then(|p| graph.scoped.scope_map(p))).flatten();
       nodes[cur].3 = prog
         .components
@@ -202,9 +202,7 @@ impl ResolvedEntry {
       return plan.as_ref();
     }
     let (_, has_loop, has_comp, _) = self.tpl.summary_flags();
-    (has_comp && (has_loop || self.warm.swap(true, AtomicOrdering::Relaxed)))
-      .then(|| self.plan.get_or_init(|| ResolvedPlan::build(&self.tpl, Some(Arc::clone(&self.root_path)), &self.graph)).as_ref())
-      .flatten()
+    (has_comp && (has_loop || self.warm.swap(true, AtomicOrdering::Relaxed))).then(|| self.plan.get_or_init(|| ResolvedPlan::build(&self.tpl, Some(&self.root_path), &self.graph)).as_ref()).flatten()
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
   pub(crate) fn is_inline_safe(&self) -> bool {

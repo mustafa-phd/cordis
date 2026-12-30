@@ -274,11 +274,10 @@ impl RootStore {
   }
   fn insert(&mut self, key: String, entry: Entry) -> Option<Entry> {
     let et = entry.entry_type();
-    let prev = self.entries.insert(key.clone(), entry);
-    let prev_et = prev.as_ref().map(Entry::entry_type);
+    let prev_et = self.entries.get(&key).map(Entry::entry_type);
     self.symlink_count = self.symlink_count + usize::from(et == EntryType::Symlink) - usize::from(prev_et == Some(EntryType::Symlink));
     (prev_et != Some(et)).then(|| self.add_child(&key, et));
-    prev
+    self.entries.insert(key, entry)
   }
   fn insert_dir(&mut self, quota: &MemoryQuota, key: String, now: i64, url: &Url) -> FsResult<()> {
     self.insert_dir_with_mode(quota, key, now, None, url)

@@ -32,12 +32,16 @@ impl TemplateServiceRegistry {
   }
   pub(super) fn register_with_root_and_paths(&self, svc: Arc<cordis_template::TemplateService>, root: Option<PathBuf>, paths: Vec<PathBuf>) -> u64 {
     let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-    let listeners: Vec<_> = {
+    let (listeners, notify_svc) = {
       let mut st = lock(&self.state);
-      st.entries.insert(id, (Arc::clone(&svc), root, paths));
-      st.listeners.values().cloned().collect()
+      let listeners: Vec<_> = st.listeners.values().cloned().collect();
+      let notify_svc = (!listeners.is_empty()).then(|| Arc::clone(&svc));
+      st.entries.insert(id, (svc, root, paths));
+      (listeners, notify_svc)
     };
-    listeners.into_iter().for_each(|cb| cb(TemplateServiceEvent::Added(Arc::clone(&svc))));
+    if let Some(svc) = notify_svc {
+      listeners.into_iter().for_each(|cb| cb(TemplateServiceEvent::Added(Arc::clone(&svc))));
+    }
     id
   }
   pub fn unregister(&self, id: u64) {

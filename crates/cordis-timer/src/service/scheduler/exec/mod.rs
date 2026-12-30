@@ -542,10 +542,10 @@ fn record_run_outcome(
 }
 
 pub(super) fn spawn_pending_oneshot(
-  sched: &Arc<Scheduler>, state: Arc<JobState>, ctx: Context, run_number: u64, (started_at, timeout_at, start_gen): (Instant, Option<(Duration, Instant)>, u64), job_ctx: Option<JobContext>,
+  sched: &Arc<Scheduler>, state: &Arc<JobState>, ctx: &Context, run_number: u64, (started_at, timeout_at, start_gen): (Instant, Option<(Duration, Instant)>, u64), job_ctx: Option<JobContext>,
   mut fut: BoxFuture<'static, RunOutcome>,
 ) {
-  let (sched_clone, task_ctx, guard_state) = (Arc::clone(sched), ctx.clone(), Arc::clone(&state));
+  let (sched_clone, task_ctx, guard_state) = (Arc::clone(sched), ctx.clone(), Arc::clone(state));
   match ctx.fiber().task(async move {
     let mut g = CallbackExitGuard { sched: sched_clone, state: guard_state, ctx: task_ctx, completed_normally: false };
     let outcome = run_guarded_poll(&g.sched, &g.state, &g.ctx, timeout_at, job_ctx.as_ref(), start_gen, |cx| fut.as_mut().poll(cx)).await;
@@ -553,6 +553,6 @@ pub(super) fn spawn_pending_oneshot(
     g.completed_normally = eval_oneshot_outcome(&g.sched.clock, &g.ctx, &g.state, run_number, started_at, Instant::now(), outcome);
   }) {
     Ok(tracked) => drop(sched.runtime.spawn(tracked)),
-    Err(_) => sched.cancel_running_job(&state, state.id),
+    Err(_) => sched.cancel_running_job(state, state.id),
   }
 }

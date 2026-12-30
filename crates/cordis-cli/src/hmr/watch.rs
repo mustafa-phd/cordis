@@ -109,13 +109,13 @@ impl WasmHmr {
     }
   }
   pub(super) fn on_template_cache_added(
-    &self, cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>, service: Option<Arc<cordis_template::TemplateService>>, root_dir: Option<PathBuf>, initial_paths: Vec<PathBuf>,
+    &self, cache: &Arc<std::sync::RwLock<cordis_template::TemplateCache>>, service: Option<Arc<cordis_template::TemplateService>>, root_dir: Option<PathBuf>, initial_paths: Vec<PathBuf>,
   ) {
-    let (ckey, canon_root) = (Arc::as_ptr(&cache) as usize, root_dir.as_deref().and_then(cordis_fs::canonicalize_best_effort));
+    let (ckey, canon_root) = (Arc::as_ptr(cache) as usize, root_dir.as_deref().and_then(cordis_fs::canonicalize_best_effort));
     let seeded: HashSet<PathBuf> = if !initial_paths.is_empty() {
       initial_paths.into_iter().collect()
     } else if let Some(r) = canon_root.as_deref().or(root_dir.as_deref()) {
-      Self::seed_known_paths_in_dir(&cache, r)
+      Self::seed_known_paths_in_dir(cache, r)
     } else {
       HashSet::new()
     };
@@ -133,7 +133,7 @@ impl WasmHmr {
         }
         None => {
           let (r, c) = (root_dir.clone(), canon_root.clone());
-          map.insert(ckey, TrackedTemplateCache::new(Arc::clone(&cache), service, root_dir, canon_root, seeded, 1));
+          map.insert(ckey, TrackedTemplateCache::new(Arc::clone(cache), service, root_dir, canon_root, seeded, 1));
           (true, false, r, c)
         }
       }
@@ -144,7 +144,7 @@ impl WasmHmr {
     let true = needs_attach else { return };
     let existing: HashSet<usize> = lock(&self.inner.template_caches).get(&ckey).map(|e| e.watchers.keys().copied().collect()).unwrap_or_default();
     let watchers: Vec<Arc<Watcher>> = lock(&self.inner.watches).iter().filter(|(w, _, _)| !existing.contains(&(Arc::as_ptr(w) as usize)) || root_updated).map(|(w, _, _)| Arc::clone(w)).collect();
-    self.attach_template_watchers(watchers.into_iter().map(|w| (ckey, w, effective_root.clone(), Arc::clone(&cache))));
+    self.attach_template_watchers(watchers.into_iter().map(|w| (ckey, w, effective_root.clone(), Arc::clone(cache))));
   }
   pub(super) fn prune_template_cache_watchers(inner: &Inner, ckey: usize, remove_fid: Option<u64>, dec_registry: bool) {
     let to_dispose = {
@@ -162,7 +162,7 @@ impl WasmHmr {
   pub(super) fn register_registry_service(&self, registry: &TemplateServiceRegistry, svc: Arc<cordis_template::TemplateService>) {
     let cache = svc.cache();
     let (root, paths) = registry.cache_info(&cache);
-    self.on_template_cache_added(cache, Some(svc), root, paths);
+    self.on_template_cache_added(&cache, Some(svc), root, paths);
   }
   pub(super) fn template_max_source_bytes(service: Option<&Arc<cordis_template::TemplateService>>) -> usize {
     service.map_or(cordis_template::DEFAULT_MAX_SOURCE_BYTES, |s| s.max_source_bytes())

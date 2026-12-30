@@ -656,7 +656,7 @@ impl Fiber {
     }
     (self.complete_disposed(true), true).1
   }
-  pub(crate) fn replace_runtime(&self, runtime: Arc<ComponentRuntime>, inject: Arc<Inject>) {
+  pub(crate) fn replace_runtime(&self, runtime: &Arc<ComponentRuntime>, inject: Arc<Inject>) {
     let (base, new_inject) = (self.ctx(), Arc::clone(&inject));
     let (old_rt, old_inject) = {
       let mut d = write(&self.inner.data);
@@ -665,10 +665,10 @@ impl Fiber {
       }
       d.has_provider_entry |= !runtime.provide.is_empty();
       self.inner.has_explicit_name.store(runtime.name.is_some(), Ordering::Release);
-      (d.runtime.replace(Arc::clone(&runtime)), std::mem::replace(&mut d.inject, (!inject.is_empty()).then_some(inject)))
+      (d.runtime.replace(Arc::clone(runtime)), std::mem::replace(&mut d.inject, (!inject.is_empty()).then_some(inject)))
     };
     self.inner.root.bump_adm_structural();
-    if let Some(old) = old_rt.as_ref().filter(|old| !Arc::ptr_eq(old, &runtime)) {
+    if let Some(old) = old_rt.as_ref().filter(|old| !Arc::ptr_eq(old, runtime)) {
       old.remove_fiber(self.id());
       runtime.add_fiber(self.clone());
     }
@@ -681,8 +681,8 @@ impl Fiber {
       self.inner.root.services.update_watchers(self, &base, old_inject.as_deref().unwrap_or(&empty), &new_inject);
     }
     if read(&self.inner.data).disposed {
-      runtime.remove_fiber(self.id()).then(|| self.inner.root.components.prune_runtime_if_empty(runtime.id, Some(&runtime)));
-      old_rt.as_ref().filter(|old| !Arc::ptr_eq(old, &runtime)).into_iter().for_each(|old| self.inner.root.components.prune_runtime_if_empty(old.id, Some(old)));
+      runtime.remove_fiber(self.id()).then(|| self.inner.root.components.prune_runtime_if_empty(runtime.id, Some(runtime)));
+      old_rt.as_ref().filter(|old| !Arc::ptr_eq(old, runtime)).into_iter().for_each(|old| self.inner.root.components.prune_runtime_if_empty(old.id, Some(old)));
       return self.unregister_providers_and_watchers(&runtime.provide, true, Some(&base), Some(&new_inject));
     }
     _ = self.restart();

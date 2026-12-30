@@ -69,7 +69,7 @@ impl RouteNext {
     match &self.state {
       RouteNextState::Noop => Box::pin(std::future::ready(Ok(None))),
       RouteNextState::Global(c) => dispatch::step_global_mw(Arc::clone(c), self.idx),
-      RouteNextState::Hooks(c) => group::step_hook_mw(Arc::clone(c), self.idx),
+      RouteNextState::Hooks(c) => group::step_hook_mw(c, self.idx),
       RouteNextState::Routes(c) => dispatch::step_route_chain(Arc::clone(c), self.idx),
     }
   }
