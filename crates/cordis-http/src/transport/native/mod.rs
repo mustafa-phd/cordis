@@ -2,13 +2,15 @@ mod connect;
 mod errors;
 mod pool;
 
+use connect::PreconnectGuard;
 pub use connect::{HAPPY_EYEBALLS_DELAY, happy_eyeballs_race, interleave_addrs};
-use connect::{PreconnectGuard, connect_tcp_with_options, filter_addrs_for_local_address};
+pub(super) use connect::{connect_tcp_with_options, filter_addrs_for_local_address};
 use errors::{classify_client_error, classify_io_error, classify_payload_error, classify_ssrf_error, net_err};
-use pool::{AuthorityKeyRef, AuthorityTargets, ClientPoolKeyRef, PoolKeyBase, TcpSocketOptions, WorkerEnv, build_dedicated_client, get_or_build_client};
+pub(super) use pool::TcpSocketOptions;
+use pool::{AuthorityKeyRef, AuthorityTargets, ClientPoolKeyRef, PoolKeyBase, WorkerEnv, build_dedicated_client, get_or_build_client};
 
 use super::proxy_wire::TlsArg;
-use super::trailer_wire::{INTERNAL_TRAILER_ID_HEADER, PendingReqTrailers, TrailerRegistry, TrailersRx};
+use super::trailer_wire::{INTERNAL_TRAILER_ID_HEADER, PendingReqTrailers, TrailerRegistry, TrailersRx, parse_trailer_id};
 use super::{FetchFuture, FetchInit, HttpTransport};
 use crate::body::{HttpResponse, HttpVersion, RequestBody, ResponseBody, TrailersFuture, bytes_to_native, native_to_bytes, ready_trailers};
 use crate::lru::LruCache;
@@ -649,11 +651,13 @@ async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit, tls: TlsAr
     };
     let (status, status_text) = (resp.status().as_u16(), resp.status().canonical_reason().unwrap_or(""));
     let mut resp_headers = HttpHeaders::from_ntex_owned(std::mem::take(resp.headers_mut()));
-    let h1_trailers_rx: Option<TrailersRx> =
-      resp_headers.remove(INTERNAL_TRAILER_ID_HEADER).and_then(|vals| vals.first().and_then(|s| s.trim().parse::<u64>().ok())).and_then(|id| env.trailer_registry.take(id));
     let is_upgrade = status == 101 || resp_headers.as_ntex().get_all(&CONNECTION).any(|v| v.to_str().is_ok_and(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))));
     let decl_len = resp_headers.get_ntex_first(&CONTENT_LENGTH).and_then(|v| v.trim().parse::<u64>().ok());
-    let is_empty = method == Method::HEAD || matches!(status, 204 | 304) || (decl_len == Some(0) && !resp_headers.contains_ntex(&TRANSFER_ENCODING));
+    let has_te = resp_headers.contains_ntex(&TRANSFER_ENCODING);
+    let is_empty = method == Method::HEAD || matches!(status, 204 | 304) || (decl_len == Some(0) && !has_te);
+    let h1_trailers_rx: Option<TrailersRx> = (http_version == Some(HttpVersion::Http11) && has_te && !is_empty)
+      .then(|| resp_headers.remove(INTERNAL_TRAILER_ID_HEADER).and_then(|vals| vals.first().and_then(|s| parse_trailer_id(s))).and_then(|id| env.trailer_registry.take(id)))
+      .flatten();
     let mut out = remote_addr.into_iter().fold(
       http_version.into_iter().fold(HttpResponse::empty(status, status_text).with_url(sanitize_parsed_url_owned(url)).with_headers(resp_headers), HttpResponse::with_version),
       HttpResponse::with_remote_addr,

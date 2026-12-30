@@ -16,8 +16,8 @@ use std::{cell::Cell, cell::RefCell, collections::BinaryHeap, collections::HashM
 const AUTHORITY_TARGET_CAP: usize = 4096;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub(super) struct TcpSocketOptions {
-  pub(super) local_address: Option<IpAddr>,
+pub(in crate::transport) struct TcpSocketOptions {
+  pub(in crate::transport) local_address: Option<IpAddr>,
   pub(super) tcp_nodelay: Option<bool>,
   pub(super) tcp_keepalive: Option<TcpKeepaliveConfig>,
 }
@@ -192,7 +192,7 @@ fn build_client_for_key(env: &WorkerEnv, init: &FetchInit, key: ClientPoolKeyRef
     }
     SharedCfg::new(if no_ka { a } else { b }).add(c).add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build()
   };
-  let pbase = |p: &crate::proxy::ResolvedProxy, ph, pa| ProxyBase::new(p.host.clone(), p.port, pa, bp, ph, tls);
+  let pbase = |p: &crate::proxy::ResolvedProxy, ph, pa| ProxyBase::new(p.host.clone(), p.port, pa, bp, ph, tls, tcp_opts);
   let trailers = (env.trailer_registry.clone(), req_trailers);
   match (key.3, key.1, &init.proxy) {
     #[cfg(unix)]

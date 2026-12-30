@@ -1954,3 +1954,103 @@ http_test!(https_only_enforces_scheme_before_connecting_and_supports_overrides, 
     ctx4.fiber().dispose().await.unwrap();
   }
 });
+
+http_test!(proxy_tcp_socket_options_local_address_nodelay_keepalive_and_family_mismatch, {
+  use cordis_http::TcpKeepaliveConfig;
+
+  let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+  let unbindable = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+  let ka = TcpKeepaliveConfig::new(Duration::from_secs(30)).interval(Duration::from_secs(10)).retries(3);
+
+  // 1. HTTP forward proxy: local_address binding, tcp_nodelay, tcp_keepalive, family mismatch, unbindable IP
+  let origin = spawn_keep_alive_server("proxy-tcp-ok").await;
+  let observed_http_peer = Arc::new(Mutex::new(None::<IpAddr>));
+  let peer_s = Arc::clone(&observed_http_peer);
+  let fwd_proxy = spawn_raw_server(move |mut sock| {
+    let peer_s = Arc::clone(&peer_s);
+    async move {
+      *peer_s.lock().unwrap() = Some(sock.peer_addr().unwrap().ip());
+      let mut leftover = Vec::new();
+      let Some((req_line, _, _)) = read_http_request(&mut sock, &mut leftover).await else { return };
+      let target = req_line.split_whitespace().nth(1).unwrap_or("");
+      let Ok(url) = Url::parse(target) else { return };
+      let addr = format!("{}:{}", url.host_str().unwrap(), url.port_or_known_default().unwrap());
+      let mut up = tokio::net::TcpStream::connect(&addr).await.expect("fwd proxy connect origin");
+      up.write_all(format!("GET {} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n", url.path()).as_bytes()).await.unwrap();
+      let mut raw = Vec::new();
+      up.read_to_end(&mut raw).await.unwrap();
+      let _ = sock.write_all(&raw).await;
+    }
+  })
+  .await;
+
+  let (ctx, http) = single_worker_http(HttpConfig::new().proxy(ProxyConfig::http(fwd_proxy.url())).local_address(v4).tcp_nodelay(true).tcp_keepalive(ka));
+  assert_eq!(timed(get_text(&http, &origin.url_for("/fwd")), "http proxy tcp opts").await, "proxy-tcp-ok");
+  assert_eq!(*observed_http_peer.lock().unwrap(), Some(v4));
+
+  // IPv4 local_address must reject an IPv6 HTTP proxy cleanly without hanging
+  let err_v6_fwd = timed(http.get(origin.url_for("/fwd")).proxy(ProxyConfig::http("http://[::1]:1")).send(), "http proxy ipv4 local_address vs ipv6 proxy").await.unwrap_err();
+  assert_err_code(&err_v6_fwd, HttpErrorCode::NetworkError);
+  assert!(err_v6_fwd.message().contains("local_address"), "expected address family mismatch error, got: {}", err_v6_fwd.message());
+
+  // Unbindable local_address must fail before connecting to the HTTP proxy
+  let conns_before = fwd_proxy.accepted_conns();
+  let err_unbind_fwd = timed(http.get(origin.url_for("/fwd")).local_address(unbindable).send(), "http proxy unbindable local_address").await.unwrap_err();
+  assert_err_code(&err_unbind_fwd, HttpErrorCode::NetworkError);
+  assert_eq!(fwd_proxy.accepted_conns(), conns_before);
+  ctx.fiber().dispose().await.unwrap();
+
+  // Transport-level defaults also propagate to HTTP proxies
+  *observed_http_peer.lock().unwrap() = None;
+  let (ctx_t, http_t) = http_with_ntex(HttpConfig::new().proxy(ProxyConfig::http(fwd_proxy.url())), NtexTransportConfig::new().workers(1).local_address(v4).tcp_nodelay(true).tcp_keepalive(ka));
+  assert_eq!(timed(get_text(&http_t, &origin.url_for("/fwd-tr")), "http proxy transport default tcp opts").await, "proxy-tcp-ok");
+  assert_eq!(*observed_http_peer.lock().unwrap(), Some(v4));
+  ctx_t.fiber().dispose().await.unwrap();
+
+  // 2. HTTPS CONNECT proxy: local_address binding, tcp_nodelay, tcp_keepalive, family mismatch, unbindable IP
+  #[cfg(feature = "tls")]
+  {
+    let tls_origin = spawn_tls_keep_alive_server("connect-tcp-ok").await;
+    let observed_conn_peer = Arc::new(Mutex::new(None::<IpAddr>));
+    let cpeer_s = Arc::clone(&observed_conn_peer);
+    let conn_proxy = spawn_raw_server(move |mut sock| {
+      let cpeer_s = Arc::clone(&cpeer_s);
+      async move {
+        *cpeer_s.lock().unwrap() = Some(sock.peer_addr().unwrap().ip());
+        let mut leftover = Vec::new();
+        let Some((req_line, _, _)) = read_http_request(&mut sock, &mut leftover).await else { return };
+        let mut parts = req_line.split_whitespace();
+        if parts.next() != Some("CONNECT") {
+          let _ = sock.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n").await;
+          return;
+        }
+        let authority = parts.next().unwrap_or("");
+        let Ok(mut up) = tokio::net::TcpStream::connect(authority).await else {
+          let _ = sock.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").await;
+          return;
+        };
+        let _ = sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await;
+        let _ = tokio::io::copy_bidirectional(&mut sock, &mut up).await;
+      }
+    })
+    .await;
+
+    let tls = test_tls_config();
+    let target_url = format!("https://localhost:{}/tunnel", tls_origin.port());
+    let (ctx_c, http_c) = single_worker_http(HttpConfig::new().with_tls(tls).proxy(ProxyConfig::https(conn_proxy.url())).local_address(v4).tcp_nodelay(true).tcp_keepalive(ka));
+    assert_eq!(timed(get_text(&http_c, &target_url), "connect proxy tcp opts").await, "connect-tcp-ok");
+    assert_eq!(*observed_conn_peer.lock().unwrap(), Some(v4));
+
+    // IPv4 local_address must reject an IPv6 CONNECT proxy cleanly without hanging
+    let err_v6_conn = timed(http_c.get(&target_url).proxy(ProxyConfig::https("http://[::1]:1")).send(), "connect proxy ipv4 local_address vs ipv6 proxy").await.unwrap_err();
+    assert_err_code(&err_v6_conn, HttpErrorCode::NetworkError);
+    assert!(err_v6_conn.message().contains("local_address"), "expected address family mismatch error, got: {}", err_v6_conn.message());
+
+    // Unbindable local_address must fail before connecting to the CONNECT proxy
+    let conn_before = conn_proxy.accepted_conns();
+    let err_unbind_conn = timed(http_c.get(&target_url).local_address(unbindable).send(), "connect proxy unbindable local_address").await.unwrap_err();
+    assert_err_code(&err_unbind_conn, HttpErrorCode::NetworkError);
+    assert_eq!(conn_proxy.accepted_conns(), conn_before);
+    ctx_c.fiber().dispose().await.unwrap();
+  }
+});

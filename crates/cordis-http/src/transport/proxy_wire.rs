@@ -1,7 +1,8 @@
+use super::native::{HAPPY_EYEBALLS_DELAY, TcpSocketOptions, connect_tcp_with_options, filter_addrs_for_local_address, happy_eyeballs_race, interleave_addrs};
 use crate::{error::HttpErrorCode, headers::is_valid_http_field_value, security::SSRF_BLOCKED_PREFIX};
-use ntex::{Error as NtexError, SharedCfg, codec::Decoder, connect::Connect, connect::ConnectError, connect::Connector as TcpConnector, http::StatusCode, util::BytesMut as NtexBytesMut};
+use ntex::{Error as NtexError, SharedCfg, codec::Decoder, connect::Connect, connect::ConnectError, http::StatusCode, util::BytesMut as NtexBytesMut};
 use ntex::{io::Base, io::FilterBuf, io::FilterLayer, io::Io, io::Layer, io::Sealed, service::Ctx, service::Service};
-use std::{borrow::Cow, cell::RefCell, fmt, io, net::SocketAddr};
+use std::{borrow::Cow, cell::RefCell, fmt, io, net::IpAddr, net::SocketAddr, net::ToSocketAddrs};
 #[cfg(feature = "tls")]
 pub(super) type TlsArg = std::sync::Arc<rustls::ClientConfig>;
 #[cfg(not(feature = "tls"))]
@@ -219,10 +220,10 @@ pub(super) struct ProxyBase {
   bp: bool,
   #[cfg(feature = "tls")]
   proxy_tls: Option<TlsArg>,
-  tcp: TcpConnector<String>,
+  tcp_opts: TcpSocketOptions,
 }
 impl ProxyBase {
-  pub(super) fn new(host: String, port: u16, proxy_addr: Option<SocketAddr>, bp: bool, proxy_https: bool, tls: &TlsArg) -> Self {
+  pub(super) fn new(host: String, port: u16, proxy_addr: Option<SocketAddr>, bp: bool, proxy_https: bool, tls: &TlsArg, tcp_opts: TcpSocketOptions) -> Self {
     #[cfg(not(feature = "tls"))]
     let _ = (proxy_https, tls);
     #[cfg(feature = "tls")]
@@ -235,12 +236,37 @@ impl ProxyBase {
       }
     });
     #[cfg(feature = "tls")]
-    return Self { host, port, proxy_addr, bp, proxy_tls, tcp: TcpConnector::new() };
+    return Self { host, port, proxy_addr, bp, proxy_tls, tcp_opts };
     #[cfg(not(feature = "tls"))]
-    Self { host, port, proxy_addr, bp, tcp: TcpConnector::new() }
+    Self { host, port, proxy_addr, bp, tcp_opts }
   }
-  fn connect_req(&self) -> Connect<String> {
-    Connect::new(format!("{}:{}", fmt_host(&self.host), self.port)).set_addr(self.proxy_addr)
+  async fn connect_tcp(&self, cfg: SharedCfg) -> Result<Io<Base>, NtexError<ConnectError>> {
+    let mut addrs = if let Some(addr) = self.proxy_addr {
+      vec![addr]
+    } else {
+      let trimmed = self.host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(&self.host);
+      if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, self.port)]
+      } else {
+        let (host, port) = (trimmed.to_owned(), self.port);
+        let resolved = ntex::rt::spawn_blocking(move || (host.as_str(), port).to_socket_addrs().map(|it| it.collect::<Vec<_>>()))
+          .await
+          .map_err(|e| NtexError::from(ConnectError::Resolver(io::Error::other(e))))?
+          .map_err(|e| NtexError::from(ConnectError::Resolver(e)))?;
+        ensure!(!resolved.is_empty(), NtexError::from(ConnectError::NoRecords));
+        resolved
+      }
+    };
+    filter_addrs_for_local_address(&mut addrs, self.tcp_opts.local_address).map_err(|msg| conn_err(io::ErrorKind::InvalidInput, msg))?;
+    if addrs.len() == 1 {
+      return connect_tcp_with_options(addrs[0], cfg, self.tcp_opts).await.map_err(|e| NtexError::from(ConnectError::Io(e)));
+    }
+    let ordered = interleave_addrs(addrs);
+    let tcp_opts = self.tcp_opts;
+    happy_eyeballs_race(&ordered, HAPPY_EYEBALLS_DELAY, |a| connect_tcp_with_options(a, cfg.clone(), tcp_opts), || io::Error::other("no addresses"))
+      .await
+      .map(|(_, io)| io)
+      .map_err(|e| NtexError::from(ConnectError::Io(e)))
   }
   async fn wrap_io(&self, io: Io<Base>) -> Result<Io<Sealed>, NtexError<ConnectError>> {
     #[cfg(feature = "tls")]
@@ -259,7 +285,7 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for HttpProxyConnector {
   async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
     let (h, p) = proxy_target(&req, self.0.bp, "missing pinned address for proxied request")?;
     let origin = if p == 80 { format!("http://{}", fmt_host(&h)) } else { format!("http://{}:{p}", fmt_host(&h)) };
-    Ok(self.0.wrap_io(ctx.call(&self.0.tcp, self.0.connect_req()).await?).await?.add_filter(ProxyOriginPrefix { origin, state: RefCell::new((ProxyWritePhase::Head, Vec::new())) }))
+    Ok(self.0.wrap_io(self.0.connect_tcp(ctx.st().clone()).await?).await?.add_filter(ProxyOriginPrefix { origin, state: RefCell::new((ProxyWritePhase::Head, Vec::new())) }))
   }
 }
 #[derive(Clone)]
@@ -275,7 +301,7 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for ProxyConnectConnector {
     use std::fmt::Write as _;
     let (h, p) = proxy_target(&req, self.base.bp, "missing pinned address for proxied CONNECT")?;
     let authority = format!("{}:{p}", fmt_host(&h));
-    let io = self.base.wrap_io(ctx.call(&self.base.tcp, self.base.connect_req()).await?).await?;
+    let io = self.base.wrap_io(self.base.connect_tcp(ctx.st().clone()).await?).await?;
     let mut wire = zeroize::Zeroizing::new(String::with_capacity(64 + authority.len() * 2 + self.auth.as_ref().map_or(0, |a| a.len() + 24)));
     let _ = write!(&mut *wire, "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
     if let Some(a) = self.auth.as_deref() {
