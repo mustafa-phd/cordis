@@ -25,13 +25,6 @@ impl<T> Default for Chain<T> {
     Self::new()
   }
 }
-impl<'a, T> IntoIterator for &'a Chain<T> {
-  type Item = (Key, &'a T);
-  type IntoIter = Iter<'a, T>;
-  fn into_iter(self) -> Iter<'a, T> {
-    self.iter()
-  }
-}
 impl<T> Chain<T> {
   pub(crate) const fn new() -> Self {
     Self { nodes: Vec::new(), free: NIL, head: NIL, tail: NIL, len: 0 }

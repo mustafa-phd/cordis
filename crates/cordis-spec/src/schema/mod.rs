@@ -243,7 +243,7 @@ impl Serialize for Field {
 macro_rules! schema_mutators {
   ($($m:ident($ty:ty) => $($pat:ident)|+ { $field:ident };)+) => {
     $(pub fn $m(mut self, val: $ty) -> Self {
-      match self.kind_mut() { $(SchemaKind::$pat { $field, .. })|+ => *$field = Some(val), _ => {} }
+      match self.kind_mut() { $(SchemaKind::$pat { $field, .. })|+ => *$field = Some(val.into()), _ => {} }
       self
     })+
   };

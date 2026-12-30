@@ -21,13 +21,13 @@ use tokio::{runtime::RuntimeFlavor, sync::Notify};
 pub(super) type LazyFactoryFn = dyn Fn(&Context) -> Result<AnyArc, CoreError> + Send + Sync;
 pub(super) type AsyncFactoryFn = dyn Fn(Context) -> BoxFuture<'static, Result<AnyArc, CoreError>> + Send + Sync;
 
-pub(super) type AsyncInitKey = (usize, u64);
+pub(super) type InitKey = (usize, u64);
 
 tokio::task_local! {
-  static ASYNC_RESOLVE_CHAIN: Vec<(AsyncInitKey, Arc<str>)>;
+  static ASYNC_RESOLVE_CHAIN: Vec<(InitKey, Arc<str>)>;
 }
 
-fn next_async_chain_from(caller_chain: &[(AsyncInitKey, Arc<str>)], key: AsyncInitKey, name: &Arc<str>, provider: &Fiber) -> Result<Vec<(AsyncInitKey, Arc<str>)>, CoreError> {
+fn next_async_chain_from(caller_chain: &[(InitKey, Arc<str>)], key: InitKey, name: &Arc<str>, provider: &Fiber) -> Result<Vec<(InitKey, Arc<str>)>, CoreError> {
   if let Some(pos) = caller_chain.iter().position(|(k, _)| *k == key) {
     let cycle = caller_chain[pos..].iter().map(|(_, n)| n.as_ref().to_owned()).chain(std::iter::once(name.as_ref().to_owned())).collect();
     return Err(CoreError::CircularDependency { component: Some(provider.name()), cycle });
@@ -46,15 +46,15 @@ struct AsyncInFlight {
 #[derive(Default)]
 struct AsyncInitState {
   next_wait_id: u64,
-  in_flight: FastMap<AsyncInitKey, AsyncInFlight>,
-  waiters: FastMap<AsyncInitKey, SingleOrMap<u64, AsyncInitKey>>,
+  in_flight: FastMap<InitKey, AsyncInFlight>,
+  waiters: FastMap<InitKey, SingleOrMap<u64, InitKey>>,
 }
 impl AsyncInitState {
-  fn find_cycle(&self, target_key: AsyncInitKey, target_name: &Arc<str>, caller_chain: &[(AsyncInitKey, Arc<str>)]) -> Option<Vec<String>> {
+  fn find_cycle(&self, target_key: InitKey, target_name: &Arc<str>, caller_chain: &[(InitKey, Arc<str>)]) -> Option<Vec<String>> {
     if caller_chain.is_empty() {
       return None;
     }
-    let (mut visited, mut parent, mut queue) = (FastSet::default(), FastMap::<AsyncInitKey, AsyncInitKey>::default(), std::collections::VecDeque::new());
+    let (mut visited, mut parent, mut queue) = (FastSet::default(), FastMap::<InitKey, InitKey>::default(), std::collections::VecDeque::new());
     visited.insert(target_key);
     queue.push_back(target_key);
     while let Some(cur) = queue.pop_front() {
@@ -101,7 +101,7 @@ pub(super) struct AsyncInitCoordinator {
 }
 impl AsyncInitCoordinator {
   pub(super) async fn run_once<T, Fut>(
-    &self, key: AsyncInitKey, name: &Arc<str>, provider: &Fiber, mut try_get: impl FnMut() -> Option<T>, init: impl FnOnce() -> Fut, on_ready: impl FnOnce(&T),
+    &self, key: InitKey, name: &Arc<str>, provider: &Fiber, mut try_get: impl FnMut() -> Option<T>, init: impl FnOnce() -> Fut, on_ready: impl FnOnce(&T),
   ) -> Result<T, CoreError>
   where
     Fut: Future<Output = Result<T, CoreError>>,
@@ -117,7 +117,7 @@ impl AsyncInitCoordinator {
       }
       enum AsyncInitStep {
         Owner(Arc<(AtomicBool, Notify)>),
-        Wait(Arc<(AtomicBool, Notify)>, u64, Vec<AsyncInitKey>),
+        Wait(Arc<(AtomicBool, Notify)>, u64, Vec<InitKey>),
       }
       let step = {
         let mut g = lock(&self.state);
@@ -129,7 +129,7 @@ impl AsyncInitCoordinator {
           if let Some(cycle) = g.find_cycle(key, name, &caller_chain) {
             return Err(CoreError::CircularDependency { component: Some(provider.name()), cycle });
           }
-          let active_callers: Vec<AsyncInitKey> = caller_chain.iter().map(|(k, _)| *k).filter(|k| g.in_flight.contains_key(k)).collect();
+          let active_callers: Vec<InitKey> = caller_chain.iter().map(|(k, _)| *k).filter(|k| g.in_flight.contains_key(k)).collect();
           if active_callers.is_empty() {
             AsyncInitStep::Wait(signal, 0, Vec::new())
           } else {
@@ -187,8 +187,8 @@ struct SyncInFlight {
 
 #[derive(Default)]
 struct SyncInitState {
-  in_flight: FastMap<u64, SyncInFlight>,
-  waiting: FastMap<ThreadId, u64>,
+  in_flight: FastMap<InitKey, SyncInFlight>,
+  waiting: FastMap<ThreadId, InitKey>,
 }
 
 #[derive(Default)]
@@ -197,7 +197,7 @@ pub(super) struct InitCoordinator {
 }
 impl InitCoordinator {
   pub(super) fn run_once<T>(
-    &self, binding_id: u64, name: &Arc<str>, provider: &Fiber, mut try_get: impl FnMut() -> Option<T>, init: impl FnOnce() -> Result<T, CoreError>, on_ready: impl FnOnce(&T),
+    &self, key: InitKey, name: &Arc<str>, provider: &Fiber, mut try_get: impl FnMut() -> Option<T>, init: impl FnOnce() -> Result<T, CoreError>, on_ready: impl FnOnce(&T),
   ) -> Result<T, CoreError> {
     if let Some(val) = try_get() {
       return Ok(val);
@@ -209,9 +209,9 @@ impl InitCoordinator {
         if let Some(val) = try_get() {
           return Ok(val);
         }
-        let Some(entry) = g.in_flight.get(&binding_id) else {
+        let Some(entry) = g.in_flight.get(&key) else {
           let signal = Arc::new((Mutex::new(false), Condvar::new()));
-          g.in_flight.insert(binding_id, SyncInFlight { owner: me, name: Arc::clone(name), signal: Arc::clone(&signal) });
+          g.in_flight.insert(key, SyncInFlight { owner: me, name: Arc::clone(name), signal: Arc::clone(&signal) });
           break signal;
         };
         let mut cur = entry.owner;
@@ -222,7 +222,7 @@ impl InitCoordinator {
             cycle.push(name.as_ref().to_owned());
             return Err(CoreError::CircularDependency { component: Some(provider.name()), cycle });
           }
-          let Some(next) = g.waiting.get(&cur).and_then(|bid| g.in_flight.get(bid)) else { break };
+          let Some(next) = g.waiting.get(&cur).and_then(|k| g.in_flight.get(k)) else { break };
           cycle.push(next.name.as_ref().to_owned());
           cur = next.owner;
         }
@@ -237,7 +237,7 @@ impl InitCoordinator {
           },
           Err(_) => false,
         };
-        g.waiting.insert(me, binding_id);
+        g.waiting.insert(me, key);
         (signal, use_block_in_place)
       };
       let _wait_guard = DropGuard(Some(|| {
@@ -259,7 +259,7 @@ impl InitCoordinator {
       }
     };
     let _g = DropGuard(Some(|| {
-      lock(&self.state).in_flight.remove(&binding_id);
+      lock(&self.state).in_flight.remove(&key);
       *lock(&in_flight_signal.0) = true;
       in_flight_signal.1.notify_all();
     }));
@@ -296,7 +296,7 @@ impl<F: ?Sized> LazySlot<F> {
 impl LazySlot<LazyFactoryFn> {
   pub(super) fn get_or_init(&self, coord: &InitCoordinator) -> Result<AnyArc, CoreError> {
     coord.run_once(
-      self.slot.binding_id,
+      (0, self.slot.binding_id),
       &self.slot.name,
       self.slot.provider_ctx.fiber(),
       || self.value.get().map(Arc::clone),
@@ -347,8 +347,8 @@ impl FactorySlot<LazyFactoryFn> {
     }));
     crate::utils::catch_sync(&self.name, || (self.factory)(&self.provider_ctx))
   }
-  pub(super) fn get_or_init_scoped(&self, ctx: &Context) -> Result<AnyArc, CoreError> {
-    self.scope_store(ctx)?.get_or_init(ctx, self)
+  pub(super) fn get_or_init_scoped(&self, ctx: &Context, coord: &InitCoordinator) -> Result<AnyArc, CoreError> {
+    self.scope_store(ctx)?.get_or_init(ctx, self, coord)
   }
 }
 
@@ -366,7 +366,6 @@ impl FactorySlot<AsyncFactoryFn> {
 #[derive(Default)]
 struct ScopeStoreInner {
   instances: RwLock<FastMap<u64, AnyArc>>,
-  sync_coord: InitCoordinator,
 }
 pub(crate) struct ScopeStore {
   state: OnceLock<Box<ScopeStoreInner>>,
@@ -379,10 +378,10 @@ impl ScopeStore {
   fn inner(&self) -> &ScopeStoreInner {
     self.state.get_or_init(|| Box::new(ScopeStoreInner::default()))
   }
-  pub(super) fn get_or_init(&self, ctx: &Context, slot: &FactorySlot<LazyFactoryFn>) -> Result<AnyArc, CoreError> {
+  pub(super) fn get_or_init(&self, ctx: &Context, slot: &FactorySlot<LazyFactoryFn>, coord: &InitCoordinator) -> Result<AnyArc, CoreError> {
     let inner = self.inner();
-    inner.sync_coord.run_once(
-      slot.binding_id,
+    coord.run_once(
+      (std::ptr::from_ref(self) as usize, slot.binding_id),
       &slot.name,
       slot.provider_ctx.fiber(),
       || read(&inner.instances).get(&slot.binding_id).cloned(),

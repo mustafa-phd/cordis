@@ -749,11 +749,14 @@ fn async_fiber_mount_outside_tokio_runtime_fails_cleanly_and_cleans_up() {
     })
     .unwrap();
 
+  let body_ran = Arc::new(AtomicUsize::new(0));
+  let br = Arc::clone(&body_ran);
   let pending_fiber = root
     .use_component(
       Component::new_async(move |ctx| {
-        let de = Arc::clone(&de);
+        let (de, br) = (Arc::clone(&de), Arc::clone(&br));
         async move {
+          br.fetch_add(1, Ordering::SeqCst);
           let _prov = ctx.provide(Arc::new(SvcA))?;
           let _eff = ctx.on_dispose(move || {
             de.fetch_add(1, Ordering::SeqCst);
@@ -766,19 +769,33 @@ fn async_fiber_mount_outside_tokio_runtime_fails_cleanly_and_cleans_up() {
       .with_name("pending-outside-tokio"),
     )
     .unwrap();
-  assert_eq!((pending_fiber.state(), disposed_effect.load(Ordering::SeqCst), errors.lock().unwrap().len()), (FiberState::Failed, 1, 1));
+  assert_eq!((pending_fiber.state(), body_ran.load(Ordering::SeqCst), disposed_effect.load(Ordering::SeqCst), errors.lock().unwrap().len()), (FiberState::Failed, 0, 0, 1));
   assert!(matches!(pending_fiber.snapshot(), FiberSnapshot::Failed { ref reason } if reason.contains("Tokio runtime")));
   assert!(root.get_service::<SvcA>().is_none());
 
-  let ready_fiber = root.use_component(Component::new_async(|_| async { Ok(EffectOutput::None) }).with_name("ready-outside-tokio")).unwrap();
-  assert_eq!(ready_fiber.state(), FiberState::Active);
+  let ready_ran = Arc::new(AtomicUsize::new(0));
+  let rr = Arc::clone(&ready_ran);
+  let ready_fiber = root
+    .use_component(
+      Component::new_async(move |_| {
+        let rr = Arc::clone(&rr);
+        async move {
+          rr.fetch_add(1, Ordering::SeqCst);
+          Ok(EffectOutput::None)
+        }
+      })
+      .with_name("ready-outside-tokio"),
+    )
+    .unwrap();
+  assert_eq!((ready_fiber.state(), ready_ran.load(Ordering::SeqCst), errors.lock().unwrap().len()), (FiberState::Failed, 0, 2));
+  assert!(matches!(ready_fiber.snapshot(), FiberSnapshot::Failed { ref reason } if reason.contains("Tokio runtime")));
 
   let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
   rt.block_on(async {
     assert!(matches!(pending_fiber.await_active().await, Err(CoreError::Custom(ref m)) if m.contains("Tokio runtime")));
     assert!(matches!(pending_fiber.settle().await, FiberSnapshot::Failed { .. }));
+    assert!(matches!(ready_fiber.await_active().await, Err(CoreError::Custom(ref m)) if m.contains("Tokio runtime")));
     pending_fiber.dispose().await.unwrap();
-    ready_fiber.await_active().await.unwrap();
     ready_fiber.dispose().await.unwrap();
     assert_eq!((pending_fiber.state(), ready_fiber.state()), (FiberState::Disposed, FiberState::Disposed));
   });
@@ -1477,4 +1494,125 @@ fn sync_fallback_dispose_preserves_bound_dep_during_on_dispose() {
   assert!(consumer.is_disposed());
   rt.block_on(provider.dispose()).unwrap();
   drop(root);
+}
+
+#[tokio::test]
+async fn derived_root_restart_advances_generation_before_async_cleanup() {
+  let root = Context::new();
+  let entered = Arc::new(tokio::sync::Notify::new());
+  let release = Arc::new(tokio::sync::Notify::new());
+  let (e1, r1) = (Arc::clone(&entered), Arc::clone(&release));
+  let _d = root
+    .effect(
+      move || {
+        let (e, r) = (Arc::clone(&e1), Arc::clone(&r1));
+        Ok(EffectOutput::async_fn(move || async move {
+          e.notify_one();
+          r.notified().await;
+          Ok(())
+        }))
+      },
+      None,
+    )
+    .unwrap();
+
+  let stale_unattached = root.with_child_scope();
+  let stale_attaching = root.with_child_scope();
+
+  root.fiber().restart().unwrap();
+  entered.notified().await;
+
+  // Root generation has already advanced before async cleanup completes:
+  // unattached stale derived root reports disposed & not ready immediately.
+  assert!(stale_unattached.fiber().is_disposed());
+  assert!(!stale_unattached.fiber().is_ready());
+
+  // Late attachment on a stale derived root must fail with Disposed and mark it disposed.
+  assert!(matches!(stale_attaching.on_dispose(|| Ok(())), Err(CoreError::Disposed)));
+  assert!(stale_attaching.fiber().is_disposed());
+
+  // A freshly derived root created after generation advance attaches cleanly.
+  let fresh = root.with_child_scope();
+  assert!(!fresh.fiber().is_disposed());
+  let fresh_effect = fresh.on_dispose(|| Ok(())).unwrap();
+
+  release.notify_one();
+  assert_eq!(root.fiber().settle().await, FiberSnapshot::Active);
+  fresh_effect.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn async_component_oneshot_waker_on_first_poll_becomes_active() {
+  use std::{
+    future::Future,
+    pin::Pin,
+    sync::atomic::AtomicBool,
+    task::{Context as TaskContext, Poll, Waker},
+  };
+
+  struct OneShotWakerFuture {
+    armed: bool,
+    ready: Arc<AtomicBool>,
+    slot: Arc<Mutex<Option<Waker>>>,
+    armed_notify: Arc<tokio::sync::Notify>,
+  }
+  impl Future for OneShotWakerFuture {
+    type Output = Result<EffectOutput, CoreError>;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+      if self.ready.load(Ordering::Acquire) {
+        return Poll::Ready(Ok(EffectOutput::None));
+      }
+      if !self.armed {
+        self.armed = true;
+        *self.slot.lock().unwrap() = Some(cx.waker().clone());
+        self.armed_notify.notify_one();
+      }
+      Poll::Pending
+    }
+  }
+
+  let root = Context::new();
+  let ready = Arc::new(AtomicBool::new(false));
+  let slot = Arc::new(Mutex::new(None::<Waker>));
+  let armed_notify = Arc::new(tokio::sync::Notify::new());
+  let (r1, s1, n1) = (Arc::clone(&ready), Arc::clone(&slot), Arc::clone(&armed_notify));
+
+  let fiber = root
+    .use_component(Component::new_async(move |_| OneShotWakerFuture { armed: false, ready: Arc::clone(&r1), slot: Arc::clone(&s1), armed_notify: Arc::clone(&n1) }).with_name("oneshot-waker"))
+    .unwrap();
+
+  armed_notify.notified().await;
+  ready.store(true, Ordering::Release);
+  slot.lock().unwrap().take().expect("first poll must register a real Tokio waker").wake();
+
+  fiber.await_active().await.unwrap();
+  assert_eq!(fiber.state(), FiberState::Active);
+  fiber.dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn async_component_apply_timeout_unified_for_ready_and_pending() {
+  let root = Context::new();
+  let opts = FiberOptions { apply_timeout: Some(Duration::from_millis(50)), dispose_timeout: None };
+  let pending_fiber = root
+    .use_component_with(
+      Component::new_async(|_| async {
+        std::future::pending::<()>().await;
+        Ok(EffectOutput::None)
+      })
+      .with_name("pending-timeout"),
+      Arc::new(()),
+      opts.clone(),
+    )
+    .unwrap();
+  let ready_fiber = root.use_component_with(Component::new_async(|_| async { Ok(EffectOutput::None) }).with_name("ready-timeout"), Arc::new(()), opts).unwrap();
+
+  ready_fiber.await_active().await.unwrap();
+  assert_eq!(ready_fiber.state(), FiberState::Active);
+
+  tokio::time::advance(Duration::from_millis(60)).await;
+  assert!(matches!(pending_fiber.settle().await, FiberSnapshot::Failed { ref reason } if reason.contains("timed out")));
+
+  ready_fiber.dispose().await.unwrap();
+  pending_fiber.dispose().await.unwrap();
 }

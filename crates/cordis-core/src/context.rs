@@ -175,10 +175,6 @@ impl Context {
     f(&mut i);
     Self { inner: Arc::new(i), leases: None }
   }
-  fn batch_map<T>(&self, entries: impl IntoIterator<Item = T>, mut f: impl FnMut(&mut ContextInner, T)) -> Self {
-    let mut it = entries.into_iter().peekable();
-    if it.peek().is_none() { self.clone() } else { self.map_inner(|i| it.for_each(|e| f(i, e))) }
-  }
   #[inline]
   pub(super) fn set_child_fiber(&self, fiber: Fiber, generation: u64) -> Self {
     let mut ctx = self.map_inner(|i| {
@@ -277,7 +273,8 @@ impl Context {
     })
   }
   pub fn intercept_named_batch<I: IntoIterator<Item = (N, AnyArc)>, N: Into<String>>(&self, entries: I) -> Context {
-    self.batch_map(entries, |i, (n, v)| i.push_intercept(Cow::Owned(n.into()), v))
+    let mut it = entries.into_iter().peekable();
+    if it.peek().is_none() { self.clone() } else { self.map_inner(|i| it.for_each(|(n, v)| i.push_intercept(Cow::Owned(n.into()), v))) }
   }
   pub async fn tick(&self) {
     self.inner.root.runtime.tick().await;

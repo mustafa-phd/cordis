@@ -14,15 +14,13 @@ use crate::{
     run_before, unit_arc,
   },
 };
-use futures_util::{FutureExt, future::BoxFuture};
+use futures_util::future::BoxFuture;
 use std::{
   future::Future,
-  panic::AssertUnwindSafe,
   sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
   },
-  task::{Context as TaskContext, Poll, Waker},
 };
 
 impl Fiber {
@@ -199,33 +197,14 @@ impl Fiber {
         let _g = push_active_apply(self);
         catch_sync("component apply", || f(run_ctx, config))
       }
-      ComponentExecutor::Async(exec) => {
-        let polled = {
-          let _g = push_active_apply(self);
-          catch_sync("component apply", || Ok(exec(run_ctx, config))).and_then(|mut fut| {
-            match std::panic::catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(&mut TaskContext::from_waker(Waker::noop())))) {
-              Ok(Poll::Ready(r)) => Ok(Ok(r)),
-              Ok(Poll::Pending) => Ok(Err(fut)),
-              Err(p) => Err(CoreError::from_panic(p, "component apply")),
-            }
-          })
-        };
-        match polled {
-          Err(e) => Err(e),
-          Ok(Ok(r)) => r,
-          Ok(Err(fut)) => {
-            let rt_c = Arc::clone(&rt);
-            if self.spawn_then_drive(move |f| async move {
-              let r = scope_active_apply(&f, run_before(f.deadline(true), AssertUnwindSafe(fut).catch_unwind()))
-                .await
-                .map_or_else(|d| Err(f.timeout_err("apply", d)), |r| r.unwrap_or_else(|p| Err(CoreError::from_panic(p, "component apply"))));
-              f.handle_apply_outcome(run_gen, &rt_c, r).await;
-            }) {
-              return;
-            }
-            Err(CoreError::custom("async component apply requires an active Tokio runtime"))
-          }
+      ComponentExecutor::Async(_) => {
+        let rt_c = Arc::clone(&rt);
+        if self.spawn_then_drive(move |f| async move {
+          f.execute_committed_apply(run_ctx, config, Some(rt_c)).await;
+        }) {
+          return;
         }
+        Err(CoreError::custom("async component apply requires an active Tokio runtime"))
       }
     };
     let finish = match self.commit_apply_result(run_gen, &rt, res, true) {
@@ -381,11 +360,14 @@ impl Fiber {
   }
   async fn step_stop(&self) {
     if self.inner.is_root {
-      write(&self.inner.data).needs_restart = false;
+      {
+        let mut d = write(&self.inner.data);
+        d.generation += 1;
+        self.inner.generation.store(d.generation, Ordering::Release);
+        d.needs_restart = false;
+      }
       self.report_if_err(self.cleanup_effects_and_deps(true).await);
-      let mut d = write(&self.inner.data);
-      d.generation += 1;
-      return self.inner.generation.store(d.generation, Ordering::Release);
+      return;
     }
     let (disposed, was_restart, was_ready) = {
       let mut d = write(&self.inner.data);

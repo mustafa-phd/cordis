@@ -1,11 +1,11 @@
 use super::{
   dispatch::EventBus,
-  store::HookEntry,
+  store::{HookEntry, HookSnap},
   wildcard::{WildcardKey, parse_wildcard_pattern},
 };
 use crate::{
-  context::Context,
-  fiber::{Disposable, Fiber, FiberState},
+  context::{Context, PaddedLease},
+  fiber::{Disposable, FiberState},
   reflect::RealmId,
   service::Service,
   utils::{AbortSignal, AggregateError, CoreError, IdPath, PollStep, finish_agg, lock::lock},
@@ -20,7 +20,7 @@ use std::{
   future::Future,
   panic::AssertUnwindSafe,
   sync::{
-    Arc,
+    Arc, Weak,
     atomic::{AtomicU64, Ordering},
   },
   task::Context as TaskContext,
@@ -50,25 +50,69 @@ pub(super) static NEXT_BUS_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 
+pub(super) const EVENT_TLS_SIZE: usize = 16;
+pub(super) static EVENT_TLS_DROP_GEN: AtomicU64 = AtomicU64::new(0);
+
+pub(super) struct EventTlsSlot {
+  pub(super) bus_and_shard: Cell<u64>,
+  pub(super) drop_gen: Cell<u64>,
+  pub(super) version: Cell<u64>,
+  pub(super) topic: Cell<&'static str>,
+  pub(super) weak: Cell<Option<Weak<PaddedLease<Arc<HookSnap>>>>>,
+}
+impl EventTlsSlot {
+  const fn empty() -> Self {
+    Self { bus_and_shard: Cell::new(0), drop_gen: Cell::new(0), version: Cell::new(0), topic: Cell::new(""), weak: Cell::new(None) }
+  }
+}
+pub(super) struct EventTlsState {
+  pub(super) depth: Cell<u16>,
+  lease_shard: Cell<u8>,
+  pub(super) slots: [EventTlsSlot; EVENT_TLS_SIZE],
+}
+impl EventTlsState {
+  const fn empty() -> Self {
+    Self { depth: Cell::new(0), lease_shard: Cell::new(u8::MAX), slots: [const { EventTlsSlot::empty() }; EVENT_TLS_SIZE] }
+  }
+  #[inline(always)]
+  pub(super) fn lease_shard(&self) -> usize {
+    let s = self.lease_shard.get();
+    if s != u8::MAX { s as usize } else { self.init_lease_shard() }
+  }
+  #[cold]
+  #[inline(never)]
+  fn init_lease_shard(&self) -> usize {
+    let s = crate::context::next_lease_shard();
+    self.lease_shard.set(s as u8);
+    s
+  }
+}
 thread_local! {
-  static SYNC_EMIT_DEPTH: Cell<u16> = const { Cell::new(0) };
+  pub(super) static EVENT_TLS: EventTlsState = const { EventTlsState::empty() };
+}
+pub(super) struct ResetDepth<'a>(pub(super) &'a Cell<u16>, pub(super) u16);
+impl Drop for ResetDepth<'_> {
+  #[inline(always)]
+  fn drop(&mut self) {
+    self.0.set(self.1);
+  }
 }
 pub(super) struct SyncDepthGuard(u16);
 impl SyncDepthGuard {
   #[inline(always)]
   pub(super) fn enter() -> Option<Self> {
-    SYNC_EMIT_DEPTH.with(|c| {
-      let d = c.get();
+    EVENT_TLS.with(|tls| {
+      let d = tls.depth.get();
       if d >= MAX_SYNC_EMIT_DEPTH {
         return None;
       }
-      c.set(d + 1);
+      tls.depth.set(d + 1);
       Some(Self(d))
     })
   }
   #[inline(always)]
   pub(super) fn is_at_limit() -> bool {
-    SYNC_EMIT_DEPTH.with(|c| c.get() >= MAX_SYNC_EMIT_DEPTH)
+    EVENT_TLS.with(|tls| tls.depth.get() >= MAX_SYNC_EMIT_DEPTH)
   }
   #[cold]
   #[inline(never)]
@@ -80,7 +124,7 @@ impl Drop for SyncDepthGuard {
   #[inline(always)]
   fn drop(&mut self) {
     let prev = self.0;
-    let _ = SYNC_EMIT_DEPTH.try_with(|c| c.set(prev));
+    let _ = EVENT_TLS.try_with(|tls| tls.depth.set(prev));
   }
 }
 
@@ -109,7 +153,7 @@ pub(super) enum FastSlice<F> {
   Many(Arc<[F]>),
 }
 impl<F> FastSlice<F> {
-  impl_ctx_fwd!(priv: as_slice() -> &[F] => |s| match s { Self::One(f) => std::slice::from_ref(f), Self::Two(pair) => pair.as_slice(), Self::Many(s) => s };);
+  impl_ctx_fwd!(priv_inline: as_slice() -> &[F] => |s| match s { Self::One(f) => std::slice::from_ref(f), Self::Two(pair) => pair.as_slice(), Self::Many(s) => s };);
 }
 pub(super) type FastSync<P> = FastSlice<TypedSyncEmit<P>>;
 pub(super) type FastMutSync<P> = FastSlice<TypedMutSyncEmit<P>>;
@@ -223,11 +267,6 @@ pub(super) type ListenerObserverHook = Box<dyn EventListenerObserver>;
 pub(super) fn obs_call(obs: &ListenerObserverHook, f: impl FnOnce(&dyn EventListenerObserver)) {
   _ = std::panic::catch_unwind(AssertUnwindSafe(|| f(obs.as_ref())));
 }
-pub(super) fn obs_mismatch(obs: &ListenerObserverHook, h: &HookEntry, event: &str, err: &str) {
-  let ev = h.to_listener_event(event);
-  obs_call(obs, |o| o.on_enter(&ev));
-  obs_call(obs, |o| o.on_exit(&ev, Duration::ZERO, false, Some(err)));
-}
 
 pub(super) type TraceSpanInner = (Option<Arc<ListenerObserverHook>>, Arc<HookEntry>, &'static str);
 pub(super) struct TraceSpan(pub(super) TraceTimer, pub(super) Option<TraceSpanInner>);
@@ -238,12 +277,11 @@ impl TraceSpan {
     Self(TraceTimer::now(), Some((observer.clone(), Arc::clone(entry), event)))
   }
   #[inline]
-  pub(super) fn finish(mut self, stopped: bool, err: Option<String>) -> Option<ListenerTrace> {
+  pub(super) fn finish(mut self, stopped: bool, err: Option<String>) -> ListenerTrace {
     let dur = self.0.elapsed();
-    self.1.take().map(|(obs, entry, event)| {
-      obs.into_iter().for_each(|o| obs_call(&o, |o| o.on_exit(&entry.to_listener_event(event), dur, stopped, err.as_deref())));
-      entry.to_trace(event, dur, stopped, err)
-    })
+    let Some((obs, entry, event)) = self.1.take() else { unreachable!("TraceSpan::finish called with empty inner state") };
+    obs.into_iter().for_each(|o| obs_call(&o, |o| o.on_exit(&entry.to_listener_event(event), dur, stopped, err.as_deref())));
+    entry.to_trace(event, dur, stopped, err)
   }
 }
 impl Drop for TraceSpan {
@@ -256,26 +294,26 @@ impl Drop for TraceSpan {
 
 #[derive(Clone)]
 pub struct FiberErrorReport {
-  pub(super) fiber: Fiber,
+  pub(super) ctx: Context,
   pub error: CoreError,
 }
-impl_debug! { FiberErrorReport: |s, f| f.debug_struct("FiberErrorReport").field("fiber_id", &s.fiber.id()).field("error", &s.error).finish(); }
+impl_debug! { FiberErrorReport: |s, f| f.debug_struct("FiberErrorReport").field("fiber_id", &s.ctx.fiber().id()).field("error", &s.error).finish(); }
 impl FiberErrorReport {
   pub fn new(ctx: &Context, error: CoreError) -> Self {
-    Self { fiber: ctx.fiber().clone(), error }
+    Self { ctx: ctx.clone(), error }
   }
   #[inline(always)]
   pub(super) fn fiber_path(&self) -> &IdPath {
-    self.fiber.ancestor_ids()
+    self.ctx.fiber().ancestor_ids()
   }
   impl_ctx_fwd!(sync:
-    fiber_id() -> u64 => |s| s.fiber.id();
-    fiber_name() -> String => |s| s.fiber.name();
-    fiber_state() -> FiberState => |s| s.fiber.state();
-    is_root() -> bool => |s| s.fiber.is_root();
-    is_disposed() -> bool => |s| s.fiber.is_disposed();
-    realm_id(name: &str) -> RealmId => |s| s.fiber.ctx().realm_id(name);
-    resolve_intercept[S: Service](svc: &S) -> S::Metadata => |s| crate::service::resolve_intercept_internal(svc, &s.fiber.ctx(), None);
+    fiber_id() -> u64 => |s| s.ctx.fiber().id();
+    fiber_name() -> String => |s| s.ctx.fiber().name();
+    fiber_state() -> FiberState => |s| s.ctx.fiber().state();
+    is_root() -> bool => |s| s.ctx.fiber().is_root();
+    is_disposed() -> bool => |s| s.ctx.fiber().is_disposed();
+    realm_id(name: &str) -> RealmId => |s| s.ctx.realm_id(name);
+    resolve_intercept[S: Service](svc: &S) -> S::Metadata => |s| crate::service::resolve_intercept_internal(svc, &s.ctx, None);
   );
 }
 crate::event_key!(pub ErrorEvent => "error", FiberErrorReport);

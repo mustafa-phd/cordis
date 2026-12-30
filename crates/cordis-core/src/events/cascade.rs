@@ -155,35 +155,38 @@ impl Context {
     &self, payload: Arc<E::Payload>, inner: F,
   ) -> Result<E::Output, CoreError> {
     let bus = &self.inner.root.events;
-    let shard = bus.shard_hashed(const { hash_str_const(E::NAME) });
+    let shard_idx = EventBus::shard_idx(const { hash_str_const(E::NAME) });
+    let shard = &bus.shards[shard_idx];
     let scope = &self.inner.scope;
     let mut args = Some((payload, inner));
-    let built = bus.try_fast_snap(shard, E::NAME, TRACE_ACTIVE_BIT, (), |snap, ()| {
-      let fast = snap.fast.as_ref().and_then(|a| a.downcast_ref::<FastCascade<E::Payload, E::Output>>()).ok_or(())?;
-      let (payload, inner) = args.take().ok_or(())?;
-      match fast {
-        FastSlice::One(f) => {
-          if !EventBus::fast_entry_eligible(snap, &shard.dispose_epoch, snap.all_unscoped(), scope.0.as_slice(), snap.dispose_epoch(), 0, payload.as_ref()) {
-            args = Some((payload, inner));
-            return Ok(None);
+    let built = EVENT_TLS.with(|tls| {
+      bus.try_fast_snap_tls(tls, shard_idx, E::NAME, TRACE_ACTIVE_BIT, (), |snap, ()| {
+        let fast = snap.fast.as_ref().and_then(|a| a.downcast_ref::<FastCascade<E::Payload, E::Output>>()).ok_or(())?;
+        let (payload, inner) = args.take().ok_or(())?;
+        match fast {
+          FastSlice::One(f) => {
+            if !EventBus::fast_entry_eligible(snap, &shard.dispose_epoch, snap.all_unscoped(), scope.0.as_slice(), snap.dispose_epoch(), 0, payload.as_ref()) {
+              args = Some((payload, inner));
+              return Ok(None);
+            }
+            let (inner_slot, called) = (Mutex::new(Some(inner)), new_cascade_called(1));
+            let next: AsyncNext<E::Output> = Arc::new(move || cascade_mark_dup(&called, 1, E::NAME).unwrap_or_else(|| cascade_invoke_inner(E::NAME, lock(&inner_slot).take())));
+            Ok(Some(f(payload, next)))
           }
-          let (inner_slot, called) = (Mutex::new(Some(inner)), new_cascade_called(1));
-          let next: AsyncNext<E::Output> = Arc::new(move || cascade_mark_dup(&called, 1, E::NAME).unwrap_or_else(|| cascade_invoke_inner(E::NAME, lock(&inner_slot).take())));
-          Ok(Some(f(payload, next)))
+          FastSlice::Two(_) | FastSlice::Many(_) => {
+            let state = Arc::new(FastCascadeState {
+              snap: Arc::clone(snap),
+              fast: fast.clone(),
+              payload,
+              scope: (!snap.all_unscoped()).then(|| scope.clone()),
+              name: E::NAME,
+              inner: Mutex::new(Some(inner)),
+              called: new_cascade_called(fast.as_slice().len()),
+            });
+            Ok(Some(fast_cascade_step(state, 0)))
+          }
         }
-        FastSlice::Two(_) | FastSlice::Many(_) => {
-          let state = Arc::new(FastCascadeState {
-            snap: Arc::clone(snap),
-            fast: fast.clone(),
-            payload,
-            scope: (!snap.all_unscoped()).then(|| scope.clone()),
-            name: E::NAME,
-            inner: Mutex::new(Some(inner)),
-            called: new_cascade_called(fast.as_slice().len()),
-          });
-          Ok(Some(fast_cascade_step(state, 0)))
-        }
-      }
+      })
     });
     match built {
       Ok(Some(Some(fut))) => catch_future_panic(E::NAME, fut).await,
@@ -275,13 +278,13 @@ impl Context {
                       let err_str = CoreError::from_panic(Box::new(msg), E::NAME).to_string();
                       {
                         let mut s = lock(&st_fut);
-                        (s.4, s.0[slot_idx].1) = (true, span.finish(false, Some(err_str)));
+                        (s.4, s.0[slot_idx].1) = (true, Some(span.finish(false, Some(err_str))));
                       }
                       std::panic::resume_unwind(p);
                     }
                   };
                   let (stopped, mut s) = (!next_called.load(Ordering::Acquire) && res.is_ok(), lock(&st_fut));
-                  ((stopped && s.3.is_none()).then(|| s.3 = Some(e.id)), s.4 |= res.is_err(), s.0[slot_idx].1 = span.finish(stopped, res.as_ref().err().map(ToString::to_string)), res).3
+                  ((stopped && s.3.is_none()).then(|| s.3 = Some(e.id)), s.4 |= res.is_err(), s.0[slot_idx].1 = Some(span.finish(stopped, res.as_ref().err().map(ToString::to_string))), res).3
                 })
               }
             }),
