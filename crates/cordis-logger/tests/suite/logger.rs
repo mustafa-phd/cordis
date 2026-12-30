@@ -2411,6 +2411,112 @@ fn timestamp_formats_iso8601_time_only_epoch_ms_and_disabled_toggle() {
   }
 }
 
+#[test]
+fn update_civil_ts_checked_sub_handles_wrap_max_backward_and_same_second() {
+  let msg = |ts: u64| make_msg(7, ts, "ts", LoggerType::Info, "ok");
+  let near_max = u64::MAX - 500; // 14:25:51.115 (out of ISO-8601 year range)
+  let base_sec = 1_700_000_000_000u64; // 2023-11-14T22:13:20.000Z
+  let seq_iso = [
+    (near_max, "18446744073709551115"),
+    (0, "1970-01-01T00:00:00.000Z"),
+    (near_max, "18446744073709551115"),
+    (615, "1970-01-01T00:00:00.615Z"),
+    (near_max, "18446744073709551115"),
+    (u64::MAX, "18446744073709551615"),
+    (0, "1970-01-01T00:00:00.000Z"),
+    (base_sec + 500, "2023-11-14T22:13:20.500Z"),
+    (base_sec + 999, "2023-11-14T22:13:20.999Z"),
+    (base_sec + 200, "2023-11-14T22:13:20.200Z"),
+    (base_sec - 1, "2023-11-14T22:13:19.999Z"),
+    (86_400_000, "1970-01-02T00:00:00.000Z"),
+    (86_399_999, "1970-01-01T23:59:59.999Z"),
+  ];
+  let seq_time = [
+    (near_max, "14:25:51.115"),
+    (0, "00:00:00.000"),
+    (near_max, "14:25:51.115"),
+    (615, "00:00:00.615"),
+    (near_max, "14:25:51.115"),
+    (u64::MAX, "14:25:51.615"),
+    (0, "00:00:00.000"),
+    (base_sec + 500, "22:13:20.500"),
+    (base_sec + 999, "22:13:20.999"),
+    (base_sec + 200, "22:13:20.200"),
+    (base_sec - 1, "22:13:19.999"),
+    (86_400_000, "00:00:00.000"),
+    (86_399_999, "23:59:59.999"),
+  ];
+
+  // Uninitialized EncodeScratch starting at ts = 0 and ts = u64::MAX.
+  for (tf, init_ts, exp) in [
+    (TimestampFormat::Iso8601, 0, "1970-01-01T00:00:00.000Z"),
+    (TimestampFormat::Iso8601, u64::MAX, "18446744073709551615"),
+    (TimestampFormat::TimeOnly, 0, "00:00:00.000"),
+    (TimestampFormat::TimeOnly, u64::MAX, "14:25:51.615"),
+  ] {
+    let mut sc = EncodeScratch::new(128);
+    encode_record_into(fo(OutputFormat::Pretty, true, tf, false), &msg(init_ts), &mut sc).unwrap();
+    assert_eq!(std::str::from_utf8(sc.as_bytes()).unwrap(), format!("{exp} [I] ts ok\n"));
+  }
+
+  let mut sc_iso = EncodeScratch::new(128);
+  let p_iso = fo(OutputFormat::Pretty, true, TimestampFormat::Iso8601, false);
+  for (ts, exp) in seq_iso {
+    encode_record_into(p_iso, &msg(ts), &mut sc_iso).unwrap();
+    assert_eq!(std::str::from_utf8(sc_iso.as_bytes()).unwrap(), format!("{exp} [I] ts ok\n"));
+  }
+
+  let mut sc_time = EncodeScratch::new(128);
+  let p_time = fo(OutputFormat::Pretty, true, TimestampFormat::TimeOnly, false);
+  for (ts, exp) in seq_time {
+    encode_record_into(p_time, &msg(ts), &mut sc_time).unwrap();
+    assert_eq!(std::str::from_utf8(sc_time.as_bytes()).unwrap(), format!("{exp} [I] ts ok\n"));
+  }
+
+  #[cfg(feature = "json")]
+  {
+    let pj = |opts, ts, sc: &mut EncodeScratch| -> serde_json::Value {
+      encode_record_into(opts, &msg(ts), sc).unwrap();
+      serde_json::from_slice(sc.as_bytes()).unwrap()
+    };
+    for (tf, init_ts, exp) in [
+      (TimestampFormat::Iso8601, 0, serde_json::json!("1970-01-01T00:00:00.000Z")),
+      (TimestampFormat::Iso8601, u64::MAX, serde_json::json!(u64::MAX)),
+      (TimestampFormat::TimeOnly, 0, serde_json::json!("00:00:00.000")),
+      (TimestampFormat::TimeOnly, u64::MAX, serde_json::json!("14:25:51.615")),
+    ] {
+      let mut sc = EncodeScratch::new(256);
+      assert_eq!(pj(fo(OutputFormat::Json, true, tf, false), init_ts, &mut sc)["ts"], exp);
+    }
+
+    let mut jsc_iso = EncodeScratch::new(256);
+    let j_iso = fo(OutputFormat::Json, true, TimestampFormat::Iso8601, false);
+    for (ts, exp) in [
+      (near_max, serde_json::json!(near_max)),
+      (0, serde_json::json!("1970-01-01T00:00:00.000Z")),
+      (near_max, serde_json::json!(near_max)),
+      (615, serde_json::json!("1970-01-01T00:00:00.615Z")),
+      (near_max, serde_json::json!(near_max)),
+      (u64::MAX, serde_json::json!(u64::MAX)),
+      (0, serde_json::json!("1970-01-01T00:00:00.000Z")),
+      (base_sec + 500, serde_json::json!("2023-11-14T22:13:20.500Z")),
+      (base_sec + 999, serde_json::json!("2023-11-14T22:13:20.999Z")),
+      (base_sec + 200, serde_json::json!("2023-11-14T22:13:20.200Z")),
+      (base_sec - 1, serde_json::json!("2023-11-14T22:13:19.999Z")),
+      (86_400_000, serde_json::json!("1970-01-02T00:00:00.000Z")),
+      (86_399_999, serde_json::json!("1970-01-01T23:59:59.999Z")),
+    ] {
+      assert_eq!(pj(j_iso, ts, &mut jsc_iso)["ts"], exp);
+    }
+
+    let mut jsc_time = EncodeScratch::new(256);
+    let j_time = fo(OutputFormat::Json, true, TimestampFormat::TimeOnly, false);
+    for (ts, exp) in seq_time {
+      assert_eq!(pj(j_time, ts, &mut jsc_time)["ts"], serde_json::json!(exp));
+    }
+  }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn shared_console_exporter_shutdown_rejects_post_shutdown_writes_while_sibling_works() {
