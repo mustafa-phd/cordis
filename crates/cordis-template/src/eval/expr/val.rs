@@ -111,8 +111,7 @@ impl<'a, 'e> FastVal<'a, 'e> {
   #[inline(always)]
   fn as_tv(&self) -> Option<&TemplateValue> {
     match self {
-      Self::Borrowed(v) => Some(v),
-      Self::Local(v) => Some(v),
+      &Self::Borrowed(&ref v) | &Self::Local(&ref v) => Some(v),
       Self::Owned(v) => Some(v),
       _ => None,
     }

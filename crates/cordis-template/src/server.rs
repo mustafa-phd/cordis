@@ -7,7 +7,7 @@ use crate::{
 };
 use cordis_core::{Context as CordisContext, Scoped};
 use cordis_server::{HttpError, HttpMiddleware, HttpRoute, NativeBytes, Request, RouteOptions, RoutePath, Server, ServerError};
-use cordis_ssr::{AbortController, ErrorMode, Html, RenderHead, RenderOptions, TemplateValue, fragment, prepare_stream_with_options};
+use cordis_ssr::{AbortController, AbortSignal, ErrorMode, Html, RenderHead, RenderOptions, TemplateValue, fragment, prepare_stream_with_options};
 use futures_util::{future::try_join, stream::Stream};
 use std::{
   collections::HashMap,
@@ -90,7 +90,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
         let (mut guard, active_resolver) = (AbortOnDrop(abort.clone(), true), slots_active.then_some(resolver).flatten());
         let page_title = extract_page_title(&props, head_active);
         let mut opts = t.request_opts().map_err(map_tpl_err)?;
-        if opts.abort_signal.as_ref().is_some_and(|s| s.is_aborted()) {
+        if opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
           abort.abort();
           check_ready(None, &opts).map_err(map_tpl_err)?;
         }
