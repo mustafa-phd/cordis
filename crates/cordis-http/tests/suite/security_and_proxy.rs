@@ -2054,3 +2054,55 @@ http_test!(proxy_tcp_socket_options_local_address_nodelay_keepalive_and_family_m
     ctx_c.fiber().dispose().await.unwrap();
   }
 });
+
+http_test!(ssrf_dual_stack_proxy_retains_and_filters_addresses_for_local_address, {
+  let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+  let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+
+  let origin = spawn_keep_alive_server("dual-stack-proxy-ok").await;
+  let observed_peer = Arc::new(Mutex::new(None::<IpAddr>));
+  let peer_s = Arc::clone(&observed_peer);
+  let fwd_proxy = spawn_raw_server(move |mut sock| {
+    let peer_s = Arc::clone(&peer_s);
+    async move {
+      *peer_s.lock().unwrap() = Some(sock.peer_addr().unwrap().ip());
+      let mut leftover = Vec::new();
+      let Some((req_line, _, _)) = read_http_request(&mut sock, &mut leftover).await else { return };
+      let target = req_line.split_whitespace().nth(1).unwrap_or("");
+      let Ok(url) = Url::parse(target) else { return };
+      let addr = format!("{}:{}", url.host_str().unwrap(), url.port_or_known_default().unwrap());
+      let mut up = tokio::net::TcpStream::connect(&addr).await.expect("dual-stack fwd proxy connect origin");
+      up.write_all(format!("GET {} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n", url.path()).as_bytes()).await.unwrap();
+      let mut raw = Vec::new();
+      up.read_to_end(&mut raw).await.unwrap();
+      let _ = sock.write_all(&raw).await;
+    }
+  })
+  .await;
+
+  // Custom SSRF DNS cache returns IPv6 FIRST, then IPv4 for dualstack-proxy.test, and IPv6-only for v6only-proxy.test.
+  let dns = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig::default(), move |host, _port| match host {
+    "dualstack-proxy.test" => Ok(vec![v6, v4]),
+    "v6only-proxy.test" => Ok(vec![v6]),
+    "origin.test" => Ok(vec![v4]),
+    other => Err(format!("unexpected host {other}")),
+  });
+
+  let (ctx, http) = http_with_ntex(
+    HttpConfig::new().block_private_ips(true).allow_loopback(true).proxy(ProxyConfig::http(format!("http://dualstack-proxy.test:{}", fwd_proxy.port()))).local_address(v4),
+    NtexTransportConfig::new().workers(1).dns_cache(dns),
+  );
+
+  // Even though DNS returned [::1] before 127.0.0.1, filtering retains 127.0.0.1 for IPv4 local_address.
+  let target_url = format!("http://origin.test:{}/dual-stack", origin.addr().port());
+  assert_eq!(timed(get_text(&http, &target_url), "ssrf dual-stack proxy ipv4 local_address").await, "dual-stack-proxy-ok");
+  assert_eq!(*observed_peer.lock().unwrap(), Some(v4));
+
+  // When no SSRF-resolved proxy address matches local_address family, fail fast with family mismatch error.
+  let err_mismatch =
+    timed(http.get(&target_url).proxy(ProxyConfig::http(format!("http://v6only-proxy.test:{}", fwd_proxy.port()))).send(), "ssrf ipv6-only proxy vs ipv4 local_address").await.unwrap_err();
+  assert_err_code(&err_mismatch, HttpErrorCode::NetworkError);
+  assert!(err_mismatch.message().contains("local_address"), "expected local_address mismatch error, got: {}", err_mismatch.message());
+
+  ctx.fiber().dispose().await.unwrap();
+});

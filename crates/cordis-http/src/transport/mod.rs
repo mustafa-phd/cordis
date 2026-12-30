@@ -11,6 +11,8 @@ use std::{borrow::Cow, future::Future, net::IpAddr, net::SocketAddr, pin::Pin, s
 use url::Url;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod h1_wire;
+#[cfg(not(target_arch = "wasm32"))]
 mod native;
 #[cfg(not(target_arch = "wasm32"))]
 mod proxy_wire;

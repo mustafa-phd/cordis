@@ -320,18 +320,29 @@ pub(super) fn build_ntex_client<F: Filter, C: Service<SharedCfg, Connect<ntex::u
   let _ = (tls, with_tls);
   let (registry, req_trailers) = trailers;
   let b = Client::builder();
-  let plain = TrailerWireConnector { inner: conn.clone(), registry: registry.clone(), req_trailers: req_trailers.clone() };
   let b = if http_version == HttpVersionPolicy::Http2PriorKnowledge {
-    b.connector(TimeoutConnector(H2PriorKnowledgeConnector(plain), connect_timeout_ms))
+    if req_trailers.is_none() {
+      b.connector(TimeoutConnector(H2PriorKnowledgeConnector(conn.clone()), connect_timeout_ms))
+    } else {
+      let plain = TrailerWireConnector { inner: conn.clone(), registry: registry.clone(), req_trailers: req_trailers.clone() };
+      b.connector(TimeoutConnector(H2PriorKnowledgeConnector(plain), connect_timeout_ms))
+    }
   } else {
+    let plain = TrailerWireConnector { inner: conn.clone(), registry: registry.clone(), req_trailers: req_trailers.clone() };
     b.connector(TimeoutConnector(plain, connect_timeout_ms))
   };
   #[cfg(feature = "tls")]
   let b = if with_tls {
-    let tls_conn = TrailerWireConnector { inner: TlsConnector::from(Arc::clone(tls)).connector(conn), registry, req_trailers };
+    let base_tls = TlsConnector::from(Arc::clone(tls)).connector(conn);
     if matches!(http_version, HttpVersionPolicy::Http2Only | HttpVersionPolicy::Http2PriorKnowledge) {
-      b.tls_connector(TimeoutConnector(RequireHttp2Connector(tls_conn), connect_timeout_ms))
+      if req_trailers.is_none() {
+        b.tls_connector(TimeoutConnector(RequireHttp2Connector(base_tls), connect_timeout_ms))
+      } else {
+        let tls_conn = TrailerWireConnector { inner: base_tls, registry, req_trailers };
+        b.tls_connector(TimeoutConnector(RequireHttp2Connector(tls_conn), connect_timeout_ms))
+      }
     } else {
+      let tls_conn = TrailerWireConnector { inner: base_tls, registry, req_trailers };
       b.tls_connector(TimeoutConnector(tls_conn, connect_timeout_ms))
     }
   } else {

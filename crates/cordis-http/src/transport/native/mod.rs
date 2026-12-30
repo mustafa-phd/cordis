@@ -100,6 +100,7 @@ pub struct NtexHttpTransport {
   shutdown_notify: Arc<Notify>,
   dns: SsrfDnsCache,
   pin_ttl: Duration,
+  pending_trailers: Arc<AtomicUsize>,
   #[cfg(feature = "tls")]
   default_tls: Option<Arc<RustlsClientConfig>>,
 }
@@ -123,6 +124,9 @@ impl NtexHttpTransport {
   pub fn is_closed(&self) -> bool {
     self.closed.load(Ordering::Acquire)
   }
+  pub fn pending_trailers_len(&self) -> usize {
+    self.pending_trailers.load(Ordering::Relaxed)
+  }
   tls_stat!(tls_cache_len => validated_tls_cache_len: usize, tls_cache_builds => validated_tls_cache_builds: u64, tls_cache_hits => validated_tls_cache_hits: u64);
   pub fn new() -> Self {
     let cfg = NtexTransportConfig::default();
@@ -131,12 +135,12 @@ impl NtexHttpTransport {
   fn make(cfg: NtexTransportConfig, worker_count: usize, closed: bool, dns: SsrfDnsCache, pin_ttl: Duration, default_tls: Option<TlsArg>) -> Self {
     #[cfg(not(feature = "tls"))]
     let _ = default_tls;
-    let (workers, handles, next_worker, worker_hasher, closed, shutdown_notify) =
-      (OnceLock::new(), Mutex::new(Vec::new()), AtomicUsize::new(0), RandomState::new(), Arc::new(AtomicBool::new(closed)), Arc::new(Notify::new()));
+    let (workers, handles, next_worker, worker_hasher, closed, shutdown_notify, pending_trailers) =
+      (OnceLock::new(), Mutex::new(Vec::new()), AtomicUsize::new(0), RandomState::new(), Arc::new(AtomicBool::new(closed)), Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0)));
     #[cfg(feature = "tls")]
-    return Self { cfg, worker_count, workers, handles, next_worker, worker_hasher, closed, shutdown_notify, dns, pin_ttl, default_tls };
+    return Self { cfg, worker_count, workers, handles, next_worker, worker_hasher, closed, shutdown_notify, dns, pin_ttl, pending_trailers, default_tls };
     #[cfg(not(feature = "tls"))]
-    Self { cfg, worker_count, workers, handles, next_worker, worker_hasher, closed, shutdown_notify, dns, pin_ttl }
+    Self { cfg, worker_count, workers, handles, next_worker, worker_hasher, closed, shutdown_notify, dns, pin_ttl, pending_trailers }
   }
   pub fn with_config(cfg: NtexTransportConfig) -> Result<Self, HttpError> {
     if let Some(ka) = &cfg.tcp_keepalive {
@@ -168,7 +172,7 @@ impl NtexHttpTransport {
       let (tx, mut rx) = mpsc::channel::<WorkerCmd>(queue_cap);
       let (dns, max_pool, pin_ttl, pool_idle_timeout, pool_max_idle_per_host) = (self.dns.clone(), self.cfg.pool_limit, self.pin_ttl, self.cfg.pool_idle_timeout, self.cfg.pool_max_idle_per_host);
       let tcp_opts = TcpSocketOptions { local_address: self.cfg.local_address, tcp_nodelay: self.cfg.tcp_nodelay, tcp_keepalive: self.cfg.tcp_keepalive };
-      let (closed, shutdown_notify) = (Arc::clone(&self.closed), Arc::clone(&self.shutdown_notify));
+      let (closed, shutdown_notify, pending_trailers) = (Arc::clone(&self.closed), Arc::clone(&self.shutdown_notify), Arc::clone(&self.pending_trailers));
       let h = std::thread::Builder::new()
         .name(format!("cordis-http-{i}"))
         .spawn(move || {
@@ -176,7 +180,7 @@ impl NtexHttpTransport {
             let (pool, authority_targets) = (Rc::new(RefCell::new(LruCache::with_capacity(max_pool.max(1)))), Rc::new(RefCell::new(AuthorityTargets::default())));
             let (preconnected, next_ticket) = (Rc::new(RefCell::new(HashMap::new())), Rc::new(Cell::new(0u64)));
             let race_io_cfg = SharedCfg::new("cordis-http-race").add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build();
-            let trailer_registry = TrailerRegistry::default();
+            let trailer_registry = TrailerRegistry::with_counter(pending_trailers);
             let env = WorkerEnv { pool, authority_targets, preconnected, next_ticket, race_io_cfg, dns, pin_ttl, pool_idle_timeout, pool_max_idle_per_host, tcp_opts, trailer_registry };
             let sem = Arc::new(Semaphore::new(max_in_flight));
             loop {

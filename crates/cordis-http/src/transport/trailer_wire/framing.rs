@@ -16,43 +16,6 @@ pub(in crate::transport) fn parse_trailer_id(raw: &str) -> Option<u128> {
   u128::from_str_radix(s, 16).ok().filter(|&id| id != 0)
 }
 
-fn parse_content_length(value: &[u8]) -> Option<u64> {
-  cordis_integrity::parse_ascii_u64(std::str::from_utf8(value).ok()?.trim().as_bytes())
-}
-
-pub(super) fn parse_headers_grow<'a, T>(mut run: impl for<'b> FnMut(&'b mut [httparse::Header<'a>]) -> Result<httparse::Status<T>, httparse::Error>) -> Result<httparse::Status<T>, httparse::Error> {
-  let mut stack = [httparse::EMPTY_HEADER; 64];
-  let res = run(&mut stack);
-  bail_if!(!matches!(res, Err(httparse::Error::TooManyHeaders)), res);
-  let mut cap = 128usize;
-  loop {
-    let mut heap = vec![httparse::EMPTY_HEADER; cap];
-    match run(&mut heap) {
-      Err(httparse::Error::TooManyHeaders) if cap < 1024 => cap = (cap * 2).min(1024),
-      res => return res,
-    }
-  }
-}
-
-pub(super) fn scan_h1_framing(headers: &[httparse::Header<'_>]) -> Result<(Option<u64>, bool), ()> {
-  let (mut cl, mut chunked) = (None::<u64>, false);
-  for h in headers {
-    if h.name.eq_ignore_ascii_case("content-length") {
-      let n = parse_content_length(h.value).ok_or(())?;
-      if cl.replace(n).is_some() || chunked {
-        return Err(());
-      }
-    } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
-      let v = std::str::from_utf8(h.value).map_err(|_| ())?.trim();
-      if chunked || !v.eq_ignore_ascii_case("chunked") || cl.is_some() {
-        return Err(());
-      }
-      chunked = true;
-    }
-  }
-  Ok((cl, chunked))
-}
-
 fn encode_hpack_len(out: &mut Vec<u8>, len: usize) {
   if len < 127 {
     out.push(len as u8);
@@ -125,21 +88,20 @@ fn format_trailer_id_line(mut id: u128, buf: &mut [u8; INTERNAL_TRAILER_ID_HEADE
   buf
 }
 
-pub(super) fn write_head_with_trailer_id(dst: &mut NtexBytesMut, head: &[u8], id: u128) {
+pub(super) fn write_head_with_trailer_id(dst: &mut NtexBytesMut, head: &[u8], id: u128, has_spoof: bool) {
   let Some(end) = head.len().checked_sub(2) else {
     dst.extend_from_slice(head);
     return;
   };
   let mut id_buf = [0u8; INTERNAL_TRAILER_ID_HEADER.len() + 36];
   let id_line = format_trailer_id_line(id, &mut id_buf);
-  let needle = INTERNAL_TRAILER_ID_HEADER.as_bytes();
-  let has_spoof = head[..end].windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle));
   if !has_spoof {
     dst.extend_from_slice(&head[..end]);
     dst.extend_from_slice(id_line);
     dst.extend_from_slice(b"\r\n");
     return;
   }
+  let needle = INTERNAL_TRAILER_ID_HEADER.as_bytes();
   let mut pos = 0usize;
   if let Some(first_lf) = memchr::memchr(b'\n', &head[..end]) {
     dst.extend_from_slice(&head[..=first_lf]);
@@ -156,21 +118,4 @@ pub(super) fn write_head_with_trailer_id(dst: &mut NtexBytesMut, head: &[u8], id
   }
   dst.extend_from_slice(id_line);
   dst.extend_from_slice(b"\r\n");
-}
-
-pub(super) fn append_read_slice(dst: &mut NtexBytesMut, data: &[u8]) {
-  if !data.is_empty() {
-    dst.extend_from_slice(data);
-  }
-}
-
-pub(super) fn move_read_bytes(src: NtexBytesMut, dst: &mut NtexBytesMut) {
-  if src.is_empty() {
-    return;
-  }
-  if dst.is_empty() {
-    *dst = src;
-  } else {
-    dst.extend_from_slice(&src);
-  }
 }

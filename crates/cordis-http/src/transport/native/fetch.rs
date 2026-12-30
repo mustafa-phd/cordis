@@ -6,7 +6,7 @@ use crate::security::{SSRF_BLOCKED_PREFIX, is_blocked_ip};
 use crate::settings::{HttpVersionPolicy, duration_to_ms, validate_tcp_keepalive};
 use crate::transport::FetchInit;
 use crate::transport::proxy_wire::TlsArg;
-use crate::transport::trailer_wire::{INTERNAL_TRAILER_ID_HEADER, PendingReqTrailers, TrailersRx, parse_trailer_id};
+use crate::transport::trailer_wire::{INTERNAL_TRAILER_ID_HEADER, PendingReqTrailers, TrailersRx, TrailersTx, parse_trailer_id};
 use crate::{AsciiStr, error::HttpError, error::HttpErrorCode, headers::HttpHeaders, url::sanitize_parsed_url, url::sanitize_parsed_url_owned};
 use cordis_core::AbortSignal;
 use futures_util::{FutureExt, StreamExt, future, stream};
@@ -88,9 +88,12 @@ pub(super) async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit,
       )
     };
     ensure!(!resolved_pinned.as_ref().is_some_and(Vec::is_empty), HttpError::with_code(HttpErrorCode::DnsError, init.method.as_ref(), &sanitize_parsed_url(&url), "no addresses", None));
-    let resolved_proxy_addr = match (&init.proxy, init.block_private_ips) {
+    let resolved_proxy_addrs = match (&init.proxy, init.block_private_ips) {
       (Some(p), true) => {
-        env.dns.resolve_host_port_with_loopback(&p.host, p.port, init.allow_loopback).await.map_err(|e| classify_ssrf_error(&e, &init.method, &sanitize_parsed_url(&url), true))?.into_iter().next()
+        let mut addrs = env.dns.resolve_host_port_with_loopback(&p.host, p.port, init.allow_loopback).await.map_err(|e| classify_ssrf_error(&e, &init.method, &sanitize_parsed_url(&url), true))?;
+        ensure!(!addrs.is_empty(), HttpError::with_code(HttpErrorCode::DnsError, init.method.as_ref(), &sanitize_parsed_url(&url), "proxy no addresses", None));
+        filter_addrs_for_local_address(&mut addrs, tcp_opts.local_address).map_err(|msg| net_err(&init.method, &sanitize_parsed_url(&url), msg))?;
+        Some(addrs)
       }
       _ => None,
     };
@@ -132,7 +135,7 @@ pub(super) async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit,
       if init.block_private_ips { env.dns.generation() } else { 0 },
       tcp_opts,
     );
-    let key_target = init.proxy.as_ref().map(|p| (is_https, p.is_https, AsciiStr(p.host.as_str()), p.port, resolved_proxy_addr, p.auth_digest()));
+    let key_target = init.proxy.as_ref().map(|p| (is_https, p.is_https, AsciiStr(p.host.as_str()), p.port, resolved_proxy_addrs.as_deref(), p.auth_digest()));
     let shared_pool_key = ClientPoolKeyRef(base, key_target, None, init.unix_socket.as_deref());
     let proxy_auth = init.proxy.as_ref().filter(|_| !is_https && !init.headers.as_ntex().contains_key(&PROXY_AUTHORIZATION)).and_then(|p| p.authorization.as_deref());
     let req_timeout = init.headers_timeout.filter(|&ms| ms > 0);
@@ -322,11 +325,14 @@ pub(super) async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit,
     let remote_addr = if init.unix_socket.is_some() {
       None
     } else {
-      winning_addr.or(resolved_proxy_addr).or_else(|| init.proxy.as_ref().and_then(|p| p.host.parse().ok().map(|ip| SocketAddr::new(ip, p.port)))).or_else(|| match url.host() {
-        Some(url::Host::Ipv4(ip)) => Some(SocketAddr::new(ip.into(), target_port)),
-        Some(url::Host::Ipv6(ip)) => Some(SocketAddr::new(ip.into(), target_port)),
-        _ => None,
-      })
+      winning_addr
+        .or_else(|| resolved_proxy_addrs.as_deref().and_then(|a| a.first().copied()))
+        .or_else(|| init.proxy.as_ref().and_then(|p| p.host.parse().ok().map(|ip| SocketAddr::new(ip, p.port))))
+        .or_else(|| match url.host() {
+          Some(url::Host::Ipv4(ip)) => Some(SocketAddr::new(ip.into(), target_port)),
+          Some(url::Host::Ipv6(ip)) => Some(SocketAddr::new(ip.into(), target_port)),
+          _ => None,
+        })
     };
     let (status, status_text) = (resp.status().as_u16(), resp.status().canonical_reason().unwrap_or(""));
     let mut resp_headers = HttpHeaders::from_ntex_owned(std::mem::take(resp.headers_mut()));
@@ -334,8 +340,9 @@ pub(super) async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit,
     let decl_len = resp_headers.get_ntex_first(&CONTENT_LENGTH).and_then(|v| v.trim().parse::<u64>().ok());
     let has_te = resp_headers.contains_ntex(&TRANSFER_ENCODING);
     let is_empty = method == Method::HEAD || matches!(status, 204 | 304) || (decl_len == Some(0) && !has_te);
+    let raw_trailer_id = resp_headers.remove(INTERNAL_TRAILER_ID_HEADER);
     let h1_trailers_rx: Option<TrailersRx> = (http_version == Some(HttpVersion::Http11) && has_te && !is_empty)
-      .then(|| resp_headers.remove(INTERNAL_TRAILER_ID_HEADER).and_then(|vals| vals.first().and_then(|s| parse_trailer_id(s))).and_then(|id| env.trailer_registry.take(id)))
+      .then(|| raw_trailer_id.and_then(|vals| vals.first().and_then(|s| parse_trailer_id(s))).and_then(|id| env.trailer_registry.take(id)))
       .flatten();
     let mut out = remote_addr.into_iter().fold(
       http_version.into_iter().fold(HttpResponse::empty(status, status_text).with_url(sanitize_parsed_url_owned(url)).with_headers(resp_headers), HttpResponse::with_version),
@@ -350,7 +357,8 @@ pub(super) async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit,
     Ok(v) => v,
     Err(e) => return drop(reply.send(Err(e))),
   };
-  let rx_to_trailers_fut = |rx: TrailersRx| -> TrailersFuture { Box::pin(async move { rx.await.unwrap_or(Ok(None)) }) };
+  let rx_to_trailers_fut =
+    |rx: TrailersRx, method: std::borrow::Cow<'static, str>, url: String| -> TrailersFuture { Box::pin(async move { rx.await.unwrap_or_else(|_| Err(net_err(&method, &url, "transport closed"))) }) };
   bail_if!(is_empty, drop(reply.send(Ok(out))));
   let upgrade_done = |len: u64| is_upgrade && decl_len.is_some_and(|n| len >= n);
   let inline_cap = init.max_body_bytes.map_or(INLINE_BODY_LIMIT, |m| m.min(INLINE_BODY_LIMIT));
@@ -379,7 +387,8 @@ pub(super) async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit,
       _ => set_body(&mut out, ResponseBody::from_bytes(chunks.into_iter().fold(bytes::BytesMut::with_capacity(buffered_len), |mut f, c| (f.extend_from_slice(&c), f).1).freeze())),
     }
     if let Some(rx) = h1_trailers_rx {
-      out.body.set_trailers(rx_to_trailers_fut(rx));
+      let url_tr = out.url.clone();
+      out.body.set_trailers(rx_to_trailers_fut(rx, init.method.clone(), url_tr));
     } else if let Some(h2_tr) = payload.take_trailers().filter(|m| !m.is_empty()) {
       out.body.set_trailers(ready_trailers(Some(HttpHeaders::from_ntex_owned(h2_tr))));
     }
@@ -400,31 +409,39 @@ pub(super) async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit,
   set_body(&mut out, if chunks.is_empty() { ResponseBody::from_stream(rx_stream) } else { ResponseBody::from_stream(buf_stream(chunks).chain(rx_stream)) });
   let mut h2_trailers_tx = None;
   if let Some(rx) = h1_trailers_rx {
-    out.body.set_trailers(rx_to_trailers_fut(rx));
+    let url_tr = out.url.clone();
+    out.body.set_trailers(rx_to_trailers_fut(rx, init.method.clone(), url_tr));
   } else if matches!(payload, ntex::http::Payload::H2(_)) {
     let (ttx, trx) = oneshot::channel();
-    out.body.set_trailers(rx_to_trailers_fut(trx));
+    let url_tr = out.url.clone();
+    out.body.set_trailers(rx_to_trailers_fut(trx, init.method.clone(), url_tr));
     h2_trailers_tx = Some(ttx);
   }
   let url_str = out.url.clone();
   bail_if!(reply.send(Ok(out)).is_err());
   struct StreamFinishGuard {
     terminal_err: Arc<Mutex<Option<HttpError>>>,
+    h2_trailers_tx: Option<TrailersTx>,
     method: std::borrow::Cow<'static, str>,
     url: String,
     finished: bool,
   }
   impl Drop for StreamFinishGuard {
     fn drop(&mut self) {
-      if !self.finished
-        && let Ok(mut g) = self.terminal_err.lock()
-        && g.is_none()
-      {
-        *g = Some(net_err(&self.method, &self.url, "transport closed"));
+      if !self.finished {
+        let err = net_err(&self.method, &self.url, "transport closed");
+        if let Some(ttx) = self.h2_trailers_tx.take() {
+          let _ = ttx.send(Err(err.clone()));
+        }
+        if let Ok(mut g) = self.terminal_err.lock()
+          && g.is_none()
+        {
+          *g = Some(err);
+        }
       }
     }
   }
-  let mut finish_guard = StreamFinishGuard { terminal_err: Arc::clone(&terminal_err), method: init.method, url: url_str, finished: false };
+  let mut finish_guard = StreamFinishGuard { terminal_err: Arc::clone(&terminal_err), h2_trailers_tx, method: init.method, url: url_str, finished: false };
   let bt = init.body_timeout.filter(|&ms| ms > 0);
   let mut body_sleep = bt.map(|ms| Box::pin(tokio::time::sleep(Duration::from_millis(ms))));
   let mut abort_fut = init.signal.map(|s| Box::pin(async move { s.aborted_with_reason().await }) as Pin<Box<dyn Future<Output = String> + Send>>);
@@ -438,7 +455,7 @@ pub(super) async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit,
       }
       Err(err) => {
         finish_guard.finished = true;
-        if let Some(ttx) = h2_trailers_tx.take() {
+        if let Some(ttx) = finish_guard.h2_trailers_tx.take() {
           let _ = ttx.send(Err(err.clone()));
         }
         if let Err(mpsc::error::TrySendError::Full(Err(e))) = tx.try_send(Err(err)) {
@@ -448,12 +465,16 @@ pub(super) async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit,
       }
     };
     match race_body_cancel(async { crate::select_either(payload.next(), tx.closed()).await.ok() }, &mut abort_fut, &mut body_sleep, bt, &finish_guard.method, &finish_guard.url).await {
-      Ok(None | Some(None)) => {
+      Ok(Some(None)) => {
         finish_guard.finished = true;
-        if let Some(ttx) = h2_trailers_tx.take() {
+        if let Some(ttx) = finish_guard.h2_trailers_tx.take() {
           let tr = payload.take_trailers().filter(|m| !m.is_empty()).map(HttpHeaders::from_ntex_owned);
           let _ = ttx.send(Ok(tr));
         }
+        break;
+      }
+      Ok(None) => {
+        finish_guard.finished = true;
         break;
       }
       Ok(Some(Some(Ok(b)))) if !b.is_empty() => {
@@ -468,14 +489,14 @@ pub(super) async fn execute_fetch(env: WorkerEnv, url: Url, mut init: FetchInit,
       Ok(Some(Some(Err(e)))) => {
         finish_guard.finished = true;
         let http_err = classify_payload_error(&e, &finish_guard.method, &finish_guard.url, bt);
-        if let Some(ttx) = h2_trailers_tx.take() {
+        if let Some(ttx) = finish_guard.h2_trailers_tx.take() {
           let _ = ttx.send(Err(http_err.clone()));
         }
         return permit.send(Err(http_err));
       }
       Err(e) => {
         finish_guard.finished = true;
-        if let Some(ttx) = h2_trailers_tx.take() {
+        if let Some(ttx) = finish_guard.h2_trailers_tx.take() {
           let _ = ttx.send(Err(e.clone()));
         }
         return permit.send(Err(e));
