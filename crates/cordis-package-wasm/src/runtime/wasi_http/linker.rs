@@ -214,7 +214,40 @@ pub(in super::super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wa
       }
       Ok((Ok(store.data_mut().push_http(WasiHttpFields::from_sanitized_owned(inner))?),))
     })?;
-    fn check_mutable_field_name(store: &wasmtime::StoreContextMut<'_, WasmStoreState>, self_: &Resource<WasiHttpFields>, name: &WasmStr) -> wasmtime::Result<Result<String, HeaderError>> {
+    enum LowerName {
+      Stack { buf: [u8; 128], len: usize },
+      Heap(String),
+    }
+    impl LowerName {
+      #[inline]
+      fn from_str_lower(s: &str) -> Self {
+        let bytes = s.as_bytes();
+        if bytes.len() <= 128 {
+          let mut buf = [0u8; 128];
+          for (dst, &b) in buf.iter_mut().zip(bytes) {
+            *dst = b.to_ascii_lowercase();
+          }
+          Self::Stack { buf, len: bytes.len() }
+        } else {
+          Self::Heap(s.to_ascii_lowercase())
+        }
+      }
+      #[inline]
+      fn as_str(&self) -> &str {
+        match self {
+          Self::Stack { buf, len } => core::str::from_utf8(&buf[..*len]).expect("validated ASCII header name"),
+          Self::Heap(s) => s.as_str(),
+        }
+      }
+      #[inline]
+      fn into_string(self) -> String {
+        match self {
+          Self::Stack { buf, len } => core::str::from_utf8(&buf[..len]).expect("validated ASCII header name").to_owned(),
+          Self::Heap(s) => s,
+        }
+      }
+    }
+    fn check_mutable_field_name(store: &wasmtime::StoreContextMut<'_, WasmStoreState>, self_: &Resource<WasiHttpFields>, name: &WasmStr) -> wasmtime::Result<Result<LowerName, HeaderError>> {
       let f = store.data().wasi_table.get(self_)?;
       if !f.mutable || !matches!(f.storage, FieldsStorage::Owned(_)) {
         return Ok(Err(HeaderError::Immutable));
@@ -223,7 +256,7 @@ pub(in super::super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wa
       if let Err(e) = validate_header_name(&k_str) {
         return Ok(Err(e));
       }
-      Ok(Ok(k_str.to_ascii_lowercase()))
+      Ok(Ok(LowerName::from_str_lower(&k_str)))
     }
     inst.func_wrap("[method]fields.get", |mut store, (self_, name): (Resource<WasiHttpFields>, WasmStr)| {
       charge_http(&mut store, "wasi:http/types.[method]fields.get")?;
@@ -240,7 +273,7 @@ pub(in super::super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wa
         Err(e) => return Ok((Err(e),)),
       };
       Ok((store.data_mut().mutate_fields(&self_, |g| {
-        g.delete_validated_lower(&lower);
+        g.delete_validated_lower(lower.as_str());
         Ok(Ok(()))
       })?,))
     })?;
@@ -256,23 +289,32 @@ pub(in super::super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wa
           return Ok((Err(e),));
         }
         let f = store.data().wasi_table.get(&self_)?;
-        let (add, delta_res) = f.inner().prepare_append_validated_lower(k_lower.len(), v_slice.len(), store.data().wasi_http_tasks.budget())?;
+        let (add, delta_res) = f.inner().prepare_append_validated_lower(k_lower.as_str().len(), v_slice.len(), store.data().wasi_http_tasks.budget())?;
         (add, delta_res, v_slice.to_vec())
       };
       Ok((store.data_mut().mutate_fields(&self_, |g| {
-        g.push_reserved_lower(k_lower, v_owned, add, delta_res);
+        g.push_reserved_lower(k_lower.into_string(), v_owned, add, delta_res);
         Ok(Ok(()))
       })?,))
     })?;
     inst.func_wrap("[method]fields.set", |mut store, (self_, name, value): (Resource<WasiHttpFields>, WasmStr, WasmList<WasmList<u8>>)| {
       charge_http(&mut store, "wasi:http/types.[method]fields.set")?;
-      FieldsInner::check_header_limits(value.len(), 0)?;
+      let count = value.len();
+      FieldsInner::check_header_limits(count, 0)?;
       let k_lower = match check_mutable_field_name(&store, &self_, &name)? {
         Ok(k) => k,
         Err(e) => return Ok((Err(e),)),
       };
+      if count == 0 {
+        return Ok((store.data_mut().mutate_fields(&self_, |g| {
+          g.delete_validated_lower(k_lower.as_str());
+          Ok(Ok(()))
+        })?,));
+      }
+      let key_len = k_lower.as_str().len();
       let mut added_bytes = 0usize;
-      for i in 0..value.len() {
+      let mut values_owned = Vec::with_capacity(count);
+      for i in 0..count {
         let Some(item) = value.get(&mut store, i) else {
           break;
         };
@@ -281,23 +323,16 @@ pub(in super::super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wa
         if let Err(e) = validate_header_value(v_slice)? {
           return Ok((Err(e),));
         }
-        added_bytes = added_bytes.checked_add(k_lower.len().saturating_add(v_slice.len())).ok_or_else(|| wasmtime::Error::msg("header section size overflow"))?;
-        FieldsInner::check_header_limits(value.len(), added_bytes)?;
+        added_bytes = added_bytes.checked_add(key_len.saturating_add(v_slice.len())).ok_or_else(|| wasmtime::Error::msg("header section size overflow"))?;
+        FieldsInner::check_header_limits(count, added_bytes)?;
+        values_owned.push(v_slice.to_vec());
       }
       let delta_res = {
         let f = store.data().wasi_table.get(&self_)?;
-        f.inner().prepare_set_validated_lower(&k_lower, value.len(), added_bytes, store.data().wasi_http_tasks.budget())?
+        f.inner().prepare_set_validated_lower(k_lower.as_str(), values_owned.len(), added_bytes, store.data().wasi_http_tasks.budget())?
       };
-      let mut values_owned = Vec::with_capacity(value.len());
-      for i in 0..value.len() {
-        let Some(item) = value.get(&mut store, i) else {
-          break;
-        };
-        let v = item?;
-        values_owned.push(v.as_le_slice(&store).to_vec());
-      }
       Ok((store.data_mut().mutate_fields(&self_, |g| {
-        g.set_validated_lower(k_lower, values_owned, added_bytes, delta_res);
+        g.set_validated_lower(k_lower.into_string(), values_owned, added_bytes, delta_res);
         Ok(Ok(()))
       })?,))
     })?;

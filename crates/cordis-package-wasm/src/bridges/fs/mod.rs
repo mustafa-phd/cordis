@@ -1,26 +1,24 @@
+mod write_stream;
+
 use crate::bridges::encode_rpc_bounded;
-use crate::runtime::stream_core::{SharedSendOutcome, send_bounded_mpsc_chunk};
 use crate::wire::fs::{
   DirEntry as FsDirEntry, MkdirRequest as FsMkdirRequest, ReadDirRequest as FsReadDirRequest, ReadDirResponse as FsReadDirResponse, ReadFileRangeRequest as FsReadFileRangeRequest,
   ReadFileRangeResponse as FsReadFileRangeResponse, ReadFileRequest as FsReadFileRequest, ReadFileResponse as FsReadFileResponse, RemoveRequest as FsRemoveRequest, RenameRequest as FsRenameRequest,
-  StatRequest as FsStatRequest, WriteFileRequest as FsWriteFileRequest, WriteStreamAbortRequest as FsWriteStreamAbortRequest, WriteStreamAbortResponse as FsWriteStreamAbortResponse,
-  WriteStreamChunkRequest as FsWriteStreamChunkRequest, WriteStreamChunkResponse as FsWriteStreamChunkResponse, WriteStreamFinishRequest as FsWriteStreamFinishRequest,
-  WriteStreamOpenRequest as FsWriteStreamOpenRequest, WriteStreamOpenResponse as FsWriteStreamOpenResponse,
+  StatRequest as FsStatRequest, WriteFileRequest as FsWriteFileRequest, WriteStreamAbortRequest as FsWriteStreamAbortRequest, WriteStreamChunkRequest as FsWriteStreamChunkRequest,
+  WriteStreamFinishRequest as FsWriteStreamFinishRequest, WriteStreamOpenRequest as FsWriteStreamOpenRequest,
 };
 use crate::{
   wire::services::SERVICE_FS,
   {WasmHostError, WasmRpcService, format_capability_denial_with_source},
 };
-use cordis_core::lock::{lock, read, write};
-use cordis_fs::{ByteStream, EntryType, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsResult, MkdirOptions, RemoveOptions, WriteOptions, WriteSource, assert_location, resolve_path};
+use cordis_core::lock::{read, write};
+use cordis_fs::{ByteStream, EntryType, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, MkdirOptions, RemoveOptions, Stats, WriteOptions, WriteSource, assert_location, resolve_path};
+use cordis_integrity::fxhash::FxHashMap;
 use futures_util::StreamExt;
-use std::{
-  collections::{HashMap, VecDeque},
-  sync::atomic::{AtomicBool, AtomicU64, Ordering},
-  sync::{Arc, Mutex, RwLock},
-};
-use tokio::sync::{OnceCell, mpsc};
+use std::sync::{Arc, RwLock, atomic::AtomicU64};
+use tokio::sync::OnceCell;
 use url::Url;
+use write_stream::{FsWriteStreamRegistry, handle_write_stream_abort, handle_write_stream_chunk, handle_write_stream_finish, handle_write_stream_open};
 
 const MAX_CACHED_SUB_SCOPES: usize = 1_024;
 pub const DEFAULT_MAX_READ_DIR_ENTRIES: usize = 10_000;
@@ -109,105 +107,14 @@ fn push_dir_entry_bounded(entries: &mut Vec<FsDirEntry>, used_bytes: &mut usize,
   Ok(())
 }
 
-struct FsWriteStreamState {
-  tx: Option<mpsc::Sender<FsResult<Vec<u8>>>>,
-  task: Option<tokio::task::JoinHandle<Result<(), String>>>,
-  bytes_written: usize,
-  max_total_bytes: usize,
-}
-struct FsWriteStreamHandle {
-  state: tokio::sync::Mutex<FsWriteStreamState>,
-  cancel_tx: Mutex<Option<mpsc::Sender<FsResult<Vec<u8>>>>>,
-  abort_handle: Mutex<Option<tokio::task::AbortHandle>>,
-  deadline: tokio::time::Instant,
-  timeout_ms: u64,
-  finished: Arc<AtomicBool>,
-}
-#[derive(Default)]
-struct FsWriteStreamRegistry {
-  streams: super::DeadlineBridgeTable<Arc<FsWriteStreamHandle>>,
-  expired_errors: cordis_integrity::fxhash::FxHashMap<u64, (Option<u64>, String)>,
-  expired_order: VecDeque<u64>,
-}
-impl FsWriteStreamRegistry {
-  fn record_expired_error(&mut self, id: u64, owner: Option<u64>, timeout_ms: u64) {
-    let msg = format!("fs write stream {id} timed out after {timeout_ms}ms");
-    if self.expired_errors.insert(id, (owner, msg)).is_none() {
-      self.expired_order.push_back(id);
-      while self.expired_errors.len() > MAX_EXPIRED_FS_TOMBSTONES {
-        let Some(oldest) = self.expired_order.pop_front() else {
-          break;
-        };
-        let _ = self.expired_errors.remove(&oldest);
-      }
-    }
-  }
-  fn take_expired_error(&mut self, id: u64, caller: &crate::WasmRpcCallerContext) -> Option<String> {
-    let belongs = self.expired_errors.get(&id).is_some_and(|(owner, _)| caller.is_host() || *owner == caller.owner_id());
-    if belongs { self.expired_errors.remove(&id).map(|(_, msg)| msg) } else { None }
-  }
-  fn clear_expired_error(&mut self, id: u64, caller: &crate::WasmRpcCallerContext) {
-    let _ = self.take_expired_error(id, caller);
-  }
-}
-impl FsWriteStreamHandle {
-  fn cancel(&self) {
-    drop(lock(&self.cancel_tx).take());
-    if let Ok(mut guard) = self.state.try_lock() {
-      drop(guard.tx.take());
-    }
-    if let Some(abort_handle) = lock(&self.abort_handle).as_ref() {
-      abort_handle.abort();
-    }
-  }
-  async fn finish_task(&self, mark_finished: bool) -> Option<Result<Result<(), String>, Option<tokio::task::JoinError>>> {
-    let task = {
-      let mut state = self.state.lock().await;
-      if mark_finished {
-        self.finished.store(true, Ordering::Release);
-      }
-      drop(lock(&self.cancel_tx).take());
-      drop(state.tx.take());
-      state.task.take()?
-    };
-    let mut abort_guard = super::TaskAbortGuard::new(task.abort_handle(), || {});
-    match tokio::time::timeout_at(self.deadline, task).await {
-      Ok(Ok(res)) => {
-        abort_guard.disarm();
-        Some(Ok(res))
-      }
-      Ok(Err(e)) => {
-        abort_guard.disarm();
-        Some(Err(Some(e)))
-      }
-      Err(_) => Some(Err(None)),
-    }
-  }
-}
-impl Drop for FsWriteStreamHandle {
-  fn drop(&mut self) {
-    drop(lock(&self.cancel_tx).take());
-    if !self.finished.load(Ordering::Acquire)
-      && let Some(abort_handle) = lock(&self.abort_handle).as_ref()
-    {
-      abort_handle.abort();
-    }
-  }
-}
-
 fn escapes_err(vp: &str) -> String {
   format!("access denied: virtual path {vp:?} escapes sandbox root")
 }
 fn is_local_escape(e: &FsError) -> bool {
   matches!(e.code, FsErrorCode::InterceptDenied | FsErrorCode::CrossesDevices)
 }
-fn map_fs_err(e: FsError, vp: &str) -> String {
+pub(super) fn map_fs_err(e: FsError, vp: &str) -> String {
   if is_local_escape(&e) { escapes_err(vp) } else { e.to_string() }
-}
-fn take_write_stream(registry: &Arc<RwLock<FsWriteStreamRegistry>>, id: u64, caller: &crate::WasmRpcCallerContext) -> Option<Arc<FsWriteStreamHandle>> {
-  let mut handle = None;
-  super::remove_owned_entry(registry, id, caller, |g| g.streams.table(), |g, i| g.streams.remove(i), |h| handle = Some(h));
-  handle
 }
 fn url_within(boundary: &Url, target: &Url) -> bool {
   let (r, t) = (boundary.as_str(), target.as_str());
@@ -215,10 +122,14 @@ fn url_within(boundary: &Url, target: &Url) -> bool {
 }
 fn ensure_dir_url(url: Url) -> Result<Url, WasmHostError> {
   assert_location(&url).map_err(|e| WasmHostError::CapabilityDenied(e.to_string()))?;
-  if url.as_str().ends_with('/') {
+  let s = url.as_str();
+  if s.ends_with('/') {
     return Ok(url);
   }
-  Url::parse(&format!("{}/", url.as_str())).map_err(|e| WasmHostError::CapabilityDenied(e.to_string()))
+  let mut buf = String::with_capacity(s.len() + 1);
+  buf.push_str(s);
+  buf.push('/');
+  Url::parse(&buf).map_err(|e| WasmHostError::CapabilityDenied(e.to_string()))
 }
 fn strip_trailing_slash(url: &Url) -> Url {
   if url.as_str().ends_with('/') && url.path() != "/" { Url::parse(url.as_str().trim_end_matches('/')).unwrap_or_else(|_| url.clone()) } else { url.clone() }
@@ -232,7 +143,10 @@ fn split_url_parent_leaf(url: &Url) -> Option<(Url, String)> {
   Some((Url::parse(&trimmed[..slash]).ok()?, trimmed[slash + 1..].to_owned()))
 }
 fn append_url_segments(base: &Url, segments: &[String], trailing_slash: bool) -> Result<Url, String> {
-  let mut out = base.as_str().trim_end_matches('/').to_owned();
+  let base_trimmed = base.as_str().trim_end_matches('/');
+  let extra: usize = segments.iter().map(|s| s.len() + 1).sum();
+  let mut out = String::with_capacity(base_trimmed.len() + extra + usize::from(trailing_slash));
+  out.push_str(base_trimmed);
   for seg in segments {
     out.push('/');
     out.push_str(seg);
@@ -241,18 +155,6 @@ fn append_url_segments(base: &Url, segments: &[String], trailing_slash: bool) ->
     out.push('/');
   }
   Url::parse(&out).map_err(|e| format!("failed to construct canonical target url: {e}"))
-}
-fn fail_write_stream<T>(
-  mut state: tokio::sync::MutexGuard<'_, FsWriteStreamState>, registry: &Arc<RwLock<FsWriteStreamRegistry>>, handle: &FsWriteStreamHandle, id: u64, msg: String,
-) -> Result<T, String> {
-  drop(state.tx.take());
-  drop(state);
-  let removed = write(registry).streams.remove(id);
-  match removed {
-    Some(entry) => entry.into_value_and_detach().cancel(),
-    None => handle.cancel(),
-  }
-  Err(msg)
 }
 
 #[derive(Clone)]
@@ -263,6 +165,7 @@ pub struct WasmFsScope {
   canonical_root: Arc<OnceCell<Url>>,
   parent_boundary: Option<Arc<Url>>,
 }
+
 impl WasmFsScope {
   pub fn new(fs: Fs, root_url: Url) -> Result<Self, WasmHostError> {
     Self::new_confined(fs, root_url, None, None)
@@ -315,7 +218,7 @@ impl WasmFsScope {
     }
     Ok(resolved)
   }
-  fn is_root_url(&self, url: &Url) -> bool {
+  pub(super) fn is_root_url(&self, url: &Url) -> bool {
     url.as_str().trim_end_matches('/') == self.root_url.as_str().trim_end_matches('/')
   }
   fn is_within_bounds(&self, canon_root: &Url, target: &Url) -> bool {
@@ -360,14 +263,19 @@ impl WasmFsScope {
       .await
   }
   pub async fn resolve_canonical(&self, vp: &str) -> Result<Url, String> {
+    Ok(self.resolve_canonical_with_stat(vp).await?.0)
+  }
+  async fn resolve_canonical_with_stat(&self, vp: &str) -> Result<(Url, Option<Stats>), String> {
     let lexical = self.resolve_sandboxed(vp)?;
-    self.check_non_symlink(lexical.clone(), vp, "symlink").await?;
+    let inspected_stat = self.check_non_symlink(lexical.clone(), vp, "symlink").await?;
     let canon_root = self.canonical_root_url().await?;
-    let canon_target = self.fs.realpath(lexical).await.map_err(|e| if is_local_escape(&e) { escapes_err(vp) } else { format!("access denied: failed to resolve virtual path {vp:?}: {}", e.code) })?;
+    let canon_target =
+      self.fs.realpath(lexical.clone()).await.map_err(|e| if is_local_escape(&e) { escapes_err(vp) } else { format!("access denied: failed to resolve virtual path {vp:?}: {}", e.code) })?;
     if !self.is_within_bounds(canon_root, &canon_target) {
       return Err(escapes_err(vp));
     }
-    Ok(canon_target)
+    let reusable_stat = (canon_target.as_str().trim_end_matches('/') == lexical.as_str().trim_end_matches('/')).then_some(inspected_stat).flatten();
+    Ok((canon_target, reusable_stat))
   }
   async fn resolve_parent_canonical_checked(&self, vp: &str, action: &str) -> Result<Url, (Option<FsErrorCode>, String)> {
     let lexical = self.resolve_sandboxed(vp).map_err(|e| (None, e))?;
@@ -398,15 +306,15 @@ impl WasmFsScope {
     }
     Ok(target)
   }
-  async fn check_non_symlink(&self, url: Url, vp: &str, symlink_msg: &str) -> Result<(), String> {
+  async fn check_non_symlink(&self, url: Url, vp: &str, symlink_msg: &str) -> Result<Option<Stats>, String> {
     self.check_non_symlink_with(&self.fs, url, vp, symlink_msg).await
   }
-  async fn check_non_symlink_with(&self, fs: &Fs, url: Url, vp: &str, symlink_msg: &str) -> Result<(), String> {
+  async fn check_non_symlink_with(&self, fs: &Fs, url: Url, vp: &str, symlink_msg: &str) -> Result<Option<Stats>, String> {
     let inspect_url = if !self.is_root_url(&url) { strip_trailing_slash(&url) } else { url };
     match fs.lstat(inspect_url).await {
       Ok(st) if st.entry_type == EntryType::Symlink => Err(format!("access denied: {symlink_msg} for {vp:?} escapes sandbox root")),
-      Ok(_) => Ok(()),
-      Err(e) if e.code == FsErrorCode::NotFound => Ok(()),
+      Ok(st) => Ok(Some(st)),
+      Err(e) if e.code == FsErrorCode::NotFound => Ok(None),
       Err(e) if is_local_escape(&e) => Err(escapes_err(vp)),
       Err(e) => Err(format!("access denied: failed to inspect virtual path {vp:?}: {}", e.code)),
     }
@@ -498,7 +406,7 @@ pub fn fs_rpc_service(base_scope: WasmFsScope) -> WasmRpcService {
 
 pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entries: usize) -> WasmRpcService {
   let base_scope = Arc::new(base_scope);
-  let scope_cache: Arc<RwLock<HashMap<String, Arc<WasmFsScope>>>> = Arc::new(RwLock::new(HashMap::new()));
+  let scope_cache: Arc<RwLock<FxHashMap<String, Arc<WasmFsScope>>>> = Arc::new(RwLock::new(FxHashMap::default()));
   let write_streams: Arc<RwLock<FsWriteStreamRegistry>> = Arc::new(RwLock::new(FsWriteStreamRegistry::default()));
   let next_stream_id = Arc::new(AtomicU64::new(1));
   WasmRpcService::new_with_context(SERVICE_FS, move |caller, method, payload| {
@@ -544,12 +452,15 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
           let (requested, effective_len) = validate_read_range(&req, max_bytes)?;
           let start = i64::try_from(req.offset).map_err(|_| "range offset exceeds i64::MAX".to_owned())?;
           let probe_end = req.offset.checked_add(effective_len as u64).and_then(|v| v.checked_add(1)).and_then(|v| i64::try_from(v).ok());
-          let url = scope.resolve_canonical(&req.path).await?;
+          let (url, cached_stat) = scope.resolve_canonical_with_stat(&req.path).await?;
           if scope.is_root_url(&url) || url.as_str().ends_with('/') {
             return Err(format!("cannot read directory {:?}", req.path));
           }
           let resp = if requested == 0 {
-            let st = scope.fs().lstat(url).await.map_err(|e| map_fs_err(e, &req.path))?;
+            let st = match cached_stat {
+              Some(st) => st,
+              None => scope.fs().lstat(url).await.map_err(|e| map_fs_err(e, &req.path))?,
+            };
             match st.entry_type {
               EntryType::Symlink => return Err(escapes_err(&req.path)),
               EntryType::Directory => return Err(format!("cannot read directory {:?}", req.path)),
@@ -572,151 +483,23 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
           scope.fs().write_file_with(url, WriteSource::Bytes(req.data), WriteOptions { atomic: true, ..Default::default() }).await.map(|_| ()).map_err(|e| map_fs_err(e, &req.path))
         },
         "write_stream_open" (req: FsWriteStreamOpenRequest) => {
-          let max_open = caller.max_open_http_streams().clamp(1, DEFAULT_MAX_OPEN_FS_WRITE_STREAMS);
-          let reservation = super::BridgeQuotaReservation::acquire(
-            &write_streams,
-            caller.owner_id(),
-            max_open,
-            |g: &mut FsWriteStreamRegistry| &mut g.streams,
-            |g, id, entry| g.record_expired_error(id, entry.owner, entry.value.timeout_ms),
-            |h| h.cancel(),
-            || format!("open fs write stream limit exceeded (max {max_open})"),
-          )?;
-          let url = scope.resolve_canonical_for_write(&req.path).await?;
-          if scope.is_root_url(&url) || url.as_str().ends_with('/') {
-            return Err(format!("cannot write directory {:?}", req.path));
-          }
-          match scope.fs().lstat(url.clone()).await {
-            Ok(st) if st.entry_type == EntryType::Symlink => return Err(escapes_err(&req.path)),
-            Ok(_) => {}
-            Err(e) if e.code == FsErrorCode::NotFound => {}
-            Err(e) => return Err(map_fs_err(e, &req.path)),
-          }
-          let max_total_bytes = max_bytes.saturating_mul(MAX_FS_WRITE_STREAM_MULTIPLIER);
-          let (tx, rx) = mpsc::channel::<FsResult<Vec<u8>>>(FS_WRITE_CHANNEL_CAPACITY);
-          let finished = Arc::new(AtomicBool::new(false));
-          let stream_id = next_stream_id.fetch_add(1, Ordering::Relaxed);
-          let encoded = encode_rpc_bounded(&FsWriteStreamOpenResponse { stream_id }, max_bytes)?;
-          let timeout_ms = DEFAULT_FS_WRITE_STREAM_TIMEOUT_MS;
-          let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-          let (finished_rx, err_url) = (Arc::clone(&finished), url.clone());
-          let byte_stream: ByteStream = Box::pin(futures_util::stream::unfold((rx, false, finished_rx, Some(err_url)), move |(mut rx, done, finished_rx, mut err_url)| async move {
-            if done {
-              return None;
-            }
-            match tokio::time::timeout_at(deadline, rx.recv()).await {
-              Ok(Some(item)) => Some((item, (rx, false, finished_rx, err_url))),
-              Ok(None) if finished_rx.load(Ordering::Acquire) => None,
-              Ok(None) => Some((Err(FsError::new(FsErrorCode::Unknown, err_url.take(), "fs write stream aborted before finish")), (rx, true, finished_rx, None))),
-              Err(_) => Some((Err(FsError::new(FsErrorCode::Unknown, err_url.take(), format!("fs write stream {stream_id} timed out after {timeout_ms}ms"))), (rx, true, finished_rx, None))),
-            }
-          }));
-          let handle = Arc::new(FsWriteStreamHandle {
-            state: tokio::sync::Mutex::new(FsWriteStreamState { tx: Some(tx.clone()), task: None, bytes_written: 0, max_total_bytes }),
-            cancel_tx: Mutex::new(Some(tx)),
-            abort_handle: Mutex::new(None),
-            deadline,
-            timeout_ms,
-            finished,
-          });
-          {
-            let mut state = handle.state.lock().await;
-            reservation.commit_with_deadline(
-              stream_id,
-              Arc::clone(&handle),
-              deadline,
-              |g, id, entry| g.record_expired_error(id, entry.owner, entry.value.timeout_ms),
-              |h| h.cancel(),
-            );
-            let (fs_clone, vp_owned) = (scope.fs().clone(), req.path);
-            let task = tokio::spawn(async move {
-              let write_opts = WriteOptions { atomic: true, ..Default::default() };
-              fs_clone.write_file_with(url, WriteSource::Stream(byte_stream), write_opts).await.map(|_| ()).map_err(|e| map_fs_err(e, &vp_owned))
-            });
-            *lock(&handle.abort_handle) = Some(task.abort_handle());
-            state.task = Some(task);
-          }
-          if let Err(err) = super::register_bridge_cleanup(
-            super::BridgeCleanupTarget { ctx: caller.ctx(), state: &write_streams, id: stream_id, label: "fs:write-stream", kind: "fs write stream" },
-            |g| g.streams.table_mut(),
-            |g, id| g.streams.remove(id),
-            |h| h.cancel(),
-          ) {
-            let removed = write(&write_streams).streams.remove(stream_id);
-            if let Some(entry) = removed {
-              entry.into_value_and_detach().cancel();
-            } else {
-              handle.cancel();
-            }
-            return Err(err);
-          }
-          Ok(encoded)
+          handle_write_stream_open(&scope, &write_streams, &next_stream_id, &caller, max_bytes, DEFAULT_MAX_OPEN_FS_WRITE_STREAMS, req).await
         },
         "write_stream_chunk" (req: FsWriteStreamChunkRequest) => {
-          if req.chunk.len() > max_bytes { return Err(format!("write stream chunk ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", req.chunk.len())); }
-          let lookup = read(&write_streams).streams.get_owned(req.stream_id, &caller, "fs write stream");
-          let handle = match lookup {
-            Ok(h) => h,
-            Err(err) => {
-              if let Some(expired) = write(&write_streams).take_expired_error(req.stream_id, &caller) {
-                return Err(expired);
-              }
-              return Err(err);
-            }
-          };
-          let len = req.chunk.len();
-          let mut state = handle.state.lock().await;
-          let limit = state.max_total_bytes;
-          let s = &mut *state;
-          let Some(tx) = s.tx.as_ref() else { return Err(format!("fs write stream {} is already closed", req.stream_id)); };
-          match send_bounded_mpsc_chunk(tx, &mut s.bytes_written, limit, handle.deadline, len, || req.chunk, "write stream chunk").await? {
-            SharedSendOutcome::Written(written) => encode_rpc_bounded(&FsWriteStreamChunkResponse { written }, max_bytes),
-            SharedSendOutcome::Overflow => {
-              let msg = format!("fs write stream {} exceeds maximum cumulative write size ({limit} bytes)", req.stream_id);
-              fail_write_stream(state, &write_streams, &handle, req.stream_id, msg)
-            }
-            SharedSendOutcome::Closed => {
-              drop(state);
-              let removed_entry = write(&write_streams).streams.remove(req.stream_id);
-              let removed = removed_entry.map(|entry| entry.into_value_and_detach());
-              let h = removed.as_ref().unwrap_or(&handle);
-              match h.finish_task(false).await {
-                Some(Ok(Err(err))) => Err(err),
-                Some(Err(Some(e))) => Err(format!("fs write stream task failed: {e}")),
-                Some(Err(None)) => Err(format!("fs write stream {} timed out after {}ms", req.stream_id, h.timeout_ms)),
-                _ => Err(format!("fs write stream {} writer closed unexpectedly", req.stream_id)),
-              }
-            }
-            SharedSendOutcome::Timeout => {
-              let msg = format!("fs write stream {} timed out after {}ms", req.stream_id, handle.timeout_ms);
-              fail_write_stream(state, &write_streams, &handle, req.stream_id, msg)
-            }
-          }
+          handle_write_stream_chunk(&write_streams, &caller, max_bytes, req).await
         },
         "write_stream_finish" (req: FsWriteStreamFinishRequest) -> {
-          let Some(handle) = take_write_stream(&write_streams, req.stream_id, &caller) else {
-            if let Some(expired) = write(&write_streams).take_expired_error(req.stream_id, &caller) {
-              return Err(expired);
-            }
-            return Err(format!("fs write stream {} not found", req.stream_id));
-          };
-          match handle.finish_task(true).await {
-            None => Err(format!("fs write stream {} already finished", req.stream_id)),
-            Some(Ok(res)) => res,
-            Some(Err(Some(e))) => Err(format!("fs write stream task failed: {e}")),
-            Some(Err(None)) => Err(format!("fs write stream {} finish timed out after {}ms", req.stream_id, handle.timeout_ms)),
-          }
+          handle_write_stream_finish(&write_streams, &caller, req).await
         },
         "write_stream_abort" (req: FsWriteStreamAbortRequest) -> {
-          let handle = take_write_stream(&write_streams, req.stream_id, &caller);
-          write(&write_streams).clear_expired_error(req.stream_id, &caller);
-          let aborted = handle.is_some();
-          if let Some(handle) = handle { let _ = handle.finish_task(false).await; }
-          Ok::<_, String>(FsWriteStreamAbortResponse { aborted })
+          handle_write_stream_abort(&write_streams, &caller, req).await
         },
         "stat" (req: FsStatRequest) -> {
-          let url = scope.resolve_canonical(&req.path).await?;
-          let st = scope.fs().lstat(url).await.map_err(|e| map_fs_err(e, &req.path))?;
+          let (url, cached_stat) = scope.resolve_canonical_with_stat(&req.path).await?;
+          let st = match cached_stat {
+            Some(st) => st,
+            None => scope.fs().lstat(url).await.map_err(|e| map_fs_err(e, &req.path))?,
+          };
           if st.entry_type == EntryType::Symlink {
             return Err(escapes_err(&req.path));
           }

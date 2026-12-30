@@ -3,6 +3,9 @@ use alloc::rc::Rc;
 use cordis_package_wasm::wire::services::http::{is_forbidden_http_header, is_forbidden_http_trailer};
 use core::cell::RefCell;
 pub(super) fn validate_headers(headers: &HttpHeaders, is_trailer: bool) -> Result<(), HttpError> {
+  if headers.is_empty() {
+    return Ok(());
+  }
   headers.validate().map_err(|m| HttpError::InvalidHeader(String::from(m)))?;
   headers.iter().try_for_each(|(n, _)| match () {
     _ if is_forbidden_http_header(n) => Err(HttpError::InvalidHeader(format!("forbidden HTTP header `{n}`"))),
