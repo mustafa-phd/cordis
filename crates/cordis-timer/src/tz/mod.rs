@@ -130,6 +130,46 @@ impl DstRule {
     Some((self.start.utc_secs_in_year_with_start(year_start, leap, self.std_offset_secs)?, self.end.utc_secs_in_year_with_start(year_start, leap, self.dst_offset_secs)?))
   }
   #[inline]
+  fn segment_from_intervals(intervals: [(i64, i64); 3], utc_secs: i64, in_off: i32, out_off: i32) -> Option<OffsetSegment> {
+    let mut merged = [(0i64, 0i64); 3];
+    let mut len = 0usize;
+    for (a, b) in intervals {
+      if a >= b {
+        continue;
+      }
+      if len > 0 && merged[len - 1].1 >= a {
+        merged[len - 1].1 = merged[len - 1].1.max(b);
+      } else {
+        merged[len] = (a, b);
+        len += 1;
+      }
+    }
+    if len == 0 {
+      let (a, b) = (intervals[0].0, intervals[2].1);
+      return (a < b && utc_secs >= a && utc_secs < b).then_some(OffsetSegment(a, b, out_off, out_off, out_off));
+    }
+    if utc_secs >= intervals[0].1 && utc_secs < merged[0].0 {
+      return Some(OffsetSegment(intervals[0].1, merged[0].0, out_off, out_off, in_off));
+    }
+    let merged_prev = intervals[0].1 >= intervals[1].0;
+    let merged_next = intervals[1].1 >= intervals[2].0;
+    for i in 0..len {
+      let (a, b) = merged[i];
+      if utc_secs >= a && utc_secs < b {
+        let prev_off = if i == 0 && merged_prev { in_off } else { out_off };
+        let next_off = if i + 1 == len && merged_next { in_off } else { out_off };
+        return Some(OffsetSegment(a, b, in_off, prev_off, next_off));
+      }
+      if i + 1 < len && utc_secs >= b && utc_secs < merged[i + 1].0 {
+        return Some(OffsetSegment(b, merged[i + 1].0, out_off, in_off, in_off));
+      }
+    }
+    if utc_secs >= merged[len - 1].1 && utc_secs < intervals[2].0 {
+      return Some(OffsetSegment(merged[len - 1].1, intervals[2].0, out_off, in_off, out_off));
+    }
+    None
+  }
+  #[inline]
   pub(crate) fn segment_at_utc(self, utc_secs: i64) -> Option<OffsetSegment> {
     let days = div_euclid_pos(utc_secs, SECS_PER_DAY);
     let (year, mon, day) = civil_from_days(days);
@@ -139,6 +179,12 @@ impl DstRule {
     let (lp, ln) = (is_leap_year(year.checked_sub(1)?), is_leap_year(year.checked_add(1)?));
     let ((sp, ep), (sn, en), so, doff) =
       (self.pair_in_year(year_start.checked_sub(365 + i64::from(lp))?, lp)?, self.pair_in_year(year_start.checked_add(365 + i64::from(leap))?, ln)?, self.std_offset_secs, self.dst_offset_secs);
+    if sp <= ep && s0 <= e0 && sn <= en {
+      return Self::segment_from_intervals([(sp, ep), (s0, e0), (sn, en)], utc_secs, doff, so);
+    }
+    if ep <= sp && e0 <= s0 && en <= sn {
+      return Self::segment_from_intervals([(ep, sp), (e0, s0), (en, sn)], utc_secs, so, doff);
+    }
     let mut tr = [(sp, so, doff), (ep, doff, so), (s0, so, doff), (e0, doff, so), (sn, so, doff), (en, doff, so)];
     tr.sort_unstable_by_key(|&(t, _, _)| t);
     tr.windows(2).find(|w| w[0].0 < w[1].0 && utc_secs >= w[0].0 && utc_secs < w[1].0).map(|w| OffsetSegment(w[0].0, w[1].0, w[0].2, w[0].1, w[1].2))

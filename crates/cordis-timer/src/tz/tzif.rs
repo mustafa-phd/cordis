@@ -158,16 +158,18 @@ fn parse_tzif_bytes(name: &str, bytes: &[u8]) -> Result<TzifZone, CronError> {
   ensure!(v2 == v1, cron_err("mismatched TZif v1/v2 header versions".into()));
   pos += 44;
   let trans_bytes = time2.checked_mul(8).ok_or_else(|| cron_err("TZif transition size overflow".into()))?;
+  let trans_slice = take(bytes, &mut pos, trans_bytes, "truncated TZif transitions")?;
   let mut transitions = Vec::with_capacity(time2);
-  for &chunk in take(bytes, &mut pos, trans_bytes, "truncated TZif transitions")?.as_chunks::<8>().0 {
+  for &chunk in trans_slice.as_chunks::<8>().0 {
     let t = i64::from_be_bytes(chunk);
     ensure!(transitions.last().is_none_or(|&prev| prev < t), cron_err("non-monotonic TZif transition timestamps".into()));
     transitions.push(t);
   }
   let type_indices = take(bytes, &mut pos, time2, "truncated TZif type indices")?.to_vec();
   ensure!(type_indices.iter().all(|&i| usize::from(i) < typ2), cron_err("TZif transition type index out of bounds".into()));
+  let types_slice = take(bytes, &mut pos, typ2 * 6, "truncated TZif local time types")?;
   let (mut types, mut isdst_flags) = (Vec::with_capacity(typ2), Vec::with_capacity(typ2));
-  for &chunk in take(bytes, &mut pos, typ2 * 6, "truncated TZif local time types")?.as_chunks::<6>().0 {
+  for &chunk in types_slice.as_chunks::<6>().0 {
     let (utoff, isdst, desig) = (i32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]), chunk[4], chunk[5]);
     ensure!((-SECS_PER_DAY as i32..=SECS_PER_DAY as i32).contains(&utoff), cron_err(format!("TZif UTC offset {utoff}s out of range")));
     ensure!(isdst <= 1, cron_err("invalid TZif isdst flag".into()));

@@ -962,3 +962,53 @@ async fn exclusion_calendar_after_and_every_across_long_horizons_and_end_at() {
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[test]
+fn exclusion_calendar_near_i64_min_no_overflow() {
+  // Daily 09:00..17:00 UTC window at i64::MIN, -9_223_372_036_828_800_001, and i64::MIN + 1_000.
+  let utc_cal = ExclusionCalendar::new().exclude_daily_window(9 * 3600, 17 * 3600).unwrap();
+  for ts_ms in [i64::MIN, -9_223_372_036_828_800_001, i64::MIN + 1_000] {
+    let _ = utc_cal.exclusion_end_ms(ts_ms);
+    let _ = utc_cal.is_excluded_ms(ts_ms);
+    let _ = utc_cal.next_exclusion_start_after(ts_ms, 0);
+  }
+  assert_eq!(utc_cal.next_exclusion_start_after(-9_223_372_036_828_800_001, 0), Some(-9_223_372_036_796_400_000));
+
+  // Negative-offset timezone near i64::MIN (local_ms drops below -9_223_372_036_828_800_000).
+  let neg_off_cal = ExclusionCalendar::new().with_utc_offset_secs(-5 * 3600).unwrap().exclude_daily_window(9 * 3600, 17 * 3600).unwrap();
+  for ts_ms in [i64::MIN, -9_223_372_036_828_800_000, -9_223_372_036_820_000_000] {
+    let _ = neg_off_cal.exclusion_end_ms(ts_ms);
+    let _ = neg_off_cal.is_excluded_ms(ts_ms);
+    let _ = neg_off_cal.next_exclusion_start_after(ts_ms, 0);
+  }
+
+  // DST fold boundary near i64::MIN exercising post_local_ms / post_day in next_exclusion_start_after.
+  #[cfg(feature = "cron-tz")]
+  {
+    let s1_sec: i64 = -9_223_372_036_828_800; // day -106_751_991_167 at 00:00:00 UTC
+    let s1_ms = s1_sec * 1_000;
+    let s1_days = s1_sec.div_euclid(86_400);
+    let z = s1_days + 719_468;
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy_mar = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy_mar + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let doy = if month <= 2 { (doy_mar - 306) as u16 } else { (doy_mar + 59 + u64::from(leap)) as u16 };
+
+    // Fall-back from UTC (0) to UTC-1 (-3600) at s1_sec: post_local_ms = s1_ms - 3_600_000 < -9_223_372_036_828_800_000 (23:00 local).
+    let fold_rule = DstRule::new(-3600, 0, DstTransition::Julian0 { day: (doy + 180) % 365, time_secs: 0 }, DstTransition::Julian0 { day: doy, time_secs: 0 }).unwrap();
+    let fold_tz = CronTimeZone::dst(fold_rule);
+    assert_eq!(fold_tz.offset_at_utc(s1_sec - 1), 0);
+    assert_eq!(fold_tz.offset_at_utc(s1_sec), -3600);
+
+    let fold_cal = ExclusionCalendar::new().with_timezone(fold_tz).unwrap().exclude_daily_window(22 * 3600, 23 * 3600 + 1800).unwrap();
+    assert_eq!(fold_cal.next_exclusion_start_after(s1_ms - 1_000, 0), Some(s1_ms));
+    let _ = fold_cal.exclusion_end_ms(i64::MIN);
+    let _ = fold_cal.is_excluded_ms(i64::MIN);
+  }
+}
