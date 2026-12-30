@@ -4511,3 +4511,56 @@ async fn path_confinement_helper_boundaries() {
     assert!(msg.contains("nul") || msg.contains("invalid argument") || msg.contains("invalid file url"), "unexpected error message for NUL URL: {}", err.message);
   }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_fs_mkdir_with_mode_single_recursive_and_masking() {
+  use cordis_fs::MkdirOptions;
+
+  async fn exercise_mkdir_mode(dir: &TestDir, fs: &Fs) {
+    // Single directory with mode: Some(0o700)
+    let single_priv = dir.url("single_priv");
+    fs.mkdir_with(&single_priv, MkdirOptions { recursive: false, mode: Some(0o700) }).await.unwrap();
+    let single_priv_mode = fs.stat(&single_priv).await.unwrap().mode.expect("unix dir mode");
+    assert_eq!(single_priv_mode & 0o7777, 0o700);
+
+    // Single directory with mode: None (uses default OS permissions)
+    let single_default = dir.url("single_default");
+    fs.mkdir_with(&single_default, MkdirOptions { recursive: false, mode: None }).await.unwrap();
+    let single_default_st = fs.stat(&single_default).await.unwrap();
+    assert_eq!(single_default_st.entry_type, EntryType::Directory);
+    assert_eq!(single_default_st.mode.expect("unix dir mode") & 0o700, 0o700);
+
+    // Single directory with high bits outside 0o7777 masked off
+    let single_masked = dir.url("single_masked");
+    fs.mkdir_with(&single_masked, MkdirOptions { recursive: false, mode: Some(0o17_0700) }).await.unwrap();
+    let single_masked_mode = fs.stat(&single_masked).await.unwrap().mode.expect("unix dir mode");
+    assert_eq!(single_masked_mode & 0o7777, 0o700);
+
+    // Recursive directory creation with mode: Some(0o700); pre-existing parent keeps its mode
+    let existing = dir.url("existing");
+    fs.mkdir_with(&existing, MkdirOptions { recursive: false, mode: Some(0o755) }).await.unwrap();
+    let existing_before = fs.stat(&existing).await.unwrap().mode.expect("unix dir mode");
+    fs.mkdir_with(dir.url("existing/mid/leaf"), MkdirOptions { recursive: true, mode: Some(0o700) }).await.unwrap();
+    assert_eq!(fs.stat(&existing).await.unwrap().mode.expect("unix dir mode"), existing_before);
+    assert_eq!(fs.stat(dir.url("existing/mid")).await.unwrap().mode.expect("unix dir mode") & 0o7777, 0o700);
+    assert_eq!(fs.stat(dir.url("existing/mid/leaf")).await.unwrap().mode.expect("unix dir mode") & 0o7777, 0o700);
+
+    // Recursive directory creation with mode: None
+    fs.mkdir_with(dir.url("rec_default/a/b"), MkdirOptions { recursive: true, mode: None }).await.unwrap();
+    assert_eq!(fs.stat(dir.url("rec_default/a/b")).await.unwrap().entry_type, EntryType::Directory);
+
+    // Recursive directory creation with 0o7777 bit masking
+    fs.mkdir_with(dir.url("rec_masked/mid/leaf"), MkdirOptions { recursive: true, mode: Some(0o20_0700) }).await.unwrap();
+    assert_eq!(fs.stat(dir.url("rec_masked")).await.unwrap().mode.expect("unix dir mode") & 0o7777, 0o700);
+    assert_eq!(fs.stat(dir.url("rec_masked/mid")).await.unwrap().mode.expect("unix dir mode") & 0o7777, 0o700);
+    assert_eq!(fs.stat(dir.url("rec_masked/mid/leaf")).await.unwrap().mode.expect("unix dir mode") & 0o7777, 0o700);
+  }
+
+  let unconfined_dir = TestDir::new("mkdir-mode-unconfined");
+  exercise_mkdir_mode(&unconfined_dir, &local_fs()).await;
+
+  let confined_dir = TestDir::new("mkdir-mode-confined");
+  let confined = confined_local_fs(&confined_dir.url(""), FsPermissionSet::ALL);
+  exercise_mkdir_mode(&confined_dir, &confined).await;
+}

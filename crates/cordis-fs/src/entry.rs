@@ -17,8 +17,10 @@ impl Default for StatOptions {
   }
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MkdirOptions {
   pub recursive: bool,
+  pub mode: Option<u32>,
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoveOptions {
