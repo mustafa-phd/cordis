@@ -164,6 +164,7 @@ pub(crate) struct ServiceBinding {
   pub(crate) ctx: Context,
   pub(crate) realm: RealmId,
   pub(super) val: RwLock<SlotValue>,
+  pub(super) base_ver: AtomicU64,
   pub(super) dependents: Mutex<ServiceDependents>,
   release_notify: Notify,
 }
@@ -386,11 +387,16 @@ pub(crate) struct ServiceRegistryInner {
   pub(super) lazy_coord: InitCoordinator,
   pub(super) async_coord: AsyncInitCoordinator,
   pub(super) multi: OnceLock<Box<super::multi::MultiRegistry>>,
+  pub(super) decorators: OnceLock<Box<super::decorator::DecoratorRegistry>>,
 }
 impl ServiceRegistryInner {
   #[inline]
   pub(super) fn multi_registry(&self) -> &super::multi::MultiRegistry {
     self.multi.get_or_init(|| Box::new(super::multi::MultiRegistry::default()))
+  }
+  #[inline]
+  pub(super) fn decorator_registry(&self) -> &super::decorator::DecoratorRegistry {
+    self.decorators.get_or_init(|| Box::new(super::decorator::DecoratorRegistry::default()))
   }
 }
 impl Default for ServiceRegistryInner {
@@ -400,7 +406,23 @@ impl Default for ServiceRegistryInner {
     let by_type = std::array::from_fn(|_| CachePadded(TypedBucket { single: ArcSwapOption::empty(), map: ArcSwap::new(Arc::clone(&EMPTY_TYPED_SHARD)), ver: AtomicU64::new(0) }));
     let (watcher_count, watchers, contender_count, contenders) = (CachePadded(AtomicUsize::new(0)), RwLock::default(), AtomicUsize::new(0), Mutex::default());
     let (alias_count, reverse_aliases, lazy_coord, async_coord) = (CachePadded(AtomicUsize::new(0)), RwLock::default(), InitCoordinator::default(), AsyncInitCoordinator::default());
-    Self { id, seed, shard_locks, by_name, by_type, watcher_count, watchers, contender_count, contenders, alias_count, reverse_aliases, lazy_coord, async_coord, multi: OnceLock::new() }
+    Self {
+      id,
+      seed,
+      shard_locks,
+      by_name,
+      by_type,
+      watcher_count,
+      watchers,
+      contender_count,
+      contenders,
+      alias_count,
+      reverse_aliases,
+      lazy_coord,
+      async_coord,
+      multi: OnceLock::new(),
+      decorators: OnceLock::new(),
+    }
   }
 }
 fn box_sync_factory<T: Any + Send + Sync + 'static, F: Fn(&Context) -> Result<Arc<T>, CoreError> + Send + Sync + 'static>(factory: F) -> Box<LazyFactoryFn> {
@@ -527,19 +549,38 @@ impl Context {
     self.fiber().assert_running_generation(self.generation()).map_err(|_| CoreError::InactiveContext(name.to_owned()))?;
     let (inner, realm) = (&self.inner.root.services, self.realm_id(name));
     let si = inner.shard_idx(hash_str_const(name), realm);
-    let old = {
-      let (_w, guard) = (lock(&inner.shard_locks[si]), inner.by_name[si].load());
-      let Some(entry) = guard.get(name, realm).and_then(|c| c.load_full()) else { return Err(CoreError::CannotSetWithoutProvide(name.to_owned())) };
+    let check_owner = |entry: &SlotEntry| -> Result<(), CoreError> {
       let binding = &entry.binding;
       if binding.ctx.fiber().id() != self.fiber().id() {
-        return Err(CoreError::CannotSetInMultipleFibers(name.to_owned()));
+        Err(CoreError::CannotSetInMultipleFibers(name.to_owned()))
       } else if binding.ctx.generation() != self.generation() || self.fiber().assert_running_generation(self.generation()).is_err() {
-        return Err(CoreError::InactiveContext(name.to_owned()));
+        Err(CoreError::InactiveContext(name.to_owned()))
+      } else {
+        Ok(())
       }
+    };
+    let old = loop {
+      let (published, dec_ver) = if inner.decorators.get().is_some() {
+        let Some(entry) = inner.by_name[si].load().get(name, realm).and_then(|c| c.load_full()) else {
+          return Err(CoreError::CannotSetWithoutProvide(name.to_owned()));
+        };
+        check_owner(&entry)?;
+        inner.compose_for_slot(name, realm, Arc::clone(value))?
+      } else {
+        (Arc::clone(value), 0)
+      };
+      let (_w, guard) = (lock(&inner.shard_locks[si]), inner.by_name[si].load());
+      let Some(entry) = guard.get(name, realm).and_then(|c| c.load_full()) else { return Err(CoreError::CannotSetWithoutProvide(name.to_owned())) };
+      check_owner(&entry)?;
+      if inner.decorator_version(name, realm) != dec_ver {
+        continue;
+      }
+      let binding = &entry.binding;
       let old_val = std::mem::replace(&mut *write(&binding.val), (SlotData::Eager(Arc::clone(value)), typed_key, check));
+      binding.base_ver.fetch_add(1, Ordering::Release);
       let removed_old = (old_val.1 != typed_key).then(|| old_val.1.and_then(|t| inner.remove_type_slot(si, t, realm, binding.id))).flatten();
-      let new_entry = Arc::new(SlotEntry { data: SlotData::Eager(Arc::clone(value)), typed_key, check, ..(*entry).clone() });
-      (binding.id, old_val, removed_old, inner.write_slot(si, &guard, &binding.name, realm, typed_key, new_entry))
+      let new_entry = Arc::new(SlotEntry { data: SlotData::Eager(published), typed_key, check, ..(*entry).clone() });
+      break (binding.id, old_val, removed_old, inner.write_slot(si, &guard, &binding.name, realm, typed_key, new_entry));
     };
     if let SlotData::Alias { target, target_realm, .. } = &old.1.0 {
       inner.remove_reverse_alias(target, *target_realm, old.0);
@@ -579,6 +620,7 @@ impl Context {
         ctx: self.clone(),
         realm,
         val: RwLock::new((data.clone(), typed_key, check)),
+        base_ver: AtomicU64::new(0),
         dependents: Mutex::new((false, SingleOrMap::Empty)),
         release_notify: Notify::new(),
       }),
@@ -587,8 +629,15 @@ impl Context {
       SlotData::Alias { target, target_hash, target_realm } => Some((Arc::clone(target), *target_hash, *target_realm)),
       _ => None,
     };
-    let slot_entry = Arc::new(SlotEntry { provider_is_root: fiber.is_root(), data, typed_key, check, binding: Arc::clone(&binding), provider: fiber.clone() });
-    let (conflict, old_slot) = {
+    let (conflict, old_slot, slot_entry) = loop {
+      let (pub_data, dec_ver) = match &data {
+        SlotData::Eager(base) if inner.decorators.get().is_some() && inner.by_name[si].load().get(&name, realm).and_then(|c| c.load_full()).is_none() => {
+          let (published, ver) = inner.compose_for_slot(&name, realm, Arc::clone(base))?;
+          (SlotData::Eager(published), ver)
+        }
+        _ => (data.clone(), 0),
+      };
+      let slot_entry = Arc::new(SlotEntry { provider_is_root: fiber.is_root(), data: pub_data, typed_key, check, binding: Arc::clone(&binding), provider: fiber.clone() });
       let (_w, guard) = (lock(&inner.shard_locks[si]), inner.by_name[si].load());
       if let Some(ex) = guard.get(&name, realm).and_then(|c| c.load_full()) {
         let ex = &ex.binding;
@@ -599,10 +648,12 @@ impl Context {
           inner.contender_count.store(cs.len(), Ordering::Release);
           true
         };
-        (Some((ex.ctx.fiber().name(), registered)), None)
-      } else {
-        (None, Some(inner.write_slot(si, &guard, &name, realm, typed_key, Arc::clone(&slot_entry))))
+        break (Some((ex.ctx.fiber().name(), registered)), None, slot_entry);
       }
+      if matches!(&data, SlotData::Eager(_)) && inner.decorator_version(&name, realm) != dec_ver {
+        continue;
+      }
+      break (None, Some(inner.write_slot(si, &guard, &name, realm, typed_key, Arc::clone(&slot_entry))), slot_entry);
     };
     drop(old_slot);
     if let Some((owner_name, registered)) = conflict {
@@ -639,6 +690,7 @@ impl ServiceRegistryInner {
         }
       }
     }
+    let decorators = self.decorators.get();
     let mut out: Vec<ServiceInfo> = entries
       .iter()
       .map(|e| ServiceInfo {
@@ -649,6 +701,7 @@ impl ServiceRegistryInner {
         alias_target: e.data.alias_target(),
         aliases: Vec::new(),
         contenders: Vec::new(),
+        decorators: decorators.map_or_else(Vec::new, |d| d.inspect_info(&e.binding.name, e.binding.realm)),
       })
       .collect();
     if self.alias_count.load(Ordering::Acquire) > 0 {

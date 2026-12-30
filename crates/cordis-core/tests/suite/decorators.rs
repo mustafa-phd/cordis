@@ -1,0 +1,393 @@
+use cordis_core::prelude::*;
+use std::sync::{
+  Arc, Barrier, Mutex,
+  atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MsgService(String);
+impl Service for MsgService {
+  const NAME: &'static str = "dec.msg";
+  type Metadata = String;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TagService(String);
+impl_service!(TagService => "dec.tag");
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CounterService(usize);
+impl_service!(CounterService => "dec.counter");
+
+#[tokio::test]
+async fn multi_fiber_typed_and_named_decoration_priority_ordering_and_dynamic_disposal() {
+  let root = RootHandle::new();
+  let _base = root.provide(Arc::new(MsgService("base".into()))).unwrap();
+  let _named_base = root.provide_named("dec.named", Arc::new(String::from("base"))).unwrap();
+
+  // Warm TLS cache before decorating.
+  assert_eq!(root.service::<MsgService>().unwrap().0, "base");
+  assert_eq!(root.with_service::<MsgService, _>(|s| s.0.clone()).unwrap(), "base");
+
+  // Two distinct child fibers in the same realm decorate both typed and named services.
+  let f1 = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.decorate_priority::<MsgService, _>(10, |inner, _| Ok(Arc::new(MsgService(format!("outer({})", inner.0)))))?;
+        ctx.decorate_named_priority::<String, _>("dec.named", 10, |inner, _| Ok(Arc::new(format!("outer({inner})"))))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("dec-outer"),
+    )
+    .unwrap();
+  f1.await_active().await.unwrap();
+
+  let f2 = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.decorate_priority::<MsgService, _>(-5, |inner, _| Ok(Arc::new(MsgService(format!("inner({})", inner.0)))))?;
+        ctx.decorate_named_priority::<String, _>("dec.named", -5, |inner, _| Ok(Arc::new(format!("inner({inner})"))))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("dec-inner"),
+    )
+    .unwrap();
+  f2.await_active().await.unwrap();
+
+  // Two priority-0 decorators verify tie-breaking by ascending registration id.
+  let d_mid1 = root.decorate::<MsgService, _>(|inner, _| Ok(Arc::new(MsgService(format!("mid1({})", inner.0))))).unwrap();
+  let d_mid2 = root.decorate::<MsgService, _>(|inner, _| Ok(Arc::new(MsgService(format!("mid2({})", inner.0))))).unwrap();
+  let d_named_mid = root.decorate_named::<String, _>("dec.named", |inner, _| Ok(Arc::new(format!("mid({inner})")))).unwrap();
+
+  assert_eq!(root.service::<MsgService>().unwrap().0, "outer(mid2(mid1(inner(base))))");
+  assert_eq!(root.with_service::<MsgService, _>(|s| s.0.clone()).unwrap(), "outer(mid2(mid1(inner(base))))");
+  assert_eq!(root.service_named::<String>("dec.named").unwrap().as_str(), "outer(mid(inner(base)))");
+
+  // Dispose middle decorator: recomposes cleanly from base.
+  d_mid1.dispose().await.unwrap();
+  assert_eq!(root.service::<MsgService>().unwrap().0, "outer(mid2(inner(base)))");
+  assert_eq!(root.with_service::<MsgService, _>(|s| s.0.clone()).unwrap(), "outer(mid2(inner(base)))");
+
+  // Dispose outer fiber: recomposes cleanly without outer.
+  f1.dispose().await.unwrap();
+  assert_eq!(root.service::<MsgService>().unwrap().0, "mid2(inner(base))");
+  assert_eq!(root.service_named::<String>("dec.named").unwrap().as_str(), "mid(inner(base))");
+
+  // Dispose remaining decorators: restores original base service.
+  d_mid2.dispose().await.unwrap();
+  d_named_mid.dispose().await.unwrap();
+  f2.dispose().await.unwrap();
+  assert_eq!(root.service::<MsgService>().unwrap().0, "base");
+  assert_eq!(root.with_service::<MsgService, _>(|s| s.0.clone()).unwrap(), "base");
+  assert_eq!(root.service_named::<String>("dec.named").unwrap().as_str(), "base");
+}
+
+#[tokio::test]
+async fn decorator_registered_before_base_provider_attaches_and_re_applies_on_set() {
+  let root = RootHandle::new();
+
+  let d_hi = root.decorate_priority::<MsgService, _>(5, |inner, _| Ok(Arc::new(MsgService(format!("[{}]", inner.0))))).unwrap();
+  let d_lo = root.decorate_priority::<MsgService, _>(-5, |inner, _| Ok(Arc::new(MsgService(format!("({})", inner.0))))).unwrap();
+
+  assert!(matches!(root.service::<MsgService>(), Err(CoreError::NotProvided(_))));
+
+  let prov = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide(Arc::new(MsgService("v1".into())))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("base-provider"),
+    )
+    .unwrap();
+  prov.await_active().await.unwrap();
+
+  assert_eq!(root.service::<MsgService>().unwrap().0, "[(v1)]");
+
+  // Provider replacing base value via set_service recomposes through active decorators.
+  let prov_ctx = root.fiber_context(&prov).unwrap();
+  prov_ctx.set_service(Arc::new(MsgService("v2".into()))).unwrap();
+  assert_eq!(root.service::<MsgService>().unwrap().0, "[(v2)]");
+
+  // Dispose base provider and provide again: decorators still attach automatically.
+  prov.dispose().await.unwrap();
+  assert!(matches!(root.service::<MsgService>(), Err(CoreError::NotProvided(_))));
+
+  let _base2 = root.provide(Arc::new(MsgService("v3".into()))).unwrap();
+  assert_eq!(root.service::<MsgService>().unwrap().0, "[(v3)]");
+
+  d_lo.dispose().await.unwrap();
+  assert_eq!(root.service::<MsgService>().unwrap().0, "[v3]");
+  d_hi.dispose().await.unwrap();
+  assert_eq!(root.service::<MsgService>().unwrap().0, "v3");
+}
+
+#[tokio::test]
+async fn decorator_resolves_other_service_during_composition_without_deadlock() {
+  let root = RootHandle::new();
+  let _tag = root.provide_lazy::<TagService, _>(|_| Ok(Arc::new(TagService("prod".into())))).unwrap();
+  let _base = root.provide(Arc::new(MsgService("hello".into()))).unwrap();
+
+  let f = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.decorate::<MsgService, _>(|inner, dctx| {
+          let tag = dctx.service::<TagService>()?;
+          Ok(Arc::new(MsgService(format!("{}:{}", tag.0, inner.0))))
+        })?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("tag-decorator")
+      .with_inject([TagService::NAME]),
+    )
+    .unwrap();
+  f.await_active().await.unwrap();
+
+  assert_eq!(root.service::<MsgService>().unwrap().0, "prod:hello");
+
+  // Updating base triggers re-composition which again resolves TagService without deadlocking.
+  root.set_service(Arc::new(MsgService("world".into()))).unwrap();
+  assert_eq!(root.service::<MsgService>().unwrap().0, "prod:world");
+}
+
+#[tokio::test]
+async fn lazy_async_lazy_transient_scoped_and_async_factory_decoration() {
+  let root = RootHandle::new();
+
+  // 1. Lazy service: decorator runs on first materialization, promotes to eager slot, and recomposes on disposal.
+  let lazy_runs = Arc::new(AtomicUsize::new(0));
+  let lr = Arc::clone(&lazy_runs);
+  let _d_lazy = root
+    .provide_lazy::<MsgService, _>(move |_| {
+      lr.fetch_add(1, Ordering::AcqRel);
+      Ok(Arc::new(MsgService("lazy-base".into())))
+    })
+    .unwrap();
+  let dec_lazy = root.decorate::<MsgService, _>(|inner, _| Ok(Arc::new(MsgService(format!("dec({})", inner.0))))).unwrap();
+  assert_eq!(lazy_runs.load(Ordering::Acquire), 0);
+
+  let s1 = root.service::<MsgService>().unwrap();
+  let s2 = root.service::<MsgService>().unwrap();
+  assert_eq!(s1.0, "dec(lazy-base)");
+  assert_eq!(lazy_runs.load(Ordering::Acquire), 1);
+  assert!(Arc::ptr_eq(s1.inner(), s2.inner()));
+
+  dec_lazy.dispose().await.unwrap();
+  assert_eq!(root.service::<MsgService>().unwrap().0, "lazy-base");
+  assert_eq!(lazy_runs.load(Ordering::Acquire), 1);
+
+  // 2. AsyncLazy service.
+  let _d_alazy = root.provide_named_lazy_async::<String, _, _>("dec.async_lazy", |_| async { Ok(Arc::new(String::from("alazy"))) }).unwrap();
+  let dec_alazy = root.decorate_named::<String, _>("dec.async_lazy", |inner, _| Ok(Arc::new(format!("wrap({inner})")))).unwrap();
+  assert_eq!(root.service_named_async::<String>("dec.async_lazy").await.unwrap().as_str(), "wrap(alazy)");
+  dec_alazy.dispose().await.unwrap();
+  assert_eq!(root.service_named_async::<String>("dec.async_lazy").await.unwrap().as_str(), "alazy");
+
+  // 3. Transient & AsyncTransient services.
+  let seq = Arc::new(AtomicUsize::new(0));
+  let s_t = Arc::clone(&seq);
+  let _d_trans = root.provide_transient::<CounterService, _>(move |_| Ok(Arc::new(CounterService(s_t.fetch_add(1, Ordering::AcqRel) + 1)))).unwrap();
+  let dec_t = root.decorate::<CounterService, _>(|inner, _| Ok(Arc::new(CounterService(inner.0 * 10)))).unwrap();
+  assert_eq!(root.service::<CounterService>().unwrap().0, 10);
+  assert_eq!(root.service::<CounterService>().unwrap().0, 20);
+  dec_t.dispose().await.unwrap();
+  assert_eq!(root.service::<CounterService>().unwrap().0, 3);
+
+  let aseq = Arc::new(AtomicUsize::new(0));
+  let as_t = Arc::clone(&aseq);
+  let _d_atrans = root
+    .provide_named_transient_async::<usize, _, _>("dec.atrans", move |_| {
+      let n = as_t.fetch_add(1, Ordering::AcqRel) + 1;
+      async move { Ok(Arc::new(n)) }
+    })
+    .unwrap();
+  let dec_at = root.decorate_named::<usize, _>("dec.atrans", |inner, _| Ok(Arc::new(*inner + 100))).unwrap();
+  assert_eq!(*root.service_named_async::<usize>("dec.atrans").await.unwrap(), 101);
+  assert_eq!(*root.service_named_async::<usize>("dec.atrans").await.unwrap(), 102);
+  dec_at.dispose().await.unwrap();
+  assert_eq!(*root.service_named_async::<usize>("dec.atrans").await.unwrap(), 3);
+
+  // 4. Scoped & AsyncScoped services.
+  let scoped_seq = Arc::new(AtomicUsize::new(0));
+  let ss = Arc::clone(&scoped_seq);
+  let _d_scoped = root.provide_named_scoped::<usize, _>("dec.scoped", move |_| Ok(Arc::new(ss.fetch_add(1, Ordering::AcqRel) + 1))).unwrap();
+  let dec_sc = root.decorate_named::<usize, _>("dec.scoped", |inner, _| Ok(Arc::new(*inner * 10))).unwrap();
+  let scope_a = root.with_child_scope();
+  let scope_b = root.with_child_scope();
+  assert_eq!(*scope_a.service_named::<usize>("dec.scoped").unwrap(), 10);
+  assert_eq!(*scope_a.service_named::<usize>("dec.scoped").unwrap(), 10);
+  assert_eq!(*scope_b.service_named::<usize>("dec.scoped").unwrap(), 20);
+  dec_sc.dispose().await.unwrap();
+  assert_eq!(*scope_a.service_named::<usize>("dec.scoped").unwrap(), 1);
+  assert_eq!(*scope_b.service_named::<usize>("dec.scoped").unwrap(), 2);
+
+  let ascoped_seq = Arc::new(AtomicUsize::new(0));
+  let ass = Arc::clone(&ascoped_seq);
+  let _d_ascoped = root
+    .provide_named_scoped_async::<usize, _, _>("dec.ascoped", move |_| {
+      let n = ass.fetch_add(1, Ordering::AcqRel) + 1;
+      async move { Ok(Arc::new(n)) }
+    })
+    .unwrap();
+  let dec_asc = root.decorate_named::<usize, _>("dec.ascoped", |inner, _| Ok(Arc::new(*inner + 50))).unwrap();
+  assert_eq!(*scope_a.service_named_async::<usize>("dec.ascoped").await.unwrap(), 51);
+  assert_eq!(*scope_b.service_named_async::<usize>("dec.ascoped").await.unwrap(), 52);
+  dec_asc.dispose().await.unwrap();
+  assert_eq!(*scope_a.service_named_async::<usize>("dec.ascoped").await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn service_events_and_introspection_report_decorators_in_priority_order() {
+  let root = RootHandle::new();
+  let events = Arc::new(Mutex::new(Vec::<ServiceChangePayload>::new()));
+  let ev_ref = Arc::clone(&events);
+  let _sub = root
+    .on_service(move |p| {
+      ev_ref.lock().unwrap().push(p.clone());
+      Ok(())
+    })
+    .unwrap();
+
+  let _base = root.provide(Arc::new(MsgService("base".into()))).unwrap();
+  events.lock().unwrap().clear();
+
+  let f_hi = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.decorate_priority::<MsgService, _>(20, |inner, _| Ok(Arc::new(MsgService(format!("hi({})", inner.0)))))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("hi-dec"),
+    )
+    .unwrap();
+  f_hi.await_active().await.unwrap();
+
+  let f_lo = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.decorate_priority::<MsgService, _>(-10, |inner, _| Ok(Arc::new(MsgService(format!("lo({})", inner.0)))))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("lo-dec"),
+    )
+    .unwrap();
+  f_lo.await_active().await.unwrap();
+
+  let d_root = root.decorate_priority::<MsgService, _>(0, |inner, _| Ok(Arc::new(MsgService(format!("mid({})", inner.0))))).unwrap();
+
+  // Three attaches should have emitted 3 ServiceEvent notifications.
+  assert_eq!(events.lock().unwrap().iter().filter(|p| p.name == MsgService::NAME && p.realm == RealmId::SHARED).count(), 3);
+
+  let expected_stack =
+    vec![ServiceDecoratorInfo { fiber_id: f_lo.id(), priority: -10 }, ServiceDecoratorInfo { fiber_id: root.fiber().id(), priority: 0 }, ServiceDecoratorInfo { fiber_id: f_hi.id(), priority: 20 }];
+
+  let svc_info = root.services().into_iter().find(|s| s.name == MsgService::NAME).unwrap();
+  assert_eq!(svc_info.decorators, expected_stack);
+
+  let snap = root.container_snapshot();
+  let snap_info = snap.services.into_iter().find(|s| s.name == MsgService::NAME).unwrap();
+  assert_eq!(snap_info.decorators, expected_stack);
+
+  events.lock().unwrap().clear();
+  d_root.dispose().await.unwrap();
+  f_lo.dispose().await.unwrap();
+  assert_eq!(events.lock().unwrap().iter().filter(|p| p.name == MsgService::NAME && p.realm == RealmId::SHARED).count(), 2);
+
+  let svc_info_after = root.services().into_iter().find(|s| s.name == MsgService::NAME).unwrap();
+  assert_eq!(svc_info_after.decorators, vec![ServiceDecoratorInfo { fiber_id: f_hi.id(), priority: 20 }]);
+
+  f_hi.dispose().await.unwrap();
+  let svc_info_final = root.services().into_iter().find(|s| s.name == MsgService::NAME).unwrap();
+  assert!(svc_info_final.decorators.is_empty());
+}
+
+#[tokio::test]
+async fn realm_isolation_and_intercept_behavior_unchanged() {
+  let root = RootHandle::new();
+  let iso = root.isolate::<MsgService>(Some(RealmId::new()));
+
+  let _shared_base = root.provide(Arc::new(MsgService("shared".into()))).unwrap();
+  let _iso_base = iso.provide(Arc::new(MsgService("isolated".into()))).unwrap();
+
+  let _d_iso = iso.decorate::<MsgService, _>(|inner, _| Ok(Arc::new(MsgService(format!("iso-dec({})", inner.0))))).unwrap();
+
+  assert_eq!(root.service::<MsgService>().unwrap().0, "shared");
+  assert_eq!(iso.service::<MsgService>().unwrap().0, "iso-dec(isolated)");
+
+  // Intercept metadata resolution still works transparently on decorated services.
+  let intercepted = iso.intercept::<MsgService>("meta-tag".into());
+  let scoped = intercepted.service::<MsgService>().unwrap();
+  assert_eq!(scoped.0, "iso-dec(isolated)");
+  assert_eq!(scoped.resolve_intercept(), "meta-tag");
+}
+
+#[tokio::test]
+async fn decorator_errors_panics_type_mismatch_and_inactive_context_rollback() {
+  let root = RootHandle::new();
+  let _base = root.provide(Arc::new(MsgService("ok".into()))).unwrap();
+  let _named = root.provide_named("dec.num", Arc::new(42u32)).unwrap();
+
+  // Type mismatch rolls back cleanly.
+  let err = root.decorate_named::<String, _>("dec.num", |s, _| Ok(s)).unwrap_err();
+  assert!(matches!(err, CoreError::TypeMismatch { .. }));
+  assert_eq!(*root.service_named::<u32>("dec.num").unwrap(), 42);
+
+  // Fallible decorator rolls back cleanly.
+  let err = root.decorate::<MsgService, _>(|_, _| Err(CoreError::custom("dec-fail"))).unwrap_err();
+  assert!(matches!(err, CoreError::Custom(ref m) if m == "dec-fail"));
+  assert_eq!(root.service::<MsgService>().unwrap().0, "ok");
+
+  // Panicking decorator is caught and rolled back cleanly.
+  let err = root.decorate::<MsgService, _>(|_, _| panic!("dec-boom")).unwrap_err();
+  assert!(matches!(err, CoreError::Panic(_)));
+  assert_eq!(root.service::<MsgService>().unwrap().0, "ok");
+
+  // No stale decorator entries remain in introspection.
+  let info = root.services().into_iter().find(|s| s.name == MsgService::NAME).unwrap();
+  assert!(info.decorators.is_empty());
+
+  // Disposed fiber context cannot register decorators.
+  let f = root.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name("dead-dec")).unwrap();
+  f.await_active().await.unwrap();
+  let fctx = root.fiber_context(&f).unwrap();
+  f.dispose().await.unwrap();
+  assert!(matches!(fctx.decorate::<MsgService, _>(|s, _| Ok(s)), Err(CoreError::Disposed | CoreError::InactiveContext(_))));
+}
+
+#[test]
+fn concurrent_reads_and_decorator_churn_invalidates_tls_cache() {
+  let root = RootHandle::new();
+  let _base = root.provide(Arc::new(MsgService("base".into()))).unwrap();
+
+  let stop = Arc::new(AtomicBool::new(false));
+  let start_bar = Arc::new(Barrier::new(5));
+  let mut readers = Vec::new();
+  for _ in 0..4 {
+    let ctx = root.context().clone();
+    let st = Arc::clone(&stop);
+    let b = Arc::clone(&start_bar);
+    readers.push(std::thread::spawn(move || {
+      b.wait();
+      while !st.load(Ordering::Acquire) {
+        let v = ctx.service::<MsgService>().unwrap().0.clone();
+        assert!(matches!(v.as_str(), "base" | "d1(base)" | "d2(d1(base))" | "d2(base)"), "unexpected value: {v}");
+        let v2 = ctx.with_service::<MsgService, _>(|s| s.0.clone()).unwrap();
+        assert!(matches!(v2.as_str(), "base" | "d1(base)" | "d2(d1(base))" | "d2(base)"), "unexpected value: {v2}");
+      }
+      ctx.service::<MsgService>().unwrap().0.clone()
+    }));
+  }
+
+  start_bar.wait();
+  for _ in 0..200 {
+    let d1 = root.decorate_priority::<MsgService, _>(1, |s, _| Ok(Arc::new(MsgService(format!("d1({})", s.0))))).unwrap();
+    let d2 = root.decorate_priority::<MsgService, _>(2, |s, _| Ok(Arc::new(MsgService(format!("d2({})", s.0))))).unwrap();
+    d1.dispose_sync().unwrap();
+    d2.dispose_sync().unwrap();
+  }
+  stop.store(true, Ordering::Release);
+
+  for h in readers {
+    assert_eq!(h.join().unwrap(), "base");
+  }
+}
