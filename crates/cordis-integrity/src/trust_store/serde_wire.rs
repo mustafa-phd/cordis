@@ -1,4 +1,5 @@
 use super::*;
+use crate::pqc::MlDsa65Signature;
 use serde::de;
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
@@ -106,12 +107,14 @@ where
 impl Serialize for TrustStore {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
     self.check_limits().map_err(serde::ser::Error::custom)?;
+    let active = self.sorted_active_indices();
+    let revoked = self.sorted_revoked_indices();
     (
-      IterSeq(self.active_len, || self.entries.values().flatten().map(|e| &e.key)),
-      IterSeq(self.revoked_len, || self.entries.iter().filter_map(|(id, slot)| slot.is_none().then_some(id))),
-      IterSeq(self.active_len, || self.entries.values().flatten().map(TrustStoreEntry::window)),
+      IterSeq(active.len(), || active.iter().map(|&i| &self.keys[i])),
+      IterSeq(revoked.len(), || revoked.iter().map(|&i| &self.revoked[i])),
+      IterSeq(active.len(), || active.iter().map(|&i| self.metas[i].window())),
       self.version,
-      IterSeq(self.active_len, || self.entries.values().flatten().map(|e| e.roles().bits())),
+      IterSeq(active.len(), || active.iter().map(|&i| self.metas[i].roles().bits())),
       IterSeq(self.signer_names.len(), || self.signer_names.iter().map(|(id, name)| (id, name.as_str()))),
     )
       .serialize(s)

@@ -26,6 +26,9 @@ pub(crate) trait WalkBackend {
   fn child_dir(parent: &Self::Dir, name: &str) -> Self::Dir;
   fn init(&mut self, root_url: &Url, follow_symlinks: bool, same_fs: bool) -> impl Future<Output = FsResult<Option<WalkInit<Self::Dir>>>>;
   fn read_dir(&mut self, dir: &Self::Dir, dir_url: &Url, depth: usize) -> impl Future<Output = FsResult<Option<Vec<DirEntry>>>>;
+  fn read_dir_with_rel(&mut self, dir: &Self::Dir, dir_url: &Url, depth: usize, _rel: &str) -> impl Future<Output = FsResult<Option<Vec<DirEntry>>>> {
+    self.read_dir(dir, dir_url, depth)
+  }
   fn stat_child(&self, parent: &Self::Dir, name: &str, url: &Url) -> impl Future<Output = FsResult<Option<Stats>>>;
   fn resolve_symlink(&mut self, parent: &Self::Dir, name: &str, sym_url: &Url) -> impl Future<Output = FsResult<Option<WalkSymTarget<Self::Dir>>>>;
 }
@@ -135,7 +138,7 @@ impl<P> WalkDriver<P> {
           None => return Ok((self.s.done = true, None).1),
           Some(WalkTask::Leave(entry)) => return Ok((self.s.yielded += 1, Some(entry)).1),
           Some(WalkTask::Enter(frame)) => {
-            if let Some(mut entries) = backend.read_dir(&frame.dir.0, &frame.dir.1, frame.depth).await? {
+            if let Some(mut entries) = backend.read_dir_with_rel(&frame.dir.0, &frame.dir.1, frame.depth, &frame.rel).await? {
               if let Some(cmp) = self.opts.sort_by.as_ref() {
                 entries.sort_unstable_by(|a, b| cmp(b, a));
               } else if self.opts.sort {
