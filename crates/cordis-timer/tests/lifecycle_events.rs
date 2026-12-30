@@ -785,9 +785,8 @@ async fn defer_eviction_while_allow_all_and_cancel_other_runs_active() {
       let started = Arc::new(Notify::new());
       let gate = Arc::new(Notify::new());
       let (st, gt) = (Arc::clone(&started), Arc::clone(&gate));
-      let max_runs = if policy == OverlapPolicy::CancelOther { 1 } else { 2 };
       let h = timer
-        .schedule_in(&root, TimerSchedule::Every(ms(50)), JobOptions::new().with_name(&name).with_overlap(policy).with_max_runs(max_runs), move || {
+        .schedule_in(&root, TimerSchedule::Every(ms(50)), JobOptions::new().with_name(&name).with_overlap(policy).with_max_runs(2), move || {
           let (st, gt) = (Arc::clone(&st), Arc::clone(&gt));
           async move {
             st.notify_one();
@@ -797,14 +796,11 @@ async fn defer_eviction_while_allow_all_and_cancel_other_runs_active() {
         .unwrap();
       tokio::time::advance(ms(50)).await;
       wait_notified(&started, "max-runs run 1 start").await;
-      if policy == OverlapPolicy::CancelOther {
-        h.reschedule(TimerSchedule::Every(ms(100))).unwrap();
-      } else {
-        assert!(h.pause());
-        assert!(h.trigger());
-        wait_notified(&started, "max-runs run 2 start").await;
-        assert!(h.resume());
-      }
+      assert!(h.pause());
+      assert!(h.trigger());
+      wait_notified(&started, "max-runs run 2 start").await;
+      assert!(h.resume());
+      assert_eq!(h.reschedule(TimerSchedule::Every(ms(100))), Err(ScheduleError::UnsupportedReschedule));
       assert!(h.is_active(), "{label} at max_runs must stay active while running");
       assert!(h.is_running());
       assert_eq!(timer.schedule_in(&root, TimerSchedule::After(ms(10)), JobOptions::new().with_name(&name), || async {}).unwrap_err(), ScheduleError::DuplicateName);
