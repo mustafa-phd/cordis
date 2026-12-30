@@ -96,7 +96,7 @@ impl EventBus {
       self.delta_wild_count(1, add);
     }
   }
-  pub(super) fn cleanup_once(&self, fired: &[Arc<HookEntry>]) {
+  fn cleanup_once(&self, fired: &[Arc<HookEntry>]) {
     if let [h] = fired {
       return self.remove_entry(h);
     }
@@ -276,7 +276,7 @@ impl EventBus {
       && (shard_ep.load(Ordering::Relaxed) == snap_ep || Self::check_entry_alive_cold(&snap.entries, i))
   }
   #[inline(always)]
-  pub(super) fn delta_wild_count(&self, idx: usize, add: bool) {
+  fn delta_wild_count(&self, idx: usize, add: bool) {
     if add {
       self.wildcards.counts[idx].fetch_add(1, Ordering::AcqRel);
     } else {

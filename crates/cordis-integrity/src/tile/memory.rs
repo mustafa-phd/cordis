@@ -10,7 +10,7 @@ impl MemoryTile {
   pub(super) fn with_capacity(cap: usize) -> Self {
     Self { hashes: Vec::with_capacity(cap), internal: Vec::new(), prefix_digest: Blake3Hash::ZERO }
   }
-  pub(super) fn populate_internal_tree(&mut self) -> Blake3Hash {
+  fn populate_internal_tree(&mut self) -> Blake3Hash {
     let mut tree = vec![Blake3Hash::ZERO; TILE_WIDTH];
     tree[TILE_WIDTH / 2..].iter_mut().zip(self.hashes.as_chunks::<2>().0).for_each(|(dst, pair)| *dst = merkle_node_hash(&pair[0], &pair[1]));
     (1..TILE_WIDTH / 2).rev().for_each(|i| tree[i] = merkle_node_hash(&tree[2 * i], &tree[2 * i + 1]));
@@ -61,7 +61,7 @@ impl MemoryLevels {
       (_, true) => tile.hashes.get(off..off + (1usize << rem_h)).map(merkle_complete_root),
     }
   }
-  pub(super) fn is_tile_cached(&self, level: u8, index: u64) -> bool {
+  fn is_tile_cached(&self, level: u8, index: u64) -> bool {
     self.levels.get(usize::from(level)).and_then(|m| m.get(&index)).is_some_and(|t| !t.internal.is_empty())
   }
   fn write_tiles_with_data(&mut self, batch: &[TileWrite<'_>], data_tile: Option<(u64, &[LedgerEntry])>) -> Result<(), IntegrityError> {

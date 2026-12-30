@@ -19,16 +19,16 @@ use std::{
   task::{Context as TaskContext, Poll},
 };
 
-pub(super) enum FastFut<'a, In, Out, Pending> {
+enum FastFut<'a, In, Out, Pending> {
   Start(Option<In>),
   Pending(Pending),
   Slow(BoxFuture<'a, Out>),
 }
-pub(super) type MutPending<P> = (Arc<HookSnap>, usize, BoxFuture<'static, Result<(P, EventControl), Box<CoreError>>>);
-pub(super) type FastMutAsyncPoll<P> = Result<Result<(P, bool), CoreError>, Box<MutPending<P>>>;
-pub(super) type SeqPending<P> = (Arc<HookSnap>, usize, Option<Arc<P>>, BoxFuture<'static, Option<Box<str>>>, Option<Box<ErrList>>);
+type MutPending<P> = (Arc<HookSnap>, usize, BoxFuture<'static, Result<(P, EventControl), Box<CoreError>>>);
+type FastMutAsyncPoll<P> = Result<Result<(P, bool), CoreError>, Box<MutPending<P>>>;
+type SeqPending<P> = (Arc<HookSnap>, usize, Option<Arc<P>>, BoxFuture<'static, Option<Box<str>>>, Option<Box<ErrList>>);
 
-pub(super) struct AsyncFastCtx<'a> {
+struct AsyncFastCtx<'a> {
   pub(super) snap: &'a Arc<HookSnap>,
   pub(super) shard_ep: &'a AtomicU64,
   pub(super) scope: &'a Scope,
@@ -36,7 +36,7 @@ pub(super) struct AsyncFastCtx<'a> {
 }
 
 impl EventBus {
-  pub(super) async fn dispatch_async<E: EventKey<Mode = AsyncMode>>(h: &HookEntry, payload: Arc<E::Payload>, payload_any: AnyArc) -> Result<(), CoreError> {
+  async fn dispatch_async<E: EventKey<Mode = AsyncMode>>(h: &HookEntry, payload: Arc<E::Payload>, payload_any: AnyArc) -> Result<(), CoreError> {
     match &h.handler {
       HookHandler::Wildcard(_) => Self::dispatch_wild_or_err::<E>(h, payload.as_ref(), EventListenerKind::Async),
       HookHandler::AsyncWildcard(slot) => match slot.load_full() {
@@ -107,7 +107,7 @@ impl EventBus {
   }
   #[cold]
   #[inline(never)]
-  pub(super) fn start_slow_fut<'a, In, Out, Pend>(
+  fn start_slow_fut<'a, In, Out, Pend>(
     st: &mut FastFut<'a, In, Out, Box<Pend>>, ctx: &'a Context, inp: Option<In>, on_empty: &mut impl FnMut(Option<In>) -> Out, make_slow: &mut impl FnMut(&'a Context, In) -> BoxFuture<'a, Out>,
     cx: &mut TaskContext<'_>,
   ) -> Poll<Out> {
@@ -116,7 +116,7 @@ impl EventBus {
     if let FastFut::Slow(f) = st { f.as_mut().poll(cx) } else { Poll::Pending }
   }
   #[inline(always)]
-  pub(super) fn drive_fast_fut<'a, const FLAG_MASK: u64, const WILD_SYNC_ONLY: bool, E: EventKey, In: 'a, Out: 'a, Step: 'a, Pend: 'a>(
+  fn drive_fast_fut<'a, const FLAG_MASK: u64, const WILD_SYNC_ONLY: bool, E: EventKey, In: 'a, Out: 'a, Step: 'a, Pend: 'a>(
     ctx: &'a Context, input: In, mut on_empty: impl FnMut(Option<In>) -> Out + 'a,
     mut try_fast: impl FnMut(&'a Context, &'a EventShard, &mut TaskContext<'_>, &Arc<HookSnap>, &mut Option<In>) -> Option<Result<Out, Box<Pend>>> + 'a,
     mut poll_step: impl FnMut(&mut Pend, &mut TaskContext<'_>) -> Poll<Step> + 'a,
@@ -148,7 +148,7 @@ impl EventBus {
     })
   }
   #[inline(always)]
-  pub(super) fn poll_fast_mut_async<P: 'static>(cx: &mut TaskContext<'_>, fast_ctx: AsyncFastCtx<'_>, slice: &[TypedAsyncMut<P>], mut cur: P, mut control: EventControl) -> FastMutAsyncPoll<P> {
+  fn poll_fast_mut_async<P: 'static>(cx: &mut TaskContext<'_>, fast_ctx: AsyncFastCtx<'_>, slice: &[TypedAsyncMut<P>], mut cur: P, mut control: EventControl) -> FastMutAsyncPoll<P> {
     let AsyncFastCtx { snap, shard_ep, scope, start_idx } = fast_ctx;
     let (all_unscoped, target_scope, snap_ep) = (snap.all_unscoped(), scope.0.as_slice(), snap.dispose_epoch());
     for (off, f) in slice[start_idx..].iter().enumerate() {
@@ -221,7 +221,7 @@ impl EventBus {
     )
   }
   #[inline(always)]
-  pub(super) fn poll_fast_async_seq<P: 'static>(
+  fn poll_fast_async_seq<P: 'static>(
     cx: &mut TaskContext<'_>, name: &'static str, fast_ctx: AsyncFastCtx<'_>, fast: &[TypedAsyncEmit<P>], payload: Arc<P>, mut errors: Option<Box<ErrList>>,
   ) -> Result<Result<(), AggregateError>, Box<SeqPending<P>>> {
     let AsyncFastCtx { snap, shard_ep, scope, start_idx } = fast_ctx;
@@ -363,7 +363,7 @@ impl EventBus {
       .run_async_loop::<TRACED, E, (), _, _>(entries, scope, payload, concurrency, &mut (), |_| true, |h, p, pa| async move { Self::dispatch_async::<E>(&h, p, pa).await }, |_| 0, |_, _, ()| {})
       .await
   }
-  pub(super) async fn dispatch_async_collect<E: EventKey<Mode = AsyncMode>>(h: &HookEntry, payload: Arc<E::Payload>, payload_any: AnyArc) -> Result<Option<E::Output>, CoreError> {
+  async fn dispatch_async_collect<E: EventKey<Mode = AsyncMode>>(h: &HookEntry, payload: Arc<E::Payload>, payload_any: AnyArc) -> Result<Option<E::Output>, CoreError> {
     if h.handler.wild_bits() != 0 {
       return Self::dispatch_async::<E>(h, payload, payload_any).await.map(|()| None);
     }
@@ -399,7 +399,7 @@ impl EventBus {
     (res.map(|()| ordered.into_iter().flatten().collect()), trace)
   }
   #[cold]
-  pub(super) fn emit_mut_async_slow<'a, E: EventKey<Mode = MutAsyncMode>>(&'a self, ctx: &'a Context, payload: E::Payload) -> BoxFuture<'a, Result<(E::Payload, bool), CoreError>> {
+  fn emit_mut_async_slow<'a, E: EventKey<Mode = MutAsyncMode>>(&'a self, ctx: &'a Context, payload: E::Payload) -> BoxFuture<'a, Result<(E::Payload, bool), CoreError>> {
     Box::pin(async move {
       let (scope, e) = (&ctx.inner.scope, self.merged_entries_hashed_for(const { hash_str_const(E::NAME) }, E::NAME, true));
       dispatch_traced!(self, scope, ctx.fiber().ancestor_ids(), |T| self.run_mut_async_entries::<T, E>(e.as_deref(), scope, payload).await)

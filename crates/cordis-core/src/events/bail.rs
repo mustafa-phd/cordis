@@ -80,7 +80,7 @@ macro_rules! run_bail_loop {
 }
 
 impl Context {
-  pub(super) fn run_bail_sync_entries<const TRACED: bool, E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static>(
+  fn run_bail_sync_entries<const TRACED: bool, E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static>(
     &self, entries: &[Arc<HookEntry>], payload: &E::Payload,
   ) -> (Result<Option<R>, CoreError>, Option<TraceOutput>) {
     run_bail_loop!(self, TRACED, E, R, entries, EventListenerKind::Sync, TypedSync<E::Payload, Option<R>>, payload, |f, _idx| catch_sync(E::NAME, || f(payload)))

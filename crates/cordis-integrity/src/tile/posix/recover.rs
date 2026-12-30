@@ -3,9 +3,7 @@ use crate::fs_confinement::open_dir_step;
 use std::io::ErrorKind;
 
 impl PosixTileStore {
-  pub(super) fn recover_wal_list<K: Eq + Hash, V: DeserializeOwned>(
-    &self, found: Vec<(K, PathBuf, PathBuf)>, codec: &TileCodec<V>, map: &mut FxHashMap<K, ActiveTile<V>>,
-  ) -> Result<(), IntegrityError> {
+  fn recover_wal_list<K: Eq + Hash, V: DeserializeOwned>(&self, found: Vec<(K, PathBuf, PathBuf)>, codec: &TileCodec<V>, map: &mut FxHashMap<K, ActiveTile<V>>) -> Result<(), IntegrityError> {
     for (key, pdir, wal_rel) in found {
       let Some(raw) = self.root.read_file(&wal_rel, codec.max_wal_bytes, codec.limit_kind)? else { continue };
       let (items, valid_len) = replay_wal::<V>(&raw, codec.max_rec_bytes, codec.validate_wal);

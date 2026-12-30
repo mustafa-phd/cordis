@@ -80,7 +80,7 @@ fn check_rust_wasm_target(src: &Path, penv: &BTreeMap<String, String>, target: &
     Err((true, format!("missing Rust target `{target}` in sysroot `{sysroot}`; run `rustup target add {target}`")))
   }
 }
-pub(super) fn find_executable(prog: &str, source_dir: &Path, penv: &BTreeMap<String, String>) -> Option<PathBuf> {
+fn find_executable(prog: &str, source_dir: &Path, penv: &BTreeMap<String, String>) -> Option<PathBuf> {
   let with_exe = |p: PathBuf| -> Option<PathBuf> {
     let false = p.is_file() else { return Some(p) };
     let ext = std::env::consts::EXE_SUFFIX;

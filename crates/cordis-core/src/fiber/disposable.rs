@@ -21,7 +21,7 @@ use std::{
 use tokio::sync::{Notify, oneshot};
 
 pub(super) const DEFAULT_TIMEOUT: Duration = Duration::from_millis(10_000);
-pub(super) static NEXT_EFFECT_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_EFFECT_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) static NEXT_FIBER_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) type UpdateHookFn = Arc<dyn Fn(AnyArc, AsyncNext<()>) -> BoxFuture<'static, Result<(), CoreError>> + Send + Sync>;
 
@@ -131,7 +131,7 @@ impl EffectEntry {
     }
   }
   #[inline]
-  pub(super) fn with_event_hook<R>(&self, f: impl FnOnce(&EventBus, &HookEntry) -> R) -> Option<R> {
+  fn with_event_hook<R>(&self, f: impl FnOnce(&EventBus, &HookEntry) -> R) -> Option<R> {
     if self.disposed.load(Ordering::Acquire) {
       return None;
     }

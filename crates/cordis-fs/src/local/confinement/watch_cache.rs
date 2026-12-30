@@ -4,10 +4,10 @@ const ROOT_CACHE_MAX: usize = 256;
 pub(super) const WATCH_ACTIVE: u64 = 1 << 0;
 pub(super) const WATCH_DIRTY: u64 = 1 << 1;
 pub(super) const WATCH_EVICTED: u64 = 1 << 2;
-pub(super) const WATCH_GEN_STEP: u64 = 1 << 3;
+const WATCH_GEN_STEP: u64 = 1 << 3;
 
 #[inline]
-pub(super) fn mark_watch_dirty(state: &AtomicU64) {
+fn mark_watch_dirty(state: &AtomicU64) {
   let _ = state.try_update(Ordering::AcqRel, Ordering::Acquire, |s| Some(s.wrapping_add(WATCH_GEN_STEP) | WATCH_DIRTY));
 }
 #[inline]

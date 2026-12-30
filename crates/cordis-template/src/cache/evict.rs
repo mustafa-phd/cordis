@@ -79,7 +79,7 @@ impl TemplateCache {
     }
     self.compact_unbound_order();
   }
-  pub(super) fn finish_unbound_many(&mut self, ids: impl IntoIterator<Item = TemplateId>) {
+  fn finish_unbound_many(&mut self, ids: impl IntoIterator<Item = TemplateId>) {
     let mut queued = false;
     for id in ids {
       if !self.remove_if_orphan(id) {

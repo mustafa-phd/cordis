@@ -93,7 +93,7 @@ impl WasmPluginLoader {
     let names = inject.names();
     if names.iter().all(|n| allowed.contains(n)) { inject } else { Inject::from_names(names.into_iter().filter(|n| allowed.contains(n))) }
   }
-  pub(super) fn build_component(component_name: String, inject: Inject, spec: Arc<ComponentSpec>) -> Component {
+  fn build_component(component_name: String, inject: Inject, spec: Arc<ComponentSpec>) -> Component {
     Component::from_executor(Arc::new(move |ctx, raw_config| {
       let spec = Arc::clone(&spec);
       Box::pin(async move {

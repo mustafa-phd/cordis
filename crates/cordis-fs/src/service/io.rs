@@ -1,7 +1,7 @@
 use super::*;
 
 impl Fs {
-  pub(super) async fn create_temp_entry(
+  async fn create_temp_entry(
     &self, prefix: impl Into<PathInput>, op: &str, chk: fn(SupportedOps) -> bool, trailing_slash: bool, require_exclusive: bool,
     create: impl for<'a> Fn(&'a dyn FsProvider, Url, &'a OpContext) -> BoxFuture<'a, FsResult<()>>,
   ) -> FsResult<Url> {
@@ -118,7 +118,7 @@ impl Fs {
       other => other,
     }
   }
-  pub(super) async fn run_same_mount_pair(
+  async fn run_same_mount_pair(
     &self, sm: &Mount, (from, sp): (&Url, FsPermissionSet), (to, dp): (&Url, FsPermissionSet), chk: fn(SupportedOps) -> bool, op: &str,
     f: impl for<'a> FnOnce(&'a dyn FsProvider, Url, Url, &'a OpContext) -> BoxFuture<'a, FsResult<()>>,
   ) -> FsResult<()> {

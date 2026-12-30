@@ -21,7 +21,7 @@ use tokio::{runtime::RuntimeFlavor, sync::Notify};
 pub(super) type LazyFactoryFn = dyn Fn(&Context) -> Result<AnyArc, CoreError> + Send + Sync;
 pub(super) type AsyncFactoryFn = dyn Fn(Context) -> BoxFuture<'static, Result<AnyArc, CoreError>> + Send + Sync;
 
-pub(super) type InitKey = (usize, u64);
+type InitKey = (usize, u64);
 
 tokio::task_local! {
   static ASYNC_RESOLVE_CHAIN: Vec<(InitKey, Arc<str>)>;
@@ -100,7 +100,7 @@ pub(super) struct AsyncInitCoordinator {
   state: Mutex<AsyncInitState>,
 }
 impl AsyncInitCoordinator {
-  pub(super) async fn run_once<T, Fut>(
+  async fn run_once<T, Fut>(
     &self, key: InitKey, name: &Arc<str>, provider: &Fiber, mut try_get: impl FnMut() -> Option<T>, init: impl FnOnce() -> Fut, on_ready: impl FnOnce(&T),
   ) -> Result<T, CoreError>
   where
@@ -196,7 +196,7 @@ pub(super) struct InitCoordinator {
   state: Mutex<SyncInitState>,
 }
 impl InitCoordinator {
-  pub(super) fn run_once<T>(
+  fn run_once<T>(
     &self, key: InitKey, name: &Arc<str>, provider: &Fiber, mut try_get: impl FnMut() -> Option<T>, init: impl FnOnce() -> Result<T, CoreError>, on_ready: impl FnOnce(&T),
   ) -> Result<T, CoreError> {
     if let Some(val) = try_get() {

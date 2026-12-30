@@ -1,7 +1,7 @@
 use super::*;
 
 impl Fs {
-  pub(super) fn resolve_watch_for_mount(mount: &Mount, url: &Url, policy: Option<&FsPolicy>) -> FsResult<Url> {
+  fn resolve_watch_for_mount(mount: &Mount, url: &Url, policy: Option<&FsPolicy>) -> FsResult<Url> {
     let chk = |u: &Url| ensure(policy.is_none_or(|pol| pol.permits(u, FsPermissionSet::WATCH)), || denied(url, format!("policy denied watch() for {url}")));
     chk(url)?;
     mount.require_op(|o| o.watch, "watch", url)?;
@@ -70,7 +70,7 @@ impl Fs {
       }
     }
   }
-  pub(super) fn install_watch_unregister(&self, w: &Watcher, id: u64) {
+  fn install_watch_unregister(&self, w: &Watcher, id: u64) {
     let wi = Arc::downgrade(&self.inner);
     let unreg = Box::new(move || wi.upgrade().into_iter().for_each(|i| _ = write(&i.state).watchers.remove(&id)));
     match w.set_unregister(Some(unreg)) {
@@ -79,7 +79,7 @@ impl Fs {
       Err(rejected) => rejected(),
     }
   }
-  pub(super) fn prep_watch(&self, p: impl Into<PathInput>) -> FsResult<(Url, Mount)> {
+  fn prep_watch(&self, p: impl Into<PathInput>) -> FsResult<(Url, Mount)> {
     let url = self.resolve(p)?;
     let mount = self.route_op(&url, FsPermissionSet::WATCH, |o| o.watch, "watch")?;
     Ok((url, mount))
@@ -130,7 +130,7 @@ impl Fs {
       Action::Retry(next) => Some(next),
     }
   }
-  pub(super) fn start_watcher(&self, mount: &Mount, req_url: &Url, opts: WatchOptions) -> FsResult<Arc<Watcher>> {
+  fn start_watcher(&self, mount: &Mount, req_url: &Url, opts: WatchOptions) -> FsResult<Arc<Watcher>> {
     let url = Self::resolve_watch_for_mount(mount, req_url, self.policy.as_deref())?;
     let w = Arc::new(Watcher::new(url, opts).with_policy(self.policy.clone()));
     let id = {

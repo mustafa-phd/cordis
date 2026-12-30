@@ -3,7 +3,7 @@ use cordis_integrity::fxhash::FxHashMap;
 use url::Url;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(in super::super) enum SchemeFilter {
+enum SchemeFilter {
   Any,
   Http,
   Https,
@@ -31,7 +31,7 @@ const SMALL_HOST_TABLE_CAP: usize = 16;
 
 impl SchemeFilter {
   #[inline]
-  pub(in super::super) fn from_str(s: &str) -> Option<Self> {
+  fn from_str(s: &str) -> Option<Self> {
     match s {
       "http" => Some(Self::Http),
       "https" => Some(Self::Https),

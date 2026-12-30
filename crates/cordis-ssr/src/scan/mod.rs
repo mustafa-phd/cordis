@@ -73,7 +73,7 @@ pub fn html_tag_name_len(s: &str) -> usize {
   if s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) { 1 + s.as_bytes()[1..].iter().take_while(|&&b| !is_boundary_byte(b)).count() } else { 0 }
 }
 #[inline(always)]
-pub(super) fn find_close_quote<const STOP_LT: bool>(b: &[u8], start: usize, q: u8) -> Option<usize> {
+fn find_close_quote<const STOP_LT: bool>(b: &[u8], start: usize, q: u8) -> Option<usize> {
   let rest = &b[start..];
   if STOP_LT { memchr2(b'<', q, rest).filter(|&rel| rest[rel] == q).map(|rel| start + rel) } else { memchr(q, rest).map(|r| start + r) }
 }
@@ -155,7 +155,7 @@ pub(super) fn step_tag_attr_state(st: u8, c: u8) -> u8 {
   }
 }
 #[inline]
-pub(super) fn advance_tag_state_no_eq(mut st: u8, mut seg: &[u8]) -> u8 {
+fn advance_tag_state_no_eq(mut st: u8, mut seg: &[u8]) -> u8 {
   if st == 5 {
     let Some(ws) = seg.iter().position(u8::is_ascii_whitespace) else { return 5 };
     (st, seg) = (1, &seg[ws + 1..]);

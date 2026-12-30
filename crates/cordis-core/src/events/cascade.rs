@@ -22,16 +22,16 @@ use std::{
   time::Duration,
 };
 
-pub(super) type CascadeCalled = Result<AtomicU64, Box<[AtomicBool]>>;
-pub(super) type TracedCascadeLayer<P, O> = (usize, Arc<HookEntry>, Option<TypedAsyncCascade<P, O>>);
-pub(super) type TracedCascadeFuture<'a, O> = BoxFuture<'a, (Result<O, CoreError>, Option<TraceOutput>)>;
+type CascadeCalled = Result<AtomicU64, Box<[AtomicBool]>>;
+type TracedCascadeLayer<P, O> = (usize, Arc<HookEntry>, Option<TypedAsyncCascade<P, O>>);
+type TracedCascadeFuture<'a, O> = BoxFuture<'a, (Result<O, CoreError>, Option<TraceOutput>)>;
 
 #[inline]
-pub(super) fn new_cascade_called(len: usize) -> CascadeCalled {
+fn new_cascade_called(len: usize) -> CascadeCalled {
   if len <= 64 { Ok(AtomicU64::new(0)) } else { Err((0..len).map(|_| AtomicBool::new(false)).collect()) }
 }
 #[inline]
-pub(super) fn cascade_mark_dup<O: Send + 'static>(called: &CascadeCalled, idx: usize, name: &'static str) -> Option<BoxFuture<'static, Result<O, CoreError>>> {
+fn cascade_mark_dup<O: Send + 'static>(called: &CascadeCalled, idx: usize, name: &'static str) -> Option<BoxFuture<'static, Result<O, CoreError>>> {
   let dup = idx > 0
     && match called {
       Ok(b) => (b.fetch_or(1u64 << (idx - 1), Ordering::AcqRel) & (1u64 << (idx - 1))) != 0,
@@ -40,7 +40,7 @@ pub(super) fn cascade_mark_dup<O: Send + 'static>(called: &CascadeCalled, idx: u
   dup.then(|| Box::pin(ready(Err(CoreError::custom(format!("{name} next() called multiple times"))))) as BoxFuture<'static, _>)
 }
 #[inline]
-pub(super) fn cascade_invoke_inner<O: Send + 'static, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static>(
+fn cascade_invoke_inner<O: Send + 'static, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static>(
   name: &'static str, inner_fn: Option<F>,
 ) -> BoxFuture<'static, Result<O, CoreError>> {
   inner_fn.map_or_else(
@@ -49,15 +49,8 @@ pub(super) fn cascade_invoke_inner<O: Send + 'static, F: FnOnce() -> BoxFuture<'
   )
 }
 
-pub(super) struct CascadeState<L, O, R, F>(
-  pub(super) Arc<[L]>,
-  pub(super) &'static str,
-  pub(super) R,
-  pub(super) Mutex<Option<F>>,
-  pub(super) CascadeCalled,
-  pub(super) std::marker::PhantomData<fn() -> O>,
-);
-pub(super) fn cascade_step<
+struct CascadeState<L, O, R, F>(pub(super) Arc<[L]>, pub(super) &'static str, pub(super) R, pub(super) Mutex<Option<F>>, pub(super) CascadeCalled, pub(super) std::marker::PhantomData<fn() -> O>);
+fn cascade_step<
   L: Send + Sync + 'static,
   O: Send + 'static,
   R: Fn(&L, &dyn Fn() -> AsyncNext<O>) -> Option<BoxFuture<'static, Result<O, CoreError>>> + Send + Sync + 'static,
@@ -94,7 +87,7 @@ pub(crate) fn run_cascade<
   cascade_step(Arc::new(CascadeState(layers, name, run, Mutex::new(Some(inner)), called, std::marker::PhantomData)), 0)
 }
 
-pub(super) struct FastCascadeState<P, O, F> {
+struct FastCascadeState<P, O, F> {
   pub(super) snap: Arc<HookSnap>,
   pub(super) fast: FastCascade<P, O>,
   pub(super) payload: Arc<P>,
@@ -140,7 +133,7 @@ fn fast_cascade_step_inner<P: Send + Sync + 'static, O: Send + 'static, F: FnOnc
   }
   None
 }
-pub(super) fn fast_cascade_step<P: Send + Sync + 'static, O: Send + 'static, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static>(
+fn fast_cascade_step<P: Send + Sync + 'static, O: Send + 'static, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static>(
   state: Arc<FastCascadeState<P, O, F>>, idx: usize,
 ) -> BoxFuture<'static, Result<O, CoreError>> {
   fast_cascade_step_inner(&state, idx).unwrap_or_else(|| {

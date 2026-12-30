@@ -158,7 +158,7 @@ impl ServerState {
     self.flags.has_on_response.store(!g.on_response.is_empty() || !g.on_response_sync.is_empty(), Ordering::Release);
   }
 
-  pub(super) fn remove_global_hook(&self, id: u64) {
+  fn remove_global_hook(&self, id: u64) {
     self.update_dispatch(|m, next| {
       m.global_hooks.pre_handlers.retain(|(hid, _)| *hid != id);
       m.global_hooks.middlewares.retain(|(hid, _)| *hid != id);

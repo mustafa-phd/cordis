@@ -110,7 +110,7 @@ impl DsseEnvelope {
     Ok(decoded)
   }
 
-  pub(super) fn decode_statement_bytes<P: DeserializeOwned>(payload_type: &str, payload: &[u8]) -> Result<InTotoStatement<P>, IntegrityError> {
+  fn decode_statement_bytes<P: DeserializeOwned>(payload_type: &str, payload: &[u8]) -> Result<InTotoStatement<P>, IntegrityError> {
     if payload_type != IN_TOTO_PAYLOAD_TYPE {
       return Err(ser_err(format!("unexpected DSSE payloadType {payload_type:?} (expected {IN_TOTO_PAYLOAD_TYPE:?})")));
     }

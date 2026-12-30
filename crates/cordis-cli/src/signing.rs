@@ -292,7 +292,7 @@ pub fn decrypt_secret_key_envelope(env: &EncryptedSecretKeyFileEnvelope, passphr
     cipher.decrypt(Nonce::from_slice(&env.nonce), Payload { msg: &env.ciphertext, aad: &aad }).map_err(|_| "failed to decrypt secret key envelope (wrong passphrase or corrupted key)".to_owned())?;
   Ok(Zeroizing::new(pt))
 }
-pub(crate) fn read_passphrase_from_reader(reader: impl std::io::Read) -> Result<Zeroizing<Vec<u8>>, String> {
+fn read_passphrase_from_reader(reader: impl std::io::Read) -> Result<Zeroizing<Vec<u8>>, String> {
   let mut buf = Zeroizing::new(Vec::new());
   reader.take((MAX_PASSPHRASE_BYTES + 1) as u64).read_to_end(&mut buf).map_err(|e| format!("read key passphrase: {e}"))?;
   ensure(buf.len() <= MAX_PASSPHRASE_BYTES, || format!("key passphrase exceeds maximum allowed length ({MAX_PASSPHRASE_BYTES} bytes)"))?;

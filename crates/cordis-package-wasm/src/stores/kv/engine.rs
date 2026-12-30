@@ -23,7 +23,7 @@ impl StoreBucket {
     }
     Some((entry_bytes, removed))
   }
-  pub(super) fn insert_entry(&mut self, key: &str, value: Arc<[u8]>, expires_at: Option<Instant>, compact_heap: bool) -> (u64, Option<KvEntry>, bool) {
+  fn insert_entry(&mut self, key: &str, value: Arc<[u8]>, expires_at: Option<Instant>, compact_heap: bool) -> (u64, Option<KvEntry>, bool) {
     self.insert_entry_with_version(key, value, expires_at, None, compact_heap)
   }
   pub(super) fn insert_entry_with_version(&mut self, key: &str, value: Arc<[u8]>, expires_at: Option<Instant>, explicit_version: Option<u64>, compact_heap: bool) -> (u64, Option<KvEntry>, bool) {
@@ -252,7 +252,7 @@ impl KvInner {
     let _ = self.clock_offset_ms.load(Ordering::Acquire).checked_add(ms).ok_or_else(overflow)?;
     now.get_or_insert_with(|| self.now()).checked_add(Duration::from_millis(ms)).map(Some).ok_or_else(overflow)
   }
-  pub(super) fn cas_add_bounded(atom: &AtomicUsize, delta: usize, max: usize) -> Result<(), Option<usize>> {
+  fn cas_add_bounded(atom: &AtomicUsize, delta: usize, max: usize) -> Result<(), Option<usize>> {
     let mut cur = atom.load(Ordering::Acquire);
     loop {
       let next = cur.checked_add(delta).ok_or(None)?;
@@ -298,7 +298,7 @@ impl KvInner {
     Ok(())
   }
   #[inline]
-  pub(super) fn reserve_single_put(&self, store: &str, key: &str, g: &StoreBucket, val_len: usize) -> Result<(bool, usize, usize), Result<GlobalReserveErr, String>> {
+  fn reserve_single_put(&self, store: &str, key: &str, g: &StoreBucket, val_len: usize) -> Result<(bool, usize, usize), Result<GlobalReserveErr, String>> {
     let new_bytes = key.len().checked_add(val_len).ok_or_else(|| Err("kv entry byte size overflow".to_owned()))?;
     let (old_bytes, is_new_key) = g.entries.get(key).map_or((0, true), |e| (key.len().saturating_add(e.value.len()), false));
     self.check_store_quota(store, g, 0, usize::from(is_new_key), old_bytes, new_bytes).map_err(Err)?;

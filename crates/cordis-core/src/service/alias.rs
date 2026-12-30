@@ -135,7 +135,7 @@ impl ServiceRegistryInner {
       self.watcher_count.store(w.len(), Ordering::Release);
     }
   }
-  pub(super) fn collect_dependent_aliases(&self, name: &str, realm: RealmId) -> Vec<Arc<SlotEntry>> {
+  fn collect_dependent_aliases(&self, name: &str, realm: RealmId) -> Vec<Arc<SlotEntry>> {
     if self.alias_count.load(Ordering::Acquire) == 0 {
       return Vec::new();
     }

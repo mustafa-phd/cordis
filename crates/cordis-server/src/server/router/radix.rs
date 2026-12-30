@@ -75,13 +75,13 @@ pub(super) const M_PUT: u16 = 1 << 3;
 pub(super) const M_PATCH: u16 = 1 << 4;
 pub(super) const M_DELETE: u16 = 1 << 5;
 pub(super) const M_OPTIONS: u16 = 1 << 6;
-pub(super) const M_TRACE: u16 = 1 << 7;
-pub(super) const M_CONNECT: u16 = 1 << 8;
+const M_TRACE: u16 = 1 << 7;
+const M_CONNECT: u16 = 1 << 8;
 pub(super) const M_ALL: u16 = 1 << 9;
 pub(super) const M_CUSTOM: u16 = 1 << 10;
 
 #[inline]
-pub(super) fn skip_slashes(s: &str, mut i: usize) -> usize {
+fn skip_slashes(s: &str, mut i: usize) -> usize {
   let b = s.as_bytes();
   while i < b.len() && b[i] == b'/' {
     i += 1;
@@ -99,7 +99,7 @@ pub(super) fn trim_path_slashes(path: &str) -> &str {
   }
 }
 #[inline]
-pub(super) fn next_seg(s: &str) -> Option<(&str, &str)> {
+fn next_seg(s: &str) -> Option<(&str, &str)> {
   let rest = if s.as_bytes().first() == Some(&b'/') { &s[skip_slashes(s, 1)..] } else { s };
   (!rest.is_empty()).then(|| {
     rest.as_bytes().iter().position(|&c| c == b'/').map_or((rest, ""), |i| {
@@ -396,7 +396,7 @@ impl<E: Clone> DynamicRadixNode<E> {
       || self.param.as_ref().is_some_and(|c| c.visit_exact_path(rest, cap))
   }
 }
-pub(super) fn strip_prefix_seg<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+fn strip_prefix_seg<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
   if let Some(rest) = path.strip_prefix(prefix) {
     return if rest.is_empty() { Some("") } else { rest.starts_with('/').then(|| &rest[skip_slashes(rest, 1)..]) };
   }
@@ -481,7 +481,7 @@ impl<E> CompiledNode<E> {
     cap.truncate(saved_len);
   }
   #[inline]
-  pub(super) fn visit_other_only(&self, mut path: &str, other_mask: &mut u16) {
+  fn visit_other_only(&self, mut path: &str, other_mask: &mut u16) {
     let mut node = self;
     loop {
       if (node.meta.mask & !M_ALL) == 0 {

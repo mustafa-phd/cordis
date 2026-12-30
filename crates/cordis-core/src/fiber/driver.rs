@@ -24,11 +24,11 @@ use std::{
 };
 
 impl Fiber {
-  pub(super) fn run_sync_fallback_locked(&self, complete: bool) {
+  fn run_sync_fallback_locked(&self, complete: bool) {
     let p = write(&self.inner.data).take_cleanup_parts();
     self.run_sync_fallback_cleanup(p, complete);
   }
-  pub(super) fn spawn_then_drive<F: Future<Output = ()> + Send + 'static>(&self, make: impl FnOnce(Fiber) -> F) -> bool {
+  fn spawn_then_drive<F: Future<Output = ()> + Send + 'static>(&self, make: impl FnOnce(Fiber) -> F) -> bool {
     let f = self.clone();
     self.inner.root.runtime.try_spawn_work(move || {
       let (f2, fut) = (f.clone(), make(f));
@@ -48,7 +48,7 @@ impl Fiber {
       });
     }
   }
-  pub(super) fn run_sync_fallback_cleanup(&self, (signal, tasks_cancel, mut disposables, provisions): CleanupParts, complete: bool) {
+  fn run_sync_fallback_cleanup(&self, (signal, tasks_cancel, mut disposables, provisions): CleanupParts, complete: bool) {
     if !provisions.is_empty() {
       self.detach_provisions_from_providers(&provisions);
       provisions.values().for_each(|b| _ = self.inner.root.services.unregister_binding(b, false));

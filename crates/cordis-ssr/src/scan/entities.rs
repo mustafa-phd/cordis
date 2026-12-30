@@ -44,7 +44,7 @@ pub fn decode_named_entity(ent: &[u8]) -> Option<u8> {
   })
 }
 #[inline(always)]
-pub(super) fn parse_num_entity<const HEX: bool>(rb: &[u8]) -> (usize, u32, bool) {
+fn parse_num_entity<const HEX: bool>(rb: &[u8]) -> (usize, u32, bool) {
   let (mut idx, mut val, mut overflow) = (1 + usize::from(HEX), 0u32, false);
   for &c in &rb[idx..] {
     let d = if c.wrapping_sub(b'0') < 10 {

@@ -177,7 +177,7 @@ pub(super) fn parse_for_spec<'a, S: AsRef<str>>(cmd_idx: usize, args: &'a [S]) -
   }
   Ok(p)
 }
-pub(super) fn parse_listen_addr(cmd: &str, raw: &str) -> Result<(String, u16), CliError> {
+fn parse_listen_addr(cmd: &str, raw: &str) -> Result<(String, u16), CliError> {
   let t = raw.trim();
   let (host, port_str) = if let Some(rest) = t.strip_prefix('[') {
     rest.split_once("]:").ok_or_else(|| syn(cmd, format!("invalid `--listen` address `{raw}`: expected `[host]:port`")))?
@@ -191,14 +191,14 @@ pub(super) fn parse_listen_addr(cmd: &str, raw: &str) -> Result<(String, u16), C
   let port = port_str.trim().parse::<u16>().map_err(|_| syn(cmd, format!("invalid `--listen` port `{port_str}` in `{raw}`")))?;
   Ok((host.to_owned(), port))
 }
-pub(super) fn looks_like_config_path(s: &str) -> bool {
+fn looks_like_config_path(s: &str) -> bool {
   s.contains(['/', '\\']) || s.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml"))
 }
-pub(super) fn looks_like_env_var_name(s: &str) -> bool {
+fn looks_like_env_var_name(s: &str) -> bool {
   let bytes = s.as_bytes();
   !bytes.is_empty() && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
-pub(super) fn apply_bind_overrides(cmd: &str, p: &Parsed<'_>, overrides: &mut Vec<(String, String)>) -> Result<(), CliError> {
+fn apply_bind_overrides(cmd: &str, p: &Parsed<'_>, overrides: &mut Vec<(String, String)>) -> Result<(), CliError> {
   if let Some((host, port)) = p.opt("listen").map(|raw| parse_listen_addr(cmd, raw)).transpose()? {
     overrides.extend([("server.host".to_owned(), host), ("server.port".to_owned(), port.to_string())]);
   }
@@ -270,7 +270,7 @@ fn parse_variable_file(cmd: &str, path_raw: &str, out: &mut Vec<(String, String)
     _ => Err(syn(cmd, format!("unsupported `--variable` file `{trimmed}`: expected `.json` or `.toml`"))),
   }
 }
-pub(super) fn parse_variable_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<(String, String)>) -> Result<(), CliError> {
+fn parse_variable_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<(String, String)>) -> Result<(), CliError> {
   for raw in raw_specs {
     if let Some(file_path) = raw.strip_prefix('@') {
       parse_variable_file(cmd, file_path, out)?;
@@ -296,13 +296,13 @@ pub(crate) fn normalize_wasi_guest_path(path: &str) -> String {
   let parts: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".").collect();
   if parts.is_empty() { "/".to_owned() } else { parts.join("/") }
 }
-pub(super) fn validate_log_level_directive(raw: &str) -> Result<String, String> {
+fn validate_log_level_directive(raw: &str) -> Result<String, String> {
   let trimmed = raw.trim();
   let false = matches!(trimmed, "trace" | "debug" | "info" | "warn" | "error" | "silent") else { return Ok(trimmed.to_owned()) };
   cordis_logger::LogLevelFilter::parse_strict(trimmed)?;
   Ok(if !trimmed.contains(',') && !trimmed.contains('=') { trimmed.to_ascii_lowercase() } else { trimmed.to_owned() })
 }
-pub(super) fn parse_wasi_dir_specs<'a>(cmd: &str, mut raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<WasmWasiPreopenDir>) -> Result<(), CliError> {
+fn parse_wasi_dir_specs<'a>(cmd: &str, mut raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<WasmWasiPreopenDir>) -> Result<(), CliError> {
   let Some(first) = raw_specs.next() else { return Ok(()) };
   let mut seen: cordis_integrity::FxHashSet<String> = out.iter().map(|d| normalize_wasi_guest_path(&d.guest_path)).collect();
   for raw in std::iter::once(first).chain(raw_specs) {

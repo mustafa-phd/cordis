@@ -44,7 +44,7 @@ pub(super) const DEFAULT_MAX_TRACE_DISPATCHES: usize = 4096;
 pub(super) const MAX_SYNC_EMIT_DEPTH: u16 = 64;
 pub(super) static NEXT_BUS_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
-pub(super) static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(super) const EVENT_TLS_SIZE: usize = 16;
 pub(super) static EVENT_TLS_DROP_GEN: AtomicU64 = AtomicU64::new(0);
@@ -265,9 +265,9 @@ impl TraceTimer {
   }
 }
 
-pub(super) const OPT_PREPEND_SET: u8 = 1 << 0;
-pub(super) const OPT_GLOBAL_SET: u8 = 1 << 1;
-pub(super) const OPT_PRIORITY_SET: u8 = 1 << 2;
+const OPT_PREPEND_SET: u8 = 1 << 0;
+const OPT_GLOBAL_SET: u8 = 1 << 1;
+const OPT_PRIORITY_SET: u8 = 1 << 2;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Scope(pub(super) IdPath);
