@@ -120,7 +120,7 @@ impl NativeRuntime {
     let sink_logger = logger.clone();
     let log_sink: cordis_package_wasm::WasmLogSink = Arc::new(move |plugin, level, msg| {
       use cordis_package_wasm::WasmLogLevel::*;
-      emit_wasm_log(&sink_logger, &[Error, Warn, Info, Debug, Trace], level, plugin, msg.to_owned(), Vec::new());
+      emit_wasm_log(&sink_logger, &[Error, Warn, Info, Debug, Trace], &level, plugin, msg.to_owned(), Vec::new());
     });
     #[cfg(any(feature = "http", feature = "server"))]
     let allow_loopback_http = config.allow_loopback_http;

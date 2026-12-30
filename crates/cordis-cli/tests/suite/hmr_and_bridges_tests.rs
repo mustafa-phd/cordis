@@ -1,7 +1,9 @@
+#[cfg(all(feature = "hmr", feature = "template"))]
+use crate::common::wait_watcher_ready;
 #[cfg(feature = "hmr")]
 use crate::common::{
   HmrTestClient, PluginVersion, SseBodyStream, allow_unsigned_wasm_loader as test_loader, build_trapping_init_plugin_wasm, extract_body_bytes, next_hmr_event, next_sse_chunk, setup_local_fs,
-  strict_wasm_loader, wait_watcher_ready, write_signed_wasm,
+  strict_wasm_loader, write_signed_wasm,
 };
 use crate::common::{TestProject, assert_err_contains, build_static_plugin_wasm, cfg_val, md as mkd, no_env_opts, ps, wr};
 #[cfg(any(feature = "json", feature = "template", all(feature = "hmr", feature = "builder")))]
@@ -3088,3 +3090,18 @@ crate::common::mt_test!(wait_watchers_ready_awaits_local_fs_template_watchers_an
   assert_eq!(hmr2.active_watchers().len(), 1);
   hmr2.dispose();
 });
+
+#[cfg(feature = "hmr")]
+#[test]
+fn sidecar_manifest_wasm_name_handles_non_ascii_without_panicking() {
+  assert_eq!(WasmHmr::sidecar_manifest_wasm_name("🦀.postcard"), None);
+  assert_eq!(WasmHmr::sidecar_manifest_wasm_name("ééééééééé"), None);
+  assert_eq!(WasmHmr::sidecar_manifest_wasm_name("🦀"), None);
+  assert_eq!(WasmHmr::sidecar_manifest_wasm_name(""), None);
+  assert_eq!(WasmHmr::sidecar_manifest_wasm_name("日本語.manifest.postcard"), Some("日本語.wasm".into()));
+  assert_eq!(WasmHmr::sidecar_manifest_wasm_name("αβγ.wasm.postcard"), Some("αβγ.wasm".into()));
+  assert_eq!(WasmHmr::sidecar_manifest_wasm_name("🦀.WASM.POSTCARD"), Some("🦀.WASM".into()));
+  assert_eq!(WasmHmr::sidecar_manifest_wasm_name("🦀.MANIFEST.POSTCARD"), Some("🦀.wasm".into()));
+  assert_eq!(WasmHmr::sidecar_manifest_wasm_name("plugin.manifest.json"), None);
+  assert_eq!(WasmHmr::sidecar_manifest_wasm_name(".manifest.postcard"), None);
+}

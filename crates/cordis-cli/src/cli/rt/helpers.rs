@@ -21,7 +21,7 @@ fn pathext_entries() -> Vec<String> {
   raw.split(';').map(str::trim).filter(|e| !e.is_empty()).map(str::to_ascii_lowercase).collect()
 }
 pub fn find_external_subcommand_in_path(name: &str, path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
-  if !is_valid_external_subcommand_name(name) {
+  if !is_valid_external_subcommand_name(name) || cmd_index(name).is_some() {
     return None;
   }
   let path_env = path_env?;
@@ -196,7 +196,10 @@ fn looks_like_config_path(s: &str) -> bool {
 }
 fn looks_like_env_var_name(s: &str) -> bool {
   let bytes = s.as_bytes();
-  !bytes.is_empty() && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+  !bytes.is_empty()
+    && (bytes[0].is_ascii_uppercase() || bytes[0] == b'_')
+    && bytes.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+    && bytes.iter().any(u8::is_ascii_uppercase)
 }
 fn apply_bind_overrides(cmd: &str, p: &Parsed<'_>, overrides: &mut Vec<(String, String)>) -> Result<(), CliError> {
   if let Some((host, port)) = p.opt("listen").map(|raw| parse_listen_addr(cmd, raw)).transpose()? {

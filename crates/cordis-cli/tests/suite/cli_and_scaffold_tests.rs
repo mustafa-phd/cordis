@@ -188,8 +188,9 @@ fn parse_args_core_commands_aliases_flags_rotation_and_clustering() {
   assert!(
     matches!(parse(&["build", "app.yml", "-p", "alpha", "--plugin", "beta", "--plugin=gamma", "--json"]).unwrap(), CliAction::Build(o) if o.path == "app.yml" && o.plugins == vec!["alpha", "beta", "gamma"] && o.json)
   );
-  for bad in [&["build", "--world", "plugin-with-schema"][..], &["build", "-j", "0"], &["run", "--wasm", "bad.node"]] {
-    assert!(parse(bad).is_err(), "expected err for {bad:?}");
+  for (bad, needle) in [(&["build", "--world", "plugin-with-schema"][..], "world"), (&["build", "-j", "0"], "jobs"), (&["run", "--wasm", "bad.node"], "WASM")] {
+    let err = parse(bad).unwrap_err().to_string();
+    assert!(err.to_ascii_lowercase().contains(&needle.to_ascii_lowercase()), "expected {needle:?} for {bad:?}, got: {err}");
   }
   for (sub, spec, exp) in [
     ("run", "none", "none"),
@@ -283,7 +284,7 @@ fn parse_args_core_commands_aliases_flags_rotation_and_clustering() {
   assert!(matches!(parse(&["new", "--", "-yt"]).unwrap(), CliAction::New(o) if o.project.as_deref() == Some("-yt") && !o.yes && o.template.is_none()));
   let bc = parse(&["new", "demo", "-yt", "wasm-plugn"]).unwrap_err().to_string();
   assert!(bc.contains("rust-app, wasm-plugin") && bc.contains("Did you mean 'wasm-plugin'?"));
-  assert!(parse(&["new", "demo", "-yt"]).is_err());
+  assert!(parse(&["new", "demo", "-yt"]).unwrap_err().to_string().contains("requires a value"));
   for bad in [&["new", "demo", "-yz"][..], &["new", "demo", "-zy"], &["-qz"], &["new", "demo", "-yé"]] {
     assert!(parse(bad).unwrap_err().to_string().contains("unknown option"));
   }
@@ -1221,7 +1222,9 @@ fn runtime_without_json_rejects_json_output_and_flags() {
     bindings: Default::default(),
     trace_id: None,
     span_id: None,
+    parent_span_id: None,
     trace_flags: 0,
+    tracestate: None,
     span_name: None,
   };
   assert!(cordis_logger::encode_record(cordis_logger::FormatOptions { format: OutputFormat::Json, ..Default::default() }, &msg).unwrap_err().contains("json"));
@@ -1978,4 +1981,81 @@ COMP_WORDS=(cordis help ""); COMP_CWORD=2; COMPREPLY=(); _cordis_completions
   assert!(stdout.contains("MODE_SPLIT_CUR_EQ:") && stdout.contains("=production"), "stdout:\n{stdout}");
   assert!(stdout.contains("PLUGIN:valid-plugin"), "stdout:\n{stdout}");
   assert!(stdout.contains("MODE:production"), "stdout:\n{stdout}");
+}
+
+#[test]
+fn security_boundary_helpers_external_subcommands_wasi_dirs_and_ipc_socket() {
+  use cordis_cli::{bind_unix_listener, find_external_subcommand_in_path, is_dangerous_env_key, is_valid_external_subcommand_name, list_external_subcommands_in_path, parse_wasi_dir_spec};
+  // 1. External subcommand name validation & PATH discovery boundaries
+  for ok in ["deploy", "my-tool", "tool_2"] {
+    assert!(is_valid_external_subcommand_name(ok), "{ok}");
+  }
+  for bad in ["", "../evil", "a/b", "a\\b", ".hidden", "has space", "bad\0nul"] {
+    assert!(!is_valid_external_subcommand_name(bad), "should reject {bad:?}");
+  }
+  let dir = TestProject::new("sec-boundaries");
+  let bin_dir = dir.create_dir("bin");
+  let non_exec = dir.write_file("bin/cordis-nonexec", "#!/bin/sh\necho no\n");
+  let valid_exec = dir.write_file("bin/cordis-custom-tool", "#!/bin/sh\necho ok\n");
+  let builtin_shadow = dir.write_file("bin/cordis-run", "#!/bin/sh\necho shadow\n");
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::set_permissions(&valid_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&builtin_shadow, std::fs::Permissions::from_mode(0o755)).unwrap();
+  }
+  let path_env = bin_dir.as_os_str();
+  assert_eq!(find_external_subcommand_in_path("custom-tool", Some(path_env)), Some(valid_exec.clone()));
+  assert_eq!(find_external_subcommand_in_path("../escape", Some(path_env)), None);
+  assert_eq!(find_external_subcommand_in_path("run", Some(path_env)), None, "built-in subcommands must not be shadowed");
+  #[cfg(unix)]
+  assert_eq!(find_external_subcommand_in_path("nonexec", Some(path_env)), None, "non-executable file must be ignored");
+  let listed = list_external_subcommands_in_path(Some(path_env));
+  assert!(listed.contains(&"custom-tool".to_owned()) && !listed.contains(&"run".to_owned()));
+  #[cfg(unix)]
+  assert!(!listed.contains(&"nonexec".to_owned()));
+
+  // 2. Template relative path validation boundaries
+  assert!(validate_template_rel_path("src/main.rs").is_ok());
+  for bad in ["", "../escape.rs", "/etc/passwd", ".git/config", "a\\b.rs", "bad\0name.rs"] {
+    assert!(validate_template_rel_path(bad).unwrap_err().contains("unsafe template path"), "bad={bad:?}");
+  }
+
+  // 3. Dangerous env key filter boundaries
+  for dangerous in ["LD_PRELOAD", "PATH", "DYLD_INSERT_LIBRARIES", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "A=B", "BAD\0KEY", "  "] {
+    assert!(is_dangerous_env_key(dangerous), "expected dangerous: {dangerous:?}");
+  }
+  for safe in ["APP_PORT", "DATABASE_URL", "CORDIS_MODE"] {
+    assert!(!is_dangerous_env_key(safe), "expected safe: {safe:?}");
+  }
+
+  // 4. WASI preopen dir spec parsing boundaries
+  assert_eq!(parse_wasi_dir_spec("./data::/data:ro").unwrap(), cordis_package_wasm::WasmWasiPreopenDir::read_only("./data", "/data"));
+  assert_eq!(parse_wasi_dir_spec("./work::/work:rw").unwrap(), cordis_package_wasm::WasmWasiPreopenDir::read_write("./work", "/work"));
+  for bad in ["", "::/guest", "./host::", "./host::/guest:badmode", "./host::/a::/b", "./host\0::/guest"] {
+    assert!(!parse_wasi_dir_spec(bad).unwrap_err().is_empty(), "expected err for {bad:?}");
+  }
+
+  // 5. Unix IPC socket bind safety: refuses existing regular file and active in-use socket, enforces 0o600
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let regular = dir.write_file("precious.txt", "do-not-delete");
+    let err = bind_unix_listener(&regular).unwrap_err().to_string();
+    assert!(err.contains("not a socket") || err.contains("not a unix socket"), "unexpected err: {err}");
+    assert_eq!(rd(&regular), "do-not-delete", "bind_unix_listener must never unlink a non-socket file");
+
+    let sock_path = dir.path().join("sup.sock");
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+      let listener = bind_unix_listener(&sock_path).unwrap();
+      let mode = std::fs::symlink_metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+      assert_eq!(mode, 0o600, "IPC socket must be bound with 0o600 permissions");
+      let in_use_err = bind_unix_listener(&sock_path).unwrap_err().to_string();
+      assert!(in_use_err.contains("already in use") || in_use_err.contains("Address already in use") || in_use_err.contains("active"), "unexpected err: {in_use_err}");
+      drop(listener);
+      let _ = std::fs::remove_file(&sock_path);
+    });
+  }
 }

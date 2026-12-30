@@ -484,7 +484,7 @@ pub fn parse_decl_wasi_http_routes(decl: &ConfigValue) -> Result<Vec<Declarative
           t.split_once(char::is_whitespace).map_or(("GET".to_owned(), t.to_owned(), 0), |(m, p)| (m.trim().to_owned(), p.trim().to_owned(), 0))
         }
         RawRoute::Obj { method, path, max_body_bytes } => {
-          (method.as_deref().map(str::trim).filter(|m| !m.is_empty()).unwrap_or("GET").to_owned(), path.as_deref().map(str::trim).unwrap_or_default().to_owned(), max_body_bytes.unwrap_or(0))
+          (method.as_deref().map(str::trim).filter(|m| !m.is_empty()).unwrap_or("GET").to_owned(), path.as_deref().map_or_default(str::trim).to_owned(), max_body_bytes.unwrap_or(0))
         }
       };
       let method = canonical_http_method(&method_raw).ok_or_else(|| cerr(format!("WASI_HTTP_ROUTE_INVALID: unsupported HTTP method `{method_raw}`")))?;

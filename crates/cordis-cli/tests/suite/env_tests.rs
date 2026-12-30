@@ -1514,3 +1514,30 @@ fn env_expander_exceeding_memo_cap_preserves_expanded_values() {
   let loaded = load_default(&MemReader::from_files(&[(".env", &dotenv)]), &BTreeMap::new()).unwrap();
   assert_eq!((loaded.env.get("K_0"), loaded.env.get("K_4094"), loaded.env.get("REF_1"), loaded.env.get("TARGET")), (Some("v_0"), Some("v_4094"), Some("first"), Some("first_second")));
 }
+#[test]
+fn case_insensitive_env_mode_matches_windows_process_env_precedence() {
+  let reader = MemReader::from_files(&[(".env", "foo=from_dotenv\nBAR=${foo}_suffix\nAPP_ITEM=from_file\n"), (".env.production", "PROD_ONLY=yes\nFOO=from_prod\n")]);
+  let penv = bmap(&[("FOO", "from_proc"), ("cordis_env", "production"), ("app_item", "from_proc_app")]);
+  let loaded = cordis_cli::load_env_with_config_case_sensitivity(&reader, &penv, &EnvConfig::default(), true).unwrap();
+
+  // `cordis_env=production` resolves `.env.production` case-insensitively
+  assert_eq!(loaded.env.get("PROD_ONLY"), Some("yes"));
+  // Process env `FOO` takes precedence over `.env` `foo` and `.env.production` `FOO` without duplicating keys
+  assert_eq!(loaded.env.get("FOO"), Some("from_proc"));
+  assert!(loaded.env.get("foo").is_none(), "case-insensitive merge must not duplicate differently-cased keys");
+  assert_eq!(loaded.sources.get("FOO"), Some(&EnvValueSource::ProcessEnv));
+  // `${foo}` expansion resolves against case-insensitively matched process_env `FOO`
+  assert_eq!(loaded.env.get("BAR"), Some("from_proc_suffix"));
+  // `app_item` in process_env overrides `APP_ITEM` from `.env`
+  assert_eq!(loaded.env.get("app_item"), Some("from_proc_app"));
+  assert!(loaded.env.get("APP_ITEM").is_none());
+
+  // Direct expand_env_with_case_sensitivity check
+  let expanded = cordis_cli::expand_env_with_case_sensitivity(&pairs(&[("foo", "dotenv_val"), ("REF", "$FOO:${foo}")]), &bmap(&[("FOO", "proc_val")]), true);
+  assert_eq!(expanded.get("REF").map(String::as_str), Some("proc_val:proc_val"));
+
+  // Case-insensitive env_prefix filtering
+  let prefixed = cordis_cli::load_env_with_config_case_sensitivity(&reader, &penv, &EnvConfig { env_prefix: vec!["APP_".into()], ..EnvConfig::default() }, true).unwrap();
+  assert_eq!(prefixed.env.get("app_item"), Some("from_proc_app"));
+  assert!(prefixed.env.get("BAR").is_none());
+}

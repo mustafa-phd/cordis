@@ -127,11 +127,10 @@ impl Serialize for ConfigValueJson<'_> {
   fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
     use ConfigValue as V;
     match self.0 {
-      V::Null => s.serialize_unit(),
       V::Bool(b) => s.serialize_bool(*b),
       V::Int(i) => s.serialize_i64(*i),
       V::Float(f) if f.is_finite() => s.serialize_f64(*f),
-      V::Float(_) => s.serialize_unit(),
+      V::Null | V::Float(_) => s.serialize_unit(),
       V::String(st) => s.serialize_str(st),
       V::Array(items) => {
         let mut seq = s.serialize_seq(Some(items.len()))?;

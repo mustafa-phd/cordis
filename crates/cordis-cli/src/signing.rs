@@ -14,7 +14,7 @@ use cordis_package_wasm::{
   WasmHostError, WasmPluginManifest, encode_wasm_envelope, find_forbidden_native_extension, is_wasm_path, sign_wasm_artifact, validate_wasm_component_header, wasm_signature_sidecar_path,
 };
 use serde::{Deserialize, Serialize};
-use std::io::Read as _;
+use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -292,6 +292,82 @@ pub fn decrypt_secret_key_envelope(env: &EncryptedSecretKeyFileEnvelope, passphr
     cipher.decrypt(Nonce::from_slice(&env.nonce), Payload { msg: &env.ciphertext, aad: &aad }).map_err(|_| "failed to decrypt secret key envelope (wrong passphrase or corrupted key)".to_owned())?;
   Ok(Zeroizing::new(pt))
 }
+fn is_interactive_tty() -> bool {
+  std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+#[cfg(unix)]
+struct SttyEchoGuard {
+  saved_mode: Option<String>,
+}
+#[cfg(unix)]
+impl SttyEchoGuard {
+  fn disable_echo() -> Result<Self, String> {
+    let saved_mode = std::process::Command::new("stty")
+      .arg("-g")
+      .stdin(std::process::Stdio::inherit())
+      .stderr(std::process::Stdio::null())
+      .output()
+      .ok()
+      .filter(|o| o.status.success())
+      .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+      .filter(|s| !s.is_empty());
+    let status = std::process::Command::new("stty")
+      .arg("-echo")
+      .stdin(std::process::Stdio::inherit())
+      .stdout(std::process::Stdio::null())
+      .stderr(std::process::Stdio::null())
+      .status()
+      .map_err(|e| format!("failed to disable terminal echo via `stty`: {e}"))?;
+    ensure(status.success(), || "failed to disable terminal echo via `stty`".to_owned())?;
+    Ok(Self { saved_mode })
+  }
+}
+#[cfg(unix)]
+impl Drop for SttyEchoGuard {
+  fn drop(&mut self) {
+    let mut cmd = std::process::Command::new("stty");
+    if let Some(ref mode) = self.saved_mode {
+      cmd.arg(mode);
+    } else {
+      cmd.arg("echo");
+    }
+    let _ = cmd.stdin(std::process::Stdio::inherit()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+  }
+}
+fn read_passphrase_line_from_reader(reader: impl std::io::BufRead) -> Result<Zeroizing<Vec<u8>>, String> {
+  let mut buf = Zeroizing::new(Vec::new());
+  reader.take((MAX_PASSPHRASE_BYTES + 2) as u64).read_until(b'\n', &mut buf).map_err(|e| format!("read key passphrase: {e}"))?;
+  while matches!(buf.last(), Some(b'\n' | b'\r')) {
+    buf.pop();
+  }
+  ensure(buf.len() <= MAX_PASSPHRASE_BYTES, || format!("key passphrase exceeds maximum allowed length ({MAX_PASSPHRASE_BYTES} bytes)"))?;
+  ensure(!buf.is_empty(), || "key passphrase cannot be empty".to_owned())?;
+  Ok(buf)
+}
+fn prompt_passphrase_tty_line(prompt: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+  #[cfg(unix)]
+  {
+    let mut stderr = std::io::stderr().lock();
+    stderr.write_all(prompt.as_bytes()).map_err(|e| format!("write passphrase prompt: {e}"))?;
+    stderr.flush().map_err(|e| format!("flush passphrase prompt: {e}"))?;
+    let _guard = SttyEchoGuard::disable_echo()?;
+    let res = read_passphrase_line_from_reader(std::io::stdin().lock());
+    let _ = stderr.write_all(b"\n");
+    let _ = stderr.flush();
+    res
+  }
+  #[cfg(not(unix))]
+  {
+    let _ = prompt;
+    Err(format!("interactive hidden passphrase prompt is unsupported on this platform; provide passphrase via {DEFAULT_KEY_PASSWORD_ENV} or `--password-stdin`"))
+  }
+}
+fn prompt_passphrase_tty_confirmed() -> Result<Zeroizing<Vec<u8>>, String> {
+  let first = prompt_passphrase_tty_line("Enter key passphrase: ")?;
+  let second = prompt_passphrase_tty_line("Confirm key passphrase: ")?;
+  ensure(first.as_slice() == second.as_slice(), || "key passphrases do not match".to_owned())?;
+  Ok(first)
+}
 fn read_passphrase_from_reader(reader: impl std::io::Read) -> Result<Zeroizing<Vec<u8>>, String> {
   let mut buf = Zeroizing::new(Vec::new());
   reader.take((MAX_PASSPHRASE_BYTES + 1) as u64).read_to_end(&mut buf).map_err(|e| format!("read key passphrase: {e}"))?;
@@ -416,11 +492,17 @@ pub fn load_secret_key_from_source(source: &SecretKeySource, passphrase: Option<
 pub fn load_secret_key_with_password_stdin(source: &SecretKeySource, password_stdin: bool) -> Result<MlDsa65SecretKey, String> {
   ensure(!(matches!(source, SecretKeySource::Stdin) && password_stdin), || "cannot read both secret key (`--key -`) and passphrase (`--password-stdin`) from stdin".to_owned())?;
   let pw = resolve_passphrase(password_stdin, None)?;
-  load_secret_key_from_source(source, pw.as_deref().map(Vec::as_slice))
+  match load_secret_key_from_source(source, pw.as_deref().map(Vec::as_slice)) {
+    Ok(sk) => Ok(sk),
+    Err(err) if pw.is_none() && !password_stdin && !matches!(source, SecretKeySource::Stdin) && err.contains("is encrypted") && is_interactive_tty() => {
+      let tty_pw = prompt_passphrase_tty_line("Enter key passphrase: ")?;
+      load_secret_key_from_source(source, Some(tty_pw.as_slice()))
+    }
+    Err(err) => Err(err),
+  }
 }
 pub fn load_secret_key(p: &Path) -> Result<MlDsa65SecretKey, String> {
-  let pw = resolve_passphrase(false, None)?;
-  load_secret_key_from_source(&SecretKeySource::File(p.to_path_buf()), pw.as_deref().map(Vec::as_slice))
+  load_secret_key_with_password_stdin(&SecretKeySource::File(p.to_path_buf()), false)
 }
 pub async fn load_secret_key_async(p: &Path) -> Result<MlDsa65SecretKey, String> {
   let owned = p.to_path_buf();
@@ -535,7 +617,13 @@ pub fn load_trust_store_from_paths_with_fallback(paths: &[String], primary_base:
 pub fn run_keygen(o: &KeygenOptions) -> Result<KeygenOutput, String> {
   let pw = if o.encrypt || o.password_stdin {
     let resolved = resolve_passphrase(o.password_stdin, None)?;
-    Some(resolved.ok_or_else(|| format!("`--encrypt` requires a passphrase via {DEFAULT_KEY_PASSWORD_ENV} or `--password-stdin`"))?)
+    if let Some(pw) = resolved {
+      Some(pw)
+    } else if !o.password_stdin && is_interactive_tty() {
+      Some(prompt_passphrase_tty_confirmed()?)
+    } else {
+      return Err(format!("`--encrypt` requires a passphrase via {DEFAULT_KEY_PASSWORD_ENV} or `--password-stdin`"));
+    }
   } else {
     None
   };
