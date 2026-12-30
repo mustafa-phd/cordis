@@ -4,7 +4,7 @@ use crate::{
   reflect::{Inject, RealmId, declared_provisions, downcast_cfg, empty_inject},
   service::{Service, ServiceBinding},
   utils::{
-    AnyArc, CoreError, FastMap, FastSet, RealmMap, SingleOrMap, into_any_arc,
+    AnyArc, CachePadded, CoreError, EffectLabel, FastMap, FastSet, RealmMap, SingleOrMap, into_any_arc,
     lock::{lock, read, write},
     unit_arc,
   },
@@ -111,6 +111,7 @@ impl CycleDfs<'_> {
 
 pub trait Plugin: Send + Sync + 'static {
   const NAME: &'static str;
+  const IS_ASYNC: bool = false;
   type Config: Any + Send + Sync + 'static;
   fn inject(&self) -> Inject {
     Inject::empty()
@@ -129,7 +130,7 @@ pub trait Plugin: Send + Sync + 'static {
 #[derive(Clone)]
 pub struct Component {
   id: u64,
-  name: Option<Arc<str>>,
+  name: Option<EffectLabel>,
   inject: Inject,
   provide: Vec<String>,
   executor: ComponentExecutor,
@@ -156,7 +157,9 @@ impl Component {
   }
   pub fn from_plugin<P: Plugin>(plugin: P) -> Self {
     let (inject, provide, plugin) = (plugin.inject(), plugin.provide(), Arc::new(plugin));
-    Self::with_config_async::<P::Config, _>(move |ctx, cfg| plugin.apply_async(ctx, cfg)).with_name(P::NAME).with_inject(inject).with_provide(provide)
+    let comp =
+      if P::IS_ASYNC { Self::with_config_async::<P::Config, _>(move |ctx, cfg| plugin.apply_async(ctx, cfg)) } else { Self::with_config::<P::Config, _>(move |ctx, cfg| plugin.apply(ctx, cfg)) };
+    comp.with_static_name(P::NAME).with_inject(inject).with_provide(provide)
   }
   pub fn id(&self) -> u64 {
     self.id
@@ -167,8 +170,12 @@ impl Component {
   pub fn provide_deps(&self) -> &[String] {
     &self.provide
   }
-  pub fn with_name(mut self, name: impl Into<String>) -> Self {
-    self.name = Some(Arc::from(name.into()));
+  pub fn with_static_name(mut self, name: &'static str) -> Self {
+    self.name = Some(EffectLabel::Borrowed(name));
+    self
+  }
+  pub fn with_name(mut self, name: impl AsRef<str>) -> Self {
+    self.name = Some(EffectLabel::Shared(Arc::from(name.as_ref())));
     self
   }
   pub fn with_inject(mut self, inject: impl Into<Inject>) -> Self {
@@ -205,14 +212,14 @@ use impl_inject_forwarders;
 
 pub(super) struct ComponentRuntime {
   pub(super) id: u64,
-  pub(super) name: Option<Arc<str>>,
+  pub(super) name: Option<EffectLabel>,
   pub(super) provide: Vec<String>,
   pub(super) executor: ComponentExecutor,
   fiber_count: AtomicUsize,
   fibers: Mutex<SingleOrMap<u64, Fiber>>,
 }
 impl ComponentRuntime {
-  fn new(id: u64, name: Option<Arc<str>>, provide: Vec<String>, executor: ComponentExecutor) -> Arc<Self> {
+  fn new(id: u64, name: Option<EffectLabel>, provide: Vec<String>, executor: ComponentExecutor) -> Arc<Self> {
     Arc::new(Self { id, name, provide, executor, fiber_count: AtomicUsize::new(0), fibers: Mutex::new(SingleOrMap::Empty) })
   }
   #[inline]
@@ -244,18 +251,35 @@ struct AliasTable {
 }
 
 const RUNTIME_SHARDS: usize = 16;
+type RuntimeShard = CachePadded<RwLock<FastMap<u64, Arc<ComponentRuntime>>>>;
 
 #[derive(Default)]
 pub(super) struct ComponentRegistryInner {
-  runtimes: [RwLock<FastMap<u64, Arc<ComponentRuntime>>>; RUNTIME_SHARDS],
+  runtimes: [RuntimeShard; RUNTIME_SHARDS],
   alias_count: AtomicUsize,
   aliases: RwLock<AliasTable>,
   providers: RwLock<ProviderIndex>,
 }
 impl ComponentRegistryInner {
   #[inline(always)]
+  fn shard_index(id: u64) -> usize {
+    (id as usize) & (RUNTIME_SHARDS - 1)
+  }
+  #[inline(always)]
   fn runtime_shard(&self, id: u64) -> &RwLock<FastMap<u64, Arc<ComponentRuntime>>> {
-    &self.runtimes[(id as usize) & (RUNTIME_SHARDS - 1)]
+    &self.runtimes[Self::shard_index(id)]
+  }
+  pub(crate) fn all_fibers(&self, root_fiber: &Fiber) -> Vec<Fiber> {
+    let mut out = vec![root_fiber.clone()];
+    for shard in &self.runtimes {
+      let rts: Vec<Arc<ComponentRuntime>> = read(shard).values().cloned().collect();
+      for rt in rts {
+        out.extend(rt.fibers());
+      }
+    }
+    out.sort_unstable_by_key(Fiber::id);
+    out.dedup_by_key(|f| f.id());
+    out
   }
   pub(super) fn add_provider(&self, fiber: &Fiber, service: &str) {
     write(&self.providers).add(fiber, service);
@@ -359,47 +383,61 @@ impl Context {
     }
     comps.check_cycles(&replaced_ids, &overrides, &overlay)?;
     let (same_id, mk_rt) = (old_id == new_comp.id, |c: &Component| ComponentRuntime::new(c.id, c.name.clone(), c.provide.clone(), c.executor.clone()));
+    let (old_si, new_si) = (ComponentRegistryInner::shard_index(old_id), ComponentRegistryInner::shard_index(new_comp.id));
     let (rts_pair, _dropped) = {
-      let mut a = write(&comps.aliases);
-      let dropped = if same_id {
-        (a.targets.insert(old_id, new_comp.clone()), None)
-      } else {
-        let d = a.targets.remove(&old_id);
-        if let Some(p) = a.ids.remove(&new_comp.id)
-          && a.rev.get_mut(&p).is_some_and(|l| {
-            l.retain(|&x| x != new_comp.id);
-            l.is_empty()
-          })
-        {
-          a.rev.remove(&p);
-        }
-        let mut moved = a.rev.remove(&old_id).unwrap_or_default();
-        moved.retain(|&k| {
-          k != new_comp.id && {
-            a.ids.insert(k, new_comp.id);
-            true
+      let apply_replace = |old_map: &mut FastMap<u64, Arc<ComponentRuntime>>, new_map: Option<&mut FastMap<u64, Arc<ComponentRuntime>>>| {
+        let mut a = write(&comps.aliases);
+        let dropped = if same_id {
+          (a.targets.insert(old_id, new_comp.clone()), None)
+        } else {
+          let d = a.targets.remove(&old_id);
+          if let Some(p) = a.ids.remove(&new_comp.id)
+            && a.rev.get_mut(&p).is_some_and(|l| {
+              l.retain(|&x| x != new_comp.id);
+              l.is_empty()
+            })
+          {
+            a.rev.remove(&p);
           }
-        });
-        a.ids.insert(old_id, new_comp.id);
-        moved.push(old_id);
-        a.rev.entry(new_comp.id).or_default().extend(moved);
-        (d, a.targets.insert(new_comp.id, new_comp.clone()))
+          let mut moved = a.rev.remove(&old_id).unwrap_or_default();
+          moved.retain(|&k| {
+            k != new_comp.id && {
+              a.ids.insert(k, new_comp.id);
+              true
+            }
+          });
+          a.ids.insert(old_id, new_comp.id);
+          moved.push(old_id);
+          a.rev.entry(new_comp.id).or_default().extend(moved);
+          (d, a.targets.insert(new_comp.id, new_comp.clone()))
+        };
+        comps.alias_count.store(a.targets.len(), Ordering::Release);
+        let rts_pair = if same_id {
+          old_map.get_mut(&old_id).map(|slot| {
+            let fresh = mk_rt(&new_comp);
+            (std::mem::replace(slot, Arc::clone(&fresh)), fresh)
+          })
+        } else {
+          let old_rt = old_map.get(&old_id).cloned().filter(|rt| !rt.is_empty());
+          old_rt.map(|old_rt| {
+            let dst = new_map.unwrap_or(old_map);
+            let new_rt = Arc::clone(dst.entry(new_comp.id).or_insert_with(|| mk_rt(&new_comp)));
+            (old_rt, new_rt)
+          })
+        };
+        drop(a);
+        (rts_pair, dropped)
       };
-      comps.alias_count.store(a.targets.len(), Ordering::Release);
-      let rts_pair = if same_id {
-        write(comps.runtime_shard(old_id)).get_mut(&old_id).map(|slot| {
-          let fresh = mk_rt(&new_comp);
-          (std::mem::replace(slot, Arc::clone(&fresh)), fresh)
-        })
+      if old_si == new_si {
+        let mut s = write(&comps.runtimes[old_si]);
+        apply_replace(&mut s, None)
+      } else if old_si < new_si {
+        let (mut s1, mut s2) = (write(&comps.runtimes[old_si]), write(&comps.runtimes[new_si]));
+        apply_replace(&mut s1, Some(&mut s2))
       } else {
-        let old_rt = read(comps.runtime_shard(old_id)).get(&old_id).cloned().filter(|rt| !rt.is_empty());
-        old_rt.map(|old_rt| {
-          let new_rt = Arc::clone(write(comps.runtime_shard(new_comp.id)).entry(new_comp.id).or_insert_with(|| mk_rt(&new_comp)));
-          (old_rt, new_rt)
-        })
-      };
-      drop(a);
-      (rts_pair, dropped)
+        let (mut s1, mut s2) = (write(&comps.runtimes[new_si]), write(&comps.runtimes[old_si]));
+        apply_replace(&mut s2, Some(&mut s1))
+      }
     };
     let Some((old_rt, new_rt)) = rts_pair else {
       return Ok(Vec::new());
@@ -428,7 +466,11 @@ impl Context {
       comps.detect_cycle_for(0, &name, self, &component.inject, &declared_provisions(self, &component.provide))?;
     }
     let Component { id, name, inject: comp_inject, provide, executor } = component;
-    let runtime = Arc::clone(write(comps.runtime_shard(id)).entry(id).or_insert_with(|| ComponentRuntime::new(id, name, provide, executor)));
+    let runtime = if let Some(rt) = read(comps.runtime_shard(id)).get(&id).cloned() {
+      rt
+    } else {
+      Arc::clone(write(comps.runtime_shard(id)).entry(id).or_insert_with(|| ComponentRuntime::new(id, name, provide, executor)))
+    };
     let (has_inject, inject) = (!comp_inject.is_empty(), if !comp_inject.is_empty() { Arc::new(comp_inject) } else { empty_inject() });
     let fast_loading = !has_inject;
     let fast_args = fast_loading.then(|| (Arc::clone(&config), Arc::clone(&runtime)));

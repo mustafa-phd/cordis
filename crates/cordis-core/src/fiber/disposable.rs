@@ -13,7 +13,7 @@ use futures_util::future::BoxFuture;
 use std::{
   future::Future,
   sync::{
-    Arc, LazyLock, Mutex, OnceLock, Weak,
+    Arc, Mutex, OnceLock, Weak,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
   },
   time::Duration,
@@ -23,7 +23,6 @@ use tokio::sync::{Notify, oneshot};
 pub(super) const DEFAULT_TIMEOUT: Duration = Duration::from_millis(10_000);
 pub(super) static NEXT_EFFECT_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) static NEXT_FIBER_ID: AtomicU64 = AtomicU64::new(1);
-pub(super) static ROOT_NAME: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("root"));
 pub(super) type UpdateHookFn = Arc<dyn Fn(AnyArc, AsyncNext<()>) -> BoxFuture<'static, Result<(), CoreError>> + Send + Sync>;
 
 thread_local! { static LOCAL_APPLY_STACK: std::cell::RefCell<Vec<Fiber>> = const { std::cell::RefCell::new(Vec::new()) }; }
@@ -353,21 +352,24 @@ impl Disposable {
       let done = self.entry.done_guard();
       let inline_detach = p.2.as_ref().is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&binding.ctx.fiber().inner))).then(|| p.3.map(|k| (k, self.entry.id))).flatten();
       let (removed, had_deps) = svcs.unregister_binding_with_detach(&binding, binding.ctx.fiber().is_ready(), inline_detach);
-      if inline_detach.is_none() {
-        EffectEntry::detach_step(self.entry.id, p.2.take(), p.3.take());
-      }
-      if !removed {
-        return Ok(());
-      }
-      if !had_deps {
-        svcs.wake_contenders(&binding.name, binding.realm);
+      if !removed || !had_deps {
+        if removed {
+          svcs.wake_contenders(&binding.name, binding.realm);
+        }
+        if inline_detach.is_none() {
+          EffectEntry::detach_step(self.entry.id, p.2.take(), p.3.take());
+        }
         return Ok(());
       }
       let owner_fiber = p.2.as_ref().and_then(Weak::upgrade).map(|inner| Fiber { inner });
+      let fallback_detach = inline_detach.is_none().then(|| (self.entry.id, p.2.take(), p.3.take()));
       let wait_fut = async move {
         let _done = done;
         let _wake = DropGuard(Some(|| svcs.wake_contenders(&binding.name, binding.realm)));
         binding.wait_dependents_empty().await;
+        if let Some((id, owner, key)) = fallback_detach {
+          EffectEntry::detach_step(id, owner, key);
+        }
         Ok(())
       };
       if let Ok(handle) = tokio::runtime::Handle::try_current() {

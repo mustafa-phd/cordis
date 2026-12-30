@@ -155,12 +155,13 @@ impl Context {
     &self, payload: Arc<E::Payload>, inner: F,
   ) -> Result<E::Output, CoreError> {
     let bus = &self.inner.root.events;
-    let shard_idx = EventBus::shard_idx(const { hash_str_const(E::NAME) });
+    let nh = const { hash_str_const(E::NAME) };
+    let shard_idx = EventBus::shard_idx(nh);
     let shard = &bus.shards[shard_idx];
     let scope = &self.inner.scope;
     let mut args = Some((payload, inner));
     let built = EVENT_TLS.with(|tls| {
-      bus.try_fast_snap_tls(tls, shard_idx, E::NAME, TRACE_ACTIVE_BIT, (), |snap, ()| {
+      bus.try_fast_snap_tls(tls, shard_idx, nh, E::NAME, TRACE_ACTIVE_BIT, None, (), |snap, ()| {
         let fast = snap.fast.as_ref().and_then(|a| a.downcast_ref::<FastCascade<E::Payload, E::Output>>()).ok_or(())?;
         let (payload, inner) = args.take().ok_or(())?;
         match fast {

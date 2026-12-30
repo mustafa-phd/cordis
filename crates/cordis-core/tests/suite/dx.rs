@@ -61,6 +61,7 @@ struct AsyncConsumerPlugin {
 }
 impl Plugin for AsyncConsumerPlugin {
   const NAME: &'static str = "dx-consumer";
+  const IS_ASYNC: bool = true;
   type Config = String;
   fn inject(&self) -> Inject {
     Inject::of::<GreetingService>()

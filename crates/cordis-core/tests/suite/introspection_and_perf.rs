@@ -1,0 +1,451 @@
+use cordis_core::prelude::*;
+use std::sync::{
+  Arc, Barrier, Mutex,
+  atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+struct DerivedSvc(u32);
+impl_service!(DerivedSvc => "test.derived_svc");
+
+struct TypedEagerSvc;
+impl_service!(TypedEagerSvc => "inspect.typed_eager");
+
+struct TypedLazySvc;
+impl_service!(TypedLazySvc => "inspect.typed_lazy");
+
+struct SyncTestPlugin(Arc<AtomicUsize>);
+impl Plugin for SyncTestPlugin {
+  const NAME: &'static str = "sync-test-plugin";
+  type Config = u32;
+  fn apply(&self, _ctx: Context, config: Arc<u32>) -> Result<EffectOutput, CoreError> {
+    self.0.fetch_add(*config as usize, Ordering::AcqRel);
+    Ok(EffectOutput::None)
+  }
+}
+
+struct AsyncTestPlugin(Arc<AtomicUsize>);
+impl Plugin for AsyncTestPlugin {
+  const NAME: &'static str = "async-test-plugin";
+  const IS_ASYNC: bool = true;
+  type Config = u32;
+  fn apply_async(&self, _ctx: Context, config: Arc<u32>) -> BoxFuture<'static, Result<EffectOutput, CoreError>> {
+    let hits = Arc::clone(&self.0);
+    Box::pin(async move {
+      tokio::task::yield_now().await;
+      hits.fetch_add(*config as usize, Ordering::AcqRel);
+      Ok(EffectOutput::None)
+    })
+  }
+}
+
+#[test]
+fn wildcard_active_exact_merged_and_wild_only_priority_panic_once_and_8t() {
+  cordis_core::event_key!(ExactEv => "app.exact", u32);
+  cordis_core::event_key!(MergedEv => "wild.merged", u32);
+  cordis_core::event_key!(WildOnlyEv => "wild.only", u32);
+
+  let root = RootHandle::new();
+  let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+  let _unrelated = root.on_pattern_default("other.*", |_| Ok(())).unwrap();
+  let exact_hits = Arc::new(AtomicUsize::new(0));
+  let eh = Arc::clone(&exact_hits);
+  let _d_exact = root
+    .on_default::<ExactEv, _>(move |v| {
+      eh.fetch_add(*v as usize, Ordering::Relaxed);
+      Ok(())
+    })
+    .unwrap();
+
+  root.emit::<ExactEv>(&3).unwrap();
+  assert_eq!(exact_hits.load(Ordering::Relaxed), 3);
+
+  let (o1, o2, o3) = (Arc::clone(&order), Arc::clone(&order), Arc::clone(&order));
+  let _w_low = root
+    .on_pattern(
+      "wild.*",
+      move |_| {
+        o1.lock().unwrap().push("wild:-10");
+        Ok(())
+      },
+      EventOptions::priority(-10),
+    )
+    .unwrap();
+  let _e_mid = root
+    .on::<MergedEv, _>(
+      move |_| {
+        o2.lock().unwrap().push("exact:0");
+        Ok(())
+      },
+      EventOptions::priority(0),
+    )
+    .unwrap();
+  let w_panic = root
+    .on_pattern(
+      "wild.*",
+      |_| {
+        panic!("wild-panic");
+      },
+      EventOptions::priority(5),
+    )
+    .unwrap();
+  let _w_high = root
+    .on_pattern(
+      "wild.*",
+      move |_| {
+        o3.lock().unwrap().push("wild:10");
+        Ok(())
+      },
+      EventOptions::priority(10),
+    )
+    .unwrap();
+
+  let err = root.emit::<MergedEv>(&1).unwrap_err();
+  assert_eq!(err.errors.len(), 1);
+  assert_eq!(*order.lock().unwrap(), vec!["wild:-10", "exact:0", "wild:10"]);
+
+  w_panic.dispose_sync().unwrap();
+  let once_hits = Arc::new(AtomicUsize::new(0));
+  let oh = Arc::clone(&once_hits);
+  let _w_once = root
+    .on_pattern(
+      "*.only",
+      move |_| {
+        oh.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::default().with_max_calls(1),
+    )
+    .unwrap();
+  root.emit::<WildOnlyEv>(&1).unwrap();
+  root.emit::<WildOnlyEv>(&1).unwrap();
+  assert_eq!(once_hits.load(Ordering::Relaxed), 1);
+
+  let barrier = Arc::new(Barrier::new(8));
+  let handles: Vec<_> = (0..8)
+    .map(|_| {
+      let (ctx, b) = (root.context().clone(), Arc::clone(&barrier));
+      std::thread::spawn(move || {
+        b.wait();
+        for i in 0..200u32 {
+          ctx.emit::<ExactEv>(&1).unwrap();
+          ctx.emit::<MergedEv>(&i).unwrap();
+          ctx.emit::<WildOnlyEv>(&i).unwrap();
+        }
+      })
+    })
+    .collect();
+  for h in handles {
+    h.join().unwrap();
+  }
+}
+
+#[tokio::test]
+async fn derived_root_tls_invalidation_expiration_and_depth64_leased_8t() {
+  let root = RootHandle::new();
+  let derived = root.isolate::<DerivedSvc>(None);
+
+  let d1 = derived.provide(Arc::new(DerivedSvc(10))).unwrap();
+  assert_eq!(derived.service::<DerivedSvc>().unwrap().0, 10);
+  assert_eq!(derived.service::<DerivedSvc>().unwrap().0, 10);
+
+  // Replace service on derived root: must invalidate SVC_TLS_FAST_WEAK immediately.
+  derived.set_service(Arc::new(DerivedSvc(20))).unwrap();
+  assert_eq!(derived.service::<DerivedSvc>().unwrap().0, 20);
+
+  // Cross-thread invalidation after disposal.
+  let barrier = Arc::new(Barrier::new(2));
+  let (d_clone, b_clone) = (derived.clone(), Arc::clone(&barrier));
+  let reader = std::thread::spawn(move || {
+    assert_eq!(d_clone.service::<DerivedSvc>().unwrap().0, 20);
+    b_clone.wait();
+    b_clone.wait();
+    d_clone.service::<DerivedSvc>().is_err()
+  });
+  barrier.wait();
+  d1.dispose().await.unwrap();
+  barrier.wait();
+  assert!(reader.join().unwrap(), "cross-thread TLS cache must invalidate after derived-root disposal");
+  assert!(derived.service::<DerivedSvc>().is_err());
+
+  // Depth-64 isolated context owned lookup across 8 threads.
+  let mut deep = root.context().clone();
+  for i in 0..64 {
+    deep = deep.isolate_named(format!("iso.{i}"), None);
+  }
+  let _deep_svc = deep.provide(Arc::new(DerivedSvc(99))).unwrap();
+  let b8 = Arc::new(Barrier::new(8));
+  let threads: Vec<_> = (0..8)
+    .map(|_| {
+      let (c, b) = (deep.clone(), Arc::clone(&b8));
+      std::thread::spawn(move || {
+        b.wait();
+        for _ in 0..500 {
+          assert_eq!(c.service::<DerivedSvc>().unwrap().0, 99);
+        }
+      })
+    })
+    .collect();
+  for t in threads {
+    t.join().unwrap();
+  }
+
+  // Disposed derived root returns InactiveContext and cannot bypass admin checks.
+  derived.fiber().dispose().await.unwrap();
+  assert!(matches!(derived.service::<DerivedSvc>(), Err(CoreError::InactiveContext(_))));
+}
+
+#[tokio::test]
+async fn shared_shard_multi_topic_dispatch_and_dynamic_churn() {
+  macro_rules! def_topics {
+    ($($t:ident => $n:literal),+ $(,)?) => {
+      $(cordis_core::event_key!($t => $n, u32);)+
+    };
+  }
+  def_topics!(
+    T00 => "ss/00", T01 => "ss/01", T02 => "ss/02", T03 => "ss/03", T04 => "ss/04", T05 => "ss/05", T06 => "ss/06", T07 => "ss/07",
+    T08 => "ss/08", T09 => "ss/09", T10 => "ss/10", T11 => "ss/11", T12 => "ss/12", T13 => "ss/13", T14 => "ss/14", T15 => "ss/15",
+    T16 => "ss/16", T17 => "ss/17", T18 => "ss/18", T19 => "ss/19", T20 => "ss/20", T21 => "ss/21", T22 => "ss/22", T23 => "ss/23",
+    T24 => "ss/24", T25 => "ss/25", T26 => "ss/26", T27 => "ss/27", T28 => "ss/28", T29 => "ss/29", T30 => "ss/30", T31 => "ss/31",
+    T32 => "ss/32", T33 => "ss/33", T34 => "ss/34", T35 => "ss/35", T36 => "ss/36", T37 => "ss/37", T38 => "ss/38", T39 => "ss/39",
+    T40 => "ss/40", T41 => "ss/41", T42 => "ss/42", T43 => "ss/43", T44 => "ss/44", T45 => "ss/45", T46 => "ss/46", T47 => "ss/47",
+    T48 => "ss/48", T49 => "ss/49", T50 => "ss/50", T51 => "ss/51", T52 => "ss/52", T53 => "ss/53", T54 => "ss/54", T55 => "ss/55",
+    T56 => "ss/56", T57 => "ss/57", T58 => "ss/58", T59 => "ss/59", T60 => "ss/60", T61 => "ss/61", T62 => "ss/62", T63 => "ss/63",
+    T64 => "ss/64", T65 => "ss/65", T66 => "ss/66", T67 => "ss/67", T68 => "ss/68", T69 => "ss/69"
+  );
+
+  let root = RootHandle::new();
+  let sum = Arc::new(AtomicUsize::new(0));
+  let mut disps = Vec::new();
+  macro_rules! reg_all {
+    ($($t:ident),+ $(,)?) => {
+      $(
+        let s = Arc::clone(&sum);
+        disps.push(root.on_default::<$t, _>(move |v| { s.fetch_add(*v as usize, Ordering::Relaxed); Ok(()) }).unwrap());
+      )+
+    };
+  }
+  reg_all!(
+    T00, T01, T02, T03, T04, T05, T06, T07, T08, T09, T10, T11, T12, T13, T14, T15, T16, T17, T18, T19, T20, T21, T22, T23, T24, T25, T26, T27, T28, T29, T30, T31, T32, T33, T34, T35, T36, T37, T38,
+    T39, T40, T41, T42, T43, T44, T45, T46, T47, T48, T49, T50, T51, T52, T53, T54, T55, T56, T57, T58, T59, T60, T61, T62, T63, T64, T65, T66, T67, T68, T69
+  );
+  root.emit::<T00>(&1).unwrap();
+  root.emit::<T69>(&2).unwrap();
+  assert_eq!(sum.load(Ordering::Relaxed), 3);
+
+  // Dispose half of the topics, verify remaining topics still dispatch via FastShard.
+  for d in disps.drain(..35) {
+    d.dispose_sync().unwrap();
+  }
+  root.emit::<T00>(&1).unwrap();
+  root.emit::<T69>(&4).unwrap();
+  assert_eq!(sum.load(Ordering::Relaxed), 7);
+}
+
+#[tokio::test]
+async fn plugin_is_async_static_name_and_sharded_component_replace_concurrency() {
+  let root = RootHandle::new();
+  let sync_hits = Arc::new(AtomicUsize::new(0));
+  let async_hits = Arc::new(AtomicUsize::new(0));
+
+  let f_sync = root.plugin_with(SyncTestPlugin(Arc::clone(&sync_hits)), 7).unwrap();
+  assert_eq!(f_sync.name(), "sync-test-plugin");
+  assert_eq!(sync_hits.load(Ordering::Acquire), 7);
+
+  let f_async = root.plugin_with(AsyncTestPlugin(Arc::clone(&async_hits)), 11).unwrap();
+  f_async.await_active().await.unwrap();
+  assert_eq!(f_async.name(), "async-test-plugin");
+  assert_eq!(async_hits.load(Ordering::Acquire), 11);
+
+  let static_comp = Component::new(|_| Ok(EffectOutput::None)).with_static_name("static-comp");
+  let f_static = root.use_component(static_comp).unwrap();
+  assert_eq!(f_static.name(), "static-comp");
+
+  let dyn_comp = Component::new(|_| Ok(EffectOutput::None)).with_name(String::from("dyn-comp"));
+  let f_dyn = root.use_component(dyn_comp).unwrap();
+  assert_eq!(f_dyn.name(), "dyn-comp");
+
+  // Concurrent mount, dispose, and try_replace across shards.
+  let c_a = Component::new(|_| Ok(EffectOutput::None)).with_static_name("replace-a");
+  let c_b = Component::new(|_| Ok(EffectOutput::None)).with_static_name("replace-b");
+  let _f_a = root.use_component(c_a.clone()).unwrap();
+  let (r1, r2) = (root.clone(), root.clone());
+  let (ca1, cb1) = (c_a.clone(), c_b.clone());
+  let h1 = tokio::spawn(async move {
+    for _ in 0..50 {
+      let f = r1.use_component(Component::new(|_| Ok(EffectOutput::None)).with_static_name("ephemeral")).unwrap();
+      f.dispose().await.unwrap();
+    }
+  });
+  let h2 = tokio::spawn(async move {
+    r2.try_replace(&ca1, cb1).unwrap();
+  });
+  h1.await.unwrap();
+  h2.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_double_dispose_lazy_notify_race_and_zero_dep_inline() {
+  let root = RootHandle::new();
+
+  // Zero-dependent provider disposal runs inline.
+  let d_zero = root.provide_named("zero.dep", Arc::new(42u32)).unwrap();
+  d_zero.dispose().await.unwrap();
+  assert!(root.get_named::<u32>("zero.dep").is_none());
+
+  // Provider with active dependent that waits on a oneshot during async dispose:
+  // two concurrent callers calling dispose().await exercise lazy Notify wakeup.
+  let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+  let gate_rx = Arc::new(Mutex::new(Some(gate_rx)));
+  let started = Arc::new(tokio::sync::Notify::new());
+  let started_c = Arc::clone(&started);
+  let consumer = Component::new(move |ctx| {
+    let gate_rx = Arc::clone(&gate_rx);
+    let started_c = Arc::clone(&started_c);
+    let _d = ctx.effect(
+      move || {
+        let rx = gate_rx.lock().unwrap().take();
+        let started_c = Arc::clone(&started_c);
+        Ok(EffectOutput::async_fn(move || async move {
+          started_c.notify_one();
+          if let Some(rx) = rx {
+            let _ = rx.await;
+          }
+          Ok(())
+        }))
+      },
+      Some("slow-dispose"),
+    )?;
+    Ok(EffectOutput::None)
+  })
+  .with_static_name("slow-consumer")
+  .require_name("shared.dep");
+
+  let d_prov = root.provide_named("shared.dep", Arc::new(7u32)).unwrap();
+  let f_cons = root.use_component(consumer).unwrap();
+  f_cons.await_active().await.unwrap();
+
+  let d_prov_clone = d_prov.clone();
+  let t1 = tokio::spawn(async move { d_prov.dispose().await });
+  let t2 = tokio::spawn(async move { d_prov_clone.dispose().await });
+  started.notified().await;
+  let _ = gate_tx.send(());
+  t1.await.unwrap().unwrap();
+  t2.await.unwrap().unwrap();
+  assert!(root.get_named::<u32>("shared.dep").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn root_handle_container_snapshot_services_fibers_edges_postcard_and_concurrency() {
+  let root = RootHandle::new();
+
+  // Register eager typed, lazy typed, named, and alias services across shared and isolated realms.
+  let _d_eager = root.provide(Arc::new(TypedEagerSvc)).unwrap();
+  let _d_lazy = root.provide_lazy::<TypedLazySvc, _>(|_| Ok(Arc::new(TypedLazySvc))).unwrap();
+  let _d_named = root.provide_named("cfg.db", Arc::new(String::from("pg"))).unwrap();
+  let _d_alias = root.provide_named_alias("cfg.db.primary", "cfg.db").unwrap();
+
+  let iso = root.isolate_named("cfg.db", None);
+  let _d_iso = iso.provide_named("cfg.db", Arc::new(String::from("sqlite"))).unwrap();
+
+  // Active consumer with required + optional deps.
+  let active_comp = Component::new(|_| Ok(EffectOutput::None)).with_static_name("active-consumer").require::<TypedEagerSvc>().optional_name("missing.optional");
+  let f_active = root.use_component(active_comp).unwrap();
+  f_active.await_active().await.unwrap();
+
+  // Pending consumer waiting on a missing service.
+  let pending_comp = Component::new(|_| Ok(EffectOutput::None)).with_static_name("pending-consumer").require_name("not.yet.provided").with_provide(["pending.out"]);
+  let f_pending = root.use_component(pending_comp).unwrap();
+  let _ = f_pending.settle().await;
+
+  // Contender fiber competing for "cfg.db".
+  let contender_comp = Component::new(|ctx| {
+    let _ = ctx.provide_named("cfg.db", Arc::new(String::from("contender")))?;
+    Ok(EffectOutput::None)
+  })
+  .with_static_name("db-contender")
+  .with_provide(["cfg.db"]);
+  let f_contender = root.use_component(contender_comp).unwrap();
+  let _ = f_contender.settle().await;
+
+  let snap = root.container_snapshot();
+  let services = root.services();
+  let fibers = root.fibers();
+  assert_eq!(snap.services, services);
+  assert_eq!(snap.fibers, fibers);
+
+  // Verify deterministic sorting of services by (name, realm, provider_fiber_id).
+  let mut sorted_svcs = snap.services.clone();
+  sorted_svcs.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.realm.cmp(&b.realm)).then_with(|| a.provider_fiber_id.cmp(&b.provider_fiber_id)));
+  assert_eq!(snap.services, sorted_svcs);
+
+  // Verify service records, kinds, aliases, and contenders.
+  let db_shared = snap.services.iter().find(|s| s.name == "cfg.db" && s.realm.is_shared()).unwrap();
+  assert_eq!(db_shared.kind, ServiceKind::Eager);
+  assert_eq!(db_shared.provider_fiber_id, 0);
+  assert_eq!(db_shared.aliases, vec![ServiceTarget { name: "cfg.db.primary".to_owned(), realm: RealmId::SHARED }]);
+  assert!(db_shared.contenders.contains(&f_contender.id()));
+
+  let db_alias = snap.services.iter().find(|s| s.name == "cfg.db.primary").unwrap();
+  assert_eq!(db_alias.kind, ServiceKind::Alias);
+  assert_eq!(db_alias.alias_target, Some(ServiceTarget { name: "cfg.db".to_owned(), realm: RealmId::SHARED }));
+
+  let db_iso = snap.services.iter().find(|s| s.name == "cfg.db" && !s.realm.is_shared()).unwrap();
+  assert_eq!(db_iso.kind, ServiceKind::Eager);
+
+  let lazy_svc = snap.services.iter().find(|s| s.name == TypedLazySvc::NAME).unwrap();
+  assert_eq!(lazy_svc.kind, ServiceKind::Lazy);
+
+  // Verify fiber records (root + active + pending + contender).
+  assert!(snap.fibers.iter().any(|f| f.id == 0 && f.name == "root" && f.snapshot == FiberSnapshot::Active));
+  let active_info = snap.fibers.iter().find(|f| f.id == f_active.id()).unwrap();
+  assert_eq!(active_info.name, "active-consumer");
+  assert_eq!(active_info.snapshot, FiberSnapshot::Active);
+  assert_eq!(active_info.required, vec![TypedEagerSvc::NAME.to_owned()]);
+  assert_eq!(active_info.optional, vec!["missing.optional".to_owned()]);
+
+  let pending_info = snap.fibers.iter().find(|f| f.id == f_pending.id()).unwrap();
+  assert_eq!(pending_info.name, "pending-consumer");
+  assert_eq!(pending_info.snapshot, FiberSnapshot::Pending { missing: vec!["not.yet.provided".to_owned()] });
+  assert_eq!(pending_info.provisions, vec!["pending.out".to_owned()]);
+
+  // Verify resolved and unresolved dependency edges.
+  assert!(snap.edges.iter().any(|e| e.consumer_fiber_id == f_active.id() && e.service_name == TypedEagerSvc::NAME && e.required && e.provider_fiber_id == Some(0)));
+  assert!(snap.edges.iter().any(|e| e.consumer_fiber_id == f_active.id() && e.service_name == "missing.optional" && !e.required && e.provider_fiber_id.is_none()));
+  assert!(snap.edges.iter().any(|e| e.consumer_fiber_id == f_pending.id() && e.service_name == "not.yet.provided" && e.required && e.provider_fiber_id.is_none()));
+
+  // Verify postcard binary serialization roundtrip.
+  let encoded = postcard::to_allocvec(&snap).unwrap();
+  let decoded: ContainerSnapshot = postcard::from_bytes(&encoded).unwrap();
+  assert_eq!(decoded, snap);
+
+  // Concurrent snapshot reads during active provide/dispose/mount/unload mutations.
+  let stop = Arc::new(AtomicBool::new(false));
+  let mut readers = Vec::new();
+  for _ in 0..3 {
+    let (r, s) = (root.clone(), Arc::clone(&stop));
+    readers.push(tokio::spawn(async move {
+      let mut count = 0usize;
+      while !s.load(Ordering::Relaxed) {
+        let cs = r.container_snapshot();
+        assert!(!cs.fibers.is_empty());
+        count += 1;
+        tokio::task::yield_now().await;
+      }
+      count
+    }));
+  }
+  for i in 0..40 {
+    let name = format!("churn.svc.{i}");
+    let d = root.provide_named(name.clone(), Arc::new(i as u32)).unwrap();
+    let c = Component::new(|_| Ok(EffectOutput::None)).with_static_name("churn-comp").require_name(&name);
+    let f = root.use_component(c).unwrap();
+    f.await_active().await.unwrap();
+    f.dispose().await.unwrap();
+    d.dispose().await.unwrap();
+  }
+  stop.store(true, Ordering::Relaxed);
+  for h in readers {
+    assert!(h.await.unwrap() > 0);
+  }
+}

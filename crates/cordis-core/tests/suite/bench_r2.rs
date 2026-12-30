@@ -135,6 +135,53 @@ fn bench_r2_comprehensive() {
     black_box(acc);
   }
   {
+    macro_rules! reg_pad_topics {
+      ($ctx:expr, $cb:expr, $($t:ident => $n:literal),+ $(,)?) => {{
+        let mut _pad = Vec::new();
+        $(
+          cordis_core::event_key!($t => $n, u64);
+          _pad.push($ctx.on_default::<$t, _>($cb).unwrap());
+        )+
+        _pad
+      }};
+    }
+    let r = Context::new();
+    let _d = r.on_default::<BenchSyncEv, _>(noop_sync).unwrap();
+    let _m1 = r
+      .on_mut_default::<BenchMutSyncEv, _>(|v, _| {
+        *v = v.wrapping_add(1);
+        Ok(())
+      })
+      .unwrap();
+    let _m2 = r
+      .on_mut_default::<BenchMutSyncEv, _>(|v, _| {
+        *v = v.wrapping_add(2);
+        Ok(())
+      })
+      .unwrap();
+    let _pad = reg_pad_topics!(
+      r,
+      noop_sync,
+      Pad00 => "pad/00", Pad01 => "pad/01", Pad02 => "pad/02", Pad03 => "pad/03", Pad04 => "pad/04", Pad05 => "pad/05", Pad06 => "pad/06", Pad07 => "pad/07",
+      Pad08 => "pad/08", Pad09 => "pad/09", Pad10 => "pad/10", Pad11 => "pad/11", Pad12 => "pad/12", Pad13 => "pad/13", Pad14 => "pad/14", Pad15 => "pad/15",
+      Pad16 => "pad/16", Pad17 => "pad/17", Pad18 => "pad/18", Pad19 => "pad/19", Pad20 => "pad/20", Pad21 => "pad/21", Pad22 => "pad/22", Pad23 => "pad/23",
+      Pad24 => "pad/24", Pad25 => "pad/25", Pad26 => "pad/26", Pad27 => "pad/27", Pad28 => "pad/28", Pad29 => "pad/29", Pad30 => "pad/30", Pad31 => "pad/31",
+      Pad32 => "pad/32", Pad33 => "pad/33", Pad34 => "pad/34", Pad35 => "pad/35", Pad36 => "pad/36", Pad37 => "pad/37", Pad38 => "pad/38", Pad39 => "pad/39",
+      Pad40 => "pad/40", Pad41 => "pad/41", Pad42 => "pad/42", Pad43 => "pad/43", Pad44 => "pad/44", Pad45 => "pad/45", Pad46 => "pad/46", Pad47 => "pad/47",
+      Pad48 => "pad/48", Pad49 => "pad/49", Pad50 => "pad/50", Pad51 => "pad/51", Pad52 => "pad/52", Pad53 => "pad/53", Pad54 => "pad/54", Pad55 => "pad/55",
+      Pad56 => "pad/56", Pad57 => "pad/57", Pad58 => "pad/58", Pad59 => "pad/59", Pad60 => "pad/60", Pad61 => "pad/61", Pad62 => "pad/62", Pad63 => "pad/63",
+      Pad64 => "pad/64", Pad65 => "pad/65", Pad66 => "pad/66", Pad67 => "pad/67", Pad68 => "pad/68", Pad69 => "pad/69", Pad70 => "pad/70", Pad71 => "pad/71"
+    );
+    rec!("ev_emit_shared_shard_1", 500_000, || for i in 0..500_000u64 {
+      r.emit::<BenchSyncEv>(&i).unwrap();
+    });
+    let mut acc = 0u64;
+    rec!("ev_emit_mut_shared_shard_2", 500_000, || for _ in 0..500_000u64 {
+      r.emit_mut::<BenchMutSyncEv>(&mut acc).unwrap();
+    });
+    black_box((acc, _pad.len()));
+  }
+  {
     let r = Context::new();
     let _ds = [
       r.on_default::<BenchBailEv, _>(|_| Ok(None)).unwrap(),
