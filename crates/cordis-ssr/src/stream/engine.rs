@@ -276,7 +276,7 @@ impl StreamEngine {
       StreamingMode::InOrder => {
         let (cap, mut io) = (initial_capacity(&html), Box::<InOrderMode>::default());
         validate_bootstrap(&core.opts)?;
-        let segs = io.walk_segs(&mut core, html, 0, (false, false, true), cap)?;
+        let segs = io.walk_segs(&mut core, html, 0, (false, false, true), None, cap)?;
         core.synthesize_links_from_segs(&segs, &io.shell_island_preloads);
         io.buffered_bytes = io.buffered_bytes.saturating_add(segs_bytes(&segs));
         io.q = VecDeque::from(segs);
@@ -373,6 +373,7 @@ impl StreamEngine {
     self.core.defer_keys.clear();
     self.core.head_slots.clear();
     self.core.blocked_defer_slots.clear();
+    self.core.slot_scanners.clear();
     Poll::Ready(Some(Err(e)))
   }
 }

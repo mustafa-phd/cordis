@@ -10,6 +10,7 @@ use crate::{
   head::{AttrCollector, LinkHeaderSet},
   html::{ClientDirective, Html},
   response::{AbortRegistration, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_SUSPENSE_BOUNDARIES, NoncePolicy, RenderOptions, TimeoutFuture, validate_identifier_prefix},
+  scan::Html5Scanner,
 };
 use futures_util::stream::FuturesUnordered;
 use std::{collections::VecDeque, prelude::v1::*};
@@ -84,8 +85,12 @@ impl<'a> BlockScan<'a> {
         self.targets.push((node, in_fb));
         true
       }
-      Html::Text(s) | Html::Raw(s) | Html::TypedChunk(s, _) if !in_fb => {
+      Html::Text(s) | Html::Raw(s) if !in_fb => {
         self.bytes = self.bytes.saturating_add(s.len());
+        self.bytes <= self.max_bytes || self.fail("output bytes", self.max_bytes)
+      }
+      Html::TypedChunk(c) if !in_fb => {
+        self.bytes = self.bytes.saturating_add(c.0.len());
         self.bytes <= self.max_bytes || self.fail("output bytes", self.max_bytes)
       }
       _ => visit_html_children_mut(node, |c, sub_fb| self.visit(c, depth + 1, in_fb || sub_fb)),
@@ -121,8 +126,9 @@ pub(super) async fn resolve_blocking_slice(root: &mut Html, opts: &RenderOptions
   resolve_blocking_slice_inner(root, opts, to, false).await
 }
 
-type AsyncHeadPayload = (String, bool, Vec<Seg>, Pend, Vec<u64>, HeadState, [AttrCollector; 2]);
-type AsyncBodyPayload = (HeadState, Vec<Seg>, Pend, Vec<u64>, bool);
+type SlotScanners = Vec<(u64, Box<Html5Scanner>)>;
+type AsyncHeadPayload = (String, bool, Vec<Seg>, Pend, Vec<u64>, SlotScanners, HeadState, [AttrCollector; 2]);
+type AsyncBodyPayload = (HeadState, Vec<Seg>, Pend, Vec<u64>, SlotScanners, bool);
 enum AsyncRender {
   Head(Box<AsyncHeadPayload>),
   Body(Box<AsyncBodyPayload>),
@@ -158,18 +164,19 @@ fn render_to_string_sync_pass(html: Html, opts: Option<&RenderOptions>) -> Resul
     let mut head_html = String::with_capacity(if hoisted_nodes.is_empty() { 0 } else { 256 });
     if !hoisted_nodes.is_empty() {
       let mut hbw = BufferedWalk::default();
+      budget.reset_context();
       budget.set_base_bytes(pre_len.saturating_add(out.len()));
       walk_sync(hoisted_nodes, &mut head_html, &mut has_island, elem_nonce, &mut budget, &mut hbw);
       budget.check_err()?;
       if hbw.in_order {
         hbw.segs.extend((!head_html.is_empty()).then_some(Seg::Html(head_html)));
-        return Ok(Err(AsyncRender::Head(Box::new((out, has_island, hbw.segs, hbw.pend, hbw.blocked_slots, bw.hs, root_attrs)))));
+        return Ok(Err(AsyncRender::Head(Box::new((out, has_island, hbw.segs, hbw.pend, hbw.blocked_slots, hbw.slot_scanners, bw.hs, root_attrs)))));
       }
     }
     return assemble_sync_final(bw.hs.shell, head_html, out, &root_attrs, has_island, opts).map(Ok);
   }
   bw.segs.extend((!out.is_empty()).then_some(Seg::Html(out)));
-  Ok(Err(AsyncRender::Body(Box::new((bw.hs, bw.segs, bw.pend, bw.blocked_slots, has_island)))))
+  Ok(Err(AsyncRender::Body(Box::new((bw.hs, bw.segs, bw.pend, bw.blocked_slots, bw.slot_scanners, has_island)))))
 }
 #[cold]
 async fn render_to_string_async_tail(outcome: AsyncRender, opts: Option<&RenderOptions>) -> Result<String, SsrError> {
@@ -179,22 +186,24 @@ async fn render_to_string_async_tail(outcome: AsyncRender, opts: Option<&RenderO
   let mut core = StreamCore::from_owned(owned, 0, to, id_prefix);
   let (mut io, shell, mut attrs, head) = match outcome {
     AsyncRender::Head(state) => {
-      let (out, has_island, hsegs, hpend, hblocked, mut hs, attrs) = *state;
+      let (out, has_island, hsegs, hpend, hblocked, hscanners, mut hs, attrs) = *state;
       core.nid = hpend.1;
       let _ = hs.hoisted.finish(Some(&mut core.head_keys));
       core.mark_head_slots(&hpend.0);
       core.mark_blocked_defer_slots(&hblocked);
+      core.record_slot_scanners(hscanners);
       core.spawn(hpend.0, None);
       let mut io = InOrderMode::from_blocking(HeadState::default(), has_island, segs_bytes(&hsegs));
       io.out = out;
       (io, hs.shell, attrs, Err(VecDeque::from(hsegs)))
     }
     AsyncRender::Body(state) => {
-      let (hs, segs, pend, blocked, has_island) = *state;
+      let (hs, segs, pend, blocked, scanners, has_island) = *state;
       core.nid = pend.1;
       core.synthesize_links_with(Some(hs.hoisted.nodes()));
       core.synthesize_links_from_segs(&segs, &[]);
       core.mark_blocked_defer_slots(&blocked);
+      core.record_slot_scanners(scanners);
       core.spawn(pend.0, None);
       let mut io = InOrderMode::from_blocking(hs, has_island, segs_bytes(&segs));
       let (mut q, mut out) = (VecDeque::from(segs), String::new());

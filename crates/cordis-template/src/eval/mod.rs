@@ -8,7 +8,7 @@ use crate::{
   ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, ExecProgram, FastPropArg, HostEntry, HostRegistry, PropSchema, VmLimits},
   render::TemplateSlotResolverService,
 };
-use cordis_ssr::{AbortSignal, RenderOptions, SsrError, TemplateChunkFlags, TemplateValue};
+use cordis_ssr::{AbortSignal, CleanHtmlValidator, RenderOptions, SsrError, TemplateChunkFlags, TemplateValue};
 use std::{
   borrow::Cow,
   collections::HashMap,
@@ -352,7 +352,7 @@ pub(crate) struct SegBuf {
 
 impl Default for SegBuf {
   fn default() -> Self {
-    Self { buf: String::new(), buf_flags: TemplateChunkFlags::CLEAN, segs: Vec::new() }
+    Self { buf: String::new(), buf_flags: CleanHtmlValidator::default().finish(), segs: Vec::new() }
   }
 }
 
@@ -444,7 +444,7 @@ impl<'a> EvalCtx<'a> {
 pub(crate) fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &EvalCtx<'_>, allow_async: bool) -> Result<SegBuf, TemplateError> {
   check_not_cancelled(ctx.cancel)?;
   let cap = tpl.estimated_size.min(ctx.limits.max_allocations).min(ctx.max_output_bytes.unwrap_or(usize::MAX));
-  let (mut seg_buf, mut budget) = (SegBuf { buf: String::with_capacity(cap), buf_flags: TemplateChunkFlags::CLEAN, segs: Vec::new() }, VmBudget::new(ctx.limits));
+  let (mut seg_buf, mut budget) = (SegBuf { buf: String::with_capacity(cap), buf_flags: CleanHtmlValidator::default().finish(), segs: Vec::new() }, VmBudget::new(ctx.limits));
   ctx.cancel.into_iter().for_each(|c| budget.set_cancel_flag(Some(Arc::clone(c))));
   ctx.abort.into_iter().for_each(|a| budget.set_abort_signal(Some(a.clone())));
   let (root_plan, root_prog, root_path) = match ctx.resolved_plan.and_then(|p| p.root_prog(tpl)) {

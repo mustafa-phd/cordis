@@ -9,7 +9,7 @@ use crate::{
   error::TemplateError,
   eval::{EvalCtx, check_not_cancelled, eval_to_chunk, notify_ssr_err},
   ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, DEFAULT_MAX_SOURCE_BYTES, HostEntry, HostRegistry, VmLimits},
-  render::{RenderContext, SERVICE_TEMPLATE_SLOT_RESOLVER, TemplateSlotResolverService, TemplateStream, render_raw_via_ssr_sync, render_stream},
+  render::{RenderContext, SERVICE_TEMPLATE_SLOT_RESOLVER, TemplateSlotResolverService, TemplateStream, can_bypass_ssr, render_raw_via_ssr_sync, render_stream},
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use cordis_core::{CallableService, Component, Context as CordisContext, CoreError, EffectOutput, Scoped, Service, lock};
@@ -401,10 +401,6 @@ impl TemplateService {
     Self::rcu_insert(&self.async_slots, name.into(), Arc::new(move || Box::pin(producer())));
     self.has_async_slots.store(true, AtomicOrdering::Release);
   }
-  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-  pub fn is_cached_inline_safe(&self, path: impl AsRef<Path>) -> Option<bool> {
-    self.resolved.get(&normalize_path_cow(path.as_ref()), None).map(|entry| entry.is_inline_safe())
-  }
   pub(crate) fn request_opts(&self) -> Result<RenderOptions, TemplateError> {
     self.cfg.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))
   }
@@ -443,7 +439,7 @@ impl TemplateService {
     check_not_cancelled(cancel)?;
     let _permit = acquire_permit.then(|| self.render_permits.try_acquire()).transpose()?;
     TemplateCache::with_resolved_entry(&self.cache, &self.resolved, path, namespace, |entry| {
-      if self.cfg.render_options.has_bootstrap() {
+      if !can_bypass_ssr(&self.cfg.render_options, true) {
         let opts = self.request_opts()?;
         let nonce = opts.validate_nonce().map_err(|e| notify_ssr_err(&opts, e))?;
         let (html, flags) = self.eval_entry_with_limits((entry, namespace), props, self.cfg.limits, cancel, &opts, nonce)?;

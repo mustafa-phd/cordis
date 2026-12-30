@@ -1,5 +1,5 @@
 use super::super::{is_ascii_ws, is_tag_name_byte, step_tag_attr_state};
-use crate::sanitize::TagFlags;
+use crate::{html::TemplateChunkFlags, sanitize::TagFlags};
 use memchr::memchr;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -15,6 +15,62 @@ impl CleanHtmlScanState {
   #[inline(always)]
   pub const fn in_unquoted_tag(self) -> bool {
     self.tag_state != 0 && self.quote == 0
+  }
+  #[inline(always)]
+  pub const fn in_quoted_attr(self) -> bool {
+    self.tag_state != 0 && self.quote != 0
+  }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CleanHtmlValidator {
+  state: CleanHtmlScanState,
+  clean: bool,
+}
+impl Default for CleanHtmlValidator {
+  #[inline(always)]
+  fn default() -> Self {
+    Self { state: CleanHtmlScanState::default(), clean: true }
+  }
+}
+impl CleanHtmlValidator {
+  #[inline]
+  pub fn feed_chunk(&mut self, s: &str) {
+    if self.clean && !scan_clean_html_chunk(s, &mut self.state) {
+      self.clean = false;
+    }
+  }
+  #[inline(always)]
+  pub fn mark_dirty(&mut self) {
+    self.clean = false;
+  }
+  #[inline(always)]
+  pub const fn is_clean(&self) -> bool {
+    self.clean
+  }
+  #[inline(always)]
+  pub const fn in_unquoted_tag(&self) -> bool {
+    self.state.in_unquoted_tag()
+  }
+  #[inline(always)]
+  pub const fn in_quoted_attr(&self) -> bool {
+    self.state.in_quoted_attr()
+  }
+  #[inline(always)]
+  pub const fn is_root_data(&self) -> bool {
+    self.state.is_root_data()
+  }
+  #[inline(always)]
+  pub const fn snapshot(&self) -> CleanHtmlScanState {
+    self.state
+  }
+  #[inline(always)]
+  pub fn restore(&mut self, state: CleanHtmlScanState) {
+    self.state = state;
+  }
+  #[inline(always)]
+  pub const fn finish(self) -> TemplateChunkFlags {
+    if self.clean && self.state.is_root_data() { TemplateChunkFlags::CLEAN } else { TemplateChunkFlags::EMPTY }
   }
 }
 

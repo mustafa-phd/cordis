@@ -7,7 +7,7 @@ use crate::{
   sanitize::{TagFlags, has_ascii_prefix},
 };
 pub use entities::{decode_entities, decode_entities_strict, decode_named_entity};
-pub use html5::{CleanHtmlScanState, scan_clean_html_chunk};
+pub use html5::{CleanHtmlScanState, CleanHtmlValidator, scan_clean_html_chunk};
 pub(crate) use html5::{Html5Scanner, TemplateScanState};
 use memchr::{memchr, memchr2, memchr3};
 use ns::{NsStack, TagMatch, TagPending};
@@ -52,7 +52,7 @@ pub(super) const fn is_ascii_ws(c: u8) -> bool {
   (BYTE_CLASS[c as usize] & B_WS) != 0
 }
 #[inline]
-pub(super) fn is_tag_match(s: &str, pre: &str, tag: &[u8], allow_eof: bool) -> bool {
+pub(crate) fn is_tag_match(s: &str, pre: &str, tag: &[u8], allow_eof: bool) -> bool {
   s.strip_prefix(pre).is_some_and(|a| has_ascii_prefix(a, tag) && a.as_bytes().get(tag.len()).map_or(allow_eof, |&c| is_boundary_byte(c)))
 }
 #[inline]

@@ -124,6 +124,7 @@ struct StreamCore {
   head_keys: HeadKeySet,
   head_slots: Vec<Option<()>>,
   blocked_defer_slots: Vec<Option<()>>,
+  slot_scanners: Vec<Option<Box<crate::scan::Html5Scanner>>>,
   emitted_links: LinkHeaderSet,
   link_headers: Vec<String>,
   island_emitted: bool,
@@ -142,6 +143,12 @@ impl StreamCore {
   }
   fn budget(&self, extra_base: usize) -> WalkBudget {
     WalkBudget::new(self.emitted_bytes.saturating_add(extra_base), self.opts.max_output_bytes, self.opts.max_suspense_boundaries)
+  }
+  fn budget_with_scanner(&self, extra_base: usize, scanner: Option<Box<crate::scan::Html5Scanner>>) -> WalkBudget {
+    match scanner {
+      Some(s) => WalkBudget::with_scanner(self.emitted_bytes.saturating_add(extra_base), self.opts.max_output_bytes, self.opts.max_suspense_boundaries, *s),
+      None => self.budget(extra_base),
+    }
   }
   fn account_bytes(&mut self, n: usize) -> Result<(), SsrError> {
     self.emitted_bytes = self.emitted_bytes.saturating_add(n);
@@ -165,6 +172,16 @@ impl StreamCore {
   }
   fn take_blocked_defer_slot(&mut self, id: u64) -> bool {
     slot_index(id, self.base_id).ok().and_then(|idx| slot_take(&mut self.blocked_defer_slots, idx)).is_some()
+  }
+  fn record_slot_scanners(&mut self, scanners: Vec<(u64, Box<crate::scan::Html5Scanner>)>) {
+    for (id, scanner) in scanners {
+      if let Ok(idx) = slot_index(id, self.base_id) {
+        slot_set(&mut self.slot_scanners, idx, scanner);
+      }
+    }
+  }
+  fn take_slot_scanner(&mut self, id: u64) -> Option<Box<crate::scan::Html5Scanner>> {
+    slot_index(id, self.base_id).ok().and_then(|idx| slot_take(&mut self.slot_scanners, idx))
   }
   fn synthesize_links_with(&mut self, nodes: Option<&[Html]>) {
     if !self.opts.emit_link_headers {
