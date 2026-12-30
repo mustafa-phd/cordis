@@ -90,10 +90,10 @@ impl EventBus {
   pub(super) fn delta_live(&self, wild_bits: u8, add: bool) {
     _ = if add { self.live_hooks.fetch_add(1, Ordering::AcqRel) } else { self.live_hooks.fetch_sub(1, Ordering::AcqRel) };
     if (wild_bits & 1) != 0 {
-      self.delta_wild_count(0, add);
+      self.delta_wild_count(0, WILD_ACTIVE_BIT, add);
     }
     if (wild_bits & 2) != 0 {
-      self.delta_wild_count(1, add);
+      self.delta_wild_count(1, ASYNC_WILD_ACTIVE_BIT, add);
     }
   }
   fn cleanup_once(&self, fired: &[Arc<HookEntry>]) {
@@ -239,10 +239,7 @@ impl EventBus {
         let w = slot.weak.take();
         if let Some(lease) = w.as_ref().and_then(Weak::upgrade) {
           slot.weak.set(w);
-          if self.wild_snap_clean(&lease.0, wild_sync_only) {
-            return on_hit(&lease.0, ctx).map(Some);
-          }
-          return Err(ctx);
+          return on_hit(&lease.0, ctx).map(Some);
         }
         slot.bus_and_shard.set(0);
       } else if slot.drop_gen.get() != EVENT_TLS_DROP_GEN.load(Ordering::Relaxed) {
@@ -261,9 +258,6 @@ impl EventBus {
     if let Some(fs) = fs_guard.as_ref().and_then(|s| s.lookup(name_hash, name))
       && (shard.version.load(Ordering::Acquire) & flag_mask) == 0
     {
-      if !self.wild_snap_clean(&fs.snap, wild_sync_only) {
-        return Err(ctx);
-      }
       return on_hit(&fs.snap, ctx).map(Some);
     }
     drop(fs_guard);
@@ -276,11 +270,18 @@ impl EventBus {
       && (shard_ep.load(Ordering::Relaxed) == snap_ep || Self::check_entry_alive_cold(&snap.entries, i))
   }
   #[inline(always)]
-  fn delta_wild_count(&self, idx: usize, add: bool) {
-    if add {
-      self.wildcards.counts[idx].fetch_add(1, Ordering::AcqRel);
-    } else {
-      self.wildcards.counts[idx].fetch_sub(1, Ordering::AcqRel);
+  fn delta_wild_count(&self, idx: usize, bit: u64, add: bool) {
+    let (count, lock_mu) = (&self.wildcards.counts[idx], &self.wildcards.locks[idx]);
+    let fast =
+      if add { count.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then_some(n + 1)) } else { count.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 1).then_some(n - 1)) };
+    if fast.is_err() {
+      let _lk = lock(lock_mu);
+      if add {
+        (count.load(Ordering::Acquire) == 0).then(|| self.set_shards_bit(bit, true));
+        count.fetch_add(1, Ordering::AcqRel);
+      } else if count.fetch_sub(1, Ordering::AcqRel) == 1 {
+        self.set_shards_bit(bit, false);
+      }
     }
   }
   pub(crate) fn dispose_hook(&self, entry: &HookEntry) -> bool {

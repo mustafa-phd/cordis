@@ -30,7 +30,7 @@ macro_rules! impl_service {
 fn typed_check<S: Service>(value: &(dyn Any + Send + Sync), ctx: &Context) -> bool {
   value.downcast_ref::<S>().is_some_and(|s| s.check(ctx))
 }
-#[inline]
+#[inline(always)]
 pub(crate) fn resolve_intercept_internal<S: Service + ?Sized>(svc: &S, use_site: &Context, caller: Option<&Context>) -> S::Metadata {
   let target = caller.unwrap_or(use_site);
   let leading = (!target.inner.is_root_fiber && !target.fiber().is_derived_root())
@@ -122,6 +122,7 @@ impl<T: ?Sized> Clone for Scoped<T> {
   }
 }
 impl<T: Service> Scoped<T> {
+  #[inline(always)]
   pub fn resolve_intercept(&self) -> T::Metadata {
     self.inner().resolve_intercept_with_caller(self.use_site(), Some(self.caller()))
   }

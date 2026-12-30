@@ -29,8 +29,12 @@ use std::{
 
 pub(super) const EVENT_SHARDS: usize = 64;
 pub(super) const TRACE_ACTIVE_BIT: u64 = 1 << 62;
+pub(super) const WILD_ACTIVE_BIT: u64 = 1 << 61;
+pub(super) const ASYNC_WILD_ACTIVE_BIT: u64 = 1 << 60;
+pub(super) const SYNC_FLAG_BITS: u64 = TRACE_ACTIVE_BIT | WILD_ACTIVE_BIT;
+pub(super) const ALL_FLAG_BITS: u64 = TRACE_ACTIVE_BIT | WILD_ACTIVE_BIT | ASYNC_WILD_ACTIVE_BIT;
 pub(super) const SHARD_NONEMPTY_BIT: u64 = 1;
-pub(super) const VERSION_MASK: u64 = !(TRACE_ACTIVE_BIT | SHARD_NONEMPTY_BIT);
+pub(super) const VERSION_MASK: u64 = !(ALL_FLAG_BITS | SHARD_NONEMPTY_BIT);
 pub(super) const UNSCOPED_BIT: u64 = 1 << 63;
 pub(super) const DISPOSE_EPOCH_MASK: u64 = !UNSCOPED_BIT;
 pub(super) const WILD_PREFIX_SHARDS: usize = 64;
