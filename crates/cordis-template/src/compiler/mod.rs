@@ -9,8 +9,8 @@ use crate::{
 };
 use cordis_integrity::Blake3Hash;
 use cordis_ssr::{
-  CloseTagScan, find_byte, find_byte2, find_byte3, find_closing_brace, find_raw_tag_close, html_tag_name_len, is_raw_text_tag, is_void_tag, scan_close_tag, scan_close_tag_exact_status,
-  scan_close_tag_status, scan_markup_decl, scan_unquoted_bytes,
+  CloseTagScan, ForeignNsTracker, find_byte, find_byte2, find_byte3, find_closing_brace, find_raw_tag_close, html_tag_name_len, is_raw_text_tag, is_void_tag, scan_close_tag,
+  scan_close_tag_exact_status, scan_close_tag_status, scan_markup_decl_in, scan_unquoted_bytes,
 };
 use std::{cell::Cell, collections::BTreeMap};
 
@@ -80,7 +80,7 @@ impl TemplateCompiler {
       .transpose()?;
     let (fm_slots, imports) = (lower.next_slot, frontmatter.as_ref().map_or_else(Vec::new, |fm| fm.imports.clone()));
     let (src, last_line, i, end, depth, max_depth, limits, eof_no_gt) = (source, Cell::new(0), body_offset, source.len(), 0, self.limits.max_depth.min(MAX_EXEC_BUILD_DEPTH), &self.limits, false);
-    let mut sc = Scanner { src, line_starts, last_line, i, end, depth, max_depth, limits, eof_no_gt, foreign_depth: 0, foreign_raw_depth: 0, lower: &mut lower };
+    let mut sc = Scanner { src, line_starts, last_line, i, end, depth, max_depth, limits, eof_no_gt, foreign_ns: ForeignNsTracker::default(), lower: &mut lower };
     let ops = sc.scan_body(None, &[], EscapeContext::Text, SlotTarget::None)?;
     CompiledTemplate::from_compiled(hash, frontmatter.as_ref(), prop_schema, imports, &lower.exprs, fm_slots, &ops)
   }
@@ -112,46 +112,31 @@ pub(super) struct Scanner<'a, 'b> {
   pub(super) max_depth: usize,
   pub(super) limits: &'a VmLimits,
   pub(super) eof_no_gt: bool,
-  pub(super) foreign_depth: u32,
-  pub(super) foreign_raw_depth: u32,
+  pub(super) foreign_ns: ForeignNsTracker,
   pub(super) lower: &'b mut LowerState<'a>,
 }
 
 impl<'a> Scanner<'a, '_> {
   #[inline(always)]
   pub(super) fn suppresses_nonce(&self) -> bool {
-    self.foreign_raw_depth > 0
+    self.foreign_ns.suppresses_nonce()
   }
   #[inline]
-  fn on_html_open(&mut self, tag: &str, self_closing: bool) {
-    if self_closing {
-      return;
-    }
-    if tag.eq_ignore_ascii_case("svg") || tag.eq_ignore_ascii_case("math") {
-      self.foreign_depth = self.foreign_depth.saturating_add(1);
-    } else if self.foreign_depth > 0 && (tag.eq_ignore_ascii_case("script") || tag.eq_ignore_ascii_case("style")) {
-      self.foreign_raw_depth = self.foreign_raw_depth.saturating_add(1);
-    }
+  fn on_html_open(&mut self, tag: &str, attrs: &str, self_closing: bool) {
+    let _ = self.foreign_ns.on_open(tag, attrs, self_closing);
   }
   #[inline]
   fn on_html_close(&mut self, tag: &str) {
-    if tag.eq_ignore_ascii_case("svg") || tag.eq_ignore_ascii_case("math") {
-      self.foreign_depth = self.foreign_depth.saturating_sub(1);
-      if self.foreign_depth == 0 {
-        self.foreign_raw_depth = 0;
-      }
-    } else if self.foreign_raw_depth > 0 && (tag.eq_ignore_ascii_case("script") || tag.eq_ignore_ascii_case("style")) {
-      self.foreign_raw_depth = self.foreign_raw_depth.saturating_sub(1);
-    }
+    self.foreign_ns.on_close(tag);
   }
   #[inline]
   pub(super) fn with_foreign_scope<T>(&mut self, reset: bool, f: impl FnOnce(&mut Self) -> Result<T, TemplateError>) -> Result<T, TemplateError> {
-    let saved = (self.foreign_depth, self.foreign_raw_depth);
+    let saved = self.foreign_ns;
     if reset {
-      (self.foreign_depth, self.foreign_raw_depth) = (0, 0);
+      self.foreign_ns.reset();
     }
     let res = f(self);
-    (self.foreign_depth, self.foreign_raw_depth) = saved;
+    self.foreign_ns = saved;
     res
   }
   pub(super) fn compile_lower(&mut self, src: &str, sp: SourceSpan) -> Result<ExprId, TemplateError> {
@@ -261,7 +246,7 @@ impl<'a> Scanner<'a, '_> {
                 continue;
               }
               Some(b'{' | b'/') if let Some(off) = dynamic_tag_brace_offset(rest) => return Err(TemplateError::parse("dynamic interpolation is not allowed in HTML tag names", self.sp(self.i + off))),
-              Some(b'/') if (self.foreign_depth > 0 || self.foreign_raw_depth > 0) && rest.as_bytes().get(2).is_some_and(u8::is_ascii_alphabetic) => {
+              Some(b'/') if !self.foreign_ns.is_root() && rest.as_bytes().get(2).is_some_and(u8::is_ascii_alphabetic) => {
                 let after = &rest[2..];
                 let nlen = after.bytes().take_while(|c| c.is_ascii_alphanumeric() || *c == b'-').count();
                 if nlen > 0 && tag_delim(after.as_bytes().get(nlen)) {
@@ -293,25 +278,28 @@ impl<'a> Scanner<'a, '_> {
                 }
                 if nlen > 0 && tag_delim(ab.get(nlen)) {
                   let tag = &after_lt[..nlen];
-                  if self.foreign_depth == 0
+                  if !self.foreign_ns.in_foreign()
                     && matches!(b.to_ascii_lowercase(), b's' | b't' | b'x' | b'i' | b'n' | b'p')
                     && (is_raw_text_tag(tag) || tag.eq_ignore_ascii_case("iframe") || tag.eq_ignore_ascii_case("noscript"))
                   {
                     self.scan_raw_text_element_known(tag, nlen, &mut ops, &mut lit, &mut named_slots)?;
                   } else if !matches!(named_slots, SlotTarget::None) {
                     let (open, mut elem_ops, mut elem_lit, mut detected_slot) = (self.i, Vec::new(), String::new(), None);
+                    let attr_start = open + 1 + nlen;
                     let (tag_name, sc) = self.scan_html_start_tag_known(nlen, &mut elem_ops, &mut elem_lit, Some(&mut detected_slot))?;
+                    let attrs = &self.src[attr_start..self.i - 1 - usize::from(sc)];
                     named_slots.reject_if_forbidden(detected_slot.is_some(), || self.sp(open))?;
                     let (ro, rl) = if detected_slot.is_some() {
-                      (self.finish_slotted_html_element(open, tag_name, sc, elem_ops, elem_lit)?, String::new())
+                      (self.finish_slotted_html_element(open, tag_name, attrs, sc, elem_ops, elem_lit)?, String::new())
                     } else {
-                      self.on_html_open(tag_name, sc);
+                      self.on_html_open(tag_name, attrs, sc);
                       (elem_ops, elem_lit)
                     };
                     Self::route_slotted(&mut ops, &mut lit, detected_slot.is_some().then(|| named_slots.route_mut()).flatten(), detected_slot, ro, rl);
                   } else {
+                    let attr_start = self.i + 1 + nlen;
                     let (tag_name, sc) = self.scan_html_start_tag_known(nlen, &mut ops, &mut lit, None)?;
-                    self.on_html_open(tag_name, sc);
+                    self.on_html_open(tag_name, &self.src[attr_start..self.i - 1 - usize::from(sc)], sc);
                     same_tag_depth += usize::from(!sc && close_tag.is_some_and(|ct| ct.eq_ignore_ascii_case(tag_name)) && !is_void_tag(tag_name));
                   }
                   continue;
@@ -339,7 +327,7 @@ impl<'a> Scanner<'a, '_> {
       lit.push_str(&elem_lit);
     }
   }
-  fn finish_slotted_html_element(&mut self, open: usize, tag: &str, self_closing: bool, mut elem_ops: Vec<IrOp>, mut elem_lit: String) -> Result<Vec<IrOp>, TemplateError> {
+  fn finish_slotted_html_element(&mut self, open: usize, tag: &str, attrs: &str, self_closing: bool, mut elem_ops: Vec<IrOp>, mut elem_lit: String) -> Result<Vec<IrOp>, TemplateError> {
     let is_tpl = tag.eq_ignore_ascii_case("template");
     if is_tpl {
       elem_ops.clear()
@@ -348,7 +336,7 @@ impl<'a> Scanner<'a, '_> {
     }
     if !self_closing && (is_tpl || !is_void_tag(tag)) {
       let body = self.with_foreign_scope(true, |sc| {
-        sc.on_html_open(tag, false);
+        sc.on_html_open(tag, attrs, false);
         sc.dive(open, |sc| sc.scan_body(Some(tag), &[], EscapeContext::Text, SlotTarget::None))
       })?;
       let clen = scan_close_tag(self.rest(), tag).ok_or_else(|| TemplateError::parse(format!("missing `</{tag}>`"), self.sp(open)))?;
@@ -391,13 +379,13 @@ impl<'a> Scanner<'a, '_> {
   fn scan_markup_or_comment(&mut self, lit: &mut String) -> Result<(), TemplateError> {
     let rest = self.rest();
     if !self.eof_no_gt
-      && let Some(len) = scan_markup_decl(rest)
+      && let Some(len) = scan_markup_decl_in(rest, self.foreign_ns.in_foreign())
     {
       lit.push_str(&rest[..len]);
       self.i += len;
     } else if rest.starts_with("<!--") {
       return Err(TemplateError::parse("unclosed HTML comment `<!--`", self.sp(self.i)));
-    } else if rest.as_bytes().get(..9).is_some_and(|s| s.eq_ignore_ascii_case(b"<![cdata[")) {
+    } else if self.foreign_ns.in_foreign() && rest.as_bytes().get(..9).is_some_and(|s| s.eq_ignore_ascii_case(b"<![cdata[")) {
       return Err(TemplateError::parse("unclosed CDATA section `<![CDATA[`", self.sp(self.i)));
     } else {
       self.eof_no_gt = true;

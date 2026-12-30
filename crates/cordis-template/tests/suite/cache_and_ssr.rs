@@ -4579,3 +4579,88 @@ async fn buffered_entrypoints_honor_ssr_hooks_abort_and_incremental_slot_byte_ca
   assert!(matches!(err, TemplateError::Render(ref m) if m.contains("max_output_bytes")), "expected overflow error, got {err:?}");
   assert_eq!(dropped.load(Ordering::SeqCst), 1, "pending sibling slot future must be dropped immediately on overflow");
 }
+
+#[test]
+fn foreign_namespace_breakout_and_integration_points_enforce_nonce_and_raw_text() {
+  let ctx = RenderContext::new().with_options(RenderOptions::new().with_nonce("req-nonce-123"));
+  let empty = HashMap::new();
+
+  // 1. Breakout tag <p> inside <svg><style> pops foreign namespace and prunes foreign_raw so <script> receives CSP nonce.
+  let breakout_tpl = compile("<svg><style><p><script>alert(1)</script></style></svg>");
+  let breakout_out = cordis_template::render_to_string(&breakout_tpl, &empty, &ctx).unwrap();
+  assert!(breakout_out.contains(r#"<style nonce="req-nonce-123">"#), "missing style nonce: {breakout_out}");
+  assert!(breakout_out.contains(r#"<script nonce="req-nonce-123">alert(1)</script>"#), "missing script nonce after <p> breakout: {breakout_out}");
+
+  // 2. <svg><foreignObject><script> scans in HTML raw-text mode (no JS interpolation, preserves raw text, injects CSP nonce).
+  let fo_interp_tpl = compile(r#"<svg><foreignObject><script>const s = "{v}";</script></foreignObject></svg>"#);
+  let fo_interp_out = cordis_template::render_to_string(&fo_interp_tpl, &props([("v", r#""+alert(1)+""#.into())]), &ctx).unwrap();
+  assert!(fo_interp_out.contains(r#"<script nonce="req-nonce-123">const s = "{v}";</script>"#), "foreignObject script must stay raw-text and nonced: {fo_interp_out}");
+  assert!(!fo_interp_out.contains("alert(1)"), "quote-breakout prop must not interpolate into foreignObject script: {fo_interp_out}");
+
+  // 3. Valid JS braces compile inside <svg><foreignObject><script> and after <svg><p><script>.
+  for src in ["<svg><foreignObject><script>function f() { return 1; }</script></foreignObject></svg>", "<svg><p><script>function f() { return 1; }</script></svg>"] {
+    let tpl = compile(src);
+    let out = cordis_template::render_to_string(&tpl, &empty, &ctx).unwrap();
+    assert!(out.contains(r#"<script nonce="req-nonce-123">function f() { return 1; }</script>"#), "failed for {src}: {out}");
+  }
+
+  // 4. <font color|face|size> breaks out of SVG; <font id="x"> stays in foreign namespace.
+  for attr in [r#"color="red""#, r#"face="serif""#, r#"size="3""#] {
+    let src = format!("<svg><font {attr}><script>function f() {{ return 1; }}</script></svg>");
+    let out = cordis_template::render_to_string(&compile(&src), &empty, &ctx).unwrap();
+    assert!(out.contains(r#"<script nonce="req-nonce-123">function f() { return 1; }</script>"#), "font breakout failed for {attr}: {out}");
+  }
+  let font_id_out = cordis_template::render_to_string(&compile(r#"<svg><style><font id="x"><script>alert(1)</script></style></svg>"#), &empty, &ctx).unwrap();
+  assert_eq!(font_id_out.matches(r#"nonce="req-nonce-123""#).count(), 1, "font id=\"x\" must remain inside foreign <style>: {font_id_out}");
+  let font_color_out = cordis_template::render_to_string(&compile(r#"<svg><style><font color="red"><script>alert(1)</script></style></svg>"#), &empty, &ctx).unwrap();
+  assert!(font_color_out.contains(r#"<script nonce="req-nonce-123">alert(1)</script>"#), "font color must break out of foreign <style>: {font_color_out}");
+
+  // 5. <math><annotation-xml encoding="text/html|application/xhtml+xml"> enters HTML integration point.
+  for enc in ["text/html", "application/xhtml+xml"] {
+    let src = format!(r#"<math><annotation-xml encoding="{enc}"><script>function f() {{ return 1; }}</script></annotation-xml></math>"#);
+    let out = cordis_template::render_to_string(&compile(&src), &empty, &ctx).unwrap();
+    assert!(out.contains(r#"<script nonce="req-nonce-123">function f() { return 1; }</script>"#), "annotation-xml encoding={enc} failed: {out}");
+  }
+
+  // 6. Breakout close tags </p> and </br> pop foreign namespace and prune foreign_raw.
+  for close in ["</p>", "</br>"] {
+    let src = format!("<svg><style>{close}<script>alert(1)</script></style></svg>");
+    let out = cordis_template::render_to_string(&compile(&src), &empty, &ctx).unwrap();
+    assert!(out.contains(r#"<script nonce="req-nonce-123">alert(1)</script>"#), "close-tag breakout {close} failed: {out}");
+  }
+}
+
+#[test]
+fn cdata_outside_foreign_namespaces_closes_as_bogus_comment_and_sanitizes_html() {
+  let ctx = RenderContext::new().with_options(RenderOptions::new().with_nonce("req-nonce-123"));
+  let empty = HashMap::new();
+
+  // 1. mXSS CDATA payload in normal HTML closes at first `>` so subsequent <img> and <script> are sanitized and nonced.
+  let mxss = r#"<![CDATA[><img src="javascript:alert(1)" onerror="alert(1)" style="background:url(https://evil.test/x)" id="document"><script>alert(1)</script>]]>"#;
+  let mxss_out = cordis_template::render_to_string(&compile(mxss), &empty, &ctx).unwrap();
+  assert!(!mxss_out.contains("javascript:alert(1)"), "javascript: URL bypassed sanitization: {mxss_out}");
+  assert!(!mxss_out.contains("onerror="), "event handler bypassed sanitization: {mxss_out}");
+  assert!(!mxss_out.contains("evil.test"), "CSS URL bypassed sanitization: {mxss_out}");
+  assert!(!mxss_out.contains(r#"id="document""#), "DOM-clobbering id bypassed sanitization: {mxss_out}");
+  assert!(mxss_out.contains(r#"<script nonce="req-nonce-123">alert(1)</script>"#), "CSP nonce bypassed after HTML CDATA bogus comment: {mxss_out}");
+
+  // 2. Lowercase <![cdata[ in normal HTML also closes at first `>`.
+  let lower_out = cordis_template::render_to_string(&compile("<![cdata[><script>alert(1)</script>]]>"), &empty, &ctx).unwrap();
+  assert!(lower_out.contains(r#"<script nonce="req-nonce-123">alert(1)</script>"#), "lowercase cdata bypassed CSP nonce: {lower_out}");
+
+  // 3. Valid CDATA inside foreign <svg> remains inert StaticHtml.
+  let svg_cdata = "<svg><![CDATA[<script>not-html</script>]]></svg>";
+  let svg_out = cordis_template::render_to_string(&compile(svg_cdata), &empty, &ctx).unwrap();
+  assert_eq!(svg_out, svg_cdata);
+
+  // 4. Unclosed CDATA errors inside foreign namespace, but falls through as bogus comment EOF in normal HTML.
+  assert_parse_err("<svg><![CDATA[unclosed", "unclosed CDATA");
+  assert_eq!(cordis_template::render_to_string(&compile("<![CDATA[unclosed"), &empty, &ctx).unwrap(), "<![CDATA[unclosed");
+
+  // 5. Agreement with cordis_ssr::find_head_close and scan_markup_decl_in.
+  assert_eq!(cordis_ssr::find_head_close("<head><![CDATA[></head>]]>"), Some(16));
+  assert_eq!(cordis_ssr::scan_markup_decl_in("<![CDATA[></head>]]>", false), Some(10));
+  assert_eq!(cordis_ssr::scan_markup_decl_in("<![CDATA[></head>]]>", true), Some(20));
+  let head_out = cordis_template::render_to_string(&compile("<head><![CDATA[><script>alert(1)</script></head>]]>"), &empty, &ctx).unwrap();
+  assert!(head_out.contains(r#"<script nonce="req-nonce-123">alert(1)</script>"#), "head CDATA diverged from find_head_close: {head_out}");
+}
