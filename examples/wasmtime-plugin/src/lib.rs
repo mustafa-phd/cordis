@@ -200,7 +200,7 @@ pub fn sign_plugin_with_ephemeral_key(wasm_path: &Path) -> Result<MlDsa65PublicK
 
 /// Builds a strict ML-DSA-65 [`WasmPluginLoader`] configured with `profile`.
 pub fn create_demo_loader(profile: WasmResourceProfile, trusted_key: MlDsa65PublicKey) -> Result<WasmPluginLoader, Box<dyn std::error::Error>> {
-  Ok(WasmPluginLoader::with_profile(profile)?.with_trusted_key(trusted_key).with_allowed_events(["lifecycle:disposed"]).with_allowed_provides(["example"]))
+  Ok(WasmPluginLoader::with_profile(profile)?.with_trusted_key(trusted_key).with_allowed_inject(["greeter"]).with_allowed_events(["lifecycle:disposed"]).with_allowed_provides(["example"]))
 }
 
 /// Builds binary `postcard` configuration for the demo plugin (`cordis:plugin@1.0.0`).
