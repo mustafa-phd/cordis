@@ -4,7 +4,7 @@ mod timeout;
 use self::error::{finish_error_response, handle_error, panic_message};
 use self::timeout::{RequestDeadline, deadline_expired, with_deadline, with_dl, with_route_timeout, with_route_timeout_mut};
 use super::router::RouteLookup;
-use super::{ActiveGuard, DispatchSnapshot, Res, RouteEntry, RouteNext, RouteOut, ServerState, run_on_send_hooks, run_pre_handlers};
+use super::{ActiveGuard, DispatchSnapshot, Res, RouteEntry, RouteNext, RouteNextState, RouteOut, ServerState, run_on_send_hooks, run_pre_handlers};
 #[cfg(feature = "compression")]
 use crate::http::compression::{BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, apply_compression_headers, select_compression};
 use crate::request::{MatchedParams, Request, RouteStep};
@@ -14,12 +14,28 @@ use bytes::Bytes;
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use ntex::http::header::{self, HeaderValue};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
 use std::{borrow::Cow, collections::BTreeSet, panic::AssertUnwindSafe, time::Duration};
 use tokio::time::Instant;
 
-type ChainCtx = Arc<(Arc<ServerState>, Request, Response, Vec<(u64, Arc<RouteEntry>, Option<MatchedParams>)>, RequestDeadline, AtomicBool)>;
+pub(super) struct GlobalMwChain {
+  req: Request,
+  res: Response,
+  state: Arc<ServerState>,
+  snap: Arc<DispatchSnapshot>,
+  dl: RequestDeadline,
+}
+
+pub(super) struct RouteChainCtx {
+  state: Arc<ServerState>,
+  req: Request,
+  res: Response,
+  routes: Vec<(u64, Arc<RouteEntry>, Option<MatchedParams>)>,
+  dl: RequestDeadline,
+  any_entered: AtomicBool,
+}
+
 type RouteCandidate<'a> = (u64, &'a Arc<RouteEntry>, Option<MatchedParams>);
 
 pub(super) fn early_response(status: u16, body: &'static [u8], close_hdr: bool) -> HttpResponseData {
@@ -55,9 +71,9 @@ pub(super) fn single_content_length(headers: &Headers) -> Option<u64> {
   it.next().filter(|_| it.next().is_none())?.parse::<u64>().ok()
 }
 
+#[inline]
 fn noop_next() -> RouteNext {
-  static NOOP: LazyLock<RouteNext> = LazyLock::new(|| Arc::new(|| Box::pin(async { Ok(None) })));
-  Arc::clone(&NOOP)
+  RouteNext::noop()
 }
 
 fn route_bailed(state: &ServerState, req: Request, route: &Arc<RouteDescriptor>) -> bool {
@@ -264,9 +280,42 @@ async fn invoke_route_cascade(state: &Arc<ServerState>, entry: &Arc<RouteEntry>,
   Ok(None)
 }
 
+#[cold]
+#[inline(never)]
+fn invoke_route_cascade_boxed(state: &Arc<ServerState>, entry: &Arc<RouteEntry>, req: Request, res: &Response, next: RouteNext) -> RouteOut {
+  let (state, entry, res) = (Arc::clone(state), Arc::clone(entry), res.clone());
+  Box::pin(async move { invoke_route_cascade(&state, &entry, req, &res, next).await })
+}
+
 #[inline]
-async fn call_route_entry(state: &Arc<ServerState>, entry: &Arc<RouteEntry>, req: Request, res: &Response, next: RouteNext) -> Res<Option<HttpResponseData>> {
-  if !state.ctx.has_hooks_of::<ServerRouteRequestEvent>() { (entry.handler)(req, res.clone(), next).await } else { invoke_route_cascade(state, entry, req, res, next).await }
+fn call_route_entry_fut(state: &Arc<ServerState>, entry: &Arc<RouteEntry>, req: Request, res: &Response, next: RouteNext) -> RouteOut {
+  if !state.ctx.has_hooks_of::<ServerRouteRequestEvent>() { (entry.handler)(req, res.clone(), next) } else { invoke_route_cascade_boxed(state, entry, req, res, next) }
+}
+
+#[cold]
+#[inline(never)]
+fn with_route_timeout_mut_boxed<'a>(override_ms: Option<u64>, dl: &'a mut RequestDeadline, fut: RouteOut) -> BoxFuture<'a, Res<Option<HttpResponseData>>> {
+  Box::pin(async move { with_route_timeout_mut(override_ms, dl, fut).await })
+}
+
+#[inline]
+fn run_route_with_timeout_mut<'a>(
+  state: &Arc<ServerState>, entry: &Arc<RouteEntry>, req: Request, res: &Response, next: RouteNext, dl: &'a mut RequestDeadline,
+) -> BoxFuture<'a, Res<Option<HttpResponseData>>> {
+  let fut = call_route_entry_fut(state, entry, req, res, next);
+  if entry.desc.options.timeout_ms.is_none() && dl.timeout_ms == 0 && dl.state.is_none() { fut } else { with_route_timeout_mut_boxed(entry.desc.options.timeout_ms, dl, fut) }
+}
+
+#[cold]
+#[inline(never)]
+fn with_route_timeout_boxed(override_ms: Option<u64>, dl: RequestDeadline, fut: RouteOut) -> RouteOut {
+  Box::pin(async move { with_route_timeout(override_ms, &dl, fut).await })
+}
+
+#[inline]
+fn run_route_with_timeout(state: &Arc<ServerState>, entry: &Arc<RouteEntry>, req: Request, res: &Response, next: RouteNext, dl: &RequestDeadline) -> RouteOut {
+  let fut = call_route_entry_fut(state, entry, req, res, next);
+  if entry.desc.options.timeout_ms.is_none() && dl.timeout_ms == 0 && dl.state.is_none() { fut } else { with_route_timeout_boxed(entry.desc.options.timeout_ms, dl.clone(), fut) }
 }
 
 fn resolve_other_methods(state: &ServerState, req: &Request, res: &Response, is_options: bool, has_route_check: bool, other_methods: Vec<RouteCandidate<'_>>) -> Res<bool> {
@@ -301,7 +350,68 @@ impl Drop for ChainPersistGuard<'_> {
   }
 }
 
-async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &Request, res: &Response, dl: &mut RequestDeadline) -> Res<Option<HttpResponseData>> {
+#[cold]
+#[inline(never)]
+fn dispatch_matched_cold(
+  state: &Arc<ServerState>, req: &Request, res: &Response, matched: Vec<RouteCandidate<'_>>, dl: &mut RequestDeadline, has_route_check: bool,
+) -> BoxFuture<'static, Res<(Option<HttpResponseData>, bool)>> {
+  let needs_pausable = matched.iter().any(|(_, e, _)| e.desc.options.timeout_ms.is_some());
+  let chain_dl = if needs_pausable {
+    let pausable = dl.to_pausable();
+    *dl = pausable.clone();
+    pausable
+  } else {
+    dl.clone()
+  };
+  let ctx = Arc::new(RouteChainCtx {
+    state: Arc::clone(state),
+    req: req.clone(),
+    res: res.clone(),
+    routes: matched.into_iter().map(|(id, e, p)| (id, Arc::clone(e), p)).collect(),
+    dl: chain_dl,
+    any_entered: AtomicBool::new(false),
+  });
+  Box::pin(async move {
+    let out = step_route_chain(Arc::clone(&ctx), 0).await?;
+    let all_bailed = has_route_check && !ctx.any_entered.load(Ordering::Acquire);
+    Ok((out, all_bailed))
+  })
+}
+
+#[cold]
+#[inline(never)]
+fn finish_unmatched_cold(
+  state: &Arc<ServerState>, snap: &Arc<DispatchSnapshot>, req: &Request, res: &Response, dl: &mut RequestDeadline, is_options: bool, all_bailed: bool,
+) -> BoxFuture<'static, Res<Option<HttpResponseData>>> {
+  let (state, snap, req, res, mut sub_dl) = (Arc::clone(state), Arc::clone(snap), req.clone(), res.clone(), dl.clone());
+  Box::pin(async move {
+    if all_bailed && !res.is_finalized() {
+      let other = snap.routes.other_methods_for_path(req.method(), req.path());
+      bail_if!(!other.is_empty() && resolve_other_methods(&state, &req, &res, is_options, true, other)?, Ok(None));
+    }
+    ensure!(res.is_finalized() || run_fallbacks(&state, &snap, &req, &res, &mut sub_dl).await?, HttpError::new(404, Some("Not Found")).into());
+    Ok(None)
+  })
+}
+
+#[cold]
+#[inline(never)]
+async fn invoke_single_with_step(
+  state: &Arc<ServerState>, entry: &Arc<RouteEntry>, params: Option<MatchedParams>, req: &Request, res: &Response, dl: &mut RequestDeadline,
+) -> Res<Option<HttpResponseData>> {
+  let dyn_step = params.map(|p| RouteStep::new(Some(p), Some(Arc::clone(&entry.desc)), entry.scoped_state.clone()));
+  let step = dyn_step.as_ref().unwrap_or(&entry.static_step);
+  let mut persist = ChainPersistGuard { req, step, armed: true };
+  let req_for_route = req.with_prebuilt_step(step);
+  let result = run_route_with_timeout_mut(state, entry, req_for_route, res, noop_next(), dl).await;
+  if !(result.is_err() || matches!(result, Ok(Some(_))) || res.is_finalized()) {
+    persist.armed = false;
+  }
+  drop(persist);
+  result
+}
+
+async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &Arc<DispatchSnapshot>, req: &Request, res: &Response, dl: &mut RequestDeadline) -> Res<Option<HttpResponseData>> {
   let is_options = req.method().as_bytes() == b"OPTIONS";
   bail_if!(is_options && req.path() == "*", {
     res.finish_with(
@@ -315,7 +425,7 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchS
   });
   let (has_route_check, mut all_bailed) = (state.ctx.has_hooks_of::<ServerRouteCheckEvent>(), false);
   let out = match snap.routes.lookup(req.method(), req.path(), has_route_check) {
-    RouteLookup::Single(entry, params) => {
+    RouteLookup::Single(entry, mut params) => {
       if has_route_check
         && route_bailed(state, if params.is_some() || entry.scoped_state.is_some() { req.with_step(params.clone(), None, entry.scoped_state.clone()) } else { req.clone() }, &entry.desc)
       {
@@ -323,24 +433,20 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchS
         None
       } else {
         let _g = apply_route_request_overrides(req, state, &entry.desc.options);
-        let dyn_step = params.map(|p| RouteStep::new(Some(p), Some(Arc::clone(&entry.desc)), entry.scoped_state.clone()));
-        let step = dyn_step.as_ref().unwrap_or(&entry.static_step);
-        let mut persist = ChainPersistGuard { req, step, armed: true };
-        let req_for_route = req.with_prebuilt_step(step);
-        let result = with_route_timeout_mut(entry.desc.options.timeout_ms, dl, call_route_entry(state, entry, req_for_route, res, noop_next())).await;
-        if !(result.is_err() || matches!(result, Ok(Some(_))) || res.is_finalized()) {
-          persist.armed = false;
+        if entry.scoped_state.is_none() && req.try_activate_direct(&entry.desc, &mut params) {
+          let result = run_route_with_timeout_mut(state, entry, req.clone(), res, noop_next(), dl).await;
+          if !(result.is_err() || matches!(result, Ok(Some(_))) || res.is_finalized()) {
+            req.deactivate_direct();
+          }
+          result?
+        } else {
+          invoke_single_with_step(state, entry, params, req, res, dl).await?
         }
-        drop(persist);
-        result?
       }
     }
     RouteLookup::Matched(matched) => {
-      let pausable = dl.to_pausable();
-      *dl = pausable.clone();
-      let ctx = Arc::new((Arc::clone(state), req.clone(), res.clone(), matched.into_iter().map(|(id, e, p)| (id, Arc::clone(e), p)).collect(), pausable, AtomicBool::new(false)));
-      let out = run_chain(Arc::clone(&ctx), 0).await?;
-      all_bailed = has_route_check && !ctx.5.load(Ordering::Acquire);
+      let (out, bailed) = dispatch_matched_cold(state, req, res, matched, dl, has_route_check).await?;
+      all_bailed = bailed;
       out
     }
     RouteLookup::MethodNotAllowed(allow_hdr) => return respond_allow(state, res, is_options, allow_hdr).map(|_| None),
@@ -350,13 +456,21 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchS
     }
     RouteLookup::NotFound => None,
   };
-  bail_if!(out.is_some(), Ok(out));
-  if all_bailed && !res.is_finalized() {
-    let other = snap.routes.other_methods_for_path(req.method(), req.path());
-    bail_if!(!other.is_empty() && resolve_other_methods(state, req, res, is_options, true, other)?, Ok(None));
+  bail_if!(out.is_some() || res.is_finalized(), Ok(out));
+  finish_unmatched_cold(state, snap, req, res, dl, is_options, all_bailed).await
+}
+
+#[inline]
+pub(super) fn step_global_mw(c: Arc<GlobalMwChain>, idx: usize) -> RouteOut {
+  if let Some(mw) = c.snap.global_hooks.middlewares.get(idx) {
+    let next = RouteNext::new(RouteNextState::Global(Arc::clone(&c)), idx + 1);
+    mw(c.req.clone(), c.res.clone(), next)
+  } else {
+    Box::pin(async move {
+      let mut sub_dl = c.dl.clone();
+      dispatch_route_and_fallbacks(&c.state, &c.snap, &c.req, &c.res, &mut sub_dl).await
+    })
   }
-  ensure!(res.is_finalized() || run_fallbacks(state, snap, req, res, dl).await?, HttpError::new(404, Some("Not Found")).into());
-  Ok(None)
 }
 
 async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnapshot>, req: &Request, res: &Response, on_send_ran: &mut bool, has_global: bool, dl: &mut RequestDeadline) -> Res {
@@ -380,18 +494,7 @@ async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnap
     let out = if hooks.middlewares.is_empty() {
       dispatch_route_and_fallbacks(state, snap, req, res, dl).await?
     } else {
-      let chain = super::run_mw_chain(
-        req.clone(),
-        res.clone(),
-        (Arc::clone(state), Arc::clone(snap), dl.clone()),
-        |e| &e.1.global_hooks.middlewares,
-        |c| {
-          Box::pin(async move {
-            let mut sub_dl = c.extra.2.clone();
-            dispatch_route_and_fallbacks(&c.extra.0, &c.extra.1, &c.req, &c.res, &mut sub_dl).await
-          })
-        },
-      );
+      let chain = step_global_mw(Arc::new(GlobalMwChain { req: req.clone(), res: res.clone(), state: Arc::clone(state), snap: Arc::clone(snap), dl: dl.clone() }), 0);
       with_dl(dl, chain).await?
     };
     if let Some(data) = out {
@@ -405,28 +508,30 @@ async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnap
   Ok(())
 }
 
-fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
-  Box::pin(async move {
-    let Some((_, entry, params)) = ctx.3.get(idx) else { return Ok(None) };
-    let (state, res, dl) = (&ctx.0, &ctx.2, &ctx.4);
-    if state.ctx.has_hooks_of::<ServerRouteCheckEvent>()
-      && route_bailed(state, if params.is_some() || entry.scoped_state.is_some() { ctx.1.with_step(params.clone(), None, entry.scoped_state.clone()) } else { ctx.1.clone() }, &entry.desc)
+pub(super) fn step_route_chain(ctx: Arc<RouteChainCtx>, mut idx: usize) -> RouteOut {
+  let has_route_check = ctx.state.ctx.has_hooks_of::<ServerRouteCheckEvent>();
+  while let Some((_, entry, params)) = ctx.routes.get(idx) {
+    if has_route_check
+      && route_bailed(&ctx.state, if params.is_some() || entry.scoped_state.is_some() { ctx.req.with_step(params.clone(), None, entry.scoped_state.clone()) } else { ctx.req.clone() }, &entry.desc)
     {
-      return run_chain(ctx, idx + 1).await;
+      idx += 1;
+      continue;
     }
-    let _g = apply_route_request_overrides(&ctx.1, state, &entry.desc.options);
-    let next: RouteNext = if idx + 1 >= ctx.3.len() {
-      noop_next()
-    } else {
-      let n = Arc::clone(&ctx);
-      Arc::new(move || run_chain(Arc::clone(&n), idx + 1))
-    };
-    ctx.5.store(true, Ordering::Release);
+    break;
+  }
+  if idx >= ctx.routes.len() {
+    return Box::pin(std::future::ready(Ok(None)));
+  }
+  Box::pin(async move {
+    let (_, entry, params) = &ctx.routes[idx];
+    let _g = apply_route_request_overrides(&ctx.req, &ctx.state, &entry.desc.options);
+    let next = if idx + 1 >= ctx.routes.len() { noop_next() } else { RouteNext::new(RouteNextState::Routes(Arc::clone(&ctx)), idx + 1) };
+    ctx.any_entered.store(true, Ordering::Release);
     let dyn_step = params.as_ref().map(|p| RouteStep::new(Some(p.clone()), Some(Arc::clone(&entry.desc)), entry.scoped_state.clone()));
     let step = dyn_step.as_ref().unwrap_or(&entry.static_step);
-    let mut persist = ChainPersistGuard { req: &ctx.1, step, armed: true };
-    let result = with_route_timeout(entry.desc.options.timeout_ms, dl, call_route_entry(state, entry, ctx.1.with_prebuilt_step(step), res, next)).await;
-    if !(result.is_err() || matches!(result, Ok(Some(_))) || res.is_finalized()) {
+    let mut persist = ChainPersistGuard { req: &ctx.req, step, armed: true };
+    let result = run_route_with_timeout(&ctx.state, entry, ctx.req.with_prebuilt_step(step), &ctx.res, next, &ctx.dl).await;
+    if !(result.is_err() || matches!(result, Ok(Some(_))) || ctx.res.is_finalized()) {
       persist.armed = false;
     }
     drop(persist);

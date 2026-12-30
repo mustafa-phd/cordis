@@ -1,6 +1,6 @@
 use super::{
-  FallbackHandle, HttpMiddleware, OnSendHook, PreHook, Res, RouteNext, RouteRes, Server, ServerHookHandle, async_handler, async_middleware, impl_hook_builders, impl_route_methods, run_mw_chain,
-  typed_handler,
+  FallbackHandle, HttpMiddleware, OnSendHook, PreHook, Res, RouteNext, RouteNextState, RouteOut, RouteRes, Server, ServerHookHandle, async_handler, async_middleware, impl_hook_builders,
+  impl_route_methods, typed_handler,
 };
 use crate::extract::Handler;
 use crate::protocol::*;
@@ -81,23 +81,51 @@ impl RouteHooks {
   impl_hook_builders!();
 }
 
+struct HookChain {
+  pre_handlers: Box<[PreHook]>,
+  middlewares: Box<[HttpMiddleware]>,
+  on_send: Box<[OnSendHook]>,
+  cb: HttpMiddleware,
+}
+
+pub(super) struct HookMwChain {
+  req: Request,
+  res: Response,
+  chain: Arc<HookChain>,
+  outer_next: RouteNext,
+}
+
+#[inline]
+pub(super) fn step_hook_mw(c: Arc<HookMwChain>, idx: usize) -> RouteOut {
+  if let Some(mw) = c.chain.middlewares.get(idx) {
+    let next = RouteNext::new(RouteNextState::Hooks(Arc::clone(&c)), idx + 1);
+    mw(c.req.clone(), c.res.clone(), next)
+  } else {
+    (c.chain.cb)(c.req.clone(), c.res.clone(), c.outer_next.clone())
+  }
+}
+
 pub(super) fn wrap_with_hooks(cb: HttpMiddleware, hooks: RouteHooks) -> HttpMiddleware {
   bail_if!(hooks.pre_handlers.is_empty() && hooks.middlewares.is_empty() && hooks.on_send.is_empty(), cb);
-  let chain = Arc::new((hooks.pre_handlers.into_boxed_slice(), hooks.middlewares.into_boxed_slice(), hooks.on_send.into_boxed_slice(), cb));
+  let has_pre_or_send = !hooks.pre_handlers.is_empty() || !hooks.on_send.is_empty();
+  let chain = Arc::new(HookChain { pre_handlers: hooks.pre_handlers.into_boxed_slice(), middlewares: hooks.middlewares.into_boxed_slice(), on_send: hooks.on_send.into_boxed_slice(), cb });
+  if !has_pre_or_send {
+    return Arc::new(move |req, res, outer_next| step_hook_mw(Arc::new(HookMwChain { req, res, chain: Arc::clone(&chain), outer_next }), 0));
+  }
   Arc::new(move |req, res, outer_next| {
     let chain = Arc::clone(&chain);
     Box::pin(async move {
-      run_pre_handlers(&chain.0, &req, &res).await?;
+      run_pre_handlers(&chain.pre_handlers, &req, &res).await?;
       if !res.is_finalized()
-        && let Some(d) = if chain.1.is_empty() {
-          (chain.3)(req.clone(), res.clone(), outer_next).await?
+        && let Some(d) = if chain.middlewares.is_empty() {
+          (chain.cb)(req.clone(), res.clone(), outer_next).await?
         } else {
-          run_mw_chain(req.clone(), res.clone(), (Arc::clone(&chain), outer_next), |e| &e.0.1, |c| (c.extra.0.3)(c.req.clone(), c.res.clone(), Arc::clone(&c.extra.1))).await?
+          step_hook_mw(Arc::new(HookMwChain { req: req.clone(), res: res.clone(), chain: Arc::clone(&chain), outer_next }), 0).await?
         }
       {
         res.apply_data(d);
       }
-      run_on_send_hooks(&chain.2, &req, &res).await?;
+      run_on_send_hooks(&chain.on_send, &req, &res).await?;
       Ok(None)
     })
   })

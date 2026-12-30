@@ -16,7 +16,7 @@ async fn single_route_persists_params_across_global_middleware_on_send_on_respon
     .wrap(&ctx, move |req, res, next| {
       let mw_log = mw_log.clone();
       async move {
-        let out = next().await;
+        let out = next.run().await;
         mw_log.push(format!("mw:route={:?}:org={:?}:id={:?}:err={}", req.matched_route(), req.param("org"), req.param("id"), out.is_err()));
         if out.is_ok() {
           res.set_header("x-mw-param", format!("{}/{}", req.param("org").unwrap_or("-"), req.param("id").unwrap_or("-")));
@@ -132,7 +132,7 @@ async fn multi_route_persists_terminal_params_across_success_error_panic_and_sta
     .wrap(&ctx, move |req, _res, next| {
       let mw_log = mw_log.clone();
       async move {
-        let out = next().await;
+        let out = next.run().await;
         mw_log.push(format!("mw:route={:?}:id={:?}:post={:?}:outer={:?}", req.matched_route(), req.param("id"), req.param("post_id"), req.param("outer_id")));
         out
       }
@@ -178,7 +178,7 @@ async fn multi_route_persists_terminal_params_across_success_error_panic_and_sta
     .unwrap();
 
   // Outer multi-route middleware matching /users/:outer_id/*
-  server.all(&ctx, "/users/:outer_id/*rest", async_middleware(|_req, _res, next| async move { next().await }), RouteOptions::new()).unwrap();
+  server.all(&ctx, "/users/:outer_id/*rest", async_middleware(|_req, _res, next| async move { next.run().await }), RouteOptions::new()).unwrap();
 
   server
     .get_async(&ctx, "/users/:id/posts/:post_id", |req, res| async move {

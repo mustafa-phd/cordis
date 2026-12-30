@@ -1,7 +1,13 @@
 mod body;
+pub(crate) mod file;
 mod into;
 
 pub use body::{FinalizedBody, ResponseInfo, ResponseRef, ResponseTrailers};
+#[cfg(feature = "static-files")]
+pub use file::SendFileOptions;
+#[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
+pub use file::native::NamedFile;
+pub use file::{ContentDisposition, DispositionType};
 #[cfg(feature = "json")]
 pub use into::Json;
 pub use into::{Html, IntoResponse, Postcard, Redirect, Text};
@@ -439,6 +445,21 @@ impl Response {
       },
       |slot| cordis_core::lock::into_inner(slot.inner).data,
     )
+  }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
+impl Response {
+  pub async fn send_file(&self, req: &crate::Request, fs: &cordis_fs::Fs, path: impl AsRef<str>, options: &SendFileOptions) -> Res<&Self> {
+    file::native::serve_single_file(req, self, fs, path.as_ref(), options).await?;
+    Ok(self)
+  }
+
+  pub async fn download(&self, req: &crate::Request, fs: &cordis_fs::Fs, path: impl AsRef<str>, filename: impl Into<String>, options: &SendFileOptions) -> Res<&Self> {
+    let mut opts = options.clone();
+    opts.disposition = Some(ContentDisposition::attachment_filename(filename)?);
+    file::native::serve_single_file(req, self, fs, path.as_ref(), &opts).await?;
+    Ok(self)
   }
 }
 

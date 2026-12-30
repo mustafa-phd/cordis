@@ -547,27 +547,44 @@ where
     }
   }))
 }
+struct ExactLengthStream<S> {
+  stream: Option<S>,
+  rem: u64,
+}
+impl<S: Stream<Item = Res<NativeBytes>> + Unpin> Stream for ExactLengthStream<S> {
+  type Item = Result<NativeBytes, NtexBoxErr>;
+  fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    let this = self.get_mut();
+    let Some(strm) = this.stream.as_mut() else { return Poll::Ready(None) };
+    loop {
+      match Pin::new(&mut *strm).poll_next(cx) {
+        Poll::Pending => return Poll::Pending,
+        Poll::Ready(Some(Ok(c))) if c.is_empty() => continue,
+        Poll::Ready(Some(Ok(c))) if c.len() as u64 > this.rem => {
+          (this.stream, this.rem) = (None, 0);
+          return Poll::Ready(Some(Err(Rc::new(std::io::Error::other("response stream exceeded content-length")) as NtexBoxErr)));
+        }
+        Poll::Ready(Some(Ok(c))) => {
+          this.rem -= c.len() as u64;
+          return Poll::Ready(Some(Ok(c)));
+        }
+        Poll::Ready(Some(Err(e))) => {
+          (this.stream, this.rem) = (None, 0);
+          return Poll::Ready(Some(Err(Rc::new(e) as NtexBoxErr)));
+        }
+        Poll::Ready(None) => {
+          this.stream = None;
+          let rem = std::mem::take(&mut this.rem);
+          return Poll::Ready((rem > 0).then(|| Err(Rc::new(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "response stream truncated")) as NtexBoxErr)));
+        }
+      }
+    }
+  }
+}
 fn encode_ntex_stream<S: Stream<Item = Res<NativeBytes>> + Unpin + 'static>(mut b: ntex::http::ResponseBuilder, stream: S, content_length: Option<u64>) -> HttpResponse {
   match content_length {
     Some(0) => b.body(NativeBytes::new()),
-    Some(len) => b.body(Body::from_message(SizedStream::new(
-      len,
-      Box::pin(futures_util::stream::unfold((Some(stream), len), |(strm, mut rem)| async move {
-        let mut s = strm?;
-        loop {
-          match s.next().await {
-            Some(Ok(c)) if c.is_empty() => continue,
-            Some(Ok(c)) if c.len() as u64 > rem => return Some((Err(Rc::new(std::io::Error::other("response stream exceeded content-length")) as NtexBoxErr), (None, 0))),
-            Some(Ok(c)) => {
-              rem -= c.len() as u64;
-              return Some((Ok(c), (Some(s), rem)));
-            }
-            Some(Err(e)) => return Some((Err(Rc::new(e) as NtexBoxErr), (None, 0))),
-            None => return (rem > 0).then(|| (Err(Rc::new(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "response stream truncated")) as NtexBoxErr), (None, 0))),
-          }
-        }
-      })),
-    ))),
+    Some(len) => b.body(Body::from_message(SizedStream::new(len, ExactLengthStream { stream: Some(stream), rem: len }))),
     None => b.streaming(stream.map(|x| x.map_err(|e| std::io::Error::other(e.to_string())))),
   }
 }
