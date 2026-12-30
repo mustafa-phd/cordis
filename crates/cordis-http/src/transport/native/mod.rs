@@ -4,17 +4,17 @@ mod fetch;
 mod pool;
 
 pub use connect::{HAPPY_EYEBALLS_DELAY, happy_eyeballs_race, interleave_addrs};
-pub(super) use connect::{connect_tcp_with_options, filter_addrs_for_local_address, resolve_host_addrs};
+pub(super) use connect::{connect_tcp_with_options, filter_addrs_for_local_address};
 use errors::net_err;
 use fetch::execute_fetch;
 pub(super) use pool::TcpSocketOptions;
-use pool::{AuthorityTargets, WorkerEnv};
+use pool::{AuthorityTargets, CustomDnsCacheMap, WorkerEnv};
 
 use super::proxy_wire::TlsArg;
 use super::trailer_wire::TrailerRegistry;
 use super::{FetchFuture, FetchInit, HttpTransport};
 use crate::body::HttpResponse;
-use crate::security::{DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, HttpTlsConfig, SsrfDnsCache};
+use crate::security::{DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, DnsResolver, HttpTlsConfig, SharedDnsResolver, SsrfDnsCache};
 #[cfg(feature = "tls")]
 use crate::security::{cached_http_rustls_client_config, cached_http_rustls_client_config_for_version, validated_tls_cache_builds, validated_tls_cache_hits, validated_tls_cache_len};
 #[cfg(feature = "tls")]
@@ -29,13 +29,14 @@ use ntex::{SharedCfg, time::Millis};
 use rustls::ClientConfig as RustlsClientConfig;
 use std::{
   cell::Cell, cell::RefCell, collections::HashMap, collections::hash_map::RandomState, future::Future, hash::BuildHasher, hash::Hash, hash::Hasher, net::IpAddr, pin::Pin, rc::Rc, sync::Arc,
-  sync::Mutex, sync::OnceLock, sync::atomic::AtomicBool, sync::atomic::AtomicUsize, sync::atomic::Ordering, thread::JoinHandle, time::Duration, time::Instant,
+  sync::Mutex, sync::OnceLock, sync::atomic::AtomicBool, sync::atomic::AtomicU64, sync::atomic::AtomicUsize, sync::atomic::Ordering, thread::JoinHandle, time::Duration, time::Instant,
 };
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use url::Url;
 
 const DEFAULT_WORKER_QUEUE_CAPACITY: usize = 1024;
 const DEFAULT_MAX_IN_FLIGHT_PER_WORKER: usize = 256;
+const CUSTOM_DNS_CACHE_CAPACITY: usize = 64;
 
 fn join_handles(hs: Vec<JoinHandle<()>>) {
   hs.into_iter().for_each(|h| drop(h.join()))
@@ -57,6 +58,7 @@ pub struct NtexTransportConfig {
   pub pool_max_idle_per_host: usize,
   pub tls: Option<HttpTlsConfig>,
   pub dns_cache: Option<SsrfDnsCache>,
+  pub dns_resolver: Option<SharedDnsResolver>,
   pub pin_ttl: Duration,
   pub local_address: Option<IpAddr>,
   pub tcp_nodelay: Option<bool>,
@@ -75,6 +77,7 @@ impl Default for NtexTransportConfig {
       pool_max_idle_per_host: DEFAULT_POOL_MAX_IDLE_PER_HOST,
       tls: None,
       dns_cache: None,
+      dns_resolver: None,
       pin_ttl,
       local_address: None,
       tcp_nodelay: None,
@@ -87,6 +90,9 @@ impl NtexTransportConfig {
   default_new!();
   value_setters!(workers: usize, worker_queue_capacity: usize, max_in_flight_per_worker: usize, pool_limit: usize, pool_idle_timeout: Duration, pool_max_idle_per_host: usize, pin_ttl: Duration);
   option_setters!(tls: HttpTlsConfig, dns_cache: SsrfDnsCache, local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig);
+  pub fn dns_resolver(mut self, resolver: Arc<dyn DnsResolver>) -> Self {
+    (self.dns_resolver = Some(SharedDnsResolver::new(resolver)), self).1
+  }
 }
 
 pub struct NtexHttpTransport {
@@ -99,6 +105,8 @@ pub struct NtexHttpTransport {
   closed: Arc<AtomicBool>,
   shutdown_notify: Arc<Notify>,
   dns: SsrfDnsCache,
+  custom_dns_caches: CustomDnsCacheMap,
+  next_custom_dns_id: Arc<AtomicU64>,
   pin_ttl: Duration,
   pending_trailers: Arc<AtomicUsize>,
   #[cfg(feature = "tls")]
@@ -137,10 +145,11 @@ impl NtexHttpTransport {
     let _ = default_tls;
     let (workers, handles, next_worker, worker_hasher, closed, shutdown_notify, pending_trailers) =
       (OnceLock::new(), Mutex::new(Vec::new()), AtomicUsize::new(0), RandomState::new(), Arc::new(AtomicBool::new(closed)), Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0)));
+    let (custom_dns_caches, next_custom_dns_id) = (Arc::new(Mutex::new(LruCache::with_capacity(CUSTOM_DNS_CACHE_CAPACITY))), Arc::new(AtomicU64::new(1)));
     #[cfg(feature = "tls")]
-    return Self { cfg, worker_count, workers, handles, next_worker, worker_hasher, closed, shutdown_notify, dns, pin_ttl, pending_trailers, default_tls };
+    return Self { cfg, worker_count, workers, handles, next_worker, worker_hasher, closed, shutdown_notify, dns, custom_dns_caches, next_custom_dns_id, pin_ttl, pending_trailers, default_tls };
     #[cfg(not(feature = "tls"))]
-    Self { cfg, worker_count, workers, handles, next_worker, worker_hasher, closed, shutdown_notify, dns, pin_ttl, pending_trailers }
+    Self { cfg, worker_count, workers, handles, next_worker, worker_hasher, closed, shutdown_notify, dns, custom_dns_caches, next_custom_dns_id, pin_ttl, pending_trailers }
   }
   pub fn with_config(cfg: NtexTransportConfig) -> Result<Self, HttpError> {
     if let Some(ka) = &cfg.tcp_keepalive {
@@ -150,9 +159,10 @@ impl NtexHttpTransport {
     let default_tls = (ensure!(cfg.tls.is_none(), HttpError::config_error("TLS support is disabled; enable the `tls` feature")), None).1;
     #[cfg(feature = "tls")]
     let default_tls = Some(cached_http_rustls_client_config(&cfg.tls.clone().unwrap_or_default())?);
-    let (dns, pin_ttl) = match &cfg.dns_cache {
-      Some(d) => (d.clone(), cfg.pin_ttl.min(d.ttl())),
-      None => (SsrfDnsCache::with_config(DnsCacheConfig { ttl: cfg.pin_ttl, ..DnsCacheConfig::default() }), cfg.pin_ttl),
+    let (dns, pin_ttl) = match (&cfg.dns_cache, &cfg.dns_resolver) {
+      (Some(d), _) => (d.clone(), cfg.pin_ttl.min(d.ttl())),
+      (None, Some(r)) => (SsrfDnsCache::with_config_and_async_resolver(DnsCacheConfig { ttl: cfg.pin_ttl, ..DnsCacheConfig::default() }, Arc::clone(r.as_arc())), cfg.pin_ttl),
+      (None, None) => (SsrfDnsCache::with_config(DnsCacheConfig { ttl: cfg.pin_ttl, ..DnsCacheConfig::default() }), cfg.pin_ttl),
     };
     let wc = cfg.workers.max(1);
     Ok(Self::make(cfg, wc, false, dns, pin_ttl, default_tls))
@@ -170,7 +180,8 @@ impl NtexHttpTransport {
     let mut senders = Vec::with_capacity(self.worker_count);
     for i in 0..self.worker_count {
       let (tx, mut rx) = mpsc::channel::<WorkerCmd>(queue_cap);
-      let (dns, max_pool, pin_ttl, pool_idle_timeout, pool_max_idle_per_host) = (self.dns.clone(), self.cfg.pool_limit, self.pin_ttl, self.cfg.pool_idle_timeout, self.cfg.pool_max_idle_per_host);
+      let (dns, custom_dns_caches, next_custom_dns_id, max_pool, pin_ttl, pool_idle_timeout, pool_max_idle_per_host) =
+        (self.dns.clone(), Arc::clone(&self.custom_dns_caches), Arc::clone(&self.next_custom_dns_id), self.cfg.pool_limit, self.pin_ttl, self.cfg.pool_idle_timeout, self.cfg.pool_max_idle_per_host);
       let tcp_opts = TcpSocketOptions { local_address: self.cfg.local_address, tcp_nodelay: self.cfg.tcp_nodelay, tcp_keepalive: self.cfg.tcp_keepalive };
       let (closed, shutdown_notify, pending_trailers) = (Arc::clone(&self.closed), Arc::clone(&self.shutdown_notify), Arc::clone(&self.pending_trailers));
       let h = std::thread::Builder::new()
@@ -181,7 +192,21 @@ impl NtexHttpTransport {
             let (preconnected, next_ticket) = (Rc::new(RefCell::new(HashMap::new())), Rc::new(Cell::new(0u64)));
             let race_io_cfg = SharedCfg::new("cordis-http-race").add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build();
             let trailer_registry = TrailerRegistry::with_counter(pending_trailers);
-            let env = WorkerEnv { pool, authority_targets, preconnected, next_ticket, race_io_cfg, dns, pin_ttl, pool_idle_timeout, pool_max_idle_per_host, tcp_opts, trailer_registry };
+            let env = WorkerEnv {
+              pool,
+              authority_targets,
+              preconnected,
+              next_ticket,
+              race_io_cfg,
+              dns,
+              custom_dns_caches,
+              next_custom_dns_id,
+              pin_ttl,
+              pool_idle_timeout,
+              pool_max_idle_per_host,
+              tcp_opts,
+              trailer_registry,
+            };
             let sem = Arc::new(Semaphore::new(max_in_flight));
             loop {
               let shut = shutdown_notify.notified();
@@ -298,6 +323,7 @@ impl NtexHttpTransport {
       let mut h = self.worker_hasher.build_hasher();
       init.unix_socket.as_deref().into_iter().for_each(|p| p.hash(&mut h));
       init.proxy.as_ref().into_iter().for_each(|p| ((p.scheme, p.port).hash(&mut h), crate::hash_ascii_lower(&p.host, &mut h)).1);
+      init.dns_resolver.as_ref().into_iter().for_each(|r| r.ptr_id().hash(&mut h));
       crate::hash_ascii_lower(url.scheme(), &mut h);
       url.host_str().into_iter().for_each(|host| crate::hash_ascii_lower(host, &mut h));
       url.port_or_known_default().unwrap_or(0).hash(&mut h);

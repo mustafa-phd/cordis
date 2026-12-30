@@ -1,12 +1,12 @@
 //! SSRF IP/hostname filtering, DNS pinning cache, and rustls TLS configuration.
 
-#[cfg(not(target_arch = "wasm32"))]
 mod dns;
 mod ssrf;
 mod tls;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use dns::{DEFAULT_DNS_CACHE_CAPACITY, DEFAULT_DNS_CACHE_TTL_MS, DEFAULT_DNS_LOOKUP_TIMEOUT_MS, DEFAULT_DNS_MAX_CONCURRENT_LOOKUPS, DnsCacheConfig, DnsResolverFn, SsrfDnsCache};
+pub use dns::{DnsResolveFuture, DnsResolver, SharedDnsResolver};
 pub(crate) use ssrf::normalize_hostname_cow;
 pub use ssrf::{
   IpClass, SSRF_BLOCKED_PREFIX, SsrfError, SsrfIpPolicy, classify_ip, classify_ipv4, classify_ipv6, is_blocked_hostname, is_blocked_hostname_for_policy, is_blocked_ip, is_blocked_ip_for_policy,

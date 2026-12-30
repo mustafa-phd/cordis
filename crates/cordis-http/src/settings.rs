@@ -1,7 +1,7 @@
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 use crate::security::cached_http_rustls_client_config;
 use crate::{body::RequestBody, error::ConfigValidationError, error::HttpError, headers::HeaderPatch, headers::HttpHeaders, proxy::CompiledProxy, proxy::ProxyConfig, proxy::encode_basic_auth};
-use crate::{retry::RetryConfig, retry::validate_retry_config, security::ClientIdentity, security::HttpTlsConfig};
+use crate::{retry::RetryConfig, retry::validate_retry_config, security::ClientIdentity, security::DnsResolver, security::HttpTlsConfig, security::SharedDnsResolver};
 use cordis_core::AbortSignal;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fmt, future::Future, net::IpAddr, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
@@ -133,6 +133,8 @@ pub struct HttpConfig {
   pub tcp_nodelay: Option<bool>,
   #[serde(default)]
   pub tcp_keepalive: Option<TcpKeepaliveConfig>,
+  #[serde(skip)]
+  pub dns_resolver: Option<SharedDnsResolver>,
 }
 impl fmt::Debug for HttpConfig {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -146,6 +148,7 @@ impl fmt::Debug for HttpConfig {
       .field("local_address", &self.local_address)
       .field("tcp_nodelay", &self.tcp_nodelay)
       .field("tcp_keepalive", &self.tcp_keepalive)
+      .field("dns_resolver", &self.dns_resolver)
       .finish()
   }
 }
@@ -196,6 +199,9 @@ impl HttpConfig {
   pub fn resolve_to_addrs(mut self, host: impl Into<String>, addrs: impl IntoIterator<Item = SocketAddr>) -> Self {
     (self.resolve_overrides.insert(host.into().to_ascii_lowercase(), addrs.into_iter().collect()), self).1
   }
+  pub fn dns_resolver(mut self, resolver: Arc<dyn DnsResolver>) -> Self {
+    (self.dns_resolver = Some(SharedDnsResolver::new(resolver)), self).1
+  }
   pub fn effective_pool_idle_timeout(&self) -> Duration {
     Duration::from_millis(self.pool_idle_timeout.unwrap_or(DEFAULT_POOL_IDLE_TIMEOUT_MS))
   }
@@ -212,6 +218,7 @@ impl HttpConfig {
       && self.proxy.is_none()
       && self.unix_socket.is_none()
       && self.resolve_overrides.is_empty()
+      && self.dns_resolver.is_none()
       && for_copy_cfg_fields!(all_none)
   }
   pub fn merge_all<'a>(configs: impl IntoIterator<Item = &'a Self>) -> Self {
@@ -221,16 +228,18 @@ impl HttpConfig {
     let (mut rest, mut n, mut spill) = ([second; 4], 1usize, Vec::new());
     it.for_each(|c| if n < rest.len() { (rest[n], n) = (c, n + 1) } else { spill.push(c) });
     let all = || std::iter::once(first).chain(rest[..n].iter().copied()).chain(spill.iter().copied());
-    let (mut acc, mut last_base, mut last_tls, mut last_proxy, mut last_uds, mut hdr_ops, mut hdr_srcs, mut retry) = (Self::default(), None, None, None, None, 0usize, 0usize, None::<RetryConfig>);
+    let (mut acc, mut last_base, mut last_tls, mut last_proxy, mut last_uds, mut last_dns, mut hdr_ops, mut hdr_srcs, mut retry) =
+      (Self::default(), None, None, None, None, None, 0usize, 0usize, None::<RetryConfig>);
     for ov in all() {
       macro_rules! ov_copy { ($($f:ident),*) => { $(if let Some(v) = ov.$f { acc.$f = Some(v); })* }; }
       for_copy_cfg_fields!(ov_copy);
-      (last_base, last_tls, last_proxy, last_uds) = (ov.base_url.as_ref().or(last_base), ov.tls.as_ref().or(last_tls), ov.proxy.as_ref().or(last_proxy), ov.unix_socket.as_ref().or(last_uds));
+      (last_base, last_tls, last_proxy, last_uds, last_dns) =
+        (ov.base_url.as_ref().or(last_base), ov.tls.as_ref().or(last_tls), ov.proxy.as_ref().or(last_proxy), ov.unix_socket.as_ref().or(last_uds), ov.dns_resolver.as_ref().or(last_dns));
       (!ov.headers.is_empty()).then(|| (hdr_ops, hdr_srcs) = (hdr_ops + ov.headers.entries().len(), hdr_srcs + 1));
       ov.retry.as_ref().into_iter().for_each(|o| retry = Some(retry.as_ref().map_or_else(|| o.clone(), |b| b.merge(o))));
       ov.resolve_overrides.iter().for_each(|(h, a)| drop(acc.resolve_overrides.insert(h.to_ascii_lowercase(), a.clone())));
     }
-    (acc.base_url, acc.tls, acc.proxy, acc.unix_socket, acc.retry) = (last_base.cloned(), last_tls.cloned(), last_proxy.cloned(), last_uds.cloned(), retry);
+    (acc.base_url, acc.tls, acc.proxy, acc.unix_socket, acc.dns_resolver, acc.retry) = (last_base.cloned(), last_tls.cloned(), last_proxy.cloned(), last_uds.cloned(), last_dns.cloned(), retry);
     acc.headers = match hdr_srcs {
       0 => HeaderPatch::new(),
       1 => all().find(|c| !c.headers.is_empty()).map_or_else(HeaderPatch::new, |c| c.headers.clone()),
@@ -285,6 +294,9 @@ impl RequestConfig {
   }
   pub fn unix_socket(mut self, v: impl Into<String>) -> Self {
     (self.config.unix_socket = Some(v.into()), self).1
+  }
+  pub fn dns_resolver(mut self, resolver: Arc<dyn DnsResolver>) -> Self {
+    (self.config.dns_resolver = Some(SharedDnsResolver::new(resolver)), self).1
   }
   pub fn method(mut self, v: impl Into<String>) -> Self {
     (self.method = Some(v.into()), self).1

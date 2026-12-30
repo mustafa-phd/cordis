@@ -63,6 +63,12 @@ pub(super) fn classify_io_error(io_e: &io::Error, method: &str, url: &str, timeo
   }
   net_err(method, url, io_e.to_string())
 }
+pub(super) fn classify_dns_error(err: HttpError, method: &str, url: &str, proxy: bool) -> HttpError {
+  match err.code() {
+    None | Some(HttpErrorCode::DnsError) => coded_err(HttpErrorCode::DnsError, method, url, if proxy { format!("proxy {}", err.message()) } else { err.message().to_owned() }),
+    Some(_) => err,
+  }
+}
 pub(super) fn classify_ssrf_error(err: &SsrfError, method: &str, url: &str, proxy: bool) -> HttpError {
   let reason = err.sanitized_reason();
   match err {

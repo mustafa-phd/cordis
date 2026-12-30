@@ -13,7 +13,7 @@ use ntex::tls::rustls::TlsConnector;
 use ntex::{Error as NtexError, SharedCfg, service::Ctx, service::Service, time::timeout};
 #[cfg(feature = "tls")]
 use std::sync::Arc;
-use std::{cell::RefCell, collections::HashMap, future::Future, io, net::IpAddr, net::SocketAddr, net::ToSocketAddrs, pin::Pin, rc::Rc, time::Duration};
+use std::{cell::RefCell, collections::HashMap, future::Future, io, net::IpAddr, net::SocketAddr, pin::Pin, rc::Rc, time::Duration};
 
 pub const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 pub fn interleave_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
@@ -126,19 +126,6 @@ pub(in crate::transport) fn filter_addrs_for_local_address(addrs: &mut Vec<Socke
   }
   Ok(())
 }
-pub(in crate::transport) async fn resolve_host_addrs(raw_host: &str, port: u16) -> Result<Vec<SocketAddr>, NtexError<ConnectError>> {
-  let trimmed = raw_host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(raw_host);
-  if let Ok(ip) = trimmed.parse::<IpAddr>() {
-    return Ok(vec![SocketAddr::new(ip, port)]);
-  }
-  let host = trimmed.to_owned();
-  let resolved = ntex::rt::spawn_blocking(move || (host.as_str(), port).to_socket_addrs().map(|it| it.collect::<Vec<_>>()))
-    .await
-    .map_err(|e| NtexError::from(ConnectError::Resolver(io::Error::other(e))))?
-    .map_err(|e| NtexError::from(ConnectError::Resolver(e)))?;
-  ensure!(!resolved.is_empty(), NtexError::from(ConnectError::NoRecords));
-  Ok(resolved)
-}
 fn build_socket2_keepalive(ka: TcpKeepaliveConfig) -> socket2::TcpKeepalive {
   #[allow(unused_mut)]
   let mut keepalive = socket2::TcpKeepalive::new().with_time(ka.idle);
@@ -232,7 +219,7 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for HappyEyeballsConnector {
         );
       }
     } else if addrs.is_empty() {
-      addrs = resolve_host_addrs(req.host(), req.port()).await?;
+      return Err(NtexError::from(ConnectError::NoRecords));
     }
     filter_addrs_for_local_address(&mut addrs, self.tcp_opts.local_address).map_err(|msg| conn_err(io::ErrorKind::InvalidInput, msg))?;
     if addrs.len() == 1 {

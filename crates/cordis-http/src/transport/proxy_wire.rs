@@ -1,7 +1,7 @@
 use super::h1_wire::{
   CursorBuf, FramingError, H1FramingError, H1FramingHooks, H1Phase, HeadParseError, HeadStep, WriteBufs, drive_h1_framing, move_read_bytes, parse_h1_request_head, parse_h1_response_head,
 };
-use super::native::{HAPPY_EYEBALLS_DELAY, TcpSocketOptions, connect_tcp_with_options, filter_addrs_for_local_address, happy_eyeballs_race, interleave_addrs, resolve_host_addrs};
+use super::native::{HAPPY_EYEBALLS_DELAY, TcpSocketOptions, connect_tcp_with_options, filter_addrs_for_local_address, happy_eyeballs_race, interleave_addrs};
 use crate::{error::HttpErrorCode, headers::is_valid_http_field_value, proxy::ProxyScheme, security::SSRF_BLOCKED_PREFIX, security::is_blocked_ip};
 use ntex::{Error as NtexError, SharedCfg, codec::Decoder, connect::Connect, connect::ConnectError, http::StatusCode, util::BytesMut as NtexBytesMut};
 use ntex::{io::Base, io::FilterBuf, io::FilterLayer, io::Io, io::Layer, io::Sealed, service::Ctx, service::Service};
@@ -149,8 +149,8 @@ impl Decoder for ConnectCodec {
 }
 #[derive(Clone)]
 pub(super) struct ProxyBase {
+  #[cfg(feature = "tls")]
   host: String,
-  port: u16,
   proxy_addrs: Option<Arc<[SocketAddr]>>,
   bp: bool,
   #[cfg(feature = "tls")]
@@ -158,9 +158,9 @@ pub(super) struct ProxyBase {
   tcp_opts: TcpSocketOptions,
 }
 impl ProxyBase {
-  pub(super) fn new(host: String, port: u16, proxy_addrs: Option<Arc<[SocketAddr]>>, bp: bool, proxy_https: bool, tls: &TlsArg, tcp_opts: TcpSocketOptions) -> Self {
+  pub(super) fn new(host: String, proxy_addrs: Option<Arc<[SocketAddr]>>, bp: bool, proxy_https: bool, tls: &TlsArg, tcp_opts: TcpSocketOptions) -> Self {
     #[cfg(not(feature = "tls"))]
-    let _ = (proxy_https, tls);
+    let _ = (host, proxy_https, tls);
     #[cfg(feature = "tls")]
     let proxy_tls = proxy_https.then(|| {
       if tls.alpn_protocols.len() == 1 && tls.alpn_protocols[0].as_slice() == b"http/1.1" {
@@ -171,16 +171,14 @@ impl ProxyBase {
       }
     });
     #[cfg(feature = "tls")]
-    return Self { host, port, proxy_addrs, bp, proxy_tls, tcp_opts };
+    return Self { host, proxy_addrs, bp, proxy_tls, tcp_opts };
     #[cfg(not(feature = "tls"))]
-    Self { host, port, proxy_addrs, bp, tcp_opts }
+    Self { proxy_addrs, bp, tcp_opts }
   }
   async fn connect_tcp(&self, cfg: SharedCfg) -> Result<Io<Base>, NtexError<ConnectError>> {
-    let mut addrs = if let Some(addrs) = &self.proxy_addrs {
-      ensure!(!addrs.is_empty(), NtexError::from(ConnectError::NoRecords));
-      addrs.to_vec()
-    } else {
-      resolve_host_addrs(&self.host, self.port).await?
+    let mut addrs = match &self.proxy_addrs {
+      Some(addrs) if !addrs.is_empty() => addrs.to_vec(),
+      _ => return Err(NtexError::from(ConnectError::NoRecords)),
     };
     filter_addrs_for_local_address(&mut addrs, self.tcp_opts.local_address).map_err(|msg| conn_err(io::ErrorKind::InvalidInput, msg))?;
     if addrs.len() == 1 {
@@ -353,24 +351,7 @@ impl SocksProxyConnector {
       ensure!(!trimmed.as_bytes().contains(&0), typed_conn_err(io::ErrorKind::InvalidInput, HttpErrorCode::ConfigError, "SOCKS target domain contains NUL byte"));
       return Ok(SocksTarget::Domain(trimmed.to_owned(), port));
     }
-    let resolved = resolve_host_addrs(trimmed, port).await?;
-    if self.base.bp {
-      for sa in &resolved {
-        ensure!(
-          !is_blocked_ip(sa.ip(), self.allow_loopback),
-          typed_conn_err(io::ErrorKind::PermissionDenied, HttpErrorCode::PolicyDenied, format!("{SSRF_BLOCKED_PREFIX} target resolves to a blocked IP address"))
-        );
-      }
-    }
-    let chosen = if is_socks4 {
-      resolved
-        .into_iter()
-        .find(SocketAddr::is_ipv4)
-        .ok_or_else(|| typed_conn_err(io::ErrorKind::InvalidInput, HttpErrorCode::ConfigError, "SOCKS4 does not support IPv6 targets; use socks4a or socks5"))?
-    } else {
-      resolved[0]
-    };
-    Ok(SocksTarget::Ip(chosen.ip(), chosen.port()))
+    Err(NtexError::from(ConnectError::NoRecords))
   }
 
   async fn handshake_socks5(&self, io: &Io<Sealed>, target: SocksTarget) -> Result<(), NtexError<ConnectError>> {

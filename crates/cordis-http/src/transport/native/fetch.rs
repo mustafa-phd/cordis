@@ -1,5 +1,5 @@
 use super::connect::{HAPPY_EYEBALLS_DELAY, PreconnectGuard, connect_tcp_with_options, filter_addrs_for_local_address, happy_eyeballs_race, interleave_addrs};
-use super::errors::{classify_client_error, classify_io_error, classify_payload_error, classify_ssrf_error, net_err};
+use super::errors::{classify_client_error, classify_dns_error, classify_io_error, classify_payload_error, classify_ssrf_error, net_err};
 use super::pool::{AuthorityKeyRef, ClientPoolKeyRef, PoolKeyBase, TcpSocketOptions, WorkerEnv, build_dedicated_client, get_or_build_client};
 use crate::body::{HttpResponse, HttpVersion, RequestBody, ResponseBody, TrailersFuture, bytes_to_native, native_to_bytes, ready_trailers};
 use crate::proxy::ProxyScheme;
@@ -74,32 +74,48 @@ pub(super) async fn execute_fetch(
       );
     }
     let ssrf_err = |m: &str| HttpError::policy_denied(format!("{SSRF_BLOCKED_PREFIX} {m}"));
+    let (dns_resolver_id, active_dns) = env.active_dns(init.dns_resolver.as_ref());
+    let needs_local_target_dns = init.block_private_ips || init.proxy.as_ref().is_none_or(|p| p.is_socks() && !p.scheme.is_remote_dns());
     let resolved_pinned = if init.unix_socket.is_some() {
       None
-    } else if !init.block_private_ips {
-      init.pinned_addrs.take()
     } else if let Some(addrs) = init.pinned_addrs.take() {
-      ensure!(!addrs.is_empty(), ssrf_err("empty pinned address list"));
-      (ensure!(!addrs.iter().any(|sa| is_blocked_ip(sa.ip(), init.allow_loopback)), ssrf_err("target resolves to a blocked IP address")), Some(addrs)).1
-    } else {
+      if init.block_private_ips {
+        ensure!(!addrs.is_empty(), ssrf_err("empty pinned address list"));
+        ensure!(!addrs.iter().any(|sa| is_blocked_ip(sa.ip(), init.allow_loopback)), ssrf_err("target resolves to a blocked IP address"));
+      }
+      Some(addrs)
+    } else if !needs_local_target_dns {
+      None
+    } else if init.block_private_ips {
       let host = url.host_str().ok_or_else(|| ssrf_err("missing target host"))?;
       Some(
-        env
-          .dns
+        active_dns
           .resolve_host_port_with_loopback(host, url.port_or_known_default().unwrap_or(80), init.allow_loopback)
           .await
           .map_err(|e| classify_ssrf_error(&e, &init.method, &sanitize_parsed_url(&url), false))?,
       )
+    } else {
+      let host = url.host_str().ok_or_else(|| HttpError::with_code(HttpErrorCode::DnsError, init.method.as_ref(), &sanitize_parsed_url(&url), "missing target host", None))?;
+      Some(
+        active_dns
+          .resolve_host_port(host, url.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 }))
+          .await
+          .map_err(|e| classify_dns_error(e, &init.method, &sanitize_parsed_url(&url), false))?,
+      )
     };
     ensure!(!resolved_pinned.as_ref().is_some_and(Vec::is_empty), HttpError::with_code(HttpErrorCode::DnsError, init.method.as_ref(), &sanitize_parsed_url(&url), "no addresses", None));
-    let resolved_proxy_addrs = match (&init.proxy, init.block_private_ips) {
-      (Some(p), true) => {
-        let mut addrs = env.dns.resolve_host_port_with_loopback(&p.host, p.port, init.allow_loopback).await.map_err(|e| classify_ssrf_error(&e, &init.method, &sanitize_parsed_url(&url), true))?;
+    let resolved_proxy_addrs = match &init.proxy {
+      Some(p) => {
+        let mut addrs = if init.block_private_ips {
+          active_dns.resolve_host_port_with_loopback(&p.host, p.port, init.allow_loopback).await.map_err(|e| classify_ssrf_error(&e, &init.method, &sanitize_parsed_url(&url), true))?
+        } else {
+          active_dns.resolve_host_port(&p.host, p.port).await.map_err(|e| classify_dns_error(e, &init.method, &sanitize_parsed_url(&url), true))?
+        };
         ensure!(!addrs.is_empty(), HttpError::with_code(HttpErrorCode::DnsError, init.method.as_ref(), &sanitize_parsed_url(&url), "proxy no addresses", None));
         filter_addrs_for_local_address(&mut addrs, tcp_opts.local_address).map_err(|msg| net_err(&init.method, &sanitize_parsed_url(&url), msg))?;
         Some(addrs)
       }
-      _ => None,
+      None => None,
     };
     if !init.headers.is_empty() {
       let map = init.headers.as_ntex();
@@ -139,7 +155,8 @@ pub(super) async fn execute_fetch(
       init.block_private_ips,
       init.allow_loopback,
       connect_timeout,
-      if init.block_private_ips { env.dns.generation() } else { 0 },
+      if init.block_private_ips { active_dns.generation() } else { 0 },
+      dns_resolver_id,
       tcp_opts,
     );
     let key_target = init.proxy.as_ref().map(|p| (is_https, p.scheme, AsciiStr(p.host.as_str()), p.port, resolved_proxy_addrs.as_deref(), p.auth_digest()));
@@ -321,7 +338,19 @@ pub(super) async fn execute_fetch(
         }
         other => other,
       };
-      let try_next = !is_last && init.body.is_replayable() && matches!(&res, Ok(Err(e)) if matches!(&**e, ClientError::Connect(_)));
+      let is_fallback_connect_err = |e: &ClientError| match e {
+        ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io_e))) => {
+          #[cfg(feature = "tls")]
+          if io_e.get_ref().is_some_and(|inner| inner.is::<rustls::Error>()) {
+            return false;
+          }
+          !io_e.get_ref().is_some_and(|inner| inner.is::<crate::transport::proxy_wire::WireTypedError>() || inner.is::<HttpError>())
+        }
+        ClientError::Connect(ntex::client::error::ConnectError::SslIsNotSupported | ntex::client::error::ConnectError::InvalidInput) => false,
+        ClientError::Connect(_) => true,
+        _ => false,
+      };
+      let try_next = !is_last && init.body.is_replayable() && matches!(&res, Ok(Err(e)) if is_fallback_connect_err(e));
       last_res = Some(res);
       if !try_next {
         break;

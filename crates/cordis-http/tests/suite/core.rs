@@ -1875,6 +1875,7 @@ async fn fluent_config_builders_timeout_drop_and_connect_codec() {
       local_address: None,
       tcp_nodelay: None,
       tcp_keepalive: None,
+      dns_resolver: None,
     }
   );
   assert_eq!(HttpConfig::new().with_proxy(proxy.clone()), HttpConfig::new().proxy(proxy));
@@ -2956,4 +2957,62 @@ fn tcp_socket_options_config_merge_validation_and_wasm_stub() {
   let e3 = WasmStubTransport.fetch(url, i3).now_or_never().unwrap().unwrap_err();
   assert_eq!(e3.code(), Some(HttpErrorCode::ConfigError));
   assert!(e3.message().contains("tcp_keepalive"), "unexpected wasm error: {}", e3.message());
+}
+
+#[test]
+fn dns_resolver_config_partial_eq_merge_serde_postcard_and_wasm_stub() {
+  use cordis_http::{DnsResolveFuture, DnsResolver, SharedDnsResolver, WasmStubTransport};
+  use futures_util::FutureExt;
+  use std::net::SocketAddr;
+
+  struct StubResolver(u8);
+  impl DnsResolver for StubResolver {
+    fn resolve(&self, _host: &str, port: u16) -> DnsResolveFuture {
+      let octet = self.0;
+      Box::pin(async move { Ok(vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, octet)), port)]) })
+    }
+  }
+
+  let r1: Arc<dyn DnsResolver> = Arc::new(StubResolver(1));
+  let r2: Arc<dyn DnsResolver> = Arc::new(StubResolver(2));
+
+  assert_eq!(SharedDnsResolver::new(Arc::clone(&r1)), SharedDnsResolver::new(Arc::clone(&r1)));
+  assert_ne!(SharedDnsResolver::new(Arc::clone(&r1)), SharedDnsResolver::new(Arc::clone(&r2)));
+
+  let cfg1 = HttpConfig::new().base_url("https://svc.example.test").timeout(2_500).dns_resolver(Arc::clone(&r1));
+  let cfg1_same = HttpConfig::new().base_url("https://svc.example.test").timeout(2_500).dns_resolver(Arc::clone(&r1));
+  let cfg2 = HttpConfig::new().base_url("https://svc.example.test").timeout(2_500).dns_resolver(Arc::clone(&r2));
+  assert!(!HttpConfig::new().dns_resolver(Arc::clone(&r1)).is_empty());
+  assert_eq!(cfg1, cfg1_same);
+  assert_ne!(cfg1, cfg2);
+  assert!(format!("{cfg1:?}").contains("dns_resolver"));
+
+  // Merge preserves base resolver when override omits it, and overrides when set.
+  let merged_keep = cfg1.merge(&HttpConfig::new().timeout(5_000));
+  assert_eq!(merged_keep.dns_resolver, cfg1.dns_resolver);
+  assert_eq!(merged_keep.timeout, Some(5_000));
+  let merged_ov = cfg1.merge(&HttpConfig::new().dns_resolver(Arc::clone(&r2)));
+  assert_eq!(merged_ov.dns_resolver, cfg2.dns_resolver);
+
+  // Postcard round-trip with dns_resolver set and unset.
+  let expected_no_resolver = HttpConfig { dns_resolver: None, ..cfg1.clone() };
+  assert_eq!(from_postcard_bytes::<HttpConfig>(&to_postcard_bytes(&cfg1).unwrap()).unwrap(), expected_no_resolver);
+  assert_eq!(from_postcard_bytes::<HttpConfig>(&to_postcard_bytes(&expected_no_resolver).unwrap()).unwrap(), expected_no_resolver);
+
+  // JSON round-trip with dns_resolver set and unset.
+  #[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+  {
+    let jv = serde_json::to_value(&cfg1).unwrap();
+    assert!(cordis_http::config_schema().validate(&json_to_cv(&jv)).is_ok());
+    let rt: HttpConfig = serde_json::from_value(jv).unwrap();
+    assert_eq!(rt, expected_no_resolver);
+  }
+
+  // WasmStubTransport rejects custom dns_resolver with ConfigError.
+  let url = Url::parse("https://example.test/").unwrap();
+  let mut init = FetchInit { method: "GET".into(), ..FetchInit::default() };
+  init.dns_resolver = Some(SharedDnsResolver::new(r1));
+  let err = WasmStubTransport.fetch(url, init).now_or_never().unwrap().unwrap_err();
+  assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+  assert!(err.message().contains("dns_resolver"), "unexpected wasm error: {}", err.message());
 }
