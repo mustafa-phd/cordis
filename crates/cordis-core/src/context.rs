@@ -39,7 +39,7 @@ pub(super) fn tls_lease_shard() -> usize {
 type ContextLeaseTable = OnceLock<Box<[Arc<PaddedLease<Context>>; LEASE_SHARDS]>>;
 
 pub(super) struct RootState {
-  pub(super) runtime_id: u64,
+  runtime_id: u64,
   pub(super) runtime: Arc<RuntimeTracker>,
   pub(super) services: Arc<ServiceRegistryInner>,
   pub(super) components: Arc<ComponentRegistryInner>,

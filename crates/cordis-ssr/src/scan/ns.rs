@@ -7,7 +7,7 @@ const FOREIGN_BREAKOUT_TAGS: &[&[u8]] = &[
   b"listing", b"menu", b"meta", b"nobr", b"ol", b"p", b"pre", b"ruby", b"s", b"small", b"span", b"strike", b"strong", b"sub", b"sup", b"table", b"tt", b"u", b"ul", b"var",
 ];
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TagPending {
+pub(super) enum TagPending {
   None,
   OpenTemplate,
   CloseTemplate,
@@ -35,7 +35,7 @@ impl TagMatch {
     if self != Self::None { self } else { f() }
   }
 }
-pub(crate) struct NsStack {
+pub(super) struct NsStack {
   stack: [u8; 64],
   pub(super) len: u8,
   pub(super) overflow: usize,
@@ -47,18 +47,18 @@ impl Default for NsStack {
 }
 impl NsStack {
   #[inline(always)]
-  pub(crate) fn reset(&mut self) {
+  pub(super) fn reset(&mut self) {
     (self.len, self.overflow) = (0, 0);
   }
   fn top(&self) -> Option<u8> {
     self.len.checked_sub(1).map(|i| self.stack[i as usize])
   }
   #[inline(always)]
-  pub(crate) fn in_foreign(&self) -> bool {
+  pub(super) fn in_foreign(&self) -> bool {
     self.overflow > 0 || self.top().is_some_and(|f| f <= 3)
   }
   #[inline(always)]
-  pub(crate) fn is_root(&self) -> bool {
+  pub(super) fn is_root(&self) -> bool {
     self.len == 0 && self.overflow == 0
   }
   fn pop_foreign(&mut self) {
@@ -127,10 +127,10 @@ impl NsStack {
       .or_else(|| top.filter(|&t| (5..=9).contains(&t)).map_or(TagMatch::None, |_| first_match(&[(b"mglyph" as &[u8], 2u8), (b"malignmark", 3)], |(t, f)| chk(t, TagPending::OpenNs(f)))))
       .or_else(|| first_match(RAW_TAGS, |rt| chk(rt.as_bytes(), TagPending::OpenRaw(rt))))
   }
-  pub(crate) fn hit(&self, is_open: bool, tag: &[u8]) -> TagPending {
+  pub(super) fn hit(&self, is_open: bool, tag: &[u8]) -> TagPending {
     if let TagMatch::Hit(p) = self.classify_tag(is_open, tag, true) { p } else { TagPending::None }
   }
-  pub(crate) fn apply_ns_pending(&mut self, pending: TagPending, self_closing: bool, attr_matched: bool) {
+  pub(super) fn apply_ns_pending(&mut self, pending: TagPending, self_closing: bool, attr_matched: bool) {
     match pending {
       TagPending::OpenNs(frame) if !self_closing => self.push(frame),
       TagPending::CloseNs(frame) => self.pop(frame),

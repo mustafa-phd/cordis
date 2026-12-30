@@ -12,13 +12,13 @@ default = []
 cron-tz = []
 
 [dependencies]
-cordis-core = { path = "../cordis-core" }
 serde = { workspace = true }
 
 [dev-dependencies]
 postcard = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cordis-core = { path = "../cordis-core" }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

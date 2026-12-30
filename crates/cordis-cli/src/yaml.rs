@@ -103,7 +103,7 @@ impl YamlBudget {
   fn new(max_nodes: usize, max_bytes: usize) -> Self {
     Self { nodes: max_nodes, bytes: max_bytes, max_nodes, max_bytes }
   }
-  fn check_depth(&self, depth: usize, span: Span) -> Result<(), YamlError> {
+  fn check_depth(depth: usize, span: Span) -> Result<(), YamlError> {
     if depth > MAX_EVAL_DEPTH { Err(YamlError::at(format!("YAML nesting depth limit exceeded (max {MAX_EVAL_DEPTH})"), span)) } else { Ok(()) }
   }
   fn consume(&mut self, nodes: usize, bytes: usize, span: Span) -> Result<(), YamlError> {
@@ -148,7 +148,7 @@ pub fn parse_yaml_with_limits(content: &str, max_nodes: usize, max_bytes: usize)
           push_val(ConfigValue::Null, &mut stack, &mut root);
           continue;
         };
-        if let Err(err) = budget.check_depth(stack.len().saturating_add(*anchored_depth), span).and_then(|()| budget.consume(*node_count, *byte_size, span)) {
+        if let Err(err) = YamlBudget::check_depth(stack.len().saturating_add(*anchored_depth), span).and_then(|()| budget.consume(*node_count, *byte_size, span)) {
           errors.push(err);
           break;
         }
@@ -188,7 +188,7 @@ pub fn parse_yaml_with_limits(content: &str, max_nodes: usize, max_bytes: usize)
         push_val(val, &mut stack, &mut root);
       }
       Event::SequenceStart(aid, ref tag) | Event::MappingStart(aid, ref tag) => {
-        if let Err(err) = budget.check_depth(stack.len().saturating_add(1), span).and_then(|()| budget.consume(1, YAML_NODE_OVERHEAD_BYTES, span)) {
+        if let Err(err) = YamlBudget::check_depth(stack.len().saturating_add(1), span).and_then(|()| budget.consume(1, YAML_NODE_OVERHEAD_BYTES, span)) {
           errors.push(err);
           break;
         }
@@ -423,7 +423,7 @@ fn apply_merge(target: &mut ConfigObject, val: &ConfigValue, depth: usize, budge
     }
     let (entry_nodes, val_bytes, val_depth) = subtree_cost(v, budget.nodes.saturating_add(1), budget.bytes.saturating_add(1));
     budget.consume(entry_nodes, val_bytes.saturating_add(k.len()), span)?;
-    budget.check_depth(depth.saturating_add(1).saturating_add(val_depth), span)?;
+    YamlBudget::check_depth(depth.saturating_add(1).saturating_add(val_depth), span)?;
     target.insert(k.clone(), v.clone());
   }
   Ok(())

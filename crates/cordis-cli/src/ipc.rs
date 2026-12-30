@@ -441,7 +441,7 @@ impl Supervisor {
       }
       let exit_status = WorkerExitStatus {
         code: if ipc_error && status.code() == Some(0) { Some(1) } else { status.code() },
-        signal: exit_status_signal(&status),
+        signal: exit_status_signal(status),
         started,
         uptime_ms: started_at.map(|t| t.elapsed().as_millis() as u64),
         exiting,
@@ -467,7 +467,7 @@ impl Supervisor {
   }
 }
 #[cfg(unix)]
-fn exit_status_signal(status: &std::process::ExitStatus) -> Option<SignalKind> {
+fn exit_status_signal(status: std::process::ExitStatus) -> Option<SignalKind> {
   use {SignalKind::*, std::os::unix::process::ExitStatusExt};
   const IS_BSD: bool = cfg!(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"));
   const MAP: &[(i32, SignalKind)] =
@@ -475,6 +475,6 @@ fn exit_status_signal(status: &std::process::ExitStatus) -> Option<SignalKind> {
   status.signal().and_then(|n| MAP.iter().find_map(|&(k, v)| (k == n).then_some(v)))
 }
 #[cfg(not(unix))]
-fn exit_status_signal(_status: &std::process::ExitStatus) -> Option<SignalKind> {
+fn exit_status_signal(_status: std::process::ExitStatus) -> Option<SignalKind> {
   None
 }

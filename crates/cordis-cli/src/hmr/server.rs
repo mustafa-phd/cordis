@@ -70,27 +70,35 @@ impl HmrHttpControl {
     }
     cookies.get(HMR_SESSION_COOKIE_NAME).is_some_and(|tok| Self::verify_digest(!self.events_cookie_token.is_empty(), self.events_cookie_digest, tok))
   }
-  fn reply_text(res: &Response, code: u16, msg: impl Into<String>) -> Result<(), ServerError> {
+  fn reply_text(res: &Response, code: u16, msg: impl Into<String>) {
     res.status(code).text(msg);
-    Ok(())
   }
   pub async fn handle_request(&self, req: &Request, res: &Response) -> Result<(), ServerError> {
     res.status(200);
-    let true = Self::is_valid_loopback_request(req) else { return Self::reply_text(res, 403, "forbidden") };
+    let true = Self::is_valid_loopback_request(req) else {
+      Self::reply_text(res, 403, "forbidden");
+      return Ok(());
+    };
     match (req.method(), req.path()) {
       ("GET" | "HEAD", HMR_CLIENT_ROUTE) => return self.handle_client_js(req, res, req.method() == "HEAD"),
       ("GET", HMR_EVENTS_ROUTE) if self.has_bearer(req) || self.has_cookie(req) => self.handle_events(req, res),
       ("POST", HMR_RELOAD_ROUTE) if self.has_bearer(req) => return self.handle_reload(req, res).await,
-      _ if !self.has_bearer(req) => return Self::reply_text(res, 401, "unauthorized"),
-      _ => return Self::reply_text(res, 404, "not found"),
+      _ if !self.has_bearer(req) => Self::reply_text(res, 401, "unauthorized"),
+      _ => Self::reply_text(res, 404, "not found"),
     }
     Ok(())
   }
   fn handle_client_js(&self, req: &Request, res: &Response, head: bool) -> Result<(), ServerError> {
-    let false = (self.auth_token.is_empty() || self.events_cookie_token.is_empty()) else { return Self::reply_text(res, 401, "unauthorized") };
+    let false = (self.auth_token.is_empty() || self.events_cookie_token.is_empty()) else {
+      Self::reply_text(res, 401, "unauthorized");
+      return Ok(());
+    };
     let opts = CookieOptions::new().with_path(HMR_EVENTS_ROUTE).with_same_site(SameSite::Strict);
     res.set_header("cache-control", "no-store");
-    let Ok(()) = res.set_cookie(HMR_SESSION_COOKIE_NAME, &self.events_cookie_token, &opts).map(|_| ()) else { return Self::reply_text(res, 500, "invalid cookie") };
+    let Ok(()) = res.set_cookie(HMR_SESSION_COOKIE_NAME, &self.events_cookie_token, &opts).map(|_| ()) else {
+      Self::reply_text(res, 500, "invalid cookie");
+      return Ok(());
+    };
     if head {
       _ = (Self::apply_cors(res, req), res.no_content())
     } else {
@@ -100,7 +108,8 @@ impl HmrHttpControl {
   }
   async fn handle_reload(&self, req: &Request, res: &Response) -> Result<(), ServerError> {
     let true = Self::single_hdr(req, "content-type", 256).and_then(|r| r.split(';').next()).is_some_and(|m| m.trim().eq_ignore_ascii_case(POSTCARD_CONTENT_TYPE)) else {
-      return Self::reply_text(res, 415, "requires application/x-postcard");
+      Self::reply_text(res, 415, "requires application/x-postcard");
+      return Ok(());
     };
     let Ok(body) = req.bytes().await.map_err(|e| Self::reply_text(res, 400, e.to_string())) else { return Ok(()) };
     let parsed = if body.is_empty() {
@@ -109,9 +118,13 @@ impl HmrHttpControl {
       let Ok(v) = decode_postcard::<HmrReloadRequest>(&body).map_err(|e| Self::reply_text(res, 400, e.to_string())) else { return Ok(()) };
       v
     };
-    let true = parsed.paths.len() <= MAX_HMR_RELOAD_PATHS else { return Self::reply_text(res, 400, format!("too many reload paths (max {MAX_HMR_RELOAD_PATHS})")) };
+    let true = parsed.paths.len() <= MAX_HMR_RELOAD_PATHS else {
+      Self::reply_text(res, 400, format!("too many reload paths (max {MAX_HMR_RELOAD_PATHS})"));
+      return Ok(());
+    };
     let false = parsed.paths.iter().any(|p| p.len() > MAX_HMR_RELOAD_PATH_LEN) else {
-      return Self::reply_text(res, 400, format!("reload path exceeds maximum length of {MAX_HMR_RELOAD_PATH_LEN} bytes"));
+      Self::reply_text(res, 400, format!("reload path exceeds maximum length of {MAX_HMR_RELOAD_PATH_LEN} bytes"));
+      return Ok(());
     };
     res.postcard(&HmrReloadResponse { results: self.hmr.reload_paths(&parsed.paths).await }).map(|_| ())
   }

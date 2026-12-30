@@ -474,12 +474,12 @@ impl WasmPluginLoader {
   fn load_sidecar_envelope_sync(&self, path: &Path, name: &str, bytes: &[u8], digest: Option<Blake3Hash>) -> Result<WasmSignedEnvelope, WasmHostError> {
     let (sig_path, reject) = (wasm_signature_sidecar_path(path), || self.record_ledger_event("wasm.rejected", name, digest.unwrap_or_else(|| blake3_hash(bytes)), None));
     let confined = self.resolve_confined_path_sync(&sig_path, true).inspect_err(|_| reject())?;
-    let sig_bytes = self.read_resolved_file_bounded(&confined, self.limits.max_signature_bytes, true).inspect_err(|_| reject())?;
+    let sig_bytes = Self::read_resolved_file_bounded(&confined, self.limits.max_signature_bytes, true).inspect_err(|_| reject())?;
     decode_wasm_envelope(&sig_bytes).inspect_err(|_| reject())
   }
   fn read_verified_wasm_file(&self, path: &Path) -> Result<(PathBuf, Vec<u8>, Blake3Hash), WasmHostError> {
     let resolved = self.resolve_confined_path_sync(path, false)?;
-    let (bytes, display) = (self.read_resolved_file_bounded(&resolved, self.limits.max_wasm_module_bytes, false)?, resolved.display_path().to_path_buf());
+    let (bytes, display) = (Self::read_resolved_file_bounded(&resolved, self.limits.max_wasm_module_bytes, false)?, resolved.display_path().to_path_buf());
     validate_wasm_component_header(Some(&display), &bytes)?;
     let digest = blake3_hash(&bytes);
     Ok((display, bytes, digest))

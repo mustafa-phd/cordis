@@ -1,7 +1,7 @@
 use crate::error::{IntegrityError, to_arr};
 #[cfg(any(feature = "ledger", feature = "pqc"))]
 use alloc::boxed::Box;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use core::fmt;
 
 pub const BLAKE3_HASH_LEN: usize = 32;
@@ -71,7 +71,7 @@ impl Blake3Hash {
     crate::codec::encode_hex_lower(&self.0)
   }
   pub fn from_hex(h: &str) -> Result<Self, IntegrityError> {
-    crate::codec::decode_hex_array::<BLAKE3_HASH_LEN>(h).map(Self).map_err(|e| IntegrityError::InvalidHex(e.to_string()))
+    crate::codec::decode_hex_array::<BLAKE3_HASH_LEN>(h).map(Self).map_err(IntegrityError::InvalidHex)
   }
 }
 impl PartialEq for Blake3Hash {

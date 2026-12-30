@@ -9,12 +9,15 @@ use std::time::Duration;
 use tokio::runtime::{Handle, RuntimeMetrics};
 use tokio::sync::{Notify, mpsc};
 
+#[path = "../../../tests/common_async.rs"]
+mod common_async;
+
 async fn wait_notified(notify: &Notify, what: &str) {
-  tokio::time::timeout(Duration::from_secs(5), notify.notified()).await.unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+  common_async::timed(notify.notified(), &format!("timed out waiting for {what}")).await;
 }
 
 async fn recv_signal<T>(rx: &mut mpsc::UnboundedReceiver<T>, what: &str) -> T {
-  tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap_or_else(|_| panic!("timed out waiting for {what}")).unwrap_or_else(|| panic!("{what} channel closed"))
+  common_async::timed(rx.recv(), &format!("timed out waiting for {what}")).await.unwrap_or_else(|| panic!("{what} channel closed"))
 }
 
 async fn wait_for_alive_tasks(metrics: &RuntimeMetrics, expected: usize, what: &str) {

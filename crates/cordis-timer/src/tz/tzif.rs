@@ -1,9 +1,14 @@
-use super::{CronTimeZone, OffsetSegment, parse_posix_tz};
-use crate::cron::{CronError, MAX_TIMEZONE_BYTES, SECS_PER_DAY, cron_err};
+#[cfg(not(target_arch = "wasm32"))]
+use super::parse_posix_tz;
+use super::{CronTimeZone, OffsetSegment};
+use crate::cron::MAX_TIMEZONE_BYTES;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::cron::{CronError, SECS_PER_DAY, cron_err};
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::VecDeque;
 use std::{fmt, sync::Arc};
 
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_TZIF_BYTES: usize = 65_536;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_CACHED_TZIF_ZONES: usize = 1024;

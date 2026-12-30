@@ -137,7 +137,7 @@ impl Shard {
     let (p, n) = {
       let mut inner = lock(&self.5);
       let Some((slot, _)) = inner.get_by_id(job_id) else { return false };
-      let (p, top) = self.pause_slot_locked(&mut inner, slot, now);
+      let (p, top) = Self::pause_slot_locked(&mut inner, slot, now);
       (p, p && top && inner.take_notify_token())
     };
     n.then(|| self.4.0.notify_one());
@@ -191,7 +191,7 @@ impl Shard {
     self.maybe_wake(sched_opt, dg, notify);
     res
   }
-  pub(in crate::service) fn pause_slot_locked(&self, inner: &mut ShardInner, slot: usize, now: Instant) -> (bool, bool) {
+  pub(in crate::service) fn pause_slot_locked(inner: &mut ShardInner, slot: usize, now: Instant) -> (bool, bool) {
     let Some(Slot::Occupied(job)) = inner.0.get_mut(slot) else { return (false, false) };
     ret_if!(!job.0.is_active() || job.0.is_paused() || job.0.has_flag(FLAG_STOPPED) || (matches!(job.2, JobBody::After(..)) && job.0.has_flag(FLAG_RUNNING)), (false, false));
     let prev = job.0.3[1].fetch_or(FLAG_PAUSED, Ordering::AcqRel);

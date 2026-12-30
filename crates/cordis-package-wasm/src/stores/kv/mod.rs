@@ -27,7 +27,7 @@ pub const DEFAULT_MAX_BYTES_PER_STORE: usize = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 #[cfg_attr(not(feature = "bridges"), allow(unreachable_pub))]
 pub const DEFAULT_MAX_BATCH_ITEMS: usize = 1_024;
-pub(crate) const DEFAULT_MAX_CONCURRENT_BLOCKING_WRITES: usize = 32;
+const DEFAULT_MAX_CONCURRENT_BLOCKING_WRITES: usize = 32;
 fn check_kv_val_len(len: usize, max: usize) -> Result<(), String> {
   if len > max { Err(format!("kv value ({len} bytes) exceeds maximum allowed ({max} bytes)")) } else { Ok(()) }
 }

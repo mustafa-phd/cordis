@@ -321,9 +321,7 @@ impl EventBus {
   }
   #[cold]
   #[inline(never)]
-  pub(super) fn try_fast_snap_miss<Ctx, R>(
-    &self, shard: &EventShard, name: &'static str, flag_mask: u64, ctx: Ctx, on_hit: impl FnOnce(&Arc<HookSnap>, Ctx) -> Result<R, Ctx>,
-  ) -> Result<Option<R>, Ctx> {
+  pub(super) fn try_fast_snap_miss<Ctx, R>(shard: &EventShard, name: &'static str, flag_mask: u64, ctx: Ctx, on_hit: impl FnOnce(&Arc<HookSnap>, Ctx) -> Result<R, Ctx>) -> Result<Option<R>, Ctx> {
     let ver = shard.version.load(Ordering::Acquire);
     if (ver & flag_mask) != 0 {
       return Err(ctx);
@@ -369,7 +367,7 @@ impl EventBus {
     {
       return on_hit(snap, ctx).map(Some);
     }
-    self.try_fast_snap_miss(shard, name, flag_mask, ctx, on_hit)
+    Self::try_fast_snap_miss(shard, name, flag_mask, ctx, on_hit)
   }
   pub(super) fn start_trace_session(self: &Arc<Self>, scope: Scope) -> EventTraceSession {
     let mut st = lock(&self.trace_state);

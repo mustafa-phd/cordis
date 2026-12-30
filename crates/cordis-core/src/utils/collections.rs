@@ -1,8 +1,8 @@
-use super::hash_seed;
+use super::{FAST_HASH_K, hash_seed, random_hash_seed};
 use crate::reflect::RealmId;
 use std::{
   borrow::Borrow,
-  collections::{HashMap, HashSet, hash_map::RandomState},
+  collections::{HashMap, HashSet},
   fmt,
   hash::{BuildHasher, Hash, Hasher},
   sync::Arc,
@@ -13,7 +13,7 @@ pub struct FastBuildHasher(u64);
 impl FastBuildHasher {
   #[inline]
   pub fn new() -> Self {
-    Self(RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15_u64))
+    Self(random_hash_seed())
   }
 }
 impl Default for FastBuildHasher {
@@ -22,7 +22,6 @@ impl Default for FastBuildHasher {
     Self(hash_seed())
   }
 }
-const FAST_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
 #[inline]
 const fn hash_mix(h: u64, v: u64) -> u64 {
   (h.rotate_left(5) ^ v).wrapping_mul(FAST_HASH_K)

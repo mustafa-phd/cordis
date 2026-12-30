@@ -6,6 +6,7 @@ use std::fmt::Display;
 use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 #[derive(Clone)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) enum ParamVal {
   Slice(u32, u32),
   Owned(String),

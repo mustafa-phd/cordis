@@ -10,8 +10,7 @@ pub use entities::{decode_entities, decode_entities_strict, decode_named_entity}
 pub use html5::scan_clean_html_chunk;
 pub(crate) use html5::{Html5Scanner, TemplateScanState};
 use memchr::{memchr, memchr2, memchr3};
-use ns::TagMatch;
-pub(crate) use ns::{NsStack, TagPending};
+use ns::{NsStack, TagMatch, TagPending};
 use std::prelude::v1::*;
 #[inline]
 pub(super) fn is_boundary_byte(c: u8) -> bool {
@@ -52,10 +51,10 @@ pub fn scan_tag_open_with(s: &str, brace_hook: Option<fn(&str) -> Option<usize>>
 fn is_attr_stop(b: u8) -> bool {
   matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C | b'=' | b'>' | b'/' | b'"' | b'\'' | b'{' | b'}')
 }
-pub(crate) fn is_foreign_font_breakout_attr(name: &[u8]) -> bool {
+fn is_foreign_font_breakout_attr(name: &[u8]) -> bool {
   matches!(name.len(), 4 | 5) && (name.eq_ignore_ascii_case(b"color") || name.eq_ignore_ascii_case(b"face") || name.eq_ignore_ascii_case(b"size"))
 }
-pub(crate) fn is_html_annotation_encoding(val: &[u8]) -> bool {
+fn is_html_annotation_encoding(val: &[u8]) -> bool {
   val.eq_ignore_ascii_case(b"text/html") || val.eq_ignore_ascii_case(b"application/xhtml+xml")
 }
 pub fn scan_close_tag_status(src: &str, tag: &str) -> CloseTagScan {

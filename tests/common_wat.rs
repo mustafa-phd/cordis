@@ -729,12 +729,19 @@ mod imp {
     wat::parse_str(&wat).unwrap_or_else(|e| panic!("{label} WAT failed: {e}\n{wat}"))
   }
 
-  /// Builds a `wasi:http/incoming-handler@0.2.0` component returning `status`, `content-type: text/plain`,
-  /// any `extra_headers`, and `body`.
+  /// Builds a `wasi:http/incoming-handler@0.2.0` component returning `status`, `content-type: text/plain`
+  /// (unless `extra_headers` already sets `content-type`), any `extra_headers`, and `body`.
   pub(crate) fn build_wasi_http_responder_wasm(status: u16, body: &str, extra_headers: &[(&str, &str)]) -> Vec<u8> {
-    let mut data = String::from(r#"(data (i32.const 1024) "content-type") (data (i32.const 1040) "text/plain")"#);
-    let mut header_appends = String::from("\n      (call $fields-append (local.get $hdrs) (i32.const 1024) (i32.const 12) (i32.const 1040) (i32.const 10) (i32.const 2048))");
-    let mut off = 1056usize;
+    let has_content_type = extra_headers.iter().any(|&(k, _)| k.eq_ignore_ascii_case("content-type"));
+    let (mut data, mut header_appends, mut off) = if has_content_type {
+      (String::new(), String::new(), 1024usize)
+    } else {
+      (
+        String::from(r#"(data (i32.const 1024) "content-type") (data (i32.const 1040) "text/plain")"#),
+        String::from("\n      (call $fields-append (local.get $hdrs) (i32.const 1024) (i32.const 12) (i32.const 1040) (i32.const 10) (i32.const 2048))"),
+        1056usize,
+      )
+    };
     let align16 = |x: usize| (x + 15) & !15;
     for &(k, v) in extra_headers {
       let k_off = off;

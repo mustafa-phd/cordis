@@ -8,7 +8,7 @@ use crate::{
   fiber::{Disposable, Fiber, WeakFiber},
   reflect::RealmId,
   utils::{
-    AnyArc, CachePadded, CoreError, EffectLabel, FastMap, RealmMap, SingleOrMap, hash_seed, hash_str_const,
+    AnyArc, CachePadded, CoreError, EffectLabel, FAST_HASH_K, FastMap, HASH_GOLDEN_RATIO, RealmMap, SingleOrMap, hash_seed, hash_str_const,
     lock::{lock, write},
   },
 };
@@ -188,7 +188,7 @@ pub(super) fn weak_alive(w: &WeakFiber) -> bool {
 }
 #[inline(always)]
 pub(super) fn svc_tls_idx(reg_id: u64, name_hash: u64, iso_id: u64) -> usize {
-  let h = reg_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ name_hash ^ iso_id.wrapping_mul(0x517c_c1b7_2722_0a95);
+  let h = reg_id.wrapping_mul(HASH_GOLDEN_RATIO) ^ name_hash ^ iso_id.wrapping_mul(FAST_HASH_K);
   ((h ^ (h >> 32)) as usize) & (SVC_TLS_SIZE - 1)
 }
 

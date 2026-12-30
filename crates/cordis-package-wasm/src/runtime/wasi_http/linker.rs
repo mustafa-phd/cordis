@@ -296,7 +296,10 @@ pub(in super::super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wa
         let v = item?;
         values_owned.push(v.as_le_slice(&store).to_vec());
       }
-      Ok((store.data_mut().mutate_fields(&self_, |g| g.set_validated_lower(k_lower, values_owned, added_bytes, delta_res))?,))
+      Ok((store.data_mut().mutate_fields(&self_, |g| {
+        g.set_validated_lower(k_lower, values_owned, added_bytes, delta_res);
+        Ok(Ok(()))
+      })?,))
     })?;
     wasi_http_field_ops!(inst, "incoming-request", WasiHttpIncomingRequest;
       clone "method" => method; clone "path-with-query" => path_with_query; clone "scheme" => scheme; clone "authority" => authority; headers; consume;

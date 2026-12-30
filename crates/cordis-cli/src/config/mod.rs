@@ -274,7 +274,7 @@ pub fn extract_plugin_builds(value: &ConfigValue) -> Result<Vec<PluginBuildConfi
   crate::wasm_host::walk_config_objects(value, PLUGIN_BUILD_KEYS, &mut |v, es, _| {
     let Some(_) = es.get("source") else { return Ok(()) };
     let path = es.get("id").and_then(ConfigValue::as_str).or_else(|| es.get("name").and_then(ConfigValue::as_str)).unwrap_or("<plugin>").to_string();
-    let cfg = extract_config::<PluginBuildConfig>(v).map_err(|e| PluginPolicyError { path, reason: e.to_string() })?;
+    let cfg = extract_config::<PluginBuildConfig>(v).map_err(|reason| PluginPolicyError { path, reason })?;
     cfg.validate()?;
     out.push(cfg);
     Ok(())

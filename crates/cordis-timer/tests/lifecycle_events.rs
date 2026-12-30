@@ -13,25 +13,30 @@ use cordis_timer::{
 };
 use tokio::sync::{Notify, mpsc};
 
+#[path = "../../../tests/common_async.rs"]
+mod common_async;
+
 fn ms(v: u64) -> Duration {
   Duration::from_millis(v)
 }
 
 async fn wait_notified(notify: &Notify, what: &str) {
-  tokio::time::timeout(Duration::from_secs(5), notify.notified()).await.unwrap_or_else(|_| panic!("timed out waiting for: {what}"));
+  common_async::timed(notify.notified(), &format!("timed out waiting for: {what}")).await;
 }
 
 async fn recv_id(rx: &mut mpsc::UnboundedReceiver<u64>, target: u64, what: &str) {
-  tokio::time::timeout(Duration::from_secs(5), async {
-    while let Some(id) = rx.recv().await {
-      if id == target {
-        return;
+  common_async::timed(
+    async {
+      while let Some(id) = rx.recv().await {
+        if id == target {
+          return;
+        }
       }
-    }
-    panic!("channel closed while waiting for: {what}");
-  })
-  .await
-  .unwrap_or_else(|_| panic!("timed out waiting for: {what}"));
+      panic!("channel closed while waiting for: {what}");
+    },
+    &format!("timed out waiting for: {what}"),
+  )
+  .await;
 }
 
 async fn spawn_child_ctx(root: &Context) -> (cordis_core::Fiber, Context) {

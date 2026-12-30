@@ -11,7 +11,7 @@ use crate::{
   fiber::Fiber,
   reflect::{Inject, RealmId, resolve_admission},
   utils::{
-    AnyArc, CoreError, FastMap, FastSet, SingleOrMap, hash_str_const,
+    AnyArc, CoreError, FAST_HASH_K, FastMap, FastSet, SingleOrMap, hash_str_const,
     lock::{lock, read, write},
   },
 };
@@ -35,7 +35,7 @@ impl ServiceRegistryInner {
   }
   #[inline(always)]
   pub(super) fn shard_idx(&self, name_hash: u64, realm: RealmId) -> usize {
-    let h = if realm.raw() == 0 { name_hash ^ self.seed } else { (name_hash ^ self.seed ^ realm.raw().wrapping_mul(0x517c_c1b7_2722_0a95)).wrapping_mul(0x517c_c1b7_2722_0a95) };
+    let h = if realm.raw() == 0 { name_hash ^ self.seed } else { (name_hash ^ self.seed ^ realm.raw().wrapping_mul(FAST_HASH_K)).wrapping_mul(FAST_HASH_K) };
     ((h ^ (h >> 32)) as usize) & (SVC_SHARDS - 1)
   }
   #[inline(always)]
@@ -539,7 +539,7 @@ impl ServiceRegistryInner {
     }
   }
   #[inline(always)]
-  fn prepare_slot_lookup(&self, ctx: &Context, name: &str, name_hash: u64) -> Result<PreparedSlotLookup, CoreError> {
+  fn prepare_slot_lookup(ctx: &Context, name: &str, name_hash: u64) -> Result<PreparedSlotLookup, CoreError> {
     if ctx.inner.is_root_fiber {
       return Ok((if ctx.inner.isolate_id == 0 { RealmId::SHARED } else { ctx.realm_id(name) }, (0, 0, 0, false), None));
     }
@@ -587,7 +587,7 @@ impl ServiceRegistryInner {
   fn resolve_slot_hashed<R>(
     &self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>, make_weak: Option<MakeWeakFn>, f: impl FnOnce(&AnyArc, Option<ValueCheckFn>) -> Result<R, CoreError>,
   ) -> Result<R, CoreError> {
-    let (realm, tls_meta, af) = self.prepare_slot_lookup(ctx, name, name_hash)?;
+    let (realm, tls_meta, af) = Self::prepare_slot_lookup(ctx, name, name_hash)?;
     let miss = || CoreError::NotProvided(name.to_owned());
     let mut f = Some(f);
     if let Some(res) = self.with_slot_and_cache(ctx, (name, name_hash, typed, make_weak, realm, ctx.inner.isolate_id, tls_meta), |val, chk| f.take().ok_or_else(miss)?(val, chk))? {
@@ -618,7 +618,7 @@ impl ServiceRegistryInner {
   async fn resolve_slot_hashed_async<T: Any + Send + Sync + 'static>(
     &self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>, make_weak: Option<MakeWeakFn>,
   ) -> Result<Scoped<T>, CoreError> {
-    let (realm, tls_meta, af_opt) = self.prepare_slot_lookup(ctx, name, name_hash)?;
+    let (realm, tls_meta, af_opt) = Self::prepare_slot_lookup(ctx, name, name_hash)?;
     let (miss, l) = (|| CoreError::NotProvided(name.to_owned()), (name, name_hash, typed, make_weak, realm, ctx.inner.isolate_id, tls_meta));
     let si = self.shard_idx(name_hash, realm);
     let to_scoped = |val: &AnyArc, chk| Self::check_and_apply::<T, _>(ctx, name, val, chk, |v, _| Self::to_scoped::<T>(ctx, name, v))?;

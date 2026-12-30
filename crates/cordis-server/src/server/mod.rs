@@ -435,9 +435,7 @@ impl Server {
     let srv = server.clone();
     ctx.effect(
       move || {
-        let srv = srv.clone();
         Ok(EffectOutput::async_disposer(move || {
-          let srv = srv.clone();
           Box::pin(async move {
             srv.close().await;
             Ok(())

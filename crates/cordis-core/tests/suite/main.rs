@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod bench_r2;
 mod dx;
 mod events;
