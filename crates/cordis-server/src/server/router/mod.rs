@@ -253,8 +253,16 @@ impl<E> CompiledRouteTable<E> {
     }
     let norm = normalize_trimmed(trim_path_slashes(path));
     bail_if!(norm.is_empty(), self.exact.get("/"));
+    let key_len = norm.len() + 1;
+    bail_if!((self.exact_len_mask & (1u64 << key_len.min(63))) == 0, None);
+    if key_len <= 128 {
+      let mut buf = [0u8; 128];
+      buf[0] = b'/';
+      buf[1..key_len].copy_from_slice(norm.as_bytes());
+      return std::str::from_utf8(&buf[..key_len]).ok().and_then(|k| self.exact.get(k));
+    }
     let key = format!("/{norm}");
-    ((self.exact_len_mask & (1u64 << key.len().min(63))) != 0).then(|| self.exact.get(key.as_str())).flatten()
+    self.exact.get(key.as_str())
   }
   #[inline]
   fn visit_matching<'a, 's>(

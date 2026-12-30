@@ -59,8 +59,20 @@ fn into_bytes(b: InnerBytes) -> Bytes {
   b
 }
 
+#[inline]
 fn canonical_method(m: &str) -> Cow<'static, str> {
-  ["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "CONNECT", "TRACE"].into_iter().find(|&k| k == m).map_or_else(|| Cow::Owned(m.to_ascii_uppercase()), Cow::Borrowed)
+  match m {
+    "GET" => Cow::Borrowed("GET"),
+    "POST" => Cow::Borrowed("POST"),
+    "PUT" => Cow::Borrowed("PUT"),
+    "DELETE" => Cow::Borrowed("DELETE"),
+    "HEAD" => Cow::Borrowed("HEAD"),
+    "OPTIONS" => Cow::Borrowed("OPTIONS"),
+    "PATCH" => Cow::Borrowed("PATCH"),
+    "CONNECT" => Cow::Borrowed("CONNECT"),
+    "TRACE" => Cow::Borrowed("TRACE"),
+    _ => Cow::Owned(m.to_ascii_uppercase()),
+  }
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

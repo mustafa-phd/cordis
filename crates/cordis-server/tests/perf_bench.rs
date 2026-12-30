@@ -131,7 +131,7 @@ fn run_perf_benchmarks() {
     black_box(resp.status);
   });
 
-  // 6: CORS Reflect middleware
+  // 6: CORS Reflect, List, and Preflight middleware
   let cors_ctx = Context::new();
   let cors_srv = Server::new_in_memory(&cors_ctx, ServerConfig::default()).unwrap();
   let _cors = cordis_server::cors::register(&cors_ctx, CorsConfig { origin: OriginPolicy::Reflect, credentials: true, ..CorsConfig::default() }).unwrap();
@@ -145,6 +145,44 @@ fn run_perf_benchmarks() {
   bench("inject_with_cors_reflect", 15_000, || {
     let resp = rt.block_on(cors_srv.inject(black_box(req_cors.clone())));
     black_box(resp.status);
+  });
+
+  let req_preflight = Request::options("/api/v1/health")
+    .with_header("origin", "https://app.example.com:8443")
+    .with_header("access-control-request-method", "POST")
+    .with_header("access-control-request-headers", "content-type, authorization, x-request-id");
+  bench("inject_with_cors_preflight", 15_000, || {
+    let resp = rt.block_on(cors_srv.inject(black_box(req_preflight.clone())));
+    black_box(resp.status);
+  });
+
+  let cors_list_ctx = Context::new();
+  let cors_list_srv = Server::new_in_memory(&cors_list_ctx, ServerConfig::default()).unwrap();
+  let origins = (0..8).map(|i| format!("https://app-{i}.example.com")).collect();
+  let _cors_list = cordis_server::cors::register(&cors_list_ctx, CorsConfig { origin: OriginPolicy::List(origins), credentials: true, ..CorsConfig::default() }).unwrap();
+  cors_list_srv
+    .get_async(&cors_list_ctx, "/api/v1/health", |_req, res| async move {
+      res.text("ok");
+      Ok(())
+    })
+    .unwrap();
+  let req_cors_list = Request::get("/api/v1/health").with_header("origin", "https://app-5.example.com");
+  bench("inject_with_cors_list_hit", 15_000, || {
+    let resp = rt.block_on(cors_list_srv.inject(black_box(req_cors_list.clone())));
+    black_box(resp.status);
+  });
+
+  let url_ctx = Context::new();
+  let url_srv = Server::new_in_memory(&url_ctx, ServerConfig::default()).unwrap();
+  url_srv
+    .on_with_options(&url_ctx, "GET", "/orgs/:org/repos/:repo/issues/:id", RouteOptions { name: Some("issue".into()), ..RouteOptions::new() }, |_req, res| async move {
+      res.text("ok");
+      Ok(())
+    })
+    .unwrap();
+  bench("router_url_for_3_params", 100_000, || {
+    let u = url_srv.url_for("issue", black_box([("org", "acme"), ("repo", "cordis"), ("id", "42")])).unwrap();
+    black_box(u);
   });
 
   // 7: Rate-limit middleware (allowed + headers)
@@ -307,6 +345,22 @@ fn bench_static_files_get() {
       black_box(resp.status);
     });
   }
+
+  let first = rt.block_on(srv.inject(Request::get("/4k.bin")));
+  let etag = first.headers.get("etag").unwrap().to_owned();
+  let req_304 = Request::get("/4k.bin").with_header("if-none-match", etag);
+  assert_eq!(rt.block_on(srv.inject(req_304.clone())).status, 304);
+  bench("static_get_4k_304", 2_000, || {
+    let resp = rt.block_on(srv.inject(black_box(req_304.clone())));
+    black_box(resp.status);
+  });
+
+  let req_range = Request::get("/32k.bin").with_header("range", "bytes=0-1023");
+  assert_eq!(rt.block_on(srv.inject(req_range.clone())).status, 206);
+  bench("static_get_32k_range_1k", 2_000, || {
+    let resp = rt.block_on(srv.inject(black_box(req_range.clone())));
+    black_box(resp.status);
+  });
 }
 
 #[test]

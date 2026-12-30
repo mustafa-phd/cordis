@@ -78,8 +78,8 @@ mod native {
   use crate::http::sanitized_header_value;
   use crate::response::FinalizedBody;
   use crate::response::file::native::{
-    ConfinedRoot, FileCandidate, FileServePolicy, RequestFileParams, RootCache, apply_file_outcome, decode_rel, dotfile_err, fs_error_status, prepare_file_outcome, push_file_variants, push_segments,
-    request_file_params, resolve_confined_root, resolve_root_url, retry_fs_transient, validate_rel_path,
+    ConfinedRoot, FileCandidate, FileServePolicy, RequestFileParams, RootCache, SegBuf, apply_file_outcome, decode_rel, dotfile_err, fs_error_status, prepare_file_outcome, push_file_variants,
+    push_segments, request_file_params, resolve_confined_root, resolve_root_url, retry_fs_transient, validate_rel_path,
   };
   use crate::server::router::prefix_from_path;
   use crate::{HttpResponseData, HttpRoute, Request, Response, RouteNext, RouteOptions, Server, ServerError};
@@ -96,6 +96,9 @@ mod native {
     root_cache: RootCache,
     prefix: String,
     cfg: StaticConfig,
+    index_segs: Vec<Box<[Box<str>]>>,
+    extensions: Vec<Box<str>>,
+    spa_fallback: Option<(Box<[Box<str>]>, bool)>,
     cache_control_hv: Option<HeaderValue>,
     custom_headers: Vec<(HeaderName, HeaderValue)>,
     excludes: GlobMatcher,
@@ -122,7 +125,23 @@ mod native {
     let cache_control_hv = cfg.cache_control.then(|| HeaderValue::from_str(&format!("public, max-age={}{}", cfg.max_age, if cfg.immutable { ", immutable" } else { "" })).ok()).flatten();
     let custom_headers =
       cfg.headers.iter().filter_map(|(k, v)| cordis_http::is_valid_http_token(k).then(|| HeaderName::from_bytes(k.as_bytes()).ok().zip(sanitized_header_value(v))).flatten()).collect();
-    let st = Arc::new(State { fs, root, root_cache: RootCache::new(None), prefix, excludes: GlobMatcher::new(&cfg.exclude), has_excludes, cache_control_hv, custom_headers, cfg });
+    let index_segs = cfg.index.iter().map(|i| i.split('/').filter(|s| !s.is_empty()).map(Box::from).collect()).collect();
+    let extensions = cfg.extensions.iter().map(|x| Box::from(x.trim_start_matches('.'))).collect();
+    let spa_fallback = cfg.spa_fallback.as_deref().map(|fb| (fb.trim_start_matches('/').split('/').filter(|s| !s.is_empty() && *s != ".").map(Box::from).collect(), fb.ends_with('/')));
+    let st = Arc::new(State {
+      fs,
+      root,
+      root_cache: RootCache::new(None),
+      prefix,
+      excludes: GlobMatcher::new(&cfg.exclude),
+      has_excludes,
+      index_segs,
+      extensions,
+      spa_fallback,
+      cache_control_hv,
+      custom_headers,
+      cfg,
+    });
     srv.all(
       ctx,
       "/*path",
@@ -151,8 +170,9 @@ mod native {
       rest
     };
     let Ok(dec) = validate_rel_path(sub_path) else { return reject(400, next).await };
-    let segs: Vec<&str> = dec.trim_start_matches('/').split('/').filter(|s| !s.is_empty() && *s != ".").collect();
-    if let Err(e) = check_segments_access(&segs, &st.excludes, st.has_excludes, st.cfg.dotfiles) {
+    let seg_buf = SegBuf::from_rel_path(&dec);
+    let segs = seg_buf.as_slice();
+    if let Err(e) = check_segments_access(segs, &st.excludes, st.has_excludes, st.cfg.dotfiles) {
       return if e.code == FsErrorCode::PermissionDenied { empty(403) } else { reject(404, next).await };
     }
     let Ok(confined) = resolve_confined_root(&st.fs, &st.root, Some(&st.root_cache)).await else { return empty(500) };
@@ -160,7 +180,7 @@ mod native {
     let rctx = ResolveCtx { st, confined: &confined, pre_encs: &pre_buf[..pre_len], inline_limit };
     let policy = FileServePolicy { etag: st.cfg.etag, last_modified: st.cfg.last_modified, accept_ranges: st.cfg.accept_ranges, content_type: None };
     let outcome = match retry_fs_transient(|| async {
-      match rctx.resolve(&segs, raw_path.ends_with('/'), st.cfg.redirect && !raw_path.ends_with('/')).await? {
+      match rctx.resolve(segs, raw_path.ends_with('/'), st.cfg.redirect && !raw_path.ends_with('/')).await? {
         ResolveOutcome::RedirectDir => Ok(None),
         ResolveOutcome::File(f) => prepare_file_outcome(&confined.fs, req_hdrs, is_head, &policy, f.logical, f.canonical, f.stats, f.body, f.precompressed).await.map(Some),
       }
@@ -213,8 +233,8 @@ mod native {
         if let Some(enc) = s.strip_prefix(root_str) {
           let dec = decode_rel(enc).ok_or_else(err_excl)?;
           if self.st.has_excludes {
-            let segs: Vec<&str> = dec.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
-            check_segments_access(&segs, &self.st.excludes, true, self.st.cfg.dotfiles)?;
+            let segs = SegBuf::from_rel_path(&dec);
+            check_segments_access(segs.as_slice(), &self.st.excludes, true, self.st.cfg.dotfiles)?;
           } else {
             ensure!(self.st.cfg.dotfiles == DotfilesPolicy::Allow || !dec.split('/').any(|seg| seg.len() > 1 && seg.starts_with('.')), dotfile_err(self.st.cfg.dotfiles));
           }
@@ -255,16 +275,15 @@ mod native {
       match self.resolve_phase(segs, ends_with_slash, allow_redirect, !allow_redirect, true).await {
         Err(e)
           if e.code == FsErrorCode::NotFound
-            && let Some(ref fb) = self.st.cfg.spa_fallback =>
+            && let Some((ref spa_segs, ends_slash)) = self.st.spa_fallback =>
         {
-          let spa_segs: Vec<&str> = fb.trim_start_matches('/').split('/').filter(|s| !s.is_empty() && *s != ".").collect();
-          self.resolve_phase(&spa_segs, fb.ends_with('/'), false, true, false).await
+          self.resolve_phase(spa_segs, ends_slash, false, true, false).await
         }
         other => other,
       }
     }
-    async fn resolve_phase(&self, segs: &[&str], ends_with_slash: bool, allow_redirect: bool, probe_index: bool, probe_extensions: bool) -> Result<ResolveOutcome, FsError> {
-      let (fs, root, cfg, not_found) = (&self.confined.fs, &self.confined.root, &self.st.cfg, || FsError::new(FsErrorCode::NotFound, None, "not found"));
+    async fn resolve_phase<S: AsRef<str>>(&self, segs: &[S], ends_with_slash: bool, allow_redirect: bool, probe_index: bool, probe_extensions: bool) -> Result<ResolveOutcome, FsError> {
+      let (fs, root, not_found) = (&self.confined.fs, &self.confined.root, || FsError::new(FsErrorCode::NotFound, None, "not found"));
       let t = push_segments(root, segs)?;
       let (cands, results, direct_res) = if !self.pre_encs.is_empty() && !segs.is_empty() && !ends_with_slash {
         let mut cands = Vec::with_capacity(self.pre_encs.len() + 1);
@@ -287,7 +306,7 @@ mod native {
         Ok(r) if r.stats.entry_type == EntryType::Directory => {
           self.check_url_access(&t, &r.url)?;
           bail_if!(allow_redirect, Ok(ResolveOutcome::RedirectDir));
-          if probe_index && let Some(found) = self.probe_urls(cfg.index.iter().filter_map(|i| push_segments(&t, &i.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>()).ok())).await? {
+          if probe_index && let Some(found) = self.probe_urls(self.st.index_segs.iter().filter_map(|i| push_segments(&t, i).ok())).await? {
             return Ok(found);
           }
           Err(not_found())
@@ -297,11 +316,12 @@ mod native {
           if let Some(found) = self.eval_candidates(cands, results)? {
             return Ok(found);
           }
-          if probe_extensions
-            && let Some((last, init)) = segs.split_last()
-            && let Some(found) = self.probe_urls(cfg.extensions.iter().filter_map(|x| push_segments(root, &[init, &[format!("{last}.{}", x.trim_start_matches('.')).as_str()]].concat()).ok())).await?
-          {
-            return Ok(found);
+          if probe_extensions && let Some((last, init)) = segs.split_last() {
+            let last = last.as_ref();
+            let base = if init.is_empty() { root.clone() } else { push_segments(root, init)? };
+            if let Some(found) = self.probe_urls(self.st.extensions.iter().filter_map(|x| push_segments(&base, &[format!("{last}.{x}")]).ok())).await? {
+              return Ok(found);
+            }
           }
           Err(e)
         }

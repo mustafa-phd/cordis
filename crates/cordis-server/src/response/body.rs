@@ -50,7 +50,7 @@ async fn collect_limited_stream<B: AsRef<[u8]>>(
 }
 
 impl FinalizedBody {
-  pub(crate) fn from_bytes(b: Bytes) -> Self {
+  pub(super) fn from_bytes(b: Bytes) -> Self {
     if b.is_empty() {
       Self::Empty
     } else {

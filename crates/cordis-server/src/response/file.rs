@@ -176,7 +176,7 @@ impl SendFileOptions {
 #[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
 pub(crate) mod native {
   use super::{ContentDisposition, SendFileOptions};
-  use crate::http::{append_vary_accept_encoding, format_http_date_buf, if_range_matches, is_fresh, sanitized_header_value};
+  use crate::http::{append_vary_accept_encoding, format_http_date_hv, if_range_matches, is_fresh, sanitized_header_value};
   use crate::middleware::static_files::{DotfilesPolicy, mime_type_for_path, parse_single_byte_range};
   use crate::response::{FinalizedBody, IntoResponse, Response};
   use crate::{BoxNativeByteStream, Headers, HttpError, NativeBytes, Request, Res, ServerError};
@@ -190,6 +190,36 @@ pub(crate) mod native {
 
   const INLINE_STATIC_LIMIT: u64 = 64 * 1024;
   pub(crate) type FileCandidate = (Url, Url, Option<&'static str>);
+
+  pub(crate) struct SegBuf<'a> {
+    buf: [&'a str; 16],
+    len: usize,
+    spill: Vec<&'a str>,
+  }
+
+  impl<'a> SegBuf<'a> {
+    pub(crate) fn from_rel_path(dec: &'a str) -> Self {
+      let mut out = Self { buf: [""; 16], len: 0, spill: Vec::new() };
+      for seg in dec.trim_start_matches('/').split('/').filter(|s| !s.is_empty() && *s != ".") {
+        if out.spill.is_empty() && out.len < out.buf.len() {
+          out.buf[out.len] = seg;
+          out.len += 1;
+        } else {
+          if out.spill.is_empty() {
+            out.spill.reserve(24);
+            out.spill.extend_from_slice(&out.buf[..out.len]);
+          }
+          out.spill.push(seg);
+        }
+      }
+      out
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[&'a str] {
+      if self.spill.is_empty() { &self.buf[..self.len] } else { &self.spill }
+    }
+  }
 
   enum OpenedStatic {
     Empty,
@@ -268,14 +298,17 @@ pub(crate) mod native {
     Url::parse(&format!("{}/", raw.as_str().trim_end_matches('/'))).map_err(|e| ServerError::internal(e.to_string()))
   }
 
-  pub(crate) fn push_segments(base: &Url, segs: &[&str]) -> Result<Url, FsError> {
+  pub(crate) fn push_segments<S: AsRef<str>>(base: &Url, segs: &[S]) -> Result<Url, FsError> {
     let mut u = base.clone();
     if !segs.is_empty() {
       let mut ps = u.path_segments_mut().map_err(|()| FsError::new(FsErrorCode::InvalidPath, None, "cannot modify URL path"))?;
       ps.pop_if_empty();
-      segs.iter().filter(|s| !s.is_empty()).for_each(|s| {
-        ps.push(s);
-      });
+      for s in segs {
+        let s = s.as_ref();
+        if !s.is_empty() {
+          ps.push(s);
+        }
+      }
     }
     Ok(u)
   }
@@ -369,18 +402,21 @@ pub(crate) mod native {
   }
 
   fn apply_file_common_headers(
-    h: &mut Headers, etag: Option<&[u8]>, last_mod: Option<&[u8; 29]>, cache_control: Option<&HeaderValue>, pre: Option<&'static str>, precompressed_enabled: bool,
+    h: &mut Headers, etag: Option<HeaderValue>, last_mod: Option<HeaderValue>, cache_control: Option<&HeaderValue>, pre: Option<&'static str>, precompressed_enabled: bool,
     custom_headers: &[(HeaderName, HeaderValue)],
   ) {
-    [
-      (header::ETAG, etag.and_then(|v| HeaderValue::from_bytes(v).ok())),
-      (header::LAST_MODIFIED, last_mod.and_then(|v| HeaderValue::from_bytes(v).ok())),
-      (header::CACHE_CONTROL, cache_control.cloned()),
-      (header::CONTENT_ENCODING, pre.map(HeaderValue::from_static)),
-    ]
-    .into_iter()
-    .filter_map(|(n, v)| v.map(|hv| (n, hv)))
-    .for_each(|(n, hv)| h.set_ntex_header(n, hv));
+    if let Some(hv) = etag {
+      h.set_ntex_header(header::ETAG, hv);
+    }
+    if let Some(hv) = last_mod {
+      h.set_ntex_header(header::LAST_MODIFIED, hv);
+    }
+    if let Some(hv) = cache_control {
+      h.set_ntex_header(header::CACHE_CONTROL, hv.clone());
+    }
+    if let Some(enc) = pre {
+      h.set_ntex_header(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
+    }
     custom_headers.iter().for_each(|(k, v)| h.set_ntex_header(k.clone(), v.clone()));
     precompressed_enabled.then(|| append_vary_accept_encoding(h));
   }
@@ -462,12 +498,13 @@ pub(crate) mod native {
   async fn resolve_target_fs_and_url(fs: &Fs, path: &str, opts: &SendFileOptions) -> Result<(Fs, Url, Option<String>), FsError> {
     if let Some(ref root_str) = opts.root {
       let dec = validate_rel_path(path)?;
-      let segs: Vec<&str> = dec.trim_start_matches('/').split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+      let seg_buf = SegBuf::from_rel_path(&dec);
+      let segs = seg_buf.as_slice();
       ensure!(!segs.is_empty(), FsError::new(FsErrorCode::NotFound, None, "empty file path"));
       ensure!(opts.dotfiles == DotfilesPolicy::Allow || !segs.iter().any(|s| s.starts_with('.')), dotfile_err(opts.dotfiles));
       let raw_root = resolve_root_url(root_str).map_err(|e| FsError::new(FsErrorCode::InvalidPath, None, e.to_string()))?;
       let confined = resolve_confined_root(fs, &raw_root, None).await?;
-      let target = push_segments(&confined.root, &segs)?;
+      let target = push_segments(&confined.root, segs)?;
       let pfx = confined.root.as_str().to_owned();
       Ok((confined.fs, target, Some(pfx)))
     } else {
@@ -506,7 +543,7 @@ pub(crate) mod native {
   }
 
   pub(crate) enum FileResponseOutcome {
-    NotModified { etag: Option<HeaderValue>, last_mod: Option<[u8; 29]>, pre: Option<&'static str> },
+    NotModified { etag: Option<HeaderValue>, last_mod: Option<HeaderValue>, pre: Option<&'static str> },
     RangeNotSatisfiable { total: u64 },
     Body(Box<PreparedFileBody>),
   }
@@ -514,12 +551,12 @@ pub(crate) mod native {
   pub(crate) struct PreparedFileBody {
     status: u16,
     content_type: HeaderValue,
-    content_type_str: String,
+    content_type_str: Cow<'static, str>,
     content_length: u64,
     total_size: u64,
     range: Option<(u64, u64)>,
     etag: Option<HeaderValue>,
-    last_mod: Option<[u8; 29]>,
+    last_mod: Option<HeaderValue>,
     pre: Option<&'static str>,
     opened: OpenedStatic,
   }
@@ -532,7 +569,7 @@ pub(crate) mod native {
     let etag_bytes = policy.etag.then(|| format_etag(s.size, s.mtime_ms, pre, &mut etag_buf));
     let etag_str = etag_bytes.and_then(|b| std::str::from_utf8(b).ok());
     let etag_hv = etag_bytes.and_then(|b| HeaderValue::from_bytes(b).ok());
-    let last_mod = (policy.last_modified && s.mtime_ms >= 0).then(|| format_http_date_buf((s.mtime_ms / 1000) as u64)).flatten();
+    let last_mod = (policy.last_modified && s.mtime_ms >= 0).then(|| format_http_date_hv((s.mtime_ms / 1000) as u64)).flatten();
     if let Some(h) = req_hdrs
       && is_fresh(h, etag_str, policy.last_modified.then_some(s.mtime_ms))
     {
@@ -548,10 +585,10 @@ pub(crate) mod native {
     let opened = finalize_opened_body(fs, canonical, body, &mut s, range, is_head).await?;
     let expected_len = range.map_or(s.size, |(a, b)| b - a + 1);
     let (ct_str, ct_hv) = match policy.content_type {
-      Some(custom) => (custom.to_owned(), sanitized_header_value(custom).unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"))),
+      Some(custom) => (Cow::Owned(custom.to_owned()), sanitized_header_value(custom).unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"))),
       None => {
         let m = mime_type_for_path(logical.path());
-        (m.to_owned(), HeaderValue::from_static(m))
+        (Cow::Borrowed(m), HeaderValue::from_static(m))
       }
     };
     Ok(FileResponseOutcome::Body(Box::new(PreparedFileBody {
@@ -615,7 +652,7 @@ pub(crate) mod native {
         res.finish_with(
           |d| {
             d.set_status(304);
-            apply_file_common_headers(&mut d.headers, etag.as_ref().map(HeaderValue::as_bytes), last_mod.as_ref(), cache_control, pre, precompressed, custom_headers);
+            apply_file_common_headers(&mut d.headers, etag, last_mod, cache_control, pre, precompressed, custom_headers);
           },
           FinalizedBody::Empty,
         );
@@ -637,7 +674,7 @@ pub(crate) mod native {
         let body = opened_to_body(opened, content_length);
         res.finish_with(
           |d| {
-            apply_file_common_headers(&mut d.headers, etag.as_ref().map(HeaderValue::as_bytes), last_mod.as_ref(), cache_control, pre, precompressed, custom_headers);
+            apply_file_common_headers(&mut d.headers, etag, last_mod, cache_control, pre, precompressed, custom_headers);
             d.headers.set_ntex_header(header::CONTENT_TYPE, content_type);
             if let Some(hv) = disposition {
               d.headers.set_ntex_header(header::CONTENT_DISPOSITION, hv);
@@ -667,7 +704,7 @@ pub(crate) mod native {
     apply_file_outcome(outcome, res, opts.accept_ranges, opts.precompressed, cc_hv.as_ref(), disp_hv, &[]);
   }
 
-  pub(crate) async fn serve_single_file(req: &Request, res: &Response, fs: &Fs, path: &str, opts: &SendFileOptions) -> Res<()> {
+  pub(in crate::response) async fn serve_single_file(req: &Request, res: &Response, fs: &Fs, path: &str, opts: &SendFileOptions) -> Res<()> {
     let outcome = prepare_single_file(Some(req), fs, path, opts).await?;
     apply_outcome(outcome, opts, res);
     Ok(())
@@ -706,7 +743,7 @@ pub(crate) mod native {
       let ct = content_type.into();
       if let FileResponseOutcome::Body(ref mut b) = self.outcome {
         b.content_type = sanitized_header_value(&ct).unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
-        b.content_type_str = ct.clone();
+        b.content_type_str = Cow::Owned(ct.clone());
       }
       self.options.content_type = Some(ct);
       self

@@ -555,8 +555,14 @@ where
       r
     }
   } else {
-    let single = resp.headers.contains_ntex(&header::CONTENT_LENGTH).then(|| single_content_length(&resp.headers)).flatten();
-    (!(matches!(resp.body, FinalizedBody::Empty) && single == Some(0))).then(|| resp.headers.remove_ntex(&header::CONTENT_LENGTH));
+    if matches!(resp.body, FinalizedBody::Empty) {
+      let keep_zero = resp.headers.contains_ntex(&header::CONTENT_LENGTH) && single_content_length(&resp.headers) == Some(0);
+      if !keep_zero {
+        resp.headers.remove_ntex(&header::CONTENT_LENGTH);
+      }
+    } else {
+      resp.headers.remove_ntex(&header::CONTENT_LENGTH);
+    }
     match (bodyless, resp.body) {
       (true, _) | (false, FinalizedBody::Head { content_length: None }) => b.body(Body::None),
       (false, FinalizedBody::Empty) => b.build(),
