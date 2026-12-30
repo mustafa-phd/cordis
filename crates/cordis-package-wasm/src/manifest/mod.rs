@@ -14,6 +14,7 @@ mod schema;
 mod wasi_policy;
 
 pub use schema::decl_wasm_manifest_schema;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use wasi_policy::{SocketAddrRule, normalize_dns_host_entry};
 pub use wasi_policy::{WasmWasiClampLimits, WasmWasiPolicy, WasmWasiPreopenDir, WasmWasiPreopenMode, WasmWasiStdioMode};
 
