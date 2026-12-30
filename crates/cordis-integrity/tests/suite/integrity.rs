@@ -3312,3 +3312,149 @@ fn trust_store_tuf_chained_root_rotations_and_canonical_postcard_roundtrip() {
   let rev_attempt = TrustStoreUpdate::sign_rotation_deterministic(root1.secret_key(), root4.secret_key(), 5, 5_000, bogus).unwrap();
   assert_eq!(store.apply_signed_update_at(&rev_attempt, 1_000), Err(IntegrityError::RevokedKey(r1_id)));
 }
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_sorted_storage_index_consistency_and_reference_digest() {
+  use std::collections::BTreeMap;
+
+  let kps: Vec<_> = (213u8..229).map(kp).collect();
+  let ids: Vec<_> = kps.iter().map(|k| k.public_key().key_id()).collect();
+
+  // Build store via interleaved inserts, removals, active-to-revoked transitions, and direct revokes.
+  let mut store = TrustStore::new();
+  for i in (0..12).rev() {
+    let nb = (i % 2 == 0).then_some(100 + i as u64);
+    let exp = (i % 3 != 0).then_some(5_000 - i as u64);
+    let roles = if i == 0 { KeyRoles::ROOT | KeyRoles::OPERATIONAL } else { KeyRoles::OPERATIONAL | KeyRoles::WITNESS };
+    store.insert_with_window_roles_and_signer_name(kps[i].public_key().clone(), nb, exp, roles, format!("node-{i}.example")).unwrap();
+  }
+  assert!(store.remove(&ids[3]).is_some());
+  assert!(store.remove(&ids[9]).is_some());
+  assert!(store.revoke(ids[2])); // active -> revoked
+  assert!(store.revoke(ids[7])); // active -> revoked
+  assert!(!store.revoke(ids[2])); // already revoked
+  for &id in &ids[12..16] {
+    assert!(store.revoke(id)); // direct revoke
+  }
+  // Re-insert removed key with new window.
+  store.insert_with_window_and_roles(kps[3].public_key().clone(), Some(200), Some(4_000), KeyRoles::CHECKPOINT).unwrap();
+
+  // Verify O(1) index agrees with sorted iterators for every single key.
+  let active_ids: Vec<_> = store.keys().map(|(&id, _)| id).collect();
+  let revoked_ids: Vec<_> = store.revoked().copied().collect();
+  assert!(active_ids.windows(2).all(|w| w[0] < w[1]));
+  assert!(revoked_ids.windows(2).all(|w| w[0] < w[1]));
+  for &id in &active_ids {
+    assert!(store.contains(&id) && !store.is_revoked(&id) && store.get(&id).is_some() && store.resolve_key(&id).is_ok());
+  }
+  for &id in &revoked_ids {
+    assert!(!store.contains(&id) && store.is_revoked(&id) && store.get(&id).is_none() && store.resolve_key(&id) == Err(IntegrityError::RevokedKey(id)));
+  }
+  assert!(!store.contains(&ids[9]) && !store.is_revoked(&ids[9]) && store.get(&ids[9]).is_none());
+
+  // Independent reference canonical digest computation must match TrustStore::digest byte-for-byte.
+  let domain = b"cordis:test:canonical-digest-ref";
+  let mut ref_h = Blake3Hasher::new();
+  ref_h.update_len_prefixed(domain);
+  ref_h.update(&store.version().to_le_bytes());
+  ref_h.update(&(active_ids.len() as u64).to_le_bytes());
+  for &id in &active_ids {
+    ref_h.update(id.as_bytes());
+    let (nb, exp) = store.validity_window(&id).unwrap();
+    for bound in [nb, exp] {
+      ref_h.update(&[u8::from(bound.is_some())]);
+      if let Some(ts) = bound {
+        ref_h.update(&ts.to_le_bytes());
+      }
+    }
+    ref_h.update(&[store.roles(&id).unwrap().bits()]);
+  }
+  ref_h.update(&(revoked_ids.len() as u64).to_le_bytes());
+  for &id in &revoked_ids {
+    ref_h.update(id.as_bytes());
+  }
+  let mut signer_map = BTreeMap::new();
+  for &id in &active_ids {
+    if let Some(name) = store.signer_name(&id) {
+      signer_map.insert(id, name.to_string());
+    }
+  }
+  ref_h.update(&(signer_map.len() as u64).to_le_bytes());
+  for (id, name) in &signer_map {
+    ref_h.update(id.as_bytes());
+    ref_h.update_len_prefixed(name.as_bytes());
+  }
+  assert_eq!(store.digest(domain), ref_h.finalize());
+
+  // Unsorted legacy wire with duplicate revocations deserializes to byte-for-byte identical canonical store.
+  let rev_keys: Vec<_> = active_ids.iter().rev().map(|id| store.get(id).unwrap().clone()).collect();
+  let rev_windows: Vec<_> = active_ids.iter().rev().map(|id| store.validity_window(id).unwrap()).collect();
+  let rev_roles: Vec<_> = active_ids.iter().rev().map(|id| store.roles(id).unwrap().bits()).collect();
+  let mut dup_revoked: Vec<_> = revoked_ids.iter().rev().copied().collect();
+  dup_revoked.push(revoked_ids[0]);
+  let signer_vec: Vec<_> = signer_map.iter().map(|(&id, n)| (id, n.clone())).collect();
+  let legacy_wire = encode_postcard(&(rev_keys, dup_revoked, rev_windows, store.version(), rev_roles, signer_vec)).unwrap();
+  let reloaded = TrustStore::from_postcard(&legacy_wire).unwrap();
+  assert_eq!(reloaded, store);
+  assert_eq!(reloaded.to_postcard().unwrap(), store.to_postcard().unwrap());
+  assert_eq!(reloaded.digest(domain), store.digest(domain));
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_root_rotation_lockout_precedence_and_prefix_lookup_consistency() {
+  let (root1, root2, rogue) = (kp(230), kp(231), kp(232));
+  let mut store = TrustStore::new();
+  store.insert_with_roles(root1.public_key().clone(), KeyRoles::ROOT).unwrap();
+
+  // Incoming store has zero active ROOT keys, even though a counter_signature from rogue is attached:
+  // TrustStoreRootLockout must take precedence over UntrustedKey(rogue).
+  let empty_next = TrustStore::new();
+  let lockout_with_cosig = TrustStoreUpdate::sign_rotation_deterministic(root1.secret_key(), rogue.secret_key(), 1, 5_000, empty_next).unwrap();
+  assert_eq!(store.verify_signed_update_at(&lockout_with_cosig, 1_000), Err(IntegrityError::TrustStoreRootLockout { version: 1 }));
+
+  // Valid rotation keeping a second root while attaching an untrusted cosig must return UntrustedKey(rogue).
+  let mut next_with_root2 = TrustStore::new();
+  next_with_root2.insert_with_roles(root2.public_key().clone(), KeyRoles::ROOT).unwrap();
+  let bad_cosig = TrustStoreUpdate::sign_rotation_deterministic(root1.secret_key(), rogue.secret_key(), 1, 5_000, next_with_root2.clone()).unwrap();
+  assert_eq!(store.verify_signed_update_at(&bad_cosig, 1_000), Err(IntegrityError::UntrustedKey(rogue.public_key().key_id())));
+
+  // Valid rotation counter-signed by root2 succeeds and matches counter_signing_payload.
+  let good_rot = TrustStoreUpdate::sign_rotation_deterministic(root1.secret_key(), root2.secret_key(), 1, 5_000, next_with_root2).unwrap();
+  assert_eq!(store.apply_signed_update_at(&good_rot, 1_000).unwrap(), root1.public_key().key_id());
+  assert!(store.contains(&root2.public_key().key_id()) && !store.contains(&root1.public_key().key_id()));
+
+  #[cfg(feature = "ledger")]
+  {
+    let empty = TrustStore::new();
+    assert!(empty.key_ids_by_prefix([0x00; 4]).next().is_none());
+
+    // Add 32 active keys + 128 revoked keys + forced 3-way prefix collision (active + 2 revoked).
+    let mut big = TrustStore::new();
+    let mut all_ids = Vec::new();
+    for s in 233u8..255 {
+      let id = big.insert(kp(s).public_key().clone()).unwrap();
+      all_ids.push(id);
+    }
+    let target_id = all_ids[0];
+    let pfx: [u8; 4] = target_id.as_bytes()[..4].try_into().unwrap();
+    let mut lo_rev = [0x00u8; 32];
+    lo_rev[..4].copy_from_slice(&pfx);
+    let mut hi_rev = [0xFFu8; 32];
+    hi_rev[..4].copy_from_slice(&pfx);
+    for id in [Blake3Hash::from_bytes(lo_rev), Blake3Hash::from_bytes(hi_rev)] {
+      big.revoke(id);
+      all_ids.push(id);
+    }
+    for i in 0u32..128 {
+      let id = blake3_hash(&i.to_le_bytes());
+      big.revoke(id);
+      all_ids.push(id);
+    }
+    let mut expected_pfx: Vec<_> = all_ids.iter().copied().filter(|id| id.as_bytes()[..4] == pfx).collect();
+    expected_pfx.sort_unstable();
+    assert_eq!(big.key_ids_by_prefix(pfx).copied().collect::<Vec<_>>(), expected_pfx);
+    assert!(big.key_ids_by_prefix([0xDE, 0xAD, 0xBE, 0xEF]).next().is_none());
+  }
+}

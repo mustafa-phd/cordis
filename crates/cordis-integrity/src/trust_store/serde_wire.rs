@@ -107,14 +107,12 @@ where
 impl Serialize for TrustStore {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
     self.check_limits().map_err(serde::ser::Error::custom)?;
-    let active = self.sorted_active_indices();
-    let revoked = self.sorted_revoked_indices();
     (
-      IterSeq(active.len(), || active.iter().map(|&i| &self.keys[i])),
-      IterSeq(revoked.len(), || revoked.iter().map(|&i| &self.revoked[i])),
-      IterSeq(active.len(), || active.iter().map(|&i| self.metas[i].window())),
+      self.keys.as_slice(),
+      self.revoked.as_slice(),
+      IterSeq(self.metas.len(), || self.metas.iter().map(KeyMeta::window)),
       self.version,
-      IterSeq(active.len(), || active.iter().map(|&i| self.metas[i].roles().bits())),
+      IterSeq(self.metas.len(), || self.metas.iter().map(|m| m.roles().bits())),
       IterSeq(self.signer_names.len(), || self.signer_names.iter().map(|(id, name)| (id, name.as_str()))),
     )
       .serialize(s)
