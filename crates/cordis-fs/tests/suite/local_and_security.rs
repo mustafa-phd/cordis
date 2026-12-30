@@ -2274,8 +2274,14 @@ fn leaf_nofollow_helpers_reject_parent_traversal_upfront() {
     assert_parent_err(open_dir_leaf_nofollow(&bad_dir).map(|_| ()), &format!("open_dir_leaf_nofollow {}", bad_dir.display()));
   }
 
-  for bad_file in [Path::new("..").to_path_buf(), existing.join(".."), existing.join("../sibling.txt"), existing.join("sub/../sub/ok.txt"), existing.join("../escaped.txt")] {
-    assert_parent_err(open_file_leaf_nofollow(&bad_file, SafeOpenOptions::read_only()).map(|_| ()), &format!("open_file_leaf_nofollow {}", bad_file.display()));
+  // `open_file_leaf_nofollow` rejects trailing `..` (no file name) while allowing
+  // unconfined ancestor `..` segments to regular files (still enforcing leaf `O_NOFOLLOW`).
+  for bad_file in [Path::new("..").to_path_buf(), existing.join("..")] {
+    let err = open_file_leaf_nofollow(&bad_file, SafeOpenOptions::read_only()).expect_err(&format!("open_file_leaf_nofollow {}", bad_file.display()));
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "open_file_leaf_nofollow {}: {err}", bad_file.display());
+  }
+  for ok_file in [existing.join("../sibling.txt"), existing.join("sub/../sub/ok.txt")] {
+    assert!(open_file_leaf_nofollow(&ok_file, SafeOpenOptions::read_only()).is_ok(), "open_file_leaf_nofollow {}", ok_file.display());
   }
 
   for bad_atomic in [existing.join("../escaped.txt"), existing.join("sub/../escaped.txt"), existing.join("sub/../new_dir/escaped.txt")] {
@@ -2303,9 +2309,12 @@ fn leaf_nofollow_helpers_reject_parent_traversal_upfront() {
       assert_parent_err(create_dir_all_leaf_nofollow(&bad_link_dir, None).map(|_| ()), &format!("create_dir_all_leaf_nofollow {}", bad_link_dir.display()));
       assert_parent_err(open_dir_leaf_nofollow(&bad_link_dir).map(|_| ()), &format!("open_dir_leaf_nofollow {}", bad_link_dir.display()));
     }
-    for bad_link_file in [link.join("../sibling.txt"), link.join("sub/../file.txt")] {
-      assert_parent_err(open_file_leaf_nofollow(&bad_link_file, SafeOpenOptions::read_only()).map(|_| ()), &format!("open_file_leaf_nofollow {}", bad_link_file.display()));
-    }
+    let err = open_file_leaf_nofollow(&link.join(".."), SafeOpenOptions::read_only()).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "open_file_leaf_nofollow link/..: {err}");
+    assert!(open_file_leaf_nofollow(&link.join("../sibling.txt"), SafeOpenOptions::read_only()).is_ok());
+    root.symlink(root.join("sibling.txt"), "existing/leaf_sym.txt");
+    let leaf_sym_err = open_file_leaf_nofollow(&existing.join("sub/../leaf_sym.txt"), SafeOpenOptions::read_only()).unwrap_err();
+    assert!(leaf_sym_err.kind() == std::io::ErrorKind::InvalidInput || format!("{:?}", leaf_sym_err.kind()) == "FilesystemLoop", "expected symlink rejection via ancestor '..': {leaf_sym_err:?}");
     for bad_link_atomic in [link.join("../escaped_via_link.txt"), link.join("sub/../escaped_via_link.txt")] {
       let err = cordis_fs::write_file_atomic_nofollow(&bad_link_atomic, b"nope", 0o600, "secret", true).unwrap_err();
       assert!(err.contains("parent traversal ('..') disallowed"), "write_file_atomic_nofollow {}: {err}", bad_link_atomic.display());

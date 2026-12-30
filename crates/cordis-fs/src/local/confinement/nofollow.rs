@@ -176,8 +176,10 @@ pub fn open_file_nofollow_in_dir(anchor: &CapDir, rel_path: &Path, opts: SafeOpe
   open_leaf_from(anchor, &split_anchor_comps(rel_path, false, "path cannot be empty")?.1, rel_path, opts)
 }
 
+/// Opens a regular file using ambient resolution for ancestor components (allowing
+/// symlinked ancestors and interior `..` for unconfined callers) while enforcing
+/// `O_NOFOLLOW` on the leaf and rejecting trailing `.`/`..` via `require_file_path`.
 pub fn open_file_leaf_nofollow(path: &Path, opts: SafeOpenOptions) -> io::Result<File> {
-  reject_parent_dir(path)?;
   require_file_path(path, false)?;
   let leaf = path.file_name().ok_or_else(|| inv_io(format!("path {} has no file name", path.display())))?;
   open_leaf_nofollow_in_dir(&open_ambient_dir(parent_dir_or_dot(path))?, leaf, opts)
