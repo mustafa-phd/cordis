@@ -472,49 +472,81 @@ impl SsrBridge {
       .await;
     out
   }
-  fn decode_fragment_body(bytes: &[u8], max_slot_bytes: usize) -> Option<(SlotRawBody, usize)> {
-    match crate::decode_postcard::<SsrFragmentBody>(bytes) {
-      Ok(SsrFragmentBody::Text(text)) => Some((SlotRawBody::Text(truncate_string(text, max_slot_bytes)), max_slot_bytes)),
-      Ok(SsrFragmentBody::Nodes(nodes)) => validate_slot_nodes(&nodes, MAX_SLOT_HTML_DEPTH, MAX_SLOT_HTML_NODES).ok().map(|()| (SlotRawBody::Nodes(nodes), max_slot_bytes)),
-      Ok(SsrFragmentBody::Error(err)) => Some((SlotRawBody::Error(truncate_string(err, max_slot_bytes)), max_slot_bytes)),
-      Err(_) => None,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotRenderError {
+  Reentrant,
+  Encode(String),
+  Invocation(String),
+  Decode(String),
+  LimitExceeded(String),
+  Provider(String),
+  Render(String),
+}
+impl std::fmt::Display for SlotRenderError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::Reentrant => f.write_str("re-entrant SSR slot render is forbidden"),
+      Self::Encode(msg) => write!(f, "slot props encode error: {msg}"),
+      Self::Invocation(msg) => write!(f, "slot provider invocation failed: {msg}"),
+      Self::Decode(msg) => write!(f, "slot provider decode error: {msg}"),
+      Self::LimitExceeded(msg) => write!(f, "slot provider limit exceeded: {msg}"),
+      Self::Provider(msg) => f.write_str(msg),
+      Self::Render(msg) => write!(f, "slot render error: {msg}"),
     }
   }
-  pub(super) async fn render_slot_raw(&self, slot_name: &str, props: &[u8]) -> Option<(SlotRawBody, usize)> {
-    if in_ssr_render() {
-      return None;
+}
+impl std::error::Error for SlotRenderError {}
+impl SsrBridge {
+  fn decode_fragment_body(bytes: &[u8], max_slot_bytes: usize) -> Result<(SlotRawBody, usize), SlotRenderError> {
+    match crate::decode_postcard::<SsrFragmentBody>(bytes) {
+      Ok(SsrFragmentBody::Text(text)) => Ok((SlotRawBody::Text(truncate_string(text, max_slot_bytes)), max_slot_bytes)),
+      Ok(SsrFragmentBody::Nodes(nodes)) => {
+        validate_slot_nodes(&nodes, MAX_SLOT_HTML_DEPTH, MAX_SLOT_HTML_NODES).map(|()| (SlotRawBody::Nodes(nodes), max_slot_bytes)).map_err(SlotRenderError::LimitExceeded)
+      }
+      Ok(SsrFragmentBody::Error(err)) => Ok((SlotRawBody::Error(truncate_string(err, max_slot_bytes)), max_slot_bytes)),
+      Err(err) => Err(SlotRenderError::Decode(err.to_string())),
     }
-    let providers = read(&self.state.slots_snapshot).get(slot_name).cloned()?;
+  }
+  pub(super) async fn render_slot_raw(&self, slot_name: &str, props: &[u8]) -> Result<Option<(SlotRawBody, usize)>, SlotRenderError> {
+    if in_ssr_render() {
+      return Err(SlotRenderError::Reentrant);
+    }
+    let Some(providers) = read(&self.state.slots_snapshot).get(slot_name).cloned() else {
+      return Ok(None);
+    };
     let max_slot_bytes = self.state.max_rendered_slot_bytes.load(Ordering::Acquire);
-    let req_payload = crate::encode_postcard(&(slot_name, props)).ok()?;
+    let req_payload = crate::encode_postcard(&(slot_name, props)).map_err(|e| SlotRenderError::Encode(e.to_string()))?;
     for (source, slot) in providers.iter() {
       match source {
-        StoredSlotSource::Text(text) => return Some((SlotRawBody::Text(truncate_utf8(text, max_slot_bytes).to_owned()), max_slot_bytes)),
+        StoredSlotSource::Text(text) => return Ok(Some((SlotRawBody::Text(truncate_utf8(text, max_slot_bytes).to_owned()), max_slot_bytes))),
         StoredSlotSource::Event(event_name) | StoredSlotSource::FragmentEvent(event_name) => {
           let Some(handle) = slot.as_ref().and_then(|s| s.get()) else {
             continue;
           };
-          let Ok(bytes) = IN_SSR_RENDER.scope(true, handle.call_service_bytes(SERVICE_SSR, event_name, &req_payload)).await else {
-            continue;
-          };
+          let bytes = IN_SSR_RENDER.scope(true, handle.call_service_bytes(SERVICE_SSR, event_name, &req_payload)).await.map_err(|e| SlotRenderError::Invocation(e.to_string()))?;
           if matches!(source, StoredSlotSource::Event(_))
             && let Ok(text) = crate::decode_postcard::<String>(&bytes)
           {
-            return Some((SlotRawBody::Text(truncate_string(text, max_slot_bytes)), max_slot_bytes));
+            return Ok(Some((SlotRawBody::Text(truncate_string(text, max_slot_bytes)), max_slot_bytes)));
           }
-          if let Some(decoded) = Self::decode_fragment_body(&bytes, max_slot_bytes) {
-            return Some(decoded);
-          }
+          return Self::decode_fragment_body(&bytes, max_slot_bytes).map(Some);
         }
       }
     }
-    None
+    Ok(None)
+  }
+  pub async fn try_render_slot(&self, slot_name: &str, props: &[u8]) -> Result<Option<String>, SlotRenderError> {
+    match self.render_slot_raw(slot_name, props).await? {
+      None => Ok(None),
+      Some((SlotRawBody::Text(text), max_bytes)) => Ok(Some(escape_text_bounded(&text, max_bytes))),
+      Some((SlotRawBody::Nodes(nodes), max_bytes)) => {
+        render_validated_slot_nodes(nodes, max_bytes).map(Some).ok_or_else(|| SlotRenderError::Render("slot HTML render exceeded size or depth limit".to_owned()))
+      }
+      Some((SlotRawBody::Error(err), _)) => Err(SlotRenderError::Provider(err)),
+    }
   }
   pub async fn render_slot(&self, slot_name: &str, props: &[u8]) -> Option<String> {
-    match self.render_slot_raw(slot_name, props).await? {
-      (SlotRawBody::Text(text), max_bytes) => Some(escape_text_bounded(&text, max_bytes)),
-      (SlotRawBody::Nodes(nodes), max_bytes) => render_validated_slot_nodes(nodes, max_bytes),
-      (SlotRawBody::Error(_), _) => None,
-    }
+    self.try_render_slot(slot_name, props).await.ok().flatten()
   }
 }

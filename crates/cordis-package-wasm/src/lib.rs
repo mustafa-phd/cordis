@@ -57,7 +57,7 @@ pub mod loader {
   pub use crate::runtime::WasmHttpPolicy;
   pub use crate::runtime::{
     CompileOptions, CompiledWasmPlugin, ComponentOptions, WasiCommandInput, WasiCommandOutput, WasmComponentWorld, WasmPluginHandle, WasmPluginHandleSlot, WasmPluginHealth, WasmPluginLoader,
-    WasmPluginMetricsSnapshot, WasmPluginObserver, WasmSource, validate_fs_root, validate_wasm_component_header,
+    WasmPluginMetricsSnapshot, WasmPluginObserver, WasmSource, WasmSpanRecord, WasmTraceContext, current_trace_context, validate_fs_root, validate_wasm_component_header, with_trace_context,
   };
   #[cfg(feature = "wasi-http")]
   pub use crate::runtime::{

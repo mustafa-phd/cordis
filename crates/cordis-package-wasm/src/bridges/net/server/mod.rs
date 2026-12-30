@@ -171,6 +171,14 @@ fn apply_response_head(res: &cordis_server::Response, status: u16, status_text: 
   }
   Ok(())
 }
+#[cfg(feature = "wasi-http")]
+fn apply_response_head_bytes(res: &cordis_server::Response, status: u16, headers: Vec<(String, Vec<u8>)>) -> Result<(), ServerError> {
+  let utf8_headers = headers
+    .into_iter()
+    .map(|(k, v)| String::from_utf8(v).map(|val| (k, val)).map_err(|_| HttpError::new(502, Some("Bad Gateway")).with_code("WASI_HTTP_BAD_GATEWAY").into()))
+    .collect::<Result<Vec<_>, ServerError>>()?;
+  apply_response_head(res, status, String::new(), utf8_headers).map_err(|_| HttpError::new(502, Some("Bad Gateway")).with_code("WASI_HTTP_BAD_GATEWAY").into())
+}
 fn dispose_live_route(rec: RouteRecord) {
   if let Some(live) = rec.live_route {
     live.dispose();

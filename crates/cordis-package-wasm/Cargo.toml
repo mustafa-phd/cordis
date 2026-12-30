@@ -26,6 +26,7 @@ host = [
   "std",
   "safe-open",
   "dep:cordis-core",
+  "dep:cordis-http",
   "cordis-integrity/std",
   "cordis-integrity/hash",
   "cordis-integrity/pqc",

@@ -27,8 +27,8 @@ pub(super) struct SharedWasmEvent {
   pub(super) hops: u8,
 }
 struct ActiveListener {
+  id: u64,
   disposable: Disposable,
-  active: Arc<AtomicBool>,
   owner_fiber_id: u64,
 }
 struct TopicSubscriber {
@@ -55,6 +55,8 @@ pub struct Wire {
   pub(super) runtime_id: u64,
   pub(super) topics: RwLock<TopicsState>,
   pub(super) topic_count: AtomicUsize,
+  active_listener_id: Arc<AtomicU64>,
+  next_listener_id: AtomicU64,
   pub(super) services: RwLock<FxHashMap<String, OwnedService>>,
   pub(super) service_epoch: AtomicU64,
   pub(super) anchored_on_root: AtomicBool,
@@ -80,27 +82,15 @@ impl<T: 'static> Drop for TlsGuard<T> {
 }
 static WIRE_REGISTRY: LazyLock<RwLock<FxHashMap<u64, Weak<Wire>>>> = LazyLock::new(|| RwLock::new(FxHashMap::default()));
 const WASM_WIRE_SERVICE: &str = "__cordis_package_wasm::wire";
-impl ActiveListener {
-  pub(super) fn new(disposable: Disposable, active: Arc<AtomicBool>, owner_fiber_id: u64) -> Self {
-    Self { disposable, active, owner_fiber_id }
-  }
-  fn activate(&self) {
-    self.active.store(true, Ordering::Release)
-  }
-  fn deactivate(self) -> Disposable {
-    self.active.store(false, Ordering::Release);
-    self.disposable
-  }
-}
 impl Wire {
   fn register_shared_listener(self: &Arc<Self>, ctx: &Context, owner_fiber_id: u64) -> Result<ActiveListener, String> {
-    let (weak, active) = (Arc::downgrade(self), Arc::new(AtomicBool::new(false)));
-    let active_cb = Arc::clone(&active);
+    let id = self.next_listener_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1);
+    let (weak, active_id) = (Arc::downgrade(self), Arc::clone(&self.active_listener_id));
     let opts = if ctx.fiber().is_root() { EventOptions::default().with_global(true) } else { EventOptions::default() };
     let disposable = ctx
       .on::<WasmEvent, _>(
         move |env| {
-          if active_cb.load(Ordering::Acquire)
+          if active_id.load(Ordering::Acquire) == id
             && ACTIVE_WASM_EMIT_HOPS.with(Cell::get).is_none()
             && let Some(wire) = weak.upgrade()
           {
@@ -111,7 +101,7 @@ impl Wire {
         opts,
       )
       .map_err(|e| e.to_string())?;
-    Ok(ActiveListener::new(disposable, active, owner_fiber_id))
+    Ok(ActiveListener { id, disposable, owner_fiber_id })
   }
   pub(super) fn subscribe(self: &Arc<Self>, ctx: &Context, fiber_id: u64, topic: &str, event_tx: mpsc::Sender<SharedWasmEvent>, observer: Option<WasmPluginObserver>) -> Result<(), String> {
     let needs_shared = {
@@ -134,11 +124,11 @@ impl Wire {
       let extra = {
         let mut topics = write(&self.topics);
         if !topics.map.is_empty() && topics.shared_listener.is_none() {
-          listener.activate();
+          self.active_listener_id.store(listener.id, Ordering::Release);
           topics.shared_listener = Some(listener);
           None
         } else {
-          Some(listener.deactivate())
+          Some(listener.disposable)
         }
       };
       if let Some(d) = extra {
@@ -160,6 +150,8 @@ impl Wire {
           runtime_id,
           topics: RwLock::new(TopicsState::default()),
           topic_count: AtomicUsize::new(0),
+          active_listener_id: Arc::new(AtomicU64::new(0)),
+          next_listener_id: AtomicU64::new(0),
           services: RwLock::new(FxHashMap::default()),
           service_epoch: AtomicU64::new(0),
           anchored_on_root: AtomicBool::new(false),
@@ -218,7 +210,7 @@ impl Wire {
     reached
   }
   pub(super) fn unsubscribe(self: &Arc<Self>, fiber_id: u64, topic: &str) {
-    let (shared, candidates) = {
+    let (dispose_now, handoff) = {
       let mut topics = write(&self.topics);
       let empty = topics.map.get_mut(topic).is_some_and(|bucket| {
         if let Entry::Occupied(mut entry) = bucket.subscribers.entry(fiber_id) {
@@ -234,49 +226,67 @@ impl Wire {
       }
       self.topic_count.store(topics.map.len(), Ordering::Release);
       if topics.map.is_empty() {
-        (topics.shared_listener.take().map(ActiveListener::deactivate), Vec::new())
-      } else if topics.shared_listener.as_ref().is_some_and(|l| l.owner_fiber_id == fiber_id) {
-        let old = topics.shared_listener.take().map(ActiveListener::deactivate);
-        let (mut seen, mut candidates, mut self_ctx) = (FxHashSet::default(), Vec::new(), None);
-        for (&fid, sub) in topics.map.values().flat_map(|b| b.subscribers.iter()) {
-          if fid == fiber_id {
-            self_ctx.get_or_insert_with(|| sub.ctx.clone());
-          } else if seen.insert(fid) {
-            candidates.push((fid, sub.ctx.clone()));
+        self.active_listener_id.store(0, Ordering::Release);
+        (topics.shared_listener.take().map(|l| l.disposable), None)
+      } else if let Some(old_id) = topics.shared_listener.as_ref().filter(|l| l.owner_fiber_id == fiber_id).map(|l| l.id) {
+        if topics.map.values().any(|b| b.subscribers.contains_key(&fiber_id)) {
+          (None, None)
+        } else {
+          let (mut seen, mut candidates) = (FxHashSet::default(), Vec::new());
+          for (&fid, sub) in topics.map.values().flat_map(|b| b.subscribers.iter()) {
+            if fid != fiber_id && seen.insert(fid) {
+              candidates.push((fid, sub.ctx.clone()));
+            }
           }
+          (None, Some((old_id, candidates)))
         }
-        if let Some(ctx) = self_ctx {
-          candidates.push((fiber_id, ctx));
-        }
-        (old, candidates)
       } else {
-        (None, Vec::new())
+        (None, None)
       }
     };
-    if let Some(d) = shared {
+    if let Some(d) = dispose_now {
       let _ = d.dispose_sync();
     }
+    let Some((old_id, candidates)) = handoff else {
+      return;
+    };
+    let mut handed_off = false;
     for (next_fid, next_ctx) in candidates {
       let Ok(listener) = self.register_shared_listener(&next_ctx, next_fid) else {
         continue;
       };
-      let (extra, done) = {
+      let (to_dispose, done) = {
         let mut topics = write(&self.topics);
-        if topics.map.is_empty() || topics.shared_listener.is_some() {
-          (Some(listener.deactivate()), true)
+        if topics.map.is_empty() || topics.shared_listener.as_ref().is_none_or(|l| l.id != old_id) {
+          (Some(listener.disposable), true)
         } else if topics.map.values().any(|b| b.subscribers.contains_key(&next_fid)) {
-          listener.activate();
-          topics.shared_listener = Some(listener);
-          (None, true)
+          self.active_listener_id.store(listener.id, Ordering::Release);
+          let old = topics.shared_listener.replace(listener);
+          handed_off = true;
+          (old.map(|l| l.disposable), true)
         } else {
-          (Some(listener.deactivate()), false)
+          (Some(listener.disposable), false)
         }
       };
-      if let Some(d) = extra {
+      if let Some(d) = to_dispose {
         let _ = d.dispose_sync();
       }
       if done {
-        break;
+        return;
+      }
+    }
+    if !handed_off {
+      let stale = {
+        let mut topics = write(&self.topics);
+        if topics.shared_listener.as_ref().is_some_and(|l| l.id == old_id) {
+          self.active_listener_id.store(0, Ordering::Release);
+          topics.shared_listener.take().map(|l| l.disposable)
+        } else {
+          None
+        }
+      };
+      if let Some(d) = stale {
+        let _ = d.dispose_sync();
       }
     }
   }
@@ -366,7 +376,8 @@ impl Drop for Wire {
       let mut topics = write(&self.topics);
       topics.map.clear();
       self.topic_count.store(0, Ordering::Release);
-      topics.shared_listener.take().map(ActiveListener::deactivate)
+      self.active_listener_id.store(0, Ordering::Release);
+      topics.shared_listener.take().map(|l| l.disposable)
     };
     if let Some(d) = shared {
       drop(d.dispose_sync());

@@ -427,10 +427,13 @@ impl WasmStoreState {
     };
     let timeouts = OutboundTimeouts::from_opts(opts, &policy, &self.caller_context);
     let mut request_reservation = req.string_reservation;
-    let raw_headers = match extract_outgoing_headers(req.headers, &mut request_reservation)? {
+    let mut raw_headers = match extract_outgoing_headers(req.headers, &mut request_reservation)? {
       Ok(h) => h,
       Err(c) => return Ok(Err(c)),
     };
+    if let Some(trace_ctx) = crate::runtime::trace::current_trace_context() {
+      trace_ctx.child().inject_into_bytes(&mut raw_headers);
+    }
     let (mut buffered_body, mut stream_body, mut req_trailers_rx): (_, Option<BoxByteStream>, _) = (None, None, None);
     if let Some(body_channel) = req.body_channel {
       let attached = {

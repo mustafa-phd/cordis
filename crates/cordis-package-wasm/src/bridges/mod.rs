@@ -56,7 +56,7 @@ impl ServerRouteRegistry {
 pub use fs::{WasmFsScope, fs_rpc_service, fs_rpc_service_with_max_dir_entries};
 pub use kv::{KvStore, kv_rpc_service};
 #[cfg(feature = "bridge-ssr")]
-pub use ssr::{SsrBridge, ssr_rpc_service};
+pub use ssr::{SlotRenderError, SsrBridge, ssr_rpc_service};
 #[cfg(feature = "bridge-timer")]
 use table::MAX_DURATION_MS;
 use table::{BridgeCleanupTarget, BridgeQuotaReservation, DeadlineBridgeTable, TaskAbortGuard, register_bridge_cleanup, remove_owned_entry};

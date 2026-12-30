@@ -348,7 +348,7 @@ fn push_incoming_common(
     path_with_query,
     scheme: scheme.map(scheme_from_str),
     authority,
-    headers: WasiHttpFields::from_immutable_entries(headers, &budget),
+    headers: WasiHttpFields::from_immutable_entries(headers, &budget)?,
     body: Some(body),
   };
   Ok((state.push_http(incoming)?, state.push_http(WasiHttpResponseOutparam { target: Some(target) })?))

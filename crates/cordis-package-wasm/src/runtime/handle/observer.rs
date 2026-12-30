@@ -20,6 +20,7 @@ pub struct WasmPluginMetricsSnapshot {
 pub struct WasmPluginHandleSlot {
   pub(in crate::runtime) inner: Arc<RwLock<Option<WasmPluginHandle>>>,
 }
+pub(in crate::runtime) type WasmPluginSpanHook = Arc<dyn Fn(&crate::runtime::trace::WasmSpanRecord) + Send + Sync>;
 #[derive(Default)]
 pub(in crate::runtime) struct ObserverInner {
   // Type-erased `WasmPluginHandle` to break auto-trait (`Send`/`Sync`) recursion
@@ -34,8 +35,10 @@ pub(in crate::runtime) struct ObserverInner {
   pub(in crate::runtime) max_latency_us: AtomicU64,
   pub(in crate::runtime) has_drop_hook: AtomicBool,
   pub(in crate::runtime) has_error_hook: AtomicBool,
+  pub(in crate::runtime) has_span_hook: AtomicBool,
   pub(in crate::runtime) on_event_dropped: Mutex<Option<WasmEventDropHook>>,
   pub(in crate::runtime) on_error: Mutex<Option<WasmPluginErrorHook>>,
+  pub(in crate::runtime) on_span: Mutex<Option<WasmPluginSpanHook>>,
 }
 #[derive(Clone, Default)]
 pub struct WasmPluginObserver {
@@ -131,9 +134,26 @@ impl WasmPluginObserver {
     self.inner.has_drop_hook.store(true, Ordering::Release);
     self
   }
+  #[cfg(feature = "wasi-http")]
+  pub(in crate::runtime) fn has_span_hook(&self) -> bool {
+    self.inner.has_span_hook.load(Ordering::Acquire)
+  }
+  #[cfg(feature = "wasi-http")]
+  pub(in crate::runtime) fn record_span(&self, span: &crate::runtime::trace::WasmSpanRecord) {
+    if self.has_span_hook()
+      && let Some(h) = lock(&self.inner.on_span).clone()
+    {
+      h(span);
+    }
+  }
   pub fn with_on_error<F: Fn(&WasmHostError) + Send + Sync + 'static>(self, h: F) -> Self {
     *lock(&self.inner.on_error) = Some(Arc::new(h));
     self.inner.has_error_hook.store(true, Ordering::Release);
+    self
+  }
+  pub fn with_on_span<F: Fn(&crate::runtime::trace::WasmSpanRecord) + Send + Sync + 'static>(self, h: F) -> Self {
+    *lock(&self.inner.on_span) = Some(Arc::new(h));
+    self.inner.has_span_hook.store(true, Ordering::Release);
     self
   }
 }

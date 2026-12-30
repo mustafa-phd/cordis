@@ -1,6 +1,6 @@
 use super::{
-  HOST_HEAP_BUDGET_ERR, HeaderError, MAX_HTTP_HEADER_NAME_BYTES, MAX_HTTP_HEADERS, MAX_HTTP_TOTAL_HEADER_BYTES, MAX_WASI_HTTP_AUTHORITY_BYTES, MAX_WASI_HTTP_METHOD_BYTES,
-  MAX_WASI_HTTP_PATH_WITH_QUERY_BYTES, MAX_WASI_HTTP_SCHEME_BYTES, ReservedHeaderEntries,
+  HOST_HEAP_BUDGET_ERR, HeaderError, MAX_HTTP_HEADER_NAME_BYTES, MAX_HTTP_HEADERS, MAX_WASI_HTTP_AUTHORITY_BYTES, MAX_WASI_HTTP_METHOD_BYTES, MAX_WASI_HTTP_PATH_WITH_QUERY_BYTES,
+  MAX_WASI_HTTP_SCHEME_BYTES, ReservedHeaderEntries,
 };
 use crate::runtime::store::{HostHeapBudget, HostHeapReservation};
 use crate::wire::services::http::{
@@ -133,22 +133,19 @@ impl FieldsInner {
     self.entry_count += 1;
     self.total_bytes = self.total_bytes.saturating_add(add);
   }
-  fn from_entries_unchecked_immutable(entries: Vec<(String, Vec<u8>)>, budget: &HostHeapBudget) -> Self {
-    let (mut inner, mut planned_count, mut planned_bytes) = (Self::with_capacity(entries.len().min(MAX_HTTP_HEADERS), budget), 0usize, 0usize);
+  fn from_entries_unchecked_immutable(entries: Vec<(String, Vec<u8>)>, budget: &HostHeapBudget) -> wasmtime::Result<Self> {
+    let mut planned_bytes = 0usize;
     for (k, v) in &entries {
-      let next = planned_bytes.saturating_add(k.len().saturating_add(v.len()));
-      if planned_count >= MAX_HTTP_HEADERS || next > MAX_HTTP_TOTAL_HEADER_BYTES {
-        break;
-      }
-      (planned_count, planned_bytes) = (planned_count + 1, next);
+      let add = k.len().saturating_add(v.len());
+      planned_bytes = planned_bytes.checked_add(add).ok_or_else(|| wasmtime::Error::msg("header section size overflow"))?;
     }
-    let batch_reserved = inner.reservation.try_grow(planned_bytes);
-    inner.push_lower_entries(entries.into_iter().take(planned_count), !batch_reserved);
-    inner
+    Self::check_header_limits(entries.len(), planned_bytes)?;
+    let reservation = budget.try_reserve(planned_bytes).ok_or_else(|| wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR))?;
+    Ok(Self::from_reserved_entries_immutable(entries, reservation))
   }
   fn from_reserved_entries_immutable(entries: Vec<(String, Vec<u8>)>, reservation: HostHeapReservation) -> Self {
     let mut inner = Self { buckets: FxHashMap::with_capacity_and_hasher(entries.len().min(MAX_HTTP_HEADERS), FxBuildHasher::new()), entry_count: 0, total_bytes: 0, reservation };
-    inner.push_lower_entries(entries, false);
+    inner.push_lower_entries(entries);
     inner
   }
   pub(super) fn prepare_append_validated_lower(&self, lower_len: usize, value_len: usize, budget: &HostHeapBudget) -> wasmtime::Result<(usize, HostHeapReservation)> {
@@ -185,13 +182,9 @@ impl FieldsInner {
   fn clone_sanitized(&self, budget: &HostHeapBudget) -> wasmtime::Result<Self> {
     let mut out = Self::with_capacity(self.buckets.len().min(MAX_HTTP_HEADERS), budget);
     self.for_each_valid_entry(true, |k, v| {
-      if out.entry_count >= MAX_HTTP_HEADERS {
-        return Ok(false);
-      }
       let add = k.len().saturating_add(v.len());
-      if out.total_bytes.checked_add(add).is_none_or(|n| n > MAX_HTTP_TOTAL_HEADER_BYTES) {
-        return Ok(true);
-      }
+      let next = out.total_bytes.checked_add(add).ok_or_else(|| wasmtime::Error::msg("header section size overflow"))?;
+      Self::check_header_limits(out.entry_count + 1, next)?;
       if !out.reservation.try_grow(add) {
         return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
       }
@@ -218,12 +211,9 @@ impl FieldsInner {
     });
     out
   }
-  fn push_lower_entries(&mut self, entries: impl IntoIterator<Item = (String, Vec<u8>)>, reserve_each: bool) {
+  fn push_lower_entries(&mut self, entries: impl IntoIterator<Item = (String, Vec<u8>)>) {
     for (mut k, v) in entries {
       let add = k.len().saturating_add(v.len());
-      if reserve_each && !self.reservation.try_grow(add) {
-        break;
-      }
       if k.bytes().any(|b| b.is_ascii_uppercase()) {
         k.make_ascii_lowercase();
       }
@@ -288,8 +278,8 @@ impl WasiHttpFields {
   pub(super) fn from_sanitized_owned(inner: FieldsInner) -> Self {
     Self { storage: FieldsStorage::Owned(inner), mutable: true, sanitized: true }
   }
-  pub(super) fn from_immutable_entries(entries: Vec<(String, Vec<u8>)>, budget: &HostHeapBudget) -> Self {
-    Self { storage: FieldsStorage::Owned(FieldsInner::from_entries_unchecked_immutable(entries, budget)), mutable: false, sanitized: false }
+  pub(super) fn from_immutable_entries(entries: Vec<(String, Vec<u8>)>, budget: &HostHeapBudget) -> wasmtime::Result<Self> {
+    Ok(Self { storage: FieldsStorage::Owned(FieldsInner::from_entries_unchecked_immutable(entries, budget)?), mutable: false, sanitized: false })
   }
   pub(super) fn from_reserved_immutable_entries(entries: Vec<(String, Vec<u8>)>, reservation: HostHeapReservation) -> Self {
     Self { storage: FieldsStorage::Owned(FieldsInner::from_reserved_entries_immutable(entries, reservation)), mutable: false, sanitized: false }
@@ -356,10 +346,8 @@ fn sanitize_inbound_trailers_iter<T>(
       continue;
     }
     let add = k.len().saturating_add(v.len());
-    let next_total = total_bytes.saturating_add(add);
-    if kept.len() >= MAX_HTTP_HEADERS || next_total > MAX_HTTP_TOTAL_HEADER_BYTES {
-      break;
-    }
+    let next_total = total_bytes.checked_add(add).ok_or_else(|| wasmtime::Error::msg("header section size overflow"))?;
+    FieldsInner::check_header_limits(kept.len() + 1, next_total)?;
     if !reservation.try_grow(add) {
       return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
     }
