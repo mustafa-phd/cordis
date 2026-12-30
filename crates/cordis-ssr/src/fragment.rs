@@ -10,6 +10,8 @@ pub enum HeadElement {
   Charset(String),
   HttpEquiv { http_equiv: String, content: String },
   Preload { href: String, as_type: String, crossorigin: Option<String> },
+  StyleBlock { css: String, precedence: Option<String>, key: Option<String> },
+  Stylesheet { href: String, precedence: Option<String> },
 }
 impl HeadElement {
   pub fn byte_len(&self) -> usize {
@@ -19,6 +21,8 @@ impl HeadElement {
       }
       Self::Style(s) | Self::Charset(s) => s.len(),
       Self::Preload { href, as_type, crossorigin } => href.len().saturating_add(as_type.len()).saturating_add(crossorigin.as_deref().map_or(0, str::len)),
+      Self::StyleBlock { css, precedence, key } => css.len().saturating_add(precedence.as_deref().map_or(0, str::len)).saturating_add(key.as_deref().map_or(0, str::len)),
+      Self::Stylesheet { href, precedence } => href.len().saturating_add(precedence.as_deref().map_or(0, str::len)),
     }
   }
   /// Formats this head element as an RFC 8288 HTTP `Link` preload header value when applicable and safe.
@@ -117,7 +121,7 @@ mod runtime {
   /// Returns `true` if `el` passes strict untrusted-plugin head validation and will be emitted.
   pub fn is_safe_head_element(el: &HeadElement) -> bool {
     let mut emitted = false;
-    visit_safe_head_element(el, &mut emitted, |flag, _, _| *flag = true, |flag, _| *flag = true);
+    visit_safe_head_element(el, &mut emitted, |flag, _, _| *flag = true, |flag, _, _, _| *flag = true);
     emitted
   }
   impl IntoHtml for HeadElement {
@@ -128,7 +132,16 @@ mod runtime {
         &self,
         &mut out,
         |dst, tag, attrs| *dst = Html::Element(tag, attrs.iter().map(|&(k, v)| (Cow::Borrowed(k), Cow::Owned(v.to_owned()))).collect(), Vec::new()),
-        |dst, css| *dst = style(css.to_owned()),
+        |dst, css, prec, key| {
+          let mut node = style(css.to_owned());
+          if let Some(p) = prec {
+            node = node.attr("data-cordis-p", p.to_owned());
+          }
+          if let Some(k) = key {
+            node = node.attr("data-cordis-sk", k.to_owned());
+          }
+          *dst = node;
+        },
       );
       out
     }
@@ -202,8 +215,15 @@ mod runtime {
           attrs.iter().for_each(|&(k, v)| write_attr(dst, k, v));
           dst.push('>');
         },
-        |dst, css| {
-          dst.push_str("<style>");
+        |dst, css, prec, key| {
+          dst.push_str("<style");
+          if let Some(p) = prec {
+            write_attr(dst, "data-cordis-p", p);
+          }
+          if let Some(k) = key {
+            write_attr(dst, "data-cordis-sk", k);
+          }
+          dst.push('>');
           write_escaped_style(css, dst);
           dst.push_str("</style>");
         },

@@ -7,7 +7,8 @@ use super::{
 };
 use crate::runtime::store::{HostHeapBudget, HostHeapReservation, WasmStoreState};
 use cordis_core::lock::lock;
-use cordis_http::{Bytes, is_valid_http_token};
+use cordis_http::{Bytes, HttpError, HttpHeaders, TrailersFuture, is_valid_http_token};
+use futures_util::FutureExt;
 use std::{
   future::Future,
   pin::Pin,
@@ -61,15 +62,67 @@ impl<T> OneShotFuture<T> {
   }
 }
 pub(super) type TrailersOutcome = Result<Option<Vec<(String, Vec<u8>)>>, ErrorCode>;
+pub(super) enum IncomingTrailers {
+  Receiver(WasiHttpTrailersReceiver),
+  External(TrailersFuture),
+}
+pub(super) enum ReadyTrailers {
+  Receiver(TrailersOutcome),
+  External(Result<Option<HttpHeaders>, HttpError>),
+}
+pub(super) enum FutureTrailersState {
+  PendingReceiver(WasiHttpTrailersReceiver),
+  PendingExternal(TrailersFuture),
+  Ready(ReadyTrailers),
+  Taken,
+}
+impl FutureTrailersState {
+  async fn poll_ready(&mut self) {
+    // Cancel-safe: borrow `rx` / `fut` in place so dropping during `wasi:io/poll` never loses the result.
+    match self {
+      Self::PendingReceiver(rx) => *self = Self::Ready(ReadyTrailers::Receiver(rx.await.unwrap_or(Ok(None)))),
+      Self::PendingExternal(fut) => *self = Self::Ready(ReadyTrailers::External(fut.await)),
+      Self::Ready(_) | Self::Taken => {}
+    }
+  }
+  pub(super) fn try_take(&mut self) -> Option<Result<ReadyTrailers, ()>> {
+    match self {
+      Self::Taken => Some(Err(())),
+      Self::PendingReceiver(rx) => match rx.try_recv() {
+        Ok(res) => {
+          *self = Self::Taken;
+          Some(Ok(ReadyTrailers::Receiver(res)))
+        }
+        Err(oneshot::error::TryRecvError::Empty) => None,
+        Err(oneshot::error::TryRecvError::Closed) => {
+          *self = Self::Taken;
+          Some(Ok(ReadyTrailers::Receiver(Ok(None))))
+        }
+      },
+      Self::PendingExternal(fut) => {
+        let res = fut.as_mut().now_or_never()?;
+        *self = Self::Taken;
+        Some(Ok(ReadyTrailers::External(res)))
+      }
+      Self::Ready(_) => {
+        if let Self::Ready(res) = std::mem::replace(self, Self::Taken) {
+          Some(Ok(res))
+        } else {
+          Some(Err(()))
+        }
+      }
+    }
+  }
+}
 // Required to be `pub` by `wasmtime::component::bindgen!` `with:` re-exports.
 #[allow(unreachable_pub)]
 pub struct WasiHttpIncomingBody {
   pub(super) source: Option<IncomingBodySource>,
-  pub(super) trailers: Option<WasiHttpTrailersReceiver>,
+  pub(super) trailers: Option<IncomingTrailers>,
 }
 #[allow(unreachable_pub)]
 pub struct WasiHttpFutureTrailers {
-  pub(super) state: OneShotFuture<TrailersOutcome>,
+  pub(super) state: FutureTrailersState,
   pub(super) budget: HostHeapBudget,
 }
 #[allow(unreachable_pub)]
@@ -137,7 +190,7 @@ pub(super) struct IncomingResponseData {
   pub(super) headers: Vec<(String, Vec<u8>)>,
   pub(super) headers_reservation: HostHeapReservation,
   pub(super) body: StreamingBodyInner,
-  pub(super) trailers: Option<WasiHttpTrailersReceiver>,
+  pub(super) trailers: Option<IncomingTrailers>,
 }
 #[allow(unreachable_pub)]
 pub struct WasiHttpIncomingResponse {
@@ -151,7 +204,7 @@ pub struct WasiHttpFutureIncomingResponse {
   pub(super) abort_handle: Option<tokio::task::AbortHandle>,
   pub(super) permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
 }
-impl_pollable!(WasiHttpFutureTrailers => |self| Box::pin(self.state.poll_ready(|| Ok(None))));
+impl_pollable!(WasiHttpFutureTrailers => |self| Box::pin(self.state.poll_ready()));
 impl Drop for WasiHttpOutgoingBody {
   fn drop(&mut self) {
     if self.finished {
@@ -322,7 +375,7 @@ pub(in super::super) fn push_streaming_incoming_request_and_outparam(
       overflowed: Some(overflowed),
       _permit: None,
     })),
-    trailers: req.trailers,
+    trailers: req.trailers.map(IncomingTrailers::Receiver),
   };
   let slot = StreamingOutparamSlot::new();
   let (inc, out) =
@@ -367,8 +420,9 @@ impl WasmStoreState {
   }
   pub(super) fn http_incoming_body_finish(&mut self, this: Resource<WasiHttpIncomingBody>) -> wasmtime::Result<Resource<WasiHttpFutureTrailers>> {
     let state = match self.delete_http(this)?.trailers {
-      None => OneShotFuture::Ready(Ok(None)),
-      Some(rx) => OneShotFuture::Pending(rx),
+      None => FutureTrailersState::Ready(ReadyTrailers::Receiver(Ok(None))),
+      Some(IncomingTrailers::Receiver(rx)) => FutureTrailersState::PendingReceiver(rx),
+      Some(IncomingTrailers::External(fut)) => FutureTrailersState::PendingExternal(fut),
     };
     let budget = self.wasi_http_tasks.budget().clone();
     self.push_http(WasiHttpFutureTrailers { state, budget })

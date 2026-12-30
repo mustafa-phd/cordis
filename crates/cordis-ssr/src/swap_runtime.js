@@ -15,12 +15,22 @@ window.$cordisRC = (() => {
     mk = (t) => (ce ? ce.call(document, t) : document.createElement(t)),
     ga = (e, a) => e.getAttribute(a),
     sa = (e, a, v) => e.setAttribute(a, v),
-    lc = (s) => s.toLowerCase()
-  let hk
+    lc = (s) => s.toLowerCase(),
+    po = ['reset', 'base', 'low', 'default', 'medium', 'components', 'utilities', '', 'overrides', 'high'],
+    rk = (p) => ((p = po.indexOf(p)) < 0 ? 7 : p),
+    cp = (a, b) => rk(a) - rk(b) || (a < b ? -1 : a > b ? 1 : 0),
+    nx = (e) => (e.nextSibling !== undefined ? e.nextSibling : e.nextElementSibling || null),
+    ib = (hd, n, ref) => (ref && hd.insertBefore ? hd.insertBefore(n, ref) : hd.appendChild(n)),
+    pr = (e) =>
+      e.tagName === 'STYLE' || (e.tagName === 'LINK' && lc(ga(e, 'rel') || '') === 'stylesheet')
+        ? lc(ga(e, 'data-cordis-p') || ga(e, 'precedence') || '')
+        : ''
+  let hk, bk
   function k(e) {
     const n = e.tagName
     let a, r, u, t
     if (n === 'TITLE') return 't'
+    if (n === 'STYLE') return (a = ga(e, 'data-cordis-sk') || ga(e, 'href')) ? 's:' + a : ''
     if (n === 'META') {
       if (e.hasAttribute('charset')) return 'mc'
       if ((a = ga(e, 'name')) != null) return 'mn:' + lc(a)
@@ -41,19 +51,40 @@ window.$cordisRC = (() => {
   }
   function mh(h) {
     const hd = gH()
-    let c, y, n
+    let c, y, n, p, q, r, b, e
     if (!hd) return
     if (!hk) {
       hk = Object.create(null)
-      for (c = hd.firstElementChild; c; c = c.nextElementSibling) if ((y = k(c))) hk[y] = c
+      bk = Object.create(null)
+      for (c = hd.firstElementChild; c; c = c.nextElementSibling) {
+        if ((y = k(c))) hk[y] = c
+        if ((p = pr(c))) bk[p] ? (bk[p][1] = c) : (bk[p] = [c, c])
+      }
     }
     while ((n = h.content.firstChild)) {
-      if (n.nodeType === 1 && (y = k(n))) {
-        if (hk[y]) {
-          n.remove()
+      if (n.nodeType === 1) {
+        if ((y = k(n))) {
+          if (hk[y]) {
+            n.remove()
+            continue
+          }
+          hk[y] = n
+        }
+        if ((p = pr(n))) {
+          if ((e = bk[p]) && e[1].parentNode === hd) {
+            ib(hd, n, nx(e[1]))
+            e[1] = n
+          } else {
+            q = r = ''
+            for (b in bk) {
+              if (bk[b][1].parentNode !== hd) continue
+              cp(b, p) < 0 ? (!q || cp(b, q) > 0) && (q = b) : (!r || cp(b, r) < 0) && (r = b)
+            }
+            ib(hd, n, q ? nx(bk[q][1]) : r ? bk[r][0] : null)
+            bk[p] = [n, n]
+          }
           continue
         }
-        hk[y] = n
       }
       hd.appendChild(n)
     }

@@ -16,7 +16,9 @@ use error::map_wit_error_code;
 use error::transport_err;
 pub use error::{DnsErrorPayload, ErrorCode, FieldSizePayload, HttpError, TlsAlertReceivedPayload};
 pub use extensions::Extensions;
-pub use extract::{Extension, ExtractionRejection, FromRequest, FromRequestParts, Handler, Headers, Path, Postcard, RequestParts, State, typed};
+pub use extract::{
+  Extension, ExtractionRejection, FromRef, FromRequest, FromRequestParts, Handler, Headers, MiddlewareFn, Path, Postcard, RequestParts, State, StreamingHandler, from_fn_with_state, typed,
+};
 #[cfg(feature = "std")]
 pub use extract::{Form, Query};
 pub use router::{
@@ -249,34 +251,14 @@ impl<B> Request<B> {
     self.authority.as_deref()
   }
   impl_http_header_methods!();
-  #[inline]
-  pub fn query_param(&self, name: &str) -> Option<&str> {
-    let query = self.query()?;
-    let (nb, nlen, qb, mut pos) = (name.as_bytes(), name.len(), query.as_bytes(), 0usize);
-    while pos < qb.len() {
-      let rem = &qb[pos..];
-      if rem[0] != b'&' && rem.len() >= nlen && (nlen == 0 || rem[0] == nb[0]) && &rem[..nlen] == nb {
-        if rem.len() == nlen || rem[nlen] == b'&' {
-          return Some("");
-        }
-        if rem[nlen] == b'=' {
-          let vs = pos + nlen + 1;
-          let ve = qb[vs..].iter().position(|&b| b == b'&').map_or(qb.len(), |r| vs + r);
-          return Some(&query[vs..ve]);
-        }
-      }
-      pos += qb[pos..].iter().position(|&b| b == b'&')? + 1;
-    }
-    None
+  pub fn query_param(&self, key: &str) -> Result<Option<Cow<'_, str>>, HttpError> {
+    Ok(self.query_pairs()?.find_map(|(k, v)| (k == key).then_some(v)))
   }
-  pub fn query_pairs(&self) -> impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)> {
+  pub fn query_pairs(&self) -> Result<impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)>, HttpError> {
     parse_urlencoded_pairs(self.query().unwrap_or("").as_bytes())
   }
-  pub fn query_param_decoded(&self, key: &str) -> Option<Cow<'_, str>> {
-    self.query_pairs().find_map(|(k, v)| (k == key).then_some(v))
-  }
-  pub fn query_params<'a>(&'a self, key: &'a str) -> impl Iterator<Item = Cow<'a, str>> {
-    self.query_pairs().filter_map(move |(k, v)| (k == key).then_some(v))
+  pub fn query_params<'a>(&'a self, key: &'a str) -> Result<impl Iterator<Item = Cow<'a, str>>, HttpError> {
+    Ok(self.query_pairs()?.filter_map(move |(k, v)| (k == key).then_some(v)))
   }
   #[cfg(feature = "std")]
   pub fn query_as<T: DeserializeOwned>(&self) -> Result<T, HttpError> {
@@ -286,7 +268,7 @@ impl<B> Request<B> {
   }
 }
 impl<B: AsRef<[u8]>> Request<B> {
-  pub fn form_pairs(&self) -> impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)> {
+  pub fn form_pairs(&self) -> Result<impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)>, HttpError> {
     parse_urlencoded_pairs(self.body.as_ref())
   }
   #[cfg(feature = "std")]
@@ -324,13 +306,13 @@ impl Request {
   pub fn body_postcard<T: Serialize + ?Sized>(self, value: &T) -> Result<Self, HttpError> {
     Ok(self.body_with_ct(POSTCARD_CONTENT_TYPE, encode(value)?))
   }
-  pub fn body_form_pairs<I, K, V>(self, pairs: I) -> Self
+  pub fn body_form_pairs<I, K, V>(self, pairs: I) -> Result<Self, HttpError>
   where
     I: IntoIterator<Item = (K, V)>,
     K: AsRef<str>,
     V: AsRef<str>,
   {
-    self.body_with_ct(FORM_CONTENT_TYPE, encode_urlencoded_pairs(pairs).into_bytes())
+    Ok(self.body_with_ct(FORM_CONTENT_TYPE, encode_urlencoded_pairs(pairs)?.into_bytes()))
   }
   #[cfg(feature = "std")]
   pub fn body_form<T: Serialize + ?Sized>(self, value: &T) -> Result<Self, HttpError> {

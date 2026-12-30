@@ -45,7 +45,7 @@ impl WasmPluginLoader {
       let canonical_name = Self::resolve_canonical_plugin_name(trimmed_m_name, trimmed_compiled_name, manifest_sig_verified);
       let trust_verified = compiled.signer_key_id().is_some() && (!m.has_policy_overrides() || manifest_sig_verified);
       let caps = WasmCapabilitySet::from_manifest(&m)?.clamp_to_policy_for_plugin(&self.capability_ceiling, canonical_name, trust_verified);
-      let inject = if !options.inject.names().is_empty() { options.inject } else { Inject::from_names(caps.allowed_inject().iter().cloned()) };
+      let inject = if !options.inject.names().is_empty() { Self::clamp_inject(options.inject, caps.allowed_inject()) } else { Inject::from_names(caps.allowed_inject().iter().cloned()) };
       if canonical_name != compiled.name() {
         compiled.name = canonical_name.to_owned();
       }
@@ -56,15 +56,9 @@ impl WasmPluginLoader {
         return Err(self.reject_unsigned(compiled.name, compiled.digest));
       }
       self.validate_loader_wasi_policy()?;
-      (
-        options.inject,
-        Arc::clone(&self.limits),
-        Arc::clone(&self.wasi_policy),
-        self.fs_root.clone(),
-        self.capability_ceiling.ceiling_for_plugin(compiled.name().trim()).clone(),
-        CapabilitySource::Loader,
-        None,
-      )
+      let caps = self.capability_ceiling.ceiling_for_plugin(compiled.name().trim()).clone();
+      let inject = Self::clamp_inject(options.inject, caps.allowed_inject());
+      (inject, Arc::clone(&self.limits), Arc::clone(&self.wasi_policy), self.fs_root.clone(), caps, CapabilitySource::Loader, None)
     };
     let component_name = compiled.name;
     #[cfg(feature = "wasi-http")]
@@ -94,6 +88,10 @@ impl WasmPluginLoader {
       signer: compiled.signer_key_id,
     });
     Ok(Self::build_component(component_name, inject, spec))
+  }
+  fn clamp_inject(inject: Inject, allowed: &std::collections::HashSet<String>) -> Inject {
+    let names = inject.names();
+    if names.iter().all(|n| allowed.contains(n)) { inject } else { Inject::from_names(names.into_iter().filter(|n| allowed.contains(n))) }
   }
   pub(super) fn build_component(component_name: String, inject: Inject, spec: Arc<ComponentSpec>) -> Component {
     Component::from_executor(Arc::new(move |ctx, raw_config| {

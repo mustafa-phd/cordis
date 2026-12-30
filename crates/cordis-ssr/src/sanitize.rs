@@ -34,6 +34,11 @@ fn valid_name(n: &str) -> bool {
   !n.is_empty() && n.bytes().all(is_name_char)
 }
 #[inline]
+pub fn sanitize_precedence(raw: &str) -> Option<&str> {
+  let t = raw.trim();
+  (!t.is_empty() && t.len() <= 64 && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))).then_some(t)
+}
+#[inline]
 pub fn sanitize_style_attr(css: &str) -> Option<&str> {
   (memchr(b'<', css.as_bytes()).is_none() && is_safe_css(css)).then_some(css)
 }
@@ -226,7 +231,9 @@ fn decode_css_escape(b: &[u8], i: &mut usize) -> Result<Option<u8>, ()> {
   let ok = val != 0 && (val >= 0x20 || matches!(val, 0x09 | 0x0A | 0x0C | 0x0D)) && val != 0x7F;
   ok.then(|| Some(if val < 0x80 { (val as u8).to_ascii_lowercase() } else { 0xFF })).ok_or(())
 }
-pub(crate) fn visit_safe_head_element<T>(el: &HeadElement, out: &mut T, on_void: impl FnOnce(&mut T, &'static str, &[(&'static str, &str)]), on_style: impl FnOnce(&mut T, &str)) {
+pub(crate) fn visit_safe_head_element<T>(
+  el: &HeadElement, out: &mut T, on_void: impl FnOnce(&mut T, &'static str, &[(&'static str, &str)]), on_style: impl FnOnce(&mut T, &str, Option<&str>, Option<&str>),
+) {
   const LINK_RELS: &[&str] = &["alternate", "author", "canonical", "dns-prefetch", "help", "icon", "license", "next", "nofollow", "noopener", "noreferrer", "preconnect", "prev"];
   const CHARSETS: &[&str] = &["iso-8859-1", "us-ascii", "utf-8", "windows-1252"];
   const HTTP_EQUIVS: &[&str] = &["content-language", "x-dns-prefetch-control", "x-ua-compatible"];
@@ -244,14 +251,46 @@ pub(crate) fn visit_safe_head_element<T>(el: &HeadElement, out: &mut T, on_void:
         on_void(out, "link", &[("rel", r), ("href", h)]);
       }
     }
-    HeadElement::Style(css) if is_safe_css(css) => on_style(out, css),
+    HeadElement::Style(css) if is_safe_css(css) => on_style(out, css, None, None),
+    HeadElement::StyleBlock { css, precedence, key } if is_safe_css(css) => {
+      let prec = match precedence.as_deref() {
+        Some(p) => match sanitize_precedence(p) {
+          Some(ok) => Some(ok),
+          None => return,
+        },
+        None => None,
+      };
+      let sk = match key.as_deref() {
+        Some(k) => match sanitize_precedence(k) {
+          Some(ok) => Some(ok),
+          None => return,
+        },
+        None => None,
+      };
+      on_style(out, css, prec, sk);
+    }
+    HeadElement::Stylesheet { href, precedence } => {
+      let trimmed = href.trim();
+      if !is_same_origin_path(trimmed) {
+        return;
+      }
+      let prec = match precedence.as_deref() {
+        Some(p) => match sanitize_precedence(p) {
+          Some(ok) => Some(ok),
+          None => return,
+        },
+        None => None,
+      };
+      let attrs = [("rel", "stylesheet"), ("href", trimmed), ("data-cordis-p", prec.unwrap_or(""))];
+      on_void(out, "link", &attrs[..2 + usize::from(prec.is_some())]);
+    }
     HeadElement::Preload { href, as_type, crossorigin } => {
       let trimmed = href.trim();
       let Some((Some(as_val), co)) = allowlisted_preload_params(Some(as_type), crossorigin.as_deref()).filter(|&(a, _)| a != Some("script") && is_same_origin_path(trimmed)) else { return };
       let attrs = [("rel", "preload"), ("href", trimmed), ("as", as_val), ("crossorigin", co.unwrap_or(""))];
       on_void(out, "link", &attrs[..3 + usize::from(co.is_some())]);
     }
-    HeadElement::Style(_) => {}
+    HeadElement::Style(_) | HeadElement::StyleBlock { .. } => {}
   }
 }
 #[inline]

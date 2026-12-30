@@ -114,17 +114,8 @@ impl SseKeepAlive {
     self.interval = interval;
     self
   }
-  pub fn text(mut self, text: impl AsRef<str>) -> Res<Self> {
-    let ev = SseEvent::new().comment(text)?;
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      self.frame = ev.into_native_frame();
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-      self.frame = ev.into_frame();
-    }
-    Ok(self)
+  pub fn text(self, text: impl AsRef<str>) -> Res<Self> {
+    Ok(self.event(SseEvent::new().comment(text)?))
   }
   pub fn event(mut self, event: SseEvent) -> Self {
     #[cfg(not(target_arch = "wasm32"))]
