@@ -286,7 +286,10 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl Fut
   let (hmr, hmr_server) = if !opts.no_hmr {
     let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), HmrConfig { debounce: win, max_wait: win.saturating_mul(4), ..Default::default() });
     #[cfg(feature = "template")]
-    hmr.bind_template_registry(rt.template_services());
+    {
+      hmr.record_watch_fs(&fs);
+      hmr.bind_template_registry(rt.template_services());
+    }
     let hmr_dirs = collect_hmr_extra_dirs(
       &cfg_dir,
       #[cfg(feature = "template")]

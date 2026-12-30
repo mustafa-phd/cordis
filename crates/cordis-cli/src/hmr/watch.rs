@@ -81,7 +81,7 @@ impl WasmHmr {
   pub fn active_watchers(&self) -> Vec<Arc<Watcher>> {
     lock(&self.inner.watches).iter().map(|(w, _, _)| Arc::clone(w)).collect()
   }
-  pub(super) fn record_watch_fs(&self, fs: &Fs) {
+  pub(crate) fn record_watch_fs(&self, fs: &Fs) {
     let mut slot = lock(&self.inner.watch_fs);
     if slot.is_none() {
       *slot = Some((fs.clone(), None));
@@ -440,5 +440,51 @@ impl WasmHmr {
     self.apply_updated_template_known(updated);
     errors.iter().cloned().for_each(|error| _ = self.publish_event(ReloadEvent::Failed { path: error.path.clone(), error }));
     errors
+  }
+}
+
+impl WasmHmr {
+  fn prune_watcher(&self, watcher: &Arc<Watcher>) {
+    let removed: Vec<_> = {
+      let mut watches = lock(&self.inner.watches);
+      let mut out = Vec::new();
+      let mut i = 0;
+      while i < watches.len() {
+        if Arc::ptr_eq(&watches[i].0, watcher) {
+          out.push(watches.swap_remove(i));
+        } else {
+          i += 1;
+        }
+      }
+      out
+    };
+    #[cfg(feature = "template")]
+    {
+      let wkey = Arc::as_ptr(watcher) as usize;
+      let stale: Vec<_> = lock(&self.inner.template_caches).values_mut().filter_map(|e| e.watchers.remove(&wkey)).collect();
+      stale.iter().for_each(cordis_template::TemplateWatcher::dispose);
+    }
+    removed.into_iter().for_each(|(w, _, u)| _ = (u(), w.dispose()));
+    watcher.dispose();
+  }
+  async fn wait_ready_and_prune(&self, watchers: Vec<Arc<Watcher>>) -> Vec<Arc<Watcher>> {
+    let mut ready = Vec::with_capacity(watchers.len());
+    for watcher in watchers {
+      if watcher.wait_ready().await.is_ok() && !watcher.is_closed() {
+        ready.push(watcher);
+      } else {
+        self.prune_watcher(&watcher);
+      }
+    }
+    ready
+  }
+  #[cfg(any(feature = "builder", feature = "template"))]
+  pub(crate) async fn wait_covering_watchers_ready(&self, canon_dir: &Path) -> Vec<Arc<Watcher>> {
+    let covering: Vec<Arc<Watcher>> = lock(&self.inner.watches).iter().filter(|(_, root, _)| root.as_deref().is_some_and(|r| canon_dir.starts_with(r))).map(|(w, _, _)| Arc::clone(w)).collect();
+    self.wait_ready_and_prune(covering).await
+  }
+  pub async fn wait_watchers_ready(&self) -> Vec<Arc<Watcher>> {
+    let watchers: Vec<Arc<Watcher>> = lock(&self.inner.watches).iter().map(|(w, _, _)| Arc::clone(w)).collect();
+    self.wait_ready_and_prune(watchers).await
   }
 }

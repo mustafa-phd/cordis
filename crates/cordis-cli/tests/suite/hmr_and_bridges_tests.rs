@@ -3002,3 +3002,89 @@ async fn watch_dir_async_cancellation_disposes_pending_watcher() {
   assert!(hmr.active_watchers().is_empty(), "cancelled watch_dir_async must not leave stale watcher state");
   hmr.dispose();
 }
+
+#[cfg(all(feature = "hmr", feature = "template"))]
+crate::common::mt_test!(wait_watchers_ready_awaits_local_fs_template_watchers_and_prunes_failed_registrations, async {
+  use cordis_fs::{FsError, FsErrorCode, FsResult, SupportedOps, WatchDisposer, Watcher};
+  use std::sync::Mutex as StdMutex;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  // 1. Real LocalFs: bind_template_registry starts a synchronous watcher for a pre-registered root;
+  //    wait_watchers_ready awaits OS readiness so an immediate write reloads both the root and
+  //    a child fiber's isolated TemplateService attached to the already-watched root.
+  let dir = TestProject::new("hmr-wait-watchers-ready").with_file("root/hello.cordis", "<p>root-v1</p>").with_file("root/child.cordis", "<p>child-v1</p>");
+  let root_dir = dir.join("root");
+
+  let ctx = Context::new();
+  let root_svc = Arc::new(TemplateService::with_config(TemplateConfig::default()));
+  root_svc.register_template("hello.cordis", "<p>root-v1</p>").unwrap();
+
+  let child_svc = Arc::new(TemplateService::with_config(TemplateConfig::default()));
+  child_svc.register_template("child.cordis", "<p>child-v1</p>").unwrap();
+  let child_svc_ref = Arc::clone(&child_svc);
+  let child_fiber = ctx
+    .isolate::<TemplateService>(None)
+    .use_component(Component::new(move |c: Context| Ok(EffectOutput::children(vec![c.provide(Arc::clone(&child_svc_ref))?]))).with_provide([TEMPLATE_SERVICE_NAME]))
+    .unwrap();
+  assert_eq!(child_fiber.settle().await, FiberSnapshot::Active);
+
+  let registry = TemplateServiceRegistry::new();
+  let _reg_id = registry.register_with_root(Arc::clone(&root_svc), Some(root_dir.clone()));
+
+  let hmr = WasmHmr::new(ctx, test_loader(), HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
+  let mut rx = hmr.subscribe();
+  hmr.bind_template_registry(&registry);
+
+  let ready = hmr.wait_watchers_ready().await;
+  assert_eq!(ready.len(), 1, "registry root watcher must become ready");
+  assert!(ready[0].is_ready(), "returned watcher must be OS-ready");
+  assert_eq!(hmr.attach_child_template_watchers(&ready[0], [child_fiber]), 1, "child fiber template watcher must attach to pre-watched root");
+
+  wr(root_dir.join("hello.cordis"), "<p>root-v2</p>");
+  let _ = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
+  assert_eq!(tpl_html(&root_svc, "hello.cordis"), "<p>root-v2</p>");
+
+  wr(root_dir.join("child.cordis"), "<p>child-v2</p>");
+  let _ = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
+  assert_eq!(tpl_html(&child_svc, "child.cordis"), "<p>child-v2</p>");
+  hmr.dispose();
+
+  // 2. Failed synchronous watcher is pruned and disposed by wait_watchers_ready so retry succeeds.
+  struct FailOnceWatchFs {
+    calls: AtomicUsize,
+    watchers: StdMutex<Vec<Arc<Watcher>>>,
+  }
+  impl FsProvider for FailOnceWatchFs {
+    fn supported_ops(&self) -> SupportedOps {
+      SupportedOps { watch: true, ..Default::default() }
+    }
+    fn watch(&self, w: Arc<Watcher>) -> FsResult<WatchDisposer> {
+      let n = self.calls.fetch_add(1, Ordering::SeqCst);
+      self.watchers.lock().unwrap().push(Arc::clone(&w));
+      if n == 0 {
+        w.emit_error(FsError::new(FsErrorCode::Unknown, Some(w.url().clone()), "simulated sync watch failure"));
+      } else {
+        w.emit_ready();
+      }
+      Ok(Box::new(|| {}))
+    }
+  }
+
+  let provider = Arc::new(FailOnceWatchFs { calls: AtomicUsize::new(0), watchers: StdMutex::new(Vec::new()) });
+  let fs = Fs::new();
+  let _mount = fs.mount("file:", Arc::clone(&provider) as Arc<dyn FsProvider>).unwrap();
+  let hmr2 = WasmHmr::with_defaults(Context::new(), test_loader());
+  let url = Url::from_directory_path(&root_dir).unwrap();
+
+  let failed = hmr2.watch_dir(&fs, url.clone()).expect("sync watch_dir registers watcher before readiness");
+  assert_eq!(hmr2.active_watchers().len(), 1);
+  let ready2 = hmr2.wait_watchers_ready().await;
+  assert!(ready2.is_empty(), "failed watcher must not be returned as ready");
+  assert!(hmr2.active_watchers().is_empty(), "failed watcher must be pruned from active_watchers");
+  assert!(failed.is_closed(), "pruned watcher must be disposed");
+
+  let retried = hmr2.watch_dir_async(&fs, url).await.expect("retry after pruning failed watcher must succeed");
+  assert!(retried.is_ready());
+  assert_eq!(hmr2.active_watchers().len(), 1);
+  hmr2.dispose();
+});

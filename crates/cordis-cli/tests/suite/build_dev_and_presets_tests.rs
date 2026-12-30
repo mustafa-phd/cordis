@@ -1947,3 +1947,62 @@ fn validate_rust_plugin_source_standalone_helper_crate_sdk_dep_is_deterministic(
   );
   assert_err_contains(validate_rust_plugin_source(&plugin_dir, "my-plugin"), "escapes plugin root");
 }
+
+#[cfg(all(unix, feature = "hmr", feature = "template", feature = "server"))]
+crate::common::mt_test!(run_dev_immediate_post_ready_and_post_reload_template_edits_reload_without_delay, async {
+  let port = crate::common::free_loopback_port();
+  let dir = TestProject::new("dev-hmr-ready-immediate-edit").with_file("config/views/index.cordis", "<p>startup-v1</p>").with_file("config/views2/child.cordis", "<p>child-v1</p>");
+  let cfg_v1 = format!(
+    "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: \"127.0.0.1\"\n    port: {port}\n- id: tpl\n  name: \"@cordisjs/template\"\n  config:\n    dir: views\n    routes:\n      - path: /\n        template: index.cordis\n"
+  );
+  let cfg_path = dir.write_file("config/cordis.yaml", &cfg_v1);
+  let opts = DevOptions {
+    config: WorkerConfig { path: "config/cordis.yaml".into(), base_url: Some(ps(dir.path())), allow_unsigned_wasm: true, watch: true, env: no_env_opts(), ..Default::default() },
+    debounce_ms: 40,
+    no_hmr: false,
+    hmr_port: 0,
+    strict_port: true,
+    env: no_env_opts(),
+    ..Default::default()
+  };
+  let ((ready_tx, ready_rx), (sh_tx, sh_rx)) = (tokio::sync::oneshot::channel(), tokio::sync::oneshot::channel::<()>());
+  let handle = tokio::spawn(async move {
+    run_dev(opts, DevExec { output: CliOutputOptions { quiet: true, ..Default::default() }, ready: Some(ready_tx), ..Default::default() }, async move {
+      let _ = sh_rx.await;
+    })
+    .await
+  });
+  if tmo(10, "dev ready timeout", ready_rx).await.is_err() {
+    panic!("run_dev exited before ready: {:?}", handle.await);
+  }
+
+  let poll_http = |path: &'static str, expected: &'static str| async move {
+    tokio::time::timeout(Duration::from_secs(10), async {
+      loop {
+        if crate::common::send_raw_http_get(port, path).await.contains(expected) {
+          return true;
+        }
+        tokio::task::yield_now().await;
+      }
+    })
+    .await
+    .unwrap_or(false)
+  };
+
+  // Write immediately after the ready signal without any prior request or delay.
+  wr(dir.join("config/views/index.cordis"), "<p>startup-v2</p>");
+  assert!(poll_http("/", "<p>startup-v2</p>").await, "immediate post-ready template edit must trigger HMR reload");
+
+  // Reload config to attach a second isolated template root, then immediately edit it once mounted.
+  let cfg_v2 = format!(
+    "{cfg_v1}- id: tpl2\n  name: \"@cordisjs/template\"\n  isolate:\n    \"std:template\": views2\n  config:\n    dir: views2\n    routes:\n      - path: /child\n        template: child.cordis\n"
+  );
+  wr(&cfg_path, &cfg_v2);
+  assert!(poll_http("/child", "<p>child-v1</p>").await, "reloaded config must mount isolated child template root");
+
+  wr(dir.join("config/views2/child.cordis"), "<p>child-v2</p>");
+  assert!(poll_http("/child", "<p>child-v2</p>").await, "immediate post-reload template edit must trigger HMR reload");
+
+  let _ = sh_tx.send(());
+  assert_eq!(tmo(10, "run_dev shutdown", handle).await.unwrap().unwrap(), 0);
+});
