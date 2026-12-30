@@ -100,15 +100,34 @@ pub(super) struct DynamicSpanFields {
   state: Mutex<DynamicEntries>,
   pub(super) dirty: AtomicBool,
   pub(super) snapshot: ArcSwapOption<SpanFieldNode>,
+  pub(super) tracestate_overridden: AtomicBool,
+  pub(super) tracestate: ArcSwapOption<TraceState>,
 }
 impl DynamicSpanFields {
-  fn new() -> Box<Self> {
-    Box::new(Self { state: Mutex::new(DynamicEntries { entries: Vec::with_capacity(4), approx_bytes: 0 }), dirty: AtomicBool::new(false), snapshot: ArcSwapOption::empty() })
+  pub(super) fn new() -> Arc<Self> {
+    Arc::new(Self {
+      state: Mutex::new(DynamicEntries { entries: Vec::with_capacity(4), approx_bytes: 0 }),
+      dirty: AtomicBool::new(false),
+      snapshot: ArcSwapOption::empty(),
+      tracestate_overridden: AtomicBool::new(false),
+      tracestate: ArcSwapOption::empty(),
+    })
+  }
+
+  #[inline]
+  pub(super) fn set_tracestate(&self, ts: Option<Arc<TraceState>>) {
+    self.tracestate.store(ts);
+    self.tracestate_overridden.store(true, Ordering::Release);
   }
 }
 impl fmt::Debug for DynamicSpanFields {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("DynamicSpanFields").field("snapshot", &self.snapshot.load()).field("dirty", &self.dirty.load(Ordering::Relaxed)).finish()
+    f.debug_struct("DynamicSpanFields")
+      .field("snapshot", &self.snapshot.load())
+      .field("dirty", &self.dirty.load(Ordering::Relaxed))
+      .field("tracestate_overridden", &self.tracestate_overridden.load(Ordering::Relaxed))
+      .field("tracestate", &self.tracestate.load())
+      .finish()
   }
 }
 
@@ -118,14 +137,38 @@ pub(crate) struct SpanMeta {
   pub(crate) names: Arc<[Arc<str>]>,
   pub(crate) fields: Option<SpanFieldsArc>,
   pub(crate) tracestate: Option<Arc<TraceState>>,
-  pub(super) dynamic: OnceLock<Box<DynamicSpanFields>>,
+  pub(super) dynamic: OnceLock<Arc<DynamicSpanFields>>,
 }
 impl PartialEq for SpanMeta {
   fn eq(&self, other: &Self) -> bool {
-    std::ptr::eq(self, other) || (self.name == other.name && self.names == other.names && self.tracestate == other.tracestate && self.current_fields_arc() == other.current_fields_arc())
+    std::ptr::eq(self, other)
+      || (self.name == other.name && self.names == other.names && self.current_tracestate() == other.current_tracestate() && self.current_fields_arc() == other.current_fields_arc())
   }
 }
 impl SpanMeta {
+  #[inline(always)]
+  pub(crate) fn current_tracestate(&self) -> Option<Arc<TraceState>> {
+    if let Some(d) = self.dynamic.get()
+      && d.tracestate_overridden.load(Ordering::Acquire)
+    {
+      return d.tracestate.load_full();
+    }
+    self.tracestate.clone()
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  #[inline(always)]
+  pub(crate) fn assign_tracestate(&self, slot: &mut Option<Arc<TraceState>>) {
+    if let Some(d) = self.dynamic.get()
+      && d.tracestate_overridden.load(Ordering::Acquire)
+    {
+      let guard = d.tracestate.load();
+      crate::message::assign_arc(slot, guard.as_ref());
+      return;
+    }
+    crate::message::assign_arc(slot, self.tracestate.as_ref());
+  }
+
   #[inline(always)]
   pub(crate) fn dynamic_fields(&self) -> Option<SpanFieldsArc> {
     let d = self.dynamic.get()?;
