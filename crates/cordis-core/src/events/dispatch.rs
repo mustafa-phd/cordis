@@ -81,14 +81,28 @@ impl<P: 'static, O: 'static, F: Fn(&P) -> Result<O, CoreError> + Send + Sync + '
         if let Err(err) = (first.0)(payload) {
           EventBus::push_err(&mut errs, err);
         }
-        for f in rest {
-          let idx = progress.next;
+        let mut idx = 1usize;
+        let (chunks, rem) = rest.as_chunks::<8>();
+        for chunk in chunks {
+          for (off, f) in chunk.iter().enumerate() {
+            let cur = idx.wrapping_add(off);
+            progress.next = cur.wrapping_add(1);
+            if disp_ep.load(Ordering::Relaxed) != ep && !EventBus::check_entry_alive_cold(entries, cur) {
+              skipped = skipped.wrapping_add(1);
+            } else if let Err(err) = (f.0)(payload) {
+              EventBus::push_err(&mut errs, err);
+            }
+          }
+          idx = idx.wrapping_add(8);
+        }
+        for f in rem {
           progress.next = idx.wrapping_add(1);
           if disp_ep.load(Ordering::Relaxed) != ep && !EventBus::check_entry_alive_cold(entries, idx) {
             skipped = skipped.wrapping_add(1);
           } else if let Err(err) = (f.0)(payload) {
             EventBus::push_err(&mut errs, err);
           }
+          idx = idx.wrapping_add(1);
         }
       }
     }));
@@ -646,19 +660,19 @@ impl EventBus {
     let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
       let ep = snap_ep;
       let mut progress = Progress { out: &mut next_i, next: 0 };
-      if let Some(first) = fns.first() {
+      if let Some((first, rest)) = fns.split_first() {
         progress.next = 1;
         if let Some(err) = first.call(payload) {
           Self::push_err(&mut errs, err);
         }
-      }
-      while let Some(f) = fns.get(progress.next) {
-        let idx = progress.next;
-        progress.next = idx.wrapping_add(1);
-        if disp_ep.load(Ordering::Relaxed) != ep && !Self::check_entry_alive_cold(entries, idx) {
-          skipped = skipped.wrapping_add(1);
-        } else if let Some(err) = f.call(payload) {
-          Self::push_err(&mut errs, err);
+        for (off, f) in rest.iter().enumerate() {
+          let idx = off.wrapping_add(1);
+          progress.next = idx.wrapping_add(1);
+          if disp_ep.load(Ordering::Relaxed) != ep && !Self::check_entry_alive_cold(entries, idx) {
+            skipped = skipped.wrapping_add(1);
+          } else if let Some(err) = f.call(payload) {
+            Self::push_err(&mut errs, err);
+          }
         }
       }
     }));
@@ -792,7 +806,7 @@ impl EventBus {
           sl.bus_id.set(self.id);
           sl.ver.set(ver);
           sl.tid.set(TypeId::of::<E>());
-          sl.weak.replace(Some(weak));
+          sl.weak.set(Some(weak));
         }
       }
       let scope = &ctx.inner.scope;
@@ -808,8 +822,18 @@ impl EventBus {
       let nh = const { hash_str_const(E::NAME) };
       let shard = self.shard_hashed(nh);
       let sl = &c.sync_slots[evt_tls_idx(self.id, nh)];
-      let upgraded =
-        if sl.bus_id.get() == self.id && sl.tid.get() == TypeId::of::<E>() && shard.version.load(Ordering::Acquire) == sl.ver.get() { sl.weak.borrow().as_ref().and_then(Weak::upgrade) } else { None };
+      let upgraded = if sl.bus_id.get() == self.id && sl.tid.get() == TypeId::of::<E>() && shard.version.load(Ordering::Acquire) == sl.ver.get() {
+        let w = sl.weak.take();
+        if let Some(up) = w.as_ref().and_then(Weak::upgrade) {
+          sl.weak.set(w);
+          Some(up)
+        } else {
+          sl.bus_id.set(0);
+          None
+        }
+      } else {
+        None
+      };
       if let Some(Ok(lease)) = upgraded.map(|a| a.downcast::<crate::context::PaddedLease<TypedFastSync<E::Payload>>>())
         && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == lease.0.dispose_epoch
       {

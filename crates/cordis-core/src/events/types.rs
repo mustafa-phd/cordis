@@ -70,11 +70,11 @@ pub(super) struct EvtTlsSlot {
   pub(super) bus_id: Cell<u64>,
   pub(super) ver: Cell<u64>,
   pub(super) tid: Cell<std::any::TypeId>,
-  pub(super) weak: std::cell::RefCell<Option<Weak<dyn Any + Send + Sync>>>,
+  pub(super) weak: Cell<Option<Weak<dyn Any + Send + Sync>>>,
 }
 impl EvtTlsSlot {
   const fn empty() -> Self {
-    Self { bus_id: Cell::new(0), ver: Cell::new(0), tid: Cell::new(std::any::TypeId::of::<()>()), weak: std::cell::RefCell::new(None) }
+    Self { bus_id: Cell::new(0), ver: Cell::new(0), tid: Cell::new(std::any::TypeId::of::<()>()), weak: Cell::new(None) }
   }
 }
 #[inline(always)]
