@@ -65,7 +65,7 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
       return (None, 0, inner.terminal_evict_slot(slot, shard, FLAG_FINISHED));
     }
     if let Some(j) = inner.get_slot_mut(slot) {
-      (mark_stopped && policy == OverlapPolicy::AllowAll).then(|| j.0.3[1].fetch_or(FLAG_STOPPED, Ordering::SeqCst));
+      mark_stopped.then(|| j.0.3[1].fetch_or(FLAG_STOPPED, Ordering::SeqCst));
       j.0.set_next_run_ms(None);
     }
     if !mark_stopped {
@@ -158,11 +158,15 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
         RepeatDispatchMode::CancelOtherFresh(task_fn, run_gen, resched_gen, was_cron_backoff)
       };
       if job.0.is_paused() || job.0.has_flag(FLAG_STOPPED) || job.0.has_reached_max_runs() {
-        job.0.has_reached_max_runs().then(|| job.0.set_removal_reason(TimerRemovalReason::MaxRuns));
+        if job.0.has_reached_max_runs() {
+          job.0.set_removal_reason(TimerRemovalReason::MaxRuns);
+          job.0.3[1].fetch_or(FLAG_STOPPED, Ordering::SeqCst);
+        }
         job.0.set_next_run_ms(None);
         inner.heap_remove_slot(slot);
       } else if !(is_manual_trigger && job.3 != NONE_SLOT) {
         inner.replan_repeat_slot(shard, slot, (now, now_ms), false, (due_deadline, cron_target_ms), false);
+        inner.mark_stopped_if_unscheduled(slot, false);
       }
       (mode, 1)
     }
@@ -195,7 +199,7 @@ pub(in crate::service::scheduler) fn finish_repeat_locked(
   let draining = shard.4.3[0].load(Ordering::Acquire);
   let stop_mask = if draining || check_cancelled_or_disposed(&job.0, &job.1) {
     (draining.then(|| job.0.set_removal_reason(TimerRemovalReason::Drained)), Some(if !draining && job.0.is_cancelled() { FLAG_CANCELLED | FLAG_FINISHED } else { FLAG_FINISHED })).1
-  } else if ctx.disposition.is_none() || matches!(ctx.disposition, Some(None)) || should_stop_repeat(&job.0, shard, Some(ctx.now_ms), false) {
+  } else if ctx.disposition.is_none() || matches!(ctx.disposition, Some(None)) || job.0.has_flag(FLAG_STOPPED) || should_stop_repeat(&job.0, shard, Some(ctx.now_ms), false) {
     Some(if ctx.disposition.is_none() { FLAG_CANCELLED | FLAG_FINISHED } else { FLAG_FINISHED })
   } else {
     None

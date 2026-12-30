@@ -159,7 +159,7 @@ impl ShardInner {
             (OverlapPolicy::AllowAll, JobBody::Repeat(_)) => {
               j.0.allow_all_active().is_some_and(|c| c.load(Ordering::Acquire) > 0 && (j.0.3[1].fetch_or(FLAG_STOPPED, Ordering::SeqCst), c.load(Ordering::SeqCst) > 0).1)
             }
-            (OverlapPolicy::CancelOther, JobBody::Repeat(_)) => j.0.has_flag(FLAG_RUNNING),
+            (OverlapPolicy::CancelOther, JobBody::Repeat(_)) => j.0.has_flag(FLAG_RUNNING) && (j.0.3[1].fetch_or(FLAG_STOPPED, Ordering::SeqCst), true).1,
             _ => false,
           };
         (defer, j.3 != NONE_SLOT)
@@ -441,7 +441,7 @@ impl ShardInner {
               (OverlapPolicy::AllowAll, JobBody::Repeat(_)) => {
                 j.0.allow_all_active().is_some_and(|c| c.load(Ordering::Acquire) > 0 && (j.0.3[1].fetch_or(FLAG_STOPPED, Ordering::SeqCst), c.load(Ordering::SeqCst) > 0).1)
               }
-              (OverlapPolicy::CancelOther, JobBody::Repeat(_)) => j.0.has_flag(FLAG_RUNNING),
+              (OverlapPolicy::CancelOther, JobBody::Repeat(_)) => j.0.has_flag(FLAG_RUNNING) && (j.0.3[1].fetch_or(FLAG_STOPPED, Ordering::SeqCst), true).1,
               _ => false,
             };
             let _ = self.heap_remove_slot(slot);

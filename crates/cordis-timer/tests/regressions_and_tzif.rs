@@ -458,7 +458,7 @@ mod tzif_tests {
 #[cfg(not(target_arch = "wasm32"))]
 mod native_regressions {
   use cordis_core::Context;
-  use cordis_timer::{JobOptions, ScheduleError, TimerRemovedEvent, TimerSchedule, TimerService};
+  use cordis_timer::{FailurePolicy, JobOptions, OverlapPolicy, ScheduleError, TimerRemovalReason, TimerRemovedEvent, TimerSchedule, TimerService};
   use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
   use std::sync::{Arc, Mutex};
   use std::time::Duration;
@@ -625,6 +625,181 @@ mod native_regressions {
     tokio::task::yield_now().await;
     deb.dispose();
     thr.dispose();
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn cancel_other_draining_max_runs_rejects_mutations_and_evicts_without_backoff_resurrection() {
+    let (root, timer) = (Context::new(), TimerService);
+    let runs = Arc::new(AtomicUsize::new(0));
+    let removed_reason = Arc::new(Mutex::new(None::<TimerRemovalReason>));
+    let rr = Arc::clone(&removed_reason);
+    let _sub = root.on_default::<TimerRemovedEvent, _>(move |ev| {
+      if ev.name.as_deref() == Some("co-max-runs") {
+        *rr.lock().unwrap() = Some(ev.reason);
+      }
+      Ok(())
+    });
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let rx_slot = Arc::new(Mutex::new(Some(rx)));
+    let runs_c = Arc::clone(&runs);
+    let backoff = FailurePolicy::Backoff { initial_delay: Duration::from_millis(10), max_delay: Duration::from_millis(10), multiplier: 1 };
+    let h = timer
+      .try_schedule_in(
+        &root,
+        TimerSchedule::Every(Duration::from_millis(50)),
+        JobOptions::new().with_name("co-max-runs").with_overlap(OverlapPolicy::CancelOther).with_max_runs(1).with_failure_policy(backoff),
+        move || {
+          runs_c.fetch_add(1, Ordering::AcqRel);
+          let rx = rx_slot.lock().unwrap().take();
+          async move {
+            if let Some(rx) = rx {
+              let _ = rx.await;
+            }
+            Err::<(), _>("boom")
+          }
+        },
+      )
+      .unwrap();
+
+    tokio::time::advance(Duration::from_millis(50)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(runs.load(Ordering::Acquire), 1);
+
+    // Draining after hitting max_runs: pause, reschedule, and trigger must all be rejected.
+    assert!(!h.pause());
+    assert_eq!(h.reschedule(TimerSchedule::Every(Duration::from_millis(10))), Err(ScheduleError::UnsupportedReschedule));
+    assert!(!h.trigger());
+
+    let _ = tx.send(());
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(50)).await;
+    tokio::task::yield_now().await;
+
+    assert_eq!(runs.load(Ordering::Acquire), 1);
+    assert!(!h.is_active());
+    assert!(!timer.has_job("co-max-runs"));
+    assert_eq!(*removed_reason.lock().unwrap(), Some(TimerRemovalReason::MaxRuns));
+
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn cancel_other_draining_end_at_and_reschedule_rejects_mutations_and_no_backoff_resurrection() {
+    let (root, timer) = (Context::new(), TimerService);
+    let backoff = FailurePolicy::Backoff { initial_delay: Duration::from_millis(10), max_delay: Duration::from_millis(10), multiplier: 1 };
+
+    let probe = timer.after_in(&root, Duration::from_secs(1), async {});
+    let now_ms = probe.next_run().unwrap() - 1_000;
+    probe.cancel();
+
+    // Case 1: replan_repeat_slot leaves CancelOther unscheduled past end_at_ms -> mark_stopped_if_unscheduled sets FLAG_STOPPED.
+    let runs_a = Arc::new(AtomicUsize::new(0));
+    let removed_a = Arc::new(AtomicBool::new(false));
+    let ra = Arc::clone(&removed_a);
+    let _sub_a = root.on_default::<TimerRemovedEvent, _>(move |ev| {
+      if ev.name.as_deref() == Some("co-end-at") {
+        ra.store(true, Ordering::Release);
+      }
+      Ok(())
+    });
+    let (tx_a, rx_a) = tokio::sync::oneshot::channel::<()>();
+    let rx_a_slot = Arc::new(Mutex::new(Some(rx_a)));
+    let runs_ac = Arc::clone(&runs_a);
+    let h_a = timer
+      .try_schedule_in(
+        &root,
+        TimerSchedule::Every(Duration::from_millis(100)),
+        JobOptions::new().with_name("co-end-at").with_overlap(OverlapPolicy::CancelOther).with_end_at_ms(now_ms + 150).with_failure_policy(backoff),
+        move || {
+          runs_ac.fetch_add(1, Ordering::AcqRel);
+          let rx = rx_a_slot.lock().unwrap().take();
+          async move {
+            if let Some(rx) = rx {
+              let _ = rx.await;
+            }
+            Err::<(), _>("fail")
+          }
+        },
+      )
+      .unwrap();
+
+    tokio::time::advance(Duration::from_millis(100)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(runs_a.load(Ordering::Acquire), 1);
+
+    // Still before end_at_ms (+150ms), but next periodic run (+200ms) is past end_at_ms -> draining.
+    assert!(!h_a.pause());
+    assert_eq!(h_a.reschedule(TimerSchedule::Every(Duration::from_millis(10))), Err(ScheduleError::UnsupportedReschedule));
+    assert!(!h_a.trigger());
+
+    // In-flight run fails before end_at_ms; FailurePolicy::Backoff must NOT resurrect the stopped job.
+    let _ = tx_a.send(());
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(40)).await;
+    tokio::task::yield_now().await;
+
+    assert_eq!(runs_a.load(Ordering::Acquire), 1);
+    assert!(!h_a.is_active());
+    assert!(!timer.has_job("co-end-at"));
+    assert!(removed_a.load(Ordering::Acquire));
+
+    // Case 2: active CancelOther rescheduled past end_at_ms while running -> schedule_repeat_or_evict sets FLAG_STOPPED.
+    let probe2 = timer.after_in(&root, Duration::from_secs(1), async {});
+    let now_ms2 = probe2.next_run().unwrap() - 1_000;
+    probe2.cancel();
+
+    let runs_b = Arc::new(AtomicUsize::new(0));
+    let removed_b = Arc::new(AtomicBool::new(false));
+    let rb = Arc::clone(&removed_b);
+    let _sub_b = root.on_default::<TimerRemovedEvent, _>(move |ev| {
+      if ev.name.as_deref() == Some("co-resched-end") {
+        rb.store(true, Ordering::Release);
+      }
+      Ok(())
+    });
+    let (tx_b, rx_b) = tokio::sync::oneshot::channel::<()>();
+    let rx_b_slot = Arc::new(Mutex::new(Some(rx_b)));
+    let runs_bc = Arc::clone(&runs_b);
+    let h_b = timer
+      .try_schedule_in(
+        &root,
+        TimerSchedule::Every(Duration::from_millis(50)),
+        JobOptions::new().with_name("co-resched-end").with_overlap(OverlapPolicy::CancelOther).with_end_at_ms(now_ms2 + 120).with_failure_policy(backoff),
+        move || {
+          runs_bc.fetch_add(1, Ordering::AcqRel);
+          let rx = rx_b_slot.lock().unwrap().take();
+          async move {
+            if let Some(rx) = rx {
+              let _ = rx.await;
+            }
+            Err::<(), _>("fail")
+          }
+        },
+      )
+      .unwrap();
+
+    tokio::time::advance(Duration::from_millis(50)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(runs_b.load(Ordering::Acquire), 1);
+
+    // Reschedule past end_at_ms while run 1 is in-flight -> deferred eviction sets FLAG_STOPPED.
+    assert_eq!(h_b.reschedule(TimerSchedule::Every(Duration::from_millis(200))), Ok(()));
+    assert!(!h_b.pause());
+    assert_eq!(h_b.reschedule(TimerSchedule::Every(Duration::from_millis(10))), Err(ScheduleError::UnsupportedReschedule));
+    assert!(!h_b.trigger());
+
+    let _ = tx_b.send(());
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(50)).await;
+    tokio::task::yield_now().await;
+
+    assert_eq!(runs_b.load(Ordering::Acquire), 1);
+    assert!(!h_b.is_active());
+    assert!(!timer.has_job("co-resched-end"));
+    assert!(removed_b.load(Ordering::Acquire));
+
     root.fiber().dispose().await.unwrap();
   }
 }
