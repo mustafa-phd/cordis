@@ -3328,3 +3328,146 @@ fn precompiled_multiple_of_boundaries_and_parity() {
   check_cases(&obj, &[ok_int.clone(), ok_flt.clone()], &[(bad_d.clone(), "1 is not a multiple of 0.3")]);
   assert_compiled_parity(&obj, &[ok_int, ok_flt, bad_d]);
 }
+
+#[test]
+fn dependent_schemas_resolve_revalidates_outer_and_peer_constraints() {
+  // 1. Outer field constraints (bounds, type, format) on fields injected by dependent_schemas
+  let bad_bounds = SchemaType::object()
+    .optional_field("a", s_int())
+    .optional_field("b", s_ir(Some(10), None))
+    .dependent_schema("a", SchemaType::object().lenient().field_with_default("b", s_int(), cfg_val!(3)).build())
+    .build();
+  assert_err_path_contains(bad_bounds.resolve(&cfg_val!({ "a" => 1 })), "$.b", "3 is below the minimum 10");
+  assert_compiled_parity(&bad_bounds, &[cfg_val!({}), cfg_val!({ "a" => 1 }), cfg_val!({ "a" => 1, "b" => 12 })]);
+
+  let bad_fmt = SchemaType::object()
+    .optional_field("a", s_int())
+    .optional_field("email", s_str().with_format(StringFormat::Email))
+    .dependent_schema("a", SchemaType::object().lenient().field_with_default("email", s_str(), cfg_val!("not-an-email")).build())
+    .build();
+  assert_err_path_contains(bad_fmt.resolve(&cfg_val!({ "a" => 1 })), "$.email", "format \"email\"");
+  assert_compiled_parity(&bad_fmt, &[cfg_val!({ "a" => 1 }), cfg_val!({ "a" => 1, "email" => "a@b.co" })]);
+
+  let ok_bounds = SchemaType::object()
+    .optional_field("a", s_int())
+    .optional_field("b", s_ir(Some(10), None))
+    .dependent_schema("a", SchemaType::object().lenient().field_with_default("b", s_int(), cfg_val!(15)).build())
+    .build();
+  let res_bounds = ok_bounds.resolve(&cfg_val!({ "a" => 1 })).unwrap();
+  assert_eq!(res_bounds, cfg_val!({ "a" => 1, "b" => 15 }));
+  assert!(ok_bounds.validate(&res_bounds).is_ok());
+  assert_compiled_parity(&ok_bounds, &[cfg_val!({ "a" => 1 }), res_bounds]);
+
+  // 2. Outer strict mode & additionalProperties (catchall) on newly injected fields
+  let strict_outer = SchemaType::object().optional_field("a", s_int()).dependent_schema("a", SchemaType::object().lenient().field_with_default("extra", s_int(), cfg_val!(1)).build()).build();
+  assert_err_path_contains(strict_outer.resolve(&cfg_val!({ "a" => 1 })), "$", "unknown field \"extra\"");
+  assert_compiled_parity(&strict_outer, &[cfg_val!({}), cfg_val!({ "a" => 1 })]);
+
+  let catchall_bad =
+    SchemaType::object().optional_field("a", s_int()).catchall(s_str()).dependent_schema("a", SchemaType::object().lenient().field_with_default("extra", s_int(), cfg_val!(1)).build()).build();
+  assert_err_path_contains(catchall_bad.resolve(&cfg_val!({ "a" => 1 })), "$.extra", "expected string, got number");
+  assert_compiled_parity(&catchall_bad, &[cfg_val!({ "a" => 1 }), cfg_val!({ "a" => 1, "extra" => "ok" })]);
+
+  let catchall_ok = SchemaType::object()
+    .optional_field("a", s_int())
+    .catchall(s_str().min_len(2))
+    .dependent_schema("a", SchemaType::object().lenient().field_with_default("extra", s_str(), cfg_val!("ok")).build())
+    .build();
+  let res_catchall = catchall_ok.resolve(&cfg_val!({ "a" => 1 })).unwrap();
+  assert_eq!(res_catchall, cfg_val!({ "a" => 1, "extra" => "ok" }));
+  assert!(catchall_ok.validate(&res_catchall).is_ok());
+  assert_compiled_parity(&catchall_ok, &[cfg_val!({ "a" => 1 }), res_catchall]);
+
+  // 3. dependent_required triggered by newly injected fields & satisfied by dependent_schema defaults
+  let dep_req_trig = SchemaType::object()
+    .lenient()
+    .optional_field("a", s_int())
+    .dependent_required("b", ["c"])
+    .dependent_schema("a", SchemaType::object().lenient().field_with_default("b", s_int(), cfg_val!(2)).build())
+    .build();
+  assert_err_path_contains(dep_req_trig.resolve(&cfg_val!({ "a" => 1 })), "$", "missing required field \"c\" (required by \"b\")");
+  let res_dep_req = dep_req_trig.resolve(&cfg_val!({ "a" => 1, "c" => 3 })).unwrap();
+  assert_eq!(res_dep_req, cfg_val!({ "a" => 1, "c" => 3, "b" => 2 }));
+  assert!(dep_req_trig.validate(&res_dep_req).is_ok());
+  assert_compiled_parity(&dep_req_trig, &[cfg_val!({ "a" => 1 }), cfg_val!({ "a" => 1, "c" => 3 }), res_dep_req]);
+
+  let dep_req_sat = SchemaType::object()
+    .optional_field("a", s_int())
+    .optional_field("b", s_int())
+    .dependent_required("a", ["b"])
+    .dependent_schema("a", SchemaType::object().lenient().field_with_default("b", s_int(), cfg_val!(42)).build())
+    .build();
+  let res_sat = dep_req_sat.resolve(&cfg_val!({ "a" => 1 })).unwrap();
+  assert_eq!(res_sat, cfg_val!({ "a" => 1, "b" => 42 }));
+  assert!(dep_req_sat.validate(&res_sat).is_ok());
+  assert_compiled_parity(&dep_req_sat, &[cfg_val!({ "a" => 1 }), res_sat]);
+
+  // 4. Peer & chained dependent_schemas: earlier branch violation, Not violation, reverse-order chain, & step budget
+  let peer_bounds = SchemaType::object()
+    .lenient()
+    .dependent_schemas([
+      ("a", SchemaType::object().lenient().optional_field("x", s_ir(Some(10), None)).build()),
+      ("b", SchemaType::object().lenient().field_with_default("x", s_int(), cfg_val!(3)).build()),
+    ])
+    .build();
+  assert_err_path_contains(peer_bounds.resolve(&cfg_val!({ "a" => 1, "b" => 1 })), "$.x", "3 is below the minimum 10");
+  let res_peer_ok = peer_bounds.resolve(&cfg_val!({ "a" => 1, "b" => 1, "x" => 20 })).unwrap();
+  assert!(peer_bounds.validate(&res_peer_ok).is_ok());
+  assert_compiled_parity(&peer_bounds, &[cfg_val!({ "a" => 1, "b" => 1 }), res_peer_ok]);
+
+  let peer_not = SchemaType::object()
+    .lenient()
+    .dependent_schemas([
+      ("a", SchemaType::not(SchemaType::object().lenient().required_field("x", s_int()).build())),
+      ("b", SchemaType::object().lenient().field_with_default("x", s_int(), cfg_val!(3)).build()),
+    ])
+    .build();
+  assert_err_path_contains(peer_not.resolve(&cfg_val!({ "a" => 1, "b" => 1 })), "$", "value matched negated schema");
+  assert_compiled_parity(&peer_not, &[cfg_val!({ "a" => 1, "b" => 1 }), cfg_val!({ "a" => 1 })]);
+
+  // Reverse alphabetical chain: "c" injects "b" -> triggers "b" which injects "a" -> triggers "a" which injects "z"
+  let chain_ok = SchemaType::object()
+    .lenient()
+    .dependent_schemas([
+      ("a", SchemaType::object().lenient().field_with_default("z", s_int(), cfg_val!(4)).build()),
+      ("b", SchemaType::object().lenient().field_with_default("a", s_int(), cfg_val!(2)).build()),
+      ("c", SchemaType::object().lenient().field_with_default("b", s_int(), cfg_val!(3)).build()),
+    ])
+    .build();
+  let res_chain = chain_ok.resolve(&cfg_val!({ "c" => 1 })).unwrap();
+  assert_eq!(res_chain, cfg_val!({ "c" => 1, "b" => 3, "a" => 2, "z" => 4 }));
+  assert!(chain_ok.validate(&res_chain).is_ok());
+  assert_compiled_parity(&chain_ok, &[cfg_val!({ "c" => 1 }), res_chain]);
+
+  // Reverse chain ending in unsatisfied earlier requirement
+  let chain_bad = SchemaType::object()
+    .lenient()
+    .dependent_schemas([
+      ("a", SchemaType::object().lenient().required_field("missing_leaf", s_int()).build()),
+      ("b", SchemaType::object().lenient().field_with_default("a", s_int(), cfg_val!(2)).build()),
+    ])
+    .build();
+  assert_err_path_contains(chain_bad.resolve(&cfg_val!({ "b" => 1 })), "$", "missing required field \"missing_leaf\"");
+  assert_compiled_parity(&chain_bad, &[cfg_val!({ "b" => 1 })]);
+
+  // Step budget bounds long reverse-ordered dependent_schemas chains
+  let mut long_chain = SchemaType::object().lenient();
+  for i in 0..200usize {
+    let trig = format!("k{:03}", i + 1);
+    let next = format!("k{:03}", i);
+    long_chain = long_chain.dependent_schema(trig, SchemaType::object().lenient().field_with_default(&next, s_int(), cfg_val!(i as i64)).build());
+  }
+  let long_chain = long_chain.build();
+  assert_err_contains(long_chain.resolve(&cfg_val!({ "k200" => 200 })), "step budget exceeded");
+  assert_compiled_parity(&long_chain, &[cfg_val!({ "k200" => 200 })]);
+
+  // 5. Union probing respects dependent_schemas revalidation failure and falls through to valid variant
+  let u = SchemaType::union([
+    strict_outer.clone(),
+    SchemaType::object().optional_field("a", s_int()).lenient().dependent_schema("a", SchemaType::object().lenient().field_with_default("extra", s_int(), cfg_val!(9)).build()).build(),
+  ]);
+  let res_u = u.resolve(&cfg_val!({ "a" => 1 })).unwrap();
+  assert_eq!(res_u, cfg_val!({ "a" => 1, "extra" => 9 }));
+  assert!(u.validate(&res_u).is_ok());
+  assert_compiled_parity(&u, &[cfg_val!({ "a" => 1 }), res_u]);
+}
