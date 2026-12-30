@@ -1616,3 +1616,168 @@ async fn async_component_apply_timeout_unified_for_ready_and_pending() {
   ready_fiber.dispose().await.unwrap();
   pending_fiber.dispose().await.unwrap();
 }
+
+async fn assert_on_update_pre_restart_failure(should_panic: bool, expected: &'static str) {
+  let (root, cleanup_count, errors) = (Context::new(), Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(Vec::<String>::new())));
+  let (cc, errs) = (Arc::clone(&cleanup_count), Arc::clone(&errors));
+  let _d_err = root
+    .on_error(move |rep| {
+      errs.lock().unwrap().push(rep.error.to_string());
+      Ok(())
+    })
+    .unwrap();
+
+  let comp = Component::with_config::<u32, _>(move |ctx, _| {
+    let _prov = ctx.provide(Arc::new(SvcA))?;
+    let c = Arc::clone(&cc);
+    let _eff = ctx.on_dispose(move || {
+      c.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })?;
+    let _hook = ctx.fiber().on_update(move |_, _next| {
+      Box::pin(async move {
+        if should_panic {
+          panic!("{expected}");
+        } else {
+          Err(CoreError::custom(expected))
+        }
+      })
+    })?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("update-pre-fail");
+
+  let fiber = root.use_component_with(comp, Arc::new(1_u32), FiberOptions::default()).unwrap();
+  fiber.await_active().await.unwrap();
+  assert!(root.get_service::<SvcA>().is_some());
+
+  let err = fiber.update(Arc::new(2_u32)).await.expect_err("pre-restart update hook failure must return Err");
+  assert!(err.to_string().contains(expected), "unexpected error: {err}");
+  assert_eq!(fiber.state(), FiberState::Failed);
+  assert!(matches!(fiber.snapshot(), FiberSnapshot::Failed { ref reason } if reason.contains(expected)));
+  assert!(root.get_service::<SvcA>().is_none());
+  assert_eq!(cleanup_count.load(Ordering::SeqCst), 1);
+  assert_eq!(fiber.config().downcast::<u32>().ok().as_deref(), Some(&1));
+  let reported = errors.lock().unwrap().clone();
+  assert_eq!(reported.len(), 1, "expected exactly 1 on_error report, got: {reported:?}");
+  assert!(reported[0].contains(expected));
+
+  fiber.dispose().await.unwrap();
+  root.flush().await;
+}
+
+#[tokio::test]
+async fn on_update_error_before_next_unloads_fails_and_reports_once() {
+  assert_on_update_pre_restart_failure(false, "update hook failed before next").await;
+}
+
+#[tokio::test]
+async fn on_update_panic_before_next_unloads_fails_and_reports_once() {
+  assert_on_update_pre_restart_failure(true, "update hook panicked before next").await;
+}
+
+#[tokio::test]
+async fn on_update_error_after_next_keeps_new_generation_active_and_reports_once() {
+  let (root, cleanup_count, errors) = (Context::new(), Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(Vec::<String>::new())));
+  let (cc, errs) = (Arc::clone(&cleanup_count), Arc::clone(&errors));
+  let _d_err = root
+    .on_error(move |rep| {
+      errs.lock().unwrap().push(rep.error.to_string());
+      Ok(())
+    })
+    .unwrap();
+
+  let comp = Component::with_config::<u32, _>(move |ctx, cfg| {
+    let _prov = ctx.provide_named("post-restart-svc", Arc::new(*cfg))?;
+    let c = Arc::clone(&cc);
+    let _eff = ctx.on_dispose(move || {
+      c.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })?;
+    let _hook = ctx.fiber().on_update(|_, next| {
+      Box::pin(async move {
+        next().await?;
+        Err(CoreError::custom("update hook failed after next"))
+      })
+    })?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("update-post-fail");
+
+  let fiber = root.use_component_with(comp, Arc::new(1_u32), FiberOptions::default()).unwrap();
+  fiber.await_active().await.unwrap();
+  let gen_before = fiber.generation();
+
+  let err = fiber.update(Arc::new(2_u32)).await.expect_err("post-restart update hook failure must return Err");
+  assert!(err.to_string().contains("update hook failed after next"));
+  assert_eq!(fiber.state(), FiberState::Active);
+  assert_eq!(fiber.generation(), gen_before + 1);
+  assert_eq!(fiber.config().downcast::<u32>().ok().as_deref(), Some(&2));
+  assert_eq!(root.get_named::<u32>("post-restart-svc").as_deref(), Some(&2));
+  assert_eq!(cleanup_count.load(Ordering::SeqCst), 1);
+  let reported = errors.lock().unwrap().clone();
+  assert_eq!(reported.len(), 1, "expected exactly 1 on_error report, got: {reported:?}");
+  assert!(reported[0].contains("update hook failed after next"));
+
+  fiber.dispose().await.unwrap();
+  root.flush().await;
+}
+
+#[tokio::test]
+async fn on_update_restart_failure_propagates_without_double_reporting() {
+  let (root, errors) = (Context::new(), Arc::new(Mutex::new(Vec::<String>::new())));
+  let errs = Arc::clone(&errors);
+  let _d_err = root
+    .on_error(move |rep| {
+      errs.lock().unwrap().push(rep.error.to_string());
+      Ok(())
+    })
+    .unwrap();
+
+  let comp = Component::with_config::<u32, _>(move |ctx, cfg| {
+    if *cfg == 2 {
+      return Err(CoreError::custom("restart apply failed"));
+    }
+    let _hook = ctx.fiber().on_update(|_, next| Box::pin(async move { next().await }))?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("update-restart-fail");
+
+  let fiber = root.use_component_with(comp, Arc::new(1_u32), FiberOptions::default()).unwrap();
+  fiber.await_active().await.unwrap();
+
+  let err = fiber.update(Arc::new(2_u32)).await.expect_err("failed restart must propagate Err");
+  assert!(err.to_string().contains("restart apply failed"), "unexpected error: {err}");
+  assert_eq!(fiber.state(), FiberState::Failed);
+  let reported = errors.lock().unwrap().clone();
+  assert_eq!(reported.len(), 1, "restart failure must not be double-reported, got: {reported:?}");
+  assert!(reported[0].contains("restart apply failed"));
+
+  fiber.dispose().await.unwrap();
+  root.flush().await;
+}
+
+#[tokio::test]
+async fn root_fiber_on_update_error_before_next_stays_active_and_reports_once() {
+  let (root, errors) = (Context::new(), Arc::new(Mutex::new(Vec::<String>::new())));
+  let errs = Arc::clone(&errors);
+  let _d_err = root
+    .on_error(move |rep| {
+      errs.lock().unwrap().push(rep.error.to_string());
+      Ok(())
+    })
+    .unwrap();
+
+  root.fiber().update(Arc::new(10_u32)).await.unwrap();
+  assert_eq!(root.fiber().config().downcast::<u32>().ok().as_deref(), Some(&10));
+
+  let _hook = root.fiber().on_update(|_, _next| Box::pin(async move { Err(CoreError::custom("root update hook failed")) })).unwrap();
+
+  let err = root.fiber().update(Arc::new(20_u32)).await.expect_err("root update hook failure must return Err");
+  assert!(err.to_string().contains("root update hook failed"));
+  assert_eq!(root.fiber().state(), FiberState::Active);
+  assert_eq!(root.fiber().config().downcast::<u32>().ok().as_deref(), Some(&10));
+  let reported = errors.lock().unwrap().clone();
+  assert_eq!(reported.len(), 1, "expected exactly 1 on_error report, got: {reported:?}");
+  assert!(reported[0].contains("root update hook failed"));
+}
