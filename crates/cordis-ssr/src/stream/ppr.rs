@@ -1,7 +1,11 @@
 use super::{
-  HtmlStream, PendItem, PendKind, PreparedStream, SWAP_RUNTIME_BODY, SpliceTrack, StreamCore, SuspFut, To, assemble_with_root_attrs_tracked, check_aborted, check_max_bytes,
-  engine::{EngineMode, InOrderMode, OooMode, StreamEngine, resolve_blocking_slice_inner},
-  find_closing_tail_start, limit_err, make_to, notify_prepare_err, shell_timeout_to, slot_index, slot_set, stream_from_engine, tail_scripts_extra, valid_nonce, validate_bootstrap,
+  HtmlStream, PendItem, PendKind, PreparedStream, SWAP_RUNTIME_BODY, SpliceTrack, StreamCore, SuspFut, To, assemble_with_root_attrs_tracked,
+  blocking::resolve_blocking_slice_inner,
+  check_aborted, check_max_bytes,
+  engine::{EngineMode, OooMode, StreamEngine},
+  find_closing_tail_start,
+  in_order::InOrderMode,
+  limit_err, make_to, notify_prepare_err, shell_timeout_to, slot_index, slot_set, stream_from_engine, tail_scripts_extra, valid_nonce, validate_bootstrap,
   walk::{HeadShell, HeadState, Seg, TmplSink, WalkBudget, WalkMode, alloc_slot_id, emit_slot_marker, hoist_or_flatten_head, segs_bytes, walk_body_then_head, walk_with_sink},
 };
 use crate::{
@@ -158,21 +162,9 @@ impl_getters!(PostponedSlot {
   error_fallback_has_island: copy -> bool,
 });
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct PostponedState {
-  prelude: String,
-  tail: Option<String>,
-  slots: Vec<PostponedSlot>,
-  nonce_offsets: Vec<usize>,
-  head_keys: Vec<HeadKey>,
-  has_island: bool,
-  link_headers: Vec<String>,
-  emitted_bytes: usize,
-  next_id: u64,
-  identifier_prefix: String,
-}
-#[derive(Deserialize)]
-struct PostponedStateWire {
   prelude: String,
   tail: Option<String>,
   slots: Vec<PostponedSlot>,
@@ -185,25 +177,16 @@ struct PostponedStateWire {
   #[serde(default)]
   identifier_prefix: String,
 }
-impl From<PostponedStateWire> for PostponedState {
-  fn from(wire: PostponedStateWire) -> Self {
-    Self {
-      prelude: wire.prelude,
-      tail: wire.tail,
-      slots: wire.slots,
-      nonce_offsets: wire.nonce_offsets,
-      head_keys: wire.head_keys,
-      has_island: wire.has_island,
-      link_headers: wire.link_headers,
-      emitted_bytes: wire.emitted_bytes,
-      next_id: wire.next_id,
-      identifier_prefix: wire.identifier_prefix,
-    }
+#[derive(Deserialize)]
+struct PostponedStateRaw(#[serde(with = "PostponedState")] PostponedState);
+impl Serialize for PostponedState {
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    Self::serialize(self, serializer)
   }
 }
 impl<'de> Deserialize<'de> for PostponedState {
   fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-    let state = Self::from(PostponedStateWire::deserialize(deserializer)?);
+    let state = Self::deserialize(deserializer)?;
     state.validate().map_err(serde::de::Error::custom)?;
     Ok(state)
   }
@@ -404,7 +387,7 @@ impl PostponedState {
   ///
   /// For untrusted caches or external storage, use [`Self::from_signed_bytes_with_limit`] instead.
   pub fn from_bytes_with_limit(bytes: &[u8], max_bytes: usize) -> Result<Self, SsrError> {
-    let state = Self::from(decode_postcard::<PostponedStateWire>(bytes, max_bytes)?);
+    let state = decode_postcard::<PostponedStateRaw>(bytes, max_bytes)?.0;
     state.validate()?;
     Ok(state)
   }
@@ -436,7 +419,7 @@ impl PostponedState {
     let tag: [u8; 32] = bytes[1..PPR_ENVELOPE_HEADER_LEN].try_into().map_err(|_| SsrError::Codec("invalid signed postponed state header".into()))?;
     let mac_ok = std::iter::once(&ring.primary).chain(ring.fallbacks.iter()).fold(false, |acc, k| acc | constant_time_eq_32(&compute_ppr_mac(k, payload), &tag));
     codec_ensure(mac_ok, "invalid postponed state signature")?;
-    let state = Self::from(decode_postcard::<PostponedStateWire>(payload, max_bytes)?);
+    let state = decode_postcard::<PostponedStateRaw>(payload, max_bytes)?.0;
     state.validate_structural_bounds()?;
     Ok(state)
   }

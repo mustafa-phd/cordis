@@ -201,7 +201,10 @@ fn find_html_escape<const ATTR: bool>(b: &[u8]) -> Option<usize> {
   } else if b.len() < 128 {
     find_html_escape_simd::<ATTR>(b)
   } else {
-    find_attr_escape_long(b)
+    match memchr3(b'&', b'<', b'>', b) {
+      None => memchr2(b'"', b'\'', b),
+      Some(p1) => Some(memchr2(b'"', b'\'', &b[..p1]).unwrap_or(p1)),
+    }
   }
 }
 /// SIMD/SWAR hybrid search for the first HTML text byte requiring escaping (`&`, `<`, `>`).
@@ -230,13 +233,6 @@ pub fn write_escaped_attr(s: &str, o: &mut String) {
 #[inline]
 pub fn escape_attr(s: &str) -> Cow<'_, str> {
   escape_html::<true>(s)
-}
-#[inline(never)]
-fn find_attr_escape_long(b: &[u8]) -> Option<usize> {
-  match memchr3(b'&', b'<', b'>', b) {
-    None => memchr2(b'"', b'\'', b),
-    Some(p1) => Some(if p1 >= 16 { memchr2(b'"', b'\'', &b[..p1]) } else { b[..p1].iter().position(|&c| c == b'"' || c == b'\'') }.unwrap_or(p1)),
-  }
 }
 #[inline(always)]
 fn escape_html<const ATTR: bool>(s: &str) -> Cow<'_, str> {

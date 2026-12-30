@@ -58,7 +58,8 @@ async fn render_mounted<T: Send + 'static>(
   t: Scoped<TemplateService>, resolved: Arc<(PathBuf, Option<PathBuf>)>, permit: OwnedSemaphorePermit, (deadline, abort): (Instant, &AbortController),
   slot_resolver: Option<TemplateSlotResolverService>, opts: RenderOptions, render: impl FnOnce(&CompiledTemplate, &RenderContext) -> Result<T, TemplateError> + Send + 'static,
 ) -> Result<(T, RenderContext, OwnedSemaphorePermit), ServerError> {
-  let (out, rc) = run_until_deadline(deadline, abort, TemplateService::spawn_resolve_and_eval(t, resolved.0.clone(), resolved.1.clone(), opts, slot_resolver, None, render)).await?;
+  let (out, rc) =
+    run_until_deadline(deadline, abort, TemplateService::spawn_resolve_and_eval_with_scope(t, (resolved.0.clone(), resolved.1.clone()), opts, slot_resolver, None, || (), render)).await?;
   Ok((out, rc, permit))
 }
 async fn write_error_response(ctx: &CordisContext, req: &Request, res: &Response, err: ServerError) {

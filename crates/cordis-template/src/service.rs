@@ -442,16 +442,18 @@ impl TemplateService {
     check_not_cancelled(cancel)?;
     let _permit = acquire_permit.then(|| self.render_permits.try_acquire()).transpose()?;
     TemplateCache::with_resolved_entry(&self.cache, &self.resolved, path, namespace, |entry| {
-      if self.cfg.render_options.has_bootstrap() {
-        let opts = self.request_opts()?;
-        let html = self.eval_entry_with_limits(entry, namespace, props, self.cfg.limits, cancel, &opts)?;
-        let html = render_raw_via_ssr_sync(html, &opts)?;
-        Ok(TemplateResponse { digest: entry.tpl.hash, html, nonce: opts.nonce, link_headers: opts.response.header_values("link") })
-      } else {
-        let html = self.eval_entry_with_limits(entry, namespace, props, self.cfg.limits, cancel, &self.cfg.render_options)?;
-        let nonce = validated_nonce(&self.cfg.render_options).map(str::to_owned);
-        Ok(TemplateResponse { digest: entry.tpl.hash, html, nonce, link_headers: Vec::new() })
+      let has_bootstrap = self.cfg.render_options.has_bootstrap();
+      let owned_opts = has_bootstrap.then(|| self.request_opts()).transpose()?;
+      let opts = owned_opts.as_ref().unwrap_or(&self.cfg.render_options);
+      let mut html = self.eval_entry_with_limits(entry, namespace, props, self.cfg.limits, cancel, opts)?;
+      if has_bootstrap {
+        html = render_raw_via_ssr_sync(html, opts)?;
       }
+      let (nonce, link_headers) = match owned_opts {
+        Some(o) => (o.nonce, o.response.header_values("link")),
+        None => (validated_nonce(&self.cfg.render_options).map(str::to_owned), Vec::new()),
+      };
+      Ok(TemplateResponse { digest: entry.tpl.hash, html, nonce, link_headers })
     })
   }
   pub fn render_context(&self) -> Result<RenderContext, TemplateError> {
@@ -498,15 +500,8 @@ impl TemplateService {
     let head_active = head.as_deref().is_some_and(RenderHead::has_active_hooks);
     (head, resolver, slots_active, head_active)
   }
-  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-  pub(crate) async fn spawn_resolve_and_eval<T: Send + 'static>(
-    svc: Scoped<Self>, path: PathBuf, ns: Option<PathBuf>, render_opts: RenderOptions, slot_resolver: Option<TemplateSlotResolverService>, cancel: Option<Arc<AtomicBool>>,
-    render: impl FnOnce(&CompiledTemplate, &RenderContext) -> Result<T, TemplateError> + Send + 'static,
-  ) -> Result<(T, RenderContext), TemplateError> {
-    Self::spawn_resolve_and_eval_with_scope(svc, (path, ns), render_opts, slot_resolver, cancel, || (), render).await
-  }
   #[cfg(not(target_arch = "wasm32"))]
-  async fn spawn_resolve_and_eval_with_scope<T: Send + 'static, G>(
+  pub(crate) async fn spawn_resolve_and_eval_with_scope<T: Send + 'static, G>(
     svc: Scoped<Self>, (path, ns): (PathBuf, Option<PathBuf>), render_opts: RenderOptions, slot_resolver: Option<TemplateSlotResolverService>, cancel: Option<Arc<AtomicBool>>,
     enter_blocking: impl FnOnce() -> G + Send + 'static, render: impl FnOnce(&CompiledTemplate, &RenderContext) -> Result<T, TemplateError> + Send + 'static,
   ) -> Result<(T, RenderContext), TemplateError> {
@@ -519,12 +514,6 @@ impl TemplateService {
     })
     .await
     .map_err(|_| TemplateError::Render("template render task failed".into()))?
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub async fn render_scoped_with_permit_and_cancel(
-    scope: &Scoped<Self>, ctx: Option<&CordisContext>, input: TemplateRequest, permit: tokio::sync::OwnedSemaphorePermit, cancel: Arc<AtomicBool>,
-  ) -> Result<TemplateResponse, TemplateError> {
-    Self::render_scoped_with_permit_and_cancel_with_scope(scope, ctx, input, permit, cancel, || ()).await
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub async fn render_scoped_with_permit_and_cancel_with_scope<G>(

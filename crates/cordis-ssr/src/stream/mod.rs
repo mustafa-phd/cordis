@@ -1,4 +1,6 @@
+mod blocking;
 mod engine;
+mod in_order;
 mod ppr;
 mod walk;
 
@@ -15,9 +17,10 @@ use crate::{
   scan::{decode_entities, find_doc_markers, for_each_html_attr},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use blocking::{render_to_string_opt, resolve_blocking_slice};
 use bytes::Bytes;
 use cordis_integrity::ascii::push_u64;
-use engine::{EngineMode, InFlight, OooMode, PendingBoundary, StreamEngine, render_to_string_opt, resolve_blocking_slice};
+use engine::{EngineMode, InFlight, OooMode, PendingBoundary, StreamEngine};
 use futures_util::{
   future::BoxFuture,
   stream::{Stream, StreamExt},
@@ -215,24 +218,6 @@ fn write_js_escaped_string(s: &str, out: &mut String) {
   }
   out.push_str(&s[last..]);
   out.push('"');
-}
-fn write_js_escaped_json(s: &str, out: &mut String) {
-  out.reserve(s.len());
-  let mut last = 0;
-  for (i, ch) in s.char_indices() {
-    let esc = match ch {
-      '<' => "\\u003c",
-      '>' => "\\u003e",
-      '&' => "\\u0026",
-      '\u{2028}' => "\\u2028",
-      '\u{2029}' => "\\u2029",
-      _ => continue,
-    };
-    out.push_str(&s[last..i]);
-    out.push_str(esc);
-    last = i + ch.len_utf8();
-  }
-  out.push_str(&s[last..]);
 }
 pub(super) fn merge_attrs(dst: &mut [AttrCollector; 2], src: [AttrCollector; 2]) {
   for (d, s) in dst.iter_mut().zip(src) {
@@ -534,7 +519,7 @@ impl StreamCore {
         out.push_str("window.$cordisD(");
         write_js_escaped_string(key, out);
         out.push(',');
-        write_js_escaped_json(json, out);
+        out.push_str(&crate::escape::escape_script_json(json));
         out.push_str(")</script>");
       }
       Ok(DeferredPayload::Bytes(bytes)) => {
