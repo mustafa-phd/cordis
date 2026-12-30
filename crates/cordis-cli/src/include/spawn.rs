@@ -1,0 +1,379 @@
+use super::*;
+
+pub(super) fn fmt_path(path: &[PathSegment]) -> String {
+  path.iter().fold(String::from("$"), |mut out, s| {
+    let _ = match s {
+      PathSegment::Key(k) => fmt::Write::write_fmt(&mut out, format_args!(".{k}")),
+      PathSegment::Index(i) => fmt::Write::write_fmt(&mut out, format_args!("[{i}]")),
+    };
+    out
+  })
+}
+pub(super) fn diff_group(prev: &[ConfigValue], next: &[ConfigValue]) -> Vec<GroupAction> {
+  let false = prev.is_empty() else { return next.iter().filter_map(|d| d.spec_id().map(|id| GroupAction::Create { id: id.to_owned(), config: d.clone() })).collect() };
+  let false = prev == next else { return Vec::new() };
+  let mut prev_map: FxHashMap<&str, (usize, &ConfigValue)> = FxHashMap::with_capacity_and_hasher(prev.len(), Default::default());
+  prev.iter().enumerate().filter_map(|(idx, d)| d.spec_id().map(|id| (id, (idx, d)))).for_each(|(id, v)| _ = prev_map.insert(id, v));
+  let (mut matched, mut rest) = (vec![false; prev.len()], Vec::new());
+  for d in next {
+    let Some(id) = d.spec_id() else { continue };
+    match prev_map.get(id) {
+      None => rest.push(GroupAction::Create { id: id.to_owned(), config: d.clone() }),
+      Some(&(slot, o)) => _ = (matched[slot] = true, (o != d).then(|| rest.push(GroupAction::Update { id: id.to_owned(), config: d.clone() }))),
+    }
+  }
+  let mut actions: Vec<GroupAction> = prev.iter().enumerate().filter(|&(idx, _)| !matched[idx]).filter_map(|(_, d)| d.spec_id().map(|id| GroupAction::Remove { id: id.to_owned() })).collect();
+  (actions.extend(rest), actions).1
+}
+pub(super) fn ensure_valid(decls: &[ConfigValue]) -> Result<(), CoreError> {
+  let mut seen: FxHashSet<&str> = FxHashSet::with_capacity_and_hasher(decls.len(), Default::default());
+  let false = decls.iter().all(|d| d.as_object_ref().and_then(|o| o.get("id")).and_then(ConfigValue::as_str).is_some_and(|id| !id.is_empty() && seen.insert(id))) else { return Ok(()) };
+  let mut counts: FxHashMap<&str, usize> = FxHashMap::with_capacity_and_hasher(decls.len(), Default::default());
+  decls.iter().filter_map(ConfigValue::spec_id).filter(|s| !s.is_empty()).for_each(|id| *counts.entry(id).or_default() += 1);
+  let issues: Vec<String> = decls
+    .iter()
+    .enumerate()
+    .filter_map(|(i, d)| match (d.as_object_ref(), d.spec_id()) {
+      (None, _) => Some(format!("declaration must be an object (at {i})")),
+      (_, None | Some("")) => Some(format!("id is required (at {i}.id)")),
+      (_, Some(id)) if counts.get(id).copied().unwrap_or(0) > 1 => Some(format!("duplicate id {id} (at {i}.id)")),
+      _ => None,
+    })
+    .collect();
+  Err(CoreError::custom(format!("invalid group config: {}", issues.join("; "))))
+}
+enum BuiltinIntercept {
+  Fs(cordis_fs::FsIntercept),
+  Logger(cordis_logger::LoggerIntercept),
+  #[cfg(feature = "template")]
+  Template(cordis_template::TemplateInterceptMeta),
+}
+fn parse_builtin_intercept(canon: &str, meta: &ConfigValue) -> Result<Option<BuiltinIntercept>, (&'static str, String)> {
+  match canon {
+    s if s == Fs::NAME => parse_fs_intercept(meta).map(|m| Some(BuiltinIntercept::Fs(m))).map_err(|e| ("INVALID_CONFIG", e.to_string())),
+    s if s == LoggerService::NAME => parse_logger_intercept(meta).map(|m| Some(BuiltinIntercept::Logger(m))).map_err(|e| ("INVALID_CONFIG", e.to_string())),
+    s if s == TEMPLATE_SERVICE_NAME => {
+      #[cfg(feature = "template")]
+      return parse_template_intercept(meta).map(|m| Some(BuiltinIntercept::Template(m))).map_err(|e| ("INVALID_CONFIG", e.to_string()));
+      #[cfg(not(feature = "template"))]
+      {
+        let _ = meta;
+        Err(("FEATURE_DISABLED", feature_disabled_msg("std:template", None)))
+      }
+    }
+    _ => Ok(None),
+  }
+}
+fn parse_decl_inject(decl: &ConfigValue) -> Result<Inject, CoreError> {
+  let Some(raw) = decl.get("inject") else { return Ok(Inject::empty()) };
+  let mut inject = Inject::empty();
+  match raw {
+    ConfigValue::String(n) if !n.is_empty() => inject = inject.with_name(normalize_service_alias(n)),
+    ConfigValue::Array(items) => inject = items.iter().filter_map(ConfigValue::as_str).filter(|s| !s.is_empty()).fold(inject, |i, n| i.with_name(normalize_service_alias(n))),
+    ConfigValue::Object(entries) => {
+      for (svc, raw_spec) in entries.iter().filter(|(s, _)| !s.is_empty()) {
+        let canon = normalize_service_alias(svc);
+        let optional = matches!(raw_spec, ConfigValue::Object(_) if matches!(raw_spec.get("required"), Some(ConfigValue::Bool(false))));
+        match raw_spec {
+          ConfigValue::Bool(false) | ConfigValue::Null => {}
+          ConfigValue::Bool(true) => inject = inject.with_name(canon),
+          ConfigValue::Object(obj) if optional && obj.iter().all(|(k, _)| k == "required") => inject = inject.optional_name(canon),
+          other => {
+            inject = match parse_builtin_intercept(canon, other).map_err(|(_, m)| crate::wasm_host::cerr(m))? {
+              Some(BuiltinIntercept::Fs(m)) => add_inject_meta(inject, optional, Fs::NAME.to_owned(), m),
+              Some(BuiltinIntercept::Logger(m)) => add_inject_meta(inject, optional, LoggerService::NAME.to_owned(), m),
+              #[cfg(feature = "template")]
+              Some(BuiltinIntercept::Template(m)) => add_inject_meta(inject, optional, TEMPLATE_SERVICE_NAME.to_owned(), m),
+              None => add_inject_meta(inject, optional, svc.clone(), other.clone()),
+            };
+          }
+        }
+      }
+    }
+    _ => {}
+  }
+  Ok(inject)
+}
+enum IsolateTarget<'a> {
+  Local,
+  Global(&'a str),
+}
+fn parse_decl_isolates(decl: &ConfigValue) -> Result<Vec<(String, IsolateTarget<'_>)>, String> {
+  let entries = match decl.get("isolate") {
+    None | Some(ConfigValue::Null) => return Ok(Vec::new()),
+    Some(ConfigValue::Object(e)) => e,
+    Some(o) => return Err(format!("isolate must be object, got {}", o.kind())),
+  };
+  let mut out = Vec::with_capacity(entries.len());
+  for (svc, raw_t) in entries.iter().filter(|(s, _)| !s.is_empty()) {
+    let canon = normalize_service_alias(svc).to_owned();
+    match raw_t {
+      ConfigValue::Null | ConfigValue::Bool(false) => {}
+      ConfigValue::Bool(true) => out.push((canon, IsolateTarget::Local)),
+      ConfigValue::String(l) if !l.trim().is_empty() => out.push((canon, IsolateTarget::Global(l))),
+      ConfigValue::String(_) => return Err(format!("isolate.{svc} label empty")),
+      o => return Err(format!("isolate.{svc} invalid: {}", o.kind())),
+    }
+  }
+  Ok(out)
+}
+fn apply_decl_isolates(base_ctx: &Context, decl: &ConfigValue, local_realms: &mut HashMap<String, RealmId>, global_realms: &GlobalRealmMap) -> Result<Context, CoreError> {
+  let parsed = parse_decl_isolates(decl).map_err(crate::wasm_host::cerr)?;
+  let false = parsed.is_empty() else { return Ok(base_ctx.clone()) };
+  let batch: Vec<_> = parsed
+    .into_iter()
+    .map(|(canon, target)| {
+      let id = match target {
+        IsolateTarget::Local => *local_realms.entry(canon.clone()).or_default(),
+        IsolateTarget::Global(l) => *lock(global_realms).entry((canon.clone(), l.to_owned())).or_default(),
+      };
+      (canon, Some(id))
+    })
+    .collect();
+  Ok(base_ctx.isolate_named_batch(batch))
+}
+type InterceptBatch = Vec<(String, Arc<dyn Any + Send + Sync>)>;
+pub(crate) fn parse_decl_intercepts(decl: &ConfigValue) -> Result<InterceptBatch, (&'static str, String)> {
+  let entries = match decl.get("intercept") {
+    None | Some(ConfigValue::Null) => return Ok(Vec::new()),
+    Some(ConfigValue::Object(e)) => e,
+    Some(o) => return Err(("INVALID_CONFIG", format!("intercept must be object, got {}", o.kind()))),
+  };
+  let mut batch: Vec<(String, Arc<dyn Any + Send + Sync>)> = Vec::with_capacity(entries.len() * 2);
+  for (svc, meta) in entries.iter().filter(|(s, m)| !s.is_empty() && !matches!(m, ConfigValue::Null)) {
+    match parse_builtin_intercept(normalize_service_alias(svc), meta)? {
+      Some(BuiltinIntercept::Fs(m)) => batch.push((Fs::NAME.to_owned(), Arc::new(m))),
+      Some(BuiltinIntercept::Logger(m)) => batch.push((LoggerService::NAME.to_owned(), Arc::new(m))),
+      #[cfg(feature = "template")]
+      Some(BuiltinIntercept::Template(m)) => batch.push((TEMPLATE_SERVICE_NAME.to_owned(), Arc::new(m))),
+      None => {
+        batch.push((svc.clone(), Arc::new(meta.clone())));
+        batch.push((svc.clone(), Arc::new(Some(meta.clone()))));
+      }
+    }
+  }
+  Ok(batch)
+}
+fn collect_decl_provides(decl: &ConfigValue, env: &SpecRuntimeEnv) -> Vec<String> {
+  let mut keys = Vec::new();
+  let mut push = |raw: &str| {
+    let false = raw.is_empty() else { return };
+    let canon = normalize_service_alias(raw);
+    (!keys.iter().any(|k| k == canon)).then(|| keys.push(canon.to_owned()));
+  };
+  match decl.get("provide") {
+    Some(ConfigValue::String(n)) => push(n),
+    Some(ConfigValue::Array(items)) => items.iter().filter_map(ConfigValue::as_str).for_each(&mut push),
+    Some(ConfigValue::Object(entries)) => entries.iter().filter(|(_, v)| !matches!(v, ConfigValue::Bool(false) | ConfigValue::Null)).for_each(|(svc, _)| push(svc)),
+    _ => {}
+  }
+  let name = crate::wasm_host::decl_name(decl);
+  if name != GROUP_NAME
+    && let Some(comp) = env.components.get(name)
+  {
+    comp.provide_deps().iter().for_each(|n| push(n));
+  }
+  keys
+}
+async fn start_inner(iso: &Context, decl: &ConfigValue, env: &SpecRuntimeEnv) -> Result<Option<Fiber>, CoreError> {
+  let false = is_decl_disabled(decl) else { return Ok(None) };
+  for key in collect_decl_provides(decl, env) {
+    while !iso.fiber().is_disposed() {
+      let (mut cur, mut owner) = (iso.service_provider(&key), None);
+      while let Some(provider) = cur {
+        if provider.is_disposed() && provider.state() != FiberState::Disposed {
+          owner = Some(provider);
+          break;
+        }
+        cur = provider.parent();
+      }
+      let Some(owner) = owner else { break };
+      if owner.settle().await != FiberSnapshot::Disposed {
+        tokio::task::yield_now().await;
+      }
+    }
+  }
+  let f = spawn_inner(iso, decl, env).await?;
+  f.await_active().await?;
+  Ok(Some(f))
+}
+pub(super) fn validate_and_diff(prev: &[ConfigValue], next: Vec<ConfigValue>, components: &ComponentMap) -> Result<(Vec<ConfigValue>, Vec<GroupAction>), IncludeError> {
+  let actions = diff_group(prev, &next);
+  actions.iter().try_for_each(|a| match a {
+    GroupAction::Create { config, .. } | GroupAction::Update { config, .. } => validate_decl_target(config, components, false),
+    _ => Ok(()),
+  })?;
+  Ok((next, actions))
+}
+fn validate_decl_target(decl: &ConfigValue, components: &ComponentMap, anc_dis: bool) -> Result<(), HostError> {
+  let name = crate::wasm_host::decl_name(decl);
+  ensure(!(cordis_package_wasm::wasm_policy::is_forbidden_native_extension(name)), || HostError::new("NATIVE_MODULE_REJECTED", format!("native dynamic library `{name}` is forbidden")))?;
+  let dis = anc_dis || is_decl_disabled(decl);
+  if !dis {
+    parse_decl_isolates(decl).map_err(|msg| HostError::new("INVALID_CONFIG", msg))?;
+    parse_decl_intercepts(decl).map_err(|(code, msg)| HostError::new(code, msg))?;
+    parse_decl_inject(decl).map_err(|e| HostError::new("INVALID_CONFIG", e.to_string()))?;
+  }
+  let false = name == GROUP_NAME else { return group_items(decl).iter().try_for_each(|item| validate_decl_target(item, components, dis)) };
+  let false = dis else { return Ok(()) };
+  if components.contains(name) {
+    if builtin_service_feature(name).is_some()
+      && let Some(cfg) = decl.get("config")
+    {
+      crate::runtime::validate_builtin_service_config(name, cfg).map_err(|e| HostError::new("INVALID_CONFIG", format!("{name}: {e}")))?;
+    }
+    return Ok(());
+  }
+  let false = is_wasm_path(name) else { return crate::wasm_host::parse_decl_wasi_http_routes(decl).map(|_| ()).map_err(|e| HostError::new("WASI_HTTP_ROUTE_INVALID", e.to_string())) };
+  if let Some(cap) = builtin_service_feature(name)
+    && !cap.enabled
+  {
+    return Err(HostError::new("FEATURE_DISABLED", feature_disabled_msg(name, Some(cap.feature))));
+  }
+  Err(HostError::new("MODULE_NOT_FOUND", format!("component `{name}` is not registered")))
+}
+fn feature_disabled_msg(name: &str, feature: Option<&str>) -> String {
+  match feature {
+    Some(f) => format!("built-in service `{name}` is not enabled in this build; rebuild with `--features {f}` or `--features full-services`"),
+    None => format!("built-in service `{name}` is not enabled in this build"),
+  }
+}
+async fn spawn_inner(ctx: &Context, decl: &ConfigValue, env: &SpecRuntimeEnv) -> Result<Fiber, CoreError> {
+  let name = crate::wasm_host::decl_name(decl);
+  let batch = parse_decl_intercepts(decl).map_err(|(_, msg)| crate::wasm_host::cerr(msg))?;
+  let inner_ctx = if batch.is_empty() { ctx.clone() } else { ctx.intercept_named_batch(batch) };
+  let decl_inject = parse_decl_inject(decl)?;
+  let (comp, cfg): (CoreComponent, Arc<dyn Any + Send + Sync>) = if name == GROUP_NAME {
+    let items = group_items(decl).to_vec();
+    let mut child_env = env.clone();
+    child_env.group_path.push(decl.spec_id().unwrap_or_default().to_owned());
+    (Group::component(Arc::new(move |p, d| spawn_decl_fiber(p, d, &child_env))), Arc::new(items))
+  } else if let Some(comp) = env.components.get(name) {
+    (comp, Arc::new(decl.get("config").cloned().unwrap_or(ConfigValue::Null)))
+  } else if is_wasm_path(name) {
+    return crate::wasm_host::spawn_wasm_inner_fiber(&inner_ctx, decl, name, &env.group_path, decl_inject, &env.wasm).await;
+  } else {
+    return Err(crate::wasm_host::cerr(format!("MODULE_NOT_FOUND: component `{name}` not registered")));
+  };
+  let merged = merge_component_inject(comp.inject_deps(), decl_inject);
+  inner_ctx.use_component_with(comp.with_inject(merged), cfg, FiberOptions::default())
+}
+pub(super) fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &SpecRuntimeEnv) -> Result<Fiber, CoreError> {
+  validate_decl_target(&decl, &env.components, false).map_err(|e| crate::wasm_host::cerr(format!("{}: {}", e.code, e.message)))?;
+  let env = env.clone();
+  let spec_name = crate::wasm_host::decl_name(&decl);
+  let controller = CoreComponent::with_config_async::<ConfigValue, _>(move |ctx, initial_cfg| {
+    let env = env.clone();
+    Box::pin(async move {
+      let init = Arc::unwrap_or_clone(initial_cfg);
+      let (base_ctx, mut realms) = (ctx.clone(), HashMap::new());
+      let iso = apply_decl_isolates(&base_ctx, &init, &mut realms, &env.global_realms)?;
+      let inner = start_inner(&iso, &init, &env).await?;
+      let state = Arc::new(Mutex::new((init, realms, inner, false)));
+      let (ctrl_signal, abort_st) = (ctx.fiber().signal(), Arc::clone(&state));
+      ctrl_signal.on_abort(move || lock(&abort_st).3 = true);
+      let (u_st, u_env, u_ctx, u_sig) = (Arc::clone(&state), env, base_ctx, ctrl_signal);
+      let _sub = ctx.fiber().on_update(move |next_cfg, _| {
+        let (u_st, u_env, u_ctx, u_sig) = (Arc::clone(&u_st), u_env.clone(), u_ctx.clone(), u_sig.clone());
+        Box::pin(async move {
+          let next = Arc::unwrap_or_clone(next_cfg.downcast::<ConfigValue>().map_err(|_| crate::wasm_host::cerr("spec update config type mismatch"))?);
+          let (old, iso) = {
+            let mut st = lock(&u_st);
+            let false = (st.3 || u_sig.is_aborted() || st.0 == next) else { return Ok(()) };
+            let iso = apply_decl_isolates(&u_ctx, &next, &mut st.1, &u_env.global_realms)?;
+            st.0 = next.clone();
+            (st.2.take(), iso)
+          };
+          dispose_opt(old).await;
+          let false = (lock(&u_st).3 || u_sig.is_aborted()) else { return Ok(()) };
+          let started = start_inner(&iso, &next, &u_env).await?;
+          let dispose = {
+            let mut st = lock(&u_st);
+            if st.3 || u_sig.is_aborted() { started } else { std::mem::replace(&mut st.2, started) }
+          };
+          dispose_opt(dispose).await;
+          Ok(())
+        })
+      })?;
+      Ok(EffectOutput::async_disposer(move || {
+        Box::pin(async move {
+          let prev = {
+            let mut st = lock(&state);
+            (st.3 = true, st.2.take()).1
+          };
+          dispose_opt(prev).await;
+          Ok(())
+        })
+      }))
+    })
+  })
+  .with_name(format!("spec:{spec_name}"));
+  parent_ctx.use_component_with(controller, Arc::new(decl), FiberOptions::default())
+}
+pub(super) async fn dispose_opt(f: Option<Fiber>) {
+  if let Some(f) = f {
+    _ = f.dispose().await;
+  }
+}
+pub(super) fn resolve_effective_tree(
+  base_items: &[ConfigValue], overlay_layers: &[Vec<ConfigValue>], programmatic_patches: &[PatchOptions], env: &HashMap<String, String>, env_prefix: Option<&str>, env_separator: &str,
+  cli_overrides: &[(String, String)],
+) -> Result<Vec<ConfigValue>, IncludeError> {
+  let mut combined = if overlay_layers.is_empty() { Vec::new() } else { overlay_layers_to_patches(base_items, &overlay_layers.iter().map(Vec::as_slice).collect::<Vec<_>>()) };
+  combined.extend_from_slice(programmatic_patches);
+  let candidate = if combined.is_empty() { base_items.to_vec() } else { apply_patches(base_items, &combined).data };
+  let (resolved, _) =
+    crate::config::apply_env_and_overrides_generic(&ConfigValue::Array(candidate), env, env.iter().map(|(k, v)| (k.as_str(), v.as_str())), (None, env_prefix, env_separator, cli_overrides), None)
+      .map_err(LoadReconcileError::EnvInterpolation)?;
+  Ok(match resolved {
+    ConfigValue::Array(items) => items,
+    _ => Vec::new(),
+  })
+}
+pub(super) fn composite_digest(base: Blake3Hash, overlays: &[Option<Blake3Hash>; 3]) -> Blake3Hash {
+  let false = overlays.iter().all(Option::is_none) else { return base };
+  let mut buf = [0u8; 32 + 3 * 33];
+  buf[..32].copy_from_slice(base.as_bytes());
+  overlays.iter().enumerate().for_each(|(i, h)| _ = h.map(|h| (buf[32 + i * 33] = 1, buf[33 + i * 33..65 + i * 33].copy_from_slice(h.as_bytes()))));
+  blake3_hash(&buf)
+}
+pub(super) async fn prevalidate_wasm_actions_async(actions: &[GroupAction], wasm: WasmSpawnerState, components: ComponentMap) -> Result<PrevalidatedWasmMap, HostError> {
+  fn has_wasm(decl: &ConfigValue, components: &ComponentMap, anc_dis: bool) -> bool {
+    let (dis, name) = (anc_dis || is_decl_disabled(decl), crate::wasm_host::decl_name(decl));
+    if name == GROUP_NAME { group_items(decl).iter().any(|item| has_wasm(item, components, dis)) } else { !dis && !components.contains(name) && is_wasm_path(name) }
+  }
+  let wasm_decls: Vec<ConfigValue> = actions
+    .iter()
+    .filter_map(|a| match a {
+      GroupAction::Create { config, .. } | GroupAction::Update { config, .. } if has_wasm(config, &components, false) => Some(config.clone()),
+      _ => None,
+    })
+    .collect();
+  let false = wasm_decls.is_empty() else { return Ok(HashMap::new()) };
+  let loader = wasm.ensure_loader_async().await.map_err(|e| HostError::new("WASM_LOADER_INIT_FAILED", e.to_string()))?;
+  let (base_dir, manifest_registry, cli_inject, verified_manifests) = (wasm.base_dir.clone(), Arc::clone(&wasm.manifest_registry), Arc::clone(&wasm.cli_inject), wasm.verified_manifests());
+  crate::blocking(
+    move || {
+      let (canon_base, mut group_path, mut out) = (base_dir.as_deref().and_then(|b| std::fs::canonicalize(b).ok()), Vec::new(), HashMap::new());
+      let mut stack: Vec<(usize, &ConfigValue)> = wasm_decls.iter().rev().map(|config| (0, config)).collect();
+      while let Some((depth, decl)) = stack.pop() {
+        group_path.truncate(depth);
+        let false = is_decl_disabled(decl) else { continue };
+        let name = crate::wasm_host::decl_name(decl);
+        if name == GROUP_NAME {
+          group_path.push(decl.spec_id().unwrap_or_default().to_owned());
+          let next_depth = group_path.len();
+          stack.extend(group_items(decl).iter().rev().map(|item| (next_depth, item)));
+        } else if !components.contains(name) && is_wasm_path(name) {
+          let prepared =
+            crate::wasm_host::prepare_wasm_decl_with_verified(decl, name, (base_dir.as_deref(), canon_base.as_deref()), Some(&loader), &manifest_registry, &verified_manifests, &cli_inject)
+              .map_err(|(c, m)| HostError::new(c, m))?;
+          out.insert((group_path.clone(), decl.spec_id().map(str::to_owned), name.to_owned()), prepared);
+        }
+      }
+      Ok(out)
+    },
+    |e| HostError::new("WASM_PREVALIDATE_JOIN_ERROR", e.to_string()),
+  )
+  .await
+}

@@ -1,0 +1,217 @@
+use super::*;
+
+impl HmrHttpControl {
+  const CLIENT_JS: &str = include_str!("../../assets/hmr_client.js");
+  fn random_hex_token_32() -> Result<String, HmrError> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| HmrError::Invalid(format!("OS CSPRNG unavailable for HMR token generation: {e}")))?;
+    Ok(encode_hex_lower(&bytes))
+  }
+  pub fn try_new(hmr: WasmHmr) -> Result<Self, HmrError> {
+    Self::try_with_token(hmr, Self::random_hex_token_32()?)
+  }
+  pub fn with_max_sse_subscribers(mut self, max: usize) -> Self {
+    self.sse_permits = Arc::new(tokio::sync::Semaphore::new(max));
+    self
+  }
+  fn fail_closed(hmr: WasmHmr) -> Self {
+    let d = blake3_hash(b"cordis-hmr-csprng-unavailable");
+    Self { hmr, auth_token: Arc::from(""), auth_digest: d, events_cookie_token: Arc::from(""), events_cookie_digest: d, sse_permits: Arc::new(tokio::sync::Semaphore::new(MAX_HMR_SSE_SUBSCRIBERS)) }
+  }
+  pub fn new(hmr: WasmHmr) -> Self {
+    Self::try_new(hmr.clone()).unwrap_or_else(|_| Self::fail_closed(hmr))
+  }
+  pub fn with_token(hmr: WasmHmr, token: impl Into<String>) -> Self {
+    Self::try_with_token(hmr.clone(), token).unwrap_or_else(|_| Self::fail_closed(hmr))
+  }
+  pub fn auth_token(&self) -> &str {
+    &self.auth_token
+  }
+  fn verify_digest(expected_non_empty: bool, expected_digest: Blake3Hash, tok: &str) -> bool {
+    expected_non_empty && !tok.is_empty() && expected_digest == blake3_hash(tok.as_bytes())
+  }
+  fn apply_cors(res: &Response, req: &Request) {
+    Self::single_hdr(req, "origin", 128).map(str::trim).filter(|o| Self::is_loopback(o, false)).into_iter().for_each(|o| {
+      res.set_header("access-control-allow-origin", o).set_header("access-control-allow-credentials", "true").set_header("vary", "Origin");
+    });
+  }
+  fn single_hdr<'a>(req: &'a Request, name: &str, max: usize) -> Option<&'a str> {
+    let vals = req.headers().get_all(name);
+    (vals.len() == 1 && vals[0].len() <= max).then(|| vals[0])
+  }
+  pub fn try_with_token(hmr: WasmHmr, token: impl Into<String>) -> Result<Self, HmrError> {
+    let token = token.into();
+    let (auth_digest, ect) = (blake3_hash(token.as_bytes()), if token.is_empty() { String::new() } else { Self::random_hex_token_32()? });
+    let (ecd, sem) = (blake3_hash(ect.as_bytes()), Arc::new(tokio::sync::Semaphore::new(MAX_HMR_SSE_SUBSCRIBERS)));
+    Ok(Self { hmr, auth_token: Arc::from(token), auth_digest, events_cookie_token: Arc::from(ect), events_cookie_digest: ecd, sse_permits: sem })
+  }
+  pub fn mount(&self, ctx: &Context, server: &Server) -> Result<Arc<cordis_server::FallbackHandle>, ServerError> {
+    let ctrl = self.clone();
+    server.fallback(
+      ctx,
+      async_middleware(move |req, res, _next| {
+        let ctrl = ctrl.clone();
+        async move { ctrl.handle_request(&req, &res).await.map(|()| None) }
+      }),
+    )
+  }
+  fn has_bearer(&self, req: &Request) -> bool {
+    Self::single_hdr(req, "authorization", 4096).is_some_and(|raw| {
+      let s = raw.trim();
+      s.len() >= 7 && s.is_char_boundary(7) && s[..7].eq_ignore_ascii_case("bearer ") && Self::verify_digest(!self.auth_token.is_empty(), self.auth_digest, s[7..].trim_start())
+    })
+  }
+  fn has_cookie(&self, req: &Request) -> bool {
+    let (mut bytes, mut pairs, mut cookies) = (0usize, 0usize, HashMap::new());
+    for raw in req.headers().get_all("cookie") {
+      (bytes, pairs) = (bytes + raw.len(), pairs + raw.split(';').filter(|s| s.contains('=')).count());
+      let true = (bytes <= 4096 && pairs <= 64) else { return false };
+      parse_cookie_header_into(raw, &mut cookies);
+    }
+    cookies.get(HMR_SESSION_COOKIE_NAME).is_some_and(|tok| Self::verify_digest(!self.events_cookie_token.is_empty(), self.events_cookie_digest, tok))
+  }
+  fn reply_text(res: &Response, code: u16, msg: impl Into<String>) -> Result<(), ServerError> {
+    res.status(code).text(msg);
+    Ok(())
+  }
+  pub async fn handle_request(&self, req: &Request, res: &Response) -> Result<(), ServerError> {
+    res.status(200);
+    let true = Self::is_valid_loopback_request(req) else { return Self::reply_text(res, 403, "forbidden") };
+    match (req.method(), req.path()) {
+      ("GET" | "HEAD", HMR_CLIENT_ROUTE) => return self.handle_client_js(req, res, req.method() == "HEAD"),
+      ("GET", HMR_EVENTS_ROUTE) if self.has_bearer(req) || self.has_cookie(req) => self.handle_events(req, res),
+      ("POST", HMR_RELOAD_ROUTE) if self.has_bearer(req) => return self.handle_reload(req, res).await,
+      _ if !self.has_bearer(req) => return Self::reply_text(res, 401, "unauthorized"),
+      _ => return Self::reply_text(res, 404, "not found"),
+    }
+    Ok(())
+  }
+  fn handle_client_js(&self, req: &Request, res: &Response, head: bool) -> Result<(), ServerError> {
+    let false = (self.auth_token.is_empty() || self.events_cookie_token.is_empty()) else { return Self::reply_text(res, 401, "unauthorized") };
+    let opts = CookieOptions::new().with_path(HMR_EVENTS_ROUTE).with_same_site(SameSite::Strict);
+    res.set_header("cache-control", "no-store");
+    let Ok(()) = res.set_cookie(HMR_SESSION_COOKIE_NAME, &self.events_cookie_token, &opts).map(|_| ()) else { return Self::reply_text(res, 500, "invalid cookie") };
+    if head {
+      _ = (Self::apply_cors(res, req), res.no_content())
+    } else {
+      _ = res.set_header("content-type", JS_CONTENT_TYPE).bytes(Self::CLIENT_JS.as_bytes())
+    }
+    Ok(())
+  }
+  async fn handle_reload(&self, req: &Request, res: &Response) -> Result<(), ServerError> {
+    let true = Self::single_hdr(req, "content-type", 256).and_then(|r| r.split(';').next()).is_some_and(|m| m.trim().eq_ignore_ascii_case(POSTCARD_CONTENT_TYPE)) else {
+      return Self::reply_text(res, 415, "requires application/x-postcard");
+    };
+    let Ok(body) = req.bytes().await.map_err(|e| Self::reply_text(res, 400, e.to_string())) else { return Ok(()) };
+    let parsed = if body.is_empty() {
+      HmrReloadRequest::default()
+    } else {
+      let Ok(v) = decode_postcard::<HmrReloadRequest>(&body).map_err(|e| Self::reply_text(res, 400, e.to_string())) else { return Ok(()) };
+      v
+    };
+    let true = parsed.paths.len() <= MAX_HMR_RELOAD_PATHS else { return Self::reply_text(res, 400, format!("too many reload paths (max {MAX_HMR_RELOAD_PATHS})")) };
+    let false = parsed.paths.iter().any(|p| p.len() > MAX_HMR_RELOAD_PATH_LEN) else {
+      return Self::reply_text(res, 400, format!("reload path exceeds maximum length of {MAX_HMR_RELOAD_PATH_LEN} bytes"));
+    };
+    res.postcard(&HmrReloadResponse { results: self.hmr.reload_paths(&parsed.paths).await }).map(|_| ())
+  }
+  fn handle_events(&self, req: &Request, res: &Response) {
+    let Ok(permit) = Arc::clone(&self.sse_permits).try_acquire_owned() else {
+      Self::apply_cors(res, req);
+      res.status(429).text("too many HMR event subscribers");
+      return;
+    };
+    let (rx, seq) = (self.hmr.subscribe(), self.hmr.latest_seq());
+    let body = stream::unfold((true, rx, seq, permit), |(first, mut rx, mut s, permit)| async move {
+      let mk = |seq, event| HmrEventEnvelope { seq, timestamp_ms: now_epoch_ms(), event };
+      let env = if first {
+        mk(s, ReloadEvent::Connected { latest_seq: s })
+      } else {
+        match rx.recv().await {
+          Ok(env) => (s = env.seq, env).1,
+          Err(RecvError::Lagged(n)) => mk(s, ReloadEvent::FullReload { reason: format!("lagged {n}") }),
+          Err(RecvError::Closed) => return None,
+        }
+      };
+      Some((Self::encode_sse(&env), (false, rx, s, permit)))
+    });
+    Self::apply_cors(res, req);
+    res.sse(body);
+  }
+  fn is_valid_loopback_request(req: &Request) -> bool {
+    let true = Self::single_hdr(req, "host", 128).is_some_and(|h| {
+      let h = h.trim();
+      let false = (h.is_empty() || h.contains(['/', '?', '#', '@', '\\'])) else { return false };
+      let (mut buf, end) = ([0u8; 7 + 128], 7 + h.len());
+      _ = (buf[..7].copy_from_slice(b"http://"), buf[7..end].copy_from_slice(h.as_bytes()));
+      std::str::from_utf8(&buf[..end]).is_ok_and(|url| Self::is_loopback(url, false))
+    }) else {
+      return false;
+    };
+    let allow_ss = matches!((req.method(), req.path()), ("GET" | "HEAD", HMR_CLIENT_ROUTE) | ("GET", HMR_EVENTS_ROUTE));
+    let saw_ss = match req.headers().get_all("sec-fetch-site").as_slice() {
+      [] => false,
+      [t] if t.len() <= 32 => match t.trim() {
+        s if s.eq_ignore_ascii_case("same-origin") || s.eq_ignore_ascii_case("none") => false,
+        s if allow_ss && s.eq_ignore_ascii_case("same-site") => true,
+        _ => return false,
+      },
+      _ => return false,
+    };
+    [("origin", 128, false), ("referer", 2048, true)].into_iter().all(|(n, max, ap)| req.headers().get_all(n).into_iter().all(|s| s.len() <= max && Self::is_loopback(s.trim(), ap)))
+      && (!saw_ss || req.headers().has("origin") || req.headers().has("referer"))
+  }
+  fn is_loopback(raw: &str, allow_path: bool) -> bool {
+    let Some(url) = (!raw.contains('\\')).then(|| Url::parse(raw).ok()).flatten() else { return false };
+    let true = (matches!(url.scheme(), "http" | "https") && url.username().is_empty() && url.password().is_none() && url.port() != Some(0)) else { return false };
+    let after = raw.get(url.scheme().len() + 3..).unwrap_or("");
+    let false = after.split(['/', '?', '#']).next().unwrap_or("").contains('@') else { return false };
+    let ok = match url.host() {
+      Some(Host::Domain(h)) => h.eq_ignore_ascii_case("localhost"),
+      Some(Host::Ipv4(Ipv4Addr::LOCALHOST)) => after.starts_with("127.0.0.1"),
+      Some(Host::Ipv6(std::net::Ipv6Addr::LOCALHOST)) => after.starts_with("[::1]"),
+      _ => false,
+    };
+    ok && (allow_path || (url.path() == "/" && url.query().is_none() && url.fragment().is_none() && !raw.ends_with(['/', ':', '?', '#'])))
+  }
+  fn encode_sse(env: &HmrEventEnvelope) -> Result<SseEvent, ServerError> {
+    #[derive(Serialize)]
+    struct SsePayload {
+      seq: u64,
+      timestamp_ms: u64,
+      #[serde(rename = "type")]
+      kind: &'static str,
+      event: serde_json::Value,
+    }
+    let event = match serde_json::to_value(&env.event).map_err(|e| ServerError::internal(e.to_string()))? {
+      serde_json::Value::Object(map) if map.len() == 1 => map.into_iter().next().map_or(serde_json::Value::Null, |(_, v)| v),
+      other => other,
+    };
+    let data = serde_json::to_string(&SsePayload { seq: env.seq, timestamp_ms: env.timestamp_ms, kind: env.event.event_type(), event }).map_err(|e| ServerError::internal(e.to_string()))?;
+    Ok(SseEvent::new().id(env.seq.to_string())?.event(env.event.event_type())?.data(data))
+  }
+}
+impl HmrServerHandle {
+  pub fn addr(&self) -> SocketAddr {
+    self.addr
+  }
+  pub async fn shutdown(self) {
+    self.server.close().await;
+    let _ = self.ctx.fiber().dispose().await;
+  }
+  pub async fn start(port: u16, ctrl: HmrHttpControl) -> Result<Self, String> {
+    Self::start_with_port_fallback(port, true, ctrl).await
+  }
+  pub async fn start_with_port_fallback(port: u16, strict_port: bool, ctrl: HmrHttpControl) -> Result<Self, String> {
+    let ctx = Context::new();
+    let max_port = (!strict_port && port > 0).then(|| port.saturating_add(crate::DEFAULT_DEV_PORT_FALLBACK_RANGE));
+    let cfg = ServerConfig { host: "127.0.0.1".into(), port, max_port, compression: CompressionConfig::disabled(), workers: Some(1), ..ServerConfig::default() };
+    let server = Server::start(&ctx, cfg).await.map_err(|e| format!("bind HMR server on {}: {e}", loopback_bind_addr(port)))?;
+    if let Err(e) = ctrl.mount(&ctx, &server) {
+      server.close().await;
+      let _ = ctx.fiber().dispose().await;
+      return Err(format!("mount HMR routes: {e}"));
+    }
+    Ok(Self { addr: loopback_bind_addr(server.port()), ctx, server })
+  }
+}

@@ -1,0 +1,383 @@
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+use crate::{
+  BuildRunOptions, CreateArgs, DEFAULT_DEV_DEBOUNCE_MS, DEFAULT_DEV_HMR_PORT, DEFAULT_ENV_PREFIX, DEFAULT_PUBLIC_KEY_PATH, DEFAULT_SECRET_KEY_PATH, DEFAULT_WASI_CLOUD_WIT_VERSION,
+  DEFAULT_WASI_HTTP_WIT_VERSION, DEFAULT_WASM_BUILD_TARGET, DEFAULT_WIT_VERSION, DEFAULT_WIT_WORLD, EnvLoadOptions, WorkerConfig, resolve_wit_contract_for_world, validate_log_rotate_spec,
+  validate_wasm_plugin_path, validate_wit_world,
+};
+use crate::{CORDIS_VERSION, ensure};
+use cordis_integrity::FxHashMap;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+use cordis_logger::OutputFormat;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+use cordis_package_wasm::{WasmResourceProfile, WasmWasiPreopenDir, WasmWasiPreopenMode};
+use serde::{Deserialize, Serialize};
+use std::fmt::{self, Write as _};
+use std::path::PathBuf;
+use std::sync::LazyLock;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliSyntaxError {
+  pub command: String,
+  pub message: String,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CliOutputOptions {
+  pub quiet: bool,
+  pub verbose: bool,
+  pub color: ColorChoice,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GlobalOptions {
+  pub cwd: Option<PathBuf>,
+  pub quiet: bool,
+  pub verbose: bool,
+  pub color: ColorChoice,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct OptSpec {
+  pub long: &'static str,
+  pub short: Option<char>,
+  pub short_aliases: &'static [char],
+  pub kind: OptKind,
+  pub desc: &'static str,
+  pub values: &'static [&'static str],
+  pub value_aliases: &'static [&'static str],
+}
+#[derive(Debug, Clone, Copy)]
+pub struct CmdSpec {
+  pub name: &'static str,
+  pub aliases: &'static [&'static str],
+  pub subcommands: &'static [&'static str],
+  pub usage: &'static str,
+  pub desc: &'static str,
+  pub options: &'static [OptSpec],
+}
+impl fmt::Display for CliSyntaxError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    if self.command.is_empty() { f.write_str(&self.message) } else { write!(f, "{}: {}", self.command, self.message) }
+  }
+}
+impl std::error::Error for CliSyntaxError {}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliError {
+  Syntax(CliSyntaxError),
+  Runtime(String),
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptKind {
+  Bool,
+  Value(&'static str),
+  OptionalValue(&'static str),
+  Multi(&'static str),
+}
+impl fmt::Display for CliError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Syntax(e) => write!(f, "{e}"),
+      Self::Runtime(m) => f.write_str(m),
+    }
+  }
+}
+impl std::error::Error for CliError {}
+impl From<CliSyntaxError> for CliError {
+  fn from(err: CliSyntaxError) -> Self {
+    Self::Syntax(err)
+  }
+}
+fn syn(cmd: &str, msg: impl Into<String>) -> CliError {
+  CliError::Syntax(CliSyntaxError { command: cmd.into(), message: msg.into() })
+}
+const fn cmd_index(name: &str) -> Option<usize> {
+  match name.as_bytes() {
+    b"" => Some(0),
+    b"help" | b"h" => Some(1),
+    b"init" => Some(2),
+    b"new" | b"create" => Some(3),
+    b"run" | b"start" => Some(4),
+    b"dev" => Some(5),
+    b"build" => Some(6),
+    b"info" => Some(7),
+    b"check" | b"validate" => Some(8),
+    b"config" => Some(9),
+    b"doctor" => Some(10),
+    b"keygen" => Some(11),
+    b"sign-wasm" => Some(12),
+    b"sign-ledger" => Some(13),
+    b"verify-ledger" => Some(14),
+    b"verify-wasm" => Some(15),
+    b"wit" => Some(16),
+    b"schema" => Some(17),
+    b"manifest" => Some(18),
+    b"completions" | b"completion" => Some(19),
+    _ => None,
+  }
+}
+pub fn find_command(name: &str) -> Option<&'static CmdSpec> {
+  cmd_index(name).map(|i| &CMD_SPECS[i])
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub fn discover_config_path(start_dir: &std::path::Path) -> String {
+  start_dir.ancestors().find_map(|d| ["cordis.yml", "cordis.yaml"].into_iter().map(|n| d.join(n)).find(|p| p.is_file())).map_or_else(|| "./cordis.yml".to_owned(), |p| p.to_string_lossy().into_owned())
+}
+fn format_did_you_mean(input: &str, cands: &[&str], prefix: &str) -> String {
+  find_closest_match(&input.to_ascii_lowercase(), cands).map_or_else(String::new, |m| format!(" Did you mean '{prefix}{m}'?"))
+}
+fn format_invalid_opt_value(lbl: &str, raw: &str, valid: &[&str]) -> String {
+  format!("invalid value `{raw}` for `{lbl}` (expected one of: {}).{}", valid.join(", "), format_did_you_mean(raw, valid, ""))
+}
+fn split_long_opt(tok: &str) -> Option<(&str, Option<&str>)> {
+  tok.strip_prefix("--").map(|rest| rest.split_once('=').map_or((rest, None), |(n, v)| (n, Some(v))))
+}
+pub fn format_error_with_color(cmd: &str, msg: &str, use_color: bool) -> String {
+  let p = if cmd.is_empty() { String::new() } else { format!(" {cmd}") };
+  if use_color { format!("\x1b[1;31mcordis{p} error:\x1b[0m {msg}\nRun `cordis{p} --help` for usage.") } else { format!("cordis{p} error: {msg}\nRun `cordis{p} --help` for usage.") }
+}
+impl ColorChoice {
+  pub fn use_color_with_env(self, is_tty: bool, no_color: Option<&str>, clicolor_force: Option<&str>, force_color: Option<&str>, clicolor: Option<&str>, term: Option<&str>) -> bool {
+    let Self::Auto = self else { return matches!(self, Self::Always) };
+    !no_color.is_some_and(|v| !v.is_empty())
+      && ([clicolor_force, force_color].into_iter().any(|v| v.is_some_and(|s| !s.is_empty() && s != "0")) || (clicolor != Some("0") && !term.is_some_and(|t| t.eq_ignore_ascii_case("dumb")) && is_tty))
+  }
+  pub fn use_color(self, is_tty: bool, no_color_env: Option<&str>) -> bool {
+    self.use_color_with_env(is_tty, no_color_env, None, None, None, None)
+  }
+  fn should_color_with_tty(self, is_tty: bool) -> bool {
+    let Self::Auto = self else { return matches!(self, Self::Always) };
+    let [nc, cf, fc, cc, tm] = ["NO_COLOR", "CLICOLOR_FORCE", "FORCE_COLOR", "CLICOLOR", "TERM"].map(|k| std::env::var(k).ok());
+    self.use_color_with_env(is_tty, nc.as_deref(), cf.as_deref(), fc.as_deref(), cc.as_deref(), tm.as_deref())
+  }
+  pub fn should_color_stdout(self) -> bool {
+    self.should_color_with_tty(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+  }
+  pub fn should_color_stderr(self) -> bool {
+    self.should_color_with_tty(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+  }
+}
+impl GlobalOptions {
+  pub const fn output_options(&self) -> CliOutputOptions {
+    CliOutputOptions { quiet: self.quiet, verbose: self.verbose, color: self.color }
+  }
+}
+impl CmdOptIndex {
+  #[inline]
+  fn get_short(&self, ch: char) -> Option<usize> {
+    let b = u32::from(ch);
+    (b < 128).then(|| self.by_short[b as usize]).filter(|&i| i != u8::MAX).map(usize::from)
+  }
+}
+fn parse_enum<T: Copy>(raw: &str, cases: &[(T, &[&str])], err_prefix: &str) -> Result<T, String> {
+  let trimmed = raw.trim();
+  cases.iter().find_map(|(v, al)| al.iter().any(|a| trimmed.eq_ignore_ascii_case(a)).then_some(*v)).ok_or_else(|| format!("{err_prefix}: {raw:?}"))
+}
+macro_rules! impl_cli_enum {
+  ($ty:ident, $err:expr, [$(($var:ident, $canon:expr, [$($alias:expr),+])),+ $(,)?]) => {
+    impl $ty {
+      const NAMES: &'static [&'static str] = &[$($canon),+];
+      pub fn parse(raw: &str) -> Result<Self, String> { parse_enum(raw, &[$( (Self::$var, &[$($alias),+]) ),+], $err) }
+      pub const fn as_str(self) -> &'static str { Self::NAMES[self as usize] }
+    }
+    impl fmt::Display for $ty {
+      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+    }
+  };
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Shell {
+  Bash,
+  Zsh,
+  Fish,
+  PowerShell,
+}
+impl_cli_enum!(Shell, "unsupported shell", [(Bash, "bash", ["bash"]), (Zsh, "zsh", ["zsh"]), (Fish, "fish", ["fish"]), (PowerShell, "powershell", ["powershell", "pwsh", "ps1"])]);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorChoice {
+  #[default]
+  Auto,
+  Always,
+  Never,
+}
+impl_cli_enum!(ColorChoice, "invalid color mode", [(Auto, "auto", ["auto"]), (Always, "always", ["always"]), (Never, "never", ["never"])]);
+impl OptSpec {
+  pub(crate) fn all_shorts(&self) -> impl Iterator<Item = char> + '_ {
+    self.short.into_iter().chain(self.short_aliases.iter().copied())
+  }
+  const fn new(long: &'static str, short: Option<char>, kind: OptKind, desc: &'static str) -> Self {
+    Self { long, short, short_aliases: &[], kind, desc, values: &[], value_aliases: &[] }
+  }
+  const fn fl(long: &'static str, short: Option<char>, desc: &'static str) -> Self {
+    Self::new(long, short, OptKind::Bool, desc)
+  }
+  const fn vl(long: &'static str, short: Option<char>, meta: &'static str, desc: &'static str) -> Self {
+    Self::new(long, short, OptKind::Value(meta), desc)
+  }
+  const fn ml(long: &'static str, short: Option<char>, meta: &'static str, desc: &'static str) -> Self {
+    Self::new(long, short, OptKind::Multi(meta), desc)
+  }
+  const fn vals(mut self, values: &'static [&'static str]) -> Self {
+    self.values = values;
+    self
+  }
+  const fn aliases(mut self, value_aliases: &'static [&'static str]) -> Self {
+    self.value_aliases = value_aliases;
+    self
+  }
+}
+const fn cmd(name: &'static str, aliases: &'static [&'static str], subcommands: &'static [&'static str], usage: &'static str, desc: &'static str, options: &'static [OptSpec]) -> CmdSpec {
+  CmdSpec { name, aliases, subcommands, usage, desc, options }
+}
+const H: OptSpec = OptSpec::fl("help", Some('h'), "Show help");
+const MD: OptSpec = OptSpec::vl("mode", Some('m'), "mode", "Environment mode");
+const EF: OptSpec = OptSpec::ml("env-file", None, "path", "Explicit .env file path");
+const NE: OptSpec = OptSpec::fl("no-env", None, "Disable automatic .env loading");
+const EP: OptSpec = OptSpec::vl("env-prefix", None, "prefix", "Prefixed env override namespace");
+const NEP: OptSpec = OptSpec::fl("no-env-prefix", None, "Disable prefixed env overrides");
+const CF: OptSpec = OptSpec::ml("config", None, "key=val", "Override config key via dot-path");
+const LL: OptSpec = OptSpec::vl("log-level", None, "level", "Log level").vals(&["trace", "debug", "info", "warn", "error", "silent"]);
+const LF: OptSpec = OptSpec::vl("log-format", None, "fmt", "Log format (pretty, json)").vals(&["pretty", "json"]).aliases(&["text"]);
+const WP: OptSpec = OptSpec::vl("wasm-profile", None, "prof", "WASM profile").vals(&["minimal", "standard", "polyglot"]).aliases(&["strict", "balanced", "permissive"]);
+const WS: OptSpec = OptSpec::ml("wasm", None, "path", "Load .wasm plugin");
+const WM: OptSpec = OptSpec::ml("wasm-manifest", None, "path", "Explicit .wasm manifest");
+const WI: OptSpec = OptSpec::ml("wasm-inject", None, "svc", "Inject host service");
+const EA: OptSpec = OptSpec::ml("env-allow", None, "key", "Allow env var for WASM");
+const TK: OptSpec = OptSpec::ml("trust-key", None, "path", "Trusted ML-DSA-65 pubkey, trust store, or dir (repeatable)");
+const TS: OptSpec = OptSpec::ml("trust-store", None, "path", "Trusted ML-DSA-65 postcard trust store (repeatable)");
+const UW: OptSpec = OptSpec::fl("allow-unsigned-wasm", None, "Disable strict WASM signature check (dev/local only)");
+const LH: OptSpec = OptSpec::fl("allow-loopback-http", None, "Allow loopback HTTP");
+const TG: OptSpec = OptSpec::vl("target", None, "target", "WASM build target");
+const WD: OptSpec = OptSpec::vl("world", None, "world", "WIT world").vals(&["plugin", "wasi-http", "wasi-cloud"]);
+const RL: OptSpec = OptSpec::fl("release", None, "Release build");
+const JB: OptSpec = OptSpec::vl("jobs", Some('j'), "n", "Max parallel builds");
+const PL: OptSpec = OptSpec::ml("plugin", Some('p'), "id", "Build only the specified plugin ID");
+const SK: OptSpec = OptSpec::vl("sign-key", None, "path", "ML-DSA-65 secret key for signing built plugins");
+const JS: OptSpec = OptSpec::fl("json", None, "Emit JSON");
+const GR: OptSpec = OptSpec::vl("graph", None, "fmt", "Dependency graph format").vals(&["dot", "mermaid", "postcard"]).aliases(&["graphviz", "mmd"]);
+const OUT: OptSpec = OptSpec::vl("out", Some('o'), "path", "Output file path");
+const KEY: OptSpec = OptSpec::vl("key", Some('k'), "path", "ML-DSA-65 secret key file (mode 0600)");
+const LO: OptSpec = OptSpec::vl("ledger-out", None, "path", "Write integrity ledger on shutdown");
+const PT: OptSpec = OptSpec::vl("port", None, "port", "Override server bind port");
+const HS: OptSpec = OptSpec::new("host", None, OptKind::OptionalValue("host"), "Override server bind host (bare --host binds 0.0.0.0)");
+const LS: OptSpec = OptSpec::vl("listen", None, "addr", "Override server bind host:port");
+const VAR: OptSpec = OptSpec::ml("variable", None, "spec", "Set WASI Cloud variable (KEY=VALUE, KEY=@FILE, @FILE.json, @FILE.toml)");
+const KV: OptSpec = OptSpec::vl("kv-store", None, "path", "WASI Cloud KV store snapshot path");
+const DIR: OptSpec = OptSpec::ml("dir", None, "spec", "Preopen host dir for WASI (HOST_DIR[::GUEST_DIR[:ro|:rw]])");
+const DM: OptSpec = OptSpec::fl("daemon", None, "Enable daemon supervision");
+const RW: OptSpec = OptSpec::fl("watch", Some('w'), "Watch for hot reload");
+const IP: OptSpec = OptSpec::fl("in-process", None, "Run in-process");
+const LFL: OptSpec = OptSpec::vl("log-file", None, "path", "Log file path");
+const LRT: OptSpec = OptSpec::vl("log-rotate", None, "spec", "Log rotation policy");
+const LMF: OptSpec = OptSpec::vl("log-max-files", None, "n", "Max rotated log files");
+const DB: OptSpec = OptSpec::vl("debounce", None, "ms", "Watch debounce window");
+const HP: OptSpec = OptSpec::vl("hmr-port", None, "port", "Dev HMR port");
+const NH: OptSpec = OptSpec::fl("no-hmr", None, "Disable HMR server");
+const SB: OptSpec = OptSpec::fl("skip-build", None, "Skip initial plugin builds");
+const SP: OptSpec = OptSpec::fl("strict-port", None, "Fail if the configured server or HMR port is already in use");
+const OP: OptSpec = OptSpec::new("open", None, OptKind::OptionalValue("path"), "Open browser on startup (optional relative path via --open=<path>)");
+const CS: OptSpec = OptSpec::fl("clear-screen", None, "Clear terminal screen before startup and rebuild output");
+const NCS: OptSpec = OptSpec::fl("no-clear-screen", None, "Do not clear terminal screen before startup and rebuild output");
+const BW: OptSpec = OptSpec::fl("watch", Some('w'), "Watch plugin sources and rebuild on changes");
+const BR: OptSpec = OptSpec::fl("run", Some('r'), "Run the application after building");
+const FMT: OptSpec = OptSpec::vl("format", None, "fmt", "Output format (yaml, json, postcard)").vals(&["yaml", "json", "postcard"]).aliases(&["yml"]);
+const KY: OptSpec = OptSpec::vl("key", None, "path", "Inspect dot-separated key");
+const OR: OptSpec = OptSpec::fl("origins", None, "Show key origins");
+const DF: OptSpec = OptSpec::vl("diff", None, "mode", "Diff against mode");
+const RV: OptSpec = OptSpec::fl("reveal", None, "Reveal redacted secrets");
+const FX: OptSpec = OptSpec::fl("fix", None, "Auto-remediate fixable diagnostic issues");
+const DR: OptSpec = OptSpec::fl("dry-run", None, "Preview --fix actions without modifying files");
+const SG: OptSpec = OptSpec::vl("sig", None, "path", "Detached signature path");
+const PNO: OptSpec = OptSpec::vl("plugin-name", None, "name", "Plugin name override");
+const PNE: OptSpec = OptSpec::vl("plugin-name", None, "name", "Expected plugin name");
+const MNF: OptSpec = OptSpec::vl("manifest", None, "path", "Explicit manifest path");
+pub(crate) const ROOT_O: &[OptSpec] = &[
+  OptSpec { short_aliases: &['V'], ..OptSpec::fl("version", Some('v'), "Show version") },
+  OptSpec::vl("cwd", Some('C'), "dir", "Change working directory"),
+  OptSpec::fl("quiet", Some('q'), "Suppress routine informational output"),
+  OptSpec::fl("verbose", None, "Enable verbose diagnostic output"),
+  OptSpec::vl("color", None, "when", "Control ANSI color output").vals(&["auto", "always", "never"]),
+  OptSpec::fl("list", None, "List installed commands"),
+  H,
+];
+const SCAF_O: &[OptSpec] = &[
+  OptSpec::vl("template", Some('t'), "tpl", "Project template").vals(&["rust-app", "wasm-plugin", "wasi-http", "wasi-cloud"]).aliases(&["wasi-http-plugin", "wasi-cloud-plugin"]),
+  OptSpec::fl("yes", Some('y'), "Accept defaults"),
+  OptSpec::fl("force", Some('f'), "Overwrite non-empty dir"),
+  OptSpec::fl("ignore-existing", None, "Keep existing files in non-empty dir"),
+  OptSpec::fl("git", None, "Initialize a git repository"),
+  OptSpec::fl("dry-run", None, "Preview without writing"),
+  H,
+];
+const RUN_O: &[OptSpec] = &[DM, RW, IP, LFL, LRT, LMF, PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, TK, TS, UW, LH, H];
+const DEV_O: &[OptSpec] = &[DB, HP, NH, SB, OP, CS, NCS, PT, SP, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, TK, TS, UW, LH, H];
+const KEYGEN_O: &[OptSpec] = &[
+  OptSpec::vl("out-secret", Some('s'), "path", "Secret key output"),
+  OptSpec::vl("out-public", Some('p'), "path", "Public key output"),
+  OptSpec::vl("role", None, "role", "Authorized key role").vals(&["wasm-plugin", "checkpoint", "root", "operational"]),
+  OptSpec::vl("out-trust-store", None, "path", "Role-scoped postcard trust store output"),
+  OptSpec::fl("force", Some('f'), "Overwrite existing keys"),
+  H,
+];
+const VL_SIG: OptSpec = OptSpec::vl("sig", None, "path", "Detached checkpoint signature path");
+const SCHEMA_O: &[OptSpec] = &[
+  OptSpec::vl("service", None, "name", "Built-in service or wasm-manifest").vals(&["server", "http", "env", "template", "wasm-manifest"]),
+  OptSpec::vl("schema", None, "path", "Custom plugin SchemaType JSON file"),
+  OUT,
+  H,
+];
+pub const CMD_SPECS: &[CmdSpec] = &[
+  cmd("", &[], &[], "cordis [-C <dir>] <command> [options]", "Cordis CLI", ROOT_O),
+  cmd("help", &["h"], &[], "cordis help [command]", "Display command help", &[H]),
+  cmd("init", &[], &[], "cordis init [dir] [options]", "Initialize a Cordis project", SCAF_O),
+  cmd("new", &["create"], &[], "cordis new [name] [options]", "Create a new Cordis project", SCAF_O),
+  cmd("run", &["start"], &[], "cordis run [config] [options]", "Start a Cordis application", RUN_O),
+  cmd("dev", &[], &[], "cordis dev [config] [options]", "Build, watch, and run in dev mode", DEV_O),
+  cmd("build", &[], &[], "cordis build [config] [options]", "Build configured WASM plugins", &[BW, BR, PL, TG, WD, RL, JB, SK, TK, TS, UW, MD, EF, NE, EP, NEP, CF, JS, H]),
+  cmd("info", &[], &[], "cordis info [config] [options]", "Show runtime and config summary", &[LL, MD, EF, NE, EP, NEP, CF, JS, GR, H]),
+  cmd("check", &["validate"], &[], "cordis check [config] [options]", "Validate config & policies", &[WS, MD, EF, NE, EP, NEP, CF, JS, GR, H]),
+  cmd("config", &[], &[], "cordis config [config] [options]", "Inspect resolved configuration", &[FMT, KY, OR, DF, RV, MD, EF, NE, EP, NEP, CF, H]),
+  cmd("doctor", &[], &[], "cordis doctor [config] [options]", "Run env & integrity diagnostics", &[FX, DR, TG, WS, TK, TS, UW, MD, EF, NE, EP, NEP, CF, JS, H]),
+  cmd("keygen", &[], &[], "cordis keygen [options]", "Generate ML-DSA-65 signing keypair", KEYGEN_O),
+  cmd("sign-wasm", &[], &[], "cordis sign-wasm <wasm> --key <sk>", "Sign a WASM component", &[KEY, OUT, PNO, MNF, H]),
+  cmd("sign-ledger", &[], &[], "cordis sign-ledger <ledger> --key <sk>", "Sign an integrity ledger", &[KEY, OUT, H]),
+  cmd("verify-ledger", &[], &[], "cordis verify-ledger <ledger> [options]", "Verify integrity ledger & checkpoint", &[VL_SIG, TK, TS, H]),
+  cmd("verify-wasm", &[], &[], "cordis verify-wasm <wasm> [options]", "Verify WASM signature", &[SG, TK, TS, PNE, MNF, H]),
+  cmd("wit", &[], &["export"], "cordis wit [export] [options]", "Export plugin WIT contract", &[OptSpec::vl("version", Some('v'), "ver", "WIT contract version"), WD, OUT, H]),
+  cmd("schema", &[], &[], "cordis schema [options]", "Export config JSON Schema", SCHEMA_O),
+  cmd("manifest", &[], &["compile", "inspect", "validate"], "cordis manifest <compile|inspect|validate> <path>", "Manage manifests", &[OUT, JS, H]),
+  cmd("completions", &["completion"], &["bash", "zsh", "fish", "powershell"], "cordis completions <shell>", "Generate shell completions", &[H]),
+];
+pub fn is_valid_external_subcommand_name(name: &str) -> bool {
+  let bytes = name.as_bytes();
+  (1..=64).contains(&bytes.len()) && bytes[0] != b'-' && bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+pub fn validate_wasm_build_target(raw: &str) -> Result<&str, String> {
+  ensure(!raw.is_empty(), || "WASM build target cannot be empty".to_owned())?;
+  ensure(raw.len() <= 128, || format!("WASM build target `{raw}` exceeds maximum length (128)"))?;
+  let ok = !raw.starts_with('-')
+    && !raw.contains("..")
+    && !raw.contains(['/', '\\', '\0'])
+    && raw.as_bytes()[0].is_ascii_alphanumeric()
+    && raw.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+  ensure(ok, || format!("invalid WASM build target `{raw}`: expected a valid Rust target triple such as `wasm32-wasip2`"))?;
+  Ok(raw)
+}
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) fn validate_open_path(raw: &str) -> Result<&str, String> {
+  ensure(!raw.chars().any(char::is_control), || "invalid `--open` path: control characters and NUL bytes are not allowed".to_owned())?;
+  let (trimmed, inv) = (raw.trim(), |msg: &str| format!("invalid `--open` path `{raw}`: {msg}"));
+  let false = trimmed.is_empty() else { return Ok(trimmed) };
+  ensure(!trimmed.chars().any(char::is_whitespace), || inv("whitespace is not allowed"))?;
+  ensure(!trimmed.contains('\\'), || inv("backslashes are not allowed"))?;
+  ensure(!(trimmed.contains("://") || trimmed.starts_with("//") || trimmed.split(['/', '?', '#']).next().is_some_and(|seg| seg.contains(':'))), || inv("expected a relative path"))?;
+  Ok(trimmed)
+}
+
+mod parse;
+use parse::CmdOptIndex;
+pub(crate) use parse::SUBCMD_GLOBAL_O;
+pub use parse::{extract_global_options, find_closest_match, show_command_help, show_command_list};
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+use parse::{opt_index_for_idx, parse_bool_val, scan_short_cluster, take_opt_val};
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+mod rt;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub use rt::*;
