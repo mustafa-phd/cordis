@@ -1,13 +1,6 @@
 use super::super::{Method, Response};
-use alloc::{
-  borrow::Cow,
-  boxed::Box,
-  collections::{BTreeMap, BTreeSet},
-  format,
-  string::String,
-  sync::Arc,
-  vec::Vec,
-};
+use alloc::{borrow::Cow, boxed::Box, collections::BTreeSet, format, string::String, sync::Arc, vec::Vec};
+use cordis_integrity::HeapTable;
 use core::{fmt, str::FromStr};
 
 const INLINE_PARAM_SLOTS: usize = 4;
@@ -269,14 +262,14 @@ impl<'a, 'p, H> MatchCtx<'a, 'p, '_, H> {
 
 /// Cache-friendly hybrid static child table: zero heap overhead for 0 children,
 /// single-branch direct compare for 1 child, flat linear scan for <= 8 children,
-/// and `BTreeMap` fallback for large fan-out nodes.
+/// and `HeapTable` (O(1) FxHash with `fx_process_seed()`) for large fan-out nodes.
 #[derive(Default)]
 enum StaticChildren<H> {
   #[default]
   Empty,
   One(Box<str>, Box<TrieNode<H>>),
   Small(Vec<(Box<str>, TrieNode<H>)>),
-  Map(BTreeMap<Box<str>, TrieNode<H>>),
+  Map(HeapTable<Box<str>, TrieNode<H>>),
 }
 
 impl<H> StaticChildren<H> {
@@ -299,11 +292,10 @@ impl<H> StaticChildren<H> {
       && !xs.iter().any(|(k, _)| &**k == seg)
     {
       let Self::Small(prev) = core::mem::take(self) else { unreachable!() };
-      let mut map: BTreeMap<Box<str>, TrieNode<H>> = prev.into_iter().collect();
-      map.insert(Box::from(seg), TrieNode::default());
+      let map: HeapTable<Box<str>, TrieNode<H>> = prev.into_iter().collect();
       *self = Self::Map(map);
       let Self::Map(m) = self else { unreachable!() };
-      return m.get_mut(seg).expect("inserted");
+      return m.get_or_insert_with_key(seg, || Box::from(seg), TrieNode::default);
     }
     match self {
       Self::Empty => {
@@ -331,12 +323,7 @@ impl<H> StaticChildren<H> {
         xs.push((Box::from(seg), TrieNode::default()));
         &mut xs.last_mut().expect("pushed").1
       }
-      Self::Map(m) => {
-        if !m.contains_key(seg) {
-          m.insert(Box::from(seg), TrieNode::default());
-        }
-        m.get_mut(seg).expect("inserted")
-      }
+      Self::Map(m) => m.get_or_insert_with_key(seg, || Box::from(seg), TrieNode::default),
     }
   }
   fn map_handlers_with<H2>(self, wrap: &impl Fn(H) -> H2, wrap_fb: &impl Fn(H) -> H2) -> StaticChildren<H2> {
@@ -344,7 +331,7 @@ impl<H> StaticChildren<H> {
       Self::Empty => StaticChildren::Empty,
       Self::One(k, v) => StaticChildren::One(k, Box::new(v.map_handlers_with(wrap, wrap_fb))),
       Self::Small(xs) => StaticChildren::Small(xs.into_iter().map(|(k, v)| (k, v.map_handlers_with(wrap, wrap_fb))).collect()),
-      Self::Map(m) => StaticChildren::Map(m.into_iter().map(|(k, v)| (k, v.map_handlers_with(wrap, wrap_fb))).collect()),
+      Self::Map(m) => StaticChildren::Map(m.map_values(|v| v.map_handlers_with(wrap, wrap_fb))),
     }
   }
   fn drain_into(self, mut f: impl FnMut(Box<str>, TrieNode<H>)) {

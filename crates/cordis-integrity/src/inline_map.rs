@@ -75,6 +75,28 @@ impl<K, V> HeapTable<K, V> {
     let (idx, found) = self.find_slot_by_hash(hash, eq);
     self.finish_upsert(hash, idx, found, make_key, val, overwrite)
   }
+  fn finish_get_or_insert(&mut self, hash: u64, probe: Option<(usize, bool)>, make_key: impl FnOnce() -> K, make_val: impl FnOnce() -> V) -> &mut V {
+    let idx = match probe {
+      Some((idx, true)) => idx,
+      Some((idx, false)) if (self.len + 1) * 2 <= self.slots.len() => {
+        self.slots[idx] = Some((hash, make_key(), make_val()));
+        self.len += 1;
+        idx
+      }
+      _ => {
+        self.grow();
+        let (idx, _) = self.find_slot_by_hash(hash, |_| false);
+        self.slots[idx] = Some((hash, make_key(), make_val()));
+        self.len += 1;
+        idx
+      }
+    };
+    &mut self.slots[idx].as_mut().expect("slot occupied").2
+  }
+  pub fn get_or_insert_by_hash(&mut self, hash: u64, eq: impl FnMut(&K) -> bool, make_key: impl FnOnce() -> K, make_val: impl FnOnce() -> V) -> &mut V {
+    let probe = (!self.slots.is_empty()).then(|| self.find_slot_by_hash(hash, eq));
+    self.finish_get_or_insert(hash, probe, make_key, make_val)
+  }
   pub fn get_by_hash(&self, hash: u64, eq: impl FnMut(&K) -> bool) -> Option<&V> {
     (self.len != 0).then(|| self.find_slot_by_hash(hash, eq)).and_then(|(i, ok)| ok.then(|| self.slots[i].as_ref().map(|s| &s.2)).flatten())
   }
@@ -120,6 +142,15 @@ impl<K, V> HeapTable<K, V> {
   {
     self.remove_by_hash(hash_key(self.seed, key), |k| k.borrow() == key)
   }
+  pub fn get_or_insert_with_key<Q: Hash + Eq + ?Sized>(&mut self, key: &Q, make_key: impl FnOnce() -> K, make_val: impl FnOnce() -> V) -> &mut V
+  where
+    K: Borrow<Q>,
+  {
+    self.get_or_insert_by_hash(hash_key(self.seed, key), |k| k.borrow() == key, make_key, make_val)
+  }
+  pub fn map_values<V2>(self, mut f: impl FnMut(V) -> V2) -> HeapTable<K, V2> {
+    HeapTable { slots: self.slots.into_iter().map(|s| s.map(|(h, k, v)| (h, k, f(v)))).collect(), len: self.len, seed: self.seed }
+  }
   pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
     self.slots.iter().flatten().map(|s| (&s.1, &s.2))
   }
@@ -139,6 +170,35 @@ impl<K: Eq + Hash, V> HeapTable<K, V> {
   }
   pub fn insert_if_absent(&mut self, key: K, val: V) -> bool {
     self.upsert_owned(key, val, false).1
+  }
+  pub fn get_or_insert_with(&mut self, key: K, make_val: impl FnOnce() -> V) -> &mut V {
+    let hash = hash_key(self.seed, &key);
+    let probe = (!self.slots.is_empty()).then(|| self.find_slot_by_hash(hash, |k| *k == key));
+    self.finish_get_or_insert(hash, probe, || key, make_val)
+  }
+}
+pub struct HeapTableIntoIter<K, V> {
+  inner: alloc::vec::IntoIter<Option<Slot<K, V>>>,
+  remaining: usize,
+}
+impl<K, V> Iterator for HeapTableIntoIter<K, V> {
+  type Item = (K, V);
+  fn next(&mut self) -> Option<Self::Item> {
+    let item = self.inner.find_map(|s| s.map(|(_, k, v)| (k, v)))?;
+    self.remaining -= 1;
+    Some(item)
+  }
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    (self.remaining, Some(self.remaining))
+  }
+}
+impl<K, V> ExactSizeIterator for HeapTableIntoIter<K, V> {}
+impl<K, V> core::iter::FusedIterator for HeapTableIntoIter<K, V> {}
+impl<K, V> IntoIterator for HeapTable<K, V> {
+  type Item = (K, V);
+  type IntoIter = HeapTableIntoIter<K, V>;
+  fn into_iter(self) -> Self::IntoIter {
+    HeapTableIntoIter { inner: self.slots.into_iter(), remaining: self.len }
   }
 }
 macro_rules! impl_map_traits {
