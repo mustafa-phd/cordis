@@ -1360,6 +1360,115 @@ async fn static_files_atomic_symlink_root_swap_serves_new_release() {
   dispose(&ctx).await;
 }
 
+#[cfg(all(unix, feature = "static-files"))]
+#[tokio::test]
+async fn static_files_renamed_symlink_target_preserves_inode_without_stale_404() {
+  use cordis_core::Context;
+  use cordis_fs::{Fs, LocalFs};
+  use cordis_server::{
+    CompressionConfig, Server,
+    static_files::{self, StaticConfig},
+  };
+  use std::os::unix::fs::MetadataExt;
+  use std::sync::Arc;
+
+  let tmp = TempDir::new("static-rename-same-ino");
+  let dir_a = tmp.path().join("dir_a");
+  let dir_b = tmp.path().join("dir_b");
+  let current = tmp.path().join("current");
+  let next_link = tmp.path().join("current.next");
+  std::fs::create_dir_all(&dir_a).unwrap();
+  std::fs::write(dir_a.join("hello.txt"), b"before-rename").unwrap();
+  std::os::unix::fs::symlink(&dir_a, &current).unwrap();
+  let orig_id = {
+    let m = std::fs::metadata(&dir_a).unwrap();
+    (m.dev(), m.ino())
+  };
+
+  let ctx = Context::new();
+  let fs = Fs::new();
+  let _m = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  ctx.provide(Arc::new(fs)).unwrap();
+  let srv = Server::new_in_memory(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).unwrap();
+  static_files::register(&ctx, StaticConfig { root: current.to_string_lossy().into_owned(), fallthrough: false, ..StaticConfig::default() }).unwrap();
+
+  let r1 = srv.inject(Request::get("/hello.txt")).await;
+  assert_eq!((r1.status, r1.into_text().await.unwrap().as_str()), (200, "before-rename"));
+
+  // Rename target directory (preserving (dev, ino) on Unix) and retarget symlink.
+  std::fs::rename(&dir_a, &dir_b).unwrap();
+  std::os::unix::fs::symlink(&dir_b, &next_link).unwrap();
+  std::fs::rename(&next_link, &current).unwrap();
+  let renamed_id = {
+    let m = std::fs::metadata(&current).unwrap();
+    (m.dev(), m.ino())
+  };
+  assert_eq!(orig_id, renamed_id, "renaming directory must preserve (dev, ino)");
+
+  std::fs::write(dir_b.join("after.txt"), b"after-rename").unwrap();
+  let r2 = srv.inject(Request::get("/hello.txt")).await;
+  assert_eq!((r2.status, r2.into_text().await.unwrap().as_str()), (200, "before-rename"));
+  let r3 = srv.inject(Request::get("/after.txt")).await;
+  assert_eq!((r3.status, r3.into_text().await.unwrap().as_str()), (200, "after-rename"));
+  dispose(&ctx).await;
+}
+
+#[cfg(feature = "static-files")]
+#[tokio::test]
+async fn static_files_memory_fs_not_polluted_by_host_paths() {
+  use cordis_core::Context;
+  use cordis_fs::{Fs, MemoryFs};
+  use cordis_server::{
+    CompressionConfig, Server,
+    static_files::{self, StaticConfig},
+  };
+  use std::sync::Arc;
+  use url::Url;
+
+  let tmp = TempDir::new("static-memory-fs-isolation");
+  let host_v1 = tmp.path().join("v1");
+  let host_root = tmp.path().join("root");
+  std::fs::create_dir_all(&host_v1).unwrap();
+  std::fs::write(host_v1.join("host-only.txt"), b"HOST_SECRET").unwrap();
+  #[cfg(unix)]
+  std::os::unix::fs::symlink(&host_v1, &host_root).unwrap();
+  #[cfg(not(unix))]
+  std::fs::create_dir_all(&host_root).unwrap();
+
+  let base_url = Url::from_directory_path(tmp.path()).unwrap();
+  let mem_v1 = base_url.join("v1/").unwrap();
+  let mem_v2 = base_url.join("v2/").unwrap();
+  let mem_root = base_url.join("root").unwrap();
+  let mem_next = base_url.join("root.next").unwrap();
+
+  let ctx = Context::new();
+  let fs = Fs::new();
+  let _m = fs.mount("file:///", Arc::new(MemoryFs::new())).unwrap();
+  fs.mkdir_all(mem_v1.clone()).await.unwrap();
+  fs.mkdir_all(mem_v2.clone()).await.unwrap();
+  fs.write_file(mem_v1.join("app.txt").unwrap(), "mem-v1").await.unwrap();
+  fs.write_file(mem_v2.join("app.txt").unwrap(), "mem-v2").await.unwrap();
+  fs.symlink("v1", mem_root.clone()).await.unwrap();
+
+  let fs = Arc::new(fs);
+  ctx.provide(Arc::clone(&fs)).unwrap();
+  let srv = Server::new_in_memory(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).unwrap();
+  static_files::register(&ctx, StaticConfig { root: host_root.to_string_lossy().into_owned(), fallthrough: false, ..StaticConfig::default() }).unwrap();
+
+  let r1 = srv.inject(Request::get("/app.txt")).await;
+  assert_eq!((r1.status, r1.into_text().await.unwrap().as_str()), (200, "mem-v1"));
+  let r_host = srv.inject(Request::get("/host-only.txt")).await;
+  assert_eq!(r_host.status, 404, "host filesystem files must not leak through MemoryFs");
+
+  // Retarget virtual symlink inside MemoryFs without touching host_root on disk.
+  fs.symlink("v2", mem_next.clone()).await.unwrap();
+  fs.rename(mem_next, mem_root).await.unwrap();
+
+  let r2 = srv.inject(Request::get("/app.txt")).await;
+  assert_eq!((r2.status, r2.into_text().await.unwrap().as_str()), (200, "mem-v2"));
+  dispose(&ctx).await;
+}
+
 #[tokio::test]
 async fn server_start_failure_does_not_leak_service_registration() {
   use cordis_core::Context;
