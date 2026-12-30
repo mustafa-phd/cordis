@@ -406,10 +406,10 @@ impl Fs {
     self.mkdir_with(p, MkdirOptions::default()).await
   }
   pub async fn mkdir_all(&self, p: impl Into<PathInput>) -> FsResult<()> {
-    self.mkdir_with(p, MkdirOptions { recursive: true }).await
+    self.mkdir_with(p, MkdirOptions { recursive: true, mode: None }).await
   }
   pub async fn mkdir_with(&self, p: impl Into<PathInput>, opts: MkdirOptions) -> FsResult<()> {
-    self.run_op(p, FsPermissionSet::WRITE, |o| o.mkdir, "mkdir", true, |p, c, ctx| p.mkdir(c, opts.recursive, ctx)).await
+    self.run_op(p, FsPermissionSet::WRITE, |o| o.mkdir, "mkdir", true, |p, c, ctx| p.mkdir_with_mode(c, opts.recursive, opts.mode, ctx)).await
   }
   pub async fn remove(&self, p: impl Into<PathInput>) -> FsResult<()> {
     self.remove_with(p, RemoveOptions::default()).await

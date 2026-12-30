@@ -2,8 +2,8 @@ use crate::common::{assert_err, recv_timeout, watch_rx};
 #[cfg(feature = "memory")]
 use crate::common::{mkdirs, pos_lt, set_mtime, writes};
 use cordis_fs::{
-  CompiledWatchFilter, CopyOptions, Fs, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, FsProvider, GlobMatcher, OpenOptions, PathInput, WalkOptions, WatchEvent, WatchEventKind, WatchFilter,
-  WatchOptions, Watcher, assert_location, decode_percent_strict, is_scheme_only, is_temporary_file, is_url, percent_decode_segment, resolve_path,
+  CompiledWatchFilter, CopyOptions, Fs, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, FsProvider, GlobMatcher, MkdirOptions, OpenOptions, PathInput, WalkOptions, WatchEvent, WatchEventKind,
+  WatchFilter, WatchOptions, Watcher, assert_location, decode_percent_strict, is_scheme_only, is_temporary_file, is_url, percent_decode_segment, resolve_path,
 };
 #[cfg(feature = "memory")]
 use cordis_fs::{EntryType, FileTimes, MemoryFs, MemoryTree, OpContext, RemoveOptions, StatOptions, WriteOptions};
@@ -3176,4 +3176,48 @@ fn percent_decoding_and_scheme_boundaries() {
   assert_eq!(resolve_path(["c|", "file.txt"], Some(&Url::parse("file:///").unwrap())).unwrap().as_str(), "file:///c%7C/file.txt");
   assert_eq!(resolve_path(["c|", "file.txt"], Some(&file_base)).unwrap().as_str(), "file:///root/c|/file.txt");
   assert_eq!(resolve_path("sub/a.txt", Some(&Url::parse("memory:///base/?q=1#frag").unwrap())).unwrap().as_str(), "memory:///base/sub/a.txt");
+}
+
+#[test]
+fn mkdir_options_default_and_serde_backwards_compat() {
+  assert_eq!(MkdirOptions::default(), MkdirOptions { recursive: false, mode: None });
+  assert_eq!(serde_json::from_str::<MkdirOptions>("{}").unwrap(), MkdirOptions { recursive: false, mode: None });
+  assert_eq!(serde_json::from_str::<MkdirOptions>(r#"{"recursive":true}"#).unwrap(), MkdirOptions { recursive: true, mode: None });
+  assert_eq!(serde_json::from_str::<MkdirOptions>(r#"{"recursive":true,"mode":448}"#).unwrap(), MkdirOptions { recursive: true, mode: Some(0o700) });
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn memory_fs_mkdir_with_mode_single_recursive_and_masking() {
+  let fs = mounted_mem();
+
+  // Single directory: explicit 0o700, default None (0o755), and 0o7777 masking.
+  fs.mkdir_with("memory:///private", MkdirOptions { recursive: false, mode: Some(0o700) }).await.unwrap();
+  assert_eq!(fs.stat("memory:///private").await.unwrap().mode, Some(0o700));
+
+  fs.mkdir_with("memory:///default_mode", MkdirOptions { recursive: false, mode: None }).await.unwrap();
+  assert_eq!(fs.stat("memory:///default_mode").await.unwrap().mode, Some(0o755));
+
+  fs.mkdir_with("memory:///masked_single", MkdirOptions { recursive: false, mode: Some(0o17_0750) }).await.unwrap();
+  assert_eq!(fs.stat("memory:///masked_single").await.unwrap().mode, Some(0o750));
+
+  fs.mkdir_with("memory:///masked_all_bits", MkdirOptions { recursive: false, mode: Some(0o10_7777) }).await.unwrap();
+  assert_eq!(fs.stat("memory:///masked_all_bits").await.unwrap().mode, Some(0o7777));
+
+  // Recursive directory creation: pre-existing parent keeps its permissions; newly created dirs get mode.
+  fs.mkdir_with("memory:///existing", MkdirOptions { recursive: false, mode: Some(0o755) }).await.unwrap();
+  fs.mkdir_with("memory:///existing/nested/private", MkdirOptions { recursive: true, mode: Some(0o700) }).await.unwrap();
+  assert_eq!(fs.stat("memory:///existing").await.unwrap().mode, Some(0o755));
+  assert_eq!(fs.stat("memory:///existing/nested").await.unwrap().mode, Some(0o700));
+  assert_eq!(fs.stat("memory:///existing/nested/private").await.unwrap().mode, Some(0o700));
+
+  fs.mkdir_with("memory:///rec_default/a/b", MkdirOptions { recursive: true, mode: None }).await.unwrap();
+  assert_eq!(fs.stat("memory:///rec_default").await.unwrap().mode, Some(0o755));
+  assert_eq!(fs.stat("memory:///rec_default/a").await.unwrap().mode, Some(0o755));
+  assert_eq!(fs.stat("memory:///rec_default/a/b").await.unwrap().mode, Some(0o755));
+
+  fs.mkdir_with("memory:///rec_masked/mid/leaf", MkdirOptions { recursive: true, mode: Some(0o20_0700) }).await.unwrap();
+  assert_eq!(fs.stat("memory:///rec_masked").await.unwrap().mode, Some(0o700));
+  assert_eq!(fs.stat("memory:///rec_masked/mid").await.unwrap().mode, Some(0o700));
+  assert_eq!(fs.stat("memory:///rec_masked/mid/leaf").await.unwrap().mode, Some(0o700));
 }

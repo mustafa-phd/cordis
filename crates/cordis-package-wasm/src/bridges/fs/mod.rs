@@ -516,7 +516,7 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
         },
         "mkdir" (req: FsMkdirRequest) -> {
           let url = scope.resolve_canonical_for_write(&req.path).await?;
-          scope.fs().mkdir_with(url, MkdirOptions { recursive: req.recursive }).await.map_err(|e| map_fs_err(&e, &req.path))
+          scope.fs().mkdir_with(url, MkdirOptions { recursive: req.recursive, mode: None }).await.map_err(|e| map_fs_err(&e, &req.path))
         },
         "remove" (req: FsRemoveRequest) -> {
           let url = match scope.resolve_parent_canonical_checked(&req.path, "remove").await {
