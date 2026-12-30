@@ -109,6 +109,141 @@ pub fn scan_close_tag_exact(src: &str, tag: &str) -> Option<usize> {
 pub fn scan_markup_decl(src: &str) -> Option<usize> {
   scan_markup_decl_in(src, true)
 }
+
+const FOREIGN_RAW_CAP: usize = 16;
+
+/// Lightweight, allocation-free HTML5 foreign-namespace tracker for `<svg>` and `<math>` content.
+#[derive(Clone, Copy)]
+pub struct ForeignNsTracker {
+  ns: NsStack,
+  foreign_raw: [(u8, u8, usize); FOREIGN_RAW_CAP],
+  foreign_raw_len: u8,
+  foreign_raw_overflow: usize,
+}
+impl Default for ForeignNsTracker {
+  fn default() -> Self {
+    Self { ns: NsStack::default(), foreign_raw: [(0, 0, 0); FOREIGN_RAW_CAP], foreign_raw_len: 0, foreign_raw_overflow: 0 }
+  }
+}
+impl ForeignNsTracker {
+  #[inline(always)]
+  pub fn in_foreign(&self) -> bool {
+    self.ns.in_foreign()
+  }
+  #[inline(always)]
+  pub fn suppresses_nonce(&self) -> bool {
+    self.foreign_raw_len > 0 || self.foreign_raw_overflow > 0
+  }
+  #[inline(always)]
+  pub fn is_root(&self) -> bool {
+    self.ns.is_root()
+  }
+  #[inline(always)]
+  pub fn reset(&mut self) {
+    self.ns.reset();
+    (self.foreign_raw_len, self.foreign_raw_overflow) = (0, 0);
+  }
+  #[inline]
+  fn prune_foreign(&mut self) {
+    if !self.ns.in_foreign() {
+      (self.foreign_raw_len, self.foreign_raw_overflow) = (0, 0);
+    } else {
+      let cur = (self.ns.len, self.ns.overflow);
+      while self.foreign_raw_len > 0 && {
+        let (_, l, o) = self.foreign_raw[(self.foreign_raw_len - 1) as usize];
+        (l, o) > cur
+      } {
+        self.foreign_raw_len -= 1;
+      }
+      if (self.foreign_raw_len as usize) < FOREIGN_RAW_CAP {
+        self.foreign_raw_overflow = 0;
+      }
+    }
+  }
+  fn push_foreign_raw(&mut self, tag: &[u8]) {
+    let kind = if tag.eq_ignore_ascii_case(b"script") {
+      1u8
+    } else if tag.eq_ignore_ascii_case(b"style") {
+      2u8
+    } else {
+      return;
+    };
+    if self.foreign_raw_overflow == 0 && (self.foreign_raw_len as usize) < FOREIGN_RAW_CAP {
+      self.foreign_raw[self.foreign_raw_len as usize] = (kind, self.ns.len, self.ns.overflow);
+      self.foreign_raw_len += 1;
+    } else {
+      self.foreign_raw_overflow = self.foreign_raw_overflow.saturating_add(1);
+    }
+  }
+  /// Advances foreign namespace state on an HTML/foreign start tag. Returns `true` if a breakout occurred.
+  pub fn on_open(&mut self, tag: &str, attrs: &str, self_closing: bool) -> bool {
+    let tb = tag.as_bytes();
+    if self.ns.in_foreign() {
+      let pending = self.ns.hit(true, tb);
+      let attr_hit = match_foreign_attrs(pending, attrs);
+      let is_breakout = pending == TagPending::BreakoutForeign || (pending == TagPending::ForeignFont && attr_hit);
+      if self.suppresses_nonce() {
+        if is_breakout {
+          self.ns.apply_ns_pending(pending, self_closing, attr_hit);
+          self.prune_foreign();
+          return true;
+        }
+        if !self_closing {
+          if matches!(pending, TagPending::OpenNs(f) if f <= 3) {
+            self.ns.apply_ns_pending(pending, false, false);
+          } else {
+            self.push_foreign_raw(tb);
+          }
+        }
+        return false;
+      }
+      self.ns.apply_ns_pending(pending, self_closing, attr_hit);
+      self.prune_foreign();
+      if is_breakout {
+        return true;
+      }
+      if !self_closing && self.ns.in_foreign() {
+        self.push_foreign_raw(tb);
+      }
+      return false;
+    }
+    if !self_closing {
+      let pending = self.ns.hit(true, tb);
+      if matches!(pending, TagPending::OpenNs(_)) {
+        self.ns.apply_ns_pending(pending, false, false);
+      }
+    }
+    false
+  }
+  /// Advances foreign namespace state on an HTML/foreign close tag.
+  pub fn on_close(&mut self, tag: &str) {
+    let tb = tag.as_bytes();
+    if self.suppresses_nonce() {
+      let kind = if tb.eq_ignore_ascii_case(b"script") {
+        1u8
+      } else if tb.eq_ignore_ascii_case(b"style") {
+        2u8
+      } else {
+        0u8
+      };
+      if kind != 0 {
+        if self.foreign_raw_overflow > 0 {
+          self.foreign_raw_overflow -= 1;
+          return;
+        }
+        if let Some(idx) = self.foreign_raw[..self.foreign_raw_len as usize].iter().rposition(|&(k, _, _)| k == kind) {
+          self.foreign_raw_len = idx as u8;
+          return;
+        }
+      }
+    }
+    let pending = self.ns.hit(false, tb);
+    if pending != TagPending::None {
+      self.ns.apply_ns_pending(pending, false, false);
+      self.prune_foreign();
+    }
+  }
+}
 pub fn find_head_close(s: &str) -> Option<usize> {
   find_doc_markers_inner(s, true, false, false, false).0
 }
@@ -344,7 +479,8 @@ fn scan_tag_open_inner<const HAS_BRACE: bool>(s: &str, brace_hook: Option<fn(&st
     }
   }
 }
-fn scan_markup_decl_in(src: &str, allow_cdata: bool) -> Option<usize> {
+/// Scans an HTML markup declaration (`<!...>` or `<?...>`) starting at `<`, honoring CDATA only when `allow_cdata` is `true`.
+pub fn scan_markup_decl_in(src: &str, allow_cdata: bool) -> Option<usize> {
   let r = src.strip_prefix('<')?;
   if let Some(after) = r.strip_prefix("!--") {
     let (b, mut i, mut st) = (after.as_bytes(), 0usize, (0u8, 0u8));
