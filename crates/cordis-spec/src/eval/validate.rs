@@ -26,6 +26,13 @@ impl CompiledSchema {
     Some(match node {
       CompiledNode::String(min_l, max_l) => check_str::<SILENT>(s, min_l as usize, if max_l == u32::MAX { usize::MAX } else { max_l as usize }, None),
       CompiledNode::StringConst(sp) => eq_span(self.strings.as_bytes(), sp, s.as_bytes()).then_some(()).ok_or_else(|| err_plain::<SILENT>(|| format!("value must be one of [{:?}]", self.str_at(sp)))),
+      CompiledNode::StringEnum(ei) => {
+        let (sp, l) = &self.str_enums[ei as usize];
+        let sl = &self.str_spans[sp.0 as usize..sp.1 as usize];
+        find_span(l.as_ref(), self.strings.as_bytes(), sl, |&x| x, s)
+          .map(|_| ())
+          .ok_or_else(|| err_plain::<SILENT>(|| format!("value must be one of {:?}", sl.iter().map(|&x| self.str_at(x)).collect::<Vec<_>>())))
+      }
       CompiledNode::StringRule(ri) => {
         let rule = &self.str_rules[ri as usize];
         check_str::<SILENT>(s, rule.min_len, rule.max_len, rule.format)
@@ -56,6 +63,7 @@ impl CompiledSchema {
       consume_steps(steps, slice.len())?;
       for ((k, v), &cf) in slice.iter().zip(fields) {
         if !eq_span(bytes, cf.0, k.as_bytes()) {
+          *steps += slice.len();
           return self.eval_object_slow::<SILENT, ()>(obj, entries, d, steps);
         }
         if !self.validate_leaf(cf.1, v) {
@@ -132,6 +140,10 @@ impl CompiledSchema {
       }
       (CompiledNode::String(min_l, max_l), V::String(s)) => min_l <= 1 && s.len() >= min_l as usize && (max_l == u32::MAX || s.len() <= max_l as usize),
       (CompiledNode::StringConst(sp), V::String(s)) => eq_span(self.strings.as_bytes(), sp, s.as_bytes()),
+      (CompiledNode::StringEnum(ei), V::String(s)) => {
+        let (sp, l) = &self.str_enums[ei as usize];
+        find_span(l.as_ref(), self.strings.as_bytes(), &self.str_spans[sp.0 as usize..sp.1 as usize], |&x| x, s).is_some()
+      }
       (CompiledNode::StringRule(ri), V::String(s)) => self.check_str_rule_fast(ri, s),
       _ => false,
     }
@@ -269,18 +281,53 @@ impl CompiledSchema {
       {
         let var = self.variant_slice(*vspan)[vi].0;
         if !M::RESOLVE
-          && slice.len() == 2
           && cd + 1 < MAX_SCHEMA_DEPTH
           && let CompiledNode::Object(oid, false) = self.nodes[var as usize]
         {
-          let (obj, (ek, ev)) = (&self.objects[oid as usize], &slice[1 - pos]);
+          let obj = &self.objects[oid as usize];
           let f = &self.fields[obj.0.0 as usize..obj.0.1 as usize];
-          let fi = usize::from(f.len() == 2 && eq_span(bytes, f[0].0, field_str.as_bytes()));
-          if f.len() == 2 && obj.2.0 == obj.2.1 && (obj.3..=obj.4).contains(&2) && eq_span(bytes, f[fi].0, ek.as_bytes()) {
-            match self.eval_val::<true>(f[fi].1, ev, cd + 1, steps) {
-              Ok(()) => return Ok(M::default()),
-              Err(e) if e.is_fatal() => return Err(e),
-              Err(_) => {}
+          if slice.len() == f.len() && obj.2.0 == obj.2.1 && (obj.3..=obj.4).contains(&f.len()) {
+            if f.len() == 2 {
+              let (ek, ev) = &slice[1 - pos];
+              let fi = usize::from(eq_span(bytes, f[0].0, field_str.as_bytes()));
+              if eq_span(bytes, f[fi].0, ek.as_bytes()) {
+                match self.eval_val::<true>(f[fi].1, ev, cd + 1, steps) {
+                  Ok(()) => return Ok(M::default()),
+                  Err(e) if e.is_fatal() => return Err(e),
+                  Err(_) => return self.union_none::<SILENT, M>(*vspan, v, d, steps),
+                }
+              }
+            } else if f.len() == 3 {
+              let (s0, s1) = match pos {
+                0 => (&slice[1], &slice[2]),
+                1 => (&slice[0], &slice[2]),
+                _ => (&slice[0], &slice[1]),
+              };
+              let (f0, f1) = if eq_span(bytes, f[0].0, field_str.as_bytes()) {
+                (f[1], f[2])
+              } else if eq_span(bytes, f[1].0, field_str.as_bytes()) {
+                (f[0], f[2])
+              } else {
+                (f[0], f[1])
+              };
+              let pair = if eq_span(bytes, f0.0, s0.0.as_bytes()) && eq_span(bytes, f1.0, s1.0.as_bytes()) {
+                Some(((f0.1, &s0.1), (f1.1, &s1.1)))
+              } else if eq_span(bytes, f0.0, s1.0.as_bytes()) && eq_span(bytes, f1.0, s0.0.as_bytes()) {
+                Some(((f0.1, &s1.1), (f1.1, &s0.1)))
+              } else {
+                None
+              };
+              if let Some(((n0, v0), (n1, v1))) = pair {
+                consume_steps(steps, 3)?;
+                for (n, val) in [(n0, v0), (n1, v1)] {
+                  match self.eval_val::<true>(n, val, cd + 1, steps) {
+                    Ok(()) => {}
+                    Err(e) if e.is_fatal() => return Err(e),
+                    Err(_) => return self.union_none::<SILENT, M>(*vspan, v, d, steps),
+                  }
+                }
+                return Ok(M::default());
+              }
             }
           }
         }
@@ -336,7 +383,9 @@ impl CompiledSchema {
         (CompiledNode::Integer32(lo, hi), V::Int(_) | V::Float(_)) => check_i64::<SILENT>(val, (i64::from(lo), i64::from(hi), None)).map(|()| M::default()),
         (CompiledNode::Integer(ix), V::Int(_) | V::Float(_)) => check_i64::<SILENT>(val, self.integers[ix as usize]).map(|()| M::default()),
         (CompiledNode::Number(nx), V::Int(_) | V::Float(_)) => check_f64::<SILENT>(val, self.numbers[nx as usize]).map(|()| M::default()),
-        (n @ (CompiledNode::String(..) | CompiledNode::StringConst(_) | CompiledNode::StringRule(_)), V::String(s)) => self.check_str_node::<SILENT>(n, s).unwrap_or(Ok(())).map(|()| M::default()),
+        (n @ (CompiledNode::String(..) | CompiledNode::StringConst(_) | CompiledNode::StringEnum(_) | CompiledNode::StringRule(_)), V::String(s)) => {
+          self.check_str_node::<SILENT>(n, s).unwrap_or(Ok(())).map(|()| M::default())
+        }
         (CompiledNode::Const(ci), v) => deep_equal_budgeted(&self.vals[ci as usize], v, d, steps)
           .map_err(budget_err)?
           .then(M::default)

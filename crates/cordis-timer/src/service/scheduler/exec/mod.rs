@@ -423,7 +423,11 @@ async fn run_guarded_poll_with_interrupt<I>(
         ret_if!(st.interrupt_gen() != start_gen, Poll::Ready(Ok(RunOutcome::Interrupted)));
       }
       ret_if!(st.interrupt_gen() != start_gen, Poll::Ready(Ok(RunOutcome::Interrupted)));
-      ret_if!(timeout_at.is_some_and(|_| timeout.as_mut().poll(cx).is_ready()), Poll::Ready(Ok(RunOutcome::TimedOut(timeout_at.unwrap().0))));
+      if let Some((dur, _)) = timeout_at
+        && timeout.as_mut().poll(cx).is_ready()
+      {
+        return Poll::Ready(Ok(RunOutcome::TimedOut(dur)));
+      }
       if let Some(jctx) = job_ctx.filter(|c| !c.is_cancelled())
         && (sched.4.3[0].load(Ordering::Acquire) || drain_notified.as_mut().poll(cx).is_ready())
       {

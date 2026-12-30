@@ -5,7 +5,7 @@ use crate::service::scheduler::{
   EvictedJob, FiberKey, FiberMeta, JobBody, LIST_ACTIVE, LIST_FIBER, LIST_GROUP, MAX_SLEEP_CHUNK, NEXT_JOB_SEQ, NONE_SLOT, NextSchedule, REC_FLAG_SAVED_REM, REC_FLAG_WC_ANCHORED, RepeatSpec,
   SEQ_SHIFT, SHARD_MASK_U64, SHARD_SLOTS_SHRINK_THRESHOLD, SLOT_BITS, SLOT_MASK, Shard, ShardInner, delay_to_ms, split_sleep_chunk,
 };
-use crate::service::types::{JobOptions, OverlapPolicy, TimerKind, TimerRemovalReason};
+use crate::service::types::{OverlapPolicy, TimerKind, TimerRemovalReason};
 use cordis_core::{AbortSignal, Context};
 use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, Ordering};
@@ -61,7 +61,7 @@ impl ShardInner {
     }
   }
   #[inline]
-  pub(super) fn adjust_wall_clock_flag(&mut self, shard: &Shard, add: bool) {
+  fn adjust_wall_clock_flag(&mut self, shard: &Shard, add: bool) {
     if add {
       (self.4.0 == 0).then(|| self.4.1 = shard.2.3.load(Ordering::Acquire));
       self.4.0 += 1;
@@ -70,8 +70,16 @@ impl ShardInner {
     }
   }
   #[inline]
-  fn adjust_wall_clock(&mut self, shard: &Shard, body: &JobBody, opts: Option<&JobOptions>, add: bool) {
-    body.is_wall_clock(opts).then(|| self.adjust_wall_clock_flag(shard, add));
+  pub(super) fn set_slot_wall_clock(&mut self, shard: &Shard, slot: usize, is_now_wc: bool) {
+    if is_now_wc {
+      self.12.get_or_insert_with(Default::default).insert(slot as u32, ());
+      self.adjust_wall_clock_flag(shard, true);
+    } else {
+      if let Some(wc) = &mut self.12 {
+        wc.remove(&(slot as u32));
+      }
+      self.adjust_wall_clock_flag(shard, false);
+    }
   }
   pub(in crate::service::scheduler) fn cancel_slot(&mut self, id: u64, shard: &Shard) -> (bool, Option<EvictedJob>, bool) {
     self
@@ -299,7 +307,10 @@ impl ShardInner {
       Entry::Vacant(e) => (e.insert((slot as u32, 1)), shard.4.2[2].fetch_add(1, Ordering::AcqRel), NONE_SLOT).2,
     });
     let old_active = list_link_head(&mut self.0, &mut self.1[1], slot as u32, LIST_ACTIVE);
-    self.adjust_wall_clock(shard, &body, state.opts(), true);
+    if body.is_wall_clock(state.opts()) {
+      self.12.get_or_insert_with(Default::default).insert(slot as u32, ());
+      self.adjust_wall_clock_flag(shard, true);
+    }
     self.0[slot] = Slot::Occupied(JobRecord(Arc::clone(&state), ctx, body, NONE_SLOT, [(NONE_SLOT, old_active), (NONE_SLOT, old_fiber), (NONE_SLOT, old_group)], Duration::ZERO, 0, 0));
     self.2 += 1;
     shard.4.2[1].store(self.2, Ordering::Release);
@@ -321,7 +332,12 @@ impl ShardInner {
     let _ = list_unlink(&mut self.0, slot as u32, record.4[LIST_ACTIVE], &mut self.1[1], LIST_ACTIVE);
     self.2 -= 1;
     store_live.then(|| shard.4.2[1].store(self.2, Ordering::Release));
-    self.adjust_wall_clock(shard, &record.2, record.0.opts(), false);
+    if record.2.is_wall_clock(record.0.opts()) {
+      if let Some(wc) = &mut self.12 {
+        wc.remove(&(slot as u32));
+      }
+      self.adjust_wall_clock_flag(shard, false);
+    }
     if unlink_group
       && let Some(group) = record.0.group()
       && self.7.get_mut(group).is_some_and(|(head, len)| {
@@ -363,9 +379,12 @@ impl ShardInner {
   }
   pub(in crate::service::scheduler) fn realign_wall_clock_jobs(&mut self, shard: &Shard, now: Instant, now_ms: i64, evicted: &mut Vec<EvictedJob>) {
     ret_if!(self.4.0 == 0);
-    let mut cur = self.1[1];
-    while let Some(Slot::Occupied(j)) = self.0.get_mut(cur as usize) {
-      let slot = std::mem::replace(&mut cur, j.4[LIST_ACTIVE].1) as usize;
+    let Some(wc_slots): Option<Vec<u32>> = self.12.as_ref().map(|wc| wc.keys().copied().collect()) else {
+      return;
+    };
+    for slot_u32 in wc_slots {
+      let slot = slot_u32 as usize;
+      let Some(Slot::Occupied(j)) = self.0.get_mut(slot) else { continue };
       if j.0.is_active() && !j.0.is_paused() && j.3 != NONE_SLOT {
         let rem = j.5.saturating_add(self.8.0[j.3 as usize].saturating_duration_since(now));
         let wc_anchored = j.6 & REC_FLAG_WC_ANCHORED != 0;

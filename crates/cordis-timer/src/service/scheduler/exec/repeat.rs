@@ -134,7 +134,7 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
       (RepeatDispatchMode::Serial(task_fn, due_deadline, cron_target_ms, resched_gen, was_cron_backoff), nr)
     }
     OverlapPolicy::AllowAll => {
-      let task_fn = rb.1.take().expect("repeat task");
+      let Some(task_fn) = rb.1.take() else { return (None, 0, None) };
       if job.0.has_reached_max_runs() {
         job.0.set_removal_reason(TimerRemovalReason::MaxRuns);
         job.0.3[1].fetch_or(FLAG_STOPPED, Ordering::SeqCst);
@@ -203,7 +203,10 @@ pub(in crate::service::scheduler) fn finish_repeat_locked(
   if let Some(mask) = stop_mask {
     return (None, inner.idle_notify(), inner.terminal_evict_slot(slot, shard, mask), dropped_task);
   }
-  let (disp, has_pending_trigger, is_paused, on_heap) = (ctx.disposition.expect("disposition"), job.7 > 0, job.0.is_paused(), job.3 != NONE_SLOT);
+  let Some(disp) = ctx.disposition else {
+    return (None, inner.idle_notify(), inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED), dropped_task);
+  };
+  let (has_pending_trigger, is_paused, on_heap) = (job.7 > 0, job.0.is_paused(), job.3 != NONE_SLOT);
   let times = (ctx.now, ctx.now_ms);
   let (mut dg, mut notify, ev) = match (disp, ctx.mode) {
     (Some(Some((delay, _))), _) => inner.apply_repeat_backoff_slot(shard, slot, times, delay, true),

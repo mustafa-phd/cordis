@@ -51,25 +51,34 @@ impl CompiledSchema {
     ((start, self.str_spans.len() as u32), lookup)
   }
   pub(super) fn compile_from(schema: &SchemaType) -> Self {
-    let (nodes, node_names, has_defaults, fields, bitmasks) = (Vec::with_capacity(64), Vec::with_capacity(64), Vec::with_capacity(64), Vec::with_capacity(32), Vec::with_capacity(64));
-    let mut c = Self { nodes, node_names, has_defaults, fields, bitmasks, strings: String::with_capacity(256), ..Self::default() };
+    let mut c = Self {
+      nodes: Vec::with_capacity(64),
+      node_names: Vec::with_capacity(64),
+      has_defaults: Vec::with_capacity(64),
+      fields: Vec::with_capacity(32),
+      bitmasks: Vec::with_capacity(64),
+      strings: String::with_capacity(256),
+      ..Self::default()
+    };
     let (mut defs, mut has_refs) = (HashMap::new(), false);
     if c.compile_node(schema, 0, &mut defs, &mut has_refs).is_none() {
       return Self { nodes: vec![CompiledNode::Limit(true)], node_names: vec!["schema"], has_defaults: vec![false], ..Self::default() };
     }
     _ = has_refs.then(|| c.propagate_has_defaults());
     c.compute_union_kind_masks(has_refs);
-    let static_depths: Vec<u8> = c.defaults.iter_mut().map(|d| std::mem::replace(&mut d.2, 0)).collect();
-    let mut default_budget = MAX_EVAL_STEPS;
-    for di in (0..c.defaults.len()).rev() {
-      let (node, sd) = (c.defaults[di].0, usize::from(static_depths[di]));
-      if !c.has_defaults[node as usize] && sd < MAX_SCHEMA_DEPTH && c.validate_leaf(node, &c.defaults[di].1) {
-        c.defaults[di].2 = MAX_SCHEMA_DEPTH as u8;
-      } else if default_budget > 0
-        && let Ok(out) = c.eval_node::<true, Option<ConfigValue>>(node, &c.defaults[di].1, sd, &mut default_budget)
-      {
-        _ = out.map(|v| c.defaults[di].1 = v);
-        c.defaults[di].2 = (sd + 1).min(MAX_SCHEMA_DEPTH) as u8;
+    if !c.defaults.is_empty() {
+      let static_depths: Vec<u8> = c.defaults.iter_mut().map(|d| std::mem::replace(&mut d.2, 0)).collect();
+      let mut default_budget = MAX_EVAL_STEPS;
+      for di in (0..c.defaults.len()).rev() {
+        let (node, sd) = (c.defaults[di].0, usize::from(static_depths[di]));
+        if !c.has_defaults[node as usize] && sd < MAX_SCHEMA_DEPTH && c.validate_leaf(node, &c.defaults[di].1) {
+          c.defaults[di].2 = MAX_SCHEMA_DEPTH as u8;
+        } else if default_budget > 0
+          && let Ok(out) = c.eval_node::<true, Option<ConfigValue>>(node, &c.defaults[di].1, sd, &mut default_budget)
+        {
+          _ = out.map(|v| c.defaults[di].1 = v);
+          c.defaults[di].2 = (sd + 1).min(MAX_SCHEMA_DEPTH) as u8;
+        }
       }
     }
     c
@@ -90,7 +99,7 @@ impl CompiledSchema {
     match self.nodes[i] {
       CompiledNode::Boolean => 2,
       CompiledNode::Number(_) | CompiledNode::Integer32(..) | CompiledNode::Integer(_) => 4,
-      CompiledNode::String(..) | CompiledNode::StringConst(_) | CompiledNode::StringRule(_) => 8,
+      CompiledNode::String(..) | CompiledNode::StringConst(_) | CompiledNode::StringEnum(_) | CompiledNode::StringRule(_) => 8,
       CompiledNode::Tuple(_) => 16,
       CompiledNode::Object(..) => 32,
       CompiledNode::Optional(inner) => 1 | masks[inner as usize],
@@ -305,6 +314,11 @@ impl CompiledSchema {
       }
       SchemaKind::String { min_len: None, max_len: None, one_of: Some(vs), format: None, starts_with: None, ends_with: None, contains: None } if vs.len() == 1 => {
         (CompiledNode::StringConst(self.push_str(&vs[0])), false)
+      }
+      SchemaKind::String { min_len: None, max_len: None, one_of: Some(vs), format: None, starts_with: None, ends_with: None, contains: None } => {
+        let s = hash_seed();
+        let set = self.push_str_set(vs.iter().map(String::as_str), (vs.len() >= INDEX_THRESHOLD).then(|| (s, SlotTable::build(vs.len(), |i| hash_str_with_seed(&vs[i], s)))));
+        (CompiledNode::StringEnum(push_idx(&mut self.str_enums, set)), false)
       }
       SchemaKind::String { min_len, max_len, one_of: None, format: None, starts_with: None, ends_with: None, contains: None }
         if min_len.is_none_or(|n| n <= u32::MAX as usize) && max_len.is_none_or(|n| n < u32::MAX as usize) =>
