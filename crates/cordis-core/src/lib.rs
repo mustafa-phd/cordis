@@ -7,6 +7,7 @@ mod component;
 mod context;
 mod events;
 mod fiber;
+mod inspect;
 mod reflect;
 mod service;
 
@@ -19,15 +20,17 @@ pub use events::{
 };
 pub use fiber::{Disposable, DisposerFn, EffectOutput, Fiber, FiberOptions, FiberSnapshot, FiberState};
 pub use futures_util::future::BoxFuture;
+pub use inspect::{ContainerSnapshot, DependencyEdge, FiberInfo, ServiceInfo, ServiceKind, ServiceTarget};
 pub use reflect::{Inject, RealmId};
 pub use service::{CallableService, Scoped, Service, ServiceChangePayload, ServiceEvent};
 pub use utils::{AbortController, AbortSignal, AbortSubscription, AggregateError, CoreError, FastBuildHasher, FastHasher, FastMap, FastSet, lock, now_epoch_ms};
 
 pub mod prelude {
   pub use crate::{
-    AbortController, AbortSignal, AbortSubscription, AggregateError, AsyncCascadeMode, AsyncMode, AsyncNext, AsyncWildcardEvent, BoxFuture, CallableService, Component, Context, CoreError,
-    DispatchReport, Disposable, EffectOutput, ErrorEvent, EventControl, EventKey, EventListenerKind, EventListenerObserver, EventOptions, EventSubscriber, EventSubscriptions, EventTraceReport,
-    EventTraceSession, Fiber, FiberErrorReport, FiberOptions, FiberSnapshot, FiberState, Inject, ListenerEvent, ListenerInfo, ListenerTrace, MaxListenersWarning, MutAsyncMode, MutSyncMode, Plugin,
-    RealmId, RootHandle, Scoped, Service, ServiceChangePayload, ServiceEvent, SkipReason, SkippedListener, SyncMode, WildcardEvent, event_key, impl_service,
+    AbortController, AbortSignal, AbortSubscription, AggregateError, AsyncCascadeMode, AsyncMode, AsyncNext, AsyncWildcardEvent, BoxFuture, CallableService, Component, ContainerSnapshot, Context,
+    CoreError, DependencyEdge, DispatchReport, Disposable, EffectOutput, ErrorEvent, EventControl, EventKey, EventListenerKind, EventListenerObserver, EventOptions, EventSubscriber,
+    EventSubscriptions, EventTraceReport, EventTraceSession, Fiber, FiberErrorReport, FiberInfo, FiberOptions, FiberSnapshot, FiberState, Inject, ListenerEvent, ListenerInfo, ListenerTrace,
+    MaxListenersWarning, MutAsyncMode, MutSyncMode, Plugin, RealmId, RootHandle, Scoped, Service, ServiceChangePayload, ServiceEvent, ServiceInfo, ServiceKind, ServiceTarget, SkipReason,
+    SkippedListener, SyncMode, WildcardEvent, event_key, impl_service,
   };
 }

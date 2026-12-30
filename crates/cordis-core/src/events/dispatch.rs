@@ -32,6 +32,12 @@ pub(super) trait SyncDispatch<E: EventKey> {
   where
     E::Payload: 'a;
   fn run_fast(shard: &EventShard, snap: &HookSnap, scope: &Scope, arg: &mut Self::Arg<'_>) -> Option<Result<usize, Box<AggregateError>>>;
+  fn run_merged_fast(_bus: &EventBus, _wc: &WildSnapCache, _scope: &Scope, _arg: &mut Self::Arg<'_>) -> Option<Result<usize, Box<AggregateError>>> {
+    None
+  }
+  fn run_wild_fast(_bus: &EventBus, _cached: &WildCachedEntry, _scope: &Scope, _arg: &mut Self::Arg<'_>) -> Option<Result<usize, Box<AggregateError>>> {
+    None
+  }
   fn run_entries(bus: &EventBus, entries: &[Arc<HookEntry>], scope: &Scope, arg: &mut Self::Arg<'_>) -> Result<usize, Box<AggregateError>>;
   fn run_traced(bus: &EventBus, scope: &Scope, emitter: &IdPath, arg: &mut Self::Arg<'_>) -> Result<usize, Box<AggregateError>>;
 }
@@ -75,6 +81,17 @@ impl<E: EventKey<Mode = SyncMode>> SyncDispatch<E> for SyncModeDispatch {
     }
     let ctx = FastDispatchCtx { name: E::NAME, snap, dispose_epoch: &shard.dispose_epoch, scope };
     Some(EventBus::run_fast_auto::<false, E::Payload, _, _>(ctx, fast.as_slice(), &mut (), |h, _| h.allows_payload(payload), |f, _| f(payload), |_| false))
+  }
+  #[inline]
+  fn run_merged_fast(_bus: &EventBus, wc: &WildSnapCache, scope: &Scope, arg: &mut &E::Payload) -> Option<Result<usize, Box<AggregateError>>> {
+    let fast = wc.sync_fast_for::<E::Payload>()?;
+    let entries = wc.sync_entries.as_deref()?;
+    Some(EventBus::run_packed_merged_sync::<E>(entries, fast, scope, *arg))
+  }
+  #[inline]
+  fn run_wild_fast(_bus: &EventBus, cached: &WildCachedEntry, scope: &Scope, arg: &mut &E::Payload) -> Option<Result<usize, Box<AggregateError>>> {
+    let fast = cached.sync_fast.as_ref()?;
+    Some(EventBus::run_packed_wild_sync::<E>(&cached.entries, fast, scope, *arg))
   }
   #[cold]
   #[inline(never)]
@@ -216,7 +233,7 @@ impl EventBus {
     has_any_for_hashed(nh: u64, name: &str, scope: Option<&Scope>, sync_only: bool, caller_fiber: Option<&IdPath>) -> bool => |s| { let mut hit = false; if s.live_hooks.load(Ordering::Acquire) != 0 { s.visit_named(nh, name, sync_only, |es| { hit = es.iter().any(|h| (!sync_only || h.handler.wild_bits() != 2) && h.is_eligible(scope) && h.visible_to(caller_fiber)); hit }); } hit };
     count_hashed(nh: u64, name: &str, scope: Option<&Scope>, caller_fiber: Option<&IdPath>) -> usize => |s| { let mut n = 0; s.visit_named(nh, name, false, |es| { n += es.iter().filter(|h| h.is_eligible(scope) && h.visible_to(caller_fiber)).count(); false }); n };
     event_names(scope: Option<&Scope>, caller_fiber: Option<&IdPath>) -> Vec<String> => |s| { let mut names = Vec::new(); s.visit_buckets(|name, es| { if es.iter().any(|h| h.is_eligible(scope) && h.visible_to(caller_fiber)) { names.push(name.to_owned()); } false }); names.sort_unstable(); names.dedup(); names };
-    merged_entries_hashed_for(name_hash: u64, name: &str, sync_only: bool) -> Option<Arc<[Arc<HookEntry>]>> => |s| match s.shard_hashed(name_hash).load_topic_snap(name) { Some(snap) => snap.load_wild_merged(name, &s.wildcards, sync_only).or_else(|| (!snap.entries.is_empty()).then(|| Arc::clone(&snap.entries))), None => s.wildcards.has_any_for(sync_only).then(|| s.wildcards.lookup_resolved(name_hash, name, sync_only, |h| h.cloned())).flatten() };
+    merged_entries_hashed_for(name_hash: u64, name: &str, sync_only: bool) -> Option<Arc<[Arc<HookEntry>]>> => |s| match s.shard_hashed(name_hash).load_topic_snap(name) { Some(snap) => snap.load_wild_merged(name, &s.wildcards, sync_only).or_else(|| (!snap.entries.is_empty()).then(|| Arc::clone(&snap.entries))), None => s.wildcards.has_any_for(sync_only).then(|| s.wildcards.lookup_resolved(name_hash, name, sync_only, |h| h.map(|c| Arc::clone(&c.entries)))).flatten() };
     run_traced_sync_with[E: EventKey, A](expected: EventListenerKind, scope: &Scope, arg: &mut A, payload_ref: impl Fn(&A) -> &E::Payload, dispatch: impl FnMut(&HookEntry, &mut A, &mut EventControl) -> Result<(), CoreError>) -> TraceOutput => |s| { let entries = s.load_sync_entries::<E>(); s.run_sync_entries::<true, E, A>(entries.as_deref(), expected, scope, arg, payload_ref, |_| true, dispatch).1.unwrap_or_else(|| (DispatchReport::empty(E::NAME), Vec::new(), Vec::new())) };
     visit_named(nh: u64, name: &str, sync_only: bool, f: impl FnMut(&[Arc<HookEntry>]) -> bool) -> () => |s| { let mut f = f; if let Some(wk) = Self::parse_wild_name(name) { if s.wildcards.has_any_for(sync_only) && let Some(es) = s.wildcards.bucket(&wk) { f(&es); } } else if !s.shard_hashed(nh).load_topic_snap(name).is_some_and(|sn| f(&sn.entries)) && s.wildcards.has_any_for(sync_only) { s.wildcards.visit_matching(name, |_, _, es| f(es)); } };
     finish_traced_sync(scope: &Scope, emitter: &IdPath, trace: TraceOutput, val: impl FnOnce(&DispatchReport) -> usize) -> Result<usize, Box<AggregateError>> => |s| { let (out, errs): (_, Vec<_>) = (val(&trace.0), trace.0.called.iter().filter_map(|t| t.error.clone()).collect()); let res = if errs.is_empty() { Ok(out) } else { Err(Box::new(AggregateError::new(&trace.0.event, errs))) }; s.record_trace(scope, emitter, trace); res };
@@ -225,10 +242,10 @@ impl EventBus {
   pub(super) fn delta_live(&self, wild_bits: u8, add: bool) {
     _ = if add { self.live_hooks.fetch_add(1, Ordering::AcqRel) } else { self.live_hooks.fetch_sub(1, Ordering::AcqRel) };
     if (wild_bits & 1) != 0 {
-      self.delta_wild_count(0, WILD_ACTIVE_BIT, add);
+      self.delta_wild_count(0, add);
     }
     if (wild_bits & 2) != 0 {
-      self.delta_wild_count(1, ASYNC_WILD_ACTIVE_BIT, add);
+      self.delta_wild_count(1, add);
     }
   }
   pub(super) fn cleanup_once(&self, fired: &[Arc<HookEntry>]) {
@@ -268,7 +285,7 @@ impl EventBus {
   #[inline]
   pub(super) fn dispatch_wild_or_err<E: EventKey>(h: &HookEntry, payload: &E::Payload, expected: EventListenerKind) -> Result<(), CoreError> {
     match &h.handler {
-      HookHandler::Wildcard(slot) => slot.load().as_deref().map_or(Ok(()), |f| f(&WildcardEvent { name: E::NAME, payload })),
+      HookHandler::Wildcard(slot) => slot.load().as_deref().map_or(Ok(()), |f| catch_sync(E::NAME, || f(&WildcardEvent { name: E::NAME, payload }))),
       _ => Err(mismatch_err::<E>(h, expected, "output")),
     }
   }
@@ -294,15 +311,22 @@ impl EventBus {
   pub(super) fn str_eq_fast(a: &str, b: &str) -> bool {
     (std::ptr::eq(a.as_ptr(), b.as_ptr()) && a.len() == b.len()) || Self::str_eq_cold(a, b)
   }
+  #[inline(always)]
+  fn wild_snap_clean(&self, snap: &HookSnap, wild_sync_only: Option<bool>) -> bool {
+    let Some(sync_only) = wild_sync_only else { return true };
+    !self.wildcards.has_any_for(sync_only) || snap.cold.clean_ep[usize::from(!sync_only)].load(Ordering::Acquire) == self.wildcards.epoch_for(sync_only)
+  }
   #[cold]
   #[inline(never)]
-  pub(super) fn try_fast_snap_miss<Ctx, R>(shard: &EventShard, name: &'static str, flag_mask: u64, ctx: Ctx, on_hit: impl FnOnce(&Arc<HookSnap>, Ctx) -> Result<R, Ctx>) -> Result<Option<R>, Ctx> {
+  pub(super) fn try_fast_snap_miss<Ctx, R>(
+    &self, shard: &EventShard, name: &'static str, flag_mask: u64, wild_sync_only: Option<bool>, ctx: Ctx, on_hit: impl FnOnce(&Arc<HookSnap>, Ctx) -> Result<R, Ctx>,
+  ) -> Result<Option<R>, Ctx> {
     let ver = shard.version.load(Ordering::Acquire);
     if (ver & flag_mask) != 0 {
       return Err(ctx);
     }
     if (ver & SHARD_NONEMPTY_BIT) == 0 {
-      return Ok(None);
+      return if wild_sync_only.is_some_and(|s| self.wildcards.has_any_for(s)) { Err(ctx) } else { Ok(None) };
     }
     let guard = shard.snap.load();
     match &**guard {
@@ -310,13 +334,24 @@ impl EventBus {
         if shard.pending_inserts.load(Ordering::Acquire) {
           return Err(ctx);
         }
-        ((ver & ALL_FLAG_BITS) == 0 && single.fast.is_some()).then(|| shard.repopulate_fast_single(single));
+        ((ver & ALL_FLAG_BITS) == 0 && single.fast.is_some()).then(|| shard.repopulate_fast_snap());
+        if !self.wild_snap_clean(single, wild_sync_only) {
+          return Err(ctx);
+        }
         return on_hit(single, ctx).map(Some);
       }
       ShardSnap::Map(map) => match map.get(name) {
         Some(slot) if !slot.dirty.load(Ordering::Acquire) => {
           return match slot.snap.load().as_ref() {
-            Some(h) => on_hit(h, ctx).map(Some),
+            Some(h) => {
+              if (ver & ALL_FLAG_BITS) == 0 && !shard.pending_inserts.load(Ordering::Acquire) {
+                shard.repopulate_fast_snap();
+              }
+              if !self.wild_snap_clean(h, wild_sync_only) {
+                return Err(ctx);
+              }
+              on_hit(h, ctx).map(Some)
+            }
             None => Err(ctx),
           };
         }
@@ -329,22 +364,22 @@ impl EventBus {
     if !shard.pending_inserts.load(Ordering::Acquire) {
       drop(guard);
       if shard.version.load(Ordering::Acquire) == ver {
-        return Ok(None);
+        return if wild_sync_only.is_some_and(|s| self.wildcards.has_any_for(s)) { Err(ctx) } else { Ok(None) };
       }
     }
     Err(ctx)
   }
   #[cold]
   #[inline(never)]
+  #[allow(clippy::too_many_arguments)]
   fn try_fast_snap_tls_miss<Ctx, R>(
-    &self, tls: &EventTlsState, shard_idx: usize, name: &'static str, flag_mask: u64, ctx: Ctx, on_hit: impl FnOnce(&Arc<HookSnap>, Ctx) -> Result<R, Ctx>,
+    &self, tls: &EventTlsState, shard_idx: usize, name_hash: u64, name: &'static str, flag_mask: u64, wild_sync_only: Option<bool>, ctx: Ctx,
+    on_hit: impl FnOnce(&Arc<HookSnap>, Ctx) -> Result<R, Ctx>,
   ) -> Result<Option<R>, Ctx> {
     let shard = &self.shards[shard_idx];
     let ver1 = shard.version.load(Ordering::Acquire);
-    let fs_guard = shard.fast_single.load();
-    if let Some(fs) = fs_guard.as_ref()
-      && Self::str_eq_fast(fs.snap.topic, name)
-    {
+    let fs_guard = shard.fast_snap.load();
+    if let Some(fs) = fs_guard.as_ref().and_then(|s| s.lookup(name_hash, name)) {
       if (ver1 & flag_mask) == 0 && shard.version.load(Ordering::Acquire) == ver1 {
         let slot = &tls.slots[event_tls_idx(self.id, shard_idx)];
         slot.bus_and_shard.set((self.id << 6) | (shard_idx as u64));
@@ -353,14 +388,19 @@ impl EventBus {
         slot.topic.set(fs.snap.topic);
         slot.weak.set(Some(fs.weak_lease(tls.lease_shard())));
       }
+      if !self.wild_snap_clean(&fs.snap, wild_sync_only) {
+        return Err(ctx);
+      }
       return on_hit(&fs.snap, ctx).map(Some);
     }
     drop(fs_guard);
-    Self::try_fast_snap_miss(shard, name, flag_mask, ctx, on_hit)
+    self.try_fast_snap_miss(shard, name, flag_mask, wild_sync_only, ctx, on_hit)
   }
   #[inline(always)]
+  #[allow(clippy::too_many_arguments)]
   pub(super) fn try_fast_snap_tls<Ctx, R>(
-    &self, tls: &EventTlsState, shard_idx: usize, name: &'static str, flag_mask: u64, ctx: Ctx, on_hit: impl FnOnce(&Arc<HookSnap>, Ctx) -> Result<R, Ctx>,
+    &self, tls: &EventTlsState, shard_idx: usize, name_hash: u64, name: &'static str, flag_mask: u64, wild_sync_only: Option<bool>, ctx: Ctx,
+    on_hit: impl FnOnce(&Arc<HookSnap>, Ctx) -> Result<R, Ctx>,
   ) -> Result<Option<R>, Ctx> {
     let shard = &self.shards[shard_idx];
     let ver = shard.version.load(Ordering::Acquire);
@@ -371,7 +411,10 @@ impl EventBus {
         let w = slot.weak.take();
         if let Some(lease) = w.as_ref().and_then(Weak::upgrade) {
           slot.weak.set(w);
-          return on_hit(&lease.0, ctx).map(Some);
+          if self.wild_snap_clean(&lease.0, wild_sync_only) {
+            return on_hit(&lease.0, ctx).map(Some);
+          }
+          return Err(ctx);
         }
         slot.bus_and_shard.set(0);
       } else if slot.drop_gen.get() != EVENT_TLS_DROP_GEN.load(Ordering::Relaxed) {
@@ -379,33 +422,31 @@ impl EventBus {
         slot.bus_and_shard.set(0);
       }
     }
-    self.try_fast_snap_tls_miss(tls, shard_idx, name, flag_mask, ctx, on_hit)
+    self.try_fast_snap_tls_miss(tls, shard_idx, name_hash, name, flag_mask, wild_sync_only, ctx, on_hit)
   }
   #[inline(always)]
-  pub(super) fn try_fast_snap<Ctx, R>(&self, shard: &EventShard, name: &'static str, flag_mask: u64, ctx: Ctx, on_hit: impl FnOnce(&Arc<HookSnap>, Ctx) -> Result<R, Ctx>) -> Result<Option<R>, Ctx> {
-    let fs_guard = shard.fast_single.load();
-    if let Some(fs) = fs_guard.as_ref()
-      && Self::str_eq_fast(fs.snap.topic, name)
+  #[allow(clippy::too_many_arguments)]
+  pub(super) fn try_fast_snap<Ctx, R>(
+    &self, shard: &EventShard, name_hash: u64, name: &'static str, flag_mask: u64, wild_sync_only: Option<bool>, ctx: Ctx, on_hit: impl FnOnce(&Arc<HookSnap>, Ctx) -> Result<R, Ctx>,
+  ) -> Result<Option<R>, Ctx> {
+    let fs_guard = shard.fast_snap.load();
+    if let Some(fs) = fs_guard.as_ref().and_then(|s| s.lookup(name_hash, name))
       && (shard.version.load(Ordering::Acquire) & flag_mask) == 0
     {
+      if !self.wild_snap_clean(&fs.snap, wild_sync_only) {
+        return Err(ctx);
+      }
       return on_hit(&fs.snap, ctx).map(Some);
     }
     drop(fs_guard);
-    Self::try_fast_snap_miss(shard, name, flag_mask, ctx, on_hit)
+    self.try_fast_snap_miss(shard, name, flag_mask, wild_sync_only, ctx, on_hit)
   }
   #[inline(always)]
-  pub(super) fn delta_wild_count(&self, idx: usize, bit: u64, add: bool) {
-    let (count, lock_mu) = (&self.wildcards.counts[idx], &self.wildcards.locks[idx]);
-    let fast =
-      if add { count.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then_some(n + 1)) } else { count.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 1).then_some(n - 1)) };
-    if fast.is_err() {
-      let _lk = lock(lock_mu);
-      if add {
-        (count.load(Ordering::Acquire) == 0).then(|| self.set_shards_bit(bit, true));
-        count.fetch_add(1, Ordering::AcqRel);
-      } else if count.fetch_sub(1, Ordering::AcqRel) == 1 {
-        self.set_shards_bit(bit, false);
-      }
+  pub(super) fn delta_wild_count(&self, idx: usize, add: bool) {
+    if add {
+      self.wildcards.counts[idx].fetch_add(1, Ordering::AcqRel);
+    } else {
+      self.wildcards.counts[idx].fetch_sub(1, Ordering::AcqRel);
     }
   }
   pub(crate) fn dispose_hook(&self, entry: &HookEntry) -> bool {
@@ -615,9 +656,89 @@ impl EventBus {
     }
     errs.map_or(Ok(len.wrapping_sub(skipped)), |e| Err(Self::make_agg_err(name, *e)))
   }
+  #[inline]
+  pub(super) fn run_packed_wild_sync<E: EventKey<Mode = SyncMode>>(entries: &[Arc<HookEntry>], fast: &WildSyncFast, scope: &Scope, payload: &E::Payload) -> Result<usize, Box<AggregateError>> {
+    let is_err_rep = TypeId::of::<E::Payload>() == TypeId::of::<FiberErrorReport>();
+    let target_scope = scope.0.as_slice();
+    let len = entries.len();
+    let ev = WildcardEvent { name: E::NAME, payload };
+    let (mut next_i, mut skipped, mut errs): (usize, usize, Option<Box<ErrList>>) = (0, 0, None);
+    while next_i < len {
+      let start = next_i;
+      let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        for (off, h) in entries[start..len].iter().enumerate() {
+          let idx = start.wrapping_add(off);
+          next_i = idx.wrapping_add(1);
+          if (!fast.all_unscoped && !scope_tag_matches(fast.scopes[idx], target_scope)) || (is_err_rep && !h.allows_payload(payload)) || !h.is_alive() {
+            skipped = skipped.wrapping_add(1);
+            continue;
+          }
+          if let HookHandler::Wildcard(slot) = &h.handler
+            && let Some(f) = slot.load().as_deref()
+          {
+            if let Err(err) = f(&ev) {
+              Self::push_err(&mut errs, err);
+            }
+          } else {
+            skipped = skipped.wrapping_add(1);
+          }
+        }
+      }));
+      if let Err(p) = res {
+        Self::push_err(&mut errs, CoreError::from_panic(p, E::NAME));
+      }
+    }
+    errs.map_or(Ok(len.wrapping_sub(skipped)), |e| Err(Self::make_agg_err(E::NAME, *e)))
+  }
+  #[inline]
+  pub(super) fn run_packed_merged_sync<E: EventKey<Mode = SyncMode>>(
+    entries: &[Arc<HookEntry>], fast: &MergedSyncFast<E::Payload>, scope: &Scope, payload: &E::Payload,
+  ) -> Result<usize, Box<AggregateError>> {
+    let is_err_rep = TypeId::of::<E::Payload>() == TypeId::of::<FiberErrorReport>();
+    let target_scope = scope.0.as_slice();
+    let len = fast.steps.len().min(entries.len());
+    let ev = WildcardEvent { name: E::NAME, payload };
+    let (mut next_i, mut skipped, mut errs): (usize, usize, Option<Box<ErrList>>) = (0, 0, None);
+    while next_i < len {
+      let start = next_i;
+      let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        for (off, step) in fast.steps[start..len].iter().enumerate() {
+          let idx = start.wrapping_add(off);
+          next_i = idx.wrapping_add(1);
+          if (!fast.all_unscoped && !scope_tag_matches(fast.scopes[idx], target_scope)) || (is_err_rep && !entries[idx].allows_payload(payload)) || !entries[idx].is_alive() {
+            skipped = skipped.wrapping_add(1);
+            continue;
+          }
+          match step {
+            MergedSyncStep::Exact(f) => {
+              if let Some(err) = f(payload) {
+                Self::push_err(&mut errs, err);
+              }
+            }
+            MergedSyncStep::Wild => {
+              if let HookHandler::Wildcard(slot) = &entries[idx].handler
+                && let Some(f) = slot.load().as_deref()
+              {
+                if let Err(err) = f(&ev) {
+                  Self::push_err(&mut errs, err);
+                }
+              } else {
+                skipped = skipped.wrapping_add(1);
+              }
+            }
+          }
+        }
+      }));
+      if let Err(p) = res {
+        Self::push_err(&mut errs, CoreError::from_panic(p, E::NAME));
+      }
+    }
+    errs.map_or(Ok(len.wrapping_sub(skipped)), |e| Err(Self::make_agg_err(E::NAME, *e)))
+  }
   #[inline(always)]
   pub(super) fn emit_sync_core<E: EventKey, D: SyncDispatch<E>>(&self, ctx: &Context, arg: &mut D::Arg<'_>) -> Result<usize, Box<AggregateError>> {
-    let shard_idx = Self::shard_idx(const { hash_str_const(E::NAME) });
+    let nh = const { hash_str_const(E::NAME) };
+    let shard_idx = Self::shard_idx(nh);
     let shard = &self.shards[shard_idx];
     let scope = &ctx.inner.scope;
     EVENT_TLS.with(|tls| {
@@ -627,7 +748,9 @@ impl EventBus {
       }
       tls.depth.set(prev.wrapping_add(1));
       let _reset = ResetDepth(&tls.depth, prev);
-      match self.try_fast_snap_tls(tls, shard_idx, E::NAME, FLAG_BITS, (), |snap, ()| Ok(D::run_fast(shard, snap, scope, arg).unwrap_or_else(|| D::run_entries(self, &snap.entries, scope, arg)))) {
+      match self.try_fast_snap_tls(tls, shard_idx, nh, E::NAME, FLAG_BITS, Some(true), (), |snap, ()| {
+        Ok(D::run_fast(shard, snap, scope, arg).unwrap_or_else(|| D::run_entries(self, &snap.entries, scope, arg)))
+      }) {
         Ok(Some(res)) => res,
         Ok(None) => Ok(0),
         Err(()) => self.emit_sync_miss::<E, D>(shard, ctx, arg),
@@ -638,7 +761,7 @@ impl EventBus {
   #[inline(never)]
   fn emit_sync_miss_fast<E: EventKey, D: SyncDispatch<E>>(&self, shard: &EventShard, ctx: &Context, arg: &mut D::Arg<'_>) -> Result<usize, Box<AggregateError>> {
     let scope = &ctx.inner.scope;
-    match Self::try_fast_snap_miss(shard, E::NAME, FLAG_BITS, (), |snap, ()| Ok(D::run_fast(shard, snap, scope, arg).unwrap_or_else(|| D::run_entries(self, &snap.entries, scope, arg)))) {
+    match self.try_fast_snap_miss(shard, E::NAME, FLAG_BITS, Some(true), (), |snap, ()| Ok(D::run_fast(shard, snap, scope, arg).unwrap_or_else(|| D::run_entries(self, &snap.entries, scope, arg)))) {
       Ok(Some(res)) => res,
       Ok(None) => Ok(0),
       Err(()) => self.emit_sync_miss::<E, D>(shard, ctx, arg),
@@ -652,9 +775,13 @@ impl EventBus {
       return D::run_traced(self, scope, ctx.fiber().ancestor_ids(), arg);
     }
     let nh = const { hash_str_const(E::NAME) };
-    let wild_active = (shard.version.load(Ordering::Acquire) & WILD_ACTIVE_BIT) != 0 || self.wildcards.counts[0].load(Ordering::Acquire) != 0;
+    let wild_active = self.wildcards.counts[0].load(Ordering::Acquire) != 0;
     if let Some(snap) = shard.load_topic_snap(E::NAME) {
-      if wild_active && let Some(res) = snap.with_wild_merged(E::NAME, &self.wildcards, true, |merged| merged.map(|m| D::run_entries(self, m, scope, arg))) {
+      if wild_active
+        && let Some(res) = snap.with_wild_merged_sync(E::NAME, &self.wildcards, |wc| {
+          wc.map(|w| D::run_merged_fast(self, w, scope, arg).unwrap_or_else(|| w.sync_entries.as_deref().map_or(Ok(0), |m| D::run_entries(self, m, scope, arg))))
+        })
+      {
         return res;
       }
       return D::run_fast(shard, &snap, scope, arg).unwrap_or_else(|| D::run_entries(self, &snap.entries, scope, arg));
@@ -662,31 +789,52 @@ impl EventBus {
     if !wild_active {
       return Ok(0);
     }
-    self.wildcards.lookup_resolved(nh, E::NAME, true, |matched| matched.map_or(Ok(0), |es| D::run_entries(self, es, scope, arg)))
+    self
+      .wildcards
+      .lookup_resolved(nh, E::NAME, true, |matched| matched.map_or(Ok(0), |cached| D::run_wild_fast(self, cached, scope, arg).unwrap_or_else(|| D::run_entries(self, &cached.entries, scope, arg))))
   }
   #[cold]
   #[inline(never)]
   fn emit_sync_tls_miss<E: EventKey<Mode = SyncMode>>(&self, c: &EventTlsState, shard: &EventShard, ctx: &Context, mut payload: &E::Payload) -> Result<usize, Box<AggregateError>> {
-    let fs_guard = shard.fast_single.load();
-    if let Some(fs) = fs_guard.as_ref()
-      && Self::str_eq_fast(fs.snap.topic, E::NAME)
-    {
+    let nh = const { hash_str_const(E::NAME) };
+    let fs_guard = shard.fast_snap.load();
+    if let Some(fs) = fs_guard.as_ref().and_then(|s| s.lookup(nh, E::NAME)) {
       let snap = &fs.snap;
-      if TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() && snap.all_unscoped() {
-        let ver = shard.version.load(Ordering::Acquire);
-        if (ver & FLAG_BITS) == 0
+      let ver = shard.version.load(Ordering::Acquire);
+      if (ver & FLAG_BITS) == 0 {
+        let wild_active = self.wildcards.counts[0].load(Ordering::Acquire) != 0;
+        let wild_ep = if !wild_active {
+          0
+        } else {
+          let ep = self.wildcards.epoch_for(true);
+          if snap.cold.clean_ep[0].load(Ordering::Acquire) != ep {
+            let scope = &ctx.inner.scope;
+            if let Some(res) = snap.with_wild_merged_sync(E::NAME, &self.wildcards, |wc| {
+              wc.map(|w| {
+                <SyncModeDispatch as SyncDispatch<E>>::run_merged_fast(self, w, scope, &mut payload)
+                  .unwrap_or_else(|| w.sync_entries.as_deref().map_or(Ok(0), |m| <SyncModeDispatch as SyncDispatch<E>>::run_entries(self, m, scope, &mut payload)))
+              })
+            }) {
+              return res;
+            }
+          }
+          ep
+        };
+        if TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>()
+          && snap.all_unscoped()
           && let Some(weak) = snap.sync_lease_weak::<E::Payload>(c.lease_shard())
         {
-          let sl = &c.sync_slots[evt_tls_idx(self.id, const { hash_str_const(E::NAME) })];
+          let sl = &c.sync_slots[evt_tls_idx(self.id, nh)];
           sl.bus_id.set(self.id);
           sl.ver.set(ver);
+          sl.wild_ep.set(wild_ep);
           sl.tid.set(TypeId::of::<E>());
           sl.weak.replace(Some(weak));
         }
+        let scope = &ctx.inner.scope;
+        return <SyncModeDispatch as SyncDispatch<E>>::run_fast(shard, snap, scope, &mut payload)
+          .unwrap_or_else(|| <SyncModeDispatch as SyncDispatch<E>>::run_entries(self, &snap.entries, scope, &mut payload));
       }
-      let scope = &ctx.inner.scope;
-      return <SyncModeDispatch as SyncDispatch<E>>::run_fast(shard, snap, scope, &mut payload)
-        .unwrap_or_else(|| <SyncModeDispatch as SyncDispatch<E>>::run_entries(self, &snap.entries, scope, &mut payload));
     }
     drop(fs_guard);
     self.emit_sync_miss_fast::<E, SyncModeDispatch>(shard, ctx, &mut payload)
@@ -697,8 +845,12 @@ impl EventBus {
       let nh = const { hash_str_const(E::NAME) };
       let shard = self.shard_hashed(nh);
       let sl = &c.sync_slots[evt_tls_idx(self.id, nh)];
-      let upgraded =
-        if sl.bus_id.get() == self.id && sl.tid.get() == TypeId::of::<E>() && shard.version.load(Ordering::Acquire) == sl.ver.get() { sl.weak.borrow().as_ref().and_then(Weak::upgrade) } else { None };
+      let wild_ok = self.wildcards.counts[0].load(Ordering::Acquire) == 0 || sl.wild_ep.get() == self.wildcards.epoch_for(true);
+      let upgraded = if wild_ok && sl.bus_id.get() == self.id && sl.tid.get() == TypeId::of::<E>() && shard.version.load(Ordering::Acquire) == sl.ver.get() {
+        sl.weak.borrow().as_ref().and_then(Weak::upgrade)
+      } else {
+        None
+      };
       if let Some(Ok(lease)) = upgraded.map(|a| a.downcast::<crate::context::PaddedLease<TypedFastSync<E::Payload>>>())
         && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == lease.0.dispose_epoch
       {
@@ -760,7 +912,7 @@ impl EventBus {
         continue;
       }
       if let Some(p_ref) = cur.as_ref() {
-        if !acc.claim_or_skip::<TRACED, E::Payload>(h, p_ref, &mut guard.1) {
+        if !acc.claim_capped_or_skip::<TRACED>(h, &mut guard.1) {
           continue;
         }
         let t = acc.enter::<TRACED>(h);
@@ -807,19 +959,20 @@ impl EventBus {
     if let FastFut::Slow(f) = st { f.as_mut().poll(cx) } else { Poll::Pending }
   }
   #[inline(always)]
-  pub(super) fn drive_fast_fut<'a, const FLAG_MASK: u64, E: EventKey, In: 'a, Out: 'a, Step: 'a, Pend: 'a>(
+  pub(super) fn drive_fast_fut<'a, const FLAG_MASK: u64, const WILD_SYNC_ONLY: bool, E: EventKey, In: 'a, Out: 'a, Step: 'a, Pend: 'a>(
     ctx: &'a Context, input: In, mut on_empty: impl FnMut(Option<In>) -> Out + 'a,
     mut try_fast: impl FnMut(&'a Context, &'a EventShard, &mut TaskContext<'_>, &Arc<HookSnap>, &mut Option<In>) -> Option<Result<Out, Box<Pend>>> + 'a,
     mut poll_step: impl FnMut(&mut Pend, &mut TaskContext<'_>) -> Poll<Step> + 'a,
     mut resume: impl FnMut(&'a Context, &'a EventShard, &mut Pend, Step, &mut TaskContext<'_>) -> Result<Out, Box<Pend>> + 'a, mut make_slow: impl FnMut(&'a Context, In) -> BoxFuture<'a, Out> + 'a,
   ) -> impl Future<Output = Out> + 'a {
     let (bus, mut st): (_, FastFut<'a, In, Out, Box<Pend>>) = (&ctx.inner.root.events, FastFut::Start(Some(input)));
-    let shard_idx = Self::shard_idx(const { hash_str_const(E::NAME) });
+    let nh = const { hash_str_const(E::NAME) };
+    let shard_idx = Self::shard_idx(nh);
     let shard = &bus.shards[shard_idx];
     std::future::poll_fn(move |cx| match &mut st {
       FastFut::Start(slot) => {
         let mut inp = slot.take();
-        let hit = EVENT_TLS.with(|tls| bus.try_fast_snap_tls(tls, shard_idx, E::NAME, FLAG_MASK, (), |snap, ()| try_fast(ctx, shard, cx, snap, &mut inp).ok_or(())).ok());
+        let hit = EVENT_TLS.with(|tls| bus.try_fast_snap_tls(tls, shard_idx, nh, E::NAME, FLAG_MASK, Some(WILD_SYNC_ONLY), (), |snap, ()| try_fast(ctx, shard, cx, snap, &mut inp).ok_or(())).ok());
         match hit {
           Some(None) => Poll::Ready(on_empty(inp)),
           Some(Some(Ok(done))) => Poll::Ready(done),
@@ -859,7 +1012,7 @@ impl EventBus {
   }
   #[inline(always)]
   pub(super) fn emit_mut_async_in_scope<'a, E: EventKey<Mode = MutAsyncMode>>(ctx: &'a Context, payload: E::Payload) -> impl Future<Output = Result<(E::Payload, bool), CoreError>> + 'a {
-    Self::drive_fast_fut::<FLAG_BITS, E, _, _, _, _>(
+    Self::drive_fast_fut::<FLAG_BITS, true, E, _, _, _, _>(
       ctx,
       payload,
       |inp| inp.map_or_else(|| Err(CoreError::custom(format!("event \"{}\" payload missing", E::NAME))), |p| Ok((p, false))),
@@ -940,7 +1093,7 @@ impl EventBus {
   }
   #[inline(always)]
   pub(super) fn emit_async_seq<'a, E: EventKey<Mode = AsyncMode>>(ctx: &'a Context, payload: Arc<E::Payload>) -> impl Future<Output = Result<(), AggregateError>> + 'a {
-    Self::drive_fast_fut::<ALL_FLAG_BITS, E, _, _, _, _>(
+    Self::drive_fast_fut::<ALL_FLAG_BITS, false, E, _, _, _, _>(
       ctx,
       payload,
       |_| Ok(()),

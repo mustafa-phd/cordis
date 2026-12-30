@@ -28,11 +28,9 @@ use std::{
 };
 
 pub(super) const EVENT_SHARDS: usize = 64;
-pub(super) const WILD_ACTIVE_BIT: u64 = 1 << 63;
 pub(super) const TRACE_ACTIVE_BIT: u64 = 1 << 62;
-pub(super) const ASYNC_WILD_ACTIVE_BIT: u64 = 1 << 61;
-pub(super) const FLAG_BITS: u64 = WILD_ACTIVE_BIT | TRACE_ACTIVE_BIT;
-pub(super) const ALL_FLAG_BITS: u64 = FLAG_BITS | ASYNC_WILD_ACTIVE_BIT;
+pub(super) const FLAG_BITS: u64 = TRACE_ACTIVE_BIT;
+pub(super) const ALL_FLAG_BITS: u64 = TRACE_ACTIVE_BIT;
 pub(super) const SHARD_NONEMPTY_BIT: u64 = 1;
 pub(super) const VERSION_MASK: u64 = !(ALL_FLAG_BITS | SHARD_NONEMPTY_BIT);
 pub(super) const UNSCOPED_BIT: u64 = 1 << 63;
@@ -69,12 +67,13 @@ pub(super) const EVT_TLS_SLOTS: usize = 64;
 pub(super) struct EvtTlsSlot {
   pub(super) bus_id: Cell<u64>,
   pub(super) ver: Cell<u64>,
+  pub(super) wild_ep: Cell<u64>,
   pub(super) tid: Cell<std::any::TypeId>,
   pub(super) weak: std::cell::RefCell<Option<Weak<dyn Any + Send + Sync>>>,
 }
 impl EvtTlsSlot {
   const fn empty() -> Self {
-    Self { bus_id: Cell::new(0), ver: Cell::new(0), tid: Cell::new(std::any::TypeId::of::<()>()), weak: std::cell::RefCell::new(None) }
+    Self { bus_id: Cell::new(0), ver: Cell::new(0), wild_ep: Cell::new(0), tid: Cell::new(std::any::TypeId::of::<()>()), weak: std::cell::RefCell::new(None) }
   }
 }
 #[inline(always)]

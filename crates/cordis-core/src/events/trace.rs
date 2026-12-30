@@ -42,7 +42,7 @@ impl<'a> TraceAcc<'a> {
   );
   impl_ctx_fwd!(priv_mut:
     check_skip[const TRACED: bool, P: 'static](h: &HookEntry, payload: &P, override_skip: Option<SkipReason>) -> bool => |s| h.check_eligible_for(s.scope, payload).err().or(override_skip).is_none_or(|r| (s.skip::<TRACED>(h, r), false).1);
-    claim_or_skip[const TRACED: bool, P: 'static](h: &Arc<HookEntry>, payload: &P, fired: &mut Vec<Arc<HookEntry>>) -> bool => |s| h.claim_traced(s.bus, fired, s.scope, payload).map_or_else(|r| (s.skip::<TRACED>(h, r), false).1, |()| true);
+    claim_capped_or_skip[const TRACED: bool](h: &Arc<HookEntry>, fired: &mut Vec<Arc<HookEntry>>) -> bool => |s| h.claim_capped(s.bus, fired).map_or_else(|r| (s.skip::<TRACED>(h, r), false).1, |()| true);
     push_called(tr: ListenerTrace, fp: IdPath) -> () => |s| { s.called.push(tr); s.called_fibers.push(fp); };
     push_skipped(sk: SkippedListener, fp: IdPath) -> () => |s| { s.skipped.push(sk); s.skipped_fibers.push(fp); };
     skip[const TRACED: bool](h: &HookEntry, reason: SkipReason) -> () => |s| { TRACED.then(|| s.push_skipped(h.to_skipped(s.event, reason), h.clone_fiber_path())); };
@@ -96,7 +96,7 @@ impl<'a> TraceAcc<'a> {
       errors.push(msg);
       return false;
     }
-    self.claim_or_skip::<TRACED, E::Payload>(h, payload, once_list)
+    self.claim_capped_or_skip::<TRACED>(h, once_list)
   }
   pub(super) fn bail_prepare<'h, const TRACED: bool, E: EventKey, T: 'static, R>(
     &mut self, h: &'h Arc<HookEntry>, payload: &E::Payload, fired: &mut Vec<Arc<HookEntry>>, expected: EventListenerKind, out: &mut Result<Option<R>, crate::utils::CoreError>, prior_err: &mut bool,
@@ -111,7 +111,7 @@ impl<'a> TraceAcc<'a> {
       (*out, *prior_err) = (Err(err), true);
       return None;
     };
-    self.claim_or_skip::<TRACED, E::Payload>(h, payload, fired).then(|| (f, self.enter::<TRACED>(h)))
+    self.claim_capped_or_skip::<TRACED>(h, fired).then(|| (f, self.enter::<TRACED>(h)))
   }
 }
 

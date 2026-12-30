@@ -78,6 +78,7 @@ pub(super) struct ContextInner {
   pub(super) root: Arc<RootState>,
   pub(super) fiber: Fiber,
   pub(super) is_root_fiber: bool,
+  pub(super) is_derived_root: bool,
   pub(super) is_root_admin: bool,
   pub(super) generation: u64,
   pub(super) scope: Scope,
@@ -93,6 +94,7 @@ impl ContextInner {
     if self.fiber.is_root() {
       self.fiber = Fiber::new_derived_root(Arc::clone(&self.root), &self.fiber);
       self.is_root_fiber = false;
+      self.is_derived_root = true;
       self.generation = 1;
     }
   }
@@ -150,10 +152,10 @@ impl Context {
     RootHandle::new().into_context()
   }
   pub(super) fn root_with_fiber(root: Arc<RootState>, fiber: Fiber, is_root_admin: bool) -> Self {
-    let is_root = fiber.is_root();
+    let (is_root, is_derived_root) = (fiber.is_root(), fiber.is_derived_root());
     let (generation, scope, scoped_instances, isolate_id, isolate_named, intercepts, meta) = (1, Scope::default(), None, 0, SmallArcMap::Empty, SmallArcMap::Empty, SmallArcMap::Empty);
     Self {
-      inner: Arc::new(ContextInner { root, fiber, is_root_fiber: is_root, is_root_admin, generation, scope, scoped_instances, isolate_id, isolate_named, intercepts, meta }),
+      inner: Arc::new(ContextInner { root, fiber, is_root_fiber: is_root, is_derived_root, is_root_admin, generation, scope, scoped_instances, isolate_id, isolate_named, intercepts, meta }),
       leases: Some(Arc::new(OnceLock::new())),
     }
   }
@@ -186,6 +188,12 @@ impl Context {
     Self { inner: Arc::new(i), leases: None }
   }
   #[inline]
+  fn map_inner_leased(&self, f: impl FnOnce(&mut ContextInner)) -> Self {
+    let mut i = (*self.inner).clone();
+    f(&mut i);
+    Self { inner: Arc::new(i), leases: Some(Arc::new(OnceLock::new())) }
+  }
+  #[inline]
   pub(super) fn set_child_fiber(&self, fiber: Fiber, generation: u64) -> Self {
     let s = &*self.inner;
     Self {
@@ -193,6 +201,7 @@ impl Context {
         root: Arc::clone(&s.root),
         fiber,
         is_root_fiber: false,
+        is_derived_root: false,
         is_root_admin: false,
         generation,
         scope: s.scope.clone(),
@@ -235,7 +244,7 @@ impl Context {
     self.inner.generation
   }
   pub fn with_child_scope(&self) -> Context {
-    self.map_inner(|i| {
+    self.map_inner_leased(|i| {
       i.drop_root_admin();
       i.scope = i.scope.child();
       i.scoped_instances = Some(Arc::new(ScopeStore::new()));
@@ -264,10 +273,10 @@ impl Context {
     })
   }
   pub fn isolate<S: Service>(&self, realm: Option<RealmId>) -> Context {
-    self.map_inner(|i| i.push_isolate(Cow::Borrowed(S::NAME), realm))
+    self.map_inner_leased(|i| i.push_isolate(Cow::Borrowed(S::NAME), realm))
   }
   pub fn isolate_named(&self, name: impl Into<String>, realm: Option<RealmId>) -> Context {
-    self.map_inner(|i| i.push_isolate(Cow::Owned(name.into()), realm))
+    self.map_inner_leased(|i| i.push_isolate(Cow::Owned(name.into()), realm))
   }
   pub fn intercept<S: Service>(&self, metadata: S::Metadata) -> Context {
     self.map_inner(|i| i.push_intercept(Cow::Borrowed(S::NAME), Arc::new(metadata)))
@@ -286,7 +295,7 @@ impl Context {
     if it.peek().is_none() && !self.inner.is_root_admin && !self.inner.fiber.is_root() {
       return self.clone();
     }
-    self.map_inner(|i| {
+    self.map_inner_leased(|i| {
       i.drop_root_admin();
       it.for_each(|(n, r)| i.push_isolate(Cow::Owned(n.into()), r));
     })

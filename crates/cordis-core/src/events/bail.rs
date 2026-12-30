@@ -92,8 +92,9 @@ impl Context {
       return (Err(CoreError::custom(SyncDepthGuard::depth_err(E::NAME))), None);
     };
     let bus = &self.inner.root.events;
-    let shard = bus.shard_hashed(const { hash_str_const(E::NAME) });
-    if !TRACED && let Ok(opt) = bus.try_fast_snap(shard, E::NAME, TRACE_ACTIVE_BIT, (), |snap, ()| Ok(self.run_bail_sync_entries::<false, E, R>(&snap.entries, payload).0)) {
+    let nh = const { hash_str_const(E::NAME) };
+    let shard = bus.shard_hashed(nh);
+    if !TRACED && let Ok(opt) = bus.try_fast_snap(shard, nh, E::NAME, TRACE_ACTIVE_BIT, None, (), |snap, ()| Ok(self.run_bail_sync_entries::<false, E, R>(&snap.entries, payload).0)) {
       return (opt.unwrap_or(Ok(None)), None);
     }
     shard.load_topic_snap(E::NAME).map_or((Ok(None), None), |s| self.run_bail_sync_entries::<TRACED, E, R>(&s.entries, payload))

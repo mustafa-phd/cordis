@@ -1,8 +1,9 @@
-use super::disposable::{DEFAULT_TIMEOUT, Disposable, DisposerFn, EffectEntry, EffectOutput, InternalDisposer, NEXT_FIBER_ID, ROOT_NAME, UpdateHookFn, timeout_err_for};
+use super::disposable::{DEFAULT_TIMEOUT, Disposable, DisposerFn, EffectEntry, EffectOutput, InternalDisposer, NEXT_FIBER_ID, UpdateHookFn, timeout_err_for};
 use crate::{
   component::ComponentRuntime,
   context::{Context, RootState},
   events::{EventBus, HookEntry},
+  inspect::{DependencyEdge, FiberInfo},
   reflect::{Inject, RealmId, declared_provisions, empty_inject},
   service::{BindingChain, BindingChainIds, ServiceBinding},
   utils::{AbortSignal, AnyArc, CoreError, Deadline, EffectLabel, IdPath, RealmMap, catch_sync, chain::Chain, lock::read, start_deadline, unit_arc},
@@ -310,17 +311,14 @@ impl Fiber {
     &self.inner.ancestor_ids
   }
   pub fn name(&self) -> String {
-    self.name_arc().to_string()
-  }
-  pub(crate) fn name_arc(&self) -> Arc<str> {
-    if self.inner.is_root { Arc::clone(&ROOT_NAME) } else { read(&self.inner.data).runtime.as_deref().and_then(|r| r.name.clone()).unwrap_or_else(|| Arc::from(format!("fiber#{}", self.inner.id))) }
+    if self.inner.is_root { "root".to_owned() } else { read(&self.inner.data).runtime.as_deref().and_then(|r| r.name.as_deref()).map_or_else(|| format!("fiber#{}", self.inner.id), str::to_owned) }
   }
   #[inline]
   pub(crate) fn explicit_name(&self) -> Option<Arc<str>> {
     if self.inner.is_root || !self.inner.has_explicit_name.load(Ordering::Acquire) {
       return None;
     }
-    read(&self.inner.data).runtime.as_deref().and_then(|r| r.name.clone())
+    read(&self.inner.data).runtime.as_deref().and_then(|r| r.name.as_ref().map(EffectLabel::to_arc))
   }
   pub fn parent(&self) -> Option<Fiber> {
     self.inner.parent.as_ref().map(|p| p.fiber().clone())
@@ -428,7 +426,7 @@ impl Fiber {
   pub(crate) fn validate_provide_snapshot(&self, name: &str, realm: RealmId) -> Result<Option<ProvideValidationSnapshot>, CoreError> {
     let d = read(&self.inner.data);
     if d.runtime.as_ref().is_some_and(|rt| !rt.provide.is_empty() && !rt.provide.iter().any(|p| p == name)) {
-      let fiber_name = d.runtime.as_deref().and_then(|r| r.name.clone()).unwrap_or_else(|| Arc::from(format!("fiber#{}", self.inner.id)));
+      let fiber_name = d.runtime.as_deref().and_then(|r| r.name.as_deref()).map_or_else(|| format!("fiber#{}", self.inner.id), str::to_owned);
       return Err(CoreError::custom(format!("component `{fiber_name}` attempted to provide undeclared service `{name}`")));
     }
     let Some(inject) = d.inject.as_ref().filter(|i| i.has_required()).cloned() else {
@@ -477,5 +475,44 @@ impl Fiber {
   #[inline]
   pub(crate) fn bound_dependency_chain(&self, name: &str, realm: RealmId) -> Option<BindingChain> {
     read(&self.inner.data).cold.as_deref()?.dependencies.get(name, realm).cloned()
+  }
+  pub(crate) fn inspect_info(&self) -> (FiberInfo, Vec<DependencyEdge>) {
+    let snapshot = self.snapshot();
+    let (name, inject, mut provisions, bound_deps, ctx) = {
+      let d = read(&self.inner.data);
+      let name = if self.inner.is_root { "root".to_owned() } else { d.runtime.as_deref().and_then(|r| r.name.as_deref()).map_or_else(|| format!("fiber#{}", self.inner.id), str::to_owned) };
+      let mut provs: Vec<String> = d.runtime.as_deref().map_or_else(Vec::new, |r| r.provide.clone());
+      let mut deps = Vec::new();
+      if let Some(c) = d.cold.as_deref() {
+        provs.extend(c.provisions.values().map(|b| b.name.as_ref().to_owned()));
+        for ch in c.dependencies.values() {
+          let first = ch.iter().next().unwrap_or_else(|| ch.terminal());
+          deps.push((first.name.as_ref().to_owned(), first.realm, ch.terminal().ctx.fiber().id()));
+        }
+      }
+      (name, d.inject.clone(), provs, deps, d.ctx.clone())
+    };
+    provisions.sort_unstable();
+    provisions.dedup();
+    let (mut required, mut optional, mut edges) = (Vec::new(), Vec::new(), Vec::new());
+    if let Some(inj) = inject {
+      for req_name in inj.names_by(true) {
+        required.push(req_name.to_owned());
+        let realm = ctx.as_ref().map_or(RealmId::SHARED, |c| c.realm_id(req_name));
+        let provider_fiber_id =
+          bound_deps.iter().find(|(n, r, _)| n == req_name && *r == realm).map(|(_, _, pid)| *pid).or_else(|| self.inner.root.services.resolve_provider_fiber_id(req_name, realm));
+        edges.push(DependencyEdge { consumer_fiber_id: self.inner.id, service_name: req_name.to_owned(), realm, required: true, provider_fiber_id });
+      }
+      for opt_name in inj.names_by(false) {
+        optional.push(opt_name.to_owned());
+        let realm = ctx.as_ref().map_or(RealmId::SHARED, |c| c.realm_id(opt_name));
+        let provider_fiber_id =
+          bound_deps.iter().find(|(n, r, _)| n == opt_name && *r == realm).map(|(_, _, pid)| *pid).or_else(|| self.inner.root.services.resolve_provider_fiber_id(opt_name, realm));
+        edges.push(DependencyEdge { consumer_fiber_id: self.inner.id, service_name: opt_name.to_owned(), realm, required: false, provider_fiber_id });
+      }
+    }
+    required.sort_unstable();
+    optional.sort_unstable();
+    (FiberInfo { id: self.inner.id, name, snapshot, provisions, required, optional }, edges)
   }
 }

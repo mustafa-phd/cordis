@@ -98,10 +98,17 @@ pub(crate) enum EffectLabel {
 }
 impl EffectLabel {
   #[inline(always)]
-  fn as_str(&self) -> &str {
+  pub(crate) fn as_str(&self) -> &str {
     match self {
       Self::Borrowed(s) => s,
       Self::Shared(s) => s,
+    }
+  }
+  #[inline]
+  pub(crate) fn to_arc(&self) -> Arc<str> {
+    match self {
+      Self::Borrowed(s) => Arc::from(*s),
+      Self::Shared(s) => Arc::clone(s),
     }
   }
 }

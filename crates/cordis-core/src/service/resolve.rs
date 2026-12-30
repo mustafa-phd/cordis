@@ -57,8 +57,23 @@ impl ServiceRegistryInner {
         .ok()
         .flatten();
     }
-    let (fiber, (se, ve)) = (ctx.fiber(), ctx.inner.root.adm_epochs(name_hash));
-    let (fid, ep_tag, tls_idx) = (fiber.id(), se ^ ve.rotate_left(32), svc_tls_idx(self.id, name_hash, iso_id));
+    let (fiber, tls_idx) = (ctx.fiber(), svc_tls_idx(self.id, name_hash, iso_id));
+    let fid = fiber.id();
+    if ctx.inner.is_derived_root {
+      return SVC_TLS_CACHE
+        .try_with(|c| {
+          let sl = &c.slots[tls_idx];
+          if sl.iso_id.get() == iso_id && sl.reg_id.get() == self.id && sl.tid.get() == tid && sl.adm_fiber_id.get() == fid && fiber.is_active_or_unloading() {
+            let sf = sl.shard_and_flags.get();
+            return on_hit(sl, (sf as usize) & (SVC_SHARDS - 1), sf, c.lease_shard());
+          }
+          None
+        })
+        .ok()
+        .flatten();
+    }
+    let (se, ve) = ctx.inner.root.adm_epochs(name_hash);
+    let ep_tag = se ^ ve.rotate_left(32);
     SVC_TLS_CACHE
       .try_with(|c| {
         let sl = &c.slots[tls_idx];
@@ -124,9 +139,9 @@ impl ServiceRegistryInner {
       .flatten()
   }
   #[inline(always)]
-  fn with_typed_entry<R>(&self, si: usize, tid: TypeId, realm: RealmId, f: impl FnOnce(&TypedEntry, u64) -> R) -> Option<R> {
+  fn with_typed_entry<const LOAD_VER: bool, R>(&self, si: usize, tid: TypeId, realm: RealmId, f: impl FnOnce(&TypedEntry, u64) -> R) -> Option<R> {
     let slot = &self.by_type[si & (SVC_SHARDS - 1)];
-    let ver = slot.ver.load(Ordering::Acquire);
+    let ver = if LOAD_VER { slot.ver.load(Ordering::Acquire) } else { 0 };
     let sguard = slot.single.load();
     if let Some(e) = sguard.as_deref().filter(|e| e.tid == tid && e.realm == realm) {
       return Some(f(e, ver));
@@ -168,7 +183,7 @@ impl ServiceRegistryInner {
   #[inline(always)]
   fn lookup_typed_bucket_leased<S: Service>(&self, ctx: &Context, si: usize, realm: RealmId, shard: usize) -> Option<Arc<PaddedLease<Arc<S>>>> {
     self
-      .with_typed_entry(si, TypeId::of::<S>(), realm, |e, _| {
+      .with_typed_entry::<false, _>(si, TypeId::of::<S>(), realm, |e, _| {
         (provider_visible_to(e.provider_is_root, &e.provider, ctx) && (!S::HAS_CHECK || e.check.is_none() || e.value.downcast_ref::<S>().is_some_and(|s| s.check(ctx))))
           .then(|| e.lease_for::<S>(shard).map(Arc::clone))
           .flatten()
@@ -235,8 +250,13 @@ impl ServiceRegistryInner {
         if sl.adm_fiber_id.get() != fiber.id() {
           return None;
         }
-        let (se, ve) = ctx.inner.root.adm_epochs(name_hash);
-        if sl.adm_ep_tag.get() == (se ^ ve.rotate_left(32)) && ((sf >> 31) == 0 || fiber.is_active_or_unloading()) {
+        let adm_ok = if ctx.inner.is_derived_root {
+          fiber.is_active_or_unloading()
+        } else {
+          let (se, ve) = ctx.inner.root.adm_epochs(name_hash);
+          sl.adm_ep_tag.get() == (se ^ ve.rotate_left(32)) && ((sf >> 31) == 0 || fiber.is_active_or_unloading())
+        };
+        if adm_ok {
           if !S::HAS_CHECK
             && (sf & SVC_TLS_FAST_WEAK) != 0
             && (sf & SVC_TLS_COMBINED) == 0
@@ -376,15 +396,15 @@ impl ServiceRegistryInner {
   #[inline(always)]
   fn lookup_typed_and_cache(&self, ctx: &Context, si: usize, l: SlotLookup<'_>) -> Option<Option<(AnyArc, Option<ValueCheckFn>)>> {
     let tid = l.2?;
-    self.with_typed_entry(si, tid, l.4, |e, ver| {
+    self.with_typed_entry::<true, _>(si, tid, l.4, |e, ver| {
       if !provider_visible_to(e.provider_is_root, &e.provider, ctx) {
         return None;
       }
-      let always_vis = e.provider_is_root || e.provider.is_ancestor_of(ctx.fiber());
+      let always_vis = e.provider_is_root || (e.provider.is_derived_root() && e.provider.is_ready()) || e.provider.is_ancestor_of(ctx.fiber());
       let fast_weak = (always_vis && e.check.is_none() && self.by_type[si].ver.load(Ordering::Acquire) == ver)
         .then(|| {
           let shard = SVC_TLS_CACHE.try_with(super::registry::SvcTlsCache::lease_shard).unwrap_or(0);
-          let skip_adm = ctx.inner.is_root_fiber || ctx.ptr_eq(&e.provider_ctx) || ctx.fiber().is_derived_root();
+          let skip_adm = ctx.inner.is_root_fiber || ctx.inner.is_derived_root || ctx.ptr_eq(&e.provider_ctx);
           l.3.and_then(|mk| mk(e, shard, ctx)).map(|(w, combined)| (ver, w, if combined { ctx.inner_ptr() } else { 0 }, skip_adm))
         })
         .flatten();
@@ -404,6 +424,13 @@ impl ServiceRegistryInner {
   fn prepare_slot_lookup(ctx: &Context, name: &str, name_hash: u64) -> Result<PreparedSlotLookup, CoreError> {
     if ctx.inner.is_root_fiber {
       return Ok((if ctx.inner.isolate_id == 0 { RealmId::SHARED } else { ctx.realm_id(name) }, (0, 0, 0, false), None));
+    }
+    if ctx.inner.is_derived_root {
+      let fiber = ctx.fiber();
+      if !fiber.is_active_or_unloading() {
+        return Err(CoreError::InactiveContext(name.to_owned()));
+      }
+      return Ok((ctx.realm_id(name), (fiber.id(), 0, 0, true), Some(fiber.clone())));
     }
     let ((realm, iso_ver), (struct_ep, svc_ep)) = (ctx.realm_and_version(name), ctx.inner.root.adm_epochs(name_hash));
     let adm = resolve_admission(ctx, name, realm, iso_ver);

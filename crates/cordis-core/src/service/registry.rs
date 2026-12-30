@@ -6,10 +6,11 @@ use super::{
 use crate::{
   context::{Context, LEASE_SHARDS, PaddedLease},
   fiber::{Disposable, Fiber, WeakFiber},
+  inspect::{ServiceInfo, ServiceKind, ServiceTarget},
   reflect::RealmId,
   utils::{
     AnyArc, CachePadded, CoreError, EffectLabel, FAST_HASH_K, FastMap, HASH_GOLDEN_RATIO, RealmMap, SingleOrMap, hash_seed, hash_str_const,
-    lock::{lock, write},
+    lock::{lock, read, write},
   },
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -78,7 +79,7 @@ impl BindingChain {
     Self { terminal, intermediates: [const { None }; MAX_ALIAS_HOPS], inter_len: 0 }
   }
   #[inline]
-  pub(super) fn terminal(&self) -> &Arc<ServiceBinding> {
+  pub(crate) fn terminal(&self) -> &Arc<ServiceBinding> {
     &self.terminal
   }
   #[inline]
@@ -116,6 +117,24 @@ impl SlotData {
   #[inline(always)]
   pub(super) fn defers_check(&self) -> bool {
     matches!(self, Self::Scoped(_) | Self::AsyncLazy(_) | Self::AsyncTransient(_) | Self::AsyncScoped(_))
+  }
+  pub(super) fn kind(&self) -> ServiceKind {
+    match self {
+      Self::Eager(_) => ServiceKind::Eager,
+      Self::Lazy(_) => ServiceKind::Lazy,
+      Self::Transient(_) => ServiceKind::Transient,
+      Self::Scoped(_) => ServiceKind::Scoped,
+      Self::AsyncLazy(_) => ServiceKind::AsyncLazy,
+      Self::AsyncTransient(_) => ServiceKind::AsyncTransient,
+      Self::AsyncScoped(_) => ServiceKind::AsyncScoped,
+      Self::Alias { .. } => ServiceKind::Alias,
+    }
+  }
+  pub(super) fn alias_target(&self) -> Option<ServiceTarget> {
+    match self {
+      Self::Alias { target, target_realm, .. } => Some(ServiceTarget { name: target.as_ref().to_owned(), realm: *target_realm }),
+      _ => None,
+    }
   }
 }
 pub(super) enum SlotSource {
@@ -597,5 +616,67 @@ impl Context {
       .attach_provider(self, Arc::clone(inner), Arc::clone(&binding), EffectLabel::Shared(Arc::clone(&name)))
       .map(|disp| (fiber.is_ready().then(|| inner.notify_service_change(self, &name, realm)), disp).1)
       .inspect_err(|_| rollback())
+  }
+}
+
+impl ServiceRegistryInner {
+  pub(crate) fn snapshot_services(&self) -> Vec<ServiceInfo> {
+    let mut entries = Vec::new();
+    for shard in &self.by_name {
+      let map = shard.load();
+      for cell in map.values() {
+        if let Some(entry) = cell.load_full() {
+          entries.push(entry);
+        }
+      }
+    }
+    let mut out: Vec<ServiceInfo> = entries
+      .iter()
+      .map(|e| ServiceInfo {
+        name: e.binding.name.as_ref().to_owned(),
+        realm: e.binding.realm,
+        provider_fiber_id: e.provider.id(),
+        kind: e.data.kind(),
+        alias_target: e.data.alias_target(),
+        aliases: Vec::new(),
+        contenders: Vec::new(),
+      })
+      .collect();
+    if self.alias_count.load(Ordering::Acquire) > 0 {
+      let rev = read(&self.reverse_aliases);
+      for info in &mut out {
+        if let Some(bucket) = rev.get(&info.name, info.realm) {
+          info.aliases = bucket.values().map(|a| ServiceTarget { name: a.binding.name.as_ref().to_owned(), realm: a.binding.realm }).collect();
+          info.aliases.sort_unstable();
+          info.aliases.dedup();
+        }
+      }
+    }
+    if self.contender_count.load(Ordering::Acquire) > 0 {
+      let cs = lock(&self.contenders);
+      for info in &mut out {
+        if let Some(bucket) = cs.get(&info.name, info.realm) {
+          info.contenders = bucket.iter().filter(|(_, w)| w.is_alive()).map(|(&id, _)| id).collect();
+          info.contenders.sort_unstable();
+          info.contenders.dedup();
+        }
+      }
+    }
+    out.sort_unstable_by(|a, b| a.name.cmp(&b.name).then_with(|| a.realm.cmp(&b.realm)).then_with(|| a.provider_fiber_id.cmp(&b.provider_fiber_id)));
+    out
+  }
+  pub(crate) fn resolve_provider_fiber_id(&self, name: &str, realm: RealmId) -> Option<u64> {
+    let (mut cur_name, mut cur_hash, mut cur_realm) = (Arc::<str>::from(name), hash_str_const(name), realm);
+    for _ in 0..=MAX_ALIAS_HOPS {
+      let entry = self.by_name[self.shard_idx(cur_hash, cur_realm)].load().get(&cur_name, cur_realm).and_then(|c| c.load_full())?;
+      if !entry.provider.is_ready() {
+        return None;
+      }
+      match &entry.data {
+        SlotData::Alias { target, target_hash, target_realm } => (cur_name, cur_hash, cur_realm) = (Arc::clone(target), *target_hash, *target_realm),
+        _ => return Some(entry.provider.id()),
+      }
+    }
+    None
   }
 }
