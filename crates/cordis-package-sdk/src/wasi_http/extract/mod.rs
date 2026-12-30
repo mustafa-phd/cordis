@@ -460,14 +460,15 @@ macro_rules! impl_handler {
   };
 }
 
-impl_handler!([], t1: T1);
-impl_handler!([t1: T1], t2: T2);
-impl_handler!([t1: T1, t2: T2], t3: T3);
-impl_handler!([t1: T1, t2: T2, t3: T3], t4: T4);
-impl_handler!([t1: T1, t2: T2, t3: T3, t4: T4], t5: T5);
-impl_handler!([t1: T1, t2: T2, t3: T3, t4: T4, t5: T5], t6: T6);
-impl_handler!([t1: T1, t2: T2, t3: T3, t4: T4, t5: T5, t6: T6], t7: T7);
-impl_handler!([t1: T1, t2: T2, t3: T3, t4: T4, t5: T5, t6: T6, t7: T7], t8: T8);
+macro_rules! for_each_arity {
+  ($mac:ident; [$($acc:ident : $A:ident),*];) => {};
+  ($mac:ident; [$($acc:ident : $A:ident),*]; $head:ident : $H:ident $(, $rest:ident : $R:ident)*) => {
+    $mac!([$($acc : $A),*], $head : $H);
+    for_each_arity!($mac; [$($acc : $A,)* $head : $H]; $($rest : $R),*);
+  };
+}
+
+for_each_arity!(impl_handler; []; t1: T1, t2: T2, t3: T3, t4: T4, t5: T5, t6: T6, t7: T7, t8: T8);
 
 /// Adapts a typed [`Handler<T, S>`] into a positional stateful route closure compatible with
 /// [`Router::route_with_state`](super::Router::route_with_state) and its HTTP verb helpers.
@@ -498,11 +499,12 @@ where
 }
 
 macro_rules! impl_streaming_handler {
-  ($($p:ident : $P:ident),+) => {
-    impl<F, S, $($P),+> StreamingHandler<($($P,)+), S> for F
+  ([$($p:ident : $P:ident),*], $last:ident : $L:ident) => {
+    impl<F, S, $($P,)* $L> StreamingHandler<($($P,)* $L,), S> for F
     where
-      F: Fn($($P,)+ StreamingRequest, ResponseWriter) -> Result<(), HttpError> + 'static,
-      $($P: FromRequestParts<S>,)+
+      F: Fn($($P,)* $L, StreamingRequest, ResponseWriter) -> Result<(), HttpError> + 'static,
+      $($P: FromRequestParts<S>,)*
+      $L: FromRequestParts<S>,
     {
       #[inline]
       fn call(&self, req: StreamingRequest, params: RouteParams, writer: ResponseWriter, state: &S) -> Result<(), HttpError> {
@@ -512,22 +514,19 @@ macro_rules! impl_streaming_handler {
             Ok(v) => v,
             Err(rej) => return writer.send(rej.into_response()),
           };
-        )+
+        )*
+        let $last = match $L::from_request_parts(&mut parts, state) {
+          Ok(v) => v,
+          Err(rej) => return writer.send(rej.into_response()),
+        };
         let req = parts.into_request(body);
-        (self)($($p,)+ req, writer)
+        (self)($($p,)* $last, req, writer)
       }
     }
   };
 }
 
-impl_streaming_handler!(t1: T1);
-impl_streaming_handler!(t1: T1, t2: T2);
-impl_streaming_handler!(t1: T1, t2: T2, t3: T3);
-impl_streaming_handler!(t1: T1, t2: T2, t3: T3, t4: T4);
-impl_streaming_handler!(t1: T1, t2: T2, t3: T3, t4: T4, t5: T5);
-impl_streaming_handler!(t1: T1, t2: T2, t3: T3, t4: T4, t5: T5, t6: T6);
-impl_streaming_handler!(t1: T1, t2: T2, t3: T3, t4: T4, t5: T5, t6: T6, t7: T7);
-impl_streaming_handler!(t1: T1, t2: T2, t3: T3, t4: T4, t5: T5, t6: T6, t7: T7, t8: T8);
+for_each_arity!(impl_streaming_handler; []; t1: T1, t2: T2, t3: T3, t4: T4, t5: T5, t6: T6, t7: T7, t8: T8);
 
 /// Typed middleware function supporting 0 to 8 [`FromRequestParts`] extractors before `(Request, next)`.
 pub trait MiddlewareFn<T, S>: Sized + 'static {
@@ -546,12 +545,13 @@ where
 }
 
 macro_rules! impl_middleware_fn {
-  ($($p:ident : $P:ident),+) => {
-    impl<F, R, S, $($P),+> MiddlewareFn<($($P,)+), S> for F
+  ([$($p:ident : $P:ident),*], $last:ident : $L:ident) => {
+    impl<F, R, S, $($P,)* $L> MiddlewareFn<($($P,)* $L,), S> for F
     where
-      F: Fn($($P,)+ Request, &dyn Fn(Request) -> Response) -> R + 'static,
+      F: Fn($($P,)* $L, Request, &dyn Fn(Request) -> Response) -> R + 'static,
       R: IntoResponse,
-      $($P: FromRequestParts<S>,)+
+      $($P: FromRequestParts<S>,)*
+      $L: FromRequestParts<S>,
     {
       #[inline]
       fn call(&self, req: Request, params: RouteParams, state: &S, next: StatefulRouteNext<'_, S>) -> Response {
@@ -561,22 +561,19 @@ macro_rules! impl_middleware_fn {
             Ok(v) => v,
             Err(rej) => return rej.into_response(),
           };
-        )+
+        )*
+        let $last = match $L::from_request_parts(&mut parts, state) {
+          Ok(v) => v,
+          Err(rej) => return rej.into_response(),
+        };
         let (req, params) = parts.into_request_and_params(body);
-        (self)($($p,)+ req, &|req| next(req, params.clone(), state)).into_response()
+        (self)($($p,)* $last, req, &|req| next(req, params.clone(), state)).into_response()
       }
     }
   };
 }
 
-impl_middleware_fn!(t1: T1);
-impl_middleware_fn!(t1: T1, t2: T2);
-impl_middleware_fn!(t1: T1, t2: T2, t3: T3);
-impl_middleware_fn!(t1: T1, t2: T2, t3: T3, t4: T4);
-impl_middleware_fn!(t1: T1, t2: T2, t3: T3, t4: T4, t5: T5);
-impl_middleware_fn!(t1: T1, t2: T2, t3: T3, t4: T4, t5: T5, t6: T6);
-impl_middleware_fn!(t1: T1, t2: T2, t3: T3, t4: T4, t5: T5, t6: T6, t7: T7);
-impl_middleware_fn!(t1: T1, t2: T2, t3: T3, t4: T4, t5: T5, t6: T6, t7: T7, t8: T8);
+for_each_arity!(impl_middleware_fn; []; t1: T1, t2: T2, t3: T3, t4: T4, t5: T5, t6: T6, t7: T7, t8: T8);
 
 /// Adapts a typed [`MiddlewareFn<T, S>`] accepting [`FromRequestParts`] extractors into a stateful
 /// middleware closure compatible with [`Router::route_layer_with_state`](super::Router::route_layer_with_state),

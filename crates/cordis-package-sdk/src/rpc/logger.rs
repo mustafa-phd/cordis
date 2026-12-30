@@ -22,20 +22,22 @@ where
     for (k, v) in self.defaults {
       seq.serialize_element(&(k.as_str(), v.as_str()))?;
     }
-    if let Some(iter) = self.extra.borrow_mut().take() {
-      let mut count = 0usize;
-      for (k, v) in iter {
-        count += 1;
-        if count > self.extra_len {
-          self.err.set(Some("fields iterator exceeded size_hint"));
-          return Err(S::Error::custom("fields iterator exceeded size_hint"));
-        }
-        seq.serialize_element(&(k.as_ref(), v.as_ref()))?;
+    let Some(iter) = self.extra.borrow_mut().take() else {
+      self.err.set(Some("fields iterator already consumed"));
+      return Err(S::Error::custom("fields iterator already consumed"));
+    };
+    let mut count = 0usize;
+    for (k, v) in iter {
+      count += 1;
+      if count > self.extra_len {
+        self.err.set(Some("fields iterator exceeded size_hint"));
+        return Err(S::Error::custom("fields iterator exceeded size_hint"));
       }
-      if count != self.extra_len {
-        self.err.set(Some("fields iterator shorter than size_hint"));
-        return Err(S::Error::custom("fields iterator shorter than size_hint"));
-      }
+      seq.serialize_element(&(k.as_ref(), v.as_ref()))?;
+    }
+    if count != self.extra_len {
+      self.err.set(Some("fields iterator shorter than size_hint"));
+      return Err(S::Error::custom("fields iterator shorter than size_hint"));
     }
     seq.end()
   }
@@ -48,7 +50,8 @@ fn log_with_extra<I: Iterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(
     return Err(payload_too_large(total.saturating_mul(2)));
   }
   let entry = LogEntryRef { level, target, message, fields: CombinedFields { defaults, extra: RefCell::new(Some(iter)), extra_len, err: core::cell::Cell::new(None) } };
-  rpc_raw(SERVICE_LOGGER, "log", &entry).map(|_| ()).map_err(|e| entry.fields.err.get().map_or(e, String::from))
+  let payload = crate::codec::encode_bounded(&entry, DEFAULT_MAX_WIRE_PAYLOAD_BYTES).map_err(|e| entry.fields.err.get().map_or_else(|| e.to_string(), String::from))?;
+  call_raw(SERVICE_LOGGER, "log", &payload).map(|_| ())
 }
 macro_rules! logger_level_fns {
   ($($name:ident => $level:ident;)*) => {

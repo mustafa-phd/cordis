@@ -752,3 +752,50 @@ fn ssr_fragment_slot_source_and_ambiguous_fragment_body_wire_encoding() {
   assert_eq!(decode::<ssr::FragmentBody>(&err_wire).unwrap(), err_body);
   assert!(rpc::ssr::off_slot_provider("slot:empty") && rpc::ssr::off_slot_provider("slot:html") && rpc::ssr::off_slot_provider("slot:err"));
 }
+#[test]
+fn logger_log_with_fields_over_128_bytes_consumes_all_extra_fields_and_preserves_guards() {
+  struct CountingIter {
+    items: Vec<(&'static str, String)>,
+    idx: usize,
+    hint: (usize, Option<usize>),
+    yielded: Arc<AtomicUsize>,
+  }
+  impl Iterator for CountingIter {
+    type Item = (&'static str, String);
+    fn next(&mut self) -> Option<Self::Item> {
+      let item = self.items.get(self.idx).cloned()?;
+      self.idx += 1;
+      self.yielded.fetch_add(1, Ordering::SeqCst);
+      Some(item)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+      self.hint
+    }
+  }
+
+  let logger = Logger::new("logger.overflow").with_field("service", "gateway");
+
+  // Case 1: crosses 128-byte boundary INSIDE extra fields (short message + 6 x 40-byte values).
+  let yielded_inside = Arc::new(AtomicUsize::new(0));
+  let items_inside: Vec<_> = (0..6).map(|i| ("field", format!("val-{i}-{}", "x".repeat(36)))).collect();
+  let err = logger.info_with("short", CountingIter { items: items_inside, idx: 0, hint: (6, Some(6)), yielded: Arc::clone(&yielded_inside) }).unwrap_err();
+  assert_eq!(err, UNSUPPORTED_HOST_MSG);
+  assert_eq!(yielded_inside.load(Ordering::SeqCst), 6, "all 6 extra fields must be serialized in a single pass");
+
+  // Case 2: crosses 128-byte boundary BEFORE extra fields (160-byte message + 4 extra fields).
+  let yielded_before = Arc::new(AtomicUsize::new(0));
+  let items_before: Vec<_> = (0..4).map(|i| ("k", format!("v-{i}"))).collect();
+  let long_msg = "m".repeat(160);
+  let err = logger.info_with(&long_msg, CountingIter { items: items_before, idx: 0, hint: (4, Some(4)), yielded: Arc::clone(&yielded_before) }).unwrap_err();
+  assert_eq!(err, UNSUPPORTED_HOST_MSG);
+  assert_eq!(yielded_before.load(Ordering::SeqCst), 4, "all 4 extra fields must be serialized after >128B message");
+
+  // Case 3: dishonest size_hint guards still trigger on >128-byte payloads (shorter & longer).
+  let short_items: Vec<_> = (0..3).map(|i| ("k", format!("payload-{i}-{}", "y".repeat(48)))).collect();
+  let short_err = logger.info_with("short", CountingIter { items: short_items, idx: 0, hint: (5, Some(5)), yielded: Arc::new(AtomicUsize::new(0)) }).unwrap_err();
+  assert!(short_err.contains("shorter than size_hint"), "unexpected error: {short_err}");
+
+  let long_items: Vec<_> = (0..5).map(|i| ("k", format!("payload-{i}-{}", "z".repeat(48)))).collect();
+  let long_err = logger.info_with("short", CountingIter { items: long_items, idx: 0, hint: (3, Some(3)), yielded: Arc::new(AtomicUsize::new(0)) }).unwrap_err();
+  assert!(long_err.contains("exceeded size_hint"), "unexpected error: {long_err}");
+}

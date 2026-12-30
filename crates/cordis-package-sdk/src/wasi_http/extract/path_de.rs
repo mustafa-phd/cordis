@@ -49,14 +49,10 @@ impl<'de> de::Deserializer<'de> for PathDeserializer<'de> {
   );
 
   fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-    match self.params.len() {
-      0 => visitor.visit_none(),
-      1 => visitor.visit_some(StrValueDeserializer::borrowed(self.params.get_index(0).ok_or(PathDeError)?)),
-      _ => Err(PathDeError),
-    }
+    if self.params.is_empty() { visitor.visit_none() } else { visitor.visit_some(self) }
   }
   fn deserialize_newtype_struct<V: Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, Self::Error> {
-    visitor.visit_newtype_struct(StrValueDeserializer::borrowed(self.single()?))
+    visitor.visit_newtype_struct(self)
   }
   fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
     visitor.visit_seq(PathSeqAccess { params: self.params, idx: 0 })

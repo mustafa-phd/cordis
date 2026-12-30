@@ -703,3 +703,148 @@ fn from_fn_with_state_extracts_substate_and_headers_and_short_circuits_rejection
   assert_eq!((rej.status_code(), rej.body_text().unwrap()), (500, "missing request extension"));
   assert_eq!(body_calls.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn typed_extractors_path_composite_and_optional_newtypes() {
+  #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+  struct Wrapper<T>(T);
+
+  let mut router = Router::new();
+  router
+    .get_typed("/orgs/:org/users/:id", |Path(Wrapper(p)): Path<Wrapper<OrgUserParams>>| format!("{}#{}", p.org, p.id))
+    .get_typed("/pair/:id/:slug", |Path(Wrapper((id, slug))): Path<Wrapper<(u64, String)>>| format!("{id}:{slug}"))
+    .get_typed("/opt-wrap", |Path(Wrapper(opt)): Path<Wrapper<Option<u64>>>| format!("{opt:?}"))
+    .get_typed("/opt-wrap/:id", |Path(Wrapper(opt)): Path<Wrapper<Option<u64>>>| format!("{opt:?}"))
+    .get_typed("/wrap-opt", |Path(opt): Path<Option<Wrapper<u64>>>| format!("{opt:?}"))
+    .get_typed("/wrap-opt/:id", |Path(opt): Path<Option<Wrapper<u64>>>| format!("{opt:?}"))
+    .get_typed("/wrap-opt-two/:a/:b", |Path(opt): Path<Option<Wrapper<u64>>>| format!("{opt:?}"))
+    .get_typed("/opt-struct", |Path(opt): Path<Option<OrgUserParams>>| format!("{opt:?}"))
+    .get_typed("/opt-struct/:org/:id", |Path(opt): Path<Option<OrgUserParams>>| format!("{opt:?}"));
+
+  assert_eq!(router.handle(Request::get("/orgs/cordis/users/42")).body_text().unwrap(), "cordis#42");
+  assert_eq!(router.handle(Request::get("/pair/7/widget")).body_text().unwrap(), "7:widget");
+  assert_eq!(router.handle(Request::get("/opt-wrap")).body_text().unwrap(), "None");
+  assert_eq!(router.handle(Request::get("/opt-wrap/9")).body_text().unwrap(), "Some(9)");
+  assert_eq!(router.handle(Request::get("/wrap-opt")).body_text().unwrap(), "None");
+  assert_eq!(router.handle(Request::get("/wrap-opt/11")).body_text().unwrap(), "Some(Wrapper(11))");
+  assert_eq!(router.handle(Request::get("/wrap-opt-two/1/2")).status_code(), 400);
+  assert_eq!(router.handle(Request::get("/opt-struct")).body_text().unwrap(), "None");
+  assert_eq!(router.handle(Request::get("/opt-struct/acme/88")).body_text().unwrap(), "Some(OrgUserParams { org: \"acme\", id: 88 })");
+  assert_eq!(router.handle(Request::get("/orgs/cordis/users/not-a-num")).status_code(), 400);
+}
+
+#[test]
+fn typed_responses_html_redirect_into_response_parts_and_tuples() {
+  use cordis_package_sdk::wasi_http::{HTML_CONTENT_TYPE, Html, HttpHeaders, IntoResponseParts, Redirect, ResponseParts};
+
+  struct SetCookie(&'static str);
+  impl IntoResponseParts for SetCookie {
+    type Error = core::convert::Infallible;
+    fn into_response_parts(self, mut res: ResponseParts) -> Result<ResponseParts, Self::Error> {
+      res.headers_mut().append("set-cookie", self.0);
+      Ok(res)
+    }
+  }
+
+  struct AddTrailer(&'static str, &'static str);
+  impl IntoResponseParts for AddTrailer {
+    type Error = core::convert::Infallible;
+    fn into_response_parts(self, mut res: ResponseParts) -> Result<ResponseParts, Self::Error> {
+      res.trailers_mut().get_or_insert_with(HttpHeaders::new).append(self.0, self.1);
+      assert!(res.trailers().is_some());
+      Ok(res)
+    }
+  }
+
+  struct FallibleHeader(Result<(&'static str, &'static str), &'static str>);
+  impl IntoResponseParts for FallibleHeader {
+    type Error = (u16, &'static str);
+    fn into_response_parts(self, mut res: ResponseParts) -> Result<ResponseParts, Self::Error> {
+      let (k, v) = self.0.map_err(|msg| (400, msg))?;
+      res.headers_mut().append(k, v);
+      Ok(res)
+    }
+  }
+
+  // Html<T> variants
+  let html_str = Html("<h1>hi</h1>").into_response();
+  assert_eq!((html_str.status_code(), html_str.header_value("content-type"), html_str.body_text().unwrap()), (200, Some(HTML_CONTENT_TYPE), "<h1>hi</h1>"));
+  let html_owned = Html::from(String::from("<p>ok</p>")).into_response();
+  assert_eq!((html_owned.status_code(), html_owned.header_value("content-type"), html_owned.body_text().unwrap()), (200, Some(HTML_CONTENT_TYPE), "<p>ok</p>"));
+
+  // Redirect constructors
+  for (redir, expected_status, expected_loc) in [
+    (Redirect::to("/home"), 303, "/home"),
+    (Redirect::see_other("/done"), 303, "/done"),
+    (Redirect::temporary("/tmp"), 307, "/tmp"),
+    (Redirect::permanent("/perm"), 308, "/perm"),
+    (Redirect::found("/found"), 302, "/found"),
+    (Redirect::moved_permanently("/moved"), 301, "/moved"),
+  ] {
+    assert_eq!((redir.status_code(), redir.location()), (expected_status, expected_loc));
+    let resp = redir.into_response();
+    assert_eq!((resp.status_code(), resp.header_value("location"), resp.body_bytes().is_empty()), (expected_status, Some(expected_loc), true));
+  }
+
+  // Router typed handlers using Html, Redirect, u16, Headers, arrays, Option, and custom IntoResponseParts
+  let mut router = Router::new();
+  router
+    .get_typed("/page", || ([("x-frame-options", "DENY")], Html("<h1>cordis</h1>")))
+    .get_typed("/go", || Redirect::temporary("/target"))
+    .get_typed("/bad-redir", || Redirect::to("/bad\r\ninject: 1"))
+    .get_typed("/created", || (201u16, [("location", "/items/1"), ("x-id", "1")], "created"))
+    .get_typed("/no-content", || 204u16)
+    .get_typed("/headers-only", || (202u16, [("x-queued", "1")]))
+    .get_typed("/multi-parts", || {
+      let mut h = HttpHeaders::new();
+      h.append("x-hdr", "from-headers");
+      (200u16, Headers(h), SetCookie("sid=abc"), Some([("x-opt", "yes")]), AddTrailer("x-sig", "ok"), "body")
+    })
+    .get_typed("/none-part", || ((), None::<[(&str, &str); 1]>, "plain"))
+    .get_typed("/fallible/:mode", |Path(mode): Path<String>| {
+      let part = if mode == "ok" { FallibleHeader(Ok(("x-good", "1"))) } else { FallibleHeader(Err("bad header part")) };
+      (201u16, part, "done")
+    });
+
+  let page = router.handle(Request::get("/page"));
+  assert_eq!((page.status_code(), page.header_value("content-type"), page.header_value("x-frame-options"), page.body_text().unwrap()), (200, Some(HTML_CONTENT_TYPE), Some("DENY"), "<h1>cordis</h1>"));
+
+  let go = router.handle(Request::get("/go"));
+  assert_eq!((go.status_code(), go.header_value("location")), (307, Some("/target")));
+
+  let bad_redir = router.handle(Request::get("/bad-redir"));
+  assert_eq!(bad_redir.status_code(), 500);
+
+  let created = router.handle(Request::get("/created"));
+  assert_eq!((created.status_code(), created.header_value("location"), created.header_value("x-id"), created.body_text().unwrap()), (201, Some("/items/1"), Some("1"), "created"));
+
+  let nc = router.handle(Request::get("/no-content"));
+  assert_eq!((nc.status_code(), nc.body_bytes().is_empty()), (204, true));
+
+  let ho = router.handle(Request::get("/headers-only"));
+  assert_eq!((ho.status_code(), ho.header_value("x-queued"), ho.body_bytes().is_empty()), (202, Some("1"), true));
+
+  let multi = router.handle(Request::get("/multi-parts"));
+  assert_eq!(
+    (multi.status_code(), multi.header_value("x-hdr"), multi.header_value("set-cookie"), multi.header_value("x-opt"), multi.trailers().and_then(|t| t.get("x-sig")), multi.body_text().unwrap(),),
+    (200, Some("from-headers"), Some("sid=abc"), Some("yes"), Some("ok"), "body")
+  );
+
+  let np = router.handle(Request::get("/none-part"));
+  assert_eq!((np.status_code(), np.body_text().unwrap()), (200, "plain"));
+
+  let fok = router.handle(Request::get("/fallible/ok"));
+  assert_eq!((fok.status_code(), fok.header_value("x-good"), fok.body_text().unwrap()), (201, Some("1"), "done"));
+  let ferr = router.handle(Request::get("/fallible/err"));
+  assert_eq!((ferr.status_code(), ferr.body_text().unwrap()), (400, "bad header part"));
+
+  // Verify prelude re-exports compile cleanly when runtime feature is enabled.
+  #[cfg(feature = "runtime")]
+  {
+    use cordis_package_sdk::prelude::{Html as PHtml, IntoResponse as PIntoResponse, IntoResponseParts as PIntoResponseParts, Redirect as PRedirect, ResponseParts as PResponseParts};
+    fn _check_part<T: PIntoResponseParts>(_: T, _: fn(PResponseParts) -> PResponseParts) {}
+    assert_eq!(PHtml("x").into_response().status_code(), 200);
+    assert_eq!(PRedirect::to("/").into_response().status_code(), 303);
+    let _ = PIntoResponse::into_response(200u16);
+  }
+}

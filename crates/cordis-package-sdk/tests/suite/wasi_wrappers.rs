@@ -2185,3 +2185,47 @@ fn wasi_http_router_large_static_heap_table_nest_merge_and_into_stateless() {
   let fb = stateless.handle(Request::get("/svc/missing"));
   assert_eq!((fb.status_code(), fb.body_text().unwrap(), fb.header_value("x-mw"), fb.header_value("x-route-layer")), (404, "fb:tenant-a:/svc/missing", Some("tenant-a"), None));
 }
+
+#[test]
+fn wasi_http_urlencoded_roundtrips_tuples_tuple_structs_and_fixed_arrays() {
+  #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+  struct PairList((String, u32), (String, bool));
+
+  #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+  struct KvPair(String, u32);
+
+  #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+  struct WrappedPair((String, u32));
+
+  // Fixed-size pair arrays (including 0-length)
+  let arr = [(String::from("a"), String::from("1")), (String::from("b"), String::from("two words"))];
+  let req = Request::post("/f").body_form(&arr).unwrap();
+  assert_eq!(req.form::<[(String, String); 2]>().unwrap(), arr);
+  let empty_req = Request::post("/f").body_form(&[] as &[(String, u32); 0]).unwrap();
+  assert_eq!(empty_req.form::<[(String, u32); 0]>().unwrap(), []);
+
+  // Heterogeneous pair tuples
+  let tup = ((String::from("count"), 42u32), (String::from("active"), true));
+  let req_tup = Request::post("/f").body_form(&tup).unwrap();
+  assert_eq!(req_tup.form::<((String, u32), (String, bool))>().unwrap(), tup);
+  assert_eq!(Request::get("/q?count=42&active=true").query_as::<((String, u32), (String, bool))>().unwrap(), tup);
+
+  // Tuple structs (outer and inner) and newtype-wrapped pairs
+  let list = PairList((String::from("x"), 7), (String::from("ok"), false));
+  let req_list = Request::post("/f").body_form(&list).unwrap();
+  assert_eq!(req_list.form::<PairList>().unwrap(), list);
+
+  let kv_arr = [KvPair(String::from("k1"), 10), KvPair(String::from("k2"), 20)];
+  let req_kv = Request::post("/f").body_form(&kv_arr).unwrap();
+  assert_eq!(req_kv.form::<[KvPair; 2]>().unwrap(), kv_arr);
+
+  let wrapped_arr = [WrappedPair((String::from("w1"), 1)), WrappedPair((String::from("w2"), 2))];
+  let req_w = Request::post("/f").body_form(&wrapped_arr).unwrap();
+  assert_eq!(req_w.form::<[WrappedPair; 2]>().unwrap(), wrapped_arr);
+
+  // Arity mismatches must be rejected (both too few and too many pairs)
+  assert!(Request::get("/q?a=1").query_as::<[(String, String); 2]>().is_err());
+  assert!(Request::get("/q?a=1&b=2&c=3").query_as::<[(String, String); 2]>().is_err());
+  assert!(Request::get("/q?a=1").query_as::<[(String, String); 0]>().is_err());
+  assert!(Request::get("/q?x=1&ok=true&extra=3").query_as::<PairList>().is_err());
+}
